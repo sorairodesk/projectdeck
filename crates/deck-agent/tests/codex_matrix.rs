@@ -714,7 +714,7 @@ fn direct_session(faults: CodexFaults) -> (Box<dyn ExecutorSession>, String, Str
     session.line(r#"{"id":1,"result":{"userAgent":"codex/0.177.4"}}"#, now);
     session.line(r#"{"id":2,"result":{"account":{"type":"chatgpt"}}}"#, now);
     session.line(
-        r#"{"id":3,"result":{"thread":{"id":"th1"},"approvalPolicy":"on-request","sandbox":"read-only"}}"#,
+        r#"{"id":3,"result":{"thread":{"id":"th1"},"approvalPolicy":"on-request","sandbox":{"type":"readOnly"},"approvalsReviewer":"user"}}"#,
         now,
     );
     assert_eq!(session.readiness(), deck_agent::Readiness::Ready);

@@ -51,6 +51,8 @@ fn handshake_orders_frames_and_sends_first_prompt_only_after_ready() {
     // 方針と sandbox は thread 要求で明示する（argv ではない）。
     assert_eq!(thread["approvalPolicy"], "on-request");
     assert_eq!(thread["sandbox"], "read-only");
+    // 承認の送り先は人に固定して要求する。
+    assert_eq!(thread["approvalsReviewer"], "user");
     assert_eq!(frames[4]["params"]["input"][0]["text"], "go");
     assert_eq!(frames[4]["params"]["threadId"], "th1");
 }
@@ -67,21 +69,33 @@ impl Harness {
 
 #[test]
 fn missing_or_mismatched_policy_sandbox_rejects_and_sends_no_prompt() {
-    for (policy, sandbox) in [
-        (None, Some("read-only")),
-        (Some("on-request"), None),
-        (Some("never"), Some("read-only")),
-        (Some("on-request"), Some("danger-full-access")),
-    ] {
+    use serde_json::json;
+    // (policy, sandbox type, sandbox 生JSON, reviewer)
+    let cases: Vec<(Option<&str>, Option<&str>, Option<serde_json::Value>, Option<&str>)> = vec![
+        (None, Some("readOnly"), None, Some("user")),
+        (Some("on-request"), None, None, Some("user")),
+        (Some("never"), Some("readOnly"), None, Some("user")),
+        (Some("on-request"), Some("dangerFullAccess"), None, Some("user")),
+        // 旧形（文字列）は固定版の応答の形ではない。
+        (Some("on-request"), None, Some(json!("read-only")), Some("user")),
+        (Some("on-request"), None, Some(json!({})), Some("user")),
+        // 承認の送り先：欠落・自動レビュー・旧名は拒否。
+        (Some("on-request"), Some("readOnly"), None, None),
+        (Some("on-request"), Some("readOnly"), None, Some("auto_review")),
+        (Some("on-request"), Some("readOnly"), None, Some("guardian_subagent")),
+    ];
+    for (policy, sandbox, raw, reviewer) in cases {
         let mut opts = Opts::default();
         opts.script.policy = policy.map(String::from);
         opts.script.sandbox = sandbox.map(String::from);
+        opts.script.sandbox_raw = raw.clone();
+        opts.script.reviewer = reviewer.map(String::from);
         let launcher = launcher(&opts);
         let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(T0));
         let mut runtime = runtime_for(&launcher, &clock, &std::sync::Arc::default(), &opts);
         assert!(
             runtime.start(spec(Some("go"))).is_err(),
-            "{policy:?} {sandbox:?}"
+            "{policy:?} {sandbox:?} {raw:?} {reviewer:?}"
         );
         let world = launcher.worlds.lock().unwrap()[0].clone();
         assert_eq!(world.count_method("turn/start"), 0, "初回発話なし");
@@ -294,6 +308,30 @@ fn resume_requires_the_stored_binding() {
         .find(|f| f["method"] == "thread/resume")
         .expect("thread/resume");
     assert_eq!(resumed["params"]["threadId"], "th1");
+    // 再開でも、方針・sandbox・承認先（人）を明示する。
+    assert_eq!(resumed["params"]["approvalPolicy"], "on-request");
+    assert_eq!(resumed["params"]["sandbox"], "read-only");
+    assert_eq!(resumed["params"]["approvalsReviewer"], "user");
+
+    // 再開の応答が承認先を自動レビュー・欠落・旧形 sandbox で返したら、作業開始前に拒否する。
+    for (reviewer, raw) in [
+        (Some("auto_review"), None),
+        (None, None),
+        (Some("user"), Some(json!("read-only"))),
+    ] {
+        let mut bad = Opts::default();
+        bad.script.reviewer = reviewer.map(String::from);
+        bad.script.sandbox_raw = raw;
+        let mut lb = codex_support::launcher(&bad);
+        lb.executor = std::sync::Arc::new(
+            deck_agent::CodexAppServerExecutor::new(test_profile()).with_resume(binding.clone()),
+        );
+        let mut rb: CliRuntime<Launcher> = runtime_for(&lb, &clock, &std::sync::Arc::default(), &bad)
+            .with_resume_binding(binding.clone());
+        assert!(rb.start(resume.clone()).is_err());
+        let w = lb.worlds.lock().unwrap()[0].clone();
+        assert_eq!(w.count_method("turn/start"), 0);
+    }
 
     // 応答の thread ID が違う（履歴が見えない・別の履歴）なら拒否。
     let mut wrong = Opts::default();

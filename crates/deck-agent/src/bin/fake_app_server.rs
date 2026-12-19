@@ -46,7 +46,11 @@ fn main() {
                 send(json!({ "id": id, "result": { "account": { "type": "chatgpt" } } }));
             }
             Some("thread/start" | "thread/resume") => {
-                let mut result = json!({ "thread": { "id": "th1" }, "sandbox": "read-only" });
+                let mut result = json!({
+                    "thread": { "id": "th1" },
+                    "sandbox": { "type": "readOnly" },
+                    "approvalsReviewer": "user",
+                });
                 if mode != "bad_policy" {
                     result["approvalPolicy"] = json!("on-request");
                 }

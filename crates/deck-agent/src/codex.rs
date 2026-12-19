@@ -150,6 +150,18 @@ fn sandbox_str(sandbox: SandboxMode) -> &'static str {
     }
 }
 
+/// 応答（`SandboxPolicy`、型付きオブジェクト）の `type` 値。要求側の文字列（`SandboxMode`）とは形が違う。
+fn sandbox_policy_type(sandbox: SandboxMode) -> &'static str {
+    match sandbox {
+        SandboxMode::ReadOnly => "readOnly",
+        SandboxMode::WorkspaceWrite => "workspaceWrite",
+        SandboxMode::DangerFullAccess => "dangerFullAccess",
+    }
+}
+
+/// 承認要求の送り先。人（user）に固定する。自動レビュー（auto_review 等）は使わない。
+const APPROVALS_REVIEWER: &str = "user";
+
 impl Executor for CodexAppServerExecutor {
     fn name(&self) -> &'static str {
         Self::NAME
@@ -524,6 +536,7 @@ impl CodexSession {
                     "cwd": self.cwd.display().to_string(),
                     "approvalPolicy": policy_str(self.policy),
                     "sandbox": sandbox_str(self.sandbox),
+                    "approvalsReviewer": APPROVALS_REVIEWER,
                 });
                 let method = match &self.resume_thread {
                     Some(thread) => {
@@ -545,17 +558,25 @@ impl CodexSession {
                 let policy = result
                     .and_then(|r| r.get("approvalPolicy"))
                     .and_then(Value::as_str);
+                // sandbox は型付きオブジェクト（{"type":"readOnly",…}）。文字列は固定版の形ではないので拒否する。
                 let sandbox = result
                     .and_then(|r| r.get("sandbox"))
+                    .filter(|v| v.is_object())
+                    .and_then(|v| v.get("type"))
+                    .and_then(Value::as_str);
+                // 承認の送り先は人。欠落・不一致（自動レビュー等）は作業開始前に拒否する。
+                let reviewer = result
+                    .and_then(|r| r.get("approvalsReviewer"))
                     .and_then(Value::as_str);
                 let resumed_ok = self
                     .resume_thread
                     .as_deref()
                     .is_none_or(|asked| Some(asked) == thread);
-                match (thread, policy, sandbox) {
-                    (Some(thread), Some(p), Some(s))
+                match (thread, policy, sandbox, reviewer) {
+                    (Some(thread), Some(p), Some(s), Some(r))
                         if p == policy_str(self.policy)
-                            && s == sandbox_str(self.sandbox)
+                            && s == sandbox_policy_type(self.sandbox)
+                            && r == APPROVALS_REVIEWER
                             && resumed_ok =>
                     {
                         self.thread_id = Some(thread.to_string());

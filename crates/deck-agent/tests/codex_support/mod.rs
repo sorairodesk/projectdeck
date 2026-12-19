@@ -28,7 +28,11 @@ pub struct Script {
     pub account: Value,
     pub thread_id: String,
     pub policy: Option<String>,
+    /// 応答の sandbox の `type`（実 Codex は型付きオブジェクト）。`Some("read-only")` のような文字列形は `sandbox_raw` で試す。
     pub sandbox: Option<String>,
+    /// 指定すると、sandbox をこの JSON そのままで返す（形の違いの試験用）。
+    pub sandbox_raw: Option<Value>,
+    pub reviewer: Option<String>,
     /// `turn/interrupt` を受けたら `turn/completed (interrupted)` を返す。
     pub ack_interrupt: bool,
     pub cli_version: Option<String>,
@@ -42,7 +46,9 @@ impl Default for Script {
             account: json!({ "type": "chatgpt" }),
             thread_id: "th1".into(),
             policy: Some("on-request".into()),
-            sandbox: Some("read-only".into()),
+            sandbox: Some("readOnly".into()),
+            sandbox_raw: None,
+            reviewer: Some("user".into()),
             ack_interrupt: false,
             cli_version: Some("codex-cli 0.177.4".into()),
         }
@@ -115,8 +121,13 @@ impl World {
                 if let Some(policy) = &script.policy {
                     result["approvalPolicy"] = json!(policy);
                 }
-                if let Some(sandbox) = &script.sandbox {
-                    result["sandbox"] = json!(sandbox);
+                if let Some(raw) = &script.sandbox_raw {
+                    result["sandbox"] = raw.clone();
+                } else if let Some(sandbox) = &script.sandbox {
+                    result["sandbox"] = json!({ "type": sandbox });
+                }
+                if let Some(reviewer) = &script.reviewer {
+                    result["approvalsReviewer"] = json!(reviewer);
                 }
                 self.push_json(json!({ "id": id, "result": result }));
             }
