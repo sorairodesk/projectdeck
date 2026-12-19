@@ -33,6 +33,8 @@ pub struct Script {
     /// 指定すると、sandbox をこの JSON そのままで返す（形の違いの試験用）。
     pub sandbox_raw: Option<Value>,
     pub reviewer: Option<String>,
+    /// 応答の実効 cwd。`None` なら、要求の cwd をそのまま返す。`Some(Value::Null)` は欠落。
+    pub cwd: Option<Value>,
     /// `turn/interrupt` を受けたら `turn/completed (interrupted)` を返す。
     pub ack_interrupt: bool,
     pub cli_version: Option<String>,
@@ -49,6 +51,7 @@ impl Default for Script {
             sandbox: Some("readOnly".into()),
             sandbox_raw: None,
             reviewer: Some("user".into()),
+            cwd: None,
             ack_interrupt: false,
             cli_version: Some("codex-cli 0.177.4".into()),
         }
@@ -71,6 +74,8 @@ pub enum Hook {
     AdvanceClockTo(i64),
     BumpGeneration,
     RevokeScope(String),
+    /// 回答を組み立てて ID を消費した後、writer の検査の直前に、この通知の行を受信する（差分の更新の注入）。
+    Line(String),
 }
 
 /// 偽の子プロセスを外から操作する口。
@@ -120,13 +125,25 @@ impl World {
             }
             Some("thread/start" | "thread/resume") => {
                 let mut result = json!({ "thread": { "id": script.thread_id } });
+                match &script.cwd {
+                    None => {
+                        result["cwd"] = frame.pointer("/params/cwd").cloned().unwrap_or(Value::Null)
+                    }
+                    Some(Value::Null) => {}
+                    Some(cwd) => result["cwd"] = cwd.clone(),
+                }
                 if let Some(policy) = &script.policy {
                     result["approvalPolicy"] = json!(policy);
                 }
                 if let Some(raw) = &script.sandbox_raw {
                     result["sandbox"] = raw.clone();
                 } else if let Some(sandbox) = &script.sandbox {
-                    result["sandbox"] = json!({ "type": sandbox, "networkAccess": false });
+                    result["sandbox"] = if sandbox == "workspaceWrite" {
+                        json!({ "type": sandbox, "networkAccess": false, "writableRoots": [],
+                            "excludeSlashTmp": true, "excludeTmpdirEnvVar": true })
+                    } else {
+                        json!({ "type": sandbox, "networkAccess": false })
+                    };
                 }
                 if let Some(reviewer) = &script.reviewer {
                     result["approvalsReviewer"] = json!(reviewer);
@@ -376,6 +393,9 @@ pub fn runtime_for(
                     generation.fetch_add(1, Ordering::SeqCst);
                 }
                 Hook::RevokeScope(id) => session.revoke_scope(&id),
+                Hook::Line(line) => {
+                    let _ = session.line(&line, ts(T0));
+                }
             },
         )
 }

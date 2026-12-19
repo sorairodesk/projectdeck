@@ -76,6 +76,28 @@ type Case<'a> = (
 );
 
 #[test]
+fn mismatched_or_missing_effective_cwd_rejects_start_and_sends_no_prompt() {
+    use serde_json::{Value, json};
+    // 応答の実効 cwd が、欠落・型違い・相対・別の場所なら、起動を断る。
+    for cwd in [
+        Value::Null,
+        json!(5),
+        json!("work"),
+        json!("/other"),
+        json!("/work/sub"),
+    ] {
+        let mut opts = Opts::default();
+        opts.script.cwd = Some(cwd.clone());
+        let launcher = launcher(&opts);
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(T0));
+        let mut runtime = runtime_for(&launcher, &clock, &std::sync::Arc::default(), &opts);
+        assert!(runtime.start(spec(Some("go"))).is_err(), "{cwd}");
+        let world = launcher.worlds.lock().unwrap()[0].clone();
+        assert_eq!(world.count_method("turn/start"), 0, "初回発話なし {cwd}");
+    }
+}
+
+#[test]
 fn missing_or_mismatched_policy_sandbox_rejects_and_sends_no_prompt() {
     use serde_json::json;
     // (policy, sandbox type, sandbox 生JSON, reviewer)
@@ -374,14 +396,17 @@ fn resume_requires_the_stored_binding() {
     assert_eq!(resumed["params"]["approvalsReviewer"], "user");
 
     // 再開の応答が承認先を自動レビュー・欠落・旧形 sandbox で返したら、作業開始前に拒否する。
-    for (reviewer, raw) in [
-        (Some("auto_review"), None),
-        (None, None),
-        (Some("user"), Some(json!("read-only"))),
+    for (reviewer, raw, cwd) in [
+        (Some("auto_review"), None, None),
+        (None, None, None),
+        (Some("user"), Some(json!("read-only")), None),
+        // 実効 cwd が別の場所（再開でも起動と同じに断る）。
+        (Some("user"), None, Some(json!("/other"))),
     ] {
         let mut bad = Opts::default();
         bad.script.reviewer = reviewer.map(String::from);
         bad.script.sandbox_raw = raw;
+        bad.script.cwd = cwd;
         let mut lb = codex_support::launcher(&bad);
         lb.executor = std::sync::Arc::new(
             deck_agent::CodexAppServerExecutor::new(test_profile()).with_resume(binding.clone()),
@@ -814,4 +839,70 @@ fn patch_update_revokes_the_old_approval_and_represents_the_latest_patch() {
             .is_ok()
     );
     assert_eq!(world.decisions(), vec![(json!(1), "accept".to_string())]);
+}
+
+// ---- 差分の更新と writer 直前の送信判定（同じ排他） ---------------------------------------------
+
+fn patch_changes(diff: &str) -> serde_json::Value {
+    json!([{ "path": "src/a.rs", "kind": { "type": "update", "move_path": null }, "diff": diff }])
+}
+
+fn patch_updated_line(diff: &str) -> String {
+    json!({ "method": "item/fileChange/patchUpdated",
+        "params": { "threadId": "th1", "turnId": "tu1", "itemId": "p1", "changes": patch_changes(diff) } })
+    .to_string()
+}
+
+/// 回答を組み立てて ID を消費した後、writer の検査の直前に `line` を受信させて、許可を答える。
+fn answer_with_line_before_writer(
+    line: &str,
+) -> (
+    World,
+    Result<ApprovalAnswerOutcome, deck_agent::ApprovalAnswerError>,
+) {
+    let mut h = Harness::new();
+    let world = h.world();
+    world.push_json(started_item("p1", patch_changes("-a\n+b")));
+    world.push_json(patch_request(1, "p1"));
+    let (id, fp) = h.card(0);
+    *h.hook.lock().unwrap() = Hook::Line(line.to_string());
+    let result = h
+        .runtime
+        .answer_approval(h.answer(&id, &fp, ApprovalChoice::AllowOnce));
+    (world, result)
+}
+
+#[test]
+fn patch_update_after_the_id_is_consumed_stops_the_stale_accept_at_the_writer() {
+    // 消費後・writer 直前に差分が変わった：旧版への accept は書かれず、元のターンを止める。
+    let (world, result) = answer_with_line_before_writer(&patch_updated_line("-a\n+CHANGED"));
+    let out = result.expect("結果の行");
+    assert_eq!(out.delivery, D::NotSent);
+    assert_eq!(out.cause, C::WriterRejected);
+    assert!(world.decisions().is_empty(), "旧版への許可は書かれない");
+    wait_interrupts(&world);
+}
+
+#[test]
+fn unchanged_patch_update_keeps_the_approval_valid_at_the_writer() {
+    let (world, result) = answer_with_line_before_writer(&patch_updated_line("-a\n+b"));
+    assert_eq!(result.expect("結果の行").delivery, D::Written);
+    assert_eq!(world.decisions(), vec![(json!(1), "accept".to_string())]);
+}
+
+#[test]
+fn switching_to_another_turn_before_the_writer_stops_the_accept() {
+    // 承認の束縛した turn（tu1）と今の turn が違う：許可は書かない。
+    let line = json!({ "method": "turn/started", "params": { "threadId": "th1", "turn": { "id": "tu2" } } }).to_string();
+    let (world, result) = answer_with_line_before_writer(&line);
+    assert_eq!(result.expect("結果の行").delivery, D::NotSent);
+    assert!(world.decisions().is_empty());
+}
+
+fn wait_interrupts(world: &World) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while world.count_method("turn/interrupt") == 0 {
+        assert!(std::time::Instant::now() < deadline, "中断が送られない");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

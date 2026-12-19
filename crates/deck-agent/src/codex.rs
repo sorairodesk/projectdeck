@@ -10,7 +10,7 @@
 //! 限る。`acceptForSession`・execpolicy／network-policy の amendment・managed network・permissions・
 //! MCP elicitation・未知の要求は許可に割り当てない。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 use deck_api::{
@@ -183,17 +183,33 @@ fn sandbox_effective_ok(policy: &Value, mode: SandboxMode, cwd: &Path) -> bool {
     }
     match mode {
         SandboxMode::ReadOnly => true,
-        SandboxMode::WorkspaceWrite => object
-            .get("writableRoots")
-            .and_then(Value::as_array)
-            .is_some_and(|roots| {
-                roots.iter().all(|root| {
-                    root.as_str()
-                        .is_some_and(|r| Path::new(r).is_absolute() && inside(cwd, r))
-                })
-            }),
+        SandboxMode::WorkspaceWrite => {
+            // 一時領域（`/tmp` と `$TMPDIR`）は作業ディレクトリの外。書込み可の領域に含めないため、
+            // 2欄とも必須で、除外（真）だけを通す。欠落・型違い・偽（一時領域を書込み可）は拒否する。
+            let temp_excluded = ["excludeSlashTmp", "excludeTmpdirEnvVar"]
+                .iter()
+                .all(|key| object.get(*key).and_then(Value::as_bool) == Some(true));
+            temp_excluded
+                && object
+                    .get("writableRoots")
+                    .and_then(Value::as_array)
+                    .is_some_and(|roots| {
+                        roots.iter().all(|root| {
+                            root.as_str()
+                                .is_some_and(|r| Path::new(r).is_absolute() && inside(cwd, r))
+                        })
+                    })
+        }
         SandboxMode::DangerFullAccess => false,
     }
+}
+
+/// 応答の実効 cwd（`thread/start`・`thread/resume` 応答の `cwd`）が、要求した作業ディレクトリと同じか。
+/// 欠落・非文字列・相対パス・不一致は拒否する。
+fn effective_cwd_ok(response_cwd: Option<&Value>, cwd: &Path) -> bool {
+    response_cwd
+        .and_then(Value::as_str)
+        .is_some_and(|actual| Path::new(actual).is_absolute() && Path::new(actual) == cwd)
 }
 
 /// 承認要求の送り先。人（user）に固定する。自動レビュー（auto_review 等）は使わない。
@@ -375,8 +391,10 @@ struct CodexSession {
     completed_turns: Vec<String>,
     /// 回収で中断を送った元ターン。終了を確認するまで、新規入力もキュー済みターンも起動しない。
     recovering: Option<RecoveryTarget>,
-    /// 許可の範囲内として消費した要求（writer 直前の範囲検査に使う）。
-    scope_ok: HashSet<String>,
+    /// 許可の範囲内として消費した要求と、その消費時の束縛（writer 直前の範囲検査に使う）。
+    scope_ok: HashMap<String, ScopeStamp>,
+    /// fileChange の item ごとの差分の版（内容が変わるたびに増える。未登録は 0 = 未反映）。
+    patch_versions: HashMap<String, u64>,
     next_deck_request: u64,
     next_seq: u32,
     cli_version: Option<String>,
@@ -443,7 +461,8 @@ impl CodexSession {
             file_items: HashMap::new(),
             completed_turns: Vec::new(),
             recovering: None,
-            scope_ok: HashSet::new(),
+            scope_ok: HashMap::new(),
+            patch_versions: HashMap::new(),
             next_deck_request: 0,
             next_seq: spec.first_seq,
             cli_version: None,
@@ -620,6 +639,8 @@ impl CodexSession {
                 let reviewer = result
                     .and_then(|r| r.get("approvalsReviewer"))
                     .and_then(Value::as_str);
+                // 実効 cwd も照合する（起動・再開とも。要求した作業ディレクトリ以外では動かさない）。
+                let cwd_ok = effective_cwd_ok(result.and_then(|r| r.get("cwd")), &self.cwd);
                 let resumed_ok = self
                     .resume_thread
                     .as_deref()
@@ -629,6 +650,7 @@ impl CodexSession {
                         if p == policy_str(self.policy)
                             && s.is_object()
                             && r == APPROVALS_REVIEWER
+                            && cwd_ok
                             && resumed_ok =>
                     {
                         self.thread_id = Some(thread.to_string());
@@ -683,35 +705,41 @@ impl CodexSession {
                 self.refresh(now, out);
             }
             "turn/completed" => {
-                // 別スレッドの完了通知は読まない。ターン ID があれば、終了の証拠として記録する。
-                if let Some(thread) = params.get("threadId").and_then(Value::as_str)
-                    && Some(thread) != self.thread_id.as_deref()
-                {
+                // 終了の証拠は、thread ID・ターン ID・終端 status が全部そろった通知だけ。欠けた通知や、
+                // 終わっていない status（`inProgress` や未知の値）を終了と読むと、元のターンの終端証拠なしに
+                // 送信の制限が外れるので、偽陽性の終了通知は契約違反として拒否する（以後、発話を始めない）。
+                let thread = params.get("threadId").and_then(Value::as_str);
+                let completed = params.pointer("/turn/id").and_then(Value::as_str);
+                let status = params.pointer("/turn/status").and_then(Value::as_str);
+                let terminal =
+                    status.filter(|s| matches!(*s, "completed" | "interrupted" | "failed"));
+                let (Some(thread), Some(completed), Some(status)) = (thread, completed, terminal)
+                else {
+                    return self.reject(now, out);
+                };
+                // 別スレッドの完了通知は、この thread の証拠にならない。
+                if Some(thread) != self.thread_id.as_deref() {
                     return;
                 }
-                let completed = params.pointer("/turn/id").and_then(Value::as_str);
-                if let Some(turn) = completed {
-                    self.completed_turns.push(turn.to_string());
-                    if self.completed_turns.len() > 64 {
-                        self.completed_turns.remove(0);
-                    }
+                self.completed_turns.push(completed.to_string());
+                if self.completed_turns.len() > 64 {
+                    self.completed_turns.remove(0);
                 }
-                // 今のターン以外（古い・別のターン）の完了では、今のターンの状態を動かさない。ターン ID が
-                // 無い通知は、回収中は元のターンの終了の証拠にならないので無視する。
-                let matches_current = match (completed, &self.current_turn) {
-                    (Some(turn), Some(current)) => turn == current.0,
-                    (Some(_), None) => false,
-                    (None, _) => !self.recovery_open(),
-                };
+                // 今のターン以外（古い・別のターン）の完了では、今のターンの状態を動かさない。
+                let matches_current = self
+                    .current_turn
+                    .as_ref()
+                    .is_some_and(|current| completed == current.0);
                 if !matches_current {
+                    // 回収中の元のターンの終端が、別のターンの終了のあとに届いた場合：ここで初めて制限が解け、
+                    // ターンが動いていなければキューを起動する。
+                    if self.current_turn.is_none() && !self.recovery_open() {
+                        self.start_next_queued(out);
+                    }
                     self.settle_state();
                     self.refresh(now, out);
                     return;
                 }
-                let status = params
-                    .pointer("/turn/status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("failed");
                 let failed = !matches!(status, "completed" | "interrupted");
                 self.current_turn = None;
                 // 今のターンの保留中の承認は、終わったターンのものなので失効させる。
@@ -724,12 +752,8 @@ impl CodexSession {
                     0,
                 ));
                 // 回収中の元ターンの終了を確認できてから（ここで current_turn は None）キューを起動する。
-                if !self.recovery_open()
-                    && let Some((turn, text)) = self.queued.pop_front()
-                    && let Some(frame) = self.start_turn_frame(&text)
-                {
-                    self.deck_turns.push_front(turn);
-                    out.replies.push(frame);
+                if !self.recovery_open() {
+                    self.start_next_queued(out);
                 }
                 self.settle_state();
                 self.refresh(now, out);
@@ -975,7 +999,32 @@ impl CodexSession {
         out: &mut SessionOutput,
     ) {
         let parsed = parse_file_changes(changes, &self.cwd);
+        let signature = |list: &[FileChange]| -> Vec<(String, bool)> {
+            list.iter().map(|c| (c.digest.clone(), c.valid)).collect()
+        };
+        let changed = self
+            .file_items
+            .get(item)
+            .is_none_or(|old| signature(old) != signature(&parsed));
         self.file_items.insert(item.to_string(), parsed);
+        if changed {
+            *self.patch_versions.entry(item.to_string()).or_insert(0) += 1;
+            // 許可を消費済みで、まだ書き終わっていない（または書いた）旧版の承認：許可の束縛を失効させる。
+            // writer 直前の検査は同じセッションの排他の中で行うので、失効後の返信は書かれない。すでに書いた
+            // 返信は取り戻せないので、今のターンを止めて、更新後の差分が許可なしに進まないようにする。
+            let stale: Vec<String> = self
+                .scope_ok
+                .iter()
+                .filter(|(_, stamp)| stamp.item.as_ref().is_some_and(|(i, _)| i == item))
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !stale.is_empty() {
+                for id in stale {
+                    self.scope_ok.remove(&id);
+                }
+                self.push_turn_interrupt(out);
+            }
+        }
         for request_id in self.bindings.pending_for_item(item) {
             let Some(reopen) = self.bindings.reopen_of(&request_id) else {
                 continue;
@@ -1016,11 +1065,23 @@ impl CodexSession {
             && target.turn_id == self.current_turn
     }
 
+    /// キューの先頭の発言でターンを始める（あれば）。呼ぶ側が、回収中でないことを確かめる。
+    fn start_next_queued(&mut self, out: &mut SessionOutput) {
+        if let Some((turn, text)) = self.queued.pop_front()
+            && let Some(frame) = self.start_turn_frame(&text)
+        {
+            self.deck_turns.push_front(turn);
+            out.replies.push(frame);
+        }
+    }
+
     /// 回収で中断した元ターンが、まだ終わっていない。
+    /// 元のターンの終端通知（thread・ターン ID・終端 status つき）を受けるまで `true`。別のターンへ切り替わった
+    /// だけでは閉じない（元の終端証拠なしに、新規入力とキュー起動の制限を外さない）。
     fn recovery_open(&self) -> bool {
         self.recovering
             .as_ref()
-            .is_some_and(|target| self.is_current_target(target))
+            .is_some_and(|target| !self.target_settled(target))
     }
 
     fn push_turn_interrupt(&mut self, out: &mut SessionOutput) {
@@ -1128,6 +1189,16 @@ fn fingerprint(parts: &[&str]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// 許可を消費した時点の束縛。writer 直前に、世代・thread・turn・item・差分版が同じままかを照合する。
+#[derive(Debug, Clone)]
+struct ScopeStamp {
+    generation: LaunchGeneration,
+    thread: Option<String>,
+    turn: Option<ProviderTurnId>,
+    /// パッチ承認だけ：(item ID, 承認時の差分の版)。
+    item: Option<(String, u64)>,
 }
 
 /// パッチ承認の変更1件。`digest` は元の変更（元・移動先・種別・diff を含む JSON 全体）の指紋。
@@ -1469,7 +1540,23 @@ impl ExecutorSession for CodexSession {
             .consume(&answer.request_id)
             .ok_or(ApprovalAnswerSessionError::RpcBindingMissing)?;
         if consumed.allow_in_scope && answer.choice == ApprovalChoice::AllowOnce {
-            self.scope_ok.insert(answer.request_id.clone());
+            let item = consumed.reopen.as_ref().map(|reopen| {
+                let version = self.patch_versions.get(&reopen.item_id).copied();
+                (reopen.item_id.clone(), version.unwrap_or(0))
+            });
+            // 未反映の差分（版 0）の許可は出さない：消費はしたので、束縛なしの扱い（開始不可）にする。
+            let unreflected = item.as_ref().is_some_and(|(_, version)| *version == 0);
+            if !unreflected {
+                self.scope_ok.insert(
+                    answer.request_id.clone(),
+                    ScopeStamp {
+                        generation: self.bindings.generation(),
+                        thread: self.thread_id.clone(),
+                        turn: consumed.turn.clone(),
+                        item,
+                    },
+                );
+            }
         }
         let human = match answer.choice {
             ApprovalChoice::AllowOnce => AttentionAnswer::Allow(deck_api::AllowAnswer {
@@ -1562,7 +1649,21 @@ impl ExecutorSession for CodexSession {
     fn writer_scope_ok(&self, request_id: &str, allow: bool) -> bool {
         // 消費済みの印があり、許可を出すなら範囲内として消費したものだけ。
         let stamped = self.bindings.is_consumed(request_id);
-        stamped && (!allow || self.scope_ok.contains(request_id))
+        if !allow {
+            return stamped;
+        }
+        // 許可は、消費時の束縛（世代・thread・turn・item・差分版）が今も同じ場合だけ。差分の更新通知は
+        // 同じセッションの排他の中で束縛を失効させるので、ここで食い違いを見つけられる。
+        stamped
+            && self.scope_ok.get(request_id).is_some_and(|stamp| {
+                stamp.generation == self.bindings.generation()
+                    && stamp.thread == self.thread_id
+                    && stamp.turn.is_some()
+                    && stamp.turn == self.current_turn
+                    && stamp.item.as_ref().is_none_or(|(item, version)| {
+                        self.patch_versions.get(item).copied() == Some(*version)
+                    })
+            })
     }
 
     fn recovery_target(&self) -> Option<RecoveryTarget> {
@@ -1583,5 +1684,61 @@ impl ExecutorSession for CodexSession {
 
     fn revoke_scope(&mut self, request_id: &str) {
         self.scope_ok.remove(request_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ww(extra: Value) -> Value {
+        let mut policy = json!({
+            "type": "workspaceWrite", "networkAccess": false, "writableRoots": ["/work/a"],
+            "excludeSlashTmp": true, "excludeTmpdirEnvVar": true,
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            if value.is_null() {
+                policy.as_object_mut().unwrap().remove(key);
+            } else {
+                policy[key] = value.clone();
+            }
+        }
+        policy
+    }
+
+    #[test]
+    fn workspace_write_requires_both_temp_exclusions_and_in_workspace_roots() {
+        let cwd = Path::new("/work");
+        let mode = SandboxMode::WorkspaceWrite;
+        assert!(sandbox_effective_ok(&ww(json!({})), mode, cwd));
+        for bad in [
+            json!({ "excludeSlashTmp": null }),
+            json!({ "excludeTmpdirEnvVar": null }),
+            json!({ "excludeSlashTmp": false }),
+            json!({ "excludeTmpdirEnvVar": false }),
+            json!({ "excludeSlashTmp": "true" }),
+            json!({ "excludeTmpdirEnvVar": 1 }),
+            json!({ "networkAccess": true }),
+            json!({ "writableRoots": ["/etc"] }),
+            json!({ "writableRoots": null }),
+        ] {
+            assert!(!sandbox_effective_ok(&ww(bad.clone()), mode, cwd), "{bad}");
+        }
+    }
+
+    #[test]
+    fn effective_cwd_must_be_the_requested_absolute_path() {
+        let cwd = Path::new("/work");
+        assert!(effective_cwd_ok(Some(&json!("/work")), cwd));
+        for bad in [
+            json!("/work/sub"),
+            json!("/other"),
+            json!("work"),
+            json!(7),
+            Value::Null,
+        ] {
+            assert!(!effective_cwd_ok(Some(&bad), cwd), "{bad}");
+        }
+        assert!(!effective_cwd_ok(None, cwd));
     }
 }

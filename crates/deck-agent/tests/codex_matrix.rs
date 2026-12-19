@@ -714,7 +714,7 @@ fn direct_session(faults: CodexFaults) -> (Box<dyn ExecutorSession>, String, Str
     session.line(r#"{"id":1,"result":{"userAgent":"codex/0.177.4"}}"#, now);
     session.line(r#"{"id":2,"result":{"account":{"type":"chatgpt"}}}"#, now);
     session.line(
-        r#"{"id":3,"result":{"thread":{"id":"th1"},"approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":false},"approvalsReviewer":"user"}}"#,
+        r#"{"id":3,"result":{"thread":{"id":"th1"},"cwd":"/work","approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":false},"approvalsReviewer":"user"}}"#,
         now,
     );
     assert_eq!(session.readiness(), deck_agent::Readiness::Ready);
@@ -1308,12 +1308,8 @@ fn completion_of_another_thread_or_turn_neither_settles_the_target_nor_starts_th
     let completed = |thread: &str, turn: &str| {
         json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}}).to_string()
     };
-    // 別スレッド・別ターン・ターンID無しの完了：元ターンの終了の証拠にならず、キューも起動しない。
-    for line in [
-        completed("other", "tu1"),
-        completed("th1", "stale"),
-        json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"status":"completed"}}}).to_string(),
-    ] {
+    // 別スレッド・別ターンの完了：元ターンの終了の証拠にならず、キューも起動しない。
+    for line in [completed("other", "tu1"), completed("th1", "stale")] {
         let out = s.line(&line, now);
         assert!(
             !out.replies.iter().any(|r| r.contains("turn/start")),
@@ -1356,5 +1352,69 @@ fn reaping_rejects_new_input_and_sends_no_turn_start() {
         w.count_method("turn/start"),
         before,
         "turn/start を送らない"
+    );
+}
+
+#[test]
+fn false_positive_turn_end_rejects_the_session_and_never_settles_the_target() {
+    let now = ts(T0);
+    let bad = [
+        // thread ID 欠落・ターン ID 欠落・status 欠落・終わっていない status・未知の status。
+        json!({"method":"turn/completed","params":{"turn":{"id":"tu1","status":"completed"}}}),
+        json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"status":"completed"}}}),
+        json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"tu1"}}}),
+        json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"tu1","status":"inProgress"}}}),
+        json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"tu1","status":"done"}}}),
+    ];
+    for line in bad {
+        let (mut s, _id, _fp) = direct_session(CodexFaults::default());
+        s.line(&started("tu1"), now);
+        s.interrupt_target("r", &target(Some("tu1")), now).unwrap();
+        let out = s.line(&line.to_string(), now);
+        assert!(s.fatal(), "偽陽性の終了通知は契約違反: {line}");
+        assert_eq!(s.readiness(), deck_agent::Readiness::Rejected, "{line}");
+        assert!(!s.target_settled(&target(Some("tu1"))), "{line}");
+        assert!(
+            !out.replies.iter().any(|r| r.contains("turn/start")),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn switching_to_another_turn_does_not_lift_the_recovery_hold_without_the_original_end() {
+    let now = ts(T0);
+    let (mut s, _id, _fp) = direct_session(CodexFaults::default());
+    s.line(&started("tu1"), now);
+    s.interrupt_target("r", &target(Some("tu1")), now).unwrap();
+    s.send("next", &[], deck_api::TurnId("d2".into()), now)
+        .unwrap();
+    // 元のターンの終端なしに、別のターンへ切り替わる。そのターンが終わっても、元の終端証拠にはならない。
+    s.line(&started("tu2"), now);
+    assert!(s.busy(), "回収中は、別のターンへ切り替わっても止めたまま");
+    let out = s.line(
+        &json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"tu2","status":"completed"}}}).to_string(),
+        now,
+    );
+    assert!(!s.target_settled(&target(Some("tu1"))));
+    assert!(s.busy(), "元のターンの終端が無い間は、新規入力を通さない");
+    assert!(!out.replies.iter().any(|r| r.contains("turn/start")));
+    let out = s
+        .send("later", &[], deck_api::TurnId("d3".into()), now)
+        .unwrap();
+    assert!(out.0, "回収中の入力はキューへ（起動しない）");
+    assert!(!out.1.replies.iter().any(|r| r.contains("turn/start")));
+    // 元のターンの終端（thread・ターン ID・終端 status）で初めて解ける。
+    let out = s.line(
+        &json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"tu1","status":"interrupted"}}}).to_string(),
+        now,
+    );
+    assert!(s.target_settled(&target(Some("tu1"))));
+    assert_eq!(
+        out.replies
+            .iter()
+            .filter(|r| r.contains("turn/start"))
+            .count(),
+        1
     );
 }
