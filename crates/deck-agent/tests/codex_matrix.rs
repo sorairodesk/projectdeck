@@ -714,7 +714,7 @@ fn direct_session(faults: CodexFaults) -> (Box<dyn ExecutorSession>, String, Str
     session.line(r#"{"id":1,"result":{"userAgent":"codex/0.177.4"}}"#, now);
     session.line(r#"{"id":2,"result":{"account":{"type":"chatgpt"}}}"#, now);
     session.line(
-        r#"{"id":3,"result":{"thread":{"id":"th1"},"approvalPolicy":"on-request","sandbox":{"type":"readOnly"},"approvalsReviewer":"user"}}"#,
+        r#"{"id":3,"result":{"thread":{"id":"th1"},"approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":false},"approvalsReviewer":"user"}}"#,
         now,
     );
     assert_eq!(session.readiness(), deck_agent::Readiness::Ready);
@@ -770,7 +770,7 @@ fn session_level_duplicates_before_the_writer_consume_exactly_once_in_every_dire
     // 人回答が先着（writer 待機中）：後着の人回答・期限処理は既消費。消費は1、後着の副作用は0。
     let (mut s, id, fp) = direct_session(CodexFaults::default());
     let plan = s.answer_approval(&ans(&id, &fp, 1), now).unwrap();
-    assert!(matches!(&plan, ApprovalAnswerPlan::Reply { output } if output.replies.len() == 1));
+    assert!(matches!(&plan, ApprovalAnswerPlan::Reply { output, .. } if output.replies.len() == 1));
     assert_eq!(s.consumed_stamps(), 1);
     assert_eq!(
         s.answer_approval(&ans(&id, &fp, 1), now).unwrap_err(),
@@ -785,7 +785,7 @@ fn session_level_duplicates_before_the_writer_consume_exactly_once_in_every_dire
     // 期限処理が先着：後着の期限処理・人回答は既消費。
     let (mut s, id, fp) = direct_session(CodexFaults::default());
     let plan = s.expire_approval(&exp(&id, &fp, 1), now).unwrap();
-    assert!(matches!(&plan, ExpiryPlan::Decline { output } if output.replies.len() == 1));
+    assert!(matches!(&plan, ExpiryPlan::Decline { output, .. } if output.replies.len() == 1));
     assert_eq!(s.consumed_stamps(), 1);
     assert_eq!(
         s.expire_approval(&exp(&id, &fp, 1), now).unwrap_err(),

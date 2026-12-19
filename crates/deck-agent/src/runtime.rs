@@ -228,7 +228,7 @@ where
             match machine.answer_approval(&answer, now_ts) {
                 Ok(plan) => {
                     let output = match &plan {
-                        ApprovalAnswerPlan::Reply { output }
+                        ApprovalAnswerPlan::Reply { output, .. }
                         | ApprovalAnswerPlan::Interrupt { output, .. } => output,
                     };
                     track_events(&sup.open, &output.events);
@@ -282,7 +282,7 @@ where
                     recovery,
                 ))
             }
-            ApprovalAnswerPlan::Reply { output } => {
+            ApprovalAnswerPlan::Reply { output, target } => {
                 emit(&self.events, output.events, output.spans);
                 let allow = answer.choice == crate::ApprovalChoice::AllowOnce;
                 // writer 直前の期限検査は人回答の返信にだけ適用する。
@@ -293,11 +293,8 @@ where
                     Some(answer.deadline),
                     &output.replies,
                 );
-                let target = lock(&sup.machine).recovery_target();
-                let recover = |interrupt_ok: bool| match &target {
-                    Some(target) => start_recovery(&sup, target, interrupt_ok),
-                    None => ApprovalRecovery::Reaping,
-                };
+                // 回収先は承認の束縛が指す元のターン。書込み後に今のターンから取り直さない。
+                let recover = |interrupt_ok: bool| start_recovery(&sup, &target, interrupt_ok);
                 Ok(match written {
                     Written::Complete => outcome(
                         AnswerDelivery::Written,
@@ -348,7 +345,9 @@ where
             let result = machine.expire_approval(&expiry, now_ts);
             if let Ok(plan) = &result {
                 let output = match plan {
-                    ExpiryPlan::Decline { output } | ExpiryPlan::Interrupt { output, .. } => output,
+                    ExpiryPlan::Decline { output, .. } | ExpiryPlan::Interrupt { output, .. } => {
+                        output
+                    }
                 };
                 track_events(&sup.open, &output.events);
             }
@@ -378,16 +377,13 @@ where
                     recovery,
                 ))
             }
-            ExpiryPlan::Decline { output } => {
+            ExpiryPlan::Decline { output, target } => {
                 emit(&self.events, output.events, output.spans);
                 // 期限側の拒否には、世代・束縛・範囲の検査だけ（期限の検査は適用しない）。
                 let written =
                     self.write_approval(&sup, &expiry.request_id, false, None, &output.replies);
-                let target = lock(&sup.machine).recovery_target();
-                let recover = |interrupt_ok: bool| match &target {
-                    Some(target) => start_recovery(&sup, target, interrupt_ok),
-                    None => ApprovalRecovery::Reaping,
-                };
+                // 回収先は承認の束縛が指す元のターン。書込み後に今のターンから取り直さない。
+                let recover = |interrupt_ok: bool| start_recovery(&sup, &target, interrupt_ok);
                 use ExpiryDeliveryCause as C;
                 Ok(match written {
                     Written::Complete => expiry_outcome(
@@ -850,16 +846,17 @@ fn start_recovery<W: CliWriter + 'static>(
         }
         // 中断を送れなかった（不達）：待たずに世代回収へ切り替える。
     }
+    // 回収を始めた（子が終わったのは、こちらが始めた回収の結果かもしれない）。始める前に終わっていた場合だけが
+    // `AlreadyGone`（上で返した）なので、ここは常に `Reaping`。
     begin_reap(sup);
-    if child_gone(sup) {
-        ApprovalRecovery::AlreadyGone
-    } else {
-        ApprovalRecovery::Reaping
-    }
+    ApprovalRecovery::Reaping
 }
 
+/// 監督単位（直接の子と、同じプロセスグループの子孫）の全体が終わっている。親だけの終了では `true` にしない。
 fn child_gone<W: CliWriter>(sup: &Supervised<W>) -> bool {
-    lock(&sup.machine).exit_code().is_some() || matches!(lock(&sup.stdin).try_wait(), Ok(Some(_)))
+    let parent_gone = lock(&sup.machine).exit_code().is_some()
+        || matches!(lock(&sup.stdin).try_wait(), Ok(Some(_)));
+    parent_gone && lock(&sup.stdin).descendants_gone()
 }
 
 /// stdin を閉じ、猶予を過ぎたら kill して回収する（待つ間はロックを持たない）。一度だけ始める。
@@ -969,6 +966,12 @@ fn read_loop<R: CliReader, W: CliWriter>(mut stdout: R, sup: &Supervised<W>) {
                     track_events(&sup.open, &out.events);
                     emit(events, out.events, out.spans);
                     (out.replies, machine.fatal())
+                };
+                // 回収中は何も送らない（キュー済みターンの起動も含む）。元のターンの終了確認までは入力を止める。
+                let replies = if sup.reaping.load(Ordering::SeqCst) {
+                    Vec::new()
+                } else {
+                    replies
                 };
                 // 書けないのはプロセスが終わったときで、このあと stdout も閉じる。
                 if let Err(error) = write_lines(stdin, &replies) {

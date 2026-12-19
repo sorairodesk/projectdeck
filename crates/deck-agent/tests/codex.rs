@@ -97,6 +97,25 @@ fn missing_or_mismatched_policy_sandbox_rejects_and_sends_no_prompt() {
             Some("user"),
         ),
         (Some("on-request"), None, Some(json!({})), Some("user")),
+        // 実効範囲：networkAccess の有効・欠落・型違い、writableRoots の範囲外は拒否（read-only でも network は偽）。
+        (
+            Some("on-request"),
+            None,
+            Some(json!({ "type": "readOnly", "networkAccess": true })),
+            Some("user"),
+        ),
+        (
+            Some("on-request"),
+            None,
+            Some(json!({ "type": "readOnly" })),
+            Some("user"),
+        ),
+        (
+            Some("on-request"),
+            None,
+            Some(json!({ "type": "readOnly", "networkAccess": "false" })),
+            Some("user"),
+        ),
         // 承認の送り先：欠落・自動レビュー・旧名は拒否。
         (Some("on-request"), Some("readOnly"), None, None),
         (
@@ -430,7 +449,7 @@ fn file_change_approval_joins_the_item_paths_and_checks_the_scope() {
     let item = |id: &str, path: &str| {
         json!({
             "method": "item/started",
-            "params": { "threadId": "th1", "item": { "type": "fileChange", "id": id, "changes": [{ "path": path, "diff": "@@ -1 +1 @@\n-a\n+b" }] } },
+            "params": { "threadId": "th1", "item": { "type": "fileChange", "id": id, "changes": [{ "path": path, "kind": { "type": "update", "move_path": null }, "diff": "@@ -1 +1 @@\n-a\n+b" }] } },
         })
     };
     world.push_json(item("f1", "src/a.rs"));
@@ -666,7 +685,7 @@ fn file_change_fingerprint_binds_the_patch_content_not_only_the_path() {
     let mut h = Harness::new();
     let world = h.world();
     let item = |id: &str, diff: Option<&str>| {
-        let mut change = json!({ "path": "src/a.rs" });
+        let mut change = json!({ "path": "src/a.rs", "kind": { "type": "update", "move_path": null } });
         if let Some(d) = diff {
             change["diff"] = json!(d);
         }
@@ -696,5 +715,90 @@ fn file_change_fingerprint_binds_the_patch_content_not_only_the_path() {
     };
     assert!(allow(&mut h, 0).is_ok());
     assert_eq!(allow(&mut h, 2).unwrap_err().kind, K::AdapterFailure);
+    assert_eq!(world.decisions(), vec![(json!(1), "accept".to_string())]);
+}
+
+fn started_item(id: &str, changes: serde_json::Value) -> serde_json::Value {
+    json!({ "method": "item/started", "params": { "threadId": "th1", "item": { "type": "fileChange", "id": id, "changes": changes } } })
+}
+
+fn patch_request(rpc: i64, item: &str) -> serde_json::Value {
+    json!({ "id": rpc, "method": "item/fileChange/requestApproval",
+        "params": { "threadId": "th1", "turnId": "tu1", "itemId": item } })
+}
+
+#[test]
+fn patch_changes_are_all_type_checked_and_bound_to_source_destination_and_content() {
+    let mut h = Harness::new();
+    let world = h.world();
+    let ok = json!({ "path": "src/a.rs", "kind": { "type": "update", "move_path": null }, "diff": "-a\n+b" });
+    let cases = vec![
+        // 範囲内の1件だけ → 許可できる。
+        ("good", json!([ok])),
+        // 移動先が範囲外。
+        ("move_out", json!([{ "path": "src/a.rs", "kind": { "type": "update", "move_path": "../x.rs" }, "diff": "-a\n+b" }])),
+        // 移動先が文字列ではない。
+        ("move_type", json!([{ "path": "src/a.rs", "kind": { "type": "update", "move_path": 5 }, "diff": "-a\n+b" }])),
+        // 空 diff。
+        ("empty", json!([{ "path": "src/a.rs", "kind": { "type": "update", "move_path": null }, "diff": "" }])),
+        // 種別欠落・未知の種別。
+        ("no_kind", json!([{ "path": "src/a.rs", "diff": "-a" }])),
+        ("bad_kind", json!([{ "path": "src/a.rs", "kind": { "type": "weird" }, "diff": "-a" }])),
+        // 良い1件と欠落した1件：欠落を飛ばして許可してはならない。
+        ("one_missing", json!([ok, { "diff": "-a" }])),
+        ("one_not_object", json!([ok, 7])),
+    ];
+    for (n, (name, changes)) in cases.iter().enumerate() {
+        world.push_json(started_item(name, changes.clone()));
+        world.push_json(patch_request(n as i64 + 1, name));
+    }
+    let ids: Vec<(String, String)> = (0..cases.len()).map(|n| h.card(n)).collect();
+    for (n, (name, _)) in cases.iter().enumerate() {
+        let result = h
+            .runtime
+            .answer_approval(h.answer(&ids[n].0, &ids[n].1, ApprovalChoice::AllowOnce));
+        if *name == "good" {
+            assert!(result.is_ok(), "{name}");
+        } else {
+            assert_eq!(result.unwrap_err().kind, K::AdapterFailure, "{name}");
+        }
+    }
+    assert_eq!(world.decisions(), vec![(json!(1), "accept".to_string())]);
+}
+
+#[test]
+fn patch_update_revokes_the_old_approval_and_represents_the_latest_patch() {
+    let mut h = Harness::new();
+    let world = h.world();
+    let change = |diff: &str| json!([{ "path": "src/a.rs", "kind": { "type": "update", "move_path": null }, "diff": diff }]);
+    world.push_json(started_item("p1", change("-a\n+b")));
+    world.push_json(patch_request(1, "p1"));
+    let (old_id, old_fp) = h.card(0);
+    // 同じ内容の更新は旧承認のまま。
+    world.push_json(json!({ "method": "item/fileChange/patchUpdated",
+        "params": { "threadId": "th1", "turnId": "tu1", "itemId": "p1", "changes": change("-a\n+b") } }));
+    // 別スレッドの更新は読まない。
+    world.push_json(json!({ "method": "item/fileChange/patchUpdated",
+        "params": { "threadId": "other", "turnId": "tu1", "itemId": "p1", "changes": change("-a\n+OTHER") } }));
+    // 内容が変わった更新：旧承認は失効し、最新で出し直す。
+    world.push_json(json!({ "method": "item/fileChange/patchUpdated",
+        "params": { "threadId": "th1", "turnId": "tu1", "itemId": "p1", "changes": change("-a\n+DIFFERENT") } }));
+    let (new_id, new_fp) = h.card(1);
+    assert_eq!(h.cards().len(), 2, "同一内容・別スレッドでは出し直さない");
+    assert_ne!(old_id, new_id);
+    assert_ne!(old_fp, new_fp);
+    // 旧承認への回答は拒否され、元の要求には何も返さない。
+    assert!(
+        h.runtime
+            .answer_approval(h.answer(&old_id, &old_fp, ApprovalChoice::AllowOnce))
+            .is_err()
+    );
+    assert!(world.decisions().is_empty());
+    // 最新のパッチへの承認は元の RPC ID に1回だけ返る。
+    assert!(
+        h.runtime
+            .answer_approval(h.answer(&new_id, &new_fp, ApprovalChoice::AllowOnce))
+            .is_ok()
+    );
     assert_eq!(world.decisions(), vec![(json!(1), "accept".to_string())]);
 }

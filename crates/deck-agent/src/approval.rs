@@ -136,8 +136,11 @@ pub enum CancelUnrepresentable {
 /// `ExecutorSession::answer_approval` の成功値。
 #[derive(Debug)]
 pub enum ApprovalAnswerPlan {
-    /// 元 ID への返信1件。
-    Reply { output: crate::SessionOutput },
+    /// 元 ID への返信1件。`target` は承認の束縛が指す元の世代・ターン（送信後に今のターンから取り直さない）。
+    Reply {
+        output: crate::SessionOutput,
+        target: RecoveryTarget,
+    },
     /// 取消・拒否のどちらも表せない。承認 `replies` は空。中断の発行はランタイムのみ。
     Interrupt {
         output: crate::SessionOutput,
@@ -250,8 +253,11 @@ pub enum DeclineUnrepresentable {
 /// `ExecutorSession::expire_approval` の成功値。
 #[derive(Debug)]
 pub enum ExpiryPlan {
-    /// 元 ID への拒否1件。
-    Decline { output: crate::SessionOutput },
+    /// 元 ID への拒否1件。`target` は承認の束縛が指す元の世代・ターン。
+    Decline {
+        output: crate::SessionOutput,
+        target: RecoveryTarget,
+    },
     /// 拒否を表せない。`replies` は空。
     Interrupt {
         output: crate::SessionOutput,
@@ -364,6 +370,17 @@ pub(crate) struct PendingBinding {
     pub cancel_representable: bool,
     /// 拒否を表せる要求か。
     pub decline_representable: bool,
+    /// パッチ承認：更新通知（`item/fileChange/patchUpdated`）で旧承認を失効し、最新の内容で出し直すための記録。
+    pub reopen: Option<Reopen>,
+}
+
+/// パッチ承認の出し直しに必要な、元の要求の情報。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Reopen {
+    pub item_id: String,
+    pub grant_root: Option<String>,
+    /// 元の要求の対応値に `accept` があった。
+    pub accept_available: bool,
 }
 
 /// 消費済み印。セッション・世代・Deck 要求 ID・指紋と元 RPC 束縛の識別だけを持ち、返信本文は持たない。
@@ -512,6 +529,24 @@ impl ApprovalBindings {
         self.pending.drain().map(|(id, _)| id).collect()
     }
 
+    /// 指定の item に束縛された保留中の承認の Deck 要求 ID。
+    pub fn pending_for_item(&self, item_id: &str) -> Vec<String> {
+        self.pending
+            .iter()
+            .filter(|(_, b)| b.reopen.as_ref().is_some_and(|r| r.item_id == item_id))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub fn reopen_of(&self, request_id: &str) -> Option<Reopen> {
+        self.pending.get(request_id).and_then(|b| b.reopen.clone())
+    }
+
+    /// 保留束縛を、消費済み印を残さずに取り除く（旧承認の失効）。以後その ID への回答は束縛なしで拒否される。
+    pub fn revoke_pending(&mut self, request_id: &str) -> Option<PendingBinding> {
+        self.pending.remove(request_id)
+    }
+
     pub fn pending_ids(&self) -> Vec<String> {
         self.pending.keys().cloned().collect()
     }
@@ -533,6 +568,7 @@ mod tests {
             allow_in_scope: true,
             cancel_representable: true,
             decline_representable: true,
+            reopen: None,
         }
     }
 

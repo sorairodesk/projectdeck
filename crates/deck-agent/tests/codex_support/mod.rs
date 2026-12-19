@@ -124,7 +124,7 @@ impl World {
                 if let Some(raw) = &script.sandbox_raw {
                     result["sandbox"] = raw.clone();
                 } else if let Some(sandbox) = &script.sandbox {
-                    result["sandbox"] = json!({ "type": sandbox });
+                    result["sandbox"] = json!({ "type": sandbox, "networkAccess": false });
                 }
                 if let Some(reviewer) = &script.reviewer {
                     result["approvalsReviewer"] = json!(reviewer);

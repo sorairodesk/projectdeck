@@ -23,7 +23,7 @@ use deck_api::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::approval::{Admit, ApprovalBindings, ApprovalMethod, PendingBinding, RpcId};
+use crate::approval::{Admit, ApprovalBindings, ApprovalMethod, PendingBinding, Reopen, RpcId};
 use crate::{
     AgentError, ApprovalAnswer, ApprovalAnswerPlan, ApprovalAnswerSessionError, ApprovalChoice,
     ApprovalExpiry, ApprovalPolicy, CancelUnrepresentable, DeclineUnrepresentable, Executor,
@@ -166,6 +166,33 @@ fn sandbox_policy_type(sandbox: SandboxMode) -> &'static str {
         SandboxMode::ReadOnly => "readOnly",
         SandboxMode::WorkspaceWrite => "workspaceWrite",
         SandboxMode::DangerFullAccess => "dangerFullAccess",
+    }
+}
+
+/// 応答の `SandboxPolicy`（型付きオブジェクト）の実効値が、要求した方針と同じか。種別だけでなく、
+/// `networkAccess`（偽）と `writableRoots`（作業ディレクトリの内側だけ）を検査する。必須の欄の欠落・型違いは拒否する。
+fn sandbox_effective_ok(policy: &Value, mode: SandboxMode, cwd: &Path) -> bool {
+    let Some(object) = policy.as_object() else {
+        return false;
+    };
+    if object.get("type").and_then(Value::as_str) != Some(sandbox_policy_type(mode)) {
+        return false;
+    }
+    if object.get("networkAccess").and_then(Value::as_bool) != Some(false) {
+        return false; // 有効・欠落・非真偽値のいずれも不可。
+    }
+    match mode {
+        SandboxMode::ReadOnly => true,
+        SandboxMode::WorkspaceWrite => object
+            .get("writableRoots")
+            .and_then(Value::as_array)
+            .is_some_and(|roots| {
+                roots.iter().all(|root| {
+                    root.as_str()
+                        .is_some_and(|r| Path::new(r).is_absolute() && inside(cwd, r))
+                })
+            }),
+        SandboxMode::DangerFullAccess => false,
     }
 }
 
@@ -343,7 +370,9 @@ struct CodexSession {
     rpc_to_deck: HashMap<RpcId, String>,
     /// fileChange の item ごとの対象パス（関連 item からパッチと対象を結合する）。
     /// fileChange item の (対象パス, 変更内容の指紋)。パッチ本体と対象を結び付けて承認の指紋に使う。
-    file_items: HashMap<String, Vec<(String, Option<String>)>>,
+    file_items: HashMap<String, Vec<FileChange>>,
+    /// `turn/completed` で終了を確認できたターン（新しいものが後ろ。上限あり）。
+    completed_turns: Vec<String>,
     /// 回収で中断を送った元ターン。終了を確認するまで、新規入力もキュー済みターンも起動しない。
     recovering: Option<RecoveryTarget>,
     /// 許可の範囲内として消費した要求（writer 直前の範囲検査に使う）。
@@ -412,6 +441,7 @@ impl CodexSession {
             cards: HashMap::new(),
             rpc_to_deck: HashMap::new(),
             file_items: HashMap::new(),
+            completed_turns: Vec::new(),
             recovering: None,
             scope_ok: HashSet::new(),
             next_deck_request: 0,
@@ -582,11 +612,10 @@ impl CodexSession {
                     .and_then(|r| r.get("approvalPolicy"))
                     .and_then(Value::as_str);
                 // sandbox は型付きオブジェクト（{"type":"readOnly",…}）。文字列は固定版の形ではないので拒否する。
+                // 種別に加え、実効値（networkAccess・writableRoots・/tmp 系）も検査する。
                 let sandbox = result
                     .and_then(|r| r.get("sandbox"))
-                    .filter(|v| v.is_object())
-                    .and_then(|v| v.get("type"))
-                    .and_then(Value::as_str);
+                    .filter(|v| sandbox_effective_ok(v, self.sandbox, &self.cwd));
                 // 承認の送り先は人。欠落・不一致（自動レビュー等）は作業開始前に拒否する。
                 let reviewer = result
                     .and_then(|r| r.get("approvalsReviewer"))
@@ -598,7 +627,7 @@ impl CodexSession {
                 match (thread, policy, sandbox, reviewer) {
                     (Some(thread), Some(p), Some(s), Some(r))
                         if p == policy_str(self.policy)
-                            && s == sandbox_policy_type(self.sandbox)
+                            && s.is_object()
                             && r == APPROVALS_REVIEWER
                             && resumed_ok =>
                     {
@@ -654,6 +683,31 @@ impl CodexSession {
                 self.refresh(now, out);
             }
             "turn/completed" => {
+                // 別スレッドの完了通知は読まない。ターン ID があれば、終了の証拠として記録する。
+                if let Some(thread) = params.get("threadId").and_then(Value::as_str)
+                    && Some(thread) != self.thread_id.as_deref()
+                {
+                    return;
+                }
+                let completed = params.pointer("/turn/id").and_then(Value::as_str);
+                if let Some(turn) = completed {
+                    self.completed_turns.push(turn.to_string());
+                    if self.completed_turns.len() > 64 {
+                        self.completed_turns.remove(0);
+                    }
+                }
+                // 今のターン以外（古い・別のターン）の完了では、今のターンの状態を動かさない。ターン ID が
+                // 無い通知は、回収中は元のターンの終了の証拠にならないので無視する。
+                let matches_current = match (completed, &self.current_turn) {
+                    (Some(turn), Some(current)) => turn == current.0,
+                    (Some(_), None) => false,
+                    (None, _) => !self.recovery_open(),
+                };
+                if !matches_current {
+                    self.settle_state();
+                    self.refresh(now, out);
+                    return;
+                }
                 let status = params
                     .pointer("/turn/status")
                     .and_then(Value::as_str)
@@ -685,36 +739,25 @@ impl CodexSession {
                 if item.get("type").and_then(Value::as_str) == Some("fileChange")
                     && let Some(id) = item.get("id").and_then(Value::as_str)
                 {
-                    let paths = item
-                        .get("changes")
-                        .and_then(Value::as_array)
-                        .map(|changes| {
-                            changes
-                                .iter()
-                                .filter_map(|c| {
-                                    let path = c.get("path").and_then(Value::as_str)?;
-                                    // 変更内容（diff 本体と種別）の指紋。diff が無い・空なら照合できないので None。
-                                    let digest = c
-                                        .get("diff")
-                                        .and_then(Value::as_str)
-                                        .filter(|d| !d.is_empty())
-                                        .map(|d| {
-                                            let kind = c
-                                                .get("kind")
-                                                .map(Value::to_string)
-                                                .unwrap_or_default();
-                                            fingerprint(&["change", path, &kind, d])
-                                        });
-                                    Some((path.to_string(), digest))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    self.file_items.insert(id.to_string(), paths);
+                    self.update_file_item(id, item.get("changes"), now, out);
+                }
+            }
+            // パッチの更新：旧承認を失効し、最新のパッチで出し直す。別スレッドの通知は読まない。
+            "item/fileChange/patchUpdated" => {
+                if params.get("threadId").and_then(Value::as_str) == self.thread_id.as_deref()
+                    && let Some(id) = params.get("itemId").and_then(Value::as_str)
+                {
+                    self.update_file_item(id, params.get("changes"), now, out);
                 }
             }
             "item/completed" => {
                 let item = &params["item"];
+                if item.get("type").and_then(Value::as_str) == Some("fileChange")
+                    && let Some(id) = item.get("id").and_then(Value::as_str)
+                    && item.get("changes").is_some()
+                {
+                    self.update_file_item(id, item.get("changes"), now, out);
+                }
                 if item.get("type").and_then(Value::as_str) == Some("agentMessage")
                     && let Some(text) = item.get("text").and_then(Value::as_str)
                 {
@@ -781,14 +824,8 @@ impl CodexSession {
             }
             return;
         }
-        self.next_deck_request += 1;
-        let request_id = format!(
-            "cx{}-{}",
-            self.bindings.generation().0,
-            self.next_deck_request
-        );
         let binding = PendingBinding {
-            rpc_id: rpc.clone(),
+            rpc_id: rpc,
             turn: params
                 .get("turnId")
                 .and_then(Value::as_str)
@@ -798,7 +835,38 @@ impl CodexSession {
             allow_in_scope: allow_in_scope && decisions.iter().any(|d| d == "accept"),
             cancel_representable: decisions.iter().any(|d| d == "cancel"),
             decline_representable: decisions.iter().any(|d| d == "decline"),
+            reopen: (kind == ApprovalMethod::FileChange).then(|| Reopen {
+                item_id: params
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                grant_root: params
+                    .get("grantRoot")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                accept_available: decisions.iter().any(|d| d == "accept"),
+            }),
         };
+        self.open_card(binding, kind, summary, now, out);
+    }
+
+    /// 束縛を登録し、判断待ち（カード）を開く。出し直しにも使う。
+    fn open_card(
+        &mut self,
+        binding: PendingBinding,
+        kind: ApprovalMethod,
+        summary: String,
+        now: Timestamp,
+        out: &mut SessionOutput,
+    ) {
+        let rpc = binding.rpc_id.clone();
+        self.next_deck_request += 1;
+        let request_id = format!(
+            "cx{}-{}",
+            self.bindings.generation().0,
+            self.next_deck_request
+        );
         self.bindings.insert(request_id.clone(), binding);
         self.rpc_to_deck.insert(rpc, request_id.clone());
         let attention = AttentionId(format!("permission:{}:{request_id}", self.session.id));
@@ -875,24 +943,68 @@ impl CodexSession {
             }
             ApprovalMethod::FileChange => {
                 let item = params.get("itemId").and_then(Value::as_str).unwrap_or("");
-                let changes = self.file_items.get(item).cloned().unwrap_or_default();
                 let grant = params.get("grantRoot").and_then(Value::as_str);
-                let root_ok = grant.is_none_or(|root| inside(&self.cwd, root));
-                // 関連 item からパッチ本体と対象を結合できない（変更内容の指紋が無い）、または範囲が不明なら許可不可。
-                let ok = !changes.is_empty()
-                    && root_ok
-                    && changes
-                        .iter()
-                        .all(|(p, digest)| digest.is_some() && inside(&self.cwd, p));
-                let mut parts = vec!["fileChange"];
-                for (path, digest) in &changes {
-                    parts.push(path);
-                    parts.push(digest.as_deref().unwrap_or(""));
-                }
-                parts.push(grant.unwrap_or(""));
-                let paths: Vec<&str> = changes.iter().map(|(p, _)| p.as_str()).collect();
-                (fingerprint(&parts), ok, decisions, paths.join("\n"))
+                let (fingerprint, ok, summary) = self.file_change_view(item, grant);
+                (fingerprint, ok, decisions, summary)
             }
+        }
+    }
+
+    /// パッチ承認の (指紋, 許可境界内か, 表示用の要約)。変更を全件型検査し、元・移動先・内容を同じ指紋に束縛する。
+    /// 1件でも欠落・不明・空 diff・範囲外があれば、一括で許可しない。
+    fn file_change_view(&self, item: &str, grant: Option<&str>) -> (String, bool, String) {
+        let changes = self.file_items.get(item).cloned().unwrap_or_default();
+        let root_ok = grant.is_none_or(|root| inside(&self.cwd, root));
+        let ok = !changes.is_empty() && root_ok && changes.iter().all(|c| c.valid);
+        let mut parts = vec!["fileChange"];
+        for change in &changes {
+            parts.push(&change.digest);
+        }
+        parts.push(grant.unwrap_or(""));
+        let summary: Vec<String> = changes.iter().map(FileChange::label).collect();
+        (fingerprint(&parts), ok, summary.join("\n"))
+    }
+
+    /// item の変更一覧を（再）登録する。内容が変わったら、その item に束縛された保留中の承認を失効し、
+    /// 最新の内容で出し直す（旧 ID への回答は束縛なしで拒否される）。
+    fn update_file_item(
+        &mut self,
+        item: &str,
+        changes: Option<&Value>,
+        now: Timestamp,
+        out: &mut SessionOutput,
+    ) {
+        let parsed = parse_file_changes(changes, &self.cwd);
+        self.file_items.insert(item.to_string(), parsed);
+        for request_id in self.bindings.pending_for_item(item) {
+            let Some(reopen) = self.bindings.reopen_of(&request_id) else {
+                continue;
+            };
+            let (fingerprint, ok, summary) =
+                self.file_change_view(item, reopen.grant_root.as_deref());
+            if self.bindings.fingerprint_of(&request_id).as_deref() == Some(fingerprint.as_str()) {
+                continue; // 内容が同じなら、旧承認のまま。
+            }
+            let Some(old) = self.bindings.revoke_pending(&request_id) else {
+                continue;
+            };
+            if let Some(card) = self.cards.remove(&request_id) {
+                out.events
+                    .push(DeckEvent::AttentionResolved(AttentionResolved {
+                        id: card.attention,
+                        status: AttentionStatus::Dismissed,
+                        answer: None,
+                        resolved_at: now,
+                        resolution: None,
+                    }));
+            }
+            self.rpc_to_deck.remove(&old.rpc_id);
+            let binding = PendingBinding {
+                fingerprint,
+                allow_in_scope: ok && reopen.accept_available,
+                ..old
+            };
+            self.open_card(binding, ApprovalMethod::FileChange, summary, now, out);
         }
     }
 
@@ -1015,6 +1127,67 @@ fn fingerprint(parts: &[&str]) -> String {
         .finalize()
         .iter()
         .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// パッチ承認の変更1件。`digest` は元の変更（元・移動先・種別・diff を含む JSON 全体）の指紋。
+#[derive(Debug, Clone)]
+struct FileChange {
+    path: String,
+    moved_to: Option<String>,
+    digest: String,
+    /// 型検査を通り、対象（元・移動先）が作業範囲内で、diff が非空。1件でも偽なら承認全体を許可しない。
+    valid: bool,
+}
+
+impl FileChange {
+    fn label(&self) -> String {
+        match &self.moved_to {
+            Some(to) => format!("{} -> {to}", self.path),
+            None => self.path.clone(),
+        }
+    }
+}
+
+/// 公式 `FileUpdateChange`（`path`・`kind`・`diff`）の全件の型検査。`changes` が配列でなければ空（許可不可）。
+/// 空の diff は実機の契約が確認できるまで許可不可にする。移動先は `kind.move_path`（`movePath`）。
+fn parse_file_changes(changes: Option<&Value>, cwd: &Path) -> Vec<FileChange> {
+    let Some(list) = changes.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    list.iter()
+        .map(|change| {
+            let path = change.get("path").and_then(Value::as_str);
+            let diff_ok = change
+                .get("diff")
+                .and_then(Value::as_str)
+                .is_some_and(|d| !d.is_empty());
+            let kind = change.get("kind").filter(|k| k.is_object());
+            let kind_type = kind.and_then(|k| k.get("type")).and_then(Value::as_str);
+            let kind_ok = matches!(kind_type, Some("add" | "delete" | "update"));
+            let moved = kind
+                .and_then(|k| k.get("move_path").or_else(|| k.get("movePath")))
+                .filter(|m| !m.is_null());
+            // 移動先は文字列で、作業範囲内。型が違う値は不明として許可しない。
+            let (moved_to, moved_ok) = match moved {
+                None => (None, true),
+                Some(Value::String(to)) => (
+                    Some(to.clone()),
+                    kind_type == Some("update") && inside(cwd, to),
+                ),
+                Some(_) => (None, false),
+            };
+            let valid = path.is_some_and(|p| !p.is_empty() && inside(cwd, p))
+                && diff_ok
+                && kind_ok
+                && moved_ok;
+            FileChange {
+                path: path.unwrap_or("").to_string(),
+                moved_to,
+                digest: fingerprint(&["change", &change.to_string()]),
+                valid,
+            }
+        })
         .collect()
 }
 
@@ -1149,8 +1322,16 @@ impl ExecutorSession for CodexSession {
     }
 
     /// 対象のターンが今のターンでなくなった（終了・別ターン・別世代）なら終端。別のターンの busy は見ない。
+    /// 別の世代の対象は、今の世代の状態では待たない。同じ世代では、元のターンの完了通知（ターン ID 付き）を
+    /// 受けたときだけ終端（別のターンが始まっただけでは、元のターンの終了の証拠にならない）。
     fn target_settled(&self, target: &RecoveryTarget) -> bool {
-        !self.is_current_target(target)
+        if target.generation != self.bindings.generation() || target.session_id != self.session.id {
+            return true;
+        }
+        match &target.turn_id {
+            Some(turn) => self.completed_turns.iter().any(|t| *t == turn.0),
+            None => true,
+        }
     }
 
     fn line(&mut self, line: &str, now: Timestamp) -> SessionOutput {
@@ -1305,7 +1486,8 @@ impl ExecutorSession for CodexSession {
         match reply {
             Reply::Decision(decision) => {
                 output.replies.push(rpc_reply(&consumed.rpc_id, decision));
-                Ok(ApprovalAnswerPlan::Reply { output })
+                let target = self.target(consumed.turn);
+                Ok(ApprovalAnswerPlan::Reply { output, target })
             }
             Reply::Unrepresentable => Ok(ApprovalAnswerPlan::Interrupt {
                 output,
@@ -1350,7 +1532,8 @@ impl ExecutorSession for CodexSession {
         );
         if binding.decline_representable {
             output.replies.push(rpc_reply(&consumed.rpc_id, "decline"));
-            Ok(ExpiryPlan::Decline { output })
+            let target = self.target(consumed.turn);
+            Ok(ExpiryPlan::Decline { output, target })
         } else {
             Ok(ExpiryPlan::Interrupt {
                 output,

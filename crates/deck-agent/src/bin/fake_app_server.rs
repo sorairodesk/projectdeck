@@ -48,7 +48,7 @@ fn main() {
             Some("thread/start" | "thread/resume") => {
                 let mut result = json!({
                     "thread": { "id": "th1" },
-                    "sandbox": { "type": "readOnly" },
+                    "sandbox": { "type": "readOnly", "networkAccess": false },
                     "approvalsReviewer": "user",
                 });
                 if mode != "bad_policy" {
