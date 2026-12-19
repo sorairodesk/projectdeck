@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, TurnId};
 
 use crate::{
-    AgentError, AgentRuntime, CliChild, CliLauncher, CliReader, CliWriter, ExecutorSession,
+    AgentError, AgentRuntime, CliLauncher, CliReader, CliWriter, ExecutorSession,
     ExitProof, ImageInput, LaunchSpec, Observation, PermissionDecision, ProcessCliLauncher,
     ProcessExit, Registration, SessionOutput, StartFrom, StartedSession, StopPort, Supervisor,
     scope_digest,
@@ -171,54 +171,92 @@ where
             self.sessions.remove(&id);
         }
         spec.session_id = Some(id.clone());
-        // 子を起こす前に、停止ポートで席を取る（#773）。フェンスが閉じている・ポートが閉じているときは、
-        // 子を起こさずに断る（CLI の版の問い合わせも走らせない）。監督者の登録は、子を起こしたあと、開始の
-        // 出来事と最初の発言の前に行う。
-        let reservation = match &self.stop_port {
-            Some(port) => Some(
-                port.reserve(&id.0, &scope_digest(&[&spec.cwd.to_string_lossy(), &id.0]))
+        // 開始前ゲート（#773）：実行役（CLI の版の問い合わせ・起動）を動かす前に、停止ポートで席を取り、
+        // 子のいない監督者を登録する。フェンスが閉じている・ポートが閉じているときは、何も動かさずに断る。
+        // 子の起動は、登録の中のゲート（`GatedSupervisor`）のロックの下で、フェンスを確かめてから行う。
+        // 登録後に停止の要求が来ても、子の起動前なら「起動しない」で確定し、起動後なら通常の回収になる。
+        let gate = match &self.stop_port {
+            Some(port) => {
+                let reservation = port
+                    .reserve(&id.0, &scope_digest(&[&spec.cwd.to_string_lossy(), &id.0]))
                     .map_err(|error| {
                         AgentError::Spawn(format!("bot_pause_stop_registration_failed: {error:?}"))
-                    })?,
-            ),
+                    })?;
+                let gate = Arc::new(GatedSupervisor {
+                    slot: Mutex::new(Slot::Waiting),
+                    events: self.events.clone(),
+                    grace: self.close_grace,
+                });
+                let registration = Registration {
+                    execution_id: id.0.clone(),
+                    role: format!("{:?}", spec.role).to_ascii_lowercase(),
+                    scope_digest: scope_digest(&[&spec.cwd.to_string_lossy(), &id.0]),
+                    supervisor: Arc::clone(&gate) as Arc<dyn Supervisor>,
+                };
+                // 子はまだいない。登録できなければ何も起動せずに断る。
+                reservation.activate(registration).map_err(|error| {
+                    AgentError::Spawn(format!("bot_pause_stop_registration_failed: {error:?}"))
+                })?;
+                Some(gate)
+            }
             None => None,
         };
-        // 起動する CLI の版（#225 の③）。読めなくても起動は止めない。
-        let version = self.launcher.cli_version(&spec);
-        let CliChild { pid, stdin, stdout } = self.launcher.launch(&spec)?;
-        let stdin = Arc::new(Mutex::new(stdin));
-        let mut machine =
-            self.launcher
-                .executor()
-                .session(&spec, id.clone(), spec.host_or(&self.host), pid);
-        if let Some(version) = &version {
-            machine.note_cli_version(version.clone());
-        }
-        let started = machine.started(now());
-        let machine = Arc::new(Mutex::new(machine));
-        if let Some(reservation) = reservation {
-            let supervisor = Arc::new(ChildSupervisor {
-                stdin: Arc::clone(&stdin),
-                machine: Arc::clone(&machine),
-                events: self.events.clone(),
-                grace: self.close_grace,
-            });
-            let registration = Registration {
-                execution_id: id.0.clone(),
-                role: format!("{:?}", spec.role).to_ascii_lowercase(),
-                scope_digest: scope_digest(&[&spec.cwd.to_string_lossy(), &id.0]),
-                supervisor,
-            };
-            if let Err(error) = reservation.activate(registration) {
-                // 開始の出来事と最初の発言を出す前なので、準備した子（グループごと）を回収して起動を断る。
-                let mut child = lock(&stdin);
-                let _ = child.kill_group();
-                let _ = child.wait();
-                return Err(AgentError::Spawn(format!(
-                    "bot_pause_stop_registration_failed: {error:?}"
-                )));
+        let (pid, stdin, stdout, machine) = {
+            // ゲートのロックを持ったまま、フェンスの確認と起動を行う（停止の要求はこのロックを待つ）。
+            let mut slot = gate.as_ref().map(|gate| lock(&gate.slot));
+            if let (Some(slot), Some(port)) = (slot.as_mut(), &self.stop_port) {
+                let refuse = if !matches!(**slot, Slot::Waiting) {
+                    Some("起動前に停止された")
+                } else if port.is_fenced() {
+                    Some("Fenced")
+                } else {
+                    None
+                };
+                if let Some(reason) = refuse {
+                    // 子は起こしていない。起動しなかったことで確定して外す。
+                    **slot = Slot::Cancelled;
+                    port.retire(&id.0, NEVER_LAUNCHED);
+                    return Err(AgentError::Spawn(format!(
+                        "bot_pause_stop_registration_failed: {reason}"
+                    )));
+                }
             }
+            match self.launcher.launch(&spec) {
+                Ok(child) => {
+                    let stdin = Arc::new(Mutex::new(child.stdin));
+                    let machine: Arc<Mutex<Box<dyn ExecutorSession>>> =
+                        Arc::new(Mutex::new(self.launcher.executor().session(
+                            &spec,
+                            id.clone(),
+                            spec.host_or(&self.host),
+                            child.pid,
+                        )));
+                    if let (Some(slot), Some(gate)) = (slot.as_mut(), gate.as_ref()) {
+                        **slot = Slot::Attached(Arc::new(ChildSupervisor {
+                            stdin: Arc::clone(&stdin),
+                            machine: Arc::clone(&machine),
+                            events: gate.events.clone(),
+                            grace: gate.grace,
+                        }));
+                    }
+                    (child.pid, stdin, child.stdout, machine)
+                }
+                Err(error) => {
+                    // 起動に失敗した＝子は存在しない。起動しなかったことで確定して外す。
+                    if let (Some(slot), Some(port)) = (slot.as_mut(), &self.stop_port) {
+                        **slot = Slot::Cancelled;
+                        port.retire(&id.0, NEVER_LAUNCHED);
+                    }
+                    return Err(error);
+                }
+            }
+        };
+        // 起動する CLI の版（#225 の③）。登録後に問い合わせる。読めなくても起動は止めない。
+        let version = self.launcher.cli_version(&spec);
+        if let Some(version) = &version {
+            lock(&machine).note_cli_version(version.clone());
         }
+        let started = lock(&machine).started(now());
         emit(&self.events, started.events, started.spans);
         let reader = {
             let stdin = Arc::clone(&stdin);
@@ -324,6 +362,72 @@ where
 
     fn executor_name(&self) -> &'static str {
         self.launcher.executor().name()
+    }
+}
+
+/// 子を一度も起こさなかった実行の証明。プロセスグループは存在しない（0）が、起動しなかったことは
+/// ゲートのロックの下で確定している。
+const NEVER_LAUNCHED: ExitProof = ExitProof {
+    process_group: 0,
+    descendants_gone: true,
+};
+
+enum Slot<W> {
+    /// 登録済みで、子はまだ起こしていない。
+    Waiting,
+    /// 起動前に取り消した（停止の要求、フェンス、起動の失敗）。以後も子は起こさない。
+    Cancelled,
+    /// 子を起こして、監督者を結び付けた。
+    Attached(Arc<ChildSupervisor<W>>),
+}
+
+/// 子を起こす前に登録する監督者（開始前ゲート）。起動前に停止の要求が来たら「起動しない」で確定し、
+/// 起動後なら子の監督者へ委ねる。
+struct GatedSupervisor<W> {
+    slot: Mutex<Slot<W>>,
+    events: Sinks,
+    grace: Duration,
+}
+
+impl<W> GatedSupervisor<W> {
+    fn attached(&self) -> Option<Arc<ChildSupervisor<W>>> {
+        match &*lock(&self.slot) {
+            Slot::Attached(child) => Some(Arc::clone(child)),
+            _ => None,
+        }
+    }
+}
+
+impl<W: CliWriter + 'static> Supervisor for GatedSupervisor<W> {
+    fn interrupt(&self) -> Result<(), String> {
+        match self.attached() {
+            Some(child) => child.interrupt(),
+            None => Err("子がまだ起動していない".into()),
+        }
+    }
+
+    fn terminate_and_reap(&self) -> Result<(), String> {
+        {
+            let mut slot = lock(&self.slot);
+            if matches!(*slot, Slot::Waiting) {
+                *slot = Slot::Cancelled;
+            }
+        }
+        match self.attached() {
+            Some(child) => child.terminate_and_reap(),
+            None => Ok(()),
+        }
+    }
+
+    fn observe(&self) -> Observation {
+        match &*lock(&self.slot) {
+            Slot::Attached(child) => {
+                let child = Arc::clone(child);
+                child.observe()
+            }
+            Slot::Cancelled => Observation::ExitedAndReaped(NEVER_LAUNCHED),
+            Slot::Waiting => Observation::Alive,
+        }
     }
 }
 
@@ -517,4 +621,49 @@ pub(crate) fn new_uuid() -> Result<String, AgentError> {
         &hex[16..20],
         &hex[20..]
     ))
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    struct NoChild;
+    impl CliWriter for NoChild {
+        fn write_line(&mut self, _: &str) -> Result<(), crate::AgentError> {
+            Ok(())
+        }
+        fn close_stdin(&mut self) -> Result<(), crate::AgentError> {
+            Ok(())
+        }
+        fn kill(&mut self) -> Result<(), crate::AgentError> {
+            Ok(())
+        }
+        fn try_wait(&mut self) -> Result<Option<ProcessExit>, crate::AgentError> {
+            Ok(None)
+        }
+        fn wait(&mut self) -> Result<ProcessExit, crate::AgentError> {
+            Ok(ProcessExit { code: None })
+        }
+    }
+
+    fn gate() -> GatedSupervisor<NoChild> {
+        let (events, _spans) = mpsc::channel();
+        let (spans, _rx) = mpsc::channel();
+        GatedSupervisor {
+            slot: Mutex::new(Slot::Waiting),
+            events: Sinks { events, spans },
+            grace: Duration::from_millis(10),
+        }
+    }
+
+    #[test]
+    fn a_stop_before_the_launch_cancels_it_and_proves_nothing_was_started() {
+        let gate = gate();
+        // 子がいない間は、実終了の証拠にしない（これから起動するかもしれない）。
+        assert_eq!(gate.observe(), Observation::Alive);
+        gate.terminate_and_reap().unwrap();
+        // 取り消したあとは「起動しなかった」で確定する。起動の側は Waiting でなければ起こさない。
+        assert!(matches!(*lock(&gate.slot), Slot::Cancelled));
+        assert_eq!(gate.observe(), Observation::ExitedAndReaped(NEVER_LAUNCHED));
+    }
 }
