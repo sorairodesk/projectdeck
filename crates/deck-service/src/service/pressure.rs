@@ -9,8 +9,9 @@
 //!   監査には主体の `id` を使い、再送では保存した応答の範囲を今の閲覧権限で確かめ直してから返す。
 //! - 競合：設定の世代と実効旧上限は、読んだ値をそのまま保存のトランザクションに渡し、そこで照合する
 //!   （`PressureCommit::expect`）。読んだあとに変わっていれば何も書かない。
-//! - 生成の予約：接続した producer は、Dot への Todo の Track の知らせ（`todo_notice`）だけ。enforce のとき
-//!   だけ予約を積み（`pressure_admit.rs`）、`reserved_count` と `admission_count` に入る。調査・探索（survey）、
+//! - 生成の予約：接続した producer は、Dot への Todo の Track の知らせ（`todo_notice`）だけで、この経路は
+//!   起動・判断の ID に結べないので予約を新しく積まない（`pressure_admit.rs`）。以前の版が積んだ予約は隔離して
+//!   解放せず、`reserved_count`（有効＋隔離中）と `admission_count` に入る。調査・探索（survey）、
 //!   Track の自動開始、同時稼働数の上限は未接続（`not_supported`）で、初回生成の件数と同時稼働数は欠測。
 //!   緊急割込みは `pressure_admit.rs` の `Service::present_emergency`。
 
@@ -928,21 +929,16 @@ impl Service {
     }
 
     /// 定期の処理から、全企画の段の入った時刻を最新の実測に合わせて保存する（設定世代は進めない）。
-    /// あわせて、期限切れ・着手済み（`waiting` にない）の生成予約を解放し、終わった緊急の証跡を閉じる。
+    /// あわせて、起動・判断に結べない生成予約を隔離し（解放はしない）、終わった緊急の証跡を閉じる。
     /// `runtime` のロックを持ったまま呼ぶ。失敗は記録するだけで、既存の処理を止めない。
-    pub(super) fn tick_pressure_locked(
-        &self,
-        state: &StoredState,
-        now: Timestamp,
-        waiting: &std::collections::HashSet<String>,
-    ) {
+    pub(super) fn tick_pressure_locked(&self, state: &StoredState, now: Timestamp) {
         let result = (|| -> Result<(), PressureFailure> {
             let closed = lock(&self.inner)
                 .store
                 .closed_attention_by_policy(false, STATS_CLOSED_LIMIT)
                 .map_err(store)?;
             for project in state.projects.iter().map(|p| &p.id) {
-                self.release_stale_admissions(state, project, now, waiting)?;
+                self.release_stale_admissions(state, project, now)?;
                 let mut inner = lock(&self.inner);
                 let Some(record) = inner.store.pressure_record(project).map_err(store)? else {
                     continue;

@@ -858,9 +858,14 @@ impl AttentionPressureStore for MemoryStore {
         &mut self,
         project: &ProjectId,
         request_ids: &[String],
-        reason: &str,
+        evidence: &crate::ReleaseEvidence,
         _at: Timestamp,
     ) -> Result<usize, StoreError> {
+        let reason = evidence.reason().ok_or_else(|| {
+            StoreError::Conflict(
+                "予約の解放には、結び付いた起動・判断の ID か取消の証跡が要る".into(),
+            )
+        })?;
         let mut released = 0;
         for r in self.reservations.iter_mut().filter(|r| {
             &r.project == project
@@ -870,10 +875,28 @@ impl AttentionPressureStore for MemoryStore {
                 )
                 && request_ids.contains(&r.request_id)
         }) {
-            r.state = crate::ReservationState::Released(reason.to_owned());
+            r.state = crate::ReservationState::Released(reason.clone());
             released += 1;
         }
         Ok(released)
+    }
+
+    fn quarantine_unbound_reservations(
+        &mut self,
+        project: &ProjectId,
+        producer: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut ids = Vec::new();
+        for r in self.reservations.iter_mut().filter(|r| {
+            &r.project == project
+                && r.producer == producer
+                && r.state == crate::ReservationState::Reserved
+        }) {
+            r.state = crate::ReservationState::Quarantined;
+            ids.push(r.request_id.clone());
+        }
+        ids.sort();
+        Ok(ids)
     }
 
     fn expire_reservations(
