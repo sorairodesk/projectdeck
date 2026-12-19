@@ -50,11 +50,16 @@ struct Launcher {
     during_version: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 子を起こしたあとの失敗として返す（#773）。
     launch_error: Option<AgentError>,
+    /// 開始の許可（`release`）の最中に呼ぶ（フェンスの更新が割り込む試験用）。
+    during_release: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 停止状態で起こせない起動先（別の端末など）として振る舞う。
+    cannot_hold: bool,
 }
 
 struct Writer {
     process: Process,
     ignores_eof: bool,
+    during_release: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 struct Reader(Receiver<String>);
@@ -77,6 +82,9 @@ impl CliWriter for Writer {
     }
 
     fn release(&mut self) -> Result<(), AgentError> {
+        if let Some(hook) = &self.during_release {
+            hook();
+        }
         *self.process.released.lock().unwrap() = true;
         Ok(())
     }
@@ -110,6 +118,10 @@ impl CliLauncher for Launcher {
         &deck_agent::ClaudeCodeExecutor
     }
 
+    fn can_hold(&self, _spec: &LaunchSpec) -> bool {
+        !self.cannot_hold
+    }
+
     fn cli_version(&self, _spec: &LaunchSpec) -> Option<String> {
         if let Some(hook) = &self.during_version {
             hook();
@@ -139,6 +151,7 @@ impl CliLauncher for Launcher {
             stdin: Writer {
                 process,
                 ignores_eof: self.ignores_eof,
+                during_release: self.during_release.clone(),
             },
             stdout: Reader(receiver),
         })
@@ -755,6 +768,68 @@ mod stop_registration_first {
         assert!(*launcher.process(0).released.lock().unwrap());
         assert!(port.pending().is_empty());
         assert_eq!(port.registered().len(), 1);
+    }
+
+    #[test]
+    fn the_fence_cannot_change_between_the_final_check_and_the_release() {
+        let port = StopPort::new(1);
+        let update: Arc<Mutex<Option<(std::thread::JoinHandle<()>, Arc<Mutex<bool>>)>>> =
+            Arc::default();
+        let launcher = Launcher {
+            during_release: Some({
+                let port = port.clone();
+                let update = Arc::clone(&update);
+                Arc::new(move || {
+                    // 開始の許可の最中に、フェンスを閉じる更新（停止）を割り込ませる。
+                    let done = Arc::new(Mutex::new(false));
+                    let handle = std::thread::spawn({
+                        let port = port.clone();
+                        let done = Arc::clone(&done);
+                        move || {
+                            port.set_fence(true);
+                            *done.lock().unwrap() = true;
+                        }
+                    });
+                    std::thread::sleep(Duration::from_millis(150));
+                    // 確認と解放が排他区間にあるので、解放が終わるまで更新は進めない。
+                    assert!(!*done.lock().unwrap(), "解放の最中にフェンスが更新された");
+                    *update.lock().unwrap() = Some((handle, done));
+                })
+            }),
+            ..Default::default()
+        };
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        runtime.start(spec()).unwrap();
+        let (handle, done) = update.lock().unwrap().take().unwrap();
+        handle.join().unwrap();
+        // 解放は閉じる更新より前に完了し、更新はそのあとに反映される。
+        assert!(*launcher.process(0).released.lock().unwrap());
+        assert!(*done.lock().unwrap());
+        assert!(port.is_fenced());
+        // 解放後に閉じたので、実行は登録に残り、停止が止めて回収する。
+        assert_eq!(port.registered().len(), 1);
+    }
+
+    #[test]
+    fn a_launcher_that_cannot_hold_the_child_is_refused_before_any_child_starts() {
+        let launcher = Launcher {
+            cannot_hold: true,
+            ..Default::default()
+        };
+        let port = StopPort::new(1);
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        let error = runtime.start(spec()).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("bot_pause_stop_registration_failed"),
+            "{error:?}"
+        );
+        // 最初から動く子を起こさない。席も登録も残さない。
+        assert!(launcher.processes.lock().unwrap().is_empty());
+        assert!(port.pending().is_empty());
+        assert!(port.registered().is_empty());
+        // 停止ポートのない利用（停止を必須としない経路）は従来どおり起動できる。
+        let mut plain = super::runtime(&launcher);
+        assert!(plain.start(spec()).is_ok());
     }
 
     #[test]

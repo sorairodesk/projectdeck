@@ -206,6 +206,10 @@ where
             if let (Some(slot), Some(port)) = (slot.as_mut(), &self.stop_port) {
                 let refuse = if !matches!(**slot, Slot::Waiting) {
                     Some("起動前に停止された")
+                } else if !self.launcher.can_hold(&spec) {
+                    // 停止状態で起こせない（別の端末・unix でない環境）。最初から動く子を起こすと、
+                    // 実行ごとの停止の証拠が取れないまま書込み可能な実行になるので、開始前に断る。
+                    Some("この起動先は開始の許可まで止めておけない")
                 } else if port.is_fenced() {
                     Some("Fenced")
                 } else {
@@ -242,11 +246,12 @@ where
                             grace: gate.grace,
                         });
                         **slot = Slot::Attached(Arc::clone(&supervisor));
-                        // 開始の許可は、ハンドルを持ってフェンスを確かめた同じ境界で出す。
-                        let refused = if port.is_fenced() {
-                            Some("Fenced".to_string())
-                        } else {
-                            lock(&stdin).release().err().map(|e| e.to_string())
+                        // 開始の許可は、ハンドルを持ってフェンスを確かめた同じ排他区間で出す。確認と解放は
+                        // フェンスの更新と直列なので、確認のあとに停止が割り込んで解放されることはない。
+                        let refused = match port.with_open_fence(|| lock(&stdin).release()) {
+                            Err(error) => Some(format!("{error:?}")),
+                            Ok(Err(error)) => Some(error.to_string()),
+                            Ok(Ok(())) => None,
                         };
                         if let Some(reason) = refused {
                             // 子は存在する。止めて回収まで確かめ、確かめられたときだけ登録を外す。

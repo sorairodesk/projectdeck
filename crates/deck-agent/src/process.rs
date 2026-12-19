@@ -514,7 +514,11 @@ impl CliLauncher for ProcessCliLauncher {
         &self,
         spec: &LaunchSpec,
     ) -> Result<CliChild<ProcessCliWriter, ProcessCliReader>, AgentError> {
-        self.spawn_child(spec, cfg!(unix) && spec.remote.is_none())
+        self.spawn_child(spec, self.can_hold(spec))
+    }
+
+    fn can_hold(&self, spec: &LaunchSpec) -> bool {
+        cfg!(unix) && spec.remote.is_none()
     }
 }
 
@@ -708,7 +712,9 @@ impl ProcessCliWriter {
         let mut reaped = false;
         loop {
             let _ = self.kill_group();
-            let waited = matches!(self.try_wait(), Ok(Some(_)) | Err(_));
+            // 回収は OS が子の終了を返したときだけ確かめられたとする。`try_wait` のエラーは確認できなかった
+            // ことであり、回収済みとは扱わない（未確定のまま残す）。
+            let waited = matches!(self.try_wait(), Ok(Some(_)));
             if waited && self.group_empty() == Some(true) {
                 reaped = true;
                 break;

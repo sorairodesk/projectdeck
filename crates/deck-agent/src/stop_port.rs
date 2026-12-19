@@ -259,6 +259,19 @@ impl StopPort {
         self.lock().fenced = fenced;
     }
 
+    /// フェンスが開いている間だけ `action` を行う。確認と `action` は登録表のロックの下で行うので、
+    /// フェンスの更新（`set_fence`）とは直列になる。確認のあと `action` の前にフェンスが閉じることはない。
+    /// 開始の許可（子の解放）はこれで出す。`action` の中でこのポートを呼ばないこと（ロックを持っている）。
+    pub fn with_open_fence<R>(&self, action: impl FnOnce() -> R) -> Result<R, StopError> {
+        let registry = self.lock();
+        if registry.fenced {
+            return Err(StopError::Fenced);
+        }
+        let out = action();
+        drop(registry);
+        Ok(out)
+    }
+
     /// フェンスが閉じているか。
     pub fn is_fenced(&self) -> bool {
         self.lock().fenced

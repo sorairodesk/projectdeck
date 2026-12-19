@@ -396,6 +396,12 @@ pub trait CliLauncher: Send + Sync {
     ) -> Result<CliChild<Self::Writer, Self::Reader>, AgentError> {
         self.launch(spec)
     }
+    /// `spec` の子を、開始を許可するまで動かさずに OS の監督下へ置けるか。置けない起動役（別の端末の ssh、
+    /// unix でない環境）は `false`。停止ポートが必須の経路では、`false` の起動は開始前に断る（最初から動く子を
+    /// 起こして、実行ごとの停止証拠のない書込み可能な実行を作らないため）。既定は `true`（試験用の起動役）。
+    fn can_hold(&self, _spec: &LaunchSpec) -> bool {
+        true
+    }
     /// `spec` を起動する実行役の CLI の版（#225 の③）。分からなければ `None`（起動は止めない）。
     /// 別の起動役を包むものは、中身の `cli_version()` をそのまま返す。
     fn cli_version(&self, _spec: &LaunchSpec) -> Option<String> {
