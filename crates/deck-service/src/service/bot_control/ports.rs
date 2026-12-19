@@ -54,6 +54,16 @@ pub trait HandoffPort: Send + Sync {
     fn read_runs(&self, repo: &str, head_sha: &str) -> Result<Vec<RunObservation>, String>;
     /// 既送のイベントが後から書込みを始められないこと（遅着の発行要求が残らない）。
     fn late_events_excluded(&self, repo: &str, head_sha: &str) -> Result<bool, String>;
+    /// Ready 化の操作（台帳の `operation_id`）が、もう作用しないか。その操作に紐づく終端の証拠（送信済みで
+    /// 結果が確定した、または送信されず今後も送られない）がそろったときだけ `true`。repo・head の現在値や、
+    /// 別の経路・別の操作の結果では `true` にしない。読めない・元の操作を識別できないときは `Err` か `false`。
+    fn mark_ready_operation_settled(
+        &self,
+        repo: &str,
+        pr: u32,
+        head_sha: &str,
+        operation_id: &str,
+    ) -> Result<bool, String>;
     fn inert_proof(&self, repo: &str, pr: u32, label: &str) -> Result<InertProof, String>;
     fn remove_label(&self, repo: &str, pr: u32, label: &str) -> Result<(), String>;
     /// 取消が、承認した attempt だけに作用すると確認できる経路か。APIにその保証がなく再実行との競合を
@@ -93,6 +103,15 @@ impl HandoffPort for UnwiredHandoffPort {
         Err(UNWIRED.into())
     }
     fn late_events_excluded(&self, _: &str, _: &str) -> Result<bool, String> {
+        Err(UNWIRED.into())
+    }
+    fn mark_ready_operation_settled(
+        &self,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: &str,
+    ) -> Result<bool, String> {
         Err(UNWIRED.into())
     }
     fn inert_proof(&self, _: &str, _: u32, _: &str) -> Result<InertProof, String> {
