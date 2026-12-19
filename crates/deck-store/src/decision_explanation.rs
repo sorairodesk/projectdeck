@@ -387,6 +387,8 @@ pub fn pack_content_hash(pack: &DecisionExplanationPack) -> Result<String, Store
     let mut value = serde_json::to_value(pack).map_err(|e| StoreError::Io(e.to_string()))?;
     if let Some(integrity) = value.get_mut("integrity").and_then(Value::as_object_mut) {
         integrity.remove("content_hash");
+        // 返す本文にだけ付く値（保存した本文には入らない）。あっても原本のハッシュには含めない。
+        integrity.remove("projection_hash");
     } else {
         return Err(StoreError::Io("パックに integrity がない".into()));
     }

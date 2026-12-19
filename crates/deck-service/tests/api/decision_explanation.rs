@@ -622,4 +622,122 @@ mod strict {
             .await;
         error(stale, ApiErrorKind::Conflict).await;
     }
+
+    /// 画面（deck-web）が使うのと同じ組み立て（`ExplainedAnswerRequest::choose`）で、提示版の ID を渡して答える。
+    #[tokio::test]
+    async fn the_screen_answers_with_the_presented_version_and_the_pack_matches_what_was_shown() {
+        let f = fixture().await;
+        enable(&f).await;
+        let id = f.ask("どちらの案にしますか").await;
+        let shown = presentation(&f, &id).await;
+        // 版 ID なし・知らない版 ID は、再提示の印つきで断る（確定しない）。
+        for stale in ["", "nope"] {
+            let response = explained(&f, &id, pick(0), stale, None, "bad").await;
+            let error = error(response, ApiErrorKind::Conflict).await;
+            assert!(
+                error
+                    .message
+                    .starts_with(deck_api::DECISION_PRESENTATION_STALE),
+                "{error:?}"
+            );
+        }
+        assert_eq!(f.count("decision_explanation_packs"), 0);
+        // 対象外の判断待ちは、提示版を作らず「対象外」の印で断る（画面は従来の欄を出す）。
+        // 提示版のキーで答える（添字は提示版の並びから引く）。
+        let request = ExplainedAnswerRequest::choose(&shown, &["opt-1"], None, key("screen"))
+            .expect("key in presentation");
+        assert_eq!(request.presentation_id, shown.presentation_id);
+        let done: AttentionItem = read(
+            f.h.post(
+                &format!("/v2/attention/{}/explained-answer", id.0),
+                &request,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(done.status, AttentionStatus::Answered);
+        let explanation: DecisionExplanation = read(
+            f.h.get(&format!("/v2/attention/{}/explanation", id.0))
+                .await,
+        )
+        .await;
+        let pack = explanation.pack.unwrap();
+        // 画面が描いた提示版 = 保存したパックの提示版。選択肢・順序・推奨・ハッシュが一致する。
+        assert_eq!(pack.presentation_id, shown.presentation_id);
+        assert_eq!(pack.presentation_hash, shown.presentation_hash);
+        assert_eq!(pack.snapshot, shown.snapshot);
+        assert_eq!(pack.resolution.chosen_keys, vec!["opt-1".to_string()]);
+    }
+
+    /// 実際の HTTP 応答の JSON から、export・読み出しのハッシュを再計算できる。
+    #[tokio::test]
+    async fn the_returned_json_recomputes_to_the_export_and_projection_hashes() {
+        let f = fixture().await;
+        enable(&f).await;
+        let id = f.ask("どちらの案にしますか").await;
+        let shown = presentation(&f, &id).await;
+        let _: AttentionItem =
+            read(explained(&f, &id, pick(0), &shown.presentation_id, None, "k").await).await;
+
+        let rehash = |mut value: serde_json::Value, path: &[&str]| -> String {
+            let (last, parents) = path.split_last().unwrap();
+            let mut at = &mut value;
+            for part in parents {
+                at = at.get_mut(*part).unwrap();
+            }
+            at.as_object_mut().unwrap().remove(*last);
+            deck_store::sha256_hex(deck_store::canonical_json(&value).as_bytes())
+        };
+        let export: serde_json::Value = read(f.h.get("/v2/export?decision_packs=true").await).await;
+        let dto = export["decision_explanation_packs"][0].clone();
+        // export DTO は欄を落とし・改名している（kind など）。それでも返した JSON そのものから再計算できる。
+        assert!(dto.get("record_kind").is_none() && dto.get("presentation_hash").is_none());
+        let claimed = dto["export_hash"].as_str().unwrap().to_string();
+        assert_eq!(claimed, rehash(dto.clone(), &["export_hash"]));
+        // 保存した原本の証跡は上書きしない。
+        assert_eq!(dto["integrity"]["content_hash"].as_str().unwrap().len(), 64);
+
+        let raw: serde_json::Value = read(
+            f.h.get(&format!("/v2/attention/{}/explanation", id.0))
+                .await,
+        )
+        .await;
+        let pack = raw["pack"].clone();
+        assert_eq!(
+            pack["integrity"]["projection_hash"].as_str().unwrap(),
+            rehash(pack.clone(), &["integrity", "projection_hash"])
+        );
+        // 追加伏字がなければ、原本の content_hash でも検証できる。
+        let typed: DecisionExplanationPack = serde_json::from_value(pack).unwrap();
+        assert_eq!(
+            typed.integrity.content_hash,
+            deck_store::pack_content_hash(&typed).unwrap()
+        );
+        assert_eq!(typed.presentation_hash, shown.presentation_hash);
+    }
+
+    /// OFF にしたあとの正式回答の再送は、現行の設定と分けて保存済みの応答を返す（副作用なし）。
+    #[tokio::test]
+    async fn an_authorised_resend_after_turning_the_scope_off_replays_the_stored_response() {
+        let f = fixture().await;
+        let on = enable(&f).await;
+        let id = f.ask("OFF の前に答える問い").await;
+        let shown = presentation(&f, &id).await;
+        let first: AttentionItem =
+            read(explained(&f, &id, pick(1), &shown.presentation_id, None, "same").await).await;
+        let _: DecisionScopeList = read(
+            f.put_scopes(vec![("ordinary_answer_attention", false, on.revision)])
+                .await,
+        )
+        .await;
+        let again: AttentionItem =
+            read(explained(&f, &id, pick(1), &shown.presentation_id, None, "same").await).await;
+        assert_eq!(again, first);
+        assert_eq!(f.count("decision_explanation_packs"), 1);
+        assert_eq!(f.count("decision_explanation_receipts"), 1);
+        assert_eq!(f.jsonl_lines(), 0, "旧回答の経路に落ちて旧控えを書かない");
+        // 別の要求（別の答え）を同じ鍵で送っても、他の応答は返さない。
+        let other = explained(&f, &id, pick(0), &shown.presentation_id, None, "same").await;
+        assert!(!other.status().is_success());
+    }
 }
