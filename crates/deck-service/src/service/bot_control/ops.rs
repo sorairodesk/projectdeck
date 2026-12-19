@@ -1392,6 +1392,12 @@ impl Service {
         };
         match port.request(request, deadline) {
             Ok(evidence) if evidence.proves_no_write() => Probe::Proven,
+            // 終了は観測したが、実行単位の監督能力がない配備。プロセス全体の子孫走査だけでは、書込み可能な
+            // 引き渡しを許さない。
+            Ok(evidence) if evidence.supervision_unverified() => Probe::Unproven {
+                code: "bot_pause_supervision_unsupported",
+                detail: "この配備は実行単位の停止証拠（cgroup など）を持たず、プロセス全体の走査だけでは書込み可能な引き渡しを許可できない".into(),
+            },
             Ok(evidence) => Probe::Unproven {
                 code: "bot_pause_stop_evidence_timeout",
                 detail: evidence
@@ -1530,6 +1536,12 @@ impl Service {
                 "bot_pause_process_terminated",
                 "実終了と回収を監督者が観測した".to_string(),
                 true,
+            ),
+            Ok(evidence) if terminate && evidence.supervision_unverified() => (
+                "bot_pause_supervision_unsupported",
+                "終了は観測したが、実行単位の停止証拠（cgroup など）がない配備なので、書込み可能な引き渡しを許可しない"
+                    .to_string(),
+                false,
             ),
             Ok(evidence) => (
                 if terminate {

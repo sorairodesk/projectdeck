@@ -139,7 +139,11 @@ fn a_direct_child_exit_alone_is_not_proof_and_terminate_clears_descendants() {
         .port
         .request(request(&s, StopOp::Terminate), soon())
         .unwrap();
-    assert!(done.proves_no_write(), "{done:?}");
+    assert!(done.exit_observed(), "{done:?}");
+    // 実プロセスの配備は、実行単位の監督能力（cgroup など）を持たない。終了を観測しても、書込み可能な
+    // 引き渡しの証拠にはしない。
+    assert!(done.supervision_unverified(), "{done:?}");
+    assert!(!done.proves_no_write(), "{done:?}");
     assert_eq!(done.result, StopResult::ExitedAndReaped);
     assert_eq!(done.process_group, Some(s.started.pid));
     assert!(done.children_checked);
@@ -177,7 +181,7 @@ fn terminate_kills_the_whole_process_group_before_it_is_proof() {
         .port
         .request(request(&s, StopOp::Terminate), soon())
         .unwrap();
-    assert!(done.proves_no_write(), "{done:?}");
+    assert!(done.exit_observed(), "{done:?}");
     assert!(!alive(grandchild) && !alive(s.started.pid));
     let _ = s.runtime.close(&SessionId("exec-1".into()));
 }
@@ -201,7 +205,7 @@ fn closing_a_session_keeps_the_proof_of_exit_for_later_checks() {
         .port
         .request(request(&s, StopOp::CapabilityCheck), soon())
         .unwrap();
-    assert!(later.proves_no_write(), "{later:?}");
+    assert!(later.exit_observed(), "{later:?}");
     assert_eq!(later.process_group, Some(s.started.pid));
     // 別の世代・区画では答えない。
     let mut other = request(&s, StopOp::CapabilityCheck);

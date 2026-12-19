@@ -13,7 +13,8 @@ use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, 
 use crate::{
     AgentError, AgentRuntime, CliLauncher, CliReader, CliWriter, ExecutorSession, ExitProof,
     ImageInput, LaunchSpec, Observation, PermissionDecision, ProcessCliLauncher, ProcessExit,
-    Registration, SessionOutput, StartFrom, StartedSession, StopPort, Supervisor, scope_digest,
+    Registration, SessionOutput, StartFrom, StartedSession, StopPort, Supervision, Supervisor,
+    scope_digest,
 };
 
 /// 終わらせるときに、stdin を閉じてから kill するまで待つ時間。
@@ -287,6 +288,7 @@ where
                                 let proof = ExitProof {
                                     process_group: group.unwrap_or(0),
                                     descendants_gone: true,
+                                    never_launched: false,
                                 };
                                 **slot = Slot::Settled(proof);
                                 port.retire(&id.0, proof);
@@ -430,6 +432,7 @@ where
 const NEVER_LAUNCHED: ExitProof = ExitProof {
     process_group: 0,
     descendants_gone: true,
+    never_launched: true,
 };
 
 enum Slot<W> {
@@ -506,6 +509,12 @@ struct ChildSupervisor<W> {
 }
 
 impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
+    /// 子孫の確認は、プロセスグループと、このプロセス全体のサブリーパーの走査だけ。OS 管理の実行単位
+    /// （cgroup v2 など）は未導入なので、実行単位の停止証拠としては未確立（設計判断待ち）。
+    fn supervision(&self) -> Supervision {
+        Supervision::ProcessWide
+    }
+
     fn interrupt(&self) -> Result<(), String> {
         let request_id = new_uuid().map_err(|e| e.to_string())?;
         let out = {
@@ -541,6 +550,7 @@ impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
             (Some(process_group), Some(true)) => Observation::ExitedAndReaped(ExitProof {
                 process_group,
                 descendants_gone: true,
+                never_launched: false,
             }),
             _ => Observation::Alive,
         }
@@ -591,6 +601,7 @@ fn settle_group<W: CliWriter>(stdin: &Mutex<W>, grace: Duration) -> Option<ExitP
                 return Some(ExitProof {
                     process_group,
                     descendants_gone: true,
+                    never_launched: false,
                 });
             }
             None => return None,

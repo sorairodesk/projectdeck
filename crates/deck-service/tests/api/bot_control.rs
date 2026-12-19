@@ -892,3 +892,52 @@ async fn a_restart_while_paused_separates_bot_and_manual_sessions_of_the_same_pr
     // 手動のほうだけ再開の判断待ちが出る。bot 起点のほうは出ない。
     assert_eq!(attention_ids(&h), ["restart-perm:a-old-manual"]);
 }
+
+/// 実行単位の監督能力がない配備では、実終了と子孫の消滅を観測しても Paused に確定しない（書込み可能な
+/// 引き渡しを許さない）。能力のある配備（同じ観測に実行単位の証拠が付く）なら確定する。
+#[tokio::test]
+async fn a_deployment_without_execution_unit_supervision_never_reaches_paused() {
+    use deck_agent::{FakeSupervisor, Registration, StopPort, Supervision, scope_digest};
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let mut store = SqliteStore::open(location).unwrap();
+    let mut coordinator = session("coord-1", SessionState::Working);
+    coordinator.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    coordinator.role = Some(SessionRole::Coordinator);
+    store
+        .commit(at(T0), vec![DeckEvent::SessionUpdated(coordinator)])
+        .unwrap();
+    let h = harness_with(store);
+    let port = StopPort::new(0);
+    let supervisor = FakeSupervisor::exited();
+    // 実プロセスの配備と同じ：子孫の確認はプロセス全体の走査だけ。
+    supervisor.set_supervision(Supervision::ProcessWide);
+    port.register(Registration {
+        execution_id: "coord-1".into(),
+        role: "coordinator".into(),
+        scope_digest: scope_digest(&["/work", "coord-1"]),
+        supervisor: supervisor.clone(),
+    })
+    .unwrap();
+    h.service.set_bot_stop_port(port);
+
+    let status = run(&h, pause_none("p1", 0)).unwrap().status;
+    assert_eq!(status.phase, BotPhase::Pausing);
+    h.service.bot_drive().unwrap();
+    let after = h.service.bot_status().unwrap();
+    assert_eq!(after.phase, BotPhase::Pausing, "{after:?}");
+    assert!(!after.external_work_ready);
+    let reasons = serde_json::to_string(&after).unwrap();
+    assert!(
+        reasons.contains("bot_pause_supervision_unsupported"),
+        "{reasons}"
+    );
+
+    // 実行単位の監督能力が確認できるようになれば、同じ観測で確定する。
+    supervisor.set_supervision(Supervision::ExecutionUnit);
+    h.service.bot_drive().unwrap();
+    assert_eq!(h.service.bot_status().unwrap().phase, BotPhase::Paused);
+}

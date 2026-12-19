@@ -41,6 +41,21 @@ pub struct ExitProof {
     pub process_group: u32,
     /// そのグループに、子孫を含むプロセスが1つも残っていないと確かめた。
     pub descendants_gone: bool,
+    /// 子を一度も起こさなかった（ゲートのロックの下で確定している）。この場合だけ、監督の能力に関わらず
+    /// 書き込み能力がないと言える。
+    pub never_launched: bool,
+}
+
+/// 子孫の終了を、何を単位に確かめたか。書込み可能な引き渡しを許すのは `ExecutionUnit` だけ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Supervision {
+    /// 子を起こしていない。確かめる子孫がいない。
+    NeverStarted,
+    /// OS が帰属を保証する実行単位（cgroup v2 など）で、その実行の子孫だけを確かめた。
+    ExecutionUnit,
+    /// プロセス全体の子孫走査（サブリーパー）しか使えない。別の実行の子孫と区別できず、環境の目印は
+    /// 子孫が書き換えられるので帰属の証拠にならない。実行単位の停止証拠としては未確立。
+    ProcessWide,
 }
 
 /// 監督者が OS から観測した、子の状態。
@@ -63,6 +78,11 @@ pub trait Supervisor: Send + Sync {
     fn terminate_and_reap(&self) -> Result<(), String>;
     /// OS から見た今の状態。子・派生ジョブまで確かめられないときは `Alive` を返す。
     fn observe(&self) -> Observation;
+    /// 子孫の終了を何を単位に確かめるか。既定は未確立（`ProcessWide`）。OS 管理の実行単位を持つ監督者だけが
+    /// `ExecutionUnit` を返す。
+    fn supervision(&self) -> Supervision {
+        Supervision::ProcessWide
+    }
 }
 
 /// 登録の内容。名前や PID だけの予約は登録にならない。
@@ -121,6 +141,8 @@ pub struct BotStopEvidence {
     pub process_group: Option<u32>,
     /// 子孫を含む終了を、監督者が確かめた結果。
     pub children_checked: bool,
+    /// 子孫の終了を確かめた単位。`ExecutionUnit`（か未起動）でなければ、実行単位の証拠にならない。
+    pub supervision: Supervision,
     /// 残存能力・未確認の理由。
     pub unknown_reason: Option<String>,
 }
@@ -129,9 +151,20 @@ impl BotStopEvidence {
     /// 書き込み能力がないと確認できた証拠か。実終了で、プロセスグループの ID と子孫を含む終了の確認結果が
     /// そろっているものだけ。`InterruptAcknowledged`・`WriteRevoked`・`Unknown` は含めない。
     pub fn proves_no_write(&self) -> bool {
+        self.exit_observed() && self.supervision != Supervision::ProcessWide
+    }
+
+    /// 実終了と子孫の消滅を観測したか（監督の単位は問わない）。これだけでは書込み可能な引き渡しを
+    /// 許さない（[`Self::proves_no_write`] を使う）。診断と、未対応の配備の説明に使う。
+    pub fn exit_observed(&self) -> bool {
         self.result == StopResult::ExitedAndReaped
             && self.process_group.is_some()
             && self.children_checked
+    }
+
+    /// 終了は観測したが、実行単位の監督能力がなく証拠にできない場合。
+    pub fn supervision_unverified(&self) -> bool {
+        self.exit_observed() && self.supervision == Supervision::ProcessWide
     }
 }
 
@@ -196,6 +229,7 @@ struct Retired {
     generation: u64,
     scope_digest: String,
     proof: ExitProof,
+    supervision: Supervision,
 }
 
 struct Registry {
@@ -418,12 +452,18 @@ impl StopPort {
         let Some(entry) = registry.entries.remove(execution_id) else {
             return false;
         };
+        let supervision = if proof.never_launched {
+            Supervision::NeverStarted
+        } else {
+            entry.registration.supervisor.supervision()
+        };
         registry.retired.insert(
             execution_id.to_string(),
             Retired {
                 generation: entry.generation,
                 scope_digest: entry.registration.scope_digest,
                 proof,
+                supervision,
             },
         );
         true
@@ -506,6 +546,7 @@ impl StopPort {
                     result: StopResult::ExitedAndReaped,
                     process_group: Some(retired.proof.process_group),
                     children_checked: retired.proof.descendants_gone,
+                    supervision: retired.supervision,
                     unknown_reason: None,
                 });
             }
@@ -523,6 +564,7 @@ impl StopPort {
             }
             Arc::clone(&entry.registration.supervisor)
         };
+        let supervision = supervisor.supervision();
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(StopError::Timeout);
@@ -542,6 +584,10 @@ impl StopPort {
                 result,
                 process_group: proof.map(|p| p.process_group),
                 children_checked: proof.is_some_and(|p| p.descendants_gone),
+                supervision: match proof {
+                    Some(p) if p.never_launched => Supervision::NeverStarted,
+                    _ => supervision,
+                },
                 unknown_reason: reason,
             };
             // 受け手が期限で去っていれば送れないが、それでよい。
@@ -627,6 +673,7 @@ pub fn scope_digest(parts: &[&str]) -> String {
 pub const FAKE_PROOF: ExitProof = ExitProof {
     process_group: 4242,
     descendants_gone: true,
+    never_launched: false,
 };
 
 /// 試験用の監督者。実プロセスなしで、観測の結果と待ち時間を決められる。
@@ -641,6 +688,7 @@ struct FakeState {
     delay: Duration,
     interrupts: u32,
     terminations: u32,
+    supervision: Supervision,
 }
 
 impl FakeSupervisor {
@@ -652,6 +700,7 @@ impl FakeSupervisor {
                 delay: Duration::ZERO,
                 interrupts: 0,
                 terminations: 0,
+                supervision: Supervision::ExecutionUnit,
             }),
         })
     }
@@ -674,6 +723,11 @@ impl FakeSupervisor {
     /// 監督者の操作に時間がかかるようにする（期限の試験）。
     pub fn set_delay(&self, delay: Duration) {
         self.state.lock().unwrap().delay = delay;
+    }
+
+    /// この監督者が名乗る監督の単位を変える（既定は実行単位。未対応の配備の負例で `ProcessWide` にする）。
+    pub fn set_supervision(&self, supervision: Supervision) {
+        self.state.lock().unwrap().supervision = supervision;
     }
 
     pub fn interrupts(&self) -> u32 {
@@ -710,6 +764,10 @@ impl Supervisor for FakeSupervisor {
     fn observe(&self) -> Observation {
         self.pause();
         self.state.lock().unwrap().observation
+    }
+
+    fn supervision(&self) -> Supervision {
+        self.state.lock().unwrap().supervision
     }
 }
 
@@ -822,6 +880,7 @@ mod tests {
         let weak = Observation::ExitedAndReaped(ExitProof {
             process_group: 7,
             descendants_gone: false,
+            never_launched: false,
         });
         fake.set_after_terminate(weak);
         let reg = port.register(registration("s1", fake)).unwrap();
@@ -846,10 +905,56 @@ mod tests {
             "s1",
             ExitProof {
                 process_group: 7,
-                descendants_gone: false
+                descendants_gone: false,
+                never_launched: false
             }
         ));
         assert_eq!(port.registered().len(), 2);
+    }
+
+    /// 実行単位の監督能力がない配備（プロセス全体の子孫走査しかない）では、実終了と子孫の消滅を観測しても、
+    /// 書込み可能な引き渡しの証拠にしない。
+    #[test]
+    fn exit_without_execution_unit_supervision_is_not_proof() {
+        let port = StopPort::new(1);
+        let fake = FakeSupervisor::exited();
+        fake.set_supervision(Supervision::ProcessWide);
+        let reg = port.register(registration("s1", fake)).unwrap();
+        let digest = scope_digest(&["/work", "s1"]);
+        let check = port
+            .request(request(&reg, &digest, StopOp::CapabilityCheck), soon())
+            .unwrap();
+        assert!(check.exit_observed());
+        assert!(check.supervision_unverified());
+        assert!(!check.proves_no_write(), "{check:?}");
+        // 実終了を確かめて登録を外したあとの照会も同じ（証明が残っても、監督の単位は引き継ぐ）。
+        assert!(port.retire("s1", FAKE_PROOF));
+        let later = port
+            .request(request(&reg, &digest, StopOp::CapabilityCheck), soon())
+            .unwrap();
+        assert!(later.supervision_unverified());
+        assert!(!later.proves_no_write(), "{later:?}");
+    }
+
+    /// 子を一度も起こさなかった実行は、監督の能力に関わらず証拠になる（確かめる子孫がいない）。
+    #[test]
+    fn never_launched_is_proof_even_without_supervision() {
+        let port = StopPort::new(1);
+        let fake = FakeSupervisor::alive();
+        fake.set_supervision(Supervision::ProcessWide);
+        let reg = port.register(registration("s1", fake)).unwrap();
+        let digest = scope_digest(&["/work", "s1"]);
+        let never = ExitProof {
+            process_group: 0,
+            descendants_gone: true,
+            never_launched: true,
+        };
+        assert!(port.retire("s1", never));
+        let later = port
+            .request(request(&reg, &digest, StopOp::CapabilityCheck), soon())
+            .unwrap();
+        assert_eq!(later.supervision, Supervision::NeverStarted);
+        assert!(later.proves_no_write(), "{later:?}");
     }
 
     #[test]

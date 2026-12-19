@@ -140,7 +140,7 @@ fn an_escaped_descendant_blocks_the_proof_until_it_is_gone() {
     assert!(alive(escaped));
 
     let done = s.port.request(request(&s, StopOp::Terminate), soon());
-    let proved = done.as_ref().is_ok_and(|d| d.proves_no_write());
+    let proved = done.as_ref().is_ok_and(|d| d.exit_observed());
     assert!(!proved, "グループ外の子孫が残るのに証拠になった: {done:?}");
     assert!(alive(escaped), "グループの外の者は止められない前提");
     let check = s
@@ -159,7 +159,7 @@ fn an_escaped_descendant_blocks_the_proof_until_it_is_gone() {
         .port
         .request(request(&s, StopOp::CapabilityCheck), soon())
         .unwrap();
-    assert!(after.proves_no_write(), "{after:?}");
+    assert!(after.exit_observed(), "{after:?}");
     let _ = s.runtime.close(&SessionId("exec-1".into()));
 }
 
@@ -210,7 +210,7 @@ fn an_escaped_descendant_with_no_unit_mark_is_never_taken_as_gone() {
         .port
         .request(request(&s, StopOp::CapabilityCheck), soon())
         .unwrap();
-    assert!(after.proves_no_write(), "{after:?}");
+    assert!(after.exit_observed(), "{after:?}");
     let _ = s.runtime.close(&SessionId("exec-1".into()));
 }
 
@@ -255,6 +255,6 @@ fn an_escaped_descendant_claiming_another_unit_is_never_taken_as_gone() {
         .port
         .request(request(&s, StopOp::CapabilityCheck), soon())
         .unwrap();
-    assert!(after.proves_no_write(), "{after:?}");
+    assert!(after.exit_observed(), "{after:?}");
     let _ = s.runtime.close(&SessionId("exec-1".into()));
 }

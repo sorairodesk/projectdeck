@@ -250,6 +250,7 @@ pub const BOT_PAUSE_REASONS: &[&str] = &[
     "bot_pause_stop_registration_missing",
     "bot_pause_stop_registration_failed",
     "bot_pause_stop_evidence_timeout",
+    "bot_pause_supervision_unsupported",
     "bot_pause_force_interrupt",
     "bot_pause_process_terminated",
     "bot_pause_cancelled_by_owner",
