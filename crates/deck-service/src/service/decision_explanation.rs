@@ -624,6 +624,8 @@ impl Service {
                 let mut exported: ExportedDecisionPack = project_pack(*pack, &mut notes).into();
                 // 書き出しでは、原本の `content_hash` を返さない。この DTO の検証は `export_hash` だけで行う。
                 exported.integrity.content_hash.clear();
+                // 読み出し用の `projection_hash` も返さない（読み出しの本文を対象にした値で、この DTO とは別の本文）。
+                exported.integrity.projection_hash = None;
                 // 返す DTO そのものに専用のハッシュを付ける（欄の落とし・改名のあとの形で計算する）。
                 exported.export_hash = deck_store::export_pack_hash(&exported)
                     .map_err(|error| super::internal(error.to_string()))?;
