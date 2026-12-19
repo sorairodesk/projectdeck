@@ -8,6 +8,7 @@
 //! - 閉鎖のタグ：厳格範囲の Open を閉じる出来事（期限・置換・夜間）に、サーバー側の発行元として原因を付ける。
 //! - 読み出し：パックの照合は deck-store、ここは権限の確認と現在の伏字方針の投影だけ。
 
+use deck_agent::AgentRuntime;
 use deck_api::*;
 use deck_store::{
     AttentionClosureTag, AttentionEnrollment, ClosureCause, DecisionEnrollment, DecisionPackCommit,
@@ -64,7 +65,13 @@ fn setting(row: &deck_store::DecisionScopeRow) -> DecisionScopeSetting {
 
 fn operation_of(answer: &AttentionAnswer) -> Option<&'static str> {
     match answer {
-        AttentionAnswer::Choice(_) => Some("approve"),
+        AttentionAnswer::Choice(choice) => Some(
+            if choice.edits.as_deref().is_some_and(|e| !e.trim().is_empty()) {
+                "approve_with_edits"
+            } else {
+                "approve"
+            },
+        ),
         AttentionAnswer::Text(_) => Some("text"),
         AttentionAnswer::Dismiss(_) => Some("dismiss"),
         AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_) => None,
@@ -229,6 +236,9 @@ impl Service {
         let Some(enrollment) = enrollment else {
             return self.answer_attention(id, plain);
         };
+        // 理由は、冪等記録の指紋にもパックにも入る前に伏字をかける（理由の原文はどこにも保存しない）。
+        // 同じ原文の再送は同じ伏字になるので、再送の照合は変わらない。
+        let reason = reason.map(redact_reason);
         let print = Self::fingerprint(
             AttentionRoute::AnswerAttention,
             &id.0,
@@ -259,8 +269,7 @@ impl Service {
                 return Err(invalid("通常の判断待ちには allow・deny で答えられない"));
             };
             super::check_answer(&item, &plain.answer)?;
-            // 理由は人の却下・見送りに必須。伏字をかけてから使う（理由の原文を保存しない）。
-            let reason = reason.map(redact_reason);
+            // 理由は人の却下・見送りに必須（伏字は上で済んでいる）。
             let answer = match plain.answer.clone() {
                 AttentionAnswer::Dismiss(_) => {
                     let Some(reason) = reason.as_ref().filter(|r| r.is_meaningful()) else {
@@ -318,6 +327,19 @@ impl Service {
                 scope: enrollment.scope,
                 principal_ref: principal,
                 operation: operation.to_string(),
+                // 修正指示・自由記述は伏字をかけて保存する（再現で同じ内容が戻る）。
+                edits: match &plain.answer {
+                    AttentionAnswer::Choice(c) if operation == "approve_with_edits" => {
+                        c.edits.as_deref().map(|e| redact::redacted(e.trim()))
+                    }
+                    _ => None,
+                },
+                answer_text: match &plain.answer {
+                    AttentionAnswer::Text(t) if !t.text.trim().is_empty() => {
+                        Some(redact::redacted(t.text.trim()))
+                    }
+                    _ => None,
+                },
                 reason,
                 response_key: key.clone(),
             };
@@ -350,9 +372,49 @@ impl Service {
         };
         // 頼んだ dot へ答えを送る（コミット済みの結果から、1回だけ）。
         self.deliver_dot_answer(runtime.as_mut(), &item);
+        // 配信できたと記録する。ここで落ちても、未配信の印が残るので起動後の定期整理が再送する。
+        self.mark_delivered(id);
         let mut item = item;
         crate::attention::decorate(&mut item);
         Ok(item)
+    }
+
+    fn mark_delivered(&self, id: &AttentionId) {
+        let mut inner = lock(&self.inner);
+        if let Err(error) = inner.store.mark_answer_delivered(id, self.clock.now()) {
+            eprintln!("deck-service: 答えの配信済みを記録できない {id}: {error}");
+        }
+    }
+
+    /// 確定と同じトランザクションで「未配信」と記録した答えの知らせを、頼んだ dot へ再送する。定期整理
+    /// （起動後の最初の回を含む）から呼ぶ。`runtime` のロックを持ったまま呼ぶ。頼んだ dot がまだ
+    /// 戻っていなければ未配信のまま残し、次の回でやり直す。
+    pub(crate) fn resend_pending_answers(&self, runtime: &mut dyn AgentRuntime) {
+        let pending = match lock(&self.inner).store.pending_answer_deliveries() {
+            Ok(pending) => pending,
+            Err(error) => {
+                eprintln!("deck-service: 未配信の答えを読めない: {error}");
+                return;
+            }
+        };
+        for id in pending {
+            let item = match lock(&self.inner).store.attention(&id) {
+                Ok(item) => item,
+                Err(error) => {
+                    eprintln!("deck-service: 未配信の答え {id} を読めない: {error}");
+                    continue;
+                }
+            };
+            // dot の質問でないもの（届け先がない）は、配信済みとして閉じる。dot の質問は、頼んだ dot が
+            // 戻っているときだけ送る（戻っていなければ知らせを置く先がないので、次の回に回す）。
+            if let Some(coordinator) = super::dot_questions::asker(&id) {
+                if !lock(&self.dots).contains_key(&coordinator) {
+                    continue;
+                }
+                self.deliver_dot_answer(runtime, &item);
+            }
+            self.mark_delivered(&id);
+        }
     }
 
     // ---- 厳格範囲の閉鎖のタグと登録 ----
@@ -381,7 +443,19 @@ impl Service {
             }
             let cause = match resolved.resolution {
                 Some(AttentionResolution::Expired) => Some(ClosureCause::JudgmentTimeout),
-                Some(AttentionResolution::Superseded) => Some(ClosureCause::Superseded),
+                // 前提の期限切れ（印の value が変わった）は、通常の置換と区別して保存する。
+                Some(AttentionResolution::Superseded) => Some(
+                    if matches!(
+                        &resolved.answer,
+                        Some(AttentionAnswer::Dismiss(d))
+                            if d.reason.as_deref()
+                                == Some(super::attention_timeout::STALE_PREMISE_REASON)
+                    ) {
+                        ClosureCause::StalePremise
+                    } else {
+                        ClosureCause::Superseded
+                    },
+                ),
                 None => (lock(&self.decision_packs).deciding_by(&resolved.id)
                     == Some(DecidedBy::Overnight))
                 .then_some(ClosureCause::Overnight),
@@ -442,6 +516,10 @@ impl Service {
             class: DecisionRecordClass::NoRecord,
             pack: None,
             unreproducible: false,
+            closure_cause: inner
+                .store
+                .decision_closure_cause_of(id)?
+                .map(|cause| cause.as_str().to_string()),
             notes: Vec::new(),
         };
         match inner.store.decision_pack(id)? {
@@ -471,6 +549,11 @@ impl Service {
                     // 初版で③になるのは、既存フィールド（`by_policy`、Superseded）から確認できる場合だけ。
                     // セッション終了などの原因は保存していないので、確認できず④になる。
                     explanation.class = DecisionRecordClass::NotEligibleForLegacy;
+                    if explanation.closure_cause.as_deref() == Some("stale_premise") {
+                        explanation
+                            .notes
+                            .push("前提の期限切れで失効（通常の置換ではない）".into());
+                    }
                 } else {
                     explanation.notes.push("記録なし・対象性未確認".into());
                 }

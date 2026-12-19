@@ -1000,6 +1000,15 @@ CREATE TABLE decision_closure_causes (
     route_class TEXT NOT NULL,
     cause TEXT NOT NULL
 );
+
+-- 確定の後続配信（頼んだ dot への答えの知らせ）の未配信印。確定と同じトランザクションで入れ、
+-- 配信できたら delivered_at を入れる。起動後に未配信分を再送する。
+CREATE TABLE decision_answer_deliveries (
+    judgment_id TEXT PRIMARY KEY,
+    closure_rev INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    delivered_at INTEGER
+);
 ";
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。

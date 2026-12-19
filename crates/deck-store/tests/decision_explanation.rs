@@ -252,6 +252,8 @@ fn commit(
         scope: DecisionScope::OrdinaryAnswerAttention,
         principal_ref: Some("principal-1".into()),
         operation: op.into(),
+        edits: None,
+        answer_text: None,
         reason: None,
         response_key: IdempotencyKey(key.into()),
     }
@@ -271,6 +273,7 @@ fn v42_adds_only_the_first_release_tables() {
         .collect::<Result<_, _>>()
         .unwrap();
     let mut expected = vec![
+        "decision_answer_deliveries",
         "decision_closure_causes",
         "decision_explanation_corrections",
         "decision_explanation_packs",
@@ -1119,6 +1122,214 @@ mod strict {
         assert_eq!(
             f.store.decision_pack(&aid("a1")).unwrap(),
             PackLookup::Verified(pack)
+        );
+    }
+
+    fn choose_with_edits(id: &str, index: u32, edits: &str) -> DeckEvent {
+        DeckEvent::AttentionResolved(AttentionResolved {
+            id: aid(id),
+            status: AttentionStatus::Answered,
+            answer: Some(AttentionAnswer::Choice(ChoiceAnswer {
+                indexes: vec![index],
+                edits: Some(edits.into()),
+            })),
+            resolved_at: at(10),
+            resolution: None,
+        })
+    }
+
+    fn answer_text(id: &str, text: &str) -> DeckEvent {
+        DeckEvent::AttentionResolved(AttentionResolved {
+            id: aid(id),
+            status: AttentionStatus::Answered,
+            answer: Some(AttentionAnswer::Text(TextAnswer { text: text.into() })),
+            resolved_at: at(10),
+            resolution: None,
+        })
+    }
+
+    fn superseded_event(id: &str) -> DeckEvent {
+        DeckEvent::AttentionResolved(AttentionResolved {
+            id: aid(id),
+            status: AttentionStatus::Dismissed,
+            answer: Some(AttentionAnswer::Dismiss(DismissAnswer {
+                reason: Some("前提が変わった".into()),
+            })),
+            resolved_at: at(10),
+            resolution: Some(AttentionResolution::Superseded),
+        })
+    }
+
+    /// P1: 条件付き承認（修正して承認）と自由記述が、通常の承認に潰れず、同じ内容で再現される。
+    #[test]
+    fn a_conditional_approval_and_a_free_text_answer_are_reproduced_as_decided() {
+        let mut f = fixture();
+        let (revision, pres) = ready(&mut f, "a1");
+        let mut conditional = commit("a1", &pres, "approve_with_edits", revision, "k1");
+        conditional.edits = Some("B の見出しを直して進める".into());
+        f.store
+            .write_with_records(
+                at(10),
+                answer_write(
+                    vec![choose_with_edits("a1", 1, "B の見出しを直して進める")],
+                    "k1",
+                    vec![tag(0, "a1", ClosureCause::UserAnswer)],
+                ),
+                &[],
+                Some(conditional),
+            )
+            .unwrap();
+        let PackLookup::Verified(pack) = f.store.decision_pack(&aid("a1")).unwrap() else {
+            panic!("検証済みのパックがあるはず");
+        };
+        assert_eq!(pack.resolution.operation, "approve_with_edits");
+        assert_eq!(pack.resolution.chosen_keys, vec!["opt-b".to_string()]);
+        assert_eq!(
+            pack.resolution.edits.as_deref(),
+            Some("B の見出しを直して進める")
+        );
+        assert_eq!(pack.resolution.answer_text, None);
+
+        // 修正指示つきの回答を、通常の承認として保存することはできない（逆も同じ）。
+        let (r2, p2) = ready_more(&mut f, "a2");
+        let plain_commit = commit("a2", &p2, "approve", r2, "k2");
+        assert!(
+            f.store
+                .write_with_records(
+                    at(11),
+                    answer_write(
+                        vec![choose_with_edits("a2", 0, "直す")],
+                        "k2",
+                        vec![tag(0, "a2", ClosureCause::UserAnswer)],
+                    ),
+                    &[],
+                    Some(plain_commit),
+                )
+                .is_err()
+        );
+        assert_eq!(f.status("a2"), AttentionStatus::Open);
+
+        // 自由記述。
+        let (r3, p3) = ready_more(&mut f, "a3");
+        let mut text = commit("a3", &p3, "text", r3, "k3");
+        text.answer_text = Some("方針は A、ただし来週".into());
+        f.store
+            .write_with_records(
+                at(12),
+                answer_write(
+                    vec![answer_text("a3", "方針は A、ただし来週")],
+                    "k3",
+                    vec![tag(0, "a3", ClosureCause::UserAnswer)],
+                ),
+                &[],
+                Some(text),
+            )
+            .unwrap();
+        let PackLookup::Verified(pack) = f.store.decision_pack(&aid("a3")).unwrap() else {
+            panic!("検証済みのパックがあるはず");
+        };
+        assert_eq!(pack.resolution.operation, "text");
+        assert_eq!(
+            pack.resolution.answer_text.as_deref(),
+            Some("方針は A、ただし来週")
+        );
+        assert!(pack.resolution.chosen_keys.is_empty());
+    }
+
+    /// 2件目以降の判断待ち（設定は ON のまま、登録と提示版だけ足す）。
+    fn ready_more(f: &mut Fixture, id: &str) -> (i64, String) {
+        let row = f.store.decision_scopes(&project()).unwrap().remove(0);
+        f.store
+            .write(at(2), enrolling(id, row.generation))
+            .unwrap();
+        let saved = f
+            .store
+            .save_presentation(presentation(id, "どれにするか"), at(3))
+            .unwrap();
+        (row.revision, saved.presentation_id)
+    }
+
+    /// P1: 確定と同じトランザクションで「未配信」が残り、配信を記録するまで消えない（再起動後も再送できる）。
+    #[test]
+    fn an_undelivered_answer_is_recorded_with_the_commit_and_stays_until_marked() {
+        let mut f = fixture();
+        let (revision, pres) = ready(&mut f, "a1");
+        // 失敗した確定は、未配信も残さない。
+        let mut bad = commit("a1", &pres, "approve", revision + 1, "k0");
+        bad.expected_scope_revision = revision + 1;
+        assert!(
+            f.store
+                .write_with_records(
+                    at(9),
+                    answer_write(
+                        vec![choose("a1", 1)],
+                        "k0",
+                        vec![tag(0, "a1", ClosureCause::UserAnswer)],
+                    ),
+                    &[],
+                    Some(bad),
+                )
+                .is_err()
+        );
+        assert!(f.store.pending_answer_deliveries().unwrap().is_empty());
+
+        answer_with_pack(&mut f, "a1", &pres, revision, "key-1").unwrap();
+        assert_eq!(f.store.pending_answer_deliveries().unwrap(), vec![aid("a1")]);
+        assert_eq!(f.count("decision_answer_deliveries"), 1);
+        // 配信しないまま再度開いても（再起動）、未配信のまま残る。
+        let Fixture { store, dir } = f;
+        drop(store);
+        let mut reopened = SqliteStore::open(StoreLocation {
+            database: dir.path().join("deck.sqlite3"),
+            backup_dir: dir.path().join("backups"),
+        })
+        .unwrap();
+        assert_eq!(
+            reopened.pending_answer_deliveries().unwrap(),
+            vec![aid("a1")]
+        );
+        reopened.mark_answer_delivered(&aid("a1"), at(30)).unwrap();
+        assert!(reopened.pending_answer_deliveries().unwrap().is_empty());
+    }
+
+    /// P2: 前提の期限切れは、通常の置換と別の原因で保存され、あとから引ける。
+    #[test]
+    fn a_stale_premise_is_stored_apart_from_an_ordinary_replacement() {
+        let mut f = fixture();
+        let setting = enable(&mut f, 0);
+        for id in ["s1", "s2"] {
+            f.store
+                .write(at(2), enrolling(id, setting.generation))
+                .unwrap();
+        }
+        // 置換の原因で、前提の期限切れは付けられない（逆も同様に別の語彙）。
+        f.store
+            .write(
+                at(11),
+                StoreWrite {
+                    events: vec![superseded_event("s1")],
+                    attention_closures: vec![tag(0, "s1", ClosureCause::StalePremise)],
+                    ..StoreWrite::default()
+                },
+            )
+            .unwrap();
+        f.store
+            .write(
+                at(12),
+                StoreWrite {
+                    events: vec![superseded_event("s2")],
+                    attention_closures: vec![tag(0, "s2", ClosureCause::Superseded)],
+                    ..StoreWrite::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            f.store.decision_closure_cause_of(&aid("s1")).unwrap(),
+            Some(ClosureCause::StalePremise)
+        );
+        assert_eq!(
+            f.store.decision_closure_cause_of(&aid("s2")).unwrap(),
+            Some(ClosureCause::Superseded)
         );
     }
 }

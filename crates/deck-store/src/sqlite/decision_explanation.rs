@@ -388,9 +388,21 @@ fn plan_pack(
                 };
                 keys.push(option.key.clone());
             }
-            ("approve", keys)
+            let edited = choice.edits.as_deref().is_some_and(|e| !e.trim().is_empty());
+            if edited != commit.edits.is_some() {
+                return conflict("修正指示がイベントの答えと合わない");
+            }
+            if commit.answer_text.is_some() {
+                return conflict("選択の答えに自由記述は付けられない");
+            }
+            (if edited { "approve_with_edits" } else { "approve" }, keys)
         }
-        Some(AttentionAnswer::Text(_)) => ("text", Vec::new()),
+        Some(AttentionAnswer::Text(answer)) => {
+            if commit.edits.is_some() || commit.answer_text.is_some() != !answer.text.trim().is_empty() {
+                return conflict("自由記述がイベントの答えと合わない");
+            }
+            ("text", Vec::new())
+        }
         Some(AttentionAnswer::Dismiss(dismiss)) => {
             let Some(reason) = commit.reason.as_ref().filter(|r| r.is_meaningful()) else {
                 return conflict("却下・見送りには意味のある理由が要る");
@@ -526,6 +538,8 @@ fn insert_pack(
             principal_ref: commit.principal_ref.clone(),
             chosen_keys: plan.chosen_keys.clone(),
             operation: commit.operation.clone(),
+            edits: commit.edits.clone(),
+            answer_text: commit.answer_text.clone(),
             reason: commit.reason.clone(),
         },
         materials: presentation.materials.clone(),
@@ -571,6 +585,12 @@ fn insert_pack(
             pack.pack_id,
             rev.0
         ],
+    )?;
+    // 確定の後続配信（頼んだ dot への知らせ）は、確定と同じトランザクションで「未配信」と記録する。
+    tx.execute(
+        "INSERT INTO decision_answer_deliveries(judgment_id, closure_rev, created_at)
+         VALUES (?1, ?2, ?3)",
+        params![commit.judgment_id.0, rev.0, at.unix_secs()],
     )?;
     Ok(())
 }
@@ -892,6 +912,54 @@ impl DecisionExplanationStore for SqliteStore {
             )
             .optional()?;
         Ok(row.and_then(|(id, cause)| Some((AttentionId(id), ClosureCause::parse(&cause)?))))
+    }
+
+    fn decision_closure_cause_of(
+        &self,
+        judgment: &AttentionId,
+    ) -> Result<Option<ClosureCause>, StoreError> {
+        if !schema_ready(&self.connection)? {
+            return Ok(None);
+        }
+        let cause: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT cause FROM decision_closure_causes WHERE judgment_id = ?1",
+                [&judgment.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(cause.and_then(|c| ClosureCause::parse(&c)))
+    }
+
+    fn pending_answer_deliveries(&self) -> Result<Vec<AttentionId>, StoreError> {
+        if !schema_ready(&self.connection)? {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT judgment_id FROM decision_answer_deliveries
+             WHERE delivered_at IS NULL ORDER BY closure_rev",
+        )?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids.into_iter().map(AttentionId).collect())
+    }
+
+    fn mark_answer_delivered(
+        &mut self,
+        judgment: &AttentionId,
+        at: Timestamp,
+    ) -> Result<(), StoreError> {
+        if !schema_ready(&self.connection)? {
+            return Ok(());
+        }
+        self.connection.execute(
+            "UPDATE decision_answer_deliveries SET delivered_at = ?2
+             WHERE judgment_id = ?1 AND delivered_at IS NULL",
+            params![judgment.0, at.unix_secs()],
+        )?;
+        Ok(())
     }
 
     fn decision_pack_matches(&self, judgment: &AttentionId, rev: i64) -> Result<bool, StoreError> {

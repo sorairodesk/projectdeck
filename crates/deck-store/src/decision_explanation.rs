@@ -143,8 +143,12 @@ pub struct DecisionPackCommit {
     pub scope: DecisionScope,
     /// 認証由来の主体の不透明な参照。個人を識別できなければ `None`。
     pub principal_ref: Option<String>,
-    /// `approve`／`text`／`dismiss`。
+    /// `approve`／`approve_with_edits`／`text`／`dismiss`。
     pub operation: String,
+    /// 条件付き承認の修正指示（伏字済み）。`approve_with_edits` のときだけ `Some`。
+    pub edits: Option<String>,
+    /// 自由記述の答え（伏字済み）。`text` のときだけ `Some`。
+    pub answer_text: Option<String>,
     /// 伏字済みの理由。却下・見送りでは必須。
     pub reason: Option<DecisionReason>,
     /// 応答の鍵。`StoreWrite.response` の鍵と同じでなければ拒否する。
@@ -270,6 +274,28 @@ pub trait DecisionExplanationStore {
         _rev: i64,
     ) -> Result<Option<(AttentionId, ClosureCause)>, StoreError> {
         Ok(None)
+    }
+
+    /// 判断の閉鎖に保存した原因（rev を知らなくても引ける）。厳格範囲の閉鎖だけにある。
+    fn decision_closure_cause_of(
+        &self,
+        _judgment: &AttentionId,
+    ) -> Result<Option<ClosureCause>, StoreError> {
+        Ok(None)
+    }
+
+    /// 確定と同じトランザクションで記録した、まだ配信していない答えの知らせ（古い順）。
+    fn pending_answer_deliveries(&self) -> Result<Vec<AttentionId>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// 答えの知らせを配信できたと記録する（もう再送しない）。
+    fn mark_answer_delivered(
+        &mut self,
+        _judgment: &AttentionId,
+        _at: Timestamp,
+    ) -> Result<(), StoreError> {
+        Ok(())
     }
 
     /// 同じ判断ID・閉鎖 rev の正式パックがあるか（#655 の控えを抑止してよいかの確認）。

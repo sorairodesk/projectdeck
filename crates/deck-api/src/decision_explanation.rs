@@ -314,8 +314,15 @@ pub struct PackResolution {
     /// 選んだ案のキー。
     #[serde(default)]
     pub chosen_keys: Vec<String>,
-    /// 操作：`approve`（選択）／`text`（自由記述）／`dismiss`（見送り・却下）。
+    /// 操作：`approve`（選択）／`approve_with_edits`（修正して承認＝条件付き承認）／`text`（自由記述）／
+    /// `dismiss`（見送り・却下）。
     pub operation: String,
+    /// 条件付き承認で添えた修正指示（伏字済み）。`approve_with_edits` のときだけ入る。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edits: Option<String>,
+    /// 自由記述の答え（伏字済み）。`text` のときだけ入る。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<DecisionReason>,
 }
@@ -379,6 +386,10 @@ pub struct DecisionExplanation {
     /// 照合に失敗した（未知版・ハッシュ不一致）。本文は返さず、再現不能として隔離する。
     #[serde(default)]
     pub unreproducible: bool,
+    /// 厳格範囲の閉鎖に保存した原因（`stale_premise`＝前提の期限切れ、`superseded`＝置換 など）。
+    /// 閉鎖の原因を保存していない判断では入らない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure_cause: Option<String>,
     /// 表示に添える注意（旧控えの「提示内容の整合性は未検証」など）。
     #[serde(default)]
     pub notes: Vec<String>,
