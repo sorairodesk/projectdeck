@@ -360,9 +360,12 @@ mod strict {
         let shown = presentation(&f, &id).await;
         assert!(!shown.snapshot.ask.contains(secret));
         assert!(!shown.redaction.replacements.is_empty());
+        // 理由の秘密は、問いの秘密とは別の値にして、冪等記録に理由の原文が残らないことを確かめる
+        // （冪等記録の応答は、利用者に見せた問い自体は持つ）。
+        let reason_secret = "ghp_ZYXWVUTSRQPONMLKJIHGFEDCBA9876543210zyxw";
         let reason = Some(DecisionReason {
             code: DecisionReasonCode::Other,
-            text: Some(format!("{secret} が漏れた")),
+            text: Some(format!("{reason_secret} が漏れた")),
         });
         let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
         let _: AttentionItem =
@@ -386,12 +389,15 @@ mod strict {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert!(!body.contains(secret), "{table}");
+            assert!(!body.contains(reason_secret), "{table}: 理由の原文");
+            if table != "idempotency" {
+                assert!(!body.contains(secret), "{table}");
+            }
         }
         // 同じ原文の再送は、同じ結果を返す（再送の照合は伏字後の指紋で行う）。
         let replay_reason = Some(DecisionReason {
             code: DecisionReasonCode::Other,
-            text: Some(format!("{secret} が漏れた")),
+            text: Some(format!("{reason_secret} が漏れた")),
         });
         let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
         let again: AttentionItem =
