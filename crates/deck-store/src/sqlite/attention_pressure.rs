@@ -372,50 +372,51 @@ impl AttentionPressureStore for SqliteStore {
         &mut self,
         new: Reservation,
         max_active: u64,
-        now: Timestamp,
+        _now: Timestamp,
     ) -> Result<ReserveOutcome, StoreError> {
         let tx = self.write_transaction()?;
-        let existing: Option<(String, i64)> = tx
+        let existing: Option<String> = tx
             .query_row(
-                "SELECT state, expires_at FROM attention_generation_admission
+                "SELECT state FROM attention_generation_admission
                  WHERE project = ?1 AND request_id = ?2",
                 params![new.project.0, new.request_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .optional()?;
-        if existing
-            .as_ref()
-            .is_some_and(|(state, expires)| state == "reserved" && *expires > now.unix_secs())
-        {
-            return Ok(ReserveOutcome::Existing);
+        // 同じ要求の行は、状態や期限にかかわらず上書きしない。期限は照合を始める契機にとどめ、解放が
+        // 確定するまで同じ要求を再発行しない（結び付けの上書きも防ぐ）。
+        match existing.as_deref() {
+            Some("reserved") => return Ok(ReserveOutcome::Existing),
+            Some("quarantined") => return Ok(ReserveOutcome::Quarantined),
+            Some(_) => return Ok(ReserveOutcome::AlreadyReleased),
+            None => {}
         }
-        // 結果不明の隔離は、期限だけでは取り直さない。
-        if existing
-            .as_ref()
-            .is_some_and(|(state, _)| state == "quarantined")
-        {
-            return Ok(ReserveOutcome::Quarantined);
+        if let Some(binding) = &new.binding {
+            let taken: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM attention_generation_admission
+                 WHERE project = ?1 AND binding = ?2",
+                params![new.project.0, binding],
+                |row| row.get(0),
+            )?;
+            if taken > 0 {
+                return Err(StoreError::Conflict(
+                    "結び付けは別の要求の予約が既に持っている（結び付けは企画内で一意）".into(),
+                ));
+            }
         }
         let active: i64 = tx.query_row(
             "SELECT COUNT(*) FROM attention_generation_admission
-             WHERE project = ?1
-               AND (state = 'quarantined' OR (state = 'reserved' AND expires_at > ?2))",
-            params![new.project.0, now.unix_secs()],
+             WHERE project = ?1 AND state IN ('reserved', 'quarantined')",
+            params![new.project.0],
             |row| row.get(0),
         )?;
         if u64::try_from(active.max(0)).unwrap_or(0) >= max_active {
             return Ok(ReserveOutcome::Full);
         }
-        // 解放済み・期限切れの同じ要求は、同じ行を取り直す。
         tx.execute(
             "INSERT INTO attention_generation_admission(project, request_id, producer, kind, binding,
                  state, release_reason, reserved_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?7, 'reserved', NULL, ?5, ?6)
-             ON CONFLICT(project, request_id) DO UPDATE SET
-                 producer = excluded.producer, kind = excluded.kind, binding = excluded.binding,
-                 state = 'reserved',
-                 release_reason = NULL, reserved_at = excluded.reserved_at,
-                 expires_at = excluded.expires_at",
+             VALUES (?1, ?2, ?3, ?4, ?7, 'reserved', NULL, ?5, ?6)",
             params![
                 new.project.0,
                 new.request_id,
@@ -433,20 +434,14 @@ impl AttentionPressureStore for SqliteStore {
     fn active_reservations(
         &self,
         project: &ProjectId,
-        now: Timestamp,
+        _now: Timestamp,
     ) -> Result<Vec<Reservation>, StoreError> {
         let sql = format!(
             "SELECT {RESERVATION_COLUMNS} FROM attention_generation_admission
-             WHERE project = ?1
-               AND (state = 'quarantined' OR (state = 'reserved' AND expires_at > ?2))
+             WHERE project = ?1 AND state IN ('reserved', 'quarantined')
              ORDER BY reserved_at, request_id"
         );
-        many(
-            &self.connection,
-            &sql,
-            params![project.0, now.unix_secs()],
-            reservation,
-        )
+        many(&self.connection, &sql, params![project.0], reservation)
     }
 
     fn release_reservations(
@@ -497,21 +492,20 @@ impl AttentionPressureStore for SqliteStore {
     fn quarantine_unbound_reservations(
         &mut self,
         project: &ProjectId,
-        producer: &str,
     ) -> Result<Vec<String>, StoreError> {
         let tx = self.write_transaction()?;
         let ids = many(
             &tx,
             "SELECT request_id FROM attention_generation_admission
-             WHERE project = ?1 AND producer = ?2 AND state = 'reserved' ORDER BY request_id",
-            params![project.0, producer],
+             WHERE project = ?1 AND binding IS NULL AND state = 'reserved' ORDER BY request_id",
+            params![project.0],
             |row| Ok(row.get::<_, String>(0)?),
         )?;
         tx.execute(
             "UPDATE attention_generation_admission
              SET state = 'quarantined', release_reason = 'unbound_producer'
-             WHERE project = ?1 AND producer = ?2 AND state = 'reserved'",
-            params![project.0, producer],
+             WHERE project = ?1 AND binding IS NULL AND state = 'reserved'",
+            params![project.0],
         )?;
         tx.commit()?;
         Ok(ids)
@@ -838,13 +832,11 @@ mod tests {
             unbound.binding = None;
             store.reserve_admission(unbound, 5, now).unwrap();
         }
-        // 期限内でも、結べない producer の予約は隔離する。別の producer は触らない。
+        // 期限内でも、結び付けのない予約は producer を問わず隔離する。結び付けのある予約は触らない。
         let mut other = reservation_of(&project, "x", 100, 10_000);
         other.producer = "bound".into();
         store.reserve_admission(other, 5, now).unwrap();
-        let mut ids = store
-            .quarantine_unbound_reservations(&project, "todo_notice")
-            .unwrap();
+        let mut ids = store.quarantine_unbound_reservations(&project).unwrap();
         ids.sort();
         assert_eq!(ids, vec!["a".to_owned(), "b".to_owned()]);
         let live = store.active_reservations(&project, now).unwrap();
@@ -855,13 +847,14 @@ mod tests {
                 .count(),
             2
         );
-        // 隔離は期限が過ぎても枠を消費し続け、証跡のある解放だけが枠を空ける。
+        // 期限は照合の契機にとどまり、未解放の予約は期限が過ぎても枠を消費し続ける
+        // （隔離する前の期限切れの `Reserved` も同じ）。証跡のある解放だけが枠を空ける。
         assert_eq!(
             store
                 .active_reservations(&project, at(20_000))
                 .unwrap()
                 .len(),
-            2
+            3
         );
         // 結び付け（binding）のない予約は、どの証跡でも解放できない。
         let cancel = ReleaseEvidence::ConfirmedCancel {
@@ -880,7 +873,7 @@ mod tests {
                 .active_reservations(&project, at(20_000))
                 .unwrap()
                 .len(),
-            2
+            3
         );
         // 結べる予約（binding あり）は、一致する取消の証跡で解放できる。
         assert_eq!(
@@ -899,7 +892,7 @@ mod tests {
                 .active_reservations(&project, at(20_000))
                 .unwrap()
                 .len(),
-            3,
+            4,
             "解放するまで計上される"
         );
         assert_eq!(
@@ -913,7 +906,7 @@ mod tests {
                 .active_reservations(&project, at(20_000))
                 .unwrap()
                 .len(),
-            2,
+            3,
             "解放した1件だけが外れる"
         );
     }
@@ -966,8 +959,30 @@ mod tests {
             1
         );
         assert_eq!(reserve(&mut store, "c", 2), ReserveOutcome::Reserved);
-        // 期限が過ぎた予約は、期限だけでは解放も再発行もしない。結果不明として隔離し、枠を消費し続ける。
+        // 期限が過ぎた予約は、期限だけでは解放も再発行もしない。期限は照合を始める契機にとどまり、
+        // 隔離する前でも枠を消費し続け、同じ要求の結び付けを上書きして取り直すこともできない。
         let later = at(250);
+        assert_eq!(
+            store.active_reservations(&project, later).unwrap().len(),
+            2,
+            "期限切れの Reserved も解放が確定するまで計上する"
+        );
+        assert_eq!(
+            reserve(&mut store, "d", 2),
+            ReserveOutcome::Full,
+            "期限切れの未確定の予約が枠を塞ぐ"
+        );
+        let mut rebinding = reservation_of(&project, "b", 250, 400);
+        rebinding.binding = Some("launch:other".into());
+        assert_eq!(
+            store.reserve_admission(rebinding, 5, later).unwrap(),
+            ReserveOutcome::Existing,
+            "期限切れでも同じ要求の予約は上書きしない"
+        );
+        // 結び付けは企画内で一意。別の要求が同じ結び付けを持てない。
+        let mut dup = reservation_of(&project, "e", 250, 400);
+        dup.binding = Some("launch:run-b".into());
+        assert!(store.reserve_admission(dup, 5, later).is_err());
         let mut expired = store.expire_reservations(&project, later).unwrap();
         expired.sort();
         assert_eq!(expired, vec!["b".to_owned(), "c".to_owned()]);
@@ -1054,11 +1069,12 @@ mod tests {
             store
                 .reserve_admission(reservation_of(&project, "b", 250, 400), 5, later)
                 .unwrap(),
-            ReserveOutcome::Reserved
+            ReserveOutcome::AlreadyReleased,
+            "解放済みの要求も結び付けを上書きして再発行しない"
         );
         drop(store);
         let store = open(dir.path());
-        assert_eq!(store.active_reservations(&project, later).unwrap().len(), 2);
+        assert_eq!(store.active_reservations(&project, later).unwrap().len(), 1);
     }
 
     fn opened(id: &str) -> deck_api::DeckEvent {
