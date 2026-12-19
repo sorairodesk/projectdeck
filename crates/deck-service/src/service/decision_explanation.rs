@@ -622,6 +622,8 @@ impl Service {
             if visible {
                 let mut notes = Vec::new();
                 let mut exported: ExportedDecisionPack = project_pack(*pack, &mut notes).into();
+                // 書き出しでは、原本の `content_hash` を返さない。この DTO の検証は `export_hash` だけで行う。
+                exported.integrity.content_hash.clear();
                 // 返す DTO そのものに専用のハッシュを付ける（欄の落とし・改名のあとの形で計算する）。
                 exported.export_hash = deck_store::export_pack_hash(&exported)
                     .map_err(|error| super::internal(error.to_string()))?;
@@ -852,8 +854,11 @@ fn project_pack(
             paths.join(", ")
         ));
         pack.redaction.replacements.extend(extra);
+        // 原本のハッシュは、追加伏字で隠した本文の照合に使えてしまうので返さない（保存側の値は store に残る）。
+        pack.integrity.content_hash.clear();
+        pack.presentation_hash.clear();
     }
-    // `content_hash` と `presentation_hash` は当時保存した原本の証跡のまま。返した本文の検証には
+    // 追加伏字がなければ、`content_hash` と `presentation_hash` は保存した原本のまま。返した本文の検証には
     // `projection_hash` を使う（追加伏字がなくても付ける）。
     pack.integrity.projection_hash = deck_store::pack_projection_hash(&pack).ok();
     pack
@@ -945,8 +950,14 @@ mod tests {
         let all = serde_json::to_string(&out).unwrap();
         assert!(!all.contains(secret), "{all}");
         assert_eq!(out.redaction.replacements.len(), 4);
-        // 保存した原本の証跡は上書きせず、返した本文は projection_hash で検証する。
-        assert_eq!(out.integrity.content_hash, "old");
+        // 追加伏字をかけたので、原本のハッシュは返さず（空で JSON にも出ない）、返した本文は
+        // projection_hash で検証する。
+        assert_eq!(out.integrity.content_hash, "");
+        assert_eq!(out.presentation_hash, "");
+        assert!(
+            !all.contains("content_hash") && !all.contains("presentation_hash"),
+            "{all}"
+        );
         assert_eq!(
             out.integrity.projection_hash,
             Some(deck_store::pack_projection_hash(&out).unwrap())

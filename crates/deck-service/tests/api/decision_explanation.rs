@@ -694,8 +694,8 @@ mod strict {
         assert!(dto.get("record_kind").is_none() && dto.get("presentation_hash").is_none());
         let claimed = dto["export_hash"].as_str().unwrap().to_string();
         assert_eq!(claimed, rehash(dto.clone(), &["export_hash"]));
-        // 保存した原本の証跡は上書きしない。
-        assert_eq!(dto["integrity"]["content_hash"].as_str().unwrap().len(), 64);
+        // 書き出しは原本の content_hash を返さない（保存側の値は上書きもしない）。
+        assert!(dto["integrity"].get("content_hash").is_none());
 
         let raw: serde_json::Value = read(
             f.h.get(&format!("/v2/attention/{}/explanation", id.0))
@@ -714,6 +714,83 @@ mod strict {
             deck_store::pack_content_hash(&typed).unwrap()
         );
         assert_eq!(typed.presentation_hash, shown.presentation_hash);
+    }
+
+    /// 追加伏字をかけた読み出し・書き出しは、原本の `content_hash`・`presentation_hash` を返さない。返した本文は
+    /// `projection_hash`・`export_hash` で検証できる。
+    #[tokio::test]
+    async fn an_extra_redaction_never_returns_the_original_hashes() {
+        let f = fixture().await;
+        enable(&f).await;
+        let id = f.ask("どちらの案にしますか").await;
+        let shown = presentation(&f, &id).await;
+        let _: AttentionItem =
+            read(explained(&f, &id, pick(0), &shown.presentation_id, None, "k").await).await;
+
+        // 保存した本文を、のちの伏字方針で新たに伏字になる秘密つきに差し替える（原本のハッシュは付け直す）。
+        let secret = "ghp_QWERTYUIOPASDFGHJKLZXCVBNM1234567890qwer";
+        let conn = f.raw();
+        let (body, closure_rev): (String, i64) = conn
+            .query_row(
+                "SELECT body, closure_rev FROM decision_explanation_packs WHERE judgment_id = ?1",
+                [&id.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let mut stored: DecisionExplanationPack = serde_json::from_str(&body).unwrap();
+        stored.snapshot.ask = format!("鍵 {secret} を使いますか");
+        let original = deck_store::pack_content_hash(&stored).unwrap();
+        stored.integrity.content_hash = original.clone();
+        conn.execute(
+            "UPDATE decision_explanation_packs SET body = ?1, content_hash = ?2 WHERE judgment_id = ?3 AND closure_rev = ?4",
+            rusqlite::params![serde_json::to_string(&stored).unwrap(), original, id.0, closure_rev],
+        )
+        .unwrap();
+
+        let rehash = |mut value: serde_json::Value, path: &[&str]| -> String {
+            let (last, parents) = path.split_last().unwrap();
+            let mut at = &mut value;
+            for part in parents {
+                at = at.get_mut(*part).unwrap();
+            }
+            at.as_object_mut().unwrap().remove(*last);
+            deck_store::sha256_hex(deck_store::canonical_json(&value).as_bytes())
+        };
+
+        // 読み出し：追加伏字あり。原本のハッシュ2つを返さず、projection_hash で検証できる。
+        let raw: serde_json::Value = read(
+            f.h.get(&format!("/v2/attention/{}/explanation", id.0))
+                .await,
+        )
+        .await;
+        let text = raw.to_string();
+        assert!(!text.contains(secret), "{text}");
+        assert!(!text.contains(&original), "原本の content_hash を返さない");
+        assert!(
+            !text.contains(&shown.presentation_hash),
+            "原本の presentation_hash を返さない"
+        );
+        let pack = raw["pack"].clone();
+        assert!(pack.get("presentation_hash").is_none(), "{pack}");
+        assert!(pack["integrity"].get("content_hash").is_none(), "{pack}");
+        assert_eq!(
+            pack["integrity"]["projection_hash"].as_str().unwrap(),
+            rehash(pack.clone(), &["integrity", "projection_hash"])
+        );
+
+        // 書き出し：同じく原本のハッシュを返さず、export_hash で検証できる。
+        let export: serde_json::Value = read(f.h.get("/v2/export?decision_packs=true").await).await;
+        let etext = export.to_string();
+        assert!(
+            !etext.contains(secret) && !etext.contains(&original),
+            "{etext}"
+        );
+        let dto = export["decision_explanation_packs"][0].clone();
+        assert!(dto["integrity"].get("content_hash").is_none(), "{dto}");
+        assert_eq!(
+            dto["export_hash"].as_str().unwrap(),
+            rehash(dto.clone(), &["export_hash"])
+        );
     }
 
     /// OFF にしたあとの正式回答の再送は、現行の設定と分けて保存済みの応答を返す（副作用なし）。
