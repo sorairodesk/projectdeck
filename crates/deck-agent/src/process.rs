@@ -765,7 +765,11 @@ mod group {
         let mut out = Vec::new();
         for entry in std::fs::read_dir("/proc").ok()? {
             let Ok(entry) = entry else { continue };
-            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
                 continue;
             };
             // 読む間に消えた者は、もういない。
@@ -801,7 +805,9 @@ mod group {
     #[cfg(target_os = "linux")]
     pub(super) fn reap_group_zombies(group: u32) {
         use rustix::process::{Pid, WaitOptions, waitpid};
-        let Some(children) = my_children() else { return };
+        let Some(children) = my_children() else {
+            return;
+        };
         for (pid, state, pgrp) in children {
             if state == 'Z'
                 && pgrp == group

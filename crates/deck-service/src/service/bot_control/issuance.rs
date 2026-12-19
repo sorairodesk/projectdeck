@@ -315,12 +315,18 @@ impl Service {
 
     /// `mark_ready` の行：PR が Draft でなくなったと読めれば、送信の効果は完結している（待っている書込みは
     /// ない）。Draft のままなら、遅れて届く可能性があるので確認できない。
-    fn reconcile_mark_ready(&self, row: &IssuanceRow, port: &dyn super::ports::HandoffPort) -> Verdict {
+    fn reconcile_mark_ready(
+        &self,
+        row: &IssuanceRow,
+        port: &dyn super::ports::HandoffPort,
+    ) -> Verdict {
         let (Some(repo), Some(pr)) = (row.repo.as_deref(), row.pr) else {
             return Verdict::Unresolved("Ready 化の対象を確定できない".into());
         };
         match port.read_pr_ready(repo, pr) {
-            Ok(true) => Verdict::Absent("PR が Draft でないことを読取りで確認した（Ready 化は完結）".into()),
+            Ok(true) => {
+                Verdict::Absent("PR が Draft でないことを読取りで確認した（Ready 化は完結）".into())
+            }
             Ok(false) => Verdict::Unresolved(
                 "PR がまだ Draft。Ready 化の送信が遅れて届く可能性を除外できない".into(),
             ),

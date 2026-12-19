@@ -115,7 +115,11 @@ fn soon() -> Instant {
 /// あるので、証拠にならない（Pausing を維持）。その子孫が終われば、証拠になる。
 #[test]
 fn an_escaped_descendant_blocks_the_proof_until_it_is_gone() {
-    if std::process::Command::new("setsid").arg("--version").output().is_err() {
+    if std::process::Command::new("setsid")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("setsid がないので飛ばす");
         return;
     }
@@ -131,9 +135,7 @@ fn an_escaped_descendant_blocks_the_proof_until_it_is_gone() {
     std::thread::sleep(Duration::from_millis(500));
     assert!(alive(escaped));
 
-    let done = s
-        .port
-        .request(request(&s, StopOp::Terminate), soon());
+    let done = s.port.request(request(&s, StopOp::Terminate), soon());
     let proved = done.as_ref().is_ok_and(|d| d.proves_no_write());
     assert!(!proved, "グループ外の子孫が残るのに証拠になった: {done:?}");
     assert!(alive(escaped), "グループの外の者は止められない前提");
@@ -158,5 +160,7 @@ fn an_escaped_descendant_blocks_the_proof_until_it_is_gone() {
 }
 
 fn kill9(pid: u32) {
-    let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status();
 }

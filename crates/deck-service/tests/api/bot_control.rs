@@ -659,7 +659,10 @@ async fn an_operator_grant_is_bound_to_its_scope() {
     // 別の repo・全体（範囲を言わない）は断る。
     for (id, scopes) in [
         ("p-other", vec![repo_scope("example/b")]),
-        ("p-mixed", vec![repo_scope("example/a"), repo_scope("example/b")]),
+        (
+            "p-mixed",
+            vec![repo_scope("example/a"), repo_scope("example/b")],
+        ),
         ("p-all", vec![]),
         ("p-inst", vec![instance_scope()]),
     ] {

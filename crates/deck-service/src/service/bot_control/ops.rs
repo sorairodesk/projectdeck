@@ -529,11 +529,7 @@ impl Service {
 
     /// 所有者は全操作。運用管理者は、所有者が発行した grant の範囲（pause／force_*）だけ。
     /// 取消・局所保留の解消・回収の承認と実行・承認や grant の発行は、所有者だけ。
-    fn bot_authorize(
-        &self,
-        actor: &BotActor,
-        command: &BotControlCommand,
-    ) -> Result<(), ApiError> {
+    fn bot_authorize(&self, actor: &BotActor, command: &BotControlCommand) -> Result<(), ApiError> {
         let BotActor::Operator(subject) = actor else {
             return Ok(());
         };

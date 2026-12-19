@@ -102,8 +102,12 @@ async fn agents_talk_to_the_bot_under_their_own_names() {
     );
     let (is_error, _) = gateway_tool(&app, &muse, "report_progress", serde_json::json!({})).await;
     assert!(is_error, "Track の道具は使えない");
-    let (is_error, _) = gateway_tool(&app, &muse, "bot_control_status", serde_json::json!({})).await;
-    assert!(is_error, "bot の状態読取は手元の窓口だけの道具（Gateway では一覧にも呼出しにも出ない）");
+    let (is_error, _) =
+        gateway_tool(&app, &muse, "bot_control_status", serde_json::json!({})).await;
+    assert!(
+        is_error,
+        "bot の状態読取は手元の窓口だけの道具（Gateway では一覧にも呼出しにも出ない）"
+    );
 
     // bot への発言には、窓口の印と送り手の名前が付く。
     let (is_error, sent) = gateway_tool(

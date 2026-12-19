@@ -184,9 +184,11 @@ impl Grant {
     /// 要求された範囲の**すべて**が、この grant の範囲のどれかに包含されるか。
     pub(crate) fn covers_all(&self, required: &[BotScope]) -> bool {
         !required.is_empty()
-            && required
-                .iter()
-                .all(|need| self.scopes.iter().any(|held| super::scope::covers(held, need)))
+            && required.iter().all(|need| {
+                self.scopes
+                    .iter()
+                    .any(|held| super::scope::covers(held, need))
+            })
     }
 
     pub(crate) fn valid_for(&self, subject: &str, operation: &str, now: Timestamp) -> bool {
