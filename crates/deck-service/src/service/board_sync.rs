@@ -281,6 +281,7 @@ impl Service {
             let rev = inner.store.write(
                 at,
                 StoreWrite {
+                    releases: Vec::new(),
                     events: Vec::new(),
                     moves,
                     response: None,

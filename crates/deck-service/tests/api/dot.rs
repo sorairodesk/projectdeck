@@ -5120,7 +5120,10 @@ async fn harness_with_legacy_reservations() -> (Harness, Router) {
 }
 
 #[tokio::test]
-async fn confirming_the_bound_decision_releases_its_reservation_in_the_same_write() {
+async fn creating_a_decision_without_the_generators_release_never_frees_a_bound_reservation() {
+    // 判断の ID だけでは解放先が決まらない（結び付けは企画内で一意で、別企画が同じ結び付けを持てる）。
+    // 今の service の経路は、予約を積む生成側も、企画・要求 ID を渡す呼び出しもないので、判断を作っても
+    // 結び付いた予約は解放しない（解放は、生成側が企画・要求 ID を渡す `StoreWrite::releases` だけ）。
     let mut store = MemoryStore::default();
     for (request, decision) in [("req-a", "held0"), ("req-b", "held1")] {
         let outcome = store
@@ -5143,12 +5146,8 @@ async fn confirming_the_bound_decision_releases_its_reservation_in_the_same_writ
     }
     let (h, _app) = new_project_dot_harness(store).await;
     assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(2));
-    // 判断（正本）を作る service の書き込みが、結び付いた予約1件だけを同じ書き込みで解放する。
-    open_dot_asks(&h, 1);
-    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(1));
-    // 同じ判断の再送では、残りの予約を解放しない。
-    open_dot_asks(&h, 1);
-    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(1));
+    open_dot_asks(&h, 2);
+    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(2));
 }
 
 #[tokio::test]

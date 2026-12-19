@@ -80,21 +80,75 @@ fn write_emergency(tx: &Transaction<'_>, new: &crate::EmergencyWrite) -> Result<
     Ok(())
 }
 
-/// 判断（正本）の作成と同じ取引で、その判断に結び付いた予約（`binding = decision:<id>`）を解放する。
-/// 解放するのは予約中（`reserved`）だけ。結果不明の隔離は、元の証跡を照合する権限者の監査付きの
-/// 経路でだけ外すので、ここでは触らない。同じ判断の再送は、解放済みなので何も変えない（冪等）。
-pub(super) fn release_for_decision(
+/// 判断（正本）の作成と同じ取引で、生成側が渡した予約（企画・要求 ID・判断の ID）を解放する。
+/// 判断の ID だけでは解放先が決まらない（結び付けは企画内でだけ一意）ので、企画・要求 ID・結び付け
+/// （`decision:<id>`）が全部一致する1件だけを解放する。この書き込みが作らない判断を指す渡し方は
+/// 所属を確かめられないので `Conflict`。隔離は外さない（権限者の監査付きの経路に限る）。冪等。
+pub(super) fn release_with_decisions(
     tx: &Transaction<'_>,
-    decision: &AttentionId,
     at: Timestamp,
+    events: &[deck_api::DeckEvent],
+    releases: &[crate::ReservationRelease],
 ) -> Result<usize, StoreError> {
-    let binding = format!("decision:{}", decision.0);
-    Ok(tx.execute(
-        "UPDATE attention_generation_admission
-         SET state = 'released', release_reason = ?1, released_at = ?2
-         WHERE binding = ?1 AND state = 'reserved'",
-        params![binding, at.unix_secs()],
-    )?)
+    let mut released = 0;
+    for release in releases {
+        let opened = events.iter().any(|event| {
+            matches!(event, deck_api::DeckEvent::AttentionOpened(item) if item.id == release.decision)
+        });
+        if !opened {
+            return Err(StoreError::Conflict(
+                "解放を求める判断が、この書き込みで作る判断にない".into(),
+            ));
+        }
+        let proof = ReleaseEvidence::Decision {
+            request_id: release.request_id.clone(),
+            decision: release.decision.clone(),
+        };
+        released += release_one(tx, &release.project, &proof, at, false)?;
+    }
+    Ok(released)
+}
+
+/// 証跡1件を、対象の予約（企画・要求 ID）と結び付けで照合して解放する。`quarantined` が偽なら予約中だけを解放する。
+fn release_one(
+    tx: &Transaction<'_>,
+    project: &ProjectId,
+    proof: &ReleaseEvidence,
+    at: Timestamp,
+    release_quarantined: bool,
+) -> Result<usize, StoreError> {
+    let (Some(binding), Some(reason)) = (proof.binding(), proof.reason()) else {
+        return Err(StoreError::Conflict(
+            "予約の解放には、結び付いた起動・判断の ID か取消の証跡が要る".into(),
+        ));
+    };
+    let row: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT state, binding FROM attention_generation_admission
+             WHERE project = ?1 AND request_id = ?2",
+            params![project.0, proof.request_id()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((state, bound)) = row else {
+        return Err(StoreError::Conflict(
+            "証跡が結び付く予約がない（企画・要求 ID が一致しない）".into(),
+        ));
+    };
+    if bound.as_deref() != Some(binding.as_str()) {
+        return Err(StoreError::Conflict(
+            "証跡が予約の結び付けと一致しない（別の予約の証跡、または結べない予約）".into(),
+        ));
+    }
+    if state == "reserved" || (release_quarantined && state == "quarantined") {
+        return Ok(tx.execute(
+            "UPDATE attention_generation_admission
+             SET state = 'released', release_reason = ?3, released_at = ?4
+             WHERE project = ?1 AND request_id = ?2",
+            params![project.0, proof.request_id(), reason, at.unix_secs()],
+        )?);
+    }
+    Ok(0)
 }
 
 fn insert_audit(tx: &Transaction<'_>, audit: &PressureAudit) -> Result<(), StoreError> {
@@ -470,37 +524,7 @@ impl AttentionPressureStore for SqliteStore {
         let tx = self.write_transaction()?;
         let mut released = 0;
         for proof in evidence {
-            let (Some(binding), Some(reason)) = (proof.binding(), proof.reason()) else {
-                return Err(StoreError::Conflict(
-                    "予約の解放には、結び付いた起動・判断の ID か取消の証跡が要る".into(),
-                ));
-            };
-            let row: Option<(String, Option<String>)> = tx
-                .query_row(
-                    "SELECT state, binding FROM attention_generation_admission
-                     WHERE project = ?1 AND request_id = ?2",
-                    params![project.0, proof.request_id()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            let Some((state, bound)) = row else {
-                return Err(StoreError::Conflict(
-                    "証跡が結び付く予約がない（要求 ID が一致しない）".into(),
-                ));
-            };
-            if bound.as_deref() != Some(binding.as_str()) {
-                return Err(StoreError::Conflict(
-                    "証跡が予約の結び付けと一致しない（別の予約の証跡、または結べない予約）".into(),
-                ));
-            }
-            if state == "reserved" || state == "quarantined" {
-                released += tx.execute(
-                    "UPDATE attention_generation_admission
-                     SET state = 'released', release_reason = ?3, released_at = ?4
-                     WHERE project = ?1 AND request_id = ?2",
-                    params![project.0, proof.request_id(), reason, at.unix_secs()],
-                )?;
-            }
+            released += release_one(&tx, project, proof, at, true)?;
         }
         tx.commit()?;
         Ok(released)
@@ -1139,8 +1163,40 @@ mod tests {
             .map(|r| r.state)
     }
 
+    /// 判断（`decision`）を作り、企画・要求 ID を渡して、その予約の解放を同じ書き込みに載せる。
+    fn open_releasing(
+        project: &ProjectId,
+        request: &str,
+        decision: &str,
+    ) -> (Vec<deck_api::DeckEvent>, Vec<crate::ReservationRelease>) {
+        (
+            vec![opened(decision)],
+            vec![crate::ReservationRelease {
+                project: project.clone(),
+                request_id: request.into(),
+                decision: AttentionId(decision.into()),
+            }],
+        )
+    }
+
+    fn write_releasing(
+        store: &mut SqliteStore,
+        now: i64,
+        events: Vec<deck_api::DeckEvent>,
+        releases: Vec<crate::ReservationRelease>,
+    ) -> Result<deck_api::Rev, StoreError> {
+        store.write(
+            at(now),
+            crate::StoreWrite {
+                events,
+                releases,
+                ..crate::StoreWrite::default()
+            },
+        )
+    }
+
     #[test]
-    fn creating_the_bound_decision_releases_exactly_that_reservation_in_the_same_transaction() {
+    fn the_generator_names_project_and_request_and_only_that_reservation_is_released() {
         let dir = tempfile::tempdir().unwrap();
         let project = ProjectId("p".into());
         let mut store = open(dir.path());
@@ -1152,43 +1208,95 @@ mod tests {
                 ReserveOutcome::Reserved
             );
         }
-        // 結び付けのない判断を作っても、どの予約も解放しない。
-        store.commit(at(110), vec![opened("other")]).unwrap();
+        // 解放を渡さない書き込みは、結び付いた判断を作っても何も解放しない（判断の作成だけでは解放しない）。
+        store.commit(at(110), vec![opened("d1")]).unwrap();
         assert_eq!(
             store.active_reservations(&project, at(110)).unwrap().len(),
             2
         );
-        // 結び付いた判断を作ると、その1件だけが解放される。
-        store.commit(at(120), vec![opened("d1")]).unwrap();
+        // 生成側が企画・要求 ID を渡すと、その1件だけが同じ取引で解放される。
+        let (events, releases) = open_releasing(&project, "r2", "d2");
+        write_releasing(&mut store, 120, events, releases).unwrap();
+        assert_eq!(state_of(&store, &project, "r2"), None);
         assert_eq!(
             state_of(&store, &project, "r1"),
-            None,
-            "解放されて計上から外れる"
-        );
-        assert_eq!(
-            state_of(&store, &project, "r2"),
             Some(ReservationState::Reserved)
         );
-        // 同じ判断の再送（もう一度書く）は冪等で、ほかの予約を巻き込まない。
-        let _ = store.commit(at(130), vec![opened("d1")]);
+        // 解放済みの再送は冪等で、ほかの予約を巻き込まない。解放済みの要求は再発行できない。
+        let (events, releases) = open_releasing(&project, "r2", "d2");
+        let _ = write_releasing(&mut store, 130, events, releases);
         assert_eq!(
-            state_of(&store, &project, "r2"),
+            state_of(&store, &project, "r1"),
             Some(ReservationState::Reserved)
         );
-        // 解放済みの要求は再発行できない。
         assert_eq!(
             store
-                .reserve_admission(decision_bound(&project, "r1", "d9"), 5, at(140))
+                .reserve_admission(decision_bound(&project, "r2", "d9"), 5, at(140))
                 .unwrap(),
             ReserveOutcome::AlreadyReleased
         );
         // 再起動しても、判断も解放も残る。
         drop(store);
         let store = open(dir.path());
-        assert!(store.attention(&AttentionId("d1".into())).is_ok());
-        assert_eq!(state_of(&store, &project, "r1"), None);
+        assert!(store.attention(&AttentionId("d2".into())).is_ok());
+        assert_eq!(state_of(&store, &project, "r2"), None);
         assert_eq!(
-            state_of(&store, &project, "r2"),
+            state_of(&store, &project, "r1"),
+            Some(ReservationState::Reserved)
+        );
+    }
+
+    #[test]
+    fn the_same_binding_in_two_projects_is_never_released_by_the_other_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (ProjectId("a".into()), ProjectId("b".into()));
+        let mut store = open(dir.path());
+        // 一意制約は（企画, binding）なので、同じ binding を2企画が持てる。要求 ID も同じにしてよい。
+        for project in [&a, &b] {
+            assert_eq!(
+                store
+                    .reserve_admission(decision_bound(project, "r1", "d1"), 5, at(100))
+                    .unwrap(),
+                ReserveOutcome::Reserved
+            );
+        }
+        // 企画 a を名指すと、b の予約は解放されない。
+        let (events, releases) = open_releasing(&a, "r1", "d1");
+        write_releasing(&mut store, 120, events, releases).unwrap();
+        assert_eq!(state_of(&store, &a, "r1"), None);
+        assert_eq!(
+            state_of(&store, &b, "r1"),
+            Some(ReservationState::Reserved),
+            "別企画の同じ結び付けは解放しない"
+        );
+        // 要求 ID が違えば（同じ企画でも）解放しない。所属が不明な渡し方は何も書かない。
+        let (events, mut releases) = open_releasing(&b, "other", "d1");
+        releases[0].request_id = "other".into();
+        let rev = store.state().unwrap().rev;
+        assert!(write_releasing(&mut store, 130, events, releases).is_err());
+        assert_eq!(store.state().unwrap().rev, rev);
+        assert_eq!(state_of(&store, &b, "r1"), Some(ReservationState::Reserved));
+    }
+
+    #[test]
+    fn an_unowned_or_foreign_release_is_refused_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectId("p".into());
+        let mut store = open(dir.path());
+        store
+            .reserve_admission(decision_bound(&project, "r1", "d1"), 5, at(100))
+            .unwrap();
+        let rev = store.state().unwrap().rev;
+        // この書き込みが作らない判断を指す（所属を確かめられない）。
+        let (_, releases) = open_releasing(&project, "r1", "d1");
+        assert!(write_releasing(&mut store, 110, vec![opened("other")], releases).is_err());
+        // 結び付けが違う判断。
+        let (events, releases) = open_releasing(&project, "r1", "d2");
+        assert!(write_releasing(&mut store, 111, events, releases).is_err());
+        assert_eq!(store.state().unwrap().rev, rev, "判断も記録されない");
+        assert!(store.attention(&AttentionId("d2".into())).is_err());
+        assert_eq!(
+            state_of(&store, &project, "r1"),
             Some(ReservationState::Reserved)
         );
     }
@@ -1210,7 +1318,8 @@ mod tests {
             )
             .unwrap();
         let rev = store.state().unwrap().rev;
-        assert!(store.commit(at(120), vec![opened("d1")]).is_err());
+        let (events, releases) = open_releasing(&project, "r1", "d1");
+        assert!(write_releasing(&mut store, 120, events, releases).is_err());
         assert!(
             store.attention(&AttentionId("d1".into())).is_err(),
             "判断だけ進まない"
@@ -1229,14 +1338,17 @@ mod tests {
             since: deck_api::Rev(0),
             reason: "x".into(),
         });
-        assert!(store.commit(at(130), vec![opened("d1"), broken]).is_err());
+        let (mut events, releases) = open_releasing(&project, "r1", "d1");
+        events.push(broken);
+        assert!(write_releasing(&mut store, 130, events, releases).is_err());
         assert_eq!(
             state_of(&store, &project, "r1"),
             Some(ReservationState::Reserved)
         );
         assert!(store.attention(&AttentionId("d1".into())).is_err());
         // 障害が直れば、同じ書込みの再送で両方が進む。
-        store.commit(at(140), vec![opened("d1")]).unwrap();
+        let (events, releases) = open_releasing(&project, "r1", "d1");
+        write_releasing(&mut store, 140, events, releases).unwrap();
         assert_eq!(state_of(&store, &project, "r1"), None);
     }
 
@@ -1249,7 +1361,8 @@ mod tests {
             .reserve_admission(decision_bound(&project, "r1", "d1"), 5, at(100))
             .unwrap();
         store.expire_reservations(&project, at(300)).unwrap();
-        store.commit(at(310), vec![opened("d1")]).unwrap();
+        let (events, releases) = open_releasing(&project, "r1", "d1");
+        write_releasing(&mut store, 310, events, releases).unwrap();
         assert_eq!(
             state_of(&store, &project, "r1"),
             Some(ReservationState::Quarantined),

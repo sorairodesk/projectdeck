@@ -882,42 +882,7 @@ impl AttentionPressureStore for MemoryStore {
         evidence: &[crate::ReleaseEvidence],
         _at: Timestamp,
     ) -> Result<usize, StoreError> {
-        // 全件を先に照合し、1件でも結べなければ何も解放しない。
-        let mut targets = Vec::new();
-        for proof in evidence {
-            let (Some(binding), Some(reason)) = (proof.binding(), proof.reason()) else {
-                return Err(StoreError::Conflict(
-                    "予約の解放には、結び付いた起動・判断の ID か取消の証跡が要る".into(),
-                ));
-            };
-            let Some(index) = self
-                .reservations
-                .iter()
-                .position(|r| &r.project == project && r.request_id == proof.request_id())
-            else {
-                return Err(StoreError::Conflict(
-                    "証跡が結び付く予約がない（要求 ID が一致しない）".into(),
-                ));
-            };
-            if self.reservations[index].binding.as_deref() != Some(binding.as_str()) {
-                return Err(StoreError::Conflict(
-                    "証跡が予約の結び付けと一致しない（別の予約の証跡、または結べない予約）".into(),
-                ));
-            }
-            targets.push((index, reason));
-        }
-        let mut released = 0;
-        for (index, reason) in targets {
-            let r = &mut self.reservations[index];
-            if matches!(
-                r.state,
-                crate::ReservationState::Reserved | crate::ReservationState::Quarantined
-            ) {
-                r.state = crate::ReservationState::Released(reason);
-                released += 1;
-            }
-        }
-        Ok(released)
+        release_in(&mut self.reservations, project, evidence, true)
     }
 
     fn quarantine_unbound_reservations(
@@ -981,6 +946,7 @@ impl AttentionPressureStore for MemoryStore {
                 events,
                 moves: Vec::new(),
                 response: None,
+                releases: Vec::new(),
             },
         )?;
         self.emergencies.retain(|old| {
@@ -1071,6 +1037,14 @@ impl DeckStore for MemoryStore {
         }
         // 途中で失敗したら何も記録しないように、写しに当てはめてから入れ替える。
         let mut next = self.clone();
+        let opened: Vec<AttentionId> = write
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                DeckEvent::AttentionOpened(item) => Some(item.id.clone()),
+                _ => None,
+            })
+            .collect();
         for mut event in write.events {
             let rev = Rev(next.state.rev.0 + 1);
             if let DeckEvent::TimelineAppended(entry) = &mut event {
@@ -1107,23 +1081,26 @@ impl DeckStore for MemoryStore {
                 }
                 _ => {}
             }
-            // 判断（正本）の確定と同じ書き込みで、その判断に結び付いた予約中の予約を解放する（本物と同じ。
-            // 隔離は外さない）。`next` に当てるので、書き込みが失敗すれば解放も残らない。
-            if let DeckEvent::AttentionOpened(item) = &event {
-                let binding = format!("decision:{}", item.id.0);
-                for r in next.reservations.iter_mut().filter(|r| {
-                    r.binding.as_deref() == Some(binding.as_str())
-                        && r.state == crate::ReservationState::Reserved
-                }) {
-                    r.state = crate::ReservationState::Released(binding.clone());
-                }
-            }
             next.state.rev = rev;
             next.events.push(EventEnvelope {
                 rev: next.state.rev,
                 at,
                 event,
             });
+        }
+        // 判断の作成と同じ書き込みで、生成側が渡した企画・要求 ID・判断の ID が全部一致する予約だけを解放する
+        // （本物と同じ。`next` に当てるので、失敗すれば判断も解放も残らない）。
+        for release in &write.releases {
+            if !opened.contains(&release.decision) {
+                return Err(StoreError::Conflict(
+                    "解放を求める判断が、この書き込みで作る判断にない".into(),
+                ));
+            }
+            let proof = crate::ReleaseEvidence::Decision {
+                request_id: release.request_id.clone(),
+                decision: release.decision.clone(),
+            };
+            release_in(&mut next.reservations, &release.project, &[proof], false)?;
         }
         for BoardMove {
             board,
@@ -1736,4 +1713,47 @@ mod tests {
             Err(StoreError::Conflict(_))
         ));
     }
+}
+
+/// 証跡を予約（企画・要求 ID・結び付けが全部一致するもの）と照合して解放する。全件を先に照合し、1件でも
+/// 結べなければ何も解放しない。`release_quarantined` が偽なら、隔離中の予約は外さない。
+fn release_in(
+    reservations: &mut [crate::Reservation],
+    project: &ProjectId,
+    evidence: &[crate::ReleaseEvidence],
+    release_quarantined: bool,
+) -> Result<usize, StoreError> {
+    let mut targets = Vec::new();
+    for proof in evidence {
+        let (Some(binding), Some(reason)) = (proof.binding(), proof.reason()) else {
+            return Err(StoreError::Conflict(
+                "予約の解放には、結び付いた起動・判断の ID か取消の証跡が要る".into(),
+            ));
+        };
+        let Some(index) = reservations
+            .iter()
+            .position(|r| &r.project == project && r.request_id == proof.request_id())
+        else {
+            return Err(StoreError::Conflict(
+                "証跡が結び付く予約がない（企画・要求 ID が一致しない）".into(),
+            ));
+        };
+        if reservations[index].binding.as_deref() != Some(binding.as_str()) {
+            return Err(StoreError::Conflict(
+                "証跡が予約の結び付けと一致しない（別の予約の証跡、または結べない予約）".into(),
+            ));
+        }
+        targets.push((index, reason));
+    }
+    let mut released = 0;
+    for (index, reason) in targets {
+        let r = &mut reservations[index];
+        let open = r.state == crate::ReservationState::Reserved
+            || (release_quarantined && r.state == crate::ReservationState::Quarantined);
+        if open {
+            r.state = crate::ReservationState::Released(reason);
+            released += 1;
+        }
+    }
+    Ok(released)
 }

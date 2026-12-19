@@ -854,6 +854,20 @@ pub struct StoreWrite {
     pub moves: Vec<BoardMove>,
     /// 再送の鍵を持つ要求なら、鍵と応答。
     pub response: Option<IdempotentResponse>,
+    /// この書き込みで作る判断（`AttentionOpened`）に結び付いた予約の解放（#272）。生成側が企画・要求 ID・
+    /// 判断の ID を渡し、同じトランザクションで、企画・要求 ID・結び付け（`decision:<id>`）が全部一致する
+    /// 予約1件だけを解放する。この書き込みが作らない判断、予約がない、結び付けの不一致は
+    /// [`StoreError::Conflict`] で全体を戻す（判断も記録しない）。渡さなければ、どの予約も解放しない。
+    pub releases: Vec<ReservationRelease>,
+}
+
+/// 判断の作成と同じ書き込みで解放する予約1件（[`StoreWrite::releases`]）。判断の ID だけでは解放先が
+/// 決まらない（結び付けは企画内で一意で、別の企画が同じ結び付けを持てる）ので、企画と要求 ID を必ず持つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReservationRelease {
+    pub project: deck_api::ProjectId,
+    pub request_id: String,
+    pub decision: deck_api::AttentionId,
 }
 
 /// Track の出所の記録1つ（[`DeckStore::write_with_records`]、#319）。
@@ -1028,6 +1042,7 @@ pub trait DeckStore:
                 events,
                 moves: Vec::new(),
                 response: Some(IdempotentResponse { key, response }),
+                releases: Vec::new(),
             },
         )
     }
