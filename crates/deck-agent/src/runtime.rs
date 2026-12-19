@@ -801,7 +801,7 @@ fn start_recovery<W: CliWriter + 'static>(
     if interrupt_ok && sup.comm_ok.load(Ordering::SeqCst) && target.turn_id.is_some() {
         let interrupted = new_uuid().ok().and_then(|request_id| {
             lock(&sup.machine)
-                .interrupt(&request_id, now())
+                .interrupt_target(&request_id, target, now())
                 .ok()
                 .map(|out| {
                     emit(&sup.events, out.events, out.spans);
@@ -813,14 +813,16 @@ fn start_recovery<W: CliWriter + 'static>(
             && write_lines(&sup.stdin, &frames).is_ok()
         {
             let sup = sup.clone();
+            let target = target.clone();
             thread::spawn(move || {
                 let deadline = Instant::now() + sup.interrupt_timeout;
                 while Instant::now() < deadline {
-                    let (gone, busy) = {
+                    // 終端の確認は、元の世代・ターンについて行う（別のターンの busy は見ない）。
+                    let (gone, settled) = {
                         let machine = lock(&sup.machine);
-                        (machine.exit_code().is_some(), machine.busy())
+                        (machine.exit_code().is_some(), machine.target_settled(&target))
                     };
-                    if gone || !busy {
+                    if gone || settled {
                         return; // 終端を確認した。
                     }
                     thread::sleep(Duration::from_millis(5));

@@ -1153,3 +1153,60 @@ fn allow_for_an_out_of_scope_request_never_accepts() {
     );
     assert!(h.world().decisions().is_empty());
 }
+
+// ---- 回収は元の世代・ターンだけを対象にする（Astra P1-4） ---------------------------------------
+
+fn target(turn: Option<&str>) -> deck_agent::RecoveryTarget {
+    deck_agent::RecoveryTarget {
+        session_id: SessionId("s".into()),
+        generation: LaunchGeneration(1),
+        turn_id: turn.map(|t| deck_agent::ProviderTurnId(t.into())),
+    }
+}
+
+fn started(turn: &str) -> String {
+    json!({"method":"turn/started","params":{"threadId":"th1","turn":{"id":turn}}}).to_string()
+}
+
+#[test]
+fn interrupt_and_settle_are_scoped_to_the_original_turn_and_generation() {
+    let now = ts(T0);
+    let (mut s, _id, _fp) = direct_session(CodexFaults::default());
+    s.line(&started("tu1"), now);
+    assert!(!s.target_settled(&target(Some("tu1"))));
+
+    // 別のターンを名指しされても、今のターンを止めない（送信なし）。
+    let out = s.interrupt_target("r", &target(Some("other")), now).unwrap();
+    assert!(out.replies.is_empty(), "別ターンへは中断を送らない");
+    // ターンIDが無い対象も何も送らない。別の世代の対象も同じ。
+    assert!(s.interrupt_target("r", &target(None), now).unwrap().replies.is_empty());
+    let mut other_gen = target(Some("tu1"));
+    other_gen.generation = LaunchGeneration(2);
+    assert!(s.interrupt_target("r", &other_gen, now).unwrap().replies.is_empty());
+    assert!(s.target_settled(&other_gen), "別世代の対象は、今の世代の busy では待たない");
+
+    // 元のターンなら、そのターンIDで送る。
+    let out = s.interrupt_target("r", &target(Some("tu1")), now).unwrap();
+    assert_eq!(out.replies.len(), 1);
+    let frame: Value = serde_json::from_str(&out.replies[0]).unwrap();
+    assert_eq!(frame["method"], "turn/interrupt");
+    assert_eq!(frame["params"]["turnId"], "tu1");
+    assert_eq!(frame["params"]["threadId"], "th1");
+
+    // 元のターンが終わり、別のターン（tu2）が始まった：セッションは busy のままでも、元の対象は終端。
+    s.line(
+        &json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"tu1","status":"interrupted"}}}).to_string(),
+        now,
+    );
+    s.line(&started("tu2"), now);
+    assert!(s.busy(), "別ターンが走っている");
+    assert!(s.target_settled(&target(Some("tu1"))));
+    // 終わった元のターンへ中断を送らない＝走っている tu2 に影響しない。
+    assert!(
+        s.interrupt_target("r", &target(Some("tu1")), now)
+            .unwrap()
+            .replies
+            .is_empty()
+    );
+    assert!(!s.target_settled(&target(Some("tu2"))));
+}

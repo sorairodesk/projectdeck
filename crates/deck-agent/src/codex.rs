@@ -849,6 +849,14 @@ impl CodexSession {
         }
     }
 
+    /// 回収の対象が、今の世代の、今のターンか。
+    fn is_current_target(&self, target: &RecoveryTarget) -> bool {
+        target.generation == self.bindings.generation()
+            && target.session_id == self.session.id
+            && target.turn_id.is_some()
+            && target.turn_id == self.current_turn
+    }
+
     fn push_turn_interrupt(&mut self, out: &mut SessionOutput) {
         if let (Some(thread), Some(turn)) = (self.thread_id.clone(), self.current_turn.clone()) {
             let frame = self.call(
@@ -1064,6 +1072,29 @@ impl ExecutorSession for CodexSession {
         self.push_turn_interrupt(&mut out);
         self.refresh(now, &mut out);
         Ok(out)
+    }
+
+    /// 回収の対象（元の世代・ターン）だけを止める。今のターンが対象と違えば、何も送らない。
+    fn interrupt_target(
+        &mut self,
+        _request_id: &str,
+        target: &RecoveryTarget,
+        now: Timestamp,
+    ) -> Result<SessionOutput, AgentError> {
+        if let Some(code) = self.exited {
+            return Err(AgentError::Exited { code });
+        }
+        let mut out = SessionOutput::default();
+        if self.is_current_target(target) {
+            self.push_turn_interrupt(&mut out);
+            self.refresh(now, &mut out);
+        }
+        Ok(out)
+    }
+
+    /// 対象のターンが今のターンでなくなった（終了・別ターン・別世代）なら終端。別のターンの busy は見ない。
+    fn target_settled(&self, target: &RecoveryTarget) -> bool {
+        !self.is_current_target(target)
     }
 
     fn line(&mut self, line: &str, now: Timestamp) -> SessionOutput {

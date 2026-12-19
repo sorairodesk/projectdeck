@@ -226,6 +226,20 @@ pub trait ExecutorSession: Send {
     ) -> Result<SessionOutput, AgentError>;
     /// 今のターンを止める。`request_id` は CLI への要求に付ける ID。
     fn interrupt(&mut self, request_id: &str, now: Timestamp) -> Result<SessionOutput, AgentError>;
+    /// 回収の対象（元の世代・ターン）を止める。既定は「今のターンを止める」（Claude は1ターンずつなので同じ）。
+    /// 対象のターンが今のターンでなければ、何も送らずに空の出力を返す（別のターンを止めない）。
+    fn interrupt_target(
+        &mut self,
+        request_id: &str,
+        _target: &crate::RecoveryTarget,
+        now: Timestamp,
+    ) -> Result<SessionOutput, AgentError> {
+        self.interrupt(request_id, now)
+    }
+    /// 回収の対象のターンが終わった（または別の世代・ターンに替わった）。既定はセッション全体の `busy` の否定。
+    fn target_settled(&self, _target: &crate::RecoveryTarget) -> bool {
+        !self.busy()
+    }
     /// CLI の stdout の1行。
     fn line(&mut self, line: &str, now: Timestamp) -> SessionOutput;
     /// プロセスが終わった。
