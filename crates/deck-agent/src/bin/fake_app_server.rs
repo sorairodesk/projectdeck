@@ -48,6 +48,7 @@ fn main() {
             Some("thread/start" | "thread/resume") => {
                 let mut result = json!({
                     "thread": { "id": "th1" },
+                    "cwd": frame.pointer("/params/cwd").cloned().unwrap_or(Value::Null),
                     "sandbox": { "type": "readOnly", "networkAccess": false },
                     "approvalsReviewer": "user",
                 });
