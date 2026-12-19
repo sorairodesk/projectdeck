@@ -517,6 +517,12 @@ impl CliLauncher for ProcessCliLauncher {
         // グループから抜けた（setsid・二重 fork した）子孫は、親が終わると、このプロセスの子として戻ってくる
         // （サブリーパー）。戻ってきた者を数えて、管理単位の外に書ける子孫が残らない証拠にする。
         let watch = spec.remote.is_none() && group::arm_subreaper();
+        // 実行ごとの監督単位の目印。子孫は環境を引き継ぐので、グループから逃げて戻ってきた者が、どの実行の
+        // 子孫かを読み取れる。環境を消した者は帰属を決められず、証拠にしない。
+        let unit = (spec.remote.is_none()).then(group::new_unit);
+        if let Some(unit) = &unit {
+            command.env(group::UNIT_ENV, unit);
+        }
         let mut child = command.spawn().map_err(|error| {
             let program = match &spec.remote {
                 Some(remote) => format!("{} の {}", remote.host, remote.program),
@@ -551,6 +557,7 @@ impl CliLauncher for ProcessCliLauncher {
                 stdin: Some(stdin),
                 group,
                 watch,
+                unit,
             },
             stdout: ProcessCliReader {
                 stdout: BufReader::new(stdout),
@@ -610,6 +617,8 @@ pub struct ProcessCliWriter {
     /// 管理単位（グループ）の外へ逃げた子孫を見つける備え（サブリーパー）が有効か。無効なら、グループが空でも
     /// 子孫全体の停止の証拠にはならない。
     watch: bool,
+    /// この実行（起動ごと）の監督単位の目印。子の環境に入れてある。
+    unit: Option<String>,
 }
 
 impl Drop for ProcessCliWriter {
@@ -677,7 +686,7 @@ impl CliWriter for ProcessCliWriter {
         if !self.watch {
             return None;
         }
-        group::escaped_live_children().map(|count| count == 0)
+        group::escaped_live_children(self.unit.as_deref()?).map(|count| count == 0)
     }
 }
 
@@ -746,25 +755,77 @@ mod group {
         false
     }
 
-    /// `/proc/<pid>/stat` から (状態, 親, グループ) を読む。
+    /// 監督単位の目印を入れる環境変数の名前。
+    pub(super) const UNIT_ENV: &str = "DECK_SUPERVISION_UNIT";
+
+    /// 起動ごとに違う、監督単位の目印。
+    pub(super) fn new_unit() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        format!(
+            "{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// /proc の1項目の読み取り結果。消えたこと（もういない）と、読めなかったこと（観測不能）を分ける。
     #[cfg(target_os = "linux")]
-    fn stat(pid: u32) -> Option<(char, u32, u32)> {
-        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        // 「pid (comm) S ppid pgrp ...」。comm に空白や括弧が入りうるので、最後の ')' の後ろを読む。
-        let rest = text.rsplit_once(')')?.1;
-        let mut fields = rest.split_whitespace();
-        let state = fields.next()?.chars().next()?;
-        let ppid = fields.next()?.parse().ok()?;
-        let pgrp = fields.next()?.parse().ok()?;
-        Some((state, ppid, pgrp))
+    enum Read<T> {
+        Gone,
+        Unknown,
+        Got(T),
     }
 
     #[cfg(target_os = "linux")]
+    fn read_proc(root: &std::path::Path, pid: u32, file: &str) -> Read<Vec<u8>> {
+        match std::fs::read(root.join(pid.to_string()).join(file)) {
+            Ok(bytes) => Read::Got(bytes),
+            // 読む間に消えた者は、もういない。
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Read::Gone,
+            // 許可がない・その他の失敗は、消えたのではなく、観測できなかった。
+            Err(_) => Read::Unknown,
+        }
+    }
+
+    /// `/proc/<pid>/stat` から (状態, 親, グループ) を読む。
+    #[cfg(target_os = "linux")]
+    fn stat(root: &std::path::Path, pid: u32) -> Read<(char, u32, u32)> {
+        let bytes = match read_proc(root, pid, "stat") {
+            Read::Got(bytes) => bytes,
+            Read::Gone => return Read::Gone,
+            Read::Unknown => return Read::Unknown,
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        // 「pid (comm) S ppid pgrp ...」。comm に空白や括弧が入りうるので、最後の ')' の後ろを読む。
+        let parsed = (|| {
+            let rest = text.rsplit_once(')')?.1;
+            let mut fields = rest.split_whitespace();
+            let state = fields.next()?.chars().next()?;
+            let ppid = fields.next()?.parse().ok()?;
+            let pgrp = fields.next()?.parse().ok()?;
+            Some((state, ppid, pgrp))
+        })();
+        // 解析できないものは、観測不能。
+        parsed.map_or(Read::Unknown, Read::Got)
+    }
+
+    /// このプロセスの直接の子（pid、状態、グループ）。/proc の一覧や1項目の読み取り・解析に1つでも失敗したら
+    /// `None`（消滅と区別できないので、全体を観測不能にする）。
+    #[cfg(target_os = "linux")]
     fn my_children() -> Option<Vec<(u32, char, u32)>> {
         let me = rustix::process::getpid().as_raw_nonzero().get() as u32;
+        my_children_in(std::path::Path::new("/proc"), me)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn my_children_in(root: &std::path::Path, me: u32) -> Option<Vec<(u32, char, u32)>> {
         let mut out = Vec::new();
-        for entry in std::fs::read_dir("/proc").ok()? {
-            let Ok(entry) = entry else { continue };
+        for entry in std::fs::read_dir(root).ok()? {
+            let entry = entry.ok()?;
             let Some(pid) = entry
                 .file_name()
                 .to_str()
@@ -772,31 +833,157 @@ mod group {
             else {
                 continue;
             };
-            // 読む間に消えた者は、もういない。
-            if let Some((state, ppid, pgrp)) = stat(pid)
-                && ppid == me
-            {
-                out.push((pid, state, pgrp));
+            match stat(root, pid) {
+                Read::Got((state, ppid, pgrp)) if ppid == me => out.push((pid, state, pgrp)),
+                Read::Got(_) | Read::Gone => {}
+                Read::Unknown => return None,
             }
         }
         Some(out)
     }
 
-    /// 管理単位の外から戻ってきた、生きた（ゾンビでない）子の数。確かめられなければ `None`。
+    /// 子の帰属の読み取り結果。
     #[cfg(target_os = "linux")]
-    pub(super) fn escaped_live_children() -> Option<usize> {
-        let known = registry().lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let children = my_children()?;
+    enum Attribution {
+        /// 読む前に消えた。
+        Gone,
+        /// 環境に目印がない（帰属を決められない）。
+        Unmarked,
+        Unit(String),
+    }
+
+    /// その子が、どの監督単位の子孫か。環境を読めなかったときは `None`。
+    #[cfg(target_os = "linux")]
+    fn unit_of(root: &std::path::Path, pid: u32) -> Option<Attribution> {
+        let bytes = match read_proc(root, pid, "environ") {
+            Read::Got(bytes) => bytes,
+            // 読む前に消えた：もういない（呼び出し側で数えない）。
+            Read::Gone => return Some(Attribution::Gone),
+            Read::Unknown => return None,
+        };
+        let prefix = format!("{UNIT_ENV}=");
         Some(
-            children
-                .iter()
-                .filter(|(pid, state, _)| *state != 'Z' && !known.contains(pid))
-                .count(),
+            bytes
+                .split(|b| *b == 0)
+                .filter_map(|var| std::str::from_utf8(var).ok())
+                .find_map(|var| var.strip_prefix(&prefix).map(str::to_string))
+                .filter(|unit| !unit.is_empty())
+                .map_or(Attribution::Unmarked, Attribution::Unit),
         )
     }
 
+    /// 管理単位（`unit`）の外から戻ってきた、生きた（ゾンビでない）子孫の数。確かめられなければ `None`。
+    /// 別の実行の目印を持つ者は数えない。目印がない者・環境を読めない者は、どの実行のものか決められないので
+    /// 確かめられなかったことにする（証拠にしない）。
+    #[cfg(target_os = "linux")]
+    pub(super) fn escaped_live_children(unit: &str) -> Option<usize> {
+        let known = registry().lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let me = rustix::process::getpid().as_raw_nonzero().get() as u32;
+        escaped_live_children_in(std::path::Path::new("/proc"), me, &known, unit)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn escaped_live_children_in(
+        root: &std::path::Path,
+        me: u32,
+        known: &std::collections::HashSet<u32>,
+        unit: &str,
+    ) -> Option<usize> {
+        let children = my_children_in(root, me)?;
+        let mut mine = 0;
+        for (pid, state, _) in children {
+            if state == 'Z' || known.contains(&pid) {
+                continue;
+            }
+            match unit_of(root, pid)? {
+                Attribution::Gone => {}
+                Attribution::Unit(other) if other == unit => mine += 1,
+                Attribution::Unit(_) => {}
+                Attribution::Unmarked => return None,
+            }
+        }
+        Some(mine)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    mod tests {
+        use super::*;
+        use std::collections::HashSet;
+        use std::os::unix::fs::PermissionsExt;
+
+        const ME: u32 = 100;
+
+        fn root(name: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!("deck-proc-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        /// 偽の /proc に1つの項目を書く。
+        fn entry(root: &std::path::Path, pid: u32, stat: Option<&str>, env: Option<&str>) {
+            let dir = root.join(pid.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(stat) = stat {
+                std::fs::write(dir.join("stat"), stat).unwrap();
+            }
+            if let Some(env) = env {
+                std::fs::write(dir.join("environ"), env).unwrap();
+            }
+        }
+
+        fn count(root: &std::path::Path) -> Option<usize> {
+            escaped_live_children_in(root, ME, &HashSet::new(), "mine")
+        }
+
+        #[test]
+        fn only_marked_descendants_of_this_unit_count() {
+            let root = root("attrib");
+            entry(&root, 200, Some("200 (sh) S 100 200 200 0"), Some("A=1\0DECK_SUPERVISION_UNIT=mine\0"));
+            entry(&root, 201, Some("201 (sh) S 100 201 201 0"), Some("DECK_SUPERVISION_UNIT=other\0"));
+            // ゾンビ・別の親の子は数えない。
+            entry(&root, 202, Some("202 (sh) Z 100 202 202 0"), None);
+            entry(&root, 203, Some("203 (sh) S 1 203 203 0"), None);
+            assert_eq!(count(&root), Some(1));
+        }
+
+        #[test]
+        fn an_unmarked_or_unreadable_live_child_is_unknown_not_gone() {
+            // 目印がない（環境を消した）子孫は、帰属を決められない。
+            let a = root("unmarked");
+            entry(&a, 200, Some("200 (sh) S 100 200 200 0"), Some("A=1\0"));
+            assert_eq!(count(&a), None);
+            // 環境が読めない。
+            let b = root("noenv-perm");
+            entry(&b, 200, Some("200 (sh) S 100 200 200 0"), Some("x"));
+            std::fs::set_permissions(b.join("200/environ"), std::fs::Permissions::from_mode(0)).unwrap();
+            if std::fs::read(b.join("200/environ")).is_err() {
+                assert_eq!(count(&b), None);
+            }
+        }
+
+        #[test]
+        fn a_stat_that_cannot_be_read_or_parsed_is_unknown_not_gone() {
+            // 解析できない。
+            let a = root("garbage");
+            entry(&a, 200, Some("garbage"), None);
+            assert_eq!(count(&a), None);
+            // 読めない（許可がない）。
+            let b = root("stat-perm");
+            entry(&b, 200, Some("200 (sh) S 100 200 200 0"), None);
+            std::fs::set_permissions(b.join("200/stat"), std::fs::Permissions::from_mode(0)).unwrap();
+            if std::fs::read(b.join("200/stat")).is_err() {
+                assert_eq!(count(&b), None);
+            }
+            // 一覧に出たあと消えた（stat がない）のは、もういない。
+            let c = root("vanished");
+            entry(&c, 200, None, None);
+            assert_eq!(count(&c), Some(0));
+        }
+    }
+
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn escaped_live_children() -> Option<usize> {
+    pub(super) fn escaped_live_children(_: &str) -> Option<usize> {
         None
     }
 
