@@ -22,6 +22,7 @@ use crate::attention_context::{Conversation, Links, conversation_of, project_of,
 use crate::attention_merge::{self, MergeGroup};
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
+use crate::view::explained::ExplainedGate;
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{Chip, ColumnHeading, Loading};
 use crate::view::snooze::{self as snoozing, SnoozeControl, WakeButton};
@@ -39,7 +40,7 @@ pub(super) use forward::answered;
 
 /// カードの問い。権限の確認の題名はツール名を入れた1行なので平文のまま、ほかは Markdown で描く
 /// （コマンドをコードの囲みで書ける）。長いときは枠の中でスクロールし、下の回答の欄を押せるままにする。
-fn ask_view(kind: AttentionKind, title: String, class: &'static str) -> AnyView {
+pub(super) fn ask_view(kind: AttentionKind, title: String, class: &'static str) -> AnyView {
     if kind == AttentionKind::Permission {
         view! { <p class=class>{title}</p> }.into_any()
     } else {
@@ -858,6 +859,24 @@ fn ResolvedRow(entry: Entry) -> impl IntoView {
 
 #[component]
 pub fn AttentionCard(item: AttentionItem) -> impl IntoView {
+    // 権限の確認（要求つき）は正式パックの対象外で、従来のカードのまま。それ以外は、カード全体を同じ提示版から
+    // 描く（提示版を取る前や取得失敗のときも、ライブの問いと選択の表示は出さない）。
+    if item.kind == AttentionKind::Permission && item.permission.is_some() {
+        return live_card(item, false).into_any();
+    }
+    let plain = item.clone();
+    view! {
+        <ExplainedGate
+            item=item
+            card=true
+            fallback=std::sync::Arc::new(move || live_card(plain.clone(), true).into_any())
+        />
+    }
+    .into_any()
+}
+
+/// ライブの判断待ちの行から描く従来のカード。`ungated` は、すでに提示版の対象外と分かっているとき。
+fn live_card(item: AttentionItem, ungated: bool) -> impl IntoView {
     let shown = display(&item);
     let missing = missing_chip(&shown);
     let choice = (!item.options.is_empty()).then(|| {
@@ -876,7 +895,7 @@ pub fn AttentionCard(item: AttentionItem) -> impl IntoView {
                 {missing}
             </div>
             {ask_view(item.kind, shown.title, "attention-ask")}
-            <AnswerPanel item=item />
+            <AnswerPanel item=item ungated=ungated />
         </article>
     }
 }

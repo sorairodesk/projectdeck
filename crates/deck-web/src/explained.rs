@@ -54,7 +54,11 @@ pub struct OptionRow {
 /// 画面に描く材料1つ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterialRow {
+    /// 発生元（例：`attention`）。
+    pub origin: String,
     pub kind: String,
+    /// 版。取れなかったときは、その理由（「版なし：…」）。出所と版を落とさない。
+    pub version: String,
     pub status: String,
     pub excerpt: String,
 }
@@ -71,6 +75,8 @@ pub struct ExplainedView {
     pub risk: Option<String>,
     pub reversibility: Option<String>,
     pub premise: Option<String>,
+    /// 提示した期限（提示版の値。ライブの期限は使わない）。
+    pub deadline: Option<deck_api::Timestamp>,
     pub missing: Vec<String>,
     pub materials: Vec<MaterialRow>,
 }
@@ -94,11 +100,22 @@ pub fn view_of(presentation: &DecisionPresentation) -> ExplainedView {
         risk: snapshot.risk.clone(),
         reversibility: snapshot.reversibility.clone(),
         premise: snapshot.premise.clone(),
+        deadline: snapshot.deadline,
         missing: snapshot.missing.clone(),
         materials: presentation
             .materials
             .iter()
             .map(|material| MaterialRow {
+                origin: material.origin.clone(),
+                version: material.version.clone().unwrap_or_else(|| {
+                    format!(
+                        "版なし：{}",
+                        material
+                            .version_absent_reason
+                            .as_deref()
+                            .unwrap_or("理由の記録なし")
+                    )
+                }),
                 kind: material.kind.clone(),
                 status: material.status.clone(),
                 excerpt: material.excerpt.clone(),
@@ -176,11 +193,22 @@ mod tests {
                 recommendation_basis: Some("A のほうが安全".into()),
                 risk: Some("high".into()),
                 reversibility: None,
-                deadline: None,
+                deadline: Some(Timestamp::from_unix_secs(1_000).unwrap()),
                 premise: Some("前提".into()),
                 missing: vec![],
             },
-            materials: vec![],
+            materials: vec![deck_api::DecisionMaterial {
+                material_id: "m1".into(),
+                origin: "attention".into(),
+                kind: "premise".into(),
+                stable_id: "a".into(),
+                version: None,
+                version_absent_reason: Some("版を取れない".into()),
+                fetched_at: None,
+                status: "not_fetched".into(),
+                excerpt: "抜粋".into(),
+                excerpt_hash: String::new(),
+            }],
             session_refs: vec![],
             redaction: RedactionRecord {
                 ruleset_id: "r".into(),
@@ -209,6 +237,15 @@ mod tests {
         assert!(!view.options[0].recommended && view.options[1].recommended);
         assert_eq!(view.risk.as_deref(), Some("high"));
         assert_eq!(view.presentation_id, "pr-1");
+    }
+
+    #[test]
+    fn the_view_keeps_the_presented_deadline_and_the_origin_and_version_of_each_material() {
+        let view = view_of(&presentation());
+        assert_eq!(view.deadline.map(|t| t.unix_secs()), Some(1_000));
+        let material = &view.materials[0];
+        assert_eq!(material.origin, "attention");
+        assert_eq!(material.version, "版なし：版を取れない");
     }
 
     #[test]
