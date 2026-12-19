@@ -19,7 +19,6 @@ use crate::browser;
 use crate::snooze::{self, Later, Snoozes};
 use crate::sync::Shared;
 use crate::view::answer;
-use crate::view::attention::display;
 use crate::view::time::{now, utc_offset_secs};
 
 /// 時計を進める間（ミリ秒）。
@@ -183,19 +182,10 @@ pub fn install(shared: Shared) {
     });
 }
 
-/// ボタンの読み上げに入れる、判断待ちの題（1行目を短くしたもの）。
+/// ボタンの読み上げに入れる、判断待ちの名前。正式対象を除外できないものは、ライブの問いを入れず
+/// 種類だけの識別名にする（`answer::row_label`）。
 fn short_title(item: &AttentionItem) -> String {
-    let title = display(item).title;
-    let line = title
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("")
-        .trim();
-    let mut short: String = line.chars().take(TITLE_CHARS).collect();
-    if line.chars().count() > TITLE_CHARS {
-        short.push('…');
-    }
-    short
+    crate::answer::row_label(item, "", TITLE_CHARS)
 }
 
 /// 判断待ち1件の「あとで見る」。スヌーズ中なら、戻る時刻と「今すぐ戻す」を出す。

@@ -21,6 +21,8 @@ use crate::{browser, cards, client, route};
 
 /// 欄に出す判断待ちの件数。残りは「判断待ち」のタブで読む。
 const RAIL_ASKS: usize = 5;
+/// 行に出す識別名の最大文字数。
+const RAIL_ASK_CHARS: usize = 120;
 /// 欄に出す出来事の件数。
 const RAIL_EVENTS: usize = 12;
 
@@ -158,12 +160,17 @@ fn RailAsk(
     origin: String,
     open: RwSignal<Option<AttentionId>>,
 ) -> impl IntoView {
-    let shown = display(&item);
-    let meta = format!(
-        "{}{origin}・{}",
-        shown.kind_label,
-        cards::ago(item.created_at, now())
-    );
+    // 正式対象を除外できない行は識別表示に留める。問い・推奨は開いた後のカード（提示版）だけから描く。
+    let live = crate::answer::shows_live_question(&item).then(|| display(&item));
+    let ago = cards::ago(item.created_at, now());
+    let meta = match &live {
+        Some(shown) => format!("{}{origin}・{ago}", shown.kind_label),
+        None => ago,
+    };
+    let label = match &live {
+        Some(shown) => shown.title.clone(),
+        None => crate::answer::row_label(&item, &origin, RAIL_ASK_CHARS),
+    };
     let id = item.id.clone();
     let key = id.0.clone();
     let on = {
@@ -207,8 +214,8 @@ fn RailAsk(
                 on:click=toggle
             >
                 <span class="weak">{meta}</span>
-                <span class="attention-ask">{shown.title}</span>
-                {shown.recommendation.map(|text| view! { <span class="weak">{text}</span> })}
+                <span class="attention-ask">{label}</span>
+                {live.and_then(|shown| shown.recommendation).map(|text| view! { <span class="weak">{text}</span> })}
             </button>
             {answer}
         </li>
