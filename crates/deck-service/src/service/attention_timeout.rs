@@ -251,7 +251,7 @@ pub(super) fn superseded(id: &AttentionId, now: Timestamp) -> DeckEvent {
 }
 
 /// 前提の印の value が変わったことで失効させる出来事。形は [`superseded`] と同じで、理由だけが違う。
-pub(super) fn stale_premise(id: &AttentionId, now: Timestamp) -> DeckEvent {
+pub(super) fn superseded_by_premise(id: &AttentionId, now: Timestamp) -> DeckEvent {
     let DeckEvent::AttentionResolved(mut resolved) = superseded(id, now) else {
         unreachable!("superseded は AttentionResolved を返す");
     };
@@ -903,7 +903,7 @@ impl Service {
                     if ids.contains(&a.id) {
                         superseded(&a.id, now)
                     } else {
-                        stale_premise(&a.id, now)
+                        superseded_by_premise(&a.id, now)
                     }
                 })
                 .collect();

@@ -367,17 +367,153 @@ mod strict {
         let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
         let _: AttentionItem =
             read(explained(&f, &id, dismiss, &shown.presentation_id, reason, "k").await).await;
-        for table in ["decision_presentations", "decision_explanation_packs"] {
+        // 冪等記録（再送の鍵の応答）にも、伏字前の理由は残さない。
+        for table in [
+            "decision_presentations",
+            "decision_explanation_packs",
+            "idempotency",
+        ] {
+            let column = if table == "idempotency" {
+                "response"
+            } else {
+                "body"
+            };
             let body: String = f
                 .raw()
                 .query_row(
-                    &format!("SELECT group_concat(body) FROM {table}"),
+                    &format!("SELECT group_concat({column}) FROM {table}"),
                     [],
                     |r| r.get(0),
                 )
                 .unwrap();
             assert!(!body.contains(secret), "{table}");
         }
+        // 同じ原文の再送は、同じ結果を返す（再送の照合は伏字後の指紋で行う）。
+        let replay_reason = Some(DecisionReason {
+            code: DecisionReasonCode::Other,
+            text: Some(format!("{secret} が漏れた")),
+        });
+        let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
+        let again: AttentionItem =
+            read(explained(&f, &id, dismiss, &shown.presentation_id, replay_reason, "k").await)
+                .await;
+        assert_eq!(again.status, AttentionStatus::Dismissed);
+        assert_eq!(f.count("decision_explanation_packs"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_conditional_approval_and_a_free_text_answer_are_reproduced_as_decided() {
+        let f = fixture().await;
+        enable(&f).await;
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+        let id = f.ask("どちらの案にしますか").await;
+        let shown = presentation(&f, &id).await;
+        let conditional = AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![1],
+            edits: Some(format!("見出しを直して進める（{secret}）")),
+        });
+        let done: AttentionItem =
+            read(explained(&f, &id, conditional, &shown.presentation_id, None, "k1").await).await;
+        assert_eq!(done.status, AttentionStatus::Answered);
+        let explanation: DecisionExplanation = read(
+            f.h.get(&format!("/v2/attention/{}/explanation", id.0))
+                .await,
+        )
+        .await;
+        let pack = explanation.pack.unwrap();
+        assert_eq!(pack.resolution.operation, "approve_with_edits");
+        assert_eq!(pack.resolution.chosen_keys, vec!["opt-1".to_string()]);
+        let edits = pack.resolution.edits.unwrap();
+        assert!(edits.starts_with("見出しを直して進める"), "{edits}");
+        assert!(!edits.contains(secret), "修正指示は伏字をかけて保存する");
+
+        let q = f.ask("自由記述で答える問い").await;
+        let shown = presentation(&f, &q).await;
+        let text = AttentionAnswer::Text(TextAnswer {
+            text: "A で、ただし来週".into(),
+        });
+        let _: AttentionItem =
+            read(explained(&f, &q, text, &shown.presentation_id, None, "k2").await).await;
+        let explanation: DecisionExplanation =
+            read(f.h.get(&format!("/v2/attention/{}/explanation", q.0)).await).await;
+        let pack = explanation.pack.unwrap();
+        assert_eq!(pack.resolution.operation, "text");
+        assert_eq!(pack.resolution.answer_text.as_deref(), Some("A で、ただし来週"));
+    }
+
+    #[tokio::test]
+    async fn a_stale_premise_is_reproduced_apart_from_an_ordinary_replacement() {
+        let f = fixture().await;
+        enable(&f).await;
+        let arguments = serde_json::json!({
+            "question": "この PR を merge しますか", "options": ["はい", "いいえ"], "recommended": 0,
+            "deadline_minutes": 30, "on_timeout": "proceed", "premise": "pr/1=aaa",
+        });
+        let (is_error, text) = tool(&f.app, "project-p", "ask_user", arguments).await;
+        assert!(!is_error, "{text}");
+        let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let id = AttentionId(reply["attention"].as_str().unwrap().into());
+        // 前提の印の value が変わったので、dot が失効させる。
+        let (is_error, text) = tool(
+            &f.app,
+            "project-p",
+            "supersede_asks",
+            serde_json::json!({ "premise": "pr/1=bbb" }),
+        )
+        .await;
+        assert!(!is_error, "{text}");
+        let cause: String = f
+            .raw()
+            .query_row(
+                "SELECT cause FROM decision_closure_causes WHERE judgment_id = ?1",
+                [&id.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cause, "stale_premise");
+        let explanation: DecisionExplanation =
+            read(f.h.get(&format!("/v2/attention/{}/explanation", id.0)).await).await;
+        assert_eq!(explanation.closure_cause.as_deref(), Some("stale_premise"));
+        assert!(
+            explanation.notes.iter().any(|n| n.contains("前提の期限切れ")),
+            "{:?}",
+            explanation.notes
+        );
+        assert_eq!(f.count("decision_explanation_packs"), 0);
+    }
+
+    #[tokio::test]
+    async fn an_answer_whose_delivery_was_lost_is_resent_after_restart() {
+        let f = fixture().await;
+        enable(&f).await;
+        let id = f.ask("配信を確かめる問い").await;
+        let shown = presentation(&f, &id).await;
+        let _: AttentionItem =
+            read(explained(&f, &id, pick(1), &shown.presentation_id, None, "k1").await).await;
+        let delivered = |f: &Fixture| -> Option<i64> {
+            f.raw()
+                .query_row(
+                    "SELECT delivered_at FROM decision_answer_deliveries WHERE judgment_id = ?1",
+                    [&id.0],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        // 確定と同じトランザクションで記録され、配信できたら済みになる。
+        assert_eq!(f.count("decision_answer_deliveries"), 1);
+        assert!(delivered(&f).is_some());
+        // 確定の直後・配信の前に落ちた状態（未配信の印だけが残る）。
+        f.raw()
+            .execute("UPDATE decision_answer_deliveries SET delivered_at = NULL", [])
+            .unwrap();
+        assert!(delivered(&f).is_none());
+        // 起動後の定期整理が、未配信分を再送して済みにする。
+        f.h.service.tick_coordinators();
+        assert!(delivered(&f).is_some(), "再送されて配信済みになる");
+        // もう一度の整理で、同じ答えを再送しない。
+        let at = delivered(&f);
+        f.h.service.tick_coordinators();
+        assert_eq!(delivered(&f), at);
     }
 
     #[tokio::test]
