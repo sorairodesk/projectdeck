@@ -374,10 +374,11 @@ impl Service {
         let config = self.queue_config(&entry.project, &entry.pr)?;
         let repo_id = format!("{}/{}", config.repo.owner, config.repo.name);
         let ticket = self.bot_issue_begin(&super::bot_control::IssueTarget {
+            kind: super::bot_control::ledger::IssuanceKind::LabelAdd,
             repo: Some(&repo_id),
             pr: entry.pr.number().0,
             head_sha: &entry.head_sha,
-            label: &config.label,
+            label: Some(&config.label),
             entry_id: Some(&entry.id.0),
         })?;
         match self

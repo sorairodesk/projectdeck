@@ -65,6 +65,8 @@ pub trait HandoffPort: Send + Sync {
         attempt: u32,
     ) -> Result<bool, String>;
     fn cancel_run(&self, repo: &str, run_id: u64, attempt: u32) -> Result<(), String>;
+    /// PR が Draft でなくなっているか（`mark_ready` の結果不明の照合。読取りだけ）。
+    fn read_pr_ready(&self, repo: &str, pr: u32) -> Result<bool, String>;
 }
 
 /// 配線がない既定。すべて失敗する（照合も回収もできない）。
@@ -92,6 +94,9 @@ impl HandoffPort for UnwiredHandoffPort {
         Err(UNWIRED.into())
     }
     fn cancel_run(&self, _: &str, _: u64, _: u32) -> Result<(), String> {
+        Err(UNWIRED.into())
+    }
+    fn read_pr_ready(&self, _: &str, _: u32) -> Result<bool, String> {
         Err(UNWIRED.into())
     }
 }

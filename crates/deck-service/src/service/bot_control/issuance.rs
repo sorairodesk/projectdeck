@@ -23,11 +23,13 @@ use crate::service::{Service, api_error, internal, lock};
 
 /// 台帳に残す対象。
 pub(crate) struct IssueTarget<'a> {
+    pub kind: IssuanceKind,
     /// 正規の repo ID（`owner/name`）。確定できなければ `None`（範囲は `instance_all`）。
     pub repo: Option<&'a str>,
     pub pr: u32,
     pub head_sha: &'a str,
-    pub label: &'a str,
+    /// `LabelAdd` だけが持つ。
+    pub label: Option<&'a str>,
     pub entry_id: Option<&'a str>,
 }
 
@@ -101,11 +103,11 @@ impl Service {
             ));
         }
         let print = fingerprint(
-            IssuanceKind::LabelAdd,
+            target.kind,
             repo.as_deref(),
             Some(target.pr),
             Some(target.head_sha),
-            Some(target.label),
+            target.label,
             None,
         );
         // 同じ対象の未解決操作は一意にする（重複の副作用を再発行しない）。
@@ -124,13 +126,13 @@ impl Service {
             operation_id: self.bot_op_id(),
             parent_operation_id: None,
             approval_id: None,
-            kind: IssuanceKind::LabelAdd,
+            kind: target.kind,
             generation: state.generation,
             stop_generation: None,
             repo,
             pr: Some(target.pr),
             head_sha: Some(target.head_sha.to_string()),
-            label: Some(target.label.to_string()),
+            label: target.label.map(str::to_string),
             entry_id: target.entry_id.map(str::to_string),
             run_id: None,
             run_attempt: None,
@@ -243,6 +245,9 @@ impl Service {
             };
         }
         let port = lock(&self.bot.handoff).clone();
+        if row.kind == IssuanceKind::MarkReady {
+            return self.reconcile_mark_ready(row, &*port);
+        }
         let (Some(repo), Some(head)) = (row.repo.as_deref(), row.head_sha.as_deref()) else {
             return match (row.kind, row.run_id, row.repo.as_deref()) {
                 (IssuanceKind::RunCancel, Some(_), Some(_)) => {
@@ -254,7 +259,7 @@ impl Service {
         match row.kind {
             IssuanceKind::LabelRemove => return self.reconcile_label_child(row, &*port),
             IssuanceKind::RunCancel => return self.reconcile_run_child(row, &*port),
-            IssuanceKind::LabelAdd => {}
+            IssuanceKind::LabelAdd | IssuanceKind::MarkReady => {}
         }
         let (Some(pr), Some(label)) = (row.pr, row.label.as_deref()) else {
             return Verdict::Unresolved("PR・ラベルを確定できない".into());
@@ -305,6 +310,21 @@ impl Service {
                     Verdict::Unresolved(format!("ラベルが残っている。回収未確認: {error}"))
                 }
             },
+        }
+    }
+
+    /// `mark_ready` の行：PR が Draft でなくなったと読めれば、送信の効果は完結している（待っている書込みは
+    /// ない）。Draft のままなら、遅れて届く可能性があるので確認できない。
+    fn reconcile_mark_ready(&self, row: &IssuanceRow, port: &dyn super::ports::HandoffPort) -> Verdict {
+        let (Some(repo), Some(pr)) = (row.repo.as_deref(), row.pr) else {
+            return Verdict::Unresolved("Ready 化の対象を確定できない".into());
+        };
+        match port.read_pr_ready(repo, pr) {
+            Ok(true) => Verdict::Absent("PR が Draft でないことを読取りで確認した（Ready 化は完結）".into()),
+            Ok(false) => Verdict::Unresolved(
+                "PR がまだ Draft。Ready 化の送信が遅れて届く可能性を除外できない".into(),
+            ),
+            Err(error) => Verdict::Unresolved(format!("PR の状態を読めない: {error}")),
         }
     }
 

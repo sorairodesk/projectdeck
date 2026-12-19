@@ -52,6 +52,9 @@ pub(crate) struct BotRuntime {
     pub(super) inflight: Mutex<HashSet<String>>,
     pub(super) counter: AtomicU64,
     pub(super) boot: AtomicU64,
+    /// 有効な保護範囲（個別排他）の覚え。コミットのたびに更新する。`inner` のロックの内側から、ロックを取らずに
+    /// 範囲を確認するための写し（確かな源は永続した制御状態）。
+    exclusions: Mutex<Vec<BotScope>>,
 }
 
 impl Default for BotRuntime {
@@ -70,6 +73,7 @@ impl Default for BotRuntime {
             inflight: Mutex::new(HashSet::new()),
             counter: AtomicU64::new(0),
             boot: AtomicU64::new(0),
+            exclusions: Mutex::new(Vec::new()),
         }
     }
 }
@@ -178,6 +182,12 @@ impl Service {
     }
 
     fn bot_remember(&self, state: &BotState) {
+        *lock(&self.bot.exclusions) = state
+            .exclusions
+            .iter()
+            .filter(|e| e.active)
+            .map(|e| e.scope.clone())
+            .collect();
         self.bot
             .generation
             .store(state.generation, Ordering::SeqCst);
@@ -420,9 +430,33 @@ impl Service {
             .is_ok()
     }
 
+    /// [`Self::bot_repo_writable`] と同じ判定を、永続状態を読まずに（`inner` のロックを取らずに）行う版。
+    /// `inner` のロックの内側から呼ぶための入口で、Running の確認と保護範囲の写しだけを見る。
+    pub(crate) fn bot_repo_writable_unlocked(&self, repo: &deck_api::RepoRef) -> bool {
+        if !self.bot_running() {
+            return false;
+        }
+        let target = scope::repo_all(&format!("{}/{}", repo.owner, repo.name));
+        !lock(&self.bot.exclusions)
+            .iter()
+            .any(|held| scope::conflicts(held, &target))
+    }
+
     /// 利用者の merge／review 系の書込み（キューへの投入・取り外し）の入口用。保護中の範囲への書込みだけ断る。
     pub(crate) fn bot_repo_exclusion_gate(&self, repo: &deck_api::RepoRef) -> Result<(), ApiError> {
         self.bot_exclusion_gate(&scope::repo_all(&format!("{}/{}", repo.owner, repo.name)))
+    }
+
+    /// 試験用：外部発行台帳の行を `(種類, 状態)` で返す。
+    #[cfg(test)]
+    pub(crate) fn bot_test_issuance(
+        &self,
+    ) -> Vec<(super::ledger::IssuanceKind, super::ledger::IssuanceState)> {
+        self.bot_docs::<super::ledger::IssuanceRow>(BotTable::Issuance)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.kind, row.state))
+            .collect()
     }
 
     /// 試験用：保護範囲（個別排他）を1つ有効にして保存する。`active=false` で外す。

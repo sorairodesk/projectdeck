@@ -16,6 +16,8 @@ pub(crate) enum IssuanceKind {
     LabelAdd,
     LabelRemove,
     RunCancel,
+    /// Draft の PR を Ready にする送信（`mark_ready`）。ラベルは持たない。
+    MarkReady,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -334,6 +334,8 @@ pub struct FakeQueueRepo {
     pub writes: Vec<String>,
     /// `Some` なら、追いつかせ（`update_branch`）だけがこの失敗を返す。
     pub fail_update: Option<SourceError>,
+    /// `Some` なら、`mark_ready` は送信（書き込みの記録）のあとでこの失敗を返す（結果不明の再現）。
+    pub fail_ready: Option<SourceError>,
     pub fail_with: Option<SourceError>,
     /// Issue の本文。ない Issue は空。
     pub issue_bodies: std::collections::HashMap<u32, String>,
@@ -448,7 +450,10 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
             if pr.state == deck_api::PrState::Draft {
                 pr.state = deck_api::PrState::Open;
             }
-            Ok(())
+            match &repo.fail_ready {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            }
         })
     }
 

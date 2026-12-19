@@ -1029,7 +1029,38 @@ impl Service {
             return Ok(());
         }
         if pr.state == PrState::Draft {
-            queue.github.mark_ready(&config.repo, pr.number)?;
+            // 送信の前に、世代・repo つきの発行記録を台帳へ永続化する（外部発行ロックの内側で Running・保護範囲を
+            // 再照合する）。断られたら、この回は送らない。送信中・結果不明の記録は、停止側が引き渡しを確定する
+            // のを止める。
+            let repo_id = format!("{}/{}", config.repo.owner, config.repo.name);
+            let Ok(ticket) = self.bot_issue_begin(&super::bot_control::IssueTarget {
+                kind: super::bot_control::ledger::IssuanceKind::MarkReady,
+                repo: Some(&repo_id),
+                pr: pr.number,
+                head_sha: &pr.head_sha,
+                label: None,
+                entry_id: None,
+            }) else {
+                return Ok(());
+            };
+            match queue.github.mark_ready(&config.repo, pr.number) {
+                Ok(()) => {
+                    self.bot_issue_finish(&ticket, super::bot_control::IssueResult::Applied);
+                    self.bot_issue_settle(&ticket);
+                }
+                Err(error) => {
+                    let result = match &error {
+                        SourceError::Unavailable(_) | SourceError::Unauthorized(_) => {
+                            super::bot_control::IssueResult::NotSent
+                        }
+                        SourceError::Failed(_) => {
+                            super::bot_control::IssueResult::Indeterminate(error.to_string())
+                        }
+                    };
+                    self.bot_issue_finish(&ticket, result);
+                    return Err(error.into());
+                }
+            }
             if !self.bot_repo_writable(&config.repo) {
                 return Ok(());
             }

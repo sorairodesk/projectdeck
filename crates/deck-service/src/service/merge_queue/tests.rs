@@ -2307,3 +2307,53 @@ fn a_protected_repo_gets_no_review_writes_while_running() {
     assert_eq!(h.reviewer.requests().len(), 1);
     assert_eq!(h.writes(), ["label #1 queue"]);
 }
+
+#[test]
+fn mark_ready_is_tracked_in_the_issuance_ledger_and_unknown_results_stay_open() {
+    use super::bot_control::ledger::{IssuanceKind, IssuanceState};
+    // 成功：送信の前に記録され、結果を残して確定する。
+    let h = reviewing(true);
+    h.open_pr(1);
+    h.github.repo.lock().unwrap().prs.get_mut(&1).unwrap().state = PrState::Draft;
+    h.tick();
+    h.wait(review::DRAFT_QUIET_SECS);
+    h.tick();
+    assert_eq!(h.writes(), ["ready #1", "label #1 queue"]);
+    assert!(
+        h.service
+            .bot_test_issuance()
+            .contains(&(IssuanceKind::MarkReady, IssuanceState::Settled))
+    );
+
+    // 結果不明：記録は Unresolved のまま開いて残り、同じ対象を再送しない（停止側の確定も止める）。
+    let h = reviewing(true);
+    h.open_pr(1);
+    {
+        let mut repo = h.github.repo.lock().unwrap();
+        repo.prs.get_mut(&1).unwrap().state = PrState::Draft;
+        repo.fail_ready = Some(SourceError::Failed("timeout".into()));
+    }
+    h.tick();
+    h.wait(review::DRAFT_QUIET_SECS);
+    h.tick();
+    h.tick();
+    assert_eq!(h.writes().iter().filter(|w| *w == "ready #1").count(), 1);
+    assert!(
+        h.service
+            .bot_test_issuance()
+            .contains(&(IssuanceKind::MarkReady, IssuanceState::Unresolved))
+    );
+}
+
+#[test]
+fn mark_ready_is_not_sent_to_a_protected_repo() {
+    let h = reviewing(true);
+    h.open_pr(1);
+    h.github.repo.lock().unwrap().prs.get_mut(&1).unwrap().state = PrState::Draft;
+    h.service.bot_test_exclusion(this_repo_scope(), true);
+    h.tick();
+    h.wait(review::DRAFT_QUIET_SECS);
+    h.tick();
+    assert!(h.writes().is_empty());
+    assert!(h.service.bot_test_issuance().is_empty());
+}
