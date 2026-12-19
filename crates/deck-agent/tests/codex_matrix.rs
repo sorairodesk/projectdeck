@@ -1225,3 +1225,38 @@ fn interrupt_and_settle_are_scoped_to_the_original_turn_and_generation() {
     );
     assert!(!s.target_settled(&target(Some("tu2"))));
 }
+
+#[test]
+fn recovery_holds_new_input_and_queued_turn_until_the_original_turn_ends() {
+    let now = ts(T0);
+    let (mut s, _id, _fp) = direct_session(CodexFaults::default());
+    s.line(&started("tu1"), now);
+    let out = s.interrupt_target("r", &target(Some("tu1")), now).unwrap();
+    assert_eq!(out.replies.len(), 1, "元ターンへ中断を送る");
+
+    // 元ターンの終了確認まで、新規入力は積むだけで turn/start を送らない。
+    let (queued, out) = s
+        .send("next", &[], deck_api::TurnId("d2".into()), now)
+        .unwrap();
+    assert!(queued, "回収中の入力はキューへ");
+    assert!(
+        out.replies.is_empty(),
+        "元ターンの終了前に turn/start を送らない"
+    );
+    assert!(s.busy());
+    assert!(!s.target_settled(&target(Some("tu1"))));
+
+    // 別ターンの通知では解けない（元ターンはまだ今のターン）。
+    // 元ターンの終了で初めてキュー済みターンが一度だけ起動する。
+    let out = s.line(
+        &json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"tu1","status":"interrupted"}}}).to_string(),
+        now,
+    );
+    let starts = out
+        .replies
+        .iter()
+        .filter(|r| r.contains("\"turn/start\""))
+        .count();
+    assert_eq!(starts, 1, "終了確認の後にだけ、キューを一度起動する");
+    assert!(s.target_settled(&target(Some("tu1"))));
+}

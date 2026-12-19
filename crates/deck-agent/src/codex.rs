@@ -342,7 +342,10 @@ struct CodexSession {
     cards: HashMap<String, PendingCard>,
     rpc_to_deck: HashMap<RpcId, String>,
     /// fileChange の item ごとの対象パス（関連 item からパッチと対象を結合する）。
-    file_items: HashMap<String, Vec<String>>,
+    /// fileChange item の (対象パス, 変更内容の指紋)。パッチ本体と対象を結び付けて承認の指紋に使う。
+    file_items: HashMap<String, Vec<(String, Option<String>)>>,
+    /// 回収で中断を送った元ターン。終了を確認するまで、新規入力もキュー済みターンも起動しない。
+    recovering: Option<RecoveryTarget>,
     /// 許可の範囲内として消費した要求（writer 直前の範囲検査に使う）。
     scope_ok: HashSet<String>,
     next_deck_request: u64,
@@ -409,6 +412,7 @@ impl CodexSession {
             cards: HashMap::new(),
             rpc_to_deck: HashMap::new(),
             file_items: HashMap::new(),
+            recovering: None,
             scope_ok: HashSet::new(),
             next_deck_request: 0,
             next_seq: spec.first_seq,
@@ -665,7 +669,9 @@ impl CodexSession {
                     status,
                     0,
                 ));
-                if let Some((turn, text)) = self.queued.pop_front()
+                // 回収中の元ターンの終了を確認できてから（ここで current_turn は None）キューを起動する。
+                if !self.recovery_open()
+                    && let Some((turn, text)) = self.queued.pop_front()
                     && let Some(frame) = self.start_turn_frame(&text)
                 {
                     self.deck_turns.push_front(turn);
@@ -685,8 +691,22 @@ impl CodexSession {
                         .map(|changes| {
                             changes
                                 .iter()
-                                .filter_map(|c| c.get("path").and_then(Value::as_str))
-                                .map(String::from)
+                                .filter_map(|c| {
+                                    let path = c.get("path").and_then(Value::as_str)?;
+                                    // 変更内容（diff 本体と種別）の指紋。diff が無い・空なら照合できないので None。
+                                    let digest = c
+                                        .get("diff")
+                                        .and_then(Value::as_str)
+                                        .filter(|d| !d.is_empty())
+                                        .map(|d| {
+                                            let kind = c
+                                                .get("kind")
+                                                .map(Value::to_string)
+                                                .unwrap_or_default();
+                                            fingerprint(&["change", path, &kind, d])
+                                        });
+                                    Some((path.to_string(), digest))
+                                })
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -855,14 +875,22 @@ impl CodexSession {
             }
             ApprovalMethod::FileChange => {
                 let item = params.get("itemId").and_then(Value::as_str).unwrap_or("");
-                let paths = self.file_items.get(item).cloned().unwrap_or_default();
+                let changes = self.file_items.get(item).cloned().unwrap_or_default();
                 let grant = params.get("grantRoot").and_then(Value::as_str);
                 let root_ok = grant.is_none_or(|root| inside(&self.cwd, root));
-                // 関連 item からパッチと対象を結合できない、または範囲が不明なら許可不可。
-                let ok = !paths.is_empty() && root_ok && paths.iter().all(|p| inside(&self.cwd, p));
+                // 関連 item からパッチ本体と対象を結合できない（変更内容の指紋が無い）、または範囲が不明なら許可不可。
+                let ok = !changes.is_empty()
+                    && root_ok
+                    && changes
+                        .iter()
+                        .all(|(p, digest)| digest.is_some() && inside(&self.cwd, p));
                 let mut parts = vec!["fileChange"];
-                parts.extend(paths.iter().map(String::as_str));
+                for (path, digest) in &changes {
+                    parts.push(path);
+                    parts.push(digest.as_deref().unwrap_or(""));
+                }
                 parts.push(grant.unwrap_or(""));
+                let paths: Vec<&str> = changes.iter().map(|(p, _)| p.as_str()).collect();
                 (fingerprint(&parts), ok, decisions, paths.join("\n"))
             }
         }
@@ -874,6 +902,13 @@ impl CodexSession {
             && target.session_id == self.session.id
             && target.turn_id.is_some()
             && target.turn_id == self.current_turn
+    }
+
+    /// 回収で中断した元ターンが、まだ終わっていない。
+    fn recovery_open(&self) -> bool {
+        self.recovering
+            .as_ref()
+            .is_some_and(|target| self.is_current_target(target))
     }
 
     fn push_turn_interrupt(&mut self, out: &mut SessionOutput) {
@@ -1006,7 +1041,8 @@ impl ExecutorSession for CodexSession {
     }
 
     fn busy(&self) -> bool {
-        !self.deck_turns.is_empty()
+        self.recovery_open()
+            || !self.deck_turns.is_empty()
             || self.current_turn.is_some()
             || self.bindings.pending_len() > 0
     }
@@ -1105,6 +1141,7 @@ impl ExecutorSession for CodexSession {
         }
         let mut out = SessionOutput::default();
         if self.is_current_target(target) {
+            self.recovering = Some(target.clone());
             self.push_turn_interrupt(&mut out);
             self.refresh(now, &mut out);
         }

@@ -430,7 +430,7 @@ fn file_change_approval_joins_the_item_paths_and_checks_the_scope() {
     let item = |id: &str, path: &str| {
         json!({
             "method": "item/started",
-            "params": { "threadId": "th1", "item": { "type": "fileChange", "id": id, "changes": [{ "path": path }] } },
+            "params": { "threadId": "th1", "item": { "type": "fileChange", "id": id, "changes": [{ "path": path, "diff": "@@ -1 +1 @@\n-a\n+b" }] } },
         })
     };
     world.push_json(item("f1", "src/a.rs"));
@@ -659,4 +659,42 @@ fn corrupt_required_frame_stops_the_child_and_expires_pending() {
     h.wait_until("失敗", |h| h.last_state() == Some(SessionState::Failed));
     assert_eq!(world.kills.load(Ordering::SeqCst), 1, "子を止める");
     assert!(world.decisions().is_empty());
+}
+
+#[test]
+fn file_change_fingerprint_binds_the_patch_content_not_only_the_path() {
+    let mut h = Harness::new();
+    let world = h.world();
+    let item = |id: &str, diff: Option<&str>| {
+        let mut change = json!({ "path": "src/a.rs" });
+        if let Some(d) = diff {
+            change["diff"] = json!(d);
+        }
+        json!({
+            "method": "item/started",
+            "params": { "threadId": "th1", "item": { "type": "fileChange", "id": id, "changes": [change] } },
+        })
+    };
+    world.push_json(item("f1", Some("-a\n+b")));
+    world.push_json(item("f2", Some("-a\n+DIFFERENT")));
+    world.push_json(item("f3", None));
+    for (rpc, id) in [(1, "f1"), (2, "f2"), (3, "f3")] {
+        world.push_json(json!({
+            "id": rpc, "method": "item/fileChange/requestApproval",
+            "params": { "threadId": "th1", "turnId": "tu1", "itemId": id },
+        }));
+    }
+    let cards: Vec<(String, String)> = (0..3).map(|n| h.card(n)).collect();
+    assert_ne!(
+        cards[0].1, cards[1].1,
+        "同じパスでも変更内容が違えば指紋が違う"
+    );
+    // パッチ本体が無く内容を照合できない変更は、許可を作れない。
+    let allow = |h: &mut Harness, n: usize| {
+        h.runtime
+            .answer_approval(h.answer(&cards[n].0, &cards[n].1, ApprovalChoice::AllowOnce))
+    };
+    assert!(allow(&mut h, 0).is_ok());
+    assert_eq!(allow(&mut h, 2).unwrap_err().kind, K::AdapterFailure);
+    assert_eq!(world.decisions(), vec![(json!(1), "accept".to_string())]);
 }

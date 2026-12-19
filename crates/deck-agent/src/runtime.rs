@@ -654,6 +654,10 @@ where
         text: &str,
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError> {
+        // 元の世代の回収を始めたあとは、新規入力を受けない（stdin は閉じ、子は止まる途中）。
+        if self.handle(session)?.sup.reaping.load(Ordering::SeqCst) {
+            return Err(AgentError::Protocol("世代の回収中は入力を受けない".into()));
+        }
         let turn = TurnId(new_uuid()?);
         let queued = self.apply(session, |machine| {
             machine.send(text, images, turn.clone(), now())
