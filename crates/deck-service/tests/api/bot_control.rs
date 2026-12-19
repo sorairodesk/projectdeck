@@ -44,6 +44,30 @@ fn pause_none(request_id: &str, revision: i64) -> BotControlCommand {
     }
 }
 
+fn instance_scope() -> BotScope {
+    BotScope {
+        kind: BotScopeKind::InstanceAll,
+        repo: None,
+        partition: None,
+    }
+}
+
+fn repo_scope(repo: &str) -> BotScope {
+    BotScope {
+        kind: BotScopeKind::RepoAll,
+        repo: Some(repo.into()),
+        partition: None,
+    }
+}
+
+fn run_as(
+    h: &Harness,
+    actor: &BotActor,
+    c: BotControlCommand,
+) -> Result<BotControlResponse, ApiError> {
+    h.service.bot_command(actor, "web", c)
+}
+
 fn run(h: &Harness, c: BotControlCommand) -> Result<BotControlResponse, ApiError> {
     h.service.bot_command(&owner(), "web", c)
 }
@@ -420,6 +444,7 @@ async fn http_passes_the_authenticated_principal_so_an_operator_is_not_the_owner
     let grant = BotControlCommand {
         subject: Some(ALICE.into()),
         grant_operation: Some("pause".into()),
+        scopes: vec![instance_scope()],
         ..command(BotOperation::IssueGrant, "g1", 0)
     };
     let granted: BotControlResponse = read(post_as(&h, &grant, true).await).await;
@@ -514,6 +539,7 @@ async fn issued_ids_do_not_collide_across_a_restart_and_never_overwrite_rows() {
         let grant = BotControlCommand {
             subject: Some("ops".into()),
             grant_operation: Some("pause".into()),
+            scopes: vec![instance_scope()],
             ..command(BotOperation::IssueGrant, &format!("g{round}"), revision)
         };
         let grant = run(&h, grant).unwrap();
@@ -604,4 +630,83 @@ async fn racing_pause_and_resume_from_two_terminals_never_deadlock() {
     finished
         .recv_timeout(Duration::from_secs(60))
         .expect("停止と再開の競合でデッドロックした");
+}
+
+/// 運用者の grant は対象範囲にも結び付く。範囲のない発行は断り、範囲の外・範囲を言わない停止は通さない。
+#[tokio::test]
+async fn an_operator_grant_is_bound_to_its_scope() {
+    let h = harness();
+    // 範囲のない grant は発行できない（暗黙に全体へ広げない）。
+    let none = BotControlCommand {
+        subject: Some("ops".into()),
+        grant_operation: Some("pause".into()),
+        ..command(BotOperation::IssueGrant, "g0", 0)
+    };
+    assert_eq!(run(&h, none).unwrap_err().kind, ApiErrorKind::Invalid);
+    let grant = BotControlCommand {
+        subject: Some("ops".into()),
+        grant_operation: Some("pause".into()),
+        scopes: vec![repo_scope("example/a")],
+        ..command(BotOperation::IssueGrant, "g1", 0)
+    };
+    let revision = run(&h, grant).unwrap().status.revision;
+    let ops = BotActor::Operator("ops".into());
+    let pause = |id: &str, scopes: Vec<BotScope>| BotControlCommand {
+        handoff_mode: Some(BotHandoffMode::Registered),
+        scopes,
+        ..command(BotOperation::Pause, id, revision)
+    };
+    // 別の repo・全体（範囲を言わない）は断る。
+    for (id, scopes) in [
+        ("p-other", vec![repo_scope("example/b")]),
+        ("p-mixed", vec![repo_scope("example/a"), repo_scope("example/b")]),
+        ("p-all", vec![]),
+        ("p-inst", vec![instance_scope()]),
+    ] {
+        let denied = run_as(&h, &ops, pause(id, scopes)).unwrap_err();
+        assert_eq!(denied.kind, ApiErrorKind::Forbidden, "{id}");
+    }
+    assert!(h.service.bot_running());
+    // 範囲の内は通る。
+    let ok = run_as(&h, &ops, pause("p-ok", vec![repo_scope("Example/A")])).unwrap();
+    assert_eq!(ok.status.phase, BotPhase::Pausing);
+}
+
+/// 再送は、保存した応答を返す前に、元の主体と今の権限を確かめる。
+#[tokio::test]
+async fn a_resend_checks_the_original_principal_and_the_current_grant_first() {
+    let h = harness();
+    let grant = BotControlCommand {
+        subject: Some("ops".into()),
+        grant_operation: Some("pause".into()),
+        scopes: vec![instance_scope()],
+        ..command(BotOperation::IssueGrant, "g1", 0)
+    };
+    let issued = run(&h, grant).unwrap();
+    let revision = issued.status.revision;
+    let ops = BotActor::Operator("ops".into());
+    let pause = BotControlCommand {
+        handoff_mode: Some(BotHandoffMode::Registered),
+        scopes: vec![repo_scope("example/a")],
+        ..command(BotOperation::Pause, "p1", revision)
+    };
+    let first = run_as(&h, &ops, pause.clone()).unwrap();
+    // 同じ主体・同じ権限の再送は、最初の応答を返す。
+    assert_eq!(run_as(&h, &ops, pause.clone()).unwrap(), first);
+    // 別の主体（別の運用者・所有者）は、保存した応答を受け取れない。
+    for other in [
+        BotActor::Operator("mallory".into()),
+        BotActor::Owner("deck".into()),
+    ] {
+        let err = run_as(&h, &other, pause.clone()).unwrap_err();
+        assert_eq!(err.kind, ApiErrorKind::Forbidden, "{other:?}");
+    }
+    // grant が取り消されたあとの再送は、保存した応答を返さない。
+    let revoke = BotControlCommand {
+        approval_id: issued.issued_id.clone(),
+        ..command(BotOperation::RevokeGrant, "r1", first.status.revision)
+    };
+    run(&h, revoke).unwrap();
+    let err = run_as(&h, &ops, pause).unwrap_err();
+    assert_eq!(err.kind, ApiErrorKind::Forbidden);
 }

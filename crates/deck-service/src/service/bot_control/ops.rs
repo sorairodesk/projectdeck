@@ -494,21 +494,50 @@ impl Service {
 
     // ---- 認可 ----
 
-    fn bot_grant(&self, subject: &str, operation: &str) -> Result<bool, ApiError> {
+    /// 運用者の grant が、主体・操作に加えて、要求された対象範囲のすべてを包含しているか。
+    fn bot_grant(
+        &self,
+        subject: &str,
+        operation: &str,
+        required: &[BotScope],
+    ) -> Result<bool, ApiError> {
         let now = self.clock.now();
         Ok(self
             .bot_docs::<Grant>(BotTable::Grants)?
             .iter()
-            .any(|grant| grant.valid_for(subject, operation, now)))
+            .any(|grant| grant.valid_for(subject, operation, now) && grant.covers_all(required)))
+    }
+
+    /// 運用者の操作が必要とする対象範囲。停止・解放は要求の範囲（なければインスタンス全体）。ほかの操作
+    /// （再開・取消・強制操作）は、実行の範囲を確かめられないので、インスタンス全体を要する（狭い grant は通さない）。
+    fn bot_required_scopes(&self, command: &BotControlCommand) -> Result<Vec<BotScope>, ApiError> {
+        if matches!(
+            command.op,
+            BotOperation::Pause | BotOperation::ReleaseHandoff
+        ) && !command.scopes.is_empty()
+        {
+            let registry = self.bot_registry();
+            return command
+                .scopes
+                .iter()
+                .map(|s| scope::normalize(s, &registry))
+                .collect::<Result<_, _>>()
+                .map_err(|e| api_error(ApiErrorKind::Invalid, e.to_string()));
+        }
+        Ok(vec![scope::instance_all()])
     }
 
     /// 所有者は全操作。運用管理者は、所有者が発行した grant の範囲（pause／force_*）だけ。
     /// 取消・局所保留の解消・回収の承認と実行・承認や grant の発行は、所有者だけ。
-    fn bot_authorize(&self, actor: &BotActor, op: BotOperation) -> Result<(), ApiError> {
+    fn bot_authorize(
+        &self,
+        actor: &BotActor,
+        command: &BotControlCommand,
+    ) -> Result<(), ApiError> {
         let BotActor::Operator(subject) = actor else {
             return Ok(());
         };
-        let needed = match op {
+        let needed = match command.op {
             BotOperation::Pause | BotOperation::Resume | BotOperation::ReleaseHandoff => "pause",
             BotOperation::ForceInterrupt => "force_interrupt",
             BotOperation::ForceTerminate => "force_terminate",
@@ -518,11 +547,12 @@ impl Service {
                 ));
             }
         };
-        if self.bot_grant(subject, needed)? {
+        let required = self.bot_required_scopes(command)?;
+        if self.bot_grant(subject, needed, &required)? {
             Ok(())
         } else {
             Err(forbidden(format!(
-                "運用管理者に {needed} の権限（所有者が発行する grant）がない"
+                "運用管理者に、この対象範囲の {needed} の権限（所有者が発行する grant）がない"
             )))
         }
     }
@@ -539,11 +569,23 @@ impl Service {
         if command.request_id.trim().is_empty() {
             return Err(api_error(ApiErrorKind::Invalid, "request_id が空"));
         }
-        let fingerprint = serde_json::to_string(&command).map_err(internal)?;
+        // 記録する指紋は「元の主体＋要求の内容」。再送は、元の主体と今の権限を確かめてから応答を返す。
+        let body = serde_json::to_string(&command).map_err(internal)?;
+        let fingerprint = format!("{}\n{body}", actor.label());
         if let Some(record) =
             self.bot_doc::<RequestRecord>(BotTable::Requests, &command.request_id)?
         {
-            if record.fingerprint != fingerprint {
+            let (original, original_body) = record
+                .fingerprint
+                .split_once('\n')
+                .unwrap_or(("", &record.fingerprint));
+            if original != actor.label() {
+                return Err(forbidden(
+                    "この request_id は別の主体の要求に使われた（保存した応答は返さない）",
+                ));
+            }
+            self.bot_authorize(actor, &command)?;
+            if original_body != body {
                 return Err(api_error(
                     ApiErrorKind::Invalid,
                     "この request_id は別の要求に使われた",
@@ -551,7 +593,7 @@ impl Service {
             }
             return Ok(record.response);
         }
-        self.bot_authorize(actor, command.op)?;
+        self.bot_authorize(actor, &command)?;
         let response = match command.op {
             BotOperation::Pause => self.bot_do_pause(actor, origin, &command, &fingerprint),
             BotOperation::Resume => self.bot_do_resume(actor, origin, &command, &fingerprint),
@@ -1538,7 +1580,22 @@ impl Service {
                         "grant_operation は pause／force_interrupt／force_terminate のどれか",
                     ));
                 }
+                // 運用者の grant は対象範囲に結び付ける。範囲のない要求は断る（暗黙に全体へ広げない）。
+                if command.scopes.is_empty() {
+                    return Err(api_error(
+                        ApiErrorKind::Invalid,
+                        "grant の対象範囲（scopes）が要る。全体なら instance_all を明示する",
+                    ));
+                }
+                let registry = self.bot_registry();
+                let scopes = command
+                    .scopes
+                    .iter()
+                    .map(|s| scope::normalize(s, &registry))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| api_error(ApiErrorKind::Invalid, e.to_string()))?;
                 let grant = Grant {
+                    scopes,
                     grant_id: self.bot_next_id("grant"),
                     subject,
                     operation,

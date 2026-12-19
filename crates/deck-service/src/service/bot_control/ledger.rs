@@ -4,7 +4,7 @@
 //! コミットできた場合だけ通信へ渡す。記録直後のクラッシュで送信有無が確定できなければ「結果不明」で扱い、
 //! 発行成功とも未送信とも決めない。台帳の更新に `save_entry` は使わず、`MergeQueueUpdated` も出さない。
 
-use deck_api::{BotApprovalKind, Timestamp};
+use deck_api::{BotApprovalKind, BotScope, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use super::scope;
@@ -175,9 +175,20 @@ pub(crate) struct Grant {
     pub issued_at: Timestamp,
     pub expires_at: Timestamp,
     pub revoked: bool,
+    /// この grant が許す対象範囲（正規化済み）。範囲を持たない（空の）grant は何も許さない。
+    #[serde(default)]
+    pub scopes: Vec<BotScope>,
 }
 
 impl Grant {
+    /// 要求された範囲の**すべて**が、この grant の範囲のどれかに包含されるか。
+    pub(crate) fn covers_all(&self, required: &[BotScope]) -> bool {
+        !required.is_empty()
+            && required
+                .iter()
+                .all(|need| self.scopes.iter().any(|held| super::scope::covers(held, need)))
+    }
+
     pub(crate) fn valid_for(&self, subject: &str, operation: &str, now: Timestamp) -> bool {
         !self.revoked
             && self.subject == subject
@@ -335,7 +346,12 @@ mod tests {
             issued_at: at(0),
             expires_at: at(100),
             revoked: false,
+            scopes: vec![scope::repo_all("a/b")],
         };
+        assert!(grant.covers_all(&[scope::repo_all("a/b")]));
+        assert!(!grant.covers_all(&[scope::repo_all("a/c")]));
+        assert!(!grant.covers_all(&[scope::instance_all()]));
+        assert!(!grant.covers_all(&[]));
         assert!(grant.valid_for("ops", "pause", at(99)));
         assert!(!grant.valid_for("ops", "pause", at(100)));
         assert!(!grant.valid_for("ops", "force_terminate", at(1)));
