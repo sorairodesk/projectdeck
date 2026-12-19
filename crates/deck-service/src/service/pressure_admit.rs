@@ -1,18 +1,16 @@
 //! 注意予算と生成側の背圧（#272）の、生成経路への接続。設計 v2.7 §2.1・§2.3・§3・§5.1。
 //!
 //! - **新規自動 Track の入場**（[`Service::admit_new_work_locked`]）：接続した producer は、Dot への Todo の
-//!   Track の知らせ（`todo_notice`）。企画が enforce のときだけ、通す1件ごとに生成予約（要求 ID = Track の ID）を
-//!   原子的に積む。`admission_count = open_count + reserved_count` が段の発火値に届けば、残りは保留する。
-//!   observe では予約も保留も作らず、警告（`decide` の `Warn`）だけ。予約は、着手（Todo で待つ Track でなく
-//!   なった）・期限を過ぎても着手が確かめられない予約は
-//!   結果不明として隔離し（枠は消費し続け、期限だけでは再発行しない）、着手の確認で解放する。
+//!   Track の知らせ（`todo_notice`）。段（`admission_count = open_count + reserved_count`）が発火値に届けば、
+//!   enforce の企画は保留する。observe は警告（`decide` の `Warn`）だけ。**この経路は予約を新しく積まない**：
+//!   知らせは起動・判断の ID に結べないので、解放の確かな証跡がない。予約の解放は、要求 ID に結び付いた
+//!   起動・判断の ID か確定した取消の証跡（`ReleaseEvidence`）に限る。以前の版が積んだ予約は期限にかかわらず
+//!   隔離し（解放も再発行もしない。枠は消費し続ける）、その要求は保留する。
 //! - **緊急割込み**（[`Service::present_emergency`]）：不可逆、かつ検証済みの将来の期限まで2時間以内、かつ具体的な
 //!   作業に結びつく判断だけを、背圧の入場を通さずに提示する。重複は証跡の一意キー（企画・対象・判断種・前提版）
 //!   で抑える。自己申告（エージェントの提案）だけでは確定しない。
 //!
 //! 未接続の生成経路（調査・探索、Track の自動開始、同時稼働数の上限）は `not_supported` のまま。
-
-use std::collections::HashSet;
 
 use deck_api::{
     AttentionId, AttentionItem, AttentionKind, AttentionStatus, GeneratorKind, Mode,
@@ -21,8 +19,7 @@ use deck_api::{
     Timestamp, WorkRef,
 };
 use deck_store::{
-    DeckStore, EmergencyEvidence, EmergencyState, EmergencyWrite, PressureAudit, Reservation,
-    ReservationState, ReserveOutcome, StoredState,
+    DeckStore, EmergencyEvidence, EmergencyState, EmergencyWrite, PressureAudit, StoredState,
 };
 use sha2::{Digest, Sha256};
 
@@ -44,8 +41,6 @@ pub(super) struct NewWorkRequest {
     pub request_id: String,
     /// サービスが確定した優先度（欠損は `Unknown`。P3／P4 に変換しない）。
     pub priority: PriorityState,
-    /// 予約の期限（知らせの再送間隔まで）。
-    pub ttl_secs: i64,
 }
 
 impl Service {
@@ -74,23 +69,15 @@ impl Service {
             (record, active)
         };
         let enforce = record.mode == Mode::Enforce;
-        // 既に予約がある要求（再通知など）は、自分の枠が段を押し上げても保留しない。
+        // 以前の版が積んだ予約（結果不明の隔離を含む）がある要求は、起動・判断に結べないので再発行しない。
         if enforce
-            && let Some(mine) = active
+            && active
                 .iter()
-                .find(|r| r.request_id == request.request_id && r.producer == TODO_PRODUCER)
+                .any(|r| r.request_id == request.request_id && r.producer == TODO_PRODUCER)
         {
-            // 結果不明の予約（期限を過ぎても着手を確かめられない）は、期限だけでは再発行しない。
-            return Ok(if mine.state == ReservationState::Quarantined {
-                Admission {
-                    effect: AdmissionEffect::Held,
-                    bases: vec![AdmissionBasis::Stage(Stage::L3)],
-                }
-            } else {
-                Admission {
-                    effect: AdmissionEffect::Allow,
-                    bases: Vec::new(),
-                }
+            return Ok(Admission {
+                effect: AdmissionEffect::Held,
+                bases: vec![AdmissionBasis::Stage(Stage::L3)],
             });
         }
         let reserved = u64::try_from(active.len()).unwrap_or(u64::MAX);
@@ -107,34 +94,10 @@ impl Service {
             GeneratorKind::LowPriority,
             request.priority,
         );
-        // 保留でなければ、enforce のときだけ枠を積む。observe は予約も保留も作らない（設計 §2.1）。
-        if !enforce || admission.effect != AdmissionEffect::Allow {
-            return Ok(admission);
-        }
-        // 予約の上限：L3 の発火値（実効旧上限）から、今の未解決を引いた残り。
-        let max_active = u64::from(hold_limit).saturating_sub(measured.open.unwrap_or(0));
-        let reservation = Reservation {
-            project: project.clone(),
-            request_id: request.request_id.clone(),
-            producer: TODO_PRODUCER.into(),
-            kind: "low_priority".into(),
-            state: ReservationState::Reserved,
-            reserved_at: now,
-            expires_at: Timestamp::from_unix_secs(now.unix_secs() + request.ttl_secs)
-                .unwrap_or(now),
-        };
-        let outcome = lock(&self.inner)
-            .store
-            .reserve_admission(reservation, max_active, now)
-            .map_err(super::pressure::store)?;
-        Ok(match outcome {
-            ReserveOutcome::Reserved | ReserveOutcome::Existing => admission,
-            // 同じ瞬間に枠が埋まった、または結果不明の隔離中。保留する。
-            ReserveOutcome::Full | ReserveOutcome::Quarantined => Admission {
-                effect: AdmissionEffect::Held,
-                bases: vec![AdmissionBasis::Stage(Stage::L3)],
-            },
-        })
+        // この経路の要求は、起動・判断の ID に結べない（知らせは Dot への依頼で、起動は Dot の後の操作）。
+        // 結べない経路は枠（生成予約）を積まない。積むと、解放できる確かな証跡がなく、枠を永久に塞ぐか、
+        // 着手の見間違い（待機一覧から消えただけ。Issue の付け替えでも起こる）で早く解放してしまう。
+        Ok(admission)
     }
 
     /// 企画が enforce か（読めなければ false。入場の判定そのものは別に失敗として扱う）。
@@ -155,34 +118,22 @@ impl Service {
             .map_err(super::pressure::store)
     }
 
-    /// 期限切れと、着手済み（`waiting` にない Track）の生成予約を解放し、終わった緊急の証跡を閉じる。
+    /// 起動・判断の ID に結べない生成予約を隔離し、終わった緊急の証跡を閉じる。
+    ///
+    /// 予約は、要求 ID に結び付いた起動・判断の ID か確定した取消の証跡でだけ解放する（待機一覧から消えた
+    /// ことは着手の証拠にならない）。この巡回は解放しない。Todo の知らせの予約（現在は新しく積まないが、
+    /// 以前の版が積んだもの）は、期限にかかわらず結果不明として隔離し、枠は消費し続ける。
     pub(super) fn release_stale_admissions(
         &self,
         state: &StoredState,
         project: &ProjectId,
         now: Timestamp,
-        waiting: &HashSet<String>,
     ) -> Result<(), PressureFailure> {
         let mut inner = lock(&self.inner);
         let store = super::pressure::store;
-        let started: Vec<String> = inner
-            .store
-            .active_reservations(project, now)
-            .map_err(store)?
-            .into_iter()
-            .filter(|r| r.producer == TODO_PRODUCER && !waiting.contains(&r.request_id))
-            .map(|r| r.request_id)
-            .collect();
-        if !started.is_empty() {
-            inner
-                .store
-                .release_reservations(project, &started, "no_longer_waiting", now)
-                .map_err(store)?;
-        }
-        // 期限を過ぎても着手を確かめられない予約は、結果不明として隔離する（解放も再発行もしない）。
         inner
             .store
-            .expire_reservations(project, now)
+            .quarantine_unbound_reservations(project, TODO_PRODUCER)
             .map_err(store)?;
         for evidence in inner.store.emergency_evidence(project).map_err(store)? {
             let open = state

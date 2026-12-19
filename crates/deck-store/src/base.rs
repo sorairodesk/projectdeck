@@ -632,10 +632,33 @@ pub enum ReservationState {
     /// 有効（期限内なら枠を1つ消費する）。
     Reserved,
     /// 結果不明の隔離。期限を過ぎても着手を確かめられなかった予約。期限だけでは再発行せず、枠は消費し続ける。
-    /// 着手の確認（[`DeckStore::release_reservations`]）でだけ解放する。
+    /// 要求 ID に結び付いた起動・判断の ID か確定した取消の証跡（[`ReleaseEvidence`]）でだけ解放する。
     Quarantined,
     /// 解放済み。理由は `started`・`expired`・`cancelled` など。枠は消費しない。
     Released(String),
+}
+
+/// 予約を解放してよい証跡。待機一覧から消えた（Issue の付け替えなどでも起こる）ことは証跡にならない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseEvidence {
+    /// 要求 ID に結び付いた起動の ID。
+    Launch(String),
+    /// 要求 ID に結び付いた判断の ID。
+    Decision(deck_api::AttentionId),
+    /// 確定した取消の証跡（取消の記録の ID）。
+    ConfirmedCancel(String),
+}
+
+impl ReleaseEvidence {
+    /// 保存する解放の理由（`launch:<id>`・`decision:<id>`・`cancelled:<id>`）。参照が空なら `None`。
+    pub fn reason(&self) -> Option<String> {
+        let (kind, id) = match self {
+            ReleaseEvidence::Launch(id) => ("launch", id.as_str()),
+            ReleaseEvidence::Decision(id) => ("decision", id.0.as_str()),
+            ReleaseEvidence::ConfirmedCancel(id) => ("cancelled", id.as_str()),
+        };
+        (!id.trim().is_empty()).then(|| format!("{kind}:{id}"))
+    }
 }
 
 /// 生成予約1件（`attention_generation_admission`）。企画と要求 ID で一意。
@@ -736,14 +759,23 @@ pub trait AttentionPressureStore {
         project: &deck_api::ProjectId,
         now: Timestamp,
     ) -> Result<Vec<Reservation>, StoreError>;
-    /// 予約を解放する（`Reserved`・`Quarantined` のもの）。解放した件数を返す。
+    /// 予約を解放する（`Reserved`・`Quarantined` のもの）。解放は、要求 ID に結び付いた起動・判断の ID か
+    /// 確定した取消の証跡（[`ReleaseEvidence`]）がある場合に限る。証跡の参照が空なら
+    /// [`StoreError::Conflict`] で何も解放しない。解放した件数を返す。
     fn release_reservations(
         &mut self,
         project: &deck_api::ProjectId,
         request_ids: &[String],
-        reason: &str,
+        evidence: &ReleaseEvidence,
         at: Timestamp,
     ) -> Result<usize, StoreError>;
+    /// 起動・判断の ID に結べない producer の有効な予約（`Reserved`）を、期限にかかわらず `Quarantined`
+    /// （結果不明）にする。解放も再発行もしない。隔離した要求 ID を返す。
+    fn quarantine_unbound_reservations(
+        &mut self,
+        project: &deck_api::ProjectId,
+        producer: &str,
+    ) -> Result<Vec<String>, StoreError>;
     /// 期限を過ぎた `Reserved` を `Quarantined`（結果不明）にする。隔離した要求 ID を返す。
     fn expire_reservations(
         &mut self,

@@ -11,7 +11,7 @@ use super::read::many;
 use super::value::time;
 use crate::{
     AttentionPressureStore, EmergencyEvidence, EmergencyState, PressureAudit, PressureBase,
-    PressureCommit, Reservation, ReservationState, ReserveOutcome, StoreError,
+    PressureCommit, ReleaseEvidence, Reservation, ReservationState, ReserveOutcome, StoreError,
     StoredSettingsResponse,
 };
 
@@ -450,9 +450,14 @@ impl AttentionPressureStore for SqliteStore {
         &mut self,
         project: &ProjectId,
         request_ids: &[String],
-        reason: &str,
+        evidence: &ReleaseEvidence,
         at: Timestamp,
     ) -> Result<usize, StoreError> {
+        let reason = evidence.reason().ok_or_else(|| {
+            StoreError::Conflict(
+                "予約の解放には、結び付いた起動・判断の ID か取消の証跡が要る".into(),
+            )
+        })?;
         let tx = self.write_transaction()?;
         let mut released = 0;
         for id in request_ids {
@@ -465,6 +470,29 @@ impl AttentionPressureStore for SqliteStore {
         }
         tx.commit()?;
         Ok(released)
+    }
+
+    fn quarantine_unbound_reservations(
+        &mut self,
+        project: &ProjectId,
+        producer: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let tx = self.write_transaction()?;
+        let ids = many(
+            &tx,
+            "SELECT request_id FROM attention_generation_admission
+             WHERE project = ?1 AND producer = ?2 AND state = 'reserved' ORDER BY request_id",
+            params![project.0, producer],
+            |row| Ok(row.get::<_, String>(0)?),
+        )?;
+        tx.execute(
+            "UPDATE attention_generation_admission
+             SET state = 'quarantined', release_reason = 'unbound_producer'
+             WHERE project = ?1 AND producer = ?2 AND state = 'reserved'",
+            params![project.0, producer],
+        )?;
+        tx.commit()?;
+        Ok(ids)
     }
 
     fn expire_reservations(
@@ -777,6 +805,58 @@ mod tests {
     }
 
     #[test]
+    fn unbound_reservations_are_quarantined_regardless_of_expiry_and_only_evidence_releases_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectId("p".into());
+        let mut store = open(dir.path());
+        let now = at(100);
+        for id in ["a", "b"] {
+            store
+                .reserve_admission(reservation_of(&project, id, 100, 10_000), 5, now)
+                .unwrap();
+        }
+        // 期限内でも、結べない producer の予約は隔離する。別の producer は触らない。
+        let mut other = reservation_of(&project, "x", 100, 10_000);
+        other.producer = "bound".into();
+        store.reserve_admission(other, 5, now).unwrap();
+        let mut ids = store
+            .quarantine_unbound_reservations(&project, "todo_notice")
+            .unwrap();
+        ids.sort();
+        assert_eq!(ids, vec!["a".to_owned(), "b".to_owned()]);
+        let live = store.active_reservations(&project, now).unwrap();
+        assert_eq!(live.len(), 3);
+        assert_eq!(
+            live.iter()
+                .filter(|r| r.state == ReservationState::Quarantined)
+                .count(),
+            2
+        );
+        // 隔離は期限が過ぎても枠を消費し続け、証跡のある解放だけが枠を空ける。
+        assert_eq!(
+            store
+                .active_reservations(&project, at(20_000))
+                .unwrap()
+                .len(),
+            2
+        );
+        let cancel = ReleaseEvidence::ConfirmedCancel("cancel-1".into());
+        assert_eq!(
+            store
+                .release_reservations(&project, &["a".into()], &cancel, at(20_000))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .active_reservations(&project, at(20_000))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn reservations_stack_up_to_the_cap_are_idempotent_and_free_their_slot_when_released_or_expired()
      {
         let dir = tempfile::tempdir().unwrap();
@@ -812,7 +892,12 @@ mod tests {
         // 解放すると枠が空く。再予約もできる。
         assert_eq!(
             store
-                .release_reservations(&project, &["a".into()], "started", now)
+                .release_reservations(
+                    &project,
+                    &["a".into()],
+                    &ReleaseEvidence::Launch("run-a".into()),
+                    now
+                )
                 .unwrap(),
             1
         );
@@ -834,10 +919,26 @@ mod tests {
             ReserveOutcome::Quarantined,
             "隔離した要求は期限だけでは取り直せない"
         );
-        // 着手が確かめられたときだけ解放する。
+        // 証跡の参照が空なら解放しない。起動・判断の ID か確定した取消の証跡があるときだけ解放する。
+        assert!(
+            store
+                .release_reservations(
+                    &project,
+                    &["b".into()],
+                    &ReleaseEvidence::Launch("  ".into()),
+                    later
+                )
+                .is_err()
+        );
+        assert_eq!(store.active_reservations(&project, later).unwrap().len(), 2);
         assert_eq!(
             store
-                .release_reservations(&project, &["b".into()], "started", later)
+                .release_reservations(
+                    &project,
+                    &["b".into()],
+                    &ReleaseEvidence::Decision(AttentionId("d-b".into())),
+                    later
+                )
                 .unwrap(),
             1
         );

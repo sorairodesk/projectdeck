@@ -432,13 +432,9 @@ impl Service {
         let state = lock(&self.inner).store.state()?;
         let now = self.clock.now();
         let waiting = self.waiting_todo(&state);
-        // 新ポリシー（#272）の段の入った時刻を、最新の実測に合わせ、期限切れ・着手済みの生成予約を解放する。
+        // 新ポリシー（#272）の段の入った時刻を、最新の実測に合わせ、結べない生成予約を隔離する（解放はしない）。
         // ここでの旧い開始ゲートの判定は変えない。
-        let waiting_ids: HashSet<String> = waiting
-            .values()
-            .flat_map(|list| list.iter().map(|t| t.id.0.clone()))
-            .collect();
-        self.tick_pressure_locked(&state, now, &waiting_ids);
+        self.tick_pressure_locked(&state, now);
         // 新ポリシーの入場に使う、閉じた判断待ち。`todo_notices` のロックを取る前に読む（ロックの順序）。
         let closed = self.pressure_closed();
         let counts = open_attention_by_project(&state);
@@ -550,7 +546,6 @@ impl Service {
                         priority: track
                             .priority
                             .map_or(PriorityState::Unknown, PriorityState::Known),
-                        ttl_secs: REMIND_SECS,
                     };
                     let admitted = closed.as_ref().map_err(Clone::clone).and_then(|closed| {
                         self.admit_new_work_locked(&state, closed, project, &request, now)

@@ -1,4 +1,5 @@
 use crate::common::*;
+use deck_store::{AttentionPressureStore, Reservation, ReservationState, ReserveOutcome};
 
 /// `idle_stop_secs` を指定すると、本番と同じ [`ProcessPool`] で無操作のプロセスを止める。
 fn harness_stopping(
@@ -5028,51 +5029,86 @@ fn pressure_of(h: &Harness) -> AttentionPressureResponse {
 }
 
 #[tokio::test]
-async fn enforce_stacks_reservations_up_to_the_limit_and_holds_the_rest_of_the_todo_notice() {
+async fn enforce_passes_one_todo_track_per_patrol_and_never_reserves_a_slot_it_cannot_release() {
     let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
     adopt_two_todo_tracks(&h).await;
     set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
-    enforce_with_limit(&h, 3).await;
-    // 未解決2件＋上限3：旧ゲート（未解決 >= 3）は止めない。新ポリシーは、予約を足して3に届いたら止める。
-    let ids = open_dot_asks(&h, 2);
-    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(0));
-
+    enforce_with_limit(&h, 10).await;
     h.service.notify_todo_tracks().unwrap();
     h.service.tick_coordinators();
     let sent = todo_notices(&h);
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(
         sent[0].contains("ほか 1 件は、次の知らせで送ります"),
-        "1件目だけを通し、2件目は保留する（企画全体で1巡回に1件）: {}",
+        "1件目だけを通し、2件目は次の巡回に回す（企画全体で1巡回に1件）: {}",
         sent[0]
     );
-    let p = pressure_of(&h);
-    assert_eq!(p.metrics.open_count.value, Some(2));
-    assert_eq!(
-        p.metrics.reserved_count.value,
-        Some(1),
-        "通した1件が枠を1つ消費する"
-    );
-    assert_eq!(p.metrics.admission_count.value, Some(3));
-    let new_work = p
-        .generators
-        .iter()
-        .find(|g| g.kind == GeneratorKind::NewWork);
-    assert_eq!(new_work.unwrap().effect, GeneratorEffect::Held);
-    assert_eq!(
-        (p.active_stage, p.would_stage),
-        (Stage::L3, Some(Stage::L3)),
-        "予約を足した件数が L3 の発火値に届いた"
-    );
-
-    // 保留した Track は印を付けないので、間隔をあけても枠が埋まっている間は知らせない。
+    // 知らせは起動・判断の ID に結べないので、枠（生成予約）を積まない。
+    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(0));
     h.advance(11 * 60);
     h.service.notify_todo_tracks().unwrap();
     h.service.tick_coordinators();
-    assert_eq!(todo_notices(&h).len(), 1);
-    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(1));
+    assert_eq!(todo_notices(&h).len(), 2, "次の巡回で2件目を通す");
+    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(0));
+}
 
-    // 1件の解決では、件数（未解決1＋予約1＝2）が解除値（既定 3-2=1）に届かず、L3 は解除されない。
+/// 以前の版が積んだ予約（起動・判断に結べない）を持つ、enforce の企画（実効旧上限 3、未解決 1、予約 2）。
+async fn harness_with_legacy_reservations() -> (Harness, Router) {
+    let mut store = MemoryStore::default();
+    for request in ["legacy-a", "legacy-b"] {
+        let outcome = store
+            .reserve_admission(
+                Reservation {
+                    project: project_p(),
+                    request_id: request.into(),
+                    producer: "todo_notice".into(),
+                    kind: "low_priority".into(),
+                    state: ReservationState::Reserved,
+                    reserved_at: at(T0),
+                    expires_at: at(T0 + 6 * 60 * 60),
+                },
+                10,
+                at(T0),
+            )
+            .unwrap();
+        assert_eq!(outcome, ReserveOutcome::Reserved);
+    }
+    let (h, app) = new_project_dot_harness(store).await;
+    adopt_two_todo_tracks(&h).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    enforce_with_limit(&h, 3).await;
+    (h, app)
+}
+
+#[tokio::test]
+async fn an_unbound_reservation_is_quarantined_and_never_released_by_leaving_the_waiting_list() {
+    let (h, _app) = harness_with_legacy_reservations().await;
+    let ids = open_dot_asks(&h, 1);
+    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(2));
+
+    // 巡回は予約を隔離する。解放も再発行もしない（有効な予約＋隔離中が `reserved_count`）。
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let p = pressure_of(&h);
+    assert_eq!(p.metrics.reserved_count.value, Some(2));
+    assert_eq!(p.metrics.admission_count.value, Some(3), "未解決1＋隔離2");
+    assert_eq!(p.active_stage, Stage::L3);
+    assert!(todo_notices(&h).is_empty(), "L3 は新規の知らせを保留する");
+
+    // 待機一覧から消えた（Issue の付け替えなど）だけでは、予約を着手として解放しない。
+    for issue in [1, 2] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let idea = UpdateTrackRequest {
+            column: Some(Column::Idea),
+            ..track_change(&format!("leave{issue}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &idea).await).await;
+    }
+    h.service.notify_todo_tracks().unwrap();
+    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(2));
+
+    // 時間が経っても、判断を解決しても、証跡のない予約は解放されない（枠は消費し続け、段も解除されない）。
+    h.advance(7 * 60 * 60);
     h.emit(vec![DeckEvent::AttentionResolved(AttentionResolved {
         id: ids[0].clone(),
         status: AttentionStatus::Dismissed,
@@ -5080,80 +5116,13 @@ async fn enforce_stacks_reservations_up_to_the_limit_and_holds_the_rest_of_the_t
         resolved_at: at(T0),
         resolution: None,
     })]);
-    h.advance(11 * 60);
-    h.service.notify_todo_tracks().unwrap();
-    assert_eq!(todo_notices(&h).len(), 1, "維持域では保留のまま");
-    // 2件目も解決して解除値（1）以下になれば、保留していた Track を通し、予約が2枠になる。
-    h.emit(vec![DeckEvent::AttentionResolved(AttentionResolved {
-        id: ids[1].clone(),
-        status: AttentionStatus::Dismissed,
-        answer: None,
-        resolved_at: at(T0),
-        resolution: None,
-    })]);
-    h.advance(11 * 60);
     h.service.notify_todo_tracks().unwrap();
     h.service.tick_coordinators();
-    let sent = todo_notices(&h);
-    assert_eq!(sent.len(), 2, "{sent:?}");
-    assert!(sent[1].contains("Track が 1 件あります"), "{}", sent[1]);
     let p = pressure_of(&h);
     assert_eq!(p.metrics.reserved_count.value, Some(2));
-    assert_eq!(p.metrics.admission_count.value, Some(2), "未解決0＋予約2");
-}
-
-#[tokio::test]
-async fn reservations_are_released_when_a_track_leaves_todo_or_the_notice_interval_passes() {
-    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
-    adopt_two_todo_tracks(&h).await;
-    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
-    enforce_with_limit(&h, 10).await;
-    h.service.notify_todo_tracks().unwrap();
-    assert_eq!(
-        pressure_of(&h).metrics.reserved_count.value,
-        Some(1),
-        "enforce は企画全体で1巡回に1件だけ通す"
-    );
-    h.advance(11 * 60);
-    h.service.notify_todo_tracks().unwrap();
-    assert_eq!(
-        pressure_of(&h).metrics.reserved_count.value,
-        Some(2),
-        "次の巡回で2件目を通して2枠"
-    );
-
-    // 着手（Todo の待ちでなくなる）したら、次の巡回で枠を解放する。
-    let id = card_of(&h.state().await, 1).track.id;
-    let idea = UpdateTrackRequest {
-        column: Some(Column::Idea),
-        ..track_change("leave1")
-    };
-    let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &idea).await).await;
-    h.service.notify_todo_tracks().unwrap();
-    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(1));
-
-    // 知らせの再送間隔（6時間）を過ぎても着手が確かめられない予約は、期限だけでは解放も再発行もしない。
-    // 巡回が結果不明として隔離し、枠を消費し続ける（知らせも再送しない）。
-    h.advance(6 * 60 * 60 + 1);
-    let sent_before = todo_notices(&h).len();
-    h.service.notify_todo_tracks().unwrap();
-    assert_eq!(
-        pressure_of(&h).metrics.reserved_count.value,
-        Some(1),
-        "隔離は枠を消費し続ける"
-    );
-    h.advance(11 * 60);
-    h.service.notify_todo_tracks().unwrap();
-    assert_eq!(todo_notices(&h).len(), sent_before, "隔離中は再送しない");
-    // 着手（Todo の待ちでなくなる）が確かめられたときだけ解放する。
-    let id = card_of(&h.state().await, 2).track.id;
-    let idea = UpdateTrackRequest {
-        column: Some(Column::Idea),
-        ..track_change("leave2")
-    };
-    let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &idea).await).await;
-    h.service.notify_todo_tracks().unwrap();
-    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(0));
+    assert_eq!(p.metrics.admission_count.value, Some(2));
+    assert_eq!(p.active_stage, Stage::L3, "維持域のまま");
+    assert!(todo_notices(&h).is_empty());
 }
 
 #[tokio::test]
