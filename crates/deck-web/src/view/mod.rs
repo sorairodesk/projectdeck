@@ -20,6 +20,7 @@ mod dot;
 mod dot_approval;
 mod dot_channel;
 mod draft;
+mod explained;
 mod host_load;
 mod host_panel;
 mod icon_panel;

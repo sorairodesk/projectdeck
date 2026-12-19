@@ -411,6 +411,30 @@ pub fn presentation_content_hash(
     Ok(sha256_hex(canonical_json(&value).as_bytes()))
 }
 
+/// 読み出し・書き出しで返す本文（追加伏字を当てたあと）のハッシュ（`integrity.projection_hash`）。
+/// `projection_hash` 自身を除く全欄の正規化 JSON の SHA-256。保存した `content_hash` は含めたまま。
+pub fn pack_projection_hash(pack: &DecisionExplanationPack) -> Result<String, StoreError> {
+    let mut value = serde_json::to_value(pack).map_err(|e| StoreError::Io(e.to_string()))?;
+    let Some(integrity) = value.get_mut("integrity").and_then(Value::as_object_mut) else {
+        return Err(StoreError::Io("パックに integrity がない".into()));
+    };
+    integrity.remove("projection_hash");
+    Ok(sha256_hex(canonical_json(&value).as_bytes()))
+}
+
+/// 書き出し1件のハッシュ（`export_hash`）。`export_hash` 自身を除く、返す JSON そのものの全欄の
+/// 正規化 JSON の SHA-256。返した JSON から同じ手順で再計算できる。
+pub fn export_pack_hash(pack: &deck_api::ExportedDecisionPack) -> Result<String, StoreError> {
+    let mut value = serde_json::to_value(pack).map_err(|e| StoreError::Io(e.to_string()))?;
+    let Some(object) = value.as_object_mut() else {
+        return Err(StoreError::Io(
+            "書き出しが JSON のオブジェクトでない".into(),
+        ));
+    };
+    object.remove("export_hash");
+    Ok(sha256_hex(canonical_json(&value).as_bytes()))
+}
+
 /// 材料の抜粋（伏字済みの UTF-8）のハッシュ。
 pub fn excerpt_hash(excerpt: &str) -> String {
     sha256_hex(excerpt.as_bytes())
