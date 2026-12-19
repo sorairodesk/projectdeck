@@ -42,6 +42,8 @@ struct Launcher {
     processes: Arc<Mutex<Vec<Process>>>,
     /// stdin を閉じても終わらない子プロセスにする。
     ignores_eof: bool,
+    /// 子を起こす瞬間に呼ぶ（起こす前の登録の状態を見る・その間にフェンスを閉じる試験用）。
+    during_launch: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 struct Writer {
@@ -98,6 +100,9 @@ impl CliLauncher for Launcher {
     }
 
     fn launch(&self, spec: &LaunchSpec) -> Result<CliChild<Writer, Reader>, AgentError> {
+        if let Some(hook) = &self.during_launch {
+            hook();
+        }
         let (sender, receiver) = mpsc::channel();
         let process = Process {
             spec: spec.clone(),
@@ -664,4 +669,85 @@ fn the_launchers_executor_reads_the_sessions_output() {
     events_until(&mut runtime, state_is(SessionState::Working));
     runtime.close(&started.id).unwrap();
     events_until(&mut runtime, state_is(SessionState::Done));
+}
+
+// ---- #773：停止ポートへの登録は、子を起こす前に席を取り、開始の出来事より前に済む ----
+
+mod stop_registration_first {
+    use super::*;
+    use deck_agent::StopPort;
+
+    fn spec() -> LaunchSpec {
+        let mut spec = LaunchSpec::work(std::env::temp_dir());
+        spec.session_id = Some(SessionId("exec-reg".into()));
+        spec
+    }
+
+    #[test]
+    fn a_closed_fence_or_port_starts_no_child_at_all() {
+        for close in [
+            (|port: &StopPort| port.set_fence(true)) as fn(&StopPort),
+            |port: &StopPort| port.close(),
+        ] {
+            let launcher = Launcher::default();
+            let port = StopPort::new(1);
+            close(&port);
+            let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+            let error = runtime.start(spec()).unwrap_err();
+            assert!(
+                format!("{error:?}").contains("bot_pause_stop_registration_failed"),
+                "{error:?}"
+            );
+            // 実行ゼロ：子を起こしていない。席も残っていない。
+            assert!(launcher.processes.lock().unwrap().is_empty());
+            assert!(port.pending().is_empty());
+            assert!(port.registered().is_empty());
+        }
+    }
+
+    #[test]
+    fn the_seat_is_taken_before_the_child_starts_and_registered_after() {
+        let port = StopPort::new(1);
+        let seen: Arc<Mutex<Option<(Vec<String>, usize)>>> = Arc::default();
+        let launcher = Launcher {
+            during_launch: Some({
+                let port = port.clone();
+                let seen = Arc::clone(&seen);
+                Arc::new(move || {
+                    *seen.lock().unwrap() = Some((port.pending(), port.registered().len()));
+                })
+            }),
+            ..Default::default()
+        };
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        runtime.start(spec()).unwrap();
+        // 子を起こす時点で、席は予約済み（未確認として表に残る）で、監督者の登録はまだ。
+        let (pending, registered) = seen.lock().unwrap().take().unwrap();
+        assert_eq!(pending, vec!["exec-reg".to_string()]);
+        assert_eq!(registered, 0);
+        // 起動が済んだあとは、登録になり、席は残らない。
+        assert!(port.pending().is_empty());
+        assert_eq!(port.registered().len(), 1);
+    }
+
+    #[test]
+    fn a_fence_closed_between_the_seat_and_the_registration_reaps_the_child() {
+        let port = StopPort::new(1);
+        let launcher = Launcher {
+            during_launch: Some({
+                let port = port.clone();
+                Arc::new(move || port.set_fence(true))
+            }),
+            ..Default::default()
+        };
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        let error = runtime.start(spec()).unwrap_err();
+        assert!(format!("{error:?}").contains("bot_pause_stop_registration_failed"));
+        let process = launcher.process(0);
+        assert!(*process.killed.lock().unwrap(), "準備した子を回収していない");
+        // 最初の発言は出ていない。席も登録も残らない。
+        assert!(process.written.lock().unwrap().is_empty());
+        assert!(port.pending().is_empty());
+        assert!(port.registered().is_empty());
+    }
 }
