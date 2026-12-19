@@ -680,7 +680,13 @@ mod tests {
         assert_eq!(evidence.result, StopResult::WriteRevoked);
         assert!(!evidence.proves_no_write());
         // 子孫を確かめていない証明では、登録を外さない。
-        assert!(!port.retire("s1", ExitProof { process_group: 7, descendants_gone: false }));
+        assert!(!port.retire(
+            "s1",
+            ExitProof {
+                process_group: 7,
+                descendants_gone: false
+            }
+        ));
         assert_eq!(port.registered().len(), 2);
     }
 

@@ -2215,11 +2215,17 @@ fn the_scope_gate_refuses_only_overlapping_protected_scopes() {
     let here = this_repo_scope();
     assert!(h.service.bot_scope_gate(&here).is_ok());
     h.service.bot_test_exclusion(other_repo_scope(), true);
-    assert!(h.service.bot_scope_gate(&here).is_ok(), "別 repo の排他は無関係");
+    assert!(
+        h.service.bot_scope_gate(&here).is_ok(),
+        "別 repo の排他は無関係"
+    );
     h.service.bot_test_exclusion(here.clone(), true);
     let refused = h.service.bot_scope_gate(&here).unwrap_err();
     assert_eq!(refused.kind, ApiErrorKind::Conflict);
-    assert!(refused.message.contains("bot_pause_handoff_scope_held"), "{refused:?}");
+    assert!(
+        refused.message.contains("bot_pause_handoff_scope_held"),
+        "{refused:?}"
+    );
     // 同じ repo の区画も、repo 全体の排他に重なる。instance 全体を要る書込みも断る。
     let partition = deck_api::BotScope {
         kind: deck_api::BotScopeKind::Partition,
@@ -2269,7 +2275,13 @@ fn a_protected_repo_gets_no_queue_writes_while_running() {
     h.tick();
     assert_eq!(h.writes(), ["label #1 queue"]);
     assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
-    assert!(h.service.queue_entries().unwrap().iter().all(|e| e.pr.number().0 != 2));
+    assert!(
+        h.service
+            .queue_entries()
+            .unwrap()
+            .iter()
+            .all(|e| e.pr.number().0 != 2)
+    );
 
     // 別 repo の排他だけなら、書込みは止まらない。
     h.service.bot_test_clear_exclusions();

@@ -382,8 +382,7 @@ fn guarded() -> Harness {
 
 /// `command` を POST する。`as_owner` ならトークン、そうでなければ Tailscale の見出し（Serve → 入口経由）。
 async fn post_as(h: &Harness, command: &BotControlCommand, as_owner: bool) -> Response {
-    let mut request = Request::post(PATH)
-        .header(header::CONTENT_TYPE, "application/json");
+    let mut request = Request::post(PATH).header(header::CONTENT_TYPE, "application/json");
     if as_owner {
         request = request.header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
     } else {
@@ -439,7 +438,10 @@ async fn http_passes_the_authenticated_principal_so_an_operator_is_not_the_owner
     };
     let paused: BotControlResponse = read(post_as(&h, &registered, false).await).await;
     assert_eq!(paused.status.phase, BotPhase::Pausing);
-    assert_eq!(paused.status.actor.as_deref(), Some("operator:alice@example.com"));
+    assert_eq!(
+        paused.status.actor.as_deref(),
+        Some("operator:alice@example.com")
+    );
     // 背景の進行が Paused に確定するのを待つ（確定後は状態が動かない）。
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while h.service.bot_status().unwrap().phase != BotPhase::Paused {
@@ -517,7 +519,11 @@ async fn issued_ids_do_not_collide_across_a_restart_and_never_overwrite_rows() {
         let grant = run(&h, grant).unwrap();
         let delegation = run(
             &h,
-            command(BotOperation::IssueReadDelegation, &format!("d{round}"), revision),
+            command(
+                BotOperation::IssueReadDelegation,
+                &format!("d{round}"),
+                revision,
+            ),
         )
         .unwrap();
         revision = grant.status.revision;
@@ -530,7 +536,11 @@ async fn issued_ids_do_not_collide_across_a_restart_and_never_overwrite_rows() {
         }
     }
     let unique: std::collections::HashSet<_> = ids.iter().collect();
-    assert_eq!(unique.len(), ids.len(), "ID が再起動をまたいで重なった: {ids:?}");
+    assert_eq!(
+        unique.len(),
+        ids.len(),
+        "ID が再起動をまたいで重なった: {ids:?}"
+    );
 }
 
 /// 停止と再開が重なっても、デッドロックしない（ロックの取得順を「起動の門 → 直列化」にそろえてある）。

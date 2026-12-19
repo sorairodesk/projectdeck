@@ -83,7 +83,12 @@ fn request(s: &Started, op: StopOp) -> BotStopRequest {
 fn alive(pid: u32) -> bool {
     // ゾンビ（回収待ち）は動いているとは言わない。
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => !stat.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'),
+        Ok(stat) => !stat
+            .rsplit(')')
+            .next()
+            .unwrap_or("")
+            .trim_start()
+            .starts_with('Z'),
         Err(_) => false,
     }
 }
@@ -112,22 +117,28 @@ fn a_direct_child_exit_alone_is_not_proof_and_terminate_clears_descendants() {
     let dir = work_dir("descendant");
     let pidfile = dir.join("grandchild.pid");
     // 子は、背景に子孫（sleep）を残して、自分は先に終わる。
-    let body = format!(
-        "sleep 300 &\necho $! > '{}'\nexit 0",
-        pidfile.display()
-    );
+    let body = format!("sleep 300 &\necho $! > '{}'\nexit 0", pidfile.display());
     let mut s = start(&dir, &body);
     let grandchild = read_pid(&pidfile);
     // 直接の子の終了を待つ（回収は監督者の観測で行う）。
     std::thread::sleep(Duration::from_millis(300));
     assert!(alive(grandchild));
 
-    let check = s.port.request(request(&s, StopOp::CapabilityCheck), soon()).unwrap();
+    let check = s
+        .port
+        .request(request(&s, StopOp::CapabilityCheck), soon())
+        .unwrap();
     assert_ne!(check.result, StopResult::ExitedAndReaped, "{check:?}");
-    assert!(!check.proves_no_write(), "子孫が残っているのに証拠になった: {check:?}");
+    assert!(
+        !check.proves_no_write(),
+        "子孫が残っているのに証拠になった: {check:?}"
+    );
     assert!(alive(grandchild));
 
-    let done = s.port.request(request(&s, StopOp::Terminate), soon()).unwrap();
+    let done = s
+        .port
+        .request(request(&s, StopOp::Terminate), soon())
+        .unwrap();
     assert!(done.proves_no_write(), "{done:?}");
     assert_eq!(done.result, StopResult::ExitedAndReaped);
     assert_eq!(done.process_group, Some(s.started.pid));
@@ -156,10 +167,16 @@ fn terminate_kills_the_whole_process_group_before_it_is_proof() {
     assert!(alive(grandchild) && alive(s.started.pid));
 
     // 動いている間は証拠にならない。
-    let check = s.port.request(request(&s, StopOp::CapabilityCheck), soon()).unwrap();
+    let check = s
+        .port
+        .request(request(&s, StopOp::CapabilityCheck), soon())
+        .unwrap();
     assert!(!check.proves_no_write());
 
-    let done = s.port.request(request(&s, StopOp::Terminate), soon()).unwrap();
+    let done = s
+        .port
+        .request(request(&s, StopOp::Terminate), soon())
+        .unwrap();
     assert!(done.proves_no_write(), "{done:?}");
     assert!(!alive(grandchild) && !alive(s.started.pid));
     let _ = s.runtime.close(&SessionId("exec-1".into()));
@@ -180,7 +197,10 @@ fn closing_a_session_keeps_the_proof_of_exit_for_later_checks() {
     s.runtime.close(&SessionId("exec-1".into())).unwrap();
     assert!(!alive(grandchild) && !alive(s.started.pid));
     assert!(s.port.registered().is_empty());
-    let later = s.port.request(request(&s, StopOp::CapabilityCheck), soon()).unwrap();
+    let later = s
+        .port
+        .request(request(&s, StopOp::CapabilityCheck), soon())
+        .unwrap();
     assert!(later.proves_no_write(), "{later:?}");
     assert_eq!(later.process_group, Some(s.started.pid));
     // 別の世代・区画では答えない。
