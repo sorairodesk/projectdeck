@@ -1135,6 +1135,20 @@ impl Service {
         self.publish(inner, rev, count)
     }
 
+    /// 緊急割込みの判断（と全体の流れの行）・根拠・重複キー・監査を、1つのトランザクションで記録して配る。
+    pub(crate) fn record_emergency(
+        &self,
+        inner: &mut Inner,
+        at: Timestamp,
+        events: Vec<DeckEvent>,
+        write: deck_store::EmergencyWrite,
+    ) -> Result<(), StoreError> {
+        let batch = batch(inner, at, events)?;
+        let count = batch.len();
+        let rev = inner.store.commit_emergency(at, batch, write)?;
+        self.publish(inner, rev, count)
+    }
+
     /// 記録した `count` 件（最後が `rev`）を配る。保存が上書きする値（`TimelineEntry` の `rev` など）が
     /// あるので、記録したものを読み返す。
     fn publish(&self, inner: &Inner, rev: Rev, count: usize) -> Result<(), StoreError> {

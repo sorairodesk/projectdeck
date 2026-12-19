@@ -5042,8 +5042,8 @@ async fn enforce_stacks_reservations_up_to_the_limit_and_holds_the_rest_of_the_t
     let sent = todo_notices(&h);
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(
-        sent[0].contains("Track が 1 件あります"),
-        "1件目だけを通し、2件目は保留する: {}",
+        sent[0].contains("ほか 1 件は、次の知らせで送ります"),
+        "1件目だけを通し、2件目は保留する（企画全体で1巡回に1件）: {}",
         sent[0]
     );
     let p = pressure_of(&h);
@@ -5111,8 +5111,15 @@ async fn reservations_are_released_when_a_track_leaves_todo_or_the_notice_interv
     h.service.notify_todo_tracks().unwrap();
     assert_eq!(
         pressure_of(&h).metrics.reserved_count.value,
+        Some(1),
+        "enforce は企画全体で1巡回に1件だけ通す"
+    );
+    h.advance(11 * 60);
+    h.service.notify_todo_tracks().unwrap();
+    assert_eq!(
+        pressure_of(&h).metrics.reserved_count.value,
         Some(2),
-        "2件とも通して2枠"
+        "次の巡回で2件目を通して2枠"
     );
 
     // 着手（Todo の待ちでなくなる）したら、次の巡回で枠を解放する。
@@ -5125,8 +5132,27 @@ async fn reservations_are_released_when_a_track_leaves_todo_or_the_notice_interv
     h.service.notify_todo_tracks().unwrap();
     assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(1));
 
-    // 知らせの再送間隔（6時間）で期限が来る。GET は期限切れの予約を数えない。
+    // 知らせの再送間隔（6時間）を過ぎても着手が確かめられない予約は、期限だけでは解放も再発行もしない。
+    // 巡回が結果不明として隔離し、枠を消費し続ける（知らせも再送しない）。
     h.advance(6 * 60 * 60 + 1);
+    let sent_before = todo_notices(&h).len();
+    h.service.notify_todo_tracks().unwrap();
+    assert_eq!(
+        pressure_of(&h).metrics.reserved_count.value,
+        Some(1),
+        "隔離は枠を消費し続ける"
+    );
+    h.advance(11 * 60);
+    h.service.notify_todo_tracks().unwrap();
+    assert_eq!(todo_notices(&h).len(), sent_before, "隔離中は再送しない");
+    // 着手（Todo の待ちでなくなる）が確かめられたときだけ解放する。
+    let id = card_of(&h.state().await, 2).track.id;
+    let idea = UpdateTrackRequest {
+        column: Some(Column::Idea),
+        ..track_change("leave2")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &idea).await).await;
+    h.service.notify_todo_tracks().unwrap();
     assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(0));
 }
 
@@ -5184,7 +5210,6 @@ async fn a_low_priority_track_is_held_at_l2_and_an_unknown_priority_is_held_whil
     h.service.tick_coordinators();
     let sent = todo_notices(&h);
     assert_eq!(sent.len(), 1, "{sent:?}");
-    assert!(sent[0].contains("Track が 1 件あります"), "{}", sent[0]);
     assert!(
         sent[0].contains(&format!("Track {}", card_of(&h.state().await, 2).track.id)),
         "{}",

@@ -1883,7 +1883,7 @@ async fn an_emergency_is_presented_through_l3_only_when_irreversible_verified_an
 }
 
 #[tokio::test]
-async fn a_repeated_emergency_for_the_same_target_kind_and_premise_is_one_decision_with_the_deadline_updated()
+async fn a_repeated_emergency_for_the_same_target_kind_and_premise_is_one_decision_and_a_changed_deadline_is_not_a_success()
  {
     let h = l3_enforced().await;
     let now = pressure(&h).await.observed_at.unix_secs();
@@ -1899,23 +1899,25 @@ async fn a_repeated_emergency_for_the_same_target_kind_and_premise_is_one_decisi
         call(candidate(Some(at(now + 3600)), human)),
         EmergencyOutcome::Duplicate {
             attention: attention.clone(),
-            deadline_updated: false
         }
     );
-    // 検証済みの期限の修正は、同じ記録を更新するだけ。
+    // 検証済みの期限の修正：判断の表示・優先順・失効・証跡へ一様に反映する更新経路がないので、証跡だけを
+    // 更新せず、成功とも扱わない。判断・証跡・計測の期限は、すべて最初のまま。
     assert_eq!(
         call(candidate(Some(at(now + 1800)), human)),
-        EmergencyOutcome::Duplicate {
+        EmergencyOutcome::DeadlineChangeUnsupported {
             attention: attention.clone(),
-            deadline_updated: true
+            recorded_deadline: at(now + 3600),
         }
     );
-    assert_eq!(emergency_items(&h).await.len(), 1);
+    let items = emergency_items(&h).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].deadline, Some(at(now + 3600)));
     let p = pressure(&h).await;
     assert_eq!(emergency_bypasses(&p).len(), 1);
     assert_eq!(
         emergency_bypasses(&p)[0].release.expires_at,
-        Some(at(now + 1800))
+        Some(at(now + 3600))
     );
     // 前提版が違えば別件（真正な別件を件数だけで消さない）。
     let mut other = candidate(Some(at(now + 3600)), human);
@@ -2197,4 +2199,112 @@ async fn the_daily_count_excludes_an_answer_dated_later_than_now_even_on_the_sam
     let p = pressure(&h).await;
     assert_eq!(p.metrics.resolved_by_user_today.value, Some(3));
     assert_eq!(reason(&p, ReasonCode::DailyGuideReached).len(), 1);
+}
+
+// ---- HTTP の入口が作る主体（修正ラウンド2：入口から確かめる） ----
+
+fn alice_put(tag: &str, k: &str) -> Request<Body> {
+    let trigger = if k == "a" { 4 } else { 3 };
+    let mut request = Request::put(POLICY)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::IF_MATCH, tag)
+        .header("Tailscale-User-Login", "alice@example.com")
+        .body(Body::from(
+            serde_json::to_vec(&with(Mode::Observe, k, |r| {
+                r.l1_trigger = Patch::Value(trigger);
+                r.l1_release_below_or_at = Patch::Null;
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    request.extensions_mut().insert(axum::extract::ConnectInfo(
+        deck_service::ClientAddr::relayed(
+            "127.0.0.1:40000".parse().unwrap(),
+            "127.0.0.1:50000".parse().unwrap(),
+        ),
+    ));
+    request
+}
+
+#[tokio::test]
+async fn the_entry_refuses_unauthenticated_writes_and_names_the_authenticated_principal_in_the_audit()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let token = "0123456789abcdef".repeat(4);
+    let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+    h.service.poll_works().unwrap();
+    h.service
+        .enable_api_token(deck_service::ApiToken::new(&token).unwrap())
+        .unwrap();
+    h.service
+        .enable_tailscale_identity(deck_service::TailscaleIdentity::new(
+            &["alice@example.com".into()],
+            false,
+        ))
+        .unwrap();
+    // 資格情報なし：読みも書きも入口で 401。
+    assert_eq!(h.get(POLICY).await.status(), 401);
+    let bare = Request::put(POLICY)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::IF_MATCH, "\"x\"")
+        .body(Body::from(
+            serde_json::to_vec(&request(Mode::Observe, "n")).unwrap(),
+        ))
+        .unwrap();
+    assert_eq!(h.raw(bare).await.status(), 401);
+    // 一覧にない利用者の見出しだけでも 401（見出しは資格情報ではない）。
+    let mut stranger = alice_put("\"x\"", "s");
+    stranger.headers_mut().insert(
+        "tailscale-user-login",
+        "mallory@example.com".parse().unwrap(),
+    );
+    assert_eq!(h.raw(stranger).await.status(), 401);
+    // 相手が確かめられない見出しも 401。
+    let mut unverified = alice_put("\"x\"", "u");
+    unverified.extensions_mut().clear();
+    assert_eq!(h.raw(unverified).await.status(), 401);
+
+    let auth = format!("Bearer {token}");
+    let get = |path: &str| {
+        Request::get(path)
+            .header(header::AUTHORIZATION, &auth)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = h.raw(get(POLICY)).await;
+    assert_eq!(response.status(), 200);
+    let tag = etag_of(&response);
+    // トークンの持ち主の書込み。
+    let mut by_token = Request::put(POLICY)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::IF_MATCH, &tag)
+        .header(header::AUTHORIZATION, &auth)
+        .body(Body::from(
+            serde_json::to_vec(&with(Mode::Observe, "t", |r| {
+                r.l1_trigger = Patch::Value(5)
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    by_token.extensions_mut().clear();
+    assert_eq!(h.raw(by_token).await.status(), 200);
+    let tag = etag_of(&h.raw(get(POLICY)).await);
+    // Tailscale の利用者（入口が確かめたもの）の書込み。
+    let response = h.raw(alice_put(&tag, "a")).await;
+    let status = response.status();
+    assert_eq!(
+        status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&bytes(response).await)
+    );
+    drop(h);
+    let store = SqliteStore::open(location).unwrap();
+    let audit = store.pressure_audit(&project()).unwrap();
+    let principals: Vec<&str> = audit.iter().map(|a| a.principal.as_str()).collect();
+    assert_eq!(principals, ["token", "tailscale:alice@example.com"]);
 }

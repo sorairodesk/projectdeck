@@ -533,8 +533,15 @@ impl Service {
                 // 届けば残りは保留する（印を付けないので、次の巡回で再判定する）。保存に失敗したら保留する。
                 let mut now_tracks: Vec<&Track> = Vec::new();
                 let mut rest = 0;
+                // enforce の企画は、企画全体で1巡回に新しく通すのは1件まで（保留の解除直後に、溜まった Track が
+                // 一斉に出ないように）。通した Track はそれぞれ予約を積むので、再通知で数が増えることはない。
+                let per_patrol = if self.pressure_enforced(project) {
+                    1
+                } else {
+                    MAX_TRACKS
+                };
                 for track in due {
-                    if now_tracks.len() >= MAX_TRACKS {
+                    if now_tracks.len() >= per_patrol.min(MAX_TRACKS) {
                         rest += 1;
                         continue;
                     }

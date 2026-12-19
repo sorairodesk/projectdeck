@@ -4,7 +4,8 @@
 //!   Track の知らせ（`todo_notice`）。企画が enforce のときだけ、通す1件ごとに生成予約（要求 ID = Track の ID）を
 //!   原子的に積む。`admission_count = open_count + reserved_count` が段の発火値に届けば、残りは保留する。
 //!   observe では予約も保留も作らず、警告（`decide` の `Warn`）だけ。予約は、着手（Todo で待つ Track でなく
-//!   なった）・期限（知らせの再送間隔）で解放する。
+//!   なった）・期限を過ぎても着手が確かめられない予約は
+//!   結果不明として隔離し（枠は消費し続け、期限だけでは再発行しない）、着手の確認で解放する。
 //! - **緊急割込み**（[`Service::present_emergency`]）：不可逆、かつ検証済みの将来の期限まで2時間以内、かつ具体的な
 //!   作業に結びつく判断だけを、背圧の入場を通さずに提示する。重複は証跡の一意キー（企画・対象・判断種・前提版）
 //!   で抑える。自己申告（エージェントの提案）だけでは確定しない。
@@ -20,7 +21,7 @@ use deck_api::{
     Timestamp, WorkRef,
 };
 use deck_store::{
-    DeckStore, EmergencyEvidence, EmergencyRecorded, EmergencyState, PressureAudit, Reservation,
+    DeckStore, EmergencyEvidence, EmergencyState, EmergencyWrite, PressureAudit, Reservation,
     ReservationState, ReserveOutcome, StoredState,
 };
 use sha2::{Digest, Sha256};
@@ -75,13 +76,21 @@ impl Service {
         let enforce = record.mode == Mode::Enforce;
         // 既に予約がある要求（再通知など）は、自分の枠が段を押し上げても保留しない。
         if enforce
-            && active
+            && let Some(mine) = active
                 .iter()
-                .any(|r| r.request_id == request.request_id && r.producer == TODO_PRODUCER)
+                .find(|r| r.request_id == request.request_id && r.producer == TODO_PRODUCER)
         {
-            return Ok(Admission {
-                effect: AdmissionEffect::Allow,
-                bases: Vec::new(),
+            // 結果不明の予約（期限を過ぎても着手を確かめられない）は、期限だけでは再発行しない。
+            return Ok(if mine.state == ReservationState::Quarantined {
+                Admission {
+                    effect: AdmissionEffect::Held,
+                    bases: vec![AdmissionBasis::Stage(Stage::L3)],
+                }
+            } else {
+                Admission {
+                    effect: AdmissionEffect::Allow,
+                    bases: Vec::new(),
+                }
             });
         }
         let reserved = u64::try_from(active.len()).unwrap_or(u64::MAX);
@@ -120,12 +129,22 @@ impl Service {
             .map_err(super::pressure::store)?;
         Ok(match outcome {
             ReserveOutcome::Reserved | ReserveOutcome::Existing => admission,
-            // 同じ瞬間に枠が埋まった。保留する。
-            ReserveOutcome::Full => Admission {
+            // 同じ瞬間に枠が埋まった、または結果不明の隔離中。保留する。
+            ReserveOutcome::Full | ReserveOutcome::Quarantined => Admission {
                 effect: AdmissionEffect::Held,
                 bases: vec![AdmissionBasis::Stage(Stage::L3)],
             },
         })
+    }
+
+    /// 企画が enforce か（読めなければ false。入場の判定そのものは別に失敗として扱う）。
+    pub(super) fn pressure_enforced(&self, project: &ProjectId) -> bool {
+        lock(&self.inner)
+            .store
+            .pressure_record(project)
+            .ok()
+            .flatten()
+            .is_some_and(|record| record.mode == Mode::Enforce)
     }
 
     /// 入場の判定に使う、閉じた判断待ち（日次の解決数の入力）。
@@ -146,10 +165,6 @@ impl Service {
     ) -> Result<(), PressureFailure> {
         let mut inner = lock(&self.inner);
         let store = super::pressure::store;
-        inner
-            .store
-            .expire_reservations(project, now)
-            .map_err(store)?;
         let started: Vec<String> = inner
             .store
             .active_reservations(project, now)
@@ -164,6 +179,11 @@ impl Service {
                 .release_reservations(project, &started, "no_longer_waiting", now)
                 .map_err(store)?;
         }
+        // 期限を過ぎても着手を確かめられない予約は、結果不明として隔離する（解放も再発行もしない）。
+        inner
+            .store
+            .expire_reservations(project, now)
+            .map_err(store)?;
         for evidence in inner.store.emergency_evidence(project).map_err(store)? {
             let open = state
                 .open_attention
@@ -247,7 +267,12 @@ pub enum EmergencyOutcome {
     /// 同じ（企画・対象・判断種・前提版）が提示済み。既存の判断を優先する。
     Duplicate {
         attention: AttentionId,
-        deadline_updated: bool,
+    },
+    /// 同じ件が提示済みで、期限だけが違う。期限を判断の表示・優先順・失効・証跡へ一様に反映する更新経路は
+    /// まだないので、何も変えない（成功ではない）。記録済みの期限のまま、既存の判断が続く。
+    DeadlineChangeUnsupported {
+        attention: AttentionId,
+        recorded_deadline: Timestamp,
     },
     /// 条件は満たすが、出所が検証できない（エージェントの自己申告）。割り込まない。
     NotVerified {
@@ -346,7 +371,8 @@ impl Service {
     /// 判断だけを、背圧の入場を通さずに提示する。生成の前に呼ぶ。条件を満たさなければ割り込まず
     /// （[`EmergencyOutcome::NotEmergency`]・[`EmergencyOutcome::NotVerified`]）、呼ぶ側は通常の入場に進む。
     ///
-    /// 同じ（企画・対象・判断種・前提版）は1件にまとめる。期限だけが変わった再申告は、同じ記録の期限を更新する。
+    /// 同じ（企画・対象・判断種・前提版）は1件にまとめる。期限だけが変わった再申告は、更新経路がないので
+    /// 何も変えず [`EmergencyOutcome::DeadlineChangeUnsupported`] を返す。
     /// 承認・実行・予算・レビューは省略しない（この関数は判断の提示だけ）。
     pub fn present_emergency(
         &self,
@@ -429,62 +455,69 @@ impl Service {
             verified_at: now,
             state: EmergencyState::Presented,
         };
-        // 重複の抑止：同じ件が提示済みなら、判断は作らず、期限だけを同じ記録に反映する。
+        // 重複の抑止：同じ件が提示済みなら、判断は作らない。期限を更新する経路（判断の表示・優先順・失効・
+        // 証跡を一様に変える書き込み）は、まだない。だから期限が違っても証跡だけを更新せず、成功とも扱わない。
         let existing = lock(&self.inner)
             .store
             .emergency_evidence(project)
             .map_err(super::pressure::store)?
             .into_iter()
-            .any(|e| {
+            .find(|e| {
                 e.state == EmergencyState::Presented
                     && e.target == evidence.target
                     && e.decision_kind == evidence.decision_kind
                     && e.premise == evidence.premise
             });
-        if !existing {
-            // 判断の提示（背圧の入場は通さない）。同じ ID の判断が既にあれば、作り直さない。
-            let mut inner = lock(&self.inner);
-            let already = inner.store.attention(&id).is_ok();
-            if !already {
-                let item = emergency_item(&candidate, &id, deadline, now);
-                self.record(&mut inner, now, deck_api::DeckEvent::AttentionOpened(item))
-                    .map_err(super::pressure::store)?;
-            }
-        }
-        let recorded = lock(&self.inner)
-            .store
-            .record_emergency(
-                evidence.clone(),
-                vec![audit(
-                    if existing {
-                        "emergency_duplicate"
+        let detail = format!(
+            "target={} kind={} source={} deadline={}",
+            evidence.target,
+            evidence.decision_kind,
+            evidence.source,
+            deadline.unix_secs()
+        );
+        if let Some(old) = existing {
+            let changed = old.deadline != deadline;
+            lock(&self.inner)
+                .store
+                .append_pressure_audit(vec![audit(
+                    if changed {
+                        "emergency_deadline_change_unsupported"
                     } else {
-                        "emergency_accepted"
+                        "emergency_duplicate"
                     },
-                    format!(
-                        "target={} kind={} source={} deadline={}",
-                        evidence.target,
-                        evidence.decision_kind,
-                        evidence.source,
-                        deadline.unix_secs()
-                    ),
-                )],
-            )
-            .map_err(super::pressure::store)?;
-        Ok(match recorded {
-            EmergencyRecorded::New => EmergencyOutcome::Presented {
+                    detail,
+                )])
+                .map_err(super::pressure::store)?;
+            return Ok(if changed {
+                EmergencyOutcome::DeadlineChangeUnsupported {
+                    attention: old.attention,
+                    recorded_deadline: old.deadline,
+                }
+            } else {
+                EmergencyOutcome::Duplicate {
+                    attention: old.attention,
+                }
+            });
+        }
+        // 判断・根拠（証跡）・重複キー・監査を、1つの取引で固定する。どれかが失敗すれば何も残らない。
+        let item = emergency_item(&candidate, &id, deadline, now);
+        let write = EmergencyWrite {
+            evidence,
+            audit: vec![audit("emergency_accepted", detail)],
+        };
+        let mut inner = lock(&self.inner);
+        let events = vec![deck_api::DeckEvent::AttentionOpened(item)];
+        match self.record_emergency(&mut inner, now, events, write) {
+            Ok(()) => Ok(EmergencyOutcome::Presented {
                 attention: id,
                 reason: bypass_reason(now, deadline),
-            },
-            EmergencyRecorded::Duplicate {
-                attention,
-                deadline_updated,
-                ..
-            } => EmergencyOutcome::Duplicate {
-                attention,
-                deadline_updated,
-            },
-        })
+            }),
+            // 同時に同じ件が先に提示された。既存を優先する。
+            Err(deck_store::StoreError::Conflict(_)) => {
+                Ok(EmergencyOutcome::Duplicate { attention: id })
+            }
+            Err(error) => Err(super::pressure::store(error)),
+        }
     }
 }
 
