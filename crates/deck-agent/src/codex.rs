@@ -1329,7 +1329,7 @@ impl ExecutorSession for CodexSession {
             return true;
         }
         match &target.turn_id {
-            Some(turn) => self.completed_turns.iter().any(|t| *t == turn.0),
+            Some(turn) => self.completed_turns.contains(&turn.0),
             None => true,
         }
     }

@@ -1352,5 +1352,9 @@ fn reaping_rejects_new_input_and_sends_no_turn_start() {
         h.runtime.send(&h.session, "after").is_err(),
         "回収中の通常入力は拒否"
     );
-    assert_eq!(w.count_method("turn/start"), before, "turn/start を送らない");
+    assert_eq!(
+        w.count_method("turn/start"),
+        before,
+        "turn/start を送らない"
+    );
 }

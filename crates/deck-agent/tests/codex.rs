@@ -685,7 +685,8 @@ fn file_change_fingerprint_binds_the_patch_content_not_only_the_path() {
     let mut h = Harness::new();
     let world = h.world();
     let item = |id: &str, diff: Option<&str>| {
-        let mut change = json!({ "path": "src/a.rs", "kind": { "type": "update", "move_path": null } });
+        let mut change =
+            json!({ "path": "src/a.rs", "kind": { "type": "update", "move_path": null } });
         if let Some(d) = diff {
             change["diff"] = json!(d);
         }
@@ -732,18 +733,30 @@ fn patch_changes_are_all_type_checked_and_bound_to_source_destination_and_conten
     let mut h = Harness::new();
     let world = h.world();
     let ok = json!({ "path": "src/a.rs", "kind": { "type": "update", "move_path": null }, "diff": "-a\n+b" });
-    let cases = vec![
+    let cases = [
         // 範囲内の1件だけ → 許可できる。
         ("good", json!([ok])),
         // 移動先が範囲外。
-        ("move_out", json!([{ "path": "src/a.rs", "kind": { "type": "update", "move_path": "../x.rs" }, "diff": "-a\n+b" }])),
+        (
+            "move_out",
+            json!([{ "path": "src/a.rs", "kind": { "type": "update", "move_path": "../x.rs" }, "diff": "-a\n+b" }]),
+        ),
         // 移動先が文字列ではない。
-        ("move_type", json!([{ "path": "src/a.rs", "kind": { "type": "update", "move_path": 5 }, "diff": "-a\n+b" }])),
+        (
+            "move_type",
+            json!([{ "path": "src/a.rs", "kind": { "type": "update", "move_path": 5 }, "diff": "-a\n+b" }]),
+        ),
         // 空 diff。
-        ("empty", json!([{ "path": "src/a.rs", "kind": { "type": "update", "move_path": null }, "diff": "" }])),
+        (
+            "empty",
+            json!([{ "path": "src/a.rs", "kind": { "type": "update", "move_path": null }, "diff": "" }]),
+        ),
         // 種別欠落・未知の種別。
         ("no_kind", json!([{ "path": "src/a.rs", "diff": "-a" }])),
-        ("bad_kind", json!([{ "path": "src/a.rs", "kind": { "type": "weird" }, "diff": "-a" }])),
+        (
+            "bad_kind",
+            json!([{ "path": "src/a.rs", "kind": { "type": "weird" }, "diff": "-a" }]),
+        ),
         // 良い1件と欠落した1件：欠落を飛ばして許可してはならない。
         ("one_missing", json!([ok, { "diff": "-a" }])),
         ("one_not_object", json!([ok, 7])),
@@ -754,9 +767,9 @@ fn patch_changes_are_all_type_checked_and_bound_to_source_destination_and_conten
     }
     let ids: Vec<(String, String)> = (0..cases.len()).map(|n| h.card(n)).collect();
     for (n, (name, _)) in cases.iter().enumerate() {
-        let result = h
-            .runtime
-            .answer_approval(h.answer(&ids[n].0, &ids[n].1, ApprovalChoice::AllowOnce));
+        let result =
+            h.runtime
+                .answer_approval(h.answer(&ids[n].0, &ids[n].1, ApprovalChoice::AllowOnce));
         if *name == "good" {
             assert!(result.is_ok(), "{name}");
         } else {
