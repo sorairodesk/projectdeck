@@ -496,16 +496,15 @@ fn file_change_approval_joins_the_item_paths_and_checks_the_scope() {
         h.runtime
             .answer_approval(h.answer(id, fp, ApprovalChoice::AllowOnce))
     };
-    // 範囲内の対象だけ許可できる。範囲外・結合不可・grantRoot が境界外は、許可の返信を作れない。
-    assert!(try_allow(&mut h, 0).is_ok());
-    for n in 1..4 {
+    // 0.177.4 ではパッチの Allow は出さない：範囲内でも、範囲外・結合不可・grantRoot が境界外でも、許可の返信を作れない。
+    for n in 0..4 {
         assert_eq!(
             try_allow(&mut h, n).unwrap_err().kind,
             K::AdapterFailure,
             "{n}"
         );
     }
-    assert_eq!(world.decisions(), vec![(json!(1), "accept".to_string())]);
+    assert!(world.decisions().is_empty(), "accept は書かれない");
 }
 
 #[test]
@@ -734,14 +733,14 @@ fn file_change_fingerprint_binds_the_patch_content_not_only_the_path() {
         cards[0].1, cards[1].1,
         "同じパスでも変更内容が違えば指紋が違う"
     );
-    // パッチ本体が無く内容を照合できない変更は、許可を作れない。
+    // パッチの Allow は出さない（内容を照合できるものも、できないものも）。
     let allow = |h: &mut Harness, n: usize| {
         h.runtime
             .answer_approval(h.answer(&cards[n].0, &cards[n].1, ApprovalChoice::AllowOnce))
     };
-    assert!(allow(&mut h, 0).is_ok());
+    assert_eq!(allow(&mut h, 0).unwrap_err().kind, K::AdapterFailure);
     assert_eq!(allow(&mut h, 2).unwrap_err().kind, K::AdapterFailure);
-    assert_eq!(world.decisions(), vec![(json!(1), "accept".to_string())]);
+    assert!(world.decisions().is_empty());
 }
 
 fn started_item(id: &str, changes: serde_json::Value) -> serde_json::Value {
@@ -754,7 +753,7 @@ fn patch_request(rpc: i64, item: &str) -> serde_json::Value {
 }
 
 #[test]
-fn patch_changes_are_all_type_checked_and_bound_to_source_destination_and_content() {
+fn patch_allow_is_refused_for_every_change_shape_and_no_accept_is_written() {
     let mut h = Harness::new();
     let world = h.world();
     let ok = json!({ "path": "src/a.rs", "kind": { "type": "update", "move_path": null }, "diff": "-a\n+b" });
@@ -795,13 +794,10 @@ fn patch_changes_are_all_type_checked_and_bound_to_source_destination_and_conten
         let result =
             h.runtime
                 .answer_approval(h.answer(&ids[n].0, &ids[n].1, ApprovalChoice::AllowOnce));
-        if *name == "good" {
-            assert!(result.is_ok(), "{name}");
-        } else {
-            assert_eq!(result.unwrap_err().kind, K::AdapterFailure, "{name}");
-        }
+        // 検査を通る "good" も含めて、パッチの Allow は出さない（検査そのものは codex.rs の単体試験）。
+        assert_eq!(result.unwrap_err().kind, K::AdapterFailure, "{name}");
     }
-    assert_eq!(world.decisions(), vec![(json!(1), "accept".to_string())]);
+    assert!(world.decisions().is_empty());
 }
 
 #[test]
@@ -832,13 +828,15 @@ fn patch_update_revokes_the_old_approval_and_represents_the_latest_patch() {
             .is_err()
     );
     assert!(world.decisions().is_empty());
-    // 最新のパッチへの承認は元の RPC ID に1回だけ返る。
-    assert!(
+    // 最新のパッチにも Allow は出さない（拒否が通ることは patch_decline_is_still_written_… で確かめる）。
+    assert_eq!(
         h.runtime
             .answer_approval(h.answer(&new_id, &new_fp, ApprovalChoice::AllowOnce))
-            .is_ok()
+            .unwrap_err()
+            .kind,
+        K::AdapterFailure
     );
-    assert_eq!(world.decisions(), vec![(json!(1), "accept".to_string())]);
+    assert!(world.decisions().is_empty());
 }
 
 // ---- 差分の更新と writer 直前の送信判定（同じ排他） ---------------------------------------------
@@ -853,9 +851,11 @@ fn patch_updated_line(diff: &str) -> String {
     .to_string()
 }
 
-/// 回答を組み立てて ID を消費した後、writer の検査の直前に `line` を受信させて、許可を答える。
+/// 回答を組み立てた後、writer の検査の直前に `line` を受信させて、`choice` で答える。
+/// Allow は消費の前に拒まれるので、writer の検査には届かない（フックは使われない）。
 fn answer_with_line_before_writer(
     line: &str,
+    choice: ApprovalChoice,
 ) -> (
     World,
     Result<ApprovalAnswerOutcome, deck_agent::ApprovalAnswerError>,
@@ -866,43 +866,68 @@ fn answer_with_line_before_writer(
     world.push_json(patch_request(1, "p1"));
     let (id, fp) = h.card(0);
     *h.hook.lock().unwrap() = Hook::Line(line.to_string());
-    let result = h
-        .runtime
-        .answer_approval(h.answer(&id, &fp, ApprovalChoice::AllowOnce));
+    let result = h.runtime.answer_approval(h.answer(&id, &fp, choice));
     (world, result)
 }
 
-#[test]
-fn patch_update_after_the_id_is_consumed_stops_the_stale_accept_at_the_writer() {
-    // 消費後・writer 直前に差分が変わった：旧版への accept は書かれず、元のターンを止める。
-    let (world, result) = answer_with_line_before_writer(&patch_updated_line("-a\n+CHANGED"));
-    let out = result.expect("結果の行");
-    assert_eq!(out.delivery, D::NotSent);
-    assert_eq!(out.cause, C::WriterRejected);
-    assert!(world.decisions().is_empty(), "旧版への許可は書かれない");
-    wait_interrupts(&world);
-}
+// パッチの Allow は 0.177.4 では出さない（承認の返信に版を載せる欄が無く、旧版への accept を
+// 送信側の排他だけでは防げないため）。更新が届く時点ごとに、accept が書かれないことを確かめる。
 
 #[test]
-fn unchanged_patch_update_keeps_the_approval_valid_at_the_writer() {
-    let (world, result) = answer_with_line_before_writer(&patch_updated_line("-a\n+b"));
-    assert_eq!(result.expect("結果の行").delivery, D::Written);
-    assert_eq!(world.decisions(), vec![(json!(1), "accept".to_string())]);
-}
-
-#[test]
-fn switching_to_another_turn_before_the_writer_stops_the_accept() {
-    // 承認の束縛した turn（tu1）と今の turn が違う：許可は書かない。
-    let line = json!({ "method": "turn/started", "params": { "threadId": "th1", "turn": { "id": "tu2" } } }).to_string();
-    let (world, result) = answer_with_line_before_writer(&line);
-    assert_eq!(result.expect("結果の行").delivery, D::NotSent);
+fn patch_allow_is_refused_when_the_update_arrives_before_the_check() {
+    // 検査の前（回答の前）に更新：最新の版でも Allow は出せず、何も書かれない。
+    let mut h = Harness::new();
+    let world = h.world();
+    world.push_json(started_item("p1", patch_changes("-a\n+b")));
+    world.push_json(patch_request(1, "p1"));
+    world.push(&patch_updated_line("-a\n+CHANGED"));
+    let (id, fp) = h.card(1);
+    let result = h
+        .runtime
+        .answer_approval(h.answer(&id, &fp, ApprovalChoice::AllowOnce));
+    assert_eq!(result.unwrap_err().kind, K::AdapterFailure);
     assert!(world.decisions().is_empty());
 }
 
-fn wait_interrupts(world: &World) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while world.count_method("turn/interrupt") == 0 {
-        assert!(std::time::Instant::now() < deadline, "中断が送られない");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+#[test]
+fn patch_allow_is_refused_when_the_update_arrives_just_after_the_check() {
+    // 検査の直後（writer の直前）に更新：Allow は消費の前に拒まれ、accept は書かれず、中断も要らない。
+    let (world, result) = answer_with_line_before_writer(
+        &patch_updated_line("-a\n+CHANGED"),
+        ApprovalChoice::AllowOnce,
+    );
+    assert_eq!(result.unwrap_err().kind, K::AdapterFailure);
+    assert!(world.decisions().is_empty(), "旧版への許可は書かれない");
+    assert_eq!(world.count_method("turn/interrupt"), 0);
+}
+
+#[test]
+fn patch_allow_is_refused_even_when_the_update_changes_nothing() {
+    let (world, result) =
+        answer_with_line_before_writer(&patch_updated_line("-a\n+b"), ApprovalChoice::AllowOnce);
+    assert_eq!(result.unwrap_err().kind, K::AdapterFailure);
+    assert!(world.decisions().is_empty());
+}
+
+#[test]
+fn patch_decline_is_still_written_when_an_update_arrives_at_the_writer() {
+    // 拒否は版に依らず安全：writer 直前に更新が届いても、元の RPC ID に decline が1回返る。
+    let (world, result) =
+        answer_with_line_before_writer(&patch_updated_line("-a\n+CHANGED"), ApprovalChoice::Deny);
+    assert_eq!(result.expect("結果の行").delivery, D::Written);
+    assert_eq!(world.decisions(), vec![(json!(1), "decline".to_string())]);
+}
+
+#[test]
+fn switching_to_another_turn_before_the_writer_stops_the_command_accept() {
+    // コマンド承認：承認の束縛した turn（tu1）と今の turn が違えば、許可は書かない。
+    let (mut h, id, fp) = with_command_card(json!(1));
+    let world = h.world();
+    let line = json!({ "method": "turn/started", "params": { "threadId": "th1", "turn": { "id": "tu2" } } }).to_string();
+    *h.hook.lock().unwrap() = Hook::Line(line);
+    let result = h
+        .runtime
+        .answer_approval(h.answer(&id, &fp, ApprovalChoice::AllowOnce));
+    assert_eq!(result.expect("結果の行").delivery, D::NotSent);
+    assert!(world.decisions().is_empty());
 }

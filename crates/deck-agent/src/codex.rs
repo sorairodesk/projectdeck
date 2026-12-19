@@ -979,7 +979,7 @@ impl CodexSession {
     fn file_change_view(&self, item: &str, grant: Option<&str>) -> (String, bool, String) {
         let changes = self.file_items.get(item).cloned().unwrap_or_default();
         let root_ok = grant.is_none_or(|root| inside(&self.cwd, root));
-        let ok = !changes.is_empty() && root_ok && changes.iter().all(|c| c.valid);
+        let ok = PATCH_ALLOW_SUPPORTED && changes_in_scope(&changes, root_ok);
         let mut parts = vec!["fileChange"];
         for change in &changes {
             parts.push(&change.digest);
@@ -1189,6 +1189,21 @@ fn fingerprint(parts: &[&str]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// パッチ（fileChange）の Allow を出せるか。**0.177.4 では出せない**（#90 修正ラウンド4）。
+///
+/// 承認の返信（`{ "decision": "accept" }`）にはパッチの版を載せる欄がなく、サーバーは返信を読んだ
+/// 時点の最新の差分に適用する。クライアントの排他（セッションの `Mutex`）が閉じられるのは「自分が
+/// 読み終えた通知」までで、サーバーが送信済みでこちらが未読の更新、検査後・書込み中に届く更新は、
+/// どう排他しても旧版への accept を防げない（書込み中に排他を持つと、書込みが詰まったとき読み取りが
+/// 止まって相互待ちになる）。承認をパッチ版へ結び付けて適用まで保証する方式が無いので、Allow は
+/// 出さず、拒否（decline／cancel）だけを通す。
+const PATCH_ALLOW_SUPPORTED: bool = false;
+
+/// 変更の全件が型検査を通り、許可境界内か（空は不可）。1件でも欠落・不明・空 diff・範囲外があれば偽。
+fn changes_in_scope(changes: &[FileChange], root_ok: bool) -> bool {
+    !changes.is_empty() && root_ok && changes.iter().all(|c| c.valid)
 }
 
 /// 許可を消費した時点の束縛。writer 直前に、世代・thread・turn・item・差分版が同じままかを照合する。
@@ -1724,6 +1739,34 @@ mod tests {
         ] {
             assert!(!sandbox_effective_ok(&ww(bad.clone()), mode, cwd), "{bad}");
         }
+    }
+
+    #[test]
+    fn patch_allow_is_unsupported_but_the_scope_check_still_rejects_bad_changes() {
+        assert!(
+            !PATCH_ALLOW_SUPPORTED,
+            "0.177.4 ではパッチの Allow を出せない"
+        );
+        let cwd = Path::new("/work");
+        let one = |change: Value| parse_file_changes(Some(&json!([change])), cwd);
+        let ok = json!({ "path": "src/a.rs", "kind": { "type": "update", "move_path": null }, "diff": "-a\n+b" });
+        assert!(changes_in_scope(&one(ok.clone()), true));
+        assert!(
+            !changes_in_scope(&one(ok.clone()), false),
+            "grantRoot が境界外"
+        );
+        assert!(!changes_in_scope(&[], true), "空は不可");
+        for bad in [
+            json!({ "path": "src/a.rs", "kind": { "type": "update", "move_path": "../x.rs" }, "diff": "-a" }),
+            json!({ "path": "src/a.rs", "kind": { "type": "update", "move_path": 5 }, "diff": "-a" }),
+            json!({ "path": "src/a.rs", "kind": { "type": "update", "move_path": null }, "diff": "" }),
+            json!({ "path": "src/a.rs", "diff": "-a" }),
+            json!({ "path": "src/a.rs", "kind": { "type": "weird" }, "diff": "-a" }),
+        ] {
+            assert!(!changes_in_scope(&one(bad.clone()), true), "{bad}");
+        }
+        let mixed = parse_file_changes(Some(&json!([ok, { "diff": "-a" }])), cwd);
+        assert!(!changes_in_scope(&mixed, true), "欠落した1件を飛ばさない");
     }
 
     #[test]
