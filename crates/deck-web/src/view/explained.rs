@@ -3,18 +3,29 @@
 //! 古い版・版 ID なしの断りは、提示し直して見せ直す。
 
 use deck_api::{
-    AttentionId, AttentionItem, DecisionPresentation, DecisionReason, DecisionReasonCode,
+    AttentionId, AttentionItem, AttentionKind, DecisionPresentation, DecisionReason,
+    DecisionReasonCode,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::explained::{self, ExplainedView, Presented};
-use crate::{client, view::answer::receipt_for};
+use crate::view::time::{now, utc_offset_secs};
+use crate::{client, snooze, view::answer::receipt_for};
 
 /// 提示版を取り、対象なら提示版の回答欄、対象外なら `fallback` の従来の欄を出す。
+///
+/// `card` のときは、カード全体（種類の札・選択の札・材料不足の札・問い・期限・材料・回答欄）を同じ提示版から
+/// 描く。提示版を取るまでと取得失敗のあいだは、ライブの判断待ちの行を何も描かない（ライブ表示へ戻さない）。
 #[component]
-pub fn ExplainedGate(item: AttentionItem, fallback: ChildrenFn) -> impl IntoView {
+pub fn ExplainedGate(
+    item: AttentionItem,
+    fallback: ChildrenFn,
+    #[prop(optional)] card: bool,
+) -> impl IntoView {
     let id = item.id.clone();
+    let kind = item.kind;
+    let kind_label = super::attention::display(&item).kind_label;
     // 提示のやり直しのたびに増やす。増えると提示版を取り直す。
     let round = RwSignal::new(0_u32);
     let state = RwSignal::new(None::<Presented>);
@@ -29,24 +40,38 @@ pub fn ExplainedGate(item: AttentionItem, fallback: ChildrenFn) -> impl IntoView
             });
         }
     });
-    move || match state.get() {
-        None => view! { <p class="weak" role="status">"提示を取っています…"</p> }.into_any(),
+    let wrap = move |body: AnyView| -> AnyView {
+        if card {
+            view! { <article class="card attention-card">{body}</article> }.into_any()
+        } else {
+            body
+        }
+    };
+    move || {
+        match state.get() {
+        None => wrap(view! { <p class="weak" role="status">"提示を取っています…"</p> }.into_any()),
         Some(Presented::Ordinary) => fallback().into_any(),
-        Some(Presented::Failed(message)) => view! {
-            <p class="notice notice-error" role="alert">{message}</p>
-            <button type="button" on:click=move |_| { state.set(None); round.update(|r| *r += 1) }>
-                "もう一度提示する"
-            </button>
-        }
-        .into_any(),
-        Some(Presented::Strict(presentation)) => view! {
-            <ExplainedAnswer
-                id=id.clone()
-                presentation=*presentation
-                refresh=Callback::new(move |()| { state.set(None); round.update(|r| *r += 1) })
-            />
-        }
-        .into_any(),
+        Some(Presented::Failed(message)) => wrap(
+            view! {
+                <p class="notice notice-error" role="alert">{message}</p>
+                <button type="button" on:click=move |_| { state.set(None); round.update(|r| *r += 1) }>
+                    "もう一度提示する"
+                </button>
+            }
+            .into_any(),
+        ),
+        Some(Presented::Strict(presentation)) => wrap(
+            view! {
+                <ExplainedAnswer
+                    id=id.clone()
+                    presentation=*presentation
+                    refresh=Callback::new(move |()| { state.set(None); round.update(|r| *r += 1) })
+                    header=card.then(|| (kind, kind_label.clone()))
+                />
+            }
+            .into_any(),
+        ),
+    }
     }
 }
 
@@ -55,6 +80,8 @@ fn ExplainedAnswer(
     id: AttentionId,
     presentation: DecisionPresentation,
     refresh: Callback<()>,
+    /// カード全体を描くとき（種類・種類の名前）。提示版から種類の札と問いを描く。
+    header: Option<(AttentionKind, String)>,
 ) -> impl IntoView {
     let view_model: ExplainedView = explained::view_of(&presentation);
     let presentation = StoredValue::new(presentation);
@@ -157,15 +184,36 @@ fn ExplainedAnswer(
     let materials = view_model
         .materials
         .iter()
-        .map(|m| view! { <li>{format!("{}（{}）：{}", m.kind, m.status, m.excerpt)}</li> })
+        .map(|m| {
+            view! {
+                <li>{format!("{}（{}・{}・{}）：{}", m.kind, m.origin, m.version, m.status, m.excerpt)}</li>
+            }
+        })
         .collect_view();
+    let deadline = view_model.deadline.map(|at| {
+        view! { <p class="weak"><strong>"期限："</strong>{snooze::when_label(at, now(), utc_offset_secs())}</p> }
+    });
+    let head = header.map(|(kind, label)| {
+        let choice = (!view_model.options.is_empty()).then(|| {
+            view! { <span class="chip">{if view_model.multi_select { "複数選択" } else { "1つ選択" }}</span> }
+        });
+        view! {
+            <div class="attention-kind">
+                <span class="kind-name">{label}</span>
+                {choice}
+            </div>
+            {super::attention::ask_view(kind, view_model.ask.clone(), "attention-ask")}
+        }
+    });
     let missing = (!view_model.missing.is_empty())
         .then(|| view! { <p class="weak">{format!("材料が足りない項目：{}", view_model.missing.join("、"))}</p> });
     let locked = move || busy.get() || done.get();
 
     view! {
         <div class="answer-explained" data-presentation=view_model.presentation_id.clone()>
-            <p class="ask">{view_model.ask.clone()}</p>
+            {head.is_none().then(|| view! { <p class="ask">{view_model.ask.clone()}</p> })}
+            {head}
+            {deadline}
             {details}
             {missing}
             <ul class="materials">{materials}</ul>

@@ -550,7 +550,12 @@ impl Sending {
 }
 
 #[component]
-pub fn AnswerPanel(item: AttentionItem) -> impl IntoView {
+pub fn AnswerPanel(
+    item: AttentionItem,
+    /// 提示版の対象外と分かっているとき（呼び出し側のカードがすでに確かめた）。再び提示版を取らない。
+    #[prop(optional)]
+    ungated: bool,
+) -> impl IntoView {
     let sending = Sending {
         id: StoredValue::new(item.id.clone()),
         ask: StoredValue::new(short_ask(&item)),
@@ -566,12 +571,13 @@ pub fn AnswerPanel(item: AttentionItem) -> impl IntoView {
                 .into_any()
         }
         // 正式パック（#246）の対象なら、提示版を描いて提示版の ID で答える欄にする。対象外は従来の欄。
+        _ if ungated => view! { <ReplyAnswer item=item.clone() sending=sending /> }.into_any(),
         _ => {
             let plain = item.clone();
             view! {
                 <ExplainedGate
                     item=item
-                    fallback=ChildrenFn::from(move || {
+                    fallback=std::sync::Arc::new(move || {
                         view! { <ReplyAnswer item=plain.clone() sending=sending /> }.into_any()
                     })
                 />
