@@ -20,7 +20,6 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::attention_context::{Conversation, Links, conversation_of, project_of, related_threads};
 use crate::attention_merge::{self, MergeGroup};
-use crate::explained::{self, Presented};
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::explained::ExplainedGate;
@@ -394,7 +393,7 @@ fn merge_member(
             .and_then(|e| e.iter().find(|e| e.item.id == id))
             .map(|e| {
                 (
-                    answer::plain_line(&display(&e.item).title, ROW_ASK_CHARS),
+                    answer::row_label(&e.item, &e.origin, ROW_ASK_CHARS),
                     e.origin.clone(),
                 )
             })
@@ -593,7 +592,7 @@ fn MergeNote(
             let lines = cannot
                 .into_iter()
                 .map(|(other, reason)| {
-                    let ask = answer::plain_line(&display(&other).title, ROW_ASK_CHARS);
+                    let ask = answer::row_label(&other, "", ROW_ASK_CHARS);
                     view! { <li>{format!("{ask}（{reason}）")}</li> }
                 })
                 .collect_view();
@@ -664,58 +663,12 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
         let id = id.clone();
         move || selected.with(|s| s.as_ref() == Some(&id))
     };
-    // 権限の確認（要求つき）は正式パックの対象外で、従来の行のまま。それ以外は、正式対象かを提示版で確かめ、
-    // 対象の行は識別・移動用の表示（種類・出所・経過）に絞り、問い・推奨・期限は固定の提示版からだけ出す。
-    let permission = item.kind == AttentionKind::Permission && item.permission.is_some();
-    let presented = RwSignal::new(None::<Presented>);
-    if !permission {
-        let fetch_id = id.clone();
-        Effect::new(move |_| {
-            let fetch_id = fetch_id.clone();
-            spawn_local(async move {
-                let outcome = explained::classify(client::fetch_presentation(&fetch_id).await);
-                presented.try_set(Some(outcome));
-            });
-        });
-    }
-    let live = item.clone();
-    let detail = move || -> AnyView {
-        if !permission {
-            match presented.get() {
-                None => {
-                    return view! { <span class="weak" role="status">"提示を取っています…"</span> }
-                        .into_any();
-                }
-                Some(Presented::Failed(_)) => {
-                    return view! { <span class="weak">"提示を取れませんでした。開いて確かめてください。"</span> }
-                        .into_any();
-                }
-                Some(Presented::Strict(presentation)) => {
-                    let model = explained::view_of(&presentation);
-                    let deadline = model.deadline.map(|at| {
-                        view! {
-                            <span class="chip deadline" data-ui="attention-deadline">
-                                {format!("期限 {}", snooze::when_label(at, now(), utc_offset_secs()))}
-                            </span>
-                        }
-                    });
-                    let recommended = model
-                        .options
-                        .iter()
-                        .find(|option| option.recommended)
-                        .map(|option| format!("推奨：{}", option.label));
-                    return view! {
-                        <span class="attention-meta">{deadline}</span>
-                        <span class="attention-ask">{answer::plain_line(&model.ask, ROW_ASK_CHARS)}</span>
-                        {recommended.map(|text| view! { <span class="weak" data-detail="more">{text}</span> })}
-                    }
-                    .into_any();
-                }
-                Some(Presented::Ordinary) => {}
-            }
-        }
-        live_row_detail(&live).into_any()
-    };
+    // 権限の確認（要求つき）だけが、正式パックの対象外と分かっている。その行は従来の表示のまま。
+    // それ以外は、一覧の行からは対象かどうかが分からない（行ごとに提示版を取ると保存を呼ぶので取らない）ため、
+    // 識別・移動用の表示（種類・出所・経過）だけにする。問い・推奨・期限・戻しやすさは、開いたときの
+    // 右のカードが固定の提示版から描く。
+    let permission = answer::shows_live_question(&item);
+    let live = permission.then(|| live_row_detail(&item).into_any());
     let inline = permission.then(|| {
         view! {
             <div class="card">
@@ -735,14 +688,14 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
                 on:click=move |_| selected.set(Some(id.clone()))
             >
                 <span class="weak">{meta}</span>
-                {detail}
+                {live}
             </button>
             {inline}
         </li>
     }
 }
 
-/// 従来の行の中身（期限・戻しやすさ・材料不足の札、問い、推奨）。対象外と確認済みの判断待ちだけが使う。
+/// 従来の行の中身（期限・戻しやすさ・材料不足の札、問い、推奨）。対象外と分かっている行（権限の確認）だけが使う。
 fn live_row_detail(item: &AttentionItem) -> impl IntoView {
     let shown = display(item);
     let deadline = snooze::deadline_badge(item, now(), utc_offset_secs()).map(|(text, urgency)| {
@@ -824,6 +777,10 @@ fn SnoozedRow(
             selected.try_set(Some(id.clone()));
         }
     };
+    // 対象外と分かっている行（権限の確認）だけ問いを出す。ほかは識別用（種類・出所・戻る時刻）だけ。
+    let live_ask = answer::shows_live_question(&item).then(|| {
+        view! { <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span> }
+    });
     view! {
         <li>
             <button
@@ -836,7 +793,7 @@ fn SnoozedRow(
                 on:click=pick
             >
                 <span class="weak">{meta}</span>
-                <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span>
+                {live_ask}
             </button>
             <WakeButton item=item />
         </li>
@@ -900,18 +857,24 @@ fn ResolvedRow(entry: Entry) -> impl IntoView {
     } else {
         "chip attention-done"
     };
+    // 閉じた判断待ちは提示版を取れない（取ると保存を伴う）ので、対象外と分かっている行（権限の確認）だけ
+    // 問いと答えを出す。ほかは識別用（種類・出所・経過・結果の札）だけ。
+    let item_kind = item.kind;
+    let live = answer::shows_live_question(&item).then(|| (shown.title, shown.answer_summary));
     view! {
         <li class="card attention-resolved" data-ui="attention-resolved">
             <div class="attention-resolved-head">
                 <span class=chip>{label}</span>
                 <span class="weak">{meta}</span>
             </div>
-            {ask_view(item.kind, shown.title, "attention-ask")}
-            {shown.answer_summary.map(|text| view! {
-                <p class="attention-answer">
-                    <span class="attention-answer-label">"答え"</span>
-                    <span>{text}</span>
-                </p>
+            {live.map(|(title, answer_summary)| view! {
+                {ask_view(item_kind, title, "attention-ask")}
+                {answer_summary.map(|text| view! {
+                    <p class="attention-answer">
+                        <span class="attention-answer-label">"答え"</span>
+                        <span>{text}</span>
+                    </p>
+                })}
             })}
         </li>
     }

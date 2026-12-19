@@ -669,6 +669,47 @@ mod strict {
         assert_eq!(pack.resolution.chosen_keys, vec!["opt-1".to_string()]);
     }
 
+    /// 正式対象のライブの値（問い・推奨）だけが後から変わっても、画面に見せた提示版と保存するパックがずれない。
+    /// 見せた提示版の ID で答えると、パックはライブの値でなく見せた提示版のとおりに残る。
+    #[tokio::test]
+    async fn a_live_value_changed_after_presenting_never_drifts_from_the_stored_pack() {
+        let f = fixture().await;
+        enable(&f).await;
+        let id = f.ask("最初の問い").await;
+        let shown = presentation(&f, &id).await;
+        assert_eq!(shown.snapshot.ask, "最初の問い");
+        // 提示のあとで、ライブの問いと推奨だけを書き換える（一覧のライブ表示が変わる状況）。
+        f.raw()
+            .execute(
+                "UPDATE attention SET ask = '書き換えた問い', recommended = 1 WHERE id = ?1",
+                [&id.0],
+            )
+            .unwrap();
+        let request = ExplainedAnswerRequest::choose(&shown, &["opt-0"], None, key("shown"))
+            .expect("key in presentation");
+        let done =
+            f.h.post(
+                &format!("/v2/attention/{}/explained-answer", id.0),
+                &request,
+            )
+            .await;
+        assert!(done.status().is_success(), "{:?}", done.status());
+        let explanation: DecisionExplanation = read(
+            f.h.get(&format!("/v2/attention/{}/explanation", id.0))
+                .await,
+        )
+        .await;
+        let pack = explanation.pack.unwrap();
+        // 保存したパックは、見せた提示版のまま。書き換えたライブの値は入らない。
+        assert_eq!(pack.snapshot, shown.snapshot);
+        assert_eq!(pack.presentation_hash, shown.presentation_hash);
+        assert!(
+            !serde_json::to_string(&pack)
+                .unwrap()
+                .contains("書き換えた問い")
+        );
+    }
+
     /// 実際の HTTP 応答の JSON から、export・読み出しのハッシュを再計算できる。
     #[tokio::test]
     async fn the_returned_json_recomputes_to_the_export_and_projection_hashes() {

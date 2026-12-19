@@ -345,8 +345,9 @@ pub struct PackIntegrity {
     /// 追加伏字をかけた読み出しと、書き出しでは返さない（空で、JSON には出ない）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub content_hash: String,
-    /// 読み出し・書き出しで返す本文（現在の伏字方針の追加伏字を当てたあと）の SHA-256。`content_hash` は
-    /// 保存した原本の値のままで、追加伏字があると返した本文とは一致しない。返した本文の検証にはこちらを使う。
+    /// 読み出し専用。読み出しで返す本文（現在の伏字方針の追加伏字を当てたあと）の SHA-256 で、書き出し
+    /// （export）の返却 JSON には出ない（export の検証は `export_hash` を使う）。`content_hash` は保存した
+    /// 原本の値のままで、追加伏字があると返した本文とは一致しない。読み出した本文の検証にはこちらを使う。
     /// 保存した本文には入らない（`integrity.projection_hash` を除いた全欄の正規化 JSON から算出する）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projection_hash: Option<String>,

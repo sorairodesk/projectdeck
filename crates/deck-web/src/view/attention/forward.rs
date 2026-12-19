@@ -76,7 +76,8 @@ pub(crate) fn answered(item: &AttentionItem) {
         };
         // 一度に投げず、1件ずつ送る（サービスの答えの道は判断待ちごとに独り立ちしている）。
         for target in targets {
-            let ask = answer::plain_line(&super::display(&target).title, ASK_CHARS);
+            let ago = format!("・{}", crate::cards::ago(target.created_at, now()));
+            let ask = answer::row_label(&target, &ago, ASK_CHARS);
             match attention_merge::forwarded(&item, &given, &target) {
                 Err(reason) => done.skipped.push((ask, reason)),
                 Ok(answer) => {
@@ -145,7 +146,16 @@ pub(super) fn EarlierAnswers(
     resolved: RwSignal<Vec<AttentionItem>>,
 ) -> impl IntoView {
     move || {
-        let found = resolved.with(|r| attention_merge::earlier_answers(&item, r, now()));
+        // 閉じた判断待ちの問い・答えは、対象外と分かっているもの（権限の確認）だけ出す。ほかは正式対象かどうかが
+        // 分からず、ライブの問いと答えを出さないため、前の答えの知らせの対象にしない。
+        let found = resolved.with(|r| {
+            let known: Vec<AttentionItem> = r
+                .iter()
+                .filter(|r| answer::shows_live_question(r))
+                .cloned()
+                .collect();
+            attention_merge::earlier_answers(&item, &known, now())
+        });
         (!found.is_empty()).then(|| {
             let lines = found
                 .into_iter()
