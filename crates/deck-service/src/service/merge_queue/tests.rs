@@ -2357,3 +2357,92 @@ fn mark_ready_is_not_sent_to_a_protected_repo() {
     assert!(h.writes().is_empty());
     assert!(h.service.bot_test_issuance().is_empty());
 }
+
+// ---- #773：Auto_review の保存・起票・Ready 化・auto_add の各境界に、本物の停止を差し込む ----
+
+/// 停止（`pause`）を差し込んだあとの共通の確認：Pausing に入り、新規の外部発行・キューの件・判断待ちがない。
+/// 以後の定期の処理を何回回しても増えない。
+fn assert_fenced_and_idle(h: &Harness, number: u32) {
+    assert_eq!(
+        h.service.bot_status().unwrap().phase,
+        deck_api::BotPhase::Pausing
+    );
+    assert!(!h.service.bot_running());
+    for _ in 0..3 {
+        h.tick();
+    }
+    assert!(h.service.queue_entries().unwrap().is_empty(), "件を作った");
+    assert!(test_ideas_attention(h, number).is_none(), "判断待ちを起票した");
+    assert!(h.issues.0.lock().unwrap().is_empty(), "Issue を起票した");
+}
+
+#[test]
+fn a_pause_between_taking_the_review_result_and_saving_it_saves_nothing() {
+    let h = reviewing(false);
+    pr_with_test_ideas(&h, 1);
+    h.service.bot_test_pause_at("result_taken");
+    h.tick();
+    assert_fenced_and_idle(&h, 1);
+    assert!(h.writes().is_empty(), "{:?}", h.writes());
+    // 結果は保存されず、記録は「レビュー中」のまま（上書き・自動投稿なし）。
+    let review = h.review(1);
+    assert_eq!(review.state, PrReviewState::Reviewing);
+    assert!(review.review.is_none());
+}
+
+#[test]
+fn a_pause_right_after_the_result_is_saved_files_nothing() {
+    let h = reviewing(false);
+    pr_with_test_ideas(&h, 1);
+    h.service.bot_test_pause_at("judging_saved");
+    h.tick();
+    assert_fenced_and_idle(&h, 1);
+    // 結果は保存済み（Judging）で、起票・外部発行は行っていない。
+    assert_eq!(h.review(1).state, PrReviewState::Judging);
+    assert!(h.writes().is_empty(), "{:?}", h.writes());
+    assert!(h.service.bot_test_issuance().is_empty());
+}
+
+#[test]
+fn a_pause_just_before_ready_sends_no_ready() {
+    let h = reviewing(true);
+    h.open_pr(1);
+    h.github.repo.lock().unwrap().prs.get_mut(&1).unwrap().state = PrState::Draft;
+    h.tick();
+    h.wait(review::DRAFT_QUIET_SECS);
+    h.service.bot_test_pause_at("before_ready");
+    h.tick();
+    assert_fenced_and_idle(&h, 1);
+    assert!(h.writes().is_empty(), "{:?}", h.writes());
+    assert!(h.service.bot_test_issuance().is_empty());
+}
+
+#[test]
+fn a_pause_right_after_ready_goes_no_further_than_the_ledgered_ready() {
+    use super::bot_control::ledger::{IssuanceKind, IssuanceState};
+    let h = reviewing(true);
+    h.open_pr(1);
+    h.github.repo.lock().unwrap().prs.get_mut(&1).unwrap().state = PrState::Draft;
+    h.tick();
+    h.wait(review::DRAFT_QUIET_SECS);
+    h.service.bot_test_pause_at("ready_sent");
+    h.tick();
+    assert_fenced_and_idle(&h, 1);
+    // 送った Ready 化は台帳に1件だけ（結果つき）。ラベル（auto_add）は付けない。
+    assert_eq!(h.writes(), ["ready #1"]);
+    assert_eq!(
+        h.service.bot_test_issuance(),
+        vec![(IssuanceKind::MarkReady, IssuanceState::Settled)]
+    );
+}
+
+#[test]
+fn a_pause_just_before_auto_add_puts_no_label_and_makes_no_entry() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.service.bot_test_pause_at("before_auto_add");
+    h.tick();
+    assert_fenced_and_idle(&h, 1);
+    assert!(h.writes().is_empty(), "{:?}", h.writes());
+    assert!(h.service.bot_test_issuance().is_empty());
+}

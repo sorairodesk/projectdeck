@@ -925,6 +925,11 @@ impl Service {
                     return Ok(());
                 }
                 Taken::Done(Err(error)) => {
+                    // 結果を取り出したあとの保存の前にも、停止を確かめる（保存済みの記録は上書きしない）。
+                    self.bot_boundary("result_taken");
+                    if !self.bot_repo_writable(&config.repo) {
+                        return Ok(());
+                    }
                     eprintln!(
                         "deck-service: マージキュー {repo} の #{} をレビューできなかった: {error}",
                         pr.number
@@ -945,6 +950,12 @@ impl Service {
                     diff,
                     findings,
                 })) => {
+                    // 結果を取り出したあと、保存・指摘の記録の前に停止を確かめる。停止が先なら記録を書かず、
+                    // 復帰後に現在の PR・head から評価し直す。
+                    self.bot_boundary("result_taken");
+                    if !self.bot_repo_writable(&config.repo) {
+                        return Ok(());
+                    }
                     review.updated_at = now;
                     // 指摘ごとの当たり外れを残す（#249）。2人目も読んだときは担当ごとに（#685）。
                     let judged: Vec<(Option<String>, PrVerdict)> = match findings {
@@ -992,6 +1003,7 @@ impl Service {
                         Some("レビューを通した。決まりでキューに入れるかを確かめている".into());
                     self.save_review(&review)?;
                     // 結果の保存の直後に、起票の前で再照合する（結果は保存済みで、次の副作用は未発行）。
+                    self.bot_boundary("judging_saved");
                     if !self.bot_repo_writable(&config.repo) {
                         return Ok(());
                     }
@@ -1025,6 +1037,7 @@ impl Service {
         drop(state);
         // `mark_ready` と `auto_add` の外部発行の直前にも再照合する。`mark_ready` 待ちの間に停止されたら、
         // 返答の再照合だけで `auto_add` へ進まない。
+        self.bot_boundary("before_ready");
         if !self.bot_repo_writable(&config.repo) {
             return Ok(());
         }
@@ -1061,10 +1074,12 @@ impl Service {
                     return Err(error.into());
                 }
             }
+            self.bot_boundary("ready_sent");
             if !self.bot_repo_writable(&config.repo) {
                 return Ok(());
             }
         }
+        self.bot_boundary("before_auto_add");
         let reason = "独立レビューを通り、キューに入れるのを止める決まりにも当たらなかった";
         let message = format!("{reason}ので、キューに入れた");
         review.updated_at = now;

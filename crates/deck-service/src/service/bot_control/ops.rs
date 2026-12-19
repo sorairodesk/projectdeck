@@ -55,6 +55,9 @@ pub(crate) struct BotRuntime {
     /// 有効な保護範囲（個別排他）の覚え。コミットのたびに更新する。`inner` のロックの内側から、ロックを取らずに
     /// 範囲を確認するための写し（確かな源は永続した制御状態）。
     exclusions: Mutex<Vec<BotScope>>,
+    /// 試験用：この名前の境界を通るときに、本物の停止（所有者の `pause`）を差し込む。
+    #[cfg(test)]
+    pub(super) test_pause_at: Mutex<Option<String>>,
 }
 
 impl Default for BotRuntime {
@@ -74,6 +77,8 @@ impl Default for BotRuntime {
             counter: AtomicU64::new(0),
             boot: AtomicU64::new(0),
             exclusions: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_pause_at: Mutex::new(None),
         }
     }
 }
@@ -467,6 +472,64 @@ impl Service {
             .into_iter()
             .map(|row| (row.kind, row.state))
             .collect()
+    }
+
+    /// 副作用の境界の目印。試験では、`bot_test_pause_at` で選んだ境界で本物の停止を差し込む（本番では何もしない）。
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(crate) fn bot_boundary(&self, _point: &str) {}
+
+    #[cfg(test)]
+    pub(crate) fn bot_boundary(&self, point: &str) {
+        let hit = {
+            let mut at = lock(&self.bot.test_pause_at);
+            if at.as_deref() == Some(point) {
+                at.take()
+            } else {
+                None
+            }
+        };
+        if hit.is_some() {
+            self.bot_test_pause_now();
+        }
+    }
+
+    /// 試験用：次に通る境界 `point` で停止（`pause`、引き渡しなし）を差し込む。
+    #[cfg(test)]
+    pub(crate) fn bot_test_pause_at(&self, point: &str) {
+        *lock(&self.bot.test_pause_at) = Some(point.to_string());
+    }
+
+    /// 試験用：所有者として `pause`（引き渡しなし）を今すぐ出す。
+    #[cfg(test)]
+    pub(crate) fn bot_test_pause_now(&self) {
+        let (_, revision) = self.bot_read().unwrap();
+        let command = BotControlCommand {
+            op: BotOperation::Pause,
+            request_id: format!("boundary-{revision}"),
+            expected_revision: revision,
+            stop_generation: None,
+            reason: None,
+            note: None,
+            handoff_mode: Some(BotHandoffMode::Without),
+            scopes: Vec::new(),
+            handoff_id: None,
+            operation_id: None,
+            hold_id: None,
+            execution_id: None,
+            execution_generation: None,
+            run_id: None,
+            run_attempt: None,
+            approval_id: None,
+            approval_kind: None,
+            evidence_ref: None,
+            link: None,
+            confirm: false,
+            grant_operation: None,
+            subject: None,
+        };
+        self.bot_command(&BotActor::Owner("test".into()), "test", command)
+            .unwrap();
     }
 
     /// 試験用：保護範囲（個別排他）を1つ有効にして保存する。`active=false` で外す。
