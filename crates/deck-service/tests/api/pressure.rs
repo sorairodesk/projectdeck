@@ -206,10 +206,18 @@ async fn nothing_is_held_by_default_and_the_legacy_gate_alone_holds_at_ten_and_r
             effective: ResearchEffect::NotSupported
         }
     );
-    assert!(
+    // 未設定の企画：接続した生成経路（低優先度の新規 Track・新規作業）は許可、未接続の調査・探索だけが
+    // `not_supported`（停止したと報告しない）。
+    assert_eq!(
         p.generators
             .iter()
-            .all(|g| g.effect == GeneratorEffect::NotSupported)
+            .map(|g| (g.kind, g.effect))
+            .collect::<Vec<_>>(),
+        [
+            (GeneratorKind::Survey, GeneratorEffect::NotSupported),
+            (GeneratorKind::LowPriority, GeneratorEffect::Allow),
+            (GeneratorKind::NewWork, GeneratorEffect::Allow),
+        ]
     );
 
     // 旧ゲートは 9→10 で止め、9 で戻す。新ポリシーは何も止めない。
@@ -717,6 +725,8 @@ async fn the_day_window_counts_the_answers_of_the_service_day_and_never_backfill
     let ids = open_asks(&h, "d", 3);
     close(&h, &ids[0], T0);
     close(&h, &ids[1], T0 + 60);
+    // 回答の時刻が今より後なら数えない。60 秒進めて、2件目も「今まで」の回答にする。
+    h.advance(60);
     let p = pressure(&h).await;
     let day = T0 - T0.rem_euclid(86_400);
     assert_eq!(p.metrics.day_start, at(day));
@@ -1716,4 +1726,475 @@ async fn pressure_is_per_project_and_not_leaked_between_projects() {
         )
         .await;
     refuse(other, PressureErrorCode::ProjectNotFound).await;
+}
+
+// ---- 修正ラウンド1：緊急割込み（P2）・認可（P3）・競合（P4）・同日の未来の回答（P5） ----
+
+fn candidate(deadline: Option<Timestamp>, source: EmergencySource) -> EmergencyCandidate {
+    EmergencyCandidate {
+        work: work_ref(1),
+        decision_kind: "release".into(),
+        premise: Some("sha-1".into()),
+        ask: "リリースを承認しますか".into(),
+        options: vec!["承認".into(), "却下".into()],
+        risk: RiskTier::Irreversible,
+        deadline,
+        source,
+    }
+}
+
+async fn emergency_items(h: &Harness) -> Vec<AttentionItem> {
+    h.state()
+        .await
+        .attention
+        .into_iter()
+        .filter(|a| a.id.0.starts_with("emergency:"))
+        .collect()
+}
+
+fn emergency_bypasses(p: &AttentionPressureResponse) -> Vec<&PressureReason> {
+    reason(p, ReasonCode::EmergencyBypass)
+}
+
+/// enforce で L3（未解決10件）まで押し上げた企画。
+async fn l3_enforced() -> Harness {
+    let h = harness();
+    apply(
+        &h,
+        &with(Mode::Enforce, "e", |r| {
+            r.confirmed_hold_limit = Patch::Value(10)
+        }),
+    )
+    .await;
+    open_asks(&h, "q", 10);
+    tick(&h);
+    assert_eq!(pressure(&h).await.active_stage, Stage::L3);
+    h
+}
+
+#[tokio::test]
+async fn an_emergency_is_presented_through_l3_only_when_irreversible_verified_and_within_two_hours()
+{
+    let h = l3_enforced().await;
+    let held = h
+        .service
+        .pressure_admission(
+            &project(),
+            GeneratorKind::NewWork,
+            PriorityState::Known(Priority::P0),
+        )
+        .unwrap();
+    assert_eq!(
+        held.effect,
+        AdmissionEffect::Held,
+        "通常の新規生成は L3 で保留"
+    );
+    let now = pressure(&h).await.observed_at.unix_secs();
+    let human = EmergencySource::AuthorizedHuman;
+    let call = |c: EmergencyCandidate| h.service.present_emergency(&me(), &project(), c).unwrap();
+
+    // 条件は AND：どれか1つでも欠ければ割り込まない（判断は作らない）。
+    let mut reversible = candidate(Some(at(now + 3600)), human);
+    reversible.risk = RiskTier::ReversibleWrite;
+    assert_eq!(
+        call(reversible),
+        EmergencyOutcome::NotEmergency(NotEmergency::Reversible)
+    );
+    assert_eq!(
+        call(candidate(None, human)),
+        EmergencyOutcome::NotEmergency(NotEmergency::NoDeadline),
+        "不可逆だけ・期限なし（時刻不明）"
+    );
+    assert_eq!(
+        call(candidate(Some(at(now - 1)), human)),
+        EmergencyOutcome::NotEmergency(NotEmergency::DeadlinePassed),
+        "期限切れは既存の期限処理へ"
+    );
+    assert_eq!(
+        call(candidate(Some(at(now + 24 * 3600)), human)),
+        EmergencyOutcome::NotEmergency(NotEmergency::DeadlineTooFar),
+        "応答既定の24時間など、2時間より先は割り込まない"
+    );
+    assert_eq!(
+        call(candidate(Some(at(now + 7_201)), human)),
+        EmergencyOutcome::NotEmergency(NotEmergency::DeadlineTooFar)
+    );
+    // 出所が検証できない（エージェントの自己申告）：条件を満たしても割り込まない。
+    let agent = call(candidate(
+        Some(at(now + 3600)),
+        EmergencySource::AgentProposal,
+    ));
+    let EmergencyOutcome::NotVerified { reason } = agent else {
+        panic!("自己申告では確定しない: {agent:?}");
+    };
+    assert_eq!(
+        (reason.reason_code, reason.effect),
+        (ReasonCode::EmergencyNotVerified, ReasonEffect::Warn)
+    );
+    assert_eq!(
+        reason.release.action,
+        Some(ReleaseAction::EmergencyReverify)
+    );
+    assert!(
+        emergency_items(&h).await.is_empty(),
+        "ここまでで判断は1件も作っていない"
+    );
+
+    // 全部満たす（境界：ちょうど2時間）：背圧の入場（L3 の保留）を通さずに判断を提示する。
+    let deadline = at(now + 7_200);
+    let EmergencyOutcome::Presented { attention, reason } = call(candidate(Some(deadline), human))
+    else {
+        panic!("条件を満たせば提示する");
+    };
+    assert_eq!(reason.reason_code, ReasonCode::EmergencyBypass);
+    assert_eq!(reason.effect, ReasonEffect::Bypass);
+    assert_eq!(reason.release.kind, ReleaseKind::Expiry);
+    assert_eq!(reason.release.action, Some(ReleaseAction::EmergencyEnd));
+    assert_eq!(reason.release.expires_at, Some(deadline));
+    let items = emergency_items(&h).await;
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item.id, attention);
+    assert_eq!(item.status, AttentionStatus::Open);
+    assert_eq!(item.risk, Some(RiskTier::Irreversible));
+    assert_eq!(item.deadline, Some(deadline));
+    assert_eq!(item.work, Some(work_ref(1)));
+    // 計測 GET に有効な緊急の理由が出る。通常の新規生成は引き続き保留のまま（解放しない）。
+    let p = pressure(&h).await;
+    let bypass = emergency_bypasses(&p);
+    assert_eq!(bypass.len(), 1);
+    assert_eq!(bypass[0].release.expires_at, Some(deadline));
+    assert_eq!(
+        p.generators[2].effect,
+        GeneratorEffect::Held,
+        "新規作業は解放しない"
+    );
+    assert_eq!(
+        h.service
+            .pressure_admission(
+                &project(),
+                GeneratorKind::NewWork,
+                PriorityState::Known(Priority::P0)
+            )
+            .unwrap()
+            .effect,
+        AdmissionEffect::Held
+    );
+}
+
+#[tokio::test]
+async fn a_repeated_emergency_for_the_same_target_kind_and_premise_is_one_decision_with_the_deadline_updated()
+ {
+    let h = l3_enforced().await;
+    let now = pressure(&h).await.observed_at.unix_secs();
+    let human = EmergencySource::AuthorizedHuman;
+    let call = |c: EmergencyCandidate| h.service.present_emergency(&me(), &project(), c).unwrap();
+    let EmergencyOutcome::Presented { attention, .. } =
+        call(candidate(Some(at(now + 3600)), human))
+    else {
+        panic!("提示する");
+    };
+    // 同じ件の再申告は、判断を増やさず既存の判断を優先する。
+    assert_eq!(
+        call(candidate(Some(at(now + 3600)), human)),
+        EmergencyOutcome::Duplicate {
+            attention: attention.clone(),
+            deadline_updated: false
+        }
+    );
+    // 検証済みの期限の修正は、同じ記録を更新するだけ。
+    assert_eq!(
+        call(candidate(Some(at(now + 1800)), human)),
+        EmergencyOutcome::Duplicate {
+            attention: attention.clone(),
+            deadline_updated: true
+        }
+    );
+    assert_eq!(emergency_items(&h).await.len(), 1);
+    let p = pressure(&h).await;
+    assert_eq!(emergency_bypasses(&p).len(), 1);
+    assert_eq!(
+        emergency_bypasses(&p)[0].release.expires_at,
+        Some(at(now + 1800))
+    );
+    // 前提版が違えば別件（真正な別件を件数だけで消さない）。
+    let mut other = candidate(Some(at(now + 3600)), human);
+    other.premise = Some("sha-2".into());
+    let EmergencyOutcome::Presented {
+        attention: second, ..
+    } = call(other)
+    else {
+        panic!("別件は提示する");
+    };
+    assert_ne!(second, attention);
+    assert_eq!(emergency_items(&h).await.len(), 2);
+
+    // 判断が解決されたら、期限前でも緊急の理由は消える。閉じた後の同じ前提の再発は新しい件になる。
+    close(&h, &attention, now);
+    tick(&h);
+    let p = pressure(&h).await;
+    assert_eq!(emergency_bypasses(&p).len(), 1, "解決したものだけが消える");
+    close(&h, &second, now);
+    tick(&h);
+    assert!(emergency_bypasses(&pressure(&h).await).is_empty());
+}
+
+#[tokio::test]
+async fn emergency_accept_duplicate_and_denial_are_audited_without_the_original_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+    h.service.poll_works().unwrap();
+    let now = pressure(&h).await.observed_at.unix_secs();
+    let call = |c: EmergencyCandidate| h.service.present_emergency(&me(), &project(), c).unwrap();
+    let human = EmergencySource::AuthorizedHuman;
+    call(candidate(Some(at(now + 600)), human));
+    call(candidate(Some(at(now + 600)), human));
+    call(candidate(
+        Some(at(now + 600)),
+        EmergencySource::AgentProposal,
+    ));
+    drop(h);
+    let store = SqliteStore::open(location).unwrap();
+    let audit = store.pressure_audit(&project()).unwrap();
+    let operations: Vec<&str> = audit.iter().map(|a| a.operation.as_str()).collect();
+    assert_eq!(
+        operations,
+        [
+            "emergency_accepted",
+            "emergency_duplicate",
+            "emergency_not_verified"
+        ]
+    );
+    assert!(audit.iter().all(|a| a.principal == "local"));
+    assert!(
+        audit.iter().all(|a| !a.detail.contains("リリースを承認")),
+        "原文は監査に複製しない"
+    );
+    let evidence = store.emergency_evidence(&project()).unwrap();
+    assert_eq!(evidence.len(), 1, "証跡は一意キーで1件");
+    assert_eq!(evidence[0].source, "human");
+}
+
+#[tokio::test]
+async fn pressure_apis_check_the_view_and_manage_permission_of_the_authenticated_principal() {
+    let h = harness();
+    let viewer = Principal::scoped("viewer", [project()], []);
+    let stranger = Principal::scoped("stranger", [], []);
+    let manager = Principal::scoped("manager", [project()], [project()]);
+    let svc = &h.service;
+
+    // 閲覧：閲覧権限があれば読め、なければ 403（企画の存在も教えない）。
+    assert!(svc.attention_pressure(&viewer, &project()).is_ok());
+    assert!(svc.attention_pressure_policy(&viewer, &project()).is_ok());
+    for result in [
+        svc.attention_pressure(&stranger, &project()).map(|_| ()),
+        svc.attention_pressure_policy(&stranger, &project())
+            .map(|_| ()),
+    ] {
+        assert_eq!(result.unwrap_err().code, PressureErrorCode::Forbidden);
+    }
+    assert_eq!(
+        svc.attention_pressure(&stranger, &ProjectId("ghost".into()))
+            .unwrap_err()
+            .code,
+        PressureErrorCode::Forbidden
+    );
+
+    // 変更：管理権限がなければ（閲覧だけでも）403。設定・世代は変わらない。
+    let (_, tag) = svc.attention_pressure_policy(&manager, &project()).unwrap();
+    let body = with(Mode::Observe, "v", |r| r.l1_trigger = Patch::Value(5));
+    for who in [&viewer, &stranger] {
+        let failure = svc
+            .set_pressure_policy(who, &project(), Some(&tag), body.clone())
+            .unwrap_err();
+        assert_eq!(failure.code, PressureErrorCode::Forbidden);
+        let failure = svc
+            .set_attention_limit(who, limit(Some(4), None, "v"))
+            .unwrap_err();
+        assert_eq!(failure.code, PressureErrorCode::Forbidden);
+    }
+    assert_eq!(generation(&h).await, 0);
+    assert!(
+        read::<AttentionLimits>(h.get(LIMITS).await)
+            .await
+            .limits
+            .is_empty()
+    );
+
+    // 管理権限があれば変更できる。
+    assert!(
+        svc.set_pressure_policy(&manager, &project(), Some(&tag), body.clone())
+            .is_ok()
+    );
+    assert_eq!(generation(&h).await, 1);
+}
+
+#[tokio::test]
+async fn a_saved_reply_is_not_returned_after_the_callers_permission_is_lost_and_never_to_another_principal()
+ {
+    let h = harness();
+    // 企画 q を足し、企画 q の旧上限は別の人（me）が設定済み。
+    let mut other = h.state().await.projects[0].clone();
+    other.id = ProjectId("q".into());
+    h.emit(vec![DeckEvent::ProjectUpdated(other)]);
+    let mut q = limit(Some(3), None, "q");
+    q.project = ProjectId("q".into());
+    h.service.set_attention_limit(&me(), q).unwrap();
+
+    // 範囲を絞った主体 u（p だけ管理）の新しい応答には、閲覧できない企画 q の設定を入れない。
+    let both = Principal::scoped("u", [project(), ProjectId("q".into())], [project()]);
+    let only_p = Principal::scoped("u", [project()], [project()]);
+    let first = h
+        .service
+        .set_attention_limit(&only_p, limit(Some(5), None, "u1"))
+        .unwrap();
+    assert_eq!(
+        first
+            .limits
+            .iter()
+            .map(|l| l.project.0.as_str())
+            .collect::<Vec<_>>(),
+        ["p"],
+        "閲覧できない企画 q の設定を返さない"
+    );
+    assert_eq!(
+        h.service
+            .set_attention_limit(&only_p, limit(Some(5), None, "u1"))
+            .unwrap(),
+        first,
+        "今も権限があれば、同じ応答を再送できる"
+    );
+
+    // 閲覧できる範囲が広かった主体が、あとで p の閲覧権限を失った：保存した応答を返さない。
+    let wide = h
+        .service
+        .set_attention_limit(&both, limit(Some(5), None, "u2"))
+        .unwrap();
+    assert!(wide.limits.iter().any(|l| l.project.0 == "q"));
+    let narrowed = Principal::scoped("u", [project()], [project()]);
+    let failure = h
+        .service
+        .set_attention_limit(&narrowed, limit(Some(5), None, "u2"))
+        .unwrap_err();
+    assert_eq!(
+        failure.code,
+        PressureErrorCode::Forbidden,
+        "保存した応答に、今は閲覧できない企画 q が含まれる"
+    );
+    let revoked = Principal::scoped("u", [], []);
+    assert_eq!(
+        h.service
+            .set_attention_limit(&revoked, limit(Some(5), None, "u1"))
+            .unwrap_err()
+            .code,
+        PressureErrorCode::Forbidden
+    );
+
+    // 新 PUT の保存応答も、管理権限を失えば返さない。別の主体は同じキーでも他者の応答を読めない。
+    let (_, tag) = h
+        .service
+        .attention_pressure_policy(&me(), &project())
+        .unwrap();
+    let body = with(Mode::Observe, "r", |r| r.l1_trigger = Patch::Value(3));
+    let saved = h
+        .service
+        .set_pressure_policy(&only_p, &project(), Some(&tag), body.clone())
+        .unwrap();
+    assert_eq!(
+        h.service
+            .set_pressure_policy(&only_p, &project(), Some(&tag), body.clone())
+            .unwrap(),
+        saved
+    );
+    for lost in [Principal::scoped("u", [project()], []), revoked] {
+        assert_eq!(
+            h.service
+                .set_pressure_policy(&lost, &project(), Some(&tag), body.clone())
+                .unwrap_err()
+                .code,
+            PressureErrorCode::Forbidden
+        );
+    }
+    let other_person = Principal::scoped("w", [project()], [project()]);
+    let again = h
+        .service
+        .set_pressure_policy(&other_person, &project(), Some(&tag), body)
+        .unwrap_err();
+    assert_eq!(
+        again.code,
+        PressureErrorCode::ConfigGenerationConflict,
+        "他の主体は u の控えを読まず、古い ETag として扱われる"
+    );
+}
+
+#[tokio::test]
+async fn an_update_whose_generation_or_legacy_limit_changed_after_it_was_read_is_refused_by_the_store()
+ {
+    let store = MemoryStore::default();
+    let race = store.pressure_race();
+    let h = harness_with(store);
+    h.service.poll_works().unwrap();
+    let (_, tag) = snapshot(&h).await;
+    let body = with(Mode::Observe, "x", |r| r.l1_trigger = Patch::Value(5));
+
+    // PUT：読んだあと（保存の直前）に別の書き手が世代を進めた → 412、設定は書かれない。
+    race.store(1, std::sync::atomic::Ordering::SeqCst);
+    refuse(
+        put(&h, Some(&tag), &body).await,
+        PressureErrorCode::ConfigGenerationConflict,
+    )
+    .await;
+    let (after, new_tag) = snapshot(&h).await;
+    assert!(after.policy.l1.is_none(), "拒んだ更新は何も書かない");
+    assert_eq!(after.config_generation, 1, "世代は競合した書き手の分だけ");
+    // 失敗は覚えない。新しい ETag で同じキーを送り直せる。
+    assert_eq!(put(&h, Some(&new_tag), &body).await.status().as_u16(), 200);
+
+    // 旧 POST：競合したら読み直して1回やり直し、確定する。
+    race.store(1, std::sync::atomic::Ordering::SeqCst);
+    let limits = legacy(&h, Some(6), None, "retry").await;
+    assert_eq!(limits.limits[0].hold_limit, 6);
+    // 競合が続けば確定せず 503（旧設定だけを保存するフォールバックはしない）。
+    race.store(10, std::sync::atomic::Ordering::SeqCst);
+    refuse(
+        h.post(LIMITS, &limit(Some(7), None, "stuck")).await,
+        PressureErrorCode::PressureStoreUnavailable,
+    )
+    .await;
+    race.store(0, std::sync::atomic::Ordering::SeqCst);
+    let current: AttentionLimits = read(h.get(LIMITS).await).await;
+    assert_eq!(
+        current.limits[0].hold_limit, 6,
+        "拒んだ旧 POST は旧設定も書かない"
+    );
+}
+
+#[tokio::test]
+async fn the_daily_count_excludes_an_answer_dated_later_than_now_even_on_the_same_day() {
+    let h = harness();
+    h.service.set_attention_digest_utc_offset(Some(0));
+    legacy(&h, None, Some(2), "t").await;
+    let ids = open_asks(&h, "f", 3);
+    let now = pressure(&h).await.observed_at.unix_secs();
+    let day = now - now.rem_euclid(86_400);
+    // 今の回答1件と、同じ日の中で今より後の時刻の回答2件。
+    close(&h, &ids[0], now);
+    close(&h, &ids[1], now + 600);
+    close(&h, &ids[2], now + 1200);
+    assert!(now + 1200 < day + 86_400, "同じ日の中の未来");
+    let p = pressure(&h).await;
+    assert_eq!(p.metrics.resolved_by_user_today.value, Some(1));
+    assert!(
+        reason(&p, ReasonCode::DailyGuideReached).is_empty(),
+        "未来の回答で目安に届いた警告を出さない"
+    );
+    // 時刻が進んで回答の時刻になれば数える。
+    h.advance(1300);
+    let p = pressure(&h).await;
+    assert_eq!(p.metrics.resolved_by_user_today.value, Some(3));
+    assert_eq!(reason(&p, ReasonCode::DailyGuideReached).len(), 1);
 }

@@ -732,7 +732,10 @@ impl AttentionPressureStore for MemoryStore {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
         if rival {
-            self.pressure.entry(commit.project.clone()).or_default().generation += 1;
+            self.pressure
+                .entry(commit.project.clone())
+                .or_default()
+                .generation += 1;
         }
         if let Some(expect) = commit.expect {
             let now = crate::PressureBase {

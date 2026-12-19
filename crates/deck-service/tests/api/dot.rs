@@ -4981,3 +4981,218 @@ async fn an_irreversible_ask_without_a_rollback_is_never_passed_and_is_asked_aga
         "{told:?}"
     );
 }
+
+// ---- #272 修正ラウンド1：背圧を Dot への Todo の Track の知らせ（新規自動 Track の生成）に接続 ----
+
+async fn adopt_two_todo_tracks(h: &Harness) {
+    for issue in [1, 2] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let adopt = UpdateTrackRequest {
+            column: Some(Column::Todo),
+            ..track_change(&format!("adopt{issue}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &adopt).await).await;
+    }
+}
+
+fn me() -> deck_service::Principal {
+    deck_service::Principal::human("local")
+}
+
+fn project_p() -> ProjectId {
+    ProjectId("p".into())
+}
+
+/// 実効旧上限を `limit` にして、enforce（L3＝上限）にする。
+async fn enforce_with_limit(h: &Harness, limit: u32) {
+    let set = SetAttentionLimitRequest {
+        project: project_p(),
+        hold_limit: Some(limit),
+        daily_target: None,
+        idempotency_key: key("limit"),
+    };
+    let _: AttentionLimits = read(h.post("/v2/attention-limits", &set).await).await;
+    let (_, tag) = h
+        .service
+        .attention_pressure_policy(&me(), &project_p())
+        .unwrap();
+    let mut request = SetPressurePolicyRequest::new(Mode::Enforce, "enforce");
+    request.confirmed_hold_limit = Patch::Value(limit);
+    h.service
+        .set_pressure_policy(&me(), &project_p(), Some(&tag), request)
+        .unwrap();
+}
+
+fn pressure_of(h: &Harness) -> AttentionPressureResponse {
+    h.service.attention_pressure(&me(), &project_p()).unwrap()
+}
+
+#[tokio::test]
+async fn enforce_stacks_reservations_up_to_the_limit_and_holds_the_rest_of_the_todo_notice() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    adopt_two_todo_tracks(&h).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    enforce_with_limit(&h, 3).await;
+    // 未解決2件＋上限3：旧ゲート（未解決 >= 3）は止めない。新ポリシーは、予約を足して3に届いたら止める。
+    let ids = open_dot_asks(&h, 2);
+    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(0));
+
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].contains("Track が 1 件あります"),
+        "1件目だけを通し、2件目は保留する: {}",
+        sent[0]
+    );
+    let p = pressure_of(&h);
+    assert_eq!(p.metrics.open_count.value, Some(2));
+    assert_eq!(
+        p.metrics.reserved_count.value,
+        Some(1),
+        "通した1件が枠を1つ消費する"
+    );
+    assert_eq!(p.metrics.admission_count.value, Some(3));
+    let new_work = p
+        .generators
+        .iter()
+        .find(|g| g.kind == GeneratorKind::NewWork);
+    assert_eq!(new_work.unwrap().effect, GeneratorEffect::Held);
+    assert_eq!(
+        (p.active_stage, p.would_stage),
+        (Stage::L3, Some(Stage::L3)),
+        "予約を足した件数が L3 の発火値に届いた"
+    );
+
+    // 保留した Track は印を付けないので、間隔をあけても枠が埋まっている間は知らせない。
+    h.advance(11 * 60);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(todo_notices(&h).len(), 1);
+    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(1));
+
+    // 1件の解決では、件数（未解決1＋予約1＝2）が解除値（既定 3-2=1）に届かず、L3 は解除されない。
+    h.emit(vec![DeckEvent::AttentionResolved(AttentionResolved {
+        id: ids[0].clone(),
+        status: AttentionStatus::Dismissed,
+        answer: None,
+        resolved_at: at(T0),
+        resolution: None,
+    })]);
+    h.advance(11 * 60);
+    h.service.notify_todo_tracks().unwrap();
+    assert_eq!(todo_notices(&h).len(), 1, "維持域では保留のまま");
+    // 2件目も解決して解除値（1）以下になれば、保留していた Track を通し、予約が2枠になる。
+    h.emit(vec![DeckEvent::AttentionResolved(AttentionResolved {
+        id: ids[1].clone(),
+        status: AttentionStatus::Dismissed,
+        answer: None,
+        resolved_at: at(T0),
+        resolution: None,
+    })]);
+    h.advance(11 * 60);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].contains("Track が 1 件あります"), "{}", sent[1]);
+    let p = pressure_of(&h);
+    assert_eq!(p.metrics.reserved_count.value, Some(2));
+    assert_eq!(p.metrics.admission_count.value, Some(2), "未解決0＋予約2");
+}
+
+#[tokio::test]
+async fn reservations_are_released_when_a_track_leaves_todo_or_the_notice_interval_passes() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    adopt_two_todo_tracks(&h).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    enforce_with_limit(&h, 10).await;
+    h.service.notify_todo_tracks().unwrap();
+    assert_eq!(
+        pressure_of(&h).metrics.reserved_count.value,
+        Some(2),
+        "2件とも通して2枠"
+    );
+
+    // 着手（Todo の待ちでなくなる）したら、次の巡回で枠を解放する。
+    let id = card_of(&h.state().await, 1).track.id;
+    let idea = UpdateTrackRequest {
+        column: Some(Column::Idea),
+        ..track_change("leave1")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &idea).await).await;
+    h.service.notify_todo_tracks().unwrap();
+    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(1));
+
+    // 知らせの再送間隔（6時間）で期限が来る。GET は期限切れの予約を数えない。
+    h.advance(6 * 60 * 60 + 1);
+    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(0));
+}
+
+#[tokio::test]
+async fn observe_never_reserves_or_holds_the_todo_notice_and_only_warns() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    adopt_two_todo_tracks(&h).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    let set = SetAttentionLimitRequest {
+        project: project_p(),
+        hold_limit: Some(3),
+        daily_target: None,
+        idempotency_key: key("limit"),
+    };
+    let _: AttentionLimits = read(h.post("/v2/attention-limits", &set).await).await;
+    open_dot_asks(&h, 2);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("Track が 2 件あります"), "{}", sent[0]);
+    assert_eq!(
+        pressure_of(&h).metrics.reserved_count.value,
+        Some(0),
+        "observe は予約を作らない"
+    );
+}
+
+#[tokio::test]
+async fn a_low_priority_track_is_held_at_l2_and_an_unknown_priority_is_held_while_p1_passes() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    adopt_two_todo_tracks(&h).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    // Track 1 は P3、Track 2 は P1。
+    for (issue, priority, k) in [(1, Priority::P3, "p3"), (2, Priority::P1, "p1")] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let change = UpdateTrackRequest {
+            priority: Some(priority),
+            ..track_change(k)
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &change).await).await;
+    }
+    let (_, tag) = h
+        .service
+        .attention_pressure_policy(&me(), &project_p())
+        .unwrap();
+    let mut request = SetPressurePolicyRequest::new(Mode::Enforce, "e");
+    request.confirmed_hold_limit = Patch::Value(10);
+    request.l2_trigger = Patch::Value(2);
+    h.service
+        .set_pressure_policy(&me(), &project_p(), Some(&tag), request)
+        .unwrap();
+    open_dot_asks(&h, 2);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("Track が 1 件あります"), "{}", sent[0]);
+    assert!(
+        sent[0].contains(&format!("Track {}", card_of(&h.state().await, 2).track.id)),
+        "{}",
+        sent[0]
+    );
+    assert!(
+        !sent[0].contains(&format!("Track {}", card_of(&h.state().await, 1).track.id)),
+        "{}",
+        sent[0]
+    );
+}
