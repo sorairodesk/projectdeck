@@ -213,3 +213,48 @@ fn an_escaped_descendant_with_no_unit_mark_is_never_taken_as_gone() {
     assert!(after.proves_no_write(), "{after:?}");
     let _ = s.runtime.close(&SessionId("exec-1".into()));
 }
+
+/// 別の実行の目印を名乗ってグループから逃げた子孫も、OS が帰属を保証しないので対象外にしない（目印は診断用）。
+/// 生きている間は証拠にしない。終われば、証拠になる。
+#[test]
+fn an_escaped_descendant_claiming_another_unit_is_never_taken_as_gone() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    if std::process::Command::new("setsid")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("setsid がないので飛ばす");
+        return;
+    }
+    let dir = work_dir("othermark");
+    let pidfile = dir.join("escaped.pid");
+    let body = format!(
+        "env DECK_SUPERVISION_UNIT=another-run setsid sh -c 'echo $$ > \'{}\'; exec sleep 300' &\nwhile [ ! -s '{}' ]; do sleep 0.05; done\nexit 0",
+        pidfile.display(),
+        pidfile.display()
+    );
+    let mut s = start(&dir, &body);
+    let escaped = read_pid(&pidfile);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(alive(escaped));
+    let check = s
+        .port
+        .request(request(&s, StopOp::CapabilityCheck), soon())
+        .unwrap();
+    assert!(
+        !check.proves_no_write(),
+        "別の目印の子孫が残るのに証拠になった: {check:?}"
+    );
+    kill9(escaped);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive(escaped) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let after = s
+        .port
+        .request(request(&s, StopOp::CapabilityCheck), soon())
+        .unwrap();
+    assert!(after.proves_no_write(), "{after:?}");
+    let _ = s.runtime.close(&SessionId("exec-1".into()));
+}
