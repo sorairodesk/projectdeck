@@ -34,14 +34,24 @@ pub enum StopOp {
     CapabilityCheck,
 }
 
+/// 実終了の証明。直接の子が回収済みなだけでは作れない（プロセスグループの全員が消えたことまで要る）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitProof {
+    /// 子が頭だったプロセスグループの ID。
+    pub process_group: u32,
+    /// そのグループに、子孫を含むプロセスが1つも残っていないと確かめた。
+    pub descendants_gone: bool,
+}
+
 /// 監督者が OS から観測した、子の状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Observation {
-    /// まだ動いている（書き込み能力が残り得る）。
+    /// まだ動いている、または終わりを子孫まで確かめられない（書き込み能力が残り得る）。
     Alive,
-    /// 終了して回収した（子とプロセスグループを含む）。
-    ExitedAndReaped,
-    /// 終了していないが、書き込み能力の失効を監督側が証明できる。
+    /// 終了して回収した。プロセスグループと子孫の終了の確認結果を伴う。
+    ExitedAndReaped(ExitProof),
+    /// 終了していないが、書き込み能力の失効を監督側が証明できる（今の監督者は出さない。
+    /// 子孫の確認がないので、これだけでは安全の証拠にしない）。
     WriteRevoked,
 }
 
@@ -107,19 +117,21 @@ pub struct BotStopEvidence {
     pub scope_digest: String,
     pub op: StopOp,
     pub result: StopResult,
-    /// 子と派生ジョブまで確かめた範囲。
+    /// 実終了の証明にあたるプロセスグループの ID（`ExitedAndReaped` のとき）。
+    pub process_group: Option<u32>,
+    /// 子孫を含む終了を、監督者が確かめた結果。
     pub children_checked: bool,
     /// 残存能力・未確認の理由。
     pub unknown_reason: Option<String>,
 }
 
 impl BotStopEvidence {
-    /// 書き込み能力がないと確認できた証拠か。`InterruptAcknowledged` と `Unknown` は含めない。
+    /// 書き込み能力がないと確認できた証拠か。実終了で、プロセスグループの ID と子孫を含む終了の確認結果が
+    /// そろっているものだけ。`InterruptAcknowledged`・`WriteRevoked`・`Unknown` は含めない。
     pub fn proves_no_write(&self) -> bool {
-        matches!(
-            self.result,
-            StopResult::ExitedAndReaped | StopResult::WriteRevoked
-        ) && self.children_checked
+        self.result == StopResult::ExitedAndReaped
+            && self.process_group.is_some()
+            && self.children_checked
     }
 }
 
@@ -141,8 +153,16 @@ struct Entry {
     generation: u64,
 }
 
+/// 実終了を確かめて登録を外した実行。同じ世代への後の確認には、この証明で答える。
+struct Retired {
+    generation: u64,
+    scope_digest: String,
+    proof: ExitProof,
+}
+
 struct Registry {
     entries: HashMap<String, Entry>,
+    retired: HashMap<String, Retired>,
     /// 実行IDごとに次の世代。登録を消しても使い回さない。
     next_generation: HashMap<String, u64>,
     closed: bool,
@@ -162,6 +182,7 @@ impl StopPort {
             service_boot: Arc::new(std::sync::atomic::AtomicU64::new(service_boot)),
             registry: Arc::new(Mutex::new(Registry {
                 entries: HashMap::new(),
+                retired: HashMap::new(),
                 next_generation: HashMap::new(),
                 closed: false,
             })),
@@ -209,6 +230,7 @@ impl StopPort {
             execution_generation: generation,
             service_boot: self.service_boot(),
         };
+        registry.retired.remove(&registration.execution_id);
         registry.entries.insert(
             registration.execution_id.clone(),
             Entry {
@@ -219,12 +241,33 @@ impl StopPort {
         Ok(registered)
     }
 
-    /// 登録を消す（実行が終わって回収済みのとき）。世代は使い回さない。
+    /// 登録を消す（試験用。実終了の証明を残さない）。世代は使い回さない。
     pub fn forget(&self, execution_id: &str) {
         self.lock().entries.remove(execution_id);
     }
 
-    /// 登録されている実行（実行ID、世代、役割、区画 digest）。
+    /// 実終了（プロセスグループと子孫の消滅）を確かめて登録を外す。あとで同じ世代の確認が来たら、この証明で
+    /// 答える。子孫まで確かめていない証明は受けない（登録を残す）。
+    pub fn retire(&self, execution_id: &str, proof: ExitProof) -> bool {
+        if !proof.descendants_gone {
+            return false;
+        }
+        let mut registry = self.lock();
+        let Some(entry) = registry.entries.remove(execution_id) else {
+            return false;
+        };
+        registry.retired.insert(
+            execution_id.to_string(),
+            Retired {
+                generation: entry.generation,
+                scope_digest: entry.registration.scope_digest,
+                proof,
+            },
+        );
+        true
+    }
+
+    /// 登録されている実行（実行ID、世代、役割、区画 digest）。外した実行は含めない。
     pub fn registered(&self) -> Vec<(Registered, String, String)> {
         let registry = self.lock();
         let mut all: Vec<_> = registry
@@ -246,6 +289,25 @@ impl StopPort {
         all
     }
 
+    /// 登録中と、実終了を確かめて外した実行（役割は `retired`）。停止の確認の相手の逆引き用。
+    pub fn known(&self) -> Vec<(Registered, String, String)> {
+        let mut all = self.registered();
+        let registry = self.lock();
+        all.extend(registry.retired.iter().map(|(id, retired)| {
+            (
+                Registered {
+                    execution_id: id.clone(),
+                    execution_generation: retired.generation,
+                    service_boot: self.service_boot(),
+                },
+                "retired".to_string(),
+                retired.scope_digest.clone(),
+            )
+        }));
+        all.sort_by(|a, b| a.0.execution_id.cmp(&b.0.execution_id));
+        all
+    }
+
     /// 停止要求を出し、`deadline`（要求受付の時刻 + [`STOP_DEADLINE`]）までに届く証拠を待つ。
     ///
     /// runtime の Mutex は取らない。登録表のロックは監督者を引くあいだだけ持つ。監督者の操作は別のスレッドで
@@ -257,6 +319,34 @@ impl StopPort {
     ) -> Result<BotStopEvidence, StopError> {
         let supervisor = {
             let registry = self.lock();
+            if let Some(retired) = registry.retired.get(&request.execution_id)
+                && !registry.entries.contains_key(&request.execution_id)
+            {
+                if retired.generation != request.execution_generation
+                    || self.service_boot() != request.service_boot
+                    || retired.scope_digest != request.scope_digest
+                {
+                    return Err(StopError::Mismatch(
+                        "実行世代・起動世代・区画 digest が登録と違う".into(),
+                    ));
+                }
+                if request.op == StopOp::Interrupt {
+                    return Err(StopError::NotRegistered(request.execution_id.clone()));
+                }
+                return Ok(BotStopEvidence {
+                    request_id: request.request_id,
+                    stop_generation: request.stop_generation,
+                    execution_id: request.execution_id,
+                    execution_generation: request.execution_generation,
+                    service_boot: request.service_boot,
+                    scope_digest: request.scope_digest,
+                    op: request.op,
+                    result: StopResult::ExitedAndReaped,
+                    process_group: Some(retired.proof.process_group),
+                    children_checked: retired.proof.descendants_gone,
+                    unknown_reason: None,
+                });
+            }
             let entry = registry
                 .entries
                 .get(&request.execution_id)
@@ -277,9 +367,8 @@ impl StopPort {
         }
         let (sender, completion) = mpsc::channel::<BotStopEvidence>();
         let sent = request.clone();
-        let children_checked = true;
         thread::spawn(move || {
-            let (result, reason) = run(&*supervisor, sent.op);
+            let (result, proof, reason) = run(&*supervisor, sent.op);
             let evidence = BotStopEvidence {
                 request_id: sent.request_id,
                 stop_generation: sent.stop_generation,
@@ -289,7 +378,8 @@ impl StopPort {
                 scope_digest: sent.scope_digest,
                 op: sent.op,
                 result,
-                children_checked,
+                process_group: proof.map(|p| p.process_group),
+                children_checked: proof.is_some_and(|p| p.descendants_gone),
                 unknown_reason: reason,
             };
             // 受け手が期限で去っていれば送れないが、それでよい。
@@ -315,18 +405,21 @@ impl StopPort {
     }
 }
 
-fn run(supervisor: &dyn Supervisor, op: StopOp) -> (StopResult, Option<String>) {
+type Outcome = (StopResult, Option<ExitProof>, Option<String>);
+
+fn run(supervisor: &dyn Supervisor, op: StopOp) -> Outcome {
     match op {
         StopOp::Interrupt => match supervisor.interrupt() {
             Ok(()) => (
                 StopResult::InterruptAcknowledged,
+                None,
                 Some("中断の受付だけで、書き込み能力の失効は未確認".into()),
             ),
-            Err(error) => (StopResult::Unknown, Some(error)),
+            Err(error) => (StopResult::Unknown, None, Some(error)),
         },
         StopOp::Terminate => {
             if let Err(error) = supervisor.terminate_and_reap() {
-                return (StopResult::Unknown, Some(error));
+                return (StopResult::Unknown, None, Some(error));
             }
             observed(supervisor.observe())
         }
@@ -334,13 +427,21 @@ fn run(supervisor: &dyn Supervisor, op: StopOp) -> (StopResult, Option<String>) 
     }
 }
 
-fn observed(observation: Observation) -> (StopResult, Option<String>) {
+fn observed(observation: Observation) -> Outcome {
     match observation {
-        Observation::ExitedAndReaped => (StopResult::ExitedAndReaped, None),
-        Observation::WriteRevoked => (StopResult::WriteRevoked, None),
+        Observation::ExitedAndReaped(proof) if proof.descendants_gone => {
+            (StopResult::ExitedAndReaped, Some(proof), None)
+        }
+        Observation::ExitedAndReaped(proof) => (
+            StopResult::Unknown,
+            Some(proof),
+            Some("直接の子は回収したが、子孫を含むグループの終了を確かめていない".into()),
+        ),
+        Observation::WriteRevoked => (StopResult::WriteRevoked, None, None),
         Observation::Alive => (
             StopResult::Unknown,
-            Some("プロセスが生きていて、書き込み能力の失効を証明できない".into()),
+            None,
+            Some("プロセスが生きていて（または子孫の終了を確かめられず）、書き込み能力の失効を証明できない".into()),
         ),
     }
 }
@@ -359,6 +460,12 @@ pub fn scope_digest(parts: &[&str]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+
+/// 試験用の監督者が返す、子孫まで確かめた実終了の証明。
+pub const FAKE_PROOF: ExitProof = ExitProof {
+    process_group: 4242,
+    descendants_gone: true,
+};
 
 /// 試験用の監督者。実プロセスなしで、観測の結果と待ち時間を決められる。
 pub struct FakeSupervisor {
@@ -379,7 +486,7 @@ impl FakeSupervisor {
         Arc::new(Self {
             state: Mutex::new(FakeState {
                 observation: Observation::Alive,
-                after_terminate: Observation::ExitedAndReaped,
+                after_terminate: Observation::ExitedAndReaped(FAKE_PROOF),
                 delay: Duration::ZERO,
                 interrupts: 0,
                 terminations: 0,
@@ -389,7 +496,7 @@ impl FakeSupervisor {
 
     pub fn exited() -> Arc<Self> {
         let fake = Self::alive();
-        fake.set_observation(Observation::ExitedAndReaped);
+        fake.set_observation(Observation::ExitedAndReaped(FAKE_PROOF));
         fake
     }
 
@@ -543,6 +650,38 @@ mod tests {
         assert_eq!(done.result, StopResult::ExitedAndReaped);
         assert!(done.proves_no_write());
         assert_eq!((fake.interrupts(), fake.terminations()), (1, 1));
+    }
+
+    /// 直接の子を回収しただけ（子孫の消滅を確かめていない）では、証拠にならない。
+    #[test]
+    fn a_reaped_child_without_the_descendant_check_is_not_proof() {
+        let port = StopPort::new(1);
+        let fake = FakeSupervisor::alive();
+        let weak = Observation::ExitedAndReaped(ExitProof {
+            process_group: 7,
+            descendants_gone: false,
+        });
+        fake.set_after_terminate(weak);
+        let reg = port.register(registration("s1", fake)).unwrap();
+        let digest = scope_digest(&["/work", "s1"]);
+        let evidence = port
+            .request(request(&reg, &digest, StopOp::Terminate), soon())
+            .unwrap();
+        assert_eq!(evidence.result, StopResult::Unknown);
+        assert!(!evidence.proves_no_write());
+        // 証明を持たない書込み失効も、単独では証拠にならない。
+        let revoked = FakeSupervisor::exited();
+        revoked.set_observation(Observation::WriteRevoked);
+        let reg = port.register(registration("s2", revoked)).unwrap();
+        let digest = scope_digest(&["/work", "s2"]);
+        let evidence = port
+            .request(request(&reg, &digest, StopOp::CapabilityCheck), soon())
+            .unwrap();
+        assert_eq!(evidence.result, StopResult::WriteRevoked);
+        assert!(!evidence.proves_no_write());
+        // 子孫を確かめていない証明では、登録を外さない。
+        assert!(!port.retire("s1", ExitProof { process_group: 7, descendants_gone: false }));
+        assert_eq!(port.registered().len(), 2);
     }
 
     #[test]

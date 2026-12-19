@@ -508,6 +508,12 @@ impl CliLauncher for ProcessCliLauncher {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         drop_inherited_env(&mut command, inherited_session_env(std::env::vars_os()));
+        // サービスの PC の子は自分のプロセスグループの頭にする。停止（#773）が子孫まで終わりを確かめ、止められる
+        // ように（pgid は子の pid）。別の端末の ssh は、先の子孫を見られないので起こさない。
+        #[cfg(unix)]
+        if spec.remote.is_none() {
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        }
         let mut child = command.spawn().map_err(|error| {
             let program = match &spec.remote {
                 Some(remote) => format!("{} の {}", remote.host, remote.program),
@@ -526,6 +532,7 @@ impl CliLauncher for ProcessCliLauncher {
             ))
         })?;
         let pid = child.id();
+        let group = (cfg!(unix) && spec.remote.is_none()).then_some(pid);
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -536,6 +543,7 @@ impl CliLauncher for ProcessCliLauncher {
             stdin: ProcessCliWriter {
                 child,
                 stdin: Some(stdin),
+                group,
             },
             stdout: ProcessCliReader {
                 stdout: BufReader::new(stdout),
@@ -590,6 +598,8 @@ fn process_exit(status: ExitStatus) -> ProcessExit {
 pub struct ProcessCliWriter {
     child: Child,
     stdin: Option<ChildStdin>,
+    /// 子が頭のプロセスグループ（サービスの PC で起こしたときだけ。別の端末の ssh は、先の子孫を見られない）。
+    group: Option<u32>,
 }
 
 impl CliWriter for ProcessCliWriter {
@@ -626,6 +636,62 @@ impl CliWriter for ProcessCliWriter {
 
     fn wait(&mut self) -> Result<ProcessExit, AgentError> {
         self.child.wait().map(process_exit).map_err(io_error)
+    }
+
+    fn process_group(&self) -> Option<u32> {
+        self.group
+    }
+
+    fn kill_group(&mut self) -> Result<(), AgentError> {
+        if let Some(group) = self.group {
+            group::kill(group);
+        }
+        self.kill()
+    }
+
+    fn group_empty(&self) -> Option<bool> {
+        self.group.and_then(group::is_empty)
+    }
+}
+
+/// プロセスグループの操作（unix だけ）。
+mod group {
+    #[cfg(unix)]
+    pub(super) fn kill(group: u32) {
+        use rustix::process::{Pid, Signal, getpgrp, kill_process_group};
+        // 0 や 1、サービス自身のグループには送らない。
+        let Some(pid) = i32::try_from(group).ok().and_then(Pid::from_raw) else {
+            return;
+        };
+        if group <= 1 || pid == getpgrp() {
+            return;
+        }
+        let _ = kill_process_group(pid, Signal::KILL);
+    }
+
+    /// グループに1つでもプロセス（ゾンビを含む）が残っているか。送り先がない（ESRCH）ときだけ空と言う。
+    #[cfg(unix)]
+    pub(super) fn is_empty(group: u32) -> Option<bool> {
+        use rustix::io::Errno;
+        use rustix::process::{Pid, getpgrp, test_kill_process_group};
+        let pid = i32::try_from(group).ok().and_then(Pid::from_raw)?;
+        if group <= 1 || pid == getpgrp() {
+            return None;
+        }
+        match test_kill_process_group(pid) {
+            Ok(()) => Some(false),
+            Err(Errno::SRCH) => Some(true),
+            // 送る権限がない＝別の持ち主のプロセスがいる。空とは言えない。
+            Err(_) => Some(false),
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn kill(_: u32) {}
+
+    #[cfg(not(unix))]
+    pub(super) fn is_empty(_: u32) -> Option<bool> {
+        None
     }
 }
 

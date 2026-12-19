@@ -737,6 +737,13 @@ impl Service {
         let restore = lock(&self.bot.restore).clone();
         let restored = restore.map_or(Ok(()), |hook| hook());
         // Resuming → Running（失敗なら Paused に戻り、フェンスは開けない）。
+        // ロックの取得順は「起動の門（launch_gate）→ 直列化（bot.lock）」に統一する（`bot_do_pause` と同じ）。
+        // 逆順で取ると、停止と再開が重なったときに互いを待ってデッドロックする。
+        let launches = self
+            .bot
+            .launch_gate
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _serial = lock(&self.bot.lock);
         let (mut state, current) = self.bot_read().map_err(internal)?;
         if current != revision {
@@ -751,11 +758,6 @@ impl Service {
             actor: &label,
             origin,
         };
-        let launches = self
-            .bot
-            .launch_gate
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let outcome = machine::finish_resume(&mut state, &ctx, restored);
         let audits = match outcome {
             machine::Resumed::Running(audits) => audits,
@@ -967,8 +969,12 @@ impl Service {
 
     // ---- 停止の進行 ----
 
-    /// bot 所有の実行（統括 dot と、dot が割り当てた作業）のうち、いま動いているもの。
-    pub(super) fn bot_owned_live(&self) -> Result<Vec<(String, BotScope)>, ApiError> {
+    /// bot 所有の実行（統括 dot と、dot が割り当てた作業）のうち、いま動いているもの。`still_registered` は
+    /// 監督にまだ登録されている実行ID。保存上は終わっていても、実終了を確かめるまでは動いているものとして数える。
+    pub(super) fn bot_owned_live(
+        &self,
+        still_registered: &HashSet<String>,
+    ) -> Result<Vec<(String, BotScope)>, ApiError> {
         let (sessions, bindings) = {
             let inner = lock(&self.inner);
             let state = inner.store.state()?;
@@ -977,8 +983,9 @@ impl Service {
         let workers = lock(&self.dot_workers);
         let mut found = Vec::new();
         for session in sessions {
-            let live =
-                !super::super::is_ended(session.state) && session.state != SessionState::Unknown;
+            let live = (!super::super::is_ended(session.state)
+                && session.state != SessionState::Unknown)
+                || still_registered.contains(&session.id.0);
             if !live || !matches!(session.ownership, Ownership::Owned(_)) {
                 continue;
             }
@@ -1036,11 +1043,30 @@ impl Service {
         let deadline = Instant::now() + STOP_DEADLINE;
 
         // 1. 実行：登録表の逆引きで、書込み能力の失効（実終了）を実測する。runtime の Mutex は使わない。
+        // 対象は、動いている bot 所有の実行と、監督にまだ登録されている実行、前の確認で未確認のまま残った
+        // 項目の実行。保存上の状態が「終わり」になったこと（ライブ一覧から消えたこと）では確定しない。
         let mut facts: Vec<Fact> = Vec::new();
-        let live = self.bot_owned_live()?;
-        let live_ids: HashSet<&str> = live.iter().map(|(id, _)| id.as_str()).collect();
         let port = self.bot_port();
-        for (execution, scope) in &live {
+        let registered_ids: HashSet<String> = port
+            .as_ref()
+            .map(|p| {
+                p.registered()
+                    .into_iter()
+                    .map(|(r, _, _)| r.execution_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut targets = self.bot_owned_live(&registered_ids)?;
+        for item in &state0.items {
+            if item.kind == ItemKind::Execution
+                && item.status == ItemStatus::Open
+                && item.origin_generation == stop
+                && !targets.iter().any(|(id, _)| *id == item.reference)
+            {
+                targets.push((item.reference.clone(), item.scope.clone()));
+            }
+        }
+        for (execution, scope) in &targets {
             let outcome = self.bot_probe(port.as_ref(), execution, stop, deadline);
             facts.push(Fact::Execution {
                 reference: execution.clone(),
@@ -1102,20 +1128,6 @@ impl Service {
                 }
             }
         }
-        let resolved: Vec<String> = state
-            .items
-            .iter()
-            .filter(|i| {
-                i.kind == ItemKind::Execution
-                    && i.status == ItemStatus::Open
-                    && i.origin_generation == stop
-                    && !live_ids.contains(i.reference.as_str())
-            })
-            .map(|i| i.id.clone())
-            .collect();
-        for id in resolved {
-            machine::resolve_item(&mut state, &id);
-        }
         for (row, verdict) in ledger {
             self.bot_apply_ledger(&mut state, &ctx, stop, row, verdict, &mut docs);
         }
@@ -1145,8 +1157,9 @@ impl Service {
                 detail: "停止ポートが未配線で、対象の停止証拠を得られない".into(),
             };
         };
+        // 実終了を確かめて外した実行（証明を残してある）も引く。
         let registered = port
-            .registered()
+            .known()
             .into_iter()
             .find(|(registered, _, _)| registered.execution_id == execution);
         let Some((registered, _, digest)) = registered else {
@@ -1369,7 +1382,7 @@ impl Service {
     }
 
     fn bot_scope_of(&self, execution: &str) -> BotScope {
-        self.bot_owned_live()
+        self.bot_owned_live(&HashSet::new())
             .ok()
             .and_then(|all| all.into_iter().find(|(id, _)| id == execution))
             .map(|(_, scope)| scope)
@@ -1450,7 +1463,7 @@ impl Service {
                     ));
                 }
                 let grant = Grant {
-                    grant_id: format!("grant-{}", self.bot_next_counter()),
+                    grant_id: self.bot_next_id("grant"),
                     subject,
                     operation,
                     issued_by: label.clone(),
@@ -1486,7 +1499,7 @@ impl Service {
             BotOperation::IssueReadDelegation => {
                 let token = random_hex(24)?;
                 let delegation = ReadDelegation {
-                    delegation_id: format!("delegation-{}", self.bot_next_counter()),
+                    delegation_id: self.bot_next_id("delegation"),
                     issuer: label.clone(),
                     target: "this-instance".into(),
                     scope: READ_DELEGATION_SCOPE.into(),
@@ -1551,6 +1564,16 @@ impl Service {
 
     pub(super) fn bot_next_counter(&self) -> u64 {
         self.bot.counter.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 承認・grant・委任の ID。連番は再起動で 0 に戻るので、再起動ごとに必ず増える起動世代（`bot_service_boots`）を
+    /// 含める。再起動の前後で同じ ID にならず、SQLite の上書き（`ON CONFLICT`）で既存行を壊さない。
+    pub(super) fn bot_next_id(&self, prefix: &str) -> String {
+        format!(
+            "{prefix}-{:012}-{}",
+            self.bot_boot_generation(),
+            self.bot_next_counter()
+        )
     }
 
     /// 閲覧委任のトークンを、ツール呼出しごとに照合する（`/mcp-duet` の `bot_control_status`）。

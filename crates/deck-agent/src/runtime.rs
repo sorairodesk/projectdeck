@@ -12,7 +12,7 @@ use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, 
 
 use crate::{
     AgentError, AgentRuntime, CliChild, CliLauncher, CliReader, CliWriter, ExecutorSession,
-    ImageInput, LaunchSpec, Observation, PermissionDecision, ProcessCliLauncher, ProcessExit,
+    ExitProof, ImageInput, LaunchSpec, Observation, PermissionDecision, ProcessCliLauncher, ProcessExit,
     Registration, SessionOutput, StartFrom, StartedSession, StopPort, Supervisor, scope_digest,
 };
 
@@ -112,7 +112,9 @@ where
         Ok(value)
     }
 
-    fn shutdown(&self, handle: Handle<L::Writer>) -> Result<(), AgentError> {
+    /// 子を終わらせて回収する。直接の子の回収に加え、プロセスグループの全員が消えたことまで確かめた
+    /// 結果（実終了の証明）も返す。確かめられなかったときは `None`。
+    fn shutdown(&self, handle: Handle<L::Writer>) -> (Result<(), AgentError>, Option<ExitProof>) {
         let busy = {
             let mut machine = lock(&handle.machine);
             machine.set_closing();
@@ -120,8 +122,8 @@ where
         };
         if busy {
             // stdin を閉じるだけだと今のターンの終わりを待つので、先に止める。
-            let out = lock(&handle.machine).interrupt(&new_uuid()?, now());
-            if let Ok(out) = out {
+            let out = new_uuid().map(|id| lock(&handle.machine).interrupt(&id, now()));
+            if let Ok(Ok(out)) = out {
                 emit(&self.events, out.events, out.spans);
                 // 書けなくても、このあと閉じるか止める。
                 let _ = write_lines(&handle.stdin, &out.replies);
@@ -129,6 +131,12 @@ where
         }
         let closed = lock(&handle.stdin).close_stdin();
         let exit = reap(&handle.stdin, self.close_grace);
+        // 子が残した子孫も止めて、グループが空になるまで確かめる。
+        let proof = if exit.is_ok() {
+            settle_group(&handle.stdin, self.close_grace)
+        } else {
+            None
+        };
         // 残りの出力を読み終えるのを少し待つ。子プロセスの子が stdout を開いたままのことがあるので、
         // 無期限には待たない。
         let deadline = Instant::now() + self.close_grace;
@@ -138,7 +146,7 @@ where
         let code = exit.as_ref().ok().and_then(|exit| exit.code);
         let out = lock(&handle.machine).exit(code, now());
         emit(&self.events, out.events, out.spans);
-        closed.and(exit.map(|_| ()))
+        (closed.and(exit.map(|_| ())), proof)
     }
 }
 
@@ -274,12 +282,13 @@ where
             .sessions
             .remove(session)
             .ok_or_else(|| AgentError::NotOwned(session.clone()))?;
-        let closed = self.shutdown(handle);
-        // 回収まで済ませたセッションは登録から外す（失敗したときは、未確認のまま残す）。
+        let (closed, proof) = self.shutdown(handle);
+        // 回収し、プロセスグループの全員が消えたことまで確かめたセッションだけ登録から外す。直接の子が
+        // 回収済みなだけでは外さない（未確認のまま残し、停止の確認が子孫まで見る）。
         if closed.is_ok()
-            && let Some(port) = &self.stop_port
+            && let (Some(port), Some(proof)) = (&self.stop_port, proof)
         {
-            port.forget(&session.0);
+            port.retire(&session.0, proof);
         }
         closed
     }
@@ -333,14 +342,24 @@ impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
             // 終わっていれば kill は要らない。失敗しても、回収できたかを下の wait で決める。
             let _ = child.kill();
         }
-        reap(&self.stdin, self.grace)
+        reap(&self.stdin, self.grace).map_err(|e| e.to_string())?;
+        // 直接の子の回収だけでは終わりにしない。子孫を含むグループが空になるまで確かめる。
+        settle_group(&self.stdin, self.grace)
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .ok_or_else(|| "プロセスグループの全員の終了を確かめられない".to_string())
     }
 
     fn observe(&self) -> Observation {
-        match lock(&self.stdin).try_wait() {
-            Ok(Some(_)) => Observation::ExitedAndReaped,
+        let mut child = lock(&self.stdin);
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            return Observation::Alive;
+        }
+        // 直接の子が回収済みでも、グループの ID と、子孫を含む消滅の確認がそろうまで「終了」にしない。
+        match (child.process_group(), child.group_empty()) {
+            (Some(process_group), Some(true)) => Observation::ExitedAndReaped(ExitProof {
+                process_group,
+                descendants_gone: true,
+            }),
             _ => Observation::Alive,
         }
     }
@@ -377,6 +396,30 @@ fn emit(sinks: &Sinks, new: Vec<DeckEvent>, spans: Vec<TraceSpan>) {
 fn write_lines<W: CliWriter>(stdin: &Mutex<W>, lines: &[String]) -> Result<(), AgentError> {
     let mut stdin = lock(stdin);
     lines.iter().try_for_each(|line| stdin.write_line(line))
+}
+
+/// プロセスグループの全員（子孫を含む）を止め、空になるまで `grace` 待つ。空と確かめられたときだけ証明を返す
+/// （グループを持たない子や、確かめられない子は `None`）。待つ間はロックを持たない。
+fn settle_group<W: CliWriter>(stdin: &Mutex<W>, grace: Duration) -> Option<ExitProof> {
+    let process_group = lock(stdin).process_group()?;
+    let deadline = Instant::now() + grace;
+    loop {
+        match lock(stdin).group_empty() {
+            Some(true) => {
+                return Some(ExitProof {
+                    process_group,
+                    descendants_gone: true,
+                });
+            }
+            None => return None,
+            Some(false) => {}
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let _ = lock(stdin).kill_group();
+        thread::sleep(POLL);
+    }
 }
 
 /// 終わりを待って回収する。`grace` を過ぎたら kill する。待つ間はロックを持たない。

@@ -339,6 +339,19 @@ pub trait CliWriter: Send {
     fn try_wait(&mut self) -> Result<Option<ProcessExit>, AgentError>;
     /// 終わるまで待つ。
     fn wait(&mut self) -> Result<ProcessExit, AgentError>;
+    /// 子が頭のプロセスグループ（起動時に自分のグループにしたもの）。持たない実装は `None`
+    /// （子孫の終了を確かめられないので、停止の証拠は作れない。#773）。
+    fn process_group(&self) -> Option<u32> {
+        None
+    }
+    /// プロセスグループの全員（子孫を含む）をすぐ終わらせる。グループを持たない実装は直接の子だけ。
+    fn kill_group(&mut self) -> Result<(), AgentError> {
+        self.kill()
+    }
+    /// グループにプロセスが1つも残っていないか（回収前のゾンビも「残っている」）。`None` は確かめられない。
+    fn group_empty(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// 子プロセスの stdout。

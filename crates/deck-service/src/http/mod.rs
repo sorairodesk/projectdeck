@@ -106,7 +106,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
                             headers: HeaderMap,
                             body: Body| async move {
             let mod_origin_only = mod_origin_only.is_some();
-            let authenticated = authenticated.is_some();
+            let authenticated = authenticated.map(|Extension(principal)| principal);
             let params: Vec<String> = params.iter().map(|(_, v)| v.to_string()).collect();
             if route == Route::State(StateRoute::StreamEvents) {
                 return state::stream_events(service, &uri, &headers)
@@ -152,7 +152,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
                     headers: &headers,
                     payload: &body,
                     mod_origin_only,
-                    authenticated,
+                    authenticated: authenticated.as_ref(),
                 };
                 dispatch(&service, route, &req)
             })
@@ -1035,7 +1035,7 @@ struct Req<'a> {
     /// 内部の文を見せない。
     mod_origin_only: bool,
     /// トークンか Tailscale の利用者の見出しで認証できた要求（[`auth::Authenticated`]）。
-    authenticated: bool,
+    authenticated: Option<&'a auth::Authenticated>,
 }
 
 fn dispatch(service: &Arc<Service>, route: Route, req: &Req) -> Result<Response, ApiError> {

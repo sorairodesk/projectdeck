@@ -452,7 +452,7 @@ impl Service {
         now: Timestamp,
     ) -> Result<Approval, ApiError> {
         let mut approval = Approval {
-            approval_id: format!("approval-{}", self.bot_next_counter()),
+            approval_id: self.bot_next_id("approval"),
             kind,
             owner: owner.to_string(),
             issued_at: now,
