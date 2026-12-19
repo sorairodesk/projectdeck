@@ -669,6 +669,11 @@ pub(crate) fn now() -> Timestamp {
     Timestamp::from_unix_secs(secs).expect("OS の時計は RFC 3339 の範囲内")
 }
 
+/// 新しいセッションの ID。起動の前に ID を決めて保存したい呼び出し側（起動元の記録、#773）が使う。
+pub fn new_session_id() -> Result<SessionId, AgentError> {
+    new_uuid().map(SessionId)
+}
+
 /// 乱数の UUID（v4）。`claude --session-id` は UUID だけを受ける。
 pub(crate) fn new_uuid() -> Result<String, AgentError> {
     let mut bytes = [0u8; 16];

@@ -602,7 +602,7 @@ impl Service {
         prompt: Option<String>,
         own: Chosen,
     ) -> Result<SessionResponse, ApiError> {
-        self.start_new_on(runtime, role, targets, prompt, own, None)
+        self.start_new_on(runtime, role, targets, prompt, own, None, None)
     }
 
     /// [`Service::start_new`] の、作業用のセッションを起こすホストを選べるもの（`host`、bot が選ぶ）。
@@ -614,6 +614,7 @@ impl Service {
         prompt: Option<String>,
         own: Chosen,
         host: Option<&WorkHostChoice>,
+        bot_origin: Option<&CoordinatorId>,
     ) -> Result<SessionResponse, ApiError> {
         let primary = targets.first().ok_or_else(|| internal("紐づけ先がない"))?;
         {
@@ -738,6 +739,12 @@ impl Service {
             .effort
             .or(project.effort)
             .or_else(|| defaults.and_then(|h| h.work_effort));
+        // bot が起こすセッションは、最初に動く前に ID を決めて起動元を保存する（#773）。保存できなければ起動しない。
+        if let Some(dot) = bot_origin {
+            let id = deck_agent::new_session_id().map_err(agent_error)?;
+            self.persist_bot_origin(&id, dot)?;
+            spec.session_id = Some(id);
+        }
         let response = self.launch(runtime, spec, targets, own, harness, Some(source))?;
         // 「今回だけ」は、始められてから使い切る。
         if let Some(once) = once {

@@ -1701,10 +1701,11 @@ impl Service {
                         effort: *effort,
                     },
                     host.as_ref(),
+                    // 起動元（bot）は、最初に動く前に保存する。
+                    requester,
                 )?;
                 if let Some(dot) = requester {
                     self.assign_worker(&response.session.id, dot);
-                    self.record_bot_origin(&response.session, dot);
                 }
                 self.remember_decided(&response.session.id, &decided_from, &state, &work);
                 Ok(done(json!({ "session": response.session.id })))

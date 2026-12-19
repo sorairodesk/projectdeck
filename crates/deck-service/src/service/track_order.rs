@@ -498,15 +498,18 @@ impl Service {
             BindingTarget::Work(work.clone()),
             BindingTarget::Track(track.id.clone()),
         ];
-        match self.start_new(
+        let origin = self.project_dot_origin(&track.project);
+        match self.start_new_on(
             runtime,
             SessionRole::Work,
             targets,
             Some(prompt.clone()),
             Chosen::default(),
+            None,
+            origin.as_ref(),
         ) {
             Ok(response) => {
-                self.assign_started_project_dot(&response.session, &track.project);
+                self.assign_project_dot(&response.session.id, &track.project);
                 self.remember_decided(&response.session.id, &prompt, state, &work);
                 AutoStarted {
                     at,

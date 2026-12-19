@@ -636,21 +636,22 @@ impl Service {
 
     /// bot（dot）が起こしたセッションの起動元を保存する（#773）。再起動のあと、停止中の再提示を抑える対象
     /// （bot 所有）を、役割ではなく起動元で決めるため。手動で起こしたセッションは記録しない。
-    pub(super) fn record_bot_origin(&self, session: &deck_api::AgentSession, dot: &CoordinatorId) {
+    ///
+    /// **起動の前に**保存する。保存できなければ起動しない（bot 所有を判別できないセッションを作らない）。
+    /// 起こさなかった ID の行が残っても、その ID のセッションはないので影響しない。
+    pub(super) fn persist_bot_origin(
+        &self,
+        session: &SessionId,
+        dot: &CoordinatorId,
+    ) -> Result<(), ApiError> {
         let origin = super::restart_permission::SessionOrigin {
-            session: session.id.0.clone(),
+            session: session.0.clone(),
             bot: Some(dot.0.clone()),
-            provider: serde_json::to_value(session.provider).unwrap_or_default(),
+            provider: serde_json::to_value(deck_api::Provider::ClaudeCode).unwrap_or_default(),
         };
-        let Ok(body) = serde_json::to_string(&origin) else {
-            return;
-        };
-        if let Err(error) = self.bot_write_session_origin(&session.id.0, body) {
-            eprintln!(
-                "deck-service: セッションの起動元を保存できない: {}",
-                error.message
-            );
-        }
+        let body = serde_json::to_string(&origin)
+            .map_err(|error| super::internal(format!("起動元を書き出せない: {error}")))?;
+        self.bot_write_session_origin(&session.0, body)
     }
 
     /// Deck が自動で始めた作業のセッションを、その企画の dot の worker にする。企画の dot がまだなければ
@@ -666,17 +667,10 @@ impl Service {
         }
     }
 
-    /// `assign_project_dot` のうち、Deck が新しく起こしたセッション。起動元を bot として保存する。
-    pub(super) fn assign_started_project_dot(
-        &self,
-        session: &deck_api::AgentSession,
-        project: &ProjectId,
-    ) {
-        self.assign_project_dot(&session.id, project);
+    /// Deck が自動で起こす作業の起動元になる、企画の dot。dot がまだなければ `None`（手動と同じ扱い）。
+    pub(super) fn project_dot_origin(&self, project: &ProjectId) -> Option<CoordinatorId> {
         let dot = crate::coordinator::coordinator_id(project);
-        if lock(&self.dots).contains_key(&dot) {
-            self.record_bot_origin(session, &dot);
-        }
+        lock(&self.dots).contains_key(&dot).then_some(dot)
     }
 
     /// サービスを止める前に、ターンの途中のセッションと、待機中の作業セッションを残す。`shutdown` から、

@@ -271,8 +271,12 @@ impl<R: AgentRuntime> ProcessPool<R> {
         let id = match &spec.start {
             StartFrom::Resume(id) => id.clone(),
             StartFrom::New | StartFrom::Fork(_) => {
-                // 起こす前に記録と紐づけを作るので、ID を先に決める。
-                let id = SessionId(new_uuid()?);
+                // 起こす前に記録と紐づけを作るので、ID を先に決める。呼び出し側が先に決めていれば（起動元を
+                // 起動前に保存するため、#773）それを使う。
+                let id = match spec.session_id.take() {
+                    Some(id) => id,
+                    None => SessionId(new_uuid()?),
+                };
                 spec.session_id = Some(id.clone());
                 id
             }

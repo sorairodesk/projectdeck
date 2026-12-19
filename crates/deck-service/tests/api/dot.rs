@@ -4981,3 +4981,58 @@ async fn an_irreversible_ask_without_a_rollback_is_never_passed_and_is_asked_aga
         "{told:?}"
     );
 }
+
+/// bot（dot）が起こす作業の起動元は、最初に動く前に保存する（#773）。起こしたセッションの ID は起動の前に決まり、
+/// その行が保存されている。利用者が手で起こしたセッション（同じプロバイダー）には起動元の行を作らない。
+#[tokio::test]
+async fn a_bot_started_session_has_its_origin_saved_before_it_runs() {
+    use deck_store::{BotControlStore, BotTable};
+    let location = |dir: &tempfile::TempDir| StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, manual) = {
+        let (h, app) = dot_harness(SqliteStore::open(location(&dir)).unwrap()).await;
+        let track = card_of(&h.state().await, 1).track.id.0;
+        let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+        let started = written(&app, "start_track_session", start).await;
+        let worker = SessionId(started["session"].as_str().unwrap().into());
+        // 起動に渡した ID が、保存した起動元の ID と同じ（起動の前に ID を決めている）。
+        let Some(RuntimeCall::Start(spec)) = h.runtime.calls().pop() else {
+            panic!("起動していない");
+        };
+        assert_eq!(spec.session_id.as_ref(), Some(&worker));
+        let manual = h.start(SessionRole::Work, "own").await.session.id;
+        (worker, manual)
+    };
+    // 再起動のあと（保存を開き直す）も、bot の起動元だけが残り、手動のセッションには行がない。
+    let store = SqliteStore::open(location(&dir)).unwrap();
+    let origins = store.bot_docs(BotTable::SessionOrigins).unwrap();
+    let ids: Vec<&str> = origins.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, [worker.0.as_str()]);
+    assert!(!ids.contains(&manual.0.as_str()));
+    assert!(
+        origins[0].1.contains("\"bot\":\"project-p\""),
+        "{origins:?}"
+    );
+}
+
+/// 起動元を保存できないときは、セッションを起こさない（bot 所有を判別できないセッションを作らない）。
+#[tokio::test]
+async fn a_bot_start_is_refused_when_its_origin_cannot_be_saved() {
+    let mut store = MemoryStore::default();
+    store.fail_session_origin_writes = true;
+    let (h, app) = dot_harness(store).await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    let (is_error, text) = tool(&app, "project-p", "start_track_session", start).await;
+    assert!(is_error, "{text}");
+    assert!(
+        !h.runtime
+            .calls()
+            .iter()
+            .any(|call| matches!(call, RuntimeCall::Start(_))),
+        "起動元を保存できないのに起こした"
+    );
+}

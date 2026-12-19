@@ -22,6 +22,8 @@ use crate::{
 
 #[derive(Debug, Default, Clone)]
 pub struct MemoryStore {
+    /// セッションの起動元（`BotTable::SessionOrigins`）の書き込みを失敗させる（保存失敗の試験用、#773）。
+    pub fail_session_origin_writes: bool,
     state: StoredState,
     attention: Vec<AttentionItem>,
     messages: Vec<deck_api::ConversationMessage>,
@@ -1153,6 +1155,14 @@ impl BotControlStore for MemoryStore {
                 "bot 制御の版が違う（今は {revision}、要求は {}）",
                 commit.expected_revision
             )));
+        }
+        if self.fail_session_origin_writes
+            && commit
+                .docs
+                .iter()
+                .any(|(table, _, _)| *table == BotTable::SessionOrigins)
+        {
+            return Err(StoreError::Io("起動元の保存に失敗（試験）".into()));
         }
         for (table, id, _) in &commit.docs {
             if *table == BotTable::Requests
