@@ -1704,6 +1704,7 @@ impl Service {
                 )?;
                 if let Some(dot) = requester {
                     self.assign_worker(&response.session.id, dot);
+                    self.record_bot_origin(&response.session, dot);
                 }
                 self.remember_decided(&response.session.id, &decided_from, &state, &work);
                 Ok(done(json!({ "session": response.session.id })))

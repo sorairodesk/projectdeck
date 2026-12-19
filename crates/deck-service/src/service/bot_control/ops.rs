@@ -242,6 +242,18 @@ impl Service {
         Ok(next)
     }
 
+    /// セッションの起動元（bot か手動か）を1行書く。制御状態は触らない。
+    pub(in crate::service) fn bot_write_session_origin(
+        &self,
+        session: &str,
+        body: String,
+    ) -> Result<(), ApiError> {
+        self.bot_write_docs(
+            &[],
+            vec![(BotTable::SessionOrigins, session.to_string(), body)],
+        )
+    }
+
     /// 制御状態は触らず、表の行だけを書く（台帳の送信着手・結果、承認の発行など）。
     pub(super) fn bot_write_docs(
         &self,

@@ -506,7 +506,7 @@ impl Service {
             Chosen::default(),
         ) {
             Ok(response) => {
-                self.assign_project_dot(&response.session.id, &track.project);
+                self.assign_started_project_dot(&response.session, &track.project);
                 self.remember_decided(&response.session.id, &prompt, state, &work);
                 AutoStarted {
                     at,

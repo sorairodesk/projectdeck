@@ -154,6 +154,12 @@ impl Service {
         let Ok(state) = inner.store.state() else {
             return;
         };
+        let bot_origins = bot_origin_ids(
+            inner
+                .store
+                .bot_docs(deck_store::BotTable::SessionOrigins)
+                .unwrap_or_default(),
+        );
         for item in state.open_attention {
             let mine = item.session.as_ref().is_some_and(|id| held.contains(id));
             if !mine || !lost_on_restart(&item) {
@@ -163,7 +169,7 @@ impl Service {
             let live = state.sessions.iter().any(|s| {
                 item.session.as_ref() == Some(&s.id)
                     && !is_ended(s.state)
-                    && (may_ask || !is_bot_owned(s))
+                    && (may_ask || !is_bot_owned(s, &bot_origins))
             });
             if let Err(error) = self.supersede_lost_permission(&mut inner, now, &item, live) {
                 eprintln!(
@@ -279,15 +285,59 @@ impl Service {
     }
 }
 
-/// bot 所有のセッションか。保存したセッションの役割で決める（bot が起こすのは統括 bot の役割）。
-/// 全セッションではなく、これだけを一時停止中の再提示抑制の対象にする（#773）。
-pub(super) fn is_bot_owned(session: &deck_api::AgentSession) -> bool {
-    session.role == Some(deck_api::SessionRole::Coordinator)
+/// セッションの起動元（#773）。bot が起こした作業（統括の指示・Deck の自動起動で dot が受け持つもの）か、
+/// 利用者の手動かを、起動のときに保存する。プロバイダーが同じでも、起動元で分ける。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SessionOrigin {
+    pub session: String,
+    /// 起こした bot（dot の ID）。手動なら `None`。
+    pub bot: Option<String>,
+    /// 起動したときのプロバイダー（診断用。判別には使わない）。
+    pub provider: serde_json::Value,
+}
+
+/// 保存した起動元のうち、bot が起こしたセッションの ID。読めなければ空（抑制の対象を増やさない）。
+pub(super) fn bot_origin_ids(docs: Vec<(String, String)>) -> std::collections::HashSet<String> {
+    docs.into_iter()
+        .filter_map(|(_, body)| serde_json::from_str::<SessionOrigin>(&body).ok())
+        .filter(|origin| origin.bot.is_some())
+        .map(|origin| origin.session)
+        .collect()
+}
+
+/// bot 所有のセッションか。統括 bot の役割か、保存した起動元が bot のもの。利用者の手動セッションは、同じ
+/// プロバイダーでも含めない。一時停止中の再提示抑制の対象はこれだけにする。
+pub(super) fn is_bot_owned(
+    session: &deck_api::AgentSession,
+    bot_origins: &std::collections::HashSet<String>,
+) -> bool {
+    session.role == Some(deck_api::SessionRole::Coordinator) || bot_origins.contains(&session.id.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_origins_launched_by_a_bot_count_as_bot_owned() {
+        let doc = |id: &str, bot: Option<&str>| {
+            (
+                id.to_string(),
+                serde_json::to_string(&SessionOrigin {
+                    session: id.into(),
+                    bot: bot.map(Into::into),
+                    provider: serde_json::json!("claude_code"),
+                })
+                .unwrap(),
+            )
+        };
+        let ids = bot_origin_ids(vec![
+            doc("bot-1", Some("dot-a")),
+            doc("manual-1", None),
+            ("broken".into(), "{".into()),
+        ]);
+        assert_eq!(ids, ["bot-1".to_string()].into_iter().collect());
+    }
 
     fn reissued_ask() -> AttentionItem {
         reissued(
