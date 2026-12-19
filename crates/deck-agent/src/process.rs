@@ -686,7 +686,8 @@ impl CliWriter for ProcessCliWriter {
         if !self.watch {
             return None;
         }
-        group::escaped_live_children(self.unit.as_deref()?).map(|count| count == 0)
+        self.unit.as_ref()?;
+        group::escaped_live_children().map(|count| count == 0)
     }
 }
 
@@ -842,44 +843,17 @@ mod group {
         Some(out)
     }
 
-    /// 子の帰属の読み取り結果。
+    /// 管理単位の外から戻ってきた、生きた（ゾンビでない）子孫の数。確かめられなければ `None`。
+    ///
+    /// 環境の目印（`DECK_SUPERVISION_UNIT`）は、子孫が消したり書き換えたりできて、OS が帰属を保証しない。
+    /// だから「別の実行の目印だから対象外」という除外には使わない（診断用に子の環境へ入れるだけ）。
+    /// このプロセスの直接の子として引き取った、登録（自分が起こした直接の子）にない生きた者は、すべて
+    /// 「子孫が残っている」側に数える。OS 管理単位（cgroup など）で帰属を決める方式は、設計の判断待ち。
     #[cfg(target_os = "linux")]
-    enum Attribution {
-        /// 読む前に消えた。
-        Gone,
-        /// 環境に目印がない（帰属を決められない）。
-        Unmarked,
-        Unit(String),
-    }
-
-    /// その子が、どの監督単位の子孫か。環境を読めなかったときは `None`。
-    #[cfg(target_os = "linux")]
-    fn unit_of(root: &std::path::Path, pid: u32) -> Option<Attribution> {
-        let bytes = match read_proc(root, pid, "environ") {
-            Read::Got(bytes) => bytes,
-            // 読む前に消えた：もういない（呼び出し側で数えない）。
-            Read::Gone => return Some(Attribution::Gone),
-            Read::Unknown => return None,
-        };
-        let prefix = format!("{UNIT_ENV}=");
-        Some(
-            bytes
-                .split(|b| *b == 0)
-                .filter_map(|var| std::str::from_utf8(var).ok())
-                .find_map(|var| var.strip_prefix(&prefix).map(str::to_string))
-                .filter(|unit| !unit.is_empty())
-                .map_or(Attribution::Unmarked, Attribution::Unit),
-        )
-    }
-
-    /// 管理単位（`unit`）の外から戻ってきた、生きた（ゾンビでない）子孫の数。確かめられなければ `None`。
-    /// 別の実行の目印を持つ者は数えない。目印がない者・環境を読めない者は、どの実行のものか決められないので
-    /// 確かめられなかったことにする（証拠にしない）。
-    #[cfg(target_os = "linux")]
-    pub(super) fn escaped_live_children(unit: &str) -> Option<usize> {
+    pub(super) fn escaped_live_children() -> Option<usize> {
         let known = registry().lock().unwrap_or_else(|p| p.into_inner()).clone();
         let me = rustix::process::getpid().as_raw_nonzero().get() as u32;
-        escaped_live_children_in(std::path::Path::new("/proc"), me, &known, unit)
+        escaped_live_children_in(std::path::Path::new("/proc"), me, &known)
     }
 
     #[cfg(target_os = "linux")]
@@ -887,22 +861,14 @@ mod group {
         root: &std::path::Path,
         me: u32,
         known: &std::collections::HashSet<u32>,
-        unit: &str,
     ) -> Option<usize> {
         let children = my_children_in(root, me)?;
-        let mut mine = 0;
-        for (pid, state, _) in children {
-            if state == 'Z' || known.contains(&pid) {
-                continue;
-            }
-            match unit_of(root, pid)? {
-                Attribution::Gone => {}
-                Attribution::Unit(other) if other == unit => mine += 1,
-                Attribution::Unit(_) => {}
-                Attribution::Unmarked => return None,
-            }
-        }
-        Some(mine)
+        Some(
+            children
+                .into_iter()
+                .filter(|(pid, state, _)| *state != 'Z' && !known.contains(pid))
+                .count(),
+        )
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -933,17 +899,18 @@ mod group {
         }
 
         fn count(root: &std::path::Path) -> Option<usize> {
-            escaped_live_children_in(root, ME, &HashSet::new(), "mine")
+            escaped_live_children_in(root, ME, &HashSet::new())
         }
 
         #[test]
-        fn only_marked_descendants_of_this_unit_count() {
+        fn every_live_unregistered_child_counts_whatever_its_environment_says() {
             let root = root("attrib");
+            // 自分の目印・別の実行の目印・目印なし・環境が読めない者、いずれも対象外にしない。
             entry(
                 &root,
                 200,
                 Some("200 (sh) S 100 200 200 0"),
-                Some("A=1\0DECK_SUPERVISION_UNIT=mine\0"),
+                Some("DECK_SUPERVISION_UNIT=mine\0"),
             );
             entry(
                 &root,
@@ -951,29 +918,15 @@ mod group {
                 Some("201 (sh) S 100 201 201 0"),
                 Some("DECK_SUPERVISION_UNIT=other\0"),
             );
+            entry(&root, 202, Some("202 (sh) S 100 202 202 0"), Some("A=1\0"));
+            entry(&root, 203, Some("203 (sh) S 100 203 203 0"), None);
             // ゾンビ・別の親の子は数えない。
-            entry(&root, 202, Some("202 (sh) Z 100 202 202 0"), None);
-            entry(&root, 203, Some("203 (sh) S 1 203 203 0"), None);
-            assert_eq!(count(&root), Some(1));
-        }
-
-        #[test]
-        fn an_unmarked_or_unreadable_live_child_is_unknown_not_gone() {
-            // 目印がない（環境を消した）子孫は、帰属を決められない。
-            let a = root("unmarked");
-            entry(&a, 200, Some("200 (sh) S 100 200 200 0"), Some("A=1\0"));
-            assert_eq!(count(&a), None);
-            // 環境が読めない。
-            let b = root("noenv-perm");
-            entry(&b, 200, Some("200 (sh) S 100 200 200 0"), Some("x"));
-            std::fs::set_permissions(
-                b.join("200/environ"),
-                std::fs::Permissions::from_mode(0o000),
-            )
-            .unwrap();
-            if std::fs::read(b.join("200/environ")).is_err() {
-                assert_eq!(count(&b), None);
-            }
+            entry(&root, 204, Some("204 (sh) Z 100 204 204 0"), None);
+            entry(&root, 205, Some("205 (sh) S 1 205 205 0"), None);
+            assert_eq!(count(&root), Some(4));
+            // 自分が起こした直接の子は数えない。
+            let known: HashSet<u32> = [200, 201, 202, 203].into();
+            assert_eq!(escaped_live_children_in(&root, ME, &known), Some(0));
         }
 
         #[test]
@@ -998,7 +951,7 @@ mod group {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn escaped_live_children(_: &str) -> Option<usize> {
+    pub(super) fn escaped_live_children() -> Option<usize> {
         None
     }
 
