@@ -321,6 +321,8 @@ impl Service {
         let print = Self::fingerprint(MergeQueueRoute::EnqueuePr, "", &request);
         let _queue = lock(&self.queue_lock);
         let (entry, _) = self.once(&request.idempotency_key, print, || {
+            // 保護中の範囲（#773 の個別排他）への書込みは、利用者の操作でも断る。
+            self.bot_repo_exclusion_gate(&self.queue_config(&request.project, &request.pr)?.repo)?;
             // 利用者がカードから入れるのは、外部 PR を取り込む承認でもあるので、判定（[`gate`]）を通さない。
             let mut entry = self.new_entry(&request.project, &request.pr, None, false)?;
             self.hand_over(&mut entry)?;
@@ -492,6 +494,7 @@ impl Service {
                 return Err(conflict(format!("{}ので外せない", entry.state_label())));
             }
             let config = self.queue_config(&entry.project, &entry.pr)?;
+            self.bot_repo_exclusion_gate(&config.repo)?;
             self.queue()?
                 .github
                 .remove_label(&config.repo, entry.pr.number().0, &config.label)
@@ -564,6 +567,11 @@ impl Service {
     /// 1つのリポジトリを進める。開いている PR の一覧を1回だけ読み、件を合わせてから、レビューを進める
     /// （この回に入れた件は次の回から合わせる）。
     fn advance_repo(&self, queue: &MergeQueue, config: &QueueRepo) -> Result<(), QueueError> {
+        // bot 一時停止（#773）：保護中の範囲（個別排他）に重なる repo は、Running でも読取り専用。件の更新・
+        // ラベル・レビューの書込みは、排他が解けるまで始めない。
+        if !self.bot_repo_writable(&config.repo) {
+            return Ok(());
+        }
         let entries = self.queue_entries()?;
         self.observe_deployed(queue, config, &entries)?;
         let mut open: Vec<QueuePr> = queue

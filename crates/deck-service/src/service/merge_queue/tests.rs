@@ -2189,3 +2189,109 @@ fn the_second_reviewers_text_cannot_cut_the_record_short() {
         "{text}"
     );
 }
+
+// ---- #773：Running に戻ったあとの個別排他（保護範囲）が、merge／review 系の書込みを止める ----
+
+fn other_repo_scope() -> deck_api::BotScope {
+    deck_api::BotScope {
+        kind: deck_api::BotScopeKind::RepoAll,
+        repo: Some("example/other".into()),
+        partition: None,
+    }
+}
+
+fn this_repo_scope() -> deck_api::BotScope {
+    deck_api::BotScope {
+        kind: deck_api::BotScopeKind::RepoAll,
+        repo: Some("example/project-deck".into()),
+        partition: None,
+    }
+}
+
+/// 書込み門の単位試験：重なる保護範囲は断り、重ならない範囲・失効した排他は通す。停止中は理由が違う。
+#[test]
+fn the_scope_gate_refuses_only_overlapping_protected_scopes() {
+    let h = harness();
+    let here = this_repo_scope();
+    assert!(h.service.bot_scope_gate(&here).is_ok());
+    h.service.bot_test_exclusion(other_repo_scope(), true);
+    assert!(h.service.bot_scope_gate(&here).is_ok(), "別 repo の排他は無関係");
+    h.service.bot_test_exclusion(here.clone(), true);
+    let refused = h.service.bot_scope_gate(&here).unwrap_err();
+    assert_eq!(refused.kind, ApiErrorKind::Conflict);
+    assert!(refused.message.contains("bot_pause_handoff_scope_held"), "{refused:?}");
+    // 同じ repo の区画も、repo 全体の排他に重なる。instance 全体を要る書込みも断る。
+    let partition = deck_api::BotScope {
+        kind: deck_api::BotScopeKind::Partition,
+        repo: here.repo.clone(),
+        partition: Some("lane-a".into()),
+    };
+    assert!(h.service.bot_scope_gate(&partition).is_err());
+    assert!(h.service.bot_exclusion_gate(&here).is_err());
+    assert!(!h.service.bot_repo_writable(&repo()));
+    h.service.bot_test_clear_exclusions();
+    assert!(h.service.bot_scope_gate(&here).is_ok());
+    assert!(h.service.bot_repo_writable(&repo()));
+}
+
+/// 保護範囲の repo では、定期の処理（自動の投入・件の更新）も、利用者の投入・取り外しも書込みをしない。
+#[test]
+fn a_protected_repo_gets_no_queue_writes_while_running() {
+    let h = harness_with(|c| c.auto_enqueue = true);
+    h.open_pr(1);
+    h.open_pr(2);
+    let first = h.enqueue(1);
+    assert_eq!(h.writes(), ["label #1 queue"]);
+
+    h.service.bot_test_exclusion(this_repo_scope(), true);
+    // 利用者の投入・取り外しは 409 で、ラベルも件も変わらない。
+    let refused = h
+        .service
+        .enqueue_pr(EnqueuePrRequest {
+            project: project(),
+            pr: item(2),
+            idempotency_key: h.key(),
+        })
+        .unwrap_err();
+    assert_eq!(refused.kind, ApiErrorKind::Conflict);
+    let refused = h
+        .service
+        .remove_merge_queue_entry(
+            &first.id,
+            MergeQueueEntryRequest {
+                idempotency_key: h.key(),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(refused.kind, ApiErrorKind::Conflict);
+    // 定期の処理は、auto_enqueue があっても #2 にラベルを付けない。
+    h.tick();
+    h.tick();
+    assert_eq!(h.writes(), ["label #1 queue"]);
+    assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
+    assert!(h.service.queue_entries().unwrap().iter().all(|e| e.pr.number().0 != 2));
+
+    // 別 repo の排他だけなら、書込みは止まらない。
+    h.service.bot_test_clear_exclusions();
+    h.service.bot_test_exclusion(other_repo_scope(), true);
+    h.tick();
+    assert_eq!(h.writes(), ["label #1 queue", "label #2 queue"]);
+}
+
+/// 保護範囲の repo では、レビューも始めず（記録・自動の投入なし）、排他が外れたら進める。
+#[test]
+fn a_protected_repo_gets_no_review_writes_while_running() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.service.bot_test_exclusion(this_repo_scope(), true);
+    h.tick();
+    h.tick();
+    assert!(h.reviewer.requests().is_empty(), "レビューを始めた");
+    assert!(h.service.review_records().unwrap().is_empty());
+    assert!(h.writes().is_empty());
+
+    h.service.bot_test_clear_exclusions();
+    h.tick();
+    assert_eq!(h.reviewer.requests().len(), 1);
+    assert_eq!(h.writes(), ["label #1 queue"]);
+}

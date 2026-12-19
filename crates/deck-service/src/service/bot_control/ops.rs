@@ -388,13 +388,17 @@ impl Service {
         Ok(guard)
     }
 
-    /// `scope` が保護範囲（個別排他）に重なる、または停止中なら、理由つきで断る（Running の書込み用）。
-    // 個別排他の書込み門。各書込み口への配線は未了（報告に記載）。
-    #[allow(dead_code)]
+    /// `scope` が保護範囲（個別排他）に重なる、または停止中なら、理由つきで断る（bot の書込み用）。
     pub(crate) fn bot_scope_gate(&self, scope: &BotScope) -> Result<(), ApiError> {
         if !self.bot_running() {
             return Err(conflict("bot_pause_fenced", "bot は停止中"));
         }
+        self.bot_exclusion_gate(scope)
+    }
+
+    /// `scope` が保護範囲（個別排他）に重なるなら断る。停止の局面は問わない（利用者の操作など、フェンスとは
+    /// 別に、保護中の範囲への書込みだけを止める入口用）。状態を読めないときは、書込みを通さない。
+    pub(crate) fn bot_exclusion_gate(&self, scope: &BotScope) -> Result<(), ApiError> {
         let (state, _) = self.bot_read().map_err(internal)?;
         if let Some(held) = machine::write_blocked(&state, scope) {
             return Err(conflict(
@@ -407,6 +411,44 @@ impl Service {
             ));
         }
         Ok(())
+    }
+
+    /// merge／review 系の bot 作業が、この repo に書いてよいか。Running で、repo が保護中の範囲と重ならない
+    /// ときだけ真（確かめられないときは偽）。
+    pub(crate) fn bot_repo_writable(&self, repo: &deck_api::RepoRef) -> bool {
+        self.bot_scope_gate(&scope::repo_all(&format!("{}/{}", repo.owner, repo.name)))
+            .is_ok()
+    }
+
+    /// 利用者の merge／review 系の書込み（キューへの投入・取り外し）の入口用。保護中の範囲への書込みだけ断る。
+    pub(crate) fn bot_repo_exclusion_gate(&self, repo: &deck_api::RepoRef) -> Result<(), ApiError> {
+        self.bot_exclusion_gate(&scope::repo_all(&format!("{}/{}", repo.owner, repo.name)))
+    }
+
+    /// 試験用：保護範囲（個別排他）を1つ有効にして保存する。`active=false` で外す。
+    #[cfg(test)]
+    pub(crate) fn bot_test_exclusion(&self, scope: BotScope, active: bool) {
+        let (mut state, revision) = self.bot_read().unwrap();
+        let id = state.next_id("excl");
+        state.exclusions.push(super::state::Exclusion {
+            id,
+            scope,
+            origin_generation: state.generation,
+            source: ExclusionSource::Ledger,
+            item_ids: vec![],
+            handoff_id: None,
+            created_revision: revision,
+            active,
+        });
+        self.bot_write(revision, &state, &[], vec![]).unwrap();
+    }
+
+    /// 試験用：保存してある排他をすべて失効させる。
+    #[cfg(test)]
+    pub(crate) fn bot_test_clear_exclusions(&self) {
+        let (mut state, revision) = self.bot_read().unwrap();
+        state.exclusions.iter_mut().for_each(|e| e.active = false);
+        self.bot_write(revision, &state, &[], vec![]).unwrap();
     }
 
     // ---- 状態の読み出し ----
