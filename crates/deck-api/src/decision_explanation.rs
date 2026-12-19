@@ -341,8 +341,9 @@ pub struct PackResolution {
 pub struct PackIntegrity {
     pub canonical_version: u32,
     pub hash_algorithm: String,
-    /// `integrity.content_hash` 自身を除く全欄の正規化 JSON の SHA-256。
-    #[serde(default)]
+    /// `integrity.content_hash` 自身を除く全欄の正規化 JSON の SHA-256。保存・内部照合用の原本の値で、
+    /// 追加伏字をかけた読み出しと、書き出しでは返さない（空で、JSON には出ない）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub content_hash: String,
     /// 読み出し・書き出しで返す本文（現在の伏字方針の追加伏字を当てたあと）の SHA-256。`content_hash` は
     /// 保存した原本の値のままで、追加伏字があると返した本文とは一致しない。返した本文の検証にはこちらを使う。
@@ -362,6 +363,8 @@ pub struct DecisionExplanationPack {
     pub project_id: ProjectId,
     pub scope: DecisionScope,
     pub presentation_id: String,
+    /// 保存した提示版のハッシュ（原本の値）。追加伏字をかけた読み出しでは返さない（空で、JSON には出ない）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub presentation_hash: String,
     pub snapshot: DecisionSnapshot,
     pub resolution: PackResolution,
@@ -423,7 +426,7 @@ pub struct ExportedDecisionPack {
     pub redaction: RedactionRecord,
     pub integrity: PackIntegrity,
     /// この書き出し1件（`export_hash` 自身を除く全欄）の正規化 JSON の SHA-256。返した JSON から再計算できる。
-    /// 保存した原本の `integrity.content_hash` とは別で、`presentation_hash` も保存した提示版の証跡のままにする。
+    /// 保存した原本の `integrity.content_hash` は返さない（この値で検証する）。
     #[serde(default)]
     pub export_hash: String,
 }
