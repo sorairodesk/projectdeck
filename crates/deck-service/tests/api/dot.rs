@@ -5120,6 +5120,38 @@ async fn harness_with_legacy_reservations() -> (Harness, Router) {
 }
 
 #[tokio::test]
+async fn confirming_the_bound_decision_releases_its_reservation_in_the_same_write() {
+    let mut store = MemoryStore::default();
+    for (request, decision) in [("req-a", "held0"), ("req-b", "held1")] {
+        let outcome = store
+            .reserve_admission(
+                Reservation {
+                    project: project_p(),
+                    request_id: request.into(),
+                    producer: "todo_notice".into(),
+                    kind: "low_priority".into(),
+                    binding: Some(format!("decision:dot-ask:project-p:{decision}")),
+                    state: ReservationState::Reserved,
+                    reserved_at: at(T0),
+                    expires_at: at(T0 + 6 * 60 * 60),
+                },
+                10,
+                at(T0),
+            )
+            .unwrap();
+        assert_eq!(outcome, ReserveOutcome::Reserved);
+    }
+    let (h, _app) = new_project_dot_harness(store).await;
+    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(2));
+    // 判断（正本）を作る service の書き込みが、結び付いた予約1件だけを同じ書き込みで解放する。
+    open_dot_asks(&h, 1);
+    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(1));
+    // 同じ判断の再送では、残りの予約を解放しない。
+    open_dot_asks(&h, 1);
+    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(1));
+}
+
+#[tokio::test]
 async fn an_unbound_reservation_is_quarantined_and_never_released_by_leaving_the_waiting_list() {
     let (h, _app) = harness_with_legacy_reservations().await;
     let ids = open_dot_asks(&h, 1);

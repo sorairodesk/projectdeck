@@ -1107,6 +1107,17 @@ impl DeckStore for MemoryStore {
                 }
                 _ => {}
             }
+            // 判断（正本）の確定と同じ書き込みで、その判断に結び付いた予約中の予約を解放する（本物と同じ。
+            // 隔離は外さない）。`next` に当てるので、書き込みが失敗すれば解放も残らない。
+            if let DeckEvent::AttentionOpened(item) = &event {
+                let binding = format!("decision:{}", item.id.0);
+                for r in next.reservations.iter_mut().filter(|r| {
+                    r.binding.as_deref() == Some(binding.as_str())
+                        && r.state == crate::ReservationState::Reserved
+                }) {
+                    r.state = crate::ReservationState::Released(binding.clone());
+                }
+            }
             next.state.rev = rev;
             next.events.push(EventEnvelope {
                 rev: next.state.rev,

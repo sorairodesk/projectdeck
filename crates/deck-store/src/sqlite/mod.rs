@@ -194,6 +194,10 @@ pub(crate) fn apply_events(
     for event in events {
         rev = Rev(rev.0 + 1);
         write::apply(tx, rev, at, event)?;
+        // 判断（正本）を確定するのと同じ取引で、その判断に結び付いた予約を解放する（#272）。
+        if let DeckEvent::AttentionOpened(item) = event {
+            attention_pressure::release_for_decision(tx, &item.id, at)?;
+        }
     }
     Ok(rev)
 }
