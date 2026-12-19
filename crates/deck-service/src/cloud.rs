@@ -637,6 +637,9 @@ pub(crate) fn agent_tools() -> Value {
             .as_array()
             .into_iter()
             .flatten()
+            // `bot_control_status` は手元の窓口（`/mcp-duet`）だけの道具。委任トークンはそこでしか照合しないので、
+            // Gateway の一覧には載せない（載せると、呼べない道具を見せることになる）。
+            .filter(|tool| tool["name"] != crate::mcp::BOT_CONTROL_STATUS_TOOL)
             .cloned()
             .chain(own)
             .collect(),
