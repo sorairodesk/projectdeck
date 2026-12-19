@@ -314,8 +314,8 @@ impl Service {
         }
     }
 
-    /// `mark_ready` の行：記録した repo・PR・head と一致する PR が Draft でないと読めたときだけ、送信の効果が
-    /// 完結している（待っている書込みはない）と確定する。対象が一致しない・別の head で Ready になった・Draft の
+    /// `mark_ready` の行：記録した repo・PR・head と一致する PR が Draft でなく、かつ後続の書込みが起きない
+    /// 証拠（`late_events_excluded`）が取れたときだけ、確定する。対象が一致しない・別の head で Ready になった・Draft の
     /// まま・読めないときは、記録を閉じずに未確定のままにする。
     fn reconcile_mark_ready(
         &self,
@@ -325,12 +325,13 @@ impl Service {
         let (Some(repo), Some(pr)) = (row.repo.as_deref(), row.pr) else {
             return Verdict::Unresolved("Ready 化の対象を確定できない".into());
         };
-        mark_ready_verdict(
-            repo,
-            pr,
-            row.head_sha.as_deref(),
-            port.read_pr_readiness(repo, pr),
-        )
+        let observed = port.read_pr_readiness(repo, pr);
+        // 後続の書込みが起きない証拠は、Draft でないという現在値とは別に取る（head があるときだけ問い合わせる）。
+        let late = match row.head_sha.as_deref().filter(|head| !head.is_empty()) {
+            Some(head) => port.late_events_excluded(repo, head),
+            None => Err("記録した head がない".into()),
+        };
+        mark_ready_verdict(repo, pr, row.head_sha.as_deref(), observed, late)
     }
 
     fn reconcile_label_child(
@@ -914,6 +915,7 @@ fn mark_ready_verdict(
     pr: u32,
     recorded_head: Option<&str>,
     observed: Result<super::ports::PrReadiness, String>,
+    late_writes_excluded: Result<bool, String>,
 ) -> Verdict {
     let observed = match observed {
         Ok(observed) => observed,
@@ -938,10 +940,17 @@ fn mark_ready_verdict(
             "PR がまだ Draft。Ready 化の送信が遅れて届く可能性を除外できない".into(),
         );
     }
-    Verdict::Absent(
-        "記録した repo・PR・head の PR が Draft でないことを読取りで確認した（Ready 化は完結）"
-            .into(),
-    )
+    // Draft でないのは現在値にすぎず、遅れて届く送信がないことの証拠ではない（別の経路で Ready になった
+    // 場合もある）。発行の終端、または後続の書込みが起きない証拠がそろうまで、未確定のままにする。
+    match late_writes_excluded {
+        Ok(true) => Verdict::Absent(
+            "記録した repo・PR・head の PR が Draft でなく、後続の書込みが起きないことを確認した".into(),
+        ),
+        Ok(false) => Verdict::Unresolved(
+            "PR は Draft でないが、遅着の送信・後続の書込みを除外できない（現在値は完了の証拠ではない）".into(),
+        ),
+        Err(error) => Verdict::Unresolved(format!("後続の書込みの除外を確認できない: {error}")),
+    }
 }
 
 #[cfg(test)]
@@ -964,8 +973,22 @@ mod mark_ready_tests {
 
     #[test]
     fn only_the_recorded_repo_pr_and_head_without_draft_closes_the_row() {
-        let ok = mark_ready_verdict("o/r", 7, Some("aaa"), seen("O/R", 7, "aaa", false));
+        let ok = mark_ready_verdict(
+            "o/r",
+            7,
+            Some("aaa"),
+            seen("O/R", 7, "aaa", false),
+            Ok(true),
+        );
         assert!(closed(&ok), "{ok:?}");
+    }
+
+    #[test]
+    fn a_ready_pr_without_proof_of_no_later_write_stays_unresolved() {
+        for late in [Ok(false), Err("unwired".to_string())] {
+            let v = mark_ready_verdict("o/r", 7, Some("aaa"), seen("o/r", 7, "aaa", false), late);
+            assert!(matches!(v, Verdict::Unresolved(_)), "{v:?}");
+        }
     }
 
     #[test]
@@ -974,31 +997,49 @@ mod mark_ready_tests {
             // 別 head で Ready になった：記録を閉じない。
             (
                 "別head",
-                mark_ready_verdict("o/r", 7, Some("aaa"), seen("o/r", 7, "bbb", false)),
+                mark_ready_verdict(
+                    "o/r",
+                    7,
+                    Some("aaa"),
+                    seen("o/r", 7, "bbb", false),
+                    Ok(true),
+                ),
             ),
             (
                 "Draft のまま",
-                mark_ready_verdict("o/r", 7, Some("aaa"), seen("o/r", 7, "aaa", true)),
+                mark_ready_verdict("o/r", 7, Some("aaa"), seen("o/r", 7, "aaa", true), Ok(true)),
             ),
             (
                 "別の PR",
-                mark_ready_verdict("o/r", 7, Some("aaa"), seen("o/r", 8, "aaa", false)),
+                mark_ready_verdict(
+                    "o/r",
+                    7,
+                    Some("aaa"),
+                    seen("o/r", 8, "aaa", false),
+                    Ok(true),
+                ),
             ),
             (
                 "別の repo",
-                mark_ready_verdict("o/r", 7, Some("aaa"), seen("x/y", 7, "aaa", false)),
+                mark_ready_verdict(
+                    "o/r",
+                    7,
+                    Some("aaa"),
+                    seen("x/y", 7, "aaa", false),
+                    Ok(true),
+                ),
             ),
             (
                 "記録した head なし",
-                mark_ready_verdict("o/r", 7, None, seen("o/r", 7, "aaa", false)),
+                mark_ready_verdict("o/r", 7, None, seen("o/r", 7, "aaa", false), Ok(true)),
             ),
             (
                 "記録した head が空",
-                mark_ready_verdict("o/r", 7, Some(""), seen("o/r", 7, "aaa", false)),
+                mark_ready_verdict("o/r", 7, Some(""), seen("o/r", 7, "aaa", false), Ok(true)),
             ),
             (
                 "読めない",
-                mark_ready_verdict("o/r", 7, Some("aaa"), Err("timeout".into())),
+                mark_ready_verdict("o/r", 7, Some("aaa"), Err("timeout".into()), Ok(true)),
             ),
         ] {
             assert!(

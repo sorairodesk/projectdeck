@@ -11,10 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, TurnId};
 
 use crate::{
-    AgentError, AgentRuntime, CliLauncher, CliReader, CliWriter, ExecutorSession,
-    ExitProof, ImageInput, LaunchSpec, Observation, PermissionDecision, ProcessCliLauncher,
-    ProcessExit, Registration, SessionOutput, StartFrom, StartedSession, StopPort, Supervisor,
-    scope_digest,
+    AgentError, AgentRuntime, CliLauncher, CliReader, CliWriter, ExecutorSession, ExitProof,
+    ImageInput, LaunchSpec, Observation, PermissionDecision, ProcessCliLauncher, ProcessExit,
+    Registration, SessionOutput, StartFrom, StartedSession, StopPort, Supervisor, scope_digest,
 };
 
 /// 終わらせるときに、stdin を閉じてから kill するまで待つ時間。
