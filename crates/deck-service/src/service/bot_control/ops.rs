@@ -601,13 +601,15 @@ impl Service {
     }
 
     /// 所有者は全操作。運用管理者は、所有者が発行した grant の範囲（pause／force_*）だけ。
-    /// 取消・局所保留の解消・回収の承認と実行・承認や grant の発行は、所有者だけ。
+    /// 再開・取消・局所保留の解消・回収の承認と実行・承認や grant の発行は、所有者だけ。
     fn bot_authorize(&self, actor: &BotActor, command: &BotControlCommand) -> Result<(), ApiError> {
         let BotActor::Operator(subject) = actor else {
             return Ok(());
         };
         let needed = match command.op {
-            BotOperation::Pause | BotOperation::Resume | BotOperation::ReleaseHandoff => "pause",
+            // 再開は pause の grant では認めない（全体の再開・取消は所有者だけ。委任するなら別の
+            // instance_all resume grant を設計側で承認する案で、初版には入れない）。
+            BotOperation::Pause | BotOperation::ReleaseHandoff => "pause",
             BotOperation::ForceInterrupt => "force_interrupt",
             BotOperation::ForceTerminate => "force_terminate",
             _ => {
