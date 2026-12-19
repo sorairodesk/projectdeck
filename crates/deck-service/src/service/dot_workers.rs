@@ -634,6 +634,25 @@ impl Service {
         lock(&self.dot_workers).assign(session, dot);
     }
 
+    /// bot（dot）が起こしたセッションの起動元を保存する（#773）。再起動のあと、停止中の再提示を抑える対象
+    /// （bot 所有）を、役割ではなく起動元で決めるため。手動で起こしたセッションは記録しない。
+    pub(super) fn record_bot_origin(&self, session: &deck_api::AgentSession, dot: &CoordinatorId) {
+        let origin = super::restart_permission::SessionOrigin {
+            session: session.id.0.clone(),
+            bot: Some(dot.0.clone()),
+            provider: serde_json::to_value(session.provider).unwrap_or_default(),
+        };
+        let Ok(body) = serde_json::to_string(&origin) else {
+            return;
+        };
+        if let Err(error) = self.bot_write_session_origin(&session.id.0, body) {
+            eprintln!(
+                "deck-service: セッションの起動元を保存できない: {}",
+                error.message
+            );
+        }
+    }
+
     /// Deck が自動で始めた作業のセッションを、その企画の dot の worker にする。企画の dot がまだなければ
     /// 何もしない（知らせる先がない）。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn assign_project_dot(&self, session: &SessionId, project: &ProjectId) {
@@ -644,6 +663,19 @@ impl Service {
         let dot = crate::coordinator::coordinator_id(project);
         if lock(&self.dots).contains_key(&dot) {
             self.assign_worker(session, &dot);
+        }
+    }
+
+    /// `assign_project_dot` のうち、Deck が新しく起こしたセッション。起動元を bot として保存する。
+    pub(super) fn assign_started_project_dot(
+        &self,
+        session: &deck_api::AgentSession,
+        project: &ProjectId,
+    ) {
+        self.assign_project_dot(&session.id, project);
+        let dot = crate::coordinator::coordinator_id(project);
+        if lock(&self.dots).contains_key(&dot) {
+            self.record_bot_origin(session, &dot);
         }
     }
 

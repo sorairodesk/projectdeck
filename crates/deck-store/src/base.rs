@@ -554,16 +554,19 @@ pub enum BotTable {
     ServiceBoots,
     /// `bot_control_requests`：受理した要求IDと結果。
     Requests,
+    /// `bot_session_origins`：セッションの起動元（bot が起こしたか、利用者の手動か）。
+    SessionOrigins,
 }
 
 impl BotTable {
-    pub const ALL: [BotTable; 6] = [
+    pub const ALL: [BotTable; 7] = [
         BotTable::Issuance,
         BotTable::Grants,
         BotTable::Approvals,
         BotTable::ReadDelegations,
         BotTable::ServiceBoots,
         BotTable::Requests,
+        BotTable::SessionOrigins,
     ];
 
     /// SQLite の表の名前。
@@ -575,6 +578,7 @@ impl BotTable {
             BotTable::ReadDelegations => "bot_control_read_delegations",
             BotTable::ServiceBoots => "bot_service_boots",
             BotTable::Requests => "bot_control_requests",
+            BotTable::SessionOrigins => "bot_session_origins",
         }
     }
 }

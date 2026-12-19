@@ -962,6 +962,11 @@ CREATE TABLE bot_control_requests (
     body TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE bot_session_origins (
+    id TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 ";
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。

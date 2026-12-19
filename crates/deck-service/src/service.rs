@@ -949,6 +949,12 @@ impl Service {
         let mut inner = lock(&self.inner);
         let state = inner.store.state()?;
         let mut asked: Vec<SessionId> = Vec::new();
+        let bot_origins = restart_permission::bot_origin_ids(
+            inner
+                .store
+                .bot_docs(deck_store::BotTable::SessionOrigins)
+                .unwrap_or_default(),
+        );
         for item in state.open_attention {
             // 確認を出したプロセスがなくなり答えられないので、失効で閉じ、再開の判断待ちを出す
             // （`restart_permission.rs`）。ふつうの停止では `shutdown` が先に済ませているので、ここに
@@ -962,7 +968,7 @@ impl Service {
                 state.sessions.iter().any(|s| {
                     &s.id == id
                         && !is_ended(s.state)
-                        && (may_ask || !restart_permission::is_bot_owned(s))
+                        && (may_ask || !restart_permission::is_bot_owned(s, &bot_origins))
                 })
             });
             self.supersede_lost_permission(&mut inner, now, &item, reissue)?;

@@ -843,3 +843,52 @@ async fn an_operator_with_a_whole_instance_pause_grant_cannot_resume() {
     // 所有者は再開できる。
     run(&h, resume).unwrap();
 }
+
+/// 同じプロバイダー（claude_code）・同じ役割（作業）でも、起動元が bot のセッションだけを停止中の再提示抑制の
+/// 対象にする。bot の起動元は DotWorkers 起点の作業（統括の役割ではない）を含み、保存して再起動のあとも残る。
+/// 起動元が手動（保存なし）のセッションには、停止中でも再開の判断待ちを出す。
+#[tokio::test]
+async fn a_restart_while_paused_separates_bot_and_manual_sessions_of_the_same_provider() {
+    use deck_store::{BotControlCommit, BotControlStore, BotTable};
+    let location = |dir: &tempfile::TempDir| StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let h = harness_with(SqliteStore::open(location(&dir)).unwrap());
+        assert_eq!(pause_to_paused(&h).phase, BotPhase::Paused);
+    }
+    {
+        let mut store = SqliteStore::open(location(&dir)).unwrap();
+        let mut events = Vec::new();
+        for name in ["old-bot", "old-manual"] {
+            let mut owned = session(name, SessionState::Working);
+            owned.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+            // どちらも同じ役割・同じプロバイダー。違うのは起動元だけ。
+            owned.role = Some(deck_api::SessionRole::Work);
+            events.push(DeckEvent::SessionUpdated(owned));
+            events.push(DeckEvent::AttentionOpened(permission(name, name)));
+        }
+        store.commit(at(T0), events).unwrap();
+        // bot が起こした作業（DotWorkers 起点）の起動元だけを保存する。
+        store
+            .bot_control_commit(&BotControlCommit {
+                at: at(T0),
+                expected_revision: 0,
+                control: None,
+                audit: vec![],
+                docs: vec![(
+                    BotTable::SessionOrigins,
+                    "old-bot".into(),
+                    r#"{"session":"old-bot","bot":"dot-project-1","provider":"claude_code"}"#
+                        .into(),
+                )],
+            })
+            .unwrap();
+    }
+    let h = harness_with(SqliteStore::open(location(&dir)).unwrap());
+    assert_eq!(h.service.bot_status().unwrap().phase, BotPhase::Paused);
+    // 手動のほうだけ再開の判断待ちが出る。bot 起点のほうは出ない。
+    assert_eq!(attention_ids(&h), ["restart-perm:a-old-manual"]);
+}
