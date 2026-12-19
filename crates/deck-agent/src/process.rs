@@ -966,8 +966,11 @@ mod group {
             // 環境が読めない。
             let b = root("noenv-perm");
             entry(&b, 200, Some("200 (sh) S 100 200 200 0"), Some("x"));
-            std::fs::set_permissions(b.join("200/environ"), std::fs::Permissions::from_mode(0))
-                .unwrap();
+            std::fs::set_permissions(
+                b.join("200/environ"),
+                std::fs::Permissions::from_mode(0o000),
+            )
+            .unwrap();
             if std::fs::read(b.join("200/environ")).is_err() {
                 assert_eq!(count(&b), None);
             }
@@ -982,7 +985,7 @@ mod group {
             // 読めない（許可がない）。
             let b = root("stat-perm");
             entry(&b, 200, Some("200 (sh) S 100 200 200 0"), None);
-            std::fs::set_permissions(b.join("200/stat"), std::fs::Permissions::from_mode(0))
+            std::fs::set_permissions(b.join("200/stat"), std::fs::Permissions::from_mode(0o000))
                 .unwrap();
             if std::fs::read(b.join("200/stat")).is_err() {
                 assert_eq!(count(&b), None);

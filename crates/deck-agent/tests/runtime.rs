@@ -708,7 +708,8 @@ mod stop_registration_first {
     #[test]
     fn the_seat_is_taken_before_the_child_starts_and_registered_after() {
         let port = StopPort::new(1);
-        let seen: Arc<Mutex<Option<(Vec<String>, usize)>>> = Arc::default();
+        type Seen = Arc<Mutex<Option<(Vec<String>, usize)>>>;
+        let seen: Seen = Arc::default();
         let launcher = Launcher {
             during_launch: Some({
                 let port = port.clone();
