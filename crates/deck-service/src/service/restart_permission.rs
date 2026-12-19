@@ -159,13 +159,13 @@ impl Service {
             if !mine || !lost_on_restart(&item) {
                 continue;
             }
-            let live = state
-                .sessions
-                .iter()
-                .any(|s| item.session.as_ref() == Some(&s.id) && !is_ended(s.state));
-            if let Err(error) =
-                self.supersede_lost_permission(&mut inner, now, &item, live && may_ask)
-            {
+            // 抑えるのは bot 所有のセッションだけ（手動セッションは停止中でも再開の判断待ちを出す）。
+            let live = state.sessions.iter().any(|s| {
+                item.session.as_ref() == Some(&s.id)
+                    && !is_ended(s.state)
+                    && (may_ask || !is_bot_owned(s))
+            });
+            if let Err(error) = self.supersede_lost_permission(&mut inner, now, &item, live) {
                 eprintln!(
                     "deck-service: {} を再起動で答えられなくなった確認として閉じられない: {error}",
                     item.id
@@ -338,4 +338,10 @@ mod tests {
         assert!(!resume_chosen(choice(vec![1]).as_ref()));
         assert!(!resume_chosen(None));
     }
+}
+
+/// bot 所有のセッションか。保存したセッションの役割で決める（bot が起こすのは統括 bot の役割）。
+/// 全セッションではなく、これだけを一時停止中の再提示抑制の対象にする（#773）。
+pub(super) fn is_bot_owned(session: &deck_api::AgentSession) -> bool {
+    session.role == Some(deck_api::SessionRole::Coordinator)
 }

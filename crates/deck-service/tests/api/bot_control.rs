@@ -717,10 +717,11 @@ async fn a_resend_checks_the_original_principal_and_the_current_grant_first() {
 // ---- 修正ラウンド3：#331 の実再起動（同じ DB でサービスを作り直す） ----
 
 /// 前の実行が残した、動いていた作業セッションと開いた権限の確認を、DB に直接置く（落ちたあとの状態）。
-fn leave_a_lost_permission(location: &StoreLocation) {
+fn leave_a_lost_permission(location: &StoreLocation, role: deck_api::SessionRole) {
     let mut store = SqliteStore::open(location.clone()).unwrap();
     let mut owned = session("old", SessionState::Working);
     owned.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    owned.role = Some(role);
     store
         .commit(
             at(T0),
@@ -743,7 +744,8 @@ fn attention_ids(h: &Harness) -> Vec<String> {
 }
 
 /// 停止中にサービスが実際に再起動したら、OFF のまま。古い権限の確認は取り下げ、新しい「作業を再開するか」
-/// の判断待ちは出さない。同じ再起動を Running で迎えたときは、これまでどおり判断待ちが出る（対照）。
+/// の判断待ちは bot 所有（統括 bot の役割）のセッションには出さない。利用者の手動セッション（作業）には、停止中でも
+/// 出す。同じ再起動を Running で迎えたときは、これまでどおり判断待ちが出る（対照）。
 #[tokio::test]
 async fn a_real_restart_while_paused_stays_off_withdraws_old_permissions_and_asks_nothing() {
     let location = |dir: &tempfile::TempDir| StoreLocation {
@@ -757,7 +759,7 @@ async fn a_real_restart_while_paused_stays_off_withdraws_old_permissions_and_ask
         let h = harness_with(SqliteStore::open(location(&control)).unwrap());
         assert!(h.service.bot_running());
     }
-    leave_a_lost_permission(&location(&control));
+    leave_a_lost_permission(&location(&control), deck_api::SessionRole::Work);
     let h = harness_with(SqliteStore::open(location(&control)).unwrap());
     assert!(h.service.bot_running());
     assert_eq!(attention_ids(&h), ["restart-perm:a-1"]);
@@ -771,7 +773,7 @@ async fn a_real_restart_while_paused_stays_off_withdraws_old_permissions_and_ask
         assert_eq!(status.phase, BotPhase::Paused);
         status.generation
     };
-    leave_a_lost_permission(&location(&dir));
+    leave_a_lost_permission(&location(&dir), deck_api::SessionRole::Coordinator);
     let h = harness_with(SqliteStore::open(location(&dir)).unwrap());
     // OFF のまま（復元した停止を Running で上書きしない）。
     let status = h.service.bot_status().unwrap();
@@ -791,4 +793,53 @@ async fn a_real_restart_while_paused_stays_off_withdraws_old_permissions_and_ask
     let h = harness_with(SqliteStore::open(location(&dir)).unwrap());
     assert_eq!(h.service.bot_status().unwrap().phase, BotPhase::Paused);
     assert!(attention_ids(&h).is_empty());
+}
+
+/// 停止中の再起動でも、利用者の手動セッションの再開の判断待ちは抑えない（bot 所有のものだけ抑える）。
+#[tokio::test]
+async fn a_restart_while_paused_still_asks_about_a_manual_session() {
+    let location = |dir: &tempfile::TempDir| StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let h = harness_with(SqliteStore::open(location(&dir)).unwrap());
+        assert_eq!(pause_to_paused(&h).phase, BotPhase::Paused);
+    }
+    leave_a_lost_permission(&location(&dir), deck_api::SessionRole::Work);
+    let h = harness_with(SqliteStore::open(location(&dir)).unwrap());
+    assert_eq!(h.service.bot_status().unwrap().phase, BotPhase::Paused);
+    assert_eq!(attention_ids(&h), ["restart-perm:a-1"]);
+}
+
+/// 全体の再開は所有者だけ。pause の grant（全体を覆うものでも）では再開できない。
+#[tokio::test]
+async fn an_operator_with_a_whole_instance_pause_grant_cannot_resume() {
+    let h = harness();
+    let grant = BotControlCommand {
+        subject: Some("ops".into()),
+        grant_operation: Some("pause".into()),
+        scopes: vec![instance_scope()],
+        ..command(BotOperation::IssueGrant, "g1", 0)
+    };
+    run(&h, grant).unwrap();
+    let ops = BotActor::Operator("ops".into());
+    let revision = h.service.bot_status().unwrap().revision;
+    // 運用者は全体を停止できる（pause の grant）。
+    let paused = run_as(&h, &ops, pause_none("p1", revision)).unwrap();
+    assert_eq!(paused.status.phase, BotPhase::Pausing);
+    h.service.bot_drive().unwrap();
+    let status = h.service.bot_status().unwrap();
+    assert_eq!(status.phase, BotPhase::Paused);
+    // 再開は断る。状態は Paused のまま。
+    let resume = BotControlCommand {
+        confirm: true,
+        ..command(BotOperation::Resume, "r1", status.revision)
+    };
+    let denied = run_as(&h, &ops, resume.clone()).unwrap_err();
+    assert_eq!(denied.kind, ApiErrorKind::Forbidden);
+    assert_eq!(h.service.bot_status().unwrap().phase, BotPhase::Paused);
+    // 所有者は再開できる。
+    run(&h, resume).unwrap();
 }
