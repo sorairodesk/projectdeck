@@ -407,6 +407,41 @@ mod strict {
         assert_eq!(f.count("decision_explanation_packs"), 1);
     }
 
+    /// P1: 答えの本文（却下の理由の内側・自由記述）の秘密も、冪等記録・確定イベントに原文で残らない。
+    #[tokio::test]
+    async fn secrets_inside_the_answer_body_never_reach_the_idempotency_record() {
+        let f = fixture().await;
+        enable(&f).await;
+        let inner_secret = "ghp_QWERTYUIOPASDFGHJKLZXCVBNM1234567890qwer";
+        let id = f.ask("内側の理由を確かめる問い").await;
+        let shown = presentation(&f, &id).await;
+        let reason = Some(DecisionReason {
+            code: DecisionReasonCode::Other,
+            text: Some("理由は別".into()),
+        });
+        let dismiss = AttentionAnswer::Dismiss(DismissAnswer {
+            reason: Some(format!("{inner_secret} は使えない")),
+        });
+        let _: AttentionItem =
+            read(explained(&f, &id, dismiss, &shown.presentation_id, reason, "k").await).await;
+        let body: String = f
+            .raw()
+            .query_row("SELECT group_concat(response) FROM idempotency", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!body.contains(inner_secret), "冪等記録に内側の原文");
+        let events: String = f
+            .raw()
+            .query_row(
+                "SELECT group_concat(body) FROM decision_explanation_packs",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!events.contains(inner_secret), "パックに原文");
+    }
+
     #[tokio::test]
     async fn a_conditional_approval_and_a_free_text_answer_are_reproduced_as_decided() {
         let f = fixture().await;

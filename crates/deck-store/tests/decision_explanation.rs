@@ -1236,6 +1236,47 @@ mod strict {
         assert!(pack.resolution.chosen_keys.is_empty());
     }
 
+    /// P1: 確定イベントの本文とパックの本文が（伏字・正規化後に）一致しなければ、確定全体を拒む。
+    #[test]
+    fn a_body_that_differs_between_the_event_and_the_pack_refuses_the_whole_commit() {
+        let mut f = fixture();
+        let (revision, pres) = ready(&mut f, "a1");
+        let mut edited = commit("a1", &pres, "approve_with_edits", revision, "k1");
+        edited.edits = Some("B の見出しを直す".into());
+        let refused = f.store.write_with_records(
+            at(10),
+            answer_write(
+                vec![choose_with_edits("a1", 1, "別の修正指示")],
+                "k1",
+                vec![tag(0, "a1", ClosureCause::UserAnswer)],
+            ),
+            &[],
+            Some(edited),
+        );
+        assert!(refused.is_err(), "修正指示の本文が違えば拒む");
+        assert_eq!(f.status("a1"), AttentionStatus::Open);
+        assert!(matches!(
+            f.store.decision_pack(&aid("a1")).unwrap(),
+            PackLookup::Missing
+        ));
+
+        let (r2, p2) = ready_more(&mut f, "a2");
+        let mut text = commit("a2", &p2, "text", r2, "k2");
+        text.answer_text = Some("方針は A".into());
+        let refused = f.store.write_with_records(
+            at(11),
+            answer_write(
+                vec![answer_text("a2", "方針は B")],
+                "k2",
+                vec![tag(0, "a2", ClosureCause::UserAnswer)],
+            ),
+            &[],
+            Some(text),
+        );
+        assert!(refused.is_err(), "自由記述の本文が違えば拒む");
+        assert_eq!(f.status("a2"), AttentionStatus::Open);
+    }
+
     /// 2件目以降の判断待ち（設定は ON のまま、登録と提示版だけ足す）。
     fn ready_more(f: &mut Fixture, id: &str) -> (i64, String) {
         let row = f.store.decision_scopes(&project()).unwrap().remove(0);
@@ -1291,6 +1332,54 @@ mod strict {
         );
         reopened.mark_answer_delivered(&aid("a1"), at(30)).unwrap();
         assert!(reopened.pending_answer_deliveries().unwrap().is_empty());
+    }
+
+    /// P1: 配信済みの印は、宛先の永続の受付と同じトランザクションでだけ付く。受付は判断ID・閉鎖 rev で冪等。
+    #[test]
+    fn delivery_is_marked_only_with_a_durable_acceptance_and_never_duplicates() {
+        let mut f = fixture();
+        let (revision, pres) = ready(&mut f, "a1");
+        answer_with_pack(&mut f, "a1", &pres, revision, "key-1").unwrap();
+        let queued = |f: &Fixture| -> i64 {
+            f.raw()
+                .query_row(
+                    "SELECT count(*) FROM send_queue WHERE id LIKE 'dq-a1-%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        // 受付の前は、受付も印もない。
+        assert_eq!(queued(&f), 0);
+        assert_eq!(f.store.pending_answer_deliveries().unwrap().len(), 1);
+        let coordinator = deck_api::CoordinatorId("c1".into());
+        assert!(
+            f.store
+                .accept_answer_delivery(&aid("a1"), &coordinator, "答え", at(20))
+                .unwrap()
+        );
+        assert_eq!(queued(&f), 1);
+        assert!(f.store.pending_answer_deliveries().unwrap().is_empty());
+        // 受付の後に印だけ戻された状態（再起動で再試行）でも、順番待ちは1件のまま増えない。
+        f.raw()
+            .execute(
+                "UPDATE decision_answer_deliveries SET delivered_at = NULL",
+                [],
+            )
+            .unwrap();
+        assert!(
+            f.store
+                .accept_answer_delivery(&aid("a1"), &coordinator, "答え", at(21))
+                .unwrap()
+        );
+        assert_eq!(queued(&f), 1, "同じ判断・同じ閉鎖 rev の受付は1件");
+        // 済みの判断への再呼び出しは何もしない。
+        assert!(
+            !f.store
+                .accept_answer_delivery(&aid("a1"), &coordinator, "答え", at(22))
+                .unwrap()
+        );
+        assert_eq!(queued(&f), 1);
     }
 
     /// P2: 前提の期限切れは、通常の置換と別の原因で保存され、あとから引ける。

@@ -289,6 +289,19 @@ pub trait DecisionExplanationStore {
         Ok(Vec::new())
     }
 
+    /// 答えの知らせを、宛先（統括 dot）の永続の順番待ちに受け付けさせ、同じトランザクションで配信済みにする。
+    /// 順番待ちの ID は判断ID・閉鎖 rev から決まるので、何度呼んでも1件しか入らない。すでに配信済みなら
+    /// 何もせず `false`。受け付けて印を付けたら `true`（受付と印は分かれない＝欠落も重複もない）。
+    fn accept_answer_delivery(
+        &mut self,
+        _judgment: &AttentionId,
+        _coordinator: &deck_api::CoordinatorId,
+        _text: &str,
+        _at: Timestamp,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
     /// 答えの知らせを配信できたと記録する（もう再送しない）。
     fn mark_answer_delivered(
         &mut self,

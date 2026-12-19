@@ -8,7 +8,6 @@
 //! - 閉鎖のタグ：厳格範囲の Open を閉じる出来事（期限・置換・夜間）に、サーバー側の発行元として原因を付ける。
 //! - 読み出し：パックの照合は deck-store、ここは権限の確認と現在の伏字方針の投影だけ。
 
-use deck_agent::AgentRuntime;
 use deck_api::*;
 use deck_store::{
     AttentionClosureTag, AttentionEnrollment, ClosureCause, DecisionEnrollment, DecisionPackCommit,
@@ -242,13 +241,17 @@ impl Service {
         };
         // 理由は、冪等記録の指紋にもパックにも入る前に伏字をかける（理由の原文はどこにも保存しない）。
         // 同じ原文の再送は同じ伏字になるので、再送の照合は変わらない。
+        // 答えの本文（修正指示・自由記述・却下の理由）も同じ。伏字・正規化した文字だけを、指紋・確定イベント・
+        // パックに使う（確定イベントが決める本文は、伏字済みのこの版だけ）。
         let reason = reason.map(redact_reason);
+        let mut plain = plain;
+        plain.answer = redact_answer(plain.answer);
         let print = Self::fingerprint(
             AttentionRoute::AnswerAttention,
             &id.0,
             &(&plain, &presentation_id, &reason, &principal),
         );
-        let mut runtime = lock(&self.runtime);
+        let _runtime = lock(&self.runtime);
         if let Some(mut item) =
             Self::replay::<AttentionItem>(&lock(&self.inner), &plain.idempotency_key, &print)?
         {
@@ -334,14 +337,12 @@ impl Service {
                 // 修正指示・自由記述は伏字をかけて保存する（再現で同じ内容が戻る）。
                 edits: match &plain.answer {
                     AttentionAnswer::Choice(c) if operation == "approve_with_edits" => {
-                        c.edits.as_deref().map(|e| redact::redacted(e.trim()))
+                        c.edits.clone()
                     }
                     _ => None,
                 },
                 answer_text: match &plain.answer {
-                    AttentionAnswer::Text(t) if !t.text.trim().is_empty() => {
-                        Some(redact::redacted(t.text.trim()))
-                    }
+                    AttentionAnswer::Text(t) if !t.text.trim().is_empty() => Some(t.text.clone()),
                     _ => None,
                 },
                 reason,
@@ -374,26 +375,30 @@ impl Service {
             }
             item
         };
-        // 頼んだ dot へ答えを送る（コミット済みの結果から、1回だけ）。
-        self.deliver_dot_answer(runtime.as_mut(), &item);
-        // 配信できたと記録する。ここで落ちても、未配信の印が残るので起動後の定期整理が再送する。
-        self.mark_delivered(id);
+        // 頼んだ dot の永続の順番待ちが受け付けたときだけ、配信済みの印を付ける（受付と印は同じ
+        // トランザクション）。宛先不在などで受け付けられなければ未配信のまま残り、定期整理が再試行する。
+        self.accept_dot_answer(id, &item);
         let mut item = item;
         crate::attention::decorate(&mut item);
         Ok(item)
     }
 
-    fn mark_delivered(&self, id: &AttentionId) {
+    /// 配信先のない答え（知らせが要らないもの）を配信済みにする。記録できたら true。
+    pub(super) fn mark_delivered(&self, id: &AttentionId) -> bool {
         let mut inner = lock(&self.inner);
-        if let Err(error) = inner.store.mark_answer_delivered(id, self.clock.now()) {
-            eprintln!("deck-service: 答えの配信済みを記録できない {id}: {error}");
+        match inner.store.mark_answer_delivered(id, self.clock.now()) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("deck-service: 答えの配信済みを記録できない {id}: {error}");
+                false
+            }
         }
     }
 
     /// 確定と同じトランザクションで「未配信」と記録した答えの知らせを、頼んだ dot へ再送する。定期整理
-    /// （起動後の最初の回を含む）から呼ぶ。`runtime` のロックを持ったまま呼ぶ。頼んだ dot がまだ
-    /// 戻っていなければ未配信のまま残し、次の回でやり直す。
-    pub(crate) fn resend_pending_answers(&self, runtime: &mut dyn AgentRuntime) {
+    /// （起動後の最初の回を含む）から呼ぶ。受け付けさせられなかった
+    /// もの（宛先が保存先にいない・保存の失敗）は未配信のまま残し、次の回でやり直す。
+    pub(crate) fn resend_pending_answers(&self) {
         let pending = match lock(&self.inner).store.pending_answer_deliveries() {
             Ok(pending) => pending,
             Err(error) => {
@@ -411,13 +416,8 @@ impl Service {
             };
             // dot の質問でないもの（届け先がない）は、配信済みとして閉じる。dot の質問は、頼んだ dot が
             // 戻っているときだけ送る（戻っていなければ知らせを置く先がないので、次の回に回す）。
-            if let Some(coordinator) = super::dot_questions::asker(&id) {
-                if !lock(&self.dots).contains_key(&coordinator) {
-                    continue;
-                }
-                self.deliver_dot_answer(runtime, &item);
-            }
-            self.mark_delivered(&id);
+            // 宛先の永続の順番待ちが受け付けたときだけ印を付ける（受け付けられなければ次の回に回す）。
+            self.accept_dot_answer(&id, &item);
         }
     }
 
@@ -598,6 +598,28 @@ impl Service {
 
 // ---- 純粋な組み立て ----
 
+/// 答えの本文に伏字・正規化（trim）をかける。空の修正指示は「なし」にする。
+fn redact_answer(answer: AttentionAnswer) -> AttentionAnswer {
+    match answer {
+        AttentionAnswer::Choice(mut c) => {
+            c.edits = c
+                .edits
+                .map(|e| redact::redacted(e.trim()))
+                .filter(|e| !e.is_empty());
+            AttentionAnswer::Choice(c)
+        }
+        AttentionAnswer::Text(mut t) => {
+            t.text = redact::redacted(t.text.trim());
+            AttentionAnswer::Text(t)
+        }
+        AttentionAnswer::Dismiss(mut d) => {
+            d.reason = d.reason.map(|r| redact::redacted(r.trim()));
+            AttentionAnswer::Dismiss(d)
+        }
+        other => other,
+    }
+}
+
 fn redact_reason(mut reason: DecisionReason) -> DecisionReason {
     if let Some(text) = reason.text.take() {
         let text = redact::redacted(text.trim());
@@ -733,10 +755,20 @@ fn project_pack(
     mut pack: DecisionExplanationPack,
     notes: &mut Vec<String>,
 ) -> DecisionExplanationPack {
-    let mut extra = Vec::new();
+    let mut extra: Vec<Replacement> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
     let mut fix = |path: &str, text: &mut String| {
-        if let Some((out, _)) = redact::redact(text) {
-            extra.push(path.to_string());
+        if let Some((out, found)) = redact::redact(text) {
+            paths.push(path.to_string());
+            for (kind, count) in found.kinds() {
+                for _ in 0..count {
+                    extra.push(Replacement {
+                        path: path.to_string(),
+                        kind: kind.to_string(),
+                        marker: redact::mask_text(kind),
+                    });
+                }
+            }
             *text = out;
         }
     };
@@ -744,11 +776,23 @@ fn project_pack(
     for (index, option) in pack.snapshot.options.iter_mut().enumerate() {
         fix(&format!("snapshot.options[{index}]"), &mut option.label);
     }
+    if let Some(basis) = &mut pack.snapshot.recommendation_basis {
+        fix("snapshot.recommendation_basis", basis);
+    }
+    if let Some(reversibility) = &mut pack.snapshot.reversibility {
+        fix("snapshot.reversibility", reversibility);
+    }
     if let Some(premise) = &mut pack.snapshot.premise {
         fix("snapshot.premise", premise);
     }
     for (index, material) in pack.materials.iter_mut().enumerate() {
         fix(&format!("materials[{index}]"), &mut material.excerpt);
+    }
+    if let Some(edits) = &mut pack.resolution.edits {
+        fix("resolution.edits", edits);
+    }
+    if let Some(text) = &mut pack.resolution.answer_text {
+        fix("resolution.answer_text", text);
     }
     if let Some(reason) = pack
         .resolution
@@ -758,11 +802,17 @@ fn project_pack(
     {
         fix("resolution.reason", reason);
     }
-    if !extra.is_empty() {
+    if !paths.is_empty() {
         notes.push(format!(
-            "現在の伏字方針で追加の伏字を当てた（原本は更新していない）: {}",
-            extra.join(", ")
+            "現在の伏字方針で追加の伏字を当てた（原本は更新していない。原本の content_hash: {}）: {}",
+            pack.integrity.content_hash,
+            paths.join(", ")
         ));
+        pack.redaction.replacements.extend(extra);
+        // 投影後の内容に合わせたハッシュ（保存済みの正本のハッシュではない）。
+        if let Ok(hash) = deck_store::pack_content_hash(&pack) {
+            pack.integrity.content_hash = hash;
+        }
     }
     pack
 }
@@ -828,6 +878,37 @@ mod tests {
         // 取得時刻を捏造しない。
         assert!(draft.materials[0].fetched_at.is_none());
         assert_eq!(draft.snapshot.risk.as_deref(), Some("irreversible"));
+    }
+
+    #[test]
+    fn projection_masks_new_fields_and_reports_the_projected_hash() {
+        let secret = "ghp_QWERTYUIOPASDFGHJKLZXCVBNM1234567890qwer";
+        let pack: DecisionExplanationPack = serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "record_kind": "decision_explanation_pack", "pack_id": "p",
+            "judgment_id": "a", "project_id": "p", "scope": "ordinary_answer_attention",
+            "presentation_id": "x", "presentation_hash": "h",
+            "snapshot": {"model_version": 1, "ask": "問い",
+                "recommendation_basis": format!("根拠 {secret}"),
+                "reversibility": format!("戻し方 {secret}")},
+            "resolution": {"resolved_at": "2026-12-19T00:00:00Z", "event_rev": 2, "actor_kind": "user",
+                "operation": "approve_with_edits", "edits": format!("直す {secret}"),
+                "answer_text": format!("答え {secret}")},
+            "materials": [], "session_refs": [],
+            "redaction": {"ruleset_id": "r", "ruleset_version": 1},
+            "integrity": {"canonical_version": 1, "hash_algorithm": "sha256", "content_hash": "old"}
+        }))
+        .unwrap();
+        let mut notes = Vec::new();
+        let out = project_pack(pack, &mut notes);
+        let all = serde_json::to_string(&out).unwrap();
+        assert!(!all.contains(secret), "{all}");
+        assert_eq!(out.redaction.replacements.len(), 4);
+        assert_ne!(out.integrity.content_hash, "old");
+        assert_eq!(
+            out.integrity.content_hash,
+            deck_store::pack_content_hash(&out).unwrap()
+        );
+        assert!(notes[0].contains("resolution.edits"));
     }
 
     #[test]

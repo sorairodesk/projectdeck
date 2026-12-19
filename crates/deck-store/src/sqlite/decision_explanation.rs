@@ -388,12 +388,15 @@ fn plan_pack(
                 };
                 keys.push(option.key.clone());
             }
-            let edited = choice
+            // 本文は伏字・正規化済みの版（trim）がイベントとパックで完全に一致すること。
+            let event_edits = choice
                 .edits
                 .as_deref()
-                .is_some_and(|e| !e.trim().is_empty());
-            if edited != commit.edits.is_some() {
-                return conflict("修正指示がイベントの答えと合わない");
+                .map(str::trim)
+                .filter(|e| !e.is_empty());
+            let edited = event_edits.is_some();
+            if event_edits != commit.edits.as_deref().map(str::trim) {
+                return conflict("修正指示の本文がイベントの答えと合わない");
             }
             if commit.answer_text.is_some() {
                 return conflict("選択の答えに自由記述は付けられない");
@@ -408,10 +411,10 @@ fn plan_pack(
             )
         }
         Some(AttentionAnswer::Text(answer)) => {
-            if commit.edits.is_some()
-                || commit.answer_text.is_some() != !answer.text.trim().is_empty()
+            let event_text = Some(answer.text.trim()).filter(|t| !t.is_empty());
+            if commit.edits.is_some() || event_text != commit.answer_text.as_deref().map(str::trim)
             {
-                return conflict("自由記述がイベントの答えと合わない");
+                return conflict("自由記述の本文がイベントの答えと合わない");
             }
             ("text", Vec::new())
         }
@@ -956,6 +959,52 @@ impl DecisionExplanationStore for SqliteStore {
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(ids.into_iter().map(AttentionId).collect())
+    }
+
+    fn accept_answer_delivery(
+        &mut self,
+        judgment: &AttentionId,
+        coordinator: &deck_api::CoordinatorId,
+        text: &str,
+        at: Timestamp,
+    ) -> Result<bool, StoreError> {
+        if !schema_ready(&self.connection)? {
+            return Ok(false);
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rev: Option<i64> = tx
+            .query_row(
+                "SELECT closure_rev FROM decision_answer_deliveries
+                 WHERE judgment_id = ?1 AND delivered_at IS NULL",
+                [&judgment.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(rev) = rev else {
+            return Ok(false);
+        };
+        // 受付の ID は判断IDと閉鎖 rev で決まる。印と同じトランザクションなので、途中で落ちても
+        // 「受付なしで印だけ」「印なしで受付だけ」にはならない。
+        tx.execute(
+            "INSERT INTO send_queue(id, target_kind, target, text, queued_at)
+             VALUES (?1, 'coordinator', ?2, ?3, ?4)
+             ON CONFLICT(id) DO NOTHING",
+            params![
+                format!("dq-{}-{rev}", judgment.0),
+                coordinator.0,
+                text,
+                at.unix_secs()
+            ],
+        )?;
+        tx.execute(
+            "UPDATE decision_answer_deliveries SET delivered_at = ?2
+             WHERE judgment_id = ?1 AND delivered_at IS NULL",
+            params![judgment.0, at.unix_secs()],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     fn mark_answer_delivered(
