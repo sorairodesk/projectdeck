@@ -54,6 +54,8 @@ pub struct MemoryStore {
     settings_responses:
         BTreeMap<(String, String, ProjectId, IdempotencyKey), StoredSettingsResponse>,
     pressure_audit: Vec<PressureAudit>,
+    reservations: Vec<crate::Reservation>,
+    emergencies: Vec<crate::EmergencyEvidence>,
     /// 立てると、新ポリシーの確定（[`AttentionPressureStore::commit_pressure`]）が何も書かずに失敗する
     /// （確定の障害のテスト用。複製とも共有する）。
     pressure_fault: Arc<AtomicBool>,
@@ -717,6 +719,26 @@ impl AttentionPressureStore for MemoryStore {
         if self.pressure_fault.load(Ordering::SeqCst) {
             return Err(StoreError::Io("新ポリシーの確定の障害（テスト）".into()));
         }
+        if let Some(expect) = commit.expect {
+            let now = crate::PressureBase {
+                generation: self
+                    .pressure
+                    .get(&commit.project)
+                    .map_or(0, |r| r.generation),
+                effective_hold_limit: self
+                    .attention_limits
+                    .get(&commit.project)
+                    .map_or(deck_api::DEFAULT_ATTENTION_HOLD_LIMIT, |limit| {
+                        limit.hold_limit.max(1)
+                    }),
+            };
+            if now != expect {
+                return Err(StoreError::Conflict(format!(
+                    "設定が読んだあとに変わった（世代 {}→{}）",
+                    expect.generation, now.generation
+                )));
+            }
+        }
         self.pressure.insert(commit.project.clone(), commit.record);
         match commit.legacy {
             Some(Some((hold_limit, daily_target))) => {
@@ -757,6 +779,149 @@ impl AttentionPressureStore for MemoryStore {
             .filter(|a| &a.project == project)
             .cloned()
             .collect())
+    }
+
+    fn reserve_admission(
+        &mut self,
+        new: crate::Reservation,
+        max_active: u64,
+        now: Timestamp,
+    ) -> Result<crate::ReserveOutcome, StoreError> {
+        use crate::{ReservationState, ReserveOutcome};
+        let live =
+            |r: &crate::Reservation| r.state == ReservationState::Reserved && r.expires_at > now;
+        if self
+            .reservations
+            .iter()
+            .any(|r| r.project == new.project && r.request_id == new.request_id && live(r))
+        {
+            return Ok(ReserveOutcome::Existing);
+        }
+        let active = self
+            .reservations
+            .iter()
+            .filter(|r| r.project == new.project && live(r))
+            .count() as u64;
+        if active >= max_active {
+            return Ok(ReserveOutcome::Full);
+        }
+        self.reservations
+            .retain(|r| !(r.project == new.project && r.request_id == new.request_id));
+        self.reservations.push(new);
+        Ok(ReserveOutcome::Reserved)
+    }
+
+    fn active_reservations(
+        &self,
+        project: &ProjectId,
+        now: Timestamp,
+    ) -> Result<Vec<crate::Reservation>, StoreError> {
+        Ok(self
+            .reservations
+            .iter()
+            .filter(|r| {
+                &r.project == project
+                    && r.state == crate::ReservationState::Reserved
+                    && r.expires_at > now
+            })
+            .cloned()
+            .collect())
+    }
+
+    fn release_reservations(
+        &mut self,
+        project: &ProjectId,
+        request_ids: &[String],
+        reason: &str,
+        _at: Timestamp,
+    ) -> Result<usize, StoreError> {
+        let mut released = 0;
+        for r in self.reservations.iter_mut().filter(|r| {
+            &r.project == project
+                && r.state == crate::ReservationState::Reserved
+                && request_ids.contains(&r.request_id)
+        }) {
+            r.state = crate::ReservationState::Released(reason.to_owned());
+            released += 1;
+        }
+        Ok(released)
+    }
+
+    fn expire_reservations(
+        &mut self,
+        project: &ProjectId,
+        now: Timestamp,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut ids = Vec::new();
+        for r in self.reservations.iter_mut().filter(|r| {
+            &r.project == project
+                && r.state == crate::ReservationState::Reserved
+                && r.expires_at <= now
+        }) {
+            r.state = crate::ReservationState::Released("expired".into());
+            ids.push(r.request_id.clone());
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    fn record_emergency(
+        &mut self,
+        new: crate::EmergencyEvidence,
+        audit: Vec<PressureAudit>,
+    ) -> Result<crate::EmergencyRecorded, StoreError> {
+        use crate::{EmergencyRecorded, EmergencyState};
+        let same = |e: &crate::EmergencyEvidence| {
+            e.project == new.project
+                && e.target == new.target
+                && e.decision_kind == new.decision_kind
+                && e.premise == new.premise
+        };
+        let recorded = if let Some(old) = self
+            .emergencies
+            .iter_mut()
+            .find(|e| same(e) && e.state == EmergencyState::Presented)
+        {
+            let deadline_updated = old.deadline != new.deadline;
+            if deadline_updated {
+                old.deadline = new.deadline;
+                old.verified_at = new.verified_at;
+            }
+            EmergencyRecorded::Duplicate {
+                attention: old.attention.clone(),
+                deadline: new.deadline,
+                deadline_updated,
+            }
+        } else {
+            self.emergencies.retain(|e| !same(e));
+            self.emergencies.push(new);
+            EmergencyRecorded::New
+        };
+        self.pressure_audit.extend(audit);
+        Ok(recorded)
+    }
+
+    fn emergency_evidence(
+        &self,
+        project: &ProjectId,
+    ) -> Result<Vec<crate::EmergencyEvidence>, StoreError> {
+        Ok(self
+            .emergencies
+            .iter()
+            .filter(|e| &e.project == project)
+            .cloned()
+            .collect())
+    }
+
+    fn close_emergency(&mut self, attention: &deck_api::AttentionId) -> Result<(), StoreError> {
+        for e in self
+            .emergencies
+            .iter_mut()
+            .filter(|e| &e.attention == attention)
+        {
+            e.state = crate::EmergencyState::Closed;
+        }
+        Ok(())
     }
 }
 

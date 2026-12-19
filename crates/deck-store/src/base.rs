@@ -612,6 +612,92 @@ pub struct PressureCommit {
     pub idempotency: Option<SettingsIdempotency>,
     pub audit: Vec<PressureAudit>,
     pub at: Timestamp,
+    /// 呼ぶ側が読んだ時点の基準。あれば、同じトランザクションの中で今の保存状態と照合し、食い違えば
+    /// [`StoreError::Conflict`] で何も書かない（読んだあとに設定・旧上限が変わった更新を拒む）。
+    pub expect: Option<PressureBase>,
+}
+
+/// 新ポリシーの更新が前提にした保存状態（トランザクション内の照合用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PressureBase {
+    /// 設定世代（行がなければ 0）。
+    pub generation: u64,
+    /// 実効旧上限（`project_attention_limits` の行があれば `max(1, hold_limit)`、なければ既定 10）。
+    pub effective_hold_limit: u32,
+}
+
+/// 生成予約の状態。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReservationState {
+    /// 有効（期限内なら枠を1つ消費する）。
+    Reserved,
+    /// 解放済み。理由は `started`・`expired`・`cancelled` など。枠は消費しない。
+    Released(String),
+}
+
+/// 生成予約1件（`attention_generation_admission`）。企画と要求 ID で一意。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reservation {
+    pub project: deck_api::ProjectId,
+    /// 要求 ID。同じ要求の再予約は枠を二重に消費しない。
+    pub request_id: String,
+    pub producer: String,
+    pub kind: String,
+    pub state: ReservationState,
+    pub reserved_at: Timestamp,
+    pub expires_at: Timestamp,
+}
+
+/// 予約の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReserveOutcome {
+    /// 新しく枠を取った。
+    Reserved,
+    /// 同じ要求の有効な予約が既にある（枠は増やさない）。
+    Existing,
+    /// 有効な予約が上限（`max_active`）に達していて、取れなかった。
+    Full,
+}
+
+/// 緊急の証跡の状態。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmergencyState {
+    /// 判断を提示した。
+    Presented,
+    /// 判断の解決・失効・期限到達で閉じた。
+    Closed,
+}
+
+/// 緊急割込みの検証済みの証跡（`attention_emergency_evidence`）。企画・対象・判断種・前提版で一意。
+/// 原文は複製せず、判断の ID に結ぶ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmergencyEvidence {
+    pub project: deck_api::ProjectId,
+    /// 対象（具体的な作業の識別子）。
+    pub target: String,
+    /// 判断種別。
+    pub decision_kind: String,
+    /// 前提版（なければ空文字）。
+    pub premise: String,
+    pub attention: deck_api::AttentionId,
+    /// 検証済みの出所の種別（`human`・`upstream`）。
+    pub source: String,
+    pub deadline: Timestamp,
+    pub verified_at: Timestamp,
+    pub state: EmergencyState,
+}
+
+/// 緊急の証跡の記録の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmergencyRecorded {
+    /// 新しい証跡。
+    New,
+    /// 同じ（企画・対象・判断種・前提版）が既にある。既存の判断の ID と、更新後の期限。
+    Duplicate {
+        attention: deck_api::AttentionId,
+        deadline: Timestamp,
+        deadline_updated: bool,
+    },
 }
 
 /// 企画ごとの新ポリシー（注意予算と生成側の背圧、#272）。画面に出る一覧（`StateSnapshot`）には入らないので、
@@ -636,6 +722,49 @@ pub trait AttentionPressureStore {
         &self,
         project: &deck_api::ProjectId,
     ) -> Result<Vec<PressureAudit>, StoreError>;
+    /// 生成予約を原子的に取る（1つのトランザクションで「有効な予約を数える→上限未満なら挿入」）。同じ
+    /// 要求 ID の有効な予約があれば [`ReserveOutcome::Existing`]。期限切れ・解放済みの同じ要求は取り直せる。
+    /// `max_active` は、この企画の有効な予約の上限（呼ぶ側が実効の上限から未解決数を引いて渡す）。
+    fn reserve_admission(
+        &mut self,
+        reservation: Reservation,
+        max_active: u64,
+        now: Timestamp,
+    ) -> Result<ReserveOutcome, StoreError>;
+    /// 企画の、`now` に有効な予約（状態が `Reserved` で期限内）。
+    fn active_reservations(
+        &self,
+        project: &deck_api::ProjectId,
+        now: Timestamp,
+    ) -> Result<Vec<Reservation>, StoreError>;
+    /// 予約を解放する（`Reserved` のものだけ）。解放した件数を返す。
+    fn release_reservations(
+        &mut self,
+        project: &deck_api::ProjectId,
+        request_ids: &[String],
+        reason: &str,
+        at: Timestamp,
+    ) -> Result<usize, StoreError>;
+    /// 期限を過ぎた `Reserved` を `expired` にする。解放した要求 ID を返す。
+    fn expire_reservations(
+        &mut self,
+        project: &deck_api::ProjectId,
+        now: Timestamp,
+    ) -> Result<Vec<String>, StoreError>;
+    /// 緊急の証跡を原子的に記録する（監査も同じトランザクション）。重複なら既存を更新せず（期限が違えば
+    /// 期限だけ同じ記録を更新）、[`EmergencyRecorded::Duplicate`] を返す。
+    fn record_emergency(
+        &mut self,
+        evidence: EmergencyEvidence,
+        audit: Vec<PressureAudit>,
+    ) -> Result<EmergencyRecorded, StoreError>;
+    /// 企画の緊急の証跡（記録順）。
+    fn emergency_evidence(
+        &self,
+        project: &deck_api::ProjectId,
+    ) -> Result<Vec<EmergencyEvidence>, StoreError>;
+    /// 緊急の証跡を閉じる（判断の解決・失効・期限到達）。
+    fn close_emergency(&mut self, attention: &deck_api::AttentionId) -> Result<(), StoreError>;
 }
 
 /// 1つのトランザクションで書くもの（[`DeckStore::write`]）。

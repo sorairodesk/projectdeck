@@ -1,7 +1,8 @@
 //! 注意予算と生成側の背圧（#272）の新ポリシーの表。設計 v2.7 §5.1。
 
 use deck_api::{
-    IdempotencyKey, Mode, PressureRecord, ProjectId, ReleaseSource, StageConfig, Timestamp,
+    AttentionId, DEFAULT_ATTENTION_HOLD_LIMIT, IdempotencyKey, Mode, PressureRecord, ProjectId,
+    ReleaseSource, StageConfig, Timestamp,
 };
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
@@ -9,8 +10,92 @@ use super::SqliteStore;
 use super::read::many;
 use super::value::time;
 use crate::{
-    AttentionPressureStore, PressureAudit, PressureCommit, StoreError, StoredSettingsResponse,
+    AttentionPressureStore, EmergencyEvidence, EmergencyRecorded, EmergencyState, PressureAudit,
+    PressureBase, PressureCommit, Reservation, ReservationState, ReserveOutcome, StoreError,
+    StoredSettingsResponse,
 };
+
+/// トランザクションの中で読む、今の保存状態（世代・実効旧上限）。
+fn current_base(tx: &Transaction<'_>, project: &ProjectId) -> Result<PressureBase, StoreError> {
+    let generation: Option<i64> = tx
+        .query_row(
+            "SELECT generation FROM attention_pressure_policy WHERE project = ?1",
+            params![project.0],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let hold: Option<i64> = tx
+        .query_row(
+            "SELECT hold_limit FROM project_attention_limits WHERE project = ?1",
+            params![project.0],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(PressureBase {
+        generation: u64::try_from(generation.unwrap_or(0).max(0)).unwrap_or(0),
+        effective_hold_limit: hold.map_or(DEFAULT_ATTENTION_HOLD_LIMIT, |hold| {
+            u32::try_from(hold.max(1)).unwrap_or(u32::MAX)
+        }),
+    })
+}
+
+fn insert_audit(tx: &Transaction<'_>, audit: &PressureAudit) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO attention_pressure_audit(project, at, operation, principal, generation, detail)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            audit.project.0,
+            audit.at.unix_secs(),
+            audit.operation,
+            audit.principal,
+            i64::try_from(audit.generation).unwrap_or(i64::MAX),
+            audit.detail,
+        ],
+    )?;
+    Ok(())
+}
+
+fn reservation(row: &Row<'_>) -> Result<Reservation, StoreError> {
+    let state: String = row.get("state")?;
+    let reason: Option<String> = row.get("release_reason")?;
+    Ok(Reservation {
+        project: ProjectId(row.get("project")?),
+        request_id: row.get("request_id")?,
+        producer: row.get("producer")?,
+        kind: row.get("kind")?,
+        state: if state == "reserved" {
+            ReservationState::Reserved
+        } else {
+            ReservationState::Released(reason.unwrap_or_default())
+        },
+        reserved_at: time(row.get("reserved_at")?)?,
+        expires_at: time(row.get("expires_at")?)?,
+    })
+}
+
+fn evidence(row: &Row<'_>) -> Result<EmergencyEvidence, StoreError> {
+    let state: String = row.get("state")?;
+    Ok(EmergencyEvidence {
+        project: ProjectId(row.get("project")?),
+        target: row.get("target")?,
+        decision_kind: row.get("decision_kind")?,
+        premise: row.get("premise")?,
+        attention: AttentionId(row.get("attention")?),
+        source: row.get("source")?,
+        deadline: time(row.get("deadline")?)?,
+        verified_at: time(row.get("verified_at")?)?,
+        state: if state == "closed" {
+            EmergencyState::Closed
+        } else {
+            EmergencyState::Presented
+        },
+    })
+}
+
+const RESERVATION_COLUMNS: &str =
+    "project, request_id, producer, kind, state, release_reason, reserved_at, expires_at";
+const EVIDENCE_COLUMNS: &str =
+    "project, target, decision_kind, premise, attention, source, deadline, verified_at, state";
 
 fn mode_text(mode: Mode) -> &'static str {
     match mode {
@@ -167,6 +252,19 @@ impl AttentionPressureStore for SqliteStore {
 
     fn commit_pressure(&mut self, commit: PressureCommit) -> Result<(), StoreError> {
         let tx = self.write_transaction()?;
+        // 世代・旧上限の照合は、書くトランザクションの中で行う（読んだあとに変わった更新を拒む）。
+        if let Some(expect) = commit.expect {
+            let now = current_base(&tx, &commit.project)?;
+            if now != expect {
+                return Err(StoreError::Conflict(format!(
+                    "設定が読んだあとに変わった（世代 {}→{}、実効旧上限 {}→{}）",
+                    expect.generation,
+                    now.generation,
+                    expect.effective_hold_limit,
+                    now.effective_hold_limit
+                )));
+            }
+        }
         write_record(&tx, &commit.project, &commit.record, commit.at)?;
         match &commit.legacy {
             Some(Some((hold_limit, daily_target))) => {
@@ -206,19 +304,216 @@ impl AttentionPressureStore for SqliteStore {
             )?;
         }
         for audit in &commit.audit {
-            tx.execute(
-                "INSERT INTO attention_pressure_audit(project, at, operation, principal, generation, detail)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    audit.project.0,
-                    audit.at.unix_secs(),
-                    audit.operation,
-                    audit.principal,
-                    i64::try_from(audit.generation).unwrap_or(i64::MAX),
-                    audit.detail,
-                ],
+            insert_audit(&tx, audit)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn reserve_admission(
+        &mut self,
+        new: Reservation,
+        max_active: u64,
+        now: Timestamp,
+    ) -> Result<ReserveOutcome, StoreError> {
+        let tx = self.write_transaction()?;
+        let existing: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT state, expires_at FROM attention_generation_admission
+                 WHERE project = ?1 AND request_id = ?2",
+                params![new.project.0, new.request_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if existing
+            .as_ref()
+            .is_some_and(|(state, expires)| state == "reserved" && *expires > now.unix_secs())
+        {
+            return Ok(ReserveOutcome::Existing);
+        }
+        let active: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM attention_generation_admission
+             WHERE project = ?1 AND state = 'reserved' AND expires_at > ?2",
+            params![new.project.0, now.unix_secs()],
+            |row| row.get(0),
+        )?;
+        if u64::try_from(active.max(0)).unwrap_or(0) >= max_active {
+            return Ok(ReserveOutcome::Full);
+        }
+        // 解放済み・期限切れの同じ要求は、同じ行を取り直す。
+        tx.execute(
+            "INSERT INTO attention_generation_admission(project, request_id, producer, kind, state,
+                 release_reason, reserved_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, 'reserved', NULL, ?5, ?6)
+             ON CONFLICT(project, request_id) DO UPDATE SET
+                 producer = excluded.producer, kind = excluded.kind, state = 'reserved',
+                 release_reason = NULL, reserved_at = excluded.reserved_at,
+                 expires_at = excluded.expires_at",
+            params![
+                new.project.0,
+                new.request_id,
+                new.producer,
+                new.kind,
+                new.reserved_at.unix_secs(),
+                new.expires_at.unix_secs(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(ReserveOutcome::Reserved)
+    }
+
+    fn active_reservations(
+        &self,
+        project: &ProjectId,
+        now: Timestamp,
+    ) -> Result<Vec<Reservation>, StoreError> {
+        let sql = format!(
+            "SELECT {RESERVATION_COLUMNS} FROM attention_generation_admission
+             WHERE project = ?1 AND state = 'reserved' AND expires_at > ?2
+             ORDER BY reserved_at, request_id"
+        );
+        many(
+            &self.connection,
+            &sql,
+            params![project.0, now.unix_secs()],
+            reservation,
+        )
+    }
+
+    fn release_reservations(
+        &mut self,
+        project: &ProjectId,
+        request_ids: &[String],
+        reason: &str,
+        at: Timestamp,
+    ) -> Result<usize, StoreError> {
+        let tx = self.write_transaction()?;
+        let mut released = 0;
+        for id in request_ids {
+            released += tx.execute(
+                "UPDATE attention_generation_admission
+                 SET state = 'released', release_reason = ?3, released_at = ?4
+                 WHERE project = ?1 AND request_id = ?2 AND state = 'reserved'",
+                params![project.0, id, reason, at.unix_secs()],
             )?;
         }
+        tx.commit()?;
+        Ok(released)
+    }
+
+    fn expire_reservations(
+        &mut self,
+        project: &ProjectId,
+        now: Timestamp,
+    ) -> Result<Vec<String>, StoreError> {
+        let tx = self.write_transaction()?;
+        let ids = many(
+            &tx,
+            "SELECT request_id FROM attention_generation_admission
+             WHERE project = ?1 AND state = 'reserved' AND expires_at <= ?2 ORDER BY request_id",
+            params![project.0, now.unix_secs()],
+            |row| Ok(row.get::<_, String>(0)?),
+        )?;
+        tx.execute(
+            "UPDATE attention_generation_admission
+             SET state = 'released', release_reason = 'expired', released_at = ?2
+             WHERE project = ?1 AND state = 'reserved' AND expires_at <= ?2",
+            params![project.0, now.unix_secs()],
+        )?;
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    fn record_emergency(
+        &mut self,
+        new: EmergencyEvidence,
+        audit: Vec<PressureAudit>,
+    ) -> Result<EmergencyRecorded, StoreError> {
+        let tx = self.write_transaction()?;
+        let sql = format!(
+            "SELECT {EVIDENCE_COLUMNS} FROM attention_emergency_evidence
+             WHERE project = ?1 AND target = ?2 AND decision_kind = ?3 AND premise = ?4"
+        );
+        let found = many(
+            &tx,
+            &sql,
+            params![new.project.0, new.target, new.decision_kind, new.premise],
+            evidence,
+        )?
+        .into_iter()
+        .next();
+        let recorded = match found {
+            // 閉じた証跡は重複の抑止に使わない（前提版が同じ別件の再発は、新しい証跡として扱う）。
+            Some(old) if old.state == EmergencyState::Presented => {
+                let deadline_updated = old.deadline != new.deadline;
+                if deadline_updated {
+                    // 検証済み期限の修正は、同じ記録を更新するだけ。
+                    tx.execute(
+                        "UPDATE attention_emergency_evidence SET deadline = ?5, verified_at = ?6
+                         WHERE project = ?1 AND target = ?2 AND decision_kind = ?3 AND premise = ?4",
+                        params![
+                            new.project.0,
+                            new.target,
+                            new.decision_kind,
+                            new.premise,
+                            new.deadline.unix_secs(),
+                            new.verified_at.unix_secs(),
+                        ],
+                    )?;
+                }
+                EmergencyRecorded::Duplicate {
+                    attention: old.attention,
+                    deadline: new.deadline,
+                    deadline_updated,
+                }
+            }
+            _ => {
+                tx.execute(
+                    "INSERT INTO attention_emergency_evidence(project, target, decision_kind, premise,
+                         attention, source, deadline, verified_at, state)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'presented')
+                     ON CONFLICT(project, target, decision_kind, premise) DO UPDATE SET
+                         attention = excluded.attention, source = excluded.source,
+                         deadline = excluded.deadline, verified_at = excluded.verified_at,
+                         state = 'presented'",
+                    params![
+                        new.project.0,
+                        new.target,
+                        new.decision_kind,
+                        new.premise,
+                        new.attention.0,
+                        new.source,
+                        new.deadline.unix_secs(),
+                        new.verified_at.unix_secs(),
+                    ],
+                )?;
+                EmergencyRecorded::New
+            }
+        };
+        for line in &audit {
+            insert_audit(&tx, line)?;
+        }
+        tx.commit()?;
+        Ok(recorded)
+    }
+
+    fn emergency_evidence(
+        &self,
+        project: &ProjectId,
+    ) -> Result<Vec<EmergencyEvidence>, StoreError> {
+        let sql = format!(
+            "SELECT {EVIDENCE_COLUMNS} FROM attention_emergency_evidence
+             WHERE project = ?1 ORDER BY verified_at, attention"
+        );
+        many(&self.connection, &sql, params![project.0], evidence)
+    }
+
+    fn close_emergency(&mut self, attention: &AttentionId) -> Result<(), StoreError> {
+        let tx = self.write_transaction()?;
+        tx.execute(
+            "UPDATE attention_emergency_evidence SET state = 'closed' WHERE attention = ?1",
+            params![attention.0],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -311,6 +606,7 @@ mod tests {
                 detail: "d".into(),
             }],
             at: at(10),
+            expect: None,
         }
     }
 
@@ -420,6 +716,195 @@ mod tests {
         assert!(
             store.state().unwrap().attention_limits.is_empty(),
             "legacy: None は旧設定に触らない"
+        );
+    }
+
+    #[test]
+    fn a_commit_based_on_a_stale_generation_or_legacy_limit_is_refused_inside_the_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectId("p".into());
+        let mut store = open(dir.path());
+        let base = |generation, hold| PressureBase {
+            generation,
+            effective_hold_limit: hold,
+        };
+        // 行がない企画は世代0・実効旧上限10。
+        let mut first = commit(&project, sample(), "k1");
+        first.expect = Some(base(0, 10));
+        first.legacy = None;
+        store.commit_pressure(first).unwrap();
+
+        // 別の更新が世代を進めた（3）。世代0を前提にした更新は、何も書かずに拒む。
+        let mut stale = commit(&project, PressureRecord::default(), "k2");
+        stale.expect = Some(base(0, 10));
+        let error = store.commit_pressure(stale).unwrap_err();
+        assert!(matches!(error, StoreError::Conflict(_)), "{error}");
+        assert_eq!(store.pressure_record(&project).unwrap(), Some(sample()));
+        assert!(
+            store
+                .settings_idempotency("deck-api", "PUT", &project, &IdempotencyKey("k2".into()))
+                .unwrap()
+                .is_none()
+        );
+
+        // 旧上限が変わった（6 を書く）あと、10 を前提にした更新も拒む。
+        let mut legacy = commit(&project, sample(), "k3");
+        legacy.expect = Some(base(3, 10));
+        store.commit_pressure(legacy).unwrap();
+        let mut stale_limit = commit(&project, sample(), "k4");
+        stale_limit.expect = Some(base(3, 10));
+        assert!(matches!(
+            store.commit_pressure(stale_limit),
+            Err(StoreError::Conflict(_))
+        ));
+        let mut fresh = commit(&project, sample(), "k5");
+        fresh.expect = Some(base(3, 6));
+        store.commit_pressure(fresh).unwrap();
+    }
+
+    fn reservation_of(project: &ProjectId, id: &str, secs: i64, expires: i64) -> Reservation {
+        Reservation {
+            project: project.clone(),
+            request_id: id.into(),
+            producer: "todo_notice".into(),
+            kind: "low_priority".into(),
+            state: ReservationState::Reserved,
+            reserved_at: at(secs),
+            expires_at: at(expires),
+        }
+    }
+
+    #[test]
+    fn reservations_stack_up_to_the_cap_are_idempotent_and_free_their_slot_when_released_or_expired()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectId("p".into());
+        let other = ProjectId("q".into());
+        let mut store = open(dir.path());
+        let now = at(100);
+        let reserve = |store: &mut SqliteStore, id: &str, cap: u64| {
+            store
+                .reserve_admission(reservation_of(&project, id, 100, 200), cap, now)
+                .unwrap()
+        };
+        assert_eq!(reserve(&mut store, "a", 2), ReserveOutcome::Reserved);
+        assert_eq!(reserve(&mut store, "b", 2), ReserveOutcome::Reserved);
+        assert_eq!(
+            reserve(&mut store, "c", 2),
+            ReserveOutcome::Full,
+            "上限で止まる"
+        );
+        assert_eq!(
+            reserve(&mut store, "a", 2),
+            ReserveOutcome::Existing,
+            "同じ要求は枠を二重に消費しない"
+        );
+        assert_eq!(store.active_reservations(&project, now).unwrap().len(), 2);
+        // 別の企画には波及しない。
+        assert_eq!(
+            store
+                .reserve_admission(reservation_of(&other, "a", 100, 200), 2, now)
+                .unwrap(),
+            ReserveOutcome::Reserved
+        );
+        // 解放すると枠が空く。再予約もできる。
+        assert_eq!(
+            store
+                .release_reservations(&project, &["a".into()], "started", now)
+                .unwrap(),
+            1
+        );
+        assert_eq!(reserve(&mut store, "c", 2), ReserveOutcome::Reserved);
+        // 期限が過ぎた予約は枠を消費せず、expire で解放として記録される。
+        let later = at(250);
+        assert!(
+            store
+                .active_reservations(&project, later)
+                .unwrap()
+                .is_empty()
+        );
+        let mut expired = store.expire_reservations(&project, later).unwrap();
+        expired.sort();
+        assert_eq!(expired, vec!["b".to_owned(), "c".to_owned()]);
+        assert_eq!(
+            store
+                .reserve_admission(reservation_of(&project, "b", 250, 400), 1, later)
+                .unwrap(),
+            ReserveOutcome::Reserved
+        );
+        drop(store);
+        let store = open(dir.path());
+        assert_eq!(store.active_reservations(&project, later).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_emergency_with_the_same_target_kind_and_premise_is_one_record_and_a_new_deadline_only_updates_it()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectId("p".into());
+        let mut store = open(dir.path());
+        let evidence = |attention: &str, deadline: i64| EmergencyEvidence {
+            project: project.clone(),
+            target: "o/r#1".into(),
+            decision_kind: "decision".into(),
+            premise: "sha1".into(),
+            attention: AttentionId(attention.into()),
+            source: "human".into(),
+            deadline: at(deadline),
+            verified_at: at(10),
+            state: EmergencyState::Presented,
+        };
+        let audit = |operation: &str| {
+            vec![PressureAudit {
+                at: at(10),
+                project: project.clone(),
+                operation: operation.into(),
+                principal: "u".into(),
+                generation: 0,
+                detail: String::new(),
+            }]
+        };
+        assert_eq!(
+            store
+                .record_emergency(evidence("a1", 5000), audit("emergency_accepted"))
+                .unwrap(),
+            EmergencyRecorded::New
+        );
+        assert_eq!(
+            store
+                .record_emergency(evidence("a2", 5000), audit("emergency_duplicate"))
+                .unwrap(),
+            EmergencyRecorded::Duplicate {
+                attention: AttentionId("a1".into()),
+                deadline: at(5000),
+                deadline_updated: false
+            }
+        );
+        assert_eq!(
+            store
+                .record_emergency(evidence("a3", 6000), audit("emergency_duplicate"))
+                .unwrap(),
+            EmergencyRecorded::Duplicate {
+                attention: AttentionId("a1".into()),
+                deadline: at(6000),
+                deadline_updated: true
+            }
+        );
+        let kept = store.emergency_evidence(&project).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].deadline, at(6000));
+        assert_eq!(store.pressure_audit(&project).unwrap().len(), 3);
+        // 閉じたあとの同じ前提の再発は、新しい証跡になる。
+        store.close_emergency(&AttentionId("a1".into())).unwrap();
+        assert_eq!(
+            store
+                .record_emergency(evidence("a4", 7000), audit("emergency_accepted"))
+                .unwrap(),
+            EmergencyRecorded::New
+        );
+        assert_eq!(
+            store.emergency_evidence(&project).unwrap()[0].attention.0,
+            "a4"
         );
     }
 }

@@ -893,6 +893,7 @@ fn v41_to_v42_adds_the_pressure_tables_without_touching_the_legacy_limits() {
             idempotency: None,
             audit: Vec::new(),
             at: at2(),
+            expect: None,
         })
         .unwrap();
     drop(store);

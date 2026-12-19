@@ -928,8 +928,11 @@ ALTER TABLE session_launches ADD COLUMN claude_default_login INTEGER;
 ///   トランザクションで確定する。
 /// - `attention_pressure_audit`：設定変更の監査。主体・世代・要点だけを持つ。
 ///
-/// 生成予約（`attention_generation_admission`）と緊急の証跡（`attention_emergency_evidence`）は、
-/// 原子的に接続できる producer が確認できていないので、この版では作らない（設計 §5.1 の未確認）。
+/// - `attention_generation_admission`：生成予約。企画＋要求 ID で一意。有効な予約（`reserved` かつ期限内）が
+///   `reserved_count` で、`admission_count = open_count + reserved_count`。接続した producer（Dot への Todo の
+///   Track の知らせ）だけが enforce のときに積む。
+/// - `attention_emergency_evidence`：緊急割込みの検証済みの証跡。企画・対象・判断種・前提版で一意（重複抑止）。
+///   原文は複製せず、判断の ID に結ぶ。
 const V42: &str = "
 CREATE TABLE attention_pressure_policy (
     project TEXT PRIMARY KEY,
@@ -974,6 +977,31 @@ CREATE TABLE attention_pressure_audit (
     detail TEXT NOT NULL
 );
 CREATE INDEX attention_pressure_audit_by_project ON attention_pressure_audit(project, seq);
+CREATE TABLE attention_generation_admission (
+    project TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    producer TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL,
+    release_reason TEXT,
+    reserved_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    released_at INTEGER,
+    PRIMARY KEY (project, request_id)
+);
+CREATE TABLE attention_emergency_evidence (
+    project TEXT NOT NULL,
+    target TEXT NOT NULL,
+    decision_kind TEXT NOT NULL,
+    premise TEXT NOT NULL,
+    attention TEXT NOT NULL,
+    source TEXT NOT NULL,
+    deadline INTEGER NOT NULL,
+    verified_at INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY (project, target, decision_kind, premise)
+);
+CREATE INDEX attention_emergency_evidence_by_attention ON attention_emergency_evidence(attention);
 ";
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。
