@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use deck_api::SessionRole;
 use serde_json::json;
@@ -502,26 +503,88 @@ impl CliLauncher for ProcessCliLauncher {
         &self,
         spec: &LaunchSpec,
     ) -> Result<CliChild<ProcessCliWriter, ProcessCliReader>, AgentError> {
+        self.spawn_child(spec, false)
+    }
+
+    /// サービスの PC（unix）では、実行役のプログラムを動かす前に自分を停止するシェルの下で起こす。親は子が
+    /// 停止したのを確かめてから返すので、呼ぶ側は OS のハンドルとプロセスグループを持った状態で開始の可否を
+    /// 決められる（[`CliWriter::release`] で動かす）。別の端末（ssh）や unix でない環境は、止められないので
+    /// 最初から動かす。
+    fn launch_held(
+        &self,
+        spec: &LaunchSpec,
+    ) -> Result<CliChild<ProcessCliWriter, ProcessCliReader>, AgentError> {
+        self.spawn_child(spec, cfg!(unix) && spec.remote.is_none())
+    }
+}
+
+/// 実行役のプログラムの前に、自分を止めるシェルを挟む。環境・作業フォルダ・引数はそのまま引き継ぐ。
+fn hold_command(command: &Command) -> Command {
+    let mut held = Command::new("/bin/sh");
+    held.arg("-c")
+        .arg("kill -STOP $$; exec \"$@\"")
+        .arg("deck-hold")
+        .arg(command.get_program())
+        .args(command.get_args());
+    if let Some(dir) = command.get_current_dir() {
+        held.current_dir(dir);
+    }
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => held.env(key, value),
+            None => held.env_remove(key),
+        };
+    }
+    held
+}
+
+impl ProcessCliLauncher {
+    fn spawn_child(
+        &self,
+        spec: &LaunchSpec,
+        hold: bool,
+    ) -> Result<CliChild<ProcessCliWriter, ProcessCliReader>, AgentError> {
         let mut command = self.command(spec)?;
+        drop_inherited_env(&mut command, inherited_session_env(std::env::vars_os()));
+        // グループから抜けた（setsid・二重 fork した）子孫は、親が終わると、このプロセスの子として戻ってくる
+        // （サブリーパー）。戻ってきた者を数えて、管理単位の外に書ける子孫が残らない証拠にする。
+        let watch = spec.remote.is_none() && group::arm_subreaper();
+        // 実行ごとの監督単位の目印。診断用で、帰属の判断には使わない。
+        let unit = (spec.remote.is_none()).then(group::new_unit);
+        if let Some(unit) = &unit {
+            command.env(group::UNIT_ENV, unit);
+        }
+        if hold {
+            // 実行役が見つからないのは、これまでどおり起動の失敗として言う（シェルの下だと見えなくなる）。
+            let probe = crate::cli_version::Probe {
+                program: command.get_program().as_ref(),
+                path_var: command
+                    .get_envs()
+                    .find(|(key, _)| *key == "PATH")
+                    .and_then(|(_, value)| value),
+                cwd: &spec.cwd,
+                args: &[],
+            };
+            if crate::cli_version::resolve(probe).is_none() {
+                let error = std::io::Error::from(ErrorKind::NotFound);
+                return Err(AgentError::Spawn(spawn_failure(
+                    spec,
+                    &self.program,
+                    self.executor.default_program(),
+                    &error,
+                )));
+            }
+            command = hold_command(&command);
+        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        drop_inherited_env(&mut command, inherited_session_env(std::env::vars_os()));
         // サービスの PC の子は自分のプロセスグループの頭にする。停止（#773）が子孫まで終わりを確かめ、止められる
         // ように（pgid は子の pid）。別の端末の ssh は、先の子孫を見られないので起こさない。
         #[cfg(unix)]
         if spec.remote.is_none() {
             std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        }
-        // グループから抜けた（setsid・二重 fork した）子孫は、親が終わると、このプロセスの子として戻ってくる
-        // （サブリーパー）。戻ってきた者を数えて、管理単位の外に書ける子孫が残らない証拠にする。
-        let watch = spec.remote.is_none() && group::arm_subreaper();
-        // 実行ごとの監督単位の目印。子孫は環境を引き継ぐので、グループから逃げて戻ってきた者が、どの実行の
-        // 子孫かを読み取れる。環境を消した者は帰属を決められず、証拠にしない。
-        let unit = (spec.remote.is_none()).then(group::new_unit);
-        if let Some(unit) = &unit {
-            command.env(group::UNIT_ENV, unit);
         }
         let mut child = command.spawn().map_err(|error| {
             let program = match &spec.remote {
@@ -540,31 +603,46 @@ impl CliLauncher for ProcessCliLauncher {
                 &error,
             ))
         })?;
+        // ここから先は子が存在する。失敗しても「起動しなかった」とは言わず、止めて回収を確かめる。
         let pid = child.id();
         let group = (cfg!(unix) && spec.remote.is_none()).then_some(pid);
         if group.is_some() {
             group::register(pid);
         }
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(AgentError::Spawn("stdin と stdout を開けない".into()));
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let mut writer = ProcessCliWriter {
+            child,
+            stdin,
+            group,
+            watch,
+            unit,
+            held: false,
         };
+        let Some(stdout) = stdout else {
+            return Err(writer.fail_after_spawn("stdin と stdout を開けない"));
+        };
+        if writer.stdin.is_none() {
+            return Err(writer.fail_after_spawn("stdin と stdout を開けない"));
+        }
+        if hold {
+            if !group::wait_stopped(pid, HOLD_WAIT) {
+                return Err(writer.fail_after_spawn("子を停止状態にできない"));
+            }
+            writer.held = true;
+        }
         Ok(CliChild {
             pid,
-            stdin: ProcessCliWriter {
-                child,
-                stdin: Some(stdin),
-                group,
-                watch,
-                unit,
-            },
+            stdin: writer,
             stdout: ProcessCliReader {
                 stdout: BufReader::new(stdout),
             },
         })
     }
 }
+
+/// 停止状態で起こした子が止まるのを待つ長さ。
+const HOLD_WAIT: Duration = Duration::from_secs(5);
 
 /// 起動できなかった理由を、パスを出さずに言う。
 fn spawn_failure(
@@ -619,6 +697,33 @@ pub struct ProcessCliWriter {
     watch: bool,
     /// この実行（起動ごと）の監督単位の目印。子の環境に入れてある。
     unit: Option<String>,
+    /// 停止状態で起こして、まだ開始を許可していない。
+    held: bool,
+}
+
+impl ProcessCliWriter {
+    /// 子を起こしたあとの失敗：グループごと止めて回収し、子孫までいなくなったかを確かめて返す。
+    fn fail_after_spawn(&mut self, reason: &str) -> AgentError {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut reaped = false;
+        loop {
+            let _ = self.kill_group();
+            let waited = matches!(self.try_wait(), Ok(Some(_)) | Err(_));
+            if waited && self.group_empty() == Some(true) {
+                reaped = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        AgentError::LaunchedThenFailed {
+            reason: reason.to_string(),
+            group: self.group,
+            reaped,
+        }
+    }
 }
 
 impl Drop for ProcessCliWriter {
@@ -675,6 +780,19 @@ impl CliWriter for ProcessCliWriter {
         self.kill()
     }
 
+    fn release(&mut self) -> Result<(), AgentError> {
+        if self.held {
+            let group = self
+                .group
+                .ok_or_else(|| AgentError::Io("止めた子のグループがない".into()))?;
+            if !group::resume(group) {
+                return Err(AgentError::Io("止めた子を動かせない".into()));
+            }
+            self.held = false;
+        }
+        Ok(())
+    }
+
     /// 空と言えるのは、(1) グループに誰も残らず、(2) グループから抜けて戻ってきた生きた子孫もいないと
     /// 確かめられたときだけ。(2) を確かめられない（サブリーパーがない・/proc を読めない）なら `None`。
     fn group_empty(&self) -> Option<bool> {
@@ -693,6 +811,48 @@ impl CliWriter for ProcessCliWriter {
 
 /// プロセスグループの操作（unix だけ）。
 mod group {
+    /// 子が停止（SIGSTOP）するのを `wait` まで待つ。止まったら `true`。止まらずに終わった・待ちきれない
+    /// ときは `false`。
+    #[cfg(target_os = "linux")]
+    pub(super) fn wait_stopped(pid: u32, wait: std::time::Duration) -> bool {
+        use rustix::process::{Pid, WaitOptions, waitpid};
+        let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+            return false;
+        };
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match waitpid(Some(pid), WaitOptions::UNTRACED | WaitOptions::NOHANG) {
+                Ok(Some((_, status))) => return status.stopped(),
+                Ok(None) => {}
+                Err(_) => return false,
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn wait_stopped(_: u32, _: std::time::Duration) -> bool {
+        false
+    }
+
+    /// 停止した子のグループを動かす（SIGCONT）。
+    #[cfg(unix)]
+    pub(super) fn resume(group: u32) -> bool {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        i32::try_from(group)
+            .ok()
+            .and_then(Pid::from_raw)
+            .is_some_and(|pid| kill_process_group(pid, Signal::CONT).is_ok())
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn resume(_: u32) -> bool {
+        false
+    }
+
     #[cfg(unix)]
     pub(super) fn kill(group: u32) {
         use rustix::process::{Pid, Signal, getpgrp, kill_process_group};

@@ -230,6 +230,14 @@ pub enum AgentError {
     ReviewSkipped(String),
     /// 修正して許可した入力を受けられない（断る段階か、見せた入力より上の段階）。権限の確認は開いたまま。
     EditRefused(String),
+    /// 子を起こしたあとに、入出力の準備などが失敗した。子は存在した（あるいはまだいるかもしれない）ので、
+    /// 「起動しなかった」とは扱わない。`group` は子が頭のプロセスグループ、`reaped` は止めて回収し、子孫まで
+    /// いなくなったと確かめられたか（確かめられないなら登録を外さない。#773）。
+    LaunchedThenFailed {
+        reason: String,
+        group: Option<u32>,
+        reaped: bool,
+    },
 }
 
 impl fmt::Display for AgentError {
@@ -248,6 +256,9 @@ impl fmt::Display for AgentError {
             | AgentError::Review(reason)
             | AgentError::EditRefused(reason) => f.write_str(reason),
             AgentError::ReviewSkipped(reason) => write!(f, "レビューを飛ばした（{reason}）"),
+            AgentError::LaunchedThenFailed { reason, .. } => {
+                write!(f, "claude を起こしたあとの準備に失敗した: {reason}")
+            }
         }
     }
 }
@@ -352,6 +363,11 @@ pub trait CliWriter: Send {
     fn group_empty(&self) -> Option<bool> {
         None
     }
+    /// 停止状態で起こした子（[`CliLauncher::launch_held`]）の開始を許可する。実行役のプログラムはここから
+    /// 動き出す。最初から動いている子は何もしない。
+    fn release(&mut self) -> Result<(), AgentError> {
+        Ok(())
+    }
 }
 
 /// 子プロセスの stdout。
@@ -371,6 +387,15 @@ pub trait CliLauncher: Send + Sync {
     fn executor(&self) -> &dyn crate::Executor;
     fn launch(&self, spec: &LaunchSpec)
     -> Result<CliChild<Self::Writer, Self::Reader>, AgentError>;
+    /// 実行役のプログラムを動かさずに、OS の監督下（プロセスグループの頭で、停止した状態）へ置いた子を返す。
+    /// 呼ぶ側は、フェンスの確認など開始してよいかの確定をしてから [`CliWriter::release`] で動かす。止められない
+    /// 起動役は、最初から動いている子を返す（既定は [`CliLauncher::launch`] と同じ）。
+    fn launch_held(
+        &self,
+        spec: &LaunchSpec,
+    ) -> Result<CliChild<Self::Writer, Self::Reader>, AgentError> {
+        self.launch(spec)
+    }
     /// `spec` を起動する実行役の CLI の版（#225 の③）。分からなければ `None`（起動は止めない）。
     /// 別の起動役を包むものは、中身の `cli_version()` をそのまま返す。
     fn cli_version(&self, _spec: &LaunchSpec) -> Option<String> {

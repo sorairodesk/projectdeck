@@ -220,7 +220,9 @@ where
                     )));
                 }
             }
-            match self.launcher.launch(&spec) {
+            // 子は停止状態で起こす（実行役のプログラムはまだ動かない）。OS のハンドルとプロセスグループを
+            // 持った状態で、監督者を結び付け、フェンスをもう一度確かめてから動かす。
+            match self.launcher.launch_held(&spec) {
                 Ok(child) => {
                     let stdin = Arc::new(Mutex::new(child.stdin));
                     let machine: Arc<Mutex<Box<dyn ExecutorSession>>> =
@@ -230,28 +232,82 @@ where
                             spec.host_or(&self.host),
                             child.pid,
                         )));
-                    if let (Some(slot), Some(gate)) = (slot.as_mut(), gate.as_ref()) {
-                        **slot = Slot::Attached(Arc::new(ChildSupervisor {
+                    if let (Some(slot), Some(gate), Some(port)) =
+                        (slot.as_mut(), gate.as_ref(), &self.stop_port)
+                    {
+                        let supervisor = Arc::new(ChildSupervisor {
                             stdin: Arc::clone(&stdin),
                             machine: Arc::clone(&machine),
                             events: gate.events.clone(),
                             grace: gate.grace,
-                        }));
+                        });
+                        **slot = Slot::Attached(Arc::clone(&supervisor));
+                        // 開始の許可は、ハンドルを持ってフェンスを確かめた同じ境界で出す。
+                        let refused = if port.is_fenced() {
+                            Some("Fenced".to_string())
+                        } else {
+                            lock(&stdin).release().err().map(|e| e.to_string())
+                        };
+                        if let Some(reason) = refused {
+                            // 子は存在する。止めて回収まで確かめ、確かめられたときだけ登録を外す。
+                            let _ = supervisor.terminate_and_reap();
+                            if let Observation::ExitedAndReaped(proof) = supervisor.observe() {
+                                port.retire(&id.0, proof);
+                            }
+                            return Err(AgentError::Spawn(format!(
+                                "bot_pause_stop_registration_failed: {reason}"
+                            )));
+                        }
+                    } else {
+                        let released = lock(&stdin).release();
+                        if let Err(error) = released {
+                            let mut child = lock(&stdin);
+                            let _ = child.kill_group();
+                            let _ = child.wait();
+                            return Err(error);
+                        }
                     }
                     (child.pid, stdin, child.stdout, machine)
                 }
                 Err(error) => {
-                    // 起動に失敗した＝子は存在しない。起動しなかったことで確定して外す。
                     if let (Some(slot), Some(port)) = (slot.as_mut(), &self.stop_port) {
-                        **slot = Slot::Cancelled;
-                        port.retire(&id.0, NEVER_LAUNCHED);
+                        match &error {
+                            // 子を起こしたあとの失敗は「起動しなかった」ではない。回収が確かめられたときだけ
+                            // 登録を外し、確かめられなければ残す（確認が取れるまで Pausing を保つ）。
+                            AgentError::LaunchedThenFailed {
+                                group,
+                                reaped: true,
+                                ..
+                            } => {
+                                let proof = ExitProof {
+                                    process_group: group.unwrap_or(0),
+                                    descendants_gone: true,
+                                };
+                                **slot = Slot::Settled(proof);
+                                port.retire(&id.0, proof);
+                            }
+                            AgentError::LaunchedThenFailed { .. } => {
+                                **slot = Slot::Unsettled;
+                            }
+                            // 子を一度も起こしていない。起動しなかったことで確定して外す。
+                            _ => {
+                                **slot = Slot::Cancelled;
+                                port.retire(&id.0, NEVER_LAUNCHED);
+                            }
+                        }
                     }
                     return Err(error);
                 }
             }
         };
         // 起動する CLI の版（#225 の③）。登録後に問い合わせる。読めなくても起動は止めない。
-        let version = self.launcher.cli_version(&spec);
+        // 別プロセスで `--version` を動かす問い合わせは、OS の監督（停止の登録）の外で実行役の実行ファイルを
+        // 動かすことになるので、停止の監督下では行わない。版は CLI の最初の `init` が知らせる。
+        let version = if gate.is_some() {
+            None
+        } else {
+            self.launcher.cli_version(&spec)
+        };
         if let Some(version) = &version {
             lock(&machine).note_cli_version(version.clone());
         }
@@ -374,8 +430,12 @@ const NEVER_LAUNCHED: ExitProof = ExitProof {
 enum Slot<W> {
     /// 登録済みで、子はまだ起こしていない。
     Waiting,
-    /// 起動前に取り消した（停止の要求、フェンス、起動の失敗）。以後も子は起こさない。
+    /// 起動前に取り消した（停止の要求、フェンス、子を起こす前の失敗）。以後も子は起こさない。
     Cancelled,
+    /// 子を起こしたあとに失敗し、止めて子孫まで回収を確かめた。
+    Settled(ExitProof),
+    /// 子を起こしたあとに失敗し、回収を確かめられていない。確認が取れるまで終了とは言わない。
+    Unsettled,
     /// 子を起こして、監督者を結び付けた。
     Attached(Arc<ChildSupervisor<W>>),
 }
@@ -425,7 +485,8 @@ impl<W: CliWriter + 'static> Supervisor for GatedSupervisor<W> {
                 child.observe()
             }
             Slot::Cancelled => Observation::ExitedAndReaped(NEVER_LAUNCHED),
-            Slot::Waiting => Observation::Alive,
+            Slot::Settled(proof) => Observation::ExitedAndReaped(*proof),
+            Slot::Waiting | Slot::Unsettled => Observation::Alive,
         }
     }
 }
