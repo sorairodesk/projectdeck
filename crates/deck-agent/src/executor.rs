@@ -156,6 +156,8 @@ pub enum LaunchPreparationError {
     ReviewTargetMissing,
     CapabilityUnavailable,
     ResumeBindingMismatch,
+    /// ホストの隔離（承認後も効くもの）を独立に確認できない。
+    HostIsolationUnverified,
 }
 
 impl LaunchPreparationError {
@@ -169,6 +171,7 @@ impl LaunchPreparationError {
             Self::ReviewTargetMissing => "review_target_missing",
             Self::CapabilityUnavailable => "capability_unavailable",
             Self::ResumeBindingMismatch => "resume_binding_mismatch",
+            Self::HostIsolationUnverified => "host_isolation_unverified",
         }
     }
 }

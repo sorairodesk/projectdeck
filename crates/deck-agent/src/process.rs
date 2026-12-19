@@ -508,6 +508,8 @@ impl CliLauncher for ProcessCliLauncher {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         drop_inherited_env(&mut command, inherited_session_env(std::env::vars_os()));
+        // 子を専用のプロセスグループの先頭にする。直接の子が終わったあとも、子孫をグループ単位で止めて確認できる。
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let mut child = command.spawn().map_err(|error| {
             let program = match &spec.remote {
                 Some(remote) => format!("{} の {}", remote.host, remote.program),
@@ -536,6 +538,7 @@ impl CliLauncher for ProcessCliLauncher {
             stdin: ProcessCliWriter {
                 child,
                 stdin: Some(stdin),
+                group: pid,
             },
             stdout: ProcessCliReader {
                 stdout: BufReader::new(stdout),
@@ -590,6 +593,22 @@ fn process_exit(status: ExitStatus) -> ProcessExit {
 pub struct ProcessCliWriter {
     child: Child,
     stdin: Option<ChildStdin>,
+    /// 子が先頭のプロセスグループ（pgid は子の pid）。
+    group: u32,
+}
+
+impl ProcessCliWriter {
+    /// グループへ信号を送る。`kill` コマンド経由（unsafe の `killpg` を使わない）。送れて、グループに
+    /// 1つでもプロセスがあれば `true`。
+    fn signal_group(&self, signal: &str) -> bool {
+        std::process::Command::new("kill")
+            .args([signal, "--", &format!("-{}", self.group)])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
 }
 
 impl CliWriter for ProcessCliWriter {
@@ -612,7 +631,33 @@ impl CliWriter for ProcessCliWriter {
         Ok(())
     }
 
+    fn kill_descendants(&mut self) -> Result<(), AgentError> {
+        self.signal_group("-KILL");
+        Ok(())
+    }
+
+    /// `kill -0` が失敗する（グループにプロセスがない）ことで確認する。送れなかった場合も「いる」と見なさない
+    /// 理由はないので、`kill` コマンドが使えないホストでは確認できず `false`（止まったと仮定しない）。
+    fn descendants_gone(&mut self) -> bool {
+        match std::process::Command::new("kill")
+            .args(["-0", "--", &format!("-{}", self.group)])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(output) => {
+                !output.status.success()
+                    && String::from_utf8_lossy(&output.stderr).contains("No such process")
+            }
+            Err(_) => false,
+        }
+    }
+
     fn kill(&mut self) -> Result<(), AgentError> {
+        // 子孫を先に（グループごと）止める。
+        self.signal_group("-KILL");
         match self.child.kill() {
             // 終わっているプロセスを止めるのは失敗にしない。
             Err(error) if error.kind() != ErrorKind::InvalidInput => Err(io_error(error)),

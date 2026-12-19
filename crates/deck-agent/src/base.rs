@@ -236,6 +236,9 @@ pub enum AgentError {
     ReviewSkipped(String),
     /// 修正して許可した入力を受けられない（断る段階か、見せた入力より上の段階）。権限の確認は開いたまま。
     EditRefused(String),
+    /// 子プロセスは終わったが、その子孫（同じプロセスグループ）の停止を確認できない。作業フォルダと実行枠は、
+    /// 停止を確認できるまで再利用しない。
+    DescendantsRunning,
 }
 
 impl fmt::Display for AgentError {
@@ -253,6 +256,9 @@ impl fmt::Display for AgentError {
             AgentError::Draft(reason)
             | AgentError::Review(reason)
             | AgentError::EditRefused(reason) => f.write_str(reason),
+            AgentError::DescendantsRunning => f.write_str(
+                "子プロセスの子孫の停止を確認できない（作業フォルダと実行枠は再利用しない）",
+            ),
             AgentError::ReviewSkipped(reason) => write!(f, "レビューを飛ばした（{reason}）"),
         }
     }
@@ -393,6 +399,14 @@ pub trait CliWriter: Send {
     fn try_wait(&mut self) -> Result<Option<ProcessExit>, AgentError>;
     /// 終わるまで待つ。
     fn wait(&mut self) -> Result<ProcessExit, AgentError>;
+    /// 子プロセスの子孫（同じプロセスグループ）を全て止める。直接の子が終わったあとにも使う。既定は何も持たない。
+    fn kill_descendants(&mut self) -> Result<(), AgentError> {
+        Ok(())
+    }
+    /// 子孫が全て止まったことを確認できた。確認できなければ `false`（止まったと仮定しない）。既定は子孫を持たない。
+    fn descendants_gone(&mut self) -> bool {
+        true
+    }
 }
 
 /// 子プロセスの stdout。

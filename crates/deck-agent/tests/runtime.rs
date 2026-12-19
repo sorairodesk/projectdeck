@@ -42,11 +42,14 @@ struct Launcher {
     processes: Arc<Mutex<Vec<Process>>>,
     /// stdin を閉じても終わらない子プロセスにする。
     ignores_eof: bool,
+    /// 子孫が残っていて、止めても停止を確認できない（直接の子は終わる）。
+    stuck_descendants: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct Writer {
     process: Process,
     ignores_eof: bool,
+    stuck_descendants: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct Reader(Receiver<String>);
@@ -72,6 +75,10 @@ impl CliWriter for Writer {
         *self.process.killed.lock().unwrap() = true;
         self.process.die(None);
         Ok(())
+    }
+
+    fn descendants_gone(&mut self) -> bool {
+        !self.stuck_descendants.load(Ordering::SeqCst)
     }
 
     fn try_wait(&mut self) -> Result<Option<ProcessExit>, AgentError> {
@@ -112,6 +119,7 @@ impl CliLauncher for Launcher {
             stdin: Writer {
                 process,
                 ignores_eof: self.ignores_eof,
+                stuck_descendants: self.stuck_descendants.clone(),
             },
             stdout: Reader(receiver),
         })
@@ -293,6 +301,33 @@ fn close_kills_a_process_that_does_not_exit_and_drop_kills_the_rest() {
     events_until(&mut runtime, state_is(SessionState::Done));
     drop(runtime);
     assert!(*launcher.process(1).killed.lock().unwrap());
+}
+
+/// 子孫の停止を確認できない間は、終了の出来事を出さず、実行枠も空けない。確認できたら解放できる。
+#[test]
+fn unconfirmed_descendants_keep_the_session_and_the_execution_slot_until_confirmed() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let launcher = Launcher::default();
+    launcher.stuck_descendants.store(true, SeqCst);
+    let (mut pool, clock) = pool(&launcher, Some(1), Some(10));
+    let first = pool.start(chat("a")).unwrap();
+    finish_turn(&mut pool, &first.id, &launcher.process(0));
+    assert!(matches!(
+        pool.close(&first.id),
+        Err(AgentError::DescendantsRunning)
+    ));
+    // 実行枠（上限1）は空かない：次の起動は走らず待ちになる。
+    clock.fetch_add(100, SeqCst);
+    let second = pool.start(chat("b")).unwrap();
+    assert_eq!(
+        launcher.processes.lock().unwrap().len(),
+        1,
+        "2本目は起動しない"
+    );
+    let _ = second;
+    // 確認できたら、同じ close で手放せる。
+    launcher.stuck_descendants.store(false, SeqCst);
+    pool.close(&first.id).unwrap();
 }
 
 type Pool = ProcessPool<ClaudeRuntime<Launcher>>;

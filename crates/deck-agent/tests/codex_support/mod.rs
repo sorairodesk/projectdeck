@@ -272,10 +272,21 @@ impl CliLauncher for Launcher {
     }
 }
 
+/// 試験用の隔離確認。`true` を返すものだけを「確認できたホスト」として使う。
+#[derive(Debug)]
+pub struct StubIsolation(pub bool);
+
+impl deck_agent::HostIsolationCheck for StubIsolation {
+    fn verified(&self, _cwd: &std::path::Path) -> bool {
+        self.0
+    }
+}
+
 pub fn test_profile() -> CodexProfile {
     CodexProfile {
         allowed_versions: vec!["0.177.4".into()],
         verified_capabilities: REQUIRED_CAPABILITIES.map(String::from).to_vec(),
+        host_isolation: Some(std::sync::Arc::new(StubIsolation(true))),
         ..CodexProfile::default()
     }
 }

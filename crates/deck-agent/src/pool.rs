@@ -207,9 +207,16 @@ impl<R: AgentRuntime> ProcessPool<R> {
         };
         tracked.slot = Slot::Stopped;
         let state = tracked.record.state;
-        // 失敗しても中の runtime はプロセスを手放すので、止めたものとして扱う。
+        // 失敗しても中の runtime はプロセスを手放すので、止めたものとして扱う。ただし子孫の停止を確認できない
+        // ときは別：実行枠を空けず（無操作の掃除の対象からも外す）、確認できるまで再利用しない。
         if let Err(error) = self.inner.close(id) {
             eprintln!("deck-agent: {id} を止められない: {error}");
+            if matches!(error, AgentError::DescendantsRunning)
+                && let Some(tracked) = self.sessions.get_mut(id)
+            {
+                tracked.slot = Slot::Running { busy: true };
+                return;
+            }
         }
         for mut event in self.inner.drain_events() {
             if let DeckEvent::SessionUpdated(session) = &mut event

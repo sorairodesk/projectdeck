@@ -497,7 +497,7 @@ where
         Ok(value)
     }
 
-    fn shutdown(&self, handle: Handle<L::Writer>) -> Result<(), AgentError> {
+    fn shutdown(&self, handle: &Handle<L::Writer>) -> Result<(), AgentError> {
         let busy = {
             let mut machine = lock(&handle.machine);
             machine.set_closing();
@@ -519,6 +519,10 @@ where
         let deadline = Instant::now() + self.close_grace;
         while !handle.reader.is_finished() && Instant::now() < deadline {
             thread::sleep(POLL);
+        }
+        if matches!(exit, Err(AgentError::DescendantsRunning)) {
+            // 子孫の停止を確認できない：終了の出来事を出さず、セッションも手放さない（呼び出し側が再試行できる）。
+            return Err(AgentError::DescendantsRunning);
         }
         let code = exit.as_ref().ok().and_then(|exit| exit.code);
         let out = lock(&handle.machine).exit(code, now());
@@ -684,9 +688,14 @@ where
     fn close(&mut self, session: &SessionId) -> Result<(), AgentError> {
         let handle = self
             .sessions
-            .remove(session)
+            .get(session)
             .ok_or_else(|| AgentError::NotOwned(session.clone()))?;
-        self.shutdown(handle)
+        let result = self.shutdown(handle);
+        // 子孫の停止を確認できなければ手放さない（もう一度 close で回収を試せる）。
+        if !matches!(result, Err(AgentError::DescendantsRunning)) {
+            self.sessions.remove(session);
+        }
+        result
     }
 
     fn drain_events(&mut self) -> Vec<DeckEvent> {
@@ -820,7 +829,10 @@ fn start_recovery<W: CliWriter + 'static>(
                     // 終端の確認は、元の世代・ターンについて行う（別のターンの busy は見ない）。
                     let (gone, settled) = {
                         let machine = lock(&sup.machine);
-                        (machine.exit_code().is_some(), machine.target_settled(&target))
+                        (
+                            machine.exit_code().is_some(),
+                            machine.target_settled(&target),
+                        )
                     };
                     if gone || settled {
                         return; // 終端を確認した。
@@ -904,14 +916,39 @@ fn write_lines<W: CliWriter>(stdin: &Mutex<W>, lines: &[String]) -> Result<(), A
 /// 終わりを待って回収する。`grace` を過ぎたら kill する。待つ間はロックを持たない。
 fn reap<W: CliWriter>(stdin: &Mutex<W>, grace: Duration) -> Result<ProcessExit, AgentError> {
     let deadline = Instant::now() + grace;
-    loop {
+    let exit = loop {
         if let Some(exit) = lock(stdin).try_wait()? {
-            return Ok(exit);
+            break exit;
         }
         if Instant::now() >= deadline {
             let mut stdin = lock(stdin);
             stdin.kill()?;
-            return stdin.wait();
+            break stdin.wait()?;
+        }
+        thread::sleep(POLL);
+    };
+    // 直接の子が終わっても、子孫が残っていれば作業フォルダと実行枠を渡せない。グループごと止めて、
+    // 停止を確認できなければ `DescendantsRunning`（呼び出し側は枠を保持する）。
+    confirm_descendants_gone(stdin, grace)?;
+    Ok(exit)
+}
+
+/// 子孫の停止を確認する。残っていれば止めて、猶予のあいだ確認し直す。
+fn confirm_descendants_gone<W: CliWriter>(
+    stdin: &Mutex<W>,
+    grace: Duration,
+) -> Result<(), AgentError> {
+    let deadline = Instant::now() + grace;
+    loop {
+        {
+            let mut writer = lock(stdin);
+            if writer.descendants_gone() {
+                return Ok(());
+            }
+            let _ = writer.kill_descendants();
+        }
+        if Instant::now() >= deadline {
+            return Err(AgentError::DescendantsRunning);
         }
         thread::sleep(POLL);
     }
@@ -947,7 +984,12 @@ fn read_loop<R: CliReader, W: CliWriter>(mut stdout: R, sup: &Supervised<W>) {
             }
         }
     }
-    let exit = reap(stdin, DEFAULT_CLOSE_GRACE);
+    let mut exit = reap(stdin, DEFAULT_CLOSE_GRACE);
+    // 子孫の停止を確認できるまで、終了（作業フォルダ・実行枠の解放の合図）を出さない。
+    while matches!(exit, Err(AgentError::DescendantsRunning)) {
+        thread::sleep(Duration::from_secs(1));
+        exit = reap(stdin, DEFAULT_CLOSE_GRACE);
+    }
     let code = exit.ok().and_then(|exit| exit.code);
     let out = lock(machine).exit(code, now());
     track_events(&sup.open, &out.events);

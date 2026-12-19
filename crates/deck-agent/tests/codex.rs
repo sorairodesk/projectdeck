@@ -67,22 +67,50 @@ impl Harness {
     }
 }
 
+/// (policy, sandbox type, sandbox 生JSON, reviewer)
+type Case<'a> = (
+    Option<&'a str>,
+    Option<&'a str>,
+    Option<serde_json::Value>,
+    Option<&'a str>,
+);
+
 #[test]
 fn missing_or_mismatched_policy_sandbox_rejects_and_sends_no_prompt() {
     use serde_json::json;
     // (policy, sandbox type, sandbox 生JSON, reviewer)
-    let cases: Vec<(Option<&str>, Option<&str>, Option<serde_json::Value>, Option<&str>)> = vec![
+    let cases: Vec<Case> = vec![
         (None, Some("readOnly"), None, Some("user")),
         (Some("on-request"), None, None, Some("user")),
         (Some("never"), Some("readOnly"), None, Some("user")),
-        (Some("on-request"), Some("dangerFullAccess"), None, Some("user")),
+        (
+            Some("on-request"),
+            Some("dangerFullAccess"),
+            None,
+            Some("user"),
+        ),
         // 旧形（文字列）は固定版の応答の形ではない。
-        (Some("on-request"), None, Some(json!("read-only")), Some("user")),
+        (
+            Some("on-request"),
+            None,
+            Some(json!("read-only")),
+            Some("user"),
+        ),
         (Some("on-request"), None, Some(json!({})), Some("user")),
         // 承認の送り先：欠落・自動レビュー・旧名は拒否。
         (Some("on-request"), Some("readOnly"), None, None),
-        (Some("on-request"), Some("readOnly"), None, Some("auto_review")),
-        (Some("on-request"), Some("readOnly"), None, Some("guardian_subagent")),
+        (
+            Some("on-request"),
+            Some("readOnly"),
+            None,
+            Some("auto_review"),
+        ),
+        (
+            Some("on-request"),
+            Some("readOnly"),
+            None,
+            Some("guardian_subagent"),
+        ),
     ];
     for (policy, sandbox, raw, reviewer) in cases {
         let mut opts = Opts::default();
@@ -147,6 +175,19 @@ fn prepare_launch_fails_closed() {
     assert_eq!(prepared.approval_policy, Some(ApprovalPolicy::OnRequest));
     assert_eq!(prepared.sandbox, Some(SandboxMode::ReadOnly));
     assert!(prepared.env.is_empty(), "新しいトレース環境を渡さない");
+
+    // 隔離を確認できないホスト（未設定・確認が false）では起動しない。
+    let mut none = ok();
+    none.host_isolation = None;
+    assert_eq!(prepare(none, v).unwrap_err(), E::HostIsolationUnverified);
+    let mut denied = ok();
+    denied.host_isolation = Some(std::sync::Arc::new(codex_support::StubIsolation(false)));
+    assert_eq!(prepare(denied, v).unwrap_err(), E::HostIsolationUnverified);
+    assert_eq!(
+        prepare(CodexProfile::default(), v).unwrap_err(),
+        E::UnsupportedVersion,
+        "版の検査が先"
+    );
 
     // 許可リストは既定で空：どの版も通さない。
     assert_eq!(
@@ -326,8 +367,9 @@ fn resume_requires_the_stored_binding() {
         lb.executor = std::sync::Arc::new(
             deck_agent::CodexAppServerExecutor::new(test_profile()).with_resume(binding.clone()),
         );
-        let mut rb: CliRuntime<Launcher> = runtime_for(&lb, &clock, &std::sync::Arc::default(), &bad)
-            .with_resume_binding(binding.clone());
+        let mut rb: CliRuntime<Launcher> =
+            runtime_for(&lb, &clock, &std::sync::Arc::default(), &bad)
+                .with_resume_binding(binding.clone());
         assert!(rb.start(resume.clone()).is_err());
         let w = lb.worlds.lock().unwrap()[0].clone();
         assert_eq!(w.count_method("turn/start"), 0);

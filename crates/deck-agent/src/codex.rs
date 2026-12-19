@@ -48,6 +48,13 @@ pub const REQUIRED_CAPABILITIES: [&str; 5] = [
 /// 要求に `availableDecisions` が無いときに、固定スキーマが許す決定。
 const DEFAULT_DECISIONS: [&str; 3] = ["accept", "decline", "cancel"];
 
+/// ホストの隔離の独立した確認。Codex の設定・作業ディレクトリの検査は、承認後も効く隔離の証明ではない
+/// （承認で sandbox の外へ出られる）ので、OS／コンテナ側の隔離をこの口で確認する。確認できなければ起動しない。
+pub trait HostIsolationCheck: Send + Sync + std::fmt::Debug {
+    /// `cwd` で動かす app-server が、ホストの隔離（承認後も効く境界）の内側にあると確認できれば `true`。
+    fn verified(&self, cwd: &std::path::Path) -> bool;
+}
+
 /// 検証済み版・方針・隔離の設定。管理側が明示有効化するまで Codex は起動しない。
 #[derive(Debug, Clone)]
 pub struct CodexProfile {
@@ -61,6 +68,8 @@ pub struct CodexProfile {
     pub workspace_write_approved: bool,
     /// 承認のレビュー先が利用者（自動 review への差し替えを認めない）。
     pub review_by_user: bool,
+    /// ホストの隔離の確認。**既定は `None`（未確認）で、起動しない**。
+    pub host_isolation: Option<std::sync::Arc<dyn HostIsolationCheck>>,
     pub profile_revision: u64,
 }
 
@@ -74,6 +83,7 @@ impl Default for CodexProfile {
             sandbox: SandboxMode::ReadOnly,
             workspace_write_approved: false,
             review_by_user: true,
+            host_isolation: None,
             profile_revision: 0,
         }
     }
@@ -242,6 +252,15 @@ impl Executor for CodexAppServerExecutor {
         }
         if !self.profile.review_by_user {
             return Err(E::ReviewTargetMissing);
+        }
+        // 隔離を独立に確認できないホストでは起動しない。
+        if !self
+            .profile
+            .host_isolation
+            .as_ref()
+            .is_some_and(|check| check.verified(&spec.cwd))
+        {
+            return Err(E::HostIsolationUnverified);
         }
         if !REQUIRED_CAPABILITIES
             .iter()

@@ -509,9 +509,11 @@ pub(crate) fn internal(error: impl std::fmt::Display) -> ApiError {
 /// 外部のセッションは呼ぶ前に断るので、ここの `NotOwned` はプロセスがもうない場合になる。
 pub(crate) fn agent_error(error: AgentError) -> ApiError {
     let kind = match error {
-        AgentError::NotOwned(_) | AgentError::Exited { .. } | AgentError::UnknownRequest(_) => {
-            ApiErrorKind::Conflict
-        }
+        AgentError::NotOwned(_)
+        | AgentError::Exited { .. }
+        | AgentError::UnknownRequest(_)
+        // 子孫の停止を確認できるまで枠を渡さない：今の状態と食い違うので Conflict。
+        | AgentError::DescendantsRunning => ApiErrorKind::Conflict,
         AgentError::Spawn(_)
         | AgentError::Io(_)
         | AgentError::Protocol(_)

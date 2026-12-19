@@ -1176,14 +1176,29 @@ fn interrupt_and_settle_are_scoped_to_the_original_turn_and_generation() {
     assert!(!s.target_settled(&target(Some("tu1"))));
 
     // 別のターンを名指しされても、今のターンを止めない（送信なし）。
-    let out = s.interrupt_target("r", &target(Some("other")), now).unwrap();
+    let out = s
+        .interrupt_target("r", &target(Some("other")), now)
+        .unwrap();
     assert!(out.replies.is_empty(), "別ターンへは中断を送らない");
     // ターンIDが無い対象も何も送らない。別の世代の対象も同じ。
-    assert!(s.interrupt_target("r", &target(None), now).unwrap().replies.is_empty());
+    assert!(
+        s.interrupt_target("r", &target(None), now)
+            .unwrap()
+            .replies
+            .is_empty()
+    );
     let mut other_gen = target(Some("tu1"));
     other_gen.generation = LaunchGeneration(2);
-    assert!(s.interrupt_target("r", &other_gen, now).unwrap().replies.is_empty());
-    assert!(s.target_settled(&other_gen), "別世代の対象は、今の世代の busy では待たない");
+    assert!(
+        s.interrupt_target("r", &other_gen, now)
+            .unwrap()
+            .replies
+            .is_empty()
+    );
+    assert!(
+        s.target_settled(&other_gen),
+        "別世代の対象は、今の世代の busy では待たない"
+    );
 
     // 元のターンなら、そのターンIDで送る。
     let out = s.interrupt_target("r", &target(Some("tu1")), now).unwrap();
