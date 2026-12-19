@@ -713,3 +713,82 @@ async fn a_resend_checks_the_original_principal_and_the_current_grant_first() {
     let err = run_as(&h, &ops, pause).unwrap_err();
     assert_eq!(err.kind, ApiErrorKind::Forbidden);
 }
+
+// ---- 修正ラウンド3：#331 の実再起動（同じ DB でサービスを作り直す） ----
+
+/// 前の実行が残した、動いていた作業セッションと開いた権限の確認を、DB に直接置く（落ちたあとの状態）。
+fn leave_a_lost_permission(location: &StoreLocation) {
+    let mut store = SqliteStore::open(location.clone()).unwrap();
+    let mut owned = session("old", SessionState::Working);
+    owned.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    store
+        .commit(
+            at(T0),
+            vec![
+                DeckEvent::SessionUpdated(owned),
+                DeckEvent::AttentionOpened(permission("1", "old")),
+            ],
+        )
+        .unwrap();
+}
+
+fn attention_ids(h: &Harness) -> Vec<String> {
+    h.service
+        .snapshot()
+        .unwrap()
+        .attention
+        .iter()
+        .map(|a| a.id.0.clone())
+        .collect()
+}
+
+/// 停止中にサービスが実際に再起動したら、OFF のまま。古い権限の確認は取り下げ、新しい「作業を再開するか」
+/// の判断待ちは出さない。同じ再起動を Running で迎えたときは、これまでどおり判断待ちが出る（対照）。
+#[tokio::test]
+async fn a_real_restart_while_paused_stays_off_withdraws_old_permissions_and_asks_nothing() {
+    let location = |dir: &tempfile::TempDir| StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+
+    // 対照：Running のまま落ちて起動し直すと、#331 の再開の判断待ちが出る。
+    let control = tempfile::tempdir().unwrap();
+    {
+        let h = harness_with(SqliteStore::open(location(&control)).unwrap());
+        assert!(h.service.bot_running());
+    }
+    leave_a_lost_permission(&location(&control));
+    let h = harness_with(SqliteStore::open(location(&control)).unwrap());
+    assert!(h.service.bot_running());
+    assert_eq!(attention_ids(&h), ["restart-perm:a-1"]);
+    drop(h);
+
+    // 本題：Paused にして落とし、そのあいだに残った権限の確認がある状態で起動し直す。
+    let dir = tempfile::tempdir().unwrap();
+    let generation = {
+        let h = harness_with(SqliteStore::open(location(&dir)).unwrap());
+        let status = pause_to_paused(&h);
+        assert_eq!(status.phase, BotPhase::Paused);
+        status.generation
+    };
+    leave_a_lost_permission(&location(&dir));
+    let h = harness_with(SqliteStore::open(location(&dir)).unwrap());
+    // OFF のまま（復元した停止を Running で上書きしない）。
+    let status = h.service.bot_status().unwrap();
+    assert_eq!(status.phase, BotPhase::Paused);
+    assert_eq!(status.generation, generation);
+    assert!(!h.service.bot_running());
+    // 古い権限の確認は取り下げられ（失効）、再開の判断待ちは出ない。
+    assert!(
+        attention_ids(&h).is_empty(),
+        "OFF 中に再開の判断待ちが出た: {:?}",
+        attention_ids(&h)
+    );
+    // 統括 bot も起動しない。
+    assert_no_coordinator_launch(&h).await;
+    // 再起動を重ねても OFF のまま。
+    drop(h);
+    let h = harness_with(SqliteStore::open(location(&dir)).unwrap());
+    assert_eq!(h.service.bot_status().unwrap().phase, BotPhase::Paused);
+    assert!(attention_ids(&h).is_empty());
+}

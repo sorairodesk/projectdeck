@@ -148,6 +148,8 @@ impl Service {
     /// プロセスを閉じると確認は理由なしで取り下がり、次の起動で出し直せなくなるので、閉じる前に呼ぶ。
     pub(super) fn supersede_permissions_on_stop(&self, held: &[SessionId]) {
         let now = self.clock.now();
+        // bot 一時停止（#773 §5）：フェンスが閉じていれば、古い確認は閉じるが、再開の判断待ちは出さない。
+        let may_ask = self.bot_running();
         let mut inner = lock(&self.inner);
         let Ok(state) = inner.store.state() else {
             return;
@@ -161,7 +163,9 @@ impl Service {
                 .sessions
                 .iter()
                 .any(|s| item.session.as_ref() == Some(&s.id) && !is_ended(s.state));
-            if let Err(error) = self.supersede_lost_permission(&mut inner, now, &item, live) {
+            if let Err(error) =
+                self.supersede_lost_permission(&mut inner, now, &item, live && may_ask)
+            {
                 eprintln!(
                     "deck-service: {} を再起動で答えられなくなった確認として閉じられない: {error}",
                     item.id
