@@ -20,6 +20,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::attention_context::{Conversation, Links, conversation_of, project_of, related_threads};
 use crate::attention_merge::{self, MergeGroup};
+use crate::explained::{self, Presented};
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::explained::ExplainedGate;
@@ -657,30 +658,65 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
         shown.kind_label,
         cards::ago(item.created_at, now())
     );
-    let deadline =
-        snooze::deadline_badge(&item, now(), utc_offset_secs()).map(|(text, urgency)| {
-            let class = match urgency {
-                snooze::Urgency::Overdue => "chip deadline overdue",
-                snooze::Urgency::Soon => "chip deadline soon",
-                snooze::Urgency::Later => "chip deadline",
-            };
-            view! { <span class=class data-ui="attention-deadline">{text}</span> }
-        });
-    let missing = missing_chip(&shown);
-    // 戻しやすさ（#268）。戻せない判断は赤、期限つきは琥珀の札にする。
-    let reversal = answer::reversal_of(&item).map(|plan| {
-        let at = now();
-        let class = answer::reversal_tone(&plan, at).class();
-        let text = answer::reversal_badge(&plan, at, utc_offset_secs());
-        view! { <span class=class data-ui="attention-reversal">{text}</span> }
-    });
     let id = item.id.clone();
     let key = id.0.clone();
     let on = {
         let id = id.clone();
         move || selected.with(|s| s.as_ref() == Some(&id))
     };
-    let inline = (item.kind == AttentionKind::Permission).then(|| {
+    // 権限の確認（要求つき）は正式パックの対象外で、従来の行のまま。それ以外は、正式対象かを提示版で確かめ、
+    // 対象の行は識別・移動用の表示（種類・出所・経過）に絞り、問い・推奨・期限は固定の提示版からだけ出す。
+    let permission = item.kind == AttentionKind::Permission && item.permission.is_some();
+    let presented = RwSignal::new(None::<Presented>);
+    if !permission {
+        let fetch_id = id.clone();
+        Effect::new(move |_| {
+            let fetch_id = fetch_id.clone();
+            spawn_local(async move {
+                let outcome = explained::classify(client::fetch_presentation(&fetch_id).await);
+                presented.try_set(Some(outcome));
+            });
+        });
+    }
+    let live = item.clone();
+    let detail = move || -> AnyView {
+        if !permission {
+            match presented.get() {
+                None => {
+                    return view! { <span class="weak" role="status">"提示を取っています…"</span> }
+                        .into_any();
+                }
+                Some(Presented::Failed(_)) => {
+                    return view! { <span class="weak">"提示を取れませんでした。開いて確かめてください。"</span> }
+                        .into_any();
+                }
+                Some(Presented::Strict(presentation)) => {
+                    let model = explained::view_of(&presentation);
+                    let deadline = model.deadline.map(|at| {
+                        view! {
+                            <span class="chip deadline" data-ui="attention-deadline">
+                                {format!("期限 {}", snooze::when_label(at, now(), utc_offset_secs()))}
+                            </span>
+                        }
+                    });
+                    let recommended = model
+                        .options
+                        .iter()
+                        .find(|option| option.recommended)
+                        .map(|option| format!("推奨：{}", option.label));
+                    return view! {
+                        <span class="attention-meta">{deadline}</span>
+                        <span class="attention-ask">{answer::plain_line(&model.ask, ROW_ASK_CHARS)}</span>
+                        {recommended.map(|text| view! { <span class="weak" data-detail="more">{text}</span> })}
+                    }
+                    .into_any();
+                }
+                Some(Presented::Ordinary) => {}
+            }
+        }
+        live_row_detail(&live).into_any()
+    };
+    let inline = permission.then(|| {
         view! {
             <div class="card">
                 <AnswerPanel item=item />
@@ -698,18 +734,42 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
                 data-ui-key=key
                 on:click=move |_| selected.set(Some(id.clone()))
             >
-                <span class="attention-meta">
-                    <span class="weak">{meta}</span>
-                    {deadline}
-                    {reversal}
-                    {missing}
-                </span>
-                <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span>
-                // 推奨の案は補足の項目。詰める密度（#238）では畳み、行を選んで開くと出す（右の欄はいつも全部出す）。
-                {shown.recommendation.map(|text| view! { <span class="weak" data-detail="more">{text}</span> })}
+                <span class="weak">{meta}</span>
+                {detail}
             </button>
             {inline}
         </li>
+    }
+}
+
+/// 従来の行の中身（期限・戻しやすさ・材料不足の札、問い、推奨）。対象外と確認済みの判断待ちだけが使う。
+fn live_row_detail(item: &AttentionItem) -> impl IntoView {
+    let shown = display(item);
+    let deadline = snooze::deadline_badge(item, now(), utc_offset_secs()).map(|(text, urgency)| {
+        let class = match urgency {
+            snooze::Urgency::Overdue => "chip deadline overdue",
+            snooze::Urgency::Soon => "chip deadline soon",
+            snooze::Urgency::Later => "chip deadline",
+        };
+        view! { <span class=class data-ui="attention-deadline">{text}</span> }
+    });
+    let missing = missing_chip(&shown);
+    // 戻しやすさ（#268）。戻せない判断は赤、期限つきは琥珀の札にする。
+    let reversal = answer::reversal_of(item).map(|plan| {
+        let at = now();
+        let class = answer::reversal_tone(&plan, at).class();
+        let text = answer::reversal_badge(&plan, at, utc_offset_secs());
+        view! { <span class=class data-ui="attention-reversal">{text}</span> }
+    });
+    view! {
+        <span class="attention-meta">
+            {deadline}
+            {reversal}
+            {missing}
+        </span>
+        <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span>
+        // 推奨の案は補足の項目。詰める密度（#238）では畳み、行を選んで開くと出す（右の欄はいつも全部出す）。
+        {shown.recommendation.map(|text| view! { <span class="weak" data-detail="more">{text}</span> })}
     }
 }
 

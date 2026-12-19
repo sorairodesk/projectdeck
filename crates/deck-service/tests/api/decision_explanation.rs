@@ -696,6 +696,8 @@ mod strict {
         assert_eq!(claimed, rehash(dto.clone(), &["export_hash"]));
         // 書き出しは原本の content_hash を返さない（保存側の値は上書きもしない）。
         assert!(dto["integrity"].get("content_hash").is_none());
+        // 読み出し用の projection_hash も返さない（別の本文の値）。検証は export_hash だけ。
+        assert!(dto["integrity"].get("projection_hash").is_none(), "{dto}");
 
         let raw: serde_json::Value = read(
             f.h.get(&format!("/v2/attention/{}/explanation", id.0))
@@ -787,6 +789,7 @@ mod strict {
         );
         let dto = export["decision_explanation_packs"][0].clone();
         assert!(dto["integrity"].get("content_hash").is_none(), "{dto}");
+        assert!(dto["integrity"].get("projection_hash").is_none(), "{dto}");
         assert_eq!(
             dto["export_hash"].as_str().unwrap(),
             rehash(dto.clone(), &["export_hash"])
