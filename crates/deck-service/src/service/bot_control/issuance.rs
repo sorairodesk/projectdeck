@@ -49,6 +49,7 @@ pub(crate) enum IssueResult {
 }
 
 /// 1行の照合の結果。
+#[derive(Debug)]
 pub(super) enum Verdict {
     /// 送信中（結果の記録待ち）。
     Waiting(String),
@@ -313,8 +314,9 @@ impl Service {
         }
     }
 
-    /// `mark_ready` の行：PR が Draft でなくなったと読めれば、送信の効果は完結している（待っている書込みは
-    /// ない）。Draft のままなら、遅れて届く可能性があるので確認できない。
+    /// `mark_ready` の行：記録した repo・PR・head と一致する PR が Draft でないと読めたときだけ、送信の効果が
+    /// 完結している（待っている書込みはない）と確定する。対象が一致しない・別の head で Ready になった・Draft の
+    /// まま・読めないときは、記録を閉じずに未確定のままにする。
     fn reconcile_mark_ready(
         &self,
         row: &IssuanceRow,
@@ -323,15 +325,12 @@ impl Service {
         let (Some(repo), Some(pr)) = (row.repo.as_deref(), row.pr) else {
             return Verdict::Unresolved("Ready 化の対象を確定できない".into());
         };
-        match port.read_pr_ready(repo, pr) {
-            Ok(true) => {
-                Verdict::Absent("PR が Draft でないことを読取りで確認した（Ready 化は完結）".into())
-            }
-            Ok(false) => Verdict::Unresolved(
-                "PR がまだ Draft。Ready 化の送信が遅れて届く可能性を除外できない".into(),
-            ),
-            Err(error) => Verdict::Unresolved(format!("PR の状態を読めない: {error}")),
-        }
+        mark_ready_verdict(
+            repo,
+            pr,
+            row.head_sha.as_deref(),
+            port.read_pr_readiness(repo, pr),
+        )
     }
 
     fn reconcile_label_child(
@@ -908,3 +907,82 @@ fn retire_persistent(state: &mut BotState, reference: &str) {
 
 #[allow(dead_code)]
 fn _scope_type(_: BotScope, _: BotOperation) {}
+
+/// `mark_ready` の照合の判定（読み取った結果と、台帳に記録した対象の突き合わせ）。
+fn mark_ready_verdict(
+    repo: &str,
+    pr: u32,
+    recorded_head: Option<&str>,
+    observed: Result<super::ports::PrReadiness, String>,
+) -> Verdict {
+    let observed = match observed {
+        Ok(observed) => observed,
+        Err(error) => return Verdict::Unresolved(format!("PR の状態を読めない: {error}")),
+    };
+    let Some(recorded_head) = recorded_head.filter(|head| !head.is_empty()) else {
+        return Verdict::Unresolved("記録した head がなく、Ready 化の対象を照合できない".into());
+    };
+    if !observed.repo.eq_ignore_ascii_case(repo) || observed.pr != pr {
+        return Verdict::Unresolved(
+            "読み取った repo・PR が記録した対象と一致しない（確証がない）".into(),
+        );
+    }
+    if observed.head_sha != recorded_head {
+        return Verdict::Unresolved(format!(
+            "PR の head が記録と違う（記録 {recorded_head}、現在 {}）。別の head の状態では、記録した操作の結果と確かめられない",
+            observed.head_sha
+        ));
+    }
+    if observed.draft {
+        return Verdict::Unresolved(
+            "PR がまだ Draft。Ready 化の送信が遅れて届く可能性を除外できない".into(),
+        );
+    }
+    Verdict::Absent(
+        "記録した repo・PR・head の PR が Draft でないことを読取りで確認した（Ready 化は完結）".into(),
+    )
+}
+
+#[cfg(test)]
+mod mark_ready_tests {
+    use super::*;
+    use crate::service::bot_control::ports::PrReadiness;
+
+    fn seen(repo: &str, pr: u32, head: &str, draft: bool) -> Result<PrReadiness, String> {
+        Ok(PrReadiness {
+            repo: repo.into(),
+            pr,
+            head_sha: head.into(),
+            draft,
+        })
+    }
+
+    fn closed(v: &Verdict) -> bool {
+        matches!(v, Verdict::Absent(_))
+    }
+
+    #[test]
+    fn only_the_recorded_repo_pr_and_head_without_draft_closes_the_row() {
+        let ok = mark_ready_verdict("o/r", 7, Some("aaa"), seen("O/R", 7, "aaa", false));
+        assert!(closed(&ok), "{ok:?}");
+    }
+
+    #[test]
+    fn everything_else_stays_unresolved() {
+        for (label, verdict) in [
+            // 別 head で Ready になった：記録を閉じない。
+            ("別head", mark_ready_verdict("o/r", 7, Some("aaa"), seen("o/r", 7, "bbb", false))),
+            ("Draft のまま", mark_ready_verdict("o/r", 7, Some("aaa"), seen("o/r", 7, "aaa", true))),
+            ("別の PR", mark_ready_verdict("o/r", 7, Some("aaa"), seen("o/r", 8, "aaa", false))),
+            ("別の repo", mark_ready_verdict("o/r", 7, Some("aaa"), seen("x/y", 7, "aaa", false))),
+            ("記録した head なし", mark_ready_verdict("o/r", 7, None, seen("o/r", 7, "aaa", false))),
+            ("記録した head が空", mark_ready_verdict("o/r", 7, Some(""), seen("o/r", 7, "aaa", false))),
+            ("読めない", mark_ready_verdict("o/r", 7, Some("aaa"), Err("timeout".into()))),
+        ] {
+            assert!(
+                matches!(verdict, Verdict::Unresolved(_)),
+                "{label}: {verdict:?}"
+            );
+        }
+    }
+}
