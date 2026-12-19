@@ -208,3 +208,75 @@ fn closing_a_session_keeps_the_proof_of_exit_for_later_checks() {
     other.execution_generation += 1;
     assert!(s.port.request(other, soon()).is_err());
 }
+
+/// 停止状態で起こした子は、開始を許可するまで実行役のプログラムを動かさない。許可すると動く。
+#[test]
+fn a_held_child_runs_nothing_until_released() {
+    use deck_agent::{CliLauncher, CliWriter};
+    let dir = work_dir("held");
+    let marker = dir.join("ran");
+    let program = fake_cli(&dir, &format!("touch {}\nsleep 30", marker.display()));
+    let launcher = ProcessCliLauncher::default().with_program(program);
+    let mut child = launcher.launch_held(&spec_for(&dir)).unwrap();
+    // 止まっているので、プログラムはまだ動いていない。グループの頭として OS が見ている。
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!marker.exists(), "許可の前に実行役が動いた");
+    assert_eq!(child.stdin.process_group(), Some(child.pid));
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.pid)).unwrap();
+    assert!(
+        stat.rsplit(')')
+            .next()
+            .unwrap()
+            .trim_start()
+            .starts_with('T'),
+        "{stat}"
+    );
+    child.stdin.release().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(marker.exists(), "許可のあとに動かない");
+    let _ = child.stdin.kill_group();
+    let _ = child.stdin.wait();
+}
+
+/// 止めたまま捨てる（許可しない）なら、グループごと回収でき、プログラムは一度も動かない。
+#[test]
+fn a_held_child_that_is_never_released_never_runs_and_is_reaped() {
+    use deck_agent::{CliLauncher, CliWriter};
+    let dir = work_dir("held-drop");
+    let marker = dir.join("ran");
+    let program = fake_cli(&dir, &format!("touch {}", marker.display()));
+    let launcher = ProcessCliLauncher::default().with_program(program);
+    let mut child = launcher.launch_held(&spec_for(&dir)).unwrap();
+    child.stdin.kill_group().unwrap();
+    child.stdin.wait().unwrap();
+    // プロセス全体で数えるので、同じ試験プロセスの別の試験の一時的な子が消えるまで待つ。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.stdin.group_empty() != Some(true) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(child.stdin.group_empty(), Some(true));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!marker.exists());
+}
+
+/// 見つからない実行役は、停止状態の起動でも、これまでどおり「起動できない」（起こす前の失敗）になる。
+#[test]
+fn a_missing_program_is_still_a_plain_spawn_failure_when_held() {
+    use deck_agent::CliLauncher;
+    let dir = work_dir("held-missing");
+    let launcher = ProcessCliLauncher::default().with_program(dir.join("no-such-claude"));
+    let error = launcher.launch_held(&spec_for(&dir)).err().unwrap();
+    assert!(
+        matches!(&error, deck_agent::AgentError::Spawn(m) if m.contains("見つからない")),
+        "{error:?}"
+    );
+}
+
+fn spec_for(dir: &Path) -> LaunchSpec {
+    let mut spec = LaunchSpec::work(dir);
+    spec.session_id = Some(SessionId("held-1".into()));
+    spec
+}

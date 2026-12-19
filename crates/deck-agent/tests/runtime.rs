@@ -20,6 +20,8 @@ struct Process {
     written: Arc<Mutex<Vec<Value>>>,
     exit: Arc<Mutex<Option<ProcessExit>>>,
     killed: Arc<Mutex<bool>>,
+    /// 開始が許可された（`release` が呼ばれた）。
+    released: Arc<Mutex<bool>>,
 }
 
 impl Process {
@@ -46,6 +48,8 @@ struct Launcher {
     during_launch: Option<Arc<dyn Fn() + Send + Sync>>,
     /// CLI の版を問い合わせる瞬間に呼ぶ。
     during_version: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 子を起こしたあとの失敗として返す（#773）。
+    launch_error: Option<AgentError>,
 }
 
 struct Writer {
@@ -69,6 +73,11 @@ impl CliWriter for Writer {
         if !self.ignores_eof {
             self.process.die(Some(0));
         }
+        Ok(())
+    }
+
+    fn release(&mut self) -> Result<(), AgentError> {
+        *self.process.released.lock().unwrap() = true;
         Ok(())
     }
 
@@ -112,6 +121,9 @@ impl CliLauncher for Launcher {
         if let Some(hook) = &self.during_launch {
             hook();
         }
+        if let Some(error) = &self.launch_error {
+            return Err(error.clone());
+        }
         let (sender, receiver) = mpsc::channel();
         let process = Process {
             spec: spec.clone(),
@@ -119,6 +131,7 @@ impl CliLauncher for Launcher {
             written: Arc::default(),
             exit: Arc::default(),
             killed: Arc::default(),
+            released: Arc::default(),
         };
         self.processes.lock().unwrap().push(process.clone());
         Ok(CliChild {
@@ -715,7 +728,7 @@ mod stop_registration_first {
     }
 
     #[test]
-    fn the_supervisor_is_registered_before_the_child_or_the_version_query_runs() {
+    fn the_supervisor_is_registered_before_the_child_runs_and_no_version_probe_runs() {
         let port = StopPort::new(1);
         type Seen = Arc<Mutex<Vec<(&'static str, usize, usize)>>>;
         let seen: Seen = Arc::default();
@@ -735,11 +748,11 @@ mod stop_registration_first {
         };
         let mut runtime = runtime(&launcher).with_stop_port(port.clone());
         runtime.start(spec()).unwrap();
-        // 子の起動も、版の問い合わせも、登録（席は解決済み、監督者は1件）のあとに走る。
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![("launch", 0, 1), ("version", 0, 1)]
-        );
+        // 子の起動は登録（席は解決済み、監督者は1件）のあとに走る。別プロセスで版を問い合わせる処理は、
+        // 停止の監督下では動かさない（版は CLI の init が知らせる）。
+        assert_eq!(*seen.lock().unwrap(), vec![("launch", 0, 1)]);
+        // 子は、フェンスの再確認のあとに開始を許可された。
+        assert!(*launcher.process(0).released.lock().unwrap());
         assert!(port.pending().is_empty());
         assert_eq!(port.registered().len(), 1);
     }
@@ -795,6 +808,77 @@ mod stop_registration_first {
         assert!(runtime.start(spec()).is_err());
         assert!(launcher.processes.lock().unwrap().is_empty());
         assert!(port.pending().is_empty());
+        assert!(port.registered().is_empty());
+    }
+
+    #[test]
+    fn a_fence_closed_after_the_child_is_held_never_releases_it() {
+        let port = StopPort::new(1);
+        let launcher = Launcher {
+            // 停止状態で起こした直後（ハンドルを持ったあと）にフェンスが閉じる。
+            during_launch: Some({
+                let port = port.clone();
+                Arc::new(move || port.set_fence(true))
+            }),
+            ..Default::default()
+        };
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        let error = runtime.start(spec()).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("bot_pause_stop_registration_failed"),
+            "{error:?}"
+        );
+        let process = launcher.process(0);
+        // 実行役のプログラムは一度も動かされず、止めて回収したうえで登録を外した。
+        assert!(!*process.released.lock().unwrap());
+        assert!(*process.killed.lock().unwrap());
+        // 偽の子はプロセスグループを持たず、子孫の消滅を確かめられない。確かめられないので登録は残す
+        // （実プロセスで確かめられる場合に外れることは stop_real_process の試験にある）。
+        assert_eq!(port.registered().len(), 1);
+        assert!(port.pending().is_empty());
+    }
+
+    fn launched_then_failed(reaped: bool) -> AgentError {
+        AgentError::LaunchedThenFailed {
+            reason: "stdin と stdout を開けない".into(),
+            group: Some(4242),
+            reaped,
+        }
+    }
+
+    #[test]
+    fn a_failure_after_the_child_exists_is_removed_only_once_the_reap_is_confirmed() {
+        // 回収まで確かめられた：登録を外す。
+        let port = StopPort::new(1);
+        let launcher = Launcher {
+            launch_error: Some(launched_then_failed(true)),
+            ..Default::default()
+        };
+        let mut rt = runtime(&launcher).with_stop_port(port.clone());
+        assert!(rt.start(spec()).is_err());
+        assert!(port.registered().is_empty());
+
+        // 確かめられない：登録を残す（「起動しなかった」にはしない）。
+        let port = StopPort::new(1);
+        let launcher = Launcher {
+            launch_error: Some(launched_then_failed(false)),
+            ..Default::default()
+        };
+        let mut rt = runtime(&launcher).with_stop_port(port.clone());
+        assert!(rt.start(spec()).is_err());
+        assert_eq!(port.registered().len(), 1, "回収の確認まで残す");
+        assert!(port.pending().is_empty());
+    }
+
+    #[test]
+    fn only_a_launch_that_never_made_a_child_counts_as_never_launched() {
+        let port = StopPort::new(1);
+        let launcher = Launcher {
+            launch_error: Some(AgentError::Spawn("見つからない".into())),
+            ..Default::default()
+        };
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        assert!(runtime.start(spec()).is_err());
         assert!(port.registered().is_empty());
     }
 }
