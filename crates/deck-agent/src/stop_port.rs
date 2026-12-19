@@ -292,7 +292,9 @@ impl StopPort {
             .or_insert(1);
         let generation = *next;
         *next += 1;
-        registry.pending.insert(execution_id.to_string(), generation);
+        registry
+            .pending
+            .insert(execution_id.to_string(), generation);
         Ok(Reservation {
             port: self.clone(),
             execution_id: execution_id.to_string(),
@@ -345,7 +347,9 @@ impl StopPort {
     ) -> Result<Registered, StopError> {
         let mut registry = self.lock();
         if registry.pending.get(execution_id) != Some(&generation) {
-            return Err(StopError::NotRegistered("予約が解決済みまたは別の世代".into()));
+            return Err(StopError::NotRegistered(
+                "予約が解決済みまたは別の世代".into(),
+            ));
         }
         // 予約から登録の間にフェンスが閉じた：登録せず、呼び出し側が子を回収する。
         if registry.closed {
