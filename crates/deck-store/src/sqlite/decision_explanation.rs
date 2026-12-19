@@ -367,10 +367,16 @@ fn plan_pack(
         )
         .optional()?;
     if current.as_deref() != Some(commit.presentation_id.as_str()) {
-        return conflict("見せた提示版が現行ではない（再表示が要る）");
+        return conflict(format!(
+            "{}: 見せた提示版が現行ではない（再表示が要る）",
+            deck_api::DECISION_PRESENTATION_STALE
+        ));
     }
     let Some(presentation) = read_presentation(tx, &commit.presentation_id)? else {
-        return conflict("提示版が見つからない");
+        return conflict(format!(
+            "{}: 提示版が見つからない（再表示が要る）",
+            deck_api::DECISION_PRESENTATION_STALE
+        ));
     };
     if presentation.judgment_id != commit.judgment_id
         || presentation.project_id != commit.project
@@ -564,6 +570,7 @@ fn insert_pack(
             canonical_version: CANONICAL_VERSION,
             hash_algorithm: HASH_ALGORITHM.to_string(),
             content_hash: String::new(),
+            projection_hash: None,
         },
     };
     // 閉鎖 rev を含めて計算する（バッチ末尾の rev・クライアント指定・読み戻しでは代用しない）。

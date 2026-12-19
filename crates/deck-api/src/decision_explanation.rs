@@ -22,6 +22,14 @@ pub mod decision_explanation_paths {
     pub const EXPLANATION: &str = "/v2/attention/{attention}/explanation";
 }
 
+/// 判断待ちが正式パックの対象でない（提示版を作らない）ときの 409 の印。メッセージの先頭に付く。画面はこれを
+/// 見て、従来の回答欄を出す。
+pub const DECISION_NOT_ENROLLED: &str = "decision_not_enrolled";
+/// 提示版IDのない（旧クライアントの）回答を断る 409 の印。画面は再提示へ誘導する。
+pub const DECISION_PRESENTATION_REQUIRED: &str = "decision_presentation_required";
+/// 見せた提示版が現行でない（古い版・未知の版・版IDなし）ときの 409 の印。画面は提示し直す。
+pub const DECISION_PRESENTATION_STALE: &str = "decision_presentation_stale";
+
 /// 正式パックの本文の版（`schema_version`）。DB の `user_version` とは別。
 pub const PACK_SCHEMA_VERSION: u32 = 2;
 /// 正式パックの種別（`record_kind`）。
@@ -336,6 +344,11 @@ pub struct PackIntegrity {
     /// `integrity.content_hash` 自身を除く全欄の正規化 JSON の SHA-256。
     #[serde(default)]
     pub content_hash: String,
+    /// 読み出し・書き出しで返す本文（現在の伏字方針の追加伏字を当てたあと）の SHA-256。`content_hash` は
+    /// 保存した原本の値のままで、追加伏字があると返した本文とは一致しない。返した本文の検証にはこちらを使う。
+    /// 保存した本文には入らない（`integrity.projection_hash` を除いた全欄の正規化 JSON から算出する）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_hash: Option<String>,
 }
 
 /// 確定した正式パック。
@@ -409,6 +422,10 @@ pub struct ExportedDecisionPack {
     pub session_refs: Vec<SessionRef>,
     pub redaction: RedactionRecord,
     pub integrity: PackIntegrity,
+    /// この書き出し1件（`export_hash` 自身を除く全欄）の正規化 JSON の SHA-256。返した JSON から再計算できる。
+    /// 保存した原本の `integrity.content_hash` とは別で、`presentation_hash` も保存した提示版の証跡のままにする。
+    #[serde(default)]
+    pub export_hash: String,
 }
 
 impl From<DecisionExplanationPack> for ExportedDecisionPack {
@@ -424,6 +441,73 @@ impl From<DecisionExplanationPack> for ExportedDecisionPack {
             session_refs: pack.session_refs,
             redaction: pack.redaction,
             integrity: pack.integrity,
+            export_hash: String::new(),
+        }
+    }
+}
+
+impl DecisionPresentation {
+    /// 提示版の選択肢のキーの添字（回答の `indexes` に使う）。提示版にないキーは `None`。
+    pub fn option_index(&self, key: &str) -> Option<u32> {
+        self.snapshot
+            .options
+            .iter()
+            .position(|option| option.key == key)
+            .and_then(|index| u32::try_from(index).ok())
+    }
+}
+
+impl ExplainedAnswerRequest {
+    /// 画面が描いた提示版から、選んだ案のキーで答える要求を作る。提示版の ID をそのまま渡す。
+    pub fn choose(
+        presentation: &DecisionPresentation,
+        keys: &[&str],
+        edits: Option<String>,
+        idempotency_key: crate::IdempotencyKey,
+    ) -> Option<Self> {
+        let indexes = keys
+            .iter()
+            .map(|key| presentation.option_index(key))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            answer: AnswerRequest {
+                answer: crate::AttentionAnswer::Choice(crate::ChoiceAnswer { indexes, edits }),
+                idempotency_key,
+            },
+            presentation_id: presentation.presentation_id.clone(),
+            reason: None,
+        })
+    }
+
+    /// 画面が描いた提示版に、文章で答える要求。
+    pub fn text(
+        presentation: &DecisionPresentation,
+        text: String,
+        idempotency_key: crate::IdempotencyKey,
+    ) -> Self {
+        Self {
+            answer: AnswerRequest {
+                answer: crate::AttentionAnswer::Text(crate::TextAnswer { text }),
+                idempotency_key,
+            },
+            presentation_id: presentation.presentation_id.clone(),
+            reason: None,
+        }
+    }
+
+    /// 画面が描いた提示版を、理由つきで却下・見送りする要求。
+    pub fn dismiss(
+        presentation: &DecisionPresentation,
+        reason: DecisionReason,
+        idempotency_key: crate::IdempotencyKey,
+    ) -> Self {
+        Self {
+            answer: AnswerRequest {
+                answer: crate::AttentionAnswer::Dismiss(crate::DismissAnswer { reason: None }),
+                idempotency_key,
+            },
+            presentation_id: presentation.presentation_id.clone(),
+            reason: Some(reason),
         }
     }
 }

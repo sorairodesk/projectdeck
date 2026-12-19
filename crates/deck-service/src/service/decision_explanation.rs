@@ -23,7 +23,7 @@ pub const SCOPE_NOT_SUPPORTED: &str = "decision_scope_not_supported";
 /// 厳格な登録済みの判断待ちが、専用の回答経路に入ろうとした印（HTTP では 409）。
 pub const SCOPE_ROUTE_CONFLICT: &str = "decision_scope_route_conflict";
 /// 提示版IDのない（旧クライアントの）回答を断る印（HTTP では 409）。
-pub const PRESENTATION_REQUIRED: &str = "decision_presentation_required";
+pub const PRESENTATION_REQUIRED: &str = deck_api::DECISION_PRESENTATION_REQUIRED;
 
 /// 伏字のルールセット（`redact.rs`）の名前と版。ルールを変えるときは版を上げる。
 const RULESET_ID: &str = "deck-redact";
@@ -208,7 +208,9 @@ impl Service {
             return Err(not_found(format!("判断待ち {id}")));
         }
         let Some(enrollment) = self.strict_enrollment(&inner, id)? else {
-            return Err(conflict("この判断待ちは正式パックの対象ではない"));
+            return Err(conflict(format!(
+                "{DECISION_NOT_ENROLLED}: この判断待ちは正式パックの対象ではない"
+            )));
         };
         if item.status != AttentionStatus::Open {
             return Err(conflict("この判断待ちはもう閉じている"));
@@ -236,21 +238,36 @@ impl Service {
             let inner = lock(&self.inner);
             self.strict_enrollment(&inner, id)?
         };
+        // 理由・答えの本文（修正指示・自由記述・却下の理由）は、冪等記録の指紋にもパックにも入る前に伏字・
+        // trim する（原文はどこにも保存しない）。同じ原文の再送は同じ伏字になるので、再送の照合は変わらない。
+        // 確定イベントが決める本文は、この伏字済みの版だけ。
+        let masked_reason = reason.clone().map(redact_reason);
+        let mut masked_plain = plain.clone();
+        masked_plain.answer = redact_answer(masked_plain.answer);
+        let print = Self::explained_print(
+            id,
+            &masked_plain,
+            &presentation_id,
+            &masked_reason,
+            &principal,
+        );
         let Some(enrollment) = enrollment else {
+            // 区分を OFF にしたあとの正式回答の再送：現行の設定とは分けて、保存済みの応答だけを照合する
+            // （同じ鍵・同じ要求・同じ主体なら、副作用なしで同じ応答を返す）。一致しなければ従来の回答へ。
+            let replayed = {
+                let _runtime = lock(&self.runtime);
+                Self::replay::<AttentionItem>(&lock(&self.inner), &plain.idempotency_key, &print)
+                    .ok()
+                    .flatten()
+            };
+            if let Some(mut item) = replayed {
+                crate::attention::decorate(&mut item);
+                return Ok(item);
+            }
             return self.answer_attention(id, plain);
         };
-        // 理由は、冪等記録の指紋にもパックにも入る前に伏字をかける（理由の原文はどこにも保存しない）。
-        // 同じ原文の再送は同じ伏字になるので、再送の照合は変わらない。
-        // 答えの本文（修正指示・自由記述・却下の理由）も同じ。伏字・正規化した文字だけを、指紋・確定イベント・
-        // パックに使う（確定イベントが決める本文は、伏字済みのこの版だけ）。
-        let reason = reason.map(redact_reason);
-        let mut plain = plain;
-        plain.answer = redact_answer(plain.answer);
-        let print = Self::fingerprint(
-            AttentionRoute::AnswerAttention,
-            &id.0,
-            &(&plain, &presentation_id, &reason, &principal),
-        );
+        let reason = masked_reason;
+        let plain = masked_plain;
         let _runtime = lock(&self.runtime);
         if let Some(mut item) =
             Self::replay::<AttentionItem>(&lock(&self.inner), &plain.idempotency_key, &print)?
@@ -381,6 +398,21 @@ impl Service {
         let mut item = item;
         crate::attention::decorate(&mut item);
         Ok(item)
+    }
+
+    /// 正式回答の要求指紋。伏字済みの答え・理由で作る（再送の照合は現行の設定に依らない）。
+    fn explained_print(
+        id: &AttentionId,
+        plain: &AnswerRequest,
+        presentation_id: &str,
+        reason: &Option<DecisionReason>,
+        principal: &Option<String>,
+    ) -> String {
+        Self::fingerprint(
+            AttentionRoute::AnswerAttention,
+            &id.0,
+            &(plain, presentation_id, reason, principal),
+        )
     }
 
     /// 配信先のない答え（知らせが要らないもの）を配信済みにする。記録できたら true。
@@ -589,7 +621,11 @@ impl Service {
                 .is_some_and(|item| item.session.as_ref().is_none_or(|s| !hidden.contains(s)));
             if visible {
                 let mut notes = Vec::new();
-                out.push(project_pack(*pack, &mut notes).into());
+                let mut exported: ExportedDecisionPack = project_pack(*pack, &mut notes).into();
+                // 返す DTO そのものに専用のハッシュを付ける（欄の落とし・改名のあとの形で計算する）。
+                exported.export_hash = deck_store::export_pack_hash(&exported)
+                    .map_err(|error| super::internal(error.to_string()))?;
+                out.push(exported);
             }
         }
         Ok(out)
@@ -757,7 +793,7 @@ fn project_pack(
 ) -> DecisionExplanationPack {
     let mut extra: Vec<Replacement> = Vec::new();
     let mut paths: Vec<String> = Vec::new();
-    let mut fix = |path: &str, text: &mut String| {
+    let mut fix = |path: &str, text: &mut String| -> bool {
         if let Some((out, found)) = redact::redact(text) {
             paths.push(path.to_string());
             for (kind, count) in found.kinds() {
@@ -770,6 +806,9 @@ fn project_pack(
                 }
             }
             *text = out;
+            true
+        } else {
+            false
         }
     };
     fix("snapshot.ask", &mut pack.snapshot.ask);
@@ -785,8 +824,12 @@ fn project_pack(
     if let Some(premise) = &mut pack.snapshot.premise {
         fix("snapshot.premise", premise);
     }
+    // 追加伏字をかけた抜粋は、返す抜粋のハッシュに付け替える（保存した原本の抜粋のハッシュは、秘密を含む
+    // 本文の照合に使えてしまうので返さない。保存側の値は store の原本に残る）。
     for (index, material) in pack.materials.iter_mut().enumerate() {
-        fix(&format!("materials[{index}]"), &mut material.excerpt);
+        if fix(&format!("materials[{index}]"), &mut material.excerpt) {
+            material.excerpt_hash = deck_store::excerpt_hash(&material.excerpt);
+        }
     }
     if let Some(edits) = &mut pack.resolution.edits {
         fix("resolution.edits", edits);
@@ -803,17 +846,16 @@ fn project_pack(
         fix("resolution.reason", reason);
     }
     if !paths.is_empty() {
+        // 注記には場所だけを書く（原本のハッシュは載せない）。
         notes.push(format!(
-            "現在の伏字方針で追加の伏字を当てた（原本は更新していない。原本の content_hash: {}）: {}",
-            pack.integrity.content_hash,
+            "現在の伏字方針で追加の伏字を当てた（原本は更新していない）: {}",
             paths.join(", ")
         ));
         pack.redaction.replacements.extend(extra);
-        // 投影後の内容に合わせたハッシュ（保存済みの正本のハッシュではない）。
-        if let Ok(hash) = deck_store::pack_content_hash(&pack) {
-            pack.integrity.content_hash = hash;
-        }
     }
+    // `content_hash` と `presentation_hash` は当時保存した原本の証跡のまま。返した本文の検証には
+    // `projection_hash` を使う（追加伏字がなくても付ける）。
+    pack.integrity.projection_hash = deck_store::pack_projection_hash(&pack).ok();
     pack
 }
 
@@ -903,12 +945,14 @@ mod tests {
         let all = serde_json::to_string(&out).unwrap();
         assert!(!all.contains(secret), "{all}");
         assert_eq!(out.redaction.replacements.len(), 4);
-        assert_ne!(out.integrity.content_hash, "old");
+        // 保存した原本の証跡は上書きせず、返した本文は projection_hash で検証する。
+        assert_eq!(out.integrity.content_hash, "old");
         assert_eq!(
-            out.integrity.content_hash,
-            deck_store::pack_content_hash(&out).unwrap()
+            out.integrity.projection_hash,
+            Some(deck_store::pack_projection_hash(&out).unwrap())
         );
         assert!(notes[0].contains("resolution.edits"));
+        assert!(!notes[0].contains("old"), "原本のハッシュは注記に載せない");
     }
 
     #[test]
