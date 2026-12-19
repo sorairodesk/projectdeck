@@ -314,8 +314,8 @@ impl Service {
         }
     }
 
-    /// `mark_ready` の行：記録した repo・PR・head と一致する PR が Draft でなく、かつ後続の書込みが起きない
-    /// 証拠（`late_events_excluded`）が取れたときだけ、確定する。対象が一致しない・別の head で Ready になった・Draft の
+    /// `mark_ready` の行：記録した repo・PR・head と一致する PR が Draft でなく、かつその Ready 化の操作
+    /// （`operation_id`）に紐づく終端の証拠（`mark_ready_operation_settled`）が取れたときだけ、確定する。対象が一致しない・別の head で Ready になった・Draft の
     /// まま・読めないときは、記録を閉じずに未確定のままにする。
     fn reconcile_mark_ready(
         &self,
@@ -326,12 +326,10 @@ impl Service {
             return Verdict::Unresolved("Ready 化の対象を確定できない".into());
         };
         let observed = port.read_pr_readiness(repo, pr);
-        // 後続の書込みが起きない証拠は、Draft でないという現在値とは別に取る（head があるときだけ問い合わせる）。
-        let late = match row.head_sha.as_deref().filter(|head| !head.is_empty()) {
-            Some(head) => port.late_events_excluded(repo, head),
-            None => Err("記録した head がない".into()),
-        };
-        mark_ready_verdict(repo, pr, row.head_sha.as_deref(), observed, late)
+        // 元の Ready 化の操作に紐づく終端の証拠は、Draft でないという現在値とは別に、操作 ID で取る。
+        // repo・head だけの照会（`late_events_excluded`）は、元の発行を識別しないので使わない。
+        let settled = mark_ready_operation_evidence(port, row);
+        mark_ready_verdict(repo, pr, row.head_sha.as_deref(), observed, settled)
     }
 
     fn reconcile_label_child(
@@ -909,6 +907,23 @@ fn retire_persistent(state: &mut BotState, reference: &str) {
 #[allow(dead_code)]
 fn _scope_type(_: BotScope, _: BotOperation) {}
 
+/// Ready 化の操作 ID に紐づく終端の証拠を取る。記録した repo・PR・head・操作 ID がそろわないときは取らない。
+fn mark_ready_operation_evidence(
+    port: &dyn super::ports::HandoffPort,
+    row: &IssuanceRow,
+) -> Result<bool, String> {
+    let (Some(repo), Some(pr)) = (row.repo.as_deref(), row.pr) else {
+        return Err("Ready 化の対象を確定できない".into());
+    };
+    let Some(head) = row.head_sha.as_deref().filter(|head| !head.is_empty()) else {
+        return Err("記録した head がない".into());
+    };
+    if row.operation_id.is_empty() {
+        return Err("Ready 化の操作 ID がない".into());
+    }
+    port.mark_ready_operation_settled(repo, pr, head, &row.operation_id)
+}
+
 /// `mark_ready` の照合の判定（読み取った結果と、台帳に記録した対象の突き合わせ）。
 fn mark_ready_verdict(
     repo: &str,
@@ -944,12 +959,12 @@ fn mark_ready_verdict(
     // 場合もある）。発行の終端、または後続の書込みが起きない証拠がそろうまで、未確定のままにする。
     match late_writes_excluded {
         Ok(true) => Verdict::Absent(
-            "記録した repo・PR・head の PR が Draft でなく、後続の書込みが起きないことを確認した".into(),
+            "記録した repo・PR・head の PR が Draft でなく、元の Ready 化の操作に紐づく終端を確認した".into(),
         ),
         Ok(false) => Verdict::Unresolved(
-            "PR は Draft でないが、遅着の送信・後続の書込みを除外できない（現在値は完了の証拠ではない）".into(),
+            "PR は Draft でないが、元の Ready 化の操作が今後作用しないことを確認できない（現在値は完了の証拠ではない）".into(),
         ),
-        Err(error) => Verdict::Unresolved(format!("後続の書込みの除外を確認できない: {error}")),
+        Err(error) => Verdict::Unresolved(format!("元の Ready 化の操作の終端を確認できない: {error}")),
     }
 }
 
@@ -1046,6 +1061,128 @@ mod mark_ready_tests {
                 matches!(verdict, Verdict::Unresolved(_)),
                 "{label}: {verdict:?}"
             );
+        }
+    }
+
+    use crate::service::bot_control::ledger::{IssuanceKind, IssuanceRow, IssuanceState};
+    use crate::service::bot_control::ports::{
+        HandoffPort, InertProof, LabelObservation, RunObservation,
+    };
+    use std::sync::Mutex;
+
+    /// 現在値と「repo・head だけ」の照会は何でも通すが、操作 ID の照会だけを記録する口。
+    struct Stub {
+        asked: Mutex<Vec<(String, u32, String, String)>>,
+        settled: Result<bool, String>,
+    }
+
+    impl HandoffPort for Stub {
+        fn read_label(&self, _: &str, _: u32, _: &str) -> Result<LabelObservation, String> {
+            Err("unused".into())
+        }
+        fn read_runs(&self, _: &str, _: &str) -> Result<Vec<RunObservation>, String> {
+            Err("unused".into())
+        }
+        fn late_events_excluded(&self, _: &str, _: &str) -> Result<bool, String> {
+            // 元の発行を識別しない照会が true でも、Ready 化の確定には使わない。
+            Ok(true)
+        }
+        fn mark_ready_operation_settled(
+            &self,
+            repo: &str,
+            pr: u32,
+            head: &str,
+            operation_id: &str,
+        ) -> Result<bool, String> {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((repo.into(), pr, head.into(), operation_id.into()));
+            self.settled.clone()
+        }
+        fn inert_proof(&self, _: &str, _: u32, _: &str) -> Result<InertProof, String> {
+            Err("unused".into())
+        }
+        fn remove_label(&self, _: &str, _: u32, _: &str) -> Result<(), String> {
+            Err("unused".into())
+        }
+        fn run_cancel_is_attempt_scoped(&self, _: &str, _: u64, _: u32) -> Result<bool, String> {
+            Err("unused".into())
+        }
+        fn cancel_run(&self, _: &str, _: u64, _: u32) -> Result<(), String> {
+            Err("unused".into())
+        }
+        fn read_pr_readiness(&self, _: &str, _: u32) -> Result<PrReadiness, String> {
+            Err("unused".into())
+        }
+    }
+
+    fn row(operation_id: &str, head: Option<&str>) -> IssuanceRow {
+        IssuanceRow {
+            operation_id: operation_id.into(),
+            parent_operation_id: None,
+            approval_id: None,
+            kind: IssuanceKind::MarkReady,
+            generation: 1,
+            stop_generation: None,
+            repo: Some("o/r".into()),
+            pr: Some(7),
+            head_sha: head.map(Into::into),
+            label: None,
+            entry_id: None,
+            run_id: None,
+            run_attempt: None,
+            fingerprint: String::new(),
+            state: IssuanceState::Unresolved,
+            evidence: None,
+            note: None,
+            created_at: deck_api::Timestamp::from_unix_secs(0).unwrap(),
+            updated_at: deck_api::Timestamp::from_unix_secs(0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_evidence_is_asked_by_the_operation_id_of_the_original_issuance() {
+        let port = Stub {
+            asked: Mutex::default(),
+            settled: Ok(true),
+        };
+        let evidence = mark_ready_operation_evidence(&port, &row("op-ready-1", Some("aaa")));
+        assert_eq!(evidence, Ok(true));
+        assert_eq!(
+            *port.asked.lock().unwrap(),
+            vec![("o/r".into(), 7, "aaa".into(), "op-ready-1".into())]
+        );
+    }
+
+    #[test]
+    fn a_missing_operation_or_head_asks_nothing_and_yields_no_evidence() {
+        let port = Stub {
+            asked: Mutex::default(),
+            settled: Ok(true),
+        };
+        for r in [row("", Some("aaa")), row("op", None), row("op", Some(""))] {
+            assert!(mark_ready_operation_evidence(&port, &r).is_err());
+        }
+        assert!(port.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_operation_that_may_still_act_or_is_unreadable_is_not_settled() {
+        for settled in [Ok(false), Err("読めない".to_string())] {
+            let port = Stub {
+                asked: Mutex::default(),
+                settled,
+            };
+            let evidence = mark_ready_operation_evidence(&port, &row("op", Some("aaa")));
+            let v = mark_ready_verdict(
+                "o/r",
+                7,
+                Some("aaa"),
+                seen("o/r", 7, "aaa", false),
+                evidence,
+            );
+            assert!(matches!(v, Verdict::Unresolved(_)), "{v:?}");
         }
     }
 }

@@ -521,6 +521,7 @@ pub(crate) fn agent_error(error: AgentError) -> ApiError {
             ApiErrorKind::Conflict
         }
         AgentError::Spawn(_)
+        | AgentError::LaunchedThenFailed { .. }
         | AgentError::Io(_)
         | AgentError::Protocol(_)
         | AgentError::Draft(_)
