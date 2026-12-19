@@ -123,6 +123,15 @@ fn from_transcript(session: &AgentSession) -> bool {
     session.provider == Provider::ClaudeCode && matches!(session.ownership, Ownership::External(_))
 }
 
+/// 新しく起こすセッションの任意の指定。
+#[derive(Default, Clone, Copy)]
+pub(super) struct StartOptions<'a> {
+    /// 作業用のセッションを起こすホスト（bot が選ぶ）。
+    pub host: Option<&'a WorkHostChoice>,
+    /// 起こす bot（dot）。あれば、最初に動く前に起動元として保存する（#773）。
+    pub bot_origin: Option<&'a CoordinatorId>,
+}
+
 impl Service {
     pub fn session(&self, id: &SessionId) -> Result<SessionResponse, ApiError> {
         let now = self.clock.now();
@@ -602,7 +611,7 @@ impl Service {
         prompt: Option<String>,
         own: Chosen,
     ) -> Result<SessionResponse, ApiError> {
-        self.start_new_on(runtime, role, targets, prompt, own, None, None)
+        self.start_new_on(runtime, role, targets, prompt, own, StartOptions::default())
     }
 
     /// [`Service::start_new`] の、作業用のセッションを起こすホストを選べるもの（`host`、bot が選ぶ）。
@@ -613,9 +622,9 @@ impl Service {
         targets: Vec<BindingTarget>,
         prompt: Option<String>,
         own: Chosen,
-        host: Option<&WorkHostChoice>,
-        bot_origin: Option<&CoordinatorId>,
+        options: StartOptions<'_>,
     ) -> Result<SessionResponse, ApiError> {
+        let StartOptions { host, bot_origin } = options;
         let primary = targets.first().ok_or_else(|| internal("紐づけ先がない"))?;
         {
             let inner = lock(&self.inner);

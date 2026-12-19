@@ -1700,9 +1700,11 @@ impl Service {
                         model: model.clone(),
                         effort: *effort,
                     },
-                    host.as_ref(),
-                    // 起動元（bot）は、最初に動く前に保存する。
-                    requester,
+                    super::sessions::StartOptions {
+                        host: host.as_ref(),
+                        // 起動元（bot）は、最初に動く前に保存する。
+                        bot_origin: requester,
+                    },
                 )?;
                 if let Some(dot) = requester {
                     self.assign_worker(&response.session.id, dot);

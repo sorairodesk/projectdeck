@@ -773,8 +773,8 @@ mod stop_registration_first {
     #[test]
     fn the_fence_cannot_change_between_the_final_check_and_the_release() {
         let port = StopPort::new(1);
-        let update: Arc<Mutex<Option<(std::thread::JoinHandle<()>, Arc<Mutex<bool>>)>>> =
-            Arc::default();
+        type Update = Option<(std::thread::JoinHandle<()>, Arc<Mutex<bool>>)>;
+        let update: Arc<Mutex<Update>> = Arc::default();
         let launcher = Launcher {
             during_release: Some({
                 let port = port.clone();

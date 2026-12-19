@@ -505,8 +505,10 @@ impl Service {
             targets,
             Some(prompt.clone()),
             Chosen::default(),
-            None,
-            origin.as_ref(),
+            super::sessions::StartOptions {
+                host: None,
+                bot_origin: origin.as_ref(),
+            },
         ) {
             Ok(response) => {
                 self.assign_project_dot(&response.session.id, &track.project);
