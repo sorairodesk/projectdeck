@@ -860,7 +860,7 @@ fn ResolvedRow(entry: Entry) -> impl IntoView {
     // 閉じた判断待ちは提示版を取れない（取ると保存を伴う）ので、対象外と分かっている行（権限の確認）だけ
     // 問いと答えを出す。ほかは識別用（種類・出所・経過・結果の札）だけ。
     let item_kind = item.kind;
-    let live = answer::shows_live_question(&item).then(|| (shown.title, shown.answer_summary));
+    let live = answer::shows_live_question(&item).then_some((shown.title, shown.answer_summary));
     view! {
         <li class="card attention-resolved" data-ui="attention-resolved">
             <div class="attention-resolved-head">
