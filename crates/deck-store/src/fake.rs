@@ -806,13 +806,21 @@ impl AttentionPressureStore for MemoryStore {
         now: Timestamp,
     ) -> Result<crate::ReserveOutcome, StoreError> {
         use crate::{ReservationState, ReserveOutcome};
-        let live =
-            |r: &crate::Reservation| r.state == ReservationState::Reserved && r.expires_at > now;
+        let live = |r: &crate::Reservation| {
+            r.state == ReservationState::Quarantined
+                || (r.state == ReservationState::Reserved && r.expires_at > now)
+        };
+        let same = |r: &crate::Reservation| {
+            r.project == new.project && r.request_id == new.request_id && live(r)
+        };
         if self
             .reservations
             .iter()
-            .any(|r| r.project == new.project && r.request_id == new.request_id && live(r))
+            .any(|r| same(r) && r.state == ReservationState::Quarantined)
         {
+            return Ok(ReserveOutcome::Quarantined);
+        }
+        if self.reservations.iter().any(same) {
             return Ok(ReserveOutcome::Existing);
         }
         let active = self
@@ -839,8 +847,8 @@ impl AttentionPressureStore for MemoryStore {
             .iter()
             .filter(|r| {
                 &r.project == project
-                    && r.state == crate::ReservationState::Reserved
-                    && r.expires_at > now
+                    && (r.state == crate::ReservationState::Quarantined
+                        || (r.state == crate::ReservationState::Reserved && r.expires_at > now))
             })
             .cloned()
             .collect())
@@ -856,7 +864,10 @@ impl AttentionPressureStore for MemoryStore {
         let mut released = 0;
         for r in self.reservations.iter_mut().filter(|r| {
             &r.project == project
-                && r.state == crate::ReservationState::Reserved
+                && matches!(
+                    r.state,
+                    crate::ReservationState::Reserved | crate::ReservationState::Quarantined
+                )
                 && request_ids.contains(&r.request_id)
         }) {
             r.state = crate::ReservationState::Released(reason.to_owned());
@@ -876,47 +887,50 @@ impl AttentionPressureStore for MemoryStore {
                 && r.state == crate::ReservationState::Reserved
                 && r.expires_at <= now
         }) {
-            r.state = crate::ReservationState::Released("expired".into());
+            r.state = crate::ReservationState::Quarantined;
             ids.push(r.request_id.clone());
         }
         ids.sort();
         Ok(ids)
     }
 
-    fn record_emergency(
+    fn commit_emergency(
         &mut self,
-        new: crate::EmergencyEvidence,
-        audit: Vec<PressureAudit>,
-    ) -> Result<crate::EmergencyRecorded, StoreError> {
-        use crate::{EmergencyRecorded, EmergencyState};
-        let same = |e: &crate::EmergencyEvidence| {
-            e.project == new.project
-                && e.target == new.target
-                && e.decision_kind == new.decision_kind
-                && e.premise == new.premise
-        };
-        let recorded = if let Some(old) = self
-            .emergencies
-            .iter_mut()
-            .find(|e| same(e) && e.state == EmergencyState::Presented)
-        {
-            let deadline_updated = old.deadline != new.deadline;
-            if deadline_updated {
-                old.deadline = new.deadline;
-                old.verified_at = new.verified_at;
-            }
-            EmergencyRecorded::Duplicate {
-                attention: old.attention.clone(),
-                deadline: new.deadline,
-                deadline_updated,
-            }
-        } else {
-            self.emergencies.retain(|e| !same(e));
-            self.emergencies.push(new);
-            EmergencyRecorded::New
-        };
-        self.pressure_audit.extend(audit);
-        Ok(recorded)
+        at: Timestamp,
+        events: Vec<DeckEvent>,
+        write: crate::EmergencyWrite,
+    ) -> Result<Rev, StoreError> {
+        use crate::EmergencyState;
+        let e = &write.evidence;
+        if self.emergencies.iter().any(|old| {
+            old.project == e.project
+                && old.target == e.target
+                && old.decision_kind == e.decision_kind
+                && old.premise == e.premise
+                && old.state == EmergencyState::Presented
+        }) {
+            return Err(StoreError::Conflict(
+                "同じ緊急の判断が既に提示されている".into(),
+            ));
+        }
+        // 判断が失敗したら（写しに当てはめて入れ替えるので）証跡も監査も残さない。
+        let rev = self.write(
+            at,
+            StoreWrite {
+                events,
+                moves: Vec::new(),
+                response: None,
+            },
+        )?;
+        self.emergencies.retain(|old| {
+            !(old.project == e.project
+                && old.target == e.target
+                && old.decision_kind == e.decision_kind
+                && old.premise == e.premise)
+        });
+        self.emergencies.push(write.evidence);
+        self.pressure_audit.extend(write.audit);
+        Ok(rev)
     }
 
     fn append_pressure_audit(&mut self, audit: Vec<PressureAudit>) -> Result<(), StoreError> {

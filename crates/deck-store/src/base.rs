@@ -631,6 +631,9 @@ pub struct PressureBase {
 pub enum ReservationState {
     /// 有効（期限内なら枠を1つ消費する）。
     Reserved,
+    /// 結果不明の隔離。期限を過ぎても着手を確かめられなかった予約。期限だけでは再発行せず、枠は消費し続ける。
+    /// 着手の確認（[`DeckStore::release_reservations`]）でだけ解放する。
+    Quarantined,
     /// 解放済み。理由は `started`・`expired`・`cancelled` など。枠は消費しない。
     Released(String),
 }
@@ -655,6 +658,8 @@ pub enum ReserveOutcome {
     Reserved,
     /// 同じ要求の有効な予約が既にある（枠は増やさない）。
     Existing,
+    /// 同じ要求が隔離中（結果不明）。期限だけでは取り直さない。
+    Quarantined,
     /// 有効な予約が上限（`max_active`）に達していて、取れなかった。
     Full,
 }
@@ -687,17 +692,11 @@ pub struct EmergencyEvidence {
     pub state: EmergencyState,
 }
 
-/// 緊急の証跡の記録の結果。
+/// 緊急割込みの判断と同じトランザクションで固定する証跡と監査（[`AttentionPressureStore::commit_emergency`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EmergencyRecorded {
-    /// 新しい証跡。
-    New,
-    /// 同じ（企画・対象・判断種・前提版）が既にある。既存の判断の ID と、更新後の期限。
-    Duplicate {
-        attention: deck_api::AttentionId,
-        deadline: Timestamp,
-        deadline_updated: bool,
-    },
+pub struct EmergencyWrite {
+    pub evidence: EmergencyEvidence,
+    pub audit: Vec<PressureAudit>,
 }
 
 /// 企画ごとの新ポリシー（注意予算と生成側の背圧、#272）。画面に出る一覧（`StateSnapshot`）には入らないので、
@@ -737,7 +736,7 @@ pub trait AttentionPressureStore {
         project: &deck_api::ProjectId,
         now: Timestamp,
     ) -> Result<Vec<Reservation>, StoreError>;
-    /// 予約を解放する（`Reserved` のものだけ）。解放した件数を返す。
+    /// 予約を解放する（`Reserved`・`Quarantined` のもの）。解放した件数を返す。
     fn release_reservations(
         &mut self,
         project: &deck_api::ProjectId,
@@ -745,19 +744,20 @@ pub trait AttentionPressureStore {
         reason: &str,
         at: Timestamp,
     ) -> Result<usize, StoreError>;
-    /// 期限を過ぎた `Reserved` を `expired` にする。解放した要求 ID を返す。
+    /// 期限を過ぎた `Reserved` を `Quarantined`（結果不明）にする。隔離した要求 ID を返す。
     fn expire_reservations(
         &mut self,
         project: &deck_api::ProjectId,
         now: Timestamp,
     ) -> Result<Vec<String>, StoreError>;
-    /// 緊急の証跡を原子的に記録する（監査も同じトランザクション）。重複なら既存を更新せず（期限が違えば
-    /// 期限だけ同じ記録を更新）、[`EmergencyRecorded::Duplicate`] を返す。
-    fn record_emergency(
+    /// 緊急割込みの判断（`events`）・根拠（証跡）・重複キー（企画・対象・判断種・前提版）・監査を、1つの
+    /// トランザクションで固定する。同じ重複キーの提示済みの証跡があれば [`StoreError::Conflict`] で何も書かない。
+    fn commit_emergency(
         &mut self,
-        evidence: EmergencyEvidence,
-        audit: Vec<PressureAudit>,
-    ) -> Result<EmergencyRecorded, StoreError>;
+        at: Timestamp,
+        events: Vec<deck_api::DeckEvent>,
+        write: EmergencyWrite,
+    ) -> Result<Rev, StoreError>;
     /// 監査だけを足す（設定は触らない）。緊急の否認など、状態を変えない出来事を残す。
     fn append_pressure_audit(&mut self, audit: Vec<PressureAudit>) -> Result<(), StoreError>;
     /// 企画の緊急の証跡（記録順）。
