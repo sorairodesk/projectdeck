@@ -5047,6 +5047,49 @@ async fn enforce_on_the_unbindable_todo_notice_route_only_observes_and_never_res
     assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(0));
 }
 
+#[tokio::test]
+async fn a_measurement_failure_only_warns_and_keeps_the_todo_notice_candidates() {
+    let store = MemoryStore::default();
+    let fault = store.measure_fault();
+    let (h, _app) = new_project_dot_harness(store).await;
+    adopt_two_todo_tracks(&h).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    enforce_with_limit(&h, 10).await;
+    // 新しい測定が失敗しても、通知候補は落とさない（警告だけ）。既存の条件の通知はそのまま出る。
+    fault.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].contains("Track が 2 件あります"),
+        "計測エラーでも2件とも通知する: {}",
+        sent[0]
+    );
+}
+
+#[tokio::test]
+async fn a_measurement_failure_does_not_bypass_the_existing_hold_limit() {
+    let store = MemoryStore::default();
+    let fault = store.measure_fault();
+    let (h, _app) = new_project_dot_harness(store).await;
+    adopt_two_todo_tracks(&h).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    enforce_with_limit(&h, 3).await;
+    // 既存の上限（未解決3件＝上限）に達していれば、測定の失敗とは無関係に通知しない。
+    open_dot_asks(&h, 3);
+    fault.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].contains("上限の 3 件に届いたので") && !sent[0].contains("Track が 2 件あります"),
+        "既存の上限は、計測エラーでも緩めない（Track の通知は出さず、止めた知らせだけ）: {}",
+        sent[0]
+    );
+}
+
 /// 以前の版が積んだ予約（起動・判断に結べない）を持つ、enforce の企画（実効旧上限 3、未解決 1、予約 2）。
 async fn harness_with_legacy_reservations() -> (Harness, Router) {
     let mut store = MemoryStore::default();

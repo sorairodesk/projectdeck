@@ -28,8 +28,6 @@ use super::pressure_access::Principal;
 use super::pressure_policy::{Admission, PriorityState, decide, highest, next_since};
 use super::{Service, lock};
 
-/// 生成予約の producer 名（Dot への Todo の Track の知らせ）。
-pub(super) const TODO_PRODUCER: &str = "todo_notice";
 /// 緊急割込みの窓（期限までの残り）。判定の規約であり、注意の自動制御閾値ではない（設計 §3）。
 pub const EMERGENCY_WINDOW_SECS: i64 = 2 * 60 * 60;
 
@@ -112,7 +110,7 @@ impl Service {
         let store = super::pressure::store;
         inner
             .store
-            .quarantine_unbound_reservations(project, TODO_PRODUCER)
+            .quarantine_unbound_reservations(project)
             .map_err(store)?;
         for evidence in inner.store.emergency_evidence(project).map_err(store)? {
             let open = state

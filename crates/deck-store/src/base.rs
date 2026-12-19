@@ -700,12 +700,12 @@ fn non_blank(text: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reservation {
     pub project: deck_api::ProjectId,
-    /// 要求 ID。同じ要求の再予約は枠を二重に消費しない。
+    /// 要求 ID。同じ要求の再予約は枠を二重に消費せず、既存の行（結び付け）を上書きしない。
     pub request_id: String,
     pub producer: String,
     pub kind: String,
     /// 結び付けた起動・判断（`launch:<id>`・`decision:<id>`）。producer が原子的に結べるときだけ予約と同時に
-    /// 固定する。`None`（結べない）の予約は、どの証跡でも解放できず、巡回が隔離する。
+    /// 固定する。企画内で一意。`None`（結べない）の予約は、どの証跡でも解放できず、巡回が隔離する。
     pub binding: Option<String>,
     pub state: ReservationState,
     pub reserved_at: Timestamp,
@@ -717,10 +717,12 @@ pub struct Reservation {
 pub enum ReserveOutcome {
     /// 新しく枠を取った。
     Reserved,
-    /// 同じ要求の有効な予約が既にある（枠は増やさない）。
+    /// 同じ要求の予約が既にある（枠は増やさない。期限が過ぎていても、隔離されるまで上書きしない）。
     Existing,
     /// 同じ要求が隔離中（結果不明）。期限だけでは取り直さない。
     Quarantined,
+    /// 同じ要求は解放済み。結び付けを上書きして再発行しない（新しい要求 ID で積む）。
+    AlreadyReleased,
     /// 有効な予約が上限（`max_active`）に達していて、取れなかった。
     Full,
 }
@@ -782,16 +784,19 @@ pub trait AttentionPressureStore {
         &self,
         project: &deck_api::ProjectId,
     ) -> Result<Vec<PressureAudit>, StoreError>;
-    /// 生成予約を原子的に取る（1つのトランザクションで「有効な予約を数える→上限未満なら挿入」）。同じ
-    /// 要求 ID の有効な予約があれば [`ReserveOutcome::Existing`]。期限切れ・解放済みの同じ要求は取り直せる。
-    /// `max_active` は、この企画の有効な予約の上限（呼ぶ側が実効の上限から未解決数を引いて渡す）。
+    /// 生成予約を原子的に取る（1つのトランザクションで「未解放の予約を数える→上限未満なら挿入」）。同じ
+    /// 要求 ID の行がすでにあれば、状態や期限にかかわらず上書きしない（予約中は [`ReserveOutcome::Existing`]、
+    /// 隔離中は [`ReserveOutcome::Quarantined`]、解放済みは [`ReserveOutcome::AlreadyReleased`]）。期限は
+    /// 照合を始める契機にとどめ、解放が確定するまで枠に数え、同じ要求を再発行しない。
+    /// `max_active` は、この企画の未解放の予約の上限（呼ぶ側が実効の上限から未解決数を引いて渡す）。
     fn reserve_admission(
         &mut self,
         reservation: Reservation,
         max_active: u64,
         now: Timestamp,
     ) -> Result<ReserveOutcome, StoreError>;
-    /// 企画の、`now` に有効な予約（状態が `Reserved` で期限内）。
+    /// 企画の、解放が確定していない予約（`Reserved`・`Quarantined`）。期限を過ぎても、解放するまで含める。
+    /// `now` は呼び出しの互換のために残し、判定には使わない。
     fn active_reservations(
         &self,
         project: &deck_api::ProjectId,
@@ -808,12 +813,11 @@ pub trait AttentionPressureStore {
         evidence: &[ReleaseEvidence],
         at: Timestamp,
     ) -> Result<usize, StoreError>;
-    /// 起動・判断の ID に結べない producer の有効な予約（`Reserved`）を、期限にかかわらず `Quarantined`
-    /// （結果不明）にする。解放も再発行もしない。隔離した要求 ID を返す。
+    /// 結び付け（[`Reservation::binding`]）のない予約（`Reserved`。以前の版が積んだもの）を、期限にかかわらず
+    /// `Quarantined`（結果不明）にする。結び付けを照合できるまで解放も再発行もしない。隔離した要求 ID を返す。
     fn quarantine_unbound_reservations(
         &mut self,
         project: &deck_api::ProjectId,
-        producer: &str,
     ) -> Result<Vec<String>, StoreError>;
     /// 期限を過ぎた `Reserved` を `Quarantined`（結果不明）にする。隔離した要求 ID を返す。
     fn expire_reservations(

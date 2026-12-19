@@ -525,7 +525,8 @@ impl Service {
                 if due.is_empty() {
                     continue;
                 }
-                // 新ポリシー（#272）の入場の判定（observe まで）。測定に失敗したら保留する。
+                // 新ポリシー（#272）の入場の判定（observe まで）。新しい測定に失敗しても警告だけにし、通知候補は
+                // 落とさない（既存の上限・通知条件はそのまま適用する）。
                 let mut now_tracks: Vec<&Track> = Vec::new();
                 let mut rest = 0;
                 // この経路は予約を起動・判断に結べないので、新ポリシーは observe（警告だけ）までで、
@@ -550,10 +551,13 @@ impl Service {
                             now_tracks.push(track);
                         }
                         Ok(_) => {}
-                        Err(error) => eprintln!(
-                            "deck-service: 企画 {project} の Track {} の入場を判定できないので保留する: {error}",
-                            track.id
-                        ),
+                        Err(error) => {
+                            eprintln!(
+                                "deck-service: 企画 {project} の Track {} の新ポリシーの入場を判定できない（警告のみ。通知は既存の条件で続ける）: {error}",
+                                track.id
+                            );
+                            now_tracks.push(track);
+                        }
                     }
                 }
                 if now_tracks.is_empty() {

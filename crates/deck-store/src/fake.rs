@@ -62,6 +62,9 @@ pub struct MemoryStore {
     /// 0 でない間、`commit_pressure` の前に別の書き手が世代を1つ進めたことにして、数を1つ減らす
     /// （読んだあとの競合のテスト用。複製とも共有する）。
     pressure_race: Arc<std::sync::atomic::AtomicUsize>,
+    /// 立てると、新ポリシーの測定の読み出し（[`AttentionPressureStore::active_reservations`]）が失敗する
+    /// （測定の障害のテスト用。複製とも共有する）。
+    measure_fault: Arc<AtomicBool>,
     /// セッションを初めて記録した時刻。本物と同じく、記録するときに渡した値は使わない。
     started: HashMap<SessionId, Timestamp>,
     /// セッションごとのいちばん新しい再起動のあとの扱い（本物は版ごとに読むが、ここでは最新だけ）。
@@ -84,6 +87,11 @@ impl MemoryStore {
     /// 次の `n` 回の新ポリシーの確定の直前に、別の書き手が世代を進めたことにする（読んだあとの競合）。
     pub fn pressure_race(&self) -> Arc<std::sync::atomic::AtomicUsize> {
         Arc::clone(&self.pressure_race)
+    }
+
+    /// 新ポリシーの測定の読み出しを失敗させる印。立てている間、`active_reservations` は失敗する。
+    pub fn measure_fault(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.measure_fault)
     }
 
     fn apply(&mut self, event: &DeckEvent) -> Result<(), StoreError> {
@@ -803,36 +811,45 @@ impl AttentionPressureStore for MemoryStore {
         &mut self,
         new: crate::Reservation,
         max_active: u64,
-        now: Timestamp,
+        _now: Timestamp,
     ) -> Result<crate::ReserveOutcome, StoreError> {
         use crate::{ReservationState, ReserveOutcome};
-        let live = |r: &crate::Reservation| {
-            r.state == ReservationState::Quarantined
-                || (r.state == ReservationState::Reserved && r.expires_at > now)
+        // 期限にかかわらず、解放が確定するまで計上する。同じ要求の行は上書きしない。
+        let counted = |r: &crate::Reservation| {
+            matches!(
+                r.state,
+                ReservationState::Reserved | ReservationState::Quarantined
+            )
         };
-        let same = |r: &crate::Reservation| {
-            r.project == new.project && r.request_id == new.request_id && live(r)
-        };
-        if self
+        if let Some(row) = self
             .reservations
             .iter()
-            .any(|r| same(r) && r.state == ReservationState::Quarantined)
+            .find(|r| r.project == new.project && r.request_id == new.request_id)
         {
-            return Ok(ReserveOutcome::Quarantined);
+            return Ok(match row.state {
+                ReservationState::Reserved => ReserveOutcome::Existing,
+                ReservationState::Quarantined => ReserveOutcome::Quarantined,
+                ReservationState::Released(_) => ReserveOutcome::AlreadyReleased,
+            });
         }
-        if self.reservations.iter().any(same) {
-            return Ok(ReserveOutcome::Existing);
+        if new.binding.is_some()
+            && self
+                .reservations
+                .iter()
+                .any(|r| r.project == new.project && r.binding == new.binding)
+        {
+            return Err(StoreError::Conflict(
+                "結び付けは別の要求の予約が既に持っている（結び付けは企画内で一意）".into(),
+            ));
         }
         let active = self
             .reservations
             .iter()
-            .filter(|r| r.project == new.project && live(r))
+            .filter(|r| r.project == new.project && counted(r))
             .count() as u64;
         if active >= max_active {
             return Ok(ReserveOutcome::Full);
         }
-        self.reservations
-            .retain(|r| !(r.project == new.project && r.request_id == new.request_id));
         self.reservations.push(new);
         Ok(ReserveOutcome::Reserved)
     }
@@ -840,15 +857,20 @@ impl AttentionPressureStore for MemoryStore {
     fn active_reservations(
         &self,
         project: &ProjectId,
-        now: Timestamp,
+        _now: Timestamp,
     ) -> Result<Vec<crate::Reservation>, StoreError> {
+        if self.measure_fault.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(StoreError::Io("測定の読み出しに失敗した（試験用）".into()));
+        }
         Ok(self
             .reservations
             .iter()
             .filter(|r| {
                 &r.project == project
-                    && (r.state == crate::ReservationState::Quarantined
-                        || (r.state == crate::ReservationState::Reserved && r.expires_at > now))
+                    && matches!(
+                        r.state,
+                        crate::ReservationState::Reserved | crate::ReservationState::Quarantined
+                    )
             })
             .cloned()
             .collect())
@@ -901,12 +923,11 @@ impl AttentionPressureStore for MemoryStore {
     fn quarantine_unbound_reservations(
         &mut self,
         project: &ProjectId,
-        producer: &str,
     ) -> Result<Vec<String>, StoreError> {
         let mut ids = Vec::new();
         for r in self.reservations.iter_mut().filter(|r| {
             &r.project == project
-                && r.producer == producer
+                && r.binding.is_none()
                 && r.state == crate::ReservationState::Reserved
         }) {
             r.state = crate::ReservationState::Quarantined;
