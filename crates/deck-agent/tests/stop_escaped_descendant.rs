@@ -107,6 +107,9 @@ fn read_pid(file: &Path) -> u32 {
     }
 }
 
+/// 同じプロセスの子を全体で数えるので、この試験ファイルの試験は1つずつ走らせる。
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn soon() -> Instant {
     Instant::now() + Duration::from_secs(20)
 }
@@ -115,6 +118,7 @@ fn soon() -> Instant {
 /// あるので、証拠にならない（Pausing を維持）。その子孫が終われば、証拠になる。
 #[test]
 fn an_escaped_descendant_blocks_the_proof_until_it_is_gone() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     if std::process::Command::new("setsid")
         .arg("--version")
         .output()
@@ -163,4 +167,46 @@ fn kill9(pid: u32) {
     let _ = std::process::Command::new("kill")
         .args(["-9", &pid.to_string()])
         .status();
+}
+
+/// 環境を消して（`env -i`）グループから逃げた子孫は、どの実行のものか決められない。消滅と区別できないので、
+/// 生きている間は証拠にしない。終われば、証拠になる。
+#[test]
+fn an_escaped_descendant_with_no_unit_mark_is_never_taken_as_gone() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    if std::process::Command::new("setsid")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("setsid がないので飛ばす");
+        return;
+    }
+    let dir = work_dir("unmarked");
+    let pidfile = dir.join("escaped.pid");
+    let body = format!(
+        "env -i PATH=\"$PATH\" setsid sh -c 'echo $$ > \'{}\'; exec sleep 300' &\nwhile [ ! -s '{}' ]; do sleep 0.05; done\nexit 0",
+        pidfile.display(),
+        pidfile.display()
+    );
+    let mut s = start(&dir, &body);
+    let escaped = read_pid(&pidfile);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(alive(escaped));
+    let check = s
+        .port
+        .request(request(&s, StopOp::CapabilityCheck), soon())
+        .unwrap();
+    assert!(!check.proves_no_write(), "目印のない子孫が残るのに証拠になった: {check:?}");
+    kill9(escaped);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive(escaped) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let after = s
+        .port
+        .request(request(&s, StopOp::CapabilityCheck), soon())
+        .unwrap();
+    assert!(after.proves_no_write(), "{after:?}");
+    let _ = s.runtime.close(&SessionId("exec-1".into()));
 }
