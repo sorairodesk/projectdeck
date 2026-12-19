@@ -942,6 +942,9 @@ impl Service {
 
     fn forget_owned_processes(&self) -> Result<(), StoreError> {
         let now = self.clock.now();
+        // bot 一時停止（#773 §5）：フェンスが閉じている間は、古い確認は失効で閉じるが、新しい「作業を再開するか」
+        // の判断待ちは出さない（復元した停止状態で見る。`bot_open` が先に済んでいる）。
+        let may_ask = self.bot_running();
         let mut inner = lock(&self.inner);
         let state = inner.store.state()?;
         let mut asked: Vec<SessionId> = Vec::new();
@@ -952,12 +955,13 @@ impl Service {
             if !restart_permission::lost_on_restart(&item) {
                 continue;
             }
-            let reissue = item.session.as_ref().is_some_and(|id| {
-                state
-                    .sessions
-                    .iter()
-                    .any(|s| &s.id == id && !is_ended(s.state))
-            });
+            let reissue = may_ask
+                && item.session.as_ref().is_some_and(|id| {
+                    state
+                        .sessions
+                        .iter()
+                        .any(|s| &s.id == id && !is_ended(s.state))
+                });
             self.supersede_lost_permission(&mut inner, now, &item, reissue)?;
             if reissue && let Some(session) = item.session {
                 asked.push(session);
