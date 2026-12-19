@@ -982,6 +982,7 @@ CREATE TABLE attention_generation_admission (
     request_id TEXT NOT NULL,
     producer TEXT NOT NULL,
     kind TEXT NOT NULL,
+    binding TEXT,
     state TEXT NOT NULL,
     release_reason TEXT,
     reserved_at INTEGER NOT NULL,

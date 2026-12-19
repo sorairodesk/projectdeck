@@ -104,6 +104,7 @@ fn reservation(row: &Row<'_>) -> Result<Reservation, StoreError> {
         request_id: row.get("request_id")?,
         producer: row.get("producer")?,
         kind: row.get("kind")?,
+        binding: row.get("binding")?,
         state: if state == "reserved" {
             ReservationState::Reserved
         } else if state == "quarantined" {
@@ -136,7 +137,7 @@ fn evidence(row: &Row<'_>) -> Result<EmergencyEvidence, StoreError> {
 }
 
 const RESERVATION_COLUMNS: &str =
-    "project, request_id, producer, kind, state, release_reason, reserved_at, expires_at";
+    "project, request_id, producer, kind, binding, state, release_reason, reserved_at, expires_at";
 const EVIDENCE_COLUMNS: &str =
     "project, target, decision_kind, premise, attention, source, deadline, verified_at, state";
 
@@ -407,11 +408,12 @@ impl AttentionPressureStore for SqliteStore {
         }
         // 解放済み・期限切れの同じ要求は、同じ行を取り直す。
         tx.execute(
-            "INSERT INTO attention_generation_admission(project, request_id, producer, kind, state,
-                 release_reason, reserved_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, 'reserved', NULL, ?5, ?6)
+            "INSERT INTO attention_generation_admission(project, request_id, producer, kind, binding,
+                 state, release_reason, reserved_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?7, 'reserved', NULL, ?5, ?6)
              ON CONFLICT(project, request_id) DO UPDATE SET
-                 producer = excluded.producer, kind = excluded.kind, state = 'reserved',
+                 producer = excluded.producer, kind = excluded.kind, binding = excluded.binding,
+                 state = 'reserved',
                  release_reason = NULL, reserved_at = excluded.reserved_at,
                  expires_at = excluded.expires_at",
             params![
@@ -421,6 +423,7 @@ impl AttentionPressureStore for SqliteStore {
                 new.kind,
                 new.reserved_at.unix_secs(),
                 new.expires_at.unix_secs(),
+                new.binding,
             ],
         )?;
         tx.commit()?;
@@ -449,24 +452,43 @@ impl AttentionPressureStore for SqliteStore {
     fn release_reservations(
         &mut self,
         project: &ProjectId,
-        request_ids: &[String],
-        evidence: &ReleaseEvidence,
+        evidence: &[ReleaseEvidence],
         at: Timestamp,
     ) -> Result<usize, StoreError> {
-        let reason = evidence.reason().ok_or_else(|| {
-            StoreError::Conflict(
-                "予約の解放には、結び付いた起動・判断の ID か取消の証跡が要る".into(),
-            )
-        })?;
         let tx = self.write_transaction()?;
         let mut released = 0;
-        for id in request_ids {
-            released += tx.execute(
-                "UPDATE attention_generation_admission
-                 SET state = 'released', release_reason = ?3, released_at = ?4
-                 WHERE project = ?1 AND request_id = ?2 AND state IN ('reserved', 'quarantined')",
-                params![project.0, id, reason, at.unix_secs()],
-            )?;
+        for proof in evidence {
+            let (Some(binding), Some(reason)) = (proof.binding(), proof.reason()) else {
+                return Err(StoreError::Conflict(
+                    "予約の解放には、結び付いた起動・判断の ID か取消の証跡が要る".into(),
+                ));
+            };
+            let row: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT state, binding FROM attention_generation_admission
+                     WHERE project = ?1 AND request_id = ?2",
+                    params![project.0, proof.request_id()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((state, bound)) = row else {
+                return Err(StoreError::Conflict(
+                    "証跡が結び付く予約がない（要求 ID が一致しない）".into(),
+                ));
+            };
+            if bound.as_deref() != Some(binding.as_str()) {
+                return Err(StoreError::Conflict(
+                    "証跡が予約の結び付けと一致しない（別の予約の証跡、または結べない予約）".into(),
+                ));
+            }
+            if state == "reserved" || state == "quarantined" {
+                released += tx.execute(
+                    "UPDATE attention_generation_admission
+                     SET state = 'released', release_reason = ?3, released_at = ?4
+                     WHERE project = ?1 AND request_id = ?2",
+                    params![project.0, proof.request_id(), reason, at.unix_secs()],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(released)
@@ -798,6 +820,7 @@ mod tests {
             request_id: id.into(),
             producer: "todo_notice".into(),
             kind: "low_priority".into(),
+            binding: Some(format!("launch:run-{id}")),
             state: ReservationState::Reserved,
             reserved_at: at(secs),
             expires_at: at(expires),
@@ -811,9 +834,9 @@ mod tests {
         let mut store = open(dir.path());
         let now = at(100);
         for id in ["a", "b"] {
-            store
-                .reserve_admission(reservation_of(&project, id, 100, 10_000), 5, now)
-                .unwrap();
+            let mut unbound = reservation_of(&project, id, 100, 10_000);
+            unbound.binding = None;
+            store.reserve_admission(unbound, 5, now).unwrap();
         }
         // 期限内でも、結べない producer の予約は隔離する。別の producer は触らない。
         let mut other = reservation_of(&project, "x", 100, 10_000);
@@ -840,10 +863,48 @@ mod tests {
                 .len(),
             2
         );
-        let cancel = ReleaseEvidence::ConfirmedCancel("cancel-1".into());
+        // 結び付け（binding）のない予約は、どの証跡でも解放できない。
+        let cancel = ReleaseEvidence::ConfirmedCancel {
+            request_id: "a".into(),
+            binding: "launch:run-a".into(),
+            cancel_id: "cancel-1".into(),
+        };
+        assert!(
+            store
+                .release_reservations(&project, &[cancel], at(20_000))
+                .is_err(),
+            "結べない予約（binding なし）は証跡があっても解放しない"
+        );
         assert_eq!(
             store
-                .release_reservations(&project, &["a".into()], &cancel, at(20_000))
+                .active_reservations(&project, at(20_000))
+                .unwrap()
+                .len(),
+            2
+        );
+        // 結べる予約（binding あり）は、一致する取消の証跡で解放できる。
+        assert_eq!(
+            store
+                .reserve_admission(reservation_of(&project, "bound", 100, 30_000), 9, now)
+                .unwrap(),
+            ReserveOutcome::Reserved
+        );
+        let cancel = ReleaseEvidence::ConfirmedCancel {
+            request_id: "bound".into(),
+            binding: "launch:run-bound".into(),
+            cancel_id: "cancel-1".into(),
+        };
+        assert_eq!(
+            store
+                .active_reservations(&project, at(20_000))
+                .unwrap()
+                .len(),
+            3,
+            "解放するまで計上される"
+        );
+        assert_eq!(
+            store
+                .release_reservations(&project, &[cancel], at(20_000))
                 .unwrap(),
             1
         );
@@ -852,7 +913,8 @@ mod tests {
                 .active_reservations(&project, at(20_000))
                 .unwrap()
                 .len(),
-            1
+            2,
+            "解放した1件だけが外れる"
         );
     }
 
@@ -894,8 +956,10 @@ mod tests {
             store
                 .release_reservations(
                     &project,
-                    &["a".into()],
-                    &ReleaseEvidence::Launch("run-a".into()),
+                    &[ReleaseEvidence::Launch {
+                        request_id: "a".into(),
+                        launch_id: "run-a".into()
+                    }],
                     now
                 )
                 .unwrap(),
@@ -924,8 +988,50 @@ mod tests {
             store
                 .release_reservations(
                     &project,
-                    &["b".into()],
-                    &ReleaseEvidence::Launch("  ".into()),
+                    &[ReleaseEvidence::Launch {
+                        request_id: "b".into(),
+                        launch_id: "  ".into()
+                    }],
+                    later
+                )
+                .is_err()
+        );
+        // 別の予約の証跡（要求 ID が違う・結び付けが違う）では解放しない。何も解放しない（全体を戻す）。
+        for wrong in [
+            ReleaseEvidence::Launch {
+                request_id: "b".into(),
+                launch_id: "run-c".into(),
+            },
+            ReleaseEvidence::Decision {
+                request_id: "b".into(),
+                decision: AttentionId("run-b".into()),
+            },
+            ReleaseEvidence::Launch {
+                request_id: "zzz".into(),
+                launch_id: "run-b".into(),
+            },
+        ] {
+            assert!(
+                store
+                    .release_reservations(&project, &[wrong], later)
+                    .is_err()
+            );
+        }
+        // 正しい証跡と誤った証跡を同じ呼びで渡すと、正しい側も解放しない。
+        assert!(
+            store
+                .release_reservations(
+                    &project,
+                    &[
+                        ReleaseEvidence::Launch {
+                            request_id: "b".into(),
+                            launch_id: "run-b".into()
+                        },
+                        ReleaseEvidence::Launch {
+                            request_id: "c".into(),
+                            launch_id: "run-b".into()
+                        },
+                    ],
                     later
                 )
                 .is_err()
@@ -935,8 +1041,10 @@ mod tests {
             store
                 .release_reservations(
                     &project,
-                    &["b".into()],
-                    &ReleaseEvidence::Decision(AttentionId("d-b".into())),
+                    &[ReleaseEvidence::Launch {
+                        request_id: "b".into(),
+                        launch_id: "run-b".into()
+                    }],
                     later
                 )
                 .unwrap(),

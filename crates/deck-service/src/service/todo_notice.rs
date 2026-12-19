@@ -525,17 +525,12 @@ impl Service {
                 if due.is_empty() {
                     continue;
                 }
-                // 新ポリシー（#272）の入場。通す Track ごとに（enforce のとき）生成予約を積み、段の発火値に
-                // 届けば残りは保留する（印を付けないので、次の巡回で再判定する）。保存に失敗したら保留する。
+                // 新ポリシー（#272）の入場の判定（observe まで）。測定に失敗したら保留する。
                 let mut now_tracks: Vec<&Track> = Vec::new();
                 let mut rest = 0;
-                // enforce の企画は、企画全体で1巡回に新しく通すのは1件まで（保留の解除直後に、溜まった Track が
-                // 一斉に出ないように）。通した Track はそれぞれ予約を積むので、再通知で数が増えることはない。
-                let per_patrol = if self.pressure_enforced(project) {
-                    1
-                } else {
-                    MAX_TRACKS
-                };
+                // この経路は予約を起動・判断に結べないので、新ポリシーは observe（警告だけ）までで、
+                // 新しい停止も1巡回1件の制限も作らない（設計 v2.7 §5.1）。既存の開始ゲートは上で維持している。
+                let per_patrol = MAX_TRACKS;
                 for track in due {
                     if now_tracks.len() >= per_patrol.min(MAX_TRACKS) {
                         rest += 1;
