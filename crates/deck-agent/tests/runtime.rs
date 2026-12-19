@@ -744,7 +744,10 @@ mod stop_registration_first {
         let error = runtime.start(spec()).unwrap_err();
         assert!(format!("{error:?}").contains("bot_pause_stop_registration_failed"));
         let process = launcher.process(0);
-        assert!(*process.killed.lock().unwrap(), "準備した子を回収していない");
+        assert!(
+            *process.killed.lock().unwrap(),
+            "準備した子を回収していない"
+        );
         // 最初の発言は出ていない。席も登録も残らない。
         assert!(process.written.lock().unwrap().is_empty());
         assert!(port.pending().is_empty());

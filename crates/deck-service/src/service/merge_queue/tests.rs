@@ -2372,7 +2372,10 @@ fn assert_fenced_and_idle(h: &Harness, number: u32) {
         h.tick();
     }
     assert!(h.service.queue_entries().unwrap().is_empty(), "件を作った");
-    assert!(test_ideas_attention(h, number).is_none(), "判断待ちを起票した");
+    assert!(
+        test_ideas_attention(h, number).is_none(),
+        "判断待ちを起票した"
+    );
     assert!(h.issues.0.lock().unwrap().is_empty(), "Issue を起票した");
 }
 

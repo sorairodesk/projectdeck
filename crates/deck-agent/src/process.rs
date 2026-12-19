@@ -939,8 +939,18 @@ mod group {
         #[test]
         fn only_marked_descendants_of_this_unit_count() {
             let root = root("attrib");
-            entry(&root, 200, Some("200 (sh) S 100 200 200 0"), Some("A=1\0DECK_SUPERVISION_UNIT=mine\0"));
-            entry(&root, 201, Some("201 (sh) S 100 201 201 0"), Some("DECK_SUPERVISION_UNIT=other\0"));
+            entry(
+                &root,
+                200,
+                Some("200 (sh) S 100 200 200 0"),
+                Some("A=1\0DECK_SUPERVISION_UNIT=mine\0"),
+            );
+            entry(
+                &root,
+                201,
+                Some("201 (sh) S 100 201 201 0"),
+                Some("DECK_SUPERVISION_UNIT=other\0"),
+            );
             // ゾンビ・別の親の子は数えない。
             entry(&root, 202, Some("202 (sh) Z 100 202 202 0"), None);
             entry(&root, 203, Some("203 (sh) S 1 203 203 0"), None);
@@ -956,7 +966,8 @@ mod group {
             // 環境が読めない。
             let b = root("noenv-perm");
             entry(&b, 200, Some("200 (sh) S 100 200 200 0"), Some("x"));
-            std::fs::set_permissions(b.join("200/environ"), std::fs::Permissions::from_mode(0)).unwrap();
+            std::fs::set_permissions(b.join("200/environ"), std::fs::Permissions::from_mode(0))
+                .unwrap();
             if std::fs::read(b.join("200/environ")).is_err() {
                 assert_eq!(count(&b), None);
             }
@@ -971,7 +982,8 @@ mod group {
             // 読めない（許可がない）。
             let b = root("stat-perm");
             entry(&b, 200, Some("200 (sh) S 100 200 200 0"), None);
-            std::fs::set_permissions(b.join("200/stat"), std::fs::Permissions::from_mode(0)).unwrap();
+            std::fs::set_permissions(b.join("200/stat"), std::fs::Permissions::from_mode(0))
+                .unwrap();
             if std::fs::read(b.join("200/stat")).is_err() {
                 assert_eq!(count(&b), None);
             }

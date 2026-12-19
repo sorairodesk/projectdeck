@@ -939,7 +939,8 @@ fn mark_ready_verdict(
         );
     }
     Verdict::Absent(
-        "記録した repo・PR・head の PR が Draft でないことを読取りで確認した（Ready 化は完結）".into(),
+        "記録した repo・PR・head の PR が Draft でないことを読取りで確認した（Ready 化は完結）"
+            .into(),
     )
 }
 
@@ -971,13 +972,34 @@ mod mark_ready_tests {
     fn everything_else_stays_unresolved() {
         for (label, verdict) in [
             // 別 head で Ready になった：記録を閉じない。
-            ("別head", mark_ready_verdict("o/r", 7, Some("aaa"), seen("o/r", 7, "bbb", false))),
-            ("Draft のまま", mark_ready_verdict("o/r", 7, Some("aaa"), seen("o/r", 7, "aaa", true))),
-            ("別の PR", mark_ready_verdict("o/r", 7, Some("aaa"), seen("o/r", 8, "aaa", false))),
-            ("別の repo", mark_ready_verdict("o/r", 7, Some("aaa"), seen("x/y", 7, "aaa", false))),
-            ("記録した head なし", mark_ready_verdict("o/r", 7, None, seen("o/r", 7, "aaa", false))),
-            ("記録した head が空", mark_ready_verdict("o/r", 7, Some(""), seen("o/r", 7, "aaa", false))),
-            ("読めない", mark_ready_verdict("o/r", 7, Some("aaa"), Err("timeout".into()))),
+            (
+                "別head",
+                mark_ready_verdict("o/r", 7, Some("aaa"), seen("o/r", 7, "bbb", false)),
+            ),
+            (
+                "Draft のまま",
+                mark_ready_verdict("o/r", 7, Some("aaa"), seen("o/r", 7, "aaa", true)),
+            ),
+            (
+                "別の PR",
+                mark_ready_verdict("o/r", 7, Some("aaa"), seen("o/r", 8, "aaa", false)),
+            ),
+            (
+                "別の repo",
+                mark_ready_verdict("o/r", 7, Some("aaa"), seen("x/y", 7, "aaa", false)),
+            ),
+            (
+                "記録した head なし",
+                mark_ready_verdict("o/r", 7, None, seen("o/r", 7, "aaa", false)),
+            ),
+            (
+                "記録した head が空",
+                mark_ready_verdict("o/r", 7, Some(""), seen("o/r", 7, "aaa", false)),
+            ),
+            (
+                "読めない",
+                mark_ready_verdict("o/r", 7, Some("aaa"), Err("timeout".into())),
+            ),
         ] {
             assert!(
                 matches!(verdict, Verdict::Unresolved(_)),

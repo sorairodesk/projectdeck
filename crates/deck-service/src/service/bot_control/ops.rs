@@ -1388,10 +1388,12 @@ impl Service {
                 code: "bot_pause_stop_evidence_timeout",
                 detail: "30 秒の総期限内に停止証拠が届かない".into(),
             },
-            Err(StopError::NotRegistered(_)) | Err(StopError::Closed) | Err(StopError::Fenced) => Probe::Unproven {
-                code: "bot_pause_stop_registration_missing",
-                detail: "監督に登録されていない実行".into(),
-            },
+            Err(StopError::NotRegistered(_)) | Err(StopError::Closed) | Err(StopError::Fenced) => {
+                Probe::Unproven {
+                    code: "bot_pause_stop_registration_missing",
+                    detail: "監督に登録されていない実行".into(),
+                }
+            }
             Err(StopError::Mismatch(why)) => Probe::Unproven {
                 code: "bot_pause_stop_evidence_timeout",
                 detail: format!("証拠の照合が一致しない: {why}"),

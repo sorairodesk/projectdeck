@@ -197,7 +197,10 @@ fn an_escaped_descendant_with_no_unit_mark_is_never_taken_as_gone() {
         .port
         .request(request(&s, StopOp::CapabilityCheck), soon())
         .unwrap();
-    assert!(!check.proves_no_write(), "目印のない子孫が残るのに証拠になった: {check:?}");
+    assert!(
+        !check.proves_no_write(),
+        "目印のない子孫が残るのに証拠になった: {check:?}"
+    );
     kill9(escaped);
     let deadline = Instant::now() + Duration::from_secs(5);
     while alive(escaped) && Instant::now() < deadline {

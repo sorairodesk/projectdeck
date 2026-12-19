@@ -176,13 +176,10 @@ where
         // 出来事と最初の発言の前に行う。
         let reservation = match &self.stop_port {
             Some(port) => Some(
-                port.reserve(
-                    &id.0,
-                    &scope_digest(&[&spec.cwd.to_string_lossy(), &id.0]),
-                )
-                .map_err(|error| {
-                    AgentError::Spawn(format!("bot_pause_stop_registration_failed: {error:?}"))
-                })?,
+                port.reserve(&id.0, &scope_digest(&[&spec.cwd.to_string_lossy(), &id.0]))
+                    .map_err(|error| {
+                        AgentError::Spawn(format!("bot_pause_stop_registration_failed: {error:?}"))
+                    })?,
             ),
             None => None,
         };
