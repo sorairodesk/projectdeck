@@ -955,13 +955,15 @@ impl Service {
             if !restart_permission::lost_on_restart(&item) {
                 continue;
             }
-            let reissue = may_ask
-                && item.session.as_ref().is_some_and(|id| {
-                    state
-                        .sessions
-                        .iter()
-                        .any(|s| &s.id == id && !is_ended(s.state))
-                });
+            // 抑えるのは bot 所有のセッション（保存した役割が統括 bot）だけ。利用者の手動セッションは、停止中でも
+            // 再開の判断待ちを出す。
+            let reissue = item.session.as_ref().is_some_and(|id| {
+                state.sessions.iter().any(|s| {
+                    &s.id == id
+                        && !is_ended(s.state)
+                        && (may_ask || !restart_permission::is_bot_owned(s))
+                })
+            });
             self.supersede_lost_permission(&mut inner, now, &item, reissue)?;
             if reissue && let Some(session) = item.session {
                 asked.push(session);
