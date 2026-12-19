@@ -857,26 +857,43 @@ impl AttentionPressureStore for MemoryStore {
     fn release_reservations(
         &mut self,
         project: &ProjectId,
-        request_ids: &[String],
-        evidence: &crate::ReleaseEvidence,
+        evidence: &[crate::ReleaseEvidence],
         _at: Timestamp,
     ) -> Result<usize, StoreError> {
-        let reason = evidence.reason().ok_or_else(|| {
-            StoreError::Conflict(
-                "予約の解放には、結び付いた起動・判断の ID か取消の証跡が要る".into(),
-            )
-        })?;
+        // 全件を先に照合し、1件でも結べなければ何も解放しない。
+        let mut targets = Vec::new();
+        for proof in evidence {
+            let (Some(binding), Some(reason)) = (proof.binding(), proof.reason()) else {
+                return Err(StoreError::Conflict(
+                    "予約の解放には、結び付いた起動・判断の ID か取消の証跡が要る".into(),
+                ));
+            };
+            let Some(index) = self
+                .reservations
+                .iter()
+                .position(|r| &r.project == project && r.request_id == proof.request_id())
+            else {
+                return Err(StoreError::Conflict(
+                    "証跡が結び付く予約がない（要求 ID が一致しない）".into(),
+                ));
+            };
+            if self.reservations[index].binding.as_deref() != Some(binding.as_str()) {
+                return Err(StoreError::Conflict(
+                    "証跡が予約の結び付けと一致しない（別の予約の証跡、または結べない予約）".into(),
+                ));
+            }
+            targets.push((index, reason));
+        }
         let mut released = 0;
-        for r in self.reservations.iter_mut().filter(|r| {
-            &r.project == project
-                && matches!(
-                    r.state,
-                    crate::ReservationState::Reserved | crate::ReservationState::Quarantined
-                )
-                && request_ids.contains(&r.request_id)
-        }) {
-            r.state = crate::ReservationState::Released(reason.clone());
-            released += 1;
+        for (index, reason) in targets {
+            let r = &mut self.reservations[index];
+            if matches!(
+                r.state,
+                crate::ReservationState::Reserved | crate::ReservationState::Quarantined
+            ) {
+                r.state = crate::ReservationState::Released(reason);
+                released += 1;
+            }
         }
         Ok(released)
     }

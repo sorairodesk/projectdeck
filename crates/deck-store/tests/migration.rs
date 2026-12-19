@@ -890,6 +890,7 @@ fn v41_to_v42_adds_the_pressure_tables_without_touching_the_legacy_limits() {
         request_id: "t1".into(),
         producer: "todo_notice".into(),
         kind: "low_priority".into(),
+        binding: Some("launch:run-t1".into()),
         state: deck_store::ReservationState::Reserved,
         reserved_at: now,
         expires_at: Timestamp::from_unix_secs(now.unix_secs() + 60).unwrap(),

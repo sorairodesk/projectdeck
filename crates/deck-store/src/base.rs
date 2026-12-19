@@ -638,27 +638,62 @@ pub enum ReservationState {
     Released(String),
 }
 
-/// 予約を解放してよい証跡。待機一覧から消えた（Issue の付け替えなどでも起こる）ことは証跡にならない。
+/// 予約を解放してよい証跡。**対象の予約そのもの**（同じ要求 ID・同じ結び付け）に結び付いたものだけが有効。
+/// 待機一覧から消えた（Issue の付け替えなどでも起こる）ことや、別の予約の証跡は解放の根拠にならない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReleaseEvidence {
     /// 要求 ID に結び付いた起動の ID。
-    Launch(String),
+    Launch {
+        request_id: String,
+        launch_id: String,
+    },
     /// 要求 ID に結び付いた判断の ID。
-    Decision(deck_api::AttentionId),
-    /// 確定した取消の証跡（取消の記録の ID）。
-    ConfirmedCancel(String),
+    Decision {
+        request_id: String,
+        decision: deck_api::AttentionId,
+    },
+    /// 確定した取消の証跡。`binding` は取り消した起動・判断の結び付け（`launch:<id>`・`decision:<id>`）、
+    /// `cancel_id` は取消の記録の ID。
+    ConfirmedCancel {
+        request_id: String,
+        binding: String,
+        cancel_id: String,
+    },
 }
 
 impl ReleaseEvidence {
+    /// 証跡が解放を求める予約の要求 ID。
+    pub fn request_id(&self) -> &str {
+        match self {
+            ReleaseEvidence::Launch { request_id, .. }
+            | ReleaseEvidence::Decision { request_id, .. }
+            | ReleaseEvidence::ConfirmedCancel { request_id, .. } => request_id,
+        }
+    }
+
+    /// 予約の結び付け（[`Reservation::binding`]）と照合する値（`launch:<id>`・`decision:<id>`）。参照が空なら `None`。
+    pub fn binding(&self) -> Option<String> {
+        let (kind, id) = match self {
+            ReleaseEvidence::Launch { launch_id, .. } => ("launch", launch_id.as_str()),
+            ReleaseEvidence::Decision { decision, .. } => ("decision", decision.0.as_str()),
+            ReleaseEvidence::ConfirmedCancel { binding, .. } => return non_blank(binding),
+        };
+        non_blank(id).map(|id| format!("{kind}:{id}"))
+    }
+
     /// 保存する解放の理由（`launch:<id>`・`decision:<id>`・`cancelled:<id>`）。参照が空なら `None`。
     pub fn reason(&self) -> Option<String> {
-        let (kind, id) = match self {
-            ReleaseEvidence::Launch(id) => ("launch", id.as_str()),
-            ReleaseEvidence::Decision(id) => ("decision", id.0.as_str()),
-            ReleaseEvidence::ConfirmedCancel(id) => ("cancelled", id.as_str()),
-        };
-        (!id.trim().is_empty()).then(|| format!("{kind}:{id}"))
+        match self {
+            ReleaseEvidence::ConfirmedCancel { cancel_id, .. } => {
+                non_blank(cancel_id).map(|id| format!("cancelled:{id}"))
+            }
+            _ => self.binding(),
+        }
     }
+}
+
+fn non_blank(text: &str) -> Option<String> {
+    (!text.trim().is_empty()).then(|| text.to_owned())
 }
 
 /// 生成予約1件（`attention_generation_admission`）。企画と要求 ID で一意。
@@ -669,6 +704,9 @@ pub struct Reservation {
     pub request_id: String,
     pub producer: String,
     pub kind: String,
+    /// 結び付けた起動・判断（`launch:<id>`・`decision:<id>`）。producer が原子的に結べるときだけ予約と同時に
+    /// 固定する。`None`（結べない）の予約は、どの証跡でも解放できず、巡回が隔離する。
+    pub binding: Option<String>,
     pub state: ReservationState,
     pub reserved_at: Timestamp,
     pub expires_at: Timestamp,
@@ -759,14 +797,15 @@ pub trait AttentionPressureStore {
         project: &deck_api::ProjectId,
         now: Timestamp,
     ) -> Result<Vec<Reservation>, StoreError>;
-    /// 予約を解放する（`Reserved`・`Quarantined` のもの）。解放は、要求 ID に結び付いた起動・判断の ID か
-    /// 確定した取消の証跡（[`ReleaseEvidence`]）がある場合に限る。証跡の参照が空なら
-    /// [`StoreError::Conflict`] で何も解放しない。解放した件数を返す。
+    /// 予約を解放する（`Reserved`・`Quarantined` のもの）。証跡は1件が1つの予約に一対一で結び付き、
+    /// 要求 ID が対象と同じで、証跡の結び付けが予約に固定した結び付け（[`Reservation::binding`]）と
+    /// 一致するものだけが有効。参照が空・予約がない・結び付けがない・不一致の証跡が1件でもあれば
+    /// [`StoreError::Conflict`] で全体を戻し、何も解放しない。解放は1つのトランザクションで行う。
+    /// 解放した件数（すでに解放済みのものは数えない）を返す。
     fn release_reservations(
         &mut self,
         project: &deck_api::ProjectId,
-        request_ids: &[String],
-        evidence: &ReleaseEvidence,
+        evidence: &[ReleaseEvidence],
         at: Timestamp,
     ) -> Result<usize, StoreError>;
     /// 起動・判断の ID に結べない producer の有効な予約（`Reserved`）を、期限にかかわらず `Quarantined`

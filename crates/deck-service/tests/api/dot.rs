@@ -5029,7 +5029,7 @@ fn pressure_of(h: &Harness) -> AttentionPressureResponse {
 }
 
 #[tokio::test]
-async fn enforce_passes_one_todo_track_per_patrol_and_never_reserves_a_slot_it_cannot_release() {
+async fn enforce_on_the_unbindable_todo_notice_route_only_observes_and_never_reserves() {
     let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
     adopt_two_todo_tracks(&h).await;
     set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
@@ -5039,16 +5039,11 @@ async fn enforce_passes_one_todo_track_per_patrol_and_never_reserves_a_slot_it_c
     let sent = todo_notices(&h);
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(
-        sent[0].contains("ほか 1 件は、次の知らせで送ります"),
-        "1件目だけを通し、2件目は次の巡回に回す（企画全体で1巡回に1件）: {}",
+        sent[0].contains("Track が 2 件あります"),
+        "予約に結べない経路は observe まで。1巡回1件にも絞らない（v2.7 §5.1）: {}",
         sent[0]
     );
     // 知らせは起動・判断の ID に結べないので、枠（生成予約）を積まない。
-    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(0));
-    h.advance(11 * 60);
-    h.service.notify_todo_tracks().unwrap();
-    h.service.tick_coordinators();
-    assert_eq!(todo_notices(&h).len(), 2, "次の巡回で2件目を通す");
     assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(0));
 }
 
@@ -5063,6 +5058,7 @@ async fn harness_with_legacy_reservations() -> (Harness, Router) {
                     request_id: request.into(),
                     producer: "todo_notice".into(),
                     kind: "low_priority".into(),
+                    binding: None,
                     state: ReservationState::Reserved,
                     reserved_at: at(T0),
                     expires_at: at(T0 + 6 * 60 * 60),
@@ -5093,7 +5089,11 @@ async fn an_unbound_reservation_is_quarantined_and_never_released_by_leaving_the
     assert_eq!(p.metrics.reserved_count.value, Some(2));
     assert_eq!(p.metrics.admission_count.value, Some(3), "未解決1＋隔離2");
     assert_eq!(p.active_stage, Stage::L3);
-    assert!(todo_notices(&h).is_empty(), "L3 は新規の知らせを保留する");
+    assert_eq!(
+        todo_notices(&h).len(),
+        1,
+        "結べない経路は observe まで。段が L3 でも新しい停止は作らない（旧上限は未解決1＜3で通す）"
+    );
 
     // 待機一覧から消えた（Issue の付け替えなど）だけでは、予約を着手として解放しない。
     for issue in [1, 2] {
@@ -5151,7 +5151,7 @@ async fn observe_never_reserves_or_holds_the_todo_notice_and_only_warns() {
 }
 
 #[tokio::test]
-async fn a_low_priority_track_is_held_at_l2_and_an_unknown_priority_is_held_while_p1_passes() {
+async fn the_unbindable_todo_route_does_not_hold_low_priority_tracks_even_in_enforce() {
     let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
     adopt_two_todo_tracks(&h).await;
     set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
@@ -5179,14 +5179,15 @@ async fn a_low_priority_track_is_held_at_l2_and_an_unknown_priority_is_held_whil
     h.service.tick_coordinators();
     let sent = todo_notices(&h);
     assert_eq!(sent.len(), 1, "{sent:?}");
-    assert!(
-        sent[0].contains(&format!("Track {}", card_of(&h.state().await, 2).track.id)),
-        "{}",
-        sent[0]
-    );
-    assert!(
-        !sent[0].contains(&format!("Track {}", card_of(&h.state().await, 1).track.id)),
-        "{}",
-        sent[0]
-    );
+    // 予約に結べない経路は observe まで。P3 も保留しない（段の測定と警告は返すが、新しい停止は作らない）。
+    for issue in [1, 2] {
+        assert!(
+            sent[0].contains(&format!(
+                "Track {}",
+                card_of(&h.state().await, issue).track.id
+            )),
+            "{}",
+            sent[0]
+        );
+    }
 }

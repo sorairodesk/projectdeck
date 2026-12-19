@@ -1,11 +1,12 @@
 //! 注意予算と生成側の背圧（#272）の、生成経路への接続。設計 v2.7 §2.1・§2.3・§3・§5.1。
 //!
-//! - **新規自動 Track の入場**（[`Service::admit_new_work_locked`]）：接続した producer は、Dot への Todo の
-//!   Track の知らせ（`todo_notice`）。段（`admission_count = open_count + reserved_count`）が発火値に届けば、
-//!   enforce の企画は保留する。observe は警告（`decide` の `Warn`）だけ。**この経路は予約を新しく積まない**：
-//!   知らせは起動・判断の ID に結べないので、解放の確かな証跡がない。予約の解放は、要求 ID に結び付いた
-//!   起動・判断の ID か確定した取消の証跡（`ReleaseEvidence`）に限る。以前の版が積んだ予約は期限にかかわらず
-//!   隔離し（解放も再発行もしない。枠は消費し続ける）、その要求は保留する。
+//! - **新規自動 Track の入場**（[`Service::admit_new_work_locked`]）：接続した経路は、Dot への Todo の
+//!   Track の知らせ（`todo_notice`）。この経路は予約を起動・判断の ID に結べないので、設計 v2.7 §5.1 のとおり
+//!   新ポリシーは **observe（警告だけ）まで**：予約も、新しい停止も、1巡回1件の制限も作らない。段の測定と
+//!   警告（`decide` の `Warn`）は返す。既存の開始ゲート（旧上限）は呼ぶ側が維持する。予約の解放は、
+//!   予約に固定した結び付け（起動・判断の ID）と一致する証跡（`ReleaseEvidence`）に限る。以前の版が積んだ
+//!   予約は結び付けがないので、期限にかかわらず隔離し（解放も再発行もしない。枠は消費し続ける）、
+//!   測定の計上に残す。
 //! - **緊急割込み**（[`Service::present_emergency`]）：不可逆、かつ検証済みの将来の期限まで2時間以内、かつ具体的な
 //!   作業に結びつく判断だけを、背圧の入場を通さずに提示する。重複は証跡の一意キー（企画・対象・判断種・前提版）
 //!   で抑える。自己申告（エージェントの提案）だけでは確定しない。
@@ -24,9 +25,7 @@ use deck_store::{
 use sha2::{Digest, Sha256};
 
 use super::pressure_access::Principal;
-use super::pressure_policy::{
-    Admission, AdmissionBasis, AdmissionEffect, PriorityState, decide, highest, next_since,
-};
+use super::pressure_policy::{Admission, PriorityState, decide, highest, next_since};
 use super::{Service, lock};
 
 /// 生成予約の producer 名（Dot への Todo の Track の知らせ）。
@@ -68,18 +67,6 @@ impl Service {
                 .map_err(super::pressure::store)?;
             (record, active)
         };
-        let enforce = record.mode == Mode::Enforce;
-        // 以前の版が積んだ予約（結果不明の隔離を含む）がある要求は、起動・判断に結べないので再発行しない。
-        if enforce
-            && active
-                .iter()
-                .any(|r| r.request_id == request.request_id && r.producer == TODO_PRODUCER)
-        {
-            return Ok(Admission {
-                effect: AdmissionEffect::Held,
-                bases: vec![AdmissionBasis::Stage(Stage::L3)],
-            });
-        }
         let reserved = u64::try_from(active.len()).unwrap_or(u64::MAX);
         let measured = self.measure_pressure(state, closed, project, now, reserved);
         let hold_limit = super::pressure::effective_hold_limit(state, project);
@@ -87,8 +74,10 @@ impl Service {
         let latched = highest(&since);
         let would = measured.admission.map(|_| latched);
         let admission = decide(
-            record.mode,
-            if enforce { latched } else { Stage::L0 },
+            // この経路は予約を起動・判断に結べないので、新ポリシーは observe（警告だけ）までにする
+            // （設計 v2.7 §5.1）。新しい停止は作らず、既存の開始ゲート（旧上限）は呼ぶ側が維持する。
+            Mode::Observe,
+            Stage::L0,
             would,
             would.is_none(),
             GeneratorKind::LowPriority,
@@ -98,16 +87,6 @@ impl Service {
         // 結べない経路は枠（生成予約）を積まない。積むと、解放できる確かな証跡がなく、枠を永久に塞ぐか、
         // 着手の見間違い（待機一覧から消えただけ。Issue の付け替えでも起こる）で早く解放してしまう。
         Ok(admission)
-    }
-
-    /// 企画が enforce か（読めなければ false。入場の判定そのものは別に失敗として扱う）。
-    pub(super) fn pressure_enforced(&self, project: &ProjectId) -> bool {
-        lock(&self.inner)
-            .store
-            .pressure_record(project)
-            .ok()
-            .flatten()
-            .is_some_and(|record| record.mode == Mode::Enforce)
     }
 
     /// 入場の判定に使う、閉じた判断待ち（日次の解決数の入力）。
