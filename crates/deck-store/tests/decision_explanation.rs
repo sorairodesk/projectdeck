@@ -1239,9 +1239,7 @@ mod strict {
     /// 2件目以降の判断待ち（設定は ON のまま、登録と提示版だけ足す）。
     fn ready_more(f: &mut Fixture, id: &str) -> (i64, String) {
         let row = f.store.decision_scopes(&project()).unwrap().remove(0);
-        f.store
-            .write(at(2), enrolling(id, row.generation))
-            .unwrap();
+        f.store.write(at(2), enrolling(id, row.generation)).unwrap();
         let saved = f
             .store
             .save_presentation(presentation(id, "どれにするか"), at(3))
@@ -1274,7 +1272,10 @@ mod strict {
         assert!(f.store.pending_answer_deliveries().unwrap().is_empty());
 
         answer_with_pack(&mut f, "a1", &pres, revision, "key-1").unwrap();
-        assert_eq!(f.store.pending_answer_deliveries().unwrap(), vec![aid("a1")]);
+        assert_eq!(
+            f.store.pending_answer_deliveries().unwrap(),
+            vec![aid("a1")]
+        );
         assert_eq!(f.count("decision_answer_deliveries"), 1);
         // 配信しないまま再度開いても（再起動）、未配信のまま残る。
         let Fixture { store, dir } = f;

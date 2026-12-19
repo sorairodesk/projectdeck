@@ -66,7 +66,11 @@ fn setting(row: &deck_store::DecisionScopeRow) -> DecisionScopeSetting {
 fn operation_of(answer: &AttentionAnswer) -> Option<&'static str> {
     match answer {
         AttentionAnswer::Choice(choice) => Some(
-            if choice.edits.as_deref().is_some_and(|e| !e.trim().is_empty()) {
+            if choice
+                .edits
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty())
+            {
                 "approve_with_edits"
             } else {
                 "approve"

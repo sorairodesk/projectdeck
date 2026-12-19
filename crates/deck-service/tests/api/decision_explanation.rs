@@ -444,7 +444,10 @@ mod strict {
             read(f.h.get(&format!("/v2/attention/{}/explanation", q.0)).await).await;
         let pack = explanation.pack.unwrap();
         assert_eq!(pack.resolution.operation, "text");
-        assert_eq!(pack.resolution.answer_text.as_deref(), Some("A で、ただし来週"));
+        assert_eq!(
+            pack.resolution.answer_text.as_deref(),
+            Some("A で、ただし来週")
+        );
     }
 
     #[tokio::test]
@@ -477,11 +480,17 @@ mod strict {
             )
             .unwrap();
         assert_eq!(cause, "stale_premise");
-        let explanation: DecisionExplanation =
-            read(f.h.get(&format!("/v2/attention/{}/explanation", id.0)).await).await;
+        let explanation: DecisionExplanation = read(
+            f.h.get(&format!("/v2/attention/{}/explanation", id.0))
+                .await,
+        )
+        .await;
         assert_eq!(explanation.closure_cause.as_deref(), Some("stale_premise"));
         assert!(
-            explanation.notes.iter().any(|n| n.contains("前提の期限切れ")),
+            explanation
+                .notes
+                .iter()
+                .any(|n| n.contains("前提の期限切れ")),
             "{:?}",
             explanation.notes
         );
@@ -510,7 +519,10 @@ mod strict {
         assert!(delivered(&f).is_some());
         // 確定の直後・配信の前に落ちた状態（未配信の印だけが残る）。
         f.raw()
-            .execute("UPDATE decision_answer_deliveries SET delivered_at = NULL", [])
+            .execute(
+                "UPDATE decision_answer_deliveries SET delivered_at = NULL",
+                [],
+            )
             .unwrap();
         assert!(delivered(&f).is_none());
         // 起動後の定期整理が、未配信分を再送して済みにする。

@@ -388,17 +388,29 @@ fn plan_pack(
                 };
                 keys.push(option.key.clone());
             }
-            let edited = choice.edits.as_deref().is_some_and(|e| !e.trim().is_empty());
+            let edited = choice
+                .edits
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty());
             if edited != commit.edits.is_some() {
                 return conflict("修正指示がイベントの答えと合わない");
             }
             if commit.answer_text.is_some() {
                 return conflict("選択の答えに自由記述は付けられない");
             }
-            (if edited { "approve_with_edits" } else { "approve" }, keys)
+            (
+                if edited {
+                    "approve_with_edits"
+                } else {
+                    "approve"
+                },
+                keys,
+            )
         }
         Some(AttentionAnswer::Text(answer)) => {
-            if commit.edits.is_some() || commit.answer_text.is_some() != !answer.text.trim().is_empty() {
+            if commit.edits.is_some()
+                || commit.answer_text.is_some() != !answer.text.trim().is_empty()
+            {
                 return conflict("自由記述がイベントの答えと合わない");
             }
             ("text", Vec::new())
