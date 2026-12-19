@@ -514,6 +514,9 @@ impl CliLauncher for ProcessCliLauncher {
         if spec.remote.is_none() {
             std::os::unix::process::CommandExt::process_group(&mut command, 0);
         }
+        // グループから抜けた（setsid・二重 fork した）子孫は、親が終わると、このプロセスの子として戻ってくる
+        // （サブリーパー）。戻ってきた者を数えて、管理単位の外に書ける子孫が残らない証拠にする。
+        let watch = spec.remote.is_none() && group::arm_subreaper();
         let mut child = command.spawn().map_err(|error| {
             let program = match &spec.remote {
                 Some(remote) => format!("{} の {}", remote.host, remote.program),
@@ -533,6 +536,9 @@ impl CliLauncher for ProcessCliLauncher {
         })?;
         let pid = child.id();
         let group = (cfg!(unix) && spec.remote.is_none()).then_some(pid);
+        if group.is_some() {
+            group::register(pid);
+        }
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -544,6 +550,7 @@ impl CliLauncher for ProcessCliLauncher {
                 child,
                 stdin: Some(stdin),
                 group,
+                watch,
             },
             stdout: ProcessCliReader {
                 stdout: BufReader::new(stdout),
@@ -600,6 +607,15 @@ pub struct ProcessCliWriter {
     stdin: Option<ChildStdin>,
     /// 子が頭のプロセスグループ（サービスの PC で起こしたときだけ。別の端末の ssh は、先の子孫を見られない）。
     group: Option<u32>,
+    /// 管理単位（グループ）の外へ逃げた子孫を見つける備え（サブリーパー）が有効か。無効なら、グループが空でも
+    /// 子孫全体の停止の証拠にはならない。
+    watch: bool,
+}
+
+impl Drop for ProcessCliWriter {
+    fn drop(&mut self) {
+        group::unregister(self.child.id());
+    }
 }
 
 impl CliWriter for ProcessCliWriter {
@@ -645,12 +661,23 @@ impl CliWriter for ProcessCliWriter {
     fn kill_group(&mut self) -> Result<(), AgentError> {
         if let Some(group) = self.group {
             group::kill(group);
+            group::reap_group_zombies(group);
         }
         self.kill()
     }
 
+    /// 空と言えるのは、(1) グループに誰も残らず、(2) グループから抜けて戻ってきた生きた子孫もいないと
+    /// 確かめられたときだけ。(2) を確かめられない（サブリーパーがない・/proc を読めない）なら `None`。
     fn group_empty(&self) -> Option<bool> {
-        self.group.and_then(group::is_empty)
+        let group = self.group?;
+        group::reap_group_zombies(group);
+        if !group::is_empty(group)? {
+            return Some(false);
+        }
+        if !self.watch {
+            return None;
+        }
+        group::escaped_live_children().map(|count| count == 0)
     }
 }
 
@@ -685,6 +712,109 @@ mod group {
             Err(_) => Some(false),
         }
     }
+
+    /// 直接の子として起こした者の pid（サービスの PC で起こしたもの）。これ以外でこのプロセスの子になっている
+    /// 生きた者は、グループから抜けて戻ってきた子孫とみなす。
+    fn registry() -> &'static std::sync::Mutex<std::collections::HashSet<u32>> {
+        static REGISTRY: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
+            std::sync::OnceLock::new();
+        REGISTRY.get_or_init(Default::default)
+    }
+
+    pub(super) fn register(pid: u32) {
+        registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(pid);
+    }
+
+    pub(super) fn unregister(pid: u32) {
+        registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&pid);
+    }
+
+    /// このプロセスを、孤児になった子孫の引き取り先（サブリーパー）にする。Linux だけ。できたら `true`。
+    #[cfg(target_os = "linux")]
+    pub(super) fn arm_subreaper() -> bool {
+        rustix::process::set_child_subreaper(Some(rustix::process::getpid())).is_ok()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn arm_subreaper() -> bool {
+        false
+    }
+
+    /// `/proc/<pid>/stat` から (状態, 親, グループ) を読む。
+    #[cfg(target_os = "linux")]
+    fn stat(pid: u32) -> Option<(char, u32, u32)> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // 「pid (comm) S ppid pgrp ...」。comm に空白や括弧が入りうるので、最後の ')' の後ろを読む。
+        let rest = text.rsplit_once(')')?.1;
+        let mut fields = rest.split_whitespace();
+        let state = fields.next()?.chars().next()?;
+        let ppid = fields.next()?.parse().ok()?;
+        let pgrp = fields.next()?.parse().ok()?;
+        Some((state, ppid, pgrp))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn my_children() -> Option<Vec<(u32, char, u32)>> {
+        let me = rustix::process::getpid().as_raw_nonzero().get() as u32;
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir("/proc").ok()? {
+            let Ok(entry) = entry else { continue };
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            // 読む間に消えた者は、もういない。
+            if let Some((state, ppid, pgrp)) = stat(pid)
+                && ppid == me
+            {
+                out.push((pid, state, pgrp));
+            }
+        }
+        Some(out)
+    }
+
+    /// 管理単位の外から戻ってきた、生きた（ゾンビでない）子の数。確かめられなければ `None`。
+    #[cfg(target_os = "linux")]
+    pub(super) fn escaped_live_children() -> Option<usize> {
+        let known = registry().lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let children = my_children()?;
+        Some(
+            children
+                .iter()
+                .filter(|(pid, state, _)| *state != 'Z' && !known.contains(pid))
+                .count(),
+        )
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn escaped_live_children() -> Option<usize> {
+        None
+    }
+
+    /// サブリーパーになると、グループの子孫は終わったあと、このプロセスが回収するまでゾンビで残る（グループの
+    /// 空の確認を妨げる）。自分が起こしたグループのゾンビだけを回収する。
+    #[cfg(target_os = "linux")]
+    pub(super) fn reap_group_zombies(group: u32) {
+        use rustix::process::{Pid, WaitOptions, waitpid};
+        let Some(children) = my_children() else { return };
+        for (pid, state, pgrp) in children {
+            if state == 'Z'
+                && pgrp == group
+                && pid != group
+                && let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw)
+            {
+                let _ = waitpid(Some(pid), WaitOptions::NOHANG);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn reap_group_zombies(_: u32) {}
 
     #[cfg(not(unix))]
     pub(super) fn kill(_: u32) {}
