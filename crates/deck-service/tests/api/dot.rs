@@ -5122,7 +5122,11 @@ async fn an_unbound_reservation_is_quarantined_and_never_released_by_leaving_the
     assert_eq!(p.metrics.reserved_count.value, Some(2));
     assert_eq!(p.metrics.admission_count.value, Some(2));
     assert_eq!(p.active_stage, Stage::L3, "維持域のまま");
-    assert!(todo_notices(&h).is_empty());
+    assert_eq!(
+        todo_notices(&h).len(),
+        1,
+        "待機する Track はなく、新しい知らせはない"
+    );
 }
 
 #[tokio::test]
