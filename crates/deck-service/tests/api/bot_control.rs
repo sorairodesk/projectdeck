@@ -362,3 +362,236 @@ async fn paused_survives_a_real_restart_and_an_active_fence_is_not_overwritten()
     assert!(!h.service.bot_running());
     assert_no_coordinator_launch(&h).await;
 }
+
+// ---- 修正ラウンド1（Astra 実装レビューの P1） ----
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const ALICE: &str = "alice@example.com";
+
+/// トークンと Tailscale の利用者（alice）の両方を許す harness。
+fn guarded() -> Harness {
+    let h = harness();
+    h.service
+        .enable_api_token(deck_service::ApiToken::new(TOKEN).unwrap())
+        .unwrap();
+    h.service
+        .enable_tailscale_identity(deck_service::TailscaleIdentity::new(&[ALICE.into()], false))
+        .unwrap();
+    h
+}
+
+/// `command` を POST する。`as_owner` ならトークン、そうでなければ Tailscale の見出し（Serve → 入口経由）。
+async fn post_as(h: &Harness, command: &BotControlCommand, as_owner: bool) -> Response {
+    let mut request = Request::post(PATH)
+        .header(header::CONTENT_TYPE, "application/json");
+    if as_owner {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+    } else {
+        request = request.header("Tailscale-User-Login", ALICE);
+    }
+    let mut request = request
+        .body(Body::from(serde_json::to_vec(command).unwrap()))
+        .unwrap();
+    if !as_owner {
+        let client = deck_service::ClientAddr::relayed(
+            "127.0.0.1:40000".parse().unwrap(),
+            "127.0.0.1:50000".parse().unwrap(),
+        );
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(client));
+    }
+    h.raw(request).await
+}
+
+/// HTTP は、認証した主体をそのまま渡す。トークンは所有者、Tailscale の見出しだけの要求は運用管理者で、
+/// 所有者限定の操作（取消・承認や grant の発行）はできず、許された操作の監査には運用者が記録される。
+#[tokio::test]
+async fn http_passes_the_authenticated_principal_so_an_operator_is_not_the_owner() {
+    let h = guarded();
+    // 運用者（grant なし）は pause もできない。
+    error(
+        post_as(&h, &pause_none("p1", 0), false).await,
+        ApiErrorKind::Forbidden,
+    )
+    .await;
+    assert!(h.service.bot_running());
+
+    // 所有者（トークン）が、alice に pause だけを許す。
+    let grant = BotControlCommand {
+        subject: Some(ALICE.into()),
+        grant_operation: Some("pause".into()),
+        ..command(BotOperation::IssueGrant, "g1", 0)
+    };
+    let granted: BotControlResponse = read(post_as(&h, &grant, true).await).await;
+    assert!(granted.issued_id.is_some());
+
+    // 運用者は grant の範囲（pause）だけでき、監査に運用者として残る（所有者にならない）。
+    // 引き渡しを伴う停止にして、背景の進行で Paused に確定しないようにする（取消を試すため）。
+    let registered = BotControlCommand {
+        handoff_mode: Some(BotHandoffMode::Registered),
+        scopes: vec![BotScope {
+            kind: BotScopeKind::RepoAll,
+            repo: Some("example/project-deck".into()),
+            partition: None,
+        }],
+        ..command(BotOperation::Pause, "p2", 0)
+    };
+    let paused: BotControlResponse = read(post_as(&h, &registered, false).await).await;
+    assert_eq!(paused.status.phase, BotPhase::Pausing);
+    assert_eq!(paused.status.actor.as_deref(), Some("operator:alice@example.com"));
+    // 背景の進行が Paused に確定するのを待つ（確定後は状態が動かない）。
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while h.service.bot_status().unwrap().phase != BotPhase::Paused {
+        assert!(std::time::Instant::now() < deadline, "Paused にならない");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let settled = h.service.bot_status().unwrap();
+    let revision = settled.revision;
+
+    // 所有者限定の操作（停止取消・承認／grant／委任の発行・回収）は、運用者では実行できず、状態も動かない。
+    let cancel = BotControlCommand {
+        confirm: true,
+        stop_generation: Some(settled.generation),
+        ..command(BotOperation::CancelPause, "c1", revision)
+    };
+    let issue_approval = BotControlCommand {
+        approval_kind: Some(BotApprovalKind::ForceTerminate),
+        execution_id: Some("exec".into()),
+        execution_generation: Some(1),
+        ..command(BotOperation::IssueApproval, "a1", revision)
+    };
+    let issue_grant = BotControlCommand {
+        subject: Some(ALICE.into()),
+        grant_operation: Some("force_terminate".into()),
+        ..command(BotOperation::IssueGrant, "g2", revision)
+    };
+    let issue_delegation = command(BotOperation::IssueReadDelegation, "d1", revision);
+    for denied in [cancel, issue_approval, issue_grant, issue_delegation] {
+        error(post_as(&h, &denied, false).await, ApiErrorKind::Forbidden).await;
+    }
+    // 回収（強制終了）は、所有者が運用者へ force_terminate の grant を発行していない限り通らない。
+    let force = BotControlCommand {
+        approval_id: Some("approval-x".into()),
+        execution_id: Some("exec".into()),
+        execution_generation: Some(1),
+        ..command(BotOperation::ForceTerminate, "f1", revision)
+    };
+    error(post_as(&h, &force, false).await, ApiErrorKind::Forbidden).await;
+    let after = h.service.bot_status().unwrap();
+    assert_eq!(after.phase, BotPhase::Paused);
+    assert_eq!(after.revision, revision, "拒否された操作が状態を動かした");
+
+    // 同じ委任の発行でも、所有者（トークン）は通る。
+    let issued: BotControlResponse = read(
+        post_as(
+            &h,
+            &command(BotOperation::IssueReadDelegation, "d2", revision),
+            true,
+        )
+        .await,
+    )
+    .await;
+    assert!(issued.issued_token.is_some());
+}
+
+/// 再起動で連番が 0 に戻っても、承認・grant・閲覧委任の ID は前の世代と重ならず、既存の行を上書きしない。
+#[tokio::test]
+async fn issued_ids_do_not_collide_across_a_restart_and_never_overwrite_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let mut ids = Vec::new();
+    let mut tokens = Vec::new();
+    let mut revision = 0;
+    for round in 0..3 {
+        let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+        // 起動のたびに、カウンタ（プロセス内の連番）は 1 から数え直す。
+        let grant = BotControlCommand {
+            subject: Some("ops".into()),
+            grant_operation: Some("pause".into()),
+            ..command(BotOperation::IssueGrant, &format!("g{round}"), revision)
+        };
+        let grant = run(&h, grant).unwrap();
+        let delegation = run(
+            &h,
+            command(BotOperation::IssueReadDelegation, &format!("d{round}"), revision),
+        )
+        .unwrap();
+        revision = grant.status.revision;
+        ids.push(grant.issued_id.clone().unwrap());
+        ids.push(delegation.issued_id.clone().unwrap());
+        tokens.push(delegation.issued_token.clone().unwrap());
+        // 前の回までに発行した委任も、いまの回の発行のあとも読める（上書きされていない）。
+        for token in &tokens {
+            h.service.bot_verify_read_token(token).unwrap();
+        }
+    }
+    let unique: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(unique.len(), ids.len(), "ID が再起動をまたいで重なった: {ids:?}");
+}
+
+/// 停止と再開が重なっても、デッドロックしない（ロックの取得順を「起動の門 → 直列化」にそろえてある）。
+#[tokio::test]
+async fn racing_pause_and_resume_from_two_terminals_never_deadlock() {
+    let h = harness();
+    let service = h.service.clone();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let owner = BotActor::Owner("deck".into());
+        let counter = std::sync::atomic::AtomicU32::new(0);
+        let id = |prefix: &str| format!("{prefix}-{}", counter.fetch_add(1, Ordering::SeqCst));
+        for _ in 0..150 {
+            // Paused に整える。
+            loop {
+                let status = service.bot_status().unwrap();
+                match status.phase {
+                    BotPhase::Paused => break,
+                    BotPhase::Pausing => {
+                        service.bot_drive().unwrap();
+                    }
+                    _ => {
+                        let _ = service.bot_command(
+                            &owner,
+                            "web",
+                            pause_none(&id("setup"), status.revision),
+                        );
+                    }
+                }
+            }
+            let revision = service.bot_status().unwrap().revision;
+            // 端末 A は再開、端末 B は同時に停止を要求する。
+            let a = {
+                let service = service.clone();
+                let request = BotControlCommand {
+                    confirm: true,
+                    ..command(BotOperation::Resume, &id("resume"), revision)
+                };
+                std::thread::spawn(move || {
+                    let _ = service.bot_command(&BotActor::Owner("deck".into()), "web", request);
+                })
+            };
+            let b = {
+                let service = service.clone();
+                let request = pause_none(&id("pause"), revision);
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        let _ = service.bot_command(
+                            &BotActor::Owner("deck".into()),
+                            "cli",
+                            request.clone(),
+                        );
+                    }
+                })
+            };
+            a.join().unwrap();
+            b.join().unwrap();
+        }
+        let _ = done.send(());
+    });
+    finished
+        .recv_timeout(Duration::from_secs(60))
+        .expect("停止と再開の競合でデッドロックした");
+}
