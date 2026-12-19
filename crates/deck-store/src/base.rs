@@ -870,6 +870,23 @@ pub struct ReservationRelease {
     pub decision: deck_api::AttentionId,
 }
 
+/// 1件の判断に添える解放指定は最大1件。同じ判断 ID を複数の指定（別企画・別要求 ID）が名指すと、
+/// 1件の判断で複数の予約を解放できてしまうので、取引全体を `Conflict` で戻す。
+pub(crate) fn reject_duplicate_release_decisions(
+    releases: &[crate::ReservationRelease],
+) -> Result<(), StoreError> {
+    let mut seen = std::collections::HashSet::new();
+    if releases
+        .iter()
+        .all(|release| seen.insert(&release.decision))
+    {
+        return Ok(());
+    }
+    Err(StoreError::Conflict(
+        "1件の判断に添える予約の解放指定は1件まで（同じ判断 ID の指定が重複している）".into(),
+    ))
+}
+
 /// Track の出所の記録1つ（[`DeckStore::write_with_records`]、#319）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrackRecord {

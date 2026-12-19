@@ -90,6 +90,7 @@ pub(super) fn release_with_decisions(
     events: &[deck_api::DeckEvent],
     releases: &[crate::ReservationRelease],
 ) -> Result<usize, StoreError> {
+    crate::reject_duplicate_release_decisions(releases)?;
     let mut released = 0;
     for release in releases {
         let opened = events.iter().any(|event| {

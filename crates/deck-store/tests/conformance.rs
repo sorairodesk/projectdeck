@@ -2076,11 +2076,23 @@ fn release_script<S: deck_store::DeckStore>(store: &mut S) -> Vec<String> {
     let mut stray = release(&a, "r1", "d1");
     stray.events = vec![DeckEvent::AttentionOpened(attention("other"))];
     log.push(format!("not created here: {:?}", store.write(at(3), stray)));
+    // 1件の判断に2企画の有効な解放指定を添えると、どちらも通さず全体を戻す。
+    let mut twice = release(&a, "r1", "d1");
+    twice.releases.push(ReservationRelease {
+        project: b.clone(),
+        request_id: "r1".into(),
+        decision: AttentionId("d1".into()),
+    });
+    log.push(format!("two releases: {:?}", store.write(at(3), twice)));
     log.push(format!(
         "rev after refusals: {:?}",
         store.state().map(|s| s.rev)
     ));
     // 企画 a を名指すと a の予約だけが解放され、b の同じ結び付けは残る。
+    for project in [&a, &b] {
+        let active = store.active_reservations(project, at(3)).map(|v| v.len());
+        log.push(format!("after refusals {project:?}: {active:?}"));
+    }
     log.push(format!(
         "release a: {:?}",
         store.write(at(4), release(&a, "r1", "d1"))
@@ -2111,9 +2123,18 @@ fn a_decision_write_releases_only_the_named_projects_reservation_in_both_stores(
     let all = from_memory.join("\n");
     assert!(all.contains("foreign request: Err(Conflict"), "{all}");
     assert!(all.contains("not created here: Err(Conflict"), "{all}");
+    assert!(all.contains("two releases: Err(Conflict"), "{all}");
     assert!(
         all.contains(r#"active ProjectId("b"): Ok([("r1", Reserved)])"#),
         "別企画の同じ結び付けは残る: {all}"
     );
     assert!(all.contains(r#"active ProjectId("a"): Ok([])"#), "{all}");
+    assert!(
+        all.contains(r#"after refusals ProjectId("a"): Ok(1)"#),
+        "{all}"
+    );
+    assert!(
+        all.contains(r#"after refusals ProjectId("b"): Ok(1)"#),
+        "{all}"
+    );
 }

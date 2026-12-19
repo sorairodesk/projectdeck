@@ -1090,6 +1090,7 @@ impl DeckStore for MemoryStore {
         }
         // 判断の作成と同じ書き込みで、生成側が渡した企画・要求 ID・判断の ID が全部一致する予約だけを解放する
         // （本物と同じ。`next` に当てるので、失敗すれば判断も解放も残らない）。
+        crate::reject_duplicate_release_decisions(&write.releases)?;
         for release in &write.releases {
             if !opened.contains(&release.decision) {
                 return Err(StoreError::Conflict(
