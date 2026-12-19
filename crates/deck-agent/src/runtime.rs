@@ -171,6 +171,21 @@ where
             self.sessions.remove(&id);
         }
         spec.session_id = Some(id.clone());
+        // 子を起こす前に、停止ポートで席を取る（#773）。フェンスが閉じている・ポートが閉じているときは、
+        // 子を起こさずに断る（CLI の版の問い合わせも走らせない）。監督者の登録は、子を起こしたあと、開始の
+        // 出来事と最初の発言の前に行う。
+        let reservation = match &self.stop_port {
+            Some(port) => Some(
+                port.reserve(
+                    &id.0,
+                    &scope_digest(&[&spec.cwd.to_string_lossy(), &id.0]),
+                )
+                .map_err(|error| {
+                    AgentError::Spawn(format!("bot_pause_stop_registration_failed: {error:?}"))
+                })?,
+            ),
+            None => None,
+        };
         // 起動する CLI の版（#225 の③）。読めなくても起動は止めない。
         let version = self.launcher.cli_version(&spec);
         let CliChild { pid, stdin, stdout } = self.launcher.launch(&spec)?;
@@ -183,9 +198,8 @@ where
             machine.note_cli_version(version.clone());
         }
         let started = machine.started(now());
-        emit(&self.events, started.events, started.spans);
         let machine = Arc::new(Mutex::new(machine));
-        if let Some(port) = &self.stop_port {
+        if let Some(reservation) = reservation {
             let supervisor = Arc::new(ChildSupervisor {
                 stdin: Arc::clone(&stdin),
                 machine: Arc::clone(&machine),
@@ -198,16 +212,17 @@ where
                 scope_digest: scope_digest(&[&spec.cwd.to_string_lossy(), &id.0]),
                 supervisor,
             };
-            if let Err(error) = port.register(registration) {
-                // 開始許可（最初の発言）を出す前なので、準備した子を回収して起動を断る。
+            if let Err(error) = reservation.activate(registration) {
+                // 開始の出来事と最初の発言を出す前なので、準備した子（グループごと）を回収して起動を断る。
                 let mut child = lock(&stdin);
-                let _ = child.kill();
+                let _ = child.kill_group();
                 let _ = child.wait();
                 return Err(AgentError::Spawn(format!(
                     "bot_pause_stop_registration_failed: {error:?}"
                 )));
             }
         }
+        emit(&self.events, started.events, started.spans);
         let reader = {
             let stdin = Arc::clone(&stdin);
             let machine = Arc::clone(&machine);

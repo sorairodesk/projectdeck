@@ -135,6 +135,42 @@ impl BotStopEvidence {
     }
 }
 
+/// 子を起こす前に取った席。[`Reservation::activate`] で監督者を登録するか、[`Reservation::cancel`]（または
+/// drop）で取り下げる。
+pub struct Reservation {
+    port: StopPort,
+    execution_id: String,
+    generation: u64,
+    done: bool,
+}
+
+impl Reservation {
+    pub fn execution_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// 監督者を登録して、席を登録に変える。フェンスが閉じていれば断る（子は呼び出し側が回収する）。
+    pub fn activate(mut self, registration: Registration) -> Result<Registered, StopError> {
+        self.done = true;
+        self.port
+            .activate(&self.execution_id, self.generation, registration)
+    }
+
+    /// 起動をやめて席を返す。
+    pub fn cancel(mut self) {
+        self.done = true;
+        self.port.cancel(&self.execution_id, self.generation);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.done {
+            self.port.cancel(&self.execution_id, self.generation);
+        }
+    }
+}
+
 /// 停止要求の失敗。いずれも安全の証拠にならない（Pausing を維持する）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopError {
@@ -146,6 +182,8 @@ pub enum StopError {
     Mismatch(String),
     /// ポートが閉じている（登録を受けない）。
     Closed,
+    /// 停止のフェンスが閉じている（新しい実行の登録・開始を受けない）。
+    Fenced,
 }
 
 struct Entry {
@@ -166,6 +204,11 @@ struct Registry {
     /// 実行IDごとに次の世代。登録を消しても使い回さない。
     next_generation: HashMap<String, u64>,
     closed: bool,
+    /// 停止のフェンス（Running 以外）。閉じている間は、予約も登録も受けない。
+    fenced: bool,
+    /// 予約済みで、監督者の登録がまだ済んでいない実行（実行ID → 世代）。予約が解決するまで、その実行の
+    /// 書き込み能力は未確認として扱う。
+    pending: HashMap<String, u64>,
 }
 
 /// 停止ポート。複製しても同じ登録表を指す。
@@ -185,6 +228,8 @@ impl StopPort {
                 retired: HashMap::new(),
                 next_generation: HashMap::new(),
                 closed: false,
+                fenced: false,
+                pending: HashMap::new(),
             })),
         }
     }
@@ -208,6 +253,54 @@ impl StopPort {
         self.lock().closed = true;
     }
 
+    /// 停止のフェンスを合わせる（Running 以外で `true`）。閉じている間は、新しい予約・登録を受けない。
+    /// Service が制御状態を保存・復元するたびに呼ぶ。
+    pub fn set_fence(&self, fenced: bool) {
+        self.lock().fenced = fenced;
+    }
+
+    /// 予約中で、監督者がまだ登録されていない実行のID。
+    pub fn pending(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.lock().pending.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// 子プロセスを起こす**前**に、実行の席を予約する。ポートが閉じている・フェンスが閉じているときは断る
+    /// （この場合は子を起こさない）。予約は、[`Reservation::activate`] で監督者を登録して初めて登録になり、
+    /// 解決するまで未確認として表に残る。開始許可は、登録後にだけ出す。
+    pub fn reserve(
+        &self,
+        execution_id: &str,
+        scope_digest: &str,
+    ) -> Result<Reservation, StopError> {
+        if execution_id.is_empty() || scope_digest.is_empty() {
+            return Err(StopError::NotRegistered(
+                "実行IDまたは区画 digest が空".into(),
+            ));
+        }
+        let mut registry = self.lock();
+        if registry.closed {
+            return Err(StopError::Closed);
+        }
+        if registry.fenced {
+            return Err(StopError::Fenced);
+        }
+        let next = registry
+            .next_generation
+            .entry(execution_id.to_string())
+            .or_insert(1);
+        let generation = *next;
+        *next += 1;
+        registry.pending.insert(execution_id.to_string(), generation);
+        Ok(Reservation {
+            port: self.clone(),
+            execution_id: execution_id.to_string(),
+            generation,
+            done: false,
+        })
+    }
+
     /// 実行を登録する。同じ実行IDの前の登録は新しい世代で置き換える。
     pub fn register(&self, registration: Registration) -> Result<Registered, StopError> {
         if registration.execution_id.is_empty() || registration.scope_digest.is_empty() {
@@ -218,6 +311,9 @@ impl StopPort {
         let mut registry = self.lock();
         if registry.closed {
             return Err(StopError::Closed);
+        }
+        if registry.fenced {
+            return Err(StopError::Fenced);
         }
         let next = registry
             .next_generation
@@ -239,6 +335,49 @@ impl StopPort {
             },
         );
         Ok(registered)
+    }
+
+    fn activate(
+        &self,
+        execution_id: &str,
+        generation: u64,
+        registration: Registration,
+    ) -> Result<Registered, StopError> {
+        let mut registry = self.lock();
+        if registry.pending.get(execution_id) != Some(&generation) {
+            return Err(StopError::NotRegistered("予約が解決済みまたは別の世代".into()));
+        }
+        // 予約から登録の間にフェンスが閉じた：登録せず、呼び出し側が子を回収する。
+        if registry.closed {
+            registry.pending.remove(execution_id);
+            return Err(StopError::Closed);
+        }
+        if registry.fenced {
+            registry.pending.remove(execution_id);
+            return Err(StopError::Fenced);
+        }
+        registry.pending.remove(execution_id);
+        registry.retired.remove(execution_id);
+        let registered = Registered {
+            execution_id: execution_id.to_string(),
+            execution_generation: generation,
+            service_boot: self.service_boot(),
+        };
+        registry.entries.insert(
+            execution_id.to_string(),
+            Entry {
+                registration,
+                generation,
+            },
+        );
+        Ok(registered)
+    }
+
+    fn cancel(&self, execution_id: &str, generation: u64) {
+        let mut registry = self.lock();
+        if registry.pending.get(execution_id) == Some(&generation) {
+            registry.pending.remove(execution_id);
+        }
     }
 
     /// 登録を消す（試験用。実終了の証明を残さない）。世代は使い回さない。

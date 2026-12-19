@@ -194,6 +194,15 @@ impl Service {
         self.bot
             .phase
             .store(phase_code(state.phase), Ordering::SeqCst);
+        self.bot_sync_fence();
+    }
+
+    /// 停止ポートのフェンスを、いまの局面（Running 以外で閉じる）に合わせる。ポートは、閉じている間、
+    /// 子を起こす前の予約を断る。
+    fn bot_sync_fence(&self) {
+        if let Some(port) = self.bot_port() {
+            port.set_fence(!self.bot_running());
+        }
     }
 
     /// 制御状態・監査・各表の行を、版の比較更新で1回に書く。成功したらフェンスの覚えを更新する。
@@ -342,6 +351,7 @@ impl Service {
     pub fn set_bot_stop_port(&self, port: StopPort) {
         port.set_service_boot(self.bot_boot_generation());
         *lock(&self.bot.stop_port) = Some(port);
+        self.bot_sync_fence();
     }
 
     pub fn set_bot_partitions(&self, registry: PartitionRegistry) {
@@ -711,6 +721,7 @@ impl Service {
                 .phase
                 .swap(phase_code(BotPhase::Pausing), Ordering::SeqCst)
         };
+        self.bot_sync_fence();
         match self.bot_finish(
             revision,
             &state,
@@ -723,6 +734,7 @@ impl Service {
             Ok(response) => Ok(response),
             Err(error) => {
                 self.bot.phase.store(before, Ordering::SeqCst);
+                self.bot_sync_fence();
                 Err(error)
             }
         }
@@ -1171,6 +1183,14 @@ impl Service {
             })
             .unwrap_or_default();
         let mut targets = self.bot_owned_live(&registered_ids)?;
+        // 予約はあるが監督者の登録がまだの実行は、書込み能力が未確認の実行として加える。
+        if let Some(p) = &port {
+            for id in p.pending() {
+                if !targets.iter().any(|(t, _)| *t == id) {
+                    targets.push((id, scope::item_scope(None)));
+                }
+            }
+        }
         for item in &state0.items {
             if item.kind == ItemKind::Execution
                 && item.status == ItemStatus::Open
@@ -1305,7 +1325,7 @@ impl Service {
                 code: "bot_pause_stop_evidence_timeout",
                 detail: "30 秒の総期限内に停止証拠が届かない".into(),
             },
-            Err(StopError::NotRegistered(_)) | Err(StopError::Closed) => Probe::Unproven {
+            Err(StopError::NotRegistered(_)) | Err(StopError::Closed) | Err(StopError::Fenced) => Probe::Unproven {
                 code: "bot_pause_stop_registration_missing",
                 detail: "監督に登録されていない実行".into(),
             },
