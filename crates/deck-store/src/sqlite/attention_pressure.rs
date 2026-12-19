@@ -80,6 +80,23 @@ fn write_emergency(tx: &Transaction<'_>, new: &crate::EmergencyWrite) -> Result<
     Ok(())
 }
 
+/// 判断（正本）の作成と同じ取引で、その判断に結び付いた予約（`binding = decision:<id>`）を解放する。
+/// 解放するのは予約中（`reserved`）だけ。結果不明の隔離は、元の証跡を照合する権限者の監査付きの
+/// 経路でだけ外すので、ここでは触らない。同じ判断の再送は、解放済みなので何も変えない（冪等）。
+pub(super) fn release_for_decision(
+    tx: &Transaction<'_>,
+    decision: &AttentionId,
+    at: Timestamp,
+) -> Result<usize, StoreError> {
+    let binding = format!("decision:{}", decision.0);
+    Ok(tx.execute(
+        "UPDATE attention_generation_admission
+         SET state = 'released', release_reason = ?1, released_at = ?2
+         WHERE binding = ?1 AND state = 'reserved'",
+        params![binding, at.unix_secs()],
+    )?)
+}
+
 fn insert_audit(tx: &Transaction<'_>, audit: &PressureAudit) -> Result<(), StoreError> {
     tx.execute(
         "INSERT INTO attention_pressure_audit(project, at, operation, principal, generation, detail)
@@ -1102,6 +1119,142 @@ mod tests {
             reversal: None,
             display: None,
         })
+    }
+
+    fn decision_bound(project: &ProjectId, request: &str, decision: &str) -> Reservation {
+        let mut r = reservation_of(project, request, 100, 200);
+        r.binding = Some(format!("decision:{decision}"));
+        r
+    }
+
+    fn state_of(
+        store: &SqliteStore,
+        project: &ProjectId,
+        request: &str,
+    ) -> Option<ReservationState> {
+        let active = store.active_reservations(project, at(100)).unwrap();
+        active
+            .into_iter()
+            .find(|r| r.request_id == request)
+            .map(|r| r.state)
+    }
+
+    #[test]
+    fn creating_the_bound_decision_releases_exactly_that_reservation_in_the_same_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectId("p".into());
+        let mut store = open(dir.path());
+        for (request, decision) in [("r1", "d1"), ("r2", "d2")] {
+            assert_eq!(
+                store
+                    .reserve_admission(decision_bound(&project, request, decision), 5, at(100))
+                    .unwrap(),
+                ReserveOutcome::Reserved
+            );
+        }
+        // 結び付けのない判断を作っても、どの予約も解放しない。
+        store.commit(at(110), vec![opened("other")]).unwrap();
+        assert_eq!(
+            store.active_reservations(&project, at(110)).unwrap().len(),
+            2
+        );
+        // 結び付いた判断を作ると、その1件だけが解放される。
+        store.commit(at(120), vec![opened("d1")]).unwrap();
+        assert_eq!(
+            state_of(&store, &project, "r1"),
+            None,
+            "解放されて計上から外れる"
+        );
+        assert_eq!(
+            state_of(&store, &project, "r2"),
+            Some(ReservationState::Reserved)
+        );
+        // 同じ判断の再送（もう一度書く）は冪等で、ほかの予約を巻き込まない。
+        let _ = store.commit(at(130), vec![opened("d1")]);
+        assert_eq!(
+            state_of(&store, &project, "r2"),
+            Some(ReservationState::Reserved)
+        );
+        // 解放済みの要求は再発行できない。
+        assert_eq!(
+            store
+                .reserve_admission(decision_bound(&project, "r1", "d9"), 5, at(140))
+                .unwrap(),
+            ReserveOutcome::AlreadyReleased
+        );
+        // 再起動しても、判断も解放も残る。
+        drop(store);
+        let store = open(dir.path());
+        assert!(store.attention(&AttentionId("d1".into())).is_ok());
+        assert_eq!(state_of(&store, &project, "r1"), None);
+        assert_eq!(
+            state_of(&store, &project, "r2"),
+            Some(ReservationState::Reserved)
+        );
+    }
+
+    #[test]
+    fn a_failed_release_loses_the_decision_and_a_failed_write_keeps_the_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectId("p".into());
+        let mut store = open(dir.path());
+        store
+            .reserve_admission(decision_bound(&project, "r1", "d1"), 5, at(100))
+            .unwrap();
+        // 予約の更新が書込み失敗する状況（同じ取引の後ろの処理が落ちる）。判断も記録されない。
+        store
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER fail_release BEFORE UPDATE ON attention_generation_admission
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        let rev = store.state().unwrap().rev;
+        assert!(store.commit(at(120), vec![opened("d1")]).is_err());
+        assert!(
+            store.attention(&AttentionId("d1".into())).is_err(),
+            "判断だけ進まない"
+        );
+        assert_eq!(store.state().unwrap().rev, rev);
+        assert_eq!(
+            state_of(&store, &project, "r1"),
+            Some(ReservationState::Reserved)
+        );
+        // 逆向き：判断の書込みが同じ取引の途中で失敗すれば、解放も残らない。
+        store
+            .connection
+            .execute_batch("DROP TRIGGER fail_release;")
+            .unwrap();
+        let broken = deck_api::DeckEvent::Gap(deck_api::Gap {
+            since: deck_api::Rev(0),
+            reason: "x".into(),
+        });
+        assert!(store.commit(at(130), vec![opened("d1"), broken]).is_err());
+        assert_eq!(
+            state_of(&store, &project, "r1"),
+            Some(ReservationState::Reserved)
+        );
+        assert!(store.attention(&AttentionId("d1".into())).is_err());
+        // 障害が直れば、同じ書込みの再送で両方が進む。
+        store.commit(at(140), vec![opened("d1")]).unwrap();
+        assert_eq!(state_of(&store, &project, "r1"), None);
+    }
+
+    #[test]
+    fn creating_the_decision_does_not_lift_a_quarantine() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectId("p".into());
+        let mut store = open(dir.path());
+        store
+            .reserve_admission(decision_bound(&project, "r1", "d1"), 5, at(100))
+            .unwrap();
+        store.expire_reservations(&project, at(300)).unwrap();
+        store.commit(at(310), vec![opened("d1")]).unwrap();
+        assert_eq!(
+            state_of(&store, &project, "r1"),
+            Some(ReservationState::Quarantined),
+            "隔離の解除は権限者の監査付きの経路に限る"
+        );
     }
 
     #[test]
