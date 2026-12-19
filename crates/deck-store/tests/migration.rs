@@ -853,3 +853,60 @@ fn v40_to_v41_reads_old_launches_without_an_account_and_keeps_new_names() {
         [stamp("h0", None), stamp("h1", Some("lab")), default]
     );
 }
+
+/// #246: ベース版（V41）の保存先から、V42（判断の説明パック）が正しく適用される。既存のデータは
+/// そのまま、足す表は空で、旧 writer を開かせない印（`min_reader`）が 42 になる。
+#[test]
+fn v41_to_v42_adds_the_explanation_tables_and_keeps_existing_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    {
+        drop(SqliteStore::create_up_to_version(location.clone(), 41).unwrap());
+        let c = rusqlite::Connection::open(&location.database).unwrap();
+        let before: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name LIKE 'decision_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, 0, "V41 には説明パックの表がない");
+        c.execute(
+            "INSERT INTO session_launches(session, at, executor, model, settings_hash)
+             VALUES ('s', ?1, 'claude_code', 'sonnet', 'h0')",
+            [at().unix_secs()],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(location.clone()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(42));
+    assert_eq!(
+        store.launch_stamps(&SessionId("s".into())).unwrap().len(),
+        1,
+        "既存の行は残る"
+    );
+    drop(store);
+    let c = rusqlite::Connection::open(&location.database).unwrap();
+    for table in [
+        "decision_explanation_scopes",
+        "decision_scope_enrollments",
+        "decision_presentations",
+        "decision_explanation_packs",
+        "decision_explanation_receipts",
+        "decision_explanation_corrections",
+        "decision_closure_causes",
+        "decision_answer_deliveries",
+    ] {
+        let rows: i64 = c
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "{table} は空で作られる");
+    }
+    let floor: u32 = c
+        .query_row("SELECT min_reader FROM deck_compat", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(floor, 42);
+}
