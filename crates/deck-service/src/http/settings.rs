@@ -1,6 +1,27 @@
 //! `Settings` の区画の HTTP の振り分け。
 
 use super::*;
+use crate::service::Principal;
+
+/// 認証の方法から、設定 API の主体を決める。`check_token` を通った要求だけがここに来る。API トークン・
+/// Tailscale の利用者の見出し・トークン未設定のローカルは、いずれも全企画を閲覧・管理できる人。どれにも
+/// 当たらない要求は、何も許さない主体にする（ここまで来ない想定だが、通す側には倒さない）。
+fn principal_of(service: &Service, headers: &HeaderMap) -> Principal {
+    let Some(token) = service.api_token() else {
+        return Principal::human("local");
+    };
+    if token.allows(headers) {
+        return Principal::human("token");
+    }
+    let login = headers
+        .get("tailscale-user-login")
+        .and_then(|value| value.to_str().ok())
+        .filter(|login| !login.is_empty());
+    match (service.tailscale_identity(), login) {
+        (Some(_), Some(login)) => Principal::human(format!("tailscale:{login}")),
+        _ => Principal::scoped("unauthenticated", [], []),
+    }
+}
 
 pub(super) fn dispatch(
     service: &Arc<Service>,
@@ -11,6 +32,7 @@ pub(super) fn dispatch(
         headers, payload, ..
     } = *req;
     let req = *req;
+    let principal = principal_of(service, headers);
     match route {
         SettingsRoute::SetAgentSettings => {
             json(service.set_agent_settings(body(headers, payload)?)?)
@@ -36,7 +58,7 @@ pub(super) fn dispatch(
         SettingsRoute::SetAttentionLimit => {
             // 旧 POST も設定専用の冪等口（主体・応答範囲つき）を通る。失敗は状態と識別子（`code`）で返す。
             let request = body(headers, payload)?;
-            Ok(match service.set_attention_limit(request) {
+            Ok(match service.set_attention_limit(&principal, request) {
                 Ok(limits) => json(limits)?,
                 Err(failure) => pressure_error_response(failure),
             })
@@ -46,23 +68,25 @@ pub(super) fn dispatch(
                 PressureErrorCode::InvalidRequest,
                 error.message,
             )),
-            Ok(query) => match service.attention_pressure(&query.project) {
+            Ok(query) => match service.attention_pressure(&principal, &query.project) {
                 Ok(response) => json(response)?,
                 Err(failure) => pressure_error_response(failure),
             },
         }),
         SettingsRoute::GetAttentionPressurePolicy => {
             let project = ProjectId(req.params[0].clone());
-            Ok(match service.attention_pressure_policy(&project) {
-                Ok((snapshot, etag)) => {
-                    let mut response = json(snapshot)?;
-                    if let Ok(value) = HeaderValue::from_str(&etag) {
-                        response.headers_mut().insert(header::ETAG, value);
+            Ok(
+                match service.attention_pressure_policy(&principal, &project) {
+                    Ok((snapshot, etag)) => {
+                        let mut response = json(snapshot)?;
+                        if let Ok(value) = HeaderValue::from_str(&etag) {
+                            response.headers_mut().insert(header::ETAG, value);
+                        }
+                        response
                     }
-                    response
-                }
-                Err(failure) => pressure_error_response(failure),
-            })
+                    Err(failure) => pressure_error_response(failure),
+                },
+            )
         }
         SettingsRoute::SetAttentionPressurePolicy => {
             let project = ProjectId(req.params[0].clone());
@@ -85,7 +109,7 @@ pub(super) fn dispatch(
                 .get(header::IF_MATCH)
                 .and_then(|value| value.to_str().ok());
             Ok(
-                match service.set_pressure_policy(&project, if_match, request) {
+                match service.set_pressure_policy(&principal, &project, if_match, request) {
                     Ok(reply) => {
                         let status = StatusCode::from_u16(reply.status)
                             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

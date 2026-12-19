@@ -508,6 +508,15 @@ impl AttentionPressureStore for SqliteStore {
         many(&self.connection, &sql, params![project.0], evidence)
     }
 
+    fn append_pressure_audit(&mut self, audit: Vec<PressureAudit>) -> Result<(), StoreError> {
+        let tx = self.write_transaction()?;
+        for line in &audit {
+            insert_audit(&tx, line)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn close_emergency(&mut self, attention: &AttentionId) -> Result<(), StoreError> {
         let tx = self.write_transaction()?;
         tx.execute(

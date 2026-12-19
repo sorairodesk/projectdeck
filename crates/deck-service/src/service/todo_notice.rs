@@ -53,6 +53,8 @@ use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
 
 use super::dot_writes::{adopted_work, starts_without_approval};
+use super::pressure_admit::NewWorkRequest;
+use super::pressure_policy::{AdmissionEffect, PriorityState};
 use super::{
     Service, calibration, dot_questions, is_ended, lock, stall_watch, track_order, tracks,
 };
@@ -429,9 +431,16 @@ impl Service {
         let mut runtime = lock(&self.runtime);
         let state = lock(&self.inner).store.state()?;
         let now = self.clock.now();
-        // 新ポリシー（#272）の段の入った時刻を、最新の実測に合わせる。ここでの開始ゲートの判定は変えない。
-        self.tick_pressure_locked(&state, now);
         let waiting = self.waiting_todo(&state);
+        // 新ポリシー（#272）の段の入った時刻を、最新の実測に合わせ、期限切れ・着手済みの生成予約を解放する。
+        // ここでの旧い開始ゲートの判定は変えない。
+        let waiting_ids: HashSet<String> = waiting
+            .values()
+            .flat_map(|list| list.iter().map(|t| t.id.0.clone()))
+            .collect();
+        self.tick_pressure_locked(&state, now, &waiting_ids);
+        // 新ポリシーの入場に使う、閉じた判断待ち。`todo_notices` のロックを取る前に読む（ロックの順序）。
+        let closed = self.pressure_closed();
         let counts = open_attention_by_project(&state);
         let limit_of = |project: &ProjectId| hold_limit(&state, project);
         let held: BTreeMap<&ProjectId, usize> = counts
@@ -520,8 +529,40 @@ impl Service {
                 if due.is_empty() {
                     continue;
                 }
-                let (now_tracks, rest) = due.split_at(due.len().min(MAX_TRACKS));
-                for track in now_tracks {
+                // 新ポリシー（#272）の入場。通す Track ごとに（enforce のとき）生成予約を積み、段の発火値に
+                // 届けば残りは保留する（印を付けないので、次の巡回で再判定する）。保存に失敗したら保留する。
+                let mut now_tracks: Vec<&Track> = Vec::new();
+                let mut rest = 0;
+                for track in due {
+                    if now_tracks.len() >= MAX_TRACKS {
+                        rest += 1;
+                        continue;
+                    }
+                    let request = NewWorkRequest {
+                        request_id: track.id.0.clone(),
+                        priority: track
+                            .priority
+                            .map_or(PriorityState::Unknown, PriorityState::Known),
+                        ttl_secs: REMIND_SECS,
+                    };
+                    let admitted = closed.as_ref().map_err(Clone::clone).and_then(|closed| {
+                        self.admit_new_work_locked(&state, closed, project, &request, now)
+                    });
+                    match admitted {
+                        Ok(admission) if admission.effect != AdmissionEffect::Held => {
+                            now_tracks.push(track);
+                        }
+                        Ok(_) => {}
+                        Err(error) => eprintln!(
+                            "deck-service: 企画 {project} の Track {} の入場を判定できないので保留する: {error}",
+                            track.id
+                        ),
+                    }
+                }
+                if now_tracks.is_empty() {
+                    continue;
+                }
+                for track in &now_tracks {
                     notices.file.tracks.insert(track.id.clone(), now);
                 }
                 notices.file.sent.insert(dot.clone(), now);
@@ -536,7 +577,7 @@ impl Service {
                     .held
                     .remove(*project)
                     .map(|hold| (counts.get(*project).copied().unwrap_or(0), hold.limit));
-                sent.push((dot, notice_text(&listed, rest.len(), released)));
+                sent.push((dot, notice_text(&listed, rest, released)));
             }
             if changed {
                 notices.save();

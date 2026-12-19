@@ -4,7 +4,10 @@
 
 use axum::body::Body;
 use axum::http::{Request, header};
-use deck_service::{AdmissionBasis, AdmissionEffect, PriorityState};
+use deck_service::{
+    AdmissionBasis, AdmissionEffect, EmergencyCandidate, EmergencyOutcome, EmergencySource,
+    NotEmergency, Principal, PriorityState,
+};
 use deck_store::{AttentionPressureStore, SqliteStore, StoreLocation};
 
 use crate::common::*;
@@ -15,6 +18,11 @@ const LIMITS: &str = "/v2/attention-limits";
 
 fn project() -> ProjectId {
     ProjectId("p".into())
+}
+
+/// HTTP の入口が認証した人（トークン未設定のローカル）と同じ主体。
+fn me() -> Principal {
+    Principal::human("local")
 }
 
 fn request(mode: Mode, k: &str) -> SetPressurePolicyRequest {
@@ -695,7 +703,9 @@ async fn a_jump_in_the_count_skips_stages_and_the_state_survives_a_restart() {
         ["set_policy", "stage_change"],
         "設定変更と段遷移を監査に残す"
     );
-    assert!(audit.iter().all(|a| a.principal == "deck-api"));
+    // 主体は実際の認証主体（ハーネスはトークン未設定のローカル）と、定期の処理（段遷移）。
+    let principals: Vec<&str> = audit.iter().map(|a| a.principal.as_str()).collect();
+    assert_eq!(principals, ["local", "service"]);
 }
 
 #[tokio::test]
@@ -1393,13 +1403,13 @@ async fn the_legacy_post_replays_a_success_and_refuses_unattributable_old_keys_w
     // 二重更新なし：同じキーの再送は最初の結果のまま、世代も進まない。
     let g = h
         .service
-        .attention_pressure(&project())
+        .attention_pressure(&me(), &project())
         .unwrap()
         .config_generation;
     assert_eq!(legacy(&h, Some(4), Some(20), "same").await, first);
     assert_eq!(
         h.service
-            .attention_pressure(&project())
+            .attention_pressure(&me(), &project())
             .unwrap()
             .config_generation,
         g
@@ -1572,7 +1582,7 @@ async fn config_generation_moves_only_when_the_stored_state_changes() {
     assert_eq!(snapshot(&h).await.0.config_generation, 5);
     assert_eq!(
         h.service
-            .attention_pressure(&project())
+            .attention_pressure(&me(), &project())
             .unwrap()
             .active_stage,
         Stage::L3
@@ -1646,7 +1656,8 @@ async fn l2_holds_p3_and_p4_and_an_unknown_priority_only_for_the_governed_genera
         admit(LowPriority, PriorityState::Known(Priority::P1)).effect,
         AdmissionEffect::Allow
     );
-    // GET の経路の状態：接続が未確認なので `not_supported`（停止したと報告しない）。復帰巡回の予定は未登録で null。
+    // GET の経路の状態：接続した生成経路（Dot への Todo の Track の知らせ＝低優先度の新規 Track と新規作業）は
+    // 実際の効果（observe は警告だけ）を返し、未接続の調査・探索は `not_supported`（停止したと報告しない）。
     let p = pressure(&h).await;
     let kinds: Vec<_> = p
         .generators
@@ -1657,14 +1668,26 @@ async fn l2_holds_p3_and_p4_and_an_unknown_priority_only_for_the_governed_genera
         kinds,
         [
             (Survey, GeneratorEffect::NotSupported, Some(true)),
-            (LowPriority, GeneratorEffect::NotSupported, Some(true)),
-            (NewWork, GeneratorEffect::NotSupported, Some(false)),
+            (LowPriority, GeneratorEffect::Warn, Some(true)),
+            (NewWork, GeneratorEffect::Allow, Some(false)),
         ]
     );
-    assert!(
-        p.generators.iter().all(|g| g.reasons.len() == 1
-            && g.reasons[0].reason_code == ReasonCode::GeneratorNotSupported)
+    assert_eq!(
+        p.generators[0]
+            .reasons
+            .iter()
+            .map(|r| r.reason_code)
+            .collect::<Vec<_>>(),
+        [ReasonCode::GeneratorNotSupported]
     );
+    assert!(
+        p.generators[1]
+            .reasons
+            .iter()
+            .all(|r| r.reason_code == ReasonCode::QueuePressure),
+        "接続した経路の理由は件数の段"
+    );
+    assert!(p.generators[2].reasons.is_empty());
     assert_eq!(p.next_check_at, None);
     // 調査トグルの希望は変えない（保存済みの ON を勝手に OFF にしない）：希望は未確認で、実効は not_supported。
     assert_eq!(p.research.requested, None);

@@ -5,11 +5,14 @@
 //! - 設定の変更は `PUT`（`set_pressure_policy`）。旧 `POST /v2/attention-limits`（`set_attention_limit`）は旧欄だけを
 //!   書き、実効旧上限が変わったときだけ新ポリシーに互換処理（observe へ戻す・L3 再確認待ち・無効印）を掛ける。
 //!   どちらも同じストアの1つのトランザクションで、設定・世代・応答の控え・監査を確定する。
-//! - 主体：このサービスの認証は API トークン1つで、企画・利用者ごとの権限は持たない。冪等の検索キーには主体を
-//!   入れるが、主体は [`PRINCIPAL`] の1つだけ。権限失効による 403 は、権限の仕組みが入るまで起きない。
-//! - 生成の予約（`reserved_count`）と緊急割込みは、原子的に接続できる producer が確認できていない（設計 §5.1・
-//!   §5.2 の未確認）ので、この版では接続しない。予約は常に0枠（予約の仕組み自体がない）、初回生成の件数と同時
-//!   稼働数は欠測として返す。入場の判定は [`Service::pressure_admission`] で試せる。
+//! - 主体：認証済みの [`Principal`] ごとに、閲覧・管理の権限を検査する（`pressure_access.rs`）。冪等の検索キーと
+//!   監査には主体の `id` を使い、再送では保存した応答の範囲を今の閲覧権限で確かめ直してから返す。
+//! - 競合：設定の世代と実効旧上限は、読んだ値をそのまま保存のトランザクションに渡し、そこで照合する
+//!   （`PressureCommit::expect`）。読んだあとに変わっていれば何も書かない。
+//! - 生成の予約：接続した producer は、Dot への Todo の Track の知らせ（`todo_notice`）だけ。enforce のとき
+//!   だけ予約を積み（`pressure_admit.rs`）、`reserved_count` と `admission_count` に入る。調査・探索（survey）、
+//!   Track の自動開始、同時稼働数の上限は未接続（`not_supported`）で、初回生成の件数と同時稼働数は欠測。
+//!   緊急割込みは `pressure_admit.rs` の `Service::present_emergency`。
 
 use std::collections::BTreeMap;
 
@@ -24,12 +27,13 @@ use deck_api::{
     Timestamp,
 };
 use deck_store::{
-    PressureAudit, PressureCommit, SettingsIdempotency, StoreError, StoredSettingsResponse,
-    StoredState,
+    PressureAudit, PressureBase, PressureCommit, SettingsIdempotency, StoreError,
+    StoredSettingsResponse, StoredState,
 };
 use sha2::{Digest, Sha256};
 
 use super::attention_stats::{STATS_CLOSED_LIMIT, budget, day_start};
+use super::pressure_access::Principal;
 use super::pressure_policy::{
     Admission, PriorityState, apply_legacy_change, apply_put, decide, highest, next_since,
     valid_stages,
@@ -39,8 +43,6 @@ use super::{Service, lock};
 use crate::activity::attention_of_project;
 use crate::coordinator::coordinator_id;
 
-/// 認証済みの主体。API トークン1つで、利用者・企画ごとの権限は持たない。
-pub(crate) const PRINCIPAL: &str = "deck-api";
 /// 新 PUT の route（冪等の検索キーと監査に使う）。
 pub(crate) const POLICY_ROUTE: &str = "PUT /v2/attention-pressure/{project}/policy";
 /// 旧 POST の route。
@@ -76,7 +78,7 @@ fn unavailable(error: impl std::fmt::Display) -> PressureFailure {
     )
 }
 
-fn store(error: StoreError) -> PressureFailure {
+pub(super) fn store(error: StoreError) -> PressureFailure {
     unavailable(error)
 }
 
@@ -96,7 +98,7 @@ fn if_match_holds(header: &str, current: &str) -> bool {
 }
 
 /// 企画の実効旧上限（旧設定の行があれば `max(1, hold_limit)`、なければ既定 10）。既存ゲートと同じ正規化。
-fn effective_hold_limit(state: &StoredState, project: &ProjectId) -> u32 {
+pub(super) fn effective_hold_limit(state: &StoredState, project: &ProjectId) -> u32 {
     u32::try_from(todo_notice::hold_limit(state, project)).unwrap_or(u32::MAX)
 }
 
@@ -135,22 +137,23 @@ fn release(
 }
 
 /// 照会時点の実測。
-struct Measured {
+pub(super) struct Measured {
     metrics: PressureMetrics,
-    open: Option<u64>,
+    pub(super) open: Option<u64>,
     resolved: Option<u64>,
-    admission: Option<u64>,
+    pub(super) admission: Option<u64>,
 }
 
 impl Service {
     /// 企画の実測。既存の開始ゲートと同じ企画帰属・除外規則で未解決を数え、日次は #764 のサービスの PC の
     /// 固定オフセットの日で数える。旧日分の埋め戻しも、欠測の0扱いもしない。
-    fn measure_pressure(
+    pub(super) fn measure_pressure(
         &self,
         state: &StoredState,
         closed: &[AttentionItem],
         project: &ProjectId,
         now: Timestamp,
+        reserved: u64,
     ) -> Measured {
         let offset = lock(&self.attention_digest).offset(now);
         let today = day_start(now, offset);
@@ -162,9 +165,10 @@ impl Service {
             .unwrap_or_default();
         let open = u64::try_from(open_items.len()).unwrap_or(u64::MAX);
         let open_count = complete(open, MetricUnit::Count);
-        // 予約の仕組み自体がまだないので、予約された枠は常にない。
-        let reserved_count = complete(0, MetricUnit::Count);
-        let admission = open;
+        // 有効な生成予約（enforce のとき接続した producer が積んだ枠）。判断に変換したら解放するので、
+        // 同じ枠を未解決と二重には数えない。
+        let reserved_count = complete(reserved, MetricUnit::Count);
+        let admission = open.saturating_add(reserved);
         let oldest = open_items.iter().map(|item| item.created_at).min();
         let oldest_open_age_s = match oldest {
             None => MetricReading {
@@ -185,13 +189,13 @@ impl Service {
             attention_of_project(item, &state.bindings, &state.tracks, project)
                 || super::dot_questions::asker(&item.id).as_ref() == Some(&coordinator_id(project))
         };
-        // 将来時刻・窓外（日の終わり以降）の解決は数えない。
+        // 将来時刻（同じ日の中でも、今より後）・窓外（日の終わり以降）の解決は数えない。
         let items: Vec<AttentionItem> = state
             .open_attention
             .iter()
             .chain(closed.iter())
             .filter(|item| of_project(item))
-            .filter(|item| item.resolved_at.is_none_or(|at| at < end))
+            .filter(|item| item.resolved_at.is_none_or(|at| at <= now && at < end))
             .cloned()
             .collect();
         let answered = u64::from(budget(&items, now, today).answered_today);
@@ -400,29 +404,56 @@ impl Service {
             release: release(
                 ReleaseKind::Capability,
                 Some(ReleaseAction::VerifyGenerator),
-                "生成経路の接続・認可を検証できていない（停止したとは扱わない）",
+                "調査・探索（survey）と研究の生成経路は接続・認可を検証できていない（停止したとは扱わない）",
             ),
         };
         reasons.push(not_supported.clone());
 
-        let would_hold = |kind: GeneratorKind| {
-            would.map(|stage| match kind {
-                GeneratorKind::Survey => stage >= Stage::L1,
-                GeneratorKind::LowPriority => stage >= Stage::L2,
-                GeneratorKind::NewWork => stage >= Stage::L3,
-            })
+        let threshold_stage = |kind: GeneratorKind| match kind {
+            GeneratorKind::Survey => Stage::L1,
+            GeneratorKind::LowPriority => Stage::L2,
+            GeneratorKind::NewWork => Stage::L3,
         };
+        let would_hold = |kind: GeneratorKind| would.map(|stage| stage >= threshold_stage(kind));
+        // 接続した生成経路（Dot への Todo の Track の知らせ）は、新規作業（L3）と低優先度の新規 Track（L2）。
+        // 調査・探索は未接続のまま `not_supported`。
         let generators = [
             GeneratorKind::Survey,
             GeneratorKind::LowPriority,
             GeneratorKind::NewWork,
         ]
         .into_iter()
-        .map(|kind| GeneratorStatus {
-            kind,
-            effect: GeneratorEffect::NotSupported,
-            would_hold: would_hold(kind),
-            reasons: vec![not_supported.clone()],
+        .map(|kind| {
+            if kind == GeneratorKind::Survey {
+                return GeneratorStatus {
+                    kind,
+                    effect: GeneratorEffect::NotSupported,
+                    would_hold: would_hold(kind),
+                    reasons: vec![not_supported.clone()],
+                };
+            }
+            let holding = would_hold(kind) == Some(true);
+            GeneratorStatus {
+                kind,
+                effect: match (holding, enforce) {
+                    (false, _) => GeneratorEffect::Allow,
+                    (true, true) => GeneratorEffect::Held,
+                    (true, false) => GeneratorEffect::Warn,
+                },
+                would_hold: would_hold(kind),
+                reasons: if holding {
+                    reasons
+                        .iter()
+                        .filter(|r| {
+                            r.reason_code == ReasonCode::QueuePressure
+                                && r.stage >= Some(threshold_stage(kind))
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+            }
         })
         .collect();
 
@@ -461,12 +492,41 @@ impl Service {
         }
     }
 
+    /// 企画の有効な生成予約の数。
+    fn reserved_of(&self, project: &ProjectId, now: Timestamp) -> Result<u64, PressureFailure> {
+        let active = lock(&self.inner)
+            .store
+            .active_reservations(project, now)
+            .map_err(store)?;
+        Ok(u64::try_from(active.len()).unwrap_or(u64::MAX))
+    }
+
+    /// 応答に、有効な緊急割込み（`emergency_bypass`）の理由を足して組み立てる。
+    fn build_pressure_response(
+        store: &dyn deck_store::DeckStore,
+        project: &ProjectId,
+        record: &PressureRecord,
+        state: &StoredState,
+        measured: &Measured,
+        now: Timestamp,
+    ) -> Result<AttentionPressureResponse, PressureFailure> {
+        let mut response = Self::pressure_response(project, record, state, measured, now);
+        response
+            .reasons
+            .extend(super::pressure_admit::emergency_reasons(
+                store, state, project, now,
+            )?);
+        Ok(response)
+    }
+
     /// `GET /v2/attention-pressure?project=…`。副作用なし。段の入った時刻は保存済みの値から計算するだけで、
-    /// 保存しない。
+    /// 保存しない。企画の閲覧権限が要る。
     pub fn attention_pressure(
         &self,
+        principal: &Principal,
         project: &ProjectId,
     ) -> Result<AttentionPressureResponse, PressureFailure> {
+        principal.require_view(project)?;
         let (state, closed) = self.read_pressure_state()?;
         Self::known_project(&state, project)?;
         let now = self.clock.now();
@@ -475,20 +535,22 @@ impl Service {
             .pressure_record(project)
             .map_err(store)?
             .unwrap_or_default();
-        let measured = self.measure_pressure(&state, &closed, project, now);
+        let reserved = self.reserved_of(project, now)?;
+        let measured = self.measure_pressure(&state, &closed, project, now, reserved);
         let hold_limit = effective_hold_limit(&state, project);
         let mut shown = record;
         shown.since = next_since(&shown, hold_limit, measured.admission, now);
-        Ok(Self::pressure_response(
-            project, &shown, &state, &measured, now,
-        ))
+        let inner = lock(&self.inner);
+        Self::build_pressure_response(&*inner.store, project, &shown, &state, &measured, now)
     }
 
-    /// `GET /v2/attention-pressure/{project}/policy`。保存状態と、強い `ETag`。
+    /// `GET /v2/attention-pressure/{project}/policy`。保存状態と、強い `ETag`。企画の閲覧権限が要る。
     pub fn attention_pressure_policy(
         &self,
+        principal: &Principal,
         project: &ProjectId,
     ) -> Result<(AttentionPressurePolicySnapshot, String), PressureFailure> {
+        principal.require_view(project)?;
         let inner = lock(&self.inner);
         let state = inner.store.state().map_err(store)?;
         Self::known_project(&state, project)?;
@@ -508,16 +570,18 @@ impl Service {
         Ok((snapshot, etag(project, record.generation)))
     }
 
-    /// `PUT /v2/attention-pressure/{project}/policy`。更新順序：認可 → 企画の存在 → 冪等性検索 → `If-Match`
-    /// → 本文検証 → 更新・応答の同時確定。
+    /// `PUT /v2/attention-pressure/{project}/policy`。更新順序：認可（企画の管理権限）→ 企画の存在 →
+    /// 冪等性検索（保存した応答は、今の閲覧権限を確かめ直してから返す）→ `If-Match` → 本文検証 →
+    /// 更新・応答の同時確定（読んだ世代・実効旧上限は、保存のトランザクションの中で照合する）。
     pub fn set_pressure_policy(
         &self,
+        principal: &Principal,
         project: &ProjectId,
         if_match: Option<&str>,
         request: SetPressurePolicyRequest,
     ) -> Result<PressureReply, PressureFailure> {
+        principal.require_manage(project)?;
         let _writes = lock(&self.runtime);
-        // 認可：トークンで済んでいる（主体は PRINCIPAL の1つ）。
         let (state, closed) = self.read_pressure_state()?;
         Self::known_project(&state, project)?;
         if request.idempotency_key.0.is_empty() {
@@ -534,9 +598,16 @@ impl Service {
         let mut inner = lock(&self.inner);
         if let Some(saved) = inner
             .store
-            .settings_idempotency(PRINCIPAL, POLICY_ROUTE, project, &request.idempotency_key)
+            .settings_idempotency(
+                principal.id(),
+                POLICY_ROUTE,
+                project,
+                &request.idempotency_key,
+            )
             .map_err(store)?
         {
+            // 保存した応答を返す前に、今の権限（閲覧）を確かめ直す。失っていれば応答を返さない。
+            principal.require_view(project)?;
             return if saved.fingerprint == fingerprint {
                 Ok(PressureReply::from_stored(saved))
             } else {
@@ -575,10 +646,19 @@ impl Service {
             next.generation = current.generation + 1;
         }
         let now = self.clock.now();
-        let measured = self.measure_pressure(&state, &closed, project, now);
+        let reserved = u64::try_from(
+            inner
+                .store
+                .active_reservations(project, now)
+                .map_err(store)?
+                .len(),
+        )
+        .unwrap_or(u64::MAX);
+        let measured = self.measure_pressure(&state, &closed, project, now, reserved);
         next.since = next_since(&next, hold_limit, measured.admission, now);
 
-        let response = Self::pressure_response(project, &next, &state, &measured, now);
+        let response =
+            Self::build_pressure_response(&*inner.store, project, &next, &state, &measured, now)?;
         let body = serde_json::to_string(&response)
             .map_err(|error| unavailable(format!("応答を作れない: {error}")))?;
         let headers = BTreeMap::from([("etag".to_owned(), etag(project, next.generation))]);
@@ -593,7 +673,7 @@ impl Service {
                 at: now,
                 project: project.clone(),
                 operation: "set_policy".into(),
-                principal: PRINCIPAL.into(),
+                principal: principal.id().into(),
                 generation: next.generation,
                 detail: format!(
                     "mode={:?} blocked={:?} reconfirm={}",
@@ -604,6 +684,7 @@ impl Service {
             });
         }
         audit.extend(stage_audit(
+            principal.id(),
             project,
             &current,
             &next,
@@ -617,7 +698,7 @@ impl Service {
                 record: next,
                 legacy: None,
                 idempotency: Some(SettingsIdempotency {
-                    principal: PRINCIPAL.into(),
+                    principal: principal.id().into(),
                     route: POLICY_ROUTE.into(),
                     project: project.clone(),
                     key: request.idempotency_key.clone(),
@@ -628,20 +709,43 @@ impl Service {
                 }),
                 audit,
                 at: now,
+                expect: Some(PressureBase {
+                    generation: current.generation,
+                    effective_hold_limit: hold_limit,
+                }),
             })
-            .map_err(store)?;
+            .map_err(commit_error)?;
         Ok(reply)
     }
 
     /// 旧 `POST /v2/attention-limits`。旧欄（`hold_limit`・`daily_target`）だけを書く。実効旧上限が変わり、
-    /// 新ポリシーがある企画なら、同じトランザクションで互換処理を掛ける。順序：認可 → 企画の存在 → 冪等性検索
-    /// → 本文検証（`If-Match` の段階はない）。
+    /// 新ポリシーがある企画なら、同じトランザクションで互換処理を掛ける。順序：認可（企画の管理権限）→
+    /// 企画の存在 → 冪等性検索 → 本文検証（`If-Match` の段階はない）。読んだ世代・実効旧上限は、保存の
+    /// トランザクションの中で照合し、競合したら読み直して数回やり直す。
     pub fn set_attention_limit(
         &self,
+        principal: &Principal,
         request: SetAttentionLimitRequest,
     ) -> Result<AttentionLimits, PressureFailure> {
-        let _writes = lock(&self.runtime);
+        for _ in 0..LEGACY_RETRIES {
+            match self.set_attention_limit_once(principal, request.clone()) {
+                Err(failure) if failure.code == PressureErrorCode::ConfigGenerationConflict => {}
+                other => return other,
+            }
+        }
+        Err(unavailable(
+            "設定が続けて変わり続け、旧上限の変更を確定できなかった。読み直してやり直す",
+        ))
+    }
+
+    fn set_attention_limit_once(
+        &self,
+        principal: &Principal,
+        request: SetAttentionLimitRequest,
+    ) -> Result<AttentionLimits, PressureFailure> {
         let project = request.project.clone();
+        principal.require_manage(&project)?;
+        let _writes = lock(&self.runtime);
         let (state, _) = self.read_pressure_state()?;
         Self::known_project(&state, &project)?;
         if request.idempotency_key.0.is_empty() {
@@ -651,29 +755,52 @@ impl Service {
             ));
         }
         let fingerprint = Self::fingerprint(SettingsRoute::SetAttentionLimit, "", &request);
-        let mut inner = lock(&self.inner);
-        if let Some(saved) = inner
-            .store
-            .settings_idempotency(PRINCIPAL, LEGACY_ROUTE, &project, &request.idempotency_key)
-            .map_err(store)?
-        {
-            return if saved.fingerprint == fingerprint {
-                serde_json::from_str(&saved.body)
-                    .map_err(|error| unavailable(format!("保存した応答を読めない: {error}")))
-            } else {
-                Err(fail(
+        let (saved, moved_before) = {
+            let inner = lock(&self.inner);
+            let saved = inner
+                .store
+                .settings_idempotency(
+                    principal.id(),
+                    LEGACY_ROUTE,
+                    &project,
+                    &request.idempotency_key,
+                )
+                .map_err(store)?;
+            // 移行前の旧キーは、主体・応答範囲の記録がない。再実行も過去の応答の開示もしない。
+            let moved_before = saved.is_none()
+                && inner
+                    .store
+                    .idempotent_response(&request.idempotency_key)
+                    .map_err(store)?
+                    .is_some();
+            (saved, moved_before)
+        };
+        if let Some(saved) = saved {
+            if saved.fingerprint != fingerprint {
+                return Err(fail(
                     PressureErrorCode::IdempotencyConflict,
                     "この idempotency_key は別の要求で使われている",
-                ))
-            };
+                ));
+            }
+            let limits: AttentionLimits = serde_json::from_str(&saved.body)
+                .map_err(|error| unavailable(format!("保存した応答を読めない: {error}")))?;
+            // 保存した応答に入っている企画のどれかを今は閲覧できなければ、応答を返さない（他者の設定を
+            // 開示しない）。
+            if !limits
+                .limits
+                .iter()
+                .map(|l| &l.project)
+                .chain(limits.held.iter().map(|h| &h.project))
+                .all(|p| principal.can_view(p))
+            {
+                return Err(fail(
+                    PressureErrorCode::Forbidden,
+                    "保存した応答に、今は閲覧権限のない企画が含まれる",
+                ));
+            }
+            return Ok(limits);
         }
-        // 移行前の旧キーは、主体・応答範囲の記録がない。再実行も過去の応答の開示もしない。
-        if inner
-            .store
-            .idempotent_response(&request.idempotency_key)
-            .map_err(store)?
-            .is_some()
-        {
+        if moved_before {
             return Err(fail(
                 PressureErrorCode::IdempotencyConflict,
                 "この idempotency_key は移行前に使われ、主体・応答範囲を確認できない。現在の設定を確認して、新しいキーで送る",
@@ -701,13 +828,36 @@ impl Service {
             )
         });
         let new_effective = new_limit.map_or(DEFAULT_ATTENTION_HOLD_LIMIT, |(hold, _)| hold.max(1));
+        let now = self.clock.now();
+
+        // 応答は、確定後の状態から作る（同じトランザクションで控える）。応答に入れるのは、この主体が
+        // 閲覧できる企画だけ。`todo_notices` のロックを取るので、`inner` のロックを持たずに作る。
+        let mut after = state.clone();
+        after.attention_limits.retain(|l| l.project != project);
+        if let Some((hold_limit, daily_target)) = new_limit {
+            after.attention_limits.push(ProjectAttentionLimit {
+                project: project.clone(),
+                hold_limit,
+                daily_target,
+                updated_at: now,
+            });
+            after
+                .attention_limits
+                .sort_by(|a, b| a.project.cmp(&b.project));
+        }
+        let mut limits = self.attention_limits_of(&after);
+        limits.limits.retain(|l| principal.can_view(&l.project));
+        limits.held.retain(|h| principal.can_view(&h.project));
+        let body = serde_json::to_string(&limits)
+            .map_err(|error| unavailable(format!("応答を作れない: {error}")))?;
+
+        let mut inner = lock(&self.inner);
         let current = inner
             .store
             .pressure_record(&project)
             .map_err(store)?
             .unwrap_or_default();
         let compat = apply_legacy_change(&current, old_effective, new_effective);
-        let now = self.clock.now();
         let mut next = compat.clone().unwrap_or_else(|| current.clone());
         if compat.is_some() || old_limit != new_limit {
             // 新設定・旧設定の行の有無・旧欄のどれかが変わったので、世代を一度だけ進める。
@@ -722,30 +872,13 @@ impl Service {
                 } else {
                     "legacy_limit_changed".into()
                 },
-                principal: PRINCIPAL.into(),
+                principal: principal.id().into(),
                 generation: next.generation,
                 detail: format!("effective_hold_limit {old_effective}->{new_effective}"),
             })
             .into_iter()
             .collect();
 
-        // 応答は、確定後の状態から作る（同じトランザクションで控える）。
-        let mut after = state.clone();
-        after.attention_limits.retain(|l| l.project != project);
-        if let Some((hold_limit, daily_target)) = new_limit {
-            after.attention_limits.push(ProjectAttentionLimit {
-                project: project.clone(),
-                hold_limit,
-                daily_target,
-                updated_at: now,
-            });
-            after
-                .attention_limits
-                .sort_by(|a, b| a.project.cmp(&b.project));
-        }
-        let limits = self.attention_limits_of(&after);
-        let body = serde_json::to_string(&limits)
-            .map_err(|error| unavailable(format!("応答を作れない: {error}")))?;
         inner
             .store
             .commit_pressure(PressureCommit {
@@ -753,7 +886,7 @@ impl Service {
                 record: next,
                 legacy: Some(new_limit),
                 idempotency: Some(SettingsIdempotency {
-                    principal: PRINCIPAL.into(),
+                    principal: principal.id().into(),
                     route: LEGACY_ROUTE.into(),
                     project: project.clone(),
                     key: request.idempotency_key.clone(),
@@ -764,20 +897,25 @@ impl Service {
                 }),
                 audit,
                 at: now,
+                expect: Some(PressureBase {
+                    generation: current.generation,
+                    effective_hold_limit: old_effective,
+                }),
             })
-            .map_err(store)?;
+            .map_err(commit_error)?;
         Ok(limits)
     }
 
     /// 任意生成の入場の判定（`kind` と、経路が確定した優先度）。enforce の実効段、observe の参考の段から
-    /// 保留・警告・許可と理由の種類を返す。呼び出し元の producer の接続は別件（§5.1 の未確認）。
+    /// 保留・警告・許可と理由の種類を返す。予約は積まない（積むのは接続した producer の入場、
+    /// `Service::admit_new_work_locked`）。
     pub fn pressure_admission(
         &self,
         project: &ProjectId,
         kind: GeneratorKind,
         priority: PriorityState,
     ) -> Result<Admission, PressureFailure> {
-        let response = self.attention_pressure(project)?;
+        let response = self.attention_pressure(&Principal::human("service"), project)?;
         let measurement_missing = response.would_stage.is_none();
         Ok(decide(
             response.policy.mode,
@@ -790,31 +928,46 @@ impl Service {
     }
 
     /// 定期の処理から、全企画の段の入った時刻を最新の実測に合わせて保存する（設定世代は進めない）。
+    /// あわせて、期限切れ・着手済み（`waiting` にない）の生成予約を解放し、終わった緊急の証跡を閉じる。
     /// `runtime` のロックを持ったまま呼ぶ。失敗は記録するだけで、既存の処理を止めない。
-    pub(super) fn tick_pressure_locked(&self, state: &StoredState, now: Timestamp) {
+    pub(super) fn tick_pressure_locked(
+        &self,
+        state: &StoredState,
+        now: Timestamp,
+        waiting: &std::collections::HashSet<String>,
+    ) {
         let result = (|| -> Result<(), PressureFailure> {
             let closed = lock(&self.inner)
                 .store
                 .closed_attention_by_policy(false, STATS_CLOSED_LIMIT)
                 .map_err(store)?;
             for project in state.projects.iter().map(|p| &p.id) {
+                self.release_stale_admissions(state, project, now, waiting)?;
                 let mut inner = lock(&self.inner);
                 let Some(record) = inner.store.pressure_record(project).map_err(store)? else {
                     continue;
                 };
                 drop(inner);
-                let measured = self.measure_pressure(state, &closed, project, now);
+                let reserved = self.reserved_of(project, now)?;
+                let measured = self.measure_pressure(state, &closed, project, now, reserved);
                 let hold_limit = effective_hold_limit(state, project);
                 let mut next = record.clone();
                 next.since = next_since(&record, hold_limit, measured.admission, now);
                 if next.since == record.since {
                     continue;
                 }
-                let audit = stage_audit(project, &record, &next, measured.admission, now)
-                    .into_iter()
-                    .collect();
+                let audit = stage_audit(
+                    SERVICE_PRINCIPAL,
+                    project,
+                    &record,
+                    &next,
+                    measured.admission,
+                    now,
+                )
+                .into_iter()
+                .collect();
                 inner = lock(&self.inner);
-                inner
+                let committed = inner
                     .store
                     .commit_pressure(PressureCommit {
                         project: project.clone(),
@@ -823,8 +976,18 @@ impl Service {
                         idempotency: None,
                         audit,
                         at: now,
+                        // 段の入った時刻だけを書く。世代・旧上限が変わっていたら、次の巡回でやり直す。
+                        expect: Some(PressureBase {
+                            generation: record.generation,
+                            effective_hold_limit: hold_limit,
+                        }),
                     })
-                    .map_err(store)?;
+                    .map(|_| ());
+                // 世代・旧上限が読んだあとに変わった。次の巡回でやり直す（ほかの企画は続ける）。
+                match committed {
+                    Err(StoreError::Conflict(_)) => continue,
+                    other => other.map_err(store)?,
+                }
             }
             Ok(())
         })();
@@ -834,8 +997,27 @@ impl Service {
     }
 }
 
+/// サービス自身（定期の処理）が監査に残す主体。
+pub(super) const SERVICE_PRINCIPAL: &str = "service";
+/// 旧 POST が競合したときの、読み直してやり直す回数。
+const LEGACY_RETRIES: usize = 3;
+
+/// 保存の失敗の写像。トランザクション内の照合の不一致（読んだあとに変わった）は 412、ほかは 503。
+fn commit_error(error: StoreError) -> PressureFailure {
+    match error {
+        StoreError::Conflict(message) => fail(
+            PressureErrorCode::ConfigGenerationConflict,
+            format!(
+                "設定が読んだあとに変わったので保存しなかった。読み直してやり直す（{message}）"
+            ),
+        ),
+        other => store(other),
+    }
+}
+
 /// 段が変わったときの監査（段遷移）。
 fn stage_audit(
+    principal: &str,
     project: &ProjectId,
     before: &PressureRecord,
     after: &PressureRecord,
@@ -847,7 +1029,7 @@ fn stage_audit(
         at: now,
         project: project.clone(),
         operation: "stage_change".into(),
-        principal: PRINCIPAL.into(),
+        principal: principal.into(),
         generation: after.generation,
         detail: format!("{from:?}->{to:?} admission_count={admission:?}"),
     })

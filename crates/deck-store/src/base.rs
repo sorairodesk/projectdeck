@@ -758,6 +758,8 @@ pub trait AttentionPressureStore {
         evidence: EmergencyEvidence,
         audit: Vec<PressureAudit>,
     ) -> Result<EmergencyRecorded, StoreError>;
+    /// 監査だけを足す（設定は触らない）。緊急の否認など、状態を変えない出来事を残す。
+    fn append_pressure_audit(&mut self, audit: Vec<PressureAudit>) -> Result<(), StoreError>;
     /// 企画の緊急の証跡（記録順）。
     fn emergency_evidence(
         &self,

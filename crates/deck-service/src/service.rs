@@ -102,6 +102,8 @@ mod lane_lock;
 mod lane_plan;
 mod measurement;
 mod pressure;
+mod pressure_access;
+mod pressure_admit;
 mod pressure_policy;
 mod projects;
 mod reports;
@@ -132,6 +134,10 @@ mod work_prs;
 mod worktree_hooks;
 
 pub use pressure::PressureReply;
+pub use pressure_access::Principal;
+pub use pressure_admit::{
+    EMERGENCY_WINDOW_SECS, EmergencyCandidate, EmergencyOutcome, EmergencySource, NotEmergency,
+};
 pub use pressure_policy::{Admission, AdmissionBasis, AdmissionEffect, PriorityState};
 pub(crate) use ui_pick::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, url_origin};
 

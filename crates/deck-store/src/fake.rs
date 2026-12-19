@@ -59,6 +59,9 @@ pub struct MemoryStore {
     /// 立てると、新ポリシーの確定（[`AttentionPressureStore::commit_pressure`]）が何も書かずに失敗する
     /// （確定の障害のテスト用。複製とも共有する）。
     pressure_fault: Arc<AtomicBool>,
+    /// 0 でない間、`commit_pressure` の前に別の書き手が世代を1つ進めたことにして、数を1つ減らす
+    /// （読んだあとの競合のテスト用。複製とも共有する）。
+    pressure_race: Arc<std::sync::atomic::AtomicUsize>,
     /// セッションを初めて記録した時刻。本物と同じく、記録するときに渡した値は使わない。
     started: HashMap<SessionId, Timestamp>,
     /// セッションごとのいちばん新しい再起動のあとの扱い（本物は版ごとに読むが、ここでは最新だけ）。
@@ -76,6 +79,11 @@ impl MemoryStore {
     /// 新ポリシーの確定を失敗させる印。立てている間、`commit_pressure` は何も書かずに失敗する。
     pub fn pressure_fault(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.pressure_fault)
+    }
+
+    /// 次の `n` 回の新ポリシーの確定の直前に、別の書き手が世代を進めたことにする（読んだあとの競合）。
+    pub fn pressure_race(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.pressure_race)
     }
 
     fn apply(&mut self, event: &DeckEvent) -> Result<(), StoreError> {
@@ -719,6 +727,13 @@ impl AttentionPressureStore for MemoryStore {
         if self.pressure_fault.load(Ordering::SeqCst) {
             return Err(StoreError::Io("新ポリシーの確定の障害（テスト）".into()));
         }
+        let rival = self
+            .pressure_race
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if rival {
+            self.pressure.entry(commit.project.clone()).or_default().generation += 1;
+        }
         if let Some(expect) = commit.expect {
             let now = crate::PressureBase {
                 generation: self
@@ -899,6 +914,11 @@ impl AttentionPressureStore for MemoryStore {
         };
         self.pressure_audit.extend(audit);
         Ok(recorded)
+    }
+
+    fn append_pressure_audit(&mut self, audit: Vec<PressureAudit>) -> Result<(), StoreError> {
+        self.pressure_audit.extend(audit);
+        Ok(())
     }
 
     fn emergency_evidence(
