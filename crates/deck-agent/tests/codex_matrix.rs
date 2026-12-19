@@ -1260,3 +1260,97 @@ fn recovery_holds_new_input_and_queued_turn_until_the_original_turn_ends() {
     assert_eq!(starts, 1, "終了確認の後にだけ、キューを一度起動する");
     assert!(s.target_settled(&target(Some("tu1"))));
 }
+
+// ---- 親だけの終了は回収済みにしない／別スレッド・別ターンの完了では元ターンを終端にしない（Astra再レビュー P1-2,3） ----
+
+#[test]
+fn approval_recovery_is_already_gone_only_when_the_whole_supervision_unit_is_gone() {
+    // 親は終わったが子孫が残っている：AlreadyGone にせず、回収を続ける。
+    let (mut h, id, fp) = card_with(Opts::default(), None);
+    let w = h.world();
+    w.descendants_alive.store(true, Ordering::SeqCst);
+    w.gone.store(true, Ordering::SeqCst);
+    h.clock.store(DEADLINE, Ordering::SeqCst);
+    let out = h
+        .runtime
+        .answer_approval(h.answer(&id, &fp, ApprovalChoice::AllowOnce))
+        .unwrap();
+    assert_eq!(out.recovery, R::Reaping, "親だけの終了は回収済みではない");
+
+    // 期限側の拒否も同じ。
+    let (mut h, id, fp) = card_with(Opts::default(), None);
+    let w = h.world();
+    w.descendants_alive.store(true, Ordering::SeqCst);
+    w.gone.store(true, Ordering::SeqCst);
+    let out = h
+        .runtime
+        .expire_approval(ApprovalExpiry {
+            route: ExecutorRoute::CodexAppServer,
+            session: h.session.clone(),
+            generation: h.generation,
+            request_id: id,
+            fingerprint: fp,
+            deadline: ts(DEADLINE),
+            expired_at: ts(DEADLINE),
+        })
+        .unwrap();
+    assert_eq!(out.recovery, R::Reaping);
+}
+
+#[test]
+fn completion_of_another_thread_or_turn_neither_settles_the_target_nor_starts_the_queue() {
+    let now = ts(T0);
+    let (mut s, _id, _fp) = direct_session(CodexFaults::default());
+    s.line(&started("tu1"), now);
+    s.interrupt_target("r", &target(Some("tu1")), now).unwrap();
+    s.send("next", &[], deck_api::TurnId("d2".into()), now)
+        .unwrap();
+    let completed = |thread: &str, turn: &str| {
+        json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}}).to_string()
+    };
+    // 別スレッド・別ターン・ターンID無しの完了：元ターンの終了の証拠にならず、キューも起動しない。
+    for line in [
+        completed("other", "tu1"),
+        completed("th1", "stale"),
+        json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"status":"completed"}}}).to_string(),
+    ] {
+        let out = s.line(&line, now);
+        assert!(
+            !out.replies.iter().any(|r| r.contains("turn/start")),
+            "{line}"
+        );
+        assert!(!s.target_settled(&target(Some("tu1"))), "{line}");
+    }
+    // 一致する終端で初めて確認済みになり、キューが一度だけ起動する。
+    let out = s.line(&completed("th1", "tu1"), now);
+    assert!(s.target_settled(&target(Some("tu1"))));
+    assert_eq!(
+        out.replies
+            .iter()
+            .filter(|r| r.contains("turn/start"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn reaping_rejects_new_input_and_sends_no_turn_start() {
+    let no_turn = Opts {
+        prompt: None,
+        ..Opts::default()
+    };
+    let (mut h, id, fp) = card_with(no_turn, None);
+    h.clock.store(DEADLINE, Ordering::SeqCst);
+    let out = h
+        .runtime
+        .answer_approval(h.answer(&id, &fp, ApprovalChoice::AllowOnce))
+        .unwrap();
+    assert_eq!(out.recovery, R::Reaping);
+    let w = h.world();
+    let before = w.count_method("turn/start");
+    assert!(
+        h.runtime.send(&h.session, "after").is_err(),
+        "回収中の通常入力は拒否"
+    );
+    assert_eq!(w.count_method("turn/start"), before, "turn/start を送らない");
+}

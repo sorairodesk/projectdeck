@@ -80,6 +80,8 @@ pub struct World {
     stdout: Arc<Mutex<Option<Sender<String>>>>,
     pub frames: Arc<Mutex<Vec<Value>>>,
     pub gone: Arc<AtomicBool>,
+    /// 親が終わっても残っている子孫（同じ監督単位）。立てている間は `descendants_gone` が偽。
+    pub descendants_alive: Arc<AtomicBool>,
     pub kills: Arc<AtomicUsize>,
     pub closes: Arc<AtomicUsize>,
     pub fault: Arc<Mutex<Option<Fault>>>,
@@ -223,6 +225,10 @@ impl CliWriter for Writer {
     fn wait(&mut self) -> Result<ProcessExit, AgentError> {
         Ok(ProcessExit { code: Some(0) })
     }
+
+    fn descendants_gone(&mut self) -> bool {
+        !self.0.descendants_alive.load(Ordering::SeqCst)
+    }
 }
 
 impl CliReader for Reader {
@@ -259,6 +265,7 @@ impl CliLauncher for Launcher {
             stdout: Arc::new(Mutex::new(Some(tx))),
             frames: Arc::default(),
             gone: Arc::default(),
+            descendants_alive: Arc::default(),
             kills: Arc::default(),
             closes: Arc::default(),
             fault: Arc::default(),
