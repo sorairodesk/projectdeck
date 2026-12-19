@@ -880,7 +880,7 @@ fn patch_allow_is_refused_when_the_update_arrives_before_the_check() {
     let world = h.world();
     world.push_json(started_item("p1", patch_changes("-a\n+b")));
     world.push_json(patch_request(1, "p1"));
-    world.push(&patch_updated_line("-a\n+CHANGED"));
+    world.push(patch_updated_line("-a\n+CHANGED"));
     let (id, fp) = h.card(1);
     let result = h
         .runtime

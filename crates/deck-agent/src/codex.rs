@@ -1743,10 +1743,7 @@ mod tests {
 
     #[test]
     fn patch_allow_is_unsupported_but_the_scope_check_still_rejects_bad_changes() {
-        assert!(
-            !PATCH_ALLOW_SUPPORTED,
-            "0.177.4 ではパッチの Allow を出せない"
-        );
+        const { assert!(!PATCH_ALLOW_SUPPORTED) }; // 0.177.4 ではパッチの Allow を出せない
         let cwd = Path::new("/work");
         let one = |change: Value| parse_file_changes(Some(&json!([change])), cwd);
         let ok = json!({ "path": "src/a.rs", "kind": { "type": "update", "move_path": null }, "diff": "-a\n+b" });
