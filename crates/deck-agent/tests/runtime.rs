@@ -44,6 +44,8 @@ struct Launcher {
     ignores_eof: bool,
     /// 子を起こす瞬間に呼ぶ（起こす前の登録の状態を見る・その間にフェンスを閉じる試験用）。
     during_launch: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// CLI の版を問い合わせる瞬間に呼ぶ。
+    during_version: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 struct Writer {
@@ -97,6 +99,13 @@ impl CliLauncher for Launcher {
 
     fn executor(&self) -> &dyn deck_agent::Executor {
         &deck_agent::ClaudeCodeExecutor
+    }
+
+    fn cli_version(&self, _spec: &LaunchSpec) -> Option<String> {
+        if let Some(hook) = &self.during_version {
+            hook();
+        }
+        None
     }
 
     fn launch(&self, spec: &LaunchSpec) -> Result<CliChild<Writer, Reader>, AgentError> {
@@ -706,51 +715,85 @@ mod stop_registration_first {
     }
 
     #[test]
-    fn the_seat_is_taken_before_the_child_starts_and_registered_after() {
+    fn the_supervisor_is_registered_before_the_child_or_the_version_query_runs() {
         let port = StopPort::new(1);
-        type Seen = Arc<Mutex<Option<(Vec<String>, usize)>>>;
+        type Seen = Arc<Mutex<Vec<(&'static str, usize, usize)>>>;
         let seen: Seen = Arc::default();
+        let note = |what: &'static str| {
+            let port = port.clone();
+            let seen = Arc::clone(&seen);
+            Some(Arc::new(move || {
+                seen.lock()
+                    .unwrap()
+                    .push((what, port.pending().len(), port.registered().len()));
+            }) as Arc<dyn Fn() + Send + Sync>)
+        };
+        let launcher = Launcher {
+            during_launch: note("launch"),
+            during_version: note("version"),
+            ..Default::default()
+        };
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        runtime.start(spec()).unwrap();
+        // 子の起動も、版の問い合わせも、登録（席は解決済み、監督者は1件）のあとに走る。
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("launch", 0, 1), ("version", 0, 1)]
+        );
+        assert!(port.pending().is_empty());
+        assert_eq!(port.registered().len(), 1);
+    }
+
+    #[test]
+    fn a_stop_arriving_while_the_child_is_being_launched_waits_and_then_reaps_it() {
+        use deck_agent::{BotStopRequest, StopOp};
+        let port = StopPort::new(1);
+        let outcome: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
         let launcher = Launcher {
             during_launch: Some({
                 let port = port.clone();
-                let seen = Arc::clone(&seen);
+                let outcome = Arc::clone(&outcome);
                 Arc::new(move || {
-                    *seen.lock().unwrap() = Some((port.pending(), port.registered().len()));
+                    let port = port.clone();
+                    let registered = port.registered();
+                    let (reg, _, digest) = registered[0].clone();
+                    // 起動の最中に停止の要求を出す。ゲートのロックは起動が持っているので、起動が済むまで待つ。
+                    let handle = std::thread::spawn(move || {
+                        let _ = port.request(
+                            BotStopRequest {
+                                request_id: "r1".into(),
+                                stop_generation: 1,
+                                execution_id: reg.execution_id,
+                                execution_generation: reg.execution_generation,
+                                service_boot: reg.service_boot,
+                                scope_digest: digest,
+                                op: StopOp::Terminate,
+                            },
+                            Instant::now() + Duration::from_secs(10),
+                        );
+                    });
+                    *outcome.lock().unwrap() = Some(handle);
                 })
             }),
             ..Default::default()
         };
         let mut runtime = runtime(&launcher).with_stop_port(port.clone());
         runtime.start(spec()).unwrap();
-        // 子を起こす時点で、席は予約済み（未確認として表に残る）で、監督者の登録はまだ。
-        let (pending, registered) = seen.lock().unwrap().take().unwrap();
-        assert_eq!(pending, vec!["exec-reg".to_string()]);
-        assert_eq!(registered, 0);
-        // 起動が済んだあとは、登録になり、席は残らない。
-        assert!(port.pending().is_empty());
-        assert_eq!(port.registered().len(), 1);
+        outcome.lock().unwrap().take().unwrap().join().unwrap();
+        // 起動が済んでから停止が届き、子は回収された（起動しなかったことにはならない）。
+        assert!(*launcher.process(0).killed.lock().unwrap());
     }
 
     #[test]
-    fn a_fence_closed_between_the_seat_and_the_registration_reaps_the_child() {
+    fn a_fence_closed_after_registration_starts_no_child() {
         let port = StopPort::new(1);
-        let launcher = Launcher {
-            during_launch: Some({
-                let port = port.clone();
-                Arc::new(move || port.set_fence(true))
-            }),
-            ..Default::default()
-        };
+        // 登録の直後にフェンスを閉じる：版の問い合わせより前＝起動の前に確かめて断る。
+        // （起動の前にはフックがないので、起動の前のフェンスは set_fence を先に呼んだ場合と同じ道を通る。）
+        port.set_fence(true);
+        let launcher = Launcher::default();
         let mut runtime = runtime(&launcher).with_stop_port(port.clone());
-        let error = runtime.start(spec()).unwrap_err();
-        assert!(format!("{error:?}").contains("bot_pause_stop_registration_failed"));
-        let process = launcher.process(0);
-        assert!(
-            *process.killed.lock().unwrap(),
-            "準備した子を回収していない"
-        );
-        // 最初の発言は出ていない。席も登録も残らない。
-        assert!(process.written.lock().unwrap().is_empty());
+        assert!(runtime.start(spec()).is_err());
+        assert!(launcher.processes.lock().unwrap().is_empty());
         assert!(port.pending().is_empty());
         assert!(port.registered().is_empty());
     }

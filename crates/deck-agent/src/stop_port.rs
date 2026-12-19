@@ -259,6 +259,11 @@ impl StopPort {
         self.lock().fenced = fenced;
     }
 
+    /// フェンスが閉じているか。
+    pub fn is_fenced(&self) -> bool {
+        self.lock().fenced
+    }
+
     /// 予約中で、監督者がまだ登録されていない実行のID。
     pub fn pending(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.lock().pending.keys().cloned().collect();
@@ -351,7 +356,8 @@ impl StopPort {
                 "予約が解決済みまたは別の世代".into(),
             ));
         }
-        // 予約から登録の間にフェンスが閉じた：登録せず、呼び出し側が子を回収する。
+        // 予約から登録の間にフェンスが閉じた：登録しない。登録は子を起こす前に行うので、まだ子はいない
+        // （呼び出し側は何も起動せずに断る）。
         if registry.closed {
             registry.pending.remove(execution_id);
             return Err(StopError::Closed);
