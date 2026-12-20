@@ -1268,6 +1268,15 @@ impl Service {
                 }
             }
         }
+        // 初回照会より前に実終了で登録を外した実行でも、実行単位の監督能力が未確認なら確認対象に残す
+        // （終了表示だけで除外しない）。照会は supervision_unverified で未確認になる。
+        if let Some(p) = &port {
+            for id in p.retired_unverified() {
+                if !targets.iter().any(|(t, _)| *t == id) {
+                    targets.push((id, scope::item_scope(None)));
+                }
+            }
+        }
         for item in &state0.items {
             if item.kind == ItemKind::Execution
                 && item.status == ItemStatus::Open

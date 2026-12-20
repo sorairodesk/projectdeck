@@ -491,6 +491,20 @@ impl StopPort {
         all
     }
 
+    /// 実終了は観測して登録を外したが、実行単位の監督能力が未確認（`ProcessWide`）の実行ID。終了表示だけで
+    /// 確認対象から外さず、停止の確認（照会）に必ず残すために使う。
+    pub fn retired_unverified(&self) -> Vec<String> {
+        let registry = self.lock();
+        let mut ids: Vec<String> = registry
+            .retired
+            .iter()
+            .filter(|(_, r)| r.supervision == Supervision::ProcessWide)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     /// 登録中と、実終了を確かめて外した実行（役割は `retired`）。停止の確認の相手の逆引き用。
     pub fn known(&self) -> Vec<(Registered, String, String)> {
         let mut all = self.registered();

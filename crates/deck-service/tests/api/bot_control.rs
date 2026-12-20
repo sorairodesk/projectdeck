@@ -941,3 +941,65 @@ async fn a_deployment_without_execution_unit_supervision_never_reaches_paused() 
     h.service.bot_drive().unwrap();
     assert_eq!(h.service.bot_status().unwrap().phase, BotPhase::Paused);
 }
+
+/// 初回の照会より前に実終了で登録を外した実行（実行単位の監督能力は未確認）が、確認対象から落ちて、
+/// registered の引き渡しが確定しない。外部作業の準備完了・外部リース（handoff）は出ない。
+/// なお none（引き渡しなし）でも、同じ未確認の証拠は Pausing に留める。
+#[tokio::test]
+async fn a_run_retired_before_the_first_probe_without_supervision_never_hands_off() {
+    use deck_agent::{
+        ExitProof, FakeSupervisor, Registration, StopPort, Supervision, scope_digest,
+    };
+    for registered_mode in [true, false] {
+        let h = harness();
+        let port = StopPort::new(0);
+        let supervisor = FakeSupervisor::exited();
+        supervisor.set_supervision(Supervision::ProcessWide);
+        port.register(Registration {
+            execution_id: "gone-1".into(),
+            role: "worker".into(),
+            scope_digest: scope_digest(&["/work", "gone-1"]),
+            supervisor: supervisor.clone(),
+        })
+        .unwrap();
+        // 初回の照会の前に、終了を観測して登録を外す（ストアには動いている bot 所有の実行はない）。
+        assert!(port.retire(
+            "gone-1",
+            ExitProof {
+                process_group: 4242,
+                descendants_gone: true,
+                never_launched: false,
+            },
+        ));
+        assert!(port.registered().is_empty());
+        h.service.set_bot_stop_port(port);
+
+        let command = if registered_mode {
+            BotControlCommand {
+                handoff_mode: Some(BotHandoffMode::Registered),
+                scopes: vec![instance_scope()],
+                ..command(BotOperation::Pause, "p1", 0)
+            }
+        } else {
+            pause_none("p1", 0)
+        };
+        assert_eq!(run(&h, command).unwrap().status.phase, BotPhase::Pausing);
+        h.service.bot_drive().unwrap();
+        let after = h.service.bot_status().unwrap();
+        assert_eq!(after.phase, BotPhase::Pausing, "{after:?}");
+        assert!(!after.external_work_ready, "{after:?}");
+        // 要求のまま（requested）で、外部リースへ進んだ引き渡しはない。
+        assert!(
+            after
+                .handoffs
+                .iter()
+                .all(|handoff| handoff.state == "requested"),
+            "{after:?}"
+        );
+        let reasons = serde_json::to_string(&after).unwrap();
+        assert!(
+            reasons.contains("bot_pause_supervision_unsupported"),
+            "{reasons}"
+        );
+    }
+}
