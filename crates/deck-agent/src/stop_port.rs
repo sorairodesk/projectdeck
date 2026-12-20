@@ -235,6 +235,9 @@ struct Retired {
 struct Registry {
     entries: HashMap<String, Entry>,
     retired: HashMap<String, Retired>,
+    /// 同じ実行IDが再登録されたとき、旧世代の「終了は観測したが実行単位の監督能力が未確認」の記録を
+    /// 退避する場所。新世代の登録・起動前失敗・終了では消さない（旧世代の停止は未証明のまま）。
+    superseded: Vec<(String, Retired)>,
     /// 実行IDごとに次の世代。登録を消しても使い回さない。
     next_generation: HashMap<String, u64>,
     closed: bool,
@@ -243,6 +246,17 @@ struct Registry {
     /// 予約済みで、監督者の登録がまだ済んでいない実行（実行ID → 世代）。予約が解決するまで、その実行の
     /// 書き込み能力は未確認として扱う。
     pending: HashMap<String, u64>,
+}
+
+impl Registry {
+    /// 同じ実行IDの新しい登録の前に、旧世代の記録を外す。監督能力が未確認の記録は消さずに退避する。
+    fn supersede(&mut self, execution_id: &str) {
+        if let Some(old) = self.retired.remove(execution_id)
+            && old.supervision == Supervision::ProcessWide
+        {
+            self.superseded.push((execution_id.to_string(), old));
+        }
+    }
 }
 
 /// 停止ポート。複製しても同じ登録表を指す。
@@ -260,6 +274,7 @@ impl StopPort {
             registry: Arc::new(Mutex::new(Registry {
                 entries: HashMap::new(),
                 retired: HashMap::new(),
+                superseded: Vec::new(),
                 next_generation: HashMap::new(),
                 closed: false,
                 fenced: false,
@@ -380,7 +395,7 @@ impl StopPort {
             execution_generation: generation,
             service_boot: self.service_boot(),
         };
-        registry.retired.remove(&registration.execution_id);
+        registry.supersede(&registration.execution_id);
         registry.entries.insert(
             registration.execution_id.clone(),
             Entry {
@@ -414,7 +429,7 @@ impl StopPort {
             return Err(StopError::Fenced);
         }
         registry.pending.remove(execution_id);
-        registry.retired.remove(execution_id);
+        registry.supersede(execution_id);
         let registered = Registered {
             execution_id: execution_id.to_string(),
             execution_generation: generation,
@@ -500,8 +515,10 @@ impl StopPort {
             .iter()
             .filter(|(_, r)| r.supervision == Supervision::ProcessWide)
             .map(|(id, _)| id.clone())
+            .chain(registry.superseded.iter().map(|(id, _)| id.clone()))
             .collect();
         ids.sort();
+        ids.dedup();
         ids
     }
 
@@ -520,7 +537,21 @@ impl StopPort {
                 retired.scope_digest.clone(),
             )
         }));
-        all.sort_by(|a, b| a.0.execution_id.cmp(&b.0.execution_id));
+        all.extend(registry.superseded.iter().map(|(id, retired)| {
+            (
+                Registered {
+                    execution_id: id.clone(),
+                    execution_generation: retired.generation,
+                    service_boot: self.service_boot(),
+                },
+                "retired".to_string(),
+                retired.scope_digest.clone(),
+            )
+        }));
+        all.sort_by(|a, b| {
+            (&a.0.execution_id, a.0.execution_generation)
+                .cmp(&(&b.0.execution_id, b.0.execution_generation))
+        });
         all
     }
 
@@ -535,9 +566,14 @@ impl StopPort {
     ) -> Result<BotStopEvidence, StopError> {
         let supervisor = {
             let registry = self.lock();
-            if let Some(retired) = registry.retired.get(&request.execution_id)
-                && !registry.entries.contains_key(&request.execution_id)
-            {
+            let old_generation = registry.superseded.iter().find(|(id, r)| {
+                *id == request.execution_id && r.generation == request.execution_generation
+            });
+            let current_retired = registry
+                .retired
+                .get(&request.execution_id)
+                .filter(|_| !registry.entries.contains_key(&request.execution_id));
+            if let Some(retired) = old_generation.map(|(_, r)| r).or(current_retired) {
                 if retired.generation != request.execution_generation
                     || self.service_boot() != request.service_boot
                     || retired.scope_digest != request.scope_digest

@@ -1377,25 +1377,52 @@ impl Service {
                 detail: "停止ポートが未配線で、対象の停止証拠を得られない".into(),
             };
         };
-        // 実終了を確かめて外した実行（証明を残してある）も引く。
-        let registered = port
+        // 実終了を確かめて外した実行（証明を残してある）も引く。同じ実行IDの旧世代で未証明のものが残って
+        // いれば、その世代すべてを確かめる（新世代の登録・終了で旧世代を落とさない）。
+        let generations: Vec<_> = port
             .known()
             .into_iter()
-            .find(|(registered, _, _)| registered.execution_id == execution);
-        let Some((registered, _, digest)) = registered else {
+            .filter(|(registered, _, _)| registered.execution_id == execution)
+            .collect();
+        if generations.is_empty() {
             return Probe::Unproven {
                 code: "bot_pause_stop_registration_missing",
                 detail:
                     "監督に登録されていない実行（外部作業開始不可。所有者の停止取消の入口を使える）"
                         .into(),
             };
-        };
+        }
+        for (registered, _, digest) in generations {
+            let probe = self.bot_probe_generation(
+                port,
+                execution,
+                stop,
+                deadline,
+                (registered.execution_generation, registered.service_boot),
+                digest,
+            );
+            if matches!(probe, Probe::Unproven { .. }) {
+                return probe;
+            }
+        }
+        Probe::Proven
+    }
+
+    fn bot_probe_generation(
+        &self,
+        port: &StopPort,
+        execution: &str,
+        stop: u64,
+        deadline: Instant,
+        (execution_generation, service_boot): (u64, u64),
+        digest: String,
+    ) -> Probe {
         let request = BotStopRequest {
-            request_id: format!("probe-{stop}-{execution}"),
+            request_id: format!("probe-{stop}-{execution}-{execution_generation}"),
             stop_generation: stop,
             execution_id: execution.to_string(),
-            execution_generation: registered.execution_generation,
-            service_boot: registered.service_boot,
+            execution_generation,
+            service_boot,
             scope_digest: digest,
             op: StopOp::CapabilityCheck,
         };

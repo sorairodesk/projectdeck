@@ -1003,3 +1003,72 @@ async fn a_run_retired_before_the_first_probe_without_supervision_never_hands_of
         );
     }
 }
+
+/// 旧世代が未証明のまま終了したあと、同じ実行IDで再起動した新世代が起動前に失敗して登録解除（NeverStarted）
+/// されても、旧世代の未確認記録は消えない。pause(registered) は Pausing のまま、要求が1件残り、
+/// external_work_ready=false、外部リース（requested 以外の引き渡し）は0件。
+#[tokio::test]
+async fn a_restart_with_the_same_id_does_not_erase_the_unverified_prior_generation() {
+    use deck_agent::{
+        ExitProof, FakeSupervisor, Registration, StopPort, Supervision, scope_digest,
+    };
+    let h = harness();
+    let port = StopPort::new(0);
+    let old = FakeSupervisor::exited();
+    old.set_supervision(Supervision::ProcessWide);
+    let reg = |supervisor| Registration {
+        execution_id: "resume-1".into(),
+        role: "worker".into(),
+        scope_digest: scope_digest(&["/work", "resume-1"]),
+        supervisor,
+    };
+    port.register(reg(old)).unwrap();
+    assert!(port.retire(
+        "resume-1",
+        ExitProof {
+            process_group: 4242,
+            descendants_gone: true,
+            never_launched: false,
+        },
+    ));
+    // 同じIDで再起動。新世代は起動前に失敗し、NeverStarted で登録解除される。
+    port.register(reg(FakeSupervisor::exited())).unwrap();
+    assert!(port.retire(
+        "resume-1",
+        ExitProof {
+            process_group: 0,
+            descendants_gone: true,
+            never_launched: true,
+        },
+    ));
+    assert!(port.registered().is_empty());
+    assert_eq!(port.retired_unverified(), vec!["resume-1".to_string()]);
+    h.service.set_bot_stop_port(port);
+
+    let pause = BotControlCommand {
+        handoff_mode: Some(BotHandoffMode::Registered),
+        scopes: vec![instance_scope()],
+        ..command(BotOperation::Pause, "p1", 0)
+    };
+    assert_eq!(run(&h, pause).unwrap().status.phase, BotPhase::Pausing);
+    h.service.bot_drive().unwrap();
+    let after = h.service.bot_status().unwrap();
+    assert_eq!(after.phase, BotPhase::Pausing, "{after:?}");
+    assert!(!after.external_work_ready, "{after:?}");
+    assert_eq!(after.handoffs.len(), 1, "要求が1件残る: {after:?}");
+    assert_eq!(after.handoffs[0].state, "requested", "{after:?}");
+    assert_eq!(
+        after
+            .handoffs
+            .iter()
+            .filter(|handoff| handoff.state != "requested")
+            .count(),
+        0,
+        "外部リースは0件: {after:?}"
+    );
+    let reasons = serde_json::to_string(&after).unwrap();
+    assert!(
+        reasons.contains("bot_pause_supervision_unsupported"),
+        "{reasons}"
+    );
+}
