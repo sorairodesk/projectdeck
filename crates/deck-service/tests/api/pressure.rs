@@ -5,7 +5,9 @@
 use axum::body::Body;
 use axum::http::{Request, header};
 use deck_service::{AdmissionBasis, AdmissionEffect, Principal, PriorityState};
-use deck_store::{AttentionPressureStore, PressureCommit, SqliteStore, StoreLocation};
+use deck_store::{
+    AttentionLimitStore, AttentionPressureStore, PressureCommit, SqliteStore, StoreLocation,
+};
 
 use crate::common::*;
 
@@ -2278,4 +2280,99 @@ async fn a_stored_enforce_row_reads_as_observe_when_nothing_can_stop() {
             .iter()
             .any(|g| g.effect == GeneratorEffect::Held)
     );
+}
+
+// ---- #272 修正：確認した上限を持つ（前の版で上限を変えられても、再確認が飛ばない） ----
+
+#[tokio::test]
+async fn a_hold_limit_changed_by_an_older_version_needs_reconfirmation_read_without_writing_and_saved_by_the_patrol()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    // 確認つきの PUT で保存する（確認した上限 10）。
+    let (old_tag, saved_generation) = {
+        let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+        h.service.poll_works().unwrap();
+        apply(
+            &h,
+            &with(Mode::Observe, "c", |r| {
+                r.confirmed_hold_limit = Patch::Value(10);
+                r.l1_trigger = Patch::Value(5);
+            }),
+        )
+        .await;
+        let (snap, tag) = snapshot(&h).await;
+        assert!(!snap.needs_hold_limit_confirmation);
+        (tag, snap.config_generation)
+    };
+    // 前の版（V41）で開いて、旧上限だけを変える（新ポリシーの表は知らずに無視する）。
+    {
+        let mut previous = SqliteStore::create_up_to_version(location.clone(), 41).unwrap();
+        previous
+            .set_attention_limit(&project(), Some((12, None)), at(T0))
+            .unwrap();
+    }
+
+    // 新しい版で開く。読むだけでは書かず、計算した結果だけを返す。
+    {
+        let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+        h.service.poll_works().unwrap();
+        let (snap, tag) = snapshot(&h).await;
+        assert!(snap.needs_hold_limit_confirmation, "再確認待ちになる");
+        assert_eq!(snap.config_generation, saved_generation + 1);
+        assert_eq!(snap.policy.l3.trigger, 12);
+        assert_eq!(snap.policy.l3.release_below_or_at, None);
+        assert_ne!(tag, old_tag);
+        let p = pressure(&h).await;
+        assert_eq!(p.config_generation, saved_generation + 1);
+        assert_eq!(reason(&p, ReasonCode::HoldLimitChangedReconfirm).len(), 1);
+    }
+    {
+        let store = SqliteStore::open(location.clone()).unwrap();
+        let record = store.pressure_record(&project()).unwrap().unwrap();
+        assert_eq!(record.generation, saved_generation, "GET は書かない");
+        assert!(!record.needs_hold_limit_confirmation);
+        let operations: Vec<String> = store
+            .pressure_audit(&project())
+            .unwrap()
+            .into_iter()
+            .map(|a| a.operation)
+            .collect();
+        assert_eq!(operations, ["set_policy"]);
+    }
+
+    // 見回しが、同じ処理を1つの取引で保存し、世代を進め、監査に残す。
+    {
+        let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+        h.service.poll_works().unwrap();
+        tick(&h);
+        tick(&h);
+        let (snap, tag) = snapshot(&h).await;
+        assert_eq!(snap.config_generation, saved_generation + 1, "1回だけ進む");
+        assert!(snap.needs_hold_limit_confirmation);
+        // 古い ETag の PUT は 412。
+        refuse(
+            put(&h, Some(&old_tag), &with(Mode::Observe, "late", |_| {})).await,
+            PressureErrorCode::ConfigGenerationConflict,
+        )
+        .await;
+        // 新しい ETag なら再確認の PUT が通る。
+        let reconfirm = with(Mode::Observe, "r", |r| {
+            r.confirmed_hold_limit = Patch::Value(12);
+            r.l3_release_below_or_at = Patch::Value(9);
+        });
+        assert_eq!(put(&h, Some(&tag), &reconfirm).await.status().as_u16(), 200);
+    }
+    let store = SqliteStore::open(location).unwrap();
+    let audit = store.pressure_audit(&project()).unwrap();
+    let found: Vec<_> = audit
+        .iter()
+        .filter(|a| a.detail.contains("前の版で変わった上限を検出"))
+        .collect();
+    assert_eq!(found.len(), 1, "{audit:?}");
+    assert_eq!(found[0].generation, saved_generation + 1);
+    assert_eq!(found[0].principal, "service");
 }

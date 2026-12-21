@@ -118,6 +118,9 @@ pub struct PressureRecord {
     pub max_concurrent_auto_generations: Option<u32>,
     /// 旧上限の変更で L3 の解除値を破棄し、明示の再確認を待っている。
     pub needs_hold_limit_confirmation: bool,
+    /// 確認つきの PUT で利用者が確認した実効旧上限（#272）。前の版が旧上限だけを変えても、今の実効旧上限と
+    /// 食い違えば、新しい版が気づいて再確認待ちにできる。設定世代の算定（[`PressureRecord::config`]）には含めない。
+    pub confirmed_hold_limit: Option<u32>,
     /// L1 の永続無効印。
     pub blocked_l1: bool,
     /// L2 の永続無効印。

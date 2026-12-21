@@ -316,6 +316,14 @@ pub(super) fn apply_put(
         Patch::Value(value) => next.max_concurrent_auto_generations = Some(value),
     }
     next.mode = request.mode;
+    // 確認つきの PUT は、確認した実効旧上限を残す（のちに前の版が旧上限だけを変えたことを見つけるため）。
+    // 未設定の企画には残さない（設定のない企画は、旧上限が変わっても何も掛けない）。
+    if let Patch::Value(value) = request.confirmed_hold_limit {
+        next.confirmed_hold_limit = Some(value);
+    }
+    if next.is_unconfigured() {
+        next.confirmed_hold_limit = None;
+    }
     Ok(next)
 }
 
@@ -347,6 +355,8 @@ pub(super) fn apply_legacy_change(
     }
     let mut next = current.clone();
     next.mode = Mode::Observe;
+    // 新しい実効旧上限は、まだ確認されていない。
+    next.confirmed_hold_limit = None;
     next.since = [None; 3];
     next.l3_release = None;
     next.l3_source = None;
@@ -363,6 +373,17 @@ pub(super) fn apply_legacy_change(
         }
     }
     Some(next)
+}
+
+/// 確認したときの実効旧上限が、今の実効旧上限と違うとき（前の版が旧上限だけを変えた）の互換処理。
+/// [`apply_legacy_change`] と同じ処理を、確認した上限から今の上限への変更として掛ける。掛けることが
+/// なければ `None`。世代は呼ぶ側が進める。
+pub(super) fn detect_foreign_limit_change(
+    current: &PressureRecord,
+    hold_limit: u32,
+) -> Option<PressureRecord> {
+    let confirmed = current.confirmed_hold_limit.filter(|c| *c != hold_limit)?;
+    apply_legacy_change(current, confirmed, hold_limit)
 }
 
 /// 各段の入っている時刻の更新。`admission` が欠測なら、新しく入らず、入っていた段は解除しない。

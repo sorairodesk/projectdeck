@@ -36,8 +36,8 @@ use sha2::{Digest, Sha256};
 use super::attention_stats::{STATS_CLOSED_LIMIT, budget, day_start};
 use super::pressure_access::Principal;
 use super::pressure_policy::{
-    Admission, PriorityState, apply_legacy_change, apply_put, decide, highest, next_since,
-    valid_stages,
+    Admission, PriorityState, apply_legacy_change, apply_put, decide, detect_foreign_limit_change,
+    highest, next_since, valid_stages,
 };
 use super::todo_notice::{self, open_attention_items_by_project};
 use super::{Service, lock};
@@ -96,6 +96,54 @@ fn if_match_holds(header: &str, current: &str) -> bool {
         .split(',')
         .map(str::trim)
         .any(|tag| tag == "*" || tag == current)
+}
+
+/// 前の版が旧上限だけを変えていれば（確認した上限と今の実効旧上限が違う）、互換処理を掛けた状態を返す。
+/// 世代は1つ進める。保存はしない（GET は書かずに、この結果だけを返す）。
+fn detected_record(record: &PressureRecord, hold_limit: u32) -> Option<PressureRecord> {
+    let mut next = detect_foreign_limit_change(record, hold_limit)?;
+    next.generation = record.generation + 1;
+    Some(next)
+}
+
+/// [`detected_record`] を保存する。互換処理・世代・監査を1つの取引で確定し、確定後の状態を返す。掛けることが
+/// なければ `current` のまま。読んだあとに変わっていれば `ConfigGenerationConflict`。
+fn settle_foreign_limit_change(
+    store: &mut dyn deck_store::DeckStore,
+    project: &ProjectId,
+    current: PressureRecord,
+    hold_limit: u32,
+    now: Timestamp,
+) -> Result<PressureRecord, PressureFailure> {
+    let Some(next) = detected_record(&current, hold_limit) else {
+        return Ok(current);
+    };
+    let confirmed = current.confirmed_hold_limit.unwrap_or(hold_limit);
+    let audit = PressureAudit {
+        at: now,
+        project: project.clone(),
+        operation: "hold_limit_change_detected".into(),
+        principal: SERVICE_PRINCIPAL.into(),
+        generation: next.generation,
+        detail: format!(
+            "前の版で変わった上限を検出（確認した上限 {confirmed}、今の実効旧上限 {hold_limit}）"
+        ),
+    };
+    store
+        .commit_pressure(PressureCommit {
+            project: project.clone(),
+            record: next.clone(),
+            legacy: None,
+            idempotency: None,
+            audit: vec![audit],
+            at: now,
+            expect: Some(PressureBase {
+                generation: current.generation,
+                effective_hold_limit: hold_limit,
+            }),
+        })
+        .map_err(commit_error)?;
+    Ok(next)
 }
 
 /// 企画の実効旧上限（旧設定の行があれば `max(1, hold_limit)`、なければ既定 10）。既存ゲートと同じ正規化。
@@ -525,7 +573,7 @@ impl Service {
             .unwrap_or_default();
         let measured = self.measure_pressure(&state, &closed, project, now);
         let hold_limit = effective_hold_limit(&state, project);
-        let mut shown = record;
+        let mut shown = detected_record(&record, hold_limit).unwrap_or(record);
         shown.since = next_since(&shown, hold_limit, measured.admission, now);
         Ok(Self::pressure_response(
             self.pressure_enforcement_connected(),
@@ -553,6 +601,7 @@ impl Service {
             .map_err(store)?
             .unwrap_or_default();
         let hold_limit = effective_hold_limit(&state, project);
+        let record = detected_record(&record, hold_limit).unwrap_or(record);
         let snapshot = AttentionPressurePolicySnapshot {
             project: project.clone(),
             config_generation: record.generation,
@@ -610,11 +659,19 @@ impl Service {
                 ))
             };
         }
-        let current = inner
+        let stored = inner
             .store
             .pressure_record(project)
             .map_err(store)?
             .unwrap_or_default();
+        // 前の版が旧上限だけを変えていたら、先に再確認待ちとして保存してから、今の世代の ETag と照合する。
+        let current = settle_foreign_limit_change(
+            &mut *inner.store,
+            project,
+            stored,
+            effective_hold_limit(&state, project),
+            self.clock.now(),
+        )?;
         let current_tag = etag(project, current.generation);
         match if_match {
             None => {
@@ -850,11 +907,13 @@ impl Service {
             .map_err(|error| unavailable(format!("応答を作れない: {error}")))?;
 
         let mut inner = lock(&self.inner);
-        let current = inner
+        let stored = inner
             .store
             .pressure_record(&project)
             .map_err(store)?
             .unwrap_or_default();
+        let current =
+            settle_foreign_limit_change(&mut *inner.store, &project, stored, old_effective, now)?;
         let compat = apply_legacy_change(&current, old_effective, new_effective);
         let mut next = compat.clone().unwrap_or_else(|| current.clone());
         if compat.is_some() || old_limit != new_limit {
@@ -940,10 +999,26 @@ impl Service {
                 .map_err(store)?;
             for project in state.projects.iter().map(|p| &p.id) {
                 let mut inner = lock(&self.inner);
-                let Some(record) = inner.store.pressure_record(project).map_err(store)? else {
+                let Some(stored) = inner.store.pressure_record(project).map_err(store)? else {
                     continue;
                 };
+                // 前の版が旧上限だけを変えていたら、再確認待ちとして保存する。
+                let settled = settle_foreign_limit_change(
+                    &mut *inner.store,
+                    project,
+                    stored,
+                    effective_hold_limit(state, project),
+                    now,
+                );
                 drop(inner);
+                let record = match settled {
+                    Ok(record) => record,
+                    // 世代・旧上限が読んだあとに変わった。次の巡回でやり直す（ほかの企画は続ける）。
+                    Err(failure) if failure.code == PressureErrorCode::ConfigGenerationConflict => {
+                        continue;
+                    }
+                    Err(failure) => return Err(failure),
+                };
                 let measured = self.measure_pressure(state, &closed, project, now);
                 let hold_limit = effective_hold_limit(state, project);
                 let mut next = record.clone();
