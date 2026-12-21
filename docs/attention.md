@@ -171,7 +171,9 @@ curl -s http://127.0.0.1:18765/v2/attention-stats | jq '.tiers[] | {tier, sugges
 
 ## 注意予算と生成側の背圧（#272、設計 v2.7）
 
-判断待ちが増えると判断が古くなる問題に対し、既存の開始ゲート（`open_count >= hold_limit`）とは別に、企画ごとの段階（L1・L2・L3）を持てます。**既定は observe（計測と警告だけ）**で、自動で絞るのは、利用者が企画ごとに `enforce` を選び、現在の実効旧上限を明示確認したときだけです。60 や同時 3 を既定の制御値にはしません。`attention=(100-work)×absorption` のような合成の点数は採らず、保存もしません。
+**今は observe だけです。`enforce` は選べず、422 `invalid_pressure_policy` で断ります。** どの生成経路も、新ポリシーで生成を止める機能につながっていないためです。observe で計測と警告を確かめられます。保存先に `enforce` の行があっても、`GET` は止める効果（実効の段・`hold`・`held`）を返さず、段の測定と警告だけを返します。
+
+判断待ちが増えると判断が古くなる問題に対し、既存の開始ゲート（`open_count >= hold_limit`）とは別に、企画ごとの段階（L1・L2・L3）を持てます。**既定は observe（計測と警告だけ）**で、自動で絞る `enforce` は、止める機能につながってから、企画ごとに利用者が選び、現在の実効旧上限を明示確認したときだけ使えるようにします（今は選べません）。60 や同時 3 を既定の制御値にはしません。`attention=(100-work)×absorption` のような合成の点数は採らず、保存もしません。
 
 - **読む**：`GET /v2/attention-pressure?project=…`（計測と段・理由。副作用なし。`ETag` は付けない）、`GET /v2/attention-pressure/{project}/policy`（保存状態と強い `ETag`＝企画＋設定世代）。
 - **変える**：`PUT /v2/attention-pressure/{project}/policy`（`If-Match` と `idempotency_key` が必須。省略は既存値を保つ、明示 null は削除・解除値を空にする）。旧 `POST /v2/attention-limits` は旧欄（`hold_limit`・`daily_target`）だけを書き、実効旧上限が変わったときだけ、新ポリシーを observe に戻し、L3 の解除値を捨てて再確認待ちにし、新 L3 以上の段に無効印を付けます。
@@ -179,5 +181,6 @@ curl -s http://127.0.0.1:18765/v2/attention-stats | jq '.tiers[] | {tier, sugges
 - **失敗の契約**：HTTP の状態と本文の `code`（400 `invalid_request`、403 `forbidden`、404 `project_not_found`、409 `idempotency_conflict`、412 `config_generation_conflict`、422 `invalid_pressure_policy`、428 `if_match_required`、503 `pressure_store_unavailable`）。
 - **生成経路との接続**：どの生成経路も、まだ新ポリシーで生成を止める機能につながっていません。Dot への Todo の Track の知らせ（`todo_notice`）も、既存の開始ゲート（`open_count >= hold_limit`）だけで決めます。新ポリシーは段の入った時刻を巡回で更新し、計測と警告を `GET` に返すだけです。生成予約・予約の解放・隔離・緊急割込みは作っていません（`GET` の `reserved_count` は常に 0、`admission_count` は `open_count` と同じです）。
 - **認可**：主体（`Principal`）ごとに企画の閲覧・管理権限を検査します。HTTP の入口が作る主体は、API トークン（`token`）・Tailscale の利用者（`tailscale:<login>`）・トークン未設定のローカル（`local`）で、いずれも全企画を閲覧・管理できます（この製品には企画ごとの権限表がありません）。資格情報のない要求・一覧にない見出し・相手を確かめられない見出しは、入口（認証）の段階で 401 です（入口の試験あり）。権限は今は「認証済みなら全企画」で、検査する場所（`Principal`）だけを残しています。範囲を絞った主体は service が検査し、冪等の再送では保存した応答の企画を今の閲覧権限で確かめ直してから返します。
+- **確認した上限**：確認つきの `PUT` は、確認した実効旧上限（`confirmed_hold_limit`）を保存します。前の版が旧上限だけを変えて、保存した値と今の実効旧上限が違えば、新しい版が読むときと見回りのときに、旧 `POST` と同じ互換処理（observe に戻す・L3 の解除値を捨てて再確認待ち・無効印）を1つの取引で掛け、設定世代を進め、監査に「前の版で変わった上限を検出」と残します。`GET` は書かず、掛けた結果だけを返します（`ETag` は世代が進んだ値になるので、古い `ETag` の `PUT` は 412 です）。
 - **競合**：設定の世代と実効旧上限は、読んだ値を保存のトランザクションに渡して照合します。読んだあとに変わっていれば何も書かず、新 PUT は 412、旧 POST は読み直して3回までやり直し、それでも続けば 503 です。
 - **未接続のもの**：調査・探索（survey）と研究の生成経路、Track の自動開始（`track_order`）、同時稼働数の上限（`max_concurrent_auto_generations`）は、接続点が未確認なので入れていません（`GET` の survey は `not_supported`、`generated_today`・`active_auto_generations` は欠測）。Web・MCP・CLI は後続の別件です。
