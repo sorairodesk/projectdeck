@@ -794,6 +794,18 @@ impl DecisionExplanationStore for SqliteStore {
                     at.unix_secs()
                 ],
             )?;
+            if update.enabled {
+                // OFF → ON にした取引で、確定を片側だけ行う前の版の writer を締め出す。OFF にしても下げない。
+                let raised = tx.execute(
+                    "UPDATE deck_compat SET min_reader = max(min_reader, ?1) WHERE id = 1",
+                    [super::schema::DECISION_EXPLANATION_VERSION],
+                )?;
+                if raised == 0 {
+                    return conflict(
+                        "保存先の min_reader を上げられなかったので、ON にしない（全体を戻す）",
+                    );
+                }
+            }
         }
         tx.commit()?;
         self.decision_scopes(project)

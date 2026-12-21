@@ -28,7 +28,11 @@ pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u3
 /// 既定値のない NOT NULL の列を足す、行を書き換えるなど）を足すときだけ、この値をその移行の版に上げる。
 /// 上げた版へ切り替えたあとに戻すには、移行の前に取った写し（`backups/deck-v<n>-*.sqlite3`）から
 /// 復元する。決まりの全体は `docs/data-compat.md`。
-pub(crate) const MIN_READER: u32 = 42;
+pub(crate) const MIN_READER: u32 = 22;
+
+/// 判断の説明パックの移行（#246）の版。この移行は表を足すだけで [`MIN_READER`] を上げないが、区分を
+/// 初めて ON にした取引で、保存先の `min_reader` をこの版に上げる（`set_decision_scopes`）。
+pub(crate) const DECISION_EXPLANATION_VERSION: u32 = 42;
 
 /// 読める最も古い版を書いておく表。移行（`user_version`）とは別に持ち、版を進めない。
 /// この表を知らない版は、この表を読まずに無視する。
@@ -918,9 +922,9 @@ ALTER TABLE session_launches ADD COLUMN claude_account TEXT;
 ALTER TABLE session_launches ADD COLUMN claude_default_login INTEGER;
 ";
 
-/// #246: 判断の説明パック。表を足すだけだが、確定を片側だけ行う旧版の writer を除くため、`MIN_READER` を
-/// この版に上げる（移行済みの保存先を、この契約を知らない旧 writer には開かせない）。既存の行と
-/// 旧控え（JSONL）は移さず、設定は全部 OFF（行なし）で始まる。後続版の補助原因の表はここに含めない。
+/// #246: 判断の説明パック。表を足すだけで、前の版は無視する。区分を初めて ON にした取引で、保存先の
+/// `min_reader` をこの版に上げる（`DECISION_EXPLANATION_VERSION`）。既存の行と旧控え（JSONL）は移さず、
+/// 設定は全部 OFF（行なし）で始まる。後続版の補助原因の表はここに含めない。
 const V42: &str = "
 CREATE TABLE decision_presentations (
     presentation_id TEXT PRIMARY KEY,

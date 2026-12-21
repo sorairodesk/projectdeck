@@ -16,6 +16,13 @@ use deck_store::{
 };
 use rusqlite::Connection;
 
+/// 説明パックの移行の版。移行の番号を変えるときはここだけ直す。
+const EXPLANATION_VERSION: usize = 42;
+/// 説明パックの移行の直前の版（これを知らない前の版のコード）。
+const BEFORE_EXPLANATION: usize = EXPLANATION_VERSION - 1;
+/// 区分を ON にしていない保存先が書く「読める最も古い版」。
+const OLDEST_READER: u32 = 22;
+
 fn at(n: i64) -> Timestamp {
     Timestamp::from_unix_secs(1_796_117_400 + n).unwrap()
 }
@@ -65,6 +72,28 @@ impl Fixture {
                 row.get(0)
             })
             .unwrap()
+    }
+
+    fn min_reader(&self) -> u32 {
+        self.raw()
+            .query_row(
+                "SELECT min_reader FROM deck_compat WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn location(&self) -> StoreLocation {
+        StoreLocation {
+            database: self.dir.path().join("deck.sqlite3"),
+            backup_dir: self.dir.path().join("backups"),
+        }
+    }
+
+    /// 説明パックの移行を知らない前の版のコードで開く。
+    fn open_as_previous_version(&self) -> Result<SqliteStore, StoreError> {
+        SqliteStore::create_up_to_version(self.location(), BEFORE_EXPLANATION)
     }
 
     fn status(&self, id: &str) -> AttentionStatus {
@@ -288,13 +317,34 @@ fn v42_adds_only_the_first_release_tables() {
     expected.sort_unstable();
     assert_eq!(found, expected);
     assert!(!tables.iter().any(|t| t == "decision_aux_closure_causes"));
-    // 旧 writer を開かせない：読める最も古い版がこの移行の版（42）。
-    let floor: u32 = raw
-        .query_row("SELECT min_reader FROM deck_compat", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(floor, 42);
+    // 区分を ON にするまでは、前の版を締め出さない。
+    assert_eq!(f.min_reader(), OLDEST_READER);
     // 新規の設定は全部 OFF（行なし）。
     assert!(f.store.decision_scopes(&project()).unwrap().is_empty());
+}
+
+/// 区分を ON にしていない保存先は、説明パックの移行を知らない前の版でも開け、書けて、新しい版で
+/// 開き直しても残る。
+#[test]
+fn the_previous_version_opens_and_writes_a_store_whose_scopes_were_never_enabled() {
+    let mut f = fixture();
+    f.store
+        .commit(at(1), vec![DeckEvent::AttentionOpened(item("a1"))])
+        .unwrap();
+    let location = f.location();
+    let _keep_dir = f.dir;
+    drop(f.store);
+    let mut previous =
+        SqliteStore::create_up_to_version(location.clone(), BEFORE_EXPLANATION).unwrap();
+    previous.commit(at(2), vec![choose("a1", 0)]).unwrap();
+    drop(previous);
+
+    let reopened = SqliteStore::open(location).unwrap();
+    assert_eq!(
+        reopened.attention(&aid("a1")).unwrap().status,
+        AttentionStatus::Answered,
+        "前の版の書込みが新しい版で開き直しても残る"
+    );
 }
 
 #[test]
@@ -531,6 +581,67 @@ mod strict {
         // 再度 ON：世代が進む（revision とは別）。
         let again = enable(&mut f, 2);
         assert_eq!((again.revision, again.generation), (3, 2));
+    }
+
+    #[test]
+    fn enabling_a_scope_raises_the_reader_floor_and_shuts_out_the_previous_version() {
+        let mut f = fixture();
+        assert_eq!(f.min_reader(), OLDEST_READER);
+        enable(&mut f, 0);
+        assert_eq!(f.min_reader(), EXPLANATION_VERSION as u32);
+        let location = f.location();
+        let Fixture { store, dir: _dir } = f;
+        drop(store);
+        let refused = SqliteStore::create_up_to_version(location, BEFORE_EXPLANATION);
+        assert!(
+            matches!(refused, Err(StoreError::NewerSchema { .. })),
+            "{:?}",
+            refused.map(|_| ())
+        );
+    }
+
+    #[test]
+    fn disabling_a_scope_keeps_the_previous_version_shut_out() {
+        let mut f = fixture();
+        enable(&mut f, 0);
+        disable(&mut f, 1);
+        assert_eq!(f.min_reader(), EXPLANATION_VERSION as u32);
+        assert!(matches!(
+            f.open_as_previous_version().map(|_| ()),
+            Err(StoreError::NewerSchema { .. })
+        ));
+    }
+
+    #[test]
+    fn a_failed_enabling_does_not_raise_the_reader_floor() {
+        let mut f = fixture();
+        // revision が食い違う ON は断られ、何も変えない。
+        let stale = f.store.set_decision_scopes(
+            &project(),
+            &[DecisionScopeUpdate {
+                scope: DecisionScope::OrdinaryAnswerAttention,
+                enabled: true,
+                expected_revision: 7,
+            }],
+            at(1),
+        );
+        assert!(matches!(stale, Err(StoreError::Conflict(_))));
+        assert_eq!(f.min_reader(), OLDEST_READER);
+        assert!(f.store.decision_scopes(&project()).unwrap().is_empty());
+
+        // 印の行がないなど、上げられないときは ON ごと戻す。
+        f.raw().execute("DELETE FROM deck_compat", []).unwrap();
+        let broken = f.store.set_decision_scopes(
+            &project(),
+            &[DecisionScopeUpdate {
+                scope: DecisionScope::OrdinaryAnswerAttention,
+                enabled: true,
+                expected_revision: 0,
+            }],
+            at(2),
+        );
+        assert!(matches!(broken, Err(StoreError::Conflict(_))), "{broken:?}");
+        assert!(f.store.decision_scopes(&project()).unwrap().is_empty());
     }
 
     #[test]
