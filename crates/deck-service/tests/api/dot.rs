@@ -1,5 +1,4 @@
 use crate::common::*;
-use deck_store::{AttentionPressureStore, Reservation, ReservationState, ReserveOutcome};
 
 /// `idle_stop_secs` を指定すると、本番と同じ [`ProcessPool`] で無操作のプロセスを止める。
 fn harness_stopping(
@@ -4983,7 +4982,7 @@ async fn an_irreversible_ask_without_a_rollback_is_never_passed_and_is_asked_aga
     );
 }
 
-// ---- #272 修正ラウンド1：背圧を Dot への Todo の Track の知らせ（新規自動 Track の生成）に接続 ----
+// ---- #272：止める機能につながっていないので、Todo の知らせは enforce を選べても止まらない ----
 
 async fn adopt_two_todo_tracks(h: &Harness) {
     for issue in [1, 2] {
@@ -5004,232 +5003,8 @@ fn project_p() -> ProjectId {
     ProjectId("p".into())
 }
 
-/// 実効旧上限を `limit` にして、enforce（L3＝上限）にする。
-async fn enforce_with_limit(h: &Harness, limit: u32) {
-    let set = SetAttentionLimitRequest {
-        project: project_p(),
-        hold_limit: Some(limit),
-        daily_target: None,
-        idempotency_key: key("limit"),
-    };
-    let _: AttentionLimits = read(h.post("/v2/attention-limits", &set).await).await;
-    let (_, tag) = h
-        .service
-        .attention_pressure_policy(&me(), &project_p())
-        .unwrap();
-    let mut request = SetPressurePolicyRequest::new(Mode::Enforce, "enforce");
-    request.confirmed_hold_limit = Patch::Value(limit);
-    h.service
-        .set_pressure_policy(&me(), &project_p(), Some(&tag), request)
-        .unwrap();
-}
-
-fn pressure_of(h: &Harness) -> AttentionPressureResponse {
-    h.service.attention_pressure(&me(), &project_p()).unwrap()
-}
-
 #[tokio::test]
-async fn enforce_on_the_unbindable_todo_notice_route_only_observes_and_never_reserves() {
-    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
-    adopt_two_todo_tracks(&h).await;
-    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
-    enforce_with_limit(&h, 10).await;
-    h.service.notify_todo_tracks().unwrap();
-    h.service.tick_coordinators();
-    let sent = todo_notices(&h);
-    assert_eq!(sent.len(), 1, "{sent:?}");
-    assert!(
-        sent[0].contains("Track が 2 件あります"),
-        "予約に結べない経路は observe まで。1巡回1件にも絞らない（v2.7 §5.1）: {}",
-        sent[0]
-    );
-    // 知らせは起動・判断の ID に結べないので、枠（生成予約）を積まない。
-    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(0));
-}
-
-#[tokio::test]
-async fn a_measurement_failure_only_warns_and_keeps_the_todo_notice_candidates() {
-    let store = MemoryStore::default();
-    let fault = store.measure_fault();
-    let (h, _app) = new_project_dot_harness(store).await;
-    adopt_two_todo_tracks(&h).await;
-    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
-    enforce_with_limit(&h, 10).await;
-    // 新しい測定が失敗しても、通知候補は落とさない（警告だけ）。既存の条件の通知はそのまま出る。
-    fault.store(true, std::sync::atomic::Ordering::SeqCst);
-    h.service.notify_todo_tracks().unwrap();
-    h.service.tick_coordinators();
-    let sent = todo_notices(&h);
-    assert_eq!(sent.len(), 1, "{sent:?}");
-    assert!(
-        sent[0].contains("Track が 2 件あります"),
-        "計測エラーでも2件とも通知する: {}",
-        sent[0]
-    );
-}
-
-#[tokio::test]
-async fn a_measurement_failure_does_not_bypass_the_existing_hold_limit() {
-    let store = MemoryStore::default();
-    let fault = store.measure_fault();
-    let (h, _app) = new_project_dot_harness(store).await;
-    adopt_two_todo_tracks(&h).await;
-    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
-    enforce_with_limit(&h, 3).await;
-    // 既存の上限（未解決3件＝上限）に達していれば、測定の失敗とは無関係に通知しない。
-    open_dot_asks(&h, 3);
-    fault.store(true, std::sync::atomic::Ordering::SeqCst);
-    h.service.notify_todo_tracks().unwrap();
-    h.service.tick_coordinators();
-    let sent = todo_notices(&h);
-    assert_eq!(sent.len(), 1, "{sent:?}");
-    assert!(
-        sent[0].contains("上限の 3 件に届いたので") && !sent[0].contains("Track が 2 件あります"),
-        "既存の上限は、計測エラーでも緩めない（Track の通知は出さず、止めた知らせだけ）: {}",
-        sent[0]
-    );
-}
-
-/// 以前の版が積んだ予約（起動・判断に結べない）を持つ、enforce の企画（実効旧上限 3、未解決 1、予約 2）。
-async fn harness_with_legacy_reservations() -> (Harness, Router) {
-    let mut store = MemoryStore::default();
-    for request in ["legacy-a", "legacy-b"] {
-        let outcome = store
-            .reserve_admission(
-                Reservation {
-                    project: project_p(),
-                    request_id: request.into(),
-                    producer: "todo_notice".into(),
-                    kind: "low_priority".into(),
-                    binding: None,
-                    state: ReservationState::Reserved,
-                    reserved_at: at(T0),
-                    expires_at: at(T0 + 6 * 60 * 60),
-                },
-                10,
-                at(T0),
-            )
-            .unwrap();
-        assert_eq!(outcome, ReserveOutcome::Reserved);
-    }
-    let (h, app) = new_project_dot_harness(store).await;
-    adopt_two_todo_tracks(&h).await;
-    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
-    enforce_with_limit(&h, 3).await;
-    (h, app)
-}
-
-#[tokio::test]
-async fn creating_a_decision_without_the_generators_release_never_frees_a_bound_reservation() {
-    // 判断の ID だけでは解放先が決まらない（結び付けは企画内で一意で、別企画が同じ結び付けを持てる）。
-    // 今の service の経路は、予約を積む生成側も、企画・要求 ID を渡す呼び出しもないので、判断を作っても
-    // 結び付いた予約は解放しない（解放は、生成側が企画・要求 ID を渡す `StoreWrite::releases` だけ）。
-    let mut store = MemoryStore::default();
-    for (request, decision) in [("req-a", "held0"), ("req-b", "held1")] {
-        let outcome = store
-            .reserve_admission(
-                Reservation {
-                    project: project_p(),
-                    request_id: request.into(),
-                    producer: "todo_notice".into(),
-                    kind: "low_priority".into(),
-                    binding: Some(format!("decision:dot-ask:project-p:{decision}")),
-                    state: ReservationState::Reserved,
-                    reserved_at: at(T0),
-                    expires_at: at(T0 + 6 * 60 * 60),
-                },
-                10,
-                at(T0),
-            )
-            .unwrap();
-        assert_eq!(outcome, ReserveOutcome::Reserved);
-    }
-    let (h, _app) = new_project_dot_harness(store).await;
-    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(2));
-    open_dot_asks(&h, 2);
-    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(2));
-}
-
-#[tokio::test]
-async fn an_unbound_reservation_is_quarantined_and_never_released_by_leaving_the_waiting_list() {
-    let (h, _app) = harness_with_legacy_reservations().await;
-    let ids = open_dot_asks(&h, 1);
-    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(2));
-
-    // 巡回は予約を隔離する。解放も再発行もしない（有効な予約＋隔離中が `reserved_count`）。
-    h.service.notify_todo_tracks().unwrap();
-    h.service.tick_coordinators();
-    let p = pressure_of(&h);
-    assert_eq!(p.metrics.reserved_count.value, Some(2));
-    assert_eq!(p.metrics.admission_count.value, Some(3), "未解決1＋隔離2");
-    assert_eq!(p.active_stage, Stage::L3);
-    assert_eq!(
-        todo_notices(&h).len(),
-        1,
-        "結べない経路は observe まで。段が L3 でも新しい停止は作らない（旧上限は未解決1＜3で通す）"
-    );
-
-    // 待機一覧から消えた（Issue の付け替えなど）だけでは、予約を着手として解放しない。
-    for issue in [1, 2] {
-        let id = card_of(&h.state().await, issue).track.id;
-        let idea = UpdateTrackRequest {
-            column: Some(Column::Idea),
-            ..track_change(&format!("leave{issue}"))
-        };
-        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &idea).await).await;
-    }
-    h.service.notify_todo_tracks().unwrap();
-    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(2));
-
-    // 時間が経っても、判断を解決しても、証跡のない予約は解放されない（枠は消費し続け、段も解除されない）。
-    h.advance(7 * 60 * 60);
-    h.emit(vec![DeckEvent::AttentionResolved(AttentionResolved {
-        id: ids[0].clone(),
-        status: AttentionStatus::Dismissed,
-        answer: None,
-        resolved_at: at(T0),
-        resolution: None,
-    })]);
-    h.service.notify_todo_tracks().unwrap();
-    h.service.tick_coordinators();
-    let p = pressure_of(&h);
-    assert_eq!(p.metrics.reserved_count.value, Some(2));
-    assert_eq!(p.metrics.admission_count.value, Some(2));
-    assert_eq!(p.active_stage, Stage::L3, "維持域のまま");
-    assert_eq!(
-        todo_notices(&h).len(),
-        1,
-        "待機する Track はなく、新しい知らせはない"
-    );
-}
-
-#[tokio::test]
-async fn observe_never_reserves_or_holds_the_todo_notice_and_only_warns() {
-    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
-    adopt_two_todo_tracks(&h).await;
-    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
-    let set = SetAttentionLimitRequest {
-        project: project_p(),
-        hold_limit: Some(3),
-        daily_target: None,
-        idempotency_key: key("limit"),
-    };
-    let _: AttentionLimits = read(h.post("/v2/attention-limits", &set).await).await;
-    open_dot_asks(&h, 2);
-    h.service.notify_todo_tracks().unwrap();
-    h.service.tick_coordinators();
-    let sent = todo_notices(&h);
-    assert_eq!(sent.len(), 1, "{sent:?}");
-    assert!(sent[0].contains("Track が 2 件あります"), "{}", sent[0]);
-    assert_eq!(
-        pressure_of(&h).metrics.reserved_count.value,
-        Some(0),
-        "observe は予約を作らない"
-    );
-}
-
-#[tokio::test]
-async fn the_unbindable_todo_route_does_not_hold_low_priority_tracks_even_in_enforce() {
+async fn the_unbindable_todo_route_refuses_enforce_and_still_notifies_p3_and_p1() {
     let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
     adopt_two_todo_tracks(&h).await;
     set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
@@ -5242,22 +5017,34 @@ async fn the_unbindable_todo_route_does_not_hold_low_priority_tracks_even_in_enf
         };
         let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &change).await).await;
     }
-    let (_, tag) = h
+    let (before, tag) = h
         .service
         .attention_pressure_policy(&me(), &project_p())
         .unwrap();
     let mut request = SetPressurePolicyRequest::new(Mode::Enforce, "e");
     request.confirmed_hold_limit = Patch::Value(10);
     request.l2_trigger = Patch::Value(2);
-    h.service
-        .set_pressure_policy(&me(), &project_p(), Some(&tag), request)
+    // 止める機能につながっていないので、enforce は 422 で断る。設定・世代は何も変わらない。
+    let refused = h
+        .service
+        .set_pressure_policy(&me(), &project_p(), Some(&tag), request.clone())
+        .unwrap_err();
+    assert_eq!(refused.code, PressureErrorCode::InvalidPressurePolicy);
+    assert_eq!(refused.code.http_status(), 422);
+    let (after, after_tag) = h
+        .service
+        .attention_pressure_policy(&me(), &project_p())
         .unwrap();
+    assert_eq!((&after, &after_tag), (&before, &tag));
+    assert_eq!(after.config_generation, 0);
+    assert_eq!(after.policy.mode, Mode::Observe);
+
     open_dot_asks(&h, 2);
     h.service.notify_todo_tracks().unwrap();
     h.service.tick_coordinators();
     let sent = todo_notices(&h);
     assert_eq!(sent.len(), 1, "{sent:?}");
-    // 予約に結べない経路は observe まで。P3 も保留しない（段の測定と警告は返すが、新しい停止は作らない）。
+    // P3 も P1 も知らせる（新しい停止は作らず、1巡回1件にも絞らない）。
     for issue in [1, 2] {
         assert!(
             sent[0].contains(&format!(
@@ -5268,4 +5055,9 @@ async fn the_unbindable_todo_route_does_not_hold_low_priority_tracks_even_in_enf
             sent[0]
         );
     }
+    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(0));
+}
+
+fn pressure_of(h: &Harness) -> AttentionPressureResponse {
+    h.service.attention_pressure(&me(), &project_p()).unwrap()
 }

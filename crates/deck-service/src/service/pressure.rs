@@ -16,6 +16,7 @@
 //!   緊急割込みは `pressure_admit.rs` の `Service::present_emergency`。
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 
 use deck_api::{
     AttentionItem, AttentionLimits, AttentionPressurePolicySnapshot, AttentionPressureResponse,
@@ -146,6 +147,19 @@ pub(super) struct Measured {
 }
 
 impl Service {
+    /// `enforce` が実際に生成を止める機能につながっているか。つながっていなければ、`enforce` は選べず、
+    /// 応答も止める効果（段・`hold`・`held`）を返さない。
+    pub(super) fn pressure_enforcement_connected(&self) -> bool {
+        self.pressure_enforcement_connected.load(Ordering::SeqCst)
+    }
+
+    /// 止める機能がつながっているかを決める。試験のためだけの口（`set_attention_digest_utc_offset` と同じ形）。
+    /// HTTP・設定ファイル・環境変数からは呼ばれない。
+    pub fn set_pressure_enforcement_connected(&self, connected: bool) {
+        self.pressure_enforcement_connected
+            .store(connected, Ordering::SeqCst);
+    }
+
     /// 企画の実測。既存の開始ゲートと同じ企画帰属・除外規則で未解決を数え、日次は #764 のサービスの PC の
     /// 固定オフセットの日で数える。旧日分の埋め戻しも、欠測の0扱いもしない。
     pub(super) fn measure_pressure(
@@ -270,7 +284,10 @@ impl Service {
     }
 
     /// 応答を組み立てる。`record.since` は呼ぶ側が決めた段の入った時刻（保存の有無は問わない）。
+    /// `connected` は止める機能につながっているか。つながっていなければ、保存が `enforce` でも止める効果
+    /// （実効の段・`hold`・`held`）は返さない。
     fn pressure_response(
+        connected: bool,
         project: &ProjectId,
         record: &PressureRecord,
         state: &StoredState,
@@ -279,7 +296,7 @@ impl Service {
     ) -> AttentionPressureResponse {
         let hold_limit = effective_hold_limit(state, project);
         let daily_target = daily_target_of(state, project);
-        let enforce = record.mode == Mode::Enforce;
+        let enforce = record.mode == Mode::Enforce && connected;
         let stages = valid_stages(record, hold_limit);
         let would = measured.admission.map(|_| highest(&record.since));
         let latched = highest(&record.since);
@@ -504,6 +521,7 @@ impl Service {
 
     /// 応答に、有効な緊急割込み（`emergency_bypass`）の理由を足して組み立てる。
     fn build_pressure_response(
+        connected: bool,
         store: &dyn deck_store::DeckStore,
         project: &ProjectId,
         record: &PressureRecord,
@@ -511,7 +529,8 @@ impl Service {
         measured: &Measured,
         now: Timestamp,
     ) -> Result<AttentionPressureResponse, PressureFailure> {
-        let mut response = Self::pressure_response(project, record, state, measured, now);
+        let mut response =
+            Self::pressure_response(connected, project, record, state, measured, now);
         response
             .reasons
             .extend(super::pressure_admit::emergency_reasons(
@@ -542,7 +561,15 @@ impl Service {
         let mut shown = record;
         shown.since = next_since(&shown, hold_limit, measured.admission, now);
         let inner = lock(&self.inner);
-        Self::build_pressure_response(&*inner.store, project, &shown, &state, &measured, now)
+        Self::build_pressure_response(
+            self.pressure_enforcement_connected(),
+            &*inner.store,
+            project,
+            &shown,
+            &state,
+            &measured,
+            now,
+        )
     }
 
     /// `GET /v2/attention-pressure/{project}/policy`。保存状態と、強い `ETag`。企画の閲覧権限が要る。
@@ -640,6 +667,13 @@ impl Service {
             Some(_) => {}
         }
 
+        if request.mode == Mode::Enforce && !self.pressure_enforcement_connected() {
+            return Err(fail(
+                PressureErrorCode::InvalidPressurePolicy,
+                "まだ自動で止める機能につながっていないので、enforce は選べない。observe で計測できる",
+            ));
+        }
+
         let hold_limit = effective_hold_limit(&state, project);
         let mut next = apply_put(&current, hold_limit, &request)
             .map_err(|message| fail(PressureErrorCode::InvalidPressurePolicy, message))?;
@@ -658,8 +692,15 @@ impl Service {
         let measured = self.measure_pressure(&state, &closed, project, now, reserved);
         next.since = next_since(&next, hold_limit, measured.admission, now);
 
-        let response =
-            Self::build_pressure_response(&*inner.store, project, &next, &state, &measured, now)?;
+        let response = Self::build_pressure_response(
+            self.pressure_enforcement_connected(),
+            &*inner.store,
+            project,
+            &next,
+            &state,
+            &measured,
+            now,
+        )?;
         let body = serde_json::to_string(&response)
             .map_err(|error| unavailable(format!("応答を作れない: {error}")))?;
         let headers = BTreeMap::from([("etag".to_owned(), etag(project, next.generation))]);
@@ -918,8 +959,14 @@ impl Service {
     ) -> Result<Admission, PressureFailure> {
         let response = self.attention_pressure(&Principal::human("service"), project)?;
         let measurement_missing = response.would_stage.is_none();
+        // 止める機能につながっていなければ、保存が enforce でも observe（警告だけ）として判定する。
+        let mode = if self.pressure_enforcement_connected() {
+            response.policy.mode
+        } else {
+            Mode::Observe
+        };
         Ok(decide(
-            response.policy.mode,
+            mode,
             response.active_stage,
             response.would_stage,
             measurement_missing,

@@ -8,13 +8,32 @@ use deck_service::{
     AdmissionBasis, AdmissionEffect, EmergencyCandidate, EmergencyOutcome, EmergencySource,
     NotEmergency, Principal, PriorityState,
 };
-use deck_store::{AttentionPressureStore, SqliteStore, StoreLocation};
+use deck_store::{AttentionPressureStore, PressureCommit, SqliteStore, StoreLocation};
 
 use crate::common::*;
 
 const POLICY: &str = "/v2/attention-pressure/p/policy";
 const MEASURE: &str = "/v2/attention-pressure?project=p";
 const LIMITS: &str = "/v2/attention-limits";
+
+/// 止める機能につながっているものとして動かす（`enforce` を選べる）。つながっていない既定の動きは
+/// `unconnected_harness` で確かめる。
+fn harness() -> Harness {
+    let h = crate::common::harness();
+    h.service.set_pressure_enforcement_connected(true);
+    h
+}
+
+fn harness_with(store: impl deck_store::DeckStore + 'static) -> Harness {
+    let h = crate::common::harness_with(store);
+    h.service.set_pressure_enforcement_connected(true);
+    h
+}
+
+/// 止める機能につながっていない、本番と同じ既定の状態。
+fn unconnected_harness() -> Harness {
+    crate::common::harness()
+}
 
 fn project() -> ProjectId {
     ProjectId("p".into())
@@ -2307,4 +2326,210 @@ async fn the_entry_refuses_unauthenticated_writes_and_names_the_authenticated_pr
     let audit = store.pressure_audit(&project()).unwrap();
     let principals: Vec<&str> = audit.iter().map(|a| a.principal.as_str()).collect();
     assert_eq!(principals, ["token", "tailscale:alice@example.com"]);
+}
+
+// ---- #272 修正：止める機能につながるまで、enforce は選べず、GET も止める効果を返さない ----
+
+const POLICY_ROUTE: &str = "PUT /v2/attention-pressure/{project}/policy";
+
+fn enforce_body(k: &str) -> SetPressurePolicyRequest {
+    with(Mode::Enforce, k, |r| {
+        r.confirmed_hold_limit = Patch::Value(10)
+    })
+}
+
+#[tokio::test]
+async fn enforce_is_422_while_nothing_can_stop_and_changes_no_setting_generation_audit_or_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let h = crate::common::harness_with(SqliteStore::open(location.clone()).unwrap());
+    h.service.poll_works().unwrap();
+    apply(
+        &h,
+        &with(Mode::Observe, "seed", |r| r.l1_trigger = Patch::Value(5)),
+    )
+    .await;
+    let (before, tag) = snapshot(&h).await;
+
+    let body = refuse(
+        put(&h, Some(&tag), &enforce_body("e")).await,
+        PressureErrorCode::InvalidPressurePolicy,
+    )
+    .await;
+    assert!(
+        body.message.contains("enforce は選べない") && body.message.contains("observe"),
+        "{}",
+        body.message
+    );
+    assert_eq!(
+        snapshot(&h).await,
+        (before, tag.clone()),
+        "設定・世代・ETag が変わらない"
+    );
+
+    // 失敗の応答は控えない。同じキーで observe を送れば、422 の再生や 409 ではなく、通常に成功する。
+    let ok = put(&h, Some(&tag), &with(Mode::Observe, "e", |_| {})).await;
+    assert_eq!(ok.status().as_u16(), 200);
+    drop(h);
+
+    let store = SqliteStore::open(location).unwrap();
+    let operations: Vec<String> = store
+        .pressure_audit(&project())
+        .unwrap()
+        .into_iter()
+        .map(|a| a.operation)
+        .collect();
+    assert_eq!(
+        operations,
+        ["set_policy"],
+        "422 は監査を残さず、observe の同じ設定は世代を進めない"
+    );
+    let saved = store
+        .settings_idempotency(
+            "local",
+            POLICY_ROUTE,
+            &project(),
+            &IdempotencyKey("e".into()),
+        )
+        .unwrap()
+        .expect("同じキーの observe の成功は控える");
+    assert_eq!(saved.status, 200, "422 の応答は控えていない");
+}
+
+#[tokio::test]
+async fn the_enforce_refusal_comes_after_authorization_existence_replay_and_if_match() {
+    let h = unconnected_harness();
+    h.service.poll_works().unwrap();
+    let (_, tag) = snapshot(&h).await;
+
+    // 企画の存在：存在しない企画は 404（enforce の 422 より先）。
+    let missing = h
+        .service
+        .set_pressure_policy(
+            &me(),
+            &ProjectId("nope".into()),
+            Some(&tag),
+            enforce_body("m"),
+        )
+        .unwrap_err();
+    assert_eq!(missing.code, PressureErrorCode::ProjectNotFound);
+    // 認可：管理権限のない主体は 403（enforce の 422 より先）。
+    let viewer = Principal::scoped("viewer", [project()], []);
+    let forbidden = h
+        .service
+        .set_pressure_policy(&viewer, &project(), Some(&tag), enforce_body("f"))
+        .unwrap_err();
+    assert_eq!(forbidden.code, PressureErrorCode::Forbidden);
+    // If-Match：なければ 428、古ければ 412（どちらも enforce の 422 より先）。
+    refuse(
+        put(&h, None, &enforce_body("i")).await,
+        PressureErrorCode::IfMatchRequired,
+    )
+    .await;
+    refuse(
+        put(&h, Some("\"pp-0-g99\""), &enforce_body("i")).await,
+        PressureErrorCode::ConfigGenerationConflict,
+    )
+    .await;
+    // 冪等の検索：保存済みの observe の応答は、同じキーの再送としてそのまま返る。
+    let first = put(&h, Some(&tag), &with(Mode::Observe, "k", |_| {})).await;
+    assert_eq!(first.status().as_u16(), 200);
+    let replay = put(&h, Some(&tag), &with(Mode::Observe, "k", |_| {})).await;
+    assert_eq!(replay.status().as_u16(), 200);
+    // 別の要求（本文が違う）に同じキーを使えば 409。enforce の 422 には落ちない。
+    refuse(
+        put(&h, Some(&tag), &enforce_body("k")).await,
+        PressureErrorCode::IdempotencyConflict,
+    )
+    .await;
+    // 上のどれにも当たらない enforce が、最後に 422 で断られる。
+    refuse(
+        put(&h, Some(&tag), &enforce_body("z")).await,
+        PressureErrorCode::InvalidPressurePolicy,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_stored_enforce_row_reads_as_observe_when_nothing_can_stop() {
+    // 保存先に enforce の行を直接入れて開いても、GET は止めている効果を返さない。
+    let mut store = MemoryStore::default();
+    store
+        .commit_pressure(PressureCommit {
+            project: project(),
+            record: deck_api::PressureRecord {
+                generation: 1,
+                mode: Mode::Enforce,
+                l1: Some(deck_api::StageConfig {
+                    trigger: 5,
+                    release: Some(3),
+                    source: Some(deck_api::ReleaseSource::Explicit),
+                }),
+                l3_release: Some(8),
+                l3_source: Some(deck_api::ReleaseSource::Explicit),
+                ..Default::default()
+            },
+            legacy: None,
+            idempotency: None,
+            audit: Vec::new(),
+            at: at(T0),
+            expect: None,
+        })
+        .unwrap();
+    let h = crate::common::harness_with(store);
+    h.service.poll_works().unwrap();
+    open_asks(&h, "q", 10);
+    tick(&h);
+
+    let p = pressure(&h).await;
+    assert_eq!(
+        p.active_stage,
+        Stage::L0,
+        "止める機能がないので実効の段は L0"
+    );
+    assert_eq!(p.would_stage, Some(Stage::L3), "参考の段は測る");
+    assert!(
+        p.generators
+            .iter()
+            .all(|g| g.effect != GeneratorEffect::Held),
+        "{:?}",
+        p.generators
+    );
+    assert!(
+        p.reasons
+            .iter()
+            .filter(|r| r.reason_code != ReasonCode::LegacyStartHold)
+            .all(|r| r.effect != ReasonEffect::Hold),
+        "止める理由を返さない（前からある上限の理由は除く）: {:?}",
+        p.reasons
+    );
+    assert_eq!(reason(&p, ReasonCode::LegacyStartHold).len(), 1);
+    assert!(
+        !reason(&p, ReasonCode::QueuePressure).is_empty(),
+        "警告の理由は残る"
+    );
+    assert_eq!(
+        h.service
+            .pressure_admission(
+                &project(),
+                GeneratorKind::NewWork,
+                PriorityState::Known(Priority::P0),
+            )
+            .unwrap()
+            .effect,
+        AdmissionEffect::Warn
+    );
+
+    // つながったものとして読めば、同じ保存先が実際に止める効果を返す（試験が使う口）。
+    h.service.set_pressure_enforcement_connected(true);
+    let p = pressure(&h).await;
+    assert_eq!(p.active_stage, Stage::L3);
+    assert!(
+        p.generators
+            .iter()
+            .any(|g| g.effect == GeneratorEffect::Held)
+    );
 }
