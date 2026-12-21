@@ -166,6 +166,27 @@ async fn ordinary_questions_and_answers_are_untouched_while_the_scope_is_off() {
     error(response, ApiErrorKind::Conflict).await;
 }
 
+/// 正式対象の印（`display.explained`）は、OFF のあいだは一覧にも閉じた一覧にも出ない（欄ごと省く）。
+#[tokio::test]
+async fn the_explained_mark_is_absent_while_the_scope_is_off() {
+    let f = fixture().await;
+    let open = f.ask("まだ開いている問い").await;
+    let closed = f.ask("閉じる問い").await;
+    let _: AttentionItem = read(answer(&f.h, &closed, pick(0), "k-off").await).await;
+    let state: serde_json::Value = read(f.h.get("/v2/state").await).await;
+    let shown = state["attention"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == open.0)
+        .unwrap();
+    assert!(shown["display"].get("explained").is_none(), "{shown}");
+    let resolved: serde_json::Value = read(f.h.get("/v2/attention/resolved").await).await;
+    for item in resolved["items"].as_array().unwrap() {
+        assert!(item["display"].get("explained").is_none(), "{item}");
+    }
+}
+
 #[cfg(not(feature = "decision_explanation_ordinary_enrollment"))]
 #[tokio::test]
 async fn turning_the_scope_on_is_refused_without_the_build_feature() {
@@ -238,6 +259,100 @@ mod strict {
             &request,
         )
         .await
+    }
+
+    fn explained_in(items: &[AttentionItem], id: &AttentionId) -> Option<bool> {
+        items
+            .iter()
+            .find(|item| &item.id == id)
+            .unwrap_or_else(|| panic!("{id:?} が一覧にない"))
+            .display
+            .as_ref()
+            .unwrap()
+            .explained
+    }
+
+    async fn opened_with_mark(body: &mut Body, id: &AttentionId) -> Option<bool> {
+        loop {
+            if let DeckEvent::AttentionOpened(item) = envelope(&chunk(body).await).event
+                && &item.id == id
+            {
+                return item.display.unwrap().explained;
+            }
+        }
+    }
+
+    /// 印は、ON の新しい質問にだけ付く。ON の前からの質問・閉じた対象外の質問には付かず、OFF にすると
+    /// 開いている質問からは消える（閉じたときに対象だったものは残る）。
+    #[tokio::test]
+    async fn the_explained_mark_follows_the_scope_and_the_enrollment() {
+        let f = fixture().await;
+        let before = f.ask("OFF のうちに出した問い").await;
+        enable(&f).await;
+        let enrolled = f.ask("ON にしてから出した問い").await;
+        let open = f.h.state().await.attention;
+        assert_eq!(explained_in(&open, &enrolled), Some(true));
+        assert_eq!(explained_in(&open, &before), None, "ON の前からの質問");
+
+        // 対象外の質問を従来の道で閉じても、閉じた一覧に印は付かない。
+        let _: AttentionItem = read(answer(&f.h, &before, pick(0), "k-old").await).await;
+        // 対象の質問を正式に答えると、閉じた一覧では対象（パックがある）。
+        let shown = presentation(&f, &enrolled).await;
+        let done: AttentionItem = read(
+            explained(
+                &f,
+                &enrolled,
+                pick(1),
+                &shown.presentation_id,
+                None,
+                "k-new",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(done.display.unwrap().explained, Some(true));
+        let closed: ResolvedAttentionList = read(f.h.get("/v2/attention/resolved").await).await;
+        assert_eq!(explained_in(&closed.items, &enrolled), Some(true));
+        assert_eq!(explained_in(&closed.items, &before), None);
+
+        // OFF にすると、開いている登録済みの質問からは印が消える。
+        let still_open = f.ask("OFF にする前の、別の問い").await;
+        assert_eq!(
+            explained_in(&f.h.state().await.attention, &still_open),
+            Some(true)
+        );
+        let response = f
+            .put_scopes(vec![("ordinary_answer_attention", false, 1)])
+            .await;
+        assert!(response.status().is_success());
+        assert_eq!(
+            explained_in(&f.h.state().await.attention, &still_open),
+            None
+        );
+        let closed: ResolvedAttentionList = read(f.h.get("/v2/attention/resolved").await).await;
+        assert_eq!(
+            explained_in(&closed.items, &enrolled),
+            Some(true),
+            "閉じたときに対象だったものは残る"
+        );
+    }
+
+    /// 出来事で届いた新しい質問にも、一覧と同じ印が付く。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opened_event_carries_the_same_explained_mark_as_the_list() {
+        let f = fixture().await;
+        let since = f.h.service.rev().0;
+        let mut events =
+            f.h.get(&format!("/v2/events?since={since}"))
+                .await
+                .into_body();
+        let before = f.ask("OFF のうちの問い").await;
+        enable(&f).await;
+        let enrolled = f.ask("ON にしてからの問い").await;
+        assert_eq!(opened_with_mark(&mut events, &before).await, None);
+        assert_eq!(opened_with_mark(&mut events, &enrolled).await, Some(true));
+        let open = f.h.state().await.attention;
+        assert_eq!(explained_in(&open, &enrolled), Some(true));
     }
 
     #[tokio::test]

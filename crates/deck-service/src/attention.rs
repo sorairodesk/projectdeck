@@ -41,6 +41,9 @@ pub(crate) fn decorate(item: &mut AttentionItem) {
         } else {
             Vec::new()
         },
+        // 正式パックの対象かどうかは保存先を見ないと分からない。画面に返す道で、`decorate` のあとに
+        // `Service::mark_explained` が付ける。
+        explained: None,
     });
     // 画面と出来事に出す前に、鍵らしい文字列を伏せる（#228）。保存したものはそのまま。
     crate::redact::redact_attention(item);

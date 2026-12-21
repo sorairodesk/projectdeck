@@ -262,6 +262,7 @@ impl Service {
             };
             if let Some(mut item) = replayed {
                 crate::attention::decorate(&mut item);
+                self.mark_explained(std::slice::from_mut(&mut item))?;
                 return Ok(item);
             }
             return self.answer_attention(id, plain);
@@ -269,10 +270,11 @@ impl Service {
         let reason = masked_reason;
         let plain = masked_plain;
         let _runtime = lock(&self.runtime);
-        if let Some(mut item) =
-            Self::replay::<AttentionItem>(&lock(&self.inner), &plain.idempotency_key, &print)?
-        {
+        let replayed =
+            Self::replay::<AttentionItem>(&lock(&self.inner), &plain.idempotency_key, &print)?;
+        if let Some(mut item) = replayed {
             crate::attention::decorate(&mut item);
+            self.mark_explained(std::slice::from_mut(&mut item))?;
             return Ok(item);
         }
         let item = {
@@ -397,6 +399,7 @@ impl Service {
         self.accept_dot_answer(id, &item);
         let mut item = item;
         crate::attention::decorate(&mut item);
+        self.mark_explained(std::slice::from_mut(&mut item))?;
         Ok(item)
     }
 
@@ -451,6 +454,41 @@ impl Service {
             // 宛先の永続の順番待ちが受け付けたときだけ印を付ける（受け付けられなければ次の回に回す）。
             self.accept_dot_answer(&id, &item);
         }
+    }
+
+    // ---- 画面に返す判断待ちの「正式対象」の印 ----
+
+    /// 画面に返す判断待ち（`attention::decorate` のあと）に、正式パックの対象の印（`display.explained`）を付ける。
+    /// 登録の照会はまとめて1回。有効化に対応しないビルド（既定）では、照会せず何も付けない。
+    /// `inner` のロックを持っているときに使う。
+    pub(crate) fn mark_explained_in(
+        &self,
+        inner: &Inner,
+        items: &mut [AttentionItem],
+    ) -> Result<(), StoreError> {
+        if !ENROLLMENT_BUILD {
+            return Ok(());
+        }
+        let ids: Vec<AttentionId> = items
+            .iter()
+            .filter(|item| item.display.is_some())
+            .map(|item| item.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let explained = inner.store.decision_explained(&ids)?;
+        for item in items {
+            if let Some(display) = item.display.as_mut() {
+                display.explained = explained.contains(&item.id).then_some(true);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Service::mark_explained_in`] を、ロックを持たずに呼ぶ版。
+    pub(crate) fn mark_explained(&self, items: &mut [AttentionItem]) -> Result<(), StoreError> {
+        self.mark_explained_in(&lock(&self.inner), items)
     }
 
     // ---- 厳格範囲の閉鎖のタグと登録 ----

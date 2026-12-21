@@ -553,6 +553,7 @@ impl Sending {
 pub fn AnswerPanel(
     item: AttentionItem,
     /// 提示版の対象外と分かっているとき（呼び出し側のカードがすでに確かめた）。再び提示版を取らない。
+    /// 印（`display.explained`）が `true` のときだけ、提示版を取る。
     #[prop(optional)]
     ungated: bool,
 ) -> impl IntoView {
@@ -571,7 +572,9 @@ pub fn AnswerPanel(
                 .into_any()
         }
         // 正式パック（#246）の対象なら、提示版を描いて提示版の ID で答える欄にする。対象外は従来の欄。
-        _ if ungated => view! { <ReplyAnswer item=item.clone() sending=sending /> }.into_any(),
+        _ if ungated || crate::answer::shows_live_question(&item) => {
+            view! { <ReplyAnswer item=item.clone() sending=sending /> }.into_any()
+        }
         _ => {
             let plain = item.clone();
             view! {

@@ -932,15 +932,20 @@ impl Holds {
     }
 }
 
-/// 一覧・合流の表示に、判断待ちのライブの問い・答えを出してよいか。正式パックの対象外と分かっているものだけ
-/// （権限の確認で要求つき）。それ以外は、一覧の行からは対象かどうかが分からない（サービスが返す印がない）ので、
-/// 正式対象のライブ値を出さないよう、問い・答えは出さない。開いたときの右のカードが提示版から描く。
+/// 一覧・合流・読み上げの行に、判断待ちのライブの問い・答えを出してよいか。正式パックの対象
+/// （`display.explained` が `Some(true)`）でないものだけ。印がない行と、`display` がない行（前の版の
+/// サービス）は対象外とみなし、従来どおり出す。対象の行は、開いたときのカードが提示版から描く。
+///
+/// 一覧の1タップの権限の操作（`kind == Permission`）は、これとは別に「権限の確認で要求つき」だけに出す。
 pub fn shows_live_question(item: &AttentionItem) -> bool {
-    item.kind == AttentionKind::Permission && item.permission.is_some()
+    !item
+        .display
+        .as_ref()
+        .is_some_and(|display| display.explained == Some(true))
 }
 
-/// 一覧・合流・読み上げの1行の名前。ライブの問いを出してよい行は問い、それ以外は種類と出所・経過だけの識別用。
-/// `detail` は出所（`・企画 #番号`）か経過の文字で、空でもよい。
+/// 一覧・合流・読み上げの1行の名前。ライブの問いを出してよい行は問い（`display.title`、なければ `ask`）、
+/// 正式対象の行は種類と出所・経過だけの識別用。`detail` は出所（`・企画 #番号`）か経過の文字で、空でもよい。
 pub fn row_label(item: &AttentionItem, detail: &str, max: usize) -> String {
     let shown = item.display.as_ref();
     if shows_live_question(item) {
@@ -1353,24 +1358,62 @@ mod tests {
         assert!(!answers_in_one_tap(&with_permission));
     }
 
+    /// 正式対象の印（`display.explained`）を付けた判断待ち。
+    fn explained(mut item: AttentionItem) -> AttentionItem {
+        item.display.as_mut().unwrap().explained = Some(true);
+        item
+    }
+
     #[test]
-    fn a_row_label_never_carries_the_live_question_unless_known_not_enrolled() {
-        let decision = item(&["A", "B"], false, None);
-        // 通常の判断待ちは、対象かどうか行からは分からない。ライブの問いは出さず、識別用だけにする。
+    fn an_ordinary_row_shows_its_live_question_as_before() {
+        let decision = item(&["A", "B"], false, Some(0));
+        // 印のない普通の質問は、従来どおりライブの問いを出す。
+        assert!(shows_live_question(&decision));
+        assert_eq!(row_label(&decision, "・企画 #3", 40), "どれにしますか");
+        // 印のない前の版のサービス（`display` がない）も、対象外として問い（`ask`）を出す。
+        let mut old = decision.clone();
+        old.display = None;
+        assert!(shows_live_question(&old));
+        assert_eq!(row_label(&old, "", 40), "どれにしますか");
+        // 印が `false` でも対象外。
+        let mut off = decision.clone();
+        off.display.as_mut().unwrap().explained = Some(false);
+        assert!(shows_live_question(&off));
+    }
+
+    #[test]
+    fn a_row_label_never_carries_the_live_question_of_an_explained_row() {
+        let decision = explained(item(&["A", "B"], false, Some(0)));
         assert!(!shows_live_question(&decision));
         assert_eq!(
             row_label(&decision, "・企画 #3", 40),
             "決めてほしいこと・企画 #3"
         );
         assert!(!row_label(&decision, "", 40).contains("どれにしますか"));
-        // 印のない前の版のサービスでも、問いは出さない。
-        let mut old = decision.clone();
-        old.display = None;
-        assert_eq!(row_label(&old, "", 40), "判断待ち");
-        // 権限の確認（要求つき）は対象外と分かっているので、従来どおり問いを出す。
+        // 閉じた行も同じ（答えの要約は出さない側の判定が同じ）。
+        let mut closed = decision.clone();
+        closed.status = AttentionStatus::Answered;
+        assert!(!shows_live_question(&closed));
+        // 種類の名前がなければ「判断待ち」だけ。
+        let mut bare = decision.clone();
+        bare.display.as_mut().unwrap().kind_label = String::new();
+        assert_eq!(row_label(&bare, "", 40), "判断待ち");
+    }
+
+    #[test]
+    fn a_closed_ordinary_row_shows_its_question_and_answer_but_an_explained_one_does_not() {
+        let mut closed = item(&["A", "B"], false, None);
+        closed.status = AttentionStatus::Answered;
+        closed.display.as_mut().unwrap().answer_summary = Some("A".into());
+        assert!(shows_live_question(&closed));
+        assert!(!shows_live_question(&explained(closed)));
+    }
+
+    #[test]
+    fn permission_requests_keep_their_live_row() {
+        // 権限の確認（要求つき）は正式対象にならないので、印がなく、問いを出す。
         let mut permission = item(&["A", "B"], false, None);
         permission.kind = AttentionKind::Permission;
-        assert!(!shows_live_question(&permission));
         permission.permission = Some(PermissionRequest {
             request_id: "r".into(),
             tool_name: "Bash".into(),

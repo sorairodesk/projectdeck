@@ -330,6 +330,8 @@ fn incomplete_packet() -> AttentionItem {
         display.recommendation = None;
         display.answer_summary = None;
         display.missing = vec![PacketGap::Recommendation, PacketGap::Premise];
+        // 正式パックの対象（#246）の質問の見本。
+        display.explained = Some(true);
     }
     item
 }
@@ -365,6 +367,7 @@ fn editable_permission() -> AttentionItem {
             more_diffs: None,
         }),
         missing: Vec::new(),
+        explained: None,
     });
     item
 }

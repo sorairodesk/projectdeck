@@ -288,6 +288,16 @@ pub trait DecisionExplanationStore {
         Ok(None)
     }
 
+    /// 画面に出す判断待ちのうち、正式パックの対象のものの ID（まとめて1回の問い合わせ）。
+    /// 開いているものは、今も有効な登録（区分が ON で世代が同じ、対応ビルド）があるもの。閉じたものは、
+    /// 閉じたときに対象だったもの（パックがあるか、閉鎖の原因の行がある）。
+    fn decision_explained(
+        &self,
+        _ids: &[AttentionId],
+    ) -> Result<std::collections::HashSet<AttentionId>, StoreError> {
+        Ok(std::collections::HashSet::new())
+    }
+
     /// 確定と同じトランザクションで記録した、まだ配信していない答えの知らせ（古い順）。
     fn pending_answer_deliveries(&self) -> Result<Vec<AttentionId>, StoreError> {
         Ok(Vec::new())

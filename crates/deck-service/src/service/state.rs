@@ -35,6 +35,7 @@ impl Service {
             .open_attention
             .iter_mut()
             .for_each(attention::decorate);
+        self.mark_explained_in(&inner, &mut state.open_attention)?;
         // 看板のバッジは処理が続いている件だけから作る。
         let (active, finished) = self.visible_queue(std::mem::take(&mut state.merge_queue));
         state.merge_queue = active;

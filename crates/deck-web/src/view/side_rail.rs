@@ -160,16 +160,20 @@ fn RailAsk(
     origin: String,
     open: RwSignal<Option<AttentionId>>,
 ) -> impl IntoView {
-    // 正式対象を除外できない行は識別表示に留める。問い・推奨は開いた後のカード（提示版）だけから描く。
-    let live = crate::answer::shows_live_question(&item).then(|| display(&item));
+    // 正式パックの対象（`display.explained`）の行は、問い・推奨をライブの値で出さず識別表示に留める。問い・推奨は
+    // 開いた後のカード（提示版）だけから描く。対象外の行は従来の表示のまま。
+    let shown = display(&item);
+    let live = crate::answer::shows_live_question(&item);
     let ago = cards::ago(item.created_at, now());
-    let meta = match &live {
-        Some(shown) => format!("{}{origin}・{ago}", shown.kind_label),
-        None => ago,
+    let meta = if live {
+        format!("{}{origin}・{ago}", shown.kind_label)
+    } else {
+        ago
     };
-    let label = match &live {
-        Some(shown) => shown.title.clone(),
-        None => crate::answer::row_label(&item, &origin, RAIL_ASK_CHARS),
+    let label = if live {
+        shown.title.clone()
+    } else {
+        crate::answer::row_label(&item, &origin, RAIL_ASK_CHARS)
     };
     let id = item.id.clone();
     let key = id.0.clone();
@@ -215,7 +219,7 @@ fn RailAsk(
             >
                 <span class="weak">{meta}</span>
                 <span class="attention-ask">{label}</span>
-                {live.and_then(|shown| shown.recommendation).map(|text| view! { <span class="weak">{text}</span> })}
+                {shown.recommendation.filter(|_| live).map(|text| view! { <span class="weak">{text}</span> })}
             </button>
             {answer}
         </li>

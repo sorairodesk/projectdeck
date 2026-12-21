@@ -819,6 +819,36 @@ impl DecisionExplanationStore for SqliteStore {
         self.decision_scopes(project)
     }
 
+    fn decision_explained(&self, ids: &[AttentionId]) -> Result<HashSet<AttentionId>, StoreError> {
+        if ids.is_empty() || !ENROLLMENT_BUILD || !schema_ready(&self.connection)? {
+            return Ok(HashSet::new());
+        }
+        let wanted = serde_json::to_string(&ids.iter().map(|id| id.0.as_str()).collect::<Vec<_>>())
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+        let mut statement = self.connection.prepare(
+            "SELECT a.id FROM attention a
+             LEFT JOIN attention_resolutions r ON r.rev = a.resolution_rev
+             WHERE a.id IN (SELECT value FROM json_each(?1))
+               AND CASE WHEN coalesce(r.status, a.status) = 'open'
+                   THEN EXISTS (
+                       SELECT 1 FROM decision_scope_enrollments e
+                       JOIN decision_explanation_scopes s
+                         ON s.project = e.project AND s.scope = e.scope
+                       WHERE e.judgment_id = a.id AND e.scope = ?2
+                         AND s.enabled = 1 AND s.generation = e.generation)
+                   ELSE EXISTS (SELECT 1 FROM decision_explanation_packs p WHERE p.judgment_id = a.id)
+                     OR EXISTS (SELECT 1 FROM decision_closure_causes c WHERE c.judgment_id = a.id)
+                   END",
+        )?;
+        let found = statement
+            .query_map(
+                params![wanted, DecisionScope::OrdinaryAnswerAttention.as_str()],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(found.into_iter().map(AttentionId).collect())
+    }
+
     fn decision_enrollment(
         &self,
         judgment: &AttentionId,

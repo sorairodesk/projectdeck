@@ -23,6 +23,7 @@ impl Service {
         if merge_queue::is_promote(id) {
             let mut item = self.answer_promote(id, &request, print)?;
             attention::decorate(&mut item);
+            self.mark_explained(std::slice::from_mut(&mut item))?;
             return Ok(item);
         }
         let mut runtime = lock(&self.runtime);
@@ -43,6 +44,7 @@ impl Service {
         if is_dot_write(id) {
             let mut item = self.answer_dot_write(runtime, id, &request, print)?;
             attention::decorate(&mut item);
+            self.mark_explained(std::slice::from_mut(&mut item))?;
             return Ok(item);
         }
         let (item, duplicate) = self.once(&request.idempotency_key, print, || {
@@ -127,6 +129,7 @@ impl Service {
         }
         let mut item = item;
         attention::decorate(&mut item);
+        self.mark_explained(std::slice::from_mut(&mut item))?;
         Ok(item)
     }
 
@@ -137,6 +140,7 @@ impl Service {
         let mut items = inner.store.closed_attention(MAX_PAGE)?;
         items.retain(|a| a.session.as_ref().is_none_or(|id| !hidden.contains(id)));
         items.iter_mut().for_each(attention::decorate);
+        self.mark_explained_in(&inner, &mut items)?;
         Ok(ResolvedAttentionList { items })
     }
 }

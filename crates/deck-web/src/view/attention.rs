@@ -95,6 +95,7 @@ pub(super) fn display(item: &AttentionItem) -> AttentionDisplay {
         can_edit: false,
         impact: None,
         missing: Vec::new(),
+        explained: None,
     })
 }
 
@@ -657,19 +658,35 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
         shown.kind_label,
         cards::ago(item.created_at, now())
     );
+    // 正式パックの対象（`display.explained`）の行は、一覧の行にライブの問い・推奨・期限・戻しやすさを出さず、
+    // 識別用（種類・出所・経過）だけにする。それらは開いたときの右のカードが固定の提示版から描く。
+    // 対象外の行は従来の表示のまま。
+    let live = answer::shows_live_question(&item);
+    let deadline = snooze::deadline_badge(&item, now(), utc_offset_secs())
+        .filter(|_| live)
+        .map(|(text, urgency)| {
+            let class = match urgency {
+                snooze::Urgency::Overdue => "chip deadline overdue",
+                snooze::Urgency::Soon => "chip deadline soon",
+                snooze::Urgency::Later => "chip deadline",
+            };
+            view! { <span class=class data-ui="attention-deadline">{text}</span> }
+        });
+    let missing = if live { missing_chip(&shown) } else { None };
+    // 戻しやすさ（#268）。戻せない判断は赤、期限つきは琥珀の札にする。
+    let reversal = answer::reversal_of(&item).filter(|_| live).map(|plan| {
+        let at = now();
+        let class = answer::reversal_tone(&plan, at).class();
+        let text = answer::reversal_badge(&plan, at, utc_offset_secs());
+        view! { <span class=class data-ui="attention-reversal">{text}</span> }
+    });
     let id = item.id.clone();
     let key = id.0.clone();
     let on = {
         let id = id.clone();
         move || selected.with(|s| s.as_ref() == Some(&id))
     };
-    // 権限の確認（要求つき）だけが、正式パックの対象外と分かっている。その行は従来の表示のまま。
-    // それ以外は、一覧の行からは対象かどうかが分からない（行ごとに提示版を取ると保存を呼ぶので取らない）ため、
-    // 識別・移動用の表示（種類・出所・経過）だけにする。問い・推奨・期限・戻しやすさは、開いたときの
-    // 右のカードが固定の提示版から描く。
-    let permission = answer::shows_live_question(&item);
-    let live = permission.then(|| live_row_detail(&item).into_any());
-    let inline = permission.then(|| {
+    let inline = (item.kind == AttentionKind::Permission).then(|| {
         view! {
             <div class="card">
                 <AnswerPanel item=item />
@@ -687,42 +704,18 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
                 data-ui-key=key
                 on:click=move |_| selected.set(Some(id.clone()))
             >
-                <span class="weak">{meta}</span>
-                {live}
+                <span class="attention-meta">
+                    <span class="weak">{meta}</span>
+                    {deadline}
+                    {reversal}
+                    {missing}
+                </span>
+                {live.then(|| view! { <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span> })}
+                // 推奨の案は補足の項目。詰める密度（#238）では畳み、行を選んで開くと出す（右の欄はいつも全部出す）。
+                {shown.recommendation.filter(|_| live).map(|text| view! { <span class="weak" data-detail="more">{text}</span> })}
             </button>
             {inline}
         </li>
-    }
-}
-
-/// 従来の行の中身（期限・戻しやすさ・材料不足の札、問い、推奨）。対象外と分かっている行（権限の確認）だけが使う。
-fn live_row_detail(item: &AttentionItem) -> impl IntoView {
-    let shown = display(item);
-    let deadline = snooze::deadline_badge(item, now(), utc_offset_secs()).map(|(text, urgency)| {
-        let class = match urgency {
-            snooze::Urgency::Overdue => "chip deadline overdue",
-            snooze::Urgency::Soon => "chip deadline soon",
-            snooze::Urgency::Later => "chip deadline",
-        };
-        view! { <span class=class data-ui="attention-deadline">{text}</span> }
-    });
-    let missing = missing_chip(&shown);
-    // 戻しやすさ（#268）。戻せない判断は赤、期限つきは琥珀の札にする。
-    let reversal = answer::reversal_of(item).map(|plan| {
-        let at = now();
-        let class = answer::reversal_tone(&plan, at).class();
-        let text = answer::reversal_badge(&plan, at, utc_offset_secs());
-        view! { <span class=class data-ui="attention-reversal">{text}</span> }
-    });
-    view! {
-        <span class="attention-meta">
-            {deadline}
-            {reversal}
-            {missing}
-        </span>
-        <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span>
-        // 推奨の案は補足の項目。詰める密度（#238）では畳み、行を選んで開くと出す（右の欄はいつも全部出す）。
-        {shown.recommendation.map(|text| view! { <span class="weak" data-detail="more">{text}</span> })}
     }
 }
 
@@ -882,9 +875,9 @@ fn ResolvedRow(entry: Entry) -> impl IntoView {
 
 #[component]
 pub fn AttentionCard(item: AttentionItem) -> impl IntoView {
-    // 権限の確認（要求つき）は正式パックの対象外で、従来のカードのまま。それ以外は、カード全体を同じ提示版から
-    // 描く（提示版を取る前や取得失敗のときも、ライブの問いと選択の表示は出さない）。
-    if item.kind == AttentionKind::Permission && item.permission.is_some() {
+    // 正式パックの対象（`display.explained`）だけ、カード全体を同じ提示版から描く（提示版を取る前や取得失敗の
+    // ときも、ライブの問いと選択の表示は出さない）。ほかは提示版を取りに行かず、従来のカードのまま。
+    if answer::shows_live_question(&item) {
         return live_card(item, false).into_any();
     }
     let plain = item.clone();
