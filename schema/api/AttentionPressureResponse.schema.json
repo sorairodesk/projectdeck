@@ -393,9 +393,7 @@
         "research_manual_off",
         "generator_not_supported",
         "measurement_unavailable",
-        "hold_limit_changed_reconfirm",
-        "emergency_bypass",
-        "emergency_not_verified"
+        "hold_limit_changed_reconfirm"
       ],
       "type": "string"
     },
@@ -403,7 +401,6 @@
       "enum": [
         "warn",
         "hold",
-        "bypass",
         "info"
       ],
       "type": "string"
@@ -423,9 +420,7 @@
         "research_enable",
         "revalidate_measurement",
         "verify_generator",
-        "reconfirm_policy",
-        "emergency_end",
-        "emergency_reverify"
+        "reconfirm_policy"
       ],
       "type": "string"
     },

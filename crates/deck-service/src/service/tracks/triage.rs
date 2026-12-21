@@ -134,7 +134,6 @@ impl Service {
         let rev = inner.store.write(
             now,
             StoreWrite {
-                releases: Vec::new(),
                 events,
                 moves: Vec::new(),
                 response,
@@ -156,7 +155,6 @@ impl Service {
         let rev = inner.store.write(
             now,
             StoreWrite {
-                releases: Vec::new(),
                 events,
                 moves: Vec::new(),
                 response: None,

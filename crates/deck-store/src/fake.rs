@@ -54,17 +54,12 @@ pub struct MemoryStore {
     settings_responses:
         BTreeMap<(String, String, ProjectId, IdempotencyKey), StoredSettingsResponse>,
     pressure_audit: Vec<PressureAudit>,
-    reservations: Vec<crate::Reservation>,
-    emergencies: Vec<crate::EmergencyEvidence>,
     /// 立てると、新ポリシーの確定（[`AttentionPressureStore::commit_pressure`]）が何も書かずに失敗する
     /// （確定の障害のテスト用。複製とも共有する）。
     pressure_fault: Arc<AtomicBool>,
     /// 0 でない間、`commit_pressure` の前に別の書き手が世代を1つ進めたことにして、数を1つ減らす
     /// （読んだあとの競合のテスト用。複製とも共有する）。
     pressure_race: Arc<std::sync::atomic::AtomicUsize>,
-    /// 立てると、新ポリシーの測定の読み出し（[`AttentionPressureStore::active_reservations`]）が失敗する
-    /// （測定の障害のテスト用。複製とも共有する）。
-    measure_fault: Arc<AtomicBool>,
     /// セッションを初めて記録した時刻。本物と同じく、記録するときに渡した値は使わない。
     started: HashMap<SessionId, Timestamp>,
     /// セッションごとのいちばん新しい再起動のあとの扱い（本物は版ごとに読むが、ここでは最新だけ）。
@@ -87,11 +82,6 @@ impl MemoryStore {
     /// 次の `n` 回の新ポリシーの確定の直前に、別の書き手が世代を進めたことにする（読んだあとの競合）。
     pub fn pressure_race(&self) -> Arc<std::sync::atomic::AtomicUsize> {
         Arc::clone(&self.pressure_race)
-    }
-
-    /// 新ポリシーの測定の読み出しを失敗させる印。立てている間、`active_reservations` は失敗する。
-    pub fn measure_fault(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.measure_fault)
     }
 
     fn apply(&mut self, event: &DeckEvent) -> Result<(), StoreError> {
@@ -806,187 +796,6 @@ impl AttentionPressureStore for MemoryStore {
             .cloned()
             .collect())
     }
-
-    fn reserve_admission(
-        &mut self,
-        new: crate::Reservation,
-        max_active: u64,
-        _now: Timestamp,
-    ) -> Result<crate::ReserveOutcome, StoreError> {
-        use crate::{ReservationState, ReserveOutcome};
-        // 期限にかかわらず、解放が確定するまで計上する。同じ要求の行は上書きしない。
-        let counted = |r: &crate::Reservation| {
-            matches!(
-                r.state,
-                ReservationState::Reserved | ReservationState::Quarantined
-            )
-        };
-        if let Some(row) = self
-            .reservations
-            .iter()
-            .find(|r| r.project == new.project && r.request_id == new.request_id)
-        {
-            return Ok(match row.state {
-                ReservationState::Reserved => ReserveOutcome::Existing,
-                ReservationState::Quarantined => ReserveOutcome::Quarantined,
-                ReservationState::Released(_) => ReserveOutcome::AlreadyReleased,
-            });
-        }
-        if new.binding.is_some()
-            && self
-                .reservations
-                .iter()
-                .any(|r| r.project == new.project && r.binding == new.binding)
-        {
-            return Err(StoreError::Conflict(
-                "結び付けは別の要求の予約が既に持っている（結び付けは企画内で一意）".into(),
-            ));
-        }
-        let active = self
-            .reservations
-            .iter()
-            .filter(|r| r.project == new.project && counted(r))
-            .count() as u64;
-        if active >= max_active {
-            return Ok(ReserveOutcome::Full);
-        }
-        self.reservations.push(new);
-        Ok(ReserveOutcome::Reserved)
-    }
-
-    fn active_reservations(
-        &self,
-        project: &ProjectId,
-        _now: Timestamp,
-    ) -> Result<Vec<crate::Reservation>, StoreError> {
-        if self.measure_fault.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(StoreError::Io("測定の読み出しに失敗した（試験用）".into()));
-        }
-        Ok(self
-            .reservations
-            .iter()
-            .filter(|r| {
-                &r.project == project
-                    && matches!(
-                        r.state,
-                        crate::ReservationState::Reserved | crate::ReservationState::Quarantined
-                    )
-            })
-            .cloned()
-            .collect())
-    }
-
-    fn release_reservations(
-        &mut self,
-        project: &ProjectId,
-        evidence: &[crate::ReleaseEvidence],
-        _at: Timestamp,
-    ) -> Result<usize, StoreError> {
-        release_in(&mut self.reservations, project, evidence, true)
-    }
-
-    fn quarantine_unbound_reservations(
-        &mut self,
-        project: &ProjectId,
-    ) -> Result<Vec<String>, StoreError> {
-        let mut ids = Vec::new();
-        for r in self.reservations.iter_mut().filter(|r| {
-            &r.project == project
-                && r.binding.is_none()
-                && r.state == crate::ReservationState::Reserved
-        }) {
-            r.state = crate::ReservationState::Quarantined;
-            ids.push(r.request_id.clone());
-        }
-        ids.sort();
-        Ok(ids)
-    }
-
-    fn expire_reservations(
-        &mut self,
-        project: &ProjectId,
-        now: Timestamp,
-    ) -> Result<Vec<String>, StoreError> {
-        let mut ids = Vec::new();
-        for r in self.reservations.iter_mut().filter(|r| {
-            &r.project == project
-                && r.state == crate::ReservationState::Reserved
-                && r.expires_at <= now
-        }) {
-            r.state = crate::ReservationState::Quarantined;
-            ids.push(r.request_id.clone());
-        }
-        ids.sort();
-        Ok(ids)
-    }
-
-    fn commit_emergency(
-        &mut self,
-        at: Timestamp,
-        events: Vec<DeckEvent>,
-        write: crate::EmergencyWrite,
-    ) -> Result<Rev, StoreError> {
-        use crate::EmergencyState;
-        let e = &write.evidence;
-        if self.emergencies.iter().any(|old| {
-            old.project == e.project
-                && old.target == e.target
-                && old.decision_kind == e.decision_kind
-                && old.premise == e.premise
-                && old.state == EmergencyState::Presented
-        }) {
-            return Err(StoreError::Conflict(
-                "同じ緊急の判断が既に提示されている".into(),
-            ));
-        }
-        // 判断が失敗したら（写しに当てはめて入れ替えるので）証跡も監査も残さない。
-        let rev = self.write(
-            at,
-            StoreWrite {
-                events,
-                moves: Vec::new(),
-                response: None,
-                releases: Vec::new(),
-            },
-        )?;
-        self.emergencies.retain(|old| {
-            !(old.project == e.project
-                && old.target == e.target
-                && old.decision_kind == e.decision_kind
-                && old.premise == e.premise)
-        });
-        self.emergencies.push(write.evidence);
-        self.pressure_audit.extend(write.audit);
-        Ok(rev)
-    }
-
-    fn append_pressure_audit(&mut self, audit: Vec<PressureAudit>) -> Result<(), StoreError> {
-        self.pressure_audit.extend(audit);
-        Ok(())
-    }
-
-    fn emergency_evidence(
-        &self,
-        project: &ProjectId,
-    ) -> Result<Vec<crate::EmergencyEvidence>, StoreError> {
-        Ok(self
-            .emergencies
-            .iter()
-            .filter(|e| &e.project == project)
-            .cloned()
-            .collect())
-    }
-
-    fn close_emergency(&mut self, attention: &deck_api::AttentionId) -> Result<(), StoreError> {
-        for e in self
-            .emergencies
-            .iter_mut()
-            .filter(|e| &e.attention == attention)
-        {
-            e.state = crate::EmergencyState::Closed;
-        }
-        Ok(())
-    }
 }
 
 impl HarnessStore for MemoryStore {
@@ -1037,14 +846,6 @@ impl DeckStore for MemoryStore {
         }
         // 途中で失敗したら何も記録しないように、写しに当てはめてから入れ替える。
         let mut next = self.clone();
-        let opened: Vec<AttentionId> = write
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                DeckEvent::AttentionOpened(item) => Some(item.id.clone()),
-                _ => None,
-            })
-            .collect();
         for mut event in write.events {
             let rev = Rev(next.state.rev.0 + 1);
             if let DeckEvent::TimelineAppended(entry) = &mut event {
@@ -1087,21 +888,6 @@ impl DeckStore for MemoryStore {
                 at,
                 event,
             });
-        }
-        // 判断の作成と同じ書き込みで、生成側が渡した企画・要求 ID・判断の ID が全部一致する予約だけを解放する
-        // （本物と同じ。`next` に当てるので、失敗すれば判断も解放も残らない）。
-        crate::reject_duplicate_release_decisions(&write.releases)?;
-        for release in &write.releases {
-            if !opened.contains(&release.decision) {
-                return Err(StoreError::Conflict(
-                    "解放を求める判断が、この書き込みで作る判断にない".into(),
-                ));
-            }
-            let proof = crate::ReleaseEvidence::Decision {
-                request_id: release.request_id.clone(),
-                decision: release.decision.clone(),
-            };
-            release_in(&mut next.reservations, &release.project, &[proof], false)?;
         }
         for BoardMove {
             board,
@@ -1471,49 +1257,6 @@ impl DeckStore for MemoryStore {
     fn idempotent_response(&self, key: &IdempotencyKey) -> Result<Option<String>, StoreError> {
         Ok(self.responses.get(key).cloned())
     }
-}
-
-/// 証跡を予約（企画・要求 ID・結び付けが全部一致するもの）と照合して解放する。全件を先に照合し、1件でも
-/// 結べなければ何も解放しない。`release_quarantined` が偽なら、隔離中の予約は外さない。
-fn release_in(
-    reservations: &mut [crate::Reservation],
-    project: &ProjectId,
-    evidence: &[crate::ReleaseEvidence],
-    release_quarantined: bool,
-) -> Result<usize, StoreError> {
-    let mut targets = Vec::new();
-    for proof in evidence {
-        let (Some(binding), Some(reason)) = (proof.binding(), proof.reason()) else {
-            return Err(StoreError::Conflict(
-                "予約の解放には、結び付いた起動・判断の ID か取消の証跡が要る".into(),
-            ));
-        };
-        let Some(index) = reservations
-            .iter()
-            .position(|r| &r.project == project && r.request_id == proof.request_id())
-        else {
-            return Err(StoreError::Conflict(
-                "証跡が結び付く予約がない（企画・要求 ID が一致しない）".into(),
-            ));
-        };
-        if reservations[index].binding.as_deref() != Some(binding.as_str()) {
-            return Err(StoreError::Conflict(
-                "証跡が予約の結び付けと一致しない（別の予約の証跡、または結べない予約）".into(),
-            ));
-        }
-        targets.push((index, reason));
-    }
-    let mut released = 0;
-    for (index, reason) in targets {
-        let r = &mut reservations[index];
-        let open = r.state == crate::ReservationState::Reserved
-            || (release_quarantined && r.state == crate::ReservationState::Quarantined);
-        if open {
-            r.state = crate::ReservationState::Released(reason);
-            released += 1;
-        }
-    }
-    Ok(released)
 }
 
 #[cfg(test)]

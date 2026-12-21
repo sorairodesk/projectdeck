@@ -626,142 +626,6 @@ pub struct PressureBase {
     pub effective_hold_limit: u32,
 }
 
-/// 生成予約の状態。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReservationState {
-    /// 有効（期限内なら枠を1つ消費する）。
-    Reserved,
-    /// 結果不明の隔離。期限を過ぎても着手を確かめられなかった予約。期限だけでは再発行せず、枠は消費し続ける。
-    /// 要求 ID に結び付いた起動・判断の ID か確定した取消の証跡（[`ReleaseEvidence`]）でだけ解放する。
-    Quarantined,
-    /// 解放済み。理由は `started`・`expired`・`cancelled` など。枠は消費しない。
-    Released(String),
-}
-
-/// 予約を解放してよい証跡。**対象の予約そのもの**（同じ要求 ID・同じ結び付け）に結び付いたものだけが有効。
-/// 待機一覧から消えた（Issue の付け替えなどでも起こる）ことや、別の予約の証跡は解放の根拠にならない。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReleaseEvidence {
-    /// 要求 ID に結び付いた起動の ID。
-    Launch {
-        request_id: String,
-        launch_id: String,
-    },
-    /// 要求 ID に結び付いた判断の ID。
-    Decision {
-        request_id: String,
-        decision: deck_api::AttentionId,
-    },
-    /// 確定した取消の証跡。`binding` は取り消した起動・判断の結び付け（`launch:<id>`・`decision:<id>`）、
-    /// `cancel_id` は取消の記録の ID。
-    ConfirmedCancel {
-        request_id: String,
-        binding: String,
-        cancel_id: String,
-    },
-}
-
-impl ReleaseEvidence {
-    /// 証跡が解放を求める予約の要求 ID。
-    pub fn request_id(&self) -> &str {
-        match self {
-            ReleaseEvidence::Launch { request_id, .. }
-            | ReleaseEvidence::Decision { request_id, .. }
-            | ReleaseEvidence::ConfirmedCancel { request_id, .. } => request_id,
-        }
-    }
-
-    /// 予約の結び付け（[`Reservation::binding`]）と照合する値（`launch:<id>`・`decision:<id>`）。参照が空なら `None`。
-    pub fn binding(&self) -> Option<String> {
-        let (kind, id) = match self {
-            ReleaseEvidence::Launch { launch_id, .. } => ("launch", launch_id.as_str()),
-            ReleaseEvidence::Decision { decision, .. } => ("decision", decision.0.as_str()),
-            ReleaseEvidence::ConfirmedCancel { binding, .. } => return non_blank(binding),
-        };
-        non_blank(id).map(|id| format!("{kind}:{id}"))
-    }
-
-    /// 保存する解放の理由（`launch:<id>`・`decision:<id>`・`cancelled:<id>`）。参照が空なら `None`。
-    pub fn reason(&self) -> Option<String> {
-        match self {
-            ReleaseEvidence::ConfirmedCancel { cancel_id, .. } => {
-                non_blank(cancel_id).map(|id| format!("cancelled:{id}"))
-            }
-            _ => self.binding(),
-        }
-    }
-}
-
-fn non_blank(text: &str) -> Option<String> {
-    (!text.trim().is_empty()).then(|| text.to_owned())
-}
-
-/// 生成予約1件（`attention_generation_admission`）。企画と要求 ID で一意。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reservation {
-    pub project: deck_api::ProjectId,
-    /// 要求 ID。同じ要求の再予約は枠を二重に消費せず、既存の行（結び付け）を上書きしない。
-    pub request_id: String,
-    pub producer: String,
-    pub kind: String,
-    /// 結び付けた起動・判断（`launch:<id>`・`decision:<id>`）。producer が原子的に結べるときだけ予約と同時に
-    /// 固定する。企画内で一意。`None`（結べない）の予約は、どの証跡でも解放できず、巡回が隔離する。
-    pub binding: Option<String>,
-    pub state: ReservationState,
-    pub reserved_at: Timestamp,
-    pub expires_at: Timestamp,
-}
-
-/// 予約の結果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReserveOutcome {
-    /// 新しく枠を取った。
-    Reserved,
-    /// 同じ要求の予約が既にある（枠は増やさない。期限が過ぎていても、隔離されるまで上書きしない）。
-    Existing,
-    /// 同じ要求が隔離中（結果不明）。期限だけでは取り直さない。
-    Quarantined,
-    /// 同じ要求は解放済み。結び付けを上書きして再発行しない（新しい要求 ID で積む）。
-    AlreadyReleased,
-    /// 有効な予約が上限（`max_active`）に達していて、取れなかった。
-    Full,
-}
-
-/// 緊急の証跡の状態。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EmergencyState {
-    /// 判断を提示した。
-    Presented,
-    /// 判断の解決・失効・期限到達で閉じた。
-    Closed,
-}
-
-/// 緊急割込みの検証済みの証跡（`attention_emergency_evidence`）。企画・対象・判断種・前提版で一意。
-/// 原文は複製せず、判断の ID に結ぶ。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EmergencyEvidence {
-    pub project: deck_api::ProjectId,
-    /// 対象（具体的な作業の識別子）。
-    pub target: String,
-    /// 判断種別。
-    pub decision_kind: String,
-    /// 前提版（なければ空文字）。
-    pub premise: String,
-    pub attention: deck_api::AttentionId,
-    /// 検証済みの出所の種別（`human`・`upstream`）。
-    pub source: String,
-    pub deadline: Timestamp,
-    pub verified_at: Timestamp,
-    pub state: EmergencyState,
-}
-
-/// 緊急割込みの判断と同じトランザクションで固定する証跡と監査（[`AttentionPressureStore::commit_emergency`]）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EmergencyWrite {
-    pub evidence: EmergencyEvidence,
-    pub audit: Vec<PressureAudit>,
-}
-
 /// 企画ごとの新ポリシー（注意予算と生成側の背圧、#272）。画面に出る一覧（`StateSnapshot`）には入らないので、
 /// `rev` を進めない。行のない企画は [`deck_api::PressureRecord::default`]（世代0の未設定 observe）。
 pub trait AttentionPressureStore {
@@ -784,64 +648,6 @@ pub trait AttentionPressureStore {
         &self,
         project: &deck_api::ProjectId,
     ) -> Result<Vec<PressureAudit>, StoreError>;
-    /// 生成予約を原子的に取る（1つのトランザクションで「未解放の予約を数える→上限未満なら挿入」）。同じ
-    /// 要求 ID の行がすでにあれば、状態や期限にかかわらず上書きしない（予約中は [`ReserveOutcome::Existing`]、
-    /// 隔離中は [`ReserveOutcome::Quarantined`]、解放済みは [`ReserveOutcome::AlreadyReleased`]）。期限は
-    /// 照合を始める契機にとどめ、解放が確定するまで枠に数え、同じ要求を再発行しない。
-    /// `max_active` は、この企画の未解放の予約の上限（呼ぶ側が実効の上限から未解決数を引いて渡す）。
-    fn reserve_admission(
-        &mut self,
-        reservation: Reservation,
-        max_active: u64,
-        now: Timestamp,
-    ) -> Result<ReserveOutcome, StoreError>;
-    /// 企画の、解放が確定していない予約（`Reserved`・`Quarantined`）。期限を過ぎても、解放するまで含める。
-    /// `now` は呼び出しの互換のために残し、判定には使わない。
-    fn active_reservations(
-        &self,
-        project: &deck_api::ProjectId,
-        now: Timestamp,
-    ) -> Result<Vec<Reservation>, StoreError>;
-    /// 予約を解放する（`Reserved`・`Quarantined` のもの）。証跡は1件が1つの予約に一対一で結び付き、
-    /// 要求 ID が対象と同じで、証跡の結び付けが予約に固定した結び付け（[`Reservation::binding`]）と
-    /// 一致するものだけが有効。参照が空・予約がない・結び付けがない・不一致の証跡が1件でもあれば
-    /// [`StoreError::Conflict`] で全体を戻し、何も解放しない。解放は1つのトランザクションで行う。
-    /// 解放した件数（すでに解放済みのものは数えない）を返す。
-    fn release_reservations(
-        &mut self,
-        project: &deck_api::ProjectId,
-        evidence: &[ReleaseEvidence],
-        at: Timestamp,
-    ) -> Result<usize, StoreError>;
-    /// 結び付け（[`Reservation::binding`]）のない予約（`Reserved`。以前の版が積んだもの）を、期限にかかわらず
-    /// `Quarantined`（結果不明）にする。結び付けを照合できるまで解放も再発行もしない。隔離した要求 ID を返す。
-    fn quarantine_unbound_reservations(
-        &mut self,
-        project: &deck_api::ProjectId,
-    ) -> Result<Vec<String>, StoreError>;
-    /// 期限を過ぎた `Reserved` を `Quarantined`（結果不明）にする。隔離した要求 ID を返す。
-    fn expire_reservations(
-        &mut self,
-        project: &deck_api::ProjectId,
-        now: Timestamp,
-    ) -> Result<Vec<String>, StoreError>;
-    /// 緊急割込みの判断（`events`）・根拠（証跡）・重複キー（企画・対象・判断種・前提版）・監査を、1つの
-    /// トランザクションで固定する。同じ重複キーの提示済みの証跡があれば [`StoreError::Conflict`] で何も書かない。
-    fn commit_emergency(
-        &mut self,
-        at: Timestamp,
-        events: Vec<deck_api::DeckEvent>,
-        write: EmergencyWrite,
-    ) -> Result<Rev, StoreError>;
-    /// 監査だけを足す（設定は触らない）。緊急の否認など、状態を変えない出来事を残す。
-    fn append_pressure_audit(&mut self, audit: Vec<PressureAudit>) -> Result<(), StoreError>;
-    /// 企画の緊急の証跡（記録順）。
-    fn emergency_evidence(
-        &self,
-        project: &deck_api::ProjectId,
-    ) -> Result<Vec<EmergencyEvidence>, StoreError>;
-    /// 緊急の証跡を閉じる（判断の解決・失効・期限到達）。
-    fn close_emergency(&mut self, attention: &deck_api::AttentionId) -> Result<(), StoreError>;
 }
 
 /// 1つのトランザクションで書くもの（[`DeckStore::write`]）。
@@ -854,37 +660,6 @@ pub struct StoreWrite {
     pub moves: Vec<BoardMove>,
     /// 再送の鍵を持つ要求なら、鍵と応答。
     pub response: Option<IdempotentResponse>,
-    /// この書き込みで作る判断（`AttentionOpened`）に結び付いた予約の解放（#272）。生成側が企画・要求 ID・
-    /// 判断の ID を渡し、同じトランザクションで、企画・要求 ID・結び付け（`decision:<id>`）が全部一致する
-    /// 予約1件だけを解放する。この書き込みが作らない判断、予約がない、結び付けの不一致は
-    /// [`StoreError::Conflict`] で全体を戻す（判断も記録しない）。渡さなければ、どの予約も解放しない。
-    pub releases: Vec<ReservationRelease>,
-}
-
-/// 判断の作成と同じ書き込みで解放する予約1件（[`StoreWrite::releases`]）。判断の ID だけでは解放先が
-/// 決まらない（結び付けは企画内で一意で、別の企画が同じ結び付けを持てる）ので、企画と要求 ID を必ず持つ。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReservationRelease {
-    pub project: deck_api::ProjectId,
-    pub request_id: String,
-    pub decision: deck_api::AttentionId,
-}
-
-/// 1件の判断に添える解放指定は最大1件。同じ判断 ID を複数の指定（別企画・別要求 ID）が名指すと、
-/// 1件の判断で複数の予約を解放できてしまうので、取引全体を `Conflict` で戻す。
-pub(crate) fn reject_duplicate_release_decisions(
-    releases: &[crate::ReservationRelease],
-) -> Result<(), StoreError> {
-    let mut seen = std::collections::HashSet::new();
-    if releases
-        .iter()
-        .all(|release| seen.insert(&release.decision))
-    {
-        return Ok(());
-    }
-    Err(StoreError::Conflict(
-        "1件の判断に添える予約の解放指定は1件まで（同じ判断 ID の指定が重複している）".into(),
-    ))
 }
 
 /// Track の出所の記録1つ（[`DeckStore::write_with_records`]、#319）。
@@ -1059,7 +834,6 @@ pub trait DeckStore:
                 events,
                 moves: Vec::new(),
                 response: Some(IdempotentResponse { key, response }),
-                releases: Vec::new(),
             },
         )
     }

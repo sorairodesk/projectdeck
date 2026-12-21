@@ -53,8 +53,6 @@ use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
 
 use super::dot_writes::{adopted_work, starts_without_approval};
-use super::pressure_admit::NewWorkRequest;
-use super::pressure_policy::{AdmissionEffect, PriorityState};
 use super::{
     Service, calibration, dot_questions, is_ended, lock, stall_watch, track_order, tracks,
 };
@@ -432,11 +430,8 @@ impl Service {
         let state = lock(&self.inner).store.state()?;
         let now = self.clock.now();
         let waiting = self.waiting_todo(&state);
-        // 新ポリシー（#272）の段の入った時刻を、最新の実測に合わせ、結べない生成予約を隔離する（解放はしない）。
-        // ここでの旧い開始ゲートの判定は変えない。
+        // 新ポリシー（#272）の段の入った時刻を、最新の実測に合わせる。ここでの旧い開始ゲートの判定は変えない。
         self.tick_pressure_locked(&state, now);
-        // 新ポリシーの入場に使う、閉じた判断待ち。`todo_notices` のロックを取る前に読む（ロックの順序）。
-        let closed = self.pressure_closed();
         let counts = open_attention_by_project(&state);
         let limit_of = |project: &ProjectId| hold_limit(&state, project);
         let held: BTreeMap<&ProjectId, usize> = counts
@@ -525,45 +520,8 @@ impl Service {
                 if due.is_empty() {
                     continue;
                 }
-                // 新ポリシー（#272）の入場の判定（observe まで）。新しい測定に失敗しても警告だけにし、通知候補は
-                // 落とさない（既存の上限・通知条件はそのまま適用する）。
-                let mut now_tracks: Vec<&Track> = Vec::new();
-                let mut rest = 0;
-                // この経路は予約を起動・判断に結べないので、新ポリシーは observe（警告だけ）までで、
-                // 新しい停止も1巡回1件の制限も作らない（設計 v2.7 §5.1）。既存の開始ゲートは上で維持している。
-                let per_patrol = MAX_TRACKS;
-                for track in due {
-                    if now_tracks.len() >= per_patrol.min(MAX_TRACKS) {
-                        rest += 1;
-                        continue;
-                    }
-                    let request = NewWorkRequest {
-                        request_id: track.id.0.clone(),
-                        priority: track
-                            .priority
-                            .map_or(PriorityState::Unknown, PriorityState::Known),
-                    };
-                    let admitted = closed.as_ref().map_err(Clone::clone).and_then(|closed| {
-                        self.admit_new_work_locked(&state, closed, project, &request, now)
-                    });
-                    match admitted {
-                        Ok(admission) if admission.effect != AdmissionEffect::Held => {
-                            now_tracks.push(track);
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            eprintln!(
-                                "deck-service: 企画 {project} の Track {} の新ポリシーの入場を判定できない（警告のみ。通知は既存の条件で続ける）: {error}",
-                                track.id
-                            );
-                            now_tracks.push(track);
-                        }
-                    }
-                }
-                if now_tracks.is_empty() {
-                    continue;
-                }
-                for track in &now_tracks {
+                let (now_tracks, rest) = due.split_at(due.len().min(MAX_TRACKS));
+                for track in now_tracks {
                     notices.file.tracks.insert(track.id.clone(), now);
                 }
                 notices.file.sent.insert(dot.clone(), now);
@@ -578,7 +536,7 @@ impl Service {
                     .held
                     .remove(*project)
                     .map(|hold| (counts.get(*project).copied().unwrap_or(0), hold.limit));
-                sent.push((dot, notice_text(&listed, rest, released)));
+                sent.push((dot, notice_text(&listed, rest.len(), released)));
             }
             if changed {
                 notices.save();

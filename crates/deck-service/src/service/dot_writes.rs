@@ -777,7 +777,6 @@ impl Service {
             let rev = inner.store.write_with_records(
                 now,
                 StoreWrite {
-                    releases: Vec::new(),
                     events,
                     moves,
                     response: None,
@@ -1516,7 +1515,6 @@ impl Service {
         let rev = inner.store.write_with_records(
             now,
             StoreWrite {
-                releases: Vec::new(),
                 events,
                 moves,
                 response,

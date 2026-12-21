@@ -639,7 +639,6 @@ impl Service {
             let rev = inner.store.write_with_records(
                 now,
                 deck_store::StoreWrite {
-                    releases: Vec::new(),
                     events,
                     moves,
                     response: None,

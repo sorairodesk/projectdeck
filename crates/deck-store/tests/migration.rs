@@ -881,25 +881,6 @@ fn v41_to_v42_adds_the_pressure_tables_without_touching_the_legacy_limits() {
         "行がなければ世代0の未設定 observe"
     );
     assert_eq!(store.pressure_audit(&project).unwrap(), Vec::new());
-    // 生成予約と緊急の証跡の表も、V41 からの移行で使える。
-    let now = at2();
-    assert!(store.active_reservations(&project, now).unwrap().is_empty());
-    assert!(store.emergency_evidence(&project).unwrap().is_empty());
-    let reservation = deck_store::Reservation {
-        project: project.clone(),
-        request_id: "t1".into(),
-        producer: "todo_notice".into(),
-        kind: "low_priority".into(),
-        binding: Some("launch:run-t1".into()),
-        state: deck_store::ReservationState::Reserved,
-        reserved_at: now,
-        expires_at: Timestamp::from_unix_secs(now.unix_secs() + 60).unwrap(),
-    };
-    assert_eq!(
-        store.reserve_admission(reservation, 3, now).unwrap(),
-        deck_store::ReserveOutcome::Reserved
-    );
-    assert_eq!(store.active_reservations(&project, now).unwrap().len(), 1);
     let record = deck_api::PressureRecord {
         generation: 1,
         ..Default::default()

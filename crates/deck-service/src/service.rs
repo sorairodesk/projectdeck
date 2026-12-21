@@ -103,7 +103,6 @@ mod lane_plan;
 mod measurement;
 mod pressure;
 mod pressure_access;
-mod pressure_admit;
 mod pressure_policy;
 mod projects;
 mod reports;
@@ -135,9 +134,6 @@ mod worktree_hooks;
 
 pub use pressure::PressureReply;
 pub use pressure_access::Principal;
-pub use pressure_admit::{
-    EMERGENCY_WINDOW_SECS, EmergencyCandidate, EmergencyOutcome, EmergencySource, NotEmergency,
-};
 pub use pressure_policy::{Admission, AdmissionBasis, AdmissionEffect, PriorityState};
 pub(crate) use ui_pick::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, url_origin};
 
@@ -1140,20 +1136,6 @@ impl Service {
         self.publish(inner, rev, count)
     }
 
-    /// 緊急割込みの判断（と全体の流れの行）・根拠・重複キー・監査を、1つのトランザクションで記録して配る。
-    pub(crate) fn record_emergency(
-        &self,
-        inner: &mut Inner,
-        at: Timestamp,
-        events: Vec<DeckEvent>,
-        write: deck_store::EmergencyWrite,
-    ) -> Result<(), StoreError> {
-        let batch = batch(inner, at, events)?;
-        let count = batch.len();
-        let rev = inner.store.commit_emergency(at, batch, write)?;
-        self.publish(inner, rev, count)
-    }
-
     /// 記録した `count` 件（最後が `rev`）を配る。保存が上書きする値（`TimelineEntry` の `rev` など）が
     /// あるので、記録したものを読み返す。
     fn publish(&self, inner: &Inner, rev: Rev, count: usize) -> Result<(), StoreError> {
@@ -1428,7 +1410,6 @@ impl Service {
             let rev = inner.store.write(
                 now,
                 StoreWrite {
-                    releases: Vec::new(),
                     events,
                     moves,
                     response: None,

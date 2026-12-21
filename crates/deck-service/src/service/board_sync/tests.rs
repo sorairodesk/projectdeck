@@ -205,7 +205,6 @@ impl Harness {
             .write(
                 now,
                 StoreWrite {
-                    releases: Vec::new(),
                     events: vec![DeckEvent::TrackUpdated(track)],
                     moves,
                     response: None,

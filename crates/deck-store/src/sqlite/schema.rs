@@ -927,13 +927,6 @@ ALTER TABLE session_launches ADD COLUMN claude_default_login INTEGER;
 /// - `attention_settings_idempotency`：設定 API の成功済みの応答の控え。設定・世代・監査と同じ
 ///   トランザクションで確定する。
 /// - `attention_pressure_audit`：設定変更の監査。主体・世代・要点だけを持つ。
-///
-/// - `attention_generation_admission`：生成予約。企画＋要求 ID で一意。結び付け（`binding`）は企画内で一意
-///   （部分一意索引）。未解放の予約（`reserved`・`quarantined`。期限は照合の契機にとどめ、解放が確定するまで
-///   数える）が `reserved_count` で、`admission_count = open_count + reserved_count`。結び付けのない予約は
-///   巡回が隔離し、証跡では解放できない。現在の実運用の producer は新しく積まない。
-/// - `attention_emergency_evidence`：緊急割込みの検証済みの証跡。企画・対象・判断種・前提版で一意（重複抑止）。
-///   原文は複製せず、判断の ID に結ぶ。
 const V42: &str = "
 CREATE TABLE attention_pressure_policy (
     project TEXT PRIMARY KEY,
@@ -978,34 +971,6 @@ CREATE TABLE attention_pressure_audit (
     detail TEXT NOT NULL
 );
 CREATE INDEX attention_pressure_audit_by_project ON attention_pressure_audit(project, seq);
-CREATE TABLE attention_generation_admission (
-    project TEXT NOT NULL,
-    request_id TEXT NOT NULL,
-    producer TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    binding TEXT,
-    state TEXT NOT NULL,
-    release_reason TEXT,
-    reserved_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
-    released_at INTEGER,
-    PRIMARY KEY (project, request_id)
-);
-CREATE UNIQUE INDEX attention_generation_admission_binding
-    ON attention_generation_admission(project, binding) WHERE binding IS NOT NULL;
-CREATE TABLE attention_emergency_evidence (
-    project TEXT NOT NULL,
-    target TEXT NOT NULL,
-    decision_kind TEXT NOT NULL,
-    premise TEXT NOT NULL,
-    attention TEXT NOT NULL,
-    source TEXT NOT NULL,
-    deadline INTEGER NOT NULL,
-    verified_at INTEGER NOT NULL,
-    state TEXT NOT NULL,
-    PRIMARY KEY (project, target, decision_kind, premise)
-);
-CREATE INDEX attention_emergency_evidence_by_attention ON attention_emergency_evidence(attention);
 ";
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。

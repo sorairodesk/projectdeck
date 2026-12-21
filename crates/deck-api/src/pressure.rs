@@ -1,7 +1,7 @@
 //! 注意予算と生成側の背圧（#272、設計 v2.7）の型。
 //!
 //! - 新規制御の既定は observe（計測と警告のみ）。enforce は企画ごとに利用者が選んだときだけ。
-//! - 合成の点数は持たない。段は実測の `admission_count`（未解決＋予約）と、利用者が決めた発火値・解除値で決まる。
+//! - 合成の点数は持たない。段は実測の `admission_count`（今は未解決と同じ。予約は未接続）と、利用者が決めた発火値・解除値で決まる。
 //! - 設定の企画キーは `project: ProjectId`（JSON 文字列）に統一する。`project_id` という別名は受けない。
 //! - このファイルの型は `#[typeshare]` を付けない（Web・MCP・CLI・Swift は本 Issue の対象外で、共通の接続契約
 //!   だけを JSON Schema と見本で定める）。
@@ -359,8 +359,6 @@ pub enum ReasonCode {
     GeneratorNotSupported,
     MeasurementUnavailable,
     HoldLimitChangedReconfirm,
-    EmergencyBypass,
-    EmergencyNotVerified,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -377,7 +375,6 @@ pub enum ReasonScope {
 pub enum ReasonEffect {
     Warn,
     Hold,
-    Bypass,
     Info,
 }
 
@@ -400,8 +397,6 @@ pub enum ReleaseAction {
     RevalidateMeasurement,
     VerifyGenerator,
     ReconfirmPolicy,
-    EmergencyEnd,
-    EmergencyReverify,
 }
 
 /// 解除条件。プログラムが使うのは構造化欄で、`text` は表示用。

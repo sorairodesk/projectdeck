@@ -235,8 +235,6 @@ impl DeckStore for SqliteStore {
             }
         }
         let rev = apply_events(&tx, at, &write.events)?;
-        // 判断の作成と同じ取引で、生成側が渡した企画・要求 ID・判断の ID が全部一致する予約だけを解放する（#272）。
-        attention_pressure::release_with_decisions(&tx, at, &write.events, &write.releases)?;
         board::enqueue(&tx, at, &write.moves)?;
         if let Some(IdempotentResponse { key, response }) = &write.response {
             tx.execute(

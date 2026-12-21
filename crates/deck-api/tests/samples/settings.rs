@@ -440,7 +440,7 @@ fn pressure_response() -> AttentionPressureResponse {
             }),
             action: None,
             expires_at: None,
-            text: "判断待ち＋予約が 3 件以下になれば再判定".into(),
+            text: "判断待ちが 3 件以下になれば再判定".into(),
         },
     };
     let not_supported = PressureReason {

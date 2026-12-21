@@ -9,11 +9,10 @@
 //!   監査には主体の `id` を使い、再送では保存した応答の範囲を今の閲覧権限で確かめ直してから返す。
 //! - 競合：設定の世代と実効旧上限は、読んだ値をそのまま保存のトランザクションに渡し、そこで照合する
 //!   （`PressureCommit::expect`）。読んだあとに変わっていれば何も書かない。
-//! - 生成の予約：接続した producer は、Dot への Todo の Track の知らせ（`todo_notice`）だけで、この経路は
-//!   起動・判断の ID に結べないので予約を新しく積まない（`pressure_admit.rs`）。以前の版が積んだ予約は隔離して
-//!   解放せず、`reserved_count`（有効＋隔離中）と `admission_count` に入る。調査・探索（survey）、
-//!   Track の自動開始、同時稼働数の上限は未接続（`not_supported`）で、初回生成の件数と同時稼働数は欠測。
-//!   緊急割込みは `pressure_admit.rs` の `Service::present_emergency`。
+//! - 生成経路への接続：どの生成経路も、まだ新ポリシーで生成を止める機能につながっていない。`enforce` は
+//!   選べず（422）、応答も止める効果を返さない。計測（observe）だけが動く。`admission_count` は
+//!   `open_count` と同じで、`reserved_count` は常に 0。調査・探索（survey）、Track の自動開始、同時稼働数の
+//!   上限は未接続（`not_supported`）で、初回生成の件数と同時稼働数は欠測。
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -168,7 +167,6 @@ impl Service {
         closed: &[AttentionItem],
         project: &ProjectId,
         now: Timestamp,
-        reserved: u64,
     ) -> Measured {
         let offset = lock(&self.attention_digest).offset(now);
         let today = day_start(now, offset);
@@ -180,10 +178,9 @@ impl Service {
             .unwrap_or_default();
         let open = u64::try_from(open_items.len()).unwrap_or(u64::MAX);
         let open_count = complete(open, MetricUnit::Count);
-        // 有効な生成予約（enforce のとき接続した producer が積んだ枠）。判断に変換したら解放するので、
-        // 同じ枠を未解決と二重には数えない。
-        let reserved_count = complete(reserved, MetricUnit::Count);
-        let admission = open.saturating_add(reserved);
+        // 生成予約はまだ作らないので、常に 0。判定に使う件数は未解決だけ。
+        let reserved_count = complete(0, MetricUnit::Count);
+        let admission = open;
         let oldest = open_items.iter().map(|item| item.created_at).min();
         let oldest_open_age_s = match oldest {
             None => MetricReading {
@@ -327,7 +324,7 @@ impl Service {
                     threshold: Some(threshold(CompareOp::Lte, release)),
                     action: None,
                     expires_at: None,
-                    text: format!("判断待ち＋予約が {release} 件以下になれば再判定"),
+                    text: format!("判断待ちが {release} 件以下になれば再判定"),
                 },
             });
         }
@@ -510,35 +507,6 @@ impl Service {
         }
     }
 
-    /// 企画の有効な生成予約の数。
-    fn reserved_of(&self, project: &ProjectId, now: Timestamp) -> Result<u64, PressureFailure> {
-        let active = lock(&self.inner)
-            .store
-            .active_reservations(project, now)
-            .map_err(store)?;
-        Ok(u64::try_from(active.len()).unwrap_or(u64::MAX))
-    }
-
-    /// 応答に、有効な緊急割込み（`emergency_bypass`）の理由を足して組み立てる。
-    fn build_pressure_response(
-        connected: bool,
-        store: &dyn deck_store::DeckStore,
-        project: &ProjectId,
-        record: &PressureRecord,
-        state: &StoredState,
-        measured: &Measured,
-        now: Timestamp,
-    ) -> Result<AttentionPressureResponse, PressureFailure> {
-        let mut response =
-            Self::pressure_response(connected, project, record, state, measured, now);
-        response
-            .reasons
-            .extend(super::pressure_admit::emergency_reasons(
-                store, state, project, now,
-            )?);
-        Ok(response)
-    }
-
     /// `GET /v2/attention-pressure?project=…`。副作用なし。段の入った時刻は保存済みの値から計算するだけで、
     /// 保存しない。企画の閲覧権限が要る。
     pub fn attention_pressure(
@@ -555,21 +523,18 @@ impl Service {
             .pressure_record(project)
             .map_err(store)?
             .unwrap_or_default();
-        let reserved = self.reserved_of(project, now)?;
-        let measured = self.measure_pressure(&state, &closed, project, now, reserved);
+        let measured = self.measure_pressure(&state, &closed, project, now);
         let hold_limit = effective_hold_limit(&state, project);
         let mut shown = record;
         shown.since = next_since(&shown, hold_limit, measured.admission, now);
-        let inner = lock(&self.inner);
-        Self::build_pressure_response(
+        Ok(Self::pressure_response(
             self.pressure_enforcement_connected(),
-            &*inner.store,
             project,
             &shown,
             &state,
             &measured,
             now,
-        )
+        ))
     }
 
     /// `GET /v2/attention-pressure/{project}/policy`。保存状態と、強い `ETag`。企画の閲覧権限が要る。
@@ -681,26 +646,17 @@ impl Service {
             next.generation = current.generation + 1;
         }
         let now = self.clock.now();
-        let reserved = u64::try_from(
-            inner
-                .store
-                .active_reservations(project, now)
-                .map_err(store)?
-                .len(),
-        )
-        .unwrap_or(u64::MAX);
-        let measured = self.measure_pressure(&state, &closed, project, now, reserved);
+        let measured = self.measure_pressure(&state, &closed, project, now);
         next.since = next_since(&next, hold_limit, measured.admission, now);
 
-        let response = Self::build_pressure_response(
+        let response = Self::pressure_response(
             self.pressure_enforcement_connected(),
-            &*inner.store,
             project,
             &next,
             &state,
             &measured,
             now,
-        )?;
+        );
         let body = serde_json::to_string(&response)
             .map_err(|error| unavailable(format!("応答を作れない: {error}")))?;
         let headers = BTreeMap::from([("etag".to_owned(), etag(project, next.generation))]);
@@ -949,8 +905,7 @@ impl Service {
     }
 
     /// 任意生成の入場の判定（`kind` と、経路が確定した優先度）。enforce の実効段、observe の参考の段から
-    /// 保留・警告・許可と理由の種類を返す。予約は積まない（積むのは接続した producer の入場、
-    /// `Service::admit_new_work_locked`）。
+    /// 保留・警告・許可と理由の種類を返す。予約は積まない。
     pub fn pressure_admission(
         &self,
         project: &ProjectId,
@@ -976,7 +931,6 @@ impl Service {
     }
 
     /// 定期の処理から、全企画の段の入った時刻を最新の実測に合わせて保存する（設定世代は進めない）。
-    /// あわせて、起動・判断に結べない生成予約を隔離し（解放はしない）、終わった緊急の証跡を閉じる。
     /// `runtime` のロックを持ったまま呼ぶ。失敗は記録するだけで、既存の処理を止めない。
     pub(super) fn tick_pressure_locked(&self, state: &StoredState, now: Timestamp) {
         let result = (|| -> Result<(), PressureFailure> {
@@ -985,14 +939,12 @@ impl Service {
                 .closed_attention_by_policy(false, STATS_CLOSED_LIMIT)
                 .map_err(store)?;
             for project in state.projects.iter().map(|p| &p.id) {
-                self.release_stale_admissions(state, project, now)?;
                 let mut inner = lock(&self.inner);
                 let Some(record) = inner.store.pressure_record(project).map_err(store)? else {
                     continue;
                 };
                 drop(inner);
-                let reserved = self.reserved_of(project, now)?;
-                let measured = self.measure_pressure(state, &closed, project, now, reserved);
+                let measured = self.measure_pressure(state, &closed, project, now);
                 let hold_limit = effective_hold_limit(state, project);
                 let mut next = record.clone();
                 next.since = next_since(&record, hold_limit, measured.admission, now);

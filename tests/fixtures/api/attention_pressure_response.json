@@ -132,7 +132,7 @@
         "expires_at": null,
         "kind": "metric",
         "metric": "admission_count",
-        "text": "判断待ち＋予約が 3 件以下になれば再判定",
+        "text": "判断待ちが 3 件以下になれば再判定",
         "threshold": {
           "op": "lte",
           "value": 3

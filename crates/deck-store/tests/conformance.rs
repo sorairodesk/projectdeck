@@ -1629,7 +1629,6 @@ fn board_outbox_matches_and_drops_stale_results() {
             .write(
                 at(10),
                 StoreWrite {
-                    releases: Vec::new(),
                     events: vec![DeckEvent::TrackUpdated(sample_track())],
                     moves: vec![
                         mv(&two, &issue, Column::InProgress),
@@ -1683,7 +1682,6 @@ fn board_outbox_matches_and_drops_stale_results() {
         let failed = store.write(
             at(14),
             StoreWrite {
-                releases: Vec::new(),
                 events: vec![track_with("tr-other", &[127])],
                 moves: vec![mv(&two, &issue, Column::Idea)],
                 response: None,
@@ -2033,108 +2031,5 @@ fn track_columns_start_with_the_column_before_the_period() {
             (at(20), "a".into(), Column::Preview),
             (at(20), "b".into(), Column::Todo),
         ]
-    );
-}
-
-/// 判断の作成と予約の解放を同じ書き込みに結ぶ規則（#272）が、本物と MemoryStore で同じであること。
-/// 解放先は、生成側が渡す企画・要求 ID と判断の ID が全部一致する1件だけ。同じ結び付けを2企画が
-/// 持てるので、判断の ID だけでは解放先を決めない。
-fn release_script<S: deck_store::DeckStore>(store: &mut S) -> Vec<String> {
-    use deck_store::{
-        Reservation, ReservationRelease, ReservationState, ReserveOutcome, StoreWrite,
-    };
-    let (a, b) = (ProjectId("a".into()), ProjectId("b".into()));
-    let reserve = |project: &ProjectId, request: &str, decision: &str| Reservation {
-        project: project.clone(),
-        request_id: request.into(),
-        producer: "todo_notice".into(),
-        kind: "low_priority".into(),
-        binding: Some(format!("decision:{decision}")),
-        state: ReservationState::Reserved,
-        reserved_at: at(1),
-        expires_at: at(1000),
-    };
-    let mut log = Vec::new();
-    for project in [&a, &b] {
-        let outcome = store.reserve_admission(reserve(project, "r1", "d1"), 5, at(1));
-        log.push(format!("reserve {project:?}: {outcome:?}"));
-    }
-    let release = |project: &ProjectId, request: &str, decision: &str| StoreWrite {
-        events: vec![DeckEvent::AttentionOpened(attention(decision))],
-        releases: vec![ReservationRelease {
-            project: project.clone(),
-            request_id: request.into(),
-            decision: AttentionId(decision.into()),
-        }],
-        ..StoreWrite::default()
-    };
-    // 所属が違う要求 ID・この書き込みが作らない判断は、何も書かずに断る。
-    log.push(format!(
-        "foreign request: {:?}",
-        store.write(at(2), release(&a, "nope", "d1"))
-    ));
-    let mut stray = release(&a, "r1", "d1");
-    stray.events = vec![DeckEvent::AttentionOpened(attention("other"))];
-    log.push(format!("not created here: {:?}", store.write(at(3), stray)));
-    // 1件の判断に2企画の有効な解放指定を添えると、どちらも通さず全体を戻す。
-    let mut twice = release(&a, "r1", "d1");
-    twice.releases.push(ReservationRelease {
-        project: b.clone(),
-        request_id: "r1".into(),
-        decision: AttentionId("d1".into()),
-    });
-    log.push(format!("two releases: {:?}", store.write(at(3), twice)));
-    log.push(format!(
-        "rev after refusals: {:?}",
-        store.state().map(|s| s.rev)
-    ));
-    // 企画 a を名指すと a の予約だけが解放され、b の同じ結び付けは残る。
-    for project in [&a, &b] {
-        let active = store.active_reservations(project, at(3)).map(|v| v.len());
-        log.push(format!("after refusals {project:?}: {active:?}"));
-    }
-    log.push(format!(
-        "release a: {:?}",
-        store.write(at(4), release(&a, "r1", "d1"))
-    ));
-    for project in [&a, &b] {
-        let active = store.active_reservations(project, at(5)).map(|v| {
-            v.iter()
-                .map(|r| (r.request_id.clone(), r.state.clone()))
-                .collect::<Vec<_>>()
-        });
-        log.push(format!("active {project:?}: {active:?}"));
-    }
-    // 解放済みの要求は、別の結び付けで積み直せない。
-    let again = store.reserve_admission(reserve(&a, "r1", "d9"), 5, at(6));
-    log.push(format!("reissue: {again:?}"));
-    assert_eq!(again, Ok(ReserveOutcome::AlreadyReleased));
-    log
-}
-
-#[test]
-fn a_decision_write_releases_only_the_named_projects_reservation_in_both_stores() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
-    let mut memory = MemoryStore::default();
-    let from_sqlite = release_script(&mut sqlite);
-    let from_memory = release_script(&mut memory);
-    assert_eq!(from_sqlite, from_memory);
-    let all = from_memory.join("\n");
-    assert!(all.contains("foreign request: Err(Conflict"), "{all}");
-    assert!(all.contains("not created here: Err(Conflict"), "{all}");
-    assert!(all.contains("two releases: Err(Conflict"), "{all}");
-    assert!(
-        all.contains(r#"active ProjectId("b"): Ok([("r1", Reserved)])"#),
-        "別企画の同じ結び付けは残る: {all}"
-    );
-    assert!(all.contains(r#"active ProjectId("a"): Ok([])"#), "{all}");
-    assert!(
-        all.contains(r#"after refusals ProjectId("a"): Ok(1)"#),
-        "{all}"
-    );
-    assert!(
-        all.contains(r#"after refusals ProjectId("b"): Ok(1)"#),
-        "{all}"
     );
 }
