@@ -92,6 +92,7 @@ impl Fixture {
     }
 
     /// 説明パックの移行を知らない前の版のコードで開く。
+    #[cfg(feature = "decision_explanation_ordinary_enrollment")]
     fn open_as_previous_version(&self) -> Result<SqliteStore, StoreError> {
         SqliteStore::create_up_to_version(self.location(), BEFORE_EXPLANATION)
     }
