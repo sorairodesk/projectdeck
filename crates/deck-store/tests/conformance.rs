@@ -2033,3 +2033,92 @@ fn track_columns_start_with_the_column_before_the_period() {
         ]
     );
 }
+
+/// 設定 API の応答の控え（#272）：同じ主体・経路・企画・キーの控えがすでにあれば、2回目の確定は全体が
+/// 失敗し、設定・旧設定・監査・控えのどれも変わらない。本物と MemoryStore で同じであること。
+#[test]
+fn a_second_commit_with_the_same_settings_reply_key_fails_whole_in_both_stores() {
+    use deck_store::{PressureAudit, PressureCommit, SettingsIdempotency};
+
+    fn scenario(store: &mut dyn DeckStore) -> Vec<String> {
+        let project = ProjectId("p".into());
+        let commit = |generation: u64, hold: u32, operation: &str| PressureCommit {
+            project: project.clone(),
+            record: PressureRecord {
+                generation,
+                ..Default::default()
+            },
+            legacy: Some(Some((hold, None))),
+            idempotency: Some(SettingsIdempotency {
+                principal: "u".into(),
+                route: "PUT".into(),
+                project: project.clone(),
+                key: IdempotencyKey("k".into()),
+                fingerprint: format!("fp{generation}"),
+                status: 200,
+                headers: "{}".into(),
+                body: format!("body{generation}"),
+            }),
+            audit: vec![PressureAudit {
+                at: at(1),
+                project: project.clone(),
+                operation: operation.into(),
+                principal: "u".into(),
+                generation,
+                detail: String::new(),
+            }],
+            at: at(1),
+            expect: None,
+        };
+        let mut log = Vec::new();
+        store.commit_pressure(commit(1, 6, "first")).unwrap();
+        // 2回目：同じキー。Io（主キー違反）で全体が失敗する。
+        let second = store.commit_pressure(commit(2, 7, "second"));
+        log.push(format!(
+            "second is Io: {}",
+            matches!(second, Err(StoreError::Io(_)))
+        ));
+        log.push(format!(
+            "{:?}",
+            store
+                .pressure_record(&project)
+                .unwrap()
+                .map(|r| r.generation)
+        ));
+        log.push(format!(
+            "{:?}",
+            store
+                .state()
+                .unwrap()
+                .attention_limits
+                .iter()
+                .map(|l| l.hold_limit)
+                .collect::<Vec<_>>()
+        ));
+        log.push(format!(
+            "{:?}",
+            store
+                .pressure_audit(&project)
+                .unwrap()
+                .iter()
+                .map(|a| a.operation.clone())
+                .collect::<Vec<_>>()
+        ));
+        let saved = store
+            .settings_idempotency("u", "PUT", &project, &IdempotencyKey("k".into()))
+            .unwrap()
+            .map(|r| r.body);
+        log.push(format!("{saved:?}"));
+        log
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let from_sqlite = scenario(&mut SqliteStore::open(location(dir.path())).unwrap());
+    let from_memory = scenario(&mut MemoryStore::default());
+    assert_eq!(from_sqlite, from_memory);
+    assert_eq!(from_memory[0], "second is Io: true");
+    assert_eq!(from_memory[1], "Some(1)");
+    assert_eq!(from_memory[2], "[6]");
+    assert_eq!(from_memory[3], r#"["first"]"#);
+    assert_eq!(from_memory[4], r#"Some("body1")"#);
+}

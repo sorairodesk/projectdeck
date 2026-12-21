@@ -755,6 +755,20 @@ impl AttentionPressureStore for MemoryStore {
                 )));
             }
         }
+        // 同じ主体・経路・企画・キーの控えがすでにあれば、SQLite の主キー違反と同じく、全体を何も変えずに失敗させる。
+        if let Some(saved) = &commit.idempotency
+            && self.settings_responses.contains_key(&(
+                saved.principal.clone(),
+                saved.route.clone(),
+                saved.project.clone(),
+                saved.key.clone(),
+            ))
+        {
+            return Err(StoreError::Io(
+                "UNIQUE constraint failed: attention_settings_idempotency.principal, attention_settings_idempotency.route, attention_settings_idempotency.project, attention_settings_idempotency.key"
+                    .into(),
+            ));
+        }
         self.pressure.insert(commit.project.clone(), commit.record);
         match commit.legacy {
             Some(Some((hold_limit, daily_target))) => {

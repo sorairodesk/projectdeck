@@ -4982,7 +4982,7 @@ async fn an_irreversible_ask_without_a_rollback_is_never_passed_and_is_asked_aga
     );
 }
 
-// ---- #272：止める機能につながっていないので、Todo の知らせは enforce を選べても止まらない ----
+// ---- #272：止める機能につながるまで enforce は 422 で、Todo の知らせは未解決の数の既存ゲートだけで決まる ----
 
 async fn adopt_two_todo_tracks(h: &Harness) {
     for issue in [1, 2] {
