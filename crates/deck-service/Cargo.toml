@@ -44,6 +44,8 @@ rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
+# 保存の途中で失敗する形（トリガー）を SQLite に仕込む試験（deck-store の試験と同じ設定）。
+rusqlite = { version = "0.41", features = ["bundled"] }
 # アイコンの登録の試験で送る PNG を作る（deck-store が使うのと同じ crate）。
 image = { version = "0.25", default-features = false, features = ["png"] }
 # 30秒ごとのコメント行を、時計を進めて確かめる。

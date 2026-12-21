@@ -2376,3 +2376,250 @@ async fn a_hold_limit_changed_by_an_older_version_needs_reconfirmation_read_with
     assert_eq!(found[0].generation, saved_generation + 1);
     assert_eq!(found[0].principal, "service");
 }
+
+// ---- #272 修正（Codex 第1回）：拒否・失敗した要求は、互換処理だけを保存しない ----
+
+const LEGACY_ROUTE: &str = "POST /v2/attention-limits";
+
+/// 確認して保存したあと、前の版（V41）が旧上限を 12 に変えた保存先（見回りは、まだ走っていない）。
+struct Downgraded {
+    _dir: tempfile::TempDir,
+    location: StoreLocation,
+    saved_generation: u64,
+    old_tag: String,
+}
+
+async fn downgraded() -> Downgraded {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let (old_tag, saved_generation) = {
+        let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+        h.service.poll_works().unwrap();
+        apply(
+            &h,
+            &with(Mode::Observe, "c", |r| {
+                r.confirmed_hold_limit = Patch::Value(10);
+                r.l1_trigger = Patch::Value(5);
+            }),
+        )
+        .await;
+        let (snap, tag) = snapshot(&h).await;
+        (tag, snap.config_generation)
+    };
+    let mut previous = SqliteStore::create_up_to_version(location.clone(), 41).unwrap();
+    previous
+        .set_attention_limit(&project(), Some((12, None)), at(T0))
+        .unwrap();
+    drop(previous);
+    Downgraded {
+        _dir: dir,
+        location,
+        saved_generation,
+        old_tag,
+    }
+}
+
+impl Downgraded {
+    fn harness(&self) -> Harness {
+        let h = harness_with(SqliteStore::open(self.location.clone()).unwrap());
+        h.service.poll_works().unwrap();
+        h
+    }
+
+    /// 保存されている世代・再確認待ち・監査の操作名（開き直して読む）。
+    fn stored(&self) -> (u64, bool, Vec<String>) {
+        let store = SqliteStore::open(self.location.clone()).unwrap();
+        let record = store.pressure_record(&project()).unwrap().unwrap();
+        let operations = store
+            .pressure_audit(&project())
+            .unwrap()
+            .into_iter()
+            .map(|a| a.operation)
+            .collect();
+        (
+            record.generation,
+            record.needs_hold_limit_confirmation,
+            operations,
+        )
+    }
+
+    fn reply_saved(&self, route: &str, key: &str) -> bool {
+        SqliteStore::open(self.location.clone())
+            .unwrap()
+            .settings_idempotency("local", route, &project(), &IdempotencyKey(key.into()))
+            .unwrap()
+            .is_some()
+    }
+
+    fn assert_untouched(&self) {
+        assert_eq!(
+            self.stored(),
+            (self.saved_generation, false, vec!["set_policy".to_owned()]),
+            "互換処理だけが保存されていない"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_enforce_put_refused_after_a_foreign_limit_change_saves_nothing() {
+    let d = downgraded().await;
+    {
+        let h = d.harness();
+        let (snap, tag) = snapshot(&h).await;
+        assert!(snap.needs_hold_limit_confirmation);
+        let body = with(Mode::Enforce, "e", |r| {
+            r.confirmed_hold_limit = Patch::Value(12)
+        });
+        refuse(
+            put(&h, Some(&tag), &body).await,
+            PressureErrorCode::InvalidPressurePolicy,
+        )
+        .await;
+    }
+    d.assert_untouched();
+    assert!(!d.reply_saved(POLICY_ROUTE, "e"));
+}
+
+#[tokio::test]
+async fn a_put_refused_for_if_match_or_for_its_body_saves_nothing_after_a_foreign_limit_change() {
+    let d = downgraded().await;
+    {
+        let h = d.harness();
+        let (_, tag) = snapshot(&h).await;
+        let observe = with(Mode::Observe, "n", |r| r.l1_trigger = Patch::Value(6));
+        refuse(
+            put(&h, None, &observe).await,
+            PressureErrorCode::IfMatchRequired,
+        )
+        .await;
+        refuse(
+            put(&h, Some(&d.old_tag), &observe).await,
+            PressureErrorCode::ConfigGenerationConflict,
+        )
+        .await;
+        let zero = with(Mode::Observe, "z", |r| r.l1_trigger = Patch::Value(0));
+        refuse(
+            put(&h, Some(&tag), &zero).await,
+            PressureErrorCode::InvalidPressurePolicy,
+        )
+        .await;
+    }
+    d.assert_untouched();
+}
+
+/// 本体の監査（検出の監査ではないもの）の書き込みで必ず失敗するトリガーを、保存先に仕込む。
+fn fail_the_body_audit(location: &StoreLocation) {
+    rusqlite::Connection::open(&location.database)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_body_audit BEFORE INSERT ON attention_pressure_audit
+             WHEN NEW.operation <> 'hold_limit_change_detected'
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_put_or_legacy_post_after_a_foreign_limit_change_leaves_nothing_behind() {
+    let d = downgraded().await;
+    fail_the_body_audit(&d.location);
+    {
+        let h = d.harness();
+        let (_, tag) = snapshot(&h).await;
+        let body = with(Mode::Observe, "p", |r| {
+            r.l1_trigger = Patch::Value(6);
+            r.l1_release_below_or_at = Patch::Value(1);
+        });
+        refuse(
+            put(&h, Some(&tag), &body).await,
+            PressureErrorCode::PressureStoreUnavailable,
+        )
+        .await;
+        refuse(
+            h.post(LIMITS, &limit(Some(7), None, "legacy")).await,
+            PressureErrorCode::PressureStoreUnavailable,
+        )
+        .await;
+    }
+    d.assert_untouched();
+    assert!(!d.reply_saved(POLICY_ROUTE, "p"));
+    assert!(!d.reply_saved(LEGACY_ROUTE, "legacy"));
+}
+
+#[tokio::test]
+async fn a_successful_put_saves_the_detection_then_the_body_with_matching_generation_and_etag() {
+    let d = downgraded().await;
+    let g = d.saved_generation;
+    {
+        let h = d.harness();
+        let (_, tag) = snapshot(&h).await;
+        let body = with(Mode::Observe, "p", |r| {
+            r.l1_trigger = Patch::Value(6);
+            r.l1_release_below_or_at = Patch::Value(1);
+        });
+        let response = put(&h, Some(&tag), &body).await;
+        assert_eq!(response.status().as_u16(), 200);
+        let reply_tag = etag_of(&response);
+        let (snap, now_tag) = snapshot(&h).await;
+        assert_eq!(snap.config_generation, g + 2, "検出で +1、本体でさらに +1");
+        assert_eq!(reply_tag, now_tag);
+    }
+    let (generation, reconfirm, operations) = d.stored();
+    assert_eq!((generation, reconfirm), (g + 2, true));
+    assert_eq!(
+        operations,
+        ["set_policy", "hold_limit_change_detected", "set_policy"]
+    );
+    let audit = SqliteStore::open(d.location.clone())
+        .unwrap()
+        .pressure_audit(&project())
+        .unwrap();
+    assert_eq!((audit[1].generation, audit[2].generation), (g + 1, g + 2));
+    assert!(d.reply_saved(POLICY_ROUTE, "p"));
+}
+
+#[tokio::test]
+async fn a_put_without_changes_still_saves_the_detection_and_a_legacy_post_saves_both() {
+    let d = downgraded().await;
+    let g = d.saved_generation;
+    {
+        let h = d.harness();
+        let (_, tag) = snapshot(&h).await;
+        let same = with(Mode::Observe, "n", |_| {});
+        assert_eq!(put(&h, Some(&tag), &same).await.status().as_u16(), 200);
+    }
+    assert_eq!(
+        d.stored(),
+        (
+            g + 1,
+            true,
+            vec![
+                "set_policy".to_owned(),
+                "hold_limit_change_detected".to_owned()
+            ]
+        )
+    );
+
+    let d = downgraded().await;
+    {
+        let h = d.harness();
+        let limits = legacy(&h, Some(7), None, "legacy").await;
+        assert_eq!(limits.limits[0].hold_limit, 7);
+        let (snap, tag) = snapshot(&h).await;
+        assert_eq!(snap.config_generation, d.saved_generation + 2);
+        assert_eq!(tag, etag_of(&h.get(POLICY).await));
+    }
+    let (generation, _, operations) = d.stored();
+    assert_eq!(generation, d.saved_generation + 2);
+    assert_eq!(
+        operations,
+        [
+            "set_policy",
+            "hold_limit_change_detected",
+            "legacy_limit_changed_reconfirm"
+        ]
+    );
+}

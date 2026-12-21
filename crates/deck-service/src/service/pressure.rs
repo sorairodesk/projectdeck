@@ -106,19 +106,17 @@ fn detected_record(record: &PressureRecord, hold_limit: u32) -> Option<PressureR
     Some(next)
 }
 
-/// [`detected_record`] を保存する。互換処理・世代・監査を1つの取引で確定し、確定後の状態を返す。掛けることが
-/// なければ `current` のまま。読んだあとに変わっていれば `ConfigGenerationConflict`。
-fn settle_foreign_limit_change(
-    store: &mut dyn deck_store::DeckStore,
+/// 前の版で変わった上限を検出したときの、互換処理後の状態（世代は1つ進めたもの）と監査。保存はしない。
+/// 要求（PUT・旧 POST）は、成功するときだけ、この監査を本体の監査の前に並べて、同じ取引で保存する。
+/// 見回りは [`settle_foreign_limit_change`] で単独に保存する。
+fn foreign_limit_change(
     project: &ProjectId,
-    current: PressureRecord,
+    stored: &PressureRecord,
     hold_limit: u32,
     now: Timestamp,
-) -> Result<PressureRecord, PressureFailure> {
-    let Some(next) = detected_record(&current, hold_limit) else {
-        return Ok(current);
-    };
-    let confirmed = current.confirmed_hold_limit.unwrap_or(hold_limit);
+) -> Option<(PressureRecord, PressureAudit)> {
+    let next = detected_record(stored, hold_limit)?;
+    let confirmed = stored.confirmed_hold_limit.unwrap_or(hold_limit);
     let audit = PressureAudit {
         at: now,
         project: project.clone(),
@@ -128,6 +126,21 @@ fn settle_foreign_limit_change(
         detail: format!(
             "前の版で変わった上限を検出（確認した上限 {confirmed}、今の実効旧上限 {hold_limit}）"
         ),
+    };
+    Some((next, audit))
+}
+
+/// 見回り用：[`foreign_limit_change`] を単独の取引で保存し、確定後の状態を返す。掛けることがなければ
+/// `current` のまま。読んだあとに変わっていれば `ConfigGenerationConflict`。
+fn settle_foreign_limit_change(
+    store: &mut dyn deck_store::DeckStore,
+    project: &ProjectId,
+    current: PressureRecord,
+    hold_limit: u32,
+    now: Timestamp,
+) -> Result<PressureRecord, PressureFailure> {
+    let Some((next, audit)) = foreign_limit_change(project, &current, hold_limit, now) else {
+        return Ok(current);
     };
     store
         .commit_pressure(PressureCommit {
@@ -664,14 +677,17 @@ impl Service {
             .pressure_record(project)
             .map_err(store)?
             .unwrap_or_default();
-        // 前の版が旧上限だけを変えていたら、先に再確認待ちとして保存してから、今の世代の ETag と照合する。
-        let current = settle_foreign_limit_change(
-            &mut *inner.store,
+        // 前の版が旧上限だけを変えていたら、互換処理後の状態をメモリ上に作り、ETag・enforce・本文の検査と
+        // 適用はこの状態に対して行う。保存は、要求が成功するときに、検出の監査と本体を1つの取引にまとめる。
+        let detected = foreign_limit_change(
             project,
-            stored,
+            &stored,
             effective_hold_limit(&state, project),
             self.clock.now(),
-        )?;
+        );
+        let current = detected
+            .as_ref()
+            .map_or_else(|| stored.clone(), |(record, _)| record.clone());
         let current_tag = etag(project, current.generation);
         match if_match {
             None => {
@@ -722,7 +738,7 @@ impl Service {
             headers,
             body,
         };
-        let mut audit = Vec::new();
+        let mut audit: Vec<PressureAudit> = detected.into_iter().map(|(_, audit)| audit).collect();
         if next.config() != current.config() {
             audit.push(PressureAudit {
                 at: now,
@@ -765,7 +781,7 @@ impl Service {
                 audit,
                 at: now,
                 expect: Some(PressureBase {
-                    generation: current.generation,
+                    generation: stored.generation,
                     effective_hold_limit: hold_limit,
                 }),
             })
@@ -912,15 +928,19 @@ impl Service {
             .pressure_record(&project)
             .map_err(store)?
             .unwrap_or_default();
-        let current =
-            settle_foreign_limit_change(&mut *inner.store, &project, stored, old_effective, now)?;
+        // 前の版が旧上限だけを変えていたら、互換処理後の状態をメモリ上に作り、この要求の本体はその上に掛ける。
+        // 保存は、この要求の取引に検出の監査を先に並べてまとめる。
+        let detected = foreign_limit_change(&project, &stored, old_effective, now);
+        let current = detected
+            .as_ref()
+            .map_or_else(|| stored.clone(), |(record, _)| record.clone());
         let compat = apply_legacy_change(&current, old_effective, new_effective);
         let mut next = compat.clone().unwrap_or_else(|| current.clone());
         if compat.is_some() || old_limit != new_limit {
             // 新設定・旧設定の行の有無・旧欄のどれかが変わったので、世代を一度だけ進める。
             next.generation = current.generation + 1;
         }
-        let audit = (next.generation != current.generation)
+        let body_audit = (next.generation != current.generation)
             .then(|| PressureAudit {
                 at: now,
                 project: project.clone(),
@@ -933,7 +953,11 @@ impl Service {
                 generation: next.generation,
                 detail: format!("effective_hold_limit {old_effective}->{new_effective}"),
             })
+            .into_iter();
+        let audit: Vec<PressureAudit> = detected
             .into_iter()
+            .map(|(_, audit)| audit)
+            .chain(body_audit)
             .collect();
 
         inner
@@ -955,7 +979,7 @@ impl Service {
                 audit,
                 at: now,
                 expect: Some(PressureBase {
-                    generation: current.generation,
+                    generation: stored.generation,
                     effective_hold_limit: old_effective,
                 }),
             })
