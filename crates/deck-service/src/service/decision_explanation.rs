@@ -456,7 +456,7 @@ impl Service {
     // ---- 厳格範囲の閉鎖のタグと登録 ----
 
     /// 最終バッチから、書込みを組み立てる。厳格範囲の Open を閉じる出来事に、サーバー側の発行元として
-    /// 原因を付ける（期限・置換・夜間）。`enroll` があれば、新規 Open の登録を添える。人の回答は
+    /// 原因を付ける（期限・置換・夜間。`closing` があれば、閉鎖すべてにその原因）。`enroll` があれば、新規 Open の登録を添える。人の回答は
     /// [`Service::explained_answer`] が自分で付けるので、ここでは付けない（付かなければ store が断る）。
     pub(crate) fn decision_write(
         &self,
@@ -464,6 +464,7 @@ impl Service {
         events: Vec<DeckEvent>,
         enroll: Option<&EnrollRequest>,
         response: Option<deck_store::IdempotentResponse>,
+        closing: Option<ClosureCause>,
     ) -> Result<StoreWrite, StoreError> {
         let mut closures = Vec::new();
         for (index, event) in events.iter().enumerate() {
@@ -478,6 +479,8 @@ impl Service {
                 continue;
             }
             let cause = match resolved.resolution {
+                // 呼ぶ側が原因を決めた閉鎖（整合性の監査の修復）は、出来事の形や答えの文から推さない。
+                _ if closing.is_some() => closing,
                 Some(AttentionResolution::Expired) => Some(ClosureCause::JudgmentTimeout),
                 // 前提の期限切れ（印の value が変わった）は、通常の置換と区別して保存する。
                 Some(AttentionResolution::Superseded) => Some(

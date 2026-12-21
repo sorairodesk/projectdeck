@@ -20,7 +20,7 @@ pub const ENROLLMENT_BUILD: bool = cfg!(feature = "decision_explanation_ordinary
 
 /// 閉鎖の原因（`decision_closure_causes.cause` と [`AttentionClosureTag::cause`] の共通の語彙）。
 ///
-/// 初版で保存できるのは、厳格範囲（登録済みの通常 Open）を閉じる、この6つだけ。区分外の原因
+/// 初版で保存できるのは、厳格範囲（登録済みの通常 Open）を閉じる、この7つだけ。区分外の原因
 /// （`session_ended` など）は後続版の補助記録の候補名で、初版には入れない。`out_of_scope_unclassified`
 /// は診断用で、永続化しない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,6 +31,8 @@ pub enum ClosureCause {
     JudgmentTimeout,
     StalePremise,
     Superseded,
+    /// 整合性の監査の修復（`repair_integrity`）が閉じたもの。答えの文では見分けず、呼ぶ側が付ける。
+    Repair,
 }
 
 impl ClosureCause {
@@ -42,6 +44,7 @@ impl ClosureCause {
             Self::JudgmentTimeout => "judgment_timeout",
             Self::StalePremise => "stale_premise",
             Self::Superseded => "superseded",
+            Self::Repair => "repair",
         }
     }
 
@@ -53,6 +56,7 @@ impl ClosureCause {
             "judgment_timeout" => Self::JudgmentTimeout,
             "stale_premise" => Self::StalePremise,
             "superseded" => Self::Superseded,
+            "repair" => Self::Repair,
             _ => return None,
         })
     }
@@ -79,7 +83,7 @@ impl ClosureCause {
                     && resolved.resolution.is_none()
                     && matches!(resolved.answer, Some(AttentionAnswer::Dismiss(_)))
             }
-            Self::Overnight => {
+            Self::Overnight | Self::Repair => {
                 resolved.resolution.is_none() && resolved.status != AttentionStatus::Open
             }
             Self::JudgmentTimeout => {
@@ -477,6 +481,7 @@ mod tests {
             ClosureCause::JudgmentTimeout,
             ClosureCause::StalePremise,
             ClosureCause::Superseded,
+            ClosureCause::Repair,
         ] {
             assert_eq!(ClosureCause::parse(cause.as_str()), Some(cause));
             assert_eq!(

@@ -1139,12 +1139,40 @@ impl Service {
         events: Vec<DeckEvent>,
         enroll: Option<&decision_explanation::EnrollRequest>,
     ) -> Result<(), StoreError> {
+        self.record_batch(inner, at, events, enroll, None)
+    }
+
+    /// 整合性の監査の修復が閉じる判断待ちを記録する。正式対象の閉鎖には原因 `repair` を付ける
+    /// （答えの文では見分けない）。
+    pub(crate) fn record_all_repairing(
+        &self,
+        inner: &mut Inner,
+        at: Timestamp,
+        events: Vec<DeckEvent>,
+    ) -> Result<(), StoreError> {
+        self.record_batch(
+            inner,
+            at,
+            events,
+            None,
+            Some(deck_store::ClosureCause::Repair),
+        )
+    }
+
+    fn record_batch(
+        &self,
+        inner: &mut Inner,
+        at: Timestamp,
+        events: Vec<DeckEvent>,
+        enroll: Option<&decision_explanation::EnrollRequest>,
+        closing: Option<deck_store::ClosureCause>,
+    ) -> Result<(), StoreError> {
         if events.is_empty() {
             return Ok(());
         }
         let batch = batch(inner, at, events)?;
         let count = batch.len();
-        let write = self.decision_write(inner, batch, enroll, None)?;
+        let write = self.decision_write(inner, batch, enroll, None, closing)?;
         let rev = inner.store.write(at, write)?;
         self.publish(inner, rev, count)
     }
@@ -1611,6 +1639,7 @@ impl Service {
                 key: key.clone(),
                 response: stored,
             }),
+            None,
         )?;
         match inner.store.write(now, write) {
             Ok(rev) => self.publish(&inner, rev, count)?,
