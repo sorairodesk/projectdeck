@@ -314,6 +314,22 @@ impl Service {
         Ok((state, closed))
     }
 
+    /// 計測の `GET` が読むもの（保存状態・閉じた判断待ち・企画の設定）を、`inner` の1回のロックの中で読む。
+    /// 別々に読むと、読む間に旧上限や設定が変わり、違う時点の上限とポリシーを混ぜた応答になる。
+    fn read_pressure_view(
+        &self,
+        project: &ProjectId,
+    ) -> Result<(StoredState, Vec<AttentionItem>, Option<PressureRecord>), PressureFailure> {
+        let inner = lock(&self.inner);
+        let state = inner.store.state().map_err(store)?;
+        let closed = inner
+            .store
+            .closed_attention_by_policy(false, STATS_CLOSED_LIMIT)
+            .map_err(store)?;
+        let record = inner.store.pressure_record(project).map_err(store)?;
+        Ok((state, closed, record))
+    }
+
     fn policy_dto(
         record: &PressureRecord,
         hold_limit: u32,
@@ -576,14 +592,10 @@ impl Service {
         project: &ProjectId,
     ) -> Result<AttentionPressureResponse, PressureFailure> {
         principal.require_view(project)?;
-        let (state, closed) = self.read_pressure_state()?;
+        let (state, closed, record) = self.read_pressure_view(project)?;
         Self::known_project(&state, project)?;
         let now = self.clock.now();
-        let record = lock(&self.inner)
-            .store
-            .pressure_record(project)
-            .map_err(store)?
-            .unwrap_or_default();
+        let record = record.unwrap_or_default();
         let measured = self.measure_pressure(&state, &closed, project, now);
         let hold_limit = effective_hold_limit(&state, project);
         let mut shown = detected_record(&record, hold_limit).unwrap_or(record);
