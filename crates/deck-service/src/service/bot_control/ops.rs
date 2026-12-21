@@ -1271,7 +1271,7 @@ impl Service {
         // 初回照会より前に実終了で登録を外した実行でも、実行単位の監督能力が未確認なら確認対象に残す
         // （終了表示だけで除外しない）。照会は supervision_unverified で未確認になる。
         if let Some(p) = &port {
-            for id in p.retired_unverified() {
+            for id in p.unverified_executions() {
                 if !targets.iter().any(|(t, _)| *t == id) {
                     targets.push((id, scope::item_scope(None)));
                 }
@@ -1481,10 +1481,15 @@ impl Service {
         let port = self
             .bot_port()
             .ok_or_else(|| conflict("bot_pause_stop_registration_missing", "停止ポートが未配線"))?;
+        // ID と世代の組で探す。旧世代の置き場に残る（終わりを証明していない）登録も対象にする。外した
+        // （retired）世代には送らない。世代が合う登録がなければ、現行の登録を引いて承認の照合で断る。
         let registered = port
-            .registered()
-            .into_iter()
-            .find(|(r, _, _)| r.execution_id == execution)
+            .live_generation(&execution, exec_generation)
+            .or_else(|| {
+                port.registered()
+                    .into_iter()
+                    .find(|(r, _, _)| r.execution_id == execution)
+            })
             .ok_or_else(|| {
                 conflict(
                     "bot_pause_stop_registration_missing",

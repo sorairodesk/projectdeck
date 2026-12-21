@@ -238,6 +238,10 @@ struct Registry {
     /// 同じ実行IDが再登録されたとき、旧世代の「終了は観測したが実行単位の監督能力が未確認」の記録を
     /// 退避する場所。新世代の登録・起動前失敗・終了では消さない（旧世代の停止は未証明のまま）。
     superseded: Vec<(String, Retired)>,
+    /// 同じ実行IDが再登録されたとき、旧世代の**まだ終わりを証明していない登録**（監督者ごと）を退避する場所。
+    /// 自然に終わっただけで `retire` されていない世代は、ここで監督者を持ち続け、停止の照会に答える。
+    /// 世代の一致する `retire` で初めて外れる（時間や件数では消さない）。
+    displaced: Vec<Entry>,
     /// 実行IDごとに次の世代。登録を消しても使い回さない。
     next_generation: HashMap<String, u64>,
     closed: bool,
@@ -249,8 +253,12 @@ struct Registry {
 }
 
 impl Registry {
-    /// 同じ実行IDの新しい登録の前に、旧世代の記録を外す。監督能力が未確認の記録は消さずに退避する。
+    /// 同じ実行IDの新しい登録の前に、旧世代の記録を外す。監督能力が未確認の記録と、終わりを証明していない
+    /// 生存登録（監督者ごと）は消さずに退避する。
     fn supersede(&mut self, execution_id: &str) {
+        if let Some(old) = self.entries.remove(execution_id) {
+            self.displaced.push(old);
+        }
         if let Some(old) = self.retired.remove(execution_id)
             && old.supervision == Supervision::ProcessWide
         {
@@ -275,6 +283,7 @@ impl StopPort {
                 entries: HashMap::new(),
                 retired: HashMap::new(),
                 superseded: Vec::new(),
+                displaced: Vec::new(),
                 next_generation: HashMap::new(),
                 closed: false,
                 fenced: false,
@@ -458,30 +467,91 @@ impl StopPort {
     }
 
     /// 実終了（プロセスグループと子孫の消滅）を確かめて登録を外す。あとで同じ世代の確認が来たら、この証明で
-    /// 答える。子孫まで確かめていない証明は受けない（登録を残す）。
-    pub fn retire(&self, execution_id: &str, proof: ExitProof) -> bool {
+    /// 答える。子孫まで確かめていない証明は受けない（登録を残す）。`generation` と一致する世代だけを外す。
+    /// 旧世代の終了通知が新世代の登録を外すことはなく、旧世代の置き場にある登録も世代が一致すれば外れる。
+    pub fn retire(&self, execution_id: &str, generation: u64, proof: ExitProof) -> bool {
         if !proof.descendants_gone {
             return false;
         }
         let mut registry = self.lock();
-        let Some(entry) = registry.entries.remove(execution_id) else {
+        let live = registry
+            .entries
+            .get(execution_id)
+            .is_some_and(|entry| entry.generation == generation);
+        if live {
+            let entry = registry
+                .entries
+                .remove(execution_id)
+                .expect("checked above");
+            let supervision = Self::supervision_of(&entry, proof);
+            registry.retired.insert(
+                execution_id.to_string(),
+                Retired {
+                    generation,
+                    scope_digest: entry.registration.scope_digest,
+                    proof,
+                    supervision,
+                },
+            );
+            return true;
+        }
+        let Some(position) = registry.displaced.iter().position(|e| {
+            e.registration.execution_id == execution_id && e.generation == generation
+        }) else {
             return false;
         };
-        let supervision = if proof.never_launched {
+        let entry = registry.displaced.remove(position);
+        let supervision = Self::supervision_of(&entry, proof);
+        // 旧世代の終了を証明できた。監督能力が未確認なら、その記録を残す（`supersede` と同じ扱い）。
+        if supervision == Supervision::ProcessWide {
+            registry.superseded.push((
+                execution_id.to_string(),
+                Retired {
+                    generation,
+                    scope_digest: entry.registration.scope_digest,
+                    proof,
+                    supervision,
+                },
+            ));
+        }
+        true
+    }
+
+    fn supervision_of(entry: &Entry, proof: ExitProof) -> Supervision {
+        if proof.never_launched {
             Supervision::NeverStarted
         } else {
             entry.registration.supervisor.supervision()
-        };
-        registry.retired.insert(
-            execution_id.to_string(),
-            Retired {
-                generation: entry.generation,
-                scope_digest: entry.registration.scope_digest,
-                proof,
-                supervision,
+        }
+    }
+
+    /// 実行IDと世代で、終わりを証明していない生存登録（現行の登録と、旧世代の置き場にある登録）を引く。
+    /// 外した（retired）世代は含めない。強制操作の対象探しに使う。
+    pub fn live_generation(
+        &self,
+        execution_id: &str,
+        generation: u64,
+    ) -> Option<(Registered, String, String)> {
+        let registry = self.lock();
+        registry
+            .entries
+            .get(execution_id)
+            .into_iter()
+            .chain(registry.displaced.iter())
+            .find(|e| e.registration.execution_id == execution_id && e.generation == generation)
+            .map(|e| self.describe(e))
+    }
+
+    fn describe(&self, entry: &Entry) -> (Registered, String, String) {
+        (
+            Registered {
+                execution_id: entry.registration.execution_id.clone(),
+                execution_generation: entry.generation,
+                service_boot: self.service_boot(),
             },
-        );
-        true
+            entry.registration.role.clone(),
+            entry.registration.scope_digest.clone(),
+        )
     }
 
     /// 登録されている実行（実行ID、世代、役割、区画 digest）。外した実行は含めない。
@@ -490,25 +560,16 @@ impl StopPort {
         let mut all: Vec<_> = registry
             .entries
             .values()
-            .map(|entry| {
-                (
-                    Registered {
-                        execution_id: entry.registration.execution_id.clone(),
-                        execution_generation: entry.generation,
-                        service_boot: self.service_boot(),
-                    },
-                    entry.registration.role.clone(),
-                    entry.registration.scope_digest.clone(),
-                )
-            })
+            .map(|e| self.describe(e))
             .collect();
         all.sort_by(|a, b| a.0.execution_id.cmp(&b.0.execution_id));
         all
     }
 
-    /// 実終了は観測して登録を外したが、実行単位の監督能力が未確認（`ProcessWide`）の実行ID。終了表示だけで
-    /// 確認対象から外さず、停止の確認（照会）に必ず残すために使う。
-    pub fn retired_unverified(&self) -> Vec<String> {
+    /// 停止の確認（照会）に必ず残す実行ID。実終了は観測して登録を外したが実行単位の監督能力が未確認
+    /// （`ProcessWide`）の実行と、再登録で旧世代の置き場に移った実行（終わりを証明していない登録を含む）。
+    /// 終了表示だけで確認対象から外さないために使う。
+    pub fn unverified_executions(&self) -> Vec<String> {
         let registry = self.lock();
         let mut ids: Vec<String> = registry
             .retired
@@ -516,38 +577,41 @@ impl StopPort {
             .filter(|(_, r)| r.supervision == Supervision::ProcessWide)
             .map(|(id, _)| id.clone())
             .chain(registry.superseded.iter().map(|(id, _)| id.clone()))
+            .chain(
+                registry
+                    .displaced
+                    .iter()
+                    .map(|e| e.registration.execution_id.clone()),
+            )
             .collect();
         ids.sort();
         ids.dedup();
         ids
     }
 
-    /// 登録中と、実終了を確かめて外した実行（役割は `retired`）。停止の確認の相手の逆引き用。
+    /// 登録中・旧世代の置き場にある登録と、実終了を確かめて外した実行（役割は `retired`）。停止の確認の
+    /// 相手の逆引き用。登録表のロックを1回だけ取って全部を読む。
     pub fn known(&self) -> Vec<(Registered, String, String)> {
-        let mut all = self.registered();
         let registry = self.lock();
-        all.extend(registry.retired.iter().map(|(id, retired)| {
+        let mut all: Vec<_> = registry
+            .entries
+            .values()
+            .chain(registry.displaced.iter())
+            .map(|e| self.describe(e))
+            .collect();
+        let retired = |id: &String, r: &Retired| {
             (
                 Registered {
                     execution_id: id.clone(),
-                    execution_generation: retired.generation,
+                    execution_generation: r.generation,
                     service_boot: self.service_boot(),
                 },
                 "retired".to_string(),
-                retired.scope_digest.clone(),
+                r.scope_digest.clone(),
             )
-        }));
-        all.extend(registry.superseded.iter().map(|(id, retired)| {
-            (
-                Registered {
-                    execution_id: id.clone(),
-                    execution_generation: retired.generation,
-                    service_boot: self.service_boot(),
-                },
-                "retired".to_string(),
-                retired.scope_digest.clone(),
-            )
-        }));
+        };
+        all.extend(registry.retired.iter().map(|(id, r)| retired(id, r)));
+        all.extend(registry.superseded.iter().map(|(id, r)| retired(id, r)));
         all.sort_by(|a, b| {
             (&a.0.execution_id, a.0.execution_generation)
                 .cmp(&(&b.0.execution_id, b.0.execution_generation))
@@ -573,7 +637,17 @@ impl StopPort {
                 .retired
                 .get(&request.execution_id)
                 .filter(|_| !registry.entries.contains_key(&request.execution_id));
-            if let Some(retired) = old_generation.map(|(_, r)| r).or(current_retired) {
+            let displaced = registry.displaced.iter().find(|e| {
+                e.registration.execution_id == request.execution_id
+                    && e.generation == request.execution_generation
+            });
+            // 旧世代の置き場に生存登録が残っていれば、その監督者で答える（外した現行世代の記録より先に引く）。
+            let stored = if displaced.is_some() {
+                None
+            } else {
+                old_generation.map(|(_, r)| r).or(current_retired)
+            };
+            if let Some(retired) = stored {
                 if retired.generation != request.execution_generation
                     || self.service_boot() != request.service_boot
                     || retired.scope_digest != request.scope_digest
@@ -584,6 +658,10 @@ impl StopPort {
                 }
                 if request.op == StopOp::Interrupt {
                     return Err(StopError::NotRegistered(request.execution_id.clone()));
+                }
+                // 総期限は例外なしの受理条件。保存済みの証拠も、期限を過ぎていれば返さない。
+                if Instant::now() >= deadline {
+                    return Err(StopError::Timeout);
                 }
                 return Ok(BotStopEvidence {
                     request_id: request.request_id,
@@ -600,9 +678,8 @@ impl StopPort {
                     unknown_reason: None,
                 });
             }
-            let entry = registry
-                .entries
-                .get(&request.execution_id)
+            let entry = displaced
+                .or_else(|| registry.entries.get(&request.execution_id))
                 .ok_or_else(|| StopError::NotRegistered(request.execution_id.clone()))?;
             if entry.generation != request.execution_generation
                 || self.service_boot() != request.service_boot
@@ -615,8 +692,7 @@ impl StopPort {
             Arc::clone(&entry.registration.supervisor)
         };
         let supervision = supervisor.supervision();
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if Instant::now() >= deadline {
             return Err(StopError::Timeout);
         }
         let (sender, completion) = mpsc::channel::<BotStopEvidence>();
@@ -643,6 +719,8 @@ impl StopPort {
             // 受け手が期限で去っていれば送れないが、それでよい。
             let _ = sender.send(evidence);
         });
+        // 残り時間は待つ直前に計算する（スレッドの起動までの時間も総期限に入れる）。
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let evidence = match completion.recv_timeout(remaining) {
             Ok(evidence) => evidence,
             Err(RecvTimeoutError::Timeout) => return Err(StopError::Timeout),
@@ -650,6 +728,10 @@ impl StopPort {
                 return Err(StopError::Mismatch("完了チャネルが証拠なしで閉じた".into()));
             }
         };
+        // 結果を受け取った時点で期限を過ぎていれば、証拠として受理しない。
+        if Instant::now() >= deadline {
+            return Err(StopError::Timeout);
+        }
         if evidence.request_id != request.request_id
             || evidence.stop_generation != request.stop_generation
             || evidence.execution_id != request.execution_id
@@ -953,6 +1035,7 @@ mod tests {
         // 子孫を確かめていない証明では、登録を外さない。
         assert!(!port.retire(
             "s1",
+            1,
             ExitProof {
                 process_group: 7,
                 descendants_gone: false,
@@ -978,7 +1061,7 @@ mod tests {
         assert!(check.supervision_unverified());
         assert!(!check.proves_no_write(), "{check:?}");
         // 実終了を確かめて登録を外したあとの照会も同じ（証明が残っても、監督の単位は引き継ぐ）。
-        assert!(port.retire("s1", FAKE_PROOF));
+        assert!(port.retire("s1", reg.execution_generation, FAKE_PROOF));
         let later = port
             .request(request(&reg, &digest, StopOp::CapabilityCheck), soon())
             .unwrap();
@@ -999,7 +1082,7 @@ mod tests {
             descendants_gone: true,
             never_launched: true,
         };
-        assert!(port.retire("s1", never));
+        assert!(port.retire("s1", reg.execution_generation, never));
         let later = port
             .request(request(&reg, &digest, StopOp::CapabilityCheck), soon())
             .unwrap();
@@ -1092,5 +1175,173 @@ mod tests {
         assert_eq!(port.registered().len(), 2);
         assert!(started.elapsed() < Duration::from_millis(300));
         assert!(background.join().unwrap().is_ok());
+    }
+
+    fn reserve_and_activate(
+        port: &StopPort,
+        id: &str,
+        supervisor: Arc<dyn Supervisor>,
+    ) -> Registered {
+        port.reserve(id, &scope_digest(&["/work", id]))
+            .unwrap()
+            .activate(registration(id, supervisor))
+            .unwrap()
+    }
+
+    const NEVER: ExitProof = ExitProof {
+        process_group: 0,
+        descendants_gone: true,
+        never_launched: true,
+    };
+
+    /// 終わりを証明していない旧世代は、同じIDの reserve → activate でも register でも、監督者ごと残る。
+    #[test]
+    fn a_never_retired_generation_is_kept_with_its_supervisor_by_both_paths() {
+        let port = StopPort::new(1);
+        let old = FakeSupervisor::exited();
+        old.set_supervision(Supervision::ProcessWide);
+        let first = reserve_and_activate(&port, "s1", old.clone());
+        let second = reserve_and_activate(&port, "s1", FakeSupervisor::exited());
+        assert_eq!(port.registered().len(), 1);
+        assert_eq!(port.unverified_executions(), vec!["s1".to_string()]);
+        let digest = scope_digest(&["/work", "s1"]);
+        // 旧世代の照会は、残した監督者の observe で答える。
+        let evidence = port
+            .request(request(&first, &digest, StopOp::CapabilityCheck), soon())
+            .unwrap();
+        assert!(evidence.supervision_unverified(), "{evidence:?}");
+        // register 経由の再登録でも同じ。
+        let third = port
+            .register(registration("s1", FakeSupervisor::exited()))
+            .unwrap();
+        let generations: Vec<u64> = port
+            .known()
+            .iter()
+            .map(|(r, _, _)| r.execution_generation)
+            .collect();
+        assert_eq!(
+            generations,
+            vec![
+                first.execution_generation,
+                second.execution_generation,
+                third.execution_generation
+            ]
+        );
+    }
+
+    /// retire は世代が一致するものだけを外す。旧世代の終了通知は新世代を外さず、逆も同じ。
+    #[test]
+    fn retire_matches_the_generation() {
+        let port = StopPort::new(1);
+        let old = FakeSupervisor::exited();
+        old.set_supervision(Supervision::ProcessWide);
+        let first = reserve_and_activate(&port, "s1", old);
+        let second = reserve_and_activate(&port, "s1", FakeSupervisor::exited());
+        // 旧世代の番号で外しても、新世代の登録は残る。旧世代の記録は「外した」に変わる。
+        assert!(port.retire("s1", first.execution_generation, FAKE_PROOF));
+        assert_eq!(port.registered().len(), 1);
+        assert_eq!(
+            port.registered()[0].0.execution_generation,
+            second.execution_generation
+        );
+        assert!(
+            port.live_generation("s1", first.execution_generation)
+                .is_none()
+        );
+        assert_eq!(port.unverified_executions(), vec!["s1".to_string()]);
+        // 同じ世代はもう外れない。知らない世代も外れない。
+        assert!(!port.retire("s1", first.execution_generation, FAKE_PROOF));
+        assert!(!port.retire("s1", 99, FAKE_PROOF));
+        assert_eq!(port.registered().len(), 1);
+
+        // 逆：新世代の番号で外しても、旧世代の置き場の登録は残る。
+        let port = StopPort::new(1);
+        let old = FakeSupervisor::exited();
+        old.set_supervision(Supervision::ProcessWide);
+        let first = reserve_and_activate(&port, "s1", old);
+        let second = reserve_and_activate(&port, "s1", FakeSupervisor::exited());
+        assert!(port.retire("s1", second.execution_generation, NEVER));
+        assert!(port.registered().is_empty());
+        assert!(
+            port.live_generation("s1", first.execution_generation)
+                .is_some()
+        );
+        let known: Vec<_> = port
+            .known()
+            .iter()
+            .map(|k| k.0.execution_generation)
+            .collect();
+        assert_eq!(
+            known,
+            vec![first.execution_generation, second.execution_generation]
+        );
+    }
+
+    /// 旧世代への強制操作は、旧世代の監督者にだけ届く。外した世代には送らない。
+    #[test]
+    fn a_force_request_for_the_prior_generation_reaches_only_its_supervisor() {
+        let port = StopPort::new(1);
+        let old = FakeSupervisor::alive();
+        old.set_supervision(Supervision::ProcessWide);
+        let current = FakeSupervisor::alive();
+        let first = reserve_and_activate(&port, "s1", old.clone());
+        let second = reserve_and_activate(&port, "s1", current.clone());
+        let digest = scope_digest(&["/work", "s1"]);
+        let found = port
+            .live_generation("s1", first.execution_generation)
+            .unwrap();
+        assert_eq!(found.0.execution_generation, first.execution_generation);
+        let evidence = port
+            .request(request(&first, &digest, StopOp::Terminate), soon())
+            .unwrap();
+        assert!(evidence.supervision_unverified());
+        assert_eq!((old.terminations(), current.terminations()), (1, 0));
+        port.request(request(&first, &digest, StopOp::Interrupt), soon())
+            .unwrap();
+        assert_eq!((old.interrupts(), current.interrupts()), (1, 0));
+        // 外した世代は強制の対象（生存登録）ではなくなり、中断も受けない。
+        assert!(port.retire("s1", second.execution_generation, NEVER));
+        assert!(
+            port.live_generation("s1", second.execution_generation)
+                .is_none()
+        );
+        assert!(matches!(
+            port.request(request(&second, &digest, StopOp::Interrupt), soon()),
+            Err(StopError::NotRegistered(_))
+        ));
+        assert_eq!(current.interrupts(), 0);
+    }
+
+    /// 総期限は例外なしの受理条件。停止証明済みの世代でも、期限を過ぎていれば Timeout。新しい期限なら通る。
+    #[test]
+    fn an_expired_deadline_refuses_even_stored_proof() {
+        let port = StopPort::new(1);
+        let reg = reserve_and_activate(&port, "s1", FakeSupervisor::alive());
+        assert!(port.retire("s1", reg.execution_generation, NEVER));
+        let digest = scope_digest(&["/work", "s1"]);
+        let past = Instant::now() - Duration::from_secs(1);
+        assert_eq!(
+            port.request(request(&reg, &digest, StopOp::CapabilityCheck), past),
+            Err(StopError::Timeout)
+        );
+        let evidence = port
+            .request(request(&reg, &digest, StopOp::CapabilityCheck), soon())
+            .unwrap();
+        assert!(evidence.proves_no_write());
+    }
+
+    /// 監督者の答えが総期限のあとに届いたら、受理しない。
+    #[test]
+    fn a_result_arriving_after_the_deadline_is_not_accepted() {
+        let port = StopPort::new(1);
+        let fake = FakeSupervisor::exited();
+        fake.set_delay(Duration::from_millis(100));
+        let reg = reserve_and_activate(&port, "s1", fake);
+        let digest = scope_digest(&["/work", "s1"]);
+        let deadline = Instant::now() + Duration::from_millis(30);
+        assert_eq!(
+            port.request(request(&reg, &digest, StopOp::CapabilityCheck), deadline),
+            Err(StopError::Timeout)
+        );
     }
 }

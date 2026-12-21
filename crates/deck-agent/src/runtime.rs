@@ -26,6 +26,8 @@ struct Handle<W> {
     stdin: Arc<Mutex<W>>,
     machine: Arc<Mutex<Box<dyn ExecutorSession>>>,
     reader: JoinHandle<()>,
+    /// 停止ポートに登録したときの実行世代。`close` の `retire` が、この世代だけを外すために持つ。
+    generation: Option<u64>,
 }
 
 /// 実行役の CLI（既定は `claude`）の子プロセスを持つ [`AgentRuntime`]。drop すると、持っているプロセスを
@@ -175,7 +177,7 @@ where
         // 子のいない監督者を登録する。フェンスが閉じている・ポートが閉じているときは、何も動かさずに断る。
         // 子の起動は、登録の中のゲート（`GatedSupervisor`）のロックの下で、フェンスを確かめてから行う。
         // 登録後に停止の要求が来ても、子の起動前なら「起動しない」で確定し、起動後なら通常の回収になる。
-        let gate = match &self.stop_port {
+        let (gate, generation) = match &self.stop_port {
             Some(port) => {
                 let reservation = port
                     .reserve(&id.0, &scope_digest(&[&spec.cwd.to_string_lossy(), &id.0]))
@@ -194,12 +196,12 @@ where
                     supervisor: Arc::clone(&gate) as Arc<dyn Supervisor>,
                 };
                 // 子はまだいない。登録できなければ何も起動せずに断る。
-                reservation.activate(registration).map_err(|error| {
+                let registered = reservation.activate(registration).map_err(|error| {
                     AgentError::Spawn(format!("bot_pause_stop_registration_failed: {error:?}"))
                 })?;
-                Some(gate)
+                (Some(gate), Some(registered.execution_generation))
             }
-            None => None,
+            None => (None, None),
         };
         let (pid, stdin, stdout, machine) = {
             // ゲートのロックを持ったまま、フェンスの確認と起動を行う（停止の要求はこのロックを待つ）。
@@ -219,7 +221,9 @@ where
                 if let Some(reason) = refuse {
                     // 子は起こしていない。起動しなかったことで確定して外す。
                     **slot = Slot::Cancelled;
-                    port.retire(&id.0, NEVER_LAUNCHED);
+                    if let Some(generation) = generation {
+                        port.retire(&id.0, generation, NEVER_LAUNCHED);
+                    }
                     return Err(AgentError::Spawn(format!(
                         "bot_pause_stop_registration_failed: {reason}"
                     )));
@@ -257,8 +261,10 @@ where
                         if let Some(reason) = refused {
                             // 子は存在する。止めて回収まで確かめ、確かめられたときだけ登録を外す。
                             let _ = supervisor.terminate_and_reap();
-                            if let Observation::ExitedAndReaped(proof) = supervisor.observe() {
-                                port.retire(&id.0, proof);
+                            if let (Observation::ExitedAndReaped(proof), Some(generation)) =
+                                (supervisor.observe(), generation)
+                            {
+                                port.retire(&id.0, generation, proof);
                             }
                             return Err(AgentError::Spawn(format!(
                                 "bot_pause_stop_registration_failed: {reason}"
@@ -291,7 +297,9 @@ where
                                     never_launched: false,
                                 };
                                 **slot = Slot::Settled(proof);
-                                port.retire(&id.0, proof);
+                                if let Some(generation) = generation {
+                                    port.retire(&id.0, generation, proof);
+                                }
                             }
                             AgentError::LaunchedThenFailed { .. } => {
                                 **slot = Slot::Unsettled;
@@ -299,7 +307,9 @@ where
                             // 子を一度も起こしていない。起動しなかったことで確定して外す。
                             _ => {
                                 **slot = Slot::Cancelled;
-                                port.retire(&id.0, NEVER_LAUNCHED);
+                                if let Some(generation) = generation {
+                                    port.retire(&id.0, generation, NEVER_LAUNCHED);
+                                }
                             }
                         }
                     }
@@ -333,6 +343,7 @@ where
                 stdin,
                 machine,
                 reader,
+                generation,
             },
         );
         if let Some(prompt) = &spec.prompt
@@ -395,13 +406,15 @@ where
             .sessions
             .remove(session)
             .ok_or_else(|| AgentError::NotOwned(session.clone()))?;
+        let generation = handle.generation;
         let (closed, proof) = self.shutdown(handle);
         // 回収し、プロセスグループの全員が消えたことまで確かめたセッションだけ登録から外す。直接の子が
         // 回収済みなだけでは外さない（未確認のまま残し、停止の確認が子孫まで見る）。
         if closed.is_ok()
-            && let (Some(port), Some(proof)) = (&self.stop_port, proof)
+            && let (Some(port), Some(proof), Some(generation)) =
+                (&self.stop_port, proof, generation)
         {
-            port.retire(&session.0, proof);
+            port.retire(&session.0, generation, proof);
         }
         closed
     }

@@ -956,4 +956,108 @@ mod stop_registration_first {
         assert!(runtime.start(spec()).is_err());
         assert!(port.registered().is_empty());
     }
+
+    fn resume_spec() -> LaunchSpec {
+        let mut spec = spec();
+        spec.start = StartFrom::Resume(SessionId("exec-reg".into()));
+        spec
+    }
+
+    fn generations(port: &StopPort) -> Vec<u64> {
+        port.known()
+            .iter()
+            .map(|(r, _, _)| r.execution_generation)
+            .collect()
+    }
+
+    /// 自然に終わったセッション（retire されない）を同じIDで再開する普通の流れは、今までどおり成功する。
+    /// 旧世代の登録は消さず、置き場に残る。
+    #[test]
+    fn an_ordinary_resume_after_a_natural_exit_succeeds_and_keeps_the_prior_generation() {
+        let launcher = Launcher::default();
+        let port = StopPort::new(1);
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        runtime.start(spec()).unwrap();
+        launcher.process(0).die(Some(0));
+        events_until(&mut runtime, state_is(SessionState::Done));
+        // 直接の子は回収済みだが、停止ポートの登録は外れていない。
+        assert_eq!(port.registered().len(), 1);
+        runtime.start(resume_spec()).unwrap();
+        assert_eq!(launcher.processes.lock().unwrap().len(), 2);
+        assert_eq!(port.registered().len(), 1);
+        assert_eq!(generations(&port), vec![1, 2]);
+        assert!(port.live_generation("exec-reg", 1).is_some());
+    }
+
+    /// 自然終了のあとの再開で、新世代が起動前に失敗（NeverStarted で登録解除）しても、旧世代が照会対象に残る。
+    #[test]
+    fn a_resume_that_fails_before_launch_keeps_the_naturally_ended_generation() {
+        use deck_agent::{BotStopRequest, StopOp};
+        let port = StopPort::new(1);
+        let first = Launcher::default();
+        let mut one = runtime(&first).with_stop_port(port.clone());
+        one.start(spec()).unwrap();
+        first.process(0).die(Some(0));
+        events_until(&mut one, state_is(SessionState::Done));
+        // 同じ停止ポートで、子を一度も起こせない起動先から再開する。
+        let second = Launcher {
+            launch_error: Some(AgentError::Spawn("見つからない".into())),
+            ..Default::default()
+        };
+        let mut two = runtime(&second).with_stop_port(port.clone());
+        assert!(two.start(resume_spec()).is_err());
+        assert!(port.registered().is_empty());
+        assert_eq!(generations(&port), vec![1, 2]);
+        assert_eq!(port.unverified_executions(), vec!["exec-reg".to_string()]);
+        let (old, role, digest) = port.live_generation("exec-reg", 1).unwrap();
+        assert_eq!(role, "work");
+        let evidence = port
+            .request(
+                BotStopRequest {
+                    request_id: "r1".into(),
+                    stop_generation: 1,
+                    execution_id: old.execution_id,
+                    execution_generation: old.execution_generation,
+                    service_boot: old.service_boot,
+                    scope_digest: digest,
+                    op: StopOp::CapabilityCheck,
+                },
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        assert!(!evidence.proves_no_write(), "{evidence:?}");
+    }
+
+    /// 子を起こしたあとの失敗で回収を確かめられなかった登録は、同じIDの再試行でも旧世代として残る。
+    #[test]
+    fn a_retry_after_an_unreaped_launch_failure_keeps_the_earlier_generation() {
+        let port = StopPort::new(1);
+        let launcher = Launcher {
+            launch_error: Some(launched_then_failed(false)),
+            ..Default::default()
+        };
+        let mut rt = runtime(&launcher).with_stop_port(port.clone());
+        assert!(rt.start(spec()).is_err());
+        assert!(rt.start(spec()).is_err());
+        // 世代1は旧世代の置き場、世代2は現行の登録。どちらも未確認のまま残る。
+        assert_eq!(generations(&port), vec![1, 2]);
+        assert_eq!(port.registered().len(), 1);
+        assert!(port.live_generation("exec-reg", 1).is_some());
+        assert!(port.live_generation("exec-reg", 2).is_some());
+    }
+
+    /// close で回収の証明が取れなかった（登録が残った）あとの再開でも、旧世代が残る。
+    #[test]
+    fn a_resume_after_a_close_without_reap_proof_keeps_the_prior_generation() {
+        let launcher = Launcher::default();
+        let port = StopPort::new(1);
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        let started = runtime.start(spec()).unwrap();
+        runtime.close(&started.id).unwrap();
+        // 偽の子はプロセスグループを持たず、子孫の消滅を確かめられない。登録は残る。
+        assert_eq!(port.registered().len(), 1);
+        runtime.start(resume_spec()).unwrap();
+        assert_eq!(generations(&port), vec![1, 2]);
+        assert!(port.live_generation("exec-reg", 1).is_some());
+    }
 }

@@ -955,16 +955,18 @@ async fn a_run_retired_before_the_first_probe_without_supervision_never_hands_of
         let port = StopPort::new(0);
         let supervisor = FakeSupervisor::exited();
         supervisor.set_supervision(Supervision::ProcessWide);
-        port.register(Registration {
-            execution_id: "gone-1".into(),
-            role: "worker".into(),
-            scope_digest: scope_digest(&["/work", "gone-1"]),
-            supervisor: supervisor.clone(),
-        })
-        .unwrap();
+        let first = port
+            .register(Registration {
+                execution_id: "gone-1".into(),
+                role: "worker".into(),
+                scope_digest: scope_digest(&["/work", "gone-1"]),
+                supervisor: supervisor.clone(),
+            })
+            .unwrap();
         // 初回の照会の前に、終了を観測して登録を外す（ストアには動いている bot 所有の実行はない）。
         assert!(port.retire(
             "gone-1",
+            first.execution_generation,
             ExitProof {
                 process_group: 4242,
                 descendants_gone: true,
@@ -1022,9 +1024,10 @@ async fn a_restart_with_the_same_id_does_not_erase_the_unverified_prior_generati
         scope_digest: scope_digest(&["/work", "resume-1"]),
         supervisor,
     };
-    port.register(reg(old)).unwrap();
+    let first = port.register(reg(old)).unwrap();
     assert!(port.retire(
         "resume-1",
+        first.execution_generation,
         ExitProof {
             process_group: 4242,
             descendants_gone: true,
@@ -1032,9 +1035,10 @@ async fn a_restart_with_the_same_id_does_not_erase_the_unverified_prior_generati
         },
     ));
     // 同じIDで再起動。新世代は起動前に失敗し、NeverStarted で登録解除される。
-    port.register(reg(FakeSupervisor::exited())).unwrap();
+    let second = port.register(reg(FakeSupervisor::exited())).unwrap();
     assert!(port.retire(
         "resume-1",
+        second.execution_generation,
         ExitProof {
             process_group: 0,
             descendants_gone: true,
@@ -1042,7 +1046,7 @@ async fn a_restart_with_the_same_id_does_not_erase_the_unverified_prior_generati
         },
     ));
     assert!(port.registered().is_empty());
-    assert_eq!(port.retired_unverified(), vec!["resume-1".to_string()]);
+    assert_eq!(port.unverified_executions(), vec!["resume-1".to_string()]);
     h.service.set_bot_stop_port(port);
 
     let pause = BotControlCommand {
@@ -1070,5 +1074,73 @@ async fn a_restart_with_the_same_id_does_not_erase_the_unverified_prior_generati
     assert!(
         reasons.contains("bot_pause_supervision_unsupported"),
         "{reasons}"
+    );
+}
+
+/// 自然に終わっただけで retire されていない旧世代（ProcessWide）が、同じIDの reserve → activate で上書き
+/// されて消えない。新世代が NeverStarted で外れたあとも、旧世代が照会対象に残る。
+#[tokio::test]
+async fn a_restart_over_a_run_that_was_never_retired_keeps_the_prior_generation() {
+    use deck_agent::{
+        ExitProof, FakeSupervisor, Registration, StopPort, Supervision, scope_digest,
+    };
+    let h = harness();
+    let port = StopPort::new(0);
+    let old = FakeSupervisor::exited();
+    old.set_supervision(Supervision::ProcessWide);
+    let reg = |supervisor| Registration {
+        execution_id: "resume-2".into(),
+        role: "worker".into(),
+        scope_digest: scope_digest(&["/work", "resume-2"]),
+        supervisor,
+    };
+    port.reserve("resume-2", &scope_digest(&["/work", "resume-2"]))
+        .unwrap()
+        .activate(reg(old))
+        .unwrap();
+    // 直接の子は終了したが、retire は呼ばれない。同じIDで再開する。
+    let fresh = port
+        .reserve("resume-2", &scope_digest(&["/work", "resume-2"]))
+        .unwrap()
+        .activate(reg(FakeSupervisor::exited()))
+        .unwrap();
+    assert!(port.retire(
+        "resume-2",
+        fresh.execution_generation,
+        ExitProof {
+            process_group: 0,
+            descendants_gone: true,
+            never_launched: true,
+        },
+    ));
+    assert!(port.registered().is_empty());
+    assert!(
+        port.known()
+            .iter()
+            .any(|(r, _, _)| r.execution_generation == 1),
+        "旧世代が照会対象に残る: {:?}",
+        port.known().iter().map(|k| k.0.clone()).collect::<Vec<_>>()
+    );
+    h.service.set_bot_stop_port(port);
+
+    let pause = BotControlCommand {
+        handoff_mode: Some(BotHandoffMode::Registered),
+        scopes: vec![instance_scope()],
+        ..command(BotOperation::Pause, "p1", 0)
+    };
+    assert_eq!(run(&h, pause).unwrap().status.phase, BotPhase::Pausing);
+    h.service.bot_drive().unwrap();
+    let after = h.service.bot_status().unwrap();
+    assert_eq!(after.phase, BotPhase::Pausing, "{after:?}");
+    assert!(!after.external_work_ready, "{after:?}");
+    assert_eq!(after.handoffs.len(), 1, "要求が1件残る: {after:?}");
+    assert_eq!(
+        after
+            .handoffs
+            .iter()
+            .filter(|handoff| handoff.state != "requested")
+            .count(),
+        0,
+        "外部リースは0件: {after:?}"
     );
 }
