@@ -121,6 +121,27 @@ fn strict_open(c: &Connection, id: &str) -> Result<bool, StoreError> {
     })
 }
 
+/// 厳格に強制する範囲で、今 Open の判断の ID を1回の問い合わせで集める（閉じた登録は読まない）。
+/// 未解決の見方は [`status_is_open`] と同じ。
+fn open_strict_ids(c: &Connection) -> Result<HashSet<String>, StoreError> {
+    let mut statement = c.prepare(
+        "SELECT e.judgment_id, e.scope FROM decision_scope_enrollments e
+         JOIN decision_explanation_scopes s ON s.project = e.project AND s.scope = e.scope
+         JOIN attention a ON a.id = e.judgment_id
+         LEFT JOIN attention_resolutions r ON r.rev = a.resolution_rev
+         WHERE s.enabled = 1 AND s.generation = e.generation
+           AND coalesce(r.status, a.status) = 'open'",
+    )?;
+    let rows: Vec<(String, String)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, scope)| DecisionScope::parse(scope).is_some())
+        .map(|(id, _)| id)
+        .collect())
+}
+
 // ---- 書込みの計画と確定 ----
 
 pub(super) struct PackPlan {
@@ -171,21 +192,8 @@ pub(super) fn plan(
         pack: None,
     };
     validate_enrollments(tx, write)?;
-    if any_enrollment {
-        let mut statement = tx.prepare(
-            "SELECT e.judgment_id FROM decision_scope_enrollments e
-             JOIN decision_explanation_scopes s ON s.project = e.project AND s.scope = e.scope
-             WHERE s.enabled = 1 AND s.generation = e.generation",
-        )?;
-        let ids: Vec<String> = statement
-            .query_map([], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
-        drop(statement);
-        for id in ids {
-            if strict_open(tx, &id)? {
-                plan.strict_open_before.insert(id);
-            }
-        }
+    if any_enrollment && ENROLLMENT_BUILD {
+        plan.strict_open_before = open_strict_ids(tx)?;
     }
 
     // タグ：厳格範囲の Open を閉じる出来事に付けたものだけ採る。区分外に来た補助タグは、除外して計測・
@@ -1089,5 +1097,64 @@ impl DecisionExplanationStore for SqliteStore {
         )?;
         tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bare_store() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE attention (id TEXT PRIMARY KEY, status TEXT NOT NULL, resolution_rev INTEGER);
+             CREATE TABLE attention_resolutions (rev INTEGER PRIMARY KEY, status TEXT NOT NULL);
+             CREATE TABLE decision_explanation_scopes (
+                 project TEXT NOT NULL, scope TEXT NOT NULL, enabled INTEGER NOT NULL,
+                 revision INTEGER NOT NULL, generation INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (project, scope));
+             CREATE TABLE decision_scope_enrollments (
+                 judgment_id TEXT PRIMARY KEY, project TEXT NOT NULL, scope TEXT NOT NULL,
+                 generation INTEGER NOT NULL, issuer TEXT NOT NULL, open_rev INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL);
+             INSERT INTO decision_explanation_scopes VALUES ('p', 'ordinary_answer_attention', 1, 1, 1, 0);",
+        )
+        .unwrap();
+        c
+    }
+
+    fn enroll(c: &Connection, id: &str, open: bool, rev: i64) {
+        c.execute(
+            "INSERT INTO attention(id, status, resolution_rev) VALUES (?1, 'open', ?2)",
+            params![id, (!open).then_some(rev)],
+        )
+        .unwrap();
+        if !open {
+            c.execute(
+                "INSERT INTO attention_resolutions(rev, status) VALUES (?1, 'answered')",
+                [rev],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO decision_scope_enrollments VALUES (?1, 'p', 'ordinary_answer_attention', 1, 'dot_ask', ?2, 0)",
+            params![id, rev],
+        )
+        .unwrap();
+    }
+
+    /// 閉じた登録がどれだけ多くても、書き込みの前に集めるのは未解決の分だけになる。
+    #[test]
+    fn only_the_unresolved_enrollments_are_collected_however_many_are_closed() {
+        let c = bare_store();
+        for n in 0..200 {
+            enroll(&c, &format!("closed-{n}"), false, n + 1);
+        }
+        enroll(&c, "open-1", true, 1000);
+        enroll(&c, "open-2", true, 1001);
+        let ids = open_strict_ids(&c).unwrap();
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        ids.sort();
+        assert_eq!(ids, ["open-1", "open-2"]);
     }
 }
