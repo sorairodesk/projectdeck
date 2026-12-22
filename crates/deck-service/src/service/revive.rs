@@ -22,6 +22,19 @@ use crate::coordinator::resume_info;
 pub(crate) const RESUME_TEXT: &str = "［Deck からの自動の知らせ］Deck のサービスの再起動で、前のターンが途中で止まりました。\
 同じ会話を再開しています。途中までの作業（作業フォルダの変更、コミット、PR）を確かめてから、続きを進めてください。";
 
+/// 再起動でターンの途中に止まった作業に、続きを頼んだ結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resumption {
+    /// 頼んだ。
+    Asked,
+    /// bot の停止中か、リポジトリの保護中。頼んでいないので、解けたあとに頼み直す（#773）。
+    Held,
+    /// 書いたが、届いたか分からない。頼み直すと2回届き得るので、会話を見て確かめる。
+    Unconfirmed,
+    /// 頼めなかった。
+    Failed,
+}
+
 /// 前の実行が持っていたプロセスが、まだこのセッションの会話を持って動いているか。
 pub(super) fn previous_process_running(session: &AgentSession) -> bool {
     match &session.ownership {
@@ -208,34 +221,38 @@ impl Service {
         }
     }
 
-    /// 再起動でターンの途中に止まった作業セッションを起こし直し、続きを頼む。頼めたら `true`。
+    /// 再起動でターンの途中に止まった作業セッションを起こし直し、続きを頼む。
     /// `runtime` のロックを持ったまま呼ぶ。
     pub(crate) fn resume_interrupted_worker(
         &self,
         runtime: &mut dyn AgentRuntime,
         id: &SessionId,
-    ) -> bool {
+    ) -> Resumption {
         let work = self
             .owned_session(id)
             .is_ok_and(|s| s.role == Some(SessionRole::Work));
         if !work {
-            return false;
+            return Resumption::Failed;
         }
         let sent = self.bot_send_to_session(runtime, id, RESUME_TEXT, &[]);
         match sent {
-            Ok(BotSent::Sent(_) | BotSent::Queued(_)) => true,
+            Ok(BotSent::Sent(_) | BotSent::Queued(_)) => Resumption::Asked,
             Ok(BotSent::Held) => {
                 eprintln!(
-                    "deck-service: bot が停止中か、リポジトリが保護中なので、再起動で止まった {id} に続きを頼まない"
+                    "deck-service: bot が停止中か、リポジトリが保護中なので、再起動で止まった {id} に続きを頼むのを待つ"
                 );
-                false
+                Resumption::Held
+            }
+            Ok(BotSent::Unconfirmed) => {
+                self.tell_unconfirmed_resume(id);
+                Resumption::Unconfirmed
             }
             Err(error) => {
                 eprintln!(
                     "deck-service: 再起動で止まった {id} に続きを頼めない: {}",
                     error.message
                 );
-                false
+                Resumption::Failed
             }
         }
     }

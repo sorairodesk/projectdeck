@@ -941,6 +941,7 @@ impl Service {
         let sent = self.once(&request.idempotency_key, print, || {
             match self.bot_send_to_session(runtime.as_mut(), id, &request.text, repos)? {
                 BotSent::Sent(outcome) | BotSent::Queued(outcome) => Ok((outcome, Vec::new())),
+                sent @ BotSent::Unconfirmed => sent.accepted(true).map(|ok| (ok, Vec::new())),
                 BotSent::Held => {
                     held = true;
                     Err(super::super::bot_control::held())

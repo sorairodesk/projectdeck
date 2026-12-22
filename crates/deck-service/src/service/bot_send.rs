@@ -17,7 +17,11 @@ use deck_agent::{AgentError, AgentRuntime, StartedBy};
 use deck_api::*;
 use deck_store::{NewBotMessage, QueueTarget, StoreError, StoredState};
 
+use super::attention_stale::cloud_asker;
 use super::bot_control::gate::{BotPermit, BotTarget};
+use super::cloud::is_cloud_ask;
+use super::dot_questions;
+use super::dot_writes::{DotWrite, is_dot_write};
 use super::revive::ended_session;
 use super::send_queue::session_busy;
 use super::{Service, agent_error, bot_control, is_ended, lock, new_id};
@@ -31,15 +35,18 @@ pub(crate) enum BotSent {
     Queued(SendOutcome),
     /// bot が止まっているか、対象が保護中なので、渡さず、ためてもいない。
     Held,
+    /// 書いたが、届いたか分からない（[`AgentError::DeliveryUnknown`]）。届いていれば2回になるので、送り直さない。
+    Unconfirmed,
 }
 
 impl BotSent {
-    /// 渡したか、ためた結果。渡せなければ、停止中か保護中のエラー（dot の道具と窓口用）。
+    /// 渡したか、ためた結果。渡せなければ、停止中か保護中か、届いたか分からないことのエラー（dot の道具と窓口用）。
     pub(crate) fn accepted(self, running: bool) -> Result<SendOutcome, ApiError> {
         match self {
             Self::Sent(outcome) | Self::Queued(outcome) => Ok(outcome),
             Self::Held if running => Err(bot_control::held()),
             Self::Held => Err(bot_control::fenced()),
+            Self::Unconfirmed => Err(agent_error(AgentError::DeliveryUnknown)),
         }
     }
 }
@@ -152,11 +159,103 @@ impl Service {
             return Ok(BotTarget::of(repos));
         }
         let found = session_repos(&lock(&self.inner).store.state()?, id);
-        Ok(if found.is_empty() {
-            BotTarget::Unknown
-        } else {
-            BotTarget::Repos(found)
-        })
+        Ok(repos_or_unknown(found))
+    }
+
+    /// Deck が利用者の代わりに `item` へ答えてよいか（おやすみモードと、期限が来たときの推す案）。答えると bot の仕事が
+    /// 先へ進むので、停止中と、その話のリポジトリの保護中は答えない。門は取らない。
+    pub(super) fn deck_may_answer(&self, item: &AttentionItem) -> bool {
+        match self.deck_answer_target(item) {
+            Ok(target) => self.bot.gate.allows(&target),
+            Err(error) => {
+                eprintln!(
+                    "deck-service: 判断待ち {} の対象を読めないので、Deck からは答えない: {error}",
+                    item.id
+                );
+                false
+            }
+        }
+    }
+
+    /// [`Self::deck_may_answer`] を、答えを渡し終えるまで持つ許可で確かめる。
+    pub(super) fn deck_answer_permit(
+        &self,
+        item: &AttentionItem,
+    ) -> Result<BotPermit<'_>, ApiError> {
+        let target = self.deck_answer_target(item)?;
+        self.bot
+            .gate
+            .permit(&target)
+            .ok_or_else(|| self.bot_refusal())
+    }
+
+    /// 停止中か保護中で断るときのエラー。
+    pub(super) fn bot_refusal(&self) -> ApiError {
+        match self.bot_running() {
+            true => bot_control::held(),
+            false => bot_control::fenced(),
+        }
+    }
+
+    /// 判断待ちに答えると進む仕事の対象。リポジトリが決まらなければ `Unknown`（有効な排他が1つでもあれば答えない）。
+    fn deck_answer_target(&self, item: &AttentionItem) -> Result<BotTarget, StoreError> {
+        // dot の書き込みの承認と dot の質問の `session` は dot の会話なので、仕事のセッションとして見ない。
+        if is_dot_write(&item.id) {
+            let preview = item.permission.as_ref().map(|p| p.input_preview.as_str());
+            let write = preview.and_then(|text| serde_json::from_str::<DotWrite>(text).ok());
+            let repos = match write {
+                // Track を作る・動かすのは、Deck の中の記録だけ。
+                Some(DotWrite::CreateTrack { .. } | DotWrite::MoveTrack { .. }) => {
+                    return Ok(BotTarget::NoRepo);
+                }
+                Some(DotWrite::SendMessage { session, .. }) => {
+                    return self.bot_target_of(&session, &[]);
+                }
+                Some(DotWrite::StartSession { work, .. }) => vec![work.repo],
+                Some(DotWrite::EnqueuePr { pr, .. }) => vec![pr.repo().clone()],
+                Some(
+                    DotWrite::CreateIssue {
+                        repo: Some(repo), ..
+                    }
+                    | DotWrite::ReportDeckIssue { repo, .. },
+                ) => vec![repo],
+                Some(DotWrite::CreateIssue {
+                    repo: None,
+                    project,
+                    ..
+                }) => self.repos_of_project(&project),
+                Some(DotWrite::ReviewIdea { issues, .. }) => {
+                    distinct(issues.iter().map(|issue| issue.repo().clone()))
+                }
+                None => Vec::new(),
+            };
+            return Ok(repos_or_unknown(repos));
+        }
+        if let Some(work) = &item.work {
+            return Ok(BotTarget::repo(&work.repo));
+        }
+        if let Some(dot) = dot_questions::asker(&item.id) {
+            let records = lock(&self.inner).store.coordinators()?;
+            let project = records
+                .into_iter()
+                .find(|r| r.id == dot)
+                .and_then(|r| r.project);
+            let repos = project.map_or_else(Vec::new, |id| self.repos_of_project(&id));
+            return Ok(repos_or_unknown(repos));
+        }
+        if let Some(session) = &item.session {
+            return self.bot_target_of(session, &[]);
+        }
+        let track = is_cloud_ask(&item.id).then(|| cloud_asker(&item.id));
+        let repos = match track.flatten() {
+            Some(id) => {
+                let state = lock(&self.inner).store.state()?;
+                let track = state.tracks.iter().find(|t| t.id == id);
+                track.map_or_else(Vec::new, track_repos)
+            }
+            None => Vec::new(),
+        };
+        Ok(repos_or_unknown(repos))
     }
 
     /// bot の文を作業セッションへ送る。`runtime` のロックを持ったまま呼ぶ。`repos` は文の対象（空なら送り先から
@@ -207,6 +306,7 @@ impl Service {
         match sent {
             Ok(outcome) => Ok(BotSent::Sent(outcome)),
             Err(AgentError::Fenced) => Ok(BotSent::Held),
+            Err(AgentError::DeliveryUnknown) => Ok(BotSent::Unconfirmed),
             Err(error) => Err(agent_error(error)),
         }
     }
@@ -250,6 +350,15 @@ impl Service {
             text,
             queued_at: now,
         }
+    }
+}
+
+/// リポジトリが決まらなければ、対象は分からない。
+pub(super) fn repos_or_unknown(repos: Vec<RepoRef>) -> BotTarget {
+    if repos.is_empty() {
+        BotTarget::Unknown
+    } else {
+        BotTarget::Repos(repos)
     }
 }
 

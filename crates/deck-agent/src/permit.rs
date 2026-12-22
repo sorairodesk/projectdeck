@@ -18,6 +18,8 @@ pub trait StartPermit: Send + Sync {
     fn allowed(&self, repos: &[RepoRef]) -> bool;
     /// 渡してよければ許可を返す。だめなら `None`。持っている間に、もう一度取らない。
     fn acquire<'a>(&'a self, repos: &[RepoRef]) -> Option<Permit<'a>>;
+    /// 止まっていなければ許可を返す。保護は見ない（利用者が統括 dot に話した発言）。
+    fn acquire_open(&self) -> Option<Permit<'_>>;
 }
 
 /// 常に許す（停止の仕組みにつながない使い方）。
@@ -29,6 +31,10 @@ impl StartPermit for AlwaysPermit {
     }
 
     fn acquire<'a>(&'a self, _: &[RepoRef]) -> Option<Permit<'a>> {
+        Some(Box::new(()))
+    }
+
+    fn acquire_open(&self) -> Option<Permit<'_>> {
         Some(Box::new(()))
     }
 }

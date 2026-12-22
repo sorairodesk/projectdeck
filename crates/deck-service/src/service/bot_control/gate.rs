@@ -135,6 +135,10 @@ impl StartPermit for BotGate {
         let permit = self.permit(&BotTarget::of(repos))?;
         Some(Box::new(permit))
     }
+
+    fn acquire_open(&self) -> Option<Permit<'_>> {
+        Some(Box::new(self.open()?))
+    }
 }
 
 #[cfg(test)]

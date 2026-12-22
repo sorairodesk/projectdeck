@@ -24,10 +24,12 @@ use deck_api::*;
 use deck_store::StoredState;
 use serde::{Deserialize, Serialize};
 
+use super::bot_send::{repos_or_unknown, session_repos};
 use super::clarify::BeforeWork;
 use super::dot_writes::is_dot_write;
 use super::merge_queue::notices::works_of_pr;
 use super::restart_record::reason;
+use super::revive::Resumption;
 use super::{Service, lock, not_found, project_of};
 
 /// worker の知らせの先頭。承認の結果の知らせ（「Deck からの自動の知らせ」）とは分ける。
@@ -111,7 +113,7 @@ pub(crate) fn needs_dot(notice: &DotNotice<'_>) -> Result<(), Quiet> {
             Milestone::Turn { .. } => Ok(()),
             Milestone::Attention { .. } => Err(Quiet::Attention),
             Milestone::Interrupted { resumed: true } => Err(Quiet::Resumed),
-            Milestone::Interrupted { resumed: false } => Ok(()),
+            Milestone::Interrupted { resumed: false } | Milestone::Unconfirmed => Ok(()),
             // 待機中に止まった。PR の結果を待っているなら Deck が節目で続きを送るので、送らない。
             Milestone::Stopped if *open_pr => Err(Quiet::Stopped),
             Milestone::Stopped => Ok(()),
@@ -327,16 +329,22 @@ impl DotWorkers {
     }
 
     /// 止まったセッションを取り出す。`ready` が false の dot の分は残す。dot のいないセッションは
-    /// `dot: None` で返す（知らせる先はないが、Deck が自動で始めたものは続きを頼む）。
+    /// `dot: None` で返す（知らせる先はないが、Deck が自動で始めたものは続きを頼む）。`held` のセッションには今は続きを
+    /// 頼めないので、ターンの途中だったものは残す。
     pub(crate) fn take_interrupted(
         &mut self,
         ready: impl Fn(&CoordinatorId) -> bool,
+        held: impl Fn(&SessionId) -> bool,
     ) -> Vec<Stopped> {
         let mut taken = Vec::new();
         let before = (self.interrupted.len(), self.stopped_idle.len());
         let mut sort = |list: Vec<SessionId>, idle: bool, this: &Self| {
             let mut kept = Vec::new();
             for session in list {
+                if !idle && held(&session) {
+                    kept.push(session);
+                    continue;
+                }
                 match this.dot_of(&session) {
                     Some(dot) if ready(&dot) => taken.push(Stopped {
                         session,
@@ -465,6 +473,17 @@ impl DotWorkers {
         }
     }
 
+    /// `session` を worker でなくす。
+    pub(crate) fn unassign(&mut self, session: &SessionId) {
+        let before = self.workers.len();
+        self.workers.retain(|w| &w.session != session);
+        if self.workers.len() != before
+            && let Err(error) = self.save()
+        {
+            eprintln!("deck-service: worker の対応を保存できない: {error}");
+        }
+    }
+
     /// worker の作業の前の確認の記録（決めたこと・食い違い・原則）を覚える。worker でなければ何もしない。`ended` は、始めた時点で
     /// 作業に付いていた merge 済み・閉じた PR（前の段の PR など）。この worker の作業ではないので、
     /// 知らせ済みにしておく。
@@ -565,6 +584,8 @@ pub(crate) enum Milestone {
     Interrupted {
         resumed: bool,
     },
+    /// ターンの途中で止まったので続きを頼んだが、届いたか分からない。
+    Unconfirmed,
     /// サービスを止めたとき（本番の入れ替えなど）に待機中だった。プロセスを閉じたので、続けるには
     /// `send_to_session` で頼む（同じ会話を再開する）。
     Stopped,
@@ -633,6 +654,15 @@ impl Service {
             return;
         }
         lock(&self.dot_workers).assign(session, dot);
+    }
+
+    /// 渡せなかった指示のために付け替えた割り当てを、前の dot（いなければなし）に戻す。
+    pub(super) fn restore_worker(&self, session: &SessionId, before: Option<&CoordinatorId>) {
+        let mut workers = lock(&self.dot_workers);
+        match before {
+            Some(dot) => workers.assign(session, dot),
+            None => workers.unassign(session),
+        }
     }
 
     /// bot（dot）が起こしたセッションの起動元を保存する（#773）。再起動のあと、停止中の再提示を抑える対象
@@ -713,11 +743,17 @@ impl Service {
         if !lock(&self.dot_workers).has_interrupted() {
             return;
         }
+        let state = lock(&self.inner).store.state().ok();
+        // 保護中のリポジトリの作業には続きを頼めない。取り出さずに残し、解けたあとの回に頼む（#773）。
+        let held = |session: &SessionId| {
+            let repos = state.as_ref().map(|state| session_repos(state, session));
+            let target = repos_or_unknown(repos.unwrap_or_default());
+            !self.bot.gate.allows(&target)
+        };
         let taken = {
             let dots = lock(&self.dots);
-            lock(&self.dot_workers).take_interrupted(|dot| dots.contains_key(dot))
+            lock(&self.dot_workers).take_interrupted(|dot| dots.contains_key(dot), held)
         };
-        let state = lock(&self.inner).store.state().ok();
         let mut dots: Vec<CoordinatorId> = Vec::new();
         let auto_started = |session: &SessionId| {
             state.as_ref().is_some_and(|state| {
@@ -739,18 +775,27 @@ impl Service {
             let Some(dot) = dot else {
                 // 知らせる先のない、Deck が自動で始めた作業は、ターンの途中だったときだけ黙って続きを頼む。
                 let (action, why) = if !idle && auto_started(&session) {
-                    if self.resume_interrupted_worker(runtime, &session) {
-                        (RestartAction::Resumed, reason::RESUMED_AUTO)
-                    } else {
-                        // 前のプロセスがまだ残っているだけなら、次の定期整理でやり直す。
-                        let running = self
-                            .owned_session(&session)
-                            .is_ok_and(|s| super::revive::previous_process_running(&s));
-                        if running {
+                    match self.resume_interrupted_worker(runtime, &session) {
+                        Resumption::Asked => (RestartAction::Resumed, reason::RESUMED_AUTO),
+                        Resumption::Unconfirmed => {
+                            (RestartAction::Left, reason::RESUME_UNCONFIRMED_ALONE)
+                        }
+                        // 確かめたあとで bot が止まったか、保護された。解けたあとの回に頼む。
+                        Resumption::Held => {
                             lock(&self.dot_workers).record_interrupted(vec![session], vec![]);
                             continue;
                         }
-                        (RestartAction::Left, reason::RESUME_FAILED_ALONE)
+                        Resumption::Failed => {
+                            // 前のプロセスがまだ残っているだけなら、次の定期整理でやり直す。
+                            let running = self
+                                .owned_session(&session)
+                                .is_ok_and(|s| super::revive::previous_process_running(&s));
+                            if running {
+                                lock(&self.dot_workers).record_interrupted(vec![session], vec![]);
+                                continue;
+                            }
+                            (RestartAction::Left, reason::RESUME_FAILED_ALONE)
+                        }
                     }
                 } else if asked(&session) {
                     (RestartAction::AskedUser, reason::ASKED)
@@ -783,8 +828,17 @@ impl Service {
                 let open_pr = state.as_ref().is_some_and(|s| has_open_pr(s, &session));
                 (Milestone::Stopped, open_pr)
             } else {
-                let resumed = self.resume_interrupted_worker(runtime, &session);
-                (Milestone::Interrupted { resumed }, false)
+                let milestone = match self.resume_interrupted_worker(runtime, &session) {
+                    Resumption::Asked => Milestone::Interrupted { resumed: true },
+                    Resumption::Failed => Milestone::Interrupted { resumed: false },
+                    Resumption::Unconfirmed => Milestone::Unconfirmed,
+                    // 失敗とは知らせない。残しておき、解けたあとの回に頼む。
+                    Resumption::Held => {
+                        lock(&self.dot_workers).record_interrupted(vec![session], vec![]);
+                        continue;
+                    }
+                };
+                (milestone, false)
             };
             let notice = DotNotice::Worker {
                 milestone: &milestone,
@@ -805,6 +859,9 @@ impl Service {
                 }
                 Milestone::Interrupted { .. } => {
                     (RestartAction::DotNotified, reason::RESUME_FAILED_DOT)
+                }
+                Milestone::Unconfirmed => {
+                    (RestartAction::DotNotified, reason::RESUME_UNCONFIRMED_DOT)
                 }
                 _ if open_pr => (RestartAction::AwaitingPr, reason::AWAITING_PR),
                 _ => (RestartAction::DotNotified, reason::IDLE_DOT),
@@ -1026,6 +1083,10 @@ impl Service {
             Milestone::Interrupted { resumed: false } => "は、Deck のサービスの再起動でターンの途中に止まりました（失敗）。\
                  最後の返答は途中までです。続きが要るなら send_to_session で頼むと、作業フォルダが残っていれば\
                  同じ会話を再開します"
+                .to_string(),
+            Milestone::Unconfirmed => "は、Deck のサービスの再起動でターンの途中に止まったので、\
+                 Deck が同じ会話に続きを頼みましたが、届いたか分かりません。二重に届くのを避けるため、送り直していません。\
+                 続きを頼み直す前に read_session で会話を見て、続いているかを確かめてください"
                 .to_string(),
             Milestone::Stopped => "は、Deck のサービスの再起動でプロセスを閉じました（待機中で、ターンの途中ではありませんでした）。\
                  作業の続きは自動では始まりません。続きが要るなら send_to_session で頼むと、作業フォルダが残っていれば\
@@ -1251,7 +1312,7 @@ mod tests {
         let mut workers = DotWorkers::open(dir.path());
         assert!(workers.has_interrupted());
         // p2 の dot がまだ起きていなければ、b は残す。c は知らせる先がないので、dot なしで返す。
-        let taken = workers.take_interrupted(|dot| dot == &self::dot("p1"));
+        let taken = workers.take_interrupted(|dot| dot == &self::dot("p1"), |_| false);
         assert_eq!(
             taken,
             vec![
@@ -1266,7 +1327,7 @@ mod tests {
         assert!(workers.has_interrupted());
 
         let mut workers = DotWorkers::open(dir.path());
-        let taken = workers.take_interrupted(|_| true);
+        let taken = workers.take_interrupted(|_| true, |_| false);
         assert_eq!(taken, vec![stopped(&b, "p2", false)]);
         assert!(!workers.has_interrupted());
         assert!(!dir.path().join("interrupted.json").exists());
@@ -1298,7 +1359,7 @@ mod tests {
 
         let mut workers = DotWorkers::open(dir.path());
         assert!(workers.has_interrupted());
-        let taken = workers.take_interrupted(|_| true);
+        let taken = workers.take_interrupted(|_| true, |_| false);
         assert_eq!(
             taken,
             vec![

@@ -507,6 +507,10 @@ impl Service {
                 }
                 // bot の停止中か、リポジトリの保護中。始めていないので、解けたあとの回に見直す。
                 Ok(BotSent::Held) => None,
+                // 届いていれば2回になるので、始め直さずに見てもらう。
+                Ok(BotSent::Unconfirmed) => failed(
+                    "作業のセッションに頼んだが、届いたか分からない。会話を見て確かめる".into(),
+                ),
                 Err(error) => failed(format!("セッションに送れない: {}", error.message)),
             };
         }

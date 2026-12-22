@@ -77,9 +77,17 @@ impl Service {
                     },
                     _ => return Err(invalid("権限の確認には allow か deny で答える")),
                 };
-                runtime
+                // Deck が許可するときは、渡し終えるまで停止と保護を待たせる（#773）。利用者の答えは妨げない。
+                let permit = match super::overnight_decide::answers_overnight(&request) {
+                    true => Some(self.deck_answer_permit(&item)?),
+                    false => None,
+                };
+                let answered = runtime
                     .answer_permission(session, &permission.request_id, decision)
-                    .map_err(agent_error)?;
+                    .map_err(agent_error);
+                // `pump_locked` は順番待ちを起こすときに門を取るので、呼ぶ前に放す。
+                drop(permit);
+                answered?;
                 // 閉じる出来事は deck-agent が出す。
                 self.pump_locked(runtime);
                 let closed = lock(&self.inner).store.attention(id)?;

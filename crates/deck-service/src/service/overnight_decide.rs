@@ -35,6 +35,11 @@ use super::{Service, is_dot_ask, is_dot_write, lock, merge_queue, restart_permis
 /// おやすみモードで答えるときの再送の鍵の頭。判断待ちごとに1つ。
 const OVERNIGHT_KEY_PREFIX: &str = "deck-overnight:";
 
+/// おやすみモードで Deck が出した答えか。
+pub(super) fn answers_overnight(request: &AnswerRequest) -> bool {
+    request.idempotency_key.0.starts_with(OVERNIGHT_KEY_PREFIX)
+}
+
 /// 作業セッションの権限の確認の ID の頭（deck-agent の `machine.rs`）。
 const PERMISSION_PREFIX: &str = "permission:";
 
@@ -51,6 +56,7 @@ impl Service {
             if self.decided_overnight(&item.id)
                 || self.tried_overnight(&item.id)
                 || first.answer_to(item).is_none()
+                || !self.deck_may_answer(item)
             {
                 continue;
             }
@@ -64,12 +70,17 @@ impl Service {
                 .open_attention
                 .iter()
                 .find(|now| now.id == item.id);
-            let Some(answer) = still.and_then(|item| look.answer_to(item)) else {
+            // 保護中の仕事の分は、答えずに開いたまま残す。試したとも数えないので、解けたら同じ夜に選べる（#773）。
+            let Some(answer) = still
+                .filter(|item| self.deck_may_answer(item))
+                .and_then(|item| look.answer_to(item))
+            else {
                 continue;
             };
             let now = look.now;
             // 答えたあとの知らせ（再開の文）が記録を見るので、先に残す。
             self.record_overnight_decision(&item.id, now);
+            self.bot_boundary("overnight_answer");
             let request = AnswerRequest {
                 answer,
                 idempotency_key: IdempotencyKey(format!("{OVERNIGHT_KEY_PREFIX}{}", item.id.0)),
@@ -112,7 +123,8 @@ impl Service {
 impl Service {
     /// おやすみモードの答えが `Err` で返ったあとの片付け。
     ///
-    /// - まだ開いている：答えは届いていない。記録を消し、同じ夜には答え直さない。
+    /// - まだ開いている：答えは届いていない。記録を消し、同じ夜には答え直さない。bot の停止か保護で届かなかった
+    ///   だけなら、解けたあとにもう一度選べるように、答え直さない印は付けない（#773）。
     /// - `at` より後に閉じた：答えは閉じたが、その後（再開の知らせなど）が失敗した。Deck が決めたものとして
     ///   記録を残す。
     /// - `at` より前に閉じた：利用者が先に答えた。記録を消す。
@@ -130,7 +142,9 @@ impl Service {
             }
             None => {
                 self.forget_overnight_decision(id);
-                self.mark_overnight_tried(id);
+                if item.as_ref().is_none_or(|item| self.deck_may_answer(item)) {
+                    self.mark_overnight_tried(id);
+                }
             }
         }
         eprintln!(

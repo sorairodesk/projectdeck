@@ -20,6 +20,7 @@ use deck_store::{IconStore, IdeaStore};
 use super::*;
 use crate::{Clock, DefaultModels, Deps, DotSettings};
 
+mod deck_decides;
 mod unknown;
 mod withdraw;
 mod withdraw_paused;

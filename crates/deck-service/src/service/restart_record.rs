@@ -18,6 +18,8 @@ pub(super) mod reason {
     pub(crate) const RESUME_FAILED_DOT: &str =
         "ターンの途中で止まり、続きを頼めなかったので、dot に知らせた";
     pub(crate) const RESUME_FAILED_ALONE: &str = "ターンの途中で止まり、続きを頼めなかった。知らせる dot がいないので、止まったままなら取り残しの見張りが知らせる";
+    pub(crate) const RESUME_UNCONFIRMED_DOT: &str = "ターンの途中で止まり、続きを頼んだが、届いたか分からない。送り直さずに、会話を見て確かめるよう dot に知らせた";
+    pub(crate) const RESUME_UNCONFIRMED_ALONE: &str = "ターンの途中で止まり、続きを頼んだが、届いたか分からない。送り直していないので、会話を見て確かめる";
     pub(crate) const BUSY_ALONE: &str = "ターンの途中で止まったが、知らせる dot がいない。止まったままなら取り残しの見張りが知らせる";
     pub(crate) const IDLE_DOT: &str = "手すきで止まったので、dot に知らせた";
     pub(crate) const IDLE_ALONE: &str =

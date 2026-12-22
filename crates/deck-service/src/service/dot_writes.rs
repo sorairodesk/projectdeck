@@ -18,6 +18,7 @@ use crate::check_model;
 use deck_store::{BoardMove, IdempotentResponse, StoreWrite, TrackRecord};
 use serde_json::{Map, Value, json};
 
+use super::bot_send::BotSent;
 use super::*;
 
 /// dot の書き込みの承認待ちの、判断待ちの ID の先頭。CLI の権限の確認（`permission:`）と区別する。
@@ -1775,13 +1776,17 @@ impl Service {
             DotWrite::SendMessage { session, text } => {
                 self.dot_send_target(session)?;
                 // 送ったあとの出来事で知らせられるように、先に覚える。
+                let before = lock(&self.dot_workers).dot_of(session);
                 if let Some(dot) = requester {
                     self.assign_worker(session, dot);
                 }
                 // 相手が作業中か、ドレインの間は、ためておいてあとで渡す。
-                let sent = self
-                    .bot_send_to_session(runtime, session, text, &[])?
-                    .accepted(self.bot_running())?;
+                let sent = self.bot_send_to_session(runtime, session, text, &[])?;
+                // 停止か保護で渡していないので、節目の知らせ先も変えない。
+                if sent == BotSent::Held {
+                    self.restore_worker(session, before.as_ref());
+                }
+                let sent = sent.accepted(self.bot_running())?;
                 Ok(done(if sent.queued {
                     json!({ "session": session, "queued": true })
                 } else {

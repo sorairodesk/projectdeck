@@ -1120,6 +1120,7 @@ impl Service {
             match self.bot_send_to_session(runtime, id, text, &[]) {
                 Ok(BotSent::Sent(_) | BotSent::Queued(_)) => return Ok(()),
                 // 届いたか分からないものは、送り直さない。
+                Ok(sent @ BotSent::Unconfirmed) => return sent.accepted(true).map(|_| ()),
                 Err(error) if error.kind == ApiErrorKind::Internal => return Err(error),
                 Ok(BotSent::Held) => {}
                 Err(error) => eprintln!(

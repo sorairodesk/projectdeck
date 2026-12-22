@@ -22,6 +22,7 @@
 //!
 //! 判断待ちの ID は `restart-perm:<前の確認の ID>` にする。
 
+use super::bot_send::BotSent;
 use super::*;
 
 const PREFIX: &str = "restart-perm:";
@@ -124,6 +125,20 @@ fn resume_text(item: &AttentionItem, by_overnight: bool, via: &str) -> String {
     )
 }
 
+/// 答えて閉じた `item` を、もう一度開くときの形。
+fn again_open(item: &AttentionItem, now: Timestamp) -> AttentionItem {
+    AttentionItem {
+        id: AttentionId(format!("{}~{:x}", item.id.0, now.unix_secs())),
+        status: AttentionStatus::Open,
+        answer: None,
+        resolved_at: None,
+        resolution: None,
+        display: None,
+        created_at: now,
+        ..item.clone()
+    }
+}
+
 impl Service {
     /// 答えられなくなった権限の確認 `item` を失効で閉じ、`reissue` なら代わりに再開の判断待ちを出す。
     /// 閉じるのと出し直すのは1つにまとめて記録する（間で落ちて判断待ちが消えないように）。
@@ -199,58 +214,93 @@ impl Service {
         };
         let resumed = self.resume_after_restart(runtime, session, item);
         self.pump_locked(runtime);
-        if let Err(error) = &resumed {
-            // 答えはもう閉じたので、選び直せるように同じ判断待ちを出し直す。
-            if let Err(store) = self.reopen_restart_ask(item, &error.message) {
-                eprintln!("deck-service: {session} の再開の判断待ちを出し直せない: {store}");
+        // 答えはもう閉じたので、選び直せるように同じ判断待ちを出し直す。
+        let (again, result) = match resumed {
+            Ok(BotSent::Sent(_) | BotSent::Queued(_)) => return Ok(()),
+            // 答えを閉じたあとで bot が止まったか、保護された。失敗ではないので、理由も「出し直した」印も付けず、
+            // 解けたあとにおやすみモードがもう一度選べるようにする（#773）。
+            Ok(BotSent::Held) => {
+                self.forget_overnight_decision(&item.id);
+                (self.reopen_held_ask(item), Err(self.bot_refusal()))
             }
+            // 届いていれば、選び直すと同じ文が2回になる。出し直さず、会話を見るよう知らせる。
+            Ok(BotSent::Unconfirmed) => {
+                self.tell_unconfirmed_resume(session);
+                return Err(agent_error(AgentError::DeliveryUnknown));
+            }
+            Err(error) => (self.reopen_restart_ask(item, &error.message), Err(error)),
+        };
+        if let Err(store) = again {
+            eprintln!("deck-service: {session} の再開の判断待ちを出し直せない: {store}");
         }
-        resumed
+        result
     }
 
-    /// 再起動で止まったセッションを起こし直し、止まったことを知らせる。
+    /// 再起動で止まったセッションに再開の文を書いたが、届いたか分からないことを、全体の流れに1行出す。
+    pub(super) fn tell_unconfirmed_resume(&self, session: &SessionId) {
+        let now = self.clock.now();
+        let entry = DeckEvent::TimelineAppended(TimelineEntry {
+            rev: Rev(0),
+            at: now,
+            kind: TimelineKind::MessageSummary,
+            summary: "再起動で止まった作業に続きを頼んだが、届いたか分からない。二重に届くのを避けるため、送り直して\
+                      いない。会話を見て確かめ、続いていなければ、もう1度送る"
+                .into(),
+            work: None,
+            session: Some(session.clone()),
+        });
+        let mut inner = lock(&self.inner);
+        if let Err(error) = self.record(&mut inner, now, entry) {
+            eprintln!(
+                "deck-service: {session} の再開が届いたか分からないことを記録できない: {error}"
+            );
+        }
+    }
+
+    /// 再起動で止まったセッションを起こし直し、止まったことを知らせる。Deck が選んだ再開は bot の仕事なので、
+    /// ほかの bot の文と同じ入口で送る（#773）。
     fn resume_after_restart(
         &self,
         runtime: &mut dyn AgentRuntime,
         session: &SessionId,
         item: &AttentionItem,
-    ) -> Result<(), ApiError> {
+    ) -> Result<BotSent, ApiError> {
         if self.draining() {
             return Err(conflict(
                 "サービスの入れ替え中なので、いまは再開しない。入れ替えのあとでもう一度選ぶ",
             ));
         }
-        // 利用者が再開を選んだときだけ、手動の作業のままにする（おやすみモードでは Deck が選ぶ）。
-        let by = match self.decided_overnight(&item.id) {
-            true => StartedBy::Bot,
-            false => StartedBy::Manual,
-        };
-        self.revive_if_unknown(runtime, session, by)?;
+        let by_deck = self.decided_overnight(&item.id);
+        let text = resume_text(item, by_deck, &self.via_note(&item.id));
+        if by_deck {
+            return self.bot_send_to_session(runtime, session, &text, &[]);
+        }
+        // 利用者が再開を選んだときだけ、手動の作業のままにする。
+        self.revive_if_unknown(runtime, session, StartedBy::Manual)?;
         self.ensure_not_restoring(session)?;
-        runtime
-            .send(
-                session,
-                &resume_text(
-                    item,
-                    self.decided_overnight(&item.id),
-                    &self.via_note(&item.id),
-                ),
-            )
-            .map_err(agent_error)?;
-        Ok(())
+        match runtime.send(session, &text) {
+            Ok(outcome) => Ok(BotSent::Sent(outcome)),
+            Err(AgentError::DeliveryUnknown) => Ok(BotSent::Unconfirmed),
+            Err(error) => Err(agent_error(error)),
+        }
+    }
+
+    /// 停止か保護で行えなかった再開の判断待ちを、同じ問いのまま開き直す。閉じた ID には答え直せないので、ID だけを
+    /// 変える。
+    fn reopen_held_ask(&self, item: &AttentionItem) -> Result<(), StoreError> {
+        let again = again_open(item, self.clock.now());
+        let mut inner = lock(&self.inner);
+        self.record(
+            &mut inner,
+            again.created_at,
+            DeckEvent::AttentionOpened(again),
+        )
     }
 
     /// 再開できなかった判断待ちを、理由を添えて出し直す。
     fn reopen_restart_ask(&self, item: &AttentionItem, reason: &str) -> Result<(), StoreError> {
         let now = self.clock.now();
-        let mut again = item.clone();
-        again.id = AttentionId(format!("{}~{:x}", item.id.0, now.unix_secs()));
-        again.status = AttentionStatus::Open;
-        again.answer = None;
-        again.resolved_at = None;
-        again.resolution = None;
-        again.display = None;
-        again.created_at = now;
+        let mut again = again_open(item, now);
         again.replaces = Some(item.id.clone());
         let base = item
             .ask

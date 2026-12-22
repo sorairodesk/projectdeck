@@ -17,9 +17,11 @@ use deck_agent::fake::RuntimeCall;
 
 /// 外から呼び出しを見られる runtime。bot の仕事の印は [`Shared::marks`] に残す。
 #[derive(Clone, Default)]
-struct Shared {
-    fake: Arc<Mutex<FakeAgentRuntime>>,
+pub(super) struct Shared {
+    pub(super) fake: Arc<Mutex<FakeAgentRuntime>>,
     marks: Arc<Mutex<Vec<SessionId>>>,
+    /// 次の送信を、この失敗にする。
+    pub(super) fail_send: Arc<Mutex<Option<AgentError>>>,
 }
 
 impl AgentRuntime for Shared {
@@ -33,6 +35,9 @@ impl AgentRuntime for Shared {
         lock(&self.fake).start(spec)
     }
     fn send(&mut self, id: &SessionId, text: &str) -> Result<SendOutcome, AgentError> {
+        if let Some(error) = lock(&self.fail_send).take() {
+            return Err(error);
+        }
         lock(&self.fake).send(id, text)
     }
     fn send_with_images(
@@ -66,7 +71,7 @@ impl AgentRuntime for Shared {
     }
 }
 
-fn session() -> SessionId {
+pub(super) fn session() -> SessionId {
     SessionId("worker".into())
 }
 
@@ -74,13 +79,13 @@ fn global() -> CoordinatorId {
     CoordinatorId(GLOBAL_COORDINATOR.into())
 }
 
-fn record(h: &Harness, event: DeckEvent) {
+pub(super) fn record(h: &Harness, event: DeckEvent) {
     let mut inner = lock(&h.service.inner);
     let now = h.service.clock.now();
     h.service.record(&mut inner, now, event).unwrap();
 }
 
-fn state(h: &Harness, state: SessionState) {
+pub(super) fn state(h: &Harness, state: SessionState) {
     record(
         h,
         DeckEvent::SessionUpdated(AgentSession {
@@ -109,7 +114,7 @@ fn state(h: &Harness, state: SessionState) {
 }
 
 /// 手動で始めた作業のセッションが1つ、待機しているサービス。
-fn sending() -> (Harness, Shared) {
+pub(super) fn sending() -> (Harness, Shared) {
     let h = harness();
     let runtime = Shared::default();
     let mut spec = LaunchSpec::work("/tmp");
@@ -132,7 +137,7 @@ fn sending() -> (Harness, Shared) {
     (h, runtime)
 }
 
-fn sent(runtime: &Shared) -> Vec<String> {
+pub(super) fn sent(runtime: &Shared) -> Vec<String> {
     lock(&runtime.fake)
         .calls
         .iter()
@@ -143,7 +148,7 @@ fn sent(runtime: &Shared) -> Vec<String> {
         .collect()
 }
 
-fn launches(runtime: &Shared) -> usize {
+pub(super) fn launches(runtime: &Shared) -> usize {
     let fake = lock(&runtime.fake);
     fake.calls
         .iter()
@@ -151,7 +156,7 @@ fn launches(runtime: &Shared) -> usize {
         .count()
 }
 
-fn bot_send(h: &Harness, text: &str) -> BotSent {
+pub(super) fn bot_send(h: &Harness, text: &str) -> BotSent {
     let mut runtime = lock(&h.service.runtime);
     h.service
         .bot_send_to_session(runtime.as_mut(), &session(), text, &[])
@@ -163,13 +168,13 @@ fn deliver(h: &Harness) {
     h.service.deliver_queued(runtime.as_mut());
 }
 
-fn resume(h: &Harness) {
+pub(super) fn resume(h: &Harness) {
     h.service.bot_drive().unwrap();
     h.service.bot_test_command(BotOperation::Resume);
     assert!(h.service.bot_running());
 }
 
-fn outbox(h: &Harness, target: &QueueTarget) -> usize {
+pub(super) fn outbox(h: &Harness, target: &QueueTarget) -> usize {
     lock(&h.service.inner)
         .store
         .bot_messages_for(target)

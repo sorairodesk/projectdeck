@@ -24,7 +24,7 @@ use crate::permit::AlwaysPermit;
 use crate::runtime::{new_uuid, now};
 use crate::{
     AgentError, AgentRuntime, ClaudeCodeExecutor, Executor, ImageInput, LaunchSpec,
-    PermissionDecision, StartFrom, StartPermit, StartedBy, StartedSession,
+    PermissionDecision, Permit, StartFrom, StartPermit, StartedBy, StartedSession,
 };
 
 /// まだ起こしていないプロセスの pid。
@@ -63,14 +63,49 @@ enum Slot {
 struct Pending {
     text: String,
     images: Vec<ImageInput>,
-    /// bot の発言なら、その対象のリポジトリ（属さないものは空）。利用者の発言は `None`（#773）。
-    bot: Option<Vec<RepoRef>>,
+    needs: Needs,
 }
 
-/// ためた発言に bot のものがあれば、その対象のリポジトリ。bot の発言が順番待ちに入るのは、bot が起こした実行の
-/// 最初の発言だけなので、対象は1組に決まる。
-fn bot_repos_of(messages: &[Pending]) -> Option<Vec<RepoRef>> {
-    messages.iter().find_map(|message| message.bot.clone())
+/// 渡すのに要る許可（#773）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Needs {
+    /// 利用者の発言。いつでも渡す。
+    Nothing,
+    /// 利用者から統括 dot への発言。bot のターンが始まるので、止まっている間は渡さない。すぐに渡せるときと同じく、
+    /// リポジトリの保護は見ない。
+    Open,
+    /// bot の発言。止まっている間と、対象のリポジトリ（属さないものは空）の保護中は渡さない。
+    Repos(Vec<RepoRef>),
+}
+
+impl Needs {
+    /// 今の停止と保護の写しでは渡してよいか。止まっているかは、呼ぶ側がフェンスで見る。
+    fn allowed(&self, permits: &dyn StartPermit) -> bool {
+        match self {
+            Self::Nothing | Self::Open => true,
+            Self::Repos(repos) => permits.allowed(repos),
+        }
+    }
+
+    /// 渡し終えるまで持つ許可。取れなければ `None`、要らなければ `Some(None)`。
+    fn acquire<'a>(&self, permits: &'a dyn StartPermit) -> Option<Option<Permit<'a>>> {
+        match self {
+            Self::Nothing => Some(None),
+            Self::Open => permits.acquire_open().map(Some),
+            Self::Repos(repos) => permits.acquire(repos).map(Some),
+        }
+    }
+}
+
+/// ためた発言を続けて渡すのに要る許可。bot の発言があれば、その対象。bot の発言が順番待ちに入るのは、bot が起こした
+/// 実行の最初の発言だけなので、対象は1組に決まる。
+fn needs_of(messages: &[Pending]) -> Needs {
+    let bot = messages
+        .iter()
+        .find(|message| matches!(message.needs, Needs::Repos(_)));
+    let dot = messages.iter().find(|message| message.needs == Needs::Open);
+    bot.or(dot)
+        .map_or(Needs::Nothing, |message| message.needs.clone())
 }
 
 pub struct ProcessPool<R> {
@@ -222,7 +257,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
             let Some(Slot::Queued { messages, .. }) = self.sessions.get(id).map(|t| &t.slot) else {
                 return false;
             };
-            bot_repos_of(messages).is_none_or(|repos| self.permit.allowed(&repos))
+            needs_of(messages).allowed(self.permit.as_ref())
         })
     }
 
@@ -326,14 +361,17 @@ impl<R: AgentRuntime> ProcessPool<R> {
                 id
             }
         };
-        let bot = (spec.started_by == StartedBy::Bot).then(|| spec.bot_repos.clone());
+        let needs = match spec.started_by {
+            StartedBy::Bot => Needs::Repos(spec.bot_repos.clone()),
+            StartedBy::Manual => Needs::Nothing,
+        };
         let messages = spec
             .prompt
             .take()
             .map(|text| Pending {
                 text,
                 images: Vec::new(),
-                bot,
+                needs,
             })
             .into_iter()
             .collect();
@@ -414,16 +452,12 @@ impl<R: AgentRuntime> ProcessPool<R> {
             if self.inner.is_fenced() {
                 break;
             }
-            let bot = match self.sessions.get(&id).map(|tracked| &tracked.slot) {
-                Some(Slot::Queued { messages, .. }) => bot_repos_of(messages),
+            let needs = match self.sessions.get(&id).map(|tracked| &tracked.slot) {
+                Some(Slot::Queued { messages, .. }) => needs_of(messages),
                 _ => continue,
             };
-            let _permit = match bot {
-                Some(repos) => match permits.acquire(&repos) {
-                    Some(permit) => Some(permit),
-                    None => continue,
-                },
-                None => None,
+            let Some(_permit) = needs.acquire(permits.as_ref()) else {
+                continue;
             };
             if !self.make_room() {
                 break;
@@ -478,12 +512,8 @@ impl<R: AgentRuntime> ProcessPool<R> {
             let Some(tracked) = self.sessions.get_mut(&id) else {
                 continue;
             };
-            let _permit = match bot_repos_of(&tracked.held) {
-                Some(repos) => match permits.acquire(&repos) {
-                    Some(permit) => Some(permit),
-                    None => continue,
-                },
-                None => None,
+            let Some(_permit) = needs_of(&tracked.held).acquire(permits.as_ref()) else {
+                continue;
             };
             let messages = std::mem::take(&mut tracked.held);
             self.deliver_all(&id, messages);
@@ -597,7 +627,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         let pending = || Pending {
             text: text.to_string(),
             images: images.to_vec(),
-            bot: dot.then(Vec::new),
+            needs: if dot { Needs::Open } else { Needs::Nothing },
         };
         let others_waiting = self.next_runnable().is_some();
         let fenced = self.inner.is_fenced();
@@ -950,16 +980,22 @@ mod tests {
     struct Deny {
         held: Mutex<Vec<String>>,
         asked: Mutex<usize>,
+        /// 全体の保護。リポジトリに属さない bot の実行も断る。
+        all: Mutex<bool>,
+        stopped: Mutex<bool>,
     }
 
     impl StartPermit for Deny {
         fn allowed(&self, repos: &[RepoRef]) -> bool {
             let held = self.held.lock().unwrap();
-            !repos.iter().any(|repo| held.contains(&repo.name))
+            !*self.all.lock().unwrap() && !repos.iter().any(|repo| held.contains(&repo.name))
         }
         fn acquire<'a>(&'a self, repos: &[RepoRef]) -> Option<crate::Permit<'a>> {
             *self.asked.lock().unwrap() += 1;
             self.allowed(repos).then(|| Box::new(()) as _)
+        }
+        fn acquire_open(&self) -> Option<crate::Permit<'_>> {
+            (!*self.stopped.lock().unwrap()).then(|| Box::new(()) as _)
         }
     }
 
@@ -1020,6 +1056,36 @@ mod tests {
         assert_eq!(launcher.said().len(), 4);
     }
 
+    /// 枠が一杯で待った、利用者から統括 dot への発言は、全体の保護では待たせない（枠が空いていればすぐ渡るのと
+    /// 同じ）。止まっている間は渡さない。bot の発言は、保護が解けるまで待つ。
+    #[test]
+    fn what_the_user_says_to_the_dot_waits_for_a_slot_but_not_for_a_protection() {
+        let launcher = Quiet::default();
+        let (mut pool, deny) = one_slot(&launcher, 1);
+        let first = pool.start(chat("first")).unwrap().id;
+        let mut dot = LaunchSpec::coordinator("/tmp");
+        dot.started_by = StartedBy::Bot;
+        let dot = pool.start(dot).unwrap().id;
+        assert!(pool.send(&dot, "相談").unwrap().queued);
+        let mut bot = chat("bot");
+        bot.started_by = StartedBy::Bot;
+        pool.start(bot).unwrap();
+        *deny.all.lock().unwrap() = true;
+        *deny.stopped.lock().unwrap() = true;
+        pool.close(&first).unwrap();
+        pool.drain_events();
+        assert_eq!(launcher.said(), [["first"]], "止まっている間に渡した");
+        *deny.stopped.lock().unwrap() = false;
+        pool.drain_events();
+        assert_eq!(launcher.said(), [["first"], ["相談"]]);
+        pool.close(&dot).unwrap();
+        pool.drain_events();
+        assert_eq!(launcher.said().len(), 2, "保護中に bot の発言を渡した");
+        *deny.all.lock().unwrap() = false;
+        pool.drain_events();
+        assert_eq!(launcher.said()[2], ["bot"]);
+    }
+
     /// 順番を待っていた発言が届いたか分からなければ、全体の流れの1行で知らせ、渡し直さない。後ろは残す。
     #[test]
     fn an_unconfirmed_queued_message_is_told_and_not_resent() {
@@ -1030,7 +1096,7 @@ mod tests {
         let waiting = ["second", "third"].map(|text| Pending {
             text: text.into(),
             images: vec![],
-            bot: None,
+            needs: Needs::Nothing,
         });
         pool.hold(&id, waiting.into_iter());
         // 子が標準入力を読まない間、書き込みは戻らない。

@@ -785,8 +785,8 @@ impl Service {
                 TimeoutDefault::Proceed if !self.undoable_when_seen(&item, deadline) => {}
                 TimeoutDefault::Proceed => {
                     // bot 一時停止（#773）：期限経由の proceed は bot の仕事や書き込みを起こすので、停止中は
-                    // 実行しない（解除後に遡って実行もしない）。カードは閉じずに待つ。
-                    if !self.bot_running() {
+                    // 実行しない。その話のリポジトリの保護中も同じ。カードは閉じずに待つ。
+                    if !self.deck_may_answer(&item) {
                         continue;
                     }
                     // `timeout_action` が、推す選択肢があって、main・費用・権限・公開にかかわらないと
