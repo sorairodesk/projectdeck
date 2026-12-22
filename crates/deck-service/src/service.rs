@@ -57,6 +57,9 @@ pub use cloud::{
     CloudReads, CommandLauncher, TokenCheck,
 };
 mod checkpoints;
+mod deck_reports;
+pub use deck_reports::DeckReports;
+pub(crate) use deck_reports::report_deck_issue_tool;
 mod devices;
 mod diff;
 pub use diff::DiffPlaces;
@@ -77,6 +80,8 @@ pub(crate) use sessions::{BlockAttachment, BlockReply, append_launch, gh_env_for
 mod export;
 mod fix_loop;
 mod icon_suggest;
+mod idea_judgments;
+pub use idea_judgments::IdeaJudging;
 mod ideas;
 mod integrity_watch;
 mod lane_drift;
@@ -344,6 +349,8 @@ pub struct Service {
     cloud: std::sync::OnceLock<cloud::CloudAccess>,
     /// Slack の読み取り。config.json の `slack` がなければ空のまま。
     slack: std::sync::OnceLock<SlackAccess>,
+    /// Deck 自身の不具合の出し先（`deck_reports.rs`、#796）。版のリポジトリが分からなければ空のまま。
+    deck_reports: std::sync::OnceLock<DeckReports>,
     /// 判断待ちの通知の設定（#355）。
     notifications: std::sync::OnceLock<Arc<crate::Notifications>>,
     /// おやすみモード（#412）の ON・OFF と終わる時刻。
@@ -369,6 +376,10 @@ pub struct Service {
     search_log: Mutex<search_log::SearchLog>,
     /// Idea と Track に付けた計測の契約（`measurement.rs`、#205）。
     measurements: Mutex<measurement::Measurements>,
+    /// Idea の一括の判定（`idea_judgments.rs`、#163）。持ったままほかのロックは取らない。
+    idea_judgments: Mutex<idea_judgments::IdeaJudgments>,
+    /// 判定役と材料の取得元。設定しなければ、判定は使えない。
+    idea_judging: std::sync::OnceLock<IdeaJudging>,
     /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
@@ -896,6 +907,7 @@ impl Service {
             restoring: Mutex::default(),
             cloud: std::sync::OnceLock::new(),
             slack: std::sync::OnceLock::new(),
+            deck_reports: std::sync::OnceLock::new(),
             notifications: std::sync::OnceLock::new(),
             overnight: Mutex::default(),
             host_monitor: std::sync::OnceLock::new(),
@@ -931,6 +943,10 @@ impl Service {
             measurements: Mutex::new(measurement::Measurements::open(
                 data_dir.join(measurement::MEASUREMENT_FILE),
             )),
+            idea_judgments: Mutex::new(idea_judgments::IdeaJudgments::open(
+                data_dir.join(idea_judgments::IDEA_JUDGMENTS_FILE),
+            )),
+            idea_judging: std::sync::OnceLock::new(),
             fix_loop: std::sync::OnceLock::new(),
             agent_plugins: std::sync::OnceLock::new(),
             track_progress: Mutex::default(),

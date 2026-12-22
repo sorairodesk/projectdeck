@@ -588,8 +588,14 @@ pub fn AnswerPanel(
             view! {
                 <ExplainedGate
                     item=item
+                    // 呼び出し側の行は、対象の質問の問いを出していない。対象から外れたと分かったら、ここで出す。
                     fallback=std::sync::Arc::new(move || {
-                        view! { <ReplyAnswer item=plain.clone() sending=sending /> }.into_any()
+                        let ask = super::attention::display(&plain).title;
+                        view! {
+                            {super::attention::ask_view(plain.kind, ask, "attention-ask")}
+                            <ReplyAnswer item=plain.clone() sending=sending />
+                        }
+                        .into_any()
                     })
                 />
             }
@@ -852,11 +858,13 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
     let text = RwSignal::new(String::new());
     // 正式パック（#246）の対象から外れてこの欄に替わったときは、そこで書いていた文とエラーの文を引き継ぐ。
     // 印が届き直すとこの欄も作り直されるので、書き足した文も書き戻しておく（引き継いだときだけ残る）。
-    if let Some(handed) = explained::hand_over(&item.id) {
-        text.set(handed.text);
-        if handed.error.is_some() {
-            sending.error.set(handed.error);
-        }
+    if let Some((handed, error)) = explained::hand_over(&item.id) {
+        text.set(handed);
+        Effect::new(move |_| {
+            if let Some(error) = error.get() {
+                sending.error.set(Some(error));
+            }
+        });
     }
     let write = Callback::new(move |value: String| {
         sending
@@ -903,7 +911,9 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
             placeholder="文章で答える"
             aria-label="文章で答える"
             prop:value=move || text.get()
-            on:input=move |ev| write.run(event_target_value(&ev))
+            on:input=move |ev| {
+                write.try_run(event_target_value(&ev));
+            }
         ></textarea>
         <div class="actions">
             <button
@@ -983,7 +993,9 @@ fn missing_view(
                 class="notice-action"
                 data-ui="attention-ask-back"
                 disabled=locked
-                on:click=move |_| write.run(ask_back.clone())
+                on:click=move |_| {
+                    write.try_run(ask_back.clone());
+                }
             >
                 "聞き返す文を入れる"
             </button>
@@ -1351,9 +1363,10 @@ pub(super) fn edit_fold(fold: EditFold) -> AnyView {
             <p class="weak">"案を選び、直してほしいことを添えて答えます。相手は出し直さずに、選んだ案をそのとおり直して進めます。"</p>
             <select
                 aria-label="直す案"
+                prop:value=move || picked.get().map(|index| index.to_string()).unwrap_or_default()
                 on:change=move |ev| {
                     if let Ok(index) = event_target_value(&ev).parse::<u32>() {
-                        pick.run(index);
+                        pick.try_run(index);
                     }
                 }
             >
@@ -1366,7 +1379,9 @@ pub(super) fn edit_fold(fold: EditFold) -> AnyView {
                 placeholder="直してほしいこと（例：題を短くする）"
                 aria-label="直してほしいこと"
                 prop:value=move || edits.get()
-                on:input=move |ev| write.run(event_target_value(&ev))
+                on:input=move |ev| {
+                    write.try_run(event_target_value(&ev));
+                }
             ></textarea>
             <div class="actions">
                 <button
@@ -1377,7 +1392,9 @@ pub(super) fn edit_fold(fold: EditFold) -> AnyView {
                             || picked.with(Option::is_none)
                             || edits.with(|t| t.trim().is_empty())
                     }
-                    on:click=move |_| send.run(())
+                    on:click=move |_| {
+                        send.try_run(());
+                    }
                 >
                     {send_label}
                 </button>

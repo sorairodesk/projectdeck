@@ -977,8 +977,8 @@ pub fn row_label(item: &AttentionItem, detail: &str, max: usize) -> String {
     format!("{kind}{detail}")
 }
 
-/// 問いをそのままの形で使う所（検索のパレット、[`crate::cards::project_attention`]）の1行。ライブの問いを出してよい行は問い
-/// （`ask`）を縮めずに、正式対象の行は [`row_label`] と同じ識別用の名前を返す。
+/// 問いをそのままの形で使う所（検索のパレット、bot の報告、[`crate::cards::project_attention`]）の1行。
+/// ライブの問いを出してよい行は問い（`ask`）を縮めずに、正式対象の行は [`row_label`] と同じ識別用の名前を返す。
 pub fn ask_or_label(item: &AttentionItem, detail: &str) -> String {
     if shows_live_question(item) {
         item.ask.clone()
@@ -1028,6 +1028,31 @@ pub fn open_row_fields(
         recommendation: shown.and_then(|d| d.recommendation.clone()),
         deadline: crate::snooze::deadline_badge(item, now, offset_secs),
         reversal: reversal_of(item),
+        missing: shown.and_then(|d| missing_label(&d.missing)),
+    }
+}
+
+/// 一番上の帯の1件で、回答の欄の上に出す項目。正式パックの対象は、どちらも空（すぐ下の回答の欄が、見せた版の
+/// 問いと足りない材料を描くので、重ねて出さない）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BandFields {
+    /// 問い（`display.title`、なければ `ask`）。
+    pub ask: Option<String>,
+    /// 材料不足の札の文字。
+    pub missing: Option<String>,
+}
+
+/// [`BandFields`] を選ぶ。
+pub fn band_fields(item: &AttentionItem) -> BandFields {
+    if !shows_live_question(item) {
+        return BandFields {
+            ask: None,
+            missing: None,
+        };
+    }
+    let shown = item.display.as_ref();
+    BandFields {
+        ask: Some(shown.map_or(item.ask.clone(), |d| d.title.clone())),
         missing: shown.and_then(|d| missing_label(&d.missing)),
     }
 }
@@ -1601,6 +1626,29 @@ mod tests {
                 recommendation: None,
                 deadline: None,
                 reversal: None,
+                missing: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_band_card_leaves_the_question_to_the_answer_panel_when_explained() {
+        let mut decision = item(&["A", "B"], false, Some(0));
+        decision.display.as_mut().unwrap().missing = vec![deck_api::PacketGap::Premise];
+        let live = band_fields(&decision);
+        assert_eq!(live.ask.as_deref(), Some("どれにしますか"));
+        assert!(live.missing.is_some());
+        let mut off = decision.clone();
+        off.display.as_mut().unwrap().explained = Some(false);
+        assert_eq!(band_fields(&off), live);
+        let mut old = decision.clone();
+        old.display = None;
+        assert_eq!(band_fields(&old).ask.as_deref(), Some("どれにしますか"));
+        assert_eq!(band_fields(&old).missing, None);
+        assert_eq!(
+            band_fields(&explained(decision)),
+            BandFields {
+                ask: None,
                 missing: None,
             }
         );
