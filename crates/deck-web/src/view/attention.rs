@@ -4,6 +4,7 @@
 //! 「あとで見る」でスヌーズしたものは一覧から外し、下の畳んだ「あとで見る (n)」にまとめる（[`crate::snooze`]）。
 //! 開いて中身が画面に出た1件は「見た」とサービスへ知らせる（[`watch_seen`]、#237・#254）。
 //! 矢印・A・R・Enter・Esc で次々に答えられる（[`keys`]、#383）。
+//! 一覧の続きに、終わって未読・動いている・待機のセッションを並べ、上から順に片付けられるようにする（[`AttentionRest`]、#482）。
 //! 似た判断待ちは組にして並べ、切り替えを入れたときだけ同じ答えを組のほかへも送る（[`forward`]、#270）。
 
 mod decision_band;
@@ -28,6 +29,7 @@ use crate::attention_context::{Conversation, Links, conversation_of, project_of,
 use crate::attention_merge::{self, MergeGroup};
 use crate::attention_seen::{DWELL_MS, SeenGate, SeenSent};
 use crate::sync::Shared;
+use crate::view::agents::AttentionRest;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::explained::ExplainedGate;
 use crate::view::markdown::markdown_view;
@@ -381,6 +383,12 @@ pub fn AttentionPage(
                         }}
                     </Show>
                 </div>
+                // 判断待ちの続き。広い画面では一覧の下、狭い画面では開いた判断待ちの下に出す。
+                <Show when=move || !show_resolved.get()>
+                    <div class="attention-rest" data-ui="attention-rest">
+                        <AttentionRest shared=shared />
+                    </div>
+                </Show>
             </div>
         </Show>
     }

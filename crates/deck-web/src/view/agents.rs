@@ -1,11 +1,13 @@
-//! Agent の一覧。区分、並び、状態はサービスが返したものをそのまま出す。
+//! Agent の一覧。自分を待っている順の組に分けて出す（[`agent_list::queue`]）。状態はサービスが返したものをそのまま
+//! 出す。判断待ちの画面にも、同じ行を続けて並べる（[`AttentionRest`]、#482）。
 
 use deck_api::{SessionId, StateSnapshot};
 use leptos::prelude::*;
 
-use crate::agent_list::{self, RowView};
+use crate::agent_list::{self, RowView, SectionView};
 use crate::base::Connection;
 use crate::client;
+use crate::route;
 use crate::sync::Shared;
 use crate::view::load::load;
 use crate::view::minute;
@@ -14,8 +16,14 @@ use crate::view::time::utc_offset_secs;
 use crate::view::trace::SlowCallsView;
 use crate::view::unread::{self as reads, NewMark};
 
-#[component]
-pub fn AgentsPage(shared: Shared) -> impl IntoView {
+/// 組に分けた一覧と、直近の取り直しの失敗。
+struct Queue {
+    sections: Memo<Option<Vec<SectionView>>>,
+    error: RwSignal<Option<String>>,
+}
+
+/// セッションを、自分を待っている順の組に分けたもの（[`agent_list::queue`]、#482）。
+fn queue(shared: Shared) -> Queue {
     let Shared {
         snapshot,
         connection,
@@ -52,50 +60,79 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
     let minute = minute::current(clock_skew);
     let sections = Memo::new(move |_| {
         let now = minute.get();
-        // 開始の時刻と再起動のあとの扱いは一覧の応答にないので、手元のセッションから引く。
-        let (started, restarts) = snapshot.with(|s| {
-            s.as_ref()
-                .map(|s| {
-                    let started = s
-                        .sessions
-                        .iter()
-                        .filter_map(|x| x.started_at.map(|at| (x.id.clone(), at)))
-                        .collect::<Vec<_>>();
-                    let restarts = s
-                        .sessions
-                        .iter()
-                        .filter_map(|x| {
-                            agent_list::shown_restart(x, &s.said, now)
-                                .map(|h| (x.id.clone(), h.clone()))
-                        })
-                        .collect::<Vec<_>>();
-                    (started, restarts)
-                })
-                .unwrap_or_default()
-        });
-        let started_of = |id: &SessionId| {
-            started
-                .iter()
-                .find_map(|(sid, at)| (sid == id).then_some(*at))
-        };
-        let restart_of = |id: &SessionId| {
-            restarts
-                .iter()
-                .find_map(|(sid, h)| (sid == id).then(|| h.clone()))
-        };
-        loaded.data.with(|list| {
-            list.as_ref().map(|list| {
-                agent_list::sections(
+        snapshot.with(|s| {
+            // 一覧の応答にない事柄は、手元の状態から引く。
+            let side = |id: &SessionId| {
+                s.as_ref()
+                    .map(|s| agent_list::side_of(s, id, reads::session_is_new(s, id), now))
+                    .unwrap_or_default()
+            };
+            loaded.data.with(|list| {
+                let list = list.as_ref()?;
+                Some(agent_list::queue(
                     list,
-                    &started_of,
-                    &restart_of,
+                    &side,
                     offline.get(),
                     now,
                     utc_offset_secs(),
-                )
+                ))
             })
         })
     });
+    Queue {
+        sections,
+        error: loaded.error,
+    }
+}
+
+/// 組1つ。見出しと行。
+fn section_view(
+    snapshot: RwSignal<Option<StateSnapshot>>,
+    name: &'static str,
+    class: &'static str,
+    rows: Vec<RowView>,
+) -> impl IntoView {
+    view! {
+        <section class="pick-group" data-ui="agent-group" data-ui-key=name>
+            <ColumnHeading name=name class=class count=Signal::stored(rows.len()) />
+            <ul class="pick-lines">
+                {rows.into_iter().map(|row| agent_row(snapshot, row)).collect_view()}
+            </ul>
+        </section>
+    }
+}
+
+/// 判断待ちの画面で、判断待ちの一覧の続きに並べる組（#482）：終わって未読、動いている、待機。その前に、
+/// 判断待ちを出さずに止まっているもの（失敗など）を置く。WASM を分けるビルドでは、Agent の一覧と同じく
+/// あとから読む（#520）。最初に読む WASM を増やさず、判断待ちの一覧も待たせない。
+#[component]
+pub fn AttentionRest(shared: Shared) -> impl IntoView {
+    view! {
+        <Suspense fallback=|| ()>{Suspend::new(attention_rest(shared))}</Suspense>
+    }
+}
+
+#[cfg_attr(feature = "split", lazy)]
+async fn attention_rest(shared: Shared) -> AnyView {
+    let snapshot = shared.snapshot;
+    let Queue { sections, error } = queue(shared);
+    view! {
+        {move || error.get().map(|error| view! { <p class="notice notice-error">{error}</p> })}
+        {move || agent_list::after_questions(sections.get().unwrap_or_default())
+            .into_iter()
+            .map(|s| section_view(snapshot, s.name, s.class, s.rows))
+            .collect_view()}
+        <a class="weak" href=route::AGENTS_HREF data-ui="attention-agents">
+            "未確認と終了も含めて Agent の一覧で見る"
+        </a>
+    }
+    .into_any()
+}
+
+#[component]
+pub fn AgentsPage(shared: Shared) -> impl IntoView {
+    let snapshot = shared.snapshot;
+    let Queue { sections, error } = queue(shared);
     // どれかに新着があれば、まとめて既読にする操作を出す。
     let any_new =
         Memo::new(move |_| snapshot.with(|s| s.as_ref().is_some_and(reads::agents_any_new)));
@@ -108,7 +145,7 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
     };
     view! {
         <div class="pick">
-            {move || loaded.error.get().map(|error| view! { <p class="notice notice-error">{error}</p> })}
+            {move || error.get().map(|error| view! { <p class="notice notice-error">{error}</p> })}
             <Show when=move || any_new.get()>
                 <div class="actions">
                     <button type="button" data-ui="agents-read-all" on:click=read_all>
@@ -123,17 +160,7 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
                 }
                 Some(sections) => sections
                     .into_iter()
-                    .map(|section| {
-                        let count = section.rows.len();
-                        view! {
-                            <section class="pick-group">
-                                <ColumnHeading name=section.name class=section.class count=Signal::stored(count) />
-                                <ul class="pick-lines">
-                                    {section.rows.into_iter().map(|row| agent_row(snapshot, row)).collect_view()}
-                                </ul>
-                            </section>
-                        }
-                    })
+                    .map(|s| section_view(snapshot, s.name, s.class, s.rows))
                     .collect_view()
                     .into_any(),
             }}
@@ -152,6 +179,10 @@ fn agent_row(snapshot: RwSignal<Option<StateSnapshot>>, row: RowView) -> impl In
         class,
         title,
         badge,
+        moved,
+        pr,
+        checks,
+        asking: _,
         preview,
         meta,
         restart,
@@ -170,7 +201,15 @@ fn agent_row(snapshot: RwSignal<Option<StateSnapshot>>, row: RowView) -> impl In
                 <span class="work-row">
                     <span class="pick-title">{title}</span>
                     {move || fresh().then(|| view! { <NewMark /> })}
+                </span>
+                // 状態・最後の動き・PR の検査を1行で見比べられるようにする（#482）。
+                <span class="agent-now" data-ui="agent-now">
                     <span class="badge">{badge}</span>
+                    {moved.map(|text| view! { <span class="meta">{text}</span> })}
+                    {pr.map(|text| view! { <span class="meta">{text}</span> })}
+                    {checks.map(|(text, tone)| view! {
+                        <span class=format!("badge {tone}") data-ui="agent-checks">{text}</span>
+                    })}
                 </span>
                 {preview.map(|text| view! { <span class="pick-title">{text}</span> })}
                 <span class="meta">{meta}</span>

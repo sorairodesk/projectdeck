@@ -1237,7 +1237,7 @@ pub fn adjacent_columns(column: Column) -> (Option<Column>, Option<Column>) {
 }
 
 /// バッジの色の種類に対応する CSS のクラス。
-fn card_tone_class(tone: CardTone) -> &'static str {
+pub(crate) fn card_tone_class(tone: CardTone) -> &'static str {
     match tone {
         CardTone::Working => "ses-working",
         CardTone::Waiting => "ses-waiting",

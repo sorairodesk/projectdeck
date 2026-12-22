@@ -1,21 +1,88 @@
 //! Agent の一覧と、セッションの画面の見出しに出す文字と色。ブラウザなしで試験できる。
 //!
-//! 区分、並び、状態はサービス（`GET /v2/agents`）が決めた値をそのまま描く。ここでは並べ替えも、
-//! 観測の時刻から鮮度を判定することもしない。
+//! 状態と、組の中の並びはサービス（`GET /v2/agents`）が決めた値をそのまま描き、観測の時刻から鮮度を
+//! 判定することはしない。組だけは、自分を待っている順（判断待ち → 終わって未読 → 動いている → 待機）に
+//! ここで分け直す（[`queue`]、#482）。読んだかどうかは端末の中にしかなく、サービスは知らないため。
 
 use deck_api::{
     AgentList, AgentRow, AgentSectionKind, AgentSession, BindingTarget, Effort, ExternalSource,
     ProjectId, RestartAction, RestartHandling, SessionId, SessionRole, SessionSaid, SessionState,
-    StateSnapshot, Timestamp, Track, TrackItem, UsageTotal, WorkRef, WorkSummary,
+    StateSnapshot, Timestamp, Track, TrackCard, TrackItem, UsageTotal, WorkRef, WorkSummary,
 };
 
-use crate::cards::{ago, clock, session_class};
+use crate::cards::{ago, card_tone_class, clock, session_class};
 use crate::chat::state_label;
 use crate::route;
 
-/// 区分1つの表示。
+/// 一覧の組。上から、自分を待っている順（#482）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    /// 開いた判断待ちがある、許可か回答を待っている、失敗した。
+    Waiting,
+    /// 動いておらず、まだ読んでいない返答か知らせがある。
+    FinishedUnread,
+    /// 順番待ちか作業中。
+    Active,
+    /// 次の送信を待っている。
+    Idle,
+    /// 状態を確かめられない。
+    Others,
+    /// Deck の外で開いたもの。
+    Outside,
+    /// 終わって、読むものもない。
+    Finished,
+}
+
+impl Group {
+    const ALL: [Group; 7] = [
+        Group::Waiting,
+        Group::FinishedUnread,
+        Group::Active,
+        Group::Idle,
+        Group::Others,
+        Group::Outside,
+        Group::Finished,
+    ];
+
+    /// 見出しと、その色を選ぶクラス。
+    fn heading(self) -> (&'static str, &'static str) {
+        match self {
+            Group::Waiting => ("判断待ち", "ses-waiting"),
+            Group::FinishedUnread => ("終わって未読", "ses-done"),
+            Group::Active => ("動いている", "ses-working"),
+            Group::Idle => ("待機", "ses-idle"),
+            Group::Others => ("未確認", "ses-unknown"),
+            Group::Outside => ("Deck の外で開いたもの（読むだけ）", "ses-idle"),
+            Group::Finished => ("終了", "ses-done"),
+        }
+    }
+}
+
+/// 一覧の応答にない、行ごとの事柄。手元の状態から引く（[`side_of`]）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Side {
+    /// 開いた判断待ちがあるか。
+    pub asking: bool,
+    /// 動いておらず、まだ読んでいない返答か知らせがあるか（[`finished_unread`]）。
+    pub unread: bool,
+    /// 人に向けた最新の発言の時刻。
+    pub said_at: Option<Timestamp>,
+    /// 最後に動いた時刻。はっきり分からなければ `None`（[`last_moved`]）。
+    pub moved_at: Option<Timestamp>,
+    /// つないだ PR の状態と番号（`Draft #12` など）。
+    pub pr: Option<String>,
+    /// PR の検査の結果と、色を選ぶクラス。
+    pub checks: Option<(String, &'static str)>,
+    /// セッションの開始。
+    pub started_at: Option<Timestamp>,
+    /// 出しておく再起動のあとの扱い（[`shown_restart`]）。
+    pub restart: Option<RestartHandling>,
+}
+
+/// 組1つの表示。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SectionView {
+    pub group: Group,
     pub name: &'static str,
     /// 見出しの色を選ぶクラス。
     pub class: &'static str,
@@ -35,6 +102,14 @@ pub struct RowView {
     pub title: String,
     /// 状態のバッジの文字。
     pub badge: &'static str,
+    /// 最後の動きからの経過。分からなければ `None`。
+    pub moved: Option<String>,
+    /// つないだ PR の状態と番号。
+    pub pr: Option<String>,
+    /// PR の検査の結果と、色を選ぶクラス。
+    pub checks: Option<(String, &'static str)>,
+    /// 開いた判断待ちがあるか。判断待ちの画面では、上の一覧にある判断待ちと同じものを2度出さないのに使う。
+    pub asking: bool,
     pub preview: Option<String>,
     /// 作業の番号、用途、モデル、出どころ、観測の時刻を「・」でつないだもの。
     pub meta: String,
@@ -44,58 +119,217 @@ pub struct RowView {
     pub restart: Option<String>,
 }
 
-/// サービスの一覧を、受け取った順のまま表示の値にする。サービスに届かないあいだ（`offline`）は、
-/// 手元に残った前回の状態を事実として出さず、すべて未確認にする。
-/// `started` は、セッションの開始の時刻（手元のセッションの値）。一覧の応答には入っていないので引く。
-/// `restart` は、出す再起動のあとの扱い（手元のセッションから [`shown_restart`] で選んだもの）。
-/// これも一覧の応答には入っていないので引く。
-pub fn sections(
+/// サービスの一覧を、自分を待っている順の組に分けて表示の値にする。行のない組は含めない。組の中は
+/// サービスが返した順のまま。ただし「終わって未読」は、いくつもの区分から集まるので、発言の新しい順に
+/// 並べる（入口の数の印が開く1件と、いちばん上の行をそろえる。[`finished_unread`]）。
+///
+/// サービスに届かないあいだ（`offline`）は、手元に残った前回の状態を事実として出さず、すべて未確認に
+/// する。`side` は、一覧の応答にない事柄（[`side_of`]）。
+pub fn queue(
     list: &AgentList,
-    started: &dyn Fn(&SessionId) -> Option<Timestamp>,
-    restart: &dyn Fn(&SessionId) -> Option<RestartHandling>,
+    side: &dyn Fn(&SessionId) -> Side,
     offline: bool,
     now: Timestamp,
     offset: i64,
 ) -> Vec<SectionView> {
-    list.sections
+    let rows: Vec<(Group, &AgentRow, Side)> = list
+        .sections
         .iter()
-        .map(|section| {
-            let (name, class) = section_name(section.kind);
-            SectionView {
+        .flat_map(|section| section.rows.iter().map(|row| (section.kind, row)))
+        .map(|(kind, row)| {
+            let side = side(&row.session);
+            (group_of(kind, row.state, &side), row, side)
+        })
+        .collect();
+    Group::ALL
+        .into_iter()
+        .filter_map(|group| {
+            let mut members: Vec<_> = rows.iter().filter(|(g, ..)| *g == group).collect();
+            if group == Group::FinishedUnread {
+                members.sort_by(|(_, a, side_a), (_, b, side_b)| {
+                    newest_first((side_a.said_at, &a.session), (side_b.said_at, &b.session))
+                });
+            }
+            let (name, class) = group.heading();
+            (!members.is_empty()).then(|| SectionView {
+                group,
                 name,
                 class,
-                rows: section
-                    .rows
-                    .iter()
-                    .map(|row| {
-                        let mut view = row_view(row, started(&row.session), offline, now, offset);
-                        view.restart = restart(&row.session)
-                            .map(|handling| restart_label(&handling, now, offset));
-                        view
-                    })
+                rows: members
+                    .into_iter()
+                    .map(|(_, row, side)| row_view(row, side, offline, now, offset))
                     .collect(),
-            }
+            })
         })
         .collect()
 }
 
-fn section_name(kind: AgentSectionKind) -> (&'static str, &'static str) {
+/// 判断待ちの画面で、判断待ちの一覧の続きに並べる組（#482）。開いた判断待ちのあるセッションは、上の一覧に
+/// その判断待ちがあるので除き、残り（失敗したものなど）だけを出す。未確認・Deck の外・終了は、片付けるものでは
+/// ないので Agent の一覧にだけ出す。
+pub fn after_questions(sections: Vec<SectionView>) -> Vec<SectionView> {
+    sections
+        .into_iter()
+        .filter_map(|mut section| match section.group {
+            Group::Waiting => {
+                section.name = "止まっている（判断待ちなし）";
+                section.rows.retain(|row| !row.asking);
+                (!section.rows.is_empty()).then_some(section)
+            }
+            Group::FinishedUnread | Group::Active | Group::Idle => Some(section),
+            Group::Others | Group::Outside | Group::Finished => None,
+        })
+        .collect()
+}
+
+/// 行の組。`kind` と `state` はサービスが決めた区分と状態。
+fn group_of(kind: AgentSectionKind, state: SessionState, side: &Side) -> Group {
     match kind {
-        AgentSectionKind::NeedsAction => ("対応が必要", "ses-waiting"),
-        AgentSectionKind::Active => ("動いている", "ses-working"),
-        AgentSectionKind::Others => ("そのほか", "ses-unknown"),
-        AgentSectionKind::Outside => ("Deck の外で開いたもの（読むだけ）", "ses-idle"),
-        AgentSectionKind::Finished => ("終了", "ses-done"),
+        // 許可待ちなのに開いた判断待ちがないのは、Deck が決まりに従って自分で答えている途中
+        // （[`deck_api::AttentionItem::is_by_policy`]）。人が決めることはないので、上に出さない。
+        AgentSectionKind::NeedsAction
+            if state == SessionState::WaitingPermission && !side.asking =>
+        {
+            Group::Active
+        }
+        AgentSectionKind::NeedsAction => Group::Waiting,
+        AgentSectionKind::Outside => Group::Outside,
+        AgentSectionKind::Active if state.in_turn() => Group::Active,
+        _ if side.unread => Group::FinishedUnread,
+        AgentSectionKind::Active => Group::Idle,
+        AgentSectionKind::Others => Group::Others,
+        AgentSectionKind::Finished => Group::Finished,
     }
 }
 
-fn row_view(
-    row: &AgentRow,
-    started: Option<Timestamp>,
-    offline: bool,
-    now: Timestamp,
-    offset: i64,
-) -> RowView {
+/// 新しい順。同じ時刻は ID の順にして、取り直しで入れ替わらないようにする。
+fn newest_first(
+    a: (Option<Timestamp>, &SessionId),
+    b: (Option<Timestamp>, &SessionId),
+) -> std::cmp::Ordering {
+    b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0))
+}
+
+/// 開いた判断待ちがあるか。
+fn is_asking(state: &StateSnapshot, session: &SessionId) -> bool {
+    state
+        .attention
+        .iter()
+        .any(|item| item.session.as_ref() == Some(session))
+}
+
+/// 終わって未読か。`unread` は、まだ読んでいない返答か知らせがあるか（[`crate::unread`]）。
+///
+/// 「終わった」は、最後に知っている状態がターンの途中でないこと。プロセスが終わったものも、サービスの
+/// 再起動で止まったものも、観測がなくなって5分で「未確認」になるが、返答が届いていて動いてもいない
+/// ので、読むまで残す。人の答えを待っているもの（開いた判断待ちがある、失敗した）は、判断待ちに出すので
+/// 数えない。
+fn is_finished_unread(state: &StateSnapshot, session: &AgentSession, unread: bool) -> bool {
+    let failed = session.state == SessionState::Failed && session.freshness.is_fresh();
+    unread && !session.state.in_turn() && !failed && !is_asking(state, &session.id)
+}
+
+/// `unread`（まだ読んでいない返答か知らせのあるセッション）のうち、終わって未読のもの。発言の新しい順
+/// で、[`queue`] の「終わって未読」の組と同じ並び。入口の数の印と、押したときに開く1件に使う（#482）。
+pub fn finished_unread<'a>(
+    state: &'a StateSnapshot,
+    unread: impl Iterator<Item = &'a AgentSession>,
+) -> Vec<&'a SessionId> {
+    let mut found: Vec<(Option<Timestamp>, &SessionId)> = unread
+        .filter(|session| is_finished_unread(state, session, true))
+        .map(|session| (said_at(state, &session.id), &session.id))
+        .collect();
+    found.sort_by(|a, b| newest_first(*a, *b));
+    found.into_iter().map(|(_, id)| id).collect()
+}
+
+fn said_at(state: &StateSnapshot, session: &SessionId) -> Option<Timestamp> {
+    state
+        .said
+        .iter()
+        .find(|said| &said.session == session)
+        .map(|said| said.at)
+}
+
+/// 行に添える事柄を、手元の状態から引く。`unread` は、まだ読んでいない返答か知らせがあるか。
+/// もうないセッションなら、何も添えない。
+pub fn side_of(state: &StateSnapshot, id: &SessionId, unread: bool, now: Timestamp) -> Side {
+    let Some(session) = state.sessions.iter().find(|s| &s.id == id) else {
+        return Side::default();
+    };
+    let card = card_of(state, id);
+    let pr = card.and_then(|card| card.display.pr.as_ref());
+    Side {
+        asking: is_asking(state, id),
+        unread: is_finished_unread(state, session, unread),
+        said_at: said_at(state, id),
+        moved_at: last_moved(state, session, card),
+        pr: pr.map(|pr| pr.label.clone()),
+        checks: pr
+            .and_then(|pr| pr.ci.as_ref())
+            .map(|ci| (ci.label.clone(), card_tone_class(ci.tone))),
+        started_at: session.started_at,
+        restart: shown_restart(session, &state.said, now).cloned(),
+    }
+}
+
+/// セッションが紐づいた Track のカード。Track そのものか、Track がつないだ Issue に紐づいていればそのカード。
+fn card_of<'a>(state: &'a StateSnapshot, session: &SessionId) -> Option<&'a TrackCard> {
+    let targets: Vec<&BindingTarget> = state
+        .bindings
+        .iter()
+        .filter(|binding| &binding.session == session)
+        .map(|binding| &binding.target)
+        .collect();
+    state
+        .tracks
+        .iter()
+        .find(|card| targets.iter().any(|target| is_card(target, card)))
+}
+
+/// 紐づけの先が、このカードの Track か、そのつないだ Issue か。
+fn is_card(target: &BindingTarget, card: &TrackCard) -> bool {
+    match target {
+        BindingTarget::Track(id) => id == &card.track.id,
+        BindingTarget::Work(work) => card
+            .display
+            .issues
+            .iter()
+            .any(|issue| issue.work.as_ref() == Some(work)),
+        BindingTarget::Project(_) => false,
+    }
+}
+
+/// 最後に動いた時刻。Track のカードの値（[`TrackCard::moved_at`]）を使う。カードの値は、同じ状態の
+/// セッションが Track に2つ以上あると、どれのものか分からないので使わない。使えないときは、ターンが
+/// 終わっていれば最後の発言の時刻にし、途中なら出さない（前のターンの時刻を今の動きに見せない）。
+/// 観測の時刻は、待機中でも観測のたびに進むので使わない。
+fn last_moved(
+    state: &StateSnapshot,
+    session: &AgentSession,
+    card: Option<&TrackCard>,
+) -> Option<Timestamp> {
+    let of_card = card
+        .filter(|card| card.activity == Some(session.state))
+        .filter(|card| {
+            !state.bindings.iter().any(|binding| {
+                binding.session != session.id
+                    && is_card(&binding.target, card)
+                    && state
+                        .sessions
+                        .iter()
+                        .any(|s| s.id == binding.session && s.state == session.state)
+            })
+        })
+        .and_then(|card| card.moved_at);
+    of_card.or_else(|| {
+        (!session.state.in_turn())
+            .then(|| said_at(state, &session.id))
+            .flatten()
+    })
+}
+
+fn row_view(row: &AgentRow, side: &Side, offline: bool, now: Timestamp, offset: i64) -> RowView {
     let state = if offline {
         SessionState::Unknown
     } else {
@@ -110,9 +344,18 @@ fn row_view(
             None => row.title.clone(),
         },
         badge: state_label(state),
+        moved: side
+            .moved_at
+            .map(|at| format!("最後の動き {}", ago(at, now))),
+        pr: side.pr.clone(),
+        checks: side.checks.clone(),
+        asking: side.asking,
         preview: row.preview.clone(),
-        meta: meta(row, started, now, offset),
-        restart: None,
+        meta: meta(row, side.started_at, now, offset),
+        restart: side
+            .restart
+            .as_ref()
+            .map(|handling| restart_label(handling, now, offset)),
     }
 }
 
@@ -369,52 +612,310 @@ mod tests {
         }
     }
 
-    /// わざと、サービスが返さない並びと、時刻から見れば古い状態を渡す。画面は直さずにそのまま描く。
-    #[test]
-    fn draws_the_sections_order_and_state_the_service_returned() {
-        let list = AgentList {
-            sections: vec![
-                AgentSection {
-                    kind: AgentSectionKind::Finished,
-                    rows: vec![
-                        row("old", SessionState::Working, Some(NOW - 86_400)),
-                        row("new", SessionState::Done, Some(NOW)),
-                    ],
-                },
-                AgentSection {
-                    kind: AgentSectionKind::NeedsAction,
-                    rows: vec![row("none", SessionState::Unknown, None)],
-                },
-            ],
-        };
-        let shown = sections(&list, &|_| None, &|_| None, false, at(NOW), 0);
-        assert_eq!(
-            shown.iter().map(|s| s.name).collect::<Vec<_>>(),
-            vec!["終了", "対応が必要"]
-        );
-        assert_eq!(
-            shown
-                .iter()
-                .flat_map(|s| &s.rows)
-                .map(|r| (r.title.as_str(), r.badge))
-                .collect::<Vec<_>>(),
-            vec![("old", "作業中"), ("new", "終了"), ("none", "未確認")]
-        );
-        assert_eq!(shown[1].rows[0].meta, "企画・作業の紐づけなし・観測なし");
+    fn section(kind: AgentSectionKind, rows: Vec<AgentRow>) -> AgentSection {
+        AgentSection { kind, rows }
     }
 
+    /// 組の見出しと、その中のセッションの並び。
+    fn shape(shown: &[SectionView]) -> Vec<(&'static str, Vec<&str>)> {
+        shown
+            .iter()
+            .map(|s| (s.name, s.rows.iter().map(|r| r.key.as_str()).collect()))
+            .collect()
+    }
+
+    /// サービスの区分から、自分を待っている順の組に分け直す。組の中は、受け取った順のまま。
+    #[test]
+    fn groups_rows_by_what_waits_on_the_user() {
+        let list = AgentList {
+            sections: vec![
+                section(
+                    AgentSectionKind::NeedsAction,
+                    vec![
+                        row("asked", SessionState::Working, Some(NOW)),
+                        row("failed", SessionState::Failed, Some(NOW)),
+                    ],
+                ),
+                section(
+                    AgentSectionKind::Active,
+                    vec![
+                        row("idle", SessionState::Idle, Some(NOW)),
+                        row("working", SessionState::Working, Some(NOW)),
+                        row("read-me", SessionState::Idle, Some(NOW)),
+                        row("queued", SessionState::Queued, Some(NOW)),
+                        row("stopped", SessionState::Interrupted, Some(NOW)),
+                    ],
+                ),
+                section(
+                    AgentSectionKind::Others,
+                    vec![
+                        row("ended", SessionState::Unknown, None),
+                        row("lost", SessionState::Unknown, None),
+                    ],
+                ),
+                section(
+                    AgentSectionKind::Outside,
+                    vec![row("outside", SessionState::Idle, Some(NOW))],
+                ),
+                section(
+                    AgentSectionKind::Finished,
+                    vec![
+                        row("done", SessionState::Done, Some(NOW)),
+                        row("done-new", SessionState::Done, Some(NOW)),
+                    ],
+                ),
+            ],
+        };
+        let side = |id: &SessionId| Side {
+            asking: id.0 == "asked",
+            unread: ["read-me", "ended", "done-new"].contains(&id.0.as_str()),
+            said_at: match id.0.as_str() {
+                "read-me" => Some(at(NOW - 60)),
+                "ended" => Some(at(NOW - 600)),
+                "done-new" => Some(at(NOW - 30)),
+                _ => None,
+            },
+            ..Side::default()
+        };
+        let shown = queue(&list, &side, false, at(NOW), 0);
+        assert_eq!(
+            shape(&shown),
+            vec![
+                ("判断待ち", vec!["asked", "failed"]),
+                // いくつもの区分から集まるので、発言の新しい順。
+                ("終わって未読", vec!["done-new", "read-me", "ended"]),
+                ("動いている", vec!["working", "queued"]),
+                ("待機", vec!["idle", "stopped"]),
+                ("未確認", vec!["lost"]),
+                ("Deck の外で開いたもの（読むだけ）", vec!["outside"]),
+                ("終了", vec!["done"]),
+            ]
+        );
+        // 判断待ちの画面では、上の一覧にある判断待ちを2度出さず、4つの組のほかは出さない。
+        assert_eq!(
+            shape(&after_questions(shown.clone())),
+            vec![
+                ("止まっている（判断待ちなし）", vec!["failed"]),
+                ("終わって未読", vec!["done-new", "read-me", "ended"]),
+                ("動いている", vec!["working", "queued"]),
+                ("待機", vec!["idle", "stopped"]),
+            ]
+        );
+        assert_eq!(shown[0].group, Group::Waiting);
+        assert!(shown[0].rows[0].asking);
+        assert_eq!(shown[4].rows[0].meta, "企画・作業の紐づけなし・観測なし");
+        assert_eq!(
+            queue(&AgentList { sections: vec![] }, &side, false, at(NOW), 0),
+            vec![]
+        );
+    }
+
+    /// 許可待ちなのに開いた判断待ちがないのは、Deck が自分で答えている途中。判断待ちには出さない。
+    #[test]
+    fn what_deck_answers_itself_is_not_put_on_top() {
+        let list = AgentList {
+            sections: vec![section(
+                AgentSectionKind::NeedsAction,
+                vec![
+                    row("by-deck", SessionState::WaitingPermission, Some(NOW)),
+                    row("by-user", SessionState::WaitingPermission, Some(NOW)),
+                    row("question", SessionState::WaitingInput, Some(NOW)),
+                ],
+            )],
+        };
+        let side = |id: &SessionId| Side {
+            asking: id.0 == "by-user",
+            ..Side::default()
+        };
+        assert_eq!(
+            shape(&queue(&list, &side, false, at(NOW), 0)),
+            vec![
+                ("判断待ち", vec!["by-user", "question"]),
+                ("動いている", vec!["by-deck"]),
+            ]
+        );
+    }
+
+    /// 届かない間も組は変えず、状態だけを未確認にする。
     #[test]
     fn an_offline_list_shows_no_state_as_fact() {
         let list = AgentList {
-            sections: vec![AgentSection {
-                kind: AgentSectionKind::Finished,
-                rows: vec![row("a", SessionState::Done, Some(NOW))],
-            }],
+            sections: vec![section(
+                AgentSectionKind::Finished,
+                vec![row("a", SessionState::Done, Some(NOW))],
+            )],
         };
-        let shown = sections(&list, &|_| None, &|_| None, true, at(NOW), 0);
+        let shown = queue(&list, &|_| Side::default(), true, at(NOW), 0);
         assert_eq!(
             (shown[0].rows[0].badge, shown[0].rows[0].class),
             ("未確認", "ses-unknown")
+        );
+    }
+
+    fn session(id: &str, state: &str, freshness: &str) -> AgentSession {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "provider": "claude_code",
+            "ownership": {"kind": "owned", "data": {"pid": 1}},
+            "state": state,
+            "freshness": freshness,
+            "host": "h",
+        }))
+        .unwrap()
+    }
+
+    fn said(id: &str, ago: i64) -> SessionSaid {
+        SessionSaid {
+            session: SessionId(id.into()),
+            seq: 1,
+            at: at(NOW - ago),
+        }
+    }
+
+    /// 入口の数の印が数えて開くものは、一覧の「終わって未読」の組と同じものを、同じ順で返す。
+    #[test]
+    fn the_count_matches_the_finished_unread_group() {
+        let mut state = snapshot();
+        state.sessions = vec![
+            session("idle", "idle", "fresh"),
+            // 終わったプロセスは、5分で観測が古くなる。読むまで残す。
+            session("done", "done", "stale"),
+            session("restarted", "unknown", "unobserved"),
+            session("interrupted", "interrupted", "fresh"),
+            session("working", "working", "fresh"),
+            session("lost", "working", "stale"),
+            session("asked", "idle", "fresh"),
+            session("failed", "failed", "fresh"),
+            session("read", "idle", "fresh"),
+        ];
+        state.said = vec![
+            said("idle", 50),
+            said("done", 900),
+            said("restarted", 20),
+            said("interrupted", 50),
+            said("working", 5),
+            said("lost", 5),
+            said("asked", 5),
+            said("failed", 5),
+            said("read", 5),
+        ];
+        state.attention = serde_json::from_value(serde_json::json!([{
+            "id": "q", "kind": "question", "status": "open", "ask": "?", "session": "asked",
+            "created_at": "2001-09-09T01:46:40Z",
+        }]))
+        .unwrap();
+        let unread = |id: &SessionId| id.0 != "read";
+        let count = finished_unread(&state, state.sessions.iter().filter(|s| unread(&s.id)));
+        let count: Vec<&str> = count.into_iter().map(|id| id.0.as_str()).collect();
+        assert_eq!(count, vec!["restarted", "idle", "interrupted", "done"]);
+
+        let list = AgentList {
+            sections: vec![
+                section(
+                    AgentSectionKind::NeedsAction,
+                    vec![
+                        row("asked", SessionState::Idle, None),
+                        row("failed", SessionState::Failed, None),
+                    ],
+                ),
+                section(
+                    AgentSectionKind::Active,
+                    vec![
+                        row("idle", SessionState::Idle, None),
+                        row("interrupted", SessionState::Interrupted, None),
+                        row("read", SessionState::Idle, None),
+                        row("working", SessionState::Working, None),
+                    ],
+                ),
+                section(
+                    AgentSectionKind::Others,
+                    vec![
+                        row("done", SessionState::Unknown, None),
+                        row("lost", SessionState::Unknown, None),
+                        row("restarted", SessionState::Unknown, None),
+                    ],
+                ),
+            ],
+        };
+        let side = |id: &SessionId| side_of(&state, id, unread(id), at(NOW));
+        assert_eq!(
+            shape(&queue(&list, &side, false, at(NOW), 0)),
+            vec![
+                ("判断待ち", vec!["asked", "failed"]),
+                ("終わって未読", count),
+                ("動いている", vec!["working"]),
+                ("待機", vec!["read"]),
+                ("未確認", vec!["lost"]),
+            ]
+        );
+    }
+
+    fn card(id: &str, activity: &str, moved_ago: i64) -> TrackCard {
+        serde_json::from_value(serde_json::json!({
+            "track": {
+                "id": id, "project": "p", "title": id, "column": "in_progress", "links": [],
+                "created_at": "2001-09-09T01:46:40Z", "updated_at": "2001-09-09T01:46:40Z",
+            },
+            "activity": activity,
+            "freshness": "fresh",
+            "moved_at": at(NOW - moved_ago),
+            "open_attention": 0,
+            "sort_key": "a",
+            "display": {
+                "tags": [],
+                "agent": {"label": "", "tone": "idle"},
+                "stale_agent": {"label": "", "tone": "idle"},
+                "pr": {
+                    "label": "Draft #12", "url": "https://github.com/o/r/pull/12",
+                    "ci": {"label": "CI 失敗", "tone": "failed"},
+                },
+            },
+        }))
+        .unwrap()
+    }
+
+    /// 最後の動きと PR の検査は、紐づいた Track のカードから引く。
+    #[test]
+    fn a_row_shows_the_last_move_and_the_checks_of_its_pr() {
+        let mut state = snapshot();
+        state.sessions = vec![session("s", "working", "fresh")];
+        state.said = vec![said("s", 7200)];
+        state.tracks = vec![card("other", "working", 60), card("t", "working", 180)];
+        state.bindings = vec![bind(BindingTarget::Track(deck_api::TrackId("t".into())))];
+        let id = SessionId("s".into());
+        let side = side_of(&state, &id, false, at(NOW));
+        let view = row_view(
+            &row("s", SessionState::Working, None),
+            &side,
+            false,
+            at(NOW),
+            0,
+        );
+        assert_eq!(view.moved.as_deref(), Some("最後の動き 3分前"));
+        assert_eq!(view.pr.as_deref(), Some("Draft #12"));
+        assert_eq!(view.checks, Some(("CI 失敗".to_owned(), "ses-failed")));
+
+        // 同じ状態のセッションがもう1つ紐づくと、カードの時刻がどちらのものか分からない。作業中は、
+        // 前のターンの発言の時刻を今の動きに見せない。
+        state.sessions.push(session("s2", "working", "fresh"));
+        state.bindings.push(WorkBinding {
+            target: BindingTarget::Track(deck_api::TrackId("t".into())),
+            session: SessionId("s2".into()),
+        });
+        assert_eq!(side_of(&state, &id, false, at(NOW)).moved_at, None);
+        // ターンが終わっていれば、最後の発言の時刻。
+        state.sessions[0].state = SessionState::Idle;
+        assert_eq!(
+            side_of(&state, &id, false, at(NOW)).moved_at,
+            Some(at(NOW - 7200))
+        );
+        // Track に紐づかなければ PR は出さない。
+        state.bindings.clear();
+        let side = side_of(&state, &id, false, at(NOW));
+        assert_eq!((side.pr, side.checks), (None, None));
+        assert_eq!(
+            side_of(&state, &SessionId("gone".into()), true, at(NOW)),
+            Side::default()
         );
     }
 
@@ -435,7 +936,7 @@ mod tests {
         full.model = Some("sonnet".into());
         full.effort = Some(Effort::High);
         full.outside = Some(ExternalSource::Hook);
-        let view = row_view(&full, None, false, at(NOW), 0);
+        let view = row_view(&full, &Side::default(), false, at(NOW), 0);
         assert_eq!(view.title, "企画：作業名");
         assert_eq!(view.href, "#/sessions/s%201");
         assert_eq!(view.key, "s 1");
@@ -453,7 +954,7 @@ mod tests {
     fn an_unknown_row_says_how_long_it_has_not_been_seen() {
         let stale = row("s", SessionState::Unknown, Some(NOW - 38 * 60));
         assert_eq!(
-            row_view(&stale, None, false, at(NOW), 0).meta,
+            row_view(&stale, &Side::default(), false, at(NOW), 0).meta,
             format!(
                 "企画・作業の紐づけなし・最後の観測 {}（38分前から観測なし）",
                 clock(at(NOW - 38 * 60), at(NOW), 0)
@@ -461,7 +962,7 @@ mod tests {
         );
         let fresh = row("s", SessionState::Working, Some(NOW - 2 * 60));
         assert!(
-            row_view(&fresh, None, false, at(NOW), 0)
+            row_view(&fresh, &Side::default(), false, at(NOW), 0)
                 .meta
                 .ends_with("（2分前）")
         );
@@ -469,7 +970,7 @@ mod tests {
         let mut bound = fresh.clone();
         bound.project = Some("企画".into());
         assert!(
-            !row_view(&bound, None, false, at(NOW), 0)
+            !row_view(&bound, &Side::default(), false, at(NOW), 0)
                 .meta
                 .contains("紐づけなし")
         );
@@ -479,15 +980,23 @@ mod tests {
     fn a_row_shows_when_the_session_started_if_known() {
         let r = row("s", SessionState::Working, Some(NOW));
         let started = at(NOW - 7200);
+        let side = Side {
+            started_at: Some(started),
+            ..Side::default()
+        };
         assert_eq!(
-            row_view(&r, Some(started), false, at(NOW), 0).meta,
+            row_view(&r, &side, false, at(NOW), 0).meta,
             format!(
                 "企画・作業の紐づけなし・開始 {}・最後の観測 {}（たった今）",
                 clock(started, at(NOW), 0),
                 clock(at(NOW), at(NOW), 0)
             )
         );
-        assert!(!row_view(&r, None, false, at(NOW), 0).meta.contains("開始"));
+        assert!(
+            !row_view(&r, &Side::default(), false, at(NOW), 0)
+                .meta
+                .contains("開始")
+        );
     }
 
     fn snapshot() -> StateSnapshot {
@@ -652,13 +1161,16 @@ mod tests {
                 ],
             }],
         };
-        let restart_of = |id: &SessionId| (id.0 == "a").then(|| handling.clone());
-        let shown = sections(&list, &|_| None, &restart_of, false, at(NOW), 0);
+        let side = |id: &SessionId| Side {
+            restart: (id.0 == "a").then(|| handling.clone()),
+            ..Side::default()
+        };
+        let shown = queue(&list, &side, false, at(NOW), 0);
         assert_eq!(
             shown[0].rows[0].restart.as_deref(),
             Some(restart_label(&handling, at(NOW), 0).as_str())
         );
-        assert_eq!(shown[0].rows[1].restart, None);
+        assert_eq!(shown[1].rows[0].restart, None);
     }
 
     #[test]
