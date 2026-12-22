@@ -13,9 +13,9 @@ use deck_api::SessionRole;
 use serde_json::json;
 
 use crate::{
-    AgentError, CHAT_TOOLS, COORDINATOR_MCP_TOOLS, ClaudeCodeExecutor, CliChild, CliLauncher,
-    CliReader, CliWriter, Executor, LaunchSpec, ProcessExit, RemoteHost, SshKeys, StartFrom,
-    launch_push_branch, own_push_rules,
+    AgentError, CHAT_TOOLS, COORDINATOR_MCP_TOOLS, ClaudeCodeExecutor, CliChild, CliInput,
+    CliLauncher, CliReader, CliWriter, Executor, LaunchSpec, ProcessExit, RemoteHost, SshKeys,
+    StartFrom, launch_push_branch, own_push_rules,
 };
 
 /// 普通の会話用のセッションでも読ませないファイル。`--restricted` は利用者の設定の deny を
@@ -689,7 +689,7 @@ fn process_exit(status: ExitStatus) -> ProcessExit {
     }
 }
 
-/// 子プロセスと、その stdin。
+/// 子プロセスと、取り出す前の stdin。
 #[derive(Debug)]
 pub struct ProcessCliWriter {
     child: Child,
@@ -738,24 +738,23 @@ impl Drop for ProcessCliWriter {
     }
 }
 
-impl CliWriter for ProcessCliWriter {
+/// 子の標準入力のパイプ。
+struct ProcessCliInput(ChildStdin);
+
+impl CliInput for ProcessCliInput {
     fn write_line(&mut self, line: &str) -> Result<(), AgentError> {
-        if let Some(exit) = self.try_wait()? {
-            return Err(AgentError::Exited { code: exit.code });
-        }
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err(AgentError::Io("stdin は閉じている".into()));
-        };
-        stdin
+        self.0
             .write_all(line.as_bytes())
-            .and_then(|()| stdin.write_all(b"\n"))
-            .and_then(|()| stdin.flush())
+            .and_then(|()| self.0.write_all(b"\n"))
+            .and_then(|()| self.0.flush())
             .map_err(io_error)
     }
+}
 
-    fn close_stdin(&mut self) -> Result<(), AgentError> {
-        self.stdin = None;
-        Ok(())
+impl CliWriter for ProcessCliWriter {
+    fn take_input(&mut self) -> Option<Box<dyn CliInput>> {
+        let stdin = self.stdin.take()?;
+        Some(Box::new(ProcessCliInput(stdin)))
     }
 
     fn kill(&mut self) -> Result<(), AgentError> {

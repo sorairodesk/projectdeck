@@ -164,11 +164,15 @@ impl<R: AgentRuntime> ProcessPool<R> {
             .count()
     }
 
-    /// 止めてよいプロセスのうち、無操作がいちばん長いもの。
+    /// 止めてよいプロセスのうち、無操作がいちばん長いもの。届いたか分からない書き込みが残る実行は止めない
+    /// （#773）。
     fn longest_idle(&self) -> Option<SessionId> {
         self.sessions
             .iter()
-            .filter(|(_, tracked)| matches!(tracked.slot, Slot::Running { busy: false }))
+            .filter(|(id, tracked)| {
+                matches!(tracked.slot, Slot::Running { busy: false })
+                    && !self.inner.write_unknown(id)
+            })
             .min_by_key(|(id, tracked)| (tracked.last_activity.unix_secs(), &id.0))
             .map(|(id, _)| id.clone())
     }
@@ -244,8 +248,9 @@ impl<R: AgentRuntime> ProcessPool<R> {
         let idle: Vec<SessionId> = self
             .sessions
             .iter()
-            .filter(|(_, tracked)| {
+            .filter(|(id, tracked)| {
                 matches!(tracked.slot, Slot::Running { busy: false })
+                    && !self.inner.write_unknown(id)
                     && tracked.last_activity.secs_until(now) >= i64::from(limit)
             })
             .map(|(id, _)| id.clone())
@@ -346,7 +351,13 @@ impl<R: AgentRuntime> ProcessPool<R> {
         text: &str,
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError> {
-        let outcome = self.inner.send_with_images(id, text, images)?;
+        let sent = self.inner.send_with_images(id, text, images);
+        // 届いたか分からないときも、届いていれば会話は残り、ターンが動いている。
+        let outcome = match sent {
+            Ok(outcome) => Ok(outcome),
+            Err(AgentError::DeliveryUnknown) => Err(AgentError::DeliveryUnknown),
+            Err(error) => return Err(error),
+        };
         let now = (self.clock)();
         if let Some(tracked) = self.sessions.get_mut(id) {
             tracked.has_input = true;
@@ -354,7 +365,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
             tracked.slot = Slot::Running { busy: true };
         }
         self.sync();
-        Ok(outcome)
+        outcome
     }
 
     /// 順番待ちを、起こせるだけ起こす。同じ候補は1回の処理で1度だけ試す。bot の一時停止中（#773）は何も
@@ -560,6 +571,10 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         self.inner.executor_name()
     }
 
+    fn write_unknown(&self, session: &SessionId) -> bool {
+        self.inner.write_unknown(session)
+    }
+
     fn is_fenced(&self) -> bool {
         self.inner.is_fenced()
     }
@@ -574,7 +589,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
 
     fn can_run_now(&self, session: &SessionId) -> bool {
         match self.sessions.get(session).map(|tracked| &tracked.slot) {
-            Some(Slot::Running { .. }) => true,
+            Some(Slot::Running { .. }) => !self.inner.write_unknown(session),
             Some(Slot::Queued { .. }) => false,
             Some(Slot::Stopped) | None => {
                 !self.any_queued()

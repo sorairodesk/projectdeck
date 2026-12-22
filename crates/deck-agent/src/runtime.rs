@@ -11,10 +11,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, TurnId};
 
 use crate::{
-    AgentError, AgentRuntime, CliLauncher, CliReader, CliWriter, ExecutorSession, ExitProof,
-    ImageInput, LaunchSpec, Observation, PermissionDecision, ProcessCliLauncher, ProcessExit,
-    Registration, SessionOutput, StartFrom, StartedSession, StopError, StopPort, Supervision,
-    Supervisor, scope_digest, stop_port::NEVER_LAUNCHED,
+    AgentError, AgentRuntime, CliChild, CliInput, CliLauncher, CliReader, CliWriter,
+    ExecutorSession, ExitProof, ImageInput, LaunchSpec, Observation, PermissionDecision,
+    ProcessCliLauncher, ProcessExit, Registration, SessionOutput, StartFrom, StartedSession,
+    StopError, StopPort, Supervision, Supervisor, WRITE_LIMIT, input::InputThread, scope_digest,
+    stop_port::NEVER_LAUNCHED,
 };
 
 /// 終わらせるときに、stdin を閉じてから kill するまで待つ時間。
@@ -23,7 +24,9 @@ const POLL: Duration = Duration::from_millis(20);
 
 struct Handle<W> {
     pid: u32,
-    stdin: Arc<Mutex<W>>,
+    child: Arc<Mutex<W>>,
+    /// 標準入力。書き込みが止まっても監督が進むように、`child` と別に持つ（#773）。
+    input: Arc<InputThread>,
     machine: Arc<Mutex<Box<dyn ExecutorSession>>>,
     reader: JoinHandle<()>,
     /// 停止ポートに登録したときの実行世代。`close` の `retire` が、この世代だけを外すために持つ。
@@ -102,14 +105,28 @@ where
         session: &SessionId,
         change: impl FnOnce(&mut dyn ExecutorSession) -> Result<(T, SessionOutput), AgentError>,
     ) -> Result<T, AgentError> {
+        self.apply_within(session, WRITE_LIMIT, change)
+    }
+
+    /// [`Self::apply`] を、書き込みを待つ上限を決めて行う。前の書き込みが届いたか分からない実行では、状態も
+    /// 変えずに断る。
+    fn apply_within<T>(
+        &self,
+        session: &SessionId,
+        limit: Duration,
+        change: impl FnOnce(&mut dyn ExecutorSession) -> Result<(T, SessionOutput), AgentError>,
+    ) -> Result<T, AgentError> {
         let handle = self.handle(session)?;
+        if handle.input.unknown() {
+            return Err(AgentError::InputStuck);
+        }
         let (value, replies) = {
             let mut machine = lock(&handle.machine);
             let (value, out) = change(&mut **machine)?;
             emit(&self.events, out.events, out.spans);
             (value, out.replies)
         };
-        if let Err(error) = write_lines(&handle.stdin, &replies) {
+        if let Err(error) = write_lines(&handle.child, &handle.input, replies, limit) {
             // 子プロセスの子が stdout を開いたままだと EOF が来ないので、ここでも終了にする。
             if let AgentError::Exited { code } = error {
                 let out = lock(&handle.machine).exit(code, now());
@@ -128,20 +145,21 @@ where
             machine.set_closing();
             machine.busy() && machine.exit_code().is_none()
         };
-        if busy {
+        if busy && !handle.input.unknown() {
             // stdin を閉じるだけだと今のターンの終わりを待つので、先に止める。
             let out = new_uuid().map(|id| lock(&handle.machine).interrupt(&id, now()));
             if let Ok(Ok(out)) = out {
                 emit(&self.events, out.events, out.spans);
                 // 書けなくても、このあと閉じるか止める。
-                let _ = write_lines(&handle.stdin, &out.replies);
+                let _ = write_lines(&handle.child, &handle.input, out.replies, WRITE_LIMIT);
             }
         }
-        let closed = lock(&handle.stdin).close_stdin();
-        let exit = reap(&handle.stdin, self.close_grace);
+        // 閉じるのは頼むだけで、書き込みのスレッドは待たない。猶予を過ぎたら強制終了する。
+        handle.input.close();
+        let exit = reap(&handle.child, self.close_grace);
         // 子が残した子孫も止めて、グループが空になるまで確かめる。
         let proof = if exit.is_ok() {
-            settle_group(&handle.stdin, self.close_grace)
+            settle_group(&handle.child, self.close_grace)
         } else {
             None
         };
@@ -154,7 +172,7 @@ where
         let code = exit.as_ref().ok().and_then(|exit| exit.code);
         let out = lock(&handle.machine).exit(code, now());
         emit(&self.events, out.events, out.spans);
-        (closed.and(exit.map(|_| ())), proof)
+        (exit.map(|_| ()), proof)
     }
 }
 
@@ -210,7 +228,7 @@ where
         if let Some(hook) = &self.before_gate {
             hook();
         }
-        let (pid, stdin, stdout, machine) = {
+        let (pid, child, input, stdout, machine) = {
             // ゲートのロックを持ったまま、フェンスの確認と起動を行う（停止の要求はこのロックを待つ）。
             let mut slot = gate.as_ref().map(|gate| lock(&gate.slot));
             if let (Some(slot), Some(port)) = (slot.as_mut(), &self.stop_port) {
@@ -238,20 +256,29 @@ where
             // 子は停止状態で起こす（実行役のプログラムはまだ動かない）。OS のハンドルとプロセスグループを
             // 持った状態で、監督者を結び付け、フェンスをもう一度確かめてから動かす。
             match self.launcher.launch_held(&spec) {
-                Ok(child) => {
-                    let stdin = Arc::new(Mutex::new(child.stdin));
+                Ok(CliChild {
+                    pid,
+                    stdin: mut writer,
+                    stdout,
+                }) => {
+                    // 取り出せなくても、書くときに「閉じている」になるだけで、監督は続ける。
+                    let input = Arc::new(InputThread::new(
+                        writer.take_input().unwrap_or_else(|| Box::new(NoInput)),
+                    ));
+                    let child = Arc::new(Mutex::new(writer));
                     let machine: Arc<Mutex<Box<dyn ExecutorSession>>> =
                         Arc::new(Mutex::new(self.launcher.executor().session(
                             &spec,
                             id.clone(),
                             spec.host_or(&self.host),
-                            child.pid,
+                            pid,
                         )));
                     if let (Some(slot), Some(gate), Some(port)) =
                         (slot.as_mut(), gate.as_ref(), &self.stop_port)
                     {
                         let supervisor = Arc::new(ChildSupervisor {
-                            stdin: Arc::clone(&stdin),
+                            child: Arc::clone(&child),
+                            input: Arc::clone(&input),
                             machine: Arc::clone(&machine),
                             events: gate.events.clone(),
                             grace: gate.grace,
@@ -259,7 +286,7 @@ where
                         **slot = Slot::Attached(Arc::clone(&supervisor));
                         // 開始の許可は、ハンドルを持ってフェンスを確かめた同じ排他区間で出す。確認と解放は
                         // フェンスの更新と直列なので、確認のあとに停止が割り込んで解放されることはない。
-                        let refused = match port.with_open_fence(|| lock(&stdin).release()) {
+                        let refused = match port.with_open_fence(|| lock(&child).release()) {
                             Err(error) => Some(Refusal::from(error).into()),
                             Ok(Err(error)) => Some(registration_failed(error)),
                             Ok(Ok(())) => None,
@@ -279,15 +306,15 @@ where
                             return Err(refused);
                         }
                     } else {
-                        let released = lock(&stdin).release();
+                        let released = lock(&child).release();
                         if let Err(error) = released {
-                            let mut child = lock(&stdin);
+                            let mut child = lock(&child);
                             let _ = child.kill_group();
                             let _ = child.wait();
                             return Err(error);
                         }
                     }
-                    (child.pid, stdin, child.stdout, machine)
+                    (pid, child, input, stdout, machine)
                 }
                 Err(error) => {
                     if let (Some(slot), Some(port)) = (slot.as_mut(), &self.stop_port) {
@@ -339,16 +366,18 @@ where
         let started = lock(&machine).started(now());
         emit(&self.events, started.events, started.spans);
         let reader = {
-            let stdin = Arc::clone(&stdin);
+            let child = Arc::clone(&child);
+            let input = Arc::clone(&input);
             let machine = Arc::clone(&machine);
             let events = self.events.clone();
-            thread::spawn(move || read_loop(stdout, &stdin, &machine, &events))
+            thread::spawn(move || read_loop(stdout, &child, &input, &machine, &events))
         };
         self.sessions.insert(
             id.clone(),
             Handle {
                 pid,
-                stdin,
+                child,
+                input,
                 machine,
                 reader,
                 generation,
@@ -357,6 +386,12 @@ where
         if let Some(prompt) = &spec.prompt
             && let Err(error) = self.send(&id, prompt)
         {
+            // 最初の発言も読まない子は、穏やかに終わるのを待たずに止める（呼ぶ側が起動の許可を持っている）。
+            if error == AgentError::DeliveryUnknown
+                && let Ok(handle) = self.handle(&id)
+            {
+                let _ = lock(&handle.child).kill_group();
+            }
             let _ = self.close(&id);
             return Err(error);
         }
@@ -378,8 +413,18 @@ where
         text: &str,
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError> {
+        self.send_within(session, text, images, WRITE_LIMIT)
+    }
+
+    fn send_within(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+        limit: Duration,
+    ) -> Result<SendOutcome, AgentError> {
         let turn = TurnId(new_uuid()?);
-        let queued = self.apply(session, |machine| {
+        let queued = self.apply_within(session, limit, |machine| {
             machine.send(text, images, turn.clone(), now())
         })?;
         Ok(SendOutcome {
@@ -445,6 +490,12 @@ where
 
     fn executor_name(&self) -> &'static str {
         self.launcher.executor().name()
+    }
+
+    fn write_unknown(&self, session: &SessionId) -> bool {
+        self.sessions
+            .get(session)
+            .is_some_and(|handle| handle.input.unknown())
     }
 
     fn is_fenced(&self) -> bool {
@@ -556,10 +607,11 @@ impl<W: CliWriter + 'static> Supervisor for GatedSupervisor<W> {
     }
 }
 
-/// 子プロセスの OS ハンドル（stdin 側が持つ `kill`／`wait`）を持つ監督者。runtime の Mutex を通らず、
+/// 子プロセスの OS ハンドル（`kill`／`wait`）を持つ監督者。runtime の Mutex も書き込みのスレッドも通らず、
 /// セッションごとの Arc だけで動く。
 struct ChildSupervisor<W> {
-    stdin: Arc<Mutex<W>>,
+    child: Arc<Mutex<W>>,
+    input: Arc<InputThread>,
     machine: Arc<Mutex<Box<dyn ExecutorSession>>>,
     events: Sinks,
     grace: Duration,
@@ -573,6 +625,9 @@ impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
     }
 
     fn interrupt(&self) -> Result<(), String> {
+        if self.input.unknown() {
+            return Err(AgentError::InputStuck.to_string());
+        }
         let request_id = new_uuid().map_err(|e| e.to_string())?;
         let out = {
             let mut machine = lock(&self.machine);
@@ -581,24 +636,25 @@ impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
                 .map_err(|e| e.to_string())?
         };
         emit(&self.events, out.events, out.spans);
-        write_lines(&self.stdin, &out.replies).map_err(|e| e.to_string())
+        write_lines(&self.child, &self.input, out.replies, WRITE_LIMIT).map_err(|e| e.to_string())
     }
 
     fn terminate_and_reap(&self) -> Result<(), String> {
         {
-            let mut child = lock(&self.stdin);
+            let mut child = lock(&self.child);
             // 終わっていれば kill は要らない。失敗しても、回収できたかを下の wait で決める。
             let _ = child.kill();
         }
-        reap(&self.stdin, self.grace).map_err(|e| e.to_string())?;
+        self.input.close();
+        reap(&self.child, self.grace).map_err(|e| e.to_string())?;
         // 直接の子の回収だけでは終わりにしない。子孫を含むグループが空になるまで確かめる。
-        settle_group(&self.stdin, self.grace)
+        settle_group(&self.child, self.grace)
             .map(|_| ())
             .ok_or_else(|| "プロセスグループの全員の終了を確かめられない".to_string())
     }
 
     fn observe(&self) -> Observation {
-        let mut child = lock(&self.stdin);
+        let mut child = lock(&self.child);
         if !matches!(child.try_wait(), Ok(Some(_))) {
             return Observation::Alive;
         }
@@ -617,10 +673,10 @@ impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
 impl<L: CliLauncher> Drop for ClaudeRuntime<L> {
     fn drop(&mut self) {
         for (_, handle) in self.sessions.drain() {
-            let mut stdin = lock(&handle.stdin);
+            let mut child = lock(&handle.child);
             // drop では失敗を返せない。止めて回収するところまで行う。
-            let _ = stdin.kill();
-            let _ = stdin.wait();
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -642,18 +698,38 @@ fn emit(sinks: &Sinks, new: Vec<DeckEvent>, spans: Vec<TraceSpan>) {
     }
 }
 
-fn write_lines<W: CliWriter>(stdin: &Mutex<W>, lines: &[String]) -> Result<(), AgentError> {
-    let mut stdin = lock(stdin);
-    lines.iter().try_for_each(|line| stdin.write_line(line))
+/// 行を書き込みのスレッドに頼む。終わっている子には書かず、その終わり方を返す。
+fn write_lines<W: CliWriter>(
+    child: &Mutex<W>,
+    input: &InputThread,
+    lines: Vec<String>,
+    limit: Duration,
+) -> Result<(), AgentError> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    if let Some(exit) = lock(child).try_wait()? {
+        return Err(AgentError::Exited { code: exit.code });
+    }
+    input.write(lines, limit)
+}
+
+/// 標準入力を取り出せなかった子。
+struct NoInput;
+
+impl CliInput for NoInput {
+    fn write_line(&mut self, _: &str) -> Result<(), AgentError> {
+        Err(AgentError::Io("stdin は閉じている".into()))
+    }
 }
 
 /// プロセスグループの全員（子孫を含む）を止め、空になるまで `grace` 待つ。空と確かめられたときだけ証明を返す
 /// （グループを持たない子や、確かめられない子は `None`）。待つ間はロックを持たない。
-fn settle_group<W: CliWriter>(stdin: &Mutex<W>, grace: Duration) -> Option<ExitProof> {
-    let process_group = lock(stdin).process_group()?;
+fn settle_group<W: CliWriter>(child: &Mutex<W>, grace: Duration) -> Option<ExitProof> {
+    let process_group = lock(child).process_group()?;
     let deadline = Instant::now() + grace;
     loop {
-        match lock(stdin).group_empty() {
+        match lock(child).group_empty() {
             Some(true) => {
                 return Some(ExitProof {
                     process_group,
@@ -667,22 +743,22 @@ fn settle_group<W: CliWriter>(stdin: &Mutex<W>, grace: Duration) -> Option<ExitP
         if Instant::now() >= deadline {
             return None;
         }
-        let _ = lock(stdin).kill_group();
+        let _ = lock(child).kill_group();
         thread::sleep(POLL);
     }
 }
 
 /// 終わりを待って回収する。`grace` を過ぎたら kill する。待つ間はロックを持たない。
-fn reap<W: CliWriter>(stdin: &Mutex<W>, grace: Duration) -> Result<ProcessExit, AgentError> {
+fn reap<W: CliWriter>(child: &Mutex<W>, grace: Duration) -> Result<ProcessExit, AgentError> {
     let deadline = Instant::now() + grace;
     loop {
-        if let Some(exit) = lock(stdin).try_wait()? {
+        if let Some(exit) = lock(child).try_wait()? {
             return Ok(exit);
         }
         if Instant::now() >= deadline {
-            let mut stdin = lock(stdin);
-            stdin.kill()?;
-            return stdin.wait();
+            let mut child = lock(child);
+            child.kill()?;
+            return child.wait();
         }
         thread::sleep(POLL);
     }
@@ -690,7 +766,8 @@ fn reap<W: CliWriter>(stdin: &Mutex<W>, grace: Duration) -> Result<ProcessExit, 
 
 fn read_loop<R: CliReader, W: CliWriter>(
     mut stdout: R,
-    stdin: &Mutex<W>,
+    child: &Mutex<W>,
+    input: &InputThread,
     machine: &Mutex<Box<dyn ExecutorSession>>,
     events: &Sinks,
 ) {
@@ -704,7 +781,7 @@ fn read_loop<R: CliReader, W: CliWriter>(
                     out.replies
                 };
                 // 書けないのはプロセスが終わったときで、このあと stdout も閉じる。
-                if let Err(error) = write_lines(stdin, &replies) {
+                if let Err(error) = write_lines(child, input, replies, WRITE_LIMIT) {
                     eprintln!("deck-agent: CLI への応答を書けない: {error}");
                 }
             }
@@ -715,7 +792,7 @@ fn read_loop<R: CliReader, W: CliWriter>(
             }
         }
     }
-    let exit = reap(stdin, DEFAULT_CLOSE_GRACE);
+    let exit = reap(child, DEFAULT_CLOSE_GRACE);
     let code = exit.ok().and_then(|exit| exit.code);
     let out = lock(machine).exit(code, now());
     emit(events, out.events, out.spans);
@@ -767,11 +844,8 @@ mod gate_tests {
 
     struct NoChild;
     impl CliWriter for NoChild {
-        fn write_line(&mut self, _: &str) -> Result<(), crate::AgentError> {
-            Ok(())
-        }
-        fn close_stdin(&mut self) -> Result<(), crate::AgentError> {
-            Ok(())
+        fn take_input(&mut self) -> Option<Box<dyn CliInput>> {
+            None
         }
         fn kill(&mut self) -> Result<(), crate::AgentError> {
             Ok(())

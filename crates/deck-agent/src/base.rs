@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use deck_api::{DeckEvent, Effort, HostId, SendOutcome, SessionId, SessionRole, UsageTotal};
 
@@ -243,6 +244,11 @@ pub enum AgentError {
     /// bot の一時停止のフェンスが閉じている（#773）。実行役は動かしていない（起こした子は回収を確かめた）。
     /// 再開したあとなら、同じ起動をやり直せる。
     Fenced,
+    /// 標準入力への書き込みが時間の上限（[`crate::WRITE_LIMIT`]）を過ぎた。遅れて届くことがあるので、同じ発言を
+    /// 自動では送り直さない（#773）。
+    DeliveryUnknown,
+    /// 前の書き込みが届いたか分からないままなので、書かなかった。この発言は届いていない（#773）。
+    InputStuck,
 }
 
 impl fmt::Display for AgentError {
@@ -267,6 +273,12 @@ impl fmt::Display for AgentError {
             AgentError::Fenced => {
                 f.write_str("bot_pause_fenced: bot の一時停止中なので、実行を起こさない")
             }
+            AgentError::DeliveryUnknown => f.write_str(
+                "claude が入力を読まないまま時間の上限を過ぎた。届いたかは分からない（送り直していない）",
+            ),
+            AgentError::InputStuck => f.write_str(
+                "前の入力が claude に届いたか分からないままなので、送らなかった。続けるなら、このセッションを止める",
+            ),
         }
     }
 }
@@ -292,6 +304,22 @@ pub trait AgentRuntime: Send {
         text: &str,
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError>;
+    /// [`AgentRuntime::send_with_images`] を、標準入力への書き込みを待つ上限を決めて行う（続けて渡す発言を合計で
+    /// 抑えるため、#773）。上限を持たない実装は、同じに送る。
+    fn send_within(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+        _limit: Duration,
+    ) -> Result<SendOutcome, AgentError> {
+        self.send_with_images(session, text, images)
+    }
+    /// 前の書き込みが届いたか分からないまま（[`AgentError::DeliveryUnknown`]）の実行か。その実行には書かず、待機に
+    /// よる終了の対象にもしない（#773）。あとから出来事が届いても戻らない。
+    fn write_unknown(&self, _session: &SessionId) -> bool {
+        false
+    }
     fn answer_permission(
         &mut self,
         session: &SessionId,
@@ -349,14 +377,19 @@ pub struct ProcessExit {
     pub code: Option<i32>,
 }
 
-/// 子プロセスの stdin と、プロセスそのもの（終わらせる・終わりを待つ）。1行が stream-json の1件。
+/// 子プロセスの標準入力。1行が stream-json の1件。捨てると閉じ、CLI は入力の終わりを受けて、今のターンのあとに
+/// 終わる（穏やかな終わらせ方）。子が読まないと書き込みは止まるので、書くのは専用のスレッドだけにする（#773）。
+pub trait CliInput: Send {
+    fn write_line(&mut self, line: &str) -> Result<(), AgentError>;
+}
+
+/// 子プロセスそのもの（終わらせる・終わりを待つ）と、まだ渡していない標準入力。
 ///
 /// 本物の実装は `std::process::Child` をここに持つ。`Child` は drop しても終わりを待たないので、
 /// 終わったプロセスは必ず [`CliWriter::wait`] か [`CliWriter::try_wait`] で回収する（ゾンビを残さない）。
 pub trait CliWriter: Send {
-    fn write_line(&mut self, line: &str) -> Result<(), AgentError>;
-    /// stdin を閉じる。CLI は入力の終わりを受けて、今のターンのあとに終わる（穏やかな終わらせ方）。
-    fn close_stdin(&mut self) -> Result<(), AgentError>;
+    /// 標準入力を取り出す。1度だけ渡し、あとは `None`。監督（下の操作）と別のロックで持てるように分ける。
+    fn take_input(&mut self) -> Option<Box<dyn CliInput>>;
     /// プロセスをすぐ終わらせる。終わりの回収は `wait` で行う。
     fn kill(&mut self) -> Result<(), AgentError>;
     /// 終わっていればその終わり方、まだ動いていれば `None`。待たない。

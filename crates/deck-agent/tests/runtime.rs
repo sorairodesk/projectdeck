@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use deck_agent::{
-    AgentError, AgentRuntime, ClaudeRuntime, CliChild, CliLauncher, CliReader, CliWriter,
+    AgentError, AgentRuntime, ClaudeRuntime, CliChild, CliInput, CliLauncher, CliReader, CliWriter,
     ImageInput, LaunchSpec, PermissionDecision, PoolLimits, ProcessExit, ProcessPool, StartFrom,
 };
 use deck_api::{DeckEvent, HostId, SessionId, SessionState, Timestamp};
@@ -64,7 +64,13 @@ struct Writer {
 
 struct Reader(Receiver<String>);
 
-impl CliWriter for Writer {
+/// 標準入力。閉じると、`ignores_eof` でなければ終わる。
+struct Input {
+    process: Process,
+    ignores_eof: bool,
+}
+
+impl CliInput for Input {
     fn write_line(&mut self, line: &str) -> Result<(), AgentError> {
         if let Some(exit) = *self.process.exit.lock().unwrap() {
             return Err(AgentError::Exited { code: exit.code });
@@ -73,12 +79,22 @@ impl CliWriter for Writer {
         self.process.written.lock().unwrap().push(value);
         Ok(())
     }
+}
 
-    fn close_stdin(&mut self) -> Result<(), AgentError> {
+impl Drop for Input {
+    fn drop(&mut self) {
         if !self.ignores_eof {
             self.process.die(Some(0));
         }
-        Ok(())
+    }
+}
+
+impl CliWriter for Writer {
+    fn take_input(&mut self) -> Option<Box<dyn CliInput>> {
+        Some(Box::new(Input {
+            process: self.process.clone(),
+            ignores_eof: self.ignores_eof,
+        }))
     }
 
     fn release(&mut self) -> Result<(), AgentError> {

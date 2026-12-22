@@ -555,7 +555,10 @@ pub(crate) fn agent_error(error: AgentError) -> ApiError {
         AgentError::NotOwned(_)
         | AgentError::Exited { .. }
         | AgentError::UnknownRequest(_)
+        | AgentError::InputStuck
         | AgentError::Fenced => ApiErrorKind::Conflict,
+        // 送ったかもしれないので、送り直してよい失敗にしない（#773）。
+        AgentError::DeliveryUnknown => ApiErrorKind::Internal,
         AgentError::Spawn(_)
         | AgentError::LaunchedThenFailed { .. }
         | AgentError::Io(_)
