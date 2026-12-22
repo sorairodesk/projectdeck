@@ -296,7 +296,9 @@ fn write_reason(state: &Look<'_>, item: &AttentionItem) -> Option<&'static str> 
                 PrState::Open | PrState::Draft => None,
             }
         }
-        DotWrite::CreateTrack { .. } | DotWrite::CreateIssue { .. } => None,
+        DotWrite::CreateTrack { .. }
+        | DotWrite::CreateIssue { .. }
+        | DotWrite::ReportDeckIssue { .. } => None,
     }
 }
 

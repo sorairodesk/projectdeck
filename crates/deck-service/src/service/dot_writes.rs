@@ -101,10 +101,15 @@ pub(super) enum DotWrite {
         /// Issue を足し、bot が承認なしに始められるようにしないため）。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         adopted_track: bool,
-        /// Deck 自身の不具合の報告（`report_deck_issue`、`deck_reports.rs`）。行う直前に、公開の場所に
-        /// 出せないものがないかをもう一度見る。おやすみモードでは決めない。
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        deck_report: bool,
+    },
+    /// Deck 自身の不具合の報告（`report_deck_issue`、`deck_reports.rs`）。`CreateIssue` に印を付けず別の
+    /// 種類にするのは、前の版に戻したとき、ふつうの Issue と読んで検査も利用者の目も通さずに作らせない
+    /// ため（前の版は知らない種類を読めず、承認待ちを開いたままにする）。
+    ReportDeckIssue {
+        project: ProjectId,
+        repo: RepoRef,
+        title: String,
+        body: String,
     },
     /// Idea の Track のつないだ Issue に、精査のコメントを書く（#163）。勧めを書くだけで、採用・保留・
     /// 見送りは利用者が決める。
@@ -130,6 +135,7 @@ impl DotWrite {
             DotWrite::SendMessage { .. } => DotWriteKind::SendMessage.risk(),
             DotWrite::EnqueuePr { .. }
             | DotWrite::CreateIssue { .. }
+            | DotWrite::ReportDeckIssue { .. }
             | DotWrite::ReviewIdea { .. } => RiskTier::Irreversible,
         }
     }
@@ -513,6 +519,10 @@ fn dot_write_report(
 ) -> String {
     let edited = matches!(answer, AttentionAnswer::Allow(allow) if allow.edited_input.is_some());
     let outcome = match (answer, closed) {
+        // 断りの理由には、利用者が直した文の言葉（ほかの企画の名前など）が入るので、bot には渡さない。
+        (_, Err(_)) if edited && matches!(write, Some(DotWrite::ReportDeckIssue { .. })) => {
+            "行えませんでした。利用者が直した内容では作れなかったためで、利用者には理由を示してあります。\n承認待ちは開いたままです。同じ操作を呼び直さないでください。".into()
+        }
         (_, Err(error)) => format!(
             "行えませんでした。理由: {}\n承認待ちは開いたままです。同じ操作を呼び直さないでください。",
             error.message
@@ -657,7 +667,7 @@ fn editable_fields(op: &str) -> &'static [&'static str] {
         "move_track" => &["reason"],
         "start_session" => &["prompt"],
         "send_message" => &["text"],
-        "create_issue" => &["title", "body"],
+        "create_issue" | "report_deck_issue" => &["title", "body"],
         "review_idea" => &["text"],
         _ => &[],
     }
@@ -1256,11 +1266,10 @@ impl Service {
                         idea: args.idea,
                         track: track.map(|t| t.id.clone()),
                         adopted_track: adopted,
-                        deck_report: false,
                     }),
                 })
             }
-            "report_deck_issue" => self.resolve_deck_report(coordinator, scope, &state, input),
+            "report_deck_issue" => self.resolve_deck_report(coordinator, &state, input),
             "review_idea" => {
                 let args: ReviewIdeaArgs = arguments(input)?;
                 let text = args.text.trim().to_string();
@@ -1650,6 +1659,7 @@ impl Service {
             DotWrite::StartSession { .. }
             | DotWrite::SendMessage { .. }
             | DotWrite::CreateIssue { .. }
+            | DotWrite::ReportDeckIssue { .. }
             | DotWrite::ReviewIdea { .. }
             | DotWrite::EnqueuePr { .. } => {
                 return Err(internal("Track を変える書き込みではない"));
@@ -1803,11 +1813,7 @@ impl Service {
                 idea,
                 track,
                 adopted_track,
-                deck_report,
             } => {
-                if *deck_report {
-                    self.recheck_deck_report(title, body)?;
-                }
                 // 頼んだあとで Track が採用の列に動いたなら作らない（頼んだときの承認は、採用の Track に
                 // 足す承認ではない）。この版より前に頼まれた書き込みも同じに扱う。
                 if let Some(id) = track
@@ -1839,9 +1845,6 @@ impl Service {
                 let issue = created.issue.clone().ok_or_else(|| {
                     internal("Issue を作ったが、Idea に Issue が記録されていない")
                 })?;
-                if let (true, Some(target)) = (*deck_report, &created.target) {
-                    self.label_deck_report(&target.repo, issue.number);
-                }
                 let mut value = json!({
                     "idea": created.id,
                     "issue": issue,
@@ -1893,6 +1896,12 @@ impl Service {
                 }
                 Ok(done(value))
             }
+            DotWrite::ReportDeckIssue {
+                project,
+                repo,
+                title,
+                body,
+            } => Ok(done(self.make_deck_report(project, repo, title, body)?)),
             DotWrite::CreateTrack { .. } | DotWrite::MoveTrack { .. } => {
                 Err(internal("子プロセスを操作する書き込みではない"))
             }

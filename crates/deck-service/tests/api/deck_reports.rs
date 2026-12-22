@@ -15,6 +15,7 @@ const CONFIG: &str = r#"{
     "exclude_names": ["company"],
     "devices": [{"id": "macbook", "name": "私の Mac", "kind": "mac", "ssh": "taro@macbook",
                  "claude": "/bin/claude", "worktree_root": "/work-area/deck/trees"}],
+    "ntfy": {"topic": "deck-topic-x7"},
     "projects": [
         {"id": "p", "name": "P", "column": "todo", "repos": [{"owner": "o", "name": "r"}]},
         {"id": "LAB-0001", "name": "Star Gripper（水中の研究）", "column": "todo",
@@ -36,6 +37,10 @@ fn lab() -> ProjectId {
 }
 
 async fn lab_harness() -> (Harness, Router) {
+    lab_harness_with(CONFIG).await
+}
+
+async fn lab_harness_with(config: &str) -> (Harness, Router) {
     let h = harness_built(MemoryStore::default(), None, true, None);
     {
         let mut works = h.works.lock().unwrap();
@@ -59,7 +64,7 @@ async fn lab_harness() -> (Harness, Router) {
     h.service.poll_works().unwrap();
     let create = CreateCoordinatorRequest { project: lab() };
     let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
-    let config = FileConfig::parse(CONFIG).unwrap();
+    let config = FileConfig::parse(config).unwrap();
     let reports = DeckReports::from_config(&config, running(Some("O/R"))).unwrap();
     h.service.enable_deck_reports(reports).unwrap();
     let app = mcp_router(h.service.clone());
@@ -226,69 +231,32 @@ async fn another_projects_bot_opens_an_issue_after_the_user_reads_all_of_it() {
     }
 }
 
+/// どの bot が頼んでも、設定が「自動」でも、利用者が見るまで作らない。
 #[tokio::test]
-async fn it_goes_out_at_once_only_when_both_projects_are_automatic() {
-    let (h, app) = lab_harness().await;
-    set_idea_mode(&h, lab(), ApprovalMode::Auto).await;
-    let reply = sent(&app, report()).await;
-    let item = asked(&h, &reply).await;
-    let _: AttentionItem = read(
-        answer(
-            &h,
-            &item.id,
-            AttentionAnswer::Deny(DenyAnswer {
-                message: "あとで".into(),
-            }),
-            "d",
-        )
-        .await,
-    )
-    .await;
-    set_idea_mode(&h, ProjectId("p".into()), ApprovalMode::Auto).await;
-    let done = sent(&app, report()).await;
-    assert_eq!(done["status"], "done", "{done}");
-    assert_eq!(done["issue"]["number"], 101);
-    assert_eq!(h.github.state().issues.len(), 1);
-
-    // コードの囲みと、全企画の bot の頼みは、自動でも待つ。
-    let fenced = with(json!({
-        "title": "起動のたびに知らせの音が2回鳴る",
-        "happened": "```\nerror\n```",
-    }));
-    let item = asked(&h, &sent(&app, fenced).await).await;
-    assert!(item.ask.contains("コードの囲み"), "{}", item.ask);
-    let global = with(json!({"title": "検索の欄に貼ると改行が消える"}));
-    let (is_error, text) = tool(&app, "global", "report_deck_issue", global).await;
-    assert!(!is_error, "{text}");
-    let item = asked(&h, &serde_json::from_str(&text).unwrap()).await;
-    assert!(item.ask.contains("全企画の bot"), "{}", item.ask);
-    assert_eq!(h.github.state().issues.len(), 1);
-}
-
-#[tokio::test]
-async fn a_bot_that_keeps_reporting_is_stopped_for_approval() {
+async fn every_bots_report_waits_even_when_everything_is_automatic() {
     let (h, app) = lab_harness().await;
     all_auto(&h).await;
-    let titles = [
-        "看板の並べ替え",
-        "検索の結果",
-        "通知の音",
-        "配色の保存",
-        "添付の大きさ",
-        "時計の表示",
-        "書類の一覧",
-        "端末の追加",
-        "費用の合計",
-        "会話の見出し",
-    ];
-    for title in titles {
-        let done = sent(&app, with(json!({"title": title}))).await;
-        assert_eq!(done["status"], "done", "{title}: {done}");
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    for (dot, title) in [
+        (LAB_DOT, "起動のたびに知らせの音が2回鳴る"),
+        ("global", "検索の欄に貼ると改行が消える"),
+        ("project-p", "配色を選んでも前の色のまま"),
+    ] {
+        let (is_error, text) = tool(
+            &app,
+            dot,
+            "report_deck_issue",
+            with(json!({"title": title})),
+        )
+        .await;
+        assert!(!is_error, "{text}");
+        let item = asked(&h, &serde_json::from_str(&text).unwrap()).await;
+        assert!(item.ask.contains("設定が自動でも"), "{dot}: {}", item.ask);
     }
-    let more = with(json!({"title": "アイコンの色"}));
-    let item = asked(&h, &sent(&app, more.clone()).await).await;
-    assert!(item.ask.contains("この1時間"), "{}", item.ask);
-    assert_eq!(h.github.state().issues.len(), titles.len());
+    assert!(h.github.state().calls.is_empty());
 }
 
 /// 公開の場所に出せないものは、設定が自動でも断り、GitHub に何も書かない。
@@ -328,6 +296,31 @@ async fn private_things_are_refused_in_every_field() {
         ("<!-- deck-idea-decline --> が出る", "HTML のコメント"),
         ("hanako@lab.ac.jp に届かない", "メールアドレス"),
         (token.as_str(), "GitHub のトークン"),
+        ("sk-proj-Ab1Ab1Ab1Ab1Ab1Ab1 が出る", "鍵の形"),
+        ("xapp-1-A0B1B1B1B1B1 が出る", "鍵の形"),
+        ("AIzaSyAb1-Ab1-Ab1-Ab1-Ab1 が出る", "鍵の形"),
+        ("password=hunter2-lab が出る", "鍵の形"),
+        ("session_01EJwpX1nGpm4Rd4KvcWj1cr が消える", "鍵の形"),
+        ("deck-topic-x7 に届かない", "通知の宛先"),
+        (
+            "github.com/another-org/private-game/issues/3 で起きる",
+            "URL",
+        ),
+        ("docs.google.com/document/d/abc で起きる", "URL"),
+        ("![x](//evil.example/a.png)", "URL"),
+        ("another-org/private-game#12 と同じ", "リポジトリへの参照"),
+        ("$HOME/lab/plan が出る", "フォルダの道のり"),
+        ("/data/lab/plan が出る", "フォルダの道のり"),
+        ("/workspace/unreleased/main.rs で落ちる", "フォルダの道のり"),
+        ("D:/lab/plan で落ちる", "フォルダの道のり"),
+        ("\\\\nas\\lab で落ちる", "フォルダの道のり"),
+        ("Documents/draft.tex が出る", "フォルダの道のり"),
+        ("2001:db8:1:2::5 につながらない", "IP アドレス"),
+        ("触手の絡みつきを水槽て\u{3099}測り直す", "作業の題"),
+        ("ta\u{200b}ro で起きる", "見えない文字"),
+        ("普通の\u{202e}文\u{202c}", "見えない文字"),
+        ("普通の文\u{e0061}\u{e0062}", "見えない文字"),
+        ("\\`@octocat\\` に聞いた", "@名前"),
         (key.as_str(), "長い英数字"),
     ] {
         for field in ["title", "happened", "expected", "screen", "steps"] {
@@ -356,13 +349,22 @@ async fn words_a_deck_bug_needs_are_not_refused() {
         "2026-12-22 15:24 に3回、09:00:00 に1回",
         "restart すると 127.0.0.1 につながらない",
         "start_track_session が awaiting_approval のまま",
+        "`std::fs::read` が失敗し、`session_withheld` が true になる",
+        "/web/#/projects と /v2/state と /mcp/global を開く。/compact と /goal は使える",
+        "看板/一覧/Track/Issue の並びと、macOS の ✔️ の印",
+        "github.com/o/r/pull/3 と o/r#12 のあと、09:00:00 に起きる",
     ]
     .into_iter()
     .enumerate()
     {
         let report = with(json!({"title": format!("{index}"), "happened": text}));
-        let done = sent(&app, report).await;
-        assert_eq!(done["status"], "done", "{text}: {done}");
+        let item = asked(&h, &sent(&app, report).await).await;
+        // 作る直前の検査も通る。
+        let response = answer(&h, &item.id, allow(), &format!("w{index}")).await;
+        assert!(
+            response.status().is_success(),
+            "{text}: 許可したのに作られない"
+        );
     }
 }
 
@@ -384,11 +386,20 @@ async fn text_edited_while_approving_is_checked_again() {
     assert!(!failed.status().is_success());
     assert!(h.github.state().issues.is_empty());
 
-    // 印を外して検査を逃れることもできない（直せるのは題と本文だけ）。
-    let mut unmarked: Value = serde_json::from_str(&preview).unwrap();
-    unmarked["deck_report"] = false.into();
-    let failed = answer(&h, &item.id, allow_edited(&unmarked), "u").await;
-    assert!(!failed.status().is_success());
+    // 種類や作成先を変えて検査を逃れることもできない（直せるのは題と本文だけ）。
+    for (field, value) in [
+        ("op", json!("create_issue")),
+        ("project", json!("LAB-0001")),
+        (
+            "repo",
+            json!({"owner": "secret-lab", "name": "gripper-sim"}),
+        ),
+    ] {
+        let mut changed: Value = serde_json::from_str(&preview).unwrap();
+        changed[field] = value;
+        let failed = answer(&h, &item.id, allow_edited(&changed), field).await;
+        assert!(!failed.status().is_success(), "{field}");
+    }
 
     edited["body"] = "設定の画面で起きた".into();
     let _: AttentionItem = read(answer(&h, &item.id, allow_edited(&edited), "f").await).await;
@@ -418,8 +429,7 @@ async fn a_similar_issue_is_shown_instead_of_a_second_one() {
     // 違うと確かめたら、番号を渡して作る。
     let mut distinct = same;
     distinct["distinct_from"] = json!([1]);
-    let reply = sent(&app, distinct).await;
-    assert_eq!(reply["status"], "done", "{reply}");
+    asked(&h, &sent(&app, distinct).await).await;
 
     // ほかの企画の作業と、外の人が書いた Issue は、似ていても見せない。
     h.works.lock().unwrap().works[0].outside_author = Some("stranger".into());
@@ -480,4 +490,211 @@ async fn incomplete_reports_are_refused() {
         assert!(is_error, "{change}: {text}");
     }
     assert!(h.state().await.attention.is_empty());
+}
+
+/// 「自動」は、その企画の Idea をその企画のリポジトリに作る許し。ほかの企画の中身が、だれも見ないまま公開の
+/// Issue になってはいけない（独立レビュー P1-1）。待つ間も、bot は元の作業を続けられる。
+#[tokio::test]
+async fn another_projects_report_never_goes_out_unseen_and_does_not_block_its_bot() {
+    let (h, app) = lab_harness().await;
+    all_auto(&h).await;
+    let secret = "「ほしふりの庭」の発売日を早める作業のカードで、題が途中で切れて出る。";
+    let reply = sent(
+        &app,
+        with(json!({"title": "カードの題が途中で切れる", "happened": secret})),
+    )
+    .await;
+    assert!(
+        h.github.state().issues.is_empty(),
+        "利用者が見ないまま公開された: {reply}"
+    );
+    let item = asked(&h, &reply).await;
+    assert!(item.ask.contains("設定が自動でも"), "{}", item.ask);
+    assert!(
+        reply["message"]
+            .as_str()
+            .unwrap()
+            .contains("元の作業を続ける"),
+        "{reply}"
+    );
+
+    // 承認が開いたままでも、自分の企画の書き込みはそのまま行える。
+    let (is_error, text) = tool(
+        &app,
+        LAB_DOT,
+        "create_track",
+        json!({"title": "測り直しの段取り"}),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    let track: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(track["status"], "done", "{track}");
+    let (is_error, text) = tool(&app, LAB_DOT, "deck_state", json!({})).await;
+    assert!(!is_error, "{text}");
+    asked(&h, &reply).await;
+}
+
+/// 承認の画面には、題と、改行したままの本文を出す（JSON の中の `\n` でつながった1行にしない）。
+#[tokio::test]
+async fn the_user_reads_the_report_as_text() {
+    let (h, app) = lab_harness().await;
+    let item = asked(&h, &sent(&app, report()).await).await;
+    let shown = item.display.unwrap().permission_input.unwrap();
+    assert!(shown.contains("モデルの選択を保存しても"), "{shown}");
+    assert!(shown.contains("\n\n## 期待したこと\n\n"), "{shown}");
+    assert!(!shown.contains("\\n"), "{shown}");
+}
+
+/// Deck が足す決まり文句や、ふつうの製品名と同じ名前の端末・企画があっても、報告は作れる（P1-2）。
+#[tokio::test]
+async fn names_that_are_ordinary_words_do_not_stop_reports() {
+    let devices = r#""devices": [{"id": "iphone", "name": "iPhone", "kind": "phone"},
+        {"id": "env", "name": "環境", "kind": "phone"}, {"id": "ipad", "name": "iPad", "kind": "phone"},"#;
+    let titles = [
+        "配色の保存",
+        "通知の音",
+        "時計の表示",
+        "費用の合計",
+        "添付の大きさ",
+        "書類の並び",
+    ];
+    for name in [
+        "作業", "研究", "検索", "Report", "Search", "Board", "環境", "時刻", "機能",
+    ] {
+        let (h, app) = lab_harness_with(&CONFIG.replace(r#""devices": ["#, devices)).await;
+        h.works.lock().unwrap().projects[1].name = name.into();
+        h.service.poll_works().unwrap();
+        for (index, surface) in ["web", "mac", "ios", "cli", "bot", "other"]
+            .iter()
+            .enumerate()
+        {
+            let reply = sent(
+                &app,
+                with(json!({
+                    "title": titles[index],
+                    "surface": surface,
+                    "happened": "iPhone の検索の欄で作業のカードを開くと、board の search が report と違う。研究ではない",
+                })),
+            )
+            .await;
+            let item = asked(&h, &reply).await;
+            let response = answer(&h, &item.id, allow(), &format!("a{index}")).await;
+            assert!(
+                response.status().is_success(),
+                "{name} {surface}: 許可したのに作られない"
+            );
+        }
+        assert_eq!(h.github.state().issues.len(), 6, "{name}");
+    }
+
+    // ほかの企画の名前かもしれない一般の言葉は、断らずに、承認の問いに書く。
+    let (h, app) = lab_harness().await;
+    h.works.lock().unwrap().projects[1].name = "検索".into();
+    h.service.poll_works().unwrap();
+    let reply = sent(&app, with(json!({"happened": "検索の欄が消える"}))).await;
+    let item = asked(&h, &reply).await;
+    assert!(item.ask.contains("企画の名前「検索」"), "{}", item.ask);
+}
+
+/// Deck の持ち主やリポジトリの名前の一部と同じ名前の企画も、見つける。
+#[tokio::test]
+async fn a_name_inside_decks_own_name_is_still_private() {
+    let own = r#"{"owner": "sorairodesk", "name": "projectdeck"}"#;
+    let config = CONFIG.replace(r#"{"owner": "o", "name": "r"}"#, own);
+    let config = FileConfig::parse(&config).unwrap();
+    let h = harness_built(MemoryStore::default(), None, true, None);
+    {
+        let mut other = project();
+        other.id = lab();
+        other.name = "Sorairo".into();
+        h.works.lock().unwrap().projects.push(other);
+    }
+    h.service.poll_works().unwrap();
+    let create = CreateCoordinatorRequest { project: lab() };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    let reports =
+        DeckReports::from_config(&config, running(Some("sorairodesk/projectdeck"))).unwrap();
+    h.service.enable_deck_reports(reports).unwrap();
+    let app = mcp_router(h.service.clone());
+    let (is_error, text) = send(&app, with(json!({"happened": "Sorairo の看板で起きる"}))).await;
+    assert!(is_error, "企画の名前が通った: {text}");
+}
+
+/// 似た報告が待っていても、別の不具合だと確かめたら出せる。待ちは増えすぎない。
+#[tokio::test]
+async fn a_different_trouble_can_wait_beside_a_similar_one_up_to_a_limit() {
+    let (h, app) = lab_harness().await;
+    let _ = sent(
+        &app,
+        with(json!({"title": "企画の設定でモデルを保存すると元に戻る"})),
+    )
+    .await;
+    let other = with(json!({
+        "title": "企画の設定で配色を保存すると元に戻る",
+        "distinct_from_waiting": true,
+    }));
+    let reply = sent(&app, other).await;
+    assert_eq!(h.state().await.attention.len(), 2, "{reply}");
+    let titles = [
+        "看板の並べ替え",
+        "検索の結果",
+        "通知の音",
+        "添付の大きさ",
+        "時計の表示",
+        "書類の一覧",
+        "端末の追加",
+        "費用の合計",
+        "会話の見出し",
+        "アイコンの色",
+    ];
+    for title in titles {
+        sent(&app, with(json!({"title": title}))).await;
+    }
+    assert_eq!(h.state().await.attention.len(), 10);
+    let reply = sent(&app, with(json!({"title": "起動の遅さ"}))).await;
+    assert_eq!(reply["status"], "unchanged", "{reply}");
+}
+
+/// 利用者が直した文が断られても、その文に書いた言葉は、頼んだ bot に伝えない。
+#[tokio::test]
+async fn words_the_user_typed_are_not_told_to_the_bot() {
+    let (h, app) = lab_harness().await;
+    let item = asked(&h, &sent(&app, report()).await).await;
+    let preview = &item.permission.as_ref().unwrap().input_preview;
+    let mut edited: Value = serde_json::from_str(preview).unwrap();
+    edited["body"] = "thinkbox で起きた".into();
+    let allow = AttentionAnswer::Allow(AllowAnswer {
+        remember: false,
+        edited_input: Some(edited.to_string()),
+        edited_risk: None,
+    });
+    let failed = answer(&h, &item.id, allow, "e").await;
+    assert!(!failed.status().is_success());
+    let shown = String::from_utf8(
+        failed
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(shown.contains("thinkbox"), "利用者には示す: {shown}");
+    let told: Vec<String> = h.sent().into_iter().map(|(_, text)| text).collect();
+    assert!(
+        told.iter().any(|t| t.contains("行えませんでした")),
+        "{told:?}"
+    );
+    assert!(!told.iter().any(|t| t.contains("thinkbox")), "{told:?}");
+}
+
+/// 前の版は知らない種類の書き込みとして読めず、勝手に作らない（ふつうの `create_issue` と読ませない）。
+#[tokio::test]
+async fn an_older_version_cannot_take_a_waiting_report_for_an_ordinary_issue() {
+    let (h, app) = lab_harness().await;
+    let item = asked(&h, &sent(&app, report()).await).await;
+    let preview = &item.permission.as_ref().unwrap().input_preview;
+    let shown: Value = serde_json::from_str(preview).unwrap();
+    assert_eq!(shown["op"], "report_deck_issue", "{shown}");
 }

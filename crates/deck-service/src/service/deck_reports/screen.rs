@@ -3,13 +3,18 @@
 //!
 //! 見るのは、Deck が名前を知っているものと、決まった形だけ：
 //!
-//! - 秘密と個人情報の形（[`crate::redact`]）と、鍵のような長い英数字の列
+//! - 秘密と個人情報の形（[`crate::redact`]）、鍵や会話の ID の頭、`password=…`、鍵のような長い英数字の列
 //! - ほかの企画の名前・ID・リポジトリ・GitHub の持ち主、作業・Track・セッションの題
-//! - 設定にある PC の名前、フォルダの道のり、Slack のチャンネル、除く名前（[`PrivateWords`]）
-//! - フォルダの道のり、IP アドレス、内の PC の名前、Deck のリポジトリ以外の URL、セッションの ID
+//! - 設定にある PC の名前、フォルダの道のり、Slack のチャンネル、通知の宛先、除く名前（[`PrivateWords`]）
+//! - フォルダの道のり、IP アドレス、内の PC の名前、Deck のリポジトリ以外の URL と `owner/name#12`、
+//!   セッションの ID
+//! - 見えない文字（承認する人が気づけない）
 //! - `@名前`（人に通知が飛ぶ）と HTML のコメント（Deck の印と紛れる）
 //!
-//! 会話の中身を言い換えたものや、Deck の知らない人の名前は見つけられない。最後の守りは、承認で利用者が
+//! ほかの企画の名前が「検索」「Report」のようなふつうの言葉なら、断ると Deck の不具合も書けないので、
+//! 断らずに承認の問いで示す（[`Screen::doubtful`]）。
+//!
+//! 似た字形の文字に替えた名前や、`https://` も `/` も付かないドメインの名前は当てない。会話の中身を言い換えたものや、Deck の知らない人の名前は見つけられない。最後の守りは、承認で利用者が
 //! 全文を見ること。
 
 use std::collections::BTreeSet;
@@ -35,14 +40,15 @@ const MIN_TITLE_OTHER: usize = 8;
 /// 英字と数字の混じった、これより長い列は鍵とみなす（コミットの40桁の16進は除く）。
 const MIN_KEY: usize = 32;
 
-/// ほかの企画の名前がこれと同じでも、名前とはみなさない（Deck の不具合を書くのに要る言葉）。
-const PLAIN_WORDS: [&str; 34] = [
+/// ほかの企画や端末の名前がこれと同じでも、名前とはみなさない（Deck の不具合を書くのに要る言葉と、製品の名前）。
+const PLAIN_WORDS: [&str; 46] = [
     "agent",
     "android",
     "api",
     "app",
     "apps",
     "bot",
+    "chrome",
     "claude",
     "cli",
     "client",
@@ -52,29 +58,61 @@ const PLAIN_WORDS: [&str; 34] = [
     "docs",
     "duet",
     "example",
+    "firefox",
     "github",
     "home",
     "idea",
+    "imac",
     "ios",
+    "ipad",
+    "iphone",
     "issue",
+    "linux",
     "mac",
+    "macbook",
+    "macos",
     "main",
     "mcp",
     "notes",
+    "pixel",
     "project",
+    "safari",
     "server",
     "slack",
     "test",
     "tests",
     "track",
+    "ubuntu",
     "vault",
     "web",
+    "windows",
     "work",
     "worktree",
 ];
 
-/// 頭がこれで始まれば、手元のフォルダの道のり。
-const PATH_HEADS: [&str; 13] = [
+/// 企画や端末の名前がこれと同じなら、断らずに、承認の問いで利用者に示す（ふつうの言葉として出ることが多い）。
+const DOUBTFUL_WORDS: [&str; 49] = [
+    "alert", "alerts", "archive", "article", "blog", "board", "books", "build", "calendar", "chat",
+    "data", "design", "desktop", "dev", "editor", "game", "games", "general", "library", "log",
+    "logs", "memo", "mobile", "model", "models", "news", "note", "office", "plan", "plans",
+    "portal", "queue", "random", "release", "report", "reports", "research", "review", "search",
+    "session", "sessions", "settings", "status", "study", "task", "tasks", "thread", "tools",
+    "wiki",
+];
+/// 企画の名前が英数字だけでなく、この文字数までなら、同じくふつうの言葉かもしれない（「作業」「検索」）。
+const DOUBTFUL_OTHER: usize = 3;
+/// ふつうの言葉と重なりうる名前の種類。人の名前や `exclude_names` は、短くても断る。
+const DOUBTFUL_KINDS: [&str; 5] = [PROJECT, PROJECT_ID, REPO, CHANNEL, HOST];
+
+const PROJECT: &str = "企画の名前";
+const PROJECT_ID: &str = "企画の ID";
+const REPO: &str = "リポジトリの名前";
+const CHANNEL: &str = "Slack のチャンネル";
+const HOST: &str = "PC の名前";
+const FOLDER: &str = "フォルダの道のり";
+
+/// 頭がこれで始まれば、手元のフォルダの道のり（1段でも）。
+const PATH_HEADS: [&str; 16] = [
     "/home/",
     "/users/",
     "/root/",
@@ -88,11 +126,73 @@ const PATH_HEADS: [&str; 13] = [
     "/private/",
     "/volumes/",
     "~/",
+    "$home",
+    "${home}",
+    "%userprofile%",
+];
+/// ホームの下のフォルダ。続きに `/` か `.` があれば道のり。
+const HOME_FOLDERS: [&str; 3] = ["documents/", "downloads/", "desktop/"];
+/// `/` で始まり2段以上ある並びのうち、1段目がこれなら画面か API の道のり。
+const ROUTE_HEADS: [&str; 6] = ["v1", "v2", "v3", "web", "mcp", "mcp-duet"];
+
+/// 鍵や会話の ID の頭。続きに数字を含む10文字以上があれば当てる（[`crate::redact`] の表より広く、ここだけで
+/// 使う。伏字に使うと、ふつうの文まで伏せるため）。
+const TOKEN_HEADS: [&str; 16] = [
+    "sk-", "sk_", "pk_", "rk_", "xapp-", "xox", "aiza", "glpat-", "npm_", "hf_", "ya29.",
+    "session_", "cse_", "cmsg_", "toolu_", "pda_",
+];
+const TOKEN_MIN: usize = 10;
+/// `名前=値`・`名前: 値` の形の秘密の名前。
+const SECRET_NAMES: [&str; 9] = [
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "api-key",
+    "apikey",
+    "パスワード",
+    "合言葉",
+];
+const SECRET_MIN: usize = 6;
+
+/// `https://` を付けない URL とみなす、名前の終わり。
+const DOMAIN_ENDS: [&str; 19] = [
+    "ai", "app", "cloud", "com", "dev", "edu", "gov", "info", "io", "jp", "me", "net", "org",
+    "page", "site", "tech", "tv", "us", "xyz",
 ];
 
-/// 全角の英数記号を半角にし、小文字にする。
+/// 分けて書いた濁点・半濁点（macOS のファイル名の形）を、1文字にまとめる。
+fn voiced(base: char, mark: char) -> Option<char> {
+    let ok = match mark {
+        '\u{3099}' => match base {
+            'う' => return Some('ゔ'),
+            'ウ' => return Some('ヴ'),
+            _ => "かきくけこさしすせそたちつてとはひふへほカキクケコサシスセソタチツテトハヒフヘホ",
+        },
+        '\u{309a}' => "はひふへほハヒフヘホ",
+        _ => return None,
+    };
+    let step = if mark == '\u{3099}' { 1 } else { 2 };
+    ok.contains(base)
+        .then(|| char::from_u32(base as u32 + step))
+        .flatten()
+}
+
+/// 全角の英数記号を半角にし、分けて書いた濁点をまとめ、小文字にする。
 fn folded(text: &str) -> String {
-    text.chars()
+    let mut composed = String::with_capacity(text.len());
+    for c in text.chars() {
+        match composed.chars().next_back().and_then(|b| voiced(b, c)) {
+            Some(one) => {
+                composed.pop();
+                composed.push(one);
+            }
+            None => composed.push(c),
+        }
+    }
+    composed
+        .chars()
         .map(|c| match c {
             '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
             '\u{3000}' => ' ',
@@ -118,6 +218,8 @@ struct Word {
     shown: String,
     folded: String,
     compact: String,
+    /// ふつうの言葉かもしれない。断らずに、承認の問いで示す。
+    doubtful: bool,
 }
 
 /// 公開の場所に書かない言葉。
@@ -132,7 +234,7 @@ impl PrivateWords {
             .chain(config.devices.iter().flat_map(|d| [&d.id, &d.name]))
             .chain(config.devices.iter().filter_map(|d| d.ssh.as_ref()));
         for host in hosts {
-            words.name("PC の名前", host);
+            words.name(HOST, host);
         }
         // `ssh` の `利用者@ホスト` は、分けたそれぞれでも見る。
         for part in config
@@ -172,8 +274,12 @@ impl PrivateWords {
             words.name("利用者の名前", login.split('@').next().unwrap_or_default());
         }
         for channel in config.slack.iter().flat_map(|s| &s.channels) {
-            words.name("Slack のチャンネル", &channel.id);
-            words.name("Slack のチャンネル", channel.name.as_deref().unwrap_or(""));
+            words.name(CHANNEL, &channel.id);
+            words.name(CHANNEL, channel.name.as_deref().unwrap_or(""));
+        }
+        // ntfy.sh の宛先は、知っていればだれでも読める。
+        if let Some(ntfy) = &config.ntfy {
+            words.name("通知の宛先", &ntfy.topic);
         }
         words
     }
@@ -190,11 +296,16 @@ impl PrivateWords {
         if compact.chars().count() < min || PLAIN_WORDS.contains(&compact.as_str()) {
             return;
         }
+        let ordinary = DOUBTFUL_WORDS.contains(&compact.as_str())
+            || (kind == PROJECT
+                && !compact.is_ascii()
+                && compact.chars().count() <= DOUBTFUL_OTHER);
         self.0.push(Word {
             kind,
             shown: name.to_owned(),
             folded,
             compact,
+            doubtful: ordinary && DOUBTFUL_KINDS.contains(&kind),
         });
     }
 
@@ -211,13 +322,14 @@ impl PrivateWords {
                 shown: title.trim().to_owned(),
                 folded: folded(title.trim()),
                 compact,
+                doubtful: false,
             });
         }
     }
 
     fn folder(&mut self, folder: &Path) {
         if folder.components().count() > 2 {
-            self.name("フォルダの道のり", &folder.display().to_string());
+            self.name(FOLDER, &folder.display().to_string());
         }
     }
 }
@@ -242,22 +354,24 @@ impl Word {
 /// 検査1回分。言葉は、設定のものに、今の Deck にあるほかの企画のものを足す。
 pub(super) struct Screen {
     words: Vec<Word>,
-    /// `https://github.com/<owner>/<name>`（小文字）。これだけは URL を書いてよい。
-    own_url: String,
+    /// `<owner>/<name>`（小文字）。この URL と参照だけは書いてよい。
+    own: String,
 }
 
 impl Screen {
-    pub(super) fn new(reports: &DeckReports, state: &StoredState) -> Self {
+    /// `boilerplate` は、本文に Deck が足す決まり文句。それと同じ言葉（企画の名前の「環境」など）で断ると、
+    /// どう書き直しても出せないので、断らずに示すだけにする。
+    pub(super) fn new(reports: &DeckReports, state: &StoredState, boilerplate: &str) -> Self {
         let mut words = reports.words.clone();
         let ours = |project: &ProjectId| project == &reports.project;
         let repo_words = |words: &mut PrivateWords, repo: &RepoRef| {
             if !same_repo(repo, &reports.repo) {
                 words.name("GitHub の持ち主", &repo.owner);
-                words.name("リポジトリの名前", &repo.name);
+                words.name(REPO, &repo.name);
             }
         };
         for project in state.projects.iter().filter(|p| !ours(&p.id)) {
-            words.name("企画の名前", &project.name);
+            words.name(PROJECT, &project.name);
             // 「名前（説明）」のような企画の名前は、名前だけを書いても当てる。
             for part in project
                 .name
@@ -269,10 +383,10 @@ impl Screen {
                     MIN_PART_OTHER
                 };
                 if part.chars().count() >= min {
-                    words.name("企画の名前", part);
+                    words.name(PROJECT, part);
                 }
             }
-            words.name("企画の ID", &project.id.0);
+            words.name(PROJECT_ID, &project.id.0);
             for repo in &project.repos {
                 repo_words(&mut words, repo);
             }
@@ -298,7 +412,7 @@ impl Screen {
                 words.title("ほかの企画のセッションの名前", name);
             }
         }
-        // Deck 自身の名前と、Deck の企画にもある題は、ほかの企画と同じでも書いてよい。
+        // Deck 自身の名前（一部だけ同じものは除かない）と、Deck の企画にもある題は、ほかの企画と同じでも書いてよい。
         let own_names: Vec<String> = state
             .projects
             .iter()
@@ -320,17 +434,36 @@ impl Screen {
             )
             .collect();
         words.0.retain(|word| {
-            !own_names.iter().any(|own| own.contains(&word.compact))
-                && !own_titles.contains(&word.compact)
+            !own_names.contains(&word.compact) && !own_titles.contains(&word.compact)
         });
+        let (plain, joined) = (folded(boilerplate), compact(boilerplate));
+        for word in &mut words.0 {
+            word.doubtful |= word.is_in(&plain, &joined);
+        }
         Self {
             words: words.0,
-            own_url: format!(
-                "https://github.com/{}/{}",
-                reports.repo.owner, reports.repo.name
-            )
-            .to_lowercase(),
+            own: format!("{}/{}", reports.repo.owner, reports.repo.name).to_lowercase(),
         }
+    }
+
+    /// 書いてある言葉（種類と、その言葉）。Deck のリポジトリの名前は、その一部がほかの名前と同じでも数えない。
+    fn found(&self, text: &str, doubtful: bool) -> Vec<String> {
+        let folded = folded(text).replace(&self.own, " ");
+        let compact = compact(&folded);
+        self.words
+            .iter()
+            .filter(|word| word.doubtful == doubtful && word.is_in(&folded, &compact))
+            // 道のりをそのまま返すと、画面に出す前に理由ごと落とされる（手元の道のりは画面に出さない）。
+            .map(|word| match word.kind {
+                FOLDER => FOLDER.to_owned(),
+                kind => format!("{kind}「{}」", word.shown),
+            })
+            .collect()
+    }
+
+    /// ほかの企画などの名前かもしれない、ふつうの言葉。断らずに、承認の問いで利用者に示す。
+    pub(super) fn doubtful(&self, text: &str) -> BTreeSet<String> {
+        self.found(text, true).into_iter().collect()
     }
 
     /// 書いてはいけないもの（種類と、秘密でなければその言葉）。同じものは1つにまとめる。
@@ -339,16 +472,18 @@ impl Screen {
         if let Some((_, found)) = crate::redact::redact(text) {
             hits.extend(found.kinds().map(|(kind, _)| kind.to_owned()));
         }
-        let (folded, compact) = (folded(text), compact(text));
-        for word in &self.words {
-            if word.is_in(&folded, &compact) {
-                hits.push(format!("{}「{}」", word.kind, word.shown));
-            }
-        }
+        hits.extend(self.found(text, false));
+        let folded = folded(text);
         let shapes = [
+            (has_invisible(text), "見えない文字"),
             (has_key(text), "鍵のような長い英数字"),
-            (has_folder(&folded), "フォルダの道のり"),
+            (has_secret(&folded), "鍵の形（鍵・合言葉・会話の ID）"),
+            (has_folder(&folded), FOLDER),
             (self.has_url(&folded), "Deck のリポジトリ以外の URL"),
+            (
+                self.has_reference(&folded),
+                "Deck のほかのリポジトリへの参照",
+            ),
             (has_address(&folded), "IP アドレスか内の PC の名前"),
             (has_uuid(&folded), "セッションなどの ID"),
             (
@@ -368,22 +503,92 @@ impl Screen {
         hits
     }
 
+    /// `github.com/<owner>/<name>` の続きなら、Deck のリポジトリ。
+    fn is_own(&self, address: &str) -> bool {
+        address
+            .strip_prefix("github.com/")
+            .and_then(|rest| rest.strip_prefix(&self.own))
+            .is_some_and(|rest| {
+                !rest.chars().next().is_some_and(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | ':')
+                })
+            })
+    }
+
     fn has_url(&self, folded: &str) -> bool {
-        folded.match_indices("://").any(|(at, _)| {
+        let scheme = folded.match_indices("://").any(|(at, _)| {
             let start = folded[..at]
                 .rfind(|c: char| !c.is_ascii_alphanumeric())
                 .map_or(0, |before| {
                     before + folded[before..].chars().next().map_or(1, char::len_utf8)
                 });
             !folded[start..]
-                .strip_prefix(&self.own_url)
-                .is_some_and(|rest| {
-                    !rest.chars().next().is_some_and(|c| {
-                        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | ':')
-                    })
-                })
+                .strip_prefix("https://")
+                .is_some_and(|rest| self.is_own(rest))
+        });
+        // `https://` を付けない書き方。
+        scheme
+            || runs(folded, |c| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@')
+            })
+            .filter(|run| !run.contains("://"))
+            .any(|run| {
+                let host = |text: &str| {
+                    let host = text.rsplit('@').next().unwrap_or_default();
+                    let host = host.split(':').next().unwrap_or_default();
+                    host.split_once('.')
+                        .is_some_and(|(first, _)| !first.is_empty())
+                        && host
+                            .rsplit('.')
+                            .next()
+                            .is_some_and(|end| DOMAIN_ENDS.contains(&end))
+                };
+                match run.strip_prefix("//") {
+                    Some(rest) => rest
+                        .split('/')
+                        .next()
+                        .is_some_and(|host| host.contains('.')),
+                    None => run
+                        .split_once('/')
+                        .is_some_and(|(first, _)| host(first) && !self.is_own(run)),
+                }
+            })
+    }
+
+    /// `owner/name#12`。GitHub が相手の Issue に参照の跡を残す。
+    fn has_reference(&self, folded: &str) -> bool {
+        folded.match_indices('#').any(|(at, _)| {
+            let number = folded[at + 1..].starts_with(|c: char| c.is_ascii_digit());
+            let before = tail(&folded[..at], |c| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')
+            });
+            let file = [".md", ".rs", ".html"]
+                .iter()
+                .any(|end| before.ends_with(end));
+            let repo = before.split_once('/').is_some_and(|(owner, name)| {
+                !owner.is_empty() && !name.is_empty() && !name.contains('/')
+            });
+            number && repo && !file && before != self.own
         })
     }
+}
+
+/// `keep` の文字が続くところ。
+fn runs(text: &str, keep: impl Fn(char) -> bool) -> impl Iterator<Item = &str> {
+    text.split(move |c: char| !keep(c))
+        .filter(|run| !run.is_empty())
+}
+
+/// `text` の頭から `keep` の文字が続くところ。
+fn head(text: &str, keep: impl Fn(char) -> bool) -> &str {
+    &text[..text.find(|c: char| !keep(c)).unwrap_or(text.len())]
+}
+
+/// `text` の終わりまで `keep` の文字が続くところ。
+fn tail(text: &str, keep: impl Fn(char) -> bool) -> &str {
+    text.rfind(|c: char| !keep(c)).map_or(text, |at| {
+        &text[at + text[at..].chars().next().map_or(1, char::len_utf8)..]
+    })
 }
 
 fn project_of<'a>(target: &'a BindingTarget, state: &'a StoredState) -> Option<&'a ProjectId> {
@@ -408,24 +613,131 @@ fn has_key(text: &str) -> bool {
     })
 }
 
+/// 決まった頭の鍵・会話の ID と、`password=…` の形。
+fn has_secret(folded: &str) -> bool {
+    let token = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let starts = |at: usize| !folded[..at].chars().next_back().is_some_and(token);
+    let known = TOKEN_HEADS.iter().any(|prefix| {
+        folded.match_indices(prefix).any(|(at, _)| {
+            let rest = head(&folded[at + prefix.len()..], token);
+            starts(at) && rest.len() >= TOKEN_MIN && rest.contains(|c: char| c.is_ascii_digit())
+        })
+    });
+    let named = SECRET_NAMES.iter().any(|name| {
+        folded.match_indices(name).any(|(at, _)| {
+            let rest = folded[at + name.len()..].trim_start_matches(['"', '\'', ' ']);
+            let Some(sign) = rest.chars().next().filter(|c| matches!(c, '=' | ':')) else {
+                return false;
+            };
+            let value = rest[1..].trim_start_matches(['"', '\'', ' ']);
+            let value = head(value, |c| {
+                c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '`')
+            });
+            // `token: missing` のような説明は当てない。
+            value.len() >= SECRET_MIN
+                && (sign == '=' || value.contains(|c: char| c.is_ascii_digit()))
+        })
+    });
+    known || named
+}
+
+/// 承認する人に見えないまま公開される文字（幅のない文字、向きを変える文字、タグの文字）。絵文字の
+/// 見た目を選ぶ U+FE0F は除く。
+fn has_invisible(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0xad | 0x34f
+                | 0x61c
+                | 0x115f..=0x1160
+                | 0x17b4..=0x17b5
+                | 0x180b..=0x180e
+                | 0x200b..=0x200f
+                | 0x202a..=0x202e
+                | 0x2060..=0x206f
+                | 0x2800
+                | 0x3164
+                | 0xfeff
+                | 0xffa0
+                | 0xfff9..=0xfffb
+                | 0xe0000..=0xe0fff
+        )
+    })
+}
+
 fn has_folder(folded: &str) -> bool {
-    let unix = PATH_HEADS.iter().any(|head| {
-        folded.match_indices(head).any(|(at, _)| {
+    // 段の名前に使わない文字。
+    let name = |c: char| {
+        !c.is_whitespace()
+            && !matches!(
+                c,
+                '/' | '`'
+                    | '"'
+                    | '\''
+                    | '「'
+                    | '」'
+                    | '、'
+                    | '。'
+                    | '('
+                    | ')'
+                    | '<'
+                    | '>'
+                    | '|'
+                    | ','
+            )
+    };
+    let before = |at: usize| folded[..at].chars().next_back();
+    let unix = PATH_HEADS.iter().any(|prefix| {
+        folded.match_indices(prefix).any(|(at, _)| {
             // `/v2/users/` や `/web/#/home/` は画面と API の道のり。
-            !folded[..at].chars().next_back().is_some_and(|c| {
+            !before(at).is_some_and(|c| {
                 c.is_ascii_alphanumeric() || matches!(c, '#' | '.' | '-' | '_' | '}')
             })
         })
     });
-    let windows = folded.match_indices(":\\").any(|(at, _)| {
-        let mut before = folded[..at].chars().rev();
-        before.next().is_some_and(|c| c.is_ascii_alphabetic())
-            && !before.next().is_some_and(|c| c.is_ascii_alphanumeric())
+    // 知らない頭でも、`/` で始まり2段以上続けば道のり。語の続き（`看板/一覧/Track`）と、
+    // 相対の道のり（`./a/b`）は除く。
+    let rooted = folded.match_indices('/').any(|(at, _)| {
+        let starts = !before(at).is_some_and(|c| {
+            c.is_alphanumeric()
+                || matches!(
+                    c,
+                    '/' | '#' | '.' | '-' | '_' | '}' | '>' | ']' | ')' | ':' | '*'
+                )
+        });
+        let first = head(&folded[at + 1..], name);
+        let second = folded[at + 1 + first.len()..]
+            .strip_prefix('/')
+            .map_or("", |rest| head(rest, name));
+        starts && !first.is_empty() && !second.is_empty() && !ROUTE_HEADS.contains(&first)
     });
-    unix || windows
+    let home = HOME_FOLDERS.iter().any(|prefix| {
+        folded.match_indices(prefix).any(|(at, _)| {
+            let rest = head(&folded[at + prefix.len()..], |c| c == '/' || name(c));
+            !before(at)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'))
+                && rest.contains(['/', '.'])
+        })
+    });
+    let drive = [":\\", ":/"].iter().any(|mark| {
+        folded.match_indices(mark).any(|(at, _)| {
+            let mut back = folded[..at].chars().rev();
+            back.next().is_some_and(|c| c.is_ascii_alphabetic())
+                && !back.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        })
+    });
+    // `\\host\share`。
+    let share = folded.match_indices("\\\\").any(|(at, _)| {
+        let rest = &folded[at + 2..];
+        let host = head(rest, |c| {
+            c.is_alphanumeric() || matches!(c, '-' | '_' | '.')
+        });
+        !host.is_empty() && rest[host.len()..].starts_with('\\')
+    });
+    unix || rooted || home || drive || share
 }
 
-/// IPv4 のアドレス（自分を指す 127.0.0.1 と 0.0.0.0 は除く）、Tailscale の IPv6、`.local`・`.ts.net` の名前。
+/// IP アドレス（自分を指す 127.0.0.1・::1 と 0.0.0.0 は除く）、`.local`・`.ts.net` の名前。
 fn has_address(folded: &str) -> bool {
     let v4 = folded
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
@@ -434,6 +746,16 @@ fn has_address(folded: &str) -> bool {
             run.parse::<std::net::Ipv4Addr>()
                 .is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
         });
+    // `std::fs` のような名前は読めないか、数字がない。
+    let v6 = runs(folded, |c| {
+        c.is_ascii_alphanumeric() || matches!(c, ':' | '.')
+    })
+    .any(|run| {
+        run.trim_end_matches('.')
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
+            && run.contains(|c: char| c.is_ascii_digit())
+    });
     let host = |suffix: &str| {
         folded.match_indices(suffix).any(|(at, _)| {
             folded[..at]
@@ -446,7 +768,11 @@ fn has_address(folded: &str) -> bool {
                     .is_some_and(|c| c.is_ascii_alphanumeric())
         })
     };
-    v4 || folded.contains("fd7a:115c:") || host(".local") || host(".ts.net") || host(".internal")
+    v4 || v6
+        || folded.contains("fd7a:115c:")
+        || host(".local")
+        || host(".ts.net")
+        || host(".internal")
 }
 
 fn has_uuid(folded: &str) -> bool {
@@ -460,7 +786,12 @@ fn has_uuid(folded: &str) -> bool {
 
 /// コードの囲み（同じ行で閉じた `` ` ``）の外の `@名前`。GitHub が人に知らせる。
 fn has_mention(folded: &str) -> bool {
-    folded.lines().any(|line| {
+    // `` \` `` は、囲みの外では囲みを始めない。どちらの読み方でも見る。
+    mentions(folded) || mentions(&folded.replace("\\`", ""))
+}
+
+fn mentions(text: &str) -> bool {
+    text.lines().any(|line| {
         let parts: Vec<&str> = line.split('`').collect();
         let last = parts.len() - 1;
         parts.iter().enumerate().any(|(index, part)| {

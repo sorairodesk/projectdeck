@@ -6,17 +6,20 @@
 //! - 作成先は選ばせない。動いている版の `release.json` の `repo`（[`RunningRelease`]）を持つ企画だけ
 //!   （[`DeckReports::from_config`]）。`create_issue` の範囲（受け持ちの企画だけ）は変えない。
 //! - 決まった欄だけを受け、会話やログを自動では付けない。どの企画から来たかも本文に書かない。
+//! - いつも利用者が全文を読んで許可してから作る（[`Gate::Always`]）。「Idea から Issue を作るときの設定」の
+//!   「自動」は、その企画の Idea をその企画のリポジトリに作る許しで、ほかの企画の中身を公開の場所に出す
+//!   許しではないので、見ない。bot は待たずに元の作業を続ける。おやすみモードでも決めない
+//!   （`overnight_decide.rs`）。
 //! - ほかの企画の名前や手元のフォルダなどが入っていれば、伏せずに断る（[`screen`]）。行う直前にもう一度
 //!   見る（利用者が直して許可した文と、待つ間に増えた企画のため）。
-//! - 承認は、頼んだ bot の企画と Deck の企画の「Idea から Issue を作るときの設定」がどちらも「自動」の
-//!   ときだけ省く。省かない場合は [`Service::resolve_deck_report`]。おやすみモードでは決めない
-//!   （`overnight_decide.rs`）。
 //! - 似た Issue があれば作らずに見せる（[`similar`]）。
 //!
-//! 作るのは `create_issue` と同じ道（`DotWrite::CreateIssue`）で、Idea の列に入る。採用は利用者が決める。
+//! 作るときは `create_issue` と同じく Idea を残して Issue にし、Idea の列に入れる。採用は利用者が決める。
 
 mod screen;
 mod similar;
+
+use std::collections::BTreeSet;
 
 use screen::{PrivateWords, Screen};
 
@@ -33,13 +36,14 @@ const FIELD_CHARS: usize = 2_000;
 const SCREEN_CHARS: usize = 80;
 /// 起きた時刻が、今よりこの秒数まで先でも受ける（時計のずれ）。
 const CLOCK_SLACK_SECS: i64 = 300;
-/// この秒数の間に Deck の企画でこれだけ Idea ができていれば、自動でも承認を待つ（出し続ける bot を止める）。
-const BUSY_SECS: i64 = 3_600;
-const BUSY_IDEAS: usize = 10;
+/// 承認を待つ報告の上限。出し続ける bot で判断待ちをあふれさせない。
+const WAITING_MAX: usize = 10;
 /// 似た Issue と一緒に返す、本文の初めの文字数。
 const EXCERPT_CHARS: usize = 400;
 /// 作るまでに出せる版の長さ（コミットの頭）。
 const COMMIT_CHARS: usize = 12;
+/// bot に返す文の終わりに足す。
+const GO_ON: &str = "答えを待たずに、元の作業を続ける。";
 
 /// Deck 自身の不具合の出し先と、公開の場所に書かない言葉。[`Service::enable_deck_reports`] で渡す。
 pub struct DeckReports {
@@ -95,6 +99,15 @@ enum Surface {
 }
 
 impl Surface {
+    const ALL: [Surface; 6] = [
+        Surface::Web,
+        Surface::Mac,
+        Surface::Ios,
+        Surface::Cli,
+        Surface::Bot,
+        Surface::Other,
+    ];
+
     fn label(self) -> &'static str {
         match self {
             Surface::Web => "Web 版",
@@ -121,6 +134,8 @@ struct ReportArgs {
     occurred_at: Option<String>,
     #[serde(default)]
     distinct_from: Vec<u32>,
+    #[serde(default)]
+    distinct_from_waiting: bool,
 }
 
 impl ReportArgs {
@@ -164,13 +179,50 @@ impl ReportArgs {
             "" => "（分かっていない）",
             steps => steps,
         };
-        format!(
-            "## 起きたこと\n\n{}\n\n## 期待したこと\n\n{}\n\n## 再現の手順\n\n{steps}\n\n## 環境\n\n- Deck の版：{commit}\n- 使っていたもの：{}\n- 画面・機能：{}\n- 時刻：{at}\n- 出したもの：bot（Deck を使っている途中で見つけた）",
-            self.happened,
-            self.expected,
-            self.surface.label(),
-            self.screen,
+        body(
+            [&self.happened, &self.expected, steps, &self.screen],
+            self.surface,
+            commit,
+            at,
         )
+    }
+}
+
+/// Issue の本文。`texts` は、起きたこと・期待したこと・再現の手順・画面や機能。
+fn body(texts: [&str; 4], surface: Surface, commit: &str, at: &str) -> String {
+    let [happened, expected, steps, screen] = texts;
+    format!(
+        "## 起きたこと\n\n{happened}\n\n## 期待したこと\n\n{expected}\n\n## 再現の手順\n\n{steps}\n\n## 環境\n\n- Deck の版：{commit}\n- 使っていたもの：{}\n- 画面・機能：{screen}\n- 時刻：{at}\n- 出したもの：bot（Deck を使っている途中で見つけた）",
+        surface.label(),
+    )
+}
+
+/// 本文に Deck が足す決まり文句（どの `surface` のものも）。
+fn boilerplate() -> String {
+    let texts = ["", "", "（分かっていない）", ""];
+    Surface::ALL
+        .map(|surface| body(texts, surface, "", "（出した時刻）"))
+        .join("\n")
+}
+
+/// 作る直前と、頼まれたときに、同じ見方で題と本文を見る。片方だけで断ると、許可のあとで初めて失敗する。
+fn screened(screen: &Screen, title: &str, body: &str) -> Result<(), ApiError> {
+    let mut hits: Vec<String> = [("題", title), ("本文", body)]
+        .iter()
+        .flat_map(|(name, text)| {
+            screen
+                .hits(text)
+                .into_iter()
+                .map(move |hit| format!("{name}に{hit}"))
+        })
+        .collect();
+    if hits.is_empty() {
+        // 題の終わりと本文の頭に分けて書いた名前。
+        hits = screen.hits(&format!("{title}\n{body}"));
+    }
+    match hits.is_empty() {
+        true => Ok(()),
+        false => Err(refused(&hits)),
     }
 }
 
@@ -187,7 +239,7 @@ pub(crate) fn report_deck_issue_tool() -> Value {
     json!({
         "name": "report_deck_issue",
         "annotations": crate::mcp::scopes::hints(false, true),
-        "description": "Deck（この道具と画面を動かしているもの）自身の不具合を、Deck のリポジトリの Issue にする。どの企画の bot からでも使える。使うのは、利用者が Deck の動きをおかしいと言ったときと、Deck の道具や画面が決まりと違う動きをしたのを自分で確かめたときだけで、不具合1つにつき1回。受け持ちの企画の不具合や頼みは create_issue を使う。Issue はだれでも読めるので、企画・人・PC・リポジトリの名前、フォルダの道のり、URL、会話やログの引き写しを書かず、Deck の画面と操作の言葉だけで書く（入っていれば断られる）。版と時刻は Deck が足す。似た Issue があると status が similar で返り、まだ作られていない：同じ不具合なら作らずに番号を利用者に伝え、違うと確かめたときだけ distinct_from に見せられた番号をすべて入れて出し直す。できた Issue は Idea に入り、採用は利用者が決める。結果の status が awaiting_approval なら、まだ作られておらず、利用者の承認を待っている。",
+        "description": "Deck（この道具と画面を動かしているもの）自身の不具合を、Deck のリポジトリの Issue にする。どの企画の bot からでも使える。使うのは、利用者が Deck の動きをおかしいと言ったときと、Deck の道具や画面が決まりと違う動きをしたのを自分で確かめたときだけで、不具合1つにつき1回。受け持ちの企画の不具合や頼みは create_issue を使う。Issue はだれでも読めるので、企画・人・PC・リポジトリの名前、フォルダの道のり、URL、会話やログの引き写しを書かず、Deck の画面と操作の言葉だけで書く（入っていれば断られる）。版と時刻は Deck が足す。似た Issue があると status が similar で返り、まだ作られていない：同じ不具合なら作らずに番号を利用者に伝え、違うと確かめたときだけ distinct_from に見せられた番号をすべて入れて出し直す。できた Issue は Idea に入り、採用は利用者が決める。いつも利用者が全文を読んで許可してから作られる（status は awaiting_approval）ので、答えを待たずに元の作業を続ける。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -199,6 +251,7 @@ pub(crate) fn report_deck_issue_tool() -> Value {
                 "steps": { "type": "string", "description": "再現の手順（番号つき）。分からなければ省く" },
                 "occurred_at": { "type": "string", "description": "起きた時刻（RFC 3339）。省くと今" },
                 "distinct_from": { "type": "array", "items": { "type": "integer" }, "description": "見せられた似た Issue のうち、別の不具合だと確かめた番号" },
+                "distinct_from_waiting": { "type": "boolean", "description": "承認を待っている似た報告とは別の不具合だと確かめたときだけ true" },
             },
             "required": ["title", "happened", "expected", "surface", "screen"],
         },
@@ -233,6 +286,11 @@ impl Service {
         input: &Value,
     ) -> Result<Value, ApiError> {
         let mut answer = self.dot_write(coordinator, "report_deck_issue", input)?;
+        if answer["status"] == "awaiting_approval"
+            && let Some(message) = answer["message"].as_str()
+        {
+            answer["message"] = format!("{message}{GO_ON}").into();
+        }
         if answer["status"] != similar::STATUS {
             return Ok(answer);
         }
@@ -259,13 +317,12 @@ impl Service {
     pub(super) fn resolve_deck_report(
         &self,
         coordinator: &CoordinatorId,
-        scope: Option<&ProjectId>,
         state: &StoredState,
         input: &Value,
     ) -> Result<Resolved, ApiError> {
         let reports = self.deck_reports()?;
         let args = arguments::<ReportArgs>(input)?.checked()?;
-        let screen = Screen::new(reports, state);
+        let screen = Screen::new(reports, state, &boilerplate());
         let hits: Vec<String> = args
             .fields()
             .iter()
@@ -295,7 +352,14 @@ impl Service {
             title: args.title.clone(),
             body: args.body(&reports.commit, &at),
         })?;
-        if let Some(waiting) = waiting_report(coordinator, state, reports, &text.title) {
+        screened(&screen, &text.title, &text.body)?;
+        if let Some(waiting) = waiting_report(
+            coordinator,
+            state,
+            reports,
+            &text.title,
+            args.distinct_from_waiting,
+        ) {
             return Ok(Resolved::Unchanged(waiting));
         }
         let found = similar::issues(state, reports, &text.title, &args.distinct_from);
@@ -308,131 +372,135 @@ impl Service {
         }
         let place = format!("{}/{}", reports.repo.owner, reports.repo.name);
         let mut ask = format!(
-            "bot が Deck の不具合を、Deck のリポジトリ（{place}）に Issue「{}」として出そうとしています。だれでも読める場所なので、本文にほかの企画の中身がないかを見てください",
+            "bot が Deck の不具合を、Deck のリポジトリ（{place}）に Issue「{}」として出そうとしています。だれでも読める場所なので、設定が自動でも毎回お聞きします。題と本文に、ほかの企画の中身がないかを見てください",
             text.title
         );
-        let always = self.always_ask(scope, reports, &args, now)?;
-        if let Some(reason) = always {
-            ask.push_str(&format!("（{reason}ので、設定が自動でも承認を待ちます）"));
+        let doubtful: BTreeSet<String> = args
+            .fields()
+            .iter()
+            .flat_map(|(_, text)| screen.doubtful(text))
+            .collect();
+        if !doubtful.is_empty() {
+            let words: Vec<String> = doubtful.into_iter().collect();
+            ask.push_str(&format!(
+                "。ほかの企画などの名前と同じ言葉があります（ふつうの言葉として使っているなら、そのままで大丈夫です）：{}",
+                words.join("、")
+            ));
         }
         Ok(Resolved::Write {
             ask,
-            gate: match always {
-                Some(_) => Gate::Always,
-                None => Gate::IdeaIssue,
-            },
-            projects: scope.map(|own| vec![own.clone(), reports.project.clone()]),
+            gate: Gate::Always,
+            projects: Some(vec![reports.project.clone()]),
             work: None,
-            write: Box::new(DotWrite::CreateIssue {
+            write: Box::new(DotWrite::ReportDeckIssue {
                 project: reports.project.clone(),
-                repo: Some(reports.repo.clone()),
+                repo: reports.repo.clone(),
                 title: text.title,
                 body: text.body,
-                idea: None,
-                track: None,
-                adopted_track: false,
-                deck_report: true,
             }),
         })
     }
 
-    /// 企画の設定が「自動」でも承認を待つ理由。
-    fn always_ask(
+    /// 許可された報告を Issue にする。利用者が直した文と、承認を待つ間に増えた企画の名前を、ここでもう一度
+    /// 見る。
+    pub(super) fn make_deck_report(
         &self,
-        scope: Option<&ProjectId>,
-        reports: &DeckReports,
-        args: &ReportArgs,
-        now: Timestamp,
-    ) -> Result<Option<&'static str>, ApiError> {
-        let Some(own) = scope else {
-            return Ok(Some("全企画の bot が頼んだ"));
-        };
-        let other_account = self
-            .claude_accounts()?
-            .selected
-            .iter()
-            .any(|choice| &choice.project == own && choice.account.is_some());
-        if other_account {
-            return Ok(Some("別の Claude のアカウントで動く企画の bot が頼んだ"));
-        }
-        if args.fields().iter().any(|(_, text)| text.contains("```")) {
-            return Ok(Some("コードの囲みがある"));
-        }
-        let recent = self
-            .ideas()?
-            .ideas
-            .iter()
-            .filter(|idea| {
-                idea.target
-                    .as_ref()
-                    .is_some_and(|t| t.project == reports.project)
-                    && idea.created_at.unix_secs() > now.unix_secs() - BUSY_SECS
-            })
-            .count();
-        Ok((recent >= BUSY_IDEAS).then_some("この1時間に Idea がたくさんできている"))
-    }
-
-    /// 行う直前の検査。利用者が直して許可した文と、承認を待つ間に増えた企画の名前もここで見る。
-    pub(super) fn recheck_deck_report(&self, title: &str, body: &str) -> Result<(), ApiError> {
+        project: &ProjectId,
+        repo: &RepoRef,
+        title: &str,
+        body: &str,
+    ) -> Result<Value, ApiError> {
         let reports = self.deck_reports()?;
-        let state = lock(&self.inner).store.state()?;
-        let screen = Screen::new(reports, &state);
-        let hits: Vec<String> = [("題", title), ("本文", body)]
-            .iter()
-            .flat_map(|(name, text)| {
-                screen
-                    .hits(text)
-                    .into_iter()
-                    .map(move |hit| format!("{name}に{hit}"))
-            })
-            .collect();
-        match hits.is_empty() {
-            true => Ok(()),
-            false => Err(refused(&hits)),
+        if project != &reports.project || !same_repo(repo, &reports.repo) {
+            return Err(conflict(
+                "頼まれたあとで Deck のリポジトリが変わったので、作らない",
+            ));
         }
+        let state = lock(&self.inner).store.state()?;
+        let screen = Screen::new(reports, &state, &boilerplate());
+        screened(&screen, title, body)?;
+        let text = IssueText {
+            title: title.to_owned(),
+            body: body.to_owned(),
+        };
+        let created = self.dot_create_issue(project, Some(repo), text, None, None)?;
+        let issue = created
+            .issue
+            .clone()
+            .ok_or_else(|| internal("Issue を作ったが、Idea に Issue が記録されていない"))?;
+        self.label_deck_report(repo, issue.number);
+        let mut value = json!({
+            "idea": created.id,
+            "issue": issue,
+            "repo": format!("{}/{}", repo.owner, repo.name),
+        });
+        if created.state != IdeaState::Promoted {
+            // Issue はできている。ボードの Idea 列に入れられなかったことだけ伝える。
+            value["warning"] = created.error.clone().unwrap_or_default().into();
+        }
+        let item = GitHubItem::new(repo.clone(), issue.number);
+        if let Some(track) = self.issue_track(project, &item)? {
+            value["track"] = track.0.into();
+        }
+        Ok(value)
     }
 
     /// できた Issue にラベルを付ける。付けられなくても、Issue はできているので失敗にしない。
-    pub(super) fn label_deck_report(&self, repo: &RepoRef, issue: IssueNumber) {
+    fn label_deck_report(&self, repo: &RepoRef, issue: IssueNumber) {
         if let Err(error) = self.issues.add_label(repo, issue, LABEL) {
             eprintln!("deck-service: Deck の不具合の Issue にラベルを付けられない: {error}");
         }
     }
 }
 
-/// 似た報告がもう承認を待っていれば、その答え。ほかの bot のものは中身を返さない（まだ公開していない）。
+/// 似た報告がもう承認を待っているか、待っている報告が多すぎれば、その答え。ほかの bot のものは中身を
+/// 返さない（まだ公開していない）。`distinct` なら、似た報告があっても増やす。
 fn waiting_report(
     coordinator: &CoordinatorId,
     state: &StoredState,
     reports: &DeckReports,
     title: &str,
+    distinct: bool,
 ) -> Option<Value> {
-    let (item, own) = state.open_attention.iter().find_map(|item| {
-        let permission = item.permission.as_ref()?;
-        if !is_dot_write(&item.id) {
-            return None;
-        }
-        let DotWrite::CreateIssue {
-            title: waiting,
-            repo: Some(repo),
-            deck_report: true,
-            ..
-        } = serde_json::from_str(&permission.input_preview).ok()?
-        else {
-            return None;
-        };
-        (same_repo(&repo, &reports.repo) && similar::close(&waiting, title))
-            .then_some((item, permission.request_id == coordinator.0))
-    })?;
-    Some(match own {
-        true => json!({
-            "status": "awaiting_approval",
-            "attention": item.id,
-            "message": "似た報告をもう頼んであり、利用者の承認を待っている。増やしていない。",
-        }),
-        false => json!({
+    let waiting: Vec<(&AttentionItem, bool, String)> = state
+        .open_attention
+        .iter()
+        .filter(|item| is_dot_write(&item.id))
+        .filter_map(|item| {
+            let permission = item.permission.as_ref()?;
+            let DotWrite::ReportDeckIssue { repo, title, .. } =
+                serde_json::from_str(&permission.input_preview).ok()?
+            else {
+                return None;
+            };
+            let own = permission.request_id == coordinator.0;
+            same_repo(&repo, &reports.repo).then_some((item, own, title))
+        })
+        .collect();
+    let close = waiting
+        .iter()
+        .filter(|(_, _, other)| !distinct && similar::close(other, title))
+        .max_by_key(|(_, own, _)| *own);
+    if let Some((item, own, _)) = close {
+        return Some(match own {
+            true => json!({
+                "status": "awaiting_approval",
+                "attention": item.id,
+                "message": "似た報告をもう頼んであり、利用者の承認を待っている。増やしていない。別の不具合だと確かめたときだけ、distinct_from_waiting を true にして出し直す。",
+            }),
+            false => json!({
+                "status": "unchanged",
+                "message": "ほかの bot が出した似た報告が、利用者の承認を待っている。増やしていない。そのことを利用者に伝える。別の不具合だと確かめたときだけ、distinct_from_waiting を true にして出し直す。",
+            }),
+        });
+    }
+    (waiting.len() >= WAITING_MAX).then(|| {
+        json!({
             "status": "unchanged",
-            "message": "ほかの bot が出した似た報告が、利用者の承認を待っている。増やしていない。そのことを利用者に伝える。",
-        }),
+            "message": format!(
+                "承認を待っている Deck の不具合の報告が {} 件あるので、増やしていない。先に答えてもらうよう利用者に伝え、元の作業を続ける。",
+                waiting.len()
+            ),
+        })
     })
 }
