@@ -39,6 +39,10 @@ use crate::auth::cookies;
 use crate::service::PreviewTarget;
 use crate::{PreviewConfig, Service};
 
+/// `deck-service --features` に出す名前。deckctl が、設定の `preview` を版の設定に残してよいかを決める
+/// （知らない欄があると起動しないので、出さない版の設定からは外す）。
+pub const PREVIEW_FEATURE: &str = "preview-v1";
+
 /// 入口が自分で答える場所。ここから下は中継しない。
 const OWN_PATH: &str = "/.deck-preview";
 /// 切符で入る場所。

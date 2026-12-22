@@ -80,7 +80,7 @@ tailnet の中のブラウザからは、トークンを入れずに Tailscale �
 
 - `bind` は画面の API と同じ範囲（loopback か `100.64.0.0/10`）の、ほかの待ち受けと重ならないポートです。worktree に配るポート（10000〜19999）の外にします。
 - ブラウザから見えるポートが違うとき（入口や Tailscale Serve の後ろ）は `public_port` を、Deck と名前を分けるときは `public_origin`（例：`https://preview.example-tailnet.ts.net`）を足します。書くのはどちらか1つです。ほかのサイトと区別が付くように、443 で出すときは `public_origin` を使ってください（`"public_port": 443` だと、ポートを書いていない https のオリジンが全部この入口のものと見なされ、企画の mod で使えなくなります）。
-- `preview` を知らない前の版は、この欄のある設定で起動しません。前の版へ戻せるように、入口のある版だけが残ってから書いてください。
+- `preview` を知らない前の版は、この欄のある設定で起動しません。`deckctl` を使う本番では、`deckctl` が前の版の設定から外します（[release-switch.md](release-switch.md#プレビューの入口を使うとき)）。
 
 守りの決まり：
 

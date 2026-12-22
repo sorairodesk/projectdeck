@@ -21,8 +21,8 @@
 //! 止められない。そのプロセスが worktree の中を作業フォルダにしていれば、片付けはその worktree を外さない
 //! （[`super::Shell::in_use`]）。
 //!
-//! Track の ID で呼ぶ api は `service/preview.rs`、Deck を通して見る入口は `preview_proxy.rs`。画面は次の段
-//! （#102）。
+//! Track の ID で呼ぶ api は `service/preview.rs`、Deck を通して見る入口は `preview_proxy.rs`、
+//! 画面は deck-web の `view/preview.rs`。
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
