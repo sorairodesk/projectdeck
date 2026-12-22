@@ -301,6 +301,10 @@ pub fn AttentionPage(
     // 数の印の行き先が今の行き先と同じだと、画面は切り替わらない。別の1件か「回答済み」を見ているときも、
     // いちばん上の1件へ戻す（#482）。
     let jumped = window_event_listener(leptos::ev::click, move |event| {
+        // 新しいタブなどで開くときは、今の画面を動かさない。
+        if event.ctrl_key() || event.meta_key() || event.shift_key() || event.alt_key() {
+            return;
+        }
         let href = event
             .target()
             .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
@@ -452,6 +456,18 @@ fn watch_keys(on: PageKeys) {
         })
     });
     let last = last_place(ids, selected.read_only());
+    // 最後に焦点を置いたのが続きのセッションの行か。行が組を移ると焦点は文書の頭へ落ちる。続けて押したキーで
+    // 選んである判断待ちに答えないよう、画面を押すか、ほかへ焦点を移すまで受けない。
+    let from_rest = StoredValue::new(false);
+    let focused = window_event_listener(leptos::ev::focusin, move |event| {
+        let rest = event
+            .target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .is_some_and(|target| target.closest(REST).ok().flatten().is_some());
+        from_rest.set_value(rest);
+    });
+    let pointed =
+        window_event_listener(leptos::ev::pointerdown, move |_| from_rest.set_value(false));
     let handle = window_event_listener(leptos::ev::keydown, move |event| {
         let Some(page) = page.try_get_untracked().flatten() else {
             return;
@@ -462,7 +478,8 @@ fn watch_keys(on: PageKeys) {
             .is_none_or(|target| {
                 // 続きのセッションの行は判断待ちではない。そこで押したキーで、選んである別の判断待ちに答えない。
                 (page.contains(Some(&target)) && target.closest(REST).ok().flatten().is_none())
-                    || matches!(target.tag_name().as_str(), "BODY" | "HTML")
+                    || (matches!(target.tag_name().as_str(), "BODY" | "HTML")
+                        && !from_rest.get_value())
                     || target.closest(keys::NAV).ok().flatten().is_some()
             });
         if !here || show_resolved.get_untracked() {
@@ -494,7 +511,11 @@ fn watch_keys(on: PageKeys) {
             None => {}
         }
     });
-    on_cleanup(move || handle.remove());
+    on_cleanup(move || {
+        handle.remove();
+        focused.remove();
+        pointed.remove();
+    });
 }
 
 /// 開いた1件が一覧にあった、最後の位置。答えて消えたあとも、続きの位置から次と前へ移れるように覚える。

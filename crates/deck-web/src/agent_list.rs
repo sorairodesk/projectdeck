@@ -14,6 +14,7 @@ use deck_api::{
 use crate::cards::{ago, card_tone_class, clock, session_class};
 use crate::chat::state_label;
 use crate::route;
+use crate::sort::SmallSort;
 
 /// 一覧の組。上から、自分を待っている順（#482）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,8 +124,12 @@ pub struct RowView {
 }
 
 /// サービスの一覧を、自分を待っている順の組に分けて表示の値にする。行のない組は含めない。組の中は
-/// サービスが返した順のまま。ただし「終わって未読」は、いくつもの区分から集まるので、発言の新しい順に
-/// 並べる（入口の数の印が開くのも、いちばん新しい1件。[`finished_unread`]）。
+/// サービスが返した順（観測の新しい順）のまま。ただし次の組は並べ直す。
+///
+/// - 終わって未読：いくつもの区分から集まるので、発言の新しい順（入口の数の印が開くのも、いちばん新しい1件。
+///   [`finished_unread`]）
+/// - 動いている・待機：始めた時刻の新しい順。観測の順は発言のたびに入れ替わり、押そうとした行や置いた焦点が
+///   動くため
 ///
 /// サービスに届かないあいだ（`offline`）は、手元に残った前回の状態を事実として出さず、すべて未確認に
 /// する。`side` は、一覧の応答にない事柄（[`side_of`]）。
@@ -148,9 +153,14 @@ pub fn queue(
         .into_iter()
         .filter_map(|group| {
             let mut members: Vec<_> = rows.iter().filter(|(g, ..)| *g == group).collect();
-            if group == Group::FinishedUnread {
-                members.sort_by(|(_, a, side_a), (_, b, side_b)| {
-                    newest_first((side_a.said_at, &a.session), (side_b.said_at, &b.session))
+            let sorted_by: Option<fn(&Side) -> Option<Timestamp>> = match group {
+                Group::FinishedUnread => Some(|side| side.said_at),
+                Group::Active | Group::Idle => Some(|side| side.started_at),
+                _ => None,
+            };
+            if let Some(at) = sorted_by {
+                members.small_sort_by(|(_, a, side_a), (_, b, side_b)| {
+                    newest_first((at(side_a), &a.session), (at(side_b), &b.session))
                 });
             }
             let (name, class) = group.heading();
@@ -194,6 +204,8 @@ fn group_of(kind: AgentSectionKind, state: SessionState, side: &Side) -> Group {
         // 残っていないので、上に出さない。Deck が決まりに従って自分で答えた許可
         // （[`deck_api::AttentionItem::is_by_policy`]）は、開くと同時に閉じるので、ここにも来ない。
         AgentSectionKind::NeedsAction if state == SessionState::WaitingPermission => Group::Active,
+        // 失敗のあと別のセッションが引き継いだもの。残るのは、読んでいない返答だけ。
+        AgentSectionKind::NeedsAction if side.unread && !state.in_turn() => Group::FinishedUnread,
         AgentSectionKind::NeedsAction => Group::Waiting,
         AgentSectionKind::Outside => Group::Outside,
         AgentSectionKind::Active if state.in_turn() => Group::Active,
@@ -224,14 +236,45 @@ fn is_asking(state: &StateSnapshot, session: &SessionId) -> bool {
 /// 未確認になる。それで消えると見落とすので、1日は残す（#482）。
 pub const FAILED_SHOWN_SECS: i64 = 86_400;
 
-/// 失敗して終わってから、まだ1日たっていないか。Deck が持つセッションだけ。
-fn just_failed(session: &AgentSession, now: Timestamp) -> bool {
+/// 失敗して終わってから、まだ1日たっておらず、別のセッションも続けていないか。Deck が持つセッションだけ。
+fn just_failed(state: &StateSnapshot, session: &AgentSession, now: Timestamp) -> bool {
     session.state == SessionState::Failed
         && session.ownership.accepts_send()
-        && session
-            .observed
-            .as_ref()
-            .is_some_and(|observed| observed.at.secs_until(now) <= FAILED_SHOWN_SECS)
+        && session.observed.as_ref().is_some_and(|observed| {
+            observed.at.secs_until(now) <= FAILED_SHOWN_SECS
+                && !taken_over(state, &session.id, observed.at)
+        })
+}
+
+/// セッションの作業を、`since` のあとに始めた別の作業セッションが続けているか。サービスが古い判断待ちを
+/// 閉じるときと同じ決まり（deck-service の `attention_stale.rs`）：同じ Issue の作業どうし、Issue に紐づかなければ
+/// 同じ Track の作業どうしを見る。失敗で終わったものは、続けたことにしない。
+fn taken_over(state: &StateSnapshot, session: &SessionId, since: Timestamp) -> bool {
+    let targets = |id: &SessionId, works: bool| -> Vec<&BindingTarget> {
+        state
+            .bindings
+            .iter()
+            .filter(|binding| &binding.session == id)
+            .map(|binding| &binding.target)
+            .filter(|target| match target {
+                BindingTarget::Work(_) => works,
+                BindingTarget::Track(_) => !works,
+                BindingTarget::Project(_) => false,
+            })
+            .collect()
+    };
+    let by_work = !targets(session, true).is_empty();
+    let mine = targets(session, by_work);
+    !mine.is_empty()
+        && state.sessions.iter().any(|other| {
+            &other.id != session
+                && other.role == Some(SessionRole::Work)
+                && other.state != SessionState::Failed
+                && other.started_at.is_some_and(|at| at > since)
+                && targets(&other.id, by_work)
+                    .iter()
+                    .any(|target| mine.contains(target))
+        })
 }
 
 /// 終わって未読か。`unread` は、まだ読んでいない返答か知らせがあるか（[`crate::unread`]）。
@@ -247,7 +290,7 @@ fn is_finished_unread(
 ) -> bool {
     unread
         && !session.state.in_turn()
-        && !just_failed(session, now)
+        && !just_failed(state, session, now)
         && !is_asking(state, &session.id)
 }
 
@@ -262,7 +305,7 @@ pub fn finished_unread<'a>(
         .filter(|session| is_finished_unread(state, session, true, now))
         .map(|session| (said_at(state, &session.id), &session.id))
         .collect();
-    found.sort_by(|a, b| newest_first(*a, *b));
+    found.small_sort_by(|a, b| newest_first(*a, *b));
     found.into_iter().map(|(_, id)| id).collect()
 }
 
@@ -284,7 +327,7 @@ pub fn side_of(state: &StateSnapshot, id: &SessionId, unread: bool, now: Timesta
     let pr = card.and_then(|card| card.display.pr.as_ref());
     Side {
         asking: is_asking(state, id),
-        failed: just_failed(session, now),
+        failed: just_failed(state, session, now),
         unread: is_finished_unread(state, session, unread, now),
         said_at: said_at(state, id),
         moved_at: last_moved(state, session, card),
@@ -654,7 +697,7 @@ mod tests {
             .collect()
     }
 
-    /// サービスの区分から、自分を待っている順の組に分け直す。組の中は、受け取った順のまま。
+    /// サービスの区分から、自分を待っている順の組に分け直す。
     #[test]
     fn groups_rows_by_what_waits_on_the_user() {
         let list = AgentList {
@@ -714,7 +757,7 @@ mod tests {
                 ("判断待ち", vec!["asked", "failed"]),
                 // いくつもの区分から集まるので、発言の新しい順。
                 ("終わって未読", vec!["done-new", "read-me", "ended"]),
-                ("動いている", vec!["working", "queued"]),
+                ("動いている", vec!["queued", "working"]),
                 ("待機", vec!["idle", "stopped"]),
                 ("未確認", vec!["lost"]),
                 ("Deck の外で開いたもの（読むだけ）", vec!["outside"]),
@@ -727,7 +770,7 @@ mod tests {
             vec![
                 ("止まっている（判断待ちなし）", vec!["failed"]),
                 ("終わって未読", vec!["done-new", "read-me", "ended"]),
-                ("動いている", vec!["working", "queued"]),
+                ("動いている", vec!["queued", "working"]),
                 ("待機", vec!["idle", "stopped"]),
             ]
         );
@@ -919,6 +962,76 @@ mod tests {
                 ("未確認", vec!["lost"]),
             ]
         );
+    }
+
+    /// 動いているものは、発言のたびに入れ替わる観測の順ではなく、始めた時刻の新しい順に並べる。
+    #[test]
+    fn working_rows_stay_put_while_they_speak() {
+        let side = |id: &SessionId| Side {
+            started_at: (id.0 != "unknown-start")
+                .then(|| at(NOW - if id.0 == "late" { 60 } else { 600 })),
+            ..Side::default()
+        };
+        let order = |ids: [&str; 3]| -> Vec<String> {
+            let rows = ids
+                .iter()
+                .map(|id| row(id, SessionState::Working, Some(NOW)))
+                .collect();
+            let list = AgentList {
+                sections: vec![section(AgentSectionKind::Active, rows)],
+            };
+            let shown = queue(&list, &side, false, at(NOW), 0);
+            shown[0].rows.iter().map(|r| r.key.clone()).collect()
+        };
+        assert_eq!(
+            order(["unknown-start", "early", "late"]),
+            ["late", "early", "unknown-start"]
+        );
+        assert_eq!(
+            order(["early", "late", "unknown-start"]),
+            ["late", "early", "unknown-start"]
+        );
+    }
+
+    /// 失敗のあと、同じ作業を別のセッションが続けていれば、判断待ちには置かない。
+    #[test]
+    fn a_failure_someone_took_over_is_not_on_top() {
+        let track = |id: &str| WorkBinding {
+            target: BindingTarget::Track(deck_api::TrackId("t".into())),
+            session: SessionId(id.into()),
+        };
+        let mut state = snapshot();
+        let mut failed = session("failed", "failed", "stale");
+        failed.observed = Some(deck_api::SessionObservation {
+            at: at(NOW - 3600),
+            source: deck_api::ObservationSource::StreamJson,
+        });
+        let mut next = session("next", "working", "fresh");
+        next.role = Some(SessionRole::Work);
+        next.started_at = Some(at(NOW - 1800));
+        state.sessions = vec![failed, next];
+        state.bindings = vec![track("failed")];
+        let failed =
+            |state: &StateSnapshot| side_of(state, &SessionId("failed".into()), true, at(NOW));
+        // 別の Track の作業は、引き継いだことにしない。
+        assert_eq!(
+            (failed(&state).failed, failed(&state).unread),
+            (true, false)
+        );
+        state.bindings.push(track("next"));
+        let side = failed(&state);
+        assert_eq!((side.failed, side.unread), (false, true));
+        // 5分たつ前（サービスの区分ではまだ対応が必要）でも、印の数と同じ組に入れる。
+        assert_eq!(
+            group_of(AgentSectionKind::NeedsAction, SessionState::Failed, &side),
+            Group::FinishedUnread
+        );
+        // 続きも失敗したか、失敗より前に始まったものなら、続けたことにしない。
+        state.sessions[1].state = SessionState::Failed;
+        assert!(failed(&state).failed);
+        state.sessions[1].state = SessionState::Working;
+        state.sessions[1].started_at = Some(at(NOW - 7200));
+        assert!(failed(&state).failed);
     }
 
     fn card(id: &str, activity: &str, moved_ago: i64) -> TrackCard {

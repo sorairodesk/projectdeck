@@ -256,7 +256,7 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: linear-gradient(
 .agent-now { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); min-width: 0; }
 .agent-now .badge { margin-left: 0; }
 
-/* 入口の数の印（#482）。押すと、いちばん上の1件を直接開く。行き先のリンクの隣に置いて右に重ねる */
+/* 入口の数の印（#482）。押すと1件を直接開く。行き先のリンクの隣に置いて右に重ねる */
 .nav-row, .tab-cell { position: relative; min-width: 0; }
 .nav-jump {
   position: absolute;
@@ -276,13 +276,14 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: linear-gradient(
   background: linear-gradient(var(--accent-fill), var(--accent-fill)), var(--surface-control);
   box-shadow: inset 0 0 0 var(--border-hair) var(--accent-line);
 }
-@media (min-width: 760px) {
-  .deck-nav.collapsed .nav-jump { min-width: var(--size-badge); height: auto; transform: translate(var(--space-3), calc(var(--space-3) * -1)); }
-}
 /* 畳んだ細い帯と下のタブでは、行き先のリンクと場所を分け合うので、押せる範囲を --size-touch まで取れない。
    印のまわりの26px ほどにし（WCAG 2.2 の 24px 以上）、残りは一覧へ行くリンクに残す */
-@media (min-width: 760px) and (pointer: coarse) {
-  .deck-nav.collapsed .nav-jump { min-width: calc(var(--size-touch) * 0.6); height: calc(var(--size-touch) * 0.6); }
+@media (min-width: 760px) {
+  .deck-nav.collapsed .nav-jump {
+    min-width: calc(var(--size-touch) * 0.6);
+    height: calc(var(--size-touch) * 0.6);
+    transform: translate(var(--space-3), calc(var(--space-3) * -1));
+  }
 }
 /* 下のタブでは、記号の右上に重ねる。タブの左と名前は一覧へ行く */
 @media (max-width: 759px) {

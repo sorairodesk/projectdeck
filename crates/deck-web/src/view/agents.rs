@@ -138,7 +138,8 @@ fn queue(shared: Shared, pace: bool) -> Queue {
     }
 }
 
-/// 組の並び。組も行も、中身が変わったところだけ描き直す（行に置いた焦点を落とさない）。
+/// 組の並び。組も行も、中身が変わったところだけ描き直す（組の中にとどまるかぎり、行に置いた
+/// 焦点を落とさない）。
 #[component]
 fn Sections(
     snapshot: RwSignal<Option<StateSnapshot>>,
