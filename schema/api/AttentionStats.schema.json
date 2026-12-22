@@ -236,7 +236,7 @@
           "type": "integer"
         },
         "decided": {
-          "description": "出したもののうち、人が答えたか取り下げたもの（夜に Deck が答えたものは入らない）。",
+          "description": "出したもののうち、人が答えたか取り下げたもの（[`MaterialStats::decided_since`] から。夜に Deck が答えた\nものは入らない）。",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -297,6 +297,10 @@
     "MaterialStats": {
       "description": "判断の材料の質（`GET /v2/attention-stats` の `material`、#226）。",
       "properties": {
+        "decided_since": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "`decided` を数え始めた時刻（印を付けられるようになった時刻）。前の判断は、印を付けたものだけ数える。"
+        },
         "senders": {
           "description": "出し手ごと。出そうとした数の多い順。",
           "items": {
@@ -315,6 +319,7 @@
       "required": [
         "total",
         "senders",
+        "decided_since",
         "sent_back_since"
       ],
       "type": "object"

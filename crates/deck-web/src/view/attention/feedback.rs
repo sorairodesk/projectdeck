@@ -4,6 +4,7 @@
 //! どちらも1回押すだけで付き、もう一度押すと外れる。答えるまでの画面には何も足さない。
 //! 付いているかは画面で1つの覚え（[`MARKS`]）に持つので、両方に出ていても食い違わない。
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use deck_api::{AttentionId, MaterialStats};
@@ -19,22 +20,34 @@ const SENDERS_SHOWN: usize = 20;
 thread_local! {
     /// 印を付けられる判断待ちと、付いているか。「回答済み」を開くたびに読み直す。
     static MARKS: ArcRwSignal<HashMap<AttentionId, bool>> = ArcRwSignal::new(HashMap::new());
+    /// 届いた付け外しの数。
+    static TOGGLES: Cell<u32> = const { Cell::new(0) };
 }
 
 fn marks() -> ArcRwSignal<HashMap<AttentionId, bool>> {
     MARKS.with(Clone::clone)
 }
 
-/// 印を読む。読めなければ空にする（付いているか分からないので、一覧の行にボタンを出さない）。
+/// 印を読む。読めなければ、今の覚えのままにする（覚えにない判断待ちには、一覧の行にボタンを出さない）。
+/// 読んでいる間に付け外しがあれば、付け外しの前の古い一覧で上書きしないように読み直す。
 pub(super) async fn load() {
-    let read = client::fetch_material_marks().await.unwrap_or_default();
-    let on: HashSet<AttentionId> = read.items.into_iter().map(|mark| mark.attention).collect();
-    marks().set(
-        read.markable
-            .into_iter()
-            .map(|id| (id.clone(), on.contains(&id)))
-            .collect(),
-    );
+    loop {
+        let before = TOGGLES.get();
+        let Ok(read) = client::fetch_material_marks().await else {
+            return;
+        };
+        if TOGGLES.get() != before {
+            continue;
+        }
+        let on: HashSet<AttentionId> = read.items.into_iter().map(|mark| mark.attention).collect();
+        marks().set(
+            read.markable
+                .into_iter()
+                .map(|id| (id.clone(), on.contains(&id)))
+                .collect(),
+        );
+        return;
+    }
 }
 
 /// 「回答済み」の一覧の行のボタン。印を付けられる判断待ちにだけ出す。
@@ -63,9 +76,12 @@ pub(in crate::view) fn MaterialMarkButton(id: AttentionId) -> impl IntoView {
         let short = !marked.get_untracked();
         spawn_local(async move {
             match client::set_material_mark(id.clone(), short).await {
-                Ok(()) => marks().update(|marks| {
-                    marks.insert(id, short);
-                }),
+                Ok(()) => {
+                    TOGGLES.set(TOGGLES.get().wrapping_add(1));
+                    marks().update(|marks| {
+                        marks.insert(id, short);
+                    });
+                }
                 Err(failure) => drop(error.try_set(Some(failure.to_string()))),
             }
             busy.try_set(false);

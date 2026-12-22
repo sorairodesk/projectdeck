@@ -92,7 +92,8 @@ pub struct MaterialCounts {
     pub incomplete: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_percent: Option<u32>,
-    /// 出したもののうち、人が答えたか取り下げたもの（夜に Deck が答えたものは入らない）。
+    /// 出したもののうち、人が答えたか取り下げたもの（[`MaterialStats::decided_since`] から。夜に Deck が答えた
+    /// ものは入らない）。
     pub decided: u32,
     /// そのうち、あとで「材料が足りなかった」と付いたもの。
     pub short: u32,
@@ -160,6 +161,8 @@ pub struct MaterialStats {
     pub total: MaterialCounts,
     /// 出し手ごと。出そうとした数の多い順。
     pub senders: Vec<SenderMaterial>,
+    /// `decided` を数え始めた時刻（印を付けられるようになった時刻）。前の判断は、印を付けたものだけ数える。
+    pub decided_since: Timestamp,
     /// 差し戻しを数え始めた時刻。
     pub sent_back_since: Timestamp,
 }

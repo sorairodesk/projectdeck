@@ -46,6 +46,10 @@ struct FeedbackFile {
     /// 付けたのが古い順。
     #[serde(default)]
     marks: Vec<MaterialMark>,
+    /// 印を付けられるようになった時刻（最初に書くまでは、サービスを始めた時刻）。これより前の判断は、だれも
+    /// 印を付けられなかったので、不足の割合の分母に入れない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    marks_since: Option<Timestamp>,
     /// 差し戻しの漏れなく残っている始まり。最初に書くまでは、サービスを始めた時刻。上限を超えて古いものを
     /// 消したら、消した最後の時刻の次まで進める。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,6 +86,7 @@ impl AttentionFeedback {
         if let Some(reason) = &broken {
             eprintln!("deck-service: {} を読めない: {reason}", path.display());
         }
+        file.marks_since.get_or_insert(now);
         file.sent_back_since.get_or_insert(now);
         Self { path, file, broken }
     }
@@ -194,7 +199,8 @@ fn sender_of(id: &AttentionId) -> Option<AskSender> {
 /// `by_deck` はおやすみモードの夜に Deck が答えたもので、人の判断に数えない。`counted_from` は、閉じたものが
 /// 上限で切れているときの、漏れなく数えている始まり。`name` は出し手の名前。
 ///
-/// 差し戻しは、差し戻しの記録と `items` のどちらも漏れなく残っている期間だけで数える（期間をそろえないと、
+/// 不足の割合は、印を付けられるようになってから答えたものと、印の付いたものだけで割る（前からの判断を全部
+/// 入れると、割合が低く出すぎる）。差し戻しは、差し戻しの記録と `items` のどちらも漏れなく残っている期間だけで数える（期間をそろえないと、
 /// 割合が高すぎるか低すぎる）。
 fn material_stats(
     items: &[AttentionItem],
@@ -229,6 +235,7 @@ fn material_stats(
         }
     }
 
+    let marks_since = file.marks_since?;
     let since = file.sent_back_since.max(counted_from)?;
     let marks: HashSet<&AttentionId> = file.marks.iter().map(|mark| &mark.attention).collect();
     let mut senders: BTreeMap<AskSender, Tally> = BTreeMap::new();
@@ -239,13 +246,16 @@ fn material_stats(
         let Some(sender) = sender_of(&item.id) else {
             continue;
         };
-        let decided = takes_material_mark(item) && !by_deck.contains(&item.id);
+        let marked = marks.contains(&item.id);
+        let decided = takes_material_mark(item)
+            && !by_deck.contains(&item.id)
+            && (marked || item.resolved_at.is_some_and(|at| at >= marks_since));
         senders.entry(sender).or_default().add(&Tally {
             counts: MaterialCounts {
                 asked: 1,
                 incomplete: u32::from(!crate::attention::packet_gaps(item).is_empty()),
                 decided: u32::from(decided),
-                short: u32::from(decided && marks.contains(&item.id)),
+                short: u32::from(decided && marked),
                 ..MaterialCounts::default()
             },
             tried: u32::from(item.created_at >= since),
@@ -273,6 +283,7 @@ fn material_stats(
     Some(MaterialStats {
         total: total.finish(),
         senders,
+        decided_since: marks_since,
         sent_back_since: since,
     })
 }
@@ -497,7 +508,9 @@ mod tests {
             }])
         );
         // 始まりは、再起動しても最初に書いたときのまま。
-        assert_eq!(open(dir.path(), 900).file.sent_back_since, Some(at(0)));
+        let again = open(dir.path(), 900).file;
+        assert_eq!(again.sent_back_since, Some(at(0)));
+        assert_eq!(again.marks_since, Some(at(0)));
         // 上限まで埋めてから1件足すと、いちばん古い1件を消し、始まりをその次へ進める。
         log.file.sent_back = (0..KEPT)
             .map(|n| SentBack {
@@ -582,6 +595,7 @@ mod tests {
     #[test]
     fn what_the_deck_answered_at_night_is_not_a_persons_decision() {
         let mut file = FeedbackFile {
+            marks_since: Some(at(0)),
             sent_back_since: Some(at(0)),
             ..FeedbackFile::default()
         };
@@ -600,8 +614,38 @@ mod tests {
     }
 
     #[test]
+    fn decisions_before_marks_existed_do_not_thin_the_percent() {
+        let mut file = FeedbackFile {
+            marks_since: Some(at(1_000)),
+            sent_back_since: Some(at(1_000)),
+            ..FeedbackFile::default()
+        };
+        let mut items: Vec<AttentionItem> = (0..100)
+            .map(|n| answered(&format!("dot-ask:p:old{n}"), 10))
+            .collect();
+        items.extend((0..5).map(|n| answered(&format!("dot-ask:p:new{n}"), 2_000)));
+        for name in ["dot-ask:p:new0", "dot-ask:p:new1"] {
+            file.marks.push(MaterialMark {
+                attention: id(name),
+                at: at(3_000),
+            });
+        }
+        let total = count(&items, &file).total;
+        assert_eq!((total.asked, total.decided, total.short), (105, 5, 2));
+        assert_eq!(total.short_percent, Some(40));
+        // 前からの判断にも印は付けられ、付けたら数に入る。
+        file.marks.push(MaterialMark {
+            attention: id("dot-ask:p:old0"),
+            at: at(3_000),
+        });
+        let total = count(&items, &file).total;
+        assert_eq!((total.decided, total.short), (6, 3));
+    }
+
+    #[test]
     fn sent_back_percent_counts_the_same_period_on_both_sides() {
         let mut file = FeedbackFile {
+            marks_since: Some(at(100)),
             sent_back_since: Some(at(100)),
             ..FeedbackFile::default()
         };

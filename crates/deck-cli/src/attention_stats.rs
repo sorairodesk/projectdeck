@@ -132,8 +132,9 @@ pub fn attention_stats_lines(stats: &AttentionStats) -> Vec<String> {
     }
     if let Some(material) = &stats.material {
         lines.push(format!(
-            "材料の質：{}（差し戻しは {} から）",
+            "材料の質：{}（判断は {}、差し戻しは {} から）",
             material.total.text(),
+            at(material.decided_since),
             at(material.sent_back_since)
         ));
         lines.extend(
@@ -262,12 +263,13 @@ mod tests {
         stats.material = Some(MaterialStats {
             total: counts.clone(),
             senders: (0..SENDERS_SHOWN + 2).map(sender).collect(),
+            decided_since: ts("2026-11-30T00:00:00Z"),
             sent_back_since: ts("2026-12-01T00:00:00Z"),
         });
         let lines = attention_stats_lines(&stats);
         assert_eq!(
             lines[2],
-            "材料の質：判断 3 件のうち、あとで不足 1・出した 6 件のうち、欠け 0（0%）・差し戻し 0（差し戻しは 2026-12-01T00:00:00Z から）"
+            "材料の質：判断 3 件のうち、あとで不足 1・出した 6 件のうち、欠け 0（0%）・差し戻し 0（判断は 2026-11-30T00:00:00Z、差し戻しは 2026-12-01T00:00:00Z から）"
         );
         assert!(lines[3].starts_with("  クラウド（t0）：判断 3 件"));
         assert_eq!(lines.len(), 2 + 1 + SENDERS_SHOWN + 1 + 1);
