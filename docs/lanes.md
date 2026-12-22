@@ -49,7 +49,7 @@ develop 向けの PR に自動マージを入れたら、`auto-update` ラベル
 | `api` | `crates/deck-api/**`、`schema/api/**`、`tests/fixtures/api/**`、`typeshare.toml`、`apps/apple/DeckKit/Sources/DeckKit/Generated/DeckApi.swift`、`apps/apple/DeckKit/Sources/DeckKit/Generated/DeckRoute.swift` | 画面と外の口が使う型（契約）と、その生成物（JSON Schema・見本・Swift の型）。型を足す・変える作業は、先にこの区画の契約の PR を出す |
 | `store.schema` | `crates/deck-store/src/sqlite/schema.rs`、`docs/data-compat.md` | 保存の形と版（DB の版、`MIN_READER`）。読み書きの形を変える作業 |
 | `docs` | `docs/**`（ほかの区画に書いたものを除く）、`README.md` | 文書 |
-| `ci` | `.github/**`、`Cargo.toml`（リポジトリの直下の）、`Cargo.lock`、`rustfmt.toml`、`.editorconfig`、`.gitignore` | CI と、依存の追加・更新（`Cargo.lock` が変わる作業） |
+| `ci` | `.github/**`、`docs/release-material.md`、`Cargo.toml`（リポジトリの直下の）、`Cargo.lock`、`rustfmt.toml`、`.editorconfig`、`.gitignore` | CI と、依存の追加・更新（`Cargo.lock` が変わる作業） |
 
 この表（`docs/lanes.md`）は `docs` に入ります。ただし自分の区画の行を直すだけなら、上の「区画を持たなくてよい変更」のとおりです。
 
