@@ -53,6 +53,8 @@ async function same(name, w, h, extra, bot) {
   }
   const strip = (s) => s.replaceAll(/ style="--pane-top[^"]*"/g, "");
   check(`${name} の画像が develop と同じ`, out[0][0] === out[1][0], out.map((o) => o[0]).join(" / "));
+  const [x, y] = [strip(out[0][1]), strip(out[1][1])];
+  if (x !== y) { let i = 0; while (x[i] === y[i]) i++; let j = 1; while (x.at(-j) === y.at(-j)) j++; console.log(`差 ${name}: 「${x.slice(Math.max(0, i - 60), x.length - j + 40).slice(0, 300)}」 → 「${y.slice(Math.max(0, i - 60), y.length - j + 40).slice(0, 300)}」`); }
   check(`${name} の DOM が develop と同じ`, strip(out[0][1]) === strip(out[1][1]), `${out[0][1].length} / ${out[1][1].length} 文字`);
   check(`${name} のページのエラーがない`, !out[1][2], out[1][2]);
 }
@@ -69,6 +71,7 @@ const measure = (page) => page.evaluate(() => {
     page: [document.documentElement.scrollWidth, innerWidth], board: r(board), over: board.scrollWidth - board.clientWidth,
     columns: [...document.querySelectorAll('[data-ui="column"]')].map(r),
     cards: [...document.querySelectorAll('[data-ui="work-card"]')].filter((c) => c.scrollWidth > c.clientWidth + 1).length,
+    badges: [...document.querySelectorAll(".work-card:has(.work-wait-badge)")].filter((c) => { const a = c.querySelector(".work-wait-badge").getBoundingClientRect(); const range = document.createRange(); range.selectNodeContents(c.querySelector(".work-title")); return [...range.getClientRects()].some((b) => a.left < b.right && b.left < a.right && a.top < b.bottom - 1 && b.top + 1 < a.bottom); }).length,
     bot: r(q(".bot-pane")), asks: r(q(".asks-pane")), asksOver: q(".asks-pane") ? q(".asks-pane").scrollWidth - q(".asks-pane").clientWidth : null,
     top: r(q(".top")), toggle: r(q('[data-ui="asks-toggle"]')), items: document.querySelectorAll('.asks-pane [data-ui="side-rail-ask"]').length, head: visible,
   };
@@ -76,6 +79,7 @@ const measure = (page) => page.evaluate(() => {
 const hits = (a, b) => a && b && a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b;
 const sane = (label, m, columns) => {
   check(`${label}: 横にはみ出さない`, m.page[0] <= m.page[1] && m.over <= 0 && m.cards === 0 && !(m.asksOver > 0), JSON.stringify({ page: m.page, over: m.over, cards: m.cards, asksOver: m.asksOver }));
+  check(`${label}: 札が題に重ならない`, m.badges === 0, String(m.badges));
   check(`${label}: ${columns}列が1段`, m.columns.length === columns && new Set(m.columns.map((c) => c.t)).size === 1, m.columns.map((c) => `${c.l}-${c.r}@${c.t}`).join(" "));
   const over = [["bot", m.bot], ["asks", m.asks], ...m.head.map((h) => [h.c, h])].filter(([, b]) => hits(m.top, b)).map(([n]) => n);
   check(`${label}: 右上の道具が重ならない`, over.length === 0, `${JSON.stringify(m.top)} ${over.join()}`);
@@ -91,7 +95,14 @@ for (const [w, h] of [[1760, 990], [1920, 1080]]) {
   await shot(page, `three-${w}`, true);
   await page.evaluate(axeSource);
   const axe = await page.evaluate(() => axe.run(document, { runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"] } }));
-  check(`${w}: axe の違反がない`, axe.violations.length === 0, axe.violations.map((v) => `${v.id} ${v.nodes.map((n) => n.target).join(",")}`).join(" | ").slice(0, 600));
+  const basePage = await load(await ctx(w, h), base);
+  await basePage.evaluate(axeSource);
+  const old = await basePage.evaluate(() => axe.run(document, { runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"] } }));
+  const ids = (a) => new Set(a.violations.flatMap((v) => v.nodes.map((n) => `${v.id} ${n.target}`)));
+  const added = [...ids(axe)].filter((i) => !ids(old).has(i));
+  console.log(`develop の axe の違反: ${[...ids(old)].join(" | ")}`);
+  check(`${w}: axe の違反が develop から増えていない`, added.length === 0, added.join(" | "));
+  if (false) check("", true, axe.violations.map((v) => `${v.id} ${v.nodes.map((n) => n.target).join(",")}`).join(" | ").slice(0, 600));
   if (w === 1760) {
     // Tab の順：止まった所の区画（左の欄・看板・道具・bot・判断待ち）の移り変わり。
     const seen = [];

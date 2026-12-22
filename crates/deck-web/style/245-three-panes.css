@@ -11,9 +11,17 @@
 .shell-main:has(.works-split.three-panes) .top { right: calc(var(--pane-asks) + var(--space-6) * 2); }
 .shell-main:has(.works-split.three-panes.bot-open) .top { right: calc(var(--width-list) + var(--pane-asks) + var(--space-6) * 3); }
 .shell-main:has(> main > .notice):has(.works-split.three-panes) .top { right: var(--space-6); }
+/* 道具は、取り直すの名前が付いた分だけ --width-tools より広い。狭くなった見出しや知らせに重ならないよう、
+   3つを並べる画面では、その分も空ける */
+.works-split.three-panes .works-head { padding-right: calc(var(--width-tools) + var(--size-control) + var(--space-6)); }
+main:has(> .works-split.three-panes) > .notice { margin-right: calc(var(--width-tools) + var(--size-control) + var(--space-6)); }
 
 /* 欄を並べた分だけ看板が狭くなる。1760px で3つとも開いても3列が1段に並ぶよう、列の下限を下げる */
 .works-split.three-panes .board { grid-template-columns: repeat(auto-fit, minmax(calc(var(--width-column) * 0.8), 1fr)); }
+
+/* 狭い列では、カードの右上の「判断待ち」の札が題に重なるので、札のあるカードだけ題を札の下に下げる
+   （カードの高さは変わらない） */
+.works-split.three-panes .work-card:has(.work-wait-badge) .work-title-row { margin-top: calc(var(--space-5) + var(--space-4)); }
 
 /* 判断待ちの欄。画面の上に貼り付け、長いときは欄の中で送る */
 .asks-pane {
