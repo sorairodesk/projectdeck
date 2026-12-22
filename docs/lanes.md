@@ -32,6 +32,24 @@ develop 向けの PR に自動マージを入れたら、`auto-update` ラベル
 - 自分で取り込み直したいときは、ラベルを外します。`hold` ラベルや題の `WIP:` の PR は、ラベルがあっても対象の外です。
 - develop のワークフロー（`.github/workflows/`）の変更を取り込むときなど、GitHub が追いつかせを断ったときは、Actions がラベルを外して PR にそう書きます。そのときはレーンが自分で取り込み直します。
 
+## merge のコミットに署名の行を残さない
+
+squash merge で本文を渡さないと、GitHub が PR のコミットの作者を `Co-authored-by:` として足します。クラウドのセッションのコミットは作者が Claude なので、そのまま入れると develop のコミットに署名の行が残ります。
+
+- **自動マージ：** `auto-merge.yml` が本文を付けます（`.github/scripts/squash_message.py`。署名の行だけを除き、人の `Co-authored-by:` は残します）。本文なしで有効にされたものも付け直しますが、検査がもう通っている PR は、有効にしたその場で入るので間に合いません。
+- **自分で有効にする・merge するとき：** 本文を渡します。
+
+```sh
+python3 .github/scripts/squash_message.py <PR の番号> --repo sorairodesk/projectdeck > /tmp/body.md \
+  && gh pr merge <PR の番号> --auto --squash --body-file /tmp/body.md   # 自動マージを有効にする
+python3 .github/scripts/squash_message.py <PR の番号> --repo sorairodesk/projectdeck > /tmp/body.md \
+  && gh api -X PUT repos/sorairodesk/projectdeck/pulls/<PR の番号>/merge -f merge_method=squash -F commit_message=@/tmp/body.md   # その場で merge する
+```
+
+`gh pr merge` が使えないクラウドのセッションでは、自動マージは `gh api -X PUT repos/sorairodesk/projectdeck/pulls/<PR の番号>/ccr/auto_merge -f merge_method=squash -F commit_message=@/tmp/body.md` で有効にします。
+
+もう入ったコミットは書き換えません。
+
 ## 区画を持たなくてよい変更
 
 次の変更だけなら、そのファイルの区画を書かなくてかまいません。行を足すだけの変更で、ぶつかっても直しやすいからです。それ以外の変更が1行でもあれば、区画を書きます。
