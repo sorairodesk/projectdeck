@@ -4,7 +4,8 @@
 use deck_api::{AttentionId, AttentionItem};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast as _;
-use web_sys::{Element, HtmlElement, KeyboardEvent};
+use wasm_bindgen::closure::Closure;
+use web_sys::{Element, HtmlElement, HtmlTextAreaElement, KeyboardEvent};
 
 use crate::attention_keys::{self, Act, KEYS, Place, Stroke};
 use crate::view::time::now;
@@ -20,6 +21,10 @@ const DIALOG: &str = r#"[role="dialog"]"#;
 pub(super) const NAV: &str = ".deck-nav, .tab-bar";
 /// 拒否の理由の欄（[`crate::view::answer`] の権限の確認）。
 const DENY_REASON: &str = r#"textarea[aria-label="拒否する理由"]"#;
+/// 「拒否」のボタン。
+const DENY: &str = r#"[data-ui="answer-deny"]"#;
+/// `R` で理由の欄へ移った印。欄を次に Tab で出るときに使う。
+const BY_KEY: &str = "data-by-key";
 
 /// キーが押されたときの画面の様子。
 pub(in crate::view) struct Keys<'a> {
@@ -53,6 +58,10 @@ pub(in crate::view) fn press(event: &KeyboardEvent, keys: Keys) -> Option<Move> 
     if event.default_prevented() || dialog_is_open() {
         return None;
     }
+    if tab_to_deny(event) {
+        event.prevent_default();
+        return None;
+    }
     let (place, focused) = place_of(event, keys.root, keys.open);
     let act = attention_keys::act(Stroke {
         key: &event.key(),
@@ -65,6 +74,10 @@ pub(in crate::view) fn press(event: &KeyboardEvent, keys: Keys) -> Option<Move> 
         Act::Next | Act::Prev => {
             // 端で止まったときも、一覧の代わりにページが動かないようにする。
             event.prevent_default();
+            // 書きかけの答えは、別の判断待ちへ移ると消える。
+            if keys.answer.as_ref().is_some_and(has_draft) {
+                return None;
+            }
             attention_keys::step(
                 keys.ids,
                 keys.open,
@@ -85,9 +98,11 @@ pub(in crate::view) fn press(event: &KeyboardEvent, keys: Keys) -> Option<Move> 
             event.prevent_default();
             choice.click();
             // 数秒のうちに取り消せるよう、「取り消す」へ焦点を移す。
+            let (root, id) = (keys.root.clone(), keys.open.cloned());
             request_animation_frame(move || {
                 if let Some(undo) = first(&answer, ".answer .answer-hold button") {
                     let _ = undo.focus();
+                    back_to_row_after(undo, root, id);
                 }
             });
             None
@@ -96,6 +111,7 @@ pub(in crate::view) fn press(event: &KeyboardEvent, keys: Keys) -> Option<Move> 
             let field = first(&keys.answer?, DENY_REASON)?;
             // 押した文字が欄に入らないようにする。
             event.prevent_default();
+            let _ = field.set_attribute(BY_KEY, "");
             let _ = field.focus();
             None
         }
@@ -112,6 +128,58 @@ pub(in crate::view) fn press(event: &KeyboardEvent, keys: Keys) -> Option<Move> 
             (open_row || place != Place::OtherRow || focused.is_none()).then_some(Move::List)
         }
     }
+}
+
+/// `R` で入った理由の欄から Tab で出るときに、「拒否」へ移す。欄の次に並ぶのは「許可」なので、理由を書いて
+/// Tab・Enter と続けて押したときに、誤って許可してしまわないようにする（#383）。移したら `true`。
+fn tab_to_deny(event: &KeyboardEvent) -> bool {
+    if event.key() != "Tab"
+        || event.is_composing()
+        || event.shift_key()
+        || event.ctrl_key()
+        || event.alt_key()
+        || event.meta_key()
+    {
+        return false;
+    }
+    let Some(field) = event
+        .target()
+        .and_then(|target| target.dyn_into::<Element>().ok())
+        .filter(|target| target.has_attribute(BY_KEY))
+    else {
+        return false;
+    };
+    let _ = field.remove_attribute(BY_KEY);
+    field
+        .closest(".answer")
+        .ok()
+        .flatten()
+        .and_then(|answer| first(&answer, DENY))
+        .is_some_and(|deny| deny.focus().is_ok())
+}
+
+/// 答える欄に、書きかけの文があるか。
+pub(in crate::view) fn has_draft(answer: &Element) -> bool {
+    let Ok(fields) = answer.query_selector_all(".answer textarea") else {
+        return false;
+    };
+    (0..fields.length())
+        .filter_map(|index| fields.item(index)?.dyn_into::<HtmlTextAreaElement>().ok())
+        .any(|field| !field.value().trim().is_empty())
+}
+
+/// 「取り消す」（`undo`）を押すと、そのボタンは消えて焦点が落ちる。`id` の行へ戻し、続けてキーで回せるように
+/// する。
+fn back_to_row_after(undo: HtmlElement, root: Element, id: Option<AttentionId>) {
+    let button = undo.clone();
+    let clicked = Closure::once_into_js(move || {
+        request_animation_frame(move || {
+            if !undo.is_connected() {
+                focus_row(&root, id.as_ref());
+            }
+        });
+    });
+    let _ = button.add_event_listener_with_callback("click", clicked.unchecked_ref());
 }
 
 /// 上に重なる欄が出ているか。焦点が欄の外（文書の地）に落ちていても、後ろの判断待ちには答えない。

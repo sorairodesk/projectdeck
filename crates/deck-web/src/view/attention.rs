@@ -47,7 +47,7 @@ const MAX_CONTEXT_MEDIA: usize = 4;
 
 pub(super) use decision_band::{AttentionBudgetLine, DecisionBand};
 pub(super) use forward::answered;
-pub(super) use keys::{Keys, Move, focus_row, press};
+pub(super) use keys::{Keys, Move, focus_row, has_draft, press};
 
 /// カードの問い。権限の確認の題名はツール名を入れた1行なので平文のまま、ほかは Markdown で描く
 /// （コマンドをコードの囲みで書ける）。長いときは枠の中でスクロールし、下の回答の欄を押せるままにする。

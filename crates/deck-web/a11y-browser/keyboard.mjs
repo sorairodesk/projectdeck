@@ -431,7 +431,8 @@ async function decisionKeys({ fresh }, base, api, gaps) {
     now = await flow.now();
     say("「取り消す」へ焦点が移る", now?.name === "取り消す", short(now));
     await flow.press("Enter");
-    say("取り消せる", !(await held()));
+    now = await flow.now();
+    say("取り消せて、その行へ焦点が戻る", !(await held()) && now?.key === KEYED.recommended, short(now));
     // 開いていない行に焦点があるときは、開いている1件に答えない。
     const other = await flow.tabTo("開いていない行", (i) => i.ownUi === "attention-item" && i.key !== KEYED.recommended);
     if (other) {
@@ -458,6 +459,13 @@ async function decisionKeys({ fresh }, base, api, gaps) {
       await flow.press("ArrowUp");
       const value = await page.evaluate(() => document.activeElement?.value ?? "");
       say("入力欄の中では、ただの文字になる", value === "arA" && (await opened()) === KEYED.plain, value);
+      await leaveField();
+      await flow.press("ArrowDown");
+      await flow.press("ArrowUp");
+      await flow.press("ArrowUp");
+      const kept = await page.inputValue('.attention-detail textarea[aria-label="文章で答える"]');
+      say("書きかけの答えがある間は、矢印で移らない", (await opened()) === KEYED.plain && kept === "arA", kept);
+      await page.fill('.attention-detail textarea[aria-label="文章で答える"]', "");
     }
   }
   await leaveField();
@@ -469,6 +477,10 @@ async function decisionKeys({ fresh }, base, api, gaps) {
     const value = await page.evaluate(() => document.activeElement?.value ?? "");
     say("R で拒否の理由の欄へ移り、文字は入らない", now?.name === "拒否する理由" && value === "", short(now));
     say("R では送らない", answers() === 0);
+    await page.keyboard.type("x");
+    now = await flow.press("Tab");
+    say("理由の欄から Tab で「拒否」へ移る（「許可」ではない）", now?.name === "拒否", short(now));
+    await page.fill('.attention-detail textarea[aria-label="拒否する理由"]', "");
   }
   await leaveField();
   if (say("会話のある判断を開く", await goTo(KEYED.plain))) {

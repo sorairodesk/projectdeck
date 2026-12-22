@@ -13,7 +13,7 @@ use crate::sync::Shared;
 use crate::timeline::Timeline;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::attention::{
-    Keys, Move, conversation_href, display, focus_row, last_place, press, watch_seen,
+    Keys, Move, conversation_href, display, focus_row, has_draft, last_place, press, watch_seen,
 };
 use crate::view::icons::sidebar_icon;
 use crate::view::parts::ColumnHeading;
@@ -180,18 +180,6 @@ fn RailAttention(shared: Shared) -> impl IntoView {
             }
         });
     };
-    // 押したボタンが消えて焦点が落ちたら（「取り消す」など）、その判断待ちの行へ戻す。
-    let on_press = move |_| {
-        request_animation_frame(move || {
-            let Some((id, _)) = focused.try_get_value().flatten() else {
-                return;
-            };
-            if let (true, Some(section)) = (focus_is_lost(), section.try_get_untracked().flatten())
-            {
-                focus_row(&section, Some(&id));
-            }
-        });
-    };
     Effect::new(move |_| {
         let list = ids.get();
         let Some((_, index)) = focused
@@ -242,11 +230,24 @@ fn RailAttention(shared: Shared) -> impl IntoView {
             Some(Move::Open(id)) => {
                 focus_row(&root, Some(&id));
                 open.set(Some(id));
+                // 開いた回答の欄が下に隠れたら、見える所まで動かす。
+                request_animation_frame(move || {
+                    if let Some(row) = document()
+                        .active_element()
+                        .and_then(|active| active.closest("li").ok().flatten())
+                    {
+                        let options = web_sys::ScrollIntoViewOptions::new();
+                        options.set_block(web_sys::ScrollLogicalPosition::Nearest);
+                        row.scroll_into_view_with_scroll_into_view_options(&options);
+                    }
+                });
             }
-            // 開いている欄を閉じて、その行へ戻る。
+            // 開いている欄を閉じて、その行へ戻る。書きかけの答えがあれば、消さないよう閉じない。
             Some(Move::List) => {
                 focus_row(&root, now_open.as_ref());
-                open.set(None);
+                if !has_draft(&root) {
+                    open.set(None);
+                }
             }
             None => {}
         }
@@ -260,7 +261,6 @@ fn RailAttention(shared: Shared) -> impl IntoView {
             on:keydown=on_key
             on:focusin=on_focus
             on:focusout=on_blur
-            on:click=on_press
         >
             <ColumnHeading name="判断待ち" class="ses-waiting" count=count />
             <HeldNotices snapshot=shared.snapshot />
