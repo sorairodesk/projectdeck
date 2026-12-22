@@ -31,7 +31,7 @@ use deck_agent::{
 use deck_api::HostId;
 use deck_service::{
     ApiToken, ClientAddr, ClientAddressListener, CloudAccess, CommandLauncher, Deps, Devices,
-    DiffPlaces, DuetGateway, FileConfig, HARNESS_FEATURE, HostMonitor, MergeQueue,
+    DiffPlaces, DuetGateway, FileConfig, HARNESS_FEATURE, HostMonitor, MergeQueue, PREVIEW_FEATURE,
     PROXY_V1_FEATURE, SecondReview, Service, Shell, SlackAccess, SystemClock, SystemDeployer,
     TailscaleIdentity, Workspaces, check_harnesses, cloud_router, examine_config, has_refusal,
     mcp_router, router_with_web, spawn_background, spawn_preview_proxy,
@@ -87,6 +87,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if args.len() == 1 && args[0] == "--features" {
         println!("{PROXY_V1_FEATURE}");
         println!("{HARNESS_FEATURE}");
+        println!("{PREVIEW_FEATURE}");
         return Ok(());
     }
     // deckctl agent-sync が、書き出した commit のハーネス（`harnesses/*/harness.json`）を確かめる（#296）。
@@ -351,6 +352,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         })
         .collect();
     let board_io = Arc::new(GitHubBoards::new(projects.clone()).with_accounts(gh_accounts.clone()));
+    let idea_judge_dir = draft_dir.join("idea-judge");
+    let idea_materials = GitHubSource::new(projects.clone()).with_accounts(gh_accounts.clone());
     let service = Arc::new(Service::new(Deps {
         store: Box::new(store),
         runtime: Box::new(ProcessPool::new(
@@ -401,6 +404,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         devices,
         gh_accounts: gh_accounts.clone(),
     })?);
+    // Idea の一括の判定（#163）。精査は統括 bot の仕事なので、統括のモデルで動かす。作業フォルダは下書きと
+    // 同じ置き場の中なので、セッションの一覧に出ない。
+    service.enable_idea_judge(deck_service::IdeaJudging {
+        judge: Arc::new(deck_agent::ClaudeIdeaJudge::new(
+            ProcessCliLauncher::default(),
+            idea_judge_dir,
+            config.default_models().coordinator,
+        )),
+        materials: Arc::new(idea_materials),
+    })?;
     if cloud.is_some() {
         let mut access = CloudAccess::load(&settings.data_dir)?;
         // 掲示板。書き込みは手元の gh で行い、見直しは設定の命令で起こす。
@@ -544,6 +557,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             settings.data_dir.join("slack-seen.json"),
             slack.check_every(),
         ))?;
+    }
+    // Deck 自身の不具合の出し先（#796）。動いている版のリポジトリを持つ企画があるときだけ、bot に道具を出す。
+    if let Some(reports) = deck_service::DeckReports::from_config(
+        &config,
+        deck_service::Deployer::running(&SystemDeployer),
+    ) {
+        service.enable_deck_reports(reports)?;
     }
     // 判断待ちの通知。画面で変えた値は notifications.json に残し、設定ファイルの ntfy に重ねる（#355）。
     let notifications = Arc::new(deck_service::Notifications::load(

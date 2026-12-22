@@ -10,9 +10,12 @@
 //! - 実行役は、セッションの役割とモデルの組。保存先にないセッション（消したものなど）は「役割なし」
 //!   「モデル不明」に入る。
 //! - 画面に出さないセッションの費用も数える（払った額は消えないので）。
+//! - Idea の一括の判定（`idea_judgments.rs`）は使い捨ての `claude` でターンの記録がないので、判定の側が
+//!   残した費用を足す。企画の行と、実行役の「Idea の判定 / モデル」の行に入る。セッションの数には入れない。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use super::idea_judgments::JudgeCost;
 use super::*;
 
 /// 期間を省いたときに、さかのぼる長さ（7日）。
@@ -22,6 +25,8 @@ const DEFAULT_PERIOD_SECS: i64 = 7 * 86_400;
 const UNBOUND_LABEL: &str = "紐づけなし";
 /// 「いくつもの企画」の行の名前。
 const SHARED_LABEL: &str = "いくつもの企画";
+/// Idea の一括の判定の、実行役の名前。
+const IDEA_JUDGE_LABEL: &str = "Idea の判定";
 
 /// 1行ぶんの数え途中。セッションは重ねて数えないように集合で持つ。
 #[derive(Default)]
@@ -32,13 +37,17 @@ struct Sum {
 
 impl Sum {
     fn add(&mut self, session: &SessionId, usage: &Usage) {
+        self.add_usage(usage);
+        self.sessions.insert(session.clone());
+    }
+
+    fn add_usage(&mut self, usage: &Usage) {
         let tally = &mut self.tally;
         tally.cost_micro_usd += micro_usd(usage.cost_usd);
         tally.input_tokens += i64::from(usage.input_tokens);
         tally.output_tokens += i64::from(usage.output_tokens);
         tally.cache_read_tokens += i64::from(usage.cache_read_tokens);
         tally.turns = tally.turns.saturating_add(1);
-        self.sessions.insert(session.clone());
     }
 
     fn finish(self) -> CostTally {
@@ -134,10 +143,11 @@ fn sorted(mut rows: Vec<CostLedgerRow>) -> Vec<CostLedgerRow> {
     rows
 }
 
-/// 台帳を数える。`turns` は期間の中に終わったターン。
+/// 台帳を数える。`turns` は期間の中に終わったターン、`judged` は期間の中の Idea の判定の費用。
 pub(crate) fn ledger(
     state: &StoredState,
     turns: &[(Timestamp, TurnFinished)],
+    judged: &[JudgeCost],
     generated_at: Timestamp,
     since: Timestamp,
     until: Timestamp,
@@ -167,6 +177,18 @@ pub(crate) fn ledger(
             .entry(place.executor.clone())
             .or_default()
             .add(session, &turn.usage);
+    }
+    let mut by_judge: HashMap<Option<String>, Sum> = HashMap::new();
+    for cost in judged {
+        total.add_usage(&cost.usage);
+        by_project
+            .entry(ProjectKey::One(cost.project.clone()))
+            .or_default()
+            .add_usage(&cost.usage);
+        by_judge
+            .entry(cost.model.clone())
+            .or_default()
+            .add_usage(&cost.usage);
     }
     let project_name = |id: &ProjectId| {
         state
@@ -224,6 +246,18 @@ pub(crate) fn ledger(
             model,
             tally: sum.finish(),
         })
+        .chain(by_judge.into_iter().map(|(model, sum)| CostLedgerRow {
+            kind: CostLedgerRowKind::Executor,
+            label: format!(
+                "{IDEA_JUDGE_LABEL} / {}",
+                model.as_deref().unwrap_or("モデル不明")
+            ),
+            project: None,
+            track: None,
+            role: None,
+            model,
+            tally: sum.finish(),
+        }))
         .collect();
     CostLedger {
         generated_at,
@@ -260,7 +294,8 @@ impl Service {
         let state = inner.store.state()?;
         let turns = inner.store.finished_turns(since, until)?;
         drop(inner);
-        Ok(ledger(&state, &turns, now, since, until))
+        let judged = lock(&self.idea_judgments).costs(since, until);
+        Ok(ledger(&state, &turns, &judged, now, since, until))
     }
 }
 
@@ -342,7 +377,7 @@ mod tests {
             turn("c", 2.0),
             turn("d", 0.125),
         ];
-        let ledger = ledger(&state, &turns, at(10), at(-100), at(100));
+        let ledger = ledger(&state, &turns, &[], at(10), at(-100), at(100));
         assert_eq!(ledger.total.cost_micro_usd, 3_875_000);
         assert_eq!(ledger.total.turns, 5);
         assert_eq!(ledger.total.sessions, 4);
@@ -385,6 +420,36 @@ mod tests {
     }
 
     #[test]
+    fn idea_judgments_are_added_to_the_project_and_their_own_executor_row() {
+        let state = StoredState {
+            projects: vec![project("deck", "Project Deck")],
+            bindings: vec![bind("a", BindingTarget::Project(ProjectId("deck".into())))],
+            ..StoredState::default()
+        };
+        let judged = [JudgeCost {
+            at: at(0),
+            project: ProjectId("deck".into()),
+            model: Some("model-a".into()),
+            usage: turn("a", 0.5).1.usage,
+        }];
+        let ledger = ledger(
+            &state,
+            &[turn("a", 1.0)],
+            &judged,
+            at(10),
+            at(-100),
+            at(100),
+        );
+        assert_eq!(ledger.total.cost_micro_usd, 1_500_000);
+        assert_eq!((ledger.total.turns, ledger.total.sessions), (2, 1));
+        assert_eq!(ledger.by_project.len(), 1);
+        assert_eq!(ledger.by_project[0].tally.cost_micro_usd, 1_500_000);
+        let judge = row(&ledger.by_executor, "Idea の判定 / model-a");
+        assert_eq!(judge.tally.cost_micro_usd, 500_000);
+        assert_eq!((judge.role, judge.tally.sessions), (None, 0));
+    }
+
+    #[test]
     fn broken_costs_count_as_zero() {
         assert_eq!(micro_usd(f64::NAN), 0);
         assert_eq!(micro_usd(-1.0), 0);
@@ -395,7 +460,7 @@ mod tests {
 
     #[test]
     fn no_turns_make_an_empty_ledger() {
-        let ledger = ledger(&StoredState::default(), &[], at(0), at(-1), at(0));
+        let ledger = ledger(&StoredState::default(), &[], &[], at(0), at(-1), at(0));
         assert_eq!(ledger.total, CostTally::default());
         assert!(ledger.by_project.is_empty() && ledger.by_executor.is_empty());
     }

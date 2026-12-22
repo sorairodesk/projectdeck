@@ -80,7 +80,7 @@ pub use harness::{
     HARNESS_FEATURE, HarnessFile, LoadedHarness, check_harnesses, harness_schema, load_harness,
 };
 // 作っているアプリのプレビューを、Deck を通して見る入口（#102）。
-pub use preview_proxy::{preview_router, spawn_preview_proxy};
+pub use preview_proxy::{PREVIEW_FEATURE, preview_router, spawn_preview_proxy};
 // 起動の前に、危ない設定の組み合わせを調べる。
 pub use doctor::{Finding, Level as FindingLevel, examine as examine_config, has_refusal};
 pub use duet::{
@@ -97,11 +97,12 @@ pub use mcp_usage::MCP_USAGE_PATH;
 pub use otel::{
     AGENT_TRACES_OFF_FILE, TraceReceiver, agent_traces_enabled, new_trace_secret, trace_router,
 };
+pub use service::IdeaJudging;
 // 企画のアイコンの提案（service/icon_suggest.rs）。
 pub use service::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
-    CloudReads, CommandLauncher, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo, RunningRelease,
-    SecondReview, Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
+    CloudReads, CommandLauncher, DeckReports, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo,
+    RunningRelease, SecondReview, Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
 };
 pub use service::{IconSuggest, RepoAbout};
 // ハーネスの作業の追記・プラグイン・権限のモードを起動の設定に重ねる（deck-eval も使う）。

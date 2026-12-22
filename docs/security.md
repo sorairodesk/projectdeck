@@ -78,9 +78,9 @@ tailnet の中のブラウザからは、トークンを入れずに Tailscale �
 "preview": { "bind": "127.0.0.1:28767" }
 ```
 
-- `bind` は画面の API と同じ範囲（loopback か `100.64.0.0/10`）の、ほかの待ち受けと重ならないポートです。worktree に配るポート（10000〜19999）の外にします。
+- `bind` は画面の API と同じ範囲（loopback か `100.64.0.0/10`）の、ほかの待ち受けと重ならないポートです。worktree に配るポート（10000〜19999）の外にします（`deckctl` の枠のポートは、API の枠と同じくこの中にあります。気になれば `DECK_SLOT_A` などで変えられます）。
 - ブラウザから見えるポートが違うとき（入口や Tailscale Serve の後ろ）は `public_port` を、Deck と名前を分けるときは `public_origin`（例：`https://preview.example-tailnet.ts.net`）を足します。書くのはどちらか1つです。ほかのサイトと区別が付くように、443 で出すときは `public_origin` を使ってください（`"public_port": 443` だと、ポートを書いていない https のオリジンが全部この入口のものと見なされ、企画の mod で使えなくなります）。
-- `preview` を知らない前の版は、この欄のある設定で起動しません。前の版へ戻せるように、入口のある版だけが残ってから書いてください。
+- `preview` を知らない前の版は、この欄のある設定で起動しません。`deckctl` を使う本番では、`deckctl` が前の版の設定から外します（[release-switch.md](release-switch.md#プレビューの入口を使うとき)）。
 
 守りの決まり：
 
@@ -188,6 +188,7 @@ ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え
   - 作業のセッションと見直しの Claude は、手元の `gh` で同じ名義のコメントを書けるので、目印も書けてしまいます。bot も、作業のセッションへの頼み（`start_track_session` の `prompt`、`send_to_session`）を通して書かせられます。指示で書かないように決めていますが、仕組みでは止めていません。
 - fork から出た PR（fork が消えて持ち主を読めない PR も含む）は、`Fixes #12` で Deck の Issue を指しても、その作業と Track にはつなぎません（#405）。bot の `create_track` も fork の PR を付けられません（#440）。利用者は画面の Track API で付けられますが、マージキューには入りません（上の「fork から出た PR は通しません」）。マージキューは、fork の PR の `Closes #N` を理由に Deck の作業の PR を二重として見送ることもしません（#439）。
 - 作者での分け方も fork の PR の扱いも、リポジトリが公開か非公開かを見ず、どちらにも効かせています。
+- 逆の向き（ほかの企画から公開の Deck のリポジトリへ書く）は、Deck 自身の不具合の報告（`report_deck_issue`、#796）だけです。何を断り、いつ利用者が読むかは [deck-reports.md](deck-reports.md) にあります。
 - 残っていること: 外部 PR をカードに出して、Deck の承認で取り込む操作はまだありません（#319）。
 
 ### GitHub Actions

@@ -18,6 +18,7 @@ use crate::sync::Shared;
 use crate::view::bot_pane::BotPane;
 use crate::view::icons::{back_icon, bot_icon};
 use crate::view::idea_consult::{IdeaConsultButton, show_returned_card};
+use crate::view::idea_judge::IdeaJudgeEntry;
 use crate::view::idea_swipe::IdeaSwipeEntry;
 use crate::view::idea_triage::IdeaTriagePanel;
 use crate::view::measurement::{MeasurementChip, MeasurementIndex, MeasurementPanel};
@@ -448,7 +449,8 @@ fn WorkColumnBody(
             view! {
                 <AdoptBar selected=selected />
                 <div class="adopt-bar">
-                    <IdeaSwipeEntry shared=shared project=project />
+                    <IdeaSwipeEntry shared=shared project=project.clone() />
+                    <IdeaJudgeEntry shared=shared project=project />
                 </div>
             }
         })}
