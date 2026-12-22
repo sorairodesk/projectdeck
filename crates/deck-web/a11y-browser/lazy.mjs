@@ -108,71 +108,6 @@ async function check(browser, base, name, route) {
   return { name, route, ok, parts: [...parts].sort(), detail };
 }
 
-/// 確認用（あとで消す）：パレットの部品を読んでいる間、後ろの判断待ちのキーが止まるか（#876 の7）。
-async function paletteProbe(browser, base) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-  const page = await context.newPage();
-  const notes = [];
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(`例外: ${String(error).slice(0, 200)}`));
-  const row = '[data-ui="attention-item"][data-ui-key="sample-att-3"]';
-  const held = async () => (await page.$(".attention-detail .answer-hold")) !== null;
-  const say = (label, ok) => {
-    notes.push(`${ok ? "○" : "×"}${label}`);
-    if (!ok) errors.push(label);
-  };
-  try {
-    await page.goto(`${base}/web/?theme=dark#/attention`, { waitUntil: "load" });
-    await page.waitForSelector(row);
-    await page.waitForTimeout(3000);
-    let release;
-    const gate = new Promise((resolve) => (release = resolve));
-    const waited = [];
-    await context.route(/\.wasm(\?|$)/, async (route) => {
-      waited.push(route.request().url().split("/").pop());
-      await gate;
-      await route.continue();
-    });
-    await page.click(row);
-    await page.keyboard.press("Control+k");
-    await page.waitForSelector('[data-ui="palette-loading"]', { timeout: 5000 });
-    say(`読み込み中の枠が出る（待たせた部品 ${waited.length}）`, waited.length > 0);
-    const at = () => page.evaluate(() => `${document.activeElement?.tagName}.${document.activeElement?.className}[${document.activeElement?.getAttribute("data-ui")}] 枠 ${document.querySelectorAll('[data-ui="palette-loading"]').length}`);
-    notes.push(`すぐ: ${await at()}`);
-    await page.waitForTimeout(300);
-    notes.push(`300ms: ${await at()}`);
-    await page.waitForTimeout(700);
-    notes.push(`1s: ${await at()}`);
-    say("焦点が枠へ移る", await page.evaluate(() => document.activeElement?.getAttribute("data-ui") === "palette-loading"));
-    await page.keyboard.press("a");
-    await page.evaluate(() => document.activeElement?.blur());
-    await page.keyboard.press("a");
-    await page.waitForTimeout(500);
-    say("読み込み中は A が効かない", !(await held()));
-    await page.focus('[data-ui="palette-loading"]');
-    await page.keyboard.press("Escape");
-    await page.waitForTimeout(300);
-    say("Esc で閉じ、焦点が行へ戻る", (await page.$('[data-ui="palette-loading"]')) === null && (await page.evaluate(() => document.activeElement?.getAttribute("data-ui-key"))) === "sample-att-3");
-    await page.keyboard.press("Control+k");
-    release();
-    await page.waitForSelector('[data-ui="palette"]', { timeout: 15_000 });
-    await page.waitForTimeout(300);
-    say("読み終わると、入力欄に焦点が入る", await page.evaluate(() => document.activeElement?.getAttribute("data-ui") === "palette-input"));
-    await page.keyboard.press("Escape");
-    await page.waitForTimeout(300);
-    say("閉じると行へ戻る", (await page.evaluate(() => document.activeElement?.getAttribute("data-ui-key"))) === "sample-att-3");
-    await page.keyboard.press("a");
-    await page.waitForTimeout(300);
-    say("閉じたあとは A が効く（空回りしていない）", await held());
-    await page.keyboard.press("Enter");
-  } catch (error) {
-    errors.push(String(error).slice(0, 300));
-  }
-  await context.close();
-  console.log(`パレットの確認: ${notes.join(" / ")}`);
-  return { name: "パレットの読み込み中（確認用）", route: "#/attention", ok: errors.length === 0, parts: [], detail: [...notes, ...errors].join(" / ") };
-}
-
 async function main() {
   const [webDir, api] = process.argv.slice(2);
   if (!webDir || !api) {
@@ -185,7 +120,6 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH, args: ["--no-sandbox"] });
   const results = [];
   try {
-    results.push(await paletteProbe(browser, base));
     for (const [name, route] of await routes(api)) {
       const result = await check(browser, base, name, route);
       results.push(result);
