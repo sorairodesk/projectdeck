@@ -257,6 +257,7 @@ impl Service {
         for list in &mut lists {
             list.sort_by_key(|item| item.created_at);
             list.iter_mut().for_each(attention::decorate);
+            self.mark_explained(list)?;
         }
         let [waiting, decided, declined, timed_out, notices] = lists;
         let undo = decided
