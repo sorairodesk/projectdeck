@@ -1,7 +1,7 @@
 // キーボードだけで、判断・似た判断待ち・スレッドへの返信・看板を最後まで通せるかを確かめる（#220、#718）。
 // 判断待ちのキー（#383）と、判断待ちを開いたときの「見た」（#237・#254）も見る。
 // 判断待ちの続きのセッションの行と、入口の数の印（#482）も見る。
-// 広い画面の3つ並び（#384）と、UI pick の欄を開いたときの並び（#895）は、マウスも使って見る。
+// 広い画面の3つ並び（#384）と、UI pick の欄を開いたときの並び（#895）も見る。
 // 同じ流れで、焦点が移るたびに読み上げで聞こえるもの（役割・名前・状態）を記録し、読み上げで通せるかも見る。
 //
 // 使い方: node keyboard.mjs <deck-web の出力先> <API のオリジン>
@@ -10,7 +10,7 @@
 // 配り方は run.mjs と同じ（serve を使う）。
 //
 // 押すのは Tab・Shift+Tab・Enter・Space・Esc・矢印と、文を書く文字だけ。マウスも、要素を直接押す・
-// 焦点を当てる操作も使わない（「見た」「判断のキー」「片付ける順」は、場面を作るためにマウスなども使う）。焦点のある要素は、Chrome が読み上げに使う名前と役割（DevTools の
+// 焦点を当てる操作も使わない（「見た」「判断のキー」とその残り、「右の欄の権限の確認」「片付ける順」「UI pick の欄」は、場面を作るためにマウスなども使う）。焦点のある要素は、Chrome が読み上げに使う名前と役割（DevTools の
 // アクセシビリティの木）で見る。各段で、焦点の当たった要素に名前があるかも確かめる。
 //
 // 通せなかったところ（たどり着けない・名前がない・答えが届かない など）は、
@@ -566,6 +566,18 @@ async function decisionKeysRest({ fresh }, base, gaps) {
     await flow.press("Enter");
     say("取り消せる", !(await held()));
   }
+  // 切り替えを入れたまま「あとで見る」に回すと、送り先の覚えが残り、切り替えは見えなくなる。
+  await page.check(forward);
+  await page.click('.attention-detail [data-ui="snooze-open"]');
+  await page.click('.attention-detail [data-ui="snooze-choice"]');
+  await page.waitForSelector(forward, { state: "detached" });
+  await page.click('[data-ui="attention-snoozed"] > summary');
+  await page.click(`[data-ui="attention-snoozed-item"][data-ui-key="${PAIR.from}"]`);
+  await page.evaluate(() => document.activeElement?.blur());
+  await flow.press("a");
+  say("切り替えを入れたまま「あとで見る」に回すと、A が効かない", !(await held()));
+  await page.click(`[data-ui="attention-snoozed-item"][data-ui-key="${PAIR.from}"] ~ [data-ui="snooze-wake"]`);
+  await page.waitForSelector(rowOf(PAIR.from));
 
   // 変えた選択があるときは、矢印で移らない。
   await page.click(rowOf(DECISION.id));
@@ -1049,25 +1061,27 @@ async function threePanes({ fresh }, base, gaps) {
 /// 1段のままか。上に知らせが出ているときも見る。
 async function pickPanel({ fresh }, base, gaps) {
   const flows = [];
-  for (const width of [1280, 1760, 1920]) {
+  for (const [width, bot] of [[1280, false], [1280, true], [1760, true], [1920, true]]) {
     const context = await fresh({ width, height: 900 });
     // 見本のサーバーには UI pick の設定がないので、使える画面だと答える。
     await context.route("**/v2/ui-pick/context**", (route) => route.fulfill({ json: { project: BOARD_PROJECT, destinations: [] } }));
     const { page, cdp, errors } = await open(context, base, `#/projects/${BOARD_PROJECT}`, '[data-ui="work-card"]');
-    const flow = new Flow(`UI pick の欄（${width}px）`, page, cdp, gaps);
+    const flow = new Flow(`UI pick の欄（${width}px・bot の欄${bot ? "あり" : "なし"}）`, page, cdp, gaps);
     flows.push(flow);
     const say = (label, ok, note = "") => {
       if (!flow.step(label, ok, note)) flow.gap("not-applied", label, note);
       return ok;
     };
-    if ((await page.getAttribute('[data-ui="works-bot"]', "aria-expanded")) === "false") await page.click('[data-ui="works-bot"]');
+    if ((await page.getAttribute('[data-ui="works-bot"]', "aria-expanded")) !== String(bot)) await page.click('[data-ui="works-bot"]');
     await page.keyboard.press("Alt+Shift+KeyP");
     await page.click(".works-name");
     const shown = await page.waitForSelector("html.up-with-panel", { timeout: 5_000 }).catch(() => null);
     if (say("UI pick の欄を開く", !!shown && (await page.isVisible(".up-panel")))) {
-      say("道具が、ほかのボタンや文字に重ならない", (await toolsOverlap(page)).length === 0, (await toolsOverlap(page)).join(" / "));
+      const covered = await toolsOverlap(page);
+      say("道具が、ほかのボタンや文字に重ならない", covered.length === 0, covered.join(" / "));
+      const shape = await boardLayout(page);
+      say("看板が、並べた欄や画面の外へはみ出さない", shape.inside && shape.over <= 0, JSON.stringify(shape));
       if (width >= 1760) {
-        const shape = await boardLayout(page);
         say("看板の3列が1段で読める", shape.columns === 3 && shape.oneRow && shape.inside && shape.over <= 0, JSON.stringify(shape));
       }
       // 上の知らせ。見本では出ないので、同じ形のものを本文の先頭に置く。
@@ -1102,7 +1116,8 @@ async function toolsOverlap(page) {
       return shown;
     };
     const tools = [...document.querySelectorAll(".top button, .top a")].filter((el) => el.checkVisibility()).map((el) => el.getBoundingClientRect());
-    const found = new Set();
+    // 道具を見つけられなければ、確かめたことにしない。
+    const found = new Set(tools.length ? [] : ["右上の道具が見つからない"]);
     const look = (el, rect, name) => {
       const shown = seen(el, rect);
       if (real(shown) && tools.some((tool) => real(cross(tool, shown)))) found.add(name.replace(/\s+/g, " ").trim().slice(0, 40));

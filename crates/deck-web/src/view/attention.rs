@@ -506,7 +506,7 @@ fn watch_keys(on: PageKeys) {
                         let entries = entries.as_deref().unwrap_or_default();
                         merge.with_untracked(|groups| MergeSplit::of(item, groups, entries))
                     })
-                    .is_some_and(|split| !attention_keys::can_forward(&split.can, now()))
+                    .is_none_or(|split| !attention_keys::can_forward(&split.can, now()))
         });
         let moved = press(
             &event,

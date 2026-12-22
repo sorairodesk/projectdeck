@@ -21,6 +21,8 @@ const DIALOG: &str = r#"[role="dialog"]"#;
 pub(super) const NAV: &str = ".deck-nav, .tab-bar, .top";
 /// 拒否の理由の欄（[`crate::view::answer`] の権限の確認）。
 const DENY_REASON: &str = r#"textarea[aria-label="拒否する理由"]"#;
+/// 似た判断待ちにも同じ答えを送る切り替え（判断待ちの画面だけに出る）。
+const FORWARD: &str = r#"[data-ui="merge-forward"]"#;
 /// 答えを持っている・送っている・送り終えた印。そのあいだは、答える欄の最後のボタン（「取り下げ」「拒否」
 /// 「見送る」）が押せない（[`crate::view::answer`]、[`crate::view::explained`]）。
 const SENDING: &str = ".answer > .draft-text + .actions > button:last-child:disabled, .answer-dismiss > button:disabled";
@@ -104,6 +106,11 @@ pub(in crate::view) fn press(event: &KeyboardEvent, keys: Keys) -> Option<Move> 
             }
             // 画面で「推奨」の付いたボタンを押すのと同じにする（押せない間は何も起きず、取り消せる数秒も付く）。
             let answer = keys.answer?;
+            // 送り先の覚えは、「あとで見る」に回したり、答えている途中で画面を移ったりすると残る。切り替えが
+            // 見えない所では、ほかの判断待ちへも送ることに気づけないので、効かせない。
+            if keys.open.is_some_and(super::forward::is_on) && first(&answer, FORWARD).is_none() {
+                return None;
+            }
             let choice = first(&answer, ".answer .choice-recommended")?;
             event.prevent_default();
             choice.click();

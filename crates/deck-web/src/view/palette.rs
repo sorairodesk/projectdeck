@@ -230,6 +230,12 @@ fn PaletteBody(
     Effect::new(move |_| {
         if let Some(field) = input.get() {
             let _ = field.focus();
+            // 初めて開いたときは、読み終えた中身が画面に付く前にここへ来ることがある。付いてから移す。
+            if !field.is_connected() {
+                request_animation_frame(move || {
+                    let _ = field.focus();
+                });
+            }
         }
     });
 
