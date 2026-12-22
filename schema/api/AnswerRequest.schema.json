@@ -31,7 +31,7 @@
       "type": "object"
     },
     "ApprovalChoice": {
-      "description": "権限の確認で選べる答え。\n\n前の版のクライアント（Swift のアプリ）が応答の全体を読めなくなるので、値は減らさず、足すときは\nクライアントを先に合わせる。",
+      "description": "権限の確認で選べる答え。\n\n答えの側（[`ApprovalRef`]）だけがこの enum を使う。応答の側（[`ApprovalOffer::choices`]）は文字列にして、\n値が増えても前の版のアプリが状態の全体を読めるようにする。",
       "oneOf": [
         {
           "const": "allow_once",

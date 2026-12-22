@@ -9,8 +9,8 @@ use typeshare::typeshare;
 
 /// 権限の確認で選べる答え。
 ///
-/// 前の版のクライアント（Swift のアプリ）が応答の全体を読めなくなるので、値は減らさず、足すときは
-/// クライアントを先に合わせる。
+/// 答えの側（[`ApprovalRef`]）だけがこの enum を使う。応答の側（[`ApprovalOffer::choices`]）は文字列にして、
+/// 値が増えても前の版のアプリが状態の全体を読めるようにする。
 #[typeshare]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +23,17 @@ pub enum ApprovalChoice {
     Cancel,
 }
 
+impl ApprovalChoice {
+    /// JSON での名前。
+    pub fn name(self) -> &'static str {
+        match self {
+            ApprovalChoice::AllowOnce => "allow_once",
+            ApprovalChoice::Deny => "deny",
+            ApprovalChoice::Cancel => "cancel",
+        }
+    }
+}
+
 /// 権限の確認に添える、今の版と選べる答え（[`crate::PermissionRequest::approval`]）。
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -31,11 +42,19 @@ pub struct ApprovalOffer {
     pub generation: String,
     /// 見せている内容の指紋。
     pub fingerprint: String,
-    /// 選べる答え。ここにないものは出さず、送っても断られる。
-    pub choices: Vec<ApprovalChoice>,
+    /// 選べる答え（[`ApprovalChoice::name`]）。ここにないものは出さず、送っても断られる。知らない名前は
+    /// 出さない。
+    pub choices: Vec<String>,
     /// 答えをエージェントに渡せたか。答える前は省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<ApprovalDelivery>,
+}
+
+impl ApprovalOffer {
+    /// この答えを選べるか。
+    pub fn offers(&self, choice: ApprovalChoice) -> bool {
+        self.choices.iter().any(|name| name == choice.name())
+    }
 }
 
 /// 答えに添える、見ていた版と選んだ答え（[`crate::AnswerRequest::approval`]）。
@@ -52,25 +71,23 @@ pub struct ApprovalRef {
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ApprovalDelivery {
-    pub state: ApprovalDeliveryState,
+    /// 段階（[`delivery_states`]）。知らない値は `unknown` と同じに扱う。
+    pub state: String,
     /// 渡していない・分からない理由の名前。画面の文ではない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
-/// [`ApprovalDelivery`] の段階。値を足すときの決まりは [`ApprovalChoice`] と同じ。
-#[typeshare]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalDeliveryState {
+/// [`ApprovalDelivery::state`] の値。
+pub mod delivery_states {
     /// 渡している途中。
-    Pending,
+    pub const PENDING: &str = "pending";
     /// エージェントに渡した。実行したかは別。
-    Written,
+    pub const WRITTEN: &str = "written";
     /// 渡していない。
-    NotSent,
+    pub const NOT_SENT: &str = "not_sent";
     /// 渡ったか分からない。操作が途中まで行われた可能性がある。
-    Unknown,
+    pub const UNKNOWN: &str = "unknown";
 }
 
 /// [`crate::ApiError::approval_kind`] の値。
@@ -111,4 +128,33 @@ pub mod approval_kinds {
     pub const RECLAIMING: &str = "reclaiming";
     /// 前の実行が止まったと確かめられていない。
     pub const UNRECLAIMED: &str = "unreclaimed";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choice_names_match_their_json() {
+        for choice in [
+            ApprovalChoice::AllowOnce,
+            ApprovalChoice::Deny,
+            ApprovalChoice::Cancel,
+        ] {
+            assert_eq!(serde_json::to_value(choice).unwrap(), choice.name());
+        }
+    }
+
+    #[test]
+    fn an_offer_with_names_we_do_not_know_is_still_read() {
+        let offer: ApprovalOffer = serde_json::from_value(serde_json::json!({
+            "generation": "g",
+            "fingerprint": "f",
+            "choices": ["deny", "something_new"],
+            "delivery": { "state": "something_new" },
+        }))
+        .unwrap();
+        assert!(offer.offers(ApprovalChoice::Deny));
+        assert!(!offer.offers(ApprovalChoice::AllowOnce));
+    }
 }

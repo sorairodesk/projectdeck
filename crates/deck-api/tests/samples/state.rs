@@ -180,7 +180,8 @@ pub fn cases() -> Vec<Case> {
             ApiError {
                 hint: None,
                 kind: ApiErrorKind::Forbidden,
-                message: "観測しているだけのセッションには送れない。fork して送る".into(), approval_kind: None,
+                message: "観測しているだけのセッションには送れない。fork して送る".into(),
+                approval_kind: None,
             },
         ),
         case(

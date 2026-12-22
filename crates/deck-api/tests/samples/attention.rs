@@ -76,7 +76,8 @@ pub fn cases() -> Vec<Case> {
                     edited_input: None,
                     edited_risk: None,
                 }),
-                idempotency_key: IdempotencyKey("9b2d6c1e-answer-0001".into()), approval: None,
+                idempotency_key: IdempotencyKey("9b2d6c1e-answer-0001".into()),
+                approval: None,
             },
         ),
         case(
@@ -85,7 +86,8 @@ pub fn cases() -> Vec<Case> {
                 answer: AttentionAnswer::Deny(DenyAnswer {
                     message: "Cargo.toml は統括が直す".into(),
                 }),
-                idempotency_key: IdempotencyKey("9b2d6c1e-answer-0002".into()), approval: None,
+                idempotency_key: IdempotencyKey("9b2d6c1e-answer-0002".into()),
+                approval: None,
             },
         ),
         case(
@@ -94,14 +96,16 @@ pub fn cases() -> Vec<Case> {
                 answer: AttentionAnswer::Text(TextAnswer {
                     text: "develop に向けてください".into(),
                 }),
-                idempotency_key: IdempotencyKey("9b2d6c1e-answer-0003".into()), approval: None,
+                idempotency_key: IdempotencyKey("9b2d6c1e-answer-0003".into()),
+                approval: None,
             },
         ),
         case(
             "answer_request_dismiss",
             AnswerRequest {
                 answer: AttentionAnswer::Dismiss(DismissAnswer { reason: None }),
-                idempotency_key: IdempotencyKey("9b2d6c1e-answer-0004".into()), approval: None,
+                idempotency_key: IdempotencyKey("9b2d6c1e-answer-0004".into()),
+                approval: None,
             },
         ),
         case(
@@ -111,7 +115,8 @@ pub fn cases() -> Vec<Case> {
                     indexes: vec![0],
                     edits: Some("題は「12月の変更」にする".into()),
                 }),
-                idempotency_key: IdempotencyKey("9b2d6c1e-answer-0005".into()), approval: None,
+                idempotency_key: IdempotencyKey("9b2d6c1e-answer-0005".into()),
+                approval: None,
             },
         ),
         case(
@@ -124,7 +129,8 @@ pub fn cases() -> Vec<Case> {
                     ),
                     edited_risk: None,
                 }),
-                idempotency_key: IdempotencyKey("9b2d6c1e-answer-0006".into()), approval: None,
+                idempotency_key: IdempotencyKey("9b2d6c1e-answer-0006".into()),
+                approval: None,
             },
         ),
         case(
@@ -147,7 +153,7 @@ pub fn cases() -> Vec<Case> {
         case(
             "attention_item_approval_not_sent",
             approval(Some(ApprovalDelivery {
-                state: ApprovalDeliveryState::NotSent,
+                state: delivery_states::NOT_SENT.into(),
                 reason: Some("entry_error:stale_generation".into()),
             })),
         ),
@@ -360,7 +366,6 @@ fn incomplete_packet() -> AttentionItem {
     item
 }
 
-/// 入力を直して許可できる権限の確認と、許可すると起きること。
 /// 版を確かめて答える権限の確認（#90）。`delivery` があれば、答えたあと。
 fn approval(delivery: Option<ApprovalDelivery>) -> AttentionItem {
     let mut item = permission_attention();
@@ -381,13 +386,17 @@ fn approval(delivery: Option<ApprovalDelivery>) -> AttentionItem {
         permission.approval = Some(ApprovalOffer {
             generation: "4f0c2a7e-1111-4222-8333-944455556666".into(),
             fingerprint: "sha256:0f1e2d3c".into(),
-            choices: vec![ApprovalChoice::AllowOnce, ApprovalChoice::Deny],
+            choices: vec![
+                ApprovalChoice::AllowOnce.name().into(),
+                ApprovalChoice::Deny.name().into(),
+            ],
             delivery,
         });
     }
     item
 }
 
+/// 入力を直して許可できる権限の確認と、許可すると起きること。
 fn editable_permission() -> AttentionItem {
     let mut item = permission_attention();
     let input = "{\"file_path\":\"Cargo.toml\",\"old_string\":\"edition = \\\"2021\\\"\",\"new_string\":\"edition = \\\"2024\\\"\"}";

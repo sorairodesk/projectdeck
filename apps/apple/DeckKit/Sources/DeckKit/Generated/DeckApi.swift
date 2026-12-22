@@ -831,8 +831,8 @@ public enum AttentionAnswer: Codable, Sendable, Equatable, Hashable {
 
 /// 権限の確認で選べる答え。
 /// 
-/// 前の版のクライアント（Swift のアプリ）が応答の全体を読めなくなるので、値は減らさず、足すときは
-/// クライアントを先に合わせる。
+/// 答えの側（[`ApprovalRef`]）だけがこの enum を使う。応答の側（[`ApprovalOffer::choices`]）は文字列にして、
+/// 値が増えても前の版のアプリが状態の全体を読めるようにする。
 public enum ApprovalChoice: String, Codable, Sendable, Equatable, Hashable {
 	/// 今回だけ許可する。
 	case allowOnce = "allow_once"
@@ -926,25 +926,14 @@ public struct ApiError: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
-/// [`ApprovalDelivery`] の段階。値を足すときの決まりは [`ApprovalChoice`] と同じ。
-public enum ApprovalDeliveryState: String, Codable, Sendable, Equatable, Hashable {
-	/// 渡している途中。
-	case pending
-	/// エージェントに渡した。実行したかは別。
-	case written
-	/// 渡していない。
-	case notSent = "not_sent"
-	/// 渡ったか分からない。操作が途中まで行われた可能性がある。
-	case unknown
-}
-
 /// 確定した答えを、エージェントに渡せたか。
 public struct ApprovalDelivery: Codable, Sendable, Equatable, Hashable {
-	public let state: ApprovalDeliveryState
+	/// 段階（[`delivery_states`]）。知らない値は `unknown` と同じに扱う。
+	public let state: String
 	/// 渡していない・分からない理由の名前。画面の文ではない。
 	public let reason: String?
 
-	public init(state: ApprovalDeliveryState, reason: String?) {
+	public init(state: String, reason: String?) {
 		self.state = state
 		self.reason = reason
 	}
@@ -956,12 +945,13 @@ public struct ApprovalOffer: Codable, Sendable, Equatable, Hashable {
 	public let generation: String
 	/// 見せている内容の指紋。
 	public let fingerprint: String
-	/// 選べる答え。ここにないものは出さず、送っても断られる。
-	public let choices: [ApprovalChoice]
+	/// 選べる答え（[`ApprovalChoice::name`]）。ここにないものは出さず、送っても断られる。知らない名前は
+	/// 出さない。
+	public let choices: [String]
 	/// 答えをエージェントに渡せたか。答える前は省く。
 	public let delivery: ApprovalDelivery?
 
-	public init(generation: String, fingerprint: String, choices: [ApprovalChoice], delivery: ApprovalDelivery?) {
+	public init(generation: String, fingerprint: String, choices: [String], delivery: ApprovalDelivery?) {
 		self.generation = generation
 		self.fingerprint = fingerprint
 		self.choices = choices

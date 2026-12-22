@@ -73,26 +73,6 @@
       ],
       "type": "object"
     },
-    "ApprovalChoice": {
-      "description": "権限の確認で選べる答え。\n\n前の版のクライアント（Swift のアプリ）が応答の全体を読めなくなるので、値は減らさず、足すときは\nクライアントを先に合わせる。",
-      "oneOf": [
-        {
-          "const": "allow_once",
-          "description": "今回だけ許可する。",
-          "type": "string"
-        },
-        {
-          "const": "deny",
-          "description": "断る。エージェントは続ける。",
-          "type": "string"
-        },
-        {
-          "const": "cancel",
-          "description": "断って、今のターンを止める。",
-          "type": "string"
-        }
-      ]
-    },
     "ApprovalDelivery": {
       "description": "確定した答えを、エージェントに渡せたか。",
       "properties": {
@@ -104,7 +84,8 @@
           ]
         },
         "state": {
-          "$ref": "#/$defs/ApprovalDeliveryState"
+          "description": "段階（[`delivery_states`]）。知らない値は `unknown` と同じに扱う。",
+          "type": "string"
         }
       },
       "required": [
@@ -112,38 +93,13 @@
       ],
       "type": "object"
     },
-    "ApprovalDeliveryState": {
-      "description": "[`ApprovalDelivery`] の段階。値を足すときの決まりは [`ApprovalChoice`] と同じ。",
-      "oneOf": [
-        {
-          "const": "pending",
-          "description": "渡している途中。",
-          "type": "string"
-        },
-        {
-          "const": "written",
-          "description": "エージェントに渡した。実行したかは別。",
-          "type": "string"
-        },
-        {
-          "const": "not_sent",
-          "description": "渡していない。",
-          "type": "string"
-        },
-        {
-          "const": "unknown",
-          "description": "渡ったか分からない。操作が途中まで行われた可能性がある。",
-          "type": "string"
-        }
-      ]
-    },
     "ApprovalOffer": {
       "description": "権限の確認に添える、今の版と選べる答え（[`crate::PermissionRequest::approval`]）。",
       "properties": {
         "choices": {
-          "description": "選べる答え。ここにないものは出さず、送っても断られる。",
+          "description": "選べる答え（[`ApprovalChoice::name`]）。ここにないものは出さず、送っても断られる。知らない名前は\n出さない。",
           "items": {
-            "$ref": "#/$defs/ApprovalChoice"
+            "type": "string"
           },
           "type": "array"
         },

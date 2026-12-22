@@ -65,6 +65,12 @@ thread_local! {
     static RECEIPT: ArcRwSignal<Option<Receipt>> = ArcRwSignal::new(None);
     /// 知らせの通し番号。あとから出した知らせを、前の知らせの片付けで消さないために使う。
     static RECEIPT_SERIAL: Cell<u64> = const { Cell::new(0) };
+    /// 中身が変わったので答え直してもらう判断待ち（#90）。中身が替わると回答の欄は作り直されるので、欄の外に持つ。
+    static ASK_AGAIN: ArcRwSignal<HashSet<AttentionId>> = ArcRwSignal::new(HashSet::new());
+}
+
+fn ask_again() -> ArcRwSignal<HashSet<AttentionId>> {
+    ASK_AGAIN.with(Clone::clone)
 }
 
 /// 答え終えた知らせを出しておく時間（ミリ秒）。「閉じる」でも消せる。
@@ -518,6 +524,7 @@ impl Sending {
         let ask = self.ask.get_value();
         self.busy.set(true);
         self.error.set(None);
+        ask_again().maybe_update(|ids| ids.remove(&id));
         explained::clear_error(&id);
         spawn_local(async move {
             // 送っている間に画面から消えることがある（出来事が先に届いた場合）。
@@ -532,24 +539,27 @@ impl Sending {
                     // 断りの文ではなく、選べない理由と取り下げて聞き直す道を欄の中に出す。
                     self.rollback.try_set(true);
                 }
-                Err(failure) => {
-                    let reason = if answer::asks_fresh_answer(&failure) {
-                        // 前の中身に答えた鍵は使い回さない。
-                        self.sent.try_update_value(SentAnswer::clear);
-                        answer::FRESH_ANSWER_TEXT.to_owned()
+                Err(failure) if answer::asks_fresh_answer(&failure) => {
+                    // 前の中身に答えた鍵は使い回さない。
+                    self.sent.try_update_value(SentAnswer::clear);
+                    if is_open(&id) == Some(false) {
+                        let why = answer::CHANGED_THEN_CLOSED_TEXT;
+                        show_receipt(id.clone(), answer::receipt_failed_text(&ask, why), false);
                     } else {
-                        failure.to_string()
-                    };
+                        ask_again().maybe_update(|ids| ids.insert(id.clone()));
+                    }
+                }
+                Err(failure) => {
                     // 送っている間に判断待ちが閉じて回答の欄が消えていると、欄の中の理由は見えない。
                     // そのときは欄の外の知らせで、届かなかったことを伝える。
                     if is_open(&id) == Some(false) {
                         show_receipt(
                             id.clone(),
-                            answer::receipt_failed_text(&ask, &reason),
+                            answer::receipt_failed_text(&ask, &failure.to_string()),
                             false,
                         );
                     }
-                    drop(self.error.try_set(Some(reason)));
+                    drop(self.error.try_set(Some(failure.to_string())));
                 }
             }
             self.busy.try_set(false);
@@ -573,6 +583,14 @@ pub fn AnswerPanel(
         done: RwSignal::new(false),
         error: RwSignal::new(None),
         rollback: RwSignal::new(answer::refuses_choice(&item)),
+    };
+    let again = {
+        let (ids, id) = (ask_again(), item.id.clone());
+        move || {
+            ids.with(|ids| ids.contains(&id)).then(|| {
+                view! { <p class="notice notice-amber" role="alert">{answer::FRESH_ANSWER_TEXT}</p> }
+            })
+        }
     };
     let body = match &item.permission {
         Some(request) if item.kind == AttentionKind::Permission => {
@@ -604,6 +622,7 @@ pub fn AnswerPanel(
     };
     view! {
         <div class="answer">
+            {again}
             {body}
             {move || sending.done.get().then(|| view! { <p class="hint" role="status">"回答しました。"</p> })}
             {move || sending.error.get().map(|message| view! { <p class="notice notice-error" role="alert">{message}</p> })}

@@ -288,9 +288,11 @@ pub fn asks_fresh_answer(error: &ClientError) -> bool {
     matches!(error, ClientError::Api(error) if error.asks_fresh_answer())
 }
 
-/// [`asks_fresh_answer`] のときに出す文。新しい中身は、出来事のストリームで届いてカードが替わる。
+/// [`asks_fresh_answer`] のときに出す文。新しい中身は出来事のストリームで届き、行も作り直す（[`row_key`]）。
 pub const FRESH_ANSWER_TEXT: &str =
     "確認の中身が変わったので、この答えは使っていません。新しい内容を見て、答え直してください。";
+/// [`asks_fresh_answer`] で断られ、判断待ちがもう閉じていたときの文。
+pub const CHANGED_THEN_CLOSED_TEXT: &str = "確認の中身が変わり、そのあと閉じました";
 
 /// 差分の見本の見出し。長くて切ったもの、一致をすべて置き換えるものはそう添える。
 pub fn diff_head(diff: &deck_api::DiffPreview) -> String {
@@ -956,10 +958,15 @@ pub fn shows_live_question(item: &AttentionItem) -> bool {
 }
 
 /// 判断待ちの行を並べるときのキー。`<For>` は同じキーの行を作り直さず、行は作ったときの判断待ちを持ち続ける
-/// ので、ID だけでは正式パックの印が変わっても前の表示が残る。書きかけの答えを消さないよう、行が変わる項目は
-/// ほかに足さない。
-pub fn row_key(item: &AttentionItem) -> (AttentionId, bool) {
-    (item.id.clone(), shows_live_question(item))
+/// ので、ID だけでは正式パックの印や、版を確かめて答える確認（#90）の中身が変わっても前の表示が残る。古い中身を
+/// 見て答えさせないよう、その2つでだけ作り直す。書きかけの答えを消さないよう、行が変わる項目はほかに足さない。
+pub fn row_key(item: &AttentionItem) -> (AttentionId, bool, Option<(String, String)>) {
+    let version = item
+        .permission
+        .as_ref()
+        .and_then(|request| request.approval.as_ref())
+        .map(|offer| (offer.generation.clone(), offer.fingerprint.clone()));
+    (item.id.clone(), shows_live_question(item), version)
 }
 
 /// 一覧・合流・読み上げの1行の名前。ライブの問いを出してよい行は問い（`display.title`、なければ `ask`）、
@@ -1527,6 +1534,33 @@ mod tests {
         let mut off = decision.clone();
         off.display.as_mut().unwrap().explained = Some(false);
         assert!(shows_live_question(&off));
+    }
+
+    #[test]
+    fn a_row_key_changes_with_the_version_of_an_approval() {
+        let versioned = |generation: &str, fingerprint: &str, choices: &[&str]| {
+            let mut item = item(&[], false, None);
+            item.permission = Some(PermissionRequest {
+                request_id: "r".into(),
+                tool_name: "Bash".into(),
+                tool_use_id: None,
+                block_id: None,
+                input_preview: "ls".into(),
+                truncation: None,
+                blocked_path: None,
+                approval: Some(deck_api::ApprovalOffer {
+                    generation: generation.into(),
+                    fingerprint: fingerprint.into(),
+                    choices: choices.iter().map(|c| (*c).into()).collect(),
+                    delivery: None,
+                }),
+            });
+            row_key(&item)
+        };
+        let first = versioned("g1", "f1", &["allow_once", "deny"]);
+        assert_eq!(first, versioned("g1", "f1", &["allow_once", "deny"]));
+        assert_ne!(first, versioned("g1", "f2", &["allow_once", "deny"]));
+        assert_ne!(first, versioned("g2", "f1", &["allow_once", "deny"]));
     }
 
     #[test]

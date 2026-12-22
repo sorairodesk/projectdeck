@@ -168,6 +168,14 @@ final class AnswerQueueTests: XCTestCase {
             approval_kind: "approval_validation_conflict")
     }
 
+    /// 開いている判断待ちを `ids` だけにした、全体の見本。
+    private func snapshot(open ids: [String]) throws -> FakeTransport.Reply {
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: fixture("state_snapshot")) as? [String: Any])
+        object["attention"] = try ids.map { try JSONSerialization.jsonObject(with: reply($0)) }
+        return .status(200, try JSONSerialization.data(withJSONObject: object))
+    }
+
     func testAChangedApprovalIsNotSentAgainOnItsOwn() async throws {
         let fresh = QueuedAnswerOutcome.rejected(reason: ApprovalRefusal.freshAnswerText)
         XCTAssertEqual(QueuedAnswerOutcome.of(DeckClientError.api(approvalChanged())), fresh)
@@ -186,7 +194,7 @@ final class AnswerQueueTests: XCTestCase {
         let changed = FakeTransport.Reply.status(503, try DeckJSON.encoder().encode(approvalChanged()))
         let transport = FakeTransport([
             .failure(.notConnectedToInternet), .failure(.notConnectedToInternet), changed,
-            .status(200, try reply("att-b")),
+            try snapshot(open: ["att-a", "att-b"]), .status(200, try reply("att-b")), .status(200, try reply("att-a")),
         ])
         let model = model(transport)
         let choice = AttentionAnswer.choice(ChoiceAnswer(indexes: [1], edits: nil))
@@ -196,12 +204,48 @@ final class AnswerQueueTests: XCTestCase {
         XCTAssertTrue(emptied)
         XCTAssertEqual(model.undeliveredAnswers.map(\.attention), ["att-a"])
         XCTAssertEqual(model.undeliveredAnswers.map(\.reason), [ApprovalRefusal.freshAnswerText])
+        // カードを取り直している
+        XCTAssertEqual(model.state?.attention.map(\.id), ["att-a"])
+
+        // 答え直して通ったら、知らせも消える
+        let answered = await model.answer(try item("att-a"), with: choice)
+        XCTAssertTrue(answered)
+        XCTAssertTrue(model.undeliveredAnswers.isEmpty)
+    }
+
+    func testAChangedApprovalThatHasClosedDoesNotAskAgain() async throws {
+        let changed = FakeTransport.Reply.status(503, try DeckJSON.encoder().encode(approvalChanged()))
+        let model = model(FakeTransport([changed, try snapshot(open: [])]))
+        let refused = await model.answer(try item("att-a"), with: .choice(ChoiceAnswer(indexes: [1], edits: nil)))
+        XCTAssertFalse(refused)
+        XCTAssertEqual(model.notice, ApprovalRefusal.changedThenClosedText)
+    }
+
+    func testThePermissionViewIsRebuiltOnlyWhenAVersionedApprovalChanges() throws {
+        let plain = PermissionRequest(
+            request_id: "r", tool_name: "Bash", tool_use_id: nil, block_id: nil, input_preview: "ls",
+            truncation: nil, blocked_path: nil, approval: nil)
+        XCTAssertEqual(ApprovalRefusal.viewVersion(plain), "")
+
+        let open = try DeckJSON.decoder().decode(AttentionItem.self, from: fixture("attention_item_approval_open"))
+        let request = try XCTUnwrap(open.permission)
+        let offer = try XCTUnwrap(request.approval)
+        XCTAssertEqual(offer.choices, ["allow_once", "deny"])
+        let changed = PermissionRequest(
+            request_id: request.request_id, tool_name: request.tool_name, tool_use_id: nil, block_id: nil,
+            input_preview: request.input_preview, truncation: nil, blocked_path: nil,
+            approval: ApprovalOffer(
+                generation: offer.generation, fingerprint: "another", choices: offer.choices, delivery: nil))
+        XCTAssertNotEqual(ApprovalRefusal.viewVersion(request), ApprovalRefusal.viewVersion(changed))
+
+        let failure = try DeckJSON.decoder().decode(ApiError.self, from: fixture("api_error_approval_changed"))
+        XCTAssertTrue(ApprovalRefusal.asksFreshAnswer(DeckClientError.api(failure)))
     }
 
     func testAnsweringAgainAfterAChangedApprovalUsesANewKey() async throws {
         let changed = FakeTransport.Reply.status(503, try DeckJSON.encoder().encode(approvalChanged()))
         let transport = FakeTransport([
-            changed, .status(200, try fixture("state_snapshot")), .status(200, try reply("att-a")),
+            changed, try snapshot(open: ["att-a"]), .status(200, try reply("att-a")),
         ])
         let model = model(transport)
         let choice = AttentionAnswer.choice(ChoiceAnswer(indexes: [1], edits: nil))
@@ -209,8 +253,7 @@ final class AnswerQueueTests: XCTestCase {
         XCTAssertFalse(refused)
         XCTAssertEqual(model.notice, ApprovalRefusal.freshAnswerText)
         XCTAssertTrue(model.answerQueue.isEmpty)
-        // カードを取り直している
-        XCTAssertNotNil(model.state)
+        XCTAssertEqual(model.state?.attention.map(\.id), ["att-a"])
 
         let answered = await model.answer(try item("att-a"), with: choice)
         XCTAssertTrue(answered)

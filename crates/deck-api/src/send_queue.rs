@@ -13,7 +13,7 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{CoordinatorId, SessionId, Timestamp};
+use crate::{CoordinatorId, IdempotencyKey, SessionId, Timestamp};
 
 /// 順番待ちにためた発言の ID。サービスが作る。
 #[derive(
@@ -65,13 +65,20 @@ pub struct UpdateQueuedMessageRequest {
     pub text: String,
 }
 
+/// 渡せなかった発言を、もう一度送る（#90）。書き直しと違って値の置き換えではないので、通信の都合で同じ要求が
+/// 二度届いても2回渡さないよう、鍵を持つ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResendQueuedMessageRequest {
+    pub idempotency_key: IdempotencyKey,
+}
+
 /// 順番待ちのパス。どれも本文と応答は JSON。
 ///
 /// - `GET` [`queue_paths::session`] → [`QueuedMessageList`]。セッションへ送って、まだ渡していない発言。
 /// - `GET` [`queue_paths::coordinator`] → [`QueuedMessageList`]。dot へ送って、まだ渡していない発言。
 /// - `PUT` [`queue_paths::message`]（[`UpdateQueuedMessageRequest`]）→ [`QueuedMessage`]。書き直す。
 /// - `DELETE` [`queue_paths::message`] → [`QueuedMessage`]（取り消した発言）。
-/// - `POST` [`queue_paths::resend`]（本文なし）→ [`QueuedMessage`]。`rejected` か `unknown` の発言を、
+/// - `POST` [`queue_paths::resend`]（[`ResendQueuedMessageRequest`]）→ [`QueuedMessage`]。`rejected` か `unknown` の発言を、
 ///   もう一度送る（#90）。今のサービスにはまだない。
 ///
 /// 書き直しと取り消しは、もう渡したか取り消した発言には `not_found` を返す。送るのは今までどおり
