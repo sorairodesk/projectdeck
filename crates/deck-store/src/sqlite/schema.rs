@@ -944,7 +944,7 @@ CREATE TABLE attention_pressure_policy (
     needs_reconfirm INTEGER NOT NULL,
     blocked_l1 INTEGER NOT NULL,
     blocked_l2 INTEGER NOT NULL,
-    confirmed_hold_limit INTEGER,
+    checked_hold_limit INTEGER,
     since_l1 INTEGER,
     since_l2 INTEGER,
     since_l3 INTEGER,

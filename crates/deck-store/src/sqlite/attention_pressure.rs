@@ -115,7 +115,7 @@ fn record(row: &Row<'_>) -> Result<PressureRecord, StoreError> {
         needs_hold_limit_confirmation: row.get::<_, i64>("needs_reconfirm")? != 0,
         blocked_l1: row.get::<_, i64>("blocked_l1")? != 0,
         blocked_l2: row.get::<_, i64>("blocked_l2")? != 0,
-        confirmed_hold_limit: number(row, "confirmed_hold_limit")?,
+        checked_hold_limit: number(row, "checked_hold_limit")?,
         since: [
             since(row, "since_l1")?,
             since(row, "since_l2")?,
@@ -126,7 +126,7 @@ fn record(row: &Row<'_>) -> Result<PressureRecord, StoreError> {
 
 const COLUMNS: &str = "generation, mode, l1_trigger, l1_release, l1_source, l2_trigger, l2_release,
     l2_source, l3_release, l3_source, max_concurrent, needs_reconfirm, blocked_l1, blocked_l2,
-    confirmed_hold_limit, since_l1, since_l2, since_l3";
+    checked_hold_limit, since_l1, since_l2, since_l3";
 
 fn write_record(
     tx: &Transaction<'_>,
@@ -139,7 +139,7 @@ fn write_record(
     tx.execute(
         "INSERT INTO attention_pressure_policy(project, generation, mode, l1_trigger, l1_release,
              l1_source, l2_trigger, l2_release, l2_source, l3_release, l3_source, max_concurrent,
-             needs_reconfirm, blocked_l1, blocked_l2, confirmed_hold_limit, since_l1, since_l2,
+             needs_reconfirm, blocked_l1, blocked_l2, checked_hold_limit, since_l1, since_l2,
              since_l3, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
              ?20)
@@ -151,7 +151,7 @@ fn write_record(
              l3_release = excluded.l3_release, l3_source = excluded.l3_source,
              max_concurrent = excluded.max_concurrent, needs_reconfirm = excluded.needs_reconfirm,
              blocked_l1 = excluded.blocked_l1, blocked_l2 = excluded.blocked_l2,
-             confirmed_hold_limit = excluded.confirmed_hold_limit,
+             checked_hold_limit = excluded.checked_hold_limit,
              since_l1 = excluded.since_l1, since_l2 = excluded.since_l2,
              since_l3 = excluded.since_l3, updated_at = excluded.updated_at",
         params![
@@ -170,7 +170,7 @@ fn write_record(
             r.needs_hold_limit_confirmation,
             r.blocked_l1,
             r.blocked_l2,
-            r.confirmed_hold_limit,
+            r.checked_hold_limit,
             secs(r.since[0]),
             secs(r.since[1]),
             secs(r.since[2]),
@@ -332,7 +332,7 @@ mod tests {
             needs_hold_limit_confirmation: true,
             blocked_l1: false,
             blocked_l2: true,
-            confirmed_hold_limit: Some(6),
+            checked_hold_limit: Some(6),
             since: [Some(at(100)), None, Some(at(300))],
         }
     }

@@ -100,7 +100,7 @@ fn if_match_holds(header: &str, current: &str) -> bool {
         .any(|tag| tag == "*" || tag == current)
 }
 
-/// 前の版が旧上限だけを変えていれば（確認した上限と今の実効旧上限が違う）、互換処理を掛けた状態を返す。
+/// 前の版が旧上限だけを変えていれば（検査した上限と今の実効旧上限が違う）、互換処理を掛けた状態を返す。
 /// 世代は1つ進める。保存はしない（GET は書かずに、この結果だけを返す）。
 fn detected_record(record: &PressureRecord, hold_limit: u32) -> Option<PressureRecord> {
     let mut next = detect_foreign_limit_change(record, hold_limit)?;
@@ -118,7 +118,7 @@ fn foreign_limit_change(
     now: Timestamp,
 ) -> Option<(PressureRecord, PressureAudit)> {
     let next = detected_record(stored, hold_limit)?;
-    let confirmed = stored.confirmed_hold_limit.unwrap_or(hold_limit);
+    let checked = stored.checked_hold_limit.unwrap_or(hold_limit);
     let audit = PressureAudit {
         at: now,
         project: project.clone(),
@@ -126,7 +126,7 @@ fn foreign_limit_change(
         principal: SERVICE_PRINCIPAL.into(),
         generation: next.generation,
         detail: format!(
-            "前の版で変わった上限を検出（確認した上限 {confirmed}、今の実効旧上限 {hold_limit}）"
+            "前の版で変わった上限を検出（検査した上限 {checked}、今の実効旧上限 {hold_limit}）"
         ),
     };
     Some((next, audit))

@@ -2623,3 +2623,163 @@ async fn a_put_without_changes_still_saves_the_detection_and_a_legacy_post_saves
         ]
     );
 }
+
+// ---- #272 修正（Codex 第2回 P1-1）：確認値を送らない設定でも、前の版による上限の変更を見つける ----
+
+fn fresh_location() -> (tempfile::TempDir, StoreLocation) {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    (dir, location)
+}
+
+/// 確認値なしの PUT を保存し、保存後の世代を返す。
+async fn save_without_confirmation(
+    location: &StoreLocation,
+    edit: impl FnOnce(&mut SetPressurePolicyRequest),
+) -> u64 {
+    let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+    h.service.poll_works().unwrap();
+    apply(&h, &with(Mode::Observe, "u", edit)).await;
+    generation(&h).await
+}
+
+/// 前の版（V41）が旧上限だけを変える。
+fn older_version_sets_hold_limit(location: &StoreLocation, hold: u32) {
+    let mut previous = SqliteStore::create_up_to_version(location.clone(), 41).unwrap();
+    previous
+        .set_attention_limit(&project(), Some((hold, None)), at(T0))
+        .unwrap();
+}
+
+fn stored_record(location: &StoreLocation) -> PressureRecord {
+    SqliteStore::open(location.clone())
+        .unwrap()
+        .pressure_record(&project())
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_hold_limit_lowered_by_an_older_version_is_found_even_without_a_confirmed_value() {
+    let (_dir, location) = fresh_location();
+    let saved = save_without_confirmation(&location, |r| {
+        r.l3_release_below_or_at = Patch::Value(7);
+    })
+    .await;
+    older_version_sets_hold_limit(&location, 5);
+
+    {
+        let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+        h.service.poll_works().unwrap();
+        let (snap, _) = snapshot(&h).await;
+        assert!(snap.needs_hold_limit_confirmation, "再確認待ちになる");
+        assert_eq!(snap.config_generation, saved + 1);
+        assert_eq!(snap.policy.l3.release_below_or_at, None);
+        let p = pressure(&h).await;
+        assert_eq!(p.config_generation, saved + 1);
+        assert_eq!(reason(&p, ReasonCode::HoldLimitChangedReconfirm).len(), 1);
+    }
+    assert_eq!(stored_record(&location).generation, saved, "GET は書かない");
+    {
+        let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+        h.service.poll_works().unwrap();
+        tick(&h);
+        tick(&h);
+        assert_eq!(
+            generation(&h).await,
+            saved + 1,
+            "見回りで保存され、同じ世代"
+        );
+    }
+    let record = stored_record(&location);
+    assert_eq!(record.generation, saved + 1);
+    assert!(record.needs_hold_limit_confirmation);
+}
+
+#[tokio::test]
+async fn stages_at_or_above_a_hold_limit_lowered_by_an_older_version_are_blocked_without_a_confirmed_value()
+ {
+    let (_dir, location) = fresh_location();
+    save_without_confirmation(&location, |r| {
+        r.l1_trigger = Patch::Value(3);
+        r.l2_trigger = Patch::Value(6);
+    })
+    .await;
+    older_version_sets_hold_limit(&location, 6);
+
+    let h = harness_with(SqliteStore::open(location).unwrap());
+    h.service.poll_works().unwrap();
+    let (snap, _) = snapshot(&h).await;
+    assert_eq!(snap.blocked_stages, [Stage::L2]);
+    assert!(snap.needs_hold_limit_confirmation);
+}
+
+#[tokio::test]
+async fn a_second_change_by_an_older_version_while_waiting_for_reconfirmation_blocks_stages_again()
+{
+    let (_dir, location) = fresh_location();
+    let saved = save_without_confirmation(&location, |r| {
+        r.l1_trigger = Patch::Value(3);
+        r.l2_trigger = Patch::Value(6);
+    })
+    .await;
+    // 1回目：L2 の発火値より上に上げる。検出を見回りが保存する（再確認待ち）。
+    older_version_sets_hold_limit(&location, 8);
+    {
+        let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+        h.service.poll_works().unwrap();
+        tick(&h);
+        let (snap, _) = snapshot(&h).await;
+        assert!(snap.needs_hold_limit_confirmation && snap.blocked_stages.is_empty());
+        assert_eq!(snap.config_generation, saved + 1);
+    }
+    // 2回目：再確認の前に、前の版が L2 の発火値以下へ下げる。
+    older_version_sets_hold_limit(&location, 6);
+    let h = harness_with(SqliteStore::open(location).unwrap());
+    h.service.poll_works().unwrap();
+    let (snap, _) = snapshot(&h).await;
+    assert_eq!(snap.blocked_stages, [Stage::L2], "無効印が付き直る");
+    assert_eq!(snap.config_generation, saved + 2);
+    tick(&h);
+    assert_eq!(generation(&h).await, saved + 2, "保存しても同じ世代");
+}
+
+#[tokio::test]
+async fn the_checked_hold_limit_is_kept_by_put_legacy_post_and_patrol_and_is_not_part_of_the_generation()
+ {
+    let (_dir, location) = fresh_location();
+    let saved = save_without_confirmation(&location, |r| r.l1_trigger = Patch::Value(5)).await;
+    assert_eq!(stored_record(&location).checked_hold_limit, Some(10));
+    // 実効旧上限が変わらない旧 POST（日次の目安だけ）と見回りは、値を保ち、世代は旧欄の変更の分だけ進む。
+    {
+        let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+        h.service.poll_works().unwrap();
+        legacy(&h, Some(10), Some(4), "d").await;
+        tick(&h);
+        assert_eq!(generation(&h).await, saved + 1);
+    }
+    assert_eq!(stored_record(&location).checked_hold_limit, Some(10));
+    // 実効旧上限が変わる旧 POST は、互換処理後の実効旧上限を残す。
+    {
+        let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+        h.service.poll_works().unwrap();
+        legacy(&h, Some(7), Some(4), "e").await;
+    }
+    assert_eq!(stored_record(&location).checked_hold_limit, Some(7));
+    // 本体に変更のない PUT は、世代を進めない。
+    let before = stored_record(&location).generation;
+    let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+    h.service.poll_works().unwrap();
+    let (_, tag) = snapshot(&h).await;
+    assert_eq!(
+        put(&h, Some(&tag), &with(Mode::Observe, "same", |_| {}))
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(stored_record(&location).generation, before);
+}
