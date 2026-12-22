@@ -1,10 +1,11 @@
 //! 表示の速さ（`perf`、#243③）。Web の画面の操作ごとの p50・p95・最大と、p95 の目標（予算）を超えた
 //! 操作をターミナルで見る。`GET /v2/perf` をそのまま読む。
 //!
-//! 目標は Web の画面だけが持つ（deck-web の `src/perf_budget.rs`。API には載せない決め）ので、ここに
-//! 同じ表を写す。変えるときは両方を変える。目標の決め方と出典は `perf_budget.rs` に書いてある。
+//! 目標・表示名・判定に要る回数は deck-api の [`PerfOp::budget_ms`](deck_api::PerfOp::budget_ms)・
+//! [`PerfOp::label`](deck_api::PerfOp::label)・[`PERF_MIN_COUNT`] を読む（Web の画面とサービスの週に
+//! 1回の見張りと同じ表、#689）。決めた理由は deck-api の `perf.rs` の説明。
 
-use deck_api::{PERF_PATH, PerfOp, PerfOpStats, PerfReport};
+use deck_api::{PERF_MIN_COUNT, PERF_PATH, PerfOpStats, PerfReport};
 
 use crate::http::get_json;
 use crate::{CliError, Endpoint, args};
@@ -12,15 +13,6 @@ use crate::{CliError, Endpoint, args};
 pub const PERF_USAGE: &str = "deck-cli perf [--days <日数>] [--json] [--server <URL>]
     Web の画面の表示の速さ（操作ごとの p50・p95・最大）を、p95 の目標を超えたものから出す。
     日数は既定 7、上限 30。--json は集計の JSON をそのまま出す（目標は入らない）。";
-
-/// 起動の目標（ミリ秒）。
-const STARTUP_BUDGET_MS: u32 = 2_000;
-/// 探す（打ってから結果が描かれるまで）の目標（ミリ秒）。
-const SEARCH_BUDGET_MS: u32 = 200;
-/// 画面を開くときの目標（ミリ秒）。
-const PAGE_BUDGET_MS: u32 = 1_000;
-/// これより少ない回数しか記録がない操作は、p95 が当てにならないので判定しない。
-const MIN_COUNT: u32 = 20;
 
 /// `perf` の内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,45 +61,6 @@ pub fn fetch_perf(cmd: &PerfCommand) -> Result<PerfReport, CliError> {
     get_json(&cmd.server, &path)
 }
 
-/// 操作の p95 の目標（ミリ秒）。
-pub fn perf_budget_ms(op: PerfOp) -> u32 {
-    match op {
-        PerfOp::Startup => STARTUP_BUDGET_MS,
-        PerfOp::SearchResults => SEARCH_BUDGET_MS,
-        _ => PAGE_BUDGET_MS,
-    }
-}
-
-/// 操作の表示名（Web の表と同じ）。
-pub fn perf_label(op: PerfOp) -> &'static str {
-    match op {
-        PerfOp::Startup => "起動",
-        PerfOp::SearchResults => "探す（結果が出るまで）",
-        PerfOp::Home => "企画の一覧",
-        PerfOp::Attention => "判断待ち",
-        PerfOp::AttentionItem => "判断待ち1件",
-        PerfOp::Works => "作業の看板",
-        PerfOp::Reading => "Issue と PR の一覧",
-        PerfOp::Work => "Issue と PR",
-        PerfOp::Threads => "スレッドの一覧",
-        PerfOp::Thread => "スレッド",
-        PerfOp::Agents => "Agent",
-        PerfOp::Session => "セッションの会話",
-        PerfOp::Ideas => "Idea",
-        PerfOp::Timeline => "全体の流れ",
-        PerfOp::ProjectSettings => "企画の設定",
-        PerfOp::Dot => "dot との会話",
-        PerfOp::Activity => "動き",
-        PerfOp::History => "進捗",
-        PerfOp::Load => "稼働状況",
-        PerfOp::Models => "モデルと推論",
-        PerfOp::Notifications => "通知",
-        PerfOp::Docs => "書類",
-        PerfOp::Search => "探す（画面を開く）",
-        PerfOp::QuickReplies => "定型文",
-    }
-}
-
 /// 目標と比べた結果。並べる順（超えたものが先）でもある。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Verdict {
@@ -117,9 +70,9 @@ enum Verdict {
 }
 
 fn verdict(stats: &PerfOpStats) -> Verdict {
-    if stats.count < MIN_COUNT {
+    if stats.count < PERF_MIN_COUNT {
         Verdict::Few
-    } else if stats.p95_ms > perf_budget_ms(stats.op) {
+    } else if stats.p95_ms > stats.op.budget_ms() {
         Verdict::Over
     } else {
         Verdict::Within
@@ -154,9 +107,9 @@ pub fn perf_lines(report: &PerfReport) -> Vec<String> {
         };
         lines.push(format!(
             "{}　p95 {}（目標 {}）{mark}　p50 {}　最大 {}　{} 回（狭い画面 {}）",
-            perf_label(stats.op),
+            stats.op.label(),
             ms(stats.p95_ms),
-            ms(perf_budget_ms(stats.op)),
+            ms(stats.op.budget_ms()),
             ms(stats.p50_ms),
             ms(stats.max_ms),
             stats.count,
@@ -168,7 +121,7 @@ pub fn perf_lines(report: &PerfReport) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use deck_api::Timestamp;
+    use deck_api::{PerfOp, Timestamp};
 
     use super::*;
 
@@ -207,11 +160,11 @@ mod tests {
 
     #[test]
     fn budgets_match_the_web_table() {
-        assert_eq!(perf_budget_ms(PerfOp::Startup), 2_000);
-        assert_eq!(perf_budget_ms(PerfOp::SearchResults), 200);
+        assert_eq!(PerfOp::Startup.budget_ms(), 2_000);
+        assert_eq!(PerfOp::SearchResults.budget_ms(), 200);
         for op in PerfOp::ALL {
             if !matches!(op, PerfOp::Startup | PerfOp::SearchResults) {
-                assert_eq!(perf_budget_ms(op), 1_000, "{op:?}");
+                assert_eq!(op.budget_ms(), 1_000, "{op:?}");
             }
         }
     }
