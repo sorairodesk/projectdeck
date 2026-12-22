@@ -423,8 +423,8 @@ async function threadReply(context, base, api, gaps) {
   return flow;
 }
 
-/// 看板：列とカードを Tab で移り、カードの畳んだ欄を Enter で開いて閉じる。狭い画面では、列の
-/// 切り替え（タブの並び）を矢印で移る。
+/// 看板：列とカードを Tab で移り、カードの畳んだ欄を Enter で開いて閉じる。狭い画面では、列ごとの
+/// 折りたたみ（details／summary）の見出しに Tab で届き、Enter・Space で開け閉めして、中のカードへ移る。
 async function board(contexts, base, gaps) {
   const { desktop, mobile } = contexts;
   const { page, cdp, errors } = await open(desktop, base, `#/projects/${BOARD_PROJECT}`, '[data-ui="work-card"]');
@@ -451,24 +451,48 @@ async function board(contexts, base, gaps) {
   if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
   await page.close();
 
-  // 狭い画面：列はタブの並びで1つずつ出す。タブの並びは矢印で移るのが決まりの形（WAI-ARIA の tabs）。
-  const narrow = await open(mobile, base, `#/projects/${BOARD_PROJECT}`, '[data-ui="column-switch"]');
+  // 狭い画面：列は1つずつ開く折りたたみ。開いたときは WIP が開いていて、手前の Todo は畳まれている。
+  const narrow = await open(mobile, base, `#/projects/${BOARD_PROJECT}`, 'details[data-ui="column"] > summary');
   const small = new Flow("看板（狭い画面）", narrow.page, narrow.cdp, gaps);
-  const tab = await small.tabTo("列の切り替え", (i) => i.role === "tab");
-  if (tab) {
-    small.step("列の切り替えに入る", true, short(tab));
-    const moved = await small.press("ArrowRight");
-    const arrow = !!moved && moved.role === "tab" && moved.name !== tab.name;
-    if (!small.step("矢印で隣の列へ移る", arrow, short(moved))) {
-      small.gap("not-applied", "列の切り替え（矢印）", "→ で隣のタブへ焦点が移らない");
-      // 矢印が効かなくても、Tab で隣へ移って先を確かめる。
-      await small.tabTo("隣の列（Tab）", (i) => i.role === "tab" && i.name !== tab.name, { max: 3 });
+  const isHead = (i) => i.tag === "summary" && i.card === "" && i.column !== "";
+  // 列が開いているか。画面（open）と読み上げ（expanded）の両方がそろっているときだけ、そのとおりと見る。
+  const shows = async (column, want) => {
+    const dom = await narrow.page.evaluate(
+      (key) => document.querySelector(`details[data-ui="column"][data-ui-key="${key}"]`)?.open ?? null,
+      column,
+    );
+    const now = await small.now();
+    return dom === want && !!now && isHead(now) && now.column === column && now.states.expanded === String(want);
+  };
+  const toggle = async (head, key, want) => {
+    const info = await small.press(key);
+    const ok = await until(2_000, () => shows(head.column, want));
+    const label = `${key} で列を${want ? "開く" : "畳む"}`;
+    if (!small.step(label, ok, `${head.column} ${short(info)}`)) small.gap("not-applied", label);
+    return ok;
+  };
+  const head = await small.tabTo("畳まれた列の見出し", (i) => isHead(i) && i.states.expanded === "false");
+  if (head) {
+    small.step("畳まれた列の見出しに入る", true, `${head.column} ${short(head)}`);
+    await toggle(head, "Enter", true);
+    const card = await small.tabTo("開いた列のカード", (i) => i.card !== "" && i.column === head.column, { max: 5 });
+    if (card) small.step("開いた列のカードへ移る", true, `${card.column} ${short(card)}`);
+    const back = await small.tabTo("列の見出しへ戻る", (i) => isHead(i) && i.column === head.column, { back: true, max: 5 });
+    if (back) {
+      small.step("Shift+Tab で列の見出しへ戻る", true, short(back));
+      await toggle(head, "Space", false);
+      // 畳んだ列のカードには止まらず、次の列の見出しへ進む。
+      const next = await small.press("Tab");
+      const skipped = !!next && isHead(next) && next.column !== head.column;
+      if (!small.step("畳んだ列を飛ばして次の見出しへ移る", skipped, `${next?.column ?? ""} ${short(next)}`)) {
+        small.gap("unreachable", "次の列の見出し", "畳んだ列の次の Tab が、次の列の見出しに止まらない");
+      }
+      if (skipped) {
+        await toggle(next, "Space", true);
+        const other = await small.tabTo("別の列のカード", (i) => i.card !== "" && i.column === next.column, { max: 5 });
+        if (other) small.step("別の列のカードへ移る", true, `${other.column} ${short(other)}`);
+      }
     }
-    const now = await small.press("Enter");
-    const selected = await narrow.page.evaluate(() => document.activeElement?.getAttribute("aria-selected"));
-    if (!small.step("Enter で列を出す", selected === "true", short(now))) small.gap("not-applied", "列の切り替え（Enter）");
-    const card = await small.tabTo("出した列のカード", (i) => i.card !== "");
-    if (card) small.step("出した列のカードへ移る", true, `${card.column} ${short(card)}`);
   }
   if (narrow.errors.length) small.step("ページのエラーがない", false, narrow.errors.join(" / "));
   await narrow.page.close();

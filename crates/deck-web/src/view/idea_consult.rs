@@ -261,7 +261,7 @@ pub fn show_returned_card(
     shared: Shared,
     project: &ProjectId,
     show_more: RwSignal<bool>,
-    picked: RwSignal<Column>,
+    picked: RwSignal<Option<Column>>,
 ) {
     let Some(track) = RETURN_TO.take() else {
         return;
@@ -279,7 +279,7 @@ pub fn show_returned_card(
     if matches!(column, Column::Idea | Column::Done) {
         show_more.set(true);
     }
-    picked.set(column);
+    picked.set(Some(column));
     let from = current_hash();
     spawn_local(async move {
         for _ in 0..CARD_WAIT_TRIES {

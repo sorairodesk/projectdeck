@@ -32,6 +32,24 @@ develop 向けの PR に自動マージを入れたら、`auto-update` ラベル
 - 自分で取り込み直したいときは、ラベルを外します。`hold` ラベルや題の `WIP:` の PR は、ラベルがあっても対象の外です。
 - develop のワークフロー（`.github/workflows/`）の変更を取り込むときなど、GitHub が追いつかせを断ったときは、Actions がラベルを外して PR にそう書きます。そのときはレーンが自分で取り込み直します。
 
+## merge のコミットに署名の行を残さない
+
+squash merge で本文を渡さないと、GitHub が PR のコミットの作者を `Co-authored-by:` として足します。クラウドのセッションのコミットは作者が Claude なので、そのまま入れると develop のコミットに署名の行が残ります。
+
+- **自動マージ：** `auto-merge.yml` が本文を付けます（`.github/scripts/squash_message.py`。署名の行だけを除き、人の `Co-authored-by:` は残します）。本文なしで有効にされたものも付け直しますが、検査がもう通っている PR は、有効にしたその場で入るので間に合いません。
+- **自分で有効にする・merge するとき：** 本文を渡します。
+
+```sh
+python3 .github/scripts/squash_message.py <PR の番号> --repo sorairodesk/projectdeck > /tmp/body.md \
+  && gh pr merge <PR の番号> --auto --squash --body-file /tmp/body.md   # 自動マージを有効にする
+python3 .github/scripts/squash_message.py <PR の番号> --repo sorairodesk/projectdeck > /tmp/body.md \
+  && gh api -X PUT repos/sorairodesk/projectdeck/pulls/<PR の番号>/merge -f merge_method=squash -F commit_message=@/tmp/body.md   # その場で merge する
+```
+
+`gh pr merge` が使えないクラウドのセッションでは、自動マージは `gh api -X PUT repos/sorairodesk/projectdeck/pulls/<PR の番号>/ccr/auto_merge -f merge_method=squash -F commit_message=@/tmp/body.md` で有効にします。
+
+もう入ったコミットは書き換えません。
+
 ## 区画を持たなくてよい変更
 
 次の変更だけなら、そのファイルの区画を書かなくてかまいません。行を足すだけの変更で、ぶつかっても直しやすいからです。それ以外の変更が1行でもあれば、区画を書きます。
@@ -58,10 +76,10 @@ develop 向けの PR に自動マージを入れたら、`auto-update` ラベル
 | 区画 | 責任 | 範囲（`crates/deck-service/` から） |
 |---|---|---|
 | `core` | 土台：起動、設定、エラー、時刻、ロック、出来事の記録と配信、API トークン、上限、版の切り替えのドレイン | `src/lib.rs`、`src/bin/**`、`src/service.rs`、`src/base.rs`、`src/auth.rs`、`src/limits.rs`、`src/perf.rs`、`src/service/perf_watch.rs`、`src/client_addr.rs`、`src/media.rs`、`src/activity.rs`、`src/progress.rs`、`src/config.rs`、`src/agent_config.rs`、`src/harness.rs`、`src/service/harness.rs`、`src/doctor.rs`、`src/service/activity.rs`、`src/service/drain.rs`、`src/service/integrity_watch.rs`、`examples/**`、`Cargo.toml`（deck-service の）、`schema/harness.json`（リポジトリの直下の）、`tests/api/main.rs`、`tests/api/common/**`、`tests/api/limits.rs`、`tests/api/auth.rs`、`tests/api/drain.rs`、`tests/api/perf_watch.rs` |
-| `projects` | 企画と作業：企画・Issue・PR の取得と保持、Idea から Issue、GitHub Projects との同期 | `src/service/projects.rs`、`src/service/ideas.rs`、`src/service/board_sync.rs`、`src/service/work_prs.rs`、`src/service/state.rs`、`src/service/settings.rs`、`src/http/projects.rs`、`src/http/ideas.rs`、`src/http/state.rs`、`src/http/settings.rs` |
+| `projects` | 企画と作業：企画・Issue・PR の取得と保持、Idea から Issue、GitHub Projects との同期 | `src/service/projects.rs`、`src/service/ideas.rs`、`src/service/icon_suggest.rs`、`tests/api/icon_suggest.rs`、`src/service/board_sync.rs`、`src/service/work_prs.rs`、`src/service/state.rs`、`src/service/settings.rs`、`src/http/projects.rs`、`src/http/ideas.rs`、`src/http/icon_suggest.rs`、`src/http/state.rs`、`src/http/settings.rs` |
 | `tracks` | Track と順番：Track の作成・移動、前後関係、区画のロック、自動で始める判断 | `src/service/tracks.rs`、`src/service/track_order.rs`、`src/service/lane_lock.rs`、`src/service/lane_drift.rs`、`src/service/time_use.rs`、`src/service/moved.rs`、`src/http/tracks.rs`、`src/service/lane_plan.rs`、`src/http/track_provenance.rs`、`tests/api/track_provenance.rs` |
 | `sessions` | エージェントのセッション：作業と会話の起動・送信・再開・添付 | `src/service/sessions.rs`、`src/service/send_queue.rs`、`src/service/traces.rs`、`src/service/subagent_watch.rs`、`src/otel.rs`、`src/service/revive.rs`、`src/service/said.rs`、`src/service/attachments.rs`、`src/agents.rs`、`src/http/sessions.rs`、`tests/api/risk.rs`、`tests/api/traces.rs`、`src/service/restart_record.rs`、`src/service/settle.rs`、`src/service/claude_account.rs` |
-| `workspace` | 作業場所：worktree の用意、守りを置いた git、変更の表示、チェックポイント、worktree ごとのポートと DB 名、worktree のフック | `src/workspace.rs`、`src/worktree_diff.rs`、`src/worktree_checkpoint.rs`、`src/service/diff.rs`、`src/service/checkpoints.rs`、`src/service/worktree_hooks.rs`、`src/worktree_overlap.rs`、`src/service/overlap_watch.rs`、`docs/worktree-hooks.md`（リポジトリの直下の） |
+| `workspace` | 作業場所：worktree の用意、守りを置いた git、変更の表示、チェックポイント、worktree ごとのポートと DB 名、worktree のフック | `src/workspace.rs`、`src/worktree_diff.rs`、`src/worktree_checkpoint.rs`、`src/service/diff.rs`、`src/service/checkpoints.rs`、`src/service/worktree_hooks.rs`、`src/worktree_overlap.rs`、`src/service/overlap_watch.rs`、`src/service/track_places.rs`、`src/http/track_places.rs`、`docs/worktree-hooks.md`（リポジトリの直下の） |
 | `redact` | 秘密と個人情報の伏字：鍵らしい文字列と、電話番号・カード番号・マイナンバー・メールアドレスの形を見つけて、変更（diff）やセッションの出力で伏せる（#228） | `src/redact.rs` |
 | `attention` | 判断待ち：開く・答える・期限、使っていいよの印、集計 | `src/attention.rs`、`src/service/attention.rs`、`src/service/attention_timeout.rs`、`src/service/attention_stats.rs`、`src/service/attention_digest.rs`、`tests/api/attention_digest.rs`、`src/service/attention_seen.rs`、`tests/api/attention_seen.rs`、`src/service/calibration.rs`、`src/http/calibration_stats.rs`、`src/service/dot_go_ahead.rs`、`src/service/dot_questions.rs`、`src/service/restart_permission.rs`、`src/http/attention.rs`、`src/service/notifications.rs`、`src/service/overnight.rs`、`src/service/overnight_decide.rs`、`src/service/decision_packs.rs`、`tests/api/decision_packs.rs`、`src/service/decision_explanation.rs`、`src/http/decision_explanation.rs`、`tests/api/decision_explanation.rs`、`src/service/pressure.rs`、`src/service/pressure_access.rs`、`src/service/pressure_policy.rs`、`tests/api/pressure.rs` |
 | `merge` | マージキューと CI：キューの順番、レビュー、CI の直しの繰り返し、PR の知らせ | `src/service/merge_queue.rs`、`src/service/fix_loop.rs`、`src/http/merge_queue.rs` |
