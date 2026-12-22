@@ -448,6 +448,11 @@ async fn recorded_repos_never_carry_a_credential() {
         noted(&["pr", "merge", "1", "-m", "-R", "x/y"]),
         pair("pr merge", "x/y")
     );
+    let same = "https://github.com/x/y/issues/2 と重複";
+    assert_eq!(
+        noted(&["issue", "close", "3", "-c", same]),
+        pair("issue close", "o/from-origin")
+    );
     // 本文の中の `-R` は、リポジトリとして読まない。
     let body = "-Rghp_secret/x";
     assert_eq!(
@@ -773,8 +778,15 @@ async fn work_autonomy_judges_gh_the_same_behind_the_gate() {
 
     gate.set("login", "other\n");
     let args: Vec<&str> = create.split(' ').skip(1).collect();
-    assert_eq!(gate.gh(&args).status.code(), Some(1));
+    // この決まりでは、`gh` の送り先を変える変数が空で渡る。
+    let mut command = gate.command(&args, Some("kept"));
+    command.env("GH_REPO", "").env("GH_HOST", "");
+    assert_eq!(
+        command.current_dir(folder.path()).status().unwrap().code(),
+        Some(1)
+    );
     assert_eq!(gate.calls(), [CHECK]);
+    assert!(gate.asks()[0].ask.contains("リポジトリ: o/r"));
     assert!(
         gate.gh(&["pr", "view", "--json", "number,url"])
             .status

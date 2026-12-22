@@ -220,7 +220,7 @@ repo_of() {
     [ -n "$merge" ] && [ "$1" = -m ] && shift && continue
     case $1 in
       # 文を取る旗の値は読み飛ばす（本文の一部をリポジトリとして残さない）。
-      -b | --body | -t | --title | -F | --body-file | -n | --notes | -m | --message)
+      -b | --body | -c | --comment | -t | --title | -F | --body-file | -n | --notes | -m | --message)
         [ $# -gt 1 ] && shift
         ;;
       -R | --repo)
@@ -236,8 +236,8 @@ repo_of() {
         return
         ;;
       https://*/*/*/pull/* | https://*/*/*/issues/*)
-        url=${1%%/pull/*}
-        url=${url%%/issues/*}
+        url=${1%/pull/*}
+        url=${url%/issues/*}
         ;;
     esac
     shift
