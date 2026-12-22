@@ -770,7 +770,7 @@ fn SnoozedRow(
             selected.try_set(Some(id.clone()));
         }
     };
-    // 対象外と分かっている行（権限の確認）だけ問いを出す。ほかは識別用（種類・出所・戻る時刻）だけ。
+    // 正式パックの対象の行は、問いを出さず識別用（種類・出所・戻る時刻）だけにする。対象外の行は従来どおり。
     let live_ask = answer::shows_live_question(&item).then(|| {
         view! { <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span> }
     });
@@ -850,8 +850,8 @@ fn ResolvedRow(entry: Entry) -> impl IntoView {
     } else {
         "chip attention-done"
     };
-    // 閉じた判断待ちは提示版を取れない（取ると保存を伴う）ので、対象外と分かっている行（権限の確認）だけ
-    // 問いと答えを出す。ほかは識別用（種類・出所・経過・結果の札）だけ。
+    // 閉じた判断待ちは提示版を取れない（取ると保存を伴う）ので、正式パックの対象だった行は識別用（種類・出所・
+    // 経過・結果の札）だけにする。対象外の行は、従来どおり問いと答えを出す。
     let item_kind = item.kind;
     let live = answer::shows_live_question(&item).then_some((shown.title, shown.answer_summary));
     view! {

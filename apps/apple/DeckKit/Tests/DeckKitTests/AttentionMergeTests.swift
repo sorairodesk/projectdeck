@@ -152,7 +152,8 @@ final class AttentionMergeTests: XCTestCase {
             replaces: nil, resolution: nil, risk: nil, by_policy: byPolicy, reversal: nil,
             display: AttentionDisplay(
                 kind_label: "判断", title: ask, recommendation: nil, permission_input: nil, answer_summary: answered,
-                can_remember: false, one_tap: false, can_edit: false, impact: nil, missing: []))
+                can_remember: false, one_tap: false, can_edit: false, impact: nil, missing: [],
+                explained: nil))
     }
 
     func testEarlierAnswersToSimilarQuestionsAreShownNewestFirst() {

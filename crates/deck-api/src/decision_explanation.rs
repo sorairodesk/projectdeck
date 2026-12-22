@@ -88,8 +88,10 @@ pub struct DecisionScopeSetting {
     /// 保存してある設定（ビルドが対応しなくても保存値は見せる）。
     pub enabled: bool,
     /// 同時更新の検査用。有効化世代（`generation`）とは別。
+    #[typeshare(serialized_as = "I54")]
     pub revision: i64,
     /// 有効化するたびに進む世代。新規 Open はこの世代で登録され、世代が違う Open は強制しない。
+    #[typeshare(serialized_as = "I54")]
     pub generation: i64,
     pub state: DecisionScopeState,
 }
@@ -102,6 +104,7 @@ pub struct DecisionScopeChange {
     pub scope: String,
     pub enabled: bool,
     /// 読んだときの `revision`。食い違えば `409`。未設定の区分には `0`。
+    #[typeshare(serialized_as = "I54")]
     pub expected_revision: i64,
 }
 
@@ -313,6 +316,7 @@ pub struct ExplainedAnswerRequest {
 pub struct PackResolution {
     pub resolved_at: Timestamp,
     /// 閉鎖イベント固有の rev。バッチ末尾の rev ではない。
+    #[typeshare(serialized_as = "I54")]
     pub event_rev: i64,
     /// 操作者の種別（初版は `user` のみ）。
     pub actor_kind: String,
