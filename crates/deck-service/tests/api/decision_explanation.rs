@@ -57,6 +57,14 @@ impl Fixture {
         AttentionId(reply["attention"].as_str().unwrap().into())
     }
 
+    #[cfg(feature = "decision_explanation_ordinary_enrollment")]
+    async fn ask_with(&self, arguments: serde_json::Value) -> AttentionId {
+        let (is_error, text) = tool(&self.app, "project-p", "ask_user", arguments).await;
+        assert!(!is_error, "{text}");
+        let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+        AttentionId(reply["attention"].as_str().unwrap().into())
+    }
+
     async fn scopes(&self) -> DecisionScopeList {
         read(self.h.get("/v2/projects/p/decision-explanation").await).await
     }
@@ -466,26 +474,45 @@ mod strict {
         );
     }
 
+    /// 問い・選択肢・前提・戻し方・答え・理由に別々の秘密を入れ、どの保存先にも原文が残らないこと。
+    /// 再送の応答は、初回の応答と同じになる。
     #[tokio::test]
     async fn secrets_in_the_reason_and_the_question_never_reach_the_store() {
         let f = fixture().await;
         enable(&f).await;
-        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD";
-        let id = f.ask(&format!("鍵 {secret} を使いますか")).await;
-        let shown = presentation(&f, &id).await;
-        assert!(!shown.snapshot.ask.contains(secret));
-        assert!(!shown.redaction.replacements.is_empty());
-        // 理由の秘密は、問いの秘密とは別の値にして、冪等記録に理由の原文が残らないことを確かめる
-        // （冪等記録の応答は、利用者に見せた問い自体は持つ）。
+        let ask_secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+        let option_secret = "ghp_BCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd";
+        let premise_secret = "ghp_CDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcde";
+        let how_secret = "ghp_DEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdef";
+        let answer_secret = "ghp_QWERTYUIOPASDFGHJKLZXCVBNM1234567890qwer";
         let reason_secret = "ghp_ZYXWVUTSRQPONMLKJIHGFEDCBA9876543210zyxw";
-        let reason = Some(DecisionReason {
-            code: DecisionReasonCode::Other,
-            text: Some(format!("{reason_secret} が漏れた")),
-        });
-        let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
-        let _: AttentionItem =
-            read(explained(&f, &id, dismiss, &shown.presentation_id, reason, "k").await).await;
-        // 冪等記録（再送の鍵の応答）にも、伏字前の理由は残さない。
+        let id = f
+            .ask_with(serde_json::json!({
+                "question": format!("鍵 {ask_secret} を使いますか"),
+                "options": [format!("A 案 {option_secret}"), "B 案"],
+                "recommended": 0,
+                "premise": format!("doc/plan={premise_secret}"),
+                "reversibility": "instant",
+                "rollback": format!("戻すには {how_secret} を失効させる"),
+            }))
+            .await;
+        let shown = presentation(&f, &id).await;
+        assert!(!shown.snapshot.ask.contains(ask_secret));
+        assert!(!shown.redaction.replacements.is_empty());
+        let reason = || {
+            Some(DecisionReason {
+                code: DecisionReasonCode::Other,
+                text: Some(format!("{reason_secret} が漏れた")),
+            })
+        };
+        let dismiss = || {
+            AttentionAnswer::Dismiss(DismissAnswer {
+                reason: Some(format!("{answer_secret} は使えない")),
+            })
+        };
+        let first = explained(&f, &id, dismiss(), &shown.presentation_id, reason(), "k").await;
+        let first: AttentionItem = read(first).await;
+        // 冪等記録（再送の鍵の応答）にも、伏字前の問い・選択肢・前提・戻し方・答え・理由は残さない。
         for table in [
             "decision_presentations",
             "decision_explanation_packs",
@@ -504,21 +531,26 @@ mod strict {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert!(!body.contains(reason_secret), "{table}: 理由の原文");
-            if table != "idempotency" {
-                assert!(!body.contains(secret), "{table}");
+            for (what, secret) in [
+                ("問い", ask_secret),
+                ("選択肢", option_secret),
+                ("前提", premise_secret),
+                ("戻し方", how_secret),
+                ("答え", answer_secret),
+                ("理由", reason_secret),
+            ] {
+                assert!(!body.contains(secret), "{table}: {what}の原文");
             }
         }
-        // 同じ原文の再送は、同じ結果を返す（再送の照合は伏字後の指紋で行う）。
-        let replay_reason = Some(DecisionReason {
-            code: DecisionReasonCode::Other,
-            text: Some(format!("{reason_secret} が漏れた")),
-        });
-        let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
+        // 同じ原文の再送は、初回と同じ応答を返す（再送の照合は伏字後の指紋で行う）。
         let again: AttentionItem =
-            read(explained(&f, &id, dismiss, &shown.presentation_id, replay_reason, "k").await)
-                .await;
+            read(explained(&f, &id, dismiss(), &shown.presentation_id, reason(), "k").await).await;
         assert_eq!(again.status, AttentionStatus::Dismissed);
+        assert_eq!(
+            serde_json::to_value(&again).unwrap(),
+            serde_json::to_value(&first).unwrap(),
+            "再送の応答は初回の応答と同じ"
+        );
         assert_eq!(f.count("decision_explanation_packs"), 1);
     }
 

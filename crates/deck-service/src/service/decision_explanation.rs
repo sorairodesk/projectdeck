@@ -345,7 +345,12 @@ impl Service {
                 .find(|row| row.scope == enrollment.scope)
                 .map_or(0, |row| row.revision);
             let key = plain.idempotency_key.clone();
-            let stored = Self::remembered(print, &item).map_err(super::internal)?;
+            // 冪等記録には、画面に返すのと同じ伏字をかけた写しを残す（問い・選択肢・前提・戻し方の原文を
+            // 再送用に複製しない）。確定・配信・dot への知らせに使う `item` は変えない。再送では
+            // `decorate` と印をもう一度掛けるが、伏字は掛け直しても変わらない。
+            let mut redacted_item = item.clone();
+            crate::redact::redact_attention(&mut redacted_item);
+            let stored = Self::remembered(print, &redacted_item).map_err(super::internal)?;
             let commit = DecisionPackCommit {
                 judgment_id: id.clone(),
                 pack_id: format!("pk-{}", &deck_store::sha256_hex(id.0.as_bytes())[..16]),
