@@ -1211,6 +1211,52 @@ mod strict {
         assert!(f.store.write(at(4), enrolling("a1", g)).is_err());
     }
 
+    /// 登録する Open は、同じ書き込みの中で閉じられない（原因もパックもない閉鎖が残るため）。断ったら、
+    /// 出来事・登録・状態の版は変わらない。
+    #[test]
+    fn an_open_cannot_be_enrolled_and_closed_in_the_same_write() {
+        let mut f = fixture();
+        let g = enable(&mut f, 0).generation;
+        let opened = || DeckEvent::AttentionOpened(item("a1"));
+        let mut answered = item("a1");
+        answered.status = AttentionStatus::Answered;
+        let answered = || DeckEvent::AttentionOpened(answered.clone());
+        // （何を試すか、出来事、登録が指す添字）
+        let cases = [
+            ("閉鎖が後", vec![opened(), choose("a1", 0)], 0),
+            ("閉鎖が前", vec![choose("a1", 0), opened()], 1),
+            ("最初から閉じている", vec![answered()], 0),
+            (
+                "あとの出来事で閉じた形になる",
+                vec![opened(), answered()],
+                0,
+            ),
+        ];
+        let before = rev_now(&f);
+        for (what, events, index) in cases {
+            let mut write = enrolling("a1", g);
+            write.events = events;
+            write.attention_enrollments[0].event_index = index;
+            let refused = f.store.write(at(2), write);
+            assert!(
+                matches!(refused, Err(StoreError::Conflict(_))),
+                "{what}: {refused:?}"
+            );
+            assert_eq!(rev_now(&f), before, "{what}: 状態の版");
+            assert!(events_after(&f, before).is_empty(), "{what}: 出来事");
+            assert_eq!(f.count("decision_scope_enrollments"), 0, "{what}: 登録");
+            assert!(f.store.attention(&aid("a1")).is_err(), "{what}: 判断待ち");
+        }
+        // 別の判断の閉鎖が同じ書き込みにあっても、登録は通る。
+        f.store
+            .commit(at(3), vec![DeckEvent::AttentionOpened(item("old"))])
+            .unwrap();
+        let mut write = enrolling("a1", g);
+        write.events.push(choose("old", 0));
+        f.store.write(at(4), write).unwrap();
+        assert_eq!(f.count("decision_scope_enrollments"), 1);
+    }
+
     #[test]
     fn presentations_are_versioned_and_verified() {
         let mut f = fixture();

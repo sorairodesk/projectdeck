@@ -7,9 +7,10 @@
 use std::collections::HashSet;
 
 use deck_api::{
-    AttentionAnswer, AttentionId, AttentionKind, CANONICAL_VERSION, DecisionExplanationPack,
-    DecisionPresentation, DecisionScope, DeckEvent, HASH_ALGORITHM, PACK_RECORD_KIND,
-    PACK_SCHEMA_VERSION, PackIntegrity, PackResolution, ProjectId, Rev, Timestamp,
+    AttentionAnswer, AttentionId, AttentionKind, AttentionStatus, CANONICAL_VERSION,
+    DecisionExplanationPack, DecisionPresentation, DecisionScope, DeckEvent, HASH_ALGORITHM,
+    PACK_RECORD_KIND, PACK_SCHEMA_VERSION, PackIntegrity, PackResolution, ProjectId, Rev,
+    Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -304,6 +305,14 @@ fn validate_enrollments(tx: &Transaction<'_>, write: &StoreWrite) -> Result<(), 
         {
             return conflict("登録できない種類・属性の判断待ち");
         }
+        // 登録と閉鎖を同じ書き込みに入れると、適用前の登録だけを見る閉鎖の検査（タグ・パック）を通らない。
+        if item.status != AttentionStatus::Open
+            || write.events.iter().any(
+                |event| matches!(event, DeckEvent::AttentionResolved(r) if r.id == enrollment.judgment_id),
+            )
+        {
+            return conflict("登録する判断待ちは、同じ書き込みの中で閉じられない");
+        }
         let project_known: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
             [&enrollment.project.0],
@@ -519,6 +528,12 @@ pub(super) fn finish(
         let rev = revs
             .get(enrollment.event_index)
             .ok_or_else(|| StoreError::Conflict("登録の添字が合わない".into()))?;
+        if status_is_open(tx, &enrollment.judgment_id.0)? != Some(true) {
+            return conflict(format!(
+                "{} は適用のあとで未解決ではないので登録できない",
+                enrollment.judgment_id
+            ));
+        }
         tx.execute(
             "INSERT INTO decision_scope_enrollments
                  (judgment_id, project, scope, generation, issuer, open_rev, created_at)
