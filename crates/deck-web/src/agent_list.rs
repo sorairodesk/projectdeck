@@ -204,8 +204,10 @@ fn group_of(kind: AgentSectionKind, state: SessionState, side: &Side) -> Group {
         // 残っていないので、上に出さない。Deck が決まりに従って自分で答えた許可
         // （[`deck_api::AttentionItem::is_by_policy`]）は、開くと同時に閉じるので、ここにも来ない。
         AgentSectionKind::NeedsAction if state == SessionState::WaitingPermission => Group::Active,
-        // 失敗のあと別のセッションが引き継いだもの。残るのは、読んでいない返答だけ。
+        // 失敗のあと別のセッションが引き継いだもの（引き継がれていなければ `side.failed`）。読んでいない返答だけが
+        // 残り、それも読めば、サービスの区分が5分後に移る「未確認」に入れる。
         AgentSectionKind::NeedsAction if side.unread && !state.in_turn() => Group::FinishedUnread,
+        AgentSectionKind::NeedsAction if state == SessionState::Failed => Group::Others,
         AgentSectionKind::NeedsAction => Group::Waiting,
         AgentSectionKind::Outside => Group::Outside,
         AgentSectionKind::Active if state.in_turn() => Group::Active,
@@ -741,6 +743,7 @@ mod tests {
         };
         let side = |id: &SessionId| Side {
             asking: id.0 == "asked",
+            failed: id.0 == "failed",
             unread: ["read-me", "ended", "done-new"].contains(&id.0.as_str()),
             said_at: match id.0.as_str() {
                 "read-me" => Some(at(NOW - 60)),
@@ -1025,6 +1028,12 @@ mod tests {
         assert_eq!(
             group_of(AgentSectionKind::NeedsAction, SessionState::Failed, &side),
             Group::FinishedUnread
+        );
+        // 読んだあとに、判断待ちへ上がらない。
+        let read = side_of(&state, &SessionId("failed".into()), false, at(NOW));
+        assert_eq!(
+            group_of(AgentSectionKind::NeedsAction, SessionState::Failed, &read),
+            Group::Others
         );
         // 続きも失敗したか、失敗より前に始まったものなら、続けたことにしない。
         state.sessions[1].state = SessionState::Failed;

@@ -459,15 +459,18 @@ fn watch_keys(on: PageKeys) {
     // 最後に焦点を置いたのが続きのセッションの行か。行が組を移ると焦点は文書の頭へ落ちる。続けて押したキーで
     // 選んである判断待ちに答えないよう、画面を押すか、ほかへ焦点を移すまで受けない。
     let from_rest = StoredValue::new(false);
-    let focused = window_event_listener(leptos::ev::focusin, move |event| {
-        let rest = event
-            .target()
+    let on_rest_row = |target: Option<web_sys::EventTarget>| {
+        target
             .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
-            .is_some_and(|target| target.closest(REST).ok().flatten().is_some());
-        from_rest.set_value(rest);
+            .and_then(|target| target.closest("a").ok().flatten())
+            .is_some_and(|row| row.closest(REST).ok().flatten().is_some())
+    };
+    let focused = window_event_listener(leptos::ev::focusin, move |event| {
+        from_rest.set_value(on_rest_row(event.target()));
     });
-    let pointed =
-        window_event_listener(leptos::ev::pointerdown, move |_| from_rest.set_value(false));
+    let pointed = window_event_listener(leptos::ev::pointerdown, move |event| {
+        from_rest.set_value(on_rest_row(event.target()));
+    });
     let handle = window_event_listener(leptos::ev::keydown, move |event| {
         let Some(page) = page.try_get_untracked().flatten() else {
             return;

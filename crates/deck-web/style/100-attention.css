@@ -277,12 +277,12 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: linear-gradient(
   box-shadow: inset 0 0 0 var(--border-hair) var(--accent-line);
 }
 /* 畳んだ細い帯と下のタブでは、行き先のリンクと場所を分け合うので、押せる範囲を --size-touch まで取れない。
-   印のまわりの26px ほどにし（WCAG 2.2 の 24px 以上）、残りは一覧へ行くリンクに残す */
+   印のまわりの26px ほどにし（WCAG 2.2 の 24px 以上）、記号の真ん中は一覧へ行くリンクに残す */
 @media (min-width: 760px) {
   .deck-nav.collapsed .nav-jump {
     min-width: calc(var(--size-touch) * 0.6);
     height: calc(var(--size-touch) * 0.6);
-    transform: translate(var(--space-3), calc(var(--space-3) * -1));
+    transform: translate(var(--space-5), calc(var(--space-3) * -1));
   }
 }
 /* 下のタブでは、記号の右上に重ねる。タブの左と名前は一覧へ行く */
