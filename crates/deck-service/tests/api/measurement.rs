@@ -223,3 +223,187 @@ async fn a_track_contract_is_not_overwritten_by_its_idea() {
     assert_eq!(kept.contract, own);
     assert_eq!(list.items.len(), 2);
 }
+
+fn result(
+    target: &MeasurementTarget,
+    candidate: &str,
+    samples: &[f64],
+) -> RecordMeasurementResultRequest {
+    RecordMeasurementResultRequest {
+        idempotency_key: IdempotencyKey(format!("k-{candidate}")),
+        target: target.clone(),
+        candidate: candidate.into(),
+        samples: samples.to_vec(),
+        measured_at: None,
+        measured_by: MeasuredBy::Bot,
+    }
+}
+
+/// 候補ごとの結果は、契約の式で採る・捨てる・人が決めるに分かれ、契約を変えても外しても、残した
+/// ときの契約の写しと判定のまま残る（#205）。
+#[tokio::test]
+async fn results_are_judged_and_kept_with_the_contract_of_that_time() {
+    let h = harness();
+    let id = h.state().await.tracks[0].track.id.clone();
+    let track = MeasurementTarget::Track(id.clone());
+    let contracts = measurement_paths::MEASUREMENT_CONTRACTS;
+    let results = measurement_paths::MEASUREMENT_RESULTS;
+
+    // 契約がなければ人が決める。
+    let none: MeasurementResult =
+        read(h.post(results, &result(&track, "none", &[90.0; 3])).await).await;
+    assert_eq!(none.verdict, MeasurementVerdict::Exception);
+    assert_eq!(none.reasons, vec![MeasurementReason::NoContract]);
+    assert_eq!(none.contract, None);
+
+    h.advance(60);
+    let set = SetMeasurementContractRequest {
+        target: track.clone(),
+        contract: contract(),
+    };
+    let first: AttachedMeasurement = read(h.put(contracts, &set).await).await;
+    let good: MeasurementResult = read(
+        h.post(results, &result(&track, "good", &[98.0, 101.0, 98.0]))
+            .await,
+    )
+    .await;
+    assert_eq!(good.verdict, MeasurementVerdict::Accept);
+    assert_eq!(good.value, 99.0);
+    assert!(good.reasons.is_empty());
+    assert_eq!(good.contract, Some(first.clone()));
+    let bad: MeasurementResult =
+        read(h.post(results, &result(&track, "bad", &[118.0; 3])).await).await;
+    assert_eq!(bad.verdict, MeasurementVerdict::Reject);
+    assert_eq!(
+        bad.reasons,
+        vec![
+            MeasurementReason::WithinNoise,
+            MeasurementReason::TargetNotReached
+        ]
+    );
+    let few: MeasurementResult =
+        read(h.post(results, &result(&track, "few", &[90.0; 2])).await).await;
+    assert_eq!(few.verdict, MeasurementVerdict::Exception);
+    assert_eq!(few.reasons, vec![MeasurementReason::SeedCount]);
+
+    // 契約を変えると、次の結果は新しい契約で決まる。決め直す前に計った値は人が決める。
+    h.advance(60);
+    let mut looser = set.clone();
+    looser.contract.rule = AcceptRule::ReachesTarget;
+    looser.contract.target = 119.0;
+    looser.contract.noise_floor = 0.5;
+    let second: AttachedMeasurement = read(h.put(contracts, &looser).await).await;
+    let mut late = result(&track, "late", &[118.0; 3]);
+    late.measured_at = Some(at(second.fixed_at.unix_secs() - 1));
+    let late: MeasurementResult = read(h.post(results, &late).await).await;
+    assert_eq!(late.verdict, MeasurementVerdict::Exception);
+    assert_eq!(late.reasons, vec![MeasurementReason::BeforeContract]);
+    let again: MeasurementResult =
+        read(h.post(results, &result(&track, "again", &[118.0; 3])).await).await;
+    assert_eq!(again.verdict, MeasurementVerdict::Accept);
+    assert_eq!(again.contract, Some(second));
+
+    // 同じ鍵の再送は、契約が変わっていても最初の結果を返す。違う中身なら断る。
+    let resent: MeasurementResult =
+        read(h.post(results, &result(&track, "bad", &[118.0; 3])).await).await;
+    assert_eq!(resent, bad);
+    error(
+        h.post(results, &result(&track, "bad", &[1.0; 3])).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+
+    // 契約を外しても、前の結果は変わらない。
+    let remove = RemoveMeasurementContractRequest {
+        target: track.clone(),
+    };
+    h.post(measurement_paths::MEASUREMENT_CONTRACTS_REMOVE, &remove)
+        .await;
+    let list: MeasurementResultList = read(h.get(results).await).await;
+    assert_eq!(list.items, vec![none, good, bad, few, late, again]);
+    assert_eq!(list.unreadable, 0);
+
+    // Track には何もしない。
+    assert_eq!(h.state().await.tracks[0].track.id, id);
+}
+
+#[tokio::test]
+async fn results_are_narrowed_by_target_and_bad_requests_are_refused() {
+    let h = harness();
+    let id = h.state().await.tracks[0].track.id.clone();
+    let track = MeasurementTarget::Track(id.clone());
+    let idea: Idea = read(h.create_idea("速くする", "i1").await).await;
+    let results = measurement_paths::MEASUREMENT_RESULTS;
+    read::<MeasurementResult>(h.post(results, &result(&track, "a", &[1.0])).await).await;
+    let on_idea = MeasurementTarget::Idea(idea.id.clone());
+    read::<MeasurementResult>(h.post(results, &result(&on_idea, "b", &[1.0])).await).await;
+
+    let of = |query: String| {
+        let h = &h;
+        async move {
+            let list: MeasurementResultList =
+                read(h.get(&format!("{results}?{query}")).await).await;
+            list.items
+                .into_iter()
+                .map(|r| r.candidate)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(of(format!("track={}", id.0)).await, ["a"]);
+    assert_eq!(of(format!("idea={}", idea.id.0)).await, ["b"]);
+    let both = format!("{results}?track={}&idea={}", id.0, idea.id.0);
+    error(h.get(&both).await, ApiErrorKind::Invalid).await;
+
+    let nope = MeasurementTarget::Track(TrackId("nope".into()));
+    error(
+        h.post(results, &result(&nope, "c", &[1.0])).await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+    error(
+        h.post(results, &result(&track, "d", &[])).await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+    let list: MeasurementResultList = read(h.get(results).await).await;
+    assert_eq!(list.items.len(), 2);
+}
+
+/// Idea の契約をまだ写していない Track に残すときは、先に写す（契約なしと取り違えない）。
+#[tokio::test]
+async fn a_result_uses_the_contract_carried_from_the_idea() {
+    let h = harness();
+    let idea: Idea = read(h.create_idea("速くする", "i1").await).await;
+    h.drafted(&idea.id).await;
+    let on_idea = SetMeasurementContractRequest {
+        target: MeasurementTarget::Idea(idea.id.clone()),
+        contract: contract(),
+    };
+    let path = measurement_paths::MEASUREMENT_CONTRACTS;
+    read::<AttachedMeasurement>(h.put(path, &on_idea).await).await;
+    let promoted: Idea = read(h.promote(&idea).await).await;
+    let issue = TrackItem::Issue(GitHubItem::new(
+        work_ref(1).repo,
+        promoted.issue.unwrap().number,
+    ));
+    let track = h
+        .state()
+        .await
+        .tracks
+        .into_iter()
+        .find(|card| card.track.links.iter().any(|l| l.item == issue))
+        .unwrap()
+        .track
+        .id;
+    let target = MeasurementTarget::Track(track);
+    let kept: MeasurementResult = read(
+        h.post(
+            measurement_paths::MEASUREMENT_RESULTS,
+            &result(&target, "a", &[90.0; 3]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(kept.verdict, MeasurementVerdict::Accept);
+    assert_eq!(kept.contract.unwrap().contract, contract());
+}

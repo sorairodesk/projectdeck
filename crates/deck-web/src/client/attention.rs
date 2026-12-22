@@ -1,9 +1,9 @@
 use deck_api::{
-    AnswerRequest, AttentionId, AttentionItem, AttentionRoute, DecisionPresentation,
-    ExplainedAnswerRequest, ResolvedAttentionList, decision_explanation_paths,
+    AnswerRequest, AttentionId, AttentionItem, AttentionRoute, AttentionSeen, DecisionPresentation,
+    ExplainedAnswerRequest, ResolvedAttentionList, SeenRequest, decision_explanation_paths,
 };
 
-use super::{ClientError, json_call, json_call_keepalive, json_text};
+use super::{ClientError, json_call, json_call_keepalive, json_text, new_key};
 use crate::route;
 
 /// 判断待ちに答える（`POST /v2/attention/{attention}/answer`）。画面が隠れる間際（`pagehide`）にも送るので、
@@ -16,6 +16,20 @@ pub async fn answer_attention(
         "POST",
         &route::api_path(AttentionRoute::AnswerAttention, &[&id.0]),
         Some(json_text(request)?),
+    )
+    .await
+}
+
+/// 判断待ちを開いて見たことを知らせる（`POST /v2/attention/{attention}/seen`、#237・#254）。いつ送るかは
+/// [`crate::attention_seen`] が決める。開いてすぐ画面を閉じても届くよう `keepalive` で送る。
+pub async fn mark_attention_seen(id: &AttentionId) -> Result<AttentionSeen, ClientError> {
+    let request = SeenRequest {
+        idempotency_key: new_key(),
+    };
+    json_call_keepalive(
+        "POST",
+        &route::api_path(AttentionRoute::MarkAttentionSeen, &[&id.0]),
+        Some(json_text(&request)?),
     )
     .await
 }
