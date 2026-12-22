@@ -113,6 +113,18 @@ pub(crate) fn etag(snapshot: &AttentionPressurePolicySnapshot) -> Result<String,
     Ok(format!("\"pp-{id}\""))
 }
 
+/// 新 PUT の冪等の指紋。本文と `If-Match` の組（ヘッダーなしは null）を直列化した SHA-256 の16進。要求の値
+/// （`confirmed_hold_limit` など）を控えに残さないよう、本文そのものは保存しない。
+fn policy_fingerprint(
+    request: &SetPressurePolicyRequest,
+    if_match: Option<&str>,
+) -> Result<String, PressureFailure> {
+    let bytes = serde_json::to_vec(&(request, if_match))
+        .map_err(|error| unavailable(format!("冪等の指紋を作れない: {error}")))?;
+    let digest = Sha256::digest(&bytes);
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// `If-Match` が今の `ETag` と一致するか（強い比較）。`*` は、ヘッダー全体が `*` のときだけ、存在する企画との
 /// 一致とみなす。形の崩れたヘッダーは、途中に今の `ETag` があっても一致しない。
 fn if_match_holds(header: &str, current: &str) -> bool {
@@ -705,11 +717,7 @@ impl Service {
                 "idempotency_key が空",
             ));
         }
-        let fingerprint = format!(
-            "{}|{}",
-            serde_json::to_string(&request).unwrap_or_default(),
-            if_match.unwrap_or("-")
-        );
+        let fingerprint = policy_fingerprint(&request, if_match)?;
         let mut inner = lock(&self.inner);
         if let Some(saved) = inner
             .store
@@ -1228,6 +1236,14 @@ mod tests {
         runtime.since = [Some(Timestamp::from_unix_secs(5).unwrap()), None, None];
         runtime.checked_hold_limit = Some(7);
         assert_eq!(same, tag(&a, &runtime, 10, None));
+    }
+
+    #[test]
+    fn the_policy_fingerprint_tells_a_missing_if_match_from_a_dash() {
+        let request = SetPressurePolicyRequest::new(Mode::Observe, "k");
+        let print = |if_match| policy_fingerprint(&request, if_match).unwrap();
+        assert_eq!(print(Some("-")), print(Some("-")));
+        assert_ne!(print(None), print(Some("-")));
     }
 
     #[test]

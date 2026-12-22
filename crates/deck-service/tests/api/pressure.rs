@@ -3039,3 +3039,59 @@ async fn a_star_inside_a_quoted_if_match_tag_is_not_a_wildcard() {
     assert_eq!(saved("late"), stored);
     assert!(!stored.2, "控えを残さない");
 }
+
+// ---- #272 修正（Codex 第4回 P2-1）：冪等の控えの指紋はダイジェストにする ----
+
+#[tokio::test]
+async fn the_saved_fingerprint_is_a_digest_that_still_tells_every_changed_retry_apart() {
+    let (_dir, location) = fresh_location();
+    let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+    h.service.poll_works().unwrap();
+    let (_, tag) = snapshot(&h).await;
+    let body = with(Mode::Observe, "digest", |r| {
+        r.l1_trigger = Patch::Value(5);
+        r.confirmed_hold_limit = Patch::Value(10);
+    });
+    let first = put(&h, Some(&tag), &body).await;
+    assert_eq!(first.status().as_u16(), 200);
+    let first_tag = etag_of(&first);
+    let first_body = bytes(first).await;
+
+    let store = SqliteStore::open(location.clone()).unwrap();
+    let saved = store
+        .settings_idempotency("local", POLICY_ROUTE, &project(), &key("digest"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.fingerprint.len(), 64, "{}", saved.fingerprint);
+    assert!(
+        saved
+            .fingerprint
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "要求の JSON を含まない16進: {}",
+        saved.fingerprint
+    );
+    // 要求の確認値は、控えのほかの列にも監査にも残さない。
+    let audit = store.pressure_audit(&project()).unwrap();
+    for text in [&saved.headers, &saved.body, &format!("{audit:?}")] {
+        assert!(!text.contains("confirmed_hold_limit"), "{text}");
+    }
+
+    let again = put(&h, Some(&tag), &body).await;
+    assert_eq!(again.status().as_u16(), 200);
+    assert_eq!(etag_of(&again), first_tag);
+    assert_eq!(bytes(again).await, first_body);
+
+    // 確認値・本文・If-Match のどれか1つだけを変えた再送。
+    let mut confirmed = body.clone();
+    confirmed.confirmed_hold_limit = Patch::Value(9);
+    let mut trigger = body.clone();
+    trigger.l1_trigger = Patch::Value(6);
+    for (if_match, retry) in [(&tag, &confirmed), (&tag, &trigger), (&first_tag, &body)] {
+        refuse(
+            put(&h, Some(if_match), retry).await,
+            PressureErrorCode::IdempotencyConflict,
+        )
+        .await;
+    }
+}
