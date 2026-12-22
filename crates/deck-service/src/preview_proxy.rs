@@ -43,8 +43,8 @@ use crate::{PreviewConfig, Service};
 const OWN_PATH: &str = "/.deck-preview";
 /// 切符で入る場所。
 pub(crate) const ENTER_PATH: &str = "/.deck-preview/enter";
-/// 待ち受けを取れなかったとき、取り直すまでの間隔。
-const RETRY: Duration = Duration::from_secs(10);
+/// 待ち受けを取れなかったとき、取り直すまでの間隔（1秒から倍にして、ここまで）。
+const RETRY_MAX: Duration = Duration::from_secs(10);
 /// 同時に中継する要求の数。
 const MAX_REQUESTS: usize = 128;
 /// 要求の数がいっぱいのとき、空くのを待つ長さ。
@@ -74,12 +74,14 @@ pub fn spawn_preview_proxy(service: Arc<Service>) -> Option<JoinHandle<()>> {
     let router = preview_router(service.clone())?;
     let bind = service.preview_proxy()?.bind;
     Some(tokio::spawn(async move {
+        let mut wait = Duration::from_secs(1);
         let mut warned = false;
         loop {
             match TcpListener::bind(bind).await {
                 Ok(listener) => {
                     println!("deck-service: プレビューの入口: http://{bind}/");
                     warned = false;
+                    wait = Duration::from_secs(1);
                     service.set_preview_listening(true);
                     let ended = axum::serve(listener, router.clone()).await;
                     service.set_preview_listening(false);
@@ -88,13 +90,13 @@ pub fn spawn_preview_proxy(service: Arc<Service>) -> Option<JoinHandle<()>> {
                 Err(error) if !warned => {
                     warned = true;
                     eprintln!(
-                        "deck-service: 注意: プレビューの入口 {bind} で待ち受けられない: {error}（{} 秒ごとに取り直す）",
-                        RETRY.as_secs()
+                        "deck-service: 注意: プレビューの入口 {bind} で待ち受けられない: {error}（取れるまで取り直す）"
                     );
                 }
                 Err(_) => {}
             }
-            sleep(RETRY).await;
+            sleep(wait).await;
+            wait = (wait * 2).min(RETRY_MAX);
         }
     }))
 }
@@ -300,7 +302,9 @@ async fn relay(
         let headers = response.headers_mut();
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
         headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-        let socket = tokio::spawn(async move {
+        let gate = proxy.service.preview_gate();
+        // Cookie が切れたら、つながっているものも切る。
+        let socket = tokio::spawn(timeout(gate.left(key), async move {
             let Ok(browser) = browser.await else {
                 return;
             };
@@ -308,11 +312,8 @@ async fn relay(
             if browser.write_all(&buf).await.is_ok() {
                 let _ = copy_bidirectional(&mut browser, &mut stream).await;
             }
-        });
-        proxy
-            .service
-            .preview_gate()
-            .attach(key, socket.abort_handle());
+        }));
+        gate.attach(key, socket.abort_handle());
         return response;
     }
 

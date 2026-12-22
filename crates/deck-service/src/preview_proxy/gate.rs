@@ -126,6 +126,16 @@ impl Gate {
         Some((SessionKey(kept.hash), kept.grant.clone()))
     }
 
+    /// Cookie が切れるまでの長さ。もう使えなければ 0。
+    pub fn left(&self, key: SessionKey) -> Duration {
+        let inner = self.lock();
+        find(&inner.sessions, key.0).map_or(Duration::ZERO, |at| {
+            inner.sessions[at]
+                .until
+                .saturating_duration_since(Instant::now())
+        })
+    }
+
     /// つないだ WebSocket を Cookie に結びつける。Cookie がもう使えなければ切る。
     pub fn attach(&self, key: SessionKey, socket: AbortHandle) {
         let mut inner = self.lock();

@@ -70,7 +70,6 @@ pub use config::{
     FileConfig, LegacyOrcaSettings, MergeQueueSettings, PreviewConfig, ProjectSettings,
     TailscaleIdentityConfig,
 };
-// 作っているアプリのプレビューを、Deck を通して見る入口（#102）。
 pub use config::{
     CLAUDE_ACCOUNTS_FILE, CLAUDE_PRICES_FILE, ClaudeAccounts, SECOND_REVIEW_FILE,
     SecondReviewSettings, load_claude_accounts, load_claude_prices, load_second_review,
@@ -80,6 +79,7 @@ pub use devices::{DeviceSettings, Devices, RemoteDevice, WorkHostError};
 pub use harness::{
     HARNESS_FEATURE, HarnessFile, LoadedHarness, check_harnesses, harness_schema, load_harness,
 };
+// 作っているアプリのプレビューを、Deck を通して見る入口（#102）。
 pub use preview_proxy::{preview_router, spawn_preview_proxy};
 // 起動の前に、危ない設定の組み合わせを調べる。
 pub use doctor::{Finding, Level as FindingLevel, examine as examine_config, has_refusal};

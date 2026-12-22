@@ -68,6 +68,11 @@ fn is_token(token: Option<&ApiToken>, value: &[u8]) -> bool {
 /// dev server へ渡す見出し。`Host` と長さ・`Connection` は、送る側（[`super::upstream`]）が付ける。
 pub fn to_upstream(source: &HeaderMap, rewrite: &Rewrite, token: Option<&ApiToken>) -> HeaderMap {
     let listed = connection_listed(source);
+    // 時刻で確かめる続きの読み込みは、続きでなく全部を返させる。
+    let by_date = source
+        .get_all(header::IF_RANGE)
+        .iter()
+        .any(|value| !value.as_bytes().ends_with(b"\""));
     let mut out = HeaderMap::new();
     for (name, value) in source {
         let text = name.as_str();
@@ -82,9 +87,14 @@ pub fn to_upstream(source: &HeaderMap, rewrite: &Rewrite, token: Option<&ApiToke
                     | "via"
                     | "x-real-ip"
                     | "service-worker"
+                    // 更新時刻だけで 304 を返す dev server は、別の Track の同じパスの写しを使わせる
+                    // （オリジンを Track で共有するため）。中身で決まる ETag だけで確かめさせる。
+                    | "if-modified-since"
+                    | "if-unmodified-since"
             )
             || text.starts_with("x-forwarded-")
             || text.starts_with("tailscale-")
+            || (by_date && matches!(text, "if-range" | "range"))
         {
             continue;
         }
@@ -155,6 +165,8 @@ pub fn to_browser(source: &HeaderMap, rewrite: &Rewrite) -> HeaderMap {
                     | "public-key-pins-report-only"
                     | "service-worker-allowed"
                     | "x-frame-options"
+                    // `to_upstream` の If-Modified-Since と同じわけ。
+                    | "last-modified"
             )
         {
             continue;
@@ -310,6 +322,25 @@ mod tests {
 
     fn back(pairs: &[(&'static str, &str)]) -> HeaderMap {
         to_browser(&headers(pairs), &rewrite())
+    }
+
+    /// Track でオリジンを共有するので、更新時刻では「変わっていない」と確かめさせない。
+    #[test]
+    fn dates_do_not_validate_a_copy() {
+        let date = "Tue, 22 Dec 2026 08:00:00 GMT";
+        let out = sent(&[
+            ("if-modified-since", date),
+            ("if-unmodified-since", date),
+            ("if-range", date),
+            ("range", "bytes=5-"),
+            ("if-none-match", "\"a\""),
+        ]);
+        let names: Vec<_> = out.keys().map(|name| name.as_str()).collect();
+        assert_eq!(names, ["if-none-match"]);
+        let kept = sent(&[("if-range", "\"a\""), ("range", "bytes=5-")]);
+        assert_eq!(kept.len(), 2);
+        let out = back(&[("last-modified", date), ("etag", "\"a\"")]);
+        assert!(!out.contains_key("last-modified") && out.contains_key("etag"));
     }
 
     #[test]

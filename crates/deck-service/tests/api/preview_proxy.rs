@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::{Request, StatusCode, header};
-use deck_service::{ApiToken, PreviewConfig, preview_router};
+use deck_service::{ApiToken, PreviewConfig, preview_router, spawn_preview_proxy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -75,6 +75,22 @@ async fn serve_one(mut stream: TcpStream, release: Arc<Notify>) -> Option<()> {
             }
             let text = String::from_utf8_lossy(&got).into_owned();
             stream.write_all(send(text).as_bytes()).await.ok()?;
+        }
+        // ブラウザがやめたら、こちらの接続も閉じる。
+        "/gone" => {
+            while stream.read_buf(&mut got).await.ok()? != 0 {}
+            release.notify_one();
+        }
+        // 更新時刻だけで「変わっていない」と答える。
+        "/dated" => {
+            let same = text.to_ascii_lowercase().contains("if-modified-since:");
+            let head = if same {
+                "HTTP/1.1 304 Not Modified\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\nLast-Modified: Tue, 22 Dec 2026 08:00:00 GMT\r\n\
+                 Content-Length: 3\r\n\r\nnew"
+            };
+            stream.write_all(head.as_bytes()).await.ok()?;
         }
         "/broken" => {
             stream
@@ -523,4 +539,94 @@ async fn deck_itself_is_not_framed_by_the_app() {
     let login = h.get(LOGIN_PATH).await;
     let policy = login.headers()["content-security-policy"].to_str().unwrap();
     assert!(policy.contains("frame-ancestors 'none'"));
+}
+
+/// 別の Track の写しを、更新時刻だけで使い続けない（オリジンを Track で共有するため）。
+#[tokio::test]
+async fn a_copy_is_not_kept_by_its_date() {
+    let entry = Entry::running().await;
+    let headers = format!(
+        "Cookie: {}\r\nIf-Modified-Since: Tue, 22 Dec 2026 09:00:00 GMT\r\n",
+        entry.enter().await
+    );
+    let got = entry.get("/dated", &headers).await;
+    assert_eq!((got.status, got.body.as_str()), (200, "new"));
+    assert!(got.header("last-modified").is_empty());
+}
+
+/// 本文を送る途中でブラウザがやめたら、dev server との接続も残さない。
+#[tokio::test]
+async fn an_abandoned_upload_is_dropped() {
+    let entry = Entry::running().await;
+    let mut stream = entry
+        .raw(&format!(
+            "POST /gone HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\n{}Content-Length: 5\r\n\r\nabc",
+            entry.addr,
+            entry.enter().await,
+            entry.origin()
+        ))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stream.shutdown().await.unwrap();
+    drop(stream);
+    timeout(Duration::from_secs(10), entry.release.notified())
+        .await
+        .expect("dev server との接続が残っている");
+}
+
+/// Cookie は worktree 1つのもの。ほかの worktree のプレビューが動いていても、そちらへは行かない。
+#[tokio::test]
+async fn a_cookie_reaches_only_its_own_worktree() {
+    let entry = Entry::running().await;
+    let first = format!("Cookie: {}\r\n", entry.enter().await);
+    entry.place.write(PREVIEW_STOP_PATH).await;
+    let (dir, port) = entry.place.add_worktree("two", T0 + 60).await;
+    entry.place.declare(&dir, "exec sleep 1000");
+    entry.place.approve(&dir);
+    entry.place.write(PREVIEW_START_PATH).await;
+    tokio::spawn(dev_server(port, entry.release.clone()));
+    entry.place.until(PreviewState::Running).await;
+    assert_eq!(entry.get("/echo", &first).await.status, 503);
+    let second = format!("Cookie: {}\r\n", entry.enter().await);
+    let echo = entry.get("/echo", &second).await;
+    assert!(echo.body.contains(&format!("Host: localhost:{port}\r\n")));
+    entry.place.write(PREVIEW_STOP_PATH).await;
+}
+
+/// ポートがふさがっていても Deck は動き、空いたら待ち受ける。それまで切符は出さない。
+#[tokio::test]
+async fn the_entry_waits_for_its_port() {
+    let place = Place::new().await;
+    let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = taken.local_addr().unwrap();
+    place
+        .h
+        .service
+        .enable_preview_proxy(PreviewConfig {
+            bind: addr,
+            public_port: None,
+            public_origin: None,
+        })
+        .unwrap();
+    let entry = Entry {
+        place,
+        addr,
+        release: Arc::default(),
+    };
+    let task = spawn_preview_proxy(entry.place.h.service.clone()).unwrap();
+    entry.place.declare(&entry.place.dir, "exec sleep 1000");
+    entry.place.approve(&entry.place.dir);
+    assert!(!entry.place.write(PREVIEW_START_PATH).await.viewable);
+    error(entry.open().await, ApiErrorKind::Conflict).await;
+    drop(taken);
+    timeout(Duration::from_secs(15), async {
+        while entry.open().await.status() != StatusCode::OK {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("空いても待ち受けない");
+    entry.enter().await;
+    task.abort();
+    entry.place.write(PREVIEW_STOP_PATH).await;
 }

@@ -550,9 +550,17 @@ impl PreviewConfig {
                 .find_map(|scheme| origin.strip_prefix(scheme));
             // CSP の1語としてそのまま書けて、パスや利用者の名前が混ざらない形だけ。
             let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':');
-            if !authority.is_some_and(|a| !a.is_empty() && a.chars().all(plain)) {
+            // ブラウザは既定のポートを省いて送るので、書いてあると `Host` と合わない。
+            let default = if origin.starts_with("https:") {
+                ":443"
+            } else {
+                ":80"
+            };
+            if !authority
+                .is_some_and(|a| !a.is_empty() && a.chars().all(plain) && !a.ends_with(default))
+            {
                 return Err(format!(
-                    "preview の public_origin は https://<名前> の形にする（パスは付けない）: {origin:?}"
+                    "preview の public_origin は https://<名前> の形にする（パスと、既定のポートは付けない）: {origin:?}"
                 ));
             }
         }
@@ -2785,6 +2793,8 @@ mod tests {
             r#"{"bind": "127.0.0.1:28767", "public_origin": "https://a/b"}"#,
             r#"{"bind": "127.0.0.1:28767", "public_origin": "https://a; script-src *"}"#,
             r#"{"bind": "127.0.0.1:28767", "public_origin": "https://"}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_origin": "https://a.example:443"}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_origin": "http://a.example:80"}"#,
         ] {
             assert!(with(bad).is_err(), "{bad}");
         }
