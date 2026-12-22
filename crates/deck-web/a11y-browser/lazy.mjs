@@ -128,7 +128,7 @@ async function paletteProbe(browser, base) {
     let release;
     const gate = new Promise((resolve) => (release = resolve));
     const waited = [];
-    await context.route("**/*.wasm", async (route) => {
+    await context.route(/\.wasm(\?|$)/, async (route) => {
       waited.push(route.request().url().split("/").pop());
       await gate;
       await route.continue();
