@@ -478,7 +478,11 @@ where
             let next = tokio::select! {
                 next = reader.next() => next,
                 () = sender.closed() => break,
-                () = given_up(&mut writing) => break,
+                () = given_up(&mut writing) => {
+                    // 途中までの応答が、終わりまで届いたように見えないようにする。
+                    let _ = sender.send(Err(io::ErrorKind::ConnectionAborted.into())).await;
+                    break;
+                }
             };
             let Some(part) = next.transpose() else {
                 break;
@@ -634,11 +638,12 @@ mod tests {
             Err(Unsent::GivenUp(io::ErrorKind::ConnectionReset.into()))
         }));
         let reader = BodyReader::new(stream, Vec::new(), Framing::UntilClose);
-        let _body = stream_body(reader, permit, Some(writing));
+        let mut body = stream_body(reader, permit, Some(writing)).into_data_stream();
         let _free = timeout(Duration::from_secs(10), permits.acquire())
             .await
             .expect("枠が残っている")
             .unwrap();
+        assert!(body.next().await.unwrap().is_err(), "途中で切れたと分かる");
     }
 
     fn head(text: &str) -> io::Result<Head> {
