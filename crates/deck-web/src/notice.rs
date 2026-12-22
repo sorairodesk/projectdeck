@@ -135,7 +135,10 @@ fn after_first_line(text: &str) -> &str {
 }
 
 fn parse_auto(rest: &str) -> ParsedNotice {
-    if let Some(pr) = field(rest, "PR") {
+    // 承認の結果の知らせには、断った理由や頼んだ内容がそのまま入る。中に「PR:」の行があっても、
+    // マージキューの知らせとは読まない。
+    let approval = rest.trim_start().starts_with("承認を頼んだ操作の結果");
+    if !approval && let Some(pr) = field(rest, "PR") {
         // マージキュー：「PR: owner/repo#12 題名」「状態: …」、あとはキューの文。
         let status = field(rest, "状態").unwrap_or("").to_owned();
         let tone = if status.contains("停止") {
@@ -379,6 +382,12 @@ mod tests {
         let denied = parse(&make("断られました。何も行っていません。理由: 不要")).unwrap();
         assert_eq!(denied.tone, NoticeTone::Info);
         assert_eq!(denied.status, "断られた");
+        // 断った理由に、マージキューの知らせに見える行があっても、断られたまま。
+        let posing =
+            make("断られました。何も行っていません。理由: 不要\nPR: o/r#12 x\n状態: merge 済み");
+        let posing = parse(&posing).unwrap();
+        assert_eq!(posing.status, "断られた");
+        assert!(posing.links.is_empty());
     }
 
     #[test]

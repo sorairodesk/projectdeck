@@ -626,7 +626,7 @@ pub(crate) fn is_pair_ask(id: &AttentionId) -> bool {
 }
 
 /// 組ごとの判断待ちの ID から、先の Track と後の Track を読む。
-fn pair_tracks(id: &AttentionId) -> Option<(TrackId, TrackId)> {
+pub(crate) fn pair_tracks(id: &AttentionId) -> Option<(TrackId, TrackId)> {
     let rest = id.0.strip_prefix(PAIR_PREFIX)?;
     let mut parts = rest.split(':');
     let earlier = parts.next().filter(|part| !part.is_empty())?;

@@ -277,8 +277,29 @@ fn plugin_dirs_leave_the_core_work_args_alone() {
     assert_eq!(value_of(&with, "--permission-prompt-tool"), Some("stdio"));
     assert_eq!(
         value_of(&with, "--disallowedTools"),
-        Some("AskUserQuestion")
+        Some("AskUserQuestion,mcp__*__answer_attention,mcp__*__adopt_track")
     );
+}
+
+/// 利用者が Duet につないだ Deck の窓口が、claude.ai のコネクタとして bot のセッションにも見えることが
+/// ある。利用者の代わりに決めたことを届ける道具は、どの役割にも使わせない（#791）。作業のセッションは名前で
+/// 外し、会話用と統括 dot は許可した道具だけが動く（`dontAsk`）。
+#[test]
+fn no_role_can_answer_for_the_user_through_the_gateway() {
+    let tools = ["mcp__*__answer_attention", "mcp__*__adopt_track"];
+    let work = claude_args(&with_id(LaunchSpec::work("/work"))).unwrap();
+    let denied = value_of(&work, "--disallowedTools").unwrap();
+    for tool in tools {
+        assert!(denied.split(',').any(|name| name == tool), "{work:?}");
+    }
+    for spec in [LaunchSpec::chat("/chat"), LaunchSpec::coordinator("/dot")] {
+        let args = claude_args(&with_id(spec)).unwrap();
+        assert_eq!(value_of(&args, "--permission-mode"), Some("dontAsk"));
+        let allowed = value_of(&args, "--allowedTools").unwrap_or_default();
+        for tool in ["answer_attention", "adopt_track"] {
+            assert!(!allowed.contains(tool), "{args:?}");
+        }
+    }
 }
 
 /// 会話用と統括 dot は skill を読まないので、プラグインを渡されても足さない（`--disable-slash-commands`

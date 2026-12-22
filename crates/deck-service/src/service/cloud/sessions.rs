@@ -267,11 +267,11 @@ fn change_name(state: SessionState) -> &'static str {
 }
 
 /// セッションについて窓口に出すこと（中身は入れない）。
-struct SessionFacts {
+pub(super) struct SessionFacts {
     account: Option<String>,
     projects: Vec<ProjectId>,
     /// 中身を窓口に出さない（既定でないアカウントで、利用者が読んでよいにしていない）。
-    withheld: bool,
+    pub(super) withheld: bool,
 }
 
 /// 窓口に中身を出すかを決める材料：企画ごとの今のアカウントと、利用者が窓口から読んでよいにした企画
@@ -293,6 +293,13 @@ impl Visibility {
     pub(super) fn mail_withheld(&self, scope: &[ProjectId]) -> bool {
         scope
             .iter()
+            .any(|project| self.other_account(project) && !self.readable.contains(project))
+    }
+
+    /// 中身を伏せる企画が1つでもあるか。どの企画のものか分からない中身は、あれば伏せる。
+    pub(super) fn any_withheld(&self) -> bool {
+        self.chosen
+            .keys()
             .any(|project| self.other_account(project) && !self.readable.contains(project))
     }
 
@@ -338,7 +345,7 @@ impl Service {
     /// 対応の順に決める（作業用でない Deck のセッションは既定のログインで起こす）。中身を出さないのは、
     /// セッションのアカウントか、つないだ企画の今のアカウントが既定でなく、読んでよいにしていないとき
     /// （[`Visibility::session_withheld`]）。
-    fn session_facts(
+    pub(super) fn session_facts(
         &self,
         session: &AgentSession,
         state: &StoredState,
