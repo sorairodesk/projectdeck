@@ -86,6 +86,10 @@ const SUMMARY_ASK_CHARS: usize = 120;
 /// 戻し方をサービスが書けなかった判断に出す文。決めた判断に、戻し方の行がないまま並べない。
 const NO_UNDO: &str = "Deck では戻し方を書けません。中身を見て、戻すかどうかを決めてください。";
 
+/// 夜が終わってからこの長さを過ぎても開いている決めた判断は、答えが届かなかったとみなす（秒）。サービスが
+/// 「Deck が答えたから閉じた」とみなす長さ（`DECIDED_CLOSE_SECS`）と同じ。
+const DELIVERY_SECS: i64 = 10 * 60;
+
 /// 朝のまとめの欄に出すもの。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SummaryView {
@@ -114,70 +118,59 @@ pub struct SummarySection {
 pub struct SummaryRow {
     /// 種類の名前。前の版のサービスでは空のことがある。
     pub kind: String,
-    /// 開いた時刻（待っているもの・知らせ）か、閉じた時刻。
+    /// 開いた時刻（待っているもの・知らせ）か、閉じた時刻（ほか）。
     pub at: Timestamp,
     /// 問い（1行に縮めたもの）。
     pub ask: String,
     /// まだ答えられる判断待ちへの行き先。
     pub href: Option<String>,
-    /// 問いの下に並べる、名前つきの行（選んだ案、戻し方など）。
+    /// 問いの下に並べる、名前つきの行（選んだ案、戻し方、状態など）。
     pub notes: Vec<(&'static str, String)>,
 }
 
-/// まとめを欄に出す形にする。`None` は、まだ一度も夜が終わっていないとき。
+/// まとめを、`now` に見る欄の形にする。`None` は、まだ一度も夜が終わっていないとき。
 ///
 /// 並びは `docs/overnight-mode.md` の「朝のまとめ」の順で、利用者が答えるものを先頭に置く。答えるものと
 /// Deck が決めたものは0件でもそう書き（読み落としと見分けられるように）、ほかは0件なら出さない。
-pub fn summary_view(summary: Option<&OvernightSummary>) -> SummaryView {
+pub fn summary_view(summary: Option<&OvernightSummary>, now: Timestamp) -> SummaryView {
     let Some(summary) = summary else {
         return SummaryView::NoNight;
     };
-    let rows = |items: &[AttentionItem], notes: &dyn Fn(&AttentionItem) -> Vec<_>| {
-        items
-            .iter()
-            .map(|item| summary_row(item, notes(item)))
-            .collect::<Vec<_>>()
-    };
-    let none = |_: &AttentionItem| Vec::new();
+    let plain = |items: &[AttentionItem]| items.iter().map(summary_row).collect::<Vec<_>>();
     let mut sections = vec![
         SummarySection {
             key: "waiting",
             title: "待っている判断",
             empty: Some("待っている判断はありません。"),
-            rows: rows(&summary.waiting, &none),
+            rows: plain(&summary.waiting),
         },
         SummarySection {
             key: "decided",
             title: "Deck が決めた判断",
             empty: Some("Deck が決めた判断はありません。"),
-            // 答えはもう送ったので、閉じる前でも答える画面へは飛ばさない（二度答えないように）。
-            rows: rows(&summary.decided, &|item| decided_notes(item, summary))
-                .into_iter()
-                .map(|row| SummaryRow { href: None, ..row })
+            rows: summary
+                .decided
+                .iter()
+                .map(|item| decided_row(item, summary, now))
                 .collect(),
         },
         SummarySection {
             key: "declined",
             title: "期限が来て断った権限の確認",
             empty: None,
-            rows: rows(&summary.declined, &none),
+            rows: plain(&summary.declined),
         },
         SummarySection {
             key: "timed_out",
             title: "期限が来て閉じた判断",
             empty: None,
-            rows: rows(&summary.timed_out, &|item| {
-                answer_of(item)
-                    .map(|text| ("結果", text))
-                    .into_iter()
-                    .collect()
-            }),
+            rows: summary.timed_out.iter().map(timed_out_row).collect(),
         },
         SummarySection {
             key: "notices",
             title: "止まりとぶつかりの知らせ",
             empty: None,
-            rows: rows(&summary.notices, &none),
+            rows: summary.notices.iter().map(notice_row).collect(),
         },
     ];
     sections.retain(|section| section.empty.is_some() || !section.rows.is_empty());
@@ -191,7 +184,7 @@ fn is_open(item: &AttentionItem) -> bool {
     item.status == AttentionStatus::Open
 }
 
-fn summary_row(item: &AttentionItem, notes: Vec<(&'static str, String)>) -> SummaryRow {
+fn summary_row(item: &AttentionItem) -> SummaryRow {
     SummaryRow {
         kind: item
             .display
@@ -200,7 +193,29 @@ fn summary_row(item: &AttentionItem, notes: Vec<(&'static str, String)>) -> Summ
         at: item.resolved_at.unwrap_or(item.created_at),
         ask: answer::row_label(item, "", SUMMARY_ASK_CHARS),
         href: is_open(item).then(|| route::attention_href(&item.id)),
-        notes,
+        notes: Vec::new(),
+    }
+}
+
+fn timed_out_row(item: &AttentionItem) -> SummaryRow {
+    SummaryRow {
+        notes: answer_of(item)
+            .map(|text| ("結果", text))
+            .into_iter()
+            .collect(),
+        ..summary_row(item)
+    }
+}
+
+/// 知らせは、出た時刻で並べる。もう閉じたものには、そう書く（今も止まっていると読まれないように）。
+fn notice_row(item: &AttentionItem) -> SummaryRow {
+    SummaryRow {
+        at: item.created_at,
+        notes: (!is_open(item))
+            .then(|| ("状態", "もう閉じています".to_owned()))
+            .into_iter()
+            .collect(),
+        ..summary_row(item)
     }
 }
 
@@ -211,12 +226,25 @@ fn answer_of(item: &AttentionItem) -> Option<String> {
         .filter(|text| !text.trim().is_empty())
 }
 
-/// Deck が決めた判断に添える行。戻し方は必ず入れる。
-fn decided_notes(item: &AttentionItem, summary: &OvernightSummary) -> Vec<(&'static str, String)> {
-    let chosen = if is_open(item) {
-        Some("答えを送りました（相手に届くのを待っています）".to_owned())
+/// Deck が決めた判断。戻し方は必ず入れる。
+///
+/// 答えを送ってまだ閉じていないものからは、答える画面へ飛ばさない（二度答えないように）。夜が終わって
+/// しばらくしても開いたままなら、答えが届かなかったので、答え直せるように飛ばす。
+fn decided_row(item: &AttentionItem, summary: &OvernightSummary, now: Timestamp) -> SummaryRow {
+    let row = summary_row(item);
+    let undelivered = is_open(item) && summary.night.until.secs_until(now) > DELIVERY_SECS;
+    let state = if undelivered {
+        Some((
+            "状態",
+            "答えが届いていないようです。判断待ちを開いて確かめてください。".to_owned(),
+        ))
+    } else if is_open(item) {
+        Some((
+            "状態",
+            "答えを送りました。届くのを待っています。".to_owned(),
+        ))
     } else {
-        answer_of(item)
+        answer_of(item).map(|text| ("選んだ案", text))
     };
     let undo = summary
         .undo
@@ -225,11 +253,14 @@ fn decided_notes(item: &AttentionItem, summary: &OvernightSummary) -> Vec<(&'sta
         .map(|undo| undo.how.trim())
         .filter(|how| !how.is_empty())
         .unwrap_or(NO_UNDO);
-    chosen
-        .map(|text| ("選んだ案", text))
-        .into_iter()
-        .chain([("戻し方", undo.to_owned())])
-        .collect()
+    SummaryRow {
+        href: row.href.filter(|_| undelivered),
+        notes: state
+            .into_iter()
+            .chain([("戻し方", undo.to_owned())])
+            .collect(),
+        ..row
+    }
 }
 
 #[cfg(test)]
@@ -335,7 +366,11 @@ mod tests {
     }
 
     fn sections(summary: &OvernightSummary) -> Vec<SummarySection> {
-        match summary_view(Some(summary)) {
+        sections_at(summary, jst(32, 5))
+    }
+
+    fn sections_at(summary: &OvernightSummary, now: Timestamp) -> Vec<SummarySection> {
+        match summary_view(Some(summary), now) {
             SummaryView::Night { night: n, sections } => {
                 assert_eq!(n, night());
                 sections
@@ -367,7 +402,7 @@ mod tests {
 
     #[test]
     fn no_night_has_ended_yet() {
-        assert_eq!(summary_view(None), SummaryView::NoNight);
+        assert_eq!(summary_view(None, jst(32, 5)), SummaryView::NoNight);
     }
 
     #[test]
@@ -430,6 +465,7 @@ mod tests {
             assert_eq!(row.href, None, "{row:?}");
         }
         assert_eq!(decided[1].notes[1].1, NO_UNDO);
+        assert_eq!(decided[2].notes[0].0, "状態");
         assert!(decided[2].notes[0].1.starts_with("答えを送りました"));
         assert!(sections[2].rows[0].notes.is_empty());
         assert_eq!(
@@ -438,6 +474,36 @@ mod tests {
         );
         // 今も開いている知らせにも飛べる。
         assert!(sections[4].rows[0].href.is_some());
+        assert!(sections[4].rows[0].notes.is_empty());
+    }
+
+    #[test]
+    fn an_answer_that_never_arrived_can_be_opened() {
+        let summary = OvernightSummary {
+            decided: vec![item("d-1", "再開する？", None)],
+            ..summary()
+        };
+        // 夜の終わりの10分後までは、届くのを待つ。
+        let row = &sections_at(&summary, jst(32, 10))[1].rows[0];
+        assert_eq!(row.href, None);
+        let row = &sections_at(&summary, jst(32, 11))[1].rows[0];
+        assert_eq!(row.href.as_deref(), Some("#/attention/d-1"));
+        assert!(row.notes[0].1.starts_with("答えが届いていないようです"));
+        assert_eq!(row.notes[1].0, "戻し方");
+    }
+
+    #[test]
+    fn a_closed_notice_says_so_and_keeps_the_time_it_appeared() {
+        let mut closed = item("stall:pr:deck:5", "PR が止まっています", Some("取り下げ"));
+        closed.resolved_at = Some(jst(34, 0));
+        let summary = OvernightSummary {
+            notices: vec![closed],
+            ..summary()
+        };
+        let row = &sections(&summary)[2].rows[0];
+        assert_eq!(row.at, jst(25, 0));
+        assert_eq!(row.href, None);
+        assert_eq!(row.notes, [("状態", "もう閉じています".to_owned())]);
     }
 
     #[test]

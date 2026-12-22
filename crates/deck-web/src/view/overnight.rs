@@ -19,6 +19,10 @@ use crate::view::time::{self, local_time, utc_offset_secs};
 /// サービスに聞き直す間隔。ほかの端末で切り替えたときにも追いつく。
 const REFETCH_MS: i32 = 5 * 60_000;
 
+/// 端末では終わった夜のまとめを、サービスがまだ持っていなかったときに、聞き直すまでの間。端末の時計が少し
+/// 進んでいると起きる。
+const CATCH_UP_MS: i32 = 30_000;
+
 /// おやすみモードの状態。`Root` で一度だけ作る。
 #[derive(Clone, Copy)]
 struct Overnight {
@@ -118,15 +122,16 @@ pub fn OvernightButton() -> impl IntoView {
             let _ = button.focus();
         }
     });
-    // Esc は、焦点が月のボタンにあっても欄の中にあっても閉じる。
-    let on_key = move |ev: leptos::ev::KeyboardEvent| {
+    // Esc は、焦点がどこにあっても閉じる（欄の中の描き直しで焦点が消えたあとも閉じられるように）。
+    let esc = window_event_listener(leptos::ev::keydown, move |ev: web_sys::KeyboardEvent| {
         if open.get_untracked() && ev.key() == "Escape" && !ev.is_composing() {
             ev.prevent_default();
             close.run(());
         }
-    };
+    });
+    on_cleanup(move || esc.remove());
     view! {
-        <div class="overnight-host" on:keydown=on_key>
+        <div class="overnight-host">
             <button
                 node_ref=button
                 type="button"
@@ -284,7 +289,7 @@ fn MorningSummary(
                         "朝のまとめ"
                     </button>
                     <Show when=move || shown.get()>
-                        <SummaryBody state=state night=night open=open />
+                        <SummaryBody state=state night=night now=now open=open />
                     </Show>
                 </Show>
             </div>
@@ -296,6 +301,7 @@ fn MorningSummary(
 fn SummaryBody(
     state: Overnight,
     night: Memo<Option<OvernightSpan>>,
+    now: Signal<Timestamp>,
     open: RwSignal<bool>,
 ) -> impl IntoView {
     let loaded = load(move || {
@@ -303,11 +309,31 @@ fn SummaryBody(
         night.track();
         client::fetch_overnight_summary()
     });
+    // 取れたまとめが画面の思う夜と違えば、状態から聞き直す（聞き直すと、まとめも取り直す）。
+    Effect::new(move |_| {
+        let behind = loaded.data.with(|d| {
+            d.as_ref()
+                .is_some_and(|d| d.as_ref().map(|d| d.night) != night.get_untracked())
+        });
+        if !behind {
+            return;
+        }
+        spawn_local(async move {
+            client::sleep(CATCH_UP_MS).await;
+            // 待つ間にまとめを畳んだら、聞き直さない。
+            if loaded.data.try_with_untracked(|_| ()).is_some()
+                && let Ok(mode) = client::fetch_overnight().await
+            {
+                state.mode.try_set(Some(mode));
+            }
+        });
+    });
     // 中身が変わったときだけ描き直す（取り直しのたびに、中の焦点が消えないように）。
     let view = Memo::new(move |_| {
-        loaded
-            .data
-            .with(|d| d.as_ref().map(|d| overnight::summary_view(d.as_ref())))
+        loaded.data.with(|d| {
+            d.as_ref()
+                .map(|d| overnight::summary_view(d.as_ref(), now.get()))
+        })
     });
     view! {
         <div id="overnight-summary" class="overnight-summary" data-ui="overnight-summary">
@@ -318,8 +344,9 @@ fn SummaryBody(
                 None => loaded.error.with(Option::is_none).then(|| view! {
                     <p class="weak overnight-when" role="status">"読み込み中…"</p>
                 }).into_any(),
+                // 入口は終わった夜があるときだけ出すので、ここに来るのはサービスがまだ夜を終えていない間。
                 Some(SummaryView::NoNight) => view! {
-                    <p class="weak overnight-when">"終わった夜はまだありません。"</p>
+                    <p class="weak overnight-when">"まとめを用意しています。少し待つと出ます。"</p>
                 }.into_any(),
                 Some(SummaryView::Night { night, sections }) => view! {
                     <p class="weak overnight-when">
