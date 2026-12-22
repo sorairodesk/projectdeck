@@ -40,8 +40,6 @@ pub mod measurement_paths {
 
 /// 付けられる契約の数の上限。
 pub const MEASUREMENT_CONTRACTS_MAX: usize = 1000;
-/// 残せる結果の数の上限。
-pub const MEASUREMENT_RESULTS_MAX: usize = 10_000;
 /// 候補の名前の長さの上限（文字数）。
 pub const MEASUREMENT_CANDIDATE_MAX_CHARS: usize = 200;
 
@@ -225,13 +223,16 @@ impl MeasurementContract {
         if !unclear.is_empty() {
             return (MeasurementVerdict::Exception, unclear);
         }
+        // 0.1 を3回足して3で割ると 0.1 をわずかに超える、のような計算の端数で判定が変わらないように、
+        // 値の大きさに比べてごく小さい差は同じとみなす。
+        let slack = 1e-9 * self.baseline.abs().max(self.target.abs()).max(mean.abs());
         let mut short = Vec::new();
         let needs_beat = matches!(self.rule, AcceptRule::BeatsBaseline | AcceptRule::Both);
         let needs_reach = matches!(self.rule, AcceptRule::ReachesTarget | AcceptRule::Both);
-        if needs_beat && self.gain(mean) <= self.noise_floor {
+        if needs_beat && self.gain(mean) <= self.noise_floor + slack {
             short.push(MeasurementReason::WithinNoise);
         }
-        if needs_reach && self.gain(mean) < self.gain(self.target) {
+        if needs_reach && self.gain(mean) < self.gain(self.target) - slack {
             short.push(MeasurementReason::TargetNotReached);
         }
         if short.is_empty() {
@@ -494,7 +495,30 @@ mod tests {
         assert_eq!(reasons(&beats, &[115.0; 3]), vec![WithinNoise]);
         let mut gapped = latency();
         gapped.held_out = None;
+        assert_eq!(gapped.judge(&[98.0; 3]), MeasurementVerdict::Exception);
         assert_eq!(reasons(&gapped, &[98.0; 3]), vec![ContractGap]);
+    }
+
+    /// 目標ちょうど・ノイズの幅ちょうどの値が、小数の計算の端数で逆の判定にならない。
+    #[test]
+    fn rounding_does_not_flip_the_verdict_at_the_edge() {
+        let edge = |direction, baseline, target, noise_floor, rule| MeasurementContract {
+            direction,
+            baseline,
+            target,
+            noise_floor,
+            rule,
+            ..latency()
+        };
+        use MetricDirection::*;
+        let lower = edge(LowerIsBetter, 0.2, 0.1, 0.01, AcceptRule::Both);
+        assert_eq!(lower.judge(&[0.1; 3]), MeasurementVerdict::Accept);
+        let higher = edge(HigherIsBetter, 0.30, 0.35, 0.01, AcceptRule::Both);
+        assert_eq!(higher.judge(&[0.35; 3]), MeasurementVerdict::Accept);
+        assert_eq!(higher.judge(&[0.3499; 3]), MeasurementVerdict::Reject);
+        let beats = edge(HigherIsBetter, 0.7, 0.9, 0.1, AcceptRule::BeatsBaseline);
+        assert_eq!(beats.judge(&[0.8; 3]), MeasurementVerdict::Reject);
+        assert_eq!(beats.judge(&[0.8001; 3]), MeasurementVerdict::Accept);
     }
 
     #[test]

@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 
 use deck_api::{
     ApiError, ApiErrorKind, AttachedMeasurement, IdempotencyKey, MEASUREMENT_CANDIDATE_MAX_CHARS,
-    MEASUREMENT_RESULTS_MAX, MEASUREMENT_SEEDS_MAX, MeasurementReason, MeasurementResult,
-    MeasurementResultList, MeasurementResultsQuery, MeasurementTarget, MeasurementVerdict,
-    RecordMeasurementResultRequest, Timestamp, measurement_mean,
+    MEASUREMENT_SEEDS_MAX, MeasurementReason, MeasurementResult, MeasurementResultList,
+    MeasurementResultsQuery, MeasurementTarget, MeasurementVerdict, RecordMeasurementResultRequest,
+    Timestamp, measurement_mean,
 };
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +30,10 @@ const VERSION: u32 = 1;
 
 /// 再送の鍵の長さの上限（文字数）。
 const KEY_MAX_CHARS: usize = 200;
+
+/// ファイルの大きさの上限（バイト）。超える結果は断る（古い結果を黙って消さない）。CLI が1度に読める
+/// 応答（10 MB）より小さくして、残したものは全部一覧にできるようにする。
+const MAX_BYTES: usize = 8 << 20;
 
 /// 計った時刻が受け取った時刻より先でも許す幅（秒）。計った機械との時計のずれのぶん。
 const CLOCK_SKEW_SECS: i64 = 300;
@@ -98,7 +102,7 @@ impl Results {
         contract: Option<AttachedMeasurement>,
         now: Timestamp,
     ) -> Result<MeasurementResult, ApiError> {
-        let (lines, unreadable) = self.read()?;
+        let (lines, _) = self.read()?;
         if let Some(line) = lines
             .iter()
             .find(|line| line.key == request.idempotency_key)
@@ -108,14 +112,6 @@ impl Results {
             } else {
                 Err(conflict("この idempotency_key は別の結果で使われている"))
             };
-        }
-        if lines.len() + unreadable >= MEASUREMENT_RESULTS_MAX {
-            return Err(api_error(
-                ApiErrorKind::StorageFull,
-                format!(
-                    "計測の結果は {MEASUREMENT_RESULTS_MAX} 件までにする（{MEASUREMENT_RESULTS_FILE} をほかへ移すと、また残せる）"
-                ),
-            ));
         }
         let measured_at = request.measured_at.unwrap_or(now);
         let (verdict, reasons) = match &contract {
@@ -146,6 +142,16 @@ impl Results {
             },
         };
         let text = serde_json::to_string(&line).map_err(internal)?;
+        let size = std::fs::metadata(&self.file).map_or(0, |meta| meta.len() as usize);
+        if size + text.len() > MAX_BYTES {
+            return Err(api_error(
+                ApiErrorKind::StorageFull,
+                format!(
+                    "計測の結果は合わせて {} MB までにする（{MEASUREMENT_RESULTS_FILE} をほかへ移すと、また残せる）",
+                    MAX_BYTES >> 20
+                ),
+            ));
+        }
         append(&self.file, &text)
             .map_err(|error| internal(format!("計測の結果を残せない: {error}")))?;
         Ok(line.result)
@@ -219,11 +225,10 @@ impl Service {
         &self,
         request: RecordMeasurementResultRequest,
     ) -> Result<MeasurementResult, ApiError> {
-        let now = self.clock.now();
-        let request = check(request, now)?;
+        let request = check(request, self.clock.now())?;
         self.check_target(&request.target)?;
-        // Idea の契約をまだ写していない Track なら、先に写す。写せなければ、契約なしと取り違えない
-        // ように残すのをやめる。
+        // Idea の契約をまだ写していない Track なら、先に写す。写しに失敗したら、契約なしと取り違えない
+        // ように残すのをやめる（契約の数の上限で写さなかった Track は、契約なしとして残す）。
         self.carry_idea_contracts()?;
         let measurements = lock(&self.measurements);
         // 契約のファイルを読めないときも、契約なしと取り違えない。
@@ -233,6 +238,8 @@ impl Service {
             .iter()
             .find(|a| a.target == request.target)
             .cloned();
+        // 写した契約の決めた時刻より前にならないように、時刻は写したあとに読む。
+        let now = self.clock.now();
         measurements.results.record(request, contract, now)
     }
 
@@ -318,6 +325,21 @@ mod tests {
         let refused = results.record(other, None, at(9)).unwrap_err();
         assert_eq!(refused.kind, ApiErrorKind::Conflict);
         assert_eq!(results.read().unwrap().0.len(), 2);
+    }
+
+    #[test]
+    fn a_full_file_refuses_new_results_and_keeps_the_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(MEASUREMENT_RESULTS_FILE);
+        let results = Results::open(file.clone());
+        results.record(request("a"), None, at(1)).unwrap();
+        let full = std::fs::read_to_string(&file).unwrap() + &"x".repeat(MAX_BYTES) + "\n";
+        std::fs::write(&file, &full).unwrap();
+        let refused = results.record(request("b"), None, at(2)).unwrap_err();
+        assert_eq!(refused.kind, ApiErrorKind::StorageFull);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), full);
+        // 残してある結果の再送には答える。
+        assert!(results.record(request("a"), None, at(3)).is_ok());
     }
 
     #[test]
