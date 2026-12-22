@@ -98,6 +98,15 @@ fn minute_now() -> Signal<Timestamp> {
     minute::current(RwSignal::new(0))
 }
 
+/// 焦点が、月のボタンか欄の中にあるか、どこにもないか。ほかの部品（パレットや書きかけの欄）に焦点がある
+/// ときの Esc は、その部品のもの。
+fn focus_is_ours() -> bool {
+    document().active_element().is_none_or(|active| {
+        active.tag_name().eq_ignore_ascii_case("body")
+            || matches!(active.closest(".overnight-host"), Ok(Some(_)))
+    })
+}
+
 /// 上のバーの月のボタンと、押すと開く欄。
 #[component]
 pub fn OvernightButton() -> impl IntoView {
@@ -122,9 +131,9 @@ pub fn OvernightButton() -> impl IntoView {
             let _ = button.focus();
         }
     });
-    // Esc は、焦点がどこにあっても閉じる（欄の中の描き直しで焦点が消えたあとも閉じられるように）。
+    // Esc で閉じる。欄の中の描き直しで焦点が消えたあとも閉じられるように、window で受ける。
     let esc = window_event_listener(leptos::ev::keydown, move |ev: web_sys::KeyboardEvent| {
-        if open.get_untracked() && ev.key() == "Escape" && !ev.is_composing() {
+        if open.get_untracked() && ev.key() == "Escape" && !ev.is_composing() && focus_is_ours() {
             ev.prevent_default();
             close.run(());
         }
@@ -309,19 +318,21 @@ fn SummaryBody(
         night.track();
         client::fetch_overnight_summary()
     });
-    // 取れたまとめが画面の思う夜と違えば、状態から聞き直す（聞き直すと、まとめも取り直す）。
+    // 取れたまとめが画面の思う夜と違えば、状態から聞き直す（聞き直すと、まとめも取り直す）。待つのは1本だけ。
+    let waiting = StoredValue::new(false);
     Effect::new(move |_| {
         let behind = loaded.data.with(|d| {
             d.as_ref()
                 .is_some_and(|d| d.as_ref().map(|d| d.night) != night.get_untracked())
         });
-        if !behind {
+        if !behind || waiting.get_value() {
             return;
         }
+        waiting.set_value(true);
         spawn_local(async move {
             client::sleep(CATCH_UP_MS).await;
-            // 待つ間にまとめを畳んだら、聞き直さない。
-            if loaded.data.try_with_untracked(|_| ()).is_some()
+            // 待つ間にまとめを畳んだら（値がもうなければ）、聞き直さない。
+            if waiting.try_set_value(false).is_none()
                 && let Ok(mode) = client::fetch_overnight().await
             {
                 state.mode.try_set(Some(mode));
