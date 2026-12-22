@@ -195,6 +195,7 @@ async fn every_worktree_branch_and_pr_of_a_project_comes_in_one_answer() {
         state: WorktreeState::Present,
         repo: repo(),
         branch: Some(branch.into()),
+        main: false,
         sessions: sessions.iter().map(|id| (*id).clone()).collect(),
     };
     let of = |id: &TrackId| {
@@ -238,6 +239,9 @@ async fn every_worktree_branch_and_pr_of_a_project_comes_in_one_answer() {
     );
 
     assert_eq!(p.list("").await.items, list.items);
+    // 作業フォルダにした中のフォルダだけが消えても、worktree は残っている。
+    std::fs::remove_dir(one.join("src")).unwrap();
+    assert_eq!(p.list("").await.items, list.items);
     assert_eq!(
         p.list(&format!("?track={second}")).await.items,
         [of(&second)]
@@ -279,6 +283,13 @@ async fn worktrees_that_cannot_be_opened_here_say_why() {
     .await;
     p.session(&track, SessionRole::Chat, "server", "/tmp", "k7")
         .await;
+    // worktree の中にある、別のリポジトリ。外側の worktree のブランチを付けない。
+    let vendor = detached.join("vendor");
+    std::fs::create_dir(&vendor).unwrap();
+    git(&vendor, &["init", "-q", "-b", "main"]);
+    p.work_session(&track, &vendor, "k8").await;
+    // clone の本体。ほかの作業もブランチを切り替えるので、この Track のブランチには数えない。
+    p.work_session(&track, &p.clone, "k9").await;
     let path = |path: &Path| path.to_str().unwrap().to_owned();
     git(&p.clone, &["worktree", "remove", "--force", &path(&pruned)]);
     // フォルダだけを消した worktree は、git がまだブランチを覚えている。
@@ -300,6 +311,13 @@ async fn worktrees_that_cannot_be_opened_here_say_why() {
     assert_eq!(
         seen,
         [
+            (
+                path(&p.clone),
+                WorktreeState::Present,
+                None,
+                Some("develop")
+            ),
+            (path(&vendor), WorktreeState::Unread, None, None),
             (path(&detached), WorktreeState::Remote, None, None),
             (
                 "/Users/user/wt".into(),
@@ -318,9 +336,45 @@ async fn worktrees_that_cannot_be_opened_here_say_why() {
             (path(&detached), WorktreeState::Present, None, None),
         ]
     );
+    let main: Vec<_> = places.worktrees.iter().filter(|w| w.main).collect();
+    assert_eq!(main.len(), 1);
+    assert_eq!(main[0].path, path(&p.clone));
     assert_eq!(
         places.branches,
         [branch("feature/left", BranchPush::NotPushed)]
+    );
+}
+
+/// clone の origin が作業の Issue のリポジトリと違えば、Issue の方を名乗り、push 済みとは言わない（リンクも
+/// 出さない）。
+#[tokio::test]
+async fn a_clone_pointing_elsewhere_does_not_choose_the_link() {
+    let p = places();
+    let track = p.track(1).await;
+    let one = p.worktree("one", "feature/one");
+    p.pushed("feature/one");
+    let id = p.work_session(&track, &one, "k1").await;
+    p.h.emit(vec![DeckEvent::BindingAdded(WorkBinding {
+        target: BindingTarget::Work(work_ref(1)),
+        session: id,
+    })]);
+    let query = format!("?track={track}");
+    let places = p.list(&query).await.items.remove(0);
+    assert_eq!(places.branches, [branch("feature/one", BranchPush::Pushed)]);
+    git(
+        &p.clone,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/else/where.git",
+        ],
+    );
+    let places = p.list(&query).await.items.remove(0);
+    assert_eq!(places.worktrees[0].repo, repo());
+    assert_eq!(
+        places.branches,
+        [branch("feature/one", BranchPush::Unknown)]
     );
 }
 

@@ -86,7 +86,7 @@ deck-cli track model-suggestion --kind implement [--project <企画のID>]  # �
 
 `track provenance` だけは `GET /v2/track-provenance?track=…`（#319）を読みます。作った人（利用者・統括 bot・Duet・窓口・Issue から取り込み）と、Idea から上げた記録を古い順に出し、窓口の `adopt_track` で上げたときは承認の文も出します。時刻はこの機械の時間帯です。
 
-`track places` は `GET /v2/track-places?project=…&track=…`（#488）を読みます。Track ごとに、作業のセッションの worktree（端末と絶対パス）、ブランチ、つないだ PR を1行ずつ出します。worktree やブランチが2つ以上ある Track も全部出し、worktree がもう片付いている・別の端末にある・worktree として読めない、ブランチを push していない・分からない、を書き分けます。別の端末の worktree は、まだあるかを確かめません。push の有無は、開いている PR と、サービスの PC の clone が最後に見た origin から決めます（GitHub には聞きません）。
+`track places` は `GET /v2/track-places?project=…&track=…`（#488）を読みます。Track ごとに、作業のセッションの worktree（端末と絶対パス）、ブランチ、つないだ PR を1行ずつ出します。worktree やブランチが2つ以上ある Track も全部出し、worktree がもう片付いている・別の端末にある・worktree として読めない、ブランチを push していない・分からない、を書き分けます。別の端末の worktree は、まだあるかを確かめません。clone の本体で動いたセッションは「clone の本体」と印を付け、そのブランチは作業のブランチに数えません。push の有無は、開いている PR と、サービスの PC の clone が最後に見た origin から決めます（GitHub には聞きません）。
 
 `track model-suggestion` は `GET /v2/model-suggestion`（#247 の④）を読みます。種類は implement・research・review・optimize・docs のどれかで、知らない種類はサービスが断ります。おすすめの実行役（実行役・モデル・推論の強さ）と、2番手が上回るかもしれないときの試す候補を、根拠の件数（何件中何件採用）と費用の中央値つきで出し、サービスの根拠の文を添えます。割合は [`run-tally`](#実績表run-tally) と同じく出しません。`--project` を省くと全部の企画の実績から決めます。目安で、Deck はこの提案でモデルを変えません（Track・企画の設定のモデルが先）。
 
@@ -314,7 +314,7 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 | `track list` | `TrackCard` の配列 | `track`・`open_attention`・`pr`・`lane_lock`・`sessions`・`display` |
 | `track show` | `TrackCard` 1つ | 同上 |
 | `track provenance` | `TrackProvenance` | `track`・`created_by`・`created_at`・`adoptions`（`at`・`by`・`approval`） |
-| `track places` | `TrackPlacesList` | `generated_at`・`items`（`track`・`project`・`title`・`worktrees`（`host`・`host_name`・`path`・`state`・`repo`・`branch`・`sessions`）・`branches`（`repo`・`name`・`push`・`url`）・`prs`（`repo`・`number`・`url`・`state`・`branch`・`from_fork`）） |
+| `track places` | `TrackPlacesList` | `generated_at`・`items`（`track`・`project`・`title`・`worktrees`（`host`・`host_name`・`path`・`state`・`repo`・`branch`・`main`・`sessions`）・`branches`（`repo`・`name`・`push`・`url`）・`prs`（`repo`・`number`・`url`・`state`・`branch`・`from_fork`）） |
 | `track model-suggestion` | `ModelSuggestion` | `kind`・`project`・`recording`・`pick`・`explore`（`executor`・`model`・`effort`・`runs`・`adopted`・`adoption_permille`・`low_permille`・`high_permille`・`median_cost_micro_usd`・`evidence`）・`note` |
 | `idea add`・`idea show` | `Idea`（`schema/api/Idea.schema.json`） | `id`・`text`・`state`・`target`・`issue`・`draft` |
 | `idea list` | `Idea` の配列 | 同上 |

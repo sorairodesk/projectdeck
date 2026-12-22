@@ -11,12 +11,14 @@
 //! 並べて動かす）。全体を [`LOOK_TIMEOUT`] で打ち切り、読めなかった clone のものは「読めない」として返す。
 //! GitHub と、SSH の先の端末には聞かない。
 //!
-//! clone の設定はエージェントも書けるので、git は変更を読むとき（[`crate::worktree_diff`]）と同じ守りの
-//! 設定で動かす。動かす場所は設定にある clone だけで、セッションの作業フォルダでは動かさない。
+//! clone の `.git` はエージェントも書けるので、git は変更を読むとき（[`crate::worktree_diff`]）と同じ守りの
+//! 設定で動かす。動かす場所は設定にある clone だけで、セッションの作業フォルダでは動かさない。一覧に
+//! 載っているだけでは信じず、作業フォルダの `.git` がその clone を指すことも確かめる（[`git_root`]）。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -26,14 +28,19 @@ use deck_store::StoredState;
 use super::diff::session_repos;
 use super::{Service, lock, tracks};
 use crate::devices::Devices;
+use crate::worktree_checkpoint::open_plain;
 use crate::worktree_diff::{ReadError, prepare};
 
 /// clone を読んでよい時間の合計（clone は並べて読む）。看板を開くたびに引くので、応答を1秒以内に収める。
 const LOOK_TIMEOUT: Duration = Duration::from_millis(800);
+/// worktree の `.git` のファイル（`gitdir: <パス>` の1行）を読む量の上限。
+const MAX_POINTER_BYTES: u64 = 8 * 1024;
 
 /// 手元の clone 1つから読んだもの。
 #[derive(Debug)]
 struct LocalClone {
+    /// 共有の `.git` の実体のパス。
+    common: PathBuf,
     /// origin のリポジトリ（小文字）。GitHub のものと分からなければ `None`。
     repo: Option<RepoRef>,
     worktrees: Vec<Checkout>,
@@ -41,11 +48,13 @@ struct LocalClone {
     pushed: HashSet<String>,
 }
 
-/// clone の worktree 1つ（clone 自身を含む）。
+/// clone の worktree 1つ。
 #[derive(Debug, PartialEq, Eq)]
 struct Checkout {
     path: PathBuf,
     branch: Option<String>,
+    /// clone の本体（`git worktree add` で作ったものではない）。
+    main: bool,
 }
 
 /// 場所を決めるのに使う、Track によらないもの。
@@ -123,7 +132,9 @@ impl Around<'_> {
             let Some((worktree, push)) = self.worktree(session) else {
                 continue;
             };
-            if let Some(name) = &worktree.branch {
+            // clone の本体は、ほかの作業でもブランチを切り替えて使うので、今のブランチがこの Track の
+            // ものとは限らない。
+            if let Some(name) = worktree.branch.as_ref().filter(|_| !worktree.main) {
                 add_branch(&mut branches, worktree.repo.as_ref(), name, push);
             }
             match worktrees
@@ -164,6 +175,7 @@ impl Around<'_> {
             state: WorktreeState::Remote,
             repo: self.bound_repo(&session.id),
             branch: None,
+            main: false,
             sessions: vec![session.id.clone()],
         };
         if self.is_remote(&session.host) {
@@ -175,10 +187,18 @@ impl Around<'_> {
                 Some(found) => (WorktreeState::Present, Some(found)),
                 None => (WorktreeState::Unread, None),
             },
-            // フォルダだけを消した worktree は、`git worktree prune` まで一覧に残るので、ブランチが分かる。
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (WorktreeState::Removed, self.listed(path))
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => match self.listed(path) {
+                // 中のフォルダだけが消え、worktree は残っている。
+                Some((_, checkout)) if checkout.path.is_dir() => {
+                    match self.containing(&checkout.path) {
+                        Some(found) => (WorktreeState::Present, Some(found)),
+                        None => (WorktreeState::Unread, None),
+                    }
+                }
+                // フォルダだけを消した worktree は、`git worktree prune` まで一覧に残るので、ブランチが
+                // 分かる。
+                found => (WorktreeState::Removed, found),
+            },
             Err(_) => (WorktreeState::Unread, None),
         };
         out.state = state;
@@ -186,11 +206,16 @@ impl Around<'_> {
         if let Some((clone, checkout)) = found {
             out.path = checkout.path.to_string_lossy().into_owned();
             out.branch = checkout.branch.clone();
-            if clone.repo.is_some() {
-                out.repo = clone.repo.clone();
-            }
+            out.main = checkout.main;
             if let Some(name) = &checkout.branch {
                 push = clone.push_of(name);
+            }
+            // 紐づけた Issue のリポジトリを先にする（clone の設定は書き換えられるため）。origin と
+            // 食い違えば、どちらに push したのか分からない。
+            match (&out.repo, &clone.repo) {
+                (None, origin) => out.repo = origin.clone(),
+                (Some(bound), Some(origin)) if bound != origin => push = BranchPush::Unknown,
+                _ => {}
             }
         }
         Some((out, push))
@@ -206,16 +231,19 @@ impl Around<'_> {
         by_ssh || (!service.0.is_empty() && host != service)
     }
 
-    /// `real`（実体のパス）を含む worktree。入れ子なら内側のもの。
+    /// `real`（実体のパス）のある worktree。設定にある clone のものでなければ `None`。
     fn containing(&self, real: &Path) -> Option<(&LocalClone, &Checkout)> {
+        let (root, common) = git_root(real)?;
         self.checkouts()
-            .filter(|(_, checkout)| real.starts_with(&checkout.path))
-            .max_by_key(|(_, checkout)| checkout.path.components().count())
+            .find(|(clone, checkout)| clone.common == common && checkout.path == root)
     }
 
-    /// 一覧に `path` そのもので載っている worktree。
+    /// もうないフォルダ `path` を含んでいた、一覧に残っている worktree。入れ子なら内側のもの。clone の
+    /// 本体は、中に置いた worktree が片付いただけかもしれないので選ばない。
     fn listed(&self, path: &Path) -> Option<(&LocalClone, &Checkout)> {
-        self.checkouts().find(|(_, checkout)| checkout.path == path)
+        self.checkouts()
+            .filter(|(_, checkout)| !checkout.main && path.starts_with(&checkout.path))
+            .max_by_key(|(_, checkout)| checkout.path.components().count())
     }
 
     fn checkouts(&self) -> impl Iterator<Item = (&LocalClone, &Checkout)> {
@@ -394,6 +422,9 @@ fn look_clones(roots: &[PathBuf], deadline: Instant) -> Vec<LocalClone> {
 
 fn look_clone(dir: &Path, deadline: Instant) -> Result<LocalClone, ReadError> {
     let git = prepare(dir, deadline)?.git;
+    let (_, common) = git_root(dir)
+        .filter(|(root, _)| root == dir)
+        .ok_or_else(|| ReadError::git("clone の .git をたどれない"))?;
     let mut worktrees = parse_worktrees(&git.text(&["worktree", "list", "--porcelain"])?);
     for checkout in &mut worktrees {
         if let Ok(real) = fs::canonicalize(&checkout.path) {
@@ -416,13 +447,48 @@ fn look_clone(dir: &Path, deadline: Instant) -> Result<LocalClone, ReadError> {
         .ok()
         .and_then(|url| github_repo(url.trim()));
     Ok(LocalClone {
+        common,
         repo,
         worktrees,
         pushed,
     })
 }
 
-/// `git worktree list --porcelain` の出力。
+/// `dir`（実体のパス）のある worktree の一番上と、その共有の `.git`（どちらも実体のパス）。git と同じく、
+/// 上へたどって最初に `.git` のあるフォルダを一番上とする。git は動かさず、ファイルだけを読む。
+fn git_root(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let root = dir
+        .ancestors()
+        .find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok())?;
+    let dot_git = root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        fs::canonicalize(&dot_git).ok()?
+    } else {
+        let file = open_plain(&dot_git).ok()??;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut text = String::new();
+        file.take(MAX_POINTER_BYTES)
+            .read_to_string(&mut text)
+            .ok()?;
+        let target = text
+            .trim_end_matches(['\n', '\r'])
+            .strip_prefix("gitdir: ")?;
+        fs::canonicalize(root.join(target)).ok()?
+    };
+    // `git worktree add` で作ったものは `<共有の .git>/worktrees/<名前>` を指す。
+    let common = match git_dir.parent() {
+        Some(parent) if parent.file_name() == Some(OsStr::new("worktrees")) => {
+            parent.parent()?.to_path_buf()
+        }
+        _ => git_dir,
+    };
+    Some((root.to_path_buf(), common))
+}
+
+/// `git worktree list --porcelain` の出力。最初の1つが clone の本体。絶対パスでない行（書き換えられた
+/// 記録など）は捨てる。
 fn parse_worktrees(text: &str) -> Vec<Checkout> {
     let mut out: Vec<Checkout> = Vec::new();
     for line in text.lines() {
@@ -430,6 +496,7 @@ fn parse_worktrees(text: &str) -> Vec<Checkout> {
             out.push(Checkout {
                 path: PathBuf::from(path),
                 branch: None,
+                main: out.is_empty(),
             });
         } else if let Some(name) = line.strip_prefix("branch refs/heads/")
             && let Some(last) = out.last_mut()
@@ -437,6 +504,7 @@ fn parse_worktrees(text: &str) -> Vec<Checkout> {
             last.branch = Some(name.to_owned());
         }
     }
+    out.retain(|checkout| checkout.path.is_absolute());
     out
 }
 
@@ -476,12 +544,14 @@ mod tests {
         let text = "worktree /c/r\nHEAD 1111\nbranch refs/heads/develop\n\n\
                     worktree /w/issue 1\nHEAD 2222\nbranch refs/heads/feature/a\n\n\
                     worktree /w/two\nHEAD 3333\ndetached\n\n\
-                    worktree /w/gone\nHEAD 4444\nbranch refs/heads/b\nprunable gitdir file points to non-existent location\n\n";
-        let found: Vec<(String, Option<String>)> = parse_worktrees(text)
-            .into_iter()
-            .map(|w| (w.path.display().to_string(), w.branch))
-            .collect();
-        let named = |path: &str, branch: Option<&str>| (path.to_owned(), branch.map(str::to_owned));
+                    worktree /w/gone\nHEAD 4444\nbranch refs/heads/b\nprunable gitdir file points to non-existent location\n\n\
+                    worktree \nHEAD 5555\nbranch refs/heads/c\n\n";
+        let found = parse_worktrees(text);
+        let named = |path: &str, branch: Option<&str>| Checkout {
+            path: path.into(),
+            branch: branch.map(str::to_owned),
+            main: path == "/c/r",
+        };
         assert_eq!(
             found,
             [
@@ -549,5 +619,36 @@ mod tests {
             Some("https://github.com/o/r/tree/feature/a%231")
         );
         assert_eq!(branches[1].url, None, "リポジトリが分からなければ指せない");
+    }
+
+    /// 時間内に答えない clone は待たずに飛ばす（その worktree は「読めない」になる）。
+    #[test]
+    fn clones_are_not_waited_for_past_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "develop"])
+            .arg(dir.path())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        // worktree の置き場所（git ではないフォルダ）は読まない。
+        let place = tempfile::tempdir().unwrap();
+        let roots = [place.path().to_path_buf(), dir.path().to_path_buf()];
+        let soon = Instant::now() + Duration::from_secs(30);
+        let clones = look_clones(&roots, soon);
+        let [found] = clones.as_slice() else {
+            panic!("clone は1つ");
+        };
+        let real = fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(found.common, real.join(".git"));
+        assert_eq!(
+            found.worktrees,
+            [Checkout {
+                path: real,
+                branch: Some("develop".into()),
+                main: true,
+            }]
+        );
+        assert!(look_clones(&roots, Instant::now()).is_empty());
     }
 }

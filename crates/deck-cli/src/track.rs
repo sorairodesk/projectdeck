@@ -481,7 +481,15 @@ fn worktree_line(worktree: &TrackWorktree) -> String {
         (None, WorktreeState::Present) => " ブランチの上にいない".into(),
         (None, _) => String::new(),
     };
-    format!("  worktree：{}（{host}{state}）{branch}", worktree.path)
+    let main = if worktree.main {
+        "・clone の本体"
+    } else {
+        ""
+    };
+    format!(
+        "  worktree：{}（{host}{state}{main}）{branch}",
+        worktree.path
+    )
 }
 
 fn repo_prefix(repo: Option<&RepoRef>) -> String {
@@ -714,7 +722,8 @@ mod tests {
                 "worktrees": [
                     { "host": "server", "path": "/w/one", "state": "present",
                       "branch": "feature/a", "sessions": ["s2"] },
-                    { "host": "server", "path": "/w/two", "state": "present", "sessions": ["s1"] },
+                    { "host": "server", "path": "/w/two", "state": "present", "main": true,
+                      "sessions": ["s1"] },
                     { "host": "server", "path": "/w/old", "state": "removed", "sessions": ["s0"] },
                     { "host": "mac", "host_name": "MacBook", "path": "/u/w", "state": "remote",
                       "sessions": ["s3"] },
@@ -738,7 +747,7 @@ mod tests {
             [
                 "deck t1 「題」",
                 "  worktree：/w/one（server） feature/a",
-                "  worktree：/w/two（server） ブランチの上にいない",
+                "  worktree：/w/two（server・clone の本体） ブランチの上にいない",
                 "  worktree：/w/old（server・もう片付いている）",
                 "  worktree：/u/w（MacBook・別の端末）",
                 "  ブランチ：o/r feature/a（push していない）",

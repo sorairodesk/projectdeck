@@ -76,6 +76,10 @@ pub struct TrackWorktree {
     /// ほかの状態で省かれていれば、分からない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// `git worktree add` で作ったものではなく、clone の本体（ほかの作業もブランチを切り替えて使う）。
+    /// そのブランチは、この Track のものとは限らないので [`TrackPlaces::branches`] に入れない。
+    #[serde(default)]
+    pub main: bool,
     /// この worktree で動いた、この Track の作業のセッション。新しく始めた順。
     pub sessions: Vec<SessionId>,
 }
@@ -86,7 +90,7 @@ pub struct TrackWorktree {
 pub enum WorktreeState {
     /// サービスの PC にある。
     Present,
-    /// もう片付いている（フォルダがない）。
+    /// もう片付いている（フォルダがない）。`path` は、一覧に残っていなければセッションの作業フォルダ。
     Removed,
     /// サービスの PC ではない端末（SSH の先など）にある。まだあるかは確かめない。
     Remote,
@@ -119,7 +123,8 @@ pub struct TrackBranch {
 pub enum BranchPush {
     /// push していない。
     NotPushed,
-    /// 分からない（閉じた・merge した PR のブランチで、もう消したかもしれない。手元の clone を読めない）。
+    /// 分からない（閉じた・merge した PR のブランチで、もう消したかもしれない。手元の clone を読めない。
+    /// clone の origin が、作業の Issue のリポジトリと違う）。
     Unknown,
     /// push してある。まだ push していないコミットが手元にあるかは見ない。
     Pushed,
@@ -166,6 +171,7 @@ mod tests {
                 state: WorktreeState::Remote,
                 repo: None,
                 branch: None,
+                main: false,
                 sessions: vec![SessionId("s1".into())],
             }],
             branches: Vec::new(),
@@ -179,6 +185,7 @@ mod tests {
                 "host": "mac",
                 "path": "/w/issue-1",
                 "state": "remote",
+                "main": false,
                 "sessions": ["s1"],
             }],
         });
