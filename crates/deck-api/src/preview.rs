@@ -85,6 +85,7 @@ pub struct TrackPreview {
 pub struct TrackPreviewLog {
     pub track: TrackId,
     /// 今の回（動いていなければ直前の回）の出力の最後（[`PREVIEW_LOG_MAX_BYTES`] まで）。まだ出力がなければ空。
+    /// 改行で終わっていない最後の語は、書いている途中かもしれないので `…` にする。
     pub text: String,
     /// これより前の出力を省いた。
     pub truncated: bool,

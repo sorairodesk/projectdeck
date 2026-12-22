@@ -100,7 +100,6 @@ impl Service {
     /// Track のプレビューの出力の最後（[`PREVIEW_LOG_PATH`]）。
     pub fn track_preview_log(&self, track: &TrackId) -> Result<TrackPreviewLog, ApiError> {
         let dir = self.preview_dirs(track)?.view;
-        let live = is_live(&dir);
         let tail = match preview::log_file(&dir, self.mcp_calls.data_dir()) {
             Some(file) => read_tail(&file, LOG_READ_BYTES).map_err(|error| {
                 eprintln!("deck-service: {} を読めない: {error}", file.display());
@@ -109,7 +108,7 @@ impl Service {
             None => None,
         };
         let (text, truncated) = tail.map_or_else(Default::default, |(text, cut)| {
-            let (text, dropped) = shown_log(&text, cut, live, PREVIEW_LOG_MAX_BYTES);
+            let (text, dropped) = shown_log(&text, cut, PREVIEW_LOG_MAX_BYTES);
             (text, cut || dropped)
         });
         Ok(TrackPreviewLog {
@@ -232,16 +231,20 @@ const MARK: char = '\0';
 /// 出力（ファイルの前を省いて読んだら `cut`）を画面に返す形にして、最後の `max` バイトまでにする。前を
 /// 省いたら `true`。
 ///
-/// 動いているあいだ（`live`）は、書いている途中の最後の行を出さない（秘密の途中までしか届いていないことが
+/// 改行で終わっていなければ、最後の語を `…` にする（書いている途中で、秘密の途中までしか届いていないことが
 /// ある）。前を省いて読んだときは、秘密の途中から始まりうるので、最初の行と、頭のない秘密鍵の続きを捨てる。
-fn shown_log(text: &str, cut: bool, live: bool, max: usize) -> (String, bool) {
-    let mut text = mark_escapes(text);
+fn shown_log(text: &str, cut: bool, max: usize) -> (String, bool) {
+    let mut text = mark_escapes(&notes_on_their_own_lines(text));
     if cut {
         text.drain(..text.find('\n').map_or(text.len(), |at| at + 1));
         text.drain(..headless_key_end(&text));
     }
-    if live {
-        text.truncate(text.rfind('\n').map_or(0, |at| at + 1));
+    if !text.is_empty() && !text.ends_with('\n') {
+        let word = text.rfind(char::is_whitespace).map_or(0, |at| {
+            at + text[at..].chars().next().map_or(1, char::len_utf8)
+        });
+        text.truncate(word);
+        text.push('…');
     }
     let text = redact_marked(&text);
     if text.len() <= max {
@@ -256,6 +259,36 @@ fn shown_log(text: &str, cut: bool, live: bool, max: usize) -> (String, bool) {
         _ => from,
     };
     (text[from..].to_string(), true)
+}
+
+/// Deck が足した記録の行（`[deck <時刻> preview] …`、[`crate::workspace::preview`]）が、dev server の
+/// 書いている途中の行に割り込んでいたら、その行の前へ出す。割られた行をつなぎ直して、秘密を形で見つけ
+/// られるようにする。
+fn notes_on_their_own_lines(text: &str) -> String {
+    const HEAD: &str = "[deck ";
+    let mut out = String::with_capacity(text.len());
+    // `out` の中の、今の行の頭。
+    let mut line = 0;
+    for piece in text.split_inclusive('\n') {
+        let note = piece.match_indices(HEAD).map(|(at, _)| at).find(|at| {
+            let rest = piece[at + HEAD.len()..].trim_start_matches(|c: char| c.is_ascii_digit());
+            rest.starts_with(" preview] ")
+        });
+        match note {
+            Some(at) if out.len() + at > line => {
+                out.push_str(&piece[..at]);
+                out.insert_str(line, &piece[at..]);
+                line += piece.len() - at;
+            }
+            _ => {
+                out.push_str(piece);
+                if piece.ends_with('\n') {
+                    line = out.len();
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 文が秘密鍵の途中から始まっていれば（頭の行より先に終わりの行があれば）、その終わりの行まで。
@@ -280,12 +313,11 @@ fn headless_key_end(text: &str) -> usize {
 /// 飾りは文字の間のどこにでも入る。すぐ前の語とくっつけて読むと秘密の頭が分からず（`token` に続く色つきの
 /// 秘密）、離して読むと途中に飾りのある秘密が分からないので、離した形とくっつけた形の両方で伏せる。
 fn redact_marked(text: &str) -> String {
-    let mut text = crate::redact::redacted(text);
     if !text.contains(MARK) {
-        return text;
+        return crate::redact::redacted(text);
     }
+    let mut text = crate::redact::redacted(&redact_after_marks(text));
     // 途中の飾りまでで秘密の形になったものは、飾りの後ろに続きが残る。続きも捨てる。
-    const MASK: &str = "[伏字: ";
     let mut at = 0;
     while let Some(found) = text[at..].find(MASK) {
         let start = at + found + MASK.len();
@@ -302,6 +334,37 @@ fn redact_marked(text: &str) -> String {
     }
     text.retain(|c| c != MARK);
     crate::redact::redacted(&text)
+}
+
+/// 伏字の頭（[`crate::redact::mask_text`]）。
+const MASK: &str = "[伏字: ";
+
+/// 語のすぐ後ろの目印から始まり、途中にも目印がある秘密を伏せる（前とは離し、後ろはつなげて読む）。
+fn redact_after_marks(text: &str) -> String {
+    /// 秘密の頭があるかを見る長さ（文字数）。
+    const LOOK: usize = 512;
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_inclusive(char::is_whitespace) {
+        let mut before = None;
+        let hit = word.char_indices().find_map(|(at, c)| {
+            let after_word =
+                c == MARK && before.is_some_and(|b: char| b.is_alphanumeric() || b == '_');
+            before = Some(c);
+            let joined = || word[at..].chars().filter(|c| *c != MARK);
+            let found = after_word
+                && crate::redact::redacted(&joined().take(LOOK).collect::<String>())
+                    .starts_with(MASK);
+            found.then(|| (at, crate::redact::redacted(&joined().collect::<String>())))
+        });
+        match hit {
+            Some((at, hidden)) => {
+                out.push_str(&word[..at]);
+                out.push_str(&hidden);
+            }
+            None => out.push_str(word),
+        }
+    }
+    out
 }
 
 /// 端末のエスケープシーケンスと、改行・タブのほかの制御文字を [`MARK`] に替える。行の頭へ戻る印（`\r`）は
@@ -386,8 +449,17 @@ mod tests {
             format!("a\u{1b}]0;title\u{7}{token}"),
             format!("key {head}\u{1b}[1m{rest}"),
             format!("a\0{token}"),
+            format!("token\u{1b}[32m{head}\u{1b}[1m{rest}\u{1b}[0m"),
+            format!("loading\u{1b}[2K\u{1b}[1G{head}\u{1b}[1m{rest} next"),
+            format!(
+                "token{}",
+                token
+                    .chars()
+                    .map(|c| format!("\u{1b}[31m{c}"))
+                    .collect::<String>()
+            ),
         ] {
-            let (text, dropped) = shown_log(&format!("{line}\n"), false, true, 1024);
+            let (text, dropped) = shown_log(&format!("{line}\n"), false, 1024);
             assert!(!dropped);
             assert!(text.contains("伏字"), "{line:?}: {text:?}");
             assert!(!text.contains(&rest[..8]), "{line:?}: {text:?}");
@@ -401,7 +473,7 @@ mod tests {
         let token = token();
         let long = format!("{}\nTOKEN={token}\nend\n", "x".repeat(200));
         for max in 1..long.len() {
-            let (text, _) = shown_log(&long, false, false, max);
+            let (text, _) = shown_log(&long, false, max);
             assert!(text.len() <= max);
             assert!(!text.contains(&token[token.len() - 8..]), "{max}: {text}");
         }
@@ -412,45 +484,70 @@ mod tests {
     fn a_read_from_the_middle_drops_what_it_cannot_judge() {
         let token = token();
         assert_eq!(
-            shown_log(&format!("{}\nready\n", &token[8..]), true, true, 1024).0,
+            shown_log(&format!("{}\nready\n", &token[8..]), true, 1024).0,
             "ready\n"
         );
-        assert_eq!(shown_log(&token[8..], true, false, 1024).0, "");
+        assert_eq!(shown_log(&token[8..], true, 1024).0, "");
         let dashes = "-".repeat(5);
         let key = format!("x\nMIIEowIBAAKC\nAQEA1234\n{dashes}END RSA PRIVATE KEY{dashes}\nok\n");
-        assert_eq!(shown_log(&key, true, true, 1024).0, "ok\n");
+        assert_eq!(shown_log(&key, true, 1024).0, "ok\n");
         // 頭のある鍵は、伏字にするほうに任せる。
         let whole = format!(
             "x\nbefore\n{dashes}BEGIN PRIVATE KEY{dashes}\nMIIE\n{dashes}END PRIVATE KEY{dashes}\nok\n"
         );
-        let text = shown_log(&whole, true, true, 1024).0;
+        let text = shown_log(&whole, true, 1024).0;
         assert!(
             text.starts_with("before\n") && text.ends_with("ok\n") && !text.contains("MIIE"),
             "{text}"
         );
     }
 
-    /// 動いているあいだは、書いている途中の行を出さない。終わったら最後まで出す。
+    /// 改行で終わっていない最後の語は、書いている途中かもしれないので出さない。
     #[test]
-    fn an_unfinished_line_waits_while_it_runs() {
+    fn an_unfinished_word_is_not_shown() {
         let half = format!("ready\nTOKEN={}", &token()[..12]);
-        assert_eq!(shown_log(&half, false, true, 1024).0, "ready\n");
-        assert_eq!(shown_log("half", false, true, 1024).0, "");
-        assert_eq!(shown_log("ready\nbye", false, false, 1024).0, "ready\nbye");
+        assert_eq!(shown_log(&half, false, 1024).0, "ready\n…");
+        assert_eq!(shown_log("Press h", false, 1024).0, "Press …");
+        assert_eq!(shown_log("half", false, 1024).0, "…");
+        assert_eq!(shown_log("ready\n", false, 1024).0, "ready\n");
+        assert_eq!(shown_log("", false, 1024).0, "");
+    }
+
+    /// 書いている途中の行に Deck の記録が割り込んでも、秘密の途中までや続きを出さない。
+    #[test]
+    fn a_note_in_the_middle_of_a_line_is_moved_out() {
+        let token = token();
+        let (head, rest) = token.split_at(12);
+        let note = "[deck 17 preview] ポート 10000 が開いた\n";
+        let (text, _) = shown_log(&format!("up\nTOKEN={head}{note}{rest}\nok\n"), false, 1024);
+        assert!(
+            text.starts_with(&format!("up\n{note}TOKEN=[伏字")),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("\nok\n") && !text.contains(&rest[..8]),
+            "{text}"
+        );
+        // 続きが来ないまま終わった。
+        let (text, _) = shown_log(&format!("up\nTOKEN={head}{note}{note}"), false, 1024);
+        assert_eq!(text, format!("up\n{note}{note}…"));
+        // 行の頭にある記録は動かさない。
+        let plain = format!("{note}a\n{note}");
+        assert_eq!(shown_log(&plain, false, 1024).0, plain);
     }
 
     #[test]
     fn terminal_escapes_are_removed() {
-        let shown = |text: &str| shown_log(text, false, false, 1024).0;
+        let shown = |text: &str| shown_log(text, false, 1024).0;
         assert_eq!(
             shown(
                 "\u{1b}[1;32mok\u{1b}[0m\r\n10%\r20%\n\u{1b}]8;;http://x\u{7}link\u{1b}]8;;\u{1b}\\\u{8}\n"
             ),
             "ok\n10%\n20%\nlink\n"
         );
-        assert_eq!(shown("a\u{1b}]open\nb"), "a\nb");
-        assert_eq!(shown("a\u{1b}[31\nb"), "a\nb");
-        assert_eq!(shown("a\u{1b}(Bb\u{1b}7c\u{1b}"), "abc");
+        assert_eq!(shown("a\u{1b}]open\nb\n"), "a\nb\n");
+        assert_eq!(shown("a\u{1b}[31\nb\n"), "a\nb\n");
+        assert_eq!(shown("a\u{1b}(Bb\u{1b}7c\u{1b}\n"), "abc\n");
     }
 
     #[test]
@@ -467,5 +564,16 @@ mod tests {
             read_tail(&file, 13).unwrap(),
             Some(("0123456789abc".to_string(), false))
         );
+    }
+
+    /// 1文字ずつ色の付いた長い1行でも、読む長さいっぱいを短い時間で整える。
+    #[test]
+    fn a_long_line_with_many_escapes_is_shown_quickly() {
+        let line = "\u{1b}[31mx".repeat(LOG_READ_BYTES as usize / 6);
+        let asked = std::time::Instant::now();
+        let (text, _) = shown_log(&format!("{line}\n"), false, 1024);
+        eprintln!("{:?}", asked.elapsed());
+        assert!(text.len() <= 1024);
+        assert!(asked.elapsed() < std::time::Duration::from_secs(10));
     }
 }

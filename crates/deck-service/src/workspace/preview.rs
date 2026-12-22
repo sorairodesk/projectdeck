@@ -52,6 +52,8 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const START_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// TERM のあと、KILL を送るまで待つ時間。
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// KILL のあと、プロセスが消えるまで待つ時間。
+const KILL_GRACE: Duration = Duration::from_secs(2);
 /// 見張りの間隔。
 const TICK: Duration = Duration::from_millis(100);
 /// ポートを確かめるときの接続の待ち時間。
@@ -270,10 +272,9 @@ pub fn start(worktree: &Path, data_dir: Option<&Path>, limits: Limits) -> Result
         return Ok(status);
     }
     if taken {
-        return Err(format!(
-            "ポート {} はもう使われている（ほかのプロセスが開いている）",
-            slot.port
-        ));
+        return Err(
+            "worktree に渡したポートはもう使われている（ほかのプロセスが開いている）".into(),
+        );
     }
     let log = log_path(data_dir, &git_dir, &slot.db_name);
     let log_file = open_new_log(&log)?;
@@ -338,8 +339,7 @@ pub fn start(worktree: &Path, data_dir: Option<&Path>, limits: Limits) -> Result
 /// （[`PID_FILE`]）も止める。止めたものがあれば `true`。終わるまで待つ。
 pub fn stop(worktree: &Path) -> bool {
     let key = key_of(worktree);
-    let entry = registry().remove(&key);
-    let mut stopped = entry.is_some_and(|preview| preview.end(End::Stopped));
+    let mut stopped = end_registered(&key);
     if let Some(git_dir) = deck_agent::git_dir(&key) {
         // 鍵を取って決めてから、鍵を外して止める（止めるのを待つあいだ、ほかの worktree を待たせない）。
         let stale = stale_group(&key, &git_dir, &registry());
@@ -353,8 +353,25 @@ pub fn stop(worktree: &Path) -> bool {
 /// このプロセスが始めた、`worktree` のプレビューだけを止める（終わるまで待つ）。Deck を止めるときに使う。
 /// [`stop`] と違って [`PID_FILE`] は見ない：同じ worktree で次の版の Deck が始めたものを止めないため。
 pub fn stop_started(worktree: &Path) -> bool {
-    let entry = registry().remove(&key_of(worktree));
-    entry.is_some_and(|preview| preview.end(End::Stopped))
+    end_registered(&key_of(worktree))
+}
+
+/// 登録したプレビューを止めて（終わるまで待つ）、登録から外す。止め終わるまで外さないので、同時に止める
+/// ほかの呼び手も、止まるまで待てる。
+fn end_registered(key: &Path) -> bool {
+    let Some(preview) = registry().get(key).cloned() else {
+        return false;
+    };
+    let stopped = preview.end(End::Stopped);
+    let mut previews = registry();
+    // 待っているあいだに始め直したものは外さない。
+    if previews
+        .get(key)
+        .is_some_and(|now| Arc::ptr_eq(now, &preview))
+    {
+        previews.remove(key);
+    }
+    stopped
 }
 
 /// worktree `worktree` の `.deck/hooks.json` の今の中身で、プレビューを始めてよいか。[`start`] も始める前に
@@ -553,6 +570,11 @@ fn stop_group(worktree: &Path, git_dir: &Path, pgid: u32) -> bool {
             thread::sleep(Duration::from_millis(50));
         }
         signal_group(pgid, Signal::KILL);
+        // 消える前に戻ると、始め直すときにポートがまだ開いて見える。
+        let deadline = Instant::now() + KILL_GRACE;
+        while group_inside(pgid, worktree) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
         stopped = true;
     }
     remove_pid_file(git_dir, pgid);
@@ -980,14 +1002,18 @@ pub(crate) mod tests {
         assert_eq!(status(dir.path()), None);
         assert!(asked.elapsed() < Duration::from_secs(1), "待たされた");
         again.join().unwrap().unwrap();
-        // 2つ目も、止めている途中に Deck の停止が重なる。
-        let first = Arc::clone(registry().get(&path).unwrap());
-        let ending = thread::spawn(move || first.end(End::Idle));
-        thread::sleep(Duration::from_millis(300));
+        assert!(wait_until(|| state(&path) == Some(State::Ready)));
+        // 2つ目は、利用者が止めている途中に Deck の停止が重なる。
+        let ending = thread::spawn({
+            let path = path.clone();
+            move || stop(&path)
+        });
+        assert!(wait_until(|| !is_live_now(&path)));
         stop_started(&path);
         assert!(!anything_inside(&path), "止まるまで待つ");
         assert!(!port_open(port));
         assert!(ending.join().unwrap());
+        assert_eq!(status(&path), None);
     }
 
     /// 動いているか（触らない。止め始めていれば `false`）。
