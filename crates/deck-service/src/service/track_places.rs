@@ -187,18 +187,7 @@ impl Around<'_> {
                 Some(found) => (WorktreeState::Present, Some(found)),
                 None => (WorktreeState::Unread, None),
             },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => match self.listed(path) {
-                // 中のフォルダだけが消え、worktree は残っている。
-                Some((_, checkout)) if checkout.path.is_dir() => {
-                    match self.containing(&checkout.path) {
-                        Some(found) => (WorktreeState::Present, Some(found)),
-                        None => (WorktreeState::Unread, None),
-                    }
-                }
-                // フォルダだけを消した worktree は、`git worktree prune` まで一覧に残るので、ブランチが
-                // 分かる。
-                found => (WorktreeState::Removed, found),
-            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.gone(path),
             Err(_) => (WorktreeState::Unread, None),
         };
         out.state = state;
@@ -238,8 +227,40 @@ impl Around<'_> {
             .find(|(clone, checkout)| clone.common == common && checkout.path == root)
     }
 
+    /// もうないフォルダ `path` の worktree が、今どうなっているか。
+    fn gone(&self, path: &Path) -> (WorktreeState, Option<(&LocalClone, &Checkout)>) {
+        // git の記録は実体のパスなので、残っている一番近い親までをそろえてから比べる。
+        let Some((parent, real)) = path.ancestors().skip(1).find_map(|parent| {
+            let real = fs::canonicalize(parent).ok()?;
+            let rest = path.strip_prefix(parent).ok()?;
+            Some((real.clone(), real.join(rest)))
+        }) else {
+            return (WorktreeState::Removed, None);
+        };
+        match self.listed(&real) {
+            // 中のフォルダだけが消え、worktree は残っている。
+            Some((_, checkout)) if checkout.path.is_dir() => {
+                match self.containing(&checkout.path) {
+                    Some(found) => (WorktreeState::Present, Some(found)),
+                    None => (WorktreeState::Unread, None),
+                }
+            }
+            // フォルダだけを消した worktree は、`git worktree prune` まで一覧に残るので、ブランチが分かる。
+            Some(found) => (WorktreeState::Removed, Some(found)),
+            // 残っている worktree の中だが、その clone を読めなかった。
+            None if git_root(&parent).is_some_and(|(root, common)| {
+                root.join(".git").is_file() && self.clones.iter().all(|c| c.common != common)
+            }) =>
+            {
+                (WorktreeState::Unread, None)
+            }
+            None => (WorktreeState::Removed, None),
+        }
+    }
+
     /// もうないフォルダ `path` を含んでいた、一覧に残っている worktree。入れ子なら内側のもの。clone の
-    /// 本体は、中に置いた worktree が片付いただけかもしれないので選ばない。
+    /// 本体は、中に置いた worktree が片付いただけかもしれないので選ばない（worktree の中に置いた worktree が
+    /// 片付いたときは見分けられず、外側のものになる）。
     fn listed(&self, path: &Path) -> Option<(&LocalClone, &Checkout)> {
         self.checkouts()
             .filter(|(_, checkout)| !checkout.main && path.starts_with(&checkout.path))

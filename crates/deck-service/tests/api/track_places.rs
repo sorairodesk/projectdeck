@@ -268,7 +268,10 @@ async fn worktrees_that_cannot_be_opened_here_say_why() {
     std::fs::create_dir(&stray).unwrap();
     p.work_session(&track, &detached, "k1").await;
     p.work_session(&track, &pruned, "k2").await;
-    p.work_session(&track, &left, "k3").await;
+    // 置き場所を symlink で指していても、git の記録（実体のパス）と突き合わせる。
+    let link = p.work.with_file_name("link");
+    std::os::unix::fs::symlink(&p.work, &link).unwrap();
+    p.work_session(&track, &link.join("left"), "k3").await;
     p.work_session(&track, &stray, "k4").await;
     p.session(&track, SessionRole::Work, "macbook", "/Users/user/wt", "k5")
         .await;
