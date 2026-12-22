@@ -445,6 +445,31 @@ fn pool_stops_an_idle_process_and_the_next_send_resumes_it() {
     assert!(pool.parked_sessions().is_empty());
 }
 
+/// 停止中に当てる「待機なら終える」：ターン中と、待機が短いものは終えない。終えたあとは、次の発言で続きから起きる。
+#[test]
+fn stop_if_idle_ends_only_a_process_that_has_been_idle_long_enough() {
+    let launcher = Launcher::default();
+    let (mut pool, clock) = pool(&launcher, None, None);
+    let id = pool.start(chat("一つ目")).unwrap().id;
+    clock.fetch_add(600, Ordering::SeqCst);
+    assert_eq!(pool.stop_if_idle(&id, 60), Ok(false), "ターン中");
+    finish_turn(&mut pool, &id, &launcher.process(0));
+    clock.fetch_add(59, Ordering::SeqCst);
+    assert_eq!(pool.stop_if_idle(&id, 60), Ok(false), "60秒未満");
+    assert_eq!(pool.live_sessions(), std::slice::from_ref(&id));
+    clock.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(pool.stop_if_idle(&id, 60), Ok(true));
+    assert_eq!(pool.parked_sessions(), std::slice::from_ref(&id));
+    // もう止まっている・知らないセッションには何もしない。
+    assert_eq!(pool.stop_if_idle(&id, 0), Ok(false));
+    assert_eq!(pool.stop_if_idle(&SessionId("other".into()), 0), Ok(false));
+    pool.send(&id, "二つ目").unwrap();
+    assert_eq!(
+        launcher.process(1).spec.start,
+        StartFrom::Resume(id.clone())
+    );
+}
+
 #[test]
 fn pool_resumes_a_session_that_never_got_input_by_starting_it_again() {
     let launcher = Launcher::default();
@@ -497,6 +522,7 @@ fn pool_keeps_a_permission_wait_and_queues_until_a_slot_opens() {
         "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "ls" } } }),
     );
     events_until(&mut pool, state_of(&first, SessionState::WaitingPermission));
+    assert_eq!(pool.stop_if_idle(&first, 0), Ok(false), "権限の確認待ち");
 
     let second = pool.start(chat("待つ")).unwrap();
     assert_eq!(second.pid, 0);

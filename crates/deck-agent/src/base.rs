@@ -356,6 +356,16 @@ pub trait AgentRuntime: Send {
     fn mark_bot_work(&mut self, _session: &SessionId) -> Result<(), AgentError> {
         Ok(())
     }
+    /// 待機中で、最後の動きから `min_idle_secs` たっていれば、プロセスだけを終わらせる（#773）。終わらせたら
+    /// `true`。セッションは残り、次の送信で続きから起きる。処理中・確認待ち・答え待ち・届いたか分からない
+    /// 書き込みのある実行は終わらせない。結果は停止の証拠にしない（証拠は停止ポートから取る）。
+    fn stop_if_idle(
+        &mut self,
+        _session: &SessionId,
+        _min_idle_secs: u32,
+    ) -> Result<bool, AgentError> {
+        Ok(false)
+    }
     /// 順番待ちから bot の実行を起こしてよいかを聞く先を決める（#773）。順番待ちを持たない実装は何もしない。
     fn set_start_permit(&mut self, _permit: std::sync::Arc<dyn crate::StartPermit>) {}
     fn answer_permission(
@@ -440,11 +450,15 @@ pub trait CliWriter: Send {
     fn process_group(&self) -> Option<u32> {
         None
     }
-    /// プロセスグループの全員（子孫を含む）をすぐ終わらせる。グループを持たない実装は直接の子だけ。
+    /// 実行の全員（子孫を含む）をすぐ終わらせる。まとまりを持たない実装は直接の子だけ。直接の子を回収した
+    /// あとで、残りに安全に送れない実装は `Err` を返す（番号の使い回しで、別の実行に届くため）。
     fn kill_group(&mut self) -> Result<(), AgentError> {
         self.kill()
     }
-    /// グループにプロセスが1つも残っていないか（回収前のゾンビも「残っている」）。`None` は確かめられない。
+    /// これから終わらせる。このあとに直接の子を回収するときは、その前に残りの子孫も止める（直接の子が自分で
+    /// 終わるのは待つ）。まとまりを持たない実装は何もしない。
+    fn begin_stop(&mut self) {}
+    /// 実行に生きたプロセスが1つも残っていないか。`None` は確かめられない。
     fn group_empty(&self) -> Option<bool> {
         None
     }
@@ -486,6 +500,11 @@ pub trait CliLauncher: Send + Sync {
     /// 起こして、実行ごとの停止証拠のない書込み可能な実行を作らないため）。既定は `true`（試験用の起動役）。
     fn can_hold(&self, _spec: &LaunchSpec) -> bool {
         true
+    }
+    /// この起動役の子の終わりを、何を単位に確かめられるか。起動の前に決まり、変わらない。停止ポートへの登録に
+    /// 渡す（#773）。別の起動役を包むものは、中身の `supervision()` をそのまま返す。
+    fn supervision(&self) -> crate::Supervision {
+        crate::Supervision::ProcessWide
     }
     /// `spec` を起動する実行役の CLI の版（#225 の③）。分からなければ `None`（起動は止めない）。
     /// 別の起動役を包むものは、中身の `cli_version()` をそのまま返す。

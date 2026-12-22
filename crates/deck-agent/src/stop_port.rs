@@ -51,7 +51,12 @@ pub struct ExitProof {
 pub enum Supervision {
     /// 子を起こしていない。確かめる子孫がいない。
     NeverStarted,
-    /// OS が帰属を保証する実行単位（cgroup v2 など）で、その実行の子孫だけを確かめた。
+    /// OS が帰属を保証する実行単位（実行ごとの cgroup v2）で、その実行の子孫だけを確かめた。
+    ///
+    /// 言えるのは、観測した時点で、割り当てた cgroup とその配下に生きたプロセスがいないこと（`setsid`・二重
+    /// fork・信号の無視で離れたものを含む）。**言えないこと**：同じ利用者の権限で自分を別の cgroup に書いて
+    /// 移ったもの、systemd（`systemd-run --user` など）・docker・cron・at などの常駐に頼んで起こしたもの、ssh で
+    /// 別の PC に起こしたもの。防ぐには、cgroup の書き込みと常駐への口を子から見えなくする隔離が要る（#90）。
     ExecutionUnit,
     /// プロセス全体の子孫走査（サブリーパー）しか使えない。別の実行の子孫と区別できず、環境の目印は
     /// 子孫が書き換えられるので帰属の証拠にならない。実行単位の停止証拠としては未確立。
@@ -78,11 +83,6 @@ pub trait Supervisor: Send + Sync {
     fn terminate_and_reap(&self) -> Result<(), String>;
     /// OS から見た今の状態。子・派生ジョブまで確かめられないときは `Alive` を返す。
     fn observe(&self) -> Observation;
-    /// 子孫の終了を何を単位に確かめるか。既定は未確立（`ProcessWide`）。OS 管理の実行単位を持つ監督者だけが
-    /// `ExecutionUnit` を返す。
-    fn supervision(&self) -> Supervision {
-        Supervision::ProcessWide
-    }
 }
 
 /// 実行を始めた側。停止の確認対象を選ぶのに使う。入れ忘れが対象に入る側に倒れるよう、既定は `Bot`。
@@ -107,6 +107,8 @@ pub struct Registration {
     pub bot_work: bool,
     /// 対象区画の digest（作業フォルダなどから作る）。
     pub scope_digest: String,
+    /// 子孫の終わりを何を単位に確かめるか。起動の前に決まる固定の値（[`crate::CliLauncher::supervision`]）。
+    pub supervision: Supervision,
     pub supervisor: Arc<dyn Supervisor>,
 }
 
@@ -339,10 +341,20 @@ impl Registry {
     }
 }
 
+/// 最初の予約の前に1度だけ行う保存。
+#[derive(Default)]
+struct FirstRun {
+    record: Option<Arc<FirstRunRecord>>,
+    recorded: bool,
+}
+
+type FirstRunRecord = dyn Fn() -> Result<(), String> + Send + Sync;
+
 /// 停止ポート。複製しても同じ登録表を指す。
 #[derive(Clone)]
 pub struct StopPort {
     service_boot: Arc<std::sync::atomic::AtomicU64>,
+    first: Arc<Mutex<FirstRun>>,
     registry: Arc<Mutex<Registry>>,
 }
 
@@ -351,6 +363,7 @@ impl StopPort {
     pub fn new(service_boot: u64) -> Self {
         Self {
             service_boot: Arc::new(std::sync::atomic::AtomicU64::new(service_boot)),
+            first: Arc::default(),
             registry: Arc::new(Mutex::new(Registry {
                 entries: HashMap::new(),
                 retired: HashMap::new(),
@@ -377,6 +390,44 @@ impl StopPort {
 
     fn lock(&self) -> MutexGuard<'_, Registry> {
         self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 最初の予約（手動の実行も含む）の前に、この起動で実行を起こすことを残す処理を渡す。登録表のロックの外で
+    /// 呼ぶ。失敗すれば、どの予約も通さない（次の予約でやり直す）。
+    pub fn set_first_run_record(
+        &self,
+        record: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        *self.first.lock().unwrap_or_else(|e| e.into_inner()) = FirstRun {
+            record: Some(Arc::new(record)),
+            recorded: false,
+        };
+    }
+
+    /// 同時に来た予約は、保存が終わるまでここで待つ。
+    fn record_first_run(&self) -> Result<(), StopError> {
+        let mut first = self.first.lock().unwrap_or_else(|e| e.into_inner());
+        if first.recorded {
+            return Ok(());
+        }
+        if let Some(record) = &first.record {
+            record().map_err(|reason| {
+                StopError::NotRegistered(format!("実行を起こすことを記録できない（{reason}）"))
+            })?;
+            first.recorded = true;
+        }
+        Ok(())
+    }
+
+    fn check_open(&self) -> Result<(), StopError> {
+        let registry = self.lock();
+        if registry.closed {
+            return Err(StopError::Closed);
+        }
+        if registry.fenced {
+            return Err(StopError::Fenced);
+        }
+        Ok(())
     }
 
     /// 登録を受けなくする（登録できない実行は起動を拒否する側の試験・停止用）。
@@ -440,6 +491,8 @@ impl StopPort {
                 "実行IDまたは区画 digest が空".into(),
             ));
         }
+        self.check_open()?;
+        self.record_first_run()?;
         let mut registry = self.lock();
         if registry.closed {
             return Err(StopError::Closed);
@@ -477,6 +530,8 @@ impl StopPort {
                 "実行IDまたは区画 digest が空".into(),
             ));
         }
+        self.check_open()?;
+        self.record_first_run()?;
         let mut registry = self.lock();
         if registry.closed {
             return Err(StopError::Closed);
@@ -636,7 +691,7 @@ impl StopPort {
         if proof.never_launched {
             Supervision::NeverStarted
         } else {
-            entry.registration.supervisor.supervision()
+            entry.registration.supervision
         }
     }
 
@@ -790,7 +845,7 @@ impl StopPort {
         request: BotStopRequest,
         deadline: Instant,
     ) -> Result<BotStopEvidence, StopError> {
-        let supervisor = {
+        let (supervisor, supervision) = {
             let registry = self.lock();
             let old_generation = registry.superseded.iter().find(|(id, r)| {
                 *id == request.execution_id && r.generation == request.execution_generation
@@ -858,9 +913,11 @@ impl StopPort {
                     "実行世代・起動世代・区画 digest が登録と違う".into(),
                 ));
             }
-            Arc::clone(&entry.registration.supervisor)
+            (
+                Arc::clone(&entry.registration.supervisor),
+                entry.registration.supervision,
+            )
         };
-        let supervision = supervisor.supervision();
         if Instant::now() >= deadline {
             return Err(StopError::Timeout);
         }
@@ -989,7 +1046,6 @@ struct FakeState {
     delay: Duration,
     interrupts: u32,
     terminations: u32,
-    supervision: Supervision,
 }
 
 impl FakeSupervisor {
@@ -1001,7 +1057,6 @@ impl FakeSupervisor {
                 delay: Duration::ZERO,
                 interrupts: 0,
                 terminations: 0,
-                supervision: Supervision::ExecutionUnit,
             }),
         })
     }
@@ -1024,11 +1079,6 @@ impl FakeSupervisor {
     /// 監督者の操作に時間がかかるようにする（期限の試験）。
     pub fn set_delay(&self, delay: Duration) {
         self.state.lock().unwrap().delay = delay;
-    }
-
-    /// この監督者が名乗る監督の単位を変える（既定は実行単位。未対応の配備の負例で `ProcessWide` にする）。
-    pub fn set_supervision(&self, supervision: Supervision) {
-        self.state.lock().unwrap().supervision = supervision;
     }
 
     pub fn interrupts(&self) -> u32 {
@@ -1066,10 +1116,6 @@ impl Supervisor for FakeSupervisor {
         self.pause();
         self.state.lock().unwrap().observation
     }
-
-    fn supervision(&self) -> Supervision {
-        self.state.lock().unwrap().supervision
-    }
 }
 
 #[cfg(test)]
@@ -1083,7 +1129,16 @@ mod tests {
             started_by: StartedBy::Bot,
             bot_work: false,
             scope_digest: scope_digest(&["/work", id]),
+            supervision: Supervision::ExecutionUnit,
             supervisor,
+        }
+    }
+
+    /// 実行ごとの監督の単位を持たない配備の登録。
+    fn process_wide(id: &str, supervisor: Arc<dyn Supervisor>) -> Registration {
+        Registration {
+            supervision: Supervision::ProcessWide,
+            ..registration(id, supervisor)
         }
     }
 
@@ -1222,8 +1277,7 @@ mod tests {
     fn exit_without_execution_unit_supervision_is_not_proof() {
         let port = StopPort::new(1);
         let fake = FakeSupervisor::exited();
-        fake.set_supervision(Supervision::ProcessWide);
-        let reg = port.register(registration("s1", fake)).unwrap();
+        let reg = port.register(process_wide("s1", fake)).unwrap();
         let digest = scope_digest(&["/work", "s1"]);
         let check = port
             .request(request(&reg, &digest, StopOp::CapabilityCheck), soon())
@@ -1245,8 +1299,7 @@ mod tests {
     fn never_launched_is_proof_even_without_supervision() {
         let port = StopPort::new(1);
         let fake = FakeSupervisor::alive();
-        fake.set_supervision(Supervision::ProcessWide);
-        let reg = port.register(registration("s1", fake)).unwrap();
+        let reg = port.register(process_wide("s1", fake)).unwrap();
         let digest = scope_digest(&["/work", "s1"]);
         let never = ExitProof {
             process_group: 0,
@@ -1359,6 +1412,17 @@ mod tests {
             .unwrap()
     }
 
+    fn activate_process_wide(
+        port: &StopPort,
+        id: &str,
+        supervisor: Arc<dyn Supervisor>,
+    ) -> Registered {
+        port.reserve(id, &scope_digest(&["/work", id]), StartedBy::Bot)
+            .unwrap()
+            .activate(process_wide(id, supervisor))
+            .unwrap()
+    }
+
     const NEVER: ExitProof = ExitProof {
         process_group: 0,
         descendants_gone: true,
@@ -1370,8 +1434,7 @@ mod tests {
     fn a_never_retired_generation_is_kept_with_its_supervisor_by_both_paths() {
         let port = StopPort::new(1);
         let old = FakeSupervisor::exited();
-        old.set_supervision(Supervision::ProcessWide);
-        let first = reserve_and_activate(&port, "s1", old.clone());
+        let first = activate_process_wide(&port, "s1", old.clone());
         let second = reserve_and_activate(&port, "s1", FakeSupervisor::exited());
         assert_eq!(port.registered().len(), 1);
         assert_eq!(port.unverified_executions(), vec!["s1".to_string()]);
@@ -1405,8 +1468,7 @@ mod tests {
     fn retire_matches_the_generation() {
         let port = StopPort::new(1);
         let old = FakeSupervisor::exited();
-        old.set_supervision(Supervision::ProcessWide);
-        let first = reserve_and_activate(&port, "s1", old);
+        let first = activate_process_wide(&port, "s1", old);
         let second = reserve_and_activate(&port, "s1", FakeSupervisor::exited());
         // 旧世代の番号で外しても、新世代の登録は残る。旧世代の記録は「外した」に変わる。
         assert!(port.retire("s1", first.execution_generation, FAKE_PROOF));
@@ -1428,8 +1490,7 @@ mod tests {
         // 逆：新世代の番号で外しても、旧世代の置き場の登録は残る。
         let port = StopPort::new(1);
         let old = FakeSupervisor::exited();
-        old.set_supervision(Supervision::ProcessWide);
-        let first = reserve_and_activate(&port, "s1", old);
+        let first = activate_process_wide(&port, "s1", old);
         let second = reserve_and_activate(&port, "s1", FakeSupervisor::exited());
         assert!(port.retire("s1", second.execution_generation, NEVER));
         assert!(port.registered().is_empty());
@@ -1453,9 +1514,8 @@ mod tests {
     fn a_force_request_for_the_prior_generation_reaches_only_its_supervisor() {
         let port = StopPort::new(1);
         let old = FakeSupervisor::alive();
-        old.set_supervision(Supervision::ProcessWide);
         let current = FakeSupervisor::alive();
-        let first = reserve_and_activate(&port, "s1", old.clone());
+        let first = activate_process_wide(&port, "s1", old.clone());
         let second = reserve_and_activate(&port, "s1", current.clone());
         let digest = scope_digest(&["/work", "s1"]);
         let found = port
@@ -1570,22 +1630,16 @@ mod tests {
     #[test]
     fn unproven_lists_every_open_generation_with_its_origin() {
         let port = StopPort::new(1);
-        let process_wide = || {
-            let fake = FakeSupervisor::exited();
-            fake.set_supervision(Supervision::ProcessWide);
-            fake
-        };
-        let manual = |id: &str, supervisor: Arc<dyn Supervisor>| Registration {
+        let manual = |id: &str| Registration {
             started_by: StartedBy::Manual,
-            bot_work: false,
-            ..registration(id, supervisor)
+            ..process_wide(id, FakeSupervisor::exited())
         };
         // 同じ実行を手動で始めて、bot が続けた。
-        port.register(manual("again", process_wide())).unwrap();
+        port.register(manual("again")).unwrap();
         port.register(registration("again", FakeSupervisor::alive()))
             .unwrap();
         // 終了は観測したが、実行単位の監督能力がない。
-        port.register(manual("wide", process_wide())).unwrap();
+        port.register(manual("wide")).unwrap();
         assert!(port.retire("wide", 1, FAKE_PROOF));
         // 実行単位で終わりを確かめた。
         port.register(registration("done", FakeSupervisor::exited()))
@@ -1609,5 +1663,55 @@ mod tests {
                 ("wide".into(), 1, work, StartedBy::Manual),
             ]
         );
+    }
+
+    /// 最初の予約の前に1度だけ保存する。終わるまで同時の予約は待ち、失敗ならどれも通さない。
+    #[test]
+    fn the_first_reservation_waits_for_its_record_and_a_failure_lets_none_through() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let port = StopPort::new(1);
+        let (calls, fail) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(true)));
+        let saved = Arc::new(AtomicBool::new(false));
+        {
+            let (calls, fail, saved, inner) =
+                (calls.clone(), fail.clone(), saved.clone(), port.clone());
+            port.set_first_run_record(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                // 登録表のロックの外で呼ばれている。
+                assert!(inner.registered().is_empty());
+                thread::sleep(Duration::from_millis(50));
+                if fail.load(Ordering::SeqCst) {
+                    return Err("保存先が読み取り専用".into());
+                }
+                saved.store(true, Ordering::SeqCst);
+                Ok(())
+            });
+        }
+        let race = || {
+            thread::scope(|scope| {
+                let tries: Vec<_> = (0..4)
+                    .map(|n| {
+                        let (port, saved) = (&port, &saved);
+                        scope.spawn(move || {
+                            let id = format!("s{n}");
+                            let got = port.reserve(&id, &scope_digest(&[&id]), StartedBy::Manual);
+                            let ok = got.is_ok();
+                            assert!(!ok || saved.load(Ordering::SeqCst), "保存の前に通った");
+                            ok
+                        })
+                    })
+                    .collect();
+                tries
+                    .into_iter()
+                    .map(|t| t.join().unwrap())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(race(), [false; 4]);
+        assert!(port.known().is_empty() && port.pending().is_empty());
+        fail.store(false, Ordering::SeqCst);
+        let before = calls.load(Ordering::SeqCst);
+        assert_eq!(race(), [true; 4]);
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1);
     }
 }

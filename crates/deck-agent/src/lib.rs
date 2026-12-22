@@ -27,6 +27,7 @@ mod check;
 mod cli_version;
 mod dot;
 mod draft;
+mod exec_cgroup;
 mod executor;
 pub mod fake;
 mod icon_suggest;
@@ -56,6 +57,10 @@ pub use check::*;
 pub use cli_version::{CliVersion, Probe as CliVersionProbe};
 pub use dot::*;
 pub use draft::*;
+pub use exec_cgroup::{
+    ENABLE_ENV as EXEC_CGROUP_ENV, ExecCgroup, ExecMode, ExecPaths, FakeKernel, ProcessState,
+    ServiceProcess, TreeState, observe_process, observe_tree,
+};
 pub use executor::*;
 pub use icon_suggest::*;
 pub use input::WRITE_LIMIT;

@@ -651,6 +651,23 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         }
     }
 
+    fn stop_if_idle(
+        &mut self,
+        session: &SessionId,
+        min_idle_secs: u32,
+    ) -> Result<bool, AgentError> {
+        self.sync();
+        let now = (self.clock)();
+        let idle = self.sessions.get(session).is_some_and(|tracked| {
+            matches!(tracked.slot, Slot::Running { busy: false })
+                && tracked.last_activity.secs_until(now) >= i64::from(min_idle_secs)
+        }) && !self.inner.write_unknown(session);
+        if idle {
+            self.stop(session);
+        }
+        Ok(idle)
+    }
+
     fn set_start_permit(&mut self, permit: Arc<dyn StartPermit>) {
         self.permit = permit;
     }
@@ -1037,6 +1054,12 @@ mod tests {
         assert_eq!(pool.sessions[&id].held.len(), 1);
         assert!(pool.drain_events().is_empty());
         drop(stdin);
+        // 古い出来事で待機に見えても、停止中の「待機なら終える」の対象にしない。
+        if let Some(tracked) = pool.sessions.get_mut(&id) {
+            tracked.slot = Slot::Running { busy: false };
+        }
+        assert_eq!(pool.stop_if_idle(&id, 0), Ok(false));
+        assert_eq!(pool.inner.live_sessions(), [id]);
     }
 
     /// 許可の取れない実行のために、待機中のプロセスを止めない。

@@ -14,13 +14,15 @@ use crate::{
     AgentError, AgentRuntime, CliChild, CliInput, CliLauncher, CliReader, CliWriter,
     ExecutorSession, ExitProof, ImageInput, LaunchSpec, Observation, PermissionDecision,
     ProcessCliLauncher, ProcessExit, Registration, SessionOutput, StartFrom, StartedSession,
-    StopError, StopPort, Supervision, Supervisor, WRITE_LIMIT, input::InputThread, scope_digest,
+    StopError, StopPort, Supervisor, WRITE_LIMIT, input::InputThread, scope_digest,
     stop_port::NEVER_LAUNCHED,
 };
 
 /// 終わらせるときに、stdin を閉じてから kill するまで待つ時間。
 const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(20);
+/// 残った子孫に終了を送れないときに、空になるのを待つ長さ。
+const SETTLE_WAIT: Duration = Duration::from_secs(1);
 
 struct Handle<W> {
     pid: u32,
@@ -154,6 +156,8 @@ where
                 let _ = write_lines(&handle.child, &handle.input, out.replies, WRITE_LIMIT);
             }
         }
+        // ここから先は、だれが直接の子を回収しても、その前に残りの子孫が止まる。
+        lock(&handle.child).begin_stop();
         // 閉じるのは頼むだけで、書き込みのスレッドは待たない。猶予を過ぎたら強制終了する。
         handle.input.close();
         let exit = reap(&handle.child, self.close_grace);
@@ -217,6 +221,7 @@ where
                     started_by: spec.started_by,
                     bot_work: spec.bot_work,
                     scope_digest: digest,
+                    supervision: self.launcher.supervision(),
                     supervisor: Arc::clone(&gate) as Arc<dyn Supervisor>,
                 };
                 // 子はまだいない。登録できなければ何も起動せずに断る。
@@ -630,12 +635,6 @@ struct ChildSupervisor<W> {
 }
 
 impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
-    /// 子孫の確認は、プロセスグループと、このプロセス全体のサブリーパーの走査だけ。OS 管理の実行単位
-    /// （cgroup v2 など）は未導入なので、実行単位の停止証拠としては未確立（設計判断待ち）。
-    fn supervision(&self) -> Supervision {
-        Supervision::ProcessWide
-    }
-
     fn interrupt(&self) -> Result<(), String> {
         if self.input.unknown() {
             return Err(AgentError::InputStuck.to_string());
@@ -654,15 +653,16 @@ impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
     fn terminate_and_reap(&self) -> Result<(), String> {
         {
             let mut child = lock(&self.child);
-            // 終わっていれば kill は要らない。失敗しても、回収できたかを下の wait で決める。
-            let _ = child.kill();
+            // 直接の子を回収する前に、実行の全員を止める（回収したあとは、グループの番号を使えない）。
+            // 失敗しても、終わったかは下の回収と空の確認で決める。
+            let _ = child.kill_group();
         }
         self.input.close();
         reap(&self.child, self.grace).map_err(|e| e.to_string())?;
         // 直接の子の回収だけでは終わりにしない。子孫を含むグループが空になるまで確かめる。
         settle_group(&self.child, self.grace)
             .map(|_| ())
-            .ok_or_else(|| "プロセスグループの全員の終了を確かめられない".to_string())
+            .ok_or_else(|| "子孫まで止められたかを確かめられない".to_string())
     }
 
     fn observe(&self) -> Observation {
@@ -687,7 +687,7 @@ impl<L: CliLauncher> Drop for ClaudeRuntime<L> {
         for (_, handle) in self.sessions.drain() {
             let mut child = lock(&handle.child);
             // drop では失敗を返せない。止めて回収するところまで行う。
-            let _ = child.kill();
+            let _ = child.kill_group();
             let _ = child.wait();
         }
     }
@@ -736,10 +736,11 @@ impl CliInput for NoInput {
 }
 
 /// プロセスグループの全員（子孫を含む）を止め、空になるまで `grace` 待つ。空と確かめられたときだけ証明を返す
-/// （グループを持たない子や、確かめられない子は `None`）。待つ間はロックを持たない。
+/// （グループを持たない子や、確かめられない子は `None`）。直接の子の回収のあとに呼ぶ。待つ間はロックを持たない。
 fn settle_group<W: CliWriter>(child: &Mutex<W>, grace: Duration) -> Option<ExitProof> {
     let process_group = lock(child).process_group()?;
-    let deadline = Instant::now() + grace;
+    let started = Instant::now();
+    let deadline = started + grace;
     loop {
         match lock(child).group_empty() {
             Some(true) => {
@@ -755,7 +756,10 @@ fn settle_group<W: CliWriter>(child: &Mutex<W>, grace: Duration) -> Option<ExitP
         if Instant::now() >= deadline {
             return None;
         }
-        let _ = lock(child).kill_group();
+        // 残りに送る手段がなければ、先に送った終了が効くのを少し待つだけにする。
+        if lock(child).kill_group().is_err() && started.elapsed() >= SETTLE_WAIT {
+            return None;
+        }
         thread::sleep(POLL);
     }
 }
@@ -769,7 +773,7 @@ fn reap<W: CliWriter>(child: &Mutex<W>, grace: Duration) -> Result<ProcessExit, 
         }
         if Instant::now() >= deadline {
             let mut child = lock(child);
-            child.kill()?;
+            child.kill_group()?;
             return child.wait();
         }
         thread::sleep(POLL);
@@ -889,5 +893,111 @@ mod gate_tests {
         // 取り消したあとは「起動しなかった」で確定する。起動の側は Waiting でなければ起こさない。
         assert!(matches!(*lock(&gate.slot), Slot::Cancelled));
         assert_eq!(gate.observe(), Observation::ExitedAndReaped(NEVER_LAUNCHED));
+    }
+
+    /// 偽の cgroup で動く、本物の子プロセスの runtime と停止ポート。
+    #[cfg(target_os = "linux")]
+    struct Cells {
+        _dir: crate::testing::TempDir,
+        fake: Arc<crate::testing::FakeCgroup>,
+        runtime: ClaudeRuntime,
+        port: StopPort,
+        spec: LaunchSpec,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cells() -> Cells {
+        let dir = crate::testing::TempDir::new();
+        let fake = crate::testing::FakeCgroup::new();
+        // 入力が閉じるまで待つ子。
+        let launcher = ProcessCliLauncher::default()
+            .with_program("/bin/cat")
+            .with_exec_cgroup(&fake.ready());
+        let port = StopPort::new(1);
+        let mut spec = LaunchSpec::work(dir.path());
+        spec.session_id = Some(SessionId("s1".into()));
+        Cells {
+            runtime: ClaudeRuntime::new(launcher, HostId("h".into()))
+                .with_stop_port(port.clone())
+                .with_close_grace(Duration::from_millis(300)),
+            _dir: dir,
+            fake,
+            port,
+            spec,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ask(port: &StopPort, op: crate::StopOp) -> crate::BotStopEvidence {
+        let (registered, _, digest) = port.known().pop().unwrap();
+        port.request(
+            crate::BotStopRequest {
+                request_id: "r".into(),
+                stop_generation: 1,
+                execution_id: registered.execution_id,
+                execution_generation: registered.execution_generation,
+                service_boot: registered.service_boot,
+                scope_digest: digest,
+                op,
+            },
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap()
+    }
+
+    /// 本物の runtime・ゲート・停止ポートを通して、実行単位の監督の方式が証拠まで届く。中に1つでも残っていれば、
+    /// 直接の子が終わっていても証拠にならない。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn execution_unit_evidence_reaches_the_port_only_when_the_cgroup_is_empty() {
+        let mut c = cells();
+        c.runtime.start(c.spec.clone()).unwrap();
+        let root = std::fs::read_dir(c.fake.at(crate::testing::FAKE_UNIT))
+            .unwrap()
+            .flatten()
+            .find(|e| e.path().is_dir())
+            .unwrap()
+            .path();
+        let events = root.join("e-1/cgroup.events");
+        assert!(!ask(&c.port, crate::StopOp::CapabilityCheck).proves_no_write());
+        // 直接の子は終わったが、子孫が残っている。
+        let left = ask(&c.port, crate::StopOp::Terminate);
+        assert_eq!(left.result, crate::StopResult::Unknown, "{left:?}");
+        // 読めない間も証拠にしない。
+        std::fs::write(&events, "?").unwrap();
+        assert!(!ask(&c.port, crate::StopOp::CapabilityCheck).proves_no_write());
+        std::fs::write(&events, "populated 0\n").unwrap();
+        let done = ask(&c.port, crate::StopOp::CapabilityCheck);
+        assert_eq!(done.supervision, crate::Supervision::ExecutionUnit);
+        assert!(done.proves_no_write(), "{done:?}");
+    }
+
+    /// cgroup への移動や再開に失敗し、同時に停止の要求が来ても、止まらずに終わる。起動は断られ、確かめられた
+    /// 分だけが証拠になる。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_move_racing_with_a_stop_ends_and_leaves_no_run() {
+        use std::sync::atomic::Ordering;
+        for _ in 0..5 {
+            let mut c = cells();
+            c.fake.stray.store(true, Ordering::SeqCst);
+            let port = c.port.clone();
+            let (sender, begun) = mpsc::channel();
+            c.runtime.before_gate = Some(Arc::new(move || {
+                let _ = sender.send(());
+            }));
+            let started = Instant::now();
+            let stop = thread::spawn(move || {
+                begun.recv().unwrap();
+                port.set_fence(true);
+                ask(&port, crate::StopOp::Terminate)
+            });
+            assert!(c.runtime.start(c.spec.clone()).is_err());
+            let evidence = stop.join().unwrap();
+            assert!(started.elapsed() < Duration::from_secs(8));
+            // 入れられなかった子は、止めて回収したことを確かめてから外す。
+            assert!(evidence.proves_no_write(), "{evidence:?}");
+            assert!(c.port.unproven().is_empty());
+        }
     }
 }

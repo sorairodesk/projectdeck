@@ -1402,6 +1402,7 @@ pub fn register_sessions_on(service: &Service, alive: Option<&SessionId>) {
             started_by: deck_agent::StartedBy::Bot,
             bot_work: false,
             scope_digest: deck_agent::scope_digest(&["/tmp/ws-work", &session.id.0]),
+            supervision: deck_agent::Supervision::ExecutionUnit,
             supervisor: if alive == Some(&session.id) {
                 deck_agent::FakeSupervisor::alive()
             } else {

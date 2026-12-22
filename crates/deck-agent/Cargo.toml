@@ -12,7 +12,7 @@ serde_json.workspace = true
 sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [lints]
 workspace = true

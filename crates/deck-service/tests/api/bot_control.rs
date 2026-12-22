@@ -899,50 +899,51 @@ async fn a_restart_while_paused_separates_bot_and_manual_sessions_of_the_same_pr
 #[tokio::test]
 async fn a_deployment_without_execution_unit_supervision_never_reaches_paused() {
     use deck_agent::{FakeSupervisor, Registration, StopPort, Supervision, scope_digest};
-    let dir = tempfile::tempdir().unwrap();
-    let location = StoreLocation {
-        database: dir.path().join("deck.sqlite3"),
-        backup_dir: dir.path().join("backups"),
-    };
-    let mut store = SqliteStore::open(location).unwrap();
-    let mut coordinator = session("coord-1", SessionState::Working);
-    coordinator.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
-    coordinator.role = Some(SessionRole::Coordinator);
-    store
-        .commit(at(T0), vec![DeckEvent::SessionUpdated(coordinator)])
+    // `ProcessWide` は、実行ごとの cgroup を使わない配備と同じ：子孫の確認はプロセス全体の走査だけ。
+    for supervision in [Supervision::ProcessWide, Supervision::ExecutionUnit] {
+        let dir = tempfile::tempdir().unwrap();
+        let location = StoreLocation {
+            database: dir.path().join("deck.sqlite3"),
+            backup_dir: dir.path().join("backups"),
+        };
+        let mut store = SqliteStore::open(location).unwrap();
+        let mut coordinator = session("coord-1", SessionState::Working);
+        coordinator.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+        coordinator.role = Some(SessionRole::Coordinator);
+        store
+            .commit(at(T0), vec![DeckEvent::SessionUpdated(coordinator)])
+            .unwrap();
+        let h = harness_with(store);
+        let port = StopPort::new(0);
+        let supervisor = FakeSupervisor::exited();
+        port.register(Registration {
+            execution_id: "coord-1".into(),
+            role: "coordinator".into(),
+            started_by: deck_agent::StartedBy::Bot,
+            bot_work: false,
+            scope_digest: scope_digest(&["/work", "coord-1"]),
+            supervision,
+            supervisor: supervisor.clone(),
+        })
         .unwrap();
-    let h = harness_with(store);
-    let port = StopPort::new(0);
-    let supervisor = FakeSupervisor::exited();
-    // 実プロセスの配備と同じ：子孫の確認はプロセス全体の走査だけ。
-    supervisor.set_supervision(Supervision::ProcessWide);
-    port.register(Registration {
-        execution_id: "coord-1".into(),
-        role: "coordinator".into(),
-        started_by: deck_agent::StartedBy::Bot,
-        bot_work: false,
-        scope_digest: scope_digest(&["/work", "coord-1"]),
-        supervisor: supervisor.clone(),
-    })
-    .unwrap();
-    h.service.set_bot_stop_port(port);
+        h.service.set_bot_stop_port(port);
 
-    let status = run(&h, pause_none("p1", 0)).unwrap().status;
-    assert_eq!(status.phase, BotPhase::Pausing);
-    h.service.bot_drive().unwrap();
-    let after = h.service.bot_status().unwrap();
-    assert_eq!(after.phase, BotPhase::Pausing, "{after:?}");
-    assert!(!after.external_work_ready);
-    let reasons = serde_json::to_string(&after).unwrap();
-    assert!(
-        reasons.contains("bot_pause_supervision_unsupported"),
-        "{reasons}"
-    );
-
-    // 実行単位の監督能力が確認できるようになれば、同じ観測で確定する。
-    supervisor.set_supervision(Supervision::ExecutionUnit);
-    h.service.bot_drive().unwrap();
-    assert_eq!(h.service.bot_status().unwrap().phase, BotPhase::Paused);
+        run(&h, pause_none("p1", 0)).unwrap();
+        h.service.bot_drive().unwrap();
+        if supervision == Supervision::ExecutionUnit {
+            // 実行単位で確かめる配備なら、同じ観測で確定する。
+            assert_eq!(h.service.bot_status().unwrap().phase, BotPhase::Paused);
+            continue;
+        }
+        let after = h.service.bot_status().unwrap();
+        assert_eq!(after.phase, BotPhase::Pausing, "{after:?}");
+        assert!(!after.external_work_ready);
+        let reasons = serde_json::to_string(&after).unwrap();
+        assert!(
+            reasons.contains("bot_pause_supervision_unsupported"),
+            "{reasons}"
+        );
+    }
 }
 
 /// 初回の照会より前に実終了で登録を外した実行（実行単位の監督能力は未確認）が、確認対象から落ちて、
@@ -957,7 +958,6 @@ async fn a_run_retired_before_the_first_probe_without_supervision_never_hands_of
         let h = harness();
         let port = StopPort::new(0);
         let supervisor = FakeSupervisor::exited();
-        supervisor.set_supervision(Supervision::ProcessWide);
         let first = port
             .register(Registration {
                 execution_id: "gone-1".into(),
@@ -965,6 +965,7 @@ async fn a_run_retired_before_the_first_probe_without_supervision_never_hands_of
                 started_by: deck_agent::StartedBy::Bot,
                 bot_work: false,
                 scope_digest: scope_digest(&["/work", "gone-1"]),
+                supervision: Supervision::ProcessWide,
                 supervisor: supervisor.clone(),
             })
             .unwrap();
@@ -1022,13 +1023,13 @@ async fn a_restart_with_the_same_id_does_not_erase_the_unverified_prior_generati
     let h = harness();
     let port = StopPort::new(0);
     let old = FakeSupervisor::exited();
-    old.set_supervision(Supervision::ProcessWide);
     let reg = |supervisor| Registration {
         execution_id: "resume-1".into(),
         role: "worker".into(),
         started_by: deck_agent::StartedBy::Bot,
         bot_work: false,
         scope_digest: scope_digest(&["/work", "resume-1"]),
+        supervision: Supervision::ProcessWide,
         supervisor,
     };
     let first = port.register(reg(old)).unwrap();
@@ -1094,13 +1095,13 @@ async fn a_restart_over_a_run_that_was_never_retired_keeps_the_prior_generation(
     let h = harness();
     let port = StopPort::new(0);
     let old = FakeSupervisor::exited();
-    old.set_supervision(Supervision::ProcessWide);
     let reg = |supervisor| Registration {
         execution_id: "resume-2".into(),
         role: "worker".into(),
         started_by: deck_agent::StartedBy::Bot,
         bot_work: false,
         scope_digest: scope_digest(&["/work", "resume-2"]),
+        supervision: Supervision::ProcessWide,
         supervisor,
     };
     port.reserve(
@@ -1244,6 +1245,7 @@ fn supervise(
         started_by: started.expect("作業を起こした"),
         bot_work: false,
         scope_digest: deck_agent::scope_digest(&["/tmp/ws-work", &session.0]),
+        supervision: deck_agent::Supervision::ExecutionUnit,
         supervisor: supervisor.clone(),
     })
     .unwrap();
@@ -1401,6 +1403,7 @@ fn execution(
         started_by,
         bot_work: false,
         scope_digest: deck_agent::scope_digest(&["/work", id]),
+        supervision: deck_agent::Supervision::ExecutionUnit,
         supervisor,
     }
 }
