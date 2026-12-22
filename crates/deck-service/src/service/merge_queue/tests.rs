@@ -593,7 +593,12 @@ fn removing_takes_the_label_off_and_moving_is_refused() {
     assert_eq!(h.entry(1).state, MergeQueueState::Removed);
     assert_eq!(
         h.writes(),
-        ["label #1 queue", "label #2 queue", "unlabel #1 queue"]
+        [
+            "label #1 queue",
+            "label #2 queue",
+            "label #1 merge:held",
+            "unlabel #1 queue"
+        ]
     );
 }
 
@@ -1218,7 +1223,11 @@ fn reads_a_quiet_draft_and_marks_it_ready_when_enqueued() {
     h.wait(review::DRAFT_QUIET_SECS);
     h.tick();
     assert!(h.reviewer.requests()[0].draft);
-    assert_eq!(h.writes(), ["ready #1", "label #1 queue"]);
+    // 件を記録するまで、`auto-merge.yml` が自動マージを有効にしないようにする。
+    assert_eq!(
+        h.writes(),
+        ["label #1 merge:held", "ready #1", "label #1 queue"]
+    );
 }
 
 #[test]

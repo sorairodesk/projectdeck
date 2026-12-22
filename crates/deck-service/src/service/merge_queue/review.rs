@@ -839,7 +839,9 @@ impl Service {
                 if !queued_before && super::rules::declared_hold(pr).is_none() {
                     let message =
                         "Draft でない PR なので、自動でキューに入れた（CI はキューが待つ）";
-                    self.auto_add(config, &item, pr, message.into())?;
+                    if let Some(entry) = self.auto_add(config, &item, pr, message.into()) {
+                        self.save_entry(&entry)?;
+                    }
                 }
                 continue;
             }
@@ -1041,33 +1043,35 @@ impl Service {
         }
         drop(state);
         if pr.state == PrState::Draft {
+            // 件を記録するまで自動マージが有効にならないよう、先に印を付ける。印は、件ができたあとの回に外す
+            // （[`super::withdraw`]）。途中で止まっても、読んでいない head は入らない。
+            if !super::withdraw::held(pr) {
+                let label = super::withdraw::HELD_LABEL;
+                queue.github.add_label(&config.repo, pr.number, label)?;
+            }
             queue.github.mark_ready(&config.repo, pr.number)?;
         }
         let reason = "独立レビューを通り、キューに入れるのを止める決まりにも当たらなかった";
         let message = format!("{reason}ので、キューに入れた");
         review.updated_at = now;
         review.judgment = Some(reason.into());
-        match self.auto_add(config, &review.pr, pr, message)? {
+        match self.auto_add(config, &review.pr, pr, message) {
             Some(entry) => {
                 review.state = PrReviewState::Enqueued;
-                review.entry = Some(entry);
+                review.entry = Some(entry.id.clone());
                 review.message = Some("キューに入れた".into());
+                // 件だけが残ると利用者が入れた件に見えるので、一緒に記録する。
+                let events = vec![
+                    DeckEvent::MergeQueueUpdated(entry),
+                    DeckEvent::PrReviewUpdated(review),
+                ];
+                self.record_all(&mut lock(&self.inner), now, events)?;
             }
             None => {
                 review.message = Some("キューに入れられなかったので、次の回に入れ直す".into());
-                // 入れる直前に push されたときに、読んでいない head の自動マージが残らないよう、Draft に
-                // 戻しておく。
-                if pr.state == PrState::Draft
-                    && let Err(error) = queue.github.convert_to_draft(&config.repo, pr.number)
-                {
-                    eprintln!(
-                        "deck-service: {repo}#{} を Draft に戻せない: {error}",
-                        pr.number
-                    );
-                }
+                self.save_review(&review)?;
             }
         }
-        self.save_review(&review)?;
         Ok(())
     }
 

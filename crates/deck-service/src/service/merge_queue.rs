@@ -449,20 +449,14 @@ impl Service {
                 return Err(conflict(format!("{}ので外せない", entry.state_label())));
             }
             let config = self.queue_config(&entry.project, &entry.pr)?;
-            let (github, number) = (&self.queue()?.github, entry.pr.number().0);
+            let queue = self.queue()?;
             // ラベルを外すだけでは、有効になった GitHub の自動マージが残り、チェックが通ると merge される。
-            if github
-                .pr(&config.repo, number)
-                .map_err(upstream)?
-                .auto_merge
-            {
-                github
-                    .set_auto_merge(&config.repo, number, false)
-                    .map_err(upstream)?;
-            }
-            github
-                .remove_label(&config.repo, number, &config.label)
+            // これから動くワークフローも有効にしないよう、引き戻すときと同じように止める。
+            let mut pr = queue
+                .github
+                .pr(&config.repo, entry.pr.number().0)
                 .map_err(upstream)?;
+            withdraw::try_stop_merge(queue, config, &mut pr).map_err(upstream)?;
             entry.state = MergeQueueState::Removed;
             entry.updating_from = None;
             entry.updated_at = self.clock.now();
@@ -541,6 +535,18 @@ impl Service {
             lock(&queue.taken_over).insert(key);
         }
         self.withdraw_unfit(queue, config, &mut open)?;
+        let advanced = self.advance_open(queue, config, &mut open);
+        // ほかの PR の失敗で途中で終わっても、止めている PR は見る。
+        self.keep_withheld(queue, config, &open)?;
+        advanced
+    }
+
+    fn advance_open(
+        &self,
+        queue: &MergeQueue,
+        config: &QueueRepo,
+        open: &mut [QueuePr],
+    ) -> Result<(), QueueError> {
         let entries = self.queue_entries()?;
         let mut waiting: Vec<MergeQueueEntry> = in_repo(&entries, config)
             .filter(|e| e.state == MergeQueueState::Waiting)
@@ -552,20 +558,17 @@ impl Service {
             self.follow(queue, config, entry, found)?;
         }
         if config.dependency_labels {
-            self.label_dependency_updates(queue, config, &open);
+            self.label_dependency_updates(queue, config, open);
         }
-        self.release_returned(queue, config, &mut open)?;
+        self.release_returned(queue, config, open)?;
         if config.catch_up {
-            self.restore_resolved(queue, config, &open);
-            self.catch_up(queue, config, &open);
+            self.restore_resolved(queue, config, open);
+            self.catch_up(queue, config, open);
         }
-        let reviewed = match config.auto_enqueue {
-            true => self.advance_reviews(queue, config, open.clone()),
-            false => Ok(()),
-        };
-        // ほかの PR のレビューが進められなくても、止めている PR は見る。
-        self.keep_withheld(queue, config, &open)?;
-        reviewed
+        if config.auto_enqueue {
+            self.advance_reviews(queue, config, open.to_vec())?;
+        }
+        Ok(())
     }
 
     /// 起動して最初の回に1度だけ、前の版（Deck が merge していたころ）の件を引き継ぐ。
@@ -702,7 +705,7 @@ impl Service {
         Ok(())
     }
 
-    /// 自動でキューに入れ、入れた件を返す。調べている間に head が変わっていたら入れず、次の回にもう一度
+    /// 自動でキューに入れ、入れた件を返す（記録は呼ぶ側がする）。調べている間に head が変わっていたら入れず、次の回にもう一度
     /// 見る。
     fn auto_add(
         &self,
@@ -710,7 +713,7 @@ impl Service {
         item: &GitHubItem,
         pr: &QueuePr,
         message: String,
-    ) -> Result<Option<MergeQueueEntryId>, QueueError> {
+    ) -> Option<MergeQueueEntry> {
         let mut entry = match self.new_entry(&config.project, item, None, true) {
             Ok(entry) => entry,
             Err(error) => {
@@ -718,7 +721,7 @@ impl Service {
                     "deck-service: マージキュー {}/{} の #{} を自動で入れられなかった: {}",
                     config.repo.owner, config.repo.name, pr.number, error.message
                 );
-                return Ok(None);
+                return None;
             }
         };
         if entry.head_sha != pr.head_sha {
@@ -726,7 +729,7 @@ impl Service {
                 "deck-service: マージキュー {}/{} の #{} は調べている間に push があったので、次の回に見直す",
                 config.repo.owner, config.repo.name, pr.number
             );
-            return Ok(None);
+            return None;
         }
         entry.message = Some(message);
         if let Err(error) = self.hand_over(&mut entry) {
@@ -734,10 +737,9 @@ impl Service {
                 "deck-service: マージキュー {}/{} の #{} に Actions のラベルを付けられなかった: {}",
                 config.repo.owner, config.repo.name, pr.number, error.message
             );
-            return Ok(None);
+            return None;
         }
-        self.save_entry(&entry)?;
-        Ok(Some(entry.id))
+        Some(entry)
     }
 
     /// merge 済みの件のうち、動いているサービスの版が merge のコミットを含むようになったものを「本番に

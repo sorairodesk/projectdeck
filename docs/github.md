@@ -228,7 +228,7 @@ PR の作業の Issue（作業の Issue と、PR が入っている Track につ
 
 ## キューに入れたあとの引き戻し（`service/merge_queue/withdraw.rs`）
 
-独立レビューを通した PR は、Deck が Ready にして `queue` ラベルを付け、`auto-merge.yml` が自動マージを有効にします。GitHub は、書き込み権のある人が push しても自動マージを外しません（[GitHub の説明](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/automatically-merging-a-pull-request)）。そこで Deck は、キューにある PR を定期の処理のたびに見直し、次のときは引き戻します。
+独立レビューを通した PR は、Deck が Ready にして `queue` ラベルを付け、`auto-merge.yml` が自動マージを有効にします。Draft だった PR には、Ready にする前に `merge:held` ラベル（下）を付け、キューに入れたことを記録したあとの回に外します。そのあいだに push や失敗があっても、読んでいない head は入りません。GitHub は、書き込み権のある人が push しても自動マージを外しません（[GitHub の説明](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/automatically-merging-a-pull-request)）。そこで Deck は、キューにある PR を定期の処理のたびに見直し、次のときは引き戻します。
 
 | 起きたこと | 引き戻したあと |
 |---|---|
@@ -237,13 +237,14 @@ PR の作業の Issue（作業の Issue と、PR が入っている Track につ
 | Draft に戻した | Ready に戻るまで見送る。そのあと push があっても、Deck は Ready にしない |
 
 - 引き戻すときは、先に `merge:held` ラベルを付け、自動マージと `queue` ラベルを外します。`auto-merge.yml` は、`merge:held` の付いた PR の自動マージを有効にしません。動く直前にも今のラベルを見るので、遅れて動いたときも、だれかが Ready にしたり題を直したりしたときも、引き戻した PR は入りません。
-- 入れ直すときは、`queue` を付けてから、次の回に `merge:held` を外します。外したことで `auto-merge.yml` が自動マージを有効にします。2分たっても有効にならなければ（ワークフローの失敗など）、Deck が有効にします。
+- 入れ直すときは、`queue` を付けてから、次の回に `merge:held` を外します。外したことで `auto-merge.yml` が自動マージを有効にします。2分たっても有効にならなければ（ワークフローの失敗など）、Deck が有効にします。もう merge できる PR には GitHub の自動マージを付けられないので、`merge:held` をもう一度付け外しして、ワークフローに任せます。
 - merge 先と衝突している PR では、`pull_request` のワークフローが動きません。衝突したままキューに戻った PR は、上の節の衝突と同じく `merge:conflict` を付けて作業セッションに知らせ、直ったら Deck が自動マージを付けます。追いつかせを止めている（`"catch_up": false`）リポジトリでは知らせず、直るまで `merge:held` を残します。
 - 引き戻したまま Deck に任せず入れたいときは、カードからキューに入れます。`merge:held` は Deck が外します。Deck を止めているときは、人がこのラベルを外せば、`auto-merge.yml` が有効にします。Deck が止めているあいだに手で有効にした自動マージは、Deck が次の回に外します。
 - Deck が扱うほかのリポジトリでも、`auto-merge.yml` に `merge:held` の条件（このリポジトリの `auto-merge.yml` と同じもの）が要ります。ないと、Ready や題の変更で有効になった自動マージを、Deck が次の回に外すまでのあいだに merge されることがあります。
 - develop を取り込んだだけの push では外しません。見るのは差分で、develop が同じファイルを変えて位置や前後の行が動いたときは読み直します。レビューを通したときの覚えはメモリだけに持つので、Deck を再起動したあとの最初の push では、取り込みだけでも1度読み直します。
-- 途中で失敗したら、件をキューに残して次の回に続きからやり直します。
-- 待たせた・push での引き戻しは、レビューを通して Deck が入れた PR だけです。利用者がカードから入れた PR（と、利用者が許可して bot が入れた PR）は、Draft に戻したときだけ外します。カードの「キューから外す」は、自動マージも外します。
+- 引き戻しの途中で失敗したら、件をキューに残して次の回に続きからやり直します。入れ直しの途中で失敗したら、`merge:held` を残したまま次の回にやり直します。
+- 一度もキューに入れていない Ready の PR から自動マージを外すのは、待つ決まりで見送ったときだけです。同じ Issue を閉じる PR があるための見送りと、差し戻しでは外しません。
+- 待たせた・push での引き戻しは、レビューを通して Deck が入れた PR だけです。利用者がカードから入れた PR（と、利用者が許可して bot が入れた PR）は、Draft に戻したときだけ外します。カードの「キューから外す」も、同じように `merge:held` を付けて自動マージを外します。そのあと人が GitHub で有効にした自動マージには、手を出しません。
 - 見直しは定期の処理なので、待たせてから次の回までに検査がそろうと merge されることがあります。
 
 ## マージの保留と優先（#93）

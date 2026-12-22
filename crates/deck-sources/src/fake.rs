@@ -330,6 +330,10 @@ pub struct FakeQueueRepo {
     pub fail_label: Option<String>,
     /// Ready にできない PR。
     pub fail_ready: std::collections::HashSet<u32>,
+    /// `true` なら、次に Ready にするとき、効いたのに失敗と返す。
+    pub ready_then_fail: bool,
+    /// `Some` なら、次に Ready にするのと同時に、この head が push される。
+    pub push_on_ready: Option<String>,
     /// PR の差分。ない PR は `+change`。`Some(None)` は GitHub が大きすぎて出さない差分。
     pub diffs: std::collections::HashMap<u32, Option<String>>,
     /// PR を1つずつ読んだ回数（開いている PR の一覧は数えない）。
@@ -465,16 +469,13 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
             if pr.state == deck_api::PrState::Draft {
                 pr.state = deck_api::PrState::Open;
             }
-            Ok(())
-        })
-    }
-
-    fn convert_to_draft(&self, _: &RepoRef, number: u32) -> Result<(), SourceError> {
-        self.with(|repo| {
-            repo.writes.push(format!("draft #{number}"));
-            // 自動マージが外れるかは GitHub の説明にないので、残るものとしてまねる。
-            fake_pr(repo, number)?.state = deck_api::PrState::Draft;
-            Ok(())
+            if let Some(head) = repo.push_on_ready.take() {
+                fake_pr(repo, number)?.head_sha = head;
+            }
+            match std::mem::take(&mut repo.ready_then_fail) {
+                true => Err(SourceError::Failed("時間切れ".into())),
+                false => Ok(()),
+            }
         })
     }
 

@@ -70,6 +70,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
+          # Deck が印を外したのは、この head を確かめたとき。あとから push された head は入れない。
+          HEAD_SHA: ${{ github.event.label.name == 'merge:held' && github.event.pull_request.head.sha || '' }}
         # 上の式が見るのは出来事が起きたときのラベル。遅れて動いたときのため、今のラベルも確かめる。
         run: |
           labels=$(gh pr view "$PR_URL" --json labels --jq '.labels[].name')
@@ -77,7 +79,7 @@ jobs:
             echo "保留か引き戻しのラベルがあるので、有効にしない"
             exit 0
           fi
-          gh pr merge --auto --squash "$PR_URL"
+          gh pr merge --auto --squash ${HEAD_SHA:+--match-head-commit "$HEAD_SHA"} "$PR_URL"
 
   hold:
     if: >-

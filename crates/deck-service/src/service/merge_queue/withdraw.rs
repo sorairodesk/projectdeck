@@ -15,6 +15,7 @@
 //! ラベルのある PR の自動マージを有効にしない（動く直前にも見る）ので、遅れて動いたときも、だれかが
 //! Ready にしたり題を直したりしたときも、merge されない。入れ直すときは、キューのラベルを付けてから
 //! [`HELD_LABEL`] を外す（[`Service::release_returned`]）。外したことで `auto-merge.yml` が有効にする。
+//! 初めて入れる Draft も、[`HELD_LABEL`] を付けてから Ready にし、件を記録したあとで外す。
 //!
 //! 1 と 2 は、レビューを通して Deck が入れた件だけにする。利用者がカードから入れた件は、利用者の承認なので
 //! 決まりでは外さない。GitHub の操作に失敗したら、件を残して次の回にやり直す。
@@ -24,7 +25,7 @@ use deck_sources::{BranchState, QueuePr};
 
 use super::*;
 
-/// 引き戻した PR に付けるラベル。付いているあいだ、`auto-merge.yml` は自動マージを有効にしない。
+/// 引き戻した PR と、入れかけの PR に付けるラベル。付いているあいだ、`auto-merge.yml` は自動マージを有効にしない。
 pub(crate) const HELD_LABEL: &str = "merge:held";
 
 /// Draft に戻った PR を見送る理由。
@@ -83,9 +84,10 @@ pub(super) fn withdrawn(review: &PrReview) -> bool {
     review.state == PrReviewState::Closed && review.entry.is_some()
 }
 
-/// Deck が merge を止めている PR か：今の記録が見送りか、Deck が入れたキューの件が終わっていて、今の head が
-/// まだレビューを通っていない。キューにある件と、最後に利用者か dot が入れた PR は止めていない。
-fn withheld(state: &StoredState, config: &QueueRepo, pr: &QueuePr) -> bool {
+/// Deck が merge を止めている PR か。Deck がキューに入れたか入れかけた（[`HELD_LABEL`] がある）PR では、今の
+/// head がまだレビューを通っていないとき。入れたことのない PR では、待つ決まりで見送っているときだけ
+/// （二重の見送りと差し戻しでは止めない）。キューにある件と、最後に利用者か dot が入れた PR は止めていない。
+fn withheld(state: &StoredState, config: &QueueRepo, pr: &QueuePr, open: &[QueuePr]) -> bool {
     let last = last_entry(state, config, pr);
     if last.is_some_and(|e| e.state == MergeQueueState::Waiting || entered_by(state, e).is_none()) {
         return false;
@@ -98,11 +100,18 @@ fn withheld(state: &StoredState, config: &QueueRepo, pr: &QueuePr) -> bool {
     });
     latest.is_some_and(|review| {
         let passed = review.state == PrReviewState::Enqueued && review.head_sha == pr.head_sha;
-        review.state == PrReviewState::Held || (last.is_some() && !passed)
+        match last.is_some() || held(pr) {
+            true => !passed,
+            false => {
+                review.state == PrReviewState::Held
+                    && super::rules::wait_reason(state, &config.repo, pr, open).is_some()
+            }
+        }
     })
 }
 
-fn try_stop_merge(
+/// PR を merge されないようにする：[`HELD_LABEL`] を付け、自動マージとキューのラベルを外す。
+pub(super) fn try_stop_merge(
     queue: &MergeQueue,
     config: &QueueRepo,
     pr: &mut QueuePr,
@@ -121,6 +130,22 @@ fn try_stop_merge(
         pr.labels.retain(|label| label != &config.label);
     }
     Ok(())
+}
+
+/// 自動マージを有効にする。もう merge できる PR には GitHub の自動マージを付けられない見込みなので、
+/// [`HELD_LABEL`] を付け外しして `auto-merge.yml` に任せる（`gh` はその場で merge する）。
+pub(super) fn turn_on(
+    queue: &MergeQueue,
+    config: &QueueRepo,
+    pr: &QueuePr,
+    branch: BranchState,
+) -> Result<(), SourceError> {
+    let (github, repo) = (&queue.github, &config.repo);
+    if branch == BranchState::Mergeable {
+        github.add_label(repo, pr.number, HELD_LABEL)?;
+        return github.remove_label(repo, pr.number, HELD_LABEL);
+    }
+    github.set_auto_merge(repo, pr.number, true)
 }
 
 fn clear_held(queue: &MergeQueue, config: &QueueRepo, pr: &mut QueuePr) -> Result<(), SourceError> {
@@ -193,11 +218,7 @@ impl Service {
                     None,
                 ),
             };
-            let mut entry = entry.clone();
             if let (Some(review), Some((next, text))) = (review, review_state) {
-                // 件に残すのはレビューを通した head にする。新しい head を「入れたことがある」とみなして
-                // 読まずに済ませないように。
-                entry.head_sha = review.head_sha.clone();
                 let mut review = review.clone();
                 review.state = next;
                 review.updated_at = self.clock.now();
@@ -207,7 +228,7 @@ impl Service {
                 }
                 self.save_review(&review)?;
             }
-            self.finish(entry, MergeQueueState::Removed, message)?;
+            self.finish(entry.clone(), MergeQueueState::Removed, message)?;
         }
         Ok(())
     }
@@ -241,8 +262,7 @@ impl Service {
             .map(Why::Hold))
     }
 
-    /// PR を merge されないようにする：[`HELD_LABEL`] を付け、自動マージとキューのラベルを外す。できなければ
-    /// ログに出して `false`（次の回にやり直す）。
+    /// [`try_stop_merge`]。できなければログに出して `false`（次の回にやり直す）。
     fn stop_merge(&self, queue: &MergeQueue, config: &QueueRepo, pr: &mut QueuePr) -> bool {
         match try_stop_merge(queue, config, pr) {
             Ok(()) => true,
@@ -256,7 +276,7 @@ impl Service {
         }
     }
 
-    /// キューに戻した PR の [`HELD_LABEL`] を外し、自動マージが有効になるのを見届ける。
+    /// キューに入れた PR の [`HELD_LABEL`] を外し、自動マージが有効になるのを見届ける。
     ///
     /// 衝突している PR では `pull_request` のワークフローが動かないので、印を外しても有効にならない。追いつかせ
     /// と同じく衝突として知らせ、直ったら Deck が付ける（[`super::conflicts`]）。追いつかせを止めている
@@ -338,7 +358,7 @@ impl Service {
                 Ok(Some(now))
             }
             _ => {
-                queue.github.set_auto_merge(&config.repo, pr.number, true)?;
+                turn_on(queue, config, pr, branch.state)?;
                 Ok(None)
             }
         }
@@ -358,7 +378,7 @@ impl Service {
         let state = lock(&self.inner).store.state()?;
         for pr in open
             .iter()
-            .filter(|pr| pr.auto_merge && withheld(&state, config, pr))
+            .filter(|pr| pr.auto_merge && withheld(&state, config, pr, open))
         {
             self.stop_merge(queue, config, &mut pr.clone());
         }

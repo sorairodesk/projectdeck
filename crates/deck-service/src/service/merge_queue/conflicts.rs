@@ -151,7 +151,7 @@ impl Service {
                 .insert(id.clone(), (branch.head_sha, now));
             return Ok(());
         }
-        queue.github.set_auto_merge(&config.repo, pr.number, true)?;
+        super::withdraw::turn_on(queue, config, pr, branch.state)?;
         queue
             .github
             .remove_label(&config.repo, pr.number, CONFLICT_LABEL)?;

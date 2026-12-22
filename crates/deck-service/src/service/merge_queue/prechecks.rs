@@ -151,7 +151,8 @@ pub(crate) fn change_print(title: &str, body: &str, diff: &str) -> u64 {
     // blob の行は、ほかの行が同じでも develop の変更で変わる。中身の行のないファイル（バイナリなど）では
     // 変更を示すのがこの行だけなので、`@@` が来なければ入れる。
     let mut blob = None;
-    for line in diff.lines() {
+    // `lines()` は行末の CR を外すので、改行の形だけの変更も見分けられるよう LF で切る。
+    for line in diff.split('\n') {
         if line.starts_with("diff --git ") {
             blob.take().hash(&mut hasher);
         } else if line.starts_with("@@") {
@@ -290,6 +291,11 @@ mod tests {
                 change_print("題", "本文", &moved)
             );
         }
+        // 改行の形だけの変更も、違う。
+        assert_ne!(
+            change_print("題", "本文", before),
+            change_print("題", "本文", &before.replace("+new\n", "+new\r\n"))
+        );
         // 中身の行のないファイルは、blob で見分ける。
         let binary = "diff --git a/i.png b/i.png\nindex 1..2 100644\nBinary files a/i.png and b/i.png differ\n";
         assert_ne!(

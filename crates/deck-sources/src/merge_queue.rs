@@ -109,8 +109,6 @@ pub trait MergeQueueGitHub: Send + Sync {
     ) -> Result<ReviewMaterial, SourceError>;
     /// Draft の PR を Ready にする。bot がレビューで通した Draft の PR をキューに入れる前だけ使う。
     fn mark_ready(&self, repo: &RepoRef, number: u32) -> Result<(), SourceError>;
-    /// Ready の PR を Draft に下げる。Ready にした PR をキューに入れられなかったときだけ使う。
-    fn convert_to_draft(&self, repo: &RepoRef, number: u32) -> Result<(), SourceError>;
     /// `descendant` が `ancestor` と同じか、その先にあるか（`ancestor` を含むか）。短い sha でもよい。
     fn contains(
         &self,
@@ -315,46 +313,6 @@ impl GitHubMergeQueue {
             .run("gh", args)
     }
 
-    /// PR を Draft にする（`draft`）か Ready にする。
-    fn set_draft(&self, repo: &RepoRef, number: u32, draft: bool) -> Result<(), SourceError> {
-        let path = format!("{}/pulls/{number}", repo_path(repo));
-        let pr: ApiPr = self.read(repo, &path)?;
-        if pr.node_id.is_empty() {
-            return Err(SourceError::Failed(format!(
-                "gh api {path}: node_id がない"
-            )));
-        }
-        let (mutation, query, what) = match draft {
-            true => (
-                "convertPullRequestToDraft",
-                "query=mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) { pullRequest { isDraft } } }",
-                "Draft",
-            ),
-            false => (
-                "markPullRequestReadyForReview",
-                "query=mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }",
-                "Ready",
-            ),
-        };
-        let id = format!("id={}", pr.node_id);
-        let reply: serde_json::Value = self
-            .call(repo, &["graphql", "-f", query, "-f", &id])?
-            .map_err(|failure| {
-                SourceError::Failed(format!(
-                    "#{number} を {what} にできない: {}",
-                    failure.message
-                ))
-            })?;
-        if reply["data"][mutation]["pullRequest"]["isDraft"] == draft {
-            Ok(())
-        } else {
-            Err(SourceError::Failed(format!(
-                "#{number} を {what} にできない: {}",
-                reply["errors"]
-            )))
-        }
-    }
-
     /// `repo` の `gh api` を呼ぶ。HTTP の失敗は [`ApiFailure`] で返し、起動できないなどは [`SourceError`]。
     fn call<T: DeserializeOwned>(
         &self,
@@ -557,11 +515,31 @@ impl MergeQueueGitHub for GitHubMergeQueue {
     }
 
     fn mark_ready(&self, repo: &RepoRef, number: u32) -> Result<(), SourceError> {
-        self.set_draft(repo, number, false)
-    }
-
-    fn convert_to_draft(&self, repo: &RepoRef, number: u32) -> Result<(), SourceError> {
-        self.set_draft(repo, number, true)
+        let path = format!("{}/pulls/{number}", repo_path(repo));
+        let pr: ApiPr = self.read(repo, &path)?;
+        if pr.node_id.is_empty() {
+            return Err(SourceError::Failed(format!(
+                "gh api {path}: node_id がない"
+            )));
+        }
+        let query = "query=mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }";
+        let id = format!("id={}", pr.node_id);
+        let reply: serde_json::Value = self
+            .call(repo, &["graphql", "-f", query, "-f", &id])?
+            .map_err(|failure| {
+                SourceError::Failed(format!(
+                    "#{number} を Ready にできない: {}",
+                    failure.message
+                ))
+            })?;
+        if reply["data"]["markPullRequestReadyForReview"]["pullRequest"]["isDraft"] == false {
+            Ok(())
+        } else {
+            Err(SourceError::Failed(format!(
+                "#{number} を Ready にできない: {}",
+                reply["errors"]
+            )))
+        }
     }
 
     fn contains(
@@ -943,23 +921,6 @@ mod tests {
         assert_eq!(calls[1][1], "graphql");
         assert!(calls[1].contains(&"id=PR_x".to_string()));
         assert!(github.mark_ready(&repo(), 7).is_err());
-    }
-
-    #[test]
-    fn converts_a_ready_pr_to_draft_with_graphql() {
-        let pr = r#"{"number":7,"node_id":"PR_x","title":"t","html_url":"u","state":"open","draft":false,
-            "base":{"ref":"develop"},"head":{"sha":"abc"}}"#;
-        let (github, script) = queue(vec![
-            ok(pr),
-            ok(r#"{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}"#),
-            ok(pr),
-            ok(r#"{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":false}}}}"#),
-        ]);
-        github.convert_to_draft(&repo(), 7).unwrap();
-        let calls = script.calls.lock().unwrap().clone();
-        assert_eq!(calls[1][1], "graphql");
-        assert!(calls[1][3].contains("convertPullRequestToDraft"));
-        assert!(github.convert_to_draft(&repo(), 7).is_err());
     }
 
     #[test]
