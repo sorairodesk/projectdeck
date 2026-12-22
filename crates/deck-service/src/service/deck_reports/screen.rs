@@ -324,18 +324,31 @@ pub(super) fn compact(text: &str) -> String {
         .collect()
 }
 
-/// 製品の名前と型の番号（`15`・`s24`・`m3`）だけの、端末の名前か。
+/// 製品の名前のあとにだけ付く語。人が付けた名前（`max`・`neo`）とも読めるので、これだけや、これで始まる名前は
+/// 製品とみなさない。
+const MODEL_WORDS: [&str; 18] = [
+    "air", "flip", "fold", "fe", "max", "mini", "neo", "pi", "plus", "pro", "se", "studio",
+    "ultra", "x", "xl", "xr", "xs", "z",
+];
+
+/// 製品の名前で始まり、型の語と型の番号（`15`・`16e`・`s24`・`m3`）だけが続く、端末の名前か。
 fn is_product(folded: &str) -> bool {
     let mut words = folded
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .peekable();
-    words.peek().is_some()
-        && words.all(|word| {
-            let name = word.trim_end_matches(|c: char| c.is_ascii_digit());
-            DEVICE_WORDS.contains(&name)
-                || (name.len() <= 1 && name.is_ascii() && name.len() < word.len())
-        })
+        .filter(|word| !word.is_empty());
+    let product = |word: &str| {
+        let name = word.trim_end_matches(|c: char| c.is_ascii_digit());
+        DEVICE_WORDS.contains(&name) && !MODEL_WORDS.contains(&name)
+    };
+    let model = |word: &str| {
+        let name = word.trim_end_matches(|c: char| c.is_ascii_digit());
+        let number = word.len() <= 4
+            && word.is_ascii()
+            && word.contains(|c: char| c.is_ascii_digit())
+            && word.chars().filter(|c| c.is_ascii_alphabetic()).count() <= 1;
+        number || MODEL_WORDS.contains(&name)
+    };
+    words.next().is_some_and(product) && words.all(|word| product(word) || model(word))
 }
 
 /// 公開の場所に書かない言葉1つ。
@@ -611,7 +624,7 @@ impl Screen {
 
     /// ほかの企画の作業・Track・セッションの題の引き写し。
     pub(super) fn titles(&self, text: &str) -> BTreeSet<String> {
-        self.found(text, |word| word.title)
+        self.found(text, |word| word.title && !word.doubtful)
     }
 
     /// 書いてはいけないもの（種類と、秘密でなければその言葉）。同じものは1つにまとめる。題は
@@ -916,9 +929,13 @@ fn has_address(folded: &str) -> bool {
         folded.match_indices(suffix).any(|(at, _)| {
             let rest = &folded[at + suffix.len()..];
             // `settings.local.json` はファイルの名前。
-            let more = rest.strip_prefix('.').unwrap_or(rest);
+            let file = ["json", "toml", "yaml", "yml", "md", "sh"]
+                .contains(&head(rest.strip_prefix('.').unwrap_or_default(), |c| {
+                    c.is_ascii_alphanumeric()
+                }));
             folded[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
-                && !more.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && !file
+                && !rest.starts_with(|c: char| c.is_ascii_alphanumeric())
         })
     };
     v4 || v6

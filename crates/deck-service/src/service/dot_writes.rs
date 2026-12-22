@@ -1487,14 +1487,19 @@ impl Service {
         };
         let requester = dot_requester(&mut inner, &item)?;
         drop(inner);
-        if let AttentionAnswer::Allow(allow) = &request.answer
-            && allow.edited_input.is_some()
-            && let Some(DotWrite::ReportDeckIssue { title, body, .. }) = &write
-            && let Some(shown) = &item.permission
-        {
-            self.check_edited_report(&shown.input_preview, title, body)?;
-        }
-        let closed = self.close_dot_write(runtime, item.clone(), write.as_ref(), request, print);
+        let edited = match (&request.answer, &write, &item.permission) {
+            (
+                AttentionAnswer::Allow(allow),
+                Some(DotWrite::ReportDeckIssue { title, body, .. }),
+                Some(shown),
+            ) if allow.edited_input.is_some() => {
+                self.check_edited_report(&shown.input_preview, title, body)
+            }
+            _ => Ok(()),
+        };
+        let closed = edited.and_then(|()| {
+            self.close_dot_write(runtime, item.clone(), write.as_ref(), request, print)
+        });
         if let Some(coordinator) = requester {
             let report = dot_write_report(
                 &item,

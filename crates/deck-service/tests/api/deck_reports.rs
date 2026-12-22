@@ -287,6 +287,7 @@ async fn private_things_are_refused_in_every_field() {
         ("https://github.com/o/r@evil.example/ と同じ", "URL"),
         ("100.64.1.2 につながらない", "IP アドレス"),
         ("deck.tail1234.ts.net につながらない", "IP アドレス"),
+        ("db.internal.example.org につながらない", "IP アドレス"),
         ("会話 0199aaaa-1111-7222-8333-444455556666 が消える", "ID"),
         ("@taro2 に聞いた", "@名前"),
         ("a ` b @taro2", "@名前"),
@@ -706,6 +707,8 @@ async fn an_older_version_cannot_take_a_waiting_report_for_an_ordinary_issue() {
 async fn product_names_with_a_model_do_not_stop_reports() {
     for (id, name) in [
         ("iphone-15-pro", "iPhone 15 Pro"),
+        ("iphone-16e", "iPhone 16e"),
+        ("galaxy-z", "Galaxy Z Flip6"),
         ("macbook-air", "MacBook Air M3"),
         ("mac-mini", "Mac mini"),
         ("galaxy", "Galaxy S24"),
@@ -723,12 +726,17 @@ async fn product_names_with_a_model_do_not_stop_reports() {
         assert!(response.status().is_success(), "{name}");
     }
     let device = r#""devices": [{"id": "taro-iphone", "name": "たろうの iPhone", "kind": "phone"},
-        {"id": "thinkpad-server", "name": "ThinkPad", "kind": "other"},"#;
+        {"id": "max", "name": "Max", "kind": "phone"},
+        {"id": "desktop-a123456", "name": "neo-macbook", "kind": "other"},
+        {"id": "pixel-server", "name": "Pixel", "kind": "other"},"#;
     let (_h, app) = lab_harness_with(&CONFIG.replace(r#""devices": ["#, device)).await;
     for text in [
         "taro-iphone で崩れる",
         "たろうの iPhone で崩れる",
-        "thinkpad-server で崩れる",
+        "pixel-server で崩れる",
+        "max で崩れる",
+        "neo-macbook で崩れる",
+        "DESKTOP-A123456 で崩れる",
     ] {
         let (is_error, reply) = send(&app, with(json!({"happened": text}))).await;
         assert!(is_error && reply.contains("PC の名前"), "{text}: {reply}");
@@ -762,6 +770,12 @@ async fn a_title_made_after_the_report_does_not_stop_the_approval() {
     .await;
     assert!(!failed.status().is_success());
     assert!(h.github.state().issues.is_empty());
+    let told: Vec<String> = h.sent().into_iter().map(|(_, text)| text).collect();
+    assert!(
+        told.iter().any(|t| t.contains("行えませんでした")),
+        "{told:?}"
+    );
+    assert!(!told.iter().any(|t| t.contains("測り直す")), "{told:?}");
     let response = answer(&h, &item.id, edit("直した本文"), "a").await;
     assert!(response.status().is_success(), "許可したのに作られない");
 }
