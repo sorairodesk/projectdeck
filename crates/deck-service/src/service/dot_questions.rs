@@ -141,7 +141,7 @@ pub(crate) fn ask_impact_properties() -> Map<String, Value> {
         "high_impact".into(),
         json!({
             "type": "boolean",
-            "description": "どれかの案が次のどれかにかかわるなら true、どの案もかかわらないなら false と、はっきり書く：main（本番が追うブランチ）へのマージや本番への反映、費用（API・契約・購入）、権限・鍵・設定や公開範囲の変更、外への公開・送信。revert できるものや、迷うものも true。戻せる（reversibility が instant・windowed）うえに false の質問だけ、利用者は Duet や Muse のチャットからも答えられ、利用者が寝ている間（おやすみモード）は Deck が recommended で答える。on_timeout: proceed も false のときだけ使える。true か省いた質問は、利用者が Deck の画面で答えるまで待つ",
+            "description": "どれかの案が次のどれかにかかわるなら true、どの案もかかわらないなら false と、はっきり書く：main（本番が追うブランチ）へのマージや本番への反映、費用（API・契約・購入）、権限・鍵・設定や公開範囲の変更、外への公開・送信。revert できるものや、迷うものも true。impacts に費用（「なし」のほか）か destinations を書いた質問は、false でも true と同じに扱う。戻せる（reversibility が instant・windowed）うえに false の質問だけ、利用者は Duet や Muse のチャットからも答えられ、利用者が寝ている間（おやすみモード）は Deck が recommended で答える。on_timeout: proceed も false のときだけ使える。true か省いた質問は、利用者が Deck の画面で答えるまで待つ",
         }),
     );
     properties.insert(
@@ -239,13 +239,15 @@ fn parse_reversal(
     Ok(Some(plan))
 }
 
-/// 選択肢の影響に、費用（「なし」のほか）があるか。
-fn costs_money(impacts: &[Option<OptionImpact>]) -> bool {
-    impacts
-        .iter()
-        .flatten()
-        .filter_map(|impact| impact.cost.as_deref())
-        .any(|cost| cost.trim() != "なし")
+/// 選択肢の影響に、費用（「なし」のほか）か外への送り先があるか。
+fn costs_or_sends(impacts: &[Option<OptionImpact>]) -> bool {
+    impacts.iter().flatten().any(|impact| {
+        !impact.destinations.is_empty()
+            || impact
+                .cost
+                .as_deref()
+                .is_some_and(|cost| cost.trim() != "なし")
+    })
 }
 
 /// 影響の値を確かめて、前後の空白を落とす。
@@ -385,7 +387,7 @@ pub(super) struct Ask {
     /// 戻せるか・戻し方・戻せる期限（#268）。判断待ちの `reversal` に入れる。
     pub reversal: Option<ReversalPlan>,
     /// main・費用・権限・公開にかかわるか（`high_impact`）。省けば `None`（分からない）。選択肢の影響に
-    /// 費用があれば、`false` と付けていても `Some(true)`。判断待ちの `high_impact` に入れる。
+    /// 費用か外への送り先があれば、`false` と付けていても `Some(true)`。判断待ちの `high_impact` に入れる。
     pub high_impact: Option<bool>,
 }
 
@@ -492,7 +494,7 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &str) -> Result<As
             "戻せない判断（reversibility: irreversible、reversible: false）に on_timeout: proceed は付けられない。期限に答えがなければ hold（待つ）か cancel（やめる）にする",
         ));
     }
-    let high_impact = match costs_money(impacts) {
+    let high_impact = match costs_or_sends(impacts) {
         true => Some(true),
         false => args.high_impact,
     };

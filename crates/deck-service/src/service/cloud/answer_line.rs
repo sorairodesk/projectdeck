@@ -5,15 +5,16 @@
 //! （2026-12-22 に利用者が決めた）。
 //!
 //! - 答えられる：段階が「読み取り」「元に戻せる」の権限の確認、おやすみモードの表
-//!   （`docs/overnight-mode.md`）で「決める」bot の書き込み、戻せて、しかも main・費用・権限・公開に
-//!   かかわらないと印の付いたエージェントの質問、
-//!   Deck が自分で出す戻せる問いと知らせ。
+//!   （`docs/overnight-mode.md`）で「決める」もののうち段階が「元に戻せる」bot の書き込み、戻せて、
+//!   しかも main・費用・権限・公開にかかわらないと印の付いたエージェントの質問、Deck が自分で出す
+//!   戻せる問いと知らせ。
 //! - 答えない：戻せないもの、`main` へ進める判断、費用や権限が動くもの、**戻せるか分からないもの**。窓口に
 //!   つなぐ許可など、窓口や bot の権限・設定そのものを変えるものもここ（自分の権限を自分で広げさせない）。
 //! - 新しい種類の判断待ちを足したら、ここに書くまで答えられない。
 //!
-//! 夜は、この線を通ったものから、さらに `overnight_decide.rs` の表で「決める」ものだけに答える（夜だけが
-//! 広く答えることはない）。
+//! 夜は、この線を通ったものから、さらに `overnight_decide.rs` の表で「決める」ものだけに答える。夜の方が広く
+//! 答えるのは bot の書き込みだけ：利用者が表で許した、Issue を立てる・Deck が立てた Issue に精査を書く・
+//! 採用済みの作業を始める・作業に送るは、段階が「元に戻せない」でも夜は決める（[`By::Overnight`]）。
 
 use deck_api::*;
 use deck_store::{CoordinatorRecord, StoredState};
@@ -90,11 +91,21 @@ pub(in crate::service) fn refusal(
                 "Track を Done に動かすと作業のセッションが終わり、戻せないので、Deck の画面で答える",
             );
         }
+        // おやすみモードの表は「夜に Deck が決めてよいか」の線で、公開の GitHub に書く・作業を始めるなど、
+        // Deck が「元に戻せない」と付けた書き込み（`DotWrite::risk`）も入る（利用者が 2026-12-13 に
+        // 決めた）。窓口は段階も見る。夜の方が広く答えるのは、ここだけ。
+        if by == By::Gateway
+            && !matches!(item.risk, Some(RiskTier::Read | RiskTier::ReversibleWrite))
+        {
+            return Some(
+                "公開の GitHub に書く・作業を始める・作業に送るなど、元に戻せない bot の書き込みなので、Deck の画面で答える",
+            );
+        }
         return match overnight_decide::undoable_dot_write(item, state, dots) {
             true => None,
-            false => Some(
-                "bot の書き込みのうち、マージキューに入れる・採用の範囲が広がるなど戻しにくいものなので、Deck の画面で答える",
-            ),
+            false => {
+                Some("採用の範囲が広がるなど、戻しにくい bot の書き込みなので、Deck の画面で答える")
+            }
         };
     }
     if item.kind == AttentionKind::Permission {

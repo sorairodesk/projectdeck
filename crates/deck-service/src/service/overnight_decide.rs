@@ -262,7 +262,7 @@ impl Look {
         if item.status != AttentionStatus::Open {
             return None;
         }
-        // 線は窓口（Duet・Muse）と同じ1つ（#829）。通らないものは、下の表がどうでも待たせる。
+        // 線は窓口（Duet・Muse）と同じ関数（#829）。通らないものは、下の表がどうでも待たせる。
         let by = By::Overnight { ends: self.ends };
         if refusal(item, &self.state, &self.dots, by, self.now).is_some() {
             return None;

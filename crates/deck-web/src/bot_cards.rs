@@ -624,6 +624,10 @@ mod tests {
                 id: SessionId("s9".into())
             }]
         );
+        let brought = notice_message(
+            "［Deck からの自動の知らせ］承認を頼んだ操作の結果です。\n頼んだこと: Track を作る\n結果: 許可され、行いました。{\"track\":{\"id\":\"t9\",\"title\":\"T\"},\"status\":\"done\"}\n内容:\n{}\n\n届けた人: （MCP の窓口の duet が、利用者の答えとして届けた。根拠：「1で」）",
+        );
+        assert_eq!(written(&brought, &Results::new()).len(), 1);
         let denied = notice_message(
             "［Deck からの自動の知らせ］承認を頼んだ操作の結果です。\n頼んだこと: Track を作る\n結果: 断られました。何も行っていません。理由: 不要\n内容:\n{}",
         );
