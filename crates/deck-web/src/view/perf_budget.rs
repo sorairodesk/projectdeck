@@ -66,7 +66,8 @@ pub fn PerfPage() -> impl IntoView {
                 </span>
             </PageHead>
             <p class="hint">
-                "この端末やほかの端末で、操作してから中身が描かれるまでにかかった時間です。p95（遅いほうから 5% の境目）が目標を超えた操作に印を付けます。目標は、起動 2 秒・探す 200 ms・画面を開く 1 秒です。"
+                "この端末やほかの端末で、操作してから中身が描かれるまでにかかった時間です。p95（遅いほうから 5% の境目）が目標を超えた操作に印を付けます。"
+                {perf_budget::budget_hint()}
             </p>
             {move || error.get().map(|error| view! {
                 <Notice kind=NoticeKind::Error>{format!("表示の速さの記録を読めません：{error}")}</Notice>

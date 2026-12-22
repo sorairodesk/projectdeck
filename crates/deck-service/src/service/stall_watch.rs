@@ -93,7 +93,7 @@ use deck_store::{StoreError, StoredState};
 use deck_api::WorkSummary;
 use serde::{Deserialize, Serialize};
 
-use super::attention_stale::{repo_left, unneeded};
+use super::attention_stale::unneeded;
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
 use super::moved::MovedMemo;
@@ -799,6 +799,22 @@ fn linked_works<'s>(track: &Track, state: &'s StoredState) -> Vec<&'s WorkSummar
         }
     }
     works
+}
+
+/// リポジトリが企画から外れているか。外れたリポジトリの Issue と PR はもう取得しないので、保存に残る状態は
+/// 古いまま変わらない。別の企画へ移したリポジトリは、そちらの取得で新しくなるので外れたことにしない。企画か
+/// リポジトリの一覧が分からなければ `false`。
+fn repo_left(state: &StoredState, project: &ProjectId, repo: &deck_api::RepoRef) -> bool {
+    state
+        .projects
+        .iter()
+        .find(|p| &p.id == project)
+        .is_some_and(|p| !p.repos.is_empty())
+        && !state
+            .projects
+            .iter()
+            .flat_map(|p| &p.repos)
+            .any(|own| same_repo(own, repo))
 }
 
 /// Track の PR。つないだ PR と、つないだ Issue の作業の PR。
@@ -1642,6 +1658,48 @@ mod tests {
 
     fn keys(plan: &Plan) -> Vec<&str> {
         plan.stalls.iter().map(|s| s.key.as_str()).collect()
+    }
+
+    #[test]
+    fn a_repository_counts_as_dropped_only_when_no_project_has_it() {
+        let summary = |id: &str, repos: &[&str]| deck_api::ProjectSummary {
+            id: ProjectId(id.into()),
+            name: id.into(),
+            column: Column::Todo,
+            active: true,
+            icon_version: None,
+            priority: None,
+            tags: vec![],
+            kinds: vec![],
+            tone: None,
+            hue: None,
+            repos: repos
+                .iter()
+                .map(|name| RepoRef {
+                    owner: "o".into(),
+                    name: (*name).into(),
+                })
+                .collect(),
+            updated_at: None,
+        };
+        let old = RepoRef {
+            owner: "o".into(),
+            name: "old".into(),
+        };
+        let left = |projects: Vec<deck_api::ProjectSummary>| {
+            let state = StoredState {
+                projects,
+                ..StoredState::default()
+            };
+            repo_left(&state, &project(), &old)
+        };
+        assert!(left(vec![summary("p", &["new"])]));
+        assert!(!left(vec![summary("p", &["new", "OLD"])]));
+        // 別の企画へ移したリポジトリは、そちらの取得で新しくなり続ける。
+        assert!(!left(vec![summary("p", &["new"]), summary("q", &["old"])]));
+        // 企画かリポジトリの一覧が分からなければ決めない。
+        assert!(!left(vec![summary("p", &[])]));
+        assert!(!left(vec![]));
     }
 
     #[test]

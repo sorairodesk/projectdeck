@@ -21,8 +21,8 @@
 //!
 //! 出典：<https://web.dev/articles/rail>、<https://web.dev/articles/inp>。
 //!
-//! 今は Web 版だけが使うので、型は Swift に書き出さず（typeshare なし）、ルートも [`crate::Route`] に
-//! 入れない（[`crate::trace_paths`] と同じ扱い）。パスは [`PERF_PATH`]。
+//! Swift のアプリは使わない（使うのは Web 版と CLI）ので、型は Swift に書き出さず（typeshare なし）、
+//! ルートも [`crate::Route`] に入れない（[`crate::trace_paths`] と同じ扱い）。パスは [`PERF_PATH`]。
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

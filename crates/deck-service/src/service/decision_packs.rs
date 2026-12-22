@@ -56,6 +56,17 @@ pub(crate) enum DecidedBy {
     Timeout,
 }
 
+/// 利用者の答えを、窓口のエージェント（Duet・Muse など）が代わりに届けたときの記録（#791）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AnswerVia {
+    /// 送り手の名前（窓口のトークンごと）。
+    pub agent: String,
+    /// Deck が受けた時刻。
+    pub at: Timestamp,
+    /// 利用者がどこで・いつ答えたかの1行。送り手の申告で、Deck は確かめられない。
+    pub approval: String,
+}
+
 /// 控えの1件（ファイルの1行）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DecisionPack {
@@ -67,6 +78,9 @@ pub(crate) struct DecisionPack {
     /// 閉じた出来事の版。
     pub rev: i64,
     pub decided_by: DecidedBy,
+    /// 窓口のエージェントが届けた利用者の答えなら、その送り手と根拠。画面などから直接答えたものは持たない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<AnswerVia>,
     /// 閉じた判断待ち（画面の文言つき、伏字を当てたもの）。
     pub item: AttentionItem,
     /// 関係するセッション（判断待ちのセッション）。
@@ -91,6 +105,8 @@ pub(crate) struct DecisionPacks {
     written: HashSet<AttentionId>,
     /// 利用者・おやすみモードが答えている最中の判断待ち（閉じた出来事が、その答えのあいだに届く）。
     deciding: HashMap<AttentionId, DecidedBy>,
+    /// `deciding` のうち、窓口のエージェントが届けているもの（#791）。
+    vias: HashMap<AttentionId, AnswerVia>,
 }
 
 impl DecisionPacks {
@@ -103,6 +119,7 @@ impl DecisionPacks {
             file: Some(file),
             written,
             deciding: HashMap::new(),
+            vias: HashMap::new(),
         }
     }
 
@@ -266,6 +283,7 @@ fn pack(
         at: item.resolved_at.unwrap_or(item.created_at),
         rev,
         decided_by,
+        via: None,
         sessions: item.session.iter().cloned().collect(),
         tracks,
         gaps,
@@ -282,7 +300,9 @@ pub(crate) struct Deciding<'a> {
 
 impl Drop for Deciding<'_> {
     fn drop(&mut self) {
-        lock(&self.service.decision_packs).deciding.remove(&self.id);
+        let mut packs = lock(&self.service.decision_packs);
+        packs.deciding.remove(&self.id);
+        packs.vias.remove(&self.id);
     }
 }
 
@@ -294,6 +314,17 @@ impl Service {
             service: self,
             id: id.clone(),
         }
+    }
+
+    /// [`Self::deciding`] と同じ印。利用者の答えを、窓口のエージェントが届けている間に使う（#791）。
+    pub(super) fn deciding_via(&self, id: &AttentionId, via: AnswerVia) -> Deciding<'_> {
+        lock(&self.decision_packs).vias.insert(id.clone(), via);
+        self.deciding(id, DecidedBy::User)
+    }
+
+    /// いま窓口のエージェントが届けている答えなら、その送り手と根拠。
+    pub(super) fn delivering_via(&self, id: &AttentionId) -> Option<AnswerVia> {
+        lock(&self.decision_packs).vias.get(id).cloned()
     }
 
     /// 記録した出来事のうち、判断待ちが閉じたものの控えを残す（[`Service::publish`] から、`inner` を
@@ -311,7 +342,11 @@ impl Service {
             .into_iter()
             .filter_map(|(item, rev)| {
                 let by = decided_by(&item, packs.deciding.get(&item.id).copied())?;
-                Some(pack(state, item, rev, by))
+                let via = packs.vias.get(&item.id).cloned();
+                Some(DecisionPack {
+                    via,
+                    ..pack(state, item, rev, by)
+                })
             })
             .collect();
         if let Err(error) = packs.write(found) {
