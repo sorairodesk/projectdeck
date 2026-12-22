@@ -49,8 +49,8 @@ fn work_session_allows_dev_commands_without_asking() {
         .split(',')
         .collect();
     for tool in [
-        "Bash(cargo:*)",
-        "Bash(just:*)",
+        "Bash(cargo test:*)",
+        "Bash(just test)",
         "Bash(git commit:*)",
         "Bash(gh pr create:*)",
     ] {
@@ -58,12 +58,172 @@ fn work_session_allows_dev_commands_without_asking() {
     }
     for tool in allowed {
         assert!(
-            !["git push", "gh api", "rm", "python", "node", "sh "]
+            !["git push", "gh api", "rm", "python", "node", "(sh "]
                 .iter()
                 .any(|bad| tool.contains(bad)),
             "{tool}"
         );
     }
+}
+
+/// CLI の Bash の規則の当て方をまねる（つないだコマンドや引用符は扱わない）。`:*` と末尾の ` *` は
+/// 語の切れ目からの前方一致、途中の `*` は何にでも当たり、`*` がなければ全体の一致。
+fn matches(rule: &str, command: &str) -> bool {
+    let Some(rule) = rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) else {
+        return false;
+    };
+    if let Some(prefix) = rule.strip_suffix(":*") {
+        return command
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+    }
+    let mut parts = rule.split('*');
+    let Some(mut rest) = command.strip_prefix(parts.next().unwrap_or_default()) else {
+        return false;
+    };
+    let mut last = None;
+    for part in parts {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+        last = Some(part);
+    }
+    rest.is_empty() || last == Some("")
+}
+
+fn work_rules(mode: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let mut spec = with_id(LaunchSpec::work("/work"));
+    spec.permission_mode = mode.map(String::from);
+    let args = claude_args(&spec).unwrap();
+    let allow = value_of(&args, "--allowedTools").unwrap();
+    let ask = value_of(&args, "--settings").map_or_else(Vec::new, |settings| {
+        let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+        let ask = settings["permissions"]["ask"].as_array().unwrap();
+        ask.iter()
+            .map(|rule| rule.as_str().unwrap().to_string())
+            .collect()
+    });
+    (allow.split(',').map(String::from).collect(), ask)
+}
+
+/// 知らない部品を入れる、変更やブランチを消す、旗で任意のコマンドを動かす・ファイルを上書きする形は、
+/// 許可の規則に当たらない（#842）。どれも前の規則（`Bash(cargo:*)` など）では、本物の CLI 2.1.355 が
+/// 聞かずに実行した。
+#[test]
+fn work_session_never_preallows_risky_forms() {
+    let (allow, _) = work_rules(None);
+    for command in [
+        "cargo install x",
+        "cargo -q install x",
+        "cargo +stable install x",
+        "cargo add x",
+        "cargo update",
+        "cargo publish",
+        "cargo clean --target-dir /other",
+        "just deploy",
+        "just test deploy",
+        "just --command sh -c x",
+        "just -f /other/justfile test",
+        "git branch -D old",
+        "git branch -qD old",
+        "git branch --delete --force old",
+        "git branch -f main HEAD",
+        "git checkout -- a.txt",
+        "git checkout HEAD a.txt",
+        "git checkout a.txt",
+        "git switch -f main",
+        "git switch --discard-changes main",
+        "git restore a.txt",
+        "git restore --staged --worktree a.txt",
+        "git stash drop",
+        "git stash clear",
+        "git fetch --upload-pack=x origin",
+        "git fetch origin --upload-pack=x",
+        "git fetch origin +main:main",
+        "git pull --upload-pack=x origin main",
+        "git rebase --exec x main",
+        "git rebase main --exec x",
+        "git diff --output=/other/file",
+        "git log --output=/other/file",
+        "git show --output=/other/file",
+        "git blame --output=/other/file a.txt",
+        "git stash list --output=/other/file",
+        "git stash show --output=/other/file",
+    ] {
+        let hit = allow.iter().find(|rule| matches(rule, command));
+        assert_eq!(hit, None, "{command}");
+    }
+}
+
+/// 毎回使う形は、今までどおり聞かない。読むだけの `git diff` などは CLI が自分で見分けるのでここにはない。
+#[test]
+fn work_session_preallows_everyday_forms() {
+    let (allow, ask) = work_rules(None);
+    for command in [
+        "cargo build --release -p deck-agent",
+        "cargo check --workspace",
+        "cargo test -p deck-agent --locked -- --nocapture install",
+        "cargo clippy --all-targets -- -D warnings",
+        "cargo fmt --all -- --check",
+        "cargo run -p deck-cli -- --help",
+        "just test",
+        "swift build",
+        "git status --short",
+        "git add -A",
+        "git commit -m x",
+        "git stash",
+        "git stash push -m x",
+        "git stash pop",
+        "git fetch origin develop",
+        "git pull --ff-only",
+        "git rebase origin/develop",
+        "git rebase --continue",
+        "git merge --no-edit origin/develop",
+        "gh pr create --draft --title x --body y",
+    ] {
+        assert!(allow.iter().any(|rule| matches(rule, command)), "{command}");
+        let hit = ask.iter().find(|rule| matches(rule, command));
+        assert_eq!(hit, None, "{command}");
+    }
+}
+
+/// 戻せない操作のよくある書き方は、`auto` でも分類器に任せず聞く。確認をすべて省くモードには渡さない。
+#[test]
+fn work_session_always_asks_before_irreversible_forms() {
+    for mode in [None, Some("auto"), Some("default"), Some("acceptEdits")] {
+        let (_, ask) = work_rules(mode);
+        for command in [
+            "cargo install x",
+            "cargo -q install x",
+            "cargo +stable install x",
+            "cargo add x",
+            "cargo update",
+            "cargo publish",
+            "git branch -D old",
+            "git branch -d old",
+            "git branch old -D",
+            "git branch --delete --force old",
+            "git checkout -- a.txt",
+            "git checkout HEAD -- a.txt",
+            "git checkout .",
+            "git switch --discard-changes main",
+            "git restore a.txt",
+            "git restore .",
+            "git stash drop",
+            "git stash clear",
+        ] {
+            assert!(
+                ask.iter().any(|rule| matches(rule, command)),
+                "{mode:?} {command}"
+            );
+        }
+        for command in ["git checkout -b x", "git switch main", "git branch"] {
+            let hit = ask.iter().find(|rule| matches(rule, command));
+            assert_eq!(hit, None, "{command}");
+        }
+    }
+    assert!(work_rules(Some("bypassPermissions")).1.is_empty());
 }
 
 #[test]

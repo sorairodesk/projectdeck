@@ -97,6 +97,14 @@
 
 `work_permission_mode` との関係：先に Claude Code が `work_permission_mode` と許可の規則（「以後も許可」で覚えたものを含む）で聞くかを決め、Deck に聞いてきた確認にだけ `risk_policy` が効きます。`bypassPermissions` では何も聞いてこず、`auto`（既定）では Claude Code が危ないと見たものだけが届くので、どちらでも `auto` は効かせません。毎回聞く `default` と組み合わせると、読み取りを `auto` にして確認の数を減らせます。会話用のセッションと統括 dot の確認は今までどおりすべて断ります。
 
+作業用のセッションで聞かずに動くコマンドと、必ず聞くコマンドは、`crates/deck-agent/src/spec.rs` の `WORK_TOOLS`（`--allowedTools`）と `WORK_ASK_RULES`（`--settings` の `permissions.ask`）にあります（#842）。
+
+- 聞かずに動く：ビルド・試験・整形（`cargo build`・`test`・`clippy`・`fmt` など）、`git add`・`commit`・`merge`・`stash`、決まった形の `git fetch`・`pull`・`rebase`（`origin` の `develop`・`main` が相手のもの）、`gh` の PR と Issue の読み書き。`git status`・`diff`・`log` などの読むだけの形と `grep` は、Claude Code が自分で見分けて聞かずに動かします
+- 必ず聞く（`bypassPermissions` のほか、どの `work_permission_mode` でも）：`cargo install`・`add`・`update`・`publish`、ブランチの削除、`git checkout -- <ファイル>`、`git restore`、`git stash drop`・`clear`、変更を捨てる `git switch`・`checkout`（`--force` など）
+- どちらでもないもの（ほかの `cargo` のサブコマンド、`git switch`・`checkout -b`、ほかの相手への `git fetch`・`rebase`、`just` のほかの手順など）：`auto` では分類器が決め、`default` と `acceptEdits` では聞きます
+
+規則はコマンドの書き方に当てるもので、囲いではありません。ビルドと試験は作業フォルダの中身を動かすので、その中身がすることは止められません。
+
 bot の書き込みの承認（企画の承認の設定が「手動」のもの）は利用者が決めるもので、段階を添えるだけにし、`risk_policy` にかかわらず自動では答えません。
 
 ### 自分のブランチの push
