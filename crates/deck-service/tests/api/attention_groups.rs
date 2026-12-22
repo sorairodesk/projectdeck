@@ -449,6 +449,34 @@ async fn long_answers_and_their_edits_arrive_whole() {
 }
 
 #[tokio::test]
+async fn a_more_specific_question_is_not_told_the_decision() {
+    let h = deck().await;
+    answered(&h, ask("1", QUESTION), pick(0)).await;
+    answered(&h, ask("2", QUESTION), pick(1)).await;
+    let specific = format!("ログの{QUESTION}");
+    answered(&h, ask("3", &specific), pick(1)).await;
+    assert_eq!(conflicts(&h).await.len(), 1);
+    assert_eq!(log(&h).await.conflicts[0].after, [id("3")]);
+    reply(&h, &conflict_id("2"), pick(0)).await;
+    assert_eq!(settled_notices(&h).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_ask_settled_late_is_not_asked_again_right_away() {
+    let h = deck().await;
+    answered(&h, ask("1", QUESTION), pick(0)).await;
+    answered(&h, ask("2", QUESTION), pick(1)).await;
+    h.advance(20 * 3600);
+    answered(&h, ask("3", QUESTION), pick(1)).await;
+    h.advance(8 * 3600);
+    reply(&h, &conflict_id("2"), pick(0)).await;
+    h.advance(600);
+    // 決めたとおりの答えを返しても、3番目の答えとの食い違いとして聞かない。
+    answered(&h, ask("4", QUESTION), pick(0)).await;
+    assert!(conflicts(&h).await.is_empty());
+}
+
+#[tokio::test]
 async fn a_separate_question_is_never_asked_again() {
     let h = deck().await;
     answered(&h, ask("1", QUESTION), pick(0)).await;

@@ -103,7 +103,8 @@ pub struct AnswerConflict {
     /// 聞いているあいだに加わった、どちらの答えとも違うもの。そろえると決まれば、これの答えも変わる。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub others: Vec<AttentionId>,
-    /// 決まったあとに同じ組へ加わったもの。決まったことは、これの答えを変えない。
+    /// 決まったあとに同じ組へ加わったものと、並べた質問より詳しいことを聞いていたもの。決まったことは、
+    /// これの答えを変えない。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<AttentionId>,
 }
