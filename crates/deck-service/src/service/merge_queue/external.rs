@@ -23,7 +23,7 @@ pub(super) type OpenLists = Mutex<HashMap<String, Arc<Mutex<OpenList>>>>;
 /// 開いている PR の一覧の覚え1つ。
 #[derive(Debug, Clone, Default)]
 pub(super) struct OpenList {
-    /// 最後に読もうとした時刻。
+    /// 最後に読み終えた（失敗も含む）時刻。
     tried_at: Option<Timestamp>,
     /// `prs` を読めた時刻。
     fetched_at: Option<Timestamp>,
@@ -41,29 +41,41 @@ impl OpenList {
     }
 }
 
+/// 覚えが古ければ `read` で読み直して、その写しを返す。読むあいだ `slot` を持つので、同時に聞いた要求は
+/// 待って同じ結果を使う。
+fn read_through(
+    slot: &Mutex<OpenList>,
+    clock: &dyn Clock,
+    read: impl FnOnce() -> Result<Vec<QueuePr>, SourceError>,
+) -> OpenList {
+    let mut list = lock(slot);
+    // 待っているあいだに、ほかの要求が読み終えていることがある。
+    if !list.is_recent(clock.now()) {
+        let result = read();
+        // 読み終えた時刻から数える。時間切れ（`gh` は1分待つ）の失敗が、覚えたときにもう古くならないように。
+        let now = clock.now();
+        list.tried_at = Some(now);
+        match result {
+            Ok(mut prs) => {
+                for pr in &mut prs {
+                    pr.body = String::new();
+                }
+                list.prs = prs;
+                list.fetched_at = Some(now);
+                list.error = None;
+            }
+            Err(error) => list.error = Some(error.to_string()),
+        }
+    }
+    list.clone()
+}
+
 impl MergeQueue {
-    /// 開いている PR の一覧（fork も含む）。覚えが古ければ読み直す。
+    /// 開いている PR の一覧（fork も含む）。
     fn open_list(&self, repo: &RepoRef, clock: &dyn Clock) -> OpenList {
         let key = format!("{}/{}", repo.owner, repo.name).to_ascii_lowercase();
         let slot = lock(&self.open_lists).entry(key).or_default().clone();
-        let mut list = lock(&slot);
-        // 待っているあいだに、ほかの要求が読み終えていることがある。
-        let now = clock.now();
-        if !list.is_recent(now) {
-            list.tried_at = Some(now);
-            match self.github.all_open_prs(repo) {
-                Ok(mut prs) => {
-                    for pr in &mut prs {
-                        pr.body = String::new();
-                    }
-                    list.prs = prs;
-                    list.fetched_at = Some(now);
-                    list.error = None;
-                }
-                Err(error) => list.error = Some(error.to_string()),
-            }
-        }
-        list.clone()
+        read_through(&slot, clock, || self.github.all_open_prs(repo))
     }
 }
 
@@ -88,6 +100,8 @@ fn shown(text: &str) -> String {
                     | 0xfeff
                     | 0xffa0
                     | 0xfff0..=0xfffb
+                    | 0x1bca0..=0x1bca3
+                    | 0x1d173..=0x1d17a
                     | 0xe0000..=0xe0fff
             )
     };
@@ -163,12 +177,64 @@ impl Service {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::time::Duration;
+
     use super::*;
+
+    const T0: i64 = 1_796_117_400;
+
+    struct TestClock(AtomicI64);
+
+    impl Clock for TestClock {
+        fn now(&self) -> Timestamp {
+            Timestamp::from_unix_secs(self.0.load(Ordering::SeqCst)).unwrap()
+        }
+    }
+
+    /// 時間切れまで待った失敗も、読み終えたときから覚える（すぐにまた待たない）。
+    #[test]
+    fn a_read_that_timed_out_is_remembered_from_when_it_ended() {
+        let clock = TestClock(AtomicI64::new(T0));
+        let slot = Mutex::default();
+        let failed = read_through(&slot, &clock, || {
+            clock.0.fetch_add(KEEP_SECS, Ordering::SeqCst);
+            Err(SourceError::Failed("時間切れ".into()))
+        });
+        assert!(failed.error.unwrap().contains("時間切れ"));
+        clock.0.fetch_add(KEEP_SECS - 1, Ordering::SeqCst);
+        let kept = read_through(&slot, &clock, || panic!("まだ読み直さない"));
+        assert_eq!(kept.fetched_at, None);
+        clock.0.fetch_add(1, Ordering::SeqCst);
+        let read = read_through(&slot, &clock, || Ok(Vec::new()));
+        assert_eq!((read.fetched_at, read.error), (Some(clock.now()), None));
+    }
+
+    /// 読んでいる最中に聞いた要求は、待って同じ結果を使う。
+    #[test]
+    fn requests_during_a_read_wait_for_it() {
+        let clock = TestClock(AtomicI64::new(T0));
+        let slot = Mutex::default();
+        let reads = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let list = read_through(&slot, &clock, || {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(100));
+                        Ok(Vec::new())
+                    });
+                    assert!(list.fetched_at.is_some());
+                });
+            }
+        });
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn hidden_characters_are_not_shown() {
         assert_eq!(
-            shown("fix\u{202e}\u{200b} a\nb\u{e0041}\u{0}"),
+            shown("fix\u{202e}\u{200b} a\nb\u{e0041}\u{0}\u{1d173}"),
             "fix ab",
             "向きを変える文字・幅のない文字・改行・タグの文字"
         );

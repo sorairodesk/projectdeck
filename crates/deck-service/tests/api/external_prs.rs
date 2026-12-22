@@ -184,15 +184,24 @@ async fn github_is_read_at_most_once_a_minute_and_a_failure_is_not_an_empty_list
     assert_eq!(reads(&github), 4);
 }
 
-/// 同時に聞かれても、同じリポジトリの設定が2つあっても、読むのは1回。
-#[tokio::test(flavor = "multi_thread")]
-async fn one_read_serves_everyone_who_asks_at_once() {
+/// 2つの企画が同じリポジトリ（名前の大文字と小文字だけが違う）を使っていても、読むのは1回で、応答は企画
+/// ごとに出す。同じ企画に merge 先だけが違う設定が並んでも、二重に出さない。
+#[tokio::test]
+async fn one_repo_is_read_once_for_every_project_that_uses_it() {
     let h = harness();
-    // 名前の大文字と小文字だけが違う設定は同じリポジトリ。
-    let repos = vec![queue_repo("o", "develop"), queue_repo("O", "main")];
+    let other = QueueRepo {
+        project: ProjectId("q".into()),
+        ..queue_repo("O", "develop")
+    };
+    let repos = vec![queue_repo("o", "develop"), queue_repo("O", "main"), other];
     let github = with_queue(&h, repos);
-    let (a, b, c) = tokio::join!(list(&h), list(&h), list(&h));
-    assert_eq!((a.prs.len(), b.prs.len(), c.prs.len()), (2, 2, 2));
+    let list: ExternalPrList = read(h.get(EXTERNAL_PRS_PATH).await).await;
+    let seen: Vec<_> = list
+        .repos
+        .iter()
+        .map(|repo| (repo.project.0.as_str(), repo.prs.len()))
+        .collect();
+    assert_eq!(seen, [("p", 2), ("q", 2)]);
     assert_eq!(reads(&github), 1);
 }
 
