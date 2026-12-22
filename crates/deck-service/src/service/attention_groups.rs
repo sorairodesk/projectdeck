@@ -284,6 +284,38 @@ fn covered(name: &str, others: &BTreeSet<String>) -> bool {
     rest.trim().is_empty()
 }
 
+/// 尋ねている文（「〜か。」「〜？」）だけを取り出す。なければ全部。
+fn asking(question: &str) -> String {
+    let asks = |sentence: &&str| {
+        let end = sentence.trim_end_matches(|c: char| c.is_whitespace() || c == '。' || c == '*');
+        end.ends_with(['か', '？', '?'])
+    };
+    let found: String = question
+        .split_inclusive(['。', '？', '?', '\n'])
+        .filter(asks)
+        .collect();
+    if found.is_empty() {
+        question.to_owned()
+    } else {
+        found
+    }
+}
+
+/// 2つの問いの、名前と指す語を見る範囲。尋ねている文だけで何のことか分かる（名前が2つ以上ある）なら、背景の
+/// 文は見ない（同じ問いに、それぞれの事情を添えているだけのため）。「直しますか」のように短ければ、背景も見る。
+fn focus(a: &str, b: &str) -> (String, String) {
+    let clear = |asking: &str| {
+        let names = names(asking);
+        names.iter().filter(|name| name.chars().count() > 1).count() > 1
+    };
+    let (asking_a, asking_b) = (asking(a), asking(b));
+    if clear(&asking_a) && clear(&asking_b) {
+        (asking_a, asking_b)
+    } else {
+        (a.to_owned(), b.to_owned())
+    }
+}
+
 /// 打ち消しの問い（「〜しないようにしますか」）か。同じ「はい」でも、逆の意味になる。尋ねている文だけを見て、
 /// 「〜で問題ないですか」のような決まった尋ね方は除く。
 fn negated(question: &str) -> bool {
@@ -298,22 +330,10 @@ fn negated(question: &str) -> bool {
         "じゃない",
         "ではありません",
     ];
-    let mut asking = Vec::new();
-    let mut all = Vec::new();
-    for sentence in question.split_inclusive(['。', '？', '?', '\n']) {
-        all.push(sentence);
-        let end = sentence.trim_end_matches(|c: char| c.is_whitespace() || c == '。' || c == '*');
-        if end.ends_with(['か', '？', '?']) {
-            asking.push(sentence);
-        }
-    }
-    let sentences = if asking.is_empty() { all } else { asking };
-    sentences.into_iter().any(|sentence| {
-        let rest = PLAIN
-            .iter()
-            .fold(sentence.to_owned(), |rest, word| rest.replace(word, ""));
-        rest.contains("ない") || rest.contains("ません")
-    })
+    let rest = PLAIN
+        .iter()
+        .fold(asking(question), |rest, word| rest.replace(word, ""));
+    rest.contains("ない") || rest.contains("ません")
 }
 
 /// 聞いた相手ごとに指すものが違う問い（「この PR を入れてよいですか」「どう進めますか」）か。文が同じでも、
@@ -326,7 +346,7 @@ fn points_at_its_own(question: &str) -> bool {
         "今回",
         "上の",
         "上記",
-        "以下",
+        "以下の",
         "次の",
         "どう進め",
         "どう対応",
@@ -338,8 +358,11 @@ fn points_at_its_own(question: &str) -> bool {
         "these changes",
     ];
     // 指していても、だれが聞いても同じもの。
-    const SHARED: [&str; 5] = [
+    const SHARED: [&str; 8] = [
         "そのまま",
+        "ここの",
+        "そこの",
+        "どこの",
         "この企画",
         "このプロジェクト",
         "このリポジトリ",
@@ -363,13 +386,14 @@ fn same_question(a: &AttentionItem, b: &AttentionItem) -> bool {
         ..item.clone()
     };
     let (a, b) = (bare(a), bare(b));
-    if points_at_its_own(&a.ask) || points_at_its_own(&b.ask) {
+    let (focus_a, focus_b) = focus(&a.ask, &b.ask);
+    if points_at_its_own(&focus_a) || points_at_its_own(&focus_b) {
         return false;
     }
     if similar(&a, &b).is_none() {
         return false;
     }
-    let (names_a, names_b) = (names(&a.ask), names(&b.ask));
+    let (names_a, names_b) = (names(&focus_a), names(&focus_b));
     let within = |from: &BTreeSet<String>, to| from.iter().all(|name: &String| covered(name, to));
     if !within(&names_a, &names_b) && !within(&names_b, &names_a) {
         return false;
@@ -406,13 +430,31 @@ fn flat(text: &str) -> String {
 }
 
 /// `long` が `short` に言葉を足しただけの答えか（「30日」と「30日でお願いします」、「OK」と「OK です」）。
-/// 数字や英字が続くだけのもの（「10」と「100」、「1」と「1.5」）は別の答え。
+/// 数字や英字が続くだけのもの（「10」と「100」、「1」と「1.5」）と、打ち消しや理由が続くもの（「YAML ではなく
+/// TOML に」「30日は長いので7日」）は別の答え。
 fn extends(long: &str, short: &str) -> bool {
-    !short.is_empty()
-        && long
-            .strip_prefix(short)
-            .and_then(|rest| rest.chars().next())
-            .is_some_and(|next| !next.is_ascii() || matches!(next, ',' | '('))
+    const TURNING: [&str; 12] = [
+        "なく",
+        "ない",
+        "ません",
+        "以外",
+        "やめ",
+        "ので",
+        "から",
+        "より",
+        "待っ",
+        "だめ",
+        "ダメ",
+        "ただし",
+    ];
+    let Some(rest) = long.strip_prefix(short).filter(|_| !short.is_empty()) else {
+        return false;
+    };
+    rest.chars()
+        .next()
+        .is_some_and(|next| !next.is_ascii() || matches!(next, ',' | '('))
+        && rest != "な"
+        && !TURNING.iter().any(|word| rest.contains(word))
 }
 
 /// 似た質問への2つの答えを、案の文で比べる。
@@ -839,7 +881,7 @@ impl Service {
             })
             .cloned()
             .collect();
-        if earlier.is_empty() || !shown(later) {
+        if !shown(later) {
             return Ok(());
         }
         earlier.retain(shown);
@@ -849,18 +891,18 @@ impl Service {
             return Ok(());
         }
         earlier.retain(|item| !explained.contains(&item.id) && !self.told_apart(later, item));
+        let project = from.scope.project();
+        if self.join_conflict(&inner, now, &project, later, &earlier) {
+            return Ok(());
+        }
         let Some(newest) = earlier.first() else {
             return Ok(());
         };
-        if self.join_conflict(&inner, now, later, newest, &earlier) {
-            return Ok(());
-        }
         let alike: Vec<AttentionId> = earlier
             .iter()
             .filter(|item| compare(item, newest) == Compared::Same)
             .map(|item| item.id.clone())
             .collect();
-        let project = from.scope.project();
         let opened_today = lock(&self.attention_groups)
             .file
             .conflicts
@@ -958,41 +1000,45 @@ impl Service {
         })
     }
 
-    /// もう聞いた組なら、`later` を記録に足して `true`。
+    /// もう聞いた組なら、`later` を記録に足して `true`。`earlier` は、`later` と食い違う前の答え（新しい順）。
     ///
-    /// `earlier` のどれかが入っている記録か、並べた質問が `later`・`newest`（`earlier` のいちばん新しいもの）の
-    /// どちらとも同じ問いの記録を、同じ組とみなす。
-    /// どちらも、開いているもの・「別の問い」と答えたもの・24時間のうちに聞いたものだけ（そろえると決めた
-    /// あと日がたって、また食い違ったら聞く）。上限で聞かなかったものは、まだ聞いていない。
+    /// 同じ企画の記録だけを見る。開いている判断待ちには、並べた質問と同じ問いの答えを、食い違っていなくても足す
+    /// （決まったことを、その相手にも知らせるため）。閉じたものは、`earlier` のどれかが入っているか、並べた質問が
+    /// `later`・`earlier` のいちばん新しいもののどちらとも同じ問いなら、同じ組とみなす。ただし「別の問い」と
+    /// 答えたものか、24時間のうちに聞いたものだけ（そろえると決めたあと日がたって、また食い違ったら聞く）。
+    /// 上限で聞かなかったものは、まだ聞いていない。
     fn join_conflict(
         &self,
         inner: &Inner,
         now: Timestamp,
+        project: &Option<ProjectId>,
         later: &AttentionItem,
-        newest: &AttentionItem,
         earlier: &[AttentionItem],
     ) -> bool {
         let records = lock(&self.attention_groups).file.conflicts.clone();
         let asked = |id: Option<&AttentionId>| id.and_then(|id| inner.store.attention(id).ok());
         let found = records.iter().enumerate().rev().find_map(|(at, record)| {
             record.attention.as_ref()?;
-            let state = state_of(inner, record)?;
-            let lasting = matches!(
-                state,
-                AnswerConflictState::Open | AnswerConflictState::Separate
-            ) || record.found_at.secs_until(now) <= EARLIER_ANSWER_SECS;
-            if !lasting {
+            if &record.project != project {
                 return None;
             }
-            let member = earlier.iter().any(|item| record.has(&item.id));
+            let state = state_of(inner, record)?;
+            let open = state == AnswerConflictState::Open;
+            let lasting = open
+                || state == AnswerConflictState::Separate
+                || record.found_at.secs_until(now) <= EARLIER_ANSWER_SECS;
+            if !lasting || (!open && earlier.is_empty()) {
+                return None;
+            }
             let sides = (asked(record.earlier.first()), asked(record.later.first()));
+            let shown = || [&sides.0, &sides.1].into_iter().flatten();
             let same = |item: &AttentionItem| {
-                [&sides.0, &sides.1]
-                    .into_iter()
-                    .flatten()
-                    .any(|asked| same_question(asked, item))
+                shown().any(|asked| same_question(asked, item))
+                    && !shown().any(|asked| self.told_apart(asked, item))
             };
-            (member || (same(later) && same(newest))).then_some((at, state, sides))
+            let joins = earlier.iter().any(|item| record.has(&item.id))
+                || (same(later) && (open || earlier.first().is_some_and(same)));
+            joins.then_some((at, state, sides))
         });
         let Some((at, state, sides)) = found else {
             return false;
@@ -1286,6 +1332,11 @@ mod tests {
                 "失敗したら自動で再起動するようにしますか",
                 "失敗しても自動で再起動しないようにしますか",
             ),
+            // 尋ねている文だけでは何のことか分からなければ、背景も見る。
+            (
+                "PR #12 の CI が落ちました。直しますか？",
+                "PR #34 の CI が落ちました。直しますか？",
+            ),
             // 聞いた相手ごとに、指すものが違う。
             (
                 "この方針で進めてよいですか？",
@@ -1322,6 +1373,19 @@ mod tests {
             (
                 "設定ファイルは YAML と TOML のどちらにしますか",
                 "設定ファイルは YAML と TOML のどちらにしますか？\n今は設定がないので、どちらでも移行は要りません。",
+            ),
+            (
+                "添付の上限は 10MB 以下にしますか",
+                "添付の上限は 10MB 以下にしますか",
+            ),
+            (
+                "ここの表示は日本語にしますか",
+                "ここの表示は日本語にしますか",
+            ),
+            // 背景の文の違い。
+            (
+                "Track #12 で読み込みを作っています。設定ファイルは YAML と TOML のどちらにしますか？",
+                "Track #34 で書き出しを作っています。設定ファイルは YAML と TOML のどちらにしますか？ この PR で決めたいです。",
             ),
         ] {
             assert!(same(a, b), "{a} / {b}");
@@ -1451,6 +1515,15 @@ mod tests {
         ] {
             assert_eq!(compare(&free(short), &free(long)), Compared::Unclear);
             assert_eq!(compare(&free(long), &free(short)), Compared::Unclear);
+        }
+        // 打ち消しや理由が続けば、違う答え。
+        for (short, long) in [
+            ("30日", "30日は長いので7日"),
+            ("する", "するな"),
+            ("消す", "消すのは待って"),
+            ("YAML", "YAML ではなく TOML にして"),
+        ] {
+            assert_eq!(compare(&free(short), &free(long)), Compared::Different);
         }
         // 選択肢のある問いに、文章で答えたとき。
         let ab = || dot("どちら？", &["YAML", "TOML"]);

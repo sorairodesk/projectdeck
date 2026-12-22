@@ -255,6 +255,59 @@ async fn questions_of_another_or_an_unknown_project_are_not_compared() {
     assert_eq!(conflicts(&h).await.len(), 1);
 }
 
+/// 企画 `p`・`q` に Track が2つずつある Deck。
+async fn two_projects() -> (Harness, [TrackId; 2], [TrackId; 2]) {
+    let h = deck().await;
+    let mut other = project();
+    other.id = ProjectId("q".into());
+    h.emit(vec![DeckEvent::ProjectUpdated(other)]);
+    let p = [track(&h, "P1", "p").await.id, track(&h, "P2", "p").await.id];
+    let q = [track(&h, "Q1", "q").await.id, track(&h, "Q2", "q").await.id];
+    (h, p, q)
+}
+
+#[tokio::test]
+async fn a_conflict_never_joins_the_record_of_another_project() {
+    let (h, p, q) = two_projects().await;
+    for (index, track) in [(0, &p[0]), (1, &p[1]), (0, &q[0]), (1, &q[1])] {
+        answered(&h, cloud_ask(track, "1", QUESTION), pick(index)).await;
+    }
+    assert_eq!(conflicts(&h).await.len(), 2);
+    let records = log(&h).await.conflicts;
+    let projects: Vec<_> = records
+        .iter()
+        .map(|r| r.project.clone().unwrap().0)
+        .collect();
+    assert_eq!(projects, ["q", "p"]);
+    assert!(
+        records
+            .iter()
+            .all(|r| r.earlier.len() == 1 && r.later.len() == 1)
+    );
+    // 片方の企画で「別の問い」と答えても、もう片方では聞く。
+    let (h, p, q) = two_projects().await;
+    answered(&h, cloud_ask(&p[0], "1", QUESTION), pick(0)).await;
+    answered(&h, cloud_ask(&p[1], "1", QUESTION), pick(1)).await;
+    let first = conflicts(&h).await.remove(0).id;
+    reply(&h, &first, pick(2)).await;
+    answered(&h, cloud_ask(&q[0], "1", QUESTION), pick(0)).await;
+    answered(&h, cloud_ask(&q[1], "1", QUESTION), pick(1)).await;
+    assert_eq!(conflicts(&h).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_answer_joins_an_open_ask_even_after_a_day() {
+    let h = deck().await;
+    answered(&h, ask("1", QUESTION), pick(0)).await;
+    answered(&h, ask("2", QUESTION), pick(1)).await;
+    h.advance(DAY + 60);
+    // 前の答えが24時間より古くても、開いている判断待ちの組には入る。同じ bot の聞き直しも同じ。
+    let mut late = ask("3", QUESTION);
+    late.created_at = at(T0 + DAY);
+    answered(&h, late, pick(1)).await;
+    assert_eq!(log(&h).await.conflicts[0].later, [id("2"), id("3")]);
+}
+
 #[tokio::test]
 async fn permissions_decks_own_asks_and_dismissals_are_not_compared() {
     let h = deck().await;
