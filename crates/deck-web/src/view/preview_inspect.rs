@@ -49,6 +49,8 @@ pub fn PreviewInspect(
     let elsewhere = RwSignal::new(None::<bool>);
     let place = RwSignal::new(None::<Place>);
     let source = RwSignal::new(None::<PreviewSource>);
+    // 突き合わせているか、ソースを読んでいる。場所と、どの worktree のものかが決まるまでは引用を入れない。
+    let finding = RwSignal::new(false);
     let inserted = RwSignal::new(false);
     // 選び直したあとに届いた、前の答えを捨てる。
     let turn = StoredValue::new(0_u32);
@@ -97,6 +99,7 @@ pub fn PreviewInspect(
     let open = move |to: Place| {
         let now = turn.try_get_value();
         place.try_set(Some(to.clone()));
+        finding.try_set(true);
         source.try_set(None);
         inserted.try_set(false);
         error.try_set(None);
@@ -111,6 +114,7 @@ pub fn PreviewInspect(
             {
                 return;
             }
+            finding.try_set(false);
             match found {
                 Ok(found) => {
                     note_place(elsewhere, session, &found.sessions);
@@ -131,6 +135,7 @@ pub fn PreviewInspect(
         let files = inspect::files(&chosen);
         picked.try_set(Some(chosen.clone()));
         rows.try_set(None);
+        finding.try_set(true);
         place.try_set(None);
         source.try_set(None);
         elsewhere.try_set(None);
@@ -146,6 +151,7 @@ pub fn PreviewInspect(
             if turn.try_get_value() != now {
                 return;
             }
+            finding.try_set(false);
             match found {
                 Ok(found) => {
                     note_place(elsewhere, session, &found.sessions);
@@ -249,13 +255,6 @@ pub fn PreviewInspect(
 
     let slot = use_context::<ComposerSlot>();
     let can_insert = move || slot.is_some_and(|slot| slot.attached() && !slot.blocked());
-    // 場所と、どの worktree のものかが決まるまでは入れない。
-    let finding = move || {
-        rows.with(Option::is_none)
-            || place.with(Option::is_some)
-                && source.with(Option::is_none)
-                && error.with(Option::is_none)
-    };
     let insert = move |_| {
         let quote = picked.with_untracked(|picked| {
             let picked = picked.as_ref()?;
@@ -324,7 +323,7 @@ pub fn PreviewInspect(
                         }}
                         {move || source.get().map(source_view)}
                         <div class="actions">
-                            <button type="button" disabled=move || finding() || !can_insert() on:click=insert>
+                            <button type="button" disabled=move || finding.get() || !can_insert() on:click=insert>
                                 "入力欄に入れる"
                             </button>
                             <span class="hint" role="status">

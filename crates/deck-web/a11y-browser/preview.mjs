@@ -143,9 +143,10 @@ async function main() {
     await insert.click();
     const text = await page.locator(".session-foot textarea").inputValue();
     assert.ok(text.includes("`web/src/Buy.tsx:30`") && text.includes("`買う`"), text);
-    // 終わったら、アプリはふつうに動く。
+    // 選んだ押しの続きは半秒だけアプリに渡さない。そのあとは、アプリはふつうに動く。
+    await page.waitForTimeout(700);
     await (mobile ? buy.tap() : buy.click());
-    assert.equal(await frame.evaluate(() => clicks), 1);
+    await until(() => frame.evaluate(() => clicks === 1), "アプリが動くこと");
     assert.deepEqual(at.errors, []);
   }
 
@@ -158,6 +159,7 @@ async function main() {
       await at.frame.locator("#note").click();
       const second = card(at).getByRole("button", { name: "b/src/index.ts:1" });
       await second.waitFor();
+      await at.page.waitForTimeout(500);
       assert.equal(await card(at).locator("pre").count(), 0);
       await second.click();
       await card(at).getByLabel("b/src/index.ts の一部").waitFor();
