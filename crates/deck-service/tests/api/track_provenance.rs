@@ -259,3 +259,29 @@ async fn every_track_of_the_pr_is_returned() {
         error(h.get(&path).await, ApiErrorKind::Invalid).await;
     }
 }
+
+/// 1つの PR が2つの Issue を閉じるとき、PR の link は片方の Track にだけ付くが、2つとも返す。
+#[tokio::test]
+async fn a_pr_that_closes_two_issues_returns_both_tracks() {
+    let mut store = MemoryStore::default();
+    let works = [3, 4].map(|issue| {
+        let mut work = work_summary(issue, Column::Preview);
+        work.pr = Some(pr(PrState::Open));
+        DeckEvent::WorkUpdated(work)
+    });
+    store.commit(at(T0), works.to_vec()).unwrap();
+    let h = harness_with(store);
+    h.service.poll_works().unwrap();
+    let state = h.state().await;
+    let cards = [card_of(&state, 3), card_of(&state, 4)];
+    let linked = |card: &TrackCard| {
+        let wanted = TrackItem::Pr(item(7));
+        card.track.links.iter().any(|link| link.item == wanted)
+    };
+    assert_eq!(cards.iter().filter(|card| linked(card)).count(), 1);
+    let found = of_pr(&h, "o/r", 7).await;
+    let ids: std::collections::HashSet<&TrackId> =
+        found.tracks.iter().map(|t| &t.provenance.track).collect();
+    assert_eq!(ids, cards.iter().map(|card| &card.track.id).collect());
+    assert_eq!(found.tracks.len(), 2);
+}

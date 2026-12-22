@@ -547,8 +547,9 @@ pub(super) fn stored_track<'a>(
         .ok_or_else(|| not_found(format!("Track {id}")))
 }
 
-/// PR につながる Track：PR をつないだものと、PR が対応する作業の Issue をつないだもの（PR を手で別の
-/// Track につないだときは2つになる）。
+/// PR につながる Track：PR をつないだものと、PR が今対応している作業の Issue をつないだもの。PR の link は
+/// 1つの Track にしか付かないので、1つの PR が2つの Issue を閉じるときや、PR を手で別の Track に
+/// つないだときは、Issue の側から見つかるものと合わせて2つ以上になる。
 fn tracks_with_pr<'a>(
     state: &'a StoredState,
     pr: &'a GitHubItem,

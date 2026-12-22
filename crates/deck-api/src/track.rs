@@ -682,6 +682,9 @@ pub struct SessionProvenance {
 
 /// [`TRACK_PROVENANCE_PATH`] の応答：[`TrackProvenance`] の欄に、作業セッションの起動の記録を足したもの
 /// （#225）。`sessions` を知らない読み手は [`TrackProvenance`] のまま読める。
+///
+/// 応答の文字列から直接読む。`flatten` の中では [`TrackActor`] の `data` が `kind` より先に来る並びを
+/// 読めないので、`serde_json::Value`（キーが名前順になる）を通さない。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TrackProvenanceDetail {
     #[serde(flatten)]
@@ -696,8 +699,8 @@ pub struct TrackProvenanceDetail {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PrProvenance {
     pub pr: GitHubItem,
-    /// PR をつないだ Track と、PR が対応する Issue をつないだ Track（最初に作った順）。しまった Track は
-    /// 入らない。1つもなければ空。
+    /// PR をつないだ Track と、PR が今対応している Issue をつないだ Track（最初に作った順）。1つの PR が
+    /// 2つの Issue を閉じるときなどは2つ以上になる。しまった Track は入らない。1つもなければ空。
     pub tracks: Vec<TrackProvenanceDetail>,
 }
 
@@ -721,6 +724,47 @@ mod tests {
             pick(&[SessionState::Done, SessionState::Failed]),
             Some(SessionState::Failed)
         );
+    }
+
+    /// 起動の記録を足した応答は、作った人のどの種類でも書いて読み戻せ、前の型のままでも読める（#225）。
+    #[test]
+    fn provenance_detail_round_trips_and_reads_as_the_older_type() {
+        let at = |secs| Timestamp::from_unix_secs(secs).unwrap();
+        for by in [
+            TrackActor::User,
+            TrackActor::Dot(CoordinatorId("main".into())),
+            TrackActor::Duet,
+            TrackActor::Gateway("duet".into()),
+            TrackActor::Imported,
+        ] {
+            let detail = TrackProvenanceDetail {
+                provenance: TrackProvenance {
+                    track: TrackId("t".into()),
+                    created_by: by.clone(),
+                    created_at: Some(at(1)),
+                    adoptions: vec![TrackAdoption {
+                        at: at(2),
+                        by,
+                        approval: None,
+                    }],
+                },
+                sessions: vec![SessionProvenance {
+                    session: SessionId("s".into()),
+                    started_at: None,
+                    last_model: None,
+                    launches: vec![],
+                }],
+            };
+            let text = serde_json::to_string(&detail).unwrap();
+            assert_eq!(
+                serde_json::from_str::<TrackProvenanceDetail>(&text).unwrap(),
+                detail
+            );
+            assert_eq!(
+                serde_json::from_str::<TrackProvenance>(&text).unwrap(),
+                detail.provenance
+            );
+        }
     }
 
     #[test]
