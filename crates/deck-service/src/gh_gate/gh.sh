@@ -212,16 +212,12 @@ repo_of() {
     done
     return
   fi
-  # 同じ旗でも、値を取らないコマンドがある（`pr merge -m` は --merge）。
-  bare=
+  # 同じ旗でも、値を取らないコマンドがある（`pr merge -m` は --merge、`-d` は多くで --draft など）。
+  bare=' -d '
   case "$1 ${2-}" in
-    'pr merge') bare=' -m ' ;;
+    'pr merge') bare=' -d -m ' ;;
     'pr review' | 'issue develop' | 'repo create') bare=' -c --comment ' ;;
-  esac
-  # `-d` は、ここだけ説明の文を取る。ほかでは --draft や --delete-branch。
-  text=--desc
-  case $1 in
-    label | repo | gist | project) text=-d ;;
+    'label '* | 'repo '* | 'gist '* | 'project '*) bare= ;;
   esac
   url=
   while [ $# -gt 0 ]; do
@@ -239,9 +235,9 @@ repo_of() {
         ;;
     esac
     case $1 in
-      # 文を取る旗の値は読み飛ばす（本文の一部をリポジトリとして残さない）。
+      # 文や、ほかの Issue を取る旗の値は読み飛ばす（指したリポジトリではない）。
       -b | --body | -c | --comment | -t | --title | --subject | -F | --body-file | --notes-file | \
-        -n | --notes | -m | --message | --description | --desc | "$text")
+        -n | --notes | -m | --message | -d | --description | --desc | --duplicate-of)
         [ $# -gt 1 ] && shift
         ;;
       -R | --repo)

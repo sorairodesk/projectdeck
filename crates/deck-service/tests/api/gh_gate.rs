@@ -484,16 +484,38 @@ async fn recorded_repos_never_carry_a_credential() {
             "-c",
             "https://github.com/x/y/issues/2",
         ],
+        [
+            "issue",
+            "close",
+            "3",
+            "--duplicate-of",
+            "https://github.com/x/y/issues/2",
+        ],
+        ["release", "edit", "v1", "--notes-file", "-Rghp_secret/x"],
         // 知らない旗の値でも、空白のある文は読まない。
         ["pr", "review", "3", "-cb", "-Rghp_secret/x を見て"],
     ] {
         let kind = args[..2].join(" ");
         assert_eq!(noted(&args), pair(&kind, "o/from-origin"), "{args:?}");
     }
+    // origin を見ないコマンドでは、空のまま。
+    for args in [
+        ["repo", "create", "-c", "-d", "-Rghp_secret/x"],
+        ["repo", "edit", "o/x", "-d", "-Rghp_secret/x"],
+        ["gist", "create", "a.txt", "-d", "-Rghp_secret/x"],
+        ["gist", "create", "a.txt", "--desc", "-Rghp_secret/x"],
+        ["project", "edit", "1", "-d", "-Rghp_secret/x"],
+    ] {
+        assert_eq!(noted(&args), pair(&args[..2].join(" "), ""), "{args:?}");
+    }
     // `-d` が値を取らないコマンドでは、次の語を読む。
     assert_eq!(
         noted(&["pr", "create", "-d", "-R", "x/y"]),
         pair("pr create", "x/y")
+    );
+    assert_eq!(
+        noted(&["pr", "merge", "3", "-m", "-d", "-R", "x/y"]),
+        pair("pr merge", "x/y")
     );
     // 本文の中の `-R` は、リポジトリとして読まない。
     let body = "-Rghp_secret/x";
