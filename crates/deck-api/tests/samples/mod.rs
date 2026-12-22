@@ -291,6 +291,7 @@ fn permission_attention() -> AttentionItem {
                 total_bytes: 912,
             }),
             blocked_path: None,
+            approval: None,
         }),
         answer: None,
         created_at: at("2026-12-01T09:29:50Z"),
@@ -301,6 +302,7 @@ fn permission_attention() -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: Some(RiskTier::ReversibleWrite),
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: Some(AttentionDisplay {
@@ -345,6 +347,7 @@ fn decision_attention() -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: Some(false),
         by_policy: None,
         reversal: None,
         display: Some(AttentionDisplay {
@@ -654,6 +657,7 @@ fn pr_review_held() -> PrReview {
         judgment: Some("本文に #134 のあとで入れるとあり、#134 がまだ merge されていない。".into()),
         entry: None,
         message: Some("bot が今は入れないと判断した。少しして判断し直す".into()),
+        text_print: Some("9f86d081884c7d65".into()),
         started_at: at("2026-12-01T09:12:00Z"),
         updated_at: at("2026-12-01T09:16:00Z"),
     }
@@ -680,6 +684,7 @@ fn pr_review_enqueued() -> PrReview {
         judgment: Some("今入れてよい。".into()),
         entry: Some(MergeQueueEntryId("mq6930f1a0-1f2e3d4c5b6a7980".into())),
         message: Some("キューに入れた".into()),
+        text_print: None,
         started_at: at("2026-12-01T09:02:00Z"),
         updated_at: at("2026-12-01T09:10:00Z"),
     }

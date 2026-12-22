@@ -5,7 +5,7 @@
 判断待ちは、開くときに答えの期限（`deadline`）と、期限までに答えがなかったときにすること（`on_timeout`）を必ず持ちます。
 
 - `hold`：閉じずに待ち続けます。期限を過ぎたものは「期限切れで待っている」になります。期限切れは API の欄（判断待ちの `deadline`、クラウドの `get_answers` では `overdue` も）で分かります。画面（deck-web）にはまだ出しません。
-- `proceed`：推す選択肢（`recommended`）で答えたことにして進めます。推す選択肢のある選択肢の問いにだけ使えます。
+- `proceed`：推す選択肢（`recommended`）で答えたことにして進めます。推す選択肢があり、`high_impact: false`（main へのマージや本番への反映・費用・権限・外への公開や送信のどれにもかかわらない）と、戻せる（`reversibility` が `instant` か `windowed`）の両方を付けた選択肢の問いにだけ使えます。どちらかがなければ、開くときに断ります（#829）。前の版で開いた、どちらかの印のない `proceed` の問いは、進めずに待ちます（`hold`）。期限つきで戻せる（`windowed`）問いは、答えの期限の3時間後より先まで戻せるものにだけ使え、足りなければ開くときに断ります（#844）。期限が来て進める直前にも、答えの期限・今の時刻・夜の終わり（おやすみモードの夜のとき）のいちばん遅いものの3時間後より先まで戻せるかを確かめ、足りなければ進めずに待ちます。開いたあとに夜になった問い、一時停止やサービスの停止で期限を過ぎてから当てる問い、前の版で開いた問いも同じです。
 - `cancel`：答えずに取り下げ、頼んだエージェントにその手順をやめるよう伝えます。権限の確認なら断ります。
 
 エージェント（統括 dot とクラウドのエージェント）は、MCP の `ask_user` で `deadline_minutes`（1分から30日）と `on_timeout` を指定できます。省いたときの既定は、利用者の代わりに決めない側に寄せています。
@@ -35,6 +35,12 @@
 - dot の `supersede_asks`：`attention` に渡した ID の問いを失効させます。`premise` には `key=value` を渡し、同じ key で value が違う開いた問いを失効させます。`premise` のない問い、key が違う問い、`key=value` の形でない `premise` の問いには触りません。自分の `ask_user` の問いでない ID（ほかのエージェントの問い、bot の書き込みの承認、権限の確認など）にも触りません。
 
 同じ文・選択肢の問いでも `premise` が違えば、別の問いとして新しく開きます（前の問いは残ります。2つの PR に同じ文で聞くことがあるため）。同じ問い・同じ `premise` を、違う `deadline_minutes` か `on_timeout` で出し直したときは、前の問いを失効させて今の設定で出し直します（`hold` で出し直したのに前の `proceed` のまま進む、といったことを防ぎます）。どの場合も、失効させた問いの ID は `ask_user` の応答の `superseded`（`supersede_asks` も `superseded`）に返します。
+
+## 窓口（Duet・Muse）からの答え
+
+利用者がチャットで決めた答えを、Duet や Muse が MCP の窓口から届けられます（#791）。画面と同じ道で閉じるので、期限・おやすみモード・画面の答えと重なっても、先に閉じた1つだけが効きます。閉じた一覧の答えには「窓口の duet から。根拠：…」と付きます。どの種類に答えられるかと守りは [bot-gateway.md](bot-gateway.md#判断待ちに答えるread_attentionanswer_attention) にあります。
+
+新しい種類の判断待ちを足すときは、`crates/deck-service/src/service/cloud/answer_line.rs` でどの組に入れるかを決めます。書かないうちは、窓口からは答えられません。
 
 ## 判断待ちを見た時刻
 
@@ -76,7 +82,7 @@ Web の判断待ちの画面と、右の欄の判断待ちは、キーボード�
 | 止まりの知らせ（`stall:`） | 並べた止まりがすべて解けた。別の止まりだけが残っていれば、閉じて、残った止まりを指すものを出し直す（5分ごとの見張り） |
 | 前の版の「main へ進めるか」 | いつでも（Deck はもう main を進めない） |
 
-「作業が終わった」は、紐づく Track がすべて、判断待ちを開いたあとに Done になった・しまわれた・企画から外したリポジトリの Issue と PR だけをつないでいる、のどれかのことです。聞いたときにもう Done だった Track は、列の記録で見分けて残します。再開の確認・フックの承認・CI の直しの知らせは、Done でも開いた PR が残っていれば閉じません。別の企画へ移したリポジトリは、外したことにしません。企画から外したリポジトリの PR はもう取得しないので、「CI が通ったまま止まっている PR」にも数えません。
+「作業が終わった」は、紐づく Track がすべて、判断待ちを開いたあとに Done になったか、しまわれたことです。聞いたときにもう Done だった Track は、列の記録で見分けて残します。再開の確認・フックの承認・CI の直しの知らせは、Done でも開いた PR が残っていれば閉じません。リポジトリが企画の設定（`repos`）にないことは、終わった理由にしません。外したのか、名前を変えたのかを見分けられず、閉じたものは設定を直しても戻らないためです。外したリポジトリの作業の確認は、答えるか、Track を Done にすれば閉じます（保存に開いた PR が残っていれば、答えるまで残ります）。企画から外したリポジトリの PR はもう取得しないので、「CI が通ったまま止まっている PR」にも数えません。
 
 閉じたものは `dismissed`（`resolution` は `superseded`）にし、理由を `answer` の `reason` に残します。閉じた一覧には「失効（Track が Done になった）」のように理由が出ます。bot の書き込みの承認を閉じたときは、何も行っていないことと理由を、頼んだ bot に知らせます。
 
@@ -143,7 +149,17 @@ worktree のフックの承認は、セッションが終わったあとに答�
 
 `work_permission_mode` との関係：先に Claude Code が `work_permission_mode` と許可の規則（「以後も許可」で覚えたものを含む）で聞くかを決め、Deck に聞いてきた確認にだけ `risk_policy` が効きます。`bypassPermissions` では何も聞いてこず、`auto`（既定）では Claude Code が危ないと見たものだけが届くので、どちらでも `auto` は効かせません。毎回聞く `default` と組み合わせると、読み取りを `auto` にして確認の数を減らせます。会話用のセッションと統括 dot の確認は今までどおりすべて断ります。
 
+作業用のセッションで聞かずに動くコマンドと、必ず聞くコマンドは、`crates/deck-agent/src/spec.rs` の `WORK_TOOLS`（`--allowedTools`）と `WORK_ASK_RULES`（`--settings` の `permissions.ask`）にあります（#842）。
+
+- 聞かずに動く：ビルド・試験・整形（`cargo build`・`test`・`clippy`・`fmt` など）、`git add`・`commit`・`merge`・`stash`、決まった形の `git fetch`・`pull`・`rebase`（`origin` の `develop`・`main` が相手のもの）、`gh` の PR と Issue の読み書き。`git status`・`diff`・`log` などの読むだけの形と `grep` は、Claude Code が自分で見分けて聞かずに動かします
+- 必ず聞く（`bypassPermissions` のほか、どの `work_permission_mode` でも）：`cargo install`・`add`・`update`・`publish`、ブランチの削除、`git checkout -- <ファイル>`、`git restore`、`git stash drop`・`clear`、変更を捨てる `git switch`・`checkout`（`--force` など）。許した `cargo` でも、旗だけで任意のコマンドを動かす `--config`・clippy の `-C` と、ファイルを上書きする `--logfile`・`--emit` などは聞きます
+- どちらでもないもの（ほかの `cargo` のサブコマンド、`git switch`・`checkout -b`、ほかの相手への `git fetch`・`rebase`、`git reset --hard`、`git clean`、`just` のほかの手順など）：`auto` では分類器が決め、`default` と `acceptEdits` では聞きます
+
+規則はコマンドの書き方に当てるもので、囲いではありません。ビルドと試験は作業フォルダの中身を動かすので、その中身がすることは止められません。
+
 bot の書き込みの承認（企画の承認の設定が「手動」のもの）は利用者が決めるもので、段階を添えるだけにし、`risk_policy` にかかわらず自動では答えません。
+
+企画ごとに、作業フォルダの中で終わる戻せる操作を聞かずに進めることもできます（既定は切）。入れた企画の作業セッションでは、下の「自分のブランチの push」の許可の規則も `work_permission_mode` も使わず、Deck がコマンドを1つずつ読んで決めます（[work-autonomy.md](work-autonomy.md)）。
 
 ### 自分のブランチの push
 
@@ -155,7 +171,7 @@ bot の書き込みの承認（企画の承認の設定が「手動」のもの�
 - Deck に届いた `git push` の確認は、自分のブランチだけを origin の同じ名前へ送る形（`-u`・`--set-upstream` はあってもなくてもよい `git push origin <自分のブランチ>`、今 checkout しているのが自分のブランチのときの `git push origin HEAD`）を `reversible_write` にします。`HEAD` の形は確認のたびに作業フォルダの今のブランチを読み直します
 - 次はいつも `irreversible`（利用者が決める）です：引数のない `git push`（送り先が `push.default` と上流の設定しだい）、`<送るもの>:<送り先>` の形（`HEAD:heads/develop` は origin の develop になるなど、送り先の名前は git が補って読む）、`-f`・`--force`・`--force-with-lease`・`+` で始まる refspec、`--delete`・`-d`・`:` で始まる refspec、`--all`・`--mirror`・`--tags`、ほかの旗（`--no-verify`・`-o` など）、origin 以外の送り先、統合ブランチやほかのブランチ、複数の refspec、`&&`・`;`・`|`・`$(`・`` ` `` などでつないだコマンド
 - 別の端末で動くセッションには規則を足さず、`git push` はいつも `irreversible` です
-- 「origin の同じ名前のブランチにだけ送る」は、git の設定が origin の push の送り先を変えていないあいだだけ成り立ちます。起動のときに `remote.origin.push`・`remote.origin.pushurl`・`url.<base>.pushInsteadOf` のどれかがあるか、`push.default` が `upstream`・`tracking`（`git push origin <ブランチ>` をブランチの上流へ送り、上流は `git branch -u` で確認なしに変えられる）なら（`git config --get-regexp` で、リポジトリ・利用者・システムの設定を見る）、記録があっても自分のブランチを渡さず、push はいつも確認します。設定を読めないときも同じです。`remote.origin.url` と pre-push フックは git の設定に従います。`git config`・`git remote` は確認なしで使えるコマンドに入れておらず、Deck に届けば `irreversible` ですが、起動のあとで設定が変わっても、そのセッションの許可の規則は変わりません
+- 「origin の同じ名前のブランチにだけ送る」は、git の設定が origin の push の送り先を変えていないあいだだけ成り立ちます。起動のときに `remote.origin.push`・`remote.origin.pushurl`・`url.<base>.pushInsteadOf` のどれかがあるか、`push.default` が `upstream`・`tracking`（`git push origin <ブランチ>` をブランチの上流へ送り、上流は `git branch -u` で変えられる）なら（`git config --get-regexp` で、リポジトリ・利用者・システムの設定を見る）、記録があっても自分のブランチを渡さず、push はいつも確認します。設定を読めないときも同じです。`remote.origin.url` と pre-push フックは git の設定に従います。`git config`・`git remote` は確認なしで使えるコマンドに入れておらず、Deck に届けば `irreversible` ですが、起動のあとで設定が変わっても、そのセッションの許可の規則は変わりません
 
 ## 判断の答え合わせ（#216①）
 
@@ -196,13 +212,28 @@ bot の書き込みの承認（企画の承認の設定が「手動」のもの�
 - `median_secs`・`p90_secs`：開いてから利用者が判断するまでの秒数の中央値と90パーセンタイル
 - `suggest_auto`：判断が20件以上で、許可が95%以上の段階で `true` になります（承認率95%超は形骸化の合図）。`irreversible` ではいつも `false` です。設定は変えないので、`risk_policy` を変えるかは自分で決めます
 - `tiers` は `risk_policy` が効く判断待ち（作業用のセッションの権限の確認）だけを数えます。段階を持たない判断待ち（権限の確認でないものと、前の版で開いたもの）と、bot の書き込みの承認（段階は持つが `risk_policy` が効かない）は `kinds` にだけ入ります
-- `packets`：判断パケットの機械チェック（#226）。bot とクラウドのエージェントが `ask_user` で出した判断待ちを、選択肢が2つ以上あるか（選ぶ判断のとき）・推しがあるか・前提があるか・やり直せない判断なら期限があるかで調べ、どれかが欠けていた割合を `incomplete_percent`、欠けごとの数を `gaps` に出します。開いている判断待ちには画面で「材料不足：推しなし・前提なし」の札が付きます。そのうち、選択肢があるのに推しがない問いと、やり直せない判断なのに期限（`deadline_minutes`）を決めていない問いは、`ask_user` が人に出す前に足す欄を名指ししたエラーで差し戻し、journal に出し手（dot かクラウドの Track）と欠けた欄の名前を1行出します（値は出しません）。前提のない問いは差し戻さずに開き、`ask_user` の応答の `note` で前提がないと伝えます。差し戻しの期限は `deadline_minutes` を渡したかで見ます（判断待ちには既定の24時間の期限が入るので、この集計の期限なしは保存した期限だけを見る別の数え方です）
+- `packets`：判断パケットの機械チェック（#226）。bot とクラウドのエージェントが `ask_user` で出した判断待ちを、選択肢が2つ以上あるか（選ぶ判断のとき）・推しがあるか・前提があるか・やり直せない判断なら期限があるかで調べ、どれかが欠けていた割合を `incomplete_percent`、欠けごとの数を `gaps` に出します。開いている判断待ちには画面で「材料不足：推しなし・前提なし」の札が付きます。そのうち、選択肢があるのに推しがない問いと、やり直せない判断なのに期限（`deadline_minutes`）を決めていない問いは、`ask_user` が人に出す前に足す欄を名指ししたエラーで差し戻し、journal に出し手（dot かクラウドの Track）と欠けた欄の名前を1行出し、同じことを下の `material` の数にも残します（値は残しません）。前提のない問いは差し戻さずに開き、`ask_user` の応答の `note` で前提がないと伝えます。差し戻しの期限は `deadline_minutes` を渡したかで見ます（判断待ちには既定の24時間の期限が入るので、この集計の期限なしは保存した期限だけを見る別の数え方です）
 - `budget`：注意の予算（#272）。いま開いている数（`open`）、いちばん古い待ち（`oldest_open_at`・`oldest_wait_secs`）、今日利用者が答えた数（`answered_today`）。「今日」は `?utc_offset_secs=32400` のように時間帯を渡すとその0時から、省くと UTC の0時からです（`day_start` に出ます）。Web の Deck の看板の上にも1行で出します
-- 読み取りだけで、ほかの `/v2/…` と同じく Host・API のトークン・`Origin` の確かめを通ります。画面は注意の予算の「今日答えた数」だけを読みます
+- `material`：判断の材料の質（#226）。[答えたあとの「材料が足りなかった」](#答えたあとの材料が足りなかった226)に書きます。欄がない前の版は省きます
+- 読み取りだけで、ほかの `/v2/…` と同じく Host・API のトークン・`Origin` の確かめを通ります。画面は、注意の予算の「今日答えた数」、`packets`、`material` を読みます
 
 ```bash
 curl -s http://127.0.0.1:18765/v2/attention-stats | jq '.tiers[] | {tier, suggest_auto, decisions: .counts.decisions, approval_percent: .counts.approval_percent, median_secs: .counts.median_secs, auto_approved: .counts.auto_approved}'
 ```
+
+## 答えたあとの「材料が足りなかった」（#226）
+
+判断のあとで「決める材料が足りなかった」と思ったら、その判断待ちに印を付けられます。機械チェック（`packets`）では拾えない不足を、出し手ごとに数えて、質問の出し方を直すために使います。人の評価には使いません。
+
+- **付けられるもの：** bot とクラウドのエージェントが `ask_user` で出し、人が答えたか取り下げたものだけです（`packets` が調べるものと同じ出し手）。まだ開いているもの、期限で閉じたもの、失効したもの、Deck が閉じたもの、おやすみモードの夜に Deck が答えたもの（判断の控え `decision-packs.jsonl` で見分けます）、権限の確認や Deck が組み立てる判断待ちには付けられず、`conflict` で断ります（整合性の監査の修復で閉じたものだけは見分けられず、付けられます）。
+- **付け方：** Web で答え終えると出る知らせ（15秒で消えます）と、「回答済み」の一覧の行に「材料が足りなかった」のボタンが出ます。1回押すと付き、もう一度押すと外れます。答えるまでの画面と手数は変わりません。iPhone・Mac のアプリにはまだありません。
+- **API：** `GET /v2/attention-feedback`（`MaterialMarks`）で付いている印（`items`）と、閉じた一覧のうち付けられるもの（`markable`）を読み、`PUT`（`SetMaterialMarkRequest`：`attention` と `short`）で付け外しします。二重に付けても1つで、付けた時刻は最初のままです。bot・クラウドのエージェント・窓口（Duet・Muse）の道具には出しません。
+- **置き場所：** `<data_dir>/attention-feedback.json`。DB の形は変えず、判断待ちの記録にも手を加えないので、前の版に戻しても判断待ちと集計は今までどおり読めます（前の版はこのファイルを読みません）。読めないファイルは上書きせず、読み書きをエラーにし、集計の `material` も省きます。印と差し戻しの記録は、それぞれ新しいものから 2,000 件まで残します。
+- **数え方：** `GET /v2/attention-stats` の `material` に、全体（`total`）と出し手ごと（`senders`：企画の bot、クラウドの Track）の数を出します。もとの件数が 5 件に届かない割合は省き、件数だけを出します。
+  - `asked`・`incomplete`：人に出した数と、そのうち材料がどれか欠けていた数（`packets` と同じ調べ方）
+  - `decided`・`short`：人が答えたか取り下げた数（夜に Deck が答えたものは入れません）と、そのうち「材料が足りなかった」と付いた数。印を付けられるようになった時刻（`decided_since`）からの判断と、それより前で印を付けたものだけを数えます
+  - `sent_back`：人に出す前に、材料の欠けで差し戻した数。残すのは出し手・時刻・欠けた欄の名前だけで、問いの文は残しません。割合（`sent_back_percent`）は、差し戻しの記録と判断待ちの両方がそろっている期間（`sent_back_since` から）に出そうとした数で割ります
+- **見る所：** `deck-cli attention stats` と、Web の「回答済み」の一覧の上の「判断の材料の質」（畳んであり、開くと出し手ごとに並びます）。
 
 ## 似た判断待ち（#270）
 

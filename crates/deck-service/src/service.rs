@@ -36,6 +36,7 @@ mod activity;
 mod attachments;
 mod attention;
 mod attention_digest;
+mod attention_feedback;
 mod attention_seen;
 mod attention_stale;
 mod attention_stats;
@@ -57,6 +58,9 @@ pub use cloud::{
     CloudReads, CommandLauncher, TokenCheck,
 };
 mod checkpoints;
+mod deck_reports;
+pub use deck_reports::DeckReports;
+pub(crate) use deck_reports::report_deck_issue_tool;
 mod devices;
 mod diff;
 pub use diff::DiffPlaces;
@@ -78,6 +82,8 @@ mod export;
 mod fix_loop;
 mod gh_gate;
 mod icon_suggest;
+mod idea_judgments;
+pub use idea_judgments::IdeaJudging;
 mod ideas;
 mod integrity_watch;
 mod lane_drift;
@@ -101,6 +107,7 @@ pub use merge_queue::{
 };
 mod harness;
 pub use harness::apply_work_harness;
+pub use work_autonomy::{WORK_AUTONOMY_FILE, WorkAutonomySettings, load_work_autonomy};
 mod decision_explanation;
 /// このビルドが #246 の有効化ビルド機能を付けているか。deck-store の値と違うビルド（別の crate が
 /// deck-store の feature だけを有効にした構成）はコンパイルを断る。
@@ -120,6 +127,8 @@ mod measurement;
 mod pressure;
 mod pressure_access;
 mod pressure_policy;
+mod preview;
+mod preview_source;
 mod projects;
 mod reports;
 mod restart_permission;
@@ -146,12 +155,16 @@ mod tracks;
 mod ui_pick;
 mod vault;
 mod weekly_review;
+mod work_autonomy;
+mod work_column;
+pub(crate) use work_column::{HeldWorkColumns, WorkColumns};
 mod work_prs;
 mod worktree_hooks;
 
 pub use pressure::PressureReply;
 pub use pressure_access::Principal;
 pub use pressure_policy::{Admission, AdmissionBasis, AdmissionEffect, PriorityState};
+pub(crate) use preview::PreviewTarget;
 pub(crate) use ui_pick::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, url_origin};
 
 /// 会話と全体の流れの1ページと、閉じた判断待ちの一覧の上限。
@@ -268,6 +281,8 @@ pub struct Service {
     pressure_enforcement_connected: AtomicBool,
     /// 判断待ちを見た時刻と、数えた人の時間（#237・#254、`attention_seen.rs`）。持ったままほかのロックは取らない。
     attention_seen: Mutex<attention_seen::AttentionSeenLog>,
+    /// 「材料が足りなかった」の印と差し戻しの記録（#226、`attention_feedback.rs`）。持ったままほかのロックは取らない。
+    attention_feedback: Mutex<attention_feedback::AttentionFeedback>,
     /// 期限の前の知らせを送った判断待ち（#268）。
     deadline_reminders: Mutex<attention_timeout::DeadlineReminders>,
     /// 取り残しの Track（作業中の列なのに作業が動いていない。`stall_watch.rs` が見張りのたびに置き、
@@ -341,6 +356,8 @@ pub struct Service {
     cloud: std::sync::OnceLock<cloud::CloudAccess>,
     /// Slack の読み取り。config.json の `slack` がなければ空のまま。
     slack: std::sync::OnceLock<SlackAccess>,
+    /// Deck 自身の不具合の出し先（`deck_reports.rs`、#796）。版のリポジトリが分からなければ空のまま。
+    deck_reports: std::sync::OnceLock<DeckReports>,
     /// 判断待ちの通知の設定（#355）。
     notifications: std::sync::OnceLock<Arc<crate::Notifications>>,
     /// おやすみモード（#412）の ON・OFF と終わる時刻。
@@ -366,6 +383,10 @@ pub struct Service {
     search_log: Mutex<search_log::SearchLog>,
     /// Idea と Track に付けた計測の契約（`measurement.rs`、#205）。
     measurements: Mutex<measurement::Measurements>,
+    /// Idea の一括の判定（`idea_judgments.rs`、#163）。持ったままほかのロックは取らない。
+    idea_judgments: Mutex<idea_judgments::IdeaJudgments>,
+    /// 判定役と材料の取得元。設定しなければ、判定は使えない。
+    idea_judging: std::sync::OnceLock<IdeaJudging>,
     /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
@@ -395,6 +416,8 @@ pub struct Service {
     harness_waited: Mutex<HashMap<String, Timestamp>>,
     /// 企画ごとの Claude のアカウント（`claude_account.rs`、#646）。設定しなければ今までどおり。
     claude_accounts: std::sync::OnceLock<claude_account::AccountsUse>,
+    /// 作業セッションを許可待ちで止めずに進める企画（`work_autonomy.rs`、#810）。なければ今までどおり。
+    work_autonomy: std::sync::OnceLock<work_autonomy::WorkAutonomySettings>,
     /// 企画のアカウントのログインを確かめた覚え（`claude_account.rs`）。ほかのロックを持ったまま取ってよい。
     account_checks: Mutex<claude_account::LoginMemory>,
     /// 順番待ちの発言を渡せなかった相手。ほかのロックを持ったまま取ってよい。
@@ -411,6 +434,8 @@ pub struct Service {
     pub(crate) mcp_calls: crate::mcp_calls::McpCalls,
     /// Deck の側が使う MCP サーバーの一覧（`crate::mcp_servers`、#88）。
     pub(crate) mcp_servers: crate::mcp_servers::McpServers,
+    /// このサービスが始めたプレビュー（`preview.rs`、#102）。
+    previews: preview::Previews,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
     block_reads: Arc<tokio::sync::Semaphore>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
@@ -450,6 +475,7 @@ pub(crate) fn api_error(kind: ApiErrorKind, message: impl Into<String>) -> ApiEr
         hint: None,
         kind,
         message: shown,
+        approval_kind: None,
     }
 }
 
@@ -890,6 +916,7 @@ impl Service {
             restoring: Mutex::default(),
             cloud: std::sync::OnceLock::new(),
             slack: std::sync::OnceLock::new(),
+            deck_reports: std::sync::OnceLock::new(),
             notifications: std::sync::OnceLock::new(),
             overnight: Mutex::default(),
             host_monitor: std::sync::OnceLock::new(),
@@ -925,6 +952,14 @@ impl Service {
             measurements: Mutex::new(measurement::Measurements::open(
                 data_dir.join(measurement::MEASUREMENT_FILE),
             )),
+            attention_feedback: Mutex::new(attention_feedback::AttentionFeedback::open(
+                data_dir.join(attention_feedback::ATTENTION_FEEDBACK_FILE),
+                started,
+            )),
+            idea_judgments: Mutex::new(idea_judgments::IdeaJudgments::open(
+                data_dir.join(idea_judgments::IDEA_JUDGMENTS_FILE),
+            )),
+            idea_judging: std::sync::OnceLock::new(),
             fix_loop: std::sync::OnceLock::new(),
             agent_plugins: std::sync::OnceLock::new(),
             track_progress: Mutex::default(),
@@ -937,6 +972,7 @@ impl Service {
             harness_readable: Mutex::default(),
             harness_waited: Mutex::default(),
             claude_accounts: Default::default(),
+            work_autonomy: Default::default(),
             account_checks: Mutex::default(),
             queue_retry: Mutex::default(),
             drain_until: std::sync::atomic::AtomicI64::new(0),
@@ -949,6 +985,7 @@ impl Service {
             mcp_servers: crate::mcp_servers::McpServers::open(
                 data_dir.join(crate::mcp_servers::MCP_SERVERS_FILE),
             ),
+            previews: Default::default(),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
                 sessions::CONCURRENT_BLOCK_READS,
@@ -1640,6 +1677,7 @@ impl Service {
         let resumable: Vec<SessionId> =
             held.into_iter().filter(|id| !queued.contains(id)).collect();
         self.keep_resumable(&resumable);
+        self.stop_previews();
     }
 
     // ---- 書き込み ----
@@ -1769,6 +1807,7 @@ fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), Ap
     check_edits(item, answer)?;
     calibration::check_calibration_answer(item, answer)?;
     integrity_watch::check_integrity_answer(item, answer)?;
+    measurement::check_measurement_answer(item, answer)?;
     if matches!(answer, AttentionAnswer::Choice(_)) && attention_timeout::refuses_proceeding(item) {
         return Err(
             ApiError::new(ApiErrorKind::Invalid, ROLLBACK_NEEDED_MESSAGE)

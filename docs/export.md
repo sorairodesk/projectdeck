@@ -42,6 +42,7 @@ curl -s -H "Authorization: Bearer $(cat <トークンのファイル>)" "http://
 | `tracks` | しまっていない Track（最初に作った順）。それぞれ `track`（保存した Track そのもの）と `pr`（つないだ PR のうち、開いているものか、いちばん新しいもの） |
 | `review_scores` | レビュー担当ごとの採点表。さかのぼれるだけ（365日）。`GET /v2/review-scores` と同じ形 |
 | `measurements` | Idea・Track に付けた計測の契約（#205）。付けた先（`target`）・契約（`contract`）・決めた時刻（`fixed_at`）。企画を絞ったときは、書き出す Idea・Track の分だけ |
+| `measurement_results` | 候補ごとの計測の結果（#205）。`items` は残した順で、候補の名前・値・計った時刻と人・残したときの契約の写し・判定（`verdict`）と理由、「人が決める」への利用者の答え（`ask`）。企画を絞ったときは、`measurements` と同じく、書き出す Idea・Track の分だけ。`unreadable` は読めずに飛ばした行の数で、絞っても全体の数（0 なら省く）。この欄を知らない前の版の書き出しにはない。結果のファイルを開けないときは、欠けたまま書き出さず、書き出し全体を断る |
 | `conversations` | `?conversations=true` のときだけ。セッションごとの会話（下の「会話の本文」） |
 | `conversations_truncated` | 会話の発言が全体の上限（2万件）を超えて、書き出さなかった発言があれば `true`（ないときは欄を省く） |
 

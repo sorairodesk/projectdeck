@@ -49,8 +49,8 @@ fn work_session_allows_dev_commands_without_asking() {
         .split(',')
         .collect();
     for tool in [
-        "Bash(cargo:*)",
-        "Bash(just:*)",
+        "Bash(cargo test:*)",
+        "Bash(just test)",
         "Bash(git commit:*)",
         "Bash(gh pr create:*)",
     ] {
@@ -58,12 +58,199 @@ fn work_session_allows_dev_commands_without_asking() {
     }
     for tool in allowed {
         assert!(
-            !["git push", "gh api", "rm", "python", "node", "sh "]
+            !["git push", "gh api", "rm", "python", "node", "(sh "]
                 .iter()
                 .any(|bad| tool.contains(bad)),
             "{tool}"
         );
     }
+}
+
+/// CLI の Bash の規則の当て方をまねる（つないだコマンドや引用符は扱わない）。`:*` と末尾の ` *` は
+/// 語の切れ目からの前方一致、途中の `*` は何にでも当たり、`*` がなければ全体の一致。
+fn matches(rule: &str, command: &str) -> bool {
+    let Some(rule) = rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) else {
+        return false;
+    };
+    if let Some(prefix) = rule.strip_suffix(":*") {
+        return command
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+    }
+    let mut parts = rule.split('*');
+    let Some(mut rest) = command.strip_prefix(parts.next().unwrap_or_default()) else {
+        return false;
+    };
+    let mut last = None;
+    for part in parts {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+        last = Some(part);
+    }
+    rest.is_empty() || last == Some("")
+}
+
+fn work_rules(mode: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let mut spec = with_id(LaunchSpec::work("/work"));
+    spec.permission_mode = mode.map(String::from);
+    let args = claude_args(&spec).unwrap();
+    let allow = value_of(&args, "--allowedTools").unwrap();
+    let ask = value_of(&args, "--settings").map_or_else(Vec::new, |settings| {
+        let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+        let ask = settings["permissions"]["ask"].as_array().unwrap();
+        ask.iter()
+            .map(|rule| rule.as_str().unwrap().to_string())
+            .collect()
+    });
+    (allow.split(',').map(String::from).collect(), ask)
+}
+
+/// 知らない部品を入れる、変更やブランチを消す、旗で任意のコマンドを動かす・ファイルを上書きする形は、
+/// 許可の規則に当たらない（#842）。どれも前の規則（`Bash(cargo:*)` など）では、本物の CLI 2.1.355 が
+/// 聞かずに実行した。
+#[test]
+fn work_session_never_preallows_risky_forms() {
+    let (allow, _) = work_rules(None);
+    for command in [
+        "cargo install x",
+        "cargo -q install x",
+        "cargo +stable install x",
+        "cargo add x",
+        "cargo update",
+        "cargo publish",
+        "cargo clean --target-dir /other",
+        "cargo fix --allow-dirty",
+        "just deploy",
+        "just test deploy",
+        "just --command sh -c x",
+        "just -f /other/justfile test",
+        "git branch -D old",
+        "git branch -qD old",
+        "git branch --delete --force old",
+        "git branch -f main HEAD",
+        "git checkout -- a.txt",
+        "git checkout HEAD a.txt",
+        "git checkout a.txt",
+        "git switch -f main",
+        "git switch --discard-changes main",
+        "git restore a.txt",
+        "git restore --staged --worktree a.txt",
+        "git stash drop",
+        "git stash clear",
+        "git fetch --upload-pack=x origin",
+        "git fetch origin --upload-pack=x",
+        "git fetch origin +main:main",
+        "git pull --upload-pack=x origin main",
+        "git rebase --exec x main",
+        "git rebase main --exec x",
+        "git diff --output=/other/file",
+        "git log --output=/other/file",
+        "git show --output=/other/file",
+        "git blame --output=/other/file a.txt",
+        "git stash list --output=/other/file",
+        "git stash show --output=/other/file",
+    ] {
+        let hit = allow.iter().find(|rule| matches(rule, command));
+        assert_eq!(hit, None, "{command}");
+    }
+}
+
+/// 毎回使う形は、今までどおり聞かない。読むだけの `git diff` などは CLI が自分で見分けるのでここにはない。
+#[test]
+fn work_session_preallows_everyday_forms() {
+    let (allow, ask) = work_rules(None);
+    for command in [
+        "cargo build --release -p deck-agent",
+        "cargo check --workspace",
+        "cargo test -p deck-agent --locked -- --nocapture install",
+        "cargo clippy --all-targets -- -D warnings",
+        "cargo fmt --all -- --check",
+        "cargo run -p deck-cli -- --help",
+        "just test",
+        "swift build",
+        "git status --short",
+        "git add -A",
+        "git commit -m x",
+        "git stash",
+        "git stash push -m x",
+        "git stash pop",
+        "git fetch origin develop",
+        "git pull --ff-only",
+        "git rebase origin/develop",
+        "git rebase --continue",
+        "git merge --no-edit origin/develop",
+        "gh pr create --draft --title x --body y",
+    ] {
+        assert!(allow.iter().any(|rule| matches(rule, command)), "{command}");
+        let hit = ask.iter().find(|rule| matches(rule, command));
+        assert_eq!(hit, None, "{command}");
+    }
+}
+
+/// 戻せない操作のよくある書き方は、`auto` でも分類器に任せず聞く。確認をすべて省くモードには渡さない。
+#[test]
+fn work_session_always_asks_before_irreversible_forms() {
+    for mode in [None, Some("auto"), Some("default"), Some("acceptEdits")] {
+        let (_, ask) = work_rules(mode);
+        for command in [
+            "cargo install x",
+            "cargo -q install x",
+            "cargo +stable install x",
+            "cargo add x",
+            "cargo update",
+            "cargo publish",
+            "cargo run --config target.x.runner=[\"sh\"]",
+            "cargo test --config=build.rustc=x",
+            "cargo tree --config build.rustc=x",
+            "cargo test -- --logfile=/other/file",
+            "cargo clippy -- --emit=dep-info=/other/file",
+            "cargo clippy -- --print=file-names=/other/file",
+            "cargo clippy -- -o /other/file",
+            "cargo clippy -- -C linker=x",
+            "cargo clippy --all-targets -- -D warnings -Clink-arg=x",
+            "cargo clippy -- --codegen linker=x",
+            "cargo clippy -- -vClinker=x",
+            "cargo clippy -- @args.txt",
+            "cargo check -Zunstable-options",
+            "cargo fmt -- --print-config default a.rs",
+            "cargo -q add x",
+            "cargo +stable add x",
+            "git branch -D old",
+            "git branch -d old",
+            "git branch old -D",
+            "git branch --delete --force old",
+            "git checkout -- a.txt",
+            "git checkout HEAD -- a.txt",
+            "git checkout HEAD a.txt",
+            "git checkout .",
+            "git switch -f main",
+            "git switch --discard-changes main",
+            "git restore a.txt",
+            "git restore .",
+            "git stash drop",
+            "git stash clear",
+        ] {
+            assert!(
+                ask.iter().any(|rule| matches(rule, command)),
+                "{mode:?} {command}"
+            );
+        }
+        for command in [
+            "cargo test add foo",
+            "cargo run -p deck-cli -- idea add foo",
+            "cargo clippy --offline -p deck-store --test install -- -D warnings",
+            "cargo clippy -v --workspace -- -D warnings -A clippy::pedantic",
+            "git checkout -b x",
+            "git switch main",
+            "git branch",
+        ] {
+            let hit = ask.iter().find(|rule| matches(rule, command));
+            assert_eq!(hit, None, "{command}");
+        }
+    }
+    assert!(work_rules(Some("bypassPermissions")).1.is_empty());
 }
 
 #[test]
@@ -124,7 +311,7 @@ fn coordinator_session_cannot_be_given_writing_tools() {
         Some(
             "mcp__deck__deck_state,mcp__deck__deck_work,mcp__deck__read_session,\
              mcp__deck__read_slack,mcp__deck__create_track,\
-             mcp__deck__move_track,mcp__deck__start_track_session,mcp__deck__send_to_session,mcp__deck__create_issue,mcp__deck__review_idea,mcp__deck__ask_user,mcp__deck__supersede_asks,mcp__deck__request_go_ahead,\
+             mcp__deck__move_track,mcp__deck__start_track_session,mcp__deck__send_to_session,mcp__deck__create_issue,mcp__deck__report_deck_issue,mcp__deck__review_idea,mcp__deck__ask_user,mcp__deck__supersede_asks,mcp__deck__request_go_ahead,\
              mcp__deck__enqueue_pr,mcp__deck__post_to_gateway"
         )
     );
@@ -277,8 +464,29 @@ fn plugin_dirs_leave_the_core_work_args_alone() {
     assert_eq!(value_of(&with, "--permission-prompt-tool"), Some("stdio"));
     assert_eq!(
         value_of(&with, "--disallowedTools"),
-        Some("AskUserQuestion")
+        Some("AskUserQuestion,mcp__*__answer_attention,mcp__*__adopt_track")
     );
+}
+
+/// 利用者が Duet につないだ Deck の窓口が、claude.ai のコネクタとして bot のセッションにも見えることが
+/// ある。利用者の代わりに決めたことを届ける道具は、どの役割にも使わせない（#791）。作業のセッションは名前で
+/// 外し、会話用と統括 dot は許可した道具だけが動く（`dontAsk`）。
+#[test]
+fn no_role_can_answer_for_the_user_through_the_gateway() {
+    let tools = ["mcp__*__answer_attention", "mcp__*__adopt_track"];
+    let work = claude_args(&with_id(LaunchSpec::work("/work"))).unwrap();
+    let denied = value_of(&work, "--disallowedTools").unwrap();
+    for tool in tools {
+        assert!(denied.split(',').any(|name| name == tool), "{work:?}");
+    }
+    for spec in [LaunchSpec::chat("/chat"), LaunchSpec::coordinator("/dot")] {
+        let args = claude_args(&with_id(spec)).unwrap();
+        assert_eq!(value_of(&args, "--permission-mode"), Some("dontAsk"));
+        let allowed = value_of(&args, "--allowedTools").unwrap_or_default();
+        for tool in ["answer_attention", "adopt_track"] {
+            assert!(!allowed.contains(tool), "{args:?}");
+        }
+    }
 }
 
 /// 会話用と統括 dot は skill を読まないので、プラグインを渡されても足さない（`--disable-slash-commands`
@@ -323,4 +531,62 @@ fn system_prompt_texts_follow_the_files() {
         all_values(&args, "--append-system-prompt"),
         ["記憶\n\n案内"]
     );
+}
+
+/// 許可待ちで止めない決まり（#810）を渡した作業用のセッションは、すべてのコマンドと編集を Deck に聞く。
+#[test]
+fn an_autonomous_work_session_sends_every_command_to_deck() {
+    let mut spec = with_id(LaunchSpec::work("/work"));
+    spec.permission_mode = Some("bypassPermissions".into());
+    let before = claude_args(&spec).unwrap();
+    spec.autonomy = Some(deck_agent::WorkAutonomy::new(Some("develop")).unwrap());
+    let args = claude_args(&spec).unwrap();
+    assert_eq!(all_values(&args, "--permission-mode"), ["default"]);
+    assert_eq!(value_of(&args, "--permission-prompt-tool"), Some("stdio"));
+    assert_eq!(value_of(&args, "--allowedTools"), None);
+    let settings: serde_json::Value =
+        serde_json::from_str(all_values(&args, "--settings")[0]).unwrap();
+    let ask = settings["permissions"]["ask"].as_array().unwrap();
+    for tool in [
+        "Bash",
+        "Edit",
+        "Write",
+        "NotebookEdit",
+        "Agent",
+        "WebFetch",
+        "WebSearch",
+        "Read(**/*.pem)",
+        "Read(**/secrets/**)",
+    ] {
+        assert!(ask.iter().any(|rule| rule == tool), "{tool}");
+    }
+    // これが `true` だと、sandbox の中の Bash は聞く規則があっても Deck に届かない。
+    assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], false);
+    let deny = settings["permissions"]["deny"].as_array().unwrap();
+    assert!(deny.iter().any(|rule| rule == "Read(~/.aws/**)"));
+    let off = value_of(&args, "--disallowedTools").unwrap();
+    for tool in [
+        "AskUserQuestion",
+        "EnterWorktree",
+        "Monitor",
+        "ExitPlanMode",
+        "ScheduleWakeup",
+        "mcp__*__answer_attention",
+    ] {
+        assert!(off.split(',').any(|name| name == tool), "{tool}");
+    }
+
+    // 別の端末で動くセッションと、作業用でないセッションでは使わない。
+    let mut chat = with_id(LaunchSpec::chat("/work"));
+    let plain = claude_args(&chat).unwrap();
+    chat.autonomy = spec.autonomy.clone();
+    assert_eq!(claude_args(&chat).unwrap(), plain);
+    // 渡さなければ今までどおり。
+    spec.autonomy = None;
+    assert_eq!(claude_args(&spec).unwrap(), before);
+    assert_eq!(
+        value_of(&before, "--permission-mode"),
+        Some("bypassPermissions")
+    );
+    assert!(value_of(&before, "--allowedTools").is_some());
 }

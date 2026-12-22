@@ -9,7 +9,8 @@
 //!   （ラベルは残る）。
 //! - ラベルの付いた PR は、head が変わったとき（同じ head なら [`super::catch_up::RESCAN_SECS`] ごと）に
 //!   読み直し、衝突が解けていれば自動マージを付け直してからラベルを外す。人がラベルを外した PR には、
-//!   もう手を出さない。保留（`hold`・`WIP:`）の PR と Draft は付け直さない。
+//!   もう手を出さない。保留（`hold`・`WIP:`）の PR、Draft、引き戻した PR（[`super::withdraw`]）は付け
+//!   直さない。
 //!
 //! 自動マージの付け外しは GitHub の GraphQL（`enablePullRequestAutoMerge`・`disablePullRequestAutoMerge`）
 //! で、方法は `.github/workflows/auto-merge.yml` と同じ squash にする。追いつかせ（`catch_up`）を止めると、
@@ -49,7 +50,7 @@ fn has_label(pr: &QueuePr, name: &str) -> bool {
     pr.labels.iter().any(|l| l.eq_ignore_ascii_case(name))
 }
 
-fn repo_name(config: &QueueRepo) -> String {
+pub(super) fn repo_name(config: &QueueRepo) -> String {
     format!("{}/{}", config.repo.owner, config.repo.name).to_ascii_lowercase()
 }
 
@@ -62,13 +63,16 @@ impl Service {
         pr: &QueuePr,
         head: &str,
     ) -> Result<(), SourceError> {
-        queue
-            .github
-            .set_auto_merge(&config.repo, pr.number, false)?;
+        // 印を先に付ける。逆だと、あいだで失敗したときに、直っても自動マージを付け直せない。
         if !has_label(pr, CONFLICT_LABEL) {
             queue
                 .github
                 .add_label(&config.repo, pr.number, CONFLICT_LABEL)?;
+        }
+        if pr.auto_merge {
+            queue
+                .github
+                .set_auto_merge(&config.repo, pr.number, false)?;
         }
         let conflict = Conflict {
             project: config.project.clone(),
@@ -106,7 +110,11 @@ impl Service {
         }
         let now = self.clock.now();
         for pr in labelled {
-            if pr.from_fork || pr.state != PrState::Open || declared_hold(pr).is_some() {
+            if pr.from_fork
+                || pr.state != PrState::Open
+                || declared_hold(pr).is_some()
+                || super::withdraw::held(pr)
+            {
                 continue;
             }
             let id = (key.clone(), pr.number);
@@ -144,7 +152,7 @@ impl Service {
                 .insert(id.clone(), (branch.head_sha, now));
             return Ok(());
         }
-        queue.github.set_auto_merge(&config.repo, pr.number, true)?;
+        super::withdraw::turn_on(queue, config, pr, branch.state)?;
         queue
             .github
             .remove_label(&config.repo, pr.number, CONFLICT_LABEL)?;

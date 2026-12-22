@@ -215,6 +215,7 @@ impl From<StoreError> for deck_api::ApiError {
             hint: None,
             kind,
             message: error.to_string(),
+            approval_kind: None,
         }
     }
 }

@@ -37,10 +37,13 @@ use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Pr
 
 use crate::limits::{BodyError, JSON_BODY_MAX, announced_length, read_limited, shown_limit};
 use crate::media::{Format, too_large};
-use crate::service::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, media_error, url_origin};
+use crate::service::{
+    HeldWorkColumns, NOTE_ISSUE_NO_TARGET, hide_delivery_error, media_error, url_origin,
+};
 use crate::{Intervals, Service, Subscription, view, web};
 
 mod attention;
+mod attention_feedback;
 mod auth;
 mod calibration_stats;
 mod decision_explanation;
@@ -48,10 +51,12 @@ mod devices;
 mod dot;
 mod export;
 mod icon_suggest;
+mod idea_judgments;
 mod ideas;
 mod mcp_scopes;
 mod measurement;
 mod merge_queue;
+mod preview;
 mod projects;
 mod reports;
 mod run_tally;
@@ -161,6 +166,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
                     hint: None,
                     kind: ApiErrorKind::Internal,
                     message: error.to_string(),
+                    approval_kind: None,
                 })
             })
             .unwrap_or_else(|error| error_response(shown_error(error, mod_origin_only)))
@@ -176,16 +182,19 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(merge_queue::review_score_routes())
         .merge(search_log::routes())
         .merge(measurement::routes())
+        .merge(idea_judgments::routes())
         .merge(export::routes())
         .merge(icon_suggest::routes())
         .merge(decision_explanation::routes())
         .merge(mcp_usage_routes())
         .merge(mcp_scopes::routes())
         .merge(attention_stats_routes())
+        .merge(attention_feedback::routes())
         .merge(renotify_log_routes())
         .merge(run_tally::routes())
         .merge(calibration_stats::routes())
         .merge(track_provenance::routes())
+        .merge(preview::routes())
         .merge(track_places::routes())
         .merge(perf_routes())
         .merge(drain_routes())
@@ -211,6 +220,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
                         hint: None,
                         kind: ApiErrorKind::NotFound,
                         message: "そのパスはない".into(),
+                        approval_kind: None,
                     })
                 })
             }
@@ -240,6 +250,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         ))
         .layer(middleware::from_fn_with_state(service.clone(), check_host))
         .layer(middleware::from_fn_with_state(service.clone(), add_rev))
+        .layer(middleware::from_fn(isolate))
         // SSE と画像は既定の条件で圧縮の対象から外れる。動画も外す（範囲の指定が使えなくなる）。
         .layer(
             CompressionLayer::new()
@@ -368,12 +379,13 @@ async fn check_host(State(service): State<Arc<Service>>, request: Request, next:
             hint: None,
             kind: ApiErrorKind::Forbidden,
             message: "この Host では受けない".into(),
+            approval_kind: None,
         }),
         _ => next.run(request).await,
     }
 }
 
-fn host_allowed(host: &HeaderValue, names: &[String]) -> bool {
+pub(crate) fn host_allowed(host: &HeaderValue, names: &[String]) -> bool {
     let Ok(host) = host.to_str() else {
         return false;
     };
@@ -444,6 +456,7 @@ fn shown_error(error: ApiError, mod_origin_only: bool) -> ApiError {
         hint: None,
         kind: error.kind,
         message: message.into(),
+        approval_kind: None,
     }
 }
 
@@ -533,6 +546,7 @@ fn other_site() -> ApiError {
         hint: None,
         kind: ApiErrorKind::Forbidden,
         message: "別のサイトからの書き込みは受けない".into(),
+        approval_kind: None,
     }
 }
 
@@ -583,7 +597,7 @@ async fn check_write_content_type(request: Request, next: Next) -> Response {
 }
 
 /// `Origin` がない（ブラウザでないクライアント）か、`Host` と一致する。
-fn origin_allowed(headers: &HeaderMap) -> bool {
+pub(crate) fn origin_allowed(headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
@@ -593,6 +607,28 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
         .ok()
         .and_then(|origin| origin.split_once("://"))
         .is_some_and(|(_, authority)| Some(authority) == host)
+}
+
+/// 同じ host のほかのポートのページ（作っているアプリのプレビューなど）から守る見出しを付ける。ポートが
+/// 違っても同じサイトなので、枠に入れた Deck には Cookie が届き、利用者に押し間違えさせられる。`/v2` の
+/// 応答（画像など）も、ほかのページに読み込ませない。もう付いているものは変えない。
+async fn isolate(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let api = path == API_PREFIX || path.starts_with(&format!("{API_PREFIX}/"));
+    let mut response = next.run(request).await;
+    let (name, value) = if api {
+        (
+            header::HeaderName::from_static("cross-origin-resource-policy"),
+            "same-origin",
+        )
+    } else {
+        (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'self'")
+    };
+    response
+        .headers_mut()
+        .entry(name)
+        .or_insert(HeaderValue::from_static(value));
+    response
 }
 
 /// すべての応答に版番号を付ける。本文の版番号を持つ応答は、自分で付けた値を残す。
@@ -616,6 +652,7 @@ fn invalid(message: String) -> ApiError {
         hint: None,
         kind: ApiErrorKind::Invalid,
         message,
+        approval_kind: None,
     }
 }
 
@@ -624,6 +661,7 @@ fn internal(message: String) -> ApiError {
         hint: None,
         kind: ApiErrorKind::Internal,
         message,
+        approval_kind: None,
     }
 }
 
@@ -934,6 +972,7 @@ async fn blocking(
                 hint: None,
                 kind: ApiErrorKind::Internal,
                 message: error.to_string(),
+                approval_kind: None,
             })
         })
         .unwrap_or_else(error_response)
@@ -1214,6 +1253,7 @@ fn file_response(
             hint: None,
             kind: ApiErrorKind::NotFound,
             message: "報告のファイルがない".into(),
+            approval_kind: None,
         },
         _ => internal(format!("ファイルを読めない: {error}")),
     })?;

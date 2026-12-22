@@ -829,15 +829,45 @@ public enum AttentionAnswer: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 権限の確認で選べる答え。
+/// 
+/// 答えの側（[`ApprovalRef`]）だけがこの enum を使う。応答の側（[`ApprovalOffer::choices`]）は文字列にして、
+/// 値が増えても前の版のアプリが状態の全体を読めるようにする。
+public enum ApprovalChoice: String, Codable, Sendable, Equatable, Hashable {
+	/// 今回だけ許可する。
+	case allowOnce = "allow_once"
+	/// 断る。エージェントは続ける。
+	case deny
+	/// 断って、今のターンを止める。
+	case cancel
+}
+
+/// 答えに添える、見ていた版と選んだ答え（[`crate::AnswerRequest::approval`]）。
+/// `generation` と `fingerprint` は [`ApprovalOffer`] の値をそのまま返す。
+public struct ApprovalRef: Codable, Sendable, Equatable, Hashable {
+	public let generation: String
+	public let fingerprint: String
+	public let choice: ApprovalChoice
+
+	public init(generation: String, fingerprint: String, choice: ApprovalChoice) {
+		self.generation = generation
+		self.fingerprint = fingerprint
+		self.choice = choice
+	}
+}
+
 /// 判断待ちに答える（`POST /v2/attention/{attention}/answer`）。応答は更新後の [`AttentionItem`]。
 public struct AnswerRequest: Codable, Sendable, Equatable, Hashable {
 	public let answer: AttentionAnswer
 	/// 電車の中などで再送しても、二重に答えないための鍵。
 	public let idempotency_key: IdempotencyKey
+	/// 見ていた版と選んだ答え。[`PermissionRequest::approval`] のある確認に答えるときだけ添える。
+	public let approval: ApprovalRef?
 
-	public init(answer: AttentionAnswer, idempotency_key: IdempotencyKey) {
+	public init(answer: AttentionAnswer, idempotency_key: IdempotencyKey, approval: ApprovalRef?) {
 		self.answer = answer
 		self.idempotency_key = idempotency_key
+		self.approval = approval
 	}
 }
 
@@ -884,11 +914,48 @@ public struct ApiError: Codable, Sendable, Equatable, Hashable {
 	/// 断られたあとに利用者ができること。画面はこれでボタンを出し分ける（文の中身で見分けない）。
 	/// 分からないとき・特にないときは省く。前の版のサービスの応答にもない。
 	public let hint: ApiErrorHint?
+	/// 許可の答えや起動を断った理由の名前（[`crate::approval_kinds`]、#90）。`kind` と `hint` より細かい。
+	/// ない応答と、知らない名前は、今までどおり `kind` と `hint` で扱う。
+	public let approval_kind: String?
 
-	public init(kind: ApiErrorKind, message: String, hint: ApiErrorHint?) {
+	public init(kind: ApiErrorKind, message: String, hint: ApiErrorHint?, approval_kind: String?) {
 		self.kind = kind
 		self.message = message
 		self.hint = hint
+		self.approval_kind = approval_kind
+	}
+}
+
+/// 確定した答えを、エージェントに渡せたか。
+public struct ApprovalDelivery: Codable, Sendable, Equatable, Hashable {
+	/// 段階（[`delivery_states`]）。知らない値は `unknown` と同じに扱う。
+	public let state: String
+	/// 渡していない・分からない理由の名前。画面の文ではない。
+	public let reason: String?
+
+	public init(state: String, reason: String?) {
+		self.state = state
+		self.reason = reason
+	}
+}
+
+/// 権限の確認に添える、今の版と選べる答え（[`crate::PermissionRequest::approval`]）。
+public struct ApprovalOffer: Codable, Sendable, Equatable, Hashable {
+	/// 確認を出した実行の世代。起動し直すと変わる。
+	public let generation: String
+	/// 見せている内容の指紋。
+	public let fingerprint: String
+	/// 選べる答え（[`ApprovalChoice::name`]）。ここにないものは出さず、送っても断られる。知らない名前は
+	/// 出さない。
+	public let choices: [String]
+	/// 答えをエージェントに渡せたか。答える前は省く。
+	public let delivery: ApprovalDelivery?
+
+	public init(generation: String, fingerprint: String, choices: [String], delivery: ApprovalDelivery?) {
+		self.generation = generation
+		self.fingerprint = fingerprint
+		self.choices = choices
+		self.delivery = delivery
 	}
 }
 
@@ -1108,8 +1175,11 @@ public struct PermissionRequest: Codable, Sendable, Equatable, Hashable {
 	public let truncation: Truncation?
 	/// 作業フォルダの外への書き込みなどで止められたパス。
 	public let blocked_path: String?
+	/// 版を確かめて答える確認の、今の版と選べる答え（#90）。ある確認には [`AnswerRequest::approval`] を
+	/// 添えて答える。Claude の確認と、前の版のサービスにはない。
+	public let approval: ApprovalOffer?
 
-	public init(request_id: String, tool_name: String, tool_use_id: String?, block_id: BlockId?, input_preview: String, truncation: Truncation?, blocked_path: String?) {
+	public init(request_id: String, tool_name: String, tool_use_id: String?, block_id: BlockId?, input_preview: String, truncation: Truncation?, blocked_path: String?, approval: ApprovalOffer?) {
 		self.request_id = request_id
 		self.tool_name = tool_name
 		self.tool_use_id = tool_use_id
@@ -1117,6 +1187,7 @@ public struct PermissionRequest: Codable, Sendable, Equatable, Hashable {
 		self.input_preview = input_preview
 		self.truncation = truncation
 		self.blocked_path = blocked_path
+		self.approval = approval
 	}
 }
 
@@ -1213,6 +1284,12 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 	/// 入れる（true は `reversible_write`、false は `irreversible`）。ほかの判断待ちと、欄がない前の版の
 	/// 判断待ちは省く。
 	public let risk: RiskTier?
+	/// main（本番が追うブランチ）への反映・費用・権限・外への公開や送信のどれかにかかわるか（#829）。dot と
+	/// クラウドのエージェントの質問に、頼んだ側が `ask_user` の `high_impact` で付けたものを入れる。
+	/// `false` と明示された質問にだけ、利用者の代わり（おやすみモード、期限の `proceed`）や窓口から
+	/// 答えられる。印のない質問は、かかわるか分からないものとして利用者を待つ。ほかの判断待ちと、欄がない
+	/// 前の版の判断待ちは省く。
+	public let high_impact: Bool?
 	/// リスクの段階の設定（`risk_policy`）で、Deck が利用者に聞かずに答えた権限の確認なら `true`。
 	/// 開いたときに決まり、同じときに閉じる（答えは `answer` の allow か deny）。ほかは省く。
 	/// 記録として残し、`GET /v2/attention-stats` の `auto_approved`・`auto_denied` に数える。
@@ -1225,7 +1302,7 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 	/// 画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。
 	public let display: AttentionDisplay?
 
-	public init(id: AttentionId, kind: AttentionKind, status: AttentionStatus, ask: String, options: [String]?, multi_select: Bool?, recommended: UInt32?, work: WorkRef?, session: SessionId?, permission: PermissionRequest?, answer: AttentionAnswer?, created_at: Date, resolved_at: Date?, deadline: Date?, on_timeout: TimeoutDefault?, premise: String?, replaces: AttentionId?, resolution: AttentionResolution?, risk: RiskTier?, by_policy: Bool?, reversal: ReversalPlan?, display: AttentionDisplay?) {
+	public init(id: AttentionId, kind: AttentionKind, status: AttentionStatus, ask: String, options: [String]?, multi_select: Bool?, recommended: UInt32?, work: WorkRef?, session: SessionId?, permission: PermissionRequest?, answer: AttentionAnswer?, created_at: Date, resolved_at: Date?, deadline: Date?, on_timeout: TimeoutDefault?, premise: String?, replaces: AttentionId?, resolution: AttentionResolution?, risk: RiskTier?, high_impact: Bool?, by_policy: Bool?, reversal: ReversalPlan?, display: AttentionDisplay?) {
 		self.id = id
 		self.kind = kind
 		self.status = status
@@ -1245,6 +1322,7 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 		self.replaces = replaces
 		self.resolution = resolution
 		self.risk = risk
+		self.high_impact = high_impact
 		self.by_policy = by_policy
 		self.reversal = reversal
 		self.display = display
@@ -5735,11 +5813,12 @@ public struct OvernightUndo: Codable, Sendable, Equatable, Hashable {
 }
 
 /// 最後に終わった夜のまとめ（`GET /v2/overnight/summary`）。夜が終わると、件数だけを携帯の通知でも1通
-/// 送る。中身はどれも、その夜のあいだに開いたか閉じた判断待ちで、古い順。
+/// 送る。中身は、その夜のあいだに開いたか閉じた判断待ちと、期限が来ても進めずに待たせた質問で、古い順。
 public struct OvernightSummary: Codable, Sendable, Equatable, Hashable {
 	/// まとめた夜。
 	public let night: OvernightSpan
-	/// 夜のあいだに開き、今も利用者の答えを待っている判断待ち。止まりとぶつかりの知らせは
+	/// 夜のあいだに開き、今も利用者の答えを待っている判断待ちと、前から開いていて、期限が
+	/// 来ても推す案で進めずに待たせている質問。止まりとぶつかりの知らせは
 	/// `notices` に分ける。
 	public let waiting: [AttentionItem]
 	/// 夜のあいだに、おやすみモードで Deck が答えた判断待ち（`docs/overnight-mode.md` の表で「決める」
@@ -5901,7 +5980,7 @@ public struct PrDetail: Codable, Sendable, Equatable, Hashable {
 public enum PrReviewState: String, Codable, Sendable, Equatable, Hashable {
 	/// 独立したレビュー担当が読んでいる（読めなかったときの読み直し待ちも含む）。
 	case reviewing
-	/// レビュー担当が通さなかった。直す点は `review` にある。新しい push で読み直す。
+	/// レビュー担当が通さなかった。直す点は `review` にある。新しい push か、題・本文の直しで読み直す。
 	case declined
 	/// レビューを通した。決まり（`hold` ラベル、前の Track、本文の `前: #123`、二重）で、今キューに
 	/// 入れてよいかを確かめている。
@@ -5936,10 +6015,13 @@ public struct PrReview: Codable, Sendable, Equatable, Hashable {
 	public let entry: MergeQueueEntryId?
 	/// 最後の動き（読めなかった理由など）。画面にそのまま出す1行。
 	public let message: String?
+	/// 読んだ題と本文の指紋。差し戻しのあと、題か本文だけを直した PR を読み直すのに使う（#786）。
+	/// この欄を足す前の版の記録では省く。
+	public let text_print: String?
 	public let started_at: Date
 	public let updated_at: Date
 
-	public init(id: PrReviewId, project: ProjectId, pr: GitHubItem, title: String, url: String, base: String, head_sha: String, state: PrReviewState, review: String?, judgment: String?, entry: MergeQueueEntryId?, message: String?, started_at: Date, updated_at: Date) {
+	public init(id: PrReviewId, project: ProjectId, pr: GitHubItem, title: String, url: String, base: String, head_sha: String, state: PrReviewState, review: String?, judgment: String?, entry: MergeQueueEntryId?, message: String?, text_print: String?, started_at: Date, updated_at: Date) {
 		self.id = id
 		self.project = project
 		self.pr = pr
@@ -5952,6 +6034,7 @@ public struct PrReview: Codable, Sendable, Equatable, Hashable {
 		self.judgment = judgment
 		self.entry = entry
 		self.message = message
+		self.text_print = text_print
 		self.started_at = started_at
 		self.updated_at = updated_at
 	}

@@ -113,6 +113,7 @@ impl Service {
             StoreError::NotFound => not_found(format!("Idea {id}")),
             other => idea_error(other),
         })?;
+        self.close_measurement_asks_of(id);
         Ok(record.idea)
     }
 

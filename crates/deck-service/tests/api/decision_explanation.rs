@@ -289,6 +289,7 @@ async fn an_explained_answer_to_a_question_outside_the_scope_is_refused() {
         answer: AnswerRequest {
             answer: pick(1),
             idempotency_key: key("k-outside"),
+            approval: None,
         },
         presentation_id: "pr-unknown".into(),
         reason: None,
@@ -359,6 +360,7 @@ mod strict {
             answer: AnswerRequest {
                 answer,
                 idempotency_key: key(k),
+                approval: None,
             },
             presentation_id: presentation_id.into(),
             reason,
@@ -1001,6 +1003,7 @@ mod strict {
                 &AnswerRequest {
                     answer: with_edits("   ".into()),
                     idempotency_key: key("plain-bad"),
+                    approval: None,
                 },
             )
             .await;
@@ -1072,6 +1075,7 @@ mod strict {
         let arguments = serde_json::json!({
             "question": "この PR を merge しますか", "options": ["はい", "いいえ"], "recommended": 0,
             "deadline_minutes": 30, "on_timeout": "proceed", "premise": "pr/1=aaa",
+            "high_impact": false, "reversibility": "instant",
         });
         let (is_error, text) = tool(&f.app, "project-p", "ask_user", arguments).await;
         assert!(!is_error, "{text}");

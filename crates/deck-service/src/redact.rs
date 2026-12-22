@@ -183,7 +183,8 @@ fn key_header(text: &str, from: usize) -> Option<usize> {
         if text[at..line_end].contains(&format!("{KEY_KIND}{KEY_DASHES}")) {
             return Some(at);
         }
-        search = at + begin.len();
+        // この行の後ろのほうにも、頭の行の終わりはない（1つずつ見直すと、長い行で時間がかかる）。
+        search = line_end;
     }
     None
 }
@@ -244,8 +245,7 @@ fn token_ranges_by_index(text: &str) -> Vec<(Range<usize>, usize)> {
     let mut ranges = Vec::new();
     for (index, secret) in SECRETS.iter().enumerate() {
         for (at, _) in text.match_indices(secret.prefix) {
-            let before = text[..at].chars().next_back();
-            if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            if mid_word(&text[..at]) {
                 continue;
             }
             let start = at + secret.prefix.len();
@@ -260,6 +260,29 @@ fn token_ranges_by_index(text: &str) -> Vec<(Range<usize>, usize)> {
         }
     }
     ranges
+}
+
+/// `before` の続きが語の途中か（トークンの頭とはみなさない）。
+fn mid_word(before: &str) -> bool {
+    before.ends_with(|c: char| c.is_ascii_alphanumeric()) && !after_escape(before)
+}
+
+/// `before` の終わりが、文字で書いた改行などの逃がし（`\n`・`\0`・`\u000a` など）か。JSON を文字にした値や、
+/// 型の違う引数の失敗の文では、改行がこの形になる。続く文字は、語の途中ではなく頭（#829）。
+fn after_escape(before: &str) -> bool {
+    if ["\\n", "\\r", "\\t", "\\b", "\\f", "\\0"]
+        .iter()
+        .any(|e| before.ends_with(e))
+    {
+        return true;
+    }
+    let Some(at) = before.len().checked_sub(6) else {
+        return false;
+    };
+    before.as_bytes()[at..].starts_with(b"\\u")
+        && before.as_bytes()[at + 2..]
+            .iter()
+            .all(u8::is_ascii_hexdigit)
 }
 
 // ---- 個人情報の形 ----
@@ -841,14 +864,14 @@ pub(crate) fn redact_diff(files: &mut [DiffFile]) -> Found {
         for hunk in &mut file.hunks {
             for line in &mut hunk.lines {
                 if inside.contains(&line.kind) {
-                    let closes = line.text.contains(&end_mark);
+                    let closes = line.text.contains(&end_mark) && !opens_key(&line.text);
                     line.text = mask(PRIVATE_KEY);
                     if closes {
                         inside.retain(|kind| *kind != line.kind);
                     }
                     continue;
                 }
-                let opens = key_header(&line.text, 0).is_some() && !line.text.contains(&end_mark);
+                let opens = opens_key(&line.text);
                 redact_in_place(&mut line.text, &mut found);
                 if opens {
                     inside.push(line.kind);
@@ -857,6 +880,32 @@ pub(crate) fn redact_diff(files: &mut [DiffFile]) -> Found {
         }
     }
     found
+}
+
+/// ファイルの行を、頭から順に伏字にする。秘密鍵は、頭の行から終わりの行まで全部伏せる。行の数は変えない
+/// （行の番号がずれないように、つないだ文には掛けない）。一部だけを見せるときも、鍵の途中から始まらないよう、
+/// 切り出す前に全部の行に掛ける。
+pub(crate) fn redact_lines(lines: &mut [String]) {
+    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+    let mut inside = false;
+    let mut found = Found::default();
+    for line in lines {
+        let before = inside;
+        inside = opens_key(line) || (before && !line.contains(&end_mark));
+        if before {
+            *line = mask(PRIVATE_KEY);
+        } else {
+            redact_in_place(line, &mut found);
+        }
+    }
+}
+
+/// この行の終わりで、秘密鍵の中にいるか（頭の行があり、そのあとに終わりの行がない）。終わりの行と次の頭の
+/// 行が、1行につながっていることもある。
+fn opens_key(line: &str) -> bool {
+    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+    let from = line.rfind(&end_mark).map_or(0, |at| at + end_mark.len());
+    key_header(line, from).is_some()
 }
 
 /// 発言の本文（文・ツールの入力・ツールの結果）を伏字にする。添付と省いた区切りには文がない。
@@ -1031,11 +1080,7 @@ fn could_start(text: &str, at: usize) -> bool {
     if rest.is_empty() {
         return false;
     }
-    let after_word = text[..at]
-        .chars()
-        .next_back()
-        .is_some_and(|c| c.is_ascii_alphanumeric());
-    let token = !after_word
+    let token = !mid_word(&text[..at])
         && SECRETS.iter().any(|secret| {
             if rest.len() < secret.prefix.len() {
                 secret.prefix.starts_with(rest)
@@ -1515,6 +1560,29 @@ mod tests {
         lines.join("\n")
     }
 
+    /// 文字で書いた改行の直後は語の頭とみなす。語の途中にある形は、今までどおり伏せない。
+    #[test]
+    fn a_token_after_an_escaped_newline_is_hidden() {
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        for before in [
+            "A\\n",
+            "A\\r\\n",
+            "\\t",
+            "\\u000a",
+            "あ\\u000A",
+            "\\b",
+            "\\f",
+            "\\0",
+        ] {
+            let hidden = redacted(&format!("{before}{token}"));
+            assert_eq!(hidden, format!("{before}[伏字: GitHub のトークン]"));
+        }
+        for before in ["n", "A", "u000a", "\\x"] {
+            let text = format!("{before}{token}");
+            assert_eq!(redacted(&text), text);
+        }
+    }
+
     #[test]
     fn attention_text_is_hidden_and_cannot_be_edited_from_the_hidden_copy() {
         let token = github_token();
@@ -1821,7 +1889,14 @@ mod tests {
     fn a_secret_split_across_many_short_deltas_is_hidden_once() {
         let token = github_token();
         let text = format!("鍵は {token} おわり");
+        // 文字で書いた改行の直後（コードの `printf` など）も、語の頭として差し控える。
+        let escaped = format!("printf 'A\\n{token}' おわり");
         for size in [1, 3, 5, 7] {
+            let (out, _, _) = stream(&chunks(&escaped, size));
+            assert_eq!(
+                out, "printf 'A\\n[伏字: GitHub のトークン]' おわり",
+                "{size}"
+            );
             let (out, seam, found) = stream(&chunks(&text, size));
             assert_eq!(out, "鍵は [伏字: GitHub のトークン] おわり", "{size}");
             assert_eq!(seam.held.to_string(), "GitHub のトークン 1 件", "{size}");

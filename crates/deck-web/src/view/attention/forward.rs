@@ -84,6 +84,7 @@ pub(crate) fn answered(item: &AttentionItem) {
                     let request = AnswerRequest {
                         answer,
                         idempotency_key: client::new_key(),
+                        approval: None,
                     };
                     match client::answer_attention(&target.id, &request).await {
                         Ok(_) => done.sent += 1,

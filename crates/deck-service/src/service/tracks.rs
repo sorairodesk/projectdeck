@@ -1060,7 +1060,7 @@ pub(super) fn keep_known_triage(known: &[WorkSummary], works: &mut [WorkSummary]
 
 /// Idea の Track のカードに出す精査と保留（#163）。つないだ Issue のうち、いちばん新しい精査と、
 /// `now` の時点で続いている、いちばん新しい保留。Idea の列でない Track と、どちらもない Track では `None`。
-fn card_idea(track: &Track, works: &[WorkSummary], now: Timestamp) -> Option<CardIdea> {
+pub(super) fn card_idea(track: &Track, works: &[WorkSummary], now: Timestamp) -> Option<CardIdea> {
     if track.column != Column::Idea {
         return None;
     }
@@ -1282,7 +1282,7 @@ fn agent_badge(
 
 /// 列の中の並び。判断待ちがあるもの、優先度の高い順、更新の新しい順。
 /// 優先度は 0 が最も高く、4 保留が最後。優先度のない Track は 保留のあと。
-fn sort_key(track: &Track, waiting: bool, updated: Timestamp) -> String {
+pub(super) fn sort_key(track: &Track, waiting: bool, updated: Timestamp) -> String {
     let priority = track.priority.map_or(5, |p| p.value());
     let age = SORT_TIME_MAX - updated.unix_secs().clamp(0, SORT_TIME_MAX);
     format!("{}{priority}{age:012}{}", u8::from(!waiting), track.id)

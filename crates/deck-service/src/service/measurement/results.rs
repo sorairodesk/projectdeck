@@ -4,9 +4,10 @@
 //! 残した行は書き直さない。判定は残すときに1度だけ付け、そのとき付いていた契約の写しと一緒に残すので、
 //! 契約を変えても外しても、前の結果は変わらない。
 //!
-//! 使うのは CLI からの読み書きだけで回数が少ないので、中身は覚えずに毎回ファイルから読む（版の
-//! 切り替えで2つの版が同時に動いている間に、もう一方が足した行も見える）。読めない行（書きかけ、
-//! 新しい版の知らない形）は飛ばして数え、消さない。前の版の Deck はこのファイルを読まない。
+//! 使うのは CLI からの読み書きと、画面で欄を開いたとき・書き出すときの読み取りだけで回数が少ないので、
+//! 中身は覚えずに毎回ファイルから読む（版の切り替えで2つの版が同時に動いている間に、もう一方が足した
+//! 行も見える）。読めない行（書きかけ、新しい版の知らない形）は飛ばして数え、消さない。前の版の Deck は
+//! このファイルを読まない。
 
 use std::fs::File;
 use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
@@ -21,6 +22,7 @@ use deck_api::{
 use serde::{Deserialize, Serialize};
 
 use super::super::{Service, api_error, conflict, internal, invalid, lock};
+use super::ask;
 
 /// 保存するファイルの名前（データのフォルダの中）。
 pub(super) const MEASUREMENT_RESULTS_FILE: &str = "measurement-results.jsonl";
@@ -40,10 +42,10 @@ const CLOCK_SKEW_SECS: i64 = 300;
 
 /// ファイルの1行。
 #[derive(Debug, Serialize, Deserialize)]
-struct Line {
-    v: u32,
-    key: IdempotencyKey,
-    result: MeasurementResult,
+pub(super) struct Line {
+    pub(super) v: u32,
+    pub(super) key: IdempotencyKey,
+    pub(super) result: MeasurementResult,
 }
 
 impl Line {
@@ -95,6 +97,11 @@ impl Results {
         Ok((lines, unreadable))
     }
 
+    /// 残した結果の判断待ちをどうするか（[`super::ask`]）。
+    pub(super) fn plan(&self, key: &IdempotencyKey) -> Result<Option<ask::Plan>, ApiError> {
+        Ok(ask::plan(&self.read()?.0, key))
+    }
+
     /// 結果を1件足す。同じ鍵の再送には残した結果を返し、同じ鍵で中身が違えば断る。
     fn record(
         &self,
@@ -139,6 +146,7 @@ impl Results {
                 contract,
                 verdict,
                 reasons,
+                ask: None,
             },
         };
         let text = serde_json::to_string(&line).map_err(internal)?;
@@ -220,7 +228,8 @@ fn check(
 }
 
 impl Service {
-    /// 候補の結果を残し、付いている契約の判定を付ける。ない Idea・Track には残さない。
+    /// 候補の結果を残し、付いている契約の判定を付ける。ない Idea・Track には残さない。「人が決める」に
+    /// なったら、利用者の判断待ちに出す（[`Service::settle_measurement_ask`]）。
     pub fn record_measurement_result(
         &self,
         request: RecordMeasurementResultRequest,
@@ -240,7 +249,20 @@ impl Service {
             .cloned();
         // 写した契約の決めた時刻より前にならないように、時刻は写したあとに読む。
         let now = self.clock.now();
-        measurements.results.record(request, contract, now)
+        let (target, key) = (request.target.clone(), request.idempotency_key.clone());
+        let result = measurements.results.record(request, contract, now)?;
+        drop(measurements);
+        self.settle_measurement_ask(&target, &key).map_err(|error| {
+            // 結果は残っている。同じ鍵で送り直せば、判断待ちだけを開き直す。
+            api_error(
+                error.kind,
+                format!(
+                    "結果は残したが、判断待ちに出せなかった（同じ idempotency_key「{}」で送り直すと、もう一度出す）: {}",
+                    key.0, error.message
+                ),
+            )
+        })?;
+        Ok(result)
     }
 
     /// 残した結果（残した順）。付けた先で絞れる。
@@ -254,13 +276,10 @@ impl Service {
             (None, Some(id)) => Some(MeasurementTarget::Idea(id.clone())),
             (None, None) => None,
         };
-        let (lines, unreadable) = lock(&self.measurements).results.read()?;
+        let (mut lines, unreadable) = lock(&self.measurements).results.read()?;
+        lines.retain(|line| target.as_ref().is_none_or(|t| &line.result.target == t));
         Ok(MeasurementResultList {
-            items: lines
-                .into_iter()
-                .map(|line| line.result)
-                .filter(|result| target.as_ref().is_none_or(|t| &result.target == t))
-                .collect(),
+            items: self.with_measurement_asks(lines)?,
             unreadable: u32::try_from(unreadable).unwrap_or(u32::MAX),
         })
     }

@@ -10,10 +10,12 @@
 //! - [`Dot`]：統括 dot の定期整理（引き継ぎ、プロセスの再開）。
 //!   記憶と引き継ぎの Markdown は [`DotFiles`]。
 //! - [`IdeaDrafter`]：Idea の一言から Issue の下書きを作る。本物は [`ClaudeIdeaDrafter`]。
+//! - [`IdeaJudge`]：Idea の一覧をまとめて読み、Todo に上げるかの勧めを出す。本物は [`ClaudeIdeaJudge`]。
 //! - [`PrReviewer`]：マージキューの前の独立レビュー。PR の差分を読み、merge してよい内容かを判断する。
 //!   本物は [`ClaudePrReviewer`]。2人目（別の会社のモデル）は [`AntigravityPrReviewer`]。
 //! - [`classify_tool`]・[`RiskPolicy`]：権限の確認をリスクの段階に分け、段階ごとに自動で許可するか、
 //!   聞くか、断るかを決める。
+//! - [`WorkAutonomy`]：作業セッションの戻せる操作を、利用者に聞かずに進める決まり（#810、企画ごと）。
 //! - [`otel`]：Claude Code 自身のトレース（OpenTelemetry）を Deck へ送らせ、受けたものを読む（#524）。
 //! - [`WeeklyPicker`]：週の振り返りから、来週の判断に効く材料を根拠つきで選ぶ（#230）。本物は
 //!   [`ClaudeWeeklyPicker`]。
@@ -22,6 +24,7 @@
 //! - [`ProcessPool`]：同時に動かすプロセスの数を抑え、無操作のプロセスを止める [`AgentRuntime`]。
 
 mod account;
+mod autonomy;
 mod base;
 mod check;
 mod cli_version;
@@ -30,6 +33,7 @@ mod draft;
 mod executor;
 pub mod fake;
 mod icon_suggest;
+mod idea_judge;
 mod machine;
 mod memory;
 pub mod otel;
@@ -48,6 +52,7 @@ mod trace;
 mod weekly_pick;
 
 pub use account::*;
+pub use autonomy::{KEEP_CWD_ENV, Verdict, WorkAutonomy, autonomy_guide};
 pub use base::*;
 pub use check::*;
 pub use cli_version::{CliVersion, Probe as CliVersionProbe};
@@ -55,6 +60,7 @@ pub use dot::*;
 pub use draft::*;
 pub use executor::*;
 pub use icon_suggest::*;
+pub use idea_judge::*;
 pub use memory::{DotFiles, dot_dir_name};
 pub use pool::*;
 pub use process::*;

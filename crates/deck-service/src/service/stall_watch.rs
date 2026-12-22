@@ -93,12 +93,14 @@ use deck_store::{StoreError, StoredState};
 use deck_api::WorkSummary;
 use serde::{Deserialize, Serialize};
 
-use super::attention_stale::{repo_left, unneeded};
+use super::attention_stale::unneeded;
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
 use super::moved::MovedMemo;
 use super::todo_notice::BUSY_LIMIT;
-use super::{Service, dot_questions, is_ended, lock, subagent_watch, track_order, tracks};
+use super::{
+    Service, dot_questions, is_ended, lock, measurement, subagent_watch, track_order, tracks,
+};
 use crate::coordinator::coordinator_id;
 
 /// 見張りの間隔（5分）。定期の処理（10秒おき）から呼び、この間隔より詰めない。
@@ -801,6 +803,22 @@ fn linked_works<'s>(track: &Track, state: &'s StoredState) -> Vec<&'s WorkSummar
     works
 }
 
+/// リポジトリが企画から外れているか。外れたリポジトリの Issue と PR はもう取得しないので、保存に残る状態は
+/// 古いまま変わらない。別の企画へ移したリポジトリは、そちらの取得で新しくなるので外れたことにしない。企画か
+/// リポジトリの一覧が分からなければ `false`。
+fn repo_left(state: &StoredState, project: &ProjectId, repo: &deck_api::RepoRef) -> bool {
+    state
+        .projects
+        .iter()
+        .find(|p| &p.id == project)
+        .is_some_and(|p| !p.repos.is_empty())
+        && !state
+            .projects
+            .iter()
+            .flat_map(|p| &p.repos)
+            .any(|own| same_repo(own, repo))
+}
+
 /// Track の PR。つないだ PR と、つないだ Issue の作業の PR。
 pub(super) fn track_prs(track: &Track, state: &StoredState) -> Vec<GitHubItem> {
     let mut items: Vec<GitHubItem> = track
@@ -874,11 +892,13 @@ fn waits_in_order(track: &Track, state: &StoredState) -> bool {
 }
 
 /// Track の作業かセッションについて、利用者の答えを待つ判断待ちが開いているか（止まりの知らせは除く）。
+/// 計測の結果を採るかの問い（#205）は、答えなくても作業が進むので除く。
 fn asks_user(track: &Track, state: &StoredState) -> bool {
     let sessions = tracks::track_session_ids(track, &state.bindings);
     let works: Vec<&WorkRef> = linked_works(track, state).iter().map(|w| &w.work).collect();
     state.open_attention.iter().any(|a| {
         !a.id.0.starts_with(STALL_PREFIX)
+            && !measurement::is_measurement_ask(&a.id)
             && (a.work.as_ref().is_some_and(|w| works.contains(&w))
                 || a.session.as_ref().is_some_and(|s| sessions.contains(s)))
     })
@@ -1397,6 +1417,7 @@ impl Service {
                 replaces: None,
                 resolution: None,
                 risk: None,
+                high_impact: None,
                 by_policy: None,
                 reversal: None,
                 display: None,
@@ -1634,6 +1655,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -1642,6 +1664,48 @@ mod tests {
 
     fn keys(plan: &Plan) -> Vec<&str> {
         plan.stalls.iter().map(|s| s.key.as_str()).collect()
+    }
+
+    #[test]
+    fn a_repository_counts_as_dropped_only_when_no_project_has_it() {
+        let summary = |id: &str, repos: &[&str]| deck_api::ProjectSummary {
+            id: ProjectId(id.into()),
+            name: id.into(),
+            column: Column::Todo,
+            active: true,
+            icon_version: None,
+            priority: None,
+            tags: vec![],
+            kinds: vec![],
+            tone: None,
+            hue: None,
+            repos: repos
+                .iter()
+                .map(|name| RepoRef {
+                    owner: "o".into(),
+                    name: (*name).into(),
+                })
+                .collect(),
+            updated_at: None,
+        };
+        let old = RepoRef {
+            owner: "o".into(),
+            name: "old".into(),
+        };
+        let left = |projects: Vec<deck_api::ProjectSummary>| {
+            let state = StoredState {
+                projects,
+                ..StoredState::default()
+            };
+            repo_left(&state, &project(), &old)
+        };
+        assert!(left(vec![summary("p", &["new"])]));
+        assert!(!left(vec![summary("p", &["new", "OLD"])]));
+        // 別の企画へ移したリポジトリは、そちらの取得で新しくなり続ける。
+        assert!(!left(vec![summary("p", &["new"]), summary("q", &["old"])]));
+        // 企画かリポジトリの一覧が分からなければ決めない。
+        assert!(!left(vec![summary("p", &[])]));
+        assert!(!left(vec![]));
     }
 
     #[test]
@@ -2253,6 +2317,29 @@ mod tests {
         state.open_attention.clear();
         world.plan(&mut watch, &state, at(4400));
         assert_eq!(watch.left_behind(at(4400)), left);
+    }
+
+    /// 計測の結果を採るかの問い（#205）は、作業を待たせないので、取り残しを隠さない。
+    #[test]
+    fn a_measurement_ask_does_not_hide_a_left_track() {
+        let left_with = |id: &str| {
+            let mut ask = attention(id, at(0));
+            ask.session = Some(SessionId("s1".into()));
+            let state = StoredState {
+                tracks: vec![track("a", Column::InProgress, 1)],
+                sessions: vec![session("s1", SessionState::Idle)],
+                bindings: vec![bind("s1", "a")],
+                open_attention: vec![ask],
+                ..StoredState::default()
+            };
+            let world = World::new();
+            let mut watch = StallWatch::default();
+            world.plan(&mut watch, &state, at(0));
+            world.plan(&mut watch, &state, at(3600));
+            watch.left_behind(at(3600)).len()
+        };
+        assert_eq!(left_with("measurement:track:0a:a"), 1);
+        assert_eq!(left_with("fix-loop:o:r:1:abc"), 0);
     }
 
     #[test]

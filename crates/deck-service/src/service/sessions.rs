@@ -509,6 +509,7 @@ impl Service {
             super::harness::apply_harness(&mut spec, &harness);
             used.push(harness.used);
         }
+        self.apply_work_autonomy(&mut spec, &targets)?;
         let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
         stamp.model_source = model_source;
         let started = runtime.start(spec).map_err(agent_error)?;

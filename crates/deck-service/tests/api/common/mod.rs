@@ -61,6 +61,8 @@ pub struct RuntimeState {
     pub hosts: HashMap<SessionId, HostId>,
     /// 閉じたときに出す出来事（本物の CLI が閉じるときに権限の確認を取り下げるのを真似る）。
     pub on_close: HashMap<SessionId, Vec<DeckEvent>>,
+    /// 権限の確認に答えたときに、続けて出す出来事（答えの途中でほかの状態が変わる場合の代わり）。
+    pub on_permission: Vec<DeckEvent>,
     /// 次の取り出しで渡す実行の記録（#160）。
     pub spans: Vec<TraceSpan>,
 }
@@ -149,6 +151,8 @@ impl AgentRuntime for TestRuntime {
                 resolved_at: at(T0),
                 resolution,
             }));
+        let changes = std::mem::take(&mut state.on_permission);
+        state.pending.extend(changes);
         Ok(())
     }
 
@@ -328,6 +332,7 @@ pub fn permission(id: &str, session: &str) -> AttentionItem {
         input_preview: "{}".into(),
         truncation: None,
         blocked_path: None,
+        approval: None,
     });
     item
 }
@@ -353,6 +358,7 @@ pub fn attention(id: &str, kind: AttentionKind) -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: None,
@@ -619,6 +625,30 @@ pub fn harness_with_models(
     gh_accounts: GhAccounts,
     models: DefaultModels,
 ) -> Harness {
+    harness_over(
+        store,
+        dots_dir,
+        work_folders,
+        idle_stop_secs,
+        devices,
+        gh_accounts,
+        models,
+        None,
+    )
+}
+
+/// `process` を渡すと、`TestRuntime` の代わりにその実行環境で動かす（偽の `claude` を本当に起動する試験）。
+#[allow(clippy::too_many_arguments)]
+fn harness_over(
+    store: impl DeckStore + 'static,
+    dots_dir: Option<PathBuf>,
+    work_folders: bool,
+    idle_stop_secs: Option<u32>,
+    devices: Devices,
+    gh_accounts: GhAccounts,
+    models: DefaultModels,
+    process: Option<Box<dyn AgentRuntime>>,
+) -> Harness {
     let runtime = TestRuntime::default();
     let agents = SharedAgents::default();
     let clock = Arc::new(TestClock(AtomicI64::new(T0)));
@@ -650,9 +680,10 @@ pub fn harness_with_models(
     let github = TestGitHub::default();
     let drafter = FakeIdeaDrafter::default();
     let picker = deck_agent::FakeWeeklyPicker::default();
-    let process: Box<dyn AgentRuntime> = match idle_stop_secs {
-        None => Box::new(runtime.clone()),
-        Some(secs) => {
+    let process: Box<dyn AgentRuntime> = match (process, idle_stop_secs) {
+        (Some(process), _) => process,
+        (None, None) => Box::new(runtime.clone()),
+        (None, Some(secs)) => {
             let limits = PoolLimits {
                 max_live_processes: None,
                 idle_stop_secs: Some(secs),
@@ -726,6 +757,22 @@ pub fn harness_with_models(
         drafter,
         picker,
     }
+}
+
+/// `process` の実行環境で動かす Harness。
+pub fn harness_on(process: Box<dyn AgentRuntime>) -> Harness {
+    let harness = harness_over(
+        MemoryStore::default(),
+        None,
+        false,
+        None,
+        Devices::none(),
+        GhAccounts::default(),
+        DefaultModels::default(),
+        Some(process),
+    );
+    harness.service.poll_works().unwrap();
+    harness
 }
 
 /// 企画と作業を取り込んだ状態。
@@ -1092,6 +1139,7 @@ pub async fn answer(h: &Harness, id: &AttentionId, answer: AttentionAnswer, k: &
     let request = AnswerRequest {
         answer,
         idempotency_key: key(k),
+        approval: None,
     };
     h.post(&format!("/v2/attention/{}/answer", id.0), &request)
         .await

@@ -60,7 +60,7 @@ deck-cli attention answer --id <ID> --text "来週にする"      # 文で答え
 deck-cli attention answer --id <ID> --allow once            # 権限の確認を許可（always は、このセッションでは以後も）
 deck-cli attention answer --id <ID> --deny "本番には触らない" # 権限の確認を拒否
 deck-cli attention answer --id <ID> --dismiss ""            # 答えずに閉じる（権限の確認には使えない）
-deck-cli attention stats [--utc-offset +09:00]              # 注意の予算と材料不足の割合
+deck-cli attention stats [--utc-offset +09:00]              # 注意の予算と材料不足の割合・出し手ごとの材料の質
 deck-cli attention calibration [--weeks 8] [--project <企画のID>]  # 答え合わせの的中率と取りこぼし率を週ごとに
 deck-cli attention limits                                   # 企画ごとの上限と1日の目安、いま止めている企画
 deck-cli attention limits set --project <企画のID> --limit 5 --daily 8  # 上限と目安を決める
@@ -68,7 +68,7 @@ deck-cli attention limits set --project <企画のID> --clear  # 設定を消し
 ```
 
 - 答えは `--choice`・`--text`・`--allow`・`--deny`・`--dismiss` のどれか1つです。送る前に状態を取り直し、もう閉じた判断待ちには送りません。
-- `attention stats` は `GET /v2/attention-stats` を読みます。開いている数・いちばん古い待ち・今日答えた数（[注意の予算](observability.md#判断待ちが多いときの止め272②)）と、材料不足の割合（[判断待ちと答え方](attention.md)）です。「今日」の区切りは `--utc-offset` で決め、省くとこの機械の時差（`date +%z`）を使います。
+- `attention stats` は `GET /v2/attention-stats` を読みます。開いている数・いちばん古い待ち・今日答えた数（[注意の予算](observability.md#判断待ちが多いときの止め272②)）と、材料不足の割合（[判断待ちと答え方](attention.md)）、出し手ごとの材料の質（[答えたあとの「材料が足りなかった」](attention.md#答えたあとの材料が足りなかった226)）です。「今日」の区切りは `--utc-offset` で決め、省くとこの機械の時差（`date +%z`）を使います。
 - `attention calibration` は `GET /v2/calibration-stats`（#216②）を読みます。直近の週ごと（既定は4週）と企画ごとに、採用と見送りの当たり・外れ・答えなし・待ちと、的中率・取りこぼし率を出します。数え方は[答え合わせの集計](attention.md#答え合わせの集計216②)です。`--json` は API の型をそのまま出します。
 - `attention limits` は `GET /v2/attention-limits`（#272）を読みます。企画ごとの上限（開いている判断待ちがこの数以上なら、新しい作業の始まりを止める。設定のない企画は既定の 10）と1日の目安（今は表示と記録だけ）、いま上限に届いて止めている企画です。
 - `attention limits set` は `POST /v2/attention-limits` に送ります。`--limit` を省くと上限は既定、`--daily` を省くと目安なしで、どちらも 1 以上です。両方を省くと設定が消えるので、うっかり消さないよう、消すときは `--clear` を付けます。ほかの書き込みと同じく `--key` で送り直せます。
@@ -181,7 +181,7 @@ deck-cli measurement results [--track <Track の ID>]   # 残した結果と判�
 - **捨てる：** 式を満たさない。誤差の幅を超えていない・目標に届いていない、の理由も残す。
 - **人が決める：** 式では決められない。契約が付いていない、契約を決める（付け直す）前に計っている、値の数が契約の seed の数と違う、のどれか。
 
-判定は記録だけで、コードや Track には何もしません。「人が決める」も今は一覧に出すだけで、判断待ちにはなりません。結果には残したときの契約の写しが付くので、あとで契約を変えても外しても、前の結果と判定は変わりません。同じ候補を計り直したら、別の結果として並びます。計った時刻は `--measured-at`（省けば今）、計った人は送った側の申告です。記録は `<data_dir>/measurement-results.jsonl` に1件1行で足します（合わせて 8 MB まで。超えたら断り、古い結果は消しません）。Idea から Track に写った契約は、写した時刻が決めた時刻になるので、それより前の `--measured-at` を付けた結果は「人が決める」になります。
+判定は記録だけで、コードや Track には何もしません。「人が決める」は、採るか捨てるかを聞く判断待ちに出します（期限なし。推す案は付けない）。答えは結果に添えて出し（`ask`）、判定の「人が決める」は変えません。同じ候補を計り直したとき、Track が Done になったかしまわれたとき、Idea を消したときは、答えを待っている判断待ちを閉じます。この判断待ちは、企画の判断待ちの上限と、止まりの見張りの「利用者の答え待ち」には数えません。答えも記録だけなので、窓口（Duet・Muse）からも答えられます。判断待ちに出せなかったときは、結果を残したまま失敗を返すので、同じ `--key` で送り直すと判断待ちだけを出し直します。同じ結果は、画面の作業の詳細と Idea の詳細の「計測の契約」を開いたときにも新しい順に出し、[書き出し](export.md)にも入ります。結果には残したときの契約の写しが付くので、あとで契約を変えても外しても、前の結果と判定は変わりません。同じ候補を計り直したら、別の結果として並びます。計った時刻は `--measured-at`（省けば今）、計った人は送った側の申告です。記録は `<data_dir>/measurement-results.jsonl` に1件1行で足します（合わせて 8 MB まで。超えたら断り、古い結果は消しません）。Idea から Track に写った契約は、写した時刻が決めた時刻になるので、それより前の `--measured-at` を付けた結果は「人が決める」になります。
 
 ## マージキュー（queue）
 
@@ -263,7 +263,7 @@ Deck の側が作業のセッションや bot に使わせる MCP サーバー�
 deck-cli perf [--days 7]  # 日数は既定 7、上限 30
 ```
 
-`GET /v2/perf` を読み、Web の画面の操作ごとの p50・p95・最大を、p95 の目標を超えたものから並べます。20 回に満たない操作は「回数が少ない」とだけ出します。目標の値は `crates/deck-cli/src/perf.rs` と Web の `crates/deck-web/src/perf_budget.rs` の両方にあるので、変えるときは両方を変えます（`--json` には目標は入りません）。
+`GET /v2/perf` を読み、Web の画面の操作ごとの p50・p95・最大を、p95 の目標を超えたものから並べます。20 回に満たない操作は「回数が少ない」とだけ出します。目標の値は `crates/deck-api/src/perf.rs` の1か所にあり、Web の画面と週に1回の見張りも同じ値を読みます（`--json` には目標は入りません）。
 
 ## 検索の記録（search-stats）
 
@@ -329,7 +329,7 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 |---|---|---|
 | `attention list` | `AttentionItem` の配列（`schema/api/AttentionItem.schema.json`） | `id`・`kind`・`status`・`ask`・`options`・`recommended`・`created_at`・`deadline`・`risk` |
 | `attention answer` | 答えたあとの `AttentionItem` | 同上（`answer`・`resolved_at` が入る） |
-| `attention stats` | `AttentionStats`（`schema/api/AttentionStats.schema.json`） | `budget`・`tiers`・`kinds`・`packets`・`closed_counted`・`generated_at` |
+| `attention stats` | `AttentionStats`（`schema/api/AttentionStats.schema.json`） | `budget`・`tiers`・`kinds`・`packets`・`material`・`closed_counted`・`generated_at` |
 | `attention limits`・`attention limits set` | `AttentionLimits` | `default_hold_limit`・`limits`（`project`・`hold_limit`・`daily_target`・`updated_at`）・`held`（`project`・`open`・`limit`・`since`） |
 | `track list` | `TrackCard` の配列 | `track`・`open_attention`・`pr`・`lane_lock`・`sessions`・`display` |
 | `track show` | `TrackCard` 1つ | 同上 |
@@ -347,7 +347,7 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 | `time-use` | `TimeUseReport` | `since`・`until`・`project`・`rows`（`track`・`project`・`title`・`todo_secs`・`in_progress_secs`・`preview_secs`・`blocked_secs`・`waiting_secs`・`attention_opened`）・`decisions`（`attention`・`project`・`track`・`ask`・`first_seen_at`・`answered_at`・`human_secs`）・`decisions_unknown` |
 | `measurement list` | `MeasurementContractList` | `items`（`target`・`contract`・`fixed_at`） |
 | `measurement set` | 付けた `AttachedMeasurement` | `target`・`contract`・`fixed_at` |
-| `measurement record` | 残した `MeasurementResult` | `target`・`candidate`・`samples`・`value`（平均）・`measured_at`・`measured_by`・`recorded_at`・`contract`（そのときの `AttachedMeasurement`）・`verdict`（`accept`・`reject`・`exception`）・`reasons` |
+| `measurement record` | 残した `MeasurementResult` | `target`・`candidate`・`samples`・`value`（平均）・`measured_at`・`measured_by`・`recorded_at`・`contract`（そのときの `AttachedMeasurement`）・`verdict`（`accept`・`reject`・`exception`）・`reasons`・`ask`（`results` だけ。`exception` を聞いた判断待ちの `attention`・`status` と、答えの `decided`・`resolved_at`） |
 | `measurement results` | `MeasurementResultList` | `items`（同上）・`unreadable` |
 | `queue list` | `MergeQueueEntry` の配列（並べた順） | `id`・`project`・`pr`・`title`・`base`・`state`・`position`・`updated_at`・`message` |
 | `queue move`・`queue remove` | 動かした・外した `MergeQueueEntry` | 同上 |

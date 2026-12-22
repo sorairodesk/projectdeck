@@ -114,6 +114,10 @@ public enum QueuedAnswerOutcome: Sendable, Equatable {
         if RollbackGate.needsRollback(error) {
             return .rollbackNeeded
         }
+        if ApprovalRefusal.asksFreshAnswer(error) {
+            // 残すと自動で送り直してしまう。外して、答え直してもらう（判断待ちは開いたまま）。
+            return .rejected(reason: ApprovalRefusal.freshAnswerText)
+        }
         guard let error = error as? DeckClientError, case .api(let api) = error else {
             // 届かない・HTTP の失敗・読めない応答・トークンの誤りは、直れば送れるので残す。
             return .retryLater

@@ -206,13 +206,36 @@ fn short(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
+/// 差し戻したレビューと、その節目の鍵。題か本文だけを直した同じ head をまた差し戻したら
+/// （[`super::reread`]）、2回目からは鍵に回数を付け、新しい理由も知らせる。1回目の鍵は前の版と同じにする
+/// （知らせ済みの節目を、版を替えたときに送り直さないため）。
+pub(super) fn declined_reviews(state: &StoredState) -> Vec<(String, &PrReview)> {
+    let mut times: HashMap<String, u32> = HashMap::new();
+    state
+        .pr_reviews
+        .iter()
+        .filter(|review| review.state == PrReviewState::Declined)
+        .map(|review| {
+            let first = format!(
+                "review-declined:{}:{}",
+                repo_key(&review.pr),
+                review.head_sha
+            );
+            let count = times.entry(first.clone()).or_default();
+            *count += 1;
+            let key = match *count {
+                1 => first,
+                n => format!("{first}:{n}"),
+            };
+            (key, review)
+        })
+        .collect()
+}
+
 /// 今の状態にある節目を、まだ知らせたかを問わずに全部挙げる。
 pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
     let mut notices = Vec::new();
-    for review in &state.pr_reviews {
-        if review.state != PrReviewState::Declined {
-            continue;
-        }
+    for (key, review) in declined_reviews(state) {
         // テストの対応表（#251）は記録に残すだけで、作業セッションには送らない。
         let reason = review
             .review
@@ -220,15 +243,16 @@ pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
             .map(super::test_map::without_table)
             .unwrap_or("（理由の記録なし）");
         notices.push(PrNotice {
-            key: format!("review-declined:{}:{}", repo_key(&review.pr), review.head_sha),
+            key,
             project: review.project.clone(),
             target: NoticeTarget::Pr(review.pr.clone()),
             text: format!(
                 "{PR_NOTICE}PR #{}（head {}）は、独立レビューで差し戻されました。下の <reason> の直す点を\
-                 確かめて直し、push してください。新しい head はもう一度レビューされます。<reason> に\
+                 確かめて直し、push してください。題か本文だけを直せばよいものなら、push は要りません（Deck が\
+                 同じ head を読み直します）。<reason> に\
                  「再現:」があれば、先にそのテストを足して（コマンドなら動かして）今のコードで失敗することを\
                  確かめてから直してください。再現しなければ直さずに、そのことと試した結果を PR の本文に書いて\
-                 push してください。\n\n{}",
+                 ください。\n\n{}",
                 review.pr.number().0,
                 short(&review.head_sha),
                 data_block(&[
@@ -1058,6 +1082,7 @@ mod tests {
                 judgment: None,
                 entry: None,
                 message: None,
+                text_print: None,
                 started_at: now,
                 updated_at: now,
             }],

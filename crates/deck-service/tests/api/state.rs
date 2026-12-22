@@ -693,6 +693,7 @@ async fn runs_on_the_sqlite_store() {
             text: "はい".into(),
         }),
         idempotency_key: key("a"),
+        approval: None,
     };
     let item: AttentionItem = read(h.post("/v2/attention/q/answer", &answer).await).await;
     assert_eq!(item.status, AttentionStatus::Answered);
@@ -812,21 +813,24 @@ async fn works_fetched_in_part_are_recorded_and_the_source_reports_the_rest() {
     assert_eq!(before.works.len(), 2);
     {
         let mut works = h.works.lock().unwrap();
-        // #1 は取れて列が変わり、#2 は取れなかった。
-        works.works = vec![work_summary(1, Column::InProgress)];
+        // #1 は取れて題名が変わり、#2 は取れなかった（出す列は Track の列なので、題名で見分ける）。
+        works.works = vec![WorkSummary {
+            title: "W（新）".into(),
+            ..work_summary(1, Column::InProgress)
+        }];
         works.works_problem = Some(SourceError::Failed("企画「Side」: HTTP 502".into()));
     }
     h.service.poll_works().unwrap();
     let partial = h.state().await;
-    let column = |number: u32| {
+    let title = |number: u32| {
         partial
             .works
             .iter()
             .find(|w| w.work.issue.0 == number)
-            .map(|w| w.column)
+            .map(|w| w.title.as_str())
     };
-    assert_eq!(column(1), Some(Column::InProgress));
-    assert_eq!(column(2), Some(Column::Todo));
+    assert_eq!(title(1), Some("W（新）"));
+    assert_eq!(title(2), Some("W"));
     assert_eq!(partial.sources[0].state, FetchState::Failed);
     assert_eq!(
         partial.sources[0].last_success_at,

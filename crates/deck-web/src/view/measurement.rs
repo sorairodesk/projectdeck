@@ -3,13 +3,20 @@
 //!
 //! 契約の一覧は画面（看板か Idea の一覧）を開いたときに1回だけ読み、[`MeasurementIndex`] として配る。
 //! 付ける・外すが通ったら、その一覧を書き換えて、札と欄を合わせる。
+//!
+//! 候補ごとの結果は、欄を開いたときに読む（看板を開くたびには読まない）。結果の契約の写しを今の契約と
+//! 比べるので、契約の一覧も一緒に読み直す。
 
-use deck_api::{AttachedMeasurement, MeasurementTarget};
+use deck_api::{
+    AttachedMeasurement, AttentionStatus, MeasurementResult, MeasurementResultList,
+    MeasurementTarget,
+};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::measurement::{self as m, ContractForm};
+use crate::route;
 use crate::view::time::local_time;
 
 /// 付いている契約の一覧。読み終わるまでは `None`。読めなかったときは理由。
@@ -17,6 +24,8 @@ use crate::view::time::local_time;
 pub struct MeasurementIndex {
     items: RwSignal<Option<Vec<AttachedMeasurement>>>,
     error: RwSignal<Option<String>>,
+    /// この画面で付けた・外した回数。読み直しの間に変わったら、古い応答を捨てる。
+    edits: RwSignal<u32>,
 }
 
 impl MeasurementIndex {
@@ -25,21 +34,29 @@ impl MeasurementIndex {
         let index = MeasurementIndex {
             items: RwSignal::new(None),
             error: RwSignal::new(None),
+            edits: RwSignal::new(0),
         };
-        spawn_local(async move {
-            match client::fetch_measurement_contracts().await {
-                Ok(list) => {
-                    index.items.try_set(Some(list.items));
-                }
-                Err(failed) => {
-                    index
-                        .error
-                        .try_set(Some(format!("計測の契約を取得できません：{failed}")));
-                }
-            }
-        });
+        spawn_local(index.load());
         provide_context(index);
         index
+    }
+
+    async fn load(self) {
+        let edits = self.edits.try_get_untracked();
+        let read = client::fetch_measurement_contracts().await;
+        if self.edits.try_get_untracked() != edits {
+            return;
+        }
+        match read {
+            Ok(list) => {
+                self.items.try_set(Some(list.items));
+                self.error.try_set(None);
+            }
+            Err(failed) => {
+                self.error
+                    .try_set(Some(format!("計測の契約を取得できません：{failed}")));
+            }
+        }
     }
 
     fn get(self, target: &MeasurementTarget) -> Option<AttachedMeasurement> {
@@ -47,7 +64,14 @@ impl MeasurementIndex {
             .with(|items| m::attached_to(items.as_deref()?, target).cloned())
     }
 
+    /// 付ける・外すが通った。サービスに届いたので、前の読み直しの失敗は消す。
+    fn edited(self) {
+        self.edits.update(|n| *n += 1);
+        self.error.set(None);
+    }
+
     fn put(self, attached: AttachedMeasurement) {
+        self.edited();
         self.items.update(|items| {
             let items = items.get_or_insert_with(Vec::new);
             items.retain(|item| item.target != attached.target);
@@ -56,6 +80,7 @@ impl MeasurementIndex {
     }
 
     fn drop_target(self, target: &MeasurementTarget) {
+        self.edited();
         self.items.update(|items| {
             if let Some(items) = items {
                 items.retain(|item| &item.target != target);
@@ -83,10 +108,40 @@ pub fn MeasurementPanel(target: MeasurementTarget) -> impl IntoView {
     let index = use_context::<MeasurementIndex>().unwrap_or_else(MeasurementIndex::provide);
     let target = StoredValue::new(target);
     let attached = Memo::new(move |_| target.with_value(|t| index.get(t)));
+    // 読み直すたびに欄を作り直すと、書いている途中の入力欄から焦点が外れる。読めたかどうかだけを見る。
+    let loaded = Memo::new(move |_| index.items.with(Option::is_some));
     let editing = RwSignal::new(false);
     let confirming = RwSignal::new(false);
     let busy = RwSignal::new(false);
     let problems = RwSignal::new(Vec::<String>::new());
+    let results = RwSignal::new(None::<MeasurementResultList>);
+    let results_error = RwSignal::new(None::<String>);
+    let reading = RwSignal::new(false);
+
+    let open = move |ev: leptos::ev::Event| {
+        let details = event_target::<leptos::web_sys::HtmlElement>(&ev);
+        if !details.has_attribute("open") || reading.get_untracked() {
+            return;
+        }
+        reading.set(true);
+        spawn_local(async move {
+            index.load().await;
+            let Some(target) = target.try_get_value() else {
+                return;
+            };
+            match client::fetch_measurement_results(&target).await {
+                Ok(mut list) => {
+                    list.items = m::newest_first(list.items);
+                    results.try_set(Some(list));
+                    results_error.try_set(None);
+                }
+                Err(failed) => {
+                    results_error.try_set(Some(m::results_failed(&failed.to_string())));
+                }
+            }
+            reading.try_set(false);
+        });
+    };
 
     let form = ContractForm::blank();
     let metric = RwSignal::new(form.metric);
@@ -273,14 +328,14 @@ pub fn MeasurementPanel(target: MeasurementTarget) -> impl IntoView {
         MeasurementTarget::Track(id) => format!("track-{}", id.0),
     });
     view! {
-        <details class="fold" data-ui="measurement" data-ui-key=key>
+        <details class="fold" data-ui="measurement" data-ui-key=key on:toggle=open>
             <summary>{summary}</summary>
             {move || index.error.get().map(|e| view! { <p class="notice notice-error">{e}</p> })}
             {move || {
-                let loaded = index.items.with(Option::is_some) || index.error.with(Option::is_some);
-                (!loaded).then(|| view! { <p class="weak">"読み込み中…"</p> })
+                let done = loaded.get() || index.error.with(Option::is_some);
+                (!done).then(|| view! { <p class="weak">"読み込み中…"</p> })
             }}
-            {move || index.items.with(Option::is_some).then(|| view! { {shown} {edit} })}
+            {move || loaded.get().then(|| view! { {shown} {edit} })}
             {move || {
                 let found = problems.get();
                 (!found.is_empty()).then(|| view! {
@@ -289,7 +344,94 @@ pub fn MeasurementPanel(target: MeasurementTarget) -> impl IntoView {
                     </ul>
                 })
             }}
+            <MeasurementResults index=index attached=attached results=results error=results_error />
         </details>
+    }
+}
+
+/// 契約の下に出す、候補ごとの結果の一覧。
+#[component]
+fn MeasurementResults(
+    index: MeasurementIndex,
+    attached: Memo<Option<AttachedMeasurement>>,
+    results: RwSignal<Option<MeasurementResultList>>,
+    error: RwSignal<Option<String>>,
+) -> impl IntoView {
+    let all = RwSignal::new(false);
+    // ボタンは一覧の外に置く。一覧と一緒に作り直すと、押したときに焦点が外れる。
+    let more = Memo::new(move |_| {
+        let len = results.with(|r| r.as_ref().map_or(0, |list| list.items.len()));
+        len.saturating_sub(m::RESULTS_SHOWN)
+    });
+    let list = move || {
+        results.with(|results| {
+            let list = results.as_ref()?;
+            let shown = match all.get() {
+                true => list.items.len(),
+                false => m::RESULTS_SHOWN,
+            };
+            // 契約の一覧を読めないときは、今の契約が分からないので比べない。
+            let known = index.error.with(Option::is_none);
+            let rows = attached.with(|now| {
+                let row = |result: &MeasurementResult| {
+                    let note = known.then(|| m::contract_note(result, now.as_ref()));
+                    result_row(result, note.flatten())
+                };
+                list.items.iter().take(shown).map(row).collect_view()
+            });
+            Some(view! {
+                <p class="measurement-results-heading">{m::results_heading(list)}</p>
+                {m::unreadable_note(list).map(|note| view! { <p class="notice notice-amber">{note}</p> })}
+                {(!list.items.is_empty()).then(|| view! { <ul class="measurement-results-list">{rows}</ul> })}
+            })
+        })
+    };
+    view! {
+        <div class="measurement-results" role="group" aria-label="計測の結果" data-ui="measurement-results">
+            {move || error.get().map(|e| view! { <p class="notice notice-error" role="alert">{e}</p> })}
+            {move || {
+                let waiting = results.with(Option::is_none) && error.with(Option::is_none);
+                waiting.then(|| view! { <p class="weak">"計測の結果を読み込み中…"</p> })
+            }}
+            {list}
+            {move || (more.get() > 0).then(|| view! {
+                <button
+                    type="button"
+                    aria-expanded=move || all.get().to_string()
+                    on:click=move |_| all.update(|all| *all = !*all)
+                    data-ui="measurement-results-all"
+                >
+                    {move || match all.get() {
+                        true => format!("計測の結果を新しい {} 件だけにする", m::RESULTS_SHOWN),
+                        false => format!("計測の結果をすべて出す（ほかに {} 件）", more.get()),
+                    }}
+                </button>
+            })}
+        </div>
+    }
+}
+
+/// 結果の1件。「人が決める」は、印と枠と太字でほかの判定と見分けられるようにする。
+fn result_row(result: &MeasurementResult, note: Option<String>) -> impl IntoView + use<> {
+    let (mark, name) = m::verdict_label(result.verdict);
+    let line = m::result_line(result, &local_time(result.measured_at));
+    let ask = result.ask.as_ref();
+    let answered = ask.and_then(|ask| ask.resolved_at).map(local_time);
+    let answer = m::answer_line(result, &answered.unwrap_or_default());
+    let waiting = ask.filter(|ask| ask.status == AttentionStatus::Open);
+    let href = waiting.map(|ask| route::attention_href(&ask.attention));
+    view! {
+        <li class=m::result_class(result) data-ui="measurement-result">
+            <p class="measurement-result-head">
+                <span class="chip"><span aria-hidden="true">{mark}</span>{format!(" {name}")}</span>
+                <span class="measurement-candidate">{result.candidate.clone()}</span>
+            </p>
+            <p class="meta">{line}</p>
+            {m::reasons_line(result).map(|line| view! { <p class="meta">{line}</p> })}
+            {note.map(|note| view! { <p class="meta">{note}</p> })}
+            {answer.map(|line| view! { <p class="meta">{line}</p> })}
+            {href.map(|href| view! { <p class="meta"><a href=href data-ui="measurement-ask">"判断待ちで答える"</a></p> })}
+        </li>
     }
 }
 

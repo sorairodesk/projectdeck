@@ -13,8 +13,8 @@
 //! 作業には何も増えない）。
 //!
 //! 候補を測るたびに結果を1件残す（[`MeasurementResult`]）。残すときに契約の判定の式に当て、採る・
-//! 捨てる・人が決める、を理由と一緒に付ける。判定は記録だけで、コードや Track には何もしない。
-//! 「人が決める」を判断待ちに出すのは次の段で行う。
+//! 捨てる・人が決める、を理由と一緒に付ける。「人が決める」は利用者の判断待ちに出し、答えを結果に
+//! 添えて読めるようにする（[`MeasurementAsk`]）。判定も答えも記録だけで、コードや Track には何もしない。
 //!
 //! 付けた契約の読み書きは今は Web 版と CLI だけが使うので、[`MeasurementTarget`] から下の型は Swift に
 //! 書き出さず（typeshare なし）、ルートも [`crate::Route`] に入れない。パスは [`measurement_paths`] に置く。
@@ -23,7 +23,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::{IdeaId, IdempotencyKey, Timestamp, TrackId};
+use crate::{AttentionId, AttentionStatus, IdeaId, IdempotencyKey, Timestamp, TrackId};
 
 /// パス。
 pub mod measurement_paths {
@@ -354,7 +354,26 @@ pub struct MeasurementResult {
     /// 採らなかった理由。採ったときは空（省く）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<MeasurementReason>,
+    /// 「人が決める」の結果を利用者に聞いた判断待ちと、その答え。一覧と書き出しを読むときに添える値で、
+    /// 結果の記録には残さない。聞いていないもの（採る・捨てると決まったもの、前の版が残したもの）は省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<MeasurementAsk>,
 }
+
+/// 計測の結果を聞いた判断待ち（[`MeasurementResult::ask`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MeasurementAsk {
+    pub attention: AttentionId,
+    pub status: AttentionStatus,
+    /// 利用者の答え（`accept` か `reject`）。まだのときと、取り下げ・計り直しで閉じたときは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided: Option<MeasurementVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<Timestamp>,
+}
+
+// 残した値は有限の数だけ（受け取るときに確かめ、JSON にも書けない）なので、等しさは反射的に扱える。
+impl Eq for MeasurementResult {}
 
 /// `GET /v2/measurement-results` の問い合わせ。どちらも省けば全部。両方は書けない。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -366,7 +385,7 @@ pub struct MeasurementResultsQuery {
 }
 
 /// `GET /v2/measurement-results` の応答。残した順。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MeasurementResultList {
     pub items: Vec<MeasurementResult>,
     /// 読めずに飛ばした行の数（書きかけの行、新しい版が書いた行）。絞っても全体の数。0 なら省く。

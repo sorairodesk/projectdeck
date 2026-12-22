@@ -424,6 +424,7 @@ async fn a_subagent_waiting_on_permission_is_not_idle_and_a_closed_notice_stays_
     let dismiss = AnswerRequest {
         answer: AttentionAnswer::Dismiss(DismissAnswer { reason: None }),
         idempotency_key: key("d"),
+        approval: None,
     };
     read::<AttentionItem>(
         h.post(&format!("/v2/attention/{}/answer", open[0].id.0), &dismiss)

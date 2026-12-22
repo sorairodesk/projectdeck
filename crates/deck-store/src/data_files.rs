@@ -49,6 +49,10 @@ pub const DATA_FILES: &[&str] = &[
     "measurement-contracts.json",
     // 候補ごとの計測の結果と判定（#205）。計ったときの契約の写しつきで、ほかから作り直せない。
     "measurement-results.jsonl",
+    // 答えたあとの「材料が足りなかった」の印と、`ask_user` を差し戻した記録（#226）。
+    "attention-feedback.json",
+    // Idea の一括の判定（#163）と、その費用。費用の台帳が読み、ほかから作り直せない。
+    "idea-judgments.json",
     // 検索の質の記録（#218）。探した語と開いたかの記録で、ほかから作り直せない。
     "search-log.jsonl",
     // 窓口（Duet・Muse など）のトークンの指紋と便り（`service/cloud/gateway.rs`、cloud.json の横）。
@@ -60,6 +64,7 @@ pub const DATA_FILES: &[&str] = &[
     // 窓口から読んでよい企画と、だれがいつ変えたかの記録（#646、`service/cloud/reads.rs`、cloud.json の
     // 横）。利用者が決めたもので、ほかから作り直せない（なくすと、どの企画も窓口に中身を出さない側に戻る）。
     "gateway-reads.json",
+    "gateway-answers.json",
     // MCP サーバーの一覧（#88）。画面で足したもので、ほかから作り直せない。
     "mcp-servers.json",
     // 判断待ちの通知（ntfy）の、画面で変えた設定（#355）。

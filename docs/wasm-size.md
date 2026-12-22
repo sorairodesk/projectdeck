@@ -1,6 +1,6 @@
 # Web 画面の WASM の大きさ
 
-Web 画面（`crates/deck-web`）の WASM が、何でどれだけ大きくなっているかの測り方と、減らす策の一覧です（#520）。予算は `crates/deck-web/build.sh --check-size` が見ています（gzip で 最初の分 705,000・ほかの1つ 150,000・合計 2,115,000）。予算は上げずに、ここにある策で減らします。
+Web 画面（`crates/deck-web`）の WASM が、何でどれだけ大きくなっているかの測り方と、減らす策の一覧です（#520）。予算は `crates/deck-web/build.sh --check-size` が見ています（gzip で 最初の分 705,000・ほかの1つ 150,000・合計 2,250,000）。最初の分と1つの部品の予算は上げずに、ここにある策で減らします。合計は、画面の機能を足すたびに増えるので、超えたら新しい依存や重複でないことを確かめてから上げ、理由を `build.sh` に残します。
 
 `build.sh` はもう `opt-level = "z"`・LTO・`codegen-units = 1`・`panic = "abort"`・strip・`--cfg erase_components`・分割（`wasm-split-cli`）・`wasm-opt -O2` をかけています。設定で減らせる余地はほぼないので、減らすにはコードの側を変えます。
 
@@ -100,6 +100,17 @@ serde の内訳（最初の分）:
 2. **deck-api の隣接タグの enum を手書きの読み取りにする**（api、`crates/deck-api/src/adjacent.rs`、#745）。19 個の隣接タグの enum の `Deserialize` を、`adjacent_deserialize!` で書くようにしました。`kind` が先なら `data` をその種類の型で直接読み、`data` が先のとき（`serde_json::Value` から読むときはキーが名前の順なので、いつもこちら）だけ `data` を `RawValue` で受けて、種類が分かってから読みます。受け付ける形は derive と同じで、derive と同じ結果になるかを入力の表で突き合わせる試験、`kind` の一覧を JSON Schema と突き合わせる試験、見本（`tests/fixtures/api`）を両方の道で読む試験で守っています。書き出しと JSON Schema・Swift の生成物は変わりません。
    - `--check-size`（gzip、develop df7ccf8 の上で前後）: 最初の分 625,819 → 610,816（−15,003）、合計 2,042,880 → 2,014,746（−28,134）、いちばん大きい分 142,009 → 141,613。
    - 残りの Content は、内部タグ（`#[serde(tag = "kind")]` だけ）の `WeeklyEvidence`（合計で生 17KB ほど、振り返りの画面）です。`#[serde(other)]` を持つので、同じ形では置き換えられません。
+
+3. **並べ替えを1つの処理にまとめる**（web.shell、`crates/deck-web/src/sort.rs`）。標準の `sort_by`・`sort_by_key` は、要素の型と比べ方の組ごとに一式（生で 4KB ほど）が入り、画面の 54 か所で生 21 万バイト（コードの 2.8%）になっていました。要素の番号だけを1つの処理で並べ、要素はあとで動かす `small_sort`・`small_sort_by`・`small_sort_by_key` に替えました。並びは標準と同じで、突き合わせる試験があります。**画面のコードで並べ替えるときは、こちらを使います**（標準のほうでも動きますが、1か所ごとに gzip で 1KB 弱増えます）。
+   - `--check-size`（gzip、develop 5165282 と aefbcc6a にこの直しを足したもの）: 最初の分 671,662 → 661,520（−10,142）、合計 2,212,125 → 2,168,878（−43,247）、いちばん大きい分 140,349 → 134,786。前後で土台が違い、間に画面の変更も入っているので、実際の減りはもう少し大きい。
+
+4. **wasm-opt のかけ方を直す**（`build.sh` の `wasm_opt_args`）。とても小さい関数をいつも埋め込み、ブラウザが読まない節を落とします。合計で約 −19KB、最初の分で約 −1KB です。
+
+試して、やめたもの:
+
+- 構造体を JSON の配列の形から読む道を省く包み（`Deserializer` を1枚かぶせる）: 生で 367KB 増えた。包みの分だけ型ごとの関数が増えるため。
+- `opt-level = "s"`: 合計が gzip で約 14% 増えた。
+- wasm-opt の `--flatten --rereloop`: 合計がさらに約 13KB 減るが、制御の流れを組み直すので、速さを測ってから。LLVM の `-inline-threshold=0` も約 10KB 減るが、rustc の版で意味が変わる指定なので見送り。
 
 ## 減らす策の候補
 

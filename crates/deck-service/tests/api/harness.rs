@@ -300,9 +300,15 @@ async fn a_picked_harness_layers_onto_work_launches_without_touching_the_core() 
     let source = |response: &SessionResponse| response.launches.last().and_then(|s| s.model_source);
     assert_eq!(source(&plain), Some(ModelSource::RoleDefault));
     assert_eq!(source(&started), Some(ModelSource::Harness));
-    let core = core_args(&default);
+    // 必ず聞く操作（`--settings`）は権限のモードで決まるので、モードをそろえて比べる（#842）。
+    let core = core_args(&LaunchSpec {
+        permission_mode: layered.permission_mode.clone(),
+        ..default.clone()
+    });
     for flag in [
         "--permission-prompt-tool",
+        "--allowedTools",
+        "--settings",
         "--disallowedTools",
         "--input-format",
     ] {

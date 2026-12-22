@@ -25,7 +25,7 @@
 
 | 場所 | 中身 |
 |---|---|
-| `config.json` | 本番の設定。`bind`・`web_dir`・`cloud_mcp.bind` は版ごとに deckctl が上書きする |
+| `config.json` | 本番の設定。`bind`・`web_dir`・`cloud_mcp.bind`・`preview.bind` は版ごとに deckctl が上書きする |
 | `entry.json` | 入口の設定（雛形 [`deploy/entry.example.json`](../deploy/entry.example.json)） |
 | `active.json` | 今の版と中継先。deckctl が書き、入口が読む |
 | `previous` | 1つ前の版の名前 |
@@ -43,6 +43,15 @@
 3. [`deploy/systemd/`](../deploy/systemd/) の2つのユニットを `~/.config/systemd/user/` に置き、`systemctl --user daemon-reload`。`deck-service@.service` の `Environment` は今の本番のユニットに合わせる。ログアウト中も動かすには `loginctl enable-linger`。
 4. 最初の版を `deckctl install` で作り、その `bin/deck-entry` を `DECK_HOME/bin/` に置く。
 5. 定期のバックアップを有効にする（[定期のバックアップ](#定期のバックアップ)）。
+
+### プレビューの入口を使うとき
+
+作っているアプリを Deck を通して見る入口（[security.md](security.md#作っているアプリのプレビューの入口任意既定は使わない)）を本番で使うには、次の2つを足します。
+
+1. `config.json` に `"preview": { "bind": "127.0.0.1:28767" }` を書く（ブラウザに見せるポートを `bind` に書く。deckctl が版の設定で枠のポートに替え、元のポートを `public_port` に残す）。https で別の名前にするときは `public_origin` を足す。
+2. `entry.json` の `listen` に、そのポートの待ち受けを足して、入口を起こし直す（例：`{ "bind": "100.64.0.1:28767", "target": "preview" }`）。
+
+次の `switch` から効きます。枠ごとのポートは、クラウドの MCP の次の番号（18783 と 18793）です。`DECK_SLOT_A`・`DECK_SLOT_B`・`DECK_CHECK` の3つ目で変えられます。入口を知らない版（`deck-service --features` に `preview-v1` を出さない）へ切り替えるときは、deckctl が版の設定から外して知らせます。そのあいだ、この入口は答えません。`rollback` はその版が前に動いたときの設定で戻すので、`preview` を書く前に動かした版へ戻したときも、次に進めるまでこの入口は答えません。
 
 ## 毎回の手順
 
@@ -99,7 +108,7 @@ deploy/deckctl rollback
 | `<data_dir>` の下 | 写すか | 理由 |
 |---|---|---|
 | `deck.sqlite3` | 写す（1） | 保存先。Online Backup API で写す |
-| `ideas/`・`icons/`・`reports/`・`thread-posts/`・`attachments/`・`ui-picks/`・`coordinators/`・`docs/`・`devices.json`・`cloud.json`・`slack-seen.json`・`run-outcomes.jsonl`・`measurement-contracts.json`・`measurement-results.jsonl`・`search-log.jsonl`・`gateway.json`・`gateway-events.json`・`gateway-reads.json`・`mcp-servers.json`・`notifications.json`・`overnight.json`・`pr-notices.json`・`incidents.jsonl`・`review-findings.jsonl`・`mcp-calls.jsonl`・`perf.jsonl`・`decision-packs.jsonl`・`claude-account-choices.json` | 写す（3） | Idea、アイコン、報告と投稿の本体、添付・ピックの画像、統括 bot の記憶、Vault（企画ごとの書類。正本は `docs/<企画 ID>/` で、SMB はそれを見せているだけ。上書きした前の中身の `docs/.history/` も写す）、端末とクラウドの MCP の状態、Slack の読んだ位置、実績の台帳、計測の契約と候補ごとの結果、検索の記録、窓口のトークンの指紋と出来事の控えと読んでよい企画、MCP サーバーの一覧、通知とおやすみモードの設定、PR の知らせ済みの印、失敗・レビュー・MCP の呼び出し・表示時間の記録、判断の控え、画面で選んだ企画の Claude アカウント。ほかから作り直せない |
+| `ideas/`・`icons/`・`reports/`・`thread-posts/`・`attachments/`・`ui-picks/`・`coordinators/`・`docs/`・`devices.json`・`cloud.json`・`slack-seen.json`・`run-outcomes.jsonl`・`measurement-contracts.json`・`measurement-results.jsonl`・`attention-feedback.json`・`idea-judgments.json`・`search-log.jsonl`・`gateway.json`・`gateway-events.json`・`gateway-reads.json`・`gateway-answers.json`・`mcp-servers.json`・`notifications.json`・`overnight.json`・`pr-notices.json`・`incidents.jsonl`・`review-findings.jsonl`・`mcp-calls.jsonl`・`perf.jsonl`・`decision-packs.jsonl`・`claude-account-choices.json` | 写す（3） | Idea、アイコン、報告と投稿の本体、添付・ピックの画像、統括 bot の記憶、Vault（企画ごとの書類。正本は `docs/<企画 ID>/` で、SMB はそれを見せているだけ。上書きした前の中身の `docs/.history/` も写す）、端末とクラウドの MCP の状態、Slack の読んだ位置、実績の台帳、計測の契約と候補ごとの結果、答えたあとの「材料が足りなかった」の印、Idea の一括の判定とその費用、検索の記録、窓口のトークンの指紋と出来事の控えと読んでよい企画と届いた答え、MCP サーバーの一覧、通知とおやすみモードの設定、PR の知らせ済みの印、失敗・レビュー・MCP の呼び出し・表示時間の記録、判断の控え、画面で選んだ企画の Claude アカウント。ほかから作り直せない |
 | `chat/`・`drafts/`・`reviews/`・`judges/` | 写さない | 使い捨ての claude の作業フォルダ。会話の記録と保存先に残る |
 | `duet-gateway/`・`duet-gateway-settings.json` | 写さない | 起動のたびに設定から書き直す |
 | `vault-index.sqlite3` | 写さない | Vault の検索の索引。`docs/` から作り直す |

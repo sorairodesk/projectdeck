@@ -10,6 +10,7 @@ use leptos::task::spawn_local;
 
 use crate::client;
 use crate::run_tally::{self, TallyPeriod, TallyRow};
+use crate::sort::SmallSort;
 use crate::view::parts::{Notice, NoticeKind, SectionTitle};
 use crate::view::time::{local_time, now};
 
@@ -74,7 +75,7 @@ pub fn RunTallyPanel(
                 .iter()
                 .map(|(id, name)| (id.clone(), name.clone()))
                 .collect();
-            list.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.0.cmp(&b.0.0)));
+            list.small_sort_by(|a, b| a.1.cmp(&b.1).then(a.0.0.cmp(&b.0.0)));
             list
         })
     });

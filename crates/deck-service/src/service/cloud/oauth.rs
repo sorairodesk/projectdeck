@@ -190,8 +190,8 @@ fn pkce_matches(verifier: &str, challenge: &str) -> bool {
     valid && same(&computed, challenge)
 }
 
-/// 見えない書式の文字（文字の向きを変えるもの・幅のないもの）。名前で前後の文を隠させない。
-fn invisible(c: char) -> bool {
+/// 見えない書式の文字（文字の向きを変えるもの・幅のないもの・タグ文字）。名前で前後の文を隠させない。
+pub(super) fn invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
@@ -202,6 +202,7 @@ fn invisible(c: char) -> bool {
             | '\u{2060}'..='\u{206F}'
             | '\u{FEFF}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
@@ -470,6 +471,7 @@ impl Service {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,

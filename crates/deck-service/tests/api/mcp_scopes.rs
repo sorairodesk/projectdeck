@@ -88,6 +88,7 @@ async fn scopes_hold_calls_outside_and_an_answer_widens_them() {
             edits: None,
         }),
         idempotency_key: key("widen"),
+        approval: None,
     };
     let answered: AttentionItem = read(
         h.post(&format!("/v2/attention/{}/answer", ask.id.0), &answer)

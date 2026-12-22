@@ -684,3 +684,100 @@ async fn a_login_that_cannot_be_compared_is_not_a_match() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
 }
+
+/// 戻せる操作を聞かずに進める決まり（#810）と一緒に使っても、許可の決まり方は関門なしと同じ。許された
+/// `gh` は、名義が違えば関門で止まる。
+#[tokio::test]
+async fn work_autonomy_judges_gh_the_same_behind_the_gate() {
+    use deck_agent::{Verdict, Worktree};
+
+    let folder = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(folder.path())
+            .args(args)
+            .status();
+        assert!(status.unwrap().success());
+    };
+    git(&["init", "-q", "-b", "feature/x"]);
+    git(&["remote", "add", "origin", "https://github.com/o/r.git"]);
+    // Deck が用意した worktree に見えるようにする。
+    std::fs::write(folder.path().join(".git/deck-push-branch"), "feature/x\n").unwrap();
+
+    // 会話の中と同じく、起こし直した作業の会話の設定で比べる。
+    let gate = Gate::new(r#"{"o": "bot"}"#).await;
+    let plain = harness_of(&["o"], "{}");
+    let mut specs = Vec::new();
+    for h in [&gate.h, &plain] {
+        let bases = [("p".to_string(), ["develop".to_string()].into())].into();
+        let settings = deck_service::WorkAutonomySettings::read(
+            r#"{"projects": {"p": {"enabled": true}}}"#,
+            &bases,
+        );
+        h.service.enable_work_autonomy(settings.unwrap()).unwrap();
+        let id = SessionId("kept".into());
+        let mut kept = session(&id.0, SessionState::Unknown);
+        kept.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
+        kept.role = Some(SessionRole::Work);
+        kept.cwd = Some(folder.path().display().to_string());
+        h.emit(vec![
+            DeckEvent::SessionUpdated(kept),
+            DeckEvent::BindingAdded(WorkBinding {
+                target: BindingTarget::Project(ProjectId("p".into())),
+                session: id.clone(),
+            }),
+        ]);
+        let path = format!("/v2/sessions/{id}/messages");
+        read::<SendOutcome>(h.post(&path, &say("続き", "r1")).await).await;
+        specs.push(launched_spec(h));
+    }
+    let [gated, plain] = &specs[..] else {
+        unreachable!()
+    };
+    // 違うのは足した環境変数だけで、許可の決まりも、実行役に渡す引数も同じ。
+    let mut env = gated.env.clone();
+    env.retain(|(key, _)| key != "PATH" && key != "DECK_GH_LOGIN");
+    assert_eq!(gated.env.len(), env.len() + 2);
+    assert_eq!(env, plain.env);
+    assert!(gated.autonomy.is_some());
+    assert_eq!(gated.autonomy, plain.autonomy);
+    assert_eq!(
+        deck_agent::claude_args(gated).unwrap(),
+        deck_agent::claude_args(plain).unwrap()
+    );
+
+    let judge = |spec: &LaunchSpec, command: &str| {
+        let tree = Worktree::launched(spec.cwd.clone(), spec.push_branch.as_deref());
+        let input = serde_json::json!({ "command": command });
+        let autonomy = spec.autonomy.as_ref().unwrap();
+        autonomy.judge("Bash", &input, None, Some(&tree))
+    };
+    let create = "gh pr create --draft --base develop --title x --body y";
+    for (command, expected) in [
+        ("gh pr view --json number,url", Some(Verdict::Read)),
+        (create, Some(Verdict::Write)),
+        ("gh pr edit --body y", Some(Verdict::Write)),
+        // 聞くもの。
+        ("gh pr merge 1 --squash", None),
+        ("gh issue comment 1 --body y", None),
+        ("gh api repos/o/r/issues -f title=x", None),
+    ] {
+        let verdict = judge(gated, command);
+        assert_eq!(verdict, judge(plain, command), "{command}");
+        match expected {
+            Some(expected) => assert_eq!(verdict, expected, "{command}"),
+            None => assert!(matches!(verdict, Verdict::Ask(_)), "{command}: {verdict:?}"),
+        }
+    }
+
+    gate.set("login", "other\n");
+    let args: Vec<&str> = create.split(' ').skip(1).collect();
+    assert_eq!(gate.gh(&args).status.code(), Some(1));
+    assert_eq!(gate.calls(), [CHECK]);
+    assert!(
+        gate.gh(&["pr", "view", "--json", "number,url"])
+            .status
+            .success()
+    );
+}

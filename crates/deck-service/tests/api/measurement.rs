@@ -319,7 +319,12 @@ async fn results_are_judged_and_kept_with_the_contract_of_that_time() {
     };
     h.post(measurement_paths::MEASUREMENT_CONTRACTS_REMOVE, &remove)
         .await;
-    let list: MeasurementResultList = read(h.get(results).await).await;
+    let mut list: MeasurementResultList = read(h.get(results).await).await;
+    for item in &mut list.items {
+        // 判断待ちは「人が決める」にだけ添う（中身は下の試験で見る）。
+        let asked = item.ask.take().is_some();
+        assert_eq!(asked, item.verdict == MeasurementVerdict::Exception);
+    }
     assert_eq!(list.items, vec![none, good, bad, few, late, again]);
     assert_eq!(list.unreadable, 0);
 
@@ -406,4 +411,307 @@ async fn a_result_uses_the_contract_carried_from_the_idea() {
     .await;
     assert_eq!(kept.verdict, MeasurementVerdict::Accept);
     assert_eq!(kept.contract.unwrap().contract, contract());
+}
+
+/// 書き出しには結果も入り、企画を絞ると契約と同じ決まりで絞られる。読めない行は数だけ入る（#205）。
+#[tokio::test]
+async fn results_are_exported_with_the_same_scope_as_contracts() {
+    let h = harness();
+    let results = measurement_paths::MEASUREMENT_RESULTS;
+    let contracts = measurement_paths::MEASUREMENT_CONTRACTS;
+    let empty: DeckExport = read(h.get(export_paths::EXPORT).await).await;
+    assert_eq!(
+        empty.measurement_results,
+        Some(MeasurementResultList::default())
+    );
+
+    let track = MeasurementTarget::Track(h.state().await.tracks[0].track.id.clone());
+    let inside = MeasurementTarget::Idea(h.create_idea_for_project("速くする", "i1").await.id);
+    let outside: Idea = read(h.create_idea("企画なし", "i2").await).await;
+    let outside = MeasurementTarget::Idea(outside.id);
+    for (target, candidate) in [(&track, "a"), (&outside, "b"), (&inside, "c")] {
+        let set = SetMeasurementContractRequest {
+            target: target.clone(),
+            contract: contract(),
+        };
+        read::<AttachedMeasurement>(h.put(contracts, &set).await).await;
+        let request = result(target, candidate, &[98.0; 3]);
+        read::<MeasurementResult>(h.post(results, &request).await).await;
+    }
+    let file = h.home.path().join("measurement-results.jsonl");
+    let kept = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, kept + "{\"v\":2,\"shape\":\"new\"}\n").unwrap();
+
+    let all: DeckExport = read(h.get(export_paths::EXPORT).await).await;
+    let listed: MeasurementResultList = read(h.get(results).await).await;
+    assert_eq!(listed.items.len(), 3);
+    assert_eq!(all.measurement_results, Some(listed));
+
+    let path = format!("{}?project=p", export_paths::EXPORT);
+    let only: DeckExport = read(h.get(&path).await).await;
+    let of_results = only.measurement_results.unwrap();
+    let targets: Vec<_> = of_results.items.iter().map(|r| r.target.clone()).collect();
+    assert_eq!(targets, [track, inside]);
+    assert_eq!(of_results.unreadable, 1);
+    let mut of_contracts: Vec<_> = only.measurements.into_iter().map(|m| m.target).collect();
+    let mut targets = targets;
+    of_contracts.sort();
+    targets.sort();
+    assert_eq!(of_contracts, targets);
+}
+
+/// 開いている計測の判断待ち（開いた順）。
+async fn open_asks(h: &Harness) -> Vec<AttentionItem> {
+    let mut items = h.state().await.attention;
+    items.retain(|a| a.id.0.starts_with("measurement:") && a.status == AttentionStatus::Open);
+    items
+}
+
+async fn listed(h: &Harness) -> Vec<MeasurementResult> {
+    let path = measurement_paths::MEASUREMENT_RESULTS;
+    let list: MeasurementResultList = read(h.get(path).await).await;
+    list.items
+}
+
+/// 「人が決める」だけが判断待ちに出て、答えが結果に添う。判定そのものは変わらない（#205）。
+#[tokio::test]
+async fn exceptions_are_asked_once_and_the_answer_is_shown_with_the_result() {
+    let h = harness();
+    let track = h.state().await.tracks[0].track.clone();
+    let target = MeasurementTarget::Track(track.id.clone());
+    let results = measurement_paths::MEASUREMENT_RESULTS;
+    let set = SetMeasurementContractRequest {
+        target: target.clone(),
+        contract: contract(),
+    };
+    let contracts = measurement_paths::MEASUREMENT_CONTRACTS;
+    read::<AttachedMeasurement>(h.put(contracts, &set).await).await;
+
+    // 採る・捨てるでは聞かない。
+    for (name, value) in [("good", 98.0), ("bad", 118.0)] {
+        let request = result(&target, name, &[value; 3]);
+        read::<MeasurementResult>(h.post(results, &request).await).await;
+    }
+    assert!(open_asks(&h).await.is_empty());
+
+    // 同じ鍵の再送で増えない。
+    let few = result(&target, "few", &[90.0; 2]);
+    read::<MeasurementResult>(h.post(results, &few).await).await;
+    read::<MeasurementResult>(h.post(results, &few).await).await;
+    let asks = open_asks(&h).await;
+    assert_eq!(asks.len(), 1);
+    let ask = &asks[0];
+    assert_eq!(ask.kind, AttentionKind::Decision);
+    assert_eq!(ask.options, ["採る", "捨てる"]);
+    assert_eq!((ask.recommended, ask.deadline), (None, None));
+    assert_eq!(ask.work, Some(work_ref(1)), "企画に結び付く");
+    assert_eq!(ask.on_timeout, TimeoutDefault::Hold);
+    for part in [track.title.as_str(), "few", "seed の数と違う", "平均 90"] {
+        assert!(ask.ask.contains(part), "{part}: {}", ask.ask);
+    }
+    let waiting = listed(&h).await.pop().unwrap().ask.unwrap();
+    assert_eq!(waiting.attention, ask.id);
+    assert_eq!(waiting.status, AttentionStatus::Open);
+    assert_eq!(waiting.decided, None);
+
+    // 文章では答えられない。選べば結果に添い、判定は変わらない。
+    let text = AttentionAnswer::Text(TextAnswer {
+        text: "採る".into(),
+    });
+    error(answer(&h, &ask.id, text, "t").await, ApiErrorKind::Invalid).await;
+    let choice = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![1],
+        edits: None,
+    });
+    read::<AttentionItem>(answer(&h, &ask.id, choice, "c").await).await;
+    let decided = listed(&h).await.pop().unwrap();
+    assert_eq!(decided.verdict, MeasurementVerdict::Exception);
+    let shown = decided.ask.clone().unwrap();
+    assert_eq!(shown.decided, Some(MeasurementVerdict::Reject));
+    assert!(shown.resolved_at.is_some());
+    let export: DeckExport = read(h.get(export_paths::EXPORT).await).await;
+    assert_eq!(
+        export.measurement_results.unwrap().items.pop(),
+        Some(decided)
+    );
+
+    // 答えたあとの再送で、もう一度聞かない。結果の記録に答えは書かない。
+    read::<MeasurementResult>(h.post(results, &few).await).await;
+    assert!(open_asks(&h).await.is_empty());
+    let file = std::fs::read_to_string(h.home.path().join("measurement-results.jsonl")).unwrap();
+    assert!(!file.contains("\"ask\""), "{file}");
+}
+
+/// 同じ候補を計り直したら、前の判断待ちは失効する。ほかの候補と、ほかの付けた先のものは残る（#205）。
+#[tokio::test]
+async fn measuring_a_candidate_again_replaces_its_ask() {
+    let h = harness();
+    let track = MeasurementTarget::Track(h.state().await.tracks[0].track.id.clone());
+    let idea = h.create_idea_for_project("速くする\n詳しく", "i1").await;
+    let idea = MeasurementTarget::Idea(idea.id);
+    let results = measurement_paths::MEASUREMENT_RESULTS;
+    let keyed = |target: &MeasurementTarget, candidate: &str, key: &str| {
+        let mut request = result(target, candidate, &[98.0; 3]);
+        request.idempotency_key = IdempotencyKey(key.into());
+        request
+    };
+    // 契約がないので、どれも人が決める。
+    for (target, candidate, key) in [(&track, "a", "k1"), (&track, "b", "k2"), (&idea, "a", "k3")] {
+        let request = keyed(target, candidate, key);
+        read::<MeasurementResult>(h.post(results, &request).await).await;
+    }
+    let before = open_asks(&h).await;
+    assert_eq!(before.len(), 3);
+    let of = |key: &str, items: &[MeasurementResult]| {
+        let at = ["k1", "k2", "k3", "k4", "k5"]
+            .iter()
+            .position(|k| *k == key);
+        items[at.unwrap()].ask.clone()
+    };
+    let first = of("k1", &listed(&h).await).unwrap().attention;
+
+    h.advance(60);
+    let again = keyed(&track, "a", "k4");
+    read::<MeasurementResult>(h.post(results, &again).await).await;
+    let items = listed(&h).await;
+    let second = of("k4", &items).unwrap();
+    assert_eq!(second.status, AttentionStatus::Open);
+    let old = of("k1", &items).unwrap();
+    assert_eq!(
+        (old.status, old.decided),
+        (AttentionStatus::Dismissed, None)
+    );
+    let open = open_asks(&h).await;
+    assert_eq!(open.len(), 3);
+    let replaced = open.iter().find(|a| a.id == second.attention).unwrap();
+    assert_eq!(replaced.replaces, Some(first));
+    assert!(open.iter().any(|a| a.ask.contains("Idea「速くする」")));
+
+    // 古い結果の再送は、新しい判断待ちに触らない。
+    let resent = keyed(&track, "a", "k1");
+    read::<MeasurementResult>(h.post(results, &resent).await).await;
+    assert_eq!(open_asks(&h).await.len(), 3);
+
+    // 契約を付けて計り直し、式で決まったら、聞かずに前の判断待ちを閉じる。
+    let set = SetMeasurementContractRequest {
+        target: track.clone(),
+        contract: contract(),
+    };
+    let contracts = measurement_paths::MEASUREMENT_CONTRACTS;
+    read::<AttachedMeasurement>(h.put(contracts, &set).await).await;
+    let settled = keyed(&track, "a", "k5");
+    let settled: MeasurementResult = read(h.post(results, &settled).await).await;
+    assert_eq!(settled.verdict, MeasurementVerdict::Accept);
+    let open = open_asks(&h).await;
+    assert_eq!(open.len(), 2);
+    assert!(open.iter().all(|a| a.id != second.attention));
+}
+
+/// 結果だけが残り、判断待ちを開く前に止まったときは、同じ鍵の再送で開く（#205）。
+#[tokio::test]
+async fn a_resend_opens_the_ask_that_a_crash_left_out() {
+    let results = measurement_paths::MEASUREMENT_RESULTS;
+    let h = harness();
+    let before = MeasurementTarget::Track(h.state().await.tracks[0].track.id.clone());
+    let mut kept: MeasurementResult =
+        read(h.post(results, &result(&before, "a", &[1.0])).await).await;
+
+    // 同じ結果の行だけがあり、判断待ちのない Deck。
+    let after = harness();
+    kept.target = MeasurementTarget::Track(after.state().await.tracks[0].track.id.clone());
+    let request = result(&kept.target, "a", &[1.0]);
+    let line = serde_json::json!({ "v": 1, "key": request.idempotency_key, "result": kept });
+    let file = after.home.path().join("measurement-results.jsonl");
+    std::fs::write(file, format!("{line}\n")).unwrap();
+    assert_eq!(listed(&after).await[0].ask, None);
+    read::<MeasurementResult>(after.post(results, &request).await).await;
+    assert_eq!(open_asks(&after).await.len(), 1);
+    assert!(listed(&after).await[0].ask.is_some());
+}
+
+/// 同じ候補の結果が同時に届いても、開いて残る判断待ちは最新の1つだけ（#205）。
+#[tokio::test]
+async fn results_that_arrive_together_leave_one_ask() {
+    let h = harness();
+    let target = MeasurementTarget::Track(h.state().await.tracks[0].track.id.clone());
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // 状態を読み続けて、記録のとちゅうで順番が入れ替わりやすくする。
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                h.service.snapshot().unwrap();
+            }
+        });
+        for round in 0..25 {
+            let candidate = format!("c{round}");
+            std::thread::scope(|scope| {
+                for n in 0..3 {
+                    let mut request = result(&target, &candidate, &[1.0]);
+                    request.idempotency_key = IdempotencyKey(format!("{candidate}-{n}"));
+                    let service = &h.service;
+                    scope.spawn(move || service.record_measurement_result(request).unwrap());
+                }
+            });
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let mut latest = std::collections::BTreeMap::new();
+    for item in listed(&h).await {
+        latest.insert(item.candidate, item.ask);
+    }
+    // 先を越された前の結果は、聞かれないまま終わることもある。
+    let latest = latest.into_values().map(|ask| ask.unwrap().attention);
+    let mut latest: Vec<_> = latest.collect();
+    let mut open: Vec<_> = open_asks(&h).await.into_iter().map(|a| a.id).collect();
+    latest.sort();
+    open.sort();
+    assert_eq!(open, latest);
+}
+
+/// 計測の判断待ちは、新しい作業を止める数に入らず、夜も Deck は答えず、作業が終わるか Idea が消えると
+/// 閉じる（#205）。
+#[tokio::test]
+async fn asks_hold_nothing_back_and_close_with_their_work() {
+    let h = harness();
+    let id = h.state().await.tracks[0].track.id.clone();
+    let track = MeasurementTarget::Track(id.clone());
+    let idea = h.create_idea_for_project("速くする", "i1").await;
+    let on_idea = MeasurementTarget::Idea(idea.id.clone());
+    let results = measurement_paths::MEASUREMENT_RESULTS;
+    for (target, candidate) in [(&track, "a"), (&track, "b"), (&on_idea, "c")] {
+        let request = result(target, candidate, &[1.0]);
+        read::<MeasurementResult>(h.post(results, &request).await).await;
+    }
+    let pressure: deck_api::AttentionPressureResponse =
+        read(h.get("/v2/attention-pressure?project=p").await).await;
+    assert_eq!(pressure.metrics.open_count.value, Some(0));
+
+    let night = SetOvernightRequest {
+        on: true,
+        until: Some(at(T0 + 8 * 3600)),
+    };
+    read::<OvernightMode>(h.post("/v2/overnight", &night).await).await;
+    h.advance(3600);
+    h.service.tick_coordinators();
+    assert_eq!(open_asks(&h).await.len(), 3);
+
+    let done = UpdateTrackRequest {
+        column: Some(Column::Done),
+        ..track_change("d")
+    };
+    read::<Track>(h.post(&format!("/v2/tracks/{id}"), &done).await).await;
+    h.service.tick_coordinators();
+    let left = open_asks(&h).await;
+    assert_eq!(left.len(), 1);
+    assert!(left[0].ask.contains("Idea「速くする」"));
+
+    let path = format!("/v2/ideas/{}/delete", idea.id.0);
+    assert!(h.post(&path, &()).await.status().is_success());
+    assert!(open_asks(&h).await.is_empty());
+    let asks: Vec<_> = listed(&h)
+        .await
+        .into_iter()
+        .map(|r| r.ask.unwrap())
+        .collect();
+    assert!(asks.iter().all(|a| a.decided.is_none()), "{asks:?}");
 }

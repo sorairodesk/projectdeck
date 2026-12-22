@@ -517,14 +517,13 @@ struct AdoptArgs {
     approval: String,
 }
 
-/// 見えない書式の文字（幅のない空白・向きの上書きなど）。承認の1行から取り除く。
-fn invisible(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+/// 制御文字と、見えない書式の文字（幅のない空白・向きの上書きなど）。窓口から来た文から取り除く。
+pub(in crate::service) fn invisible(c: char) -> bool {
+    c.is_control() || super::oauth::invisible(c)
 }
 
 /// 承認の1行を、空白をまとめ、見えない文字を除いた1行にする。空と長すぎるものは断る。
-fn approval_line(text: &str) -> Result<String, ApiError> {
+pub(super) fn approval_line(text: &str) -> Result<String, ApiError> {
     let visible: String = text
         .chars()
         .map(|c| if c.is_whitespace() { ' ' } else { c })

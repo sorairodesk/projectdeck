@@ -70,7 +70,7 @@ pub fn allowed_tools() -> Vec<String> {
 
 /// 窓口で断るツール。`dontAsk` では許していないツールは動かないが、念のため明示する。`auto` では
 /// 許していないツールも動きうるので、この一覧で断る。
-const DENIED_TOOLS: [&str; 8] = [
+const DENIED_TOOLS: [&str; 10] = [
     "Bash",
     "Edit",
     "Write",
@@ -79,6 +79,9 @@ const DENIED_TOOLS: [&str; 8] = [
     "WebSearch",
     "Task",
     "Agent",
+    // claude.ai のコネクタとしてクラウドの窓口が見えても、利用者の代わりに決めたことを届けさせない（#791）。
+    "mcp__*__answer_attention",
+    "mcp__*__adopt_track",
 ];
 
 /// 窓口の決まり（`CLAUDE.md`）。

@@ -319,6 +319,41 @@ async fn sending_to_an_ended_session_is_refused_before_asking() {
     assert!(h.state().await.attention.is_empty());
 }
 
+/// リポジトリの名前を変えても（設定の `repos` が入れ替わっても）、止まった作業を再開するかの確認は残る。
+/// 開いた PR が保存に残っていても同じ。
+#[tokio::test]
+async fn renaming_a_repository_keeps_the_resume_ask_of_unfinished_work() {
+    for with_pr in [false, true] {
+        let h = harness();
+        if with_pr {
+            h.works.lock().unwrap().works[0].pr = Some(pr(PrState::Open));
+            h.service.poll_works().unwrap();
+        }
+        let track = card_of(&h.state().await, 1).track.id;
+        move_to(&h, &track, Column::InProgress, "w").await;
+        h.emit(left_over("s1", &track, at(T0)));
+        {
+            let mut works = h.works.lock().unwrap();
+            works.works.clear();
+            works.projects[0].repos = vec![RepoRef {
+                owner: "o".into(),
+                name: "renamed".into(),
+            }];
+        }
+        h.advance(60);
+        h.service.poll_works().unwrap();
+        h.service.tick_coordinators();
+        let state = h.state().await;
+        assert_eq!(state.attention.len(), 1, "PR あり: {with_pr}");
+        assert_eq!(card_of(&state, 1).open_attention, 1);
+        // Done にすれば閉じる。開いたままに見える PR が残っていれば、答えるまで残す。
+        h.advance(60);
+        move_to(&h, &track, Column::Done, "d").await;
+        h.service.tick_coordinators();
+        assert_eq!(h.state().await.attention.len(), usize::from(with_pr));
+    }
+}
+
 /// 企画から外したリポジトリの PR は、保存に「開いたまま・CI 成功」が残っていても、止まりとして知らせない。
 /// 前に知らせた分は閉じる。
 #[tokio::test]

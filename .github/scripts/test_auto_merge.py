@@ -40,7 +40,7 @@ class Decide(unittest.TestCase):
         self.table(pr(auto=True, message="本文\r\n"), {})
 
     def test_held_is_never_enabled_and_is_turned_off(self):
-        for how in ({"labels": [{"name": "Hold"}]}, {"title": "WIP: a"}, {"title": "【WIP】a"}, {"title": "wip"}):
+        for how in ({"labels": [{"name": "Hold"}]}, {"labels": [{"name": "merge:held"}]}, {"title": "WIP: a"}, {"title": "【WIP】a"}, {"title": "wip"}):
             self.table(pr(**how), {})
             self.table(pr(auto=True, message="本文", **how), {a: DISABLE for a in ACTIONS})
 
@@ -82,6 +82,13 @@ class Run(unittest.TestCase):
 
     def test_enables_with_a_clean_text(self):
         self.assertEqual(self.go("ready_for_review"), OK)
+        self.assertEqual(self.calls, [("auto", "説明")])
+
+    def test_enables_only_the_given_head(self):
+        self.state = pr(head={"sha": "h2"})
+        self.assertEqual(main(["7", "--repo", "o/r", "--action", "unlabeled", "--head", "h1"]), OK)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(main(["7", "--repo", "o/r", "--action", "unlabeled", "--head", "h2"]), OK)
         self.assertEqual(self.calls, [("auto", "説明")])
 
     def test_rewrite_turns_off_first_and_retries(self):

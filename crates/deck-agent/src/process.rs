@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::{
     AgentError, CHAT_TOOLS, COORDINATOR_MCP_TOOLS, ClaudeCodeExecutor, CliChild, CliLauncher,
     CliReader, CliWriter, Executor, LaunchSpec, ProcessExit, RemoteHost, SshKeys, StartFrom,
-    launch_push_branch, own_push_rules,
+    WORK_ASK_RULES, launch_push_branch, own_push_rules,
 };
 
 /// 普通の会話用のセッションでも読ませないファイル。`--restricted` は利用者の設定の deny を
@@ -29,6 +29,19 @@ const CHAT_DENY_RULES: [&str; 9] = [
     "Read(~/.codex/**)",
     "Read(~/.config/**)",
     "Read(~/.orca/**)",
+];
+
+/// 作業のセッションに使わせない道具（会話用と統括 dot は `dontAsk` なので、許可した道具だけが動く）。
+///
+/// - `AskUserQuestion`：選択式の質問は PermissionDecision で答えを返せないので、本文で質問させる。
+/// - Deck の窓口（`/mcp-cloud`）の、利用者の代わりに決めたことを届ける道具。Claude Code は claude.ai の
+///   ログインで動くとき claude.ai のコネクタを自動で使えるようにするので、利用者が Duet につないだ窓口が
+///   ここにも見えうる。bot が自分の判断待ちに自分で答えたり、採用を自分で進めたりできないように外す
+///   （#791）。コネクタの名前は利用者が決めるので、サーバーの名前は glob で受ける。
+const DISALLOWED_TOOLS: [&str; 3] = [
+    "AskUserQuestion",
+    "mcp__*__answer_attention",
+    "mcp__*__adopt_track",
 ];
 
 /// Deck のサービスが別の Claude Code や Orca の中から起動されたときに、親のセッションの情報として
@@ -144,7 +157,14 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         {
             push("--mcp-config", config);
         }
-        if let Some(mode) = &spec.permission_mode {
+        // 戻せる操作を聞かずに進める決まり（#810）では、許可の規則を渡さず、すべて Deck が決める。
+        let autonomous = crate::autonomy::applies(spec);
+        if autonomous {
+            for (flag, value) in crate::autonomy::launch_args(&CHAT_DENY_RULES, &DISALLOWED_TOOLS) {
+                push(flag, &value);
+            }
+        }
+        if let Some(mode) = spec.permission_mode.as_ref().filter(|_| !autonomous) {
             push("--permission-mode", mode);
         }
         let mut allowed = spec.allowed_tools.clone();
@@ -158,11 +178,20 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         {
             allowed.extend(own_push_rules(&branch));
         }
-        if !allowed.is_empty() {
-            push("--allowedTools", &allowed.join(","));
+        if !autonomous {
+            // 戻せない操作は、`auto` の分類器に任せず必ず聞く（#842）。`ask` は確認をすべて省くモードでも
+            // 効いてしまうので、利用者がそのモードを選んだときは渡さない。
+            if spec.role == SessionRole::Work
+                && spec.permission_mode.as_deref() != Some("bypassPermissions")
+            {
+                let settings = json!({ "permissions": { "ask": WORK_ASK_RULES.as_slice() } });
+                push("--settings", &settings.to_string());
+            }
+            if !allowed.is_empty() {
+                push("--allowedTools", &allowed.join(","));
+            }
+            push("--disallowedTools", &DISALLOWED_TOOLS.join(","));
         }
-        // 選択式の質問は PermissionDecision で答えを返せないので、本文で質問させる。
-        push("--disallowedTools", "AskUserQuestion");
         // AI の構成のプラグイン（skill など）は作業用のセッションにだけ渡す。パスはサービスの PC のものなので、
         // 別の端末で動くセッションには渡さない。
         if spec.role == SessionRole::Work && spec.remote.is_none() {

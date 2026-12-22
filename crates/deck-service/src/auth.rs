@@ -163,16 +163,36 @@ fn presented_tokens(headers: &HeaderMap) -> impl Iterator<Item = &str> {
             let (scheme, token) = value.trim().split_once(' ')?;
             scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
         });
-    let cookies = headers
+    let cookies =
+        cookies(headers, TOKEN_COOKIE).filter_map(|value| std::str::from_utf8(value).ok());
+    bearer.chain(cookies).filter(|token| !token.is_empty())
+}
+
+/// Cookie の `name=value` の1つを分ける。`=` がなければ、名前のない値として扱う（ブラウザもそう読む）。
+pub(crate) fn split_pair(pair: &[u8]) -> (&[u8], &[u8]) {
+    match pair.iter().position(|b| *b == b'=') {
+        Some(at) => (pair[..at].trim_ascii(), pair[at + 1..].trim_ascii()),
+        None => (&[], pair.trim_ascii()),
+    }
+}
+
+/// Cookie の見出しの `name=value` を、バイト列のまま並べる。同じ host のほかのポートのページが置いた
+/// Cookie も届くので、文字として読めないものが1つ混ざっただけで、ほかの Cookie を落とさない。
+pub(crate) fn cookie_pairs(headers: &HeaderMap) -> impl Iterator<Item = &[u8]> {
+    headers
         .get_all(header::COOKIE)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|pair| {
-            let (name, value) = pair.trim().split_once('=')?;
-            (name.trim() == TOKEN_COOKIE).then(|| value.trim())
-        });
-    bearer.chain(cookies).filter(|token| !token.is_empty())
+        .flat_map(|value| value.as_bytes().split(|b| *b == b';'))
+        .map(<[u8]>::trim_ascii)
+        .filter(|pair| !pair.is_empty())
+}
+
+/// 名前が `name` の Cookie の値。
+pub(crate) fn cookies<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a [u8]> {
+    cookie_pairs(headers)
+        .map(split_pair)
+        .filter(move |(found, _)| *found == name.as_bytes())
+        .map(|(_, value)| value)
 }
 
 #[cfg(test)]
@@ -202,6 +222,19 @@ mod tests {
         assert!(api.allows(&headers(&[(header::AUTHORIZATION, &lower)])));
         let cookie = format!("theme=dark; {TOKEN_COOKIE}={}", token());
         assert!(api.allows(&headers(&[(header::COOKIE, &cookie)])));
+    }
+
+    /// 同じ host のほかのポートのページが、文字として読めない Cookie を置いても、Deck に入れなくならない。
+    #[test]
+    fn other_cookies_that_are_not_text_do_not_hide_the_token() {
+        let api = ApiToken::new(&token()).unwrap();
+        for noise in ["name=日本語".as_bytes(), b"x=\xff\xfe", b"bare", b"=v"] {
+            let mut cookie = noise.to_vec();
+            cookie.extend_from_slice(format!("; {TOKEN_COOKIE}={}", token()).as_bytes());
+            let mut map = HeaderMap::new();
+            map.insert(header::COOKIE, HeaderValue::from_bytes(&cookie).unwrap());
+            assert!(api.allows(&map), "{noise:?}");
+        }
     }
 
     #[test]

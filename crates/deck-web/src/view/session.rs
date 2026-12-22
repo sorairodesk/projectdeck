@@ -31,9 +31,10 @@ use crate::view::diff::{ReviewDraft, ReviewPending, SessionDiffView};
 use crate::view::markdown::markdown_view;
 use crate::view::notice_card::NoticeCard;
 use crate::view::parts::{BackLink, Chip, Notice, NoticeKind, PageHead};
+use crate::view::preview::PreviewView;
 use crate::view::quote_reply::quote_button;
 use crate::view::saver::saver_signal;
-use crate::view::start_thread::StartThreadButton;
+use crate::view::start_thread::{StartThreadButton, ThreadLinks};
 use crate::view::time::{local_time, now, utc_offset_secs};
 use crate::view::trace::SessionTraceView;
 use crate::view::unread as reads;
@@ -186,13 +187,15 @@ where
 }
 
 /// セッションの画面で出しているもの。作業用のセッションだけ、作業の変更（diff）とチェックポイントを
-/// 出せる。実行の記録（トレース）は、Deck が起動したセッションなら出せる。
+/// 出せる。実行の記録（トレース）は、Deck が起動したセッションなら出せる。作っているアプリは、Track に紐づいた
+/// 作業用のセッションで出す。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionTab {
     Chat = 0,
     Diff = 1,
     Checkpoints = 2,
     Trace = 3,
+    Preview = 4,
 }
 
 /// 今の縦のスクロールの位置（`pane` があれば欄の中、なければページ）。
@@ -249,7 +252,14 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     crate::view::composer::ComposerSlot::provide();
     // 変更の行へのコメント（送る前のレビュー）。端末の中にセッションごとに残す。
     let review = ReviewDraft::new(&session);
-    let tab = RwSignal::new(SessionTab::Chat);
+    // 看板の「アプリ」から来たときは、作っているアプリを先に出す。
+    let hash = web_sys::window().and_then(|w| w.location().hash().ok());
+    let tab = RwSignal::new(
+        match hash.is_some_and(|hash| route::opens_app(&hash, &session)) {
+            true => SessionTab::Preview,
+            false => SessionTab::Chat,
+        },
+    );
     let id = StoredValue::new(session);
     let alive = Arc::new(AtomicBool::new(true));
     on_cleanup({
@@ -290,12 +300,34 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 .is_some_and(|i| i.session.ownership.accepts_send())
         })
     });
+    // 作っているアプリは、Track に紐づいた作業だけ（dev server は Track ごとに1つ）。
+    let preview_track = Memo::new(move |_| {
+        let track = shared.snapshot.with(|s| {
+            let s = s.as_ref()?;
+            id.with_value(|id| crate::preview::track_of(&s.bindings, &s.tracks, id))
+        })?;
+        can_diff.get().then_some(track)
+    });
+    let showing_preview =
+        Memo::new(move |_| preview_track.get().is_some() && tab.get() == SessionTab::Preview);
     let showing_trace = Memo::new(move |_| can_trace.get() && tab.get() == SessionTab::Trace);
     let showing_diff = Memo::new(move |_| can_diff.get() && tab.get() == SessionTab::Diff);
     let showing_checkpoints =
         Memo::new(move |_| can_diff.get() && tab.get() == SessionTab::Checkpoints);
-    let away_from_chat =
-        Memo::new(move |_| showing_diff.get() || showing_checkpoints.get() || showing_trace.get());
+    let away_from_chat = Memo::new(move |_| {
+        showing_diff.get()
+            || showing_checkpoints.get()
+            || showing_preview.get()
+            || showing_trace.get()
+    });
+    // アプリの様子も、初めて開いたときに読む。開いたアプリは、タブを替えても残す（Memo にして、Track が
+    // 替わったときだけ作り直す。作り直すと、枠の中のアプリが初めからになる）。
+    let preview_shown = Memo::new(move |before: Option<&Option<deck_api::TrackId>>| {
+        let opened = before.is_some_and(Option::is_some);
+        (opened || showing_preview.get())
+            .then(|| preview_track.get())
+            .flatten()
+    });
     // 実行の記録も、初めて開いたときに読む（開き直すたびに取り直す）。
     let trace_mounted = RwSignal::new(false);
     Effect::new(move |_| {
@@ -342,11 +374,12 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         Some(pane) => pane.away.get(),
         None => page_away.get(),
     });
-    let jump_latest = move |_| match pane {
+    let to_latest = move || match pane {
         Some(pane) => pane.jump_to_latest(),
         None => scroll_to_bottom(),
     };
-    let tab_tops = StoredValue::new([None::<f64>; 4]);
+    let jump_latest = move |_| to_latest();
+    let tab_tops = StoredValue::new([None::<f64>; 5]);
     let switch_tab = move |to: SessionTab| {
         let Some(from) = tab.try_get_untracked() else {
             return;
@@ -357,8 +390,11 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         let top = scroll_top(pane);
         tab_tops.try_update_value(|tops| tops[from as usize] = top);
         tab.try_set(to);
-        if let Some(Some(back)) = tab_tops.try_with_value(|tops| tops[to as usize]) {
-            request_animation_frame(move || scroll_top_to(pane, back));
+        match tab_tops.try_with_value(|tops| tops[to as usize]).flatten() {
+            Some(back) => request_animation_frame(move || scroll_top_to(pane, back)),
+            // アプリから開いて、会話を初めて出すとき。
+            None if to == SessionTab::Chat => request_animation_frame(to_latest),
+            None => {}
         }
     };
     let missing = RwSignal::new(None::<String>);
@@ -397,7 +433,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                             chat.put_latest(page);
                             ours
                         });
-                        if follow {
+                        if follow && away_from_chat.try_get_untracked() != Some(true) {
                             scroll_to_bottom();
                         }
                     }
@@ -444,21 +480,37 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         }
     });
 
-    // 新しい発言や途中経過が来たら、一番下を見ているときだけ追いかける。変更やチェックポイントを見ている
-    // 間は追わず（読んでいるものが下へ送られないように）、会話へ戻ったときに追いつく。
-    let tail = Memo::new(move |previous: Option<&(Option<u32>, Option<usize>)>| {
-        if away_from_chat.get()
-            && let Some(previous) = previous
-        {
-            return *previous;
-        }
-        shared.chat.with(|c| {
-            (
-                c.messages().last().map(|m| m.seq),
-                c.partial().map(str::len),
-            )
+    // 発言からスレッドを始めるときの、企画とチャンネル。紐づけのない会話からは始められない。
+    let channel = Memo::new(move |_| {
+        shared.snapshot.with(|s| {
+            let s = s.as_ref()?;
+            id.with_value(|id| threads::session_channel(&s.bindings, &s.tracks, id))
         })
     });
+    let links = ThreadLinks::provide(shared, move || {
+        channel.with(|c| c.as_ref().map(|(project, _)| project.clone()))
+    });
+
+    // 新しい発言や途中経過が来たら、一番下を見ているときだけ追いかける。変更やチェックポイントを見ている
+    // 間は追わず（読んでいるものが下へ送られないように）、会話へ戻ったときに追いつく。
+    let tail = Memo::new(
+        move |previous: Option<&(Option<u32>, Option<usize>, usize)>| {
+            if away_from_chat.get()
+                && let Some(previous) = previous
+            {
+                return *previous;
+            }
+            // スレッドへの入口の行が増えたときも、一番下がずれないように追いかける。
+            let links = links.count();
+            shared.chat.with(|c| {
+                (
+                    c.messages().last().map(|m| m.seq),
+                    c.partial().map(str::len),
+                    links,
+                )
+            })
+        },
+    );
     follow_bottom(tail);
 
     let loading_older = RwSignal::new(false);
@@ -493,14 +545,6 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         });
     };
 
-    // 発言からスレッドを始めるときの、企画とチャンネル。紐づけのない会話からは始められない。
-    let channel = Memo::new(move |_| {
-        shared.snapshot.with(|s| {
-            let s = s.as_ref()?;
-            id.with_value(|id| threads::session_channel(&s.bindings, &s.tracks, id))
-        })
-    });
-
     let messages = move || {
         shared.chat.with(|c| {
             c.messages()
@@ -532,6 +576,10 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         })
     });
     let reading = Memo::new(move |_| {
+        // 会話を出していないあいだ（アプリから開いたときなど）は、読んだことにしない。
+        if away_from_chat.get() {
+            return None;
+        }
         let session = id.get_value();
         let loaded = said_here.with(|list| list.last().map(|(seq, _)| *seq));
         // 既読の位置は Deck が持つセッションだけ覚える。
@@ -600,6 +648,17 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                     "チェックポイント"
                 </button>
                 </Show>
+                <Show when=move || preview_track.get().is_some()>
+                <button
+                    type="button"
+                    class="tab"
+                    class:on=move || tab.get() == SessionTab::Preview
+                    aria-pressed=move || (tab.get() == SessionTab::Preview).to_string()
+                    on:click=move |_| switch_tab(SessionTab::Preview)
+                >
+                    "アプリを見る"
+                </button>
+                </Show>
                 <button
                     type="button"
                     class="tab"
@@ -632,6 +691,11 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 />
             </div>
         </Show>
+        {move || preview_shown.get().map(|track| view! {
+            <div class="session-pane" hidden=move || !showing_preview.get()>
+                <PreviewView track=track session=id.get_value() shown=Signal::derive(move || showing_preview.get()) />
+            </div>
+        })}
         <Show when=move || trace_mounted.get() && can_trace.get()>
             <div class="session-pane" hidden=move || !showing_trace.get()>
                 <SessionTraceView
@@ -939,7 +1003,7 @@ pub(super) fn Message(
                             session=session
                             channel=channel
                             seq=seq
-                            label=format!("{who}（{at}）の発言からスレッドを作る")
+                            of=format!("{who}（{at}）の発言")
                         />
                     </div>
                 }
@@ -949,18 +1013,18 @@ pub(super) fn Message(
     .into_any()
 }
 
-/// この発言を起点にスレッドを始めるボタン。
+/// この発言を起点にスレッドを始めるボタンと、この発言から作ったスレッドへの入口。
 #[component]
 fn StartFrom(
     session: StoredValue<SessionId>,
     channel: Memo<Option<(ProjectId, ChannelRef)>>,
     seq: u32,
-    /// 読み上げ名（[`StartThreadButton`] の `label`）。
-    label: String,
+    /// どの発言か（[`StartThreadButton`] の `of`）。
+    of: String,
 ) -> impl IntoView {
     move || {
         channel.get().map(|(project, channel)| {
-            let label = label.clone();
+            let of = of.clone();
             let anchor = ThreadAnchor {
                 channel,
                 message: Some(MessageRef {
@@ -968,7 +1032,7 @@ fn StartFrom(
                     seq,
                 }),
             };
-            view! { <StartThreadButton project=project anchor=anchor label=label /> }
+            view! { <StartThreadButton project=project anchor=anchor of=of /> }
         })
     }
 }
@@ -1173,6 +1237,7 @@ fn Footer(
 /// 答えを待っているもの1件。中身を出し、判断待ちの画面へ案内する。
 fn waiting_view(item: AttentionItem) -> impl IntoView {
     let attention_href = route::attention_href(&item.id);
+    let fields = crate::answer::waiting_fields(&item);
     let kind_label = item.display.map(|display| display.kind_label);
     let permission = item.permission.map(|request| {
         view! {
@@ -1189,11 +1254,9 @@ fn waiting_view(item: AttentionItem) -> impl IntoView {
             <div class="attention-kind">
                 <span class="kind-name">{kind_label}</span>
             </div>
-            <p class="attention-ask">{item.ask}</p>
+            {fields.ask.map(|ask| view! { <p class="attention-ask">{ask}</p> })}
             {permission}
-            {(!item.options.is_empty()).then(|| view! {
-                <p class="weak">{format!("選択肢：{}", item.options.join("／"))}</p>
-            })}
+            {fields.options.map(|options| view! { <p class="weak">{options}</p> })}
             <p class="weak">
                 "ここからは答えられません。"
                 <a href=attention_href>"判断待ちを開く"</a>
@@ -1384,7 +1447,7 @@ fn SessionComposer(
                         let location = window.location();
                         if location
                             .hash()
-                            .is_ok_and(|hash| hash == route::session_href(&from))
+                            .is_ok_and(|hash| route::is_session(&hash, &from))
                         {
                             let _ = location.set_hash(&route::session_href(&session));
                         }

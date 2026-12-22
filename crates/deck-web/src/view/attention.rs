@@ -4,9 +4,12 @@
 //! 「あとで見る」でスヌーズしたものは一覧から外し、下の畳んだ「あとで見る (n)」にまとめる（[`crate::snooze`]）。
 //! 開いて中身が画面に出た1件は「見た」とサービスへ知らせる（[`watch_seen`]、#237・#254）。
 //! 矢印・A・R・Enter・Esc で次々に答えられる（[`keys`]、#383）。
+//! 答えたあとは「材料が足りなかった」を付けられる（[`feedback`]、#226）。
+//! 一覧の続きに、終わって未読・動いている・待機のセッションを並べ、上から順に片付けられるようにする（[`AttentionRest`]、#482）。
 //! 似た判断待ちは組にして並べ、切り替えを入れたときだけ同じ答えを組のほかへも送る（[`forward`]、#270）。
 
 mod decision_band;
+mod feedback;
 mod forward;
 mod keys;
 
@@ -27,7 +30,9 @@ use web_sys::ResizeObserver;
 use crate::attention_context::{Conversation, Links, conversation_of, project_of, related_threads};
 use crate::attention_merge::{self, MergeGroup};
 use crate::attention_seen::{DWELL_MS, SeenGate, SeenSent};
+use crate::sort::SmallSort;
 use crate::sync::Shared;
+use crate::view::agents::AttentionRest;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::explained::ExplainedGate;
 use crate::view::markdown::markdown_view;
@@ -42,10 +47,17 @@ const ROW_ASK_CHARS: usize = 120;
 /// 問いの頭がこれだけ画面に入ったら、中身が出たとみなす（問いの1行目が読める高さ）。
 const ASK_HEAD_PX: f64 = 24.0;
 
+/// 判断待ちの一覧の続き（終わって未読・動いている・待機、#482）の入れ物。
+const REST: &str = ".attention-rest";
+
+/// 入口の判断待ちの数の印（[`crate::view::nav`]）。
+const JUMP: &str = r#"[data-ui="nav-jump"][data-ui-key="attention"]"#;
+
 /// 判断待ち1件に添える画像と動画の数の上限。
 const MAX_CONTEXT_MEDIA: usize = 4;
 
 pub(super) use decision_band::{AttentionBudgetLine, DecisionBand};
+pub(super) use feedback::MaterialMarkButton;
 pub(super) use forward::answered;
 pub(super) use keys::{Keys, Move, focus_row, has_draft, press};
 
@@ -188,7 +200,7 @@ pub fn AttentionPage(
         });
     });
     let focused = focus.is_some();
-    // 通知から開いた1件がもう閉じていれば、そう伝える（スヌーズ中のものは開いている）。
+    // 通知や数の印から開いた1件がもう閉じていれば、そう伝える（スヌーズ中のものは開いている）。
     let focus_closed = {
         let focus = focus.clone();
         Memo::new(move |_| {
@@ -289,6 +301,29 @@ pub fn AttentionPage(
         move || detail.try_get_untracked().flatten().map(Into::into),
         ".attention-card .attention-ask",
     );
+    // 数の印の行き先が今の行き先と同じだと、画面は切り替わらない。別の1件か「回答済み」を見ているときも、
+    // いちばん上の1件へ戻す（#482）。
+    let jumped = window_event_listener(leptos::ev::click, move |event| {
+        // 新しいタブなどで開くときは、今の画面を動かさない。
+        if event.ctrl_key() || event.meta_key() || event.shift_key() || event.alt_key() {
+            return;
+        }
+        let href = event
+            .target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .and_then(|el| el.closest(JUMP).ok().flatten())
+            .and_then(|jump| jump.get_attribute("href"));
+        if href.is_none() || href != window().location().hash().ok() {
+            return;
+        }
+        let first = entries.with_untracked(|e| e.as_ref()?.first().map(|e| e.item.id.clone()));
+        if let Some(first) = first {
+            show_resolved.set(false);
+            selected.set(Some(first));
+            window().scroll_to_with_x_and_y(0.0, 0.0);
+        }
+    });
+    on_cleanup(move || jumped.remove());
     let page = NodeRef::<leptos::html::Div>::new();
     watch_keys(PageKeys {
         shared,
@@ -361,7 +396,7 @@ pub fn AttentionPage(
                     <HeldNotices snapshot=shared.snapshot />
                     <forward::ForwardReportView />
                     {move || focus_closed.get().map(|()| view! {
-                        <p class="notice" role="status">"通知の判断待ちは、もう答えてあります。「回答済み」で確かめられます。"</p>
+                        <p class="notice" role="status">"開いた判断待ちは、もう答えてあります。「回答済み」で確かめられます。"</p>
                     })}
                     <Show when=move || {
                         !show_resolved.get() && (count.get() != 0 || current.with(Option::is_some))
@@ -381,6 +416,12 @@ pub fn AttentionPage(
                         }}
                     </Show>
                 </div>
+                // 判断待ちの続き。広い画面では一覧の下、狭い画面では開いた判断待ちの下に出す。
+                <Show when=move || !show_resolved.get()>
+                    <div class="attention-rest" data-ui="attention-rest">
+                        <AttentionRest shared=shared />
+                    </div>
+                </Show>
             </div>
         </Show>
     }
@@ -418,6 +459,21 @@ fn watch_keys(on: PageKeys) {
         })
     });
     let last = last_place(ids, selected.read_only());
+    // 最後に焦点を置いたのが続きのセッションの行か。行が組を移ると焦点は文書の頭へ落ちる。続けて押したキーで
+    // 選んである判断待ちに答えないよう、画面を押すか、ほかへ焦点を移すまで受けない。
+    let from_rest = StoredValue::new(false);
+    let on_rest_row = |target: Option<web_sys::EventTarget>| {
+        target
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .and_then(|target| target.closest("a").ok().flatten())
+            .is_some_and(|row| row.closest(REST).ok().flatten().is_some())
+    };
+    let focused = window_event_listener(leptos::ev::focusin, move |event| {
+        from_rest.set_value(on_rest_row(event.target()));
+    });
+    let pointed = window_event_listener(leptos::ev::pointerdown, move |event| {
+        from_rest.set_value(on_rest_row(event.target()));
+    });
     let handle = window_event_listener(leptos::ev::keydown, move |event| {
         let Some(page) = page.try_get_untracked().flatten() else {
             return;
@@ -426,8 +482,10 @@ fn watch_keys(on: PageKeys) {
             .target()
             .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
             .is_none_or(|target| {
-                page.contains(Some(&target))
-                    || matches!(target.tag_name().as_str(), "BODY" | "HTML")
+                // 続きのセッションの行は判断待ちではない。そこで押したキーで、選んである別の判断待ちに答えない。
+                (page.contains(Some(&target)) && target.closest(REST).ok().flatten().is_none())
+                    || (matches!(target.tag_name().as_str(), "BODY" | "HTML")
+                        && !from_rest.get_value())
                     || target.closest(keys::NAV).ok().flatten().is_some()
             });
         if !here || show_resolved.get_untracked() {
@@ -459,7 +517,11 @@ fn watch_keys(on: PageKeys) {
             None => {}
         }
     });
-    on_cleanup(move || handle.remove());
+    on_cleanup(move || {
+        handle.remove();
+        focused.remove();
+        pointed.remove();
+    });
 }
 
 /// 開いた1件が一覧にあった、最後の位置。答えて消えたあとも、続きの位置から次と前へ移れるように覚える。
@@ -936,6 +998,10 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
         let text = answer::reversal_badge(&plan, at, utc_offset_secs());
         view! { <span class=class data-ui="attention-reversal">{text}</span> }
     });
+    // main・費用・権限・公開にかかわる質問（#829）。
+    let high_impact = fields.high_impact.map(
+        |text| view! { <span class="chip high-impact" data-ui="attention-high-impact">{text}</span> },
+    );
     let id = item.id.clone();
     let key = id.0.clone();
     let on = {
@@ -964,6 +1030,7 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
                     <span class="weak">{meta}</span>
                     {deadline}
                     {reversal}
+                    {high_impact}
                     {missing}
                 </span>
                 {fields.ask.map(|ask| view! { <span class="attention-ask">{ask}</span> })}
@@ -1066,12 +1133,14 @@ fn ResolvedList(shared: Shared) -> impl IntoView {
                 .await
                 .map(|list| list.items)
                 .map_err(|failure| failure.to_string());
+            feedback::load().await;
             // 取っている間に未回答へ切り替えることがある。
             fetched.try_set(Some(result));
         });
     });
 
     view! {
+        <feedback::MaterialSummary />
         {move || match fetched.get() {
             None => view! { <p class="weak">"読み込み中…"</p> }.into_any(),
             Some(Err(message)) => view! { <p class="notice notice-error" role="alert">{message}</p> }.into_any(),
@@ -1123,6 +1192,7 @@ fn ResolvedRow(entry: Entry) -> impl IntoView {
                     <span>{text}</span>
                 </p>
             })}
+            {feedback::row_button(&item.id)}
         </li>
     }
 }
@@ -1237,7 +1307,7 @@ fn AttentionContext(shared: Shared, item: AttentionItem) -> impl IntoView {
                     media.extend(page.posts.into_iter().filter(|post| post.media.is_some()));
                 }
             }
-            media.sort_by_key(|post| Reverse(post.posted_at));
+            media.small_sort_by_key(|post| Reverse(post.posted_at));
             media.truncate(MAX_CONTEXT_MEDIA);
             // 取っている間に別の判断待ちへ移ることがある。
             posts.try_set(Some(media));

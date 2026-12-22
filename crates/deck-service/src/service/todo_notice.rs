@@ -54,7 +54,8 @@ use serde::{Deserialize, Serialize};
 
 use super::dot_writes::{adopted_work, starts_without_approval};
 use super::{
-    Service, calibration, dot_questions, is_ended, lock, stall_watch, track_order, tracks,
+    Service, calibration, dot_questions, is_ended, lock, measurement, stall_watch, track_order,
+    tracks,
 };
 use crate::activity::attention_of_project;
 use crate::coordinator::coordinator_id;
@@ -211,6 +212,8 @@ pub(super) fn open_attention_items_by_project(
         .filter(|item| item.status == AttentionStatus::Open && !item.is_by_policy())
         // 判断の答え合わせ（#216）は答えなくても困らない問いなので、作業を止める数には入れない。
         .filter(|item| !calibration::is_calibration(&item.id))
+        // 計測の結果を採るか（#205）も、答えても何も動かず、候補の数だけ増えるので入れない。
+        .filter(|item| !measurement::is_measurement_ask(&item.id))
     {
         let asker = dot_questions::asker(&item.id);
         let stall = stall_watch::parse_id(&item.id).map(|(_, project)| project);
@@ -769,6 +772,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,

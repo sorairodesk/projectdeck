@@ -12,6 +12,8 @@
 //!   読んで dot に送れるようにする。設定は [`FileConfig`] の `duet_gateway`。
 //! - クラウド接続：クラウドのエージェントに、印を付けた Track の分だけ Deck の MCP を使わせる。
 //!   [`cloud_router`] を `cloud_mcp.bind` で待ち受け、トンネルの先にする。設定は [`FileConfig`] の `cloud_mcp`。
+//! - プレビューの入口（[`preview_router`]）：作っているアプリの dev server を、画面の API とは別のポートで
+//!   中継する（#102）。設定は [`FileConfig`] の `preview`。
 //! - MCP の道具の定義と返却の大きさの見積もり（`GET /v2/mcp-usage`、#144）：dot・Duet・クラウドの
 //!   MCP の道具ごとに、定義と返却をトークンの数に見積もって数える。`mcp_usage.rs`。
 //! - MCP の窓口で呼ばれた道具の履歴（`GET /v2/mcp-calls`、#244）：dot・Duet・クラウドの `tools/call` を
@@ -44,9 +46,11 @@ mod mcp_usage;
 mod media;
 mod otel;
 mod perf;
+mod preview_proxy;
 mod progress;
 mod redact;
 mod service;
+mod terminal;
 mod tunnel;
 mod view;
 mod web;
@@ -64,7 +68,8 @@ pub use client_addr::{ClientAddr, ClientAddressListener, LINE_TIMEOUT, PROXY_V1_
 pub use cloud::{CLOUD_MCP_PATH, cloud_router};
 pub use config::{
     BoardSettings, CloudMcpConfig, CoordinatorSettings, DeviceConfig, DuetGatewayConfig,
-    FileConfig, LegacyOrcaSettings, MergeQueueSettings, ProjectSettings, TailscaleIdentityConfig,
+    FileConfig, LegacyOrcaSettings, MergeQueueSettings, PreviewConfig, ProjectSettings,
+    TailscaleIdentityConfig,
 };
 pub use config::{
     CLAUDE_ACCOUNTS_FILE, CLAUDE_PRICES_FILE, ClaudeAccounts, SECOND_REVIEW_FILE,
@@ -77,6 +82,8 @@ pub use harness::{
 };
 // 会話の中の `gh` の名義の関門（service/gh_gate.rs）。
 pub use gh_gate::{GH_IDENTITIES_FILE, GhIdentities, load_gh_identities};
+// 作っているアプリのプレビューを、Deck を通して見る入口（#102）。
+pub use preview_proxy::{PREVIEW_FEATURE, preview_router, spawn_preview_proxy};
 // 起動の前に、危ない設定の組み合わせを調べる。
 pub use doctor::{Finding, Level as FindingLevel, examine as examine_config, has_refusal};
 pub use duet::{
@@ -93,11 +100,12 @@ pub use mcp_usage::MCP_USAGE_PATH;
 pub use otel::{
     AGENT_TRACES_OFF_FILE, TraceReceiver, agent_traces_enabled, new_trace_secret, trace_router,
 };
+pub use service::IdeaJudging;
 // 企画のアイコンの提案（service/icon_suggest.rs）。
 pub use service::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
-    CloudReads, CommandLauncher, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo, RunningRelease,
-    SecondReview, Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
+    CloudReads, CommandLauncher, DeckReports, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo,
+    RunningRelease, SecondReview, Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
 };
 pub use service::{IconSuggest, RepoAbout};
 // ハーネスの作業の追記・プラグイン・権限のモードを起動の設定に重ねる（deck-eval も使う）。
@@ -112,6 +120,8 @@ pub use service::{
     is_unprocessable,
 };
 pub use service::{DRAIN_MAX_SECS, DRAIN_PATH};
+// 作業セッションを許可待ちで止めずに進める企画（service/work_autonomy.rs）。
+pub use service::{WORK_AUTONOMY_FILE, WorkAutonomySettings, load_work_autonomy};
 pub use workspace::{Shell, Workspaces};
 // 判断待ちをスマホに知らせる。
 pub use config::NtfyConfig;
