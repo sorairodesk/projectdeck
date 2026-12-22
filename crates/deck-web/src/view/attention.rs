@@ -27,6 +27,7 @@ use web_sys::ResizeObserver;
 use crate::attention_context::{Conversation, Links, conversation_of, project_of, related_threads};
 use crate::attention_merge::{self, MergeGroup};
 use crate::attention_seen::{DWELL_MS, SeenGate, SeenSent};
+use crate::sort::SmallSort;
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::explained::ExplainedGate;
@@ -1237,7 +1238,7 @@ fn AttentionContext(shared: Shared, item: AttentionItem) -> impl IntoView {
                     media.extend(page.posts.into_iter().filter(|post| post.media.is_some()));
                 }
             }
-            media.sort_by_key(|post| Reverse(post.posted_at));
+            media.small_sort_by_key(|post| Reverse(post.posted_at));
             media.truncate(MAX_CONTEXT_MEDIA);
             // 取っている間に別の判断待ちへ移ることがある。
             posts.try_set(Some(media));
