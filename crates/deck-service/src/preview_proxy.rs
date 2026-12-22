@@ -8,11 +8,13 @@
 //!   この入口だけの Cookie に替わる（[`gate`]）。Deck のトークンは、この入口では受けない。
 //! - 先：Cookie が指す worktree の、今動いているプレビューの loopback のポートだけ。要求からは選べない。
 //! - 通し方：[`upstream`]。HTTP（SSE も）と WebSocket（HMR）。
+//! - 足すもの：枠の中の HTML のページに、要素を選ぶスクリプトを1つだけ（[`inject`]）。
 //!
 //! 守れることと限りは docs/security.md。
 
 mod gate;
 mod headers;
+mod inject;
 mod upstream;
 
 pub(crate) use gate::{Gate, Grant, TICKET_SECS};
@@ -112,6 +114,11 @@ async fn handle(State(proxy): State<Arc<Proxy>>, request: Request) -> Response {
     let path = request.uri().path();
     if path == ENTER_PATH && request.method() == Method::GET {
         return enter(&proxy, &request);
+    }
+    if request.method() == Method::GET
+        && let Some(script) = inject::script(path)
+    {
+        return script;
     }
     if path == OWN_PATH || path.starts_with(&format!("{OWN_PATH}/")) {
         return page(StatusCode::NOT_FOUND, "そのパスはない", None);
@@ -290,7 +297,7 @@ async fn relay(
         .path_and_query()
         .map_or("/", |target| target.as_str())
         .to_owned();
-    let headers = headers::to_upstream(request.headers(), &rewrite, proxy.service.api_token());
+    let mut headers = headers::to_upstream(request.headers(), &rewrite, proxy.service.api_token());
 
     if is_websocket(&request) {
         let browser = hyper::upgrade::on(&mut request);
@@ -322,12 +329,24 @@ async fn relay(
     }
 
     let method = request.method().clone();
+    let visit = inject::is_page_visit(&method, request.headers());
+    if visit {
+        inject::ask_plain(&mut headers);
+    }
     let Ok(sent) = Sent::of(request.headers()) else {
         return page(StatusCode::BAD_REQUEST, "本文の長さが読めない", None);
     };
     let body = request.into_body();
     match upstream::send(port, &method, &target, &headers, sent, body, permit).await {
-        Ok((head, body)) => answer(&head, body, &rewrite),
+        Ok((mut head, mut body)) => {
+            let element = visit
+                .then(|| inject::element_for(head.status, &head.headers, rewrite.https))
+                .flatten();
+            if let Some(element) = element {
+                body = inject::insert(&mut head.headers, body, &element).await;
+            }
+            answer(&head, body, &rewrite)
+        }
         Err(_) => unreachable_page(),
     }
 }
