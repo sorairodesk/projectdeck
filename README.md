@@ -87,7 +87,7 @@ loopback の外で待ち受けるときは、API のトークンが要ります�
 ## 道案内
 
 - **使う：** [設定](docs/settings.md)、[判断待ち](docs/attention.md)（期限と失効、修正して承認、リスクの段階、答え方の集計）、[セキュリティと信頼の前提](docs/security.md)（API のトークン、Tailscale Serve、GitHub との境目と実装の許可）、[判断の記録の書き出し](docs/export.md)、[deck-cli のコマンド](docs/cli.md)
-- **GitHub とエージェント：** [GitHub との分担](docs/github.md)、[bot の窓口](docs/bot-gateway.md)、[AI の構成](docs/agent-config.md)、[ハーネスの層](docs/harness.md)、[おやすみモード](docs/overnight-mode.md)、[作業の前の確かめと企画の原則](docs/before-work.md)
+- **GitHub とエージェント：** [GitHub との分担](docs/github.md)、[bot の窓口](docs/bot-gateway.md)、[Deck の不具合の報告](docs/deck-reports.md)、[AI の構成](docs/agent-config.md)、[ハーネスの層](docs/harness.md)、[おやすみモード](docs/overnight-mode.md)、[作業の前の確かめと企画の原則](docs/before-work.md)
 - **見る・比べる：** [見張りと記録](docs/observability.md)（MCP が文脈に入れる量の計測も）、[ハーネスの回帰の比べ](docs/evals.md)
 - **本番と開発：** [版の切り替え](docs/release-switch.md)、[データの形の互換](docs/data-compat.md)、[作業の区画](docs/lanes.md)、[worktree ごとのポートとフック](docs/worktree-hooks.md)、[crate の役割と確認済みの範囲](docs/crates.md)
 

@@ -320,6 +320,10 @@ fn dot_write_allowed(write: &DotWrite, item: &AttentionItem, seen: &Seen) -> boo
         } => *from != Column::Idea && track(id).is_some_and(|t| t.column == *from),
         DotWrite::StartSession { work, .. } => adopted_work(state, work),
         DotWrite::SendMessage { session, .. } => sends_to_own_work(item, session, seen),
+        // Deck の不具合の報告は、ほかの企画から公開の場所に出るので、利用者が全文を見て決める（#796）。
+        DotWrite::CreateIssue {
+            deck_report: true, ..
+        } => false,
         // 採用した Track に足す Issue は採用でもあるので、利用者が決める。
         DotWrite::CreateIssue {
             track: Some(id), ..
@@ -670,6 +674,12 @@ mod tests {
         };
         assert!(decides(&create(None)));
         assert!(decides(&create(Some("idea"))));
+        let report = dot_write(json!({"op": "create_issue", "project": "p", "title": "t",
+            "body": "b", "deck_report": true}));
+        assert!(
+            !decides(&report),
+            "ほかの企画から公開の場所に出る Deck の不具合の報告"
+        );
         assert!(
             !decides(&create(Some("todo"))),
             "採用した Track に足すのは採用"

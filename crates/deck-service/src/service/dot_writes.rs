@@ -101,6 +101,10 @@ pub(super) enum DotWrite {
         /// Issue を足し、bot が承認なしに始められるようにしないため）。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         adopted_track: bool,
+        /// Deck 自身の不具合の報告（`report_deck_issue`、`deck_reports.rs`）。行う直前に、公開の場所に
+        /// 出せないものがないかをもう一度見る。おやすみモードでは決めない。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deck_report: bool,
     },
     /// Idea の Track のつないだ Issue に、精査のコメントを書く（#163）。勧めを書くだけで、採用・保留・
     /// 見送りは利用者が決める。
@@ -141,7 +145,7 @@ impl DotWrite {
 
 /// 承認の設定のどれを見るか。
 #[derive(Debug, Clone, Copy)]
-enum Gate {
+pub(super) enum Gate {
     Kind(DotWriteKind),
     /// Issue を作るのは、企画の「Idea から Issue を作るときの設定」を見る（保存していなければ手動）。
     /// 画面で Idea から Issue を作るときと同じ設定にそろえる。
@@ -157,7 +161,7 @@ enum Gate {
 }
 
 /// ツールの入力を確かめた結果。
-enum Resolved {
+pub(super) enum Resolved {
     /// 行うことがない（もうその状態）。
     Unchanged(Value),
     Write {
@@ -289,7 +293,7 @@ struct SendArgs {
     text: String,
 }
 
-fn arguments<T: DeserializeOwned>(value: &Value) -> Result<T, ApiError> {
+pub(super) fn arguments<T: DeserializeOwned>(value: &Value) -> Result<T, ApiError> {
     T::deserialize(value).map_err(|error| invalid(format!("引数が正しくない: {error}")))
 }
 
@@ -1247,9 +1251,11 @@ impl Service {
                         idea: args.idea,
                         track: track.map(|t| t.id.clone()),
                         adopted_track: adopted,
+                        deck_report: false,
                     }),
                 })
             }
+            "report_deck_issue" => self.resolve_deck_report(coordinator, scope, &state, input),
             "review_idea" => {
                 let args: ReviewIdeaArgs = arguments(input)?;
                 let text = args.text.trim().to_string();
@@ -1792,7 +1798,11 @@ impl Service {
                 idea,
                 track,
                 adopted_track,
+                deck_report,
             } => {
+                if *deck_report {
+                    self.recheck_deck_report(title, body)?;
+                }
                 // 頼んだあとで Track が採用の列に動いたなら作らない（頼んだときの承認は、採用の Track に
                 // 足す承認ではない）。この版より前に頼まれた書き込みも同じに扱う。
                 if let Some(id) = track
@@ -1824,6 +1834,9 @@ impl Service {
                 let issue = created.issue.clone().ok_or_else(|| {
                     internal("Issue を作ったが、Idea に Issue が記録されていない")
                 })?;
+                if let (true, Some(target)) = (*deck_report, &created.target) {
+                    self.label_deck_report(&target.repo, issue.number);
+                }
                 let mut value = json!({
                     "idea": created.id,
                     "issue": issue,

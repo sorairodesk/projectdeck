@@ -15,10 +15,10 @@ pub const CHAT_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 /// 統括 dot が使える MCP のツール。サービスの MCP サーバーの名前は [`DECK_MCP_SERVER`] にする。
 ///
 /// `deck_state`・`deck_work`・`read_session`・`read_slack` は読むだけ（`read_slack` はサービスが Slack を
-/// 設定しているときだけ出す）。`post_to_gateway` は窓口（Duet・Muse など）への質問と報告を残すだけで、
+/// 設定しているときだけ出す）。`report_deck_issue` は、動いている版のリポジトリを持つ企画があるときだけ出す。`post_to_gateway` は窓口（Duet・Muse など）への質問と報告を残すだけで、
 /// Deck の状態は変えない。残りは Deck への書き込みで、利用者の承認を挟むかは
 /// サービスが企画の設定で決める（CLI の権限の確認では止めない）。
-pub const COORDINATOR_MCP_TOOLS: [&str; 15] = [
+pub const COORDINATOR_MCP_TOOLS: [&str; 16] = [
     "mcp__deck__deck_state",
     "mcp__deck__deck_work",
     "mcp__deck__read_session",
@@ -28,6 +28,7 @@ pub const COORDINATOR_MCP_TOOLS: [&str; 15] = [
     "mcp__deck__start_track_session",
     "mcp__deck__send_to_session",
     "mcp__deck__create_issue",
+    "mcp__deck__report_deck_issue",
     "mcp__deck__review_idea",
     "mcp__deck__ask_user",
     "mcp__deck__supersede_asks",

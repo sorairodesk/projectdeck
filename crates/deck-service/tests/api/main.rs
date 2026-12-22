@@ -13,6 +13,7 @@ mod cloud;
 mod common;
 mod decision_explanation;
 mod decision_packs;
+mod deck_reports;
 mod devices;
 mod dot;
 mod drain;
