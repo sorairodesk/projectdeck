@@ -4,9 +4,8 @@
 //! 測ってサービスに送り、サービスはそれをファイルに残す。読み出しは操作ごとの回数と p50・p95・最大。
 //!
 //! p95 の目標（[`PerfOp::budget_ms`]）と表示名（[`PerfOp::label`]）、判定に要る回数（[`PERF_MIN_COUNT`]）
-//! もここに置き、Web の表示の速さの画面（deck-web の `perf_budget.rs`）とサービスの週に1回の見張り
-//! （deck-service の `service/perf_watch.rs`）が同じ表を読む（#689）。CLI の `deck-cli/src/perf.rs` は
-//! まだ写しを持っている（ここに寄せるのは #689 の残り）。
+//! もここに置き、Web の表示の速さの画面（deck-web の `perf_budget.rs`）、サービスの週に1回の見張り
+//! （deck-service の `service/perf_watch.rs`）、CLI（deck-cli の `perf.rs`）が同じ表を読む（#689）。
 //!
 //! 目標は、Google の RAIL の考え方と Core Web Vitals の INP の基準から決めた。
 //!
