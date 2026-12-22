@@ -23,14 +23,9 @@
 - 作業が複数の区画を触るときは、触る区画をすべて書きます。分からないときは多めに書きます。
 - 表にないファイルを触るときは、いちばん近いフォルダの区画を書きます。新しいファイルを足したら、この表にも足します。表に載っていないファイルが新しく増えると、CI の `format` の job が落ちます（`.github/scripts/lanes_unlisted.py`、#568）。
 
-## 自動マージを入れるときは `auto-update` ラベルも付ける
+## 自動マージを入れたあとは、develop を取り込み直さない
 
-develop 向けの PR に自動マージを入れたら、`auto-update` ラベルも付けます。ラベルの付いた PR は、GitHub Actions（`.github/workflows/auto-update.yml`）が番の来たときに develop へ追いつかせ（Update branch）、CI を走らせ直します。レーンが自分で取り込み直さなくても順に入ります。ただし今は止めています（[docs/github.md](github.md) の「番が来るまで取り込み直さない」）。止めている間は、古くなったらレーンが自分で取り込み直します。
-
-- 番の決め方は `.github/scripts/merge_turn.py` と同じで、1度に1本だけ追いつかせます（[番が来るまで取り込み直さない](github.md#番が来るまで取り込み直さないgithubscriptsmerge_turnpy)）。ラベルのない PR は待つ相手には数えますが、Actions は追いつかせません。
-- 追いつかせると、PR のブランチに develop を取り込むコミットが足されます。手元で続けるときは、push の前に pull します。
-- 自分で取り込み直したいときは、ラベルを外します。`hold` ラベルや題の `WIP:` の PR は、ラベルがあっても対象の外です。
-- develop のワークフロー（`.github/workflows/`）の変更を取り込むときなど、GitHub が追いつかせを断ったときは、Actions がラベルを外して PR にそう書きます。そのときはレーンが自分で取り込み直します。
+develop 向けの PR は、必須のチェックが通っていれば、develop より古くても入ります。develop を取り込むのは、衝突したときと、develop の変更が要るときだけにします（[develop は入ったあとの検査で守る](github.md#develop-は入ったあとの検査で守るgithubscriptsdevelop_cipy)）。`auto-update` ラベルは使わなくなりました。
 
 ## merge のコミットに署名の行を残さない
 

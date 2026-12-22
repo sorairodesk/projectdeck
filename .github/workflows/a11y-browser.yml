@@ -36,7 +36,8 @@ permissions:
 
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('a11y-browser-pr-{0}', github.event.pull_request.number) || 'a11y-browser-develop' }}
-  cancel-in-progress: true
+  # develop では止めない。続けて入っても、走っているものは終わらせ、待つのは最新の1つだけにする。
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # どの job を回すかを、PR が変えたファイルと Draft かどうかで決める。PR 以外では両方回す。
@@ -215,3 +216,23 @@ jobs:
             crates/deck-web/a11y-browser/startup.txt
             crates/deck-web/a11y-browser/lazy.txt
           if-no-files-found: ignore
+
+  # develop で落ちたら、最後に緑だったあとに入った PR にコメントで知らせる（develop_ci.py の report）。
+  develop-red:
+    needs: [axe, startup]
+    if: ${{ failure() && github.ref == 'refs/heads/develop' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 緑のあとに入った PR に知らせる
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.run_id }}
+        run: python3 .github/scripts/develop_ci.py report --workflow a11y-browser.yml --run-id "$RUN"

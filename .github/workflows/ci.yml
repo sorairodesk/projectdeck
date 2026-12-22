@@ -12,7 +12,7 @@ on:
 permissions:
   contents: read
 
-# 同じ PR の古い実行は、新しい push が来たら止める（develop を取り込むたびに古い実行が残って
+# 同じ PR の古い実行は、新しい push が来たら止める（push のたびに古い実行が残って
 # CI が詰まるため）。develop・main への push と定期・手動の実行は、実行ごとに別の組にして止めない
 # （組が同じだと、待っている実行が新しい実行に置き換わって消える）。
 concurrency:
@@ -29,7 +29,7 @@ jobs:
           toolchain: stable
           components: rustfmt
       # 依存クレートのビルド結果を job ごとに使い回す（ci）。保存は develop・main で走ったときだけにして、
-      # PR は develop の保存を読むだけにする（PR ごとに保存すると枠を食い合って消し合う）。auto-update が
+      # PR は develop の保存を読むだけにする（PR ごとに保存すると枠を食い合って消し合う）。
       # PR のブランチで手動で起動した実行（workflow_dispatch）も保存しない。
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -44,7 +44,7 @@ jobs:
       # 見出しを変えたりしたときに、どのファイルのどのリンクかと直し方を出して落とす。外のリンクは見ない。
       - name: 文書のリンクの確認
         run: python3 .github/scripts/doc_links.py
-      # .github/scripts の Python の試験（取り込み直す番の決め方など）。GitHub は読まない。
+      # .github/scripts の Python の試験（develop の検査を起動する決め方など）。GitHub は読まない。
       - name: スクリプトの試験
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
       # 入ったコミットに、エージェントの署名の行が残っていないか。もう書き換えられないので、知らせるだけにする。
@@ -187,7 +187,7 @@ jobs:
 
   # PR では回さない。unit-tests と同じ試験をもう一度回して lcov を成果物に置くだけで、合否は決めない。
   # PR のたびに回すと、CI の実行時間の約15%を使い、ほかの検査の順番待ちが延びた（2026-12-22 に数えた）。
-  # develop・main への push と、定期・手動の実行（auto-update が develop で起動するものを含む）で回す。
+  # develop・main への push と、定期・手動の実行（develop-ci が develop で起動するものを含む）で回す。
   coverage:
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
@@ -245,3 +245,48 @@ jobs:
         run: cargo clippy -p deck-web --all-targets --target wasm32-unknown-unknown --locked -- -D warnings
       - name: deck-web の WASM 向け Clippy（試験込み、画面ごとに分ける split）
         run: cargo clippy -p deck-web --all-targets --target wasm32-unknown-unknown --features split --locked -- -D warnings
+
+  # 自動マージ待ちの PR は、必須の検査が通るとここで入る。その push では develop の検査が起動しないので、
+  # merge を少し待って起動する（develop-ci.yml）。自動マージ待ちでない PR では、すぐ終わる。
+  after-merge:
+    needs: [format, test]
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.base.ref == 'develop' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 入ったら develop の検査を起動する
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: python3 .github/scripts/develop_ci.py ensure --after-pr "$PR"
+
+  # develop で落ちたら、最後に緑だったあとに入った PR にコメントで知らせる（develop_ci.py の report）。
+  # audit（新しい脆弱性の公表でも落ちる）と coverage（unit-tests と同じ試験）は見ない。
+  develop-red:
+    needs: [format, test, wasm, decision-explanation-feature]
+    if: ${{ failure() && github.ref == 'refs/heads/develop' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 緑のあとに入った PR に知らせる
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.run_id }}
+        run: python3 .github/scripts/develop_ci.py report --workflow ci.yml --run-id "$RUN"
