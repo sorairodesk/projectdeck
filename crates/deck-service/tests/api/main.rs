@@ -46,6 +46,7 @@ mod settings;
 mod state;
 mod threads;
 mod traces;
+mod track_places;
 mod track_provenance;
 mod tracks;
 mod ui_pick;

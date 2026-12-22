@@ -61,6 +61,7 @@ mod settings;
 mod state;
 mod threads;
 mod time_use;
+mod track_places;
 mod track_provenance;
 mod tracks;
 mod ui_pick;
@@ -185,6 +186,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(run_tally::routes())
         .merge(calibration_stats::routes())
         .merge(track_provenance::routes())
+        .merge(track_places::routes())
         .merge(perf_routes())
         .merge(drain_routes())
         .merge(auth::routes())
