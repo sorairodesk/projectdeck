@@ -17,6 +17,8 @@
 
 use deck_sources::QueuePr;
 
+use super::super::bot_control::{Tracked, WriteOp};
+use super::withdraw::log_write;
 use super::*;
 
 /// 更新の大きさのラベル。大きい順。
@@ -115,22 +117,27 @@ impl Service {
         for pr in open.iter().filter(|pr| is_dependency_update(pr)) {
             let want = update_size(&pr.title, &pr.body).label();
             let has = |label: &str| pr.labels.iter().any(|l| l.eq_ignore_ascii_case(label));
-            let result = (|| {
-                if !has(want) {
-                    queue.github.add_label(&config.repo, pr.number, want)?;
-                }
-                for other in DEPENDENCY_LABELS.iter().filter(|l| **l != want) {
-                    if has(other) {
-                        queue.github.remove_label(&config.repo, pr.number, other)?;
-                    }
-                }
-                Ok::<(), deck_sources::SourceError>(())
-            })();
-            if let Err(error) = result {
-                eprintln!(
-                    "deck-service: 依存の更新のラベル {}/{}#{}: {error}",
-                    config.repo.owner, config.repo.name, pr.number
+            let write = |add: bool, name: &str| {
+                let target = queue.write_target(config, pr.number, &pr.head_sha);
+                let result = self.bot_tracked_write(
+                    WriteOp::DepLabel { add, name },
+                    &target,
+                    || match add {
+                        true => queue.github.add_label(&config.repo, pr.number, name),
+                        false => queue.github.remove_label(&config.repo, pr.number, name),
+                    },
                 );
+                log_write(config, pr.number, "依存の更新のラベル", &result);
+                result == Tracked::Applied
+            };
+            // 付けたと確かめられなければ、前のラベルは外さない（次の回に足りない分だけを行う）。
+            if !has(want) && !write(true, want) {
+                continue;
+            }
+            for other in DEPENDENCY_LABELS.iter().filter(|l| **l != want) {
+                if has(other) && !write(false, other) {
+                    break;
+                }
             }
         }
     }

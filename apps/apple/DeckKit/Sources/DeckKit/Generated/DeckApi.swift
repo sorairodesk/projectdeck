@@ -1737,6 +1737,39 @@ public struct BotExclusionView: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 停止中に bot が GitHub へ送った「外す操作」（キューのラベルか自動マージを外す）。停止中に送るのはこの2つ
+/// だけで、どちらも PR が merge されにくくなる向きにしか動かない。
+public struct BotWithdrawnView: Codable, Sendable, Equatable, Hashable {
+	/// `owner/name`。
+	public let repo: String
+	public let pr: UInt32
+	/// 何をしたかと、結果が分かっているか。
+	public let detail: String
+	public let at: Date
+
+	public init(repo: String, pr: UInt32, detail: String, at: Date) {
+		self.repo = repo
+		self.pr = pr
+		self.detail = detail
+		self.at = at
+	}
+}
+
+/// 結果の分からない自動マージの有効化が残り、「遅れて自動マージが入り得る」PR。PR が merge されるまで消えない。
+public struct BotLateAutoMergeView: Codable, Sendable, Equatable, Hashable {
+	/// `owner/name`。
+	public let repo: String
+	public let pr: UInt32
+	/// 残っている危険と、確実に止める手段。
+	public let detail: String
+
+	public init(repo: String, pr: UInt32, detail: String) {
+		self.repo = repo
+		self.pr = pr
+		self.detail = detail
+	}
+}
+
 /// `GET /v2/bot-control` の応答。通信断のときクライアントは最終確認時刻（`checked_at`）と状態未確認を出し、
 /// 成功を先取りしない。
 public struct BotControlStatus: Codable, Sendable, Equatable, Hashable {
@@ -1756,6 +1789,10 @@ public struct BotControlStatus: Codable, Sendable, Equatable, Hashable {
 	public let exclusions: [BotExclusionView]?
 	/// 解除条件・次にできること（理由コード）。
 	public let conditions: [String]?
+	/// 停止中に外したもの（この停止の間に送った分）。停止中も、この2つの外す操作だけは GitHub に書く。
+	public let withdrawn: [BotWithdrawnView]?
+	/// 遅れて自動マージが入り得る PR。
+	public let late_auto_merge: [BotLateAutoMergeView]?
 	/// 「外部作業開始可」。`Paused` で `registered` の引き渡しが `active` のときだけ真。
 	public let external_work_ready: Bool
 	/// 停止取消済みで、対象は未確認（Running でも外部作業可と表示しない）。
@@ -1764,7 +1801,7 @@ public struct BotControlStatus: Codable, Sendable, Equatable, Hashable {
 	public let overlong: Bool
 	public let checked_at: Date
 
-	public init(phase: BotPhase, revision: Int64, generation: UInt64, reason: String?, note: String?, origin: String?, actor: String?, since: Date?, handoff_mode: BotHandoffMode?, handoffs: [BotHandoffView]?, unresolved: [BotUnresolvedView]?, exclusions: [BotExclusionView]?, conditions: [String]?, external_work_ready: Bool, cancelled_unconfirmed: Bool, overlong: Bool, checked_at: Date) {
+	public init(phase: BotPhase, revision: Int64, generation: UInt64, reason: String?, note: String?, origin: String?, actor: String?, since: Date?, handoff_mode: BotHandoffMode?, handoffs: [BotHandoffView]?, unresolved: [BotUnresolvedView]?, exclusions: [BotExclusionView]?, conditions: [String]?, withdrawn: [BotWithdrawnView]?, late_auto_merge: [BotLateAutoMergeView]?, external_work_ready: Bool, cancelled_unconfirmed: Bool, overlong: Bool, checked_at: Date) {
 		self.phase = phase
 		self.revision = revision
 		self.generation = generation
@@ -1778,6 +1815,8 @@ public struct BotControlStatus: Codable, Sendable, Equatable, Hashable {
 		self.unresolved = unresolved
 		self.exclusions = exclusions
 		self.conditions = conditions
+		self.withdrawn = withdrawn
+		self.late_auto_merge = late_auto_merge
 		self.external_work_ready = external_work_ready
 		self.cancelled_unconfirmed = cancelled_unconfirmed
 		self.overlong = overlong

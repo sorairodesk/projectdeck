@@ -6,14 +6,16 @@
 //! も、この判断待ちには答えない）。PR は先にキューへ進む（案は merge を止めない）。
 //!
 //! 「Track にする」と答えたら、定期の処理（[`Service::settle_test_ideas`]）が、案を書いた Issue を
-//! PR のリポジトリに立て、それをつないだ Track を Todo に置く。Issue は本文の印で、Track はその Issue
-//! をつないだ Track があるかで確かめるので、やり直しても二重に作らない。聞くのは PR ごとに1回だけ
-//! （判断待ちの ID が PR で決まる）。
+//! PR のリポジトリに立て、それをつないだ Track を Todo に置く。Issue の作成は、判断待ちの ID を要求の番号に
+//! して台帳（#773）に残すので、結果が分からなくても作り直さない（その要求だけの目印で探す）。Track はその Issue
+//! をつないだ Track があるかで確かめる。聞くのは PR ごとに1回だけ（判断待ちの ID が PR で決まる）。
 
 use std::collections::BTreeSet;
 
 use deck_sources::QueuePr;
 
+use super::super::bot_control::ledger::RequestEnd;
+use super::super::bot_control::{NewIssue, Tracked};
 use super::*;
 
 /// レビューの記録で、テストの案を置く節の見出し（表の後ろに置くので、知らせには出ない）。
@@ -192,13 +194,17 @@ impl Service {
             if item.status == AttentionStatus::Open {
                 continue;
             }
-            if adopted(&item)
-                && let Err(error) = self.adopt_test_ideas(queue, &item)
-            {
-                eprintln!(
-                    "deck-service: テストの案を Track にできない（次の回にやり直す）: {error}"
-                );
-                continue;
+            if adopted(&item) {
+                match self.adopt_test_ideas(queue, &item) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        eprintln!(
+                            "deck-service: テストの案を Track にできない（次の回にやり直す）: {error}"
+                        );
+                        continue;
+                    }
+                }
             }
             queue.pending().ids.remove(&id);
         }
@@ -244,8 +250,9 @@ impl Service {
         }
     }
 
-    /// 案を書いた Issue を立て（あれば使い）、それをつないだ Track がなければ Todo に作る。
-    fn adopt_test_ideas(&self, queue: &MergeQueue, item: &AttentionItem) -> Result<(), String> {
+    /// 案を書いた Issue を立て（あれば使い）、それをつないだ Track がなければ Todo に作る。停止・保護で送れないか、
+    /// 作成の結果がまだ分からなければ `false`（次の回に続きを行う）。
+    fn adopt_test_ideas(&self, queue: &MergeQueue, item: &AttentionItem) -> Result<bool, String> {
         let (repo, number) =
             parse_id(&item.id.0).ok_or_else(|| format!("ID {} を読めない", item.id.0))?;
         let config = queue
@@ -254,28 +261,52 @@ impl Service {
             .find(|c| same_repo(&c.repo, &repo))
             .ok_or_else(|| format!("{}/{} はマージキューの設定にない", repo.owner, repo.name))?;
         let target = self.issues.target(&config.project, Some(&config.repo))?;
-        let marker = marker(&repo, number);
-        let since = Timestamp::from_unix_secs(item.created_at.unix_secs() - SEARCH_MARGIN_SECS)
-            .ok_or("Issue を探す起点の時刻が範囲外")?;
-        let found = self
-            .issues
-            .find_issue(&target.repo, &marker, since)
-            .map_err(|e| e.to_string())?;
-        let issue = match found {
+        let request = item.id.0.as_str();
+        let row = self
+            .bot_issue_request(&target.repo, request)
+            .map_err(|e| e.message)?;
+        let known = match &row {
+            Some(row) if row.issue.is_some() => row.issue,
+            // 送った結果が分からない。台帳の照合が、この要求の目印で探す。
+            Some(row) if !row.never_sent() => return Ok(false),
+            // この要求ではまだ届いていない。前の版が作った Issue が PR ごとの目印で見つかれば、それを使う。
+            _ => {
+                let since =
+                    Timestamp::from_unix_secs(item.created_at.unix_secs() - SEARCH_MARGIN_SECS)
+                        .ok_or("Issue を探す起点の時刻が範囲外")?;
+                self.issues
+                    .find_issue(&target.repo, &marker(&repo, number), since)
+                    .map_err(|e| e.to_string())?
+                    .map(|issue| issue.number.0)
+            }
+        };
+        let issue = match known {
             Some(issue) => issue,
             None => {
                 let title = format!("PR #{number} で足すとよいテスト");
                 let body = format!(
                     "PR #{number} の独立レビューで、変えた本体のファイルに対応するテストが見つからなかった。\
-                     レビュー担当が出したテストの案（#251）:\n\n{}\n\n{marker}\n",
-                    ideas_of(&item.ask)
+                     レビュー担当が出したテストの案（#251）:\n\n{}\n\n{}\n",
+                    ideas_of(&item.ask),
+                    marker(&repo, number)
                 );
-                self.issues
-                    .create_issue(&target.repo, &title, &body)
-                    .map_err(|e| e.to_string())?
+                let new = NewIssue {
+                    repo: &target.repo,
+                    request,
+                    permit: queue.permit.load(Ordering::SeqCst),
+                };
+                let created = self.bot_create_issue(&new, |mark| {
+                    self.issues
+                        .create_issue(&target.repo, &title, &format!("{body}{mark}\n"))
+                });
+                match created {
+                    Ok(number) => number,
+                    Err(Tracked::NotSent(why) | Tracked::Indeterminate(why)) => return Err(why),
+                    Err(_) => return Ok(false),
+                }
             }
         };
-        let link = GitHubItem::new(target.repo.clone(), issue.number);
+        let link = GitHubItem::new(target.repo.clone(), IssueNumber(issue));
         let state = lock(&self.inner).store.state().map_err(|e| e.to_string())?;
         let tracked = state.tracks.iter().any(|t| {
             t.links
@@ -283,8 +314,16 @@ impl Service {
                 .any(|l| l.item.github().is_some_and(|g| *g == link))
         });
         drop(state);
+        // 前の版の Issue を使ったなら、送られていない要求はもう要らない。
+        let end = || {
+            for end in [RequestEnd::Tracked, RequestEnd::Unneeded] {
+                self.bot_issue_request_end(&target.repo, request, end)
+                    .map_err(|e| e.message)?;
+            }
+            Ok(true)
+        };
         if tracked {
-            return Ok(());
+            return end();
         }
         self.create_track(CreateTrackRequest {
             project: config.project.clone(),
@@ -297,7 +336,7 @@ impl Service {
             idempotency_key: IdempotencyKey(format!("{}:track", item.id.0)),
         })
         .map_err(|e| e.message)?;
-        Ok(())
+        end()
     }
 }
 

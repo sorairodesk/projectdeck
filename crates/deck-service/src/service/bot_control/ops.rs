@@ -3,7 +3,7 @@
 //! ロックの順序：`bot.lock`（コマンドと台帳の短い書き込みを直列にする）→ `inner`。OS の待機・外部通信・
 //! 30 秒の停止要求の間は、どちらも持たない。
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -21,8 +21,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::ledger::{
-    Approval, ApprovalStatus, Grant, IssuanceRow, IssuanceState, READ_DELEGATION_SCOPE,
-    READ_DELEGATION_TTL_SECS, ReadDelegation,
+    Approval, ApprovalStatus, AttemptState, Grant, IssuanceKind, IssuanceRow, IssuanceState,
+    READ_DELEGATION_SCOPE, READ_DELEGATION_TTL_SECS, ReadDelegation,
 };
 use super::machine::{self, Audit, CancelInput, Ctx, Finalize, PauseInput, Reject, RejectKind};
 use super::ports::{HandoffPort, HostObserver, UnwiredHandoffPort, UnwiredHostObserver};
@@ -55,6 +55,8 @@ pub(crate) struct BotRuntime {
     /// 有効な保護範囲（個別排他）の覚え。コミットのたびに更新する。`inner` のロックの内側から、ロックを取らずに
     /// 範囲を確認するための写し（確かな源は永続した制御状態）。
     exclusions: Mutex<Vec<BotScope>>,
+    /// 台帳の行を最後に照合した時刻と、そのときの説明。GitHub を読み過ぎないように間隔をあける。
+    pub(super) checked: Mutex<HashMap<String, (Timestamp, String)>>,
     /// 試験用：この名前の境界を通るときに、本物の停止（所有者の `pause`）を差し込む。
     #[cfg(test)]
     pub(super) test_pause_at: Mutex<Option<String>>,
@@ -77,6 +79,7 @@ impl Default for BotRuntime {
             counter: AtomicU64::new(0),
             boot: AtomicU64::new(0),
             exclusions: Mutex::new(Vec::new()),
+            checked: Mutex::new(HashMap::new()),
             #[cfg(test)]
             test_pause_at: Mutex::new(None),
         }
@@ -336,10 +339,12 @@ impl Service {
             let Ok(mut row) = serde_json::from_str::<IssuanceRow>(&body) else {
                 continue;
             };
-            if row.state == IssuanceState::Sending {
+            if row.state == IssuanceState::Sending && row.kind != IssuanceKind::Unknown {
+                let why = "サービスの再起動で送信の結果が不明になった";
+                row.turn(AttemptState::Sending, AttemptState::Indeterminate, why);
                 row.state = IssuanceState::Unresolved;
                 row.updated_at = now;
-                row.note = Some("サービスの再起動で送信の結果が不明になった".into());
+                row.note = Some(why.into());
                 docs.push((
                     BotTable::Issuance,
                     id,
@@ -515,15 +520,22 @@ impl Service {
     /// 試験用：所有者として `pause`（引き渡しなし）を今すぐ出す。
     #[cfg(test)]
     pub(crate) fn bot_test_pause_now(&self) {
-        let (_, revision) = self.bot_read().unwrap();
+        self.bot_test_command(BotOperation::Pause);
+    }
+
+    /// 試験用：所有者として、引き渡しのない停止・再開・停止の取り消しを出す。
+    #[cfg(test)]
+    pub(crate) fn bot_test_command(&self, op: BotOperation) {
+        let (state, revision) = self.bot_read().unwrap();
+        let cancel = op == BotOperation::CancelPause;
         let command = BotControlCommand {
-            op: BotOperation::Pause,
+            op,
             request_id: format!("boundary-{revision}"),
             expected_revision: revision,
-            stop_generation: None,
+            stop_generation: state.stop_generation.filter(|_| cancel),
             reason: None,
             note: None,
-            handoff_mode: Some(BotHandoffMode::Without),
+            handoff_mode: (op == BotOperation::Pause).then_some(BotHandoffMode::Without),
             scopes: Vec::new(),
             handoff_id: None,
             operation_id: None,
@@ -536,12 +548,35 @@ impl Service {
             approval_kind: None,
             evidence_ref: None,
             link: None,
-            confirm: false,
+            confirm: op != BotOperation::Pause,
             grant_operation: None,
             subject: None,
         };
         self.bot_command(&BotActor::Owner("test".into()), "test", command)
             .unwrap();
+    }
+
+    /// 試験用：サービスが落ちて起動し直したことにする（送信中の覚えを失い、台帳と状態を読み直す）。
+    #[cfg(test)]
+    pub(crate) fn bot_test_restart(&self) {
+        lock(&self.bot.inflight).clear();
+        lock(&self.bot.checked).clear();
+        self.bot_open().unwrap();
+    }
+
+    /// 試験用：制御状態を復元する前（起動の途中）に戻す。[`Self::bot_test_restart`] で復元する。
+    #[cfg(test)]
+    pub(crate) fn bot_test_forget_state(&self) {
+        self.bot.phase.store(PHASE_UNKNOWN, Ordering::SeqCst);
+    }
+
+    /// 試験用：作業を別の持ち主に引き渡したときの排他を有効にする。
+    #[cfg(test)]
+    pub(crate) fn bot_test_handoff(&self, scope: BotScope) {
+        self.bot_test_exclusion(scope, true);
+        let (mut state, revision) = self.bot_read().unwrap();
+        state.exclusions.last_mut().unwrap().source = ExclusionSource::Handoff;
+        self.bot_write(revision, &state, &[], vec![]).unwrap();
     }
 
     /// 試験用：保護範囲（個別排他）を1つ有効にして保存する。`active=false` で外す。
@@ -565,8 +600,14 @@ impl Service {
     /// 試験用：保存してある排他をすべて失効させる。
     #[cfg(test)]
     pub(crate) fn bot_test_clear_exclusions(&self) {
+        self.bot_test_set_exclusions(false);
+    }
+
+    /// 試験用：保存してある排他のすべてを、有効か失効にする。
+    #[cfg(test)]
+    pub(crate) fn bot_test_set_exclusions(&self, active: bool) {
         let (mut state, revision) = self.bot_read().unwrap();
-        state.exclusions.iter_mut().for_each(|e| e.active = false);
+        state.exclusions.iter_mut().for_each(|e| e.active = active);
         self.bot_write(revision, &state, &[], vec![]).unwrap();
     }
 
@@ -574,7 +615,23 @@ impl Service {
 
     pub fn bot_status(&self) -> Result<BotControlStatus, ApiError> {
         let (state, revision) = self.bot_read().map_err(internal)?;
-        Ok(machine::status(&state, revision, self.clock.now()))
+        Ok(self.bot_status_of(&state, revision))
+    }
+
+    /// 制御状態に、台帳から作る表示（停止中に外したもの、遅れて自動マージが入り得る PR）を足す。台帳を読めない
+    /// ときも、停止の操作は止めず、読めないことを出す。
+    pub(super) fn bot_status_of(&self, state: &BotState, revision: i64) -> BotControlStatus {
+        let mut status = machine::status(state, revision, self.clock.now());
+        match self.bot_docs::<IssuanceRow>(BotTable::Issuance) {
+            Ok(rows) => super::writes::show(&mut status, state, &rows),
+            Err(_) => status.conditions.push("ledger_unreadable".into()),
+        }
+        status
+    }
+
+    /// 制御状態を復元したか（起動の途中と、読めなかったときは偽）。
+    pub(super) fn bot_restored(&self) -> bool {
+        self.bot.phase.load(Ordering::SeqCst) != PHASE_UNKNOWN
     }
 
     // ---- 認可 ----
@@ -733,7 +790,7 @@ impl Service {
     ) -> Result<BotControlResponse, ApiError> {
         let next = revision + 1;
         let response = BotControlResponse {
-            status: machine::status(state, next, self.clock.now()),
+            status: self.bot_status_of(state, next),
             issued_id: issued.0,
             issued_token: issued.1,
         };
@@ -834,6 +891,8 @@ impl Service {
             actor: &label,
             origin,
         };
+        let mut docs = Vec::new();
+        self.bot_hold_open_rows(&mut state, &ctx, &mut docs)?;
         let audits = machine::cancel_pause(
             &mut state,
             &ctx,
@@ -847,7 +906,7 @@ impl Service {
             revision,
             &state,
             audits,
-            vec![],
+            docs,
             command,
             fingerprint,
             (None, None),
@@ -1294,7 +1353,7 @@ impl Service {
         let rows = self.bot_issuance_open_rows()?;
         let mut ledger = Vec::new();
         for row in rows {
-            let verdict = self.bot_reconcile_row(&row);
+            let verdict = self.bot_recheck_row(&row, super::writes::RECHECK_PAUSING_SECS);
             ledger.push((row, verdict));
         }
 
@@ -1347,6 +1406,7 @@ impl Service {
         for (row, verdict) in ledger {
             self.bot_apply_ledger(&mut state, &ctx, stop, row, verdict, &mut docs);
         }
+        self.bot_resolve_finished_items(&mut state)?;
         let finalize = machine::try_finalize(&mut state, &ctx);
         let audits = match finalize {
             Finalize::Paused(audits) => audits,
@@ -1820,7 +1880,7 @@ impl Service {
         }))];
         // 制御状態は変えず、版も進めない。応答の版は今のまま。
         let response = BotControlResponse {
-            status: machine::status(&state, revision, now),
+            status: self.bot_status_of(&state, revision),
             issued_id: issued.0.clone(),
             issued_token: issued.1.clone(),
         };

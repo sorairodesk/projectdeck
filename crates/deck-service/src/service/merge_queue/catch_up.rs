@@ -17,8 +17,8 @@
 //!
 //! 追いつかせた直後はチェックがまだ登録されていないことがあるので、[`GRACE_SECS`] のあいだはその PR を
 //! 待つ。待つ PR が [`STUCK_SECS`] たっても同じ head のまま動かなければ（自動マージが動かない、チェックが
-//! 始まらないなど）、その PR は飛ばして次へ進む。追いつかせた PR（失敗した PR も）は、head が変わるまで
-//! 押し直さない。
+//! 始まらないなど）、その PR は飛ばして次へ進む。追いつかせた PR（結果の分からない PR も）は、head が変わる
+//! まで押し直さない。GitHub が断ったなど、反映されないと分かっている PR だけは、間をあけて押し直す。
 //!
 //! GitHub に聞く回数を抑えるため、候補の PR とその head が前の回と同じなら、[`RESCAN_SECS`] たつまで
 //! 読み直さない（merge されれば候補が変わるので、すぐ読み直す）。覚えはメモリだけに持つので、再起動の
@@ -31,7 +31,9 @@ use std::collections::{HashMap, HashSet};
 
 use deck_sources::{BranchState, QueuePr};
 
+use super::super::bot_control::{Tracked, WriteOp};
 use super::rules::{declared_hold, queue_order};
+use super::withdraw::log_write;
 use super::*;
 
 /// 追いつかせた PR を、チェックが見えなくても待つ時間。
@@ -49,7 +51,7 @@ type Head = (String, u32, String);
 pub(super) struct CatchUp {
     /// リポジトリごとの、最後に追いつかせた PR と時刻。
     last: HashMap<String, (u32, Timestamp)>,
-    /// 追いつかせた（失敗も含む）head。head が変わるまで押し直さない。
+    /// 追いつかせた（結果の分からないものも含む）head。head が変わるまで押し直さない。
     tried: HashSet<Head>,
     /// merge されるのを待ち始めた時刻。
     waiting: HashMap<Head, Timestamp>,
@@ -136,8 +138,27 @@ impl Service {
                 memory.scanned.remove(&key);
                 memory.tried.insert((key.clone(), number, head.clone()));
                 drop(memory);
-                queue.github.update_branch(&config.repo, number, &head)?;
-                lock(&queue.catch_up).last.insert(key, (number, now));
+                let target = queue.write_target(config, number, &head);
+                let result = self.bot_tracked_write(WriteOp::UpdateBranch, &target, || {
+                    queue.github.update_branch(&config.repo, number, &head)
+                });
+                log_write(config, number, "追いつかせ", &result);
+                let mut memory = lock(&queue.catch_up);
+                match result {
+                    Tracked::Applied | Tracked::Accepted => {
+                        memory.last.insert(key, (number, now));
+                    }
+                    Tracked::Indeterminate(_) => {}
+                    // 送っていないので、押した印を外してやり直す。
+                    Tracked::Held => {
+                        memory.tried.remove(&(key, number, head));
+                    }
+                    Tracked::NotSent(_) => {
+                        memory.tried.remove(&(key.clone(), number, head));
+                        // 断られ続ける PR を毎回押さないように、候補が変わらない間は読み直しの間隔をあける。
+                        memory.scanned.insert(key, (heads, now));
+                    }
+                }
                 Ok(())
             }
         }
@@ -181,14 +202,15 @@ impl Service {
                 }
                 // 衝突は直すまで追いつかせられない。自動マージを外して知らせる（#93）。
                 BranchState::Conflicted => {
-                    self.withdraw_conflicted(queue, config, pr, &head)?;
+                    self.withdraw_conflicted(queue, config, pr, &head);
                 }
                 BranchState::Behind if next.is_none() => {
+                    // 覚えはメモリだけなので、再起動の前に送って結果の分からない head は台帳で見分ける。
                     let tried = lock(&queue.catch_up).tried.contains(&(
                         key.to_owned(),
                         pr.number,
                         head.clone(),
-                    ));
+                    )) || self.bot_update_pending(&config.repo, pr.number, &head);
                     if !tried && !queue.github.checks(&config.repo, &head)?.failed {
                         next = Some((pr.number, head));
                     }

@@ -6,6 +6,7 @@
 //! - [`ports`]：GitHub・ホストへの口（配線がなければ失敗する既定つき）。
 //! - [`ops`]：`Service` への組み込み（読み込み・フェンス・コマンド・停止の進行）。
 //! - [`issuance`]：外部発行の前後に挟む台帳の記録と、照合・回収。
+//! - [`writes`]：マージキューの定期の処理の書き込み（外す操作と Issue の作成を含む）の入口と、その照合。
 //!
 //! 停止対象は Deck 内の統括 bot と、統括 bot が所有する開発の起動・再開・指示・新規判断・書き込みだけ。
 //! deck-agent 全体・Deck サービス・登録済み実行役・外部エージェント・独立した読み取りは止めない。
@@ -17,9 +18,11 @@ mod ops;
 pub mod ports;
 pub mod scope;
 pub(crate) mod state;
+mod writes;
 
 pub(crate) use issuance::{IssueResult, IssueTarget, IssueTicket};
 pub use ops::BotActor;
 pub(crate) use ops::BotRuntime;
 pub(crate) use ops::fenced;
 pub use scope::PartitionRegistry;
+pub(crate) use writes::{NewIssue, Tracked, Withdraw, WriteOp, WriteTarget};

@@ -32,6 +32,13 @@
         "state": "active"
       }
     ],
+    "late_auto_merge": [
+      {
+        "detail": "遅れて自動マージが入り得る",
+        "pr": 15,
+        "repo": "example/project-deck"
+      }
+    ],
     "note": "別のエージェントで repo を直す",
     "origin": "web",
     "overlong": false,
@@ -48,6 +55,14 @@
           "repo": "example/project-deck"
         },
         "target": "op-0001"
+      }
+    ],
+    "withdrawn": [
+      {
+        "at": "2026-12-18T01:03:00Z",
+        "detail": "キューのラベルを外した",
+        "pr": 12,
+        "repo": "example/project-deck"
       }
     ]
   }

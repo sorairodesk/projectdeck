@@ -18,6 +18,14 @@ pub(crate) enum IssuanceKind {
     RunCancel,
     /// Draft の PR を Ready にする送信（`mark_ready`）。ラベルは持たない。
     MarkReady,
+    /// 定期の処理の書き込み（[`IssuanceRow::operation`] が操作の名前）。1行の中に試行を並べる。
+    Maintenance,
+    /// Issue の作成。1つの要求につき1行で、1行の中に試行を並べる。
+    IssueCreate,
+    /// あとの版が足した、この版の知らない種類。照合できないので、開いていれば停止済みにしない。書き直すと元の
+    /// 種類が消えるので、この種類の行は書かない。
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +56,66 @@ impl IssuanceState {
         )
     }
 }
+
+/// 試行（送信1回）の状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AttemptState {
+    /// 送信に着手した（結果は未記録）。
+    Sending,
+    /// 受け付けられたが、処理が終わったかは分からない（`update-branch` の 202）。
+    Accepted,
+    /// 成功の応答を受け、処理も終わっている。
+    Applied,
+    /// 反映されないと確定した。
+    NotSent,
+    /// 送ったが結果が分からない。
+    Indeterminate,
+    /// 結果は分からなかったが、これから反映されることがないと確かめた（終端）。
+    Closed,
+}
+
+impl AttemptState {
+    /// まだ反映され得るか。
+    pub(crate) fn open(self) -> bool {
+        matches!(
+            self,
+            AttemptState::Sending | AttemptState::Accepted | AttemptState::Indeterminate
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Attempt {
+    /// この送信を許した世代（行を作った世代とは限らない）。
+    pub generation: u64,
+    pub state: AttemptState,
+    /// 送信に着手した時刻。
+    pub at: Timestamp,
+    /// GitHub が断った（`NotSent` のうち、送り先が答えたもの）。やり直しの間隔を延ばすのに使う。
+    #[serde(default)]
+    pub refused: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `IssueCreate` の要求の終わり方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RequestEnd {
+    /// 作った Issue を Track につないだ。
+    Tracked,
+    /// 送られていないまま要らなくなった（別の Issue を採用した、採用をやめた）。
+    Unneeded,
+    /// 採用をやめた。結果の分からない送信が残るので、行は開いたまま残る。
+    Abandoned,
+}
+
+/// 停止済みを妨げない、外す操作の名前（決定5）。
+pub(crate) const AUTO_MERGE_OFF: &str = "auto-merge:off";
+pub(crate) const QUEUE_LABEL_OFF: &str = "queue-label:-";
+pub(crate) const AUTO_MERGE_ON: &str = "auto-merge:on";
+pub(crate) const UPDATE_BRANCH: &str = "update-branch";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct IssuanceRow {
@@ -86,11 +154,106 @@ pub(crate) struct IssuanceRow {
     pub evidence: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+    /// `Maintenance` の操作の名前（`auto-merge:off` など）。
+    #[serde(default)]
+    pub operation: Option<String>,
+    /// PR の merge 先。`queue-label:-` では、外したときの新しい merge 先。
+    #[serde(default)]
+    pub base: Option<String>,
+    /// `Maintenance`・`IssueCreate` の送信（古い順）。`state` はここから決める（[`Self::refresh`]）。
+    #[serde(default)]
+    pub attempts: Vec<Attempt>,
+    /// 外す操作のあと、外れているのを見た。
+    #[serde(default)]
+    pub gone: bool,
+    /// `IssueCreate` の要求の番号（許した答えの判断待ちの ID）と、本文に入れた、この要求だけの目印。
+    #[serde(default)]
+    pub request: Option<String>,
+    #[serde(default)]
+    pub marker: Option<String>,
+    /// 作った（見つかった）Issue の番号。
+    #[serde(default)]
+    pub issue: Option<u32>,
+    #[serde(default)]
+    pub end: Option<RequestEnd>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
 
 impl IssuanceRow {
+    /// 1行の中に試行を並べる種類か。
+    pub(crate) fn tracks_attempts(&self) -> bool {
+        matches!(
+            self.kind,
+            IssuanceKind::Maintenance | IssuanceKind::IssueCreate
+        )
+    }
+
+    pub(crate) fn is_op(&self, operation: &str) -> bool {
+        self.kind == IssuanceKind::Maintenance && self.operation.as_deref() == Some(operation)
+    }
+
+    /// 外す操作（決定5）の行か。遅れて反映されても PR が merge されにくくなるだけなので、停止済みを妨げず、
+    /// 停止の取り消しの保護も作らず、切り戻しの拒否にも数えない。
+    pub(crate) fn withdraws(&self) -> bool {
+        self.is_op(AUTO_MERGE_OFF) || self.is_op(QUEUE_LABEL_OFF)
+    }
+
+    /// 停止の確認対象か。
+    pub(crate) fn blocks_pause(&self) -> bool {
+        self.state.open() && !self.withdraws()
+    }
+
+    pub(crate) fn has_attempt(&self, state: AttemptState) -> bool {
+        self.attempts.iter().any(|a| a.state == state)
+    }
+
+    /// 送信が1回も届いていない（全部 `NotSent`）。
+    pub(crate) fn never_sent(&self) -> bool {
+        self.attempts
+            .iter()
+            .all(|a| a.state == AttemptState::NotSent)
+    }
+
+    /// 終わっていない試行のうち、一番新しいものの世代。
+    pub(crate) fn newest_open_generation(&self) -> Option<u64> {
+        self.attempts
+            .iter()
+            .filter(|a| a.state.open())
+            .map(|a| a.generation)
+            .max()
+    }
+
+    /// 試行から行の状態を決め直す。
+    pub(crate) fn refresh(&mut self, now: Timestamp) {
+        self.state = if self.has_attempt(AttemptState::Sending) {
+            IssuanceState::Sending
+        } else if self.attempts.iter().any(|a| a.state.open()) {
+            IssuanceState::Unresolved
+        } else if self.never_sent() && self.end.is_none() {
+            IssuanceState::NotSent
+        } else {
+            IssuanceState::Settled
+        };
+        self.updated_at = now;
+    }
+
+    /// `from` の試行を全部 `to` にする。
+    pub(crate) fn turn(&mut self, from: AttemptState, to: AttemptState, note: &str) {
+        for attempt in self.attempts.iter_mut().filter(|a| a.state == from) {
+            attempt.state = to;
+            attempt.note = Some(note.to_string());
+        }
+    }
+
+    /// 開いた試行を、終端を確かめたものにする。
+    pub(crate) fn close_attempts(&mut self, evidence: &str) {
+        for attempt in self.attempts.iter_mut().filter(|a| a.state.open()) {
+            attempt.state = AttemptState::Closed;
+        }
+        self.evidence = Some(evidence.to_string());
+    }
+
     pub(crate) fn scope(&self) -> deck_api::BotScope {
         scope::item_scope(self.repo.as_deref())
     }

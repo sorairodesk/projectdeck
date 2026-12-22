@@ -195,6 +195,30 @@ pub struct BotExclusionView {
     pub source: String,
 }
 
+/// 停止中に bot が GitHub へ送った「外す操作」（キューのラベルか自動マージを外す）。停止中に送るのはこの2つ
+/// だけで、どちらも PR が merge されにくくなる向きにしか動かない。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotWithdrawnView {
+    /// `owner/name`。
+    pub repo: String,
+    pub pr: u32,
+    /// 何をしたかと、結果が分かっているか。
+    pub detail: String,
+    pub at: Timestamp,
+}
+
+/// 結果の分からない自動マージの有効化が残り、「遅れて自動マージが入り得る」PR。PR が merge されるまで消えない。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotLateAutoMergeView {
+    /// `owner/name`。
+    pub repo: String,
+    pub pr: u32,
+    /// 残っている危険と、確実に止める手段。
+    pub detail: String,
+}
+
 /// `GET /v2/bot-control` の応答。通信断のときクライアントは最終確認時刻（`checked_at`）と状態未確認を出し、
 /// 成功を先取りしない。
 #[typeshare]
@@ -228,6 +252,12 @@ pub struct BotControlStatus {
     /// 解除条件・次にできること（理由コード）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<String>,
+    /// 停止中に外したもの（この停止の間に送った分）。停止中も、この2つの外す操作だけは GitHub に書く。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawn: Vec<BotWithdrawnView>,
+    /// 遅れて自動マージが入り得る PR。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub late_auto_merge: Vec<BotLateAutoMergeView>,
     /// 「外部作業開始可」。`Paused` で `registered` の引き渡しが `active` のときだけ真。
     pub external_work_ready: bool,
     /// 停止取消済みで、対象は未確認（Running でも外部作業可と表示しない）。

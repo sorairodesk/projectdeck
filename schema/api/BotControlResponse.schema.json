@@ -55,6 +55,13 @@
           },
           "type": "array"
         },
+        "late_auto_merge": {
+          "description": "遅れて自動マージが入り得る PR。",
+          "items": {
+            "$ref": "#/$defs/BotLateAutoMergeView"
+          },
+          "type": "array"
+        },
         "note": {
           "type": [
             "string",
@@ -98,6 +105,13 @@
         "unresolved": {
           "items": {
             "$ref": "#/$defs/BotUnresolvedView"
+          },
+          "type": "array"
+        },
+        "withdrawn": {
+          "description": "停止中に外したもの（この停止の間に送った分）。停止中も、この2つの外す操作だけは GitHub に書く。",
+          "items": {
+            "$ref": "#/$defs/BotWithdrawnView"
           },
           "type": "array"
         }
@@ -177,6 +191,30 @@
       ],
       "type": "object"
     },
+    "BotLateAutoMergeView": {
+      "description": "結果の分からない自動マージの有効化が残り、「遅れて自動マージが入り得る」PR。PR が merge されるまで消えない。",
+      "properties": {
+        "detail": {
+          "description": "残っている危険と、確実に止める手段。",
+          "type": "string"
+        },
+        "pr": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "repo": {
+          "description": "`owner/name`。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo",
+        "pr",
+        "detail"
+      ],
+      "type": "object"
+    },
     "BotPhase": {
       "description": "停止の4状態。`Pausing` は新規を遮断して排出している途中で、外部作業はまだ始められない。",
       "enum": [
@@ -244,6 +282,34 @@
         "target",
         "scope",
         "detail"
+      ],
+      "type": "object"
+    },
+    "BotWithdrawnView": {
+      "description": "停止中に bot が GitHub へ送った「外す操作」（キューのラベルか自動マージを外す）。停止中に送るのはこの2つ\nだけで、どちらも PR が merge されにくくなる向きにしか動かない。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "detail": {
+          "description": "何をしたかと、結果が分かっているか。",
+          "type": "string"
+        },
+        "pr": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "repo": {
+          "description": "`owner/name`。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo",
+        "pr",
+        "detail",
+        "at"
       ],
       "type": "object"
     },

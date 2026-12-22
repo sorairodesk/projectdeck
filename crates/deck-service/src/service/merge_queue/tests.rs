@@ -77,7 +77,20 @@ fn item(number: u32) -> GitHubItem {
 
 /// 偽の `gh`：Issue の作成と一覧だけ（テストの案の Track にする流れ、[`super::test_ideas`]）。
 #[derive(Clone, Default)]
-struct TestIssues(Arc<Mutex<Vec<(String, String)>>>);
+struct TestIssues(Arc<Mutex<Vec<(String, String)>>>, Arc<Mutex<IssueFault>>);
+
+/// 偽の `gh` の Issue の失敗。
+#[derive(Default)]
+struct IssueFault {
+    /// `Some` なら、作成がこの失敗を返す。
+    create: Option<SourceError>,
+    /// `create` の失敗を返しても、GitHub の側では作られている（時間切れのまね）。
+    applied: bool,
+    /// 一覧に出さない（まだ反映されていない、目印を消された）。
+    hidden: bool,
+    /// 作成を送った回数。
+    sends: usize,
+}
 
 /// 偽の `gh` が最初に付ける Issue の番号。
 const FIRST_ISSUE: usize = 900;
@@ -106,6 +119,7 @@ impl CommandRunner for TestIssues {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
         assert_eq!((program, args[0]), ("gh", "api"));
         let mut issues = self.0.lock().unwrap();
+        let mut fault = self.1.lock().unwrap();
         let json = |number: usize, body: &str| {
             serde_json::json!({
                 "number": number,
@@ -117,6 +131,7 @@ impl CommandRunner for TestIssues {
             true => {
                 let page: Vec<_> = (FIRST_ISSUE..)
                     .zip(issues.iter())
+                    .filter(|_| !fault.hidden)
                     .map(|(number, (_, body))| json(number, body))
                     .collect();
                 serde_json::json!([page])
@@ -128,6 +143,13 @@ impl CommandRunner for TestIssues {
                         .unwrap()
                         .to_string()
                 };
+                fault.sends += 1;
+                if let Some(error) = &fault.create {
+                    if fault.applied {
+                        issues.push((field("title="), field("body=")));
+                    }
+                    return Err(error.clone());
+                }
                 issues.push((field("title="), field("body=")));
                 json(FIRST_ISSUE + issues.len() - 1, &issues.last().unwrap().1)
             }
@@ -1507,12 +1529,12 @@ fn a_conflicted_pr_loses_auto_merge_until_the_conflict_is_fixed() {
     let h = catching_up(&[1, 2]);
     set_pr(&h, 1, |pr| pr.branch_state = BranchState::Conflicted);
     h.tick();
-    // 衝突した #1 は自動マージを外してラベルを付け、#2 を追いつかせる。
+    // 衝突した #1 はラベルを付けてから自動マージを外し、#2 を追いつかせる。
     assert_eq!(
         h.writes(),
         [
-            "auto-merge #1 off",
             "label #1 merge:conflict",
+            "auto-merge #1 off",
             "update #2 h2"
         ]
     );
@@ -2449,3 +2471,6 @@ fn a_pause_just_before_auto_add_puts_no_label_and_makes_no_entry() {
     assert!(h.writes().is_empty(), "{:?}", h.writes());
     assert!(h.service.bot_test_issuance().is_empty());
 }
+
+/// 定期の処理の書き込みと外部発行台帳（#773）。
+mod ledger;

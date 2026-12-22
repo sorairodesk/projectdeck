@@ -42,6 +42,17 @@ fn status_paused() -> BotControlStatus {
             source: "ledger".into(),
         }],
         conditions: vec!["release_handoff".into(), "resume".into()],
+        withdrawn: vec![BotWithdrawnView {
+            repo: "example/project-deck".into(),
+            pr: 12,
+            detail: "キューのラベルを外した".into(),
+            at: at("2026-12-18T01:03:00Z"),
+        }],
+        late_auto_merge: vec![BotLateAutoMergeView {
+            repo: "example/project-deck".into(),
+            pr: 15,
+            detail: "遅れて自動マージが入り得る".into(),
+        }],
         external_work_ready: true,
         cancelled_unconfirmed: false,
         overlong: false,

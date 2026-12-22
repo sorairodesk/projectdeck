@@ -11,8 +11,8 @@ use deck_store::BotTable;
 use serde_json::json;
 
 use super::ledger::{
-    APPROVAL_TTL_SECS, Approval, ApprovalStatus, IssuanceKind, IssuanceRow, IssuanceState,
-    fingerprint,
+    APPROVAL_TTL_SECS, Approval, ApprovalStatus, AttemptState, IssuanceKind, IssuanceRow,
+    IssuanceState, fingerprint,
 };
 use super::machine::{self, Audit, Ctx};
 use super::ops::{BotActor, conflict, forbidden};
@@ -20,6 +20,7 @@ use super::ports::LabelObservation;
 use super::scope;
 use super::state::{BotState, Item, ItemKind, ItemStatus};
 use crate::service::{Service, api_error, internal, lock};
+use deck_sources::SourceError;
 
 /// 台帳に残す対象。
 pub(crate) struct IssueTarget<'a> {
@@ -42,10 +43,31 @@ pub(crate) struct IssueTicket {
 pub(crate) enum IssueResult {
     /// 送信が成功した。
     Applied,
-    /// 送られなかったと確定した（コマンドが起動できない・認証切れ）。
-    NotSent,
+    /// 受け付けられたが、処理が終わったかは分からない。
+    Accepted,
+    /// Issue を作れた（番号）。
+    Created(u32),
+    /// 反映されないと確定した（コマンドが起動できない・接続できない・認証切れ・GitHub が断った）。
+    NotSent { why: String, refused: bool },
     /// 通信失敗など、結果が分からない。
     Indeterminate(String),
+}
+
+impl IssueResult {
+    /// 書き込みの失敗を分ける。結果が分からないのは [`SourceError::Failed`] だけ。
+    pub(crate) fn of(error: &SourceError) -> Self {
+        match error {
+            SourceError::Failed(_) => IssueResult::Indeterminate(error.to_string()),
+            SourceError::Refused(_) => IssueResult::NotSent {
+                why: error.to_string(),
+                refused: true,
+            },
+            SourceError::Unavailable(_) | SourceError::Unauthorized(_) => IssueResult::NotSent {
+                why: error.to_string(),
+                refused: false,
+            },
+        }
+    }
 }
 
 /// 1行の照合の結果。
@@ -59,10 +81,15 @@ pub(super) enum Verdict {
     Absent(String),
     /// `label_retained_inert` が全条件で成立した。
     Inert(String),
+    /// 試行を並べる種類の行で、終わっていない送信が、これから反映されることがないと確かめた。
+    Closed {
+        evidence: String,
+        issue: Option<u32>,
+    },
 }
 
 impl Service {
-    fn bot_op_id(&self) -> String {
+    pub(super) fn bot_op_id(&self) -> String {
         format!(
             "op-{}-{}-{}",
             self.bot_boot_generation(),
@@ -141,6 +168,14 @@ impl Service {
             state: IssuanceState::Sending,
             evidence: None,
             note: None,
+            operation: None,
+            base: None,
+            attempts: vec![],
+            gone: false,
+            request: None,
+            marker: None,
+            issue: None,
+            end: None,
             created_at: now,
             updated_at: now,
         };
@@ -169,15 +204,23 @@ impl Service {
             else {
                 return Ok(());
             };
-            row.state = match &result {
-                IssueResult::Applied => IssuanceState::Sent,
-                IssueResult::NotSent => IssuanceState::NotSent,
-                IssueResult::Indeterminate(why) => {
-                    row.note = Some(why.clone());
-                    IssuanceState::Unresolved
-                }
-            };
-            row.updated_at = self.clock.now();
+            let now = self.clock.now();
+            if row.tracks_attempts() {
+                // 応答の保存と「済み」を、1回の書き込みで行う（間で落ちて残ることがない）。
+                record_attempt(&mut row, &result, now);
+            } else {
+                row.state = match &result {
+                    IssueResult::Applied | IssueResult::Accepted | IssueResult::Created(_) => {
+                        IssuanceState::Sent
+                    }
+                    IssueResult::NotSent { .. } => IssuanceState::NotSent,
+                    IssueResult::Indeterminate(why) => {
+                        row.note = Some(why.clone());
+                        IssuanceState::Unresolved
+                    }
+                };
+                row.updated_at = now;
+            }
             self.bot_write_docs(
                 &[],
                 vec![(
@@ -232,18 +275,26 @@ impl Service {
         Ok(self
             .bot_docs::<IssuanceRow>(BotTable::Issuance)?
             .into_iter()
-            .filter(|row| row.state.open())
+            .filter(IssuanceRow::blocks_pause)
             .collect())
     }
 
     /// 台帳の1行を、読取りだけで照合する（取引の外で呼ぶ）。
     pub(super) fn bot_reconcile_row(&self, row: &IssuanceRow) -> Verdict {
+        if row.kind == IssuanceKind::Unknown {
+            return Verdict::Unresolved(
+                "この版の知らない種類の外部発行なので照合できない（書いた版で確かめる）".into(),
+            );
+        }
         if row.state == IssuanceState::Sending {
             return if lock(&self.bot.inflight).contains(&row.operation_id) {
                 Verdict::Waiting("送信中（結果の記録待ち）".into())
             } else {
                 Verdict::Unresolved("送信に着手したが結果を記録していない（結果不明）".into())
             };
+        }
+        if row.tracks_attempts() {
+            return self.bot_reconcile_write(row);
         }
         let port = lock(&self.bot.handoff).clone();
         if row.kind == IssuanceKind::MarkReady {
@@ -260,7 +311,7 @@ impl Service {
         match row.kind {
             IssuanceKind::LabelRemove => return self.reconcile_label_child(row, &*port),
             IssuanceKind::RunCancel => return self.reconcile_run_child(row, &*port),
-            IssuanceKind::LabelAdd | IssuanceKind::MarkReady => {}
+            _ => {}
         }
         let (Some(pr), Some(label)) = (row.pr, row.label.as_deref()) else {
             return Verdict::Unresolved("PR・ラベルを確定できない".into());
@@ -385,16 +436,41 @@ impl Service {
         state: &mut BotState,
         ctx: &Ctx<'_>,
         stop: u64,
-        mut row: IssuanceRow,
+        read: IssuanceRow,
         verdict: Verdict,
         docs: &mut Vec<(BotTable, String, String)>,
     ) {
-        let origin = row.stop_generation.unwrap_or(stop);
-        let before = serde_json::to_string(&row).unwrap_or_default();
-        if row.stop_generation.is_none() {
-            row.stop_generation = Some(stop);
+        // 外す操作の行は、いつ送ったものでも停止の確認対象にしない（決定5）。
+        if read.withdraws() {
+            return;
         }
+        // 照合はロックの外で行ったので、その間に送信の結果が入ったかもしれない。今の行で確かめ直し、変わって
+        // いれば、照合の結果は使わない。
+        let mut row = match self.bot_doc::<IssuanceRow>(BotTable::Issuance, &read.operation_id) {
+            Ok(Some(current)) => current,
+            _ => read.clone(),
+        };
         let reference = row.operation_id.clone();
+        let verdict = if row == read {
+            verdict
+        } else if row.state.open() {
+            Verdict::Waiting("照合の間に台帳の行が変わった（次に確かめ直す）".into())
+        } else {
+            if let Some(id) = ledger_item(state, &reference) {
+                machine::resolve_item(state, &id);
+            }
+            return;
+        };
+        // 前の停止のあとに送った試行が残っていれば、前の世代の保護に覆わせず、今の停止の確認対象にする。
+        let origin = match (row.stop_generation, row.newest_open_generation()) {
+            (Some(before), Some(newest)) if newest > before => stop,
+            (Some(before), _) => before,
+            (None, _) => stop,
+        };
+        let before = serde_json::to_string(&row).unwrap_or_default();
+        if !matches!(verdict, Verdict::Closed { .. }) {
+            row.stop_generation = Some(origin);
+        }
         let item_scope = row.scope();
         let ensure_item = |state: &mut BotState, detail: String| {
             machine::add_item(
@@ -418,11 +494,25 @@ impl Service {
                 let id = ensure_item(state, detail.clone());
                 if let Some(item) = state.items.iter_mut().find(|i| i.id == id) {
                     item.detail = detail;
+                    item.origin_generation = origin;
                 }
                 if row.state == IssuanceState::Sending
                     && !lock(&self.bot.inflight).contains(&row.operation_id)
                 {
+                    if row.tracks_attempts() {
+                        row.turn(
+                            AttemptState::Sending,
+                            AttemptState::Indeterminate,
+                            "送信に着手したが結果を記録していない",
+                        );
+                    }
                     row.state = IssuanceState::Unresolved;
+                }
+            }
+            Verdict::Closed { evidence, issue } => {
+                close_row(&mut row, &evidence, issue, ctx.now);
+                if let Some(id) = ledger_item(state, &reference) {
+                    machine::resolve_item(state, &id);
                 }
             }
             Verdict::Absent(evidence) => {
@@ -458,12 +548,58 @@ impl Service {
                 }
             }
         }
-        if serde_json::to_string(&row).unwrap_or_default() != before {
+        // 知らない種類の行は、書き直すと元の種類が消えるので触らない。
+        if row.kind != IssuanceKind::Unknown
+            && serde_json::to_string(&row).unwrap_or_default() != before
+        {
             row.updated_at = ctx.now;
             if let Ok(body) = serde_json::to_string(&row) {
                 docs.push((BotTable::Issuance, row.operation_id.clone(), body));
             }
         }
+    }
+
+    /// 台帳の側で終わった（結果が入った）行の項目を解消する。項目を作ったあとに送信の結果が入ると、行は
+    /// 照合の対象から外れるので、ここで解かないと残り続ける。解消した項目の数を返す。
+    pub(super) fn bot_resolve_finished_items(
+        &self,
+        state: &mut BotState,
+    ) -> Result<usize, ApiError> {
+        let mut done = Vec::new();
+        for item in &state.items {
+            if item.kind != ItemKind::Ledger || item.status != ItemStatus::Open {
+                continue;
+            }
+            let row = self.bot_doc::<IssuanceRow>(BotTable::Issuance, &item.reference)?;
+            if row.is_some_and(|row| {
+                matches!(row.state, IssuanceState::Settled | IssuanceState::NotSent)
+            }) {
+                done.push(item.id.clone());
+            }
+        }
+        for id in &done {
+            machine::resolve_item(state, id);
+        }
+        Ok(done.len())
+    }
+
+    /// 停止を取り消す前に、まだ項目になっていない開いた行も未確認の項目にする（停止してすぐ取り消すと、照合が
+    /// 1回も動いておらず、保護が作られないため）。
+    pub(super) fn bot_hold_open_rows(
+        &self,
+        state: &mut BotState,
+        ctx: &Ctx<'_>,
+        docs: &mut Vec<(BotTable, String, String)>,
+    ) -> Result<(), ApiError> {
+        self.bot_resolve_finished_items(state)?;
+        let stop = state.stop_generation.unwrap_or(state.generation);
+        for row in self.bot_issuance_open_rows()? {
+            if ledger_item(state, &row.operation_id).is_none() {
+                let why = "停止の取り消しの時点で、結果を確かめられていない";
+                self.bot_apply_ledger(state, ctx, stop, row, Verdict::Waiting(why.into()), docs);
+            }
+        }
+        Ok(())
     }
 
     /// 承認を作る（所有者のみ。呼ぶ側が認可を確認済み）。
@@ -535,6 +671,12 @@ impl Service {
                     return Err(api_error(
                         ApiErrorKind::Invalid,
                         "承認は元の操作に対して発行する",
+                    ));
+                }
+                if row.tracks_attempts() || row.kind == IssuanceKind::Unknown {
+                    return Err(api_error(
+                        ApiErrorKind::Invalid,
+                        "この種類の外部発行は、承認つきの回収の対象ではない（読取りの照合だけ）",
                     ));
                 }
                 approval.stop_generation = row.stop_generation;
@@ -715,12 +857,20 @@ impl Service {
                 state: IssuanceState::Sending,
                 evidence: None,
                 note: None,
+                operation: None,
+                base: None,
+                attempts: vec![],
+                gone: false,
+                request: None,
+                marker: None,
+                issue: None,
+                end: None,
                 created_at: now,
                 updated_at: now,
             };
             // 承認の消費・子の記録・送信着手・要求の記録を、同じローカル取引で確定する。失敗すれば送らない。
             let response = BotControlResponse {
-                status: machine::status(&state, revision, now),
+                status: self.bot_status_of(&state, revision),
                 issued_id: Some(child_id.clone()),
                 issued_token: None,
             };
@@ -856,7 +1006,9 @@ impl Service {
                 row.state = IssuanceState::RecoveredLabelAbsent;
                 row.evidence = Some(evidence);
             }
-            Verdict::Waiting(note) | Verdict::Unresolved(note) => {
+            Verdict::Closed { evidence: note, .. }
+            | Verdict::Waiting(note)
+            | Verdict::Unresolved(note) => {
                 row.note = Some(note);
             }
         }
@@ -867,13 +1019,57 @@ impl Service {
     }
 }
 
+/// 送信中の試行に結果を書き、行の状態を決め直す。
+fn record_attempt(row: &mut IssuanceRow, result: &IssueResult, now: Timestamp) {
+    let (to, note, was_refused) = match result {
+        IssueResult::Applied | IssueResult::Created(_) => (AttemptState::Applied, None, false),
+        IssueResult::Accepted => (AttemptState::Accepted, None, false),
+        IssueResult::NotSent { why, refused } => {
+            (AttemptState::NotSent, Some(why.clone()), *refused)
+        }
+        IssueResult::Indeterminate(why) => (AttemptState::Indeterminate, Some(why.clone()), false),
+    };
+    for attempt in row
+        .attempts
+        .iter_mut()
+        .filter(|a| a.state == AttemptState::Sending)
+    {
+        attempt.state = to;
+        attempt.refused = was_refused;
+        attempt.note = note.clone();
+    }
+    if let IssueResult::Created(number) = result {
+        row.issue = Some(*number);
+    }
+    // 外せたあとは、前の結果不明が遅れて届いても同じ向きにしか動かないので、追わない。
+    if to == AttemptState::Applied && row.withdraws() {
+        row.close_attempts("外す操作の成功の応答を受けた");
+    }
+    row.refresh(now);
+}
+
+/// 終端を確かめた行を閉じる。
+fn close_row(row: &mut IssuanceRow, evidence: &str, issue: Option<u32>, now: Timestamp) {
+    row.close_attempts(evidence);
+    if let Some(number) = issue {
+        row.issue = Some(number);
+        if row.end == Some(super::ledger::RequestEnd::Abandoned) {
+            let note =
+                format!("採用をやめたあとに Issue #{number} が見つかった（Track は作らない）");
+            eprintln!("deck-service: {note}");
+            row.note = Some(note);
+        }
+    }
+    row.refresh(now);
+}
+
 impl IssuanceState {
     fn open_or_inert(self) -> bool {
         self.open() || self == IssuanceState::RetainedInert
     }
 }
 
-fn ledger_item(state: &BotState, reference: &str) -> Option<String> {
+pub(super) fn ledger_item(state: &BotState, reference: &str) -> Option<String> {
     state
         .items
         .iter()
@@ -1133,6 +1329,14 @@ mod mark_ready_tests {
             state: IssuanceState::Unresolved,
             evidence: None,
             note: None,
+            operation: None,
+            base: None,
+            attempts: vec![],
+            gone: false,
+            request: None,
+            marker: None,
+            issue: None,
+            end: None,
             created_at: deck_api::Timestamp::from_unix_secs(0).unwrap(),
             updated_at: deck_api::Timestamp::from_unix_secs(0).unwrap(),
         }

@@ -1062,15 +1062,7 @@ impl Service {
                     self.bot_issue_settle(&ticket);
                 }
                 Err(error) => {
-                    let result = match &error {
-                        SourceError::Unavailable(_) | SourceError::Unauthorized(_) => {
-                            super::bot_control::IssueResult::NotSent
-                        }
-                        SourceError::Failed(_) => {
-                            super::bot_control::IssueResult::Indeterminate(error.to_string())
-                        }
-                    };
-                    self.bot_issue_finish(&ticket, result);
+                    self.bot_issue_finish(&ticket, super::bot_control::IssueResult::of(&error));
                     return Err(error.into());
                 }
             }
