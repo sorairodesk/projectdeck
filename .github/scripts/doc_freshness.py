@@ -51,8 +51,8 @@ from pathlib import Path
 
 import lanes_unlisted
 
-# 変わった行数がこれ以上なら切れとする。文書が指すファイルの、コミットごとの変更 547 件（2026-12-22 まで）は、
-# 中央値 8 行、上から 10% が 101 行。大きな直しが1回か、普通の直しが何回かたまった量になる。
+# 変わった行数がこれ以上なら切れとする。文書が指すファイル（docs/lanes.md の表は除く）の、コミットごとの変更
+# 547 件（2026-12-22 まで）は、中央値 8 行、上から 10% が 101 行。大きな直しが1回か、普通の直しが何回かたまった量になる。
 LIMIT = 100
 MARKS = "docs/freshness.json"
 LANES = "docs/lanes.md"
@@ -396,7 +396,7 @@ def mark(repo: Repo, docs: list[str]) -> str:
     for doc in docs:
         marks[doc] = {**marks.get(doc, {}), "commit": base, "date": repo.date(base), "checked": True}
     if marks == repo.marks():
-        return f"{len(docs)} 本の印は、もう {base[:9]} です。この枝の中の変更は、develop に squash で入ると数えません。"
+        return f"{len(docs)} 本の印は、もう {base[:9]} です。まだなら {MARKS} をコミットしてください。作業の枝の中の変更は、develop に squash で入ると数えません。"
     save(repo, marks)
     note = "" if base == head else f"（今の枝のうち、{BASE} にあるところまで）"
     return f"{len(docs)} 本の印を {base[:9]} に進めました{note}。{MARKS} をコミットしてください。"
