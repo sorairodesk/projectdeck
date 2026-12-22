@@ -19,13 +19,14 @@
 //!
 //! 人に出す前に、判断の材料の欠けを確かめる（#226）。選択肢があるのに推す選択肢（`recommended`）が
 //! ない問いと、戻せない判断なのに期限（`deadline_minutes`）を決めていない問いは、足す欄を名指しした
-//! エラーで差し戻し、journal に出し手と欠けた欄の名前を1行出す（値は出さない）。前提（`premise`）の
-//! ない問いは差し戻さずに開き、応答の `note` で前提がないと伝える。
+//! エラーで差し戻し、journal と `attention-feedback.json`（`attention_feedback.rs`）に出し手と欠けた欄の
+//! 名前を残す（値は残さない）。前提（`premise`）のない問いは差し戻さずに開き、応答の `note` で前提がないと伝える。
 
 use std::hash::{BuildHasher, RandomState};
 
 use serde_json::{Map, Value, json};
 
+use super::attention_feedback::Asker;
 use super::attention_timeout::{
     ask_timeout, parse_premise, premise_key_value, same_timeout, superseded, undoable_after,
 };
@@ -392,8 +393,8 @@ pub(super) struct Ask {
 }
 
 /// `ask_user` の引数を読んで確かめる。dot とクラウドのエージェント（`super::cloud`）で使う。
-/// `asker` は差し戻しを journal に出すときの出し手（`dot <ID>`・`クラウド <Track の ID>`）。
-pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &str) -> Result<Ask, ApiError> {
+/// `asker` は出し手。材料の欠けで差し戻したことを残すのに使う。
+pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &Asker<'_>) -> Result<Ask, ApiError> {
     let args: AskArgs = AskArgs::deserialize(input)
         .map_err(|error| invalid(format!("引数が正しくない: {error}")))?;
     let question = args.question.trim().to_string();
@@ -464,10 +465,7 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &str) -> Result<As
     );
     if !missing.is_empty() {
         let fields: Vec<&str> = missing.iter().map(|(field, _)| *field).collect();
-        eprintln!(
-            "deck-service: ask_user を差し戻した（{asker}）: 欠けた欄 {}",
-            fields.join(",")
-        );
+        asker.sent_back(&fields, now);
         let asks: Vec<&str> = missing.iter().map(|(_, ask)| *ask).collect();
         return Err(invalid(format!(
             "判断の材料が足りないので出さなかった（{}）: {}。足して出し直す",
@@ -653,7 +651,7 @@ impl Service {
         input: &Value,
     ) -> Result<Value, ApiError> {
         let now = self.clock.now();
-        let ask = parse_ask(input, now, &format!("dot {}", coordinator.0))?;
+        let ask = parse_ask(input, now, &self.dot_asker(coordinator))?;
         let note = ask_note(&ask);
         let mut inner = lock(&self.inner);
         let mine = |id: &AttentionId| asker(id).as_ref() == Some(coordinator);
@@ -901,8 +899,18 @@ mod tests {
         Timestamp::from_unix_secs(1_796_000_000).unwrap()
     }
 
+    /// 差し戻しの記録を使い捨てのフォルダに残して読む。
+    fn parse_ask(input: &Value, now: Timestamp, dot: &str) -> Result<Ask, ApiError> {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Mutex::new(attention_feedback::AttentionFeedback::open(
+            dir.path().join("feedback.json"),
+            now,
+        ));
+        super::parse_ask(input, now, &attention_feedback::bot_asker(&log, dot))
+    }
+
     fn refused(input: Value) -> String {
-        match parse_ask(&input, now(), "dot d1") {
+        match parse_ask(&input, now(), "d1") {
             Ok(_) => panic!("差し戻すはず: {input}"),
             Err(error) => error.message,
         }
@@ -916,7 +924,7 @@ mod tests {
         let ask = parse_ask(
             &json!({ "question": "どちら？", "options": ["A", "B"], "recommended": 1 }),
             now(),
-            "dot d1",
+            "d1",
         )
         .unwrap();
         assert_eq!(ask.kind, AttentionKind::Decision);
@@ -940,7 +948,7 @@ mod tests {
             assert!(message.contains("deadline_minutes"), "{message}");
             assert!(!message.contains("recommended"), "{message}");
             input["deadline_minutes"] = 60.into();
-            let ask = parse_ask(&input, now(), "dot d1").unwrap();
+            let ask = parse_ask(&input, now(), "d1").unwrap();
             assert_eq!(ask.risk, Some(RiskTier::Irreversible));
         }
         // 推しも期限もなければ、2つをまとめて名指しする。
@@ -964,7 +972,7 @@ mod tests {
                 "reversibility": "instant", "rollback": "書き直す",
             }),
             now(),
-            "dot d1",
+            "d1",
         )
         .unwrap();
         assert!(ask.deadline.is_some());
@@ -976,7 +984,7 @@ mod tests {
         let ask = parse_ask(
             &json!({ "question": "どちら？", "options": ["A", "B"], "recommended": 0 }),
             now(),
-            "dot d1",
+            "d1",
         )
         .unwrap();
         let note = ask_note(&ask).unwrap();
@@ -991,7 +999,7 @@ mod tests {
         let ask = parse_ask(
             &json!({ "question": "どちら？", "options": ["A", "B"], "recommended": 0, "premise": "pr/1=abc" }),
             now(),
-            "dot d1",
+            "d1",
         )
         .unwrap();
         assert!(ask_note(&ask).is_none());
@@ -1002,7 +1010,7 @@ mod tests {
     /// 選択肢のない自由に答える問いは、推しも期限もなしで今までどおり開く。
     #[test]
     fn a_free_question_opens_as_before() {
-        let ask = parse_ask(&json!({ "question": "名前は？" }), now(), "dot d1").unwrap();
+        let ask = parse_ask(&json!({ "question": "名前は？" }), now(), "d1").unwrap();
         assert_eq!(ask.kind, AttentionKind::Question);
         assert!(ask.options.is_empty() && ask.recommended.is_none());
     }

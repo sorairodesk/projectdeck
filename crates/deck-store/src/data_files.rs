@@ -49,6 +49,8 @@ pub const DATA_FILES: &[&str] = &[
     "measurement-contracts.json",
     // 候補ごとの計測の結果と判定（#205）。計ったときの契約の写しつきで、ほかから作り直せない。
     "measurement-results.jsonl",
+    // 答えたあとの「材料が足りなかった」の印と、`ask_user` を差し戻した記録（#226）。
+    "attention-feedback.json",
     // Idea の一括の判定（#163）と、その費用。費用の台帳が読み、ほかから作り直せない。
     "idea-judgments.json",
     // 検索の質の記録（#218）。探した語と開いたかの記録で、ほかから作り直せない。

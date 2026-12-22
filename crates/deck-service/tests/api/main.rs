@@ -4,6 +4,7 @@ mod agent_config;
 mod attachments;
 mod attention;
 mod attention_digest;
+mod attention_feedback;
 mod attention_seen;
 mod attention_stale;
 mod auth;
