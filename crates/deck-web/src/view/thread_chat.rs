@@ -20,7 +20,7 @@ use crate::view::markdown::markdown_view;
 use crate::view::quote_reply::quote_button;
 use crate::view::saver::saver_signal;
 use crate::view::send_queue::{OutboxView, drain_outbox, drain_outbox_then, resume_on_connect};
-use crate::view::start_thread::StartThreadButton;
+use crate::view::start_thread::{StartThreadButton, ThreadLinks};
 use crate::view::time::{local_date, local_time};
 use crate::view::trace::SessionTraceView;
 use crate::view::unread::{break_before, earlier_if};
@@ -87,6 +87,9 @@ pub fn ThreadChat(
         })
     });
 
+    ThreadLinks::provide(shared, move || {
+        data.with(|page| page.as_ref().map(|page| page.project.clone()))
+    });
     // 発言から別のスレッドを始めるときの、企画とチャンネル。
     let origin = move |session: &SessionId, seq: u32| -> Option<(ProjectId, ThreadAnchor)> {
         data.with_untracked(|page| {
@@ -192,8 +195,8 @@ fn LineView(
     // 本文のある発言には、引用して返すボタンとスレッドを作るボタンを並べる。
     let actions = (!line.text.is_empty()).then(|| {
         let start = start.map(|(project, anchor)| {
-            let label = format!("{who}（{at}）の発言からスレッドを作る");
-            view! { <StartThreadButton project=project anchor=anchor label=label /> }
+            let of = format!("{who}（{at}）の発言");
+            view! { <StartThreadButton project=project anchor=anchor of=of /> }
         });
         view! {
             <div class="actions post-actions">
