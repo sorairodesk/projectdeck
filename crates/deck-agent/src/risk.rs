@@ -205,6 +205,16 @@ impl Worktree {
         self.contains(path) && (!self.follow_links || self.root.join(path).is_dir())
     }
 
+    /// `path` に何もないと分かっているか（先のないリンクはあるとみなす）。
+    pub(crate) fn is_missing(&self, path: &str) -> bool {
+        self.follow_links && self.on_disk(path).is_none()
+    }
+
+    /// 作業フォルダの中の `path` が、今あるファイルか。字面だけで確かめるときは、いつもあるとみなす。
+    pub(crate) fn is_file(&self, path: &str) -> bool {
+        self.contains(path) && (!self.follow_links || self.root.join(path).is_file())
+    }
+
     /// 絶対パスの、作業フォルダより下の部分。作業フォルダで始まらなければそのまま（字面だけで見る）。
     pub(crate) fn inside_text<'a>(&self, path: &'a str) -> &'a str {
         self.root
@@ -347,6 +357,29 @@ impl Worktree {
                 })
                 .collect(),
         )
+    }
+
+    /// commit `rev` が変えたファイル。見つからなければ `None`。
+    pub(crate) fn commit_files(&self, rev: &str) -> Option<Vec<String>> {
+        if !self.follow_links {
+            return Some(Vec::new());
+        }
+        if rev.starts_with('-') {
+            return None;
+        }
+        let text = self.git(&[
+            "show",
+            "--first-parent",
+            "-m",
+            "--name-only",
+            "--format=",
+            "--no-renames",
+            "--no-ext-diff",
+            "-z",
+            rev,
+            "--",
+        ])?;
+        Some(text.split_terminator('\0').map(String::from).collect())
     }
 
     /// 控え（stash）の `number` 番めが、ブランチ `branch` で作ったものか。控えは、同じリポジトリの
@@ -576,8 +609,10 @@ fn is_odd_name(name: &OsStr, japanese: bool) -> bool {
 
 /// ひらがな・カタカナ・漢字と、名前によく使う記号。
 fn is_japanese(c: char) -> bool {
-    matches!(c, '\u{3001}' | '\u{3002}' | '\u{3005}' | '\u{3041}'..='\u{3096}' | '\u{3099}'
-        | '\u{309a}' | '\u{30a1}'..='\u{30fc}' | '\u{4e00}'..='\u{9fff}')
+    matches!(c, '\u{3001}'..='\u{3002}' | '\u{3005}' | '\u{300c}'..='\u{300f}' | '\u{3010}'..='\u{3011}'
+ | '\u{301c}' | '\u{3041}'..='\u{3096}' | '\u{3099}'..='\u{309a}' | '\u{30a1}'..='\u{30fc}'
+ | '\u{4e00}'..='\u{9fff}' | '\u{ff01}' | '\u{ff08}'..='\u{ff09}' | '\u{ff10}'..='\u{ff19}'
+ | '\u{ff1f}' | '\u{ff5e}')
 }
 
 fn has_odd_name(relative: &Path, japanese: bool) -> bool {

@@ -219,10 +219,20 @@ impl WorkAutonomy {
                 _ => Verdict::ask("作業フォルダの外を読む"),
             },
             "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => {
-                match text("file_path").or_else(|| text("notebook_path")) {
-                    Some(path) if Path::new(path).is_absolute() => tool_write(tree, path),
-                    _ => Verdict::ask("絶対パスでない場所に書く"),
+                let paths = ["file_path", "notebook_path"].map(text);
+                if paths
+                    .iter()
+                    .flatten()
+                    .any(|path| !Path::new(path).is_absolute())
+                    || paths == [None, None]
+                {
+                    return Verdict::ask("絶対パスでない場所に書く");
                 }
+                paths
+                    .iter()
+                    .flatten()
+                    .map(|path| tool_write(tree, path))
+                    .fold(Verdict::Write, Verdict::and)
             }
             // 子のエージェントの操作も、1つずつ Deck に届く。別の作業フォルダで動かす指定と、権限の
             // モードの指定は、ここでの確かめが当たらなくなるので受けない。
@@ -239,7 +249,11 @@ impl WorkAutonomy {
                 let known = input
                     .as_object()
                     .is_some_and(|map| map.keys().all(|key| KNOWN.contains(&key.as_str())));
-                if known && self.agents_move_away(tree) {
+                if text("subagent_type").is_some_and(|name| name.contains(':')) {
+                    Verdict::rephrase(
+                        "プラグインの子のエージェントは設定を確かめられない。`general-purpose` か `Explore` を使う",
+                    )
+                } else if known && self.agents_move_away(tree) {
                     Verdict::ask("子のエージェントの設定に、別の作業フォルダか権限の指定がある")
                 } else if known {
                     Verdict::Read
@@ -313,12 +327,18 @@ impl WorkAutonomy {
         let mut verdict = Verdict::Read;
         // `cd` は、どこで動くかが決まる「先頭から続く `cd … &&`」だけを受ける。
         let mut leading = true;
-        // 今のパイプの前までの変わり方。
+        // 今のパイプの前までの変わり方と、今のパイプの中の変わり方。
         let mut before_pipe = Changed::No;
+        let mut pipe = Changed::No;
         for (at, simple) in parsed.iter().enumerate() {
-            // `<` のファイルは、道具によっては標準入力とみなさず、フォルダを読む。
-            places.piped =
-                simple.link == Link::Pipe || simple.redirects.contains(&Redirect::HereDoc);
+            // `<` のファイル（`/dev/null` など）は、道具によっては標準入力とみなさず、フォルダを読む。`<` は
+            // パイプより強い。
+            let from_file = simple
+                .redirects
+                .iter()
+                .any(|redirect| matches!(redirect, Redirect::In(_)));
+            places.piped = !from_file
+                && (simple.link == Link::Pipe || simple.redirects.contains(&Redirect::HereDoc));
             let is_cd = simple.words[0].text == "cd";
             if is_cd {
                 let next = parsed.get(at + 1).map(|next| next.link);
@@ -339,13 +359,13 @@ impl WorkAutonomy {
                 continue;
             }
             leading = false;
-            // リダイレクトの先は、コマンドより先に空になる。パイプでつないだものは同時に動く。
-            let before = if simple.link == Link::Pipe {
-                before_pipe
-            } else {
-                places.changed
-            };
-            before_pipe = before;
+            // リダイレクトの先は、コマンドより先に空になる。パイプでつないだものは同時に動くので、ほかの
+            // 全部が先に動いたとみなし、パイプの終わりで合わせる。
+            if simple.link != Link::Pipe {
+                before_pipe = places.changed.max(pipe);
+                pipe = Changed::No;
+            }
+            places.changed = before_pipe;
             let start = (0..at)
                 .rev()
                 .take_while(|&i| parsed[i + 1].link == Link::Pipe);
@@ -353,12 +373,11 @@ impl WorkAutonomy {
             let beside = start
                 .chain(end)
                 .map(|other| effect(&places, &parsed[other]))
-                .filter(|changed| *changed >= Changed::Moved)
                 .fold(Changed::No, Changed::max);
-            let own = effect(&places, simple);
-            places.changed = before.max(beside).max(redirected(simple));
+            pipe = pipe.max(effect(&places, simple));
+            places.changed = before_pipe.max(beside).max(redirected(simple));
             verdict = verdict.and(simple_command(&places, simple));
-            places.changed = places.changed.max(own);
+            places.changed = before_pipe;
         }
         verdict
     }
@@ -441,8 +460,8 @@ pub(crate) struct Rephrases {
     in_all: u32,
     /// 今の返答で、もう数えたか。並べて頼んだ道具は、まとめて1回と数える。
     counted: bool,
-    /// 今の返答の番号。
-    message: Option<String>,
+    /// 近ごろの返答の番号。子のエージェントが並ぶと、いくつかの返答が交互に届く。
+    seen: std::collections::VecDeque<String>,
 }
 
 /// 決めた扱い（[`crate::machine`] が答えに使う）。
@@ -459,9 +478,17 @@ pub(crate) struct Decision {
 impl Rephrases {
     /// Claude の返答 `id` が届いた。
     pub(crate) fn message(&mut self, id: Option<&str>) {
-        if id.is_none() || self.message.as_deref() != id {
-            self.counted = false;
-            self.message = id.map(String::from);
+        const KEEP: usize = 64;
+        match id {
+            Some(id) if self.seen.iter().any(|seen| seen == id) => {}
+            Some(id) => {
+                self.counted = false;
+                self.seen.push_back(id.into());
+                if self.seen.len() > KEEP {
+                    self.seen.pop_front();
+                }
+            }
+            None => self.counted = false,
         }
     }
 
@@ -522,11 +549,12 @@ pub(crate) fn applies(spec: &crate::LaunchSpec) -> bool {
     spec.autonomy.is_some() && spec.role == deck_api::SessionRole::Work && spec.remote.is_none()
 }
 
-/// 使わせない道具。選択式の質問は答えを返せず、`EnterWorktree` は確かめる作業フォルダからずれ、計画の
+/// 使わせない道具。`Grep` は git が無視しているファイルも読み、選択式の質問は答えを返せず、`EnterWorktree` は確かめる作業フォルダからずれ、計画の
 /// モードは毎回聞くモードでなくなり、`Monitor` は別の道からコマンドを動かし、`CronCreate` と
 /// `ScheduleWakeup` はあとで動き、`SendMessage` はほかのエージェントへ送る。`answer_attention` と
 /// `adopt_track` は、つながっている Deck の窓口から自分の許可に答えられる（#791）。
-const DISALLOWED: [&str; 10] = [
+const DISALLOWED: [&str; 11] = [
+    "Grep",
     "Workflow",
     "AskUserQuestion",
     "EnterWorktree",

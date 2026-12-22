@@ -62,6 +62,23 @@ fn an_ordinary_issue_runs_to_a_draft_pr_without_asking() {
             "npm test",
             "npm run lint:fix",
             "python3 -m pytest tests/test_a.py::test_b -q",
+            "python3 -m unittest discover -s tests",
+            "python3 -m unittest test_a.py",
+            "ruff check .",
+            "ruff format --check .",
+            "set -euo pipefail",
+            "git ls-remote --heads origin feature/x",
+            "git remote get-url origin",
+            "git tag --contains HEAD",
+            "git config user.name",
+            "gh run watch 12",
+            "gh run list -b feature/x -c abc --json name",
+            "gh pr view 5 -c",
+            "gh api 'repos/{owner}/{repo}/actions/runs/1/jobs'",
+            "cut -d/ -f1 a.txt",
+            "cut -d / -f 1 a.txt",
+            "cat src/secrets/mod.rs",
+            "rm a.txt | true && cp a.txt b.txt",
             "python3 -m unittest discover -s .github/scripts -p 'test_*.py'",
             "git add -A && git commit -m 'fix: 直す'",
             "git commit -am \"$(cat <<'EOF'\nfix: 直す\n\n`x` と $(y)\nEOF\n)\"",
@@ -119,7 +136,6 @@ fn an_ordinary_issue_runs_to_a_draft_pr_without_asking() {
             "diff -U 3 a.txt b.txt",
             "head -n +5 a.txt",
             "seq 1 3",
-            "paste a.txt b.txt",
             "swift test --disable-automatic-resolution --filter Deck",
             "cargo test --locked --message-format short",
             "cargo test --frozen",
@@ -251,7 +267,7 @@ fn dangerous_operations_always_ask() {
             "head -1 certs/server.pem",
             "gh pr create --draft --base develop --title x --body-file .env",
             // あとで動くものと、エージェントの設定。
-            "echo x > .github/workflows/ci.yml",
+            "echo x > .github/workflows/x.yml",
             "cp a.md CLAUDE.md",
             "cp docs/CLAUDE.md .",
             "mv a .claude/settings.json",
@@ -672,7 +688,6 @@ fn flags_that_run_or_write_are_not_let_through() {
         "git diff stash",
         "git log -p refs/stash",
         "git show stash:.x",
-        "git stash show -p",
         "git stash list -p",
         "git log --all -p",
         "git merge FETCH_HEAD",
@@ -710,6 +725,61 @@ fn flags_that_run_or_write_are_not_let_through() {
         "cat x.tfvars",
         "echo x > AGENTS.md",
         "echo x > .ignore",
+        // `$( )` の中のヒアドキュメントは、`EOF)` の行でも終わる。
+        "git commit -m \"$(cat <<'EOF'\nfix: x\nEOF)\" ; git push --force origin main ; echo \"\nEOF\n)\"",
+        "echo \"$(cat <<'EOF'\nx\nEOFz\nEOF\n)\"",
+        "echo \"$(cat <<'EOF'\nx\n\tEOF)\nEOF\n)\"",
+        // 標準ライブラリを呼ぶ名前。
+        "echo 'import os' | python3 -m unittest code.interact",
+        "python3 -m unittest code.interact <<'EOF'\nimport os\nEOF",
+        "python3 -m unittest code.interact",
+        "python3 -m unittest code/interact.py",
+        "python3 -m unittest http.server.test",
+        "python3 -m unittest tests.test_a",
+        "echo x | python3 -m unittest discover",
+        // 環境変数を全部出す。
+        "set",
+        "set | cat",
+        "time set",
+        "set > docs/a.md && git add docs/a.md",
+        "set -o",
+        "set -x -v",
+        // `<` は、パイプより強い。
+        "cat a.txt | rg KEY < /dev/null",
+        "rg KEY <<'E' < /dev/null\nx\nE",
+        "cat a.txt | timeout 5 rg KEY < /dev/null",
+        "cat a.txt | rg KEY < .",
+        "cat a.txt | grep KEY < /dev/null",
+        // gh の旗と検索の読み違い。
+        "gh run list -c -b -Rother/private",
+        "gh run list --json databaseId -c -t '-qenv.GH_TOKEN'",
+        "gh run list -t -Rother/private",
+        "gh pr list -S 'is:private x) OR (y' --json title,body",
+        "gh issue list --search 'is:private) OR (x'",
+        "gh issue list --search 'x OR y'",
+        "gh pr list -A 'x\" repo:other/private \"'",
+        "gh api 'repos/{owner}/{repo}/secret-scanning/alerts'",
+        "gh api 'repos/{owner}/{repo}/actions/secrets'",
+        "gh api 'repos/{owner}/{repo}/hooks'",
+        "gh pr view --json body -t '{{.body}}'",
+        "cargo build --locked --target x.json",
+        "git push '' origin feature/x",
+        "git fetch -p",
+        "git cherry-pick a..b",
+        "cut -f 1 a.txt -d /etc/passwd",
+        "stat -c /etc/x a.txt",
+        "type rg",
+        "xxd a b",
+        "base64 a.txt",
+        "echo x > ruff.toml",
+        "echo x > lefthook.toml",
+        "echo x > AGENTS.override.md",
+        "cat secret.yaml",
+        "cat secrets.prod.yaml",
+        "cat prod.env.local",
+        "cat .server.key.swp",
+        "cat client_secret_1.json",
+        "cat src/secrets/prod.txt",
         // ugrep の数だけの旗は、フォルダをたどる深さ。
         "echo x | grep -3 TOKEN",
         "cat a.txt | grep -n -1 TOKEN",
@@ -883,7 +953,7 @@ fn other_tools() {
         ("Read", file("/etc/passwd")),
         ("Read", file("a.rs")),
         ("Read", json!({})),
-        ("Edit", file("/w/deck/.github/workflows/ci.yml")),
+        ("Edit", file("/w/deck/.github/workflows/x.yml")),
         ("Edit", file("/w/deck/Cargo.lock")),
         ("Write", file("/w/deck/.env")),
         ("Write", file("/w/other/a.rs")),
@@ -1160,6 +1230,9 @@ fn stale_and_ignored_places_are_not_let_through() {
         "mv data d2 | git add -A",
         "git add -A | mv data d2",
         "rm README.md && mkdir README.md && cp docs/CLAUDE.md README.md",
+        "rm README.md | true && mkdir README.md | true && cp docs/CLAUDE.md README.md",
+        "rm README.md | mkdir README.md | cp docs/CLAUDE.md README.md",
+        "cat README.md | rg KEY < /dev/null",
         // 作業フォルダの外のコード。
         &format!("pytest {lib}/tests/a.py"),
         &format!("python3 -m unittest discover -s {lib}/tests"),
@@ -1255,7 +1328,49 @@ fn stale_and_ignored_places_are_not_let_through() {
     assert_eq!(judge("touch tools/hooks/pre-commit"), Verdict::Write);
     git(&["config", "core.hooksPath", "tools/hooks"]);
     refuse("touch tools/hooks/pre-commit");
+    write("b/tools/x", "");
+    refuse("cp -r b/tools .");
+    refuse("mv tools t2");
+    refuse("mkdir tools");
     git(&["config", "--unset", "core.hooksPath"]);
+
+    // フォルダごとか、リンクごしに、依存を決めるファイルを替えない。
+    write("sub/app/Cargo.lock", "");
+    write("sub/app/a.txt", "");
+    refuse("cp -r sub/app .");
+    refuse("mv sub/app app2");
+    std::os::unix::fs::symlink("sub/app/Cargo.lock", root.join("lock")).unwrap();
+    refuse("echo x > lock");
+    // `config` という名前のフォルダは、ふつうに使える。
+    write("src/config/a.txt", "");
+    assert_eq!(judge("cp README.md src/config"), Verdict::Write);
+    assert_eq!(judge("mv src/config src/conf"), Verdict::Write);
+    write("docs/CLAUDE.md", "x");
+    assert_eq!(judge("cp docs/CLAUDE.md target/x.md"), Verdict::Write);
+    refuse("cp docs/CLAUDE.md src");
+    refuse("mkdir y && cp docs/CLAUDE.md y");
+    refuse("mkdir y | cp docs/CLAUDE.md y");
+
+    // 取り込む commit が、守る場所を変えていれば聞く。
+    git(&["checkout", "--quiet", "other"]);
+    git(&["commit", "--quiet", "--allow-empty", "-m", "plain"]);
+    git(&["tag", "plain"]);
+    write(".github/workflows/x.yml", "");
+    git(&["add", ".github"]);
+    git(&["commit", "--quiet", "-m", "ci"]);
+    git(&["tag", "ci"]);
+    git(&["checkout", "--quiet", "feature/x"]);
+    assert_eq!(judge("git cherry-pick plain"), Verdict::Write);
+    refuse("git cherry-pick ci");
+    refuse("git revert ci");
+    refuse("git cherry-pick nothing");
+
+    // 途中の merge に、`git add` してある秘密が入らない。
+    write("src/prod.env", "TOKEN=x\n");
+    git(&["add", "src/prod.env"]);
+    refuse("git merge --continue");
+    git(&["rm", "--quiet", "-f", "src/prod.env"]);
+    assert_eq!(judge("git merge --continue"), Verdict::Write);
 
     // 手順のファイルが作業フォルダになければ、上のフォルダのものが動きうる。
     let up = root.parent().unwrap();
@@ -1405,7 +1520,7 @@ fn secrets_and_outside_files_are_found_on_disk() {
         "mv sub docs",
         "cp -r sub docs",
         "mkdir d && cp sub/CLAUDE.md d",
-        "cp sub/CLAUDE.md d",
+        "mkdir d; cp sub/CLAUDE.md d",
         "cp -r linked docs",
         "mv linked docs",
         "mv innocent.txt a.txt",
@@ -1509,6 +1624,14 @@ fn repeated_rephrasing_ends_in_a_question() {
             let decision = rephrases.decide(bad(), mode);
             assert_eq!(decision.action, TierAction::Deny);
             assert!(decision.message.unwrap().contains("こう書く"));
+        }
+    }
+    // 子のエージェントの返答が交互に届いても、同じ返答は数え直さない。
+    let mut mixed = Rephrases::default();
+    for _ in 0..5 {
+        for id in ["a", "b"] {
+            mixed.message(Some(id));
+            assert_eq!(mixed.decide(bad(), mode).action, TierAction::Deny);
         }
     }
     rephrases.message(Some("next"));

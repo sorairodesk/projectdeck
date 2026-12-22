@@ -20,6 +20,8 @@ pub(super) struct Flags {
     pub short_path: &'static str,
     /// `-F=x` の `=` を、値でなく区切りとして捨てる道具（gh）か。読み違えるので受けない。
     pub drops_equals: bool,
+    /// [`TEXT_FLAGS`] を、文を必ず取る旗として持つか。
+    pub text: bool,
     /// `-20` のような数だけの旗を受ける。
     pub number: bool,
     /// 値のない長い旗。
@@ -104,7 +106,7 @@ pub(super) fn split<'a>(words: &'a [Word], flags: &Flags) -> Result<Args<'a>, St
                         if !value.glob
                             && (!value.text.starts_with('-')
                                 || value.text == "-"
-                                || TEXT_FLAGS.contains(&name)) =>
+                                || (flags.text && TEXT_FLAGS.contains(&name))) =>
                     {
                         Ok(value.text.clone())
                     }
@@ -170,7 +172,15 @@ pub(super) fn plain(text: &str) -> Word {
 }
 
 /// 秘密が入っていることの多い名前（フォルダとファイル）。
-const SECRET_NAMES: [&str; 39] = [
+const SECRET_NAMES: [&str; 47] = [
+    ".azure",
+    ".dockercfg",
+    ".gcloud",
+    "_netrc",
+    "application_default_credentials.json",
+    "secret.yaml",
+    "secret.yml",
+    "token.json",
     ".dev.vars",
     ".htpasswd",
     ".my.cnf",
@@ -212,7 +222,8 @@ const SECRET_NAMES: [&str; 39] = [
     "service_account.json",
 ];
 /// この名前で始まるもの（公開鍵の `.pub` と、見本の `.example` などを除く）。
-const SECRET_HEADS: [&str; 7] = [
+const SECRET_HEADS: [&str; 8] = [
+    "client_secret",
     "id_rsa",
     "id_dsa",
     "id_ed25519",
@@ -238,7 +249,7 @@ const SECRET_ENDS: [&str; 13] = [
     ".tfvars",
 ];
 /// 控えの名前の終わり。元の名前で見る。
-const BACKUP_ENDS: [&str; 5] = [".bak", ".old", ".orig", ".backup", "~"];
+const BACKUP_ENDS: [&str; 6] = [".swp", ".bak", ".old", ".orig", ".backup", "~"];
 /// 値の入っていない見本。
 const SAMPLE_ENDS: [&str; 3] = [".example", ".sample", ".template"];
 
@@ -246,7 +257,16 @@ pub(super) const SECRET: &str = "秘密の入ることが多いファイルに�
 
 /// 秘密が入っていることの多い名前か。読むのも、`git add` で出すのも聞く。
 pub(super) fn is_secret(path: &str) -> bool {
+    // `src/secrets/mod.rs` は、秘密を扱うコード。
+    let code = [
+        ".rs", ".swift", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rb", ".java", ".kt", ".md",
+    ]
+    .iter()
+    .any(|end| path.ends_with(end));
     path.split('/').any(|name| {
+        if code && ["secrets", "credentials"].contains(&name) {
+            return false;
+        }
         let lower = name.to_ascii_lowercase();
         let name = BACKUP_ENDS
             .iter()
@@ -256,6 +276,8 @@ pub(super) fn is_secret(path: &str) -> bool {
         SECRET_NAMES.contains(&name)
             || (SECRET_HEADS.iter().any(|head| name.starts_with(head)) && !public)
             || SECRET_ENDS.iter().any(|end| name.ends_with(end))
+            || (name.contains(".env.") && !public)
+            || (name.starts_with("secrets.") && (name.ends_with("ml") || name.ends_with(".json")))
     })
 }
 
@@ -275,6 +297,9 @@ pub(super) fn secret_rules() -> Vec<String> {
     }
     for end in SECRET_ENDS {
         add(format!("*{end}"));
+    }
+    for name in ["*.env.*", "secrets.*ml", "secrets.*.json"] {
+        add(name.to_string());
     }
     let mut rules: Vec<String> = patterns
         .iter()
@@ -297,7 +322,15 @@ pub(super) fn touches_secret(tree: &Worktree, path: &str) -> bool {
 }
 
 /// 依存を決めるファイル。書き換えると、次のビルドで新しいパッケージが入って動く。
-const DEPENDENCY_FILES: [&str; 12] = [
+const DEPENDENCY_FILES: [&str; 20] = [
+    "bun.lockb",
+    "composer.lock",
+    "deno.lock",
+    "flake.lock",
+    "gemfile",
+    "gemfile.lock",
+    "pipfile",
+    "pipfile.lock",
     "cargo.lock",
     "package-lock.json",
     "npm-shrinkwrap.json",
@@ -323,7 +356,38 @@ fn is_dependency_file(path: &Path) -> bool {
 
 /// あとで勝手に動くものか、エージェントの設定のうち、[`crate::is_protected`] にないもの。あちらの一覧は
 /// この決まりを入れていない企画にも効くので、足さずにここで見る。
-const ALSO_PROTECTED: [&str; 36] = [
+const ALSO_PROTECTED: [&str; 67] = [
+    ".buildkite",
+    ".clinerules",
+    ".dir-locals.el",
+    ".goosehints",
+    ".lefthook",
+    ".lefthook-local.yml",
+    ".lefthook.toml",
+    ".lefthook.yaml",
+    ".lefthook.yml",
+    ".mise",
+    ".opencode",
+    ".pnpmfile.mjs",
+    ".pytest.toml",
+    ".roo",
+    ".ruff.toml",
+    ".tool-versions",
+    ".travis.yml",
+    ".vimrc",
+    "agents.override.md",
+    "azure-pipelines.yml",
+    "bitbucket-pipelines.yml",
+    "deno.json",
+    "deno.jsonc",
+    "flake.nix",
+    "lefthook-local.yaml",
+    "lefthook-local.yml",
+    "lefthook.toml",
+    "mise.local.toml",
+    "opencode.json",
+    "ruff.toml",
+    "shell.nix",
     ".agents",
     ".circleci",
     ".codex",
@@ -372,8 +436,9 @@ fn is_also_protected(path: &Path) -> bool {
     })
 }
 
-/// `path` が、git の設定で決めたフックの場所（`core.hooksPath`）の中か。
+/// `path` が、git の設定で決めたフックの場所（`core.hooksPath`）の中か、それを含むフォルダか。
 fn is_hook(tree: &Worktree, path: &Path) -> bool {
+    let near = |dir: PathBuf| path.starts_with(&dir) || dir.starts_with(path);
     let Some(config) = tree.git_config() else {
         return true;
     };
@@ -381,13 +446,11 @@ fn is_hook(tree: &Worktree, path: &Path) -> bool {
         .iter()
         .filter(|(key, _)| key == "core.hookspath")
         .any(|(_, dir)| {
-            tree.relative(dir).is_some_and(|dir| path.starts_with(dir))
-                || tree
-                    .real_relative(dir)
-                    .is_some_and(|dir| path.starts_with(dir))
+            tree.relative(dir).is_some_and(near) || tree.real_relative(dir).is_some_and(near)
         })
 }
 
+const DEPENDENCY: &str = "依存を決めるファイルを書き換える（パッケージの導入になりうる）";
 const PROTECTED: &str = "あとで勝手に動くものか、エージェントの設定を書き換える";
 const DOTS: &str = "`..` は使わず、作業フォルダからの道のりで書く";
 
@@ -627,6 +690,14 @@ impl Places<'_> {
     /// まとめて移す・写す・消すものの中に、リンク（移すと指す先が変わる）も、守る場所も、秘密もないか。
     pub fn movable(&self, path: &str) -> Verdict {
         const LINK: &str = "リンクを含むものは、まとめて移す・写す・消すことができない";
+        // フックの場所を含むフォルダを移すと、フックを置いたり外したりできる。
+        if self
+            .tree
+            .relative(&self.resolve(path))
+            .is_some_and(|path| is_hook(self.tree, &path))
+        {
+            return Verdict::ask(PROTECTED);
+        }
         let Some(top) = self.tree.on_disk(&self.resolve(path)) else {
             return Verdict::Read;
         };
@@ -666,6 +737,9 @@ impl Places<'_> {
                 if crate::is_protected(&name) || is_also_protected(&name) {
                     return Verdict::ask(PROTECTED);
                 }
+                if is_dependency_file(&name) {
+                    return Verdict::ask(DEPENDENCY);
+                }
                 if path.is_dir() {
                     dirs.push(path);
                 }
@@ -692,7 +766,18 @@ impl Places<'_> {
         if self.changed == Changed::Any {
             return Verdict::rephrase(SPLIT);
         }
-        let path = self.resolve(path);
+        if ["/dev/stdout", "/dev/stderr"].contains(&path) {
+            return Verdict::rephrase("画面に出すのは `>&2` と書く");
+        }
+        let mut path = self.resolve(path);
+        // `config` を守るのは、git の設定に見えるファイルを作らせないため。今あるフォルダなら構わない。
+        if path.trim_end_matches('/').ends_with("/config") || path.trim_end_matches('/') == "config"
+        {
+            let is_dir = |path: &Path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+            if self.tree.on_disk(&path).is_some_and(|path| is_dir(&path)) {
+                path = format!("{}/x", path.trim_end_matches('/'));
+            }
+        }
         match tool_write(self.tree, &path) {
             Verdict::Ask(_)
                 if !self.tree.contains(&path) && (path == "/tmp" || path.starts_with("/tmp/")) =>
@@ -738,8 +823,12 @@ pub(super) fn has_dots(path: &str) -> bool {
 pub(super) fn tool_write(tree: &Worktree, path: &str) -> Verdict {
     if touches_secret(tree, path) {
         Verdict::ask(SECRET)
-    } else if is_dependency_file(Path::new(path)) {
-        Verdict::ask("依存を決めるファイルを書き換える（パッケージの導入になりうる）")
+    } else if is_dependency_file(Path::new(path))
+        || tree
+            .real_relative(path)
+            .is_some_and(|real| is_dependency_file(&real))
+    {
+        Verdict::ask(DEPENDENCY)
     } else if [tree.relative(path), tree.real_relative(path)]
         .iter()
         .flatten()
@@ -797,7 +886,7 @@ mod tests {
             "src/secrets.rs",
             "id_rsa.pub",
             ".gitignore",
-            ".github/workflows/ci.yml",
+            ".github/workflows/x.yml",
             "docs/secrets-policy.md",
             "src/key.rs",
         ] {

@@ -493,6 +493,15 @@ impl Parser {
         }
         self.at += 1;
         let body = self.heredoc(&delimiter)?;
+        // `$( )` の中では、bash は `EOF)` のように区切りで始まる行でも本文を終わらせ、残りを実行する。
+        if body
+            .lines()
+            .any(|line| line.trim_start_matches('\t').starts_with(&delimiter))
+        {
+            return Err(
+                "ヒアドキュメントの中に、区切りの文字で始まる行がある。区切りの名前を変える",
+            );
+        }
         while matches!(self.peek(0), Some(' ' | '\t' | '\n')) {
             self.at += 1;
         }
@@ -663,7 +672,15 @@ mod tests {
     #[test]
     fn bash_reads_accepted_text_the_same_way() {
         // コマンドは自分で決めた関数（`p`・`q`）だけ。ほかの名前が先頭に来た文は使わない。
-        const PIECES: [&str; 52] = [
+        const PIECES: [&str; 60] = [
+            "\nEOF)",
+            "\nEOF) ; q ",
+            "EOF",
+            "EOF\n",
+            "\nEOFz\n",
+            "\n\tEOF\n",
+            "<<'A'\n",
+            "\nA\n",
             "p",
             "q",
             "p ",
@@ -726,16 +743,17 @@ mod tests {
         };
         let dir = crate::testing::TempDir::new();
         let log = dir.path().join("log");
+        // bash は改行ごとに書き出すので、同時に動くものと混ざらないよう、改行を別の文字にして1度に書く。
         let mut script = String::from(
             "exec 9>>log\n\
-             note() { local s=$1 a; shift; for a; do s+=$'\\037'$a; done; printf '%s\\036' \"$s\" >&9; }\n\
+             note() { local s=$1 a; shift; for a; do s+=$'\\037'$a; done; printf '%s\\036' \"${s//$'\\n'/$'\\034'}\" >&9; }\n\
              p() { note p \"$@\"; }\n\
              q() { note q \"$@\"; }\n",
         );
         let mut cases = Vec::new();
         for _ in 0..200_000 {
             let mut text = String::from(["p ", "p", "q "][next(3)]);
-            for _ in 0..1 + next(9) {
+            for _ in 0..1 + next(12) {
                 text.push_str(PIECES[next(PIECES.len())]);
             }
             let Ok(parsed) = parse(&text) else { continue };
@@ -770,7 +788,7 @@ mod tests {
                 .iter()
                 .map(|simple| {
                     let words: Vec<&str> = simple.words.iter().map(|w| w.text.as_str()).collect();
-                    words.join("\u{1f}")
+                    words.join("\u{1f}").replace('\n', "\u{1c}")
                 })
                 .collect();
             let mut ran: Vec<String> = ran.split_terminator('\u{1e}').map(String::from).collect();
