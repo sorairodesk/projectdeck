@@ -192,7 +192,7 @@ class Report(WithRepo):
         self.commit({"one/x.rs": "", "two/x.rs": ""})
         row = self.row("a")
         self.assertEqual((row.gone, row.lines, row.unclear), ([], 0, ["x.rs"]))
-        self.assertIn("- `docs/a.md`: `x.rs`", self.output("--all"))
+        self.assertIn("- `docs/a.md`: `x.rs`", self.output())
 
     def test_docs_folders_and_tests_do_not_count_lines(self):
         at = self.commit(
@@ -239,6 +239,21 @@ class Report(WithRepo):
         self.git("mv", "src/a.rs", "lib/a.rs")
         self.commit({"lib/a.rs": BIG + "new\n" * 3})
         self.assertEqual(self.row("a").changed, [(3, "lib/a.rs")])
+
+    def test_following_a_move_in_the_doc_does_not_reset_the_count(self):
+        at = self.commit({"src/a.rs": BIG, "docs/a.md": "`src/a.rs`"})
+        self.marks(a={"commit": at})
+        self.commit({"src/a.rs": BIG + "new\n" * 150})
+        (self.root / "lib").mkdir()
+        self.git("mv", "src/a.rs", "lib/a.rs")
+        self.commit({"docs/a.md": "`lib/a.rs`"})
+        self.assertEqual(self.row("a").changed, [(150, "lib/a.rs")])
+
+    def test_bare_workflow_name_counts(self):
+        at = self.commit({".github/workflows/ci.yml": BIG, "docs/a.md": "`ci.yml`"})
+        self.marks(a={"commit": at})
+        self.commit({".github/workflows/ci.yml": ""})
+        self.assertEqual(self.row("a").lines, 300)
 
     def test_without_a_mark_counts_from_when_the_doc_was_added(self):
         at = self.commit({"src/a.rs": BIG, "docs/a.md": "`src/a.rs`"})
@@ -333,6 +348,34 @@ class Mark(WithRepo):
         self.commit({"src/a.rs": "new\n" * 7})
         self.develop()
         self.assertEqual(self.row("a").changed, [(7, "src/a.rs"), (5, "src/b.rs")])
+        # ほかの文書の印を足しても、ファイルを動かしても、数は変わらない。
+        marks = df.Repo(self.root).marks()
+        self.commit({df.MARKS: json.dumps({"docs": {**marks, "docs/z.md": {"commit": marks["docs/a.md"]["commit"]}}})})
+        self.assertEqual(self.row("a").lines, 12)
+        (self.root / "lib").mkdir()
+        self.git("mv", "src/b.rs", "lib/b.rs")
+        self.commit({"docs/a.md": "`src/a.rs`、`lib/b.rs`"})
+        self.develop()
+        self.assertEqual(self.row("a").changed, [(7, "src/a.rs"), (5, "lib/b.rs")])
+
+    def test_taking_develop_into_the_work_branch_after_the_mark_counts_it_once(self):
+        self.commit({"src/a.rs": BIG, "src/b.rs": BIG, "docs/a.md": "`src/a.rs`、`src/b.rs`"})
+        self.develop()
+        self.git("switch", "-q", "-c", "work")
+        self.commit({"src/a.rs": "", "docs/a.md": "直した `src/a.rs`、`src/b.rs`"})
+        self.output("--mark", "docs/a.md")
+        self.commit({})
+        self.git("switch", "-q", "develop")
+        self.commit({"src/b.rs": BIG + "new\n" * 5})
+        self.develop()
+        self.git("switch", "-q", "work")
+        self.git("merge", "-q", "--no-edit", "develop")
+        self.assertEqual(self.row("a").changed, [(5, "src/b.rs")])
+
+    def test_marking_again_with_the_same_commit_says_so(self):
+        self.commit({"docs/a.md": "a"})
+        self.assertIn("進めました", self.output("--mark", "docs/a.md"))
+        self.assertIn("もう", self.output("--mark", "docs/a.md"))
 
     def test_mark_refuses_an_unknown_doc(self):
         self.commit({"docs/a.md": "a"})

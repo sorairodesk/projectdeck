@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """コードの変更に置いていかれた文書を、git だけで見つけて一覧にする（#250 の1段目）。AI は使わない。
 
-使い方（リポジトリの中で。履歴が全部要るので、浅い clone では先に `git fetch --unshallow`）:
+使い方（Python 3.11 以上。リポジトリの中で。履歴が全部要るので、浅い clone では先に `git fetch --unshallow`）:
 
     python3 .github/scripts/doc_freshness.py                          # 鮮度切れの文書の一覧（Markdown）
     python3 .github/scripts/doc_freshness.py --all                    # 切れていない文書の数字も出す
@@ -18,7 +18,7 @@
 - 文書からの相対（`../deploy/deckctl`）、リポジトリの直下から（`crates/…`）、途中から（`service/cloud.rs`）の順に
   探す。途中からのものは、当てはまるファイルが1つに決まるときだけ数える。フォルダのないファイル名だけのものは、
   直下か同じフォルダにあるものと、1つに決まる `.rs`・`.yml` だけを数える。試験にも同じ名前のファイルがあるときは、
-  試験でないほうを指すとみなす。決まらなかったものは --all で出す。
+  試験でないほうを指すとみなす。決まらなかったものは、一覧の下に出す。
 - URL、`<data_dir>/…`・`$HOME/…`・`/v2/…` のような、リポジトリの外の道のりは数えない。
 - リポジトリに1度もなかった道のり（例や打ち間違い）は、消えたとはみなさない。
 - 文書（*.md）・フォルダ・試験のファイルは、消えた・動いたかだけを見て、行数は数えない。文書どうしのリンクは
@@ -51,8 +51,8 @@ from pathlib import Path
 
 import lanes_unlisted
 
-# 変わった行数がこれ以上なら切れとする。文書が指すファイルを直したコミット 547 個（2026-12-22 まで）では、1つの
-# ファイルの変化は中央値 8 行、上から 10% が 101 行。大きな直しが1回か、普通の直しが何回かたまった量になる。
+# 変わった行数がこれ以上なら切れとする。文書が指すファイルの、コミットごとの変更 547 件（2026-12-22 まで）は、
+# 中央値 8 行、上から 10% が 101 行。大きな直しが1回か、普通の直しが何回かたまった量になる。
 LIMIT = 100
 MARKS = "docs/freshness.json"
 LANES = "docs/lanes.md"
@@ -319,9 +319,10 @@ class Repo:
         return row
 
     def targets_at(self, doc: str, commit: str) -> set[str]:
-        """そのコミットの文書が指していたファイル。書き方が変わっても同じと分かるよう、直した先で比べる。"""
+        """そのコミットの文書が指していたファイル。書き方が変わっても同じと分かるよう、直した先（動いた先）で比べる。"""
         text = self.git("show", f"{commit}:{doc}", check=False)
-        return {at for at in self.references(doc, text).values() if isinstance(at, str)}
+        found = self.references(doc, text).values()
+        return {at.moved_to if isinstance(at, Gone) else at for at in found if isinstance(at, (str, Gone))} - {None}
 
     def written_at(self, doc: str, base: str) -> dict[str, str]:
         """印のあとに文書が指すようになったファイル → 書いたコミット。"""
@@ -370,7 +371,7 @@ def render(rows: list[Row], everything: bool) -> str:
         kind = "確かめた" if r.checked else "印のコミットが見つからない" if r.lost_mark else "まだ確かめていない"
         out.append(f"| `{r.doc}` | {r.lines} | {gone or 'なし'} | {top or 'なし'} | {r.mark[:9]}（{r.date}、{kind}） |")
     unclear = [f"- `{r.doc}`: " + "、".join(f"`{t}`" for t in r.unclear) for r in rows if r.unclear]
-    if everything and unclear:
+    if unclear:
         out += ["", "どのファイルか1つに決まらず、数えていない道のり:", "", *unclear]
     out += [
         "",
@@ -394,6 +395,8 @@ def mark(repo: Repo, docs: list[str]) -> str:
     marks = repo.marks()
     for doc in docs:
         marks[doc] = {**marks.get(doc, {}), "commit": base, "date": repo.date(base), "checked": True}
+    if marks == repo.marks():
+        return f"{len(docs)} 本の印は、もう {base[:9]} です。この枝の中の変更は、develop に squash で入ると数えません。"
     save(repo, marks)
     note = "" if base == head else f"（今の枝のうち、{BASE} にあるところまで）"
     return f"{len(docs)} 本の印を {base[:9]} に進めました{note}。{MARKS} をコミットしてください。"
