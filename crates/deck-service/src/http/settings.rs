@@ -105,11 +105,22 @@ pub(super) fn dispatch(
                     )));
                 }
             };
+            // 複数行の `If-Match` は、1つのリスト（`, ` 区切り）にして全部を照合する。1行のときの値は変えない。
+            // 文字列として読めない行があれば、読めない1行のときと同じく、ヘッダーなしとして扱う。
             let if_match = headers
-                .get(header::IF_MATCH)
-                .and_then(|value| value.to_str().ok());
+                .get_all(header::IF_MATCH)
+                .iter()
+                .map(|value| value.to_str().ok())
+                .collect::<Option<Vec<_>>>()
+                .filter(|lines| !lines.is_empty())
+                .map(|lines| lines.join(", "));
             Ok(
-                match service.set_pressure_policy(&principal, &project, if_match, request) {
+                match service.set_pressure_policy(
+                    &principal,
+                    &project,
+                    if_match.as_deref(),
+                    request,
+                ) {
                     Ok(reply) => {
                         let status = StatusCode::from_u16(reply.status)
                             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

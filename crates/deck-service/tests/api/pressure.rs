@@ -2951,3 +2951,47 @@ async fn an_etag_from_an_unsaved_detection_is_not_accepted_after_the_config_was_
             .is_none()
     );
 }
+
+// ---- #272 修正（Codex 第3回 P2-1）：複数行の If-Match を全部照合する ----
+
+async fn put_with_if_match_lines(
+    h: &Harness,
+    lines: &[&str],
+    body: &SetPressurePolicyRequest,
+) -> Response {
+    let mut builder = Request::put(POLICY).header(header::CONTENT_TYPE, "application/json");
+    for line in lines {
+        builder = builder.header(header::IF_MATCH, *line);
+    }
+    h.raw(
+        builder
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn every_if_match_header_line_is_checked() {
+    let h = harness();
+    let (_, current) = snapshot(&h).await;
+    let stale = "\"pp-00000000000000000000000000000000\"";
+    let body = with(Mode::Observe, "m", |r| r.l1_trigger = Patch::Value(5));
+    refuse(
+        put_with_if_match_lines(
+            &h,
+            &[stale, "\"pp-ffffffffffffffffffffffffffffffff\""],
+            &body,
+        )
+        .await,
+        PressureErrorCode::ConfigGenerationConflict,
+    )
+    .await;
+    let response = put_with_if_match_lines(&h, &[stale, &current], &body).await;
+    assert_eq!(response.status().as_u16(), 200, "2行目の今の ETag で通る");
+    // 同じ要求の再送（同じ行の並び）は、保存した応答を返す。
+    let (_, tag) = snapshot(&h).await;
+    let again = put_with_if_match_lines(&h, &[stale, &current], &body).await;
+    assert_eq!(again.status().as_u16(), 200);
+    assert_eq!(etag_of(&again), tag);
+}
