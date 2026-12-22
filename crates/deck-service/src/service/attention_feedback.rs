@@ -46,12 +46,11 @@ struct FeedbackFile {
     /// 付けたのが古い順。
     #[serde(default)]
     marks: Vec<MaterialMark>,
-    /// 印を付けられるようになった時刻（最初に書くまでは、サービスを始めた時刻）。これより前の判断は、だれも
+    /// 印を付けられるようになった時刻（このファイルを作ったとき）。これより前の判断は、だれも
     /// 印を付けられなかったので、不足の割合の分母に入れない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     marks_since: Option<Timestamp>,
-    /// 差し戻しの漏れなく残っている始まり。最初に書くまでは、サービスを始めた時刻。上限を超えて古いものを
-    /// 消したら、消した最後の時刻の次まで進める。
+    /// 差し戻しの漏れなく残っている始まり。上限を超えて古いものを消したら、消した最後の時刻の次まで進める。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sent_back_since: Option<Timestamp>,
     #[serde(default)]
@@ -86,9 +85,22 @@ impl AttentionFeedback {
         if let Some(reason) = &broken {
             eprintln!("deck-service: {} を読めない: {reason}", path.display());
         }
+        let started = file.marks_since.is_some() && file.sent_back_since.is_some();
         file.marks_since.get_or_insert(now);
         file.sent_back_since.get_or_insert(now);
-        Self { path, file, broken }
+        let mut feedback = Self {
+            path,
+            file: file.clone(),
+            broken,
+        };
+        // 数え始めた時刻は、再起動で動かないよう、始めたときに残す（あとからは分からない）。
+        if !started
+            && feedback.broken.is_none()
+            && let Err(error) = feedback.save(file)
+        {
+            eprintln!("deck-service: 数え始めた時刻を残せない: {error}");
+        }
+        feedback
     }
 
     /// 印を付ける・外す。もう同じなら何も書かない。
@@ -460,6 +472,15 @@ mod tests {
                 at: at(10)
             }]
         );
+    }
+
+    #[test]
+    fn the_start_of_the_counts_does_not_move_on_a_restart_without_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        open(dir.path(), 0);
+        let again = open(dir.path(), 900).file;
+        assert_eq!(again.marks_since, Some(at(0)));
+        assert_eq!(again.sent_back_since, Some(at(0)));
     }
 
     #[test]
