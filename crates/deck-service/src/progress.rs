@@ -4,6 +4,7 @@ use deck_api::*;
 use deck_store::StoredState;
 
 use crate::activity::attention_of_project;
+use crate::service::WorkColumns;
 
 /// 完了した作業と PR を出す期間。
 const RECENT_SECS: i64 = 14 * 24 * 60 * 60;
@@ -27,12 +28,16 @@ pub(crate) fn items(state: StoredState, project: &ProjectId, now: Timestamp) -> 
     // 作業が終わった時刻と PR の時刻は取得していないので、作業の更新時刻を使う。
     let mut done = Vec::new();
     let mut pulls = Vec::new();
-    for work in state.works {
+    let columns = WorkColumns::of(&state.tracks);
+    for mut work in state.works {
         let Some(at) = work.updated_at else { continue };
         if &work.work.project != project || at.secs_until(now) > RECENT_SECS {
             continue;
         }
-        if work.column == Column::Done {
+        // 終わったかは保存の値（閉じた Issue だけが Done）で分け、出す列は Track にそろえる。
+        let closed = work.column == Column::Done;
+        columns.show(&mut work);
+        if closed {
             done.push(ProgressItem {
                 at,
                 content: ProgressContent::Done(work),

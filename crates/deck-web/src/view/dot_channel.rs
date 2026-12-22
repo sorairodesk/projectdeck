@@ -64,6 +64,10 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
         let project = project.clone();
         move |_| Some((project.clone(), ChannelRef::Project(project.clone())))
     });
+    let links = crate::view::start_thread::ThreadLinks::provide(shared, {
+        let project = project.clone();
+        move || Some(project.clone())
+    });
     let sent = RwSignal::new(0_u32);
     // 最初に分かった dot の ID。2回目からは取るだけにする。
     let known = StoredValue::new(None::<CoordinatorId>);
@@ -233,6 +237,8 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
             past,
             partial.with(|p| p.as_ref().map(String::len)),
             asks.with(Vec::len),
+            // 発言の下にスレッドへの入口の行が増えたとき。
+            links.count(),
         )
     });
     follow_bottom(tail);

@@ -3,12 +3,14 @@
 
 use deck_api::{
     ActionImpact, AttentionAnswer, AttentionDisplay, AttentionItem, AttentionKind,
-    AttentionResolution, AttentionStatus, DiffPreview, PacketGap, PermissionRequest, RiskTier,
+    AttentionResolution, AttentionStatus, DiffPreview, DismissAnswer, PacketGap, PermissionRequest,
+    RiskTier,
 };
 use serde_json::{Map, Value};
 
 use crate::service::{
-    dot_write_editable, is_cloud_ask, is_dot_ask, is_dot_go, is_dot_write, is_promote,
+    SUPERSEDED_REASON, dot_write_editable, is_cloud_ask, is_dot_ask, is_dot_go, is_dot_write,
+    is_promote,
 };
 
 /// 差分の見本の片側の上限（行）。
@@ -493,9 +495,19 @@ fn answer_summary(item: &AttentionItem) -> String {
         };
     }
     match item.resolution {
-        Some(AttentionResolution::Superseded) => "失効（前提が変わった）".into(),
+        Some(AttentionResolution::Superseded) => superseded_summary(item),
         Some(AttentionResolution::Expired) => format!("{}（期限切れで既定）", answered(item)),
         None => answered(item),
+    }
+}
+
+/// 失効させた判断待ちの要約。Deck が理由を残して閉じたもの（#798）は、その理由を出す。
+fn superseded_summary(item: &AttentionItem) -> String {
+    match &item.answer {
+        Some(AttentionAnswer::Dismiss(DismissAnswer {
+            reason: Some(reason),
+        })) if reason != SUPERSEDED_REASON => format!("失効（{reason}）"),
+        _ => "失効（前提が変わった）".into(),
     }
 }
 
@@ -927,9 +939,18 @@ mod tests {
         item.answer = Some(AttentionAnswer::Dismiss(DismissAnswer { reason: None }));
         item.resolution = Some(AttentionResolution::Superseded);
         assert_eq!(
-            display(item).answer_summary.as_deref(),
+            display(item.clone()).answer_summary.as_deref(),
             Some("失効（前提が変わった）")
         );
+        // Deck が理由を残して閉じたものは、その理由を出す（#798）。
+        let mut because = |reason: &str| {
+            item.answer = Some(AttentionAnswer::Dismiss(DismissAnswer {
+                reason: Some(reason.into()),
+            }));
+            display(item.clone()).answer_summary.unwrap()
+        };
+        assert_eq!(because(SUPERSEDED_REASON), "失効（前提が変わった）");
+        assert_eq!(because("止まりが解けた"), "失効（止まりが解けた）");
     }
 
     #[test]

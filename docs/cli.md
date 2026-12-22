@@ -263,7 +263,7 @@ Deck の側が作業のセッションや bot に使わせる MCP サーバー�
 deck-cli perf [--days 7]  # 日数は既定 7、上限 30
 ```
 
-`GET /v2/perf` を読み、Web の画面の操作ごとの p50・p95・最大を、p95 の目標を超えたものから並べます。20 回に満たない操作は「回数が少ない」とだけ出します。目標の値は `crates/deck-cli/src/perf.rs` と Web の `crates/deck-web/src/perf_budget.rs` の両方にあるので、変えるときは両方を変えます（`--json` には目標は入りません）。
+`GET /v2/perf` を読み、Web の画面の操作ごとの p50・p95・最大を、p95 の目標を超えたものから並べます。20 回に満たない操作は「回数が少ない」とだけ出します。目標の値は `crates/deck-api/src/perf.rs` の1か所にあり、Web の画面と週に1回の見張りも同じ値を読みます（`--json` には目標は入りません）。
 
 ## 検索の記録（search-stats）
 

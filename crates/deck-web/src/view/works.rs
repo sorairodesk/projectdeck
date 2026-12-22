@@ -17,6 +17,7 @@ use crate::route;
 use crate::sync::Shared;
 use crate::view::bot_pane::BotPane;
 use crate::view::icons::{back_icon, bot_icon};
+use crate::view::idea_consult::{IdeaConsultButton, show_returned_card};
 use crate::view::idea_swipe::IdeaSwipeEntry;
 use crate::view::idea_triage::IdeaTriagePanel;
 use crate::view::measurement::{MeasurementChip, MeasurementIndex, MeasurementPanel};
@@ -44,6 +45,8 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     let show_more = RwSignal::new(false);
     // スマホ幅で開いている列（1つまで）。はじめは WIP を開き、見出しを押して畳むと `None`。
     let picked = RwSignal::new(Some(Column::InProgress));
+    // 相談のスレッドの「カードへ戻る」で来たら、そのカードの列を出す（#166）。
+    show_returned_card(shared, &project, show_more, picked);
     // 列を折りたたみにする狭い画面か。画面の幅が変わったら合わせる（列の要素と role が変わる）。
     let narrow_now = RwSignal::new(narrow_screen());
     // 看板・bot の欄・判断待ちの3つを横に並べる広い画面か（#384）。
@@ -922,6 +925,7 @@ fn TrackCardView(
                     <TrackProvenancePanel track=id.clone() />
                     <TrackTimeUsePanel track=id.clone() />
                         <MeasurementPanel target=MeasurementTarget::Track(TrackId(id.clone())) />
+                        {(column == Column::Idea).then(|| view! { <IdeaConsultButton shared=shared track=id.clone() /> })}
                         // 保留と見送りはつないだ Issue に書くので、Issue のない Track には出さない。
                         {(column == Column::Idea && has_issue).then(|| view! { <IdeaTriagePanel track=id.clone() held_until=held_until /> })}
                         <MoveButtons id=id column=column />
