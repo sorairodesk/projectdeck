@@ -100,6 +100,7 @@ async fn open_prs_outside_the_automatic_flow_are_listed_with_the_reason() {
         ExternalPrRepo {
             project: ProjectId("p".into()),
             repo: work_ref(1).repo,
+            queue_base: "develop".into(),
             fetched_at: Some(at(T0)),
             prs: vec![
                 ExternalPr {

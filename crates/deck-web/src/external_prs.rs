@@ -6,8 +6,8 @@
 //! bot への発言）へは写さない。
 
 use deck_api::{
-    EXTERNAL_PRS_PATH, ExternalPr, ExternalPrList, GitHubItem, IssueNumber, MergeQueueState,
-    PrState, ProjectId, RepoRef, StateSnapshot, TrackItem, percent_encode,
+    EXTERNAL_PRS_PATH, ExternalPr, ExternalPrList, ExternalPrRepo, GitHubItem, IssueNumber,
+    MergeQueueState, PrState, ProjectId, StateSnapshot, TrackItem, percent_encode,
 };
 
 /// 一覧を取り直す間隔（分）。サービスは GitHub を1分に1回までしか読まない。
@@ -19,7 +19,7 @@ pub fn api_path(project: &ProjectId) -> String {
 }
 
 /// 帯の1行。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     /// `owner/repo#番号`。
     pub key: String,
@@ -27,61 +27,74 @@ pub struct Row {
     pub title: String,
     /// GitHub の PR のページ。応答の URL は使わず、リポジトリと番号から作る。
     pub url: String,
-    pub author: String,
-    pub base: String,
     pub from_fork: bool,
-    /// Draft なら `Draft`、GitHub の自動マージが有効ならその説明。
-    pub notes: Vec<&'static str>,
-    /// 自動の流れに入れない理由。
-    pub reason: String,
-    /// もう利用者が取り込んだ形。
-    pub taken: Option<String>,
-    pub can_track: bool,
-    pub can_queue: bool,
+    /// 題のあとに並べる文：出した人と merge 先、Draft か、自動マージが有効か、自動の流れに入れない理由、
+    /// もう取り込んだ形。
+    pub facts: Vec<String>,
+    /// 「Track にする」で起きること。できなければ `None`。
+    pub track: Option<String>,
+    /// 「キューに入れる」で起きること。できなければ `None`。
+    pub queue: Option<String>,
 }
 
 /// 一覧から行を作る。並びはサービスのもの（fork が先）のまま。
 pub fn rows(list: &ExternalPrList, state: &StateSnapshot) -> Vec<Row> {
     list.repos
         .iter()
-        .flat_map(|repo| repo.prs.iter().map(|pr| row(&repo.repo, pr, state)))
+        .flat_map(|repo| repo.prs.iter().map(|pr| row(repo, pr, state)))
         .collect()
 }
 
-fn row(repo: &RepoRef, pr: &ExternalPr, state: &StateSnapshot) -> Row {
-    let item = GitHubItem::new(repo.clone(), pr.number);
+fn row(found: &ExternalPrRepo, pr: &ExternalPr, state: &StateSnapshot) -> Row {
+    let (owner, name, number) = (&found.repo.owner, &found.repo.name, pr.number.0);
+    let item = GitHubItem::new(found.repo.clone(), pr.number);
     let queued = state
         .merge_queue
         .iter()
         .any(|e| e.state == MergeQueueState::Waiting && same(&e.pr, &item));
-    let track = track_of(state, &item);
-    let mut notes = Vec::new();
+    let linked = track_of(state, &item);
+    let mut facts = vec![match pr.author.as_str() {
+        "" => format!("出した人は分からない・{} 向け", pr.base),
+        author => format!("出した人 @{author}・{} 向け", pr.base),
+    }];
     if pr.state == PrState::Draft {
-        notes.push("Draft");
+        facts.push("Draft".to_owned());
     }
     if pr.auto_merge {
-        notes.push("GitHub の自動マージが有効（検査が通ると merge される）");
+        facts.push("GitHub の自動マージが有効（検査が通ると merge される）".to_owned());
     }
+    facts.push(format!("入れない理由：{}", pr.reason));
+    if queued {
+        facts.push("マージキューで待っている".to_owned());
+    } else if let Some(title) = &linked {
+        facts.push(format!("Track「{title}」につながっている"));
+    }
+    // 「はい」で起きること。題は入れない。
+    let track = linked.is_none().then(|| {
+        let then = match pr.from_fork {
+            true => "bot に見えるのは番号だけです。つないでもキューには入りません。merge は、中身を確かめて GitHub で行います。",
+            false => "つないだだけではキューに入らず、その Track を採用するまで自動の流れにも入りません。",
+        };
+        format!("Idea に Track「{}」を作り、#{number} をつなぎます。{then}", track_title(&item))
+    });
+    // サービスが断るもの（fork・Draft・merge 先違い・もうあるもの）には出さない。
+    let accepts =
+        !pr.from_fork && pr.state == PrState::Open && pr.base == found.queue_base && !queued;
+    let queue = accepts.then(|| {
+        format!(
+            "#{number} を、独立レビューなしでキューに入れます。検査が通ると {} に merge されます。題は bot にも見えます。Deck の名義でない人の PR は、待ったままになることがあります。",
+            pr.base
+        )
+    });
     Row {
-        key: format!("{}/{}#{}", repo.owner, repo.name, pr.number.0),
-        url: format!(
-            "https://github.com/{}/{}/pull/{}",
-            repo.owner, repo.name, pr.number.0
-        ),
+        key: format!("{owner}/{name}#{number}"),
+        url: format!("https://github.com/{owner}/{name}/pull/{number}"),
         pr: item,
         title: pr.title.clone(),
-        author: pr.author.clone(),
-        base: pr.base.clone(),
         from_fork: pr.from_fork,
-        notes,
-        reason: pr.reason.clone(),
-        can_track: track.is_none(),
-        can_queue: !pr.from_fork && pr.state == PrState::Open && !queued,
-        taken: match (queued, track) {
-            (true, _) => Some("マージキューで待っている".to_owned()),
-            (false, Some(title)) => Some(format!("Track「{title}」につながっている")),
-            (false, None) => None,
-        },
+        facts,
+        track,
+        queue,
     }
 }
 
@@ -153,32 +166,6 @@ pub fn track_title(pr: &GitHubItem) -> String {
     format!("外部 PR #{}", pr.number().0)
 }
 
-/// 取り込む操作。押す前に、起きることを出して確かめる。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Take {
-    Track,
-    Queue,
-}
-
-/// 「はい」で起きること。
-pub fn consequence(row: &Row, take: Take) -> String {
-    let number = row.pr.number().0;
-    match (take, row.from_fork) {
-        (Take::Track, true) => format!(
-            "Idea に Track「{}」を作り、#{number} をつなぎます。bot に見えるのは番号だけです。つないでもキューには入りません。merge は、中身を確かめて GitHub で行います。",
-            track_title(&row.pr)
-        ),
-        (Take::Track, false) => format!(
-            "Idea に Track「{}」を作り、#{number} をつなぎます。つないだだけでは、キューには入りません。",
-            track_title(&row.pr)
-        ),
-        (Take::Queue, _) => format!(
-            "#{number} を、独立レビューなしでキューに入れます。検査が通ると {} に merge され、本番にも入ります。題は bot にも見えます。Deck の名義でない人の PR は、待ったままになることがあります。",
-            row.base
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use deck_api::TrackCard;
@@ -208,6 +195,7 @@ mod tests {
             "repos": [{
                 "project": "p",
                 "repo": { "owner": "o", "name": "r" },
+                "queue_base": "develop",
                 "prs": prs,
                 "more": false,
             }],
@@ -242,27 +230,60 @@ mod tests {
     }
 
     #[test]
-    fn a_fork_pr_can_only_be_tracked_and_links_to_github() {
+    fn each_pr_offers_only_what_the_service_accepts() {
         let fork = external(7, |pr| {
             pr.from_fork = true;
             pr.auto_merge = true;
         });
         let ready = external(8, |_| ());
         let draft = external(9, |pr| pr.state = PrState::Draft);
+        let release = external(10, |pr| {
+            pr.base = "main".into();
+            pr.author = String::new();
+        });
         let rows = rows(
-            &list(vec![fork, ready, draft]),
+            &list(vec![fork, ready, draft, release]),
             &state(serde_json::json!({})),
         );
-        let can: Vec<_> = rows.iter().map(|r| (r.can_track, r.can_queue)).collect();
-        assert_eq!(can, [(true, false), (true, true), (true, false)]);
+        let can: Vec<_> = rows
+            .iter()
+            .map(|r| (r.track.is_some(), r.queue.is_some()))
+            .collect();
+        assert_eq!(
+            can,
+            [(true, false), (true, true), (true, false), (true, false)],
+            "fork・Draft・merge 先違いは、キューに入れる操作を出さない"
+        );
         assert_eq!(rows[0].url, "https://github.com/o/r/pull/7");
-        assert_eq!(rows[0].notes.len(), 1, "自動マージの注意");
-        assert_eq!(rows[2].notes, ["Draft"]);
-        assert_eq!(heading(&rows), "外部 PR 3 件（うち fork 1 件）");
-        assert_eq!(heading(&rows[1..]), "外部 PR 2 件");
+        assert!(rows[0].facts[1].contains("自動マージが有効"));
+        assert_eq!(
+            rows[2].facts,
+            [
+                "出した人 @someone・develop 向け",
+                "Draft",
+                "入れない理由：Track につながっていない PR",
+            ]
+        );
+        assert_eq!(rows[3].facts[0], "出した人は分からない・main 向け");
+        assert_eq!(heading(&rows), "外部 PR 4 件（うち fork 1 件）");
+        assert_eq!(heading(&rows[1..]), "外部 PR 3 件");
+        // 確かめる文は、起きることを言い、起きないことは言わない。
+        let queue = rows[1].queue.as_ref().unwrap();
+        for part in [
+            "#8",
+            "独立レビューなし",
+            "develop に merge",
+            "題は bot にも",
+        ] {
+            assert!(queue.contains(part), "{part}: {queue}");
+        }
+        assert!(!queue.contains("本番"), "本番に入るのは main に進めたあと");
+        let (fork, own) = (rows[0].track.as_ref(), rows[1].track.as_ref());
+        assert!(fork.unwrap().contains("GitHub で行います"));
+        assert!(own.unwrap().contains("採用するまで"));
         // 外の人が書いた題は、確かめる文にも Track の題にも入れない。
-        for take in [Take::Track, Take::Queue] {
-            assert!(!consequence(&rows[0], take).contains("題 7"));
+        for text in [fork, own, Some(queue)] {
+            assert!(!text.unwrap().contains("題 "), "{text:?}");
         }
         assert_eq!(track_title(&rows[0].pr), "外部 PR #7");
     }
@@ -273,10 +294,10 @@ mod tests {
         let linked = serde_json::json!({ "tracks": [track("つないだ", "pr", 8)] });
         let by_pr = &rows(&prs, &state(linked))[0];
         assert_eq!(
-            by_pr.taken.as_deref(),
-            Some("Track「つないだ」につながっている")
+            by_pr.facts.last().unwrap(),
+            "Track「つないだ」につながっている"
         );
-        assert!(!by_pr.can_track && by_pr.can_queue);
+        assert!(by_pr.track.is_none() && by_pr.queue.is_some());
 
         // PR の作業の Issue をつないだ Track も、つながる Track。
         let work = serde_json::json!({
@@ -287,7 +308,7 @@ mod tests {
             }],
             "tracks": [track("Issue の", "issue", 3)],
         });
-        assert!(!rows(&prs, &state(work))[0].can_track);
+        assert_eq!(rows(&prs, &state(work))[0].track, None);
 
         let at = "2026-12-22T00:00:00Z";
         let entry = |state: &str| {
@@ -299,9 +320,10 @@ mod tests {
             }]})
         };
         let waiting = &rows(&prs, &state(entry("waiting")))[0];
-        assert!(!waiting.can_queue);
-        assert_eq!(waiting.taken.as_deref(), Some("マージキューで待っている"));
-        assert!(rows(&prs, &state(entry("removed")))[0].can_queue, "外した");
+        assert_eq!(waiting.queue, None);
+        assert_eq!(waiting.facts.last().unwrap(), "マージキューで待っている");
+        let removed = &rows(&prs, &state(entry("removed")))[0];
+        assert!(removed.queue.is_some(), "外した件はもう一度入れられる");
     }
 
     #[test]

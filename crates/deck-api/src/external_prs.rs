@@ -36,6 +36,8 @@ pub struct ExternalPrList {
 pub struct ExternalPrRepo {
     pub project: ProjectId,
     pub repo: RepoRef,
+    /// マージキューの merge 先のブランチ。これと違うブランチ向けの PR は、利用者でもキューに入れられない。
+    pub queue_base: String,
     /// `prs` を GitHub から読んだ時刻。まだ一度も読めていなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched_at: Option<Timestamp>,
@@ -87,6 +89,7 @@ mod tests {
                 owner: "o".into(),
                 name: "r".into(),
             },
+            queue_base: "develop".into(),
             fetched_at: None,
             prs: Vec::new(),
             more: false,
@@ -95,6 +98,7 @@ mod tests {
         let json = serde_json::json!({
             "project": "p",
             "repo": { "owner": "o", "name": "r" },
+            "queue_base": "develop",
             "prs": [],
             "more": false,
             "error": "読めない",

@@ -59,7 +59,7 @@ async function main() {
       const calls = [];
       page.on("request", (r) => { if (r.method() === "POST") calls.push(`${r.url()} ${r.postData()}`); });
       await page.route("**/v2/external-prs*", (route) => route.fulfill({ json: { repos: [{
-        project: "shop", repo: { owner: "example", name: "shop" }, fetched_at: "2026-12-22T00:00:00Z",
+        project: "shop", repo: { owner: "example", name: "shop" }, queue_base: "develop", fetched_at: "2026-12-22T00:00:00Z",
         prs: shot.broken || shot.none ? [] : PRS, more: false, ...(shot.broken ? { error: "gh api: HTTP 502" } : {}),
       }] } }));
       await page.goto(`${base}/web/?theme=${shot.theme}${shot.route}`);
@@ -74,7 +74,15 @@ async function main() {
       } else {
         await band.locator(".queue-band-head").click();
         if (shot.ask !== undefined) {
-          await band.locator('[data-ui="external-pr"]').nth(shot.ask).locator("button").last().click();
+          const row = band.locator('[data-ui="external-pr"]').nth(shot.ask);
+          const focused = () => page.evaluate(() => document.activeElement?.textContent ?? "");
+          await row.locator("button").last().click();
+          await page.waitForTimeout(200);
+          const asked = await focused();
+          await row.locator('[data-ui="external-cancel"]').click();
+          await page.waitForTimeout(200);
+          console.log(`${shot.name} 焦点: 聞いたとき「${asked}」やめたあと「${await focused()}」`);
+          await row.locator("button").last().click();
         }
         console.log(`${shot.name} HTML: ${await band.innerHTML()}`);
         if (shot.ask !== undefined) {
@@ -89,7 +97,7 @@ async function main() {
         await band.locator(".outside-confirm + .actions button").first().click();
         await page.waitForTimeout(1500);
         console.log(`${shot.name} POST: ${JSON.stringify(calls)}`);
-        console.log(`${shot.name} 後: ${await band.innerText()}`);
+        console.log(`${shot.name} 後: ${(await band.innerText()).replaceAll("\n", " / ")}`);
       }
       await context.close();
     }
