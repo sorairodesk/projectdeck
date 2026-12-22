@@ -195,6 +195,13 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: linear-gradient(
 .attention-answer { margin: 0; display: flex; gap: var(--space-3); font-size: var(--text-md); color: var(--ink); overflow-wrap: anywhere; }
 .attention-answer-label { flex: none; color: var(--ink-muted); }
 
+/* 答えたあとの「材料が足りなかった」の印と、出し手ごとの材料の質（#226） */
+.attention-resolved .attention-material-mark { margin-left: 0; }
+.attention-material-mark[aria-pressed="true"] { color: var(--warn); background: var(--warn-fill); border-color: var(--warn); font-weight: var(--weight-strong); }
+.attention-material-mark[aria-pressed="true"]::before { content: "✓ "; }
+.attention-material > summary { cursor: pointer; overflow-wrap: anywhere; }
+.attention-material > ul { margin: var(--space-2) 0 0; padding-left: var(--space-5); overflow-wrap: anywhere; }
+
 /* 似た判断待ち（合流の候補、#270）。一覧の上と、選んだ判断待ちの下に出す */
 .merge-candidates, .merge-note { display: grid; gap: var(--space-2); padding: var(--space-3) var(--space-4); background: var(--warn-fill); border: var(--border-hair) solid var(--warn); border-radius: var(--radius-card); min-width: 0; }
 .merge-candidates > p, .merge-note > p, .merge-group > p { margin: 0; }

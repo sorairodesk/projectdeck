@@ -4,9 +4,11 @@
 //! 「あとで見る」でスヌーズしたものは一覧から外し、下の畳んだ「あとで見る (n)」にまとめる（[`crate::snooze`]）。
 //! 開いて中身が画面に出た1件は「見た」とサービスへ知らせる（[`watch_seen`]、#237・#254）。
 //! 矢印・A・R・Enter・Esc で次々に答えられる（[`keys`]、#383）。
+//! 答えたあとは「材料が足りなかった」を付けられる（[`feedback`]、#226）。
 //! 似た判断待ちは組にして並べ、切り替えを入れたときだけ同じ答えを組のほかへも送る（[`forward`]、#270）。
 
 mod decision_band;
+mod feedback;
 mod forward;
 mod keys;
 
@@ -47,6 +49,7 @@ const ASK_HEAD_PX: f64 = 24.0;
 const MAX_CONTEXT_MEDIA: usize = 4;
 
 pub(super) use decision_band::{AttentionBudgetLine, DecisionBand};
+pub(super) use feedback::MaterialMarkButton;
 pub(super) use forward::answered;
 pub(super) use keys::{Keys, Move, focus_row, has_draft, press};
 
@@ -1059,6 +1062,7 @@ fn SnoozedRow(
 #[component]
 fn ResolvedList(shared: Shared) -> impl IntoView {
     let fetched = RwSignal::new(None::<Result<Vec<AttentionItem>, String>>);
+    let marks = feedback::Marks::new();
     let open_ids = Memo::new(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref()
@@ -1072,6 +1076,7 @@ fn ResolvedList(shared: Shared) -> impl IntoView {
                 .await
                 .map(|list| list.items)
                 .map_err(|failure| failure.to_string());
+            marks.load().await;
             // 取っている間に未回答へ切り替えることがある。
             fetched.try_set(Some(result));
         });
@@ -1087,17 +1092,21 @@ fn ResolvedList(shared: Shared) -> impl IntoView {
                     .into_iter()
                     .map(|item| {
                         let entry = shared.snapshot.with_untracked(|s| Entry::new(s.as_ref(), item));
-                        view! { <ResolvedRow entry=entry /> }
+                        view! { <ResolvedRow entry=entry marks=marks /> }
                     })
                     .collect_view();
-                view! { <ul class="attention-items">{rows}</ul> }.into_any()
+                view! {
+                    <feedback::MaterialSummary marks=marks />
+                    <ul class="attention-items">{rows}</ul>
+                }
+                .into_any()
             }
         }}
     }
 }
 
 #[component]
-fn ResolvedRow(entry: Entry) -> impl IntoView {
+fn ResolvedRow(entry: Entry, marks: feedback::Marks) -> impl IntoView {
     let Entry { item, origin } = entry;
     let shown = display(&item);
     let meta = format!(
@@ -1129,6 +1138,7 @@ fn ResolvedRow(entry: Entry) -> impl IntoView {
                     <span>{text}</span>
                 </p>
             })}
+            {marks.button(&item)}
         </li>
     }
 }

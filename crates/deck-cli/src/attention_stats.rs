@@ -1,11 +1,14 @@
 //! 判断待ちの集計（`attention stats`、#272③）。注意の予算（いま開いている数・いちばん古い待ち・今日
-//! 答えた数、#272①）と、判断パケットの材料不足の割合（#226①）をターミナルで見る。
+//! 答えた数、#272①）と、判断パケットの材料不足の割合・出し手ごとの材料の質（#226）をターミナルで見る。
 //! `GET /v2/attention-stats` をそのまま読む。
 
 use deck_api::{ATTENTION_STATS_PATH, AttentionStats, PacketGap, Timestamp};
 
 use crate::http::get_json;
 use crate::{CliError, Endpoint};
+
+/// 人向けの行に並べる出し手の数の上限。
+const SENDERS_SHOWN: usize = 20;
 
 /// `attention stats` の内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +130,19 @@ pub fn attention_stats_lines(stats: &AttentionStats) -> Vec<String> {
             gaps.join("・")
         ));
     }
+    if let Some(material) = &stats.material {
+        lines.push(format!(
+            "材料の質：{}（差し戻しは {} から）",
+            material.total.text(),
+            at(material.sent_back_since)
+        ));
+        lines.extend(
+            material
+                .sender_lines(SENDERS_SHOWN)
+                .into_iter()
+                .map(|line| format!("  {line}")),
+        );
+    }
     lines.push(format!(
         "数えた範囲：開いているものと、閉じたもの {} 件（新しいものから、上限 {} 件ずつ）",
         stats.closed_counted, stats.closed_limit
@@ -136,7 +152,10 @@ pub fn attention_stats_lines(stats: &AttentionStats) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use deck_api::{AttentionBudget, PacketGapCount, PacketStats};
+    use deck_api::{
+        AskSender, AskSenderKind, AttentionBudget, MaterialCounts, MaterialStats, PacketGapCount,
+        PacketStats, SenderMaterial,
+    };
 
     use super::*;
 
@@ -173,6 +192,7 @@ mod tests {
                 answered_today: 7,
                 day_start: ts("2026-11-30T15:00:00Z"),
             }),
+            material: None,
         }
     }
 
@@ -218,5 +238,39 @@ mod tests {
         let lines = attention_stats_lines(&old);
         assert!(lines[0].contains("出さない"));
         assert!(lines[1].starts_with("材料不足：調べた判断待ちはない"));
+    }
+
+    #[test]
+    fn lines_show_the_material_of_each_sender() {
+        let counts = MaterialCounts {
+            asked: 6,
+            incomplete: 0,
+            incomplete_percent: Some(0),
+            decided: 3,
+            short: 1,
+            ..MaterialCounts::default()
+        };
+        let sender = |id: usize| SenderMaterial {
+            sender: AskSender {
+                kind: AskSenderKind::CloudTrack,
+                id: format!("t{id}"),
+            },
+            name: None,
+            counts: counts.clone(),
+        };
+        let mut stats = stats();
+        stats.material = Some(MaterialStats {
+            total: counts.clone(),
+            senders: (0..SENDERS_SHOWN + 2).map(sender).collect(),
+            sent_back_since: ts("2026-12-01T00:00:00Z"),
+        });
+        let lines = attention_stats_lines(&stats);
+        assert_eq!(
+            lines[2],
+            "材料の質：判断 3 件のうち、あとで不足 1・出した 6 件のうち、欠け 0（0%）・差し戻し 0（差し戻しは 2026-12-01T00:00:00Z から）"
+        );
+        assert!(lines[3].starts_with("  クラウド（t0）：判断 3 件"));
+        assert_eq!(lines.len(), 2 + 1 + SENDERS_SHOWN + 1 + 1);
+        assert_eq!(lines[3 + SENDERS_SHOWN], "  ほかの出し手 2 件");
     }
 }

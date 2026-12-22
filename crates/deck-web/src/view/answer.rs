@@ -82,6 +82,9 @@ struct Receipt {
     id: AttentionId,
     text: String,
     ok: bool,
+    /// 「材料が足りなかった」の印（#226）。付けられない判断待ちと、届かなかった答えの知らせは `None`。知らせは
+    /// 描き直されることがあるので、付いているかをここに持つ。
+    material: Option<ArcRwSignal<bool>>,
     serial: u64,
 }
 
@@ -90,13 +93,14 @@ fn receipt() -> ArcRwSignal<Option<Receipt>> {
 }
 
 /// 知らせを出し、[`RECEIPT_MS`] たったら消す（そのあいだに次の知らせが出ていれば、そちらは残す）。
-fn show_receipt(id: AttentionId, text: String, ok: bool) {
+fn show_receipt(id: AttentionId, text: String, ok: bool, material: Option<ArcRwSignal<bool>>) {
     let serial = RECEIPT_SERIAL.get() + 1;
     RECEIPT_SERIAL.set(serial);
     receipt().set(Some(Receipt {
         id,
         text,
         ok,
+        material,
         serial,
     }));
     spawn_local(async move {
@@ -125,6 +129,7 @@ pub(crate) fn receipt_for(item: &AttentionItem) {
         item.id.clone(),
         answer::receipt_text(&short_ask(item), summary),
         true,
+        deck_api::takes_material_mark(item).then(|| ArcRwSignal::new(false)),
     );
 }
 
@@ -434,6 +439,9 @@ pub fn HeldNotices(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
         Some(view! {
             <div class=class role=role data-ui="answer-receipt">
                 <span>{shown.text}</span>
+                {shown.material.map(|marked| view! {
+                    <super::attention::MaterialMarkButton id=shown.id marked=marked />
+                })}
                 <button type="button" class="notice-action" on:click=move |_| last.set(None)>
                     "閉じる"
                 </button>
@@ -544,7 +552,12 @@ impl Sending {
                     self.sent.try_update_value(SentAnswer::clear);
                     if is_open(&id) == Some(false) {
                         let why = answer::CHANGED_THEN_CLOSED_TEXT;
-                        show_receipt(id.clone(), answer::receipt_failed_text(&ask, why), false);
+                        show_receipt(
+                            id.clone(),
+                            answer::receipt_failed_text(&ask, why),
+                            false,
+                            None,
+                        );
                     } else {
                         ask_again().maybe_update(|ids| ids.insert(id.clone()));
                     }
@@ -557,6 +570,7 @@ impl Sending {
                             id.clone(),
                             answer::receipt_failed_text(&ask, &failure.to_string()),
                             false,
+                            None,
                         );
                     }
                     drop(self.error.try_set(Some(failure.to_string())));
