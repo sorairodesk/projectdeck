@@ -7,7 +7,7 @@
 //!   見たがまだ答えていないもので分ける。知らせ直す間隔と回数は変えない。
 //! - **人の時間：** 判断待ちが閉じたら（定期の処理か、読むとき）、人が答えたものは最初に見てから答える
 //!   までの秒数を数えて残し、見た時刻の覚えは消す。権限の確認・期限で閉じたもの・失効したもの・Deck が
-//!   設定で答えたもの・答えのないまま閉じたもの・見る前に答えたものは数えない（[`decided_by_person`]。週の
+//!   設定かおやすみモードで答えたもの・答えのないまま閉じたもの・見る前に答えたものは数えない（[`decided_by_person`]。週の
 //!   振り返りの「決めた判断」のうち、利用者が答えたものと同じ）。数えたものは `GET /v2/time-use` の `decisions` に、
 //!   答えた時刻で期間に入るものを出す。見た記録のない判断は「分からない」として `decisions_unknown` に
 //!   数だけ出す。開いていた長さは測らない。
@@ -21,6 +21,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::weekly_review::{project_of, session_projects};
 use super::*;
 
 /// 数えた人の時間を残す日数（`GET /v2/time-use` の上限の2倍）。
@@ -136,18 +137,22 @@ impl AttentionSeenLog {
 }
 
 /// 人が答えて（取り下げを含む）閉じた判断待ちか。期限・失効・設定の答えと、セッションが終わったなどで
-/// 答えのないまま閉じたものは違う（答え方の集計の `decisions` と同じ見方、`attention_stats.rs`）。
-pub(super) fn decided_by_person(item: &AttentionItem) -> bool {
+/// 答えのないまま閉じたもの、おやすみモードの夜に Deck が答えたもの（`overnight`、
+/// [`DecisionPacks::overnight`]）は違う。
+///
+/// [`DecisionPacks::overnight`]: super::decision_packs::DecisionPacks::overnight
+pub(super) fn decided_by_person(item: &AttentionItem, overnight: &HashSet<AttentionId>) -> bool {
     item.status != AttentionStatus::Open
         && item.resolution.is_none()
         && !item.is_by_policy()
         && item.answer.is_some()
+        && !overnight.contains(&item.id)
 }
 
 /// 閉じた判断待ちのうち、人の時間を数えるものの、答えた時刻。権限の確認は、週の振り返りの「決めた判断」と
 /// 同じく判断に数えない（#819）。
-fn answered_by_person(item: &AttentionItem) -> Option<Timestamp> {
-    (item.kind != AttentionKind::Permission && decided_by_person(item))
+fn answered_by_person(item: &AttentionItem, overnight: &HashSet<AttentionId>) -> Option<Timestamp> {
+    (item.kind != AttentionKind::Permission && decided_by_person(item, overnight))
         .then_some(item.resolved_at)
         .flatten()
 }
@@ -226,11 +231,8 @@ impl Service {
             }
         };
         let owners = super::time_use::attention_tracks(&state);
-        let tracks: HashMap<&TrackId, &ProjectId> = state
-            .tracks
-            .iter()
-            .map(|track| (&track.id, &track.project))
-            .collect();
+        let projects = session_projects(&state);
+        let overnight = lock(&self.decision_packs).overnight().clone();
         let mut log = lock(&self.attention_seen);
         let mut changed = false;
         for (id, item) in items {
@@ -247,7 +249,7 @@ impl Service {
             let Some(item) = item else {
                 continue;
             };
-            let Some(answered_at) = answered_by_person(&item) else {
+            let Some(answered_at) = answered_by_person(&item, &overnight) else {
                 continue;
             };
             // 見る前に答えたもの（別の端末で答えたあとに開いたなど）は分からないとする。
@@ -255,15 +257,7 @@ impl Service {
                 continue;
             }
             let track = owners(&item);
-            let project = item
-                .work
-                .as_ref()
-                .map(|work| work.project.clone())
-                .or_else(|| {
-                    track
-                        .as_ref()
-                        .and_then(|t| tracks.get(t).map(|p| (*p).clone()))
-                });
+            let project = project_of(&item, &projects);
             log.file.counted.push(Counted {
                 attention: id,
                 project,
@@ -305,22 +299,42 @@ impl Service {
             .store
             .closed_attention_by_policy(false, super::attention_stats::STATS_CLOSED_LIMIT)?;
         let in_period = |at: Timestamp| since <= at && at < until;
-        // 前の版は、権限の確認と答えのないまま閉じたものも数えて残した。今の数え方に入らないものは出さない。
-        let not_decisions: HashSet<&AttentionId> = closed
+        let overnight = lock(&self.decision_packs).overnight().clone();
+        let hidden = self.hidden_ids(state);
+        let projects = session_projects(state);
+        // 閉じた判断待ちごとの、答えた時刻（人の判断に数えなければ `None`）と企画。出さないセッションのものと
+        // 企画の決め方も、週の振り返りの「決めた判断」に合わせる。
+        let closed: HashMap<&AttentionId, (Option<Timestamp>, Option<ProjectId>)> = closed
             .iter()
-            .filter(|item| answered_by_person(item).is_none())
-            .map(|item| &item.id)
+            .map(|item| {
+                let shown = item.session.as_ref().is_none_or(|id| !hidden.contains(id));
+                let answered = answered_by_person(item, &overnight).filter(|_| shown);
+                (&item.id, (answered, project_of(item, &projects)))
+            })
             .collect();
+        // 前の版は、権限の確認なども数え、企画も今より分からないまま残した。読むときに今の数え方に直す。
+        let counts = |row: &Counted| {
+            closed
+                .get(&row.attention)
+                .is_none_or(|(answered, _)| answered.is_some())
+        };
+        let row_project = |row: &Counted| {
+            closed
+                .get(&row.attention)
+                .and_then(|(_, project)| project.clone())
+                .or_else(|| row.project.clone())
+        };
         let log = lock(&self.attention_seen);
         let decisions: Vec<DecisionTime> = log
             .file
             .counted
             .iter()
-            .filter(|row| in_period(row.answered_at) && !not_decisions.contains(&row.attention))
-            .filter(|row| project.is_none() || row.project.as_ref() == project)
-            .map(|row| DecisionTime {
+            .filter(|row| in_period(row.answered_at) && counts(row))
+            .map(|row| (row, row_project(row)))
+            .filter(|(_, own)| project.is_none() || own.as_ref() == project)
+            .map(|(row, own)| DecisionTime {
                 attention: row.attention.clone(),
-                project: row.project.clone(),
+                project: own,
                 track: row.track.clone(),
                 ask: row.ask.clone(),
                 first_seen_at: row.first_seen_at,
@@ -328,25 +342,13 @@ impl Service {
                 human_secs: row.first_seen_at.secs_until(row.answered_at),
             })
             .collect();
-        let owners = super::time_use::attention_tracks(state);
-        let tracks: HashMap<&TrackId, &ProjectId> = state
-            .tracks
-            .iter()
-            .map(|track| (&track.id, &track.project))
-            .collect();
-        let item_project = |item: &AttentionItem| {
-            item.work
-                .as_ref()
-                .map(|work| work.project.clone())
-                .or_else(|| owners(item).and_then(|t| tracks.get(&t).map(|p| (*p).clone())))
-        };
-        let counted: Vec<&AttentionId> =
+        let counted: HashSet<&AttentionId> =
             log.file.counted.iter().map(|row| &row.attention).collect();
         let unknown = closed
             .iter()
-            .filter(|item| answered_by_person(item).is_some_and(in_period))
-            .filter(|item| project.is_none() || item_project(item).as_ref() == project)
-            .filter(|item| !counted.contains(&&item.id))
+            .filter(|(_, (answered, _))| answered.is_some_and(in_period))
+            .filter(|(_, (_, own))| project.is_none() || own.as_ref() == project)
+            .filter(|(id, _)| !counted.contains(*id))
             .count();
         Ok((decisions, u32::try_from(unknown).unwrap_or(u32::MAX)))
     }

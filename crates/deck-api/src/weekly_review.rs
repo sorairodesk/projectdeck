@@ -310,7 +310,7 @@ pub struct WeeklyDecision {
     /// 答えの要約。開いているものは省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
-    /// 利用者の答えで閉じたのではないか。Deck が設定や期限で答えたもの、失効させたもの、答えのないまま
+    /// 利用者の答えで閉じたのではないか。Deck が設定・期限・おやすみモードで答えたもの、失効させたもの、答えのないまま
     /// 閉じたもの。前の版は、設定と期限で答えたものだけに付ける。
     #[serde(default)]
     pub by_deck: bool,
@@ -399,7 +399,8 @@ pub struct WeeklyTimeUse {
     pub preview_secs: i64,
     /// 止まり（種類が `blocked` の判断待ち）が開いていた時間。
     pub blocked_secs: i64,
-    /// それ以外の判断待ちが開いていた時間（止まりと重ねない）。
+    /// それ以外の判断待ちが開いていた時間（止まりと重ねない）。答えなくても作業が進む、計測の結果を採るかの
+    /// 問いは入れない。
     pub waiting_secs: i64,
     /// 期間の中に開いた判断待ちの数（止まりも入れる）。
     pub attention_opened: u32,

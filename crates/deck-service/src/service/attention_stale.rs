@@ -24,6 +24,7 @@
 //! | 前の版の「main へ進めるか」 | いつでも（Deck はもう main を進めない） |
 //!
 //! 再開の確認の7日は、Track が作業中の列を最後に出たときから数え直す（一瞬 Todo に戻しただけで閉じない）。
+//! しまった Track は見ない。
 //! 答えの代わりに何かを決めるのではない。閉じてもセッションはそのままで、送れば同じ
 //! 会話を再開できる。作業中の Track の分は、7日たっても閉じない。閉じると取り残しの見張り（`stall_watch.rs`）が
 //! 動き出し、利用者が決めていない再開を bot に勧めてしまうため。作業中でない Track（Todo・Preview など）と、
@@ -242,9 +243,10 @@ fn taken_over(state: &StoredState, session: &SessionId, since: Timestamp) -> boo
 /// `since` より前なら、列もそのときから変わっていないので、記録を読まない。
 fn worked_since(state: &Look<'_>, session: &SessionId, since: Timestamp) -> bool {
     state.tracks.iter().any(|track| {
-        (track.column == Column::InProgress
-            || track.updated_at >= since && (state.was_working)(&track.id, since))
-            && tracks::track_session_ids(track, &state.bindings).contains(session)
+        // 記録を読むのは重いので、このセッションの Track に絞ってから見る。
+        tracks::track_session_ids(track, &state.bindings).contains(session)
+            && (track.column == Column::InProgress
+                || track.updated_at >= since && (state.was_working)(&track.id, since))
     })
 }
 
@@ -854,6 +856,17 @@ mod tests {
         assert!(close_at(&state, left + RESTART_ASK_KEEP_SECS).is_some());
         // 別の Track が作業中でも、このセッションには関係ない。
         state.tracks.push(track("b", Column::InProgress, vec![]));
+        // 関係のない Track の列の記録は読まない（全部の Track の版を読むので、数だけ重くなる）。
+        let mut other = track("c", Column::Todo, vec![]);
+        other.updated_at = at(left + RESTART_ASK_KEEP_SECS);
+        state.tracks.insert(0, other);
+        let look = Look {
+            state: &state,
+            was_open: &|_, _| true,
+            was_working: &|id, _| id.0 == "a" || panic!("{id} の記録を読んだ"),
+            idea_gone: &|_| false,
+        };
+        assert_eq!(stale_reason(&look, &item, at(left + DAY)), None);
         assert!(close_at(&state, left + RESTART_ASK_KEEP_SECS).is_some());
         // 紐づく Track のどれかが作業中なら残す。
         state.bindings.push(on_track("s", "b"));
