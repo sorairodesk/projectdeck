@@ -134,7 +134,7 @@ pub const WORK_TOOLS: [&str; 59] = [
 ///
 /// [`WORK_TOOLS`] で許した `cargo` のサブコマンドでも、フォルダの中身によらず旗だけで任意のコマンドを
 /// 動かす `--config`（`runner` や `rustc` の差し替え）と、任意のファイルを上書きする旗（試験の
-/// `--logfile`、clippy が rustc に渡す `--emit`・`--print`・`-o`）は聞く。
+/// `--logfile`、rustfmt の `--print-config`、clippy が rustc に渡す `--emit`・`--print`・`-o`）は聞く。
 pub const WORK_ASK_RULES: [&str; 29] = [
     "Bash(cargo install:*)",
     "Bash(cargo -* install *)",
@@ -147,7 +147,7 @@ pub const WORK_ASK_RULES: [&str; 29] = [
     "Bash(cargo *--config*)",
     "Bash(cargo *--logfile*)",
     "Bash(cargo *--emit*)",
-    "Bash(cargo clippy *--print*)",
+    "Bash(cargo *--print*)",
     "Bash(cargo clippy * -o*)",
     "Bash(git branch -d:*)",
     "Bash(git branch -D:*)",
