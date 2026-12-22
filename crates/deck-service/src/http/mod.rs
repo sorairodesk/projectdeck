@@ -43,6 +43,7 @@ use crate::service::{
 use crate::{Intervals, Service, Subscription, view, web};
 
 mod attention;
+mod attention_groups;
 mod auth;
 mod calibration_stats;
 mod decision_explanation;

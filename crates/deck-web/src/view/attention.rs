@@ -371,7 +371,7 @@ pub fn AttentionPage(
                             Some(item) => view! {
                                 <forward::EarlierAnswers item=item.clone() resolved=resolved />
                                 <AttentionCard item=item.clone() />
-                                <MergeNote item=item.clone() groups=merge entries=entries selected=selected shared=shared />
+                                <MergeNote item=item.clone() groups=merge excluded=excluded entries=entries selected=selected shared=shared />
                                 <SnoozeControl item=item.clone() />
                                 <AttentionContext shared=shared item=item />
                                 <p class="weak">"会話の続きは iPhone か Mac のアプリで行います。"</p>
@@ -752,6 +752,7 @@ fn MergeCandidates(
 fn MergeNote(
     item: AttentionItem,
     groups: Memo<Vec<MergeGroup>>,
+    excluded: RwSignal<HashSet<AttentionId>>,
     entries: Memo<Option<Vec<Entry>>>,
     selected: RwSignal<Option<AttentionId>>,
     shared: Shared,
@@ -790,6 +791,7 @@ fn MergeNote(
     // 忘れてしまうため（#718 のキーボードの検査で見つけた）。
     {
         let id = id.clone();
+        let item = item.clone();
         Effect::new(move |_| {
             let open = entries.with(|e| {
                 e.as_ref()
@@ -798,16 +800,28 @@ fn MergeNote(
             if !open {
                 return;
             }
-            let targets = if on.get() {
+            let mut plan = forward::Plan::default();
+            if on.get() {
                 split.with(|s| {
-                    s.as_ref()
-                        .map(|(_, can, _)| can.clone())
-                        .unwrap_or_default()
-                })
-            } else {
-                Vec::new()
-            };
-            forward::set_targets(&id, targets);
+                    if let Some((_, can, cannot)) = s {
+                        plan.targets = can.clone();
+                        plan.skipped = cannot.iter().map(|(other, _)| other.id.clone()).collect();
+                    }
+                });
+                // 記録に残すのは、外さなければこの組に入っていたものだけ。
+                plan.excluded = excluded.with(|excluded| {
+                    entries.with(|e| {
+                        e.iter()
+                            .flatten()
+                            .map(|e| &e.item)
+                            .filter(|other| excluded.contains(&other.id))
+                            .filter(|other| attention_merge::similar(&item, other).is_some())
+                            .map(|other| other.id.clone())
+                            .collect()
+                    })
+                });
+            }
+            forward::set_plan(&id, plan);
         });
     }
     // 答えずに画面を離れたら忘れる。答えて閉じた（または送る待ちの）ものは、届いたときに送るので残す。
@@ -822,7 +836,7 @@ fn MergeNote(
                 })
                 .unwrap_or(false);
             if open && !crate::view::answer::is_pending(&id) {
-                forward::set_targets(&id, Vec::new());
+                forward::set_plan(&id, forward::Plan::default());
             }
         });
     }

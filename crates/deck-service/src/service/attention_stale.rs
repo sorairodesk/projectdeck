@@ -272,7 +272,7 @@ fn write_reason(state: &Look<'_>, item: &AttentionItem) -> Option<&'static str> 
 }
 
 /// クラウドのエージェントの質問の ID（`cloud-ask:<Track>:<時刻>`）から、聞いた Track。
-fn cloud_asker(id: &AttentionId) -> Option<TrackId> {
+pub(super) fn cloud_asker(id: &AttentionId) -> Option<TrackId> {
     let (_, rest) = id.0.split_once(':')?;
     let (track, _) = rest.rsplit_once(':')?;
     Some(TrackId(track.to_owned()))

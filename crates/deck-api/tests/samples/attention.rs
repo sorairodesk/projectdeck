@@ -1,5 +1,8 @@
 //! attention の見本。値はすべて架空。
 
+use deck_api::attention_groups::{
+    AnswerConflict, AnswerConflictState, AttentionGroupLog, GroupAnswer, RecordGroupAnswerRequest,
+};
 use deck_api::*;
 use serde_json::Value;
 
@@ -190,7 +193,50 @@ pub fn cases() -> Vec<Case> {
                 items: vec![decision_attention()],
             },
         ),
+        case(
+            "record_group_answer_request",
+            RecordGroupAnswerRequest {
+                idempotency_key: IdempotencyKey("9b2d6c1e-group-0001".into()),
+                first: AttentionId("dot-ask:project-p:1".into()),
+                sent: vec![AttentionId("dot-ask:project-p:2".into())],
+                failed: Vec::new(),
+                skipped: vec![AttentionId("dot-ask:project-p:3".into())],
+                excluded: vec![AttentionId("dot-ask:project-p:4".into())],
+            },
+        ),
+        case("group_answer", group_answer()),
+        case(
+            "attention_group_log",
+            AttentionGroupLog {
+                answers: vec![group_answer()],
+                conflicts: vec![AnswerConflict {
+                    found_at: at(NOW),
+                    state: AnswerConflictState::KeepLater,
+                    attention: Some(AttentionId("answer-conflict:dot-ask:project-p:6".into())),
+                    project: Some(ProjectId("p".into())),
+                    earlier: vec![AttentionId("dot-ask:project-p:5".into())],
+                    later: vec![AttentionId("dot-ask:project-p:6".into())],
+                    others: vec![AttentionId("dot-ask:project-p:7".into())],
+                }],
+            },
+        ),
     ]
+}
+
+/// 組にまとめて送った答え1回の記録。
+fn group_answer() -> GroupAnswer {
+    GroupAnswer {
+        recorded_at: at(NOW),
+        first: AttentionId("dot-ask:project-p:1".into()),
+        answer: AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![1],
+            edits: None,
+        }),
+        sent: vec![AttentionId("dot-ask:project-p:2".into())],
+        failed: Vec::new(),
+        skipped: vec![AttentionId("dot-ask:project-p:3".into())],
+        excluded: vec![AttentionId("dot-ask:project-p:4".into())],
+    }
 }
 
 pub fn root_schemas() -> Vec<(String, Value)> {
@@ -200,6 +246,9 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<SeenRequest>(),
         schema::<AttentionSeen>(),
         schema::<ResolvedAttentionList>(),
+        schema::<RecordGroupAnswerRequest>(),
+        schema::<GroupAnswer>(),
+        schema::<AttentionGroupLog>(),
         schema::<AttentionStats>(),
         schema::<ReversalPlan>(),
         schema::<MeasurementContract>(),

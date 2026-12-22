@@ -36,6 +36,7 @@ mod activity;
 mod attachments;
 mod attention;
 mod attention_digest;
+mod attention_groups;
 mod attention_seen;
 mod attention_stale;
 mod attention_stats;
@@ -276,6 +277,8 @@ pub struct Service {
     pressure_enforcement_connected: AtomicBool,
     /// 判断待ちを見た時刻と、数えた人の時間（#237・#254、`attention_seen.rs`）。持ったままほかのロックは取らない。
     attention_seen: Mutex<attention_seen::AttentionSeenLog>,
+    /// まとめて送った答えと、答えの食い違いの記録（#270、`attention_groups.rs`）。持ったままほかのロックは取らない。
+    attention_groups: Mutex<attention_groups::AttentionGroups>,
     /// 期限の前の知らせを送った判断待ち（#268）。
     deadline_reminders: Mutex<attention_timeout::DeadlineReminders>,
     /// 取り残しの Track（作業中の列なのに作業が動いていない。`stall_watch.rs` が見張りのたびに置き、
@@ -846,6 +849,7 @@ impl Service {
             attention_digest: Mutex::new(attention_digest::AttentionDigest::open(&deps.dots.dir)),
             pressure_enforcement_connected: AtomicBool::new(false),
             attention_seen: Mutex::new(attention_seen::AttentionSeenLog::open(&deps.dots.dir)),
+            attention_groups: Mutex::new(attention_groups::AttentionGroups::open(&deps.dots.dir)),
             deadline_reminders: Mutex::new(attention_timeout::DeadlineReminders::open(
                 &deps.dots.dir,
             )),

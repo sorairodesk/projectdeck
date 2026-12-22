@@ -1,0 +1,13 @@
+{
+  "excluded": [
+    "dot-ask:project-p:4"
+  ],
+  "first": "dot-ask:project-p:1",
+  "idempotency_key": "9b2d6c1e-group-0001",
+  "sent": [
+    "dot-ask:project-p:2"
+  ],
+  "skipped": [
+    "dot-ask:project-p:3"
+  ]
+}

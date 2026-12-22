@@ -173,7 +173,7 @@ final class ConformanceTests: XCTestCase {
     func testEveryFixtureRoundTrips() throws {
         let files = try FileManager.default.contentsOfDirectory(atPath: fixtureDirectory.path)
         // 一つの式にまとめると、macOS の型の確かめが時間切れになる。型を書いて分ける。
-        // 注意予算の5件は、deck-api の型に `#[typeshare]` を付けておらず、Swift の型がないので外す。
+        // 注意予算の5件と、似た判断待ちの組の記録の3件（#270）は、deck-api の型に `#[typeshare]` を付けておらず、Swift の型がないので外す。
         // Swift で使うときは、型を生成して `check` に case を足し、ここから外す。
         let skipped: Set<String> = [
             "routes", "constants",
@@ -182,6 +182,9 @@ final class ConformanceTests: XCTestCase {
             "attention_pressure_response",
             "pressure_error_body",
             "set_pressure_policy_request",
+            "attention_group_log",
+            "group_answer",
+            "record_group_answer_request",
         ]
         var names: [String] = []
         for file in files where file.hasSuffix(".json") {

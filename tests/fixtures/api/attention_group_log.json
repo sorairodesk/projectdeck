@@ -1,0 +1,42 @@
+{
+  "answers": [
+    {
+      "answer": {
+        "data": {
+          "indexes": [
+            1
+          ]
+        },
+        "kind": "choice"
+      },
+      "excluded": [
+        "dot-ask:project-p:4"
+      ],
+      "first": "dot-ask:project-p:1",
+      "recorded_at": "2026-12-01T09:30:00Z",
+      "sent": [
+        "dot-ask:project-p:2"
+      ],
+      "skipped": [
+        "dot-ask:project-p:3"
+      ]
+    }
+  ],
+  "conflicts": [
+    {
+      "attention": "answer-conflict:dot-ask:project-p:6",
+      "earlier": [
+        "dot-ask:project-p:5"
+      ],
+      "found_at": "2026-12-01T09:30:00Z",
+      "later": [
+        "dot-ask:project-p:6"
+      ],
+      "others": [
+        "dot-ask:project-p:7"
+      ],
+      "project": "p",
+      "state": "keep_later"
+    }
+  ]
+}
