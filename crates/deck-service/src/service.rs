@@ -147,6 +147,8 @@ mod tracks;
 mod ui_pick;
 mod vault;
 mod weekly_review;
+mod work_column;
+pub(crate) use work_column::{HeldWorkColumns, WorkColumns};
 mod work_prs;
 mod work_slots;
 mod worktree_hooks;
@@ -1306,8 +1308,9 @@ impl Service {
         // 鍵らしい文字列は、保存して配る前に伏せる（#228）。
         // 途中経過をまとめたあとで見るので、またがるのは別の回に届いた途中経過のあいだだけ（#617）。
         crate::redact::redact_events(&mut events, &mut lock(&self.delta_tails));
-        self.note_background(runtime, &events);
         self.record_events(&events);
+        // 起きた会話のホストと役割は、記録したものから読む。
+        self.note_background(runtime, &events);
         self.record_spans(&runtime.drain_spans());
         // 統括 dot は出来事を記録したあとで見る（紐づけの記録がセッションの後になる）。
         self.observe_coordinators(&events);
