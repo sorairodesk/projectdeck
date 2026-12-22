@@ -97,6 +97,7 @@ pub use mcp_usage::MCP_USAGE_PATH;
 pub use otel::{
     AGENT_TRACES_OFF_FILE, TraceReceiver, agent_traces_enabled, new_trace_secret, trace_router,
 };
+pub use service::IdeaJudging;
 // 企画のアイコンの提案（service/icon_suggest.rs）。
 pub use service::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,

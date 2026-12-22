@@ -24,6 +24,7 @@ mod gateway;
 mod gateway_answers;
 mod harness;
 mod icon_suggest;
+mod idea_judgments;
 mod ideas;
 mod lane_drift;
 mod limits;
