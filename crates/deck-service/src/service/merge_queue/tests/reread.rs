@@ -109,13 +109,9 @@ fn a_wip_title_and_a_reviewer_decline_are_also_read_again_after_a_text_fix() {
     h.tick();
     assert_eq!(h.review(1).state, PrReviewState::Enqueued);
     assert_eq!(h.review(2).state, PrReviewState::Enqueued);
-    // 差分を変えずに題か本文で押し返したので、指摘は採られなかったと残す（#249）。
-    let outcomes: Vec<_> = findings(&h)
-        .into_iter()
-        .filter(|line| line["type"] == "outcome")
-        .map(|line| (line["pr"].clone(), line["outcome"].clone()))
-        .collect();
-    assert_eq!(outcomes, [(2.into(), "rejected".into())]);
+    // 本文への指摘を本文で直したのかもしれないので、採った・採らなかったのどちらとも残さない（#249）。
+    let lines = findings(&h);
+    assert!(lines.iter().all(|l| l["type"] == "verdict"), "{lines:?}");
 }
 
 #[test]
@@ -155,4 +151,21 @@ fn records_of_the_previous_version_are_read_again_only_when_no_reviewer_was_call
     assert_eq!(h.reviewer.requests().len(), 1);
     h.tick();
     assert_eq!(h.reviews(1).len(), 2);
+}
+
+#[test]
+fn a_retry_after_a_failure_remembers_the_text_it_really_read() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.reviewer.fail(Some("落ちた"));
+    h.tick();
+    h.body(1, "直した");
+    h.reviewer.fail(None);
+    h.reviewer.reject(1, "だめ");
+    h.wait(600);
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+    let read = h.reviewer.requests().len();
+    h.tick();
+    assert_eq!(h.reviewer.requests().len(), read, "同じ本文を2回読まない");
 }

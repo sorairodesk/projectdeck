@@ -16,8 +16,9 @@
 //! - 先と後：Deck が、作業のセッションを始めた時刻（なければ Track を作った時刻）で決める。Track の作業を
 //!   途中で別の会話に替えても入れ替わらないよう、終わったものも含めて、その Track の一番早いものを使う。
 //!   一度見つけた組の先後は覚えておき、dot への知らせと利用者の判断待ちで同じにする（#788）。
-//! - 知らせる会話：1つの worktree に会話が2つ以上あれば、ターンの途中のものを先に、その中では新しいものを
-//!   選ぶ（[`current_first`]、#787）。
+//! - 知らせる会話：1つの worktree に会話が2つ以上あれば、ターンの途中（許可や回答の待ちを含む）のもの、
+//!   手を止めているもの、前の実行のもの（`Unknown`）の順に、その中では新しいものを選ぶ
+//!   （[`current_first`]、#787）。
 //! - 知らせ方：ぶつかる組を見つけたら、1つの dot（組の先の Track の企画の。いなければもう一方の企画の）に
 //!   先後を添えて1回知らせ、後の作業に伝えてもらう。[`REPORT_SECS`] 秒たってもぶつかったままなら、
 //!   組ごとの判断待ち（`overlap-pair:<先の Track>:<後の Track>:<開いた時刻>`）で、利用者にどうするかを
@@ -250,7 +251,7 @@ impl Clash {
     fn dot_text(&self) -> String {
         let [a, b] = &self.sides;
         format!(
-            "{WORKER_NOTICE}Track「{}」（{}、作業セッション ID {}）と Track「{}」（{}、作業セッション ID {}）の作業は同じところを変えていて、このままでは片方が merge されたあと、もう片方の PR がぶつかります（{}）。先に始めたのは「{}」（{}）で、作業を始めた時刻は {}、もう一方は {} です。この順で先に始めた方を先に終えるので、後から始めた「{}」の作業セッション（{}）に、先の PR が入ってから起点を取り込んで直すよう send_to_session で伝えてください。担当を分け直せるなら、それでもかまいません。順番を変えた方がよいと考えたときだけ、自分では変えずに、理由を付けて ask_user で利用者に聞いてください。それ以外は、ぶつかったままなら1時間ほどで Deck が同じ順で利用者に組ごとの判断待ちを出すので、ask_user で重ねて聞かないでください。",
+            "{WORKER_NOTICE}Track「{}」（{}、作業セッション ID {}）と Track「{}」（{}、作業セッション ID {}）の作業は同じところを変えていて、このままでは片方が merge されたあと、もう片方の PR がぶつかります（{}）。先に始めたのは「{}」（{}）で、作業を始めた時刻は {}、もう一方は {} です。この順で先に始めた方を先に終えるので、後から始めた「{}」の作業セッション（{}）に、先の PR が入ってから起点を取り込んで直すよう send_to_session で伝えてください。担当を分け直せるなら、それでもかまいません。順番を変えた方がよいと考えたときだけ、自分では変えずに、理由を付けて ask_user で利用者に聞いてください（Deck の判断待ちは順番を変えると決まったあとも元の順で出るので、そのときは「{LEAVE_OPTION}」を選ぶよう、その質問に書いてください）。それ以外は、ぶつかったままなら1時間ほどで Deck が同じ順で利用者に組ごとの判断待ちを出すので、ask_user で重ねて聞かないでください。",
             a.title,
             a.track.0,
             a.session.0,
@@ -389,9 +390,23 @@ impl OverlapWatch {
                     first: Some(clash.sides[0].track.clone()),
                 });
             told.projects = projects;
-            // 前に知らせた順のままにする（#788）。
-            if told.first.as_ref() == Some(&clash.sides[1].track) {
+            // 前に知らせた順のままにする（#788）。前の版の覚えには順がないので、もう聞いてあればその順、
+            // なければ今の順で埋める。
+            let asked = self.file.asked.get_mut(&clash.key);
+            let first = told.first.get_or_insert_with(|| match &asked {
+                Some(asked) => asked.earlier.track.clone(),
+                None => clash.sides[0].track.clone(),
+            });
+            if *first == clash.sides[1].track {
                 clash.sides.reverse();
+            }
+            // 答えを待つあいだに会話を替えたら、答えのあとの知らせも今の会話の ID にする（#787）。
+            if let Some(asked) = asked.filter(|asked| !asked.closed) {
+                for side in [&mut asked.earlier, &mut asked.later] {
+                    if let Some(now) = clash.sides.iter().find(|now| now.track == side.track) {
+                        side.session = now.session.clone();
+                    }
+                }
             }
             // 答えた組がまたぶつかっても、dot には知らせ直さない。
             if self
@@ -539,13 +554,17 @@ fn work_started(track: &Track, sessions: &[&AgentSession]) -> Timestamp {
         .unwrap_or(track.created_at)
 }
 
-/// 同じ worktree の会話のうち、今の作業をしているものが先に来るように並べる：ターンの途中のものを先に、
-/// その中では新しく始めたものを先に（同じなら ID の順）。いつも同じ会話を選ぶ（#787）。
+/// 同じ worktree の会話のうち、今の作業をしているものが先に来るように並べる：ターンの途中のもの（許可や
+/// 回答の待ちを含む）、手を止めているもの、前の実行のもの（`Unknown`）の順に、その中では新しく始めたものを
+/// 先に（同じなら ID の順）。いつも同じ会話を選ぶ（#787）。
 fn current_first(sessions: &mut [&AgentSession]) {
-    sessions.sort_by(|a, b| {
-        let working = |s: &AgentSession| s.state == SessionState::Working;
-        (working(b), b.started_at, &b.id.0).cmp(&(working(a), a.started_at, &a.id.0))
-    });
+    let rank = |s: &AgentSession| match s.state {
+        SessionState::Unknown => 0,
+        state if super::send_queue::session_busy(state) => 2,
+        _ => 1,
+    };
+    sessions
+        .sort_by(|a, b| (rank(b), b.started_at, &b.id.0).cmp(&(rank(a), a.started_at, &a.id.0)));
 }
 
 /// 組の名前。
@@ -1655,20 +1674,23 @@ mod tests {
             current_first(&mut refs);
             refs.iter().map(|s| s.id.0.clone()).collect::<Vec<_>>()
         };
-        use SessionState::{Idle, Unknown, WaitingPermission, Working};
-        // 待っている会話どうしなら、待ち方によらず新しいものを先に。
+        use SessionState::{Idle, Interrupted, Unknown, WaitingInput, WaitingPermission, Working};
+        // 手を止めている会話どうしなら新しいものを先に。前の実行のものは、新しくても後に。
         let mut talks = vec![
-            talk("old", WaitingPermission, Some(0)),
-            talk("new", Unknown, Some(20)),
+            talk("old", Interrupted, Some(0)),
+            talk("new", Idle, Some(20)),
             talk("mid", Idle, Some(10)),
             talk("none", Idle, None),
+            talk("before", Unknown, Some(30)),
         ];
-        assert_eq!(order(&talks), ["new", "mid", "old", "none"]);
+        assert_eq!(order(&talks), ["new", "mid", "old", "none", "before"]);
         talks.reverse();
-        assert_eq!(order(&talks), ["new", "mid", "old", "none"]);
-        // 古い会話を再開して動かしていれば、そちらを先に。
-        talks[3].state = Working;
-        assert_eq!(order(&talks), ["old", "new", "mid", "none"]);
+        assert_eq!(order(&talks), ["new", "mid", "old", "none", "before"]);
+        // 古い会話を再開してターンの途中なら（許可や回答を待っていても）、そちらを先に。
+        for state in [Working, WaitingPermission, WaitingInput] {
+            talks[4].state = state;
+            assert_eq!(order(&talks), ["old", "new", "mid", "none", "before"]);
+        }
         // 同じ時刻なら、いつも同じ順。
         let same = [talk("b", Idle, Some(0)), talk("a", Idle, Some(0))];
         assert_eq!(order(&same), order(&[same[1].clone(), same[0].clone()]));
@@ -1706,8 +1728,41 @@ mod tests {
         for told in watch.file.told.values_mut() {
             told.first = None;
         }
-        let plan = plan_open(&mut watch, &found(vec![turned]), at(REPORT_SECS), &has_dot);
+        let turned = found(vec![turned]);
+        let plan = plan_open(&mut watch, &turned, at(REPORT_SECS), &has_dot);
         assert_eq!(plan.ask[0].earlier.track.0, "b");
+        // 一度聞いた順は、そのあと始まりの時刻が変わっても、聞き直すときに変えない。
+        let plan = plan_open(&mut watch, &first, at(REPORT_SECS + 1), &has_dot);
+        assert_eq!(plan.ask[0].earlier.track.0, "b");
+        // もう判断待ちを出していれば、その順で埋める。
+        opened(&mut watch, &plan.ask[0], "overlap-pair:b:a:1");
+        for told in watch.file.told.values_mut() {
+            told.first = None;
+        }
+        plan_open(&mut watch, &first, at(REPORT_SECS + 2), &has_dot);
+        let told = watch.file.told.values().next().unwrap();
+        assert_eq!(told.first, Some(TrackId("b".into())));
+    }
+
+    #[test]
+    fn an_open_decision_follows_the_session_that_took_over() {
+        let mut watch = OverlapWatch::default();
+        let no_dot = |_: &ProjectId| false;
+        let plan = plan_open(
+            &mut watch,
+            &found(vec![clash("a", "b", "p")]),
+            at(0),
+            &no_dot,
+        );
+        let id = AttentionId("overlap-pair:a:b:1".into());
+        opened(&mut watch, &plan.ask[0], &id.0);
+        let mut swapped = clash("a", "b", "p");
+        swapped.sides[1].session = SessionId("s-new".into());
+        plan_open(&mut watch, &found(vec![swapped]), at(900), &no_dot);
+        let (_, asked) = watch.answered(&id).unwrap();
+        assert_eq!(asked.later.session.0, "s-new");
+        assert_eq!(asked.earlier.session.0, "s-a");
+        assert!(split_text(&asked).contains("s-new"));
     }
 
     #[test]
