@@ -134,9 +134,17 @@ fn after_first_line(text: &str) -> &str {
     text.split_once('\n').map_or("", |(_, rest)| rest.trim())
 }
 
+/// まとめて届いた知らせの区切り（deck-service の `bundle_results`）。
+const BUNDLE_SEPARATOR: &str = "\n\n――――――――\n\n";
+
 /// 答えの要らなくなった承認待ちを Deck が閉じた知らせ（deck-service の `attention_stale.rs`）。
 /// 「承認を頼んだ操作は、…閉じました。何も行っていません。」「頼んだこと: …」「理由: …」、あとは bot への案内。
 fn parse_closed(rest: &str) -> ParsedNotice {
+    // ほかの知らせと1通にまとまっていれば、読むのは最初の1つだけにし、残りは本文の後ろにそのまま出す。
+    let (rest, others) = match rest.split_once(BUNDLE_SEPARATOR) {
+        Some((first, others)) => (first, Some(others.trim())),
+        None => (rest, None),
+    };
     let said = rest.lines().next().unwrap_or("").trim();
     // 理由は Deck の決まった1行で、頼んだことより後ろにある。頼んだことの文には Track の名前が入るので、
     // 後ろから探す。最後の案内（「まだ要るなら…」）は bot に向けた定型文なので出さない。
@@ -144,11 +152,15 @@ fn parse_closed(rest: &str) -> ParsedNotice {
         .rsplit_once("\n理由: ")
         .and_then(|(_, after)| after.lines().next())
         .map_or("", str::trim);
-    let detail = if reason.is_empty() {
-        said.to_owned()
-    } else {
-        format!("{said}\n\n理由: {reason}")
-    };
+    let mut detail = said.to_owned();
+    if !reason.is_empty() {
+        detail.push_str("\n\n理由: ");
+        detail.push_str(reason);
+    }
+    if let Some(others) = others {
+        detail.push_str(BUNDLE_SEPARATOR);
+        detail.push_str(others);
+    }
     ParsedNotice {
         source: NoticeSource::Auto,
         tone: NoticeTone::Info,
@@ -450,6 +462,34 @@ mod tests {
         assert!(posing.links.is_empty());
         assert!(posing.detail.ends_with("理由: Track が Done になった"));
         assert!(!posing.detail.contains('偽'));
+    }
+
+    /// 1通にまとまって届いても、最初の承認に別の承認の理由を付けず、残りの知らせも消さない。
+    #[test]
+    fn approval_closed_by_deck_in_a_bundle() {
+        let closed = |asked: &str, reason: &str| {
+            format!(
+                "［Deck からの自動の知らせ］承認を頼んだ操作は、もう行えなくなったので、利用者が答える前に Deck が承認待ちを閉じました。何も行っていません。\n頼んだこと: {asked}\n理由: {reason}\nまだ要るなら、今の状態を確かめてから頼み直してください。"
+            )
+        };
+        let first = closed("A を始める", "Track が Done になった");
+        let queue = "［Deck からの自動の知らせ］マージキューに入れた PR の結果です。\nPR: a/b#3 t\n状態: キューで停止\nCI が落ちた";
+        for (second, kept) in [
+            (
+                closed("B に送る", "送る先のセッションが終わった").as_str(),
+                "理由: 送る先のセッションが終わった",
+            ),
+            (queue, "状態: キューで停止"),
+        ] {
+            let text =
+                [first.as_str(), second, "（Deck からの知らせ 2 件を…）"].join(BUNDLE_SEPARATOR);
+            let notice = parse(&text).unwrap();
+            assert_eq!(notice.status, "Deck が閉じた");
+            assert_eq!(notice.headline, "A を始める");
+            let (own, others) = notice.detail.split_once(BUNDLE_SEPARATOR).unwrap();
+            assert!(own.ends_with("理由: Track が Done になった"), "{own}");
+            assert!(others.contains(kept), "{others}");
+        }
     }
 
     #[test]
