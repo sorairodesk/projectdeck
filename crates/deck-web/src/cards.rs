@@ -1744,6 +1744,7 @@ mod tests {
             judgment: Some("CI 待ちの PR と同じファイルを触る".into()),
             entry: None,
             message: Some("説明".into()),
+            text_print: None,
             started_at: at(),
             updated_at: Timestamp::from_unix_secs(secs).unwrap(),
         }
