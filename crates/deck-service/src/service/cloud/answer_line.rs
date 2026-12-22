@@ -220,6 +220,7 @@ mod tests {
             "worktree-hook:s:1",
             "harness-unreadable:p:r:n:1",
             "claude-account:p:1",
+            "gh-identity:1-2:1",
             "budget:p:r:1",
             "merge-queue-promote:1",
             "integrity:1",

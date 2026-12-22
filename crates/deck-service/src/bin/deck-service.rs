@@ -146,6 +146,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
             claude_accounts.ignored.join("、")
         );
     }
+    // 会話の中の `gh` で書いてよい名義（設定の隣の github-identities.json、#306）。読めなければ、確かめる
+    // ときも起動するときも断る（読めないまま起動すると、その企画を黙って関門なしで動かすため）。
+    let gh_identities = deck_service::load_gh_identities(Path::new(path), &config)?;
+    for (owner, login) in gh_identities.entries() {
+        let line = format!("会話の中の gh で {owner} に書けるのは、名義 {login} だけ");
+        if check {
+            println!("{line}");
+        } else {
+            eprintln!("deck-service: {line}");
+        }
+    }
     // 作業セッションを許可待ちで止めずに進める企画（設定の隣の work-autonomy.json、#810）。読めなければ、
     // 確かめるときは断り、起動するときは切で続ける（今までの許可の規則で動く）。
     let work_autonomy = match deck_service::load_work_autonomy(Path::new(path), &config) {
@@ -487,6 +498,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         config.default_models().chat,
         gh_accounts.clone(),
     ))?;
+    // 会話の中の `gh` の名義の関門（docs/gh-identity.md）。
+    service.enable_gh_gate(gh_identities, &settings.data_dir.join("gh-gate"))?;
     // CI の直しの止めどころ。落ちた検査の名前は owner ごとのアカウントの gh で読む。
     service.enable_fix_loop(deck_service::FixLoop {
         settings: config.fix_loop_settings(),
@@ -700,7 +713,7 @@ fn spawn_board_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
 const OVERNIGHT_TICK: Duration = Duration::from_secs(60);
 
 /// おやすみモードの夜が終わったら、朝のまとめを携帯の通知で1通送る。期限の近い判断待ちの知らせ
-/// （#268）、1日の目安に届いた企画の判断待ちの朝のまとめ（#272）、閉じた判断待ちの見た時刻の数え（#237・#254）と、週に1回の費用の見張り（#229 の③）と表示の速さの見張り（#243）も、同じ1分ごとに見る。
+/// （#268）、1日の目安に届いた企画の判断待ちの朝のまとめ（#272）、閉じた判断待ちの見た時刻の数え（#237・#254）と、週に1回の費用の見張り（#229 の③）と表示の速さの見張り（#243）、`gh` の名義の関門が止めた記録（#306）も、同じ1分ごとに見る。
 fn spawn_overnight_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(OVERNIGHT_TICK);
@@ -714,6 +727,7 @@ fn spawn_overnight_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
                 service.settle_attention_seen();
                 service.cost_watch_tick();
                 service.perf_watch_tick();
+                service.gh_gate_tick();
             })
             .await
             {
