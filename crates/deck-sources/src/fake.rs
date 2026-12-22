@@ -360,6 +360,16 @@ pub struct FakeQueueRepo {
     pub descendants: std::collections::HashSet<(String, String)>,
     /// `Some` なら、含むかの判定だけがこの失敗を返す。
     pub fail_contains: Option<SourceError>,
+    /// `Some` なら、自動マージの付け外し（`set_auto_merge`）だけがこの失敗を返す。
+    pub fail_auto_merge: Option<SourceError>,
+    /// `Some` なら、この名前のラベルの付け外しだけが失敗する。
+    pub fail_label: Option<String>,
+    /// Ready にできない PR。
+    pub fail_ready: std::collections::HashSet<u32>,
+    /// `true` なら、次に Ready にするとき、効いたのに失敗と返す。
+    pub ready_then_fail: bool,
+    /// `Some` なら、次に Ready にするのと同時に、この head が push される。
+    pub push_on_ready: Option<String>,
     /// PR の差分。ない PR は `+change`。`Some(None)` は GitHub が大きすぎて出さない差分。
     pub diffs: std::collections::HashMap<u32, Option<String>>,
     /// PR を1つずつ読んだ回数（開いている PR の一覧は数えない）。
@@ -400,6 +410,13 @@ fn fake_pr(repo: &mut FakeQueueRepo, number: u32) -> Result<&mut FakeQueuePr, So
     repo.prs
         .get_mut(&number)
         .ok_or_else(|| SourceError::Failed(format!("PR #{number} がない")))
+}
+
+fn fake_label(repo: &FakeQueueRepo, label: &str) -> Result<(), SourceError> {
+    match repo.fail_label.as_deref() == Some(label) {
+        true => Err(SourceError::Failed("ラベルを変えられない".into())),
+        false => Ok(()),
+    }
 }
 
 fn fake_queue_pr(repo: &mut FakeQueueRepo, number: u32) -> Result<crate::QueuePr, SourceError> {
@@ -460,6 +477,7 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
         &self,
         _: &RepoRef,
         number: u32,
+        _: &str,
     ) -> Result<crate::ReviewMaterial, SourceError> {
         self.with(|repo| {
             let pr = fake_pr(repo, number)?;
@@ -480,11 +498,20 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
     fn mark_ready(&self, _: &RepoRef, number: u32) -> Result<(), SourceError> {
         self.with(|repo| {
             repo.writes.push(format!("ready #{number}"));
+            if repo.fail_ready.contains(&number) {
+                return Err(SourceError::Failed("Ready にできない".into()));
+            }
             let pr = fake_pr(repo, number)?;
             if pr.state == deck_api::PrState::Draft {
                 pr.state = deck_api::PrState::Open;
             }
-            Ok(())
+            if let Some(head) = repo.push_on_ready.take() {
+                fake_pr(repo, number)?.head_sha = head;
+            }
+            match std::mem::take(&mut repo.ready_then_fail) {
+                true => Err(SourceError::Failed("時間切れ".into())),
+                false => Ok(()),
+            }
         })
     }
 
@@ -504,6 +531,7 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
     fn add_label(&self, _: &RepoRef, number: u32, label: &str) -> Result<(), SourceError> {
         self.with(|repo| {
             repo.writes.push(format!("label #{number} {label}"));
+            fake_label(repo, label)?;
             let pr = fake_pr(repo, number)?;
             if !pr.labels.iter().any(|l| l == label) {
                 pr.labels.push(label.to_owned());
@@ -515,6 +543,7 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
     fn remove_label(&self, _: &RepoRef, number: u32, label: &str) -> Result<(), SourceError> {
         self.with(|repo| {
             repo.writes.push(format!("unlabel #{number} {label}"));
+            fake_label(repo, label)?;
             fake_pr(repo, number)?.labels.retain(|l| l != label);
             Ok(())
         })
@@ -546,6 +575,9 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
         self.with(|repo| {
             let word = if on { "on" } else { "off" };
             repo.writes.push(format!("auto-merge #{number} {word}"));
+            if let Some(error) = &repo.fail_auto_merge {
+                return Err(error.clone());
+            }
             fake_pr(repo, number)?.auto_merge = on;
             Ok(())
         })

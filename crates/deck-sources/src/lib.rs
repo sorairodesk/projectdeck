@@ -25,6 +25,7 @@ pub mod orca;
 mod path_policy;
 mod sessions;
 mod slack;
+mod squash_body;
 #[cfg(test)]
 mod testing;
 mod transcript;
