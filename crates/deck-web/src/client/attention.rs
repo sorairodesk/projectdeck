@@ -1,3 +1,4 @@
+use deck_api::attention_groups::{GroupAnswer, RecordGroupAnswerRequest};
 use deck_api::{
     ATTENTION_FEEDBACK_PATH, AnswerRequest, AttentionId, AttentionItem, AttentionRoute,
     AttentionSeen, DecisionPresentation, ExplainedAnswerRequest, MaterialMarks,
@@ -32,6 +33,18 @@ pub async fn mark_attention_seen(id: &AttentionId) -> Result<AttentionSeen, Clie
         "POST",
         &route::api_path(AttentionRoute::MarkAttentionSeen, &[&id.0]),
         Some(json_text(&request)?),
+    )
+    .await
+}
+
+/// 組へ同じ答えをまとめて送ったことの記録を残す（`POST /v2/attention/groups`、#270）。
+pub async fn record_group_answer(
+    request: &RecordGroupAnswerRequest,
+) -> Result<GroupAnswer, ClientError> {
+    json_call_keepalive(
+        "POST",
+        AttentionRoute::RecordAttentionGroup.path(),
+        Some(json_text(request)?),
     )
     .await
 }

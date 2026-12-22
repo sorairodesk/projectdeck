@@ -130,6 +130,9 @@ impl Service {
         if !duplicate && super::integrity_watch::is_integrity_ask(id) {
             self.deliver_integrity_answer(&item);
         }
+        if !duplicate {
+            self.follow_answer_groups(runtime, &item);
+        }
         let mut item = item;
         attention::decorate(&mut item);
         self.mark_explained(std::slice::from_mut(&mut item))?;

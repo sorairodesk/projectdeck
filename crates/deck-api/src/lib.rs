@@ -26,6 +26,7 @@ mod approval_offer;
 mod attachment;
 mod attention;
 mod attention_feedback;
+pub mod attention_groups;
 mod attention_seen;
 mod auth;
 mod board;

@@ -20,7 +20,7 @@ async fn cloud_request(
         .unwrap()
 }
 
-async fn cloud_tool(
+pub(crate) async fn cloud_tool(
     app: &Router,
     token: &str,
     name: &str,

@@ -4,11 +4,12 @@
 //! 答えは1タップの持ち・文章・権限の確認と道が分かれるが、届いたときはどれも答え終えた知らせを通るので、
 //! そこから呼んでもらう。送る相手と答えの直し方は [`crate::attention_merge`] が決める。送れなかったものは
 //! 開いたまま残し、何件送れて何件送れなかったかを判断待ちの画面に出す（[`ForwardReportView`]）。
-//! 覚えておくのは端末の中だけで、サービスには合流の記録を持たない。
+//! まとめて送り終えたら、組・答え・外したものを1件の記録としてサービスに残す。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use deck_api::attention_groups::RecordGroupAnswerRequest;
 use deck_api::{AnswerRequest, AttentionId, AttentionItem};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -21,10 +22,21 @@ use crate::{answer, client};
 const ASK_CHARS: usize = 40;
 
 thread_local! {
-    /// 切り替えを入れた判断待ちと、答えが届いたら同じ答えを送る相手。
-    static FORWARDS: RefCell<HashMap<AttentionId, Vec<AttentionItem>>> = RefCell::new(HashMap::new());
+    /// 切り替えを入れた判断待ちと、答えが届いたら同じ答えを送る組。
+    static FORWARDS: RefCell<HashMap<AttentionId, Plan>> = RefCell::new(HashMap::new());
     /// 最後にまとめて送った結果。
     static REPORT: ArcRwSignal<Option<ForwardReport>> = ArcRwSignal::new(None);
+}
+
+/// 答えが届いたら同じ答えを送る組。
+#[derive(Default)]
+pub(super) struct Plan {
+    /// 同じ答えを送る相手。
+    pub targets: Vec<AttentionItem>,
+    /// 似ているが、選択肢などが違うので送らないもの。
+    pub skipped: Vec<AttentionId>,
+    /// 似ているが、利用者が組から外したもの。
+    pub excluded: Vec<AttentionId>,
 }
 
 /// まとめて送った結果。
@@ -42,14 +54,14 @@ fn report() -> ArcRwSignal<Option<ForwardReport>> {
     REPORT.with(Clone::clone)
 }
 
-/// `id` の答えが届いたら、`targets` にも同じ答えを送る。空なら覚えていたものを忘れる。
-pub(super) fn set_targets(id: &AttentionId, targets: Vec<AttentionItem>) {
+/// `id` の答えが届いたら、`plan` の相手にも同じ答えを送る。相手がなければ、覚えていたものを忘れる。
+pub(super) fn set_plan(id: &AttentionId, plan: Plan) {
     FORWARDS.with(|f| {
         let mut f = f.borrow_mut();
-        if targets.is_empty() {
+        if plan.targets.is_empty() {
             f.remove(id);
         } else {
-            f.insert(id.clone(), targets);
+            f.insert(id.clone(), plan);
         }
     });
 }
@@ -61,7 +73,7 @@ pub(super) fn is_on(id: &AttentionId) -> bool {
 
 /// 判断待ちに答えが届いた（サービスが返した閉じた判断待ち）。切り替えを入れていれば、組のほかへも送る。
 pub(crate) fn answered(item: &AttentionItem) {
-    let Some(targets) = FORWARDS.with(|f| f.borrow_mut().remove(&item.id)) else {
+    let Some(plan) = FORWARDS.with(|f| f.borrow_mut().remove(&item.id)) else {
         return;
     };
     let Some(given) = item.answer.clone() else {
@@ -74,12 +86,23 @@ pub(crate) fn answered(item: &AttentionItem) {
             failed: Vec::new(),
             skipped: Vec::new(),
         };
+        let mut record = RecordGroupAnswerRequest {
+            idempotency_key: client::new_key(),
+            first: item.id.clone(),
+            sent: Vec::new(),
+            failed: Vec::new(),
+            skipped: plan.skipped,
+            excluded: plan.excluded,
+        };
         // 一度に投げず、1件ずつ送る（サービスの答えの道は判断待ちごとに独り立ちしている）。
-        for target in targets {
+        for target in plan.targets {
             let ago = format!("・{}", crate::cards::ago(target.created_at, now()));
             let ask = answer::row_label(&target, &ago, ASK_CHARS);
             match attention_merge::forwarded(&item, &given, &target) {
-                Err(reason) => done.skipped.push((ask, reason)),
+                Err(reason) => {
+                    record.skipped.push(target.id);
+                    done.skipped.push((ask, reason));
+                }
                 Ok(answer) => {
                     let request = AnswerRequest {
                         answer,
@@ -87,13 +110,24 @@ pub(crate) fn answered(item: &AttentionItem) {
                         approval: None,
                     };
                     match client::answer_attention(&target.id, &request).await {
-                        Ok(_) => done.sent += 1,
-                        Err(failure) => done.failed.push((ask, failure.to_string())),
+                        Ok(_) => {
+                            record.sent.push(target.id);
+                            done.sent += 1;
+                        }
+                        Err(failure) => {
+                            record.failed.push(target.id);
+                            done.failed.push((ask, failure.to_string()));
+                        }
                     }
                 }
             }
         }
         report().try_set(Some(done));
+        // 1件ずつの答えはもう届いているので、記録を残せなくても画面には出さない。1度だけ送り直す
+        // （同じ鍵なので、2件にはならない）。
+        if !record.sent.is_empty() && client::record_group_answer(&record).await.is_err() {
+            let _ = client::record_group_answer(&record).await;
+        }
     });
 }
 

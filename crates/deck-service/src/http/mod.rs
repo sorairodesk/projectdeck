@@ -44,6 +44,7 @@ use crate::{Intervals, Service, Subscription, view, web};
 
 mod attention;
 mod attention_feedback;
+mod attention_groups;
 mod auth;
 mod calibration_stats;
 mod decision_explanation;

@@ -11,179 +11,22 @@
 //! 文章・取り下げ・「以後も許可」は、相手ごとに意味が変わるので送らない。送る前には、直近に閉じた似た問いの
 //! 答え（[`earlier_answers`]）を見せ、食い違いに気づけるようにする（送るのは止めない）。
 //!
-//! 文の似かたは、記号と空白を除いた文字の2文字ずつの組（日本語でも分かち書きなしで比べられる）の
-//! 重なり（Jaccard 係数）で測る。
+//! 似ているかの見分け（[`groups`]）は、サービスも使うので [`deck_api::attention_groups`] にある。
 
-use std::collections::{BTreeSet, HashSet};
-
+use deck_api::attention_groups::{EARLIER_ANSWER_SECS, normalize};
 use deck_api::{
-    AllowAnswer, AttentionAnswer, AttentionId, AttentionItem, AttentionKind, AttentionStatus,
-    ChoiceAnswer, Timestamp,
+    AllowAnswer, AttentionAnswer, AttentionItem, AttentionStatus, ChoiceAnswer, Timestamp,
 };
 
 use crate::answer;
 use crate::sort::SmallSort;
 
-/// 問いの文だけで候補にする似かたの下限。
-const ASK_ALONE: f64 = 0.7;
-/// 選択肢が同じときに候補にする、問いの文の似かたの下限。
-const ASK_WITH_OPTIONS: f64 = 0.4;
-/// 比べる問いの文の長さの上限（文字）。
-const ASK_CHARS: usize = 400;
-/// 食い違いを見る、閉じた判断待ちの古さの上限（秒）。
-const EARLIER_SECS: i64 = 24 * 60 * 60;
+pub use deck_api::attention_groups::{MergeGroup, can_send_together, group_of, groups, similar};
+
 /// 食い違いの注意に出す、前の答えの数の上限。
 const EARLIER_MAX: usize = 2;
 /// 食い違いの注意に出す、似た問いの題の長さの上限（文字）。
 const EARLIER_TITLE_CHARS: usize = 40;
-
-/// 合流の候補1つ（2件以上の判断待ち）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MergeGroup {
-    /// 古い順。
-    pub ids: Vec<AttentionId>,
-    /// 似ていると見た理由。
-    pub reason: &'static str,
-}
-
-impl MergeGroup {
-    /// この組の、`id` 以外の判断待ち。
-    pub fn others(&self, id: &AttentionId) -> Vec<AttentionId> {
-        self.ids
-            .iter()
-            .filter(|other| *other != id)
-            .cloned()
-            .collect()
-    }
-}
-
-/// 2件が似ているか。似ていれば、その理由。
-fn similar(a: &Prepared, b: &Prepared) -> Option<&'static str> {
-    if a.kind != b.kind {
-        return None;
-    }
-    if a.kind == AttentionKind::Permission {
-        return (a.operation.is_some() && a.operation == b.operation)
-            .then_some("同じ操作の権限の確認");
-    }
-    let ask = jaccard(&a.grams, &b.grams);
-    let same_options = a.options.len() >= 2 && a.options == b.options;
-    if same_options && ask >= ASK_WITH_OPTIONS {
-        Some("問いが似ていて、選択肢が同じ")
-    } else if ask >= ASK_ALONE {
-        Some("問いがよく似ている")
-    } else {
-        None
-    }
-}
-
-/// 比べるために整えた判断待ち。
-struct Prepared<'a> {
-    id: &'a AttentionId,
-    kind: AttentionKind,
-    grams: HashSet<(char, char)>,
-    options: BTreeSet<String>,
-    /// 権限の確認の、ツールと対象（止められたパス、なければ入力）。
-    operation: Option<(String, String)>,
-}
-
-impl<'a> Prepared<'a> {
-    fn of(item: &'a AttentionItem) -> Self {
-        Self {
-            id: &item.id,
-            kind: item.kind,
-            grams: grams(&normalize(&item.ask)),
-            options: item
-                .options
-                .iter()
-                .map(|option| normalize(option))
-                .filter(|option| !option.is_empty())
-                .collect(),
-            operation: item.permission.as_ref().map(|permission| {
-                let target = permission
-                    .blocked_path
-                    .clone()
-                    .unwrap_or_else(|| permission.input_preview.trim().to_string());
-                (permission.tool_name.clone(), target)
-            }),
-        }
-    }
-}
-
-/// 開いている判断待ちから、合流の候補を作る。似ている組をつないだまとまりごとに1つ。
-/// 古い判断待ちを含むまとまりが先。
-pub fn groups(items: &[&AttentionItem]) -> Vec<MergeGroup> {
-    let mut sorted: Vec<&AttentionItem> = items.to_vec();
-    sorted.small_sort_by(|a, b| {
-        a.created_at
-            .cmp(&b.created_at)
-            .then_with(|| a.id.0.cmp(&b.id.0))
-    });
-    let prepared: Vec<Prepared> = sorted.iter().map(|item| Prepared::of(item)).collect();
-    let mut parent: Vec<usize> = (0..prepared.len()).collect();
-    let mut reasons: Vec<Option<&'static str>> = vec![None; prepared.len()];
-    for i in 0..prepared.len() {
-        for j in i + 1..prepared.len() {
-            if prepared[i].id == prepared[j].id {
-                continue;
-            }
-            if let Some(reason) = similar(&prepared[i], &prepared[j]) {
-                let (a, b) = (find(&mut parent, i), find(&mut parent, j));
-                if a != b {
-                    let (root, child) = (a.min(b), a.max(b));
-                    parent[child] = root;
-                    reasons[root] = reasons[root].or(reasons[child]).or(Some(reason));
-                }
-            }
-        }
-    }
-    let mut groups: Vec<(usize, MergeGroup)> = Vec::new();
-    for (i, item) in prepared.iter().enumerate() {
-        let root = find(&mut parent, i);
-        match groups.iter_mut().find(|(r, _)| *r == root) {
-            Some((_, group)) => group.ids.push(item.id.clone()),
-            None => groups.push((
-                root,
-                MergeGroup {
-                    ids: vec![item.id.clone()],
-                    reason: reasons[root].unwrap_or_default(),
-                },
-            )),
-        }
-    }
-    groups
-        .into_iter()
-        .map(|(_, group)| group)
-        .filter(|group| group.ids.len() >= 2)
-        .collect()
-}
-
-/// `from` への答えを、`to` にも同じ答えとして送れるか。送れないときは、その理由。
-/// 送れるのは、同じ種類で、選択肢が同じ（並びは問わない）問いと、ツールと対象が同じ権限の確認だけ。
-pub fn can_send_together(from: &AttentionItem, to: &AttentionItem) -> Result<(), &'static str> {
-    if from.kind != to.kind {
-        return Err("種類が違う");
-    }
-    let (a, b) = (Prepared::of(from), Prepared::of(to));
-    if from.kind == AttentionKind::Permission {
-        return if a.operation.is_some() && a.operation == b.operation {
-            Ok(())
-        } else {
-            Err("ツールか対象が違う")
-        };
-    }
-    if from.options.is_empty() {
-        return Err("選択肢のない問い");
-    }
-    if a.options.len() != from.options.len()
-        || a.options != b.options
-        || b.options.len() != to.options.len()
-        || from.multi_select != to.multi_select
-    {
-        return Err("選択肢が違う");
-    }
-    Ok(())
-}
 
 /// `from` に送った `answer` を、`to` に送る答えに直す。選んだ案は選択肢の文で `to` の添字に直す。
 pub fn forwarded(
@@ -250,7 +93,6 @@ pub fn earlier_answers(
     resolved: &[AttentionItem],
     now: Timestamp,
 ) -> Vec<EarlierAnswer> {
-    let open = Prepared::of(item);
     let mut closed: Vec<&AttentionItem> = resolved
         .iter()
         .filter(|r| r.id != item.id && r.status == AttentionStatus::Answered && !r.is_by_policy())
@@ -258,9 +100,9 @@ pub fn earlier_answers(
         .filter(|r| crate::answer::shows_live_question(r))
         .filter(|r| {
             r.resolved_at
-                .is_some_and(|at| (0..=EARLIER_SECS).contains(&at.secs_until(now)))
+                .is_some_and(|at| (0..=EARLIER_ANSWER_SECS).contains(&at.secs_until(now)))
         })
-        .filter(|r| similar(&open, &Prepared::of(r)).is_some())
+        .filter(|r| similar(item, r).is_some())
         .collect();
     closed.small_sort_by_key(|r| std::cmp::Reverse(r.resolved_at));
     let mut found: Vec<EarlierAnswer> = Vec::new();
@@ -288,48 +130,12 @@ pub fn earlier_answers(
     found
 }
 
-/// `id` を含む候補。
-pub fn group_of<'a>(groups: &'a [MergeGroup], id: &AttentionId) -> Option<&'a MergeGroup> {
-    groups.iter().find(|group| group.ids.contains(id))
-}
-
-fn find(parent: &mut [usize], mut i: usize) -> usize {
-    while parent[i] != i {
-        parent[i] = parent[parent[i]];
-        i = parent[i];
-    }
-    i
-}
-
-/// Markdown の記法・記号・空白を除き、英字を小文字にする。
-fn normalize(text: &str) -> String {
-    answer::plain_line(text, ASK_CHARS)
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-fn grams(text: &str) -> HashSet<(char, char)> {
-    let chars: Vec<char> = text.chars().collect();
-    match chars.as_slice() {
-        [] => HashSet::new(),
-        [only] => HashSet::from([(*only, ' ')]),
-        _ => chars.windows(2).map(|pair| (pair[0], pair[1])).collect(),
-    }
-}
-
-fn jaccard(a: &HashSet<(char, char)>, b: &HashSet<(char, char)>) -> f64 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    let shared = a.intersection(b).count();
-    shared as f64 / (a.len() + b.len() - shared) as f64
-}
-
 #[cfg(test)]
 mod tests {
-    use deck_api::{AttentionDisplay, DenyAnswer, PermissionRequest, TextAnswer, TimeoutDefault};
+    use deck_api::{
+        AttentionDisplay, AttentionId, AttentionKind, DenyAnswer, PermissionRequest, TextAnswer,
+        TimeoutDefault,
+    };
 
     use super::*;
 
@@ -386,143 +192,6 @@ mod tests {
             approval: None,
         });
         item
-    }
-
-    fn ids(group: &MergeGroup) -> Vec<&str> {
-        group.ids.iter().map(|id| id.0.as_str()).collect()
-    }
-
-    #[test]
-    fn the_same_question_from_two_sessions_is_a_candidate() {
-        let a = item(
-            "a",
-            10,
-            AttentionKind::Decision,
-            "設定ファイルは **YAML** と TOML のどちらにしますか？",
-            &["YAML", "TOML"],
-        );
-        let b = item(
-            "b",
-            5,
-            AttentionKind::Decision,
-            "設定ファイルは YAML と TOML のどちらにしますか",
-            &["toml", "yaml"],
-        );
-        let c = item(
-            "c",
-            1,
-            AttentionKind::Decision,
-            "ログの保存期間は何日にしますか？",
-            &["7日", "30日"],
-        );
-        let found = groups(&[&a, &b, &c]);
-        assert_eq!(found.len(), 1);
-        assert_eq!(ids(&found[0]), ["b", "a"]);
-        assert_eq!(found[0].reason, "問いが似ていて、選択肢が同じ");
-        assert_eq!(
-            found[0].others(&AttentionId("a".into())),
-            [AttentionId("b".into())]
-        );
-    }
-
-    #[test]
-    fn same_options_alone_are_not_enough() {
-        let a = item(
-            "a",
-            1,
-            AttentionKind::Decision,
-            "この PR をマージしますか？",
-            &["はい", "いいえ"],
-        );
-        let b = item(
-            "b",
-            2,
-            AttentionKind::Decision,
-            "古いブランチを消しますか？",
-            &["はい", "いいえ"],
-        );
-        assert!(groups(&[&a, &b]).is_empty());
-    }
-
-    #[test]
-    fn a_closely_worded_question_needs_no_options() {
-        let a = item(
-            "a",
-            1,
-            AttentionKind::Question,
-            "API のベース URL は何にしますか？",
-            &[],
-        );
-        let b = item(
-            "b",
-            2,
-            AttentionKind::Question,
-            "API のベース URL を何にしますか",
-            &[],
-        );
-        let found = groups(&[&a, &b]);
-        assert_eq!(found[0].reason, "問いがよく似ている");
-    }
-
-    #[test]
-    fn different_kinds_never_merge() {
-        let a = item(
-            "a",
-            1,
-            AttentionKind::Question,
-            "API のベース URL は何にしますか？",
-            &[],
-        );
-        let b = item(
-            "b",
-            2,
-            AttentionKind::Decision,
-            "API のベース URL は何にしますか？",
-            &[],
-        );
-        assert!(groups(&[&a, &b]).is_empty());
-    }
-
-    #[test]
-    fn permissions_merge_only_on_the_same_operation() {
-        let a = permission("a", 1, "Bash", "cargo test -p deck-web");
-        let b = permission("b", 2, "Bash", " cargo test -p deck-web ");
-        let c = permission("c", 3, "Bash", "cargo test -p deck-api");
-        let d = permission("d", 4, "Write", "cargo test -p deck-web");
-        let found = groups(&[&a, &b, &c, &d]);
-        assert_eq!(found.len(), 1);
-        assert_eq!(ids(&found[0]), ["a", "b"]);
-        assert_eq!(found[0].reason, "同じ操作の権限の確認");
-    }
-
-    #[test]
-    fn chains_of_similar_questions_become_one_group() {
-        let a = item(
-            "a",
-            1,
-            AttentionKind::Question,
-            "デプロイ先のポート番号は何番にしますか？",
-            &[],
-        );
-        let b = item(
-            "b",
-            2,
-            AttentionKind::Question,
-            "デプロイ先のポート番号は何番にしますか",
-            &[],
-        );
-        let c = item(
-            "c",
-            3,
-            AttentionKind::Question,
-            "本番のデプロイ先のポート番号は何番にしますか",
-            &[],
-        );
-        let found = groups(&[&c, &a, &b]);
-        assert_eq!(found.len(), 1);
-        assert_eq!(ids(&found[0]), ["a", "b", "c"]);
-        assert!(group_of(&found, &AttentionId("c".into())).is_some());
-        assert!(group_of(&found, &AttentionId("x".into())).is_none());
     }
 
     fn choice(indexes: &[u32]) -> AttentionAnswer {
@@ -688,7 +357,7 @@ mod tests {
         let mut by_policy = closed("p", ask, "TOML", 99_500);
         by_policy.by_policy = Some(true);
         let resolved = [
-            closed("old", ask, "YAML", 100_000 - EARLIER_SECS - 1),
+            closed("old", ask, "YAML", 100_000 - EARLIER_ANSWER_SECS - 1),
             closed("y", ask, "YAML", 90_000),
             closed("t", ask, "TOML", 95_000),
             closed("t2", ask, "TOML", 94_000),
@@ -700,5 +369,47 @@ mod tests {
         assert_eq!(answers, ["TOML", "YAML"]);
         assert!(found[0].title.starts_with("設定ファイルは"));
         assert!(earlier_answers(&open, &[], now).is_empty());
+    }
+    /// 見分けに使う1行の文（deck-api）が、画面の1行の文（[`answer::plain_line`]）とそろっている。ずれると、
+    /// 画面の組と、サービスが見つける食い違いが合わなくなる。
+    #[test]
+    fn the_shared_key_reads_markdown_like_the_screen() {
+        let screen = |text: &str| -> String {
+            answer::plain_line(text, 400)
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect()
+        };
+        let parts = [
+            "設定は **YAML** と TOML のどちら？",
+            "`git pull` を *今* 行う",
+            "\n\n",
+            "\n",
+            "```bash\ngit pull\ncargo test\n```\n",
+            "- 速い方\n- `--release` で\n  - 入れ子\n",
+            "1. [x] 済み\n2. [ ] まだ\n",
+            "> 引用の\n> 続き\n",
+            "# 見出し\n",
+            "| 案 | 費用 |\n|---|---|\n| A | 約 $2 |\n| B | ~~なし~~ |\n",
+            "[資料](https://example.com/a) と [中](docs/a.md)",
+            "![図](x.png) ![](https://example.com/y.png)",
+            "<b>太字</b> と <div>\n囲み\n</div>\n",
+            "https://example.com/a?b=1、xhttp://no",
+            "---\n",
+            "長い文".repeat(60).leak(),
+        ];
+        // 決まった順の組み合わせ（2つずつと、3つずつの飛び飛び）を全部比べる。
+        let mut compared = 0;
+        for a in parts {
+            for b in parts {
+                for c in ["", parts[compared % parts.len()]] {
+                    let text = format!("{a}{b}{c}");
+                    assert_eq!(normalize(&text), screen(&text), "{text}");
+                    compared += 1;
+                }
+            }
+        }
+        assert_eq!(compared, parts.len() * parts.len() * 2);
     }
 }
