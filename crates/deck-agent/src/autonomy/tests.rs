@@ -72,6 +72,16 @@ fn an_ordinary_issue_runs_to_a_draft_pr_without_asking() {
             "node --test tests/a.js src/b.test.mjs",
             "sleep 5 && tail -5 README.md",
             "test abc = abc",
+            "# 試験を動かす\ncargo test --locked",
+            "ls\n  # 次\n\n# もう1行 $(x) `y`\ncat a.txt",
+            "node -v",
+            "git version",
+            "git shortlog -sn",
+            "git log --oneline --since '2 days ago' --author x",
+            "git stash list && git diff README.md",
+            "CARGO_BUILD_JOBS=2 cargo test --locked",
+            "head -c 100 a.txt",
+            "uniq -c a.txt",
             "cut -d , -f 1,3 a.txt",
             "cut -d ' ' -f 2- a.txt",
             "sort -t , -k 2,2n a.txt",
@@ -759,6 +769,37 @@ fn flags_that_run_or_write_are_not_let_through() {
         "git commit -m a && git add -A",
         // 場所のあとの旗の値を、場所として読む道具。
         "cut -f 1 a.txt -d .env",
+        "head README.md -c .env",
+        "tail README.md -c .env",
+        "uniq a.txt -c",
+        // 行の頭でない `#`。
+        "ls # x",
+        "ls && # x\ncat a",
+        "echo a |\n# x\ncat",
+        // 索引が戻ると、外してあったファイルがまた入る。
+        "git reset && git add -A && git commit -m x",
+        "git reset -q && git commit -am x",
+        "git restore --staged . && git add -u && git commit -m x",
+        "git reset -q HEAD && git stash push -u",
+        // 控えの番号は、待つ間にずれる。
+        "cargo test --locked ; git stash apply",
+        "sleep 20 && git stash apply",
+        "gh pr checks --watch && git stash apply",
+        "git fetch origin develop && git stash show -p 'stash@{0}'",
+        "git fetch",
+        "python3 -m unittest -v discover scripts",
+        "python3 -m unittest -q discover code.interact < a.txt",
+        "python3 -m unittest discover -s tests < a.txt",
+        "echo x > pytest.ini",
+        "echo x > setup.cfg",
+        "echo x > .config/nextest.toml",
+        "cat private_key.json",
+        "cat .claude/settings.local.json",
+        "cat apikey.txt",
+        "npm run dev",
+        "cargo clean",
+        "cargo --locked test",
+        "git clean -n",
         "sort a.txt -t .env",
         "sort a.txt -k .env",
         // `--search` の引用符の数と、ほかの旗の値。
@@ -1315,6 +1356,24 @@ fn links_and_git_settings_do_not_move_the_checks() {
     write("src/prod.env");
     write("src/k/server.pem");
     std::os::unix::fs::symlink("src", root.join("linkdir")).unwrap();
+    // 無視の決まりと、試験の名前と、フックの、リンクと設定。
+    std::fs::write(
+        root.join(".gitignore"),
+        "target\nnode_modules\n*.pem\n*.env\n",
+    )
+    .unwrap();
+    write("a.txt");
+    write(".ignored");
+    std::os::unix::fs::symlink(".gitignore", root.join(".dockerignore")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    write("tests/test_a.py");
+    std::os::unix::fs::symlink("../scripts/a.py", root.join("tests/test_link.py")).unwrap();
+    std::fs::create_dir_all(root.join("tools/hk")).unwrap();
+    std::os::unix::fs::symlink("../../scripts/a.py", root.join("tools/hk/pre-commit")).unwrap();
+    std::fs::create_dir_all(root.join("shadow")).unwrap();
+    write("shadow/py_compile.py");
+    std::fs::create_dir_all(root.join("x/pkg")).unwrap();
+    write("x/pkg/index.js");
     std::fs::write(dir.path().join("shared.js"), "x").unwrap();
     for name in ["node_modules/pkg/index.js", "target/out.js"] {
         std::fs::hard_link(dir.path().join("shared.js"), root.join(name)).unwrap();
@@ -1347,6 +1406,19 @@ fn links_and_git_settings_do_not_move_the_checks() {
         // ハードリンクの先は、作業フォルダの外と中身を共有している。
         "echo x > node_modules/pkg/index.js",
         "cp README.md node_modules/pkg/index.js",
+        "cp -r x/pkg node_modules",
+        "mv node_modules/pkg y && echo x > y/index.js",
+        "mv node_modules/pkg/index.js y.js && echo x > y.js",
+        "ruff format node_modules/pkg",
+        // `.gitignore` を指すリンクに書く。
+        "echo target > .dockerignore && git add -A && git commit -m x",
+        "echo target | tee .dockerignore && git add -A",
+        "cp a.txt .dockerignore && git add -A",
+        "git add -A > .dockerignore",
+        "echo target > .dockerignore && git stash push -u",
+        "pytest tests/test_link.py",
+        "python3 -m unittest tests/test_link.py",
+        "cd shadow && python3 -m py_compile a.py",
         // フォルダの名前で、依存のファイルになる。
         "mv reqs requirements",
         "cp -r reqs requirements",
@@ -1360,6 +1432,12 @@ fn links_and_git_settings_do_not_move_the_checks() {
     let plain = [
         "echo x > target/out.js",
         "pytest scripts",
+        "pytest tests/test_a.py",
+        "rm node_modules/pkg/index.js",
+        "git reset HEAD README.md && git add README.md",
+        "git add -A && git commit -m x",
+        "echo x > .ignored && git add -A",
+        "echo x > scripts/a.py",
         "git fetch origin develop",
         "git merge --no-edit origin/develop",
         "gh pr edit --body x",
@@ -1370,7 +1448,7 @@ fn links_and_git_settings_do_not_move_the_checks() {
         pass(command);
     }
     // 設定を1つずつ変えて、当たるものだけが止まる。
-    let settings: [(&str, &str, &[&str]); 8] = [
+    let settings: [(&str, &str, &[&str]); 11] = [
         (
             "remote.origin.push",
             "refs/heads/feature/x:refs/heads/other",
@@ -1397,6 +1475,23 @@ fn links_and_git_settings_do_not_move_the_checks() {
         ),
         ("fetch.pruneTags", "true", &["git fetch origin develop"]),
         ("stash.showPatch", "true", &["git stash show 'stash@{0}'"]),
+        (
+            "branch.feature/x.remote",
+            "fork",
+            &[
+                "gh pr edit --body x",
+                "gh pr create --draft --base develop --title t --body b",
+            ],
+        ),
+        (
+            "core.excludesFile",
+            ".ignored",
+            &[
+                "echo x > .ignored && git add -A",
+                "rm .ignored && git add -A",
+            ],
+        ),
+        ("core.hooksPath", "tools/hk", &["echo x > scripts/a.py"]),
         ("include.path", "../shared.cfg", &["echo x > shared.cfg"]),
     ];
     for (key, value, commands) in settings {
@@ -1405,6 +1500,25 @@ fn links_and_git_settings_do_not_move_the_checks() {
         git(&["config", "--fixed-value", "--unset", key, value]);
         plain.iter().for_each(|command| pass(command));
     }
+}
+
+/// 作業ブランチが PR の merge 先と同じなら、そこへの commit と push も聞く。
+#[test]
+fn the_pr_base_itself_is_not_a_work_branch() {
+    let own = Worktree::lexical("/w/deck").with_branch("develop");
+    let push = |autonomy: &WorkAutonomy| {
+        let input = json!({ "command": "git push -u origin develop" });
+        autonomy.judge("Bash", &input, None, Some(&own))
+    };
+    assert!(matches!(push(&autonomy()), Verdict::Ask(_)));
+}
+
+/// Claude Code の自動の覚え書きは、聞かずに言い直させる。
+#[test]
+fn automatic_notes_are_turned_back_without_asking() {
+    let input = json!({ "file_path": "/home/x/.claude/projects/-w-deck/memory/a.md" });
+    let verdict = autonomy().judge("Write", &input, None, Some(&tree()));
+    assert!(matches!(verdict, Verdict::Rephrase(_)), "{verdict:?}");
 }
 
 /// 起動の設定で、後ろで動かす仕組みと、確かめをずらす環境変数を切る。

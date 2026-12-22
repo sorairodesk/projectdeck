@@ -402,7 +402,7 @@ impl WorkAutonomy {
                 .map(|other| effect(&places, &parsed[other]))
                 .fold(Changed::No, Changed::max);
             pipe = pipe.max(effect(&places, simple));
-            places.changed = before_pipe.max(beside).max(redirected(simple));
+            places.changed = before_pipe.max(beside).max(redirected(&places, simple));
             verdict = verdict.and(simple_command(&places, simple));
             places.changed = before_pipe;
         }
@@ -411,12 +411,12 @@ impl WorkAutonomy {
 }
 
 /// リダイレクトの書き込みによる変わり方。
-fn redirected(simple: &Simple) -> Changed {
+fn redirected(places: &Places, simple: &Simple) -> Changed {
     simple
         .redirects
         .iter()
         .map(|redirect| match redirect {
-            Redirect::Out(word) if commands::changes_ignores(word) => Changed::Moved,
+            Redirect::Out(word) if places.changes_ignores(word) => Changed::Moved,
             Redirect::Out(word) if word.text != "/dev/null" => Changed::Files,
             _ => Changed::No,
         })
@@ -425,7 +425,7 @@ fn redirected(simple: &Simple) -> Changed {
 
 /// コマンドとリダイレクトのあとの変わり方。
 fn effect(places: &Places, simple: &Simple) -> Changed {
-    redirected(simple).max(commands::effect(places, &simple.words))
+    redirected(places, simple).max(commands::effect(places, &simple.words))
 }
 
 /// 環境変数・コマンド・リダイレクトを合わせた扱い。
@@ -450,7 +450,8 @@ fn simple_command(places: &Places, simple: &Simple) -> Verdict {
 
 /// 動かすプログラムや送り先を変えない環境変数だけ。
 fn env_ok(name: &str, value: &str) -> bool {
-    const PLAIN: [&str; 13] = [
+    const PLAIN: [&str; 14] = [
+        "CARGO_BUILD_JOBS",
         "RUST_BACKTRACE",
         "RUST_LOG",
         "RUST_TEST_THREADS",

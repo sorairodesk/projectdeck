@@ -123,6 +123,20 @@ impl Parser {
         self.chars.get(self.at + ahead).copied()
     }
 
+    /// 今読んだ文字が、つなぎの途中でない行の、最初の文字か。
+    fn starts_line(&self) -> bool {
+        self.word.is_none()
+            && self.target.is_none()
+            && self.heredocs.is_empty()
+            && self.now.is_empty()
+            && matches!(self.now.link, Link::First | Link::Then)
+            && self.chars[..self.at - 1]
+                .iter()
+                .rev()
+                .find(|c| !matches!(c, ' ' | '\t'))
+                .is_none_or(|c| *c == '\n')
+    }
+
     fn word(&mut self) -> &mut Building {
         self.word.get_or_insert_with(Building::default)
     }
@@ -176,7 +190,15 @@ impl Parser {
                 '$' => return Err("変数と `$( )` は、動かすまで中身が決まらないので読めない"),
                 '`' => return Err("`` ` `` での置き換えは読めない"),
                 '(' | ')' | '{' | '}' => return Err("引用符の外のかっこは読めない"),
-                '!' | '#' => return Err("引用符の外の `!` と `#` は読めない"),
+                // 行の全体がコメントのとき。文の途中のものは受けない。
+                '#' if self.starts_line() => {
+                    while self.peek(0).is_some_and(|c| c != '\n') {
+                        self.at += 1;
+                    }
+                }
+                '!' | '#' => {
+                    return Err("引用符の外の `!` と `#` は読めない（コメントは行の頭だけ）");
+                }
                 '~' => {
                     let expands = self
                         .word
@@ -501,6 +523,12 @@ impl Parser {
         }
         self.at += 1;
         let body = self.heredoc(&delimiter)?;
+        // macOS の `/bin/bash`（3.2）は、本文の `)` で `$( )` が終わるとみなすことがある。
+        if cfg!(target_os = "macos") && body.contains(')') {
+            return Err(
+                "本文に `)` があるときは、ファイルに書いて `git commit -F <ファイル>` か `--body-file` で渡す",
+            );
+        }
         // `$( )` の中では、bash は `EOF)` のように区切りで始まる行でも本文を終わらせ、残りを実行する。
         if body
             .lines()

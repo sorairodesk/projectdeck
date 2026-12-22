@@ -25,7 +25,7 @@ fn on_work_branch(places: &Places) -> bool {
         return false;
     };
     match places.tree.branch() {
-        Some(own) => own == now,
+        Some(own) => own == now && !places.autonomy.is_base(&now),
         None => is_own_branch_name(&now) && !places.autonomy.is_base(&now),
     }
 }
@@ -181,7 +181,16 @@ const LOG: Flags = Flags {
         "find-renames",
         "ignore-submodules",
     ],
-    long_value: &["max-count", "skip"],
+    long_value: &[
+        "max-count",
+        "skip",
+        "since",
+        "until",
+        "after",
+        "before",
+        "author",
+        "grep",
+    ],
     long_path: &[],
 };
 
@@ -279,6 +288,10 @@ pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {
                 long_path: &[],
             };
             read_with(places, name, rest, &FLAGS)
+        }
+        "version" if rest.is_empty() => Verdict::Read,
+        "shortlog" if matches!(list.first(), Some(&("-sn" | "-ns" | "-s"))) => {
+            read_with(places, name, &rest[1..], &LOG)
         }
         "diff" | "log" | "show" | "rev-list" | "shortlog" | "whatchanged" => {
             read_with(places, name, rest, &LOG)
@@ -574,6 +587,9 @@ pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {
             Ok(args) => written(places, &args).and(moved(places, &args)),
             Err(_) => Verdict::ask("今あるファイルに上書きして移す"),
         },
+        "clean" if list.contains(&"-n") || list.contains(&"--dry-run") => {
+            Verdict::rephrase("追跡していないファイルは `git status --short` で見る")
+        }
         "clean" => Verdict::ask("追跡していないファイルをまとめて消す"),
         _ => Verdict::ask("Deck が知らない git の命令"),
     }
@@ -746,6 +762,9 @@ fn stash(places: &Places, words: &[Word]) -> Verdict {
         "pop" => {
             Verdict::rephrase("控えを消さないよう、`git stash pop` でなく `git stash apply` を使う")
         }
+        flag if flag.starts_with('-') => {
+            Verdict::rephrase("`git stash push -u -m <題>` の形で書く")
+        }
         _ => Verdict::ask("控えた変更（stash）を消す"),
     }
 }
@@ -768,7 +787,8 @@ fn stash_apply(places: &Places, words: &[Word]) -> Verdict {
     let Some(number) = number else {
         return Verdict::rephrase("`git stash apply 'stash@{0}'` の形で書く");
     };
-    if places.changed == Changed::Any {
+    // 控えはほかの作業フォルダと共有なので、待つ間に番号がずれる。
+    if places.changed >= Changed::Moved {
         return Verdict::rephrase(SPLIT);
     }
     let own = places.tree.current_branch();
@@ -901,6 +921,13 @@ fn push(places: &Places, list: &[&str]) -> Verdict {
             "`HEAD` でなくブランチの名前で `git push -u origin {own}` と書く"
         ));
     }
+    if places
+        .tree
+        .branch()
+        .is_some_and(|own| places.autonomy.is_base(own))
+    {
+        return Verdict::ask("PR の merge 先のブランチへ push する");
+    }
     let Some(config) = places.tree.git_config() else {
         return Verdict::ask("git の設定を調べられない");
     };
@@ -989,7 +1016,8 @@ fn is_fetchable(name: &str) -> bool {
 fn fetch(list: &[&str]) -> Verdict {
     let mut names = list.iter().filter(|word| !["-q", "--quiet"].contains(word));
     let ok = match names.next() {
-        None => true,
+        // 送り先は、設定しだいで origin でなくなる。
+        None => false,
         Some(first) => *first == "origin" && names.all(|name| is_fetchable(name)),
     };
     if ok {
@@ -1242,9 +1270,15 @@ fn name_repo(places: &Places) -> Verdict {
 /// gh が、今のブランチの PR を、ブランチの名前のとおりに探すか。`push.default` しだいで、取り込み元
 /// （`develop` など）のブランチの PR を指す。
 fn pr_follows_branch(places: &Places) -> bool {
+    // 取り込み元が origin でなければ、fork の同じ名前のブランチの PR を指す。
+    let remote = places
+        .tree
+        .current_branch()
+        .map(|now| format!("branch.{}.remote", now.to_ascii_lowercase()));
     places.tree.git_config().is_some_and(|config| {
         !config.iter().any(|(key, value)| {
             (key == "push.default" && ["upstream", "tracking"].contains(&value.as_str()))
+                || (Some(key) == remote.as_ref() && value != "origin")
                 || ["remote.origin.push", "remote.pushdefault"].contains(&key.as_str())
                 || (key.starts_with("branch.") && key.ends_with(".pushremote"))
                 || (key.starts_with("branch.")

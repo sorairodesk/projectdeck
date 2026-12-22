@@ -2,6 +2,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use super::commands::is_test_path;
 use super::shell::Word;
 use super::{Verdict, WorkAutonomy};
 use crate::Worktree;
@@ -172,7 +173,17 @@ pub(super) fn plain(text: &str) -> Word {
 }
 
 /// 秘密が入っていることの多い名前（フォルダとファイル）。
-const SECRET_NAMES: [&str; 69] = [
+const SECRET_NAMES: [&str; 79] = [
+    "settings.local.json",
+    "oauth_creds.json",
+    "oauth.json",
+    ".curlrc",
+    ".wgetrc",
+    "pip.conf",
+    "cookies.txt",
+    "vault_pass.txt",
+    "api-keys.json",
+    "api_keys.json",
     "serviceaccount.json",
     "key.json",
     "local.settings.json",
@@ -301,8 +312,9 @@ fn is_named_secret(name: &str) -> bool {
             && (stem.starts_with("service-account")
                 || stem.starts_with("service_account")
                 || stem.contains("firebase-adminsdk")))
-        || ((end.is_empty() || end == "txt")
-            && ["_key", "-key"].iter().any(|tail| stem.ends_with(tail)))
+        || (["", "txt", "json"].contains(&end)
+            && (["_key", "-key"].iter().any(|tail| stem.ends_with(tail))
+                || ["apikey", "apikeys"].contains(&stem)))
 }
 
 /// 秘密が入っていることの多い名前か。読むのも、`git add` で出すのも聞く。
@@ -352,7 +364,8 @@ pub(super) fn is_secret(path: &str) -> bool {
 pub(super) fn secret_rules() -> Vec<String> {
     let mut patterns: Vec<String> = Vec::new();
     let mut add = |name: String| {
-        patterns.extend(BACKUP_ENDS.iter().map(|end| format!("{name}{end}")));
+        // 控えの終わりは、いくつ付いていてもよい（`server.key.bak.old`）。
+        patterns.extend([format!("{name}.*"), format!("{name}~*")]);
         patterns.push(name);
     };
     for name in SECRET_NAMES {
@@ -377,6 +390,7 @@ pub(super) fn secret_rules() -> Vec<String> {
         "*secret*",
         "*passw*",
         "*[_-]key*",
+        "apikey*",
         "service[-_]account*",
         "*firebase-adminsdk*",
         "secrets.*.json",
@@ -451,7 +465,12 @@ fn is_dependency_file(path: &Path) -> bool {
 
 /// あとで勝手に動くものか、エージェントの設定のうち、[`crate::is_protected`] にないもの。あちらの一覧は
 /// この決まりを入れていない企画にも効くので、足さずにここで見る。
-const ALSO_PROTECTED: [&str; 123] = [
+const ALSO_PROTECTED: [&str; 128] = [
+    ".pytest.ini",
+    "pytest.ini",
+    "pytest.toml",
+    "setup.cfg",
+    "nextest.toml",
     ".gitconfig",
     ".overcommit.yml",
     "lefthook.json",
@@ -603,7 +622,8 @@ fn is_hook(tree: &Worktree, path: &Path) -> bool {
     config.iter().any(|(key, value)| {
         if key == "core.hookspath" {
             return tree.relative(value).is_some_and(near)
-                || tree.real_relative(value).is_some_and(near);
+                || tree.real_relative(value).is_some_and(near)
+                || is_linked_hook(tree, value, path);
         }
         // 読み込む設定のファイル（`include.path`）は、git のフォルダからの道のりで書く。どこにあっても、
         // 同じ名前なら守る。
@@ -612,8 +632,20 @@ fn is_hook(tree: &Worktree, path: &Path) -> bool {
     })
 }
 
+/// `path` が、フックの場所 `dir` の直下のリンクの先か。
+fn is_linked_hook(tree: &Worktree, dir: &str, path: &Path) -> bool {
+    let entries = tree
+        .on_disk(dir)
+        .and_then(|dir| std::fs::read_dir(dir).ok());
+    entries.into_iter().flatten().flatten().any(|entry| {
+        tree.real_relative(&entry.path().to_string_lossy())
+            .is_some_and(|real| real == path)
+    })
+}
+
 const DEPENDENCY: &str = "依存を決めるファイルを書き換える（パッケージの導入になりうる）";
 const PROTECTED: &str = "あとで勝手に動くものか、エージェントの設定を書き換える";
+pub(super) const SHARED: &str = "ほかの場所と中身を共有しているファイル（ハードリンク）に書く";
 const DOTS: &str = "`..` は使わず、作業フォルダからの道のりで書く";
 
 /// `*` などで当たるファイルの数の上限。
@@ -811,6 +843,36 @@ impl Places<'_> {
         })
     }
 
+    /// `word` に書くと、git が無視するファイルが変わるか。リンクの先が `.gitignore` のときと、設定
+    /// （`core.excludesFile`）で決めたファイルも見る。
+    pub fn changes_ignores(&self, word: &Word) -> bool {
+        let resolved = self.resolve(&word.text);
+        let real = self.tree.real_relative(&resolved);
+        let is_ignore = |path: &Path| {
+            path.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(".gitignore"))
+        };
+        is_ignore(Path::new(&word.text))
+            || real.as_deref().is_some_and(is_ignore)
+            || self.tree.git_config().is_none_or(|config| {
+                config.iter().any(|(key, value)| {
+                    key == "core.excludesfile"
+                        && self.tree.contains(value)
+                        && (self.tree.relative(value) == self.tree.relative(&resolved)
+                            || self.tree.real_relative(value) == real)
+                })
+            })
+    }
+
+    /// 試験と分かる名前か（[`is_test_path`]）。リンクなら、先も見る。
+    pub fn is_test(&self, path: &str) -> bool {
+        is_test_path(path)
+            && self
+                .tree
+                .real_relative(&self.resolve(path.trim_end_matches('/')))
+                .is_none_or(|real| is_test_path(&real.to_string_lossy()))
+    }
+
     /// 作業フォルダの中か（依存のソースなどの、読むだけのフォルダを含まない）。その場所のコードを動かす
     /// ものに使う。
     pub fn own(&self, word: &Word) -> Verdict {
@@ -895,6 +957,9 @@ impl Places<'_> {
                 let path = entry.path();
                 if is_link(&path) {
                     return Verdict::rephrase(LINK);
+                }
+                if shares_content(self.tree, &path.to_string_lossy()) {
+                    return Verdict::ask(SHARED);
                 }
                 if is_secret(&entry.file_name().to_string_lossy()) {
                     return Verdict::ask(SECRET);
@@ -1023,10 +1088,12 @@ pub(super) fn tool_write(tree: &Worktree, path: &str) -> Verdict {
         .any(|path| is_also_protected(path) || is_hook(tree, path))
     {
         Verdict::ask(PROTECTED)
-    } else if shares_content(tree, path) {
-        Verdict::ask("ほかの場所と中身を共有しているファイル（ハードリンク）に書く")
     } else if tree.writable(path) {
-        Verdict::Write
+        if shares_content(tree, path) {
+            Verdict::ask(SHARED)
+        } else {
+            Verdict::Write
+        }
     } else if tree.contains(path) {
         Verdict::ask(PROTECTED)
     } else {
@@ -1057,6 +1124,9 @@ pub(super) fn write_or_move(tree: &Worktree, path: &str) -> Verdict {
             Verdict::rephrase(
                 "一時ファイルは /tmp でなく、作業フォルダの target/ などの追跡しない場所に書く",
             )
+        }
+        Verdict::Ask(_) if !tree.contains(path) && path.contains("/.claude/projects/") => {
+            Verdict::rephrase("自動の覚え書きには書かず、残したいことは最後の返答に書く")
         }
         verdict => verdict,
     }
