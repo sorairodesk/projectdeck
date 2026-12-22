@@ -23,8 +23,6 @@ main:has(> .works-split.three-panes) > .notice { margin-right: calc(var(--panes)
 
 /* 欄を並べた分だけ看板が狭くなる。1760px で3つとも開いても3列が1段に並ぶよう、列の下限を下げる */
 .works-split.three-panes .board { grid-template-columns: repeat(auto-fit, minmax(calc(var(--width-column) * 0.8), 1fr)); }
-/* 狭い列では、カードに重ねて出す入口の行も折り返す */
-.works-split.three-panes .entries { flex-wrap: wrap; }
 
 /* 狭い列では、カードの右上の「判断待ち」の札が題に重なるので、札のあるカードだけ題を札の下に下げる
    （カードの高さは変わらない）。指で触る画面では、カードの中に「操作・詳細」のボタンが入って余りがないので下げない */

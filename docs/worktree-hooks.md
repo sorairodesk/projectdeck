@@ -43,7 +43,7 @@ Deck は Issue の作業ごとに worktree を作ります（`<worktree の置�
 
 ### プレビュー（dev server）
 
-`preview` のコマンドは、作業の worktree の中で動かす dev server です（#102）。Track ごとに、始める・止める・様子と出力の最後を見る API（`/v2/track-preview`、`crates/deck-api/src/preview.rs`）があります。画面では、Track に紐づいた作業のセッションの「アプリを見る」で、始める・止める・出力を見る・枠の中（スマホ・タブレット・PC の大きさ）か新しいタブで見る、ができます。
+`preview` のコマンドは、作業の worktree の中で動かす dev server です（#102）。Track ごとに、始める・止める・様子と出力の最後を見る API（`/v2/track-preview`、`crates/deck-api/src/preview.rs`）があります。画面では、Track に紐づいた作業のセッションの「アプリを見る」で、始める・止める・出力を見る・枠の中（スマホ・タブレット・PC の大きさ）か新しいタブで見る、ができます。看板の作業中・Preview・完了のカードの「アプリ」からも、同じ所を開けます。
 
 - `.deck/hooks.json` のほかのフックと同じく、承認した中身だけを動かします。作業用のセッションを起こしたとき、`preview` が書いてあれば承認を聞きます。
 - ポートは、worktree の帯の先頭（`DECK_PORT` と同じ値）を `PORT` で渡します。dev server はそのポートで待ち受けるように書きます。帯のほかのポート（`DECK_PORT + 1` から）は、セッションがテストなどに使えます。始める前にそのポートがもう開いていたら、始めません。

@@ -103,6 +103,13 @@ pub async fn fetch_time_use(project: &ProjectId) -> Result<deck_api::TimeUseRepo
     json_call("GET", &crate::cards::time_use_path(&project.0), None).await
 }
 
+/// 企画の Track の場所（`GET /v2/track-places?project=…`、#488）：worktree・ブランチ・PR。
+pub async fn fetch_track_places(
+    project: &ProjectId,
+) -> Result<deck_api::TrackPlacesList, ClientError> {
+    json_call("GET", &crate::cards::track_places_path(&project.0), None).await
+}
+
 /// 実績からの振り分けの提案（`GET /v2/model-suggestion?kind=…&project=…`、#247 の④）。企画を省けば
 /// 全部の企画の実績から。
 pub async fn fetch_model_suggestion(
