@@ -54,6 +54,7 @@ pub mod palette;
 pub mod perf;
 pub mod perf_budget;
 pub mod pin;
+pub mod preview;
 pub mod pulse;
 pub mod quick_reply;
 pub mod quote_reply;

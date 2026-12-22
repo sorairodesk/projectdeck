@@ -57,6 +57,7 @@ mod pick;
 mod pins;
 mod poll;
 mod post;
+mod preview;
 mod project_card;
 mod project_settings;
 mod quick_reply;
