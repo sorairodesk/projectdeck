@@ -339,9 +339,21 @@ fn an_autonomous_work_session_sends_every_command_to_deck() {
     let settings: serde_json::Value =
         serde_json::from_str(all_values(&args, "--settings")[0]).unwrap();
     let ask = settings["permissions"]["ask"].as_array().unwrap();
-    for tool in ["Bash", "Edit", "Agent", "WebFetch", "WebSearch"] {
+    for tool in [
+        "Bash",
+        "Edit",
+        "Write",
+        "NotebookEdit",
+        "Agent",
+        "WebFetch",
+        "WebSearch",
+        "Read(**/*.pem)",
+        "Read(**/secrets/**)",
+    ] {
         assert!(ask.iter().any(|rule| rule == tool), "{tool}");
     }
+    // これが `true` だと、sandbox の中の Bash は聞く規則があっても Deck に届かない。
+    assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], false);
     let deny = settings["permissions"]["deny"].as_array().unwrap();
     assert!(deny.iter().any(|rule| rule == "Read(~/.aws/**)"));
     let off = value_of(&args, "--disallowedTools").unwrap();
@@ -350,6 +362,8 @@ fn an_autonomous_work_session_sends_every_command_to_deck() {
         "EnterWorktree",
         "Monitor",
         "ExitPlanMode",
+        "ScheduleWakeup",
+        "mcp__*__answer_attention",
     ] {
         assert!(off.split(',').any(|name| name == tool), "{tool}");
     }

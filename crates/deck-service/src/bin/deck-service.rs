@@ -146,7 +146,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     // 作業セッションを許可待ちで止めずに進める企画（設定の隣の work-autonomy.json、#810）。読めなければ、
-    // 確かめるときは断り、起動するときは切で続ける（今までどおり聞くので、安全なほうに倒れる）。
+    // 確かめるときは断り、起動するときは切で続ける（今までの許可の規則で動く）。
     let work_autonomy = match deck_service::load_work_autonomy(Path::new(path), &config) {
         Ok(settings) => settings,
         Err(error) if check => return Err(error.into()),

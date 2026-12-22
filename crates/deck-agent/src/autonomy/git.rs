@@ -5,8 +5,8 @@
 //! 言い直させる。
 
 use super::Verdict;
-use super::args::{Args, Flags, Places, has_dots, is_secret, split};
-use super::commands::jq_program_ok;
+use super::args::{Args, Flags, Places, SECRET, has_dots, is_secret, plain, split};
+use super::commands::{glob_filter_ok, jq_program_ok};
 use super::shell::Word;
 use crate::is_own_branch_name;
 use crate::risk::is_own_branch_push;
@@ -35,21 +35,44 @@ fn revision(places: &Places, word: &Word) -> Verdict {
     if has_dots(text) {
         return Verdict::rephrase("`..` は使わず、作業フォルダからの道のりで書く");
     }
+    if word.glob || text.starts_with('/') {
+        return places.read(word);
+    }
+    // 引用符の中の `*` や `:(…)` は、git が場所の形として読む。拡張子で絞る形だけを受ける。
+    if text.starts_with(':')
+        || text.contains('\\')
+        || (text.contains(['*', '?', '[']) && !glob_filter_ok(text))
+    {
+        return Verdict::rephrase(
+            "git に渡す場所は、`'*.rs'` のような拡張子か、名前をそのまま書く",
+        );
+    }
     // `HEAD:.env` のように、履歴の中のファイルも同じ名前で確かめる。
     let file = text.rsplit_once(':').map_or(text, |(_, file)| file);
-    if is_secret(file) {
-        return Verdict::ask("秘密の入ることが多いファイルに触る");
+    if is_secret(file) || is_secret(&places.resolve(file)) {
+        return Verdict::ask(SECRET);
     }
-    if text.starts_with('/') || word.glob {
+    // 今あるファイルなら、リンクの先まで確かめる（`git diff` は、片方が外だと外のファイルの中身を出す）。
+    if places.tree.on_disk(&places.resolve(text)).is_some() {
         return places.read(word);
     }
     Verdict::Read
 }
 
 fn revisions(places: &Places, args: &Args) -> Verdict {
+    // `-L 1,5:<ファイル>` は、`:` のあとがファイル。
+    let lines = args
+        .values
+        .iter()
+        .filter(|(name, value)| name == "L" && value.contains(':'))
+        .map(|(_, value)| {
+            let file = value.rsplit(':').next().unwrap_or_default();
+            revision(places, &plain(file))
+        });
     args.rest
         .iter()
         .map(|word| revision(places, word))
+        .chain(lines)
         .fold(Verdict::Read, Verdict::and)
 }
 
@@ -211,7 +234,16 @@ pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {
                 ],
                 ..Flags::default()
             };
-            read_with(places, name, rest, &flags)
+            // 出るのは名前だけなので、場所の形は何でもよい。
+            match split(rest, &flags) {
+                Ok(args) if args.rest.iter().any(|word| has_dots(&word.text)) => {
+                    Verdict::rephrase("`..` は使わず、作業フォルダからの道のりで書く")
+                }
+                Ok(_) => Verdict::Read,
+                Err(flag) => Verdict::rephrase(format!(
+                    "`git {name}` の旗 `{flag}` は Deck が知らない。旗を減らして書き直す"
+                )),
+            }
         }
         "cat-file" | "merge-base" | "describe" | "name-rev" | "for-each-ref" | "check-ignore"
         | "show-ref" | "count-objects" | "cherry" => {
@@ -323,6 +355,13 @@ pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {
         "stash" => stash(places, rest),
         "add" => add(places, rest),
         "commit" => commit(places, rest),
+        "push"
+            if rest
+                .iter()
+                .any(|word| word.glob || word.text.contains(char::is_whitespace)) =>
+        {
+            Verdict::ask("Deck が読めない形で push する")
+        }
         "push" => push(places, &list),
         "fetch" => fetch(&list),
         "pull" => pull(places, &list),
@@ -406,7 +445,12 @@ const DISCARD: &str = "未コミットの変更は git で戻せないので捨�
 fn written(places: &Places, args: &Args) -> Verdict {
     args.rest
         .iter()
-        .map(|word| places.write(word))
+        .map(|word| {
+            if word.text.contains(['*', '?', '[', '\\']) || word.text.starts_with(':') {
+                return Verdict::rephrase("消す・移すファイルは、`*` を使わずに1つずつ書く");
+            }
+            places.write(word).and(places.movable(&word.text))
+        })
         .fold(Verdict::Write, Verdict::and)
 }
 
@@ -452,14 +496,25 @@ fn add(places: &Places, words: &[Word]) -> Verdict {
         }
         Err(_) => return Verdict::rephrase("`git add` は `-A` かファイルの名前だけで書く"),
     };
-    // まとめて入れるときは、無視していない `.env` が混ざらないかを見る。
-    let whole = args.has(&["A", "all"]) || args.rest.iter().any(|word| word.text == ".");
-    if whole && places.tree.has_loose_env() {
-        return Verdict::ask("無視していない `.env` があるのに、まとめて git に入れる");
+    // まとめて入れるときは、秘密が混ざらないかを、実際に入るファイルの一覧で見る。
+    let whole = args.has(&["A", "all"]) && args.rest.is_empty();
+    let loose = (whole && places.has_loose_secret("."))
+        || args.rest.iter().any(|word| {
+            places.hits_dir(word) && (word.glob || places.has_loose_secret(&word.text))
+        });
+    if loose {
+        return Verdict::ask("無視していない秘密らしいファイルがあるのに、まとめて git に入れる");
     }
     args.rest
         .iter()
-        .map(|word| places.read(word))
+        .map(|word| {
+            if !word.glob
+                && (word.text.contains(['*', '?', '[', '\\']) || word.text.starts_with(':'))
+            {
+                return Verdict::rephrase("`git add` は `-A` かファイルの名前だけで書く");
+            }
+            places.read(word)
+        })
         .fold(Verdict::Write, Verdict::and)
 }
 
@@ -625,6 +680,17 @@ pub(super) fn gh(places: &Places, words: &[Word]) -> Verdict {
         | ["repo", "view", ..]
         | ["label" | "release" | "workflow", "list", ..] => match split(&words[2..], &GH_READ) {
             Ok(args) if !jq_ok(&args) => Verdict::rephrase("`--jq` で環境変数は読めない"),
+            // 検索の語で、ほかのリポジトリを指せる。
+            Ok(args)
+                if args.value(&["S", "search"]).is_some_and(|query| {
+                    let query = query.to_ascii_lowercase();
+                    ["repo:", "org:", "user:", "owner:"]
+                        .iter()
+                        .any(|scope| query.contains(scope))
+                }) =>
+            {
+                Verdict::ask(OTHER_REPO)
+            }
             Ok(args) if !names_own_repo(places, &args, list[0] == "repo") => {
                 Verdict::ask(OTHER_REPO)
             }

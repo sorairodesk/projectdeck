@@ -130,45 +130,82 @@ pub(super) fn split<'a>(words: &'a [Word], flags: &Flags) -> Result<Args<'a>, St
     Ok(args)
 }
 
-fn plain(text: &str) -> Word {
+pub(super) fn plain(text: &str) -> Word {
     Word {
         text: text.into(),
         ..Word::default()
     }
 }
 
-/// 秘密が入っていることの多い名前。読むのも、`git add` で出すのも聞く。
+/// 秘密が入っていることの多い名前（フォルダとファイル）。
+const SECRET_NAMES: [&str; 18] = [
+    ".git",
+    ".envrc",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+    ".credentials.json",
+    "credentials",
+    "credentials.json",
+    "credentials.toml",
+    "auth.json",
+    "secrets",
+    "service-account.json",
+    "service_account.json",
+];
+/// この名前で始まるもの（公開鍵の `.pub` を除く）。
+const SECRET_HEADS: [&str; 4] = ["id_rsa", "id_ed25519", "id_ecdsa", "secrets."];
+/// この名前で終わるもの。
+const SECRET_ENDS: [&str; 7] = [".pem", ".key", ".p12", ".pfx", ".env", ".jks", ".keystore"];
+
+pub(super) const SECRET: &str = "秘密の入ることが多いファイルに触る";
+
+/// 秘密が入っていることの多い名前か。読むのも、`git add` で出すのも聞く。
 pub(super) fn is_secret(path: &str) -> bool {
     path.split('/').any(|name| {
-        let name = name.to_ascii_lowercase();
+        let lower = name.to_ascii_lowercase();
+        // 控えの名前（`server.key.bak`）は、元の名前で見る。
+        let name = [".bak", ".old", ".orig", ".backup", "~"]
+            .iter()
+            .find_map(|end| lower.strip_suffix(end))
+            .unwrap_or(&lower);
         let example = [".example", ".sample", ".template"]
             .iter()
             .any(|end| name.ends_with(end));
+        if SECRET_NAMES.contains(&name) {
+            return true;
+        }
         if let Some(rest) = name.strip_prefix(".env") {
             return !example && !rest.starts_with(char::is_alphabetic);
         }
-        const NAMES: [&str; 14] = [
-            ".git",
-            ".ssh",
-            ".gnupg",
-            ".aws",
-            ".kube",
-            ".netrc",
-            ".npmrc",
-            ".pypirc",
-            ".git-credentials",
-            ".credentials.json",
-            "credentials",
-            "credentials.json",
-            "credentials.toml",
-            "auth.json",
-        ];
-        const KEYS: [&str; 4] = ["id_rsa", "id_ed25519", "id_ecdsa", "secrets."];
-        const ENDS: [&str; 5] = [".pem", ".key", ".p12", ".pfx", ".env"];
-        NAMES.contains(&name.as_str())
-            || (KEYS.iter().any(|head| name.starts_with(head)) && !name.ends_with(".pub"))
-            || ENDS.iter().any(|end| name.ends_with(end))
+        (SECRET_HEADS.iter().any(|head| name.starts_with(head)) && !name.ends_with(".pub"))
+            || SECRET_ENDS.iter().any(|end| name.ends_with(end))
     })
+}
+
+/// `Read` の道具にも同じ名前を聞かせる、Claude Code の規則。
+pub(super) fn secret_rules() -> impl Iterator<Item = String> {
+    let names = SECRET_NAMES
+        .iter()
+        .flat_map(|name| [format!("Read(**/{name})"), format!("Read(**/{name}/**)")]);
+    let heads = SECRET_HEADS.iter().map(|head| format!("Read(**/{head}*)"));
+    let ends = SECRET_ENDS
+        .iter()
+        .flat_map(|end| [format!("Read(**/*{end})"), format!("Read(**/*{end}.*)")]);
+    names.chain(heads).chain(ends)
+}
+
+/// `path`（絶対パスか、作業フォルダからの道のり）の、字面とリンクの先のどちらかが秘密の名前か。
+pub(super) fn touches_secret(tree: &Worktree, path: &str) -> bool {
+    is_secret(tree.inside_text(path))
+        || tree
+            .real_relative(path)
+            .is_some_and(|real| is_secret(&real.to_string_lossy()))
 }
 
 /// 依存を決めるファイル。書き換えると、次のビルドで新しいパッケージが入って動く。
@@ -196,18 +233,26 @@ fn is_dependency_file(path: &Path) -> bool {
         || (name.starts_with("requirements") && name.ends_with(".txt"))
 }
 
+const PROTECTED: &str = "あとで勝手に動くものか、エージェントの設定を書き換える";
 const DOTS: &str = "`..` は使わず、作業フォルダからの道のりで書く";
+
+/// `*` などで当たるファイルの数の上限。
+const MAX_MATCHES: usize = 5_000;
+/// フォルダの中を調べるときの、項目の数の上限。
+const MAX_ENTRIES: usize = 20_000;
 
 /// 作業フォルダの中の、今いる場所（作業フォルダからの相対の道のり）から見た場所の確かめ。
 pub(super) struct Places<'a> {
     pub tree: &'a Worktree,
     pub autonomy: &'a WorkAutonomy,
     pub cwd: PathBuf,
+    /// 前のコマンドかファイルから、標準入力に中身が渡るか。
+    pub piped: bool,
 }
 
 impl Places<'_> {
     /// 今いる場所からの道のりを、作業フォルダからの道のりにする（絶対パスはそのまま）。
-    fn resolve(&self, path: &str) -> String {
+    pub fn resolve(&self, path: &str) -> String {
         if Path::new(path).is_absolute() {
             path.to_string()
         } else {
@@ -215,37 +260,179 @@ impl Places<'_> {
         }
     }
 
-    /// `path` を読んでよいか。
+    /// `path` を読んでよいか。`*` などは、シェルより広めに展開して、当たるものを1つずつ確かめる。
     pub fn read(&self, word: &Word) -> Verdict {
-        let mut path = word.text.as_str();
+        let paths = match self.expand(word) {
+            Ok(paths) => paths,
+            Err(refused) => return refused,
+        };
+        if !word.glob {
+            return self.read_one(&word.text);
+        }
+        if paths
+            .iter()
+            .all(|path| self.read_one(path) == Verdict::Read)
+        {
+            Verdict::Read
+        } else {
+            Verdict::rephrase(
+                "`*` などが、秘密か作業フォルダの外のファイルに当たりうる。読むファイルの名前を1つずつ書く",
+            )
+        }
+    }
+
+    fn read_one(&self, path: &str) -> Verdict {
         if path == "-" || path == "/dev/null" {
             return Verdict::Read;
         }
         if has_dots(path) {
             return Verdict::rephrase(DOTS);
         }
-        if is_secret(self.tree.inside_text(path)) {
-            return Verdict::ask("秘密の入ることが多いファイルに触る");
+        // zsh の設定によっては、`^` も `*` のように展開される。
+        if path.contains('^') {
+            return Verdict::rephrase("`^` を含む名前は読めない");
         }
-        if word.glob {
-            // 展開した名前が旗や隠しファイルにならない形（`src/*.rs`・`a*.md`）だけ。
-            let last = path.rsplit('/').next().unwrap_or_default();
-            if path.starts_with(['*', '?', '[', '-']) || last.starts_with('.') {
-                return Verdict::rephrase(
-                    "`*` は `./*.rs` や `src/*.rs` のように、場所を付けて書く",
-                );
-            }
-            let head = path.split(['*', '?', '[']).next().unwrap_or_default();
-            path = head.rsplit_once('/').map_or(".", |(dir, _)| dir);
-            if path.is_empty() {
-                path = "/";
-            }
-        }
-        if self.tree.contains(&self.resolve(path)) || self.autonomy.in_read_dirs(path) {
+        let resolved = self.resolve(path);
+        if touches_secret(self.tree, &resolved) {
+            Verdict::ask(SECRET)
+        } else if self.tree.contains(&resolved) || self.autonomy.in_read_dirs(path) {
             Verdict::Read
         } else {
             Verdict::ask("作業フォルダの外を読む")
         }
+    }
+
+    /// シェルが展開しうる場所。`*`・`?`・`[ ]` を含む項目は、その前と後ろの文字だけを比べるので、実際の
+    /// 展開より広い（隠しファイルも入れる）。何にも当たらなければ、書いたとおりの場所。
+    fn expand(&self, word: &Word) -> Result<Vec<String>, Verdict> {
+        const GLOB: [char; 4] = ['*', '?', '[', ']'];
+        let path = word.text.as_str();
+        if !word.glob {
+            return Ok(vec![path.to_string()]);
+        }
+        // 展開した名前が旗にならない形だけ。
+        if path.starts_with(['*', '?', '[', '-'])
+            || path.contains("**")
+            || has_dots(path)
+            || path
+                .split('/')
+                .any(|part| part.starts_with('.') && part.contains(GLOB))
+        {
+            return Err(Verdict::rephrase(
+                "`*` は `./*.rs` や `src/*.rs` のように、場所を付けて1段ずつ書く",
+            ));
+        }
+        let many = || Verdict::rephrase("`*` に当たるファイルが多すぎるか、調べられない");
+        let join = |base: &str, name: &str| match base {
+            "" => name.to_string(),
+            base if base.ends_with('/') => format!("{base}{name}"),
+            base => format!("{base}/{name}"),
+        };
+        let mut found = vec![if path.starts_with('/') { "/" } else { "" }.to_string()];
+        for part in path.split('/').filter(|part| !part.is_empty()) {
+            let (Some(first), Some(last)) = (part.find(GLOB), part.rfind(GLOB)) else {
+                found = found.iter().map(|base| join(base, part)).collect();
+                continue;
+            };
+            let head = part[..first].to_ascii_lowercase();
+            let tail = part[last + 1..].to_ascii_lowercase();
+            let mut next = Vec::new();
+            for base in &found {
+                // 読んでよくないフォルダは、中を見ずに断る。
+                let here = if base.is_empty() { "." } else { base };
+                match self.read_one(here) {
+                    Verdict::Read => {}
+                    refused => return Err(refused),
+                }
+                let Some(dir) = self.tree.on_disk(&self.resolve(here)) else {
+                    continue;
+                };
+                if !dir.is_dir() {
+                    continue;
+                }
+                for entry in std::fs::read_dir(dir).map_err(|_| many())? {
+                    let name = entry.map_err(|_| many())?.file_name();
+                    let name = name.to_str().ok_or_else(many)?;
+                    let lower = name.to_ascii_lowercase();
+                    if lower.starts_with(&head) && lower.ends_with(&tail) {
+                        next.push(join(base, name));
+                    }
+                    if next.len() > MAX_MATCHES {
+                        return Err(many());
+                    }
+                }
+            }
+            found = next;
+        }
+        found.retain(|path| self.tree.on_disk(&self.resolve(path)).is_some());
+        if found.is_empty() {
+            found.push(path.to_string());
+        }
+        Ok(found)
+    }
+
+    /// `word`（`*` などを含んでよい）が、今あるフォルダに当たるか。
+    pub fn hits_dir(&self, word: &Word) -> bool {
+        self.expand(word).is_ok_and(|paths| {
+            paths.iter().any(|path| {
+                self.tree
+                    .on_disk(&self.resolve(path))
+                    .is_some_and(|path| path.is_dir())
+            })
+        })
+    }
+
+    /// `path` のフォルダの中に、git に入れておらず無視もしていない秘密があるか。調べられなければ、
+    /// あるとみなす。
+    pub fn has_loose_secret(&self, path: &str) -> bool {
+        let Some(dir) = self.tree.relative(&self.resolve(path)) else {
+            return true;
+        };
+        self.tree
+            .loose_files(&dir.to_string_lossy())
+            .is_none_or(|files| files.iter().any(|file| is_secret(file)))
+    }
+
+    /// まとめて移す・写す・消すものの中に、リンク（移すと指す先が変わる）も守る場所もないか。
+    pub fn movable(&self, path: &str) -> Verdict {
+        const LINK: &str = "リンクを含むものは、まとめて移す・写す・消すことができない";
+        let Some(top) = self.tree.on_disk(&self.resolve(path)) else {
+            return Verdict::Read;
+        };
+        let is_link = |path: &Path| {
+            path.symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+        };
+        if is_link(&top) {
+            return Verdict::rephrase(LINK);
+        }
+        let mut dirs = if top.is_dir() { vec![top] } else { Vec::new() };
+        let mut seen = 0;
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                return Verdict::rephrase("フォルダの中を調べられない");
+            };
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    return Verdict::rephrase("フォルダの中を調べられない");
+                };
+                seen += 1;
+                if seen > MAX_ENTRIES {
+                    return Verdict::rephrase("フォルダが大きすぎて調べられない");
+                }
+                let path = entry.path();
+                if is_link(&path) {
+                    return Verdict::rephrase(LINK);
+                }
+                if crate::is_protected(Path::new(&entry.file_name())) {
+                    return Verdict::ask(PROTECTED);
+                }
+                if path.is_dir() {
+                    dirs.push(path);
+                }
+            }
+        }
+        Verdict::Read
     }
 
     /// `path` に書いて（作って・消して）よいか。
@@ -260,17 +447,20 @@ impl Places<'_> {
         if has_dots(path) {
             return Verdict::rephrase(DOTS);
         }
-        if is_secret(self.tree.inside_text(path)) {
-            return Verdict::ask("秘密の入ることが多いファイルに触る");
+        if path.contains('^') {
+            return Verdict::rephrase("`^` を含む名前は使えない");
         }
         let path = self.resolve(path);
+        if touches_secret(self.tree, &path) {
+            return Verdict::ask(SECRET);
+        }
         if is_dependency_file(Path::new(&path)) {
             return Verdict::ask("依存を決めるファイルを書き換える（パッケージの導入になりうる）");
         }
         if self.tree.writable(&path) {
             Verdict::Write
         } else if self.tree.contains(&path) {
-            Verdict::ask("あとで勝手に動くものか、エージェントの設定を書き換える")
+            Verdict::ask(PROTECTED)
         } else if path == "/tmp" || path.starts_with("/tmp/") {
             Verdict::rephrase(
                 "一時ファイルは /tmp でなく、作業フォルダの target/ などの追跡しない場所に書く",
@@ -278,11 +468,6 @@ impl Places<'_> {
         } else {
             Verdict::ask("作業フォルダの外に書く")
         }
-    }
-
-    /// `path` が今あるフォルダか。
-    pub fn is_dir(&self, path: &str) -> bool {
-        self.tree.is_dir(&self.resolve(path))
     }
 
     /// `cd <path>` のあとの場所。作業フォルダの中の、今あるフォルダのときだけ。
@@ -313,14 +498,14 @@ pub(super) fn has_dots(path: &str) -> bool {
 
 /// 道具（`Edit` など）が書くファイルの確かめ。
 pub(super) fn tool_write(tree: &Worktree, path: &str) -> Verdict {
-    if is_secret(tree.inside_text(path)) {
-        Verdict::ask("秘密の入ることが多いファイルに触る")
+    if touches_secret(tree, path) {
+        Verdict::ask(SECRET)
     } else if is_dependency_file(Path::new(path)) {
         Verdict::ask("依存を決めるファイルを書き換える（パッケージの導入になりうる）")
     } else if tree.writable(path) {
         Verdict::Write
     } else if tree.contains(path) {
-        Verdict::ask("あとで勝手に動くものか、エージェントの設定を書き換える")
+        Verdict::ask(PROTECTED)
     } else {
         Verdict::ask("作業フォルダの外に書く")
     }
@@ -349,12 +534,15 @@ mod tests {
             "secrets.yaml",
             ".git/config",
             ".npmrc",
+            ".envrc",
+            "server.key.bak",
+            "secrets/db.txt",
+            "a.jks",
         ] {
             assert!(is_secret(secret), "{secret}");
         }
         for plain in [
             ".env.example",
-            ".envrc",
             "src/env.rs",
             "id_rsa.pub",
             ".gitignore",

@@ -26,7 +26,7 @@ use deck_api::RiskTier;
 use serde_json::{Value, json};
 
 use crate::{TierAction, Worktree, auto_allowed_in, classify_tool};
-use args::{Places, is_secret, tool_write};
+use args::{Places, SECRET, secret_rules, tool_write, touches_secret};
 use shell::{Link, Redirect, Simple};
 
 /// 企画ごとの決まり。
@@ -195,9 +195,7 @@ impl WorkAutonomy {
                 Some(path) if !Path::new(path).is_absolute() => {
                     Verdict::ask("絶対パスでない場所を読む")
                 }
-                Some(path) if is_secret(tree.inside_text(path)) => {
-                    Verdict::ask("秘密の入ることが多いファイルに触る")
-                }
+                Some(path) if touches_secret(tree, path) => Verdict::ask(SECRET),
                 Some(path) if tree.contains(path) || self.in_read_dirs(path) => Verdict::Read,
                 _ => Verdict::ask("作業フォルダの外を読む"),
             },
@@ -229,6 +227,9 @@ impl WorkAutonomy {
                     )
                 }
             }
+            "Grep" | "Glob" if text("path").is_some_and(|path| touches_secret(tree, path)) => {
+                Verdict::ask(SECRET)
+            }
             _ => match classify_tool(tool, input, None, worktree) {
                 RiskTier::Read => Verdict::Read,
                 RiskTier::ReversibleWrite => Verdict::Write,
@@ -247,11 +248,17 @@ impl WorkAutonomy {
             tree,
             autonomy: self,
             cwd: PathBuf::new(),
+            piped: false,
         };
         let mut verdict = Verdict::Read;
         // `cd` は、どこで動くかが決まる「先頭から続く `cd … &&`」だけを受ける。
         let mut leading = true;
         for (at, simple) in parsed.iter().enumerate() {
+            places.piped = simple.link == Link::Pipe
+                || simple
+                    .redirects
+                    .iter()
+                    .any(|redirect| !matches!(redirect, Redirect::Out(_)));
             let is_cd = simple.words[0].text == "cd";
             if is_cd {
                 let next = parsed.get(at + 1).map(|next| next.link);
@@ -402,8 +409,10 @@ pub(crate) fn applies(spec: &crate::LaunchSpec) -> bool {
 }
 
 /// 使わせない道具。選択式の質問は答えを返せず、`EnterWorktree` は確かめる作業フォルダからずれ、計画の
-/// モードは毎回聞くモードでなくなり、`Monitor` は別の道からコマンドを動かし、`CronCreate` はあとで動く。
-const DISALLOWED: [&str; 7] = [
+/// モードは毎回聞くモードでなくなり、`Monitor` は別の道からコマンドを動かし、`CronCreate` と
+/// `ScheduleWakeup` はあとで動き、`SendMessage` はほかのエージェントへ送る。`answer_attention` と
+/// `adopt_track` は、つながっている Deck の窓口から自分の許可に答えられる（#791）。
+const DISALLOWED: [&str; 11] = [
     "AskUserQuestion",
     "EnterWorktree",
     "ExitWorktree",
@@ -411,11 +420,27 @@ const DISALLOWED: [&str; 7] = [
     "ExitPlanMode",
     "Monitor",
     "CronCreate",
+    "ScheduleWakeup",
+    "SendMessage",
+    "mcp__*__answer_attention",
+    "mcp__*__adopt_track",
 ];
 
 /// Claude Code に、いつも Deck へ聞かせる道具。許可の規則（利用者の設定やリポジトリのもの、「以後も
-/// 許可」）より先に効くので、Deck を通らずに動くコマンドがない。
-const ASKED: [&str; 5] = ["Bash", "Edit", "Agent", "WebFetch", "WebSearch"];
+/// 許可」）より先に効く。`Edit` の規則は `Write` の道具には当たらないので、書く道具は1つずつ並べる。
+///
+/// sandbox の自動許可（`autoAllowBashIfSandboxed`）だけは、引数なしの `Bash` の規則より先に効くので、
+/// [`launch_args`] で切る。`Read` は丸ごとは聞かせず、秘密の名前だけを足す（[`secret_rules`]）。丸ごと
+/// 聞かせると、Claude Code が自分の一時ファイル（長い出力の控えなど）を読むのまで聞くことになる。
+const ASKED: [&str; 7] = [
+    "Bash",
+    "Edit",
+    "Write",
+    "NotebookEdit",
+    "Agent",
+    "WebFetch",
+    "WebSearch",
+];
 
 /// 会話用のセッションの決まりに足す、読ませないファイル。
 const DENIED_READS: [&str; 6] = [
@@ -430,7 +455,15 @@ const DENIED_READS: [&str; 6] = [
 /// 作業セッションの起動の引数のうち、この決まりで変わるところ。`--allowedTools` は渡さない。
 pub(crate) fn launch_args(chat_deny: &[&str]) -> [(&'static str, String); 3] {
     let deny: Vec<&str> = chat_deny.iter().chain(&DENIED_READS).copied().collect();
-    let settings = json!({ "permissions": { "ask": ASKED, "deny": deny } });
+    let ask: Vec<String> = ASKED
+        .iter()
+        .map(|tool| tool.to_string())
+        .chain(secret_rules())
+        .collect();
+    let settings = json!({
+        "permissions": { "ask": ask, "deny": deny },
+        "sandbox": { "autoAllowBashIfSandboxed": false },
+    });
     [
         ("--permission-mode", "default".into()),
         ("--settings", settings.to_string()),

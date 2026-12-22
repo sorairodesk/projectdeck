@@ -198,19 +198,22 @@ impl Worktree {
         if !self.follow_links {
             return true;
         }
-        let mut dir = self.root.clone();
-        if dir.join("HEAD").exists() && dir.join("objects").exists() {
+        // git は実際の場所の親をたどるので、リンクで入ったときは、字面の道のりと両方を見る。
+        let Some(real) = cwd
+            .to_str()
+            .and_then(|cwd| self.real_relative(if cwd.is_empty() { "." } else { cwd }))
+        else {
             return false;
-        }
-        for part in cwd.components() {
-            dir.push(part);
-            if dir.join(".git").symlink_metadata().is_ok()
-                || (dir.join("HEAD").exists() && dir.join("objects").exists())
-            {
-                return false;
-            }
-        }
-        true
+        };
+        let bare = |dir: &Path| dir.join("HEAD").exists() && dir.join("objects").exists();
+        !bare(&self.root)
+            && [cwd, real.as_path()].into_iter().all(|path| {
+                let mut dir = self.root.clone();
+                path.components().all(|part| {
+                    dir.push(part);
+                    dir.join(".git").symlink_metadata().is_err() && !bare(&dir)
+                })
+            })
     }
 
     /// origin のリポジトリ（`owner/name`、小文字）。git の設定のファイルを読む。分からなければ `None`。
@@ -242,19 +245,37 @@ impl Worktree {
         (!name.is_empty() && !owner.is_empty()).then(|| format!("{owner}/{name}"))
     }
 
-    /// 作業フォルダの直下に、`.gitignore` で外していない `.env` があるか（まとめて `git add` すると入る）。
-    pub(crate) fn has_loose_env(&self) -> bool {
+    /// `path` の、リンクをたどった実際の場所の、作業フォルダからの相対の道のり。中でないとき、字面だけで
+    /// 確かめるときは `None`。
+    pub(crate) fn real_relative(&self, path: &str) -> Option<PathBuf> {
+        self.locate(path)?.real
+    }
+
+    /// `path`（絶対パスか、作業フォルダからの道のり）に今あるもの。字面だけで確かめるときは `None`。
+    pub(crate) fn on_disk(&self, path: &str) -> Option<PathBuf> {
+        let full = self.root.join(path);
+        (self.follow_links && full.symlink_metadata().is_ok()).then_some(full)
+    }
+
+    /// 作業フォルダの下の `dir`（作業フォルダからの道のり）の中の、git に入れておらず、無視もしていない
+    /// ファイル。`git add` でまとめて入るもの。git で調べられなければ `None`。
+    pub(crate) fn loose_files(&self, dir: &str) -> Option<Vec<String>> {
         if !self.follow_links {
-            return false;
+            return Some(Vec::new());
         }
-        let ignored = std::fs::read_to_string(self.root.join(".gitignore")).is_ok_and(|text| {
-            text.lines()
-                .any(|line| [".env", "/.env", ".env*", "/.env*", "*.env"].contains(&line.trim()))
-        });
-        !ignored
-            && [".env", ".env.local"]
-                .iter()
-                .any(|name| self.root.join(name).symlink_metadata().is_ok())
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            // 設定に書かれた見張りのプログラムを動かさない。場所は記号の形として読ませない。
+            .args(["-c", "core.fsmonitor=false", "--literal-pathspecs"])
+            .args(["ls-files", "-z", "--others", "--exclude-standard", "--"])
+            .arg(if dir.is_empty() { "." } else { dir })
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())?;
+        let names = String::from_utf8(output.stdout).ok()?;
+        Some(names.split_terminator('\0').map(String::from).collect())
     }
 
     fn locate(&self, path: &str) -> Option<Inside> {

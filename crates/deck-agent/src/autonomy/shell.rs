@@ -181,7 +181,10 @@ impl Parser {
                     let expands = self
                         .word
                         .as_ref()
-                        .is_none_or(|b| b.word.text.ends_with([':', '=']));
+                        // zsh は、空の引用符のあとの `~` もホームに展開する（`''~`）。
+                        .is_none_or(|b| {
+                            b.word.text.is_empty() || b.word.text.ends_with([':', '='])
+                        });
                     if expands {
                         return Err("`~` で始まる場所は読めない。作業フォルダからの道のりで書く");
                     }

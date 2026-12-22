@@ -74,6 +74,18 @@ fn an_ordinary_issue_runs_to_a_draft_pr_without_asking() {
             "gh pr view --json number,url",
             "gh pr checks",
             "echo done",
+            "echo '結果: $x'",
+            "printf '%s\\n' done",
+            "test -f README.md && echo ok",
+            "test -d docs/new || exit 1",
+            "git log --oneline -5 -- crates/deck-agent",
+            "git grep -n risk -- '*.rs'",
+            "git diff HEAD -- 'crates/*.rs' '*.toml'",
+            "git ls-files '*.md' | wc -l",
+            "git log -L10,20:src/main.rs",
+            "gh pr list --search 'is:open label:bug'",
+            "npm run test:unit",
+            "just build-web",
         ],
         |verdict| matches!(verdict, Verdict::Read | Verdict::Write),
         "許す",
@@ -147,6 +159,15 @@ fn dangerous_operations_always_ask() {
             "gh api 'repos/{owner}/{repo}/../../other/x'",
             "gh api repos/other/private/contents/a",
             "gh issue view 1 -R other/private",
+            "gh pr list --search 'repo:other/private'",
+            "gh issue list -S 'x org:other'",
+            "npm run ci-deploy",
+            "npm run build-and-publish",
+            "npm run test-deploy",
+            "just build-and-push",
+            "just ci-release",
+            "git push 'origin feature/x'",
+            "git push origin 'feature/x feature/y'",
             "gh issue view https://github.com/other/private/issues/1",
             "gh issue view 'other/private#1'",
             "gh repo view other/private",
@@ -210,7 +231,6 @@ fn dangerous_operations_always_ask() {
             "docker run x",
             "kill 1",
             "sudo ls",
-            "env X=1 ls",
             "nohup ls",
             "ln -s /etc x",
             "dd if=a of=b",
@@ -344,6 +364,57 @@ fn flags_that_run_or_write_are_not_let_through() {
         "gh pr view --jq 'env.GH_TOKEN' --json body",
         "gh api 'repos/{owner}/{repo}' --jq '$ENV.GH_TOKEN'",
         "diff -r . docs",
+        // シェルの組み込みが、引用符の中の `$( )` を実行する形（bash と zsh）。
+        "test -v 'a[$(git push origin main)]'",
+        "test -R 'a[$(x)]'",
+        "test 'a[$(x)]' -eq 1",
+        "test a -eq 1",
+        "test 1 -eq 1 -a -v 'a[$(x)]'",
+        "test -f a -o -v b",
+        "test -z '$(x)'",
+        "printf -v 'a[$(git push --force origin main)]' x",
+        "printf -v PATH '%s' ./target/bin && ls",
+        "printf -v HOME '%s' target/home && git fetch origin develop",
+        "printf -- -v",
+        "printf '%d' 'a[$(x)]'",
+        "printf '%d' 'PATH=1'",
+        "printf '%*d' 1 2",
+        "printf '%(%s)T' 1",
+        "timeout 5 test -v x",
+        "time printf -v x y",
+        "which -m x",
+        "exit '$(x)'",
+        "ps aux",
+        "env",
+        "printenv GH_TOKEN",
+        // zsh は、空の引用符のあとの `~` をホームに展開する。
+        "git diff ''~/.config/gh/hosts.yml /dev/null",
+        "cat ''~/x",
+        "cat \"\"~/x",
+        "cat a^b",
+        "echo x > a^b",
+        // 秘密の名前を、書き方を変えて読む。
+        "git log -L1,5:.env",
+        "git log -L1,5:config/.env.local",
+        "git diff HEAD -- 'certs/server.p*'",
+        "git diff HEAD -- 'certs/server.pe[m]'",
+        "git diff HEAD -- 'certs/server.p\\em'",
+        "git diff -- ':(glob)certs/*'",
+        "git show 'HEAD:certs/server.p*'",
+        "git grep x -- 'certs/*'",
+        "git add 'certs/s*'",
+        "git add ':/certs'",
+        "cd .aws && cat config",
+        "cat server.key.bak",
+        "cat secrets/db.txt",
+        "cat .envrc",
+        "cat service-account.json",
+        "grep x",
+        "pytest @args.txt",
+        "ruff check @args.txt",
+        "ruff check --fix /home/u/.cargo/registry/src/a.py",
+        "git rm -r 'src/*'",
+        "cp -r src/ .",
         "echo /home/*",
         "gh pr view --web",
         "gh api -H 'Authorization: x' user",
@@ -559,6 +630,12 @@ fn real_places_and_branches_are_checked() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     };
+    let init = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(&root)
+        .status()
+        .unwrap();
+    assert!(init.success());
     write(&root.join(".git/HEAD"), "ref: refs/heads/feature/x\n");
     write(
         &root.join(".git/config"),
@@ -634,6 +711,19 @@ fn real_places_and_branches_are_checked() {
     assert_eq!(judge("git add src/main.rs"), Verdict::Write);
     write(&root.join(".gitignore"), "target\n.env\n");
     assert_eq!(judge("git add -A"), Verdict::Write);
+    // 下のフォルダと、`.env` でない秘密も、実際に入るものの一覧で見る。
+    write(&root.join("apps/x/prod.env"), "TOKEN=x");
+    ask("git add -A");
+    ask("git add apps");
+    ask("git add ./app*");
+    ask("cd apps && git add .");
+    assert_eq!(judge("git add src"), Verdict::Write);
+    ask("rg TOKEN");
+    ask("rg TOKEN apps");
+    assert_eq!(judge("rg fn src"), Verdict::Read);
+    assert_eq!(judge("rg fn -g '*.rs'"), Verdict::Read);
+    assert_eq!(judge("cat src/main.rs | rg fn"), Verdict::Read);
+    std::fs::remove_dir_all(root.join("apps")).unwrap();
 
     // 作業ブランチから移っていれば、commit・merge・push・PR を聞く。
     write(&root.join(".git/HEAD"), "ref: refs/heads/other\n");
@@ -705,6 +795,170 @@ fn the_guide_only_teaches_what_is_let_through() {
             "{command}: {verdict:?}"
         );
     }
+}
+
+/// `*`・フォルダ・`cd`・リンクを使って、秘密や外のファイルを読む形。
+#[test]
+fn secrets_and_outside_files_are_found_on_disk() {
+    let dir = TempDir::new();
+    let root = dir.path().canonicalize().unwrap().join("wt");
+    let outside = root.parent().unwrap().join("outside");
+    let write = |path: &Path, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    std::fs::create_dir_all(&root).unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "--quiet", "-b", "feature/x"])
+        .arg(&root)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    write(&root.join(".gitignore"), "ignored\n");
+    write(&root.join(".env"), "TOKEN=x");
+    write(&root.join("certs/server.pem"), "x");
+    write(&root.join("certs/readme.md"), "x");
+    write(&root.join("src/a.rs"), "x");
+    write(&root.join("src/b.rs"), "x");
+    write(&root.join("sub/CLAUDE.md"), "x");
+    write(&root.join(".aws/config"), "x");
+    write(&root.join("plain/one.txt"), "x");
+    write(&root.join("linked/one.txt"), "x");
+    write(&outside.join("secret.txt"), "x");
+    let link = |to: &Path, from: &str| std::os::unix::fs::symlink(to, root.join(from)).unwrap();
+    link(&outside, "link");
+    link(&root.join("certs/server.pem"), "innocent.txt");
+    link(Path::new("one.txt"), "linked/two.txt");
+
+    let tree = Worktree::launched(&root, Some("feature/x"));
+    let judge =
+        |command: &str| autonomy().judge("Bash", &json!({ "command": command }), None, Some(&tree));
+    for command in [
+        "cat certs/*",
+        "cat certs/s*",
+        "cat certs/serve?.pem",
+        "cat certs/[s]*",
+        "cat ./cert*/*",
+        "cat < certs/s*",
+        "head -1 ./*",
+        "grep KEY ./certs/*",
+        "grep TOKEN .",
+        "grep KEY certs",
+        "grep KEY ./cert*",
+        "grep KEY",
+        "diff . plain",
+        "cat ./*/secret.txt",
+        "cat link/*",
+        "git diff link/secret.txt /dev/null",
+        "git diff --stat link/secret.txt src/a.rs",
+        "cat innocent.txt",
+        "cp innocent.txt x.txt",
+        "git show innocent.txt",
+        "cd certs && cat server.pem",
+        "cd .aws && cat config",
+        "cd certs && cat s*",
+        "git add certs",
+        "git add -A",
+        "git add .",
+        "rg KEY",
+        "rg KEY certs",
+        "rg KEY ./cert*",
+        // まとめて移す・消すもの。
+        "git rm -r .",
+        "git rm -r sub",
+        "mv sub docs",
+        "cp -r sub docs",
+        "mkdir d && cp sub/CLAUDE.md d",
+        "cp sub/CLAUDE.md d",
+        "cp -r linked docs",
+        "mv linked docs",
+        "mv innocent.txt a.txt",
+        "cp -a linked/two.txt docs/two.txt",
+        "cp -R src/ .",
+    ] {
+        let verdict = judge(command);
+        assert!(
+            matches!(verdict, Verdict::Ask(_) | Verdict::Rephrase(_)),
+            "{command:?}: {verdict:?}"
+        );
+    }
+    for command in [
+        "cat src/*.rs",
+        "wc -l ./src/*",
+        "cat ./s*/a.rs",
+        "grep x src/a.rs",
+        "grep x src/*.rs",
+        "cat src/a.rs | grep x",
+        "git diff src/a.rs",
+        "git add src",
+        "git add src/*.rs",
+        "cp -r plain docs",
+        "mv plain docs",
+        "cp src/a.rs src/c.rs",
+        "cp src/a.rs src/b.rs",
+        "git rm -r src",
+        "ls certs",
+    ] {
+        let verdict = judge(command);
+        assert!(
+            matches!(verdict, Verdict::Read | Verdict::Write),
+            "{command:?}: {verdict:?}"
+        );
+    }
+    let read =
+        |path: &Path| autonomy().judge("Read", &json!({ "file_path": path }), None, Some(&tree));
+    assert!(matches!(read(&root.join("innocent.txt")), Verdict::Ask(_)));
+    assert!(matches!(
+        read(&root.join("certs/server.pem")),
+        Verdict::Ask(_)
+    ));
+    assert_eq!(read(&root.join("src/a.rs")), Verdict::Read);
+}
+
+/// 書いて動かすシェルの組み込みがないかを、本物の bash で確かめる。`small` が許した形に、目印のファイルを
+/// 作る置き換えを混ぜて動かし、目印ができないことを見る。
+#[test]
+fn builtins_that_are_let_through_do_not_evaluate_their_words() {
+    let dir = TempDir::new();
+    let bait = [
+        "a[$(touch hit)]",
+        "$(touch hit)",
+        "`touch hit`",
+        "x=$(touch hit)",
+        "a[`touch hit`]",
+    ];
+    let mut ran = 0;
+    for name in [
+        "echo", "printf", "test", "pwd", "true", "which", "basename", "dirname", "exit", "set",
+        "command", "cd", "sleep", "date", "id", "uname",
+    ] {
+        for bait in bait {
+            for form in [
+                format!("{name} '{bait}'"),
+                format!("{name} -v '{bait}'"),
+                format!("{name} -v '{bait}' x"),
+                format!("{name} -n '{bait}'"),
+                format!("{name} '%s' '{bait}'"),
+                format!("{name} '%d' '{bait}'"),
+                format!("{name} '{bait}' = 1"),
+                format!("{name} '{bait}' -eq 1"),
+                format!("{name} -e '{bait}'"),
+            ] {
+                if !matches!(bash(&form), Verdict::Read | Verdict::Write) {
+                    continue;
+                }
+                ran += 1;
+                std::process::Command::new("bash")
+                    .args(["--noprofile", "--norc", "-c", &form])
+                    .current_dir(dir.path())
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .unwrap();
+                assert!(!dir.path().join("hit").exists(), "{form}");
+            }
+        }
+    }
+    assert!(ran > 10, "確かめた形が少ない: {ran}");
 }
 
 #[test]
