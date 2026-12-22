@@ -44,6 +44,9 @@ pub fn IdeaTriagePanel(
     track: String,
     /// 続いている保留の期限。あれば、日付の初めの値をその日にする。
     held_until: Option<Timestamp>,
+    /// 理由の欄に初めから入れておく文（一括の判定の理由）。
+    #[prop(optional)]
+    first_reason: String,
 ) -> impl IntoView {
     let first_day = move || match held_until {
         Some(until) => {
@@ -56,7 +59,7 @@ pub fn IdeaTriagePanel(
     // 選べる日付の範囲。開くたびに今日から作り直す（看板は開いたまま日をまたぐ）。
     let min = RwSignal::new(day_after(1));
     let max = RwSignal::new(day_after(MAX_HOLD_DAYS));
-    let reason = RwSignal::new(String::new());
+    let reason = RwSignal::new(first_reason);
     let busy = RwSignal::new(false);
     // 見送りは取り消しにくいので、別のボタンで確かめる。確かめのボタンは「見送る…」と同じ場所に
     // 置かないので、2回押しでは送らない。

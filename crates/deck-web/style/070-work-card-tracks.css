@@ -61,3 +61,18 @@ a.work-body:hover { text-decoration: none; }
 .idea-swipe-actions { justify-content: center; }
 .idea-swipe-empty { text-align: center; }
 .idea-swipe-pending { display: flex; align-items: center; justify-content: center; gap: var(--space-4); color: var(--danger); }
+
+/* Idea の一括の判定の画面（#163）。看板の上に重ね、勧めごとの節に並べる */
+.idea-judge { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column; gap: var(--space-4); padding: var(--space-6) var(--space-6) calc(var(--space-6) + env(safe-area-inset-bottom)); overflow-y: auto; overscroll-behavior: contain; background: var(--surface-center); }
+.idea-judge > * { width: 100%; max-width: 52rem; margin-left: auto; margin-right: auto; }
+.idea-judge:focus { outline: none; }
+.idea-judge-head { display: flex; align-items: center; gap: var(--space-4); }
+.idea-judge-head strong { flex: 1 1 auto; }
+.idea-judge-section > summary { font-weight: 600; cursor: pointer; }
+.idea-judge-rows { display: flex; flex-direction: column; gap: var(--space-6); padding-left: var(--space-6); }
+.idea-judge-reason { margin: var(--space-2) 0; overflow-wrap: anywhere; }
+.idea-judge-title { overflow-wrap: anywhere; }
+.idea-judge .check { margin-left: 0; margin-right: var(--space-4); }
+.idea-judge-ask { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-3); margin: 0 0 var(--space-3); padding: 0; border: 0; min-width: 0; }
+.idea-judge-ask textarea { width: 100%; }
+.idea-judge-foot { position: sticky; bottom: 0; padding: var(--space-3) 0; background: var(--surface-center); }

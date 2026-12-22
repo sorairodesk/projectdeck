@@ -10,6 +10,7 @@
 //! - [`Dot`]：統括 dot の定期整理（引き継ぎ、プロセスの再開）。
 //!   記憶と引き継ぎの Markdown は [`DotFiles`]。
 //! - [`IdeaDrafter`]：Idea の一言から Issue の下書きを作る。本物は [`ClaudeIdeaDrafter`]。
+//! - [`IdeaJudge`]：Idea の一覧をまとめて読み、Todo に上げるかの勧めを出す。本物は [`ClaudeIdeaJudge`]。
 //! - [`PrReviewer`]：マージキューの前の独立レビュー。PR の差分を読み、merge してよい内容かを判断する。
 //!   本物は [`ClaudePrReviewer`]。2人目（別の会社のモデル）は [`AntigravityPrReviewer`]。
 //! - [`classify_tool`]・[`RiskPolicy`]：権限の確認をリスクの段階に分け、段階ごとに自動で許可するか、
@@ -30,6 +31,7 @@ mod draft;
 mod executor;
 pub mod fake;
 mod icon_suggest;
+mod idea_judge;
 mod machine;
 mod memory;
 pub mod otel;
@@ -55,6 +57,7 @@ pub use dot::*;
 pub use draft::*;
 pub use executor::*;
 pub use icon_suggest::*;
+pub use idea_judge::*;
 pub use memory::{DotFiles, dot_dir_name};
 pub use pool::*;
 pub use process::*;
