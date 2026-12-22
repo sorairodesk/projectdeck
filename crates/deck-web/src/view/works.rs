@@ -53,6 +53,9 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     // 3つを並べる画面では既定で開き、畳んだことを別に覚える。
     let bot_open = RwSignal::new(bot_starts_open(three_panes.get_untracked()));
     let asks_open = RwSignal::new(!pane_hidden(ASKS_HIDDEN_KEY));
+    // 判断待ちの欄は、3つを並べる幅になって初めて作る。そのあと狭めても外さず、書きかけの答えを残して
+    // CSS で隠す。
+    let asks_made = RwSignal::new(three_panes.get_untracked());
     let resize = window_event_listener(leptos::ev::resize, move |_| {
         let now = narrow_screen();
         if narrow_now.get_untracked() != now {
@@ -61,6 +64,9 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
         let now = three_panes_fit();
         if three_panes.get_untracked() != now {
             three_panes.set(now);
+            if now {
+                asks_made.set(true);
+            }
             bot_open.set(bot_starts_open(now));
         }
     });
@@ -237,7 +243,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
             <BotPane shared=shared project=pane_project.clone() open=bot_open />
         </Show>
         // bot の欄とは別の Show に置く（bot の欄が provide_context した値を、こちらで拾わないため）。
-        <Show when=move || three_panes.get() && summary.with(Option::is_some)>
+        <Show when=move || asks_made.get() && summary.with(Option::is_some)>
             <AsksPane shared=shared open=asks_open />
         </Show>
         </div>
