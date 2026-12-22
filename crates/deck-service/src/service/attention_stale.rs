@@ -9,10 +9,11 @@
 //!
 //! 「作業が終わった」は、紐づく Track がすべて、判断待ちを開いたあとに Done になった・しまわれた・企画から
 //! 外したリポジトリだけをつないでいる（これから先、状態が新しくならない）、のどれかであること（[`Over`]）。
+//! セッションに返す答えと CI の直しでは、Done でも開いた PR が残っていれば、終わったことにしない。
 //!
 //! | 判断待ち | 閉じるとき |
 //! |---|---|
-//! | 再起動のあとの「作業を再開するか」（`restart_permission.rs`） | セッションがないか終わった。作業が終わった。同じ作業を、あとから始めた別のセッションが続けている。[`RESTART_ASK_KEEP_SECS`]（7日）答えがない |
+//! | 再起動のあとの「作業を再開するか」（`restart_permission.rs`） | セッションがないか終わった。作業が終わった。同じ作業を、あとから始めた別のセッションが続けている。作業中の Track がないまま [`RESTART_ASK_KEEP_SECS`]（7日）答えがない |
 //! | worktree のフックの承認（`worktree_hooks.rs`） | セッションがないか終わった。作業が終わった |
 //! | CI の直しを止めた知らせ（`fix_loop.rs`） | 作業が終わった（CI が通った、PR が閉じたときは `fix_loop.rs` が閉じる） |
 //! | クラウドのエージェントの質問 | Track が Done かしまわれた（エージェントはもう答えを読めない） |
@@ -20,8 +21,12 @@
 //! | 前の版の「main へ進めるか」 | いつでも（Deck はもう main を進めない） |
 //!
 //! 再開の確認の7日は、答えの代わりに何かを決めるのではない。閉じてもセッションはそのままで、送れば同じ
-//! 会話を再開できる。Track が作業中のまま止まっていれば、取り残しの見張り（`stall_watch.rs`）が看板の札を
-//! 赤くし、まず bot に、動かなければ利用者に知らせる（再開の確認が開いている間は見張らない）。
+//! 会話を再開できる。作業中の Track の分は、7日たっても閉じない。閉じると取り残しの見張り（`stall_watch.rs`）が
+//! 動き出し、利用者が決めていない再開を bot に勧めてしまうため。作業中でない Track（Todo・Preview など）と、
+//! Track のない作業では、閉じたあとを引き継いで知らせるものはない。
+//!
+//! worktree のフックの承認は、セッションが終わったあとに答えても、同じ clone の次の作業から効く。それでも
+//! 閉じるのは、次の作業が同じフックに当たればまた聞くため（承認しない側に倒れる）。
 //!
 //! # 閉じないもの
 //!
@@ -30,7 +35,9 @@
 //!   失効させる。
 //! - PR が merge・close されただけの作業の再開の確認：Refs の PR のあとに続きがあることも、close した PR を
 //!   作り直すこともある。Issue も閉じれば Track が Done になり（`tracks/done.rs`）、そこで閉じる。
-//! - 止まりとぶつかりの知らせ、CLI の権限の確認、ハーネス・アカウント・予算などの確認：それぞれの見張りが
+//! - 足りないテストの案（`merge_queue/test_ideas.rs`）：PR が merge されたあとでも、案を Track にするかを選べる。
+//! - 予算の知らせ（`budget_policy.rs`）：次の期間のものを出すときに差し替えるだけで、この整理では見ていない。
+//! - 止まりとぶつかりの知らせ、CLI の権限の確認、ハーネス・アカウントなどの確認：それぞれの見張りが
 //!   自分で閉じる。
 //!
 //! # 閉じ方
@@ -44,6 +51,7 @@ use deck_api::*;
 use deck_store::StoredState;
 
 use super::dot_writes::{DotWrite, dot_requester, same_repo};
+use super::stall_watch::track_prs;
 use super::{Inner, Service, is_dot_write, is_ended, lock, merge_queue, tracks};
 use super::{restart_permission, worktree_hooks};
 
@@ -66,14 +74,34 @@ pub(super) fn unneeded(id: &AttentionId, reason: &str, now: Timestamp) -> DeckEv
     })
 }
 
+/// 判断待ちを閉じてよいかを決めるときに見るもの。
+struct Look<'a> {
+    state: &'a StoredState,
+    /// Track が、その時刻かあとに Done でない列にいたことがあるか（列の移り変わりの記録から読む）。
+    was_open: &'a dyn Fn(&TrackId, Timestamp) -> bool,
+}
+
+impl std::ops::Deref for Look<'_> {
+    type Target = StoredState;
+    fn deref(&self) -> &StoredState {
+        self.state
+    }
+}
+
 /// リポジトリが企画から外れているか。外れたリポジトリの Issue と PR はもう取得しないので、保存に残る状態は
-/// 古いまま変わらない。企画かリポジトリの一覧が分からなければ `false`。
+/// 古いまま変わらない。別の企画へ移したリポジトリは、そちらの取得で新しくなるので外れたことにしない。企画か
+/// リポジトリの一覧が分からなければ `false`。
 pub(super) fn repo_left(state: &StoredState, project: &ProjectId, repo: &RepoRef) -> bool {
     state
         .projects
         .iter()
         .find(|p| &p.id == project)
-        .is_some_and(|p| !p.repos.is_empty() && !p.repos.iter().any(|own| same_repo(own, repo)))
+        .is_some_and(|p| !p.repos.is_empty())
+        && !state
+            .projects
+            .iter()
+            .flat_map(|p| &p.repos)
+            .any(|own| same_repo(own, repo))
 }
 
 /// Track の作業が終わっている理由。
@@ -96,13 +124,15 @@ impl Over {
 }
 
 /// Track の作業が、`since`（判断待ちを開いた時刻）のあとに終わったか。聞いたときにもう Done だった Track は、
-/// 開け直す作業のことがあるので、終わったと見なさない。
-fn track_over(state: &StoredState, track: &Track, since: Timestamp) -> Option<Over> {
+/// 開け直す作業のことがあるので、終わったと見なさない。更新の時刻は題やタグを変えても進むので、列の記録で
+/// 確かめる（更新が前なら、列も変わっていないので読まない）。
+fn track_over(state: &Look<'_>, track: &Track, since: Timestamp) -> Option<Over> {
     if track.archived_at.is_some() {
         return Some(Over::Archived);
     }
     if track.column == Column::Done {
-        return (track.updated_at >= since).then_some(Over::Done);
+        return (track.updated_at >= since && (state.was_open)(&track.id, since))
+            .then_some(Over::Done);
     }
     let mut items = track
         .links
@@ -114,19 +144,41 @@ fn track_over(state: &StoredState, track: &Track, since: Timestamp) -> Option<Ov
 }
 
 /// ID の Track の作業が終わっているか。保存の一覧はしまった Track を含まないので、ないものはしまわれている。
-fn track_id_over(state: &StoredState, id: &TrackId, since: Timestamp) -> Option<Over> {
+fn track_id_over(state: &Look<'_>, id: &TrackId, since: Timestamp) -> Option<Over> {
     match state.tracks.iter().find(|t| &t.id == id) {
         Some(track) => track_over(state, track, since),
         None => Some(Over::Archived),
     }
 }
 
+/// Track に開いた PR（Draft を含む）があるか。企画から外したリポジトリの PR は、保存の状態が開いたまま
+/// 変わらないので数えない。
+fn has_open_pr(state: &StoredState, track: &Track) -> bool {
+    let prs = track_prs(track, state);
+    state.works.iter().any(|w| {
+        w.work.project == track.project
+            && w.pr.as_ref().is_some_and(|pr| {
+                matches!(pr.state, PrState::Open | PrState::Draft)
+                    && prs.iter().any(|item| {
+                        item.number().0 == pr.number && same_repo(item.repo(), &w.work.repo)
+                    })
+            })
+            && !repo_left(state, &track.project, &w.work.repo)
+    })
+}
+
+/// 続きのある作業を途中で閉じないための [`track_over`]。Done でも、開いた PR が残っていれば終わっていない
+/// （止まったセッションを片付ける `settle.rs` と同じ見方）。
+fn settled_over(state: &Look<'_>, track: &Track, since: Timestamp) -> Option<Over> {
+    track_over(state, track, since).filter(|over| *over != Over::Done || !has_open_pr(state, track))
+}
+
 /// セッションに紐づく Track の作業が、すべて終わっているか。Track に紐づかなければ `None`。
-fn session_work_over(state: &StoredState, session: &SessionId, since: Timestamp) -> Option<Over> {
+fn session_work_over(state: &Look<'_>, session: &SessionId, since: Timestamp) -> Option<Over> {
     let mut over = None;
     for track in &state.tracks {
         if tracks::track_session_ids(track, &state.bindings).contains(session) {
-            over = Some(track_over(state, track, since)?);
+            over = Some(settled_over(state, track, since)?);
         }
     }
     let archived = state.bindings.iter().any(|b| {
@@ -138,7 +190,7 @@ fn session_work_over(state: &StoredState, session: &SessionId, since: Timestamp)
 }
 
 /// 作業（Issue）をつないだ Track が、すべて終わっているか。
-fn work_over(state: &StoredState, work: &WorkRef, since: Timestamp) -> Option<Over> {
+fn work_over(state: &Look<'_>, work: &WorkRef, since: Timestamp) -> Option<Over> {
     if repo_left(state, &work.project, &work.repo) {
         return Some(Over::RepoLeft);
     }
@@ -149,7 +201,7 @@ fn work_over(state: &StoredState, work: &WorkRef, since: Timestamp) -> Option<Ov
                 if item.number() == work.issue && same_repo(item.repo(), &work.repo))
         });
         if linked {
-            over = Some(track_over(state, track, since)?);
+            over = Some(settled_over(state, track, since)?);
         }
     }
     over
@@ -185,8 +237,16 @@ fn taken_over(state: &StoredState, session: &SessionId, since: Timestamp) -> boo
     })
 }
 
+/// セッションに紐づく Track に、作業中の列のものがあるか。
+fn in_progress(state: &StoredState, session: &SessionId) -> bool {
+    state.tracks.iter().any(|track| {
+        track.column == Column::InProgress
+            && tracks::track_session_ids(track, &state.bindings).contains(session)
+    })
+}
+
 /// セッションに答えを返す判断待ちで、返す先がもうないか、作業が終わっている理由。
-fn session_reason(state: &StoredState, item: &AttentionItem) -> Option<&'static str> {
+fn session_reason(state: &Look<'_>, item: &AttentionItem) -> Option<&'static str> {
     let id = item.session.as_ref()?;
     match state.sessions.iter().find(|s| &s.id == id) {
         None => Some("作業のセッションがもうない"),
@@ -197,7 +257,7 @@ fn session_reason(state: &StoredState, item: &AttentionItem) -> Option<&'static 
 
 /// bot の書き込みの承認で、許可する意味がもうない理由。始める Track の作業が終わったか、`dot_writes.rs` が
 /// 行うときに確かめることに当たって、許可しても断られるとき。読めない内容は `None`（閉じない）。
-fn write_reason(state: &StoredState, item: &AttentionItem) -> Option<&'static str> {
+fn write_reason(state: &Look<'_>, item: &AttentionItem) -> Option<&'static str> {
     let preview = &item.permission.as_ref()?.input_preview;
     let write: DotWrite = serde_json::from_str(preview).ok()?;
     let column = |id: &TrackId| state.tracks.iter().find(|t| &t.id == id).map(|t| t.column);
@@ -248,7 +308,7 @@ fn cloud_asker(id: &AttentionId) -> Option<TrackId> {
 }
 
 /// もう答えの要らない判断待ちなら、その理由（利用者に見せる）。まだ要るもの、分からないものは `None`。
-fn stale_reason(state: &StoredState, item: &AttentionItem, now: Timestamp) -> Option<String> {
+fn stale_reason(state: &Look<'_>, item: &AttentionItem, now: Timestamp) -> Option<String> {
     let id = &item.id;
     if item.status != AttentionStatus::Open {
         return None;
@@ -275,8 +335,10 @@ fn stale_reason(state: &StoredState, item: &AttentionItem, now: Timestamp) -> Op
         session_reason(state, item).or_else(|| {
             if taken_over(state, session, item.created_at) {
                 Some("同じ作業を別のセッションが続けている")
-            } else if item.created_at.secs_until(now) >= RESTART_ASK_KEEP_SECS {
-                Some("7日答えがなかった。セッションに送れば、いつでも再開できる")
+            } else if item.created_at.secs_until(now) >= RESTART_ASK_KEEP_SECS
+                && !in_progress(state, session)
+            {
+                Some("7日答えがなく、作業中でもない。セッションに送れば、いつでも再開できる")
             } else {
                 None
             }
@@ -340,11 +402,29 @@ fn find_stale(inner: &Inner, now: Timestamp) -> Vec<(AttentionItem, String)> {
             return Vec::new();
         }
     };
+    let was_open = |track: &TrackId, since: Timestamp| {
+        let Some(until) = Timestamp::from_unix_secs(now.unix_secs() + 1) else {
+            return false;
+        };
+        match inner.store.track_columns(since, until) {
+            Ok(rows) => rows
+                .iter()
+                .any(|row| &row.track == track && row.column != Column::Done),
+            Err(error) => {
+                eprintln!("deck-service: Track の列の記録を読めない: {error}");
+                false
+            }
+        }
+    };
+    let look = Look {
+        state: &state,
+        was_open: &was_open,
+    };
     state
         .open_attention
         .iter()
         .filter(|item| !inner.performed_dot_writes.contains(&item.id))
-        .filter_map(|item| Some((item.clone(), stale_reason(&state, item, now)?)))
+        .filter_map(|item| Some((item.clone(), stale_reason(&look, item, now)?)))
         .collect()
 }
 
@@ -513,7 +593,37 @@ mod tests {
     const RESTART: &str = "restart-perm:permission:s:1";
 
     fn reason(state: &StoredState, item: &AttentionItem) -> Option<String> {
-        stale_reason(state, item, at(120))
+        reason_at(state, item, at(120))
+    }
+
+    /// 列の記録は、どの Track も判断待ちを開いたときは Done でなかったものとする。
+    fn reason_at(state: &StoredState, item: &AttentionItem, now: Timestamp) -> Option<String> {
+        let look = Look {
+            state,
+            was_open: &|_, _| true,
+        };
+        stale_reason(&look, item, now)
+    }
+
+    fn work(number: u32, pr: u32, pr_state: PrState) -> WorkSummary {
+        WorkSummary {
+            outside_author: None,
+            triage: None,
+            work: work_ref(number),
+            title: "W".into(),
+            column: Column::InProgress,
+            priority: None,
+            tags: vec![],
+            pr: Some(PrRef {
+                number: pr,
+                url: String::new(),
+                state: pr_state,
+                head_sha: None,
+                ci: None,
+                origin: None,
+            }),
+            updated_at: None,
+        }
     }
 
     #[test]
@@ -522,24 +632,7 @@ mod tests {
         let item = ask(RESTART, Some("s"));
         assert_eq!(reason(&state, &item), None);
         // Refs の PR が merge されただけでは、続きがあるかもしれないので残す。
-        state.works.push(WorkSummary {
-            outside_author: None,
-            triage: None,
-            work: work_ref(1),
-            title: "W".into(),
-            column: Column::InProgress,
-            priority: None,
-            tags: vec![],
-            pr: Some(PrRef {
-                number: 10,
-                url: String::new(),
-                state: PrState::Merged,
-                head_sha: None,
-                ci: None,
-                origin: None,
-            }),
-            updated_at: None,
-        });
+        state.works.push(work(1, 10, PrState::Merged));
         assert_eq!(reason(&state, &item), None);
         // Todo に戻した作業も、まだ続けられる。
         state.tracks[0].column = Column::Todo;
@@ -568,6 +661,23 @@ mod tests {
         // 聞いたときにもう Done だった Track（開け直す作業）は、終わったことにしない。
         state.tracks[0].updated_at = at(-1);
         assert_eq!(reason(&state, &item), None);
+
+        // 更新は聞いたあとでも、列の記録で聞く前から Done なら（題やタグを変えただけなら）残す。
+        state.tracks[0].updated_at = at(60);
+        let look = Look {
+            state: &state,
+            was_open: &|_, _| false,
+        };
+        assert_eq!(stale_reason(&look, &item, at(120)), None);
+        // Done でも、開いた PR が残っていれば続きがある。
+        state.works = vec![work(1, 10, PrState::Draft)];
+        assert_eq!(reason(&state, &item), None);
+        state.works = vec![work(1, 10, PrState::Merged)];
+        assert!(reason(&state, &item).is_some());
+        // 外したリポジトリの PR は、開いたまま変わらないので数えない。
+        state.works = vec![work(1, 10, PrState::Open)];
+        state.projects = vec![project(&["new"])];
+        assert!(reason(&state, &item).is_some());
 
         // しまった Track は、保存の一覧に出ない。
         let mut state = stopped();
@@ -598,6 +708,12 @@ mod tests {
         let mut state = stopped();
         state.projects = vec![project(&["new"])];
         assert!(reason(&state, &item).unwrap().contains("外したリポジトリ"));
+        // 別の企画へ移しただけのリポジトリは、そちらの取得で新しくなり続ける。
+        let mut other = project(&["R"]);
+        other.id = ProjectId("q".into());
+        state.projects.push(other);
+        assert_eq!(reason(&state, &item), None);
+        state.projects.pop();
         // 今のリポジトリの Issue も1つつないでいれば、終わったことにしない。
         state.tracks[0].links.push(issue("NEW", 5));
         assert_eq!(reason(&state, &item), None);
@@ -635,16 +751,22 @@ mod tests {
 
     #[test]
     fn a_resume_ask_nobody_answers_closes_after_a_week() {
-        let state = stopped();
+        let mut state = stopped();
         let item = ask(RESTART, Some("s"));
-        let after = |secs| stale_reason(&state, &item, at(secs));
-        assert_eq!(after(RESTART_ASK_KEEP_SECS - 1), None);
-        assert!(after(RESTART_ASK_KEEP_SECS).unwrap().contains("再開できる"));
+        let after = |state: &StoredState, secs| reason_at(state, &item, at(secs));
+        // 作業中の Track の分は、答えるまで残す（閉じると、利用者が決めていない再開を bot に勧めてしまう）。
+        assert_eq!(after(&state, RESTART_ASK_KEEP_SECS * 9), None);
+        for column in [Column::Todo, Column::Preview] {
+            state.tracks[0].column = column;
+            assert_eq!(after(&state, RESTART_ASK_KEEP_SECS - 1), None);
+            let closed = after(&state, RESTART_ASK_KEEP_SECS).unwrap();
+            assert!(closed.contains("再開できる"), "{column:?}");
+        }
         // フックの承認は、作業が続いていれば何日でも待つ。
         let hook = ask("worktree-hook:s:abc", Some("s"));
         assert!(worktree_hooks::is_hook_ask(&hook.id));
         assert_eq!(
-            stale_reason(&state, &hook, at(RESTART_ASK_KEEP_SECS * 9)),
+            reason_at(&state, &hook, at(RESTART_ASK_KEEP_SECS * 9)),
             None
         );
     }
@@ -663,16 +785,12 @@ mod tests {
             "overlap-pair:1",
             "unknown:1",
         ] {
-            assert_eq!(
-                stale_reason(&state, &ask(id, Some("s")), late),
-                None,
-                "{id}"
-            );
+            assert_eq!(reason_at(&state, &ask(id, Some("s")), late), None, "{id}");
         }
         // もう閉じたものには触らない。
         let mut closed = ask(RESTART, Some("s"));
         closed.status = AttentionStatus::Answered;
-        assert_eq!(stale_reason(&state, &closed, late), None);
+        assert_eq!(reason_at(&state, &closed, late), None);
     }
 
     #[test]
@@ -699,6 +817,9 @@ mod tests {
         assert_eq!(reason(&state, &item), None);
         state.tracks[0].column = Column::Done;
         assert!(reason(&state, &item).is_some());
+        state.works = vec![work(1, 7, PrState::Open)];
+        assert_eq!(reason(&state, &item), None, "PR が開いていれば続きを選べる");
+        state.works.clear();
         // Track のない作業は決めない。企画から外したリポジトリの作業は閉じる。
         state.tracks.clear();
         assert_eq!(reason(&state, &item), None);
@@ -781,24 +902,7 @@ mod tests {
             (PrState::Merged, true),
             (PrState::Closed, true),
         ] {
-            state.works = vec![WorkSummary {
-                outside_author: None,
-                triage: None,
-                work: work_ref(1),
-                title: "W".into(),
-                column: Column::InProgress,
-                priority: None,
-                tags: vec![],
-                pr: Some(PrRef {
-                    number: 10,
-                    url: String::new(),
-                    state: pr_state,
-                    head_sha: None,
-                    ci: None,
-                    origin: None,
-                }),
-                updated_at: None,
-            }];
+            state.works = vec![work(1, 10, pr_state)];
             assert_eq!(reason(&state, &item).is_some(), closes, "{pr_state:?}");
         }
     }

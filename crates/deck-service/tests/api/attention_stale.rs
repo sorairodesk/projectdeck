@@ -83,23 +83,24 @@ async fn the_card_mark_goes_away_with_the_finished_work_and_stays_for_the_rest()
     assert_eq!(h.state().await.rev, rev);
 }
 
-/// 前の版が残した古い再開の確認は、入れ替えたあとの最初の回で、理由を残して閉じる。セッションはそのままで、
-/// 送れば再開できる。
+/// 前の版が残した古い再開の確認は、作業中でない Track の分なら、入れ替えたあとの最初の回で、理由を残して
+/// 閉じる。セッションはそのままで、送れば再開できる。作業中の Track の分は、答えるまで残し、bot に再開を
+/// 勧めない。
 #[tokio::test]
 async fn an_old_resume_ask_from_a_previous_version_closes_on_the_first_round() {
     let h = harness();
     let first = card_of(&h.state().await, 1).track.id;
     let second = card_of(&h.state().await, 2).track.id;
-    move_to(&h, &first, Column::InProgress, "w1").await;
+    move_to(&h, &first, Column::Preview, "w1").await;
     move_to(&h, &second, Column::InProgress, "w2").await;
     h.emit(left_over("old", &first, at(T0 - 8 * DAY)));
-    h.emit(left_over("new", &second, at(T0 - DAY)));
+    h.emit(left_over("new", &second, at(T0 - 8 * DAY)));
     h.service.tick_coordinators();
     let state = h.state().await;
     let open: Vec<&str> = state.attention.iter().map(|a| a.id.0.as_str()).collect();
     assert_eq!(open, ["restart-perm:permission:new:1"]);
     let gone = closed(&h, "restart-perm:permission:old:1").await;
-    assert!(summary(&gone).contains("7日答えがなかった"), "{gone:?}");
+    assert!(summary(&gone).contains("7日答えがなく"), "{gone:?}");
     let kept = state.sessions.iter().find(|s| s.id.0 == "old").unwrap();
     assert_eq!(kept.state, SessionState::Unknown);
     let path = "/v2/sessions/old/messages";
@@ -211,6 +212,111 @@ async fn a_stall_notice_moves_to_the_work_that_is_still_stalled() {
     h.advance(5 * 60);
     h.service.watch_stalls().unwrap();
     assert!(stalls(&h.state().await).is_empty());
+}
+
+/// 止まったままの作業の題を変えても、Issue をつなぎ足しても、止まりの知らせは閉じない（一度閉じると、
+/// 知らせた鍵が残っているので出し直されない）。
+#[tokio::test]
+async fn renaming_a_stalled_track_keeps_its_notice() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    h.works.lock().unwrap().works[0].pr = Some(PrRef {
+        head_sha: Some("aaaaaaaaa".into()),
+        ci: Some(CiState::Passed),
+        ..pr(PrState::Open)
+    });
+    h.service.poll_works().unwrap();
+    h.service.watch_stalls().unwrap();
+    h.advance(60 * 60);
+    h.service.watch_stalls().unwrap();
+    keeps_its_notice_when_renamed(&h, 1, "stall:pr:").await;
+}
+
+/// 作業中のまま取り残された Track の知らせも同じ。
+#[tokio::test]
+async fn renaming_a_left_track_keeps_its_notice() {
+    let h = harness();
+    let track = card_of(&h.state().await, 1).track.id;
+    move_to(&h, &track, Column::InProgress, "w").await;
+    let mut events = left_over("s1", &track, at(T0));
+    events.truncate(2);
+    h.emit(events);
+    for _ in 0..8 {
+        h.service.watch_stalls().unwrap();
+        h.advance(5 * 60);
+    }
+    keeps_its_notice_when_renamed(&h, 1, "stall:left:").await;
+}
+
+async fn keeps_its_notice_when_renamed(h: &Harness, number: u32, head: &str) {
+    let open = |state: &StateSnapshot| -> Vec<AttentionId> {
+        let ids = state.attention.iter().map(|a| a.id.clone());
+        ids.filter(|id| id.0.starts_with(head)).collect()
+    };
+    let state = h.state().await;
+    let before = open(&state);
+    assert_eq!(before.len(), 1, "{:?}", state.attention);
+    let track = card_of(&state, number).track.id;
+    let change = UpdateTrackRequest {
+        title: Some("fix: 新しい題".into()),
+        ..track_change("t")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &change).await).await;
+    for _ in 0..3 {
+        h.advance(5 * 60);
+        h.service.watch_stalls().unwrap();
+        assert_eq!(open(&h.state().await), before);
+    }
+}
+
+/// 聞いたときにもう Done だった Track のタグを変えただけでは、終わったことにしない。
+#[tokio::test]
+async fn editing_a_track_that_was_already_done_keeps_the_ask() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Manual, "m").await;
+    let track = card_of(&h.state().await, 1).track.id;
+    move_to(&h, &track, Column::Done, "d").await;
+    h.advance(60);
+    let start = serde_json::json!({ "track": track.0, "prompt": "続きを実装して" });
+    written(&app, "start_track_session", start).await;
+    h.advance(60);
+    let change = UpdateTrackRequest {
+        tags: Some(vec![Tag("x".into())]),
+        ..track_change("g")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &change).await).await;
+    h.service.tick_coordinators();
+    assert_eq!(h.state().await.attention.len(), 1);
+    // 開け直して、もう一度 Done にすれば閉じる。
+    move_to(&h, &track, Column::InProgress, "w").await;
+    h.service.tick_coordinators();
+    assert_eq!(h.state().await.attention.len(), 1);
+    h.advance(60);
+    move_to(&h, &track, Column::Done, "d2").await;
+    h.service.tick_coordinators();
+    assert!(h.state().await.attention.is_empty());
+}
+
+/// 終わったセッションへの送信は、承認を頼む前に断る（開いてすぐ閉じるのを繰り返さない）。
+#[tokio::test]
+async fn sending_to_an_ended_session_is_refused_before_asking() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Manual, "m").await;
+    let track = card_of(&h.state().await, 1).track.id;
+    let mut ended = session("e1", SessionState::Done);
+    ended.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
+    ended.role = Some(SessionRole::Work);
+    h.emit(vec![
+        DeckEvent::SessionUpdated(ended),
+        DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Track(track),
+            session: SessionId("e1".into()),
+        }),
+    ]);
+    let args = serde_json::json!({ "session": "e1", "text": "続けて" });
+    let (failed, told) = tool(&app, "project-p", "send_to_session", args).await;
+    assert!(failed);
+    assert!(told.contains("終わっていて再開できない"), "{told}");
+    assert!(h.state().await.attention.is_empty());
 }
 
 /// 企画から外したリポジトリの PR は、保存に「開いたまま・CI 成功」が残っていても、止まりとして知らせない。
