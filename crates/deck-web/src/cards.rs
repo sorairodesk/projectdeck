@@ -17,6 +17,7 @@ use crate::kind::kind_labels;
 use crate::markdown::safe_href;
 use crate::pulse::Pulse;
 use crate::route;
+use crate::sort::SmallSort;
 
 /// 企画1つ分のプレート（Deck の上の層）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -209,7 +210,7 @@ pub fn idea_slides(snapshot: &StateSnapshot, project: &str) -> Vec<IdeaSlide> {
                 .is_some_and(|i| i.held_until.is_some())
         })
         .collect();
-    cards.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+    cards.small_sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
     cards
         .into_iter()
         .filter_map(|card| {
@@ -1092,7 +1093,7 @@ pub fn board_except(snapshot: &StateSnapshot, hidden: Hidden, pinned: Pinned) ->
 /// 企画の並び（#172）。ピン留めした企画を最上部に置き、そのあと（ピン留めした企画どうしも）色相環の順
 /// （色相の小さい順）に並べる。スマホの縦の並びで、上から下へ色相が滑らかに移る。色相が同じなら名前、ID の順。
 pub fn sort_projects(cards: &mut [ProjectCard]) {
-    cards.sort_by(|a, b| {
+    cards.small_sort_by(|a, b| {
         (!a.pinned, a.hue, &a.name, &a.id).cmp(&(!b.pinned, b.hue, &b.name, &b.id))
     });
 }
@@ -1110,7 +1111,7 @@ pub fn project_attention(
     let mut items: Vec<&AttentionItem> = open_attention(snapshot, |w| &w.project == project)
         .filter(|a| !hidden(a))
         .collect();
-    items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    items.small_sort_by_key(|a| std::cmp::Reverse(a.created_at));
     items
         .into_iter()
         .take(limit)
@@ -1382,7 +1383,7 @@ pub fn outside_issues(snapshot: &StateSnapshot, project: &str) -> Vec<OutsideIss
             })
         })
         .collect();
-    list.sort_by(|a, b| b.number.cmp(&a.number).then_with(|| a.key.cmp(&b.key)));
+    list.small_sort_by(|a, b| b.number.cmp(&a.number).then_with(|| a.key.cmp(&b.key)));
     list
 }
 
@@ -1394,7 +1395,7 @@ pub fn order_choices(snapshot: &StateSnapshot, project: &str, track: &str) -> Ve
         .filter(|c| c.track.project.0 == project && c.track.id.0 != track)
         .collect();
     let place = |column: Column| ALL_COLUMNS.iter().position(|c| *c == column);
-    cards.sort_by(|a, b| {
+    cards.small_sort_by(|a, b| {
         (place(a.track.column), &a.sort_key).cmp(&(place(b.track.column), &b.sort_key))
     });
     cards
@@ -1421,7 +1422,7 @@ pub fn board_cards(
         .iter()
         .filter(|c| c.track.project.0 == project && c.track.column == column)
         .collect();
-    cards.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+    cards.small_sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
     cards
         .into_iter()
         .map(|c| board_card(snapshot, c, now, live))
@@ -1471,7 +1472,7 @@ pub fn review_lines(snapshot: &StateSnapshot, project: &str) -> Vec<ReviewLine> 
         .collect();
     let finished =
         |r: &PrReview| matches!(r.state, PrReviewState::Enqueued | PrReviewState::Closed);
-    reviews.sort_by_key(|r| (finished(r), std::cmp::Reverse(r.updated_at)));
+    reviews.small_sort_by_key(|r| (finished(r), std::cmp::Reverse(r.updated_at)));
     reviews
         .into_iter()
         .map(|r| {
@@ -1533,7 +1534,7 @@ pub fn queue_lines(snapshot: &StateSnapshot, project: &str) -> Vec<QueueLine> {
         .copied()
         .filter(|e| e.state == MergeQueueState::Waiting)
         .collect();
-    waiting.sort_by_key(|e| (e.pr.repo().clone(), e.position));
+    waiting.small_sort_by_key(|e| (e.pr.repo().clone(), e.position));
     let mut going: Vec<&MergeQueueEntry> = entries
         .iter()
         .copied()
@@ -1544,7 +1545,7 @@ pub fn queue_lines(snapshot: &StateSnapshot, project: &str) -> Vec<QueueLine> {
             )
         })
         .collect();
-    going.sort_by_key(|e| std::cmp::Reverse(e.updated_at));
+    going.small_sort_by_key(|e| std::cmp::Reverse(e.updated_at));
     let mut finished: Vec<&MergeQueueEntry> = entries
         .iter()
         .copied()
@@ -1555,7 +1556,7 @@ pub fn queue_lines(snapshot: &StateSnapshot, project: &str) -> Vec<QueueLine> {
             )
         })
         .collect();
-    finished.sort_by_key(|e| std::cmp::Reverse(e.updated_at));
+    finished.small_sort_by_key(|e| std::cmp::Reverse(e.updated_at));
     finished.truncate(QUEUE_FINISHED_LINES);
     let line = |entry: &MergeQueueEntry, index: u32| QueueLine {
         id: entry.id.clone(),

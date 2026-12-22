@@ -18,6 +18,7 @@ use deck_api::{
 use leptos::prelude::*;
 
 use crate::browser;
+use crate::sort::SmallSort;
 use crate::sync::Shared;
 use crate::unread::{self, Before, Key, NewAt, ReadMarks, SaidIndex};
 use crate::view::minute;
@@ -270,7 +271,7 @@ pub fn install(shared: Shared) {
         shared.snapshot.with(|s| {
             s.as_ref().filter(|_| live).map(|s| {
                 let mut ids: Vec<String> = s.sessions.iter().map(|x| x.id.0.clone()).collect();
-                ids.sort();
+                ids.small_sort();
                 ids
             })
         })
