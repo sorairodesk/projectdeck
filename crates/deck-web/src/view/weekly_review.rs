@@ -5,7 +5,6 @@
 //! 判断待ちを1枚に並べる。いちばん上には、前の週に
 //! 残っていたものの今（「前の週から」、#230 の次の段）を出す。文と数は [`crate::weekly_review`]。
 
-use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
 use deck_api::{
     ProjectId, Timestamp, WeeklyDecision, WeeklyIncident, WeeklyPicks, WeeklyReview, WeeklyTrack,
 };
@@ -16,6 +15,7 @@ use crate::markdown::safe_external;
 use crate::route;
 use crate::sync::Shared;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::{local_time, utc_offset_secs};
 use crate::weekly_review::{self as review, Count};
 

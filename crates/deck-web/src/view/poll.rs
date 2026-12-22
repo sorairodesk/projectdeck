@@ -1,6 +1,5 @@
 //! 時間をおいて取り直す値（サービスの PC の負荷など）。
 
-use crate::view::small::spawn_local;
 use std::cell::Cell;
 use std::future::Future;
 use std::rc::Rc;
@@ -13,6 +12,7 @@ use leptos::prelude::*;
 use crate::base::ClientError;
 use crate::client;
 use crate::view::load::{Loaded, load};
+use crate::view::small::spawn_local;
 use crate::view::time::now;
 
 /// 時刻を進め、取り直すかを見る間隔。

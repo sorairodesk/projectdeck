@@ -4,7 +4,6 @@
 //! 「要素を選ぶ」のあいだだけ押したことを受け取り、1つ選んだら終わる。知らせの読み方と文は
 //! [`crate::preview_inspect`]。
 
-use crate::view::small::{click_fn, effect, spawn_local};
 use deck_api::{PreviewSource, ResolvePreviewSourceRequest, SessionId, TrackId};
 use leptos::ev;
 use leptos::html::{Div, Iframe, Pre};
@@ -17,6 +16,7 @@ use crate::highlight;
 use crate::preview_inspect::{self as inspect, FromApp, Picked, Place, Row};
 use crate::view::composer::ComposerSlot;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{click_fn, effect, spawn_local};
 
 /// 「選ぶ」と言ってから、返事がなければ「選べない」と出すまで。
 const REPLY_MS: i32 = 3000;

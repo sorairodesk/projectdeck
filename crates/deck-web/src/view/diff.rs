@@ -12,7 +12,6 @@
 //! コメントは、パスと行番号で引く表（[`Memo`]）から行ごとに引き、開いている行は [`Selector`] で
 //! その行だけに知らせる。
 
-use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -28,6 +27,7 @@ use crate::highlight::{self, Tok};
 use crate::review::{Comment, LineSide, NewComment, Review, cut_graphemes};
 use crate::sort::SmallSort;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 
 /// この行数より多いファイルは、畳んだまま出す。
 const OPEN_FILE_LINES: usize = 400;

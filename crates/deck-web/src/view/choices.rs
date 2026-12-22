@@ -6,11 +6,11 @@
 //!
 //! 会話の中の選択肢の解析は [`crate::choices`] が行い、本文のほかの部分は Markdown に渡す。
 
-use crate::view::small::click_fn;
 use leptos::prelude::*;
 
 use crate::choices::{self, Choice, Segment};
 use crate::view::markdown::markdown_view;
+use crate::view::small::click_fn;
 
 /// 会話の中の選択肢を押して答えるための、発言ごとの文脈。
 /// 無いところでは、選択肢の囲みも含めてそのまま Markdown として描く。

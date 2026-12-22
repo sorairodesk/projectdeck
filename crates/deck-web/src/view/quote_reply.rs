@@ -3,12 +3,12 @@
 //! 引用して返すは、発言の先頭の数行を Markdown の引用にして、その会話の入力欄へ入れる軽い応答。
 //! 腰を据えて別の話に分けるときは、スレッドを作る（[`crate::view::start_thread`]）。
 
-use crate::view::small::click_fn;
 use leptos::prelude::*;
 
 use crate::composer::{InsertAt, InsertShape};
 use crate::quote_reply::{quote_reply, source};
 use crate::view::composer::ComposerSlot;
+use crate::view::small::click_fn;
 
 /// 発言の本文から引用を作り、引ける行があれば引用して返すボタンを返す（空白やコードの囲みだけの
 /// 発言では出さない）。引用は発言を並べるときに1度だけ作り、本文は持たない。

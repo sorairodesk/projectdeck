@@ -1,12 +1,12 @@
 //! 画面をまたいで使う小さい部品。形は egui の deck-ui の `widgets.rs` に合わせる。
 //! 見た目の値は style.css のクラスが tokens.cssから取る。画面では値を書かず、ここの部品かクラスを使う。
 
-use crate::view::small::Show;
 use leptos::prelude::*;
 
 use deck_api::Priority;
 
 use crate::cards::{priority_label, tag_class};
+use crate::view::small::Show;
 
 /// 列の見出し。色の丸と名前と件数、その下に色の線（deck-ui の `column_heading`）。
 /// 色は `class`（`col-todo` など）で選ぶ。

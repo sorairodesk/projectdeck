@@ -3,7 +3,6 @@
 //!
 //! 記録は Deck が起動したセッションにだけある。見ているだけのセッションでは何も出さない。
 
-use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
 use std::collections::HashMap;
 
 use deck_api::{ProjectId, SessionId, StateSnapshot, TraceList};
@@ -14,6 +13,7 @@ use crate::client;
 use crate::subagents::{self, AgentNode};
 use crate::trace::{self, SpanFilter, SpanRow, TraceRow, TurnView};
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
 
 /// 1回に読むターンの数。

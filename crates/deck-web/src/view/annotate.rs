@@ -4,7 +4,6 @@
 //! 決めると、番号を描き込んだ画像（[`render`]）を作って呼び出し元へ返す。元の画像はそのまま残し、
 //! もう一度開くと元の画像と前の注釈から描き直せる。
 
-use crate::view::small::{change_fn, click_fn, memo};
 use leptos::prelude::*;
 use wasm_bindgen::{JsCast as _, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
@@ -13,6 +12,7 @@ use web_sys::{Blob, CanvasRenderingContext2d, HtmlCanvasElement, HtmlImageElemen
 use crate::annotate::{
     MAX_MARKS, MAX_NOTE_CHARS, Mark, Point, Tool, arrow_wings, badge_radius, stroke_width, to_image,
 };
+use crate::view::small::{change_fn, click_fn, memo};
 
 /// 注釈の色。どんな画面の上でも目立つ赤に、白い縁を付ける。
 const MARK_COLOR: &str = "#e5484d";

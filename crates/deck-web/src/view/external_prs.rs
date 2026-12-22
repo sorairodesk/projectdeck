@@ -3,7 +3,6 @@
 //! 題は飾りのない文字で出し、リンク先は GitHub の PR だけにする。取り込む操作は、起きることを出して
 //! 確かめてから行う。
 
-use crate::view::small::{click_fn, memo, spawn_local};
 use deck_api::{ExternalPrList, GitHubItem, IdempotencyKey, ProjectId};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast as _;
@@ -13,6 +12,7 @@ use crate::external_prs::{self as logic, Row};
 use crate::sync::Shared;
 use crate::view::load::load;
 use crate::view::minute;
+use crate::view::small::{click_fn, memo, spawn_local};
 
 /// 取り込む操作。
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -1,12 +1,12 @@
 //! 見た目（配色 #168、文字の大きさ・コードのフォント #265、表示の密度 #238）の、この端末の設定の欄。決め事は
 //! [`crate::theme`]。下に、指の操作の一覧（#264、[`crate::view::gestures`]）を続ける。
 
-use crate::view::small::change_fn;
 use leptos::prelude::*;
 
 use crate::browser;
 use crate::theme::{self, CodeFont, Density, TextSize, ThemeChoice};
 use crate::view::gestures::GestureSettings;
+use crate::view::small::change_fn;
 
 /// 「この端末の設定」に置く、配色・文字の大きさ・コードのフォント・表示の密度の選び方。選ぶとすぐに当たり、
 /// この端末にだけ残る。

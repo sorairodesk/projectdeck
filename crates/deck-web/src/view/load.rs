@@ -1,6 +1,5 @@
 //! 取って、信号に入れる。取り直しの途中も、前回の値を残す。
 
-use crate::view::small::{effect, spawn_local};
 use std::cell::Cell;
 use std::future::Future;
 use std::rc::Rc;
@@ -8,6 +7,7 @@ use std::rc::Rc;
 use leptos::prelude::*;
 
 use crate::base::ClientError;
+use crate::view::small::{effect, spawn_local};
 
 /// 取った値と、直近の失敗。失敗しても値は消さない。
 pub struct Loaded<T: Send + Sync + 'static> {

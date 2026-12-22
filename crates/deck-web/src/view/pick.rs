@@ -8,7 +8,6 @@
 //! ボタンからは入らず、Alt+Shift+P だけで出入りする。WASM を分けるビルドでは別の WASM に置き、
 //! 最初の画面を出したあとに読んで取り付ける（#520）。
 
-use crate::view::small::{Show, click_fn, effect};
 use deck_api::ProjectId;
 use deck_pick::{Options, Picker};
 use leptos::prelude::*;
@@ -17,6 +16,7 @@ use wasm_bindgen::JsValue;
 
 use crate::route::{self, Page};
 use crate::sync::Shared;
+use crate::view::small::{Show, click_fn, effect};
 
 /// ボタンと取り付け先、bot の画面で共有する状態。
 #[derive(Clone, Copy)]

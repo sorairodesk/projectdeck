@@ -2,13 +2,13 @@
 //! 新しい作業用のセッションはその Mac の Claude で動く。携帯の印は「使っていいよ」の合図で、
 //! 立っている間、統括 dot は承認を待たずに作業を始めてよい。
 
-use crate::view::small::{For, Show, change_fn, spawn_local};
 use deck_api::{Device, DeviceKind, DeviceList, HostId};
 use leptos::prelude::*;
 
 use crate::client;
 use crate::view::load::load;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{For, Show, change_fn, spawn_local};
 
 /// 画面に出す、端末の説明。
 fn caption(device: &Device) -> &'static str {

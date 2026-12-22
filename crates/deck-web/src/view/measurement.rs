@@ -7,7 +7,6 @@
 //! 候補ごとの結果は、欄を開いたときに読む（看板を開くたびには読まない）。結果の契約の写しを今の契約と
 //! 比べるので、契約の一覧も一緒に読み直す。
 
-use crate::view::small::{change_fn, click_fn, memo, spawn_local};
 use deck_api::{
     AttachedMeasurement, AttentionStatus, MeasurementResult, MeasurementResultList,
     MeasurementTarget,
@@ -17,6 +16,7 @@ use leptos::prelude::*;
 use crate::client;
 use crate::measurement::{self as m, ContractForm};
 use crate::route;
+use crate::view::small::{change_fn, click_fn, memo, spawn_local};
 use crate::view::time::local_time;
 
 /// 付いている契約の一覧。読み終わるまでは `None`。読めなかったときは理由。

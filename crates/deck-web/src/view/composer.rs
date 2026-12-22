@@ -16,7 +16,6 @@
 //! （[`InsertMenu`]、コードの囲み・引用）は、選んだ文に記号を付ける [`Draft::mark`] を、定型文の札は
 //! [`Draft::quick_reply`] を使う。
 
-use crate::view::small::{Show, change_fn, click_fn, effect};
 use std::ops::Range;
 
 use leptos::html::Textarea;
@@ -41,6 +40,7 @@ use crate::view::icons::send_icon;
 use crate::view::insert_menu::InsertMenu;
 use crate::view::markdown::markdown_view;
 use crate::view::session::PaneScroll;
+use crate::view::small::{Show, change_fn, click_fn, effect};
 
 /// 1つの会話の、書きかけの文と添える写真。
 ///

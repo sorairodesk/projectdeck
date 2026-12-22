@@ -3,7 +3,6 @@
 //! 今のセッションの発言と返答の途中経過は、セッションの画面と同じ [`crate::chat::Chat`] が持つ。
 //! 定期整理より前のセッションの発言は、その前に並べる。dot の判断待ちは会話の下に出し、そこで答える。
 
-use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use deck_api::{ChannelRef, CoordinatorId, Detail, ProjectId, SessionId, SessionState};
 use leptos::prelude::*;
 
@@ -23,6 +22,7 @@ use crate::view::dot::ask::{ChoicePanel, body_view};
 use crate::view::load::load;
 use crate::view::markdown::markdown_view;
 use crate::view::session::{Message, PaneScroll, QuietGroup, follow_bottom, scroll_to_bottom_in};
+use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use crate::view::unread::{self as reads, EarlierNew, NewBreak};
 
 #[component]

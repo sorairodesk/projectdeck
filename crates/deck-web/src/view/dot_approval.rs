@@ -1,7 +1,6 @@
 //! 企画の dot の書き込みの、承認の設定。種類ごとに「手動」にするかを選ぶ（新しい企画では、作業を始める操作と
 //! セッションに送る操作が、サービスの既定で「手動」になる）。
 
-use crate::view::small::{change_fn, memo, spawn_local};
 use deck_api::{ApprovalMode, DotWriteKind, ProjectId, SetDotApprovalRequest};
 use leptos::prelude::*;
 
@@ -9,6 +8,7 @@ use crate::client;
 use crate::sync::Shared;
 use crate::view::load::load;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{change_fn, memo, spawn_local};
 
 /// 「使っていいよ」が ON の間に、手動にしていても承認を待たずに行う操作（`dot_writes.rs` が承認を飛ばす）。
 const GO_AHEAD_SKIPS: DotWriteKind = DotWriteKind::StartSession;

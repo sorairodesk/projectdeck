@@ -3,7 +3,6 @@
 //! 付けるかどうかを出すだけにする。答えのない重い判断待ちを知らせ直す間隔と回数と、知らせ直した回の
 //! 履歴（#237）もここに出す。
 
-use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
 use deck_api::{
     NotificationAttempt, NotificationSettings, RENOTIFY_AFTER_MINUTES_MAX,
     RENOTIFY_AFTER_MINUTES_MIN, RENOTIFY_MAX_LIMIT, RenotifyLog, SetNotificationSettingsRequest,
@@ -13,6 +12,7 @@ use leptos::prelude::*;
 use crate::client;
 use crate::notifications::{self, NotificationForm, RENOTIFY_LOG_PAGE, RenotifyRow};
 use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle};
+use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
 use crate::view::time::local_time;
 
 #[component]

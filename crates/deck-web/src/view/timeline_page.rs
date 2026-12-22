@@ -3,7 +3,6 @@
 //! 新しい行はストリームで届くものを足すので、出来事のたびには取り直さない。全体を取り直した
 //! （途中が抜けた）ときだけ取り直し、省通信の間は利用者の操作を待つ。
 
-use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use deck_api::{ProjectId, TimelineEntry};
 use leptos::prelude::*;
 
@@ -12,6 +11,7 @@ use crate::route;
 use crate::sync::Shared;
 use crate::timeline::Timeline;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use crate::view::time::local_time;
 use crate::view::weekly_review::WeeklyReviewView;
 

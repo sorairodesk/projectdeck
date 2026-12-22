@@ -1,6 +1,5 @@
 //! 企画の種類のタグの付け外し。1つ切り替えるたびにサービスへ保存し、画面は返ってきた値を出す。
 
-use crate::view::small::{change_fn, spawn_local};
 use deck_api::{ProjectId, ProjectKind};
 use leptos::prelude::*;
 use web_sys::{Event, HtmlInputElement};
@@ -9,6 +8,7 @@ use crate::client;
 use crate::deck;
 use crate::kind::with_kind;
 use crate::sync::Shared;
+use crate::view::small::{change_fn, spawn_local};
 
 #[component]
 pub fn KindPanel(

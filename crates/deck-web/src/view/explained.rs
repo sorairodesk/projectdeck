@@ -3,7 +3,6 @@
 //! 古い版・版 ID なしの断りは、提示し直して見せ直す。書きかけの答えと直前のエラーの文は [`drafts`] が
 //! 欄の外に持つので、見せ直しても（判断待ちの行が届き直して欄ごと作り直されても）消えない。
 
-use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
 use deck_api::{
     AttentionId, AttentionItem, AttentionKind, DecisionPresentation, DecisionReason,
     DecisionReasonCode, ExplainedAnswerRequest, IdempotencyKey,
@@ -12,6 +11,7 @@ use leptos::prelude::*;
 
 use crate::explained::{self, Draft, Drafts, ExplainedView, Picked, Presented};
 use crate::view::answer::{EditFold, edit_fold, receipt_for};
+use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
 use crate::{client, snooze};
 

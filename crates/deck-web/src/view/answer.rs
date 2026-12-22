@@ -30,7 +30,6 @@
 //!   送り直しは同じ鍵で送り、二重に答えない。要求を受け付けなかったとき（400 など）は送り直しても同じなので、
 //!   理由だけ出す。
 
-use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
 use std::cell::Cell;
 use std::collections::HashSet;
 
@@ -43,6 +42,7 @@ use leptos::prelude::*;
 use crate::answer::{self, Dropped, Hold, Holds, Notice, Outcome, SentAnswer};
 use crate::view::choices::{ChoiceButtons, ChoiceItem};
 use crate::view::explained::{self, ExplainedGate};
+use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
 use crate::{browser, client};
 

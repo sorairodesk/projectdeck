@@ -1,6 +1,5 @@
 //! Idea の画面のうち、Issue の下書きの欄と、企画ごとの自動の設定。
 
-use crate::view::small::{change_fn, memo, spawn_local};
 use std::collections::BTreeMap;
 
 use deck_api::{ApprovalMode, IssueText, ProjectId};
@@ -11,6 +10,7 @@ use web_sys::HtmlInputElement;
 use crate::client;
 use crate::idea_draft::{self, DraftEdit};
 use crate::sync::Shared;
+use crate::view::small::{change_fn, memo, spawn_local};
 
 /// 下書きの題と本文の欄。直した内容は `edits` に Idea の ID で残し、画面を切り替えても消さない。
 #[component]

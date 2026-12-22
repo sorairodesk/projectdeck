@@ -4,7 +4,6 @@
 //! 変えない（既定は開いておき、通信量を抑える切り替えなどがすぐ見えるようにする。#314・#369）。
 //! スマホ幅では左の欄を畳み、下のタブ（Deck・判断待ち・Idea・全体の流れ・Agent・その他）にする（#330）。
 
-use crate::view::small::{For, Show, click_fn, effect, memo};
 use deck_api::ProjectId;
 use leptos::prelude::*;
 
@@ -24,6 +23,7 @@ use crate::view::minute;
 use crate::view::parts::{IconSize, ProjectIcon};
 use crate::view::pins;
 use crate::view::saver::SaverSwitch;
+use crate::view::small::{For, Show, click_fn, effect, memo};
 use crate::view::snooze as snoozing;
 use crate::view::theme::ThemeSwitch;
 use crate::view::time::{now, utc_offset_secs};

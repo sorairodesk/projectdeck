@@ -1,6 +1,5 @@
 //! 企画の設定の画面に置く、mod（UI pick）の設定の欄。設定を取って出し、保存で置き換える。
 
-use crate::view::small::{For, Show, change_fn, click_fn, spawn_local};
 use deck_api::ProjectId;
 use leptos::prelude::*;
 
@@ -8,6 +7,7 @@ use crate::client;
 use crate::mods::{UiPickForm, UrlRow};
 use crate::view::parts::{Loading, Notice, NoticeKind};
 use crate::view::pick::Pick;
+use crate::view::small::{For, Show, change_fn, click_fn, spawn_local};
 
 #[component]
 pub fn ModSettings(project: ProjectId, pick: Pick) -> impl IntoView {

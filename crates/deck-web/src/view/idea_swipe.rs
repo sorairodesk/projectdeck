@@ -12,7 +12,6 @@
 //! Mac のトラックパッドの2本指の横スワイプは、横の wheel として受ける。マウスのドラッグは文を選ぶ
 //! ためのものなので、スワイプとして受けない（キーとボタンで決める）。
 
-use crate::view::small::{Show, click_fn, effect, memo, spawn_local};
 use std::sync::{Arc, Mutex};
 
 use deck_api::{Column, TrackId, TriageDecision, TriageDecline, TriageHold};
@@ -30,6 +29,7 @@ use crate::view::idea_consult::IdeaConsultButton;
 use crate::view::idea_triage::{day_after, day_start};
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{Show, click_fn, effect, memo, spawn_local};
 
 /// 見送りを Issue に書くまで待つ時間（ミリ秒）。この間は取り消せる。
 const DECLINE_DELAY_MS: i32 = 5000;

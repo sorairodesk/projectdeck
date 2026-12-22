@@ -6,7 +6,6 @@
 //! 開いたまま残し、何件送れて何件送れなかったかを判断待ちの画面に出す（[`ForwardReportView`]）。
 //! まとめて送り終えたら、組・答え・外したものを1件の記録としてサービスに残す。
 
-use crate::view::small::{click_fn, spawn_local};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -15,6 +14,7 @@ use deck_api::{AnswerRequest, AttentionId, AttentionItem};
 use leptos::prelude::*;
 
 use crate::attention_merge;
+use crate::view::small::{click_fn, spawn_local};
 use crate::view::time::now;
 use crate::{answer, client};
 

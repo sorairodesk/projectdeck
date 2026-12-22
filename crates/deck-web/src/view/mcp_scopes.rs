@@ -2,13 +2,13 @@
 //! 道具を、窓口ごとに「読む・書く・外へ送る」と企画で決め、道具ごとに上書きする。変えた値は
 //! 「範囲を保存」で保存する。範囲の外の呼び出しは、サービスが実行せずに判断待ちに回す。
 
-use crate::view::small::{change_fn, click_fn, spawn_local};
 use deck_api::{McpCallServer, McpScopes, McpScopesView, McpToolKind};
 use leptos::prelude::*;
 
 use crate::client;
 use crate::mcp_scopes::{self, Override, ToolRow};
 use crate::view::parts::{Notice, NoticeKind, SectionTitle};
+use crate::view::small::{change_fn, click_fn, spawn_local};
 
 #[component]
 pub fn McpScopesPanel() -> impl IntoView {

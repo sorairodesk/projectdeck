@@ -5,7 +5,6 @@
 //! 種類のタグの淡い色。枠は無彩色の細線で、進みの横棒・件数・背景は無彩色のまま。
 //! ピン留めのボタンはプレート（リンク）の中に入れられないので、プレートの右上に重ねて置く。
 
-use crate::view::small::click_fn;
 use leptos::prelude::*;
 
 use crate::cards::ProjectCard;
@@ -13,6 +12,7 @@ use crate::view::icons::pin_icon;
 use crate::view::nav::progress_bar;
 use crate::view::parts::{IconSize, ProjectIcon, priority_chip};
 use crate::view::pins;
+use crate::view::small::click_fn;
 
 #[component]
 pub fn ProjectCardView(card: ProjectCard, show_icon: Memo<bool>) -> impl IntoView {

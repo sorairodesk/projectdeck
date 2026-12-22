@@ -1,6 +1,5 @@
 //! Idea の画面。一言を保存し、一覧から作成先を選んで、下書きか一言のまま GitHub の Issue にする。
 
-use crate::view::small::{For, change_fn, click_fn, effect, memo, spawn_local};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -26,6 +25,7 @@ use crate::view::measurement::{MeasurementIndex, MeasurementPanel};
 use crate::view::parts::{
     BackLink, ColumnHeading, Loading, Notice, NoticeKind, PageHead, PageTitle,
 };
+use crate::view::small::{For, change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::local_time;
 
 /// サービスの処理が続いている間に、一覧を取り直す間隔。

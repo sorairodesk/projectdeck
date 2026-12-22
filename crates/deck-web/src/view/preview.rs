@@ -4,7 +4,6 @@
 //! 取り直す。枠の中は別のオリジン（別のポート）で、Deck の画面を移したり、Deck の API を呼んだりはできない
 //! （docs/security.md）。文と押せるものは [`crate::preview`]。
 
-use crate::view::small::{Show, click_fn, memo, spawn_local};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,6 +17,7 @@ use crate::preview::{
 };
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::preview_inspect::PreviewInspect;
+use crate::view::small::{Show, click_fn, memo, spawn_local};
 
 /// 枠の中のページに許すこと。Deck の画面を移す許し（`allow-top-navigation`）は付けない。
 const SANDBOX: &str = "allow-scripts allow-same-origin allow-forms allow-popups allow-modals \

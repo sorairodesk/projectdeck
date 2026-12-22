@@ -5,7 +5,6 @@
 
 pub(crate) mod ask;
 
-use crate::view::small::{Show, click_fn, effect, memo};
 use deck_api::{AttentionItem, CoordinatorList, DotProgressKind, DotReport, ProjectId};
 use leptos::prelude::*;
 
@@ -18,6 +17,7 @@ use crate::view::dot_channel::DotChannel;
 use crate::view::load::{Loaded, load};
 use crate::view::parts::{BackLink, PageHead, PageTitle};
 use crate::view::pick::Pick;
+use crate::view::small::{Show, click_fn, effect, memo};
 use crate::view::snooze as snoozing;
 use crate::view::time::local_time;
 use crate::view::ui_pick::{QuoteClose, QuotePane, Quotes};

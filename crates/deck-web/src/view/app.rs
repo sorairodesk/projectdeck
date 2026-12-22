@@ -1,6 +1,5 @@
 //! Deck の上の層：企画のプレートの一覧（deck-ui の `projects_board`）。
 
-use crate::view::small::{For, Show, memo};
 use leptos::prelude::*;
 
 use crate::cards::Board;
@@ -9,6 +8,7 @@ use crate::view::attention::{AttentionBudgetLine, DecisionBand};
 use crate::view::parts::Loading;
 use crate::view::pins::{self, PinStatus};
 use crate::view::project_card::ProjectCardView;
+use crate::view::small::{For, Show, memo};
 
 #[component]
 pub fn App(shared: Shared) -> impl IntoView {

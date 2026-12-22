@@ -1,10 +1,10 @@
 //! 通信量のモードの表示。省通信の間は画面の上部に帯を出し、手動で通常に戻せる。
 
-use crate::view::small::{Show, click_fn};
 use leptos::prelude::*;
 
 use crate::base::{DataMode, ModeState, SaverReason};
 use crate::sync::{self, Shared};
+use crate::view::small::{Show, click_fn};
 
 fn reason_text(reason: Option<SaverReason>) -> &'static str {
     match reason {

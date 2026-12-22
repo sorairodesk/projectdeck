@@ -1,7 +1,6 @@
 //! スレッドの結論を企画の bot に渡すボタン（#42）。押すと、題・スレッドの場所・Claude の最後の返事を
 //! bot の入力欄の下書きに足し、bot の画面を開く。送りはしない（直してから、自分で送るボタンを押す）。
 
-use crate::view::small::{click_fn, effect, memo};
 use deck_api::{CoordinatorList, ThreadPage};
 use leptos::prelude::*;
 
@@ -16,6 +15,7 @@ use crate::threads::{self, Handoff};
 use crate::view::load::{Loaded, load};
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::root::embedded_frame;
+use crate::view::small::{click_fn, effect, memo};
 
 /// 出来事のストリームがつながり直した回数。取り直すきっかけに使う。切れたときには進めない（切れている
 /// ときに取りに行くと、失敗の知らせが出るだけになる）。

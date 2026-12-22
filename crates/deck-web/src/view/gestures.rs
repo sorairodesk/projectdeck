@@ -4,13 +4,13 @@
 //! 端末の中（localStorage）で、ほかのタブが変えたら読み直す。保存できない端末でも、ページを開いている
 //! 間は効く。
 
-use crate::view::small::change_fn;
 use std::cell::Cell;
 
 use leptos::prelude::*;
 
 use crate::browser;
 use crate::gestures::{self, Gesture, Gestures};
+use crate::view::small::change_fn;
 
 thread_local! {
     static SETTING: ArcRwSignal<Gestures> = ArcRwSignal::new(stored());

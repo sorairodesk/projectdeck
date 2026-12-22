@@ -12,7 +12,6 @@
 //! （[`browser::store_quick_replies`] の決まり）。保存先に新しい版の deck-web が書いたものがあれば、
 //! 画面は読むだけにする（上書きしない）。
 
-use crate::view::small::{change_fn, click_fn, effect, memo};
 use std::cell::Cell;
 
 use leptos::prelude::*;
@@ -21,6 +20,7 @@ use crate::browser;
 use crate::quick_reply::{self, MAX_CHARS, MAX_ITEMS, QuickReplies};
 use crate::route;
 use crate::view::parts::{Notice, NoticeKind, PageHead, PageTitle};
+use crate::view::small::{change_fn, click_fn, effect, memo};
 
 thread_local! {
     /// 並べる定型文。アプリが開いている間ずっと持つ。保存先が使えなければ既定の定型文。

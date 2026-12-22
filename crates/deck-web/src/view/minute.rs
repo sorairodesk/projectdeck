@@ -2,13 +2,13 @@
 //!
 //! カードごとにタイマーを持たせないために、[`install`] で一度だけ作り、[`current`] で読む。
 
-use crate::view::small::spawn_local;
 use deck_api::Timestamp;
 use leptos::prelude::*;
 
 use crate::browser;
 use crate::client;
 use crate::pulse;
+use crate::view::small::spawn_local;
 use crate::view::time::now;
 
 /// 1分ごとに進む今の時刻。

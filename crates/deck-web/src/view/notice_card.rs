@@ -3,12 +3,12 @@
 //! 読み解きは [`crate::notice`]。ここは描くだけにする。種類は色と記号と文字の3つで示し、
 //! 色だけに頼らない。長い本文は `<details>` でたたむ。
 
-use crate::view::small::click_fn;
 use leptos::prelude::*;
 
 use crate::notice::{NoticeTone, ParsedNotice, should_fold};
 use crate::view::icons::{tone_failure_icon, tone_info_icon, tone_success_icon, tone_waiting_icon};
 use crate::view::markdown::markdown_view;
+use crate::view::small::click_fn;
 
 #[component]
 pub fn NoticeCard(notice: ParsedNotice, at: String) -> impl IntoView {

@@ -1,7 +1,6 @@
 //! 企画の端末：AI（作業用のセッション）を動かす PC と、作業フォルダと書類の置き場所を置く PC。
 //! 選ぶたびにサービスへ保存し、今どこで動くかを下に出す。決めた PC が使えないときは、その理由も出す。
 
-use crate::view::small::{change_fn, memo, spawn_local};
 use deck_api::{DataHostChoice, ProjectId, WorkHostChoice};
 use leptos::prelude::*;
 
@@ -10,6 +9,7 @@ use crate::hosts::{
     data_value, device_options, parse_data, parse_work, plan_lines, service_option, work_value,
 };
 use crate::view::load::load;
+use crate::view::small::{change_fn, memo, spawn_local};
 
 #[component]
 pub fn HostPanel(project: ProjectId) -> impl IntoView {

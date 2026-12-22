@@ -1,6 +1,5 @@
 //! bot の返答の下に出す、Deck への書き込みのカード。決め方は [`crate::bot_cards`]。
 
-use crate::view::small::memo;
 use std::sync::Arc;
 
 use deck_api::{ConversationMessage, SessionId};
@@ -10,6 +9,7 @@ use crate::bot_cards::{self, BotCard, Link, Results};
 use crate::chat;
 use crate::sync::Shared;
 use crate::view::session::RowItem;
+use crate::view::small::memo;
 
 /// 1つの発言の中の書き込みごとにカードを出す。なければ何も出さない。
 #[component]

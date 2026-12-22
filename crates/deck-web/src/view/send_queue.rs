@@ -4,7 +4,6 @@
 //! 書き直しと取り消しができる。一覧はサービスから取り、送ったとき（`reload`）と、残りがあるあいだに
 //! 全体の版（`rev`）が進んだとき（ターンの終わりで渡ったかもしれない）に取り直す。
 
-use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use std::future::Future;
 
 use deck_api::{
@@ -17,6 +16,7 @@ use crate::base::{ClientError, Connection};
 use crate::client;
 use crate::outbox::{Fetches, Outbox, Settled};
 use crate::sync::Shared;
+use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::local_time;
 
 /// 順番待ちの持ち主。

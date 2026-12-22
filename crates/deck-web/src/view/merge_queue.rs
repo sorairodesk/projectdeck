@@ -1,7 +1,6 @@
 //! 企画のマージキュー。待っている件を外せ、merge したあとと終わった件も出す。並びは Actions のキューが
 //! ラベルを付けた順に決めるので、ここでは変えない。カードの「キューに入れる」も置く。表示はサービスの出来事（状態の取り直し）で変わる。
 
-use crate::view::small::{For, Show, click_fn, memo, spawn_local};
 use deck_api::{GitHubItem, ProjectId, REVIEW_SCORES_DAYS};
 use leptos::prelude::*;
 
@@ -13,6 +12,7 @@ use crate::sync::Shared;
 use crate::view::icons::{bot_icon, merge_icon};
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{For, Show, click_fn, memo, spawn_local};
 
 /// 企画のマージキュー。案C のとおり看板の上の帯にたたんで置き、「開く」で中身を出す。
 /// キューに件がなければ出さない。

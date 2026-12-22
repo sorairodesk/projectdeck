@@ -2,7 +2,6 @@
 //! 企画へは左の欄（スマホ幅では下のタブの Deck）から移る。全体の画面と通信の設定は、
 //! 決めた画面の形のとおり左の欄の「その他」に置く（view/nav.rs）。
 
-use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use std::collections::HashSet;
 
 use deck_api::{FetchState, StateSnapshot};
@@ -18,6 +17,7 @@ use crate::view::icons::settings_icon;
 use crate::view::overnight::OvernightButton;
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::pick::{Pick, PickButton};
+use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
 
 /// 更新の操作の状態。上のバーと知らせの両方から読むので、画面の外で1つだけ持つ。

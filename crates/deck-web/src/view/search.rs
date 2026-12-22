@@ -7,7 +7,6 @@
 //! 入力欄は結果の一覧（`listbox`）を操る `combobox` で、矢印で選んだものを
 //! `aria-activedescendant` で伝える。数は一覧の外の `role="status"` の1行で、文だけを書き換える。
 
-use crate::view::small::{change_fn, click_fn, effect, memo};
 use deck_api::SearchSurface;
 use leptos::html::Input;
 use leptos::prelude::*;
@@ -17,6 +16,7 @@ use crate::search::{self, Hit, HitGroup, KeyAction, Results};
 use crate::search_log::SearchTracker;
 use crate::sync::Shared;
 use crate::view::parts::{Loading, PageHead, PageTitle};
+use crate::view::small::{change_fn, click_fn, effect, memo};
 
 /// 結果の一覧の `id`（入力欄の `aria-controls` が指す）。
 const RESULTS_ID: &str = "search-results";

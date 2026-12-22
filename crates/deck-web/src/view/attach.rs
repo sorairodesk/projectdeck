@@ -4,7 +4,6 @@
 //! 受ける。選んだらすぐ上げて（大きいものは先に縮める）、小さな見本を入力欄の上に出す。見本は外せる。
 //! 送るときは、上げ済みの ID を発言に添える。
 
-use crate::view::small::{For, Show, change_fn, click_fn, effect, spawn_local};
 use deck_api::{AttachmentId, AttachmentRef, MAX_ATTACHMENTS_PER_SEND, SessionRoute};
 use leptos::prelude::*;
 use wasm_bindgen::{JsCast as _, closure::Closure};
@@ -21,6 +20,7 @@ use crate::attach::{
 use crate::client;
 use crate::route;
 use crate::view::annotate::{AnnotateDialog, render};
+use crate::view::small::{For, Show, change_fn, click_fn, effect, spawn_local};
 
 /// 上げ済みで、まだ送っていない写真。
 #[derive(Clone, PartialEq)]

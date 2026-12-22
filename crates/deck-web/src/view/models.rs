@@ -3,7 +3,6 @@
 //! `GET /v2/harnesses`）もここで選ぶ。
 
 use crate::view::load::Loaded;
-use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use deck_api::{AgentDefaults, HarnessesResponse, ProjectId, SettingsTarget};
 use leptos::prelude::*;
 
@@ -12,6 +11,7 @@ use crate::models::{self, Choice};
 use crate::sync::Shared;
 use crate::view::load::load;
 use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle};
+use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 
 #[component]
 pub fn ModelsPage(shared: Shared) -> impl IntoView {

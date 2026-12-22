@@ -5,7 +5,6 @@
 //! - 要相談は、番号つきの問いに選択肢（先頭がおすすめ）か自由な文で答え、まとめて Issue のコメントに書く。
 //! - AI の文は Markdown にせず、そのままの文として出す。
 
-use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +28,7 @@ use crate::markdown::safe_external;
 use crate::sync::Shared;
 use crate::view::idea_triage::IdeaTriagePanel;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 
 /// 進んでいる間に取り直す間隔（ミリ秒）。
 const POLL_MS: i32 = 3000;

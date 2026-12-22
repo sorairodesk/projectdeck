@@ -13,7 +13,6 @@ mod feedback;
 mod forward;
 mod keys;
 
-use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -37,6 +36,7 @@ use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::explained::ExplainedGate;
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{Chip, ColumnHeading, Loading};
+use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::snooze::{self as snoozing, SnoozeControl, WakeButton};
 use crate::view::time::{now, utc_offset_secs};
 use crate::{answer, attention_keys, browser, cards, client, route, snooze};

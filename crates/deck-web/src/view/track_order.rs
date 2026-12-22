@@ -2,7 +2,6 @@
 //! 自動で始める設定を変える。同じ並びの畳んだ欄で、Track の作業のモデル（#308）も選ぶ。保存した値は
 //! `TrackUpdated` の出来事で画面に届く。
 
-use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
 use deck_api::{AgentDefaults, ProjectId, TrackId};
 use leptos::prelude::*;
 
@@ -11,6 +10,7 @@ use crate::client;
 use crate::models;
 use crate::sync::Shared;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
 
 fn names(lines: &[OrderLine]) -> String {
     lines

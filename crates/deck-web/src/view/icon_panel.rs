@@ -4,7 +4,6 @@
 //! 提案は「図柄 × 地の色」で届くので、ここで PNG に描く。見本も登録するものも同じ [`draw`] で描き、
 //! 登録は手で選んだ画像と同じ口に送る。候補を選ぶまで、今のアイコンは変わらない。
 
-use crate::view::small::{Show, change_fn, click_fn, spawn_local};
 use std::future::Future;
 
 use deck_api::{
@@ -19,6 +18,7 @@ use web_sys::{Blob, CanvasRenderingContext2d, Event, HtmlCanvasElement, HtmlInpu
 use crate::base::ClientError;
 use crate::client;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{Show, change_fn, click_fn, spawn_local};
 
 /// 描く画像の1辺（画素）。サービスの上限（1024）の内側で、大きく出しても粗くならない大きさ。
 const SIDE: u32 = 256;

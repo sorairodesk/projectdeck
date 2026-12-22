@@ -1,6 +1,5 @@
 //! スレッドの投稿1件。動画か画像、説明、報告文の下書き、共有。
 
-use crate::view::small::{Show, memo};
 use deck_api::{ReportMediaKind, ThreadPage, ThreadPost, ThreadRoute};
 use leptos::prelude::*;
 
@@ -8,6 +7,7 @@ use crate::route;
 use crate::threads;
 use crate::view::draft::DraftPanel;
 use crate::view::share_panel::SharePanel;
+use crate::view::small::{Show, memo};
 use crate::view::time::local_time;
 
 #[component]

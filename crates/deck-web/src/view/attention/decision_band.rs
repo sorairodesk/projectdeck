@@ -12,7 +12,6 @@
 //! 開いている数を数える（溜まっている量を見るため）。判断待ちが上限に届いて新しい作業の始まりを止めて
 //! いる企画があれば、その企画と戻る条件も続けて出す。
 
-use crate::view::small::{For, Show, effect, memo, spawn_local};
 use std::collections::HashMap;
 
 use deck_api::{AttentionId, AttentionItem, AttentionKind, HeldProject};
@@ -26,6 +25,7 @@ use crate::route;
 use crate::sort::SmallSort;
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
+use crate::view::small::{For, Show, effect, memo, spawn_local};
 use crate::view::snooze::{self as snoozing, SnoozeControl};
 use crate::view::time::{now, utc_offset_secs};
 

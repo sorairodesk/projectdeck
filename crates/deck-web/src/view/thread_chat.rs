@@ -1,7 +1,6 @@
 //! スレッドの会話。スレッドのセッションの発言を古い順に並べ、日付が変わる所に区切りを入れ、送る欄を置く。
 //! 会話の代わりに、同じセッションのステップ（LLM の呼び出しとツールの実行）を時間の流れで見ることもできる（#486）。
 
-use crate::view::small::{For, Show, change_fn, click_fn, memo};
 use deck_api::{
     ChatLine, MessageRef, ProjectId, SessionId, SessionState, ThreadAnchor, ThreadId, ThreadPage,
 };
@@ -22,6 +21,7 @@ use crate::view::markdown::markdown_view;
 use crate::view::quote_reply::quote_button;
 use crate::view::saver::saver_signal;
 use crate::view::send_queue::{OutboxView, drain_outbox, drain_outbox_then, resume_on_connect};
+use crate::view::small::{For, Show, change_fn, click_fn, memo};
 use crate::view::start_thread::{StartThreadButton, ThreadLinks};
 use crate::view::thread_handoff::{ThreadHandoff, reconnects};
 use crate::view::time::{local_date, local_time};

@@ -4,13 +4,13 @@
 //!
 //! WASM の予算（#149）に収めるため、欄は1つの部品（[`FormText`]）にまとめ、`Show` を使わずに組む。
 
-use crate::view::small::{change_fn, click_fn, spawn_local};
 use deck_api::{McpImportSource, McpServer, McpServerList, McpTransport};
 use leptos::prelude::*;
 
 use crate::client;
 use crate::mcp_servers::{self, ImportForm, ServerForm};
 use crate::view::parts::SectionTitle;
+use crate::view::small::{change_fn, click_fn, spawn_local};
 use crate::view::time::local_time;
 
 /// 一覧の状態。どれも同じ欄から変える。

@@ -1,6 +1,5 @@
 //! 企画のスレッドの一覧。
 
-use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
 use deck_api::{ProjectId, ThreadListItem, ThreadRoute};
 use leptos::prelude::*;
 
@@ -13,6 +12,7 @@ use crate::view::load::load;
 use crate::view::parts::{
     BackLink, ColumnHeading, Loading, Notice, NoticeKind, PageHead, PageTitle,
 };
+use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
 use crate::view::time::local_time;
 use crate::view::unread::{self as reads, NewMark};
 

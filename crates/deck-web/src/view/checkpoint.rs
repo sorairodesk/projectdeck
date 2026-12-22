@@ -7,7 +7,6 @@
 //! チェックポイントから会話ごと分けて別の案を試す「ここから分ける」は、まだない（サービスの
 //! `service/checkpoints.rs` の先頭の説明）。
 
-use crate::view::small::{For, change_fn, click_fn, effect, memo, spawn_local};
 use deck_api::{Checkpoint, CheckpointList, SessionId, SessionState};
 use leptos::prelude::*;
 
@@ -18,6 +17,7 @@ use crate::checkpoint::{
 };
 use crate::client;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{For, change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
 
 /// 失敗した書き込みを同じ鍵でやり直せる間（失敗してからのミリ秒）。

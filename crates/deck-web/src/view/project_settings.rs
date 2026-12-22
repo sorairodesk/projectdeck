@@ -2,7 +2,6 @@
 //! AI を動かす PC とデータの PC、Claude のアカウント（#646）、dot の書き込みの承認、判断待ちの上限
 //! （#272）、mod の設定を置く。
 
-use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
 use deck_api::ProjectId;
 use leptos::prelude::*;
 
@@ -21,6 +20,7 @@ use crate::view::load::load;
 use crate::view::mod_settings::ModSettings;
 use crate::view::parts::{BackLink, Loading, Notice, NoticeKind, PageHead, PageTitle};
 use crate::view::pick::Pick;
+use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
 
 #[component]
 pub fn ProjectSettingsPage(shared: Shared, project: ProjectId, pick: Pick) -> impl IntoView {

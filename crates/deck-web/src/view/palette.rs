@@ -11,7 +11,6 @@
 //! で、開く前に書いていた欄へ差し込む。「判断待ちを順にさばく」では j/k で次・前、1〜9 で答え、u で
 //! 取り消し、Enter でその判断待ちを開く。
 
-use crate::view::small::{Show, change_fn, click_fn, effect, memo};
 use deck_api::{AttentionId, AttentionItem, SearchSurface};
 use leptos::html::Input;
 use leptos::prelude::*;
@@ -26,6 +25,7 @@ use crate::search_log::SearchTracker;
 use crate::sync::Shared;
 use crate::view::answer::{hold_choice, is_pending, short_ask, undo_choice};
 use crate::view::quick_reply as quick_replies;
+use crate::view::small::{Show, change_fn, click_fn, effect, memo};
 use crate::view::snooze as snoozing;
 use crate::view::time::now;
 use crate::{composer, quick_reply};

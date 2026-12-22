@@ -4,7 +4,6 @@
 //! どちらも1回押すだけで付き、もう一度押すと外れる。答えるまでの画面には何も足さない。
 //! 付いているかは画面で1つの覚え（[`MARKS`]）に持つので、両方に出ていても食い違わない。
 
-use crate::view::small::{click_fn, effect, memo, spawn_local};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
@@ -12,6 +11,7 @@ use deck_api::{AttentionId, MaterialStats};
 use leptos::prelude::*;
 
 use crate::client;
+use crate::view::small::{click_fn, effect, memo, spawn_local};
 use crate::view::time::utc_offset_secs;
 
 /// 画面に並べる出し手の数の上限。

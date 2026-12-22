@@ -5,7 +5,6 @@
 //! 状態は全体の状態（`StateSnapshot`）に入らないので、開いたときと [`REFETCH_MS`] ごとにサービスへ
 //! 聞く。終わる時刻を過ぎたら、聞き直す前でも1分ごとの「今」で帯を消す。
 
-use crate::view::small::{Show, change_fn, click_fn, effect, memo};
 use deck_api::{OvernightMode, OvernightSpan, Timestamp};
 use leptos::html;
 use leptos::prelude::*;
@@ -16,6 +15,7 @@ use crate::client;
 use crate::overnight::{self, DEFAULT_CLOCK, SummaryRow, SummarySection, SummaryView};
 use crate::view::load::load;
 use crate::view::minute;
+use crate::view::small::{Show, change_fn, click_fn, effect, memo};
 use crate::view::time::{self, local_time, utc_offset_secs};
 
 /// サービスに聞き直す間隔。ほかの端末で切り替えたときにも追いつく。

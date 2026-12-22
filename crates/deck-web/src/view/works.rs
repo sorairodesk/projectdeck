@@ -1,6 +1,5 @@
 //! Deck の下の層：企画の作業を列に並べた看板（deck-ui の `works_header` と `works_board`）。
 
-use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use deck_api::{Column, MeasurementTarget, ProjectId, Tag, TrackId};
 use leptos::prelude::*;
 
@@ -34,6 +33,7 @@ use crate::view::parts::{
     priority_chip, tag_row,
 };
 use crate::view::side_rail::RailAttention;
+use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::snooze as snoozing;
 use crate::view::time::{self, now, utc_offset_secs};
 use crate::view::track_order::{OrderPanel, TrackModelPanel, order_rows, order_texts};

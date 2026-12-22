@@ -1,7 +1,6 @@
 //! セッションの会話。発言を時系列で出し、下に答えを待っているものと入力欄を固定する。
 //! 送れるかどうかはサービスが返すセッションの値で決める（[`chat::can_operate`]）。
 
-use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -34,6 +33,7 @@ use crate::view::parts::{BackLink, Chip, Notice, NoticeKind, PageHead};
 use crate::view::preview::PreviewView;
 use crate::view::quote_reply::quote_button;
 use crate::view::saver::saver_signal;
+use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use crate::view::start_thread::{StartThreadButton, ThreadLinks};
 use crate::view::time::{local_time, now, utc_offset_secs};
 use crate::view::trace::SessionTraceView;

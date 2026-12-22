@@ -8,7 +8,6 @@
 //! 当てて書く（[`change`]、表をまるごと上書きして、ほかのタブの変更を消さない）。ほかのタブが書いたら
 //! `storage` の出来事で読み直す。書けなかった（容量切れ）スヌーズは、画面の中だけで続ける（[`UNSAVED`]）。
 
-use crate::view::small::{click_fn, effect, memo};
 use std::cell::{Cell, RefCell};
 
 use deck_api::{AttentionId, AttentionItem, Rev, StateSnapshot, Timestamp};
@@ -21,6 +20,7 @@ use crate::snooze::{self, Later, Snoozes};
 use crate::sync::Shared;
 use crate::view::answer;
 use crate::view::attention::display;
+use crate::view::small::{click_fn, effect, memo};
 use crate::view::time::{now, utc_offset_secs};
 
 /// 時計を進める間（ミリ秒）。

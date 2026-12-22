@@ -1,6 +1,5 @@
 //! 報告文の下書き。保存、確認、編集に戻す。保存していない文は確認できない。
 
-use crate::view::small::{Show, change_fn, click_fn, effect, memo, spawn_local};
 use std::future::Future;
 
 use deck_api::{PostDraft, ThreadPage, ThreadPost, ThreadPostId};
@@ -10,6 +9,7 @@ use crate::base::ClientError;
 use crate::client;
 use crate::threads::{self, DraftStatus};
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{Show, change_fn, click_fn, effect, memo, spawn_local};
 
 /// 返ってきた投稿で、手元のスレッドの同じ投稿を置き換える。
 fn replace_post(data: RwSignal<Option<ThreadPage>>, post: ThreadPost) {

@@ -1,7 +1,6 @@
 //! Agent の一覧。自分を待っている順の組に分けて出す（[`agent_list::queue`]）。状態はサービスが返したものをそのまま
 //! 出す。判断待ちの画面にも、同じ行を続けて並べる（[`AttentionRest`]、#482）。
 
-use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use deck_api::{SessionId, StateSnapshot};
 use leptos::prelude::*;
 
@@ -13,6 +12,7 @@ use crate::sync::Shared;
 use crate::view::load::load;
 use crate::view::minute;
 use crate::view::parts::ColumnHeading;
+use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use crate::view::time::utc_offset_secs;
 use crate::view::trace::SlowCallsView;
 use crate::view::unread::{self as reads, NewMark};

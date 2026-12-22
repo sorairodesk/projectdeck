@@ -4,7 +4,6 @@
 //! 全体の流れは最初のページを取ってストリームで届いた行を足す。省通信の間は取り直さない。
 //! 畳んだことはブラウザに覚える。
 
-use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use deck_api::{AttentionId, AttentionItem};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast as _;
@@ -17,6 +16,7 @@ use crate::view::attention::{
 };
 use crate::view::icons::sidebar_icon;
 use crate::view::parts::ColumnHeading;
+use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use crate::view::snooze::{self as snoozing, SnoozeControl};
 use crate::view::time::now;
 use crate::view::timeline_page::TimelineRow;

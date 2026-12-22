@@ -3,7 +3,6 @@
 //! 会話は bot の画面と同じ [`DotChannel`]、動きは bot の報告欄と「動き」の画面への入口、
 //! スレッドはスレッドの一覧。幅が狭いときは CSS で畳み、看板の見出しの bot のボタンで右から開く。
 
-use crate::view::small::{click_fn, effect, memo};
 use deck_api::{CoordinatorList, ProjectId};
 use leptos::html::Aside;
 use leptos::prelude::*;
@@ -19,6 +18,7 @@ use crate::view::dot_channel::DotChannel;
 use crate::view::icons::{close_icon, expand_icon};
 use crate::view::load::{Loaded, load};
 use crate::view::session::PaneScroll;
+use crate::view::small::{click_fn, effect, memo};
 use crate::view::thread_list::ThreadList;
 use crate::view::unread::{self as reads, NewDot};
 

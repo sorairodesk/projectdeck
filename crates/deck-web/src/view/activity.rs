@@ -4,7 +4,6 @@
 //! どの枝・どの項目に入れるかと名前はサービスが決める。節の位置は `activity::layout` が決め、
 //! ここは受け取った木を描くだけにする。
 
-use crate::view::small::{Show, click_fn, effect, memo, spawn_local};
 use deck_api::{ActivityBranchKind, ActivityItem, ActivityItemKind, ProjectActivity, ProjectId};
 use leptos::prelude::*;
 
@@ -12,6 +11,7 @@ use crate::activity::{self, ItemLayout};
 use crate::client;
 use crate::route;
 use crate::sync::Shared;
+use crate::view::small::{Show, click_fn, effect, memo, spawn_local};
 use crate::view::time::local_time;
 
 #[component]

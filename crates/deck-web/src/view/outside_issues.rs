@@ -3,7 +3,6 @@
 //! 「取り込む」で Idea の Track にするか、「見送る」でこの端末の帯から外す。題名は外の人の文なので、
 //! 文字として出すだけにする。
 
-use crate::view::small::{For, Show, click_fn, memo, spawn_local};
 use deck_api::ProjectId;
 use leptos::prelude::*;
 
@@ -13,6 +12,7 @@ use crate::client;
 use crate::markdown::safe_external;
 use crate::sync::Shared;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{For, Show, click_fn, memo, spawn_local};
 
 /// 看板の上の、外の人の Issue の帯。たたんで置き、「開く」で中身を出す。件がなければ出さない。
 #[component]

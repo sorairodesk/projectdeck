@@ -7,7 +7,6 @@
 //!
 //! 題・最初の投稿・開くスレッドの選び方は [`crate::idea_consult`]。
 
-use crate::view::small::{click_fn, effect, memo, spawn_local};
 use std::cell::RefCell;
 
 use deck_api::{ChannelRef, Column, ProjectId, ThreadAnchor, TrackId};
@@ -23,6 +22,7 @@ use crate::route;
 use crate::sync::Shared;
 use crate::view::idea_triage::IdeaTriagePanel;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{click_fn, effect, memo, spawn_local};
 use crate::view::time::local_date;
 
 thread_local! {

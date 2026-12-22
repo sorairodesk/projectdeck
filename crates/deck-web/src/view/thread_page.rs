@@ -1,6 +1,5 @@
 //! スレッド1件。起点の発言、投稿（古い順）、会話の順に並べる。
 
-use crate::view::small::{For, memo};
 use deck_api::{ChannelRef, ProjectId, ThreadId};
 use leptos::prelude::*;
 
@@ -13,6 +12,7 @@ use crate::view::idea_consult::IdeaConsultHead;
 use crate::view::load::load;
 use crate::view::parts::{BackLink, Loading, Notice, NoticeKind, PageHead};
 use crate::view::post::PostView;
+use crate::view::small::{For, memo};
 use crate::view::thread_chat::ThreadChat;
 use crate::view::time::local_time;
 use crate::view::unread as reads;

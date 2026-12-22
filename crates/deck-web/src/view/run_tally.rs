@@ -2,7 +2,6 @@
 //! 数えた表。件数・決着の内訳の割合・費用と時間の中央値を出し、件数の少ない行は薄くする。企画と
 //! 期間で絞れる。費用の台帳と同じく、開いたときと「取り直す」でだけ取る。
 
-use crate::view::small::{change_fn, effect, memo};
 use std::collections::HashMap;
 
 use deck_api::{ProjectId, RunTallyQuery, RunTallyTable, Timestamp};
@@ -13,6 +12,7 @@ use crate::client;
 use crate::run_tally::{self, TallyPeriod, TallyRow};
 use crate::sort::SmallSort;
 use crate::view::parts::{Notice, NoticeKind, SectionTitle};
+use crate::view::small::{change_fn, effect, memo};
 use crate::view::time::{local_time, now};
 
 /// 取れた実績表と、取ったときの期間。画面の期間の言葉は、選んだ値ではなくこちらから出す。

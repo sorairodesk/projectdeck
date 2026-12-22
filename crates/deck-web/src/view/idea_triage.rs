@@ -4,7 +4,6 @@
 //! 書けるとカードは出来事で作り直される（見送りならしまわれて列から消える）ので、この欄の信号は
 //! `try_set` で触る。
 
-use crate::view::small::{Show, change_fn, click_fn, spawn_local};
 use deck_api::{
     TRIAGE_REASON_MAX_CHARS, Timestamp, TrackId, TriageDecision, TriageDecline, TriageHold,
 };
@@ -15,6 +14,7 @@ use crate::base::RetryKey;
 use crate::cards;
 use crate::client;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{Show, change_fn, click_fn, spawn_local};
 use crate::view::time::{local_date, now};
 
 /// 保留の期限の初めの値（今日から何日後か）。

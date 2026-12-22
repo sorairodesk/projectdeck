@@ -4,7 +4,6 @@
 //! 動画か画像を持つ報告は発言の形で中に出し、文字だけの項目は1行にする。行を押すと元
 //! （GitHub の Issue・PR か、Deck のスレッド）を開く。
 
-use crate::view::small::{Show, click_fn, effect, memo, spawn_local};
 use deck_api::{
     HistoryContent, HistoryItem, HistoryLineKind, ProjectHistory, ProjectId, ReportMediaKind,
     ThreadPost, ThreadRoute,
@@ -16,6 +15,7 @@ use crate::markdown::safe_external;
 use crate::reports::{self, Target};
 use crate::route;
 use crate::sync::Shared;
+use crate::view::small::{Show, click_fn, effect, memo, spawn_local};
 use crate::view::time::local_time;
 
 #[component]

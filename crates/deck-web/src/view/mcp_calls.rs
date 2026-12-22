@@ -2,13 +2,13 @@
 //! 呼んだ道具を、新しい順に表で出す。入口・呼んだもの・道具・失敗・範囲の外で絞り、古いものを読み足せる。
 //! 開いたときと、絞り込みを変えたとき・「読み直す」を押したときに取る（5秒ごとには取らない）。
 
-use crate::view::small::{Show, change_fn, click_fn, effect, spawn_local};
 use deck_api::McpCallPage;
 use leptos::prelude::*;
 
 use crate::client;
 use crate::mcp_calls::{self, CallRow, Filter, SERVERS};
 use crate::view::parts::{Notice, NoticeKind, SectionTitle};
+use crate::view::small::{Show, change_fn, click_fn, effect, spawn_local};
 use crate::view::time::utc_offset_secs;
 
 #[component]

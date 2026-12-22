@@ -2,7 +2,6 @@
 //! CPU・メモリ・GPU・ディスク、Claude の5時間の利用枠、Deck が動かしているもの（セッション・CI・そのほか）の
 //! 使用量（5秒ごと）と、費用の台帳（直近7日、開いたときと「取り直す」で取る）を出す。
 
-use crate::view::small::{click_fn, effect, memo};
 use std::collections::HashMap;
 
 use deck_api::{
@@ -21,6 +20,7 @@ use crate::view::mcp_servers::McpServersPanel;
 use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle};
 use crate::view::poll::{Polled, poll};
 use crate::view::run_tally::RunTallyPanel;
+use crate::view::small::{click_fn, effect, memo};
 use crate::view::time::utc_offset_secs;
 
 /// 取り直す間隔（秒）。

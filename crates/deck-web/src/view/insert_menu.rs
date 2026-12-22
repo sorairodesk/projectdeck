@@ -15,7 +15,6 @@
 //! 丸ごと入れ替えるので、ブラウザの「元に戻す」（iOS の取り消しも）の履歴には残らない（引用して
 //! 返すと同じ制限。入れた記号を「元に戻す」では消せず、それより前に打った分の履歴も消えることがある）。
 
-use crate::view::small::click_fn;
 use std::cell::Cell;
 
 use leptos::prelude::*;
@@ -25,6 +24,7 @@ use crate::quick_reply;
 use crate::route;
 use crate::view::composer::Draft;
 use crate::view::quick_reply::items as quick_replies;
+use crate::view::small::click_fn;
 
 thread_local! {
     /// 「挿入」メニューを開いているか。アプリを開いている間だけ覚える（既定は畳む）。

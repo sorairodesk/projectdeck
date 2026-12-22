@@ -2,7 +2,6 @@
 //! 比べて出し、0件だった語と開かれなかった語を並べる。比べ方は [`crate::search_stats`]。
 //! 開いたときと、日数を変えたとき・「読み直す」を押したときに取る。
 
-use crate::view::small::{change_fn, click_fn, effect, spawn_local};
 use deck_api::{SearchQueryCount, SearchStats};
 use leptos::prelude::*;
 
@@ -10,6 +9,7 @@ use crate::base::ClientError;
 use crate::client;
 use crate::search_stats::{self, SurfaceRow, Trend};
 use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle};
+use crate::view::small::{change_fn, click_fn, effect, spawn_local};
 
 /// 直近の集計と、2倍の日数の集計。
 type Pair = (SearchStats, SearchStats);

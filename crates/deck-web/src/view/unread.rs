@@ -9,7 +9,6 @@
 //! 当てて書く（[`change`]）。ほかのタブが書いたら `storage` の出来事で読み直す。書けなかった（容量切れ）
 //! 既読の位置は、画面の中だけで続ける（[`UNSAVED`]）。
 
-use crate::view::small::{effect, memo};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
@@ -24,6 +23,7 @@ use crate::sync::Shared;
 use crate::unread::{self, Before, Key, NewAt, ReadMarks, SaidIndex};
 use crate::view::minute;
 use crate::view::session::PaneScroll;
+use crate::view::small::{effect, memo};
 
 thread_local! {
     /// この端末の既読の位置。アプリが開いている間ずっと持つ。

@@ -1,7 +1,6 @@
 //! 発言からスレッドを始める操作と、その発言から作ったスレッドへの入口（#40）。会話の発言の操作の列
 //! （`.post-actions`）に置く。
 
-use crate::view::small::{click_fn, memo, spawn_local};
 use deck_api::{IdempotencyKey, MessageRef, ProjectId, ThreadAnchor};
 use leptos::prelude::*;
 
@@ -11,6 +10,7 @@ use crate::route;
 use crate::sync::Shared;
 use crate::threads::{OriginThread, OriginThreads};
 use crate::view::load::load;
+use crate::view::small::{click_fn, memo, spawn_local};
 
 /// 会話の発言から作ったスレッドの表。会話の画面が [`ThreadLinks::provide`] で渡し、発言ごとの
 /// [`StartThreadButton`] が引く。

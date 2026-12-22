@@ -3,7 +3,6 @@
 //! iOS の Safari は、タップの処理の中で `share()` を呼ばないと断る。そこで「取る」と「共有」を別のボタンにする。
 //! 取るのは、利用者がサイズを見て押したあとだけ。
 
-use crate::view::small::{click_fn, spawn_local};
 use std::sync::Arc;
 
 use deck_api::ThreadPostId;
@@ -14,6 +13,7 @@ use crate::client;
 use crate::share::{self, ShareError};
 use crate::threads::{SharePlan, format_size};
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{click_fn, spawn_local};
 
 #[derive(Clone, PartialEq)]
 enum Fetch {

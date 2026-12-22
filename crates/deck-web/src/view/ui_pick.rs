@@ -7,7 +7,6 @@
 //!
 //! 入口は上の帯の照準のボタン（[`crate::view::pick::PickButton`]）1つにする（#639）。
 
-use crate::view::small::{Show, change_fn, click_fn, effect};
 use deck_pick::quote::{self, EMBED_QUERY, FromFrame, ToFrame};
 use leptos::ev;
 use leptos::html::Iframe;
@@ -15,6 +14,7 @@ use leptos::prelude::*;
 
 use crate::composer::{InsertAt, InsertShape};
 use crate::view::composer::Draft;
+use crate::view::small::{Show, change_fn, click_fn, effect};
 
 /// 欄から入力欄へ渡す引用の置き場。会話の入力欄が受け取って消す。
 #[derive(Clone, Copy)]

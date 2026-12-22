@@ -1,6 +1,5 @@
 //! 「Issue と PR」のタブ：読む作業を選ぶ一覧と、作業の Issue と PR（deck-ui の `reading`）。
 
-use crate::view::small::{click_fn, memo};
 use deck_api::{IdeaTriage, PrDetail, PrFile, Timestamp, WorkDetail, WorkRef};
 use leptos::prelude::*;
 
@@ -13,6 +12,7 @@ use crate::view::load::load;
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{BackLink, Chip, Loading, PageHead, priority_chip, tag_row};
 use crate::view::session::WorkSessions;
+use crate::view::small::{click_fn, memo};
 use crate::view::time::{local_date, local_time, now, utc_offset_secs};
 
 /// 読む作業を選ぶ一覧。企画ごとに、作業を列の色のプレートで並べ、列の名前も添える。

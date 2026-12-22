@@ -4,7 +4,6 @@
 //! サービスの設定に `cloud_mcp` がなければ、見出しとつなぐ方法だけを出す。トークンの値は作り直した直後に一度だけ出す。
 //! `cloud_mcp.board` があれば、Muse の掲示板のトークンも扱う。
 
-use crate::view::small::{For, Show, change_fn, click_fn, spawn_local};
 use deck_api::{StateSnapshot, TrackId};
 use leptos::prelude::*;
 
@@ -12,6 +11,7 @@ use crate::client;
 use crate::cloud::{CloudReads, board_line, markable, token_line};
 use crate::view::load::load;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{For, Show, change_fn, click_fn, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
 
 #[component]

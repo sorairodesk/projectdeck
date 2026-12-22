@@ -2,13 +2,13 @@
 //! 超えた操作に印を付ける。目標の決め方は [`crate::perf_budget`]。開いたときと、日数を変えたとき・
 //! 「読み直す」を押したときに取る。
 
-use crate::view::small::{change_fn, click_fn, effect, spawn_local};
 use deck_api::PerfReport;
 use leptos::prelude::*;
 
 use crate::client;
 use crate::perf_budget::{self, PerfRow, Verdict};
 use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle};
+use crate::view::small::{change_fn, click_fn, effect, spawn_local};
 
 #[component]
 pub fn PerfPage() -> impl IntoView {
