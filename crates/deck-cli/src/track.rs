@@ -3,8 +3,9 @@
 //! だけで、Track は動かさない（動かすのは画面か `board take`）。
 
 use deck_api::{
-    Column, StateRoute, StateSnapshot, TRACK_PROVENANCE_PATH, TrackActor, TrackCard, TrackId,
-    TrackProvenance, percent_encode,
+    BranchPush, Column, PrState, RepoRef, StateRoute, StateSnapshot, TRACK_PLACES_PATH,
+    TRACK_PROVENANCE_PATH, TrackActor, TrackCard, TrackId, TrackPlaces, TrackPlacesList,
+    TrackProvenance, TrackWorktree, WorktreeState, percent_encode,
 };
 
 use crate::board::{column_from, column_name, endpoint};
@@ -20,6 +21,11 @@ deck-cli track show --id <Track の ID> [--json] [--server <URL>]
 
 deck-cli track provenance --id <Track の ID> [--json] [--server <URL>]
     Track の出所：だれが作ったか、いつだれが採用した（Idea から上げた）か。--json は API の型をそのまま出す。
+
+deck-cli track places [--project <企画のID>] [--id <Track の ID>] [--json] [--server <URL>]
+    作業の場所：どの端末のどの worktree とブランチにあり、どの PR になっているか。worktree がもうない、
+    push していない、別の端末にある、も出す。worktree も PR もない Track は出さない。
+    --json は API の型をそのまま出す。
 
 deck-cli track model-suggestion --kind <種類> [--project <企画のID>] [--json] [--server <URL>]
     仕事の種類（implement research review optimize docs）ごとの振り分けの提案：おすすめのモデル、試す候補、
@@ -57,7 +63,17 @@ pub enum TrackCommand {
     Show(TrackShowCommand),
     /// `track provenance`。中身は `show` と同じ（Track の ID と `--json`）。
     Provenance(TrackShowCommand),
+    Places(TrackPlacesCommand),
     ModelSuggestion(ModelSuggestionCommand),
+}
+
+/// `track places` の内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackPlacesCommand {
+    pub server: Endpoint,
+    pub project: Option<String>,
+    pub id: Option<TrackId>,
+    pub json: bool,
 }
 
 /// `track model-suggestion` の内容。
@@ -127,6 +143,24 @@ pub fn parse_track(args: &[String], server: Option<String>) -> Result<TrackComma
             } else {
                 TrackCommand::Provenance(cmd)
             })
+        }
+        "places" => {
+            let (mut project, mut id) = (None, None);
+            args::split(&rest, false, &usage, |name, value| {
+                match name {
+                    "--project" => project = Some(value),
+                    "--id" => id = Some(value),
+                    "--server" => server = Some(value),
+                    _ => return false,
+                }
+                true
+            })?;
+            Ok(TrackCommand::Places(TrackPlacesCommand {
+                server: endpoint(server),
+                project: project.filter(|p| !p.trim().is_empty()),
+                id: id.filter(|i| !i.trim().is_empty()).map(TrackId),
+                json,
+            }))
         }
         "model-suggestion" => {
             let (mut kind, mut project) = (None, None);
@@ -364,6 +398,96 @@ pub fn provenance_lines(provenance: &TrackProvenance, offset_secs: i32) -> Vec<S
     lines
 }
 
+/// 作業の場所の道のり（`GET /v2/track-places`、#488）。
+fn track_places_path(project: Option<&str>, id: Option<&TrackId>) -> String {
+    let query: Vec<String> = [
+        project.map(|p| format!("project={}", percent_encode(p))),
+        id.map(|id| format!("track={}", percent_encode(&id.0))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if query.is_empty() {
+        TRACK_PLACES_PATH.to_owned()
+    } else {
+        format!("{TRACK_PLACES_PATH}?{}", query.join("&"))
+    }
+}
+
+pub fn fetch_track_places(cmd: &TrackPlacesCommand) -> Result<TrackPlacesList, CliError> {
+    get_json(
+        &cmd.server,
+        &track_places_path(cmd.project.as_deref(), cmd.id.as_ref()),
+    )
+}
+
+/// 作業の場所の行。Track ごとに見出しの行と、worktree・ブランチ・PR を1行ずつ。
+pub fn track_places_lines(list: &TrackPlacesList) -> Vec<String> {
+    if list.items.is_empty() {
+        return vec!["worktree か PR のある Track はない".into()];
+    }
+    list.items.iter().flat_map(places_lines).collect()
+}
+
+fn places_lines(places: &TrackPlaces) -> Vec<String> {
+    let mut lines = vec![format!(
+        "{} {} 「{}」",
+        places.project.0, places.track.0, places.title
+    )];
+    lines.extend(places.worktrees.iter().map(worktree_line));
+    for branch in &places.branches {
+        let push = match branch.push {
+            BranchPush::Pushed => "push 済み",
+            BranchPush::NotPushed => "push していない",
+            BranchPush::Unknown => "push したかは分からない",
+        };
+        let mut line = format!(
+            "  ブランチ：{}{}（{push}）",
+            repo_prefix(branch.repo.as_ref()),
+            branch.name
+        );
+        if let Some(url) = &branch.url {
+            line.push_str(&format!(" {url}"));
+        }
+        lines.push(line);
+    }
+    for pr in &places.prs {
+        let state = match pr.state {
+            Some(PrState::Draft) => "Draft",
+            Some(PrState::Open) => "開いている",
+            Some(PrState::Merged) => "マージ済み",
+            Some(PrState::Closed) => "クローズ",
+            None => "状態は未取得",
+        };
+        let fork = if pr.from_fork { "・fork から" } else { "" };
+        lines.push(format!(
+            "  PR：#{}（{state}{fork}） {}",
+            pr.number.0, pr.url
+        ));
+    }
+    lines
+}
+
+fn worktree_line(worktree: &TrackWorktree) -> String {
+    let host = worktree.host_name.as_deref().unwrap_or(&worktree.host.0);
+    let state = match worktree.state {
+        WorktreeState::Present => "",
+        WorktreeState::Removed => "・もう片付いている",
+        WorktreeState::Remote => "・別の端末",
+        WorktreeState::Unread => "・worktree として読めない",
+    };
+    let branch = match (&worktree.branch, worktree.state) {
+        (Some(branch), _) => format!(" {branch}"),
+        (None, WorktreeState::Present) => " ブランチの上にいない".into(),
+        (None, _) => String::new(),
+    };
+    format!("  worktree：{}（{host}{state}）{branch}", worktree.path)
+}
+
+fn repo_prefix(repo: Option<&RepoRef>) -> String {
+    repo.map_or_else(String::new, |repo| format!("{}/{} ", repo.owner, repo.name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,5 +680,79 @@ mod tests {
             ["作った：Issue から取り込み", "採用：まだない"]
         );
         assert_eq!(actor_label(&TrackActor::Duet), "Duet");
+    }
+
+    #[test]
+    fn places_take_a_project_or_a_track() {
+        let TrackCommand::Places(cmd) = parse_track(
+            &args(&["track", "places", "--project", "a b", "--json"]),
+            None,
+        )
+        .unwrap() else {
+            panic!("places ではない");
+        };
+        assert_eq!(
+            (cmd.project.as_deref(), &cmd.id, cmd.json),
+            (Some("a b"), &None, true)
+        );
+        assert_eq!(
+            track_places_path(cmd.project.as_deref(), Some(&TrackId("t1".into()))),
+            "/v2/track-places?project=a%20b&track=t1"
+        );
+        assert_eq!(track_places_path(None, None), "/v2/track-places");
+        assert!(parse_track(&args(&["track", "places", "--column", "todo"]), None).is_err());
+    }
+
+    #[test]
+    fn places_show_every_worktree_branch_and_pr() {
+        let list: TrackPlacesList = serde_json::from_value(serde_json::json!({
+            "generated_at": "2026-12-22T00:00:00Z",
+            "items": [{
+                "track": "t1",
+                "project": "deck",
+                "title": "題",
+                "worktrees": [
+                    { "host": "server", "path": "/w/one", "state": "present",
+                      "branch": "feature/a", "sessions": ["s2"] },
+                    { "host": "server", "path": "/w/two", "state": "present", "sessions": ["s1"] },
+                    { "host": "server", "path": "/w/old", "state": "removed", "sessions": ["s0"] },
+                    { "host": "mac", "host_name": "MacBook", "path": "/u/w", "state": "remote",
+                      "sessions": ["s3"] },
+                ],
+                "branches": [
+                    { "repo": { "owner": "o", "name": "r" }, "name": "feature/a", "push": "not_pushed" },
+                    { "repo": { "owner": "o", "name": "r" }, "name": "feature/b", "push": "pushed",
+                      "url": "https://github.com/o/r/tree/feature/b" },
+                ],
+                "prs": [
+                    { "repo": { "owner": "o", "name": "r" }, "number": 7, "state": "draft",
+                      "url": "https://github.com/o/r/pull/7", "branch": "feature/b" },
+                    { "repo": { "owner": "o", "name": "r" }, "number": 6,
+                      "url": "https://github.com/o/r/pull/6", "from_fork": true },
+                ],
+            }],
+        }))
+        .unwrap();
+        assert_eq!(
+            track_places_lines(&list),
+            [
+                "deck t1 「題」",
+                "  worktree：/w/one（server） feature/a",
+                "  worktree：/w/two（server） ブランチの上にいない",
+                "  worktree：/w/old（server・もう片付いている）",
+                "  worktree：/u/w（MacBook・別の端末）",
+                "  ブランチ：o/r feature/a（push していない）",
+                "  ブランチ：o/r feature/b（push 済み） https://github.com/o/r/tree/feature/b",
+                "  PR：#7（Draft） https://github.com/o/r/pull/7",
+                "  PR：#6（状態は未取得・fork から） https://github.com/o/r/pull/6",
+            ]
+        );
+        assert_eq!(
+            track_places_lines(&TrackPlacesList {
+                items: Vec::new(),
+                ..list
+            }),
+            ["worktree か PR のある Track はない"]
+        );
     }
 }

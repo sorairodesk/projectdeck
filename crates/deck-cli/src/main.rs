@@ -49,6 +49,7 @@ use deck_cli::{
     picked_entry, queue_entry_title, queue_lines, remove_prompt, remove_queue_entry, set_overnight,
 };
 use deck_cli::{calibration_lines, fetch_calibration};
+use deck_cli::{fetch_track_places, track_places_lines};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -318,6 +319,15 @@ fn run_track(args: &[String], server: Option<String>) -> Result<(), CliError> {
                 print_json(&provenance)
             } else {
                 print_lines(provenance_lines(&provenance, local_utc_offset()));
+                Ok(())
+            }
+        }
+        TrackCommand::Places(cmd) => {
+            let places = fetch_track_places(&cmd)?;
+            if cmd.json {
+                print_json(&places)
+            } else {
+                print_lines(track_places_lines(&places));
                 Ok(())
             }
         }

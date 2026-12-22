@@ -137,6 +137,10 @@ const COMMANDS: &[Command] = &[
                 options: &["--id", "--json", "--server"],
             },
             Action {
+                name: "places",
+                options: &["--project", "--id", "--json", "--server"],
+            },
+            Action {
                 name: "model-suggestion",
                 options: &["--kind", "--project", "--json", "--server"],
             },
