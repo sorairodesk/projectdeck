@@ -1,17 +1,20 @@
 //! おやすみモード（#412）の画面：上のバーの月のボタンと、その欄（ON・OFF と終わる時刻）、ON の間に
-//! 本文の上に出す帯。時刻の計算は `crate::overnight`。
+//! 本文の上に出す帯。欄の中には、最後に終わった夜のまとめ（朝のまとめ）も開ける。時刻の計算と、まとめの
+//! 並べ方は `crate::overnight`。
 //!
 //! 状態は全体の状態（`StateSnapshot`）に入らないので、開いたときと [`REFETCH_MS`] ごとにサービスへ
 //! 聞く。終わる時刻を過ぎたら、聞き直す前でも1分ごとの「今」で帯を消す。
 
-use deck_api::{OvernightMode, Timestamp};
+use deck_api::{OvernightMode, OvernightSpan, Timestamp};
+use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::client;
-use crate::overnight::{self, DEFAULT_CLOCK};
+use crate::overnight::{self, DEFAULT_CLOCK, SummaryRow, SummarySection, SummaryView};
+use crate::view::load::load;
 use crate::view::minute;
-use crate::view::time::{self, utc_offset_secs};
+use crate::view::time::{self, local_time, utc_offset_secs};
 
 /// サービスに聞き直す間隔。ほかの端末で切り替えたときにも追いつく。
 const REFETCH_MS: i32 = 5 * 60_000;
@@ -32,6 +35,12 @@ impl Overnight {
     fn until(self, now: Timestamp) -> Option<Timestamp> {
         self.mode
             .with(|m| m.as_ref().and_then(|m| overnight::active_until(m, now)))
+    }
+
+    /// 1分ごとの「今」で見た、最後に終わった夜。
+    fn last_night(self, now: Timestamp) -> Option<OvernightSpan> {
+        self.mode
+            .with(|m| m.as_ref().and_then(|m| overnight::last_night(m, now)))
     }
 
     /// ON にする・時刻を変える（`until`）、OFF にする（`None`）。
@@ -101,9 +110,25 @@ pub fn OvernightButton() -> impl IntoView {
         ),
         None => "おやすみモード".to_owned(),
     };
+    // 閉じたら月のボタンへ焦点を戻す（欄の中の焦点が消えて、文書の頭に戻らないように）。
+    let button = NodeRef::<html::Button>::new();
+    let close = Callback::new(move |()| {
+        open.set(false);
+        if let Some(button) = button.get_untracked() {
+            let _ = button.focus();
+        }
+    });
+    // Esc は、焦点が月のボタンにあっても欄の中にあっても閉じる。
+    let on_key = move |ev: leptos::ev::KeyboardEvent| {
+        if open.get_untracked() && ev.key() == "Escape" && !ev.is_composing() {
+            ev.prevent_default();
+            close.run(());
+        }
+    };
     view! {
-        <div class="overnight-host">
+        <div class="overnight-host" on:keydown=on_key>
             <button
+                node_ref=button
                 type="button"
                 class="icon-button overnight-button"
                 class:on=on
@@ -117,7 +142,7 @@ pub fn OvernightButton() -> impl IntoView {
                 {moon_icon()}
             </button>
             <Show when=move || open.get()>
-                <OvernightPanel state=state now=now open=open />
+                <OvernightPanel state=state now=now open=open close=close />
             </Show>
         </div>
     }
@@ -126,7 +151,13 @@ pub fn OvernightButton() -> impl IntoView {
 
 /// ON・OFF と終わる時刻の欄。
 #[component]
-fn OvernightPanel(state: Overnight, now: Signal<Timestamp>, open: RwSignal<bool>) -> impl IntoView {
+fn OvernightPanel(
+    state: Overnight,
+    now: Signal<Timestamp>,
+    open: RwSignal<bool>,
+    /// 欄を閉じて、月のボタンへ焦点を戻す。
+    close: Callback<()>,
+) -> impl IntoView {
     let offset = utc_offset_secs();
     // 時刻の入力の値。ON なら今の終わる時刻、OFF なら既定。
     let clock = RwSignal::new(state.until(now.get_untracked()).map_or_else(
@@ -145,19 +176,12 @@ fn OvernightPanel(state: Overnight, now: Signal<Timestamp>, open: RwSignal<bool>
         }
     };
     let on = move || state.until(now.get()).is_some();
-    let on_key = move |ev: leptos::ev::KeyboardEvent| {
-        if ev.key() == "Escape" {
-            ev.prevent_default();
-            open.set(false);
-        }
-    };
     view! {
         <section
             id="overnight-panel"
             class="overnight-panel"
             role="dialog"
             aria-label="おやすみモード"
-            on:keydown=on_key
             data-ui="overnight-panel"
         >
             <h2 class="overnight-title">"おやすみモード"</h2>
@@ -211,7 +235,7 @@ fn OvernightPanel(state: Overnight, now: Signal<Timestamp>, open: RwSignal<bool>
                         "いま終える"
                     </button>
                 </Show>
-                <button type="button" on:click=move |_| open.set(false)>
+                <button type="button" on:click=move |_| close.run(())>
                     "閉じる"
                 </button>
             </div>
@@ -220,7 +244,157 @@ fn OvernightPanel(state: Overnight, now: Signal<Timestamp>, open: RwSignal<bool>
                     view! { <p class="notice notice-error" role="alert">{format!("切り替えられません：{e}")}</p> }
                 })
             }}
+            <MorningSummary state=state now=now open=open />
         </section>
+    }
+}
+
+/// 朝のまとめの入口と中身。開いたときだけ取り、おやすみモードの状態を聞き直すたびに取り直す（朝に答えた
+/// 判断が、待っている判断に残り続けないように）。
+#[component]
+fn MorningSummary(
+    state: Overnight,
+    now: Signal<Timestamp>,
+    /// 月のボタンの欄。判断待ちへ飛んだら閉じる（欄が行き先の画面を隠さないように）。
+    open: RwSignal<bool>,
+) -> impl IntoView {
+    let shown = RwSignal::new(false);
+    let night = Memo::new(move |_| state.last_night(now.get()));
+    // 状態をまだ聞けていない間は、夜がなかったとは言わない。
+    let known = move || state.mode.with(Option::is_some);
+    view! {
+        <Show when=known>
+            <div class="overnight-morning">
+                <Show
+                    when=move || night.get().is_some()
+                    fallback=|| view! {
+                        <p class="weak overnight-when">
+                            "朝のまとめは、おやすみモードの夜が一度終わると、ここに出ます。"
+                        </p>
+                    }
+                >
+                    <button
+                        type="button"
+                        class="overnight-morning-toggle"
+                        aria-expanded=move || shown.get().to_string()
+                        aria-controls="overnight-summary"
+                        on:click=move |_| shown.update(|s| *s = !*s)
+                        data-ui="overnight-summary-toggle"
+                    >
+                        "朝のまとめ"
+                    </button>
+                    <Show when=move || shown.get()>
+                        <SummaryBody state=state night=night open=open />
+                    </Show>
+                </Show>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn SummaryBody(
+    state: Overnight,
+    night: Memo<Option<OvernightSpan>>,
+    open: RwSignal<bool>,
+) -> impl IntoView {
+    let loaded = load(move || {
+        state.mode.track();
+        night.track();
+        client::fetch_overnight_summary()
+    });
+    // 中身が変わったときだけ描き直す（取り直しのたびに、中の焦点が消えないように）。
+    let view = Memo::new(move |_| {
+        loaded
+            .data
+            .with(|d| d.as_ref().map(|d| overnight::summary_view(d.as_ref())))
+    });
+    view! {
+        <div id="overnight-summary" class="overnight-summary" data-ui="overnight-summary">
+            {move || loaded.error.get().map(|e| view! {
+                <p class="notice notice-error" role="alert">{format!("朝のまとめを取得できません：{e}")}</p>
+            })}
+            {move || match view.get() {
+                None => loaded.error.with(Option::is_none).then(|| view! {
+                    <p class="weak overnight-when" role="status">"読み込み中…"</p>
+                }).into_any(),
+                Some(SummaryView::NoNight) => view! {
+                    <p class="weak overnight-when">"終わった夜はまだありません。"</p>
+                }.into_any(),
+                Some(SummaryView::Night { night, sections }) => view! {
+                    <p class="weak overnight-when">
+                        {format!("{} から {} まで", local_time(night.since), local_time(night.until))}
+                    </p>
+                    {sections.into_iter().map(|s| section_view(s, open)).collect_view()}
+                }.into_any(),
+            }}
+        </div>
+    }
+}
+
+fn section_view(section: SummarySection, open: RwSignal<bool>) -> impl IntoView {
+    let SummarySection {
+        key,
+        title,
+        empty,
+        rows,
+    } = section;
+    let count = rows.len();
+    let body = if rows.is_empty() {
+        view! { <p class="weak overnight-when">{empty}</p> }.into_any()
+    } else {
+        let rows = rows.into_iter().map(|r| row_view(r, open)).collect_view();
+        view! { <ul class="overnight-rows">{rows}</ul> }.into_any()
+    };
+    view! {
+        <section class="overnight-section" data-ui="overnight-section" data-ui-key=key>
+            <h3 class="overnight-section-title">
+                {title}
+                {(count > 0).then(|| format!("（{count} 件）"))}
+            </h3>
+            {body}
+        </section>
+    }
+}
+
+fn row_view(row: SummaryRow, open: RwSignal<bool>) -> impl IntoView {
+    let SummaryRow {
+        kind,
+        at,
+        ask,
+        href,
+        notes,
+    } = row;
+    let time = local_time(at);
+    let meta = if kind.is_empty() {
+        time
+    } else {
+        format!("{kind}・{time}")
+    };
+    let ask = match href {
+        Some(href) => view! {
+            <a class="overnight-ask" href=href on:click=move |_| open.set(false)>{ask}</a>
+        }
+        .into_any(),
+        None => view! { <span class="overnight-ask">{ask}</span> }.into_any(),
+    };
+    let notes = notes
+        .into_iter()
+        .map(|(name, text)| {
+            view! {
+                <p class="overnight-note">
+                    <span class="overnight-note-name">{name}</span>
+                    <span>{text}</span>
+                </p>
+            }
+        })
+        .collect_view();
+    view! {
+        <li class="overnight-row">
+            {ask}
+            <span class="weak overnight-meta">{meta}</span>
+            {notes}
+        </li>
     }
 }
 
