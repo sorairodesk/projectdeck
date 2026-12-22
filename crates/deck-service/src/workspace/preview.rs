@@ -21,9 +21,7 @@
 //! 止められない。そのプロセスが worktree の中を作業フォルダにしていれば、片付けはその worktree を外さない
 //! （[`super::Shell::in_use`]）。
 //!
-//! 画面・api・proxy から始める・止める・触るのは次の段（#102）。それまでは、片付けの前の [`stop`] と
-//! 試験だけが使う。
-#![cfg_attr(not(test), allow(dead_code))]
+//! Track の ID で呼ぶ api は `service/preview.rs`。画面と、Deck を通して見る proxy は次の段（#102）。
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -120,10 +118,24 @@ impl std::fmt::Display for End {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     /// dev server に渡したポート。
+    #[cfg_attr(not(test), allow(dead_code))] // 次の段の proxy が使う。
     pub port: u16,
     pub state: State,
     /// 出力を残しているファイル。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub log: PathBuf,
+}
+
+/// `.deck/hooks.json` の今の中身で、プレビューを始めてよいか（[`readiness`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Readiness {
+    /// `preview` が書いてない（ファイルがない場合も）。
+    Missing,
+    /// ファイルを読めない（わけ）。
+    Unreadable(String),
+    /// 今の中身の承認がまだ。
+    Unapproved,
+    Approved,
 }
 
 struct Preview {
@@ -322,6 +334,37 @@ pub fn stop(worktree: &Path) -> bool {
     stopped
 }
 
+/// このプロセスが始めた、`worktree` のプレビューだけを止める（終わるまで待つ）。Deck を止めるときに使う。
+/// [`stop`] と違って [`PID_FILE`] は見ない：同じ worktree で次の版の Deck が始めたものを止めないため。
+pub fn stop_started(worktree: &Path) -> bool {
+    let entry = registry().remove(&key_of(worktree));
+    entry.is_some_and(|preview| preview.end(End::Stopped))
+}
+
+/// worktree `worktree` の `.deck/hooks.json` の今の中身で、プレビューを始めてよいか。[`start`] も始める前に
+/// 同じことを確かめる。
+pub fn readiness(worktree: &Path) -> Readiness {
+    match hooks::declared(worktree) {
+        Err(error) => Readiness::Unreadable(error),
+        Ok(Some(declared)) if declared.hooks.preview.is_some() => {
+            if hooks::is_approved(worktree, &declared.digest) {
+                Readiness::Approved
+            } else {
+                Readiness::Unapproved
+            }
+        }
+        Ok(_) => Readiness::Missing,
+    }
+}
+
+/// worktree `worktree` のプレビューの出力のファイル（まだないこともある）。止まったあとも、Deck を起こし
+/// 直したあとも同じ場所。帯がなければ `None`。
+pub fn log_file(worktree: &Path, data_dir: Option<&Path>) -> Option<PathBuf> {
+    let git_dir = deck_agent::git_dir(worktree)?;
+    let slot = slots::slot_of(worktree)?;
+    Some(log_path(data_dir, &git_dir, &slot.db_name))
+}
+
 /// worktree `worktree` のプレビューの様子（このあいだに始めたものがなければ `None`）。
 pub fn status(worktree: &Path) -> Option<Status> {
     registry()
@@ -358,6 +401,11 @@ fn watch(preview: &Preview) {
                 preview.end(End::Error(error.to_string()));
                 return;
             }
+        }
+        // 片付けと行き違いに始めると、worktree が外れたあとに残る。だれも止められなくなるので止める。
+        if !preview.git_dir.exists() {
+            preview.end(End::Error("worktree がなくなった".into()));
+            return;
         }
         if preview.state() == State::Starting {
             if port_open(preview.port) {
@@ -839,5 +887,45 @@ pub(crate) mod tests {
             process_group_of(std::process::id()),
             Some(getpgrp().as_raw_nonzero().get() as u32)
         );
+    }
+
+    /// 動いている間に worktree が外れたら、残さずに止める。
+    #[test]
+    fn stops_when_the_worktree_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, port) = worktree(dir.path());
+        approve_preview(&path, FAKE_SERVER);
+        start(&path, None, Limits::default()).unwrap();
+        assert!(wait_until(|| state(&path) == Some(State::Ready)));
+        git(
+            &dir.path().join("repo"),
+            &["worktree", "remove", "--force", path.to_str().unwrap()],
+        );
+        assert!(wait_until(|| matches!(
+            state(&path),
+            Some(State::Ended(End::Error(_)))
+        )));
+        assert!(!port_open(port));
+    }
+
+    /// Deck を止めるときの停止は、このプロセスが始めたものだけ。次の版の Deck が同じ worktree で始めた
+    /// もの（記録だけがあるもの）は止めない。
+    #[test]
+    fn stop_started_leaves_what_another_deck_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = worktree(dir.path());
+        approve_preview(&path, FAKE_SERVER);
+        let mut other = Command::new("sleep")
+            .arg("600")
+            .current_dir(&path)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        fs::write(pid_file(&path), format!("{} 1\n", other.id())).unwrap();
+        assert!(!stop_started(&path));
+        assert!(other.try_wait().unwrap().is_none(), "まだ動いている");
+        // 利用者が止めるときは、残ったものも止める。
+        assert!(stop(&path));
+        other.wait().unwrap();
     }
 }
