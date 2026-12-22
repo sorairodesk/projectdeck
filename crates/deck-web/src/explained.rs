@@ -296,8 +296,9 @@ impl Drafts {
         &mut self.0[at].1
     }
 
-    /// 対象から外れて従来の回答欄に替わるときに、書いた文を引き渡す。書きかけがなければ `None`。印が届き直すと従来の欄も作り直されるので、渡しても答え終えるまで（[`Self::forget`]）
-    /// 手放さない。従来の欄は、書き足した文を [`Self::keep_text`] で書き戻す。
+    /// 対象から外れて従来の回答欄に替わるときに、書いた文を引き渡す。書きかけがなければ `None`。
+    /// 印が届き直すと従来の欄も作り直されるので、渡しても答え終えるまで（[`Self::forget`]）手放さない。
+    /// 従来の欄は、書き足した文を [`Self::keep_text`] で書き戻す。
     pub fn hand_over(&mut self, id: &AttentionId) -> Option<String> {
         let draft = self.find(id)?;
         // 従来の欄に案や見送りの理由の欄までは移せないので、書いた文は全部文章の欄へまとめる。
@@ -319,6 +320,16 @@ impl Drafts {
             return false;
         };
         draft.text = text;
+        true
+    }
+
+    /// 送った答えが届かなかった。書きかけがなければ（替わった欄から先に答え終えた）何もせず `false`。
+    pub fn fail(&mut self, id: &AttentionId, message: String) -> bool {
+        let Some(draft) = self.find(id) else {
+            return false;
+        };
+        draft.sending = false;
+        draft.error = Some(message);
         true
     }
 
@@ -698,8 +709,13 @@ mod tests {
             d.sending = true;
         }
         assert_eq!(drafts.hand_over(&id).as_deref(), Some(""));
-        drafts.edit(&id).error = Some("届きませんでした".into());
+        assert!(drafts.fail(&id, "届きませんでした".into()));
         assert_eq!(error(&drafts).as_deref(), Some("届きませんでした"));
+        assert!(!drafts.read(&id, |d| d.sending));
+        // 替わった欄から答え終えたあとに前の失敗が届いても、書きかけを作り直さない。
+        assert!(drafts.forget(&id));
+        assert!(!drafts.fail(&id, "届きませんでした".into()));
+        assert_eq!(drafts.hand_over(&id), None);
     }
 
     #[test]

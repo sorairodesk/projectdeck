@@ -184,11 +184,7 @@ fn ExplainedAnswer(
         spawn_local(async move {
             let result = client::explained_answer(&id, &request).await;
             let failed = |message: String| {
-                drafts().update(|d| {
-                    let draft = d.edit(&id);
-                    draft.sending = false;
-                    draft.error = Some(message);
-                });
+                drafts().maybe_update(|d| d.fail(&id, message));
             };
             match result {
                 Ok(item) => {
@@ -297,7 +293,10 @@ fn ExplainedAnswer(
 
     view! {
         <div class="answer-explained" data-presentation=view_model.presentation_id.clone()>
-            {head.is_none().then(|| view! { <p class="ask">{view_model.ask.clone()}</p> })}
+            {head.is_none().then(|| {
+                let kind = item.with_value(|item| item.kind);
+                super::attention::ask_view(kind, view_model.ask.clone(), "attention-ask")
+            })}
             {head}
             {deadline}
             {details}

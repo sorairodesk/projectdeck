@@ -966,8 +966,8 @@ pub fn row_label(item: &AttentionItem, detail: &str, max: usize) -> String {
     format!("{kind}{detail}")
 }
 
-/// 問いをそのままの形で使う所（検索のパレット、bot の報告、[`crate::cards::project_attention`]）の1行。ライブの問いを出してよい行は問い
-/// （`ask`）を縮めずに、正式対象の行は [`row_label`] と同じ識別用の名前を返す。
+/// 問いをそのままの形で使う所（検索のパレット、bot の報告、[`crate::cards::project_attention`]）の1行。
+/// ライブの問いを出してよい行は問い（`ask`）を縮めずに、正式対象の行は [`row_label`] と同じ識別用の名前を返す。
 pub fn ask_or_label(item: &AttentionItem, detail: &str) -> String {
     if shows_live_question(item) {
         item.ask.clone()
