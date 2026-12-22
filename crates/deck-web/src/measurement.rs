@@ -219,6 +219,19 @@ pub fn verdict_label(verdict: MeasurementVerdict) -> (&'static str, &'static str
     }
 }
 
+/// 結果の1件の行のクラス。「人が決める」だけ、太い線と太字にする（`style/080-works-tracks.css`）。
+pub fn result_class(verdict: MeasurementVerdict) -> &'static str {
+    match verdict {
+        MeasurementVerdict::Exception => "measurement-result undecided",
+        MeasurementVerdict::Accept | MeasurementVerdict::Reject => "measurement-result",
+    }
+}
+
+/// 結果を読めなかったときの文。
+pub fn results_failed(reason: &str) -> String {
+    format!("計測の結果を取得できません：{reason}（この欄を開き直すと、もう一度読みます）")
+}
+
 /// 一覧の見出し。件数と、判定ごとの数。
 pub fn results_heading(list: &MeasurementResultList) -> String {
     if list.items.is_empty() {
@@ -476,6 +489,19 @@ mod tests {
         assert_eq!(
             verdict_label(MeasurementVerdict::Exception),
             ("！", "人が決める")
+        );
+        // 太い線と太字は「人が決める」だけ。
+        let undecided = |verdict| result_class(verdict).contains("undecided");
+        assert!(undecided(MeasurementVerdict::Exception));
+        assert!(!undecided(MeasurementVerdict::Accept));
+        assert!(!undecided(MeasurementVerdict::Reject));
+    }
+
+    #[test]
+    fn a_failed_read_says_why_and_how_to_retry() {
+        assert_eq!(
+            results_failed("サービスに届かない"),
+            "計測の結果を取得できません：サービスに届かない（この欄を開き直すと、もう一度読みます）"
         );
     }
 

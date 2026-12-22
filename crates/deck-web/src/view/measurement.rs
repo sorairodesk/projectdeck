@@ -7,10 +7,7 @@
 //! 候補ごとの結果は、欄を開いたときに読む（看板を開くたびには読まない）。結果の契約の写しを今の契約と
 //! 比べるので、契約の一覧も一緒に読み直す。
 
-use deck_api::{
-    AttachedMeasurement, MeasurementResult, MeasurementResultList, MeasurementTarget,
-    MeasurementVerdict,
-};
+use deck_api::{AttachedMeasurement, MeasurementResult, MeasurementResultList, MeasurementTarget};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -63,8 +60,14 @@ impl MeasurementIndex {
             .with(|items| m::attached_to(items.as_deref()?, target).cloned())
     }
 
-    fn put(self, attached: AttachedMeasurement) {
+    /// 付ける・外すが通った。サービスに届いたので、前の読み直しの失敗は消す。
+    fn edited(self) {
         self.edits.update(|n| *n += 1);
+        self.error.set(None);
+    }
+
+    fn put(self, attached: AttachedMeasurement) {
+        self.edited();
         self.items.update(|items| {
             let items = items.get_or_insert_with(Vec::new);
             items.retain(|item| item.target != attached.target);
@@ -73,7 +76,7 @@ impl MeasurementIndex {
     }
 
     fn drop_target(self, target: &MeasurementTarget) {
-        self.edits.update(|n| *n += 1);
+        self.edited();
         self.items.update(|items| {
             if let Some(items) = items {
                 items.retain(|item| &item.target != target);
@@ -129,9 +132,7 @@ pub fn MeasurementPanel(target: MeasurementTarget) -> impl IntoView {
                     results_error.try_set(None);
                 }
                 Err(failed) => {
-                    results_error.try_set(Some(format!(
-                        "計測の結果を取得できません：{failed}（この欄を開き直すと、もう一度読みます）"
-                    )));
+                    results_error.try_set(Some(m::results_failed(&failed.to_string())));
                 }
             }
             reading.try_set(false);
@@ -410,12 +411,8 @@ fn MeasurementResults(
 fn result_row(result: &MeasurementResult, note: Option<String>) -> impl IntoView + use<> {
     let (mark, name) = m::verdict_label(result.verdict);
     let line = m::result_line(result, &local_time(result.measured_at));
-    let class = match result.verdict {
-        MeasurementVerdict::Exception => "measurement-result undecided",
-        _ => "measurement-result",
-    };
     view! {
-        <li class=class data-ui="measurement-result">
+        <li class=m::result_class(result.verdict) data-ui="measurement-result">
             <p class="measurement-result-head">
                 <span class="chip"><span aria-hidden="true">{mark}</span>{format!(" {name}")}</span>
                 <span class="measurement-candidate">{result.candidate.clone()}</span>
