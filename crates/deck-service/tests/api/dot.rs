@@ -470,7 +470,7 @@ async fn dot_reads_deck_through_read_only_mcp_tools() {
 /// 企画 `p` の承認の設定をすべて「自動」にした dot。
 /// 作業を始める・送るの承認を「自動」にし、#1・#2 の Track を利用者が採用した（Todo に上げた）dot。
 /// bot が承認なしに始めるのは、採用した Track の Issue だけ（#299）。
-async fn dot_harness(store: impl DeckStore + 'static) -> (Harness, Router) {
+pub(crate) async fn dot_harness(store: impl DeckStore + 'static) -> (Harness, Router) {
     let (h, app) = new_project_dot_harness(store).await;
     for kind in [DotWriteKind::StartSession, DotWriteKind::SendMessage] {
         let k = format!("auto-{kind:?}");
@@ -484,7 +484,7 @@ async fn dot_harness(store: impl DeckStore + 'static) -> (Harness, Router) {
 }
 
 /// 取り込んだばかりの企画の dot。
-async fn new_project_dot_harness(store: impl DeckStore + 'static) -> (Harness, Router) {
+pub(crate) async fn new_project_dot_harness(store: impl DeckStore + 'static) -> (Harness, Router) {
     let h = harness_built(store, None, true, None);
     h.service.poll_works().unwrap();
     let create = CreateCoordinatorRequest {
@@ -496,7 +496,11 @@ async fn new_project_dot_harness(store: impl DeckStore + 'static) -> (Harness, R
 }
 
 /// 成功する dot の書き込み。
-async fn written(app: &Router, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+pub(crate) async fn written(
+    app: &Router,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
     let (is_error, text) = tool(app, "project-p", name, arguments).await;
     assert!(!is_error, "{name}: {text}");
     serde_json::from_str(&text).unwrap()
@@ -550,7 +554,7 @@ fn agent_calls(h: &Harness) -> (usize, usize) {
 }
 
 /// dot の会話に届いた知らせ。
-fn notices(h: &Harness) -> Vec<(SessionId, String)> {
+pub(crate) fn notices(h: &Harness) -> Vec<(SessionId, String)> {
     h.runtime
         .calls()
         .into_iter()
