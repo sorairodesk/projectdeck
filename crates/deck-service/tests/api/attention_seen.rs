@@ -150,6 +150,146 @@ async fn time_use_counts_from_the_first_look_to_the_answer() {
     assert!(other.decisions.is_empty() && other.decisions_unknown == 0);
 }
 
+/// 答えのないまま閉じたもの・Deck が失効させたもの・権限の確認は、見ていても見ていなくても、人の時間に
+/// 数えない。週の振り返りの「決めた判断」のうち、利用者が答えたものと数がそろう（#819・#894）。
+#[tokio::test]
+async fn only_decisions_a_person_answered_count_and_match_the_weekly_review() {
+    let h = harness();
+    let ids = ["seen", "unseen"].map(|look| {
+        ["answered", "withdrawn", "superseded", "permission"].map(|how| format!("{how}-{look}"))
+    });
+    for id in ids.iter().flatten() {
+        let mut item = ask(id, id);
+        if id.starts_with("permission") {
+            item.kind = AttentionKind::Permission;
+        }
+        h.emit(vec![DeckEvent::AttentionOpened(item)]);
+    }
+    h.advance(60);
+    for id in &ids[0] {
+        seen(&h, id, id).await;
+    }
+    h.advance(60);
+    for id in ids.iter().flatten() {
+        let (status, answer, resolution) = match id.split('-').next().unwrap() {
+            "answered" => (AttentionStatus::Dismissed, Some(dismiss()), None),
+            "permission" => (AttentionStatus::Answered, Some(allow()), None),
+            "superseded" => (
+                AttentionStatus::Dismissed,
+                Some(dismiss()),
+                Some(AttentionResolution::Superseded),
+            ),
+            _ => (AttentionStatus::Dismissed, None, None),
+        };
+        h.emit(vec![DeckEvent::AttentionResolved(AttentionResolved {
+            id: AttentionId(id.clone()),
+            status,
+            answer,
+            resolved_at: at(T0 + 120),
+            resolution,
+        })]);
+    }
+    h.advance(60);
+
+    let report: TimeUseReport = read(h.get(TIME_USE_PATH).await).await;
+    let counted: Vec<&str> = report.decisions.iter().map(|d| d.ask.as_str()).collect();
+    assert_eq!(counted, ["answered-seen"]);
+    assert_eq!(report.decisions_unknown, 1, "見ずに答えた1件だけ");
+
+    let review: WeeklyReview = read(h.get(weekly_review_paths::WEEKLY_REVIEW).await).await;
+    let mut mine = Vec::new();
+    let mut by_deck = Vec::new();
+    for decision in &review.decisions {
+        let list = if decision.by_deck {
+            &mut by_deck
+        } else {
+            &mut mine
+        };
+        list.push(decision.id.0.as_str());
+    }
+    mine.sort_unstable();
+    by_deck.sort_unstable();
+    assert_eq!(mine, ["answered-seen", "answered-unseen"]);
+    assert_eq!(
+        by_deck,
+        [
+            "superseded-seen",
+            "superseded-unseen",
+            "withdrawn-seen",
+            "withdrawn-unseen"
+        ]
+    );
+    assert_eq!(
+        mine.len(),
+        report.decisions.len() + report.decisions_unknown as usize
+    );
+}
+
+/// 企画で絞っても「決めた判断」と数がそろう。作業（Issue）も Track もない質問は、セッションの企画で数える。
+/// おやすみモードの夜に Deck が答えたものは、見ていても利用者の判断に数えない（#819）。
+#[tokio::test]
+async fn a_project_filter_and_night_answers_match_the_weekly_review() {
+    let h = harness();
+    let mut stopped = session("s", SessionState::Unknown);
+    stopped.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
+    stopped.role = Some(SessionRole::Work);
+    h.emit(vec![
+        DeckEvent::SessionUpdated(stopped),
+        DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Project(ProjectId("p".into())),
+            session: SessionId("s".into()),
+        }),
+    ]);
+    let night = "restart-perm:permission:s:1";
+    for id in ["seen", "unseen", night] {
+        let mut item = attention(id, AttentionKind::Decision);
+        item.session = Some(SessionId("s".into()));
+        item.options = vec!["作業を再開する".into(), "このままにする".into()];
+        h.emit(vec![DeckEvent::AttentionOpened(item)]);
+    }
+    h.advance(60);
+    seen(&h, "seen", "s1").await;
+    seen(&h, night, "s2").await;
+    h.advance(60);
+    for id in ["seen", "unseen"] {
+        let response = answer(&h, &AttentionId(id.into()), dismiss(), id).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let on = SetOvernightRequest {
+        on: true,
+        until: Some(at(T0 + 8 * 3600)),
+    };
+    read::<OvernightMode>(h.post("/v2/overnight", &on).await).await;
+    h.service.tick_coordinators();
+    assert!(h.state().await.attention.is_empty(), "夜に Deck が答えた");
+    h.advance(60);
+
+    for query in ["", "?project=p"] {
+        let report: TimeUseReport = read(h.get(&format!("{TIME_USE_PATH}{query}")).await).await;
+        let counted: Vec<&str> = report
+            .decisions
+            .iter()
+            .map(|d| d.attention.0.as_str())
+            .collect();
+        assert_eq!(counted, ["seen"], "{query}");
+        assert_eq!(report.decisions[0].project, Some(ProjectId("p".into())));
+        assert_eq!(report.decisions_unknown, 1, "{query}");
+        let path = format!("{}{query}", weekly_review_paths::WEEKLY_REVIEW);
+        let review: WeeklyReview = read(h.get(&path).await).await;
+        let mut decided: Vec<(&str, bool)> = review
+            .decisions
+            .iter()
+            .map(|d| (d.id.0.as_str(), d.by_deck))
+            .collect();
+        decided.sort_unstable();
+        assert_eq!(
+            decided,
+            [(night, true), ("seen", false), ("unseen", false)],
+            "{query}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_resend_tells_unseen_and_seen_asks_apart() {
     use deck_service::{Notifications, NtfySettings};

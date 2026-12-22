@@ -3,7 +3,8 @@
 //! 呼ばれたときに、今の記録から1週間分を集める。書くのは、その週の写し（[`snapshots`]）だけ。
 //!
 //! - 判断：閉じた判断待ちのうち、期間の中で閉じたもの（権限の確認を除く）。閉じた判断待ちは新しい方から
-//!   [`super::MAX_PAGE`] 件までしか読まないので、多い週は古い方が欠ける。
+//!   [`super::MAX_PAGE`] 件までしか読まないので、多い週は古い方が欠ける。利用者の答えで閉じたのではないもの
+//!   （設定・期限・おやすみモードで答えた、失効させた、答えのないまま閉じた）には `by_deck` を付けて分ける。
 //! - 判断待ち：まだ開いているもの（権限の確認を除く）。
 //! - Track：期間の中で Done に入ったものと、作業中・Preview のまま止まっているもの。
 //! - 失敗：`<data_dir>/incidents.jsonl`（#150）の、期間の中の行。記録を始めたときに残っていた失敗
@@ -14,12 +15,13 @@
 //! - 前の週から：前の週の写しに残っていたものの、今の状態（[`snapshots`]、#230 の次の段）。
 //! - 来週の材料：頼まれたときだけ AI が根拠つきで選び、その週の写しに残す（[`picks`]、#230 の残り）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use deck_api::*;
 use deck_store::StoredState;
 use serde::Deserialize;
 
+use super::attention_seen::decided_by_person;
 use super::{MAX_PAGE, Service, invalid, lock};
 use crate::attention;
 
@@ -53,6 +55,7 @@ impl Service {
         };
         let hidden = self.hidden_ids(&state);
         let projects = session_projects(&state);
+        let overnight = lock(&self.decision_packs).overnight().clone();
         let shown = |item: &AttentionItem| {
             item.kind != AttentionKind::Permission
                 && item.session.as_ref().is_none_or(|id| !hidden.contains(id))
@@ -66,7 +69,7 @@ impl Service {
                 item.resolved_at
                     .is_some_and(|at| at >= since && at <= until)
             })
-            .map(|item| decision(item.clone(), &projects))
+            .map(|item| decision(item.clone(), &projects, &overnight))
             .filter(|d| in_project(&d.project))
             .collect();
         decisions.sort_by_key(|d| std::cmp::Reverse(d.resolved_at));
@@ -75,7 +78,7 @@ impl Service {
             .iter()
             .filter(|item| shown(item))
             .cloned()
-            .map(|item| decision(item, &projects))
+            .map(|item| decision(item, &projects, &overnight))
             .filter(|d| in_project(&d.project))
             .collect();
         pending.sort_by_key(|d| d.created_at);
@@ -205,7 +208,7 @@ impl Service {
 }
 
 /// セッションが紐づいている企画（最初に見つかった紐づけ）。
-fn session_projects(state: &StoredState) -> HashMap<SessionId, ProjectId> {
+pub(super) fn session_projects(state: &StoredState) -> HashMap<SessionId, ProjectId> {
     let track_projects: HashMap<&TrackId, &ProjectId> =
         state.tracks.iter().map(|t| (&t.id, &t.project)).collect();
     let mut map = HashMap::new();
@@ -222,13 +225,23 @@ fn session_projects(state: &StoredState) -> HashMap<SessionId, ProjectId> {
     map
 }
 
-fn decision(mut item: AttentionItem, projects: &HashMap<SessionId, ProjectId>) -> WeeklyDecision {
+/// 判断待ちの企画。作業のもの、なければセッションが紐づいているもの（`projects`、[`session_projects`]）。
+pub(super) fn project_of(
+    item: &AttentionItem,
+    projects: &HashMap<SessionId, ProjectId>,
+) -> Option<ProjectId> {
+    let of_work = item.work.as_ref().map(|work| &work.project);
+    let of_session = || item.session.as_ref().and_then(|s| projects.get(s));
+    of_work.or_else(of_session).cloned()
+}
+
+fn decision(
+    mut item: AttentionItem,
+    projects: &HashMap<SessionId, ProjectId>,
+    overnight: &HashSet<AttentionId>,
+) -> WeeklyDecision {
     attention::decorate(&mut item);
-    let project = item
-        .work
-        .as_ref()
-        .map(|work| work.project.clone())
-        .or_else(|| item.session.as_ref().and_then(|s| projects.get(s).cloned()));
+    let project = project_of(&item, projects);
     let display = item.display.take();
     WeeklyDecision {
         title: display
@@ -239,8 +252,7 @@ fn decision(mut item: AttentionItem, projects: &HashMap<SessionId, ProjectId>) -
             .map(|d| d.kind_label.clone())
             .unwrap_or_default(),
         answer: display.and_then(|d| d.answer_summary),
-        by_deck: item.by_policy == Some(true)
-            || item.resolution == Some(AttentionResolution::Expired),
+        by_deck: item.status != AttentionStatus::Open && !decided_by_person(&item, overnight),
         id: item.id,
         project,
         created_at: item.created_at,

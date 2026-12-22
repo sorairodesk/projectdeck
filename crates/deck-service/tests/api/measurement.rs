@@ -715,3 +715,43 @@ async fn asks_hold_nothing_back_and_close_with_their_work() {
         .collect();
     assert!(asks.iter().all(|a| a.decided.is_none()), "{asks:?}");
 }
+
+/// Idea を消した直後に Deck が落ちたときや、計測の記録と重なったときに残った判断待ちは、定期整理が閉じる
+/// （#971）。Idea の置き場ごと見えないときは、消されたことにしない。
+#[tokio::test]
+async fn an_ask_left_behind_by_a_deleted_idea_closes_on_the_next_round() {
+    let h = harness();
+    let idea = h.create_idea_for_project("速くする", "i1").await;
+    let kept = h.create_idea_for_project("軽くする", "i2").await;
+    // 裏の下書きが、あとで動かすファイルを書き直さないように、終わるのを待つ。
+    h.drafted(&idea.id).await;
+    h.drafted(&kept.id).await;
+    let results = measurement_paths::MEASUREMENT_RESULTS;
+    for (id, candidate) in [(&idea.id, "a"), (&kept.id, "b")] {
+        let target = MeasurementTarget::Idea(id.clone());
+        let request = result(&target, candidate, &[1.0]);
+        read::<MeasurementResult>(h.post(results, &request).await).await;
+    }
+    h.service.tick_coordinators();
+    assert_eq!(open_asks(&h).await.len(), 2, "Idea があれば閉じない");
+
+    let ideas = h.home.path().join("ideas");
+    let away = h.home.path().join("ideas-away");
+    std::fs::rename(&ideas, &away).unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(open_asks(&h).await.len(), 2, "置き場が見えないだけ");
+    std::fs::rename(&away, &ideas).unwrap();
+
+    // 判断待ちを閉じる前に落ちたときと同じく、Idea のファイルだけがなくなった状態にする。
+    std::fs::remove_file(ideas.join(format!("{}.md", idea.id.0))).unwrap();
+    h.service.tick_coordinators();
+    let left = open_asks(&h).await;
+    assert_eq!(left.len(), 1);
+    assert!(left[0].ask.contains("Idea「軽くする」"));
+    let closed: ResolvedAttentionList = read(h.get("/v2/attention/resolved").await).await;
+    let gone = closed.items[0].display.as_ref().unwrap();
+    assert_eq!(
+        gone.answer_summary.as_deref(),
+        Some("失効（Idea が消された）")
+    );
+}

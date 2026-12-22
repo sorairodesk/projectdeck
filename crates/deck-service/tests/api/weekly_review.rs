@@ -33,6 +33,7 @@ async fn the_week_lists_answered_and_open_decisions_without_permission_checks() 
     assert_eq!(decided, ["d1"]);
     assert!(review.decisions[0].answer.is_some());
     assert!(!review.decisions[0].by_deck);
+    assert!(!review.pending[0].by_deck, "開いているものには付けない");
     let pending: Vec<&str> = review.pending.iter().map(|d| d.id.0.as_str()).collect();
     assert_eq!(pending, ["d2"]);
     assert!(review.incidents.is_empty());
