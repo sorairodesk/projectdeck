@@ -251,6 +251,17 @@ impl Worktree {
             })
     }
 
+    /// `git worktree add` で作ったフォルダの、元の clone。元の clone そのものなら `None`。
+    pub(crate) fn main_clone(&self) -> Option<PathBuf> {
+        if !self.follow_links {
+            return None;
+        }
+        let git = git_dir(&self.root)?;
+        let common = std::fs::read_to_string(git.join("commondir")).ok()?;
+        let common = git.join(common.trim()).canonicalize().ok()?;
+        common.parent().map(Path::to_path_buf)
+    }
+
     /// origin の URL（小文字）。git の設定のファイルを読む。分からなければ `None`。
     fn origin_url(&self) -> Option<String> {
         if !self.follow_links {
@@ -403,11 +414,6 @@ impl Worktree {
     /// あるか。道具は手順のファイルを上へ探すので、ないと作業フォルダの外のものが動く。
     pub(crate) fn has_above(&self, cwd: &Path, names: &[&str]) -> bool {
         self.found_above(cwd, names).is_some()
-    }
-
-    /// `names` のファイルを `cwd` から上へ探す道具が、作業フォルダの外のものを使わないか。
-    pub(crate) fn finds_inside(&self, cwd: &Path, names: &[&str]) -> bool {
-        self.has_above(cwd, names) || !self.has_outside_above(names)
     }
 
     /// [`Self::has_above`] の、いちばん近いファイルの中身。字面だけで確かめるときは空。

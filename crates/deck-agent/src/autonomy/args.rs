@@ -172,7 +172,14 @@ pub(super) fn plain(text: &str) -> Word {
 }
 
 /// 秘密が入っていることの多い名前（フォルダとファイル）。
-const SECRET_NAMES: [&str; 47] = [
+const SECRET_NAMES: [&str; 54] = [
+    ".s3cfg",
+    "credential.json",
+    "credentials.csv",
+    "credentials.txt",
+    "password.txt",
+    "passwords.txt",
+    "secret.txt",
     ".azure",
     ".dockercfg",
     ".gcloud",
@@ -268,15 +275,27 @@ pub(super) fn is_secret(path: &str) -> bool {
             return false;
         }
         let lower = name.to_ascii_lowercase();
-        let name = BACKUP_ENDS
+        // `server.key.bak.old`・`server.key.1` は、控えの終わりを外した名前で見る。
+        let mut name = lower.as_str();
+        while let Some(rest) = BACKUP_ENDS
             .iter()
-            .find_map(|end| lower.strip_suffix(end))
-            .unwrap_or(&lower);
+            .find_map(|end| name.strip_suffix(end))
+            .or_else(|| {
+                let (rest, end) = name.rsplit_once('.')?;
+                (!end.is_empty() && end.chars().all(|c| c.is_ascii_digit())).then_some(rest)
+            })
+        {
+            name = rest;
+        }
         let public = name.ends_with(".pub") || SAMPLE_ENDS.iter().any(|end| name.ends_with(end));
         SECRET_NAMES.contains(&name)
             || (SECRET_HEADS.iter().any(|head| name.starts_with(head)) && !public)
             || SECRET_ENDS.iter().any(|end| name.ends_with(end))
-            || (name.contains(".env.") && !public)
+            || ((name.contains(".env.") || name.starts_with(".env") || name == ".flaskenv")
+                && !public)
+            || [".tfstate.", ".tfvars."]
+                .iter()
+                .any(|part| name.contains(part))
             || (name.starts_with("secrets.") && (name.ends_with("ml") || name.ends_with(".json")))
     })
 }
@@ -297,8 +316,17 @@ pub(super) fn secret_rules() -> Vec<String> {
     }
     for end in SECRET_ENDS {
         add(format!("*{end}"));
+        add(format!("*{end}.[0-9]*"));
     }
-    for name in ["*.env.*", "secrets.*ml", "secrets.*.json"] {
+    for name in [
+        "*.env.*",
+        ".env*",
+        ".flaskenv",
+        "*.tfstate.*",
+        "*.tfvars.*",
+        "secrets.*ml",
+        "secrets.*.json",
+    ] {
         add(name.to_string());
     }
     let mut rules: Vec<String> = patterns
@@ -351,12 +379,36 @@ fn is_dependency_file(path: &Path) -> bool {
         .map(|name| name.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     DEPENDENCY_FILES.contains(&name.as_str())
-        || (name.starts_with("requirements") && name.ends_with(".txt"))
+        || (name.ends_with(".txt")
+            && (name.starts_with("requirements")
+                || path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|dir| dir.eq_ignore_ascii_case("requirements"))))
 }
 
 /// あとで勝手に動くものか、エージェントの設定のうち、[`crate::is_protected`] にないもの。あちらの一覧は
 /// この決まりを入れていない企画にも効くので、足さずにここで見る。
-const ALSO_PROTECTED: [&str; 67] = [
+const ALSO_PROTECTED: [&str; 86] = [
+    ".aider.conf.yml",
+    ".claude-plugin",
+    ".continue",
+    ".drone.yml",
+    ".helix",
+    ".junie",
+    ".kiro",
+    ".pre-commit-config.yml",
+    ".taskfile.yaml",
+    ".taskfile.yml",
+    ".woodpecker",
+    ".woodpecker.yml",
+    "hooks.json",
+    "mise",
+    "netlify.toml",
+    "taskfile.dist.yaml",
+    "taskfile.dist.yml",
+    "vercel.json",
+    "wrangler.toml",
     ".buildkite",
     ".clinerules",
     ".dir-locals.el",
@@ -551,6 +603,8 @@ impl Places<'_> {
             Verdict::Read
         } else if path.starts_with("/tmp/claude-") || path.contains("/.claude/projects/") {
             Verdict::rephrase("Claude Code が置いた長い出力の控えは、Read の道具で読む")
+        } else if path == "/tmp" || path.starts_with("/tmp/") {
+            Verdict::rephrase("一時ファイルは /tmp でなく、作業フォルダの target/ などに置いて読む")
         } else {
             Verdict::ask("作業フォルダの外を読む")
         }
@@ -623,6 +677,10 @@ impl Places<'_> {
         }
         found.retain(|path| self.tree.on_disk(&self.resolve(path)).is_some());
         if found.is_empty() {
+            // 設定（`nullglob`）しだいで語ごと消え、読むファイルのないコマンドになる。
+            if self.tree.is_missing(path) {
+                return Err(Verdict::rephrase("`*` に当たるファイルがない"));
+            }
             found.push(path.to_string());
         }
         Ok(found)
@@ -774,7 +832,9 @@ impl Places<'_> {
         if path.trim_end_matches('/').ends_with("/config") || path.trim_end_matches('/') == "config"
         {
             let is_dir = |path: &Path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
-            if self.tree.on_disk(&path).is_some_and(|path| is_dir(&path)) {
+            if self.changed == Changed::No
+                && self.tree.on_disk(&path).is_some_and(|path| is_dir(&path))
+            {
                 path = format!("{}/x", path.trim_end_matches('/'));
             }
         }

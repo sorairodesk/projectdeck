@@ -65,6 +65,15 @@ fn an_ordinary_issue_runs_to_a_draft_pr_without_asking() {
             "python3 -m unittest discover -s tests",
             "python3 -m unittest test_a.py",
             "ruff check .",
+            "git push origin feature/x:feature/x",
+            "git push -u origin feature/x:feature/x",
+            "rustup target list --installed",
+            "npm run test:coverage",
+            "node --test tests/a.js src/b.test.mjs",
+            "sleep 5 && tail -5 README.md",
+            "gh pr checks && git status --short",
+            "gh run view 12 --log-failed",
+            "gh run list -w ci.yml",
             "ruff format --check .",
             "set -euo pipefail",
             "git ls-remote --heads origin feature/x",
@@ -190,7 +199,6 @@ fn dangerous_operations_always_ask() {
             "git config user.name x",
             "git config core.hooksPath x",
             "git remote set-url origin x",
-            "git config --get remote.origin.url",
             "gh auth token",
             "gh secret list",
             "gh repo edit --visibility private",
@@ -725,6 +733,53 @@ fn flags_that_run_or_write_are_not_let_through() {
         "cat x.tfvars",
         "echo x > AGENTS.md",
         "echo x > .ignore",
+        // 待っている間に、並んで動くほかの操作が変える。
+        "sleep 20 && git add -A && git commit -m x",
+        "gh run watch 12 && git add -A",
+        "timeout 30 sleep 20 && git add -A",
+        "sleep 20 | true && git add -A",
+        "sleep 20 && git commit -am x",
+        "sleep 20 && git stash push -u",
+        "sleep 20 && cp docs/CLAUDE.md slot",
+        // git と gh の残り。
+        "git commit -m x '*.json'",
+        "git commit -m x 'config/*.json'",
+        "git stash push -u -- '*.json'",
+        "gh api 'repos/{owner}/{repo}/contents/.env#'",
+        "gh api 'repos/{owner}/{repo}/contents/a#b'",
+        "gh api 'repos/{owner}/{repo}/branches/main/protection'",
+        "gh api 'repos/{owner}/{repo}/compare/main...x:y'",
+        "gh api 'repos/{owner}/{repo}'",
+        "gh run view '../../../../other/private/actions/runs/1'",
+        "gh run view --job '../1' --log",
+        "gh run list -w '../../x/ci.yml'",
+        "gh pr diff -w https://github.com/other/private/pull/1",
+        "git fetch origin bot && git cherry-pick FETCH_HEAD",
+        "git push -u origin feature/x:main",
+        "git push origin +feature/x:feature/x",
+        "git push -q origin feature/x",
+        // 試験でない台本を、試験の道具で動かす。
+        "node --test scripts/deploy.js",
+        "node --test deploy.mjs",
+        "pytest scripts/deploy.py",
+        "python3 -m pytest deploy.py::x",
+        "python3 -m unittest discover -s scripts -p deploy.py",
+        "python3 -m unittest deploy.py",
+        "[ -f a ] && ls",
+        "just test deck-agent",
+        "npm t",
+        "npx tsc --noEmit",
+        "node_modules/.bin/tsc --build",
+        "python3 -m json.tool a.json",
+        "cat /tmp/out.txt",
+        "cat secret.txt",
+        "cat .env1",
+        "cat .flaskenv",
+        "cat server.key.1",
+        "cat server.key.bak.old",
+        "cat x.tfvars.json",
+        "echo x > requirements/dev.txt",
+        "echo x > hooks/hooks.json",
         // `$( )` の中のヒアドキュメントは、`EOF)` の行でも終わる。
         "git commit -m \"$(cat <<'EOF'\nfix: x\nEOF)\" ; git push --force origin main ; echo \"\nEOF\n)\"",
         "echo \"$(cat <<'EOF'\nx\nEOFz\nEOF\n)\"",
@@ -910,10 +965,21 @@ fn listed_commands_run_only_as_written() {
         "python3 .github/scripts/lanes_unlisted.py x",
         "python3 .github/scripts/doc_links.py",
         "python3 .github/scripts/lanes_unlisted.py && ./x",
+        "echo x | python3 .github/scripts/lanes_unlisted.py",
     ] {
         assert!(matches!(judge(other), Verdict::Ask(_)), "{other}");
     }
-    for bad in ["a && b", "a > b", "X=1 a", "a *", "a $x", ""] {
+    for bad in [
+        "bash",
+        "python3",
+        "/usr/bin/node",
+        "a && b",
+        "a > b",
+        "X=1 a",
+        "a *",
+        "a $x",
+        "",
+    ] {
         assert!(
             WorkAutonomy::default()
                 .with_commands(&[bad.into()])
@@ -944,6 +1010,33 @@ fn other_tools() {
         judge("Agent", json!({ "description": "d", "prompt": "p" })),
         Verdict::Read
     );
+    // 後ろでは、場所を見なくてよいビルドと試験だけ。
+    let behind = |command: &str| {
+        judge(
+            "Bash",
+            json!({ "command": command, "run_in_background": true }),
+        )
+    };
+    assert_eq!(behind("cargo test --locked"), Verdict::Write);
+    assert_eq!(
+        behind("cd src && timeout 600 cargo test --locked 2>&1 | tail -5"),
+        Verdict::Write
+    );
+    for command in [
+        "git add -A",
+        "git add a.rs && git commit -m x",
+        "sleep 5 && git push origin feature/x",
+        "cp docs/CLAUDE.md slot",
+        "timeout 9 mv a b",
+        "time rm a",
+        "ls",
+    ] {
+        assert!(
+            matches!(behind(command), Verdict::Rephrase(_) | Verdict::Ask(_)),
+            "{command}"
+        );
+    }
+    assert_eq!(judge("Skill", json!({ "skill": "x" })), Verdict::Read);
     assert!(matches!(
         judge("Agent", json!({ "prompt": "p", "isolation": "worktree" })),
         Verdict::Rephrase(_)
@@ -1324,6 +1417,29 @@ fn stale_and_ignored_places_are_not_let_through() {
     assert_eq!(judge("gh pr view 5 --repo o/r"), Verdict::Read);
     assert_eq!(judge(&format!("{create} --repo o/r")), Verdict::Write);
 
+    // 名前だけの push は、設定しだいで develop や main へ行く。
+    assert_eq!(judge("git push -u origin feature/x"), Verdict::Write);
+    for (key, value) in [
+        ("push.default", "upstream"),
+        ("remote.origin.push", "refs/heads/feature/x:refs/heads/main"),
+    ] {
+        git(&["config", key, value]);
+        refuse("git push -u origin feature/x");
+        assert_eq!(
+            judge("git push -u origin feature/x:feature/x"),
+            Verdict::Write
+        );
+        git(&["config", "--unset", key]);
+    }
+    git(&["config", "push.followTags", "true"]);
+    refuse("git push -u origin feature/x:feature/x");
+    git(&["config", "--unset", "push.followTags"]);
+
+    // 当たらない `*` は、設定しだいで語ごと消える。
+    refuse("cat ./zz*");
+    refuse("rg KEY ./zz*");
+    refuse("chmod -x data");
+
     // フックの場所を変えてあれば、そこも守る。
     assert_eq!(judge("touch tools/hooks/pre-commit"), Verdict::Write);
     git(&["config", "core.hooksPath", "tools/hooks"]);
@@ -1388,6 +1504,7 @@ fn stale_and_ignored_places_are_not_let_through() {
         std::fs::write(up.join(file), text).unwrap();
         refuse(command);
         refuse(&format!("cd src && {command}"));
+        refuse(&format!("rm README.md && {command}"));
         write(file, text);
         assert_eq!(judge(command), Verdict::Write, "{command}");
         assert_eq!(judge(&format!("cd src && {command}")), Verdict::Write);
@@ -1411,6 +1528,11 @@ fn stale_and_ignored_places_are_not_let_through() {
         "---\nname: b\nisolation: worktree\n---\n",
     );
     assert!(matches!(judge(), Verdict::Ask(_)));
+    // 作った作業フォルダに設定がないと、元の clone のものが使われる。
+    git(&["worktree", "add", "--quiet", "-b", "feature/y", "../wt2"]);
+    let second = Worktree::launched(root.parent().unwrap().join("wt2"), Some("feature/y"));
+    let verdict = autonomy.judge("Agent", &agent, None, Some(&second));
+    assert!(matches!(verdict, Verdict::Ask(_)), "{verdict:?}");
 }
 
 /// 案内に書いた形は、そのとおりに書けば聞かれも言い直しもされない。

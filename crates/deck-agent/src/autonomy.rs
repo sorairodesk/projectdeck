@@ -126,6 +126,7 @@ impl WorkAutonomy {
                 [one]
                     if one.env.is_empty()
                         && one.redirects.is_empty()
+                        && !commands::runs_stdin(&one.words)
                         && one.words.iter().all(|word| !word.glob) =>
                 {
                     let words = one.words.iter().map(|word| word.text.clone()).collect();
@@ -133,7 +134,8 @@ impl WorkAutonomy {
                 }
                 _ => {
                     return Err(format!(
-                        "commands の {command:?} は、つなぎやリダイレクトのない1つのコマンドにする"
+                        "commands の {command:?} は、つなぎやリダイレクトのない1つのコマンドにする（`bash`・`python3` \
+                         などだけでは、標準入力の台本が動くので書けない）"
                     ));
                 }
             }
@@ -206,7 +208,10 @@ impl WorkAutonomy {
                     return Verdict::ask("囲いの外で実行する");
                 }
                 match text("command") {
-                    Some(command) => self.bash(command, tree),
+                    Some(command) => {
+                        let behind = input.get("run_in_background") == Some(&Value::Bool(true));
+                        self.bash(command, tree, behind)
+                    }
                     None => Verdict::ask("コマンドを読めない"),
                 }
             }
@@ -263,6 +268,8 @@ impl WorkAutonomy {
                     )
                 }
             }
+            // 手順を読み込むだけで、中の操作は1つずつ届く。
+            "Skill" => Verdict::Read,
             "Grep" => Verdict::rephrase(
                 "`Grep` は git が無視しているファイルも読むことがある。Bash の `git grep -n <語>` を使う",
             ),
@@ -281,9 +288,14 @@ impl WorkAutonomy {
     /// ここでの確かめが当たらない。調べられなければ `true`。
     fn agents_move_away(&self, tree: &Worktree) -> bool {
         const MAX_FILES: usize = 500;
-        let own = tree.on_disk(".claude/agents");
+        // `git worktree add` で作ったフォルダに設定がないと、元の clone のものが使われる。
+        let own = tree
+            .on_disk(".claude/agents")
+            .into_iter()
+            .chain(tree.main_clone().map(|root| root.join(".claude/agents")))
+            .filter(|dir| dir.is_dir());
         let shared = self.agent_dirs.iter().filter(|dir| dir.is_dir()).cloned();
-        let mut dirs: Vec<PathBuf> = own.into_iter().chain(shared).collect();
+        let mut dirs: Vec<PathBuf> = own.chain(shared).collect();
         let mut seen = 0;
         while let Some(dir) = dirs.pop() {
             let Ok(entries) = std::fs::read_dir(dir) else {
@@ -312,7 +324,10 @@ impl WorkAutonomy {
     }
 
     /// Bash の文の扱い。読み切れない形は言い直させ、つないだものは全部のうち最も重いものにする。
-    fn bash(&self, command: &str, tree: &Worktree) -> Verdict {
+    ///
+    /// `behind` は、後ろで動かすか。後ろの文は、確かめたあとに、ほかの操作と並んで動く。待っている間に
+    /// 作業フォルダが変わるので、場所を見なくてよいもの（ビルドや試験）だけにする。
+    fn bash(&self, command: &str, tree: &Worktree, behind: bool) -> Verdict {
         let parsed = match shell::parse(command) {
             Ok(parsed) => parsed,
             Err(error) => return Verdict::rephrase(error),
@@ -325,6 +340,17 @@ impl WorkAutonomy {
             changed: Changed::No,
         };
         let mut verdict = Verdict::Read;
+        if behind {
+            places.changed = Changed::Moved;
+            if !parsed
+                .iter()
+                .all(|simple| commands::may_run_behind(self, &simple.words))
+            {
+                verdict = Verdict::rephrase(
+                    "後ろ（`run_in_background`）で動かせるのは、ビルドと試験だけ。ほかは分けて、前で動かす",
+                );
+            }
+        }
         // `cd` は、どこで動くかが決まる「先頭から続く `cd … &&`」だけを受ける。
         let mut leading = true;
         // 今のパイプの前までの変わり方と、今のパイプの中の変わり方。
@@ -612,7 +638,8 @@ pub(crate) fn launch_args(chat_deny: &[&str], disallowed: &[&str]) -> [(&'static
     let settings = json!({
         "permissions": { "ask": ask, "deny": deny },
         "sandbox": { "autoAllowBashIfSandboxed": false },
-        "env": { (KEEP_CWD_ENV.0): KEEP_CWD_ENV.1 },
+        // `CDPATH` があると、`cd src` が作業フォルダの外へ移りうる。
+        "env": { (KEEP_CWD_ENV.0): KEEP_CWD_ENV.1, "CDPATH": "" },
     });
     [
         ("--permission-mode", "default".into()),
@@ -646,7 +673,7 @@ pub fn autonomy_guide(autonomy: &WorkAutonomy) -> String {
          - `cd` は次のコマンドに残らない。作業フォルダからの道のりで書く。一時ファイルも作業フォルダの中\
          （`target/` など）に置く。\n\
          - ファイルは Edit と Write で直す。探すのは `git grep -n`、ファイルの一覧は `git ls-files`、行を見るのは `sed -n '10,20p'`。\n\
-         - cargo には `--locked` を付ける。\n\
+         - cargo には `--locked` を付ける。後ろで動かすのは、ビルドと試験だけ。\n\
          - push は `git push -u origin <作業ブランチの名前>`（名前は `git branch --show-current`）。develop などを取り込むのは `git merge --no-edit origin/<ブランチ>`。`--amend`・`rebase`・\
          `git checkout -- <ファイル>` は使わない。\n\
          - {base}\n\

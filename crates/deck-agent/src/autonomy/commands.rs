@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::args::{Args, Changed, Flags, Places, placed, split};
 use super::shell::Word;
-use super::{Verdict, git};
+use super::{Verdict, WorkAutonomy, git};
 
 /// 引用符の外の `*` などを渡せるコマンド（[`READERS`] のほか）。場所として展開して確かめる。
 /// 2つめの語が書き込み先になる `uniq` は入れない。
@@ -42,6 +42,8 @@ pub(super) fn effect(places: &Places, words: &[Word]) -> Changed {
         "cargo" | "just" | "npm" | "pnpm" | "yarn" | "pytest" | "python3" | "python" | "node"
         | "swift" => Changed::Moved,
         "ruff" | "rustfmt" => Changed::Files,
+        // 待っている間に、並んで動くほかの操作が変えうる。
+        "sleep" | "gh" => Changed::Moved,
         "timeout" => effect(places, rest.get(1..).unwrap_or_default()),
         "time" => effect(places, rest),
         "touch" | "tee" | "rm" | "mkdir" | "rmdir" | "chmod" => writes(places, rest, 0),
@@ -53,12 +55,47 @@ pub(super) fn effect(places: &Places, words: &[Word]) -> Changed {
                     Changed::Any
                 }
                 "rm" | "mv" => writes(places, rest, rest.len()),
+                // `origin/…` の指す先が変わる。
+                "fetch" => Changed::Files,
                 _ => Changed::No,
             },
             None => Changed::No,
         },
         _ => Changed::No,
     }
+}
+
+/// 後ろで、ほかの操作と並んで動かしてよいコマンドか。
+pub(super) fn may_run_behind(autonomy: &WorkAutonomy, words: &[Word]) -> bool {
+    const KNOWN: [&str; 24] = [
+        "cargo", "just", "npm", "pnpm", "yarn", "pytest", "python3", "python", "node", "swift",
+        "cd", "echo", "printf", "true", "sleep", "set", "date", "tail", "head", "cat", "grep",
+        "wc", "sort", "exit",
+    ];
+    let words = match words {
+        [name, rest @ ..] if name.text == "time" => rest,
+        [name, _, rest @ ..] if name.text == "timeout" => rest,
+        _ => words,
+    };
+    autonomy.lists(words)
+        || words
+            .first()
+            .is_some_and(|name| KNOWN.contains(&name.text.as_str()))
+}
+
+/// 引数がなく、標準入力の台本を動かすものか。
+pub(super) fn runs_stdin(words: &[Word]) -> bool {
+    const SHELLS: [&str; 12] = [
+        "bash", "sh", "zsh", "dash", "fish", "python", "python3", "node", "deno", "bun", "ruby",
+        "perl",
+    ];
+    matches!(words, [name] if SHELLS.contains(&name.text.rsplit('/').next().unwrap_or_default()))
+}
+
+/// 道具が上へ探す手順のファイル `files` が、作業フォルダの外のものにならないか。
+fn steps_inside(places: &Places, files: &[&str]) -> bool {
+    !places.tree.has_outside_above(files)
+        || (places.changed == Changed::No && places.tree.has_above(&places.cwd, files))
 }
 
 /// `words` に書く・消すときの変わり方。先頭の `moved` 個は、フォルダなら中身ごと移る。
@@ -84,11 +121,14 @@ fn judge_known(places: &Places, words: &[Word]) -> Verdict {
     let Some((first, rest)) = words.split_first() else {
         return Verdict::rephrase("コマンドがない");
     };
+    if first.text == "[" {
+        return Verdict::rephrase("`[ … ]` でなく `test -f <ファイル>` の形で書く");
+    }
     if first.glob || first.quoted {
         return Verdict::rephrase("コマンドの名前は引用符や `*` を使わずに書く");
     }
     // 台本の道のりは作業フォルダからのものなので、`cd` した先では当てない。
-    if places.cwd.as_os_str().is_empty() && places.autonomy.lists(words) {
+    if places.cwd.as_os_str().is_empty() && !places.piped && places.autonomy.lists(words) {
         return Verdict::Write;
     }
     let name = first.text.as_str();
@@ -110,6 +150,13 @@ fn judge_known(places: &Places, words: &[Word]) -> Verdict {
         "rustfmt" => rustfmt(places, rest),
         "rustup" => match rest {
             [show, ..] if show.text == "show" => Verdict::Read,
+            [kind, list, installed]
+                if ["target", "component"].contains(&kind.text.as_str())
+                    && list.text == "list"
+                    && installed.text == "--installed" =>
+            {
+                Verdict::Read
+            }
             _ => Verdict::ask("Rust の道具を入れるか変える"),
         },
         "timeout" => match rest {
@@ -235,6 +282,22 @@ fn judge_known(places: &Places, words: &[Word]) -> Verdict {
                 Ok(args) => read_all(places, &args),
                 Err(flag) => unknown_flag(name, &flag),
             },
+            // 手元に入れた道具を直に動かす形。旗で任意のことができるので、手順の名前で動かさせる。
+            None if (name == "npx"
+                && rest
+                    .first()
+                    .is_some_and(|tool| NODE_TOOLS.contains(&tool.text.as_str())))
+                || name
+                    .strip_prefix("./")
+                    .unwrap_or(name)
+                    .strip_prefix("node_modules/.bin/")
+                    .is_some_and(|tool| NODE_TOOLS.contains(&tool)) =>
+            {
+                Verdict::rephrase(
+                    "package.json の手順の名前で `npm run test`・`npm run lint`・`npm run typecheck` のように\
+                     動かす。手順がなければ飛ばして、最後の返答に書く",
+                )
+            }
             None if name.contains('/') => Verdict::ask("台本かプログラムのファイルを実行する"),
             None => Verdict::ask("Deck が知らないコマンド"),
         },
@@ -308,6 +371,20 @@ fn test(places: &Places, words: &[Word], list: &[&str]) -> Verdict {
         }
     }
 }
+
+/// package.json の手順からよく動かす、確かめの道具。
+const NODE_TOOLS: [&str; 10] = [
+    "tsc",
+    "vue-tsc",
+    "eslint",
+    "prettier",
+    "vitest",
+    "jest",
+    "biome",
+    "stylelint",
+    "svelte-check",
+    "playwright",
+];
 
 /// `--version` を聞いてよい道具。
 const VERSIONED: [&str; 14] = [
@@ -821,7 +898,13 @@ fn chmod(places: &Places, words: &[Word]) -> Verdict {
         {
             paths
                 .iter()
-                .map(|word| places.write(word))
+                .map(|word| {
+                    // フォルダの権限を外すと、あとの `cd` が失敗して別の場所で動く。
+                    if places.hits_dir(word) {
+                        return Verdict::rephrase("`chmod` はファイルだけに使う");
+                    }
+                    places.write(word)
+                })
                 .fold(Verdict::Write, Verdict::and)
         }
         _ => Verdict::rephrase("`chmod` は `chmod +x <ファイル>` の形だけ使える"),
@@ -902,7 +985,8 @@ fn cargo(places: &Places, words: &[Word]) -> Verdict {
     };
     // 作業フォルダに Cargo.toml か workspace の指定がないと、上のフォルダのものが使われる。
     let inside = !places.tree.has_outside_above(&["Cargo.toml"])
-        || (places.tree.has_above(&places.cwd, &["Cargo.toml"])
+        || (places.changed == Changed::No
+            && places.tree.has_above(&places.cwd, &["Cargo.toml"])
             && places
                 .tree
                 .found_above(Path::new(""), &["Cargo.toml"])
@@ -986,7 +1070,7 @@ fn swift(places: &Places, words: &[Word]) -> Verdict {
         [sub, rest @ ..] if ["build", "test"].contains(&sub.text.as_str()) => rest,
         _ => return Verdict::ask("Swift のビルドと試験のほかの命令"),
     };
-    if !places.tree.finds_inside(&places.cwd, &["Package.swift"]) {
+    if !steps_inside(places, &["Package.swift"]) {
         return Verdict::ask(OUTSIDE_STEPS);
     }
     match split(rest, &FLAGS) {
@@ -1048,7 +1132,10 @@ fn is_check_task(name: &str) -> bool {
         "clippy",
         "ci",
     ];
-    const TAILS: [&str; 16] = [
+    const TAILS: [&str; 19] = [
+        "coverage",
+        "prod",
+        "ssr",
         "fix",
         "unit",
         "all",
@@ -1078,10 +1165,13 @@ fn just(places: &Places, words: &[Word]) -> Verdict {
         [] => return Verdict::rephrase("`just` の手順の名前を書く"),
         [list] if ["--list", "-l", "--summary"].contains(&list.text.as_str()) => Verdict::Read,
         [task] if is_check_task(&task.text) => Verdict::Write,
+        [task, ..] if is_check_task(&task.text) => {
+            return Verdict::rephrase("`just` の手順には引数を付けず、1つずつ動かす");
+        }
         _ => return Verdict::ask("ビルド・試験・整形のほかの手順を動かす"),
     };
     let files = ["justfile", "Justfile", "JUSTFILE", ".justfile"];
-    if places.tree.finds_inside(&places.cwd, &files) {
+    if steps_inside(places, &files) {
         verdict
     } else {
         Verdict::ask(OUTSIDE_STEPS)
@@ -1098,6 +1188,7 @@ fn package_script(places: &Places, name: &str, words: &[Word]) -> Verdict {
         ["run", task, ..] | [task @ "test", ..] if is_check_task(task) => {
             return Verdict::rephrase(HOW);
         }
+        ["t" | "tst"] => return Verdict::rephrase(format!("`{name} test` と書く")),
         ["--prefix" | "--workspace" | "-w" | "-C" | "--filter", ..] => {
             return Verdict::rephrase(HOW);
         }
@@ -1120,11 +1211,37 @@ fn package_script(places: &Places, name: &str, words: &[Word]) -> Verdict {
         Verdict::ask(OTHER)
     } else if yarn_outside {
         Verdict::ask(OUTSIDE_STEPS)
-    } else if places.tree.finds_inside(&places.cwd, &["package.json"]) {
+    } else if steps_inside(places, &["package.json"]) {
         Verdict::Write
     } else {
         Verdict::ask(OUTSIDE_STEPS)
     }
+}
+
+const NOT_A_TEST: &str = "試験として動かせるのは、名前に `test` か `spec` が付くファイルか、`tests` などの\
+    フォルダの中だけ。ほかの台本は動かせない";
+
+/// 試験のファイルか、フォルダか。台本を試験の道具に渡しても、中身は全部動く。
+fn is_test_path(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or_default();
+    let Some((stem, _)) = file.split_once('.') else {
+        return true;
+    };
+    let is_script = [
+        ".py", ".js", ".ts", ".mjs", ".cjs", ".mts", ".cts", ".jsx", ".tsx",
+    ]
+    .iter()
+    .any(|end| file.ends_with(end));
+    let named = |name: &str| {
+        name.split(['-', '_', '.'])
+            .any(|part| ["test", "tests", "spec"].contains(&part))
+    };
+    !is_script
+        || named(stem)
+        || named(file)
+        || path
+            .split('/')
+            .any(|dir| ["test", "tests", "__tests__", "spec"].contains(&dir))
 }
 
 fn pytest(places: &Places, words: &[Word]) -> Verdict {
@@ -1167,7 +1284,7 @@ fn pytest(places: &Places, words: &[Word]) -> Verdict {
         "tox.ini",
         "setup.cfg",
     ];
-    if !own_settings && places.tree.has_outside_above(&outside) {
+    if (!own_settings || places.changed != Changed::No) && places.tree.has_outside_above(&outside) {
         return Verdict::ask(OUTSIDE_STEPS);
     }
     args.rest
@@ -1179,6 +1296,9 @@ fn pytest(places: &Places, words: &[Word]) -> Verdict {
             }
             // `tests/a.py::test_b` のファイルの部分。
             let file = word.text.split("::").next().unwrap_or_default();
+            if !is_test_path(file) {
+                return Verdict::rephrase(NOT_A_TEST);
+            }
             places.own(&Word {
                 text: file.into(),
                 ..(*word).clone()
@@ -1207,6 +1327,7 @@ fn python(places: &Places, words: &[Word]) -> Verdict {
             "py_compile" | "compileall" => {
                 Verdict::rephrase("`python3 -m py_compile <ファイル>.py` の形で、1つずつ書く")
             }
+            "json.tool" => Verdict::rephrase("`jq . <ファイル>` を使う"),
             "pip" | "ensurepip" | "venv" => Verdict::ask("パッケージを入れるか、依存を変える"),
             _ => Verdict::ask("Deck が知らない Python のモジュールを動かす"),
         },
@@ -1245,7 +1366,10 @@ fn unittest(places: &Places, words: &[Word]) -> Verdict {
     } else {
         dirs.iter().all(file)
     };
-    let pattern_ok = args.value(&["p"]).is_none_or(|p| !p.contains('/'));
+    let pattern_ok = args
+        .value(&["p"])
+        .is_none_or(|p| !p.contains('/') && is_test_path(p))
+        && (discover || dirs.iter().all(|word| is_test_path(&word.text)));
     if places.piped || !shape || !pattern_ok || !args.files.iter().all(dir) {
         return Verdict::rephrase(HOW);
     }
@@ -1278,6 +1402,9 @@ fn interpreter(places: &Places, name: &str, words: &[Word]) -> Verdict {
                         && !word.text.contains(['*', '?', '[', ']', '{', '}', '(', '!'])
                 }) =>
         {
+            if !rest.iter().all(|word| is_test_path(&word.text)) {
+                return Verdict::rephrase(NOT_A_TEST);
+            }
             rest.iter()
                 .map(|word| places.own(word))
                 .fold(Verdict::Write, Verdict::and)

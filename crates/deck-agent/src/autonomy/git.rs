@@ -453,6 +453,9 @@ pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {
             _ => Verdict::ask("git の履歴の記録を消す"),
         },
         "config" => match list.as_slice() {
+            ["--get", "remote.origin.url"] | ["remote.origin.url"] => {
+                Verdict::rephrase("`git remote get-url origin` を使う")
+            }
             ["--get", key] | [key]
                 if [
                     "user.name",
@@ -583,8 +586,11 @@ fn tracks_pull_requests(places: &Places) -> bool {
 
 /// 取り込む commit に、守る場所か秘密らしいファイルが入っていないか。
 fn picked(places: &Places, args: &Args) -> Verdict {
-    if places.changed == Changed::Any {
+    if places.changed != Changed::No {
         return Verdict::rephrase(SPLIT);
+    }
+    if !args.rest.is_empty() && tracks_pull_requests(places) {
+        return Verdict::ask("fork の PR も取ってくる設定で、ほかの commit を取り込む");
     }
     args.rest
         .iter()
@@ -719,7 +725,15 @@ fn stash_apply(places: &Places, words: &[Word]) -> Verdict {
 fn bulk(places: &Places, words: &[&Word], sweep: Sweep) -> Verdict {
     words
         .iter()
-        .map(|word| places.each_dir(word, |dir| places.changes_ok(&places.resolve(dir), sweep)))
+        .map(|word| {
+            // 引用符の中の `*` は、git が下のフォルダまで広げる。
+            if !word.glob
+                && (word.text.contains(['*', '?', '[', '\\']) || word.text.starts_with(':'))
+            {
+                return Verdict::rephrase("まとめて扱う場所は、`*` を使わずに名前で書く");
+            }
+            places.each_dir(word, |dir| places.changes_ok(&places.resolve(dir), sweep))
+        })
         .fold(Verdict::Read, Verdict::and)
 }
 
@@ -829,8 +843,53 @@ fn push(places: &Places, list: &[&str]) -> Verdict {
             "`HEAD` でなくブランチの名前で `git push -u origin {own}` と書く"
         ));
     }
-    if is_own_branch_push(&format!("git push {}", list.join(" ")), places.tree) {
+    let Some(config) = places.tree.git_config() else {
+        return Verdict::ask("git の設定を調べられない");
+    };
+    if config
+        .iter()
+        .any(|(key, value)| key == "push.followtags" && value != "false")
+    {
+        return Verdict::ask("push のときに、タグも一緒に送る設定になっている");
+    }
+    let names: Vec<&str> = list
+        .iter()
+        .copied()
+        .filter(|word| !["-u", "--set-upstream"].contains(word))
+        .collect();
+    // 行き先まで書けば、設定に左右されない。
+    if let (["origin", target], Some(own)) = (names.as_slice(), places.tree.branch())
+        && *target == format!("{own}:{own}")
+    {
         return Verdict::Write;
+    }
+    if is_own_branch_push(&format!("git push {}", list.join(" ")), places.tree) {
+        // 名前だけの push の行き先は、設定しだいで develop や main になる。
+        let moved = config.iter().any(|(key, value)| {
+            key == "remote.origin.push"
+                || (key == "push.default" && ["upstream", "tracking"].contains(&value.as_str()))
+        });
+        return match places.tree.branch() {
+            Some(own) if moved => Verdict::rephrase(format!(
+                "git の設定で行き先が変わりうるので、`git push -u origin {own}:{own}` と書く"
+            )),
+            _ => Verdict::Write,
+        };
+    }
+    if list.iter().any(|word| {
+        [
+            "-q",
+            "--quiet",
+            "-v",
+            "--verbose",
+            "-n",
+            "--dry-run",
+            "--porcelain",
+            "--progress",
+        ]
+        .contains(word)
+    }) {
+        return Verdict::rephrase("`git push` は、`-u` のほかの旗を付けずに書く");
     }
     let bare = list
         .iter()
@@ -929,11 +988,14 @@ fn merge(places: &Places, words: &[Word]) -> Verdict {
     }
 }
 
-/// `gh run list` の `-c` は、値を取る（`--commit`）。
+/// `gh … list` など。`-c` と `-w` は、`gh run list` でだけ値を取る。
 const GH_LIST: Flags = Flags {
     short: "",
-    short_value: "RLqsBHAlSjbcwue",
     ..GH_READ
+};
+const GH_RUN_LIST: Flags = Flags {
+    short_value: "RLqsbcwue",
+    ..GH_LIST
 };
 
 const GH_READ: Flags = Flags {
@@ -995,11 +1057,17 @@ pub(super) fn gh(places: &Places, words: &[Word]) -> Verdict {
             &words[2..],
             if ["view", "status"].contains(&list[1]) {
                 &GH_READ
+            } else if list[..2] == ["run", "list"] {
+                &GH_RUN_LIST
             } else {
                 &GH_LIST
             },
         ) {
             Ok(args) if !jq_ok(&args) => Verdict::rephrase("`--jq` で環境変数は読めない"),
+            // 番号や手順の名前は、そのまま API の道のりになる。
+            Ok(args) if list[0] == "run" && !run_names_ok(&args) => {
+                Verdict::rephrase("`gh run` の番号は数字だけ、`-w` は `ci.yml` のような名前で書く")
+            }
             // gh は検索の語をかっこで包み、`repo:` を付ける。かっこや `OR` で、その外に出られる。
             Ok(args) if !search_ok(&args) => {
                 Verdict::rephrase("`gh` の検索に、かっこ・`OR`・（ほかの旗では）引用符は使えない")
@@ -1038,6 +1106,17 @@ pub(super) fn gh(places: &Places, words: &[Word]) -> Verdict {
         ["pr" | "issue", "comment", ..] => Verdict::ask("GitHub にコメントを書く"),
         _ => Verdict::ask("GitHub に書き込むか、Deck が知らない gh の命令"),
     }
+}
+
+/// `gh run` に渡した番号が数字だけで、ほかの値が道のりを変えないか。
+fn run_names_ok(args: &Args) -> bool {
+    let number = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
+    args.rest.iter().all(|word| number(&word.text))
+        && args.values.iter().all(|(name, value)| match name.as_str() {
+            "j" | "job" => number(value),
+            "w" | "workflow" => !value.contains(['/', '%', '?', '#']),
+            _ => true,
+        })
 }
 
 /// 検索の語と、絞り込みの旗の値が、検索の式を変えないか。
@@ -1162,6 +1241,7 @@ fn gh_api(places: &Places, words: &[Word]) -> Verdict {
             if get
                 && headers
                 && !path.glob
+                && !path.text.contains('#')
                 && !path.text.contains("graphql")
                 && !path.text.contains("://") =>
         {
@@ -1175,6 +1255,8 @@ fn gh_api(places: &Places, words: &[Word]) -> Verdict {
                 && !path.text.contains('%');
             if !own {
                 Verdict::ask(OTHER_REPO)
+            } else if path.text.trim_matches('/').split('/').count() == 3 {
+                Verdict::rephrase("リポジトリの情報は `gh repo view --json <欄>` で読む")
             } else if !readable_api(&path.text) {
                 Verdict::ask("リポジトリの設定か、秘密の入りうる情報を GitHub から読む")
             } else if is_secret(path.text.split('?').next().unwrap_or_default()) {
@@ -1191,8 +1273,7 @@ fn gh_api(places: &Places, words: &[Word]) -> Verdict {
 
 /// リポジトリの中の、コードと作業の情報の API か（`secret-scanning` や設定のものは受けない）。
 fn readable_api(path: &str) -> bool {
-    const KNOWN: [&str; 17] = [
-        "",
+    const KNOWN: [&str; 16] = [
         "branches",
         "check-runs",
         "commits",
@@ -1216,7 +1297,9 @@ fn readable_api(path: &str) -> bool {
         "actions" => parts
             .next()
             .is_some_and(|kind| ["runs", "jobs", "workflows"].contains(&kind)),
-        kind => KNOWN.contains(&kind),
+        // `compare/main...<ほかの人>:<ブランチ>` は、ほかのリポジトリも読む。
+        "compare" => !path.contains(':'),
+        kind => KNOWN.contains(&kind) && !path.contains("/protection"),
     }
 }
 
