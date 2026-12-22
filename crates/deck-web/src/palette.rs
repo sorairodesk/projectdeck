@@ -15,7 +15,7 @@
 
 use deck_api::{AttentionId, AttentionItem, Column, StateSnapshot, Timestamp, TrackId};
 
-use crate::answer::{answers_in_one_tap, needs_second_press};
+use crate::answer::{answers_in_one_tap, ask_or_label, needs_second_press, shows_live_question};
 use crate::cards::{adjacent_columns, column_label};
 
 use crate::route;
@@ -197,9 +197,12 @@ pub fn groups(
 
     let mut asks: Vec<Entry> = attention
         .iter()
-        .filter(|item| blank || matches(&query, &[&item.ask]))
-        .map(|item| Entry {
-            title: item.ask.clone(),
+        // 出す文で探す。正式パックの対象（`display.explained`、#246）は、今の問いを出さず種類の名前だけに
+        // するので、問いの文では見つからない（問いは、開いたカードが見せた版から描く）。
+        .map(|item| (item, ask_or_label(item, "")))
+        .filter(|(_, title)| blank || matches(&query, &[title]))
+        .map(|(item, title)| Entry {
+            title,
             number: item.work.as_ref().map(|w| w.issue.0),
             detail: item.work.as_ref().map(|w| project_name(&w.project)),
             column: None,
@@ -364,7 +367,8 @@ pub fn choices(snapshot: &StateSnapshot, act: &Act, now: Timestamp) -> Option<Ch
     }
 }
 
-/// 判断待ち1件の選ぶ先。戻せない判断（#268）は、戻し方を読んでもう一度押して決めるので、ここでは
+/// 判断待ち1件の選ぶ先。正式パックの対象は、見せた版を付けて答えるので、ここでは答えず「開いて答える」
+/// だけにする（選択肢の文も出さない）。戻せない判断（#268）は、戻し方を読んでもう一度押して決めるので、ここでは
 /// 答えず「開いて答える」だけにする。
 pub fn answer_choices(item: &AttentionItem, now: Timestamp) -> Choices {
     let open = Choice {
@@ -373,6 +377,21 @@ pub fn answer_choices(item: &AttentionItem, now: Timestamp) -> Choices {
         recommended: false,
         pick: Pick::Open(route::attention_href(&item.id)),
     };
+    if !shows_live_question(item) {
+        // 「順にさばく」では番号の欄が出ないので、題で見分けられるように付ける。
+        let origin = item
+            .work
+            .as_ref()
+            .map(|w| format!("・#{}", w.issue.0))
+            .unwrap_or_default();
+        return Choices {
+            title: ask_or_label(item, &origin),
+            note: Some(
+                "見せた内容と答えを残す質問です。開いて、内容を確かめてから答えます。".to_owned(),
+            ),
+            items: vec![open],
+        };
+    }
     if needs_second_press(item, now) {
         return Choices {
             title: item.ask.clone(),
@@ -722,6 +741,77 @@ mod tests {
         // すぐ戻せる判断は今までどおり1タップで答える
         item.reversal.as_mut().unwrap().reversibility = deck_api::Reversibility::Instant;
         assert_eq!(answer_choices(&item, now()).items.len(), 3);
+    }
+
+    /// 判断待ちに、正式パックの印（`display.explained`）を付ける。
+    fn marked(mut item: AttentionItem, explained: Option<bool>) -> AttentionItem {
+        item.display.as_mut().unwrap().explained = explained;
+        item
+    }
+
+    /// 対象外：印が `false`、印がない、`display` ごとない前の版の応答。
+    fn not_explained(item: &AttentionItem) -> [AttentionItem; 3] {
+        let mut old = item.clone();
+        old.display = None;
+        [
+            marked(item.clone(), Some(false)),
+            marked(item.clone(), None),
+            old,
+        ]
+    }
+
+    #[test]
+    fn an_explained_question_is_listed_by_its_kind_and_is_not_found_by_its_live_text() {
+        let state = snapshot();
+        let item = one_tap(ask("a", "どれにしますか"), &["A 案", "B 案"], Some(1));
+        let titles = |item: &AttentionItem, query: &str| -> Vec<String> {
+            groups(&state, &[item], &[], query)
+                .iter()
+                .filter(|g| g.kind == Kind::Attention)
+                .flat_map(|g| g.entries.iter().map(|e| e.title.clone()))
+                .collect()
+        };
+        let explained = marked(item.clone(), Some(true));
+        assert_eq!(titles(&explained, ""), ["質問"]);
+        assert_eq!(titles(&explained, "質問"), ["質問"]);
+        assert!(titles(&explained, "どれに").is_empty());
+        for ordinary in not_explained(&item) {
+            assert_eq!(titles(&ordinary, ""), ["どれにしますか"]);
+            assert_eq!(titles(&ordinary, "どれに"), ["どれにしますか"]);
+        }
+    }
+
+    #[test]
+    fn an_explained_question_is_opened_instead_of_answered_and_shows_no_live_text() {
+        let item = one_tap(ask("a", "どれにしますか"), &["A 案", "B 案"], Some(1));
+        let mut explained = marked(item.clone(), Some(true));
+        let picked = answer_choices(&explained, now());
+        assert_eq!(picked.title, "質問・#7");
+        assert_eq!(picked.items.len(), 1);
+        assert_eq!(picked.items[0].pick, Pick::Open("#/attention/a".into()));
+        assert!(!format!("{picked:?}").contains("どれにしますか"));
+        assert!(!format!("{picked:?}").contains("A 案"));
+        // 戻せない判断でも、対象の質問なら問いを出さない。
+        explained.reversal = Some(deck_api::ReversalPlan {
+            reversibility: deck_api::Reversibility::Irreversible,
+            how: Some("相手に訂正を送る".into()),
+            until: None,
+        });
+        assert_eq!(answer_choices(&explained, now()).title, "質問・#7");
+        // 対象の質問どうしは、作業の番号で見分けられる。
+        explained.work.as_mut().unwrap().issue = IssueNumber(8);
+        assert_eq!(answer_choices(&explained, now()).title, "質問・#8");
+
+        // 対象外は従来どおり、その場で答える。`display` のない前の版は、開いて答える。
+        let [off, unmarked, old] = not_explained(&item);
+        for ordinary in [&off, &unmarked] {
+            let picked = answer_choices(ordinary, now());
+            assert_eq!(picked.title, "どれにしますか");
+            assert_eq!(picked.items.len(), 3);
+        }
+        let picked = answer_choices(&old, now());
+        assert_eq!(picked.title, "どれにしますか");
+        assert_eq!(picked.items.len(), 1);
     }
 
     #[test]

@@ -1181,6 +1181,7 @@ fn Footer(
 /// 答えを待っているもの1件。中身を出し、判断待ちの画面へ案内する。
 fn waiting_view(item: AttentionItem) -> impl IntoView {
     let attention_href = route::attention_href(&item.id);
+    let fields = crate::answer::waiting_fields(&item);
     let kind_label = item.display.map(|display| display.kind_label);
     let permission = item.permission.map(|request| {
         view! {
@@ -1197,11 +1198,9 @@ fn waiting_view(item: AttentionItem) -> impl IntoView {
             <div class="attention-kind">
                 <span class="kind-name">{kind_label}</span>
             </div>
-            <p class="attention-ask">{item.ask}</p>
+            {fields.ask.map(|ask| view! { <p class="attention-ask">{ask}</p> })}
             {permission}
-            {(!item.options.is_empty()).then(|| view! {
-                <p class="weak">{format!("選択肢：{}", item.options.join("／"))}</p>
-            })}
+            {fields.options.map(|options| view! { <p class="weak">{options}</p> })}
             <p class="weak">
                 "ここからは答えられません。"
                 <a href=attention_href>"判断待ちを開く"</a>
