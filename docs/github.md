@@ -111,7 +111,7 @@ develop 向けの PR は、必須のチェック（`format`・`test`）が通っ
 
 ### PR の CI は変えた所だけを回す（`.github/scripts/ci_scope.py`）
 
-develop 向けの PR では、変えた crate と、それに依存する crate だけをテスト・ドキュメントの対象にし、関わらない job は飛ばします。develop と main に入ったあと、main 向けの PR、定期と手動の実行では、全部を回します。
+develop 向けの PR では、変えた crate と、それに依存する crate だけをテスト・ドキュメントの対象にし、関わらない job は飛ばします。develop と main に入ったあと、main 向けの PR、定期と手動の実行では、全部を回します（`coverage` と `each-crate` は、どの PR でも回しません）。
 
 - **組み立てと実行の違い：** 絞るのは、走らせる試験と、ドキュメント・WASM などの job です。`clippy` と `unit-tests` の組み立ては、いつも全部の crate を渡します（下の「変えた crate だけを組み直す」）。
 - **範囲の決め方：** 変えたファイルから crate を決め、`cargo metadata` の依存を逆にたどります。文書や Swift だけの PR では、Rust の job を回しません。`format` の中の整形・区画の表・リンク・スクリプトの試験は、いつも回します。
@@ -124,13 +124,13 @@ develop 向けの PR では、変えた crate と、それに依存する crate 
 
 ### 変えた crate だけを組み直す（`.github/actions/build-cache`）
 
-`clippy` と `unit-tests` は、前の develop の実行のコンパイル結果（`target`）を取り出し、変えた crate と、それに依存する crate だけを組み直します。
+`clippy`・`unit-tests`・`each-crate` は、前の develop の実行のコンパイル結果（`target`）を取り出し、変えた crate と、それに依存する crate だけを組み直します。
 
 - **保存：** develop と main の実行が、通ったときだけ保存します。PR は読むだけです。Rust の版・依存（`Cargo.lock`・`Cargo.toml`）・Clippy の設定が変わると別の保存になり、その PR は最初から組み立てます。GitHub の枠（リポジトリ全体で 10GB）を超えると、長く使われていないものから消えます。
 - **時刻をそろえる（`.github/scripts/target_mtime.py`）：** cargo はファイルの更新時刻で組み直しを決めますが、CI の checkout は毎回すべてを今の時刻にします。そこで、保存したときと**中身が同じファイルだけ**、そのときの時刻へ戻します。変わったファイルは、必ず保存より後の時刻にします。コミットの時刻は使いません。develop の結果より前にコミットした変更が古く見えて、組み直されなくなるためです。
-- **`-p` で絞らない：** `-p` で crate を絞ると、依存の機能（feature）の組が変わり、保存した結果が使えずに依存から組み直しになります。組み立ては `--workspace` で行い、走らせる試験だけを nextest の `-E` で絞ります。引き換えに、`Cargo.toml` への機能の書き忘れ（ほかの crate が同じ機能を使っているので通るもの）は `clippy` と `unit-tests` では見つかりません（develop の実行は前からそうです）。`format` のドキュメントのビルドは `-p` のままなので、多くはそこで落ちます。
+- **`-p` で絞らない：** `-p` で crate を絞ると、依存の機能（feature）の組が変わり、保存した結果が使えずに依存から組み直しになります。組み立ては `--workspace` で行い、走らせる試験だけを nextest の `-E` で絞ります。引き換えに、`Cargo.toml` への機能の書き忘れ（ほかの crate が同じ機能を使っているので通るもの）は PR の `clippy` と `unit-tests` では見つかりません。`format` のドキュメントのビルドは `-p` のままなので多くはそこで落ち、残りは develop に入ったあとに `each-crate`（crate を1つずつ組み立てる job）が拾います。試験のコードだけにある書き忘れは見ません。
 - **試験の道具：** cargo-nextest を使います。試験を1つずつ別のプロセスで、crate をまたいで並べて走らせます。nextest が走らせない文書の中の試験は、`cargo test --doc` で別に回します。手元では今までどおり `cargo test` で回せます。
-- **使い回しを疑うとき：** `coverage`（develop で毎回）は自分たちの crate を最初から組み立てて同じ試験を回します。`unit-tests` だけが通り `coverage` が落ちるなら、`build-cache/action.yml` の鍵の `build-v1` を上げて、保存を作り直します。
+- **使い回しを疑うとき：** `coverage`（develop で毎回）は自分たちの crate を最初から組み立てて同じ試験を回します。`unit-tests` だけが通り `coverage` が落ちるなら、`build-cache/action.yml` の鍵の `build-v1` を上げて、保存を作り直します。`clippy` には比べる job がないので、疑うときは同じく `build-v1` を上げて結果を見ます。
 - `deck-api` の型を変えると、下の crate が全部組み直しになります。この場合は速くなりません。
 
 ### 独立レビューの差し戻しは再現で示す（`deck-agent/src/review.rs`、#146）

@@ -155,8 +155,8 @@ def summary(out: dict[str, str]) -> str:
         [
             f"範囲：{out['reason']}",
             "",
-            f"- 対象の crate：{'全部' if out['packages'] == '--workspace' else '、'.join(json.loads(out['crates'])) or 'なし'}",
-            f"- Clippy・テスト・ドキュメント：{said('rust')}",
+            f"- 試験を走らせる crate：{'全部' if out['packages'] == '--workspace' else '、'.join(json.loads(out['crates'])) or 'なし'}",
+            f"- Clippy（全部の crate）・テスト・ドキュメント：{said('rust')}",
             f"- Orca：{said('orca')}、説明パック：{said('explanation')}、WASM：{said('wasm')}、脆弱性：{said('audit')}",
         ]
     )
