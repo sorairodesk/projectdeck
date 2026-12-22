@@ -229,6 +229,40 @@ async fn a_draining_deck_does_not_start_a_suggestion() {
     assert!(suggester.calls().is_empty());
 }
 
+/// README を読んでいる間に止まり始めたら、読み終えても `claude` を起動しない。
+#[tokio::test]
+async fn a_deck_that_stops_while_reading_does_not_start_claude() {
+    struct Stopping(std::sync::OnceLock<Arc<deck_service::Service>>);
+    struct Shared(Arc<Stopping>);
+    impl RepoAbout for Shared {
+        fn description(&self, _: &RepoRef) -> Result<Option<String>, SourceError> {
+            Ok(None)
+        }
+
+        fn readme(&self, _: &RepoRef) -> Result<Option<String>, SourceError> {
+            self.0.0.get().unwrap().shutdown();
+            Ok(Some("# 題".into()))
+        }
+    }
+    let h = harness();
+    h.works.lock().unwrap().projects[0].repos = vec![work_ref(1).repo];
+    h.service.poll_works().unwrap();
+    let stopping = Arc::new(Stopping(std::sync::OnceLock::new()));
+    let suggester = FakeIconSuggester::default();
+    suggester.answer(candidates());
+    let icons = IconSuggest::new(
+        Arc::new(suggester.clone()),
+        Box::new(Shared(stopping.clone())),
+    );
+    h.service.enable_icon_suggest(icons).unwrap();
+    assert!(stopping.0.set(h.service.clone()).is_ok());
+
+    let refused = h.service.suggest_icons(&request("p")).unwrap_err();
+
+    assert_eq!(refused.kind, ApiErrorKind::Conflict);
+    assert!(suggester.calls().is_empty());
+}
+
 /// README は最初に見つかったものだけを、頭だけ渡す。リポジトリの名前は全部渡す。
 #[tokio::test]
 async fn the_first_readme_found_is_cut_and_every_repository_is_named() {

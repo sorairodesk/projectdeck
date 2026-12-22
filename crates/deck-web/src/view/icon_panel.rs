@@ -244,10 +244,14 @@ pub fn IconPanel(
         });
     };
     // 候補を閉じると、押したボタンも消える。キーボードの位置を、残るボタンに移す（押せる状態に戻ってから）。
+    // 待つ間にほかの欄へ移っていたら奪わない。画面を離れたあとは、ボタンももうない。
     let suggest_button = NodeRef::<leptos::html::Button>::new();
     let refocus = move || {
         request_animation_frame(move || {
-            if let Some(button) = suggest_button.get_untracked() {
+            let lost = document()
+                .active_element()
+                .is_none_or(|element| element.tag_name().eq_ignore_ascii_case("body"));
+            if lost && let Some(button) = suggest_button.try_get_untracked().flatten() {
                 let _ = button.focus();
             }
         });
