@@ -502,7 +502,7 @@ fn TimeUseRow(
 }
 
 /// 判断にかかった時間の節（#254）。振り返りと同じ期間で、最初に見てから答えるまでの時間を長い順に並べる。
-/// 見た記録のない判断待ちは、0分とせず「分からない」件数で出す。
+/// 見た記録のない判断は、0分とせず「分からない」件数で出す。
 #[component]
 fn DecisionTimeSection(
     since: Timestamp,
@@ -559,7 +559,7 @@ fn DecisionTimeSection(
         <section class="weekly-section" data-ui="weekly-decision-time">
             <h2>"判断にかかった時間"</h2>
             {body}
-            <p class="hint">"最初に見てから答えるまでの時間の長い順。権限の確認や、取り下げたものも数えます。知らせ方や判断の流れを見直すための数字で、人の評価には使いません。"</p>
+            <p class="hint">"最初に見てから答えるまでの時間の長い順。数えるのは「決めた判断」のうち、利用者が答えたもの（取り下げを含む）です。権限の確認と、Deck が閉じたものは数えません。知らせ方や判断の流れを見直すための数字で、人の評価には使いません。"</p>
         </section>
     }
 }
@@ -573,7 +573,7 @@ fn DecisionTimeRow(
     if let Some(project) = &line.project {
         meta.push(name_of(project));
     }
-    meta.push(format!("{} に閉じた", local_time(line.answered_at)));
+    meta.push(format!("{} に回答", local_time(line.answered_at)));
     view! {
         <li class="weekly-line">
             <a href=route::attention_href(&line.attention)>{line.ask}</a>
@@ -710,7 +710,7 @@ fn DecisionRow(
     }
     meta.push(local_time(at));
     if decision.by_deck {
-        meta.push("Deck が決めた".to_owned());
+        meta.push("Deck が閉じた".to_owned());
     }
     let title = match &decision.session {
         Some(session) => {

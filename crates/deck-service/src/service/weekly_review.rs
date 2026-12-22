@@ -3,7 +3,8 @@
 //! 呼ばれたときに、今の記録から1週間分を集める。書くのは、その週の写し（[`snapshots`]）だけ。
 //!
 //! - 判断：閉じた判断待ちのうち、期間の中で閉じたもの（権限の確認を除く）。閉じた判断待ちは新しい方から
-//!   [`super::MAX_PAGE`] 件までしか読まないので、多い週は古い方が欠ける。
+//!   [`super::MAX_PAGE`] 件までしか読まないので、多い週は古い方が欠ける。利用者の答えで閉じたのではないもの
+//!   （設定・期限で答えた、失効させた、答えのないまま閉じた）には `by_deck` を付けて分ける。
 //! - 判断待ち：まだ開いているもの（権限の確認を除く）。
 //! - Track：期間の中で Done に入ったものと、作業中・Preview のまま止まっているもの。
 //! - 失敗：`<data_dir>/incidents.jsonl`（#150）の、期間の中の行。記録を始めたときに残っていた失敗
@@ -20,6 +21,7 @@ use deck_api::*;
 use deck_store::StoredState;
 use serde::Deserialize;
 
+use super::attention_seen::decided_by_person;
 use super::{MAX_PAGE, Service, invalid, lock};
 use crate::attention;
 
@@ -239,8 +241,7 @@ fn decision(mut item: AttentionItem, projects: &HashMap<SessionId, ProjectId>) -
             .map(|d| d.kind_label.clone())
             .unwrap_or_default(),
         answer: display.and_then(|d| d.answer_summary),
-        by_deck: item.by_policy == Some(true)
-            || item.resolution == Some(AttentionResolution::Expired),
+        by_deck: item.status != AttentionStatus::Open && !decided_by_person(&item),
         id: item.id,
         project,
         created_at: item.created_at,

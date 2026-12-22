@@ -10,19 +10,21 @@
 //! 「作業が終わった」は、紐づく Track がすべて、判断待ちを開いたあとに Done になったか、しまわれたこと
 //! （[`Over`]）。セッションに返す答えと CI の直しでは、Done でも開いた PR が残っていれば、終わったことにしない。
 //! リポジトリが企画の設定にないことは、終わった理由にしない。外したのか、名前を変えたのか、書き間違えたのかを
-//! 見分けられず、閉じたものは設定を直しても戻らないため。
+//! 見分けられず、閉じたものは設定を直しても戻らないため。ただし、同じ PR の写しを、そのリポジトリを今持つ
+//! 別の企画も持っていれば、PR の状態はそちらで見る（[`latest_pr`]）。
 //!
 //! | 判断待ち | 閉じるとき |
 //! |---|---|
-//! | 再起動のあとの「作業を再開するか」（`restart_permission.rs`） | セッションがないか終わった。作業が終わった。同じ作業を、あとから始めた別のセッションが続けている。作業中の Track がないまま [`RESTART_ASK_KEEP_SECS`]（7日）答えがない |
+//! | 再起動のあとの「作業を再開するか」（`restart_permission.rs`） | セッションがないか終わった。作業が終わった。同じ作業を、あとから始めた別のセッションが続けている。作業中の Track がなくなってから（ずっとなければ、聞いてから）[`RESTART_ASK_KEEP_SECS`]（7日）答えがない |
 //! | worktree のフックの承認（`worktree_hooks.rs`） | セッションがないか終わった。作業が終わった |
 //! | CI の直しを止めた知らせ（`fix_loop.rs`） | 作業が終わった（CI が通った、PR が閉じたときは `fix_loop.rs` が閉じる） |
 //! | クラウドのエージェントの質問 | Track が Done かしまわれた（エージェントはもう答えを読めない） |
-//! | 計測の結果を採るか（`measurement/ask.rs`） | Track が Done かしまわれた（Idea に付けたものは、Idea を消したときに閉じる） |
+//! | 計測の結果を採るか（`measurement/ask.rs`） | Track が Done かしまわれた。付けた Idea がもうない（Idea を消したときにも閉じるが、消すのと重なって開いたものと、消した直後に落ちて残ったものは、ここで閉じる） |
 //! | bot の書き込みの承認（`dot_writes.rs`） | 始める Track の作業が終わった。動かす・送る・キューに入れる先が変わっていて、許可しても断られる（[`write_reason`]） |
 //! | 前の版の「main へ進めるか」 | いつでも（Deck はもう main を進めない） |
 //!
-//! 再開の確認の7日は、答えの代わりに何かを決めるのではない。閉じてもセッションはそのままで、送れば同じ
+//! 再開の確認の7日は、Track が作業中の列を最後に出たときから数え直す（一瞬 Todo に戻しただけで閉じない）。
+//! 答えの代わりに何かを決めるのではない。閉じてもセッションはそのままで、送れば同じ
 //! 会話を再開できる。作業中の Track の分は、7日たっても閉じない。閉じると取り残しの見張り（`stall_watch.rs`）が
 //! 動き出し、利用者が決めていない再開を bot に勧めてしまうため。作業中でない Track（Todo・Preview など）と、
 //! Track のない作業では、閉じたあとを引き継いで知らせるものはない。
@@ -50,7 +52,7 @@
 
 use deck_agent::AgentRuntime;
 use deck_api::*;
-use deck_store::StoredState;
+use deck_store::{StoreError, StoredState};
 
 use super::dot_writes::{DotWrite, dot_requester, same_repo};
 use super::stall_watch::track_prs;
@@ -81,6 +83,10 @@ struct Look<'a> {
     state: &'a StoredState,
     /// Track が、その時刻かあとに Done でない列にいたことがあるか（列の移り変わりの記録から読む）。
     was_open: &'a dyn Fn(&TrackId, Timestamp) -> bool,
+    /// Track が、その時刻かあとに作業中の列にいたことがあるか（同じ記録から読む。読めなければ「いた」）。
+    was_working: &'a dyn Fn(&TrackId, Timestamp) -> bool,
+    /// Idea が消されて、もうないか（読めなければ「ある」）。
+    idea_gone: &'a dyn Fn(&IdeaId) -> bool,
 }
 
 impl std::ops::Deref for Look<'_> {
@@ -127,12 +133,37 @@ fn track_id_over(state: &Look<'_>, id: &TrackId, since: Timestamp) -> Option<Ove
     }
 }
 
+/// 作業の PR の、いちばん新しい写し。企画から外したリポジトリの写しは、もう取得しないので古いまま残る。同じ
+/// PR の写しを、そのリポジトリを今持つ別の企画も持っていれば、そちらを使う（いくつもあれば、開いているもの）。
+pub(super) fn latest_pr<'a>(state: &'a StoredState, work: &'a WorkSummary) -> Option<&'a PrRef> {
+    let own = work.pr.as_ref()?;
+    let held = |w: &WorkSummary| {
+        state
+            .projects
+            .iter()
+            .any(|p| p.id == w.work.project && p.repos.iter().any(|r| same_repo(r, &w.work.repo)))
+    };
+    if held(work) {
+        return Some(own);
+    }
+    let copies = state.works.iter().filter_map(|w| {
+        let pr = w.pr.as_ref()?;
+        (pr.number == own.number && same_repo(&w.work.repo, &work.work.repo) && held(w))
+            .then_some(pr)
+    });
+    copies.max_by_key(|pr| is_open(pr)).or(Some(own))
+}
+
+fn is_open(pr: &PrRef) -> bool {
+    matches!(pr.state, PrState::Open | PrState::Draft)
+}
+
 /// Track に開いた PR（Draft を含む）があるか。つないだ PR は、別の企画のリポジトリのものも数える。
 fn has_open_pr(state: &StoredState, track: &Track) -> bool {
     let prs = track_prs(track, state);
     state.works.iter().any(|w| {
-        w.pr.as_ref().is_some_and(|pr| {
-            matches!(pr.state, PrState::Open | PrState::Draft)
+        latest_pr(state, w).is_some_and(|pr| {
+            is_open(pr)
                 && prs.iter().any(|item| {
                     item.number().0 == pr.number && same_repo(item.repo(), &w.work.repo)
                 })
@@ -207,12 +238,21 @@ fn taken_over(state: &StoredState, session: &SessionId, since: Timestamp) -> boo
     })
 }
 
-/// セッションに紐づく Track に、作業中の列のものがあるか。
-fn in_progress(state: &StoredState, session: &SessionId) -> bool {
+/// セッションに紐づく Track に、`since` かあとに作業中の列にいたもの（今いるものを含む）があるか。更新が
+/// `since` より前なら、列もそのときから変わっていないので、記録を読まない。
+fn worked_since(state: &Look<'_>, session: &SessionId, since: Timestamp) -> bool {
     state.tracks.iter().any(|track| {
-        track.column == Column::InProgress
+        (track.column == Column::InProgress
+            || track.updated_at >= since && (state.was_working)(&track.id, since))
             && tracks::track_session_ids(track, &state.bindings).contains(session)
     })
+}
+
+/// 作業中の Track がなくなってから、[`RESTART_ASK_KEEP_SECS`] たっているか。
+fn idle_for_long(state: &Look<'_>, session: &SessionId, now: Timestamp) -> bool {
+    // ちょうど7日前に作業中の列を出たものは、もう作業中でなかったと数える。
+    Timestamp::from_unix_secs(now.unix_secs() - RESTART_ASK_KEEP_SECS + 1)
+        .is_some_and(|since| !worked_since(state, session, since))
 }
 
 /// セッションに答えを返す判断待ちで、返す先がもうないか、作業が終わっている理由。
@@ -297,6 +337,11 @@ fn stale_reason(state: &Look<'_>, item: &AttentionItem, now: Timestamp) -> Optio
         measurement::asked_track(id)
             .and_then(|track| track_id_over(state, &track, item.created_at))
             .map(Over::reason)
+            .or_else(|| {
+                measurement::asked_idea(id)
+                    .is_some_and(|idea| (state.idea_gone)(&idea))
+                    .then_some("Idea が消された")
+            })
     } else if worktree_hooks::is_hook_ask(id) {
         session_reason(state, item)
     } else if id.0.starts_with(FIX_STOP_PREFIX) {
@@ -310,7 +355,7 @@ fn stale_reason(state: &Look<'_>, item: &AttentionItem, now: Timestamp) -> Optio
             if taken_over(state, session, item.created_at) {
                 Some("同じ作業を別のセッションが続けている")
             } else if item.created_at.secs_until(now) >= RESTART_ASK_KEEP_SECS
-                && !in_progress(state, session)
+                && idle_for_long(state, session, now)
             {
                 Some("7日答えがなく、作業中でもない。セッションに送れば、いつでも再開できる")
             } else {
@@ -339,9 +384,15 @@ impl Service {
     pub(crate) fn close_stale_attention(&self, runtime: &mut dyn AgentRuntime) {
         let now = self.clock.now();
         let mut told: Vec<(CoordinatorId, String)> = Vec::new();
+        // 本体のロックを持ったまま Idea のロックを取らないよう、先に写す（中身はフォルダの場所だけ）。
+        let ideas = lock(&self.ideas).clone();
+        // フォルダごと見えないとき（置き場が外れているなど）は、消されたことにしない。
+        let idea_gone = |id: &IdeaId| {
+            matches!(ideas.get(id), Err(StoreError::NotFound)) && ideas.dir().is_dir()
+        };
         {
             let mut inner = lock(&self.inner);
-            for (item, reason) in find_stale(&inner, now) {
+            for (item, reason) in find_stale(&inner, now, &idea_gone) {
                 if let Err(error) = self.record(&mut inner, now, unneeded(&item.id, &reason, now)) {
                     eprintln!(
                         "deck-service: もう要らない判断待ち {} を閉じられない: {error}",
@@ -368,7 +419,11 @@ impl Service {
 
 /// 今閉じてよい判断待ちと、その理由。もう行ったのに閉じる記録だけができていない承認待ちは、「行っていない」と
 /// 言えないので残す（利用者がもう一度許可すると、行わずに閉じる）。
-fn find_stale(inner: &Inner, now: Timestamp) -> Vec<(AttentionItem, String)> {
+fn find_stale(
+    inner: &Inner,
+    now: Timestamp,
+    idea_gone: &dyn Fn(&IdeaId) -> bool,
+) -> Vec<(AttentionItem, String)> {
     let state = match inner.store.state() {
         Ok(state) => state,
         Err(error) => {
@@ -376,23 +431,32 @@ fn find_stale(inner: &Inner, now: Timestamp) -> Vec<(AttentionItem, String)> {
             return Vec::new();
         }
     };
-    let was_open = |track: &TrackId, since: Timestamp| {
-        let Some(until) = Timestamp::from_unix_secs(now.unix_secs() + 1) else {
-            return false;
-        };
+    // Track が `since` かあとに、`wanted` の列にいたことがあるか。読めなければ `None`。
+    let was_in = |track: &TrackId, since: Timestamp, wanted: &dyn Fn(Column) -> bool| {
+        let until = Timestamp::from_unix_secs(now.unix_secs() + 1)?;
         match inner.store.track_columns(since, until) {
-            Ok(rows) => rows
-                .iter()
-                .any(|row| &row.track == track && row.column != Column::Done),
+            Ok(rows) => Some(
+                rows.iter()
+                    .any(|row| &row.track == track && wanted(row.column)),
+            ),
             Err(error) => {
                 eprintln!("deck-service: Track の列の記録を読めない: {error}");
-                false
+                None
             }
         }
+    };
+    // どちらも、読めないときは閉じない側に倒す。
+    let was_open = |track: &TrackId, since: Timestamp| {
+        was_in(track, since, &|column| column != Column::Done).unwrap_or(false)
+    };
+    let was_working = |track: &TrackId, since: Timestamp| {
+        was_in(track, since, &|column| column == Column::InProgress).unwrap_or(true)
     };
     let look = Look {
         state: &state,
         was_open: &was_open,
+        was_working: &was_working,
+        idea_gone,
     };
     state
         .open_attention
@@ -590,6 +654,8 @@ mod tests {
         let look = Look {
             state,
             was_open: &|_, _| true,
+            was_working: &|_, _| false,
+            idea_gone: &|_| false,
         };
         stale_reason(&look, item, now)
     }
@@ -656,6 +722,8 @@ mod tests {
         let look = Look {
             state: &state,
             was_open: &|_, _| false,
+            was_working: &|_, _| false,
+            idea_gone: &|_| false,
         };
         assert_eq!(stale_reason(&look, &item, at(120)), None);
         // Done でも、開いた PR が残っていれば続きがある。
@@ -757,6 +825,68 @@ mod tests {
             reason_at(&state, &hook, at(RESTART_ASK_KEEP_SECS * 9)),
             None
         );
+    }
+
+    /// 7日は、作業中の列を最後に出たときから数える。一瞬 Todo に戻しただけでは閉じない（#894）。
+    #[test]
+    fn the_week_starts_again_when_the_track_leaves_in_progress() {
+        let mut state = stopped();
+        let item = ask(RESTART, Some("s"));
+        let left = RESTART_ASK_KEEP_SECS * 2;
+        state.tracks[0].column = Column::Todo;
+        state.tracks[0].updated_at = at(left);
+        // 列の記録：`left` まで作業中の列にいた。
+        let close_at = |state: &StoredState, secs: i64| {
+            let look = Look {
+                state,
+                was_open: &|_, _| true,
+                was_working: &|_, since| since <= at(left),
+                idea_gone: &|_| false,
+            };
+            stale_reason(&look, &item, at(secs))
+        };
+        assert_eq!(close_at(&state, left + 60), None);
+        assert_eq!(close_at(&state, left + RESTART_ASK_KEEP_SECS - 1), None);
+        assert!(close_at(&state, left + RESTART_ASK_KEEP_SECS).is_some());
+        // そのあと題を変えても、数え直さない。
+        state.tracks[0].updated_at = at(left + DAY);
+        assert_eq!(close_at(&state, left + RESTART_ASK_KEEP_SECS - 1), None);
+        assert!(close_at(&state, left + RESTART_ASK_KEEP_SECS).is_some());
+        // 別の Track が作業中でも、このセッションには関係ない。
+        state.tracks.push(track("b", Column::InProgress, vec![]));
+        assert!(close_at(&state, left + RESTART_ASK_KEEP_SECS).is_some());
+        // 紐づく Track のどれかが作業中なら残す。
+        state.bindings.push(on_track("s", "b"));
+        assert_eq!(close_at(&state, left + RESTART_ASK_KEEP_SECS), None);
+    }
+
+    /// 企画 `p` から外したリポジトリの PR の写しは古いまま残る。同じ PR を、そのリポジトリを今持つ企画 `q` も
+    /// 持っていれば、そちらの状態で決める（#894）。
+    #[test]
+    fn a_pr_copy_from_the_project_that_holds_the_repository_wins() {
+        let item = ask(RESTART, Some("s"));
+        let mut state = stopped();
+        state.tracks[0].column = Column::Done;
+        state.projects = vec![project(&["other"])];
+        let mut holder = project(&["R"]);
+        holder.id = ProjectId("q".into());
+        state.projects.push(holder);
+        let mut fresh = work(1, 10, PrState::Merged);
+        fresh.work.project = ProjectId("q".into());
+        state.works = vec![work(1, 10, PrState::Open), fresh];
+        assert!(reason(&state, &item).is_some());
+        // 今持つ企画の写しで開いていれば残す（外した企画の写しが merge 済みでも）。
+        state.works[1].pr.as_mut().unwrap().state = PrState::Draft;
+        assert_eq!(reason(&state, &item), None);
+        state.works[0].pr.as_mut().unwrap().state = PrState::Merged;
+        assert_eq!(reason(&state, &item), None);
+        // 違う PR の写しでは決めない。どの企画も今は持たないときも、保存の状態のまま決める。
+        state.works = vec![work(1, 10, PrState::Open), work(2, 11, PrState::Merged)];
+        state.works[1].work.project = ProjectId("q".into());
+        assert_eq!(reason(&state, &item), None);
+        state.works[1].pr.as_mut().unwrap().number = 10;
+        state.projects.pop();
+        assert_eq!(reason(&state, &item), None);
     }
 
     #[test]

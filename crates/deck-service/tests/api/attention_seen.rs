@@ -150,6 +150,81 @@ async fn time_use_counts_from_the_first_look_to_the_answer() {
     assert!(other.decisions.is_empty() && other.decisions_unknown == 0);
 }
 
+/// 答えのないまま閉じたもの・Deck が失効させたもの・権限の確認は、見ていても見ていなくても、人の時間に
+/// 数えない。週の振り返りの「決めた判断」のうち、利用者が答えたものと数がそろう（#819・#894）。
+#[tokio::test]
+async fn only_decisions_a_person_answered_count_and_match_the_weekly_review() {
+    let h = harness();
+    let ids = ["seen", "unseen"].map(|look| {
+        ["answered", "withdrawn", "superseded", "permission"].map(|how| format!("{how}-{look}"))
+    });
+    for id in ids.iter().flatten() {
+        let mut item = ask(id, id);
+        if id.starts_with("permission") {
+            item.kind = AttentionKind::Permission;
+        }
+        h.emit(vec![DeckEvent::AttentionOpened(item)]);
+    }
+    h.advance(60);
+    for id in &ids[0] {
+        seen(&h, id, id).await;
+    }
+    h.advance(60);
+    for id in ids.iter().flatten() {
+        let (status, answer, resolution) = match id.split('-').next().unwrap() {
+            "answered" => (AttentionStatus::Dismissed, Some(dismiss()), None),
+            "permission" => (AttentionStatus::Answered, Some(allow()), None),
+            "superseded" => (
+                AttentionStatus::Dismissed,
+                Some(dismiss()),
+                Some(AttentionResolution::Superseded),
+            ),
+            _ => (AttentionStatus::Dismissed, None, None),
+        };
+        h.emit(vec![DeckEvent::AttentionResolved(AttentionResolved {
+            id: AttentionId(id.clone()),
+            status,
+            answer,
+            resolved_at: at(T0 + 120),
+            resolution,
+        })]);
+    }
+    h.advance(60);
+
+    let report: TimeUseReport = read(h.get(TIME_USE_PATH).await).await;
+    let counted: Vec<&str> = report.decisions.iter().map(|d| d.ask.as_str()).collect();
+    assert_eq!(counted, ["answered-seen"]);
+    assert_eq!(report.decisions_unknown, 1, "見ずに答えた1件だけ");
+
+    let review: WeeklyReview = read(h.get(weekly_review_paths::WEEKLY_REVIEW).await).await;
+    let mut mine = Vec::new();
+    let mut by_deck = Vec::new();
+    for decision in &review.decisions {
+        let list = if decision.by_deck {
+            &mut by_deck
+        } else {
+            &mut mine
+        };
+        list.push(decision.id.0.as_str());
+    }
+    mine.sort_unstable();
+    by_deck.sort_unstable();
+    assert_eq!(mine, ["answered-seen", "answered-unseen"]);
+    assert_eq!(
+        by_deck,
+        [
+            "superseded-seen",
+            "superseded-unseen",
+            "withdrawn-seen",
+            "withdrawn-unseen"
+        ]
+    );
+    assert_eq!(
+        mine.len(),
+        report.decisions.len() + report.decisions_unknown as usize
+    );
+}
+
 #[tokio::test]
 async fn the_resend_tells_unseen_and_seen_asks_apart() {
     use deck_service::{Notifications, NtfySettings};

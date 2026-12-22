@@ -113,7 +113,7 @@ fn items_of(review: &WeeklyReview) -> (Vec<WeeklyPickItem>, HashMap<String, Week
     for (n, d) in review.decisions.iter().take(ITEMS_PER_KIND).enumerate() {
         let mut note = d.answer.clone().unwrap_or_default();
         if d.by_deck {
-            note = format!("Deck が決めた。{note}");
+            note = format!("Deck が閉じた。{note}");
         }
         add("d", n, "決めた判断", &d.title, note, decision(d));
     }

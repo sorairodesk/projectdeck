@@ -310,7 +310,8 @@ pub struct WeeklyDecision {
     /// 答えの要約。開いているものは省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
-    /// Deck が利用者に聞かずに答えたか（期限で推す案に決めたものを含む）。
+    /// 利用者の答えで閉じたのではないか。Deck が設定や期限で答えたもの、失効させたもの、答えのないまま
+    /// 閉じたもの。前の版は、設定と期限で答えたものだけに付ける。
     #[serde(default)]
     pub by_deck: bool,
     pub created_at: Timestamp,

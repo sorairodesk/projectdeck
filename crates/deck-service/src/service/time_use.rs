@@ -6,7 +6,8 @@
 //!
 //! - 列の移り変わりは保存の Track の版の並び（[`deck_store::DeckStore::track_columns`]）から読む。
 //! - 判断待ちは保存から読むだけ（開いているものと、利用者が答えた閉じたもの）。Deck が設定で聞かずに
-//!   答えたものは、人が待っていないので数えない。
+//!   答えたものは、人が待っていないので数えない。計測の結果を採るかの問い（#205）は、答えなくても作業が
+//!   進むので、開いた数にだけ入れて、待った時間には入れない。
 //! - 判断待ちと Track の対応は、判断待ちのセッションが紐づいている Track、なければ判断待ちの作業
 //!   （Issue）をつないだ Track。どちらでもない判断待ちは Track に入れない。しまった Track の判断待ちは
 //!   今の Track の一覧にないので入らない（列の時間は入る）。
@@ -180,7 +181,7 @@ fn time_use(
         if (since..until).contains(&opened) {
             entry.attention_opened += 1;
         }
-        if start < end {
+        if start < end && !measurement::is_measurement_ask(&item.id) {
             let blocked = item.kind == AttentionKind::Blocked;
             spans
                 .entry((track.clone(), blocked))
@@ -330,6 +331,19 @@ mod tests {
         assert_eq!(a.waiting_secs, 350);
         assert_eq!(a.blocked_secs, 100);
         assert_eq!(a.attention_opened, 3);
+    }
+
+    /// 計測の結果を採るかの問いは、答えなくても作業が進むので、待った時間に入れない（#971）。
+    #[test]
+    fn a_measurement_ask_is_not_time_spent_waiting() {
+        let track = TrackId("a".into());
+        let mut measured = ask(AttentionKind::Decision, 100, None);
+        measured.id = AttentionId("measurement:track:0a:a".into());
+        let other = ask(AttentionKind::Decision, 200, Some(300));
+        let attention = vec![(track.clone(), &measured), (track, &other)];
+        let columns = vec![version(0, "a", Column::InProgress)];
+        let rows = time_use(&columns, &attention, at(0), at(1000));
+        assert_eq!((rows[0].waiting_secs, rows[0].attention_opened), (100, 2));
     }
 
     #[test]
