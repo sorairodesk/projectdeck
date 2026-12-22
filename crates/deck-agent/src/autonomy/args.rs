@@ -402,7 +402,7 @@ pub(super) fn secret_rules() -> Vec<String> {
         "*secret*",
         "*passw*",
         "*[_-]key*",
-        "apikey*",
+        "*apikey*",
         "service[-_]account*",
         "*firebase-adminsdk*",
         "secrets.*.json",
@@ -693,7 +693,8 @@ fn is_linked_hook(tree: &Worktree, dir: &str, path: &Path) -> bool {
     entries.into_iter().flatten().flatten().any(|entry| {
         tree.real_relative(&entry.path().to_string_lossy())
             // リンクの先を含むフォルダも、移すか上に写すと、フックが替わる。
-            .is_some_and(|real| real.starts_with(path))
+            // フォルダへのリンクなら、中のファイルをフックが読み込む。
+            .is_some_and(|real| real.starts_with(path) || path.starts_with(&real))
     })
 }
 
@@ -1026,7 +1027,9 @@ impl Places<'_> {
                 if crate::is_protected(&name) || is_also_protected(&name) {
                     return Verdict::ask(PROTECTED);
                 }
-                if is_dependency_file(&name) {
+                // `requirements/base.txt` は、フォルダの名前と合わせて決まる。
+                let named = Path::new(dir.file_name().unwrap_or_default()).join(&name);
+                if is_dependency_file(&named) {
                     return Verdict::ask(DEPENDENCY);
                 }
                 if path.is_dir() {
@@ -1234,6 +1237,94 @@ mod tests {
         ] {
             assert!(!is_secret(plain), "{plain}");
         }
+    }
+
+    /// 秘密とみなす名前は、`Read` の道具でも Deck に届く（規則のほうが広い）。
+    #[test]
+    fn the_read_rules_cover_every_secret_name() {
+        let mut names: Vec<String> = SECRET_NAMES.iter().map(|name| name.to_string()).collect();
+        for word in [
+            "token",
+            "secret",
+            "secrets",
+            "password",
+            "passwd",
+            "credentials",
+            "apikey",
+            "apikeys",
+            "api_key",
+            "api-key",
+            "secret_key",
+            "private_key",
+            "service-account",
+            "deploy_key",
+            "firebase-adminsdk",
+            "id_rsa",
+            ".env",
+            "server",
+        ] {
+            for head in ["", "prod-", "my", "dev.", "x_"] {
+                for tail in ["", "-prod", ".local", "_x"] {
+                    for end in [
+                        "",
+                        ".json",
+                        ".yml",
+                        ".yaml",
+                        ".toml",
+                        ".csv",
+                        ".txt",
+                        ".pem",
+                        ".key",
+                        ".env",
+                        ".tfvars",
+                        ".key.bak.old",
+                        ".pem~",
+                        ".json.1",
+                    ] {
+                        names.push(format!("{head}{word}{tail}{end}"));
+                    }
+                }
+            }
+        }
+        names.retain(|name| is_secret(name));
+        assert!(names.len() > 500, "{}", names.len());
+        // 規則の当て方は `.gitignore` と同じ。
+        let dir = crate::testing::TempDir::new();
+        let git = |args: &[&str], input: &str| {
+            use std::io::Write;
+            let mut child = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let input = input.to_string();
+            let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()).unwrap());
+            let output = child.wait_with_output().unwrap();
+            writer.join().unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&["init", "--quiet"], "");
+        let rules: Vec<String> = secret_rules()
+            .iter()
+            .filter_map(|rule| Some(rule.strip_prefix("Read(")?.strip_suffix(')')?.to_string()))
+            .collect();
+        std::fs::write(dir.path().join(".gitignore"), rules.join("\n")).unwrap();
+        // git のフォルダの名前は、`check-ignore` が受けない。
+        names.retain(|name| !name.starts_with(".git"));
+        let covered = git(
+            &["check-ignore", "--no-index", "--stdin"],
+            &names.join("\n"),
+        );
+        let covered: Vec<&str> = covered.lines().collect();
+        let missing: Vec<&String> = names
+            .iter()
+            .filter(|name| !covered.contains(&name.as_str()))
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     #[test]

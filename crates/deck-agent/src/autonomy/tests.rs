@@ -1402,6 +1402,11 @@ fn links_and_git_settings_do_not_move_the_checks() {
     std::os::unix::fs::symlink("../scripts/a.py", root.join("tests/test_link.py")).unwrap();
     std::fs::create_dir_all(root.join("tools/hk")).unwrap();
     std::os::unix::fs::symlink("../../scripts/a.py", root.join("tools/hk/pre-commit")).unwrap();
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    std::os::unix::fs::symlink("../../lib", root.join("tools/hk/lib")).unwrap();
+    std::fs::create_dir_all(root.join("x/api/requirements")).unwrap();
+    std::fs::create_dir_all(root.join("api/requirements")).unwrap();
+    write("x/api/requirements/base.txt");
     std::fs::create_dir_all(root.join("shadow")).unwrap();
     write("shadow/py_compile.py");
     std::fs::create_dir_all(root.join("x/pkg")).unwrap();
@@ -1442,6 +1447,7 @@ fn links_and_git_settings_do_not_move_the_checks() {
         "echo x > node_modules/pkg/index.js",
         "cp README.md node_modules/pkg/index.js",
         "cp -r x/pkg node_modules",
+        "cp -r x/api .",
         "mv node_modules/pkg y && echo x > y/index.js",
         "mv node_modules/pkg/index.js y.js && echo x > y.js",
         "ruff format node_modules/pkg",
@@ -1475,6 +1481,7 @@ fn links_and_git_settings_do_not_move_the_checks() {
         "cp x/.ignored . && git add -A",
         "echo x > scripts/a.py",
         "ruff check scripts",
+        "echo x > lib/c.sh",
         "git fetch origin develop",
         "git merge --no-edit origin/develop",
         "gh pr edit --body x",
@@ -1543,7 +1550,12 @@ fn links_and_git_settings_do_not_move_the_checks() {
         (
             "core.hooksPath",
             "scripts/../tools/hk",
-            &["echo x > scripts/a.py", "cp a.txt tools/hk/post-commit"],
+            &[
+                "echo x > scripts/a.py",
+                "cp a.txt tools/hk/post-commit",
+                "echo x > lib/c.sh",
+                "cp a.txt lib",
+            ],
         ),
         (
             "core.excludesFile",
@@ -1597,6 +1609,7 @@ fn ruff_settings_that_fix_are_treated_as_writes() {
         "fix-only = true\n",
         "\"fix\" = true\n",
         "extend = \"base.toml\"\n",
+        "[tool]\nruff = { line-length = 100, fix = true }\n",
     ] {
         std::fs::write(root.join("ruff.toml"), text).unwrap();
         let fixes = !text.contains("select");

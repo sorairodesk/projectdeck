@@ -1564,18 +1564,19 @@ fn fixes_by_default(places: &Places) -> bool {
         .iter()
         .filter_map(|name| places.tree.found_above(&places.cwd, &[name]))
         .any(|text| {
-            text.lines().any(|line| {
-                line.split_once('=').is_some_and(|(key, _)| {
-                    let key = key.trim().trim_matches(['"', '\'']);
-                    let key = key.rsplit('.').next().unwrap_or_default();
-                    ["fix", "fix-only", "extend"].contains(&key)
-                })
+            // `ruff = { fix = true }` のように、行の中に書く形もある。
+            text.split('=').any(|before| {
+                let key = before.trim_end().trim_end_matches(['"', '\'']);
+                let key = key
+                    .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                    .next();
+                key.is_some_and(|key| ["fix", "fix-only", "extend"].contains(&key))
             })
         })
 }
 
 fn ruff(places: &Places, words: &[Word]) -> Verdict {
-    const RUFF: &str = "`ruff` は、直すファイルか、`.github` などを含まないフォルダを名前で書く（`ruff check src`）";
+    const RUFF: &str = "`ruff` は、直すファイルか、`.github` などを含まないフォルダを名前で書く（`ruff check src`）。見るだけなら `--diff` を付ける";
     const FLAGS: Flags = Flags {
         long: &["fix", "no-fix", "check", "diff", "quiet", "no-cache"],
         long_value: &["select", "ignore", "output-format"],

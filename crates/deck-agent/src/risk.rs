@@ -313,7 +313,9 @@ impl Worktree {
         let output = std::process::Command::new("git")
             .arg("-C")
             .arg(&self.root)
-            .args(["-c", "core.fsmonitor=false", "--literal-pathspecs"])
+            // `log.showRoot=false` だと、最初の commit の変更が出ない。
+            .args(["-c", "core.fsmonitor=false", "-c", "log.showRoot=true"])
+            .arg("--literal-pathspecs")
             .args(args)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
