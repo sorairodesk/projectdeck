@@ -26,8 +26,8 @@ use crate::service::attention_timeout::undoable_after;
 use crate::service::dot_writes::DotWrite;
 use crate::service::{
     budget_policy, calibration, claude_account, fix_loop, harness, integrity_watch, is_dot_ask,
-    is_dot_go, is_dot_write, is_promote, overlap_watch, overnight_decide, restart_permission,
-    stall_watch, worktree_hooks,
+    is_dot_go, is_dot_write, is_promote, measurement, overlap_watch, overnight_decide,
+    restart_permission, stall_watch, worktree_hooks,
 };
 
 /// 利用者の画面の外で、だれが答えるか。
@@ -139,6 +139,8 @@ pub(in crate::service) fn refusal(
         || fix_loop::is_fix_stop(id)
         || overlap_watch::is_pair_ask(id)
         || calibration::is_calibration(id)
+        // 計測の結果を採るか（#205）。記録だけで、答えても何も動かない。
+        || measurement::is_measurement_ask(id)
         || is_notice(id)
     {
         return None;
@@ -232,6 +234,7 @@ mod tests {
             "fix-loop:o:r:1:abc",
             "restart-perm:x",
             "calibration:1",
+            "measurement:0a",
             "stall:pr:p:1",
         ] {
             assert!(!refused(&item(id, AttentionKind::Decision)), "{id}");

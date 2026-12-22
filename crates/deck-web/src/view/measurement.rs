@@ -7,12 +7,16 @@
 //! 候補ごとの結果は、欄を開いたときに読む（看板を開くたびには読まない）。結果の契約の写しを今の契約と
 //! 比べるので、契約の一覧も一緒に読み直す。
 
-use deck_api::{AttachedMeasurement, MeasurementResult, MeasurementResultList, MeasurementTarget};
+use deck_api::{
+    AttachedMeasurement, AttentionStatus, MeasurementResult, MeasurementResultList,
+    MeasurementTarget,
+};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::measurement::{self as m, ContractForm};
+use crate::route;
 use crate::view::time::local_time;
 
 /// 付いている契約の一覧。読み終わるまでは `None`。読めなかったときは理由。
@@ -411,8 +415,13 @@ fn MeasurementResults(
 fn result_row(result: &MeasurementResult, note: Option<String>) -> impl IntoView + use<> {
     let (mark, name) = m::verdict_label(result.verdict);
     let line = m::result_line(result, &local_time(result.measured_at));
+    let ask = result.ask.as_ref();
+    let answered = ask.and_then(|ask| ask.resolved_at).map(local_time);
+    let answer = m::answer_line(result, &answered.unwrap_or_default());
+    let waiting = ask.filter(|ask| ask.status == AttentionStatus::Open);
+    let href = waiting.map(|ask| route::attention_href(&ask.attention));
     view! {
-        <li class=m::result_class(result.verdict) data-ui="measurement-result">
+        <li class=m::result_class(result) data-ui="measurement-result">
             <p class="measurement-result-head">
                 <span class="chip"><span aria-hidden="true">{mark}</span>{format!(" {name}")}</span>
                 <span class="measurement-candidate">{result.candidate.clone()}</span>
@@ -420,6 +429,8 @@ fn result_row(result: &MeasurementResult, note: Option<String>) -> impl IntoView
             <p class="meta">{line}</p>
             {m::reasons_line(result).map(|line| view! { <p class="meta">{line}</p> })}
             {note.map(|note| view! { <p class="meta">{note}</p> })}
+            {answer.map(|line| view! { <p class="meta">{line}</p> })}
+            {href.map(|href| view! { <p class="meta"><a href=href data-ui="measurement-ask">"判断待ちで答える"</a></p> })}
         </li>
     }
 }
