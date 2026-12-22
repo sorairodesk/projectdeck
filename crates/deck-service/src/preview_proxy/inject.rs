@@ -415,7 +415,7 @@ mod tests {
             ("accept-ranges", "bytes"),
             ("x-app", "1"),
         ]);
-        insert(&mut map, Body::from("<head>"), ELEMENT).await;
+        let _ = insert(&mut map, Body::from("<head>"), ELEMENT).await;
         let names: Vec<_> = map.keys().map(|name| name.as_str()).collect();
         assert_eq!(names, ["x-app"]);
     }

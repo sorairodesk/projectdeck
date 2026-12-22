@@ -41,7 +41,7 @@ const APP = (nonce) => `<!doctype html><html><head><script src="/inspect.js" non
 </script></body></html>`;
 
 /// Deck の側。枠から来たものを `got` に残す。
-const DECK = (app) => `<!doctype html><title>Deck</title>
+const DECK = (app) => `<!doctype html><title>Deck</title><meta name="viewport" content="width=device-width">
 <iframe id="app" src="${app}" style="width: 390px; height: 600px; border: 0"
   sandbox="allow-scripts allow-same-origin allow-forms allow-modals"></iframe>
 <script>
@@ -183,12 +183,18 @@ const checks = {
     assert.equal((await pick(at, () => tap("#plain"))).element.selector, "#plain");
     assert.deepEqual(await at.log(), []);
 
+    const client = await at.page.context().newCDPSession(at.page);
+    const swipe = async () => {
+      const before = await at.frame.evaluate(() => scrollY);
+      await client.send("Input.synthesizeScrollGesture", { x: 200, y: 500, yDistance: -300, gestureSourceType: "touch" });
+      await at.page.waitForTimeout(300);
+      return (await at.frame.evaluate(() => scrollY)) - before;
+    };
+    assert.ok((await swipe()) > 100, "選んでいなくても画面が動かない（試験の側の誤り）");
     await at.page.evaluate(() => say("start"));
     await at.page.waitForFunction(() => got.at(-1).on);
     const count = (await picked(at.page)).length;
-    const client = await at.page.context().newCDPSession(at.page);
-    await client.send("Input.synthesizeScrollGesture", { x: 200, y: 500, yDistance: -300, gestureSourceType: "touch" });
-    assert.ok((await at.frame.evaluate(() => scrollY)) > 100, "画面が動かない");
+    assert.ok((await swipe()) > 100, "選んでいる間は画面が動かない");
     assert.equal((await picked(at.page)).length, count, "送っただけで選ばれた");
   },
   async "厳しい CSP のページでも選べて、枠が描ける"() {
