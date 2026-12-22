@@ -90,6 +90,7 @@ pub use mcp_usage::MCP_USAGE_PATH;
 pub use otel::{
     AGENT_TRACES_OFF_FILE, TraceReceiver, agent_traces_enabled, new_trace_secret, trace_router,
 };
+pub use service::IdeaJudging;
 pub use service::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
     CloudReads, CommandLauncher, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo, RunningRelease,

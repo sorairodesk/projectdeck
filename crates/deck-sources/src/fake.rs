@@ -1,5 +1,6 @@
 //! テスト用の取得元。deck-service などの担当が、本物の `gh`・`claude` なしでテストするために使う。
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use deck_api::{
@@ -8,8 +9,8 @@ use deck_api::{
 };
 
 use crate::{
-    AgentSource, BoardReader, BoardWriter, Fetched, GitHubBoard, ProjectItem, SourceError,
-    WorkSource,
+    AgentSource, BoardReader, BoardWriter, Fetched, GitHubBoard, IdeaMaterial, IdeaMaterialSource,
+    ProjectItem, SourceError, WorkSource,
 };
 
 /// 決めた企画と作業を返す [`WorkSource`]。`fail_with` を入れると失敗を返す。
@@ -92,6 +93,41 @@ impl WorkSource for FakeWorkSource {
                     .find_map(|work| work.pr.clone().filter(|pr| pr.number == number))
             })
             .ok_or_else(|| SourceError::Failed(format!("PR がない: #{number}")))
+    }
+}
+
+/// 決めた材料を返す [`IdeaMaterialSource`]。読んだ番号を覚える。
+#[derive(Debug, Clone, Default)]
+pub struct FakeIdeaMaterials(pub Arc<Mutex<FakeIdeaMaterialsState>>);
+
+#[derive(Debug, Default)]
+pub struct FakeIdeaMaterialsState {
+    /// Issue の番号ごとの材料。
+    pub materials: HashMap<u32, IdeaMaterial>,
+    /// `materials` にない番号に返す材料（見本のサーバー用）。`None` なら読めなかったことにする。
+    pub otherwise: Option<IdeaMaterial>,
+    pub fail_with: Option<SourceError>,
+    pub calls: Vec<Vec<u32>>,
+}
+
+impl IdeaMaterialSource for FakeIdeaMaterials {
+    fn idea_materials(
+        &self,
+        _repo: &RepoRef,
+        numbers: &[u32],
+    ) -> Result<HashMap<u32, IdeaMaterial>, SourceError> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.calls.push(numbers.to_vec());
+        if let Some(error) = &state.fail_with {
+            return Err(error.clone());
+        }
+        Ok(numbers
+            .iter()
+            .filter_map(|n| {
+                let found = state.materials.get(n).or(state.otherwise.as_ref())?;
+                Some((*n, found.clone()))
+            })
+            .collect())
     }
 }
 

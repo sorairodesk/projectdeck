@@ -1270,6 +1270,7 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     }
 }
 
+mod idea_materials;
 mod triage;
 
 #[cfg(test)]

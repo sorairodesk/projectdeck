@@ -324,6 +324,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         })
         .collect();
     let board_io = Arc::new(GitHubBoards::new(projects.clone()).with_accounts(gh_accounts.clone()));
+    let idea_judge_dir = draft_dir.join("idea-judge");
+    let idea_materials = GitHubSource::new(projects.clone()).with_accounts(gh_accounts.clone());
     let service = Arc::new(Service::new(Deps {
         store: Box::new(store),
         runtime: Box::new(ProcessPool::new(
@@ -374,6 +376,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         devices,
         gh_accounts: gh_accounts.clone(),
     })?);
+    // Idea の一括の判定（#163）。精査は統括 bot の仕事なので、統括のモデルで動かす。作業フォルダは下書きと
+    // 同じ置き場の中なので、セッションの一覧に出ない。
+    service.enable_idea_judge(deck_service::IdeaJudging {
+        judge: Arc::new(deck_agent::ClaudeIdeaJudge::new(
+            ProcessCliLauncher::default(),
+            idea_judge_dir,
+            config.default_models().coordinator,
+        )),
+        materials: Arc::new(idea_materials),
+    })?;
     if cloud.is_some() {
         let mut access = CloudAccess::load(&settings.data_dir)?;
         // 掲示板。書き込みは手元の gh で行い、見直しは設定の命令で起こす。

@@ -1,5 +1,6 @@
 //! deck-sources の trait と値の型。
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 
@@ -81,6 +82,26 @@ pub trait WorkSource: Send + Sync {
             repo.owner, repo.name
         )))
     }
+}
+
+/// Idea の判定（#163）に渡す、Issue 1つの材料。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdeaMaterial {
+    pub body: String,
+    /// Deck の名義のコメント（古い順、新しい方から決まった数まで）。外の人のコメントは入れない。
+    pub comments: Vec<String>,
+    /// この Issue に触れた、同じリポジトリのマージ済みの PR（番号と題）。
+    pub merged_prs: Vec<(u32, String)>,
+}
+
+/// Idea の判定の材料の取得元（GitHub）。テストは [`crate::fake::FakeIdeaMaterials`]。
+pub trait IdeaMaterialSource: Send + Sync {
+    /// 番号ごとの材料。読めなかった Issue は入れない。1つも読めない失敗だけを `Err` にする。
+    fn idea_materials(
+        &self,
+        repo: &RepoRef,
+        numbers: &[u32],
+    ) -> Result<HashMap<u32, IdeaMaterial>, SourceError>;
 }
 
 /// Agent のセッションを観測する取得元。`claude agents --json`、hooks、会話の記録（JSONL）と

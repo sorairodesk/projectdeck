@@ -26,6 +26,7 @@ mod host_panel;
 mod icon_panel;
 mod icons;
 mod idea_draft;
+mod idea_judge;
 mod idea_swipe;
 mod idea_triage;
 mod ideas;

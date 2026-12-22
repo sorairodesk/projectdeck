@@ -47,6 +47,7 @@ mod decision_explanation;
 mod devices;
 mod dot;
 mod export;
+mod idea_judgments;
 mod ideas;
 mod mcp_scopes;
 mod measurement;
@@ -174,6 +175,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(merge_queue::review_score_routes())
         .merge(search_log::routes())
         .merge(measurement::routes())
+        .merge(idea_judgments::routes())
         .merge(export::routes())
         .merge(decision_explanation::routes())
         .merge(mcp_usage_routes())

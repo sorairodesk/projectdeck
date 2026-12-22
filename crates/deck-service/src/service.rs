@@ -75,6 +75,8 @@ pub use drain::{DRAIN_MAX_SECS, DRAIN_PATH};
 pub(crate) use sessions::{BlockAttachment, BlockReply, append_launch, gh_env_for};
 mod export;
 mod fix_loop;
+mod idea_judgments;
+pub use idea_judgments::IdeaJudging;
 mod ideas;
 mod integrity_watch;
 mod lane_drift;
@@ -359,6 +361,10 @@ pub struct Service {
     search_log: Mutex<search_log::SearchLog>,
     /// Idea と Track に付けた計測の契約（`measurement.rs`、#205）。
     measurements: Mutex<measurement::Measurements>,
+    /// Idea の一括の判定（`idea_judgments.rs`、#163）。持ったままほかのロックは取らない。
+    idea_judgments: Mutex<idea_judgments::IdeaJudgments>,
+    /// 判定役と材料の取得元。設定しなければ、判定は使えない。
+    idea_judging: std::sync::OnceLock<IdeaJudging>,
     /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
@@ -917,6 +923,10 @@ impl Service {
             measurements: Mutex::new(measurement::Measurements::open(
                 data_dir.join(measurement::MEASUREMENT_FILE),
             )),
+            idea_judgments: Mutex::new(idea_judgments::IdeaJudgments::open(
+                data_dir.join(idea_judgments::IDEA_JUDGMENTS_FILE),
+            )),
+            idea_judging: std::sync::OnceLock::new(),
             fix_loop: std::sync::OnceLock::new(),
             agent_plugins: std::sync::OnceLock::new(),
             track_progress: Mutex::default(),

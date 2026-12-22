@@ -39,6 +39,19 @@ Track ごとに、だれが作ったか（利用者・dot・Duet・窓口のエ�
 - 書けたら、作業の写しをすぐ書き換えます（`service/tracks/triage.rs`）。GitHub に書けなければ失敗を返します。Issue が複数あって途中で失敗したときは、書けた Issue の分だけ写しを記録し、送り直すと残りだけを書きます。書いている間に Track が Idea の列から動いたら、Track は変えずに失敗を返し、書いたコメントは GitHub に残ります。
 - **画面：** Web の看板では、Idea の列のカードに精査の勧めと保留の期限の札を出し、カードの「保留・見送り」の欄から決めます（`deck-web/src/view/idea_triage.rs`）。札はサービスが決めた `CardDisplay::idea` をそのまま描きます。採用は今までどおり Todo に移します。Idea の列の「1枚ずつ見る」では、精査の本文を読みながら → で採用、← で見送り（5 秒のうちは取り消せる）、↑↓ で前と次、H で2週間の保留を決めます（指のスワイプとトラックパッドの横スワイプも同じ。`view/idea_swipe.rs`）。作業の画面にも精査の本文と保留の記録を出します。iPhone と Mac は #480。
 
+### Idea の一括の判定（`service/idea_judgments.rs`）
+
+Idea の列の「まとめて判定」を押すと、AI が Idea をまとめて読み、Todo に上げるかの勧めと理由を1画面に並べます。上の精査（1件ずつ、Issue のコメントに残す）とは別のもので、結果は手元に残します。
+
+- **勧め：** 上げる、要相談、見送る、今は上げない（Idea のまま）の4つです。勧めだけで、列・ラベル・Issue は変えません。Todo に上げるのは、利用者が画面でチェックを付けて押したときだけです。見送りと保留は上の操作を使います。
+- **読むもの：** 押したときだけ、まだ判定していない Idea と、題・本文・Deck の名義のコメント・触れた PR のマージのどれかが前の判定と違う Idea を読みます。保留中と Issue のない Idea は読みません。材料は Deck が GitHub から先に集め（`deck-sources/src/github/idea_materials.rs`）、AI は道具を持ちません。
+- **要相談への答え：** 問い1つに、選択肢（先頭がおすすめ）か自由な文で答えます。送ると、問いと答えを Issue のコメントに書きます（`POST /v2/idea-judgments/answers`）。コメントが増えるので、次の判定は答えを読んだものになります。
+- **外の人の文：** Issue の本文は外の人が書いたものも含みます。AI には指示ではなくデータとして渡し、答えは決めた4つの勧めと短い文だけを受けます。コメントは Deck の名義のものだけを読みます。
+- **モデル：** 設定の `coordinator_model`（省くと `opus`）。使い捨ての `claude -p` を、15 件に1回動かします（`deck-agent/src/idea_judge.rs`）。
+- **途中で止まったとき：** 1回ごとに `<data_dir>/idea-judgments.json` へ保存し、失敗したらそこで止めます。もう一度押すと残りだけを読みます。版の切り替えの準備（ドレイン）に入っても止まります。
+- **費用：** 同じファイルに残し、費用の台帳の企画の行と「Idea の判定 / モデル」の行に入ります（[observability.md](observability.md#費用の台帳229)）。
+- **API：** `GET /v2/idea-judgments?project=<企画のID>` が一覧と進み具合、`POST /v2/idea-judgments` が始める操作です。窓口（MCP）からはまだ読めません。
+
 ## GitHub Projects との同期（`service/board_sync.rs`）
 
 - **新しい Issue：** Deck が初めて見た Issue の Track は Idea で始まります。GitHub の Status が Todo でも同じです。閉じた Issue だけ Done で始まります。
