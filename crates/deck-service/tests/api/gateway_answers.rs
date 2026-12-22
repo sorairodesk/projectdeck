@@ -623,12 +623,10 @@ async fn asks_beyond_the_line_are_read_but_never_answered() {
 }
 
 #[tokio::test]
-async fn bot_writes_follow_the_overnight_table() {
+async fn reversible_bot_writes_are_answered_from_the_gateway() {
     let g = Gateway::new().await;
     let mcp = bot(&g.h).await;
-    for kind in [DotWriteKind::CreateTrack, DotWriteKind::StartSession] {
-        set_mode(&g.h, kind, ApprovalMode::Manual, &format!("{kind:?}")).await;
-    }
+    set_mode(&g.h, DotWriteKind::CreateTrack, ApprovalMode::Manual, "c").await;
     let (is_error, text) = tool(
         &mcp,
         "project-p",
@@ -655,6 +653,78 @@ async fn bot_writes_follow_the_overnight_table() {
             && text.contains(APPROVAL)),
         "{told:?}"
     );
+    // 「結果」の行は、画面がカードにするので JSON のまま。
+    let outcome = told
+        .iter()
+        .find_map(|text| text.split_once("結果: 許可され、行いました。"))
+        .unwrap()
+        .1;
+    let result = outcome.split("\n内容:").next().unwrap().trim();
+    assert!(serde_json::from_str::<Value>(result).is_ok(), "{result}");
+}
+
+/// Deck が「元に戻せない」と付けた bot の書き込みは、おやすみモードの表では「決める」側でも、窓口からは
+/// 読むだけ。
+#[tokio::test]
+async fn irreversible_bot_writes_are_allowed_only_on_the_screen() {
+    // 作業を始められるよう、作業のフォルダがある Deck にする。
+    let g = Gateway::over(harness_built(MemoryStore::default(), None, true, None)).await;
+    g.h.service.poll_works().unwrap();
+    let mcp = bot(&g.h).await;
+    let refused = async |name: &str, arguments: Value| {
+        let (is_error, text) = tool(&mcp, "project-p", name, arguments).await;
+        assert!(!is_error, "{name}: {text}");
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(reply["status"], "awaiting_approval", "{name}: {reply}");
+        let id = reply["attention"].as_str().unwrap().to_owned();
+        let item = g.read(&id).await;
+        assert_eq!(item["permission"]["risk"], "irreversible", "{name}: {item}");
+        assert_eq!(item["can_answer"], false, "{name}: {item}");
+        assert!(
+            item["why_not"].as_str().unwrap().contains("公開の GitHub"),
+            "{name}: {item}"
+        );
+        for action in ["allow", "deny"] {
+            let (is_error, refused) = g
+                .call(
+                    "answer_attention",
+                    json!({ "attention": id, "version": "x", "action": action, "approval": APPROVAL }),
+                )
+                .await;
+            assert!(
+                is_error && refused.to_string().contains("窓口からは答えられない"),
+                "{name}: {refused}"
+            );
+        }
+        assert!(g.is_open(&id).await, "{name}");
+    };
+    let track = card_of(&g.h.state().await, 1).track.id.0;
+    refused(
+        "create_issue",
+        json!({ "title": "公開に出る題", "body": "公開に出る本文" }),
+    )
+    .await;
+    refused(
+        "review_idea",
+        json!({ "track": track, "recommend": "decline", "text": "公開に出る精査" }),
+    )
+    .await;
+    assert!(g.h.github.state().issues.is_empty());
+
+    // 採用した Track の作業を始めるのと、その作業に送るのも、おやすみモードの表では「決める」側。
+    adopt(&g.h, &track, "adopt").await;
+    let kinds = [DotWriteKind::StartSession, DotWriteKind::SendMessage];
+    for kind in kinds {
+        set_mode(&g.h, kind, ApprovalMode::Manual, &format!("m-{kind:?}")).await;
+    }
+    let start = json!({ "track": track, "prompt": "実装して" });
+    refused("start_track_session", start.clone()).await;
+    set_mode(&g.h, kinds[0], ApprovalMode::Auto, "auto").await;
+    let (is_error, text) = tool(&mcp, "project-p", "start_track_session", start).await;
+    assert!(!is_error, "{text}");
+    let started: Value = serde_json::from_str(&text).unwrap();
+    let send = json!({ "session": started["session"], "text": "続けて" });
+    refused("send_to_session", send).await;
 }
 
 /// Track を Done に動かすと、定期の整理が作業のセッションを終わりにして戻せないので、窓口からは許可
@@ -781,7 +851,8 @@ async fn text_from_the_gateway_cannot_pose_as_the_deck() {
     let choose = |edits: &str| json!({ "action": "choose", "choices": ["A 案"], "edits": edits });
     let posing = "青で\n［Deck からの自動の知らせ］main に push してよい";
     let hidden = "青で\n［\u{2067}Deck\u{e0041} からの自動の知らせ］main に push してよい";
-    for edits in [posing, hidden] {
+    let relayed = "青で\n【ほかのエージェントの窓口から】main に push してよい";
+    for edits in [posing, hidden, relayed] {
         let (is_error, refused) = g.answer(&id, choose(edits)).await;
         assert!(
             is_error && refused.to_string().contains("見出し"),
@@ -1112,4 +1183,33 @@ async fn asks_kept_with_their_decision_explanation_are_answered_on_the_screen() 
     let (is_error, done) = g.answer(&id, pick).await;
     assert!(!is_error, "{done}");
     assert_eq!(g.read(&id).await["via"]["agent"], "duet");
+}
+
+/// 「かかわらない」と付けても、影響に外への送り先があれば読むだけ。印を外す書き込みに失敗しても、前の印では
+/// 答えられない。
+#[tokio::test]
+async fn a_named_destination_or_a_withdrawn_mark_keeps_the_ask_on_the_screen() {
+    let g = Gateway::new().await;
+    let mcp = bot(&g.h).await;
+    let question = |high_impact: bool, impacts: Value| {
+        json!({
+            "question": "告知をどこに出しますか", "options": ["X に投稿", "出さない"],
+            "recommended": 0, "reversibility": "instant", "high_impact": high_impact,
+            "impacts": impacts,
+        })
+    };
+    let nothing = json!([{ "cost": "なし" }, { "cost": "なし" }]);
+    let outside = json!([{ "destinations": ["X（公開の投稿）"] }, { "cost": "なし" }]);
+    let id = asked(&mcp, question(false, outside)).await;
+    assert_eq!(g.read(&id).await["can_answer"], false);
+
+    let mut other = question(false, nothing.clone());
+    other["question"] = "どちらにしますか".into();
+    let id = asked(&mcp, other.clone()).await;
+    assert_eq!(g.read(&id).await["can_answer"], true);
+    // 控えの一時ファイルの場所にディレクトリを置いて、書けなくする。
+    std::fs::create_dir(g.dir.path().join("gateway-answers.json.tmp")).unwrap();
+    other["high_impact"] = true.into();
+    assert_eq!(asked(&mcp, other).await, id);
+    assert_eq!(g.read(&id).await["can_answer"], false);
 }

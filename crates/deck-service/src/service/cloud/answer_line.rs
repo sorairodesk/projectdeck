@@ -4,7 +4,7 @@
 //! 画面で答えてもらう（2026-12-22 に利用者が決めた）。
 //!
 //! - 答えられる：段階が「読み取り」「元に戻せる」の権限の確認、おやすみモードの表
-//!   （`docs/overnight-mode.md`）で「決める」bot の書き込み、戻せて、しかも main・費用・権限・公開に
+//!   （`docs/overnight-mode.md`）で「決める」もののうち段階が「元に戻せる」bot の書き込み、戻せて、しかも main・費用・権限・公開に
 //!   かかわらないと印の付いたエージェントの質問、
 //!   Deck が自分で出す戻せる問いと知らせ。
 //! - 読むだけ：戻せないもの、`main` へ進める判断、費用や権限が動くもの、**戻せるか分からないもの**。窓口に
@@ -66,11 +66,18 @@ pub(super) fn refusal(
                 "Track を Done に動かすと作業のセッションが終わり、戻せないので、Deck の画面で答える",
             );
         }
+        // おやすみモードの表は「夜に Deck が決めてよいか」の線で、公開の GitHub に書く・作業を始めるなど、
+        // Deck が「元に戻せない」と付けた書き込み（`DotWrite::risk`）も入る。窓口は段階も見る。
+        if !matches!(item.risk, Some(RiskTier::Read | RiskTier::ReversibleWrite)) {
+            return Some(
+                "公開の GitHub に書く・作業を始める・作業に送るなど、元に戻せない bot の書き込みなので、Deck の画面で答える",
+            );
+        }
         return match overnight_decide::undoable_dot_write(item, state, dots) {
             true => None,
-            false => Some(
-                "bot の書き込みのうち、マージキューに入れる・採用の範囲が広がるなど戻しにくいものなので、Deck の画面で答える",
-            ),
+            false => {
+                Some("採用の範囲が広がるなど、戻しにくい bot の書き込みなので、Deck の画面で答える")
+            }
         };
     }
     if item.kind == AttentionKind::Permission {

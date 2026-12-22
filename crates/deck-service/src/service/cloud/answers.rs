@@ -193,10 +193,14 @@ impl AnswerLog {
         lock(&self.state).low_impact.contains(attention)
     }
 
-    /// 質問に「かかわらない」の印を付けるか外す。変わらなければ書かない。
+    /// 質問に「かかわらない」の印を付けるか外す。変わらなければ書かない。外すときは、書けなくても
+    /// 覚えからは先に外す（書けるように戻ったあとに、前の印で答えられないように）。
     fn set_low_impact(&self, attention: &AttentionId, low: bool) -> Result<(), ApiError> {
         if self.is_low_impact(attention) == low {
             return Ok(());
+        }
+        if !low {
+            lock(&self.state).low_impact.retain(|id| id != attention);
         }
         self.change(|state| {
             state.low_impact.retain(|id| id != attention);
@@ -235,9 +239,12 @@ fn plain(text: &str) -> Result<String, ApiError> {
         .chars()
         .filter(|c| matches!(c, '\n' | '\t') || !super::gateway::invisible(*c))
         .collect();
-    if text.contains("［Deck から") {
+    if ["［Deck", "【ほかのエージェント"]
+        .iter()
+        .any(|heading| text.contains(heading))
+    {
         return Err(invalid(
-            "「［Deck から」で始まる見出しは Deck の知らせに使うので、答えの文に入れない",
+            "「［Deck」と「【ほかのエージェント」は、Deck が知らせや依頼の見出しに使うので、答えの文に入れない",
         ));
     }
     Ok(text.trim().to_owned())
@@ -793,11 +800,7 @@ impl Service {
         let answered = {
             // この答えで閉じたら、窓口が届けた利用者の判断として控えを残す（#246）。
             let _deciding = self.deciding_via(id, via);
-            if is_promote(id) {
-                self.answer_promote(id, &request, print)
-            } else {
-                self.answer_attention_locked(runtime.as_mut(), id, request.clone(), None)
-            }
+            self.answer_attention_locked(runtime.as_mut(), id, request.clone(), None)
         };
         let stored = lock(&self.inner).store.attention(id).ok();
         // 閉じたあとの知らせだけが失敗したときも、閉じたのはこの答え。

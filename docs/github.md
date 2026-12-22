@@ -24,7 +24,7 @@ GitHub Projects の Status は、Track の列を動かしません。
 
 ### 作った人と採用の記録（`deck-store/src/sqlite/provenance.rs`、#319）
 
-Track ごとに、だれが作ったか（利用者・dot・Duet・窓口のエージェント・GitHub からの取り込み）と、Idea から上げた（採用した）記録（いつ・だれが・窓口なら承認の一行）を残します。`GET /v2/track-provenance?track=…` で読めます。あとから見るための記録で、マージキューの判定には使いません。
+Track ごとに、だれが作ったか（利用者・dot・Duet・窓口のエージェント・GitHub からの取り込み）と、Idea から上げた（採用した）記録（いつ・だれが・窓口なら承認の一行）を残します。`GET /v2/track-provenance?track=…` で読めます（PR の番号から引くのは `GET /v2/pr-provenance?repo=…&number=…`。どちらも作業セッションの[起動の記録](agent-config.md)を付けて返します）。あとから見るための記録で、マージキューの判定には使いません。
 
 - 表は `track_creators` と `track_adoptions`（V39）。Track の書き込みと同じトランザクションで書きます。
 - 作った記録がない Track は「取り込み」として読みます。GitHub の Issue から入った Track と、この記録より前の版で作った Track がこれです。

@@ -3,8 +3,9 @@
 //! だけで、Track は動かさない（動かすのは画面か `board take`）。
 
 use deck_api::{
-    Column, StateRoute, StateSnapshot, TRACK_PROVENANCE_PATH, TrackActor, TrackCard, TrackId,
-    TrackProvenance, percent_encode,
+    Column, LaunchStamp, PR_PROVENANCE_PATH, PrProvenance, SessionProvenance, StateRoute,
+    StateSnapshot, TRACK_PROVENANCE_PATH, TrackActor, TrackCard, TrackId, TrackProvenanceDetail,
+    percent_encode,
 };
 
 use crate::board::{column_from, column_name, endpoint};
@@ -19,7 +20,9 @@ deck-cli track show --id <Track の ID> [--json] [--server <URL>]
     --json は、一覧なら看板のカードの JSON の配列を、show ならカード1つの JSON を出す。
 
 deck-cli track provenance --id <Track の ID> [--json] [--server <URL>]
-    Track の出所：だれが作ったか、いつだれが採用した（Idea から上げた）か。--json は API の型をそのまま出す。
+deck-cli track provenance --repo <owner/name> --pr <番号> [--json] [--server <URL>]
+    Track の出所：だれが作ったか、いつだれが採用した（Idea から上げた）か、作業セッションをどのモデルと
+    設定で起動したか。PR で引くと、つながる Track を全部出す。--json は API の型をそのまま出す。
 
 deck-cli track model-suggestion --kind <種類> [--project <企画のID>] [--json] [--server <URL>]
     仕事の種類（implement research review optimize docs）ごとの振り分けの提案：おすすめのモデル、試す候補、
@@ -55,9 +58,27 @@ pub struct TrackShowCommand {
 pub enum TrackCommand {
     List(TrackListCommand),
     Show(TrackShowCommand),
-    /// `track provenance`。中身は `show` と同じ（Track の ID と `--json`）。
-    Provenance(TrackShowCommand),
+    Provenance(TrackProvenanceCommand),
     ModelSuggestion(ModelSuggestionCommand),
+}
+
+/// `track provenance` の内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackProvenanceCommand {
+    pub server: Endpoint,
+    pub of: ProvenanceOf,
+    pub json: bool,
+}
+
+/// 出所を引く手がかり。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProvenanceOf {
+    Track(TrackId),
+    /// リポジトリ（`owner/name`。形は API が確かめる）と PR の番号。
+    Pr {
+        repo: String,
+        number: u32,
+    },
 }
 
 /// `track model-suggestion` の内容。
@@ -106,7 +127,7 @@ pub fn parse_track(args: &[String], server: Option<String>) -> Result<TrackComma
                 json,
             }))
         }
-        "show" | "provenance" => {
+        "show" => {
             let mut id = None;
             args::split(&rest, false, &usage, |name, value| {
                 match name {
@@ -117,16 +138,39 @@ pub fn parse_track(args: &[String], server: Option<String>) -> Result<TrackComma
                 true
             })?;
             let id = id.ok_or_else(|| usage("--id がない"))?;
-            let cmd = TrackShowCommand {
+            Ok(TrackCommand::Show(TrackShowCommand {
                 server: endpoint(server),
                 id: TrackId(id),
                 json,
+            }))
+        }
+        "provenance" => {
+            let (mut id, mut repo, mut pr) = (None, None, None);
+            args::split(&rest, false, &usage, |name, value| {
+                match name {
+                    "--id" => id = Some(value),
+                    "--repo" => repo = Some(value),
+                    "--pr" => pr = Some(value),
+                    "--server" => server = Some(value),
+                    _ => return false,
+                }
+                true
+            })?;
+            let of = match (id, repo, pr) {
+                (Some(id), None, None) => ProvenanceOf::Track(TrackId(id)),
+                (None, Some(repo), Some(pr)) => ProvenanceOf::Pr {
+                    repo,
+                    number: pr
+                        .parse()
+                        .map_err(|_| usage(&format!("PR の番号ではない {pr}")))?,
+                },
+                _ => return Err(usage("--id か、--repo と --pr の組のどちらかで指定する")),
             };
-            Ok(if action == "show" {
-                TrackCommand::Show(cmd)
-            } else {
-                TrackCommand::Provenance(cmd)
-            })
+            Ok(TrackCommand::Provenance(TrackProvenanceCommand {
+                server: endpoint(server),
+                of,
+                json,
+            }))
         }
         "model-suggestion" => {
             let (mut kind, mut project) = (None, None);
@@ -316,10 +360,28 @@ fn enum_name(value: impl serde::Serialize + std::fmt::Debug) -> String {
 }
 
 /// Track の出所（`GET /v2/track-provenance?track=…`）。知らない Track は API が 404 を返す。
-pub fn fetch_provenance(server: &Endpoint, id: &TrackId) -> Result<TrackProvenance, CliError> {
+pub fn fetch_provenance(
+    server: &Endpoint,
+    id: &TrackId,
+) -> Result<TrackProvenanceDetail, CliError> {
     get_json(
         server,
         &format!("{TRACK_PROVENANCE_PATH}?track={}", percent_encode(&id.0)),
+    )
+}
+
+/// PR につながる Track の出所（`GET /v2/pr-provenance?repo=…&number=…`）。
+pub fn fetch_pr_provenance(
+    server: &Endpoint,
+    repo: &str,
+    number: u32,
+) -> Result<PrProvenance, CliError> {
+    get_json(
+        server,
+        &format!(
+            "{PR_PROVENANCE_PATH}?repo={}&number={number}",
+            percent_encode(repo)
+        ),
     )
 }
 
@@ -335,7 +397,8 @@ fn actor_label(actor: &TrackActor) -> String {
 }
 
 /// Track の出所の行。時刻はこの機械の時間帯。
-pub fn provenance_lines(provenance: &TrackProvenance, offset_secs: i32) -> Vec<String> {
+pub fn provenance_lines(detail: &TrackProvenanceDetail, offset_secs: i32) -> Vec<String> {
+    let provenance = &detail.provenance;
     let created_at = provenance
         .created_at
         .map(|at| format!("{} ", crate::weekly::short(at, offset_secs)))
@@ -361,7 +424,79 @@ pub fn provenance_lines(provenance: &TrackProvenance, offset_secs: i32) -> Vec<S
         }
         lines.push(line);
     }
+    if detail.sessions.is_empty() {
+        lines.push("作業セッション：なし".into());
+    }
+    for session in &detail.sessions {
+        lines.extend(session_lines(session, offset_secs));
+    }
     lines
+}
+
+/// PR につながる Track の出所の行。
+pub fn pr_provenance_lines(found: &PrProvenance, offset_secs: i32) -> Vec<String> {
+    let mut lines = vec![format!("PR {}", found.pr)];
+    if found.tracks.is_empty() {
+        lines.push("つながる Track はない（しまった Track は出ない）".into());
+    }
+    for track in &found.tracks {
+        lines.push(String::new());
+        lines.extend(provenance_lines(track, offset_secs));
+    }
+    lines
+}
+
+/// 作業セッション1つの、起動の記録の行。
+fn session_lines(session: &SessionProvenance, offset_secs: i32) -> Vec<String> {
+    let mut head = format!("作業セッション {}", session.session.0);
+    if let Some(at) = session.started_at {
+        head.push_str(&format!(" {}", crate::weekly::short(at, offset_secs)));
+    }
+    if let Some(model) = &session.last_model {
+        head.push_str(&format!("（最後のモデル {model}）"));
+    }
+    let mut lines = vec![head];
+    if session.launches.is_empty() {
+        lines.push("  起動：記録なし".into());
+    }
+    lines.extend(
+        session
+            .launches
+            .iter()
+            .map(|launch| launch_line(launch, offset_secs)),
+    );
+    lines
+}
+
+/// 起動の記録1つ。持たない欄は出さない。
+fn launch_line(launch: &LaunchStamp, offset_secs: i32) -> String {
+    let mut parts = vec![
+        crate::weekly::short(launch.at, offset_secs),
+        launch.executor.clone(),
+    ];
+    parts.push(match &launch.model {
+        Some(model) => format!("モデル {model}"),
+        None => "モデルの指定なし".into(),
+    });
+    if let Some(source) = launch.model_source {
+        parts.push(format!("決めた層 {}", enum_name(source)));
+    }
+    if let Some(effort) = launch.effort {
+        parts.push(format!("推論 {}", enum_name(effort)));
+    }
+    if let Some(mode) = &launch.permission_mode {
+        parts.push(format!("権限 {mode}"));
+    }
+    parts.push(format!("設定 {}", launch.settings_hash));
+    if let Some(version) = &launch.cli_version {
+        parts.push(format!("CLI {version}"));
+    }
+    if let Some(account) = &launch.claude_account {
+        parts.push(format!("アカウント {account}"));
+    } else if launch.claude_default_login {
+        parts.push("アカウント 既定のログイン".into());
+    }
+    format!("  起動：{}", parts.join(" "))
 }
 
 #[cfg(test)]
@@ -458,16 +593,42 @@ mod tests {
     }
 
     #[test]
-    fn provenance_parses_like_show() {
-        let TrackCommand::Provenance(cmd) = parse_track(
-            &args(&["track", "provenance", "--id", "t1", "--json"]),
-            None,
-        )
-        .unwrap() else {
-            panic!("provenance ではない");
+    fn provenance_takes_a_track_or_a_pr() {
+        let parse = |rest: &[&str]| {
+            let all: Vec<&str> = ["track", "provenance"]
+                .iter()
+                .chain(rest)
+                .copied()
+                .collect();
+            parse_track(&args(&all), None).map(|command| match command {
+                TrackCommand::Provenance(cmd) => (cmd.of, cmd.json),
+                _ => panic!("provenance ではない"),
+            })
         };
-        assert_eq!((cmd.id, cmd.json), (TrackId("t1".into()), true));
-        assert!(parse_track(&args(&["track", "provenance"]), None).is_err());
+        assert_eq!(
+            parse(&["--id", "t1", "--json"]).unwrap(),
+            (ProvenanceOf::Track(TrackId("t1".into())), true)
+        );
+        assert_eq!(
+            parse(&["--repo", "o/r", "--pr", "7"]).unwrap(),
+            (
+                ProvenanceOf::Pr {
+                    repo: "o/r".into(),
+                    number: 7
+                },
+                false
+            )
+        );
+        for bad in [
+            &[][..],
+            &["--repo", "o/r"],
+            &["--pr", "7"],
+            &["--repo", "o/r", "--pr", "x"],
+            &["--id", "t1", "--repo", "o/r", "--pr", "7"],
+            &["--id", "t1", "--pr", "7"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -519,7 +680,11 @@ mod tests {
     #[test]
     fn provenance_lines_name_who_made_and_adopted() {
         let at = |secs| deck_api::Timestamp::from_unix_secs(secs).unwrap();
-        let provenance = TrackProvenance {
+        let detail = |provenance| TrackProvenanceDetail {
+            provenance,
+            sessions: vec![],
+        };
+        let provenance = deck_api::TrackProvenance {
             track: TrackId("t1".into()),
             created_by: TrackActor::Dot(deck_api::CoordinatorId("main".into())),
             created_at: Some(at(3_600)),
@@ -537,24 +702,112 @@ mod tests {
             ],
         };
         assert_eq!(
-            provenance_lines(&provenance, 9 * 3_600),
+            provenance_lines(&detail(provenance.clone()), 9 * 3_600),
             [
                 "Track t1 の出所",
                 "作った：01/01 10:00 統括 bot（main）",
                 "採用：01/01 11:00 窓口（duet-thread）（承認：チャットで 12/14 11:38）",
                 "採用：01/01 11:30 利用者",
+                "作業セッション：なし",
             ]
         );
-        let imported = TrackProvenance {
+        let imported = deck_api::TrackProvenance {
             created_by: TrackActor::Imported,
             created_at: None,
             adoptions: Vec::new(),
             ..provenance
         };
         assert_eq!(
-            provenance_lines(&imported, 0)[1..],
-            ["作った：Issue から取り込み", "採用：まだない"]
+            provenance_lines(&detail(imported), 0)[1..],
+            [
+                "作った：Issue から取り込み",
+                "採用：まだない",
+                "作業セッション：なし"
+            ]
         );
         assert_eq!(actor_label(&TrackActor::Duet), "Duet");
+    }
+    #[test]
+    fn provenance_lines_show_each_launch() {
+        let at = |secs| deck_api::Timestamp::from_unix_secs(secs).unwrap();
+        let bare = LaunchStamp {
+            executor: "claude_code".into(),
+            model: None,
+            effort: None,
+            permission_mode: None,
+            settings_hash: "aaaa".into(),
+            at: at(60),
+            model_source: None,
+            cli_version: None,
+            claude_account: None,
+            claude_default_login: true,
+        };
+        let full = LaunchStamp {
+            model: Some("opus".into()),
+            effort: Some(deck_api::Effort::High),
+            permission_mode: Some("bypassPermissions".into()),
+            settings_hash: "bbbb".into(),
+            model_source: Some(deck_api::ModelSource::Track),
+            at: at(120),
+            cli_version: Some("2.1.354".into()),
+            claude_account: Some("lab".into()),
+            claude_default_login: false,
+            ..bare.clone()
+        };
+        let session = |id: &str, launches| SessionProvenance {
+            session: deck_api::SessionId(id.into()),
+            started_at: None,
+            last_model: None,
+            launches,
+        };
+        let item = deck_api::GitHubItem::new(
+            deck_api::RepoRef {
+                owner: "o".into(),
+                name: "r".into(),
+            },
+            deck_api::IssueNumber(7),
+        );
+        let found = PrProvenance {
+            pr: item.clone(),
+            tracks: vec![TrackProvenanceDetail {
+                provenance: deck_api::TrackProvenance {
+                    track: TrackId("t1".into()),
+                    created_by: TrackActor::User,
+                    created_at: None,
+                    adoptions: vec![],
+                },
+                sessions: vec![
+                    SessionProvenance {
+                        started_at: Some(at(60)),
+                        last_model: Some("claude-x".into()),
+                        ..session("s1", vec![bare, full])
+                    },
+                    session("s2", vec![]),
+                ],
+            }],
+        };
+        assert_eq!(
+            pr_provenance_lines(&found, 0),
+            [
+                "PR o/r#7",
+                "",
+                "Track t1 の出所",
+                "作った：利用者",
+                "採用：まだない",
+                "作業セッション s1 01/01 00:01（最後のモデル claude-x）",
+                "  起動：01/01 00:01 claude_code モデルの指定なし 設定 aaaa アカウント 既定のログイン",
+                "  起動：01/01 00:02 claude_code モデル opus 決めた層 track 推論 high 権限 bypassPermissions 設定 bbbb CLI 2.1.354 アカウント lab",
+                "作業セッション s2",
+                "  起動：記録なし",
+            ]
+        );
+        let none = PrProvenance {
+            pr: item,
+            tracks: vec![],
+        };
+        assert_eq!(
+            pr_provenance_lines(&none, 0)[1],
+            "つながる Track はない（しまった Track は出ない）"
+        );
     }
 }

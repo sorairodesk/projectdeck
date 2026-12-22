@@ -519,17 +519,16 @@ fn dot_write_report(
                 "" => "（理由の記入なし）",
                 reason => reason,
             };
-            format!("断られました{via}。何も行っていません。理由: {reason}")
+            format!("断られました。何も行っていません。理由: {reason}")
         }
         (_, Ok((_, result))) => {
             let verb = match edited {
                 true => "利用者が内容を直して許可し（修正して承認）、直した内容で行いました。",
                 false => "許可され、行いました。",
             };
-            let verb = format!("{verb}{via}");
             match result {
                 Some(result) => format!("{verb}{result}"),
-                None => verb,
+                None => verb.into(),
             }
         }
     };
@@ -544,8 +543,14 @@ fn dot_write_report(
         }
         _ => shown.to_owned(),
     };
+    // だれが届けたかは最後に置く。画面は「結果」の行を JSON として読み、カードにする（deck-web の
+    // `bot_cards.rs`）ので、間に挟まない。
+    let brought = match via {
+        "" => String::new(),
+        via => format!("\n\n届けた人: {via}"),
+    };
     format!(
-        "［Deck からの自動の知らせ］承認を頼んだ操作の結果です。\n頼んだこと: {}\n結果: {outcome}\n内容:\n{content}",
+        "［Deck からの自動の知らせ］承認を頼んだ操作の結果です。\n頼んだこと: {}\n結果: {outcome}\n内容:\n{content}{brought}",
         item.ask
     )
 }

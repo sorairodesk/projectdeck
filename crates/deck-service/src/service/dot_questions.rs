@@ -140,7 +140,7 @@ pub(crate) fn ask_impact_properties() -> Map<String, Value> {
         "high_impact".into(),
         json!({
             "type": "boolean",
-            "description": "どれかの案が次のどれかにかかわるなら true、どの案もかかわらないなら false と、はっきり書く：main（本番が追うブランチ）へのマージや本番への反映、費用（API・契約・購入）、権限・鍵・設定や公開範囲の変更、外への公開・送信。revert できるものや、迷うものも true。戻せる（reversibility が instant・windowed）うえに false の質問だけ、利用者は Duet や Muse のチャットからも答えられる。true か省いた質問は、Deck の画面で答えるまで待つ",
+            "description": "どれかの案が次のどれかにかかわるなら true、どの案もかかわらないなら false と、はっきり書く：main（本番が追うブランチ）へのマージや本番への反映、費用（API・契約・購入）、権限・鍵・設定や公開範囲の変更、外への公開・送信。revert できるものや、迷うものも true。impacts に費用（「なし」のほか）か destinations を書いた質問は、false でも true と同じに扱う。戻せる（reversibility が instant・windowed）うえに false の質問だけ、利用者は Duet や Muse のチャットからも答えられる。true か省いた質問は、Deck の画面で答えるまで待つ",
         }),
     );
     properties.insert(
@@ -238,13 +238,15 @@ fn parse_reversal(
     Ok(Some(plan))
 }
 
-/// 選択肢の影響に、費用（「なし」のほか）があるか。
-fn costs_money(impacts: &[Option<OptionImpact>]) -> bool {
-    impacts
-        .iter()
-        .flatten()
-        .filter_map(|impact| impact.cost.as_deref())
-        .any(|cost| cost.trim() != "なし")
+/// 選択肢の影響に、費用（「なし」のほか）か外への送り先があるか。
+fn costs_or_sends(impacts: &[Option<OptionImpact>]) -> bool {
+    impacts.iter().flatten().any(|impact| {
+        !impact.destinations.is_empty()
+            || impact
+                .cost
+                .as_deref()
+                .is_some_and(|cost| cost.trim() != "なし")
+    })
 }
 
 /// 影響の値を確かめて、前後の空白を落とす。
@@ -384,7 +386,7 @@ pub(super) struct Ask {
     /// 戻せるか・戻し方・戻せる期限（#268）。判断待ちの `reversal` に入れる。
     pub reversal: Option<ReversalPlan>,
     /// main・費用・権限・公開にかかわらないと、頼んだエージェントが明示したか（`high_impact: false`）。
-    /// 選択肢の影響に費用があれば、明示していても `false`。
+    /// 選択肢の影響に費用か外への送り先があれば、明示していても `false`。
     pub low_impact: bool,
 }
 
@@ -503,7 +505,7 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &str) -> Result<As
         replaces,
         risk: reversal.as_ref().map(|plan| plan.reversibility.risk_tier()),
         reversal,
-        low_impact: args.high_impact == Some(false) && !costs_money(impacts),
+        low_impact: args.high_impact == Some(false) && !costs_or_sends(impacts),
     })
 }
 
