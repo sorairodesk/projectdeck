@@ -361,7 +361,6 @@ impl GitHubMergeQueue {
             })
     }
 
-    /// HTTP の失敗も [`SourceError`] にする読み取り。
     /// PR のコミット（古い順）。GitHub が返すのは 250 個まで。
     fn commits(&self, repo: &RepoRef, number: u32) -> Result<Vec<Commit>, SourceError> {
         let mut found = Vec::new();
@@ -383,6 +382,7 @@ impl GitHubMergeQueue {
         Ok(found)
     }
 
+    /// HTTP の失敗も [`SourceError`] にする読み取り。
     fn read<T: DeserializeOwned>(&self, repo: &RepoRef, path: &str) -> Result<T, SourceError> {
         self.call(repo, &[path])?
             .map_err(|failure| SourceError::Failed(format!("gh api {path}: {}", failure.message)))

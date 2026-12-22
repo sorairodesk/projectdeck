@@ -37,6 +37,64 @@ const UNFINISHED_REASON: &str = "引き戻しの途中だったので、外し�
 /// 印を外してから、`auto-merge.yml` が自動マージを有効にするのを待つ時間。過ぎたら Deck が有効にする。
 const RELEASE_WAIT_SECS: i64 = 120;
 
+/// 有効にするのを断られ続けたときに、間隔を延ばす上限。
+const REFUSED_MAX_SECS: i64 = 3600;
+
+/// 自動マージが有効になるのを待つ PR の覚え。[`RELEASE_WAIT_SECS`] ごとに PR を読み直すが、有効にするのを
+/// 断られたら、もう一度頼むまでの間隔は断られるたびに倍に延ばす（[`REFUSED_MAX_SECS`] まで）。自動マージを
+/// 許していないリポジトリでは何度頼んでも断られ、同じ失敗とログを繰り返すため。読むのは続けるので、検査が
+/// 通って merge できるようになれば、すぐ次の手（[`turn_on`]）に進む。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Retry {
+    /// 最後に PR を読んだ（待ち始めた）時刻。
+    read_at: Timestamp,
+    /// 最後に断られた時刻と、続けて断られた回数。
+    refused: Option<(Timestamp, u32)>,
+}
+
+impl Retry {
+    pub(super) fn new(now: Timestamp) -> Self {
+        Self {
+            read_at: now,
+            refused: None,
+        }
+    }
+
+    /// `before` のあと `now` に読んだが、有効にするのは頼んでいない。
+    pub(super) fn read(before: Option<Self>, now: Timestamp) -> Self {
+        Self {
+            read_at: now,
+            refused: before.and_then(|b| b.refused),
+        }
+    }
+
+    /// `before` のあと `now` に、有効にするのを断られた。
+    pub(super) fn refused(before: Option<Self>, now: Timestamp) -> Self {
+        let times = before.and_then(|b| b.refused).map_or(0, |(_, times)| times);
+        Self {
+            read_at: now,
+            refused: Some((now, times.saturating_add(1))),
+        }
+    }
+
+    /// PR を読み直してよいか。
+    pub(super) fn due(self, now: Timestamp) -> bool {
+        now.unix_secs() - self.read_at.unix_secs() >= RELEASE_WAIT_SECS
+    }
+
+    /// 自動マージを有効にするのを、また頼んでよいか。
+    pub(super) fn may_ask(self, now: Timestamp) -> bool {
+        self.refused
+            .is_none_or(|(at, times)| now.unix_secs() - at.unix_secs() >= refused_wait(times))
+    }
+}
+
+/// 続けて `times` 回断られたあと、もう一度頼むまでの秒。
+fn refused_wait(times: u32) -> i64 {
+    // 5回で上限を超えるので、それより先は数えない（あふれさせない）。
+    (RELEASE_WAIT_SECS << times.min(5)).min(REFUSED_MAX_SECS)
+}
+
 /// キューから引き戻す理由。
 enum Why {
     /// 今は入れない。理由がなくなれば、同じレビューのまま入れ直す。
@@ -117,6 +175,8 @@ pub(super) fn try_stop_merge(
     pr: &mut QueuePr,
 ) -> Result<(), SourceError> {
     let github = &queue.github;
+    // 衝突の解けた PR に付け外ししている途中の印でも、ここからは止めるための印になる。
+    super::conflicts::keep_held(queue, config, pr.number);
     // 印を先に付ける。逆だと、外したすぐあとにワークフローが有効にし直しうる。
     if !held(pr) {
         github.add_label(&config.repo, pr.number, HELD_LABEL)?;
@@ -146,6 +206,15 @@ pub(super) fn turn_on(
         return github.remove_label(repo, pr.number, HELD_LABEL);
     }
     github.set_auto_merge(repo, pr.number, true)
+}
+
+/// 自動マージを有効にするのを断られたことを、ログに出す。
+pub(super) fn log_refused(config: &QueueRepo, pr: &QueuePr, error: &SourceError) {
+    eprintln!(
+        "deck-service: {}#{} の自動マージを有効にできない（間隔を延ばしてやり直す）: {error}",
+        super::conflicts::repo_name(config),
+        pr.number
+    );
 }
 
 fn clear_held(queue: &MergeQueue, config: &QueueRepo, pr: &mut QueuePr) -> Result<(), SourceError> {
@@ -287,7 +356,8 @@ impl Service {
     /// 衝突している PR では `pull_request` のワークフローが動かないので、印を外しても有効にならない。追いつかせ
     /// と同じく衝突として知らせ、直ったら Deck が付ける（[`super::conflicts`]）。追いつかせを止めている
     /// リポジトリでは、衝突が直るまで印を外さない。印を外しても [`RELEASE_WAIT_SECS`] のあいだ有効に
-    /// ならなければ（ワークフローの失敗など）、Deck が有効にする。GitHub の失敗はログに出すだけにする。
+    /// ならなければ（ワークフローの失敗など）、Deck が有効にする。それも断られたら、間隔を延ばしながら
+    /// やり直す（[`Retry`]）。GitHub の失敗はログに出すだけにする。
     pub(super) fn release_returned(
         &self,
         queue: &MergeQueue,
@@ -315,14 +385,13 @@ impl Service {
                 continue;
             }
             let now = self.clock.now();
-            let due = held(pr)
-                || released.is_some_and(|at| now.unix_secs() - at.unix_secs() >= RELEASE_WAIT_SECS);
+            let due = held(pr) || released.is_some_and(|retry| retry.due(now));
             if !due {
                 continue;
             }
             match self.release_one(queue, config, pr, (released, now)) {
-                Ok(Some(at)) => {
-                    lock(&queue.released).insert(id, at);
+                Ok(Some(retry)) => {
+                    lock(&queue.released).insert(id, retry);
                 }
                 Ok(None) => {
                     lock(&queue.released).remove(&id);
@@ -333,30 +402,36 @@ impl Service {
                         id.0, pr.number
                     );
                     // 失敗と返っても印は外れていて、その出来事ではワークフローが動かなかったかもしれない。
-                    lock(&queue.released).insert(id, now);
+                    lock(&queue.released).insert(id, Retry::read(released, now));
                 }
             }
         }
         Ok(())
     }
 
-    /// 1つの PR を [`Self::release_returned`] のとおりに進め、有効になるのを待ち始めた時刻（待たなくて
-    /// よければ `None`）を返す。
+    /// 1つの PR を [`Self::release_returned`] のとおりに進め、有効になるのを待つ覚え（待たなくてよければ
+    /// `None`）を返す。
+    ///
+    /// 今の head が、この回に確かめた一覧の head と違えば、何もしない。`auto-merge.yml` が入れるのは印を
+    /// 外した時点の head なので、確かめていない push を通してしまう。次の回に、その head を確かめてから外す。
     fn release_one(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
         pr: &mut QueuePr,
-        (released, now): (Option<Timestamp>, Timestamp),
-    ) -> Result<Option<Timestamp>, SourceError> {
+        (released, now): (Option<Retry>, Timestamp),
+    ) -> Result<Option<Retry>, SourceError> {
+        let branch = queue.github.branch(&config.repo, pr.number)?;
+        if branch.head_sha != pr.head_sha {
+            return Ok(released);
+        }
         if pr.auto_merge {
             clear_held(queue, config, pr)?;
             return Ok(None);
         }
-        let branch = queue.github.branch(&config.repo, pr.number)?;
         match branch.state {
             BranchState::Unknown => Ok(released),
-            BranchState::Conflicted if !config.catch_up => Ok(released.map(|_| now)),
+            BranchState::Conflicted if !config.catch_up => Ok(released.map(|_| Retry::new(now))),
             BranchState::Conflicted => {
                 self.withdraw_conflicted(queue, config, pr, &branch.head_sha)?;
                 pr.labels.push(super::conflicts::CONFLICT_LABEL.into());
@@ -365,12 +440,22 @@ impl Service {
             }
             _ if held(pr) => {
                 clear_held(queue, config, pr)?;
-                Ok(Some(now))
+                Ok(Some(Retry::new(now)))
             }
-            _ => {
+            BranchState::Mergeable => {
                 turn_on(queue, config, pr, branch.state)?;
                 Ok(None)
             }
+            _ if released.is_some_and(|retry| !retry.may_ask(now)) => {
+                Ok(Some(Retry::read(released, now)))
+            }
+            _ => match turn_on(queue, config, pr, branch.state) {
+                Ok(()) => Ok(None),
+                Err(error) => {
+                    log_refused(config, pr, &error);
+                    Ok(Some(Retry::refused(released, now)))
+                }
+            },
         }
     }
 

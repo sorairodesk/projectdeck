@@ -1025,3 +1025,202 @@ fn a_withdrawn_pr_that_was_declined_comes_back_after_a_body_fix() {
     assert!(!has(&h, "merge:held"));
     assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
 }
+
+/// キューの件のない PR 1 が衝突し、直って、もう merge できるところ。
+fn fixed_conflict_without_an_entry() -> Harness {
+    let h = catching_up(&[1]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Conflicted);
+    h.tick();
+    assert!(has(&h, "merge:conflict") && !live(&h).1);
+    h.push(1, "h1b");
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+    h
+}
+
+fn fail_label(h: &Harness, name: Option<&str>) {
+    h.github.repo.lock().unwrap().fail_label = name.map(str::to_owned);
+}
+
+/// `merge:held` の付け外しに失敗し、印だけが残ったところ。
+fn stuck_with_the_held_label(h: &Harness) {
+    fail_label(h, Some("merge:held"));
+    h.tick();
+    set_pr(h, 1, |pr| pr.labels.push("merge:held".into()));
+    h.tick();
+    assert!(has(h, "merge:held") && has(h, "merge:conflict"));
+}
+
+#[test]
+fn a_held_label_left_after_a_fixed_conflict_is_taken_off_next_time() {
+    // そのまま merge できるときと、次の回までに develop が進んで検査を待つとき。
+    for next in [BranchState::Mergeable, BranchState::Blocked] {
+        let h = fixed_conflict_without_an_entry();
+        stuck_with_the_held_label(&h);
+        fail_label(&h, None);
+        set_pr(&h, 1, |pr| pr.branch_state = next);
+        tick_with_workflow(&h);
+        assert!(!has(&h, "merge:held"), "{next:?}");
+        assert!(!has(&h, "merge:conflict"), "{next:?}");
+        assert!(live(&h).1, "{next:?}");
+    }
+}
+
+#[test]
+fn a_held_label_that_became_a_stop_is_not_taken_off() {
+    // 付け外しに失敗した印のある PR を、Deck が待たせた。
+    let h = harness_with(|c| {
+        c.auto_enqueue = true;
+        c.agent_review = true;
+        c.catch_up = true;
+    });
+    h.open_pr(1);
+    h.tick();
+    set_pr(&h, 1, |pr| {
+        pr.auto_merge = true;
+        pr.branch_state = BranchState::Conflicted;
+    });
+    h.tick();
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+    h.wait(120);
+    stuck_with_the_held_label(&h);
+    fail_label(&h, None);
+    track(&h, "a", None, Column::InProgress);
+    track(&h, "b", Some(1), Column::InProgress);
+    hold(&h, "b", "a");
+    for _ in 0..4 {
+        h.wait(120);
+        tick_with_workflow(&h);
+        assert_eq!(live(&h), STOPPED);
+        assert!(has(&h, "merge:held"));
+    }
+    // Draft に戻った PR の印も、Ready にする前に付ける印と同じなので残す。
+    let h = fixed_conflict_without_an_entry();
+    stuck_with_the_held_label(&h);
+    fail_label(&h, None);
+    set_pr(&h, 1, |pr| pr.state = PrState::Draft);
+    h.tick();
+    set_pr(&h, 1, |pr| pr.state = PrState::Open);
+    h.tick();
+    assert!(has(&h, "merge:held"));
+    // 人が付けた印にも、手を出さない。
+    let h = fixed_conflict_without_an_entry();
+    set_pr(&h, 1, |pr| pr.labels.push("merge:held".into()));
+    h.tick();
+    assert!(has(&h, "merge:held"));
+}
+
+/// 自動マージを有効にするのを頼んだ回数。
+fn asked(h: &Harness) -> usize {
+    let writes = h.writes();
+    writes.iter().filter(|w| *w == "auto-merge #1 on").count()
+}
+
+/// 自動マージを許していないリポジトリで、キューに戻った PR 1 と、衝突の解けた PR 1。どちらも検査を待つ。
+fn refused() -> [Harness; 2] {
+    let returned = queued();
+    set_pr(&returned, 1, |pr| pr.branch_state = BranchState::Blocked);
+    returned.label(1, &["queue", "hold"]);
+    returned.tick();
+    unlabel(&returned, "hold");
+    returned.tick();
+    returned.tick();
+    assert!(has(&returned, "queue") && !has(&returned, "merge:held"));
+    let fixed = fixed_conflict_without_an_entry();
+    let both = [returned, fixed];
+    for h in &both {
+        set_pr(h, 1, |pr| pr.branch_state = BranchState::Blocked);
+        h.github.repo.lock().unwrap().fail_auto_merge =
+            Some(SourceError::Failed("Auto merge is not allowed".into()));
+    }
+    both
+}
+
+#[test]
+fn a_repo_that_does_not_allow_auto_merge_is_asked_less_and_less() {
+    for h in refused() {
+        // 30秒ごとに2時間。
+        let mut counts = Vec::new();
+        for _ in 0..4 {
+            for _ in 0..60 {
+                h.tick();
+            }
+            counts.push(asked(&h));
+        }
+        assert!((3..=5).contains(&counts[0]), "{counts:?}");
+        assert!(counts[3] <= 7, "{counts:?}");
+        assert!(counts[3] > counts[1], "やめはしない: {counts:?}");
+        // 許せば、頼み直したときに有効になる。
+        h.github.repo.lock().unwrap().fail_auto_merge = None;
+        h.wait(3600);
+        h.tick();
+        assert!(live(&h).1);
+    }
+}
+
+#[test]
+fn a_refused_pr_still_merges_soon_after_its_checks_pass() {
+    for h in refused() {
+        for _ in 0..100 {
+            h.tick();
+        }
+        let before = h.writes().len();
+        set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+        h.wait(120);
+        h.tick();
+        // ワークフローは、もう merge できる PR をその場で merge する。
+        assert_eq!(
+            h.writes()[before..][..2],
+            ["label #1 merge:held", "unlabel #1 merge:held"]
+        );
+    }
+}
+
+/// PR 1 に、開いている PR の一覧を読んだあとで push があった回の、印を外す所と衝突の解けた所だけを動かす。
+fn push_after_the_list(h: &Harness, sha: &str) {
+    let queue = h.service.merge_queue.get().unwrap();
+    let config = &queue.repos[0];
+    let mut open = queue.github.open_prs(&config.repo, &config.base).unwrap();
+    h.push(1, sha);
+    h.service
+        .release_returned(queue, config, &mut open, &[])
+        .unwrap();
+    h.service.restore_resolved(queue, config, &open);
+}
+
+#[test]
+fn a_head_pushed_after_the_list_is_not_let_in() {
+    // キューに戻した PR。印を外す前と、外したあとに Deck が有効にするとき。自動マージが有効なままのときも。
+    for (released, auto) in [(false, false), (false, true), (true, false)] {
+        for state in [BranchState::Blocked, BranchState::Mergeable] {
+            let h = queued();
+            set_pr(&h, 1, |pr| pr.branch_state = state);
+            h.label(1, &["queue", "hold"]);
+            h.tick();
+            unlabel(&h, "hold");
+            h.tick();
+            assert!(has(&h, "queue") && has(&h, "merge:held"));
+            if released {
+                h.tick();
+                assert!(!has(&h, "merge:held"));
+                h.wait(120);
+            }
+            set_pr(&h, 1, |pr| pr.auto_merge = auto);
+            let before = h.writes();
+            diff(&h, "+another change");
+            push_after_the_list(&h, "h1b");
+            assert_eq!(h.writes(), before, "{released} {auto} {state:?}");
+            // 次の回に、新しい head を読む。
+            h.reviewer.reject(1, "直す");
+            h.tick();
+            assert_eq!(live(&h), STOPPED);
+            assert!(has(&h, "merge:held"));
+        }
+    }
+    // 衝突の解けた PR。
+    let h = fixed_conflict_without_an_entry();
+    let before = h.writes();
+    push_after_the_list(&h, "h1c");
+    assert_eq!(h.writes(), before);
+    h.tick();
+    assert!(!has(&h, "merge:conflict"));
+}

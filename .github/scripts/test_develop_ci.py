@@ -149,6 +149,27 @@ class Ensure(Fake):
         self.assertEqual(self.ensure("--after-pr", "7"), OK)
         self.assertEqual(len(self.calls), 1)
 
+    def test_after_pr_stops_early_while_the_required_checks_run(self):
+        # 同じ PR の `hold` の実行を待たせないように。
+        waiting = {"merged": False, "state": "open", "auto_merge": {"merge_method": "squash"}}
+        self.answers["/pulls/7"] = {**waiting, "mergeable_state": "blocked"}
+        self.assertEqual(self.ensure("--after-pr", "7"), OK)
+        self.assertEqual(len(self.calls), develop_ci.BLOCKED_TRIES)
+        self.assertLess(develop_ci.BLOCKED_TRIES * 2, develop_ci.MERGE_TRIES)
+        self.assertEqual(self.started(), [])
+
+    def test_after_pr_waits_on_when_the_checks_just_passed(self):
+        # 検査が通った直後は、まだ blocked と返ることがある。
+        for workflow in develop_ci.CHECKS:
+            self.runs(workflow, run(HEAD))
+        self.runs("ci.yml")
+        waiting = {"merged": False, "state": "open", "auto_merge": {"merge_method": "squash"}}
+        states = ["blocked", "blocked", "unknown", "blocked", "clean"]
+        merged = {"merged": True, "state": "closed", "merged_by": {"login": develop_ci.BOT}}
+        self.answers["/pulls/7"] = [{**waiting, "mergeable_state": s} for s in states] + [merged]
+        self.assertEqual(self.ensure("--after-pr", "7"), OK)
+        self.assertEqual(self.started(), ["ci.yml"])
+
     def test_after_pr_gives_up(self):
         self.answers["/pulls/7"] = {"merged": False, "state": "open", "auto_merge": {"merge_method": "squash"}}
         self.assertEqual(self.ensure("--after-pr", "7"), OK)

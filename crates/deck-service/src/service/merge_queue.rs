@@ -170,7 +170,7 @@ pub struct MergeQueue {
     conflicts: Mutex<conflicts::Conflicts>,
     /// 引き戻したあとキューに戻し、自動マージが有効になるのを待っている PR（リポジトリと番号）と、待ち始めた
     /// 時刻（[`withdraw`]）。
-    released: Mutex<HashMap<(String, u32), Timestamp>>,
+    released: Mutex<HashMap<(String, u32), withdraw::Retry>>,
     /// テストの案の判断待ちの覚え（[`test_ideas`]）。
     test_ideas: Mutex<test_ideas::Pending>,
     /// 2人目のレビュー担当（#685）。なければ1人目だけで読む。

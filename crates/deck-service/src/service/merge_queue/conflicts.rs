@@ -7,21 +7,24 @@
 //! - 知らせは、CI の失敗と同じ仕組み（[`super::notices`]）で、その PR を書いている作業セッションに送る。
 //!   見つからなければ企画の dot に回す。何を知らせたかはメモリだけに持つので、再起動のあとは送り直さない
 //!   （ラベルは残る）。
-//! - ラベルの付いた PR は、head が変わったとき（同じ head なら [`super::catch_up::RESCAN_SECS`] ごと）に
-//!   読み直し、衝突が解けていれば自動マージを付け直してからラベルを外す。人がラベルを外した PR には、
-//!   もう手を出さない。保留（`hold`・`WIP:`）の PR、Draft、引き戻した PR（[`super::withdraw`]）は付け
-//!   直さない。
+//! - ラベルの付いた PR は、head が変わったとき（同じ head なら [`Retry`] の間隔ごと）に読み直し、衝突が
+//!   解けていれば自動マージを付け直してからラベルを外す。人がラベルを外した PR には、もう手を出さない。
+//!   保留（`hold`・`WIP:`）の PR、Draft、引き戻した PR（[`super::withdraw`]）は付け直さない。
+//! - もう merge できる PR では、`merge:held` を付け外しして `auto-merge.yml` に任せる
+//!   （[`super::withdraw::turn_on`]）。外すのに失敗したら、次の回に外し直す。自分が付けた印だと分かるのは
+//!   メモリの覚えによるので、そのあいだに再起動したら、人が外す。
 //!
 //! 自動マージの付け外しは GitHub の GraphQL（`enablePullRequestAutoMerge`・`disablePullRequestAutoMerge`）
 //! で、方法は `.github/workflows/auto-merge.yml` と同じ squash にする。追いつかせ（`catch_up`）を止めると、
 //! これも止まる。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use deck_sources::{BranchState, QueuePr, SourceError};
 
 use super::notices::{NoticeTarget, PR_NOTICE, PrNotice, clip, data_block, repo_key};
 use super::rules::declared_hold;
+use super::withdraw::{HELD_LABEL, Retry, held, log_refused, turn_on};
 use super::*;
 
 /// Deck が衝突で自動マージを外した PR に付けるラベル。
@@ -42,8 +45,17 @@ struct Conflict {
 pub(super) struct Conflicts {
     /// 自動マージを外した PR（リポジトリと番号）ごとの、知らせる衝突。
     found: HashMap<(String, u32), Conflict>,
-    /// ラベルの付いた PR を最後に読んだ head と時刻。
-    checked: HashMap<(String, u32), (String, Timestamp)>,
+    /// ラベルの付いた PR を最後に読んだ head と、次に読む・頼むまでの間隔。
+    checked: HashMap<(String, u32), (String, Retry)>,
+    /// 衝突が解けて `merge:held` を付け外ししている途中の PR。付いたまま残っていれば、外し直す。
+    letting_go: HashSet<(String, u32)>,
+}
+
+/// `number` の PR に残っている `merge:held` を、付け外しの途中のものとして外さない（止めるために使う）。
+pub(super) fn keep_held(queue: &MergeQueue, config: &QueueRepo, number: u32) {
+    lock(&queue.conflicts)
+        .letting_go
+        .remove(&(repo_name(config), number));
 }
 
 fn has_label(pr: &QueuePr, name: &str) -> bool {
@@ -107,22 +119,26 @@ impl Service {
             };
             memory.found.retain(|k, _| still(k));
             memory.checked.retain(|k, _| still(k));
+            // Draft に戻った PR の印は、読み直して入れるときに要る（[`super::review`]）。
+            memory.letting_go.retain(|k| {
+                let draft = |pr: &&QueuePr| pr.number == k.1 && pr.state == PrState::Draft;
+                still(k) && !(k.0 == key && labelled.iter().any(draft))
+            });
         }
         let now = self.clock.now();
         for pr in labelled {
-            if pr.from_fork
-                || pr.state != PrState::Open
-                || declared_hold(pr).is_some()
-                || super::withdraw::held(pr)
-            {
+            if pr.from_fork || pr.state != PrState::Open || declared_hold(pr).is_some() {
                 continue;
             }
             let id = (key.clone(), pr.number);
             {
                 let memory = lock(&queue.conflicts);
-                if let Some((head, at)) = memory.checked.get(&id)
+                if held(pr) && !memory.letting_go.contains(&id) {
+                    continue;
+                }
+                if let Some((head, retry)) = memory.checked.get(&id)
                     && head == &pr.head_sha
-                    && now.unix_secs() - at.unix_secs() < super::catch_up::RESCAN_SECS
+                    && !retry.due(now)
                 {
                     continue;
                 }
@@ -136,6 +152,8 @@ impl Service {
         }
     }
 
+    /// 1つの PR を [`Self::restore_resolved`] のとおりに進める。今の head が、この回に読んだ一覧の head と
+    /// 違えば、何もしない（次の回に、その head で決める）。
     fn restore_one(
         &self,
         queue: &MergeQueue,
@@ -145,14 +163,46 @@ impl Service {
         now: Timestamp,
     ) -> Result<(), SourceError> {
         let branch = queue.github.branch(&config.repo, pr.number)?;
-        let resolved = !matches!(branch.state, BranchState::Conflicted | BranchState::Unknown);
-        if !resolved {
-            lock(&queue.conflicts)
-                .checked
-                .insert(id.clone(), (branch.head_sha, now));
+        if branch.head_sha != pr.head_sha {
             return Ok(());
         }
-        super::withdraw::turn_on(queue, config, pr, branch.state)?;
+        let before = lock(&queue.conflicts)
+            .checked
+            .get(id)
+            .filter(|(head, _)| head == &branch.head_sha)
+            .map(|(_, retry)| *retry);
+        let again = match branch.state {
+            BranchState::Conflicted | BranchState::Unknown => Some(Retry::read(before, now)),
+            BranchState::Mergeable => {
+                lock(&queue.conflicts).letting_go.insert(id.clone());
+                turn_on(queue, config, pr, branch.state)?;
+                lock(&queue.conflicts).letting_go.remove(id);
+                None
+            }
+            _ => {
+                // 前の回に外せなかった印。
+                if held(pr) {
+                    let github = &queue.github;
+                    github.remove_label(&config.repo, pr.number, HELD_LABEL)?;
+                    lock(&queue.conflicts).letting_go.remove(id);
+                }
+                match before.is_none_or(|retry| retry.may_ask(now)) {
+                    false => Some(Retry::read(before, now)),
+                    true => match turn_on(queue, config, pr, branch.state) {
+                        Ok(()) => None,
+                        Err(error) => {
+                            log_refused(config, pr, &error);
+                            Some(Retry::refused(before, now))
+                        }
+                    },
+                }
+            }
+        };
+        if let Some(retry) = again {
+            let mut memory = lock(&queue.conflicts);
+            memory.checked.insert(id.clone(), (branch.head_sha, retry));
+            return Ok(());
+        }
         queue
             .github
             .remove_label(&config.repo, pr.number, CONFLICT_LABEL)?;
