@@ -5465,6 +5465,26 @@ async fn an_ask_without_a_reversibility_mark_never_proceeds_by_its_deadline() {
     assert!(!open.contains(&marked_id), "{open:?}");
 }
 
+/// 期限が来て、次の見回りの前に夜を始めたときに待たせた質問も、朝のまとめに入る。
+#[tokio::test]
+async fn a_proceed_held_just_before_the_night_is_in_the_morning_summary() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let held = asked_id(&written(&app, "ask_user", proceeding_ask(60, 6 * 60)).await);
+    h.clock
+        .0
+        .fetch_add(60 * 60 + 5, std::sync::atomic::Ordering::SeqCst);
+    let night = SetOvernightRequest {
+        on: true,
+        until: Some(at(h.clock.now().unix_secs() + 8 * 3600)),
+    };
+    h.service.set_overnight(night).unwrap();
+    h.advance(10);
+    assert!(open_ids(&h).await.contains(&held));
+    h.advance(8 * 3600);
+    let waiting = h.service.overnight_summary().unwrap().waiting;
+    assert!(waiting.iter().any(|a| a.id == held), "{waiting:?}");
+}
+
 /// 夜の前に開き、夜のあいだに期限が来ても待たせた質問は、朝のまとめの「待っている」に入る。
 #[tokio::test]
 async fn a_proceed_held_at_night_is_in_the_morning_summary() {

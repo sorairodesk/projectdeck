@@ -167,7 +167,7 @@ pub(super) fn undoable_after(plan: &ReversalPlan, sees_at: Timestamp) -> bool {
 pub(crate) fn ask_timeout_properties() -> Map<String, Value> {
     let properties = json!({
         "deadline_minutes": { "type": "integer", "minimum": DEADLINE_MINUTES_MIN, "maximum": DEADLINE_MINUTES_MAX, "description": "答えの期限（今から何分後か、1〜43200）。省くと 1440（24時間）" },
-        "on_timeout": { "type": "string", "enum": ["hold", "proceed", "cancel"], "description": "期限までに答えがなかったときにすること。hold は待ち続ける（期限切れの印だけ付く）、proceed は recommended の選択肢で答えたことにして進める（options と recommended を渡し、reversibility（instant か windowed）と high_impact: false を付けたときだけ使える。戻せない判断と、答えの期限から3時間以内に戻せなくなる判断には使えない）、cancel は取り下げて、その判断が要る手順をやめるよう伝える。省くと hold" },
+        "on_timeout": { "type": "string", "enum": ["hold", "proceed", "cancel"], "description": "期限までに答えがなかったときにすること。hold は待ち続ける（期限切れの印だけ付く）、proceed は recommended の選択肢で答えたことにして進める（options と recommended を渡し、reversibility（instant か windowed。reversible: true でもよい）と high_impact: false を付けたときだけ使える。戻せない判断と、答えの期限から3時間以内に戻せなくなる判断には使えない）、cancel は取り下げて、その判断が要る手順をやめるよう伝える。省くと hold" },
         "premise": { "type": "string", "description": "問いの前提の印（200 文字まで）。key=value の形（例 pr/123=abc123、doc/plan.md=v3）にすると、dot は supersede_asks で同じ key の古い value の問いをまとめて失効させられる。同じ問いでも premise が違えば別の問いとして開く（前の問いは自動では失効しない）" },
         "replaces": { "type": "string", "description": "前提が変わって出し直すときの、前の問いの attention の ID（自分が出した ask_user の問いだけ）。前の問いが開いていれば失効させ、応答の superseded に返す" },
         "reversible": { "type": "boolean", "description": "どの選択肢を選んでも、あとで元に戻せるか（Git の revert、Track を元の列に戻す、などで）。true にして high_impact: false も付けると、利用者が寝ている間（おやすみモード）は Deck が recommended の選択肢で答えて進める。外の人に届く、お金、本番、データの削除、採用（Idea から先へ動かす）に関わる問いは true にしない。迷うなら省く（省くと、夜は朝まで待つ）" },

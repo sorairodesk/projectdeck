@@ -507,7 +507,7 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &str) -> Result<As
     // 戻せるか分からない判断（データの削除など）も、期限で推す案に進めない。夜の線と同じ（#829）。
     if on_timeout == TimeoutDefault::Proceed && reversal.is_none() {
         return Err(invalid(
-            "on_timeout: proceed は、戻せると付けた問い（reversibility: instant か windowed）にだけ使える。戻せるか分からないなら hold（待つ）か cancel（やめる）にする",
+            "on_timeout: proceed は、戻せると付けた問い（reversibility: instant か windowed、または reversible: true）にだけ使える。戻せるか分からないなら hold（待つ）か cancel（やめる）にする",
         ));
     }
     // 期限で進めたあと、利用者が気づく前に戻せなくなる判断も、推す案に進めない（#844）。

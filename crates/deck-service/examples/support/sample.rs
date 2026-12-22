@@ -317,6 +317,8 @@ pub fn seed_events(now: Timestamp) -> Result<Vec<DeckEvent>, serde_json::Error> 
             "created_at": now,
             "deadline": deadline,
             "on_timeout": "proceed",
+            "risk": "reversible_write",
+            "reversal": { "reversibility": "instant" },
             "high_impact": false,
         }),
         // 似た判断待ちの組（#270、#718）。2つのエージェントが、同じことを別の言い方で聞いている。選択肢が同じで、

@@ -130,7 +130,7 @@ impl McpCalls {
             at: now,
             server: record.server,
             caller: record.caller.filter(|caller| !caller.is_empty()),
-            tool: clip(record.tool, 64),
+            tool: clip(&redacted(record.tool), 64),
             arguments: summarize_arguments(record.arguments),
             failed: record.error.is_some(),
             error: record

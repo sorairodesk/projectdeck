@@ -5742,12 +5742,12 @@ public struct OvernightUndo: Codable, Sendable, Equatable, Hashable {
 }
 
 /// 最後に終わった夜のまとめ（`GET /v2/overnight/summary`）。夜が終わると、件数だけを携帯の通知でも1通
-/// 送る。中身はどれも、その夜のあいだに開いたか閉じた判断待ちで、古い順。
+/// 送る。中身は、その夜のあいだに開いたか閉じた判断待ちと、期限が来ても進めずに待たせた質問で、古い順。
 public struct OvernightSummary: Codable, Sendable, Equatable, Hashable {
 	/// まとめた夜。
 	public let night: OvernightSpan
-	/// 夜のあいだに開き、今も利用者の答えを待っている判断待ちと、前から開いていて、夜に期限が
-	/// 来ても推す案で進めずに待たせた質問。止まりとぶつかりの知らせは
+	/// 夜のあいだに開き、今も利用者の答えを待っている判断待ちと、前から開いていて、期限が
+	/// 来ても推す案で進めずに待たせている質問。止まりとぶつかりの知らせは
 	/// `notices` に分ける。
 	public let waiting: [AttentionItem]
 	/// 夜のあいだに、おやすみモードで Deck が答えた判断待ち（`docs/overnight-mode.md` の表で「決める」
