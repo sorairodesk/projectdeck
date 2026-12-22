@@ -52,19 +52,21 @@ pub(super) fn ask_view(kind: AttentionKind, title: String, class: &'static str) 
 /// 判断パケットの材料不足の印（#226）。欠けがなければ出さない。押しても何も起きない札で、答えは
 /// いつもどおり返せる（今はまだ頼んだ側へ差し戻さない）。
 fn missing_chip(shown: &AttentionDisplay) -> Option<AnyView> {
-    let text = crate::answer::missing_label(&shown.missing)?;
-    Some(
-        view! {
-            <span
-                class="chip chip-warn attention-missing"
-                data-ui="attention-missing"
-                title="頼んだ側が揃えるべき材料（選択肢・推し・前提・やり直せない判断の期限）が欠けています"
-            >
-                {text}
-            </span>
-        }
-        .into_any(),
-    )
+    crate::answer::missing_label(&shown.missing).map(missing_chip_text)
+}
+
+/// 材料不足の札。文字は [`crate::answer::missing_label`] が決める。
+fn missing_chip_text(text: String) -> AnyView {
+    view! {
+        <span
+            class="chip chip-warn attention-missing"
+            data-ui="attention-missing"
+            title="頼んだ側が揃えるべき材料（選択肢・推し・前提・やり直せない判断の期限）が欠けています"
+        >
+            {text}
+        </span>
+    }
+    .into_any()
 }
 
 #[derive(Clone, PartialEq)]
@@ -658,23 +660,21 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
         shown.kind_label,
         cards::ago(item.created_at, now())
     );
-    // 正式パックの対象（`display.explained`）の行は、一覧の行にライブの問い・推奨・期限・戻しやすさを出さず、
-    // 識別用（種類・出所・経過）だけにする。それらは開いたときの右のカードが固定の提示版から描く。
-    // 対象外の行は従来の表示のまま。
-    let live = answer::shows_live_question(&item);
-    let deadline = snooze::deadline_badge(&item, now(), utc_offset_secs())
-        .filter(|_| live)
-        .map(|(text, urgency)| {
-            let class = match urgency {
-                snooze::Urgency::Overdue => "chip deadline overdue",
-                snooze::Urgency::Soon => "chip deadline soon",
-                snooze::Urgency::Later => "chip deadline",
-            };
-            view! { <span class=class data-ui="attention-deadline">{text}</span> }
-        });
-    let missing = if live { missing_chip(&shown) } else { None };
+    // 一覧の行に出す項目は `answer::open_row_fields` が選ぶ。正式パックの対象（`display.explained`）の行は、
+    // ライブの問い・推奨・期限・戻しやすさ・材料不足をどれも出さず、識別用（種類・出所・経過）だけにする。
+    // それらは開いたときの右のカードが固定の提示版から描く。対象外の行は従来の表示のまま。
+    let fields = answer::open_row_fields(&item, now(), utc_offset_secs(), ROW_ASK_CHARS);
+    let deadline = fields.deadline.map(|(text, urgency)| {
+        let class = match urgency {
+            snooze::Urgency::Overdue => "chip deadline overdue",
+            snooze::Urgency::Soon => "chip deadline soon",
+            snooze::Urgency::Later => "chip deadline",
+        };
+        view! { <span class=class data-ui="attention-deadline">{text}</span> }
+    });
+    let missing = fields.missing.map(missing_chip_text);
     // 戻しやすさ（#268）。戻せない判断は赤、期限つきは琥珀の札にする。
-    let reversal = answer::reversal_of(&item).filter(|_| live).map(|plan| {
+    let reversal = fields.reversal.map(|plan| {
         let at = now();
         let class = answer::reversal_tone(&plan, at).class();
         let text = answer::reversal_badge(&plan, at, utc_offset_secs());
@@ -710,9 +710,9 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
                     {reversal}
                     {missing}
                 </span>
-                {live.then(|| view! { <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span> })}
+                {fields.ask.map(|ask| view! { <span class="attention-ask">{ask}</span> })}
                 // 推奨の案は補足の項目。詰める密度（#238）では畳み、行を選んで開くと出す（右の欄はいつも全部出す）。
-                {shown.recommendation.filter(|_| live).map(|text| view! { <span class="weak" data-detail="more">{text}</span> })}
+                {fields.recommendation.map(|text| view! { <span class="weak" data-detail="more">{text}</span> })}
             </button>
             {inline}
         </li>
@@ -853,21 +853,19 @@ fn ResolvedRow(entry: Entry) -> impl IntoView {
     // 閉じた判断待ちは提示版を取れない（取ると保存を伴う）ので、正式パックの対象だった行は識別用（種類・出所・
     // 経過・結果の札）だけにする。対象外の行は、従来どおり問いと答えを出す。
     let item_kind = item.kind;
-    let live = answer::shows_live_question(&item).then_some((shown.title, shown.answer_summary));
+    let fields = answer::resolved_row_fields(&item);
     view! {
         <li class="card attention-resolved" data-ui="attention-resolved">
             <div class="attention-resolved-head">
                 <span class=chip>{label}</span>
                 <span class="weak">{meta}</span>
             </div>
-            {live.map(|(title, answer_summary)| view! {
-                {ask_view(item_kind, title, "attention-ask")}
-                {answer_summary.map(|text| view! {
-                    <p class="attention-answer">
-                        <span class="attention-answer-label">"答え"</span>
-                        <span>{text}</span>
-                    </p>
-                })}
+            {fields.ask.map(|title| ask_view(item_kind, title, "attention-ask"))}
+            {fields.answer.map(|text| view! {
+                <p class="attention-answer">
+                    <span class="attention-answer-label">"答え"</span>
+                    <span>{text}</span>
+                </p>
             })}
         </li>
     }
