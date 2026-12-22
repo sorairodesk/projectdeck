@@ -44,6 +44,12 @@ const ROW_ASK_CHARS: usize = 120;
 /// 問いの頭がこれだけ画面に入ったら、中身が出たとみなす（問いの1行目が読める高さ）。
 const ASK_HEAD_PX: f64 = 24.0;
 
+/// 判断待ちの一覧の続き（終わって未読・動いている・待機、#482）の入れ物。
+const REST: &str = ".attention-rest";
+
+/// 入口の判断待ちの数の印（[`crate::view::nav`]）。
+const JUMP: &str = r#"[data-ui="nav-jump"][data-ui-key="attention"]"#;
+
 /// 判断待ち1件に添える画像と動画の数の上限。
 const MAX_CONTEXT_MEDIA: usize = 4;
 
@@ -190,7 +196,7 @@ pub fn AttentionPage(
         });
     });
     let focused = focus.is_some();
-    // 通知から開いた1件がもう閉じていれば、そう伝える（スヌーズ中のものは開いている）。
+    // 通知や数の印から開いた1件がもう閉じていれば、そう伝える（スヌーズ中のものは開いている）。
     let focus_closed = {
         let focus = focus.clone();
         Memo::new(move |_| {
@@ -291,6 +297,25 @@ pub fn AttentionPage(
         move || detail.try_get_untracked().flatten().map(Into::into),
         ".attention-card .attention-ask",
     );
+    // 数の印の行き先が今の行き先と同じだと、画面は切り替わらない。別の1件か「回答済み」を見ているときも、
+    // いちばん上の1件へ戻す（#482）。
+    let jumped = window_event_listener(leptos::ev::click, move |event| {
+        let href = event
+            .target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .and_then(|el| el.closest(JUMP).ok().flatten())
+            .and_then(|jump| jump.get_attribute("href"));
+        if href.is_none() || href != window().location().hash().ok() {
+            return;
+        }
+        let first = entries.with_untracked(|e| e.as_ref()?.first().map(|e| e.item.id.clone()));
+        if let Some(first) = first {
+            show_resolved.set(false);
+            selected.set(Some(first));
+            window().scroll_to_with_x_and_y(0.0, 0.0);
+        }
+    });
+    on_cleanup(move || jumped.remove());
     let page = NodeRef::<leptos::html::Div>::new();
     watch_keys(PageKeys {
         shared,
@@ -363,7 +388,7 @@ pub fn AttentionPage(
                     <HeldNotices snapshot=shared.snapshot />
                     <forward::ForwardReportView />
                     {move || focus_closed.get().map(|()| view! {
-                        <p class="notice" role="status">"通知の判断待ちは、もう答えてあります。「回答済み」で確かめられます。"</p>
+                        <p class="notice" role="status">"開いた判断待ちは、もう答えてあります。「回答済み」で確かめられます。"</p>
                     })}
                     <Show when=move || {
                         !show_resolved.get() && (count.get() != 0 || current.with(Option::is_some))
@@ -434,7 +459,8 @@ fn watch_keys(on: PageKeys) {
             .target()
             .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
             .is_none_or(|target| {
-                page.contains(Some(&target))
+                // 続きのセッションの行は判断待ちではない。そこで押したキーで、選んである別の判断待ちに答えない。
+                (page.contains(Some(&target)) && target.closest(REST).ok().flatten().is_none())
                     || matches!(target.tag_name().as_str(), "BODY" | "HTML")
                     || target.closest(keys::NAV).ok().flatten().is_some()
             });

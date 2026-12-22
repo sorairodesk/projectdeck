@@ -19,6 +19,7 @@ use crate::view::icons::{
     bot_icon, bulb_icon, chevron_icon, close_icon, grid_icon, inbox_icon, more_icon, pin_icon,
     pulse_icon, sidebar_icon,
 };
+use crate::view::minute;
 use crate::view::parts::{IconSize, ProjectIcon};
 use crate::view::pins;
 use crate::view::saver::SaverSwitch;
@@ -42,14 +43,15 @@ fn waiting_jump(shared: Shared) -> Jump {
 }
 
 /// 終わって未読のセッションの数と、いちばん新しい1件（#482）。何を未読に数えるかは、入口の新着の印と同じ
-/// （[`unread::agents_have_new`]）で、bot が知らせる作業のセッションは入れない。
+/// （[`unread::agents_have_new`]）で、bot が知らせる作業のセッションは入れない（一覧の組には出すので、組の件数の
+/// ほうが多いことがある）。
 fn finished_jump(shared: Shared) -> Jump {
     Memo::new(move |_| {
         shared.snapshot.with(|s| {
             let s = s.as_ref()?;
             let bots = unread::projects_with_bot(s);
             let unread = unread::agents_unread(s).filter(|x| !unread::reported_by_bot(s, &bots, x));
-            let ids = agent_list::finished_unread(s, unread);
+            let ids = agent_list::finished_unread(s, unread, minute::server_now(shared.clock_skew));
             Some((ids.len(), route::session_href(ids.first()?)))
         })
     })
@@ -87,17 +89,18 @@ fn in_tab_bar(tab: Tab) -> bool {
     )
 }
 
-/// 数の印。押すと、いちばん上の1件を直接開く（#482）。リンクの中にリンクは置けないので、行き先のリンクの隣に
+/// 数の印。押すと1件を直接開く（#482）。`which` はどの1件か。リンクの中にリンクは置けないので、行き先のリンクの隣に
 /// 置いて重ねる。
 fn jump_badge(
     jump: Jump,
     what: &'static str,
+    which: &'static str,
     key: &'static str,
     class: &'static str,
 ) -> impl IntoView {
     // 数や行き先が変わっても要素は作り直さず、置いた焦点を落とさない。
     let count = move || jump.with(|j| j.as_ref().map_or(0, |(n, _)| *n));
-    let label = move || format!("{what} {} 件。いちばん上の1件を開く", count());
+    let label = move || format!("{what} {} 件。{which}の1件を開く", count());
     view! {
         <Show when=move || jump.with(Option::is_some)>
             <a
@@ -280,12 +283,12 @@ pub fn DeckNav(shared: Shared, page: Signal<Page>) -> impl IntoView {
             <SectionHead fold=entries_fold name="入口" key="entries" href=None />
             <div class="nav-section" class:folded=move || entries_fold.on.get()>
             {link(Tab::Attention, "attention", route::ATTENTION_HREF, inbox_icon().into_any(), "判断待ち", None,
-                Some(jump_badge(waiting, "判断待ち", "attention", "nav-count").into_any()))}
+                Some(jump_badge(waiting, "判断待ち", "いちばん上", "attention", "nav-count").into_any()))}
             {link(Tab::Ideas, "ideas", route::IDEAS_HREF, bulb_icon().into_any(), "Idea", None, None)}
             {link(Tab::Timeline, "timeline", route::TIMELINE_HREF, pulse_icon().into_any(), "全体の流れ", None, None)}
             {link(Tab::Agents, "agents", route::AGENTS_HREF, bot_icon().into_any(), "Agent",
                 Some(agents_dot(agents_fresh, finished).into_any()),
-                Some(jump_badge(finished, "終わって未読", "agents", "nav-count count-unread").into_any()))}
+                Some(jump_badge(finished, "終わって未読", "いちばん新しい", "agents", "nav-count count-unread").into_any()))}
             // その他は節を開く・畳むだけで、本文は変えない。選択の印は1か所だけにするので、ここに付けるのは
             // 中の行き先にいて、その他を畳んでいる間だけ（開いていれば中の行き先に印が付く）。
             <button
@@ -574,12 +577,12 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
             {item(Tab::Deck, "deck", route::HOME_HREF, grid_icon().into_any(), "Deck",
                 Some((move || bots_fresh.get().then(|| view! { <NewDot /> })).into_any()), None)}
             {item(Tab::Attention, "attention", route::ATTENTION_HREF, inbox_icon().into_any(), "判断待ち", None,
-                Some(jump_badge(waiting, "判断待ち", "attention", "tab-count").into_any()))}
+                Some(jump_badge(waiting, "判断待ち", "いちばん上", "attention", "tab-count").into_any()))}
             {item(Tab::Ideas, "ideas", route::IDEAS_HREF, bulb_icon().into_any(), "Idea", None, None)}
             {item(Tab::Timeline, "timeline", route::TIMELINE_HREF, pulse_icon().into_any(), "全体の流れ", None, None)}
             {item(Tab::Agents, "agents", route::AGENTS_HREF, bot_icon().into_any(), "Agent",
                 Some(agents_dot(agents_fresh, finished).into_any()),
-                Some(jump_badge(finished, "終わって未読", "agents", "tab-count count-unread").into_any()))}
+                Some(jump_badge(finished, "終わって未読", "いちばん新しい", "agents", "tab-count count-unread").into_any()))}
             <button
                 type="button"
                 class="tab-item"
