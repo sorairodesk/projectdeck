@@ -512,7 +512,7 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
         <section class="posts" aria-label="bot の判断待ち">
             <For
                 each=move || asks.get()
-                key=|item| item.id.clone()
+                key=crate::answer::row_key
                 children=|item| view! { <AttentionCard item=item /> }
             />
         </section>

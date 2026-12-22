@@ -1,0 +1,75 @@
+{
+  "$defs": {
+    "IdempotencyKey": {
+      "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
+      "type": "string"
+    },
+    "Mode": {
+      "description": "制御の方式。",
+      "oneOf": [
+        {
+          "const": "observe",
+          "description": "計測と警告だけ（既定）。",
+          "type": "string"
+        },
+        {
+          "const": "enforce",
+          "description": "利用者が企画ごとに選んだときだけ、該当する任意生成を保留する。",
+          "type": "string"
+        }
+      ]
+    },
+    "Nullable_uint32": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "`PUT /v2/attention-pressure/{project}/policy` の本文。企画は URI のみ。\n\n数値欄は省略／null／値の3状態を区別する。`accept_adjacent_threshold` は省略で false、null は受けない。",
+  "properties": {
+    "accept_adjacent_threshold": {
+      "default": false,
+      "description": "発火値1の段を enforce にする今回の承認。保存しない。",
+      "type": "boolean"
+    },
+    "confirmed_hold_limit": {
+      "$ref": "#/$defs/Nullable_uint32",
+      "description": "現在の実効旧上限との照合値。保存値の更新ではない。"
+    },
+    "idempotency_key": {
+      "$ref": "#/$defs/IdempotencyKey"
+    },
+    "l1_release_below_or_at": {
+      "$ref": "#/$defs/Nullable_uint32"
+    },
+    "l1_trigger": {
+      "$ref": "#/$defs/Nullable_uint32"
+    },
+    "l2_release_below_or_at": {
+      "$ref": "#/$defs/Nullable_uint32"
+    },
+    "l2_trigger": {
+      "$ref": "#/$defs/Nullable_uint32"
+    },
+    "l3_release_below_or_at": {
+      "$ref": "#/$defs/Nullable_uint32"
+    },
+    "max_concurrent_auto_generations": {
+      "$ref": "#/$defs/Nullable_uint32"
+    },
+    "mode": {
+      "$ref": "#/$defs/Mode"
+    }
+  },
+  "required": [
+    "mode",
+    "idempotency_key"
+  ],
+  "title": "SetPressurePolicyRequest",
+  "type": "object"
+}

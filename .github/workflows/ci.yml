@@ -102,6 +102,29 @@ jobs:
           cargo clippy -p deck-sources --features orca-import --all-targets --locked -- -D warnings
           cargo test -p deck-sources --features orca-import --locked
 
+  # #246 の有効化ビルド機能 decision_explanation_ordinary_enrollment の構成確認（設計 §3(c)）。
+  # 両 crate で一致した候補は通り、feature 統合で store 側だけ有効になる構成は（service の同名 feature は store へ転送するため、service のみは作れない）
+  # コンパイルを断る。
+  decision-explanation-feature:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
+      - name: 両 crate で一致した候補ビルドの試験
+        run: |
+          cargo test -p deck-store --test decision_explanation --features decision_explanation_ordinary_enrollment --locked
+          cargo test -p deck-service --test api --features decision_explanation_ordinary_enrollment --locked decision_explanation
+      - name: 片側だけ有効な構成はコンパイルを断る（負例）
+        run: |
+          if cargo check -p deck-service --features deck-store/decision_explanation_ordinary_enrollment --locked; then
+            echo "feature 統合で store 側だけ有効な構成が通ってしまった" >&2; exit 1
+          fi
+
   # ブランチ保護の必須の検査の名前（`test`）を保つためのまとめ。3つのどれかが落ちた・止まった・飛ばされた
   # ときも、この job が落ちるように `always()` で必ず走らせる（飛ばされた必須の検査は通った扱いになるため）。
   test:

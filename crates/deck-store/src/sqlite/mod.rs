@@ -2,8 +2,10 @@
 
 mod agent_config;
 mod attention_limits;
+mod attention_pressure;
 mod board;
 mod coordinator;
+mod decision_explanation;
 mod harness;
 mod provenance;
 mod read;
@@ -197,9 +199,25 @@ pub(crate) fn apply_events(
     Ok(rev)
 }
 
+/// [`apply_events`] と同じで、出来事ごとに割り当てた `rev` も返す（閉鎖のイベント固有の rev を捕まえる）。
+pub(crate) fn apply_events_revs(
+    tx: &Transaction<'_>,
+    at: Timestamp,
+    events: &[DeckEvent],
+) -> Result<(Rev, Vec<Rev>), StoreError> {
+    let mut rev = read::current_rev(tx)?;
+    let mut revs = Vec::with_capacity(events.len());
+    for event in events {
+        rev = Rev(rev.0 + 1);
+        write::apply(tx, rev, at, event)?;
+        revs.push(rev);
+    }
+    Ok((rev, revs))
+}
+
 impl DeckStore for SqliteStore {
     fn write(&mut self, at: Timestamp, write: StoreWrite) -> Result<Rev, StoreError> {
-        self.write_with_records(at, write, &[])
+        self.write_with_records(at, write, &[], None)
     }
 
     fn write_with_records(
@@ -207,6 +225,7 @@ impl DeckStore for SqliteStore {
         at: Timestamp,
         write: StoreWrite,
         records: &[TrackRecord],
+        decision_pack: Option<crate::DecisionPackCommit>,
     ) -> Result<Rev, StoreError> {
         let tx = self.write_transaction()?;
         if let Some(IdempotentResponse { key, .. }) = &write.response {
@@ -233,7 +252,10 @@ impl DeckStore for SqliteStore {
                 new_sessions.push(session.id.clone());
             }
         }
-        let rev = apply_events(&tx, at, &write.events)?;
+        // 判断の説明パック（#246）：イベント適用の前に、厳格範囲の閉鎖のタグ・パック・登録を検査する。
+        let plan = decision_explanation::plan(&tx, &write, decision_pack.as_ref())?;
+        let (rev, revs) = apply_events_revs(&tx, at, &write.events)?;
+        decision_explanation::finish(&tx, at, &write, &plan, &revs)?;
         board::enqueue(&tx, at, &write.moves)?;
         if let Some(IdempotentResponse { key, response }) = &write.response {
             tx.execute(

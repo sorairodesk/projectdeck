@@ -26,6 +26,7 @@ pub mod day_break;
 pub mod deck;
 pub mod dot;
 pub mod draft_store;
+pub mod explained;
 pub mod highlight;
 pub mod host_load;
 pub mod hosts;

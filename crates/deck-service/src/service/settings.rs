@@ -66,40 +66,7 @@ impl Service {
         Ok(self.attention_limits_of(&state))
     }
 
-    /// 企画の判断待ちの上限と1日の目安を決める・消す（`POST /v2/attention-limits`）。保存するだけで、
-    /// 止め・戻しは次の Todo の知らせの回に今の値で決め直す（戻したら、今と同じく dot に伝える）。
-    pub fn set_attention_limit(
-        &self,
-        request: SetAttentionLimitRequest,
-    ) -> Result<AttentionLimits, ApiError> {
-        let _writes = lock(&self.runtime);
-        let print = Self::fingerprint(SettingsRoute::SetAttentionLimit, "", &request);
-        let key = request.idempotency_key.clone();
-        let (limits, _) = self.once(&key, print, || {
-            if request.hold_limit == Some(0) {
-                return Err(invalid("判断待ちの上限は 1 以上にする"));
-            }
-            if request.daily_target == Some(0) {
-                return Err(invalid("1日の目安は 1 以上にする（目安をなくすなら省く）"));
-            }
-            let mut inner = lock(&self.inner);
-            check_target(&inner, &BindingTarget::Project(request.project.clone()))?;
-            let limit = (!request.clears()).then(|| {
-                (
-                    request.hold_limit.unwrap_or(DEFAULT_ATTENTION_HOLD_LIMIT),
-                    request.daily_target,
-                )
-            });
-            inner
-                .store
-                .set_attention_limit(&request.project, limit, self.clock.now())?;
-            let state = inner.store.state()?;
-            Ok((self.attention_limits_of(&state), Vec::new()))
-        })?;
-        Ok(limits)
-    }
-
-    fn attention_limits_of(&self, state: &deck_store::StoredState) -> AttentionLimits {
+    pub(super) fn attention_limits_of(&self, state: &deck_store::StoredState) -> AttentionLimits {
         let held = todo_notice::held_projects(state, &lock(&self.todo_notices));
         AttentionLimits {
             default_hold_limit: DEFAULT_ATTENTION_HOLD_LIMIT,

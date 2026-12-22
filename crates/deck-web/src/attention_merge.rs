@@ -253,6 +253,8 @@ pub fn earlier_answers(
     let mut closed: Vec<&AttentionItem> = resolved
         .iter()
         .filter(|r| r.id != item.id && r.status == AttentionStatus::Answered && !r.is_by_policy())
+        // 正式パックの対象（`display.explained`）の閉じた判断待ちは、ライブの問いと答えを出さない。
+        .filter(|r| crate::answer::shows_live_question(r))
         .filter(|r| {
             r.resolved_at
                 .is_some_and(|at| (0..=EARLIER_SECS).contains(&at.secs_until(now)))
@@ -644,8 +646,29 @@ mod tests {
             can_edit: false,
             impact: None,
             missing: Vec::new(),
+            explained: None,
         });
         closed
+    }
+
+    #[test]
+    fn earlier_answers_skip_closed_rows_that_are_explained() {
+        let now = Timestamp::from_unix_secs(1_765_000_000 + 100_000).unwrap();
+        let open = item(
+            "o",
+            99_000,
+            AttentionKind::Decision,
+            "設定ファイルは YAML と TOML のどちらにしますか",
+            &["TOML", "YAML"],
+        );
+        let ask = "設定ファイルは YAML と TOML のどちらにしますか？";
+        let ordinary = closed("t", ask, "TOML", 95_000);
+        let mut explained = closed("y", ask, "YAML", 96_000);
+        explained.display.as_mut().unwrap().explained = Some(true);
+        // 普通の質問の答えは出て、正式対象の答えは出ない。
+        let found = earlier_answers(&open, &[ordinary, explained], now);
+        let answers: Vec<&str> = found.iter().map(|f| f.answer.as_str()).collect();
+        assert_eq!(answers, ["TOML"]);
     }
 
     #[test]

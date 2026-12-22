@@ -110,6 +110,7 @@ use std::path::{Path, PathBuf};
 
 use deck_agent::{AgentRuntime, PermissionDecision};
 use deck_api::*;
+use deck_store::ClosureCause;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -883,7 +884,20 @@ impl Service {
             .collect();
         if !stale.is_empty() {
             let events = stale.iter().map(|a| superseded(&a.id, now)).collect();
-            self.record_all(inner, now, events)?;
+            // 閉鎖の原因は、失効させた経路で決める（理由の文からは推さない）。ID を直接指定したものは
+            // `superseded`、前提の印の value が変わったことで失効させたものは `stale_premise`。
+            let causes: HashMap<AttentionId, ClosureCause> = stale
+                .iter()
+                .map(|a| {
+                    let cause = if ids.contains(&a.id) {
+                        ClosureCause::Superseded
+                    } else {
+                        ClosureCause::StalePremise
+                    };
+                    (a.id.clone(), cause)
+                })
+                .collect();
+            self.record_all_closing(inner, now, events, &causes)?;
         }
         Ok(stale)
     }

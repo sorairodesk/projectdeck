@@ -183,8 +183,12 @@ pub fn install(shared: Shared) {
     });
 }
 
-/// ボタンの読み上げに入れる、判断待ちの題（1行目を短くしたもの）。
+/// ボタンの読み上げに入れる、判断待ちの題（1行目を短くしたもの）。正式パックの対象（`display.explained`）は、
+/// ライブの問いを入れず種類だけの識別名にする（`answer::row_label`）。
 fn short_title(item: &AttentionItem) -> String {
+    if !crate::answer::shows_live_question(item) {
+        return crate::answer::row_label(item, "", TITLE_CHARS);
+    }
     let title = display(item).title;
     let line = title
         .lines()

@@ -1636,6 +1636,8 @@ fn board_outbox_matches_and_drops_stale_results() {
                         mv(&three, &pr, Column::InProgress),
                     ],
                     response: None,
+
+                    ..StoreWrite::default()
                 },
             )
             .unwrap();
@@ -1685,6 +1687,8 @@ fn board_outbox_matches_and_drops_stale_results() {
                 events: vec![track_with("tr-other", &[127])],
                 moves: vec![mv(&two, &issue, Column::Idea)],
                 response: None,
+
+                ..StoreWrite::default()
             },
         );
         log.push(format!("{failed:?}"));
@@ -2032,4 +2036,147 @@ fn track_columns_start_with_the_column_before_the_period() {
             (at(20), "b".into(), Column::Todo),
         ]
     );
+}
+
+/// 設定 API の応答の控え（#272）：同じ主体・経路・企画・キーの控えがすでにあれば、2回目の確定は全体が
+/// 失敗し、設定・旧設定・監査・控えのどれも変わらない。本物と MemoryStore で同じであること。
+#[test]
+fn a_second_commit_with_the_same_settings_reply_key_fails_whole_in_both_stores() {
+    use deck_store::{IdempotentResponse, PressureAudit, PressureCommit, SettingsIdempotency};
+
+    fn scenario(store: &mut dyn DeckStore) -> Vec<String> {
+        let project = ProjectId("p".into());
+        let commit = |generation: u64, hold: u32, operation: &str| PressureCommit {
+            project: project.clone(),
+            record: PressureRecord {
+                generation,
+                ..Default::default()
+            },
+            legacy: Some(Some((hold, None))),
+            idempotency: Some(SettingsIdempotency {
+                principal: "u".into(),
+                route: "PUT".into(),
+                project: project.clone(),
+                key: IdempotencyKey("k".into()),
+                fingerprint: format!("fp{generation}"),
+                status: 200,
+                headers: "{}".into(),
+                body: format!("body{generation}"),
+            }),
+            older_version_reply: Some(IdempotentResponse {
+                key: IdempotencyKey(format!("older{generation}")),
+                response: "{}".into(),
+            }),
+            audit: vec![PressureAudit {
+                at: at(1),
+                project: project.clone(),
+                operation: operation.into(),
+                principal: "u".into(),
+                generation,
+                detail: String::new(),
+            }],
+            at: at(1),
+            expect: None,
+        };
+        let mut log = Vec::new();
+        store.commit_pressure(commit(1, 6, "first")).unwrap();
+        // 2回目：同じキー。Io（主キー違反）で全体が失敗する。
+        let second = store.commit_pressure(commit(2, 7, "second"));
+        log.push(format!(
+            "second is Io: {}",
+            matches!(second, Err(StoreError::Io(_)))
+        ));
+        log.push(format!(
+            "{:?}",
+            store
+                .pressure_record(&project)
+                .unwrap()
+                .map(|r| r.generation)
+        ));
+        log.push(format!(
+            "{:?}",
+            store
+                .state()
+                .unwrap()
+                .attention_limits
+                .iter()
+                .map(|l| l.hold_limit)
+                .collect::<Vec<_>>()
+        ));
+        log.push(format!(
+            "{:?}",
+            store
+                .pressure_audit(&project)
+                .unwrap()
+                .iter()
+                .map(|a| a.operation.clone())
+                .collect::<Vec<_>>()
+        ));
+        let saved = store
+            .settings_idempotency("u", "PUT", &project, &IdempotencyKey("k".into()))
+            .unwrap()
+            .map(|r| r.body);
+        log.push(format!("{saved:?}"));
+        for key in ["older1", "older2"] {
+            let row = store.idempotent_response(&IdempotencyKey(key.into()));
+            log.push(format!("{:?}", row.unwrap()));
+        }
+        log
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let from_sqlite = scenario(&mut SqliteStore::open(location(dir.path())).unwrap());
+    let from_memory = scenario(&mut MemoryStore::default());
+    assert_eq!(from_sqlite, from_memory);
+    assert_eq!(
+        from_memory[5..],
+        [r#"Some("{}")"#, "None"],
+        "失敗した確定は、前の版が読む従来の表にも残らない"
+    );
+    assert_eq!(from_memory[0], "second is Io: true");
+    assert_eq!(from_memory[1], "Some(1)");
+    assert_eq!(from_memory[2], "[6]");
+    assert_eq!(from_memory[3], r#"["first"]"#);
+    assert_eq!(from_memory[4], r#"Some("body1")"#);
+}
+
+/// 前の版が読む従来の表の行（#272）：同じ鍵の行がもうあれば、上書きせず、確定も失敗させない。
+#[test]
+fn an_older_version_reply_never_replaces_a_row_with_the_same_key_in_both_stores() {
+    use deck_store::{IdempotentResponse, PressureCommit};
+
+    fn scenario(store: &mut dyn DeckStore) {
+        let project = ProjectId("p".into());
+        let key = IdempotencyKey("k".into());
+        for (generation, response) in [(1, "first"), (2, "second")] {
+            store
+                .commit_pressure(PressureCommit {
+                    project: project.clone(),
+                    record: PressureRecord {
+                        generation,
+                        ..Default::default()
+                    },
+                    legacy: None,
+                    idempotency: None,
+                    older_version_reply: Some(IdempotentResponse {
+                        key: key.clone(),
+                        response: response.into(),
+                    }),
+                    audit: Vec::new(),
+                    at: at(1),
+                    expect: None,
+                })
+                .unwrap();
+        }
+        let record = store.pressure_record(&project).unwrap().unwrap();
+        assert_eq!(record.generation, 2, "2回目の確定も成功する");
+        assert_eq!(
+            store.idempotent_response(&key).unwrap().as_deref(),
+            Some("first")
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    scenario(&mut SqliteStore::open(location(dir.path())).unwrap());
+    scenario(&mut MemoryStore::default());
 }
