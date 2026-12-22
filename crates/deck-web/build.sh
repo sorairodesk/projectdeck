@@ -65,13 +65,14 @@ wasm_budget_total=2250000
 #   それを消す。wasm-bindgen の前にも置けない：wasm-bindgen は自分の飾りの節と関数を読んで JS を作る。
 # - 部品どうしは、本体の関数の表の決まった番号と、表・メモリ・global の export の名前でつながる。wasm-opt は
 #   export を消さず、export した表の中身（番号）も動かさない。かける前とあとで import・export の名前と、表に
-#   入れる位置と数が同じことを、全部の部品で確かめた。export を消す指定（--remove-unused-module-elements の強い
+#   入れる位置と数が同じことを、-O2 と上限 10 だけの時に全部の部品で確かめた。export を消す指定（--remove-unused-module-elements の強い
 #   もの、--closed-world など）は使わない。
 # - -Oz・-Os をそのまま使うと、1か所からしか呼ばれない関数を大きさの上限なしに埋め込み、そのままの大きさは
 #   減るが gzip では最初の分が約 12% 増えた。埋め込む大きさを 10 に抑えた -O2 が gzip で一番小さかった
 #   （-Oz・-Os・-O2 と上限 0〜80 を比べた）。
 # - とても小さい関数は、いつも埋め込む（--always-inline-max-function-size 4、既定は 2）。呼び出しの手間が減って
-#   合計が gzip で 0.75% 減る。0〜20 を比べ、4〜6 で一番小さく、8 からは最初の分が増えた。
+#   合計が gzip で 0.75% 減る。0〜20 を比べ、合計は 4〜6 でほぼ同じ。
+#   最初の分は 5 から既定より増えるので、4 にした。
 # - 作った道具の名前と機能の一覧の節は、ブラウザが読まないので落とす（部品の数だけ付くので、合わせて 2.7 KB）。
 # - --gufa-optimizing は合計が 5% 減って見えるが、使わない。分けた部品の関数は本体の表を通して呼ばれるので、
 #   「どこからも呼ばれない」と読み違えて消している恐れがある（表を持つ最初の分だけは減らない）。
@@ -188,7 +189,7 @@ if [ "${1:-}" = "--check-size" ]; then
         before_total="$total"
         optimize_wasm "$opt_tool" "$parts_dir"/*.wasm
         measure
-        echo "wasm-opt をかけた（$("$opt_tool" --version)、${wasm_opt_args[*]:0:3}）:"
+        echo "wasm-opt をかけた（$("$opt_tool" --version)、${wasm_opt_args[*]:0:5}）:"
         printf '  %s: gzip %s → %s バイト（%s）\n' \
             最初に読む分 "$before_first" "$first" "$(awk -v a="$before_first" -v b="$first" 'BEGIN { printf "%+.1f%%", (b - a) * 100 / a }')" \
             一番大きい部品 "$before_largest" "$largest" "$(awk -v a="$before_largest" -v b="$largest" 'BEGIN { printf "%+.1f%%", (b - a) * 100 / a }')" \
