@@ -1,0 +1,5 @@
+{
+  "code": "invalid_pressure_policy",
+  "kind": "invalid",
+  "message": "l1_trigger は 1 以上にする（0 は不可。削除は null）"
+}

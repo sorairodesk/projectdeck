@@ -4981,3 +4981,83 @@ async fn an_irreversible_ask_without_a_rollback_is_never_passed_and_is_asked_aga
         "{told:?}"
     );
 }
+
+// ---- #272：止める機能につながるまで enforce は 422 で、Todo の知らせは未解決の数の既存ゲートだけで決まる ----
+
+async fn adopt_two_todo_tracks(h: &Harness) {
+    for issue in [1, 2] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let adopt = UpdateTrackRequest {
+            column: Some(Column::Todo),
+            ..track_change(&format!("adopt{issue}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &adopt).await).await;
+    }
+}
+
+fn me() -> deck_service::Principal {
+    deck_service::Principal::human("local")
+}
+
+fn project_p() -> ProjectId {
+    ProjectId("p".into())
+}
+
+#[tokio::test]
+async fn the_unbindable_todo_route_refuses_enforce_and_still_notifies_p3_and_p1() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    adopt_two_todo_tracks(&h).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    // Track 1 は P3、Track 2 は P1。
+    for (issue, priority, k) in [(1, Priority::P3, "p3"), (2, Priority::P1, "p1")] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let change = UpdateTrackRequest {
+            priority: Some(priority),
+            ..track_change(k)
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &change).await).await;
+    }
+    let (before, tag) = h
+        .service
+        .attention_pressure_policy(&me(), &project_p())
+        .unwrap();
+    let mut request = SetPressurePolicyRequest::new(Mode::Enforce, "e");
+    request.confirmed_hold_limit = Patch::Value(10);
+    request.l2_trigger = Patch::Value(2);
+    // 止める機能につながっていないので、enforce は 422 で断る。設定・世代は何も変わらない。
+    let refused = h
+        .service
+        .set_pressure_policy(&me(), &project_p(), Some(&tag), request.clone())
+        .unwrap_err();
+    assert_eq!(refused.code, PressureErrorCode::InvalidPressurePolicy);
+    assert_eq!(refused.code.http_status(), 422);
+    let (after, after_tag) = h
+        .service
+        .attention_pressure_policy(&me(), &project_p())
+        .unwrap();
+    assert_eq!((&after, &after_tag), (&before, &tag));
+    assert_eq!(after.config_generation, 0);
+    assert_eq!(after.policy.mode, Mode::Observe);
+
+    open_dot_asks(&h, 2);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    // P3 も P1 も知らせる（新しい停止は作らず、1巡回1件にも絞らない）。
+    for issue in [1, 2] {
+        assert!(
+            sent[0].contains(&format!(
+                "Track {}",
+                card_of(&h.state().await, issue).track.id
+            )),
+            "{}",
+            sent[0]
+        );
+    }
+    assert_eq!(pressure_of(&h).metrics.reserved_count.value, Some(0));
+}
+
+fn pressure_of(h: &Harness) -> AttentionPressureResponse {
+    h.service.attention_pressure(&me(), &project_p()).unwrap()
+}

@@ -939,6 +939,13 @@ fn error_response(error: ApiError) -> Response {
     (status, axum::Json(error)).into_response()
 }
 
+/// 注意予算の設定 API の失敗。既存の包絡（`kind`・`message`）に、機械判定用の `code` を足す。状態は `code` で決まる。
+fn pressure_error_response(failure: PressureFailure) -> Response {
+    let status = StatusCode::from_u16(failure.code.http_status())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, axum::Json(failure.body())).into_response()
+}
+
 fn json<T: Serialize>(value: T) -> Result<Response, ApiError> {
     Ok(axum::Json(value).into_response())
 }
