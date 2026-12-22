@@ -56,10 +56,19 @@ pub fn IdeaJudgeEntry(shared: Shared, project: String) -> impl IntoView {
         // 看板の列（スマホでは列を左右のスワイプで切り替える）の外、body の直下に出す。
         <Show when=move || open.get()>
             <leptos::portal::Portal>
-                <IdeaJudge shared=shared project=project.get_value() close=close />
+                <Suspense fallback=|| view! { <p class="idea-judge weak">"読み込み中…"</p> }>
+                    {Suspend::new(judge_panel(shared, project.get_value(), close))}
+                </Suspense>
             </leptos::portal::Portal>
         </Show>
     }
+}
+
+/// 中身は開くまで要らないので、WASM を分けるビルドでは別の WASM から読む（#520）。看板の WASM を
+/// 大きくしない。
+#[cfg_attr(feature = "split", lazy)]
+async fn judge_panel(shared: Shared, project: ProjectId, close: Callback<()>) -> AnyView {
+    view! { <IdeaJudge shared=shared project=project close=close /> }.into_any()
 }
 
 /// 画面の中で使い回す値。
