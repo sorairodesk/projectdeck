@@ -867,6 +867,8 @@ fn TrackCardView(
         ),
         None => entry_icon(kind, false, none).into_any(),
     };
+    // 始める前の列では、動かすアプリがまだない。
+    let app_href = sessions.app.filter(|_| cards::shows_places(column));
     let agent_entry = session_entry(
         Entry::Agent,
         sessions.work,
@@ -909,6 +911,17 @@ fn TrackCardView(
                         {pr_entry}
                         {agent_entry}
                         {chat_entry}
+                        {app_href.map(|href| view! {
+                            <a
+                                class="entry-link entry-docs"
+                                href=href
+                                title="作っているアプリを見る"
+                                aria-label="作っているアプリを見る"
+                                data-ui="work-app"
+                            >
+                                "アプリ"
+                            </a>
+                        })}
                         <a
                             class="entry-link entry-docs"
                             href=route::docs_href(&ProjectId(project.clone()), Some(&TrackId(key_docs)))
