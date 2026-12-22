@@ -414,13 +414,7 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
             if sum.abs() >= WHEEL_PX {
                 wheel_sum.set_value(0.0);
                 wheel_armed.set_value(false);
-                // 指を左へ動かすと deltaX は正。画面のスワイプの向きに合わせる。
-                let to = if sum > 0.0 {
-                    cards::Swipe::Left
-                } else {
-                    cards::Swipe::Right
-                };
-                if let Some(what) = setting.act(Place::Idea, to).and_then(idea_act) {
+                if let Some(what) = setting.trackpad(sum).and_then(idea_act) {
                     act(what);
                 }
             } else {

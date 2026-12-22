@@ -179,6 +179,17 @@ impl Gestures {
         self.act(place, swipe_direction(dx, dy, SWIPE_PX)?)
     }
 
+    /// トラックパッドの2本指を横に動かしたときの、Idea の画面の操作。`moved` は横の wheel の `deltaX` を
+    /// 足したもの（指を左へ動かすと正）。画面を払う向きに合わせる。
+    pub fn trackpad(&self, moved: f64) -> Option<Act> {
+        let swipe = if moved > 0.0 {
+            Swipe::Left
+        } else {
+            Swipe::Right
+        };
+        self.act(Place::Idea, swipe)
+    }
+
     /// 設定の欄に出す、指の動き（「右へ払う」など）。
     pub fn motion(&self, gesture: Gesture) -> &'static str {
         let mut swipes = TABLE
@@ -247,6 +258,9 @@ mod tests {
         assert_eq!(now.swiped(Place::Idea, 10.0, -60.0), Some(Act::Next));
         assert_eq!(now.swiped(Place::Idea, 10.0, 60.0), Some(Act::Prev));
         assert_eq!(now.swiped(Place::Idea, 59.0, 59.0), None);
+        // トラックパッド：指を右へ動かすと deltaX は負
+        assert_eq!(now.trackpad(-80.0), Some(Act::Adopt));
+        assert_eq!(now.trackpad(80.0), Some(Act::Decline));
     }
 
     #[test]
@@ -291,12 +305,15 @@ mod tests {
         );
         assert_eq!(swapped.motion(Gesture::IdeaAdopt), "左へ払う");
         assert_eq!(swapped.motion(Gesture::IdeaDecline), "右へ払う");
+        assert_eq!(swapped.trackpad(-80.0), Some(Act::Decline));
+        assert_eq!(swapped.trackpad(80.0), Some(Act::Adopt));
         // 切ったものは、入れ替えても操作のほうに付いていく
         let no_decline = Gestures {
             idea_swapped: true,
             ..off(Gesture::IdeaDecline)
         };
         assert_eq!(no_decline.act(Place::Idea, Swipe::Right), None);
+        assert_eq!(no_decline.trackpad(-80.0), None);
         assert_eq!(no_decline.act(Place::Idea, Swipe::Left), Some(Act::Adopt));
     }
 
