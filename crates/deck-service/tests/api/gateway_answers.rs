@@ -815,3 +815,76 @@ async fn an_agent_answers_a_limited_number_an_hour_and_the_record_survives_a_res
     assert!(!file.exists());
     assert!(g.dir.path().join("gateway-answers.json.bad").exists());
 }
+
+/// 正式パック（#246）の対象の質問は、見せた提示版と答えを一緒に残す決まりなので、窓口からは読めるだけ。
+/// 区分を OFF にすると、ほかの質問と同じに戻る。
+#[cfg(feature = "decision_explanation_ordinary_enrollment")]
+#[tokio::test]
+async fn asks_kept_with_their_decision_explanation_are_answered_on_the_screen() {
+    use deck_store::{SqliteStore, StoreLocation};
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(StoreLocation {
+        database: store_dir.path().join("deck.sqlite3"),
+        backup_dir: store_dir.path().join("backups"),
+    });
+    let h = harness_with(store.unwrap());
+    h.service.poll_works().unwrap();
+    let g = Gateway::over(h).await;
+    let mcp = bot(&g.h).await;
+    let set = async |enabled: bool, expected_revision: i64| {
+        let changes = json!([{
+            "scope": "ordinary_answer_attention", "enabled": enabled,
+            "expected_revision": expected_revision,
+        }]);
+        let path = "/v2/projects/p/decision-explanation";
+        let changed = g.h.put(path, &json!({ "changes": changes })).await;
+        assert!(changed.status().is_success());
+    };
+    set(true, 0).await;
+    let id = asked(
+        &mcp,
+        json!({
+            "question": "どちらの案で進めますか", "options": ["A 案", "B 案"], "recommended": 0,
+            "reversibility": "instant",
+        }),
+    )
+    .await;
+    let pick = json!({ "action": "choose", "choices": ["A 案"] });
+    let item = g.read(&id).await;
+    assert_eq!(item["ask"], "どちらの案で進めますか");
+    assert_eq!(item["can_answer"], false, "{item}");
+    assert!(
+        item["why_not"]
+            .as_str()
+            .unwrap()
+            .contains("判断の説明パック"),
+        "{item}"
+    );
+    assert_eq!(item["version"], Value::Null);
+    let (is_error, refused) = g.answer(&id, pick.clone()).await;
+    assert!(
+        is_error,
+        "version がない引数でも、理由が分かる形で断る: {refused}"
+    );
+    let mut made_up = json!({ "attention": id, "version": "x", "approval": APPROVAL });
+    made_up["action"] = pick["action"].clone();
+    made_up["choices"] = pick["choices"].clone();
+    let (is_error, refused) = g.call("answer_attention", made_up).await;
+    // 画面からの答えと同じ検査（`guard_strict_route`）が断っている。
+    assert!(
+        is_error
+            && refused.to_string().contains("判断の説明パック")
+            && refused.to_string().contains(DECISION_PRESENTATION_REQUIRED),
+        "{refused}"
+    );
+    assert!(g.is_open(&id).await);
+    assert!(
+        g.packs().is_empty() && !g.dir.path().join("gateway-answers.json").exists(),
+        "断った答えは控えに残さない"
+    );
+
+    set(false, 1).await;
+    let (is_error, done) = g.answer(&id, pick).await;
+    assert!(!is_error, "{done}");
+    assert_eq!(g.read(&id).await["via"]["agent"], "duet");
+}

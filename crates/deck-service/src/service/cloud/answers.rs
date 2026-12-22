@@ -46,6 +46,10 @@ const FULL_CHARS: usize = 30_000;
 /// `text`（自由文・理由）の上限（文字数）。
 const TEXT_MAX_CHARS: usize = 4000;
 
+/// 正式パック（#246）の対象の質問に、窓口から答えられない理由。
+const EXPLAINED_ONLY: &str =
+    "見せた内容ごと記録する設定（判断の説明パック）の質問なので、Deck の画面で答える";
+
 /// 届いた答え1つ。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct GatewayAnswer {
@@ -528,6 +532,14 @@ impl Service {
         Ok(item)
     }
 
+    /// 正式パック（#246）の対象の質問か。対象の答えは「利用者に見せた提示版」と一緒に固定して残す決まり
+    /// で、窓口では、エージェントが利用者に何を見せたかを Deck が確かめられない。見せていないものを見せたと
+    /// 記録しないよう、窓口からは答えさせない。確かめられないときも答えさせない。
+    fn explained_only(&self, id: &AttentionId) -> bool {
+        self.strict_enrollment(&lock(&self.inner), id)
+            .map_or(true, |enrollment| enrollment.is_some())
+    }
+
     /// 判断待ち1件の、窓口に返す形。`full` なら全文と、答えられるときの `version`。
     fn attention_view(
         &self,
@@ -606,8 +618,11 @@ impl Service {
             row["why_not"] = "もう閉じている".into();
             return row;
         }
-        let why_not = refusal(item, &look.state, &look.dots, now).or((full && cut)
-            .then_some("長くて全部を返せないので、窓口からは答えられない。Deck の画面で答える"));
+        let why_not = refusal(item, &look.state, &look.dots, now)
+            .or(self.explained_only(&item.id).then_some(EXPLAINED_ONLY))
+            .or((full && cut).then_some(
+                "長くて全部を返せないので、窓口からは答えられない。Deck の画面で答える",
+            ));
         row["can_answer"] = why_not.is_none().into();
         if let Some(why) = why_not {
             row["why_not"] = why.into();
@@ -670,6 +685,14 @@ impl Service {
         if let Some(why) = refusal(&item, &look.state, &look.dots, now) {
             return Err(forbidden(format!("窓口からは答えられない：{why}")));
         }
+        // 画面からの答え（`answer_attention`）と同じ検査。下で呼ぶ `answer_attention_locked` は通らないので、
+        // ここで必ず通す（#246）。登録は開いたときに決まるので、`runtime` を持つ間に対象へ変わることはない。
+        self.guard_strict_route(id).map_err(|error| {
+            forbidden(format!(
+                "窓口からは答えられない：{EXPLAINED_ONLY}（{}）",
+                error.message
+            ))
+        })?;
         // 長くて全部を返せないものには version を渡していないので、ここで合うのは全部を読めたものだけ。
         let readable = self.attention_view(&item, &look, true, now);
         if readable["version"] != args.version.as_str() {

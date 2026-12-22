@@ -15,12 +15,15 @@ impl Service {
         id: &AttentionId,
         request: AnswerRequest,
     ) -> Result<AttentionItem, ApiError> {
+        // 正式パックの対象（#246）の判断待ちは、共有の `deciding` や専用経路に入る前に断る。
+        self.guard_strict_route(id)?;
         // この答えで閉じたら、利用者が決めた判断として控えを残す（#246）。
         let _deciding = self.deciding(id, super::decision_packs::DecidedBy::User);
         let print = Self::fingerprint(AttentionRoute::AnswerAttention, &id.0, &request);
         if merge_queue::is_promote(id) {
             let mut item = self.answer_promote(id, &request, print)?;
             attention::decorate(&mut item);
+            self.mark_explained(std::slice::from_mut(&mut item))?;
             return Ok(item);
         }
         let mut runtime = lock(&self.runtime);
@@ -41,6 +44,7 @@ impl Service {
         if is_dot_write(id) {
             let mut item = self.answer_dot_write(runtime, id, &request, print)?;
             attention::decorate(&mut item);
+            self.mark_explained(std::slice::from_mut(&mut item))?;
             return Ok(item);
         }
         let (item, duplicate) = self.once(&request.idempotency_key, print, || {
@@ -125,6 +129,7 @@ impl Service {
         }
         let mut item = item;
         attention::decorate(&mut item);
+        self.mark_explained(std::slice::from_mut(&mut item))?;
         Ok(item)
     }
 
@@ -139,6 +144,7 @@ impl Service {
         items
             .iter_mut()
             .for_each(|item| self.show_answered_via(item));
+        self.mark_explained_in(&inner, &mut items)?;
         Ok(ResolvedAttentionList { items })
     }
 }

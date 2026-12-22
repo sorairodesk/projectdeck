@@ -932,6 +932,109 @@ impl Holds {
     }
 }
 
+/// 一覧・合流・読み上げの行に、判断待ちのライブの問い・答えを出してよいか。正式パックの対象
+/// （`display.explained` が `Some(true)`）でないものだけ。印がない行と、`display` がない行（前の版の
+/// サービス）は対象外とみなし、従来どおり出す。対象の行は、開いたときのカードが提示版から描く。
+///
+/// 一覧の1タップの権限の操作（`kind == Permission`）は、これとは別に「権限の確認で要求つき」だけに出す。
+pub fn shows_live_question(item: &AttentionItem) -> bool {
+    !item
+        .display
+        .as_ref()
+        .is_some_and(|display| display.explained == Some(true))
+}
+
+/// 判断待ちの行を並べるときのキー。`<For>` は同じキーの行を作り直さず、行は作ったときの判断待ちを持ち続ける
+/// ので、ID だけでは正式パックの印が変わっても前の表示が残る。書きかけの答えを消さないよう、行が変わる項目は
+/// ほかに足さない。
+pub fn row_key(item: &AttentionItem) -> (AttentionId, bool) {
+    (item.id.clone(), shows_live_question(item))
+}
+
+/// 一覧・合流・読み上げの1行の名前。ライブの問いを出してよい行は問い（`display.title`、なければ `ask`）、
+/// 正式対象の行は種類と出所・経過だけの識別用。`detail` は出所（`・企画 #番号`）か経過の文字で、空でもよい。
+pub fn row_label(item: &AttentionItem, detail: &str, max: usize) -> String {
+    let shown = item.display.as_ref();
+    if shows_live_question(item) {
+        let title = shown.map_or(item.ask.as_str(), |d| d.title.as_str());
+        return plain_line(title, max);
+    }
+    let kind = shown
+        .map(|d| d.kind_label.as_str())
+        .filter(|k| !k.is_empty())
+        .unwrap_or("判断待ち");
+    format!("{kind}{detail}")
+}
+
+/// 一覧の開いた行（`OpenRow`）に出す項目。ライブの問いを出してよい行（[`shows_live_question`]）だけが持つ。
+/// 正式パックの対象の行は、どれも空で、種類・出所・経過の識別用だけを描く。view はこの結果だけを描く。
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenRowFields {
+    /// 問い（1行に縮めたもの）。
+    pub ask: Option<String>,
+    /// 推奨の案。
+    pub recommendation: Option<String>,
+    /// 期限の札（文字と近さ）。
+    pub deadline: Option<(String, crate::snooze::Urgency)>,
+    /// 戻しやすさ。
+    pub reversal: Option<ReversalPlan>,
+    /// 材料不足の札の文字。
+    pub missing: Option<String>,
+}
+
+/// [`OpenRowFields`] を選ぶ。`now`・`offset_secs` は期限の札の文字に使う。
+pub fn open_row_fields(
+    item: &AttentionItem,
+    now: Timestamp,
+    offset_secs: i64,
+    ask_max: usize,
+) -> OpenRowFields {
+    if !shows_live_question(item) {
+        return OpenRowFields {
+            ask: None,
+            recommendation: None,
+            deadline: None,
+            reversal: None,
+            missing: None,
+        };
+    }
+    let shown = item.display.as_ref();
+    OpenRowFields {
+        ask: Some(plain_line(
+            shown.map_or(item.ask.as_str(), |d| d.title.as_str()),
+            ask_max,
+        )),
+        recommendation: shown.and_then(|d| d.recommendation.clone()),
+        deadline: crate::snooze::deadline_badge(item, now, offset_secs),
+        reversal: reversal_of(item),
+        missing: shown.and_then(|d| missing_label(&d.missing)),
+    }
+}
+
+/// 一覧の片付いた行（`ResolvedRow`）に出す項目。正式パックの対象だった行は、どちらも空。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRowFields {
+    /// 問い。
+    pub ask: Option<String>,
+    /// 答えの要約。
+    pub answer: Option<String>,
+}
+
+/// [`ResolvedRowFields`] を選ぶ。
+pub fn resolved_row_fields(item: &AttentionItem) -> ResolvedRowFields {
+    if !shows_live_question(item) {
+        return ResolvedRowFields {
+            ask: None,
+            answer: None,
+        };
+    }
+    let shown = item.display.as_ref();
+    ResolvedRowFields {
+        ask: Some(shown.map_or(item.ask.clone(), |d| d.title.clone())),
+        answer: shown.and_then(|d| d.answer_summary.clone()),
+    }
+}
+
 /// Markdown の問いを、記号（``` や `、箇条書きの印、強調の * など）を外した1行の文にする。
 /// 一覧の行や知らせのように、Markdown を描かない狭い所に出す。コードの囲みは中身を空白でつなぐ。
 /// `max` 文字を超えたら切って「…」を付ける。
@@ -1329,6 +1432,152 @@ mod tests {
             blocked_path: None,
         });
         assert!(!answers_in_one_tap(&with_permission));
+    }
+
+    /// 正式対象の印（`display.explained`）を付けた判断待ち。
+    fn explained(mut item: AttentionItem) -> AttentionItem {
+        item.display.as_mut().unwrap().explained = Some(true);
+        item
+    }
+
+    #[test]
+    fn an_ordinary_row_shows_its_live_question_as_before() {
+        let decision = item(&["A", "B"], false, Some(0));
+        // 印のない普通の質問は、従来どおりライブの問いを出す。
+        assert!(shows_live_question(&decision));
+        assert_eq!(row_label(&decision, "・企画 #3", 40), "どれにしますか");
+        // 印のない前の版のサービス（`display` がない）も、対象外として問い（`ask`）を出す。
+        let mut old = decision.clone();
+        old.display = None;
+        assert!(shows_live_question(&old));
+        assert_eq!(row_label(&old, "", 40), "どれにしますか");
+        // 印が `false` でも対象外。
+        let mut off = decision.clone();
+        off.display.as_mut().unwrap().explained = Some(false);
+        assert!(shows_live_question(&off));
+    }
+
+    #[test]
+    fn a_row_key_changes_with_the_explained_mark_and_with_nothing_else() {
+        let on = explained(item(&["A", "B"], false, Some(0)));
+        let mut off = on.clone();
+        off.display.as_mut().unwrap().explained = None;
+        assert_ne!(row_key(&on), row_key(&off), "印が消えたら行を作り直す");
+        for original in [on, off] {
+            let mut changed = original.clone();
+            changed.ask = "問いを直した".into();
+            changed.display.as_mut().unwrap().title = "問いを直した".into();
+            changed.deadline = Some(at(1_796_117_400));
+            changed.display.as_mut().unwrap().recommendation = Some("B を推す".into());
+            assert_eq!(row_key(&original), row_key(&changed), "書きかけを消さない");
+        }
+    }
+
+    #[test]
+    fn a_row_label_never_carries_the_live_question_of_an_explained_row() {
+        let decision = explained(item(&["A", "B"], false, Some(0)));
+        assert!(!shows_live_question(&decision));
+        assert_eq!(
+            row_label(&decision, "・企画 #3", 40),
+            "決めてほしいこと・企画 #3"
+        );
+        assert!(!row_label(&decision, "", 40).contains("どれにしますか"));
+        // 閉じた行も同じ（答えの要約は出さない側の判定が同じ）。
+        let mut closed = decision.clone();
+        closed.status = AttentionStatus::Answered;
+        assert!(!shows_live_question(&closed));
+        // 種類の名前がなければ「判断待ち」だけ。
+        let mut bare = decision.clone();
+        bare.display.as_mut().unwrap().kind_label = String::new();
+        assert_eq!(row_label(&bare, "", 40), "判断待ち");
+    }
+
+    /// 一覧の開いた行に出す項目の元になる、推奨・期限・戻しやすさ・材料不足を持つ判断待ち。
+    fn rich(explained_mark: bool) -> AttentionItem {
+        let mut decision = item(&["A", "B"], false, Some(0));
+        decision.deadline = Some(at(1_796_117_400 + 3600));
+        decision.reversal = Some(ReversalPlan {
+            reversibility: Reversibility::Irreversible,
+            how: Some("訂正を送る".into()),
+            until: None,
+        });
+        let display = decision.display.as_mut().unwrap();
+        display.recommendation = Some("A を推す".into());
+        display.missing = vec![deck_api::PacketGap::Premise];
+        if explained_mark {
+            display.explained = Some(true);
+        }
+        decision
+    }
+
+    const ROW_NOW: i64 = 1_796_117_400;
+
+    #[test]
+    fn an_ordinary_open_row_has_the_question_the_recommendation_the_deadline_and_the_reversal() {
+        let fields = open_row_fields(&rich(false), at(ROW_NOW), 0, 120);
+        assert_eq!(fields.ask.as_deref(), Some("どれにしますか"));
+        assert_eq!(fields.recommendation.as_deref(), Some("A を推す"));
+        assert!(fields.deadline.is_some(), "期限の札");
+        assert!(fields.reversal.is_some(), "戻しやすさ");
+        assert!(fields.missing.is_some(), "材料不足の札");
+        // 印のない前の版のサービス（`display` がない）も、問いだけは出す。
+        let mut old = rich(false);
+        old.display = None;
+        let fields = open_row_fields(&old, at(ROW_NOW), 0, 120);
+        assert_eq!(fields.ask.as_deref(), Some("どれにしますか"));
+        assert!(fields.recommendation.is_none() && fields.missing.is_none());
+    }
+
+    #[test]
+    fn an_explained_open_row_has_none_of_the_live_fields() {
+        let fields = open_row_fields(&rich(true), at(ROW_NOW), 0, 120);
+        assert_eq!(
+            fields,
+            OpenRowFields {
+                ask: None,
+                recommendation: None,
+                deadline: None,
+                reversal: None,
+                missing: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_closed_ordinary_row_shows_its_question_and_answer_but_an_explained_one_does_not() {
+        let mut closed = item(&["A", "B"], false, None);
+        closed.status = AttentionStatus::Answered;
+        closed.display.as_mut().unwrap().answer_summary = Some("A".into());
+        let fields = resolved_row_fields(&closed);
+        assert_eq!(fields.ask.as_deref(), Some("どれにしますか"));
+        assert_eq!(fields.answer.as_deref(), Some("A"));
+        // 印つきの片付いた行は、問いも答えも出さない。
+        let fields = resolved_row_fields(&explained(closed));
+        assert_eq!(
+            fields,
+            ResolvedRowFields {
+                ask: None,
+                answer: None
+            }
+        );
+    }
+
+    #[test]
+    fn permission_requests_keep_their_live_row() {
+        // 権限の確認（要求つき）は正式対象にならないので、印がなく、問いを出す。
+        let mut permission = item(&["A", "B"], false, None);
+        permission.kind = AttentionKind::Permission;
+        permission.permission = Some(PermissionRequest {
+            request_id: "r".into(),
+            tool_name: "Bash".into(),
+            tool_use_id: None,
+            block_id: None,
+            input_preview: "ls".into(),
+            truncation: None,
+            blocked_path: None,
+        });
+        assert!(shows_live_question(&permission));
+        assert_eq!(row_label(&permission, "・x", 40), "どれにしますか");
     }
 
     #[test]

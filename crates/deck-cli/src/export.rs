@@ -18,7 +18,9 @@ pub const EXPORT_USAGE: &str =
     "deck-cli export [--project <企画のID>] [--out <ファイル>] [--json] [--server <URL>]
     Idea・閉じた判断待ち・Track・レビューの採点を1つの JSON に書き出し、種類ごとの件数を出す。
     ファイルは既定で今のフォルダの deck-export-<書き出した時刻>.json。あるファイルは上書きしない。
-    --json はファイルに書かず、JSON をそのまま標準出力に出す（--out とは一緒に使えない）。";
+    --json はファイルに書かず、JSON をそのまま標準出力に出す（--out とは一緒に使えない）。
+    --decision-packs は判断の説明パック（decision_explanation_packs、#246）も入れる。サーバーが返した
+    JSON を落とすだけで、ローカルの保管ファイルや権限外の記録は結合しない。";
 
 /// `export` の内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +29,8 @@ pub struct ExportCommand {
     pub project: Option<String>,
     pub out: Option<PathBuf>,
     pub json: bool,
+    /// 判断の説明パックも書き出す（`?decision_packs=true`）。
+    pub decision_packs: bool,
 }
 
 pub fn parse_export(args: &[String], server: Option<String>) -> Result<ExportCommand, CliError> {
@@ -37,7 +41,7 @@ pub fn parse_export(args: &[String], server: Option<String>) -> Result<ExportCom
     if command != "export" {
         return Err(usage("知らないコマンド"));
     }
-    let (rest, json) = args::take_flag(rest, "--json");
+    let (rest, [json, decision_packs]) = args::take_flags(rest, ["--json", "--decision-packs"]);
     let (mut server, mut project, mut out) = (server, None, None);
     args::split(&rest, false, &usage, |name, value| {
         match name {
@@ -56,18 +60,22 @@ pub fn parse_export(args: &[String], server: Option<String>) -> Result<ExportCom
         project,
         out,
         json,
+        decision_packs,
     })
 }
 
 /// 書き出しを取る。本文はサービスが返したまま。
 pub fn fetch_export(cmd: &ExportCommand) -> Result<String, CliError> {
-    let path = match &cmd.project {
-        Some(project) => format!(
-            "{}?project={}",
-            export_paths::EXPORT,
-            percent_encode(project)
-        ),
-        None => export_paths::EXPORT.to_string(),
+    let mut query = Vec::new();
+    if let Some(project) = &cmd.project {
+        query.push(format!("project={}", percent_encode(project)));
+    }
+    if cmd.decision_packs {
+        query.push("decision_packs=true".to_string());
+    }
+    let path = match query.is_empty() {
+        true => export_paths::EXPORT.to_string(),
+        false => format!("{}?{}", export_paths::EXPORT, query.join("&")),
     };
     get_text(&cmd.server, &path)
 }
@@ -194,6 +202,14 @@ mod tests {
         assert!(cmd.json);
         assert!(parse_export(&strings(&["export", "--json", "--out", "a.json"]), None).is_err());
         assert!(parse_export(&strings(&["export", "--days", "3"]), None).is_err());
+        assert!(!cmd.decision_packs);
+        let packs = parse_export(
+            &strings(&["export", "--decision-packs", "--project", "p"]),
+            None,
+        )
+        .unwrap();
+        assert!(packs.decision_packs);
+        assert_eq!(packs.project.as_deref(), Some("p"));
     }
 
     fn sample() -> String {

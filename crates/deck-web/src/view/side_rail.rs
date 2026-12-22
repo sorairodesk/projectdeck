@@ -21,6 +21,8 @@ use crate::{browser, cards, client, route};
 
 /// 欄に出す判断待ちの件数。残りは「判断待ち」のタブで読む。
 const RAIL_ASKS: usize = 5;
+/// 行に出す識別名の最大文字数。
+const RAIL_ASK_CHARS: usize = 120;
 /// 欄に出す出来事の件数。
 const RAIL_EVENTS: usize = 12;
 
@@ -139,7 +141,7 @@ fn RailAttention(shared: Shared) -> impl IntoView {
             <ul class="attention-items">
                 <For
                     each=shown
-                    key=|(item, _)| item.id.clone()
+                    key=|(item, _)| crate::answer::row_key(item)
                     children=move |(item, origin)| view! { <RailAsk item=item origin=origin open=open /> }
                 />
             </ul>
@@ -158,12 +160,21 @@ fn RailAsk(
     origin: String,
     open: RwSignal<Option<AttentionId>>,
 ) -> impl IntoView {
+    // 正式パックの対象（`display.explained`）の行は、問い・推奨をライブの値で出さず識別表示に留める。問い・推奨は
+    // 開いた後のカード（提示版）だけから描く。対象外の行は従来の表示のまま。
     let shown = display(&item);
-    let meta = format!(
-        "{}{origin}・{}",
-        shown.kind_label,
-        cards::ago(item.created_at, now())
-    );
+    let live = crate::answer::shows_live_question(&item);
+    let ago = cards::ago(item.created_at, now());
+    let meta = if live {
+        format!("{}{origin}・{ago}", shown.kind_label)
+    } else {
+        ago
+    };
+    let label = if live {
+        shown.title.clone()
+    } else {
+        crate::answer::row_label(&item, &origin, RAIL_ASK_CHARS)
+    };
     let id = item.id.clone();
     let key = id.0.clone();
     let on = {
@@ -207,8 +218,8 @@ fn RailAsk(
                 on:click=toggle
             >
                 <span class="weak">{meta}</span>
-                <span class="attention-ask">{shown.title}</span>
-                {shown.recommendation.map(|text| view! { <span class="weak">{text}</span> })}
+                <span class="attention-ask">{label}</span>
+                {shown.recommendation.filter(|_| live).map(|text| view! { <span class="weak">{text}</span> })}
             </button>
             {answer}
         </li>

@@ -11,6 +11,7 @@ mod calibration;
 mod claude_account;
 mod cloud;
 mod common;
+mod decision_explanation;
 mod decision_packs;
 mod devices;
 mod dot;

@@ -18,7 +18,7 @@ use deck_api::{AttentionId, AttentionItem, AttentionKind, HeldProject};
 use leptos::prelude::*;
 
 use crate::answer::renotified::{Renotified, pin_first, renotified, renotified_text};
-use crate::answer::{budget_line, held_line};
+use crate::answer::{budget_line, held_line, row_key};
 use crate::cards;
 use crate::client;
 use crate::route;
@@ -96,7 +96,7 @@ pub fn DecisionBand(shared: Shared) -> impl IntoView {
                 <ul class="decision-items">
                     <For
                         each=move || shown.get()
-                        key=|row| row.item.id.clone()
+                        key=|row| row_key(&row.item)
                         children=move |row| view! { <DecisionRow row=row renotify=renotify /> }
                     />
                 </ul>

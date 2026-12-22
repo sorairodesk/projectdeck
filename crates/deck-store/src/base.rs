@@ -663,6 +663,11 @@ pub struct StoreWrite {
     pub moves: Vec<BoardMove>,
     /// 再送の鍵を持つ要求なら、鍵と応答。
     pub response: Option<IdempotentResponse>,
+    /// 判断の説明パック（#246）の厳格範囲の閉鎖のタグ。サーバー側の発行元だけが付ける。区分外の
+    /// 閉鎖には付けない（付いていれば除外して警告し、閉鎖は続ける）。
+    pub attention_closures: Vec<crate::AttentionClosureTag>,
+    /// 判断の説明パックの新規 Open の登録（`dot_ask` の新規質問だけ）。
+    pub attention_enrollments: Vec<crate::AttentionEnrollment>,
 }
 
 /// Track の出所の記録1つ（[`DeckStore::write_with_records`]、#319）。
@@ -710,6 +715,7 @@ pub trait DeckStore:
     + HarnessStore
     + AttentionLimitStore
     + AttentionPressureStore
+    + crate::DecisionExplanationStore
     + Send
 {
     /// 出来事を順に当てはめて記録し、同じトランザクションで列の変更を outbox に積み、再送の鍵と
@@ -726,11 +732,16 @@ pub trait DeckStore:
     fn write(&mut self, at: Timestamp, write: StoreWrite) -> Result<Rev, StoreError>;
     /// [`DeckStore::write`] と同じトランザクションで、Track の出所の記録（[`TrackRecord`]）も書く。
     /// どちらかが失敗したら何も記録しない。
+    ///
+    /// `decision_pack` は、厳格範囲（明示有効化した区分に登録された通常の Open）の人の回答・見送りだけが
+    /// `Some`（#246）。閉鎖・パック・応答の対応・原因を同じトランザクションで確定する。`Some` の不正な
+    /// 添付と、対応しない保存先での正式確定は拒否する。
     fn write_with_records(
         &mut self,
         at: Timestamp,
         write: StoreWrite,
         records: &[TrackRecord],
+        decision_pack: Option<crate::DecisionPackCommit>,
     ) -> Result<Rev, StoreError>;
     /// Track の出所（#319）。作った人の記録がなければ [`TrackActor::Imported`]（GitHub から取り込んだ
     /// Track と、記録を残す前の版で作った Track）。Track があるかは見ない（呼ぶ側が確かめる）。
@@ -837,6 +848,7 @@ pub trait DeckStore:
                 events,
                 moves: Vec::new(),
                 response: Some(IdempotentResponse { key, response }),
+                ..StoreWrite::default()
             },
         )
     }

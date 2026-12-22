@@ -316,6 +316,7 @@ fn permission_attention() -> AttentionItem {
             can_edit: false,
             impact: None,
             missing: Vec::new(),
+            explained: None,
         }),
     }
 }
@@ -357,6 +358,7 @@ fn decision_attention() -> AttentionItem {
             can_edit: false,
             impact: None,
             missing: Vec::new(),
+            explained: None,
         }),
     }
 }

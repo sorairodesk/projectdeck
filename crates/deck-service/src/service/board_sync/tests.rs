@@ -208,6 +208,8 @@ impl Harness {
                     events: vec![DeckEvent::TrackUpdated(track)],
                     moves,
                     response: None,
+
+                    ..StoreWrite::default()
                 },
             )
             .unwrap();

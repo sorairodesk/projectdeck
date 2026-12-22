@@ -616,12 +616,14 @@ impl Service {
             |a| a.ask == ask.question,
             now,
         )?;
-        let session = inner
+        let record = inner
             .store
             .coordinators()?
             .into_iter()
-            .find(|r| &r.id == coordinator)
-            .and_then(|r| r.session);
+            .find(|r| &r.id == coordinator);
+        // 判断の説明パック（#246）の登録の企画：サービスの永続的な関連付けで一意に決まるときだけ。
+        let enroll_project = record.as_ref().and_then(|r| r.project.clone());
+        let session = record.and_then(|r| r.session);
         let Ask {
             question,
             options,
@@ -635,6 +637,7 @@ impl Service {
             risk,
             reversal,
         } = ask;
+        let mut enroll = None;
         let id = match waiting {
             Some(id) => id,
             None => {
@@ -668,12 +671,21 @@ impl Service {
                     reversal,
                     display: None,
                 };
+                // 登録するのは、この新規の Open だけ（既存の Open を再利用するときは登録しない）。
+                if matches!(item.kind, AttentionKind::Decision | AttentionKind::Question)
+                    && let Some(project) = enroll_project
+                {
+                    enroll = Some(super::decision_explanation::EnrollRequest {
+                        id: id.clone(),
+                        project,
+                    });
+                }
                 events.push(DeckEvent::AttentionOpened(item));
                 id
             }
         };
         // 前の質問の失効と新しい質問は、1つのトランザクションで記録する。
-        self.record_all(&mut inner, now, events)?;
+        self.record_all_enrolling(&mut inner, now, events, enroll.as_ref())?;
         Ok(asked_reply(
             &id,
             &superseded,
@@ -729,9 +741,43 @@ impl Service {
 
     /// 閉じた dot の質問の答えを、頼んだ dot に送る。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn deliver_dot_answer(&self, runtime: &mut dyn AgentRuntime, item: &AttentionItem) {
-        let Some(coordinator) = asker(&item.id) else {
-            return;
+        if let Some((coordinator, text)) = self.dot_answer_notice(item) {
+            self.queue_dot_result(runtime, &coordinator, text);
+        }
+    }
+
+    /// 答えの知らせを、宛先の統括 dot の永続の順番待ちに受け付けさせる（判断ID・閉鎖 rev で冪等）。
+    /// 受付と「配信済み」の印は1つのトランザクションなので、再起動をまたいでも欠落も重複もない。
+    /// 知らせが要らない答えは、そのまま配信済みにする。宛先が保存先にいなければ、印を付けずに false
+    /// （未配信のまま残り、定期整理が次の回にやり直す）。受け付けたか、すでに済んでいれば true。
+    pub(super) fn accept_dot_answer(&self, id: &AttentionId, item: &AttentionItem) -> bool {
+        let now = self.clock.now();
+        let Some((coordinator, text)) = self.dot_answer_notice(item) else {
+            return self.mark_delivered(id);
         };
+        if self.coordinator_scope(&coordinator).is_err() {
+            return false;
+        }
+        match lock(&self.inner)
+            .store
+            .accept_answer_delivery(id, &coordinator, &text, now)
+        {
+            Ok(_) => {
+                // 順番待ちから dot へ渡すのは、いつもの取り出し（ターンの終わり・定期整理）が受け持つ。
+                self.queue_dirty
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            }
+            Err(error) => {
+                eprintln!("deck-service: 答えの知らせを受け付けさせられない {id}: {error}");
+                false
+            }
+        }
+    }
+
+    /// 答えの知らせの宛先と本文。知らせが要らない答えは None。
+    fn dot_answer_notice(&self, item: &AttentionItem) -> Option<(CoordinatorId, String)> {
+        let coordinator = asker(&item.id)?;
         let answer = match &item.answer {
             Some(AttentionAnswer::Choice(choice)) => {
                 let picked: Vec<&str> = choice
@@ -766,11 +812,11 @@ impl Service {
                 }
                 _ => "利用者は答えずに閉じました。必要なら、会話で改めて聞いてください。".into(),
             },
-            Some(AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_)) => return,
+            Some(AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_)) => return None,
         };
         let text = match item.resolution {
             // 失効させたのは dot 自身なので、知らせない。
-            Some(AttentionResolution::Superseded) => return,
+            Some(AttentionResolution::Superseded) => return None,
             Some(AttentionResolution::Expired) => format!(
                 "［Deck からの答えの知らせ］あなたが判断待ちに出した質問に、期限までに利用者の答えがありませんでした。\
                  on_timeout に従って Deck が閉じました（利用者が選んだものではありません）。\n質問: {}\n{answer}",
@@ -793,7 +839,7 @@ impl Service {
                 item.ask
             ),
         };
-        self.queue_dot_result(runtime, &coordinator, text);
+        Some((coordinator, text))
     }
 }
 

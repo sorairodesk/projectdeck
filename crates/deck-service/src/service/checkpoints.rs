@@ -312,9 +312,17 @@ pub(super) mod tests {
     use crate::{DefaultModels, Deps, DotSettings, SystemClock};
 
     pub(in crate::service) fn service(home: &Path) -> Service {
+        service_over(home, Box::new(MemoryStore::default()))
+    }
+
+    /// 保存先を指定する版（本物の SQLite で確かめるときに使う）。
+    pub(in crate::service) fn service_over(
+        home: &Path,
+        store: Box<dyn deck_store::DeckStore>,
+    ) -> Service {
         let board = Arc::new(FakeBoard::default());
         Service::new(Deps {
-            store: Box::new(MemoryStore::default()),
+            store,
             runtime: Box::new(FakeAgentRuntime::default()),
             drafter: Arc::new(FakeIdeaDrafter::default()),
             picker: Arc::new(deck_agent::FakeWeeklyPicker::default()),
