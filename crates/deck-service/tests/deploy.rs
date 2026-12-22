@@ -5,7 +5,7 @@ use std::process::Command;
 
 /// 試験が使う道具がそろっているか。そろっていない PC（flock のない macOS など）では飛ばす。
 fn tools_ready() -> bool {
-    ["bash", "git", "python3", "flock", "tar", "timeout"]
+    ["bash", "curl", "git", "python3", "flock", "tar", "timeout"]
         .iter()
         .all(|tool| {
             Command::new("sh")
@@ -17,11 +17,22 @@ fn tools_ready() -> bool {
 
 #[test]
 fn deckctl_agent_sync() {
+    run("agent-sync.sh");
+}
+
+#[test]
+fn deckctl_preview_ports() {
+    run("preview-ports.sh");
+}
+
+fn run(script: &str) {
     if !tools_ready() {
-        eprintln!("bash・git・python3・flock・tar・timeout のどれかがないので飛ばす");
+        eprintln!("bash・curl・git・python3・flock・tar・timeout のどれかがないので飛ばす");
         return;
     }
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/tests/agent-sync.sh");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/tests")
+        .join(script);
     // ハーネスの確かめ（`--harness-check`）には、この試験で作った deck-service を使う。
     let output = Command::new("bash")
         .arg(&script)
