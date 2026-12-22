@@ -2,11 +2,13 @@
 //! 権限の確認は、一覧の行の下でもそのまま答えられる。
 //! 見出し、種類の名前、推奨の案、回答の要約は、サービスが返す `display` を描く。
 //! 「あとで見る」でスヌーズしたものは一覧から外し、下の畳んだ「あとで見る (n)」にまとめる（[`crate::snooze`]）。
+//! 開いて中身が画面に出た1件は「見た」とサービスへ知らせる（[`watch_seen`]、#237・#254）。
 //! 似た判断待ちは組にして並べ、切り替えを入れたときだけ同じ答えを組のほかへも送る（[`forward`]、#270）。
 
 mod decision_band;
 mod forward;
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
@@ -16,10 +18,13 @@ use deck_api::{
 };
 use leptos::prelude::*;
 use wasm_bindgen::JsCast as _;
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
+use web_sys::ResizeObserver;
 
 use crate::attention_context::{Conversation, Links, conversation_of, project_of, related_threads};
 use crate::attention_merge::{self, MergeGroup};
+use crate::attention_seen::SeenGate;
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::explained::ExplainedGate;
@@ -27,10 +32,13 @@ use crate::view::markdown::markdown_view;
 use crate::view::parts::{Chip, ColumnHeading, Loading};
 use crate::view::snooze::{self as snoozing, SnoozeControl, WakeButton};
 use crate::view::time::{now, utc_offset_secs};
-use crate::{answer, cards, client, route, snooze};
+use crate::{answer, browser, cards, client, route, snooze};
 
 /// 一覧の行に出す問いの長さの上限。行はボタンなので Markdown を描かず、記号を外した1行にする。
 const ROW_ASK_CHARS: usize = 120;
+
+/// 問いの頭がこれだけ画面に入ったら、中身が出たとみなす（問いの1行目が読める高さ）。
+const ASK_HEAD_PX: f64 = 24.0;
 
 /// 判断待ち1件に添える画像と動画の数の上限。
 const MAX_CONTEXT_MEDIA: usize = 4;
@@ -190,6 +198,8 @@ pub fn AttentionPage(
     };
     // 最初に開いたときだけ先頭を選ぶ（deck-ui と同じ）。通知から開いたときはその1件を選ぶ。
     let selected = RwSignal::new(focus);
+    // 画面が自分で選んだ1件。利用者が開いたものと分けて、「見た」と数えるのを待つ。
+    let chosen_by_page = StoredValue::new(None::<AttentionId>);
     Effect::new(move |_| {
         if selected.with_untracked(Option::is_none)
             && let Some(first) = entries.with(|e| {
@@ -197,6 +207,7 @@ pub fn AttentionPage(
                     .and_then(|e| e.first().map(|e| e.item.id.clone()))
             })
         {
+            chosen_by_page.set_value(Some(first.clone()));
             selected.set(Some(first));
         }
     });
@@ -266,6 +277,8 @@ pub fn AttentionPage(
             .snapshot
             .with(|s| s.as_ref()?.attention.iter().find(|a| a.id == id).cloned())
     });
+    let detail = NodeRef::<leptos::html::Div>::new();
+    watch_seen(current, chosen_by_page, detail);
 
     view! {
         <Show
@@ -323,7 +336,7 @@ pub fn AttentionPage(
                         <SnoozedList resting=resting selected=selected />
                     </Show>
                 </div>
-                <div class="attention-detail">
+                <div class="attention-detail" node_ref=detail>
                     <HeldNotices snapshot=shared.snapshot />
                     <forward::ForwardReportView />
                     {move || focus_closed.get().map(|()| view! {
@@ -350,6 +363,110 @@ pub fn AttentionPage(
             </div>
         </Show>
     }
+}
+
+thread_local! {
+    /// 今開いている1件と、最近「見た」と知らせたもの。画面を行き来しても送りすぎないよう、アプリが開いて
+    /// いる間ずっと持つ。
+    static SEEN: RefCell<SeenGate> = RefCell::new(SeenGate::default());
+}
+
+/// 右に開いた1件が画面に出たら、「見た」とサービスへ知らせる（#237・#254）。数える決まりは
+/// [`crate::attention_seen`]。送れなくても画面には何も出さず、回答とは別に送るので、回答を待たせない。
+fn watch_seen(
+    current: Memo<Option<AttentionItem>>,
+    chosen_by_page: StoredValue<Option<AttentionId>>,
+    detail: NodeRef<leptos::html::Div>,
+) {
+    let check = move || {
+        if !SEEN.with_borrow(SeenGate::waiting) {
+            return;
+        }
+        let on_screen = detail
+            .try_get_untracked()
+            .flatten()
+            .is_some_and(|detail| ask_on_screen(&detail));
+        let seen = SEEN
+            .with_borrow_mut(|gate| gate.take(browser::is_visible(), on_screen, now().unix_secs()));
+        if let Some(id) = seen {
+            spawn_local(async move {
+                if client::mark_attention_seen(&id).await.is_err() {
+                    SEEN.with_borrow_mut(|gate| gate.failed(&id));
+                }
+            });
+        }
+    };
+    // 中身が書き直されただけ（同じ判断待ち）では、開き直したことにしない。
+    let opened = Memo::new(move |_| current.with(|item| item.as_ref().map(|item| item.id.clone())));
+    Effect::new(move |_| {
+        let id = opened.get();
+        let by_page = chosen_by_page
+            .try_update_value(|chosen| chosen.take_if(|chosen| Some(&*chosen) == id.as_ref()))
+            .flatten()
+            .is_some();
+        SEEN.with_borrow_mut(|gate| gate.open(id, !by_page));
+        // 中身が描かれてから確かめる。
+        request_animation_frame(check);
+    });
+    let touched = move || {
+        SEEN.with_borrow_mut(SeenGate::touched);
+        check();
+    };
+    let moved = window_event_listener(leptos::ev::pointermove, move |_| touched());
+    let pressed = window_event_listener(leptos::ev::pointerdown, move |_| touched());
+    let typed = window_event_listener(leptos::ev::keydown, move |_| touched());
+    let scrolled = window_event_listener(leptos::ev::scroll, move |_| check());
+    let shown = window_event_listener(leptos::ev::visibilitychange, move |_| check());
+    // 操作がなくても中身が替わるとき：正式パックの提示版が届いた、「回答済み」から戻した。欄の高さで気づく。
+    let on_resize = Closure::<dyn FnMut()>::new(check);
+    let observer = ResizeObserver::new(on_resize.as_ref().unchecked_ref()).ok();
+    let watch = StoredValue::new_local(observer.map(|observer| (observer, on_resize)));
+    Effect::new(move |_| {
+        let Some(detail) = detail.get() else {
+            return;
+        };
+        watch.with_value(|watch| {
+            if let Some((observer, _)) = watch {
+                observer.disconnect();
+                observer.observe(&detail);
+            }
+        });
+    });
+    on_cleanup(move || {
+        watch.try_update_value(|watch| {
+            if let Some((observer, _)) = watch.take() {
+                observer.disconnect();
+            }
+        });
+        moved.remove();
+        pressed.remove();
+        typed.remove();
+        scrolled.remove();
+        shown.remove();
+        SEEN.with_borrow_mut(|gate| gate.open(None, false));
+    });
+}
+
+/// 右に開いた判断待ちの問いの頭が、画面の中に出ているか。正式パックの提示版を取っている間と、取れなかった
+/// ときのカードには問いがないので、中身が出たことにしない。狭い画面では、下のタブに隠れる分を除く。
+fn ask_on_screen(detail: &web_sys::Element) -> bool {
+    let Ok(Some(ask)) = detail.query_selector(".attention-card .attention-ask") else {
+        return false;
+    };
+    let height = window()
+        .inner_height()
+        .ok()
+        .and_then(|height| height.as_f64())
+        .unwrap_or_default();
+    let bottom = document()
+        .query_selector(r#"[data-ui="tab-bar"]"#)
+        .ok()
+        .flatten()
+        .map(|bar| bar.get_bounding_client_rect())
+        .filter(|bar| bar.height() > 0.0)
+        .map_or(height, |bar| bar.top().min(height));
+    let rect = ask.get_bounding_client_rect();
+    rect.height() > 0.0 && rect.bottom() > 0.0 && rect.top() + ASK_HEAD_PX <= bottom
 }
 
 /// 答えた判断待ちが消えたあと（または組から外したあと）、焦点が落ちていれば（文書の頭か、なにもない）、
