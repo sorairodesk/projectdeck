@@ -197,7 +197,11 @@ async fn sessions_from_the_previous_run_resume_the_same_conversation() {
     assert_eq!(spec.start, StartFrom::Resume(id.clone()));
     assert_eq!(spec.role, SessionRole::Work);
     assert_eq!(spec.model.as_deref(), Some("opus"));
-    assert!(spec.allowed_tools.iter().any(|t| t == "Bash(cargo:*)"));
+    assert!(
+        spec.allowed_tools
+            .iter()
+            .any(|t| t == "Bash(cargo build:*)")
+    );
     assert_eq!(h.sent_to(&id), ["続きをお願い"]);
 }
 
