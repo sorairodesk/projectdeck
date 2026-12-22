@@ -105,7 +105,7 @@ loopback の外で待ち受けるときは、API のトークンが要ります�
 
 - ブランチは `main` / `develop` / 作業ブランチの3層です。作業ブランチは develop から切り、PR で develop へ入れます。develop で動作確認が取れたものを main へ上げます
 - フォーマットは rustfmt（設定はリポジトリ直下の `rustfmt.toml`）で統一し、CI でチェックします
-- CI（GitHub Actions）ではフォーマットチェック、ドキュメントのビルド確認、Clippy、テスト、依存の脆弱性チェック、カバレッジ計測（PR では省き、develop / main で回します）、deck-api・deck-pick・deck-ui・deck-web の WASM ビルド確認と、deck-pick・deck-ui・deck-web の WASM 向けの試験込み Clippy、Swift の型の照合と iPhone・Mac のアプリのビルドが走ります。PR では、変えた所に関わるものだけを回します（[docs/github.md](docs/github.md)）。必須のチェックが通らないと develop / main へは入れません。develop 向けの PR は、必須のチェックが通ると自動で merge されます
+- CI（GitHub Actions）ではフォーマットチェック、ドキュメントのビルド確認、Clippy、テスト、依存の脆弱性チェック、カバレッジ計測（PR では省き、develop / main で回します）、deck-api の WASM ビルド確認と、deck-pick・deck-ui・deck-web の WASM 向けの試験込み Clippy（ビルド確認を含みます）、Swift の型の照合と iPhone・Mac のアプリのビルドが走ります。PR では、変えた所に関わるものだけを回します（[docs/github.md](docs/github.md)）。必須のチェックが通らないと develop / main へは入れません。develop 向けの PR は、必須のチェックが通ると自動で merge されます
 - release のビルドは毎日1回、定期の CI で確かめます。Actions は commit の SHA に固定し、版の更新は Dependabot が PR で出します
 
 ```bash
