@@ -2,9 +2,13 @@ name: A11y browser
 
 # 画面（deck-web）をブラウザで開き、axe-core で主な画面を検査する（#220）。ソースを読むだけの検査
 # （crates/deck-web/tests/a11y.rs、PR の CI で回る）では分からない、描いたあとの色の差や名前を見る。
-# 画面の debug のビルドと見本のサーバーを作るので数分かかる。PR を待たせないように、PR では
-# この検査そのものを変えたときだけ回し、ふだんは develop に入ったあとに回す。必須のチェックではない
-# （落ちたら、新しい違反を直す）。台本と表は crates/deck-web/a11y-browser/ にある。
+# 画面の debug のビルドと見本のサーバーを作るので6分ほどかかる。画面（deck-web）を変えた PR と、develop に
+# 入ったあとに回す。画面だけを変えた PR で回していなかったとき、#779 で落ちたのに気づけなかった（#790）。
+# 順番待ちを増やさないよう、Draft の PR では、この検査そのものを変えたときだけ回す（scope の job）。Draft を
+# 外すと回る。Draft のまま確かめたいときは、手動（workflow_dispatch）でブランチを選んで回す。
+# 必須のチェックではなく、必須のチェックは Draft のうちに通っていることが多いので、たいていこれを待たずに
+# 入る。壊れは develop に入ったあとの実行で見つけて知らせる（develop-red）。先に確かめたい PR は、手動で回す。
+# 台本と表は crates/deck-web/a11y-browser/ にある。
 # 同じ headless Chrome で、起動の速さも測る（startup の job、startup.mjs）。本番と同じ release の分けた
 # WASM を作り、見本のデータの #/ が描けるまでの時間と、最初に読む量を表にして実行の要約に出す。
 # 数を出すだけで、遅くても失敗にしない。本番の画面から集めた実測（#243、#/perf）と並べて見る。
@@ -12,16 +16,13 @@ name: A11y browser
 # 同じ流れで、焦点の止まった所ごとの読み上げ（役割・名前・状態）も確かめる（a11y-speech-baseline.txt、#220）。
 # 見本のデータ（--sample）の見本のサーバーを別に立てる。結果は実行の要約に表で出す。
 # startup の job は、本番と同じビルドで遅れて読む画面を直接開き、分けた部品が読めて描けるかも見る（lazy.mjs）。
-# 本番と同じく wasm-opt（binaryen）をかけるので、build.sh を変えた PR でも回す。
+# 本番と同じく wasm-opt（binaryen）をかける。PR では、build.sh かこの検査そのものを変えたときだけ回す。
 on:
   workflow_dispatch:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
     paths:
-      - crates/deck-web/a11y-browser/**
-      - crates/deck-web/a11y-browser-baseline.txt
-      - crates/deck-web/a11y-keyboard-baseline.txt
-      - crates/deck-web/a11y-speech-baseline.txt
-      - crates/deck-web/build.sh
+      - crates/deck-web/**
       - .github/workflows/a11y-browser.yml
   push:
     branches: [develop]
@@ -35,11 +36,46 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('a11y-browser-pr-{0}', github.event.pull_request.number) || 'a11y-browser-develop' }}
-  cancel-in-progress: true
+  group: ${{ github.event_name == 'pull_request' && format('a11y-browser-pr-{0}', github.event.pull_request.number) || format('a11y-browser-{0}', github.ref) }}
+  # develop では止めない。続けて入っても、走っているものは終わらせ、待つのは最新の1つだけにする。
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # どの job を回すかを、PR が変えたファイルと Draft かどうかで決める。PR 以外では両方回す。
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      axe: ${{ steps.pick.outputs.axe }}
+      startup: ${{ steps.pick.outputs.startup }}
+    steps:
+      # PR では merge したあとの commit が来る。1つ目の親（取り込み先）との差が、PR の変えたもの。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: 回す job を決める
+        id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          axe=true
+          startup=true
+          if [ "$EVENT" = pull_request ]; then
+            changed="$(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)"
+            own='^(crates/deck-web/(a11y-browser/|a11y-(browser|keyboard|speech)-baseline\.txt$|build\.sh$)|\.github/workflows/a11y-browser\.yml$)'
+            if ! grep -qE "$own" <<< "$changed"; then
+              startup=false
+              if [ "$DRAFT" = true ]; then axe=false; fi
+            fi
+          fi
+          echo "axe=$axe startup=$startup"
+          echo "axe=$axe" >> "$GITHUB_OUTPUT"
+          echo "startup=$startup" >> "$GITHUB_OUTPUT"
+
   axe:
+    needs: scope
+    if: ${{ needs.scope.outputs.axe == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -103,6 +139,8 @@ jobs:
           if-no-files-found: ignore
 
   startup:
+    needs: scope
+    if: ${{ needs.scope.outputs.startup == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -179,3 +217,24 @@ jobs:
             crates/deck-web/a11y-browser/startup.txt
             crates/deck-web/a11y-browser/lazy.txt
           if-no-files-found: ignore
+
+  # develop で落ちたら、最後に緑だったあとに入った PR にコメントで知らせる（develop_ci.py の report）。
+  develop-red:
+    needs: [axe, startup]
+    # 時間切れの job は、失敗でなく cancelled になる（実行ごと止めたときは cancelled() が真なので知らせない）。
+    if: ${{ !cancelled() && (failure() || contains(needs.*.result, 'cancelled')) && github.ref == 'refs/heads/develop' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 緑のあとに入った PR に知らせる
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.run_id }}
+        run: python3 .github/scripts/develop_ci.py report --workflow a11y-browser.yml --run-id "$RUN"
