@@ -46,6 +46,7 @@ mod perf;
 mod progress;
 mod redact;
 mod service;
+mod terminal;
 mod tunnel;
 mod view;
 mod web;
@@ -91,11 +92,13 @@ pub use otel::{
     AGENT_TRACES_OFF_FILE, TraceReceiver, agent_traces_enabled, new_trace_secret, trace_router,
 };
 pub use service::IdeaJudging;
+// 企画のアイコンの提案（service/icon_suggest.rs）。
 pub use service::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
     CloudReads, CommandLauncher, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo, RunningRelease,
     SecondReview, Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
 };
+pub use service::{IconSuggest, RepoAbout};
 // ハーネスの作業の追記・プラグイン・権限のモードを起動の設定に重ねる（deck-eval も使う）。
 pub use service::apply_work_harness;
 pub use service::{

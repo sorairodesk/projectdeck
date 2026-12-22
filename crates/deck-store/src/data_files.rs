@@ -115,6 +115,9 @@ pub const NOT_COPIED: &[&str] = &[
     "ssh",
     // `deck-service --agent-check` の使い捨ての作業フォルダ。
     "agent-check",
+    // Claude のアカウントの枠切れの記録（#683）。なくしても、全部使えるものとして始め、次の枠切れで
+    // 書き直す。
+    "claude-account-limits.json",
 ];
 
 /// 名前が SQLite の横のファイルか、書きかけの一時フォルダか。

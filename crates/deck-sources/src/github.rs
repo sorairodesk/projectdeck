@@ -303,12 +303,14 @@ pub(crate) fn column_from_status(status: &str) -> Result<Column, SourceError> {
 }
 
 /// `priority:0/1/2/3/4` を優先度にし、残りのラベルをタグにする。複数あれば高いほうを採る。
-/// 範囲外（`priority:5` など）は優先度にせずタグのまま残す。
+/// 範囲外（`priority:5` など）と、この版ではまだ付けない値（[`Priority::WRITABLE`] にない
+/// `priority:0`・`priority:4`）は、優先度にせずタグのまま残す。
 fn priority_and_tags(labels: &[Label]) -> (Option<Priority>, Vec<Tag>) {
     let mut priority: Option<Priority> = None;
     let mut tags = Vec::new();
     for label in labels {
-        let Some(found) = Priority::from_github_label(&label.name) else {
+        let Some(found) = Priority::from_github_label(&label.name).filter(|p| p.is_writable())
+        else {
             tags.push(Tag(label.name.clone()));
             continue;
         };

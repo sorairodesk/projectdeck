@@ -47,6 +47,7 @@ mod decision_explanation;
 mod devices;
 mod dot;
 mod export;
+mod icon_suggest;
 mod idea_judgments;
 mod ideas;
 mod mcp_scopes;
@@ -61,6 +62,7 @@ mod settings;
 mod state;
 mod threads;
 mod time_use;
+mod track_places;
 mod track_provenance;
 mod tracks;
 mod ui_pick;
@@ -177,6 +179,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(measurement::routes())
         .merge(idea_judgments::routes())
         .merge(export::routes())
+        .merge(icon_suggest::routes())
         .merge(decision_explanation::routes())
         .merge(mcp_usage_routes())
         .merge(mcp_scopes::routes())
@@ -185,6 +188,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(run_tally::routes())
         .merge(calibration_stats::routes())
         .merge(track_provenance::routes())
+        .merge(track_places::routes())
         .merge(perf_routes())
         .merge(drain_routes())
         .merge(auth::routes())

@@ -614,21 +614,18 @@ pub fn with_track_kind(tags: &[Tag], kind: Option<&str>) -> Vec<Tag> {
     next
 }
 
-/// 狭い画面の列の切り替え（タブ）で、キーを押したとき焦点を移す先のタブの位置（#706）。
-/// WAI-ARIA のタブの型（<https://www.w3.org/WAI/ARIA/apg/patterns/tabs/>）のとおり、→・← で隣へ
-/// （端では反対の端へ）、Home・End で最初・最後へ。ほかのキーとタブのない組は `None`。
-pub fn tab_key_target(key: &str, at: usize, len: usize) -> Option<usize> {
-    if len == 0 {
-        return None;
-    }
-    let at = at.min(len - 1);
-    match key {
-        "ArrowRight" => Some((at + 1) % len),
-        "ArrowLeft" => Some((at + len - 1) % len),
-        "Home" => Some(0),
-        "End" => Some(len - 1),
-        _ => None,
-    }
+/// 狭い画面の看板を左右にスワイプしたとき、次に開く列（`delta` は右の列へ 1、左の列へ -1）。
+/// 端では動かない。全部畳んでいるときは、画面を開いたときと同じ WIP から開く。
+pub fn swipe_column(columns: &[Column], open: Option<Column>, delta: isize) -> Option<Column> {
+    let Some(open) = open else {
+        return Some(Column::InProgress);
+    };
+    let at = columns.iter().position(|c| *c == open).unwrap_or(0);
+    let last = columns.len().saturating_sub(1);
+    columns
+        .get(at.saturating_add_signed(delta).min(last))
+        .copied()
+        .or(Some(open))
 }
 
 /// Track の出所（#319）を取る口のパス（`GET /v2/track-provenance?track=…`）。
@@ -1744,6 +1741,7 @@ mod tests {
             judgment: Some("CI 待ちの PR と同じファイルを触る".into()),
             entry: None,
             message: Some("説明".into()),
+            text_print: None,
             started_at: at(),
             updated_at: Timestamp::from_unix_secs(secs).unwrap(),
         }
@@ -2158,16 +2156,20 @@ mod tests {
     }
 
     #[test]
-    fn tab_keys_move_round_the_column_switch() {
-        assert_eq!(tab_key_target("ArrowRight", 0, 3), Some(1));
-        // 端では反対の端へ。
-        assert_eq!(tab_key_target("ArrowRight", 2, 3), Some(0));
-        assert_eq!(tab_key_target("ArrowLeft", 0, 3), Some(2));
-        assert_eq!(tab_key_target("Home", 2, 5), Some(0));
-        assert_eq!(tab_key_target("End", 0, 5), Some(4));
-        // ほかのキーは焦点を動かさない（Enter・Space は押した列を出す）。
-        assert_eq!(tab_key_target("Enter", 1, 3), None);
-        assert_eq!(tab_key_target("ArrowRight", 0, 0), None);
+    fn swipe_moves_the_open_column_and_stops_at_the_ends() {
+        let columns = [Column::Todo, Column::InProgress, Column::Preview];
+        let swipe = |open, delta| swipe_column(&columns, open, delta);
+        assert_eq!(swipe(Some(Column::InProgress), 1), Some(Column::Preview));
+        assert_eq!(swipe(Some(Column::InProgress), -1), Some(Column::Todo));
+        // 端では動かない。
+        assert_eq!(swipe(Some(Column::Preview), 1), Some(Column::Preview));
+        assert_eq!(swipe(Some(Column::Todo), -1), Some(Column::Todo));
+        // 全部畳んでいるときは WIP から開く。
+        assert_eq!(swipe(None, 1), Some(Column::InProgress));
+        assert_eq!(swipe(None, -1), Some(Column::InProgress));
+        // 並びにない列・空の並びでも壊れない。
+        assert_eq!(swipe(Some(Column::Done), 1), Some(Column::InProgress));
+        assert_eq!(swipe_column(&[], Some(Column::Todo), 1), Some(Column::Todo));
     }
 
     #[test]

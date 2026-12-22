@@ -12,10 +12,14 @@ name: auto-merge
 # 自動マージを外す。宣言を外したら有効にし直す。大文字小文字は区別しない（式の比べ方がそうなっている）。
 # deck-service のマージキューと追いつかせ（`service/merge_queue/rules.rs` の `is_wip_title`）も同じ頭を
 # 見るので、変えるときは両方を直す。題は式の中だけで比べ、シェルには渡さない。
+#
+# merge のコミットの本文は、いつも渡す（.github/scripts/auto_merge.py と squash_message.py）。渡さないと、GitHub が PR のコミットの
+# 作者を `Co-authored-by:` として足し、エージェントの署名が develop に残る。ほかの所（レーンなど）が本文なしで
+# 有効にしたとき（auto_merge_enabled）と、有効なまま push があったとき（synchronize）は、本文を付け直す。
 on:
   pull_request:
     branches: [develop]
-    types: [opened, reopened, ready_for_review, labeled, unlabeled, edited]
+    types: [opened, reopened, ready_for_review, labeled, unlabeled, edited, synchronize, auto_merge_enabled]
 
 permissions:
   contents: write
@@ -25,6 +29,8 @@ permissions:
 concurrency:
   group: auto-merge-${{ github.event.pull_request.number }}
   cancel-in-progress: false
+  # 待っている実行を、新しい実行で消さない（`hold` を外す・付けるの実行が、続く push で消えないように）。
+  queue: max
 
 jobs:
   enable:
@@ -32,7 +38,11 @@ jobs:
       (
         contains(fromJSON('["opened","reopened","ready_for_review"]'), github.event.action) ||
         (github.event.action == 'unlabeled' && github.event.label.name == 'hold') ||
-        (github.event.action == 'edited' && github.event.changes.title.from != '')
+        (github.event.action == 'edited' && github.event.changes.title.from != '') ||
+        (
+          contains(fromJSON('["synchronize","auto_merge_enabled"]'), github.event.action) &&
+          github.event.pull_request.auto_merge != null
+        )
       ) &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -48,11 +58,16 @@ jobs:
       )
     runs-on: ubuntu-latest
     steps:
-      - name: 自動マージを有効にする
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 上の if は出来事が起きたときの様子。走り出すまで待つことがあるので、中で今の様子を読み直して決める。
+      - name: 自動マージを整える
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-        run: gh pr merge --auto --squash "$PR_URL"
+          ACTION: ${{ github.event.action }}
+          PR: ${{ github.event.pull_request.number }}
+        run: python3 .github/scripts/auto_merge.py "$PR" --action "$ACTION"
 
   hold:
     if: >-
@@ -73,9 +88,13 @@ jobs:
       )
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 今も「まだ入れない」なら外す。走り出すまでに宣言が外されていたら、外さない。labeled を渡すと、
+      # 有効でない PR を有効にすることはない（この job は作者の許可リストを見ていないため）。
       - name: 自動マージを外す
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-        # 有効になっていなければ gh は失敗するが、外れているのと同じなので通す。
-        run: gh pr merge --disable-auto "$PR_URL" || true
+          PR: ${{ github.event.pull_request.number }}
+        run: python3 .github/scripts/auto_merge.py "$PR" --action labeled
