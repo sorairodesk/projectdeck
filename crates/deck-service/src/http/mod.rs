@@ -52,6 +52,7 @@ mod ideas;
 mod mcp_scopes;
 mod measurement;
 mod merge_queue;
+mod preview;
 mod projects;
 mod reports;
 mod run_tally;
@@ -186,6 +187,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(run_tally::routes())
         .merge(calibration_stats::routes())
         .merge(track_provenance::routes())
+        .merge(preview::routes())
         .merge(track_places::routes())
         .merge(perf_routes())
         .merge(drain_routes())
