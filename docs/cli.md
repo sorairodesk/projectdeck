@@ -181,7 +181,7 @@ deck-cli measurement results [--track <Track の ID>]   # 残した結果と判�
 - **捨てる：** 式を満たさない。誤差の幅を超えていない・目標に届いていない、の理由も残す。
 - **人が決める：** 式では決められない。契約が付いていない、契約を決める（付け直す）前に計っている、値の数が契約の seed の数と違う、のどれか。
 
-判定は記録だけで、コードや Track には何もしません。「人が決める」も今は一覧に出すだけで、判断待ちにはなりません。同じ結果は、画面の作業の詳細と Idea の詳細の「計測の契約」を開いたときにも新しい順に出し、[書き出し](export.md)にも入ります。結果には残したときの契約の写しが付くので、あとで契約を変えても外しても、前の結果と判定は変わりません。同じ候補を計り直したら、別の結果として並びます。計った時刻は `--measured-at`（省けば今）、計った人は送った側の申告です。記録は `<data_dir>/measurement-results.jsonl` に1件1行で足します（合わせて 8 MB まで。超えたら断り、古い結果は消しません）。Idea から Track に写った契約は、写した時刻が決めた時刻になるので、それより前の `--measured-at` を付けた結果は「人が決める」になります。
+判定は記録だけで、コードや Track には何もしません。「人が決める」は、採るか捨てるかを聞く判断待ちに出します（期限なし。推す案は付けない）。答えは結果に添えて出し（`ask`）、判定の「人が決める」は変えません。同じ候補を計り直すと、前の結果の判断待ちは失効します。答えも記録だけなので、窓口（Duet・Muse）からも答えられます。判断待ちに出せなかったときは、結果を残したまま失敗を返すので、同じ `--key` で送り直すと判断待ちだけを出し直します。同じ結果は、画面の作業の詳細と Idea の詳細の「計測の契約」を開いたときにも新しい順に出し、[書き出し](export.md)にも入ります。結果には残したときの契約の写しが付くので、あとで契約を変えても外しても、前の結果と判定は変わりません。同じ候補を計り直したら、別の結果として並びます。計った時刻は `--measured-at`（省けば今）、計った人は送った側の申告です。記録は `<data_dir>/measurement-results.jsonl` に1件1行で足します（合わせて 8 MB まで。超えたら断り、古い結果は消しません）。Idea から Track に写った契約は、写した時刻が決めた時刻になるので、それより前の `--measured-at` を付けた結果は「人が決める」になります。
 
 ## マージキュー（queue）
 
@@ -347,7 +347,7 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 | `time-use` | `TimeUseReport` | `since`・`until`・`project`・`rows`（`track`・`project`・`title`・`todo_secs`・`in_progress_secs`・`preview_secs`・`blocked_secs`・`waiting_secs`・`attention_opened`）・`decisions`（`attention`・`project`・`track`・`ask`・`first_seen_at`・`answered_at`・`human_secs`）・`decisions_unknown` |
 | `measurement list` | `MeasurementContractList` | `items`（`target`・`contract`・`fixed_at`） |
 | `measurement set` | 付けた `AttachedMeasurement` | `target`・`contract`・`fixed_at` |
-| `measurement record` | 残した `MeasurementResult` | `target`・`candidate`・`samples`・`value`（平均）・`measured_at`・`measured_by`・`recorded_at`・`contract`（そのときの `AttachedMeasurement`）・`verdict`（`accept`・`reject`・`exception`）・`reasons` |
+| `measurement record` | 残した `MeasurementResult` | `target`・`candidate`・`samples`・`value`（平均）・`measured_at`・`measured_by`・`recorded_at`・`contract`（そのときの `AttachedMeasurement`）・`verdict`（`accept`・`reject`・`exception`）・`reasons`・`ask`（`results` だけ。`exception` を聞いた判断待ちの `attention`・`status` と、答えの `decided`・`resolved_at`） |
 | `measurement results` | `MeasurementResultList` | `items`（同上）・`unreadable` |
 | `queue list` | `MergeQueueEntry` の配列（並べた順） | `id`・`project`・`pr`・`title`・`base`・`state`・`position`・`updated_at`・`message` |
 | `queue move`・`queue remove` | 動かした・外した `MergeQueueEntry` | 同上 |

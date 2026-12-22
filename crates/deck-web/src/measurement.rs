@@ -9,9 +9,9 @@
 //! 残すときに付けたものをそのまま出し、画面では付け直さない。
 
 use deck_api::{
-    AcceptRule, AttachedMeasurement, MEASUREMENT_FORBIDDEN_MAX, MeasuredBy, MeasurementContract,
-    MeasurementResult, MeasurementResultList, MeasurementTarget, MeasurementVerdict,
-    MetricDirection, measurement_paths, percent_encode,
+    AcceptRule, AttachedMeasurement, AttentionStatus, MEASUREMENT_FORBIDDEN_MAX, MeasuredBy,
+    MeasurementContract, MeasurementResult, MeasurementResultList, MeasurementTarget,
+    MeasurementVerdict, MetricDirection, measurement_paths, percent_encode,
 };
 
 /// 採る条件の選び肢（値・画面の名前）。
@@ -219,11 +219,30 @@ pub fn verdict_label(verdict: MeasurementVerdict) -> (&'static str, &'static str
     }
 }
 
-/// 結果の1件の行のクラス。「人が決める」だけ、太い線と太字にする（`style/080-works-tracks.css`）。
-pub fn result_class(verdict: MeasurementVerdict) -> &'static str {
-    match verdict {
-        MeasurementVerdict::Exception => "measurement-result undecided",
-        MeasurementVerdict::Accept | MeasurementVerdict::Reject => "measurement-result",
+/// 結果の1件の行のクラス。まだ決めていない「人が決める」だけ、太い線と太字にする
+/// （`style/080-works-tracks.css`）。
+pub fn result_class(result: &MeasurementResult) -> &'static str {
+    let waiting = |status| status == AttentionStatus::Open;
+    // 判断待ちを出す前の版が残した結果は、答えが分からないので、決めていないものとして出す。
+    let undecided = result.verdict == MeasurementVerdict::Exception
+        && result.ask.as_ref().is_none_or(|ask| waiting(ask.status));
+    match undecided {
+        true => "measurement-result undecided",
+        false => "measurement-result",
+    }
+}
+
+/// 「人が決める」への利用者の答えの行。`resolved_at` は画面の時間帯で書いた、答えた時刻。答えを待って
+/// いる間と、判断待ちに出していない結果にはない。
+pub fn answer_line(result: &MeasurementResult, resolved_at: &str) -> Option<String> {
+    let ask = result.ask.as_ref()?;
+    match (ask.status, ask.decided) {
+        (AttentionStatus::Open, _) => None,
+        (_, Some(verdict)) => Some(format!(
+            "あなたの答え：{}（{resolved_at}）",
+            verdict_label(verdict).1
+        )),
+        (_, None) => Some("判断待ちは、答えないまま閉じた".to_owned()),
     }
 }
 
@@ -351,7 +370,9 @@ fn changed_terms(then: &MeasurementContract, now: &MeasurementContract) -> Vec<S
 
 #[cfg(test)]
 mod tests {
-    use deck_api::{IdeaId, MeasurementGap, MeasurementReason, Timestamp, TrackId};
+    use deck_api::{
+        AttentionId, IdeaId, MeasurementAsk, MeasurementGap, MeasurementReason, Timestamp, TrackId,
+    };
 
     use super::*;
 
@@ -471,6 +492,7 @@ mod tests {
             contract: Some(attached(filled().contract().unwrap(), 10)),
             verdict: MeasurementVerdict::Accept,
             reasons: vec![],
+            ask: None,
         }
     }
 
@@ -491,10 +513,46 @@ mod tests {
             ("！", "人が決める")
         );
         // 太い線と太字は「人が決める」だけ。
-        let undecided = |verdict| result_class(verdict).contains("undecided");
+        let undecided = |verdict| {
+            let result = MeasurementResult {
+                verdict,
+                ..accepted("a", 20)
+            };
+            result_class(&result).contains("undecided")
+        };
         assert!(undecided(MeasurementVerdict::Exception));
         assert!(!undecided(MeasurementVerdict::Accept));
         assert!(!undecided(MeasurementVerdict::Reject));
+    }
+
+    #[test]
+    fn an_answered_exception_shows_the_answer_and_loses_the_mark() {
+        let asked = |status, decided| MeasurementResult {
+            verdict: MeasurementVerdict::Exception,
+            ask: Some(MeasurementAsk {
+                attention: AttentionId("measurement:1".into()),
+                status,
+                decided,
+                resolved_at: None,
+            }),
+            ..accepted("a", 20)
+        };
+        let open = asked(AttentionStatus::Open, None);
+        assert_eq!(answer_line(&open, ""), None);
+        assert!(result_class(&open).contains("undecided"));
+        let answered = asked(AttentionStatus::Answered, Some(MeasurementVerdict::Reject));
+        assert_eq!(
+            answer_line(&answered, "12/22 20:00").unwrap(),
+            "あなたの答え：捨てる（12/22 20:00）"
+        );
+        assert!(!result_class(&answered).contains("undecided"));
+        let closed = asked(AttentionStatus::Dismissed, None);
+        assert_eq!(
+            answer_line(&closed, "").unwrap(),
+            "判断待ちは、答えないまま閉じた"
+        );
+        assert!(!result_class(&closed).contains("undecided"));
+        assert_eq!(answer_line(&accepted("a", 20), ""), None);
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! [`Service::carry_idea_contracts`]）。決めた時刻は写した時刻にする（写す前の候補の結果を数えないため）。
 //! 写したことはファイルに残し、一度写したら、Idea の契約が変わっても、Track の契約を外しても写し直さない。
 //!
-//! 候補ごとの結果は別のファイルに残す（[`results`]）。
+//! 候補ごとの結果は別のファイルに残し（[`results`]）、「人が決める」は判断待ちに出す（[`ask`]）。
 
 use std::path::{Path, PathBuf};
 
@@ -22,7 +22,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{Service, internal, invalid, lock, not_found};
 
+mod ask;
 mod results;
+pub(super) use ask::{check_measurement_answer, is_measurement_ask};
 
 /// 保存するファイルの名前（データのフォルダの中）。
 pub(super) const MEASUREMENT_FILE: &str = "measurement-contracts.json";
