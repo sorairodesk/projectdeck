@@ -342,9 +342,7 @@ fn VerdictSection(
 #[component]
 fn JudgedIdea(panel: Panel, row: JudgedRow) -> impl IntoView {
     let JudgedRow { row, slide } = row;
-    let Some(judgment) = row.judgment else {
-        return None;
-    };
+    let judgment = row.judgment?;
     let id = slide.id.clone();
     let row_key = id.clone();
     let (href, target) = if slide.external {
