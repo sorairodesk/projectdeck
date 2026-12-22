@@ -441,7 +441,7 @@ mod strict {
         assert_eq!(f.h.service.rev(), settled);
     }
 
-    /// 区分を変えると、生の購読者に企画の更新と Gap が届き、画面が状態を取り直せる。Gap には id を付けない。
+    /// 区分を変えると、生の購読者に Gap、企画の更新の順に届き、画面が状態を取り直せる。Gap には id を付けない。
     #[tokio::test(flavor = "multi_thread")]
     async fn changing_a_scope_sends_a_gap_to_live_subscribers() {
         let f = fixture().await;
@@ -450,27 +450,118 @@ mod strict {
             f.h.get(&format!("/v2/events?since={since}"))
                 .await
                 .into_body();
-        // 購読が済んだことを、最初の出来事が届くことで確かめる（Gap は流すだけで、あとからは取れない）。
+        // 購読が済んだことを、最初の出来事が届くことで確かめる（生の Gap は流すだけで、記録されない）。
         let signal = f.ask("購読の合図").await;
         let _ = opened_with_mark(&mut events, &signal).await;
         enable(&f).await;
-        let mut saw_project = false;
+        let mut saw_gap = false;
         loop {
             let text = chunk(&mut events).await;
             match envelope(&text).event {
-                DeckEvent::ProjectUpdated(project) if project.id.0 == "p" => saw_project = true,
+                DeckEvent::ProjectUpdated(project) if project.id.0 == "p" => {
+                    assert!(saw_gap, "Gap のあとに企画の更新");
+                    break;
+                }
                 DeckEvent::Gap(gap) => {
-                    assert!(saw_project, "企画の更新のあとに Gap");
                     assert!(
                         !text.lines().any(|line| line.starts_with("id:")),
                         "Gap には id を付けない: {text}"
                     );
                     assert!(!gap.reason.is_empty());
-                    break;
+                    saw_gap = true;
                 }
                 _ => {}
             }
         }
+    }
+
+    fn replayed(f: &Fixture, since: Rev) -> Vec<DeckEvent> {
+        f.h.service
+            .subscribe(Some(since))
+            .unwrap()
+            .backlog
+            .into_iter()
+            .map(|envelope| envelope.event)
+            .collect()
+    }
+
+    /// 購読を切っている間に区分が変わったら、古い版からの再購読には Gap だけを返す（企画の更新だけを
+    /// 受けて版が進み、古い印が残ることがない）。変更のあとに取り直した状態からなら、Gap は来ない。
+    #[tokio::test]
+    async fn a_resubscription_from_before_a_scope_change_gets_only_a_gap() {
+        let f = fixture().await;
+        for (enabled, revision) in [(true, 0), (false, 1), (true, 2)] {
+            let since = f.h.state().await.rev;
+            let response = f
+                .put_scopes(vec![("ordinary_answer_attention", enabled, revision)])
+                .await;
+            assert!(response.status().is_success());
+            let refetched = f.h.state().await.rev;
+            f.ask(&format!("変更 {revision} のあとの問い")).await;
+
+            let events = replayed(&f, since);
+            assert!(
+                matches!(events.as_slice(), [DeckEvent::Gap(gap)] if gap.since == since),
+                "{enabled} にしたあと、古い版から: {events:?}"
+            );
+            let events = replayed(&f, refetched);
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, DeckEvent::AttentionOpened(_)))
+                    && !events.iter().any(|e| matches!(e, DeckEvent::Gap(_))),
+                "{enabled} にしたあと、取り直した版から: {events:?}"
+            );
+        }
+    }
+
+    /// 変化のない更新のあとでは、古い版からの再購読にも Gap は来ない。
+    #[tokio::test]
+    async fn a_resubscription_after_an_unchanged_update_gets_the_events() {
+        let f = fixture().await;
+        enable(&f).await;
+        let since = f.h.state().await.rev;
+        f.ask("変化のない更新の前の問い").await;
+        let response = f
+            .put_scopes(vec![("ordinary_answer_attention", true, 1)])
+            .await;
+        assert!(response.status().is_success());
+        let events = replayed(&f, since);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, DeckEvent::AttentionOpened(_)))
+                && !events.iter().any(|e| matches!(e, DeckEvent::Gap(_))),
+            "{events:?}"
+        );
+    }
+
+    /// 同じことを HTTP（SSE）で確かめる。再購読の最初の1件が Gap で、id は付かない。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_reopened_after_a_scope_change_starts_with_a_gap_without_an_id() {
+        let f = fixture().await;
+        enable(&f).await;
+        let id = f.ask("切れる前に見えていた問い").await;
+        let state = f.h.state().await;
+        assert_eq!(explained_in(&state.attention, &id), Some(true));
+        let response = f
+            .put_scopes(vec![("ordinary_answer_attention", false, 1)])
+            .await;
+        assert!(response.status().is_success());
+
+        let mut events =
+            f.h.get(&format!("/v2/events?since={}", state.rev.0))
+                .await
+                .into_body();
+        let text = chunk(&mut events).await;
+        assert!(
+            matches!(envelope(&text).event, DeckEvent::Gap(_)),
+            "最初の1件は Gap: {text}"
+        );
+        assert!(
+            !text.lines().any(|line| line.starts_with("id:")),
+            "Gap には id を付けない: {text}"
+        );
     }
 
     /// 出来事で届いた新しい質問にも、一覧と同じ印が付く。
@@ -482,10 +573,11 @@ mod strict {
             f.h.get(&format!("/v2/events?since={since}"))
                 .await
                 .into_body();
+        // 区分を変える前に購読が済んでいることを、出来事が届くことで確かめる（変更より前の版から購読すると Gap になる）。
         let before = f.ask("OFF のうちの問い").await;
+        assert_eq!(opened_with_mark(&mut events, &before).await, None);
         enable(&f).await;
         let enrolled = f.ask("ON にしてからの問い").await;
-        assert_eq!(opened_with_mark(&mut events, &before).await, None);
         assert_eq!(opened_with_mark(&mut events, &enrolled).await, Some(true));
         let open = f.h.state().await.attention;
         assert_eq!(explained_in(&open, &enrolled), Some(true));

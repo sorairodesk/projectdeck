@@ -977,6 +977,8 @@ CREATE TABLE decision_explanation_scopes (
     revision INTEGER NOT NULL,
     generation INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    -- 区分を最後に実際に変えた取引で記録した出来事の rev。
+    changed_rev INTEGER NOT NULL,
     PRIMARY KEY (project, scope)
 );
 

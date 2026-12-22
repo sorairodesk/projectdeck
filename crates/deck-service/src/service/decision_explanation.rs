@@ -138,13 +138,13 @@ impl Service {
             let mut inner = lock(&self.inner);
             self.check_project(&inner, project)?;
             let now = self.clock.now();
-            // 変わった区分があれば、ストアが同じ取引で企画の出来事を1件記録して版を進めている。配ったあと、
-            // 開いている画面には Gap を流して状態を取り直させる（印が変わるため）。購読者は SSE の窓口と
-            // ntfy の見張りだけで、Gap は SSE の窓口が id なしで送り、ntfy は読み飛ばす。
+            // 変わった区分があれば、ストアが同じ取引で企画の出来事を1件記録して版を進めている。開いている
+            // 画面には Gap を流して状態を取り直させる（印が変わるため）。購読者は SSE の窓口と ntfy の
+            // 見張りだけで、Gap は SSE の窓口が id なしで送り、ntfy は読み飛ばす。
+            //
+            // Gap は必ず企画の更新より先に流す。逆にすると、企画の更新だけを受けて切れた画面の版が変更の版に
+            // 追いつき、再購読（[`Service::subscribe`]）でも Gap が返らず、古い印が残る。
             if let Some(rev) = inner.store.set_decision_scopes(project, &updates, now)? {
-                if let Err(error) = self.publish(&inner, rev, 1) {
-                    eprintln!("deck-service: 区分の変更の配信に失敗した（保存済み）: {error}");
-                }
                 let gap = EventEnvelope {
                     rev,
                     at: now,
@@ -155,6 +155,9 @@ impl Service {
                     }),
                 };
                 let _ = self.live.send(std::sync::Arc::new(gap));
+                if let Err(error) = self.publish(&inner, rev, 1) {
+                    eprintln!("deck-service: 区分の変更の配信に失敗した（保存済み）: {error}");
+                }
             }
         }
         self.decision_scopes(project)

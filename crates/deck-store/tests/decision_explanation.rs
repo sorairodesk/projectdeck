@@ -348,6 +348,21 @@ fn the_previous_version_opens_and_writes_a_store_whose_scopes_were_never_enabled
     );
 }
 
+/// 区分を最後に変えた版は、一度も変えていない保存先と、表のない旧い版の保存先では「ない」。
+#[test]
+fn the_last_scope_change_is_absent_without_a_change_or_a_table() {
+    let f = fixture();
+    assert_eq!(f.store.decision_scopes_changed_rev().unwrap(), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let previous = SqliteStore::create_up_to_version(location, BEFORE_EXPLANATION).unwrap();
+    assert_eq!(previous.decision_scopes_changed_rev().unwrap(), None);
+}
+
 #[test]
 fn closures_outside_the_scope_stay_untouched_and_write_no_auxiliary_rows() {
     let mut f = fixture();
@@ -463,7 +478,7 @@ mod without_the_build_feature {
             .unwrap();
         let raw = f.raw();
         raw.execute(
-            "INSERT INTO decision_explanation_scopes VALUES ('p','ordinary_answer_attention',1,1,1,0)",
+            "INSERT INTO decision_explanation_scopes VALUES ('p','ordinary_answer_attention',1,1,1,0,1)",
             [],
         )
         .unwrap();
@@ -677,12 +692,16 @@ mod strict {
         assert_eq!(rev_now(&f), before + 1, "ON で版が進む");
         let events = events_after(&f, before);
         assert_eq!(events, vec![DeckEvent::ProjectUpdated(the_project(&f))]);
+        let changed = |f: &Fixture| f.store.decision_scopes_changed_rev().unwrap();
+        assert_eq!(changed(&f), Some(Rev(before + 1)), "企画の出来事の rev");
 
         let mid = rev_now(&f);
         disable(&mut f, 1);
         assert_eq!(rev_now(&f), mid + 1, "OFF でも版が進む");
+        assert_eq!(changed(&f), Some(Rev(mid + 1)));
 
         // 変化のない更新（OFF のまま OFF）では、設定の revision だけが食い違わなければ何も記録しない。
+        f.store.commit(at(2), vec![timeline()]).unwrap();
         let off = rev_now(&f);
         f.store
             .set_decision_scopes(
@@ -696,6 +715,7 @@ mod strict {
             )
             .unwrap();
         assert_eq!(rev_now(&f), off, "変化がなければ版を進めない");
+        assert_eq!(changed(&f), Some(Rev(mid + 1)), "変更の版も変えない");
     }
 
     /// 取引が失敗したら、版も設定も `min_reader` も変わらない。

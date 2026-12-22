@@ -237,6 +237,13 @@ pub trait DecisionExplanationStore {
         ))
     }
 
+    /// 全部の企画・区分のうち、区分を最後に実際に変えた取引の版（`ProjectUpdated` の rev）。一度も変えて
+    /// いない保存先・表のない旧い版の保存先・対応していない保存先は `None`。これより古い版の画面には、
+    /// 続きの出来事では直せない印（`explained`）が残りうる。
+    fn decision_scopes_changed_rev(&self) -> Result<Option<Rev>, StoreError> {
+        Ok(None)
+    }
+
     /// 判断に固定した登録。登録がなければ `None`（区分外）。
     fn decision_enrollment(
         &self,

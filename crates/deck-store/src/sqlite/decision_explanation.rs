@@ -753,7 +753,7 @@ impl DecisionExplanationStore for SqliteStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut seen = HashSet::new();
-        let mut changed = false;
+        let mut changed = Vec::new();
         for update in updates {
             if !seen.insert(update.scope) {
                 return conflict("同じ区分を2回変えることはできない");
@@ -781,7 +781,7 @@ impl DecisionExplanationStore for SqliteStore {
             if update.enabled == enabled {
                 continue;
             }
-            changed = true;
+            changed.push(update.scope);
             // ON にするたびに世代を進める。OFF の間に開いた判断待ちと、前の世代の Open は対象にしない。
             let next_generation = if update.enabled {
                 generation + 1
@@ -790,8 +790,8 @@ impl DecisionExplanationStore for SqliteStore {
             };
             tx.execute(
                 "INSERT INTO decision_explanation_scopes
-                     (project, scope, enabled, revision, generation, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     (project, scope, enabled, revision, generation, updated_at, changed_rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
                  ON CONFLICT(project, scope) DO UPDATE SET enabled = excluded.enabled,
                      revision = excluded.revision, generation = excluded.generation,
                      updated_at = excluded.updated_at",
@@ -819,7 +819,7 @@ impl DecisionExplanationStore for SqliteStore {
         }
         // 印（`explained`）が変わるので、状態の版を進めて、条件つきの取得（ETag）の古い印を残さない。
         // 今ある出来事の記録の道で、その企画の今の値を1件記録する。失敗したら設定ごと戻る。
-        let rev = if changed {
+        let rev = if !changed.is_empty() {
             let current: i64 = tx.query_row(
                 "SELECT rev FROM projects WHERE id = ?1",
                 [&project.0],
@@ -828,12 +828,32 @@ impl DecisionExplanationStore for SqliteStore {
             let summary = super::read::project(&tx, Rev(current))?;
             let (rev, _) =
                 super::apply_events_revs(&tx, at, &[DeckEvent::ProjectUpdated(summary)])?;
+            // 出来事の rev が決まってから、変わった区分の行に入れる（行を作るときの 0 は仮の値）。
+            for scope in &changed {
+                tx.execute(
+                    "UPDATE decision_explanation_scopes SET changed_rev = ?3
+                     WHERE project = ?1 AND scope = ?2",
+                    params![project.0, scope.as_str(), rev.0],
+                )?;
+            }
             Some(rev)
         } else {
             None
         };
         tx.commit()?;
         Ok(rev)
+    }
+
+    fn decision_scopes_changed_rev(&self) -> Result<Option<Rev>, StoreError> {
+        if !schema_ready(&self.connection)? {
+            return Ok(None);
+        }
+        let rev: Option<i64> = self.connection.query_row(
+            "SELECT max(changed_rev) FROM decision_explanation_scopes",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(rev.map(Rev))
     }
 
     fn decision_explained(&self, ids: &[AttentionId]) -> Result<HashSet<AttentionId>, StoreError> {
