@@ -15,7 +15,7 @@
 
 use deck_api::{AttentionId, AttentionItem, Column, StateSnapshot, Timestamp, TrackId};
 
-use crate::answer::{answers_in_one_tap, needs_second_press, row_label, shows_live_question};
+use crate::answer::{answers_in_one_tap, ask_or_label, needs_second_press, shows_live_question};
 use crate::cards::{adjacent_columns, column_label};
 
 use crate::route;
@@ -197,7 +197,9 @@ pub fn groups(
 
     let mut asks: Vec<Entry> = attention
         .iter()
-        .map(|item| (item, ask_title(item)))
+        // 出す文で探す。正式パックの対象（`display.explained`、#246）は、今の問いを出さず種類の名前だけに
+        // するので、問いの文では見つからない（問いは、開いたカードが見せた版から描く）。
+        .map(|item| (item, ask_or_label(item, "")))
         .filter(|(_, title)| blank || matches(&query, &[title]))
         .map(|(item, title)| Entry {
             title,
@@ -365,16 +367,6 @@ pub fn choices(snapshot: &StateSnapshot, act: &Act, now: Timestamp) -> Option<Ch
     }
 }
 
-/// 判断待ちの行に出し、検索にも使う題。正式パックの対象（`display.explained`、#246）は、今の問いを出さず
-/// 種類の名前だけにする（問いは、開いたカードが見せた版から描く）。対象外の行は従来どおり問いを出す。
-fn ask_title(item: &AttentionItem) -> String {
-    if shows_live_question(item) {
-        item.ask.clone()
-    } else {
-        row_label(item, "", 0)
-    }
-}
-
 /// 判断待ち1件の選ぶ先。正式パックの対象は、見せた版を付けて答えるので、ここでは答えず「開いて答える」
 /// だけにする（選択肢の文も出さない）。戻せない判断（#268）は、戻し方を読んでもう一度押して決めるので、ここでは
 /// 答えず「開いて答える」だけにする。
@@ -387,7 +379,7 @@ pub fn answer_choices(item: &AttentionItem, now: Timestamp) -> Choices {
     };
     if !shows_live_question(item) {
         return Choices {
-            title: ask_title(item),
+            title: ask_or_label(item, ""),
             note: Some(
                 "見せた内容と答えを残す質問です。開いて、内容を確かめてから答えます。".to_owned(),
             ),

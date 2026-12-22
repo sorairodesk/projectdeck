@@ -42,7 +42,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::answer::{self, Dropped, Hold, Holds, Notice, Outcome, SentAnswer};
 use crate::view::choices::{ChoiceButtons, ChoiceItem};
-use crate::view::explained::ExplainedGate;
+use crate::view::explained::{self, ExplainedGate};
 use crate::view::time::{now, utc_offset_secs};
 use crate::{browser, client};
 
@@ -369,13 +369,10 @@ async fn send(id: AttentionId, now: bool) -> Option<Outcome> {
     Some(outcome)
 }
 
-/// 問いを、知らせに出せる長さの1行にする。Markdown の記号は外す。
+/// 問いを、知らせに出せる長さの1行にする。Markdown の記号は外す。正式パックの対象（`display.explained`）は、
+/// 今の問いの代わりに種類の名前だけにする。
 pub(crate) fn short_ask(item: &AttentionItem) -> String {
-    let title = item
-        .display
-        .as_ref()
-        .map_or(item.ask.as_str(), |d| d.title.as_str());
-    answer::plain_line(title, ASK_CHARS)
+    answer::row_label(item, "", ASK_CHARS)
 }
 
 /// 知らせの文。
@@ -842,6 +839,13 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
         holds.with(|h| h.get(&id).map(|held| held.hold.clone()).unwrap_or_default())
     });
     let text = RwSignal::new(String::new());
+    // 正式パック（#246）の対象から外れてこの欄に替わったときは、そこで書いていた文とエラーの文を引き継ぐ。
+    if let Some(handed) = explained::hand_over(&item.id) {
+        text.set(handed.text);
+        if handed.error.is_some() {
+            sending.error.set(handed.error);
+        }
+    }
     // 戻せない判断（#268）は、選んだあとにもう一度押して決める。
     let heavy = answer::needs_second_press(&item, now());
     let how = StoredValue::new(reversal_how(&item));

@@ -10,7 +10,7 @@ use deck_api::{
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::explained::{self, Draft, Drafts, ExplainedView, Picked, Presented};
+use crate::explained::{self, Draft, Drafts, ExplainedView, HandedOver, Picked, Presented};
 use crate::view::time::{now, utc_offset_secs};
 use crate::{client, snooze, view::answer::receipt_for};
 
@@ -21,6 +21,16 @@ thread_local! {
 
 fn drafts() -> ArcRwSignal<Drafts> {
     DRAFTS.with(Clone::clone)
+}
+
+/// 対象から外れて従来の回答欄に替わった判断待ちの、書きかけの文とエラーの文を受け取る。
+pub(super) fn hand_over(id: &AttentionId) -> Option<HandedOver> {
+    let all = drafts();
+    all.try_maybe_update(|d| {
+        let handed = d.hand_over(id);
+        (handed.is_some(), handed)
+    })
+    .flatten()
 }
 
 /// 見せている提示版と再送用の鍵から、送る要求を作る。送るものがなければ `None`。

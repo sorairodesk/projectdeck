@@ -263,6 +263,13 @@ impl Draft {
     }
 }
 
+/// 従来の回答欄へ引き渡すもの（[`Drafts::hand_over`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandedOver {
+    pub text: String,
+    pub error: Option<String>,
+}
+
 /// 判断待ちごとの書きかけの答え。回答の欄より長く持つ。
 #[derive(Debug, Clone, Default)]
 pub struct Drafts(BTreeMap<AttentionId, Draft>);
@@ -278,6 +285,22 @@ impl Drafts {
 
     pub fn edit<T>(&mut self, id: &AttentionId, edit: impl FnOnce(&mut Draft) -> T) -> T {
         edit(self.0.entry(id.clone()).or_default())
+    }
+
+    /// 対象から外れて従来の回答欄に替わるときに、書いた文とエラーの文を引き渡す。渡したら手放す（従来の欄が
+    /// 持つ）。何も書いておらずエラーもなければ `None`。
+    pub fn hand_over(&mut self, id: &AttentionId) -> Option<HandedOver> {
+        let draft = self.0.remove(id)?;
+        // 従来の欄に案の指定までは移せないので、直してほしいことも文章の欄へ入れる。
+        let text = [draft.text, draft.edits]
+            .into_iter()
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        (!text.is_empty() || draft.error.is_some()).then_some(HandedOver {
+            text,
+            error: draft.error,
+        })
     }
 
     /// 答え終えた。書きかけを捨てる。
@@ -608,6 +631,30 @@ mod tests {
         });
         drafts.forget(&id);
         drafts.read(&id, |d| assert_eq!(*d, Draft::default()));
+    }
+
+    #[test]
+    fn leaving_the_scope_hands_the_written_text_to_the_ordinary_panel_once() {
+        let id = AttentionId("a".into());
+        let mut drafts = Drafts::default();
+        assert_eq!(drafts.hand_over(&id), None);
+        let view = view_of(&presentation());
+        drafts.edit(&id, |d| {
+            d.text = "書きかけ".into();
+            d.write_edits("題を短く".into(), &view);
+            d.error = Some("提示が更新されました".into());
+        });
+        assert_eq!(
+            drafts.hand_over(&id),
+            Some(HandedOver {
+                text: "書きかけ\n\n題を短く".into(),
+                error: Some("提示が更新されました".into()),
+            })
+        );
+        assert_eq!(drafts.hand_over(&id), None);
+        // 案を選んだだけなら、渡すものはない。
+        drafts.edit(&id, |d| d.toggle(&view.options[0], &view));
+        assert_eq!(drafts.hand_over(&id), None);
     }
 
     #[test]
