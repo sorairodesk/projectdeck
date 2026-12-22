@@ -936,6 +936,10 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
         let text = answer::reversal_badge(&plan, at, utc_offset_secs());
         view! { <span class=class data-ui="attention-reversal">{text}</span> }
     });
+    // main・費用・権限・公開にかかわる質問（#829）。
+    let high_impact = fields.high_impact.map(
+        |text| view! { <span class="chip high-impact" data-ui="attention-high-impact">{text}</span> },
+    );
     let id = item.id.clone();
     let key = id.0.clone();
     let on = {
@@ -964,6 +968,7 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
                     <span class="weak">{meta}</span>
                     {deadline}
                     {reversal}
+                    {high_impact}
                     {missing}
                 </span>
                 {fields.ask.map(|ask| view! { <span class="attention-ask">{ask}</span> })}

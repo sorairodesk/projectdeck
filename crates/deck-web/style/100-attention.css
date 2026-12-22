@@ -30,6 +30,8 @@
 /* 戻しやすさ（#268）。戻せない判断（期限を過ぎたものも）は赤、期限つきは琥珀、すぐ戻せるものは地のまま */
 .chip.reversal.windowed { color: var(--warn); border-color: var(--warn-line); background: var(--warn-fill); }
 .chip.reversal.heavy { color: var(--danger); border-color: var(--danger); background: var(--danger-fill); }
+/* main・費用・権限・公開にかかわる質問（#829） */
+.chip.high-impact { color: var(--warn); border-color: var(--warn-line); background: var(--warn-fill); }
 .answer-reversal { display: flex; flex-direction: column; gap: var(--space-2); }
 .answer-reversal p, .answer-confirm p { margin: 0; }
 .answer-reversal-how { white-space: pre-wrap; overflow-wrap: anywhere; }

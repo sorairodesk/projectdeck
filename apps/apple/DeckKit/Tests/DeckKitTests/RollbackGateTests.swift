@@ -14,7 +14,7 @@ final class RollbackGateTests: XCTestCase {
         AttentionItem(
             id: id, kind: kind, status: .open, ask: "どれ", options: ["A", "B"], multi_select: nil, recommended: 0,
             work: nil, session: nil, permission: nil, answer: nil, created_at: now, resolved_at: nil, deadline: nil,
-            on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: risk, by_policy: nil,
+            on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: risk, high_impact: nil, by_policy: nil,
             reversal: reversal, display: nil)
     }
 
@@ -25,7 +25,7 @@ final class RollbackGateTests: XCTestCase {
     private let choose = AttentionAnswer.choice(ChoiceAnswer(indexes: [0], edits: nil))
 
     private func rollbackReply() throws -> FakeTransport.Reply {
-        let error = ApiError(kind: .invalid, message: "戻し方のない戻せない判断", hint: .rollbackNeeded)
+        let error = ApiError(kind: .invalid, message: "戻し方のない戻せない判断", hint: .rollbackNeeded, approval_kind: nil)
         return .status(400, try DeckJSON.encoder().encode(error))
     }
 
@@ -59,9 +59,9 @@ final class RollbackGateTests: XCTestCase {
     func testOnlyARollbackNeededReplyCountsAsTheRefusal() {
         XCTAssertTrue(
             RollbackGate.needsRollback(
-                DeckClientError.api(ApiError(kind: .invalid, message: "x", hint: .rollbackNeeded))))
+                DeckClientError.api(ApiError(kind: .invalid, message: "x", hint: .rollbackNeeded, approval_kind: nil))))
         XCTAssertFalse(
-            RollbackGate.needsRollback(DeckClientError.api(ApiError(kind: .invalid, message: "x", hint: nil))))
+            RollbackGate.needsRollback(DeckClientError.api(ApiError(kind: .invalid, message: "x", hint: nil, approval_kind: nil))))
         XCTAssertFalse(RollbackGate.needsRollback(DeckClientError.offline("x")))
         XCTAssertEqual(RollbackGate.dismissAnswer, .dismiss(DismissAnswer(reason: nil)))
         XCTAssertEqual(RollbackGate.blockedText, "戻し方がないので、このままでは進められません。")
@@ -103,7 +103,7 @@ final class RollbackGateTests: XCTestCase {
         XCTAssertTrue(model.choicesBlocked(ordinary))
         XCTAssertEqual(
             QueuedAnswerOutcome.of(
-                DeckClientError.api(ApiError(kind: .invalid, message: "x", hint: .rollbackNeeded))),
+                DeckClientError.api(ApiError(kind: .invalid, message: "x", hint: .rollbackNeeded, approval_kind: nil))),
             .rollbackNeeded)
     }
 

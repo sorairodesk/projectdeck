@@ -78,6 +78,10 @@ pub struct DeckExport {
     /// Idea と Track に付けた計測の契約（#205）。企画を絞ったときは、書き出す Idea と Track の分だけ。
     #[serde(default)]
     pub measurements: Vec<crate::AttachedMeasurement>,
+    /// 計測の契約に当てた、候補ごとの結果と判定（#205）。残した順。絞り方は `measurements` と同じ。
+    /// 読めなかった行の数（`unreadable`）は、絞っても全体の数。この欄を知らない版のサービスでは省かれる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement_results: Option<crate::MeasurementResultList>,
     /// 会話の本文（[`ExportQuery::conversations`] のときだけ）。出さないセッションは除く。企画を絞ったときは、
     /// その企画に紐づくセッションだけ。セッションの ID の順。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

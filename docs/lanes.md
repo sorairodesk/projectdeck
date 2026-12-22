@@ -32,6 +32,7 @@ develop 向けの PR は、必須のチェックが通っていれば、develop 
 squash merge で本文を渡さないと、GitHub が PR のコミットの作者を `Co-authored-by:` として足します。クラウドのセッションのコミットは作者が Claude なので、そのまま入れると develop のコミットに署名の行が残ります。
 
 - **自動マージ：** `auto-merge.yml` が本文を付けます（`.github/scripts/squash_message.py`。署名の行だけを除き、人の `Co-authored-by:` は残します）。本文なしで有効にされたものも付け直しますが、検査がもう通っている PR は、有効にしたその場で入るので間に合いません。
+- **Deck が有効にするとき：** Deck も同じ決まりで作った本文を渡します（`crates/deck-sources/src/squash_body.rs`）。決まりを変えるときは、`squash_message.py` と両方を直します。
 - **自分で有効にする・merge するとき：** 本文を渡します。
 
 ```sh

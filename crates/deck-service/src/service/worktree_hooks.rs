@@ -224,6 +224,7 @@ impl Service {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -333,6 +334,7 @@ mod tests {
                         edits: None,
                     }),
                     idempotency_key: IdempotencyKey(key.into()),
+                    approval: None,
                 },
             )
             .unwrap();

@@ -13,6 +13,10 @@ name: auto-merge
 # deck-service のマージキューと追いつかせ（`service/merge_queue/rules.rs` の `is_wip_title`）も同じ頭を
 # 見るので、変えるときは両方を直す。題は式の中だけで比べ、シェルには渡さない。
 #
+# Deck は、キューに入れたあとに待たせた・中身の変わる push があった・Draft に戻った PR を引き戻し、
+# `merge:held` ラベルを付ける（`service/merge_queue/withdraw.rs`）。付いているあいだは、Ready にしても題を
+# 直しても有効にせず、キューに戻した Deck が外したら有効にする。式の試験は .github/scripts/test_auto_merge_yml.py。
+#
 # merge のコミットの本文は、いつも渡す（.github/scripts/auto_merge.py と squash_message.py）。渡さないと、GitHub が PR のコミットの
 # 作者を `Co-authored-by:` として足し、エージェントの署名が develop に残る。ほかの所（レーンなど）が本文なしで
 # 有効にしたとき（auto_merge_enabled）と、有効なまま push があったとき（synchronize）は、本文を付け直す。
@@ -39,7 +43,10 @@ jobs:
     if: >-
       (
         contains(fromJSON('["opened","reopened","ready_for_review"]'), github.event.action) ||
-        (github.event.action == 'unlabeled' && github.event.label.name == 'hold') ||
+        (
+          github.event.action == 'unlabeled' &&
+          contains(fromJSON('["hold","merge:held"]'), github.event.label.name)
+        ) ||
         (github.event.action == 'edited' && github.event.changes.title.from != '') ||
         (
           contains(fromJSON('["synchronize","auto_merge_enabled"]'), github.event.action) &&
@@ -50,6 +57,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       contains(fromJSON('["sorairodesk"]'), github.event.pull_request.user.login) &&
       !contains(github.event.pull_request.labels.*.name, 'hold') &&
+      !contains(github.event.pull_request.labels.*.name, 'merge:held') &&
       !(
         github.event.pull_request.title == 'wip' ||
         startsWith(github.event.pull_request.title, 'wip:') ||
@@ -69,7 +77,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ACTION: ${{ github.event.action }}
           PR: ${{ github.event.pull_request.number }}
-        run: python3 .github/scripts/auto_merge.py "$PR" --action "$ACTION"
+          # Deck が `merge:held` を外したのは、この head を確かめたとき。あとから push された head は入れない。
+          HEAD_SHA: ${{ github.event.label.name == 'merge:held' && github.event.pull_request.head.sha || '' }}
+        run: python3 .github/scripts/auto_merge.py "$PR" --action "$ACTION" --head "$HEAD_SHA"
       # 検査がもう緑なら、有効にしたその場で入る。GITHUB_TOKEN が有効にした自動マージの push では develop の
       # 検査が起動しないので、入るのを少し待って起動する（develop-ci.yml）。まだ入らなければ何もしない
       # （ci.yml の after-merge が、検査の通ったあとに起動する）。
@@ -83,7 +93,10 @@ jobs:
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       (
-        (github.event.action == 'labeled' && github.event.label.name == 'hold') ||
+        (
+          github.event.action == 'labeled' &&
+          contains(fromJSON('["hold","merge:held"]'), github.event.label.name)
+        ) ||
         (
           github.event.action == 'edited' && github.event.changes.title.from != '' &&
           (

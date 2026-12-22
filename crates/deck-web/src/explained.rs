@@ -469,6 +469,7 @@ mod tests {
             kind: ApiErrorKind::Conflict,
             message: message.into(),
             hint: None,
+            approval_kind: None,
         })
     }
 
@@ -587,6 +588,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: Some(AttentionDisplay {

@@ -2,9 +2,10 @@
 //!
 //! - 書きかけの印（題か本文の `WIP`・`作業中`・`[draft]` など）と、差分の足した行の秘密の形の文字列は、
 //!   AI を呼ばずに差し戻す。理由はそのまま作業セッションへ届く（今の差し戻しと同じ扱い）。
-//! - 差分の変えた行（足した行と消した行）と題・本文が、前に通した head と同じなら、読み直さずに前の
-//!   判断を引き継ぐ。develop を取り込んだだけの head はこれに当たる。取り込みで手で衝突を直していれば、
-//!   変えた行が変わるので読み直す。
+//! - 差分（変えた行、その位置と前後の行）と題・本文が、前に通した head と同じなら、読み直さずに前の
+//!   判断を引き継ぐ。develop を取り込んだだけの head はこれに当たる。取り込みで手で衝突を直したときと、
+//!   develop が同じファイルを変えて位置や前後の行が動いたときは読み直す。同じ行を別の場所へ移した変更と
+//!   見分けられないため。
 //!
 //! テストの削除や CI の検査を弱める変更は、正しい変更のこともあるので、ここでは落とさず AI に任せる。
 
@@ -143,20 +144,28 @@ pub(crate) fn decline_reason(title: &str, body: &str, diff: &str) -> Option<Stri
     None
 }
 
-/// 題・本文と、差分の変えた行（ファイルごとの足した行と消した行。前後の文脈と位置は見ない）の指紋。
-/// 同じなら、同じ変更を同じ説明で出している。
+/// 題・本文と、差分（変えた行、位置、前後の行、モードと名前の変更）の指紋。同じなら、同じ変更を同じ説明で
+/// 出している。
 pub(crate) fn change_print(title: &str, body: &str, diff: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     title.trim().hash(&mut hasher);
     body.trim().hash(&mut hasher);
-    for line in lines(diff) {
-        match line {
-            Line::File(name) => ('f', name).hash(&mut hasher),
-            Line::Added(text) => ('+', text).hash(&mut hasher),
-            Line::Removed(text) => ('-', text).hash(&mut hasher),
-            Line::Other => {}
+    // blob の行は、ほかの行が同じでも develop の変更で変わる。中身の行のないファイル（バイナリなど）では
+    // 変更を示すのがこの行だけなので、`@@` が来なければ入れる。
+    let mut blob = None;
+    // `lines()` は行末の CR を外すので、改行の形だけの変更も見分けられるよう LF で切る。
+    for line in diff.split('\n') {
+        if line.starts_with("diff --git ") {
+            blob.take().hash(&mut hasher);
+        } else if line.starts_with("@@") {
+            blob = None;
+        } else if line.starts_with("index ") {
+            blob = Some(line);
+            continue;
         }
+        line.hash(&mut hasher);
     }
+    blob.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -265,15 +274,35 @@ mod tests {
     }
 
     #[test]
-    fn a_develop_merge_keeps_the_same_change_print() {
+    fn a_develop_merge_keeps_the_change_print_unless_the_place_moves() {
         let before = "diff --git a/a.rs b/a.rs\nindex 1..2 100644\n--- a/a.rs\n+++ b/a.rs\n\
                       @@ -10,3 +10,3 @@ fn a() {\n ctx\n-old\n+new\n ctx\n";
-        // develop を取り込むと、位置と前後の文脈が変わっても、変えた行は同じ。
-        let after = "diff --git a/a.rs b/a.rs\nindex 3..4 100644\n--- a/a.rs\n+++ b/a.rs\n\
-                     @@ -20,3 +20,3 @@ fn a() {\n other ctx\n-old\n+new\n ctx\n";
+        // develop がほかの所を変えて blob だけが変わっても、同じ。
+        let after = before.replace("index 1..2", "index 3..4");
         assert_eq!(
             change_print("題", "本文", before),
-            change_print("題", "本文", after)
+            change_print("題", "本文", &after)
+        );
+        // 位置か前後の行が違えば、同じ行を別の場所へ移したのかもしれないので、違う。
+        for moved in [
+            before.replace("@@ -10,3 +10,3 @@", "@@ -20,3 +20,3 @@"),
+            before.replace("\n ctx\n-old", "\n other\n-old"),
+        ] {
+            assert_ne!(
+                change_print("題", "本文", before),
+                change_print("題", "本文", &moved)
+            );
+        }
+        // 改行の形だけの変更も、違う。
+        assert_ne!(
+            change_print("題", "本文", before),
+            change_print("題", "本文", &before.replace("+new\n", "+new\r\n"))
+        );
+        // 中身の行のないファイルは、blob で見分ける。
+        let binary = "diff --git a/i.png b/i.png\nindex 1..2 100644\nBinary files a/i.png and b/i.png differ\n";
+        assert_ne!(
+            change_print("題", "本文", binary),
+            change_print("題", "本文", &binary.replace("1..2", "1..3"))
         );
         // 衝突を手で直して変えた行が変われば、違う。
         let fixed = after.replace("+new", "+newer");

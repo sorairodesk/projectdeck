@@ -65,6 +65,12 @@ thread_local! {
     static RECEIPT: ArcRwSignal<Option<Receipt>> = ArcRwSignal::new(None);
     /// 知らせの通し番号。あとから出した知らせを、前の知らせの片付けで消さないために使う。
     static RECEIPT_SERIAL: Cell<u64> = const { Cell::new(0) };
+    /// 中身が変わったので答え直してもらう判断待ち（#90）。中身が替わると回答の欄は作り直されるので、欄の外に持つ。
+    static ASK_AGAIN: ArcRwSignal<HashSet<AttentionId>> = ArcRwSignal::new(HashSet::new());
+}
+
+fn ask_again() -> ArcRwSignal<HashSet<AttentionId>> {
+    ASK_AGAIN.with(Clone::clone)
 }
 
 /// 答え終えた知らせを出しておく時間（ミリ秒）。「閉じる」でも消せる。
@@ -512,11 +518,13 @@ impl Sending {
         let request = AnswerRequest {
             answer,
             idempotency_key,
+            approval: None,
         };
         let id = self.id.get_value();
         let ask = self.ask.get_value();
         self.busy.set(true);
         self.error.set(None);
+        ask_again().maybe_update(|ids| ids.remove(&id));
         explained::clear_error(&id);
         spawn_local(async move {
             // 送っている間に画面から消えることがある（出来事が先に届いた場合）。
@@ -530,6 +538,16 @@ impl Sending {
                 Err(failure) if answer::needs_rollback(&failure) => {
                     // 断りの文ではなく、選べない理由と取り下げて聞き直す道を欄の中に出す。
                     self.rollback.try_set(true);
+                }
+                Err(failure) if answer::asks_fresh_answer(&failure) => {
+                    // 前の中身に答えた鍵は使い回さない。
+                    self.sent.try_update_value(SentAnswer::clear);
+                    if is_open(&id) == Some(false) {
+                        let why = answer::CHANGED_THEN_CLOSED_TEXT;
+                        show_receipt(id.clone(), answer::receipt_failed_text(&ask, why), false);
+                    } else {
+                        ask_again().maybe_update(|ids| ids.insert(id.clone()));
+                    }
                 }
                 Err(failure) => {
                     // 送っている間に判断待ちが閉じて回答の欄が消えていると、欄の中の理由は見えない。
@@ -566,6 +584,14 @@ pub fn AnswerPanel(
         error: RwSignal::new(None),
         rollback: RwSignal::new(answer::refuses_choice(&item)),
     };
+    let again = {
+        let (ids, id) = (ask_again(), item.id.clone());
+        move || {
+            ids.with(|ids| ids.contains(&id)).then(|| {
+                view! { <p class="notice notice-amber" role="alert">{answer::FRESH_ANSWER_TEXT}</p> }
+            })
+        }
+    };
     let body = match &item.permission {
         Some(request) if item.kind == AttentionKind::Permission => {
             view! { <PermissionAnswer item=item.clone() request=request.clone() sending=sending /> }
@@ -596,6 +622,7 @@ pub fn AnswerPanel(
     };
     view! {
         <div class="answer">
+            {again}
             {body}
             {move || sending.done.get().then(|| view! { <p class="hint" role="status">"回答しました。"</p> })}
             {move || sending.error.get().map(|message| view! { <p class="notice notice-error" role="alert">{message}</p> })}
@@ -868,6 +895,10 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
     let heavy = answer::needs_second_press(&item, now());
     let how = StoredValue::new(reversal_how(&item));
     let reversal = reversal_view(&item);
+    // main・費用・権限・公開にかかわる質問（#829）。
+    let high_impact = answer::high_impact_badge(&item).map(|text| {
+        view! { <p data-ui="answer-high-impact"><span class="chip high-impact">{text}</span></p> }
+    });
     // 戻し方がなく選んで進められない（#668）。答える前から分かるときと、選んで断られたとき。
     let blocked = Signal::derive(move || sending.rollback.get() || hold.with(Hold::needs_rollback));
     let choices = if answer::answers_in_one_tap(&item) {
@@ -893,6 +924,7 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
     let missing = (!missing.is_empty()).then(|| missing_view(missing, write, others_locked));
     view! {
         {reversal}
+        {high_impact}
         {missing}
         {rollback}
         {choices}

@@ -46,6 +46,7 @@ use axum::routing::{get, post, put};
 use deck_api::*;
 
 use crate::mcp::scopes::hints;
+use crate::redact::redacted;
 use serde_json::{Value, json};
 use tokio::task::spawn_blocking;
 
@@ -243,6 +244,7 @@ fn answer(service: &Arc<Service>, request: &Value, kind: &Kind) -> Result<Value,
                     hint: None,
                     kind: ApiErrorKind::Forbidden,
                     message: text.clone(),
+                    approval_kind: None,
                 })
             };
             let (result, scope) = match kind {
@@ -283,7 +285,7 @@ fn answer(service: &Arc<Service>, request: &Value, kind: &Kind) -> Result<Value,
                 .unwrap_or_default();
             let (text, is_error) = match result {
                 Ok(value) => (value.to_string(), false),
-                Err(error) => (error.message, true),
+                Err(error) => (error.text(), true),
             };
             // 呼び出しの履歴（`crate::mcp_calls`、#244）。引数は要約し、返却は文字数だけを残す。
             service.mcp_calls.record(
@@ -303,21 +305,33 @@ fn answer(service: &Arc<Service>, request: &Value, kind: &Kind) -> Result<Value,
             let tokens = service
                 .mcp_usage
                 .called(kind.server(), name, &tools, &text, is_error);
-            // 相手が送った文字（道具の名前、Track、失敗の文に入る引数）は、改行などで別の行を
-            // 装えないよう、制御文字を逃がして書く。
-            if is_error {
-                eprintln!(
-                    "deck-service: クラウドの MCP: {name:?} {scope} 失敗（返却 約{tokens}トークン）: {}",
-                    text.escape_debug()
-                );
-            } else {
-                eprintln!(
-                    "deck-service: クラウドの MCP: {name:?} {scope} 成功{made}（返却 約{tokens}トークン）"
-                );
-            }
+            let failure = is_error.then_some(text.as_str());
+            eprintln!("{}", called_line(name, &scope, made, tokens, failure));
             Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
         }
         method => Err((-32601, format!("{method} はない"))),
+    }
+}
+
+/// 呼び出し1回の journal の行。相手が送った文字（道具の名前、Track、失敗の文に入る引数）は、改行などで別の
+/// 行を装えないよう、制御文字を逃がして書く。鍵らしい文字列は、呼び出しの記録（`crate::mcp_calls`）と同じく
+/// 伏せる（#829）。
+fn called_line(
+    name: &str,
+    scope: &str,
+    made: impl std::fmt::Display,
+    tokens: impl std::fmt::Display,
+    failure: Option<&str>,
+) -> String {
+    let (name, scope) = (redacted(name), redacted(scope));
+    match failure {
+        Some(text) => format!(
+            "deck-service: クラウドの MCP: {name:?} {scope} 失敗（返却 約{tokens}トークン）: {}",
+            redacted(text).escape_debug()
+        ),
+        None => format!(
+            "deck-service: クラウドの MCP: {name:?} {scope} 成功{made}（返却 約{tokens}トークン）"
+        ),
     }
 }
 
@@ -823,4 +837,25 @@ async fn set_track(
 
 async fn clear_track(State(service): State<Arc<Service>>, Path(track): Path<String>) -> Response {
     run(service, move |s| s.cloud_clear_track(&TrackId(track))).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// journal の行に、相手が送った鍵の形を残さず、改行で別の行も作らせない。
+    #[test]
+    fn the_journal_line_hides_keys_and_stays_on_one_line() {
+        let secret = format!("ghp_{}", "a1B2".repeat(9));
+        let error = format!("「{secret}」という選択肢はない\n次の行");
+        for (name, scope, failure) in [
+            ("answer_attention", "agent=\"duet\"", Some(error.as_str())),
+            (secret.as_str(), "track=\"t\"", None),
+            ("ask_user", format!("track={secret:?}").as_str(), None),
+        ] {
+            let line = called_line(name, scope, "", 48, failure);
+            assert!(!line.contains("ghp_") && line.contains("伏字"), "{line}");
+            assert_eq!(line.lines().count(), 1, "{line}");
+        }
+    }
 }

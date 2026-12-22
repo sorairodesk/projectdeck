@@ -527,6 +527,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -544,6 +545,7 @@ mod tests {
             input_preview: serde_json::to_string(write).unwrap(),
             truncation: None,
             blocked_path: None,
+            approval: None,
         });
         item
     }

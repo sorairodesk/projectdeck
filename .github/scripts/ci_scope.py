@@ -2,7 +2,7 @@
 """PR が変えたファイルから、CI で回す範囲（crate と job）を決める。
 
 変えた crate と、それに依存する crate（`cargo metadata` の path の依存を逆にたどる。dev・target ごとの依存も含む）
-だけを、Clippy・試験・ドキュメントの対象にする。develop・main・定期・手動の実行と、決められないときは全部を回す。
+だけを、試験・ドキュメントの対象にする（Clippy と試験の組み立ては全部を渡す。訳は docs/github.md）。develop・main・定期・手動の実行と、決められないときは全部を回す。
 
 - 全部を回す変更：ALL_FILES・ALL_PREFIXES（依存の版、ツールチェーン、ワークフロー、このスクリプト）と、どの決まりにも
   当たらないファイル。
@@ -27,8 +27,8 @@ import sys
 from dataclasses import dataclass
 
 # これが変わったら全部を回す。
-ALL_FILES = {"Cargo.lock", "clippy.toml", ".clippy.toml", "rust-toolchain", "rust-toolchain.toml", ".github/scripts/ci_scope.py"}
-ALL_PREFIXES = (".cargo/", ".github/workflows/")
+ALL_FILES = {"Cargo.lock", "clippy.toml", ".clippy.toml", "rust-toolchain", "rust-toolchain.toml", ".github/scripts/ci_scope.py", ".github/scripts/target_mtime.py"}
+ALL_PREFIXES = (".cargo/", ".config/", ".github/workflows/", ".github/actions/")
 # crate の外で、crate の試験（かビルド）が読むファイルと、読む crate。
 READERS: dict[str, tuple[str, ...]] = {
     "schema/api/": ("deck-api", "deck-web"),
@@ -64,6 +64,8 @@ class Scope:
         return {
             # cargo に渡す範囲。空なら Rust の job は回さない。
             "packages": "--workspace" if self.everything else " ".join(f"-p {name}" for name in self.crates),
+            # nextest に渡す、走らせる試験の範囲。組み立ては全部を渡す（保存した結果を使うため。ci.yml の unit-tests）。
+            "tests": "all()" if self.everything else " + ".join(f"package(={name})" for name in self.crates) or "none()",
             "crates": json.dumps(self.crates),
             "rust": flag(crates),
             "orca": flag("deck-sources" in crates),
@@ -153,8 +155,8 @@ def summary(out: dict[str, str]) -> str:
         [
             f"範囲：{out['reason']}",
             "",
-            f"- 対象の crate：{'全部' if out['packages'] == '--workspace' else '、'.join(json.loads(out['crates'])) or 'なし'}",
-            f"- Clippy・テスト・ドキュメント：{said('rust')}",
+            f"- 試験を走らせる crate：{'全部' if out['packages'] == '--workspace' else '、'.join(json.loads(out['crates'])) or 'なし'}",
+            f"- Clippy（全部の crate）・テスト・ドキュメント：{said('rust')}",
             f"- Orca：{said('orca')}、説明パック：{said('explanation')}、WASM：{said('wasm')}、脆弱性：{said('audit')}",
         ]
     )

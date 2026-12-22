@@ -244,8 +244,7 @@ fn token_ranges_by_index(text: &str) -> Vec<(Range<usize>, usize)> {
     let mut ranges = Vec::new();
     for (index, secret) in SECRETS.iter().enumerate() {
         for (at, _) in text.match_indices(secret.prefix) {
-            let before = text[..at].chars().next_back();
-            if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            if mid_word(&text[..at]) {
                 continue;
             }
             let start = at + secret.prefix.len();
@@ -260,6 +259,29 @@ fn token_ranges_by_index(text: &str) -> Vec<(Range<usize>, usize)> {
         }
     }
     ranges
+}
+
+/// `before` の続きが語の途中か（トークンの頭とはみなさない）。
+fn mid_word(before: &str) -> bool {
+    before.ends_with(|c: char| c.is_ascii_alphanumeric()) && !after_escape(before)
+}
+
+/// `before` の終わりが、文字で書いた改行などの逃がし（`\n`・`\0`・`\u000a` など）か。JSON を文字にした値や、
+/// 型の違う引数の失敗の文では、改行がこの形になる。続く文字は、語の途中ではなく頭（#829）。
+fn after_escape(before: &str) -> bool {
+    if ["\\n", "\\r", "\\t", "\\b", "\\f", "\\0"]
+        .iter()
+        .any(|e| before.ends_with(e))
+    {
+        return true;
+    }
+    let Some(at) = before.len().checked_sub(6) else {
+        return false;
+    };
+    before.as_bytes()[at..].starts_with(b"\\u")
+        && before.as_bytes()[at + 2..]
+            .iter()
+            .all(u8::is_ascii_hexdigit)
 }
 
 // ---- 個人情報の形 ----
@@ -1031,11 +1053,7 @@ fn could_start(text: &str, at: usize) -> bool {
     if rest.is_empty() {
         return false;
     }
-    let after_word = text[..at]
-        .chars()
-        .next_back()
-        .is_some_and(|c| c.is_ascii_alphanumeric());
-    let token = !after_word
+    let token = !mid_word(&text[..at])
         && SECRETS.iter().any(|secret| {
             if rest.len() < secret.prefix.len() {
                 secret.prefix.starts_with(rest)
@@ -1515,6 +1533,29 @@ mod tests {
         lines.join("\n")
     }
 
+    /// 文字で書いた改行の直後は語の頭とみなす。語の途中にある形は、今までどおり伏せない。
+    #[test]
+    fn a_token_after_an_escaped_newline_is_hidden() {
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        for before in [
+            "A\\n",
+            "A\\r\\n",
+            "\\t",
+            "\\u000a",
+            "あ\\u000A",
+            "\\b",
+            "\\f",
+            "\\0",
+        ] {
+            let hidden = redacted(&format!("{before}{token}"));
+            assert_eq!(hidden, format!("{before}[伏字: GitHub のトークン]"));
+        }
+        for before in ["n", "A", "u000a", "\\x"] {
+            let text = format!("{before}{token}");
+            assert_eq!(redacted(&text), text);
+        }
+    }
+
     #[test]
     fn attention_text_is_hidden_and_cannot_be_edited_from_the_hidden_copy() {
         let token = github_token();
@@ -1821,7 +1862,14 @@ mod tests {
     fn a_secret_split_across_many_short_deltas_is_hidden_once() {
         let token = github_token();
         let text = format!("鍵は {token} おわり");
+        // 文字で書いた改行の直後（コードの `printf` など）も、語の頭として差し控える。
+        let escaped = format!("printf 'A\\n{token}' おわり");
         for size in [1, 3, 5, 7] {
+            let (out, _, _) = stream(&chunks(&escaped, size));
+            assert_eq!(
+                out, "printf 'A\\n[伏字: GitHub のトークン]' おわり",
+                "{size}"
+            );
             let (out, seam, found) = stream(&chunks(&text, size));
             assert_eq!(out, "鍵は [伏字: GitHub のトークン] おわり", "{size}");
             assert_eq!(seam.held.to_string(), "GitHub のトークン 1 件", "{size}");

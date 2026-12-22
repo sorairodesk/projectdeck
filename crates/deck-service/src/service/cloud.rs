@@ -48,7 +48,7 @@ use super::dot_questions::{Ask, Prepared, ask_note, asked_reply, parse_ask, prep
 use super::dot_writes::same_repo;
 use super::*;
 
-mod answer_line;
+pub(super) mod answer_line;
 mod answers;
 mod board;
 mod gateway;
@@ -1151,7 +1151,7 @@ impl Service {
                 replaces: _,
                 risk,
                 reversal,
-                low_impact,
+                high_impact,
             } = ask;
             let id = match waiting {
                 Some(id) => id,
@@ -1179,6 +1179,7 @@ impl Service {
                         replaces,
                         resolution: None,
                         risk,
+                        high_impact,
                         by_policy: None,
                         reversal,
                         display: None,
@@ -1188,7 +1189,6 @@ impl Service {
                 }
             };
             self.record_all(&mut inner, now, events)?;
-            self.note_low_impact(&id, low_impact);
             (id, superseded)
         };
         let remembered = id.clone();

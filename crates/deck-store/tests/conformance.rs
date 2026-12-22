@@ -144,6 +144,7 @@ fn attention(id: &str) -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: None,
@@ -348,6 +349,7 @@ fn batches() -> Vec<Vec<DeckEvent>> {
     timed.replaces = Some(AttentionId("answer-0".into()));
     timed.risk = Some(deck_api::RiskTier::ReversibleWrite);
     timed.by_policy = Some(true);
+    timed.high_impact = Some(false);
     timed.reversal = Some(deck_api::ReversalPlan {
         reversibility: deck_api::Reversibility::Windowed,
         how: Some("git revert で戻す".into()),
@@ -668,6 +670,7 @@ fn assert_timed(store: &dyn DeckStore) {
     );
     assert_eq!(timed.risk, Some(deck_api::RiskTier::ReversibleWrite));
     assert_eq!(timed.by_policy, Some(true));
+    assert_eq!(timed.high_impact, Some(false));
     let reversal = timed.reversal.expect("戻し方が残らない");
     assert_eq!(reversal.reversibility, deck_api::Reversibility::Windowed);
     assert_eq!(reversal.how.as_deref(), Some("git revert で戻す"));

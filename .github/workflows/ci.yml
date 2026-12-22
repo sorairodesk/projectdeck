@@ -33,6 +33,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       packages: ${{ steps.scope.outputs.packages }}
+      tests: ${{ steps.scope.outputs.tests }}
       crates: ${{ steps.scope.outputs.crates }}
       rust: ${{ steps.scope.outputs.rust }}
       orca: ${{ steps.scope.outputs.orca }}
@@ -102,53 +103,83 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings -A rustdoc::private_intra_doc_links
           PACKAGES: ${{ steps.scope.outputs.packages }}
-        # 範囲は `-p 名前` の並びなので、引用符で囲まずに分けて渡す（下の Clippy とテストも同じ）。
+        # 範囲は `-p 名前` の並びなので、引用符で囲まずに分けて渡す。
         run: cargo doc $PACKAGES --no-deps --locked
 
   # 必須の検査 `test` は、Clippy・テスト・Orca・説明パック（#246 の機能つきのビルド）の4つの job を並べて
   # 走らせ、最後に結果をまとめる。待ちの時間が4つの合計から、最も長い1本の時間に縮む。キャッシュは job
-  # ごとに別の鍵（rust-cache は job の ID を鍵に入れる）で、Clippy の検査用の成果物とテストのビルドの成果物が
+  # ごとに別の鍵（rust-cache も build-cache も job の ID を鍵に入れる）で、Clippy の検査用の成果物とテストのビルドの成果物が
   # 取り合わないようにする。
   clippy:
     needs: scope
     if: ${{ needs.scope.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
+    env:
+      # 差分だけの組み立て（incremental）は、保存が 1GB ほど大きくなり、読み書きの時間で得が消えるので使わない。
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           components: clippy
-      # 依存のビルド結果の使い回し（format の job の説明を参照）
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # 前の develop・main の実行のコンパイル結果を使い、変わった crate だけを組み直す。
+      - name: ビルドの結果を取り出す
+        uses: ./.github/actions/build-cache
         with:
-          save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
+          mode: restore
+      # PR でも全部の crate を渡す。`-p` で絞ると依存の機能（feature）の組が変わり、保存した結果が使えずに依存から
+      # 組み直しになる。変わっていない crate は組み直さないので、全部を渡しても時間はほとんど増えない。
       - name: Clippy
-        env:
-          PACKAGES: ${{ needs.scope.outputs.packages }}
-        run: cargo clippy $PACKAGES --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # PR では保存しない（PR ごとに保存すると枠を食い合って消し合う）。落ちた実行の結果も保存しない。
+      - name: ビルドの結果を保存する
+        if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
+        uses: ./.github/actions/build-cache
+        with:
+          mode: save
 
   unit-tests:
     needs: scope
     if: ${{ needs.scope.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
     # 試験の実行ファイルにデバッグ情報を付けない。組み立ての時間と保存の大きさが減る。落ちた試験の場所
-    # （ファイルと行）は変わらず出る。出なくなるのは、RUST_BACKTRACE を付けたときの途中の行番号だけ。
+    # （ファイルと行）は変わらず出る。出なくなるのは、RUST_BACKTRACE を付けたときの途中の行番号など。
     # 試験を組み立てるほかの job（orca・説明パック・coverage）も同じ。
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
+      # clippy の job と同じ訳
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: cargo-nextest の導入
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
+          # 版は上の SHA の install-action が知っている最新で決まる（知らない版を書くと、別の入れ方に回る）。
+          tool: cargo-nextest
+      # 前の develop・main の実行のコンパイル結果を使い、変わった crate だけを組み直す。
+      - name: ビルドの結果を取り出す
+        uses: ./.github/actions/build-cache
+        with:
+          mode: restore
+      # 組み立ては全部の crate で行い（Clippy と同じ訳）、走らせる試験だけを絞る。nextest は試験を1つずつ別の
+      # プロセスで、crate をまたいで並べて走らせる。1つ落ちても最後まで走らせ、落ちたものを全部出す。
       - name: テスト
         env:
-          PACKAGES: ${{ needs.scope.outputs.packages }}
-        run: cargo test $PACKAGES --locked
+          TESTS: ${{ needs.scope.outputs.tests }}
+        run: cargo nextest run --workspace --locked --no-fail-fast -E "$TESTS"
+      # nextest は文書の中の試験（doctest）を走らせない。今は1つもないが、足したときに見落とさないように回す。
+      - name: 文書の中のテスト
+        run: cargo test --workspace --doc --locked
+      # PR では保存しない（PR ごとに保存すると枠を食い合って消し合う）。落ちた実行の結果も保存しない。
+      - name: ビルドの結果を保存する
+        if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
+        uses: ./.github/actions/build-cache
+        with:
+          mode: save
 
   orca:
     needs: scope
@@ -269,6 +300,42 @@ jobs:
       - name: 依存の脆弱性チェック
         run: cargo audit --file Cargo.lock
 
+  # crate を1つずつ組み立て、`Cargo.toml` に依存の機能（feature）を書き忘れていないかを見る。`--workspace` で組み立てる
+  # clippy と unit-tests は、ほかの crate が同じ機能を使っていると見落とす。PR では回さず、develop に入ったあとに拾う。
+  each-crate:
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: ビルドの結果を取り出す
+        uses: ./.github/actions/build-cache
+        with:
+          mode: restore
+      - name: crate を1つずつ組み立てる
+        run: |
+          # 先に変数へ入れる。for の中に直に書くと、cargo metadata が落ちても1つも調べずに通る。
+          names="$(cargo metadata --no-deps --locked --format-version 1 | jq -er '.packages[].name')"
+          bad=""
+          for name in $names; do
+            echo "::group::$name"
+            cargo check -p "$name" --locked || bad="$bad $name"
+            echo "::endgroup::"
+          done
+          if [ -n "$bad" ]; then
+            echo "::error::単独では組み立てられない crate:$bad（Cargo.toml の依存の features を見る）"
+            exit 1
+          fi
+      - name: ビルドの結果を保存する
+        if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
+        uses: ./.github/actions/build-cache
+        with:
+          mode: save
+
   # PR では回さない。unit-tests と同じ試験をもう一度回して lcov を成果物に置くだけで、合否は決めない。
   # PR のたびに回すと、CI の実行時間の約15%を使い、ほかの検査の順番待ちが延びた（2026-12-22 に数えた）。
   # develop・main への push と、定期・手動の実行（develop-ci が develop で起動するものを含む）で回す。
@@ -365,7 +432,7 @@ jobs:
   # develop で落ちたら、最後に緑だったあとに入った PR にコメントで知らせる（develop_ci.py の report）。
   # audit（新しい脆弱性の公表でも落ちる）と coverage（unit-tests と同じ試験）は見ない。
   develop-red:
-    needs: [format, test, wasm, decision-explanation-feature]
+    needs: [format, test, wasm, decision-explanation-feature, each-crate]
     # 時間切れの job は、失敗でなく cancelled になる（実行ごと止めたときは cancelled() が真なので知らせない）。
     if: ${{ !cancelled() && (failure() || contains(needs.*.result, 'cancelled')) && github.ref == 'refs/heads/develop' }}
     runs-on: ubuntu-latest

@@ -359,6 +359,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -381,6 +382,7 @@ mod tests {
             input_preview: input.into(),
             truncation: None,
             blocked_path: None,
+            approval: None,
         });
         item
     }

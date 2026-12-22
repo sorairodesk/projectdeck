@@ -92,6 +92,7 @@ impl Service {
                     && !pr.from_fork
                     && pr.base == config.base
                     && declared_hold(pr).is_none()
+                    && !super::withdraw::held(pr)
             })
             .collect();
         candidates.sort_by_key(|pr| queue_order(pr));

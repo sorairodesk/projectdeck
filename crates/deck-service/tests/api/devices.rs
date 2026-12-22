@@ -464,6 +464,7 @@ async fn ntfy_tells_only_about_attention_still_open_after_the_delay() {
     let dismiss = AnswerRequest {
         answer: AttentionAnswer::Dismiss(DismissAnswer { reason: None }),
         idempotency_key: key("dismiss"),
+        approval: None,
     };
     read::<AttentionItem>(h.post("/v2/attention/gone/answer", &dismiss).await).await;
 

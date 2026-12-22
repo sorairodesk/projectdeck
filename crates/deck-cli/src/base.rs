@@ -38,7 +38,7 @@ impl fmt::Display for CliError {
         match self {
             CliError::Usage(message) => write!(f, "使い方: {message}"),
             CliError::Unreachable(message) => write!(f, "サービスに届かない: {message}"),
-            CliError::Api(error) => write!(f, "{:?}: {}", error.kind, error.message),
+            CliError::Api(error) => write!(f, "{:?}: {}", error.kind, error.text()),
             CliError::Rejected(message) => f.write_str(message),
         }
     }
@@ -49,6 +49,20 @@ impl std::error::Error for CliError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_api_failure_shows_its_approval_kind() {
+        let error = ApiError::new(deck_api::ApiErrorKind::Invalid, "この答えは選べない");
+        assert_eq!(
+            CliError::Api(error.clone()).to_string(),
+            "Invalid: この答えは選べない"
+        );
+        let error = error.with_approval_kind(deck_api::approval_kinds::RESPONSE_NOT_ALLOWED);
+        assert_eq!(
+            CliError::Api(error).to_string(),
+            "Invalid: この答えは選べない（approval_kind: response_not_allowed）"
+        );
+    }
 
     #[test]
     fn url_joins_without_double_slash() {
