@@ -499,14 +499,14 @@ pub trait CliLauncher: Send + Sync {
         self.launch(spec)
     }
     /// `spec` の子を、開始を許可するまで動かさずに OS の監督下へ置けるか。置けない起動役（別の端末の ssh、
-    /// unix でない環境）は `false`。停止ポートが必須の経路では、`false` の起動は開始前に断る（最初から動く子を
-    /// 起こして、実行ごとの停止証拠のない書込み可能な実行を作らないため）。既定は `true`（試験用の起動役）。
+    /// unix でない環境）は `false`。その起動は、停止のフェンスが開いていると確かめる区間の中で行い、停止の証拠は
+    /// 出せない実行として登録する。既定は `true`（試験用の起動役）。
     fn can_hold(&self, _spec: &LaunchSpec) -> bool {
         true
     }
-    /// この起動役の子の終わりを、何を単位に確かめられるか。起動の前に決まり、変わらない。停止ポートへの登録に
+    /// `spec` の子の終わりを、何を単位に確かめられるか。起動の前に決まり、変わらない。停止ポートへの登録に
     /// 渡す（#773）。別の起動役を包むものは、中身の `supervision()` をそのまま返す。
-    fn supervision(&self) -> crate::Supervision {
+    fn supervision(&self, _spec: &LaunchSpec) -> crate::Supervision {
         crate::Supervision::ProcessWide
     }
     /// `spec` を起動する実行役の CLI の版（#225 の③）。分からなければ `None`（起動は止めない）。

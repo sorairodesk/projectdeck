@@ -418,6 +418,11 @@ impl ProcessCliLauncher {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn cells_root(&self) -> Option<&str> {
+        self.cells.as_ref().map(|root| root.self_path())
+    }
+
     fn command(&self, spec: &LaunchSpec) -> Result<Command, AgentError> {
         let Some(remote) = &spec.remote else {
             let mut command = Command::new(&self.program);
@@ -571,8 +576,8 @@ impl CliLauncher for ProcessCliLauncher {
         cfg!(unix) && spec.remote.is_none()
     }
 
-    fn supervision(&self) -> Supervision {
-        if self.cells.is_some() {
+    fn supervision(&self, spec: &LaunchSpec) -> Supervision {
+        if self.cells.is_some() && self.can_hold(spec) {
             Supervision::ExecutionUnit
         } else {
             Supervision::ProcessWide
@@ -635,19 +640,17 @@ impl ProcessCliLauncher {
     ) -> Result<CliChild<ProcessCliWriter, ProcessCliReader>, AgentError> {
         let mut command = self.command(spec)?;
         drop_inherited_env(&mut command, inherited_session_env(std::env::vars_os()));
-        if self.cells.is_some() && !hold {
+        // 接続先の実行は、手元の cgroup では終わりを確かめられないので、入れない。
+        let cells = self.cells.as_ref().filter(|_| spec.remote.is_none());
+        if cells.is_some() && !hold {
             // 止めておけない子は、動き出す前に cgroup へ入れられない。
             return Err(AgentError::Spawn(
                 "この起動先は、実行ごとの cgroup に入れてから動かせない".into(),
             ));
         }
-        // グループから抜けた（setsid・二重 fork した）子孫は、親が終わると、このプロセスの子として戻ってくる
-        // （サブリーパー）。戻ってきた者を数えて、管理単位の外に書ける子孫が残らない証拠にする。
-        let watch = spec.remote.is_none() && group::arm_subreaper();
         // 実行ごとの監督単位の目印。診断用で、帰属の判断には使わない。
-        let unit = (spec.remote.is_none()).then(group::new_unit);
-        if let Some(unit) = &unit {
-            command.env(group::UNIT_ENV, unit);
+        if spec.remote.is_none() {
+            command.env(group::UNIT_ENV, group::new_unit());
         }
         if hold {
             // 実行役が見つからないのは、これまでどおり起動の失敗として言う（シェルの下だと見えなくなる）。
@@ -670,12 +673,12 @@ impl ProcessCliLauncher {
                 )));
             }
         }
-        let mut cell = match &self.cells {
+        let mut cell = match cells {
             Some(root) => Some(root.cell().map_err(AgentError::Spawn)?),
             None => None,
         };
         if hold {
-            let proc_file = self.cells.as_ref().map(|root| root.self_cgroup());
+            let proc_file = cells.map(|root| root.self_cgroup());
             command = hold_command(
                 &command,
                 cell.as_ref()
@@ -726,8 +729,6 @@ impl ProcessCliLauncher {
             child,
             stdin,
             group,
-            watch,
-            unit,
             held: false,
             stopping: false,
             exit: None,
@@ -813,11 +814,6 @@ pub struct ProcessCliWriter {
     stdin: Option<ChildStdin>,
     /// 子が頭のプロセスグループ（サービスの PC で起こしたときだけ。別の端末の ssh は、先の子孫を見られない）。
     group: Option<u32>,
-    /// 管理単位（グループ）の外へ逃げた子孫を見つける備え（サブリーパー）が有効か。無効なら、グループが空でも
-    /// 子孫全体の停止の証拠にはならない。
-    watch: bool,
-    /// この実行（起動ごと）の監督単位の目印。子の環境に入れてある。
-    unit: Option<String>,
     /// 停止状態で起こして、まだ開始を許可していない。
     held: bool,
     /// 止めると決めた。直接の子を回収する前に、グループの残りへ SIGKILL を送る。
@@ -989,9 +985,8 @@ impl CliWriter for ProcessCliWriter {
         Ok(())
     }
 
-    /// cgroup があるときは、`cgroup.events` の `populated` だけで決める。ないときに空と言えるのは、(1) グループに
-    /// 誰も残らず、(2) グループから抜けて戻ってきた生きた子孫もいないと確かめられたときだけ。(2) を確かめられない
-    /// （サブリーパーがない・/proc を読めない）なら `None`。
+    /// cgroup があるときは、`cgroup.events` の `populated` だけで決める。ないときはグループの空だけを言う。グループ
+    /// から抜けた子孫は分からないので、そのときの監督の方式は停止の証拠にならない `ProcessWide`。
     fn group_empty(&self) -> Option<bool> {
         if let Some(cell) = &self.cell {
             let empty = if cell.placed() {
@@ -1006,14 +1001,7 @@ impl CliWriter for ProcessCliWriter {
             }
             return Some(empty);
         }
-        if !self.group_alone_empty()? {
-            return Some(false);
-        }
-        if !self.watch {
-            return None;
-        }
-        self.unit.as_ref()?;
-        group::escaped_live_children().map(|count| count == 0)
+        self.group_alone_empty()
     }
 }
 
@@ -1026,7 +1014,7 @@ pub(crate) fn reap_zombies_in(proc: &Path, cgroup: &str) -> usize {
 mod group {
     /// 子が停止（SIGSTOP）するのを `wait` まで待つ。止まったら `true`。止まらずに終わった・待ちきれない
     /// ときは `false`。
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(super) fn wait_stopped(pid: u32, wait: std::time::Duration) -> bool {
         use rustix::process::{Pid, WaitOptions, waitpid};
         let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
@@ -1065,7 +1053,7 @@ mod group {
         None
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     pub(super) fn wait_stopped(_: u32, _: std::time::Duration) -> bool {
         false
     }
@@ -1115,8 +1103,8 @@ mod group {
         }
     }
 
-    /// 直接の子として起こした者の pid（サービスの PC で起こしたもの）。これ以外でこのプロセスの子になっている
-    /// 生きた者は、グループから抜けて戻ってきた子孫とみなす。
+    /// 直接の子として起こした者の pid（サービスの PC で起こしたもの）。引き取ったゾンビの回収から除く（終わりの状態は
+    /// `std::process::Child` が読む）。
     fn registry() -> &'static std::sync::Mutex<std::collections::HashSet<u32>> {
         static REGISTRY: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
             std::sync::OnceLock::new();
@@ -1135,17 +1123,6 @@ mod group {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&pid);
-    }
-
-    /// このプロセスを、孤児になった子孫の引き取り先（サブリーパー）にする。Linux だけ。できたら `true`。
-    #[cfg(target_os = "linux")]
-    pub(super) fn arm_subreaper() -> bool {
-        rustix::process::set_child_subreaper(Some(rustix::process::getpid())).is_ok()
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub(super) fn arm_subreaper() -> bool {
-        false
     }
 
     /// 監督単位の目印を入れる環境変数の名前。
@@ -1235,38 +1212,9 @@ mod group {
         Some(out)
     }
 
-    /// 管理単位の外から戻ってきた、生きた（ゾンビでない）子孫の数。確かめられなければ `None`。
-    ///
-    /// 環境の目印（`DECK_SUPERVISION_UNIT`）は、子孫が消したり書き換えたりできて、OS が帰属を保証しない。
-    /// だから「別の実行の目印だから対象外」という除外には使わない（診断用に子の環境へ入れるだけ）。
-    /// このプロセスの直接の子として引き取った、登録（自分が起こした直接の子）にない生きた者は、すべて
-    /// 「子孫が残っている」側に数える。OS 管理単位（cgroup など）で帰属を決める方式は、設計の判断待ち。
-    #[cfg(target_os = "linux")]
-    pub(super) fn escaped_live_children() -> Option<usize> {
-        let known = registry().lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let me = rustix::process::getpid().as_raw_nonzero().get() as u32;
-        escaped_live_children_in(std::path::Path::new("/proc"), me, &known)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn escaped_live_children_in(
-        root: &std::path::Path,
-        me: u32,
-        known: &std::collections::HashSet<u32>,
-    ) -> Option<usize> {
-        let children = my_children_in(root, me)?;
-        Some(
-            children
-                .into_iter()
-                .filter(|(pid, state, _)| *state != 'Z' && !known.contains(pid))
-                .count(),
-        )
-    }
-
     #[cfg(all(test, target_os = "linux"))]
     mod tests {
         use super::*;
-        use std::collections::HashSet;
         use std::os::unix::fs::PermissionsExt;
 
         const ME: u32 = 100;
@@ -1291,34 +1239,7 @@ mod group {
         }
 
         fn count(root: &std::path::Path) -> Option<usize> {
-            escaped_live_children_in(root, ME, &HashSet::new())
-        }
-
-        #[test]
-        fn every_live_unregistered_child_counts_whatever_its_environment_says() {
-            let root = root("attrib");
-            // 自分の目印・別の実行の目印・目印なし・環境が読めない者、いずれも対象外にしない。
-            entry(
-                &root,
-                200,
-                Some("200 (sh) S 100 200 200 0"),
-                Some("DECK_SUPERVISION_UNIT=mine\0"),
-            );
-            entry(
-                &root,
-                201,
-                Some("201 (sh) S 100 201 201 0"),
-                Some("DECK_SUPERVISION_UNIT=other\0"),
-            );
-            entry(&root, 202, Some("202 (sh) S 100 202 202 0"), Some("A=1\0"));
-            entry(&root, 203, Some("203 (sh) S 100 203 203 0"), None);
-            // ゾンビ・別の親の子は数えない。
-            entry(&root, 204, Some("204 (sh) Z 100 204 204 0"), None);
-            entry(&root, 205, Some("205 (sh) S 1 205 205 0"), None);
-            assert_eq!(count(&root), Some(4));
-            // 自分が起こした直接の子は数えない。
-            let known: HashSet<u32> = [200, 201, 202, 203].into();
-            assert_eq!(escaped_live_children_in(&root, ME, &known), Some(0));
+            my_children_in(root, ME).map(|found| found.len())
         }
 
         #[test]
@@ -1342,13 +1263,9 @@ mod group {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
-    pub(super) fn escaped_live_children() -> Option<usize> {
-        None
-    }
-
-    /// サブリーパーになると、グループの子孫は終わったあと、このプロセスが回収するまでゾンビで残る（グループの
-    /// 空の確認を妨げる）。グループのゾンビだけを、登録済みの直接の子（どの実行のものでも）を除いて pid ごとに回収する。
+    /// 孤児はふつう利用者の systemd か init が引き取って回収する（このプロセスは引き取り先にならない）。このプロセスが
+    /// コンテナの pid 1 のときだけは、子孫が終わったあとゾンビで残り、グループの空の確認を妨げる。グループのゾンビだけを、
+    /// 登録済みの直接の子（どの実行のものでも）を除いて pid ごとに回収する。
     #[cfg(target_os = "linux")]
     pub(super) fn reap_group_zombies(group: u32) {
         use rustix::process::{Pid, WaitOptions, waitpid};
@@ -2414,7 +2331,10 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         let ran = dir.path().join("ran");
         let body = format!("echo \"[$DECK_EXEC_CGROUP]\" > {}", ran.display());
         let launcher = in_cells(dir.path(), &fake, &body);
-        assert_eq!(launcher.supervision(), Supervision::ExecutionUnit);
+        assert_eq!(
+            launcher.supervision(&work(dir.path())),
+            Supervision::ExecutionUnit
+        );
         let mut child = launcher.launch_held(&work(dir.path())).unwrap();
         let cell = child.stdin.cell.as_ref().unwrap().path().to_string();
         assert!(cell.contains(r"\x2d"), "{cell}");
@@ -2434,10 +2354,9 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         assert_eq!(child.stdin.group_empty(), Some(true));
     }
 
-    /// cgroup があるときは、サブリーパーを設定できなくても `populated` だけで決まる。ないときは、逃げた子孫を
-    /// 確かめられないので、グループが空でも「分からない」。
+    /// cgroup があるときは `populated` だけで決まる。ないときはグループの空までしか言えず、停止の証拠にはならない。
     #[test]
-    fn without_a_subreaper_only_the_cgroup_can_say_empty() {
+    fn only_the_cgroup_can_be_evidence_of_an_empty_run() {
         for cells in [true, false] {
             let dir = TempDir::new();
             let fake = crate::testing::FakeCgroup::new();
@@ -2447,7 +2366,6 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
                 ProcessCliLauncher::default().with_program(script(dir.path(), "claude", "exit 0"))
             };
             let mut child = launcher.launch_held(&work(dir.path())).unwrap().stdin;
-            child.watch = false;
             child.release().unwrap();
             child.wait().unwrap();
             if let Some(cell) = child.cell.as_ref().map(|cell| cell.path().to_string()) {
@@ -2455,8 +2373,35 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
                 fake.set_events(&cell, "populated 0\n");
                 assert_eq!(child.group_empty(), Some(true));
             } else {
-                assert_eq!(child.group_empty(), None);
+                assert_eq!(child.group_empty(), Some(true));
+                assert_eq!(
+                    launcher.supervision(&work(dir.path())),
+                    Supervision::ProcessWide
+                );
             }
+        }
+    }
+
+    /// 実行を起こしても、サービスは孤児の引き取り先（サブリーパー）にならない。なると、離れた子孫が終わったあと、
+    /// 回収されないゾンビとしてサービスにたまる。
+    #[test]
+    fn starting_a_run_does_not_make_the_service_adopt_orphans() {
+        for cells in [false, true] {
+            let dir = TempDir::new();
+            let fake = crate::testing::FakeCgroup::new();
+            let mut launcher =
+                ProcessCliLauncher::default().with_program(script(dir.path(), "claude", "exit 0"));
+            if cells {
+                launcher = launcher.with_exec_cgroup(&fake.ready());
+            }
+            let mut child = launcher.launch_held(&work(dir.path())).unwrap().stdin;
+            child.release().unwrap();
+            child.wait().unwrap();
+            assert_eq!(
+                rustix::process::child_subreaper().unwrap(),
+                None,
+                "cell={cells}"
+            );
         }
     }
 
@@ -2510,16 +2455,6 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             assert_eq!(child.wait().unwrap().code(), Some(code));
         }
         assert!(!ran.exists());
-    }
-
-    /// cgroup を使う起動役は、入れてから動かせない起動先（別の端末）を断る。
-    #[test]
-    fn a_launch_that_cannot_enter_a_cgroup_is_refused() {
-        let dir = TempDir::new();
-        let fake = crate::testing::FakeCgroup::new();
-        let launcher = in_cells(dir.path(), &fake, "true");
-        let spec = remote_spec(dir.path(), &launcher.program);
-        assert!(matches!(launcher.launch(&spec), Err(AgentError::Spawn(_))));
     }
 
     /// 直接の子を回収したあとの強制終了は、保存したグループの番号に何も送らない。その番号を別の実行が使って

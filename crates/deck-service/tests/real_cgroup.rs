@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 const TOKEN: &str = "deck-test-token-0123456789abcdef0123456789abcdef";
 
-/// 発言ごとに1ターンを終える `claude`。`LEAVE` を含む発言では、`setsid` した子孫を残す。
+/// 発言ごとに1ターンを終える `claude`。`LEAVE` を含む発言では、`setsid` した子孫を残す。`QUIT` なら自分も終わる。
 const CLAUDE: &str = r#"#!/usr/bin/env -S python3 -I
 import json, os, subprocess, sys
 if "--version" in sys.argv:
@@ -45,6 +45,8 @@ for line in sys.stdin:
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     say({"type": "result", "subtype": "success", "is_error": False})
     say({"type": "system", "subtype": "session_state_changed", "state": "idle"})
+    if "QUIT" in line:
+        sys.exit()
 "#;
 
 struct Deck {
@@ -333,6 +335,24 @@ fn a_pause_is_carried_through_to_the_resume() {
     deck.wait_paused(120);
     let prior = &deck.status()["prior_boots"];
     assert_eq!((&prior["ended"], &prior["unknown"]), (&json!(1), &json!(0)));
+}
+
+/// 直接の子が自分で終わり、離れた子孫だけが残っていても、停止の途中に終えて停止済みになる。
+#[test]
+#[ignore = "利用者単位の systemd と cgroup v2 が要る"]
+fn descendants_left_by_a_run_that_ended_by_itself_do_not_hold_the_pause() {
+    let mut deck = Deck::new();
+    deck.start("e", true, &[]);
+    deck.say("一つ目 LEAVE QUIT");
+    std::thread::sleep(Duration::from_secs(3));
+    let [cell] = <[PathBuf; 1]>::try_from(deck.cells()).unwrap();
+    let left = fs::read_to_string(cell.join("cgroup.procs")).unwrap();
+    assert_eq!(left.lines().count(), 1, "残っているのは子孫だけ");
+    deck.pause();
+    deck.wait_paused(120);
+    until("実行の cgroup が残った", 10, || {
+        deck.cells().is_empty()
+    });
 }
 
 /// 同じユニットのまま Service だけが落ちて、実行の子孫が残る。`ready` なら残っていると分かり、いなくなれば停止済みに

@@ -1,5 +1,6 @@
-//! #773：管理単位（プロセスグループ）の外へ逃げた子孫（setsid）が残る間は、グループが空でも停止の証拠にしない。
-//! サブリーパーでプロセス全体の子が変わるので、他の試験と同じプロセスで走らせない（専用の試験ファイル）。
+//! #773：実行ごとの cgroup がない配備では、プロセスグループの外へ逃げた子孫（setsid）を見つけられない。グループが
+//! 空になっても停止の証拠にしない。サービスが孤児の引き取り先（サブリーパー）になることもない。
+//! 逃げた子孫を証拠に入れるのは cgroup がある配備だけで、`stop_real_cgroup.rs` が確かめる。
 
 #![cfg(unix)]
 
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use deck_agent::{
     AgentRuntime, BotStopRequest, ClaudeRuntime, LaunchSpec, ProcessCliLauncher, StartedSession,
-    StopOp, StopPort, scope_digest,
+    StopOp, StopPort, Supervision, scope_digest,
 };
 use deck_api::*;
 
@@ -94,6 +95,12 @@ fn alive(pid: u32) -> bool {
     }
 }
 
+fn parent(pid: u32) -> u32 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let rest = stat.rsplit_once(')').unwrap().1;
+    rest.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
 fn read_pid(file: &Path) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -107,7 +114,7 @@ fn read_pid(file: &Path) -> u32 {
     }
 }
 
-/// 同じプロセスの子を全体で数えるので、この試験ファイルの試験は1つずつ走らせる。
+/// 書いたばかりの偽の CLI を別の試験の子が開いたままにしないよう、1つずつ走らせる。
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn soon() -> Instant {
@@ -115,9 +122,10 @@ fn soon() -> Instant {
 }
 
 /// 子が setsid で別のセッションに子孫を逃がして終わる。グループは空になるが、その子孫は書込める可能性が
-/// あるので、証拠にならない（Pausing を維持）。その子孫が終われば、証拠になる。
+/// あるので、証拠にならない（Pausing を維持）。その子孫が終わっても、分からないので証拠にはならない。逃げた子孫は
+/// サービスの子にならない（終わったあと、サービスにゾンビがたまらない）。
 #[test]
-fn an_escaped_descendant_blocks_the_proof_until_it_is_gone() {
+fn an_escaped_descendant_is_never_taken_as_gone_and_is_not_adopted() {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     if std::process::Command::new("setsid")
         .arg("--version")
@@ -139,17 +147,22 @@ fn an_escaped_descendant_blocks_the_proof_until_it_is_gone() {
     std::thread::sleep(Duration::from_millis(500));
     assert!(alive(escaped));
 
-    let done = s.port.request(request(&s, StopOp::Terminate), soon());
-    let proved = done.as_ref().is_ok_and(|d| d.exit_observed());
-    assert!(!proved, "グループ外の子孫が残るのに証拠になった: {done:?}");
+    let done = s
+        .port
+        .request(request(&s, StopOp::Terminate), soon())
+        .unwrap();
+    assert!(
+        !done.proves_no_write() && done.supervision == Supervision::ProcessWide,
+        "グループ外の子孫が残るのに証拠になった: {done:?}"
+    );
     assert!(alive(escaped), "グループの外の者は止められない前提");
     let check = s
         .port
         .request(request(&s, StopOp::CapabilityCheck), soon())
         .unwrap();
     assert!(!check.proves_no_write(), "{check:?}");
+    assert_ne!(parent(escaped), std::process::id(), "サービスが引き取った");
 
-    // その子孫が終われば、証拠になる。
     kill9(escaped);
     let deadline = Instant::now() + Duration::from_secs(5);
     while alive(escaped) && Instant::now() < deadline {
@@ -159,7 +172,7 @@ fn an_escaped_descendant_blocks_the_proof_until_it_is_gone() {
         .port
         .request(request(&s, StopOp::CapabilityCheck), soon())
         .unwrap();
-    assert!(after.exit_observed(), "{after:?}");
+    assert!(after.supervision_unverified(), "{after:?}");
     let _ = s.runtime.close(&SessionId("exec-1".into()));
 }
 
@@ -170,7 +183,7 @@ fn kill9(pid: u32) {
 }
 
 /// 環境を消して（`env -i`）グループから逃げた子孫は、どの実行のものか決められない。消滅と区別できないので、
-/// 生きている間は証拠にしない。終われば、証拠になる。
+/// 証拠にしない。
 #[test]
 fn an_escaped_descendant_with_no_unit_mark_is_never_taken_as_gone() {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
@@ -210,12 +223,11 @@ fn an_escaped_descendant_with_no_unit_mark_is_never_taken_as_gone() {
         .port
         .request(request(&s, StopOp::CapabilityCheck), soon())
         .unwrap();
-    assert!(after.exit_observed(), "{after:?}");
+    assert!(after.supervision_unverified(), "{after:?}");
     let _ = s.runtime.close(&SessionId("exec-1".into()));
 }
 
 /// 別の実行の目印を名乗ってグループから逃げた子孫も、OS が帰属を保証しないので対象外にしない（目印は診断用）。
-/// 生きている間は証拠にしない。終われば、証拠になる。
 #[test]
 fn an_escaped_descendant_claiming_another_unit_is_never_taken_as_gone() {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
@@ -255,6 +267,6 @@ fn an_escaped_descendant_claiming_another_unit_is_never_taken_as_gone() {
         .port
         .request(request(&s, StopOp::CapabilityCheck), soon())
         .unwrap();
-    assert!(after.exit_observed(), "{after:?}");
+    assert!(after.supervision_unverified(), "{after:?}");
     let _ = s.runtime.close(&SessionId("exec-1".into()));
 }

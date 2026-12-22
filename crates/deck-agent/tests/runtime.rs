@@ -865,26 +865,48 @@ mod stop_registration_first {
         assert_eq!(port.registered().len(), 1);
     }
 
+    /// 止めておけない起動先は、フェンスが開いていると確かめる区間の中で起こす。起こしている間に届いたフェンスの更新は
+    /// 起こし終えるまで待つので、起こしたものは必ず登録に残り、停止の証拠は出せない。
     #[test]
-    fn a_launcher_that_cannot_hold_the_child_is_refused_before_any_child_starts() {
+    fn a_launcher_that_cannot_hold_the_child_starts_it_inside_the_open_fence() {
+        let port = StopPort::new(1);
+        let update: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+        let early: Arc<Mutex<bool>> = Arc::default();
         let launcher = Launcher {
+            cannot_hold: true,
+            during_launch: Some({
+                let (port, update, early) = (port.clone(), update.clone(), early.clone());
+                Arc::new(move || {
+                    let (port, closed) = (port.clone(), Arc::new(Mutex::new(false)));
+                    let done = Arc::clone(&closed);
+                    *update.lock().unwrap() = Some(std::thread::spawn(move || {
+                        port.set_fence(true);
+                        *done.lock().unwrap() = true;
+                    }));
+                    std::thread::sleep(Duration::from_millis(100));
+                    *early.lock().unwrap() = *closed.lock().unwrap();
+                })
+            }),
+            ..Default::default()
+        };
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        runtime.start(spec()).unwrap();
+        update.lock().unwrap().take().unwrap().join().unwrap();
+        assert!(!*early.lock().unwrap(), "起こしている間にフェンスが閉じた");
+        assert!(port.is_fenced());
+        assert_eq!(port.unproven().len(), 1);
+        // 閉じたあとは、何も起こさずに断る。
+        let mut next = spec();
+        next.session_id = Some(SessionId("next".into()));
+        assert_eq!(runtime.start(next), Err(AgentError::Fenced));
+        assert_eq!(launcher.processes.lock().unwrap().len(), 1);
+        assert!(port.pending().is_empty());
+        // 停止ポートのない利用も、これまでどおり起動できる。
+        let plain = Launcher {
             cannot_hold: true,
             ..Default::default()
         };
-        let port = StopPort::new(1);
-        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
-        let error = runtime.start(spec()).unwrap_err();
-        assert!(
-            format!("{error:?}").contains("bot_pause_stop_registration_failed"),
-            "{error:?}"
-        );
-        // 最初から動く子を起こさない。席も登録も残さない。
-        assert!(launcher.processes.lock().unwrap().is_empty());
-        assert!(port.pending().is_empty());
-        assert!(port.registered().is_empty());
-        // 停止ポートのない利用（停止を必須としない経路）は従来どおり起動できる。
-        let mut plain = super::runtime(&launcher);
-        assert!(plain.start(spec()).is_ok());
+        assert!(super::runtime(&plain).start(spec()).is_ok());
     }
 
     #[test]

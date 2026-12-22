@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use deck_agent::{ExecMode, ProcessState, TreeState};
-use deck_api::Timestamp;
+use deck_api::{SessionId, Timestamp};
 use deck_store::{BootRewrite, BotTable, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -58,6 +58,9 @@ pub(super) struct BootRecord {
     /// この起動の実行が残っていないと確かめた。次からは見ない。
     #[serde(default)]
     pub exec_cleared: bool,
+    /// 別の端末（ssh）で動かした実行と、bot の実行か。接続先のことは、ここから観測しても分からない。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outside_runs: BTreeMap<String, bool>,
     /// あとの版が足した欄と `started_at`。書き直すときに落とさない。
     #[serde(flatten)]
     pub rest: Map<String, Value>,
@@ -81,6 +84,7 @@ impl BootRecord {
             exec_started: Some(false),
             boot_nonce: Some(nonce.to_string()),
             exec_cleared: false,
+            outside_runs: BTreeMap::new(),
             rest: Map::from_iter([("started_at".to_string(), json!(now.unix_secs()))]),
         }
     }
@@ -115,6 +119,8 @@ impl Ended {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Verdict {
     Ended(Ended),
+    /// このホストの実行は終わった。別の端末で動かした bot の実行が、接続先で終わったかは分からない。
+    Outside(Vec<String>),
     /// 残っている（残っていないと言えない）。
     Alive(String),
     /// 確かめる手段がない。
@@ -200,10 +206,29 @@ pub(super) struct PriorBoots {
     pub audits: Vec<Audit>,
 }
 
+fn has(runs: &[String], run: &str) -> bool {
+    runs.iter().any(|id| id == run)
+}
+
 impl PriorBoots {
-    /// `from` から今の1つ前まで、記録が全部あり、全部終わったか。
-    pub(super) fn all_ended(&self, from: u64, current: u64) -> bool {
-        (from..current).all(|boot| self.ended(boot))
+    /// 実行 `run` が、`from` から今の1つ前までのどの起動にも残っていないか。記録が全部あることも要る。
+    pub(super) fn run_ended(&self, run: &str, from: u64, current: u64) -> bool {
+        (from..current)
+            .all(|boot| self.ended(boot) || self.outside(boot).is_some_and(|runs| !has(runs, run)))
+    }
+
+    /// `run` が残っているかもしれないのは、別の端末だけか。
+    pub(super) fn run_only_outside(&self, run: &str, from: u64, current: u64) -> bool {
+        !self.run_ended(run, from, current)
+            && (from..current).all(|boot| self.ended(boot) || self.outside(boot).is_some())
+    }
+
+    /// 起動 `boot` の、接続先で終わったか分からない実行。ほかの理由で終わったと言えない起動では `None`。
+    pub(super) fn outside(&self, boot: u64) -> Option<&[String]> {
+        match self.verdicts.get(&boot) {
+            Some(Some(Verdict::Outside(runs))) => Some(runs),
+            _ => None,
+        }
     }
 
     pub(super) fn ended(&self, boot: u64) -> bool {
@@ -264,11 +289,70 @@ impl Service {
 
     /// この起動で実行を起こすことを、最初の予約（手動を含む）の前に残す。自分より新しい起動の記録があれば断る。
     pub(super) fn bot_record_first_run(&self) -> Result<(), String> {
+        self.bot_rewrite_boot(|record| record.exec_started = Some(true))
+    }
+
+    /// 別の端末で動かす実行を、起こす前に残す。bot の実行だった印は消さない。
+    pub(super) fn bot_record_outside(&self, run: &str, bot: bool) -> Result<(), String> {
+        self.bot_rewrite_boot(|record| {
+            *record.outside_runs.entry(run.to_string()).or_default() |= bot;
+        })
+    }
+
+    /// 前の起動の、別の端末で動かした実行（`run` がなければその起動の全部）を、所有者が接続先で終わりを確かめた
+    /// ものとして記録から外す。
+    pub(super) fn bot_confirm_outside(&self, run: Option<&str>, from: u64, to: u64) {
+        let Ok(rows) = lock(&self.inner).store.bot_docs(BotTable::ServiceBoots) else {
+            return;
+        };
+        let mut boots = Vec::new();
+        for (id, seen) in rows {
+            let (Ok(boot), Ok(mut record)) =
+                (id.parse::<u64>(), serde_json::from_str::<BootRecord>(&seen))
+            else {
+                continue;
+            };
+            if boot < from || boot >= to || record.outside_runs.is_empty() {
+                continue;
+            }
+            record
+                .outside_runs
+                .retain(|id, _| run.is_some_and(|run| run != id));
+            boots.push(BootRewrite {
+                boot,
+                seen,
+                body: record.body(),
+                newest_only: false,
+            });
+        }
+        // 書けなければ、次の停止でもう一度確認を求める。
+        if let Err(error) = self.bot_write_boots(&[], boots) {
+            eprintln!(
+                "deck-service: 別の端末の実行の確認を残せない: {}",
+                error.message
+            );
+        }
+    }
+
+    /// 今の起動で、別の端末で動かした実行か。
+    pub(super) fn bot_ran_outside(&self, run: &str) -> bool {
+        lock(&self.bot.record)
+            .as_ref()
+            .and_then(|(_, seen)| serde_json::from_str::<BootRecord>(seen).ok())
+            .is_some_and(|record| record.outside_runs.contains_key(run))
+    }
+
+    /// 今の起動の記録を書き直す。変わらなければ書かない。
+    fn bot_rewrite_boot(&self, change: impl FnOnce(&mut BootRecord)) -> Result<(), String> {
         let mut record = lock(&self.bot.record);
         let (boot, seen) = record.as_mut().ok_or("起動の記録がまだない")?;
-        let mut next: BootRecord =
+        let before: BootRecord =
             serde_json::from_str(seen).map_err(|error| format!("起動の記録を読めない: {error}"))?;
-        next.exec_started = Some(true);
+        let mut next = before.clone();
+        change(&mut next);
+        if next == before {
+            return Ok(());
+        }
         let body = next.body();
         self.bot_write_boots(
             &[],
@@ -307,7 +391,21 @@ impl Service {
                 found.verdicts.insert(boot, None);
                 continue;
             }
-            let verdict = judge(&record, &now, host.as_ref());
+            let mut verdict = judge(&record, &now, host.as_ref());
+            if matches!(verdict, Verdict::Ended(_)) {
+                let workers = lock(&self.dot_workers);
+                let outside: Vec<String> = record
+                    .outside_runs
+                    .iter()
+                    .filter(|(id, bot)| {
+                        **bot || workers.dot_of(&SessionId((*id).clone())).is_some()
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if !outside.is_empty() {
+                    verdict = Verdict::Outside(outside);
+                }
+            }
             if let Verdict::Ended(evidence) = verdict {
                 let mut detail = json!({"service_boot": boot, "evidence": evidence.as_str()});
                 if record.host_id != now.host_id {
@@ -413,6 +511,7 @@ mod tests {
             exec_started: Some(true),
             boot_nonce: Some("n".into()),
             exec_cleared: false,
+            outside_runs: BTreeMap::new(),
             rest: Map::new(),
         }
     }
@@ -420,6 +519,7 @@ mod tests {
     fn kind(verdict: Verdict) -> &'static str {
         match verdict {
             Verdict::Ended(evidence) => evidence.as_str(),
+            Verdict::Outside(_) => "outside",
             Verdict::Alive(_) => "alive",
             Verdict::Unverified(_) => "unverified",
             Verdict::Unknown => "unknown",

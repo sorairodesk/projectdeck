@@ -106,7 +106,7 @@ fn read_pid(file: &Path) -> u32 {
     }
 }
 
-/// 実行ごとの cgroup がないと、子孫は同じプロセスの子を全体で数える。別の試験の子孫と混ざらないよう、1つずつ走らせる。
+/// 書いたばかりの偽の CLI を別の試験の子が開いたままにしないよう、1つずつ走らせる。
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -274,7 +274,6 @@ fn a_held_child_that_is_never_released_never_runs_and_is_reaped() {
     let mut child = launcher.launch_held(&spec_for(&dir)).unwrap();
     child.stdin.kill_group().unwrap();
     child.stdin.wait().unwrap();
-    // プロセス全体で数えるので、同じ試験プロセスの別の試験の一時的な子が消えるまで待つ。
     let deadline = Instant::now() + Duration::from_secs(10);
     while child.stdin.group_empty() != Some(true) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));

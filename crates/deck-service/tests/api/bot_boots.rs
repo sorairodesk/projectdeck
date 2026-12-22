@@ -1,6 +1,7 @@
 //! #773：Service の再起動をまたぐ停止の確認（起動の記録、前の Service の実行の判定、保留の解除）。
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU32;
 
 use deck_agent::{
     ExecMode, FakeSupervisor, ProcessState, Registration, ServiceProcess, StartedBy, StopPort,
@@ -513,4 +514,128 @@ async fn an_abandoned_adoption_stops_counting_after_eight_days_without_a_write()
         drop(place.start(&setup));
         assert_eq!(place.min_reader(), expected);
     }
+}
+
+/// 別の端末（ssh）で動かした実行を、本物の起動役と同じ順で残す。手元の ssh は終わっている。
+fn run_outside(port: &StopPort, id: &str, by: StartedBy) {
+    port.record_outside(id, by == StartedBy::Bot).unwrap();
+    port.register(Registration {
+        supervision: Supervision::ProcessWide,
+        ..run_of(id, by, FakeSupervisor::exited())
+    })
+    .unwrap();
+}
+
+/// 別の端末の bot の実行が接続先で終わったかは、再起動のあとに手元の cgroup が空でも、ホストが再起動しても分からない。
+/// 停止済みにせず、停止を取り消したあとに所有者が確かめたときだけ外す。利用者が動かしたものは妨げない。
+#[tokio::test]
+async fn a_remote_run_of_an_earlier_boot_is_cleared_only_by_the_owner() {
+    for (boot, by, held) in [
+        ("b1", StartedBy::Bot, true),
+        ("b2", StartedBy::Bot, true),
+        ("b1", StartedBy::Manual, false),
+    ] {
+        let place = Place::new();
+        {
+            let (_h, port) = place.start(&host("b1", ExecMode::Ready, "/a.service", 10));
+            run_outside(&port, "far", by);
+        }
+        let now = host(boot, ExecMode::Ready, "/a.service", 20);
+        let tree = root("/a.service", 10);
+        now.show(ProcessState::Ended, &tree, TreeState::Gone);
+        let (h, _port) = place.start(&now);
+        pause_bot(&h);
+        if !held {
+            assert_eq!(left(&h), []);
+            continue;
+        }
+        assert_eq!(left(&h), [unverified(1)], "{boot}");
+        let shown = h.service.bot_status().unwrap();
+        assert!(shown.unresolved[0].detail.contains("別の端末"));
+        assert_eq!(shown.prior_boots.unwrap().ended, 0);
+        cancel_bot_pause(&h);
+        h.service.bot_hourly().unwrap();
+        assert_eq!(h.service.bot_status().unwrap().exclusions.len(), 1);
+        resolve_bot_holds(&h).unwrap();
+        assert!(h.service.bot_status().unwrap().exclusions.is_empty());
+        let released = &place.audits("local_hold_released")[0]["observed"];
+        assert_eq!(released["owner_confirmed_outside"][0], "far");
+        assert!(released.get("stop_evidence").is_none());
+        // 一度確かめたものは、次の停止で聞かない。
+        pause_bot(&h);
+        assert_eq!(left(&h), []);
+    }
+}
+
+/// 停止の途中で再起動しても、別の端末の実行の項目は残る。同じ起動の手元の実行の項目は、今までどおり消える。
+#[tokio::test]
+async fn only_the_local_runs_are_resolved_by_a_restart_in_the_middle_of_a_pause() {
+    let place = Place::new();
+    {
+        let (h, port) = place.start(&host("b1", ExecMode::Ready, "/a.service", 10));
+        run_outside(&port, "far", StartedBy::Bot);
+        port.register(run_of("near", StartedBy::Bot, FakeSupervisor::alive()))
+            .unwrap();
+        pause_bot(&h);
+        h.service.bot_drive().unwrap();
+        let shown = h.service.bot_status().unwrap().unresolved;
+        assert_eq!(shown.len(), 2);
+        let far = shown.iter().find(|u| u.target == "far").unwrap();
+        assert!(far.detail.contains("別の端末"), "{}", far.detail);
+    }
+    let now = host("b1", ExecMode::Ready, "/a.service", 20);
+    let tree = root("/a.service", 10);
+    now.show(ProcessState::Ended, &tree, TreeState::Gone);
+    let (h, _port) = place.start(&now);
+    let far = (
+        "bot_pause_supervision_unsupported".to_string(),
+        "far".to_string(),
+    );
+    assert_eq!(left(&h), [far, unverified(1)]);
+    cancel_bot_pause(&h);
+    resolve_bot_holds(&h).unwrap();
+    pause_bot(&h);
+    assert_eq!(left(&h), []);
+}
+
+/// 残りを終える頼みを数える監督者。
+struct Leftover(AtomicU32);
+
+impl deck_agent::Supervisor for Leftover {
+    fn interrupt(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn terminate_and_reap(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn observe(&self) -> deck_agent::Observation {
+        deck_agent::Observation::Alive
+    }
+    fn end_leftovers(&self, after: std::time::Duration) -> bool {
+        assert_eq!(after.as_secs(), 60, "待機中のプロセスと同じ猶予");
+        self.0.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+}
+
+/// 直接の子が終わったあとに残った子孫は、停止の途中だけ、bot の実行のものだけを終える。
+#[tokio::test]
+async fn what_a_bot_run_left_behind_is_ended_only_while_pausing() {
+    let place = Place::new();
+    let (h, port) = place.start(&host("b1", ExecMode::Ready, "/a.service", 10));
+    let [bot, hand] = [StartedBy::Bot, StartedBy::Manual].map(|by| {
+        let left = Arc::new(Leftover(AtomicU32::new(0)));
+        port.register(Registration {
+            supervisor: left.clone(),
+            ..run_of(&format!("{by:?}"), by, FakeSupervisor::alive())
+        })
+        .unwrap();
+        left
+    });
+    let asked = |of: &Leftover| of.0.load(Ordering::SeqCst);
+    h.service.tick_coordinators();
+    assert_eq!(asked(&bot), 0, "動いている間は触らない");
+    pause_bot(&h);
+    h.service.tick_coordinators();
+    assert_eq!((asked(&bot), asked(&hand)), (1, 0));
 }

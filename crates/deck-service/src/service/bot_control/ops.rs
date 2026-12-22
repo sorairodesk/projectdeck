@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use deck_agent::{BotStopRequest, STOP_DEADLINE, StartedBy, StopError, StopOp, StopPort};
 use deck_api::{
@@ -425,6 +425,11 @@ impl Service {
         port.set_first_run_record(move || {
             let service = service.upgrade().ok_or("サービスが終わっている")?;
             service.bot_record_first_run()
+        });
+        let service = Arc::downgrade(self);
+        port.set_outside_record(move |run, bot| {
+            let service = service.upgrade().ok_or("サービスが終わっている")?;
+            service.bot_record_outside(run, bot)
         });
         *lock(&self.bot.stop_port) = Some(port);
         self.bot_sync_fence();
@@ -1199,6 +1204,9 @@ impl Service {
                 return Err(conflict("bot_pause_fenced", "この保留はもう解除済み"));
             }
         }
+        let outside = observed
+            .as_ref()
+            .is_some_and(|observed| observed.get("owner_confirmed_outside").is_some());
         let mut audit_detail = json!({
             "hold_id": hold_id,
             "origin_generation": state.items[at].origin_generation,
@@ -1247,7 +1255,7 @@ impl Service {
             "revision": revision,
             "detail": audit_detail,
         }))];
-        self.bot_finish(
+        let response = self.bot_finish(
             revision,
             &state,
             audits,
@@ -1255,7 +1263,19 @@ impl Service {
             command,
             fingerprint,
             (None, None),
-        )
+        )?;
+        if outside {
+            match (prior_boot(&item0.reference), item0.service_boot) {
+                (Some(boot), _) => self.bot_confirm_outside(None, boot, boot + 1),
+                (None, Some(from)) => self.bot_confirm_outside(
+                    Some(&item0.reference),
+                    from,
+                    self.bot_boot_generation(),
+                ),
+                (None, None) => {}
+            }
+        }
+        Ok(response)
     }
 
     /// 保留の元になった実行に、書き込めるプロセスが残っていないことの証拠。今の Service の停止の証拠と、前の Service の
@@ -1267,8 +1287,12 @@ impl Service {
             if prior.ended(boot) {
                 return Ok(json!({"prior_boots_ended": [boot]}));
             }
+            if let Some(runs) = prior.outside(boot) {
+                return Ok(json!({"owner_confirmed_outside": runs}));
+            }
         } else if let Some(from) = hold.service_boot.filter(|boot| *boot <= current)
-            && prior.all_ended(from, current)
+            && (prior.run_ended(&hold.reference, from, current)
+                || prior.run_only_outside(&hold.reference, from, current))
         {
             // 今の Service に同じ実行の世代があれば、その全部の証拠が要る。項目を作ったのが今の Service なら、世代が
             // なければ証拠がない。
@@ -1288,7 +1312,13 @@ impl Service {
                     ),
                     Probe::Proven
                 );
-            if proven || (!known && from < current) {
+            if !known && prior.run_only_outside(&hold.reference, from, current) {
+                // 接続先のことは観測できない。所有者が見て確かめたことだけを根拠に解除し、監査でもそう残す。
+                return Ok(json!({"owner_confirmed_outside": [hold.reference]}));
+            }
+            if prior.run_ended(&hold.reference, from, current)
+                && (proven || (!known && from < current))
+            {
                 return Ok(json!({
                     "stop_evidence": proven,
                     "prior_boots_ended": (from..current).collect::<Vec<_>>(),
@@ -1567,8 +1597,15 @@ impl Service {
         for (boot, verdict) in &prior.verdicts {
             let reference = format!("{PRIOR_BOOT}{boot}");
             let (code, detail) = match verdict {
-                Some(Verdict::Alive(why)) => ("bot_pause_prior_boot_alive", why),
-                Some(Verdict::Unverified(why)) => ("bot_pause_prior_boot_unverified", why),
+                Some(Verdict::Alive(why)) => ("bot_pause_prior_boot_alive", why.clone()),
+                Some(Verdict::Unverified(why)) => ("bot_pause_prior_boot_unverified", why.clone()),
+                Some(Verdict::Outside(runs)) => (
+                    "bot_pause_prior_boot_unverified",
+                    format!(
+                        "別の端末（ssh）で動かした bot の実行が、接続先で終わったかを確かめられない: {}",
+                        runs.join("、")
+                    ),
+                ),
                 _ => continue,
             };
             let id = machine::add_item(
@@ -1609,7 +1646,7 @@ impl Service {
                 (None, Some(from)) => {
                     from < current
                         && !known.contains(&i.reference)
-                        && prior.all_ended(from, current)
+                        && prior.run_ended(&i.reference, from, current)
                 }
                 (None, None) => false,
             })
@@ -1636,9 +1673,14 @@ impl Service {
                 return;
             }
         };
+        let port = self.bot_port();
         for (id, _) in runs {
             if let Err(error) = runtime.stop_if_idle(&SessionId(id.clone()), IDLE_STOP_SECS) {
                 eprintln!("deck-service: 待機中の bot の実行 {id} を終えられない: {error}");
+            }
+            // 直接の子が終わったあとに残った子孫は、会話の一覧にいないので、停止ポートの側から終える。
+            if let Some(port) = &port {
+                port.end_leftovers(&id, Duration::from_secs(IDLE_STOP_SECS.into()));
             }
         }
     }
@@ -1719,6 +1761,15 @@ impl Service {
             Ok(evidence) if evidence.proves_no_write() => Probe::Proven,
             // 終了は観測したが、実行単位の監督能力がない配備。プロセス全体の子孫走査だけでは、書込み可能な
             // 引き渡しを許さない。
+            Ok(evidence)
+                if evidence.supervision_unverified() && self.bot_ran_outside(execution) =>
+            {
+                Probe::Unproven {
+                    code: "bot_pause_supervision_unsupported",
+                    detail: "別の端末（ssh）で動かした実行は、接続先で終わったかを確かめられない"
+                        .into(),
+                }
+            }
             Ok(evidence) if evidence.supervision_unverified() => Probe::Unproven {
                 code: "bot_pause_supervision_unsupported",
                 detail: format!(

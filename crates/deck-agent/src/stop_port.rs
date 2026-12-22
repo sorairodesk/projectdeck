@@ -39,7 +39,8 @@ pub enum StopOp {
 pub struct ExitProof {
     /// 子が頭だったプロセスグループの ID。
     pub process_group: u32,
-    /// そのグループに、子孫を含むプロセスが1つも残っていないと確かめた。
+    /// そのグループに、子孫を含むプロセスが1つも残っていないと確かめた。グループから抜けた子孫まで含めて言えるのは、
+    /// [`Supervision::ExecutionUnit`] のときだけ。
     pub descendants_gone: bool,
     /// 子を一度も起こさなかった（ゲートのロックの下で確定している）。この場合だけ、監督の能力に関わらず
     /// 書き込み能力がないと言える。
@@ -58,8 +59,9 @@ pub enum Supervision {
     /// 移ったもの、systemd（`systemd-run --user` など）・docker・cron・at などの常駐に頼んで起こしたもの、ssh で
     /// 別の PC に起こしたもの。防ぐには、cgroup の書き込みと常駐への口を子から見えなくする隔離が要る（#90）。
     ExecutionUnit,
-    /// プロセス全体の子孫走査（サブリーパー）しか使えない。別の実行の子孫と区別できず、環境の目印は
-    /// 子孫が書き換えられるので帰属の証拠にならない。実行単位の停止証拠としては未確立。
+    /// 実行単位では確かめられない。見られるのは、直接の子の終わりとプロセスグループの空まで（別の端末の実行は、
+    /// 手元の ssh の終わりだけ）で、グループから抜けた子孫や接続先に残ったものは分からない。終わりを見ても、停止の
+    /// 証拠にはしない。
     ProcessWide,
 }
 
@@ -83,6 +85,11 @@ pub trait Supervisor: Send + Sync {
     fn terminate_and_reap(&self) -> Result<(), String>;
     /// OS から見た今の状態。子・派生ジョブまで確かめられないときは `Alive` を返す。
     fn observe(&self) -> Observation;
+    /// 直接の子を回収してから `after` たっても実行のまとまりに残っているものへ、終了を送る。送ったら `true`。直接の
+    /// 子が動いている間と、残りにだけ安全に送れない監督者は、何もしない。終わったかは `observe` で確かめる。
+    fn end_leftovers(&self, _after: Duration) -> bool {
+        false
+    }
 }
 
 /// 実行を始めた側。停止の確認対象を選ぶのに使う。入れ忘れが対象に入る側に倒れるよう、既定は `Bot`。
@@ -182,7 +189,7 @@ impl BotStopEvidence {
         self.exit_observed() && self.supervision != Supervision::ProcessWide
     }
 
-    /// 実終了と子孫の消滅を観測したか（監督の単位は問わない）。これだけでは書込み可能な引き渡しを
+    /// 実終了とグループの消滅を観測したか（監督の単位は問わない）。これだけでは書込み可能な引き渡しを
     /// 許さない（[`Self::proves_no_write`] を使う）。診断と、未対応の配備の説明に使う。
     pub fn exit_observed(&self) -> bool {
         self.result == StopResult::ExitedAndReaped
@@ -350,11 +357,15 @@ struct FirstRun {
 
 type FirstRunRecord = dyn Fn() -> Result<(), String> + Send + Sync;
 
+/// 別の端末で動かす実行（実行 ID と、bot の実行か）を残す処理。
+type OutsideRecord = dyn Fn(&str, bool) -> Result<(), String> + Send + Sync;
+
 /// 停止ポート。複製しても同じ登録表を指す。
 #[derive(Clone)]
 pub struct StopPort {
     service_boot: Arc<std::sync::atomic::AtomicU64>,
     first: Arc<Mutex<FirstRun>>,
+    outside: Arc<Mutex<Option<Arc<OutsideRecord>>>>,
     registry: Arc<Mutex<Registry>>,
 }
 
@@ -364,6 +375,7 @@ impl StopPort {
         Self {
             service_boot: Arc::new(std::sync::atomic::AtomicU64::new(service_boot)),
             first: Arc::default(),
+            outside: Arc::default(),
             registry: Arc::new(Mutex::new(Registry {
                 entries: HashMap::new(),
                 retired: HashMap::new(),
@@ -417,6 +429,49 @@ impl StopPort {
             first.recorded = true;
         }
         Ok(())
+    }
+
+    /// 別の端末で動かす実行を残す処理を渡す。手元の ssh の終わりは接続先の終わりを示さないので、起動し直したあとも
+    /// 未確認として扱えるように、起こす前と、bot の仕事を受けたときに呼ぶ。登録表のロックの外で呼ぶ。
+    pub fn set_outside_record(
+        &self,
+        record: impl Fn(&str, bool) -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        *self.outside.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(record));
+    }
+
+    pub fn record_outside(&self, execution_id: &str, bot: bool) -> Result<(), StopError> {
+        let record = self
+            .outside
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        record
+            .map_or(Ok(()), |record| record(execution_id, bot))
+            .map_err(|reason| {
+                StopError::NotRegistered(format!("別の端末で動かすことを記録できない（{reason}）"))
+            })
+    }
+
+    /// 終わりを証明していない `execution_id` の全部の世代で、直接の子の終わりから `after` たっても残っているものに
+    /// 終了を送る（[`Supervisor::end_leftovers`]）。登録表のロックは、監督者を引く間だけ持つ。
+    pub fn end_leftovers(&self, execution_id: &str, after: Duration) -> bool {
+        let supervisors: Vec<_> = {
+            let registry = self.lock();
+            registry
+                .entries
+                .get(execution_id)
+                .into_iter()
+                .chain(registry.displaced.iter())
+                .filter(|e| e.registration.execution_id == execution_id)
+                .map(|e| Arc::clone(&e.registration.supervisor))
+                .collect()
+        };
+        let mut sent = false;
+        for supervisor in supervisors {
+            sent |= supervisor.end_leftovers(after);
+        }
+        sent
     }
 
     fn check_open(&self) -> Result<(), StopError> {
