@@ -1,5 +1,5 @@
 // キーボードだけで、判断・似た判断待ち・スレッドへの返信・看板を最後まで通せるかを確かめる（#220、#718）。
-// 判断待ちのキー（#383）と、判断待ちを開いたときの「見た」（#237・#254、ここだけマウスも使う）も見る。
+// 判断待ちのキー（#383）と、判断待ちを開いたときの「見た」（#237・#254）も見る。
 // 判断待ちの続きのセッションの行と、入口の数の印（#482）も見る。
 // 同じ流れで、焦点が移るたびに読み上げで聞こえるもの（役割・名前・状態）を記録し、読み上げで通せるかも見る。
 //
@@ -9,7 +9,7 @@
 // 配り方は run.mjs と同じ（serve を使う）。
 //
 // 押すのは Tab・Shift+Tab・Enter・Space・Esc・矢印と、文を書く文字だけ。マウスも、要素を直接押す・
-// 焦点を当てる操作も使わない。焦点のある要素は、Chrome が読み上げに使う名前と役割（DevTools の
+// 焦点を当てる操作も使わない（「見た」「判断のキー」「片付ける順」は、場面を作るためにマウスなども使う）。焦点のある要素は、Chrome が読み上げに使う名前と役割（DevTools の
 // アクセシビリティの木）で見る。各段で、焦点の当たった要素に名前があるかも確かめる。
 //
 // 通せなかったところ（たどり着けない・名前がない・答えが届かない など）は、
@@ -379,18 +379,23 @@ async function patchAttention(context, id, change) {
   });
 }
 
-/// 判断のキー（#383）：矢印で移り、A で推す案、R で理由の欄、Enter で会話、Esc で一覧へ。
-async function decisionKeys({ fresh }, base, api, gaps) {
-  const context = await fresh();
-  // 1件を権限の確認に見せかける（見本のサーバーは、CLI のない権限の確認を起動のときに閉じる）。
-  await patchAttention(context, KEYED.permission, (item) => ({
+/// 判断待ちを、権限の確認に見せかける。
+function asPermission(item) {
+  return {
     ...item,
     kind: "permission",
     options: ["許可", "拒否"],
     recommended: 0,
     permission: { request_id: "sample-request", tool_name: "Bash", input_preview: "ls" },
     display: { ...item.display, one_tap: true },
-  }));
+  };
+}
+
+/// 判断のキー（#383）：矢印で移り、A で推す案、R で理由の欄、Enter で会話、Esc で一覧へ。
+async function decisionKeys({ fresh }, base, api, gaps) {
+  const context = await fresh();
+  // 1件を権限の確認に見せかける（見本のサーバーは、CLI のない権限の確認を起動のときに閉じる）。
+  await patchAttention(context, KEYED.permission, asPermission);
   const { page, cdp, errors, writes } = await open(context, base, "#/attention", '[data-ui="attention-item"]');
   const flow = new Flow("判断のキー", page, cdp, gaps);
   const say = (label, ok, note = "") => {
@@ -503,7 +508,7 @@ async function decisionKeys({ fresh }, base, api, gaps) {
 }
 
 /// 画面に届く応答に、Deck が持つセッションを3つ足す：終わって未読、作業中、待機。既読の位置は、昔から数え始めた
-/// ことにして、足した発言を未読にする。
+/// ことにして、足した発言を未読にする。KEYED.permission は権限の確認に見せかける（「拒否する理由」の欄を出す）。
 async function addQueue(context) {
   await context.addInitScript(() => localStorage.setItem("deck-web.read-marks", JSON.stringify({ v: 1, floor: 1, items: {} })));
   await context.route("**/v2/state**", async (route) => {
@@ -520,11 +525,13 @@ async function addQueue(context) {
     });
     // 終わったプロセスの観測は、5分で古くなる。
     body.sessions = [...body.sessions, own(QUEUE.unread, "done", "stale"), own(QUEUE.working, "working", "fresh"), own(QUEUE.idle, "idle", "fresh")];
+    body.attention = body.attention.map((item) => (item.id === KEYED.permission ? asPermission(item) : item));
     body.said = [...(body.said ?? []), { session: QUEUE.unread, seq: 1, at: body.generated_at }];
     return route.fulfill({ response, json: body });
   });
   await context.route("**/v2/agents**", async (route) => {
     const response = await route.fetch();
+    if (!response.ok()) return route.fulfill({ response });
     const body = await response.json();
     const row = (id, state) => ({ session: id, title: id, state, role: "work" });
     // サービスの区分の並び（deck-service の agents.rs）。待機は作業中と同じ区分で届く。
@@ -533,7 +540,7 @@ async function addQueue(context) {
       { kind: "active", rows: [row(QUEUE.idle, "idle"), row(QUEUE.working, "working")] },
       { kind: "others", rows: [row(QUEUE.unread, "unknown")] },
     ];
-    await route.fulfill({ response, json: body });
+    return route.fulfill({ response, json: body });
   });
 }
 
@@ -572,15 +579,23 @@ async function waitingQueue({ fresh }, base, gaps) {
   if (onRow) {
     let now = await flow.press("a");
     say("続きの行で A を押しても、選んである判断待ちに答えない", !(await held()), short(now));
-    now = await flow.press("r");
-    say("続きの行で R を押しても、焦点が動かない", now?.key === QUEUE.working, short(now));
     now = await flow.press("ArrowDown");
     say("続きの行で ↓ を押しても、選んである判断待ちが替わらない", (await opened()) === KEYED.recommended && now?.key === QUEUE.working, short(now));
     // 行が別の組へ移ると、焦点は文書の頭へ落ちる。それと同じ様子にする。
     await page.evaluate(() => document.activeElement?.blur());
+    // A が効いてしまうと、次の Enter が「取り消す」を押して跡が消えるので、1つずつ見る。
     await flow.press("a");
+    say("続きの行から焦点が落ちたあとも、A が効かない", !(await held()));
     await flow.press("Enter");
-    say("続きの行から焦点が落ちたあとも、A と Enter が効かない", !(await held()) && (await hash()) === "#/attention", await hash());
+    say("続きの行から焦点が落ちたあとも、Enter が効かない", (await hash()) === "#/attention", await hash());
+  }
+  // R は「拒否する理由」の欄がある1件（権限の確認）を選んだときに見る。
+  await page.click(rowOf(KEYED.permission));
+  await page.waitForSelector('.attention-detail textarea[aria-label="拒否する理由"]');
+  const denyRow = await flow.tabTo("動いている行（権限の確認を選んだとき）", (i) => i.ownUi === "agent-row" && i.key === QUEUE.working);
+  if (denyRow) {
+    const now = await flow.press("r");
+    say("続きの行で R を押しても、拒否の理由の欄へ移らない", now?.key === QUEUE.working, short(now));
   }
   // 効かないのは続きの行のときだけ（上の確かめが空回りしていないか）。
   await page.click(rowOf(KEYED.recommended));
@@ -594,18 +609,17 @@ async function waitingQueue({ fresh }, base, gaps) {
   const order = await page.$$eval('[data-ui="attention-item"]', (rows) => rows.map((row) => row.getAttribute("data-ui-key")));
   await page.click('.deck-nav a[href="#/ideas"]');
   await page.waitForSelector('[data-ui="attention-rest"]', { state: "detached" });
+  const top = `#/attention/${encodeURIComponent(order[0])}`;
   const badge = await flow.tabTo("判断待ちの数の印", (i) => i.ownUi === "nav-jump" && i.key === "attention");
   if (badge) {
     say("判断待ちの数の印は、件数と行き先を名前に持つ", badge.name === `判断待ち ${order.length} 件。いちばん上の1件を開く`, short(badge));
     await flow.press("Enter");
     await page.waitForSelector('[data-ui="attention-item"][aria-pressed="true"]');
-    const top = `#/attention/${encodeURIComponent(order[0])}`;
     say("印を Enter で押すと、いちばん上の1件が開く", (await opened()) === order[0] && (await hash()) === top, `${await opened()} ${await hash()}`);
     // 行き先が今と同じでも、別の1件か「回答済み」を見ていれば戻す。
     await page.click(rowOf(order[1]));
     await page.click(jump("attention"));
-    await page.waitForTimeout(300);
-    say("別の1件を見ているときに印を押すと、いちばん上へ戻る", (await opened()) === order[0], await opened());
+    say("別の1件を見ているときに印を押すと、いちばん上へ戻る", await until(3_000, async () => (await opened()) === order[0]), await opened());
     await page.click('.attention-list .tab:not([data-ui="attention-open-tab"])');
     await page.waitForSelector('[data-ui="attention-item"]', { state: "detached" });
     await page.click(jump("attention"));
@@ -616,15 +630,21 @@ async function waitingQueue({ fresh }, base, gaps) {
   // 終わって未読の数の印：その会話を開く。
   const colors = await page.$$eval(".deck-nav .nav-jump .nav-count", (list) => list.map((el) => getComputedStyle(el).color));
   say("終わって未読の印は、判断待ちの印と色が違う", colors.length === 2 && colors[0] !== colors[1], colors.join(" / "));
-  const unread = await flow.tabTo("終わって未読の数の印", (i) => i.ownUi === "nav-jump" && i.key === "agents");
   say("答えを送っていない", !writes.some((w) => w.includes("/answer")), writes.join(", "));
   if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
+  // ここから先は、見本のサーバーにないセッションを開く。行き先だけを見て、中身とエラーは見ない。
+  const working = await flow.tabTo("動いている行（会話を開く）", (i) => i.ownUi === "agent-row" && i.key === QUEUE.working);
+  if (working) {
+    await flow.press("Enter");
+    say("続きの行で Enter を押すと、その行の会話が開く", (await hash()) === `#/sessions/${QUEUE.working}`, await hash());
+  }
+  const unread = await flow.tabTo("終わって未読の数の印", (i) => i.ownUi === "nav-jump" && i.key === "agents");
   if (unread) {
     say("終わって未読の数の印は、件数と行き先を名前に持つ", unread.name === "終わって未読 1 件。いちばん新しい1件を開く", short(unread));
-    // 足したセッションは見本のサーバーにないので、開いた先の中身は見ない。
     await flow.press("Enter");
     say("印を Enter で押すと、その会話が開く", (await hash()) === `#/sessions/${QUEUE.unread}`, await hash());
   }
+  await context.unrouteAll({ behavior: "ignoreErrors" });
   await context.close();
 
   // 狭い画面：並びは同じ。下のタブの印を押すと1件が、タブの名前を押すと一覧が開く。
@@ -642,11 +662,21 @@ async function waitingQueue({ fresh }, base, gaps) {
   await small.page.waitForSelector('[data-ui="attention-rest"]', { state: "detached" });
   await small.page.click(`.tab-bar ${jump("attention")}`);
   await small.page.waitForSelector('[data-ui="attention-item"][aria-pressed="true"]');
-  say("下のタブの印を押すと、いちばん上の1件が開く", (await opened(small.page)) === order[0], await opened(small.page));
+  // `#/attention` を開いただけでも先頭は選ばれるので、行き先と、中身が一覧より先に出ることも見る。
+  const detailFirst = await small.page.evaluate(() => {
+    const at = (selector) => document.querySelector(selector).getBoundingClientRect().top;
+    return at(".attention-detail") < at(".attention-items");
+  });
+  say(
+    "下のタブの印を押すと、いちばん上の1件が開く",
+    (await opened(small.page)) === order[0] && (await hash(small.page)) === top && detailFirst,
+    `${await opened(small.page)} ${await hash(small.page)} ${detailFirst ? "中身が先" : "一覧が先"}`,
+  );
   await tab.locator(".tab-label").click();
   say("下のタブの名前を押すと、一覧が開く", await until(3_000, async () => (await hash(small.page)) === "#/attention"), await hash(small.page));
   await small.page.click(`.tab-bar ${jump("agents")}`);
   say("下のタブの終わって未読の印を押すと、その会話が開く", await until(3_000, async () => (await hash(small.page)) === `#/sessions/${QUEUE.unread}`), await hash(small.page));
+  await phone.unrouteAll({ behavior: "ignoreErrors" });
   await phone.close();
   return flow;
 }
