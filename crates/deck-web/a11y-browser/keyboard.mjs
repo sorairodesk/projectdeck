@@ -606,7 +606,8 @@ async function decisionKeysRest({ fresh }, base, gaps) {
     say("答えを送っている間は、Enter で会話を開かない", (await hash()).startsWith("#/attention"), `${await hash()} ${short(now)}`);
   }
   if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
-  await context.unrouteAll({ behavior: "ignoreErrors" });
+  // 止めてある答えは、止めるのをやめると見本のサーバーへ届いてしまうので、止めたまま閉じる。
+  await context.unroute("**/v2/state**");
   await context.close();
   return flow;
 }

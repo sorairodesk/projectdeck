@@ -21,6 +21,25 @@
 main:has(> .works-split.three-panes) > .notice { margin-right: calc(var(--panes) + var(--tools-room)); }
 .works-split.three-panes .works-head { padding-right: var(--tools-room); }
 
+/* UI pick の欄を開いている間は、その分だけ本文が狭くなる（#895）。看板の3列が1段で読めるよう、判断待ちの欄を
+   隠して看板に回す（書きかけの答えは残る）。並べる規則は、列の下限のために残す */
+.up-with-panel .works-split .asks-pane { display: none; }
+.up-with-panel .works-split.three-panes { grid-template-columns: minmax(0, 1fr); }
+.up-with-panel .works-split.three-panes.bot-open { grid-template-columns: minmax(0, 1fr) var(--width-list); }
+.up-with-panel .shell-main:has(.works-split.three-panes) .top { right: var(--space-6); }
+.up-with-panel main:has(> .works-split.three-panes) > .notice { margin-right: var(--tools-room); }
+/* bot の欄も並べている間は、見出しの行に道具を重ねる余りがない。道具は本文の上に1行を取り、見出し・知らせ・
+   bot の欄はその下から始める */
+@media (min-width: 1280px) {
+  .up-with-panel .shell-main:has(.works-split.bot-open) .top { right: var(--space-6); }
+  .up-with-panel main:has(> .works-split.bot-open) { padding-top: calc(var(--space-5) + var(--size-control) + var(--space-4)); }
+  .up-with-panel main:has(> .works-split.bot-open) > .notice { margin-right: 0; }
+  .up-with-panel .works-split.bot-open .works-head { padding-right: 0; }
+}
+@media (min-width: 1280px) and (pointer: coarse) {
+  .up-with-panel main:has(> .works-split.bot-open) { padding-top: calc(var(--space-5) + var(--size-touch) + var(--space-4)); }
+}
+
 /* 欄を並べた分だけ看板が狭くなる。1760px で3つとも開いても3列が1段に並ぶよう、列の下限を下げる */
 .works-split.three-panes .board { grid-template-columns: repeat(auto-fit, minmax(calc(var(--width-column) * 0.8), 1fr)); }
 

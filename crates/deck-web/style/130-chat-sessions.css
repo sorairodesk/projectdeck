@@ -62,6 +62,9 @@
 /* よそのページの上に浮くので、透ける --accent-fill は不透明な操作面に重ねる（.jump-latest と同じ） */
 .up-pick-btn.on { background: linear-gradient(var(--accent-fill), var(--accent-fill)), var(--surface-control); color: var(--accent-ink); border-color: var(--accent-line); }
 .up-with-panel main { margin-right: var(--width-list); }
+/* Deck の画面では、右上の道具（.top）も一緒に寄るよう、道具の置き場所の基準になる枠ごと寄せる（#895） */
+.up-with-panel .shell-main { margin-right: var(--width-list); }
+.up-with-panel .shell-main main { margin-right: 0; }
 .up-picking, .up-picking * { cursor: crosshair !important; }
 .up-host { display: contents; }
 .up-band[hidden], .up-panel[hidden], .up-panel [hidden] { display: none !important; }
