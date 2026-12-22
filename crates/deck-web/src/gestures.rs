@@ -150,12 +150,21 @@ impl Gestures {
         }
     }
 
-    /// `swipe` の向きに払ったときにする操作。切っていれば `None`。
-    pub fn act(&self, place: Place, swipe: Swipe) -> Option<Act> {
+    fn row(&self, place: Place, swipe: Swipe) -> Option<&'static Row> {
         let swipe = self.turned(place, swipe);
         TABLE
             .iter()
             .find(|row| row.place == place && row.swipe == swipe)
+    }
+
+    /// `swipe` の側に置いた操作。払う操作を切っていても返す（同じ側の矢印のキーが使う）。
+    pub fn assigned(&self, place: Place, swipe: Swipe) -> Option<Act> {
+        self.row(place, swipe).map(|row| row.act)
+    }
+
+    /// `swipe` の向きに払ったときにする操作。切っていれば `None`。
+    pub fn act(&self, place: Place, swipe: Swipe) -> Option<Act> {
+        self.row(place, swipe)
             .filter(|row| self.is_on(row.gesture))
             .map(|row| row.act)
     }
@@ -253,6 +262,8 @@ mod tests {
                     "{}",
                     gesture.key()
                 );
+                // 同じ側の矢印のキーは残る
+                assert_eq!(gestures.assigned(row.place, row.swipe), Some(row.act));
             }
             gestures.set(gesture, true);
             assert_eq!(gestures, Gestures::default());
@@ -267,6 +278,11 @@ mod tests {
         };
         assert_eq!(swapped.act(Place::Idea, Swipe::Left), Some(Act::Adopt));
         assert_eq!(swapped.act(Place::Idea, Swipe::Right), Some(Act::Decline));
+        assert_eq!(swapped.assigned(Place::Idea, Swipe::Left), Some(Act::Adopt));
+        assert_eq!(
+            swapped.assigned(Place::Idea, Swipe::Right),
+            Some(Act::Decline)
+        );
         assert_eq!(swapped.act(Place::Idea, Swipe::Up), Some(Act::Next));
         assert_eq!(swapped.act(Place::Idea, Swipe::Down), Some(Act::Prev));
         assert_eq!(
@@ -348,13 +364,17 @@ mod tests {
         );
     }
 
-    /// 指の動きを受ける画面が増えたら、[`TABLE`] か [`FIXED`] に足し忘れていないかをここで気づく。
+    /// 指の動きを受ける所が増えたら、[`TABLE`] か [`FIXED`] に足し忘れていないかをここで気づく。見るのは
+    /// 動かしている間・離したとき・wheel を受ける行の数で、押し始めだけを見る所と、伝播を止めるだけの行、
+    /// ポインターを乗せたときの印（palette・search の pointermove）は払う操作ではないので数えない。
     #[test]
-    fn 指の動きを受ける画面は一覧にあるものだけ() {
+    fn 指の動きを受ける所は一覧にあるものだけ() {
         let mut found = Vec::new();
-        let mut folders = vec![concat!(env!("CARGO_MANIFEST_DIR"), "/src/view").into()];
+        let mut folders = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/view"
+        ))];
         while let Some(folder) = folders.pop() {
-            let folder: std::path::PathBuf = folder;
             for entry in std::fs::read_dir(folder).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
@@ -362,23 +382,25 @@ mod tests {
                     continue;
                 }
                 let text = std::fs::read_to_string(&path).unwrap();
-                let moves = text.lines().any(|line| {
-                    [
-                        "on:touchmove=",
-                        "on:touchend=",
-                        "on:pointerup=",
-                        "on:wheel=",
-                    ]
-                    .iter()
-                    .any(|event| line.contains(event))
-                        && !line.contains("stop_propagation")
-                });
-                if moves {
-                    found.push(path.file_name().unwrap().to_str().unwrap().to_owned());
+                let count = text
+                    .lines()
+                    .filter(|line| !line.contains("stop_propagation"))
+                    .filter(|line| {
+                        ["on:", "ev::"].iter().any(|from| {
+                            ["touchmove", "touchend", "pointerup", "wheel"]
+                                .iter()
+                                .any(|event| line.contains(&format!("{from}{event}")))
+                        })
+                    })
+                    .count();
+                if count > 0 {
+                    let name = path.file_name().unwrap().to_str().unwrap();
+                    found.push(format!("{name} {count}"));
                 }
             }
         }
         found.sort();
-        assert_eq!(found, ["annotate.rs", "idea_swipe.rs", "works.rs"]);
+        // Idea の画面は、指（pointerup）とトラックパッド（wheel）の2つ
+        assert_eq!(found, ["annotate.rs 1", "idea_swipe.rs 2", "works.rs 1"]);
     }
 }

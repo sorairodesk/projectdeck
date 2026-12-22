@@ -22,7 +22,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::cards::{self, IdeaSlide};
 use crate::client;
-use crate::gestures::{self, Place};
+use crate::gestures::{self, Gesture, Place};
 use crate::markdown::safe_external;
 use crate::sync::Shared;
 use crate::view::gestures::current as current_gestures;
@@ -147,6 +147,8 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
     // 開いている間は、出したボタンの並びと指の向きが食い違わないよう、開いたときの設定のままにする。
     let setting = current_gestures();
     let swapped = setting.idea_swapped;
+    // 上下を切ったら、カードの上でも縦に動かして画面を送れるようにする（送ると pointercancel が来る）。
+    let pan = (!setting.is_on(Gesture::IdeaStep)).then_some("touch-action: pan-y");
     let open_link = NodeRef::<leptos::html::A>::new();
     let dialog = NodeRef::<leptos::html::Div>::new();
 
@@ -324,10 +326,17 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
                     close.run(());
                     return;
                 }
-                "ArrowRight" if swapped => Act::Decline,
-                "ArrowRight" => Act::Adopt,
-                "ArrowLeft" if swapped => Act::Adopt,
-                "ArrowLeft" => Act::Decline,
+                "ArrowRight" | "ArrowLeft" => {
+                    let side = if ev.key() == "ArrowRight" {
+                        cards::Swipe::Right
+                    } else {
+                        cards::Swipe::Left
+                    };
+                    match setting.assigned(Place::Idea, side).and_then(idea_act) {
+                        Some(what) => what,
+                        None => return,
+                    }
+                }
                 "ArrowDown" => Act::Next,
                 "ArrowUp" => Act::Prev,
                 "Enter" if matches!(tag.as_deref(), Some("BUTTON" | "A")) => return,
@@ -489,6 +498,7 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
                     view! {
                         <div
                             class="plate idea-swipe-card"
+                            style=pan
                             data-ui="idea-swipe-card"
                             data-ui-key=key
                             on:pointerdown=down
