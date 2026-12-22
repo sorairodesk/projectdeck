@@ -976,6 +976,20 @@ impl Root {
     }
 }
 
+impl Root {
+    /// 一番上からのパス `path` が普通のファイルなら開く。ファイルと大きさを返す。
+    pub(crate) fn open_file(&self, path: &str) -> Option<(File, u64)> {
+        let parts: Vec<&str> = path.split('/').collect();
+        if parts.iter().any(|part| matches!(*part, "" | "." | "..")) {
+            return None;
+        }
+        match self.open(&parts) {
+            Opened::File(file, len) => Some((file, len)),
+            Opened::Other | Opened::Missing => None,
+        }
+    }
+}
+
 /// `git` 1回の結果。
 pub(crate) struct Output {
     status: Option<ExitStatus>,

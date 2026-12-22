@@ -859,6 +859,25 @@ pub(crate) fn redact_diff(files: &mut [DiffFile]) -> Found {
     found
 }
 
+/// ファイルの行を、頭から順に伏字にする。秘密鍵は、頭の行から終わりの行まで全部伏せる。行の数は変えない
+/// （行の番号がずれないように、つないだ文には掛けない）。一部だけを見せるときも、鍵の途中から始まらないよう、
+/// 切り出す前に全部の行に掛ける。
+pub(crate) fn redact_lines(lines: &mut [String]) {
+    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+    let mut inside = false;
+    let mut found = Found::default();
+    for line in lines {
+        let closes = line.contains(&end_mark);
+        if inside {
+            *line = mask(PRIVATE_KEY);
+            inside = !closes;
+            continue;
+        }
+        inside = !closes && key_header(line, 0).is_some();
+        redact_in_place(line, &mut found);
+    }
+}
+
 /// 発言の本文（文・ツールの入力・ツールの結果）を伏字にする。添付と省いた区切りには文がない。
 pub(crate) fn redact_message(message: &mut ConversationMessage) -> Found {
     let mut found = Found::default();
