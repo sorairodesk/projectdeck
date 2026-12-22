@@ -28,6 +28,7 @@ from release_material import (  # noqa: E402
     markdown,
     pr_number,
     todo_lines,
+    unsure_lines,
 )
 
 REPO = "o/r"
@@ -149,6 +150,12 @@ class Collect(WithFake):
         self.assertEqual(len(m.prs), 1)
         self.assertEqual((len(m.prs[0].commits), m.prs[0].areas), (2, ["settings", "deploy"]))
 
+    def test_areas_are_unread_when_one_of_two_commits_is(self):
+        for broken in (1, 2):
+            fake = self.use(FakeGitHub([("前半 (#1)", ["deploy/x"]), ("後半 (#1)", ["deploy/x"])], {1: pr("題")}))
+            fake.broken = [rf"commits/{broken:040x}\?"]
+            self.assertIsNone(collect(REPO, "main", "develop").prs[0].areas)
+
     def test_merge_commit_is_not_in_the_changelog(self):
         fake = FakeGitHub([("Merge branch 'develop'", [])])
         fake.commits[0]["parents"] = [{}, {}]
@@ -229,7 +236,7 @@ class Unread(WithFake):
         code, out, _ = self.run_main()
         self.assertEqual(code, PARTIAL)
         self.assertIn("- #2 fix: 直す（本文を読めなかった）", out)
-        self.assertIn("読めた範囲ではなし（読めなかったもの：#2）", out)
+        self.assertEqual(out.count("読めた範囲ではなし（読めなかったもの：#2）"), 2)
 
     def test_files_that_cannot_be_read(self):
         fake = self.use(FakeGitHub([("feat: 足す (#1)", [])], {1: pr("feat: 足す")}))
@@ -339,6 +346,12 @@ class Output(WithFake):
         code, out, _ = self.run_main("--json")
         data = json.loads(out)
         self.assertEqual((code, data["complete"], data["checks"]), (PARTIAL, False, None))
+
+    def test_unsure_lines_have_their_own_section(self):
+        self.use(FakeGitHub([("足す (#1)", [])], {1: pr("足す", "deckctl は実機では動かしていません。")}))
+        out = self.run_main()[1]
+        self.assertIn("要るかどうかを読み取れない行\n\n- #1 足す\n\n  > deckctl は実機では動かしていません。", out)
+        self.assertIn("などと書いた PR\n\n- なし", out)
 
     def test_unknown_kind_is_grouped_by_place(self):
         fake = FakeGitHub([("看板を直す (#1)", []), ("何か (#2)", [])], {1: pr("看板を直す", labels=["area:deck-web"]), 2: pr("何か")})
@@ -450,6 +463,61 @@ class Reading(unittest.TestCase):
         self.assertEqual(todo_lines(body), body.split("\n"))
         body = "## 本番の前に\n````\n```\n# x\n```\n````\n- 届く"
         self.assertEqual(todo_lines(body), body.split("\n"))
+
+    def test_todo_on_the_trial_deck(self):
+        for line in (
+            "- 試しの Deck で本物の claude を通す：**要**。起動の形が変わるため。",
+            "- 実機: 要",
+            "## 本物の claude での確かめ（develop のあと、別の仕事）",
+            "### thinkpad の試しの Deck で本物の claude を通す手順",
+            "- 本物の `claude` での確認は一覧へ",
+            "## thinkpad での確かめ（本物の ntfy）",
+            "- 実機：Mac か iPhone のアプリで、前の名前で保存した企画の表示を見る必要がある。",
+            "- 偽の claude：不要。試しの Deck で本物の claude を通す：**要**。起動の引数を変えたため。",
+            "- 実機：画面は変えていないので不要。Duet と Muse のチャットからの確認は要。",
+            "- 実機：Mac は不要、iPhone は要。",
+            "- 試しの Deck での確認：要（本番の設定の変更は不要）",
+            "- 実機で不要な通知が出ないことを確認する",
+            "手順（thinkpad で）：",
+            "- 実機で通す",
+            "- 試しの Deck で本物の claude を通す確認：この PR には不要。有効にする前には必要で、まだ行っていない。",
+        ):
+            self.assertEqual(todo_lines(line), [line])
+        for line in (
+            "## 確かめたこと（偽の claude・試しの Deck・実機の要否）",
+            "- 試しの Deck で本物の claude を通す：不要（文書だけ）",
+            "- 試しの Deck で本物の claude を通して確かめた",
+            "- 実機で確認した",
+            "- 実機で確認済み",
+            "- 実機で確かめました",
+            "- 実機の要点は重要。",
+            "- 実機では動かない",
+            "- 偽の claude で確認する",
+        ):
+            self.assertEqual(todo_lines(line), [], line)
+
+    def test_lines_that_cannot_be_judged_are_not_dropped(self):
+        for line in (
+            "- 本物の claude での基準取りはまだ（本人の許可待ち）。",
+            "deckctl は実機（thinkpad）では動かしていません。",
+            "## 変えた画面（Mac での確認は別のタスク）",
+            "入ったら Mac の build と test が要る",
+            "実機：要です",
+            "- 試しの Deck で本物の claude を通して確かめた",
+        ):
+            self.assertEqual((todo_lines(line), unsure_lines(line)), ([], [line]))
+        for line in (
+            "## 確かめたこと（偽の claude・試しの Deck・実機の要否）",
+            "- 試しの Deck で本物の claude を通す：不要（文書だけ）",
+            "- iPhone・Mac の画面に欄を足す",
+            "- 試しの Deck で本物の claude を通す：**要**。",
+        ):
+            self.assertEqual(unsure_lines(line), [], line)
+
+    def test_code_closed_on_one_line_is_not_a_fence(self):
+        body = "```deck-cli x```\n## main の前に確かめること\n- a\n- b\n## How\nFixes #3"
+        self.assertEqual(todo_lines(body), ["## main の前に確かめること", "- a", "- b"])
+        self.assertEqual(release_material.describe_pr(REPO, 9, None, pr("題", body)).closes_in_body, [3])
 
     def test_todo_after_an_unclosed_comment_mark(self):
         self.assertEqual(todo_lines("印は `<!--` で書く。\nmacOS は未確認 <!-- 隠す -->"), ["macOS は未確認"])
