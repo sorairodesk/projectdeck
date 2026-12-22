@@ -407,3 +407,50 @@ async fn a_result_uses_the_contract_carried_from_the_idea() {
     assert_eq!(kept.verdict, MeasurementVerdict::Accept);
     assert_eq!(kept.contract.unwrap().contract, contract());
 }
+
+/// 書き出しには結果も入り、企画を絞ると契約と同じ決まりで絞られる。読めない行は数だけ入る（#205）。
+#[tokio::test]
+async fn results_are_exported_with_the_same_scope_as_contracts() {
+    let h = harness();
+    let results = measurement_paths::MEASUREMENT_RESULTS;
+    let contracts = measurement_paths::MEASUREMENT_CONTRACTS;
+    let empty: DeckExport = read(h.get(export_paths::EXPORT).await).await;
+    assert_eq!(
+        empty.measurement_results,
+        Some(MeasurementResultList::default())
+    );
+
+    let track = MeasurementTarget::Track(h.state().await.tracks[0].track.id.clone());
+    let inside = MeasurementTarget::Idea(h.create_idea_for_project("速くする", "i1").await.id);
+    let outside: Idea = read(h.create_idea("企画なし", "i2").await).await;
+    let outside = MeasurementTarget::Idea(outside.id);
+    for (target, candidate) in [(&track, "a"), (&outside, "b"), (&inside, "c")] {
+        let set = SetMeasurementContractRequest {
+            target: target.clone(),
+            contract: contract(),
+        };
+        read::<AttachedMeasurement>(h.put(contracts, &set).await).await;
+        let request = result(target, candidate, &[98.0; 3]);
+        read::<MeasurementResult>(h.post(results, &request).await).await;
+    }
+    let file = h.home.path().join("measurement-results.jsonl");
+    let kept = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, kept + "{\"v\":2,\"shape\":\"new\"}\n").unwrap();
+
+    let all: DeckExport = read(h.get(export_paths::EXPORT).await).await;
+    let listed: MeasurementResultList = read(h.get(results).await).await;
+    assert_eq!(listed.items.len(), 3);
+    assert_eq!(all.measurement_results, Some(listed));
+
+    let path = format!("{}?project=p", export_paths::EXPORT);
+    let only: DeckExport = read(h.get(&path).await).await;
+    let of_results = only.measurement_results.unwrap();
+    let targets: Vec<_> = of_results.items.iter().map(|r| r.target.clone()).collect();
+    assert_eq!(targets, [track, inside]);
+    assert_eq!(of_results.unreadable, 1);
+    let mut of_contracts: Vec<_> = only.measurements.into_iter().map(|m| m.target).collect();
+    let mut targets = targets;
+    of_contracts.sort();
+    targets.sort();
+    assert_eq!(of_contracts, targets);
+}
