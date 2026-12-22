@@ -43,7 +43,7 @@
 - **知らせ直しの文：** 答えのない判断の知らせ直しは、まだ見ていない判断待ちを「まだ見ていない〜」「まだ画面で開かれていません」、見たがまだ答えていない判断待ちを「見たまま答えを待っている〜」「最後に画面で開いたのは〜前です」と分けて書きます。知らせ直す間隔と回数は変えません。
 - **人の時間：** 判断1件ごとの、最初に見てから答えるまでの時間を `GET /v2/time-use` の `decisions` に出します（[Track ごとの時間の使い方](observability.md#track-ごとの時間の使い方254)）。
 - **使い方：** 見た時刻は、知らせ方や判断の流れといった仕組みを見直すために使います。人の評価には使いません。開いていた長さも測りません。
-- **画面：** Web と iPhone・Mac が判断待ちを開いたときに送るのは、それぞれの区画でこれから足します。
+- **画面：** Web の判断待ちの画面は、1件を開いて中身が画面に出たときに1回送ります（`crates/deck-web/src/attention_seen.rs`）。一覧に並んだだけ、裏のタブにあるだけでは送らず、画面が自分で選んだ先頭の1件は、利用者が何か操作してから送ります。開き直しても10分の間は送りません（ページを読み込み直すまで）。送れなくても画面には出しません。看板の上の帯は、一覧に並ぶだけなので送りません。右の欄と iPhone・Mac は、これから足します。
 
 ## 修正して承認と、選択肢ごとの影響
 
@@ -127,7 +127,7 @@ bot の書き込みの承認（企画の承認の設定が「手動」のもの�
 
 ## 答え合わせの集計（#216②）
 
-`GET /v2/calibration-stats`（`crates/deck-service/src/service/calibration.rs`・`src/http/calibration_stats.rs`、型は `deck_api::CalibrationStats`）。CLI は `deck-cli attention calibration`。画面は次の段で足します。
+`GET /v2/calibration-stats`（`crates/deck-service/src/service/calibration.rs`・`src/http/calibration_stats.rs`、型は `deck_api::CalibrationStats`）。CLI は `deck-cli attention calibration`。画面は Web の週の振り返りの「判断の答え合わせ」です。
 
 - **期間：** 今から `weeks` 週（既定 4、1〜104）さかのぼり、今から7日ずつ区切った週ごとに数えます（暦の週ではありません）。週は始まりを含み終わりを含みません。最後の週だけは今ちょうどに開いた回も含みます。
 - **どの週に入るか：** 答え合わせを開いた時刻（判断待ちの作成時刻。記録がなければ ID の時刻）で決めます。答えた時刻ではありません。

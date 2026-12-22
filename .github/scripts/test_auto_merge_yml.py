@@ -1,6 +1,6 @@
 """`auto-merge.yml` の条件の試験。
 
-`if` と `concurrency.group` の式を、書かれているまま Python に直して、起きる出来事ごとに確かめる。GitHub の
+2つの job の `if` を、書かれているまま Python に直して、起きる出来事ごとに確かめる。GitHub の
 式と同じく、文字の比べ方は大文字小文字を区別しない。
 """
 
@@ -17,15 +17,12 @@ def _job_condition(text, job):
     return found.group(1)
 
 
-def _other_group_condition(text):
-    """どちらの job も動かない出来事を、別の組にする条件（`&& format(…)` の手前）。"""
-    found = re.search(r"^  group: >-\n.*?\$\{\{\s*\((.*)\) && format\('-\{0\}', github\.run_id\)", text, re.S | re.M)
-    return found.group(1)
-
-
 class _Text(str):
     def __eq__(self, other):
         return self.lower() == (other or "").lower()
+
+    def __ne__(self, other):
+        return not self == other
 
     __hash__ = str.__hash__
 
@@ -41,7 +38,7 @@ def _evaluate(expression, event):
         "github.event.pull_request.labels.*.name", "labels"
     )
     python = python.replace("&&", " and ").replace("||", " or ")
-    python = re.sub(r"!(?!=)", " not ", python).replace("false", "False")
+    python = re.sub(r"!(?!=)", " not ", python).replace("false", "False").replace("null", "None")
     python = re.sub(r"github\.([a-z_.]+)", r"value('\1')", python)
 
     def value(path):
@@ -64,6 +61,7 @@ def _event(action, labels=(), label="", title="x", title_from="", **pr):
     pull = {
         "title": title,
         "draft": pr.get("draft", False),
+        "auto_merge": "有効" if pr.get("auto") else None,
         "user": {"login": pr.get("user", "sorairodesk")},
         "head": {"repo": {"full_name": pr.get("repo", "o/r")}},
     }
@@ -114,22 +112,16 @@ class AutoMergeTest(unittest.TestCase):
         for pr in ({"draft": True}, {"repo": "x/r"}, {"user": "x"}, {"title": "WIP: x"}):
             self.assertEqual(self.runs("unlabeled", label="merge:held", **pr), [], pr)
 
-    def test_events_that_run_nothing_do_not_replace_a_waiting_run(self):
-        other = _other_group_condition(self.text)
-        for args, kwargs, apart in [
-            (("labeled", ["queue"]), {"label": "queue"}, True),
-            (("unlabeled",), {"label": "ci"}, True),
-            (("edited",), {}, True),
-            (("edited",), {"title_from": "a"}, False),
-            (("labeled", ["hold"]), {"label": "hold"}, False),
-            (("labeled", ["merge:held"]), {"label": "merge:held"}, False),
-            (("unlabeled",), {"label": "merge:held"}, False),
-            (("ready_for_review",), {}, False),
-        ]:
-            event = _event(*args, **kwargs)
-            self.assertEqual(_evaluate(other, event), apart, (args, kwargs))
-            if apart:
-                self.assertEqual(self.runs(*args, **kwargs), [], (args, kwargs))
+    def test_a_new_body_is_only_for_live_prs(self):
+        for action in ("synchronize", "auto_merge_enabled"):
+            self.assertEqual(self.runs(action), [])
+            self.assertEqual(self.runs(action, auto=True), ["enable"])
+            self.assertEqual(self.runs(action, ["merge:held"], auto=True), [])
+
+    def test_other_events_run_nothing(self):
+        self.assertEqual(self.runs("labeled", ["queue"], label="queue"), [])
+        self.assertEqual(self.runs("unlabeled", label="ci"), [])
+        self.assertEqual(self.runs("edited"), [])
 
 
 if __name__ == "__main__":
