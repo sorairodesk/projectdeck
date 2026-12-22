@@ -20,6 +20,7 @@ mod duet;
 mod export;
 mod gateway;
 mod harness;
+mod icon_suggest;
 mod ideas;
 mod lane_drift;
 mod limits;
