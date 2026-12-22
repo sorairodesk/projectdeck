@@ -361,7 +361,8 @@ jobs:
   # audit（新しい脆弱性の公表でも落ちる）と coverage（unit-tests と同じ試験）は見ない。
   develop-red:
     needs: [format, test, wasm, decision-explanation-feature]
-    if: ${{ !cancelled() && failure() && github.ref == 'refs/heads/develop' }}
+    # 時間切れの job は、失敗でなく cancelled になる（実行ごと止めたときは cancelled() が真なので知らせない）。
+    if: ${{ !cancelled() && (failure() || contains(needs.*.result, 'cancelled')) && github.ref == 'refs/heads/develop' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

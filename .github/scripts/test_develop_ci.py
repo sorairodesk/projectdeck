@@ -91,6 +91,13 @@ class Ensure(Fake):
         self.assertEqual(self.ensure(), OK)
         self.assertEqual(self.started(), ["ci.yml"])
 
+    def test_a_run_cancelled_twice_is_not_started_again(self):
+        self.runs("ci.yml", run(HEAD, conclusion="cancelled"), run(HEAD, conclusion="cancelled"))
+        self.runs("a11y-browser.yml", run(HEAD))
+        self.runs("wasm-size.yml", run(HEAD))
+        self.assertEqual(self.ensure(), OK)
+        self.assertEqual(self.started(), [])
+
     def test_paths_are_the_same_as_the_push_paths(self):
         workflows = Path(__file__).resolve().parents[1] / "workflows"
         for workflow, paths in develop_ci.CHECKS.items():
@@ -171,6 +178,22 @@ class Report(Fake):
         self.jobs(audit="failure", coverage="failure", format="success", test="success")
         self.answers["/compare/red..."] = {"commits": [{"commit": {"message": "feat: b (#4)"}}]}
         self.assertEqual(self.report(run("red", id=8, run_number=8, conclusion="failure")), OK)
+        self.assertEqual([number for number, _ in self.comments()], ["4"])
+
+    def test_a_screen_check_tells_only_the_prs_that_changed_the_screen(self):
+        self.answers["/actions/runs/9"] = run(HEAD, name="A11y browser", run_number=9)
+        self.runs("a11y-browser.yml", run("green", run_number=7, conclusion="success"))
+        self.answers["/compare/green..."] = {"commits": [{"commit": {"message": m}} for m in ("a (#3)", "b (#4)", "c (#5)")]}
+        self.answers["/pulls/3/files"] = [[{"filename": "docs/github.md"}]]
+        self.answers["/pulls/4/files"] = [[{"filename": "crates/deck-web/src/lib.rs"}]]
+        self.answers["/pulls/5/files"] = GitHubError("読めない")
+        self.assertEqual(main(["--repo", "o/r", "report", "--workflow", "a11y-browser.yml", "--run-id", "9"]), OK)
+        self.assertEqual([number for number, _ in self.comments()], ["5", "4"])
+
+    def test_a_newer_run_is_not_compared(self):
+        self.answers["/compare/green..."] = {"commits": [{"commit": {"message": "b (#4)"}}]}
+        newer = run("newer", id=10, run_number=10, conclusion="failure")
+        self.assertEqual(self.report(newer, run("green", run_number=7, conclusion="success")), OK)
         self.assertEqual([number for number, _ in self.comments()], ["4"])
 
     def test_one_failed_comment_does_not_stop_the_rest(self):

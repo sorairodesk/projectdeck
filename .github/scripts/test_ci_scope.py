@@ -138,6 +138,38 @@ class Changed(unittest.TestCase):
         self.assertIsNone(ci_scope.changed_files())
 
 
+def names_in(text, path, crate):
+    """text の文字列のうち、リポジトリにあるファイルかフォルダで、crate の試験が読むと範囲がずれるもの。"""
+    for name in re.findall(r'"([^"\\\n]+)"', text):
+        if "/" not in name:
+            continue
+        climbs = name.lstrip("/").startswith("../")
+        for base in (path.parent, crate) if climbs else (crate, ROOT):
+            target = Path(os.path.normpath(base / name.strip("/")))
+            if target in (ROOT, ROOT / "crates") or not target.is_relative_to(ROOT) or not os.path.exists(target):
+                continue
+            inside = target.is_relative_to(crate)
+            # ほかの crate の名前・大きなフォルダの名前・git と target の中は、見本の文字列によく出る。上に登る書き方のときだけ数える。
+            top = target.relative_to(ROOT).as_posix()
+            if not climbs and not inside and ("/" not in top or top.startswith(("crates/", ".git/", "target/"))):
+                break
+            if not inside or target.relative_to(ROOT).as_posix().startswith(ci_scope.QUIET_PREFIXES):
+                yield target.relative_to(ROOT).as_posix()
+            break
+
+
+class Wiring(unittest.TestCase):
+    def test_the_required_test_job_sees_every_job_it_needs(self):
+        text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = re.search(r"\n  test:\n(.*?)\n  \w[\w-]*:\n", text, re.S).group(1)
+        needs = [n.strip() for n in re.search(r"needs: \[(.*)\]", job).group(1).split(",")]
+        self.assertGreaterEqual(set(needs), {"scope", "clippy", "unit-tests", "orca", "decision-explanation-feature"})
+        self.assertIn("if: ${{ always() }}", job)
+        self.assertIn("SCOPE: ${{ needs.scope.result }}", job)
+        for name in needs[1:]:
+            self.assertRegex(job, rf"\n +{name}=\$\{{\{{ needs\.{name}\.result \}}\}}=\$\{{\{{ needs\.scope\.outputs\.\w+ \}}\}}")
+
+
 class Readers(unittest.TestCase):
     """crate の外を読む所が、全部 READERS に書いてあるか。落ちたら、READERS にファイルと crate を足す。"""
 
@@ -168,6 +200,41 @@ class Readers(unittest.TestCase):
                 if target == prefix or (prefix.endswith("/") and f"{target}/".startswith(prefix))
             }
             self.assertIn(crate, listed, f"{crate} が {target} を読むのに、READERS にない")
+
+    # 道のりの形をしているが、読まずに文字として使っているもの（試験の見本など）。
+    WORDS = {
+        ("deck-service", "docs/attention.md"),
+        ("deck-service", "apps/apple/DeckKit/Tests/DeckKitTests/ClientTests.swift"),
+        ("deck-service", "apps/apple/DeckKit/Sources/DeckKit/Generated/DeckApi.swift"),
+    }
+
+    def named(self):
+        """文字列に名前の出る、crate の外の（か、飛ばすことにしている）ファイルとフォルダ。読み方は問わない。"""
+        for path in sorted((ROOT / "crates").glob("*/**/*.rs")):
+            crate = ROOT / "crates" / path.relative_to(ROOT / "crates").parts[0]
+            yield from ((crate.name, t) for t in names_in(path.read_text(encoding="utf-8"), path, crate))
+
+    def test_every_named_path_is_listed(self):
+        seen = set(self.named()) - self.WORDS
+        self.assertGreater(len(seen), 8)
+        for crate, target in seen:
+            listed = {
+                name for prefix, names in READERS.items() for name in names
+                if target == prefix or (prefix.endswith("/") and f"{target}/".startswith(prefix))
+            }
+            self.assertIn(crate, listed, f"{crate} に {target} の名前があるのに、READERS にない（読まないなら WORDS に足す）")
+
+    def test_finds_a_path_however_it_is_read(self):
+        path, crate = ROOT / "crates/deck-web/src/lib.rs", ROOT / "crates/deck-web"
+        for text, target in (
+            ('include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/github.md"))', "docs/github.md"),
+            ('let r = repo_root(); r.join("docs/github.md")', "docs/github.md"),
+            ('include_str!(r"../../../docs/github.md")', "docs/github.md"),
+            ('fs::read("../../README.md")', "README.md"),
+            ('include_str!("../a11y-browser/run.mjs")', "crates/deck-web/a11y-browser/run.mjs"),
+        ):
+            self.assertEqual(list(names_in(text, path, crate)), [target], text)
+        self.assertEqual(list(names_in('include_str!("cards.rs") "docs"', path, crate)), [])
 
     def test_every_listed_path_and_crate_is_there(self):
         for prefix, names in READERS.items():

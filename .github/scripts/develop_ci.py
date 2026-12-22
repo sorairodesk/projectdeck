@@ -62,7 +62,9 @@ MERGE_TRIES = 8
 # compare が返すファイルの上限。これに届いたら、全部は見えていないとみなす。
 COMPARE_FILES_MAX = 300
 # 1度に知らせる PR の上限。
-REPORT_MAX = 10
+REPORT_MAX = 50
+# 同じ commit で続けて止められた実行がこの数になったら、起動し直さない（人が止めたか、時間切れを繰り返している）。
+CANCELLED_MAX = 2
 
 
 class GitHubError(Exception):
@@ -120,6 +122,17 @@ def touched(repo: str, old: str, new: str, paths: tuple[str, ...]) -> bool:
     return any(name.startswith(paths) for name in names)
 
 
+def pr_touched(repo: str, number: int, paths: tuple[str, ...]) -> bool:
+    """PR が paths を変えたか。分からないときは、変えたとみなす。"""
+    try:
+        files = gh_api(f"repos/{repo}/pulls/{number}/files?per_page=100") or []
+    except GitHubError as e:
+        print(f"#{number} の変更を読めないので、関わるとみなす: {e}", file=sys.stderr)
+        return True
+    names = [name for f in files for name in (f["filename"], f.get("previous_filename")) if name]
+    return len(files) >= 100 or any(name.startswith(paths) for name in names)
+
+
 def ensure(repo: str, base: str) -> int:
     """base の先頭に、抜けている検査を起動する。1つ失敗しても、ほかは続ける。"""
     try:
@@ -134,6 +147,9 @@ def ensure(repo: str, base: str) -> int:
             # 止められた実行は何も確かめていないので、あるとは数えない。
             if any(run["head_sha"] == head and run.get("conclusion") != "cancelled" for run in runs):
                 print(f"{workflow}: {base} の先頭（{head[:7]}）に実行がある。")
+                continue
+            if sum(run["head_sha"] == head for run in runs) >= CANCELLED_MAX:
+                print(f"{workflow}: {base} の先頭（{head[:7]}）の実行が続けて止められている。起動し直さない。")
                 continue
             before = next((run["head_sha"] for run in runs if run.get("conclusion") != "cancelled"), None)
             if paths and before and not touched(repo, before, head, paths):
@@ -185,7 +201,12 @@ def report(repo: str, base: str, workflow: str, run_id: int) -> int:
         compared = gh_api(f"repos/{repo}/compare/{before['head_sha']}...{run['head_sha']}")
         messages = [c["commit"]["message"] for c in reversed(compared.get("commits") or [])]
         found = merged_numbers(messages)
-        numbers = found[:REPORT_MAX]
+        # 見る所が決まっている検査では、そこを変えた PR だけに知らせる。
+        paths = CHECKS.get(workflow)
+        related = [n for n in found if not paths or pr_touched(repo, n, paths)]
+        numbers = related[:REPORT_MAX]
+        if len(related) > REPORT_MAX:
+            print(f"多すぎるので、{'、'.join(f'#{n}' for n in related[REPORT_MAX:])} には知らせない。")
         if not numbers:
             print("緑だった所からのあいだに入った PR がない（外の理由かもしれない）。知らせない。")
             return OK

@@ -62,7 +62,7 @@ jobs:
           axe=true
           startup=true
           if [ "$EVENT" = pull_request ]; then
-            changed="$(git diff --name-only HEAD^1 HEAD)"
+            changed="$(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)"
             own='^(crates/deck-web/(a11y-browser/|a11y-(browser|keyboard|speech)-baseline\.txt$|build\.sh$)|\.github/workflows/a11y-browser\.yml$)'
             if ! grep -qE "$own" <<< "$changed"; then
               startup=false
@@ -221,7 +221,8 @@ jobs:
   # develop で落ちたら、最後に緑だったあとに入った PR にコメントで知らせる（develop_ci.py の report）。
   develop-red:
     needs: [axe, startup]
-    if: ${{ !cancelled() && failure() && github.ref == 'refs/heads/develop' }}
+    # 時間切れの job は、失敗でなく cancelled になる（実行ごと止めたときは cancelled() が真なので知らせない）。
+    if: ${{ !cancelled() && (failure() || contains(needs.*.result, 'cancelled')) && github.ref == 'refs/heads/develop' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

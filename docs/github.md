@@ -86,7 +86,7 @@ develop 向けの PR は、必須のチェック（`format`・`test`）が通っ
 - **develop を取り込むのは、衝突したときと、develop の変更が要るときだけにします。** 古いというだけでは取り込みません。
 - **引き換え：** 別々には通る PR が合わさって壊れたときは、develop に入ったあとの検査で見つけます。main に入れる前の確認は変わりません。
 - **検査が抜けないようにする：** 自動マージ（GITHUB_TOKEN が有効にしたもの）で入った push ではワークフローが起動しません（[GitHub の説明](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)、#682）。そこで `develop_ci.py ensure` が、develop の先頭に実行がなければ workflow_dispatch で起動します。`ci.yml` はいつも、`a11y-browser.yml` と `wasm-size.yml` は前の実行から画面が変わったときだけです。`auto-merge.yml`（有効にした直後）、`ci.yml` の `after-merge`（必須のチェックが通った直後）、`develop-ci.yml`（控え）が呼びます。
-- **赤くなったら：** 緑から赤に変わったときだけ、最後に緑だったあとに入った PR に、Actions がコメントで知らせます（`develop_ci.py report`）。受け取った側は、自分の変更が原因なら、ほかの作業より先に直しの PR を出します。README の CI の印も develop の先頭を示します。Issue は立てません。脆弱性（`audit`）とカバレッジ（`coverage`）だけが落ちたときは、赤とは数えません。
+- **赤くなったら：** 緑から赤に変わったときだけ、最後に緑だったあとに入った PR（画面と WASM の検査では、見る所を変えた PR だけ）に、Actions がコメントで知らせます（`develop_ci.py report`）。受け取った側は、自分の変更が原因なら、ほかの作業より先に直しの PR を出します。README の CI の印も develop の先頭を示します。Issue は立てません。脆弱性（`audit`）とカバレッジ（`coverage`）だけが落ちたときは、赤とは数えません。
 - **続けて入ったとき：** develop の `ci.yml` は、走っている実行を終わらせ、待つのは最新の1つだけにします。間の commit は、次の実行がまとめて確かめます。
 - `ci.yml` の依存のビルド結果は、develop・main で走ったときだけ保存します（PR のブランチで手動で起動した実行は保存しない）。
 - Apple のアプリの検査は `ensure` に入れていません。macOS のランナーが使えないあいだ、終わらない実行が残るためです。
@@ -97,8 +97,9 @@ develop 向けの PR では、変えた crate と、それに依存する crate 
 
 - **範囲の決め方：** 変えたファイルから crate を決め、`cargo metadata` の依存を逆にたどります。文書や Swift だけの PR では、Rust の job を回しません。`format` の中の整形・区画の表・リンク・スクリプトの試験は、いつも回します。
 - **全部を回す変更：** `Cargo.toml`・`Cargo.lock`・ツールチェーン・`.cargo/`・`.github/workflows/`・このスクリプト。どこに関わるか分からないファイルと、差を読めないときも全部です。
-- **crate の外を読む試験：** `docs/lanes.md` や `schema/api/` のように、試験が crate の外のファイルを読むときは、`ci_scope.py` の `READERS` に「ファイル → 読む crate」を書きます。書き忘れると `test_ci_scope.py` が落ちます。
+- **crate の外を読む試験：** `docs/lanes.md` や `schema/api/` のように、試験が crate の外のファイルを読むときは、`ci_scope.py` の `READERS` に「ファイル → 読む crate」を書きます。ファイルの名前がそのまま文字列に出ていれば、書き忘れたときに `test_ci_scope.py` が落ちます。名前を組み立てて読む書き方は見つけられないので避けます。
 - **必須のチェック：** `format` と `test` はいつも結果を出します。`test` は、範囲を決める job が通り、「回す」と決めた job が全部通り、飛んだのが「関わらない」と決めた job だけのときに通ります。何をなぜ飛ばしたかは、実行の要約に出ます。
+- **merge 先を main に変えたとき：** 変えただけでは CI は回り直さず、絞った結果が残ります。main に入れる前に、push するか閉じて開き直して全部を回し、`test` の要約の「範囲」が全部になっているのを確かめます。
 - **カバレッジ：** PR では測りません（同じ試験を `unit-tests` が回すため）。
 - 手元で範囲を見るには `python3 .github/scripts/ci_scope.py --files crates/deck-web/src/lib.rs` のように、変えたファイルを渡します。
 
