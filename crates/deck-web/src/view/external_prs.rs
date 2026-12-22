@@ -15,13 +15,6 @@ use crate::view::load::load;
 use crate::view::minute;
 use crate::view::parts::{Notice, NoticeKind};
 
-/// 看板の上の、外部 PR の帯。看板を描くのに要らないので、WASM を分けるビルドでは別の WASM に置き、看板の
-/// あとで読む（docs/wasm-size.md）。
-#[cfg_attr(feature = "split", lazy)]
-pub async fn external_pr_band(shared: Shared, project: ProjectId) -> AnyView {
-    view! { <ExternalPrBand shared=shared project=project /> }.into_any()
-}
-
 /// 取り込む操作。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Take {
@@ -29,9 +22,10 @@ enum Take {
     Queue,
 }
 
-/// たたんで置き、「開く」で中身を出す。外部 PR も、読めなかった知らせもなければ出さない。
+/// 看板の上の、外部 PR の帯。たたんで置き、「開く」で中身を出す。外部 PR も、読めなかった知らせもなければ
+/// 出さない。
 #[component]
-fn ExternalPrBand(shared: Shared, project: ProjectId) -> impl IntoView {
+pub fn ExternalPrBand(shared: Shared, project: ProjectId) -> impl IntoView {
     let project = StoredValue::new(project);
     let minute = minute::current(shared.clock_skew);
     // 通信量を抑えるモードでは進めない（取るのは、看板を開いたときと取り込んだあとだけ）。
