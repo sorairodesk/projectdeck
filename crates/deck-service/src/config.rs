@@ -76,6 +76,20 @@ fn strict_repos<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<RepoRe
     Ok(repos.into_iter().map(RepoRef::from).collect())
 }
 
+/// 企画の優先度を読む。前の版が保存先を読めなくなる値（[`Priority::WRITABLE`] にない）は断る。
+fn writable_priority<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Priority>, D::Error> {
+    let priority = Option::<Priority>::deserialize(deserializer)?;
+    if let Some(refused) = priority.filter(|p| !p.is_writable()) {
+        return Err(serde::de::Error::custom(format!(
+            "優先度 p{} はこの版ではまだ使えない（p1〜p3）",
+            refused.value()
+        )));
+    }
+    Ok(priority)
+}
+
 /// 作業の列（Status）を読む GitHub Projects。企画の Active はここから決めない。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,7 +106,7 @@ pub struct ProjectSettings {
     pub name: String,
     /// 画面は使わない（企画の層は API で切り替える Active で分ける）。
     pub column: Column,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "writable_priority")]
     pub priority: Option<Priority>,
     #[serde(default)]
     pub tags: Vec<Tag>,
@@ -1917,6 +1931,25 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.json");
         let text = std::fs::read_to_string(&path).unwrap();
         FileConfig::parse(&text).unwrap();
+    }
+
+    #[test]
+    fn a_project_priority_the_previous_version_cannot_read_is_refused() {
+        let with = |priority: &str| {
+            let text = SAMPLE.replace(
+                r#""column": "todo","#,
+                &format!(r#""column": "todo", "priority": "{priority}","#),
+            );
+            assert!(text.contains(priority));
+            FileConfig::parse(&text)
+        };
+        for priority in ["p1", "p2", "p3"] {
+            with(priority).unwrap();
+        }
+        for priority in ["p0", "p4"] {
+            let error = with(priority).unwrap_err().to_string();
+            assert!(error.contains(priority), "{error}");
+        }
     }
 
     #[test]

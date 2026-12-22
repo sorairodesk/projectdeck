@@ -251,6 +251,19 @@ pub enum Priority {
 }
 
 impl Priority {
+    /// この版で新しく付けてよい優先度。
+    ///
+    /// `P0`・`P4` を知らない前の版は、保存先に1つでもあると状態を読めず、起動できない。戻せるように、
+    /// 値を読める版を先に出し、その版が「前の版」になってから書き始める（`docs/data-compat.md`）。
+    /// 次の版で `P0`・`P4` を足す。書く道（API、bot の `create_track`、GitHub のラベル、設定の企画、
+    /// 旧データの取り込み）はどれもここを見る。
+    pub const WRITABLE: &'static [Priority] = &[Priority::P1, Priority::P2, Priority::P3];
+
+    /// この版で新しく付けてよいか（[`Priority::WRITABLE`]）。読むのと表示は、どの値でもできる。
+    pub fn is_writable(self) -> bool {
+        Self::WRITABLE.contains(&self)
+    }
+
     /// GitHub ラベルや並び順で使う数値（0 が最も高い）。
     pub fn value(self) -> u8 {
         match self {
