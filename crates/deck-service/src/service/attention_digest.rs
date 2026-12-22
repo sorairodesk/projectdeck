@@ -216,7 +216,7 @@ impl AttentionDigest {
     }
 
     /// サービスの PC の時間帯（UTC との差、秒）。読めなければ UTC。
-    fn offset(&mut self, now: Timestamp) -> i32 {
+    pub(super) fn offset(&mut self, now: Timestamp) -> i32 {
         if let Some(fixed) = self.fixed_offset {
             return fixed;
         }

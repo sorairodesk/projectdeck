@@ -12,7 +12,7 @@
 - 閉鎖の原因：人の回答・見送りに加えて、夜間の決定、期限切れ、前提の失効、置き換え、整合性の監査の修復を、原因（`user_answer`、`user_dismiss`、`overnight`、`judgment_timeout`、`stale_premise`、`superseded`、`repair`）として残します。人の回答と見送りにだけパックが付きます。
 - 答えの知らせの未配信印：頼んだ dot への答えの知らせを、確定と同じトランザクションで記録し、配信できたら済みにします。
 
-保存先に足す表は次の8つです（移行 V42）。
+保存先に足す表は次の8つです（移行 V43）。
 
 - `decision_presentations`
 - `decision_explanation_packs`

@@ -16,7 +16,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42,
+    V41, V42, V43,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -32,7 +32,7 @@ pub(crate) const MIN_READER: u32 = 22;
 
 /// 判断の説明パックの移行（#246）の版。この移行は表を足すだけで [`MIN_READER`] を上げないが、区分を
 /// 初めて ON にした取引で、保存先の `min_reader` をこの版に上げる（`set_decision_scopes`）。
-pub(crate) const DECISION_EXPLANATION_VERSION: u32 = 42;
+pub(crate) const DECISION_EXPLANATION_VERSION: u32 = 43;
 
 /// 読める最も古い版を書いておく表。移行（`user_version`）とは別に持ち、版を進めない。
 /// この表を知らない版は、この表を読まずに無視する。
@@ -922,10 +922,66 @@ ALTER TABLE session_launches ADD COLUMN claude_account TEXT;
 ALTER TABLE session_launches ADD COLUMN claude_default_login INTEGER;
 ";
 
+/// 注意予算と生成側の背圧（#272、設計 v2.7）。表を足すだけで、前の版は知らずに無視する。
+///
+/// - `attention_pressure_policy`：企画ごとの新ポリシー。行がなければ世代0の未設定 observe。`generation` は
+///   新設定・旧設定の行の有無・旧 `hold_limit/daily_target` のどれかが変わったときだけ進める（旧設定を
+///   消しても世代は残す）。`since_*` は段のランタイム欄で、世代を進めない。旧設定は
+///   `project_attention_limits` が唯一の正本で、ここへ複製しない。
+/// - `attention_settings_idempotency`：設定 API の成功済みの応答の控え。設定・世代・監査と同じ
+///   トランザクションで確定する。
+/// - `attention_pressure_audit`：設定変更の監査。主体・世代・要点だけを持つ。
+const V42: &str = "
+CREATE TABLE attention_pressure_policy (
+    project TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL,
+    mode TEXT NOT NULL,
+    l1_trigger INTEGER,
+    l1_release INTEGER,
+    l1_source TEXT,
+    l2_trigger INTEGER,
+    l2_release INTEGER,
+    l2_source TEXT,
+    l3_release INTEGER,
+    l3_source TEXT,
+    max_concurrent INTEGER,
+    needs_reconfirm INTEGER NOT NULL,
+    blocked_l1 INTEGER NOT NULL,
+    blocked_l2 INTEGER NOT NULL,
+    checked_hold_limit INTEGER,
+    since_l1 INTEGER,
+    since_l2 INTEGER,
+    since_l3 INTEGER,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE attention_settings_idempotency (
+    principal TEXT NOT NULL,
+    route TEXT NOT NULL,
+    project TEXT NOT NULL,
+    key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    headers TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (principal, route, project, key)
+);
+CREATE TABLE attention_pressure_audit (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    operation TEXT NOT NULL,
+    principal TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    detail TEXT NOT NULL
+);
+CREATE INDEX attention_pressure_audit_by_project ON attention_pressure_audit(project, seq);
+";
+
 /// #246: 判断の説明パック。表を足すだけで、前の版は無視する。区分を初めて ON にした取引で、保存先の
 /// `min_reader` をこの版に上げる（`DECISION_EXPLANATION_VERSION`）。既存の行と旧控え（JSONL）は移さず、
 /// 設定は全部 OFF（行なし）で始まる。後続版の補助原因の表はここに含めない。
-const V42: &str = "
+const V43: &str = "
 CREATE TABLE decision_presentations (
     presentation_id TEXT PRIMARY KEY,
     judgment_id TEXT NOT NULL,

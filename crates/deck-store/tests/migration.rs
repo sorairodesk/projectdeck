@@ -2,13 +2,13 @@
 
 use deck_api::*;
 use deck_store::{
-    AgentConfigStore, AttentionLimitStore, BoardSyncStore, DeckStore, EventsSince,
-    IdempotentResponse, SchemaVersion, SqliteStore, StoreError, StoreLocation, StoreWrite,
-    TrackRecord,
+    AgentConfigStore, AttentionLimitStore, AttentionPressureStore, BoardSyncStore, DeckStore,
+    EventsSince, IdempotentResponse, SchemaVersion, SqliteStore, StoreError, StoreLocation,
+    StoreWrite, TrackRecord,
 };
 
 /// いまの最新の版（判断の説明パックの移行）。移行を足すときはここだけ直す。
-const LATEST: u32 = 42;
+const LATEST: u32 = 43;
 /// 説明パックの移行の直前の版。
 const BEFORE_LATEST: usize = LATEST as usize - 1;
 /// 区分を ON にしていない保存先が書く「読める最も古い版」。
@@ -861,7 +861,57 @@ fn v40_to_v41_reads_old_launches_without_an_account_and_keeps_new_names() {
     );
 }
 
-/// #246: ベース版（V41）の保存先から、V42（判断の説明パック）が正しく適用される。既存のデータは
+#[test]
+fn v41_to_v42_adds_the_pressure_tables_without_touching_the_legacy_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    // V41 までの保存には新ポリシーの表がない（#272）。旧設定（project_attention_limits）はそのまま読める。
+    {
+        let mut store = SqliteStore::create_up_to_version(location.clone(), 41).unwrap();
+        store.commit(at(), vec![project()]).unwrap();
+        store
+            .set_attention_limit(&ProjectId("p".into()), Some((4, Some(20))), at2())
+            .unwrap();
+    }
+    let mut store = SqliteStore::open(location.clone()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+    assert_eq!(
+        store.state().unwrap().attention_limits.len(),
+        1,
+        "旧設定は唯一の正本のまま"
+    );
+    let project = ProjectId("p".into());
+    assert_eq!(
+        store.pressure_record(&project).unwrap(),
+        None,
+        "行がなければ世代0の未設定 observe"
+    );
+    assert_eq!(store.pressure_audit(&project).unwrap(), Vec::new());
+    let record = deck_api::PressureRecord {
+        generation: 1,
+        ..Default::default()
+    };
+    store
+        .commit_pressure(deck_store::PressureCommit {
+            project: project.clone(),
+            record: record.clone(),
+            legacy: None,
+            idempotency: None,
+            older_version_reply: None,
+            audit: Vec::new(),
+            at: at2(),
+            expect: None,
+        })
+        .unwrap();
+    drop(store);
+    let store = SqliteStore::open(location).unwrap();
+    assert_eq!(store.pressure_record(&project).unwrap(), Some(record));
+}
+
+/// #246: 直前の版（V42）の保存先から、V43（判断の説明パック）が正しく適用される。既存のデータは
 /// そのまま、足す表は空で、`min_reader` は上げない（区分を初めて ON にした取引で上げる）。
 #[test]
 fn the_explanation_migration_adds_the_explanation_tables_and_keeps_existing_data() {
@@ -880,7 +930,7 @@ fn the_explanation_migration_adds_the_explanation_tables_and_keeps_existing_data
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(before, 0, "V41 には説明パックの表がない");
+        assert_eq!(before, 0, "V42 には説明パックの表がない");
         c.execute(
             "INSERT INTO session_launches(session, at, executor, model, settings_hash)
              VALUES ('s', ?1, 'claude_code', 'sonnet', 'h0')",

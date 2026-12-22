@@ -2,6 +2,7 @@
 
 mod agent_config;
 mod attention_limits;
+mod attention_pressure;
 mod board;
 mod coordinator;
 mod decision_explanation;

@@ -1,0 +1,80 @@
+{
+  "$defs": {
+    "ApiErrorKind": {
+      "description": "失敗の種類。",
+      "oneOf": [
+        {
+          "enum": [
+            "not_found",
+            "internal"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "not_fetched",
+          "description": "取得元からまだ一度も取れていない。",
+          "type": "string"
+        },
+        {
+          "const": "invalid",
+          "description": "要求の形や値が正しくない。",
+          "type": "string"
+        },
+        {
+          "const": "forbidden",
+          "description": "許されない操作（観測しているだけのセッションへの送信など）。",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "今の状態と食い違う（閉じた判断待ちへの回答など）。",
+          "type": "string"
+        },
+        {
+          "const": "upstream",
+          "description": "取得元（GitHub、Claude Code）が失敗した。",
+          "type": "string"
+        },
+        {
+          "const": "storage_full",
+          "description": "保存先の上限に達していて、受け付けられない（報告のファイルの合計など）。",
+          "type": "string"
+        }
+      ]
+    },
+    "PressureErrorCode": {
+      "description": "新設定 API の機械判定用の識別子（HTTP 状態と対）。",
+      "enum": [
+        "invalid_request",
+        "forbidden",
+        "project_not_found",
+        "idempotency_conflict",
+        "config_generation_conflict",
+        "invalid_pressure_policy",
+        "if_match_required",
+        "pressure_store_unavailable"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "新設定 API の失敗の本文。既存の包絡（`kind`・`message`）に `code` を足す。",
+  "properties": {
+    "code": {
+      "$ref": "#/$defs/PressureErrorCode"
+    },
+    "kind": {
+      "$ref": "#/$defs/ApiErrorKind"
+    },
+    "message": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "kind",
+    "message",
+    "code"
+  ],
+  "title": "PressureErrorBody",
+  "type": "object"
+}

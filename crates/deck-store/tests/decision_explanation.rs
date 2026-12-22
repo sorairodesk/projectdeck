@@ -17,7 +17,7 @@ use deck_store::{
 use rusqlite::Connection;
 
 /// 説明パックの移行の版。移行の番号を変えるときはここだけ直す。
-const EXPLANATION_VERSION: usize = 42;
+const EXPLANATION_VERSION: usize = 43;
 /// 説明パックの移行の直前の版（これを知らない前の版のコード）。
 const BEFORE_EXPLANATION: usize = EXPLANATION_VERSION - 1;
 /// 区分を ON にしていない保存先が書く「読める最も古い版」。
@@ -292,7 +292,7 @@ fn commit(
 // ---- どちらの構成でも成り立つこと ----
 
 #[test]
-fn v42_adds_only_the_first_release_tables() {
+fn v43_adds_only_the_first_release_tables() {
     let f = fixture();
     let raw = f.raw();
     let tables: Vec<String> = raw
