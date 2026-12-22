@@ -70,6 +70,37 @@ tailnet の中のブラウザからは、トークンを入れずに Tailscale �
 
 **deckctl の本番で使うとき**: 入口がどの版へ行を送るかは、`deckctl switch` が版ごとに `active.json` に書きます（見出しを使う版は、`api` の中継先を `targets` ではなく `proxy_targets` に書きます）。入口は接続ごとにこのファイルを読むので、見出しを使う版と使わない版の間で切り替えても戻しても、それぞれの版が読める形で届きます。`cloud` へは送りません。この欄を知らない古い入口は、見出しを使う版の `api` を見つけられずに接続を断ります（行を送らずに中継することはありません）。そのため、見出しを使う前に、新しい版の `bin/deck-entry` を `DECK_HOME/bin/` に置き直し、`systemctl --user restart deck-entry` で入口を起こし直してください。`deckctl preflight` と `deckctl switch` は、本番の設定で `tailscale_identity` を使うのに、`entry.json` がないとき、`DECK_HOME/bin/deck-entry` か版の `deck-service` が行を扱えないとき（`--features` に `proxy-v1` を出さない）に止めます。`rollback` は止めずに、見出しを使わない設定で戻します（トークンでは入れます）。`entry.json` の待ち受けは今までどおり loopback と tailnet のアドレスのどちらでもよく、行を送るかを待ち受けごとに書く欄はありません。
 
+### 作っているアプリのプレビューの入口（任意。既定は使わない）
+
+作業の worktree で動かしている dev server（[worktree-hooks.md](worktree-hooks.md#プレビューdev-server)）を、Deck を通して見る入口です（#102）。`config.json` に書いたときだけ、画面の API とは別のポートで待ち受けます。
+
+```json
+"preview": { "bind": "127.0.0.1:28767" }
+```
+
+- `bind` は画面の API と同じ範囲（loopback か `100.64.0.0/10`）の、ほかの待ち受けと重ならないポートです。worktree に配るポート（10000〜19999）の外にします。
+- ブラウザから見えるポートが違うとき（入口や Tailscale Serve の後ろ）は `public_port` を、Deck と名前を分けるときは `public_origin`（例：`https://preview.example-tailnet.ts.net`）を足します。書くのはどちらか1つです。ほかのサイトと区別が付くように、443 で出すときは `public_origin` を使ってください（`"public_port": 443` だと、ポートを書いていない https のオリジンが全部この入口のものと見なされ、企画の mod で使えなくなります）。
+- `preview` を知らない前の版は、この欄のある設定で起動しません。前の版へ戻せるように、入口のある版だけが残ってから書いてください。
+
+守りの決まり：
+
+- 別のポートなので、アプリのページの JS は Deck の API を読めず、書けません（`Origin` が違います）。
+- 入るには、Deck の画面が取る切符（60 秒、1回だけ）が要ります。切符は、この入口だけの Cookie（12 時間）に替わり、作業の worktree 1つだけに結びつきます。Deck のトークンと Tailscale の見出しでは入れません。Deck を起こし直すか、ログアウトすると無効になります。
+- 中継の先は、その worktree の今動いているプレビューの loopback のポートだけです。要求からは選べません。
+- Cookie はポートで分かれないので、Deck のトークンの Cookie・トークンと同じ値・Tailscale の見出し・`X-Forwarded-*` は、dev server へ渡す前に外します。
+- アプリの応答からは、host 全体に効いて Deck まで巻き込む見出し（`Strict-Transport-Security`・`Clear-Site-Data` など）と、Deck の Cookie を書き換える `Set-Cookie` を外します。枠に入れられるのは Deck と入口自身だけです。
+- オリジンを Track で共有するので、更新時刻（`Last-Modified`・`If-Modified-Since`）は中継しません。中身で決まる `ETag` だけで、前に受け取ったものを使えるか確かめます。
+- `Origin` が入口と違う要求と、`Origin` のない書き込み・WebSocket は断ります。
+- 企画の mod にこの入口のオリジンを書いても、UI pick の例外にはなりません。
+
+残る限り：
+
+- 同じ host のほかのサービスの Cookie は、アプリに届きます。アプリの Cookie も、Deck とほかのサービスに届きます（Deck は自分の名前の Cookie だけを見ます）。アプリがとても大きな Cookie を置くと Deck も開けなくなるので、そのときはブラウザでその host の Cookie を消してください。
+- 同じブラウザでは、あとから開いた Track だけを見られます。前の Track のタブが残っていると、その要求は新しいほうの dev server に届くので、閉じてください。
+- ログアウトや開き直しで、つながっている WebSocket は切れますが、流している途中の応答は終わるまで続きます。
+- ブラウザのパスワードの自動入力は、ポートを見ずに候補を出すことがあります。プレビューの中の欄に Deck のトークンを入れないでください。
+- dev server のプロセスそのものは、承認したコマンドとして利用者と同じ権限で動きます。入口が守るのは、ブラウザと tailnet の側だけです。
+
 クラウドのエージェント向けの MCP（`cloud_mcp`）は、これとは別のトークン（画面の「クラウド接続」で発行）で守っています。
 
 Duet・Muse など利用者が許可したエージェントが bot と話す窓口も `/mcp-cloud` にあり、送り手ごとのトークンで入ります。bot が指示として扱うものと拾う Issue の決まりも含めて、[bot-gateway.md](bot-gateway.md) にあります。GitHub とどちらが何を決めるかと、何が実装の許可になるかは 下の「[GitHub との境目と、実装の許可](#github-との境目と実装の許可)」にあります。

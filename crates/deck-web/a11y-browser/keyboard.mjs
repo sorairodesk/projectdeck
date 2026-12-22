@@ -261,9 +261,10 @@ async function clues(page, writes) {
   return [`書き込み: ${writes.join(", ") || "なし"}`, ...notes.map((n) => `知らせ: ${n.slice(0, 120)}`)].join(" / ");
 }
 
-/// 送った要求のうち、id の判断待ちへの name（seen・answer）の数。
+/// 送った要求のうち、id の判断待ちへの name（seen・answer）の数。`calibration:…` のような id は、道のりでは
+/// 記号を `%3A` に直して送られる（`route::api_path`）。
 function countCalls(writes, name, id) {
-  return writes.filter((w) => w.includes(`/v2/attention/${id}/${name}`)).length;
+  return writes.filter((w) => w.includes(`/v2/attention/${encodeURIComponent(id)}/${name}`)).length;
 }
 
 const rowOf = (id) => `[data-ui="attention-item"][data-ui-key="${id}"]`;

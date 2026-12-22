@@ -157,6 +157,7 @@ mod worktree_hooks;
 pub use pressure::PressureReply;
 pub use pressure_access::Principal;
 pub use pressure_policy::{Admission, AdmissionBasis, AdmissionEffect, PriorityState};
+pub(crate) use preview::PreviewTarget;
 pub(crate) use ui_pick::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, url_origin};
 
 /// 会話と全体の流れの1ページと、閉じた判断待ちの一覧の上限。

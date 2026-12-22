@@ -34,7 +34,7 @@ use deck_service::{
     DiffPlaces, DuetGateway, FileConfig, HARNESS_FEATURE, HostMonitor, MergeQueue,
     PROXY_V1_FEATURE, SecondReview, Service, Shell, SlackAccess, SystemClock, SystemDeployer,
     TailscaleIdentity, Workspaces, check_harnesses, cloud_router, examine_config, has_refusal,
-    mcp_router, router_with_web, spawn_background,
+    mcp_router, router_with_web, spawn_background, spawn_preview_proxy,
 };
 use deck_sources::{
     ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubIssueWriter, GitHubMergeQueue,
@@ -542,6 +542,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         background.push(spawn_overnight_tick(service.clone()));
         if config.slack.is_some() {
             background.push(spawn_slack_tick(service.clone()));
+        }
+        if let Some(preview) = config.preview.clone() {
+            service.enable_preview_proxy(preview)?;
+            background.extend(spawn_preview_proxy(service.clone()));
         }
     }
 

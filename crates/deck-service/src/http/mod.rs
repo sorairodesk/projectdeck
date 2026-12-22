@@ -244,6 +244,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         ))
         .layer(middleware::from_fn_with_state(service.clone(), check_host))
         .layer(middleware::from_fn_with_state(service.clone(), add_rev))
+        .layer(middleware::from_fn(isolate))
         // SSE と画像は既定の条件で圧縮の対象から外れる。動画も外す（範囲の指定が使えなくなる）。
         .layer(
             CompressionLayer::new()
@@ -377,7 +378,7 @@ async fn check_host(State(service): State<Arc<Service>>, request: Request, next:
     }
 }
 
-fn host_allowed(host: &HeaderValue, names: &[String]) -> bool {
+pub(crate) fn host_allowed(host: &HeaderValue, names: &[String]) -> bool {
     let Ok(host) = host.to_str() else {
         return false;
     };
@@ -587,7 +588,7 @@ async fn check_write_content_type(request: Request, next: Next) -> Response {
 }
 
 /// `Origin` がない（ブラウザでないクライアント）か、`Host` と一致する。
-fn origin_allowed(headers: &HeaderMap) -> bool {
+pub(crate) fn origin_allowed(headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
@@ -597,6 +598,28 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
         .ok()
         .and_then(|origin| origin.split_once("://"))
         .is_some_and(|(_, authority)| Some(authority) == host)
+}
+
+/// 同じ host のほかのポートのページ（作っているアプリのプレビューなど）から守る見出しを付ける。ポートが
+/// 違っても同じサイトなので、枠に入れた Deck には Cookie が届き、利用者に押し間違えさせられる。`/v2` の
+/// 応答（画像など）も、ほかのページに読み込ませない。もう付いているものは変えない。
+async fn isolate(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let api = path == API_PREFIX || path.starts_with(&format!("{API_PREFIX}/"));
+    let mut response = next.run(request).await;
+    let (name, value) = if api {
+        (
+            header::HeaderName::from_static("cross-origin-resource-policy"),
+            "same-origin",
+        )
+    } else {
+        (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'self'")
+    };
+    response
+        .headers_mut()
+        .entry(name)
+        .or_insert(HeaderValue::from_static(value));
+    response
 }
 
 /// すべての応答に版番号を付ける。本文の版番号を持つ応答は、自分で付けた値を残す。
