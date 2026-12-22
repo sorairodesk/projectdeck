@@ -46,7 +46,13 @@ jobs:
       - name: 見本のサーバーのビルド
         run: cargo build -p deck-service --example dev_server --locked
       - name: 画面の debug のビルド
-        run: crates/deck-web/build.sh --dev target/a11y-web
+        run: |
+          crates/deck-web/build.sh --dev target/a11y-web
+          git fetch -q --depth 1 origin develop
+          git checkout -q FETCH_HEAD -- crates/deck-web/src crates/deck-web/style
+          git clean -fdq crates/deck-web/src crates/deck-web/style
+          rm -f crates/deck-web/style/245-three-panes.css
+          crates/deck-web/build.sh --dev target/a11y-web-base
       - name: ブラウザを動かす道具の導入
         working-directory: crates/deck-web/a11y-browser
         run: npm ci --no-audit --no-fund
@@ -64,9 +70,9 @@ jobs:
             sleep 1
           done
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
-            node crates/deck-web/a11y-browser/shots.mjs target/a11y-web http://127.0.0.1:18767 target/screenshots
+            node crates/deck-web/a11y-browser/shots.mjs target/a11y-web target/a11y-web-base http://127.0.0.1:18767 target/screenshots
       - name: 画像を記録に書き出す
-        if: ${{ inputs.print }}
+        if: always()
         run: |
           for file in target/screenshots/*.png; do
             echo "::group::$(basename "$file")"
