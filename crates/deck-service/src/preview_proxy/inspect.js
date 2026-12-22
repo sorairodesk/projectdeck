@@ -242,6 +242,8 @@
 
   function cover(on) {
     attempt(() => {
+      // アプリが前の並びを戻して、これがまた入っても、効かないようにしておく。
+      shield.disabled = !on;
       const others = document.adoptedStyleSheets.filter((sheet) => sheet !== shield);
       document.adoptedStyleSheets = on && shield ? [...others, shield] : others;
     });
@@ -301,11 +303,12 @@
   /// 画面のその場所にある、一番内側の要素。
   function elementAt(x, y) {
     // 中の枠そのものは選べるようにする。
+    const before = shield?.disabled;
     if (shield) shield.disabled = true;
     try {
       return innermostAt(x, y);
     } finally {
-      if (shield) shield.disabled = false;
+      if (shield) shield.disabled = before;
     }
   }
 

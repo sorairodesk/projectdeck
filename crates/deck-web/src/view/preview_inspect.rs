@@ -1,0 +1,385 @@
+//! 作っているアプリの枠の中で要素を選び、そのソースを見る（#102）。[`crate::view::preview`] の枠の下に出す。
+//!
+//! 枠のページには、入口が小さなスクリプトを入れてある（crates/deck-service の `preview_proxy/inspect.js`）。
+//! 「要素を選ぶ」のあいだだけ押したことを受け取り、1つ選んだら終わる。知らせの読み方と文は
+//! [`crate::preview_inspect`]。
+
+use deck_api::{PreviewSource, ResolvePreviewSourceRequest, SessionId, TrackId};
+use leptos::ev;
+use leptos::html::{Div, Iframe, Pre};
+use leptos::prelude::*;
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::spawn_local;
+
+use crate::client;
+use crate::composer::{InsertAt, InsertShape};
+use crate::highlight;
+use crate::preview_inspect::{self as inspect, FromApp, Picked, Place, Row};
+use crate::view::composer::ComposerSlot;
+use crate::view::parts::{Notice, NoticeKind};
+
+/// 「選ぶ」と言ってから、返事がなければ「選べない」と出すまで。
+const REPLY_MS: i32 = 3000;
+
+#[component]
+pub fn PreviewInspect(
+    track: StoredValue<TrackId>,
+    /// 開いている会話。
+    session: StoredValue<SessionId>,
+    frame: NodeRef<Iframe>,
+    /// 今見えているか。隠れたら、選ぶのをやめる。
+    #[prop(into)]
+    shown: Signal<bool>,
+    /// 枠に出している URL。
+    #[prop(into)]
+    url: Signal<Option<String>>,
+) -> impl IntoView {
+    let picking = RwSignal::new(false);
+    // 「選ぶ」を頼んだ回と、返事の来た回。
+    let asked = StoredValue::new(0_u32);
+    let answered = StoredValue::new(0_u32);
+    let error = RwSignal::new(None::<String>);
+    let picked = RwSignal::new(None::<Picked>);
+    // `None` は確かめている途中。
+    let rows = RwSignal::new(None::<Vec<Row>>);
+    let elsewhere = RwSignal::new(false);
+    let place = RwSignal::new(None::<Place>);
+    let source = RwSignal::new(None::<PreviewSource>);
+    let inserted = RwSignal::new(false);
+    // 選び直したあとに届いた、前の答えを捨てる。
+    let turn = StoredValue::new(0_u32);
+    let card = NodeRef::<Div>::new();
+
+    let origin = move || {
+        url.try_get_untracked()
+            .flatten()
+            .and_then(|url| inspect::origin_of(&url).map(str::to_owned))
+    };
+    let say = move |word: &str| {
+        let window = frame
+            .try_get_untracked()
+            .flatten()
+            .and_then(|frame| frame.content_window());
+        if let (Some(window), Some(origin)) = (window, origin()) {
+            let _ = window.post_message(&JsValue::from_str(word), &origin);
+        }
+    };
+    let stop = move || {
+        picking.try_set(false);
+        say(inspect::STOP);
+    };
+    let start = move || {
+        error.try_set(None);
+        picking.try_set(true);
+        let round = asked.try_update_value(|n| {
+            *n += 1;
+            *n
+        });
+        say(inspect::START);
+        spawn_local(async move {
+            client::sleep(REPLY_MS).await;
+            if asked.try_get_value() == round
+                && answered.try_get_value() != round
+                && picking.try_get_untracked() == Some(true)
+            {
+                error.try_set(Some(
+                    "このページでは要素を選べません（ページの決まりで止まっているか、まだ読み込んでいます）。"
+                        .into(),
+                ));
+            }
+        });
+    };
+
+    let open = move |to: Place| {
+        let now = turn.try_get_value();
+        place.try_set(Some(to.clone()));
+        source.try_set(None);
+        inserted.try_set(false);
+        error.try_set(None);
+        spawn_local(async move {
+            let Some(id) = track.try_get_value() else {
+                return;
+            };
+            let found = client::fetch_preview_source(&id, &to.path, to.line).await;
+            // 別の場所を開いたか、選び直した。
+            if turn.try_get_value() != now
+                || place.try_with_untracked(|place| place.as_ref() == Some(&to)) != Some(true)
+            {
+                return;
+            }
+            match found {
+                Ok(found) => {
+                    note_place(elsewhere, session, &found.sessions);
+                    source.try_set(Some(found));
+                    reveal(card);
+                }
+                Err(failure) => {
+                    error.try_set(Some(format!("ソースを取得できません：{failure}")));
+                }
+            }
+        });
+    };
+    let show = move |chosen: Picked| {
+        let now = turn.try_update_value(|n| {
+            *n += 1;
+            *n
+        });
+        let files = inspect::files(&chosen);
+        picked.try_set(Some(chosen.clone()));
+        rows.try_set(None);
+        place.try_set(None);
+        source.try_set(None);
+        elsewhere.try_set(false);
+        inserted.try_set(false);
+        error.try_set(None);
+        reveal(card);
+        spawn_local(async move {
+            let Some(track) = track.try_get_value() else {
+                return;
+            };
+            let found =
+                client::resolve_preview_source(&ResolvePreviewSourceRequest { track, files }).await;
+            if turn.try_get_value() != now {
+                return;
+            }
+            match found {
+                Ok(found) => {
+                    note_place(elsewhere, session, &found.sessions);
+                    let list = inspect::rows(&chosen, &found);
+                    let first = inspect::first(&list);
+                    rows.try_set(Some(list));
+                    reveal(card);
+                    if let Some(first) = first {
+                        open(first);
+                    }
+                }
+                Err(failure) => {
+                    rows.try_set(Some(Vec::new()));
+                    error.try_set(Some(format!("ソースを探せません：{failure}")));
+                }
+            }
+        });
+    };
+
+    // 枠のページからの知らせ。枠から来たもので、オリジンが開いた URL のものだけを受ける。
+    let heard = window_event_listener(ev::message, move |event: web_sys::MessageEvent| {
+        let from_frame = frame
+            .try_get_untracked()
+            .flatten()
+            .and_then(|frame| frame.content_window())
+            .zip(event.source())
+            .is_some_and(|(window, source)| JsValue::from(window) == JsValue::from(source));
+        if !from_frame || origin().as_deref() != Some(event.origin().as_str()) {
+            return;
+        }
+        let Some(message) = event
+            .data()
+            .as_string()
+            .and_then(|text| inspect::read(&text))
+        else {
+            return;
+        };
+        let on = picking.try_get_untracked() == Some(true);
+        match message {
+            // 選んでいる途中で読み込み直した（入口のページをはさむときも）。
+            FromApp::Ready if on => start(),
+            FromApp::Ready => {}
+            FromApp::Picking { on: true } => {
+                answered.try_set_value(asked.try_get_value().unwrap_or_default());
+                if on {
+                    error.try_set(None);
+                }
+            }
+            FromApp::Picking { on: false } => {
+                picking.try_set(false);
+            }
+            // 頼んでいないときに来たものは受けない。
+            FromApp::Picked(chosen) if on => {
+                picking.try_set(false);
+                show(chosen);
+            }
+            FromApp::Picked(_) => {}
+        }
+    });
+    let keys = window_event_listener(ev::keydown, move |event| {
+        if event.key() == "Escape" && picking.try_get_untracked() == Some(true) {
+            event.prevent_default();
+            stop();
+        }
+    });
+    on_cleanup(move || {
+        heard.remove();
+        keys.remove();
+    });
+    // 開き直したら、前の選んだものを片付ける。
+    Effect::new(move |before: Option<Option<String>>| {
+        let now = url.get();
+        if before.is_some_and(|before| before != now) {
+            turn.try_update_value(|n| *n += 1);
+            picking.try_set(false);
+            picked.try_set(None);
+            error.try_set(None);
+        }
+        now
+    });
+
+    Effect::new(move |_| {
+        if !shown.get() && picking.get_untracked() {
+            stop();
+        }
+    });
+
+    let slot = use_context::<ComposerSlot>();
+    let can_insert = move || slot.is_some_and(|slot| slot.attached() && !slot.blocked());
+    let insert = move |_| {
+        let quote = picked.with_untracked(|picked| {
+            let picked = picked.as_ref()?;
+            let place = place.get_untracked();
+            Some(inspect::quote(
+                picked,
+                place.as_ref(),
+                elsewhere.get_untracked(),
+            ))
+        });
+        if let (Some(slot), Some(quote)) = (slot, quote) {
+            inserted.set(slot.insert(&quote, InsertAt::End, InsertShape::Block));
+        }
+    };
+
+    view! {
+        <div class="app-pick-start">
+            <button
+                type="button"
+                class:primary=move || picking.get()
+                on:click=move |_| if picking.get_untracked() { stop() } else { start() }
+            >
+                {move || if picking.get() { "選ぶのをやめる" } else { "要素を選ぶ" }}
+            </button>
+            <span class="hint" role="status">
+                {move || picking.get().then_some("アプリの中の、調べたい所を1回押してください。")}
+            </span>
+        </div>
+        {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{m}</Notice> })}
+        <div node_ref=card>
+            {move || picked.get().map(|chosen| {
+                let Picked { element, .. } = chosen;
+                view! {
+                    <section class="app-pick" aria-label="選んだ要素">
+                        <p class="app-pick-what">
+                            <code>{element.tag}</code>
+                            {(!element.text.is_empty()).then(|| format!("「{}」", element.text))}
+                        </p>
+                        {move || elsewhere.get().then(|| view! {
+                            <p class="hint">"この会話とは別の作業フォルダで動いているアプリです。"</p>
+                        })}
+                        {move || match rows.get() {
+                            None => view! { <p class="weak">"ソースを探しています…"</p> }.into_any(),
+                            Some(list) if list.is_empty() => error.with(Option::is_none).then(|| view! {
+                                <p class="hint">"ソースの場所は分かりませんでした。アプリを開発用に動かしていると分かることがあります。"</p>
+                            }).into_any(),
+                            Some(list) => view! {
+                                <ul class="app-pick-rows">
+                                    {list.into_iter().map(|row| row_view(row, place, open)).collect_view()}
+                                </ul>
+                            }.into_any(),
+                        }}
+                        {move || source.get().map(source_view)}
+                        <div class="actions">
+                            <button type="button" disabled=move || !can_insert() on:click=insert>
+                                "入力欄に入れる"
+                            </button>
+                            <span class="hint" role="status">
+                                {move || inserted.get().then_some("下の入力欄に入れました。続けて頼みたいことを書けます。")}
+                            </span>
+                        </div>
+                    </section>
+                }
+            })}
+        </div>
+    }
+}
+
+/// 結果を見える所へ送る（枠が画面の高さほどあるので、下に隠れる）。
+fn reveal(card: NodeRef<Div>) {
+    request_animation_frame(move || {
+        if let Some(card) = card.try_get_untracked().flatten() {
+            let nearest = web_sys::ScrollIntoViewOptions::new();
+            nearest.set_block(web_sys::ScrollLogicalPosition::Nearest);
+            card.scroll_into_view_with_scroll_into_view_options(&nearest);
+        }
+    });
+}
+
+fn note_place(elsewhere: RwSignal<bool>, here: StoredValue<SessionId>, sessions: &[SessionId]) {
+    if let Some(is) = here.try_with_value(|here| inspect::elsewhere(sessions, here)) {
+        elsewhere.try_set(is);
+    }
+}
+
+/// 候補の1行。開ける場所は押せる。
+fn row_view(
+    row: Row,
+    place: RwSignal<Option<Place>>,
+    open: impl Fn(Place) + Copy + 'static,
+) -> impl IntoView {
+    let places = row.places.into_iter().map(|to| {
+        let label = to.label();
+        let to = StoredValue::new(to);
+        let on = move || to.with_value(|to| place.with(|place| place.as_ref() == Some(to)));
+        view! {
+            <button
+                type="button"
+                class="tab"
+                class:on=on
+                aria-pressed=move || on().to_string()
+                on:click=move |_| open(to.get_value())
+            >
+                {label}
+            </button>
+        }
+    });
+    view! {
+        <li>
+            {row.name.map(|name| view! { <span class="app-pick-name">{name}</span> })}
+            {places.collect_view()}
+            {row.note.map(|note| view! { <span class="weak">{note}</span> })}
+        </li>
+    }
+}
+
+/// ソースの行の前後。
+fn source_view(source: PreviewSource) -> impl IntoView {
+    let lang = highlight::lang_for_path(&source.path).map(str::to_owned);
+    let label = format!("{} の一部", source.path);
+    let lines = source
+        .lines
+        .into_iter()
+        .zip(source.start..)
+        .map(|(text, number)| {
+            let code = highlight::highlight(lang.as_deref(), &text)
+                .into_iter()
+                .map(|(tok, text)| view! { <span class=tok.class()>{text}</span> })
+                .collect_view();
+            view! {
+                <span class="app-pick-line" class:here=source.line == Some(number)>
+                    <span class="app-pick-number" aria-hidden="true">{number}</span>
+                    <code>{code}"\n"</code>
+                </span>
+            }
+        });
+    let node = NodeRef::<Pre>::new();
+    // 指す行を真ん中に出す。
+    request_animation_frame(move || {
+        let node = node.try_get_untracked().flatten();
+        let here = node.as_ref().and_then(|node| {
+            let here = node.query_selector(".here").ok().flatten()?;
+            here.dyn_into::<web_sys::HtmlElement>().ok()
+        });
+        if let (Some(node), Some(here)) = (node, here) {
+            node.set_scroll_top(here.offset_top() - node.client_height() / 2);
+        }
+    });
+    view! {
+        <pre node_ref=node class="app-pick-source" tabindex="0" aria-label=label>{lines.collect_view()}</pre>
+    }
+}
