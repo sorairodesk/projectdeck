@@ -71,6 +71,17 @@ fn an_ordinary_issue_runs_to_a_draft_pr_without_asking() {
             "npm run test:coverage",
             "node --test tests/a.js src/b.test.mjs",
             "sleep 5 && tail -5 README.md",
+            "test abc = abc",
+            "cut -d , -f 1,3 a.txt",
+            "cut -d ' ' -f 2- a.txt",
+            "sort -t , -k 2,2n a.txt",
+            "jq '.environment' a.json",
+            "gh run watch 12 --exit-status",
+            "gh pr checks --watch",
+            "git symbolic-ref --short HEAD",
+            "cat crates/auth-token/src/lib.rs",
+            "cat src/design-tokens.json",
+            "cat .env.example",
             "gh pr checks && git status --short",
             "gh run view 12 --log-failed",
             "gh run list -w ci.yml",
@@ -249,7 +260,6 @@ fn dangerous_operations_always_ask() {
             "cargo install x",
             "cargo add serde",
             "cargo update",
-            "cargo +nightly build --locked",
             "cargo publish",
             "cargo run --locked",
             "npm install",
@@ -741,6 +751,46 @@ fn flags_that_run_or_write_are_not_let_through() {
         "sleep 20 && git commit -am x",
         "sleep 20 && git stash push -u",
         "sleep 20 && cp docs/CLAUDE.md slot",
+        "git fetch origin develop && git add -A && git commit -m x",
+        "git ls-remote origin && git add -A",
+        "git push -u origin feature/x:feature/x && git add -A",
+        "git push -u origin feature/x:feature/x && git stash push -u",
+        "git push -u origin feature/x:feature/x && cp docs/CLAUDE.md slot",
+        "git commit -m a && git add -A",
+        // 場所のあとの旗の値を、場所として読む道具。
+        "cut -f 1 a.txt -d .env",
+        "sort a.txt -t .env",
+        "sort a.txt -k .env",
+        // `--search` の引用符の数と、ほかの旗の値。
+        "gh pr list -S 'x \"' --label 'q repo:other/private z' --base 'c d'",
+        "gh pr list -S 'a \" b'",
+        "gh pr list --label 'repo:o/x'",
+        "cargo +nightly build --locked",
+        "pytest scripts/deploy.py/",
+        "pytest scripts/deploy.py/.",
+        "pytest 'scripts/test/[x]'",
+        "python3 -m unittest discover -s scripts -p 'deploy*'",
+        "python3 -m unittest discover -s scripts -p '*[.]py'",
+        "node --test scripts/deploy",
+        "node --test scripts/deploy.txt",
+        "node --test scripts",
+        // 名前の足りなかったもの。
+        "echo x > .gitconfig",
+        "echo x > .lintstagedrc.json",
+        "echo x > .gitea/workflows/x.yml",
+        "echo x > mise.ci.toml",
+        "echo x > constraints.txt",
+        "echo x > requirements/dev.in",
+        "mv reqs requirements/base.txt",
+        "cat gcp-credentials.json",
+        "cat service-account-prod.json",
+        "cat api_token.txt",
+        "cat token.txt",
+        "cat deploy_key",
+        "cat env.production",
+        "cat .config/gh/hosts.yml",
+        "cat server.key.txt",
+        "cat .dev.vars.production",
         // git と gh の残り。
         "git commit -m x '*.json'",
         "git commit -m x 'config/*.json'",
@@ -966,6 +1016,7 @@ fn listed_commands_run_only_as_written() {
         "python3 .github/scripts/doc_links.py",
         "python3 .github/scripts/lanes_unlisted.py && ./x",
         "echo x | python3 .github/scripts/lanes_unlisted.py",
+        "python3 .github/scripts/lanes_unlisted.py < target/x",
     ] {
         assert!(matches!(judge(other), Verdict::Ask(_)), "{other}");
     }
@@ -973,6 +1024,12 @@ fn listed_commands_run_only_as_written() {
         "bash",
         "python3",
         "/usr/bin/node",
+        "bash -s",
+        "bash -",
+        "python3 -",
+        "python3 -u",
+        "timeout 5 bash",
+        "env bash",
         "a && b",
         "a > b",
         "X=1 a",
@@ -991,6 +1048,17 @@ fn listed_commands_run_only_as_written() {
 
 #[test]
 fn the_pr_base_is_never_main_and_prs_ask_without_one() {
+    for base in [
+        "refs/heads/main",
+        "heads/main",
+        "main ",
+        " main",
+        "main\n",
+        "a..b",
+        "",
+    ] {
+        assert!(WorkAutonomy::new(Some(base)).is_err(), "{base:?}");
+    }
     for base in ["main", "Master", "trunk", "", "-x"] {
         assert!(WorkAutonomy::new(Some(base)).is_err(), "{base:?}");
     }
@@ -1010,19 +1078,16 @@ fn other_tools() {
         judge("Agent", json!({ "description": "d", "prompt": "p" })),
         Verdict::Read
     );
-    // 後ろでは、場所を見なくてよいビルドと試験だけ。
+    // 後ろで動かす仕組みは、起動のときに切る。
     let behind = |command: &str| {
         judge(
             "Bash",
             json!({ "command": command, "run_in_background": true }),
         )
     };
-    assert_eq!(behind("cargo test --locked"), Verdict::Write);
-    assert_eq!(
-        behind("cd src && timeout 600 cargo test --locked 2>&1 | tail -5"),
-        Verdict::Write
-    );
     for command in [
+        "cargo test --locked",
+        "sleep 2 && echo target > .gitignore",
         "git add -A",
         "git add a.rs && git commit -m x",
         "sleep 5 && git push origin feature/x",
@@ -1215,6 +1280,144 @@ fn real_places_and_branches_are_checked() {
             matches!(judge("git commit -m x"), Verdict::Ask(_)),
             "{base}"
         );
+    }
+}
+
+/// リンクごしの `cd`、ハードリンク、git の設定しだいで結果の変わる形。
+#[test]
+fn links_and_git_settings_do_not_move_the_checks() {
+    let dir = TempDir::new();
+    let root = dir.path().canonicalize().unwrap().join("wt");
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    };
+    std::fs::create_dir_all(root.join("src/k")).unwrap();
+    std::fs::create_dir_all(root.join("reqs")).unwrap();
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+    std::fs::create_dir_all(root.join("target")).unwrap();
+    git(&["init", "--quiet", "--initial-branch", "feature/x"]);
+    let write = |path: &str| std::fs::write(root.join(path), "x\n").unwrap();
+    write("README.md");
+    write("scripts/a.py");
+    write("reqs/base.txt");
+    git(&["add", "-A"]);
+    git(&["commit", "--quiet", "-m", "x"]);
+    git(&["remote", "add", "origin", "https://github.com/o/repo.git"]);
+    write("src/prod.env");
+    write("src/k/server.pem");
+    std::os::unix::fs::symlink("src", root.join("linkdir")).unwrap();
+    std::fs::write(dir.path().join("shared.js"), "x").unwrap();
+    for name in ["node_modules/pkg/index.js", "target/out.js"] {
+        std::fs::hard_link(dir.path().join("shared.js"), root.join(name)).unwrap();
+    }
+    let tree = Worktree::launched(&root, Some("feature/x"));
+    let autonomy = autonomy();
+    let judge =
+        |command: &str| autonomy.judge("Bash", &json!({ "command": command }), None, Some(&tree));
+    let refuse = |command: &str| {
+        let verdict = judge(command);
+        assert!(
+            matches!(verdict, Verdict::Ask(_) | Verdict::Rephrase(_)),
+            "{command:?}: {verdict:?}"
+        );
+    };
+    let pass = |command: &str| {
+        let verdict = judge(command);
+        assert!(
+            matches!(verdict, Verdict::Read | Verdict::Write),
+            "{command:?}: {verdict:?}"
+        );
+    };
+    for command in [
+        "cd linkdir && git add .",
+        "cd linkdir && git add k",
+        "cd linkdir && git commit -m x .",
+        "cd linkdir && git stash push -u -- .",
+        "cd linkdir/k && git add .",
+        "cd linkdir && cat ./*",
+        // ハードリンクの先は、作業フォルダの外と中身を共有している。
+        "echo x > node_modules/pkg/index.js",
+        "cp README.md node_modules/pkg/index.js",
+        // フォルダの名前で、依存のファイルになる。
+        "mv reqs requirements",
+        "cp -r reqs requirements",
+        "git mv reqs requirements",
+        "mkdir requirements && git mv reqs/base.txt requirements",
+        "pytest scripts/a.py",
+        "pytest scripts/a.py/",
+    ] {
+        refuse(command);
+    }
+    let plain = [
+        "echo x > target/out.js",
+        "pytest scripts",
+        "git fetch origin develop",
+        "git merge --no-edit origin/develop",
+        "gh pr edit --body x",
+        "git stash show 'stash@{0}'",
+        "echo x > shared.cfg",
+    ];
+    for command in plain {
+        pass(command);
+    }
+    // 設定を1つずつ変えて、当たるものだけが止まる。
+    let settings: [(&str, &str, &[&str]); 8] = [
+        (
+            "remote.origin.push",
+            "refs/heads/feature/x:refs/heads/other",
+            &["gh pr edit --body x", "git push -u origin feature/x"],
+        ),
+        ("remote.pushDefault", "fork", &["gh pr edit --body x"]),
+        (
+            "remote.origin.fetch",
+            "+refs/*:refs/remotes/origin/*",
+            &[
+                "git merge --no-edit origin/pull/1/head",
+                "git fetch origin develop",
+            ],
+        ),
+        (
+            "remote.origin.fetch",
+            "+refs/pull/*/head:refs/remotes/origin/pr/*",
+            &["git merge --no-edit origin/develop"],
+        ),
+        (
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/heads/*",
+            &["git fetch origin wip", "git pull --no-rebase origin wip"],
+        ),
+        ("fetch.pruneTags", "true", &["git fetch origin develop"]),
+        ("stash.showPatch", "true", &["git stash show 'stash@{0}'"]),
+        ("include.path", "../shared.cfg", &["echo x > shared.cfg"]),
+    ];
+    for (key, value, commands) in settings {
+        git(&["config", "--add", key, value]);
+        commands.iter().for_each(|command| refuse(command));
+        git(&["config", "--fixed-value", "--unset", key, value]);
+        plain.iter().for_each(|command| pass(command));
+    }
+}
+
+/// 起動の設定で、後ろで動かす仕組みと、確かめをずらす環境変数を切る。
+#[test]
+fn the_launch_turns_off_background_runs() {
+    let args = launch_args(&[], &[]);
+    let (_, settings) = args.iter().find(|(flag, _)| *flag == "--settings").unwrap();
+    let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+    let env = &settings["env"];
+    assert_eq!(env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1");
+    assert_eq!(env["BASH_MAX_TIMEOUT_MS"], "3600000");
+    for name in ["CDPATH", "GH_REPO", "GH_HOST"] {
+        assert_eq!(env[name], "", "{name}");
     }
 }
 

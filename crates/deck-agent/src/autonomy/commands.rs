@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::args::{Args, Changed, Flags, Places, placed, split};
 use super::shell::Word;
-use super::{Verdict, WorkAutonomy, git};
+use super::{Verdict, git};
 
 /// 引用符の外の `*` などを渡せるコマンド（[`READERS`] のほか）。場所として展開して確かめる。
 /// 2つめの語が書き込み先になる `uniq` は入れない。
@@ -42,7 +42,7 @@ pub(super) fn effect(places: &Places, words: &[Word]) -> Changed {
         "cargo" | "just" | "npm" | "pnpm" | "yarn" | "pytest" | "python3" | "python" | "node"
         | "swift" => Changed::Moved,
         "ruff" | "rustfmt" => Changed::Files,
-        // 待っている間に、並んで動くほかの操作が変えうる。
+        // 待っている間に、並んで動く子のエージェントが変えうる。
         "sleep" | "gh" => Changed::Moved,
         "timeout" => effect(places, rest.get(1..).unwrap_or_default()),
         "time" => effect(places, rest),
@@ -55,8 +55,8 @@ pub(super) fn effect(places: &Places, words: &[Word]) -> Changed {
                     Changed::Any
                 }
                 "rm" | "mv" => writes(places, rest, rest.len()),
-                // `origin/…` の指す先が変わる。
-                "fetch" => Changed::Files,
+                // 通信か、利用者のフックを待つ。
+                "fetch" | "push" | "ls-remote" | "commit" => Changed::Moved,
                 _ => Changed::No,
             },
             None => Changed::No,
@@ -65,31 +65,21 @@ pub(super) fn effect(places: &Places, words: &[Word]) -> Changed {
     }
 }
 
-/// 後ろで、ほかの操作と並んで動かしてよいコマンドか。
-pub(super) fn may_run_behind(autonomy: &WorkAutonomy, words: &[Word]) -> bool {
-    const KNOWN: [&str; 24] = [
-        "cargo", "just", "npm", "pnpm", "yarn", "pytest", "python3", "python", "node", "swift",
-        "cd", "echo", "printf", "true", "sleep", "set", "date", "tail", "head", "cat", "grep",
-        "wc", "sort", "exit",
-    ];
-    let words = match words {
-        [name, rest @ ..] if name.text == "time" => rest,
-        [name, _, rest @ ..] if name.text == "timeout" => rest,
-        _ => words,
-    };
-    autonomy.lists(words)
-        || words
-            .first()
-            .is_some_and(|name| KNOWN.contains(&name.text.as_str()))
-}
-
-/// 引数がなく、標準入力の台本を動かすものか。
+/// 標準入力の台本を動かすものか（`bash`・`bash -s`・`python3 -`・`timeout 5 bash`）。台本のファイルの
+/// 名前がどこにもないもの。
 pub(super) fn runs_stdin(words: &[Word]) -> bool {
     const SHELLS: [&str; 12] = [
         "bash", "sh", "zsh", "dash", "fish", "python", "python3", "node", "deno", "bun", "ruby",
         "perl",
     ];
-    matches!(words, [name] if SHELLS.contains(&name.text.rsplit('/').next().unwrap_or_default()))
+    let shell = words
+        .iter()
+        .position(|word| SHELLS.contains(&word.text.rsplit('/').next().unwrap_or_default()));
+    shell.is_some_and(|at| {
+        words[at + 1..]
+            .iter()
+            .all(|word| word.text.starts_with('-'))
+    })
 }
 
 /// 道具が上へ探す手順のファイル `files` が、作業フォルダの外のものにならないか。
@@ -128,7 +118,7 @@ fn judge_known(places: &Places, words: &[Word]) -> Verdict {
         return Verdict::rephrase("コマンドの名前は引用符や `*` を使わずに書く");
     }
     // 台本の道のりは作業フォルダからのものなので、`cd` した先では当てない。
-    if places.cwd.as_os_str().is_empty() && !places.piped && places.autonomy.lists(words) {
+    if places.cwd.as_os_str().is_empty() && !places.fed && places.autonomy.lists(words) {
         return Verdict::Write;
     }
     let name = first.text.as_str();
@@ -181,7 +171,12 @@ fn judge_known(places: &Places, words: &[Word]) -> Verdict {
         | "which" | "uname" | "nproc" | "id" | "whoami" | "exit" => small(places, name, rest),
         "type" => Verdict::rephrase("`command -v <名前>` を使う"),
         "wait" | "jobs" => Verdict::rephrase("後ろで動かすものはないので、要らない"),
-        "less" | "more" | "od" | "xxd" | "hexdump" | "base64" | "paste" | "column" => {
+        "pushd" | "popd" | "trap" | "read" | "unset" | "clear" | "expr" | "bc" | "let" | "free"
+        | "lsof" | "local" => {
+            Verdict::rephrase(format!("`{name}` は使わない（要らないか、読めない）"))
+        }
+        "strings" | "rev" | "less" | "more" | "od" | "xxd" | "hexdump" | "base64" | "paste"
+        | "column" => {
             Verdict::rephrase("ファイルを見るのは `cat`・`head`・`sed -n '10,20p'`・`file` を使う")
         }
         "ps" | "env" | "printenv" | "top" | "history" => Verdict::rephrase(format!(
@@ -270,6 +265,11 @@ fn judge_known(places: &Places, words: &[Word]) -> Verdict {
                 {
                     Verdict::rephrase(format!("`{name}` の旗の値に、場所のような文字は書けない"))
                 }
+                Ok(args) if ["cut", "sort"].contains(&name) && !field_flags_ok(&args) => {
+                    Verdict::rephrase(format!(
+                        "`{name}` の区切りは1文字、列は `2`・`1,3`・`2,2n` のような形で書く"
+                    ))
+                }
                 Ok(args) if !args.numeric(&["n", "lines", "bytes", "U", "max-depth", "L"]) => {
                     Verdict::rephrase(format!("`{name}` の数の旗には、数だけを書く"))
                 }
@@ -302,6 +302,20 @@ fn judge_known(places: &Places, words: &[Word]) -> Verdict {
             None => Verdict::ask("Deck が知らないコマンド"),
         },
     }
+}
+
+/// `cut` と `sort` の旗の値が、区切りの1文字か、列の指定か。道具によっては、場所のあとの旗とその値を、
+/// 読むファイルとみなす。
+fn field_flags_ok(args: &Args) -> bool {
+    args.values.iter().all(|(name, value)| match name.as_str() {
+        "d" | "t" | "delimiter" | "field-separator" => value.chars().count() == 1,
+        _ => {
+            value.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || "-,.nrbdfghMV".contains(c))
+        }
+    })
 }
 
 /// 小さいコマンド。シェルの組み込みには、引用符の中の文字まで式や変数の名前として読み、その中の `$( )` を
@@ -387,9 +401,9 @@ const NODE_TOOLS: [&str; 10] = [
 ];
 
 /// `--version` を聞いてよい道具。
-const VERSIONED: [&str; 14] = [
-    "cargo", "rustc", "rustfmt", "node", "npm", "pnpm", "yarn", "python3", "python", "git", "gh",
-    "jq", "rg", "just",
+const VERSIONED: [&str; 15] = [
+    "swift", "cargo", "rustc", "rustfmt", "node", "npm", "pnpm", "yarn", "python3", "python",
+    "git", "gh", "jq", "rg", "just",
 ];
 
 const fn flags(short: &'static str) -> Flags {
@@ -762,17 +776,13 @@ fn sed(places: &Places, words: &[Word]) -> Verdict {
 
 /// jq の式が、環境変数（トークン）やほかのファイルを読まないか。
 pub(super) fn jq_program_ok(program: &str) -> bool {
+    const REFUSED: [&str; 5] = ["env", "import", "include", "input_filename", "modulemeta"];
     let lower = program.to_ascii_lowercase();
-    ![
-        "env",
-        "import",
-        "include",
-        "input_filename",
-        "modulemeta",
-        "$__",
-    ]
-    .iter()
-    .any(|word| lower.contains(word))
+    // `$ENV`・`$__prog_args` も、区切ると `env`・`__prog_args` になる。
+    !lower.contains("$__")
+        && !lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| REFUSED.contains(&word))
 }
 
 fn jq(places: &Places, words: &[Word]) -> Verdict {
@@ -825,9 +835,11 @@ fn write_paths(places: &Places, name: &str, words: &[Word]) -> Verdict {
     args.rest
         .iter()
         .map(|word| {
-            // `config` を守るのは、git の設定に見えるファイルを作らせないため。フォルダなら構わない。
+            // `config` と `HEAD` を守るのは、git のフォルダに見えるファイルを作らせないため。`config` と、
+            // 大文字だけでない `Head` は、フォルダなら構わない。
             let path = word.text.trim_end_matches('/');
-            if name == "mkdir" && path.rsplit('/').next() == Some("config") {
+            let last = path.rsplit('/').next().unwrap_or_default();
+            if name == "mkdir" && ["config", "Head"].contains(&last) {
                 places.write(&Word {
                     text: format!("{path}/x"),
                     ..(*word).clone()
@@ -876,11 +888,15 @@ fn copy(places: &Places, name: &str, words: &[Word]) -> Verdict {
             } else {
                 places.read(source)
             })
-            .and(places.movable(&source.text));
+            .and(places.movable(&source.text))
+            .and(places.dir_name_ok(source, target));
         if !takes_name {
             verdict = verdict.and(match placed(&target.text, &source.text) {
                 // 先に同じ名前のフォルダがあれば、その中のリンクの先にも書く。
-                Some(word) => places.write(&word).and(places.movable(&word.text)),
+                Some(word) => places
+                    .write(&word)
+                    .and(places.movable(&word.text))
+                    .and(places.dir_name_ok(source, &word)),
                 None => Verdict::rephrase("写す・移すファイルの名前を読めない"),
             });
         }
@@ -980,6 +996,9 @@ fn cargo(places: &Places, words: &[Word]) -> Verdict {
         }
         ("publish" | "login" | "logout" | "yank" | "owner", _) => {
             return Verdict::ask("crates.io に書き込む");
+        }
+        (toolchain, _) if toolchain.starts_with('+') => {
+            return Verdict::rephrase("`cargo` は `+nightly` などを付けずに書く");
         }
         _ => return Verdict::ask("Deck が知らない cargo の命令"),
     };
@@ -1132,7 +1151,9 @@ fn is_check_task(name: &str) -> bool {
         "clippy",
         "ci",
     ];
-    const TAILS: [&str; 19] = [
+    const TAILS: [&str; 21] = [
+        "dev",
+        "development",
         "coverage",
         "prod",
         "ssr",
@@ -1207,9 +1228,13 @@ fn package_script(places: &Places, name: &str, words: &[Word]) -> Verdict {
         && places
             .tree
             .has_outside_above(&[".yarnrc", ".yarnrc.yml", ".pnp.cjs"]);
+    // 上のフォルダが workspace なら、そこの設定（手順を動かすシェルを書ける）が使われる。
+    let workspace_outside = places.tree.has_outside_above(&["pnpm-workspace.yaml"])
+        || (places.tree.has_outside_above(&["package.json"])
+            && places.tree.has_outside_above(&[".npmrc"]));
     if !is_check_task(task) {
         Verdict::ask(OTHER)
-    } else if yarn_outside {
+    } else if yarn_outside || workspace_outside {
         Verdict::ask(OUTSIDE_STEPS)
     } else if steps_inside(places, &["package.json"]) {
         Verdict::Write
@@ -1221,27 +1246,12 @@ fn package_script(places: &Places, name: &str, words: &[Word]) -> Verdict {
 const NOT_A_TEST: &str = "試験として動かせるのは、名前に `test` か `spec` が付くファイルか、`tests` などの\
     フォルダの中だけ。ほかの台本は動かせない";
 
-/// 試験のファイルか、フォルダか。台本を試験の道具に渡しても、中身は全部動く。
+/// 名前か置き場所で、試験と分かるか。台本を試験の道具に渡すと、中身は全部動く。
 fn is_test_path(path: &str) -> bool {
-    let file = path.rsplit('/').next().unwrap_or_default();
-    let Some((stem, _)) = file.split_once('.') else {
-        return true;
-    };
-    let is_script = [
-        ".py", ".js", ".ts", ".mjs", ".cjs", ".mts", ".cts", ".jsx", ".tsx",
-    ]
-    .iter()
-    .any(|end| file.ends_with(end));
-    let named = |name: &str| {
+    path.split('/').any(|name| {
         name.split(['-', '_', '.'])
-            .any(|part| ["test", "tests", "spec"].contains(&part))
-    };
-    !is_script
-        || named(stem)
-        || named(file)
-        || path
-            .split('/')
-            .any(|dir| ["test", "tests", "__tests__", "spec"].contains(&dir))
+            .any(|part| ["test", "tests", "spec", "specs"].contains(&part))
+    })
 }
 
 fn pytest(places: &Places, words: &[Word]) -> Verdict {
@@ -1296,7 +1306,16 @@ fn pytest(places: &Places, words: &[Word]) -> Verdict {
             }
             // `tests/a.py::test_b` のファイルの部分。
             let file = word.text.split("::").next().unwrap_or_default();
-            if !is_test_path(file) {
+            if file.contains('[') {
+                return Verdict::rephrase("場所に `[ ]` は使えない");
+            }
+            // フォルダなら、試験の名前のファイルだけが動く。`a.py/` は、pytest には `a.py` と同じ。
+            let is_dir = places.changed < Changed::Moved
+                && places
+                    .tree
+                    .on_disk(&places.resolve(file.trim_end_matches(['/', '.'])))
+                    .is_some_and(|path| path.is_dir());
+            if !is_dir && !is_test_path(file) {
                 return Verdict::rephrase(NOT_A_TEST);
             }
             places.own(&Word {
@@ -1366,10 +1385,11 @@ fn unittest(places: &Places, words: &[Word]) -> Verdict {
     } else {
         dirs.iter().all(file)
     };
-    let pattern_ok = args
-        .value(&["p"])
-        .is_none_or(|p| !p.contains('/') && is_test_path(p))
-        && (discover || dirs.iter().all(|word| is_test_path(&word.text)));
+    let pattern_ok = args.value(&["p"]).is_none_or(|p| {
+        !p.contains('/')
+            && (p.starts_with("test")
+                || ["_test.py", "_tests.py"].iter().any(|end| p.ends_with(end)))
+    }) && (discover || dirs.iter().all(|word| is_test_path(&word.text)));
     if places.piped || !shape || !pattern_ok || !args.files.iter().all(dir) {
         return Verdict::rephrase(HOW);
     }

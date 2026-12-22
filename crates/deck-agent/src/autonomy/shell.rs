@@ -193,6 +193,14 @@ impl Parser {
                 '=' => {
                     let building = self.word();
                     let name = &building.word.text;
+                    if name.is_empty() && !building.word.quoted {
+                        // `test a = b` の `=`。1つだけなら、zsh も広げない。
+                        if matches!(self.peek(0), Some(' ' | '\t')) {
+                            self.push(c);
+                            continue;
+                        }
+                        return Err("`=` で始まる語は読めない");
+                    }
                     if name.is_empty() {
                         return Err("`=` で始まる語は読めない");
                     }

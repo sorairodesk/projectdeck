@@ -172,7 +172,22 @@ pub(super) fn plain(text: &str) -> Word {
 }
 
 /// 秘密が入っていることの多い名前（フォルダとファイル）。
-const SECRET_NAMES: [&str; 54] = [
+const SECRET_NAMES: [&str; 69] = [
+    "serviceaccount.json",
+    "key.json",
+    "local.settings.json",
+    "env.local",
+    "env.production",
+    "env.staging",
+    "env.development",
+    ".m2",
+    ".terraformrc",
+    ".boto",
+    ".sentryclirc",
+    "rclone.conf",
+    ".passwd",
+    "passwords.csv",
+    "hosts.yml",
     ".s3cfg",
     "credential.json",
     "credentials.csv",
@@ -229,7 +244,8 @@ const SECRET_NAMES: [&str; 54] = [
     "service_account.json",
 ];
 /// この名前で始まるもの（公開鍵の `.pub` と、見本の `.example` などを除く）。
-const SECRET_HEADS: [&str; 8] = [
+const SECRET_HEADS: [&str; 9] = [
+    ".dev.vars.",
     "client_secret",
     "id_rsa",
     "id_dsa",
@@ -256,11 +272,38 @@ const SECRET_ENDS: [&str; 13] = [
     ".tfvars",
 ];
 /// 控えの名前の終わり。元の名前で見る。
-const BACKUP_ENDS: [&str; 6] = [".swp", ".bak", ".old", ".orig", ".backup", "~"];
+const BACKUP_ENDS: [&str; 9] = [
+    ".swp", ".swo", ".save", ".txt", ".bak", ".old", ".orig", ".backup", "~",
+];
 /// 値の入っていない見本。
 const SAMPLE_ENDS: [&str; 3] = [".example", ".sample", ".template"];
 
 pub(super) const SECRET: &str = "秘密の入ることが多いファイルに触る";
+
+/// 語の並びで分かる秘密の名前（`gcp-credentials.json`・`api_token.txt`・`deploy_key`）。
+fn is_named_secret(name: &str) -> bool {
+    let (stem, end) = name.rsplit_once('.').unwrap_or((name, ""));
+    let mut words = stem.split(['-', '_', '.']);
+    (["json", "txt", "csv", "yml", "yaml", ""].contains(&end)
+        && name.contains(['-', '_', '.'])
+        && words.any(|word| {
+            [
+                "token",
+                "secret",
+                "password",
+                "passwords",
+                "passwd",
+                "credentials",
+            ]
+            .contains(&word)
+        }))
+        || (end == "json"
+            && (stem.starts_with("service-account")
+                || stem.starts_with("service_account")
+                || stem.contains("firebase-adminsdk")))
+        || ((end.is_empty() || end == "txt")
+            && ["_key", "-key"].iter().any(|tail| stem.ends_with(tail)))
+}
 
 /// 秘密が入っていることの多い名前か。読むのも、`git add` で出すのも聞く。
 pub(super) fn is_secret(path: &str) -> bool {
@@ -270,10 +313,13 @@ pub(super) fn is_secret(path: &str) -> bool {
     ]
     .iter()
     .any(|end| path.ends_with(end));
+    let last = path.trim_end_matches('/').rsplit('/').next();
     path.split('/').any(|name| {
         if code && ["secrets", "credentials"].contains(&name) {
             return false;
         }
+        // フォルダの `auth-token/` は、秘密を扱うコードのことが多い。
+        let is_file = Some(name) == last;
         let lower = name.to_ascii_lowercase();
         // `server.key.bak.old`・`server.key.1` は、控えの終わりを外した名前で見る。
         let mut name = lower.as_str();
@@ -296,7 +342,8 @@ pub(super) fn is_secret(path: &str) -> bool {
             || [".tfstate.", ".tfvars."]
                 .iter()
                 .any(|part| name.contains(part))
-            || (name.starts_with("secrets.") && (name.ends_with("ml") || name.ends_with(".json")))
+            || (name.starts_with("secrets.") && (is_yaml(name) || name.ends_with(".json")))
+            || (is_file && (is_named_secret(name) || is_named_secret(&lower)))
     })
 }
 
@@ -325,6 +372,13 @@ pub(super) fn secret_rules() -> Vec<String> {
         "*.tfstate.*",
         "*.tfvars.*",
         "secrets.*ml",
+        "*credentials*",
+        "*token*",
+        "*secret*",
+        "*passw*",
+        "*[_-]key*",
+        "service[-_]account*",
+        "*firebase-adminsdk*",
         "secrets.*.json",
     ] {
         add(name.to_string());
@@ -350,7 +404,15 @@ pub(super) fn touches_secret(tree: &Worktree, path: &str) -> bool {
 }
 
 /// 依存を決めるファイル。書き換えると、次のビルドで新しいパッケージが入って動く。
-const DEPENDENCY_FILES: [&str; 20] = [
+const DEPENDENCY_FILES: [&str; 28] = [
+    ".terraform.lock.hcl",
+    "constraints.txt",
+    "gradle-wrapper.properties",
+    "gradle.lockfile",
+    "mix.lock",
+    "podfile.lock",
+    "pubspec.lock",
+    "pylock.toml",
     "bun.lockb",
     "composer.lock",
     "deno.lock",
@@ -379,7 +441,7 @@ fn is_dependency_file(path: &Path) -> bool {
         .map(|name| name.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     DEPENDENCY_FILES.contains(&name.as_str())
-        || (name.ends_with(".txt")
+        || ((name.ends_with(".txt") || name.ends_with(".in"))
             && (name.starts_with("requirements")
                 || path
                     .parent()
@@ -389,7 +451,44 @@ fn is_dependency_file(path: &Path) -> bool {
 
 /// あとで勝手に動くものか、エージェントの設定のうち、[`crate::is_protected`] にないもの。あちらの一覧は
 /// この決まりを入れていない企画にも効くので、足さずにここで見る。
-const ALSO_PROTECTED: [&str; 86] = [
+const ALSO_PROTECTED: [&str; 123] = [
+    ".gitconfig",
+    ".overcommit.yml",
+    "lefthook.json",
+    "lefthook-local.toml",
+    ".forgejo",
+    ".gitea",
+    ".cirrus.yml",
+    "appveyor.yml",
+    ".appveyor.yml",
+    "cloudbuild.yaml",
+    "cloudbuild.yml",
+    "buildspec.yml",
+    "buildspec.yaml",
+    "azure-pipelines.yaml",
+    ".drone.yaml",
+    ".woodpecker.yaml",
+    ".mise.local.toml",
+    ".gitpod.yml",
+    ".replit",
+    "devbox.json",
+    "devenv.nix",
+    "default.nix",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".lvimrc",
+    "agent.md",
+    "qwen.md",
+    ".qwen",
+    "crush.md",
+    ".rules",
+    ".amazonq",
+    ".trae",
+    ".augment",
     ".aider.conf.yml",
     ".claude-plugin",
     ".continue",
@@ -478,13 +577,20 @@ const ALSO_PROTECTED: [&str; 86] = [
     "warp.md",
 ];
 
+fn is_yaml(name: &str) -> bool {
+    name.ends_with(".yml") || name.ends_with(".yaml")
+}
+
 fn is_also_protected(path: &Path) -> bool {
     path.iter().any(|name| {
         let name = name.to_string_lossy().to_ascii_lowercase();
         ALSO_PROTECTED.contains(&name.as_str())
             || name.ends_with(".just")
             || name.ends_with(".code-workspace")
-            || (name.starts_with("compose.") && name.ends_with("ml"))
+            || name.starts_with(".lintstagedrc")
+            || name.starts_with("lint-staged.config.")
+            || (name.starts_with("mise.") && name.ends_with(".toml"))
+            || (name.starts_with("compose.") && is_yaml(&name))
     })
 }
 
@@ -494,12 +600,16 @@ fn is_hook(tree: &Worktree, path: &Path) -> bool {
     let Some(config) = tree.git_config() else {
         return true;
     };
-    config
-        .iter()
-        .filter(|(key, _)| key == "core.hookspath")
-        .any(|(_, dir)| {
-            tree.relative(dir).is_some_and(near) || tree.real_relative(dir).is_some_and(near)
-        })
+    config.iter().any(|(key, value)| {
+        if key == "core.hookspath" {
+            return tree.relative(value).is_some_and(near)
+                || tree.real_relative(value).is_some_and(near);
+        }
+        // 読み込む設定のファイル（`include.path`）は、git のフォルダからの道のりで書く。どこにあっても、
+        // 同じ名前なら守る。
+        (key == "include.path" || (key.starts_with("includeif.") && key.ends_with(".path")))
+            && Path::new(value).file_name() == path.file_name()
+    })
 }
 
 const DEPENDENCY: &str = "依存を決めるファイルを書き換える（パッケージの導入になりうる）";
@@ -518,6 +628,8 @@ pub(super) struct Places<'a> {
     pub cwd: PathBuf,
     /// 前のコマンドかヒアドキュメントから、標準入力に中身が渡るか。
     pub piped: bool,
+    /// 標準入力に、ファイル（`<`）かパイプの中身が渡るか。
+    pub fed: bool,
     /// 同じ文の前のコマンドが、作業フォルダをどう変えるか。確かめるのは文が動く前なので、変わったあとの
     /// ことは分からない。
     pub changed: Changed,
@@ -838,16 +950,7 @@ impl Places<'_> {
                 path = format!("{}/x", path.trim_end_matches('/'));
             }
         }
-        match tool_write(self.tree, &path) {
-            Verdict::Ask(_)
-                if !self.tree.contains(&path) && (path == "/tmp" || path.starts_with("/tmp/")) =>
-            {
-                Verdict::rephrase(
-                    "一時ファイルは /tmp でなく、作業フォルダの target/ などの追跡しない場所に書く",
-                )
-            }
-            verdict => verdict,
-        }
+        write_or_move(self.tree, &path)
     }
 
     /// `cd <path>` のあとの場所。作業フォルダの中の、今あるフォルダのときだけ。
@@ -866,9 +969,34 @@ impl Places<'_> {
         if !self.tree.is_dir(&resolved) {
             return Err(Verdict::rephrase("`cd` の先のフォルダがまだない"));
         }
-        self.tree
-            .relative(&resolved)
-            .ok_or_else(|| Verdict::ask("作業フォルダの外に移る"))
+        let Some(cwd) = self.tree.relative(&resolved) else {
+            return Err(Verdict::ask("作業フォルダの外に移る"));
+        };
+        // 移ったあとの git は実際の場所で動く。リンクや、大文字と小文字の違う名前で入ると、Deck が調べる
+        // 場所とずれる。
+        if self
+            .tree
+            .real_relative(&resolved)
+            .is_some_and(|real| real != cwd)
+        {
+            return Err(Verdict::rephrase(
+                "`cd` は、リンクでなく、実際のフォルダの名前で書く",
+            ));
+        }
+        Ok(cwd)
+    }
+
+    /// フォルダ `source` を `target` という名前にしても、置き場所の名前で決まる依存のファイル
+    /// （`requirements/base.txt`）ができないか。
+    pub fn dir_name_ok(&self, source: &Word, target: &Word) -> Verdict {
+        let name = target.text.trim_end_matches('/').rsplit('/').next();
+        if name.is_some_and(|name| name.eq_ignore_ascii_case("requirements"))
+            && (self.hits_dir(source) || self.changed != Changed::No)
+        {
+            Verdict::ask(DEPENDENCY)
+        } else {
+            Verdict::Read
+        }
     }
 }
 
@@ -895,12 +1023,42 @@ pub(super) fn tool_write(tree: &Worktree, path: &str) -> Verdict {
         .any(|path| is_also_protected(path) || is_hook(tree, path))
     {
         Verdict::ask(PROTECTED)
+    } else if shares_content(tree, path) {
+        Verdict::ask("ほかの場所と中身を共有しているファイル（ハードリンク）に書く")
     } else if tree.writable(path) {
         Verdict::Write
     } else if tree.contains(path) {
         Verdict::ask(PROTECTED)
     } else {
         Verdict::ask("作業フォルダの外に書く")
+    }
+}
+
+/// ハードリンクで、ほかの場所（作業フォルダの外かもしれない）と中身を共有しているファイルか。cargo は
+/// `target/` の中でハードリンクを使う。
+fn shares_content(tree: &Worktree, path: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let in_target = tree
+        .relative(path)
+        .is_some_and(|path| path.iter().any(|name| name == "target"));
+    !in_target
+        && tree
+            .on_disk(path)
+            .and_then(|path| path.metadata().ok())
+            .is_some_and(|meta| meta.is_file() && meta.nlink() > 1)
+}
+
+/// `/tmp` に書くものは、作業フォルダの中に書かせる。
+pub(super) fn write_or_move(tree: &Worktree, path: &str) -> Verdict {
+    match tool_write(tree, path) {
+        Verdict::Ask(_)
+            if !tree.contains(path) && (path == "/tmp" || path.starts_with("/tmp/")) =>
+        {
+            Verdict::rephrase(
+                "一時ファイルは /tmp でなく、作業フォルダの target/ などの追跡しない場所に書く",
+            )
+        }
+        verdict => verdict,
     }
 }
 

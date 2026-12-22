@@ -26,7 +26,7 @@ use deck_api::RiskTier;
 use serde_json::{Value, json};
 
 use crate::{TierAction, Worktree, auto_allowed_in, classify_tool};
-use args::{Changed, Places, SECRET, secret_rules, tool_write, touches_secret};
+use args::{Changed, Places, SECRET, secret_rules, touches_secret};
 use shell::{Link, Redirect, Simple};
 
 /// 企画ごとの決まり。
@@ -99,11 +99,19 @@ impl WorkAutonomy {
     /// `pr_base` に Draft PR を出してよい決まり。`main` などの公開のブランチは断る。
     pub fn new(pr_base: Option<&str>) -> Result<Self, String> {
         if let Some(base) = pr_base {
-            let base = base.to_ascii_lowercase();
-            if ["main", "master", "trunk", "head"].contains(&base.as_str())
-                || base.starts_with('-')
-                || base.is_empty()
-            {
+            let lower = base.to_ascii_lowercase();
+            // `refs/heads/main` や前後の空白で、断る名前をすり抜けさせない。
+            let plain = !base.is_empty()
+                && !base.starts_with(['-', '/', '.'])
+                && !base.ends_with(['/', '.'])
+                && !base.contains("..")
+                && !["refs/", "heads/", "origin/"]
+                    .iter()
+                    .any(|head| lower.starts_with(head))
+                && base
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c));
+            if !plain || ["main", "master", "trunk", "head"].contains(&lower.as_str()) {
                 return Err(format!("{base:?} への PR は、聞かずに出せない"));
             }
         }
@@ -134,8 +142,8 @@ impl WorkAutonomy {
                 }
                 _ => {
                     return Err(format!(
-                        "commands の {command:?} は、つなぎやリダイレクトのない1つのコマンドにする（`bash`・`python3` \
-                         などだけでは、標準入力の台本が動くので書けない）"
+                        "commands の {command:?} は、つなぎやリダイレクトのない1つのコマンドにする（`bash`・`python3 -` \
+                         など、台本のファイルを書かない形は、標準入力の台本が動くので書けない）"
                     ));
                 }
             }
@@ -209,8 +217,13 @@ impl WorkAutonomy {
                 }
                 match text("command") {
                     Some(command) => {
-                        let behind = input.get("run_in_background") == Some(&Value::Bool(true));
-                        self.bash(command, tree, behind)
+                        // 起動のときに切ってある（[`NO_BACKGROUND`]）。
+                        if input.get("run_in_background") == Some(&Value::Bool(true)) {
+                            return Verdict::rephrase(
+                                "後ろ（`run_in_background`）では動かせない。前で動かす（長いものは `timeout` を延ばす）",
+                            );
+                        }
+                        self.bash(command, tree)
                     }
                     None => Verdict::ask("コマンドを読めない"),
                 }
@@ -236,7 +249,7 @@ impl WorkAutonomy {
                 paths
                     .iter()
                     .flatten()
-                    .map(|path| tool_write(tree, path))
+                    .map(|path| args::write_or_move(tree, path))
                     .fold(Verdict::Write, Verdict::and)
             }
             // 子のエージェントの操作も、1つずつ Deck に届く。別の作業フォルダで動かす指定と、権限の
@@ -324,10 +337,7 @@ impl WorkAutonomy {
     }
 
     /// Bash の文の扱い。読み切れない形は言い直させ、つないだものは全部のうち最も重いものにする。
-    ///
-    /// `behind` は、後ろで動かすか。後ろの文は、確かめたあとに、ほかの操作と並んで動く。待っている間に
-    /// 作業フォルダが変わるので、場所を見なくてよいもの（ビルドや試験）だけにする。
-    fn bash(&self, command: &str, tree: &Worktree, behind: bool) -> Verdict {
+    fn bash(&self, command: &str, tree: &Worktree) -> Verdict {
         let parsed = match shell::parse(command) {
             Ok(parsed) => parsed,
             Err(error) => return Verdict::rephrase(error),
@@ -337,20 +347,10 @@ impl WorkAutonomy {
             autonomy: self,
             cwd: PathBuf::new(),
             piped: false,
+            fed: false,
             changed: Changed::No,
         };
         let mut verdict = Verdict::Read;
-        if behind {
-            places.changed = Changed::Moved;
-            if !parsed
-                .iter()
-                .all(|simple| commands::may_run_behind(self, &simple.words))
-            {
-                verdict = Verdict::rephrase(
-                    "後ろ（`run_in_background`）で動かせるのは、ビルドと試験だけ。ほかは分けて、前で動かす",
-                );
-            }
-        }
         // `cd` は、どこで動くかが決まる「先頭から続く `cd … &&`」だけを受ける。
         let mut leading = true;
         // 今のパイプの前までの変わり方と、今のパイプの中の変わり方。
@@ -363,8 +363,9 @@ impl WorkAutonomy {
                 .redirects
                 .iter()
                 .any(|redirect| matches!(redirect, Redirect::In(_)));
-            places.piped = !from_file
-                && (simple.link == Link::Pipe || simple.redirects.contains(&Redirect::HereDoc));
+            let piped = simple.link == Link::Pipe || simple.redirects.contains(&Redirect::HereDoc);
+            places.piped = piped && !from_file;
+            places.fed = piped || from_file;
             let is_cd = simple.words[0].text == "cd";
             if is_cd {
                 let next = parsed.get(at + 1).map(|next| next.link);
@@ -635,11 +636,16 @@ pub(crate) fn launch_args(chat_deny: &[&str], disallowed: &[&str]) -> [(&'static
         .collect();
     let mut blocked = DISALLOWED.to_vec();
     blocked.extend(disallowed.iter().filter(|tool| !DISALLOWED.contains(tool)));
+    let env: serde_json::Map<String, Value> = [KEEP_CWD_ENV]
+        .iter()
+        .chain(&NO_BACKGROUND)
+        .chain(&CLEARED)
+        .map(|(name, value)| (name.to_string(), json!(value)))
+        .collect();
     let settings = json!({
         "permissions": { "ask": ask, "deny": deny },
         "sandbox": { "autoAllowBashIfSandboxed": false },
-        // `CDPATH` があると、`cd src` が作業フォルダの外へ移りうる。
-        "env": { (KEEP_CWD_ENV.0): KEEP_CWD_ENV.1, "CDPATH": "" },
+        "env": env,
     });
     [
         ("--permission-mode", "default".into()),
@@ -651,6 +657,19 @@ pub(crate) fn launch_args(chat_deny: &[&str], disallowed: &[&str]) -> [(&'static
 /// 毎回のコマンドを作業フォルダで始めさせる環境変数（前の `cd` を残さない）。Deck は作業フォルダからの
 /// 道のりとして確かめるので、残っているとずれる。
 pub const KEEP_CWD_ENV: (&str, &str) = ("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "1");
+
+/// 後ろで動かす仕組みを切る。前で動かした文も、時間切れになると止まらずに後ろへ回り、次の操作と並んで
+/// 動くので、確かめたことが古くなる（`<遅い文> && git add -A` の途中で `.gitignore` を変えるなど）。切ると
+/// 時間切れの文は止まるので、ビルドと試験のために、時間の上限を延ばす。
+const NO_BACKGROUND: [(&str, &str); 3] = [
+    ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1"),
+    ("BASH_DEFAULT_TIMEOUT_MS", "600000"),
+    ("BASH_MAX_TIMEOUT_MS", "3600000"),
+];
+
+/// 空にする環境変数。`CDPATH` は `cd src` の行き先を、`GH_REPO` と `GH_HOST` は `gh` の送り先を、確かめた
+/// ものから変える。
+const CLEARED: [(&str, &str); 3] = [("CDPATH", ""), ("GH_REPO", ""), ("GH_HOST", "")];
 
 /// 作業セッションに渡す、書き方の案内。言い直しを減らす。セッションごとに変わるもの（ブランチの名前など）は
 /// 入れない（起動の設定の記録が、同じ設定でも別のものになる。[`crate::launch_stamp`]）。
@@ -673,7 +692,8 @@ pub fn autonomy_guide(autonomy: &WorkAutonomy) -> String {
          - `cd` は次のコマンドに残らない。作業フォルダからの道のりで書く。一時ファイルも作業フォルダの中\
          （`target/` など）に置く。\n\
          - ファイルは Edit と Write で直す。探すのは `git grep -n`、ファイルの一覧は `git ls-files`、行を見るのは `sed -n '10,20p'`。\n\
-         - cargo には `--locked` を付ける。後ろで動かすのは、ビルドと試験だけ。\n\
+         - cargo には `--locked` を付ける。後ろ（`run_in_background`）では動かせないので、長いビルドと試験は\
+         `timeout` を延ばす（60分まで）。\n\
          - push は `git push -u origin <作業ブランチの名前>`（名前は `git branch --show-current`）。develop などを取り込むのは `git merge --no-edit origin/<ブランチ>`。`--amend`・`rebase`・\
          `git checkout -- <ファイル>` は使わない。\n\
          - {base}\n\

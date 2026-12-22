@@ -6,7 +6,8 @@
 
 use super::Verdict;
 use super::args::{
-    Args, Changed, Flags, Places, SECRET, SPLIT, has_dots, is_secret, plain, split, tool_write,
+    Args, Changed, Flags, Places, SECRET, SPLIT, has_dots, is_secret, placed, plain, split,
+    tool_write,
 };
 use super::commands::{CONTEXT, NUMBERS, glob_filter_ok, jq_program_ok};
 use super::shell::Word;
@@ -432,6 +433,7 @@ pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {
                 Verdict::ask("git の送り先に、鍵が書いてある")
             }
             ["-v" | "--verbose"] | ["get-url", "origin"] => Verdict::Read,
+            ["show", ..] => Verdict::rephrase("送り先は `git remote -v` で見る"),
             _ => Verdict::ask("git の送り先を変える"),
         },
         "worktree" => match list.as_slice() {
@@ -495,6 +497,7 @@ pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {
             Verdict::ask("Deck が読めない形で push する")
         }
         "push" => push(places, &list),
+        "fetch" | "pull" if !fetches_plainly(places) => Verdict::ask(ODD_FETCH),
         "fetch" => fetch(&list),
         "pull" => pull(places, &list),
         "merge" => merge(places, rest),
@@ -544,6 +547,9 @@ pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {
             }
             _ => Verdict::ask("git の履歴か、未コミットの変更を捨てる"),
         },
+        "symbolic-ref" if matches!(list.as_slice(), ["HEAD"] | ["--short", "HEAD"]) => {
+            Verdict::Read
+        }
         "rebase" => Verdict::rephrase(
             "`rebase` は push した履歴を書き換える。develop を取り込むなら `git merge origin/<merge 先>` を使う",
         ),
@@ -565,7 +571,7 @@ pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {
                 ..Flags::default()
             },
         ) {
-            Ok(args) => written(places, &args),
+            Ok(args) => written(places, &args).and(moved(places, &args)),
             Err(_) => Verdict::ask("今あるファイルに上書きして移す"),
         },
         "clean" => Verdict::ask("追跡していないファイルをまとめて消す"),
@@ -575,22 +581,38 @@ pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {
 
 const ABORT: &str = "途中の merge などをやめて、直しかけの変更を捨てる";
 
-/// `origin/…` に、ほかの人の PR も入る設定か。
-fn tracks_pull_requests(places: &Places) -> bool {
-    places.tree.git_config().is_none_or(|config| {
-        config
-            .iter()
-            .any(|(key, value)| key == "remote.origin.fetch" && value.contains("refs/pull"))
+/// `git fetch` が、origin のブランチを `origin/…` に置くだけか。設定しだいで、ほかの人の PR も入り
+/// （`refs/pull`・`refs/*`）、手元のブランチを書き換え（`refs/heads/*:refs/heads/*`）、手元のタグを消す
+/// （`pruneTags`）。
+fn fetches_plainly(places: &Places) -> bool {
+    places.tree.git_config().is_some_and(|config| {
+        config.iter().all(|(key, value)| {
+            if key.ends_with(".prunetags") {
+                return value == "false";
+            }
+            key != "remote.origin.fetch"
+                || value.starts_with('^')
+                || value
+                    .strip_prefix('+')
+                    .unwrap_or(value)
+                    .split_once(':')
+                    .is_some_and(|(from, to)| {
+                        from.starts_with("refs/heads/") && to.starts_with("refs/remotes/origin/")
+                    })
+        })
     })
 }
+
+const ODD_FETCH: &str =
+    "git の設定（`remote.origin.fetch` など）で、取ってくるものが origin のブランチだけでない";
 
 /// 取り込む commit に、守る場所か秘密らしいファイルが入っていないか。
 fn picked(places: &Places, args: &Args) -> Verdict {
     if places.changed != Changed::No {
         return Verdict::rephrase(SPLIT);
     }
-    if !args.rest.is_empty() && tracks_pull_requests(places) {
-        return Verdict::ask("fork の PR も取ってくる設定で、ほかの commit を取り込む");
+    if !args.rest.is_empty() && !fetches_plainly(places) {
+        return Verdict::ask(ODD_FETCH);
     }
     args.rest
         .iter()
@@ -643,15 +665,51 @@ fn written(places: &Places, args: &Args) -> Verdict {
         .fold(Verdict::Write, Verdict::and)
 }
 
+/// `git mv` で置いたあとの名前。
+fn moved(places: &Places, args: &Args) -> Verdict {
+    let Some((target, sources)) = args.rest.split_last() else {
+        return Verdict::Read;
+    };
+    sources
+        .iter()
+        .map(|source| {
+            let named = places.dir_name_ok(source, target);
+            if places.changed == Changed::No && !places.hits_dir(target) {
+                return named;
+            }
+            match placed(&target.text, &source.text) {
+                Some(word) => named
+                    .and(places.write(&word))
+                    .and(places.dir_name_ok(source, &word)),
+                None => Verdict::rephrase("移すファイルの名前を読めない"),
+            }
+        })
+        .fold(Verdict::Read, Verdict::and)
+}
+
 fn stash(places: &Places, words: &[Word]) -> Verdict {
     let Some((sub, rest)) = words.split_first() else {
         return Verdict::Write;
     };
     match sub.text.as_str() {
         "list" if rest.is_empty() => Verdict::Read,
-        "show" if rest.iter().all(|word| stash_number(&word.text).is_some()) => Verdict::Read,
+        // 番号だけなら、名前しか出ない。設定で、いつも中身を出すようにできる。
+        "show"
+            if rest.iter().all(|word| stash_number(&word.text).is_some())
+                && places.tree.git_config().is_some_and(|config| {
+                    !config
+                        .iter()
+                        .any(|(key, value)| key == "stash.showpatch" && value != "false")
+                }) =>
+        {
+            Verdict::Read
+        }
         // 自分のブランチの控えなら、中身も見てよい。
-        "show" if ["-p", "--patch"].contains(&rest[0].text.as_str()) => {
+        "show"
+            if rest
+                .first()
+                .is_some_and(|word| ["-p", "--patch"].contains(&word.text.as_str())) =>
+        {
             match stash_apply(places, &rest[1..]) {
                 Verdict::Write => Verdict::Read,
                 refused => refused,
@@ -867,6 +925,7 @@ fn push(places: &Places, list: &[&str]) -> Verdict {
         // 名前だけの push の行き先は、設定しだいで develop や main になる。
         let moved = config.iter().any(|(key, value)| {
             key == "remote.origin.push"
+                || key == "remote.origin.mirror"
                 || (key == "push.default" && ["upstream", "tracking"].contains(&value.as_str()))
         });
         return match places.tree.branch() {
@@ -875,6 +934,11 @@ fn push(places: &Places, list: &[&str]) -> Verdict {
             )),
             _ => Verdict::Write,
         };
+    }
+    if let Some(own) = places.tree.branch()
+        && names == ["origin", &format!("HEAD:{own}")]
+    {
+        return Verdict::rephrase(format!("`git push -u origin {own}` と書く"));
     }
     if list.iter().any(|word| {
         [
@@ -972,9 +1036,7 @@ fn merge(places: &Places, words: &[Word]) -> Verdict {
         Ok(args) if args.has(&["continue"]) => {
             Verdict::Write.and(places.changes_ok("", Sweep::Staged))
         }
-        Ok(_) if tracks_pull_requests(places) => {
-            Verdict::ask("fork の PR も取ってくる設定で merge する")
-        }
+        Ok(_) if !fetches_plainly(places) => Verdict::ask(ODD_FETCH),
         Ok(args)
             if !args.rest.is_empty()
                 && args
@@ -1016,6 +1078,8 @@ const GH_READ: Flags = Flags {
         "exit-status",
         "verbose",
         "draft",
+        "watch",
+        "fail-fast",
     ],
     long_inline: &["color"],
     long_value: &[
@@ -1074,12 +1138,16 @@ pub(super) fn gh(places: &Places, words: &[Word]) -> Verdict {
             }
             // 検索の語で、ほかのリポジトリを指せる。
             Ok(args)
-                if args.value(&["S", "search"]).is_some_and(|query| {
-                    let query = query.to_ascii_lowercase();
-                    ["repo:", "org:", "user:", "owner:"]
-                        .iter()
-                        .any(|scope| query.contains(scope))
-                }) =>
+                if args
+                    .values
+                    .iter()
+                    .filter(|(name, _)| !["q", "jq", "json"].contains(&name.as_str()))
+                    .any(|(_, query)| {
+                        let query = query.to_ascii_lowercase();
+                        ["repo:", "org:", "user:", "owner:"]
+                            .iter()
+                            .any(|scope| query.contains(scope))
+                    }) =>
             {
                 Verdict::ask(OTHER_REPO)
             }
@@ -1093,7 +1161,7 @@ pub(super) fn gh(places: &Places, words: &[Word]) -> Verdict {
             )),
         },
         // 終わるまで待つだけ。
-        ["run", "watch", id]
+        ["run", "watch", id] | ["run", "watch", id, "--exit-status"]
             if id.chars().all(|c| c.is_ascii_digit()) && gh_uses_origin(places) =>
         {
             Verdict::Read
@@ -1123,7 +1191,10 @@ fn run_names_ok(args: &Args) -> bool {
 fn search_ok(args: &Args) -> bool {
     args.values.iter().all(|(name, value)| match name.as_str() {
         "S" | "search" => {
-            !value.contains(['(', ')']) && !value.split_whitespace().any(|word| word == "OR")
+            !value.contains(['(', ')'])
+                && !value.split_whitespace().any(|word| word == "OR")
+                // 数が合わないと、ほかの旗の値が引用符の外に出る。
+                && value.matches('"').count() % 2 == 0
         }
         "q" | "jq" | "json" => true,
         _ => !value.contains(['"', '(', ')']),
@@ -1174,6 +1245,8 @@ fn pr_follows_branch(places: &Places) -> bool {
     places.tree.git_config().is_some_and(|config| {
         !config.iter().any(|(key, value)| {
             (key == "push.default" && ["upstream", "tracking"].contains(&value.as_str()))
+                || ["remote.origin.push", "remote.pushdefault"].contains(&key.as_str())
+                || (key.starts_with("branch.") && key.ends_with(".pushremote"))
                 || (key.starts_with("branch.")
                     && key.ends_with(".merge")
                     && !value.starts_with("refs/heads/"))
