@@ -34,6 +34,7 @@ mod coordinator;
 mod devices;
 mod doctor;
 mod duet;
+mod gh_gate;
 mod harness;
 mod host_status;
 mod http;
@@ -79,6 +80,8 @@ pub use devices::{DeviceSettings, Devices, RemoteDevice, WorkHostError};
 pub use harness::{
     HARNESS_FEATURE, HarnessFile, LoadedHarness, check_harnesses, harness_schema, load_harness,
 };
+// 会話の中の `gh` の名義の関門（service/gh_gate.rs）。
+pub use gh_gate::{GH_IDENTITIES_FILE, GhIdentities, load_gh_identities};
 // 作っているアプリのプレビューを、Deck を通して見る入口（#102）。
 pub use preview_proxy::{PREVIEW_FEATURE, preview_router, spawn_preview_proxy};
 // 起動の前に、危ない設定の組み合わせを調べる。

@@ -81,6 +81,7 @@ pub use drain::{DRAIN_MAX_SECS, DRAIN_PATH};
 pub(crate) use sessions::{BlockAttachment, BlockReply, append_launch, gh_env_for};
 mod export;
 mod fix_loop;
+mod gh_gate;
 mod icon_suggest;
 mod idea_judgments;
 pub use idea_judgments::IdeaJudging;
@@ -399,8 +400,8 @@ pub struct Service {
     track_progress: Mutex<tracks::ProgressMemory>,
     /// `false` なら GitHub Projects へ書かない。
     github_projects_write: bool,
-    /// GitHub の owner ごとの `gh` のアカウント。
-    pub(crate) gh_accounts: GhAccounts,
+    /// GitHub の owner ごとの `gh` のアカウントと、名義の関門（`gh_gate.rs`、#306）。
+    pub(crate) gh_accounts: gh_gate::SessionGh,
     /// Issue・PR・CI の変化を見つけて、まだ取り直していない。
     works_changed: AtomicBool,
     /// 順番待ちの発言を渡している途中（渡す処理の中から入り直さない）。
@@ -967,7 +968,7 @@ impl Service {
             agent_plugins: std::sync::OnceLock::new(),
             track_progress: Mutex::default(),
             github_projects_write: deps.github_projects_write,
-            gh_accounts: deps.gh_accounts,
+            gh_accounts: gh_gate::SessionGh::new(deps.gh_accounts),
             works_changed: AtomicBool::new(false),
             delivering: AtomicBool::new(false),
             queue_dirty: AtomicBool::new(true),
