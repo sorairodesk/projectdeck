@@ -12,7 +12,7 @@ use deck_store::{BoardMove, DeckStore, IdempotentResponse, StoreWrite, StoredSta
 
 use super::{
     Inner, Service, batch, board_sync, check_doc_path, internal, invalid, lane_lock, lane_plan,
-    lock, not_found, stall_watch::LEFT_NOTICE_SECS, stored_project, track_order,
+    lock, measurement, not_found, stall_watch::LEFT_NOTICE_SECS, stored_project, track_order,
 };
 
 mod done;
@@ -892,7 +892,7 @@ fn track_card(
     // 観測できていても、状態や発言が長く変わらなければ「動きがない」として出す。
     let moved_at = picked().filter_map(|session| moved(&session.id)).max();
 
-    let open_attention = state
+    let mine: Vec<&AttentionItem> = state
         .open_attention
         .iter()
         .filter(|item| {
@@ -902,7 +902,8 @@ fn track_card(
                     .as_ref()
                     .is_some_and(|id| session_ids.contains(id))
         })
-        .count() as u32;
+        .collect();
+    let open_attention = mine.len() as u32;
 
     let pr = linked_pr(track, &state.works).cloned();
 
@@ -914,7 +915,11 @@ fn track_card(
         .fold(track.updated_at, Timestamp::max);
 
     let freshness = Freshness::classify(observed_at, now);
-    let waiting = open_attention > 0;
+    // 計測の結果を採るかの問い（#205）は、答えなくても作業が進むので、作業が待っているとは言わない
+    // （止まりの見張りと同じ）。待ちの色にすると、取り残しの赤い札が隠れる。件数と並びには入れたままにする。
+    let waiting = mine
+        .iter()
+        .any(|item| !measurement::is_measurement_ask(&item.id));
     // 作業中の列なのに、動いているセッションがない（紐づくセッションがない、またはすべて終わった・失敗した）。
     // クラウドで動かす Track（Deck のセッションを持たない）と、PR が merge・close で済んだ Track は除く。
     let work_done = pr
@@ -1921,6 +1926,70 @@ mod tests {
         assert_eq!(mark_left(shown.clone(), &track, false).display.agent, idle);
         track.column = Column::Preview;
         assert_eq!(mark_left(shown, &track, true).display.agent, idle);
+    }
+
+    /// 計測の結果を採るかの問いは、答えなくても作業が進むので、取り残しの赤い札を隠さない（#971）。
+    #[test]
+    fn a_measurement_ask_does_not_hide_that_the_track_is_left_behind() {
+        let mut state = fetched(vec![work(1, None)]);
+        state.tracks[0].column = Column::InProgress;
+        let mut stopped = agent("s", SessionState::Idle, Some(SessionRole::Work));
+        stopped.observed = Some(SessionObservation {
+            at: at(),
+            source: ObservationSource::StreamJson,
+        });
+        state.sessions = vec![stopped];
+        state.bindings = vec![WorkBinding {
+            target: BindingTarget::Track(state.tracks[0].id.clone()),
+            session: SessionId("s".into()),
+        }];
+        let agent_of = |id: &str| {
+            let mut state = state.clone();
+            state.open_attention = vec![AttentionItem {
+                id: AttentionId(id.into()),
+                kind: AttentionKind::Decision,
+                status: AttentionStatus::Open,
+                ask: "採りますか".into(),
+                options: vec![],
+                multi_select: false,
+                recommended: None,
+                work: Some(work(1, None).work),
+                session: None,
+                permission: None,
+                answer: None,
+                created_at: at(),
+                resolved_at: None,
+                deadline: None,
+                on_timeout: TimeoutDefault::Hold,
+                premise: None,
+                replaces: None,
+                resolution: None,
+                risk: None,
+                high_impact: None,
+                by_policy: None,
+                reversal: None,
+                display: None,
+            }];
+            let card = track_cards(
+                &state,
+                at(),
+                &|_, _| false,
+                &|_| false,
+                &|_| None,
+                &|_| true,
+                &HashMap::new(),
+            )
+            .remove(0);
+            // 件数と並びは変わらない。
+            assert_eq!(card.open_attention, 1);
+            assert!(card.sort_key.starts_with('0'));
+            card.display.agent
+        };
+        assert_eq!(
+            agent_of("measurement:track:0a:t"),
+            badge(LEFT_BADGE, CardTone::Failed)
+        );
+        assert_eq!(agent_of("dot-ask:project-p:1").tone, CardTone::Waiting);
     }
 
     #[test]

@@ -108,6 +108,33 @@ async fn an_old_resume_ask_from_a_previous_version_closes_on_the_first_round() {
     assert_eq!(h.sent_to(&SessionId("old".into())).len(), 1);
 }
 
+/// 7日は、作業中の列を最後に出たときから数える。聞いてから7日を過ぎた作業を Todo に戻しても、すぐには閉じず、
+/// 題を変えても数え直さない（#894）。
+#[tokio::test]
+async fn the_week_counts_from_when_the_track_last_left_in_progress() {
+    let h = harness();
+    let track = card_of(&h.state().await, 1).track.id;
+    move_to(&h, &track, Column::InProgress, "w").await;
+    h.emit(left_over("s", &track, at(T0)));
+    h.advance(8 * DAY);
+    h.service.tick_coordinators();
+    move_to(&h, &track, Column::Todo, "t").await;
+    h.service.tick_coordinators();
+    assert_eq!(h.state().await.attention.len(), 1);
+
+    h.advance(6 * DAY);
+    let change = UpdateTrackRequest {
+        title: Some("fix: 新しい題".into()),
+        ..track_change("r")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &change).await).await;
+    h.service.tick_coordinators();
+    assert_eq!(h.state().await.attention.len(), 1);
+    h.advance(DAY);
+    h.service.tick_coordinators();
+    assert!(h.state().await.attention.is_empty());
+}
+
 /// 始める Track が終わった bot の承認待ちは閉じ、頼んだ bot に、行っていないことと理由を知らせる。
 #[tokio::test]
 async fn an_approval_for_a_finished_track_closes_and_tells_the_bot() {

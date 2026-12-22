@@ -78,6 +78,14 @@ pub(in crate::service) fn asked_track(id: &AttentionId) -> Option<TrackId> {
     }
 }
 
+/// Idea に付けた結果の判断待ちなら、その Idea。
+pub(in crate::service) fn asked_idea(id: &AttentionId) -> Option<IdeaId> {
+    match target_of(id)? {
+        MeasurementTarget::Idea(idea) => Some(idea),
+        MeasurementTarget::Track(_) => None,
+    }
+}
+
 /// 1件を残したあとに、判断待ちをどうするか。
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Plan {
@@ -266,7 +274,8 @@ impl Service {
         Ok(())
     }
 
-    /// 消した Idea に付けた結果の判断待ちを閉じる。閉じられなくても、Idea を消したことは変わらない。
+    /// 消した Idea に付けた結果の判断待ちを閉じる。閉じられなくても、Idea を消したことは変わらない。結果を
+    /// 残すのと重なって、このあとに開いたものは、定期整理（`attention_stale.rs`）が閉じる。
     pub(in crate::service) fn close_measurement_asks_of(&self, idea: &IdeaId) {
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
@@ -395,6 +404,9 @@ mod tests {
             assert_eq!(target_of(&id), Some(target));
         }
         assert_eq!(asked_track(&id("a")), Some(TrackId("t".into())));
+        assert_eq!(asked_idea(&id("a")), None);
+        let on_idea = ask_id(&MeasurementTarget::Idea(IdeaId("i".into())), &key);
+        assert_eq!(asked_idea(&on_idea), Some(IdeaId("i".into())));
         let of = |id: &str| target_of(&AttentionId(id.into()));
         assert_eq!(of("measurement:track:0a"), None);
         assert_eq!(of("calibration:track:0a:t"), None);

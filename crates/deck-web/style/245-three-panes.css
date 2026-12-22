@@ -1,12 +1,13 @@
 /* 広い画面で、看板・bot の欄・判断待ちの3つを横に並べる（#384）。境の幅（1760px）は works.rs が見て
-   three-panes のクラスを付けるので、ここには書かない。クラスのない画面には、どの規則も当たらない。
+   three-panes のクラスを付けるので、ここには書かない。クラスのない画面の
+   見え方を変えるのは、UI pick の欄を開いている間（up-with-panel）の規則だけ。
    判断待ちの欄の幅は --pane-asks。畳んでいる間は、開け閉めのボタンと右の間の分だけを残す */
+/* 道具は、取り直すの名前が付いた分だけ --width-tools より広い。見出しと知らせに重ならないよう、その分も空ける */
+.shell-main { --tools-room: calc(var(--width-tools) + var(--size-control) + var(--space-6)); }
 .shell-main:has(.works-split.three-panes) {
   --pane-asks: calc(var(--size-control) + var(--space-5) + var(--border-hair) * 2);
   /* 看板の右に並べた欄と、その間の幅 */
   --panes: calc(var(--pane-asks) + var(--space-6));
-  /* 道具は、取り直すの名前が付いた分だけ --width-tools より広い。見出しと知らせに重ならないよう、その分も空ける */
-  --tools-room: calc(var(--width-tools) + var(--size-control) + var(--space-6));
 }
 .shell-main:has(.works-split.three-panes.asks-open) { --pane-asks: var(--width-list); }
 .shell-main:has(.works-split.three-panes.bot-open) { --panes: calc(var(--width-list) + var(--pane-asks) + var(--space-6) * 2); }
@@ -20,6 +21,32 @@
 .shell-main:has(.works-split.three-panes) .top { right: calc(var(--panes) + var(--space-6)); }
 main:has(> .works-split.three-panes) > .notice { margin-right: calc(var(--panes) + var(--tools-room)); }
 .works-split.three-panes .works-head { padding-right: var(--tools-room); }
+
+/* UI pick の欄を開いている間は、その分だけ本文が狭くなる（#895）。看板の3列が1段で読めるよう、判断待ちの欄を
+   隠して看板に回す（書きかけの答えは残る）。並べる規則は、列の下限のために残す */
+.up-with-panel .works-split .asks-pane { display: none; }
+.up-with-panel .works-split.three-panes { grid-template-columns: minmax(0, 1fr); }
+.up-with-panel .works-split.three-panes.bot-open { grid-template-columns: minmax(0, 1fr) var(--width-list); }
+.up-with-panel .shell-main:has(.works-split.three-panes) .top { right: var(--space-6); }
+.up-with-panel main:has(> .works-split.three-panes) > .notice { margin-right: var(--tools-room); }
+/* 3つを並べない幅でも、本文が狭くなった分、見出しと知らせが道具の下まで届きやすい */
+@media (min-width: 1280px) {
+  .up-with-panel main:has(> .works-split) > .notice { margin-right: var(--tools-room); }
+  .up-with-panel .works-split .works-head { padding-right: var(--tools-room); }
+}
+/* bot の欄も並べている間は、見出しの行に道具を重ねる余りがない。道具は本文の上に1行を取り、見出し・知らせ・
+   bot の欄はその下から始める */
+@media (min-width: 1280px) {
+  .up-with-panel .shell-main:has(.works-split.bot-open) .top { right: var(--space-6); }
+  .up-with-panel main:has(> .works-split.bot-open) { padding-top: calc(var(--space-5) + var(--size-control) + var(--space-4)); }
+  .up-with-panel main:has(> .works-split.bot-open) > .notice { margin-right: 0; }
+  .up-with-panel .works-split.bot-open .works-head { padding-right: 0; }
+  /* 1280px では看板が列の下限より狭くなるので、bot の欄の下へはみ出さないよう、看板の幅までにする */
+  .up-with-panel .works-split.bot-open:not(.three-panes) .board { grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--width-column)), 1fr)); }
+}
+@media (min-width: 1280px) and (pointer: coarse) {
+  .up-with-panel main:has(> .works-split.bot-open) { padding-top: calc(var(--space-5) + var(--size-touch) + var(--space-4)); }
+}
 
 /* 欄を並べた分だけ看板が狭くなる。1760px で3つとも開いても3列が1段に並ぶよう、列の下限を下げる */
 .works-split.three-panes .board { grid-template-columns: repeat(auto-fit, minmax(calc(var(--width-column) * 0.8), 1fr)); }

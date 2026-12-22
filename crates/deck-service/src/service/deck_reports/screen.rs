@@ -215,6 +215,23 @@ const DOUBTFUL_OTHER: usize = 3;
 /// ふつうの言葉と重なりうる名前の種類。人の名前や `exclude_names` は、短くても断る。
 const DOUBTFUL_KINDS: [&str; 5] = [PROJECT, PROJECT_ID, REPO, CHANNEL, HOST];
 
+/// 「Max」という名前と同じつづりの、プログラムの語。前後の英数字と `-_.` まで含めてちょうどこれなら、名前とは
+/// みなさない（`max-pc` や `max.local` は名前のまま）。
+const MAX: &str = "max";
+const MAX_IN_CODE: [&str; 11] = [
+    "math.max",
+    "max-age",
+    "max-block-size",
+    "max-content",
+    "max-height",
+    "max-inline-size",
+    "max-tokens",
+    "max-turns",
+    "max-width",
+    "max_tokens",
+    "max_turns",
+];
+
 const PROJECT: &str = "企画の名前";
 const PROJECT_ID: &str = "企画の ID";
 const REPO: &str = "リポジトリの名前";
@@ -268,6 +285,10 @@ const SECRET_NAMES: [&str; 11] = [
     "合言葉",
 ];
 const SECRET_MIN: usize = 6;
+/// `token: 200000` のようなトークンの数とみなす、桁数の上限と、終わりの 0 の数。きりのよくない数は、6桁の
+/// 確認の番号などと見分けられない。
+const COUNT_MAX: usize = 9;
+const COUNT_ZEROS: &str = "000";
 
 /// `https://` を付けない URL とみなす、名前の終わり。
 const DOMAIN_ENDS: [&str; 31] = [
@@ -331,17 +352,43 @@ const MODEL_WORDS: [&str; 18] = [
     "ultra", "x", "xl", "xr", "xs", "z",
 ];
 
+/// [`MODEL_WORDS`] のうち、人の名前や愛称とも読める語。
+const NAME_LIKE_WORDS: [&str; 2] = ["max", "neo"];
+/// 製品の名前や型の語にくっついた番号の長さは、ここまで。
+const MAX_NUMBER: usize = 4;
+/// 名前の中の数字が合わせてこれだけあれば、型の番号（`15`・`s24`）ではなく、手元で付けた番号かもしれない。
+const DOUBTFUL_DIGITS: usize = 3;
+
+fn words(folded: &str) -> impl Iterator<Item = &str> {
+    runs(folded, char::is_alphanumeric)
+}
+
+/// くっついた番号（[`MAX_NUMBER`] 桁まで）を除いた語。番号がそれより長ければ、そのまま返す。
+fn without_number(word: &str) -> &str {
+    let name = word.trim_end_matches(|c: char| c.is_ascii_digit());
+    if word.len() - name.len() <= MAX_NUMBER {
+        name
+    } else {
+        word
+    }
+}
+
+/// [`is_product`] の名前のうち、手元で付けた名前とも読めるもの（`macbook-max`・`desktop-1234`）。断らずに、
+/// 承認の問いで示す。
+fn is_doubtful_product(folded: &str) -> bool {
+    folded.chars().filter(|c| c.is_ascii_digit()).count() >= DOUBTFUL_DIGITS
+        || words(folded).any(|word| NAME_LIKE_WORDS.contains(&without_number(word)))
+}
+
 /// 製品の名前で始まり、型の語と型の番号（`15`・`16e`・`s24`・`m3`）だけが続く、端末の名前か。
 fn is_product(folded: &str) -> bool {
-    let mut words = folded
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty());
+    let mut words = words(folded);
     let product = |word: &str| {
-        let name = word.trim_end_matches(|c: char| c.is_ascii_digit());
+        let name = without_number(word);
         DEVICE_WORDS.contains(&name) && !MODEL_WORDS.contains(&name)
     };
     let model = |word: &str| {
-        let name = word.trim_end_matches(|c: char| c.is_ascii_digit());
+        let name = without_number(word);
         let number = word.len() <= 4
             && word.is_ascii()
             && word.contains(|c: char| c.is_ascii_digit())
@@ -433,13 +480,15 @@ impl PrivateWords {
         } else {
             MIN_OTHER
         };
+        let product = kind == HOST && is_product(&folded);
         if compact.chars().count() < min
             || PLAIN_WORDS.contains(&compact.as_str())
-            || (kind == HOST && is_product(&folded))
+            || (product && !is_doubtful_product(&folded))
         {
             return;
         }
-        let ordinary = DOUBTFUL_WORDS.contains(&compact.as_str())
+        let ordinary = product
+            || DOUBTFUL_WORDS.contains(&compact.as_str())
             || (kind == PROJECT
                 && !compact.is_ascii()
                 && compact.chars().count() <= DOUBTFUL_OTHER);
@@ -491,9 +540,18 @@ impl Word {
                 let edge = |c: Option<char>| !c.is_some_and(|c| c.is_ascii_alphanumeric());
                 edge(folded[..at].chars().next_back())
                     && edge(folded[at + found.len()..].chars().next())
+                    && !(self.folded == MAX && is_code(folded, at))
             });
         whole || (self.compact.len() >= MIN_COMPACT && compact.contains(&self.compact))
     }
+}
+
+/// `at` を含む英数字と `-_.` の並びが、[`MAX_IN_CODE`] のどれかか（`--max-turns` と、文の終わりの `.` も）。
+fn is_code(folded: &str, at: usize) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let start = at - tail(&folded[..at], part).len();
+    let run = head(&folded[start..], part);
+    MAX_IN_CODE.contains(&run.trim_start_matches('-').trim_end_matches('.'))
 }
 
 /// 検査1回分。言葉は、設定のものに、今の Deck にあるほかの企画のものを足す。
@@ -649,7 +707,7 @@ impl Screen {
             (has_address(&folded), "IP アドレスか内の PC の名前"),
             (has_uuid(&folded), "セッションなどの ID"),
             (
-                has_mention(&folded),
+                has_mention(text),
                 "@名前（コードなら ` で囲む。人の名前は書かない）",
             ),
             (folded.contains("<!--"), "HTML のコメント"),
@@ -798,11 +856,18 @@ fn has_secret(folded: &str) -> bool {
             });
             // `token: missing` のような説明は当てない。
             value.len() >= SECRET_MIN
-                && !(token && value.chars().all(|c| c.is_ascii_digit()))
+                && !(token && is_count(value))
                 && (sign == '=' || value.contains(|c: char| c.is_ascii_digit()))
         })
     });
     known || named
+}
+
+fn is_count(value: &str) -> bool {
+    value.chars().all(|c| c.is_ascii_digit())
+        && value.len() <= COUNT_MAX
+        && !value.starts_with('0')
+        && value.ends_with(COUNT_ZEROS)
 }
 
 /// 承認する人に見えないまま公開される文字（幅のない文字、向きを変える文字、タグの文字）。絵文字の
@@ -878,7 +943,11 @@ fn has_folder(folded: &str) -> bool {
         let second = folded[at + 1 + first.len()..]
             .strip_prefix('/')
             .map_or("", |rest| head(rest, name));
-        starts && !first.is_empty() && !second.is_empty() && !ROUTE_HEADS.contains(&first)
+        starts
+            && !first.is_empty()
+            && !second.is_empty()
+            && !ROUTE_HEADS.contains(&first)
+            && !is_choices(tail(&folded[..at], name), &folded[at + 1..], name)
     });
     let home = HOME_FOLDERS.iter().any(|prefix| {
         folded.match_indices(prefix).any(|(at, _)| {
@@ -906,6 +975,40 @@ fn has_folder(folded: &str) -> bool {
     unix || rooted || home || drive || share
 }
 
+/// 選択肢の並びとみなす長さ（文の続きも含めた文字数）。長い文を、`/` ごとに終わりまで読み直さない。
+const MAX_CHOICES: usize = 200;
+
+/// 「許可する/断る/あとで」のような、日本語の選択肢の並びか。`before` は最初の `/` の前の語、`after` はあとの
+/// 続きで、`name` は段の名前に使う文字。動詞などの形が、最初と、続きの最後でない段にあるものだけ。
+/// 「保存先は/…」のように助詞のあとに続くものと、英数字で始まる段や拡張子のあるものは、道のりのまま。
+fn is_choices(before: &str, after: &str, name: impl Fn(char) -> bool) -> bool {
+    let verb = |word: &str| {
+        word.ends_with([
+            'う', 'く', 'ぐ', 'す', 'つ', 'ぬ', 'ぶ', 'む', 'る', 'い', 'え', 'た', 'ん',
+        ]) || word.ends_with("あとで")
+    };
+    let ascii = |c: char| c.is_ascii_alphanumeric();
+    if !verb(before) {
+        return false;
+    }
+    let near = after
+        .char_indices()
+        .nth(MAX_CHOICES)
+        .map_or(after, |(end, _)| &after[..end]);
+    let rest = head(near, |c| c == '/' || name(c));
+    if rest.len() == near.len() && near.len() < after.len() {
+        return false;
+    }
+    let Some((choices, last)) = rest.rsplit_once('/') else {
+        return false;
+    };
+    // 最後の1つには、文の続きがつながる（「あとでのボタンがMacで」）ので、頭とつなぎの記号だけを見る。
+    let file = last
+        .match_indices(['.', '-', '_'])
+        .any(|(at, _)| last[at + 1..].starts_with(ascii));
+    choices.split('/').any(verb) && !choices.contains(ascii) && !last.starts_with(ascii) && !file
+}
+
 /// IP アドレス（自分を指す 127.0.0.1・::1 と 0.0.0.0 は除く）、`.local`・`.ts.net` の名前。
 fn has_address(folded: &str) -> bool {
     let v4 = folded
@@ -925,14 +1028,12 @@ fn has_address(folded: &str) -> bool {
             .is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
             && run.contains(|c: char| c.is_ascii_digit())
     });
-    let host = |suffix: &str| {
+    let host = |suffix: &str, files: &[&str]| {
         folded.match_indices(suffix).any(|(at, _)| {
             let rest = &folded[at + suffix.len()..];
-            // `settings.local.json` はファイルの名前。
-            let file = ["json", "toml", "yaml", "yml", "md", "sh"]
-                .contains(&head(rest.strip_prefix('.').unwrap_or_default(), |c| {
-                    c.is_ascii_alphanumeric()
-                }));
+            let file = files.contains(&head(rest.strip_prefix('.').unwrap_or_default(), |c| {
+                c.is_ascii_alphanumeric()
+            }));
             folded[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
                 && !file
                 && !rest.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -940,9 +1041,10 @@ fn has_address(folded: &str) -> bool {
     };
     v4 || v6
         || folded.contains("fd7a:115c:")
-        || host(".local")
-        || host(".ts.net")
-        || host(".internal")
+        // `settings.local.json` はファイルの名前。
+        || host(".local", &["json", "toml", "yaml", "yml", "md", "sh"])
+        || host(".ts.net", &[])
+        || host(".internal", &[])
 }
 
 fn has_uuid(folded: &str) -> bool {
@@ -955,37 +1057,235 @@ fn has_uuid(folded: &str) -> bool {
 }
 
 /// コードの囲み（同じ行で閉じた `` ` ``）の外の `@名前`。GitHub が人に知らせる。
-fn has_mention(folded: &str) -> bool {
+fn has_mention(text: &str) -> bool {
+    // 全角の空白だけの行は、GitHub では空の行ではなく、全角の `` ` `` は囲みを作らない。
+    let folded = folded(&text.replace(['\u{3000}', '\u{ff40}'], "、"));
     // `` \` `` は、囲みの外では囲みを始めない。どちらの読み方でも見る。
-    mentions(folded) || mentions(&folded.replace("\\`", ""))
+    mentions(&folded) || mentions(&folded.replace("\\`", ""))
 }
 
+/// 囲みは段落の中なら行をまたげるので、どの `` ` `` が組になるかは、上の行と、箇条書きなどの切れ目で変わる。
+/// 上の行に閉じていない `` ` `` が残っていたら、どこが囲みか決められないとみなして、囲みの中も見る。
 fn mentions(text: &str) -> bool {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut open = false;
     text.lines().any(|line| {
-        let mut rest = line;
-        let mut outside = String::new();
-        // 囲みは、同じ数の `` ` `` で閉じる。閉じていなければ、囲みではない。
-        while let Some(at) = rest.find('`') {
-            let ticks = head(&rest[at..], |c| c == '`');
-            let after = &rest[at + ticks.len()..];
-            let mut from = 0;
-            let mut close = None;
-            while let Some(next) = after[from..].find('`').map(|next| next + from) {
-                let found = head(&after[next..], |c| c == '`').len();
-                if found == ticks.len() {
-                    close = Some(next + found);
-                    break;
-                }
-                from = next + found;
-            }
-            outside.push_str(&rest[..at]);
-            outside.push('`');
-            rest = &after[close.unwrap_or(0)..];
+        if ends_paragraph(line) {
+            open = false;
         }
-        outside.push_str(rest);
-        outside.match_indices('@').any(|(at, _)| {
-            !outside[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
-                && outside[at + 1..].starts_with(|c: char| c.is_ascii_alphanumeric())
-        })
+        let (outside, unclosed) = outside_code(line);
+        let found = has_name(&outside) || (open && has_name(line));
+        open |= unclosed && !is_fence(line);
+        found
     })
+}
+
+/// 前の行からの段落が、この行で必ず切れるか（空の行と、`` ``` `` だけの囲みの行）。
+fn ends_paragraph(line: &str) -> bool {
+    line.trim_matches([' ', '\t']).is_empty() || is_fence(line)
+}
+
+/// `` ``` `` で始まる、コードの囲みの初めか終わりの行。
+fn is_fence(line: &str) -> bool {
+    let text = line.trim_start_matches(' ');
+    let ticks = head(text, |c| c == '`').len();
+    line.len() - text.len() <= 3 && ticks >= 3 && !text[ticks..].contains('`')
+}
+
+fn has_name(text: &str) -> bool {
+    text.match_indices('@').any(|(at, _)| {
+        !text[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
+            && text[at + 1..].starts_with(|c: char| c.is_ascii_alphanumeric())
+    })
+}
+
+/// 1行のうち囲みの外と、閉じていない `` ` `` が残ったか。
+fn outside_code(line: &str) -> (String, bool) {
+    let mut rest = line;
+    let mut outside = String::new();
+    let mut unclosed = false;
+    // 囲みは、同じ数の `` ` `` で閉じる。閉じていなければ、囲みではない。
+    while let Some(at) = rest.find('`') {
+        let ticks = head(&rest[at..], |c| c == '`');
+        let after = &rest[at + ticks.len()..];
+        let mut from = 0;
+        let mut close = None;
+        while let Some(next) = after[from..].find('`').map(|next| next + from) {
+            let found = head(&after[next..], |c| c == '`').len();
+            if found == ticks.len() {
+                close = Some(next + found);
+                break;
+            }
+            from = next + found;
+        }
+        outside.push_str(&rest[..at]);
+        outside.push('`');
+        unclosed |= close.is_none();
+        rest = &after[close.unwrap_or(0)..];
+    }
+    outside.push_str(rest);
+    (outside, unclosed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 端末 1 台（`name`）だけを知っている検査。
+    fn screen(name: &str) -> Screen {
+        let mut words = PrivateWords::default();
+        words.name(HOST, name);
+        Screen {
+            words: words.0,
+            own: "o/r".into(),
+        }
+    }
+
+    fn assert_hits(screen: &Screen, text: &str, why: &str) {
+        let hits = screen.hits(text);
+        assert!(hits.iter().any(|hit| hit.contains(why)), "{text}: {hits:?}");
+    }
+
+    fn assert_passes(screen: &Screen, text: &str) {
+        assert_eq!(screen.hits(text), Vec::<String>::new(), "{text}");
+    }
+
+    #[test]
+    fn code_words_spelled_like_a_device_name_are_not_the_device() {
+        let screen = screen("Max");
+        for text in [
+            "`max-width: 40rem` の幅で崩れる",
+            "max-width。max-height.",
+            "Math.max(a, b) の結果が違う",
+            "`--max-turns 3` と max_tokens が効かない",
+        ] {
+            assert_passes(&screen, text);
+        }
+        for text in [
+            "Max で崩れる",
+            "max-pc で崩れる",
+            "max.local で崩れる",
+            "Max（手元）で崩れる",
+            "max-width-pc で崩れる",
+            "max-width.example で崩れる",
+            "pc-max-width で崩れる",
+            "max-width の幅は、Max で崩れる",
+        ] {
+            assert_hits(&screen, text, "PC の名前「Max」");
+        }
+        assert_hits(
+            &self::screen("width"),
+            "max-width で崩れる",
+            "PC の名前「width」",
+        );
+    }
+
+    #[test]
+    fn a_row_of_choices_is_not_a_folder() {
+        let screen = screen("");
+        for text in [
+            "「許可する/断る/あとで」が押せない",
+            "許可する/断る/あとでのボタンがMacで押せない",
+            "あとで/許可する/断る の順に並ぶ",
+            "はい/いいえ/あとで",
+            "開く/編集/消す/閉じる が効かない",
+        ] {
+            assert_passes(&screen, text);
+        }
+        for text in [
+            "保存先は/data2/lab/plan が出る",
+            "保存先は/資料/計画 が出る",
+            "保存先は/古い資料/計画 が出る",
+            "開く/data2/lab/plan が出る",
+            "開く/資料/lab/plan が出る",
+            "開く/資料/計画.txt が出る",
+            "保存した/資料/計画 が出る",
+            "という/資料/計画 に置いた",
+            "新しい/古い/計画_v2 が出る",
+            "開く/home/資料/計画 が出る",
+            "/資料/計画 が出る",
+        ] {
+            assert_hits(&screen, text, FOLDER);
+        }
+        assert_hits(&screen, &"る/".repeat(MAX_CHOICES), FOLDER);
+    }
+
+    #[test]
+    fn a_product_name_that_may_be_a_persons_choice_is_shown_to_the_user() {
+        for name in [
+            "macbook-max",
+            "MacBook Neo2",
+            "desktop-1234",
+            "desktop1234",
+            "pc-12-34",
+        ] {
+            let (screen, text) = (screen(name), format!("{name} で崩れる"));
+            assert_passes(&screen, &text);
+            let shown = BTreeSet::from([format!("{HOST}「{name}」")]);
+            assert_eq!(screen.doubtful(&text), shown, "{name}");
+        }
+        for name in ["iPhone 15 Pro", "Galaxy S24", "Mac mini"] {
+            let (screen, text) = (screen(name), format!("{name} で崩れる"));
+            assert_passes(&screen, &text);
+            assert!(screen.doubtful(&text).is_empty(), "{name}");
+        }
+        for name in ["desktop12345", "macbook-pro12345", "desktop-12345"] {
+            assert_hits(&screen(name), &format!("{name} で崩れる"), HOST);
+        }
+    }
+
+    #[test]
+    fn only_local_can_be_a_part_of_a_file_name() {
+        let screen = screen("");
+        for text in [
+            "deck.tail1234.ts.net.sh につながらない",
+            "box.ts.net.md につながらない",
+            "db.internal.json につながらない",
+            "box.local につながらない",
+        ] {
+            assert_hits(&screen, text, "IP アドレスか内の PC の名前");
+        }
+        assert_passes(&screen, "`settings.local.json` が読めない");
+    }
+
+    #[test]
+    fn a_number_that_is_not_a_round_count_is_a_secret() {
+        let screen = screen("");
+        for text in [
+            "token: 123456",
+            "token=48210973",
+            "token: 000000",
+            "token: 12345678901234000",
+        ] {
+            assert_hits(&screen, text, "鍵の形");
+        }
+        for text in ["token: 200000", "token: 1000000", "token: 1234"] {
+            assert_passes(&screen, text);
+        }
+    }
+
+    #[test]
+    fn a_name_beside_code_that_spans_lines_is_a_mention() {
+        let screen = screen("");
+        for text in [
+            "`a\nb` @someone `c`",
+            "`a\r\nb` @someone `c`",
+            "- x ` y\n- `a\nb` @someone `c`\n- d",
+            "``a\nb`` @someone ``c``",
+            "`a\n\u{3000}\nb` @someone `c`",
+            "`a\n\u{a0}\nb` @someone `c`",
+            "｀@someone｀",
+            "`a\n\nb\n`c\nd` @someone `e`",
+        ] {
+            assert_hits(&screen, text, "@名前");
+        }
+        for text in [
+            "`a` と `@media`\n`@media` の幅",
+            "x ` y\n\n`@media` の幅",
+            "```\nx\n```\n`@media` の幅",
+            "```css\nx\n\ny\n```\n`@media` の幅",
+        ] {
+            assert_passes(&screen, text);
+        }
+    }
 }

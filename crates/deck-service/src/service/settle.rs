@@ -14,19 +14,25 @@
 //!
 //! - 終わった：開いた PR がなく、紐づいた Track がすべて Done の列にあるかしまわれている。Track に
 //!   紐づかず作業（Issue）にだけ紐づくものは、その PR がすべて merge 済み。
+//! - 企画から外したリポジトリの PR の写しは古いまま残るので、同じ PR の写しを、そのリポジトリを今持つ別の
+//!   企画も持っていれば、そちらの状態で見る（[`latest_pr`]）。
 //! - close された PR は、作り直しのことがあるので終わりと見なさない。
 //! - ランタイムが持つもの、前の実行のプロセスがまだ残るもの、順番待ちの発言があるもの、止まったことを
 //!   dot にまだ知らせていないもの（`report_interrupted_workers` が続きを頼むか知らせる）は触らない。
+
+use std::borrow::Cow;
 
 use deck_agent::AgentRuntime;
 use deck_api::*;
 use deck_store::{QueueTarget, StoredState};
 
+use super::attention_stale::latest_pr;
 use super::revive::previous_process_running;
 use super::{Service, lock};
 
 /// 前の実行のもののまま残った作業セッションのうち、終わった作業のもの。`skip` が true のものは除く。
 pub(super) fn settle(state: &StoredState, skip: &dyn Fn(&AgentSession) -> bool) -> Vec<SessionId> {
+    let state = &*with_latest_prs(state);
     state
         .sessions
         .iter()
@@ -35,13 +41,39 @@ pub(super) fn settle(state: &StoredState, skip: &dyn Fn(&AgentSession) -> bool) 
                 && session.role == Some(SessionRole::Work)
                 && matches!(session.ownership, Ownership::Owned(_))
         })
-        .filter(|session| !skip(session) && work_finished(state, &session.id))
+        .filter(|session| !skip(session) && finished(state, &session.id))
         .map(|session| session.id.clone())
         .collect()
 }
 
 /// セッションの作業が終わっているか。止まった作業を dot に知らせるかの判断にも使う（`dot_workers.rs`）。
 pub(super) fn work_finished(state: &StoredState, session: &SessionId) -> bool {
+    finished(&with_latest_prs(state), session)
+}
+
+/// 作業の PR を、いちばん新しい写しに替えた状態。替えるものがなければ、そのまま借りる。
+fn with_latest_prs(state: &StoredState) -> Cow<'_, StoredState> {
+    let newer: Vec<(usize, PrRef)> = state
+        .works
+        .iter()
+        .enumerate()
+        .filter_map(|(at, work)| {
+            let latest = latest_pr(state, work)?;
+            (work.pr.as_ref() != Some(latest)).then(|| (at, latest.clone()))
+        })
+        .collect();
+    if newer.is_empty() {
+        return Cow::Borrowed(state);
+    }
+    let mut state = state.clone();
+    for (at, pr) in newer {
+        state.works[at].pr = Some(pr);
+    }
+    Cow::Owned(state)
+}
+
+/// [`work_finished`]。`state` は [`with_latest_prs`] を通したもの。
+fn finished(state: &StoredState, session: &SessionId) -> bool {
     if super::dot_workers::has_open_pr(state, session) {
         return false;
     }
@@ -280,6 +312,52 @@ mod tests {
             settle(&state, &none),
             ids(&["s-done", "s-archived", "s-work-merged"])
         );
+    }
+
+    /// 企画 `p` から外したリポジトリの PR は、保存では開いたまま。同じ PR を、そのリポジトリを今持つ企画 `q`
+    /// も持っていれば、そちらの状態で決める（#894）。
+    #[test]
+    fn a_pr_copy_from_the_project_that_holds_the_repository_wins() {
+        let project = |id: &str, repos: Vec<RepoRef>| ProjectSummary {
+            id: ProjectId(id.into()),
+            name: id.into(),
+            column: Column::Todo,
+            active: true,
+            icon_version: None,
+            priority: None,
+            tags: vec![],
+            kinds: vec![],
+            tone: None,
+            hue: None,
+            repos,
+            updated_at: None,
+        };
+        let mut other = repo();
+        other.name = "other".into();
+        let copies = |old: PrState, fresh: PrState| {
+            let mut held = work(1, Some(fresh));
+            held.work.project = ProjectId("q".into());
+            vec![work(1, Some(old)), held]
+        };
+        let mut state = StoredState {
+            projects: vec![project("p", vec![other]), project("q", vec![repo()])],
+            tracks: vec![track("done", 1, Column::Done)],
+            works: copies(PrState::Open, PrState::Merged),
+            sessions: vec![unknown("on-track"), unknown("on-work")],
+            bindings: vec![to_track("done", "on-track"), to_work(1, "on-work")],
+            ..StoredState::default()
+        };
+        assert_eq!(settle(&state, &none), ids(&["on-track", "on-work"]));
+        // Track のない作業だけのセッションも同じ。
+        state.tracks.clear();
+        state.bindings.remove(0);
+        assert_eq!(settle(&state, &none), ids(&["on-work"]));
+        // 今持つ企画の写しで開いていれば残す。今持つ企画がなければ、保存の状態のまま決める。
+        state.works = copies(PrState::Merged, PrState::Open);
+        assert!(settle(&state, &none).is_empty());
+        state.works = copies(PrState::Open, PrState::Merged);
+        state.projects.pop();
+        assert!(settle(&state, &none).is_empty());
     }
 
     #[test]
