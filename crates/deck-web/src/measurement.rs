@@ -8,6 +8,7 @@
 //! 候補ごとの結果（[`MeasurementResult`]）を、新しい順に並べて読む文もここに置く。判定はサービスが
 //! 残すときに付けたものをそのまま出し、画面では付け直さない。
 
+use crate::sort::SmallSort;
 use deck_api::{
     AcceptRule, AttachedMeasurement, AttentionStatus, MEASUREMENT_FORBIDDEN_MAX, MeasuredBy,
     MeasurementContract, MeasurementResult, MeasurementResultList, MeasurementTarget,
@@ -287,7 +288,7 @@ pub fn unreadable_note(list: &MeasurementResultList) -> Option<String> {
 /// 計った時刻の新しい順。同じ時刻なら、後から残したものを先に。
 pub fn newest_first(mut items: Vec<MeasurementResult>) -> Vec<MeasurementResult> {
     items.reverse();
-    items.sort_by_key(|item| std::cmp::Reverse(item.measured_at));
+    items.small_sort_by_key(|item| std::cmp::Reverse(item.measured_at));
     items
 }
 

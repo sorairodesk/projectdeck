@@ -4,6 +4,7 @@
 //! 金額（#526）は API の単価に直した目安で、サブスクリプションで払う額ではない。内訳は Track・
 //! セッション・モデルごとに出す（[`usage_shares`]）。
 
+use crate::sort::SmallSort;
 use std::collections::HashMap;
 
 use deck_api::{
@@ -432,7 +433,7 @@ fn track_rows(
             (track.0.clone(), track_name(track, tracks), sub, part, false)
         })
         .collect();
-    rows.sort_by(|a, b| {
+    rows.small_sort_by(|a, b| {
         b.3.cost
             .cmp(&a.3.cost)
             .then_with(|| b.3.tokens.cmp(&a.3.tokens))

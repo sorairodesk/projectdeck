@@ -14,6 +14,7 @@ use deck_api::{
 use crate::cards::column_label;
 use crate::claude_usage::{month_day, usd};
 use crate::cost_ledger::share;
+use crate::sort::SmallSort;
 
 /// 問い合わせのパス。企画を省くと全部の企画。
 pub fn api_path(project: Option<&ProjectId>, days: u32) -> String {
@@ -109,7 +110,7 @@ pub fn weekly_ledger(ledger: &CostLedger, project: Option<&ProjectId>) -> Weekly
         .filter(|row| row.tally.turns > 0)
         .filter(|row| project.is_none_or(|p| row.project.as_ref() == Some(p)))
         .collect();
-    tracks.sort_by_key(|row| std::cmp::Reverse(row.tally.cost_micro_usd));
+    tracks.small_sort_by_key(|row| std::cmp::Reverse(row.tally.cost_micro_usd));
     let more = tracks.len().saturating_sub(COST_TRACKS_SHOWN);
     let tracks = tracks
         .into_iter()
@@ -347,7 +348,7 @@ pub fn time_use_section(review: &WeeklyReview) -> Option<WeeklyTimeUseSection> {
         return None;
     }
     let mut rows: Vec<&WeeklyTimeUse> = review.time_use.iter().collect();
-    rows.sort_by(|a, b| {
+    rows.small_sort_by(|a, b| {
         waited_secs(b)
             .cmp(&waited_secs(a))
             .then_with(|| column_secs(b).cmp(&column_secs(a)))
@@ -467,7 +468,7 @@ pub struct DecisionTimeLine {
 pub fn decision_time_section(report: &TimeUseReport) -> DecisionTimeSection {
     let unknown = report.decisions_unknown;
     let mut rows: Vec<&DecisionTime> = report.decisions.iter().collect();
-    rows.sort_by(|a, b| {
+    rows.small_sort_by(|a, b| {
         b.human_secs
             .cmp(&a.human_secs)
             .then_with(|| b.answered_at.cmp(&a.answered_at))

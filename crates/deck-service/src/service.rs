@@ -125,6 +125,7 @@ mod pressure;
 mod pressure_access;
 mod pressure_policy;
 mod preview;
+mod preview_source;
 mod projects;
 mod reports;
 mod restart_permission;

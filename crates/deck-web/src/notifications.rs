@@ -8,6 +8,7 @@ use deck_api::{
 };
 
 use crate::route;
+use crate::sort::SmallSort;
 
 /// 欄に出している値。文字の欄は書きかけのまま持ち、保存するときに確かめる。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,7 +225,7 @@ pub struct RenotifyRow {
 /// 履歴を新しい順（同じ時刻なら回の多い順）の行にする。
 pub fn renotify_rows(log: &RenotifyLog) -> Vec<RenotifyRow> {
     let mut entries: Vec<_> = log.entries.iter().collect();
-    entries.sort_by(|a, b| b.at.cmp(&a.at).then(b.round.cmp(&a.round)));
+    entries.small_sort_by(|a, b| b.at.cmp(&a.at).then(b.round.cmp(&a.round)));
     entries
         .into_iter()
         .map(|entry| {

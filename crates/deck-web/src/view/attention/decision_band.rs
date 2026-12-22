@@ -22,6 +22,7 @@ use crate::answer::{band_fields, budget_line, held_line, row_key};
 use crate::cards;
 use crate::client;
 use crate::route;
+use crate::sort::SmallSort;
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::snooze::{self as snoozing, SnoozeControl};
@@ -68,7 +69,7 @@ pub fn DecisionBand(shared: Shared) -> impl IntoView {
     let ids = Memo::new(move |_| {
         let mut ids: Vec<AttentionId> =
             rows.with(|rows| rows.iter().map(|r| r.item.id.clone()).collect());
-        ids.sort();
+        ids.small_sort();
         ids
     });
     Effect::new(move |_| {
@@ -120,7 +121,7 @@ pub fn AttentionBudgetLine(shared: Shared) -> impl IntoView {
         shared.snapshot.with(|s| {
             s.as_ref().map(|s| {
                 let mut ids: Vec<AttentionId> = s.attention.iter().map(|a| a.id.clone()).collect();
-                ids.sort();
+                ids.small_sort();
                 let oldest = s.attention.iter().map(|a| a.created_at).min();
                 (ids, oldest)
             })
