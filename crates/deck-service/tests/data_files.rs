@@ -20,17 +20,21 @@ const BESIDE: &[(&str, &str)] = &[
     ("service/cloud.rs", "gateway-events.json"),
     // 同じく `cloud.json` の横の、窓口から読んでよい企画（#646）。
     ("service/cloud.rs", "gateway-reads.json"),
+    // `measurement-contracts.json` の横の、候補ごとの計測の結果（#205）。
+    ("service/measurement.rs", "measurement-results.jsonl"),
 ];
 
 /// `with_file_name` を使っているファイルと回数。どれも確かめ済み。
 /// - `config.rs`・`otel.rs`：設定ファイルの横（data_dir ではない）。
 /// - `service/cloud.rs`：`cloud.json` の横の `gateway.json`・`gateway-events.json`・`gateway-reads.json`（[`BESIDE`]）。
 /// - `service/dot_workers.rs`：`coordinators/` の中（写す `coordinators` に含まれる）。
+/// - `service/measurement.rs`：`measurement-contracts.json` の横の `measurement-results.jsonl`（[`BESIDE`]）。
 const WITH_FILE_NAME: &[(&str, usize)] = &[
     ("config.rs", 1),
     ("otel.rs", 1),
     ("service/cloud.rs", 3),
     ("service/dot_workers.rs", 1),
+    ("service/measurement.rs", 1),
 ];
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {

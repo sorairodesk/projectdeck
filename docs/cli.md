@@ -9,7 +9,7 @@
 - **送り先：** `--server <URL>` か環境変数 `PROJECT_DECK_URL`。どちらもなければ `http://127.0.0.1:18765`。TLS は入れていないので、同じ PC か tailnet などの信頼できる経路で使います。
 - **API のトークン：** サービスが `api_token_file` を設定しているときは、トークンを書いたファイルの場所を環境変数 `PROJECT_DECK_TOKEN_FILE` に入れます（[セキュリティと信頼の前提](security.md#セキュリティの前提と-api-のトークン)）。
 - **`--json`：** 付けると、人向けの行の代わりに API の型をそのまま（整形した JSON で）出します。型は `crates/deck-api/` にあり、JSON Schema があるものは `schema/api/` にあります。どのコマンドが何を出すかは [`--json` で出る形](#--json-で出る形) の表にまとめました。
-- **`--key <再送の鍵>`：** 書き込むコマンド（`idea add`・`thread new`/`post`・`report post`・`board take`・`attention answer`・`attention limits set`・`queue move`/`remove`）は、同じ鍵で送り直しても二重に作られません。省くとコマンドが鍵を作ります。途中で切れたときに確実に1つにしたいなら、自分で決めた鍵を付けて送り直します。
+- **`--key <再送の鍵>`：** 書き込むコマンド（`idea add`・`thread new`/`post`・`report post`・`board take`・`attention answer`・`attention limits set`・`queue move`/`remove`・`measurement record`）は、同じ鍵で送り直しても二重に作られません。省くとコマンドが鍵を作ります。途中で切れたときに確実に1つにしたいなら、自分で決めた鍵を付けて送り直します。
 - **終わりの値：** 成功は 0、使い方の誤り（知らないコマンド・足りない引数）は 2、サービスに届かない・API が断った・もう閉じた判断待ちに答えようとした、などは 1。誤りの文は標準エラーに `deck-cli: …` で出ます。
 - **補完：** `deck-cli completion bash` か `deck-cli completion zsh` が補完のスクリプトを出します。`~/.bashrc` に `source <(deck-cli completion bash)` のように書きます。ID と MCP サーバーの名前の補完は、そのときのサービスから一覧を取ります。
 
@@ -32,6 +32,7 @@
 | Track がどの列・判断待ちにどれだけいたか | [`time-use`](#時間の使い方time-use) |
 | 選べるハーネスと、企画ごとにどれを選んでいるか | [`harness`](#ハーネスharness) |
 | Idea・Track に付けた計測の契約を見る・付ける・外す | [`measurement`](#計測の契約measurement) |
+| 候補を計った結果と、採る・捨てるの判定を残す・見る | [`measurement record`・`measurement results`](#計測の契約measurement) |
 | マージキューの並びと PR の状態を見る・順を変える・外す | [`queue`](#マージキューqueue) |
 | bot やエージェントが MCP の道具をいつ・どう呼んだか | [`mcp-calls`](#mcp-の呼び出しmcp-calls) |
 | おやすみモードの ON・OFF と、夜のまとめ | [`overnight`](#おやすみモードovernight) |
@@ -161,6 +162,22 @@ deck-cli measurement remove --track <Track の ID>   # Idea なら --idea <Idea 
 ```
 
 最適化の作業で、候補を試す前に決めておく計測の契約（#205）を、`GET/PUT /v2/measurement-contracts` と `POST /v2/measurement-contracts/remove` で見る・付ける・外します。`set` は付いていれば置き換え、決めた時刻を新しくします。`--direction` は `higher`（大きいほど良い）か `lower`、`--rule` は `beats_baseline`（基準より誤差の幅を超えて良い）・`reaches_target`（目標に届く）・`both` です。`--forbidden` は何回でも書けます。送る前に手元でも契約の欠け（目標が基準より良い向きにない、取り置きのデータがない、など）を確かめ、欠けがあれば送らずに中身を出します。`--track`・`--idea` は補完で今ある ID を出します。
+
+候補を計ったら、結果を残します。
+
+```sh
+deck-cli measurement record --track <Track の ID> --candidate "索引を足す" \
+  --value 98 --value 101 --value 99 --by bot       # --value は seed の数だけ。人が計ったら --by user
+deck-cli measurement results [--track <Track の ID>]   # 残した結果と判定
+```
+
+`POST /v2/measurement-results` は、残すときに付いている契約の判定の式へ値の平均を当て、判定を1つ付けます。
+
+- **採る：** 式を満たした。
+- **捨てる：** 式を満たさない。誤差の幅を超えていない・目標に届いていない、の理由も残す。
+- **人が決める：** 式では決められない。契約が付いていない、契約を決める（付け直す）前に計っている、値の数が契約の seed の数と違う、のどれか。
+
+判定は記録だけで、コードや Track には何もしません。「人が決める」も今は一覧に出すだけで、判断待ちにはなりません。結果には残したときの契約の写しが付くので、あとで契約を変えても外しても、前の結果と判定は変わりません。同じ候補を計り直したら、別の結果として並びます。計った時刻は `--measured-at`（省けば今）、計った人は送った側の申告です。記録は `<data_dir>/measurement-results.jsonl` に1件1行で足します（合わせて 8 MB まで。超えたら断り、古い結果は消しません）。Idea から Track に写った契約は、写した時刻が決めた時刻になるので、それより前の `--measured-at` を付けた結果は「人が決める」になります。
 
 ## マージキュー（queue）
 
@@ -325,6 +342,8 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 | `time-use` | `TimeUseReport` | `since`・`until`・`project`・`rows`（`track`・`project`・`title`・`todo_secs`・`in_progress_secs`・`preview_secs`・`blocked_secs`・`waiting_secs`・`attention_opened`）・`decisions`（`attention`・`project`・`track`・`ask`・`first_seen_at`・`answered_at`・`human_secs`）・`decisions_unknown` |
 | `measurement list` | `MeasurementContractList` | `items`（`target`・`contract`・`fixed_at`） |
 | `measurement set` | 付けた `AttachedMeasurement` | `target`・`contract`・`fixed_at` |
+| `measurement record` | 残した `MeasurementResult` | `target`・`candidate`・`samples`・`value`（平均）・`measured_at`・`measured_by`・`recorded_at`・`contract`（そのときの `AttachedMeasurement`）・`verdict`（`accept`・`reject`・`exception`）・`reasons` |
+| `measurement results` | `MeasurementResultList` | `items`（同上）・`unreadable` |
 | `queue list` | `MergeQueueEntry` の配列（並べた順） | `id`・`project`・`pr`・`title`・`base`・`state`・`position`・`updated_at`・`message` |
 | `queue move`・`queue remove` | 動かした・外した `MergeQueueEntry` | 同上 |
 | `mcp-calls` | `McpCallPage`（`calls` は期間と企画で絞ったもの、`next_before` は持たない） | `calls`（`at`・`server`・`caller`・`tool`・`arguments`・`failed`・`error`・`duration_ms`）・`has_more`・`kept_since` |
