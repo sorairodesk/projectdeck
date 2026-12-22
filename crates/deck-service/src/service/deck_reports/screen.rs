@@ -215,6 +215,23 @@ const DOUBTFUL_OTHER: usize = 3;
 /// ふつうの言葉と重なりうる名前の種類。人の名前や `exclude_names` は、短くても断る。
 const DOUBTFUL_KINDS: [&str; 5] = [PROJECT, PROJECT_ID, REPO, CHANNEL, HOST];
 
+/// 「Max」という名前と同じつづりの、プログラムの語。前後の英数字と `-_.` まで含めてちょうどこれなら、名前とは
+/// みなさない（`max-pc` や `max.local` は名前のまま）。
+const MAX: &str = "max";
+const MAX_IN_CODE: [&str; 11] = [
+    "math.max",
+    "max-age",
+    "max-block-size",
+    "max-content",
+    "max-height",
+    "max-inline-size",
+    "max-tokens",
+    "max-turns",
+    "max-width",
+    "max_tokens",
+    "max_turns",
+];
+
 const PROJECT: &str = "企画の名前";
 const PROJECT_ID: &str = "企画の ID";
 const REPO: &str = "リポジトリの名前";
@@ -491,9 +508,18 @@ impl Word {
                 let edge = |c: Option<char>| !c.is_some_and(|c| c.is_ascii_alphanumeric());
                 edge(folded[..at].chars().next_back())
                     && edge(folded[at + found.len()..].chars().next())
+                    && !(self.folded == MAX && is_code(folded, at))
             });
         whole || (self.compact.len() >= MIN_COMPACT && compact.contains(&self.compact))
     }
+}
+
+/// `at` を含む英数字と `-_.` の並びが、[`MAX_IN_CODE`] のどれかか（`--max-turns` と、文の終わりの `.` も）。
+fn is_code(folded: &str, at: usize) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let start = at - tail(&folded[..at], part).len();
+    let run = head(&folded[start..], part);
+    MAX_IN_CODE.contains(&run.trim_start_matches('-').trim_end_matches('.'))
 }
 
 /// 検査1回分。言葉は、設定のものに、今の Deck にあるほかの企画のものを足す。
@@ -878,7 +904,15 @@ fn has_folder(folded: &str) -> bool {
         let second = folded[at + 1 + first.len()..]
             .strip_prefix('/')
             .map_or("", |rest| head(rest, name));
-        starts && !first.is_empty() && !second.is_empty() && !ROUTE_HEADS.contains(&first)
+        let choices = is_choices(
+            tail(&folded[..at], name),
+            head(&folded[at + 1..], |c| c == '/' || name(c)),
+        );
+        starts
+            && !choices
+            && !first.is_empty()
+            && !second.is_empty()
+            && !ROUTE_HEADS.contains(&first)
     });
     let home = HOME_FOLDERS.iter().any(|prefix| {
         folded.match_indices(prefix).any(|(at, _)| {
@@ -904,6 +938,21 @@ fn has_folder(folded: &str) -> bool {
         !host.is_empty() && rest[host.len()..].starts_with('\\')
     });
     unix || rooted || home || drive || share
+}
+
+/// 「許可する/断る/あとで」のような、日本語の選択肢の並びか。`before` は最初の `/` の前の語、`rest` はあとの続き。
+/// 「保存先は/…」のように助詞のあとに続くものと、英数字で始まる段や拡張子のあるものは、道のりのまま。
+fn is_choices(before: &str, rest: &str) -> bool {
+    let verb = before.ends_with([
+        'う', 'く', 'ぐ', 'す', 'つ', 'ぬ', 'ぶ', 'む', 'る', 'い', 'え', 'た', 'ん',
+    ]) || before.ends_with("あとで");
+    let (choices, last) = rest.rsplit_once('/').unwrap_or(("", rest));
+    let ascii = |c: char| c.is_ascii_alphanumeric();
+    // 最後の1つには、文の続きがつながる（「あとでのボタンがMacで」）ので、頭だけを見る。
+    let file = last
+        .match_indices('.')
+        .any(|(at, _)| last[at + 1..].starts_with(ascii));
+    verb && !choices.contains(ascii) && !last.starts_with(ascii) && !file
 }
 
 /// IP アドレス（自分を指す 127.0.0.1・::1 と 0.0.0.0 は除く）、`.local`・`.ts.net` の名前。
@@ -988,4 +1037,80 @@ fn mentions(text: &str) -> bool {
                 && outside[at + 1..].starts_with(|c: char| c.is_ascii_alphanumeric())
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 端末 1 台（`name`）だけを知っている検査。
+    fn screen(name: &str) -> Screen {
+        let mut words = PrivateWords::default();
+        words.name(HOST, name);
+        Screen {
+            words: words.0,
+            own: "o/r".into(),
+        }
+    }
+
+    fn assert_hits(screen: &Screen, text: &str, why: &str) {
+        let hits = screen.hits(text);
+        assert!(hits.iter().any(|hit| hit.contains(why)), "{text}: {hits:?}");
+    }
+
+    fn assert_passes(screen: &Screen, text: &str) {
+        assert_eq!(screen.hits(text), Vec::<String>::new(), "{text}");
+    }
+
+    #[test]
+    fn code_words_spelled_like_a_device_name_are_not_the_device() {
+        let screen = screen("Max");
+        for text in [
+            "`max-width: 40rem` の幅で崩れる",
+            "max-width。max-height.",
+            "Math.max(a, b) の結果が違う",
+            "`--max-turns 3` と max_tokens が効かない",
+        ] {
+            assert_passes(&screen, text);
+        }
+        for text in [
+            "Max で崩れる",
+            "max-pc で崩れる",
+            "max.local で崩れる",
+            "Max（手元）で崩れる",
+            "max-width-pc で崩れる",
+            "max-width.example で崩れる",
+            "pc-max-width で崩れる",
+            "max-width の幅は、Max で崩れる",
+        ] {
+            assert_hits(&screen, text, HOST);
+        }
+        assert_hits(&self::screen("width"), "max-width で崩れる", HOST);
+    }
+
+    #[test]
+    fn a_row_of_choices_is_not_a_folder() {
+        let screen = screen("");
+        for text in [
+            "「許可する/断る/あとで」が押せない",
+            "許可する/断る/あとでのボタンがMacで押せない",
+            "あとで/許可する/断る の順に並ぶ",
+            "はい/いいえ/あとで",
+            "開く/編集/消す/閉じる が効かない",
+        ] {
+            assert_passes(&screen, text);
+        }
+        for text in [
+            "保存先は/data2/lab/plan が出る",
+            "保存先は/資料/計画 が出る",
+            "保存先は/古い資料/計画 が出る",
+            "開く/data2/lab/plan が出る",
+            "開く/資料/lab/plan が出る",
+            "開く/資料/計画.txt が出る",
+            "開く/home/資料/計画 が出る",
+            "/資料/計画 が出る",
+        ] {
+            assert_hits(&screen, text, FOLDER);
+        }
+    }
 }
