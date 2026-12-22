@@ -92,6 +92,9 @@ pub(crate) struct Attempt {
     pub state: AttemptState,
     /// 送信に着手した時刻。
     pub at: Timestamp,
+    /// 送ったときの head。行の `head_sha`（1回目の head）と同じなら書かない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
     /// GitHub が断った（`NotSent` のうち、送り先が答えたもの）。やり直しの間隔を延ばすのに使う。
     #[serde(default)]
     pub refused: bool,
@@ -163,7 +166,8 @@ pub(crate) struct IssuanceRow {
     /// PR の merge 先。`queue-label:-` では、外したときの新しい merge 先。
     #[serde(default)]
     pub base: Option<String>,
-    /// `Maintenance`・`IssueCreate` の送信（古い順）。`state` はここから決める（[`Self::refresh`]）。
+    /// `Maintenance`・`IssueCreate` の送信（古い順）。`state` はここから決める（[`Self::refresh`]）。`LabelAdd`・
+    /// `MarkReady` では、送り直すときに初めて並べる（[`Self::begin_attempts`]）。
     #[serde(default)]
     pub attempts: Vec<Attempt>,
     /// 外す操作のあと、外れているのを見た。
@@ -229,6 +233,33 @@ impl IssuanceRow {
             .filter(|a| a.state.open())
             .map(|a| a.generation)
             .max()
+    }
+
+    /// 1回しか送っていない行に、その送信を試行として足す。成功を受けたまま終えていない行も、開いたままにする。
+    pub(crate) fn begin_attempts(&mut self) {
+        if self.attempts.is_empty() {
+            self.attempts.push(Attempt {
+                generation: self.generation,
+                state: match self.state {
+                    IssuanceState::Sent => AttemptState::Accepted,
+                    _ => AttemptState::Indeterminate,
+                },
+                at: self.created_at,
+                head: None,
+                refused: false,
+                note: self.note.clone(),
+            });
+        }
+    }
+
+    /// head `head` で、外れたと分かっているか（外すのに成功したか、送ったあと外れているのを見た）。
+    pub(crate) fn taken_off_at(&self, head: &str) -> bool {
+        let at =
+            |attempt: &Attempt| attempt.head.as_deref().or(self.head_sha.as_deref()) == Some(head);
+        self.attempts
+            .iter()
+            .any(|a| at(a) && a.state == AttemptState::Applied)
+            || (self.gone && self.attempts.last().is_some_and(at))
     }
 
     /// 試行から行の状態を決め直す。

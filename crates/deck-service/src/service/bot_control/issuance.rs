@@ -19,6 +19,7 @@ use super::ops::{BotActor, conflict, forbidden};
 use super::ports::LabelObservation;
 use super::scope;
 use super::state::{BotState, Item, ItemKind, ItemStatus};
+use super::writes::{RETRY_SECS, attempt, elapsed};
 use crate::service::{Service, api_error, internal, lock};
 use deck_sources::SourceError;
 
@@ -32,6 +33,19 @@ pub(crate) struct IssueTarget<'a> {
     /// `LabelAdd` だけが持つ。
     pub label: Option<&'a str>,
     pub entry_id: Option<&'a str>,
+}
+
+impl IssueTarget<'_> {
+    fn fingerprint(&self) -> String {
+        fingerprint(
+            self.kind,
+            self.repo.map(scope::canonical_repo).as_deref(),
+            Some(self.pr),
+            Some(self.head_sha),
+            self.label,
+            None,
+        )
+    }
 }
 
 pub(crate) struct IssueTicket {
@@ -130,26 +144,40 @@ impl Service {
                 ),
             ));
         }
-        let print = fingerprint(
-            target.kind,
-            repo.as_deref(),
-            Some(target.pr),
-            Some(target.head_sha),
-            target.label,
-            None,
-        );
-        // 同じ対象の未解決操作は一意にする（重複の副作用を再発行しない）。
-        if self
-            .bot_docs::<IssuanceRow>(BotTable::Issuance)?
-            .iter()
-            .any(|row| row.fingerprint == print && row.state.open())
-        {
-            return Err(conflict(
-                "bot_pause_handoff_unresolved",
-                "同じ対象の未解決の外部発行が残っている",
-            ));
-        }
+        let print = target.fingerprint();
         let now = self.clock.now();
+        // 同じ対象の未解決操作は1行にする。結果の分からない送信は、間隔をあけて同じ行で送り直す。前の試行は開いた
+        // まま残るので、停止の側の判定は変わらない。
+        let same = self
+            .bot_docs::<IssuanceRow>(BotTable::Issuance)?
+            .into_iter()
+            .find(|row| row.fingerprint == print && row.state.open());
+        if let Some(mut row) = same {
+            let why = "同じ対象の未解決の外部発行が残っている";
+            if lock(&self.bot.inflight).contains(&row.operation_id) {
+                return Err(conflict("bot_pause_handoff_unresolved", why));
+            }
+            row.begin_attempts();
+            row.turn(
+                AttemptState::Sending,
+                AttemptState::Indeterminate,
+                "送信に着手したが結果を記録していない",
+            );
+            if row
+                .attempts
+                .last()
+                .is_some_and(|last| elapsed(last.at, now) < RETRY_SECS)
+            {
+                return Err(conflict(
+                    "bot_pause_handoff_unresolved",
+                    format!("{why}。間をあけて送り直す"),
+                ));
+            }
+            row.attempts.retain(|a| a.state != AttemptState::NotSent);
+            row.attempts.push(attempt(state.generation, now));
+            row.entry_id = target.entry_id.map(str::to_string);
+            return self.bot_start(row, Vec::new(), state.generation, now);
+        }
         let row = IssuanceRow {
             operation_id: self.bot_op_id(),
             parent_operation_id: None,
@@ -196,6 +224,22 @@ impl Service {
         Ok(ticket)
     }
 
+    /// 同じ対象に前に送り、まだ終えていない行。あれば、呼ぶ側は今の PR を読み、もう反映されていれば送らずに進む。
+    pub(crate) fn bot_issue_unknown(
+        &self,
+        target: &IssueTarget<'_>,
+    ) -> Result<Option<IssueTicket>, ApiError> {
+        let print = target.fingerprint();
+        Ok(self
+            .bot_docs::<IssuanceRow>(BotTable::Issuance)?
+            .into_iter()
+            .find(|row| row.fingerprint == print && row.state.open())
+            .map(|row| IssueTicket {
+                operation_id: row.operation_id,
+                generation: row.generation,
+            }))
+    }
+
     /// 送信の結果を台帳に残す。停止中でも書く（排出のために結果が要る）。書けなければ、結果不明のまま残る。
     pub(crate) fn bot_issue_finish(&self, ticket: &IssueTicket, result: IssueResult) {
         let outcome = (|| -> Result<(), ApiError> {
@@ -207,7 +251,7 @@ impl Service {
             };
             let now = self.clock.now();
             let mut docs = Vec::new();
-            if row.tracks_attempts() {
+            if row.tracks_attempts() || !row.attempts.is_empty() {
                 // 応答の保存と「済み」を、1回の書き込みで行う（間で落ちて残ることがない）。
                 record_attempt(&mut row, &result, now);
                 self.bot_link_idea(&mut row, &mut docs, now);
@@ -500,13 +544,11 @@ impl Service {
                 if row.state == IssuanceState::Sending
                     && !lock(&self.bot.inflight).contains(&row.operation_id)
                 {
-                    if row.tracks_attempts() {
-                        row.turn(
-                            AttemptState::Sending,
-                            AttemptState::Indeterminate,
-                            "送信に着手したが結果を記録していない",
-                        );
-                    }
+                    row.turn(
+                        AttemptState::Sending,
+                        AttemptState::Indeterminate,
+                        "送信に着手したが結果を記録していない",
+                    );
                     row.state = IssuanceState::Unresolved;
                 }
             }

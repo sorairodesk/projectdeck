@@ -24,7 +24,7 @@ pub(super) fn no_gh() -> SourceError {
 }
 
 /// `write` で始まる書き込みを失敗させる。
-fn fail(h: &Harness, write: &str, error: SourceError, applied: bool) {
+pub(super) fn fail(h: &Harness, write: &str, error: SourceError, applied: bool) {
     let mut repo = h.github.repo.lock().unwrap();
     repo.fail_writes.push(FakeWriteFailure {
         write: write.into(),
@@ -33,7 +33,7 @@ fn fail(h: &Harness, write: &str, error: SourceError, applied: bool) {
     });
 }
 
-fn heal(h: &Harness) {
+pub(super) fn heal(h: &Harness) {
     h.github.repo.lock().unwrap().fail_writes.clear();
 }
 
@@ -72,14 +72,14 @@ pub(super) fn restart(h: &Harness) {
     h.service.bot_test_restart();
 }
 
-fn rows(h: &Harness, operation: &str) -> Vec<IssuanceRow> {
+pub(super) fn rows(h: &Harness, operation: &str) -> Vec<IssuanceRow> {
     let mut rows = h.service.bot_test_rows();
     rows.retain(|row| row.is_op(operation));
     rows
 }
 
 /// 操作 `operation` のただ1つの行。
-fn row(h: &Harness, operation: &str) -> IssuanceRow {
+pub(super) fn row(h: &Harness, operation: &str) -> IssuanceRow {
     let mut found = rows(h, operation);
     assert_eq!(found.len(), 1, "{operation}: {found:?}");
     found.pop().unwrap()
@@ -135,7 +135,7 @@ fn resolved_conflict() -> Harness {
     h
 }
 
-fn conflicted() -> Harness {
+pub(super) fn conflicted() -> Harness {
     let h = catching_up(&[1]);
     set_pr(&h, 1, |pr| pr.branch_state = BranchState::Conflicted);
     h

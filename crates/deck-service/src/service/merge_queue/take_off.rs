@@ -7,7 +7,7 @@
 //!   （[`super::withdraw`] の `take_off_unfit`）。続きは再開したあとに行う。
 //! - merge 先が変わったのに `queue` ラベルが残っている件のラベル。放っておくと、Actions のキューが、承認した
 //!   ときと違う merge 先に入れてしまう。
-//! - 停止の前に送って結果の分からない「自動マージを外す」の送り直し（まだ外れていないときだけ）。
+//! - 結果の分からない「自動マージを外す」の送り直し（まだ外れておらず、外す理由が今もあるときだけ）。
 //!
 //! 件の記録と dot への知らせは変えない。再開したあとの `follow` が、同じ理由で件を終わらせる。
 //!
@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use deck_sources::{AutoMerge, QueuePr};
+use deck_sources::{AutoMerge, BranchState, QueuePr};
 
 use super::super::bot_control::{Tracked, Withdraw, WriteTarget};
 use super::*;
@@ -140,7 +140,7 @@ impl Service {
         let due = |at: Option<&Timestamp>| {
             at.is_none_or(|at| now.unix_secs() - at.unix_secs() >= REREAD_SECS)
         };
-        self.resend_auto_merge_off(queue, config, now)?;
+        self.resend_auto_merge_off(queue, config, open, now)?;
         let entries = self.queue_entries()?;
         let waiting: Vec<&MergeQueueEntry> = {
             let memory = lock(&queue.take_offs);
@@ -190,12 +190,14 @@ impl Service {
         Ok(())
     }
 
-    /// 結果の分からない「自動マージを外す」を、まだ外れていなければ送り直す。`Running` の間は、衝突の処理
-    /// （[`super::conflicts`]）が今の様子から決め直すので、ここでは停止中と保護中だけを受け持つ。
+    /// 結果の分からない「自動マージを外す」を、まだ外れておらず、今も外す理由があれば送り直す。理由がなくなって
+    /// いれば、送らずに行を閉じる。`Running` の間は、衝突の処理（[`super::conflicts`]）と引き戻し
+    /// （[`super::withdraw`]）が今の様子から決め直すので、ここでは停止中と保護中だけを受け持つ。
     fn resend_auto_merge_off(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
+        open: &mut OpenList<'_>,
         now: Timestamp,
     ) -> Result<(), QueueError> {
         let pending = match self.bot_open_auto_merge_off(&config.repo) {
@@ -217,14 +219,71 @@ impl Service {
             }
             lock(&queue.take_offs).auto_merge.insert(id, now);
             let pr = queue.github.pr(&config.repo, number)?;
-            let open = matches!(pr.state, PrState::Open | PrState::Draft);
-            if open && pr.auto_merge {
-                self.bot_withdraw_write(queue, config, Withdraw::AutoMergeOff, &pr, false);
-            } else {
+            if !matches!(pr.state, PrState::Open | PrState::Draft) || !pr.auto_merge {
                 self.auto_merge_seen_off(config, number);
+                continue;
+            }
+            match self.should_be_off(queue, config, &pr, open.read()?)? {
+                Some(true) => {
+                    let what = Withdraw::AutoMergeOff;
+                    if self.bot_withdraw_write(queue, config, what, &pr, false) == Tracked::Applied
+                    {
+                        open.took_off(number);
+                    }
+                }
+                Some(false) => self.auto_merge_off_over(config, &pr),
+                None => {}
             }
         }
         Ok(())
+    }
+
+    /// 自動マージの有効な `pr` を、Deck が今も外すべきか。引き戻す理由があるか、衝突していれば外す。GitHub が衝突を
+    /// まだ計算していなければ `None`。
+    fn should_be_off(
+        &self,
+        queue: &MergeQueue,
+        config: &QueueRepo,
+        pr: &QueuePr,
+        open: &[QueuePr],
+    ) -> Result<Option<bool>, QueueError> {
+        let state = lock(&self.inner).store.state()?;
+        let waiting = in_repo(&state.merge_queue, config)
+            .find(|e| e.state == MergeQueueState::Waiting && e.pr.number().0 == pr.number);
+        let withdrawn = match waiting {
+            Some(entry) => {
+                let review =
+                    super::withdraw::entered_by(&state, entry).filter(|_| config.agent_review);
+                self.unfit(queue, config, &state, review, pr, open)?
+                    .is_some()
+            }
+            None => config.agent_review && super::withdraw::withheld(&state, config, pr, open),
+        };
+        if withdrawn {
+            return Ok(Some(true));
+        }
+        if !super::conflicts::has_label(pr, super::conflicts::CONFLICT_LABEL) {
+            return Ok(Some(false));
+        }
+        Ok(match queue.github.branch(&config.repo, pr.number)?.state {
+            BranchState::Conflicted => Some(true),
+            BranchState::Unknown => None,
+            _ => Some(false),
+        })
+    }
+
+    /// `pr` の自動マージを外すのをやめた（外す理由がなくなったか、もう外れている）。結果の分からない「外す」の行を
+    /// 閉じる。閉じないと、停止中に送り直してしまう。
+    pub(super) fn auto_merge_off_over(&self, config: &QueueRepo, pr: &QueuePr) {
+        if !pr.auto_merge {
+            return self.auto_merge_seen_off(config, pr.number);
+        }
+        if let Err(error) = self.bot_withdraw_drop(&config.repo, pr.number) {
+            eprintln!(
+                "deck-service: 外すのをやめたのを台帳に書けない: {}",
+                error.message
+            );
+        }
     }
 
     /// 自動マージが外れているのを見た。結果の分からなかった「外す」の行があれば閉じる。
@@ -264,6 +323,13 @@ impl<'a> OpenList<'a> {
             self.read = Some(open);
         }
         Ok(self.read.as_deref().unwrap_or_default())
+    }
+
+    /// `number` の自動マージを外した。読んだ一覧にも反映し、この回にもう1度外さない。
+    fn took_off(&mut self, number: u32) {
+        for pr in self.read.iter_mut().flatten() {
+            pr.auto_merge &= pr.number != number;
+        }
     }
 }
 

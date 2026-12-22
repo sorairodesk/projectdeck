@@ -20,6 +20,7 @@ use deck_store::{IconStore, IdeaStore};
 use super::*;
 use crate::{Clock, DefaultModels, Deps, DotSettings};
 
+mod unknown;
 mod withdraw;
 mod withdraw_paused;
 
@@ -95,6 +96,8 @@ struct IssueFault {
     hide: Vec<usize>,
     /// 作成を送った回数。
     sends: usize,
+    /// 目印を探すために一覧を読んだ回数。
+    lists: usize,
 }
 
 /// 偽の `gh` が最初に付ける Issue の番号。
@@ -134,6 +137,7 @@ impl CommandRunner for TestIssues {
         };
         let value = match args.contains(&"--paginate") {
             true => {
+                fault.lists += 1;
                 let page: Vec<_> = (FIRST_ISSUE..)
                     .zip(issues.iter())
                     .filter(|(number, _)| !fault.hidden && !fault.hide.contains(number))

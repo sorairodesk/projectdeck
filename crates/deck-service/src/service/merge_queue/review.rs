@@ -1202,24 +1202,33 @@ impl Service {
             // 再照合する）。断られたら、この回は送らない。送信中・結果不明の記録は、停止側が引き渡しを確定する
             // のを止める。
             let repo_id = format!("{}/{}", config.repo.owner, config.repo.name);
-            let Ok(ticket) = self.bot_issue_begin(&super::bot_control::IssueTarget {
+            let target = super::bot_control::IssueTarget {
                 kind: super::bot_control::ledger::IssuanceKind::MarkReady,
                 repo: Some(&repo_id),
                 pr: pr.number,
                 head_sha: &pr.head_sha,
                 label: None,
                 entry_id: None,
-            }) else {
-                return Ok(());
             };
-            match queue.github.mark_ready(&config.repo, pr.number) {
-                Ok(()) => {
-                    self.bot_issue_finish(&ticket, super::bot_control::IssueResult::Applied);
-                    self.bot_issue_settle(&ticket);
-                }
-                Err(error) => {
-                    self.bot_issue_finish(&ticket, super::bot_control::IssueResult::of(&error));
-                    return Err(error.into());
+            // 前に送った結果が分からない。もう Ready になっていれば、送らずに進む。
+            let ready = match self.bot_issue_unknown(&target) {
+                Ok(Some(_)) => queue.github.pr(&config.repo, pr.number)?.state != PrState::Draft,
+                Ok(None) => false,
+                Err(_) => return Ok(()),
+            };
+            if !ready {
+                let Ok(ticket) = self.bot_issue_begin(&target) else {
+                    return Ok(());
+                };
+                match queue.github.mark_ready(&config.repo, pr.number) {
+                    Ok(()) => {
+                        self.bot_issue_finish(&ticket, super::bot_control::IssueResult::Applied);
+                        self.bot_issue_settle(&ticket);
+                    }
+                    Err(error) => {
+                        self.bot_issue_finish(&ticket, super::bot_control::IssueResult::of(&error));
+                        return Err(error.into());
+                    }
                 }
             }
             self.bot_boundary("ready_sent");

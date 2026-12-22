@@ -43,6 +43,10 @@ use crate::service::{Service, internal, lock};
 pub(crate) const RETRY_SECS: i64 = 300;
 /// `Running` の間に、終わったかを照合し直す間隔。
 const RECHECK_SECS: i64 = 300;
+/// `Running` の間に、結果の分からない Issue の作成を探し直す間隔の上限。
+const FIND_REQUEST_MAX_SECS: i64 = 6 * 3600;
+/// 間隔を延ばし始めるまでの時間。遅れて現れる Issue は、たいていこの間に見つかる。
+const FIND_REQUEST_FAST_SECS: i64 = 24 * 3600;
 /// 停止の途中（`Pausing`）で照合し直す間隔。
 pub(super) const RECHECK_PAUSING_SECS: i64 = 15;
 /// 断られ続ける Issue の作成をやり直す間隔の、最初と上限。
@@ -211,17 +215,18 @@ fn repo_ref(id: Option<&str>) -> Option<RepoRef> {
     })
 }
 
-fn attempt(generation: u64, now: Timestamp) -> Attempt {
+pub(super) fn attempt(generation: u64, now: Timestamp) -> Attempt {
     Attempt {
         generation,
         state: AttemptState::Sending,
         at: now,
+        head: None,
         refused: false,
         note: None,
     }
 }
 
-fn elapsed(since: Timestamp, now: Timestamp) -> i64 {
+pub(super) fn elapsed(since: Timestamp, now: Timestamp) -> i64 {
     now.unix_secs() - since.unix_secs()
 }
 
@@ -352,7 +357,11 @@ impl Service {
                 }
                 // 届いていない試行は、何の証拠にもならないので残さない（断られ続けても行が太らない）。
                 row.attempts.retain(|a| a.state != AttemptState::NotSent);
-                row.attempts.push(attempt(generation, now));
+                row.attempts.push(Attempt {
+                    head: (row.head_sha.as_deref() != Some(plan.head))
+                        .then(|| plan.head.to_string()),
+                    ..attempt(generation, now)
+                });
                 row.follow_up |= plan.follow_up;
                 row
             }
@@ -371,7 +380,7 @@ impl Service {
     }
 
     /// 着手した試行（最後の1つ）を `docs` と一緒に保存し、送信中の覚えに入れる。
-    fn bot_start(
+    pub(super) fn bot_start(
         &self,
         mut row: IssuanceRow,
         mut docs: Vec<(BotTable, String, String)>,
@@ -596,10 +605,7 @@ impl Service {
         Ok(self
             .bot_maintenance_rows(repo, pr, QUEUE_LABEL_OFF)?
             .iter()
-            .filter(|row| {
-                row.entry_id.as_deref() == Some(entry) && row.head_sha.as_deref() == Some(head)
-            })
-            .any(|row| row.gone || row.has_attempt(AttemptState::Applied)))
+            .any(|row| row.entry_id.as_deref() == Some(entry) && row.taken_off_at(head)))
     }
 
     /// 件 `entry` のキューのラベルを、同じ新しい merge 先 `base` について、もう外してあるか。
@@ -626,6 +632,22 @@ impl Service {
         repo: &RepoRef,
         pr: u32,
     ) -> Result<bool, ApiError> {
+        self.bot_withdraw_close(what, repo, pr, true)
+    }
+
+    /// 自動マージを外す理由がなくなった。結果の分からない「外す」の行を閉じ、停止中に送り直さないようにする。
+    pub(crate) fn bot_withdraw_drop(&self, repo: &RepoRef, pr: u32) -> Result<(), ApiError> {
+        self.bot_withdraw_close(Withdraw::AutoMergeOff, repo, pr, false)
+            .map(|_| ())
+    }
+
+    fn bot_withdraw_close(
+        &self,
+        what: Withdraw<'_>,
+        repo: &RepoRef,
+        pr: u32,
+        gone: bool,
+    ) -> Result<bool, ApiError> {
         let _serial = lock(&self.bot.lock);
         let mut sent = false;
         for mut row in self.bot_maintenance_rows(repo, pr, what.name())? {
@@ -643,8 +665,11 @@ impl Service {
             if !row.state.open() || row.has_attempt(AttemptState::Sending) {
                 continue;
             }
-            row.gone = true;
-            row.close_attempts("外れているのを見た");
+            row.gone |= gone;
+            row.close_attempts(match gone {
+                true => "外れているのを見た",
+                false => "外す理由がなくなったので、送り直さない",
+            });
             row.refresh(self.clock.now());
             self.bot_save_row(&row)?;
         }
@@ -988,13 +1013,14 @@ impl Service {
             let checkable = row.kind == IssuanceKind::IssueCreate
                 || row.is_op(UPDATE_BRANCH)
                 || row.is_op(AUTO_MERGE_ON);
+            let every = recheck_wait(&row, now);
             let recent = lock(&self.bot.checked)
                 .get(&row.operation_id)
-                .is_some_and(|(at, _)| elapsed(*at, now) < RECHECK_SECS);
+                .is_some_and(|(at, _)| elapsed(*at, now) < every);
             if !checkable || recent || row.state == IssuanceState::Sending {
                 continue;
             }
-            let verdict = self.bot_recheck_row(&row, RECHECK_SECS);
+            let verdict = self.bot_recheck_row(&row, every);
             if matches!(verdict, Verdict::Closed { .. }) {
                 closed.push((row, verdict));
             }
@@ -1085,6 +1111,16 @@ fn create_wait(attempts: &[Attempt]) -> i64 {
     }
 }
 
+/// `Running` の間に、開いた行を照合し直すまでの間隔。Issue の作成は、行を作ったあとの Issue と PR を全部読んで探すので、
+/// 日がたつほど重い。送ってから1日を過ぎたら、過ぎた時間に合わせて延ばす（停止の途中の照合は延ばさない）。
+fn recheck_wait(row: &IssuanceRow, now: Timestamp) -> i64 {
+    if row.kind != IssuanceKind::IssueCreate {
+        return RECHECK_SECS;
+    }
+    let sent = row.attempts.last().map_or(row.created_at, |a| a.at);
+    ((elapsed(sent, now) - FIND_REQUEST_FAST_SECS) / 6).clamp(RECHECK_SECS, FIND_REQUEST_MAX_SECS)
+}
+
 /// 状態の表示に、停止中に外したものと、遅れて自動マージが入り得る PR を足す。
 pub(super) fn show(status: &mut BotControlStatus, state: &BotState, rows: &[IssuanceRow]) {
     for row in rows {
@@ -1118,7 +1154,12 @@ pub(super) fn show(status: &mut BotControlStatus, state: &BotState, rows: &[Issu
                     format!("{what}を外す操作をした。前の有効化が遅れて入り得る")
                 }
                 AttemptState::Applied => format!("{what}を外した"),
-                AttemptState::Closed => format!("{what}を外す操作をし、外れているのを見た"),
+                AttemptState::Closed if row.gone => {
+                    format!("{what}を外す操作をし、外れているのを見た")
+                }
+                AttemptState::Closed => format!(
+                    "{what}を外す操作をした（結果は分からない。外す理由がなくなったので送り直さない）"
+                ),
                 _ => format!("{what}を外す操作をした（結果は分からない）"),
             };
             status.withdrawn.push(BotWithdrawnView {

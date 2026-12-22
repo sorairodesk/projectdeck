@@ -379,7 +379,8 @@ impl Service {
     }
 
     /// [`Self::hand_over`] の、統括 bot 所有の外部発行用（#773）。送信の前に外部発行台帳へ着手を記録し
-    /// （停止中・保護範囲なら送らずに断る）、結果を台帳に残す。entry を保存できたら呼ぶ側が
+    /// （停止中・保護範囲なら送らずに断る）、結果を台帳に残す。前に送った結果が分からなければ、今の PR を読み、
+    /// 付いていなければ間隔をあけて送り直す。entry を保存できたら呼ぶ側が
     /// [`Self::bot_issue_settle`] で追跡を終える。利用者が押した [`Self::enqueue_pr`] は bot の発行では
     /// ないので、これを通さない。
     fn hand_over_tracked(
@@ -388,25 +389,39 @@ impl Service {
     ) -> Result<super::bot_control::IssueTicket, ApiError> {
         let config = self.queue_config(&entry.project, &entry.pr)?;
         let repo_id = format!("{}/{}", config.repo.owner, config.repo.name);
-        let ticket = self.bot_issue_begin(&super::bot_control::IssueTarget {
+        let github = &self.queue()?.github;
+        let number = entry.pr.number().0;
+        let target = super::bot_control::IssueTarget {
             kind: super::bot_control::ledger::IssuanceKind::LabelAdd,
             repo: Some(&repo_id),
-            pr: entry.pr.number().0,
+            pr: number,
             head_sha: &entry.head_sha,
             label: Some(&config.label),
             entry_id: Some(&entry.id.0),
-        })?;
-        match self
-            .queue()?
-            .github
-            .add_label(&config.repo, entry.pr.number().0, &config.label)
+        };
+        let done = Some(format!(
+            "Actions のキューに渡した（{} ラベル）",
+            config.label
+        ));
+        // 前に送った結果が分からない。もう付いていれば、送らずに件だけを進める。
+        if let Some(ticket) = self.bot_issue_unknown(&target)?
+            && github
+                .pr(&config.repo, number)
+                .map_err(upstream)?
+                .labels
+                .contains(&config.label)
         {
+            if !self.bot_repo_writable(&config.repo) {
+                return Err(conflict("bot は停止中か、このリポジトリは保護中"));
+            }
+            entry.message = done;
+            return Ok(ticket);
+        }
+        let ticket = self.bot_issue_begin(&target)?;
+        match github.add_label(&config.repo, number, &config.label) {
             Ok(()) => {
                 self.bot_issue_finish(&ticket, super::bot_control::IssueResult::Applied);
-                entry.message = Some(format!(
-                    "Actions のキューに渡した（{} ラベル）",
-                    config.label
-                ));
+                entry.message = done;
                 Ok(ticket)
             }
             Err(error) => {
@@ -656,7 +671,7 @@ impl Service {
         }
         self.release_returned(queue, config, open, unfinished)?;
         if config.catch_up {
-            self.restore_resolved(queue, config, open);
+            self.restore_resolved(queue, config, open, unfinished);
             self.catch_up(queue, config, open);
         }
         if config.auto_enqueue {

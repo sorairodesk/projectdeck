@@ -11,7 +11,7 @@ const OFF: [&str; 2] = ["auto-merge #1 off", "unlabel #1 queue"];
 
 /// 引き戻す理由。
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Reason {
+pub(super) enum Reason {
     Wait,
     Push,
     /// Deck が入れた PR と、利用者がカードから入れた PR を、Draft に戻した。
@@ -23,7 +23,7 @@ const REASONS: [Reason; 4] = [Reason::Wait, Reason::Push, Reason::Draft, Reason:
 
 impl Reason {
     /// 自動マージを待っている PR 1。
-    fn queue(self) -> Harness {
+    pub(super) fn queue(self) -> Harness {
         let h = match self {
             Reason::UserDraft => {
                 let h = reviewing(false);
@@ -41,7 +41,7 @@ impl Reason {
         h
     }
 
-    fn arise(self, h: &Harness) {
+    pub(super) fn arise(self, h: &Harness) {
         match self {
             Reason::Wait => hold(h, "b", "a"),
             Reason::Push => {
@@ -53,7 +53,7 @@ impl Reason {
         }
     }
 
-    fn vanish(self, h: &Harness) {
+    pub(super) fn vanish(self, h: &Harness) {
         match self {
             Reason::Wait => finish_track(h, "a"),
             Reason::Push => {
@@ -67,7 +67,7 @@ impl Reason {
 }
 
 /// 停止を済ませてから再開する。結果の分からない印は停止済みを妨げるので、そのときは停止を取り消して保護を解く。
-fn resume(h: &Harness) {
+pub(super) fn resume(h: &Harness) {
     drive(h);
     match drive_later(h) {
         deck_api::BotPhase::Paused => super::ledger::resume(h),
@@ -78,21 +78,21 @@ fn resume(h: &Harness) {
     }
 }
 
-fn settle(h: &Harness) {
+pub(super) fn settle(h: &Harness) {
     for _ in 0..4 {
         tick_with_workflow(h);
     }
 }
 
 /// 引き戻しが終わっている：印が付き、件はキューから外れた。
-fn assert_withdrawn(h: &Harness, why: &str) {
+pub(super) fn assert_withdrawn(h: &Harness, why: &str) {
     assert_eq!(live(h), STOPPED, "{why}");
     assert!(has(h, "merge:held"), "{why}");
     assert_eq!(h.entry(1).state, MergeQueueState::Removed, "{why}");
 }
 
 /// キューに戻り、自動マージも有効。
-fn assert_back(h: &Harness, why: &str) {
+pub(super) fn assert_back(h: &Harness, why: &str) {
     assert_eq!(live(h), (true, true), "{why}: {:?}", h.writes());
     assert!(!has(h, "merge:held"), "{why}");
     assert_eq!(h.entry(1).state, MergeQueueState::Waiting, "{why}");

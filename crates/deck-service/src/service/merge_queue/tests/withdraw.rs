@@ -1188,7 +1188,7 @@ fn push_after_the_list(h: &Harness, sha: &str) {
     h.service
         .release_returned(queue, config, &mut open, &[])
         .unwrap();
-    h.service.restore_resolved(queue, config, &open);
+    h.service.restore_resolved(queue, config, &open, &[]);
 }
 
 #[test]

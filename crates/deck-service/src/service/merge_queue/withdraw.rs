@@ -108,7 +108,7 @@ fn refused_wait(times: u32) -> i64 {
 }
 
 /// キューから引き戻す理由。
-enum Why {
+pub(super) enum Why {
     /// 今は入れない。理由がなくなれば、同じレビューのまま入れ直す。
     Hold(String),
     /// レビューしていない変更が push された。
@@ -144,7 +144,10 @@ fn last_entry<'a>(
 }
 
 /// この件を入れたレビューの記録。利用者か dot が入れた件では `None`。
-fn entered_by<'a>(state: &'a StoredState, entry: &MergeQueueEntry) -> Option<&'a PrReview> {
+pub(super) fn entered_by<'a>(
+    state: &'a StoredState,
+    entry: &MergeQueueEntry,
+) -> Option<&'a PrReview> {
     let mut reviews = state.pr_reviews.iter().rev();
     reviews.find(|r| r.entry.as_ref() == Some(&entry.id))
 }
@@ -157,7 +160,12 @@ pub(super) fn withdrawn(review: &PrReview) -> bool {
 /// Deck が merge を止めている PR か。Deck がキューに入れたか入れかけた（[`HELD_LABEL`] がある）PR では、今の
 /// head がまだレビューを通っていないとき。入れたことのない PR では、待つ決まりで見送っているときだけ
 /// （二重の見送りと差し戻しでは止めない）。キューにある件と、最後に利用者か dot が入れた PR は止めていない。
-fn withheld(state: &StoredState, config: &QueueRepo, pr: &QueuePr, open: &[QueuePr]) -> bool {
+pub(super) fn withheld(
+    state: &StoredState,
+    config: &QueueRepo,
+    pr: &QueuePr,
+    open: &[QueuePr],
+) -> bool {
     let last = last_entry(state, config, pr);
     if last.is_some_and(|e| e.state == MergeQueueState::Waiting || entered_by(state, e).is_none()) {
         return false;
@@ -330,6 +338,7 @@ impl Service {
         entry: &MergeQueueEntry,
         pr: &mut QueuePr,
     ) -> Result<bool, StoreError> {
+        self.auto_merge_off_over(config, pr);
         if !pr.auto_merge && !self.mark_held(queue, config, pr) {
             return Ok(false);
         }
@@ -401,7 +410,7 @@ impl Service {
 
     /// キューに入れたままにできない理由。`review` は、この件を入れたレビューの記録（利用者か dot が入れた件
     /// では `None`）。develop を取り込んだだけの head なら、記録の head をそれに進める。
-    fn unfit(
+    pub(super) fn unfit(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
@@ -640,6 +649,7 @@ impl Service {
         if branch.head_sha != pr.head_sha {
             return Ok(released);
         }
+        self.auto_merge_off_over(config, pr);
         // できなかった書き込みは、台帳の間隔を守って、次に読むときにやり直す。
         let again = Ok(Some(Retry::read(released, now)));
         if pr.auto_merge {

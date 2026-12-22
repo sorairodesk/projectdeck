@@ -53,6 +53,8 @@ pub(super) struct CatchUp {
     last: HashMap<String, (u32, Timestamp)>,
     /// 追いつかせた（結果の分からないものも含む）head。head が変わるまで押し直さない。
     tried: HashSet<Head>,
+    /// 送っていないか断られた head と、その時刻。[`RESCAN_SECS`] たつまで候補にせず、次の PR に進む。
+    refused: HashMap<Head, Timestamp>,
     /// merge されるのを待ち始めた時刻。
     waiting: HashMap<Head, Timestamp>,
     /// リポジトリごとの、最後に読んだ候補（番号と head）と時刻。
@@ -110,6 +112,7 @@ impl Service {
                 repo != &key || heads.iter().any(|(n, h)| n == number && h == head)
             };
             memory.tried.retain(current);
+            memory.refused.retain(|head, _| current(head));
             memory.waiting.retain(|head, _| current(head));
             if let Some((number, at)) = memory.last.get(&key)
                 && heads.iter().any(|(n, _)| n == number)
@@ -155,9 +158,10 @@ impl Service {
                         memory.tried.remove(&(key, number, head));
                     }
                     Tracked::NotSent(_) => {
-                        memory.tried.remove(&(key.clone(), number, head));
-                        // 断られ続ける PR を毎回押さないように、候補が変わらない間は読み直しの間隔をあける。
-                        memory.scanned.insert(key, (heads, now));
+                        let head = (key, number, head);
+                        memory.tried.remove(&head);
+                        // 断られ続ける PR を毎回は押さず、その間はほかの PR を進める。
+                        memory.refused.insert(head, now);
                     }
                 }
                 Ok(())
@@ -207,11 +211,15 @@ impl Service {
                 }
                 BranchState::Behind if next.is_none() => {
                     // 覚えはメモリだけなので、再起動の前に送って結果の分からない head は台帳で見分ける。
-                    let tried = lock(&queue.catch_up).tried.contains(&(
-                        key.to_owned(),
-                        pr.number,
-                        head.clone(),
-                    )) || self.bot_update_pending(&config.repo, pr.number, &head);
+                    let tried = {
+                        let memory = lock(&queue.catch_up);
+                        let head = (key.to_owned(), pr.number, head.clone());
+                        memory.tried.contains(&head)
+                            || memory
+                                .refused
+                                .get(&head)
+                                .is_some_and(|at| now.unix_secs() - at.unix_secs() < RESCAN_SECS)
+                    } || self.bot_update_pending(&config.repo, pr.number, &head);
                     if !tried && !queue.github.checks(&config.repo, &head)?.failed {
                         next = Some((pr.number, head));
                     }

@@ -57,7 +57,7 @@ pub(super) struct Conflicts {
     letting_go: HashSet<(String, u32)>,
 }
 
-fn has_label(pr: &QueuePr, name: &str) -> bool {
+pub(super) fn has_label(pr: &QueuePr, name: &str) -> bool {
     pr.labels.iter().any(|l| l.eq_ignore_ascii_case(name))
 }
 
@@ -150,12 +150,13 @@ impl Service {
     }
 
     /// [`CONFLICT_LABEL`] の付いた PR のうち、衝突が解けたものの自動マージを付け直し、ラベルを外す。
-    /// GitHub の失敗はログに出すだけにする。
+    /// `unfinished` は、この回に引き戻しか入れ直しを終えられなかった PR。GitHub の失敗はログに出すだけにする。
     pub(super) fn restore_resolved(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
         open: &[QueuePr],
+        unfinished: &[u32],
     ) {
         let key = repo_name(config);
         let labelled: Vec<&QueuePr> = open
@@ -199,6 +200,10 @@ impl Service {
             if pr.from_fork || pr.state != PrState::Open || declared_hold(pr).is_some() {
                 continue;
             }
+            // 引き戻しか入れ直しを終えられなかった PR の自動マージは、ここで決めない。
+            if unfinished.contains(&pr.number) {
+                continue;
+            }
             let id = (key.clone(), pr.number);
             {
                 let memory = lock(&queue.conflicts);
@@ -240,10 +245,14 @@ impl Service {
             .get(id)
             .filter(|(head, _)| head == &branch.head_sha)
             .map(|(_, retry)| *retry);
+        match branch.state {
+            BranchState::Conflicted | BranchState::Unknown if pr.auto_merge => {}
+            // 外れていたか、衝突が解けて外す理由がなくなった。
+            _ => self.auto_merge_off_over(config, pr),
+        }
         // 外す操作の結果が分からず、実は外れていた（または記録の前に止まった）PR。
         let noted = lock(&queue.conflicts).found.contains_key(id);
         if branch.state == BranchState::Conflicted && !pr.auto_merge && !noted {
-            self.auto_merge_seen_off(config, pr.number);
             self.note_conflict(queue, config, pr, &branch.head_sha);
         }
         let again = match branch.state {
