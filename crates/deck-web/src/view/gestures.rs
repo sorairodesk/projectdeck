@@ -4,6 +4,7 @@
 //! 端末の中（localStorage）で、ほかのタブが変えたら読み直す。保存できない端末でも、ページを開いている
 //! 間は効く。
 
+use crate::view::small::change_fn;
 use std::cell::Cell;
 
 use leptos::prelude::*;
@@ -69,10 +70,10 @@ pub fn GestureSettings() -> impl IntoView {
                                 <input
                                     type="checkbox"
                                     prop:checked=move || now.get().is_on(gesture)
-                                    on:change=move |ev| {
+                                    on:change=change_fn(move |ev| {
                                         let on = event_target_checked(&ev);
                                         change(|g| g.set(gesture, on));
-                                    }
+                                    })
                                     data-ui="gesture"
                                     data-ui-key=gesture.key()
                                 />
@@ -91,10 +92,10 @@ pub fn GestureSettings() -> impl IntoView {
                     <input
                         type="checkbox"
                         prop:checked=move || now.get().idea_swapped
-                        on:change=move |ev| {
+                        on:change=change_fn(move |ev| {
                             let on = event_target_checked(&ev);
                             change(|g| g.idea_swapped = on);
-                        }
+                        })
                         data-ui="gesture-swap"
                     />
                     "Idea の採用と見送りの左右を入れ替える"

@@ -1,5 +1,6 @@
 //! スレッドの投稿1件。動画か画像、説明、報告文の下書き、共有。
 
+use crate::view::small::{Show, memo};
 use deck_api::{ReportMediaKind, ThreadPage, ThreadPost, ThreadRoute};
 use leptos::prelude::*;
 
@@ -18,7 +19,7 @@ pub fn PostView(
 ) -> impl IntoView {
     let id = post.id.clone();
     // 動画・画像・説明は投稿のあとで変わらない。下書きだけ、最新の値を読み直す。
-    let current = Memo::new({
+    let current = memo({
         let id = id.clone();
         move |_| {
             data.with(|page| {
@@ -27,8 +28,8 @@ pub fn PostView(
             })
         }
     });
-    let draft = Memo::new(move |_| current.with(|p| p.as_ref().and_then(|p| p.draft.clone())));
-    let plan = Memo::new(move |_| current.with(|p| p.as_ref().and_then(threads::share_plan)));
+    let draft = memo(move |_| current.with(|p| p.as_ref().and_then(|p| p.draft.clone())));
+    let plan = memo(move |_| current.with(|p| p.as_ref().and_then(threads::share_plan)));
 
     let media = post.media.as_ref().map(|media| {
         let src = route::api_path(ThreadRoute::GetThreadPostMedia, &[&post.id.0]);

@@ -7,6 +7,7 @@
 //!
 //! 入口は上の帯の照準のボタン（[`crate::view::pick::PickButton`]）1つにする（#639）。
 
+use crate::view::small::{Show, change_fn, click_fn, effect};
 use deck_pick::quote::{self, EMBED_QUERY, FromFrame, ToFrame};
 use leptos::ev;
 use leptos::html::Iframe;
@@ -96,7 +97,7 @@ pub fn QuotePane(
     let ready = RwSignal::new(false);
 
     // 選ぶ状態を欄の中の画面に伝える。画面が準備できてから、また読み込み直されたあとにも送る。
-    Effect::new(move |_| {
+    effect(move |_| {
         let on = picking.get();
         ready.track();
         tell_frame(&frame, &ToFrame::Picking { on });
@@ -149,7 +150,7 @@ pub fn QuotePane(
                 <button
                     type="button"
                     class="button quote-back"
-                    on:click=move |_| show_chat.run(())
+                    on:click=click_fn(move |_| show_chat.run(()))
                 >
                     "← 会話"
                 </button>
@@ -159,7 +160,7 @@ pub fn QuotePane(
                     class:on=move || picking.get()
                     aria-pressed=move || picking.get().to_string()
                     title="押した要素を会話の入力欄に引用する（Esc で終える）"
-                    on:click=move |_| picking.update(|on| *on = !*on)
+                    on:click=click_fn(move |_| picking.update(|on| *on = !*on))
                 >
                     {move || if picking.get() { "選んでいる…（Esc で終える）" } else { "要素を選ぶ" }}
                 </button>
@@ -177,11 +178,11 @@ pub fn QuotePane(
                         max="75"
                         step="5"
                         prop:value=move || width.get().to_string()
-                        on:input=move |ev| {
+                        on:input=change_fn(move |ev| {
                             if let Ok(value) = event_target_value(&ev).parse::<u32>() {
                                 width.set(value.clamp(25, 75));
                             }
-                        }
+                        })
                     />
                 </label>
             </div>
@@ -206,7 +207,7 @@ pub fn QuoteClose(open: RwSignal<bool>) -> impl IntoView {
                 class="button quote-toggle"
                 title="右の画面の欄を閉じる"
                 data-ui="quote-close"
-                on:click=move |_| open.set(false)
+                on:click=click_fn(move |_| open.set(false))
             >
                 "画面を閉じる"
             </button>

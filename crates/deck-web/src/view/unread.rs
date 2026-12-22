@@ -9,6 +9,7 @@
 //! 当てて書く（[`change`]）。ほかのタブが書いたら `storage` の出来事で読み直す。書けなかった（容量切れ）
 //! 既読の位置は、画面の中だけで続ける（[`UNSAVED`]）。
 
+use crate::view::small::{effect, memo};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
@@ -266,7 +267,7 @@ pub fn install(shared: Shared) {
         VISIBLE.with(|visible| visible.try_set(browser::is_visible()));
     });
     // 取り直すたびに読み書きしないよう、セッションの顔ぶれが変わったときだけ片付ける。
-    let sessions = Memo::new(move |_| {
+    let sessions = memo(move |_| {
         let live = shared.cached.try_get() == Some(false);
         shared.snapshot.with(|s| {
             s.as_ref().filter(|_| live).map(|s| {
@@ -276,7 +277,7 @@ pub fn install(shared: Shared) {
             })
         })
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         if sessions.try_with(Option::is_none) != Some(false) {
             return;
         }
@@ -338,7 +339,7 @@ pub fn keep_read(target: Memo<Option<Reading>>) -> ReadSignal<Option<(Key, Befor
             showing.try_set(None);
         }
     };
-    Effect::new(move |_| {
+    effect(move |_| {
         let visible = VISIBLE.with(|v| v.try_get()).unwrap_or(true);
         if let Some(PaneShown(shown)) = shown {
             shown.track();

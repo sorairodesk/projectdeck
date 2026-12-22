@@ -1,9 +1,9 @@
 //! 企画の端末：AI（作業用のセッション）を動かす PC と、作業フォルダと書類の置き場所を置く PC。
 //! 選ぶたびにサービスへ保存し、今どこで動くかを下に出す。決めた PC が使えないときは、その理由も出す。
 
+use crate::view::small::{change_fn, memo, spawn_local};
 use deck_api::{DataHostChoice, ProjectId, WorkHostChoice};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::hosts::{
@@ -16,7 +16,7 @@ pub fn HostPanel(project: ProjectId) -> impl IntoView {
     let devices = load(client::fetch_devices);
     // サービスの PC の名前は、稼働状況の画面と同じ値を使う（#362）。取れなければ設定の ID で出す。
     let capacity = load(client::fetch_host_capacity);
-    let service_name = Memo::new(move |_| {
+    let service_name = memo(move |_| {
         capacity.data.with(|list| {
             list.as_ref()
                 .and_then(|list| list.hosts.iter().find(|h| h.service))
@@ -53,13 +53,13 @@ pub fn HostPanel(project: ProjectId) -> impl IntoView {
             busy.set(false);
         });
     };
-    let hosts = Memo::new(move |_| {
+    let hosts = memo(move |_| {
         devices.data.with(|list| {
             list.as_ref()
                 .map(|list| list.hosts_for(&project.get_value()))
         })
     });
-    let options = Memo::new(move |_| {
+    let options = memo(move |_| {
         devices.data.with(|list| {
             list.as_ref().map(|list| {
                 let service = service_name.with(|name| service_option(list, name.as_deref()));
@@ -91,7 +91,7 @@ pub fn HostPanel(project: ProjectId) -> impl IntoView {
                 <select
                     aria-label="AI を動かす PC"
                     disabled=move || busy.get() || hosts.get().is_none()
-                    on:change=move |ev| save(Some(parse_work(&event_target_value(&ev))), None)
+                    on:change=change_fn(move |ev| save(Some(parse_work(&event_target_value(&ev))), None))
                 >
                     {move || {
                         let current = hosts.get().map(|h| work_value(&h.work)).unwrap_or_default();
@@ -104,7 +104,7 @@ pub fn HostPanel(project: ProjectId) -> impl IntoView {
                 <select
                     aria-label="データを置く PC"
                     disabled=move || busy.get() || hosts.get().is_none()
-                    on:change=move |ev| save(None, Some(parse_data(&event_target_value(&ev))))
+                    on:change=change_fn(move |ev| save(None, Some(parse_data(&event_target_value(&ev)))))
                 >
                     {move || {
                         let current = hosts.get().map(|h| data_value(&h.data)).unwrap_or_default();

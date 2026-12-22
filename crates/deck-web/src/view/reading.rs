@@ -1,5 +1,6 @@
 //! 「Issue と PR」のタブ：読む作業を選ぶ一覧と、作業の Issue と PR（deck-ui の `reading`）。
 
+use crate::view::small::{click_fn, memo};
 use deck_api::{IdeaTriage, PrDetail, PrFile, Timestamp, WorkDetail, WorkRef};
 use leptos::prelude::*;
 
@@ -17,7 +18,7 @@ use crate::view::time::{local_date, local_time, now, utc_offset_secs};
 /// 読む作業を選ぶ一覧。企画ごとに、作業を列の色のプレートで並べ、列の名前も添える。
 #[component]
 pub fn ReadingPage(shared: Shared) -> impl IntoView {
-    let groups = Memo::new(move |_| {
+    let groups = memo(move |_| {
         shared
             .snapshot
             .with(|s| s.as_ref().map(cards::reading_groups))
@@ -129,7 +130,7 @@ fn DetailFailed(work: WorkRef, error: String, retry: Callback<()>) -> impl IntoV
             </details>
         </div>
         <div class="actions">
-            <button type="button" on:click=move |_| retry.run(())>"取り直す"</button>
+            <button type="button" on:click=click_fn(move |_| retry.run(()))>"取り直す"</button>
             <a class="button" href=settings>"企画の設定"</a>
             <a class="button" href=safe_external(github) target="_blank" rel="noopener noreferrer">"GitHub で開く"</a>
         </div>
@@ -275,7 +276,7 @@ fn PrCard(pr: PrDetail, column: &'static str) -> impl IntoView {
                                         class="file"
                                         class:on=move || selected.get() == index
                                         aria-pressed=move || (selected.get() == index).to_string()
-                                        on:click=move |_| selected.set(index)
+                                        on:click=click_fn(move |_| selected.set(index))
                                     >
                                         {label}
                                     </button>

@@ -2,9 +2,9 @@
 //! 超えた操作に印を付ける。目標の決め方は [`crate::perf_budget`]。開いたときと、日数を変えたとき・
 //! 「読み直す」を押したときに取る。
 
+use crate::view::small::{change_fn, click_fn, effect, spawn_local};
 use deck_api::PerfReport;
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::perf_budget::{self, PerfRow, Verdict};
@@ -19,7 +19,7 @@ pub fn PerfPage() -> impl IntoView {
     let again = RwSignal::new(0_u32);
     let latest = StoredValue::new(0_u64);
 
-    Effect::new(move |_| {
+    effect(move |_| {
         again.track();
         let days = days.get();
         let id = latest.get_value() + 1;
@@ -49,11 +49,11 @@ pub fn PerfPage() -> impl IntoView {
                     <select
                         aria-label="数える日数"
                         prop:value=move || days.get().to_string()
-                        on:change=move |ev| {
+                        on:change=change_fn(move |ev| {
                             if let Ok(value) = event_target_value(&ev).parse() {
                                 days.set(value);
                             }
-                        }
+                        })
                     >
                         {perf_budget::DAY_CHOICES
                             .into_iter()
@@ -62,7 +62,7 @@ pub fn PerfPage() -> impl IntoView {
                             })
                             .collect_view()}
                     </select>
-                    <button type="button" class="button" disabled=move || loading.get() on:click=move |_| again.update(|n| *n += 1)>"読み直す"</button>
+                    <button type="button" class="button" disabled=move || loading.get() on:click=click_fn(move |_| again.update(|n| *n += 1))>"読み直す"</button>
                 </span>
             </PageHead>
             <p class="hint">

@@ -1,9 +1,9 @@
 //! 企画の dot の書き込みの、承認の設定。種類ごとに「手動」にするかを選ぶ（新しい企画では、作業を始める操作と
 //! セッションに送る操作が、サービスの既定で「手動」になる）。
 
+use crate::view::small::{change_fn, memo, spawn_local};
 use deck_api::{ApprovalMode, DotWriteKind, ProjectId, SetDotApprovalRequest};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::sync::Shared;
@@ -30,7 +30,7 @@ pub fn DotApprovalPanel(shared: Shared, project: ProjectId) -> impl IntoView {
     // 携帯の「使っていいよ」。ON の間は「作業を始める」の手動が効かないので、そのことを出す（#374）。
     // 印は出来事の一覧に載らないので、判断待ちが開いたり閉じたりしたとき（bot の「使っていいよ」の頼みに
     // 答えたときなど）に取り直す。
-    let asks = Memo::new(move |_| {
+    let asks = memo(move |_| {
         shared
             .snapshot
             .with(|s| s.as_ref().map_or(0, |s| s.attention.len()))
@@ -46,7 +46,7 @@ pub fn DotApprovalPanel(shared: Shared, project: ProjectId) -> impl IntoView {
     };
     // チェックのない操作は、bot が判断待ちなしで行う。未チェックが最も強い権限なので、今それが何かを
     // 文で出す（#361）。
-    let start_manual = Memo::new({
+    let start_manual = memo({
         let project = project.clone();
         move |_| {
             shared.snapshot.with(|s| {
@@ -58,7 +58,7 @@ pub fn DotApprovalPanel(shared: Shared, project: ProjectId) -> impl IntoView {
             })
         }
     });
-    let unguarded = Memo::new({
+    let unguarded = memo({
         let project = project.clone();
         move |_| {
             let on = go_ahead();
@@ -117,7 +117,7 @@ fn KindCheck(
 ) -> impl IntoView {
     let busy = RwSignal::new(false);
     // 表示はサービスの出来事で変わる。押した時点では変えない。
-    let manual = Memo::new({
+    let manual = memo({
         let project = project.clone();
         move |_| {
             shared.snapshot.with(|s| {
@@ -164,7 +164,7 @@ fn KindCheck(
                 type="checkbox"
                 prop:checked=move || manual.get()
                 disabled=move || busy.get()
-                on:change=toggle
+                on:change=change_fn(toggle)
             />
             {kind.label()}
         </label>

@@ -1,11 +1,11 @@
 //! 取って、信号に入れる。取り直しの途中も、前回の値を残す。
 
+use crate::view::small::{effect, spawn_local};
 use std::cell::Cell;
 use std::future::Future;
 use std::rc::Rc;
 
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::base::ClientError;
 
@@ -35,7 +35,7 @@ where
         error: RwSignal::new(None),
     };
     let latest = Rc::new(Cell::new(0_u64));
-    Effect::new(move |_| {
+    effect(move |_| {
         let future = fetch();
         let id = latest.get() + 1;
         latest.set(id);

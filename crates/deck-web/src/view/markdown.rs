@@ -1,8 +1,9 @@
 //! Markdown の描画。解析は [`crate::markdown`] が行い、ここは部品にするだけ。
 //! 入力欄のプレビューも会話の本文も、この `markdown_view` を通す。
 
+use crate::view::small::{click_fn, spawn_local};
 use leptos::prelude::*;
-use wasm_bindgen_futures::{JsFuture, spawn_local};
+use wasm_bindgen_futures::JsFuture;
 
 use crate::client;
 use crate::highlight::{self, Tok};
@@ -150,7 +151,7 @@ fn CopyButton(text: String) -> impl IntoView {
         });
     };
     view! {
-        <button type="button" class="md-copy" aria-label="コードをコピー" on:click=copy>
+        <button type="button" class="md-copy" aria-label="コードをコピー" on:click=click_fn(copy)>
             {move || match done.get() {
                 None => "コピー",
                 Some(true) => "コピーした",

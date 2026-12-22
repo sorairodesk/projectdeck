@@ -2,9 +2,9 @@
 //! AI を動かす PC とデータの PC、Claude のアカウント（#646）、dot の書き込みの承認、判断待ちの上限
 //! （#272）、mod の設定を置く。
 
+use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
 use deck_api::ProjectId;
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::answer::limits;
 use crate::cards;
@@ -24,7 +24,7 @@ use crate::view::pick::Pick;
 
 #[component]
 pub fn ProjectSettingsPage(shared: Shared, project: ProjectId, pick: Pick) -> impl IntoView {
-    let summary = Memo::new({
+    let summary = memo({
         let project = project.clone();
         move |_| {
             shared.snapshot.with(|s| {
@@ -34,7 +34,7 @@ pub fn ProjectSettingsPage(shared: Shared, project: ProjectId, pick: Pick) -> im
             })
         }
     });
-    let kinds = Memo::new({
+    let kinds = memo({
         let project = project.clone();
         move |_| {
             shared.snapshot.with(|s| {
@@ -46,9 +46,9 @@ pub fn ProjectSettingsPage(shared: Shared, project: ProjectId, pick: Pick) -> im
         }
     });
     // 本文は名前が変わったときだけ作り直す。アイコンを変えても、入力中の mod の設定は残る。
-    let name = Memo::new(move |_| summary.with(|s| s.as_ref().map(|s| s.0.clone())));
-    let loaded = Memo::new(move |_| shared.snapshot.with(Option::is_some));
-    let has_icon = Memo::new(move |_| summary.with(|s| matches!(s, Some((_, true)))));
+    let name = memo(move |_| summary.with(|s| s.as_ref().map(|s| s.0.clone())));
+    let loaded = memo(move |_| shared.snapshot.with(Option::is_some));
+    let has_icon = memo(move |_| summary.with(|s| matches!(s, Some((_, true)))));
     let deck = route::works_href(&project);
     let project = StoredValue::new(project);
     view! {
@@ -121,7 +121,7 @@ const ADD_PROJECT_SAMPLE: &str = r#"{
 #[component]
 fn ActivePanel(shared: Shared, project: ProjectId) -> impl IntoView {
     let snapshot = shared.snapshot;
-    let active = Memo::new({
+    let active = memo({
         let project = project.clone();
         move |_| {
             snapshot.with(|s| {
@@ -167,7 +167,7 @@ fn ActivePanel(shared: Shared, project: ProjectId) -> impl IntoView {
             <Show
                 when=move || confirming.get()
                 fallback=move || view! {
-                    <button type="button" disabled=move || switching.get() on:click=press>
+                    <button type="button" disabled=move || switching.get() on:click=click_fn(press)>
                         {move || if active.get() { "非アクティブにする" } else { "アクティブにする" }}
                     </button>
                 }
@@ -176,11 +176,11 @@ fn ActivePanel(shared: Shared, project: ProjectId) -> impl IntoView {
                 <button
                     type="button"
                     disabled=move || switching.get()
-                    on:click=move |_| toggle.with_value(|toggle| toggle(false))
+                    on:click=click_fn(move |_| toggle.with_value(|toggle| toggle(false)))
                 >
                     "非アクティブにする"
                 </button>
-                <button type="button" on:click=move |_| confirming.set(false)>"やめる"</button>
+                <button type="button" on:click=click_fn(move |_| confirming.set(false))>"やめる"</button>
             </Show>
         </div>
         {move || error.get().map(|message| view! {
@@ -201,7 +201,7 @@ fn ClaudeAccountPanel(project: ProjectId) -> impl IntoView {
     let redraw = RwSignal::new(0u32);
     let project = StoredValue::new(project);
     // 選択肢と今の選択。取れるまでは `None`。アカウントを1つも書いていなければ空の選択肢。
-    let choices = Memo::new(move |_| {
+    let choices = memo(move |_| {
         loaded.data.with(|r| {
             r.as_ref().map(|r| {
                 let id = project.get_value();
@@ -248,11 +248,11 @@ fn ClaudeAccountPanel(project: ProjectId) -> impl IntoView {
                         <select
                             aria-label="Claude のアカウント"
                             disabled=move || busy.get()
-                            on:change=move |ev| {
+                            on:change=change_fn(move |ev| {
                                 if let Some(pick) = AccountPick::parse(&event_target_value(&ev)) {
                                     save(pick);
                                 }
-                            }
+                            })
                         >
                             {list.into_iter().map(|(value, label)| {
                                 let on = value == now;
@@ -282,7 +282,7 @@ fn AttentionLimitPanel(project: ProjectId) -> impl IntoView {
     let saved = RwSignal::new(false);
     let project = StoredValue::new(project);
     // 今の値（上限・目安、既定の上限）。取れるまでは `None`。
-    let current = Memo::new(move |_| {
+    let current = memo(move |_| {
         limits.data.with(|limits| {
             limits.as_ref().map(|limits| {
                 let mine = limits::limit_of(limits, &project.get_value());
@@ -294,7 +294,7 @@ fn AttentionLimitPanel(project: ProjectId) -> impl IntoView {
             })
         })
     });
-    let held = Memo::new(move |_| {
+    let held = memo(move |_| {
         limits.data.with(|limits| {
             limits
                 .as_ref()
@@ -335,10 +335,10 @@ fn AttentionLimitPanel(project: ProjectId) -> impl IntoView {
                 <select
                     aria-label="判断待ちの上限"
                     disabled=move || busy.get() || current.get().is_none()
-                    on:change=move |ev| {
+                    on:change=change_fn(move |ev| {
                         let target = current.get_untracked().and_then(|c| c.1);
                         save(limits::parse_choice(&event_target_value(&ev)), target);
-                    }
+                    })
                 >
                     {move || current.get().map(|(hold, _, default)| {
                         options(limits::hold_options(hold, default), value(hold))
@@ -350,10 +350,10 @@ fn AttentionLimitPanel(project: ProjectId) -> impl IntoView {
                 <select
                     aria-label="1日に答える数の目安"
                     disabled=move || busy.get() || current.get().is_none()
-                    on:change=move |ev| {
+                    on:change=change_fn(move |ev| {
                         let hold = current.get_untracked().and_then(|c| c.0);
                         save(hold, limits::parse_choice(&event_target_value(&ev)));
-                    }
+                    })
                 >
                     {move || current.get().map(|(_, target, _)| {
                         options(limits::target_options(target), value(target))

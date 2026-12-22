@@ -5,11 +5,11 @@
 //! 判断待ちを1枚に並べる。いちばん上には、前の週に
 //! 残っていたものの今（「前の週から」、#230 の次の段）を出す。文と数は [`crate::weekly_review`]。
 
+use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
 use deck_api::{
     ProjectId, Timestamp, WeeklyDecision, WeeklyIncident, WeeklyPicks, WeeklyReview, WeeklyTrack,
 };
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::markdown::safe_external;
@@ -86,12 +86,12 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
             }
         });
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         project.track();
         days.track();
         load();
     });
-    let projects = Memo::new(move |_| {
+    let projects = memo(move |_| {
         snapshot.with(|s| {
             s.as_ref()
                 .map(|s| {
@@ -124,7 +124,7 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
                                 class="tab"
                                 class:on=move || days.get() == d
                                 aria-pressed=move || (days.get() == d).to_string()
-                                on:click=move |_| days.set(d)
+                                on:click=click_fn(move |_| days.set(d))
                             >
                                 {review::days_label(d)}
                             </button>
@@ -133,7 +133,7 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
                 </div>
                 <label class="weekly-project">
                     "企画 "
-                    <select on:change=on_project>
+                    <select on:change=change_fn(on_project)>
                         <option value="" selected=move || project.with(Option::is_none)>"すべて"</option>
                         {move || projects
                             .get()
@@ -152,7 +152,7 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
                             .collect_view()}
                     </select>
                 </label>
-                <button type="button" disabled=move || loading.get() on:click=move |_| load()>
+                <button type="button" disabled=move || loading.get() on:click=click_fn(move |_| load())>
                     "取り直す"
                 </button>
             </div>
@@ -307,7 +307,7 @@ fn PicksSection(
                 {lines.into_iter().map(|line| view! { <PickRow line=line /> }).collect_view()}
             </ul>
             <p>
-                <button type="button" disabled=move || picking.get() on:click=move |_| ask.run(redo)>
+                <button type="button" disabled=move || picking.get() on:click=click_fn(move |_| ask.run(redo))>
                     {label}
                 </button>
                 {move || picking.get().then(|| view! {

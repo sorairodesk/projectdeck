@@ -1,6 +1,7 @@
 //! セッションの会話。発言を時系列で出し、下に答えを待っているものと入力欄を固定する。
 //! 送れるかどうかはサービスが返すセッションの値で決める（[`chat::can_operate`]）。
 
+use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,7 +12,6 @@ use deck_api::{
     WorkBinding, WorkRef,
 };
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::agent_list;
 use crate::attach;
@@ -154,7 +154,7 @@ where
     T: Clone + PartialEq + Send + Sync + 'static,
 {
     if let Some(pane) = use_context::<PaneScroll>() {
-        Effect::new(move |previous: Option<()>| {
+        effect(move |previous: Option<()>| {
             tail.get();
             if previous.is_none() || pane.following.get_value() {
                 scroll_to_bottom_in(Some(pane));
@@ -178,7 +178,7 @@ where
         last_top.try_set_value(top);
     });
     on_cleanup(move || on_scroll.remove());
-    Effect::new(move |previous: Option<()>| {
+    effect(move |previous: Option<()>| {
         tail.get();
         if previous.is_some() && following.get_value() {
             scroll_to_bottom();
@@ -271,7 +271,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     let fetched = RwSignal::new(None::<Info>);
     // 起動に使った AI の構成（一覧の状態には入らないので、1件を取ったときの値）。
     let agent_configs = RwSignal::new(None::<String>);
-    let info = Memo::new(move |_| {
+    let info = memo(move |_| {
         let listed = shared.snapshot.with(|s| {
             let s = s.as_ref()?;
             let session = s
@@ -286,7 +286,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         listed.or_else(|| fetched.get())
     });
     // 変更を出せるのは、Deck が持つ作業用のセッション（worktree がある）だけ。
-    let can_diff = Memo::new(move |_| {
+    let can_diff = memo(move |_| {
         info.with(|i| {
             i.as_ref().is_some_and(|i| {
                 i.session.role == Some(SessionRole::Work) && i.session.ownership.accepts_send()
@@ -294,14 +294,14 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         })
     });
     // 実行の記録は、Deck が起動して記録を残すセッション（見ているだけのものにはない）。
-    let can_trace = Memo::new(move |_| {
+    let can_trace = memo(move |_| {
         info.with(|i| {
             i.as_ref()
                 .is_some_and(|i| i.session.ownership.accepts_send())
         })
     });
     // 作っているアプリは、Track に紐づいた作業だけ（dev server は Track ごとに1つ）。
-    let preview_track = Memo::new(move |_| {
+    let preview_track = memo(move |_| {
         let track = shared.snapshot.with(|s| {
             let s = s.as_ref()?;
             id.with_value(|id| crate::preview::track_of(&s.bindings, &s.tracks, id))
@@ -309,12 +309,11 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         can_diff.get().then_some(track)
     });
     let showing_preview =
-        Memo::new(move |_| preview_track.get().is_some() && tab.get() == SessionTab::Preview);
-    let showing_trace = Memo::new(move |_| can_trace.get() && tab.get() == SessionTab::Trace);
-    let showing_diff = Memo::new(move |_| can_diff.get() && tab.get() == SessionTab::Diff);
-    let showing_checkpoints =
-        Memo::new(move |_| can_diff.get() && tab.get() == SessionTab::Checkpoints);
-    let away_from_chat = Memo::new(move |_| {
+        memo(move |_| preview_track.get().is_some() && tab.get() == SessionTab::Preview);
+    let showing_trace = memo(move |_| can_trace.get() && tab.get() == SessionTab::Trace);
+    let showing_diff = memo(move |_| can_diff.get() && tab.get() == SessionTab::Diff);
+    let showing_checkpoints = memo(move |_| can_diff.get() && tab.get() == SessionTab::Checkpoints);
+    let away_from_chat = memo(move |_| {
         showing_diff.get()
             || showing_checkpoints.get()
             || showing_preview.get()
@@ -322,7 +321,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     });
     // アプリの様子も、初めて開いたときに読む。開いたアプリは、タブを替えても残す（Memo にして、Track が
     // 替わったときだけ作り直す。作り直すと、枠の中のアプリが初めからになる）。
-    let preview_shown = Memo::new(move |before: Option<&Option<deck_api::TrackId>>| {
+    let preview_shown = memo(move |before: Option<&Option<deck_api::TrackId>>| {
         let opened = before.is_some_and(Option::is_some);
         (opened || showing_preview.get())
             .then(|| preview_track.get())
@@ -330,7 +329,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     });
     // 実行の記録も、初めて開いたときに読む（開き直すたびに取り直す）。
     let trace_mounted = RwSignal::new(false);
-    Effect::new(move |_| {
+    effect(move |_| {
         if showing_trace.get() {
             trace_mounted.try_set(true);
         }
@@ -338,14 +337,14 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     // 変更は初めて開いたときに読み、そのあとはタブを替えても描いたまま隠すだけにする（開いたファイル、
     // 横のスクロール、書きかけのコメントが残る）。
     let diff_mounted = RwSignal::new(false);
-    Effect::new(move |_| {
+    effect(move |_| {
         if showing_diff.get() {
             diff_mounted.try_set(true);
         }
     });
     // チェックポイントも、初めて開いたときに読む。
     let checkpoints_mounted = RwSignal::new(false);
-    Effect::new(move |_| {
+    effect(move |_| {
         if showing_checkpoints.get() {
             checkpoints_mounted.try_set(true);
         }
@@ -444,23 +443,23 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
             }
         });
     });
-    let stale = Memo::new(move |_| shared.chat.with(chat::Chat::stale));
+    let stale = memo(move |_| shared.chat.with(chat::Chat::stale));
     // Memo は読むまで計算されず、`track()` だけでは変化が届かないので、値を読む。
-    Effect::new(move |_| {
+    effect(move |_| {
         stale.get();
         refresh.run(());
     });
 
     // 省データへ切り替えたら、途中経過は届かなくなる。
-    let saver = Memo::new(move |_| shared.mode.get().mode == DataMode::Saver);
-    Effect::new(move |_| {
+    let saver = memo(move |_| shared.mode.get().mode == DataMode::Saver);
+    effect(move |_| {
         if saver.get() {
             shared.chat.update(chat::Chat::drop_partial);
         }
     });
 
     // 観測しているだけのセッションは、出来事が来ないので定期的に取り直す。省データでは取らない。
-    let observed = Memo::new(move |_| {
+    let observed = memo(move |_| {
         info.with(|i| {
             i.as_ref()
                 .is_some_and(|i| !i.session.ownership.accepts_send())
@@ -481,7 +480,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     });
 
     // 発言からスレッドを始めるときの、企画とチャンネル。紐づけのない会話からは始められない。
-    let channel = Memo::new(move |_| {
+    let channel = memo(move |_| {
         shared.snapshot.with(|s| {
             let s = s.as_ref()?;
             id.with_value(|id| threads::session_channel(&s.bindings, &s.tracks, id))
@@ -493,7 +492,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
 
     // 新しい発言や途中経過が来たら、一番下を見ているときだけ追いかける。変更やチェックポイントを見ている
     // 間は追わず（読んでいるものが下へ送られないように）、会話へ戻ったときに追いつく。
-    let tail = Memo::new(
+    let tail = memo(
         move |previous: Option<&(Option<u32>, Option<usize>, usize)>| {
             if away_from_chat.get()
                 && let Some(previous) = previous
@@ -553,7 +552,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 .collect::<Vec<_>>()
         })
     };
-    let all_rows = Memo::new(move |_| {
+    let all_rows = memo(move |_| {
         let session = id.get_value();
         chat::group_rows(
             messages()
@@ -565,7 +564,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     });
     // 未読：見えているあいだ既読に保ち、開く前の位置から「ここから新着」の区切りを一度だけ置く。
     // 数えるのは人に向けた発言（bot の返答と節目の知らせ）だけで、自分の発言とツールの行は数えない。
-    let said_here = Memo::new(move |_| {
+    let said_here = memo(move |_| {
         let busy = info.with(|i| i.as_ref().is_some_and(|i| i.session.state.in_turn()));
         shared.chat.with(|c| {
             if !id.with_value(|id| c.is(id)) {
@@ -575,7 +574,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
             unread::said_in(&list, busy)
         })
     });
-    let reading = Memo::new(move |_| {
+    let reading = memo(move |_| {
         // 会話を出していないあいだ（アプリから開いたときなど）は、読んだことにしない。
         if away_from_chat.get() {
             return None;
@@ -594,7 +593,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         })
     });
     let before = reads::keep_read(reading);
-    let new_at = Memo::new(move |_| {
+    let new_at = memo(move |_| {
         before.with(|before| {
             let (_, before) = before.as_ref()?;
             let has_older = shared.chat.with(|c| c.has_older());
@@ -621,7 +620,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                     class="tab"
                     class:on=move || tab.get() == SessionTab::Chat
                     aria-pressed=move || (tab.get() == SessionTab::Chat).to_string()
-                    on:click=move |_| switch_tab(SessionTab::Chat)
+                    on:click=click_fn(move |_| switch_tab(SessionTab::Chat))
                 >
                     "会話"
                 </button>
@@ -631,7 +630,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                     class="tab"
                     class:on=move || tab.get() == SessionTab::Diff
                     aria-pressed=move || (tab.get() == SessionTab::Diff).to_string()
-                    on:click=move |_| switch_tab(SessionTab::Diff)
+                    on:click=click_fn(move |_| switch_tab(SessionTab::Diff))
                 >
                     {move || match review.count() {
                         0 => "変更".to_string(),
@@ -643,7 +642,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                     class="tab"
                     class:on=move || tab.get() == SessionTab::Checkpoints
                     aria-pressed=move || (tab.get() == SessionTab::Checkpoints).to_string()
-                    on:click=move |_| switch_tab(SessionTab::Checkpoints)
+                    on:click=click_fn(move |_| switch_tab(SessionTab::Checkpoints))
                 >
                     "チェックポイント"
                 </button>
@@ -654,7 +653,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                     class="tab"
                     class:on=move || tab.get() == SessionTab::Preview
                     aria-pressed=move || (tab.get() == SessionTab::Preview).to_string()
-                    on:click=move |_| switch_tab(SessionTab::Preview)
+                    on:click=click_fn(move |_| switch_tab(SessionTab::Preview))
                 >
                     "アプリを見る"
                 </button>
@@ -664,7 +663,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                     class="tab"
                     class:on=move || tab.get() == SessionTab::Trace
                     aria-pressed=move || (tab.get() == SessionTab::Trace).to_string()
-                    on:click=move |_| switch_tab(SessionTab::Trace)
+                    on:click=click_fn(move |_| switch_tab(SessionTab::Trace))
                 >
                     "実行の記録"
                 </button>
@@ -711,7 +710,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
             {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{format!("会話を取得できません：{m}")}</Notice> })}
             <Show when=move || shared.chat.with(|c| c.has_older())>
                 <div class="actions">
-                    <button type="button" disabled=move || loading_older.get() on:click=load_older>
+                    <button type="button" disabled=move || loading_older.get() on:click=click_fn(load_older)>
                         "これより前の発言を読み込む"
                     </button>
                 </div>
@@ -762,7 +761,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         </div>
         <div class="chat-foot session-foot">
             <Show when=move || away.get()>
-                <button type="button" class="jump-latest" on:click=jump_latest>
+                <button type="button" class="jump-latest" on:click=click_fn(jump_latest)>
                     "最新へ ↓"
                 </button>
             </Show>
@@ -779,13 +778,13 @@ fn SessionHead(
     info: Memo<Option<Info>>,
     agent_configs: RwSignal<Option<String>>,
 ) -> impl IntoView {
-    let place = Memo::new(move |_| {
+    let place = memo(move |_| {
         let id = info.with(|i| i.as_ref().map(|i| i.session.id.clone()))?;
         shared
             .snapshot
             .with(|s| s.as_ref().map(|s| agent_list::place_of(s, &id)))
     });
-    let back = Memo::new(move |_| place.with(|p| p.as_ref().and_then(|p| p.work.clone())));
+    let back = memo(move |_| place.with(|p| p.as_ref().and_then(|p| p.work.clone())));
     view! {
         <PageHead>
             {move || match back.get() {
@@ -877,7 +876,7 @@ pub(super) fn QuietGroup(
     #[prop(default = "Claude")] assistant: &'static str,
 ) -> impl IntoView {
     let first = StoredValue::new(first);
-    let items = Memo::new(move |_| {
+    let items = memo(move |_| {
         let first = first.get_value();
         rows.with(|rows| {
             rows.iter()
@@ -1132,7 +1131,7 @@ fn ToolBlock(
     let error = RwSignal::new(None::<String>);
     let block_id = StoredValue::new(block_id);
     let saver = move || shared.mode.get().mode == DataMode::Saver;
-    Effect::new(move |_| {
+    effect(move |_| {
         if !truncated || !open.get() || saver() || full.with_untracked(Option::is_some) {
             return;
         }
@@ -1197,9 +1196,8 @@ fn Footer(
     review: ReviewDraft,
     tab: RwSignal<SessionTab>,
 ) -> impl IntoView {
-    let operable =
-        Memo::new(move |_| info.with(|i| i.as_ref().map(|i| chat::can_operate(&i.session))));
-    let waiting = Memo::new(move |_| {
+    let operable = memo(move |_| info.with(|i| i.as_ref().map(|i| chat::can_operate(&i.session))));
+    let waiting = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref().map_or_else(Vec::new, |s| {
                 id.with_value(|id| chat::waiting(s, id))
@@ -1299,7 +1297,7 @@ fn SessionComposer(
     });
     // 送れたら増やして、順番待ちを取り直す。
     let reload = RwSignal::new(0_u32);
-    let state = Memo::new(move |_| info.with(|i| i.as_ref().map(|i| i.session.state)));
+    let state = memo(move |_| info.with(|i| i.as_ref().map(|i| i.session.state)));
     let busy = move || state.get().is_some_and(chat::is_busy);
     let ended = move || state.get().is_some_and(chat::is_ended);
 
@@ -1391,7 +1389,7 @@ fn SessionComposer(
         }
     });
     // 再開できないセッションの代わりに始める先（#342）。
-    let restart_to = Memo::new(move |_| {
+    let restart_to = memo(move |_| {
         let session = info.with(|i| i.as_ref().map(|i| i.session.clone()))?;
         shared.snapshot.with(|s| {
             s.as_ref()
@@ -1514,11 +1512,11 @@ fn SessionComposer(
             send_label=Signal::derive(move || if busy() { "順番待ちに入れる" } else { "送る" })
             preview=preview
         >
-            <button type="button" aria-pressed=move || preview.get().to_string() on:click=move |_| preview.update(|p| *p = !*p)>
+            <button type="button" aria-pressed=move || preview.get().to_string() on:click=click_fn(move |_| preview.update(|p| *p = !*p))>
                 {move || if preview.get() { "編集に戻る" } else { "プレビュー" }}
             </button>
             <Show when=busy>
-                <button type="button" disabled=move || stopping.get() on:click=interrupt>
+                <button type="button" disabled=move || stopping.get() on:click=click_fn(interrupt)>
                     "中断"
                 </button>
             </Show>
@@ -1540,7 +1538,7 @@ fn SessionComposer(
 #[component]
 pub fn WorkSessions(shared: Shared, work: WorkRef) -> impl IntoView {
     let work = StoredValue::new(work);
-    let sessions = Memo::new(move |_| {
+    let sessions = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref().map_or_else(Vec::new, |s| {
                 work.with_value(|work| chat::work_sessions(s, work))
@@ -1598,10 +1596,10 @@ pub fn WorkSessions(shared: Shared, work: WorkRef) -> impl IntoView {
         <section class="card reading-card" aria-label="この作業の会話">
             <div class="reading-row">
                 <h2>"会話"</h2>
-                <button type="button" disabled=move || starting.get() on:click=move |_| start(SessionRole::Work)>
+                <button type="button" disabled=move || starting.get() on:click=click_fn(move |_| start(SessionRole::Work))>
                     "作業用を始める"
                 </button>
-                <button type="button" disabled=move || starting.get() on:click=move |_| start(SessionRole::Chat)>
+                <button type="button" disabled=move || starting.get() on:click=click_fn(move |_| start(SessionRole::Chat))>
                     "会話用を始める"
                 </button>
                 {move || starting.get().then(|| view! { <span class="weak">"起動中…"</span> })}

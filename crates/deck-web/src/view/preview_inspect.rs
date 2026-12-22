@@ -4,12 +4,12 @@
 //! 「要素を選ぶ」のあいだだけ押したことを受け取り、1つ選んだら終わる。知らせの読み方と文は
 //! [`crate::preview_inspect`]。
 
+use crate::view::small::{click_fn, effect, spawn_local};
 use deck_api::{PreviewSource, ResolvePreviewSourceRequest, SessionId, TrackId};
 use leptos::ev;
 use leptos::html::{Div, Iframe, Pre};
 use leptos::prelude::*;
 use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::composer::{InsertAt, InsertShape};
@@ -228,7 +228,7 @@ pub fn PreviewInspect(
         keys.remove();
     });
     // 開き直したら、前の選んだものを片付ける。
-    Effect::new(move |before: Option<Option<String>>| {
+    effect(move |before: Option<Option<String>>| {
         let now = url.get();
         if before.is_some_and(|before| before != now) {
             turn.try_update_value(|n| *n += 1);
@@ -241,13 +241,13 @@ pub fn PreviewInspect(
 
     // 選んでいる途中で読み込み終えたら、もう一度頼む。スクリプトの入らないページへ移っていれば、返事が
     // 来ないので断りが出る。
-    Effect::new(move |before: Option<()>| {
+    effect(move |before: Option<()>| {
         loads.get();
         if before.is_some() && picking.get_untracked() {
             start();
         }
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         if !shown.get() && picking.get_untracked() {
             stop();
         }
@@ -281,7 +281,7 @@ pub fn PreviewInspect(
             <button
                 type="button"
                 class:primary=move || picking.get()
-                on:click=move |_| if picking.get_untracked() { stop() } else { start() }
+                on:click=click_fn(move |_| if picking.get_untracked() { stop() } else { start() })
             >
                 {move || if picking.get() { "選ぶのをやめる" } else { "要素を選ぶ" }}
             </button>
@@ -323,7 +323,7 @@ pub fn PreviewInspect(
                         }}
                         {move || source.get().map(source_view)}
                         <div class="actions">
-                            <button type="button" disabled=move || finding.get() || !can_insert() on:click=insert>
+                            <button type="button" disabled=move || finding.get() || !can_insert() on:click=click_fn(insert)>
                                 "入力欄に入れる"
                             </button>
                             <span class="hint" role="status">
@@ -382,7 +382,7 @@ fn row_view(
                 class="tab"
                 class:on=on
                 aria-pressed=move || on().to_string()
-                on:click=move |_| open(to.get_value())
+                on:click=click_fn(move |_| open(to.get_value()))
             >
                 {label}
             </button>

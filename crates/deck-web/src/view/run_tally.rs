@@ -2,6 +2,7 @@
 //! 数えた表。件数・決着の内訳の割合・費用と時間の中央値を出し、件数の少ない行は薄くする。企画と
 //! 期間で絞れる。費用の台帳と同じく、開いたときと「取り直す」でだけ取る。
 
+use crate::view::small::{change_fn, effect, memo};
 use std::collections::HashMap;
 
 use deck_api::{ProjectId, RunTallyQuery, RunTallyTable, Timestamp};
@@ -32,7 +33,7 @@ pub fn RunTallyPanel(
     let table = RwSignal::new(None::<Loaded>);
     let error = RwSignal::new(None::<String>);
     let latest = StoredValue::new(0_u64);
-    Effect::new(move |before: Option<(Option<ProjectId>, TallyPeriod)>| {
+    effect(move |before: Option<(Option<ProjectId>, TallyPeriod)>| {
         again.track();
         let picked = (project.get(), period.get());
         // 絞り方を替えたら前の表を消す。取れるまで（取れなかったときも）前の絞り方の数を残さない。
@@ -69,7 +70,7 @@ pub fn RunTallyPanel(
         picked
     });
     // 企画の選ぶ欄は名前の順。
-    let choices = Memo::new(move |_| {
+    let choices = memo(move |_| {
         names.with(|names| {
             let mut list: Vec<(ProjectId, String)> = names
                 .iter()
@@ -86,10 +87,10 @@ pub fn RunTallyPanel(
                 <SectionTitle>"実績表"</SectionTitle>
                 <select
                     aria-label="企画で絞る"
-                    on:change=move |ev| {
+                    on:change=change_fn(move |ev| {
                         let value = event_target_value(&ev);
                         project.set((!value.is_empty()).then_some(ProjectId(value)));
-                    }
+                    })
                 >
                     <option value="">"すべての企画"</option>
                     {move || choices
@@ -100,7 +101,7 @@ pub fn RunTallyPanel(
                 </select>
                 <select
                     aria-label="期間で絞る"
-                    on:change=move |ev| period.set(TallyPeriod::from_value(&event_target_value(&ev)))
+                    on:change=change_fn(move |ev| period.set(TallyPeriod::from_value(&event_target_value(&ev))))
                 >
                     {TallyPeriod::ALL
                         .map(|p| view! { <option value=p.value()>{p.label()}</option> })

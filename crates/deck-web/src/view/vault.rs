@@ -4,6 +4,7 @@
 //!
 //! 保存のときに他（SMB など）で書き換わっていたら、上書きせずに知らせ、エディタの本文は残す。
 
+use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use std::collections::BTreeSet;
 
 use deck_api::{
@@ -13,7 +14,6 @@ use deck_api::{
 use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::base::ClientError;
 use crate::client;
@@ -87,7 +87,7 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
     let works = route::works_href(&project);
     let project = StoredValue::new(project);
     let focus = StoredValue::new(track);
-    let name = Memo::new(move |_| {
+    let name = memo(move |_| {
         let project = project.get_value();
         shared
             .snapshot
@@ -99,7 +99,7 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
             .unwrap_or(project.0)
     });
     // 看板の順の、企画の Track（ID と題）。
-    let cards = Memo::new(move |_| {
+    let cards = memo(move |_| {
         let project = project.get_value();
         shared.snapshot.with(|s| {
             s.as_ref()
@@ -312,7 +312,7 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
     on_cleanup(move || {
         client::report_search(search_log.try_update_value(SearchTracker::finish).flatten());
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         let q = query.get().trim().to_owned();
         latest_query.set_value(q.clone());
         if q.is_empty() {
@@ -338,7 +338,7 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
     });
 
     // エディタを1度だけ作る。本文の変更と保存のキー（Ctrl/⌘+S）を受ける。
-    Effect::new(move |_| {
+    effect(move |_| {
         let Some(node) = host.get() else { return };
         if editor.with_value(Option::is_some) {
             return;
@@ -373,7 +373,7 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
 
     load_list();
 
-    let groups = Memo::new(move |_| {
+    let groups = memo(move |_| {
         let tracks: Vec<(TrackId, String)> = cards.with(|c| {
             c.iter()
                 .map(|c| (c.track.id.clone(), c.track.title.clone()))
@@ -384,7 +384,7 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
             _ => Vec::new(),
         })
     });
-    let rows = Memo::new(move |_| {
+    let rows = memo(move |_| {
         let collapsed = collapsed.get();
         list.with(|l| match l {
             Some(Ok(l)) => vault::tree_rows(l.entries.iter().map(|e| e.path.as_str()), &collapsed),
@@ -392,9 +392,9 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
         })
     });
     // 打つたびに変わる本文を含めないので、本文の変更では描き直さない。
-    let active = Memo::new(move |_| tabs.with(DocTabs::active_summary));
-    let active_path = Memo::new(move |_| tabs.with(|t| t.active.clone()));
-    let editing = Memo::new(move |_| active.with(|a| a.as_ref().is_some_and(TabSummary::editable)));
+    let active = memo(move |_| tabs.with(DocTabs::active_summary));
+    let active_path = memo(move |_| tabs.with(|t| t.active.clone()));
+    let editing = memo(move |_| active.with(|a| a.as_ref().is_some_and(TabSummary::editable)));
 
     let doc_button = move |path: String, label: String| {
         let on = {
@@ -409,7 +409,7 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                     class:on=on
                     title=path.clone()
                     data-ui="vault-doc"
-                    on:click=move |_| open_doc(path.clone())
+                    on:click=click_fn(move |_| open_doc(path.clone()))
                 >
                     {label}
                 </button>
@@ -432,10 +432,10 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                             type="button"
                             class="button vault-new"
                             data-ui="vault-new"
-                            on:click=move |_| {
+                            on:click=click_fn(move |_| {
                                 new_name.set(String::new());
                                 creating.set(Some(target.clone()));
-                            }
+                            })
                         >
                             "＋ 書類を作る"
                         </button>
@@ -454,10 +454,10 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                         placeholder="名前（フォルダは / で区切る）"
                         aria-label="新しい書類の名前"
                         prop:value=move || new_name.get()
-                        on:input=move |event| new_name.set(event_target_value(&event))
+                        on:input=change_fn(move |event| new_name.set(event_target_value(&event)))
                     />
                     <button type="submit" class="button primary">"作る"</button>
-                    <button type="button" class="button" on:click=move |_| creating.set(None)>"やめる"</button>
+                    <button type="button" class="button" on:click=click_fn(move |_| creating.set(None))>"やめる"</button>
                 </form>
             </Show>
         }
@@ -502,7 +502,7 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
             <select
                 class="vault-prefer"
                 aria-label="エディタの選び方"
-                on:change=move |event| {
+                on:change=change_fn(move |event| {
                     let value = event_target_value(&event);
                     store_editor(&value);
                     prefer.set(value);
@@ -511,7 +511,7 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                     } else {
                         message.set(Some("保存してから再読み込みすると、エディタが替わります".to_owned()));
                     }
-                }
+                })
             >
                 <option value="auto" selected=move || prefer.get() == "auto">"自動（スマホは簡易）"</option>
                 <option value="monaco" selected=move || prefer.get() == "monaco">"VS Code 風"</option>
@@ -526,7 +526,7 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                     placeholder="書類を検索（本文とパス）"
                     aria-label="書類を検索"
                     prop:value=move || query.get()
-                    on:input=move |event| query.set(event_target_value(&event))
+                    on:input=change_fn(move |event| query.set(event_target_value(&event)))
                 />
                 <div class="vault-switch" role="tablist" aria-label="並べ方">
                     <button
@@ -534,7 +534,7 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                         role="tab"
                         class:on=move || side.get() == Side::Tracks
                         aria-selected=move || (side.get() == Side::Tracks).to_string()
-                        on:click=move |_| side.set(Side::Tracks)
+                        on:click=click_fn(move |_| side.set(Side::Tracks))
                     >
                         "Track ごと"
                     </button>
@@ -543,7 +543,7 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                         role="tab"
                         class:on=move || side.get() == Side::Folders
                         aria-selected=move || (side.get() == Side::Folders).to_string()
-                        on:click=move |_| side.set(Side::Folders)
+                        on:click=click_fn(move |_| side.set(Side::Folders))
                     >
                         "フォルダ"
                     </button>
@@ -568,12 +568,12 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                                                 <button
                                                     type="button"
                                                     class="vault-doc"
-                                                    on:click=move |_| {
+                                                    on:click=click_fn(move |_| {
                                                         client::report_search(
                                                             search_log.try_update_value(|t| t.open(rank)).flatten(),
                                                         );
                                                         open_doc(path.clone());
-                                                    }
+                                                    })
                                                 >
                                                     <span class="vault-hit-path">{hit.path}</span>
                                                     {hit.snippet.map(|s| view! { <span class="weak vault-snippet">{s}</span> })}
@@ -619,11 +619,11 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                                                             type="button"
                                                             class="vault-folder"
                                                             style=indent
-                                                            on:click=move |_| collapsed.update(|c| {
+                                                            on:click=click_fn(move |_| collapsed.update(|c| {
                                                                 if !c.remove(&path) {
                                                                     c.insert(path.clone());
                                                                 }
-                                                            })
+                                                            }))
                                                         >
                                                             {move || if open() { "▾ " } else { "▸ " }}
                                                             {row.name}
@@ -645,7 +645,7 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                                                             class:on=on
                                                             style=indent
                                                             title=path.clone()
-                                                            on:click=move |_| open_doc(path.clone())
+                                                            on:click=click_fn(move |_| open_doc(path.clone()))
                                                         >
                                                             {row.name}
                                                         </button>
@@ -681,13 +681,13 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                             let close_path = path.clone();
                             view! {
                                 <span class="vault-tab" class:on=on.clone() role="tab" aria-selected=move || on().to_string()>
-                                    <button type="button" class="vault-tab-name" title=path.clone() on:click=move |_| open_doc(open_path.clone())>
+                                    <button type="button" class="vault-tab-name" title=path.clone() on:click=click_fn(move |_| open_doc(open_path.clone()))>
                                         {vault::file_name(&path).to_owned()}
                                         <Show when=dirty.clone()>
                                             <i class="vault-dirty" title="保存していない変更"></i>
                                         </Show>
                                     </button>
-                                    <button type="button" class="vault-tab-close" aria-label="閉じる" on:click=move |_| close_tab(close_path.clone())>"×"</button>
+                                    <button type="button" class="vault-tab-close" aria-label="閉じる" on:click=click_fn(move |_| close_tab(close_path.clone()))>"×"</button>
                                 </span>
                             }
                         }
@@ -706,10 +706,10 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                             {if can_choose {
                                 view! {
                                     <div class="vault-conflict-actions">
-                                        <button type="button" class="button primary" on:click=move |_| keep_mine(mine.clone())>
+                                        <button type="button" class="button primary" on:click=click_fn(move |_| keep_mine(mine.clone()))>
                                             "自分の内容で上書きする"
                                         </button>
-                                        <button type="button" class="button" on:click=move |_| take_theirs(theirs.clone())>
+                                        <button type="button" class="button" on:click=click_fn(move |_| take_theirs(theirs.clone()))>
                                             "他の版を読み込む（自分の変更を捨てる）"
                                         </button>
                                     </div>
@@ -735,7 +735,7 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                             class="button primary"
                             data-ui="vault-save"
                             disabled=move || saving.get() || !active.with(|a| a.as_ref().is_some_and(|a| a.dirty))
-                            on:click=move |_| save()
+                            on:click=click_fn(move |_| save())
                         >
                             {move || if saving.get() { "保存中…" } else { "保存" }}
                         </button>
@@ -849,7 +849,7 @@ fn Related(
                                             let path = target.clone();
                                             view! {
                                                 <li>
-                                                    <button type="button" class="vault-doc" on:click=move |_| open.run(path.clone())>{target}</button>
+                                                    <button type="button" class="vault-doc" on:click=click_fn(move |_| open.run(path.clone()))>{target}</button>
                                                 </li>
                                             }
                                             .into_any()
@@ -875,7 +875,7 @@ fn Related(
                                         let path = link.path.clone();
                                         view! {
                                             <li>
-                                                <button type="button" class="vault-doc" on:click=move |_| open.run(path.clone())>
+                                                <button type="button" class="vault-doc" on:click=click_fn(move |_| open.run(path.clone()))>
                                                     {link.path}
                                                 </button>
                                                 <span class="weak vault-snippet">{link.context}</span>

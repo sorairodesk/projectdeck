@@ -2,9 +2,9 @@
 //! 道具を、窓口ごとに「読む・書く・外へ送る」と企画で決め、道具ごとに上書きする。変えた値は
 //! 「範囲を保存」で保存する。範囲の外の呼び出しは、サービスが実行せずに判断待ちに回す。
 
+use crate::view::small::{change_fn, click_fn, spawn_local};
 use deck_api::{McpCallServer, McpScopes, McpScopesView, McpToolKind};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::mcp_scopes::{self, Override, ToolRow};
@@ -73,7 +73,7 @@ pub fn McpScopesPanel() -> impl IntoView {
                 <button
                     type="button"
                     disabled=move || busy.get() || loaded.with(Option::is_none)
-                    on:click=save
+                    on:click=click_fn(save)
                 >
                     "範囲を保存"
                 </button>
@@ -107,11 +107,11 @@ fn server_view(
                             <input
                                 type="checkbox"
                                 prop:checked=move || draft.with(|d| mcp_scopes::server_scope(d, server).allow.contains(&kind))
-                                on:change=move |ev| {
+                                on:change=change_fn(move |ev| {
                                     let on = event_target_checked(&ev);
                                     draft.update(|d| mcp_scopes::set_kind(d, server, kind, on));
                                     changed();
-                                }
+                                })
                             />
                             {kind.label()}
                         </label>
@@ -123,11 +123,11 @@ fn server_view(
                 <input
                     type="text"
                     prop:value=move || draft.with(|d| mcp_scopes::projects_text(mcp_scopes::server_scope(d, server).projects.as_deref()))
-                    on:change=move |ev| {
+                    on:change=change_fn(move |ev| {
                         let text = event_target_value(&ev);
                         draft.update(|d| mcp_scopes::set_projects(d, server, &text));
                         changed();
-                    }
+                    })
                 />
             </label>
             <details>
@@ -177,11 +177,11 @@ fn tool_row(
                 <select
                     aria-label=format!("{tool} の決まり")
                     prop:value=choice.key()
-                    on:change=move |ev| {
+                    on:change=change_fn(move |ev| {
                         let choice = Override::of_key(&event_target_value(&ev));
                         name.with_value(|tool| draft.update(|d| mcp_scopes::set_override(d, server, tool, choice)));
                         changed();
-                    }
+                    })
                 >
                     {Override::ALL
                         .into_iter()

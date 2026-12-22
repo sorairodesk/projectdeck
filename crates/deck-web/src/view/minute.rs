@@ -2,9 +2,9 @@
 //!
 //! カードごとにタイマーを持たせないために、[`install`] で一度だけ作り、[`current`] で読む。
 
+use crate::view::small::spawn_local;
 use deck_api::Timestamp;
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::browser;
 use crate::client;

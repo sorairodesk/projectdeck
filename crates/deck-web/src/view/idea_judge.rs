@@ -5,6 +5,7 @@
 //! - 要相談は、番号つきの問いに選択肢（先頭がおすすめ）か自由な文で答え、まとめて Issue のコメントに書く。
 //! - AI の文は Markdown にせず、そのままの文として出す。
 
+use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +17,6 @@ use deck_api::{
 use leptos::prelude::*;
 use leptos::wasm_bindgen::JsCast;
 use leptos::web_sys;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::base::RetryKey;
 use crate::cards;
@@ -54,7 +54,7 @@ pub fn IdeaJudgeEntry(shared: Shared, project: String) -> impl IntoView {
             data-ui="idea-judge-open"
             node_ref=entry
             title="AI が Idea をまとめて読み、Todo に上げるかの勧めを並べる"
-            on:click=move |_| open.set(true)
+            on:click=click_fn(move |_| open.set(true))
         >
             "まとめて判定"
         </button>
@@ -104,7 +104,7 @@ fn IdeaJudge(shared: Shared, project: ProjectId, close: Callback<()>) -> impl In
     };
     let slides = {
         let project = project.0.clone();
-        Memo::new(move |_| {
+        memo(move |_| {
             shared.snapshot.with(|s| {
                 s.as_ref()
                     .map(|s| cards::idea_slides(s, &project))
@@ -202,7 +202,7 @@ fn IdeaJudge(shared: Shared, project: ProjectId, close: Callback<()>) -> impl In
 
     let dialog = NodeRef::<leptos::html::Div>::new();
     // 開いたら、画面にフォーカスを移す。
-    Effect::new(move |_| {
+    effect(move |_| {
         if let Some(el) = dialog.get() {
             let _ = el.focus();
         }
@@ -236,7 +236,7 @@ fn IdeaJudge(shared: Shared, project: ProjectId, close: Callback<()>) -> impl In
         >
             <div class="idea-judge-head">
                 <strong>"Idea をまとめて判定する"</strong>
-                <button type="button" data-ui="idea-judge-close" on:click=move |_| close.run(())>"閉じる"</button>
+                <button type="button" data-ui="idea-judge-close" on:click=click_fn(move |_| close.run(()))>"閉じる"</button>
             </div>
             <p class="hint">
                 "AI が Issue を読み、Todo に上げるかの勧めと理由を出す。押したときだけ動き、読むのは新しい Idea と中身の変わった Idea だけ。勧めだけでは何も変わらない。保留中と Issue のない Idea は出さない"
@@ -247,7 +247,7 @@ fn IdeaJudge(shared: Shared, project: ProjectId, close: Callback<()>) -> impl In
                     class="primary"
                     data-ui="idea-judge-start"
                     disabled=move || panel.busy.get() || running() || panel.list.with(Option::is_none)
-                    on:click=start
+                    on:click=click_fn(start)
                 >
                     {move || match panel.list.with(|l| l.as_ref().map_or(0, |l| l.waiting)) {
                         0 => "変わったものがないか確かめる".to_owned(),
@@ -289,7 +289,7 @@ fn VerdictSection(
     verdict: IdeaVerdict,
     watch: Callback<()>,
 ) -> impl IntoView {
-    let rows = Memo::new(move |_| {
+    let rows = memo(move |_| {
         slides.with(|slides| {
             panel.list.with(|list| {
                 list.as_ref()
@@ -299,7 +299,7 @@ fn VerdictSection(
         })
     });
     // 節の行が全部なくなるか初めて出るときだけ作り直し、開け閉めと書きかけの答えを残す。
-    let shown = Memo::new(move |_| rows.with(|rows| !rows.is_empty()));
+    let shown = memo(move |_| rows.with(|rows| !rows.is_empty()));
     let select_all = move |_| {
         let ids = rows.with_untracked(|rows| {
             rows.iter()
@@ -329,7 +329,7 @@ fn VerdictSection(
                     </summary>
                     {(verdict == IdeaVerdict::Adopt).then(|| view! {
                         <div class="actions">
-                            <button type="button" data-ui="idea-judge-select-all" on:click=select_all>"上げる勧めを全部選ぶ"</button>
+                            <button type="button" data-ui="idea-judge-select-all" on:click=click_fn(select_all)>"上げる勧めを全部選ぶ"</button>
                         </div>
                     })}
                     <ol class="idea-judge-rows">
@@ -407,7 +407,7 @@ fn JudgedIdea(panel: Panel, row: JudgedRow) -> impl IntoView {
             })}
             {body}
             <label class="check">
-                <input type="checkbox" prop:checked=checked on:change=pick />
+                <input type="checkbox" prop:checked=checked on:change=change_fn(pick) />
                 "Todo に上げる"
             </label>
             {triage.map(|reason| view! { <IdeaTriagePanel track=id held_until=None first_reason=reason /> })}
@@ -463,7 +463,7 @@ fn AnswerForm(panel: Panel, id: String, question: String, options: Vec<String>) 
                                 type="radio"
                                 name=format!("idea-judge-{id}")
                                 prop:checked=chosen
-                                on:change=choose
+                                on:change=change_fn(choose)
                             />
                             {text}
                         </label>
@@ -478,7 +478,7 @@ fn AnswerForm(panel: Panel, id: String, question: String, options: Vec<String>) 
                 aria-label=label
                 data-ui="idea-judge-note"
                 prop:value=note
-                on:input=write
+                on:input=change_fn(write)
             ></textarea>
         </fieldset>
     }
@@ -487,9 +487,8 @@ fn AnswerForm(panel: Panel, id: String, question: String, options: Vec<String>) 
 /// 要相談の答えを、おすすめで埋めるボタンと、まとめて送るボタン。
 #[component]
 fn SendAnswers(panel: Panel, rows: Memo<Vec<JudgedRow>>, watch: Callback<()>) -> impl IntoView {
-    let ready = Memo::new(move |_| {
-        rows.with(|rows| panel.drafts.with(|drafts| ready_answers(rows, drafts)))
-    });
+    let ready =
+        memo(move |_| rows.with(|rows| panel.drafts.with(|drafts| ready_answers(rows, drafts))));
     let recommend = move |_| {
         rows.with_untracked(|rows| {
             panel
@@ -559,7 +558,7 @@ fn SendAnswers(panel: Panel, rows: Memo<Vec<JudgedRow>>, watch: Callback<()>) ->
     };
     view! {
         <div class="actions" data-ui="idea-judge-answers">
-            <button type="button" data-ui="idea-judge-recommend" disabled=move || panel.busy.get() on:click=recommend>
+            <button type="button" data-ui="idea-judge-recommend" disabled=move || panel.busy.get() on:click=click_fn(recommend)>
                 "残りはおすすめを選ぶ"
             </button>
             <button
@@ -567,7 +566,7 @@ fn SendAnswers(panel: Panel, rows: Memo<Vec<JudgedRow>>, watch: Callback<()>) ->
                 class="primary"
                 data-ui="idea-judge-send"
                 disabled=move || panel.busy.get() || ready.with(Vec::is_empty)
-                on:click=send
+                on:click=click_fn(send)
             >
                 {move || match ready.with(Vec::len) {
                     0 => "答えを Issue に書く".to_owned(),
@@ -583,7 +582,7 @@ fn SendAnswers(panel: Panel, rows: Memo<Vec<JudgedRow>>, watch: Callback<()>) ->
 #[component]
 fn AdoptSelected(panel: Panel, slides: Memo<Vec<cards::IdeaSlide>>) -> impl IntoView {
     // 看板の Idea の列に残っているものだけを数える。
-    let picked = Memo::new(move |_| {
+    let picked = memo(move |_| {
         slides.with(|slides| {
             panel.selected.with(|selected| {
                 slides
@@ -634,7 +633,7 @@ fn AdoptSelected(panel: Panel, slides: Memo<Vec<cards::IdeaSlide>>) -> impl Into
                 class="primary"
                 data-ui="idea-judge-adopt"
                 disabled=move || panel.busy.get() || picked.with(Vec::is_empty)
-                on:click=adopt
+                on:click=click_fn(adopt)
             >
                 {move || match picked.with(Vec::len) {
                     0 => "選んだ Idea を Todo に上げる".to_owned(),

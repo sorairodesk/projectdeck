@@ -7,9 +7,9 @@
 //! チェックポイントから会話ごと分けて別の案を試す「ここから分ける」は、まだない（サービスの
 //! `service/checkpoints.rs` の先頭の説明）。
 
+use crate::view::small::{For, change_fn, click_fn, effect, memo, spawn_local};
 use deck_api::{Checkpoint, CheckpointList, SessionId, SessionState};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::cards;
 use crate::checkpoint::{
@@ -78,7 +78,7 @@ pub fn SessionCheckpointsView(
         });
     };
     load();
-    Effect::new(move |before: Option<bool>| {
+    effect(move |before: Option<bool>| {
         let now = shown.try_get().unwrap_or(false);
         if now && before == Some(false) {
             load();
@@ -178,7 +178,7 @@ pub fn SessionCheckpointsView(
         });
     };
 
-    let blocked = Memo::new(move |_| restore_blocked(state.get()));
+    let blocked = memo(move |_| restore_blocked(state.get()));
 
     view! {
         <section class="checkpoint-view" aria-label="チェックポイント">
@@ -191,7 +191,7 @@ pub fn SessionCheckpointsView(
                         maxlength=deck_api::MAX_CHECKPOINT_LABEL_CHARS.to_string()
                         placeholder="例：テストが通った"
                         prop:value=move || label.get()
-                        on:input=move |ev| { label.try_set(event_target_value(&ev)); }
+                        on:input=change_fn(move |ev| { label.try_set(event_target_value(&ev)); })
                     />
                 </label>
                 <button type="submit" class="primary" disabled=move || working.get()>
@@ -204,7 +204,7 @@ pub fn SessionCheckpointsView(
             {move || blocked.get().map(|m| view! { <p class="hint">{m}</p> })}
             <div class="checkpoint-head">
                 <p class="weak">{move || list.with(|l| l.as_ref().map(|l| count_text(l.checkpoints.len(), l.max_checkpoints)))}</p>
-                <button type="button" disabled=move || loading.get() on:click=move |_| load()>
+                <button type="button" disabled=move || loading.get() on:click=click_fn(move |_| load())>
                     {move || if loading.get() { "取得中…" } else { "取り直す" }}
                 </button>
             </div>
@@ -240,7 +240,7 @@ pub fn SessionCheckpointsView(
                                     type="button"
                                     aria-label=label
                                     disabled=move || working.get() || blocked.get().is_some()
-                                    on:click=move |_| restore(target.clone())
+                                    on:click=click_fn(move |_| restore(target.clone()))
                                 >
                                     "ここへ戻す"
                                 </button>

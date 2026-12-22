@@ -4,9 +4,9 @@
 //!
 //! WASM の予算（#149）に収めるため、欄は1つの部品（[`FormText`]）にまとめ、`Show` を使わずに組む。
 
+use crate::view::small::{change_fn, click_fn, spawn_local};
 use deck_api::{McpImportSource, McpServer, McpServerList, McpTransport};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::mcp_servers::{self, ImportForm, ServerForm};
@@ -196,14 +196,14 @@ pub fn McpServersPanel() -> impl IntoView {
                             <button
                                 type="button"
                                 disabled=move || panel.list.with(Option::is_none)
-                                on:click=move |_| panel.form.set(Some(ServerForm::default()))
+                                on:click=click_fn(move |_| panel.form.set(Some(ServerForm::default())))
                             >
                                 "サーバーを足す"
                             </button>
                             <button
                                 type="button"
                                 disabled=move || panel.list.with(Option::is_none)
-                                on:click=move |_| panel.import.set(Some(ImportForm::default()))
+                                on:click=click_fn(move |_| panel.import.set(Some(ImportForm::default())))
                             >
                                 "ほかの道具から取り込む"
                             </button>
@@ -248,14 +248,14 @@ fn row(panel: Panel, server: McpServer) -> impl IntoView {
                 <button
                     type="button"
                     disabled=move || panel.busy.with(Option::is_some)
-                    on:click=move |_| panel.run(Act::Test, name.get_value())
+                    on:click=click_fn(move |_| panel.run(Act::Test, name.get_value()))
                 >
                     "つながるか試す"
                 </button>
                 <button
                     type="button"
                     disabled=move || panel.busy.with(Option::is_some)
-                    on:click=move |_| panel.form.set(Some(edit.clone()))
+                    on:click=click_fn(move |_| panel.form.set(Some(edit.clone())))
                 >
                     "直す"
                 </button>
@@ -263,13 +263,13 @@ fn row(panel: Panel, server: McpServer) -> impl IntoView {
                     type="button"
                     class:danger=confirming
                     disabled=move || panel.busy.with(Option::is_some)
-                    on:click=move |_| {
+                    on:click=click_fn(move |_| {
                         if confirming() {
                             panel.run(Act::Delete, name.get_value());
                         } else {
                             panel.confirm.set(Some(name.get_value()));
                         }
-                    }
+                    })
                 >
                     {move || if confirming() { "もう一度押すと消します" } else { "消す" }}
                 </button>
@@ -295,7 +295,7 @@ fn form_view(panel: Panel) -> impl IntoView {
                 <span>"つなぎ方"</span>
                 <select
                     prop:value=move || if stdio() { "stdio" } else { "http" }
-                    on:change=move |ev| {
+                    on:change=change_fn(move |ev| {
                         let transport = if event_target_value(&ev) == "http" {
                             McpTransport::Http
                         } else {
@@ -306,7 +306,7 @@ fn form_view(panel: Panel) -> impl IntoView {
                                 f.transport = transport;
                             }
                         });
-                    }
+                    })
                 >
                     <option value="stdio">{mcp_servers::transport_label(McpTransport::Stdio)}</option>
                     <option value="http">{mcp_servers::transport_label(McpTransport::Http)}</option>
@@ -326,14 +326,14 @@ fn form_view(panel: Panel) -> impl IntoView {
                     type="button"
                     class="primary"
                     disabled=move || panel.busy.with(Option::is_some)
-                    on:click=move |_| panel.save()
+                    on:click=click_fn(move |_| panel.save())
                 >
                     "保存"
                 </button>
                 <button
                     type="button"
                     disabled=move || panel.busy.with(Option::is_some)
-                    on:click=move |_| form.set(None)
+                    on:click=click_fn(move |_| form.set(None))
                 >
                     "やめる"
                 </button>
@@ -362,10 +362,10 @@ fn FormText(
         });
     };
     let control = if kind == "lines" {
-        view! { <textarea class="draft-text" rows="3" aria-label=label prop:value=value on:input=input></textarea> }
+        view! { <textarea class="draft-text" rows="3" aria-label=label prop:value=value on:input=change_fn(input)></textarea> }
             .into_any()
     } else {
-        view! { <input type=kind class="draft-text" aria-label=label prop:value=value on:input=input /> }.into_any()
+        view! { <input type=kind class="draft-text" aria-label=label prop:value=value on:input=change_fn(input) /> }.into_any()
     };
     view! {
         <label class="field">
@@ -396,14 +396,14 @@ fn import_view(panel: Panel) -> impl IntoView {
                 <span>"読む元"</span>
                 <select
                     prop:value=move || if pasted() { "pasted" } else { "claude_code" }
-                    on:change=move |ev| {
+                    on:change=change_fn(move |ev| {
                         let source = if event_target_value(&ev) == "claude_code" {
                             McpImportSource::ClaudeCode
                         } else {
                             McpImportSource::Pasted
                         };
                         change(&|f| f.source = source);
-                    }
+                    })
                 >
                     <option value="pasted">"設定を貼る"</option>
                     <option value="claude_code">"サービスの PC の Claude Code"</option>
@@ -416,10 +416,10 @@ fn import_view(panel: Panel) -> impl IntoView {
                     rows="6"
                     aria-label="設定（JSON）"
                     prop:value=move || import.with(|f| f.as_ref().map(|f| f.text.clone()).unwrap_or_default())
-                    on:input=move |ev| {
+                    on:input=change_fn(move |ev| {
                         let text = event_target_value(&ev);
                         change(&|f| f.text = text.clone());
-                    }
+                    })
                 ></textarea>
                 <span class="hint">
                     "Claude Desktop は claude_desktop_config.json（Mac は ~/Library/Application Support/Claude/、Windows は %APPDATA%\\Claude\\）を、そのまま貼れます。.mcp.json・Cursor・VS Code の mcp.json も読めます。"
@@ -441,11 +441,11 @@ fn import_view(panel: Panel) -> impl IntoView {
                                         type="checkbox"
                                         disabled=blocked
                                         prop:checked=move || import.with(|f| f.as_ref().is_some_and(|f| key.with_value(|k| f.chosen.contains(k))))
-                                        on:change=move |_| import.update(|f| {
+                                        on:change=change_fn(move |_| import.update(|f| {
                                             if let Some(f) = f {
                                                 key.with_value(|k| f.toggle(k));
                                             }
-                                        })
+                                        }))
                                     />
                                     <strong>{candidate.name}</strong>
                                 </label>
@@ -459,7 +459,7 @@ fn import_view(panel: Panel) -> impl IntoView {
                 <button
                     type="button"
                     disabled=move || panel.busy.with(Option::is_some)
-                    on:click=move |_| panel.import(false)
+                    on:click=click_fn(move |_| panel.import(false))
                 >
                     "候補を読む"
                 </button>
@@ -467,14 +467,14 @@ fn import_view(panel: Panel) -> impl IntoView {
                     type="button"
                     class="primary"
                     disabled=move || panel.busy.with(Option::is_some) || import.with(|f| f.as_ref().is_none_or(|f| f.chosen.is_empty()))
-                    on:click=move |_| panel.import(true)
+                    on:click=click_fn(move |_| panel.import(true))
                 >
                     "選んだものを取り込む"
                 </button>
                 <button
                     type="button"
                     disabled=move || panel.busy.with(Option::is_some)
-                    on:click=move |_| import.set(None)
+                    on:click=click_fn(move |_| import.set(None))
                 >
                     "やめる"
                 </button>

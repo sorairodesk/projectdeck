@@ -8,6 +8,7 @@
 //! ボタンからは入らず、Alt+Shift+P だけで出入りする。WASM を分けるビルドでは別の WASM に置き、
 //! 最初の画面を出したあとに読んで取り付ける（#520）。
 
+use crate::view::small::{Show, click_fn, effect};
 use deck_api::ProjectId;
 use deck_pick::{Options, Picker};
 use leptos::prelude::*;
@@ -104,7 +105,7 @@ pub fn PickButton(pick: Pick) -> impl IntoView {
                 title="画面の要素を選んで、bot との会話に引用する"
                 data-pick-ignore=""
                 data-ui="quote-start"
-                on:click=on
+                on:click=click_fn(on)
             >
                 <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
                     <circle cx="10" cy="10" r="6.5" />
@@ -120,13 +121,13 @@ pub fn PickButton(pick: Pick) -> impl IntoView {
 #[component]
 pub fn PickHost(shared: Shared, page: RwSignal<Page>, pick: Pick) -> impl IntoView {
     // 照準のボタンを出すかを、いま見ている画面の企画で決める。
-    Effect::new(move |_| {
+    effect(move |_| {
         let project = page.with(|page| page.project().cloned());
         pick.project.set(project);
     });
     let host = NodeRef::<leptos::html::Div>::new();
     let mounting = StoredValue::new(false);
-    Effect::new(move |_| {
+    effect(move |_| {
         let Some(element) = host.get() else {
             return;
         };

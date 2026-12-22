@@ -4,10 +4,10 @@
 //! 全体の流れは最初のページを取ってストリームで届いた行を足す。省通信の間は取り直さない。
 //! 畳んだことはブラウザに覚える。
 
+use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use deck_api::{AttentionId, AttentionItem};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast as _;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::sync::Shared;
 use crate::timeline::Timeline;
@@ -98,7 +98,7 @@ fn RailToggle(state: RailState) -> impl IntoView {
             aria-label=label
             aria-expanded=move || (!hidden.get()).to_string()
             data-ui=move || if hidden.get() { "side-rail-open" } else { "side-rail-close" }
-            on:click=move |_| state.set_hidden(!hidden.get_untracked())
+            on:click=click_fn(move |_| state.set_hidden(!hidden.get_untracked()))
         >
             {sidebar_icon()}
         </button>
@@ -109,7 +109,7 @@ fn RailToggle(state: RailState) -> impl IntoView {
 /// 開いて回答の欄が出たら「見た」と知らせ、この欄に焦点があれば判断待ちの画面と同じキーで答えられる。
 #[component]
 pub fn RailAttention(shared: Shared) -> impl IntoView {
-    let items = Memo::new(move |_| {
+    let items = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref().map(|s| {
                 snoozing::shown(s)
@@ -129,7 +129,7 @@ pub fn RailAttention(shared: Shared) -> impl IntoView {
                 .unwrap_or_default()
         })
     };
-    let ids = Memo::new(move |_| {
+    let ids = memo(move |_| {
         shown()
             .into_iter()
             .map(|(item, _)| item.id)
@@ -137,7 +137,7 @@ pub fn RailAttention(shared: Shared) -> impl IntoView {
     });
     let section = NodeRef::<leptos::html::Section>::new();
     // 開いている1件。欄の外へ押し出されたもの（後から急ぐものが来た）は、開いていないものとして扱う。
-    let opened = Memo::new(move |_| open.get().filter(|id| ids.with(|ids| ids.contains(id))));
+    let opened = memo(move |_| open.get().filter(|id| ids.with(|ids| ids.contains(id))));
     // 中身（回答の欄）は開いたときだけ出る。正式パックの提示版を取っている間は、どれもまだない。
     watch_seen(
         opened,
@@ -180,7 +180,7 @@ pub fn RailAttention(shared: Shared) -> impl IntoView {
             }
         });
     };
-    Effect::new(move |_| {
+    effect(move |_| {
         let list = ids.get();
         let Some((_, index)) = focused
             .try_update_value(|focused| focused.take_if(|(id, _)| !list.contains(id)))
@@ -356,7 +356,7 @@ fn RailAsk(
                 aria-expanded=move || on().to_string()
                 data-ui="side-rail-ask"
                 data-ui-key=key
-                on:click=toggle
+                on:click=click_fn(toggle)
             >
                 <span class="weak">{meta}</span>
                 <span class="attention-ask">{label}</span>
@@ -374,8 +374,8 @@ fn RailTimeline(shared: Shared) -> impl IntoView {
     let list = RwSignal::new(None::<Timeline>);
     let error = RwSignal::new(None::<String>);
     let loaded = RwSignal::new(0_u32);
-    let generation = Memo::new(move |_| live.with(|live| live.generation));
-    let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
+    let generation = memo(move |_| live.with(|live| live.generation));
+    let saver = memo(move |_| shared.mode.get().mode.is_saver());
 
     let load_first = move || {
         let wanted = live.with_untracked(|live| live.generation);
@@ -396,7 +396,7 @@ fn RailTimeline(shared: Shared) -> impl IntoView {
             }
         });
     };
-    Effect::new(move |_| {
+    effect(move |_| {
         let current = generation.get();
         if current == 0 || current == loaded.get_untracked() {
             return;
@@ -407,7 +407,7 @@ fn RailTimeline(shared: Shared) -> impl IntoView {
         }
         load_first();
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         live.with(|live| {
             list.update(|list| {
                 if let Some(list) = list {

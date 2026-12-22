@@ -1,8 +1,8 @@
 //! 企画のスレッドの一覧。
 
+use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
 use deck_api::{ProjectId, ThreadListItem, ThreadRoute};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::base::RetryKey;
 use crate::client;
@@ -18,7 +18,7 @@ use crate::view::unread::{self as reads, NewMark};
 
 #[component]
 pub fn ThreadListPage(shared: Shared, project: ProjectId) -> impl IntoView {
-    let name = Memo::new({
+    let name = memo({
         let project = project.clone();
         move |_| {
             shared.snapshot.with(|snapshot| {
@@ -173,7 +173,7 @@ fn NewThread(project: ProjectId) -> impl IntoView {
             when=move || open.get()
             fallback=move || view! {
                 <div class="actions new-thread-open">
-                    <button type="button" on:click=move |_| open.set(true)>"＋ スレッドを作る"</button>
+                    <button type="button" on:click=click_fn(move |_| open.set(true))>"＋ スレッドを作る"</button>
                 </div>
             }
         >
@@ -185,7 +185,7 @@ fn NewThread(project: ProjectId) -> impl IntoView {
                     aria-label="スレッドの題名"
                     required
                     prop:value=move || title.get()
-                    on:input=move |ev| title.set(event_target_value(&ev))
+                    on:input=change_fn(move |ev| title.set(event_target_value(&ev)))
                 />
                 <textarea
                     class="draft-text"
@@ -193,11 +193,11 @@ fn NewThread(project: ProjectId) -> impl IntoView {
                     placeholder="最初の投稿（なくてもよい）"
                     aria-label="スレッドの最初の投稿"
                     prop:value=move || body.get()
-                    on:input=move |ev| body.set(event_target_value(&ev))
+                    on:input=change_fn(move |ev| body.set(event_target_value(&ev)))
                 ></textarea>
                 <div class="actions">
                     <button type="submit" class="primary" disabled=move || !can_create()>"作って開く"</button>
-                    <button type="button" disabled=move || busy.get() on:click=move |_| open.set(false)>"やめる"</button>
+                    <button type="button" disabled=move || busy.get() on:click=click_fn(move |_| open.set(false))>"やめる"</button>
                 </div>
                 <p class="hint">"作ったスレッドの下の欄から、Claude に相談するか返信だけを残すかを選べます。"</p>
                 {move || error.get().map(|message| view! { <Notice kind=NoticeKind::Error>{message}</Notice> })}

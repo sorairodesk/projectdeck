@@ -3,10 +3,10 @@
 //! 題は飾りのない文字で出し、リンク先は GitHub の PR だけにする。取り込む操作は、起きることを出して
 //! 確かめてから行う。
 
+use crate::view::small::{click_fn, memo, spawn_local};
 use deck_api::{ExternalPrList, GitHubItem, IdempotencyKey, ProjectId};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast as _;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::external_prs::{self as logic, Row};
@@ -121,7 +121,7 @@ pub fn ExternalPrBand(shared: Shared, project: ProjectId) -> impl IntoView {
     };
     let minute = minute::current(shared.clock_skew);
     // 通信量を抑えるモードでは進めない（取るのは、看板を開いたときと取り込んだあとだけ）。
-    let turn = Memo::new(move |last: Option<&i64>| {
+    let turn = memo(move |last: Option<&i64>| {
         if shared.mode.get().mode.is_saver() {
             last.copied().unwrap_or(0)
         } else {
@@ -135,7 +135,7 @@ pub fn ExternalPrBand(shared: Shared, project: ProjectId) -> impl IntoView {
         band.project
             .with_value(|p| client::fetch_external_prs(p.clone()))
     });
-    let rows = Memo::new(move |_| {
+    let rows = memo(move |_| {
         loaded.data.with(|list| {
             shared.snapshot.with(|state| match (list, state) {
                 (Some(list), Some(state)) => logic::rows(list, state),
@@ -180,7 +180,7 @@ pub fn ExternalPrBand(shared: Shared, project: ProjectId) -> impl IntoView {
                     type="button"
                     class="queue-band-head"
                     aria-expanded=opened.to_string()
-                    on:click=move |_| open.update(|o| *o = !*o)
+                    on:click=click_fn(move |_| open.update(|o| *o = !*o))
                 >
                     <span class="queue-band-title">{heading}</span>
                     <span class="queue-band-open">{if opened { "閉じる" } else { "開く" }}</span>
@@ -239,7 +239,7 @@ fn external_row(band: Band, row: Row) -> impl IntoView {
                     type="button"
                     aria-label=format!("#{number}：{label}")
                     disabled=busy
-                    on:click=move |_| band.press(key.clone(), pr.clone(), press)
+                    on:click=click_fn(move |_| band.press(key.clone(), pr.clone(), press))
                 >
                     {label}
                 </button>

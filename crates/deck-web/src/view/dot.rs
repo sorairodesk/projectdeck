@@ -5,6 +5,7 @@
 
 pub(crate) mod ask;
 
+use crate::view::small::{Show, click_fn, effect, memo};
 use deck_api::{AttentionItem, CoordinatorList, DotProgressKind, DotReport, ProjectId};
 use leptos::prelude::*;
 
@@ -35,7 +36,7 @@ fn ask_line(shared: Shared, item: &AttentionItem) -> String {
 #[component]
 pub fn DotPanel(shared: Shared, project: ProjectId) -> impl IntoView {
     let coordinators: Loaded<CoordinatorList> = load(client::fetch_coordinators);
-    let who = Memo::new({
+    let who = memo({
         let project = project.clone();
         move |_| {
             coordinators.data.with(|list| {
@@ -47,7 +48,7 @@ pub fn DotPanel(shared: Shared, project: ProjectId) -> impl IntoView {
         }
     });
     // スナップショットにある判断待ち。報告の中身には使わず、変わったら報告を取り直すきっかけにする。
-    let asks = Memo::new({
+    let asks = memo({
         let project = project.clone();
         move |_| {
             shared.snapshot.with(|s| {
@@ -63,9 +64,9 @@ pub fn DotPanel(shared: Shared, project: ProjectId) -> impl IntoView {
             })
         }
     });
-    let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
+    let saver = memo(move |_| shared.mode.get().mode.is_saver());
     // 出来事が届くたびに変わる値。引き継ぎも判断待ちも出来事になるので、報告を取り直すきっかけにする。
-    let pulse = Memo::new(move |_| {
+    let pulse = memo(move |_| {
         shared
             .timeline
             .with(|live| (live.generation, live.entries.len()))
@@ -83,7 +84,7 @@ pub fn DotPanel(shared: Shared, project: ProjectId) -> impl IntoView {
         }
     });
     let dot = route::dot_href(&project);
-    let who_label = Memo::new(move |_| match who.get() {
+    let who_label = memo(move |_| match who.get() {
         Some(Some((name, _))) => format!("bot を開く（{name}）"),
         _ => "bot を開く".to_owned(),
     });
@@ -178,7 +179,7 @@ pub fn DotPanel(shared: Shared, project: ProjectId) -> impl IntoView {
 /// dot の画面。会話だけを置く。チャンネルとスレッドの形では、会話を置き換える。
 #[component]
 pub fn DotPage(shared: Shared, project: ProjectId, pick: Pick) -> impl IntoView {
-    let name = Memo::new({
+    let name = memo({
         let project = project.clone();
         move |_| {
             shared.snapshot.with(|s| {
@@ -199,7 +200,7 @@ pub fn DotPage(shared: Shared, project: ProjectId, pick: Pick) -> impl IntoView 
     let chat_front = RwSignal::new(true);
     let width = RwSignal::new(50_u32);
     let start = RwSignal::new(route::works_href(&project));
-    Effect::new(move |_| {
+    effect(move |_| {
         if let Some(requested) = pick.take_request() {
             if !pane_open.get_untracked() {
                 start.set(requested);
@@ -209,7 +210,7 @@ pub fn DotPage(shared: Shared, project: ProjectId, pick: Pick) -> impl IntoView 
         }
     });
     // 欄を閉じたとき・画面を離れたときは、選ぶのを終える（照準のボタンの押した状態も戻す）。
-    Effect::new(move |_| {
+    effect(move |_| {
         if !pane_open.get() {
             pick.picking.set(false);
         }
@@ -217,7 +218,7 @@ pub fn DotPage(shared: Shared, project: ProjectId, pick: Pick) -> impl IntoView 
     on_cleanup(move || {
         pick.picking.try_set(false);
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         if pane_open.get() {
             chat_front.set(false);
         } else {
@@ -237,7 +238,7 @@ pub fn DotPage(shared: Shared, project: ProjectId, pick: Pick) -> impl IntoView 
         >
             <div class="dot-main">
                 <Show when=move || pane_open.get()>
-                    <button type="button" class="button quote-to-pane" on:click=move |_| chat_front.set(false)>
+                    <button type="button" class="button quote-to-pane" on:click=click_fn(move |_| chat_front.set(false))>
                         "画面へ →"
                     </button>
                 </Show>

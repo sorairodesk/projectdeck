@@ -1,8 +1,8 @@
 //! Deck の下の層：企画の作業を列に並べた看板（deck-ui の `works_header` と `works_board`）。
 
+use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use deck_api::{Column, MeasurementTarget, ProjectId, Tag, TrackId};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::agent_list;
 use crate::base::Connection;
@@ -48,7 +48,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     TimeUseIndex::provide(project.clone());
     // 作業の詳細の「場所」が使う、企画の Track の worktree・ブランチ・PR（#488）。欄を開いたときに読む。
     PlacesIndex::provide(project.clone());
-    let show_icon = Memo::new(move |_| !mode.get().mode.is_saver());
+    let show_icon = memo(move |_| !mode.get().mode.is_saver());
     let show_more = RwSignal::new(false);
     // スマホ幅で開いている列（1つまで）。はじめは WIP を開き、見出しを押して畳むと `None`。
     let picked = RwSignal::new(Some(Column::InProgress));
@@ -82,7 +82,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     });
     on_cleanup(move || resize.remove());
     let narrow = Signal::from(narrow_now);
-    Effect::new(move |previous: Option<()>| {
+    effect(move |previous: Option<()>| {
         let open = bot_open.get();
         if previous.is_none() {
             return;
@@ -93,7 +93,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
             browser::store_bot_pane_open(open);
         }
     });
-    let summary = Memo::new({
+    let summary = memo({
         let project = project.clone();
         move |_| {
             snapshot.with(|s| {
@@ -118,9 +118,9 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
             })
         }
     });
-    let loaded = Memo::new(move |_| snapshot.with(Option::is_some));
+    let loaded = memo(move |_| snapshot.with(Option::is_some));
     // bot の新着。狭い画面で bot の欄を閉じているときに、開くボタンへ印を出す。
-    let bot_new = Memo::new({
+    let bot_new = memo({
         let project = project.clone();
         move |_| snapshot.with(|s| s.as_ref().is_some_and(|s| unread::bot_has_new(s, &project)))
     });
@@ -129,9 +129,9 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     let id = project.0;
     let head_key = id.clone();
     let board_key = id.clone();
-    let columns = Memo::new(move |_| cards::board_columns(show_more.get()));
+    let columns = memo(move |_| cards::board_columns(show_more.get()));
     // 出している列から外れたら、WIP に戻す。
-    Effect::new(move |_| {
+    effect(move |_| {
         let gone = |column| !columns.with(|c| c.contains(&column));
         if picked.get_untracked().is_some_and(gone) {
             picked.set(Some(Column::InProgress));
@@ -190,7 +190,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                             }
                         }
                         data-ui="works-bot"
-                        on:click=move |_| bot_open.update(|open| *open = !*open)
+                        on:click=click_fn(move |_| bot_open.update(|open| *open = !*open))
                     >
                         {bot_icon()}
                         {move || bot_new.get().then(|| view! { <NewDot /> })}
@@ -251,7 +251,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
         </Show>
         </section>
         <Show when=move || summary.with(Option::is_some)>
-            <div class="bot-backdrop" on:click=move |_| bot_open.set(false)></div>
+            <div class="bot-backdrop" on:click=click_fn(move |_| bot_open.set(false))></div>
             <BotPane shared=shared project=pane_project.clone() open=bot_open />
         </Show>
         // bot の欄とは別の Show に置く（bot の欄が provide_context した値を、こちらで拾わないため）。
@@ -287,7 +287,7 @@ fn AsksPane(shared: Shared, open: RwSignal<bool>) -> impl IntoView {
                 aria-label=label
                 aria-expanded=move || open.get().to_string()
                 data-ui="asks-toggle"
-                on:click=toggle
+                on:click=click_fn(toggle)
             >
                 {crate::view::icons::sidebar_icon()}
             </button>
@@ -363,7 +363,7 @@ fn WorkColumn(
 ) -> impl IntoView {
     let board = project.clone();
     let minute = minute::current(shared.clock_skew);
-    let tracks = Memo::new(move |_| {
+    let tracks = memo(move |_| {
         // つながっている間は、観測の新しさはサービスの値を信じる（古くなれば出来事が来て取り直す）。
         // 切れている間は、応答が古くなったら出来事が来なくても1分のうちに「観測できていない」に下げる。
         let live = shared.connection.with(|c| matches!(c, Connection::Online));
@@ -381,7 +381,7 @@ fn WorkColumn(
     let selected = (column == Column::Idea).then(|| RwSignal::new(Vec::<String>::new()));
     if let Some(selected) = selected {
         // 列から消えたカード（採用して Todo に移ったものなど）は、選んだものから外す。
-        Effect::new(move |_| {
+        effect(move |_| {
             let ids: Vec<String> = tracks.with(|t| t.iter().map(|c| c.id.clone()).collect());
             selected.update(|s| s.retain(|id| ids.contains(id)));
         });
@@ -405,7 +405,7 @@ fn WorkColumn(
                 >
                     <summary
                         class=format!("column-heading column-fold-head {}", column_class(column))
-                        on:click=fold
+                        on:click=click_fn(fold)
                     >
                         <span class="column-fold-inner">
                             <span class="dot" aria-hidden="true"></span>
@@ -551,7 +551,7 @@ fn AdoptBar(selected: RwSignal<Vec<String>>) -> impl IntoView {
                 class="primary"
                 data-ui="adopt"
                 disabled=move || sending.get() || count() == 0
-                on:click=adopt
+                on:click=click_fn(adopt)
             >
                 {move || match count() {
                     0 => "採用".to_owned(),
@@ -563,7 +563,7 @@ fn AdoptBar(selected: RwSignal<Vec<String>>) -> impl IntoView {
                     type="button"
                     data-ui="adopt-clear"
                     disabled=move || sending.get()
-                    on:click=move |_| selected.set(Vec::new())
+                    on:click=click_fn(move |_| selected.set(Vec::new()))
                 >
                     "選び直す"
                 </button>
@@ -584,7 +584,7 @@ fn pick_check(id: String, selected: RwSignal<Vec<String>>) -> impl IntoView {
             <input
                 type="checkbox"
                 prop:checked=checked
-                on:change=move |ev| {
+                on:change=change_fn(move |ev| {
                     let on = event_target_checked(&ev);
                     selected.update(|s| {
                         s.retain(|x| x != &id);
@@ -592,7 +592,7 @@ fn pick_check(id: String, selected: RwSignal<Vec<String>>) -> impl IntoView {
                             s.push(id.clone());
                         }
                     });
-                }
+                })
             />
             "採用する"
         </label>
@@ -614,7 +614,7 @@ fn MoveButtons(id: String, column: Column) -> impl IntoView {
                 data-ui-key=column_key(to)
                 disabled=move || sending.get()
                 aria-label=format!("{} に移す", column_label(to))
-                on:click=move |_| {
+                on:click=click_fn(move |_| {
                     sending.set(true);
                     error.set(None);
                     let id = id.clone();
@@ -625,7 +625,7 @@ fn MoveButtons(id: String, column: Column) -> impl IntoView {
                         }
                         sending.try_set(false);
                     });
-                }
+                })
             >
                 {label}
             </button>
@@ -742,7 +742,7 @@ fn TrackCardView(
         observed_at.map(|at| format!("観測 {}", cards::clock(at, now(), utc_offset_secs())));
     // 最後の動きからの経過。文言は画面全体の「今」（1分ごと）で作り直す。
     let minute = minute::current(shared.clock_skew);
-    let pulse = pulse.map(|pulse| Memo::new(move |_| pulse.line(column, waiting, minute.get())));
+    let pulse = pulse.map(|pulse| memo(move |_| pulse.line(column, waiting, minute.get())));
     // 指で触る画面では指を乗せたときの重ねが出ないので、操作の欄は押すボタンで開く。
     let more_open = RwSignal::new(false);
     let key = id.clone();
@@ -750,7 +750,7 @@ fn TrackCardView(
     // 再起動のあと Deck がこの作業をどう扱ったか（#491）。1日以内で、そのあと作業のセッションが
     // 話すまで出す。日付の添え方が変わるので、文言は画面全体の「今」（1分ごと）で作り直す。
     let restart = sessions.restart.clone().map(|handling| {
-        Memo::new(move |_| agent_list::restart_label(&handling, minute.get(), utc_offset_secs()))
+        memo(move |_| agent_list::restart_label(&handling, minute.get(), utc_offset_secs()))
     });
     // カードの面（140px）：上面の進捗バー、題2行、bot の様子、付け札（区画・優先度）。
     // 状態管理の札（design:done など）は面には出さず、進捗バーと色で示す。札や動きの様子など
@@ -900,7 +900,7 @@ fn TrackCardView(
                     type="button"
                     class="button work-more-toggle"
                     aria-expanded=move || more_open.get().to_string()
-                    on:click=move |_| more_open.update(|open| *open = !*open)
+                    on:click=click_fn(move |_| more_open.update(|open| *open = !*open))
                 >
                     {move || if more_open.get() { "操作を閉じる" } else { "操作・詳細" }}
                 </button>
@@ -1035,7 +1035,7 @@ fn TrackKindPanel(track: String, kind: Option<&'static str>, tags: Vec<Tag>) -> 
                 aria-label="この Track の仕事の種類"
                 data-ui="track-kind-select"
                 disabled=move || busy.get()
-                on:change=choose
+                on:change=change_fn(choose)
             >
                 <option value="" selected=kind.is_none()>"種類なし"</option>
                 {cards::TRACK_KINDS
@@ -1168,7 +1168,7 @@ fn PlacesBody(index: PlacesIndex, track: String, restored: bool) -> impl IntoVie
     }
     let copied = RwSignal::new(None::<&'static str>);
     // ほかの Track の場所だけが変わったときは作り直さない。
-    let rows = Memo::new(move |_| {
+    let rows = memo(move |_| {
         index
             .items
             .with(|items| cards::track_place_rows(items.as_deref()?, &track))
@@ -1196,7 +1196,7 @@ fn place_rows(rows: cards::PlaceRows, copied: RwSignal<Option<&'static str>>) ->
             <button
                 type="button"
                 aria-label=name
-                on:click=move |ev| copy_place(event_target(&ev), text.clone(), done, copied)
+                on:click=click_fn(move |ev| copy_place(event_target(&ev), text.clone(), done, copied))
             >
                 {label}
             </button>
@@ -1289,7 +1289,7 @@ impl TimeUseIndex {
 fn TrackTimeUsePanel(track: String) -> impl IntoView {
     let index = use_context::<TimeUseIndex>();
     let key = track.clone();
-    let line = Memo::new(move |_| {
+    let line = memo(move |_| {
         index?.rows.with(|rows| {
             cards::track_time_use(rows.as_deref()?, &track).and_then(cards::track_time_use_line)
         })

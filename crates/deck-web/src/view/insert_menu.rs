@@ -15,6 +15,7 @@
 //! 丸ごと入れ替えるので、ブラウザの「元に戻す」（iOS の取り消しも）の履歴には残らない（引用して
 //! 返すと同じ制限。入れた記号を「元に戻す」では消せず、それより前に打った分の履歴も消えることがある）。
 
+use crate::view::small::click_fn;
 use std::cell::Cell;
 
 use leptos::prelude::*;
@@ -110,7 +111,7 @@ pub fn InsertMenu(
                 on:pointerdown=move |ev| item_press.down(draft, &ev)
                 on:pointercancel=move |ev| item_press.cancel(&ev, false)
                 on:pointerleave=move |ev| item_press.cancel(&ev, true)
-                on:click=on_click
+                on:click=click_fn(on_click)
             >
                 {markup.label()}
             </button>
@@ -134,7 +135,7 @@ pub fn InsertMenu(
                 on:pointerdown=move |ev| item_press.down(draft, &ev)
                 on:pointercancel=move |ev| item_press.cancel(&ev, false)
                 on:pointerleave=move |ev| item_press.cancel(&ev, true)
-                on:click=on_click
+                on:click=click_fn(on_click)
             >
                 {label}
             </button>
@@ -157,7 +158,7 @@ pub fn InsertMenu(
                 on:pointerdown=move |ev| toggle_press.down(draft, &ev)
                 on:pointercancel=move |ev| toggle_press.cancel(&ev, false)
                 on:pointerleave=move |ev| toggle_press.cancel(&ev, true)
-                on:click=toggle
+                on:click=click_fn(toggle)
             >
                 "挿入"
             </button>
@@ -177,11 +178,11 @@ pub fn InsertMenu(
                     } else {
                         "定型文を書き換える（この端末だけ）"
                     }
-                    on:click=move |ev| {
+                    on:click=click_fn(move |ev| {
                         if untrack(photos) {
                             ev.prevent_default();
                         }
-                    }
+                    })
                 >
                     "定型文を編集"
                 </a>

@@ -1,5 +1,6 @@
 //! 通信量のモードの表示。省通信の間は画面の上部に帯を出し、手動で通常に戻せる。
 
+use crate::view::small::{Show, click_fn};
 use leptos::prelude::*;
 
 use crate::base::{DataMode, ModeState, SaverReason};
@@ -46,7 +47,7 @@ pub fn SaverBand(shared: Shared) -> impl IntoView {
                 <button
                     type="button"
                     class="saver-button"
-                    on:click=move |_| sync::choose_mode(shared, DataMode::Normal)
+                    on:click=click_fn(move |_| sync::choose_mode(shared, DataMode::Normal))
                 >
                     "通常に戻す"
                 </button>
@@ -64,7 +65,7 @@ pub fn SaverSwitch(shared: Shared) -> impl IntoView {
             <button
                 type="button"
                 class="saver-button saver-switch"
-                on:click=move |_| sync::choose_mode(shared, DataMode::Saver)
+                on:click=click_fn(move |_| sync::choose_mode(shared, DataMode::Saver))
             >
                 "通信量を抑える"
             </button>

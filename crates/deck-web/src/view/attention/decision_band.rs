@@ -12,6 +12,7 @@
 //! 開いている数を数える（溜まっている量を見るため）。判断待ちが上限に届いて新しい作業の始まりを止めて
 //! いる企画があれば、その企画と戻る条件も続けて出す。
 
+use crate::view::small::{For, Show, effect, memo, spawn_local};
 use std::collections::HashMap;
 
 use deck_api::{AttentionId, AttentionItem, AttentionKind, HeldProject};
@@ -27,7 +28,6 @@ use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::snooze::{self as snoozing, SnoozeControl};
 use crate::view::time::{now, utc_offset_secs};
-use wasm_bindgen_futures::spawn_local;
 
 use super::display;
 
@@ -47,7 +47,7 @@ struct Row {
 pub fn DecisionBand(shared: Shared) -> impl IntoView {
     // 知らせ直しの履歴のまとめ。読めないあいだは空（今の並びのまま）。
     let renotify = RwSignal::new(HashMap::<AttentionId, Renotified>::new());
-    let rows = Memo::new(move |_| {
+    let rows = memo(move |_| {
         let rows = shared.snapshot.with(|s| {
             let Some(s) = s else {
                 return Vec::new();
@@ -66,13 +66,13 @@ pub fn DecisionBand(shared: Shared) -> impl IntoView {
         pin_first(rows, |row| row.pinned)
     });
     // 帯に出る判断待ちの顔ぶれ。変わったら（出来事が届いて開いた・閉じた）履歴を読み直す。
-    let ids = Memo::new(move |_| {
+    let ids = memo(move |_| {
         let mut ids: Vec<AttentionId> =
             rows.with(|rows| rows.iter().map(|r| r.item.id.clone()).collect());
         ids.small_sort();
         ids
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         if ids.with(Vec::is_empty) {
             return;
         }
@@ -82,9 +82,9 @@ pub fn DecisionBand(shared: Shared) -> impl IntoView {
             }
         });
     });
-    let total = Memo::new(move |_| rows.with(Vec::len));
+    let total = memo(move |_| rows.with(Vec::len));
     let shown =
-        Memo::new(move |_| rows.with(|rows| rows.iter().take(SHOWN).cloned().collect::<Vec<_>>()));
+        memo(move |_| rows.with(|rows| rows.iter().take(SHOWN).cloned().collect::<Vec<_>>()));
     view! {
         // 帯が消えても（最後の判断待ちが閉じても）、送らなかった答えの知らせは出す。
         <HeldNotices snapshot=shared.snapshot />
@@ -117,7 +117,7 @@ pub fn DecisionBand(shared: Shared) -> impl IntoView {
 /// ときは、今日答えた数だけ省く。
 #[component]
 pub fn AttentionBudgetLine(shared: Shared) -> impl IntoView {
-    let open = Memo::new(move |_| {
+    let open = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref().map(|s| {
                 let mut ids: Vec<AttentionId> = s.attention.iter().map(|a| a.id.clone()).collect();
@@ -130,7 +130,7 @@ pub fn AttentionBudgetLine(shared: Shared) -> impl IntoView {
     let answered = RwSignal::new(None::<u32>);
     // 判断待ちが多いので新しい作業の始まりを止めている企画（#272）。読めなければ出さない。
     let held = RwSignal::new(Vec::<HeldProject>::new());
-    Effect::new(move |_| {
+    effect(move |_| {
         // 顔ぶれが変わったときだけ取り直す（`open` は値が同じなら知らせない）。
         if open.with(Option::is_none) {
             return;

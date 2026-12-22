@@ -4,12 +4,12 @@
 //! 書けるとカードは出来事で作り直される（見送りならしまわれて列から消える）ので、この欄の信号は
 //! `try_set` で触る。
 
+use crate::view::small::{Show, change_fn, click_fn, spawn_local};
 use deck_api::{
     TRIAGE_REASON_MAX_CHARS, Timestamp, TrackId, TriageDecision, TriageDecline, TriageHold,
 };
 use js_sys::Date;
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::base::RetryKey;
 use crate::cards;
@@ -152,7 +152,7 @@ pub fn IdeaTriagePanel(
                 aria-label="保留か見送りの理由"
                 data-ui="idea-triage-reason"
                 prop:value=move || reason.get()
-                on:input=move |ev| reason.set(event_target_value(&ev))
+                on:input=change_fn(move |ev| reason.set(event_target_value(&ev)))
                 disabled=move || busy.get()
             ></textarea>
             <div class="actions">
@@ -163,14 +163,14 @@ pub fn IdeaTriagePanel(
                     aria-label="Idea に戻す日"
                     data-ui="idea-triage-date"
                     prop:value=move || date.get()
-                    on:input=move |ev| date.set(event_target_value(&ev))
+                    on:input=change_fn(move |ev| date.set(event_target_value(&ev)))
                     disabled=move || busy.get()
                 />
                 <button
                     type="button"
                     data-ui="idea-hold"
                     disabled=move || busy.get()
-                    on:click=hold
+                    on:click=click_fn(hold)
                 >
                     "この日まで保留"
                 </button>
@@ -183,7 +183,7 @@ pub fn IdeaTriagePanel(
                             type="button"
                             data-ui="idea-decline"
                             disabled=move || busy.get()
-                            on:click=move |_| confirming.set(true)
+                            on:click=click_fn(move |_| confirming.set(true))
                         >
                             "見送る…"
                         </button>
@@ -193,7 +193,7 @@ pub fn IdeaTriagePanel(
                         type="button"
                         data-ui="idea-decline-cancel"
                         disabled=move || busy.get()
-                        on:click=move |_| confirming.set(false)
+                        on:click=click_fn(move |_| confirming.set(false))
                     >
                         "やめる"
                     </button>
@@ -202,7 +202,7 @@ pub fn IdeaTriagePanel(
                         class="idea-decline-confirm"
                         data-ui="idea-decline-confirm"
                         disabled=move || busy.get()
-                        on:click=decline
+                        on:click=click_fn(decline)
                     >
                         "見送る"
                     </button>

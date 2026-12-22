@@ -13,6 +13,7 @@ mod feedback;
 mod forward;
 mod keys;
 
+use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -24,7 +25,6 @@ use deck_api::{
 use leptos::prelude::*;
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::closure::Closure;
-use wasm_bindgen_futures::spawn_local;
 use web_sys::ResizeObserver;
 
 use crate::attention_context::{Conversation, Links, conversation_of, project_of, related_threads};
@@ -131,7 +131,7 @@ pub fn AttentionPage(
     #[prop(optional)] focus: Option<AttentionId>,
 ) -> impl IntoView {
     // 未回答のうち、スヌーズ中でないもの。急ぐもの（期限の近いもの）、新しいものの順。
-    let entries = Memo::new(move |_| {
+    let entries = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref().map(|s| {
                 snoozing::shown(s)
@@ -142,7 +142,7 @@ pub fn AttentionPage(
         })
     });
     // スヌーズ中のものと、一覧に戻す時刻。戻すのが近い順。
-    let resting = Memo::new(move |_| {
+    let resting = memo(move |_| {
         shared.snapshot.with(|s| {
             let Some(s) = s else {
                 return Vec::new();
@@ -160,7 +160,7 @@ pub fn AttentionPage(
     // だけ入れる（`forward.rs`）。
     let excluded = RwSignal::new(HashSet::<AttentionId>::new());
     // 似た判断待ち（合流の候補、#270）。今一覧に出ているもののうち、外していないものの中だけで探す。
-    let merge = Memo::new(move |_| {
+    let merge = memo(move |_| {
         excluded.with(|excluded| {
             entries.with(|e| {
                 e.as_ref()
@@ -181,13 +181,13 @@ pub fn AttentionPage(
     let show_resolved = RwSignal::new(false);
     // 材料不足の集計（#226）。開いている顔ぶれが変わるたびに取り直す。読めなければ出さない。
     let packets = RwSignal::new(None::<String>);
-    let open_ids = Memo::new(move |_| {
+    let open_ids = memo(move |_| {
         entries.with(|e| {
             e.as_ref()
                 .map(|e| e.iter().map(|e| e.item.id.clone()).collect::<Vec<_>>())
         })
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         if open_ids.with(Option::is_none) {
             return;
         }
@@ -204,7 +204,7 @@ pub fn AttentionPage(
     // 通知や数の印から開いた1件がもう閉じていれば、そう伝える（スヌーズ中のものは開いている）。
     let focus_closed = {
         let focus = focus.clone();
-        Memo::new(move |_| {
+        memo(move |_| {
             let focus = focus.as_ref()?;
             shared.snapshot.with(|s| {
                 let s = s.as_ref()?;
@@ -216,7 +216,7 @@ pub fn AttentionPage(
     let selected = RwSignal::new(focus);
     // 画面が自分で選んだ1件。利用者が開いたものと分けて、「見た」と数えるのを待つ。
     let chosen_by_page = StoredValue::new(None::<AttentionId>);
-    Effect::new(move |_| {
+    effect(move |_| {
         if selected.with_untracked(Option::is_none)
             && let Some(first) = entries.with(|e| {
                 e.as_ref()
@@ -230,7 +230,7 @@ pub fn AttentionPage(
     // 答えた判断待ちが一覧から消えて焦点が文書の頭へ落ちたら、一覧の同じ位置の次の1件（なければ前の1件、
     // それもなければ「未回答」）へ焦点を移す（#704）。消える前の位置を覚えておく。
     let place = StoredValue::new(None::<(AttentionId, usize)>);
-    Effect::new(move |_| {
+    effect(move |_| {
         let Some(id) = selected.get() else {
             return;
         };
@@ -271,7 +271,7 @@ pub fn AttentionPage(
         });
         focused_row.set_value(found);
     };
-    Effect::new(move |_| {
+    effect(move |_| {
         let ids: Vec<AttentionId> = entries.with(|e| {
             e.as_ref()
                 .map(|e| e.iter().map(|e| e.item.id.clone()).collect())
@@ -287,14 +287,14 @@ pub fn AttentionPage(
         request_animation_frame(move || focus_after_answer(next.as_ref()));
     });
     // 選んだ1件。スヌーズ中のものも選んで読める。
-    let current = Memo::new(move |_| {
+    let current = memo(move |_| {
         let id = selected.get()?;
         shared
             .snapshot
             .with(|s| s.as_ref()?.attention.iter().find(|a| a.id == id).cloned())
     });
     let detail = NodeRef::<leptos::html::Div>::new();
-    let opened = Memo::new(move |_| current.with(|item| item.as_ref().map(|item| item.id.clone())));
+    let opened = memo(move |_| current.with(|item| item.as_ref().map(|item| item.id.clone())));
     // 正式パックの提示版を取っている間と、取れなかったときのカードには問いがないので、中身が出たことにしない。
     watch_seen(
         opened,
@@ -352,7 +352,7 @@ pub fn AttentionPage(
                             data-ui="attention-open-tab"
                             class:on=move || !show_resolved.get()
                             aria-pressed=move || (!show_resolved.get()).to_string()
-                            on:click=move |_| show_resolved.set(false)
+                            on:click=click_fn(move |_| show_resolved.set(false))
                         >
                             "未回答"
                         </button>
@@ -361,7 +361,7 @@ pub fn AttentionPage(
                             class="tab"
                             class:on=move || show_resolved.get()
                             aria-pressed=move || show_resolved.get().to_string()
-                            on:click=move |_| show_resolved.set(true)
+                            on:click=click_fn(move |_| show_resolved.set(true))
                         >
                             "回答済み"
                         </button>
@@ -455,7 +455,7 @@ fn watch_keys(on: PageKeys) {
         show_resolved,
         merge,
     } = on;
-    let ids = Memo::new(move |_| {
+    let ids = memo(move |_| {
         entries.with(|e| {
             e.as_ref()
                 .map(|e| e.iter().map(|e| e.item.id.clone()).collect::<Vec<_>>())
@@ -544,7 +544,7 @@ pub(super) fn last_place(
     open: ReadSignal<Option<AttentionId>>,
 ) -> StoredValue<usize> {
     let last = StoredValue::new(0);
-    Effect::new(move |_| {
+    effect(move |_| {
         let at = open.with(|open| {
             let open = open.as_ref()?;
             ids.with(|ids| ids.iter().position(|id| id == open))
@@ -594,7 +594,7 @@ pub(super) fn watch_seen(
         }
     };
     // `opened` は ID だけなので、中身が書き直されただけでは開き直したことにならない。
-    Effect::new(move |_| {
+    effect(move |_| {
         let id = opened.get();
         let by_page = chosen_by_page
             .try_update_value(|chosen| chosen.take_if(|chosen| Some(&*chosen) == id.as_ref()))
@@ -620,7 +620,7 @@ pub(super) fn watch_seen(
     let on_resize = Closure::<dyn FnMut()>::new(check);
     let observer = ResizeObserver::new(on_resize.as_ref().unchecked_ref()).ok();
     let watch = StoredValue::new_local(observer.map(|observer| (observer, on_resize)));
-    Effect::new(move |_| {
+    effect(move |_| {
         // 開いた1件が替わると要素も替わることがある（右の欄）ので、見張り直す。描かれてから探す。
         opened.track();
         request_animation_frame(move || {
@@ -731,14 +731,14 @@ fn merge_member(
                 data-ui="merge-leave"
                 data-ui-key=key
                 aria-label=format!("この組から外す：{ask}")
-                on:click=move |_| {
+                on:click=click_fn(move |_| {
                     excluded.update(|e| {
                         e.insert(id.clone());
                     });
                     // 押したボタンは組と一緒に消えるので、焦点が落ちたら一覧の同じ判断待ちの行へ置く（#718）。
                     let id = id.clone();
                     request_animation_frame(move || focus_after_answer(Some(&id)));
-                }
+                })
             >
                 "この組から外す"
             </button>
@@ -757,7 +757,7 @@ fn merge_member(
                 aria-pressed=move || on().to_string()
                 data-ui="merge-member"
                 data-ui-key=key
-                on:click=move |_| selected.set(Some(id.clone()))
+                on:click=click_fn(move |_| selected.set(Some(id.clone())))
             >
                 <span class="merge-member-ask">{ask}</span>
                 {(!origin.is_empty()).then(|| view! { <span class="weak">{origin}</span> })}
@@ -776,7 +776,7 @@ fn MergeCandidates(
     excluded: RwSignal<HashSet<AttentionId>>,
 ) -> impl IntoView {
     // 組の顔ぶれが同じでも、正式パックの印が変わったら行の名前を描き直す（行は作ったときの名前を持ち続ける）。
-    let shown = Memo::new(move |_| {
+    let shown = memo(move |_| {
         let groups = groups.get();
         let keys: Vec<_> = entries.with(|e| {
             let entries = e.as_deref().unwrap_or_default();
@@ -866,7 +866,7 @@ fn MergeNote(
     let id = item.id.clone();
     let split = {
         let item = item.clone();
-        Memo::new(move |_| {
+        memo(move |_| {
             groups.with(|groups| {
                 entries.with(|e| MergeSplit::of(&item, groups, e.as_deref().unwrap_or_default()))
             })
@@ -879,7 +879,7 @@ fn MergeNote(
     {
         let id = id.clone();
         let item = item.clone();
-        Effect::new(move |_| {
+        effect(move |_| {
             let open = entries.with(|e| {
                 e.as_ref()
                     .is_some_and(|e| e.iter().any(|entry| entry.item.id == id))
@@ -946,7 +946,7 @@ fn MergeNote(
                     <input
                         type="checkbox"
                         prop:checked=move || on.get()
-                        on:change=move |event| on.set(event_target_checked(&event))
+                        on:change=change_fn(move |event| on.set(event_target_checked(&event)))
                     />
                     <span>{label}</span>
                 </label>
@@ -989,7 +989,7 @@ fn NextPrompt(
     entries: Memo<Option<Vec<Entry>>>,
     selected: RwSignal<Option<AttentionId>>,
 ) -> impl IntoView {
-    let first = Memo::new(move |_| {
+    let first = memo(move |_| {
         entries.with(|e| {
             e.as_ref()
                 .and_then(|e| e.first().map(|e| e.item.id.clone()))
@@ -1003,7 +1003,7 @@ fn NextPrompt(
                     type="button"
                     class="button"
                     data-ui="attention-next"
-                    on:click=move |_| selected.set(Some(id.clone()))
+                    on:click=click_fn(move |_| selected.set(Some(id.clone())))
                 >
                     "次の判断待ちを開く"
                 </button>
@@ -1067,7 +1067,7 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
                 aria-pressed=move || on().to_string()
                 data-ui="attention-item"
                 data-ui-key=key
-                on:click=move |_| selected.set(Some(id.clone()))
+                on:click=click_fn(move |_| selected.set(Some(id.clone())))
             >
                 <span class="attention-meta">
                     <span class="weak">{meta}</span>
@@ -1092,7 +1092,7 @@ fn SnoozedList(
     resting: Memo<Vec<(Entry, Timestamp)>>,
     selected: RwSignal<Option<AttentionId>>,
 ) -> impl IntoView {
-    let count = Memo::new(move |_| resting.with(Vec::len));
+    let count = memo(move |_| resting.with(Vec::len));
     view! {
         <Show when=move || { count.get() != 0 }>
             <details class="snoozed" data-ui="attention-snoozed">
@@ -1149,7 +1149,7 @@ fn SnoozedRow(
                 aria-pressed=move || on().to_string()
                 data-ui="attention-snoozed-item"
                 data-ui-key=key
-                on:click=pick
+                on:click=click_fn(pick)
             >
                 <span class="weak">{meta}</span>
                 {live_ask}
@@ -1163,13 +1163,13 @@ fn SnoozedRow(
 #[component]
 fn ResolvedList(shared: Shared) -> impl IntoView {
     let fetched = RwSignal::new(None::<Result<Vec<AttentionItem>, String>>);
-    let open_ids = Memo::new(move |_| {
+    let open_ids = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref()
                 .map(|s| s.attention.iter().map(|a| a.id.clone()).collect::<Vec<_>>())
         })
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         open_ids.track();
         spawn_local(async move {
             let result = client::fetch_resolved_attention()
@@ -1308,7 +1308,7 @@ pub(super) fn conversation_href(shared: Shared, item: &AttentionItem) -> Option<
 /// 判断待ちを読む手がかり：会話と作業への行き先と、同じセッションや Track のスレッドの画像と動画。
 #[component]
 fn AttentionContext(shared: Shared, item: AttentionItem) -> impl IntoView {
-    let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
+    let saver = memo(move |_| shared.mode.get().mode.is_saver());
     // 元の会話へ。続きを読んで書けるところ（セッションの画面か bot の画面）へ行く。
     let session = match conversation(shared, &item) {
         Some(Conversation::Session(session)) => view! {

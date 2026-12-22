@@ -12,6 +12,7 @@
 //! コメントは、パスと行番号で引く表（[`Memo`]）から行ごとに引き、開いている行は [`Selector`] で
 //! その行だけに知らせる。
 
+use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -20,7 +21,6 @@ use leptos::html::Textarea;
 use leptos::prelude::*;
 use leptos::reactive::computed::Selector;
 use wasm_bindgen::JsCast as _;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::browser;
 use crate::client;
@@ -49,7 +49,7 @@ impl ReviewDraft {
     pub fn new(session: &SessionId) -> Self {
         let review = RwSignal::new(browser::stored_review(&session.0));
         let name = session.0.clone();
-        Effect::new({
+        effect({
             let name = name.clone();
             move |first: Option<()>| {
                 let Some(raw) = review.try_with(Clone::clone) else {
@@ -192,7 +192,7 @@ pub fn SessionDiffView(session: StoredValue<SessionId>, review: ReviewDraft) -> 
         });
     };
     load();
-    let notes = Memo::new(move |_| {
+    let notes = memo(move |_| {
         let mut map: HashMap<NoteKey, Vec<Comment>> = HashMap::new();
         review.review.try_with(|review| {
             for comment in review.comments() {
@@ -226,7 +226,7 @@ pub fn SessionDiffView(session: StoredValue<SessionId>, review: ReviewDraft) -> 
             ></textarea>
             <div class="diff-head">
                 <p class="diff-summary">{move || diff.with(|d| d.as_deref().map(summary_text))}</p>
-                <button type="button" disabled=move || loading.get() on:click=move |_| load()>
+                <button type="button" disabled=move || loading.get() on:click=click_fn(move |_| load())>
                     {move || if loading.get() { "取得中…" } else { "取り直す" }}
                 </button>
             </div>
@@ -342,7 +342,7 @@ fn FileView(index: usize, file: DiffFile, start_open: bool, parts: LineParts) ->
     let notes = parts.notes;
     let comments = {
         let path = Arc::clone(&path);
-        Memo::new(move |_| {
+        memo(move |_| {
             notes.with(|notes| {
                 notes
                     .iter()
@@ -363,7 +363,7 @@ fn FileView(index: usize, file: DiffFile, start_open: bool, parts: LineParts) ->
     );
     let drifted = {
         let path = Arc::clone(&path);
-        Memo::new(move |_| {
+        memo(move |_| {
             notes.with(|notes| {
                 let mut list: Vec<Comment> = notes
                     .iter()
@@ -413,7 +413,7 @@ fn FileView(index: usize, file: DiffFile, start_open: bool, parts: LineParts) ->
                                         <code class="review-line">{note.line_text.trim().to_string()}</code>
                                         <p class="diff-note-body">{note.body}</p>
                                     </div>
-                                    <button type="button" aria-label=label on:click=move |_| review.remove(id)>"外す"</button>
+                                    <button type="button" aria-label=label on:click=click_fn(move |_| review.remove(id))>"外す"</button>
                                 </div>
                             }
                         }).collect_view()}
@@ -650,7 +650,7 @@ fn line_row(
         let note_key: NoteKey = (path.to_string(), line.new_line, line.old_line);
         let text = line.text.clone();
         let notes = parts.notes;
-        Memo::new(move |_| {
+        memo(move |_| {
             notes.with(|notes| {
                 notes
                     .get(&note_key)
@@ -681,7 +681,7 @@ fn line_row(
                         view! {
                             <div class="diff-note">
                                 <p class="diff-note-body">{note.body}</p>
-                                <button type="button" on:click=move |_| review.remove(id)>"外す"</button>
+                                <button type="button" on:click=click_fn(move |_| review.remove(id))>"外す"</button>
                             </div>
                         }
                     }).collect_view()}
@@ -702,12 +702,12 @@ fn line_row(
                 let row = event_target::<web_sys::Element>(&ev);
                 take_tab_stop(&row);
             }
-            on:click=move |_| {
+            on:click=click_fn(move |_| {
                 // 文字を選んで写そうとしているときは開かない。
                 if !selecting_text() {
                     toggle();
                 }
-            }
+            })
             on:keydown=move |ev| {
                 let step = match ev.key().as_str() {
                     "Enter" | " " => {
@@ -800,9 +800,9 @@ fn CommentBox(
                 aria-label="この行へのコメント"
                 placeholder="この行へのコメント（Ctrl+Enter で足す）"
                 prop:value=move || text.get()
-                on:input=move |ev| {
+                on:input=change_fn(move |ev| {
                     text.try_set(event_target_value(&ev));
-                }
+                })
                 on:keydown=move |ev| {
                     if ev.key() == "Enter" && (ev.ctrl_key() || ev.meta_key()) {
                         ev.prevent_default();
@@ -820,7 +820,7 @@ fn CommentBox(
                 >
                     "コメントを足す"
                 </button>
-                <button type="button" on:click=move |_| { open_at.try_set(None); }>"やめる"</button>
+                <button type="button" on:click=click_fn(move |_| { open_at.try_set(None); })>"やめる"</button>
             </div>
             {move || full().then(|| view! {
                 <p class="hint">{format!("コメントは {} 件までです。先に送るか、外してください。", crate::review::MAX_COMMENTS)}</p>
@@ -877,14 +877,14 @@ pub fn ReviewPending(
                                             <code class="review-line">{quoted}</code>
                                             <p class="review-body">{comment.body}</p>
                                         </div>
-                                        <button type="button" aria-label=label on:click=move |_| review.remove(id)>"外す"</button>
+                                        <button type="button" aria-label=label on:click=click_fn(move |_| review.remove(id))>"外す"</button>
                                     </li>
                                 }
                             }
                         />
                     </ol>
                     <div class="actions">
-                        <button type="button" on:click=clear_all>"すべて外す"</button>
+                        <button type="button" on:click=click_fn(clear_all)>"すべて外す"</button>
                     </div>
                 </details>
                 <div class="actions">
@@ -892,7 +892,7 @@ pub fn ReviewPending(
                         type="button"
                         class="primary"
                         disabled=move || !can_send.get()
-                        on:click=move |_| on_send.run(())
+                        on:click=click_fn(move |_| on_send.run(()))
                     >
                         "まとめて送る"
                     </button>

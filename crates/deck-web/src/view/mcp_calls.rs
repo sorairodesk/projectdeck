@@ -2,9 +2,9 @@
 //! 呼んだ道具を、新しい順に表で出す。入口・呼んだもの・道具・失敗・範囲の外で絞り、古いものを読み足せる。
 //! 開いたときと、絞り込みを変えたとき・「読み直す」を押したときに取る（5秒ごとには取らない）。
 
+use crate::view::small::{Show, change_fn, click_fn, effect, spawn_local};
 use deck_api::McpCallPage;
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::mcp_calls::{self, CallRow, Filter, SERVERS};
@@ -21,7 +21,7 @@ pub fn McpCallsPanel() -> impl IntoView {
     let latest = StoredValue::new(0_u64);
 
     // 絞り込みを変えたか「読み直す」を押したら、最初のページを取り直す。
-    Effect::new(move |_| {
+    effect(move |_| {
         again.track();
         let query = filter.get().query(None);
         let id = latest.get_value() + 1;
@@ -89,16 +89,16 @@ pub fn McpCallsPanel() -> impl IntoView {
                         })
                     })}
                 </span>
-                <button type="button" class="button" disabled=move || loading.get() on:click=move |_| again.update(|n| *n += 1)>"読み直す"</button>
+                <button type="button" class="button" disabled=move || loading.get() on:click=click_fn(move |_| again.update(|n| *n += 1))>"読み直す"</button>
             </div>
             <p class="hint">"bot や Duet・Muse が Deck の窓口で呼んだ道具。引数は要約で、鍵やトークンらしい値は伏せている。返事の中身は残さない"</p>
             <div class="load-mcp-filters">
                 <select
                     aria-label="入口で絞る"
-                    on:change=move |ev| {
+                    on:change=change_fn(move |ev| {
                         let server = mcp_calls::server_of(&event_target_value(&ev));
                         filter.update(|f| f.server = server);
-                    }
+                    })
                 >
                     <option value="">"すべての入口"</option>
                     {SERVERS
@@ -111,10 +111,10 @@ pub fn McpCallsPanel() -> impl IntoView {
                 <select
                     aria-label="呼んだもので絞る"
                     prop:value=move || filter.with(|f| f.caller.clone())
-                    on:change=move |ev| {
+                    on:change=change_fn(move |ev| {
                         let caller = event_target_value(&ev);
                         filter.update(|f| f.caller = caller);
-                    }
+                    })
                 >
                     <option value="">"呼んだものすべて"</option>
                     {move || choices(|p| &p.callers)
@@ -128,10 +128,10 @@ pub fn McpCallsPanel() -> impl IntoView {
                 <select
                     aria-label="道具で絞る"
                     prop:value=move || filter.with(|f| f.tool.clone())
-                    on:change=move |ev| {
+                    on:change=change_fn(move |ev| {
                         let tool = event_target_value(&ev);
                         filter.update(|f| f.tool = tool);
-                    }
+                    })
                 >
                     <option value="">"道具すべて"</option>
                     {move || choices(|p| &p.tools)
@@ -146,10 +146,10 @@ pub fn McpCallsPanel() -> impl IntoView {
                     <input
                         type="checkbox"
                         prop:checked=move || filter.with(|f| f.failed_only)
-                        on:change=move |ev| {
+                        on:change=change_fn(move |ev| {
                             let on = event_target_checked(&ev);
                             filter.update(|f| f.failed_only = on);
-                        }
+                        })
                     />
                     "失敗だけ"
                 </label>
@@ -157,10 +157,10 @@ pub fn McpCallsPanel() -> impl IntoView {
                     <input
                         type="checkbox"
                         prop:checked=move || filter.with(|f| f.out_of_scope_only)
-                        on:change=move |ev| {
+                        on:change=change_fn(move |ev| {
                             let on = event_target_checked(&ev);
                             filter.update(|f| f.out_of_scope_only = on);
-                        }
+                        })
                     />
                     "範囲の外だけ"
                 </label>
@@ -176,7 +176,7 @@ pub fn McpCallsPanel() -> impl IntoView {
                 }
             })}
             <Show when=move || page.with(|p| p.as_ref().is_some_and(|p| p.has_more))>
-                <button type="button" class="button" disabled=move || loading.get() on:click=load_older>"もっと古いもの"</button>
+                <button type="button" class="button" disabled=move || loading.get() on:click=click_fn(load_older)>"もっと古いもの"</button>
             </Show>
         </section>
     }

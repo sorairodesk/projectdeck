@@ -3,12 +3,12 @@
 //! 付けるかどうかを出すだけにする。答えのない重い判断待ちを知らせ直す間隔と回数と、知らせ直した回の
 //! 履歴（#237）もここに出す。
 
+use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
 use deck_api::{
     NotificationAttempt, NotificationSettings, RENOTIFY_AFTER_MINUTES_MAX,
     RENOTIFY_AFTER_MINUTES_MIN, RENOTIFY_MAX_LIMIT, RenotifyLog, SetNotificationSettingsRequest,
 };
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::notifications::{self, NotificationForm, RENOTIFY_LOG_PAGE, RenotifyRow};
@@ -56,7 +56,7 @@ fn NotificationPanels(
 ) -> impl IntoView {
     let form = RwSignal::new(NotificationForm::from_settings(&current));
     let base = StoredValue::new(current.clone());
-    let dirty = Memo::new(move |_| base.with_value(|base| form.with(|f| f.is_dirty(base))));
+    let dirty = memo(move |_| base.with_value(|base| form.with(|f| f.is_dirty(base))));
     let saving = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let saved = RwSignal::new(false);
@@ -123,11 +123,11 @@ fn NotificationPanels(
                     type=kind
                     class="draft-text"
                     prop:value=move || form.with(get)
-                    on:input=move |ev| {
+                    on:input=change_fn(move |ev| {
                         let value = event_target_value(&ev);
                         form.update(|f| put(f, value));
                         saved.set(false);
-                    }
+                    })
                 />
                 <span class="hint">{hint}</span>
             </label>
@@ -142,11 +142,11 @@ fn NotificationPanels(
                 <input
                     type="checkbox"
                     prop:checked=move || form.with(|f| f.enabled)
-                    on:change=move |ev| {
+                    on:change=change_fn(move |ev| {
                         let on = event_target_checked(&ev);
                         form.update(|f| f.enabled = on);
                         saved.set(false);
-                    }
+                    })
                 />
                 "判断待ちを知らせる"
             </label>
@@ -168,11 +168,11 @@ fn NotificationPanels(
                 <input
                     type="checkbox"
                     prop:checked=move || form.with(|f| f.detail)
-                    on:change=move |ev| {
+                    on:change=change_fn(move |ev| {
                         let on = event_target_checked(&ev);
                         form.update(|f| f.detail = on);
                         saved.set(false);
-                    }
+                    })
                 />
                 "判断待ちの中身（問いと作業）も送る"
             </label>
@@ -188,12 +188,12 @@ fn NotificationPanels(
                 <button
                     type="button"
                     class="notify-link"
-                    on:click=move |_| {
+                    on:click=click_fn(move |_| {
                         if let Some(url) = this_page_url() {
                             form.update(|f| f.click = url);
                             saved.set(false);
                         }
-                    }
+                    })
                 >
                     "この Deck の URL を入れる"
                 </button>
@@ -229,7 +229,7 @@ fn NotificationPanels(
                     type="button"
                     class="primary"
                     disabled=move || saving.get() || !dirty.get()
-                    on:click=save
+                    on:click=click_fn(save)
                 >
                     {move || if saving.get() { "保存中…" } else { "通知の設定を保存" }}
                 </button>
@@ -237,10 +237,10 @@ fn NotificationPanels(
                     <button
                         type="button"
                         disabled=move || saving.get()
-                        on:click=move |_| {
+                        on:click=click_fn(move |_| {
                             base.with_value(|base| form.set(NotificationForm::from_settings(base)));
                             error.set(None);
-                        }
+                        })
                     >
                         "変えた欄を戻す"
                     </button>
@@ -251,14 +251,14 @@ fn NotificationPanels(
                     <Show
                         when=move || confirm_reset.get()
                         fallback=move || view! {
-                            <button type="button" disabled=move || saving.get() on:click=move |_| confirm_reset.set(true)>
+                            <button type="button" disabled=move || saving.get() on:click=click_fn(move |_| confirm_reset.set(true))>
                                 "設定ファイルの値に戻す"
                             </button>
                         }
                     >
                         <span class="hint">"この画面で変えた値をすべて消し、設定ファイルの値に戻します。"</span>
-                        <button type="button" disabled=move || saving.get() on:click=reset>"戻す"</button>
-                        <button type="button" on:click=move |_| confirm_reset.set(false)>"やめる"</button>
+                        <button type="button" disabled=move || saving.get() on:click=click_fn(reset)>"戻す"</button>
+                        <button type="button" on:click=click_fn(move |_| confirm_reset.set(false))>"やめる"</button>
                     </Show>
                 </div>
             })}
@@ -323,7 +323,7 @@ fn TestPanel(
                 <button
                     type="button"
                     disabled=move || sending.get() || dirty.get() || !has_topic
-                    on:click=send
+                    on:click=click_fn(send)
                 >
                     {move || if sending.get() { "送っています…" } else { "テストの1通を送る" }}
                 </button>
@@ -370,7 +370,7 @@ fn RenotifyLogPanel() -> impl IntoView {
             }
         }
     });
-    let rows = Memo::new(move |_| log.with(|l| l.as_ref().map(notifications::renotify_rows)));
+    let rows = memo(move |_| log.with(|l| l.as_ref().map(notifications::renotify_rows)));
     view! {
         <section class="card notify-panel" aria-label="知らせ直した回" data-ui="notify-renotify-log">
             <SectionTitle>"知らせ直した回"</SectionTitle>
@@ -389,7 +389,7 @@ fn RenotifyLogPanel() -> impl IntoView {
                         </ul>
                         <Show when=move || shown.get() < total>
                             <div class="actions">
-                                <button type="button" on:click=move |_| shown.update(|n| *n += RENOTIFY_LOG_PAGE)>
+                                <button type="button" on:click=click_fn(move |_| shown.update(|n| *n += RENOTIFY_LOG_PAGE))>
                                     {move || format!("もっと見る（あと {} 件）", total.saturating_sub(shown.get()))}
                                 </button>
                             </div>

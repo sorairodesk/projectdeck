@@ -3,11 +3,11 @@
 //! iOS の Safari は、タップの処理の中で `share()` を呼ばないと断る。そこで「取る」と「共有」を別のボタンにする。
 //! 取るのは、利用者がサイズを見て押したあとだけ。
 
+use crate::view::small::{click_fn, spawn_local};
 use std::sync::Arc;
 
 use deck_api::ThreadPostId;
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 use web_sys::File;
 
 use crate::client;
@@ -99,7 +99,7 @@ pub fn SharePanel(post_id: ThreadPostId, plan: SharePlan) -> impl IntoView {
                             <button
                                 type="button"
                                 disabled=move || fetch.get() == Fetch::Fetching
-                                on:click=fetch_file.clone()
+                                on:click=click_fn(fetch_file.clone())
                             >
                                 {move || match fetch.get() {
                                     Fetch::Fetching => "取得中…".to_owned(),
@@ -120,7 +120,7 @@ pub fn SharePanel(post_id: ThreadPostId, plan: SharePlan) -> impl IntoView {
                             type="button"
                             class="primary"
                             disabled=move || needs_file && file.with(Option::is_none)
-                            on:click=do_share.clone()
+                            on:click=click_fn(do_share.clone())
                         >
                             "共有"
                         </button>

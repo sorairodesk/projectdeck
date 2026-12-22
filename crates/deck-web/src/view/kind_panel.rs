@@ -1,8 +1,8 @@
 //! 企画の種類のタグの付け外し。1つ切り替えるたびにサービスへ保存し、画面は返ってきた値を出す。
 
+use crate::view::small::{change_fn, spawn_local};
 use deck_api::{ProjectId, ProjectKind};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 use web_sys::{Event, HtmlInputElement};
 
 use crate::client;
@@ -66,7 +66,7 @@ pub fn KindPanel(
                         type="checkbox"
                         prop:checked=checked
                         disabled=move || busy.get() || fixed()
-                        on:change=change
+                        on:change=change_fn(change)
                     />
                     {kind.label()}
                 </label>

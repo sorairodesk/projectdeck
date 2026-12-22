@@ -3,9 +3,9 @@
 //! 「取り込む」で Idea の Track にするか、「見送る」でこの端末の帯から外す。題名は外の人の文なので、
 //! 文字として出すだけにする。
 
+use crate::view::small::{For, Show, click_fn, memo, spawn_local};
 use deck_api::ProjectId;
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::browser;
 use crate::cards::{self, OutsideIssue};
@@ -19,7 +19,7 @@ use crate::view::parts::{Notice, NoticeKind};
 pub fn OutsideIssueBand(shared: Shared, project: ProjectId) -> impl IntoView {
     let all = {
         let project = project.clone();
-        Memo::new(move |_| {
+        memo(move |_| {
             shared.snapshot.with(|s| {
                 s.as_ref()
                     .map(|s| cards::outside_issues(s, &project.0))
@@ -34,10 +34,9 @@ pub fn OutsideIssueBand(shared: Shared, project: ProjectId) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let is_skipped = move |issue: &OutsideIssue| skipped.with(|s| s.contains(&issue.key));
-    let waiting = Memo::new(move |_| all.with(|l| l.iter().filter(|i| !is_skipped(i)).count()));
-    let skipped_count =
-        Memo::new(move |_| all.with(|l| l.iter().filter(|i| is_skipped(i)).count()));
-    let lines = Memo::new(move |_| {
+    let waiting = memo(move |_| all.with(|l| l.iter().filter(|i| !is_skipped(i)).count()));
+    let skipped_count = memo(move |_| all.with(|l| l.iter().filter(|i| is_skipped(i)).count()));
+    let lines = memo(move |_| {
         let show = show_skipped.get();
         all.with(|l| {
             l.iter()
@@ -62,7 +61,7 @@ pub fn OutsideIssueBand(shared: Shared, project: ProjectId) -> impl IntoView {
                     type="button"
                     class="queue-band-head"
                     aria-expanded=move || open.get().to_string()
-                    on:click=move |_| open.update(|o| *o = !*o)
+                    on:click=click_fn(move |_| open.update(|o| *o = !*o))
                 >
                     <span class="queue-band-title">
                         {move || match waiting.get() {
@@ -93,7 +92,7 @@ pub fn OutsideIssueBand(shared: Shared, project: ProjectId) -> impl IntoView {
                         />
                     </ol>
                     <Show when=move || { skipped_count.get() > 0 }>
-                        <button type="button" class="outside-toggle" on:click=move |_| show_skipped.update(|s| *s = !*s)>
+                        <button type="button" class="outside-toggle" on:click=click_fn(move |_| show_skipped.update(|s| *s = !*s))>
                             {move || if show_skipped.get() {
                                 "見送ったものを隠す".to_owned()
                             } else {
@@ -147,11 +146,11 @@ fn OutsideRow(
             </a>
             <span class="weak">{format!("書いた人 @{author}")}</span>
             <span class="actions">
-                <button type="button" disabled=move || busy.get() on:click=take>"取り込む"</button>
+                <button type="button" disabled=move || busy.get() on:click=click_fn(take)>"取り込む"</button>
                 <button
                     type="button"
                     disabled=move || busy.get()
-                    on:click=move |_| on_skip.run((skip_key.clone(), !skipped))
+                    on:click=click_fn(move |_| on_skip.run((skip_key.clone(), !skipped)))
                 >
                     {if skipped { "戻す" } else { "見送る" }}
                 </button>

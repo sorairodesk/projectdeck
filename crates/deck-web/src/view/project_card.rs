@@ -5,6 +5,7 @@
 //! 種類のタグの淡い色。枠は無彩色の細線で、進みの横棒・件数・背景は無彩色のまま。
 //! ピン留めのボタンはプレート（リンク）の中に入れられないので、プレートの右上に重ねて置く。
 
+use crate::view::small::click_fn;
 use leptos::prelude::*;
 
 use crate::cards::ProjectCard;
@@ -81,7 +82,7 @@ pub fn ProjectCardView(card: ProjectCard, show_icon: Memo<bool>) -> impl IntoVie
                 title=if pinned { "ピン留めを外す" } else { "ピン留めする（一覧の最上部に固定）" }
                 data-ui="project-pin"
                 data-ui-key=pin_key
-                on:click=move |_| pins::toggle_from_button(&pin_id, &pin_name, !pinned)
+                on:click=click_fn(move |_| pins::toggle_from_button(&pin_id, &pin_name, !pinned))
             >
                 {pin_icon()}
             </button>

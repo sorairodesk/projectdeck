@@ -4,12 +4,12 @@
 //! どちらも1回押すだけで付き、もう一度押すと外れる。答えるまでの画面には何も足さない。
 //! 付いているかは画面で1つの覚え（[`MARKS`]）に持つので、両方に出ていても食い違わない。
 
+use crate::view::small::{click_fn, effect, memo, spawn_local};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use deck_api::{AttentionId, MaterialStats};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::view::time::utc_offset_secs;
@@ -62,7 +62,7 @@ pub(super) fn row_button(id: &AttentionId) -> Option<AnyView> {
 pub(in crate::view) fn MaterialMarkButton(id: AttentionId) -> impl IntoView {
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
-    let marked = Memo::new({
+    let marked = memo({
         let id = id.clone();
         move |_| marks().with(|marks| marks.get(&id).copied().unwrap_or(false))
     });
@@ -94,7 +94,7 @@ pub(in crate::view) fn MaterialMarkButton(id: AttentionId) -> impl IntoView {
             data-ui="attention-material-mark"
             aria-pressed=move || marked.get().to_string()
             aria-disabled=move || busy.get().to_string()
-            on:click=press
+            on:click=click_fn(press)
         >
             "材料が足りなかった"
         </button>
@@ -107,7 +107,7 @@ pub(in crate::view) fn MaterialMarkButton(id: AttentionId) -> impl IntoView {
 #[component]
 pub(super) fn MaterialSummary() -> impl IntoView {
     let stats = RwSignal::new(None::<MaterialStats>);
-    Effect::new(move |_| {
+    effect(move |_| {
         marks().track();
         spawn_local(async move {
             if let Ok(read) = client::fetch_attention_stats(utc_offset_secs()).await {

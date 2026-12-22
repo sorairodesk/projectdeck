@@ -1,5 +1,6 @@
 //! bot の返答の下に出す、Deck への書き込みのカード。決め方は [`crate::bot_cards`]。
 
+use crate::view::small::memo;
 use std::sync::Arc;
 
 use deck_api::{ConversationMessage, SessionId};
@@ -55,7 +56,7 @@ fn CardList(
     messages: Signal<Vec<Arc<ConversationMessage>>>,
     results: Memo<Results>,
 ) -> impl IntoView {
-    let written = Memo::new(move |_| {
+    let written = memo(move |_| {
         let list = messages.get();
         results.with(|r| {
             list.iter()
@@ -71,7 +72,7 @@ fn CardList(
                     {list
                         .into_iter()
                         .map(|w| {
-                            let card = Memo::new(move |_| {
+                            let card = memo(move |_| {
                                 shared.snapshot.with(|s| {
                                     s.as_ref().map(|s| bot_cards::card(&w, s))
                                 })

@@ -2,9 +2,9 @@
 //! 新しい作業用のセッションはその Mac の Claude で動く。携帯の印は「使っていいよ」の合図で、
 //! 立っている間、統括 dot は承認を待たずに作業を始めてよい。
 
+use crate::view::small::{For, Show, change_fn, spawn_local};
 use deck_api::{Device, DeviceKind, DeviceList, HostId};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::view::load::load;
@@ -95,7 +95,7 @@ pub fn DeviceMenu() -> impl IntoView {
                                 <input
                                     type="checkbox"
                                     prop:checked=device.available
-                                    on:change=move |ev| toggle(id.clone(), event_target_checked(&ev))
+                                    on:change=change_fn(move |ev| toggle(id.clone(), event_target_checked(&ev)))
                                 />
                                 {device.name.clone()}
                             </label>

@@ -1,6 +1,7 @@
 //! スレッドの会話。スレッドのセッションの発言を古い順に並べ、日付が変わる所に区切りを入れ、送る欄を置く。
 //! 会話の代わりに、同じセッションのステップ（LLM の呼び出しとツールの実行）を時間の流れで見ることもできる（#486）。
 
+use crate::view::small::{For, Show, change_fn, click_fn, memo};
 use deck_api::{
     ChatLine, MessageRef, ProjectId, SessionId, SessionState, ThreadAnchor, ThreadId, ThreadPage,
 };
@@ -38,9 +39,9 @@ pub fn ThreadChat(
     /// 開く前の既読の位置。会話の中に「ここから新着」の区切りを置かないときは `None`。
     before: Memo<Option<Before>>,
 ) -> impl IntoView {
-    let session = Memo::new(move |_| data.with(|p| p.as_ref().and_then(|p| p.session.clone())));
+    let session = memo(move |_| data.with(|p| p.as_ref().and_then(|p| p.session.clone())));
     // セッションの状態や累計が変わったら、発言を取り直す。返答の終わりもこれで分かる。
-    let observed = Memo::new(move |_| {
+    let observed = memo(move |_| {
         let id = session.get()?;
         shared
             .snapshot
@@ -49,11 +50,11 @@ pub fn ThreadChat(
     let sent = RwSignal::new(0_u32);
     // 発言の「引用して返す」が、下の入力欄へ入れる口。
     ComposerSlot::provide();
-    let level = Memo::new(move |_| shared.mode.get().mode.detail());
+    let level = memo(move |_| shared.mode.get().mode.detail());
     // 省データの間は、添えた写真を押すまで取らない（作業セッションの会話と同じ）。
     let saver = saver_signal(shared);
     // Claude が返事の途中か、とその返事が何回目か（この画面で見た分）。返事が始まるたびに進める。
-    let turn = Memo::new(move |last: Option<&(bool, u32)>| {
+    let turn = memo(move |last: Option<&(bool, u32)>| {
         let (was, count) = last.copied().unwrap_or_default();
         let now = observed.with(|s| s.as_ref().is_some_and(|s| s.state.in_turn()));
         (now, if now && !was { count + 1 } else { count })
@@ -87,7 +88,7 @@ pub fn ThreadChat(
         move || observed.with(|s| s.as_ref().map(|s| s.state)) == Some(SessionState::Working);
     // 区切りを置く発言。人に向けた発言（bot の返答と節目の知らせ）のうち、開く前に読んでいなかった最初のもの。
     // 読み込んだ最初のものから新着で、それより前の発言を読み込んでいなければ、先頭に断りを出す。
-    let new_at = Memo::new(move |_| {
+    let new_at = memo(move |_| {
         let before = before.get()?;
         let busy = observed.with(|s| s.as_ref().is_some_and(|s| s.state.in_turn()));
         loaded.data.with(|page| {
@@ -104,7 +105,7 @@ pub fn ThreadChat(
         data.with(|page| page.as_ref().map(|page| page.project.clone()))
     });
     // 下の「結論を bot に渡す」に使う、Claude の最後の返事。
-    let reply = Memo::new(move |_| {
+    let reply = memo(move |_| {
         loaded.data.with(|page| {
             let (lines, _, _) = page.as_ref()?;
             threads::last_reply(lines).map(str::to_owned)
@@ -112,7 +113,7 @@ pub fn ThreadChat(
     });
     // Claude の最後の返事がまだそろっていないか。返事が終わっても、発言を取り直すまでは途中の文が手元に
     // 残っているので、取り直しを待つ。状態が届いていない（前に残した状態を出している）ときも同じ。
-    let waiting = Memo::new(move |_| {
+    let waiting = memo(move |_| {
         let now = turn.get();
         now.0
             || shared.cached.get()
@@ -152,7 +153,7 @@ pub fn ThreadChat(
                 class:on=move || shown.get() == which
                 aria-pressed=move || (shown.get() == which).to_string()
                 title=title
-                on:click=move |_| shown.set(which)
+                on:click=click_fn(move |_| shown.set(which))
             >
                 {name}
             </button>
@@ -364,7 +365,7 @@ fn ThreadWrite(
                 class:on=move || mode.get() == which
                 aria-pressed=move || (mode.get() == which).to_string()
                 title=title
-                on:click=move |_| mode.set(which)
+                on:click=click_fn(move |_| mode.set(which))
             >
                 {name}
             </button>
@@ -452,7 +453,7 @@ fn ThreadReply(
                 placeholder="スレッドに返信を残す（Claude は動かない）"
                 aria-label="スレッドへの返信"
                 prop:value=move || text.get()
-                on:input=move |ev| text.set(event_target_value(&ev))
+                on:input=change_fn(move |ev| text.set(event_target_value(&ev)))
             ></textarea>
             <div class="actions">
                 <button

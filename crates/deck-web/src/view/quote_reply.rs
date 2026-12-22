@@ -3,6 +3,7 @@
 //! 引用して返すは、発言の先頭の数行を Markdown の引用にして、その会話の入力欄へ入れる軽い応答。
 //! 腰を据えて別の話に分けるときは、スレッドを作る（[`crate::view::start_thread`]）。
 
+use crate::view::small::click_fn;
 use leptos::prelude::*;
 
 use crate::composer::{InsertAt, InsertShape};
@@ -70,7 +71,7 @@ fn QuoteReplyButton(
                 aria-label=move || label.try_get_value().unwrap_or_default()
                 disabled=move || slot.blocked()
                 on:pointerdown=on_press
-                on:click=on_click
+                on:click=click_fn(on_click)
             >
                 "引用して返す"
             </button>

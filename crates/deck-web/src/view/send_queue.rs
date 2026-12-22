@@ -4,6 +4,7 @@
 //! 書き直しと取り消しができる。一覧はサービスから取り、送ったとき（`reload`）と、残りがあるあいだに
 //! 全体の版（`rev`）が進んだとき（ターンの終わりで渡ったかもしれない）に取り直す。
 
+use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use std::future::Future;
 
 use deck_api::{
@@ -11,7 +12,6 @@ use deck_api::{
     SessionId,
 };
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::base::{ClientError, Connection};
 use crate::client;
@@ -76,7 +76,7 @@ pub fn QueuedMessages(
             }
         });
     };
-    Effect::new(move |previous: Option<Option<QueueOwner>>| {
+    effect(move |previous: Option<Option<QueueOwner>>| {
         let now = owner.get();
         reload.track();
         // 持ち主が替わったら、前の持ち主の一覧と、返ってきていない応答を捨てる。
@@ -87,8 +87,8 @@ pub fn QueuedMessages(
         refetch();
         now
     });
-    let rev = Memo::new(move |_| shared.snapshot.with(|s| s.as_ref().map(|s| s.rev)));
-    Effect::new(move |seen: Option<()>| {
+    let rev = memo(move |_| shared.snapshot.with(|s| s.as_ref().map(|s| s.rev)));
+    effect(move |seen: Option<()>| {
         rev.track();
         if seen.is_some() && !items.with_untracked(Vec::is_empty) {
             refetch();
@@ -97,12 +97,12 @@ pub fn QueuedMessages(
 
     // 順番待ちの文が渡されると、会話に新しい発言が増える。版（`rev`）が進まない渡し方でも欄から消えるよう、
     // 会話の最後の発言が変わったときも取り直す。
-    let last_seq = Memo::new(move |_| {
+    let last_seq = memo(move |_| {
         shared
             .chat
             .with(|c| c.messages().last().map(|m| (m.session.clone(), m.seq)))
     });
-    Effect::new(move |seen: Option<()>| {
+    effect(move |seen: Option<()>| {
         last_seq.track();
         if seen.is_some() && !items.with_untracked(Vec::is_empty) {
             refetch();
@@ -180,10 +180,10 @@ pub fn QueuedMessages(
                         rows="3"
                         aria-label="順番待ちの文を書き直す"
                         prop:value=move || editing.with(|e| e.as_ref().map(|(_, t)| t.clone()).unwrap_or_default())
-                        on:input=move |ev| {
+                        on:input=change_fn(move |ev| {
                             let value = event_target_value(&ev);
                             editing.update(|e| if let Some((_, t)) = e { *t = value });
-                        }
+                        })
                         on:keydown=move |ev| {
                             if ev.key() == "Enter" && (ev.ctrl_key() || ev.meta_key()) && !ev.is_composing() {
                                 ev.prevent_default();
@@ -196,20 +196,20 @@ pub fn QueuedMessages(
                     <Show
                         when=is_editing
                         fallback=move || view! {
-                            <button type="button" disabled=move || busy.get() on:click=start.clone()>"書き直す"</button>
+                            <button type="button" disabled=move || busy.get() on:click=click_fn(start.clone())>"書き直す"</button>
                         }
                     >
                         <button
                             type="button"
                             class="primary"
                             disabled=move || busy.get() || editing.with(|e| e.as_ref().is_none_or(|(_, t)| t.trim().is_empty()))
-                            on:click=move |_| save()
+                            on:click=click_fn(move |_| save())
                         >
                             "保存"
                         </button>
-                        <button type="button" on:click=move |_| editing.set(None)>"やめる"</button>
+                        <button type="button" on:click=click_fn(move |_| editing.set(None))>"やめる"</button>
                     </Show>
-                    <button type="button" disabled=move || busy.get() on:click=move |_| cancel(id.get_value())>
+                    <button type="button" disabled=move || busy.get() on:click=click_fn(move |_| cancel(id.get_value()))>
                         "取り消す"
                     </button>
                 </div>
@@ -325,8 +325,8 @@ async fn wait_until_resumed(outbox: RwSignal<Outbox>) -> bool {
 /// 出来事のストリームがつながり直したら、つながるのを待っている文を押した順に送る。回線が戻ったとき
 /// （`online`）もストリームを開き直すので、ここで分かる。送る欄の部品の中で呼ぶ。
 pub fn resume_on_connect(shared: Shared, outbox: RwSignal<Outbox>, drain: impl Fn() + 'static) {
-    let online = Memo::new(move |_| shared.connection.with(|c| matches!(c, Connection::Online)));
-    Effect::new(move |seen: Option<()>| {
+    let online = memo(move |_| shared.connection.with(|c| matches!(c, Connection::Online)));
+    effect(move |seen: Option<()>| {
         if online.get() && seen.is_some() && outbox.try_update(Outbox::resume) == Some(true) {
             drain();
         }
@@ -389,8 +389,8 @@ pub fn OutboxView(
                     <p class="hint">"ページを閉じると、送っていない文は消えます（端末には残しません）。"</p>
                     {photo_note()}
                     <div class="actions">
-                        <button type="button" on:click=move |_| on_retry.run(())>"今すぐ送る"</button>
-                        <button type="button" data-ui="outbox-discard" on:click=discard>"取りやめて書き戻す"</button>
+                        <button type="button" on:click=click_fn(move |_| on_retry.run(()))>"今すぐ送る"</button>
+                        <button type="button" data-ui="outbox-discard" on:click=click_fn(discard)>"取りやめて書き戻す"</button>
                     </div>
                 })}
                 {move || outbox.with(|o| o.failed().map(str::to_owned)).map(|reason| view! {
@@ -401,18 +401,18 @@ pub fn OutboxView(
                     })}
                     <div class="actions">
                         {restart().map(|on_restart| view! {
-                            <button type="button" class="primary" on:click=move |_| on_restart.run(())>
+                            <button type="button" class="primary" on:click=click_fn(move |_| on_restart.run(()))>
                                 "新しいセッションで始める"
                             </button>
                         })}
                         <button
                             type="button"
                             class:primary=move || restart().is_none()
-                            on:click=move |_| on_retry.run(())
+                            on:click=click_fn(move |_| on_retry.run(()))
                         >
                             "送り直す"
                         </button>
-                        <button type="button" data-ui="outbox-discard" on:click=discard>
+                        <button type="button" data-ui="outbox-discard" on:click=click_fn(discard)>
                             "取りやめて書き戻す"
                         </button>
                     </div>

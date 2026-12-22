@@ -3,6 +3,7 @@
 //! 読み解きは [`crate::notice`]。ここは描くだけにする。種類は色と記号と文字の3つで示し、
 //! 色だけに頼らない。長い本文は `<details>` でたたむ。
 
+use crate::view::small::click_fn;
 use leptos::prelude::*;
 
 use crate::notice::{NoticeTone, ParsedNotice, should_fold};
@@ -49,7 +50,7 @@ pub fn NoticeCard(notice: ParsedNotice, at: String) -> impl IntoView {
             view! {
                 <div class="notice-fold" class:is-open=move || open.get()>
                     <div class="notice-fold-body">{markdown_view(&detail)}</div>
-                    <button type="button" class="notice-fold-toggle" on:click=move |_| open.update(|o| *o = !*o)>
+                    <button type="button" class="notice-fold-toggle" on:click=click_fn(move |_| open.update(|o| *o = !*o))>
                         {move || if open.get() { "たたむ" } else { "続きを読む" }}
                     </button>
                 </div>

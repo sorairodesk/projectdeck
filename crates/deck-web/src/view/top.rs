@@ -2,11 +2,11 @@
 //! 企画へは左の欄（スマホ幅では下のタブの Deck）から移る。全体の画面と通信の設定は、
 //! 決めた画面の形のとおり左の欄の「その他」に置く（view/nav.rs）。
 
+use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use std::collections::HashSet;
 
 use deck_api::{FetchState, StateSnapshot};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::base::Connection;
 use crate::cards;
@@ -89,7 +89,7 @@ pub fn TopBar(shared: Shared, refresh: Refresh, pick: Pick, page: Signal<Page>) 
         ..
     } = shared;
     let fetching = move || refresh.running.get() || connection.get() == Connection::Connecting;
-    let project = Memo::new(move |_| page.with(|p| p.project().cloned()));
+    let project = memo(move |_| page.with(|p| p.project().cloned()));
     let on_settings = move || page.with(|p| matches!(p, Page::ProjectSettings(_)));
     view! {
         <header class="top" data-ui="top-bar">
@@ -100,7 +100,7 @@ pub fn TopBar(shared: Shared, refresh: Refresh, pick: Pick, page: Signal<Page>) 
                             type="button"
                             class="link-state offline"
                             title="今すぐつなぐ"
-                            on:click=move |_| shared.connect_now.update(|n| *n = n.wrapping_add(1))
+                            on:click=click_fn(move |_| shared.connect_now.update(|n| *n = n.wrapping_add(1)))
                         >
                             "オフライン"
                         </button>
@@ -128,7 +128,7 @@ pub fn TopBar(shared: Shared, refresh: Refresh, pick: Pick, page: Signal<Page>) 
                     type="button"
                     class="top-refresh"
                     title="GitHub から企画・Issue・PR を取り直す"
-                    on:click=move |_| refresh.start(snapshot)
+                    on:click=click_fn(move |_| refresh.start(snapshot))
                     disabled=move || refresh.running.get()
                     data-ui="top-refresh"
                 >
@@ -184,7 +184,7 @@ pub fn Notices(shared: Shared, refresh: Refresh) -> impl IntoView {
                     <button
                         type="button"
                         class="notice-action"
-                        on:click=move |_| connect_now.update(|n| *n = n.wrapping_add(1))
+                        on:click=click_fn(move |_| connect_now.update(|n| *n = n.wrapping_add(1)))
                     >
                         "今すぐつなぐ"
                     </button>
@@ -193,18 +193,18 @@ pub fn Notices(shared: Shared, refresh: Refresh) -> impl IntoView {
         }
         _ => None,
     };
-    let failures = Memo::new(move |_| {
+    let failures = memo(move |_| {
         snapshot.with(|s| {
             s.as_ref()
                 .map(|s| cards::source_failures(s, now(), utc_offset_secs()))
                 .unwrap_or_default()
         })
     });
-    let held = Memo::new(move |_| snapshot.with(|s| s.as_ref().and_then(cards::held_writes)));
+    let held = memo(move |_| snapshot.with(|s| s.as_ref().and_then(cards::held_writes)));
     // 閉じた取得元の失敗の鍵。ページを開き直すと、まだ失敗していれば帯をもう一度出す。
     let closed = RwSignal::new(HashSet::<&'static str>::new());
     // 失敗でなくなった取得元は忘れる。いったん直ってまた失敗したら、帯をもう一度出す。
-    Effect::new(move |_| {
+    effect(move |_| {
         let failing: HashSet<&'static str> = failures.with(|f| f.iter().map(|f| f.key).collect());
         if closed.with_untracked(|c| c.iter().any(|k| !failing.contains(k))) {
             closed.update(|c| c.retain(|k| failing.contains(k)));
@@ -272,7 +272,7 @@ fn SourceFailureNotice(
                             <button
                                 type="button"
                                 class="notice-action"
-                                on:click=move |_| closed.update(|c| { c.insert(key); })
+                                on:click=click_fn(move |_| closed.update(|c| { c.insert(key); }))
                             >
                                 "閉じる"
                             </button>
@@ -293,7 +293,7 @@ fn SourceFailureNotice(
                 <button
                     type="button"
                     class="notice-action"
-                    on:click=move |_| closed.update(|c| { c.remove(key); })
+                    on:click=click_fn(move |_| closed.update(|c| { c.remove(key); }))
                 >
                     "開く"
                 </button>

@@ -6,6 +6,7 @@
 //!
 //! 会話の中の選択肢の解析は [`crate::choices`] が行い、本文のほかの部分は Markdown に渡す。
 
+use crate::view::small::click_fn;
 use leptos::prelude::*;
 
 use crate::choices::{self, Choice, Segment};
@@ -124,7 +125,7 @@ pub fn ChoiceButtons(
                         class:choice-recommended=item.recommended
                         aria-pressed=move || on().to_string()
                         disabled=move || locked.get()
-                        on:click=move |_| pick.run(index)
+                        on:click=click_fn(move |_| pick.run(index))
                     >
                         <span class="choice-label">{item.label}</span>
                         {item.recommended.then(|| view! { <span class="chip">"推奨"</span> })}

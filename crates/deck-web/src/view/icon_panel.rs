@@ -4,6 +4,7 @@
 //! 提案は「図柄 × 地の色」で届くので、ここで PNG に描く。見本も登録するものも同じ [`draw`] で描き、
 //! 登録は手で選んだ画像と同じ口に送る。候補を選ぶまで、今のアイコンは変わらない。
 
+use crate::view::small::{Show, change_fn, click_fn, spawn_local};
 use std::future::Future;
 
 use deck_api::{
@@ -12,7 +13,7 @@ use deck_api::{
 use leptos::prelude::*;
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::prelude::Closure;
-use wasm_bindgen_futures::{JsFuture, spawn_local};
+use wasm_bindgen_futures::JsFuture;
 use web_sys::{Blob, CanvasRenderingContext2d, Event, HtmlCanvasElement, HtmlInputElement};
 
 use crate::base::ClientError;
@@ -170,7 +171,7 @@ fn Suggestions(
                         type="button"
                         aria-label=format!("「{name}」をアイコンにする")
                         disabled=move || busy.get()
-                        on:click=move |_| choose.run((glyph, color))
+                        on:click=click_fn(move |_| choose.run((glyph, color)))
                     >
                         "これにする"
                     </button>
@@ -287,11 +288,11 @@ pub fn IconPanel(
                         type="file"
                         accept="image/png,image/jpeg"
                         disabled=move || busy.get()
-                        on:change=upload
+                        on:change=change_fn(upload)
                     />
                 </label>
                 <Show when=move || has_icon.get()>
-                    <button type="button" disabled=move || busy.get() on:click=remove>
+                    <button type="button" disabled=move || busy.get() on:click=click_fn(remove)>
                         "削除"
                     </button>
                 </Show>
@@ -302,7 +303,7 @@ pub fn IconPanel(
                     type="button"
                     node_ref=suggest_button
                     disabled=move || busy.get()
-                    on:click=suggest
+                    on:click=click_fn(suggest)
                 >
                     {move || match (suggesting.get(), found.with(Option::is_some)) {
                         (true, _) => "選んでいます…",
@@ -311,7 +312,7 @@ pub fn IconPanel(
                     }}
                 </button>
                 <Show when=move || found.with(Option::is_some)>
-                    <button type="button" disabled=move || busy.get() on:click=dismiss>
+                    <button type="button" disabled=move || busy.get() on:click=click_fn(dismiss)>
                         "候補を閉じる"
                     </button>
                 </Show>

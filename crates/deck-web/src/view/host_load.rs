@@ -2,6 +2,7 @@
 //! CPU・メモリ・GPU・ディスク、Claude の5時間の利用枠、Deck が動かしているもの（セッション・CI・そのほか）の
 //! 使用量（5秒ごと）と、費用の台帳（直近7日、開いたときと「取り直す」で取る）を出す。
 
+use crate::view::small::{click_fn, effect, memo};
 use std::collections::HashMap;
 
 use deck_api::{
@@ -29,7 +30,7 @@ const CAPACITY_EVERY_SECS: u32 = 30;
 
 #[component]
 pub fn LoadPage(shared: Shared) -> impl IntoView {
-    let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
+    let saver = memo(move |_| shared.mode.get().mode.is_saver());
     let polled: Polled<HostStatus> = poll(EVERY_SECS, saver, client::fetch_host_status);
     let Polled {
         loaded,
@@ -37,7 +38,7 @@ pub fn LoadPage(shared: Shared) -> impl IntoView {
         clock,
         ..
     } = polled;
-    let names = Memo::new(move |_| {
+    let names = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref()
                 .map(|s| {
@@ -49,7 +50,7 @@ pub fn LoadPage(shared: Shared) -> impl IntoView {
                 .unwrap_or_default()
         })
     });
-    let tracks = Memo::new(move |_| {
+    let tracks = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref()
                 .map(|s| {
@@ -90,7 +91,7 @@ pub fn LoadPage(shared: Shared) -> impl IntoView {
                     <span class="weak">
                         {move || if saver.get() { "通信を抑えるモードでは自動で取り直しません" } else { "5秒ごと" }}
                     </span>
-                    <button type="button" class="button" on:click=move |_| again.update(|n| *n += 1)>"取り直す"</button>
+                    <button type="button" class="button" on:click=click_fn(move |_| again.update(|n| *n += 1))>"取り直す"</button>
                 </span>
             </PageHead>
             <HostCapacityPanel saver names />
@@ -451,7 +452,7 @@ fn usage_table((label, ui, heads): UsageTable, rows: Vec<FinishedRow>) -> impl I
 #[component]
 fn CostLedgerPanel(again: RwSignal<u32>, names: Memo<HashMap<ProjectId, String>>) -> impl IntoView {
     let ledger = RwSignal::new(None::<deck_api::CostLedger>);
-    Effect::new(move |_| {
+    effect(move |_| {
         again.track();
         leptos::task::spawn_local(async move {
             if let Ok(fresh) = client::fetch_cost_ledger().await {
@@ -544,7 +545,7 @@ fn scope_tabs(scope: RwSignal<ShareScope>) -> impl IntoView {
                 class="tab"
                 class:on=on
                 aria-pressed=move || on().to_string()
-                on:click=move |_| scope.set(value)
+                on:click=click_fn(move |_| scope.set(value))
             >
                 {label}
             </button>
