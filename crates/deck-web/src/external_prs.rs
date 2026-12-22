@@ -172,7 +172,7 @@ pub fn track_title(pr: &GitHubItem) -> String {
 
 #[cfg(test)]
 mod tests {
-    use deck_api::{Timestamp, TrackCard};
+    use deck_api::TrackCard;
 
     use super::*;
 
@@ -340,7 +340,7 @@ mod tests {
         assert_eq!(texts.len(), 2);
         assert!(texts[0].contains("o/r") && texts[0].contains("落ちている"));
         assert!(texts[0].contains("一度も読めていません"));
-        found.repos[0].fetched_at = Some(Timestamp("2026-12-22T00:00:00Z".into()));
+        found.repos[0].fetched_at = Some(serde_json::from_str("\"2026-12-22T00:00:00Z\"").unwrap());
         assert!(warnings(&found)[0].contains("前に読めた分"));
         assert_eq!(heading(&[]), "外部 PR を確かめられません");
         assert_eq!(
