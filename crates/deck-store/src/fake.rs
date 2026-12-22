@@ -58,6 +58,8 @@ pub struct MemoryStore {
     /// bot の発言の、渡す直前の印を書けない・渡したあとに消せない（保存の失敗の試験用、#773）。複製とも共有する。
     pub fail_bot_outbox_marks: Arc<AtomicBool>,
     pub fail_bot_outbox_removes: Arc<AtomicBool>,
+    /// 判断待ちを開く書き込みを失敗させる（保存の失敗の試験用、#773）。複製とも共有する。
+    pub fail_attention_opens: Arc<AtomicBool>,
     agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
     launch_stamps: Vec<(SessionId, deck_api::LaunchStamp)>,
     project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
@@ -999,6 +1001,14 @@ impl DeckStore for MemoryStore {
         {
             return Err(StoreError::idempotency_known(key));
         }
+        if self.fail_attention_opens.load(Ordering::SeqCst)
+            && write
+                .events
+                .iter()
+                .any(|event| matches!(event, DeckEvent::AttentionOpened(_)))
+        {
+            return Err(StoreError::Io("判断待ちの保存に失敗（試験）".into()));
+        }
         // 途中で失敗したら何も記録しないように、写しに当てはめてから入れ替える。
         let mut next = self.clone();
         for mut event in write.events {
@@ -1461,6 +1471,9 @@ impl BotControlStore for MemoryStore {
         for (table, id, body) in &commit.docs {
             self.bot_docs
                 .insert((bot_table_key(*table), id.clone()), body.clone());
+        }
+        for (table, id) in &commit.remove {
+            self.bot_docs.remove(&(bot_table_key(*table), id.clone()));
         }
         Ok(next)
     }

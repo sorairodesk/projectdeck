@@ -37,6 +37,7 @@
 //! - PR が merge・close されただけの作業の再開の確認：Refs の PR のあとに続きがあることも、close した PR を
 //!   作り直すこともある。Issue も閉じれば Track が Done になり（`tracks/done.rs`）、そこで閉じる。
 //! - 足りないテストの案（`merge_queue/test_ideas.rs`）：PR が merge されたあとでも、案を Track にするかを選べる。
+//!   その Issue を「もう1度作る／やめる」は、元の Issue が見つかったときに `test_ideas.rs` が閉じる。
 //! - 予算の知らせ（`budget_policy.rs`）：次の期間のものを出すときに差し替えるだけで、この整理では見ていない。
 //! - 止まりとぶつかりの知らせ、CLI の権限の確認、ハーネス・アカウントなどの確認：それぞれの見張りが
 //!   自分で閉じる。

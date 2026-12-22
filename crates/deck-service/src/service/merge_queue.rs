@@ -534,17 +534,22 @@ impl Service {
     pub fn advance_merge_queue(&self) -> Result<(), StoreError> {
         // 書いてよいかは、この世代の間だけ有効。停止をまたいだら、書く直前の確認で断る。
         let permit = self.bot_generation();
-        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。GitHub に
-        // 送るのは、2つの外す操作（[`withdraw`]）だけ。
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。行うのは、
+        // 自動レビューの実行と結果の保存、テストの案の行の照合（Deck の中の保存だけ）と、2つの外す操作
+        // （[`withdraw`]）だけ。
         if !self.bot_running() {
             let Some(queue) = self.merge_queue.get() else {
                 return Ok(());
             };
-            let _queue = lock(&self.queue_lock);
-            return queue
-                .repos
-                .iter()
-                .try_for_each(|config| report(config, self.withdraw_only(queue, config)));
+            let result = {
+                let _queue = lock(&self.queue_lock);
+                queue
+                    .repos
+                    .iter()
+                    .try_for_each(|config| self.advance_fenced_repo(queue, config))
+            };
+            self.reconcile_test_ideas(queue);
+            return result;
         }
         // PR の節目は、マージキューを設定していなくても（CI の失敗など）書いているセッションに知らせる。
         self.send_pr_notices();
@@ -570,13 +575,24 @@ impl Service {
         result
     }
 
+    /// 停止中か保護中のリポジトリで行うこと：自動レビューの実行と結果の保存、2つの外す操作。片方の GitHub の
+    /// 失敗で、もう片方を飛ばさない。`queue_lock` を持って呼ぶ。
+    fn advance_fenced_repo(
+        &self,
+        queue: &MergeQueue,
+        config: &QueueRepo,
+    ) -> Result<(), StoreError> {
+        report(config, self.withdraw_only(queue, config))?;
+        report(config, self.review_only_repo(queue, config))
+    }
+
     /// 1つのリポジトリを進める。開いている PR の一覧を1回だけ読み、件を合わせてから、レビューを進める
     /// （この回に入れた件は次の回から合わせる）。
     fn advance_repo(&self, queue: &MergeQueue, config: &QueueRepo) -> Result<(), QueueError> {
-        // bot 一時停止（#773）：保護中の範囲（個別排他）に重なる repo は、Running でも読取り専用。件の更新・
-        // ラベル・レビューの書込みは、排他が解けるまで始めない。外す操作だけは行う。
+        // bot 一時停止（#773）：保護中の範囲（個別排他）に重なる repo は、Running でも停止中と同じに扱う。件の
+        // 更新・ラベル・キューへの投入は、排他が解けるまで始めない。
         if !self.bot_repo_writable(&config.repo) {
-            return self.withdraw_only(queue, config);
+            return Ok(self.advance_fenced_repo(queue, config)?);
         }
         let entries = self.queue_entries()?;
         self.observe_deployed(queue, config, &entries)?;

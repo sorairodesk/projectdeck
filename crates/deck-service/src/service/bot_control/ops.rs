@@ -11,9 +11,9 @@ use std::time::Instant;
 
 use deck_agent::{BotStopRequest, STOP_DEADLINE, StartedBy, StopError, StopOp, StopPort};
 use deck_api::{
-    ApiError, ApiErrorKind, BotApprovalKind, BotControlCommand, BotControlResponse,
-    BotControlStatus, BotHandoffMode, BotOperation, BotPhase, BotScope, Ownership, SessionId,
-    SessionRole, SessionState, Timestamp,
+    ApiError, ApiErrorKind, AttentionItem, BotApprovalKind, BotControlCommand, BotControlResponse,
+    BotControlStatus, BotHandoffMode, BotOperation, BotPhase, BotScope, DeckEvent, Ownership,
+    SessionId, SessionRole, SessionState, Timestamp,
 };
 use deck_store::{BotControlCommit, BotTable, StoreError};
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,18 @@ use super::ports::{HandoffPort, HostObserver, UnwiredHandoffPort, UnwiredHostObs
 use super::scope::{self, PartitionRegistry};
 use super::state::{BotState, ExclusionSource, Item, ItemKind, ItemStatus, Release};
 use crate::service::{Service, api_error, internal, lock};
+
+/// [`Service::bot_open_attention`] の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opening {
+    Opened,
+    /// 同じ ID の判断待ちがもうある（開いているか、閉じている）。
+    Exists,
+    /// 停止中か、リポジトリが保護中。
+    Held,
+    /// もう聞く必要がない。
+    Moot,
+}
 
 type RestoreHook = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
@@ -54,6 +66,9 @@ pub(crate) struct BotRuntime {
     /// 試験用：この名前の境界を通るときに、本物の停止（所有者の `pause`）を差し込む。
     #[cfg(test)]
     pub(super) test_pause_at: Mutex<Option<String>>,
+    /// 試験用：この名前の境界で落ちる（panic）。
+    #[cfg(test)]
+    pub(super) test_crash_at: Mutex<Option<String>>,
 }
 
 impl Default for BotRuntime {
@@ -73,6 +88,8 @@ impl Default for BotRuntime {
             checked: Mutex::new(HashMap::new()),
             #[cfg(test)]
             test_pause_at: Mutex::new(None),
+            #[cfg(test)]
+            test_crash_at: Mutex::new(None),
         }
     }
 }
@@ -227,6 +244,7 @@ impl Service {
                 })
                 .collect(),
             docs,
+            remove: vec![],
         };
         let next = lock(&self.inner)
             .store
@@ -268,6 +286,7 @@ impl Service {
                 })
                 .collect(),
             docs,
+            remove: vec![],
         };
         lock(&self.inner)
             .store
@@ -351,6 +370,7 @@ impl Service {
                 control: None,
                 audit: vec![],
                 docs,
+                remove: vec![],
             })?;
         self.bot_remember(&state);
         Ok(())
@@ -458,6 +478,33 @@ impl Service {
         self.bot.gate.allows(&BotTarget::repo(repo))
     }
 
+    /// 定期の処理が判断待ちを開く入口。`inner` の同じロックの中で、`repo` に書けるか、同じ ID の判断待ちがもう
+    /// ないか、まだ聞く必要があるか（`still`）を確かめてから保存する。停止も `inner` の内側でフェンスを閉じるので、
+    /// 停止が先なら1件も開かない。`runtime` は要らず、`inner` を持たずに呼ぶ。
+    pub(crate) fn bot_open_attention(
+        &self,
+        repo: &deck_api::RepoRef,
+        item: AttentionItem,
+        still: impl FnOnce(&dyn deck_store::DeckStore) -> Result<bool, StoreError>,
+    ) -> Result<Opening, StoreError> {
+        self.bot_boundary("open-attention");
+        let mut inner = lock(&self.inner);
+        if !self.bot_repo_writable_unlocked(repo) {
+            return Ok(Opening::Held);
+        }
+        match inner.store.attention(&item.id) {
+            Ok(_) => return Ok(Opening::Exists),
+            Err(StoreError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        if !still(inner.store.as_ref())? {
+            return Ok(Opening::Moot);
+        }
+        let now = item.created_at;
+        self.record(&mut inner, now, DeckEvent::AttentionOpened(item))?;
+        Ok(Opening::Opened)
+    }
+
     /// 利用者の merge／review 系の書込み（キューへの投入・取り外し）の入口用。保護中の範囲への書込みだけ断る。
     pub(crate) fn bot_repo_exclusion_gate(&self, repo: &deck_api::RepoRef) -> Result<(), ApiError> {
         self.bot_exclusion_gate(&scope::repo_all(&format!("{}/{}", repo.owner, repo.name)))
@@ -482,6 +529,8 @@ impl Service {
 
     #[cfg(test)]
     pub(crate) fn bot_boundary(&self, point: &str) {
+        let crash = lock(&self.bot.test_crash_at).take_if(|at| at == point);
+        assert!(crash.is_none(), "{point} で落ちる（試験）");
         let hit = {
             let mut at = lock(&self.bot.test_pause_at);
             if at.as_deref() == Some(point) {
@@ -499,6 +548,12 @@ impl Service {
     #[cfg(test)]
     pub(crate) fn bot_test_pause_at(&self, point: &str) {
         *lock(&self.bot.test_pause_at) = Some(point.to_string());
+    }
+
+    /// 試験用：次に通る境界 `point` で落ちる。
+    #[cfg(test)]
+    pub(crate) fn bot_test_crash_at(&self, point: &str) {
+        *lock(&self.bot.test_crash_at) = Some(point.to_string());
     }
 
     /// 試験用：所有者として `pause`（引き渡しなし）を今すぐ出す。

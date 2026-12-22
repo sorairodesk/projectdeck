@@ -28,7 +28,7 @@ pub use deck_store::{
 pub use http_body_util::BodyExt;
 pub use serde::Serialize;
 pub use serde::de::DeserializeOwned;
-pub use std::collections::{HashMap, VecDeque};
+pub use std::collections::{HashMap, HashSet, VecDeque};
 pub use std::io::Read;
 pub use std::path::PathBuf;
 pub use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -69,6 +69,9 @@ pub struct RuntimeState {
     pub no_room: bool,
     /// 次の送信を、この失敗にする（渡していない）。
     pub fail_send: Option<AgentError>,
+    /// 届いたか分からない失敗のあと、本物と同じくその実行に印を残す（[`AgentRuntime::write_unknown`]）。
+    pub keep_unknown: bool,
+    pub write_unknown: HashSet<SessionId>,
 }
 
 /// [`FakeAgentRuntime`] に、本物の deck-agent が出す出来事を足した差し替え。
@@ -92,6 +95,10 @@ impl AgentRuntime for TestRuntime {
 
     fn live_sessions(&self) -> Vec<SessionId> {
         self.0.lock().unwrap().fake.live_sessions()
+    }
+
+    fn write_unknown(&self, id: &SessionId) -> bool {
+        self.0.lock().unwrap().write_unknown.contains(id)
     }
 
     fn start(&mut self, spec: LaunchSpec) -> Result<StartedSession, AgentError> {
@@ -129,6 +136,9 @@ impl AgentRuntime for TestRuntime {
     ) -> Result<SendOutcome, AgentError> {
         let mut state = self.0.lock().unwrap();
         if let Some(error) = state.fail_send.take() {
+            if state.keep_unknown && error == AgentError::DeliveryUnknown {
+                state.write_unknown.insert(id.clone());
+            }
             return Err(error);
         }
         let outcome = state.fake.send_with_images(id, text, images)?;
@@ -1366,17 +1376,26 @@ pub fn card_of(state: &StateSnapshot, issue: u32) -> TrackCard {
 
 /// bot を止める（#773）。引き渡しのない停止で、停止済みまで進むかは見ない。
 pub fn pause_bot(h: &Harness) {
-    let mut command = bot_command(h, BotOperation::Pause);
+    pause_bot_on(&h.service);
+}
+
+/// [`pause_bot`] を、サービスだけで行う（処理の途中に差し込むため）。
+pub fn pause_bot_on(service: &Service) {
+    let mut command = bot_command(service, BotOperation::Pause);
     command.handoff_mode = Some(BotHandoffMode::Without);
-    run_bot_command(h, command);
-    assert!(!h.service.bot_running());
+    run_bot_command(service, command);
+    assert!(!service.bot_running());
 }
 
 /// 停止ポートを、今あるすべてのセッションの実行を登録したものにする。`alive` の1つだけは動いていて、
 /// ほかは終わったと確かめられる。
 pub fn register_sessions(h: &Harness, alive: Option<&SessionId>) {
+    register_sessions_on(&h.service, alive);
+}
+
+pub fn register_sessions_on(service: &Service, alive: Option<&SessionId>) {
     let port = deck_agent::StopPort::new(0);
-    for session in h.service.snapshot().unwrap().sessions {
+    for session in service.snapshot().unwrap().sessions {
         port.register(deck_agent::Registration {
             execution_id: session.id.0.clone(),
             role: "work".into(),
@@ -1391,32 +1410,37 @@ pub fn register_sessions(h: &Harness, alive: Option<&SessionId>) {
         })
         .unwrap();
     }
-    h.service.set_bot_stop_port(port);
+    service.set_bot_stop_port(port);
 }
 
 /// 停止を終わらせて（動いていた実行がすべて終わったと確かめられたことにする）から、再開する。
 pub fn resume_bot(h: &Harness) {
     register_sessions(h, None);
     h.service.bot_drive().unwrap();
-    let mut command = bot_command(h, BotOperation::Resume);
+    let mut command = bot_command(&h.service, BotOperation::Resume);
     command.confirm = true;
-    run_bot_command(h, command);
+    run_bot_command(&h.service, command);
     assert!(h.service.bot_running());
 }
 
 /// 停止の途中で取り消す。終わったと確かめられなかった実行の範囲は、保護として残る。
 pub fn cancel_bot_pause(h: &Harness) {
-    h.service.bot_drive().unwrap();
-    let status = h.service.bot_status().unwrap();
-    let mut command = bot_command(h, BotOperation::CancelPause);
-    command.confirm = true;
-    command.stop_generation = Some(status.generation);
-    run_bot_command(h, command);
-    assert!(h.service.bot_running());
+    cancel_bot_pause_on(&h.service);
 }
 
-fn run_bot_command(h: &Harness, command: BotControlCommand) {
-    h.service
+/// [`cancel_bot_pause`] を、サービスだけで行う（処理の途中に差し込むため）。
+pub fn cancel_bot_pause_on(service: &Service) {
+    service.bot_drive().unwrap();
+    let status = service.bot_status().unwrap();
+    let mut command = bot_command(service, BotOperation::CancelPause);
+    command.confirm = true;
+    command.stop_generation = Some(status.generation);
+    run_bot_command(service, command);
+    assert!(service.bot_running());
+}
+
+fn run_bot_command(service: &Service, command: BotControlCommand) {
+    service
         .bot_command(
             &deck_service::BotActor::Owner("deck".into()),
             "web",
@@ -1425,8 +1449,8 @@ fn run_bot_command(h: &Harness, command: BotControlCommand) {
         .unwrap();
 }
 
-fn bot_command(h: &Harness, op: BotOperation) -> BotControlCommand {
-    let revision = h.service.bot_status().unwrap().revision;
+fn bot_command(service: &Service, op: BotOperation) -> BotControlCommand {
+    let revision = service.bot_status().unwrap().revision;
     BotControlCommand {
         op,
         request_id: format!("bot-{revision}"),

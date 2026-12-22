@@ -14,12 +14,12 @@ use crate::service::bot_control::{NewIssue, Tracked, Withdraw, WriteOp, WriteTar
 // ---- 道具 ----
 
 /// 送ったが結果が分からない失敗。
-fn timeout() -> SourceError {
+pub(super) fn timeout() -> SourceError {
     SourceError::Failed("timeout".into())
 }
 
 /// `gh` を起こせなかった失敗（反映されない）。
-fn no_gh() -> SourceError {
+pub(super) fn no_gh() -> SourceError {
     SourceError::Unavailable("gh を起こせない".into())
 }
 
@@ -37,35 +37,37 @@ fn heal(h: &Harness) {
     h.github.repo.lock().unwrap().fail_writes.clear();
 }
 
-fn drive(h: &Harness) -> BotPhase {
+pub(super) fn drive(h: &Harness) -> BotPhase {
     h.service.bot_drive().unwrap()
 }
 
 /// 照合の間隔をあけてから、停止を進める。
-fn drive_later(h: &Harness) -> BotPhase {
+pub(super) fn drive_later(h: &Harness) -> BotPhase {
     h.wait(20);
     drive(h)
 }
 
-fn pause(h: &Harness) {
+pub(super) fn pause(h: &Harness) {
     h.service.bot_test_command(BotOperation::Pause);
 }
 
-fn resume(h: &Harness) {
+pub(super) fn resume(h: &Harness) {
     h.service.bot_test_command(BotOperation::Resume);
 }
 
-fn cancel(h: &Harness) {
+pub(super) fn cancel(h: &Harness) {
     h.service.bot_test_command(BotOperation::CancelPause);
 }
 
 /// サービスを起こし直したことにする（台帳は残り、マージキューの覚えはなくなる）。
-fn restart(h: &Harness) {
+pub(super) fn restart(h: &Harness) {
     let queue = h.service.merge_queue.get().unwrap();
     *lock(&queue.catch_up) = Default::default();
     *lock(&queue.conflicts) = Default::default();
     *lock(&queue.withdrawals) = Default::default();
     lock(&queue.taken_over).clear();
+    *lock(&queue.jobs) = Default::default();
+    *lock(&queue.test_ideas) = Default::default();
     h.service.bot_test_restart();
 }
 
@@ -82,7 +84,7 @@ fn row(h: &Harness, operation: &str) -> IssuanceRow {
     found.pop().unwrap()
 }
 
-fn states(row: &IssuanceRow) -> Vec<AttemptState> {
+pub(super) fn states(row: &IssuanceRow) -> Vec<AttemptState> {
     row.attempts.iter().map(|a| a.state).collect()
 }
 
@@ -921,6 +923,7 @@ fn create(h: &Harness, request: &str, permit: u64) -> Result<u32, Tracked> {
     let new = NewIssue {
         repo: &repo,
         request,
+        idea: None,
         permit,
     };
     h.service.bot_create_issue(&new, |mark| {
@@ -930,22 +933,22 @@ fn create(h: &Harness, request: &str, permit: u64) -> Result<u32, Tracked> {
     })
 }
 
-fn create_now(h: &Harness, request: &str) -> Result<u32, Tracked> {
+pub(super) fn create_now(h: &Harness, request: &str) -> Result<u32, Tracked> {
     create(h, request, h.service.bot_generation())
 }
 
-fn request_row(h: &Harness, request: &str) -> IssuanceRow {
+pub(super) fn request_row(h: &Harness, request: &str) -> IssuanceRow {
     h.service
         .bot_issue_request(&repo(), request)
         .unwrap()
         .unwrap()
 }
 
-fn sends(h: &Harness) -> usize {
+pub(super) fn sends(h: &Harness) -> usize {
     h.issues.1.lock().unwrap().sends
 }
 
-fn fault(h: &Harness, error: Option<SourceError>, applied: bool, hidden: bool) {
+pub(super) fn fault(h: &Harness, error: Option<SourceError>, applied: bool, hidden: bool) {
     let mut fault = h.issues.1.lock().unwrap();
     fault.create = error;
     fault.applied = applied;
@@ -953,7 +956,7 @@ fn fault(h: &Harness, error: Option<SourceError>, applied: bool, hidden: bool) {
 }
 
 /// 「Track にする」と答えたところまで進めた harness。
-fn adopting() -> Harness {
+pub(super) fn adopting() -> Harness {
     let h = reviewing(false);
     h.service.poll_works().unwrap();
     pr_with_test_ideas(&h, 1);
@@ -963,7 +966,7 @@ fn adopting() -> Harness {
     h
 }
 
-fn idea_tracks(h: &Harness) -> usize {
+pub(super) fn idea_tracks(h: &Harness) -> usize {
     let all = tracks(h);
     all.iter()
         .filter(|t| t.title.contains("テストを足す"))

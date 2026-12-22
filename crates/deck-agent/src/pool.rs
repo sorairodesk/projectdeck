@@ -508,6 +508,9 @@ impl<R: AgentRuntime> ProcessPool<R> {
                     eprintln!(
                         "deck-agent: 順番を待っていた {id} への発言が届いたか分からない（渡し直さない）"
                     );
+                    let at = (self.clock)();
+                    self.events
+                        .push(crate::unconfirmed_delivery(Some(id), None, at));
                     self.hold(id, messages);
                     return;
                 }
@@ -998,6 +1001,42 @@ mod tests {
         pool.drain_events();
         assert_eq!(launcher.said()[3], ["held"]);
         assert_eq!(launcher.said().len(), 4);
+    }
+
+    /// 順番を待っていた発言が届いたか分からなければ、全体の流れの1行で知らせ、渡し直さない。後ろは残す。
+    #[test]
+    fn an_unconfirmed_queued_message_is_told_and_not_resent() {
+        let launcher = Quiet::default();
+        let (mut pool, _) = one_slot(&launcher, 1);
+        let id = pool.start(chat("first")).unwrap().id;
+        pool.drain_events();
+        let waiting = ["second", "third"].map(|text| Pending {
+            text: text.into(),
+            images: vec![],
+            bot: None,
+        });
+        pool.hold(&id, waiting.into_iter());
+        // 子が標準入力を読まない間、書き込みは戻らない。
+        let stdin = launcher.0.0.written.lock().unwrap()[0].clone();
+        let stuck = stdin.lock().unwrap();
+        pool.run_held();
+        let told: Vec<_> = pool
+            .drain_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                DeckEvent::TimelineAppended(entry) => Some(entry),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].session.as_ref(), Some(&id));
+        assert!(told[0].summary.contains("届いたか分からない"));
+        drop(stuck);
+        pool.run_held();
+        assert!(pool.write_unknown(&id));
+        assert_eq!(pool.sessions[&id].held.len(), 1);
+        assert!(pool.drain_events().is_empty());
+        drop(stdin);
     }
 
     /// 許可の取れない実行のために、待機中のプロセスを止めない。

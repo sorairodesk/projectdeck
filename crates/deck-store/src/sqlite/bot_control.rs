@@ -73,6 +73,12 @@ impl BotControlStore for SqliteStore {
                 params![id, body, at],
             )?;
         }
+        for (table, id) in &commit.remove {
+            tx.execute(
+                &format!("DELETE FROM {} WHERE id = ?1", table.table_name()),
+                [id],
+            )?;
+        }
         tx.commit()?;
         Ok(next)
     }
@@ -121,6 +127,7 @@ mod tests {
             control: control.map(str::to_string),
             audit: vec![],
             docs: vec![],
+            remove: vec![],
         }
     }
 
@@ -181,6 +188,34 @@ mod tests {
             vec![("op1".to_string(), "{\"v\":2}".to_string())]
         );
         assert!(store.bot_docs(BotTable::Grants).unwrap().is_empty());
+
+        // 行を消すのは、ほかの行の書き込みと同じ取引。ない行を消しても失敗しない。断られた書き込みでは消えない。
+        let mut idea = commit(0, None);
+        idea.docs = vec![
+            (BotTable::TestIdeas, "t1".into(), "{}".into()),
+            (BotTable::TestIdeas, "t2".into(), "{}".into()),
+        ];
+        store.bot_control_commit(&idea).unwrap();
+        let mut refused = commit(1, None);
+        refused.docs = vec![(BotTable::Requests, "r1".into(), "again".into())];
+        refused.remove = vec![(BotTable::TestIdeas, "t1".into())];
+        assert!(store.bot_control_commit(&refused).is_err());
+        assert_eq!(store.bot_docs(BotTable::TestIdeas).unwrap().len(), 2);
+        let mut remove = commit(0, None);
+        remove.docs = vec![(BotTable::Issuance, "op1".into(), "{\"v\":3}".into())];
+        remove.remove = vec![
+            (BotTable::TestIdeas, "t1".into()),
+            (BotTable::TestIdeas, "none".into()),
+        ];
+        store.bot_control_commit(&remove).unwrap();
+        assert_eq!(
+            store.bot_docs(BotTable::TestIdeas).unwrap(),
+            vec![("t2".to_string(), "{}".to_string())]
+        );
+        assert_eq!(
+            store.bot_doc(BotTable::Issuance, "op1").unwrap().as_deref(),
+            Some("{\"v\":3}")
+        );
 
         // 次の版へ。
         assert_eq!(store.bot_control_commit(&commit(1, Some("{}"))).unwrap(), 2);

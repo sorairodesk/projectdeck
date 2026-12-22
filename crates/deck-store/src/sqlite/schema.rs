@@ -1124,6 +1124,11 @@ CREATE TABLE bot_session_origins (
     body TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE bot_test_ideas (
+    id TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE bot_outbox (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
@@ -1155,6 +1160,7 @@ const BOT_CONTROL_SCHEMA: &[(&str, &[&str])] = &[
     ("bot_service_boots", &["id", "body", "updated_at"]),
     ("bot_control_requests", &["id", "body", "updated_at"]),
     ("bot_session_origins", &["id", "body", "updated_at"]),
+    ("bot_test_ideas", &["id", "body", "updated_at"]),
     (
         "bot_outbox",
         &[

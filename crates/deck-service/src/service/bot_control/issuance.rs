@@ -205,9 +205,11 @@ impl Service {
                 return Ok(());
             };
             let now = self.clock.now();
+            let mut docs = Vec::new();
             if row.tracks_attempts() {
                 // 応答の保存と「済み」を、1回の書き込みで行う（間で落ちて残ることがない）。
                 record_attempt(&mut row, &result, now);
+                self.bot_link_idea(&mut row, &mut docs, now);
             } else {
                 row.state = match &result {
                     IssueResult::Applied | IssueResult::Accepted | IssueResult::Created(_) => {
@@ -221,14 +223,12 @@ impl Service {
                 };
                 row.updated_at = now;
             }
-            self.bot_write_docs(
-                &[],
-                vec![(
-                    BotTable::Issuance,
-                    row.operation_id.clone(),
-                    serde_json::to_string(&row).map_err(internal)?,
-                )],
-            )
+            docs.push((
+                BotTable::Issuance,
+                row.operation_id.clone(),
+                serde_json::to_string(&row).map_err(internal)?,
+            ));
+            self.bot_write_docs(&[], docs)
         })();
         lock(&self.bot.inflight).remove(&ticket.operation_id);
         if let Err(error) = outcome {
@@ -511,6 +511,7 @@ impl Service {
             }
             Verdict::Closed { evidence, issue } => {
                 close_row(&mut row, &evidence, issue, ctx.now);
+                self.bot_link_idea(&mut row, docs, ctx.now);
                 if let Some(id) = ledger_item(state, &reference) {
                     machine::resolve_item(state, &id);
                 }

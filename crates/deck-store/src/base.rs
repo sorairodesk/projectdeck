@@ -625,10 +625,12 @@ pub enum BotTable {
     Requests,
     /// `bot_session_origins`：セッションの起動元（bot が起こしたか、利用者の手動か）。
     SessionOrigins,
+    /// `bot_test_ideas`：足すとよいテストの案（鍵は判断待ちの ID）。
+    TestIdeas,
 }
 
 impl BotTable {
-    pub const ALL: [BotTable; 7] = [
+    pub const ALL: [BotTable; 8] = [
         BotTable::Issuance,
         BotTable::Grants,
         BotTable::Approvals,
@@ -636,6 +638,7 @@ impl BotTable {
         BotTable::ServiceBoots,
         BotTable::Requests,
         BotTable::SessionOrigins,
+        BotTable::TestIdeas,
     ];
 
     /// SQLite の表の名前。
@@ -648,6 +651,7 @@ impl BotTable {
             BotTable::ServiceBoots => "bot_service_boots",
             BotTable::Requests => "bot_control_requests",
             BotTable::SessionOrigins => "bot_session_origins",
+            BotTable::TestIdeas => "bot_test_ideas",
         }
     }
 }
@@ -664,6 +668,8 @@ pub struct BotControlCommit {
     pub audit: Vec<String>,
     /// 置き換える（`Requests` は足すだけ）行：（表、ID、本文）。
     pub docs: Vec<(BotTable, String, String)>,
+    /// 消す行：（表、ID）。なければ何もしない。`docs` のあとに消す。
+    pub remove: Vec<(BotTable, String)>,
 }
 
 /// 作業セッションの起動に使った AI の構成（[`deck_api::AgentConfigUse`]）の記録。画面に出る一覧

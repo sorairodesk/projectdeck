@@ -88,6 +88,8 @@ struct IssueFault {
     applied: bool,
     /// 一覧に出さない（まだ反映されていない、目印を消された）。
     hidden: bool,
+    /// 一覧に出さない番号。
+    hide: Vec<usize>,
     /// 作成を送った回数。
     sends: usize,
 }
@@ -131,7 +133,7 @@ impl CommandRunner for TestIssues {
             true => {
                 let page: Vec<_> = (FIRST_ISSUE..)
                     .zip(issues.iter())
-                    .filter(|_| !fault.hidden)
+                    .filter(|(number, _)| !fault.hidden && !fault.hide.contains(number))
                     .map(|(number, (_, body))| json(number, body))
                     .collect();
                 serde_json::json!([page])
@@ -175,6 +177,8 @@ struct Harness {
     /// 外部 PR（[`super::gate`] が通さない PR）とみなす番号。ほかの PR は通す（fork でも。fork の守りは
     /// レビューとキューの手前でも確かめる）。
     external: Arc<Mutex<HashSet<u32>>>,
+    /// 判断待ちを開く保存を失敗させる。
+    fail_attention: Arc<std::sync::atomic::AtomicBool>,
     _home: tempfile::TempDir,
 }
 
@@ -202,8 +206,10 @@ fn harness_full(
     let clock = Arc::new(TestClock(AtomicI64::new(T0)));
     let board = Arc::new(FakeBoard::default());
     let issues = TestIssues::default();
+    let store = MemoryStore::default();
+    let fail_attention = store.fail_attention_opens.clone();
     let service = Service::new(Deps {
-        store: Box::new(MemoryStore::default()),
+        store: Box::new(store),
         runtime: Box::new(FakeAgentRuntime::default()),
         drafter: Arc::new(FakeIdeaDrafter::default()),
         picker: Arc::new(deck_agent::FakeWeeklyPicker::default()),
@@ -302,6 +308,7 @@ fn harness_full(
         clock,
         keys: Mutex::new(0),
         external,
+        fail_attention,
         _home: home,
     }
 }
@@ -2313,7 +2320,7 @@ fn a_protected_repo_gets_no_queue_writes_while_running() {
     assert_eq!(h.writes(), ["label #1 queue", "label #2 queue"]);
 }
 
-/// 保護範囲の repo では、レビューも始めず（記録・自動の投入なし）、排他が外れたら進める。
+/// 保護範囲の repo では、レビューと結果の保存だけを行い、キューには入れない。排他が外れたら、読み直さずに進める。
 #[test]
 fn a_protected_repo_gets_no_review_writes_while_running() {
     let h = reviewing(false);
@@ -2321,8 +2328,9 @@ fn a_protected_repo_gets_no_review_writes_while_running() {
     h.service.bot_test_exclusion(this_repo_scope(), true);
     h.tick();
     h.tick();
-    assert!(h.reviewer.requests().is_empty(), "レビューを始めた");
-    assert!(h.service.review_records().unwrap().is_empty());
+    assert_eq!(h.reviewer.requests().len(), 1);
+    assert_eq!(h.review(1).state, PrReviewState::Judging);
+    assert!(h.service.queue_entries().unwrap().is_empty());
     assert!(h.writes().is_empty());
 
     h.service.bot_test_clear_exclusions();
@@ -2403,17 +2411,19 @@ fn assert_fenced_and_idle(h: &Harness, number: u32) {
 }
 
 #[test]
-fn a_pause_between_taking_the_review_result_and_saving_it_saves_nothing() {
+fn a_pause_between_taking_the_review_result_and_saving_it_saves_the_result_and_writes_nothing() {
     let h = reviewing(false);
     pr_with_test_ideas(&h, 1);
     h.service.bot_test_pause_at("result_taken");
     h.tick();
     assert_fenced_and_idle(&h, 1);
     assert!(h.writes().is_empty(), "{:?}", h.writes());
-    // 結果は保存されず、記録は「レビュー中」のまま（上書き・自動投稿なし）。
+    // 結果は保存され、キューに入れるかの判断は再開後に残る。
     let review = h.review(1);
-    assert_eq!(review.state, PrReviewState::Reviewing);
-    assert!(review.review.is_none());
+    assert_eq!(review.state, PrReviewState::Judging);
+    assert!(review.review.is_some());
+    assert!(review.message.unwrap().contains("停止中"));
+    assert!(h.service.bot_test_issuance().is_empty());
 }
 
 #[test]
@@ -2477,5 +2487,9 @@ fn a_pause_just_before_auto_add_puts_no_label_and_makes_no_entry() {
 mod bot_send;
 /// 定期の処理の書き込みと外部発行台帳（#773）。
 mod ledger;
+/// 停止中と保護中の自動レビュー（#773）。
+mod paused_review;
 /// 題か本文だけを直した差し戻しの読み直し（#786）。
 mod reread;
+/// テストの案の行と、Issue の作り直し（#773）。
+mod test_ideas;

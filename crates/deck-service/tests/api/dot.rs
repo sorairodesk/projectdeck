@@ -2846,6 +2846,64 @@ impl deck_service::FailedChecks for BrokenChecks {
     }
 }
 
+/// 読んでいる間に1回だけ何かを差し込む偽物。落ちた検査はいつも同じ。
+#[derive(Default)]
+struct HookedChecks(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl deck_service::FailedChecks for HookedChecks {
+    fn failed_checks(
+        &self,
+        repo: &RepoRef,
+        head: &str,
+    ) -> Result<deck_service::CheckResults, String> {
+        let hook = self.0.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        SameChecks.failed_checks(repo, head)
+    }
+}
+
+/// CI の失敗を調べている間に停止・保護が入ったら、直しを止めた判断待ちは開かず、再開後に1件だけ開く（#773）。
+#[tokio::test]
+async fn a_pause_while_reading_the_failed_checks_opens_no_fix_stop_until_it_is_over() {
+    for protected in [false, true] {
+        let settings = deck_service::FixLoopSettings {
+            max_rounds: 1,
+            max_minutes: 120,
+        };
+        let checks = Arc::new(HookedChecks::default());
+        let (h, session, mut work) = fix_loop_harness(settings, Some(checks.clone())).await;
+        ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+        assert!(fix_stops(&h.state().await).is_empty());
+        let service = h.service.clone();
+        *checks.0.lock().unwrap() = Some(Box::new(move || {
+            if protected {
+                register_sessions_on(&service, Some(&session));
+            }
+            pause_bot_on(&service);
+            if protected {
+                cancel_bot_pause_on(&service);
+            }
+        }));
+        ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+        assert!(checks.0.lock().unwrap().is_none(), "差し込めていない");
+        for _ in 0..3 {
+            h.service.advance_merge_queue().unwrap();
+        }
+        assert!(fix_stops(&h.state().await).is_empty(), "保護 {protected}");
+        if protected {
+            // 保護を解く口は、この試験からは使えない。開かないことだけを見る。
+            continue;
+        }
+        resume_bot(&h);
+        for _ in 0..3 {
+            h.service.advance_merge_queue().unwrap();
+        }
+        assert_eq!(fix_stops(&h.state().await).len(), 1);
+    }
+}
+
 /// 直しの知らせを上限の回数まで送ったら、次の失敗は知らせずに利用者の判断待ちにする。CI が通ったら
 /// 失敗を知らせていたセッションに1回だけ知らせ、判断待ちを失効させて数え直す。
 #[tokio::test]

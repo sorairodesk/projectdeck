@@ -4,7 +4,32 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use deck_api::{DeckEvent, Effort, HostId, SendOutcome, SessionId, SessionRole, UsageTotal};
+use deck_api::{
+    DeckEvent, Effort, HostId, Rev, SendOutcome, SessionId, SessionRole, TimelineEntry,
+    TimelineKind, Timestamp, UsageTotal,
+};
+
+/// 順番待ちから渡した発言が届いたか分からない（[`AgentError::DeliveryUnknown`]）ことを、利用者に知らせる
+/// 出来事（全体の流れの1行、#773）。送り直すと同じ発言が2回届き得るので、順番待ちからは消し、送り直すかは
+/// 利用者が決める。`head` は発言の頭（伏字にしたもの）。
+pub fn unconfirmed_delivery(
+    session: Option<&SessionId>,
+    head: Option<&str>,
+    at: Timestamp,
+) -> DeckEvent {
+    let said = head.map_or(String::new(), |head| format!("「{head}」"));
+    DeckEvent::TimelineAppended(TimelineEntry {
+        rev: Rev(0),
+        at,
+        kind: TimelineKind::MessageSummary,
+        summary: format!(
+            "順番待ちの発言{said}が届いたか分からない。二重に届くのを避けるため、送り直していない\
+             （会話に出ていなければ、もう1度送る）"
+        ),
+        work: None,
+        session: session.cloned(),
+    })
+}
 
 /// どこからセッションを始めるか。
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -33,6 +33,9 @@ use super::{Service, invalid, is_ended, lock, new_id, not_found};
 /// 渡せなかった相手に、次に渡そうとするまでの秒数。
 const RETRY_SECS: i64 = 30;
 
+/// 届いたか分からない発言の知らせに載せる、発言の頭の文字数。
+const HEAD_CHARS: usize = 60;
+
 /// 渡したか分からない bot の発言の記録を残す秒数（30日）。
 const UNKNOWN_KEPT_SECS: i64 = 30 * 24 * 60 * 60;
 
@@ -472,6 +475,11 @@ impl Service {
                 .get(id)
                 .is_some_and(|entry| entry.ready_for_queue()),
         };
+        // 前の書き込みが届いたか分からない実行には、もう書かない（#773）。
+        let ready = ready
+            && !self
+                .session_of(target)
+                .is_some_and(|session| runtime.write_unknown(&session));
         if !ready {
             return;
         }
@@ -497,6 +505,14 @@ impl Service {
                 let sent = self.send_to_dot(runtime, id, &record.text, &[]);
                 let handed = match sent {
                     Ok(_) => Handed::Yes,
+                    // 失敗の種類は失われているので、書き込みの印で見分ける。渡し直すと2回届き得る。
+                    Err(_)
+                        if self
+                            .session_of(target)
+                            .is_some_and(|session| runtime.write_unknown(&session)) =>
+                    {
+                        Handed::Unknown
+                    }
                     Err(error) => Handed::Failed(error.message),
                 };
                 self.finish_record(target, &record, handed, now);
@@ -555,10 +571,13 @@ impl Service {
         match handed {
             Handed::Yes => {}
             // 届いていれば、渡し直すと同じ発言が2回になる。
-            Handed::Unknown => eprintln!(
-                "deck-service: 順番待ちの発言 {} が届いたか分からない（渡し直さない）",
-                record.id
-            ),
+            Handed::Unknown => {
+                eprintln!(
+                    "deck-service: 順番待ちの発言 {} が届いたか分からない（渡し直さない）",
+                    record.id
+                );
+                self.tell_unconfirmed(target, &record.text, now);
+            }
             Handed::No => return,
             Handed::Failed(error) => {
                 self.retry_later(
@@ -576,6 +595,29 @@ impl Service {
                 "deck-service: 渡した発言 {} を順番待ちから消せない: {error}",
                 record.id
             );
+        }
+    }
+
+    /// 送り先の、発言を渡したセッション。
+    fn session_of(&self, target: &QueueTarget) -> Option<SessionId> {
+        match target {
+            QueueTarget::Session(id) => Some(id.clone()),
+            QueueTarget::Coordinator(id) => lock(&self.dots).get(id)?.session(),
+        }
+    }
+
+    /// 順番待ちから消す利用者の発言が届いたか分からないことを、全体の流れに1行出す。
+    fn tell_unconfirmed(&self, target: &QueueTarget, text: &str, now: Timestamp) {
+        let session = self.session_of(target);
+        // 途中で切ると秘密の形が分からなくなるので、伏せてから切る。
+        let head: String = crate::redact::redacted(text)
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(HEAD_CHARS)
+            .collect();
+        let event = deck_agent::unconfirmed_delivery(session.as_ref(), Some(&head), now);
+        if let Err(error) = self.record(&mut lock(&self.inner), now, event) {
+            eprintln!("deck-service: 届いたか分からない発言の知らせを記録できない: {error}");
         }
     }
 

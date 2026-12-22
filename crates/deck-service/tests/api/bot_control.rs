@@ -884,6 +884,7 @@ async fn a_restart_while_paused_separates_bot_and_manual_sessions_of_the_same_pr
                     r#"{"session":"old-bot","bot":"dot-project-1","provider":"claude_code"}"#
                         .into(),
                 )],
+                remove: vec![],
             })
             .unwrap();
     }

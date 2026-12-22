@@ -78,6 +78,11 @@ impl DotEntry {
     pub(crate) fn ready_for_queue(&self) -> bool {
         !self.dot.handing_off() && !self.dot.busy()
     }
+
+    /// 今つながっているセッション。
+    pub(crate) fn session(&self) -> Option<SessionId> {
+        self.dot.state().session.clone()
+    }
 }
 
 pub(crate) type Dots = BTreeMap<CoordinatorId, DotEntry>;

@@ -25,10 +25,11 @@ use deck_sources::{MergeQueueGitHub, SourceError};
 use deck_store::BotTable;
 use serde_json::json;
 
+use super::ideas::{IdeaRow, IdeaState};
 use super::issuance::{Verdict, ledger_item};
 use super::ledger::{
     AUTO_MERGE_OFF, AUTO_MERGE_ON, Attempt, AttemptState, IssuanceKind, IssuanceRow, IssuanceState,
-    QUEUE_LABEL_OFF, RequestEnd, UPDATE_BRANCH, fingerprint,
+    QUEUE_LABEL_OFF, UPDATE_BRANCH, fingerprint,
 };
 use super::machine::{self, Audit, Ctx};
 use super::ops::{conflict, fenced, sha256_hex};
@@ -117,6 +118,9 @@ pub(crate) struct NewIssue<'a> {
     pub repo: &'a RepoRef,
     /// 要求の番号（許した答えの判断待ちの ID）。同じ答えをもう1度処理しても、同じ要求になる。
     pub request: &'a str,
+    /// 要求のもとになった、テストの案の行（[`super::ideas`]）。採用の処理が続いていて、番号がまだ決まって
+    /// いないときだけ作る。
+    pub idea: Option<&'a str>,
     pub permit: u64,
 }
 
@@ -329,18 +333,24 @@ impl Service {
                 ..self.bot_new_row(repo, print, generation, now)
             },
         };
-        self.bot_start(row, generation, now)
+        self.bot_start(row, Vec::new(), generation, now)
     }
 
-    /// 着手した試行（最後の1つ）を保存し、送信中の覚えに入れる。
+    /// 着手した試行（最後の1つ）を `docs` と一緒に保存し、送信中の覚えに入れる。
     fn bot_start(
         &self,
         mut row: IssuanceRow,
+        mut docs: Vec<(BotTable, String, String)>,
         generation: u64,
         now: Timestamp,
     ) -> Result<IssueTicket, ApiError> {
         row.refresh(now);
-        self.bot_save_row(&row)?;
+        docs.push((
+            BotTable::Issuance,
+            row.operation_id.clone(),
+            serde_json::to_string(&row).map_err(internal)?,
+        ));
+        self.bot_write_docs(&[], docs)?;
         lock(&self.bot.inflight).insert(row.operation_id.clone());
         Ok(IssueTicket {
             operation_id: row.operation_id,
@@ -607,7 +617,9 @@ impl Service {
             CreateStart::Known(number) => return Ok(number),
         };
         self.bot_boundary("sending:issue-create");
-        match send(&marker) {
+        let sent = send(&marker);
+        self.bot_boundary("answered:issue-create");
+        match sent {
             Ok(issue) => {
                 self.bot_issue_finish(&ticket, IssueResult::Created(issue.number.0));
                 self.bot_boundary("sent:issue-create");
@@ -631,6 +643,22 @@ impl Service {
         let repo = repo_id(new.repo);
         let generation = self.bot_write_gate(&scope::item_scope(Some(&repo)), new.permit)?;
         let now = self.clock.now();
+        let idea = match new.idea {
+            None => None,
+            Some(id) => match self.bot_doc::<IdeaRow>(BotTable::TestIdeas, id)? {
+                Some(IdeaRow {
+                    issue: Some(number),
+                    ..
+                }) => return Ok(CreateStart::Known(number)),
+                Some(idea) if idea.state == IdeaState::Adopting => Some(idea),
+                _ => {
+                    return Err(conflict(
+                        "bot_pause_handoff_unresolved",
+                        "採用をやめたか終えたので、Issue を作らない",
+                    ));
+                }
+            },
+        };
         let row = match self.bot_issue_request(new.repo, new.request)? {
             Some(IssuanceRow {
                 issue: Some(number),
@@ -670,40 +698,37 @@ impl Service {
             }
         };
         let marker = row.marker.clone().unwrap_or_default();
+        // 答えを処理した記録は、新しい行と同じ書き込みで残す（同じ答えから2つ目を始めない）。
+        let mut docs = Vec::new();
+        if let Some(mut idea) = idea
+            && !idea.requests.iter().any(|r| r == new.request)
+        {
+            idea.requests.push(new.request.to_string());
+            idea.updated_at = now;
+            docs.push(idea.doc()?);
+        }
         Ok(CreateStart::Send(
-            self.bot_start(row, generation, now)?,
+            self.bot_start(row, docs, generation, now)?,
             marker,
         ))
     }
 
-    /// 要求の終わり方を記録する。
-    ///
-    /// - `Tracked`：番号の決まった要求を、Track につないだ。
-    /// - `Unneeded`・`Abandoned`：別の Issue を採用したか、採用をやめた。送られていない要求はそのまま終える。
-    ///   送った結果が分からない行は開いたまま残し、元の Issue が見つかったときに閉じる。
+    /// 試験用：要求の終わり方（[`super::ideas::end_request`]）を、案の行なしで記録する。
+    #[cfg(test)]
     pub(crate) fn bot_issue_request_end(
         &self,
         repo: &RepoRef,
         request: &str,
-        end: RequestEnd,
+        end: super::ledger::RequestEnd,
     ) -> Result<(), ApiError> {
         let _serial = lock(&self.bot.lock);
         let Some(mut row) = self.bot_issue_request(repo, request)? else {
             return Ok(());
         };
-        if row.end.is_some() {
-            return Ok(());
+        if super::ideas::end_request(&mut row, end, self.clock.now()) {
+            self.bot_save_row(&row)?;
         }
-        row.end = match end {
-            RequestEnd::Tracked if row.issue.is_none() => return Ok(()),
-            RequestEnd::Unneeded | RequestEnd::Abandoned if row.never_sent() => {
-                Some(RequestEnd::Unneeded)
-            }
-            RequestEnd::Unneeded => return Ok(()),
-            other => Some(other),
-        };
-        row.refresh(self.clock.now());
-        self.bot_save_row(&row)
+        Ok(())
     }
 
     // ---- 照合 ----

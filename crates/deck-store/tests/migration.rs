@@ -1145,7 +1145,7 @@ fn a_v43_store_gains_the_bot_control_tables_and_keeps_existing_data() {
     assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
     assert_eq!(store.state().unwrap(), before);
     assert_eq!(store.bot_control_load().unwrap(), None);
-    assert_eq!(tables_starting_with(&location, "bot_"), 10);
+    assert_eq!(tables_starting_with(&location, "bot_"), 11);
     drop(store);
     let floor: u32 = rusqlite::Connection::open(&location.database)
         .unwrap()
@@ -1162,6 +1162,7 @@ fn a_store_made_by_a_development_build_is_refused_without_migrating() {
         (42, "bot_external_issuance"),
         (43, "bot_control"),
         (41, "bot_session_origins"),
+        (43, "bot_test_ideas"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let location = temp_location(&dir);
@@ -1192,6 +1193,7 @@ fn a_store_made_by_a_development_build_is_refused_without_migrating() {
 fn a_v44_store_missing_a_bot_table_or_column_is_refused() {
     for (damage, missing) in [
         ("DROP TABLE bot_service_boots", "bot_service_boots"),
+        ("DROP TABLE bot_test_ideas", "bot_test_ideas"),
         (
             "ALTER TABLE bot_control_audit DROP COLUMN body",
             "bot_control_audit.body",

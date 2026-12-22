@@ -722,3 +722,67 @@ async fn a_user_message_to_the_dot_is_not_queued_behind_notices_that_cannot_go()
     let second = h.say(&path, "続き", "p2").await;
     assert!(!second.outcome.queued);
 }
+
+/// 全体の流れの、届いたか分からない発言の知らせ。
+async fn unconfirmed(h: &Harness) -> Vec<TimelineEntry> {
+    let page: TimelinePage = read(h.get("/v2/timeline?limit=50").await).await;
+    let mut entries = page.entries;
+    entries.retain(|entry| entry.summary.contains("届いたか分からない"));
+    entries
+}
+
+/// 順番待ちから渡した利用者の発言が届いたか分からなければ、渡し直さず、全体の流れで利用者に知らせる（#773）。
+#[tokio::test]
+async fn a_queued_user_message_that_may_not_have_arrived_is_told_and_never_resent() {
+    let (h, _app) = dot_harness(MemoryStore::default()).await;
+    let id = by_hand(&h, work_ref(1), "hand").await;
+    h.runtime.0.lock().unwrap().keep_unknown = true;
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    assert!(user_says(&h, &id, "続きを\nお願い").await.queued);
+    h.runtime.0.lock().unwrap().fail_send = Some(AgentError::DeliveryUnknown);
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    let told = unconfirmed(&h).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].session.as_ref(), Some(&id));
+    assert!(told[0].summary.contains("「続きを お願い」"), "{told:?}");
+    for _ in 0..3 {
+        h.clock.0.fetch_add(60, Ordering::SeqCst);
+        turn(&h, &id);
+    }
+    assert!(h.sent_to(&id).is_empty(), "渡し直した");
+    assert!(h.session_queue(&id).await.is_empty());
+    assert_eq!(unconfirmed(&h).await.len(), 1);
+}
+
+/// 統括 dot 宛ての利用者の発言も同じ。前に届いたか分からない実行には渡さず、順番待ちに残す。
+#[tokio::test]
+async fn a_queued_user_message_to_the_dot_that_may_not_have_arrived_is_never_resent() {
+    let (h, _app) = dot_harness(MemoryStore::default()).await;
+    let path = format!("/v2/coordinators/{DOT}/messages");
+    let first = h.say(&path, "相談", "p1").await;
+    h.owned_state(
+        &first.session,
+        SessionState::Working,
+        SessionRole::Coordinator,
+    );
+    let second = h.say(&path, "続き", "p2").await;
+    let third = h.say(&path, "その次", "p3").await;
+    assert!(second.outcome.queued && third.outcome.queued);
+    {
+        let mut runtime = h.runtime.0.lock().unwrap();
+        runtime.keep_unknown = true;
+        runtime.fail_send = Some(AgentError::DeliveryUnknown);
+    }
+    h.dot_turn(&first, 10, "はい", 100);
+    let told = unconfirmed(&h).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].summary.contains("「続き」"), "{told:?}");
+    let sent = h.sent_to(&first.session).len();
+    for _ in 0..3 {
+        h.clock.0.fetch_add(60, Ordering::SeqCst);
+        h.service.tick_coordinators();
+        h.service.pump_runtime();
+    }
+    assert_eq!(h.sent_to(&first.session).len(), sent, "渡し直した");
+    assert_eq!(h.coordinator_queue(DOT).await, ["その次"]);
+}
