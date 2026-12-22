@@ -186,7 +186,7 @@ ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え
 取り込む専用の口はありません。利用者が今ある操作で取り込みます。
 
 - **キューに入れる**（`POST /v2/merge-queue`）：fork の PR・Draft・merge 先の違う PR は断ります。独立レビューは通らず、題はキューの欄で bot にも見えます。merge するのは GitHub の自動マージなので、作者が `sorairodesk` でない PR は、初めて入れたときは待ったままです。一度外すか引き戻したあとに入れ直すと、Deck が自動マージを有効にすることがあり（develop より古い、検査待ちなど）、そのときは作者によらず merge されます。もう merge できる状態の PR は `auto-merge.yml` に任せるので、待ったままです。
-- **Track につなぐ**（`POST /v2/tracks`、`POST /v2/tracks/{track}/links`）：番号だけが bot に見えます。fork の PR は、つないでも列は動かず、キューにも入りません。状態を追えないので、つないだ Track は見直しでは Done になりません（Issue が閉じればなります）。Deck の作業セッションのブランチから出た PR は、そのセッションがつながっている採用した Track につなぐと判定を通り、自動の流れに入ります。GitHub Projects への書き込みが有効なら、つないだ PR も看板に載り、採用の列なら「採用」ラベルが付きます。
+- **Track につなぐ**（`POST /v2/tracks`、`POST /v2/tracks/{track}/links`）：番号だけが bot に見えます。fork の PR は、つないでも列は動かず、キューにも入りません。状態を追えないので、つないだ Track は見直しでは Done になりません（Issue が閉じればなります）。Deck の作業セッションのブランチから出た PR は、そのセッションがつながっている採用した Track につなぐと判定を通り、自動の流れに入ります。GitHub Projects への書き込みが有効なら、つないだ PR も看板に載ります（「採用」ラベルは Issue だけに付け、PR には付けません）。
 - fork の PR を取り込むときは、利用者が GitHub で中身を確かめて merge します。
 
 ### Issue の取り込み
