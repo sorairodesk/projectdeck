@@ -59,6 +59,8 @@ BOT = "github-actions[bot]"
 # --after-pr で merge を待つ間隔（秒）と回数。
 MERGE_WAIT_SECS = 5
 MERGE_TRIES = 8
+# 必須の検査を待っている（blocked）と、この回数続けて返ったら、もう待たない。
+BLOCKED_TRIES = 3
 # compare が返すファイルの上限。これに届いたら、全部は見えていないとみなす。
 COMPARE_FILES_MAX = 300
 # 1度に知らせる PR の上限。
@@ -97,7 +99,12 @@ def wait_merged(repo: str, number: int) -> bool:
 
     人が merge した（人が有効にした自動マージを含む）push では、ワークフローがふつうに起動する。ここでも
     起動すると二重になるので、False にする。
+
+    必須の検査がまだなら、すぐには入らないので、待つのをやめる。待つあいだ、auto-merge.yml では同じ PR の
+    次の実行（自動マージを外す `hold`）も待たせるため。検査が通ったあとは、ci.yml の after-merge が見る。
+    そこでは通った直後に読むので、まだ blocked と返ることを見込んで、1度ではやめない。
     """
+    blocked = 0
     for attempt in range(MERGE_TRIES):
         if attempt:
             time.sleep(MERGE_WAIT_SECS)
@@ -105,6 +112,9 @@ def wait_merged(repo: str, number: int) -> bool:
         if pr.get("merged"):
             return (pr.get("merged_by") or {}).get("login") == BOT
         if pr.get("state") != "open" or not pr.get("auto_merge"):
+            return False
+        blocked = blocked + 1 if pr.get("mergeable_state") == "blocked" else 0
+        if blocked >= BLOCKED_TRIES:
             return False
     return False
 

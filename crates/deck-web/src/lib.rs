@@ -29,6 +29,7 @@ pub mod deck;
 pub mod dot;
 pub mod draft_store;
 pub mod explained;
+pub mod gestures;
 pub mod highlight;
 pub mod host_load;
 pub mod hosts;

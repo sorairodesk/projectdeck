@@ -155,26 +155,53 @@ pub(crate) fn get_json<T: DeserializeOwned>(server: &Endpoint, path: &str) -> Re
 }
 
 /// `path` を GET し、成功なら応答の本文をそのまま返す（型に通さないので、新しいサービスが足した欄も
-/// 落とさない）。失敗ならサービスが返した [`ApiError`] を返す。
-pub(crate) fn get_text(server: &Endpoint, path: &str) -> Result<String, CliError> {
-    let (status, text) = get(server, path)?;
+/// 落とさない）。失敗ならサービスが返した [`ApiError`] を返す。応答が `limit` バイトを超えたら、
+/// 読むのをやめて `None`。
+pub(crate) fn get_text(
+    server: &Endpoint,
+    path: &str,
+    limit: u64,
+) -> Result<Option<String>, CliError> {
+    let mut response = call(server, path)?;
+    let status = response.status();
+    let read = response
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        // 上限のほかは、ほかの呼び出しの `Body::read_to_string` と同じに読む。
+        .lossy_utf8(true)
+        .read_to_string();
+    let text = match read {
+        Ok(text) => text,
+        Err(ureq::Error::BodyExceedsLimit(_)) => return Ok(None),
+        Err(error) => return Err(CliError::Unreachable(format!("{error}"))),
+    };
     if status.is_success() {
-        Ok(text)
+        Ok(Some(text))
     } else {
-        reply::<serde_json::Value>(status, &text).map(|_| text)
+        reply::<serde_json::Value>(status, &text).map(|_| Some(text))
     }
 }
 
 fn get(server: &Endpoint, path: &str) -> Result<(ureq::http::StatusCode, String), CliError> {
-    let unreachable = |e: ureq::Error| CliError::Unreachable(format!("{e}"));
+    let mut response = call(server, path)?;
+    let status = response.status();
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| CliError::Unreachable(format!("{e}")))?;
+    Ok((status, text))
+}
+
+/// `path` を GET する。応答の本文は、呼ぶ側が読む。
+fn call(server: &Endpoint, path: &str) -> Result<ureq::http::Response<ureq::Body>, CliError> {
     let mut request = agent().get(server.url(path));
     if let Some(value) = bearer()? {
         request = request.header("Authorization", value);
     }
-    let mut response = request.call().map_err(unreachable)?;
-    let status = response.status();
-    let text = response.body_mut().read_to_string().map_err(unreachable)?;
-    Ok((status, text))
+    request
+        .call()
+        .map_err(|e| CliError::Unreachable(format!("{e}")))
 }
 
 /// 成功なら応答の値を、失敗ならサービスが返した [`ApiError`] を返す。

@@ -212,15 +212,32 @@ repo_of() {
     done
     return
   fi
-  # `pr merge` の -m は --merge で、値を取らない。
-  merge=
-  [ "$1 ${2-}" = 'pr merge' ] && merge=1
+  # 同じ旗でも、値を取らないコマンドがある（`pr merge -m` は --merge、`-d` は多くで --draft など）。
+  bare=' -d '
+  case "$1 ${2-}" in
+    'pr merge') bare=' -d -m ' ;;
+    'pr review' | 'issue develop' | 'repo create') bare=' -c --comment ' ;;
+    'label '* | 'repo '* | 'gist '* | 'project '*) bare= ;;
+  esac
   url=
   while [ $# -gt 0 ]; do
-    [ -n "$merge" ] && [ "$1" = -m ] && shift && continue
     case $1 in
-      # 文を取る旗の値は読み飛ばす（本文の一部をリポジトリとして残さない）。
-      -b | --body | -c | --comment | -t | --title | -F | --body-file | -n | --notes | -m | --message)
+      # 空白や改行を含む語は文なので、中を見ない。
+      *[[:space:]]*)
+        shift
+        continue
+        ;;
+    esac
+    case $bare in
+      *" $1 "*)
+        shift
+        continue
+        ;;
+    esac
+    case $1 in
+      # 文や、ほかの Issue を取る旗の値は読み飛ばす（指したリポジトリではない）。
+      -b | --body | -c | --comment | -t | --title | --subject | -F | --body-file | --notes-file | \
+        -n | --notes | -m | --message | -d | --description | --desc | --duplicate-of)
         [ $# -gt 1 ] && shift
         ;;
       -R | --repo)
@@ -236,8 +253,11 @@ repo_of() {
         return
         ;;
       https://*/*/*/pull/* | https://*/*/*/issues/*)
-        url=${1%/pull/*}
-        url=${url%/issues/*}
+        # 前から owner と name を取る。名前が pull や issues のリポジトリもある。
+        rest=${1#https://*/}
+        owner=${rest%%/*}
+        rest=${rest#*/}
+        url=$owner/${rest%%/*}
         ;;
     esac
     shift

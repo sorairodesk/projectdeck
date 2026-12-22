@@ -52,7 +52,7 @@ class Decide(unittest.TestCase):
 
 class Run(unittest.TestCase):
     def setUp(self):
-        self.calls, self.fail = [], 0
+        self.calls, self.fail, self.heads = [], 0, []
         self.state = pr()
         self._read, self._message_read, self._sleep = auto_merge.read, squash_message.read, auto_merge.time.sleep
 
@@ -64,6 +64,8 @@ class Run(unittest.TestCase):
             if "--auto" in command:
                 with open(command[command.index("--body-file") + 1], encoding="utf-8") as f:
                     self.calls.append(("auto", f.read()))
+                only = "--match-head-commit"
+                self.heads.append(command[command.index(only) + 1] if only in command else None)
                 if self.fail:
                     self.fail -= 1
                     raise RuntimeError("一時の失敗")
@@ -83,6 +85,7 @@ class Run(unittest.TestCase):
     def test_enables_with_a_clean_text(self):
         self.assertEqual(self.go("ready_for_review"), OK)
         self.assertEqual(self.calls, [("auto", "説明")])
+        self.assertEqual(self.heads, [None])
 
     def test_enables_only_the_given_head(self):
         self.state = pr(head={"sha": "h2"})
@@ -90,6 +93,8 @@ class Run(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(main(["7", "--repo", "o/r", "--action", "unlabeled", "--head", "h2"]), OK)
         self.assertEqual(self.calls, [("auto", "説明")])
+        # 読んだあとに push されても、GitHub が断る。
+        self.assertEqual(self.heads, ["h2"])
 
     def test_rewrite_turns_off_first_and_retries(self):
         self.state, self.fail = pr(auto=True), 2

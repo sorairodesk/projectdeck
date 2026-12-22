@@ -256,7 +256,7 @@ PR の作業の Issue（作業の Issue と、PR が入っている Track につ
 
 - 追いつかせが自動マージを待つ PR を読んで、merge 先と衝突している（`dirty`）と分かったら、Deck がその PR の自動マージを外し、`merge:conflict` ラベルを付けます。Kodiak の `notify_on_conflict` と同じ考え方です。
 - その PR を書いている作業セッションに、最新の merge 先を取り込んで直すよう知らせます（CI の失敗の知らせと同じ仕組み。見つからなければ企画の bot に回します）。何を知らせたかはメモリだけに持つので、再起動のあとは送り直しません。ラベルは残ります。
-- ラベルの付いた PR は、head が変わったとき（同じ head なら2分ごと）に読み直し、衝突が解けていれば自動マージを付け直して（squash）からラベルを外します。保留（`hold`・`WIP:`）の PR と Draft は付け直しません。
+- ラベルの付いた PR は、head が変わったとき（同じ head なら2分ごと）に読み直し、衝突が解けていれば自動マージを付け直して（squash）からラベルを外します。付け直すのを断られたら、次の節と同じく、頼み直す間隔を延ばします。もう merge できる PR では、`merge:held` を付け外しして `auto-merge.yml` に任せます。外すのに失敗したら次の回にやり直しますが、そのあいだに Deck を再起動すると印が残るので、人が `merge:held` を外してください。保留（`hold`・`WIP:`）の PR と Draft は付け直しません。
 - 人がラベルを外した PR には、Deck はもう手を出しません。自動マージを付けるかは人が決めます。
 - 自動マージの付け外しは GitHub の GraphQL で行うので、`gh` のアカウントには PR の書き込みが要ります（追いつかせと同じ）。追いつかせを止める（`"catch_up": false`）と、これも止まります。
 
@@ -271,7 +271,9 @@ PR の作業の Issue（作業の Issue と、PR が入っている Track につ
 | Draft に戻した | Ready に戻るまで見送る。そのあと push があっても、Deck は Ready にしない |
 
 - 引き戻すときは、先に `merge:held` ラベルを付け、自動マージと `queue` ラベルを外します。`auto-merge.yml` は、`merge:held` の付いた PR の自動マージを有効にしません。動く直前にも今のラベルを見るので、遅れて動いたときも、だれかが Ready にしたり題を直したりしたときも、引き戻した PR は入りません。
-- 入れ直すときは、`queue` を付けてから、次の回に `merge:held` を外します。外したことで `auto-merge.yml` が自動マージを有効にします。2分たっても有効にならなければ（ワークフローの失敗など）、Deck が有効にします（squash の本文も渡すので、[署名の行](lanes.md#merge-のコミットに署名の行を残さない)は残りません）。もう merge できる PR には GitHub の自動マージを付けられないので、`merge:held` をもう一度付け外しして、ワークフローに任せます。
+- 入れ直すときは、`queue` を付けてから、次の回に `merge:held` を外します。外したことで `auto-merge.yml` が自動マージを有効にします。2分たっても有効にならなければ（ワークフローの失敗など）、Deck が有効にします（squash の本文も渡すので、[署名の行](lanes.md#merge-のコミットに署名の行を残さない)は残りません）。それも断られたら、頼み直す間隔を4分・8分と倍に延ばします（1時間まで）。もう merge できる PR には GitHub の自動マージを付けられないので、`merge:held` をもう一度付け外しして、ワークフローに任せます。
+- 自動マージには、リポジトリの設定の「Allow auto-merge」（Settings → General → Pull Requests）を有効にしておくことが要ります（[GitHub の説明](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-auto-merge-for-pull-requests-in-your-repository)）。許していないと、ワークフローも Deck も断られます。Deck は PR を2分ごとに読み直し、検査が通ったら `merge:held` の付け外しでワークフローに merge させるので、そのぶん遅れて入ります。
+- `merge:held` を外すのは、確かめた head のときだけです。外す直前に読んだ head が違えば（ちょうど push があった）、その回は外さず、次の回に新しい head を確かめてから決めます。
 - merge 先と衝突している PR では、`pull_request` のワークフローが動きません。衝突したままキューに戻った PR は、上の節の衝突と同じく `merge:conflict` を付けて作業セッションに知らせ、直ったら Deck が自動マージを付けます。追いつかせを止めている（`"catch_up": false`）リポジトリでは知らせず、直るまで `merge:held` を残します。
 - 引き戻したまま Deck に任せず入れたいときは、カードからキューに入れます。`merge:held` は Deck が外します。Deck を止めているときは、人がこのラベルを外せば、`auto-merge.yml` が有効にします。Deck が止めているあいだに手で有効にした自動マージは、Deck が次の回に外します。
 - Deck が扱うほかのリポジトリでも、`auto-merge.yml` に `merge:held` の条件（このリポジトリの `auto-merge.yml` と `.github/scripts/auto_merge.py` と同じもの）が要ります。ないと、Ready や題の変更で有効になった自動マージを、Deck が次の回に外すまでのあいだに merge されることがあります。
