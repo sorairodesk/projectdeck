@@ -1528,7 +1528,8 @@ impl Service {
         let rows = self.bot_issuance_open_rows()?;
         let mut ledger = Vec::new();
         for row in rows {
-            let verdict = self.bot_recheck_row(&row, super::writes::RECHECK_PAUSING_SECS);
+            let every = super::writes::pausing_wait(&row, state0.since, now);
+            let verdict = self.bot_recheck_row(&row, every);
             ledger.push((row, verdict));
         }
 

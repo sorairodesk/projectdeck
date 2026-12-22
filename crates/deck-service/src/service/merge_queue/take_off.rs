@@ -231,7 +231,10 @@ impl Service {
                         open.took_off(number);
                     }
                 }
-                Some(false) => self.auto_merge_off_over(config, &pr),
+                // 最後に送ってから間隔があいているので、待たずに閉じる。
+                Some(false) => {
+                    let _ = self.auto_merge_off_over(config, &pr);
+                }
                 None => {}
             }
         }
@@ -273,10 +276,18 @@ impl Service {
     }
 
     /// `pr` の自動マージを外すのをやめた（外す理由がなくなったか、もう外れている）。結果の分からない「外す」の行を
-    /// 閉じる。閉じないと、停止中に送り直してしまう。
-    pub(super) fn auto_merge_off_over(&self, config: &QueueRepo, pr: &QueuePr) {
+    /// 閉じて `true`。閉じないと、停止中に送り直してしまう。
+    ///
+    /// まだ有効で、最後に送ってから [`REREAD_SECS`] たっていなければ、閉じずに `false` を返す。前の要求が遅れて
+    /// 届くと外れるので、呼ぶ側は続きを残して待ち、外れたら付け直す。それより遅く届いた分には気づけない。
+    #[must_use]
+    pub(super) fn auto_merge_off_over(&self, config: &QueueRepo, pr: &QueuePr) -> bool {
         if !pr.auto_merge {
-            return self.auto_merge_seen_off(config, pr.number);
+            self.auto_merge_seen_off(config, pr.number);
+            return true;
+        }
+        if self.auto_merge_off_may_land(config, pr.number) {
+            return false;
         }
         if let Err(error) = self.bot_withdraw_drop(&config.repo, pr.number) {
             eprintln!(
@@ -284,6 +295,18 @@ impl Service {
                 error.message
             );
         }
+        true
+    }
+
+    /// 結果の分からない「自動マージを外す」を最後に送ってから、[`REREAD_SECS`] たっていないか。台帳を読めなければ、
+    /// 待つ側にする。
+    pub(super) fn auto_merge_off_may_land(&self, config: &QueueRepo, number: u32) -> bool {
+        let now = self.clock.now().unix_secs();
+        self.bot_open_auto_merge_off(&config.repo)
+            .map_or(true, |open| {
+                open.iter()
+                    .any(|(pr, sent)| *pr == number && now - sent.unix_secs() < REREAD_SECS)
+            })
     }
 
     /// 自動マージが外れているのを見た。結果の分からなかった「外す」の行があれば閉じる。

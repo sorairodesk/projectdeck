@@ -702,8 +702,7 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
         expected_head_sha: &str,
     ) -> Result<(), SourceError> {
         self.with(|repo| {
-            repo.writes
-                .push(format!("update #{number} {expected_head_sha}"));
+            fake_write(repo, format!("update #{number} {expected_head_sha}")).1?;
             if let Some(error) = &repo.fail_update {
                 return Err(error.clone());
             }

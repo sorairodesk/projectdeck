@@ -48,7 +48,9 @@ const FIND_REQUEST_MAX_SECS: i64 = 6 * 3600;
 /// 間隔を延ばし始めるまでの時間。遅れて現れる Issue は、たいていこの間に見つかる。
 const FIND_REQUEST_FAST_SECS: i64 = 24 * 3600;
 /// 停止の途中（`Pausing`）で照合し直す間隔。
-pub(super) const RECHECK_PAUSING_SECS: i64 = 15;
+const RECHECK_PAUSING_SECS: i64 = 15;
+/// 停止の途中で、古い Issue の作成もこの間隔で探す時間。過ぎたら [`RECHECK_SECS`] に延ばす。
+const PAUSING_FAST_SECS: i64 = 300;
 /// 断られ続ける Issue の作成をやり直す間隔の、最初と上限。
 const CREATE_RETRY_SECS: i64 = 30;
 const CREATE_RETRY_MAX_SECS: i64 = 3600;
@@ -1112,13 +1114,25 @@ fn create_wait(attempts: &[Attempt]) -> i64 {
 }
 
 /// `Running` の間に、開いた行を照合し直すまでの間隔。Issue の作成は、行を作ったあとの Issue と PR を全部読んで探すので、
-/// 日がたつほど重い。送ってから1日を過ぎたら、過ぎた時間に合わせて延ばす（停止の途中の照合は延ばさない）。
+/// 日がたつほど重い。送ってから1日を過ぎたら、過ぎた時間に合わせて延ばす（停止の途中は [`pausing_wait`]）。
 fn recheck_wait(row: &IssuanceRow, now: Timestamp) -> i64 {
     if row.kind != IssuanceKind::IssueCreate {
         return RECHECK_SECS;
     }
     let sent = row.attempts.last().map_or(row.created_at, |a| a.at);
     ((elapsed(sent, now) - FIND_REQUEST_FAST_SECS) / 6).clamp(RECHECK_SECS, FIND_REQUEST_MAX_SECS)
+}
+
+/// `since` からの停止の途中に、開いた行を照合し直すまでの間隔。1日を過ぎた Issue の作成は、停止の最初の
+/// [`PAUSING_FAST_SECS`] のあとは延ばす。
+pub(super) fn pausing_wait(row: &IssuanceRow, since: Option<Timestamp>, now: Timestamp) -> i64 {
+    let sent = row.attempts.last().map_or(row.created_at, |a| a.at);
+    let old = row.kind == IssuanceKind::IssueCreate && elapsed(sent, now) > FIND_REQUEST_FAST_SECS;
+    let long = since.is_some_and(|since| elapsed(since, now) > PAUSING_FAST_SECS);
+    match old && long {
+        true => RECHECK_SECS,
+        false => RECHECK_PAUSING_SECS,
+    }
 }
 
 /// 状態の表示に、停止中に外したものと、遅れて自動マージが入り得る PR を足す。

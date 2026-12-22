@@ -42,7 +42,8 @@ fn an_unknown_auto_merge_off_is_dropped_once_the_conflict_is_gone() {
             });
             h.tick();
             if !paused_first {
-                assert!(!has(&h, "merge:conflict"), "{why}");
+                // 前の要求が届き得る間は、行を閉じずに待つ。待つ間に止めても、送り直さない。
+                assert_eq!(has(&h, "merge:conflict"), !landed, "{why}");
                 pause(&h);
             }
             let before = h.writes();
@@ -80,6 +81,10 @@ fn an_unknown_auto_merge_off_is_dropped_once_the_reason_to_withdraw_is_gone() {
             Reason::Wait.vanish(&h);
             if !paused_first {
                 settle(&h);
+                if !landed {
+                    h.wait(300);
+                    settle(&h);
+                }
                 assert_back(&h, &why);
                 pause(&h);
             }
@@ -115,6 +120,86 @@ fn an_unknown_auto_merge_off_waits_while_the_conflict_is_undecided() {
         h.tick();
     }
     assert_eq!(count(&h, OFF), 2, "衝突していると分かれば送り直す");
+}
+
+/// `Running` では、外す理由が消えても、最後に送ってから5分は行を閉じずに待つ。その間に前の要求が届いて外れても、
+/// 5分過ぎても外れなくても、自動マージの有効な元の姿に戻る。理由のない「外す」は送り直さない。
+#[test]
+fn a_late_auto_merge_off_is_noticed_for_five_minutes_after_the_reason_is_gone() {
+    // 衝突で外した、引き戻しで外した、件のない PR から外した。
+    for case in ["conflict", "withdraw", "no entry"] {
+        for lands in [false, true] {
+            let why = format!("{case} 届く={lands}");
+            let h = match case {
+                "conflict" => conflicted(),
+                "withdraw" => Reason::Wait.queue(),
+                _ => {
+                    let h = reviewing(false);
+                    track(&h, "a", None, Column::InProgress);
+                    track(&h, "b", Some(1), Column::InProgress);
+                    hold(&h, "b", "a");
+                    h.open_pr(1);
+                    h.tick();
+                    set_pr(&h, 1, |pr| {
+                        pr.auto_merge = true;
+                        pr.branch_state = BranchState::Blocked;
+                    });
+                    h
+                }
+            };
+            fail(&h, OFF, timeout(), false);
+            if case == "withdraw" {
+                Reason::Wait.arise(&h);
+            }
+            h.tick();
+            assert_eq!(count(&h, OFF), 1, "{why}");
+            heal(&h);
+            match case {
+                "conflict" => set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked),
+                _ => finish_track(&h, "a"),
+            }
+            ticks(&h, 7);
+            assert_eq!(row(&h, "auto-merge:off").state, IssuanceState::Unresolved);
+            assert!(live(&h).1, "{why}");
+            if lands {
+                set_pr(&h, 1, |pr| pr.auto_merge = false);
+            } else {
+                ticks(&h, 4);
+                assert_eq!(row(&h, "auto-merge:off").state, IssuanceState::Settled);
+            }
+            settle(&h);
+            h.wait(300);
+            settle(&h);
+            assert!(live(&h).1, "{why}: 外れたまま: {:?}", h.writes());
+            assert!(
+                !has(&h, "merge:conflict") && !has(&h, "merge:held"),
+                "{why}"
+            );
+            assert_eq!(count(&h, OFF), 1, "{why}: 送り直した");
+            assert_eq!(row(&h, "auto-merge:off").state, IssuanceState::Settled);
+        }
+    }
+}
+
+/// 衝突の解けた PR に付けた `merge:held` を外す操作の結果が分からず、残っている間、付け直さない。
+#[test]
+fn a_held_label_left_on_a_resolved_conflict_is_not_added_again() {
+    let h = conflicted();
+    h.tick();
+    assert!(has(&h, "merge:conflict"));
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+    fail(&h, "unlabel #1 merge:held", timeout(), false);
+    h.wait(120);
+    h.tick();
+    heal(&h);
+    assert!(has(&h, "merge:held"));
+    ticks(&h, 8);
+    assert_eq!(count(&h, "label #1 merge:held"), 1, "{:?}", h.writes());
+    assert_eq!(rows(&h, "held-label:+").len(), 1);
+    ticks(&h, 4);
+    assert_eq!(count(&h, "unlabel #1 merge:held"), 2, "{:?}", h.writes());
+    assert_eq!(count(&h, "label #1 merge:held"), 1);
+    assert!(!has(&h, "merge:held") && !has(&h, "merge:conflict"));
 }
 
 // ---- `Running` での送り直し（キューのラベル、Ready 化） ----
@@ -290,8 +375,61 @@ fn a_refused_update_does_not_hold_the_next_pr() {
     update(Some(SourceError::Refused("422".into())));
     ticks(&h, 20);
     let again = updates(&h).len() - 2;
-    assert!((3..=5).contains(&again), "10分に {again} 回");
+    assert!((2..=3).contains(&again), "10分に {again} 回");
     assert_eq!(rows(&h, "update-branch").len(), 2);
+}
+
+/// 前の4本が断られ続けても、まだ断られていない5本目に順番が回る。利用制限かもしれない断り（403・429）のあとは、
+/// リポジトリごと間隔をあける。
+#[test]
+fn four_refused_updates_do_not_starve_the_fifth_pr() {
+    for (status, within) in [("HTTP 422", 6), ("HTTP 403", 20), ("HTTP 429", 20)] {
+        let h = catching_up(&[1, 2, 3, 4, 5]);
+        for number in 1..=4 {
+            let error = SourceError::Refused(format!("追いつかせ: gh: no ({status})"));
+            fail(&h, &format!("update #{number} "), error, false);
+        }
+        let fifth = |h: &Harness| updates(h).contains(&"update #5 h5".to_owned());
+        let mut gaps = Vec::new();
+        for _ in 0..within {
+            let before = updates(&h).len();
+            h.tick();
+            gaps.push(updates(&h).len() - before);
+            if fifth(&h) {
+                break;
+            }
+        }
+        assert!(fifth(&h), "{status}: {:?}", updates(&h));
+        assert_eq!(updates(&h).len(), 5, "{status}: {:?}", updates(&h));
+        if status != "HTTP 422" {
+            assert!(
+                gaps.windows(4).all(|w| w.iter().sum::<usize>() <= 1),
+                "{status}: {gaps:?}"
+            );
+        }
+    }
+}
+
+/// 全部の PR が断られ続けても、送る回数と GitHub の読み取りは増え続けない。
+#[test]
+fn updates_that_are_all_refused_are_tried_less_and_less_often() {
+    let numbers: Vec<u32> = (1..=10).collect();
+    let h = catching_up(&numbers);
+    let error = SourceError::Refused("追いつかせ: gh: no (HTTP 422)".into());
+    fail(&h, "update ", error, false);
+    // 1時間に（送った回数, 読んだ PR の数）。
+    let hour = |h: &Harness| {
+        let reads = |h: &Harness| h.github.repo.lock().unwrap().pr_reads;
+        let before = (updates(h).len(), reads(h));
+        for _ in 0..120 {
+            h.tick();
+        }
+        (updates(h).len() - before.0, reads(h) - before.1)
+    };
+    let hours = [hour(&h), hour(&h), hour(&h)];
+    let (sent, read) = hours[2];
+    assert!((5..=20).contains(&sent), "送った回数と読んだ数: {hours:?}");
+    assert!(read <= 500, "送った回数と読んだ数: {hours:?}");
 }
 
 /// 引き戻しを終えられなかった PR は、同じ回に衝突が解けていても、自動マージを付け直さない。
@@ -346,7 +484,8 @@ fn a_withdrawal_resent_at_a_new_head_is_remembered_for_that_head() {
     assert_eq!(count(&h, unlabel), 2, "付け直したラベルを外した");
 }
 
-/// 見つからない Issue の作成を探す間隔は、`Running` の間は1日を過ぎると6時間まで延びる。現れれば閉じ、停止の途中では延ばさない。
+/// 見つからない Issue の作成を探す間隔は、`Running` の間は1日を過ぎると6時間まで延びる。現れれば閉じる。
+/// 停止の途中は、最初の数分のあとは5分にする。
 #[test]
 fn a_lost_issue_creation_is_searched_for_less_and_less_often() {
     use super::ledger::{create_now, fault, request_row};
@@ -372,12 +511,19 @@ fn a_lost_issue_creation_is_searched_for_less_and_less_often() {
     watch(48);
     let later = watch(24);
     assert!((3..=5).contains(&later), "4日目に {later} 回");
+    // 停止の途中は、最初の数分だけ短い間隔で探し、そのあとは延ばす。
     pause(&h);
-    let before = lists(&h);
-    for _ in 0..4 {
-        super::ledger::drive_later(&h);
-    }
-    assert!(lists(&h) - before >= 3, "停止の途中は延ばさない");
+    let drives = |times: usize| {
+        let before = lists(&h);
+        for _ in 0..times {
+            super::ledger::drive_later(&h);
+        }
+        lists(&h) - before
+    };
+    assert!(drives(4) >= 3, "停止した直後は延ばさない");
+    drives(20);
+    let slow = drives(90);
+    assert!((3..=8).contains(&slow), "停止の途中の30分に {slow} 回");
     super::ledger::cancel(&h);
     h.service.bot_test_clear_exclusions();
     fault(&h, None, false, false);

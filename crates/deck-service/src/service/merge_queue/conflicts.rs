@@ -248,7 +248,8 @@ impl Service {
         match branch.state {
             BranchState::Conflicted | BranchState::Unknown if pr.auto_merge => {}
             // 外れていたか、衝突が解けて外す理由がなくなった。
-            _ => self.auto_merge_off_over(config, pr),
+            _ if !self.auto_merge_off_over(config, pr) => return Ok(()),
+            _ => {}
         }
         // 外す操作の結果が分からず、実は外れていた（または記録の前に止まった）PR。
         let noted = lock(&queue.conflicts).found.contains_key(id);

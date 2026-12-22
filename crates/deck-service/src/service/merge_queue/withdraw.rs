@@ -102,7 +102,7 @@ impl Retry {
 }
 
 /// 続けて `times` 回断られたあと、もう一度頼むまでの秒。
-fn refused_wait(times: u32) -> i64 {
+pub(super) fn refused_wait(times: u32) -> i64 {
     // 5回で上限を超えるので、それより先は数えない（あふれさせない）。
     (RELEASE_WAIT_SECS << times.min(5)).min(REFUSED_MAX_SECS)
 }
@@ -319,8 +319,11 @@ impl Service {
         // 次に入れるときに [`Service::release_returned`] が自動マージを戻す。
         for number in left {
             if let Some(pr) = open.iter_mut().find(|pr| pr.number == number)
-                && !pr.auto_merge
-                && !self.mark_held(queue, config, pr)
+                && match pr.auto_merge {
+                    // 前の「外す」が遅れて届き得る間は、続きを残して待つ。
+                    true => self.auto_merge_off_may_land(config, number),
+                    false => !self.mark_held(queue, config, pr),
+                }
             {
                 continue;
             }
@@ -338,7 +341,10 @@ impl Service {
         entry: &MergeQueueEntry,
         pr: &mut QueuePr,
     ) -> Result<bool, StoreError> {
-        self.auto_merge_off_over(config, pr);
+        // 引き戻しの続きを残したまま待つので、遅れて外れても、次の回に印を付けて戻せる。
+        if !self.auto_merge_off_over(config, pr) {
+            return Ok(false);
+        }
         if !pr.auto_merge && !self.mark_held(queue, config, pr) {
             return Ok(false);
         }
@@ -532,8 +538,8 @@ impl Service {
     }
 
     /// 自動マージを有効にする。もう merge できる PR には GitHub の自動マージを付けられない見込みなので、
-    /// [`HELD_LABEL`] を付け外しして `auto-merge.yml` に任せる（`gh` はその場で merge する）。`let_go` なら、
-    /// 付けた印をあとで外すことを台帳に残す（[`FollowUp::LetGo`]）。
+    /// [`HELD_LABEL`] を付け外しして `auto-merge.yml` に任せる（`gh` はその場で merge する）。印がもう付いて
+    /// いれば、外すだけにする。`let_go` なら、付けた印をあとで外すことを台帳に残す（[`FollowUp::LetGo`]）。
     pub(super) fn turn_on(
         &self,
         queue: &MergeQueue,
@@ -543,7 +549,11 @@ impl Service {
         let_go: bool,
     ) -> Tracked {
         if branch == BranchState::Mergeable {
-            return match self.write_held(queue, config, pr, true, let_go) {
+            let added = match held(pr) {
+                true => Tracked::Applied,
+                false => self.write_held(queue, config, pr, true, let_go),
+            };
+            return match added {
                 Tracked::Applied => self.write_held(queue, config, pr, false, false),
                 other => other,
             };
@@ -649,9 +659,11 @@ impl Service {
         if branch.head_sha != pr.head_sha {
             return Ok(released);
         }
-        self.auto_merge_off_over(config, pr);
         // できなかった書き込みは、台帳の間隔を守って、次に読むときにやり直す。
         let again = Ok(Some(Retry::read(released, now)));
+        if !self.auto_merge_off_over(config, pr) {
+            return again;
+        }
         if pr.auto_merge {
             return match self.clear_held(queue, config, pr, false) {
                 true => Ok(None),
