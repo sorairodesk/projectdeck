@@ -34,8 +34,12 @@ use crate::service::{dot_questions, overlap_watch};
 
 /// 残す答えの数。
 const ANSWERS_KEPT: usize = 500;
+/// 「かかわらない」の印を残す質問の数。あふれた古い質問は、読むだけに戻る。
+const LOW_IMPACT_KEPT: usize = 1000;
 /// 送り手ごとに、1時間に受ける答えの数。漏れたトークンや取り違えで、まとめて答えられないように。
 const ANSWERS_PER_HOUR: usize = 60;
+/// 答えている途中で落ちた控えを、この答えで閉じたとみなす、受けてから閉じるまでの秒数。
+const SETTLE_SECS: i64 = 60;
 /// `read_attention` の一覧の既定と上限。
 const LIST_DEFAULT: usize = 20;
 const LIST_MAX: usize = 50;
@@ -55,7 +59,11 @@ const EXPLAINED_ONLY: &str =
 struct GatewayAnswer {
     attention: AttentionId,
     via: AnswerVia,
-    /// 閉じた時刻。答えている途中（ここで落ちたものを含む）は持たない。
+    /// 答えの印（ハッシュ）。答えている途中で落ちたとき、保存先の答えと突き合わせる。
+    #[serde(default)]
+    answer: String,
+    /// 閉じた時刻。答えている途中は持たない（ここで落ちたものは、起動のときに
+    /// [`Service::settle_gateway_answers`] が片付ける）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     closed_at: Option<Timestamp>,
 }
@@ -65,6 +73,10 @@ struct GatewayAnswer {
 struct AnswersState {
     #[serde(default)]
     answers: Vec<GatewayAnswer>,
+    /// main・費用・権限・公開にかかわらないと、頼んだエージェントが明示した質問（`ask_user` の
+    /// `high_impact: false`）。ここにないものは、窓口からは読むだけ。
+    #[serde(default)]
+    low_impact: Vec<AttentionId>,
 }
 
 /// 窓口から届いた答えの控え。`runtime`・`inner` を持ったまま取ってよい（中でほかの錠を取らない）。
@@ -119,7 +131,12 @@ impl AnswerLog {
     }
 
     /// 答える前に控える（控えを書けなければ答えない）。1時間の上限を超えていれば断る。
-    fn begin(&self, attention: &AttentionId, via: &AnswerVia) -> Result<(), ApiError> {
+    fn begin(
+        &self,
+        attention: &AttentionId,
+        via: &AnswerVia,
+        answer: &AttentionAnswer,
+    ) -> Result<(), ApiError> {
         self.change(|state| {
             let recent = state
                 .answers
@@ -135,6 +152,7 @@ impl AnswerLog {
             state.answers.push(GatewayAnswer {
                 attention: attention.clone(),
                 via: via.clone(),
+                answer: mark_of(answer),
                 closed_at: None,
             });
             let over = state.answers.len().saturating_sub(ANSWERS_KEPT);
@@ -164,6 +182,33 @@ impl AnswerLog {
         }
     }
 
+    /// 閉じた時刻のない控え（前の起動で、答えている途中に落ちたもの）。
+    fn unfinished(&self) -> Vec<GatewayAnswer> {
+        let state = lock(&self.state);
+        let open = state.answers.iter().filter(|a| a.closed_at.is_none());
+        open.cloned().collect()
+    }
+
+    fn is_low_impact(&self, attention: &AttentionId) -> bool {
+        lock(&self.state).low_impact.contains(attention)
+    }
+
+    /// 質問に「かかわらない」の印を付けるか外す。変わらなければ書かない。
+    fn set_low_impact(&self, attention: &AttentionId, low: bool) -> Result<(), ApiError> {
+        if self.is_low_impact(attention) == low {
+            return Ok(());
+        }
+        self.change(|state| {
+            state.low_impact.retain(|id| id != attention);
+            if low {
+                state.low_impact.push(attention.clone());
+            }
+            let over = state.low_impact.len().saturating_sub(LOW_IMPACT_KEPT);
+            state.low_impact.drain(..over);
+            Ok(())
+        })
+    }
+
     fn find(&self, attention: &AttentionId) -> Option<AnswerVia> {
         lock(&self.state)
             .answers
@@ -171,6 +216,31 @@ impl AnswerLog {
             .find(|a| &a.attention == attention && a.closed_at.is_some())
             .map(|a| a.via.clone())
     }
+}
+
+/// 答えの印。答えの中身は控えに書かない。
+fn mark_of(answer: &AttentionAnswer) -> String {
+    sha256_hex(serde_json::to_string(answer).unwrap_or_default().as_bytes())
+}
+
+/// 根拠の1行を、閉じるかぎ括弧で続きを書けない形で囲む。
+fn quoted(approval: &str) -> String {
+    format!("「{}」", approval.replace('「', "『").replace('」', "』"))
+}
+
+/// 窓口から来た文（自由文・直し・理由）から見えない文字を除く。改行とタブは残す。Deck の知らせの見出しに
+/// 見える文は断る（bot への知らせの中で、Deck の言葉と見分けられなくなる）。
+fn plain(text: &str) -> Result<String, ApiError> {
+    let text: String = text
+        .chars()
+        .filter(|c| matches!(c, '\n' | '\t') || !super::gateway::invisible(*c))
+        .collect();
+    if text.contains("［Deck から") {
+        return Err(invalid(
+            "「［Deck から」で始まる見出しは Deck の知らせに使うので、答えの文に入れない",
+        ));
+    }
+    Ok(text.trim().to_owned())
 }
 
 /// 判断待ちの中身から作る印。画面の文言は含めない。
@@ -321,7 +391,8 @@ impl AnswerArgs {
         item: &AttentionItem,
         shown: &AttentionItem,
     ) -> Result<AttentionAnswer, ApiError> {
-        let text = self.text.as_deref().map(str::trim).unwrap_or_default();
+        let text = plain(self.text.as_deref().unwrap_or_default())?;
+        let text = text.as_str();
         if text.chars().count() > TEXT_MAX_CHARS {
             return Err(invalid(format!("text は {TEXT_MAX_CHARS} 文字まで")));
         }
@@ -353,7 +424,7 @@ impl AnswerArgs {
         Ok(match self.action {
             AnswerAction::Choose => AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: chosen(&self.choices, &shown.options)?,
-                edits: self.edits.clone(),
+                edits: self.edits.as_deref().map(plain).transpose()?,
             }),
             AnswerAction::Text if text.is_empty() => return Err(invalid("text に答えを書く")),
             AnswerAction::Text => AttentionAnswer::Text(TextAnswer { text: text.into() }),
@@ -532,6 +603,18 @@ impl Service {
         Ok(item)
     }
 
+    /// 窓口から答えられない理由（[`refusal`]）。
+    fn gateway_refusal(
+        &self,
+        item: &AttentionItem,
+        look: &Look,
+        now: Timestamp,
+    ) -> Option<&'static str> {
+        let access = self.cloud.get();
+        let low_impact = access.is_some_and(|access| access.answers.is_low_impact(&item.id));
+        refusal(item, &look.state, &look.dots, low_impact, now)
+    }
+
     /// 正式パック（#246）の対象の質問か。対象の答えは「利用者に見せた提示版」と一緒に固定して残す決まり
     /// で、窓口では、エージェントが利用者に何を見せたかを Deck が確かめられない。見せていないものを見せたと
     /// 記録しないよう、窓口からは答えさせない。確かめられないときも答えさせない。
@@ -618,7 +701,8 @@ impl Service {
             row["why_not"] = "もう閉じている".into();
             return row;
         }
-        let why_not = refusal(item, &look.state, &look.dots, now)
+        let why_not = self
+            .gateway_refusal(item, look, now)
             .or(self.explained_only(&item.id).then_some(EXPLAINED_ONLY))
             .or((full && cut).then_some(
                 "長くて全部を返せないので、窓口からは答えられない。Deck の画面で答える",
@@ -682,7 +766,7 @@ impl Service {
             )));
         }
         let now = self.clock.now();
-        if let Some(why) = refusal(&item, &look.state, &look.dots, now) {
+        if let Some(why) = self.gateway_refusal(&item, &look, now) {
             return Err(forbidden(format!("窓口からは答えられない：{why}")));
         }
         // 画面からの答え（`answer_attention`）と同じ検査。下で呼ぶ `answer_attention_locked` は通らないので、
@@ -705,7 +789,7 @@ impl Service {
             at: now,
             approval,
         };
-        access.answers.begin(id, &via)?;
+        access.answers.begin(id, &via, &request.answer)?;
         let answered = {
             // この答えで閉じたら、窓口が届けた利用者の判断として控えを残す（#246）。
             let _deciding = self.deciding_via(id, via);
@@ -759,6 +843,51 @@ impl Service {
             .or_else(|| self.cloud.get()?.answers.find(id))
     }
 
+    /// bot や作業のセッションへの知らせに添える、窓口から届いた答えの断り書き。画面などからの答えは空。
+    pub(in crate::service) fn via_note(&self, id: &AttentionId) -> String {
+        self.answered_via(id).map_or_else(String::new, |via| {
+            format!(
+                "（MCP の窓口の {} が、利用者の答えとして届けた。根拠：{}）",
+                via.agent,
+                quoted(&via.approval)
+            )
+        })
+    }
+
+    /// 質問を開いたとき、main・費用・権限・公開にかかわらないと明示されたかを控える。控えを書けなければ、
+    /// 窓口からは読むだけのまま。`inner` を持ったまま呼んでよい。
+    pub(in crate::service) fn note_low_impact(&self, id: &AttentionId, low: bool) {
+        let Some(access) = self.cloud.get() else {
+            return;
+        };
+        if let Err(error) = access.answers.set_low_impact(id, low) {
+            eprintln!(
+                "deck-service: 質問 {id} の high_impact の印を書けない（窓口からは読むだけになる）: {}",
+                error.message
+            );
+        }
+    }
+
+    /// 起動のとき、答えている途中で落ちた控えを片付ける。保存先でその答えのまま閉じていれば、窓口から
+    /// 届いた答えとして残し、そうでなければ消す。
+    pub(super) fn settle_gateway_answers(&self) {
+        let Some(access) = self.cloud.get() else {
+            return;
+        };
+        for left in access.answers.unfinished() {
+            let stored = lock(&self.inner).store.attention(&left.attention).ok();
+            let closed_at = stored
+                .filter(|item| {
+                    item.status != AttentionStatus::Open
+                        && item.resolution.is_none()
+                        && item.answer.as_ref().map(mark_of) == Some(left.answer.clone())
+                })
+                .and_then(|item| item.resolved_at)
+                .filter(|at| (0..SETTLE_SECS).contains(&left.via.at.secs_until(*at)));
+            access.answers.finish(&left.attention, closed_at);
+        }
+    }
+
     /// 閉じた判断待ちの答えの要約に、窓口から届いたことを足す。
     pub(in crate::service) fn show_answered_via(&self, item: &mut AttentionItem) {
         if item.status == AttentionStatus::Open || item.resolution.is_some() {
@@ -774,7 +903,8 @@ impl Service {
         {
             summary.push_str(&format!(
                 "（窓口の {} から。根拠：{}）",
-                via.agent, via.approval
+                via.agent,
+                quoted(&via.approval)
             ));
         }
     }

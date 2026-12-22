@@ -17,16 +17,19 @@ impl Service {
     ) -> Result<AttentionItem, ApiError> {
         // 正式パックの対象（#246）の判断待ちは、共有の `deciding` や専用経路に入る前に断る。
         self.guard_strict_route(id)?;
-        // この答えで閉じたら、利用者が決めた判断として控えを残す（#246）。
-        let _deciding = self.deciding(id, super::decision_packs::DecidedBy::User);
+        let user = super::decision_packs::DecidedBy::User;
         let print = Self::fingerprint(AttentionRoute::AnswerAttention, &id.0, &request);
         if merge_queue::is_promote(id) {
+            let _deciding = self.deciding(id, user);
             let mut item = self.answer_promote(id, &request, print)?;
             attention::decorate(&mut item);
             self.mark_explained(std::slice::from_mut(&mut item))?;
             return Ok(item);
         }
         let mut runtime = lock(&self.runtime);
+        // この答えで閉じたら、利用者が決めた判断として控えを残す（#246）。印は判断待ちごとに1つなので、
+        // `runtime` を取ってから入れる（画面・窓口・おやすみモードの答えが重なっても、互いの印を消さない）。
+        let _deciding = self.deciding(id, user);
         self.answer_attention_locked(runtime.as_mut(), id, request, None)
     }
 

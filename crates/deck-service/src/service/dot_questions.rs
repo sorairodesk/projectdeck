@@ -85,6 +85,9 @@ struct AskArgs {
     rollback: Option<String>,
     /// 戻せる期限（今から何分後か）。期限つきで戻せる判断でだけ使い、そのときは要る。
     rollback_until_minutes: Option<u32>,
+    /// main・費用・権限・外への公開や送信のどれかにかかわるか。`false` と明示した質問だけ、窓口
+    /// （Duet・Muse）から答えられる（`cloud/answer_line.rs`、#791）。
+    high_impact: Option<bool>,
     /// 選択肢ごとの影響。`options` と同じ順で、影響を書かない案は `null`。
     #[serde(default)]
     impacts: Option<Vec<Option<OptionImpact>>>,
@@ -130,7 +133,14 @@ pub(crate) fn ask_impact_properties() -> Map<String, Value> {
         json!({
             "type": "string",
             "enum": ["instant", "windowed", "irreversible"],
-            "description": "選んだ案をやったあとに戻せるか。instant はいつでもすぐ戻せる（Git の revert、Track を元の列に戻す、など）、windowed は期限までなら戻せる（rollback と rollback_until_minutes が要る）、irreversible は戻せない（外の人に届く、お金、本番、データの削除など。rollback に被害を小さくする手順を書く）。付けると判断の重さが一覧とカードに出る。戻せる（instant・windowed）と付けた質問だけ、利用者は Duet や Muse のチャットからも答えられる（付けないと Deck の画面で答えるまで待つ）。reversible と一緒に渡すなら食い違わせない（instant・windowed は reversible: true、irreversible は false）",
+            "description": "選んだ案をやったあとに戻せるか。instant はいつでもすぐ戻せる（Git の revert、Track を元の列に戻す、など）、windowed は期限までなら戻せる（rollback と rollback_until_minutes が要る）、irreversible は戻せない（外の人に届く、お金、本番、データの削除など。rollback に被害を小さくする手順を書く）。付けると判断の重さが一覧とカードに出る。main・費用・権限・公開にかかわるかは、ここでなく high_impact に書く。reversible と一緒に渡すなら食い違わせない（instant・windowed は reversible: true、irreversible は false）",
+        }),
+    );
+    properties.insert(
+        "high_impact".into(),
+        json!({
+            "type": "boolean",
+            "description": "どれかの案が次のどれかにかかわるなら true、どの案もかかわらないなら false と、はっきり書く：main（本番が追うブランチ）へのマージや本番への反映、費用（API・契約・購入）、権限・鍵・設定や公開範囲の変更、外への公開・送信。revert できるものや、迷うものも true。戻せる（reversibility が instant・windowed）うえに false の質問だけ、利用者は Duet や Muse のチャットからも答えられる。true か省いた質問は、Deck の画面で答えるまで待つ",
         }),
     );
     properties.insert(
@@ -226,6 +236,15 @@ fn parse_reversal(
         )));
     }
     Ok(Some(plan))
+}
+
+/// 選択肢の影響に、費用（「なし」のほか）があるか。
+fn costs_money(impacts: &[Option<OptionImpact>]) -> bool {
+    impacts
+        .iter()
+        .flatten()
+        .filter_map(|impact| impact.cost.as_deref())
+        .any(|cost| cost.trim() != "なし")
 }
 
 /// 影響の値を確かめて、前後の空白を落とす。
@@ -364,6 +383,9 @@ pub(super) struct Ask {
     pub risk: Option<RiskTier>,
     /// 戻せるか・戻し方・戻せる期限（#268）。判断待ちの `reversal` に入れる。
     pub reversal: Option<ReversalPlan>,
+    /// main・費用・権限・公開にかかわらないと、頼んだエージェントが明示したか（`high_impact: false`）。
+    /// 選択肢の影響に費用があれば、明示していても `false`。
+    pub low_impact: bool,
 }
 
 /// `ask_user` の引数を読んで確かめる。dot とクラウドのエージェント（`super::cloud`）で使う。
@@ -481,6 +503,7 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &str) -> Result<As
         replaces,
         risk: reversal.as_ref().map(|plan| plan.reversibility.risk_tier()),
         reversal,
+        low_impact: args.high_impact == Some(false) && !costs_money(impacts),
     })
 }
 
@@ -636,6 +659,7 @@ impl Service {
             replaces: _,
             risk,
             reversal,
+            low_impact,
         } = ask;
         let mut enroll = None;
         let id = match waiting {
@@ -686,6 +710,7 @@ impl Service {
         };
         // 前の質問の失効と新しい質問は、1つのトランザクションで記録する。
         self.record_all_enrolling(&mut inner, now, events, enroll.as_ref())?;
+        self.note_low_impact(&id, low_impact);
         Ok(asked_reply(
             &id,
             &superseded,
@@ -830,12 +855,7 @@ impl Service {
             ),
             None => format!(
                 "［Deck からの答えの知らせ］あなたが判断待ちに出した質問に、利用者が答えました{}。\n質問: {}\n{answer}",
-                self.answered_via(&item.id)
-                    .map(|via| format!(
-                        "（MCP の窓口の {} が、利用者の答えとして届けた。根拠：{}）",
-                        via.agent, via.approval
-                    ))
-                    .unwrap_or_default(),
+                self.via_note(&item.id),
                 item.ask
             ),
         };

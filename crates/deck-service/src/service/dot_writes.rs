@@ -506,6 +506,7 @@ fn dot_write_report(
     answer: &AttentionAnswer,
     write: Option<&DotWrite>,
     closed: &Result<(AttentionItem, Option<Value>), ApiError>,
+    via: &str,
 ) -> String {
     let edited = matches!(answer, AttentionAnswer::Allow(allow) if allow.edited_input.is_some());
     let outcome = match (answer, closed) {
@@ -518,16 +519,17 @@ fn dot_write_report(
                 "" => "（理由の記入なし）",
                 reason => reason,
             };
-            format!("断られました。何も行っていません。理由: {reason}")
+            format!("断られました{via}。何も行っていません。理由: {reason}")
         }
         (_, Ok((_, result))) => {
             let verb = match edited {
                 true => "利用者が内容を直して許可し（修正して承認）、直した内容で行いました。",
                 false => "許可され、行いました。",
             };
+            let verb = format!("{verb}{via}");
             match result {
                 Some(result) => format!("{verb}{result}"),
-                None => verb.into(),
+                None => verb,
             }
         }
     };
@@ -1458,7 +1460,13 @@ impl Service {
         drop(inner);
         let closed = self.close_dot_write(runtime, item.clone(), write.as_ref(), request, print);
         if let Some(coordinator) = requester {
-            let report = dot_write_report(&item, &request.answer, write.as_ref(), &closed);
+            let report = dot_write_report(
+                &item,
+                &request.answer,
+                write.as_ref(),
+                &closed,
+                &self.via_note(&item.id),
+            );
             self.queue_dot_result(runtime, &coordinator, report);
         }
         closed.map(|(item, _)| item)

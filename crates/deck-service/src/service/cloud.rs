@@ -469,7 +469,9 @@ impl Service {
     pub fn enable_cloud(&self, access: CloudAccess) -> Result<(), String> {
         self.cloud
             .set(access)
-            .map_err(|_| "クラウド接続はもう設定してある".to_string())
+            .map_err(|_| "クラウド接続はもう設定してある".to_string())?;
+        self.settle_gateway_answers();
+        Ok(())
     }
 
     /// 採用のラベル。掲示板の `adopted_label`（省くと「採用」）。Deck が採用の列の Track の Issue に付ける
@@ -1149,6 +1151,7 @@ impl Service {
                 replaces: _,
                 risk,
                 reversal,
+                low_impact,
             } = ask;
             let id = match waiting {
                 Some(id) => id,
@@ -1185,6 +1188,7 @@ impl Service {
                 }
             };
             self.record_all(&mut inner, now, events)?;
+            self.note_low_impact(&id, low_impact);
             (id, superseded)
         };
         let remembered = id.clone();
