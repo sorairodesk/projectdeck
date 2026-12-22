@@ -302,32 +302,45 @@ fn asking(question: &str) -> String {
     }
 }
 
-/// 2つの問いの、名前と指す語を見る範囲。案のどれかを尋ねる文で、それだけで何のことか分かる（名前が2つ以上ある）
-/// なら、背景の文は見ない（同じ問いに、それぞれの事情を添えているだけのため）。「警告を無視して merge して
-/// よいですか」のような許しを求める問いと、「直しますか」のように短い問いは、事情ごとに答えが変わるので、背景も
-/// 見る。
-fn focus(a: &str, b: &str) -> (String, String) {
-    const WHICH: [&str; 8] = [
-        "どちら",
-        "どれ",
-        "どの",
-        "どっち",
-        "何",
-        "いくつ",
-        "which",
-        "what",
+/// 許しを求める問い（「〜してよいですか」、「はい／いいえ」で答える問い）か。案のどれかを選ぶ問いは含まない。
+fn asks_permission(item: &AttentionItem) -> bool {
+    const CHOOSING: [&str; 4] = ["どちら", "どっち", "どれ", "いずれ"];
+    const PERMIT: [&str; 7] = [
+        "てよい",
+        "ていい",
+        "ても",
+        "でよい",
+        "でいい",
+        "問題な",
+        "問題あり",
     ];
-    let clear = |asking: &str| {
-        let lower = asking.to_ascii_lowercase();
-        let names = names(asking);
-        WHICH.iter().any(|word| lower.contains(word))
-            && names.iter().filter(|name| name.chars().count() > 1).count() > 1
+    let has = |words: &[&str]| {
+        let asking = asking(question(item));
+        words.iter().any(|word| asking.contains(word))
     };
-    let (asking_a, asking_b) = (asking(a), asking(b));
-    if clear(&asking_a) && clear(&asking_b) {
+    let yes_no = || {
+        let options = item.options.iter().map(|option| normalize(option));
+        options.into_iter().any(|option| {
+            option.starts_with("はい") || option.starts_with("いいえ") || option == "yes"
+        })
+    };
+    !has(&CHOOSING) && (has(&PERMIT) || yes_no())
+}
+
+/// 2つの問いの、名前と指す語を見る範囲。案を選ぶ問いで、尋ねている文だけで何のことか分かる（名前が2つ以上ある）
+/// なら、背景の文は見ない（同じ問いに、それぞれの事情を添えているだけのため）。「警告を無視して merge して
+/// よいですか」のような許しを求める問い（[`asks_permission`]）と、「直しますか」のように短い問いは、事情ごとに
+/// 答えが変わるので、背景も見る。
+fn focus(a: &AttentionItem, b: &AttentionItem) -> (String, String) {
+    let clear = |item: &AttentionItem, asking: &str| {
+        let names = names(asking);
+        !asks_permission(item) && names.iter().filter(|name| name.chars().count() > 1).count() > 1
+    };
+    let (asking_a, asking_b) = (asking(question(a)), asking(question(b)));
+    if clear(a, &asking_a) && clear(b, &asking_b) {
         (asking_a, asking_b)
     } else {
-        (a.to_owned(), b.to_owned())
+        (question(a).to_owned(), question(b).to_owned())
     }
 }
 
@@ -338,7 +351,7 @@ fn within(from: &BTreeSet<String>, to: &BTreeSet<String>) -> bool {
 
 /// 片方だけが詳しいのでもなく、同じものを名指ししているか（同じ問いのうち）。
 fn same_names(a: &AttentionItem, b: &AttentionItem) -> bool {
-    let (a, b) = focus(question(a), question(b));
+    let (a, b) = focus(a, b);
     let (a, b) = (names(&a), names(&b));
     within(&a, &b) && within(&b, &a)
 }
@@ -413,7 +426,7 @@ fn same_question(a: &AttentionItem, b: &AttentionItem) -> bool {
         ..item.clone()
     };
     let (a, b) = (bare(a), bare(b));
-    let (focus_a, focus_b) = focus(&a.ask, &b.ask);
+    let (focus_a, focus_b) = focus(&a, &b);
     if points_at_its_own(&focus_a) || points_at_its_own(&focus_b) {
         return false;
     }
@@ -1446,6 +1459,31 @@ mod tests {
             "Should we delete the search feature?",
             "Should we delete the notification feature?"
         ));
+    }
+
+    #[test]
+    fn the_background_matters_only_when_asking_for_permission() {
+        let options = |choosing: bool| match choosing {
+            true => ["YAML", "TOML"],
+            false => ["はい", "いいえ"],
+        };
+        for (choosing, ask) in [
+            // 案を選ぶ問いは、背景だけが違っても同じ問い。
+            (true, "設定ファイルの形式はどうしますか？"),
+            (true, "設定ファイルは YAML か TOML にしますか？"),
+            (true, "設定ファイルは YAML と TOML のいずれにしますか？"),
+            (true, "設定ファイルは YAML と TOML のどちらにしますか？"),
+            // 許しを求める問いは、背景が違えば別の問い。
+            (false, "どの警告も無視して merge してよいですか？"),
+            (false, "何もせずに古いブランチを消しても問題ないですか？"),
+            (false, "テストの期待値を更新しますか？"),
+        ] {
+            let with = |background: &str| dot(&format!("{background}{ask}"), &options(choosing));
+            let (a, b) = (with("読み込みは #12 です。"), with("書き出しは #34 です。"));
+            assert!(similar(&a, &b).is_some(), "{ask}");
+            assert_eq!(same_question(&a, &b), choosing, "{ask}");
+            assert!(same_question(&a, &with("")), "{ask}");
+        }
     }
 
     #[test]
