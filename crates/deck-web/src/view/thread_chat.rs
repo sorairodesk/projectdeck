@@ -12,6 +12,7 @@ use crate::composer::DraftKey;
 use crate::day_break::{Dated, keyed, with_day_breaks};
 use crate::outbox::Outbox;
 use crate::sync::Shared;
+use crate::threads;
 use crate::unread::{self, Before};
 use crate::view::composer::{Composer, ComposerSlot, Draft};
 use crate::view::day_break::DayBreak;
@@ -20,7 +21,8 @@ use crate::view::markdown::markdown_view;
 use crate::view::quote_reply::quote_button;
 use crate::view::saver::saver_signal;
 use crate::view::send_queue::{OutboxView, drain_outbox, drain_outbox_then, resume_on_connect};
-use crate::view::start_thread::StartThreadButton;
+use crate::view::start_thread::{StartThreadButton, ThreadLinks};
+use crate::view::thread_handoff::{ThreadHandoff, reconnects};
 use crate::view::time::{local_date, local_time};
 use crate::view::trace::SessionTraceView;
 use crate::view::unread::{break_before, earlier_if};
@@ -50,24 +52,35 @@ pub fn ThreadChat(
     let level = Memo::new(move |_| shared.mode.get().mode.detail());
     // 省データの間は、添えた写真を押すまで取らない（作業セッションの会話と同じ）。
     let saver = saver_signal(shared);
+    // Claude が返事の途中か、とその返事が何回目か（この画面で見た分）。返事が始まるたびに進める。
+    let turn = Memo::new(move |last: Option<&(bool, u32)>| {
+        let (was, count) = last.copied().unwrap_or_default();
+        let now = observed.with(|s| s.as_ref().is_some_and(|s| s.state.in_turn()));
+        (now, if now && !was { count + 1 } else { count })
+    });
+    let reconnected = reconnects(shared);
     let loaded = load(move || {
         observed.track();
         sent.track();
+        // つながり直したら取り直す。
+        reconnected.track();
         let id = session.get();
         let level = level.get();
+        // 取り始めたときの返事の様子。取った発言が、返事が終わったあとのものかを見分ける。
+        let turn = turn.get();
         async move {
             let Some(id) = id else {
-                return Ok::<_, ClientError>((Vec::new(), false));
+                return Ok::<_, ClientError>((Vec::new(), false, turn));
             };
             let page = client::fetch_chat(&id, MESSAGES, level).await?;
-            Ok((page.lines, page.has_more))
+            Ok((page.lines, page.has_more, turn))
         }
     });
     let lines = move || {
         loaded
             .data
             .get()
-            .map(|(lines, _)| lines)
+            .map(|(lines, _, _)| lines)
             .unwrap_or_default()
     };
     let working =
@@ -78,13 +91,35 @@ pub fn ThreadChat(
         let before = before.get()?;
         let busy = observed.with(|s| s.as_ref().is_some_and(|s| s.state.in_turn()));
         loaded.data.with(|page| {
-            let (lines, has_more) = page.as_ref()?;
+            let (lines, has_more, _) = page.as_ref()?;
             let list: Vec<_> = lines
                 .iter()
                 .map(|line| (line.seq, line.said_kind(), line.at))
                 .collect();
             unread::new_at(&before, &unread::said_in(&list, busy), *has_more)
         })
+    });
+
+    ThreadLinks::provide(shared, move || {
+        data.with(|page| page.as_ref().map(|page| page.project.clone()))
+    });
+    // 下の「結論を bot に渡す」に使う、Claude の最後の返事。
+    let reply = Memo::new(move |_| {
+        loaded.data.with(|page| {
+            let (lines, _, _) = page.as_ref()?;
+            threads::last_reply(lines).map(str::to_owned)
+        })
+    });
+    // Claude の最後の返事がまだそろっていないか。返事が終わっても、発言を取り直すまでは途中の文が手元に
+    // 残っているので、取り直しを待つ。状態が届いていない（前に残した状態を出している）ときも同じ。
+    let waiting = Memo::new(move |_| {
+        let now = turn.get();
+        now.0
+            || shared.cached.get()
+            || shared.snapshot.with(Option::is_none)
+            || loaded
+                .data
+                .with(|page| page.as_ref().is_none_or(|(_, _, at)| *at != now))
     });
 
     // 発言から別のスレッドを始めるときの、企画とチャンネル。
@@ -163,6 +198,7 @@ pub fn ThreadChat(
             </ol>
             {move || working().then(|| view! { <p class="weak" role="status">"返答を待っています…"</p> })}
             <ThreadWrite shared=shared thread=thread data=data sent=sent />
+            <ThreadHandoff shared=shared data=data reply=reply waiting=waiting chat_error=loaded.error reconnected=reconnected />
         </section>
     }
 }
@@ -192,8 +228,8 @@ fn LineView(
     // 本文のある発言には、引用して返すボタンとスレッドを作るボタンを並べる。
     let actions = (!line.text.is_empty()).then(|| {
         let start = start.map(|(project, anchor)| {
-            let label = format!("{who}（{at}）の発言からスレッドを作る");
-            view! { <StartThreadButton project=project anchor=anchor label=label /> }
+            let of = format!("{who}（{at}）の発言");
+            view! { <StartThreadButton project=project anchor=anchor of=of /> }
         });
         view! {
             <div class="actions post-actions">

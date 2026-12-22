@@ -966,6 +966,16 @@ pub fn row_label(item: &AttentionItem, detail: &str, max: usize) -> String {
     format!("{kind}{detail}")
 }
 
+/// 問いをそのままの形で使う所（検索のパレット、[`crate::cards::project_attention`]）の1行。ライブの問いを出してよい行は問い
+/// （`ask`）を縮めずに、正式対象の行は [`row_label`] と同じ識別用の名前を返す。
+pub fn ask_or_label(item: &AttentionItem, detail: &str) -> String {
+    if shows_live_question(item) {
+        item.ask.clone()
+    } else {
+        row_label(item, detail, 0)
+    }
+}
+
 /// 一覧の開いた行（`OpenRow`）に出す項目。ライブの問いを出してよい行（[`shows_live_question`]）だけが持つ。
 /// 正式パックの対象の行は、どれも空で、種類・出所・経過の識別用だけを描く。view はこの結果だけを描く。
 #[derive(Debug, Clone, PartialEq)]
@@ -1008,6 +1018,30 @@ pub fn open_row_fields(
         deadline: crate::snooze::deadline_badge(item, now, offset_secs),
         reversal: reversal_of(item),
         missing: shown.and_then(|d| missing_label(&d.missing)),
+    }
+}
+
+/// セッションの画面の「答えを待っているもの」に出す項目。正式パックの対象は、どれも空（種類の札と判断待ちの
+/// 画面への案内だけにし、問いと選択肢は開いたカードが見せた版から描く）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingFields {
+    /// 問い。
+    pub ask: Option<String>,
+    /// 選択肢の1行。
+    pub options: Option<String>,
+}
+
+/// [`WaitingFields`] を選ぶ。
+pub fn waiting_fields(item: &AttentionItem) -> WaitingFields {
+    if !shows_live_question(item) {
+        return WaitingFields {
+            ask: None,
+            options: None,
+        };
+    }
+    WaitingFields {
+        ask: Some(item.ask.clone()),
+        options: (!item.options.is_empty()).then(|| format!("選択肢：{}", item.options.join("／"))),
     }
 }
 
@@ -1492,6 +1526,22 @@ mod tests {
         assert_eq!(row_label(&bare, "", 40), "判断待ち");
     }
 
+    #[test]
+    fn a_plain_ask_line_is_the_live_question_unless_the_row_is_explained() {
+        let decision = item(&["A", "B"], false, Some(0));
+        assert_eq!(ask_or_label(&decision, "・企画 #3"), decision.ask);
+        let mut off = decision.clone();
+        off.display.as_mut().unwrap().explained = Some(false);
+        assert_eq!(ask_or_label(&off, "・企画 #3"), decision.ask);
+        let mut old = decision.clone();
+        old.display = None;
+        assert_eq!(ask_or_label(&old, "・企画 #3"), decision.ask);
+        assert_eq!(
+            ask_or_label(&explained(decision), "・企画 #3"),
+            "決めてほしいこと・企画 #3"
+        );
+    }
+
     /// 一覧の開いた行に出す項目の元になる、推奨・期限・戻しやすさ・材料不足を持つ判断待ち。
     fn rich(explained_mark: bool) -> AttentionItem {
         let mut decision = item(&["A", "B"], false, Some(0));
@@ -1539,6 +1589,30 @@ mod tests {
                 deadline: None,
                 reversal: None,
                 missing: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_waiting_card_in_a_session_hides_the_live_question_and_options_when_explained() {
+        let decision = item(&["A", "B"], false, Some(0));
+        let live = WaitingFields {
+            ask: Some(decision.ask.clone()),
+            options: Some("選択肢：A／B".into()),
+        };
+        assert_eq!(waiting_fields(&decision), live);
+        let mut off = decision.clone();
+        off.display.as_mut().unwrap().explained = Some(false);
+        assert_eq!(waiting_fields(&off), live);
+        let mut old = decision.clone();
+        old.display = None;
+        assert_eq!(waiting_fields(&old), live);
+        assert_eq!(waiting_fields(&item(&[], false, None)).options, None);
+        assert_eq!(
+            waiting_fields(&explained(decision)),
+            WaitingFields {
+                ask: None,
+                options: None,
             }
         );
     }

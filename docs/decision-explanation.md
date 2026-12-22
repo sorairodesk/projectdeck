@@ -65,7 +65,7 @@
 
 ## ON のときに答えられない画面
 
-対象の質問に答えられるのは、提示版を見せて答える deck-web だけです。iPhone・Mac のアプリ、CLI、egui（deck-ui）は従来の回答の道を使うので、対象の質問には 409 `decision_presentation_required` になり答えられません。ON にする前に、答える画面が deck-web で足りるかを確かめてください。
+対象の質問に答えられるのは、提示版を見せて答える deck-web だけです。iPhone・Mac のアプリ、CLI、egui（deck-ui）は従来の回答の道を使うので、対象の質問には 409 `decision_presentation_required` になり答えられません。MCP の窓口（Duet・Muse）からも、対象の質問は読めるだけで答えられません（[bot-gateway.md](bot-gateway.md#判断待ちに答えるread_attentionanswer_attention)、#791）。ON にする前に、答える画面が deck-web で足りるかを確かめてください。
 
 ## 提示版のハッシュが壊れた判断
 

@@ -22,6 +22,7 @@ use crate::cards::{self, IdeaSlide};
 use crate::client;
 use crate::markdown::safe_external;
 use crate::sync::Shared;
+use crate::view::idea_consult::IdeaConsultButton;
 use crate::view::idea_triage::{day_after, day_start};
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{Notice, NoticeKind};
@@ -458,7 +459,7 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
                             on:pointercancel=cancel
                             on:wheel=wheel.clone()
                         >
-                            {slide_body(slide, open_link)}
+                            {slide_body(shared, slide, open_link)}
                         </div>
                     }
                     .into_any()
@@ -538,8 +539,13 @@ fn swipe(dx: f64, dy: f64, threshold: f64) -> Option<Act> {
     })
 }
 
-fn slide_body(slide: IdeaSlide, open_link: NodeRef<leptos::html::A>) -> impl IntoView {
+fn slide_body(
+    shared: Shared,
+    slide: IdeaSlide,
+    open_link: NodeRef<leptos::html::A>,
+) -> impl IntoView {
     let IdeaSlide {
+        id,
         title,
         number,
         href,
@@ -582,5 +588,6 @@ fn slide_body(slide: IdeaSlide, open_link: NodeRef<leptos::html::A>) -> impl Int
         >
             "詳しく見る（Enter）"
         </a>
+        <IdeaConsultButton shared=shared track=id />
     }
 }

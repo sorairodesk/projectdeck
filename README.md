@@ -89,7 +89,7 @@ loopback の外で待ち受けるときは、API のトークンが要ります�
 - **使う：** [設定](docs/settings.md)、[判断待ち](docs/attention.md)（期限と失効、修正して承認、リスクの段階、答え方の集計）、[セキュリティと信頼の前提](docs/security.md)（API のトークン、Tailscale Serve、GitHub との境目と実装の許可）、[判断の記録の書き出し](docs/export.md)、[deck-cli のコマンド](docs/cli.md)
 - **GitHub とエージェント：** [GitHub との分担](docs/github.md)、[bot の窓口](docs/bot-gateway.md)、[AI の構成](docs/agent-config.md)、[ハーネスの層](docs/harness.md)、[おやすみモード](docs/overnight-mode.md)、[作業の前の確かめと企画の原則](docs/before-work.md)
 - **見る・比べる：** [見張りと記録](docs/observability.md)（MCP が文脈に入れる量の計測も）、[ハーネスの回帰の比べ](docs/evals.md)
-- **本番と開発：** [版の切り替え](docs/release-switch.md)、[データの形の互換](docs/data-compat.md)、[作業の区画](docs/lanes.md)、[worktree ごとのポートとフック](docs/worktree-hooks.md)、[crate の役割と確認済みの範囲](docs/crates.md)
+- **本番と開発：** [版の切り替え](docs/release-switch.md)、[データの形の互換](docs/data-compat.md)、[作業の区画](docs/lanes.md)、[優先度の決まり](docs/priority.md)、[worktree ごとのポートとフック](docs/worktree-hooks.md)、[crate の役割と確認済みの範囲](docs/crates.md)
 
 ## 画面のスクリーンショット
 
@@ -105,7 +105,7 @@ loopback の外で待ち受けるときは、API のトークンが要ります�
 
 - ブランチは `main` / `develop` / 作業ブランチの3層です。作業ブランチは develop から切り、PR で develop へ入れます。develop で動作確認が取れたものを main へ上げます
 - フォーマットは rustfmt（設定はリポジトリ直下の `rustfmt.toml`）で統一し、CI でチェックします
-- CI（GitHub Actions）ではフォーマットチェック、ドキュメントのビルド確認、Clippy、テスト、依存の脆弱性チェック、カバレッジ計測、deck-api・deck-pick・deck-ui・deck-web の WASM ビルド確認と、deck-pick・deck-ui・deck-web の WASM 向けの試験込み Clippy、Swift の型の照合と iPhone・Mac のアプリのビルドが走ります。必須のチェックが通らないと develop / main へは入れません。develop 向けの PR は、必須のチェックが通ると自動で merge されます
+- CI（GitHub Actions）ではフォーマットチェック、ドキュメントのビルド確認、Clippy、テスト、依存の脆弱性チェック、カバレッジ計測（PR では省き、develop / main で回します）、deck-api の WASM ビルド確認と、deck-pick・deck-ui・deck-web の WASM 向けの試験込み Clippy（ビルド確認を含みます）、Swift の型の照合と iPhone・Mac のアプリのビルドが走ります。PR では、変えた所に関わるものだけを回します（[docs/github.md](docs/github.md)）。必須のチェックが通らないと develop / main へは入れません。develop 向けの PR は、必須のチェックが通ると自動で merge されます
 - release のビルドは毎日1回、定期の CI で確かめます。Actions は commit の SHA に固定し、版の更新は Dependabot が PR で出します
 
 ```bash

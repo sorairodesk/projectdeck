@@ -622,6 +622,18 @@ fn swap_earlier_session(pair: &Pair, old: SessionState) -> (SessionId, SessionId
     let (before, dir) = pair.sessions[0].clone();
     pair.h.advance(10 * 60);
     let after = SessionId("the-new-one".into());
+    // 会話の集合の順でたまたま新しい方が選ばれないよう、使っていない古い会話を増やす。
+    let mut idle = Vec::new();
+    for n in 0..20 {
+        let id = SessionId(format!("an-old-one-{n}"));
+        idle.push(DeckEvent::SessionUpdated(work_session(&id, &dir, old)));
+        idle.push(DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Track(pair.earlier.clone()),
+            session: id,
+        }));
+    }
+    pair.h.emit(idle);
+    pair.h.advance(60);
     pair.h.emit(vec![
         DeckEvent::SessionUpdated(work_session(&before, &dir, old)),
         DeckEvent::SessionUpdated(work_session(&after, &dir, SessionState::Idle)),
@@ -660,6 +672,7 @@ async fn a_replaced_session_is_not_named_and_does_not_change_which_track_came_fi
             "{text}"
         );
         assert!(!text.contains(&before.0), "{text}");
+        assert!(!text.contains("an-old-one"), "{text}");
         let title = track(&h.state().await, &pair.earlier).title;
         assert!(
             text.contains(&format!("先に始めたのは「{title}」（{}）", pair.earlier)),

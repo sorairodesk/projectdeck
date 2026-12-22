@@ -307,6 +307,25 @@ fn overnight_answer(item: &AttentionItem, seen: &Seen) -> Option<AttentionAnswer
     None
 }
 
+/// dot の書き込みの承認待ちが、許可してもやり直せるもの（表で「決める」もの）か。窓口（Duet・Muse）から
+/// 答えてよいかの線にも同じ表を使う（`cloud/answer_line.rs`、#791）。
+pub(super) fn undoable_dot_write(
+    item: &AttentionItem,
+    state: &StoredState,
+    dots: &[CoordinatorRecord],
+) -> bool {
+    let write = item
+        .permission
+        .as_ref()
+        .and_then(|p| serde_json::from_str::<DotWrite>(&p.input_preview).ok());
+    let seen = Seen {
+        state,
+        dots,
+        decided: &HashSet::new(),
+    };
+    write.is_some_and(|write| dot_write_allowed(&write, item, &seen))
+}
+
 /// dot の書き込みのうち、夜に許可するものか。
 fn dot_write_allowed(write: &DotWrite, item: &AttentionItem, seen: &Seen) -> bool {
     let state = seen.state;

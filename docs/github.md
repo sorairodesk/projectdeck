@@ -36,6 +36,7 @@ Track ごとに、だれが作ったか（利用者・dot・Duet・窓口のエ�
 - **精査：** Muse（掲示板の `board_idea_review`）と bot（Deck の `review_idea`。承認は Issue 化と同じ設定）が、Issue に `<!-- deck-idea-review: … -->` で始まるコメントを書きます。目印は Deck が作り、AI は勧めを書くだけです。Deck が読むのは、Deck の GitHub アカウントが書いたコメントだけです（`deck-sources/src/github/triage.rs`、[security.md](security.md#github-との境目と実装の許可)）。
 - **保留：** Deck の操作（`POST /v2/tracks/{track}/triage`）で、Issue に期限と理由のコメントを書きます。Track は Idea のまま期限まで寝かせ、期限が来るか、Deck の名義の目印のないコメントが付けば戻ります。AI の精査や、外の人のコメントでは戻りません。bot は保留中の Issue に精査を書きません。
 - **見送り：** 同じ操作で、Issue を閉じずに「見送り」ラベルとコメントを付け、Track をしまいます。ラベルが付いている間は Track を作り直さず、看板にも足さず、bot も Track に入れられません。ラベルを外すと、次の取得で新しい Track を Idea で作ります（しまった Track は戻しません）。
+- **相談：** Web の Idea のカードと「1枚ずつ見る」の「相談する」で、その Track のスレッドを開きます（なければ、Issue の番号と道・精査の要点を最初の投稿に入れて作ります）。Claude は、スレッドの下の欄から送ったときに初めて動きます。Track のスレッドの上から、カードへ戻るか、Idea のうちは Todo に上げる・保留・見送りを決められます（`deck-web/src/view/idea_consult.rs`、#166）。
 - 書けたら、作業の写しをすぐ書き換えます（`service/tracks/triage.rs`）。GitHub に書けなければ失敗を返します。Issue が複数あって途中で失敗したときは、書けた Issue の分だけ写しを記録し、送り直すと残りだけを書きます。書いている間に Track が Idea の列から動いたら、Track は変えずに失敗を返し、書いたコメントは GitHub に残ります。
 - **画面：** Web の看板では、Idea の列のカードに精査の勧めと保留の期限の札を出し、カードの「保留・見送り」の欄から決めます（`deck-web/src/view/idea_triage.rs`）。札はサービスが決めた `CardDisplay::idea` をそのまま描きます。採用は今までどおり Todo に移します。Idea の列の「1枚ずつ見る」では、精査の本文を読みながら → で採用、← で見送り（5 秒のうちは取り消せる）、↑↓ で前と次、H で2週間の保留を決めます（指のスワイプとトラックパッドの横スワイプも同じ。`view/idea_swipe.rs`）。作業の画面にも精査の本文と保留の記録を出します。iPhone と Mac は #480。
 
@@ -44,11 +45,15 @@ Track ごとに、だれが作ったか（利用者・dot・Duet・窓口のエ�
 - **新しい Issue：** Deck が初めて見た Issue の Track は Idea で始まります。GitHub の Status が Todo でも同じです。閉じた Issue だけ Done で始まります。
 - **GitHub で Status が変わったとき：** Track の列と違えば、Deck の値で Status を書き直します。ただし GitHub が Done のときは書き直しません。GitHub の「閉じたら Done」の自動化と、Deck が close を取得するまでの間で行き来しないためです。
 - **初めて見た項目：** Status を覚えるだけで、書き直しません。Deck の記録を作り直したときに、GitHub に残る列（復旧の手がかり）を上書きしないためです。書き込みを止めている間に見た値も同じです。そのため、Deck の Track と GitHub の Status が違ったまま残ることがあります。Deck が判断に使うのは Track の列です。
-- **開いた Issue の Status が Done：** 作業の列は Preview として読み、Done にしません（`deck-sources/src/github.rs`）。Done は close の事実からだけ来ます。Status だけで、後ろに並んだ Track が始まらないようにするためです。
+- **開いた Issue の Status が Done：** 保存する作業の列は Preview として読み、Done にしません（`deck-sources/src/github.rs`）。Done は close の事実からだけ来ます。Status だけで、後ろに並んだ Track が始まらないようにするためです。
 - **看板にない Issue：** 看板に足します。Track の列で足し、「見送り」ラベルの Issue は足しません（`board_sync/triage.rs`）。
 - **送れないとき：** 間隔を倍に延ばして再試行し、12 回で諦めます。諦めた待ちは取得元の状態に「再試行をやめた」と出し、最後の失敗から 1 日たったら積み直します。もう書くことがなければ（GitHub が同じ列か Done、Track をアーカイブした、看板に足す必要がなくなった）消します。
 - **採用のラベル：** Deck で Track を Todo・作業中・Preview に動かすと、つないだ Issue に「採用」ラベル（看板の `adopted_label`）を付けます。Todo から先の Track に Issue をつないだときも付けます。Todo から先の Track を Idea へ戻すと外します。もとから Idea の Track、Status の書き直し、看板への追加、Done への移動ではラベルに触りません。GitHub で人が付けたラベル（復旧の手がかり）を消さないためです。PR には付けません。ラベルは列と同じ待ちで、列のあとに送ります。ラベルを書けなくても列は写し、ラベルだけを再試行します（取得元の状態に「採用のラベルを書けない」と出ます）。待ちを積み直すときもラベルの指示は引き継ぎ、諦めた待ちは GitHub が同じ列でも 1 日おいて積み直します。前の版の Deck へ戻して積み直した待ちは、ラベルの指示を持ちません。
 - **書き込みを止めているとき**（`github_projects_write` が `false`）：何も書かず、書き直しも積みません。Status を読むだけです。
+
+### 画面と bot に出す列（`service/work_column.rs`、#775）
+
+Issue ごとの列（検索、Issue の詳細、bot のカード、`deck_state` の `works[].column`、進捗）も、看板の Status ではなく Track の列で出します。閉じた Issue は Track の列によらず Done、Track のない Issue としまった Track の Issue は Idea です。保存している作業の値は看板の Status の写しのままで、外へ出すときだけ置き換えます。そのため、書き込みを止めて Status が古いまま残っても、画面と bot は今の列を出します。開いた Issue でも Track が Done なら Done で出すので、`include_done` を付けない `deck_state` には Track と一緒に出ません。
 
 ## 復旧（GitHub から手で取り込む）
 
@@ -68,7 +73,9 @@ Deck の記録を作り直したときなど、GitHub の看板のほうが正�
 
 ## 自動マージ待ちの PR を追いつかせる（`service/merge_queue/catch_up.rs`）
 
-develop のブランチ保護は「merge の前に最新に追いつく」を求めています。1本 merge されるたびに、自動マージを待っていたほかの PR は古くなって止まります。GitHub のマージキューは個人のアカウントのリポジトリでは使えないので、Deck が「Update branch」を代わりに押します。
+**このリポジトリの develop は、2026-12-22 から「merge の前に最新に追いつく」を求めていません**（次の節）。古い PR も `behind` にならないので、ここの処理は何もしません。求めるブランチを `base` にしたリポジトリのために残しています。
+
+ブランチ保護で「merge の前に最新に追いつく」を求めると、1本 merge されるたびに、自動マージを待っていたほかの PR は古くなって止まります。GitHub のマージキューは個人のアカウントのリポジトリでは使えないので、Deck が「Update branch」を代わりに押します。
 
 - マージキューの設定（`config.json` の `merge_queue`）があるリポジトリで、マージキューの定期の処理のついでに動きます。対象は、GitHub の自動マージが有効で、fork でなく、作者が「まだ入れない」と宣言していない（下の「マージの保留と優先」）、merge 先が `base` の PR です。
 - 一度に追いつかせるのは1本だけです。`merge:priority` ラベルの PR から、その中は古い番号から見て、今 merge できる PR か、チェックが走っている PR があれば、それが merge されるのを待ちます。なければ、古くなった PR のうち最も古い番号の1本を追いつかせます。全部を一度に追いつかせると、1本が merge された時点で残りがまた古くなり、CI を無駄に回すためです（Kodiak と同じ考え方）。
@@ -77,28 +84,29 @@ develop のブランチ保護は「merge の前に最新に追いつく」を求
 - `gh` のアカウントには、PR と Contents の書き込みと、Checks の読み取りが要ります。
 - 止めるときは、その `merge_queue` の項目に `"catch_up": false` を書きます。GitHub の設定は何も変えていないので、それで元どおりです。
 
-### 番が来るまで取り込み直さない（`.github/scripts/merge_turn.py`）
+### develop は入ったあとの検査で守る（`.github/scripts/develop_ci.py`）
 
-本番の Deck で上の追いつかせが動いていないあいだは、各自が自分の PR に develop を取り込み直します。一斉に取り込み直すと、先に CI が終わった1本だけが入り、残りはまた古くなって CI を無駄に回します。そこで、**自動マージを待つ PR は、番が来るまで develop を取り込み直しません。**
+develop 向けの PR は、必須のチェック（`format`・`test`）が通っていれば、develop より古くても merge できます。前は「merge の前に最新に追いつく」を求めていましたが、PR を何十本も並べると、1本入るたびに残りの全部が CI を回し直し、順番待ちが延びました。そこで 2026-12-22 に外しました。
 
-```sh
-python3 .github/scripts/merge_turn.py <PR の番号> && git merge origin/develop  # 番なら取り込む
-python3 .github/scripts/merge_turn.py                                       # 今の順番を見るだけ
-python3 .github/scripts/merge_turn.py --update                              # 番の PR に「Update branch」を押す
-```
+- **develop を取り込むのは、衝突したときと、develop の変更が要るときだけにします。** 古いというだけでは取り込みません。
+- **引き換え：** 別々には通る PR が合わさって壊れたときは、develop に入ったあとの検査で見つけます。main に入れる前の確認は変わりません。
+- **検査が抜けないようにする：** 自動マージ（GITHUB_TOKEN が有効にしたもの）で入った push ではワークフローが起動しません（[GitHub の説明](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)、#682）。そこで `develop_ci.py ensure` が、develop の先頭に実行がなければ workflow_dispatch で起動します。`ci.yml` はいつも、`a11y-browser.yml` と `wasm-size.yml` は前の実行から画面が変わったときだけです。`auto-merge.yml`（有効にした直後）、`ci.yml` の `after-merge`（必須のチェックが通った直後）、`develop-ci.yml`（控え）が呼びます。同じ先頭で2回続けて止められたときは起動し直しません。もう一度確かめるときは、Actions の画面から手動で起動します。
+- **赤くなったら：** 緑から赤に変わったときだけ、最後に緑だったあとに入った PR（画面と WASM の検査では、見る所を変えた PR だけ）に、Actions がコメントで知らせます（`develop_ci.py report`）。受け取った側は、自分の変更が原因なら、ほかの作業より先に直しの PR を出します。README の CI の印も develop の先頭を示します。Issue は立てません。脆弱性（`audit`）とカバレッジ（`coverage`）だけが落ちたときは、赤とは数えません。
+- **続けて入ったとき：** develop の `ci.yml` は、走っている実行を終わらせ、待つのは最新の1つだけにします。間の commit は、次の実行がまとめて確かめます。
+- `ci.yml` の依存のビルド結果は、develop・main で走ったときだけ保存します（PR のブランチで手動で起動した実行は保存しない）。
+- Apple のアプリの検査は `ensure` に入れていません。macOS のランナーが使えないあいだ、終わらない実行が残るためです。
 
-- 番の決め方は上の追いつかせと同じです。今 merge できる PR・検査が走っている PR・取り込み直した直後で検査がまだ見えない PR（5分まで）があれば、それが入るのを待ちます。なければ、古くなった PR のうち検査が落ちていない最も古い番号（`merge:priority` の PR が先）の1本が番です。30分たっても動かない PR は止まったとみなして飛ばします。
-- 終わりの値は、取り込み直してよいなら 0、待つなら 1 です（2 は使い方の誤り、3 は GitHub を読めない）。待つときは数分おいて、もう一度確かめます。
-- develop と衝突している PR、自動マージを待っていない PR（Draft・`hold`・`WIP:` など）は順番の外です。番を待たずに取り込んで構いません。
-- 検査が落ちて古くなった PR は飛ばされます。落ちた検査を直して push すれば、順番に戻ります。
-- `--update` は、番の PR に GitHub の「Update branch」を押します（その PR のブランチに develop を取り込むコミットが足されます。押す前の head を渡すので、その間に push があれば押しません）。ほかの人のブランチに書くことになるので、使うのはその PR の持ち主が任せたときだけにします。
-- `--update` を付けなければ、読むのは GitHub の REST API（`gh api`）だけで、何も書き換えません。
-- **今は止めています（2026-12-14）。** github-actions[bot] の取り込みが PR の最後の push になると、ruleset の「書いた人が分からない変更には追加の承認」が効いて、検査が緑でも自動マージが止まりました（#687）。設定が変わるまでは、レーンが自分で取り込み直します。最後の push が github-actions[bot] の取り込みになった PR は、develop に追いついて検査が緑でも `blocked` のままです（#691 でも同じでした）。レーンが自分のコミットを push すれば進みます。下の2つは押すのに戻したときの動きです。
-- `auto-update` ラベルの付いた PR は、`.github/workflows/auto-update.yml` が `--label auto-update --update --dispatch ci.yml` で追いつかせます。develop への push・develop 向けの PR の動き・5分おき（既定のブランチの main に入ってから）・手動で動きます。番になるのはラベルの付いた PR だけで、ラベルのない PR は待つ相手にだけ数えます。
-- GITHUB_TOKEN で作ったコミットの push では CI が走りません（[GitHub の説明](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)）。例外の workflow_dispatch を使い、追いつかせたあと新しい head ができたら、その PR のブランチで `ci.yml` を起動します。検査は head のコミットに付くので、必須のチェック（`format`・`test`）もそれで満たします。PAT や secret は使いません。
-- GITHUB_TOKEN には workflows の権限がないので、develop のワークフローの変更を取り込む追いつかせは GitHub に断られます。押す前と断られたときには、その PR がもう develop を取り込んでいるか（`compare` の `behind_by` が 0 か）を確かめ、取り込み済みなら何もしません（押した直後は GitHub の `mergeable_state` が古いままのことがあるため）。取り込めていないのに断られたら、その PR から `auto-update` を外して PR に理由を書き、レーンが自分で取り込み直します（外さないと、同じ PR が番のままほかが進まない）。
-- 自動マージ（GITHUB_TOKEN が有効にしたもの）で入った develop への push でも `ci.yml` は起動しません。`--base-ci ci.yml` を付けると、develop の先頭のコミットに `ci.yml` の実行がなければ develop で起動します（#682）。auto-update.yml は動くたびにこれを行うので、develop の CI と依存のキャッシュの保存が抜けません。
-- `ci.yml` の依存のビルド結果は、develop・main で走ったときだけ保存します（PR のブランチで手動で起動した実行は保存しない）。本番に追いつかせ（#476）が入れば、Deck が代わりに1本ずつ取り込み直すので、このスクリプトは要らなくなります。
+### PR の CI は変えた所だけを回す（`.github/scripts/ci_scope.py`）
+
+develop 向けの PR では、変えた crate と、それに依存する crate だけを Clippy・テスト・ドキュメントの対象にし、関わらない job は飛ばします。develop と main に入ったあと、main 向けの PR、定期と手動の実行では、全部を回します。
+
+- **範囲の決め方：** 変えたファイルから crate を決め、`cargo metadata` の依存を逆にたどります。文書や Swift だけの PR では、Rust の job を回しません。`format` の中の整形・区画の表・リンク・スクリプトの試験は、いつも回します。
+- **全部を回す変更：** `Cargo.toml`・`Cargo.lock`・ツールチェーン・`.cargo/`・`.github/workflows/`・このスクリプト。どこに関わるか分からないファイルと、差を読めないときも全部です。
+- **crate の外を読む試験：** `docs/lanes.md` や `schema/api/` のように、試験が crate の外のファイルを読むときは、`ci_scope.py` の `READERS` に「ファイル → 読む crate」を書きます。書き忘れると、`docs/lanes.md` のように `/` を含む道のりが文字列にそのまま出ていれば、`test_ci_scope.py` が落ちます。名前を組み立てる書き方、根の直下のファイル、`crates/` から書いたほかの crate の中は見つけられないことがあるので、`include_str!("../../…")` のように書きます。見逃しても、develop に入ったあとの全部の検査で見つかります。
+- **必須のチェック：** `format` と `test` はいつも結果を出します。`test` は、範囲を決める job が通り、「回す」と決めた job が全部通り、飛んだのが「関わらない」と決めた job だけのときに通ります。何をなぜ飛ばしたかは、実行の要約に出ます。
+- **merge 先を main に変えたとき：** 変えただけでは CI は回り直さず、絞った結果が残ります。main に入れる前に、push するか閉じて開き直して全部を回し、`test` の要約の「範囲」が全部になっているのを確かめます。
+- **カバレッジ：** PR では測りません（同じ試験を `unit-tests` が回すため）。
+- 手元で範囲を見るには `python3 .github/scripts/ci_scope.py --files crates/deck-web/src/lib.rs` のように、変えたファイルを渡します。
 
 ### 独立レビューの差し戻しは再現で示す（`deck-agent/src/review.rs`、#146）
 
@@ -200,7 +208,7 @@ PR の作業の Issue（作業の Issue と、PR が入っている Track につ
   - 通した判断も書きます。あとで見逃し（通したのに戻された）を数えるためです。
 - 結果の行（`"type": "outcome"`）の `outcome` は次の4つです。
   - `adopted`：差し戻しのあと、次の head で差分の変えた行が変わった（指摘を採って直した）。
-  - `rejected`：次の判断でも差分の変えた行が同じ（題・本文だけ変えて押し返した。push せずに直したときも含む）。
+  - `rejected`：次の head でも差分の変えた行が同じ（題・本文だけ変えて押し返した）。push せずに題・本文だけを直して読み直した件は、どちらとも書きません（本文への指摘を本文で直したのか、差分への指摘を押し返したのかが分からないため）。
   - `pr_closed`：差し戻しのまま、PR が開いている一覧から消えた（閉じたか、レビューの外で merge された）。
   - `reverted`：マージキューで merge された PR が、題が `Revert` で始まり、題か本文でほかの PR の番号（`#12`）を指していた。戻された PR に、戻した PR の番号（`by_pr`）を付けて書きます。これは判断ごとでなく PR ごとです。
 - どれも同じことは2回書きません。サービスを入れ替えたときは、ファイルを読み直して、結果の決まっていない差し戻しを覚え直します。
@@ -213,7 +221,7 @@ PR の作業の Issue（作業の Issue と、PR が入っている Track につ
 
 - **的中率**：採用 ÷（採用＋棄却）。差し戻しのあとに差分が直されたかで採否を見る考え方は、ByteDance の BitsAI-CR の Outdated Rate（指摘した行があとで変わった割合、[arXiv 2501.15134](https://arxiv.org/abs/2501.15134)）と同じです。PR を閉じた件と結果待ちの件は分母に入れません。
 - **見落とし率**：通したあとで戻された PR ÷ 通した PR。戻された PR ごとに、戻されたときより前の、その PR の最後の「通した」判断の担当に数えます。
-- 差し戻しの数と、その内訳（再現つき・閉じた・結果待ち）、当たった項目（`kind`）ごとの差し戻し・採用・棄却も出します。
+- 差し戻しの数と、その内訳（再現つき・閉じた・結果待ち。題・本文だけを直して読み直した件は結果を書かないので、結果待ちに残ります）、当たった項目（`kind`）ごとの差し戻し・採用・棄却も出します。
 - 期間は判断の時刻で絞ります。期間の中の判断なら、結果はいつ書いたものでも数えます。
 - 件数が少ないうちは割合がぶれます。割合と一緒に件数を見てください。
 - 戻された不具合を「レビューで拾えたはずか」で分ける作業は、主観が入るので入れていません。
