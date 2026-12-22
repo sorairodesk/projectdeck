@@ -54,7 +54,7 @@ def _evaluate(expression, event):
         "fromJSON": json.loads,
         "labels": event["labels"],
     }
-    return bool(eval(" ".join(python.split()), names))  # 式はこのリポジトリのファイルだけ
+    return eval(" ".join(python.split()), names)  # 式はこのリポジトリのファイルだけ
 
 
 def _event(action, labels=(), label="", title="x", title_from="", **pr):
@@ -63,7 +63,7 @@ def _event(action, labels=(), label="", title="x", title_from="", **pr):
         "draft": pr.get("draft", False),
         "auto_merge": "有効" if pr.get("auto") else None,
         "user": {"login": pr.get("user", "sorairodesk")},
-        "head": {"repo": {"full_name": pr.get("repo", "o/r")}},
+        "head": {"repo": {"full_name": pr.get("repo", "o/r")}, "sha": "h1"},
     }
     return {
         "action": action,
@@ -117,6 +117,19 @@ class AutoMergeTest(unittest.TestCase):
             self.assertEqual(self.runs(action), [])
             self.assertEqual(self.runs(action, auto=True), ["enable"])
             self.assertEqual(self.runs(action, ["merge:held"], auto=True), [])
+
+    def test_only_the_head_deck_released_is_enabled(self):
+        # Deck が確かめたのは、`merge:held` を外した時点の head だけ。人が `hold` を外したときや Ready に
+        # したときは、head を決めない（続けて push しても入る）。
+        expression = re.search(r"^          HEAD_SHA: \$\{\{ (.+) \}\}$", self.text, re.M).group(1)
+        for args, want in [
+            (("unlabeled", ["queue"], "merge:held"), "h1"),
+            (("unlabeled", [], "hold"), ""),
+            (("ready_for_review",), ""),
+            (("synchronize",), ""),
+        ]:
+            self.assertEqual(str(_evaluate(expression, _event(*args))), want, args)
+        self.assertIn('auto_merge.py "$PR" --action "$ACTION" --head "$HEAD_SHA"\n', self.text)
 
     def test_other_events_run_nothing(self):
         self.assertEqual(self.runs("labeled", ["queue"], label="queue"), [])
