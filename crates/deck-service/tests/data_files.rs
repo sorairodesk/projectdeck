@@ -27,13 +27,14 @@ const BESIDE: &[(&str, &str)] = &[
 ];
 
 /// `with_file_name` を使っているファイルと回数。どれも確かめ済み。
-/// - `config.rs`・`otel.rs`：設定ファイルの横（data_dir ではない）。
+/// - `config.rs`・`gh_gate.rs`・`otel.rs`：設定ファイルの横（data_dir ではない）。
 /// - `service/cloud.rs`：`cloud.json` の横の `gateway.json`・`gateway-events.json`・`gateway-reads.json`（[`BESIDE`]）。
 /// - `service/claude_account.rs`：`claude-account-choices.json` の横の `claude-account-limits.json`（[`BESIDE`]）。
 /// - `service/dot_workers.rs`：`coordinators/` の中（写す `coordinators` に含まれる）。
 /// - `service/measurement.rs`：`measurement-contracts.json` の横の `measurement-results.jsonl`（[`BESIDE`]）。
 const WITH_FILE_NAME: &[(&str, usize)] = &[
     ("config.rs", 1),
+    ("gh_gate.rs", 1),
     ("otel.rs", 1),
     ("service/claude_account.rs", 1),
     ("service/cloud.rs", 3),

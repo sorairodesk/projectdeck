@@ -20,6 +20,7 @@ mod drain;
 mod duet;
 mod export;
 mod gateway;
+mod gh_gate;
 mod harness;
 mod icon_suggest;
 mod ideas;

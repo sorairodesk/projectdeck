@@ -13,15 +13,17 @@ use crate::{DeviceSettings, WorkHint, check_model, view};
 use deck_sources::TranscriptBlock;
 
 /// `owners` がすべて同じ設定のアカウントなら、そのフォルダを `GH_CONFIG_DIR` で渡す環境変数。
-/// そうでなければ空（サービスの環境の `gh` のまま）。アカウントが分かれて渡さないときは、設定した
-/// アカウントがあるのにサービスの環境の `gh` で動く owner をログに出す。
+/// そうでなければ渡さない（サービスの環境の `gh` のまま）。アカウントが分かれて渡さないときは、設定した
+/// アカウントがあるのにサービスの環境の `gh` で動く owner をログに出す。名義を決めた owner があれば、
+/// 名義の関門（`gh_gate.rs`、#306）も足す。
 pub(crate) fn gh_env_for<'a>(
-    accounts: &deck_sources::GhAccounts,
+    gh: &super::gh_gate::SessionGh,
     owners: impl IntoIterator<Item = &'a str>,
 ) -> Vec<(String, String)> {
+    let accounts = gh.accounts();
     let owners: Vec<&str> = owners.into_iter().collect();
     // 設定を読むときに UTF-8 のパスに限っている。
-    let env: Vec<(String, String)> = accounts
+    let mut env: Vec<(String, String)> = accounts
         .common_dir(owners.iter().copied())
         .and_then(|dir| dir.to_str())
         .map(|dir| vec![(deck_sources::GH_CONFIG_DIR.to_string(), dir.to_string())])
@@ -52,6 +54,7 @@ pub(crate) fn gh_env_for<'a>(
             );
         }
     }
+    env.extend(gh.gate_env(owners));
     env
 }
 
@@ -283,6 +286,7 @@ impl Service {
             return Vec::new();
         };
         let mut owners = Vec::new();
+        let mut unknown = false;
         for target in targets {
             if let BindingTarget::Work(work) = target {
                 owners.push(work.repo.owner.as_str());
@@ -293,10 +297,7 @@ impl Service {
                 .and_then(|id| state.projects.iter().find(|p| &p.id == id))
                 .map(|project| project.repos.as_slice())
                 .unwrap_or_default();
-            // リポジトリの分からない企画があれば、どのアカウントか決められない。
-            if repos.is_empty() {
-                return Vec::new();
-            }
+            unknown |= repos.is_empty();
             owners.extend(repos.iter().map(|r| r.owner.as_str()));
             // 企画の取得（`project_owners`）と同じく、GitHub Projects の owner も数える。
             // Issue の作業は数えない（Project の Status はサービスが同期するため、作業のセッションは
@@ -304,6 +305,10 @@ impl Service {
             if let Some(board) = project.and_then(|id| self.boards.get(id)) {
                 owners.push(board.owner());
             }
+        }
+        // リポジトリの分からない企画があれば、どのアカウントか決められない。名義は分かった owner で決める。
+        if unknown {
+            return self.gh_accounts.gate_env(owners);
         }
         gh_env_for(&self.gh_accounts, owners)
     }
