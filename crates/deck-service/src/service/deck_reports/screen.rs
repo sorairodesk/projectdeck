@@ -707,7 +707,7 @@ impl Screen {
             (has_address(&folded), "IP アドレスか内の PC の名前"),
             (has_uuid(&folded), "セッションなどの ID"),
             (
-                has_mention(&folded),
+                has_mention(text),
                 "@名前（コードなら ` で囲む。人の名前は書かない）",
             ),
             (folded.contains("<!--"), "HTML のコメント"),
@@ -943,15 +943,11 @@ fn has_folder(folded: &str) -> bool {
         let second = folded[at + 1 + first.len()..]
             .strip_prefix('/')
             .map_or("", |rest| head(rest, name));
-        let choices = is_choices(
-            tail(&folded[..at], name),
-            head(&folded[at + 1..], |c| c == '/' || name(c)),
-        );
         starts
-            && !choices
             && !first.is_empty()
             && !second.is_empty()
             && !ROUTE_HEADS.contains(&first)
+            && !is_choices(tail(&folded[..at], name), &folded[at + 1..], name)
     });
     let home = HOME_FOLDERS.iter().any(|prefix| {
         folded.match_indices(prefix).any(|(at, _)| {
@@ -979,19 +975,38 @@ fn has_folder(folded: &str) -> bool {
     unix || rooted || home || drive || share
 }
 
-/// 「許可する/断る/あとで」のような、日本語の選択肢の並びか。`before` は最初の `/` の前の語、`rest` はあとの続き。
+/// 選択肢の並びとみなす長さ（文の続きも含めた文字数）。長い文を、`/` ごとに終わりまで読み直さない。
+const MAX_CHOICES: usize = 200;
+
+/// 「許可する/断る/あとで」のような、日本語の選択肢の並びか。`before` は最初の `/` の前の語、`after` はあとの
+/// 続きで、`name` は段の名前に使う文字。動詞などの形が、最初と、続きの最後でない段にあるものだけ。
 /// 「保存先は/…」のように助詞のあとに続くものと、英数字で始まる段や拡張子のあるものは、道のりのまま。
-fn is_choices(before: &str, rest: &str) -> bool {
-    let verb = before.ends_with([
-        'う', 'く', 'ぐ', 'す', 'つ', 'ぬ', 'ぶ', 'む', 'る', 'い', 'え', 'た', 'ん',
-    ]) || before.ends_with("あとで");
-    let (choices, last) = rest.rsplit_once('/').unwrap_or(("", rest));
+fn is_choices(before: &str, after: &str, name: impl Fn(char) -> bool) -> bool {
+    let verb = |word: &str| {
+        word.ends_with([
+            'う', 'く', 'ぐ', 'す', 'つ', 'ぬ', 'ぶ', 'む', 'る', 'い', 'え', 'た', 'ん',
+        ]) || word.ends_with("あとで")
+    };
     let ascii = |c: char| c.is_ascii_alphanumeric();
-    // 最後の1つには、文の続きがつながる（「あとでのボタンがMacで」）ので、頭だけを見る。
+    if !verb(before) {
+        return false;
+    }
+    let near = after
+        .char_indices()
+        .nth(MAX_CHOICES)
+        .map_or(after, |(end, _)| &after[..end]);
+    let rest = head(near, |c| c == '/' || name(c));
+    if rest.len() == near.len() && near.len() < after.len() {
+        return false;
+    }
+    let Some((choices, last)) = rest.rsplit_once('/') else {
+        return false;
+    };
+    // 最後の1つには、文の続きがつながる（「あとでのボタンがMacで」）ので、頭とつなぎの記号だけを見る。
     let file = last
-        .match_indices('.')
+        .match_indices(['.', '-', '_'])
         .any(|(at, _)| last[at + 1..].starts_with(ascii));
-    verb && !choices.contains(ascii) && !last.starts_with(ascii) && !file
+    choices.split('/').any(verb) && !choices.contains(ascii) && !last.starts_with(ascii) && !file
 }
 
 /// IP アドレス（自分を指す 127.0.0.1・::1 と 0.0.0.0 は除く）、`.local`・`.ts.net` の名前。
@@ -1042,9 +1057,11 @@ fn has_uuid(folded: &str) -> bool {
 }
 
 /// コードの囲み（同じ行で閉じた `` ` ``）の外の `@名前`。GitHub が人に知らせる。
-fn has_mention(folded: &str) -> bool {
+fn has_mention(text: &str) -> bool {
+    // 全角の空白だけの行は、GitHub では空の行ではなく、全角の `` ` `` は囲みを作らない。
+    let folded = folded(&text.replace(['\u{3000}', '\u{ff40}'], "、"));
     // `` \` `` は、囲みの外では囲みを始めない。どちらの読み方でも見る。
-    mentions(folded) || mentions(&folded.replace("\\`", ""))
+    mentions(&folded) || mentions(&folded.replace("\\`", ""))
 }
 
 /// 囲みは段落の中なら行をまたげるので、どの `` ` `` が組になるかは、上の行と、箇条書きなどの切れ目で変わる。
@@ -1065,7 +1082,7 @@ fn mentions(text: &str) -> bool {
 
 /// 前の行からの段落が、この行で必ず切れるか（空の行と、`` ``` `` だけの囲みの行）。
 fn ends_paragraph(line: &str) -> bool {
-    line.trim().is_empty() || is_fence(line)
+    line.trim_matches([' ', '\t']).is_empty() || is_fence(line)
 }
 
 /// `` ``` `` で始まる、コードの囲みの初めか終わりの行。
@@ -1154,9 +1171,13 @@ mod tests {
             "pc-max-width で崩れる",
             "max-width の幅は、Max で崩れる",
         ] {
-            assert_hits(&screen, text, HOST);
+            assert_hits(&screen, text, "PC の名前「Max」");
         }
-        assert_hits(&self::screen("width"), "max-width で崩れる", HOST);
+        assert_hits(
+            &self::screen("width"),
+            "max-width で崩れる",
+            "PC の名前「width」",
+        );
     }
 
     #[test]
@@ -1178,11 +1199,15 @@ mod tests {
             "開く/data2/lab/plan が出る",
             "開く/資料/lab/plan が出る",
             "開く/資料/計画.txt が出る",
+            "保存した/資料/計画 が出る",
+            "という/資料/計画 に置いた",
+            "新しい/古い/計画_v2 が出る",
             "開く/home/資料/計画 が出る",
             "/資料/計画 が出る",
         ] {
             assert_hits(&screen, text, FOLDER);
         }
+        assert_hits(&screen, &"る/".repeat(MAX_CHOICES), FOLDER);
     }
 
     #[test]
@@ -1247,6 +1272,9 @@ mod tests {
             "`a\r\nb` @someone `c`",
             "- x ` y\n- `a\nb` @someone `c`\n- d",
             "``a\nb`` @someone ``c``",
+            "`a\n\u{3000}\nb` @someone `c`",
+            "`a\n\u{a0}\nb` @someone `c`",
+            "｀@someone｀",
             "`a\n\nb\n`c\nd` @someone `e`",
         ] {
             assert_hits(&screen, text, "@名前");
