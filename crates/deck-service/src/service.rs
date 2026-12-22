@@ -13,7 +13,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use deck_agent::{AgentError, AgentRuntime, IdeaDrafter, LaunchSpec, StartFrom, WeeklyPicker};
+use deck_agent::{
+    AgentError, AgentRuntime, IdeaDrafter, LaunchSpec, StartFrom, StartedBy, WeeklyPicker,
+};
 use deck_api::*;
 use deck_sources::{
     AgentSource, BoardReader, BoardWriter, CommandRunner, GhAccounts, GitHubIssueWriter,
@@ -539,9 +541,10 @@ pub(crate) fn internal(error: impl std::fmt::Display) -> ApiError {
 /// 外部のセッションは呼ぶ前に断るので、ここの `NotOwned` はプロセスがもうない場合になる。
 pub(crate) fn agent_error(error: AgentError) -> ApiError {
     let kind = match error {
-        AgentError::NotOwned(_) | AgentError::Exited { .. } | AgentError::UnknownRequest(_) => {
-            ApiErrorKind::Conflict
-        }
+        AgentError::NotOwned(_)
+        | AgentError::Exited { .. }
+        | AgentError::UnknownRequest(_)
+        | AgentError::Fenced => ApiErrorKind::Conflict,
         AgentError::Spawn(_)
         | AgentError::LaunchedThenFailed { .. }
         | AgentError::Io(_)

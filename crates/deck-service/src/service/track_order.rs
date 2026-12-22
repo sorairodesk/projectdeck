@@ -15,7 +15,7 @@
 
 use std::collections::HashSet;
 
-use deck_agent::AgentRuntime;
+use deck_agent::{AgentRuntime, StartedBy};
 use deck_api::*;
 use deck_store::{StoreError, StoredState};
 
@@ -508,6 +508,7 @@ impl Service {
             super::sessions::StartOptions {
                 host: None,
                 bot_origin: origin.as_ref(),
+                started_by: StartedBy::Bot,
             },
         ) {
             Ok(response) => {

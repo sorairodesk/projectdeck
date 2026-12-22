@@ -1710,6 +1710,7 @@ impl Service {
                         host: host.as_ref(),
                         // 起動元（bot）は、最初に動く前に保存する。
                         bot_origin: requester,
+                        started_by: StartedBy::Bot,
                     },
                 )?;
                 if let Some(dot) = requester {
@@ -1733,7 +1734,7 @@ impl Service {
                     return Ok(done(json!({ "session": session, "queued": true })));
                 }
                 // サービスの再起動で前の実行のものになったセッションは、同じ会話を起こし直して送る。
-                self.revive_if_unknown(runtime, session)?;
+                self.revive_if_unknown(runtime, session, StartedBy::Bot)?;
                 runtime.send(session, text).map_err(agent_error)?;
                 self.pump_locked(runtime);
                 Ok(done(json!({ "session": session })))

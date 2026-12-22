@@ -85,15 +85,37 @@ pub trait Supervisor: Send + Sync {
     }
 }
 
+/// 実行を始めた側。停止の確認対象を選ぶのに使う。入れ忘れが対象に入る側に倒れるよう、既定は `Bot`。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StartedBy {
+    /// 統括 bot と、Deck の自動の処理（順番が来た Track の開始など）。
+    #[default]
+    Bot,
+    /// 利用者が画面・API から直接始めた。
+    Manual,
+}
+
 /// 登録の内容。名前や PID だけの予約は登録にならない。
 #[derive(Clone)]
 pub struct Registration {
     pub execution_id: String,
     /// 起動の役割（`dot`／`work` など）。所有範囲の判定は呼ぶ側が行う。
     pub role: String,
+    /// 起動元。
+    pub started_by: StartedBy,
     /// 対象区画の digest（作業フォルダなどから作る）。
     pub scope_digest: String,
     pub supervisor: Arc<dyn Supervisor>,
+}
+
+/// 停止ポートが知っている実行のうち、終わりをまだ証明していない世代（登録、予約、未証明の旧世代）の1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnprovenExecution {
+    pub execution_id: String,
+    pub execution_generation: u64,
+    /// 起動の役割。予約だけの間は、まだ分からない。
+    pub role: Option<String>,
+    pub started_by: StartedBy,
 }
 
 /// 登録の結果。以後の要求はこの世代と照合する。
@@ -227,14 +249,33 @@ struct Entry {
 /// 実終了を確かめて登録を外した実行。同じ世代への後の確認には、この証明で答える。
 struct Retired {
     generation: u64,
+    role: Option<String>,
+    started_by: StartedBy,
     scope_digest: String,
     proof: ExitProof,
     supervision: Supervision,
 }
 
+/// 監督者の登録を待っている予約。
+struct Pending {
+    generation: u64,
+    started_by: StartedBy,
+    scope_digest: String,
+}
+
+/// 子を一度も起こさなかった実行の証明。プロセスグループは存在しない（0）。
+pub(crate) const NEVER_LAUNCHED: ExitProof = ExitProof {
+    process_group: 0,
+    descendants_gone: true,
+    never_launched: true,
+};
+
 struct Registry {
     entries: HashMap<String, Entry>,
     retired: HashMap<String, Retired>,
+    /// 登録になる前に終わった予約（取り下げた、登録を断った）。子を起こしていないことが確かなので、予約中に
+    /// 走った停止の確認が、あとからこの世代で解消できる。同じ実行IDの前の世代の記録とは別に持つ。
+    never_launched: HashMap<String, Retired>,
     /// 同じ実行IDが再登録されたとき、旧世代の「終了は観測したが実行単位の監督能力が未確認」の記録を
     /// 退避する場所。新世代の登録・起動前失敗・終了では消さない（旧世代の停止は未証明のまま）。
     superseded: Vec<(String, Retired)>,
@@ -249,13 +290,37 @@ struct Registry {
     fenced: bool,
     /// 予約済みで、監督者の登録がまだ済んでいない実行（実行ID → 世代）。予約が解決するまで、その実行の
     /// 書き込み能力は未確認として扱う。
-    pending: HashMap<String, u64>,
+    pending: HashMap<String, Pending>,
 }
 
 impl Registry {
+    /// `generation` の予約を外す。その世代の予約がなければ `None`。
+    fn take_pending(&mut self, execution_id: &str, generation: u64) -> Option<Pending> {
+        if self.pending.get(execution_id)?.generation != generation {
+            return None;
+        }
+        self.pending.remove(execution_id)
+    }
+
+    /// 予約を、子を起こさずに終わったものとして記録する。
+    fn note_never_launched(&mut self, execution_id: &str, pending: Pending) {
+        self.never_launched.insert(
+            execution_id.to_string(),
+            Retired {
+                generation: pending.generation,
+                role: None,
+                started_by: pending.started_by,
+                scope_digest: pending.scope_digest,
+                proof: NEVER_LAUNCHED,
+                supervision: Supervision::NeverStarted,
+            },
+        );
+    }
+
     /// 同じ実行IDの新しい登録の前に、旧世代の記録を外す。監督能力が未確認の記録と、終わりを証明していない
     /// 生存登録（監督者ごと）は消さずに退避する。
     fn supersede(&mut self, execution_id: &str) {
+        self.never_launched.remove(execution_id);
         if let Some(old) = self.entries.remove(execution_id) {
             self.displaced.push(old);
         }
@@ -282,6 +347,7 @@ impl StopPort {
             registry: Arc::new(Mutex::new(Registry {
                 entries: HashMap::new(),
                 retired: HashMap::new(),
+                never_launched: HashMap::new(),
                 superseded: Vec::new(),
                 displaced: Vec::new(),
                 next_generation: HashMap::new(),
@@ -349,6 +415,7 @@ impl StopPort {
         &self,
         execution_id: &str,
         scope_digest: &str,
+        started_by: StartedBy,
     ) -> Result<Reservation, StopError> {
         if execution_id.is_empty() || scope_digest.is_empty() {
             return Err(StopError::NotRegistered(
@@ -368,9 +435,14 @@ impl StopPort {
             .or_insert(1);
         let generation = *next;
         *next += 1;
-        registry
-            .pending
-            .insert(execution_id.to_string(), generation);
+        registry.pending.insert(
+            execution_id.to_string(),
+            Pending {
+                generation,
+                started_by,
+                scope_digest: scope_digest.to_string(),
+            },
+        );
         Ok(Reservation {
             port: self.clone(),
             execution_id: execution_id.to_string(),
@@ -422,22 +494,21 @@ impl StopPort {
         registration: Registration,
     ) -> Result<Registered, StopError> {
         let mut registry = self.lock();
-        if registry.pending.get(execution_id) != Some(&generation) {
+        let Some(pending) = registry.take_pending(execution_id, generation) else {
             return Err(StopError::NotRegistered(
                 "予約が解決済みまたは別の世代".into(),
             ));
-        }
+        };
         // 予約から登録の間にフェンスが閉じた：登録しない。登録は子を起こす前に行うので、まだ子はいない
         // （呼び出し側は何も起動せずに断る）。
-        if registry.closed {
-            registry.pending.remove(execution_id);
-            return Err(StopError::Closed);
+        if registry.closed || registry.fenced {
+            registry.note_never_launched(execution_id, pending);
+            return Err(if registry.closed {
+                StopError::Closed
+            } else {
+                StopError::Fenced
+            });
         }
-        if registry.fenced {
-            registry.pending.remove(execution_id);
-            return Err(StopError::Fenced);
-        }
-        registry.pending.remove(execution_id);
         registry.supersede(execution_id);
         let registered = Registered {
             execution_id: execution_id.to_string(),
@@ -456,8 +527,8 @@ impl StopPort {
 
     fn cancel(&self, execution_id: &str, generation: u64) {
         let mut registry = self.lock();
-        if registry.pending.get(execution_id) == Some(&generation) {
-            registry.pending.remove(execution_id);
+        if let Some(pending) = registry.take_pending(execution_id, generation) {
+            registry.note_never_launched(execution_id, pending);
         }
     }
 
@@ -488,6 +559,8 @@ impl StopPort {
                 execution_id.to_string(),
                 Retired {
                     generation,
+                    role: Some(entry.registration.role),
+                    started_by: entry.registration.started_by,
                     scope_digest: entry.registration.scope_digest,
                     proof,
                     supervision,
@@ -508,6 +581,8 @@ impl StopPort {
                 execution_id.to_string(),
                 Retired {
                     generation,
+                    role: Some(entry.registration.role),
+                    started_by: entry.registration.started_by,
                     scope_digest: entry.registration.scope_digest,
                     proof,
                     supervision,
@@ -589,7 +664,50 @@ impl StopPort {
         ids
     }
 
-    /// 登録中・旧世代の置き場にある登録と、実終了を確かめて外した実行（役割は `retired`）。停止の確認の
+    /// 終わりをまだ証明していない世代を、起動元と役割つきで全部返す（登録、予約、旧世代の置き場にある登録、
+    /// 終了は観測したが実行単位の監督能力が未確認の世代）。停止の確認対象の選び出しの起点に使う。登録表の
+    /// ロックを1回だけ取るので、予約から登録へ移る途中の実行を取りこぼさない。
+    pub fn unproven(&self) -> Vec<UnprovenExecution> {
+        let registry = self.lock();
+        let retired = |id: &String, r: &Retired| UnprovenExecution {
+            execution_id: id.clone(),
+            execution_generation: r.generation,
+            role: r.role.clone(),
+            started_by: r.started_by,
+        };
+        let mut all: Vec<UnprovenExecution> = registry
+            .entries
+            .values()
+            .chain(registry.displaced.iter())
+            .map(|e| UnprovenExecution {
+                execution_id: e.registration.execution_id.clone(),
+                execution_generation: e.generation,
+                role: Some(e.registration.role.clone()),
+                started_by: e.registration.started_by,
+            })
+            .collect();
+        all.extend(registry.pending.iter().map(|(id, p)| UnprovenExecution {
+            execution_id: id.clone(),
+            execution_generation: p.generation,
+            role: None,
+            started_by: p.started_by,
+        }));
+        all.extend(
+            registry
+                .retired
+                .iter()
+                .filter(|(_, r)| r.supervision == Supervision::ProcessWide)
+                .map(|(id, r)| retired(id, r)),
+        );
+        all.extend(registry.superseded.iter().map(|(id, r)| retired(id, r)));
+        all.sort_by(|a, b| {
+            (&a.execution_id, a.execution_generation)
+                .cmp(&(&b.execution_id, b.execution_generation))
+        });
+        all
+    }
+
+    /// 登録中・旧世代の置き場にある登録と、実終了を確かめて外した実行・起動しなかった予約（役割は `retired`）。停止の確認の
     /// 相手の逆引き用。登録表のロックを1回だけ取って全部を読む。
     pub fn known(&self) -> Vec<(Registered, String, String)> {
         let registry = self.lock();
@@ -611,6 +729,7 @@ impl StopPort {
             )
         };
         all.extend(registry.retired.iter().map(|(id, r)| retired(id, r)));
+        all.extend(registry.never_launched.iter().map(|(id, r)| retired(id, r)));
         all.extend(registry.superseded.iter().map(|(id, r)| retired(id, r)));
         all.sort_by(|a, b| {
             (&a.0.execution_id, a.0.execution_generation)
@@ -633,6 +752,10 @@ impl StopPort {
             let old_generation = registry.superseded.iter().find(|(id, r)| {
                 *id == request.execution_id && r.generation == request.execution_generation
             });
+            let never_launched = registry
+                .never_launched
+                .get(&request.execution_id)
+                .filter(|r| r.generation == request.execution_generation);
             let current_retired = registry
                 .retired
                 .get(&request.execution_id)
@@ -645,7 +768,10 @@ impl StopPort {
             let stored = if displaced.is_some() {
                 None
             } else {
-                old_generation.map(|(_, r)| r).or(current_retired)
+                old_generation
+                    .map(|(_, r)| r)
+                    .or(never_launched)
+                    .or(current_retired)
             };
             if let Some(retired) = stored {
                 if retired.generation != request.execution_generation
@@ -911,6 +1037,7 @@ mod tests {
         Registration {
             execution_id: id.into(),
             role: "work".into(),
+            started_by: StartedBy::Bot,
             scope_digest: scope_digest(&["/work", id]),
             supervisor,
         }
@@ -1182,7 +1309,7 @@ mod tests {
         id: &str,
         supervisor: Arc<dyn Supervisor>,
     ) -> Registered {
-        port.reserve(id, &scope_digest(&["/work", id]))
+        port.reserve(id, &scope_digest(&["/work", id]), StartedBy::Bot)
             .unwrap()
             .activate(registration(id, supervisor))
             .unwrap()
@@ -1342,6 +1469,100 @@ mod tests {
         assert_eq!(
             port.request(request(&reg, &digest, StopOp::CapabilityCheck), deadline),
             Err(StopError::Timeout)
+        );
+    }
+
+    /// 取り下げた予約と、フェンスで登録を断った予約は、「起動しなかった」記録としてその世代で答える。前の世代の
+    /// 登録は、そのまま残る。
+    #[test]
+    fn a_reservation_that_never_became_a_run_answers_as_never_launched() {
+        for refuse in [false, true] {
+            let port = StopPort::new(1);
+            let digest = scope_digest(&["/work", "s1"]);
+            let first = reserve_and_activate(&port, "s1", FakeSupervisor::alive());
+            let reservation = port.reserve("s1", &digest, StartedBy::Bot).unwrap();
+            let generation = reservation.execution_generation();
+            if refuse {
+                port.set_fence(true);
+                assert_eq!(
+                    reservation.activate(registration("s1", FakeSupervisor::alive())),
+                    Err(StopError::Fenced)
+                );
+            } else {
+                reservation.cancel();
+            }
+            assert!(port.pending().is_empty());
+            let known: Vec<u64> = port
+                .known()
+                .iter()
+                .map(|(r, _, _)| r.execution_generation)
+                .collect();
+            assert_eq!(known, [first.execution_generation, generation]);
+            let never = Registered {
+                execution_generation: generation,
+                ..first.clone()
+            };
+            let evidence = port
+                .request(request(&never, &digest, StopOp::CapabilityCheck), soon())
+                .unwrap();
+            assert_eq!(evidence.supervision, Supervision::NeverStarted);
+            assert!(evidence.proves_no_write(), "{evidence:?}");
+            // 前の世代は動いているまま。確認対象からも外れない。
+            let old = port
+                .request(request(&first, &digest, StopOp::CapabilityCheck), soon())
+                .unwrap();
+            assert!(!old.proves_no_write(), "{old:?}");
+            let left: Vec<u64> = port
+                .unproven()
+                .iter()
+                .map(|e| e.execution_generation)
+                .collect();
+            assert_eq!(left, [first.execution_generation]);
+        }
+    }
+
+    /// 終わりを証明していない世代は、登録・予約・旧世代・監督能力が未確認の終了のどれでも、起動元つきで出る。
+    /// 証明できた世代は出ない。
+    #[test]
+    fn unproven_lists_every_open_generation_with_its_origin() {
+        let port = StopPort::new(1);
+        let process_wide = || {
+            let fake = FakeSupervisor::exited();
+            fake.set_supervision(Supervision::ProcessWide);
+            fake
+        };
+        let manual = |id: &str, supervisor: Arc<dyn Supervisor>| Registration {
+            started_by: StartedBy::Manual,
+            ..registration(id, supervisor)
+        };
+        // 同じ実行を手動で始めて、bot が続けた。
+        port.register(manual("again", process_wide())).unwrap();
+        port.register(registration("again", FakeSupervisor::alive()))
+            .unwrap();
+        // 終了は観測したが、実行単位の監督能力がない。
+        port.register(manual("wide", process_wide())).unwrap();
+        assert!(port.retire("wide", 1, FAKE_PROOF));
+        // 実行単位で終わりを確かめた。
+        port.register(registration("done", FakeSupervisor::exited()))
+            .unwrap();
+        assert!(port.retire("done", 1, FAKE_PROOF));
+        let _reserved = port
+            .reserve("reserved", &scope_digest(&["/work"]), StartedBy::Manual)
+            .unwrap();
+        let listed: Vec<(String, u64, Option<String>, StartedBy)> = port
+            .unproven()
+            .into_iter()
+            .map(|e| (e.execution_id, e.execution_generation, e.role, e.started_by))
+            .collect();
+        let work = Some("work".to_string());
+        assert_eq!(
+            listed,
+            [
+                ("again".into(), 1, work.clone(), StartedBy::Manual),
+                ("again".into(), 2, work.clone(), StartedBy::Bot),
+                ("reserved".into(), 1, None, StartedBy::Manual),
+                ("wide".into(), 1, work, StartedBy::Manual),
+            ]
         );
     }
 }

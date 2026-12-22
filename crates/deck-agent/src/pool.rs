@@ -173,18 +173,28 @@ impl<R: AgentRuntime> ProcessPool<R> {
             .map(|(id, _)| id.clone())
     }
 
-    fn next_queued(&self) -> Option<SessionId> {
-        self.sessions
+    /// 順番を待っているセッションを、順番どおりに並べる。
+    fn queued(&self) -> Vec<SessionId> {
+        let mut waiting: Vec<(u64, &SessionId)> = self
+            .sessions
             .iter()
             .filter_map(|(id, tracked)| match tracked.slot {
                 Slot::Queued { order, .. } => Some((order, id)),
                 _ => None,
             })
-            .min_by_key(|(order, _)| *order)
-            .map(|(_, id)| id.clone())
+            .collect();
+        waiting.sort_by_key(|(order, _)| *order);
+        waiting.into_iter().map(|(_, id)| id.clone()).collect()
     }
 
-    /// もう1つ起こせるように、必要なら無操作のプロセスを止める。止められなければ `false`。
+    fn any_queued(&self) -> bool {
+        self.sessions
+            .values()
+            .any(|tracked| matches!(tracked.slot, Slot::Queued { .. }))
+    }
+
+    /// もう1つ起こせるように、必要なら無操作のプロセスを止める。止められなければ `false`。起こせない実行の
+    /// ために待機中のプロセスを止めないよう、フェンスが開いていると確かめてから呼ぶ（#773）。
     fn make_room(&mut self) -> bool {
         let Some(max) = self.limits.max_live_processes else {
             return true;
@@ -347,21 +357,37 @@ impl<R: AgentRuntime> ProcessPool<R> {
         Ok(outcome)
     }
 
-    /// 順番待ちを、起こせるだけ起こす。
+    /// 順番待ちを、起こせるだけ起こす。同じ候補は1回の処理で1度だけ試す。bot の一時停止中（#773）は何も
+    /// 起こさず、発言も順番もそのまま残して、再開したあとの回に任せる。
     fn run_queued(&mut self) {
-        while let Some(id) = self.next_queued() {
-            if !self.make_room() {
+        for id in self.queued() {
+            if self.inner.is_fenced() || !self.make_room() {
                 break;
             }
             let messages = match self.sessions.get_mut(&id).map(|tracked| &mut tracked.slot) {
                 Some(Slot::Queued { messages, .. }) => std::mem::take(messages),
-                _ => Vec::new(),
+                _ => continue,
             };
-            if let Err(error) = self.launch(&id) {
-                eprintln!("deck-agent: 順番を待っていた {id} を起こせない: {error}");
-                self.announce(&id, SessionState::Failed);
-                self.sessions.remove(&id);
-                continue;
+            match self.launch(&id) {
+                Ok(()) => {}
+                // 確かめたあとにフェンスが閉じた。起こしていないので、発言を元の並びで戻して待たせておく
+                // （枠は順番待ちのままなので、順番の値は変わっていない）。
+                Err(AgentError::Fenced) => {
+                    if let Some(Tracked {
+                        slot: Slot::Queued { messages: held, .. },
+                        ..
+                    }) = self.sessions.get_mut(&id)
+                    {
+                        *held = messages;
+                    }
+                    break;
+                }
+                Err(error) => {
+                    eprintln!("deck-agent: 順番を待っていた {id} を起こせない: {error}");
+                    self.announce(&id, SessionState::Failed);
+                    self.sessions.remove(&id);
+                    continue;
+                }
             }
             // 起こしただけで発言がないときも、順番待ちでなくなったことを知らせる。
             if messages.is_empty() {
@@ -389,8 +415,11 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
     /// 順番待ちにしたときの `pid` は 0。
     fn start(&mut self, spec: LaunchSpec) -> Result<StartedSession, AgentError> {
         self.sync();
+        if self.inner.is_fenced() {
+            return Err(AgentError::Fenced);
+        }
         // 先に待っているものがあれば、追い越さない。
-        if self.next_queued().is_some() || !self.make_room() {
+        if self.any_queued() || !self.make_room() {
             return self.enqueue(spec);
         }
         let started = self.inner.start(spec.clone())?;
@@ -422,7 +451,8 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             text: text.to_string(),
             images: images.to_vec(),
         };
-        let others_waiting = self.next_queued().is_some();
+        let others_waiting = self.any_queued();
+        let fenced = self.inner.is_fenced();
         match self
             .sessions
             .get_mut(session)
@@ -433,6 +463,9 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
                 return Ok(waiting());
             }
             Some(Slot::Stopped) => {
+                if fenced {
+                    return Err(AgentError::Fenced);
+                }
                 if others_waiting || !self.make_room() {
                     let order = self.order();
                     if let Some(tracked) = self.sessions.get_mut(session) {
@@ -527,6 +560,10 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         self.inner.executor_name()
     }
 
+    fn is_fenced(&self) -> bool {
+        self.inner.is_fenced()
+    }
+
     fn parked_sessions(&self) -> Vec<SessionId> {
         self.sessions
             .iter()
@@ -540,11 +577,170 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             Some(Slot::Running { .. }) => true,
             Some(Slot::Queued { .. }) => false,
             Some(Slot::Stopped) | None => {
-                self.next_queued().is_none()
+                !self.any_queued()
                     && self.limits.max_live_processes.is_none_or(|max| {
                         self.running() < max as usize || self.longest_idle().is_some()
                     })
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::fake::{FakeCliLauncher, FakeCliWriter};
+    use crate::{
+        BotStopRequest, ClaudeRuntime, CliChild, CliLauncher, CliReader, StopOp, StopPort,
+    };
+
+    /// 起こした子が、手放すまで終わらず何も出さない起動役。
+    #[derive(Clone, Default)]
+    struct Quiet(Arc<(FakeCliLauncher, Mutex<Vec<Sender<()>>>)>);
+
+    struct Silent(Receiver<()>);
+
+    impl CliReader for Silent {
+        fn read_line(&mut self) -> Result<Option<String>, AgentError> {
+            let _ = self.0.recv();
+            Ok(None)
+        }
+    }
+
+    impl CliLauncher for Quiet {
+        type Writer = FakeCliWriter;
+        type Reader = Silent;
+
+        fn executor(&self) -> &dyn Executor {
+            &ClaudeCodeExecutor
+        }
+
+        fn launch(&self, spec: &LaunchSpec) -> Result<CliChild<FakeCliWriter, Silent>, AgentError> {
+            let (launcher, open) = &*self.0;
+            launcher.scripts.lock().unwrap().push_back(Vec::new());
+            let child = launcher.launch(spec)?;
+            let (sender, receiver) = channel();
+            open.lock().unwrap().push(sender);
+            Ok(CliChild {
+                pid: child.pid,
+                stdin: child.stdin,
+                stdout: Silent(receiver),
+            })
+        }
+    }
+
+    impl Quiet {
+        /// 起こした子ごとの、受け取った発言。
+        fn said(&self) -> Vec<Vec<String>> {
+            let written = self.0.0.written.lock().unwrap();
+            let lines = |w: &Arc<Mutex<Vec<String>>>| {
+                w.lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|line| {
+                        let line: serde_json::Value = serde_json::from_str(line).unwrap();
+                        line["message"]["content"].as_str().map(str::to_owned)
+                    })
+                    .collect()
+            };
+            written.iter().map(lines).collect()
+        }
+    }
+
+    fn chat(prompt: &str) -> LaunchSpec {
+        let mut spec = LaunchSpec::chat("/work");
+        spec.prompt = Some(prompt.into());
+        spec
+    }
+
+    fn states(pool: &ProcessPool<ClaudeRuntime<Quiet>>, id: &SessionId) -> SessionState {
+        pool.sessions[id].record.state
+    }
+
+    /// 監督者を登録してから子を起こすまでの間に停止が届いても（フェンスが閉じる、停止の要求が先に取り消す、の
+    /// どちらでも）、待たせていた発言は失われず、元の順番のまま待つ。再開したあとに、元の順で1回だけ届く。
+    #[test]
+    fn a_stop_between_the_registration_and_the_child_keeps_the_queued_messages_in_order() {
+        type Stop = fn(&StopPort);
+        let fence: Stop = |port| port.set_fence(true);
+        let cancel: Stop = |port| {
+            let (registered, _, digest) = port
+                .registered()
+                .into_iter()
+                .max_by_key(|(r, _, _)| r.execution_id == "b")
+                .unwrap();
+            assert_eq!(registered.execution_id, "b");
+            port.request(
+                BotStopRequest {
+                    request_id: "r1".into(),
+                    stop_generation: 1,
+                    execution_id: registered.execution_id,
+                    execution_generation: registered.execution_generation,
+                    service_boot: registered.service_boot,
+                    scope_digest: digest,
+                    op: StopOp::Terminate,
+                },
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap();
+        };
+        for stop in [fence, cancel] {
+            let launcher = Quiet::default();
+            let port = StopPort::new(1);
+            let runtime = ClaudeRuntime::new(launcher.clone(), HostId("host".into()))
+                .with_stop_port(port.clone())
+                .with_close_grace(Duration::from_millis(10));
+            let limits = PoolLimits {
+                max_live_processes: Some(1),
+                idle_stop_secs: None,
+            };
+            let mut pool = ProcessPool::new(runtime, limits, HostId("host".into()));
+            let first = pool.start(chat("a1")).unwrap().id;
+            let mut second = chat("b1");
+            second.session_id = Some(SessionId("b".into()));
+            let second = pool.start(second).unwrap().id;
+            let third = pool.start(chat("c1")).unwrap().id;
+            pool.send(&second, "b2").unwrap();
+            assert_eq!(launcher.said(), [["a1"]]);
+
+            // 枠が空いて、順番の先頭を起こす途中で停止が届く。
+            let hit = Arc::new(Mutex::new(0));
+            pool.inner.before_gate = Some({
+                let (port, hit) = (port.clone(), Arc::clone(&hit));
+                Arc::new(move || {
+                    *hit.lock().unwrap() += 1;
+                    stop(&port);
+                })
+            });
+            pool.close(&first).unwrap();
+            let events = pool.drain_events();
+            assert_eq!(*hit.lock().unwrap(), 1, "同じ回で何度も試した");
+            assert_eq!(launcher.said().len(), 1, "子を起こした");
+            for id in [&second, &third] {
+                assert_eq!(states(&pool, id), SessionState::Queued);
+            }
+            assert_eq!(pool.queued(), [second.clone(), third.clone()]);
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event,
+                    DeckEvent::SessionUpdated(s) if s.state == SessionState::Failed
+                )),
+                "{events:?}"
+            );
+
+            // 再開したあとの回で、元の順に1回だけ届く。
+            pool.inner.before_gate = None;
+            port.set_fence(false);
+            pool.drain_events();
+            pool.drain_events();
+            assert_eq!(launcher.said(), [vec!["a1"], vec!["b1", "b2"]]);
+            pool.close(&second).unwrap();
+            pool.drain_events();
+            assert_eq!(launcher.said(), [vec!["a1"], vec!["b1", "b2"], vec!["c1"]]);
         }
     }
 }

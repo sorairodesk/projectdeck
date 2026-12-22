@@ -720,17 +720,23 @@ mod stop_registration_first {
 
     #[test]
     fn a_closed_fence_or_port_starts_no_child_at_all() {
-        for close in [
-            (|port: &StopPort| port.set_fence(true)) as fn(&StopPort),
-            |port: &StopPort| port.close(),
+        // 再開すればやり直せる「停止中」だけを、ほかの失敗と分けて返す。
+        for (close, fenced) in [
+            (
+                (|port: &StopPort| port.set_fence(true)) as fn(&StopPort),
+                true,
+            ),
+            (|port: &StopPort| port.close(), false),
         ] {
             let launcher = Launcher::default();
             let port = StopPort::new(1);
             close(&port);
             let mut runtime = runtime(&launcher).with_stop_port(port.clone());
             let error = runtime.start(spec()).unwrap_err();
-            assert!(
+            assert_eq!(error == AgentError::Fenced, fenced, "{error:?}");
+            assert_eq!(
                 format!("{error:?}").contains("bot_pause_stop_registration_failed"),
+                !fenced,
                 "{error:?}"
             );
             // 実行ゼロ：子を起こしていない。席も残っていない。
@@ -1059,5 +1065,81 @@ mod stop_registration_first {
         runtime.start(resume_spec()).unwrap();
         assert_eq!(generations(&port), vec![1, 2]);
         assert!(port.live_generation("exec-reg", 1).is_some());
+    }
+
+    fn fenced_pool(
+        launcher: &Launcher,
+        port: &StopPort,
+        max_live_processes: Option<u32>,
+        idle_stop_secs: Option<u32>,
+    ) -> (Pool, Arc<AtomicI64>) {
+        let clock = Arc::new(AtomicI64::new(1_000_000));
+        let time = Arc::clone(&clock);
+        let limits = PoolLimits {
+            max_live_processes,
+            idle_stop_secs,
+        };
+        let runtime = runtime(launcher).with_stop_port(port.clone());
+        let pool = ProcessPool::new(runtime, limits, HostId("host".into()))
+            .with_clock(move || Timestamp::from_unix_secs(time.load(Ordering::SeqCst)).unwrap());
+        (pool, clock)
+    }
+
+    /// 停止中は、待機中のプロセスで枠が埋まっていて待ちが複数あっても、1つも止めず、1つも起こさない。新しい
+    /// 起動も断る。再開したあとに、待っていた順に起きる。
+    #[test]
+    fn a_closed_fence_neither_makes_room_nor_runs_the_queue() {
+        let launcher = Launcher::default();
+        let port = StopPort::new(1);
+        let (mut pool, _clock) = fenced_pool(&launcher, &port, Some(1), None);
+        let idle = pool.start(chat("手動")).unwrap().id;
+        let second = pool.start(chat("二つ目")).unwrap().id;
+        let third = pool.start(chat("三つ目")).unwrap().id;
+        port.set_fence(true);
+        finish_turn(&mut pool, &idle, &launcher.process(0));
+        let events = pool.drain_events();
+        assert!(
+            !events.iter().any(state_is(SessionState::Failed)),
+            "{events:?}"
+        );
+        assert_eq!(pool.start(chat("四つ目")), Err(AgentError::Fenced));
+        assert_eq!(launcher.processes.lock().unwrap().len(), 1);
+        assert!(!*launcher.process(0).killed.lock().unwrap());
+        assert!(launcher.process(0).exit.lock().unwrap().is_none());
+        assert!(pool.parked_sessions().is_empty());
+        let mut live = pool.live_sessions();
+        live.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut expected = vec![idle.clone(), second.clone(), third];
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(live, expected);
+
+        // 再開したあとの回で、先に待っていたものから起きる。
+        port.set_fence(false);
+        pool.drain_events();
+        assert_eq!(pool.parked_sessions(), [idle]);
+        assert_eq!(launcher.processes.lock().unwrap().len(), 2);
+        assert_eq!(written(&launcher.process(1)), ["二つ目"]);
+    }
+
+    /// 止めてあるセッションへの発言も、停止中は起こさずに断る。順番待ちにも入れない。
+    #[test]
+    fn sending_to_a_stopped_session_while_fenced_is_refused_without_stopping_others() {
+        let launcher = Launcher::default();
+        let port = StopPort::new(1);
+        let (mut pool, clock) = fenced_pool(&launcher, &port, Some(1), Some(60));
+        let id = pool.start(chat("一つ目")).unwrap().id;
+        finish_turn(&mut pool, &id, &launcher.process(0));
+        clock.fetch_add(60, Ordering::SeqCst);
+        pool.drain_events();
+        assert_eq!(pool.parked_sessions(), std::slice::from_ref(&id));
+        let other = pool.start(chat("別の会話")).unwrap().id;
+        port.set_fence(true);
+        finish_turn(&mut pool, &other, &launcher.process(1));
+        assert_eq!(pool.send(&id, "続き"), Err(AgentError::Fenced));
+        assert_eq!(pool.parked_sessions(), std::slice::from_ref(&id));
+        assert_eq!(pool.live_sessions(), std::slice::from_ref(&other));
+        port.set_fence(false);
+        pool.send(&id, "続き").unwrap();
+        assert_eq!(written(&launcher.process(2)), ["続き"]);
     }
 }

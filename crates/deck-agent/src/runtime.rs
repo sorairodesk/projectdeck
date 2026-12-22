@@ -13,8 +13,8 @@ use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, 
 use crate::{
     AgentError, AgentRuntime, CliLauncher, CliReader, CliWriter, ExecutorSession, ExitProof,
     ImageInput, LaunchSpec, Observation, PermissionDecision, ProcessCliLauncher, ProcessExit,
-    Registration, SessionOutput, StartFrom, StartedSession, StopPort, Supervision, Supervisor,
-    scope_digest,
+    Registration, SessionOutput, StartFrom, StartedSession, StopError, StopPort, Supervision,
+    Supervisor, scope_digest, stop_port::NEVER_LAUNCHED,
 };
 
 /// 終わらせるときに、stdin を閉じてから kill するまで待つ時間。
@@ -43,6 +43,9 @@ pub struct ClaudeRuntime<L: CliLauncher = ProcessCliLauncher> {
     spans_received: Receiver<TraceSpan>,
     /// #773：すべての実行の開始時に監督者を登録する停止ポート。付けたときは、登録できない実行を起動しない。
     stop_port: Option<StopPort>,
+    /// 試験用：監督者を登録したあと、子を起こす前に呼ぶ（その間に停止が届く場合を作る）。
+    #[cfg(test)]
+    pub(crate) before_gate: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// 子プロセスを読むスレッドから、出来事と実行の記録を渡す先。
@@ -70,6 +73,8 @@ where
             received,
             spans_received,
             stop_port: None,
+            #[cfg(test)]
+            before_gate: None,
         }
     }
 
@@ -179,11 +184,10 @@ where
         // 登録後に停止の要求が来ても、子の起動前なら「起動しない」で確定し、起動後なら通常の回収になる。
         let (gate, generation) = match &self.stop_port {
             Some(port) => {
+                let digest = scope_digest(&[&spec.cwd.to_string_lossy(), &id.0]);
                 let reservation = port
-                    .reserve(&id.0, &scope_digest(&[&spec.cwd.to_string_lossy(), &id.0]))
-                    .map_err(|error| {
-                        AgentError::Spawn(format!("bot_pause_stop_registration_failed: {error:?}"))
-                    })?;
+                    .reserve(&id.0, &digest, spec.started_by)
+                    .map_err(Refusal::from)?;
                 let gate = Arc::new(GatedSupervisor {
                     slot: Mutex::new(Slot::Waiting),
                     events: self.events.clone(),
@@ -192,41 +196,43 @@ where
                 let registration = Registration {
                     execution_id: id.0.clone(),
                     role: format!("{:?}", spec.role).to_ascii_lowercase(),
-                    scope_digest: scope_digest(&[&spec.cwd.to_string_lossy(), &id.0]),
+                    started_by: spec.started_by,
+                    scope_digest: digest,
                     supervisor: Arc::clone(&gate) as Arc<dyn Supervisor>,
                 };
                 // 子はまだいない。登録できなければ何も起動せずに断る。
-                let registered = reservation.activate(registration).map_err(|error| {
-                    AgentError::Spawn(format!("bot_pause_stop_registration_failed: {error:?}"))
-                })?;
+                let registered = reservation.activate(registration).map_err(Refusal::from)?;
                 (Some(gate), Some(registered.execution_generation))
             }
             None => (None, None),
         };
+        #[cfg(test)]
+        if let Some(hook) = &self.before_gate {
+            hook();
+        }
         let (pid, stdin, stdout, machine) = {
             // ゲートのロックを持ったまま、フェンスの確認と起動を行う（停止の要求はこのロックを待つ）。
             let mut slot = gate.as_ref().map(|gate| lock(&gate.slot));
             if let (Some(slot), Some(port)) = (slot.as_mut(), &self.stop_port) {
                 let refuse = if !matches!(**slot, Slot::Waiting) {
-                    Some("起動前に停止された")
+                    // 停止の要求が、子を起こす前に先に取り消した。
+                    Some(Refusal::Fenced)
                 } else if !self.launcher.can_hold(&spec) {
                     // 停止状態で起こせない（別の端末・unix でない環境）。最初から動く子を起こすと、
                     // 実行ごとの停止の証拠が取れないまま書込み可能な実行になるので、開始前に断る。
-                    Some("この起動先は開始の許可まで止めておけない")
+                    Some(Refusal::CannotHold)
                 } else if port.is_fenced() {
-                    Some("Fenced")
+                    Some(Refusal::Fenced)
                 } else {
                     None
                 };
-                if let Some(reason) = refuse {
+                if let Some(refusal) = refuse {
                     // 子は起こしていない。起動しなかったことで確定して外す。
                     **slot = Slot::Cancelled;
                     if let Some(generation) = generation {
                         port.retire(&id.0, generation, NEVER_LAUNCHED);
                     }
-                    return Err(AgentError::Spawn(format!(
-                        "bot_pause_stop_registration_failed: {reason}"
-                    )));
+                    return Err(refusal.into());
                 }
             }
             // 子は停止状態で起こす（実行役のプログラムはまだ動かない）。OS のハンドルとプロセスグループを
@@ -254,21 +260,23 @@ where
                         // 開始の許可は、ハンドルを持ってフェンスを確かめた同じ排他区間で出す。確認と解放は
                         // フェンスの更新と直列なので、確認のあとに停止が割り込んで解放されることはない。
                         let refused = match port.with_open_fence(|| lock(&stdin).release()) {
-                            Err(error) => Some(format!("{error:?}")),
-                            Ok(Err(error)) => Some(error.to_string()),
+                            Err(error) => Some(Refusal::from(error).into()),
+                            Ok(Err(error)) => Some(registration_failed(error)),
                             Ok(Ok(())) => None,
                         };
-                        if let Some(reason) = refused {
+                        if let Some(refused) = refused {
                             // 子は存在する。止めて回収まで確かめ、確かめられたときだけ登録を外す。
                             let _ = supervisor.terminate_and_reap();
-                            if let (Observation::ExitedAndReaped(proof), Some(generation)) =
-                                (supervisor.observe(), generation)
-                            {
+                            let Observation::ExitedAndReaped(proof) = supervisor.observe() else {
+                                // 確かめられなければ登録を残し、やり直せる「停止中」ではなく失敗にする。
+                                return Err(registration_failed(format!(
+                                    "開始を許可しなかった子の回収を確かめられない（{refused}）"
+                                )));
+                            };
+                            if let Some(generation) = generation {
                                 port.retire(&id.0, generation, proof);
                             }
-                            return Err(AgentError::Spawn(format!(
-                                "bot_pause_stop_registration_failed: {reason}"
-                            )));
+                            return Err(refused);
                         }
                     } else {
                         let released = lock(&stdin).release();
@@ -438,15 +446,51 @@ where
     fn executor_name(&self) -> &'static str {
         self.launcher.executor().name()
     }
+
+    fn is_fenced(&self) -> bool {
+        self.stop_port.as_ref().is_some_and(StopPort::is_fenced)
+    }
 }
 
-/// 子を一度も起こさなかった実行の証明。プロセスグループは存在しない（0）が、起動しなかったことは
-/// ゲートのロックの下で確定している。
-const NEVER_LAUNCHED: ExitProof = ExitProof {
-    process_group: 0,
-    descendants_gone: true,
-    never_launched: true,
-};
+/// 停止の監督下で、実行の開始を断った理由。再開すればやり直せる `Fenced` だけを、ほかの失敗と分けて返す。
+enum Refusal {
+    /// 停止のフェンスが閉じている（停止の要求が、起動の前に取り消した場合を含む）。
+    Fenced,
+    /// 起動先が、開始の許可まで子を止めておけない。
+    CannotHold,
+    /// 停止ポートが閉じている。
+    Closed,
+    /// 予約・登録ができない。
+    NotRegistered(String),
+}
+
+impl From<StopError> for Refusal {
+    fn from(error: StopError) -> Self {
+        match error {
+            StopError::Fenced => Refusal::Fenced,
+            StopError::Closed => Refusal::Closed,
+            StopError::NotRegistered(reason) | StopError::Mismatch(reason) => {
+                Refusal::NotRegistered(reason)
+            }
+            StopError::Timeout => Refusal::NotRegistered("期限を過ぎた".into()),
+        }
+    }
+}
+
+impl From<Refusal> for AgentError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Fenced => AgentError::Fenced,
+            Refusal::CannotHold => registration_failed("この起動先は開始の許可まで止めておけない"),
+            Refusal::Closed => registration_failed("停止ポートが閉じている"),
+            Refusal::NotRegistered(reason) => registration_failed(reason),
+        }
+    }
+}
+
+fn registration_failed(reason: impl std::fmt::Display) -> AgentError {
+    AgentError::Spawn(format!("bot_pause_stop_registration_failed: {reason}"))
+}
 
 enum Slot<W> {
     /// 登録済みで、子はまだ起こしていない。

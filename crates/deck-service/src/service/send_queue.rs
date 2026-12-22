@@ -19,7 +19,7 @@ use std::hash::BuildHasher;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use deck_agent::AgentRuntime;
+use deck_agent::{AgentRuntime, StartedBy};
 use deck_api::*;
 use deck_store::{QueueTarget, QueuedRecord};
 
@@ -198,7 +198,8 @@ impl Service {
             && self
                 .find_session(&lock(&self.inner), id)
                 .is_ok_and(|s| s.state == SessionState::Unknown)
-            && let Err(error) = self.revive_if_unknown(runtime, id)
+            // だれがためた発言かは残っていないので、停止の確認対象に入る側に倒す（#773）。
+            && let Err(error) = self.revive_if_unknown(runtime, id, StartedBy::Bot)
         {
             eprintln!(
                 "deck-service: 順番待ちの発言の送り先 {id} を再開できない（{RETRY_SECS}秒後にやり直す）: {}",

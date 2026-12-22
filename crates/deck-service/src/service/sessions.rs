@@ -2,7 +2,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use deck_agent::{AgentError, AgentRuntime, LaunchSpec, StartFrom};
+use deck_agent::{AgentError, AgentRuntime, LaunchSpec, StartFrom, StartedBy};
 use deck_api::*;
 
 use super::{
@@ -130,6 +130,8 @@ pub(super) struct StartOptions<'a> {
     pub host: Option<&'a WorkHostChoice>,
     /// 起こす bot（dot）。あれば、最初に動く前に起動元として保存する（#773）。
     pub bot_origin: Option<&'a CoordinatorId>,
+    /// 起動元（#773）。利用者が直接始めるときだけ `Manual` にする。
+    pub started_by: StartedBy,
 }
 
 impl Service {
@@ -571,20 +573,22 @@ impl Service {
                 model: request.model,
                 effort: request.effort,
             };
-            let response = self.start_new(
+            let response = self.start_new_on(
                 runtime.as_mut(),
                 request.role,
                 vec![request.target],
                 request.prompt,
                 own,
+                StartOptions {
+                    started_by: StartedBy::Manual,
+                    ..StartOptions::default()
+                },
             )?;
             Ok((response, Vec::new()))
         })?;
         Ok(response)
     }
 
-    /// 新しいセッションを起動して `targets` に紐づける。作業フォルダと企画の設定は、最初の紐づけ先から
-    /// 決める。`runtime` のロックを持ったまま呼ぶ。
     /// 起動に渡す権限のモード。作業用だけ設定の `work_permission_mode` を使う（会話用と統括 dot は
     /// deck-agent が決める）。
     pub(super) fn permission_mode_for(&self, role: SessionRole) -> Option<String> {
@@ -603,18 +607,8 @@ impl Service {
         }
     }
 
-    pub(super) fn start_new(
-        &self,
-        runtime: &mut dyn AgentRuntime,
-        role: SessionRole,
-        targets: Vec<BindingTarget>,
-        prompt: Option<String>,
-        own: Chosen,
-    ) -> Result<SessionResponse, ApiError> {
-        self.start_new_on(runtime, role, targets, prompt, own, StartOptions::default())
-    }
-
-    /// [`Service::start_new`] の、作業用のセッションを起こすホストを選べるもの（`host`、bot が選ぶ）。
+    /// 新しいセッションを起動して `targets` に紐づける。作業フォルダと企画の設定は、最初の紐づけ先から
+    /// 決める。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn start_new_on(
         &self,
         runtime: &mut dyn AgentRuntime,
@@ -624,7 +618,11 @@ impl Service {
         own: Chosen,
         options: StartOptions<'_>,
     ) -> Result<SessionResponse, ApiError> {
-        let StartOptions { host, bot_origin } = options;
+        let StartOptions {
+            host,
+            bot_origin,
+            started_by,
+        } = options;
         let primary = targets.first().ok_or_else(|| internal("紐づけ先がない"))?;
         {
             let inner = lock(&self.inner);
@@ -739,6 +737,7 @@ impl Service {
                 .map_err(|reason| conflict(format!("作業フォルダを用意できない: {reason}")))?,
         };
         let mut spec = launch_spec(role, cwd, StartFrom::New, prompt);
+        spec.started_by = started_by;
         spec.permission_mode = self.permission_mode_for(role);
         spec.risk_policy = self.risk_policy_for(role);
         spec.remote = remote;
@@ -809,6 +808,8 @@ impl Service {
             let role = parent.role.unwrap_or(SessionRole::Chat);
             let start = StartFrom::Fork(id.clone());
             let mut spec = launch_spec(role, cwd.into(), start, request.prompt);
+            // fork は利用者が画面から始める。
+            spec.started_by = StartedBy::Manual;
             spec.permission_mode = self.permission_mode_for(role);
             spec.risk_policy = self.risk_policy_for(role);
             spec.remote = remote;
@@ -893,7 +894,7 @@ impl Service {
             // 前の実行が持っていたセッションは、同じ会話を `--resume` で起こし直してから送る。
             let state = match state {
                 SessionState::Unknown => {
-                    self.revive_if_unknown(runtime.as_mut(), id)?;
+                    self.revive_if_unknown(runtime.as_mut(), id, StartedBy::Manual)?;
                     self.owned_session(id)?.state
                 }
                 state => state,

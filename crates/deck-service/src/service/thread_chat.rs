@@ -3,7 +3,7 @@
 //! スレッドの会話のセッションは、最初の発言を受けたときに作る。リポジトリを書き換えない会話用で、
 //! 起点の発言が Claude Code のセッションのものなら、そこから fork する。
 
-use deck_agent::{AgentRuntime, StartFrom};
+use deck_agent::{AgentRuntime, StartFrom, StartedBy};
 use deck_api::*;
 use deck_store::StoreError;
 
@@ -126,6 +126,8 @@ impl Service {
         self.ensure_dir_not_restoring(&cwd)?;
         let start = StartFrom::Resume(id.clone());
         let mut spec = launch_spec(SessionRole::Chat, cwd.into(), start, None);
+        // スレッドの会話は、利用者の発言で起こす。
+        spec.started_by = StartedBy::Manual;
         spec.env = self.gh_env_of_session(id);
         let model = saved.model.or(session.model);
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(SessionRole::Chat).into()));
@@ -194,6 +196,7 @@ impl Service {
             }
         };
         let mut spec = launch_spec(SessionRole::Chat, cwd, start, None);
+        spec.started_by = StartedBy::Manual;
         let model = own.model.clone().or(inherited).or(project.model);
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(SessionRole::Chat).into()));
         spec.effort = own.effort.or(project.effort);

@@ -3,17 +3,17 @@
 //! ロックの順序：`bot.lock`（コマンドと台帳の短い書き込みを直列にする）→ `inner`。OS の待機・外部通信・
 //! 30 秒の停止要求の間は、どちらも持たない。
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::Read;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
-use deck_agent::{BotStopRequest, STOP_DEADLINE, StopError, StopOp, StopPort};
+use deck_agent::{BotStopRequest, STOP_DEADLINE, StartedBy, StopError, StopOp, StopPort};
 use deck_api::{
     ApiError, ApiErrorKind, BotApprovalKind, BotControlCommand, BotControlResponse,
-    BotControlStatus, BotHandoffMode, BotOperation, BotPhase, BotScope, Ownership, SessionRole,
-    SessionState, Timestamp,
+    BotControlStatus, BotHandoffMode, BotOperation, BotPhase, BotScope, Ownership, SessionId,
+    SessionRole, SessionState, Timestamp,
 };
 use deck_store::{BotControlCommit, BotTable, StoreError};
 use serde::{Deserialize, Serialize};
@@ -1172,40 +1172,62 @@ impl Service {
 
     // ---- 停止の進行 ----
 
-    /// bot 所有の実行（統括 dot と、dot が割り当てた作業）のうち、いま動いているもの。`still_registered` は
-    /// 監督にまだ登録されている実行ID。保存上は終わっていても、実終了を確かめるまでは動いているものとして数える。
-    pub(super) fn bot_owned_live(
-        &self,
-        still_registered: &HashSet<String>,
-    ) -> Result<Vec<(String, BotScope)>, ApiError> {
+    /// bot の実行のうち、書込み能力がないとまだ確かめていないもの（実行 ID と範囲）。
+    ///
+    /// 停止ポートの登録・予約・未証明の世代を起点にする。保存済みのセッションだけから選ぶと、セッションを
+    /// 保存する前に失敗して残った登録を取りこぼすため。対象は、起動元が bot のもの、統括 dot の役割のもの、
+    /// dot に割り当てられているもの（手動で始めて、あとから割り当てたものを含む）。利用者が直接始めただけの
+    /// 作業は入れない。保存済みのセッションからも選び、監督に登録のない実行を見落とさない。
+    pub(super) fn bot_executions(&self) -> Result<Vec<(String, BotScope)>, ApiError> {
+        let unproven = self.bot_port().map(|port| port.unproven());
         let (sessions, bindings) = {
             let inner = lock(&self.inner);
             let state = inner.store.state()?;
             (state.sessions, state.bindings)
         };
         let workers = lock(&self.dot_workers);
-        let mut found = Vec::new();
-        for session in sessions {
-            let live = (!super::super::is_ended(session.state)
-                && session.state != SessionState::Unknown)
-                || still_registered.contains(&session.id.0);
-            if !live || !matches!(session.ownership, Ownership::Owned(_)) {
-                continue;
+        let mut found: BTreeSet<String> = BTreeSet::new();
+        for execution in unproven.iter().flatten() {
+            if execution.started_by == StartedBy::Bot
+                || execution.role.as_deref() == Some("coordinator")
+                || workers
+                    .dot_of(&SessionId(execution.execution_id.clone()))
+                    .is_some()
+            {
+                found.insert(execution.execution_id.clone());
             }
-            let bot_owned =
-                session.role == Some(SessionRole::Coordinator) || workers.is_recorded(&session.id);
-            if !bot_owned {
-                continue;
-            }
-            let repo = bindings.iter().find_map(|binding| match &binding.target {
-                deck_api::BindingTarget::Work(work) if binding.session == session.id => {
-                    Some(format!("{}/{}", work.repo.owner, work.repo.name))
-                }
-                _ => None,
-            });
-            found.push((session.id.0.clone(), scope::item_scope(repo.as_deref())));
         }
-        Ok(found)
+        for session in &sessions {
+            let live = !super::super::is_ended(session.state)
+                && session.state != SessionState::Unknown
+                && matches!(session.ownership, Ownership::Owned(_));
+            let bot_owned = session.role == Some(SessionRole::Coordinator)
+                || workers.dot_of(&session.id).is_some();
+            if !live || !bot_owned {
+                continue;
+            }
+            // 起こす順番を待っているだけで、停止ポートにどの世代も残っていなければ、起動していない。フェンスを
+            // 閉じたあとにポートを読むので、読んだあとに予約が増えることはない。
+            let never_started = session.state == SessionState::Queued
+                && unproven
+                    .as_ref()
+                    .is_some_and(|all| all.iter().all(|e| e.execution_id != session.id.0));
+            if !never_started {
+                found.insert(session.id.0.clone());
+            }
+        }
+        Ok(found
+            .into_iter()
+            .map(|id| {
+                let repo = bindings.iter().find_map(|binding| match &binding.target {
+                    deck_api::BindingTarget::Work(work) if binding.session.0 == id => {
+                        Some(format!("{}/{}", work.repo.owner, work.repo.name))
+                    }
+                    _ => None,
+                });
+                (id, scope::item_scope(repo.as_deref()))
+            })
+            .collect())
     }
 
     /// 停止の進行：Pausing の確認対象を実測で更新し、そろえば `Paused` に確定する。Resuming が残っていれば
@@ -1246,37 +1268,11 @@ impl Service {
         let deadline = Instant::now() + STOP_DEADLINE;
 
         // 1. 実行：登録表の逆引きで、書込み能力の失効（実終了）を実測する。runtime の Mutex は使わない。
-        // 対象は、動いている bot 所有の実行と、監督にまだ登録されている実行、前の確認で未確認のまま残った
-        // 項目の実行。保存上の状態が「終わり」になったこと（ライブ一覧から消えたこと）では確定しない。
+        // 対象は、bot の実行（`bot_executions`）と、前の確認で未確認のまま残った項目の実行。保存上の状態が
+        // 「終わり」になったこと（ライブ一覧から消えたこと）では確定しない。
         let mut facts: Vec<Fact> = Vec::new();
         let port = self.bot_port();
-        let registered_ids: HashSet<String> = port
-            .as_ref()
-            .map(|p| {
-                p.registered()
-                    .into_iter()
-                    .map(|(r, _, _)| r.execution_id)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut targets = self.bot_owned_live(&registered_ids)?;
-        // 予約はあるが監督者の登録がまだの実行は、書込み能力が未確認の実行として加える。
-        if let Some(p) = &port {
-            for id in p.pending() {
-                if !targets.iter().any(|(t, _)| *t == id) {
-                    targets.push((id, scope::item_scope(None)));
-                }
-            }
-        }
-        // 初回照会より前に実終了で登録を外した実行でも、実行単位の監督能力が未確認なら確認対象に残す
-        // （終了表示だけで除外しない）。照会は supervision_unverified で未確認になる。
-        if let Some(p) = &port {
-            for id in p.unverified_executions() {
-                if !targets.iter().any(|(t, _)| *t == id) {
-                    targets.push((id, scope::item_scope(None)));
-                }
-            }
-        }
+        let mut targets = self.bot_executions()?;
         for item in &state0.items {
             if item.kind == ItemKind::Execution
                 && item.status == ItemStatus::Open
@@ -1648,7 +1644,7 @@ impl Service {
     }
 
     fn bot_scope_of(&self, execution: &str) -> BotScope {
-        self.bot_owned_live(&HashSet::new())
+        self.bot_executions()
             .ok()
             .and_then(|all| all.into_iter().find(|(id, _)| id == execution))
             .map(|(_, scope)| scope)

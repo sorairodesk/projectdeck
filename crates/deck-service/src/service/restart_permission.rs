@@ -216,7 +216,12 @@ impl Service {
                 "サービスの入れ替え中なので、いまは再開しない。入れ替えのあとでもう一度選ぶ",
             ));
         }
-        self.revive_if_unknown(runtime, session)?;
+        // 利用者が再開を選んだときだけ、手動の作業のままにする（おやすみモードでは Deck が選ぶ）。
+        let by = match self.decided_overnight(&item.id) {
+            true => StartedBy::Bot,
+            false => StartedBy::Manual,
+        };
+        self.revive_if_unknown(runtime, session, by)?;
         self.ensure_not_restoring(session)?;
         runtime
             .send(

@@ -457,7 +457,7 @@ impl Service {
             }));
         }
         // サービスの再起動で前の実行のものになったセッションは、同じ会話を起こし直して送る。
-        self.revive_if_unknown(runtime.as_mut(), &session)?;
+        self.revive_if_unknown(runtime.as_mut(), &session, StartedBy::Bot)?;
         runtime.send(&session, &text).map_err(agent_error)?;
         self.pump_locked(runtime.as_mut());
         Ok(json!({

@@ -41,6 +41,8 @@ impl fmt::Debug for ImageInput {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchSpec {
     pub role: SessionRole,
+    /// 起動元（#773）。既定は `Bot` で、利用者が画面・API から直接始める入口だけが `Manual` を入れる。
+    pub started_by: crate::StartedBy,
     /// 作業フォルダ。作業用はその Issue の worktree。
     pub cwd: PathBuf,
     pub start: StartFrom,
@@ -238,6 +240,9 @@ pub enum AgentError {
         group: Option<u32>,
         reaped: bool,
     },
+    /// bot の一時停止のフェンスが閉じている（#773）。実行役は動かしていない（起こした子は回収を確かめた）。
+    /// 再開したあとなら、同じ起動をやり直せる。
+    Fenced,
 }
 
 impl fmt::Display for AgentError {
@@ -258,6 +263,9 @@ impl fmt::Display for AgentError {
             AgentError::ReviewSkipped(reason) => write!(f, "レビューを飛ばした（{reason}）"),
             AgentError::LaunchedThenFailed { reason, .. } => {
                 write!(f, "claude を起こしたあとの準備に失敗した: {reason}")
+            }
+            AgentError::Fenced => {
+                f.write_str("bot_pause_fenced: bot の一時停止中なので、実行を起こさない")
             }
         }
     }
@@ -315,6 +323,11 @@ pub trait AgentRuntime: Send {
     /// セッションを動かす実行役の名前（[`crate::Executor::name`]）。起動の記録に残す。包む runtime は
     /// 中のものに任せる（既定を持たせないのは、包むときに任せ忘れて別の名前を残さないため）。
     fn executor_name(&self) -> &'static str;
+    /// bot の一時停止のフェンスが閉じていて、新しい実行を起こせない（#773）。包む runtime は中のものに
+    /// 任せる。停止ポートにつながない実装は `false`。
+    fn is_fenced(&self) -> bool {
+        false
+    }
     /// このセッションに送ると、順番を待たずに処理が始まる。
     fn can_run_now(&self, _session: &SessionId) -> bool {
         true

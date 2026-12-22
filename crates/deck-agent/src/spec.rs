@@ -98,6 +98,7 @@ impl LaunchSpec {
     fn new(role: SessionRole, cwd: PathBuf) -> Self {
         Self {
             role,
+            started_by: crate::StartedBy::default(),
             cwd,
             start: StartFrom::New,
             prompt: None,

@@ -509,14 +509,11 @@ impl Service {
                     return Err(conflict("bot_pause_fenced", "停止世代が今の停止と違う"));
                 }
                 // 承認は execution_id 1個・実行世代・停止世代に固定する（登録のない実行には発行しない）。
+                // 実行（`bot_do_force`）と同じ探し方にして、旧世代の置き場に残る登録も対象にする。
                 let registered = self
                     .bot_port()
-                    .map(|p| p.registered())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .any(|(r, _, _)| {
-                        r.execution_id == execution && r.execution_generation == generation
-                    });
+                    .and_then(|port| port.live_generation(&execution, generation))
+                    .is_some();
                 if !registered {
                     return Err(conflict(
                         "bot_pause_stop_registration_missing",

@@ -475,6 +475,7 @@ mod tests {
     fn spec() -> LaunchSpec {
         LaunchSpec {
             role: SessionRole::Chat,
+            started_by: crate::StartedBy::Bot,
             cwd: PathBuf::from("/tmp"),
             start: StartFrom::New,
             prompt: None,

@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use deck_agent::{AgentRuntime, StartFrom};
+use deck_agent::{AgentRuntime, StartFrom, StartedBy};
 use deck_api::*;
 
 use super::{Chosen, Service, agent_error, api_error, conflict, is_ended, launch_spec};
@@ -42,10 +42,13 @@ fn previous_process_alive(pid: u32, id: &SessionId) -> bool {
 impl Service {
     /// `id` が前の実行のもの（`Unknown`）で、この実行のプロセスが持っていなければ、`--resume` で
     /// 起こし直す。それ以外のときは何もしない。`runtime` のロックを持ったまま呼ぶ。
+    ///
+    /// `by` は起こし直す側（#773）。bot が起こした会話は、利用者の発言で起こし直しても bot の実行のままにする。
     pub(crate) fn revive_if_unknown(
         &self,
         runtime: &mut dyn AgentRuntime,
         id: &SessionId,
+        by: StartedBy,
     ) -> Result<(), ApiError> {
         if runtime.live_sessions().contains(id) || runtime.parked_sessions().contains(id) {
             return Ok(());
@@ -107,6 +110,11 @@ impl Service {
             Chosen::saved(&state.agent_settings, &SettingsTarget::Session(id.clone()))
         };
         let mut spec = launch_spec(role, cwd.into(), StartFrom::Resume(id.clone()), None);
+        spec.started_by = if self.started_by_bot(id)? {
+            StartedBy::Bot
+        } else {
+            by
+        };
         spec.permission_mode = self.permission_mode_for(role);
         spec.risk_policy = self.risk_policy_for(role);
         spec.remote = remote;
@@ -160,6 +168,14 @@ impl Service {
         Ok(())
     }
 
+    /// 保存した起動元が bot のセッションか。読めなければ起こし直さない（手動の作業と取り違えない）。
+    fn started_by_bot(&self, id: &SessionId) -> Result<bool, ApiError> {
+        let docs = super::lock(&self.inner)
+            .store
+            .bot_docs(deck_store::BotTable::SessionOrigins)?;
+        Ok(super::restart_permission::bot_origin_ids(docs).contains(&id.0))
+    }
+
     /// サービスを止める前に閉じたセッションを、前の実行のもの（`Unknown`）として残す。閉じると終わった
     /// （`Done`）記録になり、一覧にも `resumable` にも出ず、`send_to_session` にも断られて、続きを頼めなく
     /// なる。`Unknown` なら、起動のあとに同じ会話を `--resume` で起こし直せる。`shutdown` から、`runtime`
@@ -198,7 +214,7 @@ impl Service {
             return false;
         }
         let sent = self
-            .revive_if_unknown(runtime, id)
+            .revive_if_unknown(runtime, id, StartedBy::Bot)
             .and_then(|()| self.ensure_not_restoring(id))
             .and_then(|()| runtime.send(id, RESUME_TEXT).map_err(agent_error));
         self.pump_locked(runtime);

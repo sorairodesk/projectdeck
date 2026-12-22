@@ -918,6 +918,7 @@ async fn a_deployment_without_execution_unit_supervision_never_reaches_paused() 
     port.register(Registration {
         execution_id: "coord-1".into(),
         role: "coordinator".into(),
+        started_by: deck_agent::StartedBy::Bot,
         scope_digest: scope_digest(&["/work", "coord-1"]),
         supervisor: supervisor.clone(),
     })
@@ -959,6 +960,7 @@ async fn a_run_retired_before_the_first_probe_without_supervision_never_hands_of
             .register(Registration {
                 execution_id: "gone-1".into(),
                 role: "worker".into(),
+                started_by: deck_agent::StartedBy::Bot,
                 scope_digest: scope_digest(&["/work", "gone-1"]),
                 supervisor: supervisor.clone(),
             })
@@ -1021,6 +1023,7 @@ async fn a_restart_with_the_same_id_does_not_erase_the_unverified_prior_generati
     let reg = |supervisor| Registration {
         execution_id: "resume-1".into(),
         role: "worker".into(),
+        started_by: deck_agent::StartedBy::Bot,
         scope_digest: scope_digest(&["/work", "resume-1"]),
         supervisor,
     };
@@ -1091,16 +1094,25 @@ async fn a_restart_over_a_run_that_was_never_retired_keeps_the_prior_generation(
     let reg = |supervisor| Registration {
         execution_id: "resume-2".into(),
         role: "worker".into(),
+        started_by: deck_agent::StartedBy::Bot,
         scope_digest: scope_digest(&["/work", "resume-2"]),
         supervisor,
     };
-    port.reserve("resume-2", &scope_digest(&["/work", "resume-2"]))
-        .unwrap()
-        .activate(reg(old))
-        .unwrap();
+    port.reserve(
+        "resume-2",
+        &scope_digest(&["/work", "resume-2"]),
+        deck_agent::StartedBy::Bot,
+    )
+    .unwrap()
+    .activate(reg(old))
+    .unwrap();
     // 直接の子は終了したが、retire は呼ばれない。同じIDで再開する。
     let fresh = port
-        .reserve("resume-2", &scope_digest(&["/work", "resume-2"]))
+        .reserve(
+            "resume-2",
+            &scope_digest(&["/work", "resume-2"]),
+            deck_agent::StartedBy::Bot,
+        )
         .unwrap()
         .activate(reg(FakeSupervisor::exited()))
         .unwrap();
@@ -1143,4 +1155,380 @@ async fn a_restart_over_a_run_that_was_never_retired_keeps_the_prior_generation(
         0,
         "外部リースは0件: {after:?}"
     );
+}
+
+// ---- 停止の確認対象の選び方（設計 §3.3、F19） ----
+
+/// 企画の dot と、採用した Track #1・#2 のある状態。dot は作業を承認なしに始められる。
+async fn executions_harness() -> (Harness, Router) {
+    let h = harness_built(MemoryStore::default(), None, true, None);
+    h.service.poll_works().unwrap();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    for kind in [DotWriteKind::StartSession, DotWriteKind::SendMessage] {
+        set_mode(&h, kind, ApprovalMode::Auto, &format!("auto-{kind:?}")).await;
+    }
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id.0;
+        adopt(&h, &track, &format!("adopt-{issue}")).await;
+    }
+    let app = mcp_router(h.service.clone());
+    (h, app)
+}
+
+/// dot の MCP のツールで始めた作業のセッション。
+async fn started_by_the_dot(h: &Harness, app: &Router) -> SessionId {
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    let (failed, text) = tool(app, "project-p", "start_track_session", start).await;
+    assert!(!failed, "{text}");
+    let started: serde_json::Value = serde_json::from_str(&text).unwrap();
+    SessionId(started["session"].as_str().unwrap().into())
+}
+
+/// 利用者が画面から始めた作業のセッション。
+async fn started_by_hand(h: &Harness, issue: u32, k: &str) -> SessionId {
+    let request = StartSessionRequest {
+        target: BindingTarget::Work(work_ref(issue)),
+        ..start_request(SessionRole::Work, k)
+    };
+    let started: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    started.session.id
+}
+
+/// 前の Track の PR が merge されて、Deck が自動で始めた作業のセッション。
+async fn started_in_order(h: &Harness) -> SessionId {
+    let state = h.state().await;
+    let first = card_of(&state, 1).track.id;
+    let second = card_of(&state, 2).track.id;
+    let after = SetTrackAfterRequest {
+        after: vec![first.clone()],
+        auto_start: true,
+        prompt: None,
+        idempotency_key: key("after"),
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{second}/after"), &after).await).await;
+    let link = link_request(TrackItem::Pr(item(7)), "link");
+    let _: Track = read(h.post(&format!("/v2/tracks/{first}/links"), &link).await).await;
+    let mut work = work_summary(1, Column::Todo);
+    work.updated_at = Some(at(T0));
+    work.pr = Some(pr(PrState::Merged));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    h.service.start_ready_tracks().unwrap();
+    let auto = card_of(&h.state().await, 2).track.auto_start.unwrap();
+    auto.started.unwrap().session.expect("始めたセッション")
+}
+
+/// 停止ポートに、動いている監督者を `session` の実行として登録する。起動元は、サービスが最後に起こした
+/// 作業の設定から取る。
+fn supervise(
+    h: &Harness,
+    port: &deck_agent::StopPort,
+    session: &SessionId,
+) -> Arc<deck_agent::FakeSupervisor> {
+    let started = h.runtime.calls().into_iter().rev().find_map(|c| match c {
+        RuntimeCall::Start(spec) if spec.role == SessionRole::Work => Some(spec.started_by),
+        _ => None,
+    });
+    let supervisor = deck_agent::FakeSupervisor::alive();
+    port.register(deck_agent::Registration {
+        execution_id: session.0.clone(),
+        role: "work".into(),
+        started_by: started.expect("作業を起こした"),
+        scope_digest: deck_agent::scope_digest(&["/tmp/ws-work", &session.0]),
+        supervisor: supervisor.clone(),
+    })
+    .unwrap();
+    supervisor
+}
+
+/// 停止の状態と、確認対象として残っている実行。
+fn pausing_on(h: &Harness) -> (BotPhase, Vec<String>) {
+    let status = h.service.bot_status().unwrap();
+    let left = status.unresolved.into_iter().map(|u| u.target).collect();
+    (status.phase, left)
+}
+
+/// `session` が動いている間は停止の確認対象に残り、実終了を観測して初めて停止済みになることを確かめる。
+fn the_pause_waits_for(h: &Harness, session: &SessionId) {
+    let port = deck_agent::StopPort::new(0);
+    let supervisor = supervise(h, &port, session);
+    h.service.set_bot_stop_port(port);
+    run(h, pause_none("p1", 0)).unwrap();
+    h.service.bot_drive().unwrap();
+    assert_eq!(
+        pausing_on(h),
+        (BotPhase::Pausing, vec![session.0.clone()]),
+        "動いている作業が停止の確認対象にない"
+    );
+    supervisor.set_observation(deck_agent::Observation::ExitedAndReaped(
+        deck_agent::FAKE_PROOF,
+    ));
+    h.service.bot_drive().unwrap();
+    assert_eq!(pausing_on(h), (BotPhase::Paused, vec![]));
+}
+
+#[tokio::test]
+async fn work_started_by_the_dot_keeps_the_pause_open_until_it_ends() {
+    let (h, app) = executions_harness().await;
+    let session = started_by_the_dot(&h, &app).await;
+    the_pause_waits_for(&h, &session);
+}
+
+/// 手動で始めた作業でも、あとから dot に割り当てれば確認対象になる。
+#[tokio::test]
+async fn manual_work_assigned_to_the_dot_later_keeps_the_pause_open_until_it_ends() {
+    let (h, app) = executions_harness().await;
+    let session = started_by_hand(&h, 1, "hand").await;
+    let send = serde_json::json!({ "session": session, "text": "続けて" });
+    let (failed, text) = tool(&app, "project-p", "send_to_session", send).await;
+    assert!(!failed, "{text}");
+    the_pause_waits_for(&h, &session);
+}
+
+#[tokio::test]
+async fn work_started_in_order_keeps_the_pause_open_until_it_ends() {
+    let (h, _app) = executions_harness().await;
+    let session = started_in_order(&h).await;
+    the_pause_waits_for(&h, &session);
+}
+
+/// 企画に dot がないときに自動で始めた作業は、割り当てがなくても、起動元が Deck なので確認対象に入る。
+#[tokio::test]
+async fn work_started_in_order_without_a_dot_keeps_the_pause_open_until_it_ends() {
+    let h = harness_built(MemoryStore::default(), None, true, None);
+    h.service.poll_works().unwrap();
+    let session = started_in_order(&h).await;
+    the_pause_waits_for(&h, &session);
+}
+
+/// 利用者が直接始めただけの作業は、動いていても確認対象にならず、停止を妨げない。
+#[tokio::test]
+async fn work_started_by_hand_alone_does_not_hold_the_pause() {
+    let (h, _app) = executions_harness().await;
+    let session = started_by_hand(&h, 1, "hand").await;
+    let port = deck_agent::StopPort::new(0);
+    let supervisor = supervise(&h, &port, &session);
+    h.service.set_bot_stop_port(port);
+    run(&h, pause_none("p1", 0)).unwrap();
+    h.service.bot_drive().unwrap();
+    assert_eq!(pausing_on(&h), (BotPhase::Paused, vec![]));
+    assert_eq!(supervisor.terminations(), 0);
+}
+
+/// 起動の設定の起動元は、利用者が直接始める入口（新しい作業、fork、送信での起こし直し）だけが手動になる。
+/// bot が起こした会話は、利用者の発言で起こし直しても bot のまま。
+#[tokio::test]
+async fn only_the_users_own_entries_start_work_as_manual() {
+    use deck_agent::StartedBy;
+    let last = |h: &Harness| match h.runtime.calls().into_iter().rev().find_map(|c| match c {
+        RuntimeCall::Start(spec) => Some(spec.started_by),
+        _ => None,
+    }) {
+        Some(by) => by,
+        None => panic!("起こしていない"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let say = |k: &str| SendRequest {
+        text: "続けて".into(),
+        idempotency_key: key(k),
+        attachments: Vec::new(),
+    };
+    let (hand, bots) = {
+        let h = harness_built(
+            SqliteStore::open(location.clone()).unwrap(),
+            None,
+            true,
+            None,
+        );
+        h.service.poll_works().unwrap();
+        let create = CreateCoordinatorRequest {
+            project: ProjectId("p".into()),
+        };
+        let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+        set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+        let track = card_of(&h.state().await, 1).track.id.0;
+        adopt(&h, &track, "adopt").await;
+        let bots = started_by_the_dot(&h, &mcp_router(h.service.clone())).await;
+        assert_eq!(last(&h), StartedBy::Bot);
+        let hand = started_by_hand(&h, 1, "hand").await;
+        assert_eq!(last(&h), StartedBy::Manual);
+        let fork = ForkSessionRequest {
+            prompt: None,
+            idempotency_key: key("fork"),
+        };
+        let path = format!("/v2/sessions/{}/fork", hand.0);
+        let _: SessionResponse = read(h.post(&path, &fork).await).await;
+        assert_eq!(last(&h), StartedBy::Manual);
+        // 起こし直しは作業フォルダの実在を確かめるので、実在する場所で動いていたことにする。
+        for id in [&hand, &bots] {
+            let mut idle = session(&id.0, SessionState::Idle);
+            idle.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+            idle.role = Some(SessionRole::Work);
+            h.emit(vec![DeckEvent::SessionUpdated(idle)]);
+        }
+        (hand, bots)
+    };
+    // サービスの再起動のあと、利用者の発言で同じ会話を起こし直す。
+    let h = harness_built(SqliteStore::open(location).unwrap(), None, true, None);
+    for (session, by) in [(&hand, StartedBy::Manual), (&bots, StartedBy::Bot)] {
+        let path = format!("/v2/sessions/{}/messages", session.0);
+        let _: SendOutcome = read(h.post(&path, &say(&session.0)).await).await;
+        assert_eq!(last(&h), by, "{session}");
+    }
+}
+
+fn execution(
+    id: &str,
+    started_by: deck_agent::StartedBy,
+    supervisor: Arc<deck_agent::FakeSupervisor>,
+) -> deck_agent::Registration {
+    deck_agent::Registration {
+        execution_id: id.into(),
+        role: "work".into(),
+        started_by,
+        scope_digest: deck_agent::scope_digest(&["/work", id]),
+        supervisor,
+    }
+}
+
+/// セッションを保存する前に失敗し、回収を確かめられずに残った登録は、保存にセッションがなくても確認対象に
+/// なる。利用者が直接始めたものは残さない。
+#[tokio::test]
+async fn a_registration_without_a_saved_session_holds_the_pause_unless_it_was_manual() {
+    use deck_agent::{FakeSupervisor, StartedBy, StopPort};
+    for (by, expected) in [
+        (StartedBy::Bot, (BotPhase::Pausing, vec!["lost-1".into()])),
+        (StartedBy::Manual, (BotPhase::Paused, vec![])),
+    ] {
+        let h = harness();
+        let port = StopPort::new(0);
+        port.register(execution("lost-1", by, FakeSupervisor::alive()))
+            .unwrap();
+        h.service.set_bot_stop_port(port);
+        run(&h, pause_none("p1", 0)).unwrap();
+        h.service.bot_drive().unwrap();
+        assert_eq!(pausing_on(&h), expected, "{by:?}");
+    }
+}
+
+/// 予約中に停止の確認が走っても、フェンスで登録を断れば、次の確認で項目が解消する。
+#[tokio::test]
+async fn an_item_opened_while_reserving_is_resolved_once_the_registration_is_refused() {
+    use deck_agent::{FakeSupervisor, StartedBy, StopError, StopPort, scope_digest};
+    let h = harness();
+    let port = StopPort::new(0);
+    h.service.set_bot_stop_port(port.clone());
+    let digest = scope_digest(&["/work", "res-1"]);
+    let reservation = port.reserve("res-1", &digest, StartedBy::Bot).unwrap();
+    run(&h, pause_none("p1", 0)).unwrap();
+    h.service.bot_drive().unwrap();
+    assert_eq!(pausing_on(&h), (BotPhase::Pausing, vec!["res-1".into()]));
+    let refused = reservation.activate(execution("res-1", StartedBy::Bot, FakeSupervisor::alive()));
+    assert_eq!(refused, Err(StopError::Fenced));
+    h.service.bot_drive().unwrap();
+    assert_eq!(pausing_on(&h), (BotPhase::Paused, vec![]));
+}
+
+/// 起こす順番を待っているだけの bot の実行は、停止ポートに何も残っていなければ項目を作らない。前の世代が
+/// 未証明で残っていれば、これまでどおり確かめる。
+#[tokio::test]
+async fn a_queued_bot_run_is_an_item_only_when_an_earlier_generation_is_unproven() {
+    use deck_agent::{FakeSupervisor, StartedBy, StopPort};
+    for (earlier, expected) in [
+        (false, (BotPhase::Paused, vec![])),
+        (true, (BotPhase::Pausing, vec!["coord-q".into()])),
+    ] {
+        let h = harness();
+        let port = StopPort::new(0);
+        if earlier {
+            port.register(execution(
+                "coord-q",
+                StartedBy::Bot,
+                FakeSupervisor::alive(),
+            ))
+            .unwrap();
+        }
+        h.service.set_bot_stop_port(port);
+        let mut queued = session("coord-q", SessionState::Queued);
+        queued.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
+        queued.role = Some(SessionRole::Coordinator);
+        h.emit(vec![DeckEvent::SessionUpdated(queued)]);
+        run(&h, pause_none("p1", 0)).unwrap();
+        h.service.bot_drive().unwrap();
+        assert_eq!(pausing_on(&h), expected, "{earlier}");
+    }
+}
+
+/// 旧世代の置き場に移った実行にも別承認を発行でき、強制終了は旧世代の監督者だけに届く。外した世代と、
+/// 登録のない世代には発行しない（設計 §4）。
+#[tokio::test]
+async fn an_approval_reaches_a_displaced_generation_and_no_other() {
+    use deck_agent::{ExitProof, FakeSupervisor, StartedBy, StopPort};
+    let h = harness();
+    let port = StopPort::new(0);
+    let supervisors = [
+        FakeSupervisor::exited(),
+        FakeSupervisor::alive(),
+        FakeSupervisor::alive(),
+    ];
+    let generations: Vec<u64> = supervisors
+        .iter()
+        .map(|s| {
+            let registration = execution("exec-1", StartedBy::Bot, s.clone());
+            port.register(registration).unwrap().execution_generation
+        })
+        .collect();
+    // 世代1は終わりを確かめて外した。世代2は旧世代の置き場、世代3は現行の登録。
+    assert!(port.retire(
+        "exec-1",
+        generations[0],
+        ExitProof {
+            process_group: 4242,
+            descendants_gone: true,
+            never_launched: false,
+        }
+    ));
+    h.service.set_bot_stop_port(port);
+    let paused = run(&h, pause_none("p1", 0)).unwrap().status;
+    let issue = |generation: u64, id: &str| BotControlCommand {
+        stop_generation: Some(paused.generation),
+        execution_id: Some("exec-1".into()),
+        execution_generation: Some(generation),
+        approval_kind: Some(BotApprovalKind::ForceTerminate),
+        ..command(BotOperation::IssueApproval, id, paused.revision)
+    };
+    for (generation, id) in [(generations[0], "a-retired"), (99, "a-missing")] {
+        let refused = run(&h, issue(generation, id)).unwrap_err();
+        assert!(
+            refused
+                .message
+                .starts_with("bot_pause_stop_registration_missing"),
+            "{refused:?}"
+        );
+    }
+    let approval = run(&h, issue(generations[1], "a-old"))
+        .unwrap()
+        .issued_id
+        .expect("承認の ID");
+    let force = BotControlCommand {
+        stop_generation: Some(paused.generation),
+        execution_id: Some("exec-1".into()),
+        execution_generation: Some(generations[1]),
+        approval_id: Some(approval),
+        ..command(
+            BotOperation::ForceTerminate,
+            "f1",
+            h.service.bot_status().unwrap().revision,
+        )
+    };
+    run(&h, force).unwrap();
+    let reached: Vec<u32> = supervisors.iter().map(|s| s.terminations()).collect();
+    assert_eq!(reached, [0, 1, 0]);
 }
