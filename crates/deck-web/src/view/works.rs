@@ -11,11 +11,13 @@ use crate::cards::{
     self, BoardCard, column_class, column_key, column_label, column_progress, column_stage_class,
 };
 use crate::client;
+use crate::gestures::{Act, Place};
 use crate::markdown::safe_external;
 use crate::pulse::{PulseKind, PulseLine};
 use crate::route;
 use crate::sync::Shared;
 use crate::view::bot_pane::BotPane;
+use crate::view::gestures;
 use crate::view::icons::{back_icon, bot_icon};
 use crate::view::idea_consult::{IdeaConsultButton, show_returned_card};
 use crate::view::idea_judge::IdeaJudgeEntry;
@@ -134,7 +136,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
             picked.set(Some(Column::InProgress));
         }
     });
-    // 左右のスワイプで、スマホ幅の列を移る。
+    // 左右のスワイプで、スマホ幅の列を移る。向きと列の対応と入り切りは `crate::gestures`（#264）。
     let touch_x = StoredValue::new(None::<i32>);
     let step = move |delta: isize| {
         let next = cards::swipe_column(&columns.get_untracked(), picked.get_untracked(), delta);
@@ -226,9 +228,10 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                     let start = touch_x.get_value();
                     let end = ev.changed_touches().get(0).map(|t| t.client_x());
                     if let (Some(start), Some(end)) = (start, end) {
-                        let moved = end - start;
-                        if moved.abs() >= SWIPE_PX {
-                            step(if moved < 0 { 1 } else { -1 });
+                        match gestures::current().swiped(Place::Board, f64::from(end - start), 0.0) {
+                            Some(Act::ColumnForward) => step(1),
+                            Some(Act::ColumnBack) => step(-1),
+                            _ => {}
                         }
                     }
                     touch_x.set_value(None);
@@ -345,9 +348,6 @@ fn narrow_screen() -> bool {
 fn screen_width() -> Option<f64> {
     web_sys::window()?.inner_width().ok()?.as_f64()
 }
-
-/// スマホ幅で列を移る、左右のスワイプの長さ（CSS の px）。
-const SWIPE_PX: i32 = 60;
 
 #[component]
 fn WorkColumn(
