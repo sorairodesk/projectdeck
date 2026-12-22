@@ -45,16 +45,16 @@ fn open(port: u16) -> bool {
 }
 
 /// 作業中の Track と、その作業用のセッションの worktree が1つある Deck。
-struct Place {
-    h: Harness,
-    track: TrackId,
-    dir: PathBuf,
-    port: u16,
+pub(crate) struct Place {
+    pub(crate) h: Harness,
+    pub(crate) track: TrackId,
+    pub(crate) dir: PathBuf,
+    pub(crate) port: u16,
     _places: tempfile::TempDir,
 }
 
 impl Place {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let h = harness();
         let places = tempfile::tempdir().unwrap();
         h.service
@@ -76,7 +76,7 @@ impl Place {
     }
 
     /// Track に、worktree `name` で動く作業用のセッションを足す。
-    async fn add_worktree(&self, name: &str, started: i64) -> (PathBuf, u16) {
+    pub(crate) async fn add_worktree(&self, name: &str, started: i64) -> (PathBuf, u16) {
         let dir = self._places.path().join(name);
         std::fs::create_dir_all(dir.join(".deck")).unwrap();
         git_init(&dir);
@@ -102,13 +102,13 @@ impl Place {
         (dir, port)
     }
 
-    fn declare(&self, dir: &Path, command: &str) {
+    pub(crate) fn declare(&self, dir: &Path, command: &str) {
         let json = serde_json::json!({ "preview": command }).to_string();
         std::fs::write(dir.join(".deck/hooks.json"), json).unwrap();
     }
 
     /// 利用者が承認したときと同じ記録を残す。
-    fn approve(&self, dir: &Path) {
+    pub(crate) fn approve(&self, dir: &Path) {
         let bytes = std::fs::read(dir.join(".deck/hooks.json")).unwrap();
         let digest: String = Sha256::digest(&bytes)
             .iter()
@@ -117,13 +117,13 @@ impl Place {
         std::fs::write(dir.join(".git/deck-hooks-approved"), format!("{digest}\n")).unwrap();
     }
 
-    fn request(&self) -> PreviewRequest {
+    pub(crate) fn request(&self) -> PreviewRequest {
         PreviewRequest {
             track: self.track.clone(),
         }
     }
 
-    async fn write(&self, path: &str) -> TrackPreview {
+    pub(crate) async fn write(&self, path: &str) -> TrackPreview {
         read(self.h.post(path, &self.request()).await).await
     }
 
@@ -146,7 +146,7 @@ impl Place {
     }
 
     /// 状態が `state` になるまで待つ。
-    async fn until(&self, state: PreviewState) -> TrackPreview {
+    pub(crate) async fn until(&self, state: PreviewState) -> TrackPreview {
         let limit = Instant::now() + Duration::from_secs(20);
         loop {
             let now = self.now().await;

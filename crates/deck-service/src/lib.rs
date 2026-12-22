@@ -12,6 +12,8 @@
 //!   読んで dot に送れるようにする。設定は [`FileConfig`] の `duet_gateway`。
 //! - クラウド接続：クラウドのエージェントに、印を付けた Track の分だけ Deck の MCP を使わせる。
 //!   [`cloud_router`] を `cloud_mcp.bind` で待ち受け、トンネルの先にする。設定は [`FileConfig`] の `cloud_mcp`。
+//! - プレビューの入口（[`preview_router`]）：作っているアプリの dev server を、画面の API とは別のポートで
+//!   中継する（#102）。設定は [`FileConfig`] の `preview`。
 //! - MCP の道具の定義と返却の大きさの見積もり（`GET /v2/mcp-usage`、#144）：dot・Duet・クラウドの
 //!   MCP の道具ごとに、定義と返却をトークンの数に見積もって数える。`mcp_usage.rs`。
 //! - MCP の窓口で呼ばれた道具の履歴（`GET /v2/mcp-calls`、#244）：dot・Duet・クラウドの `tools/call` を
@@ -43,6 +45,7 @@ mod mcp_usage;
 mod media;
 mod otel;
 mod perf;
+mod preview_proxy;
 mod progress;
 mod redact;
 mod service;
@@ -64,7 +67,8 @@ pub use client_addr::{ClientAddr, ClientAddressListener, LINE_TIMEOUT, PROXY_V1_
 pub use cloud::{CLOUD_MCP_PATH, cloud_router};
 pub use config::{
     BoardSettings, CloudMcpConfig, CoordinatorSettings, DeviceConfig, DuetGatewayConfig,
-    FileConfig, LegacyOrcaSettings, MergeQueueSettings, ProjectSettings, TailscaleIdentityConfig,
+    FileConfig, LegacyOrcaSettings, MergeQueueSettings, PreviewConfig, ProjectSettings,
+    TailscaleIdentityConfig,
 };
 pub use config::{
     CLAUDE_ACCOUNTS_FILE, CLAUDE_PRICES_FILE, ClaudeAccounts, SECOND_REVIEW_FILE,
@@ -75,6 +79,8 @@ pub use devices::{DeviceSettings, Devices, RemoteDevice, WorkHostError};
 pub use harness::{
     HARNESS_FEATURE, HarnessFile, LoadedHarness, check_harnesses, harness_schema, load_harness,
 };
+// 作っているアプリのプレビューを、Deck を通して見る入口（#102）。
+pub use preview_proxy::{preview_router, spawn_preview_proxy};
 // 起動の前に、危ない設定の組み合わせを調べる。
 pub use doctor::{Finding, Level as FindingLevel, examine as examine_config, has_refusal};
 pub use duet::{
