@@ -44,11 +44,15 @@ Track ごとに、だれが作ったか（利用者・dot・Duet・窓口のエ�
 - **新しい Issue：** Deck が初めて見た Issue の Track は Idea で始まります。GitHub の Status が Todo でも同じです。閉じた Issue だけ Done で始まります。
 - **GitHub で Status が変わったとき：** Track の列と違えば、Deck の値で Status を書き直します。ただし GitHub が Done のときは書き直しません。GitHub の「閉じたら Done」の自動化と、Deck が close を取得するまでの間で行き来しないためです。
 - **初めて見た項目：** Status を覚えるだけで、書き直しません。Deck の記録を作り直したときに、GitHub に残る列（復旧の手がかり）を上書きしないためです。書き込みを止めている間に見た値も同じです。そのため、Deck の Track と GitHub の Status が違ったまま残ることがあります。Deck が判断に使うのは Track の列です。
-- **開いた Issue の Status が Done：** 作業の列は Preview として読み、Done にしません（`deck-sources/src/github.rs`）。Done は close の事実からだけ来ます。Status だけで、後ろに並んだ Track が始まらないようにするためです。
+- **開いた Issue の Status が Done：** 保存する作業の列は Preview として読み、Done にしません（`deck-sources/src/github.rs`）。Done は close の事実からだけ来ます。Status だけで、後ろに並んだ Track が始まらないようにするためです。
 - **看板にない Issue：** 看板に足します。Track の列で足し、「見送り」ラベルの Issue は足しません（`board_sync/triage.rs`）。
 - **送れないとき：** 間隔を倍に延ばして再試行し、12 回で諦めます。諦めた待ちは取得元の状態に「再試行をやめた」と出し、最後の失敗から 1 日たったら積み直します。もう書くことがなければ（GitHub が同じ列か Done、Track をアーカイブした、看板に足す必要がなくなった）消します。
 - **採用のラベル：** Deck で Track を Todo・作業中・Preview に動かすと、つないだ Issue に「採用」ラベル（看板の `adopted_label`）を付けます。Todo から先の Track に Issue をつないだときも付けます。Todo から先の Track を Idea へ戻すと外します。もとから Idea の Track、Status の書き直し、看板への追加、Done への移動ではラベルに触りません。GitHub で人が付けたラベル（復旧の手がかり）を消さないためです。PR には付けません。ラベルは列と同じ待ちで、列のあとに送ります。ラベルを書けなくても列は写し、ラベルだけを再試行します（取得元の状態に「採用のラベルを書けない」と出ます）。待ちを積み直すときもラベルの指示は引き継ぎ、諦めた待ちは GitHub が同じ列でも 1 日おいて積み直します。前の版の Deck へ戻して積み直した待ちは、ラベルの指示を持ちません。
 - **書き込みを止めているとき**（`github_projects_write` が `false`）：何も書かず、書き直しも積みません。Status を読むだけです。
+
+### 画面と bot に出す列（`service/work_column.rs`、#775）
+
+Issue ごとの列（検索、Issue の詳細、bot のカード、`deck_state` の `works[].column`、進捗）も、看板の Status ではなく Track の列で出します。閉じた Issue は Track の列によらず Done、Track のない Issue としまった Track の Issue は Idea です。保存している作業の値は看板の Status の写しのままで、外へ出すときだけ置き換えます。そのため、書き込みを止めて Status が古いまま残っても、画面と bot は今の列を出します。開いた Issue でも Track が Done なら Done で出すので、`include_done` を付けない `deck_state` には Track と一緒に出ません。
 
 ## 復旧（GitHub から手で取り込む）
 
