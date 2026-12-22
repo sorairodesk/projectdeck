@@ -1,6 +1,6 @@
 use deck_api::{
-    HistoryCursor, ProjectActivity, ProjectHistory, ProjectId, Rev, WeeklyPicksRequest,
-    WeeklyReview, weekly_review_paths,
+    CalibrationStats, HistoryCursor, ProjectActivity, ProjectHistory, ProjectId, Rev,
+    TimeUseReport, WeeklyPicksRequest, WeeklyReview, weekly_review_paths,
 };
 
 use super::{ClientError, json_call, json_call_within, json_text};
@@ -25,6 +25,18 @@ pub async fn fetch_project_history(
 /// 週ごとの振り返り（`GET /v2/weekly-review?days=…&project=…`、#230）。`path` は
 /// [`crate::weekly_review::api_path`] で作る。
 pub async fn fetch_weekly_review(path: &str) -> Result<WeeklyReview, ClientError> {
+    json_call("GET", path, None).await
+}
+
+/// 判断の答え合わせの集計（`GET /v2/calibration-stats?weeks=…&project=…`、#216）。`path` は
+/// [`crate::weekly_review::calibration_path`] で作る。
+pub async fn fetch_calibration_stats(path: &str) -> Result<CalibrationStats, ClientError> {
+    json_call("GET", path, None).await
+}
+
+/// 期間を決めた時間の使い方（`GET /v2/time-use?since=…&until=…&project=…`、#254）。`path` は
+/// [`crate::weekly_review::decision_times_path`] で作る。
+pub async fn fetch_time_use_at(path: &str) -> Result<TimeUseReport, ClientError> {
     json_call("GET", path, None).await
 }
 
