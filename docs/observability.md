@@ -83,7 +83,7 @@ Claude の5時間の利用枠（#99）と一緒に、使った量を金額の目
 - **金額：** [ccusage の auto](https://ccusage.com/guide/cost-modes) と同じく、記録に `costUSD` があればそれを、なければトークン数と単価表から出します。単価の分からないモデルの応答は金額に入れず、数だけ出します。
 - **内訳：** モデルごとと、セッションごと。Deck のセッションには名前・企画・Track を付け、Deck の外のセッションは1行にまとめます。
 
-組み込みの単価表は Anthropic の[公開価格](https://platform.claude.com/docs/en/about-claude/pricing)（2026-12-13 に読んだもの）です。キャッシュの書き込みの5分と1時間、高速モード、Haiku 5.5 の長い入力（10万トークンを超えるもの）の単価も入っています。
+組み込みの単価表は Anthropic の[公開価格](https://platform.claude.com/docs/en/about-claude/pricing)（2026-12-22 に読んだもの）です。キャッシュの書き込みの5分と1時間、高速モード、Haiku 5.5 の長い入力（10万トークンを超えるもの）の単価も入っています。
 
 ### claude-prices.json
 
