@@ -33,6 +33,9 @@ class Tokens(unittest.TestCase):
             df.tokens(text), ["crates/a/b.rs", "../deploy/run", "service/x.rs", "crates/c/", "src/"]
         )
 
+    def test_skips_a_path_inside_a_url_query(self):
+        self.assertEqual(df.tokens("https://example.com/?f=(crates/a/b.rs"), [])
+
     def test_skips_urls_and_outside_paths(self):
         text = "https://example.com/docs/a.rs `<data_dir>/b.json` `$HOME/c.rs` `~/d.rs` `/v2/state` `/etc/e.rs`"
         self.assertEqual(df.tokens(text), [])
@@ -70,10 +73,8 @@ class WithRepo(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def marks(self, **docs):
-        """印の一覧を置く。文書の名前は docs/<名前>.md。"""
-        body = {f"docs/{name}.md": value for name, value in docs.items()}
-        (self.root / "docs").mkdir(exist_ok=True)
-        (self.root / df.MARKS).write_text(json.dumps({"docs": body}), encoding="utf-8")
+        """印の一覧だけのコミットを足す。文書の名前は docs/<名前>.md。"""
+        self.commit({df.MARKS: json.dumps({"docs": {f"docs/{k}.md": v for k, v in docs.items()}})})
 
     def row(self, name):
         return next(r for r in df.Repo(self.root).rows() if r.doc == f"docs/{name}.md")
@@ -155,6 +156,34 @@ class Report(WithRepo):
         self.commit({"src/old/a.rs": None})
         self.assertEqual(self.row("a").gone, [df.Gone("src/old/")])
 
+    def test_moved_folder_shows_where_it_went(self):
+        at = self.commit({"src/old/a.rs": BIG, "src/old/b.rs": BIG + "b\n", "docs/a.md": "`src/old/`"})
+        self.marks(a={"commit": at})
+        (self.root / "lib").mkdir()
+        self.git("mv", "src/old", "lib/new")
+        self.git("commit", "-q", "-m", "x")
+        self.assertEqual(self.row("a").gone, [df.Gone("src/old/", "lib/new/")])
+
+    def test_a_test_with_the_same_name_does_not_hide_the_file(self):
+        at = self.commit({"src/foo.rs": BIG, "docs/a.md": "`foo.rs`"})
+        self.marks(a={"commit": at})
+        self.commit({"src/foo.rs": "", "tests/api/foo.rs": "t\n"})
+        self.assertEqual(self.row("a").changed, [(300, "src/foo.rs")])
+        self.commit({"src/foo.rs": None})
+        self.assertEqual(self.row("a").gone, [df.Gone("foo.rs")])
+
+    def test_changes_of_all_references_are_added_once_each(self):
+        at = self.commit({"src/a.rs": BIG, "src/b.rs": BIG, "docs/a.md": "`src/a.rs`、`a.rs`、`src/b.rs`"})
+        self.marks(a={"commit": at})
+        self.commit({"src/a.rs": BIG + "new\n" * 60, "src/b.rs": BIG + "new\n" * 50})
+        self.assertEqual(self.row("a").lines, 110)
+
+    def test_other_bare_names_are_ignored_and_binary_files_do_not_break(self):
+        at = self.commit({"x/config.json": BIG, "x/i.bin": "\0a", "docs/a.md": "`config.json`、`x/i.bin`"})
+        self.marks(a={"commit": at})
+        self.commit({"x/config.json": "", "x/i.bin": "\0b"})
+        self.assertEqual(self.row("a").lines, 0)
+
     def test_never_existed_or_ambiguous_is_ignored(self):
         at = self.commit(
             {"one/x.rs": BIG, "two/x.rs": BIG, "docs/a.md": "`src/example.rs`、`x.rs`"}
@@ -162,19 +191,21 @@ class Report(WithRepo):
         self.marks(a={"commit": at})
         self.commit({"one/x.rs": "", "two/x.rs": ""})
         row = self.row("a")
-        self.assertEqual((row.gone, row.lines), ([], 0))
+        self.assertEqual((row.gone, row.lines, row.unclear), ([], 0, ["x.rs"]))
+        self.assertIn("- `docs/a.md`: `x.rs`", self.output("--all"))
 
     def test_docs_folders_and_tests_do_not_count_lines(self):
         at = self.commit(
             {
                 "docs/b.md": BIG,
                 "tests/t.rs": BIG,
+                "App/DeckTests/u.swift": BIG,
                 "src/x.rs": BIG,
-                "docs/a.md": "[b](b.md)、`tests/t.rs`、`src/`",
+                "docs/a.md": "[b](b.md)、`tests/t.rs`、`App/DeckTests/u.swift`、`src/`",
             }
         )
         self.marks(a={"commit": at})
-        self.commit({"docs/b.md": "", "tests/t.rs": "", "src/x.rs": ""})
+        self.commit({"docs/b.md": "", "tests/t.rs": "", "App/DeckTests/u.swift": "", "src/x.rs": ""})
         self.assertEqual(self.row("a").lines, 0)
 
     def test_moves_only(self):
@@ -194,6 +225,13 @@ class Report(WithRepo):
         self.commit({"src/a.rs": BIG + "new\n" * 157})
         self.assertEqual(self.row("a").lines, 7)
 
+    def test_respelling_a_path_does_not_reset_the_count(self):
+        at = self.commit({"src/a.rs": BIG, "docs/a.md": "`a.rs`"})
+        self.marks(a={"commit": at})
+        self.commit({"src/a.rs": ""})
+        self.commit({"docs/a.md": "`src/a.rs`"})
+        self.assertEqual(self.row("a").lines, 300)
+
     def test_moved_file_counts_only_edited_lines(self):
         at = self.commit({"src/a.rs": BIG, "docs/a.md": "`a.rs`"})
         self.marks(a={"commit": at})
@@ -208,6 +246,28 @@ class Report(WithRepo):
         self.commit({"docs/a.md": "`src/a.rs` を直した"})
         row = self.row("a")
         self.assertEqual((row.mark, row.lines, row.lost_mark), (at, 40, False))
+
+    def test_without_a_mark_a_doc_written_again_counts_from_the_new_one(self):
+        self.commit({"src/a.rs": BIG, "docs/a.md": "`src/a.rs`"})
+        self.commit({"docs/a.md": None, "src/a.rs": ""})
+        at = self.commit({"docs/a.md": "`src/a.rs`"})
+        self.assertEqual((self.row("a").mark, self.row("a").lines), (at, 0))
+
+    def test_mark_on_a_commit_outside_the_history_is_lost(self):
+        self.commit({"src/a.rs": BIG, "docs/a.md": "`src/a.rs`"})
+        self.git("switch", "-q", "-c", "work")
+        gone = self.commit({"src/a.rs": "work"})
+        self.git("switch", "-q", "develop")
+        self.marks(a={"commit": gone})
+        self.assertTrue(self.row("a").lost_mark)
+
+    def test_shallow_history_is_refused(self):
+        self.commit({"docs/a.md": "a"})
+        self.commit({"docs/a.md": "b"})
+        with tempfile.TemporaryDirectory() as tmp:
+            self.git("clone", "-q", "--depth", "1", f"file://{self.root}", tmp)
+            with self.assertRaises(SystemExit):
+                df.main([], Path(tmp))
 
     def test_unknown_mark_is_reported(self):
         at = self.commit({"src/a.rs": BIG, "docs/a.md": "`src/a.rs`"})
@@ -233,6 +293,9 @@ class Report(WithRepo):
 
 
 class Mark(WithRepo):
+    def develop(self):
+        self.git("update-ref", f"refs/remotes/{df.BASE}", "refs/heads/develop")
+
     def test_mark_moves_to_the_newest_commit_and_clears_the_list(self):
         at = self.commit({"src/a.rs": BIG, "docs/a.md": "`src/a.rs`"})
         self.marks(a={"commit": at, "gone_ok": ["x/y.rs"]})
@@ -251,11 +314,37 @@ class Mark(WithRepo):
         self.output("--mark", "docs/a.md")
         self.assertEqual(df.Repo(self.root).marks()["docs/a.md"]["commit"], at)
 
+    def test_code_and_doc_fixed_in_one_pr_are_fresh_before_and_after_the_squash(self):
+        self.commit({"src/a.rs": BIG, "src/b.rs": BIG, "docs/a.md": "`src/a.rs`、`src/b.rs`"})
+        self.develop()
+        self.git("switch", "-q", "-c", "work")
+        self.commit({"src/a.rs": "", "docs/a.md": "直した `src/a.rs`、`src/b.rs`"})
+        self.output("--mark", "docs/a.md")
+        self.assertEqual(self.row("a").lines, 0, "コミットする前")
+        self.commit({})
+        self.assertEqual(self.row("a").lines, 0, "作業の枝")
+        # 枝を分けたあとに develop に入ったほかの変更は、見ていないので数える。
+        self.git("switch", "-q", "develop")
+        self.commit({"src/b.rs": BIG + "new\n" * 5})
+        self.git("merge", "-q", "--squash", "work")
+        self.git("commit", "-q", "-m", "x")
+        self.develop()
+        self.assertEqual(self.row("a").changed, [(5, "src/b.rs")], "squash で入ったあと")
+        self.commit({"src/a.rs": "new\n" * 7})
+        self.develop()
+        self.assertEqual(self.row("a").changed, [(7, "src/a.rs"), (5, "src/b.rs")])
+
     def test_mark_refuses_an_unknown_doc(self):
         self.commit({"docs/a.md": "a"})
         with self.assertRaises(SystemExit):
             df.main(["--mark", "docs/none.md"], self.root)
         self.assertFalse((self.root / df.MARKS).exists())
+
+
+class RealMarks(unittest.TestCase):
+    def test_the_file_in_this_repository_can_be_read(self):
+        for doc, value in df.Repo(Path(__file__).resolve().parents[2]).marks().items():
+            self.assertRegex(value["commit"], r"^[0-9a-f]{40}$", doc)
 
 
 if __name__ == "__main__":

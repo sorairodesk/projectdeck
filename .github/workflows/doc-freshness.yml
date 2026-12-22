@@ -31,10 +31,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # 定期の実行は main で起動するが、文書を直すのは develop なので、develop を数える。
-          ref: ${{ github.event_name == 'schedule' && 'develop' || github.ref }}
+          # 定期と、枝を選ばない手動の実行は main で起動するが、文書を直すのは develop なので、develop を数える。
+          ref: ${{ github.ref == 'refs/heads/main' && 'develop' || github.ref }}
           # 印のコミットから数えるので、履歴が全部要る。
           fetch-depth: 0
           persist-credentials: false
       - name: 置いていかれた文書を数える
-        run: python3 .github/scripts/doc_freshness.py | tee -a "$GITHUB_STEP_SUMMARY"
+        # 切れた文書があっても 0 で終わる。スクリプトが壊れて数えられないときだけ落とす（pipefail）。
+        run: |
+          set -o pipefail
+          python3 .github/scripts/doc_freshness.py | tee -a "$GITHUB_STEP_SUMMARY"
