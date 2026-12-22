@@ -21,7 +21,10 @@ use wasm_bindgen_futures::spawn_local;
 use crate::base::RetryKey;
 use crate::cards;
 use crate::client;
-use crate::idea_judgments::{AnswerDraft, JudgedRow, rows_of, run_line, status_line};
+use crate::idea_judgments::{
+    AnswerDraft, DraftKey, JudgedRow, ReadyAnswer, choose_recommended, ready_answers, rows_of,
+    run_line, status_line,
+};
 use crate::markdown::safe_external;
 use crate::sync::Shared;
 use crate::view::idea_triage::IdeaTriagePanel;
@@ -29,6 +32,8 @@ use crate::view::parts::{Notice, NoticeKind};
 
 /// 進んでいる間に取り直す間隔（ミリ秒）。
 const POLL_MS: i32 = 3000;
+/// 取り直せなかったときに、次に取り直すまでの間隔（ミリ秒）。
+const RETRY_MS: i32 = 10_000;
 
 /// 看板の Idea の列に置く「まとめて判定」の入口と、開いた画面。
 #[component]
@@ -77,10 +82,10 @@ struct Panel {
     list: RwSignal<Option<IdeaJudgmentList>>,
     /// Todo に上げるもの（Track の ID）。
     selected: RwSignal<Vec<String>>,
-    /// 要相談への答えの下書き（Track の ID ごと）。
-    drafts: RwSignal<HashMap<String, AnswerDraft>>,
+    /// 要相談への答えの下書き（Track と問いごと）。
+    drafts: RwSignal<HashMap<DraftKey, AnswerDraft>>,
     /// 結果の分からない送り直しに同じ鍵を使う（二重にコメントを書かない）。
-    keys: StoredValue<HashMap<String, RetryKey<String>>>,
+    keys: StoredValue<HashMap<DraftKey, RetryKey<String>>>,
     busy: RwSignal<bool>,
     error: RwSignal<Option<String>>,
     note: RwSignal<Option<String>>,
@@ -113,7 +118,8 @@ fn IdeaJudge(shared: Shared, project: ProjectId, close: Callback<()>) -> impl In
         let alive = Arc::clone(&alive);
         move || alive.store(false, Ordering::Relaxed)
     });
-    // 取り直しは1つだけ動かす（開いたときと始めたときに頼む）。進んでいる間は続ける。
+    // 取り直しは1つだけ動かす（開いたときと始めたときに頼む）。進んでいる間は続ける。取れなかったときも、
+    // 間隔を延ばして続ける（ここで止めると、進み具合が止まったまま始めるボタンも押せない）。
     let watching = RwSignal::new(false);
     let watch = Callback::new(move |()| {
         if watching.get_untracked() {
@@ -123,29 +129,35 @@ fn IdeaJudge(shared: Shared, project: ProjectId, close: Callback<()>) -> impl In
         let alive = Arc::clone(&alive);
         let project = project.get_value();
         spawn_local(async move {
+            let mut lost = false;
             loop {
                 let found = client::fetch_idea_judgments(&project).await;
                 if !alive.load(Ordering::Relaxed) {
                     return;
                 }
-                let running = match found {
+                let wait = match found {
                     Ok(list) => {
                         let running = list.run.as_ref().is_some_and(IdeaJudgmentRun::running);
                         panel.list.set(Some(list));
-                        running
+                        if lost {
+                            panel.error.set(None);
+                            lost = false;
+                        }
+                        if !running {
+                            watching.set(false);
+                            return;
+                        }
+                        POLL_MS
                     }
                     Err(failed) => {
-                        panel
-                            .error
-                            .set(Some(format!("判定の一覧を取得できません：{failed}")));
-                        false
+                        panel.error.set(Some(format!(
+                            "判定の一覧を取得できません（取り直しています）：{failed}"
+                        )));
+                        lost = true;
+                        RETRY_MS
                     }
                 };
-                if !running {
-                    watching.set(false);
-                    return;
-                }
-                client::sleep(POLL_MS).await;
+                client::sleep(wait).await;
                 if !alive.load(Ordering::Relaxed) {
                     return;
                 }
@@ -327,6 +339,8 @@ fn VerdictSection(
                                 row.slide.id.clone(),
                                 row.row.judgment.as_ref().map(|j| j.at),
                                 row.row.answer.is_some(),
+                                row.row.moved,
+                                row.slide.title.clone(),
                             )
                             children=move |row| view! { <JudgedIdea panel=panel row=row /> }
                         />
@@ -366,24 +380,19 @@ fn JudgedIdea(panel: Panel, row: JudgedRow) -> impl IntoView {
             });
         }
     };
-    let asked = judgment.verdict == IdeaVerdict::Ask;
+    let asked = judgment.asked().map(str::to_owned);
     let body = match (asked, row.answer) {
-        (true, Some(answer)) => view! {
+        (Some(_), Some(answer)) => view! {
             <p class="hint" data-ui="idea-judge-answered">
                 {format!("答え：{}（Issue に書いた。次の判定で読む）", answer.text)}
             </p>
         }
         .into_any(),
-        (true, None) => view! {
-            <AnswerForm
-                panel=panel
-                id=id.clone()
-                question=judgment.question.unwrap_or_else(|| "どうしますか".to_owned())
-                options=judgment.options
-            />
+        (Some(question), None) => view! {
+            <AnswerForm panel=panel id=id.clone() question=question options=judgment.options />
         }
         .into_any(),
-        (false, _) => ().into_any(),
+        (None, _) => ().into_any(),
     };
     let triage = matches!(judgment.verdict, IdeaVerdict::Decline | IdeaVerdict::Later)
         .then(|| judgment.reason.clone());
@@ -410,21 +419,22 @@ fn JudgedIdea(panel: Panel, row: JudgedRow) -> impl IntoView {
 #[component]
 fn AnswerForm(panel: Panel, id: String, question: String, options: Vec<String>) -> impl IntoView {
     let label = format!("自由に書く：{question}");
+    let key: DraftKey = (id.clone(), question.clone());
     let note = {
-        let id = id.clone();
+        let key = key.clone();
         move || {
             panel
                 .drafts
-                .with(|d| d.get(&id).map(|d| d.note.clone()).unwrap_or_default())
+                .with(|d| d.get(&key).map(|d| d.note.clone()).unwrap_or_default())
         }
     };
     let write = {
-        let id = id.clone();
+        let key = key.clone();
         move |ev: leptos::ev::Event| {
             let text = event_target_value(&ev);
             panel
                 .drafts
-                .update(|d| d.entry(id.clone()).or_default().note = text);
+                .update(|d| d.entry(key.clone()).or_default().note = text);
         }
     };
     view! {
@@ -435,15 +445,15 @@ fn AnswerForm(panel: Panel, id: String, question: String, options: Vec<String>) 
                 .enumerate()
                 .map(|(n, option)| {
                     let chosen = {
-                        let (id, option) = (id.clone(), option.clone());
+                        let (key, option) = (key.clone(), option.clone());
                         move || panel.drafts.with(|d| {
-                            d.get(&id).and_then(|d| d.option.as_ref()) == Some(&option)
+                            d.get(&key).and_then(|d| d.option.as_ref()) == Some(&option)
                         })
                     };
                     let choose = {
-                        let (id, option) = (id.clone(), option.clone());
+                        let (key, option) = (key.clone(), option.clone());
                         move |_| panel.drafts.update(|d| {
-                            d.entry(id.clone()).or_default().option = Some(option.clone());
+                            d.entry(key.clone()).or_default().option = Some(option.clone());
                         })
                     };
                     let text = if n == 0 { format!("{option}（おすすめ）") } else { option };
@@ -477,38 +487,14 @@ fn AnswerForm(panel: Panel, id: String, question: String, options: Vec<String>) 
 /// 要相談の答えを、おすすめで埋めるボタンと、まとめて送るボタン。
 #[component]
 fn SendAnswers(panel: Panel, rows: Memo<Vec<JudgedRow>>, watch: Callback<()>) -> impl IntoView {
-    // まだ答えていない要相談のうち、下書きのあるもの。
     let ready = Memo::new(move |_| {
-        rows.with(|rows| {
-            panel.drafts.with(|drafts| {
-                rows.iter()
-                    .filter(|row| row.row.answer.is_none())
-                    .filter_map(|row| {
-                        let text = drafts.get(&row.slide.id)?.text()?;
-                        Some((row.slide.id.clone(), row.slide.number, text))
-                    })
-                    .collect::<Vec<_>>()
-            })
-        })
+        rows.with(|rows| panel.drafts.with(|drafts| ready_answers(rows, drafts)))
     });
     let recommend = move |_| {
-        let firsts = rows.with_untracked(|rows| {
-            rows.iter()
-                .filter(|row| row.row.answer.is_none())
-                .filter_map(|row| {
-                    let first = row.row.judgment.as_ref()?.options.first()?.clone();
-                    Some((row.slide.id.clone(), first))
-                })
-                .collect::<Vec<_>>()
-        });
-        // 選んだものと書いたものは変えない。
-        panel.drafts.update(|drafts| {
-            for (id, first) in firsts {
-                let draft = drafts.entry(id).or_default();
-                if draft.text().is_none() {
-                    draft.option = Some(first);
-                }
-            }
+        rows.with_untracked(|rows| {
+            panel
+                .drafts
+                .update(|drafts| choose_recommended(rows, drafts));
         });
     };
     let send = move |_| {
@@ -522,11 +508,16 @@ fn SendAnswers(panel: Panel, rows: Memo<Vec<JudgedRow>>, watch: Callback<()>) ->
         spawn_local(async move {
             let mut sent = 0;
             let mut failed = Vec::new();
-            for (id, number, text) in answers {
+            for ReadyAnswer {
+                key: draft,
+                number,
+                text,
+            } in answers
+            {
                 let mut key = None;
                 panel.keys.try_update_value(|keys| {
                     key = Some(
-                        keys.entry(id.clone())
+                        keys.entry(draft.clone())
                             .or_default()
                             .key_for(&text, client::new_key),
                     );
@@ -534,14 +525,15 @@ fn SendAnswers(panel: Panel, rows: Memo<Vec<JudgedRow>>, watch: Callback<()>) ->
                 // 画面を閉じたら、残りは送らない。
                 let Some(key) = key else { return };
                 let request = AnswerIdeaRequest {
-                    track: TrackId(id.clone()),
+                    track: TrackId(draft.0.clone()),
+                    question: draft.1.clone(),
                     answer: text,
                     idempotency_key: key,
                 };
                 match client::answer_idea(&request).await {
                     Ok(_) => {
                         sent += 1;
-                        panel.drafts.try_update(|d| d.remove(&id));
+                        panel.drafts.try_update(|d| d.remove(&draft));
                     }
                     Err(error) => failed.push(format!("#{number}：{error}")),
                 }

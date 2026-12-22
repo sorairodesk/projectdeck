@@ -74,7 +74,64 @@ pub fn run_line(list: &IdeaJudgmentList) -> Option<String> {
         parts.push(format!("{} 件は前と同じ", run.unchanged));
     }
     parts.push(format!("費用の目安 {}", usd(run.cost_micro_usd)));
+    if run.uncosted > 0 {
+        parts.push(format!("ほかに費用の分からない回が {} 回", run.uncosted));
+    }
     Some(format!("前の1回：{}", parts.join("・")))
+}
+
+/// 答えの下書きの鍵：Track の ID と、見ている問い。読み直しで問いが替わったら、前の問いへの下書きは使わない。
+pub type DraftKey = (String, String);
+
+/// まだ答えていない要相談1つの、下書きの鍵と選択肢。
+fn waiting_ask(row: &JudgedRow) -> Option<(DraftKey, &[String])> {
+    let judgment = row.row.judgment.as_ref()?;
+    let question = judgment.asked().filter(|_| row.row.answer.is_none())?;
+    let key = (row.slide.id.clone(), question.to_owned());
+    Some((key, &judgment.options))
+}
+
+/// 送る答え1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadyAnswer {
+    pub key: DraftKey,
+    /// Issue の番号（失敗の知らせに出す）。
+    pub number: u32,
+    pub text: String,
+}
+
+/// 今の問いへの下書きのうち、送れるもの。
+pub fn ready_answers(
+    rows: &[JudgedRow],
+    drafts: &HashMap<DraftKey, AnswerDraft>,
+) -> Vec<ReadyAnswer> {
+    rows.iter()
+        .filter_map(|row| {
+            let (key, options) = waiting_ask(row)?;
+            let text = drafts.get(&key)?.text(options)?;
+            Some(ReadyAnswer {
+                key,
+                number: row.slide.number,
+                text,
+            })
+        })
+        .collect()
+}
+
+/// 答えを決めていない要相談に、おすすめ（先頭の選択肢）を選ぶ。選んだものと書いたものは変えない。
+pub fn choose_recommended(rows: &[JudgedRow], drafts: &mut HashMap<DraftKey, AnswerDraft>) {
+    for row in rows {
+        let Some((key, options)) = waiting_ask(row) else {
+            continue;
+        };
+        let Some(first) = options.first() else {
+            continue;
+        };
+        let draft = drafts.entry(key).or_default();
+        if draft.text(options).is_none() {
+            draft.option = Some(first.clone());
+        }
+    }
 }
 
 /// 要相談への答えの下書き。選択肢と、自由に書いた文。
@@ -85,10 +142,12 @@ pub struct AnswerDraft {
 }
 
 impl AnswerDraft {
-    /// 送る文。選択肢と自由に書いた文の両方があれば続ける。どちらもなければ `None`。
-    pub fn text(&self) -> Option<String> {
+    /// 送る文。選択肢と自由に書いた文の両方があれば続ける。どちらもなければ `None`。今の `options` にない
+    /// 選択肢は、画面で選ばれて見えないので数えない。
+    pub fn text(&self, options: &[String]) -> Option<String> {
         let note = self.note.trim();
-        match (&self.option, note.is_empty()) {
+        let option = self.option.as_ref().filter(|o| options.contains(o));
+        match (option, note.is_empty()) {
             (None, true) => None,
             (None, false) => Some(note.to_owned()),
             (Some(option), true) => Some(option.clone()),
@@ -163,6 +222,7 @@ mod tests {
             done,
             unchanged: 0,
             cost_micro_usd: 1_200_000,
+            uncosted: 0,
             error: None,
         }
     }
@@ -213,6 +273,9 @@ mod tests {
             run_line(&one).unwrap(),
             "前の1回：40 件を判定・3 件は前と同じ・費用の目安 $1.20"
         );
+        one.run.as_mut().unwrap().uncosted = 1;
+        let line = run_line(&one).unwrap();
+        assert!(line.ends_with("費用の目安 $1.20・ほかに費用の分からない回が 1 回"));
     }
 
     #[test]
@@ -221,12 +284,81 @@ mod tests {
             option: option.map(str::to_owned),
             note: note.to_owned(),
         };
-        assert_eq!(draft(None, "  ").text(), None);
-        assert_eq!(draft(Some("する"), "").text().unwrap(), "する");
-        assert_eq!(draft(None, " 感触だけ ").text().unwrap(), "感触だけ");
+        let options = ["する".to_owned()];
+        let text = |option, note| draft(option, note).text(&options);
+        assert_eq!(text(None, "  "), None);
+        assert_eq!(text(Some("する"), "").unwrap(), "する");
+        assert_eq!(text(None, " 感触だけ ").unwrap(), "感触だけ");
         assert_eq!(
-            draft(Some("する"), "月に1回まで").text().unwrap(),
+            text(Some("する"), "月に1回まで").unwrap(),
             "する\n\n月に1回まで"
+        );
+        // 今の選択肢にないものは、選ばれて見えないので送らない。
+        assert_eq!(text(Some("前の案"), ""), None);
+        assert_eq!(text(Some("前の案"), "感触だけ").unwrap(), "感触だけ");
+    }
+
+    fn ask(id: &str, question: &str, options: &[&str]) -> JudgedRow {
+        let mut row = row(id, Some(IdeaVerdict::Ask));
+        let judgment = row.judgment.as_mut().unwrap();
+        judgment.question = Some(question.into());
+        judgment.options = options.iter().map(|o| (*o).to_owned()).collect();
+        JudgedRow {
+            row,
+            slide: slide(id),
+        }
+    }
+
+    #[test]
+    fn a_draft_for_an_older_question_is_not_sent_to_the_new_one() {
+        let before = [ask("a", "色は青でよい？", &["よい", "だめ"])];
+        let mut drafts = HashMap::new();
+        choose_recommended(&before, &mut drafts);
+        let ready = ready_answers(&before, &drafts);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].key, ("a".into(), "色は青でよい？".into()));
+        assert_eq!(ready[0].text, "よい");
+
+        let after = [ask("a", "データを消してよい？", &["だめ", "よい"])];
+        assert!(ready_answers(&after, &drafts).is_empty());
+        // 同じ問いでも、選んだ選択肢がなくなれば送らない。
+        let narrowed = [ask("a", "色は青でよい？", &["赤にする", "だめ"])];
+        assert!(ready_answers(&narrowed, &drafts).is_empty());
+    }
+
+    #[test]
+    fn the_recommended_answer_fills_only_what_is_still_open() {
+        let mut answered = ask("b", "使う？", &["使う", "使わない"]);
+        answered.row.answer = Some(deck_api::IdeaAnswer {
+            text: "使う".into(),
+            at: at(),
+            url: String::new(),
+        });
+        let rows = [
+            ask("a", "使う？", &["使う", "使わない"]),
+            answered,
+            ask("c", "どうする？", &[]),
+            ask("d", "いつ？", &["今月", "来月"]),
+        ];
+        let mut drafts = HashMap::new();
+        drafts.insert(
+            ("a".to_owned(), "使う？".to_owned()),
+            AnswerDraft {
+                option: None,
+                note: "条件つき".into(),
+            },
+        );
+        choose_recommended(&rows, &mut drafts);
+        let sent: Vec<_> = ready_answers(&rows, &drafts)
+            .into_iter()
+            .map(|r| (r.key.0, r.text))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("a".to_owned(), "条件つき".to_owned()),
+                ("d".to_owned(), "今月".to_owned())
+            ]
         );
     }
 

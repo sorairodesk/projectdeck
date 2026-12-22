@@ -90,6 +90,9 @@ pub struct IdeaMaterial {
     pub body: String,
     /// Deck の名義のコメント（古い順、新しい方から決まった数まで）。外の人のコメントは入れない。
     pub comments: Vec<String>,
+    /// 読んだ範囲が外の人のコメントで埋まり、Deck の名義のコメントが1つも見えなかった。範囲の外に利用者の
+    /// 答えがあるかもしれないので、前の判定があれば読み直さない。
+    pub crowded: bool,
     /// この Issue に触れた、同じリポジトリのマージ済みの PR（番号と題）。
     pub merged_prs: Vec<(u32, String)>,
 }

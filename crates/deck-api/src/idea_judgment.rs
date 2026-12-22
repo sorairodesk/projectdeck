@@ -41,10 +41,14 @@ pub struct StartIdeaJudgmentRequest {
 pub const IDEA_ANSWER_MAX_CHARS: usize = 2000;
 
 /// `POST /v2/idea-judgments/answers` の本文。利用者の答えを、問いを添えて Issue のコメントに書く。
-/// 要相談でない Idea と、もう Idea の列にない Track には `Conflict`。列は変えない。答えは次の判定の材料になる。
+/// 要相談でない Idea、もう答えた Idea、保留中の Idea、もう Idea の列にない Track と、問いが替わっていた
+/// ときは `Conflict`。列は変えない。答えは次の判定の材料になる。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AnswerIdeaRequest {
     pub track: TrackId,
+    /// 利用者が見て答えた問い（[`IdeaJudgment::asked`]）。今の問いと違えば書かない（読み直しで替わった問いに、
+    /// 前の問いへの答えを付けないため）。
+    pub question: String,
     /// 選んだ選択肢の文か、自由に書いた文。両方なら続けて入れる。
     pub answer: String,
     pub idempotency_key: IdempotencyKey,
@@ -107,6 +111,13 @@ pub struct IdeaJudgment {
     pub model: Option<String>,
 }
 
+impl IdeaJudgment {
+    /// 利用者に答えてもらう問い。要相談なのに問いがなければ、理由を問いとして出す。要相談でなければ `None`。
+    pub fn asked(&self) -> Option<&str> {
+        (self.verdict == IdeaVerdict::Ask).then(|| self.question.as_deref().unwrap_or(&self.reason))
+    }
+}
+
 /// Idea の列の Track 1つと、その判定。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct IdeaJudgmentRow {
@@ -140,9 +151,16 @@ pub struct IdeaJudgmentRun {
     pub unchanged: u32,
     /// 使った費用の目安（100万分の1ドル）。
     pub cost_micro_usd: i64,
+    /// 時間切れなどで、使った費用が分からない回の数（`cost_micro_usd` に入っていない）。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub uncosted: u32,
     /// 途中で止まった理由。付いた判定は残り、もう一度始めると残りだけを読む。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl IdeaJudgmentRun {

@@ -15,7 +15,7 @@ use crate::{CommandRunner, IdeaMaterial, IdeaMaterialSource, SourceError};
 /// 1回の問い合わせで読む Issue の数。
 const BATCH: usize = 25;
 /// Issue 1つで読む、新しい方からのコメントの数。
-const COMMENTS: u32 = 20;
+const COMMENTS: u32 = 50;
 /// Issue 1つで読む、新しい方からの「触れた」記録の数。
 const REFERENCES: u32 = 40;
 
@@ -54,9 +54,10 @@ struct IssueNode {
     timeline_items: Nodes<Reference>,
 }
 
+/// 要素は `null` で返ることがあり得る。1つのために束の全部を読めなくしない。
 #[derive(Debug, Deserialize)]
 struct Nodes<T> {
-    nodes: Vec<T>,
+    nodes: Vec<Option<T>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,10 +99,12 @@ fn materials(data: Data, repo: &RepoRef) -> HashMap<u32, IdeaMaterial> {
         .filter_map(|(alias, issue)| {
             let number = alias.strip_prefix('i')?.parse().ok()?;
             let issue = issue?;
-            let comments = issue
+            let full = issue.comments.nodes.len() >= COMMENTS as usize;
+            let comments: Vec<String> = issue
                 .comments
                 .nodes
                 .into_iter()
+                .flatten()
                 .filter(|comment| {
                     comment
                         .author
@@ -114,6 +117,7 @@ fn materials(data: Data, repo: &RepoRef) -> HashMap<u32, IdeaMaterial> {
                 .timeline_items
                 .nodes
                 .into_iter()
+                .flatten()
                 .filter_map(|reference| reference.source)
                 .filter(|pr| {
                     pr.merged
@@ -130,6 +134,7 @@ fn materials(data: Data, repo: &RepoRef) -> HashMap<u32, IdeaMaterial> {
                 number,
                 IdeaMaterial {
                     body: issue.body,
+                    crowded: full && comments.is_empty(),
                     comments,
                     merged_prs,
                 },
@@ -188,7 +193,7 @@ mod tests {
                     "timelineItems": {"nodes": [
                         pr(9, true, "O/R"), pr(8, true, "o/r"), pr(9, true, "o/r"),
                         pr(7, false, "o/r"), pr(6, true, "x/y"),
-                        {"source": {}}, {},
+                        {"source": {}}, {}, null,
                     ]},
                 },
                 "i4": null,
@@ -208,9 +213,29 @@ mod tests {
             IdeaMaterial {
                 body: "本文".into(),
                 comments: vec!["決めたこと".into()],
+                crowded: false,
                 merged_prs: vec![(8, "PR 8".into()), (9, "PR 9".into())],
             }
         );
+    }
+
+    #[test]
+    fn a_window_full_of_outside_comments_is_told_apart_from_having_no_answer() {
+        let outside = |n: u32| {
+            let one = serde_json::json!({"author": {"login": "someone"}, "body": "外の人"});
+            vec![one; n as usize]
+        };
+        let crowded = |nodes: Vec<serde_json::Value>| {
+            let data = serde_json::json!({"viewer": {"login": "deck"}, "repository": {"i3": {
+                "body": "本文", "comments": {"nodes": nodes}, "timelineItems": {"nodes": []},
+            }}});
+            materials(serde_json::from_value(data).unwrap(), &repo())[&3].crowded
+        };
+        assert!(crowded(outside(COMMENTS)));
+        assert!(!crowded(outside(COMMENTS - 1)));
+        let mut seen = outside(COMMENTS - 1);
+        seen.push(serde_json::json!({"author": {"login": "deck"}, "body": "答え"}));
+        assert!(!crowded(seen));
     }
 
     #[test]

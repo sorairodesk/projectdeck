@@ -7,21 +7,25 @@
 //! - **材料：** Issue の本文・Deck の名義のコメント・マージ済みの PR を先にまとめて読み（AI には調べさせない）、
 //!   題と合わせた指紋が前の判定と同じ Idea は読ませない。保留中の Idea と、Issue のない Idea は対象に
 //!   しない。
-//! - **判定役：** [`deck_agent::IdeaJudge`]。[`BATCH`] 件ずつ順に渡し、1回ごとに保存する。失敗したらそこで
-//!   止める（利用の枠が切れたときに、残りも続けて失敗させない）。もう一度始めると残りだけを読む。
+//! - **判定役：** [`deck_agent::IdeaJudge`]。[`BATCH`] 件ずつ順に渡し、1回ごとに保存する。1回の失敗では次の
+//!   回へ進み（読めない答えを返す Idea が1件あっても、後ろの Idea を止めない）、続けて2回失敗したら止める
+//!   （利用の枠が切れたときに、残りも続けて失敗させない）。もう一度始めると残りだけを読む。
 //! - **置き場：** `<data_dir>/idea-judgments.json`。使い捨ての `claude` はターンの記録を残さないので、使った
 //!   費用もここに残し、費用の台帳（[`super::costs`]）が足して数える。
-//! - **要相談への答え：** 利用者の答えを、問いを添えて Issue のコメントに書く。コメントが増えると指紋が
-//!   変わるので、次の判定は答えを読んだものになる。
+//! - **要相談への答え：** 利用者の答えを、問いを添えて Issue のコメントに書く。1つの問いに1回だけで、利用者の
+//!   見ていた問いが今の問いと違えば書かない。コメントが増えると指紋が変わるので、次の判定は答えを読んだものに
+//!   なる。判定の途中で届いた答えは、その答えを読まずに付いた判定では消さない。
+//! - **AI の文：** 公開のコメントに載り得る（問い、選んだ選択肢、見送りの理由の下書き）ので、受けたときに
+//!   人への呼びかけとリンクの形を崩す（[`plain`]）。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use deck_agent::{AgentError, IdeaJudge, IdeaToJudge};
+use deck_agent::{IdeaJudge, IdeaToJudge};
 use deck_api::{
     AnswerIdeaRequest, ApiError, Column, GitHubItem, IDEA_ANSWER_MAX_CHARS, IdeaAnswer,
-    IdeaJudgment, IdeaJudgmentList, IdeaJudgmentRow, IdeaJudgmentRun, IdeaVerdict, ProjectId,
+    IdeaJudgment, IdeaJudgmentList, IdeaJudgmentRow, IdeaJudgmentRun, ProjectId,
     StartIdeaJudgmentRequest, Timestamp, Track, TrackId, TrackItem, Usage, idea_judgment_paths,
 };
 use deck_sources::{IdeaMaterial, IdeaMaterialSource};
@@ -187,6 +191,16 @@ struct Ready {
     target: Target,
     idea: IdeaToJudge,
     fingerprint: String,
+    /// 材料を読む前に、もう答えが付いていた。あとから付いた答えと見分ける。
+    answered: bool,
+}
+
+/// 判定役を1回動かした結果。
+struct Judged {
+    /// 判定の付いた Idea の数。
+    judged: usize,
+    /// 回ごと失敗した理由。
+    failure: Option<String>,
 }
 
 /// 1回の終わりを必ず残す。スレッドが途中で落ちても「進んでいる」のまま残さない（残すと、起動し直すまで
@@ -278,6 +292,7 @@ impl Service {
                         done: 0,
                         unchanged: 0,
                         cost_micro_usd: 0,
+                        uncosted: 0,
                         error: None,
                     },
                 );
@@ -308,9 +323,10 @@ impl Service {
             )));
         }
         let print = format!(
-            "{} {} {text}",
+            "{} {} {:?} {text}",
             idea_judgment_paths::IDEA_JUDGMENT_ANSWERS,
-            request.track.0
+            request.track.0,
+            request.question
         );
         // 保留・見送りと同じ列で1件ずつ書く（二度押しで同じコメントを2つ書かない）。
         let _one_at_a_time = lock(&self.triage);
@@ -320,23 +336,37 @@ impl Service {
             if track.column != Column::Idea {
                 return Err(conflict("もう Idea の列にないので、答えは書かない"));
             }
+            let held = super::tracks::card_idea(track, &state.works, self.clock.now())
+                .is_some_and(|idea| idea.held_until.is_some());
+            if held {
+                return Err(conflict(
+                    "この Idea は保留中なので、答えは書かない（書くと保留が解ける）",
+                ));
+            }
             let item = linked_issues(track).into_iter().next().ok_or_else(|| {
                 invalid("この Idea には Issue がつながっていないので、答えを書けない")
             })?;
-            let question = lock(&self.idea_judgments)
-                .record(&request.track)
-                .filter(|record| record.judgment.verdict == IdeaVerdict::Ask)
-                .map(|record| {
-                    let judgment = &record.judgment;
-                    judgment
-                        .question
-                        .clone()
-                        .unwrap_or_else(|| judgment.reason.clone())
-                })
-                .ok_or_else(|| conflict("この Idea は要相談ではない"))?;
+            {
+                let judgments = lock(&self.idea_judgments);
+                let record = judgments.record(&request.track);
+                let asked = record
+                    .and_then(|record| record.judgment.asked())
+                    .ok_or_else(|| conflict("この Idea は要相談ではない"))?;
+                if asked != request.question {
+                    return Err(conflict(
+                        "問いが新しい判定で替わったので、答えは書かない。今の問いを見て選び直す",
+                    ));
+                }
+                if record.is_some_and(|record| record.answer.is_some()) {
+                    return Err(conflict(
+                        "この問いにはもう答えてある。直すときは Issue に書く",
+                    ));
+                }
+            }
+            let comment = answer_comment(&request.question, text);
             let posted = self
                 .issues
-                .comment(item.repo(), item.number(), &answer_comment(&question, text))
+                .comment(item.repo(), item.number(), &comment)
                 .map_err(upstream)?;
             Ok((
                 IdeaAnswer {
@@ -349,7 +379,10 @@ impl Service {
         })?;
         let mut judgments = lock(&self.idea_judgments);
         let mut next = judgments.kept.clone();
-        if let Some(record) = next.judgments.iter_mut().find(|r| r.track == request.track) {
+        // 書いている間に問いが替わっていたら、新しい問いには付けない（コメントは残り、次の判定が読む）。
+        if let Some(record) = next.judgments.iter_mut().find(|r| {
+            r.track == request.track && r.judgment.asked() == Some(request.question.as_str())
+        }) {
             record.answer = Some(answer.clone());
             // コメントは書けている。印を残せないだけなら、次の判定が Issue から答えを読む。
             if let Err(error) = judgments.save(next) {
@@ -404,6 +437,13 @@ impl Service {
         others: &[String],
     ) -> Result<(), String> {
         let judging = self.idea_judging.get().ok_or("判定役がない")?;
+        let answered: HashSet<TrackId> = lock(&self.idea_judgments)
+            .kept
+            .judgments
+            .iter()
+            .filter(|r| r.answer.is_some())
+            .map(|r| r.track.clone())
+            .collect();
         let titles: Vec<(TrackId, String)> = targets
             .iter()
             .map(|t| {
@@ -426,14 +466,17 @@ impl Service {
                 continue;
             }
             let fingerprint = fingerprint(&target.title, &read);
+            // 利用者の答えが範囲の外に押し出されたかもしれないときは、前の判定を残す（同じことを聞き直さない）。
+            let crowded = read.iter().any(|material| material.crowded);
             let known = lock(&self.idea_judgments)
                 .record(&target.track)
-                .is_some_and(|r| r.fingerprint == fingerprint);
+                .is_some_and(|r| crowded || r.fingerprint == fingerprint);
             if known {
                 same.push(target);
             } else {
                 let idea = to_judge(&target, &read);
                 ready.push(Ready {
+                    answered: answered.contains(&target.track),
                     target,
                     idea,
                     fingerprint,
@@ -446,7 +489,9 @@ impl Service {
             run.unchanged = count(same.len());
         });
 
-        let mut missed = 0;
+        let mut done = 0;
+        let mut failure: Option<String> = None;
+        let mut failed_last = false;
         for batch in ready.chunks(BATCH) {
             if self.draining() || self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(
@@ -465,14 +510,23 @@ impl Service {
                 )
                 .take(OTHERS)
                 .collect();
-            missed += self.judge_batch(judging, project, batch, &around)?;
+            let judged = self.judge_batch(judging, project, batch, &around)?;
+            done += judged.judged;
+            let failed = judged.failure.is_some();
+            failure = judged.failure.or(failure);
+            if failed && failed_last {
+                break;
+            }
+            failed_last = failed;
         }
         let mut left = Vec::new();
         if unread > 0 {
             left.push(format!("{unread} 件は Issue を読めなかった"));
         }
+        let missed = ready.len() - done;
         if missed > 0 {
-            left.push(format!("{missed} 件は答えが返らなかった"));
+            let why = failure.map_or(String::new(), |reason| format!("（{reason}）"));
+            left.push(format!("{missed} 件は答えが返らなかった{why}"));
         }
         if left.is_empty() {
             Ok(())
@@ -484,14 +538,14 @@ impl Service {
         }
     }
 
-    /// 1回分を判定して残す。答えの返らなかった数を返す。
+    /// 1回分を判定して残す。判定役の失敗は [`Judged::failure`] に入れ、残せない失敗だけを `Err` にする。
     fn judge_batch(
         &self,
         judging: &IdeaJudging,
         project: &ProjectId,
         batch: &[Ready],
         others: &[String],
-    ) -> Result<usize, String> {
+    ) -> Result<Judged, String> {
         let ideas: Vec<IdeaToJudge> = batch
             .iter()
             .enumerate()
@@ -513,9 +567,9 @@ impl Service {
                     track: ready.target.track.clone(),
                     judgment: IdeaJudgment {
                         verdict: answer.verdict,
-                        reason: answer.reason.clone(),
-                        question: answer.question.clone(),
-                        options: answer.options.clone(),
+                        reason: plain(&answer.reason),
+                        question: answer.question.as_deref().map(plain),
+                        options: answer.options.iter().map(|o| plain(o)).collect(),
                         at,
                         model: reply.model.clone(),
                     },
@@ -533,11 +587,21 @@ impl Service {
             model: reply.model,
             usage,
         });
+        let uncosted = u32::from(cost.is_none());
         let spent = cost.as_ref().map_or(0, |c| micro_usd(c.usage.cost_usd));
         {
             let mut judgments = lock(&self.idea_judgments);
             let mut next = judgments.kept.clone();
             next.costs.extend(cost);
+            // 判定を始めたあとに付いた答えは、この判定が読んでいない。前の問いと答えを残し、次に読み直す。
+            let late: HashSet<TrackId> = batch
+                .iter()
+                .filter(|ready| !ready.answered)
+                .filter_map(|ready| judgments.record(&ready.target.track))
+                .filter(|record| record.answer.is_some())
+                .map(|record| record.track.clone())
+                .collect();
+            judged.retain(|record| !late.contains(&record.track));
             let replaced: HashSet<&TrackId> = judged.iter().map(|r| &r.track).collect();
             next.judgments.retain(|r| !replaced.contains(&r.track));
             next.judgments.extend(judged);
@@ -546,12 +610,12 @@ impl Service {
         self.update_judge_run(project, |run| {
             run.done = run.done.saturating_add(count(count_judged));
             run.cost_micro_usd = run.cost_micro_usd.saturating_add(spent);
+            run.uncosted = run.uncosted.saturating_add(uncosted);
         });
-        match reply.judged {
-            Ok(_) => Ok(batch.len() - count_judged),
-            Err(AgentError::Draft(reason)) => Err(format!("判定が止まった：{reason}")),
-            Err(error) => Err(format!("判定が止まった：{error}")),
-        }
+        Ok(Judged {
+            judged: count_judged,
+            failure: reply.judged.err().map(|error| error.to_string()),
+        })
     }
 
     /// つないだ Issue の材料。リポジトリごとにまとめて読む。
@@ -593,8 +657,10 @@ impl Service {
         let mut changed = false;
         for target in same {
             if let Some(record) = next.judgments.iter_mut().find(|r| r.track == target.track)
-                && record.issue_updated_at != target.issue_updated_at
+                && (record.issue_updated_at != target.issue_updated_at
+                    || record.title != target.title)
             {
+                record.title = target.title.clone();
                 record.issue_updated_at = target.issue_updated_at;
                 changed = true;
             }
@@ -707,9 +773,17 @@ fn to_judge(target: &Target, materials: &[&IdeaMaterial]) -> IdeaToJudge {
     }
 }
 
-/// 答えのコメント。問いは AI が書いた文なので、人への呼びかけ（`@名前`）が通知にならないようにする。
+/// AI の書いた文を1行にし、公開のコメントに載っても、人への呼びかけ（`@名前`）が通知にならず、文字に隠した
+/// リンクや画像にならないようにする。
+fn plain(text: &str) -> String {
+    text.replace('@', "＠")
+        .replace(['\n', '\r'], " ")
+        .replace("](", "] (")
+        .replace("][", "] [")
+}
+
+/// 答えのコメント。問いは受けたときに [`plain`] を通してある。
 fn answer_comment(question: &str, answer: &str) -> String {
-    let question = question.replace('@', "＠").replace(['\n', '\r'], " ");
     format!("要相談への答え（利用者が Deck で記入）\n\n> {question}\n\n{answer}")
 }
 
@@ -755,10 +829,10 @@ mod tests {
     }
 
     #[test]
-    fn the_answer_comment_quotes_the_question_without_calling_anyone() {
+    fn text_from_the_judge_calls_no_one_and_hides_no_link() {
         assert_eq!(
-            answer_comment("@someone に\n聞く？", "聞かない"),
-            "要相談への答え（利用者が Deck で記入）\n\n> ＠someone に 聞く？\n\n聞かない"
+            plain("@someone に\n[聞く](https://example.com)？ ![絵][1]"),
+            "＠someone に [聞く] (https://example.com)？ ![絵] [1]"
         );
     }
 
