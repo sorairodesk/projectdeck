@@ -429,6 +429,9 @@ pub struct CardSessions {
     pub work: Option<String>,
     /// 相談・壁打ち用の会話のセッション。
     pub chat: Option<String>,
+    /// `work` の画面を「アプリを見る」（作っているアプリ、#102）で開く。その画面にアプリの欄が出るとき
+    /// （Deck が持つ作業用のセッションで、この Track のもの）だけ。
+    pub app: Option<String>,
     /// 作業のセッションを、再起動のあと Deck がどう扱ったか（#491）。扱いの記録がないとき、扱いが
     /// 1日より前のとき、扱いのあとそのセッションが発言したときは `None`
     /// （[`crate::agent_list::shown_restart`]）。
@@ -1167,10 +1170,19 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
     let restart = work.and_then(|(_, _, session)| {
         crate::agent_list::shown_restart(session, &snapshot.said, now).cloned()
     });
+    let app = work
+        .filter(|(_, id, session)| {
+            session.role == Some(SessionRole::Work)
+                && session.ownership.accepts_send()
+                && crate::preview::track_of(&snapshot.bindings, &snapshot.tracks, id).as_ref()
+                    == Some(&card.track.id)
+        })
+        .map(|(_, id, _)| route::session_app_href(id));
     let href = |found: Option<(_, &SessionId, _)>| found.map(|(_, id, _)| route::session_href(id));
     CardSessions {
         work: href(work),
         chat: href(chat),
+        app,
         restart,
     }
 }
@@ -3079,6 +3091,7 @@ mod tests {
             CardSessions {
                 work: None,
                 chat: Some(route::session_href(&SessionId("chat".into()))),
+                app: None,
                 restart: None,
             }
         );
@@ -3093,6 +3106,7 @@ mod tests {
             CardSessions {
                 work: Some(route::session_href(&SessionId("imported".into()))),
                 chat: None,
+                app: None,
                 restart: None,
             }
         );
@@ -3112,6 +3126,55 @@ mod tests {
             sessions(&state).work,
             Some(route::session_href(&SessionId("newer".into())))
         );
+    }
+
+    /// アプリの入口（#102）は、開いた画面にアプリの欄が出るときだけ出す。
+    #[test]
+    fn a_card_links_to_the_app_only_when_its_session_can_show_it() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.tracks = vec![
+            track(
+                "t",
+                "p",
+                Column::InProgress,
+                vec![TrackItem::Issue(item(1))],
+            ),
+            track("other", "p", Column::InProgress, vec![]),
+        ];
+        let app = |state: &StateSnapshot| {
+            board_cards(state, "p", Column::InProgress, at(), true)
+                .iter()
+                .find(|card| card.id == "t")
+                .unwrap()
+                .sessions
+                .app
+                .clone()
+        };
+        let mut work = session("w", Some(SessionRole::Work));
+        work.ownership =
+            serde_json::from_value(serde_json::json!({ "kind": "owned", "data": { "pid": 1 } }))
+                .unwrap();
+        state.sessions = vec![work];
+        let bind = |target| WorkBinding {
+            target,
+            session: SessionId("w".into()),
+        };
+        state.bindings = vec![bind(BindingTarget::Work(work_ref("p", 1)))];
+        let href = Some(route::session_app_href(&SessionId("w".into())));
+        assert_eq!(app(&state), href);
+
+        // 別の Track に直接つないだセッションは、開くとその Track のアプリになる。
+        state
+            .bindings
+            .push(bind(BindingTarget::Track(TrackId("other".into()))));
+        assert_eq!(app(&state), None);
+        state.bindings.pop();
+
+        // 観測しているだけのセッションと、役割の分からないセッションの画面には、アプリの欄がない。
+        state.sessions[0].role = None;
+        assert_eq!(app(&state), None);
+        state.sessions = vec![session("w", Some(SessionRole::Work))];
+        assert_eq!(app(&state), None);
     }
 
     /// 再起動のあとの扱い（#491）は、カードが開く作業のセッションの分を、1日以内で、そのあと

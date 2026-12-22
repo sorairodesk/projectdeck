@@ -9,6 +9,7 @@ a.work-body:hover { text-decoration: none; }
 .work-title { font-size: var(--text-md); color: var(--ink); overflow-wrap: anywhere; line-height: var(--leading-tight); }
 .entries {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-4);
   min-width: 0;
