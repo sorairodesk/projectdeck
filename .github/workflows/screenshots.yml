@@ -66,7 +66,6 @@ jobs:
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/shots.mjs target/a11y-web http://127.0.0.1:18767 target/screenshots
       - name: 画像を記録に書き出す
-        if: ${{ inputs.print }}
         run: |
           for file in target/screenshots/*.png; do
             echo "::group::$(basename "$file")"
