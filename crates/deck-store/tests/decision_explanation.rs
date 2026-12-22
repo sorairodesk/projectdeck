@@ -363,6 +363,29 @@ fn the_last_scope_change_is_absent_without_a_change_or_a_table() {
     assert_eq!(previous.decision_scopes_changed_rev().unwrap(), None);
 }
 
+/// 説明パックの移行の前の版で作った保存先は、表がなくても今までどおり読み書きできる。
+#[test]
+fn a_store_from_before_the_migration_reads_and_writes_without_the_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let mut store = SqliteStore::create_up_to_version(location, BEFORE_EXPLANATION).unwrap();
+    store
+        .commit(at(1), vec![DeckEvent::AttentionOpened(item("a1"))])
+        .unwrap();
+    store.commit(at(2), vec![choose("a1", 0)]).unwrap();
+    assert_eq!(
+        store.attention(&aid("a1")).unwrap().status,
+        AttentionStatus::Answered
+    );
+    assert!(store.decision_explained(&[aid("a1")]).unwrap().is_empty());
+    assert_eq!(store.decision_closure_cause_of(&aid("a1")).unwrap(), None);
+    assert!(store.pending_answer_deliveries().unwrap().is_empty());
+    store.mark_answer_delivered(&aid("a1"), at(3)).unwrap();
+}
+
 #[test]
 fn closures_outside_the_scope_stay_untouched_and_write_no_auxiliary_rows() {
     let mut f = fixture();
@@ -1255,6 +1278,23 @@ mod strict {
         write.events.push(choose("old", 0));
         f.store.write(at(4), write).unwrap();
         assert_eq!(f.count("decision_scope_enrollments"), 1);
+    }
+
+    /// 移行済みの保存先で登録の表が欠けていたら、対象外と見なさずエラーにする（読み出しも書き込みも）。
+    #[test]
+    fn a_migrated_store_missing_the_enrollment_table_reports_an_error() {
+        let mut f = fixture();
+        let g = enable(&mut f, 0).generation;
+        f.store.write(at(2), enrolling("a1", g)).unwrap();
+        assert_eq!(f.store.decision_explained(&[aid("a1")]).unwrap().len(), 1);
+        f.raw()
+            .execute_batch("DROP TABLE decision_scope_enrollments")
+            .unwrap();
+        let explained = f.store.decision_explained(&[aid("a1")]);
+        assert!(matches!(explained, Err(StoreError::Io(_))), "{explained:?}");
+        let closed = f.store.commit(at(3), vec![choose("a1", 0)]);
+        assert!(matches!(closed, Err(StoreError::Io(_))), "{closed:?}");
+        assert_eq!(f.status("a1"), AttentionStatus::Open);
     }
 
     #[test]

@@ -587,13 +587,20 @@ mod strict {
     /// 画面に状態を取り直させる（印は一覧の道で付く）。
     #[tokio::test(flavor = "multi_thread")]
     async fn an_opened_event_whose_mark_cannot_be_decided_is_replaced_by_a_gap() {
+        // パックの表が欠けたときと、登録の表が欠けたとき（対象外と見なさない）。
+        for table in ["decision_explanation_packs", "decision_scope_enrollments"] {
+            the_opened_event_becomes_a_gap_without(table).await;
+        }
+    }
+
+    async fn the_opened_event_becomes_a_gap_without(table: &str) {
         let f = fixture().await;
         enable(&f).await;
         let since = f.h.service.rev().0;
         let id = f.ask("印を確かめられない問い").await;
-        // 印の照会だけが失敗するように、パックの表を壊す（製品コードには仕掛けを足さない）。
+        // 印の照会が失敗するように、表を壊す（製品コードには仕掛けを足さない）。
         f.raw()
-            .execute_batch("DROP TABLE decision_explanation_packs")
+            .execute_batch(&format!("DROP TABLE {table}"))
             .unwrap();
         let mut events =
             f.h.get(&format!("/v2/events?since={since}"))
@@ -604,7 +611,7 @@ mod strict {
             let envelope = envelope(&text);
             match envelope.event {
                 DeckEvent::AttentionOpened(item) if item.id == id => {
-                    panic!("印を付けられない質問が、普通の質問として届いた")
+                    panic!("{table}: 印を付けられない質問が、普通の質問として届いた")
                 }
                 DeckEvent::Gap(gap) => {
                     assert!(

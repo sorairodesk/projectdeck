@@ -160,14 +160,14 @@ pub(super) struct Plan {
     pack: Option<PackPlan>,
 }
 
-/// V42 の表がある保存先か。`create_up_to_version` で作る旧い版の保存先（旧版の挙動を確かめる試験）には
-/// 説明パックの表がないので、その書込みでは何も検査・保存しない。
+/// 説明パックの移行を済ませた保存先か。`create_up_to_version` で作る旧い版の保存先（旧版の挙動を確かめる
+/// 試験）には説明パックの表がないので、その書込みでは何も検査・保存しない。
+///
+/// 表の有無では決めない。移行済みなのに表が欠けた保存先を「対象外」と見なすと、正式対象の判断待ちが
+/// 普通の質問として出るので、続く問い合わせを失敗させてエラーにする。
 fn schema_ready(c: &Connection) -> Result<bool, StoreError> {
-    Ok(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decision_scope_enrollments')",
-        [],
-        |row| row.get(0),
-    )?)
+    let version: u32 = c.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    Ok(version >= super::schema::DECISION_EXPLANATION_VERSION)
 }
 
 pub(super) fn plan(
