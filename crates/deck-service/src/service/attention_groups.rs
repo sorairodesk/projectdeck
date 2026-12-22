@@ -14,17 +14,20 @@
 //! どの道の答えでも同じ。
 //!
 //! 見ないもの：権限の確認と、Deck が自分で出した問い（同じ文で別の相手のことを聞く）、違う企画どうし
-//! （全体の bot の質問は、全体の bot の質問とだけ比べる）、//! 取り下げ、リスクの段階の設定の答え、正式パック（#246）の対象と出さないセッションの質問（中身をほかへ
-//! 写さない）。似ていても、名前（英字の語・数字・かぎ括弧の中）が互いに違う問いと、前提（`premise`）の
-//! `key=value` が違う問いは、別のことを聞いていると見る（[`same_question`]）。
+//! （全体の bot の質問は、全体の bot の質問とだけ比べ、企画の分からない質問は比べない。[`Scope`]）、同じ相手が
+//! 前の答えを受け取ったあとで聞き直したもの（[`asked_again`]）、取り下げ、リスクの段階の設定の答え、
+//! 正式パック（#246）の対象と出さないセッションの質問（中身をほかへ写さない）。似ていても、名指しして
+//! いるもの（[`names`]）が互いに違う問いと、前提（`premise`）の `key=value` が違う問いは、別のことを聞いて
+//! いると見る（[`same_question`]）。見落とすことはあるが、違う問いで聞くよりよい。
 //!
 //! 「違う答え」は、選んだ案の文が違い、しかも片方の選んだ案がもう片方でも選べたとき（[`compare`]）。選択肢の
 //! 並びや、添えた直しの違いでは食い違いにしない。選択肢が違ってどちらの案も相手になければ、比べられない。
+//! 文章の答えが、もう片方の答えに言葉を足しただけのとき（「30日」と「30日でお願いします」）も同じ。
 //!
 //! ## 一度だけ聞く
 //!
 //! 同じ組では1つしか開かない。組にあとから加わった答えは、記録に足すだけにする。「別の問い」と答えた組は、
-//! 日がたっても聞かない。画面で組から外して答えたものも、別の問いとして扱う。企画ごとに、24時間で
+//! 日がたっても聞かない。まとめて送ったときに画面で組から外していたものも、別の問いとして扱う。企画ごとに、24時間で
 //! [`DAILY_MAX`] 件まで開き、超えた分は記録だけにする。
 //!
 //! ## 決まったあと
@@ -86,9 +89,12 @@ struct Conflict {
     earlier: Vec<AttentionId>,
     /// 後の答えの質問。先頭が並べた1件で、ほかは同じ答えのもの。
     later: Vec<AttentionId>,
-    /// 組にあとから加わった、どちらの側とも言えないもの。
+    /// 聞いているあいだに加わった、どちらの側とも言えないもの。そろえると決まったら、これにも知らせる。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     others: Vec<AttentionId>,
+    /// 決まったあとに加わったもの。決まったことを知ったうえの答えかもしれないので、知らせない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    after: Vec<AttentionId>,
     /// 決まったことを、頼んだ先に知らせ終えたか。
     #[serde(default)]
     told: bool,
@@ -96,7 +102,7 @@ struct Conflict {
 
 impl Conflict {
     fn has(&self, id: &AttentionId) -> bool {
-        [&self.earlier, &self.later, &self.others]
+        [&self.earlier, &self.later, &self.others, &self.after]
             .into_iter()
             .any(|side| side.contains(id))
     }
@@ -113,7 +119,7 @@ struct GroupsFile {
     conflicts: Vec<Conflict>,
 }
 
-/// 組の記録。持ったままほかのロックを取らない。
+/// 組の記録。`runtime`・`inner` のあとに取り、持ったままほかのロックを取らない。
 #[derive(Debug, Default)]
 pub(crate) struct AttentionGroups {
     path: Option<PathBuf>,
@@ -200,15 +206,37 @@ fn question(item: &AttentionItem) -> &str {
         .map_or(ask, |(question, _)| question)
 }
 
-/// 問いが名指ししているもの：英字と数字の語と、かぎ括弧の中。日本語を含まない問いでは、ふつうの語と
-/// 見分けられないので、数字を含む語だけ。
+/// 何を選ぶかを尋ねるだけの、1文字の漢字（「どちらを使いますか」「どれを選びますか」）。
+const ASKING: &str = "使選決採取進言思良";
+
+fn is_kanji(c: char) -> bool {
+    matches!(c, '々' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
+}
+
+fn is_katakana(c: char) -> bool {
+    matches!(c, 'ァ'..='ヺ' | 'ー')
+}
+
+/// 問いが名指ししているもの：英字と数字の語、カタカナの続き、漢字の続き、かぎ括弧の中。日本語を含まない
+/// 問いでは、ふつうの語と見分けられないので、数字を含む語だけ。
 fn names(question: &str) -> BTreeSet<String> {
+    // 全角の英数字と記号は半角にそろえる。
+    let question: String = question
+        .chars()
+        .map(|c| match c {
+            '！'..='～' => char::from_u32(u32::from(c) - 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .collect();
     let japanese = question
         .chars()
         .any(|c| !c.is_ascii() && c.is_alphanumeric());
-    let words = question
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|word| !word.is_empty())
+    let runs = |of: fn(char) -> bool| {
+        question
+            .split(move |c: char| !of(c))
+            .filter(|run| !run.is_empty())
+    };
+    let words = runs(|c| c.is_ascii_alphanumeric())
         .filter(|word| japanese || word.contains(|c: char| c.is_ascii_digit()))
         .map(str::to_ascii_lowercase);
     let quoted = question
@@ -217,12 +245,46 @@ fn names(question: &str) -> BTreeSet<String> {
         .filter_map(|rest| rest.split(['」', '』']).next())
         .map(normalize)
         .filter(|name| !name.is_empty());
-    words.chain(quoted).collect()
+    let japanese_runs = runs(is_katakana)
+        .chain(runs(is_kanji))
+        .filter(|run| !(run.chars().count() == 1 && ASKING.contains(run)))
+        .map(str::to_owned);
+    words.chain(quoted).chain(japanese_runs).collect()
+}
+
+/// `name` が、もう片方の問いの名前 `others` の言い方の違いで説明できるか。漢字とカタカナの語は、相手の語の
+/// 一部か、相手の語をつないだもの（「検索機能」と「検索の機能」）でもよい。
+fn covered(name: &str, others: &BTreeSet<String>) -> bool {
+    let loose = |name: &str| name.chars().all(|c| is_kanji(c) || is_katakana(c));
+    if others.contains(name) {
+        return true;
+    }
+    if !loose(name) {
+        return false;
+    }
+    let mut parts: Vec<&String> = others.iter().filter(|other| loose(other)).collect();
+    if parts.iter().any(|other| other.contains(name)) {
+        return true;
+    }
+    // 長い語から順に抜いて、何も残らなければつないだもの。
+    parts.sort_unstable_by_key(|part| std::cmp::Reverse(part.len()));
+    let rest = parts.into_iter().fold(name.to_owned(), |rest, part| {
+        rest.replace(part.as_str(), " ")
+    });
+    rest.trim().is_empty()
+}
+
+/// 打ち消しの問い（「〜しないようにしますか」）か。同じ「はい」でも、逆の意味になる。
+fn negated(question: &str) -> bool {
+    ["ない", "ません"]
+        .iter()
+        .any(|word| question.contains(word))
 }
 
 /// 同じことを聞いているか。画面の組と同じ見分けに、名指ししているものと前提の確かめを足す。画面は
 /// 「似ている」と見せるだけだが、ここは判断待ちを開くので、「PR 1 を入れるか」と「PR 2 を入れるか」の
-/// ような並びを食い違いにしない。片方だけが詳しく書いているのは、同じ問いのうちとする。
+/// ような並びを食い違いにしない。互いに相手にない名前があれば別の問いで、片方だけが詳しく書いているのは、
+/// 同じ問いのうちとする。
 fn same_question(a: &AttentionItem, b: &AttentionItem) -> bool {
     let bare = |item: &AttentionItem| AttentionItem {
         ask: question(item).to_owned(),
@@ -233,7 +295,11 @@ fn same_question(a: &AttentionItem, b: &AttentionItem) -> bool {
         return false;
     }
     let (names_a, names_b) = (names(&a.ask), names(&b.ask));
-    if !names_a.is_subset(&names_b) && !names_b.is_subset(&names_a) {
+    let within = |from: &BTreeSet<String>, to| from.iter().all(|name: &String| covered(name, to));
+    if !within(&names_a, &names_b) && !within(&names_b, &names_a) {
+        return false;
+    }
+    if negated(&a.ask) != negated(&b.ask) {
         return false;
     }
     let premise = |item: &AttentionItem| {
@@ -251,8 +317,27 @@ fn same_question(a: &AttentionItem, b: &AttentionItem) -> bool {
 enum Compared {
     Same,
     Different,
-    /// 選択肢が違い、どちらの案も相手では選べなかった。
+    /// 選択肢が違い、どちらの案も相手では選べなかった。または、文章の答えが相手の答えに言葉を足しただけ。
     Unclear,
+}
+
+/// 答えの文を、空白・Markdown の囲み・終わりの句点を除いて小文字にしたもの（ほかの記号は意味があるので残す）。
+fn flat(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '*' | '`'))
+        .collect::<String>()
+        .trim_end_matches(['。', '.', '！', '!'])
+        .to_lowercase()
+}
+
+/// `long` が `short` に言葉を足しただけの答えか（「30日」と「30日でお願いします」、「OK」と「OK です」）。
+/// 数字や英字が続くだけのもの（「10」と「100」、「1」と「1.5」）は別の答え。
+fn extends(long: &str, short: &str) -> bool {
+    !short.is_empty()
+        && long
+            .strip_prefix(short)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|next| !next.is_ascii() || matches!(next, ',' | '('))
 }
 
 /// 似た質問への2つの答えを、案の文で比べる。
@@ -278,15 +363,18 @@ fn compare(a: &AttentionItem, b: &AttentionItem) -> Compared {
             AttentionAnswer::Text(text) if !item.options.is_empty() => {
                 Some(BTreeSet::from([key(&text.text)]))
             }
-            // 自由に答えた文は、空白と終わりの句点の違いだけを同じとみなす（記号の違いに意味があるため）。
-            AttentionAnswer::Text(text) => Some(BTreeSet::from([text
-                .text
-                .split_whitespace()
-                .collect::<String>()
-                .trim_end_matches(['。', '.', '！', '!'])
-                .to_lowercase()])),
+            AttentionAnswer::Text(text) => Some(BTreeSet::from([flat(&text.text)])),
             _ => None,
         }
+    };
+    // 答えの文（1つだけ選んだか、文章で答えたとき）と、文章か。
+    let said = |item: &AttentionItem| match item.answer.as_ref()? {
+        AttentionAnswer::Choice(choice) => match choice.indexes.as_slice() {
+            [index] => Some((flat(item.options.get(*index as usize)?), false)),
+            _ => None,
+        },
+        AttentionAnswer::Text(text) => Some((flat(&text.text), true)),
+        _ => None,
     };
     let offered = |item: &AttentionItem| -> BTreeSet<String> {
         item.options.iter().map(|o| key(o)).collect()
@@ -295,8 +383,16 @@ fn compare(a: &AttentionItem, b: &AttentionItem) -> Compared {
         return Compared::Unclear;
     };
     let (offered_a, offered_b) = (offered(a), offered(b));
+    let added = match (said(a), said(b)) {
+        (Some((a, wrote_a)), Some((b, wrote_b))) => {
+            (wrote_a && extends(&a, &b)) || (wrote_b && extends(&b, &a))
+        }
+        _ => false,
+    };
     if picked_a == picked_b {
         Compared::Same
+    } else if added {
+        Compared::Unclear
     } else if (offered_a.is_empty() && offered_b.is_empty())
         || picked_a.is_subset(&offered_b)
         || picked_b.is_subset(&offered_a)
@@ -344,9 +440,28 @@ fn answer_edits(item: &AttentionItem) -> Option<String> {
     }
 }
 
+/// どの範囲の質問か。同じ範囲のものだけを比べる。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Scope {
+    Project(ProjectId),
+    /// 全体の bot。
+    Global,
+    /// 企画が分からない（しまった Track や、記録のない bot）。ほかの企画の答えを混ぜないよう、比べない。
+    Unknown,
+}
+
+impl Scope {
+    fn project(&self) -> Option<ProjectId> {
+        match self {
+            Self::Project(id) => Some(id.clone()),
+            Self::Global | Self::Unknown => None,
+        }
+    }
+}
+
 /// 質問の出どころ。
 struct Source {
-    project: Option<ProjectId>,
+    scope: Scope,
     /// 問いの文に出す名前。
     label: String,
 }
@@ -357,24 +472,52 @@ fn source(item: &AttentionItem, state: &StoredState, dots: &[CoordinatorRecord])
         found.map_or_else(|| id.0.clone(), |p| p.name.clone())
     };
     if let Some(dot) = dot_questions::asker(&item.id) {
-        let record = dots.iter().find(|record| record.id == dot);
-        let project = record.and_then(|record| record.project.clone());
-        let label = match &project {
-            Some(id) => format!("{} の bot", name(id)),
-            None => "全体の bot".into(),
+        let scope = match dots.iter().find(|record| record.id == dot) {
+            Some(record) => match &record.project {
+                Some(id) => Scope::Project(id.clone()),
+                None => Scope::Global,
+            },
+            None => Scope::Unknown,
         };
-        return Source { project, label };
+        let label = match &scope {
+            Scope::Project(id) => format!("{} の bot", name(id)),
+            Scope::Global => "全体の bot".into(),
+            Scope::Unknown => "bot".into(),
+        };
+        return Source { scope, label };
     }
     let track = attention_stale::cloud_asker(&item.id)
         .and_then(|id| state.tracks.iter().find(|track| track.id == id));
     let project = track
         .map(|track| track.project.clone())
         .or_else(|| item.work.as_ref().map(|work| work.project.clone()));
-    let label = match track {
-        Some(track) => format!("クラウドの作業「{}」", clip(&track.title, ANSWER_CHARS)),
-        None => "クラウドの作業".into(),
-    };
-    Source { project, label }
+    let of = project
+        .as_ref()
+        .map_or_else(String::new, |id| format!("{} の", name(id)));
+    let title = track.map_or_else(String::new, |track| {
+        format!("「{}」", clip(&track.title, ANSWER_CHARS))
+    });
+    Source {
+        scope: project.map_or(Scope::Unknown, Scope::Project),
+        label: format!("{of}クラウドの作業{title}"),
+    }
+}
+
+/// 質問をした相手（bot か、クラウドの Track）。
+fn asker(item: &AttentionItem) -> Option<String> {
+    if let Some(dot) = dot_questions::asker(&item.id) {
+        return Some(format!("bot:{}", dot.0));
+    }
+    let track = is_cloud_ask(&item.id).then(|| attention_stale::cloud_asker(&item.id));
+    track.flatten().map(|track| format!("track:{}", track.0))
+}
+
+/// `later` は、`earlier` と同じ相手が、その答えの出たあとで聞いたものか。どちらの答えも知っているので、
+/// 答えが変わっても食い違いではない（考えが進んだだけ）。同時に開いていた2つの質問は、これに当たらない。
+fn asked_again(earlier: &AttentionItem, later: &AttentionItem) -> bool {
+    earlier.id != later.id
+        && earlier.resolved_at.is_some_and(|at| at <= later.created_at)
+        && asker(earlier).is_some_and(|by| asker(later) == Some(by))
 }
 
 /// 答えた時刻（`utc_offset_secs` の時間帯の「月/日 時:分」）。
@@ -400,7 +543,7 @@ struct Shown<'a> {
 impl Shown<'_> {
     fn lines(&self, head: &str) -> String {
         format!(
-            "**{head}：「{}」**\n{}、{}（{} の質問）\n> {}",
+            "**{head}：**「{}」\n{}、{}（{} の質問）\n> {}",
             answer_text(self.item),
             self.at,
             self.who,
@@ -420,7 +563,7 @@ fn conflict_item(
 ) -> AttentionItem {
     let more = match more {
         0 => String::new(),
-        n => format!("\nほかに {n} 件の似た質問も、前と同じ答えです。"),
+        n => format!("\n\nほかに {n} 件の似た質問も、前と同じ答えです。"),
     };
     AttentionItem {
         id,
@@ -467,7 +610,7 @@ fn settled_notice(asked: &AttentionItem, decided: &AttentionItem) -> String {
     });
     format!(
         "［Deck からの答えの知らせ］あなたの質問と似た質問に違う答えが出ていたので、Deck が利用者に、どちらに\
-         そろえるかを聞きました。利用者は、あなたが受け取った答えと違うほうにそろえると決めました。\n\
+         そろえるかを聞きました。利用者は、下の「決まった答え」にそろえると決めました。\n\
          質問: {}\nあなたが受け取った答え: 「{}」\n決まった答え: 「{}」{edits}\n\
          この先は、決まった答えに合わせて進めてください。もう進めた作業は、自分の判断で戻さないでください。\
          戻す必要があれば、何をどう戻すかを書いて ask_user で利用者に聞いてください。",
@@ -494,16 +637,20 @@ fn state_of(inner: &Inner, conflict: &Conflict) -> Option<AnswerConflictState> {
     })
 }
 
-/// 決まった答えと、答えが変わる側の質問。そろえると決めたものだけ。
+/// 決まった答えと、答えが変わる質問。そろえると決めたものだけ。
 fn settled(
     conflict: &Conflict,
     state: AnswerConflictState,
-) -> Option<(&AttentionId, &[AttentionId])> {
-    match state {
-        AnswerConflictState::KeepEarlier => Some((conflict.earlier.first()?, &conflict.later)),
-        AnswerConflictState::KeepLater => Some((conflict.later.first()?, &conflict.earlier)),
-        _ => None,
-    }
+) -> Option<(&AttentionId, Vec<&AttentionId>)> {
+    let (kept, changed) = match state {
+        AnswerConflictState::KeepEarlier => (&conflict.earlier, &conflict.later),
+        AnswerConflictState::KeepLater => (&conflict.later, &conflict.earlier),
+        _ => return None,
+    };
+    Some((
+        kept.first()?,
+        changed.iter().chain(&conflict.others).collect(),
+    ))
 }
 
 impl Service {
@@ -542,8 +689,11 @@ impl Service {
                 .is_none_or(|session| !hidden.contains(session))
         };
         let from = source(later, &state, &dots);
-        // 新しい順に返る。
-        let mut earlier: Vec<AttentionItem> = inner
+        if from.scope == Scope::Unknown {
+            return Ok(());
+        }
+        // 比べうる前の答え。新しい順に返る。
+        let recent: Vec<AttentionItem> = inner
             .store
             .closed_attention_by_policy(false, LOOK_BACK)?
             .into_iter()
@@ -553,13 +703,21 @@ impl Service {
                     && item.resolved_at.is_some_and(|at| {
                         (0..=EARLIER_ANSWER_SECS).contains(&at.secs_until(answered_at))
                     })
-                    // 前の質問を出し直したものは、答えが変わっても食い違いではない。
-                    && later.replaces.as_ref() != Some(&item.id)
+                    && same_question(item, later)
+                    && source(item, &state, &dots).scope == from.scope
+            })
+            .collect();
+        let mut earlier: Vec<AttentionItem> = recent
+            .iter()
+            .filter(|item| {
+                // 前の質問を出し直したものは、答えが変わっても食い違いではない。
+                later.replaces.as_ref() != Some(&item.id)
                     && item.replaces.as_ref() != Some(&later.id)
                     && compare(item, later) == Compared::Different
-                    && same_question(item, later)
-                    && source(item, &state, &dots).project == from.project
+                    // 聞き直しで答えが新しくなったものは、新しいほうだけを比べる。
+                    && !recent.iter().chain([later]).any(|next| asked_again(item, next))
             })
+            .cloned()
             .collect();
         if earlier.is_empty() || !shown(later) {
             return Ok(());
@@ -582,7 +740,7 @@ impl Service {
             .filter(|item| compare(item, newest) == Compared::Same)
             .map(|item| item.id.clone())
             .collect();
-        let project = from.project.clone();
+        let project = from.scope.project();
         let opened_today = lock(&self.attention_groups)
             .file
             .conflicts
@@ -602,6 +760,7 @@ impl Service {
             earlier: alike.clone(),
             later: vec![later.id.clone()],
             others: Vec::new(),
+            after: Vec::new(),
             told: false,
         };
         // 先に記録を書く。判断待ちだけが残ると、答えても知らせる先が分からず、同じ組でまた開いてしまう。
@@ -724,9 +883,8 @@ impl Service {
         };
         lock(&self.attention_groups).change(|file| {
             let record = &mut file.conflicts[at];
-            // 決まったあとの答えは、決まったことを知ったうえかもしれないので、どちらの側にも入れない。
             let side = if state != AnswerConflictState::Open {
-                &mut record.others
+                &mut record.after
             } else if matches(&sides.1) {
                 &mut record.later
             } else if matches(&sides.0) {
@@ -763,7 +921,7 @@ impl Service {
                     .and_then(|(decided, changed)| Some((read(decided)?, changed)))
                     .map(|(decided, changed)| {
                         changed
-                            .iter()
+                            .into_iter()
                             .filter_map(read)
                             .filter_map(|asked| {
                                 let dot = dot_questions::asker(&asked.id)?;
@@ -789,13 +947,13 @@ impl Service {
     /// クラウドの質問 `id` の答えが、似た質問とそろえて変わっていれば、決まった答え（`get_answers` の
     /// `settled`）。
     pub(super) fn settled_answer(&self, inner: &Inner, id: &AttentionId) -> Option<Value> {
-        let records = lock(&self.attention_groups).file.conflicts.clone();
-        records.iter().rev().find_map(|conflict| {
+        let groups = lock(&self.attention_groups);
+        groups.file.conflicts.iter().rev().find_map(|conflict| {
             if !conflict.has(id) {
                 return None;
             }
             let (decided, changed) = settled(conflict, state_of(inner, conflict)?)?;
-            if !changed.contains(id) {
+            if !changed.contains(&id) {
                 return None;
             }
             let decided = inner.store.attention(decided).ok()?;
@@ -815,6 +973,8 @@ impl Service {
     ) -> Result<GroupAnswer, ApiError> {
         let print = Self::fingerprint(AttentionRoute::RecordAttentionGroup, "", &request);
         let key = request.idempotency_key.clone();
+        // `once` は、書き込みが1つずつ進むことを前提にする（同じ鍵が重なると2件残る）。
+        let _writes = lock(&self.runtime);
         let (response, _) = self.once(&key, print, || {
             let parts = [
                 &request.sent,
@@ -862,7 +1022,7 @@ impl Service {
     }
 
     /// `GET /v2/attention/groups`：まとめて送った答えと食い違いの記録を、新しい順に。出さないセッションの
-    /// 質問が入ったまとめ送りは除く。
+    /// 質問が入ったものは除く。
     pub fn attention_group_log(&self) -> Result<AttentionGroupLog, ApiError> {
         let file = lock(&self.attention_groups).file.clone();
         let inner = lock(&self.inner);
@@ -879,13 +1039,25 @@ impl Service {
                 .answers
                 .into_iter()
                 .rev()
-                .filter(|group| visible(&group.first))
+                .filter(|group| {
+                    let others = [&group.sent, &group.failed, &group.skipped, &group.excluded];
+                    visible(&group.first) && others.into_iter().flatten().all(&visible)
+                })
                 .take(LISTED)
                 .collect(),
             conflicts: file
                 .conflicts
                 .into_iter()
                 .rev()
+                .filter(|conflict| {
+                    let sides = [
+                        &conflict.earlier,
+                        &conflict.later,
+                        &conflict.others,
+                        &conflict.after,
+                    ];
+                    sides.into_iter().flatten().all(&visible)
+                })
                 .filter_map(|conflict| {
                     Some(AnswerConflict {
                         state: state_of(&inner, &conflict)?,
@@ -895,6 +1067,7 @@ impl Service {
                         earlier: conflict.earlier,
                         later: conflict.later,
                         others: conflict.others,
+                        after: conflict.after,
                     })
                 })
                 .take(LISTED)
@@ -979,6 +1152,49 @@ mod tests {
             "Track「検索」を始めてよいですか",
             "Track「通知」を始めてよいですか"
         ));
+        // 対象だけが違う問い。
+        for (a, b) in [
+            (
+                "検索機能を削除してよいですか",
+                "通知機能を削除してよいですか",
+            ),
+            (
+                "検索機能を削除してよいですか",
+                "通知の機能を削除してよいですか",
+            ),
+            ("本番に反映してよいですか", "検証に反映してよいですか"),
+            (
+                "ダークモードを既定にしますか",
+                "ライトモードを既定にしますか",
+            ),
+            ("キャッシュを有効にしますか", "キャッシュを無効にしますか"),
+            ("古い画面を消してよいですか", "新しい画面を消してよいですか"),
+            ("一覧を左に置きますか", "一覧を右に置きますか"),
+            ("ＰＲ１２を入れますか", "ＰＲ１３を入れますか"),
+            (
+                "失敗したら自動で再起動するようにしますか",
+                "失敗しても自動で再起動しないようにしますか",
+            ),
+        ] {
+            assert!(!same(a, b), "{a} / {b}");
+            assert!(!same(b, a), "{b} / {a}");
+        }
+        // 言い方だけが違う問い。
+        for (a, b) in [
+            (
+                "検索機能を削除してよいですか",
+                "検索の機能を削除してよいですか",
+            ),
+            ("検索機能を削除してよいですか", "検索を削除してよいですか"),
+            ("設定の形はどれを使いますか", "設定の形式はどれを選びますか"),
+            (
+                "ダークモードを既定にしますか",
+                "ダークモードを既定にしてよいですか",
+            ),
+        ] {
+            assert!(same(a, b), "{a} / {b}");
+            assert!(same(b, a), "{b} / {a}");
+        }
         // 日本語のない問いは、ふつうの語の違いでは分けず、数字だけで分ける。
         assert!(same(
             "Should the config file use YAML or TOML?",
@@ -1084,6 +1300,27 @@ mod tests {
         assert_eq!(compare(&free("1.0"), &free(" 1.0。\n")), Compared::Same);
         assert_eq!(compare(&free("1.0"), &free("10")), Compared::Different);
         assert_eq!(compare(&free("-1"), &free("1")), Compared::Different);
+        assert_eq!(compare(&free("10"), &free("100")), Compared::Different);
+        assert_eq!(compare(&free("1"), &free("1.5")), Compared::Different);
+    }
+
+    #[test]
+    fn an_answer_with_words_added_is_not_a_different_one() {
+        let free = |text: &str| wrote(dot("ログは何日残しますか", &[]), text);
+        for (short, long) in [
+            ("30日", "30日でお願いします"),
+            ("はい", "はい、お願いします"),
+            ("OK", "ok です"),
+            ("8080", "8080 番"),
+        ] {
+            assert_eq!(compare(&free(short), &free(long)), Compared::Unclear);
+            assert_eq!(compare(&free(long), &free(short)), Compared::Unclear);
+        }
+        // 選択肢のある問いに、文章で答えたとき。
+        let ab = || dot("どちら？", &["YAML", "TOML"]);
+        let polite = wrote(ab(), "yaml でお願いします");
+        assert_eq!(compare(&polite, &chose(ab(), &[0])), Compared::Unclear);
+        assert_eq!(compare(&polite, &chose(ab(), &[1])), Compared::Different);
     }
 
     #[test]
@@ -1103,7 +1340,8 @@ mod tests {
         let made = conflict_item(AttentionId("x".into()), now, &show(&long), &show(&long), 2);
         assert!(!made.ask.contains(secret), "{}", made.ask);
         assert!(!made.ask.contains("\n- と"), "{}", made.ask);
-        assert!(made.ask.contains("ほかに 2 件"));
+        // 引用の外に出す。
+        assert!(made.ask.contains("\n\nほかに 2 件"), "{}", made.ask);
         assert!(
             made.options
                 .iter()
@@ -1132,6 +1370,7 @@ mod tests {
                     earlier: Vec::new(),
                     later: Vec::new(),
                     others: Vec::new(),
+                    after: Vec::new(),
                     told: false,
                 });
             }

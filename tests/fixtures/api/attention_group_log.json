@@ -24,6 +24,9 @@
   ],
   "conflicts": [
     {
+      "after": [
+        "dot-ask:project-p:8"
+      ],
       "attention": "answer-conflict:dot-ask:project-p:6",
       "earlier": [
         "dot-ask:project-p:5"

@@ -33,6 +33,13 @@
     "AnswerConflict": {
       "description": "似た質問への答えの食い違い1つの記録。",
       "properties": {
+        "after": {
+          "description": "決まったあとに同じ組へ加わったもの。決まったことは、これの答えを変えない。",
+          "items": {
+            "$ref": "#/$defs/AttentionId"
+          },
+          "type": "array"
+        },
         "attention": {
           "anyOf": [
             {
@@ -62,7 +69,7 @@
           "type": "array"
         },
         "others": {
-          "description": "同じ組にあとから加わった、どちらの答えとも違うもの。",
+          "description": "聞いているあいだに加わった、どちらの答えとも違うもの。そろえると決まれば、これの答えも変わる。",
           "items": {
             "$ref": "#/$defs/AttentionId"
           },

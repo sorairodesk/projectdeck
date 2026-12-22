@@ -145,7 +145,8 @@ pub fn AttentionPage(
         })
     });
     let count = Signal::derive(move || entries.with(|e| e.as_ref().map_or(0, Vec::len)));
-    // 「この組から外す」で外した判断待ち。この画面のあいだだけ覚え、サービスには送らない。
+    // 「この組から外す」で外した判断待ち。この画面のあいだだけ覚え、サービスへは、まとめて送ったときの記録に
+    // だけ入れる（`forward.rs`）。
     let excluded = RwSignal::new(HashSet::<AttentionId>::new());
     // 似た判断待ち（合流の候補、#270）。今一覧に出ているもののうち、外していないものの中だけで探す。
     let merge = Memo::new(move |_| {

@@ -98,9 +98,12 @@ pub struct AnswerConflict {
     pub earlier: Vec<AttentionId>,
     /// 後の答えの質問。先頭が判断待ちに並べた1件。
     pub later: Vec<AttentionId>,
-    /// 同じ組にあとから加わった、どちらの答えとも違うもの。
+    /// 聞いているあいだに加わった、どちらの答えとも違うもの。そろえると決まれば、これの答えも変わる。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub others: Vec<AttentionId>,
+    /// 決まったあとに同じ組へ加わったもの。決まったことは、これの答えを変えない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<AttentionId>,
 }
 
 /// 似た判断待ちの組の記録（`GET /v2/attention/groups` の応答）。どちらも新しい順。

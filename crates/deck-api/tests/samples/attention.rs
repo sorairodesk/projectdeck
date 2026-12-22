@@ -217,6 +217,7 @@ pub fn cases() -> Vec<Case> {
                     earlier: vec![AttentionId("dot-ask:project-p:5".into())],
                     later: vec![AttentionId("dot-ask:project-p:6".into())],
                     others: vec![AttentionId("dot-ask:project-p:7".into())],
+                    after: vec![AttentionId("dot-ask:project-p:8".into())],
                 }],
             },
         ),

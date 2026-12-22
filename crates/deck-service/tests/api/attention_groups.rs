@@ -28,7 +28,7 @@ async fn with_dot(h: &Harness) {
     let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
 }
 
-/// 企画 `p` の bot の質問。選択肢は「YAML」「TOML」。
+/// 企画 `p` の bot の質問。選択肢は「YAML」「TOML」。どの答えよりも前に聞いたもの（同時に開いていた質問）。
 fn ask(name: &str, question: &str) -> AttentionItem {
     let mut item = attention(
         &format!("dot-ask:project-p:{name}"),
@@ -37,7 +37,22 @@ fn ask(name: &str, question: &str) -> AttentionItem {
     item.ask = question.into();
     item.options = vec!["YAML".into(), "TOML".into()];
     item.recommended = Some(0);
+    item.created_at = at(T0 - 3600);
     item
+}
+
+/// Track `track` のクラウドの質問。ほかは [`ask`] と同じ。
+fn cloud_ask(track: &TrackId, name: &str, question: &str) -> AttentionItem {
+    let mut item = ask(name, &format!("［クラウド：見出し］\n\n{question}"));
+    item.id = AttentionId(format!("cloud-ask:{}:{name}", track.0));
+    item
+}
+
+/// 企画 `project` の、Issue の付いていない新しい Track。
+async fn track(h: &Harness, title: &str, project: &str) -> Track {
+    let mut request = new_track(title, vec![], title);
+    request.project = ProjectId(project.into());
+    read(h.post("/v2/tracks", &request).await).await
 }
 
 fn pick(index: u32) -> AttentionAnswer {
@@ -103,7 +118,10 @@ async fn settled_notices(h: &Harness) -> Vec<String> {
 #[tokio::test]
 async fn different_answers_to_the_same_question_open_one_ask() {
     let h = deck().await;
-    answered(&h, ask("1", QUESTION), pick(0)).await;
+    // クラウドの作業と、同じ企画の bot が、同じことを聞く。
+    let first = cloud_ask(&track(&h, "設定の読み込み", "p").await.id, "1", QUESTION);
+    let first_id = first.id.clone();
+    answered(&h, first, pick(0)).await;
     assert!(conflicts(&h).await.is_empty());
     h.advance(600);
     let mut second = ask("2", "設定ファイルは **YAML** と TOML のどちらにしますか");
@@ -126,8 +144,9 @@ async fn different_answers_to_the_same_question_open_one_ask() {
     assert_eq!(item.recommended, None);
     // 両方の問い・答え・だれが答えたか・頼んだ先が並ぶ。
     for part in [
-        "前の答え：「YAML」",
-        "後の答え：「TOML」",
+        "前の答え：**「YAML」",
+        "後の答え：**「TOML」",
+        "のクラウドの作業「設定の読み込み」 の質問",
         "利用者が答えた",
         "の bot の質問",
         QUESTION,
@@ -156,7 +175,7 @@ async fn different_answers_to_the_same_question_open_one_ask() {
     let log = log(&h).await;
     assert_eq!(log.conflicts.len(), 1);
     assert_eq!(log.conflicts[0].state, AnswerConflictState::KeepEarlier);
-    assert_eq!(log.conflicts[0].earlier, [id("1")]);
+    assert_eq!(log.conflicts[0].earlier, [first_id]);
     assert_eq!(log.conflicts[0].later, [id("2")]);
     assert_eq!(log.conflicts[0].project, Some(ProjectId("p".into())));
     // 定期の整理が回っても、知らせは1回だけ。
@@ -174,6 +193,66 @@ async fn the_same_answer_opens_nothing_even_in_another_order() {
     answered(&h, second, pick(0)).await;
     assert!(conflicts(&h).await.is_empty());
     assert!(log(&h).await.conflicts.is_empty());
+}
+
+#[tokio::test]
+async fn asking_again_after_the_answer_is_not_a_conflict() {
+    let h = deck().await;
+    answered(&h, ask("1", QUESTION), pick(0)).await;
+    h.advance(3 * 3600);
+    // 同じ bot が、前の答えを受け取ったあとで聞き直した。
+    let mut again = ask("2", QUESTION);
+    again.created_at = at(T0 + 3 * 3600);
+    answered(&h, again, pick(1)).await;
+    assert!(conflicts(&h).await.is_empty());
+    // ほかの相手の質問とは、新しいほうの答えだけを比べる。
+    let other = track(&h, "ほか", "p").await.id;
+    answered(&h, cloud_ask(&other, "1", QUESTION), pick(1)).await;
+    assert!(conflicts(&h).await.is_empty());
+    answered(&h, cloud_ask(&other, "2", QUESTION), pick(0)).await;
+    assert_eq!(conflicts(&h).await.len(), 1);
+    // 前の答えのあとで聞いても、ほかの相手なら比べる。
+    let h = deck().await;
+    let other = track(&h, "ほか", "p").await.id;
+    answered(&h, ask("1", QUESTION), pick(0)).await;
+    h.advance(3 * 3600);
+    let mut late = cloud_ask(&other, "1", QUESTION);
+    late.created_at = at(T0 + 3 * 3600);
+    answered(&h, late, pick(1)).await;
+    assert_eq!(conflicts(&h).await.len(), 1);
+}
+
+#[tokio::test]
+async fn questions_of_another_or_an_unknown_project_are_not_compared() {
+    let h = harness();
+    let mut other = project();
+    other.id = ProjectId("q".into());
+    h.emit(vec![DeckEvent::ProjectUpdated(other)]);
+    let open = async |title: &str, project: &str| track(&h, title, project).await;
+    let (p, q) = (open("P の作業", "p").await, open("Q の作業", "q").await);
+    answered(&h, cloud_ask(&p.id, "1", QUESTION), pick(0)).await;
+    answered(&h, cloud_ask(&q.id, "1", QUESTION), pick(1)).await;
+    assert!(conflicts(&h).await.is_empty());
+    // しまった Track は、企画が分からない。全体の bot とも、ほかのしまった Track とも比べない。
+    for mut track in [p, q] {
+        track.archived_at = Some(at(T0));
+        h.emit(vec![DeckEvent::TrackUpdated(track)]);
+    }
+    h.say("/v2/coordinators/global/messages", "相談", "g").await;
+    let global = |name: &str| {
+        let mut item = ask(name, QUESTION);
+        item.id = AttentionId(format!("dot-ask:global:{name}"));
+        item
+    };
+    for (name, index) in [("1", 0), ("2", 0)] {
+        answered(&h, global(name), pick(index)).await;
+    }
+    let late = cloud_ask(&TrackId("none".into()), "1", QUESTION);
+    answered(&h, late, pick(1)).await;
+    assert!(conflicts(&h).await.is_empty());
+    // 全体の bot どうしなら比べる。
+    answered(&h, global("3"), pick(1)).await;
+    assert_eq!(conflicts(&h).await.len(), 1);
 }
 
 #[tokio::test]
@@ -240,8 +319,26 @@ async fn a_group_is_asked_once_and_later_answers_join_it() {
     let log = log(&h).await;
     assert_eq!(log.conflicts.len(), 1);
     assert_eq!(log.conflicts[0].state, AnswerConflictState::KeepLater);
-    assert_eq!(log.conflicts[0].others, [id("5")]);
+    assert!(log.conflicts[0].others.is_empty());
+    assert_eq!(log.conflicts[0].after, [id("5")]);
     assert_eq!(settled_notices(&h).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_third_answer_is_told_too_when_it_came_before_the_decision() {
+    let h = deck().await;
+    for (name, index) in [("1", 0), ("2", 1), ("3", 2)] {
+        let mut item = ask(name, QUESTION);
+        item.options.push("JSON".into());
+        answered(&h, item, pick(index)).await;
+    }
+    assert_eq!(log(&h).await.conflicts[0].others, [id("3")]);
+    reply(&h, &conflict_id("2"), pick(0)).await;
+    let told = settled_notices(&h).await;
+    assert_eq!(told.len(), 2, "{told:?}");
+    for part in ["受け取った答え: 「TOML」", "受け取った答え: 「JSON」"] {
+        assert!(told.iter().any(|text| text.contains(part)), "{told:?}");
+    }
 }
 
 #[tokio::test]
@@ -462,6 +559,15 @@ async fn sending_an_answer_to_a_group_leaves_one_record() {
     let again: GroupAnswer = read(post(&request("g")).await).await;
     assert_eq!(again, made);
     assert_eq!(log(&h).await.answers, [made]);
+    // 同時に届いても1件。
+    let sends = (0..8).map(|_| {
+        let (service, request) = (h.service.clone(), request("same"));
+        std::thread::spawn(move || service.record_group_answer(request).unwrap())
+    });
+    for send in sends.collect::<Vec<_>>() {
+        send.join().unwrap();
+    }
+    assert_eq!(log(&h).await.answers.len(), 2);
 
     let mut bad = request("empty");
     bad.sent.clear();
