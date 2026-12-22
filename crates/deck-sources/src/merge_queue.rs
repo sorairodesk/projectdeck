@@ -94,6 +94,10 @@ pub struct ReviewMaterial {
     pub from_fork: bool,
 }
 
+/// [`MergeQueueGitHub::all_open_prs`] が返す上限（GitHub の1ページ）。この数だけ返ったら、ほかにもあるかも
+/// しれない。
+pub const OPEN_PRS_MAX: usize = 100;
+
 /// マージキューの GitHub の操作。本物は [`GitHubMergeQueue`]、テストは
 /// [`crate::fake::FakeMergeQueueGitHub`]。
 pub trait MergeQueueGitHub: Send + Sync {
@@ -101,6 +105,9 @@ pub trait MergeQueueGitHub: Send + Sync {
     /// merge 先が `base` の開いている PR（Draft も含む）。fork からの PR は入れない。定期の処理で
     /// 1回に1度だけ読み、待っている件を合わせるのと、自動でキューに入れる（`auto_enqueue`）のに使う。
     fn open_prs(&self, repo: &RepoRef, base: &str) -> Result<Vec<QueuePr>, SourceError>;
+    /// 開いている PR の新しい方から [`OPEN_PRS_MAX`] 件まで。merge 先を問わず、Draft と **fork からの PR も
+    /// 入れる**。外部 PR を利用者に見せる（#319）ときだけ使う。自動の流れ（レビュー・キュー）には渡さない。
+    fn all_open_prs(&self, repo: &RepoRef) -> Result<Vec<QueuePr>, SourceError>;
     /// bot がレビューで読む本文と差分。`auto_enqueue` で bot がレビューするときだけ使う。
     fn review_material(
         &self,
@@ -510,6 +517,15 @@ impl MergeQueueGitHub for GitHubMergeQueue {
             .collect())
     }
 
+    fn all_open_prs(&self, repo: &RepoRef) -> Result<Vec<QueuePr>, SourceError> {
+        let path = format!(
+            "{}/pulls?state=open&per_page={OPEN_PRS_MAX}",
+            repo_path(repo)
+        );
+        let prs: Vec<ApiPr> = self.read(repo, &path)?;
+        Ok(prs.into_iter().map(|pr| queue_pr(pr, repo)).collect())
+    }
+
     fn review_material(
         &self,
         repo: &RepoRef,
@@ -812,6 +828,39 @@ mod tests {
             [
                 "api",
                 "repos/example/project-deck/pulls?state=open&base=develop&per_page=100"
+            ]
+        );
+    }
+
+    /// 外部 PR を見せるための一覧は、merge 先を絞らず、fork と消えた fork の PR も返す（#319）。
+    #[test]
+    fn lists_every_open_pr_with_forks_for_the_user_to_see() {
+        let (github, script) = queue(vec![ok(r#"[
+            {"number":1,"title":"a","html_url":"u1","state":"open","draft":false,"user":{"login":"me"},
+             "base":{"ref":"develop"},"head":{"ref":"x","sha":"h1","repo":{"full_name":"Example/project-deck"}}},
+            {"number":2,"title":"fork","html_url":"u2","state":"open","draft":true,"user":{"login":"someone"},
+             "base":{"ref":"main"},"head":{"ref":"y","sha":"h2","repo":{"full_name":"someone/project-deck"}}},
+            {"number":3,"title":"gone","html_url":"u3","state":"open","draft":false,"user":null,
+             "base":{"ref":"main"},"head":{"ref":"z","sha":"h3","repo":null}}
+        ]"#)]);
+        let prs = github.all_open_prs(&repo()).unwrap();
+        let seen: Vec<_> = prs
+            .iter()
+            .map(|p| (p.number, p.from_fork, p.base.as_str(), p.author.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (1, false, "develop", "me"),
+                (2, true, "main", "someone"),
+                (3, true, "main", ""),
+            ]
+        );
+        assert_eq!(
+            script.calls.lock().unwrap()[0],
+            [
+                "api",
+                "repos/example/project-deck/pulls?state=open&per_page=100"
             ]
         );
     }

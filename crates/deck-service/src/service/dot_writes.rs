@@ -893,12 +893,12 @@ impl Service {
                 })?;
             match pr.origin {
                 Some(origin) if !origin.cross_repository => {}
-                Some(origin) => {
+                Some(_) => {
                     return Err(api_error(
                         ApiErrorKind::Forbidden,
+                        // 出した人の名前は外の人が決めた文字なので、bot に返さない。
                         format!(
-                            "{item} は fork から出た PR（{}）なので、Track に付けるのは利用者が決める",
-                            origin.author
+                            "{item} は fork から出た PR なので、Track に付けるのは利用者が決める"
                         ),
                     ));
                 }

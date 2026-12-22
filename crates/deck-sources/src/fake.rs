@@ -374,6 +374,8 @@ pub struct FakeQueueRepo {
     pub diffs: std::collections::HashMap<u32, Option<String>>,
     /// PR を1つずつ読んだ回数（開いている PR の一覧は数えない）。
     pub pr_reads: u32,
+    /// fork も入れた一覧（`all_open_prs`）を読んだ回数。
+    pub all_open_reads: u32,
     /// 含むかを聞いた回数。
     pub contains_calls: u32,
     /// 呼ばれた書き込み（`ready #7`、`label #7 queue`、`unlabel #7 queue`、`update #7 abc` の形）。
@@ -471,6 +473,29 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
                 .map(|number| fake_queue_pr(repo, number))
                 .collect()
         })
+    }
+
+    fn all_open_prs(&self, _: &RepoRef) -> Result<Vec<crate::QueuePr>, SourceError> {
+        let mut repo = self.repo.lock().expect("偽のリポジトリのロック");
+        repo.all_open_reads += 1;
+        if let Some(error) = &repo.fail_with {
+            return Err(error.clone());
+        }
+        let open = |pr: &FakeQueuePr| {
+            matches!(pr.state, deck_api::PrState::Open | deck_api::PrState::Draft)
+        };
+        let mut numbers: Vec<u32> = repo
+            .prs
+            .iter()
+            .filter(|(_, pr)| open(pr))
+            .map(|(number, _)| *number)
+            .collect();
+        numbers.sort_unstable_by(|a, b| b.cmp(a));
+        numbers.truncate(crate::OPEN_PRS_MAX);
+        numbers
+            .into_iter()
+            .map(|number| fake_queue_pr(&mut repo, number))
+            .collect()
     }
 
     fn review_material(

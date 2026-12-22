@@ -2187,6 +2187,8 @@ async fn the_bot_links_no_pr_from_a_fork() {
     {
         let (is_error, text) = tool(&app, "project-p", "create_track", with_pr(number)).await;
         assert!(is_error && text.contains(expected), "#{number}: {text}");
+        // 外の人の名前は bot に返さない（#319）。
+        assert!(!text.contains("someone"), "#{number}: {text}");
     }
     assert_eq!(h.state().await.tracks, before.tracks);
 

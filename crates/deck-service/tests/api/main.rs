@@ -22,6 +22,7 @@ mod dot;
 mod drain;
 mod duet;
 mod export;
+mod external_prs;
 mod gateway;
 mod gateway_answers;
 mod gh_gate;

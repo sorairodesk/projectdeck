@@ -175,6 +175,8 @@ pub struct MergeQueue {
     test_ideas: Mutex<test_ideas::Pending>,
     /// 2人目のレビュー担当（#685）。なければ1人目だけで読む。
     second_review: Option<SecondReview>,
+    /// 外部 PR を出すために読んだ、開いている PR の一覧の覚え（[`external`]）。
+    open_lists: external::OpenLists,
 }
 
 impl MergeQueue {
@@ -199,6 +201,7 @@ impl MergeQueue {
             released: Default::default(),
             test_ideas: Default::default(),
             second_review: None,
+            open_lists: Default::default(),
         }
     }
 
@@ -901,6 +904,7 @@ mod catch_up;
 mod conflicts;
 mod deps;
 mod done_checks;
+mod external;
 mod gate;
 mod incidents;
 pub(super) use gate::adopted as adopted_column;
