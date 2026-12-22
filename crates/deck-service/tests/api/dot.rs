@@ -5061,3 +5061,58 @@ async fn the_unbindable_todo_route_refuses_enforce_and_still_notifies_p3_and_p1(
 fn pressure_of(h: &Harness) -> AttentionPressureResponse {
     h.service.attention_pressure(&me(), &project_p()).unwrap()
 }
+
+/// 戻せる期限が `minutes` 分後に切れる問い。
+fn windowed_ask(minutes: u32) -> serde_json::Value {
+    serde_json::json!({
+        "question": "切り替えますか", "options": ["切り替える", "待つ"], "recommended": 0,
+        "reversibility": "windowed", "rollback": "切り替え前の版に戻す",
+        "rollback_until_minutes": minutes,
+    })
+}
+
+async fn is_open(h: &Harness, id: &AttentionId) -> bool {
+    h.state().await.attention.iter().any(|a| &a.id == id)
+}
+
+#[tokio::test]
+async fn at_night_an_ask_that_cannot_be_undone_by_morning_waits() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let night = SetOvernightRequest {
+        on: true,
+        until: Timestamp::from_unix_secs(h.clock.now().unix_secs() + 8 * 3600),
+    };
+    h.service.set_overnight(night).unwrap();
+    // 比べる相手：すぐ戻せる問いには答える。
+    let instant = serde_json::json!({
+        "question": "名前はどちら", "options": ["A", "B"], "recommended": 0,
+        "reversibility": "instant",
+    });
+    let instant = asked_id(&written(&app, "ask_user", instant).await);
+    let windowed = asked_id(&written(&app, "ask_user", windowed_ask(120)).await);
+    h.advance(60);
+    assert!(!is_open(&h, &instant).await, "すぐ戻せる問いには夜に答える");
+    assert!(
+        is_open(&h, &windowed).await,
+        "夜の終わりの6時間前に戻せなくなる問いに、利用者の代わりに答えた"
+    );
+}
+
+#[tokio::test]
+async fn an_ask_whose_undo_window_is_almost_over_does_not_proceed_at_its_deadline() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let mut arguments = windowed_ask(61);
+    arguments["deadline_minutes"] = 60.into();
+    arguments["on_timeout"] = "proceed".into();
+    // 開くときに断るか、開いたまま待てばよい。
+    let (is_error, text) = tool(&app, "project-p", "ask_user", arguments).await;
+    if is_error {
+        return;
+    }
+    let id = asked_id(&serde_json::from_str(&text).unwrap());
+    h.advance(60 * 60);
+    assert!(
+        is_open(&h, &id).await,
+        "あと1分で戻せなくなる問いを、期限で推す案に進めた"
+    );
+}
