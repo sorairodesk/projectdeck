@@ -39,6 +39,14 @@ lane_routes! {
         /// 企画の判断待ちの上限と1日の目安を決める・消す。利用者の操作だけで、bot の道具には出さない。
         /// [`crate::SetAttentionLimitRequest`] → [`crate::AttentionLimits`]
         SetAttentionLimit = (Post, "/v2/attention-limits", "set_attention_limit"),
+        /// 企画の注意予算と背圧の今の状態（#272）。副作用なし（読むだけ）。クエリは `project`。
+        /// → [`crate::AttentionPressureResponse`]
+        GetAttentionPressure = (Get, "/v2/attention-pressure", "get_attention_pressure"),
+        /// 企画の新ポリシーの保存状態と設定世代（強い `ETag`）。→ [`crate::AttentionPressurePolicySnapshot`]
+        GetAttentionPressurePolicy = (Get, "/v2/attention-pressure/{project}/policy", "get_attention_pressure_policy"),
+        /// 企画の新ポリシーを置き換えずに更新する。`If-Match` と `idempotency_key` が必須。利用者の操作だけで、
+        /// bot の道具には出さない。[`crate::SetPressurePolicyRequest`] → [`crate::AttentionPressureResponse`]
+        SetAttentionPressurePolicy = (Put, "/v2/attention-pressure/{project}/policy", "set_attention_pressure_policy"),
         /// Deck の側が使う MCP サーバーの一覧（#88）。値の鍵は返さない。→ [`crate::McpServerList`]
         ListMcpServers = (Get, "/v2/mcp-servers", "list_mcp_servers"),
         /// MCP サーバーを足すか直す。利用者の操作だけで、bot の道具には出さない。

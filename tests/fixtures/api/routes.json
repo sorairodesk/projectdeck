@@ -271,6 +271,21 @@
   },
   {
     "method": "GET",
+    "name": "get_attention_pressure",
+    "path": "/v2/attention-pressure"
+  },
+  {
+    "method": "GET",
+    "name": "get_attention_pressure_policy",
+    "path": "/v2/attention-pressure/{project}/policy"
+  },
+  {
+    "method": "PUT",
+    "name": "set_attention_pressure_policy",
+    "path": "/v2/attention-pressure/{project}/policy"
+  },
+  {
+    "method": "GET",
     "name": "list_mcp_servers",
     "path": "/v2/mcp-servers"
   },

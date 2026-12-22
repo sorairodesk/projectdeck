@@ -5,6 +5,7 @@
   "display": {
     "can_edit": false,
     "can_remember": false,
+    "explained": true,
     "kind_label": "決めてほしいこと",
     "missing": [
       "recommendation",

@@ -368,6 +368,8 @@ impl Service {
                 events,
                 moves,
                 response: None,
+
+                ..StoreWrite::default()
             },
         )?;
         self.publish(&inner, rev, count)?;

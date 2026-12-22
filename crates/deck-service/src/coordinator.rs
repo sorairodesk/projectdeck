@@ -453,6 +453,9 @@ impl Service {
         let mut runtime = lock(&self.runtime);
         self.pump_locked(runtime.as_mut());
         self.expire_attention(runtime.as_mut());
+        // 未配信の答えを dot の順番待ちに入れるのは Deck の中の保存だけなので、停止中も行う。順番待ちから
+        // dot へ渡すところ（`send_to_dot_now`）が停止を確かめる。
+        self.resend_pending_answers();
         // bot 一時停止（#773）：停止中は、夜間の自動許可・中断した作業の通知・統括の定期整理（起こし直し、
         // 引き継ぎ、新規判断）を行わない。出来事の取り込み（上の pump）と、利用者が送った発言の受け渡しは続ける。
         let fenced = !self.bot_running();

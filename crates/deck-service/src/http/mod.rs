@@ -44,6 +44,7 @@ mod attention;
 mod auth;
 mod bot_control;
 mod calibration_stats;
+mod decision_explanation;
 mod devices;
 mod dot;
 mod export;
@@ -178,6 +179,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(search_log::routes())
         .merge(measurement::routes())
         .merge(export::routes())
+        .merge(decision_explanation::routes())
         .merge(mcp_usage_routes())
         .merge(mcp_scopes::routes())
         .merge(attention_stats_routes())
@@ -948,6 +950,13 @@ fn error_response(error: ApiError) -> Response {
     let status =
         StatusCode::from_u16(error.kind.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, axum::Json(error)).into_response()
+}
+
+/// 注意予算の設定 API の失敗。既存の包絡（`kind`・`message`）に、機械判定用の `code` を足す。状態は `code` で決まる。
+fn pressure_error_response(failure: PressureFailure) -> Response {
+    let status = StatusCode::from_u16(failure.code.http_status())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, axum::Json(failure.body())).into_response()
 }
 
 fn json<T: Serialize>(value: T) -> Result<Response, ApiError> {

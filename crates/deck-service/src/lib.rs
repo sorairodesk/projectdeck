@@ -97,8 +97,15 @@ pub use service::{
 };
 // ハーネスの作業の追記・プラグイン・権限のモードを起動の設定に重ねる（deck-eval も使う）。
 pub use service::apply_work_harness;
+pub use service::{
+    Admission, AdmissionBasis, AdmissionEffect, PressureReply, Principal, PriorityState,
+};
 // CI の直しの止めどころ（service/fix_loop.rs）。
 pub use service::{CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks};
+pub use service::{
+    DECISION_EXPLANATION_BUILD, PRESENTATION_REQUIRED, SCOPE_NOT_SUPPORTED, SCOPE_ROUTE_CONFLICT,
+    is_unprocessable,
+};
 pub use service::{DRAIN_MAX_SECS, DRAIN_PATH};
 // bot 一時停止（#773）の外部口と操作者。
 pub use service::{

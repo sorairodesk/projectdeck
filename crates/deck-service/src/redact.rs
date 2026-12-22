@@ -140,6 +140,11 @@ impl Found {
         *self.0.entry(kind).or_default() += 1;
     }
 
+    /// 伏せたものの（種類、件数）。値は持たない。
+    pub(crate) fn kinds(&self) -> impl Iterator<Item = (&'static str, u32)> + '_ {
+        self.0.iter().map(|(kind, count)| (*kind, *count))
+    }
+
     pub(crate) fn merge(&mut self, other: Found) {
         for (kind, count) in other.0 {
             *self.0.entry(kind).or_default() += count;
@@ -162,6 +167,11 @@ impl std::fmt::Display for Found {
 
 fn mask(kind: &str) -> String {
     format!("[伏字: {kind}]")
+}
+
+/// 伏字の表示マーカー（種類つき）。パックの置換箇所の記録に使う。
+pub(crate) fn mask_text(kind: &str) -> String {
+    mask(kind)
 }
 
 fn key_header(text: &str, from: usize) -> Option<usize> {

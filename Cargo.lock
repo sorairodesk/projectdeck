@@ -820,6 +820,7 @@ dependencies = [
  "flate2",
  "http-body-util",
  "image",
+ "rusqlite",
  "rustix 1.1.6",
  "schemars",
  "serde",

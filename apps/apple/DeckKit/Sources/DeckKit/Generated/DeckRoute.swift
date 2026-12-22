@@ -68,6 +68,9 @@ public enum DeckRoute: CaseIterable, Sendable {
     case getOvernightSummary
     case getAttentionLimits
     case setAttentionLimit
+    case getAttentionPressure
+    case getAttentionPressurePolicy
+    case setAttentionPressurePolicy
     case listMcpServers
     case setMcpServer
     case deleteMcpServer
@@ -217,6 +220,9 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getOvernightSummary: return "get_overnight_summary"
         case .getAttentionLimits: return "get_attention_limits"
         case .setAttentionLimit: return "set_attention_limit"
+        case .getAttentionPressure: return "get_attention_pressure"
+        case .getAttentionPressurePolicy: return "get_attention_pressure_policy"
+        case .setAttentionPressurePolicy: return "set_attention_pressure_policy"
         case .listMcpServers: return "list_mcp_servers"
         case .setMcpServer: return "set_mcp_server"
         case .deleteMcpServer: return "delete_mcp_server"
@@ -368,6 +374,9 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getOvernightSummary: return "GET"
         case .getAttentionLimits: return "GET"
         case .setAttentionLimit: return "POST"
+        case .getAttentionPressure: return "GET"
+        case .getAttentionPressurePolicy: return "GET"
+        case .setAttentionPressurePolicy: return "PUT"
         case .listMcpServers: return "GET"
         case .setMcpServer: return "POST"
         case .deleteMcpServer: return "POST"
@@ -520,6 +529,9 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getOvernightSummary: return "/v2/overnight/summary"
         case .getAttentionLimits: return "/v2/attention-limits"
         case .setAttentionLimit: return "/v2/attention-limits"
+        case .getAttentionPressure: return "/v2/attention-pressure"
+        case .getAttentionPressurePolicy: return "/v2/attention-pressure/{project}/policy"
+        case .setAttentionPressurePolicy: return "/v2/attention-pressure/{project}/policy"
         case .listMcpServers: return "/v2/mcp-servers"
         case .setMcpServer: return "/v2/mcp-servers"
         case .deleteMcpServer: return "/v2/mcp-servers/delete"

@@ -20,7 +20,7 @@ use super::{MAX_PAGE, Service, lock, not_found, project_of};
 use crate::redact;
 
 /// 閉じた判断待ちを読む数の上限。権限の確認も混ざって読まれるので、書き出す上限より多めに読む。
-const DECISIONS_SCAN: u32 = EXPORT_DECISIONS_MAX * 4;
+pub(super) const DECISIONS_SCAN: u32 = EXPORT_DECISIONS_MAX * 4;
 
 impl Service {
     pub fn export(&self, query: &ExportQuery) -> Result<DeckExport, ApiError> {
@@ -80,7 +80,12 @@ impl Service {
             project: query.project.clone(),
             days: Some(REVIEW_SCORES_MAX_DAYS),
         })?;
+        let decision_explanation_packs = match query.decision_packs {
+            true => self.export_decision_packs(project)?,
+            false => Vec::new(),
+        };
         Ok(DeckExport {
+            decision_explanation_packs,
             format: EXPORT_FORMAT,
             exported_at: self.clock.now(),
             project: query.project.clone(),

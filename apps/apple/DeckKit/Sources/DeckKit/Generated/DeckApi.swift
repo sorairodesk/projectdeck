@@ -1046,8 +1046,12 @@ public struct AttentionDisplay: Codable, Sendable, Equatable, Hashable {
 	/// 判断パケットで欠けているもの（#226）。エージェントが `ask_user` で出した判断待ちだけを調べ、
 	/// 開いている間だけ入れる。揃っていれば空で、省く。画面は「材料不足」の印を出す。
 	public let missing: [PacketGap]?
+	/// 正式パック（#246）の対象（今も有効な登録がある。閉じた判断は、閉じたときに対象だったもの）なら
+	/// `true`。ほかは省く。画面は `true` の行だけ、問い・答えをライブの値でなく固定の提示版から描く。
+	/// 欄がない前の版は対象外として読む。保存はせず、画面に返す道でサービスが付ける。
+	public let explained: Bool?
 
-	public init(kind_label: String, title: String, recommendation: String?, permission_input: String?, answer_summary: String?, can_remember: Bool, one_tap: Bool?, can_edit: Bool?, impact: ActionImpact?, missing: [PacketGap]?) {
+	public init(kind_label: String, title: String, recommendation: String?, permission_input: String?, answer_summary: String?, can_remember: Bool, one_tap: Bool?, can_edit: Bool?, impact: ActionImpact?, missing: [PacketGap]?, explained: Bool?) {
 		self.kind_label = kind_label
 		self.title = title
 		self.recommendation = recommendation
@@ -1058,6 +1062,7 @@ public struct AttentionDisplay: Codable, Sendable, Equatable, Hashable {
 		self.can_edit = can_edit
 		self.impact = impact
 		self.missing = missing
+		self.explained = explained
 	}
 }
 
@@ -1549,6 +1554,249 @@ public struct BlockBody: Codable, Sendable, Equatable, Hashable {
 		self.block_id = block_id
 		self.media_type = media_type
 		self.text = text
+	}
+}
+
+/// 操作の種類。
+public enum BotOperation: String, Codable, Sendable, Equatable, Hashable {
+	case pause
+	case resume
+	case cancelPause = "cancel_pause"
+	case releaseHandoff = "release_handoff"
+	case forceInterrupt = "force_interrupt"
+	case forceTerminate = "force_terminate"
+	case resolveHandoff = "resolve_handoff"
+	case resolveLocalHold = "resolve_local_hold"
+	case retireLocalHold = "retire_local_hold"
+	case issueApproval = "issue_approval"
+	case revokeApproval = "revoke_approval"
+	case issueReadDelegation = "issue_read_delegation"
+	case revokeReadDelegation = "revoke_read_delegation"
+	case issueGrant = "issue_grant"
+	case revokeGrant = "revoke_grant"
+}
+
+/// 引き渡しの種類。省略や空の範囲を `Without` に解釈しない。
+public enum BotHandoffMode: String, Codable, Sendable, Equatable, Hashable {
+	/// 1件以上の範囲を登録して外部へ引き渡す。
+	case registered
+	/// 外部へ引き渡さない全体停止（`none`）。「外部作業開始可」は出さない。
+	case without = "none"
+}
+
+/// 範囲の種類。`Partition` は管理者が登録した区画、`RepoAll` は同じ repo の全区画、`InstanceAll` は
+/// この Deck インスタンスの全 repo。
+public enum BotScopeKind: String, Codable, Sendable, Equatable, Hashable {
+	case partition
+	case repoAll = "repo_all"
+	case instanceAll = "instance_all"
+}
+
+/// 作業範囲。`repo` は正規の repo ID（`owner/name`、小文字）。`InstanceAll` では持たない。
+/// `partition` は `Partition` だけが持つ。
+public struct BotScope: Codable, Sendable, Equatable, Hashable {
+	public let kind: BotScopeKind
+	public let repo: String?
+	public let partition: String?
+
+	public init(kind: BotScopeKind, repo: String?, partition: String?) {
+		self.kind = kind
+		self.repo = repo
+		self.partition = partition
+	}
+}
+
+/// 別承認の種類（`bot_control_approvals`）。
+public enum BotApprovalKind: String, Codable, Sendable, Equatable, Hashable {
+	case forceInterrupt = "force_interrupt"
+	case forceTerminate = "force_terminate"
+	case handoffRemoveLabel = "handoff_remove_label"
+	case handoffCancelRun = "handoff_cancel_run"
+}
+
+/// `POST /v2/bot-control` の本文。どの操作も `request_id` と `expected_revision` を持つ。同じ
+/// `request_id` の再送は最初の結果を返すだけで、副作用を重ねない。操作ごとに使う欄は決まっていて、
+/// 使わない欄を入れた要求は断る。
+public struct BotControlCommand: Codable, Sendable, Equatable, Hashable {
+	public let op: BotOperation
+	public let request_id: String
+	public let expected_revision: Int64
+	/// 停止世代。`cancel_pause`・`release_handoff` と、停止世代に束縛する操作が使う。
+	public let stop_generation: UInt64?
+	/// `pause`：理由の選択（既定 `external_agent_work`）。
+	public let reason: String?
+	public let note: String?
+	/// `pause`：引き渡しの種類（必須）。
+	public let handoff_mode: BotHandoffMode?
+	/// `pause`：引き渡す範囲。`release_handoff`：解放した範囲。
+	public let scopes: [BotScope]?
+	public let handoff_id: String?
+	/// `resolve_handoff`：元の台帳の `operation_id`。
+	public let operation_id: String?
+	/// `resolve_local_hold`・`retire_local_hold`：保留ID。
+	public let hold_id: String?
+	public let execution_id: String?
+	public let execution_generation: UInt64?
+	/// `issue_approval`（`handoff_cancel_run`）：取り消す Actions run とその attempt。
+	public let run_id: UInt64?
+	public let run_attempt: UInt32?
+	/// 別承認の ID（`force_*`・`resolve_handoff`）、または失効させる承認・委任・grant の ID。
+	public let approval_id: String?
+	public let approval_kind: BotApprovalKind?
+	/// 証跡の参照・理由（`resolve_local_hold`・`retire_local_hold`・`release_handoff`）。
+	public let evidence_ref: String?
+	/// 成果物のリンク（`release_handoff`）。
+	public let link: String?
+	/// 操作ごとの明示確認。`resume`＝外部作業・引き渡しがない確認（`none` の再開）、`cancel_pause`＝
+	/// 引き渡しは開始していない確認、`release_handoff`＝終了・今後書込みなしの確認。
+	public let confirm: Bool?
+	/// `issue_grant`：許可する操作（`force_interrupt`／`force_terminate`／`pause`）と主体。
+	public let grant_operation: String?
+	public let subject: String?
+
+	public init(op: BotOperation, request_id: String, expected_revision: Int64, stop_generation: UInt64?, reason: String?, note: String?, handoff_mode: BotHandoffMode?, scopes: [BotScope]?, handoff_id: String?, operation_id: String?, hold_id: String?, execution_id: String?, execution_generation: UInt64?, run_id: UInt64?, run_attempt: UInt32?, approval_id: String?, approval_kind: BotApprovalKind?, evidence_ref: String?, link: String?, confirm: Bool?, grant_operation: String?, subject: String?) {
+		self.op = op
+		self.request_id = request_id
+		self.expected_revision = expected_revision
+		self.stop_generation = stop_generation
+		self.reason = reason
+		self.note = note
+		self.handoff_mode = handoff_mode
+		self.scopes = scopes
+		self.handoff_id = handoff_id
+		self.operation_id = operation_id
+		self.hold_id = hold_id
+		self.execution_id = execution_id
+		self.execution_generation = execution_generation
+		self.run_id = run_id
+		self.run_attempt = run_attempt
+		self.approval_id = approval_id
+		self.approval_kind = approval_kind
+		self.evidence_ref = evidence_ref
+		self.link = link
+		self.confirm = confirm
+		self.grant_operation = grant_operation
+		self.subject = subject
+	}
+}
+
+/// 停止の4状態。`Pausing` は新規を遮断して排出している途中で、外部作業はまだ始められない。
+public enum BotPhase: String, Codable, Sendable, Equatable, Hashable {
+	case running
+	case pausing
+	case paused
+	case resuming
+}
+
+/// 引き渡し1件（`registered`）の表示。
+public struct BotHandoffView: Codable, Sendable, Equatable, Hashable {
+	public let handoff_id: String
+	public let scope: BotScope
+	/// `requested`／`active`／`released`／`cancelled`。
+	public let state: String
+
+	public init(handoff_id: String, scope: BotScope, state: String) {
+		self.handoff_id = handoff_id
+		self.scope = scope
+		self.state = state
+	}
+}
+
+/// 未確定の項目（確認対象）。
+public struct BotUnresolvedView: Codable, Sendable, Equatable, Hashable {
+	/// 理由コード（`bot_pause_handoff_unresolved`・`bot_pause_stop_registration_missing` など）。
+	public let code: String
+	/// 対象（実行ID・操作ID・保留IDなど）。
+	public let target: String
+	public let scope: BotScope
+	/// 不足している証拠・次の確認。
+	public let detail: String
+
+	public init(code: String, target: String, scope: BotScope, detail: String) {
+		self.code = code
+		self.target = target
+		self.scope = scope
+		self.detail = detail
+	}
+}
+
+/// 有効な個別排他。
+public struct BotExclusionView: Codable, Sendable, Equatable, Hashable {
+	public let exclusion_id: String
+	public let scope: BotScope
+	/// 元の停止世代。
+	public let origin_generation: UInt64
+	/// 由来（`cancelled_unconfirmed`・`ledger`・`local_hold`・`persistent_exclusion`・`handoff`）。
+	public let source: String
+
+	public init(exclusion_id: String, scope: BotScope, origin_generation: UInt64, source: String) {
+		self.exclusion_id = exclusion_id
+		self.scope = scope
+		self.origin_generation = origin_generation
+		self.source = source
+	}
+}
+
+/// `GET /v2/bot-control` の応答。通信断のときクライアントは最終確認時刻（`checked_at`）と状態未確認を出し、
+/// 成功を先取りしない。
+public struct BotControlStatus: Codable, Sendable, Equatable, Hashable {
+	public let phase: BotPhase
+	public let revision: Int64
+	/// 稼働世代。停止のたびに進み、旧世代の起点は新規確定できない。
+	public let generation: UInt64
+	public let reason: String?
+	public let note: String?
+	/// 操作起点（`web`／`cli`）。
+	public let origin: String?
+	public let actor: String?
+	public let since: Date?
+	public let handoff_mode: BotHandoffMode?
+	public let handoffs: [BotHandoffView]?
+	public let unresolved: [BotUnresolvedView]?
+	public let exclusions: [BotExclusionView]?
+	/// 解除条件・次にできること（理由コード）。
+	public let conditions: [String]?
+	/// 「外部作業開始可」。`Paused` で `registered` の引き渡しが `active` のときだけ真。
+	public let external_work_ready: Bool
+	/// 停止取消済みで、対象は未確認（Running でも外部作業可と表示しない）。
+	public let cancelled_unconfirmed: Bool
+	/// 停止が目安（24時間）を超えた。警告だけで、自動再開しない。
+	public let overlong: Bool
+	public let checked_at: Date
+
+	public init(phase: BotPhase, revision: Int64, generation: UInt64, reason: String?, note: String?, origin: String?, actor: String?, since: Date?, handoff_mode: BotHandoffMode?, handoffs: [BotHandoffView]?, unresolved: [BotUnresolvedView]?, exclusions: [BotExclusionView]?, conditions: [String]?, external_work_ready: Bool, cancelled_unconfirmed: Bool, overlong: Bool, checked_at: Date) {
+		self.phase = phase
+		self.revision = revision
+		self.generation = generation
+		self.reason = reason
+		self.note = note
+		self.origin = origin
+		self.actor = actor
+		self.since = since
+		self.handoff_mode = handoff_mode
+		self.handoffs = handoffs
+		self.unresolved = unresolved
+		self.exclusions = exclusions
+		self.conditions = conditions
+		self.external_work_ready = external_work_ready
+		self.cancelled_unconfirmed = cancelled_unconfirmed
+		self.overlong = overlong
+		self.checked_at = checked_at
+	}
+}
+
+/// `POST /v2/bot-control` の応答。発行した秘密や ID は一度だけここに返す。
+public struct BotControlResponse: Codable, Sendable, Equatable, Hashable {
+	public let status: BotControlStatus
+	/// `issue_approval`・`issue_grant`・`issue_read_delegation`・`resolve_handoff` が返す ID。
+	public let issued_id: String?
+	/// `issue_read_delegation` が一度だけ返す不透明トークン。サービスは平文を保存しない。
+	public let issued_token: String?
+
+	public init(status: BotControlStatus, issued_id: String?, issued_token: String?) {
+		self.status = status
+		self.issued_id = issued_id
+		self.issued_token = issued_token
 	}
 }
 
@@ -3073,6 +3321,367 @@ public struct CreateVaultDocRequest: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 読み出し時の表示区分（設計書 §6）。初版で③になるのは、既存フィールド（`by_policy`、`Superseded`
+/// など）から確認できる場合だけ。セッション終了による閉鎖など、保存済みの原因がないものは④になる。
+public enum DecisionRecordClass: String, Codable, Sendable, Equatable, Hashable {
+	/// ① 正式パック。
+	case formalPack = "formal_pack"
+	/// ② 旧控え（#655 の JSONL）あり。
+	case legacyReceipt = "legacy_receipt"
+	/// ③ 旧控え対象外（既存フィールドから確認できた場合だけ）。
+	case notEligibleForLegacy = "not_eligible_for_legacy"
+	/// ④ 旧記録・スナップショットなし（記録なし・対象性未確認）。
+	case noRecord = "no_record"
+}
+
+/// 設定で有効化できる判断の区分（初版は 1 つだけ）。未許可・未知の値は [`DecisionScope::parse`] が断る。
+public enum DecisionScope: String, Codable, Sendable, Equatable, Hashable {
+	case ordinaryAnswerAttention = "ordinary_answer_attention"
+}
+
+/// 提示版の選択肢1つ。`key` は表示順と独立した安定キー。
+public struct PresentedOption: Codable, Sendable, Equatable, Hashable {
+	public let key: String
+	public let label: String
+
+	public init(key: String, label: String) {
+		self.key = key
+		self.label = label
+	}
+}
+
+/// サービスが組み立てて deck-store に渡す、提示版の中身。ハッシュは入れない（store が算出する）。
+public struct DecisionSnapshot: Codable, Sendable, Equatable, Hashable {
+	public let model_version: UInt32
+	/// 提示した問い（伏字済み）。
+	public let ask: String
+	public let options: [PresentedOption]?
+	public let multi_select: Bool?
+	public let recommended_key: String?
+	public let recommendation_basis: String?
+	/// リスク階層（`risk` の文字列）、可逆性、期限、前提の表示。
+	public let risk: String?
+	public let reversibility: String?
+	public let deadline: Date?
+	public let premise: String?
+	/// 提示できなかった・材料が足りなかった項目の印。
+	public let missing: [String]?
+
+	public init(model_version: UInt32, ask: String, options: [PresentedOption]?, multi_select: Bool?, recommended_key: String?, recommendation_basis: String?, risk: String?, reversibility: String?, deadline: Date?, premise: String?, missing: [String]?) {
+		self.model_version = model_version
+		self.ask = ask
+		self.options = options
+		self.multi_select = multi_select
+		self.recommended_key = recommended_key
+		self.recommendation_basis = recommendation_basis
+		self.risk = risk
+		self.reversibility = reversibility
+		self.deadline = deadline
+		self.premise = premise
+		self.missing = missing
+	}
+}
+
+/// 却下・見送りの理由コード。`Other` だけでは足りない（説明が要る）。
+public enum DecisionReasonCode: String, Codable, Sendable, Equatable, Hashable {
+	case insufficientEvidence = "insufficient_evidence"
+	case riskTooHigh = "risk_too_high"
+	case lowPriority = "low_priority"
+	case other
+	/// 機微な事情のため理由は非開示（本人の理由を創作しない）。
+	case undisclosed
+}
+
+/// 人が却下・見送りするときの理由。
+public struct DecisionReason: Codable, Sendable, Equatable, Hashable {
+	public let code: DecisionReasonCode
+	public let text: String?
+
+	public init(code: DecisionReasonCode, text: String?) {
+		self.code = code
+		self.text = text
+	}
+}
+
+/// パックの確定の部分（設計書 §2 `resolution`）。
+public struct PackResolution: Codable, Sendable, Equatable, Hashable {
+	public let resolved_at: Date
+	/// 閉鎖イベント固有の rev。バッチ末尾の rev ではない。
+	public let event_rev: Int64
+	/// 操作者の種別（初版は `user` のみ）。
+	public let actor_kind: String
+	/// 認証由来の主体参照。個人を識別できなければ `None`（本人名は推測しない）。
+	public let principal_ref: String?
+	/// 選んだ案のキー。
+	public let chosen_keys: [String]?
+	/// 操作：`approve`（選択）／`approve_with_edits`（修正して承認＝条件付き承認）／`text`（自由記述）／
+	/// `dismiss`（見送り・却下）。
+	public let operation: String
+	/// 条件付き承認で添えた修正指示（伏字済み）。`approve_with_edits` のときだけ入る。
+	public let edits: String?
+	/// 自由記述の答え（伏字済み）。`text` のときだけ入る。
+	public let answer_text: String?
+	public let reason: DecisionReason?
+
+	public init(resolved_at: Date, event_rev: Int64, actor_kind: String, principal_ref: String?, chosen_keys: [String]?, operation: String, edits: String?, answer_text: String?, reason: DecisionReason?) {
+		self.resolved_at = resolved_at
+		self.event_rev = event_rev
+		self.actor_kind = actor_kind
+		self.principal_ref = principal_ref
+		self.chosen_keys = chosen_keys
+		self.operation = operation
+		self.edits = edits
+		self.answer_text = answer_text
+		self.reason = reason
+	}
+}
+
+/// 提示版が見せた判断材料1つ。出所のスタンプを必ず持つ（設計書 §2）。
+public struct DecisionMaterial: Codable, Sendable, Equatable, Hashable {
+	public let material_id: String
+	/// 発生元（例：`attention`）。
+	public let origin: String
+	/// 種類（例：`premise`、`session`）。
+	public let kind: String
+	/// 安定識別子（判断 ID、セッション ID など）。
+	public let stable_id: String
+	/// 版／rev。取れないときは `None` にして `version_absent_reason` を書く。
+	public let version: String?
+	public let version_absent_reason: String?
+	/// 取得時刻。取れていない資料に時刻を作らない。
+	public let fetched_at: Date?
+	/// 取得・公開の状態（`fetched`／`not_fetched` など）。
+	public let status: String
+	/// 提示に使った、伏字済みの要約・抜粋。
+	public let excerpt: String
+	/// 抜粋（UTF-8、伏字済み）の SHA-256（16 進）。サービスは渡さず、deck-store が算出する。
+	public let excerpt_hash: String?
+
+	public init(material_id: String, origin: String, kind: String, stable_id: String, version: String?, version_absent_reason: String?, fetched_at: Date?, status: String, excerpt: String, excerpt_hash: String?) {
+		self.material_id = material_id
+		self.origin = origin
+		self.kind = kind
+		self.stable_id = stable_id
+		self.version = version
+		self.version_absent_reason = version_absent_reason
+		self.fetched_at = fetched_at
+		self.status = status
+		self.excerpt = excerpt
+		self.excerpt_hash = excerpt_hash
+	}
+}
+
+/// 関係セッションの固定位置。
+public struct SessionRef: Codable, Sendable, Equatable, Hashable {
+	public let session: String
+	public let seq: UInt32?
+
+	public init(session: String, seq: UInt32?) {
+		self.session = session
+		self.seq = seq
+	}
+}
+
+/// 伏字の置換箇所1つ。元の値や元の位置・長さは持たない。
+public struct Replacement: Codable, Sendable, Equatable, Hashable {
+	/// 置換したフィールドのパス（例：`ask`、`options[1]`）。
+	public let path: String
+	/// 置換の種類（秘密の名前など）。
+	public let kind: String
+	public let marker: String
+
+	public init(path: String, kind: String, marker: String) {
+		self.path = path
+		self.kind = kind
+		self.marker = marker
+	}
+}
+
+/// 伏字の記録（設計書 §2 `redaction`）。
+public struct RedactionRecord: Codable, Sendable, Equatable, Hashable {
+	public let ruleset_id: String
+	public let ruleset_version: UInt32
+	public let replacements: [Replacement]?
+	/// 欠損として扱った欄。
+	public let missing: [String]?
+	/// 切り詰めた欄。
+	public let truncated: [String]?
+
+	public init(ruleset_id: String, ruleset_version: UInt32, replacements: [Replacement]?, missing: [String]?, truncated: [String]?) {
+		self.ruleset_id = ruleset_id
+		self.ruleset_version = ruleset_version
+		self.replacements = replacements
+		self.missing = missing
+		self.truncated = truncated
+	}
+}
+
+/// パックの整合性。
+public struct PackIntegrity: Codable, Sendable, Equatable, Hashable {
+	public let canonical_version: UInt32
+	public let hash_algorithm: String
+	/// `integrity.content_hash` 自身を除く全欄の正規化 JSON の SHA-256。保存・内部照合用の原本の値で、
+	/// 追加伏字をかけた読み出しと、書き出しでは返さない（空で、JSON には出ない）。
+	public let content_hash: String?
+	/// 読み出し専用。読み出しで返す本文（現在の伏字方針の追加伏字を当てたあと）の SHA-256 で、書き出し
+	/// （export）の返却 JSON には出ない（export の検証は `export_hash` を使う）。`content_hash` は保存した
+	/// 原本の値のままで、追加伏字があると返した本文とは一致しない。読み出した本文の検証にはこちらを使う。
+	/// 保存した本文には入らない（`integrity.projection_hash` を除いた全欄の正規化 JSON から算出する）。
+	public let projection_hash: String?
+
+	public init(canonical_version: UInt32, hash_algorithm: String, content_hash: String?, projection_hash: String?) {
+		self.canonical_version = canonical_version
+		self.hash_algorithm = hash_algorithm
+		self.content_hash = content_hash
+		self.projection_hash = projection_hash
+	}
+}
+
+/// 確定した正式パック。
+public struct DecisionExplanationPack: Codable, Sendable, Equatable, Hashable {
+	public let schema_version: UInt32
+	public let record_kind: String
+	public let pack_id: String
+	public let judgment_id: AttentionId
+	public let project_id: ProjectId
+	public let scope: DecisionScope
+	public let presentation_id: String
+	/// 保存した提示版のハッシュ（原本の値）。追加伏字をかけた読み出しでは返さない（空で、JSON には出ない）。
+	public let presentation_hash: String?
+	public let snapshot: DecisionSnapshot
+	public let resolution: PackResolution
+	public let materials: [DecisionMaterial]
+	public let session_refs: [SessionRef]
+	public let redaction: RedactionRecord
+	public let integrity: PackIntegrity
+
+	public init(schema_version: UInt32, record_kind: String, pack_id: String, judgment_id: AttentionId, project_id: ProjectId, scope: DecisionScope, presentation_id: String, presentation_hash: String?, snapshot: DecisionSnapshot, resolution: PackResolution, materials: [DecisionMaterial], session_refs: [SessionRef], redaction: RedactionRecord, integrity: PackIntegrity) {
+		self.schema_version = schema_version
+		self.record_kind = record_kind
+		self.pack_id = pack_id
+		self.judgment_id = judgment_id
+		self.project_id = project_id
+		self.scope = scope
+		self.presentation_id = presentation_id
+		self.presentation_hash = presentation_hash
+		self.snapshot = snapshot
+		self.resolution = resolution
+		self.materials = materials
+		self.session_refs = session_refs
+		self.redaction = redaction
+		self.integrity = integrity
+	}
+}
+
+/// 判断の説明の照会結果（`GET /v2/attention/{id}/explanation`）。
+public struct DecisionExplanation: Codable, Sendable, Equatable, Hashable {
+	public let judgment_id: AttentionId
+	public let `class`: DecisionRecordClass
+	/// ① のときだけ。照合に成功した本文。
+	public let pack: DecisionExplanationPack?
+	/// 照合に失敗した（未知版・ハッシュ不一致）。本文は返さず、再現不能として隔離する。
+	public let unreproducible: Bool?
+	/// 厳格範囲の閉鎖に保存した原因（`stale_premise`＝前提の期限切れ、`superseded`＝置換 など）。
+	/// 閉鎖の原因を保存していない判断では入らない。
+	public let closure_cause: String?
+	/// 表示に添える注意（旧控えの「提示内容の整合性は未検証」など）。
+	public let notes: [String]?
+
+	public init(judgment_id: AttentionId, class: DecisionRecordClass, pack: DecisionExplanationPack?, unreproducible: Bool?, closure_cause: String?, notes: [String]?) {
+		self.judgment_id = judgment_id
+		self.class = `class`
+		self.pack = pack
+		self.unreproducible = unreproducible
+		self.closure_cause = closure_cause
+		self.notes = notes
+	}
+}
+
+/// 保存した提示版（`POST /v2/attention/{id}/presentation` の応答と、パックの元）。
+public struct DecisionPresentation: Codable, Sendable, Equatable, Hashable {
+	/// 提示版 ID。確定のときにクライアントが返す。
+	public let presentation_id: String
+	public let judgment_id: AttentionId
+	public let project_id: ProjectId
+	public let scope: DecisionScope
+	public let presented_at: Date
+	public let snapshot: DecisionSnapshot
+	public let materials: [DecisionMaterial]?
+	public let session_refs: [SessionRef]?
+	public let redaction: RedactionRecord
+	/// 版付き正規化 JSON の SHA-256。クライアントの値は採用しない（store が算出する）。
+	public let presentation_hash: String?
+
+	public init(presentation_id: String, judgment_id: AttentionId, project_id: ProjectId, scope: DecisionScope, presented_at: Date, snapshot: DecisionSnapshot, materials: [DecisionMaterial]?, session_refs: [SessionRef]?, redaction: RedactionRecord, presentation_hash: String?) {
+		self.presentation_id = presentation_id
+		self.judgment_id = judgment_id
+		self.project_id = project_id
+		self.scope = scope
+		self.presented_at = presented_at
+		self.snapshot = snapshot
+		self.materials = materials
+		self.session_refs = session_refs
+		self.redaction = redaction
+		self.presentation_hash = presentation_hash
+	}
+}
+
+/// 区分の有効化・無効化の変更1件。
+public struct DecisionScopeChange: Codable, Sendable, Equatable, Hashable {
+	/// 区分名。許可リストにない値は、変更全体を `422 decision_scope_not_supported` で断る。
+	public let scope: String
+	public let enabled: Bool
+	/// 読んだときの `revision`。食い違えば `409`。未設定の区分には `0`。
+	public let expected_revision: Int64
+
+	public init(scope: String, enabled: Bool, expected_revision: Int64) {
+		self.scope = scope
+		self.enabled = enabled
+		self.expected_revision = expected_revision
+	}
+}
+
+/// 区分が今どういう状態か（画面に理由を見せる）。
+public enum DecisionScopeState: String, Codable, Sendable, Equatable, Hashable {
+	/// 明示有効化され、このビルドも対応している。
+	case enabled
+	/// 利用者がまだ有効化していない（または OFF にした）。
+	case notEnabled = "not_enabled"
+	/// 設定は ON だが、このビルドが対応しない（有効化ビルド機能なし）。厳格な強制はしない。
+	case buildUnavailable = "build_unavailable"
+}
+
+/// 企画×区分の設定1件（`GET /v2/projects/{project}/decision-explanation`）。
+public struct DecisionScopeSetting: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	public let scope: DecisionScope
+	/// 保存してある設定（ビルドが対応しなくても保存値は見せる）。
+	public let enabled: Bool
+	/// 同時更新の検査用。有効化世代（`generation`）とは別。
+	public let revision: Int64
+	/// 有効化するたびに進む世代。新規 Open はこの世代で登録され、世代が違う Open は強制しない。
+	public let generation: Int64
+	public let state: DecisionScopeState
+
+	public init(project: ProjectId, scope: DecisionScope, enabled: Bool, revision: Int64, generation: Int64, state: DecisionScopeState) {
+		self.project = project
+		self.scope = scope
+		self.enabled = enabled
+		self.revision = revision
+		self.generation = generation
+		self.state = state
+	}
+}
+
+/// 設定の一覧の応答。
+public struct DecisionScopeList: Codable, Sendable, Equatable, Hashable {
+	public let items: [DecisionScopeSetting]
+
+	public init(items: [DecisionScopeSetting]) {
+		self.items = items
+	}
+}
+
 public struct DenyAnswer: Codable, Sendable, Equatable, Hashable {
 	/// Agent に返す理由。
 	public let message: String
@@ -3820,6 +4429,54 @@ public struct EventsQuery: Codable, Sendable, Equatable, Hashable {
 		self.since = since
 		self.detail = detail
 		self.ping = ping
+	}
+}
+
+/// 正式パックの対象の判断への答え（`POST /v2/attention/{id}/explained-answer`）。
+/// 既存の [`AnswerRequest`] は変えず、見せた提示版と理由を足して送る。旧クライアントが従来の回答の
+/// 道で対象の判断に答えると、確定せずに再表示を求める。
+public struct ExplainedAnswerRequest: Codable, Sendable, Equatable, Hashable {
+	public let answer: AnswerRequest
+	/// 見せた提示版の ID（`DecisionPresentation::presentation_id`）。
+	public let presentation_id: String
+	/// 却下・見送りの理由。人の却下・見送りでは必須。
+	public let reason: DecisionReason?
+
+	public init(answer: AnswerRequest, presentation_id: String, reason: DecisionReason?) {
+		self.answer = answer
+		self.presentation_id = presentation_id
+		self.reason = reason
+	}
+}
+
+/// 判断の説明パックの書き出し1件（`GET /v2/export` の `decision_explanation_packs`、#207）。
+public struct ExportedDecisionPack: Codable, Sendable, Equatable, Hashable {
+	public let kind: String
+	public let schema_version: UInt32
+	public let judgment_id: AttentionId
+	public let pack_id: String
+	public let snapshot: DecisionSnapshot
+	public let resolution: PackResolution
+	public let materials: [DecisionMaterial]
+	public let session_refs: [SessionRef]
+	public let redaction: RedactionRecord
+	public let integrity: PackIntegrity
+	/// この書き出し1件（`export_hash` 自身を除く全欄）の正規化 JSON の SHA-256。返した JSON から再計算できる。
+	/// 保存した原本の `integrity.content_hash` は返さない（この値で検証する）。
+	public let export_hash: String?
+
+	public init(kind: String, schema_version: UInt32, judgment_id: AttentionId, pack_id: String, snapshot: DecisionSnapshot, resolution: PackResolution, materials: [DecisionMaterial], session_refs: [SessionRef], redaction: RedactionRecord, integrity: PackIntegrity, export_hash: String?) {
+		self.kind = kind
+		self.schema_version = schema_version
+		self.judgment_id = judgment_id
+		self.pack_id = pack_id
+		self.snapshot = snapshot
+		self.resolution = resolution
+		self.materials = materials
+		self.session_refs = session_refs
+		self.redaction = redaction
+		self.integrity = integrity
+		self.export_hash = export_hash
 	}
 }
 
@@ -6252,6 +6909,15 @@ public struct SetAttentionLimitRequest: Codable, Sendable, Equatable, Hashable {
 		self.hold_limit = hold_limit
 		self.daily_target = daily_target
 		self.idempotency_key = idempotency_key
+	}
+}
+
+/// 有効化・無効化の要求（`PUT /v2/projects/{project}/decision-explanation`）。
+public struct SetDecisionScopeRequest: Codable, Sendable, Equatable, Hashable {
+	public let changes: [DecisionScopeChange]
+
+	public init(changes: [DecisionScopeChange]) {
+		self.changes = changes
 	}
 }
 

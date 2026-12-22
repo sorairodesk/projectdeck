@@ -16,7 +16,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42,
+    V41, V42, V43, V44,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -29,6 +29,10 @@ pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u3
 /// 上げた版へ切り替えたあとに戻すには、移行の前に取った写し（`backups/deck-v<n>-*.sqlite3`）から
 /// 復元する。決まりの全体は `docs/data-compat.md`。
 pub(crate) const MIN_READER: u32 = 22;
+
+/// 判断の説明パックの移行（#246）の版。この移行は表を足すだけで [`MIN_READER`] を上げないが、区分を
+/// 初めて ON にした取引で、保存先の `min_reader` をこの版に上げる（`set_decision_scopes`）。
+pub(crate) const DECISION_EXPLANATION_VERSION: u32 = 43;
 
 /// 読める最も古い版を書いておく表。移行（`user_version`）とは別に持ち、版を進めない。
 /// この表を知らない版は、この表を読まずに無視する。
@@ -918,9 +922,160 @@ ALTER TABLE session_launches ADD COLUMN claude_account TEXT;
 ALTER TABLE session_launches ADD COLUMN claude_default_login INTEGER;
 ";
 
+/// 注意予算と生成側の背圧（#272、設計 v2.7）。表を足すだけで、前の版は知らずに無視する。
+///
+/// - `attention_pressure_policy`：企画ごとの新ポリシー。行がなければ世代0の未設定 observe。`generation` は
+///   新設定・旧設定の行の有無・旧 `hold_limit/daily_target` のどれかが変わったときだけ進める（旧設定を
+///   消しても世代は残す）。`since_*` は段のランタイム欄で、世代を進めない。旧設定は
+///   `project_attention_limits` が唯一の正本で、ここへ複製しない。
+/// - `attention_settings_idempotency`：設定 API の成功済みの応答の控え。設定・世代・監査と同じ
+///   トランザクションで確定する。
+/// - `attention_pressure_audit`：設定変更の監査。主体・世代・要点だけを持つ。
+const V42: &str = "
+CREATE TABLE attention_pressure_policy (
+    project TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL,
+    mode TEXT NOT NULL,
+    l1_trigger INTEGER,
+    l1_release INTEGER,
+    l1_source TEXT,
+    l2_trigger INTEGER,
+    l2_release INTEGER,
+    l2_source TEXT,
+    l3_release INTEGER,
+    l3_source TEXT,
+    max_concurrent INTEGER,
+    needs_reconfirm INTEGER NOT NULL,
+    blocked_l1 INTEGER NOT NULL,
+    blocked_l2 INTEGER NOT NULL,
+    checked_hold_limit INTEGER,
+    since_l1 INTEGER,
+    since_l2 INTEGER,
+    since_l3 INTEGER,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE attention_settings_idempotency (
+    principal TEXT NOT NULL,
+    route TEXT NOT NULL,
+    project TEXT NOT NULL,
+    key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    headers TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (principal, route, project, key)
+);
+CREATE TABLE attention_pressure_audit (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    operation TEXT NOT NULL,
+    principal TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    detail TEXT NOT NULL
+);
+CREATE INDEX attention_pressure_audit_by_project ON attention_pressure_audit(project, seq);
+";
+
+/// #246: 判断の説明パック。表を足すだけで、前の版は無視する。区分を初めて ON にした取引で、保存先の
+/// `min_reader` をこの版に上げる（`DECISION_EXPLANATION_VERSION`）。既存の行と旧控え（JSONL）は移さず、
+/// 設定は全部 OFF（行なし）で始まる。後続版の補助原因の表はここに含めない。
+const V43: &str = "
+CREATE TABLE decision_presentations (
+    presentation_id TEXT PRIMARY KEY,
+    judgment_id TEXT NOT NULL,
+    project TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    model_version INTEGER NOT NULL,
+    canonical_version INTEGER NOT NULL,
+    presentation_hash TEXT NOT NULL,
+    body TEXT NOT NULL,
+    is_current INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
+    UNIQUE (judgment_id, seq)
+);
+CREATE UNIQUE INDEX decision_presentations_current ON decision_presentations(judgment_id)
+    WHERE is_current = 1;
+CREATE INDEX decision_presentations_by_project ON decision_presentations(project, created_at);
+
+CREATE TABLE decision_explanation_packs (
+    pack_id TEXT PRIMARY KEY,
+    judgment_id TEXT NOT NULL UNIQUE,
+    closure_rev INTEGER NOT NULL UNIQUE,
+    project TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    presentation_id TEXT NOT NULL REFERENCES decision_presentations(presentation_id),
+    schema_version INTEGER NOT NULL,
+    canonical_version INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX decision_explanation_packs_by_project ON decision_explanation_packs(project, created_at);
+
+CREATE TABLE decision_explanation_corrections (
+    correction_id TEXT PRIMARY KEY,
+    pack_id TEXT NOT NULL REFERENCES decision_explanation_packs(pack_id),
+    original_hash TEXT NOT NULL,
+    corrected_at INTEGER NOT NULL,
+    corrected_by TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE INDEX decision_explanation_corrections_by_pack ON decision_explanation_corrections(pack_id);
+
+CREATE TABLE decision_explanation_scopes (
+    project TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    revision INTEGER NOT NULL,
+    generation INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    -- 区分を最後に実際に変えた取引で記録した出来事の rev。
+    changed_rev INTEGER NOT NULL,
+    PRIMARY KEY (project, scope)
+);
+
+CREATE TABLE decision_scope_enrollments (
+    judgment_id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    issuer TEXT NOT NULL,
+    open_rev INTEGER NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE decision_explanation_receipts (
+    response_key TEXT PRIMARY KEY,
+    principal_ref TEXT,
+    judgment_id TEXT NOT NULL UNIQUE,
+    pack_id TEXT NOT NULL REFERENCES decision_explanation_packs(pack_id),
+    closure_rev INTEGER NOT NULL
+);
+
+CREATE TABLE decision_closure_causes (
+    closure_rev INTEGER PRIMARY KEY,
+    judgment_id TEXT NOT NULL UNIQUE,
+    route_class TEXT NOT NULL,
+    cause TEXT NOT NULL
+);
+
+-- 確定の後続配信（頼んだ dot への答えの知らせ）の未配信印。確定と同じトランザクションで入れ、
+-- 配信できたら delivered_at を入れる。起動後に未配信分を再送する。
+CREATE TABLE decision_answer_deliveries (
+    judgment_id TEXT PRIMARY KEY,
+    closure_rev INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    delivered_at INTEGER
+);
+";
+
 /// #773: Bot 一時停止の永続表。表を足すだけなので、前の版でも読める。制御状態は1行（版つきの比較更新）、
 /// 監査は足すだけ、ほかの表は ID ごとの本文（JSON）。
-const V42: &str = "
+const V44: &str = "
 CREATE TABLE bot_control (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     revision INTEGER NOT NULL,
@@ -968,6 +1123,60 @@ CREATE TABLE bot_session_origins (
     updated_at INTEGER NOT NULL
 );
 ";
+
+/// bot の一時停止の移行（#773）の版。
+const BOT_CONTROL_VERSION: usize = 44;
+
+/// V44 が足す表と欄。V44 へ表や欄を足すときは、ここにも足す（[`check_bot_control`] が起動時に照らす）。
+const BOT_CONTROL_SCHEMA: &[(&str, &[&str])] = &[
+    ("bot_control", &["id", "revision", "body", "updated_at"]),
+    ("bot_control_audit", &["seq", "at", "body"]),
+    ("bot_external_issuance", &["id", "body", "updated_at"]),
+    ("bot_control_grants", &["id", "body", "updated_at"]),
+    ("bot_control_approvals", &["id", "body", "updated_at"]),
+    (
+        "bot_control_read_delegations",
+        &["id", "body", "updated_at"],
+    ),
+    ("bot_service_boots", &["id", "body", "updated_at"]),
+    ("bot_control_requests", &["id", "body", "updated_at"]),
+    ("bot_session_origins", &["id", "body", "updated_at"]),
+];
+
+/// V44 の表と欄が、保存先の版と合っているかを確かめる。
+///
+/// V44 の表は、開発中に別の版の番号（42）で作られたことがあり、中身もあとから増えた。移行は版の
+/// 番号だけを見るので、そのまま開くと表が重なるか、足した表がないまま動く。そこで、V44 より前の版
+/// なのに表がある保存先と、V44 以降なのに表か欄が欠けている保存先を、どちらも断る。
+/// 移行と写しの前と、移行のあとに呼ぶ。
+pub(crate) fn check_bot_control(connection: &Connection) -> Result<(), StoreError> {
+    let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let version = version as usize;
+    let refuse = |detail: String| {
+        Err(StoreError::Conflict(format!(
+            "開発中の版で作った保存先なので開かない。作り直す（{detail}）"
+        )))
+    };
+    for (table, columns) in BOT_CONTROL_SCHEMA {
+        let mut statement = connection.prepare("SELECT name FROM pragma_table_info(?1)")?;
+        let found = statement
+            .query_map([table], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if version < BOT_CONTROL_VERSION {
+            if !found.is_empty() {
+                return refuse(format!("版 {version} なのに表 {table} がある"));
+            }
+            continue;
+        }
+        if found.is_empty() {
+            return refuse(format!("表 {table} がない"));
+        }
+        if let Some(column) = columns.iter().find(|c| !found.iter().any(|f| f == *c)) {
+            return refuse(format!("欄 {table}.{column} がない"));
+        }
+    }
+    Ok(())
+}
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。
 pub(crate) enum Found {
@@ -1077,5 +1286,35 @@ pub(crate) fn migrate(connection: &mut Connection, migrations: &[&str]) -> Resul
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
         tx.pragma_update(None, "user_version", version as i64 + 1)?;
         tx.commit()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 起動時に照らす一覧が、V44 の SQL が作る表と欄に一致する（足し忘れを見つける）。
+    #[test]
+    fn the_bot_control_list_matches_the_migration() {
+        let names = |c: &Connection, sql: &str| -> Vec<String> {
+            let mut statement = c.prepare(sql).unwrap();
+            let rows = statement.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(V44).unwrap();
+        let made = names(
+            &c,
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        );
+        let listed: Vec<&str> = BOT_CONTROL_SCHEMA.iter().map(|(table, _)| *table).collect();
+        assert_eq!(made, listed);
+        for (table, columns) in BOT_CONTROL_SCHEMA {
+            let made = names(
+                &c,
+                &format!("SELECT name FROM pragma_table_info('{table}')"),
+            );
+            assert_eq!(made, *columns, "{table}");
+        }
     }
 }

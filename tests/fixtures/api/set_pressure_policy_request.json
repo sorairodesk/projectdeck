@@ -1,0 +1,9 @@
+{
+  "accept_adjacent_threshold": false,
+  "confirmed_hold_limit": 10,
+  "idempotency_key": "9b2d6c1e-pressure-0001",
+  "l1_release_below_or_at": null,
+  "l1_trigger": 5,
+  "l2_trigger": 8,
+  "mode": "enforce"
+}

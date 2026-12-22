@@ -101,9 +101,11 @@ pub enum BotApprovalKind {
 pub struct BotControlCommand {
     pub op: BotOperation,
     pub request_id: String,
+    #[typeshare(serialized_as = "I54")]
     pub expected_revision: i64,
     /// 停止世代。`cancel_pause`・`release_handoff` と、停止世代に束縛する操作が使う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[typeshare(serialized_as = "Option<U53>")]
     pub stop_generation: Option<u64>,
     /// `pause`：理由の選択（既定 `external_agent_work`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,9 +129,11 @@ pub struct BotControlCommand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[typeshare(serialized_as = "Option<U53>")]
     pub execution_generation: Option<u64>,
     /// `issue_approval`（`handoff_cancel_run`）：取り消す Actions run とその attempt。
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[typeshare(serialized_as = "Option<U53>")]
     pub run_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_attempt: Option<u32>,
@@ -185,6 +189,7 @@ pub struct BotExclusionView {
     pub exclusion_id: String,
     pub scope: BotScope,
     /// 元の停止世代。
+    #[typeshare(serialized_as = "U53")]
     pub origin_generation: u64,
     /// 由来（`cancelled_unconfirmed`・`ledger`・`local_hold`・`persistent_exclusion`・`handoff`）。
     pub source: String,
@@ -196,8 +201,10 @@ pub struct BotExclusionView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotControlStatus {
     pub phase: BotPhase,
+    #[typeshare(serialized_as = "I54")]
     pub revision: i64,
     /// 稼働世代。停止のたびに進み、旧世代の起点は新規確定できない。
+    #[typeshare(serialized_as = "U53")]
     pub generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
