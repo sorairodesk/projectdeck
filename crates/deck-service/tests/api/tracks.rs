@@ -1037,3 +1037,49 @@ async fn a_partly_written_triage_keeps_what_was_written_and_resumes() {
     assert!(declined(&state, 2));
     assert!(state.tracks.iter().all(|card| card.track.id != first.id));
 }
+
+/// `p0`・`p4` は、前の版（`p1`〜`p3` だけを読む）が保存先を読めなくなるので、この版では付けられない。
+#[tokio::test]
+async fn priorities_the_previous_version_cannot_read_are_refused() {
+    let h = harness();
+    for priority in [Priority::P0, Priority::P4] {
+        let request = CreateTrackRequest {
+            priority: Some(priority),
+            ..new_track("優先度", vec![], &format!("c-{priority:?}"))
+        };
+        error(h.post("/v2/tracks", &request).await, ApiErrorKind::Invalid).await;
+    }
+    let request = CreateTrackRequest {
+        priority: Some(Priority::P3),
+        ..new_track("優先度", vec![], "c")
+    };
+    let track: Track = read(h.post("/v2/tracks", &request).await).await;
+    let path = format!("/v2/tracks/{}", track.id);
+    for priority in [Priority::P0, Priority::P4] {
+        let update = UpdateTrackRequest {
+            priority: Some(priority),
+            ..track_change(&format!("u-{priority:?}"))
+        };
+        error(h.post(&path, &update).await, ApiErrorKind::Invalid).await;
+    }
+    let state = h.state().await;
+    let kept = state
+        .tracks
+        .iter()
+        .find(|c| c.track.id == track.id)
+        .unwrap();
+    assert_eq!(
+        kept.track.priority,
+        Some(Priority::P3),
+        "断った値は残らない"
+    );
+    assert_eq!(
+        state
+            .tracks
+            .iter()
+            .filter(|c| c.track.title == "優先度")
+            .count(),
+        1,
+        "断った Track は作らない"
+    );
+}

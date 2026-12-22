@@ -2477,6 +2477,13 @@
         "state": {
           "$ref": "#/$defs/PrReviewState"
         },
+        "text_print": {
+          "description": "読んだ題と本文の指紋。差し戻しのあと、題か本文だけを直した PR を読み直すのに使う（#786）。\nこの欄を足す前の版の記録では省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "title": {
           "description": "PR の題（読み始めたときの値）。",
           "type": "string"
@@ -2517,7 +2524,7 @@
         },
         {
           "const": "declined",
-          "description": "レビュー担当が通さなかった。直す点は `review` にある。新しい push で読み直す。",
+          "description": "レビュー担当が通さなかった。直す点は `review` にある。新しい push か、題・本文の直しで読み直す。",
           "type": "string"
         },
         {

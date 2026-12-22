@@ -230,15 +230,12 @@ fn priority_labels_cover_0_to_4_highest_wins_and_out_of_range_stays_a_tag() {
             })
             .collect::<Vec<_>>()
     };
-    // 0 が最も高く、4 保留まで読める。
-    assert_eq!(
-        priority_and_tags(&labels(&["priority:0"])).0,
-        Some(Priority::P0)
-    );
-    assert_eq!(
-        priority_and_tags(&labels(&["priority:4"])).0,
-        Some(Priority::P4)
-    );
+    // 0 と 4 は、前の版が読めない値なので、この版では優先度にせずタグのまま残す。
+    for name in ["priority:0", "priority:4"] {
+        let (priority, tags) = priority_and_tags(&labels(&[name]));
+        assert_eq!(priority, None, "{name}");
+        assert_eq!(tags, [Tag(name.into())]);
+    }
     // 複数あれば高いほう（小さい値）を採る。
     assert_eq!(
         priority_and_tags(&labels(&["priority:4", "priority:1"])).0,
@@ -246,7 +243,7 @@ fn priority_labels_cover_0_to_4_highest_wins_and_out_of_range_stays_a_tag() {
     );
     assert_eq!(
         priority_and_tags(&labels(&["priority:3", "priority:0"])).0,
-        Some(Priority::P0)
+        Some(Priority::P3)
     );
     // 旧3段階の意味は変わらない。
     assert_eq!(

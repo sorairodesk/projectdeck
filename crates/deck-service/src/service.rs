@@ -37,11 +37,12 @@ mod attachments;
 mod attention;
 mod attention_digest;
 mod attention_seen;
+mod attention_stale;
 mod attention_stats;
 mod attention_timeout;
 mod calibration;
 pub(crate) use attention_digest::PushPlan;
-pub(crate) use attention_timeout::ask_timeout_properties;
+pub(crate) use attention_timeout::{SUPERSEDED_REASON, ask_timeout_properties};
 mod board_sync;
 mod budget_policy;
 mod clarify;
@@ -78,6 +79,7 @@ pub use drain::{DRAIN_MAX_SECS, DRAIN_PATH};
 pub(crate) use sessions::{BlockAttachment, BlockReply, append_launch, gh_env_for};
 mod export;
 mod fix_loop;
+mod icon_suggest;
 mod ideas;
 mod integrity_watch;
 mod lane_drift;
@@ -95,6 +97,7 @@ pub use fix_loop::{
     CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks, MAX_MINUTES_RANGE,
     MAX_ROUNDS_RANGE,
 };
+pub use icon_suggest::{IconSuggest, RepoAbout};
 pub use merge_queue::{
     Deployer, MergeQueue, QueueRepo, RunningRelease, SecondReview, SystemDeployer,
 };
@@ -140,6 +143,7 @@ mod time_use;
 mod todo_notice;
 mod traces;
 mod track_order;
+mod track_places;
 mod tracks;
 mod ui_pick;
 mod vault;
@@ -300,6 +304,8 @@ pub struct Service {
     tailscale_identity: std::sync::OnceLock<crate::auth::TailscaleIdentity>,
     /// 画像と版の食い違いを防ぐため、書き込みと削除は `inner` のロックを持ったまま行う。
     icons: IconStore,
+    /// アイコンの提案（`icon_suggest.rs`、#169）。設定しなければ、提案は断る。
+    icon_suggest: std::sync::OnceLock<icon_suggest::IconSuggest>,
     /// 企画の GitHub Projects。dot の `gh` のアカウントを決めるのにも使う。
     pub(crate) boards: HashMap<ProjectId, BoardRef>,
     live: broadcast::Sender<Arc<EventEnvelope>>,
@@ -861,6 +867,7 @@ impl Service {
             api_token: std::sync::OnceLock::new(),
             tailscale_identity: std::sync::OnceLock::new(),
             icons: deps.icons,
+            icon_suggest: std::sync::OnceLock::new(),
             boards: deps.boards,
             live: broadcast::channel(LIVE_BUFFER).0,
             rev: AtomicI64::new(rev.0),

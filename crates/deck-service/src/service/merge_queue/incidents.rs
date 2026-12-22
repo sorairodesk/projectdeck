@@ -19,7 +19,9 @@ use deck_store::StoredState;
 use serde::{Deserialize, Serialize};
 
 use super::super::{Service, lock};
-use super::notices::{NoticeTarget, clip, pick_writer, repo_key, works_of_pr, writers};
+use super::notices::{
+    NoticeTarget, clip, declined_reviews, pick_writer, repo_key, works_of_pr, writers,
+};
 
 /// 失敗の記録のファイル（`<data_dir>` の下）。
 pub(crate) const INCIDENTS_FILE: &str = "incidents.jsonl";
@@ -227,15 +229,7 @@ impl Service {
     /// 今の状態にある失敗を集め、まだ書いていないものを記録に足す。書けなくても知らせは止めない。
     pub(super) fn record_incidents(&self, state: &StoredState, now: Timestamp) {
         let mut found = Vec::new();
-        for review in &state.pr_reviews {
-            if review.state != PrReviewState::Declined {
-                continue;
-            }
-            let key = format!(
-                "review-declined:{}:{}",
-                repo_key(&review.pr),
-                review.head_sha
-            );
+        for (key, review) in declined_reviews(state) {
             let mut item = incident(
                 (state, now),
                 IncidentKind::ReviewDeclined,
