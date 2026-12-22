@@ -10,8 +10,8 @@ use super::SqliteStore;
 use super::read::many;
 use super::value::time;
 use crate::{
-    AttentionPressureStore, PressureAudit, PressureBase, PressureCommit, StoreError,
-    StoredSettingsResponse,
+    AttentionPressureStore, IdempotentResponse, PressureAudit, PressureBase, PressureCommit,
+    StoreError, StoredSettingsResponse,
 };
 
 /// トランザクションの中で読む、今の保存状態（世代・実効旧上限）。
@@ -265,6 +265,12 @@ impl AttentionPressureStore for SqliteStore {
                 ],
             )?;
         }
+        if let Some(IdempotentResponse { key, response }) = &commit.older_version_reply {
+            tx.execute(
+                "INSERT INTO idempotency(key, response) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
+                params![key.0, response],
+            )?;
+        }
         for audit in &commit.audit {
             insert_audit(&tx, audit)?;
         }
@@ -352,6 +358,7 @@ mod tests {
                 headers: r#"{"etag":"\"x\""}"#.into(),
                 body: "{}".into(),
             }),
+            older_version_reply: None,
             audit: vec![PressureAudit {
                 at: at(10),
                 project: project.clone(),

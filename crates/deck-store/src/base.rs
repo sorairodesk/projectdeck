@@ -610,6 +610,9 @@ pub struct PressureCommit {
     /// 旧設定の正本はこの1つの表で、複製しない。
     pub legacy: Option<Option<(u32, Option<u32>)>>,
     pub idempotency: Option<SettingsIdempotency>,
+    /// 前の版が再送の検索に使う、従来の `idempotency` 表に残す行。同じ鍵の行がもうあれば、上書きせず、
+    /// 失敗にもしない（前の版では、その鍵の再送は別の要求として断られる）。
+    pub older_version_reply: Option<IdempotentResponse>,
     pub audit: Vec<PressureAudit>,
     pub at: Timestamp,
     /// 呼ぶ側が読んだ時点の基準。あれば、同じトランザクションの中で今の保存状態と照合し、食い違えば

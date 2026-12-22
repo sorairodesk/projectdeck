@@ -798,6 +798,9 @@ impl AttentionPressureStore for MemoryStore {
                 },
             );
         }
+        if let Some(IdempotentResponse { key, response }) = commit.older_version_reply {
+            self.responses.entry(key).or_insert(response);
+        }
         self.pressure_audit.extend(commit.audit);
         Ok(())
     }

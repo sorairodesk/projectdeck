@@ -2222,6 +2222,7 @@ async fn a_stored_enforce_row_reads_as_observe_when_nothing_can_stop() {
             },
             legacy: None,
             idempotency: None,
+            older_version_reply: None,
             audit: Vec::new(),
             at: at(T0),
             expect: None,
@@ -2547,6 +2548,12 @@ async fn a_failed_put_or_legacy_post_after_a_foreign_limit_change_leaves_nothing
     d.assert_untouched();
     assert!(!d.reply_saved(POLICY_ROUTE, "p"));
     assert!(!d.reply_saved(LEGACY_ROUTE, "legacy"));
+    let store = SqliteStore::open(d.location.clone()).unwrap();
+    assert_eq!(
+        store.idempotent_response(&key("legacy")).unwrap(),
+        None,
+        "前の版が読む従来の表にも残らない"
+    );
 }
 
 #[tokio::test]
@@ -3147,4 +3154,111 @@ async fn the_patrol_enters_the_stages_of_the_admission_count_that_the_measuremen
     check(&project(), 10, Stage::L3, [true; 3]);
     // 既存の開始ゲートと同じく、Track のない企画の判断待ちは数えない。
     check(&trackless, 0, Stage::L0, [false; 3]);
+}
+
+// ---- #272 修正（Codex 第5回 P1-1）：前の版へ戻しても、旧 POST の再送を再実行させない ----
+
+/// 前の版が、従来の `idempotency` 表に保存する値（欄はこの2つだけで、ほかの欄は読み飛ばす）。
+#[derive(serde::Deserialize)]
+struct OlderRemembered {
+    request: String,
+    response: serde_json::Value,
+}
+
+/// 従来の `idempotency` 表の値を、前の版の再送の処理（`replay`）と同じ手順で読む。行がなければ `None`
+/// （前の版は要求を実行する）、要求が違えば `Some(Err(()))`（409）、同じなら保存した応答。
+fn older_version_replay(
+    store: &impl deck_store::DeckStore,
+    request: &SetAttentionLimitRequest,
+) -> Option<Result<AttentionLimits, ()>> {
+    let saved = store
+        .idempotent_response(&request.idempotency_key)
+        .unwrap()?;
+    let saved: OlderRemembered = serde_json::from_str(&saved).unwrap();
+    let route = deck_api::Route::from(SettingsRoute::SetAttentionLimit).name();
+    let print = format!("{route}  {}", serde_json::to_string(request).unwrap());
+    Some(if saved.request == print {
+        Ok(serde_json::from_value(saved.response).unwrap())
+    } else {
+        Err(())
+    })
+}
+
+/// 前の版のサービスそのものは動かさず、新しい版が残した行を、前の版と同じ読み方で読めることを確かめる。
+#[tokio::test]
+async fn a_legacy_post_leaves_a_row_that_the_older_versions_replay_steps_answer_without_running_it()
+{
+    let (_dir, location) = fresh_location();
+    let first = {
+        let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+        h.service.poll_works().unwrap();
+        let first = legacy(&h, Some(12), None, "A").await;
+        legacy(&h, Some(6), None, "B").await;
+        first
+    };
+    let older = SqliteStore::create_up_to_version(location, 41).unwrap();
+    assert_eq!(
+        older_version_replay(&older, &limit(Some(12), None, "A")),
+        Some(Ok(first)),
+        "同じ要求の再送は、実行せずに保存した応答を返す"
+    );
+    assert_eq!(
+        older_version_replay(&older, &limit(Some(9), None, "A")),
+        Some(Err(())),
+        "同じキーの別の要求は 409"
+    );
+    assert_eq!(older.state().unwrap().attention_limits[0].hold_limit, 6);
+}
+
+#[tokio::test]
+async fn one_key_still_works_for_another_principal_another_project_and_the_new_put() {
+    let h = harness();
+    let mut other = h.state().await.projects[0].clone();
+    other.id = ProjectId("q".into());
+    h.emit(vec![DeckEvent::ProjectUpdated(other)]);
+
+    let mine = limit(Some(5), None, "same");
+    let mut of_q = limit(Some(7), None, "same");
+    of_q.project = ProjectId("q".into());
+    let first = h.service.set_attention_limit(&me(), mine.clone()).unwrap();
+    let hold = |limits: &AttentionLimits, p: &str| {
+        limits
+            .limits
+            .iter()
+            .find(|l| l.project.0 == p)
+            .map(|l| l.hold_limit)
+    };
+    let second = h.service.set_attention_limit(&me(), of_q).unwrap();
+    assert_eq!(hold(&second, "q"), Some(7), "企画が違えば別の要求");
+    let third = h
+        .service
+        .set_attention_limit(&Principal::human("bob"), limit(Some(8), None, "same"))
+        .unwrap();
+    assert_eq!(hold(&third, "p"), Some(8), "主体が違えば別の要求");
+    // 新 PUT は従来の表を見ないので、旧 POST と同じキーを使える。
+    let put = apply(
+        &h,
+        &with(Mode::Observe, "same", |r| r.l1_trigger = Patch::Value(4)),
+    )
+    .await;
+    assert_eq!(put.policy.l1.unwrap().trigger, 4);
+    // それぞれの再送は、自分の最初の応答のまま。
+    assert_eq!(h.service.set_attention_limit(&me(), mine).unwrap(), first);
+}
+
+#[tokio::test]
+async fn a_key_used_by_a_legacy_post_is_409_on_another_write_api_and_changes_nothing() {
+    let h = harness();
+    let limits = legacy(&h, Some(5), None, "shared").await;
+    let before = h.state().await;
+    let other = SetAgentSettingsRequest {
+        target: SettingsTarget::Project(project()),
+        model: Some("haiku".into()),
+        effort: None,
+        idempotency_key: key("shared"),
+    };
+    let response = h.post("/v2/agent-settings", &other).await;
+    assert_eq!(response.status().as_u16(), 409);
+    assert_eq!(h.state().await, before);
+    assert_eq!(read::<AttentionLimits>(h.get(LIMITS).await).await, limits);
 }

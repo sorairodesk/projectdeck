@@ -891,6 +891,7 @@ fn v41_to_v42_adds_the_pressure_tables_without_touching_the_legacy_limits() {
             record: record.clone(),
             legacy: None,
             idempotency: None,
+            older_version_reply: None,
             audit: Vec::new(),
             at: at2(),
             expect: None,

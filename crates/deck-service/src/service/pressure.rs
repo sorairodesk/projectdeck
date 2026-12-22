@@ -30,9 +30,10 @@ use deck_api::{
     Timestamp,
 };
 use deck_store::{
-    PressureAudit, PressureBase, PressureCommit, SettingsIdempotency, StoreError,
-    StoredSettingsResponse, StoredState,
+    IdempotentResponse, PressureAudit, PressureBase, PressureCommit, SettingsIdempotency,
+    StoreError, StoredSettingsResponse, StoredState,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::attention_stats::{STATS_CLOSED_LIMIT, budget, day_start};
@@ -125,6 +126,35 @@ fn policy_fingerprint(
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// 旧 POST が成功したときに、従来の `idempotency` 表に残す値。前の版は `request` と `response` だけを読み、
+/// ほかの欄を読み飛ばすので、前の版へ戻しても、同じ要求の再送には保存した応答を返し、実行し直さない。
+#[derive(Serialize, Deserialize)]
+struct LegacyReply {
+    request: String,
+    response: serde_json::Value,
+    /// 新しい版が書いた印。主体・企画ごとの控えが別の表にあるので、移行前の鍵とは扱わない。
+    has_settings_reply: bool,
+}
+
+impl LegacyReply {
+    fn encode(request: &str, limits: &AttentionLimits) -> Result<String, PressureFailure> {
+        serde_json::to_value(limits)
+            .and_then(|response| {
+                serde_json::to_string(&Self {
+                    request: request.to_owned(),
+                    response,
+                    has_settings_reply: true,
+                })
+            })
+            .map_err(|error| unavailable(format!("前の版のための控えを作れない: {error}")))
+    }
+
+    /// 新しい版の旧 POST が残した行か。印のない行は、移行前かほかの経路のもの。
+    fn is_ours(row: &str) -> bool {
+        serde_json::from_str::<Self>(row).is_ok_and(|reply| reply.has_settings_reply)
+    }
+}
+
 /// `If-Match` が今の `ETag` と一致するか（強い比較）。`*` は、ヘッダー全体が `*` のときだけ、存在する企画との
 /// 一致とみなす。形の崩れたヘッダーは、途中に今の `ETag` があっても一致しない。
 fn if_match_holds(header: &str, current: &str) -> bool {
@@ -207,6 +237,7 @@ fn settle_foreign_limit_change(
             record: next.clone(),
             legacy: None,
             idempotency: None,
+            older_version_reply: None,
             audit: vec![audit],
             at: now,
             expect: Some(PressureBase {
@@ -849,6 +880,8 @@ impl Service {
                     headers: serde_json::to_string(&reply.headers).unwrap_or_default(),
                     body: reply.body.clone(),
                 }),
+                // この経路は前の版にないので、従来の表には残さない。
+                older_version_reply: None,
                 audit,
                 at: now,
                 expect: Some(PressureBase {
@@ -908,13 +941,14 @@ impl Service {
                     &request.idempotency_key,
                 )
                 .map_err(store)?;
-            // 移行前の旧キーは、主体・応答範囲の記録がない。再実行も過去の応答の開示もしない。
+            // 移行前の旧キーは、主体・応答範囲の記録がない。再実行も過去の応答の開示もしない。新しい版の旧 POST が
+            // 残した行（印がある）は、別の主体・企画のものなので、この要求を妨げない。
             let moved_before = saved.is_none()
                 && inner
                     .store
                     .idempotent_response(&request.idempotency_key)
                     .map_err(store)?
-                    .is_some();
+                    .is_some_and(|row| !LegacyReply::is_ours(&row));
             (saved, moved_before)
         };
         if let Some(saved) = saved {
@@ -992,6 +1026,7 @@ impl Service {
         limits.held.retain(|h| principal.can_view(&h.project));
         let body = serde_json::to_string(&limits)
             .map_err(|error| unavailable(format!("応答を作れない: {error}")))?;
+        let older_version_reply = LegacyReply::encode(&fingerprint, &limits)?;
 
         let mut inner = lock(&self.inner);
         let stored = inner
@@ -1046,6 +1081,10 @@ impl Service {
                     status: 200,
                     headers: "{}".into(),
                     body,
+                }),
+                older_version_reply: Some(IdempotentResponse {
+                    key: request.idempotency_key.clone(),
+                    response: older_version_reply,
                 }),
                 audit,
                 at: now,
@@ -1136,6 +1175,7 @@ impl Service {
                         record: next,
                         legacy: None,
                         idempotency: None,
+                        older_version_reply: None,
                         audit,
                         at: now,
                         // 段の入った時刻だけを書く。世代・旧上限が変わっていたら、次の巡回でやり直す。
