@@ -73,7 +73,7 @@ fn row(found: &ExternalPrRepo, pr: &ExternalPr, state: &StateSnapshot) -> Row {
     let track = linked.is_none().then(|| {
         let then = match pr.from_fork {
             true => "Deck が bot に渡すのは番号だけです。つないでもキューには入りません。merge は、中身を確かめて GitHub で行います。",
-            false => "つないだだけではキューに入らず、その Track を採用するまで自動の流れにも入りません。",
+            false => "つないだだけではキューに入りません。採用すると自動の流れに入るのは、Deck の作業セッションの PR だけです。",
         };
         format!("Idea に Track「{}」を作り、#{number} をつなぎます（GitHub Projects への書き込みが有効なら、そこにも載ります）。{then}", track_title(&item))
     });
@@ -284,7 +284,7 @@ mod tests {
         assert!(!queue.contains("本番"), "本番に入るのは main に進めたあと");
         let (fork, own) = (rows[0].track.as_ref(), rows[1].track.as_ref());
         assert!(fork.unwrap().contains("GitHub で行います"));
-        assert!(own.unwrap().contains("採用するまで"));
+        assert!(own.unwrap().contains("採用すると"));
         // 外の人が書いた題は、確かめる文にも Track の題にも入れない。
         for text in [fork, own, Some(queue)] {
             assert!(!text.unwrap().contains("題 "), "{text:?}");

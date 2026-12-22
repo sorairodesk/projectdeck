@@ -84,7 +84,7 @@ impl Band {
                 }
                 Ok(()) => {}
                 Err(e) => {
-                    let text = format!("#{number} を取り込めません：{e}");
+                    let text = format!("#{number} の取り込みを確かめられません：{e}");
                     self.error.try_set(Some(text));
                 }
             }

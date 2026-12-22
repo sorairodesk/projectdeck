@@ -23,6 +23,7 @@
 .outside-note { margin: 0; padding: 0 var(--space-5); }
 .outside-line > a { flex: 1 1 12em; overflow-wrap: anywhere; }
 .outside-line .actions { display: inline-flex; gap: var(--space-3); margin-left: auto; }
+.external-line { overflow-wrap: anywhere; }
 .external-line > a { flex-basis: 100%; }
-.outside-confirm { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }
+.outside-confirm { flex-basis: 100%; margin: 0; }
 .outside-toggle { margin: 0 var(--space-5) var(--space-5); font-size: var(--text-sm); }
