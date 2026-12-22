@@ -762,6 +762,7 @@ impl Service {
         let request = AnswerRequest {
             idempotency_key: answer_key(agent, &args, &answer),
             answer,
+            approval: None,
         };
         let print = Self::fingerprint(AttentionRoute::AnswerAttention, &id.0, &request);
         let replayed: Option<AttentionItem> =

@@ -333,6 +333,7 @@ mod tests {
                         edits: None,
                     }),
                     idempotency_key: IdempotencyKey(key.into()),
+                    approval: None,
                 },
             )
             .unwrap();

@@ -243,6 +243,7 @@ fn answer(service: &Arc<Service>, request: &Value, kind: &Kind) -> Result<Value,
                     hint: None,
                     kind: ApiErrorKind::Forbidden,
                     message: text.clone(),
+                    approval_kind: None,
                 })
             };
             let (result, scope) = match kind {
@@ -283,7 +284,7 @@ fn answer(service: &Arc<Service>, request: &Value, kind: &Kind) -> Result<Value,
                 .unwrap_or_default();
             let (text, is_error) = match result {
                 Ok(value) => (value.to_string(), false),
-                Err(error) => (error.message, true),
+                Err(error) => (error.text(), true),
             };
             // 呼び出しの履歴（`crate::mcp_calls`、#244）。引数は要約し、返却は文字数だけを残す。
             service.mcp_calls.record(

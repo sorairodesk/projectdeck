@@ -255,6 +255,10 @@ pub struct ApiError {
     /// 分からないとき・特にないときは省く。前の版のサービスの応答にもない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<ApiErrorHint>,
+    /// 許可の答えや起動を断った理由の名前（[`crate::approval_kinds`]、#90）。`kind` と `hint` より細かい。
+    /// ない応答と、知らない名前は、今までどおり `kind` と `hint` で扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_kind: Option<String>,
 }
 
 /// 失敗のあとにできること（[`ApiError::hint`]）。
@@ -284,6 +288,7 @@ impl ApiError {
             kind,
             message: message.into(),
             hint: None,
+            approval_kind: None,
         }
     }
 
@@ -292,6 +297,28 @@ impl ApiError {
         self.hint = Some(hint);
         self
     }
+
+    /// `approval_kind`（[`crate::approval_kinds`]）を付けた失敗。
+    pub fn with_approval_kind(mut self, kind: &str) -> Self {
+        self.approval_kind = Some(kind.into());
+        self
+    }
+
+    /// 確認の中身が変わったので、新しいカードを見て答え直してもらう断りか。`hint` が `retry_later` でも、
+    /// 同じ答えを自動で送り直さない。409 は判断待ちが閉じているので含めない。
+    pub fn asks_fresh_answer(&self) -> bool {
+        self.kind != ApiErrorKind::Conflict
+            && self.approval_kind.as_deref()
+                == Some(crate::approval_kinds::APPROVAL_VALIDATION_CONFLICT)
+    }
+
+    /// 文字だけを返す口（CLI・MCP）の文。`approval_kind` があれば、読む側が見分けられるよう後ろに添える。
+    pub fn text(&self) -> String {
+        match &self.approval_kind {
+            Some(kind) => format!("{}（approval_kind: {kind}）", self.message),
+            None => self.message.clone(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -299,6 +326,32 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    #[test]
+    fn only_a_changed_open_approval_asks_for_a_fresh_answer() {
+        use crate::approval_kinds::{APPROVAL_VALIDATION_CONFLICT, VALIDATION_UNAVAILABLE};
+        let error = |kind| ApiError::new(kind, "だめ");
+        let changed =
+            error(ApiErrorKind::NotFetched).with_approval_kind(APPROVAL_VALIDATION_CONFLICT);
+        assert!(changed.asks_fresh_answer());
+        assert_eq!(
+            changed.text(),
+            "だめ（approval_kind: approval_validation_conflict）"
+        );
+        // 閉じた判断待ち（409）と、待てば通る断りは含めない
+        assert!(
+            !error(ApiErrorKind::Conflict)
+                .with_approval_kind(APPROVAL_VALIDATION_CONFLICT)
+                .asks_fresh_answer()
+        );
+        assert!(
+            !error(ApiErrorKind::NotFetched)
+                .with_approval_kind(VALIDATION_UNAVAILABLE)
+                .asks_fresh_answer()
+        );
+        assert!(!error(ApiErrorKind::NotFetched).asks_fresh_answer());
+        assert_eq!(error(ApiErrorKind::NotFetched).text(), "だめ");
+    }
 
     #[test]
     fn routes_are_unique_and_versioned() {

@@ -84,6 +84,7 @@ impl Service {
             let request = AnswerRequest {
                 answer,
                 idempotency_key: IdempotencyKey(format!("{OVERNIGHT_KEY_PREFIX}{}", item.id.0)),
+                approval: None,
             };
             // この答えで閉じたら、おやすみモードで Deck が決めた判断として控えを残す（#246）。
             let _deciding = self.deciding(&item.id, super::decision_packs::DecidedBy::Overnight);
@@ -581,6 +582,7 @@ mod tests {
             input_preview: write.to_string(),
             truncation: None,
             blocked_path: None,
+            approval: None,
         });
         item
     }

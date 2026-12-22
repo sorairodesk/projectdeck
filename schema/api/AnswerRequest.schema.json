@@ -30,6 +30,46 @@
       ],
       "type": "object"
     },
+    "ApprovalChoice": {
+      "description": "権限の確認で選べる答え。\n\n答えの側（[`ApprovalRef`]）だけがこの enum を使う。応答の側（[`ApprovalOffer::choices`]）は文字列にして、\n値が増えても前の版のアプリが状態の全体を読めるようにする。",
+      "oneOf": [
+        {
+          "const": "allow_once",
+          "description": "今回だけ許可する。",
+          "type": "string"
+        },
+        {
+          "const": "deny",
+          "description": "断る。エージェントは続ける。",
+          "type": "string"
+        },
+        {
+          "const": "cancel",
+          "description": "断って、今のターンを止める。",
+          "type": "string"
+        }
+      ]
+    },
+    "ApprovalRef": {
+      "description": "答えに添える、見ていた版と選んだ答え（[`crate::AnswerRequest::approval`]）。\n`generation` と `fingerprint` は [`ApprovalOffer`] の値をそのまま返す。",
+      "properties": {
+        "choice": {
+          "$ref": "#/$defs/ApprovalChoice"
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "generation": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "generation",
+        "fingerprint",
+        "choice"
+      ],
+      "type": "object"
+    },
     "AttentionAnswer": {
       "description": "判断待ちへの答え。`allow`・`deny` は `permission` の判断待ちにだけ使える。",
       "oneOf": [
@@ -203,6 +243,17 @@
   "properties": {
     "answer": {
       "$ref": "#/$defs/AttentionAnswer"
+    },
+    "approval": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ApprovalRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "見ていた版と選んだ答え。[`PermissionRequest::approval`] のある確認に答えるときだけ添える。"
     },
     "idempotency_key": {
       "$ref": "#/$defs/IdempotencyKey",

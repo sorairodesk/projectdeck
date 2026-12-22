@@ -174,6 +174,7 @@ impl Service {
                     "{} には SSH の接続先がないので、作業用のセッションを動かせない",
                     device.name
                 ),
+                approval_kind: None,
             }),
             None => Err(ApiError {
                 hint: None,
@@ -183,6 +184,7 @@ impl Service {
                     id.0,
                     self.devices.service_host().0
                 ),
+                approval_kind: None,
             }),
         }
     }
