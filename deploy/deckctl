@@ -157,10 +157,13 @@ slot_ports() { # <DECK_SLOT_A などの値>
 
 # 版がプレビューの入口（config.json の preview、#102）を知っていれば、そのポートを返す。知らない版の
 # 設定からは欄を外すので、設定に書いてあれば知らせる。
-preview_port() { # <版の deck-service> <元の設定> <ポート>
+preview_port() { # <版の deck-service> <元の設定> <ポート> <API のポート> <クラウドのポート>
     local out
     out="$("$1" --features 2>/dev/null)" || out=""
     if grep -qx 'preview-v1' <<<"$out"; then
+        if [ -n "$(config_field "$2" preview.bind)" ] && { [ "$3" = "$4" ] || [ "$3" = "$5" ]; }; then
+            die "プレビューの入口のポート $3 が、同じ枠の API かクラウドのポートと重なる（DECK_SLOT_A・DECK_SLOT_B・DECK_CHECK の3つ目に別のポートを書く）"
+        fi
         printf '%s' "$3"
     elif [ -n "$(config_field "$2" preview.bind)" ]; then
         say "注意: この版はプレビューの入口（preview）を知らないので、版の設定から外す" >&2
@@ -455,7 +458,8 @@ cmd_preflight() {
         if [ "$skip" = 0 ]; then cp -a "$entry" "$snap/data/"; fi
     done
     read -r api cloud preview <<<"$(slot_ports "$CHECK")"
-    PREVIEW_PORT="$(preview_port "$rel/bin/deck-service" "$(base_config)" "$preview")" make_config "$(base_config)" "$snap/config.json" "$api" "$cloud" "$rel/site" "$snap/data"
+    preview="$(preview_port "$rel/bin/deck-service" "$(base_config)" "$preview" "$api" "$cloud")" || exit 1
+    PREVIEW_PORT="$preview" make_config "$(base_config)" "$snap/config.json" "$api" "$cloud" "$rel/site" "$snap/data"
     say "待機の起動で確かめる（127.0.0.1:$api）"
     "$rel/bin/deck-service" --standby "$snap/config.json" >"$snap/service.log" 2>&1 &
     pid=$!
@@ -608,7 +612,7 @@ cmd_switch() {
         check_entry_token "$source"
         check_entry_tailscale "$source" "$rel"
     fi
-    preview="$(preview_port "$rel/bin/deck-service" "$source" "$preview")"
+    preview="$(preview_port "$rel/bin/deck-service" "$source" "$preview" "$api" "$cloud")" || exit 1
     TAILSCALE_OFF="$TAILSCALE_OFF" PREVIEW_PORT="$preview" make_config "$source" "$rel/config.json" "$api" "$cloud" "$rel/site"
     # 見出しを使う版へは、入口に PROXY の行を送らせる（入口と版が扱えることは上で確かめた）。
     local proxy=0

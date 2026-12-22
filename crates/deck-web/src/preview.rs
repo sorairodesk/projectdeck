@@ -2,14 +2,38 @@
 //! （試せるように画面の部品から分けておく）。画面では、作業の列の「Preview」と紛れないように「アプリ」と呼ぶ。
 
 use deck_api::{
-    BindingTarget, PreviewApproval, PreviewState, SessionId, TrackId, TrackPreview, WorkBinding,
+    BindingTarget, GitHubItem, PreviewApproval, PreviewState, SessionId, TrackCard, TrackId,
+    TrackItem, TrackPreview, WorkBinding,
 };
 
-/// セッションが紐づいている Track。
-pub fn track_of(bindings: &[WorkBinding], session: &SessionId) -> Option<TrackId> {
-    bindings.iter().find_map(|binding| match &binding.target {
-        BindingTarget::Track(track) if &binding.session == session => Some(track.clone()),
+/// セッションが紐づいている Track。直接でなければ、紐づいた作業の Issue をつないだ Track（サービスが
+/// アプリを探す範囲と同じ）。
+pub fn track_of(
+    bindings: &[WorkBinding],
+    tracks: &[TrackCard],
+    session: &SessionId,
+) -> Option<TrackId> {
+    let targets = || {
+        bindings
+            .iter()
+            .filter(|binding| &binding.session == session)
+            .map(|binding| &binding.target)
+    };
+    let direct = targets().find_map(|target| match target {
+        BindingTarget::Track(track) => Some(track.clone()),
         _ => None,
+    });
+    direct.or_else(|| {
+        targets().find_map(|target| {
+            let BindingTarget::Work(work) = target else {
+                return None;
+            };
+            let item = TrackItem::Issue(GitHubItem::new(work.repo.clone(), work.issue));
+            let card = tracks
+                .iter()
+                .find(|card| card.track.links.iter().any(|link| link.item == item))?;
+            Some(card.track.id.clone())
+        })
     })
 }
 
@@ -137,9 +161,57 @@ mod tests {
             ),
             bind("me", BindingTarget::Track(TrackId("t2".into()))),
         ];
-        let of = |id: &str| track_of(&bindings, &SessionId(id.into()));
+        let of = |id: &str| track_of(&bindings, &[], &SessionId(id.into()));
         assert_eq!(of("me"), Some(TrackId("t2".into())));
         assert_eq!(of("nobody"), None);
+    }
+
+    /// Issue の作業だけに紐づいたセッションは、その Issue をつないだ Track のアプリを見る。
+    #[test]
+    fn a_session_on_an_issue_finds_its_track() {
+        let work = deck_api::WorkRef {
+            project: deck_api::ProjectId("p".into()),
+            repo: deck_api::RepoRef {
+                owner: "o".into(),
+                name: "r".into(),
+            },
+            issue: deck_api::IssueNumber(7),
+        };
+        let track = |id: &str, issue: u32| {
+            let at = deck_api::Timestamp::from_unix_secs(1).unwrap();
+            TrackCard::unobserved(deck_api::Track {
+                id: TrackId(id.into()),
+                project: work.project.clone(),
+                title: id.into(),
+                column: deck_api::Column::InProgress,
+                priority: None,
+                tags: vec![],
+                links: vec![deck_api::TrackLink {
+                    item: TrackItem::Issue(GitHubItem::new(
+                        work.repo.clone(),
+                        deck_api::IssueNumber(issue),
+                    )),
+                    origin: deck_api::LinkOrigin::Auto,
+                }],
+                created_at: at,
+                updated_at: at,
+                archived_at: None,
+                after: vec![],
+                auto_start: None,
+                lanes: vec![],
+                model: None,
+            })
+        };
+        let bindings = [WorkBinding {
+            target: BindingTarget::Work(work.clone()),
+            session: SessionId("me".into()),
+        }];
+        let of = |tracks: &[TrackCard]| track_of(&bindings, tracks, &SessionId("me".into()));
+        assert_eq!(
+            of(&[track("other", 8), track("mine", 7)]),
+            Some(TrackId("mine".into()))
+        );
+        assert_eq!(of(&[track("other", 8)]), None);
     }
 
     #[test]

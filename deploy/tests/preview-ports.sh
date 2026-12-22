@@ -12,7 +12,7 @@ deckctl="$here/../deckctl"
 work="$(mktemp -d)"
 cleanup() {
     for pid in "$work"/*.pid; do
-        [ -f "$pid" ] && kill "$(cat "$pid")" 2>/dev/null
+        if [ -f "$pid" ]; then kill "$(cat "$pid")" 2>/dev/null || true; fi
     done
     rm -rf -- "${work:?}"
 }
@@ -57,7 +57,10 @@ case "$1" in
         "$DECK_HOME/releases/$version/bin/deck-service" "$DECK_HOME/releases/$version/config.json" >/dev/null 2>&1 &
         echo $! >"$FAKE_WORK/$version.pid"
         ;;
-    stop) kill "$(cat "$FAKE_WORK/$version.pid")" ;;
+    stop)
+        kill "$(cat "$FAKE_WORK/$version.pid")"
+        rm "$FAKE_WORK/$version.pid"
+        ;;
 esac
 SH
 chmod +x "$work/systemctl"
@@ -139,5 +142,15 @@ switch switch --no-drain old
 grep -q 'preview' "$work/log" || fail "外したことを知らせない"
 expect "知らない版の設定" "$(settings old)" preview null
 expect "知らない版の中継先" "$active" targets "{\"api\": \"127.0.0.1:$a1\", \"cloud\": \"127.0.0.1:$((a1 + 1))\"}"
+
+# 3つ目を書けば、そのポートにする。ほかと重なるものは、今の版を止める前に断る。
+config '{"bind": "127.0.0.1:28767"}'
+DECK_SLOT_B="$b1,$((b1 + 2)),$((b1 + 1))" switch switch --no-drain two
+expect "3つ目のポート" "$(settings two)" preview "{\"bind\": \"127.0.0.1:$((b1 + 1))\", \"public_port\": 28767}"
+if DECK_SLOT_A="$((a1 + 1)),$a1" "$deckctl" switch --no-drain one >"$work/log" 2>&1; then
+    fail "重なるポートを断らない"
+fi
+grep -q '重なる' "$work/log" || fail "重なったわけを出さない: $(cat "$work/log")"
+[ -f "$work/two.pid" ] || fail "断ったのに、今の版を止めた"
 
 echo "preview-ports の試験: 通った"

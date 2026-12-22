@@ -51,7 +51,7 @@
 1. `config.json` に `"preview": { "bind": "127.0.0.1:28767" }` を書く（ブラウザに見せるポートを `bind` に書く。deckctl が版の設定で枠のポートに替え、元のポートを `public_port` に残す）。https で別の名前にするときは `public_origin` を足す。
 2. `entry.json` の `listen` に、そのポートの待ち受けを足して、入口を起こし直す（例：`{ "bind": "100.64.0.1:28767", "target": "preview" }`）。
 
-次の `switch` から効きます。枠ごとのポートは、クラウドの MCP の次の番号（18783 と 18793）です。`DECK_SLOT_A`・`DECK_SLOT_B`・`DECK_CHECK` の3つ目で変えられます。入口を知らない版（`deck-service --features` に `preview-v1` を出さない）へ切り替えるときは、deckctl が版の設定から外して知らせます。そのあいだ、この入口は答えません。
+次の `switch` から効きます。枠ごとのポートは、クラウドの MCP の次の番号（18783 と 18793）です。`DECK_SLOT_A`・`DECK_SLOT_B`・`DECK_CHECK` の3つ目で変えられます。入口を知らない版（`deck-service --features` に `preview-v1` を出さない）へ切り替えるときは、deckctl が版の設定から外して知らせます。そのあいだ、この入口は答えません。`rollback` はその版が前に動いたときの設定で戻すので、`preview` を書く前に動かした版へ戻したときも、次に進めるまでこの入口は答えません。
 
 ## 毎回の手順
 

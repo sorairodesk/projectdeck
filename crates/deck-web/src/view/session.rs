@@ -297,7 +297,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     let preview_track = Memo::new(move |_| {
         let track = shared.snapshot.with(|s| {
             let s = s.as_ref()?;
-            id.with_value(|id| crate::preview::track_of(&s.bindings, id))
+            id.with_value(|id| crate::preview::track_of(&s.bindings, &s.tracks, id))
         })?;
         can_diff.get().then_some(track)
     });
@@ -313,12 +313,13 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
             || showing_preview.get()
             || showing_trace.get()
     });
-    // アプリの様子も、初めて開いたときに読む。開いたアプリは、タブを替えても残す。
-    let preview_mounted = RwSignal::new(false);
-    Effect::new(move |_| {
-        if showing_preview.get() {
-            preview_mounted.try_set(true);
-        }
+    // アプリの様子も、初めて開いたときに読む。開いたアプリは、タブを替えても残す（Memo にして、Track が
+    // 替わったときだけ作り直す。作り直すと、枠の中のアプリが初めからになる）。
+    let preview_shown = Memo::new(move |before: Option<&Option<deck_api::TrackId>>| {
+        let opened = before.is_some_and(Option::is_some);
+        (opened || showing_preview.get())
+            .then(|| preview_track.get())
+            .flatten()
     });
     // 実行の記録も、初めて開いたときに読む（開き直すたびに取り直す）。
     let trace_mounted = RwSignal::new(false);
@@ -675,7 +676,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 />
             </div>
         </Show>
-        {move || preview_mounted.get().then(|| preview_track.get()).flatten().map(|track| view! {
+        {move || preview_shown.get().map(|track| view! {
             <div class="session-pane" hidden=move || !showing_preview.get()>
                 <PreviewView track=track shown=Signal::derive(move || showing_preview.get()) />
             </div>
