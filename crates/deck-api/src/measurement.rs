@@ -356,6 +356,9 @@ pub struct MeasurementResult {
     pub reasons: Vec<MeasurementReason>,
 }
 
+// 残した値は有限の数だけ（受け取るときに確かめ、JSON にも書けない）なので、等しさは反射的に扱える。
+impl Eq for MeasurementResult {}
+
 /// `GET /v2/measurement-results` の問い合わせ。どちらも省けば全部。両方は書けない。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MeasurementResultsQuery {
@@ -366,7 +369,7 @@ pub struct MeasurementResultsQuery {
 }
 
 /// `GET /v2/measurement-results` の応答。残した順。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MeasurementResultList {
     pub items: Vec<MeasurementResult>,
     /// 読めずに飛ばした行の数（書きかけの行、新しい版が書いた行）。絞っても全体の数。0 なら省く。

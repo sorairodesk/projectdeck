@@ -31,3 +31,13 @@
 .measurement-field input, .measurement-field select, .measurement-field textarea { width: 100%; }
 .measurement-confirm { margin-top: var(--space-2); }
 .measurement-problems { margin: var(--space-2) 0 0; padding-left: 1.6em; }
+/* 契約の下の、候補ごとの結果。「人が決める」は色のほかに、左の太い線・太字・印の形でも分ける */
+.measurement-results { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-2); margin-top: var(--space-4); min-width: 0; }
+.measurement-results p { margin: 0; overflow-wrap: anywhere; }
+.measurement-results-heading { font-size: var(--text-sm); color: var(--ink-muted); }
+.measurement-results-list { width: 100%; margin: 0; padding: 0; list-style: none; }
+.measurement-result { min-width: 0; padding: var(--space-2) var(--space-3); border-top: var(--border-hair) solid var(--line); }
+.measurement-result-head { display: flex; align-items: baseline; gap: var(--space-3); }
+.measurement-candidate { flex: 1 1 0; min-width: 0; color: var(--ink); overflow-wrap: anywhere; }
+.measurement-result.undecided { border-left: var(--space-2) solid var(--warn); }
+.measurement-result.undecided .chip { color: var(--warn); background: var(--warn-fill); border-color: var(--warn-line); font-weight: var(--weight-strong); }
