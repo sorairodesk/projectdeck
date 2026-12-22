@@ -816,6 +816,7 @@ fn PermissionAnswer(
             })}
             <button
                 type="button"
+                data-ui="answer-deny"
                 disabled=move || sending.locked()
                 on:click=move |_| {
                     sending.send(AttentionAnswer::Deny(DenyAnswer {

@@ -6,8 +6,8 @@
 //!    `前: #123`、二重）で確かめる。当たらなければマージキューに入れ、当たれば外れるまで見送る。
 //! 3. マージキュー（[`crate::MergeQueueEntry`]）：入った順に、CI が通り次第 merge する。
 //!
-//! 1件は PR の1つの head についての記録で、新しい push があれば新しい件として読み直す。状態は保存し
-//! （出来事は [`crate::DeckEvent::PrReviewUpdated`]）、画面はマージキューとは別の欄に出す。
+//! 1件は PR の1つの head についての記録で、新しい push があれば新しい件として読み直す（差し戻した件は、
+//! 題か本文を直しても読み直す）。状態は保存し（出来事は [`crate::DeckEvent::PrReviewUpdated`]）、画面はマージキューとは別の欄に出す。
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ impl std::fmt::Display for PrReviewId {
 pub enum PrReviewState {
     /// 独立したレビュー担当が読んでいる（読めなかったときの読み直し待ちも含む）。
     Reviewing,
-    /// レビュー担当が通さなかった。直す点は `review` にある。新しい push で読み直す。
+    /// レビュー担当が通さなかった。直す点は `review` にある。新しい push か、題・本文の直しで読み直す。
     Declined,
     /// レビューを通した。決まり（`hold` ラベル、前の Track、本文の `前: #123`、二重）で、今キューに
     /// 入れてよいかを確かめている。
@@ -87,6 +87,10 @@ pub struct PrReview {
     /// 最後の動き（読めなかった理由など）。画面にそのまま出す1行。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// 読んだ題と本文の指紋。差し戻しのあと、題か本文だけを直した PR を読み直すのに使う（#786）。
+    /// この欄を足す前の版の記録では省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_print: Option<String>,
     pub started_at: Timestamp,
     pub updated_at: Timestamp,
 }

@@ -1304,6 +1304,7 @@ fn a_review_left_unfinished_by_a_restart_is_read_again() {
             judgment: None,
             entry: None,
             message: None,
+            text_print: None,
             started_at: now,
             updated_at: now,
         })
@@ -2190,3 +2191,6 @@ fn the_second_reviewers_text_cannot_cut_the_record_short() {
         "{text}"
     );
 }
+
+/// 題か本文だけを直した差し戻しの読み直し（#786）。
+mod reread;

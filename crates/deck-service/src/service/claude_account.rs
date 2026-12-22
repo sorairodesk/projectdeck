@@ -9,17 +9,25 @@
 //! 企画とアカウントの対応は、画面と API でも選べる（`<data_dir>/claude-account-choices.json` に残し、
 //! ファイルの対応より先に使う）。再開と fork は、そのセッションの起動の記録に残った名前で起こす
 //! （会話の記録はそのアカウントのフォルダにあるため）。
+//!
+//! ファイルに順番（`order`）を書くと、アカウントを決めていない企画の新しい作業セッションを、順番の中で
+//! 今使える先頭のアカウントで起こす（#683、枠切れの記録は `limits.rs`）。書かなければ今までどおり。
 
-use std::collections::{BTreeMap, HashMap};
+mod limits;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use deck_agent::{ClaudeAccount, LoginCheck, LoginState, RemoteHost};
+use deck_agent::{ClaudeAccount, LoginCheck, LoginState, RateLimit, RemoteHost};
 use deck_api::*;
 use deck_store::{StoreError, StoredState};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::AccountSlot;
+
+use self::limits::{AccountLimits, blocking, first_usable};
 use super::{
     MAX_PAGE, Service, api_error, attention_timeout, check_target, conflict, invalid, lock,
     project_of,
@@ -70,6 +78,10 @@ pub(super) struct AccountsUse {
     file: Option<PathBuf>,
     /// 選んだ対応のファイルを読めなかった（壊れている）。上書きで消さないよう、選び直しは断る。
     broken: bool,
+    /// ファイルの項目を読み飛ばした企画。何を選んだか分からないので、選び直すまで順番（#683）を使わない。
+    skipped: Mutex<BTreeSet<ProjectId>>,
+    /// 順番の中で枠が切れているアカウント（#683）。
+    limits: AccountLimits,
 }
 
 impl AccountsUse {
@@ -95,6 +107,18 @@ impl AccountsUse {
     fn account_name(&self, project: &ProjectId) -> Option<String> {
         self.project_account(project).and_then(|(name, _)| name)
     }
+
+    /// 企画の作業で使う順番（#683）。企画のアカウントを（既定のログインも含めて）決めていれば、固定なので空。
+    /// 画面で選んだものを読めなかった企画も、固定していたかもしれないので空（今までどおりの対応で動く）。
+    fn order_for(&self, project: &ProjectId) -> &[AccountSlot] {
+        if self.broken
+            || self.project_account(project).is_some()
+            || lock(&self.skipped).contains(project)
+        {
+            return &[];
+        }
+        self.accounts.order()
+    }
 }
 
 /// 選んだ対応のファイルの中身。知らない欄は読み飛ばす（後の版が足しても読める）。
@@ -106,14 +130,28 @@ struct SavedChoices {
     projects: BTreeMap<String, serde_json::Value>,
 }
 
-/// 選んだ対応を読む。ファイルがなければ空。読めない（壊れている）ときは警告して空で始め、`true`
-/// （壊れている）を返す（起動は止めない）。名前でも `null` でもない項目と、アカウントの名前に使えない
-/// 文字を含む項目は、警告して読み飛ばす（後の版が形を変えても、前の版が起動できるように）。
-fn load_choices(file: &Path) -> (BTreeMap<ProjectId, Option<String>>, bool) {
+/// 読んだ、選んだ対応。
+#[derive(Default)]
+struct LoadedChoices {
+    choices: BTreeMap<ProjectId, Option<String>>,
+    /// [`AccountsUse::skipped`]。
+    skipped: BTreeSet<ProjectId>,
+    /// [`AccountsUse::broken`]。
+    broken: bool,
+}
+
+/// 選んだ対応を読む。ファイルがなければ空。読めない（壊れている）ときは警告して空で始め、`broken` を
+/// 立てる（起動は止めない）。名前でも `null` でもない項目と、アカウントの名前に使えない文字を含む項目は、
+/// 警告して読み飛ばす（後の版が形を変えても、前の版が起動できるように）。
+fn load_choices(file: &Path) -> LoadedChoices {
+    let broken = || LoadedChoices {
+        broken: true,
+        ..Default::default()
+    };
     let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (BTreeMap::new(), false);
+            return LoadedChoices::default();
         }
         Err(error) => {
             eprintln!(
@@ -121,7 +159,7 @@ fn load_choices(file: &Path) -> (BTreeMap<ProjectId, Option<String>>, bool) {
                  （選び直しは断る）: {}: {error}",
                 file.display()
             );
-            return (BTreeMap::new(), true);
+            return broken();
         }
     };
     let saved: SavedChoices = match serde_json::from_str(&text) {
@@ -132,10 +170,10 @@ fn load_choices(file: &Path) -> (BTreeMap<ProjectId, Option<String>>, bool) {
                  対応で動く（選び直しは断る。直すか消して再起動する）: {}: {error}",
                 file.display()
             );
-            return (BTreeMap::new(), true);
+            return broken();
         }
     };
-    let mut choices = BTreeMap::new();
+    let mut loaded = LoadedChoices::default();
     for (project, value) in saved.projects {
         let name = match value {
             serde_json::Value::Null => None,
@@ -146,17 +184,17 @@ fn load_choices(file: &Path) -> (BTreeMap<ProjectId, Option<String>>, bool) {
                 eprintln!(
                     "deck-service: 画面で選んだ Claude のアカウントの、企画 {project} の項目を読み飛ばす: {other}"
                 );
+                loaded.skipped.insert(ProjectId(project));
                 continue;
             }
         };
-        choices.insert(ProjectId(project), name);
+        loaded.choices.insert(ProjectId(project), name);
     }
-    (choices, false)
+    loaded
 }
 
-/// 選んだ対応を残す（一時ファイルに書いて確かめてから名前を変え、フォルダも確かめる）。
+/// 選んだ対応を残す。
 fn save_choices(file: &Path, choices: &BTreeMap<ProjectId, Option<String>>) -> Result<(), String> {
-    use std::io::Write as _;
     let saved = SavedChoices {
         projects: choices
             .iter()
@@ -164,6 +202,12 @@ fn save_choices(file: &Path, choices: &BTreeMap<ProjectId, Option<String>>) -> R
             .collect(),
     };
     let text = serde_json::to_string_pretty(&saved).map_err(|error| error.to_string())?;
+    write_durable(file, &text)
+}
+
+/// 一時ファイルに書いて確かめてから名前を変え、フォルダも確かめる。
+fn write_durable(file: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write as _;
     fn at(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
         move |error| format!("{}: {error}", path.display())
     }
@@ -217,6 +261,8 @@ struct Refusal {
     /// [`check_key`]。
     check: String,
     refused: Refused,
+    /// 順番（`order`）の途中のアカウント。次のアカウントへ進むので、判断待ちの文が変わる。
+    in_order: bool,
 }
 
 /// 端末とフォルダで決まる、確かめた覚えの鍵。
@@ -232,7 +278,13 @@ fn ask_head(project: &ProjectId) -> String {
 /// 企画・アカウント・端末・理由で決まる ID の頭（開いた時刻の前まで、`:` で終わる）。
 fn ask_key(project: &ProjectId, refusal: &Refusal) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(refusal.refused.reason.as_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(refusal.refused.reason.as_bytes());
+    // 同じアカウントでも、固定したときと順番の途中とでは文が違うので、別の判断待ちにする。
+    if refusal.in_order {
+        hasher.update(b"\norder");
+    }
+    let digest = hasher.finalize();
     let mark: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
     format!(
         "{}{}:{}:{mark}:",
@@ -299,20 +351,25 @@ impl Service {
         check: Arc<dyn LoginCheck>,
         file: Option<PathBuf>,
     ) -> Result<(), String> {
-        if accounts.account_names().next().is_none() {
+        if accounts.account_names().next().is_none() && accounts.is_empty() {
             return Ok(());
         }
-        let (choices, broken) = match &file {
-            Some(file) => load_choices(file),
-            None => (BTreeMap::new(), false),
-        };
+        // 枠切れの記録（#683）は、選んだ対応のファイルの横に置く。順番がなければ読まない。
+        let limits = AccountLimits::open(
+            file.as_deref()
+                .filter(|_| !accounts.order().is_empty())
+                .map(|file| file.with_file_name("claude-account-limits.json")),
+        );
+        let loaded = file.as_deref().map(load_choices).unwrap_or_default();
         self.claude_accounts
             .set(AccountsUse {
                 accounts,
                 check,
-                choices: Mutex::new(choices),
+                choices: Mutex::new(loaded.choices),
                 file,
-                broken,
+                broken: loaded.broken,
+                skipped: Mutex::new(loaded.skipped),
+                limits,
             })
             .map_err(|_| "企画ごとの Claude のアカウントはもう決めてある".to_string())
     }
@@ -405,6 +462,7 @@ impl Service {
             }
             *choices = next;
             drop(choices);
+            lock(&set.skipped).remove(&request.project);
             eprintln!(
                 "deck-service: 企画 {} の Claude のアカウントを選んだ（{}）",
                 request.project.0,
@@ -438,8 +496,8 @@ impl Service {
 
     /// 再開・fork で起こすときのアカウント。セッションに名前が残っていればその名前で（今の企画の対応が
     /// 変わっていても、会話の記録はそのアカウントのフォルダにある）、残っていなければ今の企画の対応で
-    /// 決める（[`Self::work_account`]）。名前のアカウントを使えなければ起こさない（既定のアカウントには
-    /// 回さない）。
+    /// 決める（[`Self::project_account_for`]）。名前のアカウントを使えなければ起こさない（既定のアカウントには
+    /// 回さない）。会話の記録のない所で起こさないよう、順番（`order`）はどの場合も使わない。
     pub(super) fn session_account(
         &self,
         role: SessionRole,
@@ -448,7 +506,7 @@ impl Service {
         recorded: &RecordedAccount,
     ) -> Result<Option<ClaudeAccount>, ApiError> {
         let name = match recorded {
-            RecordedAccount::Unknown => return self.work_account(role, targets, remote),
+            RecordedAccount::Unknown => return self.project_account_for(role, targets, remote),
             // 既定のログインで起こしたセッションは、企画のアカウントが後で変わっても既定のログインで。
             RecordedAccount::DefaultLogin => return Ok(None),
             RecordedAccount::Named(name) => name.as_str(),
@@ -474,7 +532,7 @@ impl Service {
             .as_ref()
             .is_some_and(|project| set.account_name(project).as_deref() == Some(name))
         {
-            return self.work_account(role, targets, remote);
+            return self.project_account_for(role, targets, remote);
         }
         let host = remote.map_or_else(|| self.devices.service_host().clone(), |r| r.host.clone());
         let account = match set.accounts.for_account(name, &host) {
@@ -498,36 +556,158 @@ impl Service {
         }
     }
 
-    /// 紐づけ先（最初のもの）の企画のアカウント。作業用だけ。企画に書いていなければ `None`（今までどおり）。
-    /// 書いてあるのに使えなければ、判断待ちを出して `conflict`（その企画の作業は始めない）。
+    /// 新しく始める作業セッションのアカウント。作業用だけ。紐づけ先（最初のもの）の企画にアカウントを決めて
+    /// いればそれで（[`Self::project_account_for`]）、決めていなければ順番（`order`）の中で今使える先頭で
+    /// （[`Self::ordered_account`]、#683）。どちらもなければ `None`（今までどおり）。
     pub(super) fn work_account(
         &self,
         role: SessionRole,
         targets: &[BindingTarget],
         remote: Option<&RemoteHost>,
     ) -> Result<Option<ClaudeAccount>, ApiError> {
+        let Some((set, project)) = self.account_project(role, targets)? else {
+            return Ok(None);
+        };
+        if set.order_for(&project).is_empty() {
+            self.fixed_account(set, &project, remote)
+        } else {
+            self.ordered_account(set, &project, remote)
+        }
+    }
+
+    /// アカウントを決める相手の企画。作業用でないか、アカウントの設定がないか、企画が決まらなければ `None`。
+    fn account_project(
+        &self,
+        role: SessionRole,
+        targets: &[BindingTarget],
+    ) -> Result<Option<(&AccountsUse, ProjectId)>, ApiError> {
         if role != SessionRole::Work {
             return Ok(None);
         }
+        let (Some(set), Some(target)) = (self.claude_accounts.get(), targets.first()) else {
+            return Ok(None);
+        };
+        let state = lock(&self.inner).store.state()?;
+        Ok(project_of(target, &state.tracks).map(|project| (set, project.clone())))
+    }
+
+    /// 順番（`order`）の中で、今使える先頭のアカウント（#683）。`None` は既定のログイン。枠が切れているものは
+    /// 飛ばす。ログイン切れなどで使えないものも飛ばすが、判断待ちを1つ出す（順番の先のもの）。どれも
+    /// 使えなければ `conflict`（始めない。枠か設定が戻れば、次の見回りで始まる）。
+    fn ordered_account(
+        &self,
+        set: &AccountsUse,
+        project: &ProjectId,
+        remote: Option<&RemoteHost>,
+    ) -> Result<Option<ClaudeAccount>, ApiError> {
+        let host = remote.map_or_else(|| self.devices.service_host().clone(), |r| r.host.clone());
+        let now = self.clock.now();
+        let limits = set.limits.all();
+        // モデルはまだ決まっていないので、モデルごとの枠は見ない（#683 の2段目）。
+        let model = None;
+        let mut skipped: Vec<String> = Vec::new();
+        let mut asked: Option<Refusal> = None;
+        let mut found = None;
+        let mut rest = set.order_for(project);
+        while found.is_none() && !rest.is_empty() {
+            let next = first_usable(rest, &limits, model, now);
+            let (limited, usable) = rest.split_at(next.unwrap_or(rest.len()));
+            skipped.extend(limited.iter().filter_map(|slot| {
+                let until = blocking(slot, &limits, model, now)?.limit.until;
+                Some(format!(
+                    "{}：利用枠が切れている（{until} まで）",
+                    slot.name()
+                ))
+            }));
+            let Some((slot, after)) = usable.split_first() else {
+                break;
+            };
+            rest = after;
+            match slot {
+                // 既定のログインは、今までどおり確かめずに起こす。
+                AccountSlot::DefaultLogin => found = Some((slot, None)),
+                AccountSlot::Named(name) => match self.named_state(set, name, &host, remote) {
+                    Ok(account) => found = Some((slot, Some(account))),
+                    Err(refusal) => {
+                        skipped.push(format!("{name}：{}", refusal.refused.brief));
+                        asked.get_or_insert(Refusal {
+                            in_order: true,
+                            ..*refusal
+                        });
+                    }
+                },
+            }
+        }
+        if let Some(refusal) = &asked
+            && let Err(error) = self.ask_account(project, refusal)
+        {
+            eprintln!(
+                "deck-service: 企画 {} のアカウントを使えない判断待ちを出せない: {error}",
+                project.0
+            );
+        }
+        let skipped = skipped.join("、");
+        let Some((slot, account)) = found else {
+            return Err(conflict(format!(
+                "{REFUSAL_HEAD}企画 {} の作業に使う順番（order）のアカウントを、{}でどれも使えない（{skipped}）",
+                project.0,
+                self.account_host(&host)
+            )));
+        };
+        if !skipped.is_empty() {
+            eprintln!(
+                "deck-service: 企画 {} の作業を、順番の {} のアカウントで始める（{skipped}）",
+                project.0,
+                slot.name()
+            );
+        }
+        Ok(account)
+    }
+
+    /// アカウントの枠が切れたことを残す（#683）。`account` は起動の記録に残る名前で、`None` は既定の
+    /// ログイン。順番を書いていなければ何もしない。動いているセッションは変えない（次に始める作業から効く）。
+    pub fn note_claude_account_limit(&self, account: Option<&str>, limit: RateLimit) {
         let Some(set) = self.claude_accounts.get() else {
-            return Ok(None);
+            return;
         };
-        let Some(target) = targets.first() else {
-            return Ok(None);
-        };
-        let project = {
-            let state = lock(&self.inner).store.state()?;
-            project_of(target, &state.tracks).cloned()
-        };
-        let Some(project) = project else {
+        let slot = set.accounts.order().iter().find(|slot| match slot {
+            AccountSlot::DefaultLogin => account.is_none(),
+            AccountSlot::Named(name) => account == Some(name.as_str()),
+        });
+        if let Some(slot) = slot {
+            set.limits.note(slot, limit, self.clock.now());
+        }
+    }
+
+    /// 紐づけ先（最初のもの）の企画に決めたアカウント。作業用だけ。決めていなければ `None`（今までどおり）。
+    /// 決めてあるのに使えなければ、判断待ちを出して `conflict`（その企画の作業は始めない）。
+    fn project_account_for(
+        &self,
+        role: SessionRole,
+        targets: &[BindingTarget],
+        remote: Option<&RemoteHost>,
+    ) -> Result<Option<ClaudeAccount>, ApiError> {
+        match self.account_project(role, targets)? {
+            Some((set, project)) => self.fixed_account(set, &project, remote),
+            None => Ok(None),
+        }
+    }
+
+    /// [`Self::project_account_for`] の、企画が決まったあと。
+    fn fixed_account(
+        &self,
+        set: &AccountsUse,
+        project: &ProjectId,
+        remote: Option<&RemoteHost>,
+    ) -> Result<Option<ClaudeAccount>, ApiError> {
+        let Some(name) = set.account_name(project) else {
             return Ok(None);
         };
         let host = remote.map_or_else(|| self.devices.service_host().clone(), |r| r.host.clone());
-        match self.account_state(set, &project, &host, remote) {
-            None => Ok(None),
-            Some(Ok(account)) => Ok(Some(account)),
-            Some(Err(refusal)) => {
-                if let Err(error) = self.ask_account(&project, &refusal) {
+        match self.named_state(set, &name, &host, remote) {
+            Ok(account) => Ok(Some(account)),
+            Err(refusal) => {
+                if let Err(error) = self.ask_account(project, &refusal) {
                     eprintln!(
                         "deck-service: 企画 {} のアカウントを使えない判断待ちを出せない: {error}",
                         project.0
@@ -544,21 +724,20 @@ impl Service {
         }
     }
 
-    /// 企画のアカウントを `host` で解いて、使えるかを確かめる。企画に書いていなければ `None`。
-    fn account_state(
+    /// アカウント `name` を `host` で解いて、使えるかを確かめる。
+    fn named_state(
         &self,
         set: &AccountsUse,
-        project: &ProjectId,
+        name: &str,
         host: &HostId,
         remote: Option<&RemoteHost>,
-    ) -> Option<Result<ClaudeAccount, Refusal>> {
-        let name = set.account_name(project)?;
-        let account = match set.accounts.for_account(&name, host) {
+    ) -> Result<ClaudeAccount, Box<Refusal>> {
+        let account = match set.accounts.for_account(name, host) {
             Some(Ok(account)) => account,
             // 画面で選んだアカウントが、今のファイルにない。
             None => {
-                return Some(Err(Refusal {
-                    account: name.clone(),
+                return Err(Box::new(Refusal {
+                    account: name.into(),
                     host: host.clone(),
                     check: check_key(host, ""),
                     refused: Refused {
@@ -566,11 +745,12 @@ impl Service {
                         how: CHOOSE_HOW.into(),
                         brief: "claude-accounts.json にない",
                     },
+                    in_order: false,
                 }));
             }
             Some(Err(reason)) => {
-                return Some(Err(Refusal {
-                    account: name,
+                return Err(Box::new(Refusal {
+                    account: name.into(),
                     host: host.clone(),
                     check: check_key(host, ""),
                     refused: Refused {
@@ -578,19 +758,21 @@ impl Service {
                         how: WRITE_HOW.into(),
                         brief: "この端末で使うフォルダを書いていない",
                     },
+                    in_order: false,
                 }));
             }
         };
         let key = check_key(host, &account.config_dir);
-        Some(match self.login_state(set, &key, remote, &account) {
+        match self.login_state(set, &key, remote, &account) {
             Ok(()) => Ok(account),
-            Err(refused) => Err(Refusal {
-                account: name,
+            Err(refused) => Err(Box::new(Refusal {
+                account: name.into(),
                 host: host.clone(),
                 check: key,
                 refused,
-            }),
-        })
+                in_order: false,
+            })),
+        }
     }
 
     /// その端末でフォルダがありログインできているか。少しの間は前の結果を使う。
@@ -670,7 +852,9 @@ impl Service {
         if open.iter().any(|id| id.0.starts_with(&key)) {
             return Ok(());
         }
-        if open.is_empty() {
+        // 順番では、ほかのアカウントの判断待ちが開いていても、利用者が閉じたものは出し直さない（枠が戻る
+        // たびに、閉じたものと入れ替わらないように）。
+        if open.is_empty() || refusal.in_order {
             let closed_at = inner
                 .store
                 .closed_attention(MAX_PAGE)?
@@ -696,8 +880,15 @@ impl Service {
         events.push(DeckEvent::AttentionOpened(item));
         self.record_all(&mut inner, now, events)?;
         eprintln!(
-            "deck-service: 企画 {} のアカウント {} を使えないので、作業を始めずに聞いた（{}）",
-            project.0, refusal.account, id.0
+            "deck-service: 企画 {} のアカウント {} を使えないので、{}聞いた（{}）",
+            project.0,
+            refusal.account,
+            if refusal.in_order {
+                "順番の次へ進んで"
+            } else {
+                "作業を始めずに"
+            },
+            id.0
         );
         Ok(())
     }
@@ -711,11 +902,20 @@ impl Service {
         now: Timestamp,
         replaces: Option<AttentionId>,
     ) -> AttentionItem {
-        AttentionItem {
-            id: AttentionId(format!("{key}{:x}", now.unix_secs())),
-            kind: AttentionKind::Blocked,
-            status: AttentionStatus::Open,
-            ask: format!(
+        let ask = if refusal.in_order {
+            // 次のアカウントがあってもなくても同じ文にする（あとで変わっても、開いたままで正しいように）。
+            format!(
+                "企画 {} の作業に使う順番（order）の Claude アカウント {} を{}で使えません（{}）。\
+                 作業は順番の次のアカウントで始め、使えるものがなければ始めずに待ちます。{}\
+                 直ると、この判断待ちは閉じ、次に始める作業からこのアカウントに戻ります。",
+                project.0,
+                refusal.account,
+                self.account_host(&refusal.host),
+                refusal.refused.reason,
+                refusal.refused.how
+            )
+        } else {
+            format!(
                 "企画 {} の Claude アカウント {} を{}で使えないので、この企画の作業セッションを始めずに\
                  止めています（{}）。既定のアカウントには回しません。{}直ると、この判断待ちは閉じ、\
                  止めている作業は次の見回りで始まります。",
@@ -724,7 +924,13 @@ impl Service {
                 self.account_host(&refusal.host),
                 refusal.refused.reason,
                 refusal.refused.how
-            ),
+            )
+        };
+        AttentionItem {
+            id: AttentionId(format!("{key}{:x}", now.unix_secs())),
+            kind: AttentionKind::Blocked,
+            status: AttentionStatus::Open,
+            ask,
             options: Vec::new(),
             multi_select: false,
             recommended: None,
@@ -757,8 +963,14 @@ impl Service {
         project: &ProjectId,
         account: &str,
         host: &HostId,
+        id: &AttentionId,
     ) -> bool {
-        if set.account_name(project).as_deref() != Some(account) {
+        // 順番の途中のアカウント（#683）の判断待ちは、企画のアカウントを決めたら当てはまらない。
+        let in_order = set
+            .order_for(project)
+            .iter()
+            .any(|slot| matches!(slot, AccountSlot::Named(name) if name == account));
+        if !in_order && set.account_name(project).as_deref() != Some(account) {
             return true;
         }
         let remote = if host == self.devices.service_host() {
@@ -770,10 +982,17 @@ impl Service {
                 None => return true,
             }
         };
-        !matches!(
-            self.account_state(set, project, host, remote.as_ref()),
-            Some(Err(_))
-        )
+        match self.named_state(set, account, host, remote.as_ref()) {
+            Ok(_) => true,
+            // 固定と順番が入れ替わったら、もう一方の文のままにしない（次に始めるときに出し直す）。
+            Err(refusal) => {
+                let other = Refusal {
+                    in_order: !in_order,
+                    ..*refusal
+                };
+                id.0.starts_with(&ask_key(project, &other))
+            }
+        }
     }
 
     /// 開いている「アカウントを使えない」判断待ちのうち、もう当てはまらないもの（使えるようになった、
@@ -789,7 +1008,7 @@ impl Service {
         for id in asks {
             let settled = match (self.claude_accounts.get(), parse_ask(id)) {
                 (Some(set), Some((project, account, host))) => {
-                    self.account_settled(set, &project, &account, &host)
+                    self.account_settled(set, &project, &account, &host, id)
                 }
                 _ => true,
             };

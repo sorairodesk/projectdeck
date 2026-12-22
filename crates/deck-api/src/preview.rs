@@ -1,0 +1,92 @@
+//! 作っているアプリのプレビュー（dev server）を、Track ごとに始める・止める・様子を見る口（#102 の2段目）。
+//!
+//! 動かすのは、Track の作業の worktree の `.deck/hooks.json` の `preview` に書いた、承認済みのコマンドだけ
+//! （docs/worktree-hooks.md の「プレビュー（dev server）」）。始める要求はポートが開くのを待たずに返すので、
+//! 開いたかは [`PREVIEW_PATH`] を読み直して見る（[`PreviewState::Starting`] から [`PreviewState::Running`] へ）。
+//!
+//! dev server のポートと URL は返さない（Deck の外から dev server へ直接つなぐ道を作らない。見る入口は次の
+//! 段の proxy で足す）。Swift には書き出さず（typeshare なし）、[`crate::Route`] にも入れない。
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::TrackId;
+
+/// プレビューの様子（`GET`、問い合わせは [`PreviewQuery`]、応答は [`TrackPreview`]）。
+pub const PREVIEW_PATH: &str = "/v2/track-preview";
+/// 始める（`POST`、本文は [`PreviewRequest`]、応答は [`TrackPreview`]）。もう動いていれば今のものを返す。
+pub const PREVIEW_START_PATH: &str = "/v2/track-preview/start";
+/// 止める（`POST`、本文は [`PreviewRequest`]、応答は [`TrackPreview`]）。終わるまで待つ（長くて数秒）。
+/// 動いていなければ何もしない。
+pub const PREVIEW_STOP_PATH: &str = "/v2/track-preview/stop";
+/// 使っている印（`POST`、本文は [`PreviewRequest`]、応答は [`TrackPreview`]）。だれも触らないと 30 分で
+/// 止まるので、見ているあいだは送り続ける。動いていなければ何も起きず、今の様子が返る。
+pub const PREVIEW_TOUCH_PATH: &str = "/v2/track-preview/touch";
+/// 出力の最後（`GET`、問い合わせは [`PreviewQuery`]、応答は [`TrackPreviewLog`]）。止まったあとも読める。
+pub const PREVIEW_LOG_PATH: &str = "/v2/track-preview/log";
+
+/// 返す出力の長さの上限（バイト。伏字にしたあと）。
+pub const PREVIEW_LOG_MAX_BYTES: usize = 16 * 1024;
+
+/// どの Track のプレビューか（`GET` の問い合わせ）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PreviewQuery {
+    pub track: TrackId,
+}
+
+/// どの Track のプレビューか（`POST` の本文）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PreviewRequest {
+    pub track: TrackId,
+}
+
+/// プレビューの状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewState {
+    /// 動いていない（始めていない、止めた、だれも触らないので止まった）。
+    Stopped,
+    /// 始めている（ポートが開くのを待っている。長くて 3 分）。
+    Starting,
+    /// 動いている（ポートが開いた）。
+    Running,
+    /// 失敗して止まった（ポートが開かなかった、コマンドが自分で終わった）。
+    Failed,
+}
+
+/// `.deck/hooks.json` の今の中身で、プレビューを始めてよいか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewApproval {
+    /// `preview` が書いてない（`.deck/hooks.json` がない場合も）。
+    Missing,
+    /// `.deck/hooks.json` を読めない（形が違うなど）。
+    Unreadable,
+    /// 今の中身の承認がまだ。承認するまで始められない。
+    Needed,
+    /// 承認済み。始められる。
+    Approved,
+}
+
+/// Track のプレビューの様子。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TrackPreview {
+    pub track: TrackId,
+    pub state: PreviewState,
+    pub approval: PreviewApproval,
+    /// 終わったわけ（画面に出せる文）。まだ終わっていないときと、利用者が止めたとき、わけの記録がない
+    /// とき（Deck を起こし直したあとなど）は省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// プレビューの出力の最後。鍵らしい文字列と個人情報の形は伏字にしてある。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TrackPreviewLog {
+    pub track: TrackId,
+    /// 今の回（動いていなければ直前の回）の出力の最後（[`PREVIEW_LOG_MAX_BYTES`] まで）。まだ出力がなければ空。
+    /// 改行で終わっていない最後の語は、書いている途中かもしれないので `…` にする。
+    pub text: String,
+    /// これより前の出力を省いた。
+    pub truncated: bool,
+}

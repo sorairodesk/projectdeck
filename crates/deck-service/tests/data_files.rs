@@ -22,6 +22,8 @@ const BESIDE: &[(&str, &str)] = &[
     ("service/cloud.rs", "gateway-reads.json"),
     // 同じく `cloud.json` の横の、窓口から届いた判断待ちの答え（#791）。
     ("service/cloud.rs", "gateway-answers.json"),
+    // `claude-account-choices.json` の横の、アカウントの枠切れの記録（#683）。
+    ("service/claude_account.rs", "claude-account-limits.json"),
     // `measurement-contracts.json` の横の、候補ごとの計測の結果（#205）。
     ("service/measurement.rs", "measurement-results.jsonl"),
 ];
@@ -30,11 +32,13 @@ const BESIDE: &[(&str, &str)] = &[
 /// - `config.rs`・`otel.rs`：設定ファイルの横（data_dir ではない）。
 /// - `service/cloud.rs`：`cloud.json` の横の `gateway.json`・`gateway-events.json`・`gateway-reads.json`・
 ///   `gateway-answers.json`（[`BESIDE`]）。
+/// - `service/claude_account.rs`：`claude-account-choices.json` の横の `claude-account-limits.json`（[`BESIDE`]）。
 /// - `service/dot_workers.rs`：`coordinators/` の中（写す `coordinators` に含まれる）。
 /// - `service/measurement.rs`：`measurement-contracts.json` の横の `measurement-results.jsonl`（[`BESIDE`]）。
 const WITH_FILE_NAME: &[(&str, usize)] = &[
     ("config.rs", 1),
     ("otel.rs", 1),
+    ("service/claude_account.rs", 1),
     ("service/cloud.rs", 4),
     ("service/dot_workers.rs", 1),
     ("service/measurement.rs", 1),
