@@ -2878,3 +2878,76 @@ async fn the_etag_of_a_put_reply_equals_the_etag_of_the_next_get() {
     assert_eq!(response.status().as_u16(), 200);
     assert_eq!(etag_of(&response), snapshot(&h).await.1);
 }
+
+// ---- #272 修正（Codex 第3回 P1-1）：ETag は、設定の GET が返す内容の全体から作る ----
+
+#[tokio::test]
+async fn an_etag_from_an_unsaved_detection_is_not_accepted_after_the_config_was_deleted_and_the_limit_moved_again()
+ {
+    let (_dir, location) = fresh_location();
+    // 1. 上限10で、L3 の解除値7だけの observe 設定を保存する。
+    save_without_confirmation(&location, |r| r.l3_release_below_or_at = Patch::Value(7)).await;
+    // 2・3. 前の版で12にする。新しい版の GET の ETag を控える（検出は未保存）。
+    older_version_sets_hold_limit(&location, 12);
+    let tag3 = {
+        let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+        h.service.poll_works().unwrap();
+        let (snap, tag) = snapshot(&h).await;
+        assert!(snap.needs_hold_limit_confirmation);
+        tag
+    };
+    // 4・5. 前の版で10に戻し、その ETag で L3 の解除値を消す（未設定になる）。
+    older_version_sets_hold_limit(&location, 10);
+    {
+        let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+        h.service.poll_works().unwrap();
+        let (_, tag5) = snapshot(&h).await;
+        let clear = with(Mode::Observe, "clear", |r| {
+            r.l3_release_below_or_at = Patch::Null
+        });
+        assert_eq!(put(&h, Some(&tag5), &clear).await.status().as_u16(), 200);
+    }
+    // 6・7. 前の版で12にする。新しい版の GET。
+    older_version_sets_hold_limit(&location, 12);
+    let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+    h.service.poll_works().unwrap();
+    let (snap7, tag7) = snapshot(&h).await;
+    assert!(!snap7.needs_hold_limit_confirmation);
+    assert_ne!(
+        tag3, tag7,
+        "設定の表現が違えば、世代と上限が同じでも ETag は違う"
+    );
+
+    let store = SqliteStore::open(location.clone()).unwrap();
+    let before = (
+        store.pressure_record(&project()).unwrap(),
+        store.pressure_audit(&project()).unwrap().len(),
+    );
+    drop(store);
+    // 8. 手順3の ETag は 412。設定・世代・監査・控えは変わらない。
+    let body = with(Mode::Observe, "late", |r| r.l1_trigger = Patch::Value(5));
+    refuse(
+        put(&h, Some(&tag3), &body).await,
+        PressureErrorCode::ConfigGenerationConflict,
+    )
+    .await;
+    let store = SqliteStore::open(location.clone()).unwrap();
+    assert_eq!(
+        before,
+        (
+            store.pressure_record(&project()).unwrap(),
+            store.pressure_audit(&project()).unwrap().len()
+        )
+    );
+    assert!(
+        store
+            .settings_idempotency(
+                "local",
+                POLICY_ROUTE,
+                &project(),
+                &IdempotencyKey("late".into())
+            )
+            .unwrap()
+            .is_none()
+    );
+}

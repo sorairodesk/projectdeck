@@ -85,19 +85,32 @@ pub(super) fn store(error: StoreError) -> PressureFailure {
     unavailable(error)
 }
 
-/// 強い `ETag`。企画の識別、設定世代、設定の GET が見せる実効旧上限と1日の目安（ない場合も区別する）に
-/// 束縛する（計測 GET には流用しない）。前の版が旧上限や目安だけを変えると、検出が未保存で世代が同じでも、
-/// 設定の表現が変わるので ETag も変わる。設定の GET・PUT の照合・PUT の応答は、同じ値の取り方でこれを作る。
-pub(crate) fn etag(
+/// 設定の GET が返す内容（保存状態）。GET・PUT の `If-Match` の照合・PUT の応答の `ETag` は、同じこの関数で
+/// 作った内容から `ETag` を作る。`record` は互換処理後（未保存でもよい）の状態。
+fn policy_snapshot(
     project: &ProjectId,
-    generation: u64,
+    record: &PressureRecord,
     hold_limit: u32,
     daily_target: Option<u32>,
-) -> String {
-    let digest = Sha256::digest(project.0.as_bytes());
-    let id: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    let daily = daily_target.map_or_else(|| "n".to_owned(), |target| target.to_string());
-    format!("\"pp-{id}-g{generation}-h{hold_limit}-d{daily}\"")
+) -> AttentionPressurePolicySnapshot {
+    AttentionPressurePolicySnapshot {
+        project: project.clone(),
+        config_generation: record.generation,
+        policy: Service::policy_dto(record, hold_limit, daily_target),
+        needs_hold_limit_confirmation: record.needs_hold_limit_confirmation,
+        blocked_stages: record.blocked_stages(),
+    }
+}
+
+/// 強い `ETag`。設定の GET が返す内容の全体（欄の順は型の定義順で決まる。順序の決まらない Map は含まない）を
+/// 直列化した SHA-256 の先頭 16 バイト。世代・上限・目安・再確認待ち・段の設定のどれかが違えば別の値になり、
+/// 段の入った時刻や計測値は内容に入らないので変わらない（計測 GET には流用しない）。
+pub(crate) fn etag(snapshot: &AttentionPressurePolicySnapshot) -> Result<String, PressureFailure> {
+    let bytes = serde_json::to_vec(snapshot)
+        .map_err(|error| unavailable(format!("ETag を作れない: {error}")))?;
+    let digest = Sha256::digest(&bytes);
+    let id: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    Ok(format!("\"pp-{id}\""))
 }
 
 /// `If-Match` が今の `ETag` と一致するか（強い比較。`*` は存在する企画なら一致）。
@@ -637,22 +650,14 @@ impl Service {
             .unwrap_or_default();
         let hold_limit = effective_hold_limit(&state, project);
         let record = detected_record(&record, hold_limit).unwrap_or(record);
-        let snapshot = AttentionPressurePolicySnapshot {
-            project: project.clone(),
-            config_generation: record.generation,
-            policy: Self::policy_dto(&record, hold_limit, daily_target_of(&state, project)),
-            needs_hold_limit_confirmation: record.needs_hold_limit_confirmation,
-            blocked_stages: record.blocked_stages(),
-        };
-        Ok((
-            snapshot,
-            etag(
-                project,
-                record.generation,
-                hold_limit,
-                daily_target_of(&state, project),
-            ),
-        ))
+        let snapshot = policy_snapshot(
+            project,
+            &record,
+            hold_limit,
+            daily_target_of(&state, project),
+        );
+        let tag = etag(&snapshot)?;
+        Ok((snapshot, tag))
     }
 
     /// `PUT /v2/attention-pressure/{project}/policy`。更新順序：認可（企画の管理権限）→ 企画の存在 →
@@ -715,7 +720,12 @@ impl Service {
         let current = detected
             .as_ref()
             .map_or_else(|| stored.clone(), |(record, _)| record.clone());
-        let current_tag = etag(project, current.generation, hold_limit, daily_target);
+        let current_tag = etag(&policy_snapshot(
+            project,
+            &current,
+            hold_limit,
+            daily_target,
+        ))?;
         match if_match {
             None => {
                 return Err(fail(
@@ -760,7 +770,7 @@ impl Service {
             .map_err(|error| unavailable(format!("応答を作れない: {error}")))?;
         let headers = BTreeMap::from([(
             "etag".to_owned(),
-            etag(project, next.generation, hold_limit, daily_target),
+            etag(&policy_snapshot(project, &next, hold_limit, daily_target))?,
         )]);
         let reply = PressureReply {
             status: 200,
@@ -1163,37 +1173,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_etag_is_strong_and_bound_to_the_project_and_the_generation() {
+    fn the_etag_is_strong_and_follows_the_whole_content_of_the_policy_snapshot() {
         let a = ProjectId("a".into());
-        let b = ProjectId("b".into());
-        let tag = |p: &ProjectId, g, h, d| etag(p, g, h, d);
-        assert_ne!(
-            tag(&a, 1, 10, None),
-            tag(&b, 1, 10, None),
-            "他企画の ETag は一致とみなさない"
-        );
-        assert_ne!(tag(&a, 1, 10, None), tag(&a, 2, 10, None));
-        assert_eq!(tag(&a, 1, 10, None), tag(&a, 1, 10, None));
-        assert_ne!(
-            tag(&a, 1, 10, None),
-            tag(&a, 1, 12, None),
-            "実効旧上限が違えば別"
-        );
-        assert_ne!(
-            tag(&a, 1, 10, None),
-            tag(&a, 1, 10, Some(0)),
-            "目安なしと目安ありは別"
-        );
-        assert_ne!(tag(&a, 1, 10, Some(3)), tag(&a, 1, 10, Some(4)));
-        let strong = tag(&a, 1, 10, Some(3));
-        assert!(strong.starts_with('"') && !strong.starts_with("W/"));
+        let tag = |p: &ProjectId, record: &PressureRecord, hold, daily| {
+            etag(&policy_snapshot(p, record, hold, daily)).unwrap()
+        };
+        let base = PressureRecord::default();
+        let same = tag(&a, &base, 10, None);
+        assert_eq!(same, tag(&a, &base, 10, None));
+        assert!(same.starts_with("\"pp-") && same.ends_with('"') && !same.starts_with("W/"));
+        assert_ne!(same, tag(&ProjectId("b".into()), &base, 10, None));
+        let mut next = base.clone();
+        next.generation = 1;
+        assert_ne!(same, tag(&a, &next, 10, None));
+        assert_ne!(same, tag(&a, &base, 12, None), "実効旧上限が違えば別");
+        assert_ne!(same, tag(&a, &base, 10, Some(0)), "目安なしと目安ありは別");
+        let mut pending = base.clone();
+        pending.needs_hold_limit_confirmation = true;
+        assert_ne!(same, tag(&a, &pending, 10, None), "再確認待ちが違えば別");
+        let mut staged = base.clone();
+        staged.l1 = Some(deck_api::StageConfig {
+            trigger: 3,
+            release: None,
+            source: None,
+        });
+        assert_ne!(same, tag(&a, &staged, 10, None), "段の設定が違えば別");
+        // 段の入った時刻（ランタイム）と、保存だけの検査値は、設定の表現に入らない。
+        let mut runtime = base.clone();
+        runtime.since = [Some(Timestamp::from_unix_secs(5).unwrap()), None, None];
+        runtime.checked_hold_limit = Some(7);
+        assert_eq!(same, tag(&a, &runtime, 10, None));
     }
 
     #[test]
     fn if_match_is_a_strong_comparison_that_accepts_a_list_and_a_star() {
-        let current = etag(&ProjectId("a".into()), 4, 10, None);
-        let stale = etag(&ProjectId("a".into()), 3, 10, None);
-        let other = etag(&ProjectId("b".into()), 4, 10, None);
+        let tag = |project: &str, generation| {
+            let record = PressureRecord {
+                generation,
+                ..PressureRecord::default()
+            };
+            etag(&policy_snapshot(
+                &ProjectId(project.into()),
+                &record,
+                10,
+                None,
+            ))
+            .unwrap()
+        };
+        let current = tag("a", 4);
+        let stale = tag("a", 3);
+        let other = tag("b", 4);
         assert!(if_match_holds(&current, &current));
         assert!(if_match_holds(&format!("{stale}, {current}"), &current));
         assert!(if_match_holds("*", &current));
