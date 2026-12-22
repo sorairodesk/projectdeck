@@ -100,13 +100,25 @@ develop 向けの PR は、必須のチェック（`format`・`test`）が通っ
 
 develop 向けの PR では、変えた crate と、それに依存する crate だけを Clippy・テスト・ドキュメントの対象にし、関わらない job は飛ばします。develop と main に入ったあと、main 向けの PR、定期と手動の実行では、全部を回します。
 
+- **組み立てと実行の違い：** 絞るのは、走らせる試験と、ドキュメント・WASM などの job です。`clippy` と `unit-tests` の組み立ては、いつも全部の crate を渡します（下の「変えた crate だけを組み直す」）。
 - **範囲の決め方：** 変えたファイルから crate を決め、`cargo metadata` の依存を逆にたどります。文書や Swift だけの PR では、Rust の job を回しません。`format` の中の整形・区画の表・リンク・スクリプトの試験は、いつも回します。
-- **全部を回す変更：** `Cargo.toml`・`Cargo.lock`・ツールチェーン・`.cargo/`・`.github/workflows/`・このスクリプト。どこに関わるか分からないファイルと、差を読めないときも全部です。
+- **全部を回す変更：** `Cargo.toml`・`Cargo.lock`・ツールチェーン・`.cargo/`・`.config/`・`.github/workflows/`・`.github/actions/`・このスクリプト・`target_mtime.py`。どこに関わるか分からないファイルと、差を読めないときも全部です。
 - **crate の外を読む試験：** `docs/lanes.md` や `schema/api/` のように、試験が crate の外のファイルを読むときは、`ci_scope.py` の `READERS` に「ファイル → 読む crate」を書きます。書き忘れると、`docs/lanes.md` のように `/` を含む道のりが文字列にそのまま出ていれば、`test_ci_scope.py` が落ちます。名前を組み立てる書き方、根の直下のファイル、`crates/` から書いたほかの crate の中は見つけられないことがあるので、`include_str!("../../…")` のように書きます。見逃しても、develop に入ったあとの全部の検査で見つかります。
 - **必須のチェック：** `format` と `test` はいつも結果を出します。`test` は、範囲を決める job が通り、「回す」と決めた job が全部通り、飛んだのが「関わらない」と決めた job だけのときに通ります。何をなぜ飛ばしたかは、実行の要約に出ます。
 - **merge 先を main に変えたとき：** 変えただけでは CI は回り直さず、絞った結果が残ります。main に入れる前に、push するか閉じて開き直して全部を回し、`test` の要約の「範囲」が全部になっているのを確かめます。
 - **カバレッジ：** PR では測りません（同じ試験を `unit-tests` が回すため）。
 - 手元で範囲を見るには `python3 .github/scripts/ci_scope.py --files crates/deck-web/src/lib.rs` のように、変えたファイルを渡します。
+
+### 変えた crate だけを組み直す（`.github/actions/build-cache`）
+
+`clippy` と `unit-tests` は、前の develop の実行のコンパイル結果（`target`）を取り出し、変えた crate と、それに依存する crate だけを組み直します。
+
+- **保存：** develop と main の実行が、通ったときだけ保存します。PR は読むだけです。Rust の版か依存（`Cargo.lock`・`Cargo.toml`）が変わると別の保存になり、その PR は最初から組み立てます。GitHub の枠（リポジトリ全体で 10GB）を超えると、長く使われていないものから消えます。
+- **時刻をそろえる（`.github/scripts/target_mtime.py`）：** cargo はファイルの更新時刻で組み直しを決めますが、CI の checkout は毎回すべてを今の時刻にします。そこで、保存したときと**中身が同じファイルだけ**、そのときの時刻へ戻します。変わったファイルは、必ず保存より後の時刻にします。コミットの時刻は使いません。develop の結果より前にコミットした変更が古く見えて、組み直されなくなるためです。
+- **`-p` で絞らない：** `-p` で crate を絞ると、依存の機能（feature）の組が変わり、保存した結果が使えずに依存から組み直しになります。組み立ては `--workspace` で行い、走らせる試験だけを nextest の `-E` で絞ります。
+- **試験の道具：** cargo-nextest を使います。試験を1つずつ別のプロセスで、crate をまたいで並べて走らせます。nextest が走らせない文書の中の試験は、`cargo test --doc` で別に回します。手元では今までどおり `cargo test` で回せます。
+- **使い回しを疑うとき：** `coverage`（develop で毎回）は自分たちの crate を最初から組み立てて同じ試験を回します。`unit-tests` だけが通り `coverage` が落ちるなら、`build-cache/action.yml` の鍵の `build-v1` を上げて、保存を作り直します。
+- `deck-api` の型を変えると、下の crate が全部組み直しになります。この場合は速くなりません。
 
 ### 独立レビューの差し戻しは再現で示す（`deck-agent/src/review.rs`、#146）
 

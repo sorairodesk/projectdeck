@@ -27,8 +27,8 @@ import sys
 from dataclasses import dataclass
 
 # これが変わったら全部を回す。
-ALL_FILES = {"Cargo.lock", "clippy.toml", ".clippy.toml", "rust-toolchain", "rust-toolchain.toml", ".github/scripts/ci_scope.py"}
-ALL_PREFIXES = (".cargo/", ".github/workflows/")
+ALL_FILES = {"Cargo.lock", "clippy.toml", ".clippy.toml", "rust-toolchain", "rust-toolchain.toml", ".github/scripts/ci_scope.py", ".github/scripts/target_mtime.py"}
+ALL_PREFIXES = (".cargo/", ".config/", ".github/workflows/", ".github/actions/")
 # crate の外で、crate の試験（かビルド）が読むファイルと、読む crate。
 READERS: dict[str, tuple[str, ...]] = {
     "schema/api/": ("deck-api", "deck-web"),
@@ -64,6 +64,8 @@ class Scope:
         return {
             # cargo に渡す範囲。空なら Rust の job は回さない。
             "packages": "--workspace" if self.everything else " ".join(f"-p {name}" for name in self.crates),
+            # nextest に渡す、走らせる試験の範囲。組み立ては全部を渡す（保存した結果を使うため。ci.yml の unit-tests）。
+            "tests": "all()" if self.everything else " + ".join(f"package(={name})" for name in self.crates) or "none()",
             "crates": json.dumps(self.crates),
             "rust": flag(crates),
             "orca": flag("deck-sources" in crates),

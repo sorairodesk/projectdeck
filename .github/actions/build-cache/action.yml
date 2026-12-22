@@ -1,0 +1,53 @@
+name: ビルドの結果の使い回し
+description: >-
+  依存と自分たちの crate のコンパイル結果（target）を、前の develop・main の実行から取り出す。変えた crate と、
+  それに依存する crate だけが組み直しになる。くわしくは docs/github.md の「変えた crate だけを組み直す」。
+
+# 使い方：cargo の前に mode: restore、job の最後に mode: save（develop・main の実行だけ）で呼ぶ。
+# Swatinem/rust-cache とは一緒に使わない（同じ target を消し合う）。
+inputs:
+  mode:
+    description: restore か save
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: 保存の鍵
+      id: key
+      shell: bash
+      env:
+        JOB: ${{ github.job }}
+        FILES: ${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.github/actions/build-cache/action.yml') }}
+      # Rust の版か依存が変わったら別の保存にする（古い結果が target に積み上がらないようにもなる）。
+      run: |
+        rust="$(rustc -vV | sha256sum | cut -c1-12)"
+        echo "prefix=build-v1-${JOB}-${RUNNER_OS}-${rust}-${FILES:0:16}-" >> "$GITHUB_OUTPUT"
+    - name: 取り出す
+      if: ${{ inputs.mode == 'restore' }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          target
+        key: ${{ steps.key.outputs.prefix }}${{ github.sha }}
+        # 同じ版・同じ依存の、いちばん新しい保存を使う。
+        restore-keys: ${{ steps.key.outputs.prefix }}
+    - name: 変わっていないファイルの時刻を戻す
+      if: ${{ inputs.mode == 'restore' }}
+      shell: bash
+      run: python3 .github/scripts/target_mtime.py restore target
+    - name: 中身と時刻を控える
+      if: ${{ inputs.mode == 'save' }}
+      shell: bash
+      run: python3 .github/scripts/target_mtime.py save target
+    - name: 保存する
+      if: ${{ inputs.mode == 'save' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          target
+        key: ${{ steps.key.outputs.prefix }}${{ github.sha }}

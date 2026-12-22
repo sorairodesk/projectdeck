@@ -91,8 +91,11 @@ class Decide(unittest.TestCase):
     def test_outputs(self):
         out = decide(["crates/deck-pick/src/lib.rs"], BACK).outputs()
         self.assertEqual(out["packages"], "-p deck-pick -p deck-web")
+        self.assertEqual(out["tests"], "package(=deck-pick) + package(=deck-web)")
         self.assertEqual(json.loads(out["crates"]), ["deck-pick", "deck-web"])
         self.assertEqual(decide(None, BACK).outputs()["packages"], "--workspace")
+        self.assertEqual(decide(None, BACK).outputs()["tests"], "all()")
+        self.assertEqual(decide(["README.md"], BACK).outputs()["tests"], "none()")
         self.assertEqual(json.loads(decide(None, BACK).outputs()["crates"]), sorted(BACK))
         # 名前の中の改行で、ほかの値を足せない。
         self.assertNotIn("\n", decide(["x\npackages=-p none"], BACK).outputs()["reason"])
