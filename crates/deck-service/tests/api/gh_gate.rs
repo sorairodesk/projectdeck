@@ -453,6 +453,70 @@ async fn recorded_repos_never_carry_a_credential() {
         noted(&["issue", "close", "3", "-c", same]),
         pair("issue close", "o/from-origin")
     );
+    // 名前が `pull` や `issues` のリポジトリ。
+    for (url, repo) in [
+        ("https://github.com/o1/pull/pull/3", "o1/pull"),
+        ("https://github.com/o1/pull/issues/3", "o1/pull"),
+        ("https://github.com/o1/issues/issues/3", "o1/issues"),
+        ("https://github.com/o1/issues/pull/3/files", "o1/issues"),
+        ("https://github.com/issues/x/pull/3", "issues/x"),
+    ] {
+        assert_eq!(noted(&["pr", "close", url]), pair("pr close", repo));
+    }
+    // 値を取らない `-c` のあとの語は読み、本文は読まない。
+    let review = |rest: &[&str]| noted(&[&["pr", "review", "3", "--comment"], rest].concat());
+    let own = || pair("pr review", "o/from-origin");
+    assert_eq!(review(&["-b", "-Rghp_secret/x"]), own());
+    assert_eq!(review(&["-b", "https://github.com/x/y/pull/9"]), own());
+    assert_eq!(review(&["-R", "x/y", "-b", "hi"]), pair("pr review", "x/y"));
+    assert_eq!(
+        noted(&["issue", "develop", "3", "-c", "-R", "x/y"]),
+        pair("issue develop", "x/y")
+    );
+    for args in [
+        ["pr", "merge", "3", "--subject", "-Rghp_secret/x"],
+        ["label", "create", "bug", "-d", "-Rghp_secret/x"],
+        ["label", "edit", "bug", "--description", "-Rghp_secret/x"],
+        [
+            "issue",
+            "close",
+            "3",
+            "-c",
+            "https://github.com/x/y/issues/2",
+        ],
+        [
+            "issue",
+            "close",
+            "3",
+            "--duplicate-of",
+            "https://github.com/x/y/issues/2",
+        ],
+        ["release", "edit", "v1", "--notes-file", "-Rghp_secret/x"],
+        // 知らない旗の値でも、空白のある文は読まない。
+        ["pr", "review", "3", "-cb", "-Rghp_secret/x を見て"],
+    ] {
+        let kind = args[..2].join(" ");
+        assert_eq!(noted(&args), pair(&kind, "o/from-origin"), "{args:?}");
+    }
+    // origin を見ないコマンドでは、空のまま。
+    for args in [
+        ["repo", "create", "-c", "-d", "-Rghp_secret/x"],
+        ["repo", "edit", "o/x", "-d", "-Rghp_secret/x"],
+        ["gist", "create", "a.txt", "-d", "-Rghp_secret/x"],
+        ["gist", "create", "a.txt", "--desc", "-Rghp_secret/x"],
+        ["project", "edit", "1", "-d", "-Rghp_secret/x"],
+    ] {
+        assert_eq!(noted(&args), pair(&args[..2].join(" "), ""), "{args:?}");
+    }
+    // `-d` が値を取らないコマンドでは、次の語を読む。
+    assert_eq!(
+        noted(&["pr", "create", "-d", "-R", "x/y"]),
+        pair("pr create", "x/y")
+    );
+    assert_eq!(
+        noted(&["pr", "merge", "3", "-m", "-d", "-R", "x/y"]),
+        pair("pr merge", "x/y")
+    );
     // 本文の中の `-R` は、リポジトリとして読まない。
     let body = "-Rghp_secret/x";
     assert_eq!(
