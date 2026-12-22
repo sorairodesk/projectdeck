@@ -1086,13 +1086,16 @@ impl Service {
     }
 
     /// 定期の処理から、全企画の段の入った時刻を最新の実測に合わせて保存する（設定世代は進めない）。
-    /// `runtime` のロックを持ったまま呼ぶ。失敗は記録するだけで、既存の処理を止めない。
-    pub(super) fn tick_pressure_locked(&self, state: &StoredState, now: Timestamp) {
+    /// `runtime` のロックを持ったまま呼ぶ。`open_counts` は同じ `state` から数えた企画ごとの未解決の件数
+    /// （`open_attention_by_project`。表にない企画は 0）で、計測の `admission_count` と同じ規則になる。
+    /// 失敗は記録するだけで、既存の処理を止めない。
+    pub(super) fn tick_pressure_locked(
+        &self,
+        state: &StoredState,
+        open_counts: &BTreeMap<ProjectId, usize>,
+        now: Timestamp,
+    ) {
         let result = (|| -> Result<(), PressureFailure> {
-            let closed = lock(&self.inner)
-                .store
-                .closed_attention_by_policy(false, STATS_CLOSED_LIMIT)
-                .map_err(store)?;
             for project in state.projects.iter().map(|p| &p.id) {
                 let mut inner = lock(&self.inner);
                 let Some(stored) = inner.store.pressure_record(project).map_err(store)? else {
@@ -1115,23 +1118,17 @@ impl Service {
                     }
                     Err(failure) => return Err(failure),
                 };
-                let measured = self.measure_pressure(state, &closed, project, now);
+                let open = open_counts.get(project).copied().unwrap_or(0);
+                let admission = Some(u64::try_from(open).unwrap_or(u64::MAX));
                 let hold_limit = effective_hold_limit(state, project);
                 let mut next = record.clone();
-                next.since = next_since(&record, hold_limit, measured.admission, now);
+                next.since = next_since(&record, hold_limit, admission, now);
                 if next.since == record.since {
                     continue;
                 }
-                let audit = stage_audit(
-                    SERVICE_PRINCIPAL,
-                    project,
-                    &record,
-                    &next,
-                    measured.admission,
-                    now,
-                )
-                .into_iter()
-                .collect();
+                let audit = stage_audit(SERVICE_PRINCIPAL, project, &record, &next, admission, now)
+                    .into_iter()
+                    .collect();
                 inner = lock(&self.inner);
                 let committed = inner
                     .store

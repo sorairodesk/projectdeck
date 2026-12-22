@@ -3095,3 +3095,56 @@ async fn the_saved_fingerprint_is_a_digest_that_still_tells_every_changed_retry_
         .await;
     }
 }
+
+// ---- #272 修正（Codex 第4回 P2-2）：見回りは、開始ゲートと同じ1回の集計から段を決める ----
+
+#[tokio::test]
+async fn the_patrol_enters_the_stages_of_the_admission_count_that_the_measurement_reports() {
+    let (_dir, location) = fresh_location();
+    let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+    h.service.poll_works().unwrap();
+    // Track のない企画 q。
+    let trackless = ProjectId("q".into());
+    let mut other = crate::common::project();
+    other.id = trackless.clone();
+    h.emit(vec![DeckEvent::ProjectUpdated(other)]);
+
+    for (id, l1, l2) in [(project(), 3, 5), (trackless.clone(), 1, 2)] {
+        let body = with(Mode::Observe, "stages", |r| {
+            r.l1_trigger = Patch::Value(l1);
+            r.l2_trigger = Patch::Value(l2);
+            r.l3_release_below_or_at = Patch::Value(7);
+        });
+        h.service
+            .set_pressure_policy(&me(), &id, Some("*"), body)
+            .unwrap();
+    }
+    h.emit(
+        (0..2)
+            .map(|n| {
+                let id = format!("dot-ask:project-q:x{n}");
+                DeckEvent::AttentionOpened(attention(&id, AttentionKind::Question))
+            })
+            .collect(),
+    );
+
+    // 見回りの前の計測（保存しない計算）と、見回りが保存した段を比べる。
+    let check = |id: &ProjectId, admission: u64, stage: Stage, entered: [bool; 3]| {
+        let before = h.service.attention_pressure(&me(), id).unwrap();
+        assert_eq!(before.metrics.admission_count.value, Some(admission));
+        assert_eq!(before.would_stage, Some(stage));
+        tick(&h);
+        let store = SqliteStore::open(location.clone()).unwrap();
+        let record = store.pressure_record(id).unwrap().unwrap();
+        assert_eq!(record.since.map(|since| since.is_some()), entered);
+    };
+    check(&project(), 0, Stage::L0, [false; 3]);
+    open_asks(&h, "a", 3);
+    check(&project(), 3, Stage::L1, [true, false, false]);
+    open_asks(&h, "b", 2);
+    check(&project(), 5, Stage::L2, [true, true, false]);
+    open_asks(&h, "c", 5);
+    check(&project(), 10, Stage::L3, [true; 3]);
+    // 既存の開始ゲートと同じく、Track のない企画の判断待ちは数えない。
+    check(&trackless, 0, Stage::L0, [false; 3]);
+}

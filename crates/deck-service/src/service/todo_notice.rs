@@ -430,9 +430,10 @@ impl Service {
         let state = lock(&self.inner).store.state()?;
         let now = self.clock.now();
         let waiting = self.waiting_todo(&state);
-        // 新ポリシー（#272）の段の入った時刻を、最新の実測に合わせる。ここでの旧い開始ゲートの判定は変えない。
-        self.tick_pressure_locked(&state, now);
+        // 未解決の件数は1回だけ数え、新ポリシーの段の更新と、旧い開始ゲートの両方で使う。
         let counts = open_attention_by_project(&state);
+        // 新ポリシー（#272）の段の入った時刻を、最新の実測に合わせる。ここでの旧い開始ゲートの判定は変えない。
+        self.tick_pressure_locked(&state, &counts, now);
         let limit_of = |project: &ProjectId| hold_limit(&state, project);
         let held: BTreeMap<&ProjectId, usize> = counts
             .iter()
