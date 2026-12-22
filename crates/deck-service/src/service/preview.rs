@@ -57,6 +57,17 @@ struct Dirs {
     /// 様子と出力を見せる所：動いているもの、最後に始めたもの、なければ `start`。
     view: PathBuf,
     all: Vec<PathBuf>,
+    /// どのセッションがどこで動くか（セッションが言うままの作業フォルダと、実体のパス）。
+    owners: Vec<(SessionId, String, PathBuf)>,
+}
+
+/// ソースを読む worktree（[`Service::preview_source_place`]）。
+pub(super) struct SourcePlace {
+    /// 実体のパス。
+    pub dir: PathBuf,
+    /// 同じ場所の、セッションが言うままのパス。
+    pub names: Vec<String>,
+    pub sessions: Vec<SessionId>,
 }
 
 impl Service {
@@ -244,11 +255,17 @@ impl Service {
             (is_ended(s.state), Reverse(started), s.id.0.clone())
         });
         let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut owners = Vec::new();
         let mut refused = None;
         for session in &sessions {
             match self.work_dir(&session.id, "プレビューを動かせる") {
-                Ok((dir, _)) if dirs.contains(&dir) => {}
-                Ok((dir, _)) => dirs.push(dir),
+                Ok((dir, _)) => {
+                    let said = session.cwd.clone().unwrap_or_default();
+                    owners.push((session.id.clone(), said, dir.clone()));
+                    if !dirs.contains(&dir) {
+                        dirs.push(dir);
+                    }
+                }
                 Err(error) => {
                     refused.get_or_insert(error);
                 }
@@ -272,6 +289,22 @@ impl Service {
             start,
             view,
             all: dirs,
+            owners,
+        })
+    }
+
+    /// 選んだ要素のソースを探す worktree。様子を見せているものと同じ。
+    pub(super) fn preview_source_place(&self, track: &TrackId) -> Result<SourcePlace, ApiError> {
+        let Dirs { view, owners, .. } = self.preview_dirs(track)?;
+        let (sessions, names) = owners
+            .into_iter()
+            .filter(|(_, _, dir)| *dir == view)
+            .map(|(session, said, _)| (session, said))
+            .unzip();
+        Ok(SourcePlace {
+            dir: view,
+            names,
+            sessions,
         })
     }
 

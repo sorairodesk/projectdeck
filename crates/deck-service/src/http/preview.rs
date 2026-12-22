@@ -40,7 +40,36 @@ pub(super) fn routes() -> Router<Arc<Service>> {
         response
     }
 
+    async fn resolve(
+        State(service): State<Arc<Service>>,
+        headers: HeaderMap,
+        payload: Body,
+    ) -> Response {
+        let payload = match read_limited(payload, &headers, JSON_BODY_MAX).await {
+            Ok(payload) => payload,
+            Err(error) => {
+                return body_error_response(error, || {
+                    format!("本文は {} までにする", shown_limit(JSON_BODY_MAX))
+                });
+            }
+        };
+        reading(service, move |s| {
+            let request: ResolvePreviewSourceRequest = body(&headers, &payload)?;
+            json(s.resolve_preview_source(&request)?)
+        })
+        .await
+    }
+    async fn source(State(service): State<Arc<Service>>, uri: Uri) -> Response {
+        reading(service, move |s| {
+            let query: PreviewSourceQuery = query(&uri)?;
+            json(s.preview_source(&query)?)
+        })
+        .await
+    }
+
     Router::new()
+        .route(PREVIEW_SOURCE_RESOLVE_PATH, post(resolve))
+        .route(PREVIEW_SOURCE_PATH, get(source))
         .route(PREVIEW_OPEN_PATH, post(open))
         .route(PREVIEW_PATH, get(status))
         .route(PREVIEW_LOG_PATH, get(log))
@@ -62,6 +91,22 @@ pub(super) fn routes() -> Router<Arc<Service>> {
                 write(service, headers, payload, Service::touch_track_preview)
             }),
         )
+}
+
+/// `git` を動かして読む要求。変更（diff）と同じ枠が空くのを待つ。
+async fn reading(
+    service: Arc<Service>,
+    run: impl FnOnce(&Service) -> Result<Response, ApiError> + Send + 'static,
+) -> Response {
+    let slot = match service.diff_read_slots().acquire_owned().await {
+        Ok(slot) => slot,
+        Err(error) => return error_response(internal(error.to_string())),
+    };
+    blocking(service, move |s| {
+        let _slot = slot;
+        run(s)
+    })
+    .await
 }
 
 /// Deck を開いているオリジン。`Host` と `Origin` は、ここへ来る前に確かめてある（合っている）。

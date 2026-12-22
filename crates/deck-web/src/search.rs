@@ -18,6 +18,7 @@ use deck_api::{Column, ProjectId, StateSnapshot, TrackCard, TrackId, TrackItem};
 
 use crate::composer::IME_KEY_CODE;
 use crate::route;
+use crate::sort::SmallSort;
 
 /// 出す件数の上限。超えた分は数だけ伝える。
 pub const RESULT_LIMIT: usize = 50;
@@ -435,7 +436,7 @@ pub fn search(snapshot: &StateSnapshot, raw: &str, limit: usize) -> Results {
         (HitKind::Doc, kind_total(HitKind::Doc)),
     ];
     // 合う順に上限まで残し、種類ごとにまとめる（まとまりの中も合う順）。
-    found.sort_by_key(|(order, hit)| (hit.rank, hit.kind, *order));
+    found.small_sort_by_key(|(order, hit)| (hit.rank, hit.kind, *order));
     found.truncate(limit);
     let mut groups: Vec<HitGroup> = Vec::new();
     for (_, hit) in found {
@@ -453,7 +454,7 @@ pub fn search(snapshot: &StateSnapshot, raw: &str, limit: usize) -> Results {
         }
     }
     // まとまりは、いちばん合うものの順（同じなら種類の順）。並べ終えた順なので、最初の1件が最良。
-    groups.sort_by_key(|group| (group.hits.first().map(|hit| hit.rank), group.kind));
+    groups.small_sort_by_key(|group| (group.hits.first().map(|hit| hit.rank), group.kind));
     Results { groups, total }
 }
 

@@ -8,6 +8,7 @@ use deck_api::{
 };
 
 use crate::base::RetryKey;
+use crate::sort::SmallSort;
 
 /// 欄の文を、サービスと同じように改行をそろえて前後の空白を除く。文字数はこの形で数える。
 pub fn normalize(raw: &str) -> String {
@@ -328,7 +329,7 @@ pub fn filter_ideas(ideas: &[Idea], filter: &IdeaFilter) -> Vec<Idea> {
         .cloned()
         .collect();
     // 同じ時刻は ID で並べ、取り直しても順が揺れないようにする。
-    shown.sort_by(|a, b| {
+    shown.small_sort_by(|a, b| {
         let order = a
             .created_at
             .cmp(&b.created_at)

@@ -22,6 +22,7 @@ use deck_api::{
 };
 
 use crate::answer;
+use crate::sort::SmallSort;
 
 /// 問いの文だけで候補にする似かたの下限。
 const ASK_ALONE: f64 = 0.7;
@@ -113,7 +114,7 @@ impl<'a> Prepared<'a> {
 /// 古い判断待ちを含むまとまりが先。
 pub fn groups(items: &[&AttentionItem]) -> Vec<MergeGroup> {
     let mut sorted: Vec<&AttentionItem> = items.to_vec();
-    sorted.sort_by(|a, b| {
+    sorted.small_sort_by(|a, b| {
         a.created_at
             .cmp(&b.created_at)
             .then_with(|| a.id.0.cmp(&b.id.0))
@@ -261,7 +262,7 @@ pub fn earlier_answers(
         })
         .filter(|r| similar(&open, &Prepared::of(r)).is_some())
         .collect();
-    closed.sort_by_key(|r| std::cmp::Reverse(r.resolved_at));
+    closed.small_sort_by_key(|r| std::cmp::Reverse(r.resolved_at));
     let mut found: Vec<EarlierAnswer> = Vec::new();
     for r in closed {
         let Some(answer) = r

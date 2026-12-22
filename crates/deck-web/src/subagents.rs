@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use deck_api::{ContentBlock, ConversationMessage, SpanKind, SpanStatus, SpanTokens, TraceSpan};
 
 use crate::agent_list;
+use crate::sort::SmallSort;
 use crate::trace::{CostSum, LlmCosts, duration_text, status_label};
 
 /// 字下げの深さの上限。
@@ -69,9 +70,9 @@ pub fn tree(
         }
     }
     for list in children.values_mut() {
-        list.sort_by_key(|s| s.started_ms);
+        list.small_sort_by_key(|s| s.started_ms);
     }
-    roots.sort_by_key(|s| s.started_ms);
+    roots.small_sort_by_key(|s| s.started_ms);
     let is_agent = |span: &TraceSpan| {
         span.kind == SpanKind::Tool && children.contains_key(span.span_id.as_str())
     };
@@ -168,7 +169,7 @@ impl Calls<'_> {
             return None;
         }
         let mut counts: Vec<(&String, &usize)> = self.tools.iter().collect();
-        counts.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        counts.small_sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
         let mut parts: Vec<String> = counts
             .iter()
             .take(TOOLS_SHOWN)
@@ -226,7 +227,7 @@ fn own_calls<'a>(
             stack.extend(list.iter().rev().copied());
         }
     }
-    calls.agents.sort_by_key(|s| s.started_ms);
+    calls.agents.small_sort_by_key(|s| s.started_ms);
     calls
 }
 
