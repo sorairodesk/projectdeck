@@ -8,11 +8,15 @@
 //!   （`track_order.rs`）は、先に始める。
 //! - 頼んだときの確かめ（承認、採用した Issue か）は済んでいるので、もう聞かない。待つ間に Track が
 //!   しまわれた・採用の列から出た・Done に入ったときと、別に作業が始まったときは、待ちをやめる。
-//! - 待つ間に区画がふさがったら、区画の待ち（`lane_lock.rs`）に移る。予算とアカウントの決まりで断られた
-//!   ときは待ち続ける。ほかのわけで始められなければ、待ちをやめて、頼んだ dot にわけを知らせる。
+//! - 1回に始めるのは [`START_AT_ONCE`] 件まで。始めている間は `runtime` のロックを持つので、ほかの操作を
+//!   長く待たせない。
+//! - 判断待ちが上限に届いて止めている企画（#272②）の Track は、消さずに飛ばす。
+//! - 待つ間に区画がふさがったら、区画の待ち（`lane_lock.rs`）に移り、頼んだ dot に知らせる。予算と
+//!   アカウントの決まりで断られたとき、選んだ端末につながらないときは待ち続ける。ほかのわけで始められ
+//!   なければ、待ちをやめて、頼んだ dot にわけを知らせる。
 //! - `<data_dir>/coordinators/start_queue.json` に残し、サービスを再起動しても続ける。Track には何も
-//!   書かないので、このファイルを知らない前の版に戻すと、ふつうの Todo の Track に戻る（dot にまた
-//!   知らせが届く）。
+//!   書かないので、このファイルを知らない前の版に戻すと、ふつうの Todo の Track に戻る。dot にまた知らせが
+//!   届くのは、前の知らせから `todo_notice` の間隔（6時間）が過ぎてから。
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -21,8 +25,8 @@ use std::path::{Path, PathBuf};
 
 use deck_agent::AgentRuntime;
 use deck_api::{
-    ApiError, CardBadge, CardOrder, CardTone, Column, CoordinatorId, SessionId, SessionRole,
-    Timestamp, Track, TrackCard, TrackId,
+    ApiError, CardBadge, CardOrder, CardTone, Column, CoordinatorId, ProjectId, SessionId,
+    SessionRole, Timestamp, Track, TrackCard, TrackId, WorkHostChoice,
 };
 use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
@@ -30,9 +34,13 @@ use serde_json::{Value, json};
 
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::DotWrite;
+use super::todo_notice::attention_held;
 use super::{Service, budget_policy, claude_account, devices, is_ended, lock, merge_queue, tracks};
 
 const FILE: &str = "start_queue.json";
+
+/// 1回に始める件数。残りは次の回（10秒後）に見る。
+const START_AT_ONCE: usize = 2;
 
 /// 待っている作業1件。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,7 +83,16 @@ impl StartQueue {
         let path = dir.join(FILE);
         let file = match fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
-                eprintln!("deck-service: {} を読めない: {error}", path.display());
+                // 次の保存で上書きしないよう、別の名前で残す。
+                let kept = path.with_extension("json.broken");
+                eprintln!(
+                    "deck-service: {} を読めないので {} に移す: {error}",
+                    path.display(),
+                    kept.display()
+                );
+                if let Err(error) = fs::rename(&path, &kept) {
+                    eprintln!("deck-service: {} を移せない: {error}", path.display());
+                }
                 QueueFile::default()
             }),
             Err(error) if error.kind() == io::ErrorKind::NotFound => QueueFile::default(),
@@ -217,6 +234,7 @@ fn keeps_waiting(message: &str) -> bool {
     devices::is_busy_refusal(message)
         || budget_policy::is_budget_refusal(message)
         || claude_account::is_account_refusal(message)
+        || devices::is_unreachable_refusal(message)
 }
 
 /// 空きを待っている Track のカードに、待っていることを出す。前の Track や区画を待つバッジがあれば残す。
@@ -297,13 +315,18 @@ impl Service {
         &self,
         runtime: &mut dyn AgentRuntime,
     ) -> Result<(), StoreError> {
-        let order = {
-            let state = lock(&self.inner).store.state()?;
-            lock(&self.start_queue).order(&state)
-        };
+        if lock(&self.start_queue).file.waiting.is_empty() {
+            return Ok(());
+        }
+        let mut state = lock(&self.inner).store.state()?;
+        let order = lock(&self.start_queue).order(&state);
+        // 混んでいて断られた、企画とホストの組。同じ組の残りは、この回はもう見ない。
+        let mut full: Vec<(ProjectId, Option<WorkHostChoice>)> = Vec::new();
+        let mut started = 0;
         for id in order {
-            // 前の1件を始めると枠と区画が変わるので、読み直す。
-            let state = lock(&self.inner).store.state()?;
+            if started >= START_AT_ONCE {
+                break;
+            }
             let found = lock(&self.start_queue).get(&id).cloned();
             let Some(waiting) = found else {
                 continue;
@@ -313,10 +336,43 @@ impl Service {
                 lock(&self.start_queue).remove(&id);
                 continue;
             }
+            let project = track_of(&state, &id).map(|t| t.project.clone());
+            let place = project.zip(match &waiting.write {
+                DotWrite::StartSession { host, .. } => Some(host.clone()),
+                _ => None,
+            });
+            if let Some((project, _)) = &place
+                && attention_held(&state).contains_key(project)
+            {
+                continue;
+            }
+            if place.as_ref().is_some_and(|place| full.contains(place)) {
+                continue;
+            }
             let dot = waiting.dot.as_ref();
             match self.process_dot_write(runtime, &waiting.write, dot) {
-                Err(error) if keeps_waiting(&error.message) => {}
-                Ok(_) => lock(&self.start_queue).remove(&id),
+                Err(error) if keeps_waiting(&error.message) => {
+                    if devices::is_busy_refusal(&error.message) {
+                        full.extend(place);
+                    }
+                }
+                Ok(done) => {
+                    lock(&self.start_queue).remove(&id);
+                    if done["status"] == "waiting" {
+                        // 区画の待ちに移った。待ち方と、引き継がないもの（モデルなど）を dot に伝える。
+                        if let Some((dot, message)) = dot.zip(done["message"].as_str()) {
+                            self.queue_dot_result(
+                                runtime,
+                                dot,
+                                format!("{WORKER_NOTICE}\nホストの空きを待っていた作業（{id}）は、区画の待ちに移りました。\n{message}"),
+                            );
+                        }
+                    } else {
+                        started += 1;
+                    }
+                    // 始めると枠と区画が変わるので、読み直す。
+                    state = lock(&self.inner).store.state()?;
+                }
                 Err(error) => {
                     lock(&self.start_queue).remove(&id);
                     eprintln!(
@@ -422,6 +478,8 @@ mod tests {
         // 壊れたファイルは、空として始める。
         fs::write(dir.path().join(FILE), "{").unwrap();
         assert!(StartQueue::open(dir.path()).file.waiting.is_empty());
+        let kept = fs::read_to_string(dir.path().join("start_queue.json.broken")).unwrap();
+        assert_eq!(kept, "{", "中身は残しておく");
     }
 
     #[test]

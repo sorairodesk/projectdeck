@@ -306,7 +306,7 @@ pub trait AgentRuntime: Send {
     fn background_sessions(&self) -> Vec<SessionId> {
         Vec::new()
     }
-    /// 待機しているセッションのプロセスだけを、時間を待たずに止める（#807）。会話は残り、次の送信で続きから
+    /// 待機しているセッションのプロセスだけを、無操作の上限を待たずに止める（#807）。会話は残り、次の送信で続きから
     /// 起こす。ターンの途中か裏の作業が動いているとき、プロセスを止めて再開できない実装では、何もせず
     /// `false`。
     fn park(&mut self, _session: &SessionId) -> bool {

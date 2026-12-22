@@ -8,6 +8,15 @@ async fn one_slot(idle_stop_secs: Option<u32>) -> (Harness, Router) {
     let devices = Devices::in_memory(Vec::new())
         .serving(HostId("server".into()), Vec::new())
         .limiting([(HostId("server".into()), 1)].into());
+    open_queue_with(devices, idle_stop_secs).await
+}
+
+async fn open_queue(devices: Devices) -> (Harness, Router) {
+    open_queue_with(devices, None).await
+}
+
+/// 作業を承認なしに始められる dot と、Todo の Track（#1・#2）がある Harness。
+async fn open_queue_with(devices: Devices, idle_stop_secs: Option<u32>) -> (Harness, Router) {
     let h = harness_full(MemoryStore::default(), None, true, idle_stop_secs, devices);
     h.service.poll_works().unwrap();
     let create = CreateCoordinatorRequest {
@@ -29,11 +38,18 @@ async fn track_id(h: &Harness, issue: u32) -> String {
 
 /// dot が Issue の作業を始める。結果の JSON を返す。
 async fn start(h: &Harness, app: &Router, issue: u32) -> serde_json::Value {
-    let arguments = serde_json::json!({
+    start_on(h, app, issue, None).await
+}
+
+async fn start_on(h: &Harness, app: &Router, issue: u32, host: Option<&str>) -> serde_json::Value {
+    let mut arguments = serde_json::json!({
         "track": track_id(h, issue).await,
         "prompt": format!("#{issue} を実装する"),
         "model": "opus",
     });
+    if let Some(host) = host {
+        arguments["host"] = host.into();
+    }
     let (is_error, text) = tool(app, "project-p", "start_track_session", arguments).await;
     assert!(!is_error, "{text}");
     serde_json::from_str(&text).unwrap()
@@ -204,6 +220,9 @@ async fn a_merged_session_is_parked_and_resumes_on_the_next_message() {
 
     h.runtime.0.lock().unwrap().background.clear();
     h.service.start_ready_tracks().unwrap();
+    assert_eq!(closed(&h), 0, "待機になってすぐは止めない");
+    h.advance(60);
+    h.service.start_ready_tracks().unwrap();
     assert_eq!(closed(&h), 1);
     let state = h.state().await;
     let shown = state.sessions.iter().find(|s| s.id.0 == first).unwrap();
@@ -220,4 +239,302 @@ async fn a_merged_session_is_parked_and_resumes_on_the_next_message() {
         |c| matches!(c, RuntimeCall::Start(spec) if spec.start == StartFrom::Resume(SessionId(first.clone()))),
     );
     assert!(resumed, "同じ会話を起こし直す");
+}
+
+/// 決まった値を返す稼働状況。
+#[derive(Clone, Copy)]
+struct FixedProbe {
+    cores: u32,
+    free_mib: u32,
+    load: u32,
+}
+
+/// 空き 200 MiB・load 50 の、重い4コアの機械。
+const HEAVY: FixedProbe = FixedProbe {
+    cores: 4,
+    free_mib: 200,
+    load: 5_000,
+};
+
+/// 空いている16コアの機械。
+const ROOMY: FixedProbe = FixedProbe {
+    cores: 16,
+    free_mib: 64_000,
+    load: 0,
+};
+
+impl deck_service::HostProbe for FixedProbe {
+    fn sample(&mut self, _fresh: bool) -> deck_service::HostSample {
+        deck_service::HostSample {
+            cores: self.cores,
+            memory_total_mib: 64_000,
+            memory_used_mib: 64_000 - self.free_mib,
+            load_1m_centi: Some(self.load),
+            ..Default::default()
+        }
+    }
+}
+
+fn monitor(h: &Harness, probe: FixedProbe) {
+    h.service
+        .enable_host_monitor(deck_service::HostMonitor::new(Box::new(probe), None))
+        .unwrap();
+}
+
+/// 件数の上限がなく、Todo の Track が6件ある企画。`fixed` なら作業の PC をサービスの PC に決める。`probe` が
+/// なければ、ホストの重さはまだ測れていない。
+async fn open_house(fixed: bool, probe: Option<FixedProbe>) -> (Harness, Router) {
+    open_house_in(fixed, probe, MemoryStore::default(), None).await
+}
+
+async fn open_house_in(
+    fixed: bool,
+    probe: Option<FixedProbe>,
+    store: impl deck_store::DeckStore + 'static,
+    dots: Option<PathBuf>,
+) -> (Harness, Router) {
+    let devices = Devices::in_memory(Vec::new()).serving(HostId("server".into()), Vec::new());
+    let h = harness_full(store, dots, true, None, devices);
+    {
+        let mut works = h.works.lock().unwrap();
+        for n in 10..16 {
+            let mut w = works.works[0].clone();
+            w.work.issue = IssueNumber(n);
+            works.works.push(w);
+        }
+    }
+    h.service.poll_works().unwrap();
+    if let Some(probe) = probe {
+        monitor(&h, probe);
+        h.service.refresh_host_capacity();
+    }
+    if fixed {
+        let set = SetProjectHostsRequest {
+            work: Some(WorkHostChoice::Service),
+            data: None,
+        };
+        let _: ProjectHosts = read(h.post("/v2/projects/p/hosts", &set).await).await;
+    }
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    for issue in 10..16 {
+        let id = track_id(&h, issue).await;
+        adopt(&h, &id, &format!("adopt-{issue}")).await;
+    }
+    let app = mcp_router(h.service.clone());
+    (h, app)
+}
+
+/// dot が6件を続けて始める。始まった数を返す。
+async fn start_six(h: &Harness, app: &Router) -> usize {
+    let mut n = 0;
+    for issue in 10..16 {
+        let r = start(h, app, issue).await;
+        if r["status"] == "done" {
+            put_state(h, &started_session(&r), SessionState::Working);
+            n += 1;
+        }
+    }
+    n
+}
+
+/// 重い機械では1件だけ始まり、残りは待つ。作業の PC を決めた企画でも同じ。
+#[tokio::test]
+async fn a_heavy_host_holds_new_work_even_when_the_project_chose_it() {
+    for fixed in [false, true] {
+        let (h, app) = open_house(fixed, Some(HEAVY)).await;
+        assert_eq!(start_six(&h, &app).await, 1, "PC を決めた: {fixed}");
+    }
+}
+
+/// 利用者が画面から始めるときは、機械が重くても断らない。
+#[tokio::test]
+async fn the_user_can_start_work_on_a_heavy_host() {
+    let (h, app) = open_house(false, Some(HEAVY)).await;
+    assert_eq!(start_six(&h, &app).await, 1);
+    for issue in [14, 15] {
+        let request = StartSessionRequest {
+            target: BindingTarget::Work(work_ref(issue)),
+            ..start_request(SessionRole::Work, &format!("by-user-{issue}"))
+        };
+        let response = h.post("/v2/sessions", &request).await;
+        assert!(response.status().is_success(), "{issue}");
+    }
+}
+
+/// まだ重さを測れていないホストでも、続けて始めるのは2分に2件まで。
+#[tokio::test]
+async fn an_unmeasured_host_starts_two_and_holds_the_rest() {
+    let (h, app) = open_house(false, None).await;
+    assert_eq!(start_six(&h, &app).await, 2);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "を実装する").len(), 2);
+    h.advance(120);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "を実装する").len(), 4);
+}
+
+/// 判断待ちが上限に届いて止めている企画の作業は、待ったまま始めない。上限が下がれば始める。
+#[tokio::test]
+async fn the_queue_waits_while_the_project_is_held_for_attention() {
+    let (h, app) = one_slot(None).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    let items = (0..10)
+        .map(|i| {
+            DeckEvent::AttentionOpened(attention(
+                &format!("dot-ask:project-p:held{i}"),
+                AttentionKind::Question,
+            ))
+        })
+        .collect();
+    h.emit(items);
+    let listed: AttentionLimits = read(h.get("/v2/attention-limits").await).await;
+    assert_eq!(listed.held.len(), 1, "止めている");
+    put_state(&h, &first, SessionState::Idle);
+    h.service.start_ready_tracks().unwrap();
+    assert!(
+        starts(&h, "#2 を実装する").is_empty(),
+        "止めている企画で新しい作業が始まった"
+    );
+    assert!(badge(&h, 2).await.is_some(), "待ちは消さない");
+
+    let limit = SetAttentionLimitRequest {
+        project: ProjectId("p".into()),
+        hold_limit: Some(20),
+        daily_target: None,
+        idempotency_key: key("limit"),
+    };
+    let response = h.post("/v2/attention-limits", &limit).await;
+    assert!(response.status().is_success());
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "#2 を実装する").len(), 1);
+}
+
+/// 待つ間に区画がふさがったら、区画の待ちに移り、引き継がないものを dot に知らせる。
+#[tokio::test]
+async fn waiting_work_moves_to_the_lane_wait_and_tells_the_dot() {
+    let (h, app) = one_slot(None).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    for issue in [1, 2] {
+        let mut track = card_of(&h.state().await, issue).track;
+        track.lanes = vec!["tracks".into()];
+        h.emit(vec![DeckEvent::TrackUpdated(track)]);
+    }
+
+    put_state(&h, &first, SessionState::Idle);
+    h.service.start_ready_tracks().unwrap();
+    assert!(starts(&h, "#2 を実装する").is_empty());
+    let auto = card_of(&h.state().await, 2).track.auto_start.unwrap();
+    assert_eq!(auto.prompt.as_deref(), Some("#2 を実装する"));
+    let told = h.runtime.calls().into_iter().any(|call| {
+        let text = match call {
+            RuntimeCall::Send { text, .. } => Some(text),
+            RuntimeCall::Start(spec) => spec.prompt,
+            _ => None,
+        };
+        text.is_some_and(|t| t.contains("区画の待ちに移りました") && t.contains("モデル"))
+    });
+    assert!(told);
+}
+
+/// 選んだ端末につながらない間も、待っている作業は消えず、つながったら始まる。
+#[cfg(unix)]
+#[tokio::test]
+async fn waiting_work_survives_an_unreachable_device() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let away = dir.path().join("away");
+    let ssh = dir.path().join("ssh");
+    std::fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\n[ -e '{}' ] && exit 255\nprintf 'cores 8\\nload 0.1\\ndisk 400000000 300000000 /\\n'\n",
+            away.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mac = HostId("macbook".into());
+    let devices = devices().limiting([(mac.clone(), 1)].into()).measuring(
+        &ssh,
+        dir.path().to_path_buf(),
+        Default::default(),
+    );
+    let (h, app) = open_queue(devices).await;
+    let on = SetDeviceAvailableRequest { available: true };
+    read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+    h.service.refresh_host_capacity();
+
+    let first = started_session(&start_on(&h, &app, 1, Some("macbook")).await);
+    let mut moved = session(&first, SessionState::Working);
+    moved.role = Some(SessionRole::Work);
+    moved.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    moved.host = mac;
+    h.runtime.push(DeckEvent::SessionUpdated(moved.clone()));
+    h.service.pump_runtime();
+    let held = start_on(&h, &app, 2, Some("macbook")).await;
+    assert_eq!(held["status"], "waiting", "{held}");
+
+    std::fs::write(&away, "").unwrap();
+    h.service.refresh_host_capacity();
+    moved.state = SessionState::Idle;
+    h.runtime.push(DeckEvent::SessionUpdated(moved));
+    h.service.pump_runtime();
+    h.service.start_ready_tracks().unwrap();
+    assert!(starts(&h, "#2 を実装する").is_empty());
+    assert!(badge(&h, 2).await.is_some(), "待ちは消さない");
+
+    std::fs::remove_file(&away).unwrap();
+    h.service.refresh_host_capacity();
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "#2 を実装する").len(), 1);
+}
+
+/// 5件待っているときに再起動しても、一度には始まらない。測る前の回でも2件まで、重いと測れていれば1件で
+/// 止まる。空いていれば、1回に2件ずつ全部始まる。
+#[tokio::test]
+async fn a_restart_does_not_start_the_whole_queue_at_once() {
+    for (probe, measured, expected) in [
+        (HEAVY, false, [2, 2, 2]),
+        (HEAVY, true, [1, 1, 1]),
+        (ROOMY, true, [2, 4, 5]),
+    ] {
+        assert_eq!(started_after_a_restart(probe, measured).await, expected);
+    }
+}
+
+/// 5件待たせてから再起動し、始まった数を定期の処理の1〜3回目ごとに返す。
+async fn started_after_a_restart(probe: FixedProbe, measured: bool) -> [usize; 3] {
+    let dir = tempfile::tempdir().unwrap();
+    let db = StoreLocation {
+        database: dir.path().join("deck.db"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let dots = dir.path().join("dots");
+    {
+        let store = SqliteStore::open(db.clone()).unwrap();
+        let (h, app) = open_house_in(false, Some(HEAVY), store, Some(dots.clone())).await;
+        assert_eq!(start_six(&h, &app).await, 1);
+        h.service.start_ready_tracks().unwrap();
+        assert_eq!(starts(&h, "を実装する").len(), 1, "重いので待っている");
+    }
+    let devices = Devices::in_memory(Vec::new()).serving(HostId("server".into()), Vec::new());
+    let store = SqliteStore::open(db).unwrap();
+    let h = harness_full(store, Some(dots), true, None, devices);
+    monitor(&h, probe);
+    if measured {
+        // 本番の定期の処理（`spawn_background`）は、最初の回の前にこれを呼ぶ。
+        h.service.measure_before_first_start();
+    }
+    [(); 3].map(|()| {
+        h.service.start_ready_tracks().unwrap();
+        starts(&h, "を実装する").len()
+    })
 }

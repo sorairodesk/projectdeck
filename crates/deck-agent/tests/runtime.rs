@@ -534,10 +534,12 @@ fn pool_never_stops_a_process_with_background_work() {
 #[test]
 fn pool_parks_an_idle_process_on_request_and_resumes_it() {
     let launcher = Launcher::default();
-    let (mut pool, _clock) = pool(&launcher, None, None);
+    let (mut pool, clock) = pool(&launcher, None, None);
     let id = pool.start(chat("a")).unwrap().id;
     assert!(!pool.park(&id), "ターンの途中は止めない");
     finish_turn(&mut pool, &id, &launcher.process(0));
+    assert!(!pool.park(&id), "待機になってすぐは止めない");
+    clock.fetch_add(30, Ordering::SeqCst);
     assert!(pool.park(&id));
     assert!(!pool.park(&id), "もう止めてある");
     assert!(pool.live_sessions().is_empty());
@@ -550,6 +552,47 @@ fn pool_parks_an_idle_process_on_request_and_resumes_it() {
         StartFrom::Resume(id.clone())
     );
     assert_eq!(pool.live_sessions(), [id]);
+}
+
+/// 長い裏の作業が終わった瞬間（CLI が続きのターンを始める前）には止めない。
+#[test]
+fn pool_waits_for_the_follow_up_turn_after_background_work() {
+    let launcher = Launcher::default();
+    let (mut pool, clock) = pool(&launcher, None, Some(900));
+    let id = pool.start(chat("a")).unwrap().id;
+    background(
+        &launcher.process(0),
+        json!([{ "task_id": "b1", "task_type": "local_bash", "description": "build" }]),
+    );
+    finish_turn(&mut pool, &id, &launcher.process(0));
+    wait_background(&pool, &id, true);
+    clock.fetch_add(1_200, Ordering::SeqCst);
+    pool.drain_events();
+    assert!(pool.parked_sessions().is_empty());
+    background(&launcher.process(0), json!([]));
+    wait_background(&pool, &id, false);
+    pool.drain_events();
+    assert!(
+        pool.parked_sessions().is_empty(),
+        "裏の作業の終わりを会話が受け取る前に止めた"
+    );
+}
+
+/// `result` と待機の知らせの間に送った発言は、`park` で消えない。
+#[test]
+fn pool_park_keeps_a_message_sent_between_result_and_idle() {
+    let launcher = Launcher::default();
+    let (mut pool, _clock) = pool(&launcher, None, None);
+    let id = pool.start(chat("a")).unwrap().id;
+    pool.drain_events();
+    let p = launcher.process(0);
+    p.print(json!({ "type": "result", "subtype": "success", "is_error": false }));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    pool.send(&id, "続き").unwrap();
+    p.print(json!({ "type": "system", "subtype": "session_state_changed", "state": "idle" }));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    pool.drain_events();
+    assert!(!pool.park(&id), "送ったばかりの発言があるのに止めた");
 }
 
 #[test]

@@ -9,6 +9,7 @@ use super::{
     Chosen, MAX_PAGE, Service, agent_error, api_error, check_target, conflict, internal, invalid,
     is_ended, launch_spec, lock, not_found, page_limit, project_of, upstream,
 };
+use crate::devices::placement::AskedBy;
 use crate::{DeviceSettings, WorkHint, check_model, view};
 use deck_sources::TranscriptBlock;
 
@@ -555,12 +556,13 @@ impl Service {
                 model: request.model,
                 effort: request.effort,
             };
-            let response = self.start_new(
+            let response = self.start_new_on(
                 runtime.as_mut(),
                 request.role,
                 vec![request.target],
                 request.prompt,
                 own,
+                AskedBy::User,
             )?;
             Ok((response, Vec::new()))
         })?;
@@ -595,10 +597,10 @@ impl Service {
         prompt: Option<String>,
         own: Chosen,
     ) -> Result<SessionResponse, ApiError> {
-        self.start_new_on(runtime, role, targets, prompt, own, None)
+        self.start_new_on(runtime, role, targets, prompt, own, AskedBy::Bot(None))
     }
 
-    /// [`Service::start_new`] の、作業用のセッションを起こすホストを選べるもの（`host`、bot が選ぶ）。
+    /// [`Service::start_new`] の、だれが始めるか（`asked`、bot が選んだホストを含む）を渡すもの。
     pub(super) fn start_new_on(
         &self,
         runtime: &mut dyn AgentRuntime,
@@ -606,7 +608,7 @@ impl Service {
         targets: Vec<BindingTarget>,
         prompt: Option<String>,
         own: Chosen,
-        host: Option<&WorkHostChoice>,
+        asked: AskedBy,
     ) -> Result<SessionResponse, ApiError> {
         let primary = targets.first().ok_or_else(|| internal("紐づけ先がない"))?;
         {
@@ -639,7 +641,7 @@ impl Service {
             SessionRole::Work => {
                 let state = lock(&self.inner).store.state()?;
                 let project = project_of(primary, &state.tracks).cloned();
-                let plan = self.place_work(&state, project.as_ref(), primary, host)?;
+                let plan = self.place_work(&state, project.as_ref(), primary, asked)?;
                 let find = |host: Option<HostId>| host.and_then(|host| self.devices.find(&host));
                 (find(plan.run), find(plan.data))
             }

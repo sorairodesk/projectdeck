@@ -14,9 +14,13 @@
 //! - 残ったホストのうち、枠が空いているホストを先に、同じだけ空いていれば同じ作業を前に動かした
 //!   ホスト（作業フォルダがそこにある）、CPU が空いているホスト、設定の順（端末、サービスの PC）で選ぶ。
 //!
-//! 空きがまだ測れていないホストは、空いているものとして扱う（測れるまで起動を止めないため）。
+//! 企画で PC を決めていれば場所は選ばないが、件数と重さの決まりは同じように見る（[`busy`]）。
+//!
+//! 空きがまだ測れていないホストは、空いているものとして扱う（測れるまで起動を止めないため）。ただし、
+//! 続けて始める数（[`Refusal::Starting`]）だけは測れていなくても見る。再起動の直後に、待っていた作業が
+//! 一度に全部始まらないようにするため。
 
-use deck_api::{HostCapacity, HostId};
+use deck_api::{HostCapacity, HostId, WorkHostChoice};
 
 /// 作業フォルダを置くディスクに、これより空きがないホストには新しい作業を置かない（10 GiB）。
 pub const MIN_FREE_DISK_MIB: u32 = 10 * 1024;
@@ -30,8 +34,21 @@ pub const WORK_MEMORY_MIB: u32 = 1024;
 /// load average（1分）が、コア1つあたりこれに届いたら新しい作業を待たせる（百分の一単位。2.00）。
 pub const MAX_LOAD_CENTI_PER_CORE: u32 = 200;
 
+/// コアの数が少ないか分からないホストで、直前の2分に続けて始めてよい件数。
+const MIN_STARTING: u32 = 2;
+
 /// 混み具合を比べるときの、上限もコアの数も分からないホストの件数。
 const UNKNOWN_ROOM: u32 = 4;
+
+/// 新しい作業を始めるのがだれか。
+#[derive(Debug, Clone, Copy)]
+pub enum AskedBy<'a> {
+    /// 利用者が画面から始める。重さでは断らない（1件ずつ押すので増えすぎず、急ぐかは利用者が決める）。
+    /// 件数の上限（`max_work_sessions`）とディスクは見る。
+    User,
+    /// bot か Deck が始める。`host` を選んでいれば、そのホスト。
+    Bot(Option<&'a WorkHostChoice>),
+}
 
 /// 選ぶ候補のホスト1つ。
 #[derive(Debug, Clone)]
@@ -47,6 +64,8 @@ pub struct Candidate<'a> {
     pub free_memory_mib: Option<u32>,
     /// 始めたばかりで、測った値にまだ重さが出ていない作業の数。
     pub starting: u32,
+    /// 重くても待たせない（[`AskedBy::User`]）。
+    pub ignore_weight: bool,
 }
 
 /// そのホストに新しい作業を置かないわけ。
@@ -113,34 +132,41 @@ impl Refusal {
 
 /// そのホストに新しい作業を置けないなら、そのわけ。
 pub fn refusal(candidate: &Candidate) -> Option<Refusal> {
-    let capacity = candidate.capacity?;
-    if !candidate.service && !capacity.reachable && capacity.error.is_some() {
-        return Some(Refusal::Unreachable);
+    if let Some(capacity) = candidate.capacity {
+        if !candidate.service && !capacity.reachable && capacity.error.is_some() {
+            return Some(Refusal::Unreachable);
+        }
+        if let Some(disk) = &capacity.disk
+            && disk.free_mib < MIN_FREE_DISK_MIB
+        {
+            return Some(Refusal::LowDisk {
+                free_mib: disk.free_mib,
+            });
+        }
     }
-    if let Some(disk) = &capacity.disk
-        && disk.free_mib < MIN_FREE_DISK_MIB
-    {
-        return Some(Refusal::LowDisk {
-            free_mib: disk.free_mib,
-        });
-    }
+    busy(candidate)
+}
+
+/// 混んでいて新しい作業を待たせるわけ。どれも待てば解ける（[`Refusal::passes`]）。
+pub fn busy(candidate: &Candidate) -> Option<Refusal> {
+    let sessions = candidate.capacity.map_or(0, |c| c.work_sessions);
     if let Some(limit) = candidate.limit
-        && capacity.work_sessions >= limit
+        && sessions >= limit
     {
-        return Some(Refusal::Full {
-            sessions: capacity.work_sessions,
-            limit,
-        });
+        return Some(Refusal::Full { sessions, limit });
     }
-    // 何も動いていなければ、重さは作業のせいではないので、待っても軽くならない。
-    if capacity.work_sessions == 0 && candidate.starting == 0 {
+    if candidate.ignore_weight {
         return None;
     }
-    too_heavy(candidate, capacity)
+    // 何も動いていなければ、重さは作業のせいではないので、待っても軽くならない。
+    if sessions == 0 && candidate.starting == 0 {
+        return None;
+    }
+    too_heavy(candidate)
 }
 
 /// 機械が重くて、新しい作業を待たせるわけ。
-fn too_heavy(candidate: &Candidate, capacity: &HostCapacity) -> Option<Refusal> {
+fn too_heavy(candidate: &Candidate) -> Option<Refusal> {
     let starting = candidate.starting;
     // 始めたばかりの作業の分は、まだ空きメモリから減っていないと見る。
     let need_mib = WORK_MEMORY_MIB
@@ -151,8 +177,9 @@ fn too_heavy(candidate: &Candidate, capacity: &HostCapacity) -> Option<Refusal> 
     {
         return Some(Refusal::LowMemory { free_mib, need_mib });
     }
-    let cpu = capacity.cpu.as_ref()?;
-    if let Some(load_centi) = cpu.load_1m_centi
+    let cpu = candidate.capacity.and_then(|c| c.cpu.as_ref());
+    if let Some(cpu) = cpu
+        && let Some(load_centi) = cpu.load_1m_centi
         && load_centi >= cpu.cores.saturating_mul(MAX_LOAD_CENTI_PER_CORE)
     {
         return Some(Refusal::Load {
@@ -160,7 +187,9 @@ fn too_heavy(candidate: &Candidate, capacity: &HostCapacity) -> Option<Refusal> 
             cores: cpu.cores,
         });
     }
-    (starting >= (cpu.cores / 2).max(2)).then_some(Refusal::Starting { starting })
+    // まだ測れていなくても見る。
+    let at_once = cpu.map_or(MIN_STARTING, |cpu| (cpu.cores / 2).max(MIN_STARTING));
+    (starting >= at_once).then_some(Refusal::Starting { starting })
 }
 
 /// 選ぶ順の鍵（小さいほど先）：上限（なければコアの数）に対する混み具合、前に動かしたホストの順、CPU、候補の順。
@@ -249,6 +278,7 @@ mod tests {
             limit: Some(4),
             free_memory_mib: None,
             starting: 0,
+            ignore_weight: false,
         }
     }
 
@@ -321,6 +351,7 @@ mod tests {
             limit: Some(4),
             free_memory_mib: None,
             starting: 0,
+            ignore_weight: false,
         };
         assert_eq!(choose(&[unknown], &[]).unwrap().0, "new");
     }
@@ -358,8 +389,29 @@ mod tests {
         host.cpu.as_mut().unwrap().load_1m_centi = Some(1_599);
         assert_eq!(open(&host, 64 * 1024, 0), None);
         host.cpu.as_mut().unwrap().load_1m_centi = Some(1_600);
+        // 利用者が始めるときは、重さでは断らない。
+        let by_user = Candidate {
+            limit: None,
+            ignore_weight: true,
+            ..candidate(&host)
+        };
+        assert_eq!(refusal(&by_user), None);
         let load = open(&host, 64 * 1024, 0).unwrap();
         assert!(load.passes() && load.describe().contains("16.0"));
+        // コアの数もメモリも測れていないホストは、2分に2件まで。
+        let unknown = |starting| {
+            refusal(&Candidate {
+                host: HostId("new".into()),
+                service: true,
+                capacity: None,
+                limit: None,
+                free_memory_mib: None,
+                starting,
+                ignore_weight: false,
+            })
+        };
+        assert_eq!(unknown(1), None);
+        assert_eq!(unknown(2), Some(Refusal::Starting { starting: 2 }));
         // 何も動いていなければ、重さでは断らない。ディスクの不足は断る。
         host.work_sessions = 0;
         assert_eq!(open(&host, 100, 0), None);

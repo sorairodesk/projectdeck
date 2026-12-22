@@ -8,8 +8,9 @@
 //! - 順番待ち：上限に達していて止められるプロセスがない。発言をためておき、空いたら起こして送る。
 //!
 //! 処理中と、権限の確認を待っているプロセスは止めない。ターンが終わっていても、裏の作業（コマンド、
-//! サブエージェント）が動いているプロセスは止めない（#807。止めると裏の作業が失われる）。止めたセッションと順番待ちはメモリにだけ持つので、
-//! サービスを再起動すると、順番待ちの発言は失われる。
+//! サブエージェント）が動いているプロセスは止めない（#807。止めると裏の作業が失われる）。無操作の時間は、
+//! 裏の作業が終わってから数える。止めたセッションと順番待ちはメモリにだけ持つので、サービスを再起動すると、
+//! 順番待ちの発言は失われる。
 
 use std::collections::HashMap;
 
@@ -26,6 +27,13 @@ use crate::{
 
 /// まだ起こしていないプロセスの pid。
 const NO_PID: u32 = 0;
+
+/// 1回に止める、無操作のプロセスの数。終わりを待つ間は呼ぶ側も待つので、残りは次の回に止める。
+const STOP_AT_ONCE: usize = 1;
+
+/// [`AgentRuntime::park`] が、待機になってから止めるまで待つ秒数。CLI は `result` のあとに待機を知らせる
+/// ので、その間に渡した発言や、裏の作業の終わりで始まる続きのターンを、止めて失わないようにする。
+const PARK_GRACE_SECS: i64 = 30;
 
 /// プロセスの制限。既定はどちらもなし。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -94,6 +102,14 @@ impl<R: AgentRuntime> ProcessPool<R> {
     fn sync(&mut self) {
         for event in self.inner.drain_events() {
             self.observe(event);
+        }
+        // 裏の作業が動いている間は、無操作の時間を進めない。終わった知らせで続きのターンが始まる前に、
+        // 止めないようにするため。
+        let now = (self.clock)();
+        for id in self.inner.background_sessions() {
+            if let Some(tracked) = self.sessions.get_mut(&id) {
+                tracked.last_activity = now;
+            }
         }
     }
 
@@ -242,6 +258,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
             .stoppable()
             .filter(|(_, tracked)| tracked.last_activity.secs_until(now) >= i64::from(limit))
             .map(|(id, _)| id.clone())
+            .take(STOP_AT_ONCE)
             .collect();
         for id in idle {
             self.stop(&id);
@@ -526,10 +543,14 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         self.inner.background_sessions()
     }
 
-    /// 待機しているプロセスを、[`PoolLimits::idle_stop_secs`] を待たずに止める。
+    /// 待機しているプロセスを、[`PoolLimits::idle_stop_secs`] を待たずに止める。待機になって
+    /// [`PARK_GRACE_SECS`] 秒の間は止めない。
     fn park(&mut self, session: &SessionId) -> bool {
         self.sync();
-        let stoppable = self.stoppable().any(|(id, _)| id == session);
+        let now = (self.clock)();
+        let stoppable = self.stoppable().any(|(id, tracked)| {
+            id == session && tracked.last_activity.secs_until(now) >= PARK_GRACE_SECS
+        });
         if stoppable {
             self.stop(session);
         }

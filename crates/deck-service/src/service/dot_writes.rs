@@ -15,6 +15,7 @@
 use std::hash::{BuildHasher, RandomState};
 
 use crate::check_model;
+use crate::devices::placement::AskedBy;
 use deck_store::{BoardMove, IdempotentResponse, StoreWrite, TrackRecord};
 use serde_json::{Map, Value, json};
 
@@ -1698,7 +1699,7 @@ impl Service {
                         model: model.clone(),
                         effort: *effort,
                     },
-                    host.as_ref(),
+                    AskedBy::Bot(host.as_ref()),
                 )?;
                 if let Some(dot) = requester {
                     self.assign_worker(&response.session.id, dot);

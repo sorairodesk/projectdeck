@@ -288,11 +288,10 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
         }),
         repeat(service.clone(), every.outbox, Service::send_board_moves),
         // 前の Track が終わった Track の自動の開始。merge は取得で知るので、取得より短い間隔で見る。
-        repeat(
-            service.clone(),
-            every.coordinators,
-            Service::start_ready_tracks,
-        ),
+        repeat(service.clone(), every.coordinators, |s| {
+            s.measure_before_first_start();
+            s.start_ready_tracks()
+        }),
         repeat(
             service.clone(),
             every.coordinators,
