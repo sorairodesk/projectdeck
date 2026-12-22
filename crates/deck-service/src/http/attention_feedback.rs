@@ -8,7 +8,7 @@ pub(super) fn routes() -> Router<Arc<Service>> {
     use deck_api::{ATTENTION_FEEDBACK_PATH, SetMaterialMarkRequest};
 
     async fn list(State(service): State<Arc<Service>>) -> Response {
-        blocking(service, |s| json(s.material_marks())).await
+        blocking(service, |s| json(s.material_marks()?)).await
     }
     async fn set(
         State(service): State<Arc<Service>>,
@@ -25,7 +25,8 @@ pub(super) fn routes() -> Router<Arc<Service>> {
         };
         blocking(service, move |s| {
             let request: SetMaterialMarkRequest = body(&headers, &payload)?;
-            json(s.set_material_mark(&request)?)
+            s.set_material_mark(&request)?;
+            Ok(StatusCode::NO_CONTENT.into_response())
         })
         .await
     }

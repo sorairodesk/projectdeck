@@ -135,9 +135,13 @@ impl AttentionFeedback {
         Ok(())
     }
 
-    fn marks(&self) -> MaterialMarks {
-        MaterialMarks {
-            items: self.file.marks.clone(),
+    /// 付いている印。読めなければ、付いていないことにせずにエラーにする。
+    fn marks(&self) -> Result<Vec<MaterialMark>, ApiError> {
+        match &self.broken {
+            None => Ok(self.file.marks.clone()),
+            Some(reason) => Err(internal(format!(
+                "「材料が足りなかった」の印のファイルを読めない（{reason}）"
+            ))),
         }
     }
 }
@@ -187,13 +191,15 @@ fn sender_of(id: &AttentionId) -> Option<AskSender> {
 }
 
 /// 材料の質を数える。`items` は集計が数える判断待ち（開いているものと、新しい閉じたもの）。
-/// `counted_from` は、閉じたものが上限で切れているときの、漏れなく数えている始まり。`name` は出し手の名前。
+/// `by_deck` はおやすみモードの夜に Deck が答えたもので、人の判断に数えない。`counted_from` は、閉じたものが
+/// 上限で切れているときの、漏れなく数えている始まり。`name` は出し手の名前。
 ///
 /// 差し戻しは、差し戻しの記録と `items` のどちらも漏れなく残っている期間だけで数える（期間をそろえないと、
 /// 割合が高すぎるか低すぎる）。
 fn material_stats(
     items: &[AttentionItem],
     file: &FeedbackFile,
+    by_deck: &HashSet<AttentionId>,
     counted_from: Option<Timestamp>,
     name: impl Fn(&AskSender) -> Option<String>,
 ) -> Option<MaterialStats> {
@@ -233,7 +239,7 @@ fn material_stats(
         let Some(sender) = sender_of(&item.id) else {
             continue;
         };
-        let decided = takes_material_mark(item);
+        let decided = takes_material_mark(item) && !by_deck.contains(&item.id);
         senders.entry(sender).or_default().add(&Tally {
             counts: MaterialCounts {
                 asked: 1,
@@ -294,34 +300,39 @@ impl Service {
         }
     }
 
-    /// `GET /v2/attention-feedback`：付いている「材料が足りなかった」の印。
-    pub fn material_marks(&self) -> MaterialMarks {
-        lock(&self.attention_feedback).marks()
+    /// `GET /v2/attention-feedback`：付いている「材料が足りなかった」の印と、閉じた一覧のうち付けられるもの。
+    pub fn material_marks(&self) -> Result<MaterialMarks, ApiError> {
+        let items = lock(&self.attention_feedback).marks()?;
+        let closed = lock(&self.inner).store.closed_attention(MAX_PAGE)?;
+        let packs = lock(&self.decision_packs);
+        let markable = closed
+            .into_iter()
+            .filter(|item| takes_material_mark(item) && !packs.overnight().contains(&item.id))
+            .map(|item| item.id)
+            .collect();
+        Ok(MaterialMarks { items, markable })
     }
 
     /// `PUT /v2/attention-feedback`：「材料が足りなかった」を付ける・外す。利用者の操作だけで、bot・クラウドの
     /// エージェント・窓口の道具には出さない。まだ開いているものと、人が答えていないものは `conflict` で断る。
-    pub fn set_material_mark(
-        &self,
-        request: &SetMaterialMarkRequest,
-    ) -> Result<MaterialMarks, ApiError> {
-        let item = lock(&self.inner).store.attention(&request.attention)?;
+    pub fn set_material_mark(&self, request: &SetMaterialMarkRequest) -> Result<(), ApiError> {
+        let id = &request.attention;
+        let item = lock(&self.inner).store.attention(id)?;
         if item.status == AttentionStatus::Open {
             return Err(conflict(
                 "まだ答えていない判断待ちには「材料が足りなかった」を付けられない",
             ));
         }
-        if !takes_material_mark(&item) {
+        if !takes_material_mark(&item) || lock(&self.decision_packs).overnight().contains(id) {
             return Err(conflict(
                 "「材料が足りなかった」を付けられるのは、bot かクラウドのエージェントが聞いて、人が答えた判断待ちだけ",
             ));
         }
-        let mut feedback = lock(&self.attention_feedback);
-        feedback.set_mark(&request.attention, request.short, self.clock.now())?;
-        Ok(feedback.marks())
+        lock(&self.attention_feedback).set_mark(id, request.short, self.clock.now())
     }
 
-    /// `GET /v2/attention-stats` の `material`。引数は [`material_stats`] と同じ。
+    /// `GET /v2/attention-stats` の `material`。引数は [`material_stats`] と同じ。印のファイルを
+    /// 読めないときは `None`。
     pub(super) fn count_material(
         &self,
         items: &[AttentionItem],
@@ -340,12 +351,13 @@ impl Service {
                 .find(|track| track.id.0 == sender.id)
                 .map(|track| track.title.clone()),
         };
-        material_stats(
-            items,
-            &lock(&self.attention_feedback).file,
-            counted_from,
-            name,
-        )
+        let by_deck = lock(&self.decision_packs).overnight().clone();
+        let feedback = lock(&self.attention_feedback);
+        // 印のファイルを読めないときは、「不足 0」のような正しく見える数を出さない。
+        if feedback.broken.is_some() {
+            return None;
+        }
+        material_stats(items, &feedback.file, &by_deck, counted_from, name)
     }
 }
 
@@ -417,7 +429,7 @@ mod tests {
     }
 
     fn count(items: &[AttentionItem], file: &FeedbackFile) -> MaterialStats {
-        material_stats(items, file, None, |_| None).unwrap()
+        material_stats(items, file, &HashSet::new(), None, |_| None).unwrap()
     }
 
     #[test]
@@ -429,7 +441,7 @@ mod tests {
         log.set_mark(&id("b"), true, at(30)).unwrap();
         log.set_mark(&id("b"), false, at(40)).unwrap();
         log.set_mark(&id("b"), false, at(50)).unwrap();
-        let marks = open(dir.path(), 100).marks().items;
+        let marks = open(dir.path(), 100).marks().unwrap();
         assert_eq!(
             marks,
             [MaterialMark {
@@ -449,7 +461,7 @@ mod tests {
             assert!(log.set_mark(&id("a"), true, at(10)).is_err());
             log.record_sent_back(bot("p"), &["recommended"], at(10));
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-            assert!(log.marks().items.is_empty());
+            assert!(log.marks().is_err());
         }
     }
 
@@ -463,7 +475,7 @@ mod tests {
         .unwrap();
         let log = open(dir.path(), 0);
         assert!(log.broken.is_none());
-        assert_eq!(log.marks().items.len(), 1);
+        assert_eq!(log.marks().unwrap().len(), 1);
         assert_eq!(log.file.sent_back_since, Some(at(0)));
     }
 
@@ -526,7 +538,7 @@ mod tests {
         log.record_sent_back(bot("project-p"), &["recommended"], at(16));
         log.record_sent_back(bot("only-sent-back"), &["recommended"], at(17));
 
-        let stats = material_stats(&items, &log.file, None, |sender| {
+        let stats = material_stats(&items, &log.file, &HashSet::new(), None, |sender| {
             (sender.id == "t1").then(|| "入口を直す".to_owned())
         })
         .unwrap();
@@ -568,6 +580,26 @@ mod tests {
     }
 
     #[test]
+    fn what_the_deck_answered_at_night_is_not_a_persons_decision() {
+        let mut file = FeedbackFile {
+            sent_back_since: Some(at(0)),
+            ..FeedbackFile::default()
+        };
+        let items: Vec<AttentionItem> = (0..3)
+            .map(|n| answered(&format!("dot-ask:p:{n}"), 10))
+            .collect();
+        file.marks.push(MaterialMark {
+            attention: id("dot-ask:p:0"),
+            at: at(20),
+        });
+        let night = HashSet::from([id("dot-ask:p:0"), id("dot-ask:p:1")]);
+        let total = material_stats(&items, &file, &night, None, |_| None)
+            .unwrap()
+            .total;
+        assert_eq!((total.asked, total.decided, total.short), (3, 1, 0));
+    }
+
+    #[test]
     fn sent_back_percent_counts_the_same_period_on_both_sides() {
         let mut file = FeedbackFile {
             sent_back_since: Some(at(100)),
@@ -588,7 +620,8 @@ mod tests {
         assert_eq!((counts.asked, counts.sent_back), (10, 2));
         assert_eq!(counts.sent_back_percent, Some(25));
         // 閉じたものが上限で切れていれば、そろっている所から数える。
-        let later = material_stats(&items, &file, Some(at(200)), |_| None).unwrap();
+        let later =
+            material_stats(&items, &file, &HashSet::new(), Some(at(200)), |_| None).unwrap();
         assert_eq!(later.sent_back_since, at(200));
         assert_eq!(later.total.sent_back, 1);
         assert_eq!(later.total.sent_back_percent, None);

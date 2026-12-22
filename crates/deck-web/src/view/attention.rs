@@ -1062,7 +1062,6 @@ fn SnoozedRow(
 #[component]
 fn ResolvedList(shared: Shared) -> impl IntoView {
     let fetched = RwSignal::new(None::<Result<Vec<AttentionItem>, String>>);
-    let marks = feedback::Marks::new();
     let open_ids = Memo::new(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref()
@@ -1076,13 +1075,14 @@ fn ResolvedList(shared: Shared) -> impl IntoView {
                 .await
                 .map(|list| list.items)
                 .map_err(|failure| failure.to_string());
-            marks.load().await;
+            feedback::load().await;
             // 取っている間に未回答へ切り替えることがある。
             fetched.try_set(Some(result));
         });
     });
 
     view! {
+        <feedback::MaterialSummary />
         {move || match fetched.get() {
             None => view! { <p class="weak">"読み込み中…"</p> }.into_any(),
             Some(Err(message)) => view! { <p class="notice notice-error" role="alert">{message}</p> }.into_any(),
@@ -1092,21 +1092,17 @@ fn ResolvedList(shared: Shared) -> impl IntoView {
                     .into_iter()
                     .map(|item| {
                         let entry = shared.snapshot.with_untracked(|s| Entry::new(s.as_ref(), item));
-                        view! { <ResolvedRow entry=entry marks=marks /> }
+                        view! { <ResolvedRow entry=entry /> }
                     })
                     .collect_view();
-                view! {
-                    <feedback::MaterialSummary marks=marks />
-                    <ul class="attention-items">{rows}</ul>
-                }
-                .into_any()
+                view! { <ul class="attention-items">{rows}</ul> }.into_any()
             }
         }}
     }
 }
 
 #[component]
-fn ResolvedRow(entry: Entry, marks: feedback::Marks) -> impl IntoView {
+fn ResolvedRow(entry: Entry) -> impl IntoView {
     let Entry { item, origin } = entry;
     let shown = display(&item);
     let meta = format!(
@@ -1138,7 +1134,7 @@ fn ResolvedRow(entry: Entry, marks: feedback::Marks) -> impl IntoView {
                     <span>{text}</span>
                 </p>
             })}
-            {marks.button(&item)}
+            {feedback::row_button(&item.id)}
         </li>
     }
 }

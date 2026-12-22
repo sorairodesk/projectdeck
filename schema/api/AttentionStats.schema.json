@@ -236,7 +236,7 @@
           "type": "integer"
         },
         "decided": {
-          "description": "出したもののうち、人が答えたか取り下げたもの。",
+          "description": "出したもののうち、人が答えたか取り下げたもの（夜に Deck が答えたものは入らない）。",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"

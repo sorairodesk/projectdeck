@@ -4,7 +4,8 @@ use deck_api::{
     ResolvedAttentionList, SeenRequest, SetMaterialMarkRequest, decision_explanation_paths,
 };
 
-use super::{ClientError, json_call, json_call_keepalive, json_text, new_key};
+use super::REQUEST_TIMEOUT_MS;
+use super::{ClientError, json_call, json_call_keepalive, json_text, new_key, send};
 use crate::route;
 
 /// 判断待ちに答える（`POST /v2/attention/{attention}/answer`）。画面が隠れる間際（`pagehide`）にも送るので、
@@ -45,13 +46,18 @@ pub async fn fetch_material_marks() -> Result<MaterialMarks, ClientError> {
     json_call("GET", ATTENTION_FEEDBACK_PATH, None).await
 }
 
-/// 「材料が足りなかった」を付ける・外す（`PUT /v2/attention-feedback`）。何度送っても結果は同じ。
-pub async fn set_material_mark(
-    attention: AttentionId,
-    short: bool,
-) -> Result<MaterialMarks, ClientError> {
-    let request = SetMaterialMarkRequest { attention, short };
-    json_call("PUT", ATTENTION_FEEDBACK_PATH, Some(json_text(&request)?)).await
+/// 「材料が足りなかった」を付ける・外す（`PUT /v2/attention-feedback`）。応答の本文はなく、何度送っても結果は
+/// 同じ。
+pub async fn set_material_mark(attention: AttentionId, short: bool) -> Result<(), ClientError> {
+    let body = json_text(&SetMaterialMarkRequest { attention, short })?;
+    send(
+        "PUT",
+        ATTENTION_FEEDBACK_PATH,
+        Some(body),
+        Some(REQUEST_TIMEOUT_MS),
+    )
+    .await
+    .map(|_| ())
 }
 
 /// 判断待ちの集計（`GET /v2/attention-stats`）。看板の上の注意の予算（#272）で「今日答えた数」を読む。

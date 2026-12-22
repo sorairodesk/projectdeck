@@ -69,21 +69,26 @@ async fn an_answered_or_dismissed_ask_is_marked_and_unmarked() {
     let response = answer(&h, &dismissed, dismiss, "a2").await;
     assert_eq!(response.status(), StatusCode::OK);
 
-    let first: MaterialMarks = read(mark(&h, &answered, true).await).await;
+    assert_eq!(
+        mark(&h, &answered, true).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let first = marks(&h).await;
     assert_eq!(first.items.len(), 1);
     // 二重に付けても1つで、付けた時刻も変わらない。
     h.advance(60);
-    let again: MaterialMarks = read(mark(&h, &answered, true).await).await;
-    assert_eq!(again, first);
-    let both: MaterialMarks = read(mark(&h, &dismissed, true).await).await;
-    assert_eq!(both.items.len(), 2);
-    assert_eq!(marks(&h).await, both);
+    mark(&h, &answered, true).await;
+    assert_eq!(marks(&h).await, first);
+    mark(&h, &dismissed, true).await;
+    let both = marks(&h).await;
+    assert_eq!((both.items.len(), both.markable.len()), (2, 2));
     let total = material(&h).await.total;
     assert_eq!((total.decided, total.short), (2, 2));
 
     // 外す。外したものをもう一度外しても同じ。
     for _ in 0..2 {
-        let left: MaterialMarks = read(mark(&h, &answered, false).await).await;
+        mark(&h, &answered, false).await;
+        let left = marks(&h).await;
         assert_eq!(left.items.len(), 1);
         assert_eq!(left.items[0].attention, dismissed);
     }
@@ -119,7 +124,41 @@ async fn asks_that_no_person_answered_are_refused() {
     .await;
     assert!(!is_error, "{text}");
     error(mark(&h, &old, true).await, ApiErrorKind::Conflict).await;
-    assert!(marks(&h).await.items.is_empty());
+    let read = marks(&h).await;
+    assert!(read.items.is_empty() && read.markable.is_empty());
+}
+
+/// おやすみモードの夜に Deck が推す案で答えた質問は、人の判断ではない。
+#[tokio::test]
+async fn what_the_deck_answered_at_night_is_neither_markable_nor_counted() {
+    let h = harness();
+    let app = bot(&h).await;
+    let day = ask(&app, "昼に答える").await;
+    answer(&h, &day, choose(), "a1").await;
+    let arguments = json!({
+        "question": "夜に答える", "options": ["A", "B"], "recommended": 0, "premise": "x=1",
+        "reversible": true, "high_impact": false,
+    });
+    let (is_error, text) = tool(&app, "project-p", "ask_user", arguments).await;
+    assert!(!is_error, "{text}");
+    let asked: Value = serde_json::from_str(&text).unwrap();
+    let night = AttentionId(asked["attention"].as_str().unwrap().into());
+    let on = SetOvernightRequest {
+        on: true,
+        until: Some(at(T0 + 8 * 3600)),
+    };
+    h.service.set_overnight(on).unwrap();
+    h.advance(60);
+    let resolved: ResolvedAttentionList = read(h.get("/v2/attention/resolved").await).await;
+    assert!(
+        resolved.items.iter().any(|item| item.id == night),
+        "夜に Deck が答える"
+    );
+
+    error(mark(&h, &night, true).await, ApiErrorKind::Conflict).await;
+    assert_eq!(marks(&h).await.markable, [day]);
+    let total = material(&h).await.total;
+    assert_eq!((total.asked, total.decided), (2, 1));
 }
 
 #[tokio::test]
@@ -135,7 +174,7 @@ async fn each_sender_has_its_own_counts_with_what_was_sent_back() {
         let id = ask(&app, &format!("問い {n}")).await;
         answer(&h, &id, choose(), &format!("a{n}")).await;
         if n == 0 {
-            assert_eq!(mark(&h, &id, true).await.status(), StatusCode::OK);
+            assert_eq!(mark(&h, &id, true).await.status(), StatusCode::NO_CONTENT);
         }
     }
     let stats = material(&h).await;
@@ -181,10 +220,18 @@ async fn bots_and_cloud_agents_and_gateways_cannot_mark() {
         }
     }
     let arguments = json!({ "attention": id.0, "short": true });
+    // クラウドの道具は受け持つ Track を渡してから呼ぶ（渡さないと、道具がないことより先に断られる）。
+    let made: Track = read(h.post("/v2/tracks", &new_track("地", vec![], "t1")).await).await;
+    let path = format!("/v2/cloud/tracks/{}", made.id.0);
+    assert_eq!(h.put(&path, &json!({})).await.status(), StatusCode::OK);
+    let on_track = json!({ "track": made.id.0, "attention": id.0, "short": true });
     for name in ["set_material_mark", "attention_feedback"] {
-        assert!(tool(&bot_app, "project-p", name, arguments.clone()).await.0);
-        for token in [&gateway, &track] {
-            assert!(gateway_tool(&cloud, token, name, arguments.clone()).await.0);
+        let missing = format!("{name} というツール");
+        let (is_error, text) = tool(&bot_app, "project-p", name, arguments.clone()).await;
+        assert!(is_error && text.contains(&missing), "{text}");
+        for (token, arguments) in [(&gateway, &arguments), (&track, &on_track)] {
+            let (is_error, reply) = gateway_tool(&cloud, token, name, arguments.clone()).await;
+            assert!(is_error && reply.to_string().contains(&missing), "{reply}");
         }
     }
     // bot とクラウドの口（MCP のルーター）には、API のパスそのものがない。
@@ -212,7 +259,7 @@ async fn the_queue_and_the_packet_counts_do_not_need_the_file() {
     let app = bot(&h).await;
     let id = ask(&app, "どちらにする").await;
     answer(&h, &id, choose(), "a1").await;
-    assert_eq!(mark(&h, &id, true).await.status(), StatusCode::OK);
+    assert_eq!(mark(&h, &id, true).await.status(), StatusCode::NO_CONTENT);
     // 前の版はこのファイルを読まない。なくても、判断待ちと集計は今までどおり読める。
     std::fs::remove_file(h.home.path().join(FILE)).unwrap();
     let resolved: ResolvedAttentionList = read(h.get("/v2/attention/resolved").await).await;

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AttentionId, AttentionItem, AttentionKind, AttentionStatus, Timestamp};
 
-/// 印の読み書きのパス。`GET` は [`MaterialMarks`]、`PUT` は [`SetMaterialMarkRequest`] → [`MaterialMarks`]。
+/// 印の読み書きのパス。`GET` は [`MaterialMarks`]、`PUT` は [`SetMaterialMarkRequest`]（応答の本文はない）。
 pub const ATTENTION_FEEDBACK_PATH: &str = "/v2/attention-feedback";
 
 /// 割合を出す最少の件数。これより少なければ、1件で大きく動くので件数だけを出す。
@@ -27,10 +27,14 @@ pub struct MaterialMark {
     pub at: Timestamp,
 }
 
-/// 付いている印の一覧（付けたのが古い順）。
+/// 付いている印と、付けられる判断待ち。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MaterialMarks {
+    /// 付いている印（付けたのが古い順）。
     pub items: Vec<MaterialMark>,
+    /// 閉じた判断待ちの一覧（`GET /v2/attention/resolved`）のうち、印を付けられるもの。画面はこれだけに
+    /// ボタンを出す（夜に Deck が答えたものは、判断待ちだけを見ても人の答えと見分けられない）。
+    pub markable: Vec<AttentionId>,
 }
 
 /// 印を付ける（`short: true`）・外す（`false`）。同じ内容を何度送っても結果は同じ。
@@ -44,6 +48,9 @@ pub struct SetMaterialMarkRequest {
 /// 「材料が足りなかった」を付けられる判断待ちか。bot（`dot-ask:`）とクラウドのエージェント
 /// （`cloud-ask:`）が `ask_user` で出し、人が答えたか取り下げたもの。開いているもの・期限で閉じたもの・
 /// 失効したもの・Deck が閉じたものには付けられない。
+///
+/// おやすみモードの夜に Deck が答えたものは、ここでは見分けられない。サービスが控えで見分けて断る
+/// （[`MaterialMarks::markable`]）。
 pub fn takes_material_mark(item: &AttentionItem) -> bool {
     matches!(item.kind, AttentionKind::Decision | AttentionKind::Question)
         && (item.id.0.starts_with("dot-ask:") || item.id.0.starts_with("cloud-ask:"))
@@ -85,7 +92,7 @@ pub struct MaterialCounts {
     pub incomplete: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_percent: Option<u32>,
-    /// 出したもののうち、人が答えたか取り下げたもの。
+    /// 出したもののうち、人が答えたか取り下げたもの（夜に Deck が答えたものは入らない）。
     pub decided: u32,
     /// そのうち、あとで「材料が足りなかった」と付いたもの。
     pub short: u32,
