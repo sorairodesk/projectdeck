@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use super::args::{Args, Changed, Flags, Places, SHARED, placed, split};
+use super::args::{Args, Changed, Flags, Places, SHARED, SPLIT, placed, split};
 use super::shell::Word;
 use super::{Verdict, git};
 
@@ -49,28 +49,34 @@ pub(super) fn effect(places: &Places, words: &[Word]) -> Changed {
         "touch" | "tee" | "rm" | "mkdir" | "rmdir" | "chmod" => writes(places, rest, 0),
         // 最後の語は先。
         "cp" | "mv" => writes(places, rest, rest.len().saturating_sub(1)),
-        "git" => match rest.iter().find(|word| !word.text.starts_with('-')) {
-            Some(sub) => match sub.text.as_str() {
-                "stash"
-                    if rest
-                        .iter()
-                        .any(|word| ["list", "show"].contains(&word.text.as_str())) =>
-                {
-                    Changed::No
-                }
-                "merge" | "pull" | "cherry-pick" | "revert" | "stash" | "checkout" | "switch" => {
-                    Changed::Any
-                }
-                "rm" | "mv" => writes(places, rest, rest.len()),
-                // 通信か、利用者のフックを待つ。
-                "fetch" | "push" | "ls-remote" | "commit" => Changed::Moved,
-                // 索引が戻り、手元で外してあったファイルが、また追跡される。
-                "reset" | "restore" => Changed::Moved,
-                _ => Changed::No,
-            },
-            None => Changed::No,
-        },
+        "git" => git_effect(places, rest),
         _ => Changed::No,
+    }
+}
+
+/// git の命令のあとの変わり方。変えないと分かっているものだけを並べ、ほかは何でも変えるとみなす。
+fn git_effect(places: &Places, words: &[Word]) -> Changed {
+    let words = git::without_pager(words);
+    let list: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+    match list.as_slice() {
+        [
+            "status" | "diff" | "log" | "show" | "rev-list" | "shortlog" | "whatchanged" | "blame"
+            | "annotate" | "rev-parse" | "ls-files" | "ls-tree" | "cat-file" | "merge-base"
+            | "describe" | "name-rev" | "for-each-ref" | "check-ignore" | "show-ref"
+            | "count-objects" | "cherry" | "grep" | "branch" | "tag" | "remote" | "worktree"
+            | "reflog" | "config" | "version" | "symbolic-ref" | "add",
+            ..,
+        ]
+        | ["stash", "list" | "show", ..]
+        | [] => Changed::No,
+        ["rm" | "mv", ..] => writes(places, &words[1..], words.len()),
+        // `fetch` から `commit` は、通信か、利用者のフックを待つ。`reset` と `restore` は索引を戻すので、
+        // 手元で外してあったファイルが、また追跡される。
+        [
+            "fetch" | "push" | "ls-remote" | "commit" | "reset" | "restore",
+            ..,
+        ] => Changed::Moved,
+        _ => Changed::Any,
     }
 }
 
@@ -103,7 +109,15 @@ fn writes(places: &Places, words: &[Word], moved: usize) -> Changed {
         places.changes_ignores(word)
             || (at < moved && !word.text.starts_with('-') && places.hits_dir(word))
     });
-    if heavy {
+    // フォルダに入れると、元の名前になる。
+    let placed_heavy = words.split_last().is_some_and(|(target, sources)| {
+        moved > 0
+            && sources
+                .iter()
+                .filter_map(|source| placed(&target.text, &source.text))
+                .any(|word| places.changes_ignores(&word))
+    });
+    if heavy || placed_heavy {
         Changed::Moved
     } else {
         Changed::Files
@@ -179,7 +193,7 @@ fn judge_known(places: &Places, words: &[Word]) -> Verdict {
         "type" => Verdict::rephrase("`command -v <名前>` を使う"),
         "wait" | "jobs" => Verdict::rephrase("後ろで動かすものはないので、要らない"),
         "pushd" | "popd" | "trap" | "read" | "unset" | "clear" | "expr" | "bc" | "let" | "free"
-        | "lsof" | "local" | "uptime" => {
+        | "lsof" | "local" | "uptime" | "mktemp" | "pgrep" | "yes" | "shuf" | "join" => {
             Verdict::rephrase(format!("`{name}` は使わない（要らないか、読めない）"))
         }
         "strings" | "rev" | "less" | "more" | "od" | "xxd" | "hexdump" | "base64" | "paste"
@@ -444,7 +458,7 @@ const fn flags(short: &'static str) -> Flags {
 }
 
 /// 残りの語をすべて「読むファイル」とみなせるコマンド。
-const READERS: [(&str, Flags); 22] = [
+const READERS: [(&str, Flags); 26] = [
     ("cat", flags("nAbEsTvet")),
     ("tac", flags("")),
     ("nl", flags("")),
@@ -525,6 +539,16 @@ const READERS: [(&str, Flags); 22] = [
     ),
     ("comm", flags("123")),
     ("sha256sum", flags("")),
+    ("sha512sum", flags("")),
+    ("cksum", flags("")),
+    (
+        "shasum",
+        Flags {
+            short_value: "a",
+            ..flags("")
+        },
+    ),
+    ("fold", flags("s")),
     ("sha1sum", flags("")),
     ("md5sum", flags("")),
 ];
@@ -900,6 +924,15 @@ fn copy(places: &Places, name: &str, words: &[Word]) -> Verdict {
                 .tree
                 .on_disk(&resolved)
                 .is_some_and(|path| path.is_file()));
+    if sources.len() == 1
+        && !takes_name
+        && places
+            .tree
+            .on_disk(&resolved)
+            .is_some_and(|path| path.is_file())
+    {
+        return Verdict::rephrase(SPLIT);
+    }
     let mut verdict = Verdict::Write.and(places.write(target));
     for source in sources {
         if source.glob || source.text.ends_with(['/', '.']) {
@@ -1008,6 +1041,11 @@ fn cargo(places: &Places, words: &[Word]) -> Verdict {
     let sub = sub.text.as_str();
     if sub.starts_with('-') {
         return Verdict::rephrase("`cargo` の旗は、命令のあとに書く（`cargo test --locked`）");
+    }
+    if ["run", "r"].contains(&sub) {
+        return Verdict::rephrase(
+            "`cargo run` は使えない。試験で確かめる（動かす要るものは、Deck の設定の `commands` に書ける）",
+        );
     }
     if sub == "clean" {
         return Verdict::rephrase("ビルドの控えは消さなくてよい。`cargo` をそのまま動かす");
@@ -1372,7 +1410,12 @@ fn python(places: &Places, words: &[Word]) -> Verdict {
         [flag, module, ..]
             if flag.text == "-m"
                 && ["pytest", "ruff", "unittest", "py_compile"].contains(&module.text.as_str())
-                && shadowed(&module.text) =>
+                && (shadowed(&module.text)
+                    // `py_compile` が読み込むもの。
+                    || (module.text == "py_compile"
+                        && ["argparse", "enum", "importlib", "os", "traceback", "gettext", "re"]
+                            .into_iter()
+                            .any(shadowed))) =>
         {
             Verdict::ask("Python の道具と同じ名前のファイルが、代わりに動く")
         }
@@ -1491,11 +1534,25 @@ fn interpreter(places: &Places, name: &str, words: &[Word]) -> Verdict {
     }
 }
 
+/// ruff の設定に、`check` で書き換える決まり（`fix = true`）があるか。
+fn fixes_by_default(places: &Places) -> bool {
+    ["ruff.toml", ".ruff.toml", "pyproject.toml"]
+        .iter()
+        .filter_map(|name| places.tree.found_above(&places.cwd, &[name]))
+        .any(|text| {
+            text.lines().any(|line| {
+                line.trim()
+                    .strip_prefix("fix")
+                    .is_some_and(|rest| rest.trim_start().starts_with('='))
+            })
+        })
+}
+
 fn ruff(places: &Places, words: &[Word]) -> Verdict {
     const RUFF: &str = "`ruff` は、直すファイルか、`.github` などを含まないフォルダを名前で書く（`ruff check src`）";
     const FLAGS: Flags = Flags {
-        long: &["fix", "check", "diff", "quiet", "no-cache"],
-        long_value: &["select", "ignore"],
+        long: &["fix", "no-fix", "check", "diff", "quiet", "no-cache"],
+        long_value: &["select", "ignore", "output-format"],
         ..flags("q")
     };
     match words {
@@ -1503,6 +1560,13 @@ fn ruff(places: &Places, words: &[Word]) -> Verdict {
             match split(rest, &FLAGS) {
                 Ok(args) if args.rest.iter().any(|word| word.text.starts_with('@')) => {
                     Verdict::rephrase("旗をファイルから渡せない")
+                }
+                Ok(args)
+                    if sub.text == "check"
+                        && !args.has(&["fix", "no-fix", "diff"])
+                        && fixes_by_default(places) =>
+                {
+                    Verdict::rephrase("設定が直す決まりなので、見るだけなら `--no-fix` を付ける")
                 }
                 // `--fix` のない `check` と、`format --check` は、見るだけ。
                 Ok(args)

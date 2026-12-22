@@ -248,11 +248,16 @@ fn read_with(places: &Places, name: &str, words: &[Word], flags: &Flags) -> Verd
     }
 }
 
-pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {
-    let words = match words {
+/// `git --no-pager <命令>` の、命令から後ろ。
+pub(super) fn without_pager(words: &[Word]) -> &[Word] {
+    match words {
         [pager, rest @ ..] if ["--no-pager", "-P"].contains(&pager.text.as_str()) => rest,
         _ => words,
-    };
+    }
+}
+
+pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {
+    let words = without_pager(words);
     let Some((sub, rest)) = words.split_first() else {
         return Verdict::rephrase("`git` の命令がない");
     };
@@ -371,7 +376,7 @@ pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {
         }
         "grep" => {
             let flags = Flags {
-                short: "nilvcwEFPIhHoqG",
+                short: "nilvcwEFPIhHoqGr",
                 short_value: "eABCm",
                 number: true,
                 long: &[
@@ -771,10 +776,12 @@ fn stash(places: &Places, words: &[Word]) -> Verdict {
 
 /// `stash@{0}` の番号。
 fn stash_number(text: &str) -> Option<usize> {
-    text.strip_prefix("stash@{")?
-        .strip_suffix('}')?
-        .parse()
-        .ok()
+    let number = text.strip_prefix("stash@{")?.strip_suffix('}')?;
+    // `+1` などは、git は日時として読む。
+    if !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    number.parse().ok()
 }
 
 /// 自分のブランチで作った控えだけを戻してよい。
@@ -1194,6 +1201,10 @@ pub(super) fn gh(places: &Places, words: &[Word]) -> Verdict {
         {
             Verdict::Read
         }
+        ["run", "watch"] => {
+            Verdict::rephrase("`gh run list` で番号を見て、`gh run watch <番号>` と書く")
+        }
+        ["auth", "status", ..] => Verdict::rephrase("要らない。`gh pr view` などをそのまま使う"),
         ["pr", "create", ..] => pr_create(places, &words[2..]),
         ["pr", "edit", ..] => pr_edit(places, &words[2..]),
         ["pr", "merge" | "ready" | "review" | "close" | "reopen", ..] => {

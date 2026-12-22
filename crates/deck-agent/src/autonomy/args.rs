@@ -173,7 +173,14 @@ pub(super) fn plain(text: &str) -> Word {
 }
 
 /// 秘密が入っていることの多い名前（フォルダとファイル）。
-const SECRET_NAMES: [&str; 79] = [
+const SECRET_NAMES: [&str; 86] = [
+    ".vault_pass",
+    ".databrickscfg",
+    ".bash_history",
+    ".zsh_history",
+    ".psql_history",
+    ".mysql_history",
+    "nuget.config",
     "settings.local.json",
     "oauth_creds.json",
     "oauth.json",
@@ -301,6 +308,7 @@ fn is_named_secret(name: &str) -> bool {
             [
                 "token",
                 "secret",
+                "secrets",
                 "password",
                 "passwords",
                 "passwd",
@@ -312,7 +320,7 @@ fn is_named_secret(name: &str) -> bool {
             && (stem.starts_with("service-account")
                 || stem.starts_with("service_account")
                 || stem.contains("firebase-adminsdk")))
-        || (["", "txt", "json"].contains(&end)
+        || (["", "txt", "json", "yml", "yaml"].contains(&end)
             && (["_key", "-key"].iter().any(|tail| stem.ends_with(tail))
                 || ["apikey", "apikeys"].contains(&stem)))
 }
@@ -457,6 +465,8 @@ fn is_dependency_file(path: &Path) -> bool {
     DEPENDENCY_FILES.contains(&name.as_str())
         || ((name.ends_with(".txt") || name.ends_with(".in"))
             && (name.starts_with("requirements")
+                || name.ends_with("-requirements.txt")
+                || name.ends_with("_requirements.txt")
                 || path
                     .parent()
                     .and_then(Path::file_name)
@@ -465,7 +475,29 @@ fn is_dependency_file(path: &Path) -> bool {
 
 /// あとで勝手に動くものか、エージェントの設定のうち、[`crate::is_protected`] にないもの。あちらの一覧は
 /// この決まりを入れていない企画にも効くので、足さずにここで見る。
-const ALSO_PROTECTED: [&str; 128] = [
+const ALSO_PROTECTED: [&str; 150] = [
+    ".simple-git-hooks.json",
+    ".simple-git-hooks.cjs",
+    "simple-git-hooks.json",
+    "simple-git-hooks.cjs",
+    ".lefthook.json",
+    "lefthook-local.json",
+    "prek.toml",
+    "hk.pkl",
+    ".huskyrc",
+    ".gitlab",
+    "procfile",
+    "fly.toml",
+    "render.yaml",
+    "renovate.json",
+    ".releaserc",
+    "release.config.js",
+    ".python-version",
+    ".node-version",
+    ".nvmrc",
+    ".pnp.cjs",
+    ".run",
+    ".fleet",
     ".pytest.ini",
     "pytest.ini",
     "pytest.toml",
@@ -606,6 +638,8 @@ fn is_also_protected(path: &Path) -> bool {
         ALSO_PROTECTED.contains(&name.as_str())
             || name.ends_with(".just")
             || name.ends_with(".code-workspace")
+            || name.starts_with("containerfile.")
+            || name.ends_with(".dockerfile")
             || name.starts_with(".lintstagedrc")
             || name.starts_with("lint-staged.config.")
             || (name.starts_with("mise.") && name.ends_with(".toml"))
@@ -632,14 +666,15 @@ fn is_hook(tree: &Worktree, path: &Path) -> bool {
     })
 }
 
-/// `path` が、フックの場所 `dir` の直下のリンクの先か。
+/// `path` が、フックの場所 `dir` の直下のリンクの先か、それを含むフォルダか。
 fn is_linked_hook(tree: &Worktree, dir: &str, path: &Path) -> bool {
     let entries = tree
         .on_disk(dir)
         .and_then(|dir| std::fs::read_dir(dir).ok());
     entries.into_iter().flatten().flatten().any(|entry| {
         tree.real_relative(&entry.path().to_string_lossy())
-            .is_some_and(|real| real == path)
+            // リンクの先を含むフォルダも、移すか上に写すと、フックが替わる。
+            .is_some_and(|real| real.starts_with(path))
     })
 }
 

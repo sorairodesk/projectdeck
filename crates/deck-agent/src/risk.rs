@@ -364,7 +364,12 @@ impl Worktree {
             text.split_terminator('\0')
                 .map(|entry| {
                     let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
-                    (key.to_ascii_lowercase(), value.to_string())
+                    // 場所の値は、git が `~/` をホームに直して使う。
+                    let value = match (value.strip_prefix("~/"), std::env::var("HOME")) {
+                        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+                        _ => value.to_string(),
+                    };
+                    (key.to_ascii_lowercase(), value)
                 })
                 .collect(),
         )

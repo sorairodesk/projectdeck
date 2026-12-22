@@ -271,7 +271,6 @@ fn dangerous_operations_always_ask() {
             "cargo add serde",
             "cargo update",
             "cargo publish",
-            "cargo run --locked",
             "npm install",
             "npm install left-pad",
             "npx x",
@@ -337,7 +336,6 @@ fn forms_dropped_from_the_default_allow_list_are_not_let_through_either() {
         "cargo +stable add x",
         "cargo update",
         "cargo publish",
-        "cargo run --locked",
         "cargo test --locked --config 'target.x.runner=\"sh\"'",
         "cargo test --config=a.toml --locked",
         "cargo --config a.toml build --locked",
@@ -784,6 +782,20 @@ fn flags_that_run_or_write_are_not_let_through() {
         // 控えの番号は、待つ間にずれる。
         "cargo test --locked ; git stash apply",
         "sleep 20 && git stash apply",
+        "git stash apply 'stash@{+1}'",
+        "git stash show -p 'stash@{+1}'",
+        // 題やファイルの名前が、`stash` の命令と同じ語。
+        "git stash push -m show && git add -A && git commit -m x",
+        "git stash push -m list -- .gitignore ; git add -A",
+        "git stash push -- show && cat a.txt",
+        "git -P stash push -m show && git add -A",
+        "time git stash push -m show && git add -A",
+        "git stash push -m show && echo x > lk",
+        "cat prod-secrets.yaml",
+        "cat api_key.yaml",
+        "echo x > .gitlab/ci.yml",
+        "echo x > hk.pkl",
+        "echo x > dev-requirements.txt",
         "gh pr checks --watch && git stash apply",
         "git fetch origin develop && git stash show -p 'stash@{0}'",
         "git fetch",
@@ -798,6 +810,9 @@ fn flags_that_run_or_write_are_not_let_through() {
         "cat apikey.txt",
         "npm run dev",
         "cargo clean",
+        "cargo run --locked",
+        "gh auth status",
+        "gh run watch",
         "cargo --locked test",
         "git clean -n",
         "sort a.txt -t .env",
@@ -1374,6 +1389,9 @@ fn links_and_git_settings_do_not_move_the_checks() {
     write("shadow/py_compile.py");
     std::fs::create_dir_all(root.join("x/pkg")).unwrap();
     write("x/pkg/index.js");
+    write("x/.ignored");
+    std::fs::create_dir_all(root.join("x/scripts")).unwrap();
+    write("x/scripts/a.py");
     std::fs::write(dir.path().join("shared.js"), "x").unwrap();
     for name in ["node_modules/pkg/index.js", "target/out.js"] {
         std::fs::hard_link(dir.path().join("shared.js"), root.join(name)).unwrap();
@@ -1437,7 +1455,9 @@ fn links_and_git_settings_do_not_move_the_checks() {
         "git reset HEAD README.md && git add README.md",
         "git add -A && git commit -m x",
         "echo x > .ignored && git add -A",
+        "cp x/.ignored . && git add -A",
         "echo x > scripts/a.py",
+        "ruff check scripts",
         "git fetch origin develop",
         "git merge --no-edit origin/develop",
         "gh pr edit --body x",
@@ -1489,9 +1509,20 @@ fn links_and_git_settings_do_not_move_the_checks() {
             &[
                 "echo x > .ignored && git add -A",
                 "rm .ignored && git add -A",
+                "cp x/.ignored . && git add -A",
+                "mv x/.ignored . && git add -A",
             ],
         ),
-        ("core.hooksPath", "tools/hk", &["echo x > scripts/a.py"]),
+        (
+            "core.hooksPath",
+            "tools/hk",
+            &[
+                "echo x > scripts/a.py",
+                "mv scripts s2",
+                "git mv scripts s2",
+                "cp -r x/scripts .",
+            ],
+        ),
         ("include.path", "../shared.cfg", &["echo x > shared.cfg"]),
     ];
     for (key, value, commands) in settings {

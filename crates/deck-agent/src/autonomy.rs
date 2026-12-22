@@ -579,9 +579,13 @@ pub(crate) fn applies(spec: &crate::LaunchSpec) -> bool {
 
 /// 使わせない道具。`Grep` は git が無視しているファイルも読み、選択式の質問は答えを返せず、`EnterWorktree` は確かめる作業フォルダからずれ、計画の
 /// モードは毎回聞くモードでなくなり、`Monitor` は別の道からコマンドを動かし、`CronCreate` と
-/// `ScheduleWakeup` はあとで動き、`SendMessage` はほかのエージェントへ送る。`answer_attention` と
+/// `ScheduleWakeup` はあとで動き、`SendMessage` はほかのエージェントへ、`Artifact`・`PushNotification`・
+/// `RemoteTrigger`（claude.ai のログインで増える）は外へ送る。`answer_attention` と
 /// `adopt_track` は、つながっている Deck の窓口から自分の許可に答えられる（#791）。
-const DISALLOWED: [&str; 11] = [
+const DISALLOWED: [&str; 14] = [
+    "Artifact",
+    "PushNotification",
+    "RemoteTrigger",
     "Grep",
     "Workflow",
     "AskUserQuestion",
