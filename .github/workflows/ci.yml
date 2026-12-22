@@ -103,7 +103,7 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings -A rustdoc::private_intra_doc_links
           PACKAGES: ${{ steps.scope.outputs.packages }}
-        # 範囲は `-p 名前` の並びなので、引用符で囲まずに分けて渡す（下の Clippy とテストも同じ）。
+        # 範囲は `-p 名前` の並びなので、引用符で囲まずに分けて渡す。
         run: cargo doc $PACKAGES --no-deps --locked
 
   # 必須の検査 `test` は、Clippy・テスト・Orca・説明パック（#246 の機能つきのビルド）の4つの job を並べて
@@ -158,7 +158,8 @@ jobs:
       - name: cargo-nextest の導入
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-nextest@0.9.154
+          # 版は上の SHA の install-action が知っている最新で決まる（知らない版を書くと、別の入れ方に回る）。
+          tool: cargo-nextest
       # 前の develop・main の実行のコンパイル結果を使い、変わった crate だけを組み直す。
       - name: ビルドの結果を取り出す
         uses: ./.github/actions/build-cache

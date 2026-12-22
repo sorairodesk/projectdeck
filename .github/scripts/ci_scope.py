@@ -2,7 +2,7 @@
 """PR が変えたファイルから、CI で回す範囲（crate と job）を決める。
 
 変えた crate と、それに依存する crate（`cargo metadata` の path の依存を逆にたどる。dev・target ごとの依存も含む）
-だけを、Clippy・試験・ドキュメントの対象にする。develop・main・定期・手動の実行と、決められないときは全部を回す。
+だけを、試験・ドキュメントの対象にする（Clippy と試験の組み立ては全部を渡す。訳は docs/github.md）。develop・main・定期・手動の実行と、決められないときは全部を回す。
 
 - 全部を回す変更：ALL_FILES・ALL_PREFIXES（依存の版、ツールチェーン、ワークフロー、このスクリプト）と、どの決まりにも
   当たらないファイル。
