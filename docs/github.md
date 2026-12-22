@@ -36,6 +36,7 @@ Track ごとに、だれが作ったか（利用者・dot・Duet・窓口のエ�
 - **精査：** Muse（掲示板の `board_idea_review`）と bot（Deck の `review_idea`。承認は Issue 化と同じ設定）が、Issue に `<!-- deck-idea-review: … -->` で始まるコメントを書きます。目印は Deck が作り、AI は勧めを書くだけです。Deck が読むのは、Deck の GitHub アカウントが書いたコメントだけです（`deck-sources/src/github/triage.rs`、[security.md](security.md#github-との境目と実装の許可)）。
 - **保留：** Deck の操作（`POST /v2/tracks/{track}/triage`）で、Issue に期限と理由のコメントを書きます。Track は Idea のまま期限まで寝かせ、期限が来るか、Deck の名義の目印のないコメントが付けば戻ります。AI の精査や、外の人のコメントでは戻りません。bot は保留中の Issue に精査を書きません。
 - **見送り：** 同じ操作で、Issue を閉じずに「見送り」ラベルとコメントを付け、Track をしまいます。ラベルが付いている間は Track を作り直さず、看板にも足さず、bot も Track に入れられません。ラベルを外すと、次の取得で新しい Track を Idea で作ります（しまった Track は戻しません）。
+- **相談：** Web の Idea のカードと「1枚ずつ見る」の「相談する」で、その Track のスレッドを開きます（なければ、Issue の番号と道・精査の要点を最初の投稿に入れて作ります）。Claude は、スレッドの下の欄から送ったときに初めて動きます。Track のスレッドの上から、カードへ戻るか、Idea のうちは Todo に上げる・保留・見送りを決められます（`deck-web/src/view/idea_consult.rs`、#166）。
 - 書けたら、作業の写しをすぐ書き換えます（`service/tracks/triage.rs`）。GitHub に書けなければ失敗を返します。Issue が複数あって途中で失敗したときは、書けた Issue の分だけ写しを記録し、送り直すと残りだけを書きます。書いている間に Track が Idea の列から動いたら、Track は変えずに失敗を返し、書いたコメントは GitHub に残ります。
 - **画面：** Web の看板では、Idea の列のカードに精査の勧めと保留の期限の札を出し、カードの「保留・見送り」の欄から決めます（`deck-web/src/view/idea_triage.rs`）。札はサービスが決めた `CardDisplay::idea` をそのまま描きます。採用は今までどおり Todo に移します。Idea の列の「1枚ずつ見る」では、精査の本文を読みながら → で採用、← で見送り（5 秒のうちは取り消せる）、↑↓ で前と次、H で2週間の保留を決めます（指のスワイプとトラックパッドの横スワイプも同じ。`view/idea_swipe.rs`）。作業の画面にも精査の本文と保留の記録を出します。iPhone と Mac は #480。
 
@@ -57,11 +58,15 @@ Idea の列の「まとめて判定」を押すと、AI が Idea をまとめて
 - **新しい Issue：** Deck が初めて見た Issue の Track は Idea で始まります。GitHub の Status が Todo でも同じです。閉じた Issue だけ Done で始まります。
 - **GitHub で Status が変わったとき：** Track の列と違えば、Deck の値で Status を書き直します。ただし GitHub が Done のときは書き直しません。GitHub の「閉じたら Done」の自動化と、Deck が close を取得するまでの間で行き来しないためです。
 - **初めて見た項目：** Status を覚えるだけで、書き直しません。Deck の記録を作り直したときに、GitHub に残る列（復旧の手がかり）を上書きしないためです。書き込みを止めている間に見た値も同じです。そのため、Deck の Track と GitHub の Status が違ったまま残ることがあります。Deck が判断に使うのは Track の列です。
-- **開いた Issue の Status が Done：** 作業の列は Preview として読み、Done にしません（`deck-sources/src/github.rs`）。Done は close の事実からだけ来ます。Status だけで、後ろに並んだ Track が始まらないようにするためです。
+- **開いた Issue の Status が Done：** 保存する作業の列は Preview として読み、Done にしません（`deck-sources/src/github.rs`）。Done は close の事実からだけ来ます。Status だけで、後ろに並んだ Track が始まらないようにするためです。
 - **看板にない Issue：** 看板に足します。Track の列で足し、「見送り」ラベルの Issue は足しません（`board_sync/triage.rs`）。
 - **送れないとき：** 間隔を倍に延ばして再試行し、12 回で諦めます。諦めた待ちは取得元の状態に「再試行をやめた」と出し、最後の失敗から 1 日たったら積み直します。もう書くことがなければ（GitHub が同じ列か Done、Track をアーカイブした、看板に足す必要がなくなった）消します。
 - **採用のラベル：** Deck で Track を Todo・作業中・Preview に動かすと、つないだ Issue に「採用」ラベル（看板の `adopted_label`）を付けます。Todo から先の Track に Issue をつないだときも付けます。Todo から先の Track を Idea へ戻すと外します。もとから Idea の Track、Status の書き直し、看板への追加、Done への移動ではラベルに触りません。GitHub で人が付けたラベル（復旧の手がかり）を消さないためです。PR には付けません。ラベルは列と同じ待ちで、列のあとに送ります。ラベルを書けなくても列は写し、ラベルだけを再試行します（取得元の状態に「採用のラベルを書けない」と出ます）。待ちを積み直すときもラベルの指示は引き継ぎ、諦めた待ちは GitHub が同じ列でも 1 日おいて積み直します。前の版の Deck へ戻して積み直した待ちは、ラベルの指示を持ちません。
 - **書き込みを止めているとき**（`github_projects_write` が `false`）：何も書かず、書き直しも積みません。Status を読むだけです。
+
+### 画面と bot に出す列（`service/work_column.rs`、#775）
+
+Issue ごとの列（検索、Issue の詳細、bot のカード、`deck_state` の `works[].column`、進捗）も、看板の Status ではなく Track の列で出します。閉じた Issue は Track の列によらず Done、Track のない Issue としまった Track の Issue は Idea です。保存している作業の値は看板の Status の写しのままで、外へ出すときだけ置き換えます。そのため、書き込みを止めて Status が古いまま残っても、画面と bot は今の列を出します。開いた Issue でも Track が Done なら Done で出すので、`include_done` を付けない `deck_state` には Track と一緒に出ません。
 
 ## 復旧（GitHub から手で取り込む）
 

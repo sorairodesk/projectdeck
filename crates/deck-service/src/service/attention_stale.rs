@@ -7,9 +7,10 @@
 //!
 //! # 閉じるもの
 //!
-//! 「作業が終わった」は、紐づく Track がすべて、判断待ちを開いたあとに Done になった・しまわれた・企画から
-//! 外したリポジトリだけをつないでいる（これから先、状態が新しくならない）、のどれかであること（[`Over`]）。
-//! セッションに返す答えと CI の直しでは、Done でも開いた PR が残っていれば、終わったことにしない。
+//! 「作業が終わった」は、紐づく Track がすべて、判断待ちを開いたあとに Done になったか、しまわれたこと
+//! （[`Over`]）。セッションに返す答えと CI の直しでは、Done でも開いた PR が残っていれば、終わったことにしない。
+//! リポジトリが企画の設定にないことは、終わった理由にしない。外したのか、名前を変えたのか、書き間違えたのかを
+//! 見分けられず、閉じたものは設定を直しても戻らないため。
 //!
 //! | 判断待ち | 閉じるとき |
 //! |---|---|
@@ -88,29 +89,11 @@ impl std::ops::Deref for Look<'_> {
     }
 }
 
-/// リポジトリが企画から外れているか。外れたリポジトリの Issue と PR はもう取得しないので、保存に残る状態は
-/// 古いまま変わらない。別の企画へ移したリポジトリは、そちらの取得で新しくなるので外れたことにしない。企画か
-/// リポジトリの一覧が分からなければ `false`。
-pub(super) fn repo_left(state: &StoredState, project: &ProjectId, repo: &RepoRef) -> bool {
-    state
-        .projects
-        .iter()
-        .find(|p| &p.id == project)
-        .is_some_and(|p| !p.repos.is_empty())
-        && !state
-            .projects
-            .iter()
-            .flat_map(|p| &p.repos)
-            .any(|own| same_repo(own, repo))
-}
-
 /// Track の作業が終わっている理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Over {
     Done,
     Archived,
-    /// つないだ Issue と PR が、どれも企画から外したリポジトリのもの。
-    RepoLeft,
 }
 
 impl Over {
@@ -118,7 +101,6 @@ impl Over {
         match self {
             Over::Done => "Track が Done になった",
             Over::Archived => "Track がしまわれた",
-            Over::RepoLeft => "企画から外したリポジトリの作業",
         }
     }
 }
@@ -130,17 +112,10 @@ fn track_over(state: &Look<'_>, track: &Track, since: Timestamp) -> Option<Over>
     if track.archived_at.is_some() {
         return Some(Over::Archived);
     }
-    if track.column == Column::Done {
-        return (track.updated_at >= since && (state.was_open)(&track.id, since))
-            .then_some(Over::Done);
-    }
-    let mut items = track
-        .links
-        .iter()
-        .filter_map(|link| link.item.github())
-        .peekable();
-    (items.peek().is_some() && items.all(|item| repo_left(state, &track.project, item.repo())))
-        .then_some(Over::RepoLeft)
+    (track.column == Column::Done
+        && track.updated_at >= since
+        && (state.was_open)(&track.id, since))
+    .then_some(Over::Done)
 }
 
 /// ID の Track の作業が終わっているか。保存の一覧はしまった Track を含まないので、ないものはしまわれている。
@@ -151,19 +126,16 @@ fn track_id_over(state: &Look<'_>, id: &TrackId, since: Timestamp) -> Option<Ove
     }
 }
 
-/// Track に開いた PR（Draft を含む）があるか。企画から外したリポジトリの PR は、保存の状態が開いたまま
-/// 変わらないので数えない。
+/// Track に開いた PR（Draft を含む）があるか。つないだ PR は、別の企画のリポジトリのものも数える。
 fn has_open_pr(state: &StoredState, track: &Track) -> bool {
     let prs = track_prs(track, state);
     state.works.iter().any(|w| {
-        w.work.project == track.project
-            && w.pr.as_ref().is_some_and(|pr| {
-                matches!(pr.state, PrState::Open | PrState::Draft)
-                    && prs.iter().any(|item| {
-                        item.number().0 == pr.number && same_repo(item.repo(), &w.work.repo)
-                    })
-            })
-            && !repo_left(state, &track.project, &w.work.repo)
+        w.pr.as_ref().is_some_and(|pr| {
+            matches!(pr.state, PrState::Open | PrState::Draft)
+                && prs.iter().any(|item| {
+                    item.number().0 == pr.number && same_repo(item.repo(), &w.work.repo)
+                })
+        })
     })
 }
 
@@ -191,9 +163,6 @@ fn session_work_over(state: &Look<'_>, session: &SessionId, since: Timestamp) ->
 
 /// 作業（Issue）をつないだ Track が、すべて終わっているか。
 fn work_over(state: &Look<'_>, work: &WorkRef, since: Timestamp) -> Option<Over> {
-    if repo_left(state, &work.project, &work.repo) {
-        return Some(Over::RepoLeft);
-    }
     let mut over = None;
     for track in state.tracks.iter().filter(|t| t.project == work.project) {
         let linked = track.links.iter().any(|link| {
@@ -318,10 +287,8 @@ fn stale_reason(state: &Look<'_>, item: &AttentionItem, now: Timestamp) -> Optio
     } else if is_dot_write(id) {
         write_reason(state, item)
     } else if super::is_cloud_ask(id) {
-        // 企画から外したリポジトリでも、クラウドの作業は続けられるので、Done とおしまいだけを見る。
         cloud_asker(id)
             .and_then(|track| track_id_over(state, &track, item.created_at))
-            .filter(|over| *over != Over::RepoLeft)
             .map(Over::reason)
     } else if worktree_hooks::is_hook_ask(id) {
         session_reason(state, item)
@@ -579,6 +546,19 @@ mod tests {
         item
     }
 
+    /// Track `a` の作業を始める頼み。
+    fn start_a() -> DotWrite {
+        DotWrite::StartSession {
+            track: TrackId("a".into()),
+            work: work_ref(1),
+            prompt: "x".into(),
+            model: None,
+            effort: None,
+            lanes: None,
+            host: None,
+        }
+    }
+
     /// 作業中の Track `a`（#1）と、前の実行で止まった作業セッション `s`。
     fn stopped() -> StoredState {
         StoredState {
@@ -674,10 +654,17 @@ mod tests {
         assert_eq!(reason(&state, &item), None);
         state.works = vec![work(1, 10, PrState::Merged)];
         assert!(reason(&state, &item).is_some());
-        // 外したリポジトリの PR は、開いたまま変わらないので数えない。
+        // 名前を変えたリポジトリの PR や、つないだ別の企画の PR が開いていても同じ。
         state.works = vec![work(1, 10, PrState::Open)];
         state.projects = vec![project(&["new"])];
-        assert!(reason(&state, &item).is_some());
+        assert_eq!(reason(&state, &item), None);
+        state.projects = vec![project(&["r"])];
+        state.works[0].work.project = ProjectId("q".into());
+        state.tracks[0].links.push(TrackLink {
+            item: TrackItem::Pr(GitHubItem::new(repo("r"), IssueNumber(10))),
+            origin: LinkOrigin::Manual,
+        });
+        assert_eq!(reason(&state, &item), None);
 
         // しまった Track は、保存の一覧に出ない。
         let mut state = stopped();
@@ -702,27 +689,19 @@ mod tests {
         assert!(reason(&state, &item).is_some());
     }
 
+    /// 企画の `repos` にないリポジトリは、外したのか、名前を変えたのか、書き間違えたのかを見分けられない。
     #[test]
-    fn a_track_that_only_links_repositories_the_project_dropped_is_over() {
-        let item = ask(RESTART, Some("s"));
+    fn renaming_a_repository_keeps_the_asks_that_still_need_an_answer() {
         let mut state = stopped();
         state.projects = vec![project(&["new"])];
-        assert!(reason(&state, &item).unwrap().contains("外したリポジトリ"));
-        // 別の企画へ移しただけのリポジトリは、そちらの取得で新しくなり続ける。
-        let mut other = project(&["R"]);
-        other.id = ProjectId("q".into());
-        state.projects.push(other);
-        assert_eq!(reason(&state, &item), None);
-        state.projects.pop();
-        // 今のリポジトリの Issue も1つつないでいれば、終わったことにしない。
-        state.tracks[0].links.push(issue("NEW", 5));
-        assert_eq!(reason(&state, &item), None);
-        // リポジトリの一覧が分からない企画では決めない。
-        state.tracks[0].links.pop();
-        state.projects = vec![project(&[])];
-        assert_eq!(reason(&state, &item), None);
-        state.projects.clear();
-        assert_eq!(reason(&state, &item), None);
+        for id in [RESTART, "worktree-hook:s:abc"] {
+            assert_eq!(reason(&state, &ask(id, Some("s"))), None, "{id}");
+        }
+        let mut stopped_fix = ask("fix-loop:o/r#7:abc", None);
+        stopped_fix.work = Some(work_ref(1));
+        assert_eq!(reason(&state, &stopped_fix), None);
+        // 手元の clone の設定は別にあるので、作業を始める承認も、許可すれば行えることがある。
+        assert_eq!(reason(&state, &write_ask(&start_a())), None);
     }
 
     #[test]
@@ -820,11 +799,9 @@ mod tests {
         state.works = vec![work(1, 7, PrState::Open)];
         assert_eq!(reason(&state, &item), None, "PR が開いていれば続きを選べる");
         state.works.clear();
-        // Track のない作業は決めない。企画から外したリポジトリの作業は閉じる。
+        // Track のない作業は決めない。
         state.tracks.clear();
         assert_eq!(reason(&state, &item), None);
-        state.projects = vec![project(&["new"])];
-        assert!(reason(&state, &item).unwrap().contains("外したリポジトリ"));
     }
 
     #[test]
@@ -836,15 +813,7 @@ mod tests {
 
     #[test]
     fn a_write_waiting_for_approval_closes_once_it_can_no_longer_be_done() {
-        let start = write_ask(&DotWrite::StartSession {
-            track: TrackId("a".into()),
-            work: work_ref(1),
-            prompt: "x".into(),
-            model: None,
-            effort: None,
-            lanes: None,
-            host: None,
-        });
+        let start = write_ask(&start_a());
         let mut state = stopped();
         assert_eq!(reason(&state, &start), None);
         state.tracks[0].column = Column::Done;
