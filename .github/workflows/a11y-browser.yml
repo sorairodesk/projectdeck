@@ -127,6 +127,19 @@ jobs:
           done
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/keyboard.mjs target/a11y-web http://127.0.0.1:18769
+      # 「アプリを見る」で要素を選ぶ流れ（#102）も、同じビルドで通す（preview.mjs）。
+      - name: アプリの要素を選んでソースを見る
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && steps.web.outcome == 'success' && steps.tools.outcome == 'success' }}
+        run: |
+          target/debug/examples/dev_server --sample 127.0.0.1:18770 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18770/v2/state && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/preview.mjs target/a11y-web http://127.0.0.1:18770
       - name: 結果を保存
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
