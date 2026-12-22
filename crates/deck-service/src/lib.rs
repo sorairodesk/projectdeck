@@ -46,6 +46,7 @@ mod perf;
 mod progress;
 mod redact;
 mod service;
+mod terminal;
 mod tunnel;
 mod view;
 mod web;
