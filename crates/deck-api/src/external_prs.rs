@@ -3,10 +3,10 @@
 //!
 //! 公開のリポジトリでは誰でも fork から PR を出せる。**題・作者・ブランチの名前は外の人が書ける文字なので、
 //! エージェントに渡さない。** このためルートを [`crate::Route`] に入れず、MCP（統括 bot・Duet・窓口）の
-//! 道具も、作業セッションが使える `deck-cli` のコマンドも作らない。画面を作るときは飾りのない文字として出す。
+//! 道具も、作業セッションが使える `deck-cli` のコマンドも作らない。画面は飾りのない文字として出す。
 //!
 //! 読むだけの口で、取り込む操作は今ある [`crate::MergeQueueRoute::EnqueuePr`] と Track の API を使う。
-//! 使うのは Web の画面だけの見込みなので（画面はまだない）、Swift に書き出さない（typeshare なし）。
+//! 使うのは Web の看板だけなので、Swift に書き出さない（typeshare なし）。
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,8 @@ pub struct ExternalPrList {
 pub struct ExternalPrRepo {
     pub project: ProjectId,
     pub repo: RepoRef,
+    /// マージキューの merge 先のブランチ。これと違うブランチ向けの PR は、利用者でもキューに入れられない。
+    pub queue_base: String,
     /// `prs` を GitHub から読んだ時刻。まだ一度も読めていなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched_at: Option<Timestamp>,
@@ -87,6 +89,7 @@ mod tests {
                 owner: "o".into(),
                 name: "r".into(),
             },
+            queue_base: "develop".into(),
             fetched_at: None,
             prs: Vec::new(),
             more: false,
@@ -95,6 +98,7 @@ mod tests {
         let json = serde_json::json!({
             "project": "p",
             "repo": { "owner": "o", "name": "r" },
+            "queue_base": "develop",
             "prs": [],
             "more": false,
             "error": "読めない",

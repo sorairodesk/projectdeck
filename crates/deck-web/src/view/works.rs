@@ -17,6 +17,7 @@ use crate::pulse::{PulseKind, PulseLine};
 use crate::route;
 use crate::sync::Shared;
 use crate::view::bot_pane::BotPane;
+use crate::view::external_prs::ExternalPrBand;
 use crate::view::gestures;
 use crate::view::icons::{back_icon, bot_icon};
 use crate::view::idea_consult::{IdeaConsultButton, show_returned_card};
@@ -216,6 +217,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
             <PrReviewBand shared=shared project=dot_project.clone() />
             <MergeQueueBand shared=shared project=dot_project.clone() />
             <OutsideIssueBand shared=shared project=dot_project.clone() />
+            <ExternalPrBand shared=shared project=dot_project.clone() />
             <div
                 class="board"
                 role=move || (!narrow.get()).then_some("list")

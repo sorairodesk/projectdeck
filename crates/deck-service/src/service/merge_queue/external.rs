@@ -134,7 +134,8 @@ impl Service {
         let mut configs: Vec<&QueueRepo> = Vec::new();
         for config in &queue.repos {
             let wanted = query.project.as_ref().is_none_or(|p| p == &config.project);
-            // 同じ企画に、merge 先だけが違う設定が並ぶことがある。
+            // 同じ企画に、merge 先だけが違う設定が並ぶことがある。キューに入れるときに使う設定（[`Service::queue_config`]）
+            // と同じく、先のものを使う。
             let seen = configs
                 .iter()
                 .any(|c| c.project == config.project && same_repo(&c.repo, &config.repo));
@@ -164,6 +165,7 @@ impl Service {
                 ExternalPrRepo {
                     project: config.project.clone(),
                     repo: config.repo.clone(),
+                    queue_base: config.base.clone(),
                     fetched_at: list.fetched_at,
                     prs,
                     more: list.prs.len() >= deck_sources::OPEN_PRS_MAX,
