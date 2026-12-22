@@ -829,15 +829,45 @@ public enum AttentionAnswer: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 権限の確認で選べる答え。
+/// 
+/// 前の版のクライアント（Swift のアプリ）が応答の全体を読めなくなるので、値は減らさず、足すときは
+/// クライアントを先に合わせる。
+public enum ApprovalChoice: String, Codable, Sendable, Equatable, Hashable {
+	/// 今回だけ許可する。
+	case allowOnce = "allow_once"
+	/// 断る。エージェントは続ける。
+	case deny
+	/// 断って、今のターンを止める。
+	case cancel
+}
+
+/// 答えに添える、見ていた版と選んだ答え（[`crate::AnswerRequest::approval`]）。
+/// `generation` と `fingerprint` は [`ApprovalOffer`] の値をそのまま返す。
+public struct ApprovalRef: Codable, Sendable, Equatable, Hashable {
+	public let generation: String
+	public let fingerprint: String
+	public let choice: ApprovalChoice
+
+	public init(generation: String, fingerprint: String, choice: ApprovalChoice) {
+		self.generation = generation
+		self.fingerprint = fingerprint
+		self.choice = choice
+	}
+}
+
 /// 判断待ちに答える（`POST /v2/attention/{attention}/answer`）。応答は更新後の [`AttentionItem`]。
 public struct AnswerRequest: Codable, Sendable, Equatable, Hashable {
 	public let answer: AttentionAnswer
 	/// 電車の中などで再送しても、二重に答えないための鍵。
 	public let idempotency_key: IdempotencyKey
+	/// 見ていた版と選んだ答え。[`PermissionRequest::approval`] のある確認に答えるときだけ添える。
+	public let approval: ApprovalRef?
 
-	public init(answer: AttentionAnswer, idempotency_key: IdempotencyKey) {
+	public init(answer: AttentionAnswer, idempotency_key: IdempotencyKey, approval: ApprovalRef?) {
 		self.answer = answer
 		self.idempotency_key = idempotency_key
+		self.approval = approval
 	}
 }
 
@@ -884,11 +914,58 @@ public struct ApiError: Codable, Sendable, Equatable, Hashable {
 	/// 断られたあとに利用者ができること。画面はこれでボタンを出し分ける（文の中身で見分けない）。
 	/// 分からないとき・特にないときは省く。前の版のサービスの応答にもない。
 	public let hint: ApiErrorHint?
+	/// 許可の答えや起動を断った理由の名前（[`crate::approval_kinds`]、#90）。`kind` と `hint` より細かい。
+	/// ない応答と、知らない名前は、今までどおり `kind` と `hint` で扱う。
+	public let approval_kind: String?
 
-	public init(kind: ApiErrorKind, message: String, hint: ApiErrorHint?) {
+	public init(kind: ApiErrorKind, message: String, hint: ApiErrorHint?, approval_kind: String?) {
 		self.kind = kind
 		self.message = message
 		self.hint = hint
+		self.approval_kind = approval_kind
+	}
+}
+
+/// [`ApprovalDelivery`] の段階。値を足すときの決まりは [`ApprovalChoice`] と同じ。
+public enum ApprovalDeliveryState: String, Codable, Sendable, Equatable, Hashable {
+	/// 渡している途中。
+	case pending
+	/// エージェントに渡した。実行したかは別。
+	case written
+	/// 渡していない。
+	case notSent = "not_sent"
+	/// 渡ったか分からない。操作が途中まで行われた可能性がある。
+	case unknown
+}
+
+/// 確定した答えを、エージェントに渡せたか。
+public struct ApprovalDelivery: Codable, Sendable, Equatable, Hashable {
+	public let state: ApprovalDeliveryState
+	/// 渡していない・分からない理由の名前。画面の文ではない。
+	public let reason: String?
+
+	public init(state: ApprovalDeliveryState, reason: String?) {
+		self.state = state
+		self.reason = reason
+	}
+}
+
+/// 権限の確認に添える、今の版と選べる答え（[`crate::PermissionRequest::approval`]）。
+public struct ApprovalOffer: Codable, Sendable, Equatable, Hashable {
+	/// 確認を出した実行の世代。起動し直すと変わる。
+	public let generation: String
+	/// 見せている内容の指紋。
+	public let fingerprint: String
+	/// 選べる答え。ここにないものは出さず、送っても断られる。
+	public let choices: [ApprovalChoice]
+	/// 答えをエージェントに渡せたか。答える前は省く。
+	public let delivery: ApprovalDelivery?
+
+	public init(generation: String, fingerprint: String, choices: [ApprovalChoice], delivery: ApprovalDelivery?) {
+		self.generation = generation
+		self.fingerprint = fingerprint
+		self.choices = choices
+		self.delivery = delivery
 	}
 }
 
@@ -1108,8 +1185,11 @@ public struct PermissionRequest: Codable, Sendable, Equatable, Hashable {
 	public let truncation: Truncation?
 	/// 作業フォルダの外への書き込みなどで止められたパス。
 	public let blocked_path: String?
+	/// 版を確かめて答える確認の、今の版と選べる答え（#90）。ある確認には [`AnswerRequest::approval`] を
+	/// 添えて答える。Claude の確認と、前の版のサービスにはない。
+	public let approval: ApprovalOffer?
 
-	public init(request_id: String, tool_name: String, tool_use_id: String?, block_id: BlockId?, input_preview: String, truncation: Truncation?, blocked_path: String?) {
+	public init(request_id: String, tool_name: String, tool_use_id: String?, block_id: BlockId?, input_preview: String, truncation: Truncation?, blocked_path: String?, approval: ApprovalOffer?) {
 		self.request_id = request_id
 		self.tool_name = tool_name
 		self.tool_use_id = tool_use_id
@@ -1117,6 +1197,7 @@ public struct PermissionRequest: Codable, Sendable, Equatable, Hashable {
 		self.input_preview = input_preview
 		self.truncation = truncation
 		self.blocked_path = blocked_path
+		self.approval = approval
 	}
 }
 

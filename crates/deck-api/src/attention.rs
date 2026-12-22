@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::{
-    AttentionId, BlockId, IdempotencyKey, ReversalPlan, RiskTier, SessionId, Timestamp, Truncation,
-    WorkRef,
+    ApprovalOffer, ApprovalRef, AttentionId, BlockId, IdempotencyKey, ReversalPlan, RiskTier,
+    SessionId, Timestamp, Truncation, WorkRef,
 };
 
 #[typeshare]
@@ -92,6 +92,10 @@ pub struct PermissionRequest {
     /// 作業フォルダの外への書き込みなどで止められたパス。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_path: Option<String>,
+    /// 版を確かめて答える確認の、今の版と選べる答え（#90）。ある確認には [`AnswerRequest::approval`] を
+    /// 添えて答える。Claude の確認と、前の版のサービスにはない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalOffer>,
 }
 
 impl PermissionRequest {
@@ -443,6 +447,9 @@ pub struct AnswerRequest {
     pub answer: AttentionAnswer,
     /// 電車の中などで再送しても、二重に答えないための鍵。
     pub idempotency_key: IdempotencyKey,
+    /// 見ていた版と選んだ答え。[`PermissionRequest::approval`] のある確認に答えるときだけ添える。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalRef>,
 }
 
 /// 判断待ちが閉じた出来事の中身。

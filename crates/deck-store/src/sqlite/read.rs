@@ -907,6 +907,7 @@ fn opened_attention(c: &Connection, rev: Rev) -> Result<AttentionItem, StoreErro
                         "permission_total_bytes",
                     )?,
                     blocked_path: row.get("permission_blocked_path")?,
+                    approval: None,
                 }),
                 None => None,
             };

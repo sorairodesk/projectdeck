@@ -525,6 +525,7 @@ async fn answers_from_the_screen_and_the_gateway_at_once_close_it_once() {
                 edits: None,
             }),
             idempotency_key: key(&format!("web-{round}")),
+            approval: None,
         };
         let request = Request::post(format!("/v2/attention/{id}/answer"))
             .header(header::CONTENT_TYPE, "application/json")

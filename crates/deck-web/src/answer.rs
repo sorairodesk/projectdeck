@@ -282,6 +282,16 @@ pub fn needs_rollback(error: &ClientError) -> bool {
     matches!(error, ClientError::Api(error) if error.hint == Some(ApiErrorHint::RollbackNeeded))
 }
 
+/// 確認の中身が変わったので、答え直してもらう断りか（`approval_validation_conflict`、#90）。自動では
+/// 送り直さず、同じ答えをもう一度押しても新しい要求にする。
+pub fn asks_fresh_answer(error: &ClientError) -> bool {
+    matches!(error, ClientError::Api(error) if error.asks_fresh_answer())
+}
+
+/// [`asks_fresh_answer`] のときに出す文。新しい中身は、出来事のストリームで届いてカードが替わる。
+pub const FRESH_ANSWER_TEXT: &str =
+    "確認の中身が変わったので、この答えは使っていません。新しい内容を見て、答え直してください。";
+
 /// 差分の見本の見出し。長くて切ったもの、一致をすべて置き換えるものはそう添える。
 pub fn diff_head(diff: &deck_api::DiffPreview) -> String {
     let mut head = diff.path.clone();
@@ -683,6 +693,7 @@ impl Holds {
         Some(AnswerRequest {
             answer: Hold::answer(index),
             idempotency_key,
+            approval: None,
         })
     }
 
@@ -1347,6 +1358,7 @@ mod tests {
             hint: None,
             kind,
             message: "失敗".into(),
+            approval_kind: None,
         })
     }
 
@@ -1464,6 +1476,7 @@ mod tests {
             input_preview: "ls".into(),
             truncation: None,
             blocked_path: None,
+            approval: None,
         });
         assert!(!answers_in_one_tap(&with_permission));
     }
@@ -1649,6 +1662,7 @@ mod tests {
             input_preview: "ls".into(),
             truncation: None,
             blocked_path: None,
+            approval: None,
         });
         assert!(shows_live_question(&permission));
         assert_eq!(row_label(&permission, "・x", 40), "どれにしますか");
@@ -1881,6 +1895,7 @@ mod tests {
             input_preview: "ls".into(),
             truncation: None,
             blocked_path: None,
+            approval: None,
         };
         assert!(can_allow(&request, None));
         request.truncation = Some(Truncation {
@@ -2123,12 +2138,41 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_approval_asks_for_a_fresh_answer_unless_it_is_closed() {
+        let refused = |kind| {
+            ClientError::Api(
+                deck_api::ApiError::new(kind, "確かめている間に変わった")
+                    .with_hint(ApiErrorHint::RetryLater)
+                    .with_approval_kind(deck_api::approval_kinds::APPROVAL_VALIDATION_CONFLICT),
+            )
+        };
+        let open = refused(ApiErrorKind::NotFetched);
+        assert!(asks_fresh_answer(&open));
+        // 自動で送り直す待ち行列には入れず、閉じた扱いにもしない
+        assert!(matches!(
+            Outcome::of(&Err::<(), _>(open)),
+            Outcome::Failed(_)
+        ));
+        // 閉じていれば（409）今までどおり閉じた扱い
+        let closed = refused(ApiErrorKind::Conflict);
+        assert!(!asks_fresh_answer(&closed));
+        assert_eq!(Outcome::of(&Err::<(), _>(closed)), Outcome::Closed);
+        // 理由の名前がない・知らない応答は今までどおり
+        assert!(!asks_fresh_answer(&api_error(ApiErrorKind::NotFetched)));
+        let unknown = deck_api::ApiError::new(ApiErrorKind::NotFetched, "x")
+            .with_approval_kind("something_new");
+        assert!(!asks_fresh_answer(&ClientError::Api(unknown)));
+        assert!(!asks_fresh_answer(&ClientError::Offline("x".into())));
+    }
+
+    #[test]
     fn a_rollback_needed_reply_turns_the_choice_into_the_same_blocked_state() {
         let rollback = || {
             ClientError::Api(deck_api::ApiError {
                 hint: Some(ApiErrorHint::RollbackNeeded),
                 kind: ApiErrorKind::Invalid,
                 message: "戻し方のない戻せない判断".into(),
+                approval_kind: None,
             })
         };
         assert!(needs_rollback(&rollback()));

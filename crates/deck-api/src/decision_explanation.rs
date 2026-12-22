@@ -483,6 +483,7 @@ impl ExplainedAnswerRequest {
             answer: AnswerRequest {
                 answer: crate::AttentionAnswer::Choice(crate::ChoiceAnswer { indexes, edits }),
                 idempotency_key,
+                approval: None,
             },
             presentation_id: presentation.presentation_id.clone(),
             reason: None,
@@ -499,6 +500,7 @@ impl ExplainedAnswerRequest {
             answer: AnswerRequest {
                 answer: crate::AttentionAnswer::Text(crate::TextAnswer { text }),
                 idempotency_key,
+                approval: None,
             },
             presentation_id: presentation.presentation_id.clone(),
             reason: None,
@@ -515,6 +517,7 @@ impl ExplainedAnswerRequest {
             answer: AnswerRequest {
                 answer: crate::AttentionAnswer::Dismiss(crate::DismissAnswer { reason: None }),
                 idempotency_key,
+                approval: None,
             },
             presentation_id: presentation.presentation_id.clone(),
             reason: Some(reason),

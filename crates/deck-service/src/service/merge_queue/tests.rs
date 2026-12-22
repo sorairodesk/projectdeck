@@ -695,6 +695,7 @@ fn an_old_promote_question_is_closed_without_moving_main() {
                     edits: None,
                 }),
                 idempotency_key: h.key(),
+                approval: None,
             },
         )
         .unwrap();
@@ -1745,6 +1746,7 @@ fn choose(h: &Harness, id: &AttentionId, index: u32) {
                     edits: None,
                 }),
                 idempotency_key: h.key(),
+                approval: None,
             },
         )
         .unwrap();

@@ -796,6 +796,7 @@ impl Service {
         let request = AnswerRequest {
             answer,
             idempotency_key: IdempotencyKey(format!("{EXPIRE_KEY_PREFIX}{}", item.id.0)),
+            approval: None,
         };
         match self.answer_attention_locked(
             runtime,

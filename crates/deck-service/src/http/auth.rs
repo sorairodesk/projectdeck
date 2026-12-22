@@ -133,6 +133,7 @@ fn unauthorized() -> Response {
         hint: None,
         kind: ApiErrorKind::Forbidden,
         message: format!("トークンが要る（ブラウザは {LOGIN_PATH} で入れる）"),
+        approval_kind: None,
     };
     let mut response = (StatusCode::UNAUTHORIZED, axum::Json(error)).into_response();
     response.headers_mut().insert(
@@ -160,6 +161,7 @@ pub(super) fn routes() -> Router<Arc<Service>> {
                 hint: None,
                 kind: ApiErrorKind::NotFound,
                 message: "トークン認証は設定していない".into(),
+                approval_kind: None,
             });
         };
         // トークンなしで呼べるので、本文は小さな上限までしか読まない。

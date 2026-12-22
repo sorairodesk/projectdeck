@@ -131,6 +131,7 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
         input_preview: "cargo run --bin migrate -- --dry-run".into(),
         truncation: None,
         blocked_path: None,
+        approval: None,
     });
     let mut decision = attention(
         "att-decision",
@@ -302,6 +303,7 @@ impl DemoClient {
             hint: None,
             kind: ApiErrorKind::NotFound,
             message: "見本にありません".into(),
+            approval_kind: None,
         })
     }
 }

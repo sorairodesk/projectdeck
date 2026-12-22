@@ -542,6 +542,7 @@ mod tests {
             input_preview: serde_json::to_string(write).unwrap(),
             truncation: None,
             blocked_path: None,
+            approval: None,
         });
         item
     }

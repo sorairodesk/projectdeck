@@ -35,6 +35,20 @@ pub struct QueuedMessage {
     pub text: String,
     /// 送るボタンを押した時刻。書き直しても変わらない。
     pub queued_at: Timestamp,
+    /// 渡そうとした発言の状態（[`queued_states`]、#90）。まだ渡していない発言と、前の版のサービスでは省く。
+    /// 知らない値は、書き直しも送り直しもできないものとして扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
+/// [`QueuedMessage::state`] の値。
+pub mod queued_states {
+    /// 渡して、受け付けの返事を待っている。書き直しも取り消しもできない。
+    pub const SENDING: &str = "sending";
+    /// 受け付けられなかった。書き直す、取り消す、もう一度送るのどれかを利用者が選ぶ。
+    pub const REJECTED: &str = "rejected";
+    /// 届いたか分からない。もう一度送ると二重に届くことがある。
+    pub const UNKNOWN: &str = "unknown";
 }
 
 /// ためている発言の一覧。
@@ -57,6 +71,8 @@ pub struct UpdateQueuedMessageRequest {
 /// - `GET` [`queue_paths::coordinator`] → [`QueuedMessageList`]。dot へ送って、まだ渡していない発言。
 /// - `PUT` [`queue_paths::message`]（[`UpdateQueuedMessageRequest`]）→ [`QueuedMessage`]。書き直す。
 /// - `DELETE` [`queue_paths::message`] → [`QueuedMessage`]（取り消した発言）。
+/// - `POST` [`queue_paths::resend`]（本文なし）→ [`QueuedMessage`]。`rejected` か `unknown` の発言を、
+///   もう一度送る（#90）。今のサービスにはまだない。
 ///
 /// 書き直しと取り消しは、もう渡したか取り消した発言には `not_found` を返す。送るのは今までどおり
 /// `POST /v2/sessions/{session}/messages` と `POST /v2/coordinators/{coordinator}/messages` で、
@@ -69,6 +85,7 @@ pub mod queue_paths {
     pub const SESSION_TEMPLATE: &str = "/v2/sessions/{session}/queue";
     pub const COORDINATOR_TEMPLATE: &str = "/v2/coordinators/{coordinator}/queue";
     pub const MESSAGE_TEMPLATE: &str = "/v2/queued-messages/{queued}";
+    pub const RESEND_TEMPLATE: &str = "/v2/queued-messages/{queued}/resend";
 
     pub fn session(id: &SessionId) -> String {
         format!("/v2/sessions/{}/queue", percent_encode(&id.0))
@@ -80,5 +97,36 @@ pub mod queue_paths {
 
     pub fn message(id: &QueuedMessageId) -> String {
         format!("/v2/queued-messages/{}", percent_encode(&id.0))
+    }
+
+    pub fn resend(id: &QueuedMessageId) -> String {
+        format!("/v2/queued-messages/{}/resend", percent_encode(&id.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_waiting_message_keeps_the_shape_older_clients_read() {
+        let old = r#"{"id":"q1","text":"続けて","queued_at":"2026-12-01T09:30:00Z"}"#;
+        let waiting: QueuedMessage = serde_json::from_str(old).unwrap();
+        assert_eq!(waiting.state, None);
+        assert_eq!(serde_json::to_string(&waiting).unwrap(), old);
+
+        let unknown = QueuedMessage {
+            state: Some(queued_states::UNKNOWN.into()),
+            ..waiting
+        };
+        assert_eq!(
+            serde_json::to_value(&unknown).unwrap()["state"],
+            queued_states::UNKNOWN
+        );
+        let id = QueuedMessageId("a/b".into());
+        assert_eq!(
+            queue_paths::resend(&id),
+            format!("{}/resend", queue_paths::message(&id))
+        );
     }
 }

@@ -455,6 +455,7 @@ pub(crate) fn api_error(kind: ApiErrorKind, message: impl Into<String>) -> ApiEr
         hint: None,
         kind,
         message: shown,
+        approval_kind: None,
     }
 }
 

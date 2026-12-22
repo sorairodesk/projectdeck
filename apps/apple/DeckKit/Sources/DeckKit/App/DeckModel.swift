@@ -597,7 +597,7 @@ public final class DeckModel {
             return true
         }
         do {
-            let updated = try await client.answer(item.id, AnswerRequest(answer: answer, idempotency_key: key))
+            let updated = try await client.answer(item.id, AnswerRequest(answer: answer, idempotency_key: key, approval: nil))
             state?.removeAttention(item.id)
             rollbackRefused.remove(item.id)
             remember(updated)
@@ -618,6 +618,12 @@ public final class DeckModel {
             pendingKeys[operation] = nil
             rollbackRefused.insert(item.id)
             return false
+        } catch let error where ApprovalRefusal.asksFreshAnswer(error) {
+            // 前の中身に答えた鍵は使い回さない。カードを取り直して、答え直してもらう。
+            pendingKeys[operation] = nil
+            await refresh()
+            notice = ApprovalRefusal.freshAnswerText
+            return false
         } catch {
             notice = Self.describe(error)
             return false
@@ -635,7 +641,7 @@ public final class DeckModel {
             let outcome: QueuedAnswerOutcome
             do {
                 let updated = try await client.answer(
-                    next.attention, AnswerRequest(answer: next.answer, idempotency_key: next.key))
+                    next.attention, AnswerRequest(answer: next.answer, idempotency_key: next.key, approval: nil))
                 state?.removeAttention(next.attention)
                 rollbackRefused.remove(next.attention)
                 remember(updated)
@@ -750,7 +756,7 @@ public final class DeckModel {
                 do {
                     let updated = try await client.answer(
                         target.id,
-                        AnswerRequest(answer: forwarded, idempotency_key: DeckAPIClient.newIdempotencyKey()))
+                        AnswerRequest(answer: forwarded, idempotency_key: DeckAPIClient.newIdempotencyKey(), approval: nil))
                     state?.removeAttention(target.id)
                     remember(updated)
                     report.sent += 1

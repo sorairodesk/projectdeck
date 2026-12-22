@@ -227,13 +227,14 @@ fn answer(
                     hint: None,
                     kind: ApiErrorKind::Forbidden,
                     message: text.clone(),
+                    approval_kind: None,
                 }),
                 (None, Caller::Dot(coordinator)) => call(service, coordinator, name, arguments),
                 (None, Caller::Duet) => duet_call(service, name, arguments, None),
             };
             let (text, is_error) = match result {
                 Ok(value) => (value.to_string(), false),
-                Err(error) => (error.message, true),
+                Err(error) => (error.text(), true),
             };
             // 呼び出しの履歴（`crate::mcp_calls`、#244）。引数は要約し、返却は文字数だけを残す。
             service.mcp_calls.record(
@@ -669,6 +670,7 @@ fn invalid_argument(message: &str) -> ApiError {
         hint: None,
         kind: ApiErrorKind::Invalid,
         message: message.into(),
+        approval_kind: None,
     }
 }
 
@@ -726,6 +728,7 @@ pub(crate) fn duet_call(
             hint: None,
             kind: ApiErrorKind::NotFound,
             message: format!("{name} というツールはない"),
+            approval_kind: None,
         }),
     }
 }
@@ -865,6 +868,7 @@ fn call(
                     hint: None,
                     kind: ApiErrorKind::Invalid,
                     message: "session を指定する".into(),
+                    approval_kind: None,
                 })?;
             let number = |key: &str| arguments[key].as_u64().and_then(|n| u32::try_from(n).ok());
             service.dot_read_session(
@@ -911,6 +915,7 @@ fn call(
             hint: None,
             kind: ApiErrorKind::NotFound,
             message: format!("{name} というツールはない"),
+            approval_kind: None,
         }),
     }
 }
@@ -925,6 +930,7 @@ fn suggestions_summary(
         hint: None,
         kind: ApiErrorKind::Internal,
         message: error.to_string(),
+        approval_kind: None,
     })
 }
 
@@ -938,6 +944,7 @@ fn hosts_summary(service: &Arc<Service>, options: &StateOptions) -> Result<Value
         hint: None,
         kind: ApiErrorKind::Internal,
         message: error.to_string(),
+        approval_kind: None,
     })
 }
 
@@ -951,6 +958,7 @@ fn work_tool(
         hint: None,
         kind: ApiErrorKind::Invalid,
         message: "project、repo（owner/name）、issue を指定する".into(),
+        approval_kind: None,
     };
     let project = ProjectId(arguments["project"].as_str().ok_or_else(invalid)?.into());
     let (owner, repo) = arguments["repo"]
@@ -966,6 +974,7 @@ fn work_tool(
             hint: None,
             kind: ApiErrorKind::Forbidden,
             message: "受け持ちの企画ではない".into(),
+            approval_kind: None,
         });
     }
     let work = WorkRef {
@@ -985,6 +994,7 @@ fn work_tool(
             kind: ApiErrorKind::Forbidden,
             message: "外の人が書いた Issue で、利用者がまだ Track に取り込んでいないので読めない"
                 .into(),
+            approval_kind: None,
         });
     }
     let detail = service.work_detail(&work, Detail::Full)?;

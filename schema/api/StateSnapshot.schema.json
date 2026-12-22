@@ -259,12 +259,113 @@
       ],
       "type": "object"
     },
+    "ApprovalChoice": {
+      "description": "権限の確認で選べる答え。\n\n前の版のクライアント（Swift のアプリ）が応答の全体を読めなくなるので、値は減らさず、足すときは\nクライアントを先に合わせる。",
+      "oneOf": [
+        {
+          "const": "allow_once",
+          "description": "今回だけ許可する。",
+          "type": "string"
+        },
+        {
+          "const": "deny",
+          "description": "断る。エージェントは続ける。",
+          "type": "string"
+        },
+        {
+          "const": "cancel",
+          "description": "断って、今のターンを止める。",
+          "type": "string"
+        }
+      ]
+    },
+    "ApprovalDelivery": {
+      "description": "確定した答えを、エージェントに渡せたか。",
+      "properties": {
+        "reason": {
+          "description": "渡していない・分からない理由の名前。画面の文ではない。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/ApprovalDeliveryState"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "ApprovalDeliveryState": {
+      "description": "[`ApprovalDelivery`] の段階。値を足すときの決まりは [`ApprovalChoice`] と同じ。",
+      "oneOf": [
+        {
+          "const": "pending",
+          "description": "渡している途中。",
+          "type": "string"
+        },
+        {
+          "const": "written",
+          "description": "エージェントに渡した。実行したかは別。",
+          "type": "string"
+        },
+        {
+          "const": "not_sent",
+          "description": "渡していない。",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "渡ったか分からない。操作が途中まで行われた可能性がある。",
+          "type": "string"
+        }
+      ]
+    },
     "ApprovalMode": {
       "enum": [
         "auto",
         "manual"
       ],
       "type": "string"
+    },
+    "ApprovalOffer": {
+      "description": "権限の確認に添える、今の版と選べる答え（[`crate::PermissionRequest::approval`]）。",
+      "properties": {
+        "choices": {
+          "description": "選べる答え。ここにないものは出さず、送っても断られる。",
+          "items": {
+            "$ref": "#/$defs/ApprovalChoice"
+          },
+          "type": "array"
+        },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "答えをエージェントに渡せたか。答える前は省く。"
+        },
+        "fingerprint": {
+          "description": "見せている内容の指紋。",
+          "type": "string"
+        },
+        "generation": {
+          "description": "確認を出した実行の世代。起動し直すと変わる。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "generation",
+        "fingerprint",
+        "choices"
+      ],
+      "type": "object"
     },
     "AttentionAnswer": {
       "description": "判断待ちへの答え。`allow`・`deny` は `permission` の判断待ちにだけ使える。",
@@ -1812,6 +1913,17 @@
     "PermissionRequest": {
       "description": "権限の確認の中身。",
       "properties": {
+        "approval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalOffer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "版を確かめて答える確認の、今の版と選べる答え（#90）。ある確認には [`AnswerRequest::approval`] を\n添えて答える。Claude の確認と、前の版のサービスにはない。"
+        },
         "block_id": {
           "anyOf": [
             {

@@ -599,6 +599,7 @@ mod tests {
             input_preview: input.into(),
             truncation,
             blocked_path: None,
+            approval: None,
         });
         item
     }

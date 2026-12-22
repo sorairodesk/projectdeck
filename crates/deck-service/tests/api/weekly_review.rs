@@ -19,6 +19,7 @@ async fn the_week_lists_answered_and_open_decisions_without_permission_checks() 
             edits: None,
         }),
         idempotency_key: key("w"),
+        approval: None,
     };
     let response = h.post("/v2/attention/d1/answer", &request).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -147,6 +148,7 @@ async fn the_next_week_shows_what_happened_to_last_weeks_open_decisions() {
             text: "こうする".into(),
         }),
         idempotency_key: key("w"),
+        approval: None,
     };
     let response = h.post("/v2/attention/d2/answer", &request).await;
     assert_eq!(response.status(), StatusCode::OK);

@@ -25,7 +25,7 @@ final class AnswerQueueTests: XCTestCase {
     }
 
     private func apiError(_ kind: ApiErrorKind, _ status: Int) throws -> FakeTransport.Reply {
-        .status(status, try DeckJSON.encoder().encode(ApiError(kind: kind, message: "閉じています", hint: nil)))
+        .status(status, try DeckJSON.encoder().encode(ApiError(kind: kind, message: "閉じています", hint: nil, approval_kind: nil)))
     }
 
     private func model(_ transport: FakeTransport, store: AnswerQueueStore? = nil) -> DeckModel {
@@ -152,7 +152,7 @@ final class AnswerQueueTests: XCTestCase {
     }
 
     func testOutcomes() {
-        let api = { (kind: ApiErrorKind) in DeckClientError.api(ApiError(kind: kind, message: "だめ", hint: nil)) }
+        let api = { (kind: ApiErrorKind) in DeckClientError.api(ApiError(kind: kind, message: "だめ", hint: nil, approval_kind: nil)) }
         XCTAssertEqual(QueuedAnswerOutcome.of(DeckClientError.offline("x")), .retryLater)
         XCTAssertEqual(QueuedAnswerOutcome.of(DeckClientError.http(status: 503)), .retryLater)
         XCTAssertEqual(QueuedAnswerOutcome.of(DeckClientError.unauthorized), .retryLater)
@@ -160,6 +160,65 @@ final class AnswerQueueTests: XCTestCase {
         XCTAssertEqual(QueuedAnswerOutcome.of(api(.conflict)), .rejected(reason: "送る前に判断待ちが閉じていました"))
         XCTAssertEqual(QueuedAnswerOutcome.of(api(.notFound)), .rejected(reason: "判断待ちが見つかりませんでした"))
         XCTAssertEqual(QueuedAnswerOutcome.of(api(.forbidden)), .rejected(reason: "受け付けられませんでした：だめ"))
+    }
+
+    private func approvalChanged(_ kind: ApiErrorKind = .notFetched) -> ApiError {
+        ApiError(
+            kind: kind, message: "確かめている間に変わった", hint: .retryLater,
+            approval_kind: "approval_validation_conflict")
+    }
+
+    func testAChangedApprovalIsNotSentAgainOnItsOwn() async throws {
+        let fresh = QueuedAnswerOutcome.rejected(reason: ApprovalRefusal.freshAnswerText)
+        XCTAssertEqual(QueuedAnswerOutcome.of(DeckClientError.api(approvalChanged())), fresh)
+        // 閉じていれば（409）今までどおり
+        XCTAssertEqual(
+            QueuedAnswerOutcome.of(DeckClientError.api(approvalChanged(.conflict))),
+            .rejected(reason: "送る前に判断待ちが閉じていました"))
+        // 知らない理由の名前は、今までどおり種類で決める
+        XCTAssertEqual(
+            QueuedAnswerOutcome.of(
+                DeckClientError.api(
+                    ApiError(kind: .notFetched, message: "x", hint: .retryLater, approval_kind: "something_new"))),
+            .retryLater)
+
+        // 待っていた答えは外して知らせ、後ろの答えは止めない
+        let changed = FakeTransport.Reply.status(503, try DeckJSON.encoder().encode(approvalChanged()))
+        let transport = FakeTransport([
+            .failure(.notConnectedToInternet), .failure(.notConnectedToInternet), changed,
+            .status(200, try reply("att-b")),
+        ])
+        let model = model(transport)
+        let choice = AttentionAnswer.choice(ChoiceAnswer(indexes: [1], edits: nil))
+        _ = await model.answer(try item("att-a"), with: choice)
+        _ = await model.answer(try item("att-b"), with: choice)
+        let emptied = await model.sendQueuedAnswers()
+        XCTAssertTrue(emptied)
+        XCTAssertEqual(model.undeliveredAnswers.map(\.attention), ["att-a"])
+        XCTAssertEqual(model.undeliveredAnswers.map(\.reason), [ApprovalRefusal.freshAnswerText])
+    }
+
+    func testAnsweringAgainAfterAChangedApprovalUsesANewKey() async throws {
+        let changed = FakeTransport.Reply.status(503, try DeckJSON.encoder().encode(approvalChanged()))
+        let transport = FakeTransport([
+            changed, .status(200, try fixture("state_snapshot")), .status(200, try reply("att-a")),
+        ])
+        let model = model(transport)
+        let choice = AttentionAnswer.choice(ChoiceAnswer(indexes: [1], edits: nil))
+        let refused = await model.answer(try item("att-a"), with: choice)
+        XCTAssertFalse(refused)
+        XCTAssertEqual(model.notice, ApprovalRefusal.freshAnswerText)
+        XCTAssertTrue(model.answerQueue.isEmpty)
+        // カードを取り直している
+        XCTAssertNotNil(model.state)
+
+        let answered = await model.answer(try item("att-a"), with: choice)
+        XCTAssertTrue(answered)
+        let keys = try transport.requests.filter { $0.httpMethod == "POST" }.map {
+            try DeckJSON.decoder().decode(AnswerRequest.self, from: $0.httpBody!).idempotency_key
+        }
+        XCTAssertEqual(keys.count, 2)
+        XCTAssertNotEqual(keys[0], keys[1])
     }
 
     func testQueueStaysOnTheDevice() async throws {

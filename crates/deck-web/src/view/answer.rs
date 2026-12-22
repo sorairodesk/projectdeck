@@ -512,6 +512,7 @@ impl Sending {
         let request = AnswerRequest {
             answer,
             idempotency_key,
+            approval: None,
         };
         let id = self.id.get_value();
         let ask = self.ask.get_value();
@@ -532,16 +533,23 @@ impl Sending {
                     self.rollback.try_set(true);
                 }
                 Err(failure) => {
+                    let reason = if answer::asks_fresh_answer(&failure) {
+                        // 前の中身に答えた鍵は使い回さない。
+                        self.sent.try_update_value(SentAnswer::clear);
+                        answer::FRESH_ANSWER_TEXT.to_owned()
+                    } else {
+                        failure.to_string()
+                    };
                     // 送っている間に判断待ちが閉じて回答の欄が消えていると、欄の中の理由は見えない。
                     // そのときは欄の外の知らせで、届かなかったことを伝える。
                     if is_open(&id) == Some(false) {
                         show_receipt(
                             id.clone(),
-                            answer::receipt_failed_text(&ask, &failure.to_string()),
+                            answer::receipt_failed_text(&ask, &reason),
                             false,
                         );
                     }
-                    drop(self.error.try_set(Some(failure.to_string())));
+                    drop(self.error.try_set(Some(reason)));
                 }
             }
             self.busy.try_set(false);
