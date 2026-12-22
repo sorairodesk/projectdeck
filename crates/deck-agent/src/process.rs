@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::{
     AgentError, CHAT_TOOLS, COORDINATOR_MCP_TOOLS, ClaudeCodeExecutor, CliChild, CliLauncher,
     CliReader, CliWriter, Executor, LaunchSpec, ProcessExit, RemoteHost, SshKeys, StartFrom,
-    launch_push_branch, own_push_rules,
+    WORK_ASK_RULES, launch_push_branch, own_push_rules,
 };
 
 /// 普通の会話用のセッションでも読ませないファイル。`--restricted` は利用者の設定の deny を
@@ -157,6 +157,14 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
             && let Some(branch) = launch_push_branch(spec.push_branch.as_deref(), &spec.cwd)
         {
             allowed.extend(own_push_rules(&branch));
+        }
+        // 戻せない操作は、`auto` の分類器に任せず必ず聞く（#842）。`ask` は確認をすべて省くモードでも
+        // 効いてしまうので、利用者がそのモードを選んだときは渡さない。
+        if spec.role == SessionRole::Work
+            && spec.permission_mode.as_deref() != Some("bypassPermissions")
+        {
+            let settings = json!({ "permissions": { "ask": WORK_ASK_RULES.as_slice() } });
+            push("--settings", &settings.to_string());
         }
         if !allowed.is_empty() {
             push("--allowedTools", &allowed.join(","));
