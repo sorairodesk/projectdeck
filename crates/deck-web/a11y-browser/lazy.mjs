@@ -137,6 +137,12 @@ async function paletteProbe(browser, base) {
     await page.keyboard.press("Control+k");
     await page.waitForSelector('[data-ui="palette-loading"]', { timeout: 5000 });
     say(`読み込み中の枠が出る（待たせた部品 ${waited.length}）`, waited.length > 0);
+    const at = () => page.evaluate(() => `${document.activeElement?.tagName}.${document.activeElement?.className}[${document.activeElement?.getAttribute("data-ui")}] 枠 ${document.querySelectorAll('[data-ui="palette-loading"]').length}`);
+    notes.push(`すぐ: ${await at()}`);
+    await page.waitForTimeout(300);
+    notes.push(`300ms: ${await at()}`);
+    await page.waitForTimeout(700);
+    notes.push(`1s: ${await at()}`);
     say("焦点が枠へ移る", await page.evaluate(() => document.activeElement?.getAttribute("data-ui") === "palette-loading"));
     await page.keyboard.press("a");
     await page.evaluate(() => document.activeElement?.blur());
