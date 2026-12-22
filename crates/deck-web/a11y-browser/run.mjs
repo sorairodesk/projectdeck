@@ -47,13 +47,15 @@ const ROUTES = [
   { route: "#/", label: "#/ その他の欄", mobileOnly: true, after: '[data-ui="tab-item"][data-ui-key="more"]' },
 ];
 
-// 画面の見え方。配色は ?theme= で選ぶ（deck-web がこの端末の設定より先に従う）。
+// 画面の見え方。routes があれば、ROUTES の代わりにそれだけを回る。配色は ?theme= で選ぶ（deck-web がこの端末の設定より先に従う）。
 const VIEWS = [
   { name: "desktop-dark", viewport: { width: 1280, height: 900 }, theme: "dark" },
   { name: "desktop-light", viewport: { width: 1280, height: 900 }, theme: "light" },
   { name: "mobile-dark", viewport: { width: 390, height: 844 }, theme: "dark", mobile: true },
   // 高いコントラスト（#265）。色の差の約束はダークより強いので、広い画面で1通り見る
   { name: "desktop-contrast", viewport: { width: 1280, height: 900 }, theme: "contrast" },
+  // 看板・bot の欄・判断待ちを横に並べる広い画面（#384）。並ぶのは看板だけなので、ほかの画面は見ない
+  { name: "wide-dark", viewport: { width: 1760, height: 1000 }, theme: "dark", routes: [{ route: "#/projects/sample" }] },
 ];
 
 const TYPES = {
@@ -172,7 +174,7 @@ async function main() {
         reducedMotion: "reduce",
         colorScheme: view.theme === "light" ? "light" : "dark",
       });
-      for (const step of ROUTES) {
+      for (const step of view.routes ?? ROUTES) {
         if (step.mobileOnly && !view.mobile) continue;
         const label = step.label ?? step.route;
         const started = Date.now();

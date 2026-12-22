@@ -110,6 +110,13 @@ pub fn can_recommend(item: &AttentionItem, now: Timestamp) -> bool {
         && !answer::refuses_choice(item)
 }
 
+/// 同じ答えを `targets` にも送るときに、`A` で答えてよいか。戻せない判断は、送り先でもキー1つで決めない。
+pub fn can_forward(targets: &[AttentionItem], now: Timestamp) -> bool {
+    !targets
+        .iter()
+        .any(|item| answer::needs_second_press(item, now) || answer::refuses_choice(item))
+}
+
 /// 次（`forward`）か前の判断待ち。`ids` は一覧の並び、`open` は今開いている（最後に開いていた）1件、
 /// `focused` は焦点のある行。
 ///
@@ -347,6 +354,24 @@ mod tests {
         assert!(!can_recommend(
             &item(|v| v["kind"] = "permission".into()),
             now()
+        ));
+    }
+
+    #[test]
+    fn a_key_does_not_forward_the_answer_to_a_heavy_choice() {
+        let light = item(|_| {});
+        let heavy = item(|v| v["risk"] = "irreversible".into());
+        assert!(can_forward(&[], now()));
+        assert!(can_forward(&[light.clone(), light.clone()], now()));
+        assert!(!can_forward(&[light, heavy], now()));
+        // 戻せる期限は、押した時刻で見る。
+        let at = Timestamp::from_unix_secs(NOW + 60).unwrap();
+        let until = serde_json::json!({ "reversibility": "windowed", "until": at, "how": "戻す" });
+        let windowed = [item(|v| v["reversal"] = until)];
+        assert!(can_forward(&windowed, now()));
+        assert!(!can_forward(
+            &windowed,
+            Timestamp::from_unix_secs(NOW + 61).unwrap()
         ));
     }
 

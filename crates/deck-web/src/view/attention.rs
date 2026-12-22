@@ -39,7 +39,7 @@ use crate::view::markdown::markdown_view;
 use crate::view::parts::{Chip, ColumnHeading, Loading};
 use crate::view::snooze::{self as snoozing, SnoozeControl, WakeButton};
 use crate::view::time::{now, utc_offset_secs};
-use crate::{answer, browser, cards, client, route, snooze};
+use crate::{answer, attention_keys, browser, cards, client, route, snooze};
 
 /// 一覧の行に出す問いの長さの上限。行はボタンなので Markdown を描かず、記号を外した1行にする。
 const ROW_ASK_CHARS: usize = 120;
@@ -334,6 +334,7 @@ pub fn AttentionPage(
         current,
         selected,
         show_resolved,
+        merge,
     });
 
     view! {
@@ -438,10 +439,11 @@ struct PageKeys {
     current: Memo<Option<AttentionItem>>,
     selected: RwSignal<Option<AttentionId>>,
     show_resolved: RwSignal<bool>,
+    merge: Memo<Vec<MergeGroup>>,
 }
 
 /// 判断待ちの画面をキーボードで回す（#383）。焦点がこの画面の中か、どこにもないとき、この画面へ来る
-/// ときに押した行き先の並びに残っているときに受ける（ほかの欄のキーは、その欄のもの）。「回答済み」を見ている間は何もしない。
+/// ときに押した行き先の並びか右上の道具に残っているときに受ける（ほかの欄のキーは、その欄のもの）。「回答済み」を見ている間は何もしない。
 fn watch_keys(on: PageKeys) {
     let PageKeys {
         shared,
@@ -451,6 +453,7 @@ fn watch_keys(on: PageKeys) {
         current,
         selected,
         show_resolved,
+        merge,
     } = on;
     let ids = Memo::new(move |_| {
         entries.with(|e| {
@@ -495,13 +498,23 @@ fn watch_keys(on: PageKeys) {
         let list = ids.get_untracked();
         let open = selected.get_untracked();
         let item = current.get_untracked();
+        // 「似た N 件にも同じ答えを送る」を入れていて、送り先に戻せない判断があれば、A を効かせない。
+        let forwards_heavy = item.as_ref().is_some_and(|item| {
+            forward::is_on(&item.id)
+                && entries
+                    .with_untracked(|entries| {
+                        let entries = entries.as_deref().unwrap_or_default();
+                        merge.with_untracked(|groups| MergeSplit::of(item, groups, entries))
+                    })
+                    .is_some_and(|split| !attention_keys::can_forward(&split.can, now()))
+        });
         let moved = press(
             &event,
             Keys {
                 root: &page,
                 ids: &list,
                 open: open.as_ref(),
-                item: item.as_ref(),
+                item: item.as_ref().filter(|_| !forwards_heavy),
                 last: last.get_value(),
                 answer: detail.get_untracked().map(Into::into),
                 conversation: item
@@ -809,6 +822,36 @@ fn MergeCandidates(
     }
 }
 
+/// 組のほかの判断待ちを、同じ答えを送れるものと送れないもの（理由つき）に分けたもの。
+#[derive(Clone, PartialEq)]
+struct MergeSplit {
+    others: Vec<AttentionId>,
+    can: Vec<AttentionItem>,
+    cannot: Vec<(AttentionItem, &'static str)>,
+}
+
+impl MergeSplit {
+    /// `item` の組を分ける。組に入っていなければ `None`。
+    fn of(item: &AttentionItem, groups: &[MergeGroup], entries: &[Entry]) -> Option<Self> {
+        let others = attention_merge::group_of(groups, &item.id)?.others(&item.id);
+        let (mut can, mut cannot) = (Vec::new(), Vec::new());
+        for other in entries.iter().map(|e| &e.item) {
+            if !others.contains(&other.id) {
+                continue;
+            }
+            match attention_merge::can_send_together(item, other) {
+                Ok(()) => can.push(other.clone()),
+                Err(reason) => cannot.push((other.clone(), reason)),
+            }
+        }
+        Some(Self {
+            others,
+            can,
+            cannot,
+        })
+    }
+}
+
 /// 選んだ判断待ちが合流の候補に入っていれば、ほかの似た判断待ちを添える。同じ答えを送れるものがあれば、
 /// 「似た N 件にも同じ答えを送る」の切り替えを出す（既定は切）。
 #[component]
@@ -821,31 +864,12 @@ fn MergeNote(
     shared: Shared,
 ) -> impl IntoView {
     let id = item.id.clone();
-    // 組のほかの判断待ちを、同じ答えを送れるものと送れないもの（理由つき）に分ける。
     let split = {
         let item = item.clone();
         Memo::new(move |_| {
-            let others = groups.with(|groups| {
-                attention_merge::group_of(groups, &item.id).map(|group| group.others(&item.id))
-            })?;
-            let found: Vec<AttentionItem> = entries.with(|e| {
-                e.as_ref()
-                    .map(|e| {
-                        e.iter()
-                            .filter(|e| others.contains(&e.item.id))
-                            .map(|e| e.item.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            });
-            let (mut can, mut cannot) = (Vec::new(), Vec::new());
-            for other in found {
-                match attention_merge::can_send_together(&item, &other) {
-                    Ok(()) => can.push(other),
-                    Err(reason) => cannot.push((other, reason)),
-                }
-            }
-            Some((others, can, cannot))
+            groups.with(|groups| {
+                entries.with(|e| MergeSplit::of(&item, groups, e.as_deref().unwrap_or_default()))
+            })
         })
     };
     let on = RwSignal::new(forward::is_on(&id));
@@ -866,7 +890,7 @@ fn MergeNote(
             let mut plan = forward::Plan::default();
             if on.get() {
                 split.with(|s| {
-                    if let Some((_, can, cannot)) = s {
+                    if let Some(MergeSplit { can, cannot, .. }) = s {
                         plan.targets = can.clone();
                         plan.skipped = cannot.iter().map(|(other, _)| other.id.clone()).collect();
                     }
@@ -904,7 +928,11 @@ fn MergeNote(
         });
     }
     move || {
-        let (others, can, cannot) = split.get()?;
+        let MergeSplit {
+            others,
+            can,
+            cannot,
+        } = split.get()?;
         let group_reason = groups
             .with(|groups| attention_merge::group_of(groups, &id).map_or("", |group| group.reason));
         let text = format!(

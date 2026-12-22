@@ -3,9 +3,9 @@
 
 use deck_api::{AttentionId, AttentionItem};
 use leptos::prelude::*;
-use wasm_bindgen::JsCast as _;
+use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
-use web_sys::{Element, HtmlElement, HtmlTextAreaElement, KeyboardEvent};
+use web_sys::{Element, HtmlElement, HtmlInputElement, HtmlTextAreaElement, KeyboardEvent};
 
 use crate::attention_keys::{self, Act, KEYS, Place, Stroke};
 use crate::view::time::now;
@@ -16,11 +16,21 @@ const FIELDS: &str = "input, textarea, select, video, audio, iframe, [contentedi
 const CONTROLS: &str = r#"button, a, summary, [role="button"]"#;
 /// 開いている間、後ろの判断待ちのキーを止めるもの（コマンドパレット、その他の欄など）。
 const DIALOG: &str = r#"[role="dialog"]"#;
-/// 画面を移っても残る、行き先の並び（左の欄と、狭い画面の下のタブ）。ここから判断待ちの画面へ来ると、
-/// 焦点は押したリンクに残る。
-pub(super) const NAV: &str = ".deck-nav, .tab-bar";
+/// 画面を移っても残るもの（左の欄、狭い画面の下のタブ、右上の道具）。ここから判断待ちの画面へ来たり、
+/// 道具を押したりすると、焦点は押したものに残る。
+pub(super) const NAV: &str = ".deck-nav, .tab-bar, .top";
 /// 拒否の理由の欄（[`crate::view::answer`] の権限の確認）。
 const DENY_REASON: &str = r#"textarea[aria-label="拒否する理由"]"#;
+/// 答えを持っている・送っている・送り終えた印。そのあいだは、答える欄の最後のボタン（「取り下げ」「拒否」
+/// 「見送る」）が押せない（[`crate::view::answer`]、[`crate::view::explained`]）。
+const SENDING: &str = ".answer > .draft-text + .actions > button:last-child:disabled, .answer-dismiss > button:disabled";
+/// 複数選択の案。推奨の案は最初から選んであり、[`RECOMMENDED`] の札が付く。
+const CHECKS: &str = r#".answer .option[role="checkbox"]"#;
+const RECOMMENDED: &str = ".chip";
+/// 「以後も許可」のような、最初は入っていない切り替え。
+const SWITCHES: &str = r#".answer input[type="checkbox"]"#;
+/// 閉じた畳みの中（「あとで見る」）。行はあっても見えず、焦点を置けない。
+const FOLDED: &str = "details:not([open])";
 /// 「拒否」のボタン。
 const DENY: &str = r#"[data-ui="answer-deny"]"#;
 /// `R` で理由の欄へ移った印。欄を次に Tab で出るときに使う。
@@ -34,7 +44,7 @@ pub(in crate::view) struct Keys<'a> {
     pub ids: &'a [AttentionId],
     /// 今開いている（最後に開いていた）判断待ち。
     pub open: Option<&'a AttentionId>,
-    /// 今開いている判断待ちの中身。答えて消えていれば `None`。
+    /// 今開いている判断待ちの中身。答えて消えたときと、`A` を効かせないときは `None`。
     pub item: Option<&'a AttentionItem>,
     /// 開いていた1件が一覧にあった、最後の位置。
     pub last: usize,
@@ -74,7 +84,7 @@ pub(in crate::view) fn press(event: &KeyboardEvent, keys: Keys) -> Option<Move> 
         Act::Next | Act::Prev => {
             // 端で止まったときも、一覧の代わりにページが動かないようにする。
             event.prevent_default();
-            // 書きかけの答えは、別の判断待ちへ移ると消える。
+            // 書きかけの答えと変えた選択は、別の判断待ちへ移ると消える。
             if keys.answer.as_ref().is_some_and(has_draft) {
                 return None;
             }
@@ -118,6 +128,10 @@ pub(in crate::view) fn press(event: &KeyboardEvent, keys: Keys) -> Option<Move> 
         Act::Conversation => {
             // つながる会話がなくても、開いている行のボタンの元の動き（右の欄では閉じる）は起こさない。
             event.prevent_default();
+            // 答えを送り始めると「取り消す」が消えて、焦点が落ちる。取り消すつもりの Enter で画面を移らない。
+            if first(keys.root, SENDING).is_some() {
+                return None;
+            }
             let _ = window().location().set_hash(&keys.conversation?);
             None
         }
@@ -158,14 +172,20 @@ fn tab_to_deny(event: &KeyboardEvent) -> bool {
         .is_some_and(|deny| deny.focus().is_ok())
 }
 
-/// 答える欄に、書きかけの文があるか。
+/// 答える欄に、書きかけの文か、変えた選択があるか。
 pub(in crate::view) fn has_draft(answer: &Element) -> bool {
-    let Ok(fields) = answer.query_selector_all(".answer textarea") else {
-        return false;
-    };
-    (0..fields.length())
-        .filter_map(|index| fields.item(index)?.dyn_into::<HtmlTextAreaElement>().ok())
+    all::<HtmlTextAreaElement>(answer, ".answer textarea")
+        .iter()
         .any(|field| !field.value().trim().is_empty())
+        || all::<Element>(answer, CHECKS).iter().any(|check| {
+            let on = check.get_attribute("aria-checked").as_deref() == Some("true");
+            on != check
+                .query_selector(RECOMMENDED)
+                .is_ok_and(|chip| chip.is_some())
+        })
+        || all::<HtmlInputElement>(answer, SWITCHES)
+            .iter()
+            .any(HtmlInputElement::checked)
 }
 
 /// 「取り消す」（`undo`）を押すと、そのボタンは消えて焦点が落ちる。`id` の行へ戻し、続けてキーで回せるように
@@ -184,12 +204,11 @@ fn back_to_row_after(undo: HtmlElement, root: Element, id: Option<AttentionId>) 
 
 /// 上に重なる欄が出ているか。焦点が欄の外（文書の地）に落ちていても、後ろの判断待ちには答えない。
 fn dialog_is_open() -> bool {
-    let Ok(dialogs) = document().query_selector_all(DIALOG) else {
-        return false;
-    };
-    (0..dialogs.length())
-        .filter_map(|index| dialogs.item(index)?.dyn_into::<Element>().ok())
-        .any(|dialog| dialog.get_bounding_client_rect().height() > 0.0)
+    document().document_element().is_some_and(|page| {
+        all::<Element>(&page, DIALOG)
+            .iter()
+            .any(|dialog| dialog.get_bounding_client_rect().height() > 0.0)
+    })
 }
 
 /// 押したときに焦点のあった所と、それが判断待ちの行（か、その行に付いたボタン）なら、その判断待ち。
@@ -271,15 +290,21 @@ fn first(root: &Element, selector: &str) -> Option<HtmlElement> {
     root.query_selector(selector).ok()??.dyn_into().ok()
 }
 
-/// `root` の中の、`id` の判断待ちの行へ焦点を移す。`id` の行がなければ先頭の行へ。
-/// ID を CSS の選び方に埋めないよう、行を集めて比べる。
-pub(in crate::view) fn focus_row(root: &Element, id: Option<&AttentionId>) {
-    let Ok(rows) = root.query_selector_all(".attention-item") else {
-        return;
+/// `root` の中で `selector` に合う要素を、並びの順に全部。
+fn all<T: JsCast>(root: &Element, selector: &str) -> Vec<T> {
+    let Ok(found) = root.query_selector_all(selector) else {
+        return Vec::new();
     };
-    let rows = (0..rows.length())
-        .filter_map(|index| rows.item(index)?.dyn_into::<HtmlElement>().ok())
-        .collect::<Vec<_>>();
+    (0..found.length())
+        .filter_map(|index| found.item(index)?.dyn_into().ok())
+        .collect()
+}
+
+/// `root` の中の、`id` の判断待ちの行へ焦点を移す。`id` の行がないか、畳んだ「あとで見る」の中で見えなければ、
+/// 見えている先頭の行へ。ID を CSS の選び方に埋めないよう、行を集めて比べる。
+pub(in crate::view) fn focus_row(root: &Element, id: Option<&AttentionId>) {
+    let mut rows = all::<HtmlElement>(root, ".attention-item");
+    rows.retain(|row| !row.closest(FOLDED).is_ok_and(|folded| folded.is_some()));
     let row = rows
         .iter()
         .find(|row| row.get_attribute("data-ui-key").as_ref() == id.map(|id| &id.0))
@@ -302,6 +327,8 @@ pub(super) fn KeyHelp() -> impl IntoView {
                     .collect_view()}
             </ul>
             <p>"文を書いている間は効きません。右の欄では、判断待ちの行かその中に焦点があるときに使えます。"</p>
+            <p>"書きかけの答えか変えた選択があるときは、消さないように、矢印で移りません。"</p>
+            <p>"似た判断待ちにも同じ答えを送るときは、送り先に戻せない判断があれば、A は使えません。"</p>
         </details>
     }
 }

@@ -139,7 +139,7 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
     let close = Callback::new(move |()| close());
     view! {
         <Show when=move || open.get()>
-            <Suspense fallback=|| ()>
+            <Suspense fallback=move || view! { <PaletteLoading close=close /> }>
                 {Suspend::new(palette_body(
                     shared,
                     can_insert.get_untracked(),
@@ -149,6 +149,39 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
                 ))}
             </Suspense>
         </Show>
+    }
+}
+
+/// 中身の WASM を読んでいる間の枠。焦点をここへ移し、後ろの画面のキー（判断待ちの答えなど）を止める
+/// （後ろの画面は、出ている `role="dialog"` を見て止まる）。Esc と外の押下で閉じる。
+#[component]
+fn PaletteLoading(close: Callback<()>) -> impl IntoView {
+    let frame = NodeRef::<leptos::html::Div>::new();
+    Effect::new(move |_| {
+        if let Some(frame) = frame.get() {
+            let _ = frame.focus();
+        }
+    });
+    view! {
+        <div class="palette-backdrop" on:click=move |_| close.run(())></div>
+        <div
+            class="palette"
+            role="dialog"
+            aria-modal="true"
+            aria-label="コマンドパレット"
+            aria-busy="true"
+            tabindex="-1"
+            node_ref=frame
+            on:keydown=move |ev| {
+                if ev.key() == "Escape" {
+                    ev.prevent_default();
+                    close.run(());
+                }
+            }
+            data-ui="palette-loading"
+        >
+            <p class="weak palette-empty" role="status">"読み込み中…"</p>
+        </div>
     }
 }
 
