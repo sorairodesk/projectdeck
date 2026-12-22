@@ -23,7 +23,7 @@ pub(super) const NAV: &str = ".deck-nav, .tab-bar, .top";
 const DENY_REASON: &str = r#"textarea[aria-label="拒否する理由"]"#;
 /// 似た判断待ちにも同じ答えを送る切り替え（判断待ちの画面だけに出る）。
 const FORWARD: &str = r#"[data-ui="merge-forward"]"#;
-/// 答えを持っている・送っている・送り終えた印。そのあいだは、答える欄の最後のボタン（「取り下げ」「拒否」
+/// 答えを持っている・送っている（つながるのを待っている間も）・送り終えた印。そのあいだは、答える欄の最後のボタン（「取り下げ」「拒否」
 /// 「見送る」）が押せない（[`crate::view::answer`]、[`crate::view::explained`]）。
 const SENDING: &str = ".answer > .draft-text + .actions > button:last-child:disabled, .answer-dismiss > button:disabled";
 /// 複数選択の案。推奨の案は最初から選んであり、[`RECOMMENDED`] の札が付く。

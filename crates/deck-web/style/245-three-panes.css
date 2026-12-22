@@ -1,6 +1,6 @@
 /* 広い画面で、看板・bot の欄・判断待ちの3つを横に並べる（#384）。境の幅（1760px）は works.rs が見て
-   three-panes のクラスを付けるので、ここには書かない。クラスのない画面に
-   当たるのは、UI pick の欄を開いている間（up-with-panel）の規則だけ。
+   three-panes のクラスを付けるので、ここには書かない。クラスのない画面の
+   見え方を変えるのは、UI pick の欄を開いている間（up-with-panel）の規則だけ。
    判断待ちの欄の幅は --pane-asks。畳んでいる間は、開け閉めのボタンと右の間の分だけを残す */
 /* 道具は、取り直すの名前が付いた分だけ --width-tools より広い。見出しと知らせに重ならないよう、その分も空ける */
 .shell-main { --tools-room: calc(var(--width-tools) + var(--size-control) + var(--space-6)); }

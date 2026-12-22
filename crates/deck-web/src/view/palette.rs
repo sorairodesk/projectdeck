@@ -159,7 +159,7 @@ fn PaletteLoading(close: Callback<()>) -> impl IntoView {
     let frame = NodeRef::<leptos::html::Div>::new();
     Effect::new(move |_| {
         if let Some(frame) = frame.get() {
-            let _ = frame.focus();
+            focus_when_shown(frame.into());
         }
     });
     view! {
@@ -182,6 +182,17 @@ fn PaletteLoading(close: Callback<()>) -> impl IntoView {
         >
             <p class="weak palette-empty" role="status">"読み込み中…"</p>
         </div>
+    }
+}
+
+/// 焦点を移す。読み込みをまたぐと、要素が画面に付く前に呼ばれることがあり、そのときは付いてから移す。
+fn focus_when_shown(element: web_sys::HtmlElement) {
+    if element.is_connected() {
+        let _ = element.focus();
+    } else {
+        request_animation_frame(move || {
+            let _ = element.focus();
+        });
     }
 }
 
@@ -229,13 +240,7 @@ fn PaletteBody(
     // 開いたら入力欄に焦点を置く。
     Effect::new(move |_| {
         if let Some(field) = input.get() {
-            let _ = field.focus();
-            // 初めて開いたときは、読み終えた中身が画面に付く前にここへ来ることがある。付いてから移す。
-            if !field.is_connected() {
-                request_animation_frame(move || {
-                    let _ = field.focus();
-                });
-            }
+            focus_when_shown(field.into());
         }
     });
 
