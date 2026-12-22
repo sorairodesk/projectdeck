@@ -2783,3 +2783,98 @@ async fn the_checked_hold_limit_is_kept_by_put_legacy_post_and_patrol_and_is_not
     );
     assert_eq!(stored_record(&location).generation, before);
 }
+
+// ---- #272 修正（Codex 第2回 P1-2）：違う内容の設定に、同じ強い ETag を付けない ----
+
+#[tokio::test]
+async fn a_second_change_by_an_older_version_before_the_patrol_changes_the_etag_and_refuses_the_old_one()
+ {
+    let d = downgraded().await;
+    let tag_at_12 = {
+        let h = d.harness();
+        snapshot(&h).await.1
+    };
+    older_version_sets_hold_limit(&d.location, 14);
+    {
+        let h = d.harness();
+        let (snap, tag_at_14) = snapshot(&h).await;
+        assert_eq!(snap.policy.effective_hold_limit, 14);
+        assert_ne!(
+            tag_at_12, tag_at_14,
+            "検出が未保存でも、設定が違えば ETag も違う"
+        );
+        let body = with(Mode::Observe, "late", |r| {
+            r.l1_trigger = Patch::Value(6);
+            r.l1_release_below_or_at = Patch::Value(1);
+        });
+        refuse(
+            put(&h, Some(&tag_at_12), &body).await,
+            PressureErrorCode::ConfigGenerationConflict,
+        )
+        .await;
+    }
+    d.assert_untouched();
+    assert!(!d.reply_saved(POLICY_ROUTE, "late"));
+}
+
+#[tokio::test]
+async fn a_daily_target_changed_by_an_older_version_changes_the_etag_and_refuses_the_old_one() {
+    let (_dir, location) = fresh_location();
+    let saved = save_without_confirmation(&location, |r| r.l1_trigger = Patch::Value(5)).await;
+    let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+    h.service.poll_works().unwrap();
+    let before = snapshot(&h).await.1;
+    drop(h);
+    let mut previous = SqliteStore::create_up_to_version(location.clone(), 41).unwrap();
+    previous
+        .set_attention_limit(&project(), Some((10, Some(6))), at(T0))
+        .unwrap();
+    drop(previous);
+    let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+    h.service.poll_works().unwrap();
+    let (snap, after) = snapshot(&h).await;
+    assert_eq!(
+        snap.config_generation, saved,
+        "旧上限は同じなので世代は進まない"
+    );
+    assert_ne!(before, after);
+    let body = with(Mode::Observe, "late", |r| {
+        r.l1_trigger = Patch::Value(6);
+        r.l1_release_below_or_at = Patch::Value(1);
+    });
+    refuse(
+        put(&h, Some(&before), &body).await,
+        PressureErrorCode::ConfigGenerationConflict,
+    )
+    .await;
+    assert_eq!(put(&h, Some(&after), &body).await.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn the_patrol_saving_a_detection_keeps_the_etag_and_that_etag_is_accepted() {
+    let d = downgraded().await;
+    let h = d.harness();
+    let (_, before) = snapshot(&h).await;
+    tick(&h);
+    let (_, after) = snapshot(&h).await;
+    assert_eq!(before, after, "検出を保存する前後で同じ ETag");
+    let body = with(Mode::Observe, "p", |r| {
+        r.l1_trigger = Patch::Value(6);
+        r.l1_release_below_or_at = Patch::Value(1);
+    });
+    assert_eq!(put(&h, Some(&before), &body).await.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn the_etag_of_a_put_reply_equals_the_etag_of_the_next_get() {
+    let (_dir, location) = fresh_location();
+    save_without_confirmation(&location, |_| {}).await;
+    let h = harness_with(SqliteStore::open(location).unwrap());
+    h.service.poll_works().unwrap();
+    legacy(&h, Some(10), Some(4), "daily").await;
+    let (_, tag) = snapshot(&h).await;
+    let body = with(Mode::Observe, "p", |r| r.l1_trigger = Patch::Value(5));
+    let response = put(&h, Some(&tag), &body).await;
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(etag_of(&response), snapshot(&h).await.1);
+}

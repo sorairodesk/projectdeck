@@ -85,11 +85,19 @@ pub(super) fn store(error: StoreError) -> PressureFailure {
     unavailable(error)
 }
 
-/// 強い `ETag`。企画の識別と設定世代に束縛する（計測 GET には流用しない）。
-pub(crate) fn etag(project: &ProjectId, generation: u64) -> String {
+/// 強い `ETag`。企画の識別、設定世代、設定の GET が見せる実効旧上限と1日の目安（ない場合も区別する）に
+/// 束縛する（計測 GET には流用しない）。前の版が旧上限や目安だけを変えると、検出が未保存で世代が同じでも、
+/// 設定の表現が変わるので ETag も変わる。設定の GET・PUT の照合・PUT の応答は、同じ値の取り方でこれを作る。
+pub(crate) fn etag(
+    project: &ProjectId,
+    generation: u64,
+    hold_limit: u32,
+    daily_target: Option<u32>,
+) -> String {
     let digest = Sha256::digest(project.0.as_bytes());
     let id: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    format!("\"pp-{id}-g{generation}\"")
+    let daily = daily_target.map_or_else(|| "n".to_owned(), |target| target.to_string());
+    format!("\"pp-{id}-g{generation}-h{hold_limit}-d{daily}\"")
 }
 
 /// `If-Match` が今の `ETag` と一致するか（強い比較。`*` は存在する企画なら一致）。
@@ -636,7 +644,15 @@ impl Service {
             needs_hold_limit_confirmation: record.needs_hold_limit_confirmation,
             blocked_stages: record.blocked_stages(),
         };
-        Ok((snapshot, etag(project, record.generation)))
+        Ok((
+            snapshot,
+            etag(
+                project,
+                record.generation,
+                hold_limit,
+                daily_target_of(&state, project),
+            ),
+        ))
     }
 
     /// `PUT /v2/attention-pressure/{project}/policy`。更新順序：認可（企画の管理権限）→ 企画の存在 →
@@ -693,16 +709,13 @@ impl Service {
             .unwrap_or_default();
         // 前の版が旧上限だけを変えていたら、互換処理後の状態をメモリ上に作り、ETag・enforce・本文の検査と
         // 適用はこの状態に対して行う。保存は、要求が成功するときに、検出の監査と本体を1つの取引にまとめる。
-        let detected = foreign_limit_change(
-            project,
-            &stored,
-            effective_hold_limit(&state, project),
-            self.clock.now(),
-        );
+        let hold_limit = effective_hold_limit(&state, project);
+        let daily_target = daily_target_of(&state, project);
+        let detected = foreign_limit_change(project, &stored, hold_limit, self.clock.now());
         let current = detected
             .as_ref()
             .map_or_else(|| stored.clone(), |(record, _)| record.clone());
-        let current_tag = etag(project, current.generation);
+        let current_tag = etag(project, current.generation, hold_limit, daily_target);
         match if_match {
             None => {
                 return Err(fail(
@@ -726,7 +739,6 @@ impl Service {
             ));
         }
 
-        let hold_limit = effective_hold_limit(&state, project);
         let mut next = apply_put(&current, hold_limit, &request)
             .map_err(|message| fail(PressureErrorCode::InvalidPressurePolicy, message))?;
         if next.config() != current.config() {
@@ -746,7 +758,10 @@ impl Service {
         );
         let body = serde_json::to_string(&response)
             .map_err(|error| unavailable(format!("応答を作れない: {error}")))?;
-        let headers = BTreeMap::from([("etag".to_owned(), etag(project, next.generation))]);
+        let headers = BTreeMap::from([(
+            "etag".to_owned(),
+            etag(project, next.generation, hold_limit, daily_target),
+        )]);
         let reply = PressureReply {
             status: 200,
             headers,
@@ -1151,17 +1166,34 @@ mod tests {
     fn the_etag_is_strong_and_bound_to_the_project_and_the_generation() {
         let a = ProjectId("a".into());
         let b = ProjectId("b".into());
-        assert_ne!(etag(&a, 1), etag(&b, 1), "他企画の ETag は一致とみなさない");
-        assert_ne!(etag(&a, 1), etag(&a, 2));
-        assert_eq!(etag(&a, 1), etag(&a, 1));
-        assert!(etag(&a, 1).starts_with('"') && !etag(&a, 1).starts_with("W/"));
+        let tag = |p: &ProjectId, g, h, d| etag(p, g, h, d);
+        assert_ne!(
+            tag(&a, 1, 10, None),
+            tag(&b, 1, 10, None),
+            "他企画の ETag は一致とみなさない"
+        );
+        assert_ne!(tag(&a, 1, 10, None), tag(&a, 2, 10, None));
+        assert_eq!(tag(&a, 1, 10, None), tag(&a, 1, 10, None));
+        assert_ne!(
+            tag(&a, 1, 10, None),
+            tag(&a, 1, 12, None),
+            "実効旧上限が違えば別"
+        );
+        assert_ne!(
+            tag(&a, 1, 10, None),
+            tag(&a, 1, 10, Some(0)),
+            "目安なしと目安ありは別"
+        );
+        assert_ne!(tag(&a, 1, 10, Some(3)), tag(&a, 1, 10, Some(4)));
+        let strong = tag(&a, 1, 10, Some(3));
+        assert!(strong.starts_with('"') && !strong.starts_with("W/"));
     }
 
     #[test]
     fn if_match_is_a_strong_comparison_that_accepts_a_list_and_a_star() {
-        let current = etag(&ProjectId("a".into()), 4);
-        let stale = etag(&ProjectId("a".into()), 3);
-        let other = etag(&ProjectId("b".into()), 4);
+        let current = etag(&ProjectId("a".into()), 4, 10, None);
+        let stale = etag(&ProjectId("a".into()), 3, 10, None);
+        let other = etag(&ProjectId("b".into()), 4, 10, None);
         assert!(if_match_holds(&current, &current));
         assert!(if_match_holds(&format!("{stale}, {current}"), &current));
         assert!(if_match_holds("*", &current));
