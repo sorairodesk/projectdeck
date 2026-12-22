@@ -394,16 +394,6 @@ impl Service {
         }
     }
 
-    fn read_pressure_state(&self) -> Result<(StoredState, Vec<AttentionItem>), PressureFailure> {
-        let inner = lock(&self.inner);
-        let state = inner.store.state().map_err(store)?;
-        let closed = inner
-            .store
-            .closed_attention_by_policy(false, STATS_CLOSED_LIMIT)
-            .map_err(store)?;
-        Ok((state, closed))
-    }
-
     /// 計測の `GET` が読むもの（保存状態・閉じた判断待ち・企画の設定）を、`inner` の1回のロックの中で読む。
     /// 別々に読むと、読む間に旧上限や設定が変わり、違う時点の上限とポリシーを混ぜた応答になる。
     fn read_pressure_view(
@@ -739,7 +729,8 @@ impl Service {
     ) -> Result<PressureReply, PressureFailure> {
         principal.require_manage(project)?;
         let _writes = lock(&self.runtime);
-        let (state, closed) = self.read_pressure_state()?;
+        let mut inner = lock(&self.inner);
+        let state = inner.store.state().map_err(store)?;
         Self::known_project(&state, project)?;
         if request.idempotency_key.0.is_empty() {
             return Err(fail(
@@ -748,7 +739,6 @@ impl Service {
             ));
         }
         let fingerprint = policy_fingerprint(&request, if_match)?;
-        let mut inner = lock(&self.inner);
         if let Some(saved) = inner
             .store
             .settings_idempotency(
@@ -817,6 +807,11 @@ impl Service {
         if next.config() != current.config() {
             next.generation = current.generation + 1;
         }
+        // 閉じた判断待ちは成功の応答の計測にだけ使うので、保存済みの応答の再送や断る要求では読まない。
+        let closed = inner
+            .store
+            .closed_attention_by_policy(false, STATS_CLOSED_LIMIT)
+            .map_err(store)?;
         let now = self.clock.now();
         let measured = self.measure_pressure(&state, &closed, project, now);
         next.since = next_since(&next, hold_limit, measured.admission, now);
@@ -921,7 +916,7 @@ impl Service {
         let project = request.project.clone();
         principal.require_manage(&project)?;
         let _writes = lock(&self.runtime);
-        let (state, _) = self.read_pressure_state()?;
+        let state = lock(&self.inner).store.state().map_err(store)?;
         Self::known_project(&state, &project)?;
         if request.idempotency_key.0.is_empty() {
             return Err(fail(

@@ -3262,3 +3262,73 @@ async fn a_key_used_by_a_legacy_post_is_409_on_another_write_api_and_changes_not
     assert_eq!(h.state().await, before);
     assert_eq!(read::<AttentionLimits>(h.get(LIMITS).await).await, limits);
 }
+
+// ---- #272 修正（Codex 第5回 P2-1）：使わない閉じた判断待ちを読まない ----
+
+/// 閉じた判断待ちの行を、読めない値にする（一覧の状態は開いているものだけを読むので影響しない）。
+fn break_the_closed_attention(location: &StoreLocation) {
+    let changed = rusqlite::Connection::open(&location.database)
+        .unwrap()
+        .execute("UPDATE attention_resolutions SET status = 'broken'", [])
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+#[tokio::test]
+async fn a_legacy_post_and_a_saved_put_reply_do_not_need_the_closed_attention() {
+    let (_dir, location) = fresh_location();
+    let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+    h.service.poll_works().unwrap();
+    let asked = open_asks(&h, "q", 1);
+    close(&h, &asked[0], T0);
+    let (_, tag) = snapshot(&h).await;
+    let body = with(Mode::Observe, "saved", |r| r.l1_trigger = Patch::Value(5));
+    let first = put(&h, Some(&tag), &body).await;
+    assert_eq!(first.status().as_u16(), 200);
+    let first = bytes(first).await;
+
+    break_the_closed_attention(&location);
+    refuse(
+        h.get(MEASURE).await,
+        PressureErrorCode::PressureStoreUnavailable,
+    )
+    .await;
+
+    // 保存済みの応答の再送は、計測し直さずに返る。
+    let again = put(&h, Some(&tag), &body).await;
+    assert_eq!(again.status().as_u16(), 200);
+    assert_eq!(bytes(again).await, first);
+    // 計測の前に断る要求は、断る理由のコードのまま。
+    let next = with(Mode::Observe, "next", |r| {
+        r.l1_trigger = Patch::Value(4);
+        r.l1_release_below_or_at = Patch::Value(1);
+    });
+    refuse(
+        put(&h, None, &next).await,
+        PressureErrorCode::IfMatchRequired,
+    )
+    .await;
+    // 成功の応答には計測が要るので、新しい設定は 503 で、何も変えない。
+    let (before, now_tag) = snapshot(&h).await;
+    refuse(
+        put(&h, Some(&now_tag), &next).await,
+        PressureErrorCode::PressureStoreUnavailable,
+    )
+    .await;
+    assert_eq!(snapshot(&h).await, (before, now_tag));
+    // 旧 POST は計測を使わない。
+    let limits = legacy(&h, Some(6), None, "legacy").await;
+    assert_eq!(limits.limits[0].hold_limit, 6);
+}
+
+#[tokio::test]
+async fn a_legacy_post_succeeds_while_the_closed_attention_cannot_be_read() {
+    let (_dir, location) = fresh_location();
+    let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+    h.service.poll_works().unwrap();
+    let asked = open_asks(&h, "q", 1);
+    close(&h, &asked[0], T0);
+    break_the_closed_attention(&location);
+    let response = h.post(LIMITS, &limit(Some(6), None, "legacy")).await;
+    assert_eq!(response.status().as_u16(), 200);
+}
