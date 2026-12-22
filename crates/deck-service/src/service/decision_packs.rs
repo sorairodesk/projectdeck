@@ -387,6 +387,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: Some(RiskTier::Irreversible),
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,

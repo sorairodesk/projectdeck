@@ -1284,6 +1284,12 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 	/// 入れる（true は `reversible_write`、false は `irreversible`）。ほかの判断待ちと、欄がない前の版の
 	/// 判断待ちは省く。
 	public let risk: RiskTier?
+	/// main（本番が追うブランチ）への反映・費用・権限・外への公開や送信のどれかにかかわるか（#829）。dot と
+	/// クラウドのエージェントの質問に、頼んだ側が `ask_user` の `high_impact` で付けたものを入れる。
+	/// `false` と明示された質問にだけ、利用者の代わり（おやすみモード、期限の `proceed`）や窓口から
+	/// 答えられる。印のない質問は、かかわるか分からないものとして利用者を待つ。ほかの判断待ちと、欄がない
+	/// 前の版の判断待ちは省く。
+	public let high_impact: Bool?
 	/// リスクの段階の設定（`risk_policy`）で、Deck が利用者に聞かずに答えた権限の確認なら `true`。
 	/// 開いたときに決まり、同じときに閉じる（答えは `answer` の allow か deny）。ほかは省く。
 	/// 記録として残し、`GET /v2/attention-stats` の `auto_approved`・`auto_denied` に数える。
@@ -1296,7 +1302,7 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 	/// 画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。
 	public let display: AttentionDisplay?
 
-	public init(id: AttentionId, kind: AttentionKind, status: AttentionStatus, ask: String, options: [String]?, multi_select: Bool?, recommended: UInt32?, work: WorkRef?, session: SessionId?, permission: PermissionRequest?, answer: AttentionAnswer?, created_at: Date, resolved_at: Date?, deadline: Date?, on_timeout: TimeoutDefault?, premise: String?, replaces: AttentionId?, resolution: AttentionResolution?, risk: RiskTier?, by_policy: Bool?, reversal: ReversalPlan?, display: AttentionDisplay?) {
+	public init(id: AttentionId, kind: AttentionKind, status: AttentionStatus, ask: String, options: [String]?, multi_select: Bool?, recommended: UInt32?, work: WorkRef?, session: SessionId?, permission: PermissionRequest?, answer: AttentionAnswer?, created_at: Date, resolved_at: Date?, deadline: Date?, on_timeout: TimeoutDefault?, premise: String?, replaces: AttentionId?, resolution: AttentionResolution?, risk: RiskTier?, high_impact: Bool?, by_policy: Bool?, reversal: ReversalPlan?, display: AttentionDisplay?) {
 		self.id = id
 		self.kind = kind
 		self.status = status
@@ -1316,6 +1322,7 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 		self.replaces = replaces
 		self.resolution = resolution
 		self.risk = risk
+		self.high_impact = high_impact
 		self.by_policy = by_policy
 		self.reversal = reversal
 		self.display = display
@@ -5806,11 +5813,12 @@ public struct OvernightUndo: Codable, Sendable, Equatable, Hashable {
 }
 
 /// 最後に終わった夜のまとめ（`GET /v2/overnight/summary`）。夜が終わると、件数だけを携帯の通知でも1通
-/// 送る。中身はどれも、その夜のあいだに開いたか閉じた判断待ちで、古い順。
+/// 送る。中身は、その夜のあいだに開いたか閉じた判断待ちと、期限が来ても進めずに待たせた質問で、古い順。
 public struct OvernightSummary: Codable, Sendable, Equatable, Hashable {
 	/// まとめた夜。
 	public let night: OvernightSpan
-	/// 夜のあいだに開き、今も利用者の答えを待っている判断待ち。止まりとぶつかりの知らせは
+	/// 夜のあいだに開き、今も利用者の答えを待っている判断待ちと、前から開いていて、期限が
+	/// 来ても推す案で進めずに待たせている質問。止まりとぶつかりの知らせは
 	/// `notices` に分ける。
 	public let waiting: [AttentionItem]
 	/// 夜のあいだに、おやすみモードで Deck が答えた判断待ち（`docs/overnight-mode.md` の表で「決める」

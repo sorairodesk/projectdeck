@@ -14,7 +14,7 @@ final class RollbackGateTests: XCTestCase {
         AttentionItem(
             id: id, kind: kind, status: .open, ask: "どれ", options: ["A", "B"], multi_select: nil, recommended: 0,
             work: nil, session: nil, permission: nil, answer: nil, created_at: now, resolved_at: nil, deadline: nil,
-            on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: risk, by_policy: nil,
+            on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: risk, high_impact: nil, by_policy: nil,
             reversal: reversal, display: nil)
     }
 

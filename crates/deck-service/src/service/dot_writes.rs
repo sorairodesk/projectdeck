@@ -1429,6 +1429,7 @@ impl Service {
                     replaces: None,
                     resolution: None,
                     risk: Some(write.risk()),
+                    high_impact: None,
                     by_policy: None,
                     reversal: None,
                     display: None,

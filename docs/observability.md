@@ -241,7 +241,7 @@ Deck が起動したセッションの費用を、期間を決めて、企画ご
 Deck の MCP の窓口で呼ばれた道具（`tools/call`）を、1回ずつ `<data_dir>/mcp-calls.jsonl` に1件1行（JSON）で残します。誰が・いつ・どの道具を・どんな引数で呼び、どうなって・どれだけかかったかを、あとから辿るためです（OWASP の [Logging Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html) の when・where・who・what）。
 
 - **入口（`server`）：** `dot`（統括 bot）、`duet`（Claude Duet の窓口）、`cloud_track`・`cloud_board`・`cloud_agent`（クラウドのエージェントの MCP の、Track・掲示板・窓口のエージェントのトークン）。`caller` は bot の ID、エージェントの名前、Track のどれかです。
-- **残すのは要約だけです。** 返却の中身は残さず、文字数だけを残します。引数の名前に `password`・`secret`・`token`・`key`・`credential`・`authorization` のどれかを含む値は伏せます（大文字と小文字を区別しない部分一致なので、`idempotency_key` なども伏せます）。長い文字は先頭だけにし、引数の要約は全体で400文字、失敗の文は300文字で切ります。
+- **残すのは要約だけです。** 返却の中身は残さず、文字数だけを残します。引数の名前に `password`・`secret`・`token`・`key`・`credential`・`authorization` のどれかを含む値は伏せます（大文字と小文字を区別しない部分一致なので、`idempotency_key` なども伏せます）。ほかの欄の文字と失敗の文の中の、鍵らしい文字列と個人情報の形も、切る前に伏せます（#228、#829。この直しより前に残した行はそのままです）。長い文字は先頭だけにし、引数の要約は全体で400文字、失敗の文は300文字で切ります。
 - 8 MiB を超えたら、新しい方から半分を残して書き直します。読めない行（前の版や先の版の知らない形）は飛ばします。前の版はこのファイルを読まないので、版を戻しても困りません。
 - `GET /v2/mcp-calls?server=&caller=&tool=&failed=&out_of_scope=&limit=&before=` は新しい順に返します（既定 100 件、上限 500 件）。続きは応答の `next_before` を `before` に入れて取ります。絞り込みはすべて AND です。
 - 範囲の外なので実行しなかった呼び出しには `out_of_scope: true` が付きます（失敗にも数えます）。印のない前の版の行は、範囲の内として読みます。

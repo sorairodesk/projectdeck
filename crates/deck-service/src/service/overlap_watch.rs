@@ -727,6 +727,7 @@ fn pair_item(ask: &PairAsk, now: Timestamp) -> AttentionItem {
         replaces: failed.as_ref().map(|failed| failed.id.clone()),
         resolution: None,
         risk: Some(RiskTier::ReversibleWrite),
+        high_impact: None,
         by_policy: None,
         reversal: Some(ReversalPlan {
             reversibility: Reversibility::Instant,
