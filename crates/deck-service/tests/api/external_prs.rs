@@ -277,7 +277,12 @@ async fn a_pr_leaves_the_list_as_soon_as_the_gate_lets_it_through() {
 #[tokio::test]
 async fn agents_never_see_a_fork_pr_and_only_the_user_takes_it_in() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
-    let github = with_queue(&h, vec![queue_repo("o", "develop")]);
+    // 開いている PR を自動で入れる設定でも、fork の PR は入らない。
+    let auto = QueueRepo {
+        auto_enqueue: true,
+        ..queue_repo("o", "develop")
+    };
+    let github = with_queue(&h, vec![auto]);
     let _cloud = enable_cloud(&h);
     let token = agent_token(&h, "duet").await;
     let gateway = cloud_router(h.service.clone());
@@ -296,7 +301,7 @@ async fn agents_never_see_a_fork_pr_and_only_the_user_takes_it_in() {
     let (failed, state) = gateway_tool(&gateway, &token, "deck_state", all).await;
     assert!(!failed, "{state}");
     unseen(&state.to_string());
-    // 画面の今の状態と出来事にも入れない（bot の道具はここから作る）。
+    // 画面の今の状態にも入れない（bot の道具はここから作る）。
     unseen(&String::from_utf8(bytes(h.get("/v2/state").await).await).unwrap());
 
     // bot は Track に付けられない（この取得元には PR がないので、確かめられずに断る。fork と分かって
@@ -310,6 +315,8 @@ async fn agents_never_see_a_fork_pr_and_only_the_user_takes_it_in() {
     unseen(&text);
 
     // 利用者は Track につなげる。列は動かず、自動の流れにも入らず、bot には番号しか見えない。
+    // 列を進める処理は、最初の1回は今ある節目を覚えるだけなので、つなぐ前に済ませておく。
+    h.service.advance_track_progress().unwrap();
     let before = card_of(&h.state().await, 1).track;
     let link = link_request(TrackItem::Pr(item(FORK)), "take-in");
     let linked: Track = read(
@@ -319,7 +326,6 @@ async fn agents_never_see_a_fork_pr_and_only_the_user_takes_it_in() {
     .await;
     assert_eq!(linked.links.len(), before.links.len() + 1);
     h.service.advance_track_progress().unwrap();
-    h.service.advance_merge_queue().unwrap();
     assert_eq!(card_of(&h.state().await, 1).track.column, before.column);
     let fork = &list(&h).await.prs[0];
     assert_eq!(
@@ -339,6 +345,8 @@ async fn agents_never_see_a_fork_pr_and_only_the_user_takes_it_in() {
         pr.state = PrState::Open;
         pr.base = "develop".into();
     }
+    h.service.advance_merge_queue().unwrap();
+    assert!(h.state().await.merge_queue.is_empty());
     let enqueue = |number: u32| EnqueuePrRequest {
         project: ProjectId("p".into()),
         pr: item(number),

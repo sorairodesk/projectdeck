@@ -177,7 +177,7 @@ ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え
 
 - merge 先は問いません。fork の PR は、ふつうリポジトリの既定のブランチに向けて来るためです。作者では分けないので、手で出した PR や Dependabot の PR も入ります。外の人の PR かは `from_fork` と `author` で見分けます。
 - GitHub は聞かれたときだけ読み、1分は覚えたものを返します（失敗も覚えます）。読めなかったときは、前に読めた一覧と `error` を返すので、「外部 PR はない」とは区別できます。判定は聞かれるたびにやり直します。
-- 外部 PR でも、GitHub の自動マージが有効なら（`auto_merge`）、検査が通ると GitHub が merge します。`auto-merge.yml` は、作者が `sorairodesk` の develop 向けの Ready の PR で有効にします。
+- 外部 PR でも、GitHub の自動マージが有効なら（`auto_merge`）、検査が通ると GitHub が merge します。`auto-merge.yml` は、このリポジトリのブランチから出た、作者が `sorairodesk` の develop 向けの Ready の PR で有効にします（待たせる印のあるものを除きます）。
 - **fork の PR の題・作者・ブランチはエージェントに渡しません。** 外の人が書ける文字だからです。この口は `Route` に入れず、MCP（bot・Duet・窓口）の道具も `deck-cli` のコマンドもありません。保存にも出来事にも入れません。bot が fork の PR を Track に付けようとしたときの断りの文にも、作者は入れません。
   - このリポジトリのブランチから出た PR（書き込み権のある人だけが出せます）は別です。Issue に対応すれば作業の PR として、自動マージが有効で衝突すれば知らせとして、題が bot に見えます。
   - 作業セッションが手元の `gh` で公開の PR を読むことと、同じ PC の同じ利用者で動くプロセスが Deck の HTTP を直接呼ぶことは、仕組みでは止めていません。
@@ -186,7 +186,7 @@ ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え
 取り込む専用の口はありません。利用者が今ある操作で取り込みます。
 
 - **キューに入れる**（`POST /v2/merge-queue`）：fork の PR・Draft・merge 先の違う PR は断ります。独立レビューは通らず、題はキューの欄で bot にも見えます。merge するのは GitHub の自動マージなので、作者が `sorairodesk` でない PR は、初めて入れたときは待ったままです。一度外すか引き戻したあとに入れ直すと、Deck が自動マージを有効にすることがあり（develop より古い、検査待ちなど）、そのときは作者によらず merge されます。もう merge できる状態の PR は `auto-merge.yml` に任せるので、待ったままです。
-- **Track につなぐ**（`POST /v2/tracks`、`POST /v2/tracks/{track}/links`）：番号だけが bot に見えます。fork の PR は、つないでも列は動かず、キューにも入りません。状態を追えないので、つないだ Track は見直しでは Done になりません（Issue が閉じればなります）。Deck の作業セッションのブランチから出た PR は、採用した Track につなぐと判定を通り、自動の流れに入ります。GitHub Projects への書き込みが有効なら、つないだ PR も看板に載り、採用の列なら「採用」ラベルが付きます。
+- **Track につなぐ**（`POST /v2/tracks`、`POST /v2/tracks/{track}/links`）：番号だけが bot に見えます。fork の PR は、つないでも列は動かず、キューにも入りません。状態を追えないので、つないだ Track は見直しでは Done になりません（Issue が閉じればなります）。Deck の作業セッションのブランチから出た PR は、そのセッションがつながっている採用した Track につなぐと判定を通り、自動の流れに入ります。GitHub Projects への書き込みが有効なら、つないだ PR も看板に載り、採用の列なら「採用」ラベルが付きます。
 - fork の PR を取り込むときは、利用者が GitHub で中身を確かめて merge します。
 
 ### Issue の取り込み
