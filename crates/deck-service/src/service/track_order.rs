@@ -418,8 +418,10 @@ impl Service {
             super::budget_policy::is_budget_refusal(error)
                 || super::claude_account::is_account_refusal(error)
                 || super::devices::is_busy_refusal(error)
+                || super::devices::is_unreachable_refusal(error)
         }) {
-            // 企画のアカウントを使えないとき（#646）と、ホストが混んでいるとき（#807）も同じく待つ。
+            // 企画のアカウントを使えないとき（#646）と、ホストが混んでいるか端末につながらないとき（#807）も
+            // 同じく待つ。
             return Ok(None);
         }
         // 起動のときに読み直したハーネスが、読んだあとに読めなくなっていたら、同じく待つ。

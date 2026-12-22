@@ -56,14 +56,7 @@ impl Service {
         runtime: &mut dyn AgentRuntime,
         id: &SessionId,
     ) -> Result<(), ApiError> {
-        if runtime.live_sessions().contains(id) {
-            return Ok(());
-        }
-        if runtime.parked_sessions().contains(id) {
-            // このあとの送信でプロセスが起きるので、始めたばかりの作業に数える（#807）。
-            if let Ok(session) = self.owned_session(id) {
-                self.note_work_start(session.role.unwrap_or(SessionRole::Chat), &session);
-            }
+        if runtime.live_sessions().contains(id) || runtime.parked_sessions().contains(id) {
             return Ok(());
         }
         let session = self.owned_session(id)?;

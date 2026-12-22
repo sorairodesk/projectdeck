@@ -9,7 +9,7 @@
 //!
 //! 処理中と、権限の確認を待っているプロセスは止めない。ターンが終わっていても、裏の作業（コマンド、
 //! サブエージェント）が動いているプロセスは止めない（#807。止めると裏の作業が失われる。上限に届いて
-//! ほかに止められるものがなく、最後のターンから30分を過ぎたものだけは止める）。無操作の時間は、
+//! 順番待ちが5分続いたときだけ、最後のターンから30分を過ぎたものを止める）。無操作の時間は、
 //! 裏の作業が終わってから数える。止めたセッションと順番待ちはメモリにだけ持つので、サービスを再起動すると、
 //! 順番待ちの発言は失われる。
 
@@ -37,8 +37,12 @@ const STOP_AT_ONCE: usize = 1;
 const PARK_GRACE_SECS: i64 = 30;
 
 /// 裏の作業を置き忘れと見るまでの、最後のターンからの秒数（30分）。[`PoolLimits::max_live_processes`] に
-/// 届いて、ほかに止められるものがないときだけ使う。
+/// 届いて、順番待ちが [`LEFTOVER_WAIT_SECS`] 秒続いたときだけ使う。
 const LEFTOVER_SECS: i64 = 30 * 60;
+
+/// 置き忘れの裏の作業を止めるまでに、順番待ちが続いた秒数（5分）。ほかのターンがすぐ終わって場所が空く
+/// ときに、長いビルドを止めないようにするため。
+const LEFTOVER_WAIT_SECS: i64 = 5 * 60;
 
 /// プロセスの制限。既定はどちらもなし。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -65,9 +69,16 @@ struct Tracked {
 }
 
 enum Slot {
-    Running { busy: bool },
+    Running {
+        busy: bool,
+    },
     Stopped,
-    Queued { order: u64, messages: Vec<Pending> },
+    Queued {
+        order: u64,
+        /// 待ち始めた時刻。
+        since: Timestamp,
+        messages: Vec<Pending>,
+    },
 }
 
 /// 順番を待つあいだためておく発言。
@@ -198,24 +209,40 @@ impl<R: AgentRuntime> ProcessPool<R> {
         })
     }
 
-    /// 場所を空けるときに止めるもの。止めてよいプロセスのうち、無操作がいちばん長いもの。なければ、最後の
-    /// ターンから [`LEFTOVER_SECS`] 秒を過ぎても裏の作業が残っているもの。置き忘れの開発サーバーで上限が
-    /// 埋まり、新しい会話がいつまでも起きなくなるのを避ける。
+    /// 止めてよいプロセスのうち、無操作がいちばん長いもの。
     fn longest_idle(&self) -> Option<SessionId> {
-        let idle = self
-            .stoppable()
-            .min_by_key(|(id, tracked)| (tracked.last_activity.unix_secs(), &id.0));
+        self.stoppable()
+            .min_by_key(|(id, tracked)| (tracked.last_activity.unix_secs(), &id.0))
+            .map(|(id, _)| id.clone())
+    }
+
+    /// `waiting` が [`LEFTOVER_WAIT_SECS`] 秒待っても場所が空かないとき、置き忘れの裏の作業を持つプロセスを
+    /// 1つ止める。最後のターンから [`LEFTOVER_SECS`] 秒を過ぎたものだけを、古い順に選ぶ。裏の作業が失われた
+    /// ことが分かるよう、その会話は「中断」にして見せる。止めたら `true`。
+    fn stop_leftover(&mut self, waiting: &SessionId) -> bool {
         let now = (self.clock)();
-        let leftover = || {
-            self.sessions
-                .iter()
-                .filter(|(_, tracked)| {
-                    matches!(tracked.slot, Slot::Running { busy: false })
-                        && tracked.turn_ended.secs_until(now) >= LEFTOVER_SECS
-                })
-                .min_by_key(|(id, tracked)| (tracked.turn_ended.unix_secs(), &id.0))
+        let waited = self.sessions.get(waiting).is_some_and(|tracked| {
+            matches!(tracked.slot, Slot::Queued { since, .. }
+                if since.secs_until(now) >= LEFTOVER_WAIT_SECS)
+        });
+        let oldest = self
+            .sessions
+            .iter()
+            .filter(|(_, tracked)| {
+                matches!(tracked.slot, Slot::Running { busy: false })
+                    && tracked.turn_ended.secs_until(now) >= LEFTOVER_SECS
+            })
+            .min_by_key(|(id, tracked)| (tracked.turn_ended.unix_secs(), &id.0))
+            .map(|(id, _)| id.clone());
+        let Some(id) = oldest.filter(|_| waited) else {
+            return false;
         };
-        idle.or_else(leftover).map(|(id, _)| id.clone())
+        eprintln!(
+            "deck-agent: 上限に届いて {waiting} が待っているので、裏の作業が残ったままの {id} を止める"
+        );
+        self.stop(&id);
+        self.announce(&id, SessionState::Interrupted);
+        true
     }
 
     fn next_queued(&self) -> Option<SessionId> {
@@ -329,8 +356,12 @@ impl<R: AgentRuntime> ProcessPool<R> {
             })
             .into_iter()
             .collect();
-        let order = self.order();
-        self.track(id.clone(), NO_PID, spec, Slot::Queued { order, messages });
+        let slot = Slot::Queued {
+            order: self.order(),
+            since: (self.clock)(),
+            messages,
+        };
+        self.track(id.clone(), NO_PID, spec, slot);
         self.announce(&id, SessionState::Queued);
         Ok(StartedSession {
             id,
@@ -390,6 +421,9 @@ impl<R: AgentRuntime> ProcessPool<R> {
     fn run_queued(&mut self) {
         while let Some(id) = self.next_queued() {
             if !self.make_room() {
+                if self.stop_leftover(&id) {
+                    continue;
+                }
                 break;
             }
             let messages = match self.sessions.get_mut(&id).map(|tracked| &mut tracked.slot) {
@@ -474,9 +508,11 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             Some(Slot::Stopped) => {
                 if others_waiting || !self.make_room() {
                     let order = self.order();
+                    let since = (self.clock)();
                     if let Some(tracked) = self.sessions.get_mut(session) {
                         tracked.slot = Slot::Queued {
                             order,
+                            since,
                             messages: vec![pending()],
                         };
                     }

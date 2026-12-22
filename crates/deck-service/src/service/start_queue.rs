@@ -47,6 +47,9 @@ pub(super) const START_AT_ONCE: usize = 2;
 /// つながらないことが分かり、つながるまで待つようになる。
 const FOLDER_RETRY_SECS: i64 = 120;
 
+/// 前の失敗からこれだけ過ぎた失敗は、続いていないと見て、また1回目から数える秒数（10分）。
+const FOLDER_FORGET_SECS: i64 = 10 * 60;
+
 /// 待っている作業1件。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Waiting {
@@ -62,7 +65,7 @@ struct Waiting {
     #[serde(default)]
     known: Vec<SessionId>,
     /// 端末に作業フォルダを用意できなかった時刻。測る前に SSH が切れたのかもしれないので、
-    /// [`FOLDER_RETRY_SECS`] 秒あとに1回だけやり直す。
+    /// [`FOLDER_RETRY_SECS`] 秒あとにやり直す。続けて2回なら待ちをやめる。
     #[serde(default)]
     folder_failed: Option<Timestamp>,
     /// 頼みの中身（[`DotWrite::StartSession`]）。
@@ -153,7 +156,10 @@ impl StartQueue {
     /// 作業フォルダを用意できなかったことを覚える。もう一度やり直してよければ `true`。
     fn retry_folder(&mut self, track: &TrackId, now: Timestamp) -> bool {
         let found = self.file.waiting.iter_mut().find(|w| &w.track == track);
-        let Some(waiting) = found.filter(|w| w.folder_failed.is_none()) else {
+        let Some(waiting) = found.filter(|w| {
+            w.folder_failed
+                .is_none_or(|at| at.secs_until(now) >= FOLDER_FORGET_SECS)
+        }) else {
             return false;
         };
         waiting.folder_failed = Some(now);
@@ -323,9 +329,11 @@ impl Service {
                     ),
                 }))
             }
-            // 前から待っていれば、待てば始められる断りでは消さない。
+            // 前から待っていれば、待てば始められる断りでは消さない。端末に作業フォルダを用意できないときも、
+            // 待ち行列がやり直すので残す。
             Err(mut error)
-                if keeps_waiting(&error.message) && lock(&self.start_queue).contains(track) =>
+                if (keeps_waiting(&error.message) || error.message.starts_with(DEVICE_FOLDER))
+                    && lock(&self.start_queue).contains(track) =>
             {
                 error.message.push_str(
                     "。前に頼んだ分は順番待ちに残っていて、始められるようになれば自動で始める",
@@ -351,7 +359,7 @@ impl Service {
         }
         let mut state = lock(&self.inner).store.state()?;
         let order = lock(&self.start_queue).order(&state);
-        // 混んでいて断られた、企画とホストの組。同じ組の残りは、この回はもう見ない。
+        // 混んでいるかつながらなくて断られた、企画とホストの組。同じ組の残りは、この回はもう見ない。
         let mut full: Vec<(ProjectId, Option<WorkHostChoice>)> = Vec::new();
         for id in order {
             if started >= START_AT_ONCE {
@@ -387,7 +395,9 @@ impl Service {
             let dot = waiting.dot.as_ref();
             match self.process_dot_write(runtime, &waiting.write, dot) {
                 Err(error) if keeps_waiting(&error.message) => {
-                    if devices::is_busy_refusal(&error.message) {
+                    if devices::is_busy_refusal(&error.message)
+                        || devices::is_unreachable_refusal(&error.message)
+                    {
                         full.extend(place);
                     }
                 }
@@ -399,6 +409,8 @@ impl Service {
                         "deck-service: {id} はあとでもう一度始める: {}",
                         error.message
                     );
+                    // 1件ごとに SSH の時間切れを待たないよう、同じ端末の残りは次の回に見る。
+                    full.extend(place);
                 }
                 Ok(done) => {
                     lock(&self.start_queue).remove(&id);

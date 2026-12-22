@@ -554,10 +554,10 @@ fn pool_parks_an_idle_process_on_request_and_resumes_it() {
     assert_eq!(pool.live_sessions(), [id]);
 }
 
-/// 置き忘れの裏の作業で上限が埋まっても、最後のターンから30分を過ぎたら、待っている会話のために止める。
-/// 待つものがなければ止めない。
+/// 置き忘れの裏の作業で上限が埋まったら、順番待ちが5分続いたときだけ、30分を過ぎたものを止めて「中断」と
+/// 見せる。すぐ空く場所を待つだけなら止めない。
 #[test]
-fn pool_stops_leftover_background_work_only_when_others_wait() {
+fn pool_stops_leftover_background_work_only_after_others_waited() {
     let launcher = Launcher::default();
     let (mut pool, clock) = pool(&launcher, Some(1), Some(900));
     let first = pool.start(chat("a")).unwrap().id;
@@ -576,8 +576,15 @@ fn pool_stops_leftover_background_work_only_when_others_wait() {
     );
 
     let second = pool.start(chat("b")).unwrap().id;
-    assert_eq!(pool.parked_sessions(), [first]);
+    clock.fetch_add(299, Ordering::SeqCst);
+    pool.drain_events();
+    assert!(pool.parked_sessions().is_empty(), "来てすぐは止めない");
+    clock.fetch_add(1, Ordering::SeqCst);
+    let events = pool.drain_events();
+    assert_eq!(pool.parked_sessions(), std::slice::from_ref(&first));
     assert!(pool.can_run_now(&second));
+    assert!(events.iter().any(|event| matches!(event,
+        DeckEvent::SessionUpdated(s) if s.id == first && s.state == SessionState::Interrupted)));
 }
 
 /// 長い裏の作業が終わった瞬間（CLI が続きのターンを始める前）には止めない。

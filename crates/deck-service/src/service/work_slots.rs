@@ -32,26 +32,39 @@ const PARK_AT_ONCE: usize = 2;
 
 /// 裏の作業が動いているセッションと、数え始めた時刻（最後のターンの終わり）。
 #[derive(Debug, Default)]
-pub(crate) struct BackgroundWork(HashMap<SessionId, Timestamp>);
+pub(crate) struct BackgroundWork {
+    running: HashMap<SessionId, Timestamp>,
+    /// 前に見たとき、プロセスを止めてあった会話。起きたことに気づくため。
+    parked: HashSet<SessionId>,
+}
 
 impl BackgroundWork {
     fn note(&mut self, running: Vec<SessionId>, events: &[DeckEvent], now: Timestamp) {
-        self.0.retain(|id, _| running.contains(id));
+        self.running.retain(|id, _| running.contains(id));
         for id in running {
-            self.0.entry(id).or_insert(now);
+            self.running.entry(id).or_insert(now);
         }
         for event in events {
             if let DeckEvent::TurnFinished(done) = event
-                && let Some(since) = self.0.get_mut(&done.session)
+                && let Some(since) = self.running.get_mut(&done.session)
             {
                 *since = now;
             }
         }
     }
 
+    /// プロセスを止めてあった会話のうち、起きたもの。
+    fn woken(&mut self, parked: HashSet<SessionId>, live: &[SessionId]) -> Vec<SessionId> {
+        let before = std::mem::replace(&mut self.parked, parked);
+        before
+            .into_iter()
+            .filter(|id| !self.parked.contains(id) && live.contains(id))
+            .collect()
+    }
+
     /// 枠に数えるもの。
     fn counted(&self, now: Timestamp) -> HashSet<SessionId> {
-        self.0
+        self.running
             .iter()
             .filter(|(_, since)| since.secs_until(now) < BACKGROUND_SLOT_SECS)
             .map(|(id, _)| id.clone())
@@ -76,10 +89,23 @@ pub(super) fn takes_slot(session: &AgentSession, background: &HashSet<SessionId>
 }
 
 impl Service {
-    /// 裏の作業の動きを覚える。出来事を取り出すたびに呼ぶ。
+    /// 裏の作業の動きと、止めた会話が起きたことを覚える。出来事を取り出すたびに呼ぶ。
     pub(super) fn note_background(&self, runtime: &dyn AgentRuntime, events: &[DeckEvent]) {
         let running = runtime.background_sessions();
-        lock(&self.background).note(running, events, self.clock.now());
+        let parked: HashSet<SessionId> = runtime.parked_sessions().into_iter().collect();
+        let live = runtime.live_sessions();
+        let woken = {
+            let mut background = lock(&self.background);
+            background.note(running, events, self.clock.now());
+            background.woken(parked, &live)
+        };
+        // 止めた会話に続きを送って起こしたものは、始めたばかりの作業に数える。送る道がいくつもあるので、
+        // 送る側ではなくここで見る。
+        for id in woken {
+            if let Ok(session) = self.owned_session(&id) {
+                self.note_work_start(session.role.unwrap_or(SessionRole::Chat), &session);
+            }
+        }
     }
 
     /// 枠に数える裏の作業を持つセッション。

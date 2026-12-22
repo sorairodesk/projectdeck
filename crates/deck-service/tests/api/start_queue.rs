@@ -836,3 +836,263 @@ async fn a_queue_that_is_not_utf8_is_kept_aside() {
         "中身が残らず、次の保存で上書きされた"
     );
 }
+
+async fn wait_after(h: &Harness, issue: u32, before: &Track) {
+    let after = SetTrackAfterRequest {
+        after: vec![before.id.clone()],
+        auto_start: true,
+        prompt: Some("続きの作業".into()),
+        idempotency_key: key(&format!("after-{issue}")),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(h, issue).await);
+    let _: Track = read(h.post(&path, &after).await).await;
+}
+
+async fn done_track(h: &Harness) -> Track {
+    let create = CreateTrackRequest {
+        column: Column::Done,
+        ..new_track("先に終わるもの", vec![], "before")
+    };
+    read(h.post("/v2/tracks", &create).await).await
+}
+
+async fn choose_mac(h: &Harness) {
+    let on = SetDeviceAvailableRequest { available: true };
+    read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+    let set = SetProjectHostsRequest {
+        work: Some(WorkHostChoice::Device(HostId("macbook".into()))),
+        data: None,
+    };
+    let _: ProjectHosts = read(h.post("/v2/projects/p/hosts", &set).await).await;
+}
+
+/// `away` がある間は 255 で終わる ssh。
+#[cfg(unix)]
+fn switchable_ssh(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let away = dir.join("away");
+    let ssh = dir.join("ssh");
+    std::fs::write(&ssh, format!("#!/bin/sh\n[ -e '{}' ] && exit 255\nprintf 'cores 8\\nload 0.1\\ndisk 400000000 300000000 /\\n'\n", away.display())).unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (ssh, away)
+}
+
+/// 企画で決めた端末につながらないと測れている間に、前の Track が終わった自動の開始は、失敗にせずに待ち、つながったら始める。
+#[cfg(unix)]
+#[tokio::test]
+async fn automatic_starts_wait_while_the_chosen_device_is_unreachable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ssh, away) = switchable_ssh(dir.path());
+    let devices = devices().measuring(&ssh, dir.path().to_path_buf(), Default::default());
+    let (h, _app) = open_queue(devices).await;
+    choose_mac(&h).await;
+    let before = done_track(&h).await;
+    wait_after(&h, 2, &before).await;
+    std::fs::write(&away, "").unwrap();
+    h.service.refresh_host_capacity();
+    h.service.start_ready_tracks().unwrap();
+    let auto = card_of(&h.state().await, 2).track.auto_start.unwrap();
+    assert_eq!(auto.started, None);
+    // つながるようになった。
+    std::fs::remove_file(&away).unwrap();
+    h.service.refresh_host_capacity();
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "続きの作業").len(), 1, "つながっても始まらない");
+}
+
+/// もうつながるのに、まだ測り直していない間も、失敗にせずに待つ。
+#[cfg(unix)]
+#[tokio::test]
+async fn automatic_starts_survive_a_device_that_just_came_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ssh, away) = switchable_ssh(dir.path());
+    let devices = devices().measuring(&ssh, dir.path().to_path_buf(), Default::default());
+    let (h, _app) = open_queue(devices).await;
+    choose_mac(&h).await;
+    let before = done_track(&h).await;
+    wait_after(&h, 2, &before).await;
+    std::fs::write(&away, "").unwrap();
+    h.service.refresh_host_capacity();
+    std::fs::remove_file(&away).unwrap(); // もうつながるが、まだ測り直していない
+    h.service.start_ready_tracks().unwrap();
+    h.service.refresh_host_capacity();
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "続きの作業").len(), 1);
+}
+
+/// 測る前に SSH が切れた端末へ、待っている Track を dot が頼み直しても、前の待ちは残る。
+#[tokio::test]
+async fn asking_again_when_the_folder_fails_keeps_the_wait() {
+    let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (h, app) = open_queue(failing_mac(away.clone(), Some(1))).await;
+    choose_mac(&h).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_on_mac(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    away.store(true, Ordering::SeqCst);
+    put_on_mac(&h, &first, SessionState::Idle);
+    let arguments = serde_json::json!({ "track": track_id(&h, 2).await, "prompt": "#2 を実装する", "model": "opus" });
+    let (is_error, text) = tool(&app, "project-p", "start_track_session", arguments).await;
+    assert!(is_error && text.contains("順番待ちに残って"), "{text}");
+    assert!(
+        badge(&h, 2).await.is_some(),
+        "頼み直しで、前からの待ちが消えた"
+    );
+}
+
+/// 端末の SSH が切れた直後の回に、つなごうとするのは1件だけ（1件ごとに SSH の時間切れを待たない）。
+#[tokio::test]
+async fn a_dead_device_is_tried_once_per_round() {
+    let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (gone, count) = (away.clone(), tried.clone());
+    let mac = DeviceSettings {
+        id: HostId("macbook".into()),
+        name: "MacBook".into(),
+        kind: DeviceKind::Mac,
+        remote: Some(RemoteDevice {
+            ssh: "user@macbook".into(),
+            keys: SshKeys::default(),
+            program: "/Users/user/.local/bin/claude".into(),
+            workspaces: Arc::new(move |_, _, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                match gone.load(Ordering::SeqCst) {
+                    true => Err("SSH でつながらない".into()),
+                    false => Ok(PathBuf::from("/Users/user/wt")),
+                }
+            }),
+        }),
+        mounts: Vec::new(),
+    };
+    let devices = Devices::in_memory(vec![mac])
+        .serving(HostId("server".into()), Vec::new())
+        .limiting([(HostId("macbook".into()), 1)].into());
+    let h = harness_full(MemoryStore::default(), None, true, None, devices);
+    {
+        let mut works = h.works.lock().unwrap();
+        for n in 10..16 {
+            let mut w = works.works[0].clone();
+            w.work.issue = IssueNumber(n);
+            works.works.push(w);
+        }
+    }
+    h.service.poll_works().unwrap();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    choose_mac(&h).await;
+    for issue in 10..16 {
+        let id = track_id(&h, issue).await;
+        adopt(&h, &id, &format!("adopt-{issue}")).await;
+    }
+    let app = mcp_router(h.service.clone());
+    let first = started_session(&start(&h, &app, 10).await);
+    put_on_mac(&h, &first, SessionState::Working);
+    for issue in 11..16 {
+        assert_eq!(start(&h, &app, issue).await["status"], "waiting");
+    }
+    away.store(true, Ordering::SeqCst);
+    put_on_mac(&h, &first, SessionState::Idle);
+    tried.store(0, Ordering::SeqCst);
+    h.service.start_ready_tracks().unwrap();
+    let n = tried.load(Ordering::SeqCst);
+    assert!(n <= 1, "1回に {n} 回つなごうとした");
+}
+
+/// 一度やり直しになった待ちは、ずっとあとにまた切れても、その1回では消えない。
+#[tokio::test]
+async fn a_second_outage_much_later_keeps_the_wait() {
+    let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (h, app) = open_queue(failing_mac(away.clone(), Some(1))).await;
+    choose_mac(&h).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_on_mac(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    // 1回目：少しの間だけ切れた。
+    away.store(true, Ordering::SeqCst);
+    put_on_mac(&h, &first, SessionState::Idle);
+    h.service.start_ready_tracks().unwrap();
+    assert!(badge(&h, 2).await.is_some());
+    // つながって、前の作業が続きで枠を使う。
+    away.store(false, Ordering::SeqCst);
+    put_on_mac(&h, &first, SessionState::Working);
+    h.advance(24 * 60 * 60);
+    h.service.start_ready_tracks().unwrap();
+    assert!(badge(&h, 2).await.is_some());
+    // 翌日、また少しの間だけ切れた。
+    away.store(true, Ordering::SeqCst);
+    put_on_mac(&h, &first, SessionState::Idle);
+    h.service.start_ready_tracks().unwrap();
+    assert!(
+        badge(&h, 2).await.is_some(),
+        "翌日の1回の失敗で待ちが消えた"
+    );
+}
+
+/// 利用者が、プロセスを止めた作業の会話に続きを送って起こしたものも、続けて始めた数に入る。
+#[tokio::test]
+async fn messages_that_wake_parked_work_count_as_starts() {
+    let devices = Devices::in_memory(Vec::new()).serving(HostId("server".into()), Vec::new());
+    let (h, app) = open_queue_with(devices, Some(60)).await;
+    {
+        let mut works = h.works.lock().unwrap();
+        for n in 10..14 {
+            let mut w = works.works[0].clone();
+            w.work.issue = IssueNumber(n);
+            works.works.push(w);
+        }
+    }
+    h.service.poll_works().unwrap();
+    for issue in 10..14 {
+        let id = track_id(&h, issue).await;
+        adopt(&h, &id, &format!("adopt-{issue}")).await;
+    }
+    monitor(
+        &h,
+        FixedProbe {
+            cores: 4,
+            free_mib: 64_000,
+            load: 0,
+        },
+    );
+    h.service.refresh_host_capacity();
+    let mut parked = Vec::new();
+    for issue in [10, 11, 12] {
+        let id = started_session(&start(&h, &app, issue).await);
+        put_state(&h, &id, SessionState::Working);
+        put_state(&h, &id, SessionState::Idle);
+        h.advance(130);
+        parked.push(id);
+    }
+    for _ in 0..4 {
+        h.service.pump_runtime();
+    }
+    h.advance(130);
+    for _ in 0..4 {
+        h.service.pump_runtime();
+    }
+    let before = h.runtime.calls().len();
+    for id in &parked {
+        let sent = h
+            .post(
+                &format!("/v2/sessions/{id}/messages"),
+                &say("続き", &format!("m-{id}")),
+            )
+            .await;
+        assert!(sent.status().is_success());
+    }
+    let woken = h.runtime.calls()[before..]
+        .iter()
+        .filter(|c| matches!(c, RuntimeCall::Start(s) if matches!(s.start, StartFrom::Resume(_))))
+        .count();
+    // 起きたことは、出来事を取り出す次の回（本番では 250 ms ごと）に分かる。
+    h.service.pump_runtime();
+    let next = start(&h, &app, 13).await;
+    assert_eq!(woken, 3);
+    assert_eq!(
+        next["status"], "waiting",
+        "{woken} 件を起こした直後に、新しい作業が始まった"
+    );
+}
