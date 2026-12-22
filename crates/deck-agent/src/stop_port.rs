@@ -103,6 +103,8 @@ pub struct Registration {
     pub role: String,
     /// 起動元。
     pub started_by: StartedBy,
+    /// bot の仕事を受けた実行として起こした。起動元とは別で、あとからは [`StopPort::mark_bot_work`] で付ける。
+    pub bot_work: bool,
     /// 対象区画の digest（作業フォルダなどから作る）。
     pub scope_digest: String,
     pub supervisor: Arc<dyn Supervisor>,
@@ -116,6 +118,8 @@ pub struct UnprovenExecution {
     /// 起動の役割。予約だけの間は、まだ分からない。
     pub role: Option<String>,
     pub started_by: StartedBy,
+    /// bot の仕事を受けた。
+    pub bot_work: bool,
 }
 
 /// 登録の結果。以後の要求はこの世代と照合する。
@@ -251,6 +255,7 @@ struct Retired {
     generation: u64,
     role: Option<String>,
     started_by: StartedBy,
+    bot_work: bool,
     scope_digest: String,
     proof: ExitProof,
     supervision: Supervision,
@@ -260,6 +265,7 @@ struct Retired {
 struct Pending {
     generation: u64,
     started_by: StartedBy,
+    bot_work: bool,
     scope_digest: String,
 }
 
@@ -310,6 +316,7 @@ impl Registry {
                 generation: pending.generation,
                 role: None,
                 started_by: pending.started_by,
+                bot_work: pending.bot_work,
                 scope_digest: pending.scope_digest,
                 proof: NEVER_LAUNCHED,
                 supervision: Supervision::NeverStarted,
@@ -417,6 +424,17 @@ impl StopPort {
         scope_digest: &str,
         started_by: StartedBy,
     ) -> Result<Reservation, StopError> {
+        self.reserve_for(execution_id, scope_digest, started_by, false)
+    }
+
+    /// [`Self::reserve`] に、bot の仕事を受けた実行として起こすかを添える。
+    pub fn reserve_for(
+        &self,
+        execution_id: &str,
+        scope_digest: &str,
+        started_by: StartedBy,
+        bot_work: bool,
+    ) -> Result<Reservation, StopError> {
         if execution_id.is_empty() || scope_digest.is_empty() {
             return Err(StopError::NotRegistered(
                 "実行IDまたは区画 digest が空".into(),
@@ -440,6 +458,7 @@ impl StopPort {
             Pending {
                 generation,
                 started_by,
+                bot_work,
                 scope_digest: scope_digest.to_string(),
             },
         );
@@ -525,6 +544,25 @@ impl StopPort {
         Ok(registered)
     }
 
+    /// 生きている登録の世代に「bot の仕事を受けた」と記録する。渡せなかったときも消さない（対象に入る側に
+    /// 倒す）。その世代の登録がなければ `false`。
+    pub fn mark_bot_work(&self, execution_id: &str, generation: u64) -> bool {
+        let mut registry = self.lock();
+        let Registry {
+            entries, displaced, ..
+        } = &mut *registry;
+        let Some(entry) = entries
+            .get_mut(execution_id)
+            .into_iter()
+            .chain(displaced.iter_mut())
+            .find(|e| e.registration.execution_id == execution_id && e.generation == generation)
+        else {
+            return false;
+        };
+        entry.registration.bot_work = true;
+        true
+    }
+
     fn cancel(&self, execution_id: &str, generation: u64) {
         let mut registry = self.lock();
         if let Some(pending) = registry.take_pending(execution_id, generation) {
@@ -561,6 +599,7 @@ impl StopPort {
                     generation,
                     role: Some(entry.registration.role),
                     started_by: entry.registration.started_by,
+                    bot_work: entry.registration.bot_work,
                     scope_digest: entry.registration.scope_digest,
                     proof,
                     supervision,
@@ -583,6 +622,7 @@ impl StopPort {
                     generation,
                     role: Some(entry.registration.role),
                     started_by: entry.registration.started_by,
+                    bot_work: entry.registration.bot_work,
                     scope_digest: entry.registration.scope_digest,
                     proof,
                     supervision,
@@ -674,6 +714,7 @@ impl StopPort {
             execution_generation: r.generation,
             role: r.role.clone(),
             started_by: r.started_by,
+            bot_work: r.bot_work,
         };
         let mut all: Vec<UnprovenExecution> = registry
             .entries
@@ -684,6 +725,7 @@ impl StopPort {
                 execution_generation: e.generation,
                 role: Some(e.registration.role.clone()),
                 started_by: e.registration.started_by,
+                bot_work: e.registration.bot_work,
             })
             .collect();
         all.extend(registry.pending.iter().map(|(id, p)| UnprovenExecution {
@@ -691,6 +733,7 @@ impl StopPort {
             execution_generation: p.generation,
             role: None,
             started_by: p.started_by,
+            bot_work: p.bot_work,
         }));
         all.extend(
             registry
@@ -1038,6 +1081,7 @@ mod tests {
             execution_id: id.into(),
             role: "work".into(),
             started_by: StartedBy::Bot,
+            bot_work: false,
             scope_digest: scope_digest(&["/work", id]),
             supervisor,
         }
@@ -1533,6 +1577,7 @@ mod tests {
         };
         let manual = |id: &str, supervisor: Arc<dyn Supervisor>| Registration {
             started_by: StartedBy::Manual,
+            bot_work: false,
             ..registration(id, supervisor)
         };
         // 同じ実行を手動で始めて、bot が続けた。

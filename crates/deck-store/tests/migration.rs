@@ -1145,7 +1145,7 @@ fn a_v43_store_gains_the_bot_control_tables_and_keeps_existing_data() {
     assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
     assert_eq!(store.state().unwrap(), before);
     assert_eq!(store.bot_control_load().unwrap(), None);
-    assert_eq!(tables_starting_with(&location, "bot_"), 9);
+    assert_eq!(tables_starting_with(&location, "bot_"), 10);
     drop(store);
     let floor: u32 = rusqlite::Connection::open(&location.database)
         .unwrap()

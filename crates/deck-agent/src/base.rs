@@ -44,6 +44,11 @@ pub struct LaunchSpec {
     pub role: SessionRole,
     /// 起動元（#773）。既定は `Bot` で、利用者が画面・API から直接始める入口だけが `Manual` を入れる。
     pub started_by: crate::StartedBy,
+    /// bot が仕事を送った実行として起こす（#773）。起動元とは別で、手動で始めたセッションにも付く。
+    pub bot_work: bool,
+    /// bot が始めた実行の対象のリポジトリ。枠の順番待ちから起こすときに、保護中でないかを確かめるのに使う
+    /// （[`crate::StartPermit`]）。リポジトリに属さないものは `None`。
+    pub bot_repos: Vec<deck_api::RepoRef>,
     /// 作業フォルダ。作業用はその Issue の worktree。
     pub cwd: PathBuf,
     pub start: StartFrom,
@@ -320,6 +325,14 @@ pub trait AgentRuntime: Send {
     fn write_unknown(&self, _session: &SessionId) -> bool {
         false
     }
+    /// セッションの実行に「bot の仕事を受けた」と記録する（#773）。bot の文を渡す直前に呼ぶ。停止の確認対象に
+    /// 入り、その世代の実行が終わったと確かめるまで消えない。プロセスが止まっていれば、次に起こす実行に付く。
+    /// 停止ポートにつながない実装は何もしない。
+    fn mark_bot_work(&mut self, _session: &SessionId) -> Result<(), AgentError> {
+        Ok(())
+    }
+    /// 順番待ちから bot の実行を起こしてよいかを聞く先を決める（#773）。順番待ちを持たない実装は何もしない。
+    fn set_start_permit(&mut self, _permit: std::sync::Arc<dyn crate::StartPermit>) {}
     fn answer_permission(
         &mut self,
         session: &SessionId,
@@ -356,7 +369,8 @@ pub trait AgentRuntime: Send {
     fn is_fenced(&self) -> bool {
         false
     }
-    /// このセッションに送ると、順番を待たずに処理が始まる。
+    /// このセッションに送ると、順番を待たずに処理が始まる。持っていないセッションなら、新しく起こしても
+    /// 順番を待たない。
     fn can_run_now(&self, _session: &SessionId) -> bool {
         true
     }

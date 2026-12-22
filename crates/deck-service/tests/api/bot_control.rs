@@ -919,6 +919,7 @@ async fn a_deployment_without_execution_unit_supervision_never_reaches_paused() 
         execution_id: "coord-1".into(),
         role: "coordinator".into(),
         started_by: deck_agent::StartedBy::Bot,
+        bot_work: false,
         scope_digest: scope_digest(&["/work", "coord-1"]),
         supervisor: supervisor.clone(),
     })
@@ -961,6 +962,7 @@ async fn a_run_retired_before_the_first_probe_without_supervision_never_hands_of
                 execution_id: "gone-1".into(),
                 role: "worker".into(),
                 started_by: deck_agent::StartedBy::Bot,
+                bot_work: false,
                 scope_digest: scope_digest(&["/work", "gone-1"]),
                 supervisor: supervisor.clone(),
             })
@@ -1024,6 +1026,7 @@ async fn a_restart_with_the_same_id_does_not_erase_the_unverified_prior_generati
         execution_id: "resume-1".into(),
         role: "worker".into(),
         started_by: deck_agent::StartedBy::Bot,
+        bot_work: false,
         scope_digest: scope_digest(&["/work", "resume-1"]),
         supervisor,
     };
@@ -1095,6 +1098,7 @@ async fn a_restart_over_a_run_that_was_never_retired_keeps_the_prior_generation(
         execution_id: "resume-2".into(),
         role: "worker".into(),
         started_by: deck_agent::StartedBy::Bot,
+        bot_work: false,
         scope_digest: scope_digest(&["/work", "resume-2"]),
         supervisor,
     };
@@ -1237,6 +1241,7 @@ fn supervise(
         execution_id: session.0.clone(),
         role: "work".into(),
         started_by: started.expect("作業を起こした"),
+        bot_work: false,
         scope_digest: deck_agent::scope_digest(&["/tmp/ws-work", &session.0]),
         supervisor: supervisor.clone(),
     })
@@ -1393,6 +1398,7 @@ fn execution(
         execution_id: id.into(),
         role: "work".into(),
         started_by,
+        bot_work: false,
         scope_digest: deck_agent::scope_digest(&["/work", id]),
         supervisor,
     }
@@ -1416,6 +1422,27 @@ async fn a_registration_without_a_saved_session_holds_the_pause_unless_it_was_ma
         h.service.bot_drive().unwrap();
         assert_eq!(pausing_on(&h), expected, "{by:?}");
     }
+}
+
+/// 手動で始めた実行でも、bot が仕事を渡した世代は、終わるまで停止済みにならない（企画に dot がなくても）。
+#[tokio::test]
+async fn a_manual_run_that_received_bot_work_holds_the_pause_until_it_ends() {
+    use deck_agent::{FAKE_PROOF, FakeSupervisor, Observation, StartedBy, StopPort};
+    let h = harness();
+    let port = StopPort::new(0);
+    let supervisor = FakeSupervisor::alive();
+    port.register(deck_agent::Registration {
+        bot_work: true,
+        ..execution("hand-1", StartedBy::Manual, supervisor.clone())
+    })
+    .unwrap();
+    h.service.set_bot_stop_port(port);
+    run(&h, pause_none("p1", 0)).unwrap();
+    h.service.bot_drive().unwrap();
+    assert_eq!(pausing_on(&h), (BotPhase::Pausing, vec!["hand-1".into()]));
+    supervisor.set_observation(Observation::ExitedAndReaped(FAKE_PROOF));
+    h.service.bot_drive().unwrap();
+    assert_eq!(pausing_on(&h), (BotPhase::Paused, vec![]));
 }
 
 /// 予約中に停止の確認が走っても、フェンスで登録を断れば、次の確認で項目が解消する。

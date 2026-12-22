@@ -85,10 +85,9 @@ impl Service {
         };
         let pending = |id: &SessionId| lock(&self.dot_workers).is_recorded(id);
         let queued = |id: &SessionId| {
-            inner
-                .store
-                .queued_messages(&QueueTarget::Session(id.clone()))
-                .map_or(true, |queued| !queued.is_empty())
+            // 読めなければ、残っているものとして終わらせない。
+            super::send_queue::queued_in(inner.store.as_ref(), &QueueTarget::Session(id.clone()))
+                .unwrap_or(true)
         };
         let done = settle(&state, &|session| {
             held.contains(&session.id)

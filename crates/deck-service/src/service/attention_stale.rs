@@ -331,7 +331,7 @@ impl Service {
     /// 終わった作業のセッションを片付けた（`settle_stale_sessions`）あとに呼ぶ。
     pub(crate) fn close_stale_attention(&self, runtime: &mut dyn AgentRuntime) {
         let now = self.clock.now();
-        let mut told: Vec<(CoordinatorId, String)> = Vec::new();
+        let mut told: Vec<(CoordinatorId, AttentionItem, String)> = Vec::new();
         {
             let mut inner = lock(&self.inner);
             for (item, reason) in find_stale(&inner, now) {
@@ -349,12 +349,14 @@ impl Service {
                 if is_dot_write(&item.id)
                     && let Ok(Some(coordinator)) = dot_requester(&mut inner, &item)
                 {
-                    told.push((coordinator, closed_write_text(&item, &reason)));
+                    let text = closed_write_text(&item, &reason);
+                    told.push((coordinator, item, text));
                 }
             }
         }
-        for (coordinator, text) in told {
-            self.queue_dot_result(runtime, &coordinator, text);
+        for (coordinator, item, text) in told {
+            let repos = self.repos_of_attention(&item);
+            self.queue_dot_result(runtime, &coordinator, repos, text);
         }
     }
 }

@@ -14,6 +14,7 @@ use std::path::Path;
 use deck_agent::{AgentRuntime, StartFrom, StartedBy};
 use deck_api::*;
 
+use super::bot_send::BotSent;
 use super::{Chosen, Service, agent_error, api_error, conflict, is_ended, launch_spec};
 use crate::coordinator::resume_info;
 
@@ -218,13 +219,15 @@ impl Service {
         if !work {
             return false;
         }
-        let sent = self
-            .revive_if_unknown(runtime, id, StartedBy::Bot)
-            .and_then(|()| self.ensure_not_restoring(id))
-            .and_then(|()| runtime.send(id, RESUME_TEXT).map_err(agent_error));
-        self.pump_locked(runtime);
+        let sent = self.bot_send_to_session(runtime, id, RESUME_TEXT, &[]);
         match sent {
-            Ok(_) => true,
+            Ok(BotSent::Sent(_) | BotSent::Queued(_)) => true,
+            Ok(BotSent::Held) => {
+                eprintln!(
+                    "deck-service: bot が停止中か、リポジトリが保護中なので、再起動で止まった {id} に続きを頼まない"
+                );
+                false
+            }
             Err(error) => {
                 eprintln!(
                     "deck-service: 再起動で止まった {id} に続きを頼めない: {}",

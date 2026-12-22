@@ -19,6 +19,8 @@ use deck_agent::{AgentRuntime, StartedBy};
 use deck_api::*;
 use deck_store::{StoreError, StoredState};
 
+use super::bot_control::gate::BotTarget;
+use super::bot_send::BotSent;
 use super::tracks::{linked_pr, stored_track};
 use super::{Chosen, Service, held_sessions, invalid, is_ended, lane_lock, lock};
 
@@ -407,7 +409,10 @@ impl Service {
             }
             Err(unreadable) => return self.hold_for_harness(&track.project, &unreadable),
         };
-        let outcome = self.start_track_work(runtime, state, track, work, issue, harness_start);
+        let started = self.start_track_work(runtime, state, track, work, issue, harness_start);
+        let Some(outcome) = started else {
+            return Ok(None);
+        };
         // 予算の決まりで止めたときは、結果を残さずに待つ（答えか期間の切り替わりのあと、次の回に始める。#223）。
         if outcome.error.as_deref().is_some_and(|error| {
             super::budget_policy::is_budget_refusal(error)
@@ -441,7 +446,8 @@ impl Service {
         Ok(None)
     }
 
-    /// 自動で始める作業のセッションを始める（もう持っていれば、そこへ送る）。
+    /// 自動で始める作業のセッションを始める（もう持っていれば、そこへ送る）。bot の停止か保護で始めなかったら
+    /// `None`。
     fn start_track_work(
         &self,
         runtime: &mut dyn AgentRuntime,
@@ -450,13 +456,20 @@ impl Service {
         work: WorkRef,
         issue: GitHubItem,
         harness_start: Option<String>,
-    ) -> AutoStarted {
+    ) -> Option<AutoStarted> {
         let at = self.clock.now();
-        let failed = |error: String| AutoStarted {
-            at,
-            session: None,
-            error: Some(error),
+        let failed = |error: String| {
+            Some(AutoStarted {
+                at,
+                session: None,
+                error: Some(error),
+            })
         };
+        // 保護中のリポジトリの Track は始めず、解けたあとの回に見直す（#773）。
+        let target = BotTarget::repo(&work.repo);
+        if !self.bot.gate.allows(&target) {
+            return None;
+        }
         let prompt = start_prompt(track, state, &issue, harness_start);
         // Deck がもう持っている、この Track の作業のセッションがあれば、そこへ送る。
         let bound: HashSet<&SessionId> = state
@@ -477,21 +490,24 @@ impl Service {
                 && !is_ended(s.state)
         });
         if let Some(session) = running {
-            if let Err(error) = self.ensure_not_restoring(&session.id) {
-                return failed(error.message);
-            }
-            return match runtime.send(&session.id, &prompt) {
-                Ok(_) => {
+            return match self.bot_send_to_session(
+                runtime,
+                &session.id,
+                &prompt,
+                std::slice::from_ref(&work.repo),
+            ) {
+                Ok(BotSent::Sent(_) | BotSent::Queued(_)) => {
                     self.assign_project_dot(&session.id, &track.project);
                     self.remember_decided(&session.id, &prompt, state, &work);
-                    self.pump_locked(runtime);
-                    AutoStarted {
+                    Some(AutoStarted {
                         at,
                         session: Some(session.id.clone()),
                         error: None,
-                    }
+                    })
                 }
-                Err(error) => failed(format!("セッションに送れない: {error}")),
+                // bot の停止中か、リポジトリの保護中。始めていないので、解けたあとの回に見直す。
+                Ok(BotSent::Held) => None,
+                Err(error) => failed(format!("セッションに送れない: {}", error.message)),
             };
         }
         let targets = vec![
@@ -514,12 +530,14 @@ impl Service {
             Ok(response) => {
                 self.assign_project_dot(&response.session.id, &track.project);
                 self.remember_decided(&response.session.id, &prompt, state, &work);
-                AutoStarted {
+                Some(AutoStarted {
                     at,
                     session: Some(response.session.id),
                     error: None,
-                }
+                })
             }
+            // 始めようとしている間に止まったか、保護された。
+            Err(_) if !self.bot.gate.allows(&target) => None,
             Err(error) => failed(error.message),
         }
     }

@@ -5,6 +5,7 @@ mod attention_limits;
 mod attention_pressure;
 mod board;
 mod bot_control;
+mod bot_outbox;
 mod coordinator;
 mod decision_explanation;
 mod harness;

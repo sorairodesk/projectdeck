@@ -1,0 +1,263 @@
+//! bot が作業セッションへ送る文の入口（#773）。
+//!
+//! Deck の知らせ（PR の節目、ぶつかりの見張り）、自動で始める Track、中断した作業の再開、dot の道具と窓口からの
+//! 送信は、すべて [`Service::bot_send_to_session`] を通る。利用者の送信（`sessions.rs`）は変えない。
+//!
+//! - 停止と保護の確認は、起動の門（[`super::bot_control::gate`]）の読み取りロックの中で行い、渡し終えるまで持つ。
+//!   停止は門の書き込みロックの中でフェンスを閉じるので、送信は「閉じる前に済んだ」か「行われない」のどちらかに
+//!   なる。
+//! - `runtime.send` を bot の文で呼ぶのは [`Service::bot_deliver`] だけ。渡す前に、その実行を「bot の仕事を受けた」と
+//!   停止ポートに記録するので、閉じる前に始まったターンは停止の確認対象に入る。
+//! - すぐに渡せない文は `ProcessPool` にためず、`bot_outbox`（[`deck_store::BotOutboxStore`]）に入れる。渡すのは
+//!   `send_queue.rs` の配送で、確認をやり直してから、同じ [`Service::bot_deliver`] で渡す。
+
+use std::hash::BuildHasher;
+
+use deck_agent::{AgentError, AgentRuntime, StartedBy};
+use deck_api::*;
+use deck_store::{NewBotMessage, QueueTarget, StoreError, StoredState};
+
+use super::bot_control::gate::{BotPermit, BotTarget};
+use super::revive::ended_session;
+use super::send_queue::session_busy;
+use super::{Service, agent_error, bot_control, is_ended, lock, new_id};
+
+/// [`Service::bot_send_to_session`] の結果。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BotSent {
+    /// 渡した。
+    Sent(SendOutcome),
+    /// 相手が今は受け取れないので、`bot_outbox` にためた。
+    Queued(SendOutcome),
+    /// bot が止まっているか、対象が保護中なので、渡さず、ためてもいない。
+    Held,
+}
+
+impl BotSent {
+    /// 渡したか、ためた結果。渡せなければ、停止中か保護中のエラー（dot の道具と窓口用）。
+    pub(crate) fn accepted(self, running: bool) -> Result<SendOutcome, ApiError> {
+        match self {
+            Self::Sent(outcome) | Self::Queued(outcome) => Ok(outcome),
+            Self::Held if running => Err(bot_control::held()),
+            Self::Held => Err(bot_control::fenced()),
+        }
+    }
+}
+
+/// Track につないだ Issue・PR のリポジトリ（重なりを除く）。
+pub(super) fn track_repos(track: &Track) -> Vec<RepoRef> {
+    distinct(track.links.iter().filter_map(|link| match &link.item {
+        TrackItem::Issue(item) | TrackItem::Pr(item) => Some(item.repo().clone()),
+        TrackItem::Doc(_) => None,
+    }))
+}
+
+pub(super) fn distinct(repos: impl IntoIterator<Item = RepoRef>) -> Vec<RepoRef> {
+    let mut found: Vec<RepoRef> = Vec::new();
+    for repo in repos {
+        if !found.contains(&repo) {
+            found.push(repo);
+        }
+    }
+    found
+}
+
+/// 紐づけの Work のリポジトリ。なければ、つないだ Track の Issue・PR のリポジトリ。
+fn repos_of<'a>(
+    state: &StoredState,
+    targets: impl Iterator<Item = &'a BindingTarget> + Clone,
+) -> Vec<RepoRef> {
+    let works = distinct(targets.clone().filter_map(|target| match target {
+        BindingTarget::Work(work) => Some(work.repo.clone()),
+        BindingTarget::Track(_) | BindingTarget::Project(_) => None,
+    }));
+    if !works.is_empty() {
+        return works;
+    }
+    distinct(
+        targets
+            .filter_map(|target| match target {
+                BindingTarget::Track(id) => state.tracks.iter().find(|t| &t.id == id),
+                BindingTarget::Work(_) | BindingTarget::Project(_) => None,
+            })
+            .flat_map(track_repos),
+    )
+}
+
+/// セッションの仕事のリポジトリ。
+pub(super) fn session_repos(state: &StoredState, id: &SessionId) -> Vec<RepoRef> {
+    repos_of(
+        state,
+        state
+            .bindings
+            .iter()
+            .filter(|b| &b.session == id)
+            .map(|b| &b.target),
+    )
+}
+
+impl Service {
+    /// 起動の紐づけ先のリポジトリ。Work にも Track にも決まらなければ、企画のリポジトリの全部。
+    pub(super) fn repos_of_targets(
+        &self,
+        targets: &[BindingTarget],
+    ) -> Result<Vec<RepoRef>, StoreError> {
+        let state = lock(&self.inner).store.state()?;
+        let found = repos_of(&state, targets.iter());
+        if !found.is_empty() {
+            return Ok(found);
+        }
+        Ok(distinct(targets.iter().flat_map(|target| {
+            let project = match target {
+                BindingTarget::Project(id) => state.projects.iter().find(|p| &p.id == id),
+                BindingTarget::Track(_) | BindingTarget::Work(_) => None,
+            };
+            project.map_or_else(Vec::new, |project| project.repos.clone())
+        })))
+    }
+
+    /// dot への知らせに付ける、セッションの仕事のリポジトリ。読めなければ、分からないとして空。
+    pub(super) fn repos_of_session(&self, id: &SessionId) -> Vec<RepoRef> {
+        let state = lock(&self.inner).store.state();
+        state.map_or_else(|_| Vec::new(), |state| session_repos(&state, id))
+    }
+
+    /// dot への知らせに付ける、企画のリポジトリ（どのリポジトリの話かを1つに決められない知らせ用）。
+    pub(super) fn repos_of_project(&self, id: &ProjectId) -> Vec<RepoRef> {
+        let state = lock(&self.inner).store.state();
+        let projects = state.map_or_else(|_| Vec::new(), |state| state.projects);
+        projects
+            .into_iter()
+            .find(|p| &p.id == id)
+            .map_or_else(Vec::new, |p| p.repos)
+    }
+
+    /// dot への知らせに付ける、判断待ちの対象のリポジトリ。
+    pub(super) fn repos_of_attention(&self, item: &AttentionItem) -> Vec<RepoRef> {
+        match (&item.work, &item.session) {
+            (Some(work), _) => vec![work.repo.clone()],
+            (None, Some(session)) => self.repos_of_session(session),
+            (None, None) => Vec::new(),
+        }
+    }
+
+    /// 送り先の対象。`repos` が空なら送り先から決め、それでも決まらなければ `Unknown`（有効な排他が1つでもあれば
+    /// 渡さない）。
+    pub(super) fn bot_target_of(
+        &self,
+        id: &SessionId,
+        repos: &[RepoRef],
+    ) -> Result<BotTarget, StoreError> {
+        if !repos.is_empty() {
+            return Ok(BotTarget::of(repos));
+        }
+        let found = session_repos(&lock(&self.inner).store.state()?, id);
+        Ok(if found.is_empty() {
+            BotTarget::Unknown
+        } else {
+            BotTarget::Repos(found)
+        })
+    }
+
+    /// bot の文を作業セッションへ送る。`runtime` のロックを持ったまま呼ぶ。`repos` は文の対象（空なら送り先から
+    /// 決める）。
+    pub(crate) fn bot_send_to_session(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+        text: &str,
+        repos: &[RepoRef],
+    ) -> Result<BotSent, ApiError> {
+        self.pump_locked(runtime);
+        if is_ended(self.owned_session(id)?.state) {
+            return Err(ended_session());
+        }
+        self.ensure_not_restoring(id)?;
+        let target = self.bot_target_of(id, repos)?;
+        // 渡せない相手のプロセスを、わざわざ起こし直さない。渡してよいかは、下の許可で決める。
+        if !self.bot.gate.allows(&target) {
+            return Ok(BotSent::Held);
+        }
+        let draining = self.draining();
+        if !draining && let Err(error) = self.revive_if_unknown(runtime, id, StartedBy::Bot) {
+            // 起こし直しは停止ポートのフェンスを通る。止まったために断られたのなら、失敗ではない。
+            return if self.bot_running() {
+                Err(error)
+            } else {
+                Ok(BotSent::Held)
+            };
+        }
+        self.bot_boundary("bot_send");
+        let Some(permit) = self.bot.gate.permit(&target) else {
+            return Ok(BotSent::Held);
+        };
+        let queue = QueueTarget::Session(id.clone());
+        let ready = !draining
+            && !session_busy(self.owned_session(id)?.state)
+            && !self.has_deliverable(&queue)?
+            && runtime.can_run_now(id);
+        if !ready {
+            self.put_bot_message(queue, repos.to_vec(), text)?;
+            return Ok(BotSent::Queued(queued()));
+        }
+        let sent = self.bot_deliver(&permit, runtime, id, text);
+        // `pump_locked` は順番待ちを起こすときに門を取るので、呼ぶ前に放す。
+        drop(permit);
+        self.pump_locked(runtime);
+        match sent {
+            Ok(outcome) => Ok(BotSent::Sent(outcome)),
+            Err(AgentError::Fenced) => Ok(BotSent::Held),
+            Err(error) => Err(agent_error(error)),
+        }
+    }
+
+    /// 許可を持って、bot の文を動ける相手に渡す。渡す前に「bot の仕事を受けた」と記録し、渡せなくても消さない
+    /// （停止の確認対象に入る側に倒す）。
+    pub(super) fn bot_deliver(
+        &self,
+        _permit: &BotPermit<'_>,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+        text: &str,
+    ) -> Result<SendOutcome, AgentError> {
+        runtime.mark_bot_work(id)?;
+        runtime.send(id, text)
+    }
+
+    /// bot の文を `bot_outbox` に足す。保存だけで、渡すときに停止と保護を確かめる。
+    pub(super) fn put_bot_message(
+        &self,
+        target: QueueTarget,
+        repos: Vec<RepoRef>,
+        text: &str,
+    ) -> Result<(), StoreError> {
+        let message = self.new_bot_message(target, repos, text.to_owned());
+        lock(&self.inner).store.put_bot_messages(&[message])
+    }
+
+    pub(crate) fn new_bot_message(
+        &self,
+        target: QueueTarget,
+        repos: Vec<RepoRef>,
+        text: String,
+    ) -> NewBotMessage {
+        let now = self.clock.now();
+        let random = std::hash::RandomState::new().hash_one(&text);
+        NewBotMessage {
+            id: QueuedMessageId(new_id("qb", now, random)),
+            target,
+            repos,
+            text,
+            queued_at: now,
+        }
+    }
+}
+
+/// 順番待ちにためた結果。
+pub(super) fn queued() -> SendOutcome {
+    SendOutcome {
+        turn_id: None,
+        queued: true,
+        duplicate: false,
+    }
+}

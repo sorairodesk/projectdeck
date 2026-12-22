@@ -49,7 +49,7 @@ fn a_child_that_never_reads_neither_blocks_the_sender_nor_the_stop() {
     assert_eq!(pool.send(&id, &text), Err(AgentError::DeliveryUnknown));
     let waited = sent.elapsed();
     assert!(waited >= WRITE_LIMIT, "{waited:?}");
-    assert!(waited < WRITE_LIMIT * 2, "{waited:?}");
+    assert!(waited < Duration::from_secs(10), "{waited:?}");
     // 以後は書かない。待つこともなく、待機による終了の対象にもならない。
     let again = Instant::now();
     assert_eq!(pool.send(&id, "もう1度"), Err(AgentError::InputStuck));

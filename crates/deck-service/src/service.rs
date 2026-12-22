@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use deck_agent::{
@@ -46,7 +46,8 @@ mod calibration;
 pub(crate) use attention_digest::PushPlan;
 pub(crate) use attention_timeout::{SUPERSEDED_REASON, ask_timeout_properties};
 mod board_sync;
-mod bot_control;
+pub(crate) mod bot_control;
+mod bot_send;
 mod budget_policy;
 mod clarify;
 mod claude_account;
@@ -136,7 +137,7 @@ mod revive;
 mod run_outcomes;
 mod said;
 mod search_log;
-mod send_queue;
+pub(crate) mod send_queue;
 mod sessions;
 mod settings;
 mod settle;
@@ -361,7 +362,9 @@ pub struct Service {
     /// 処理は `runtime` を取らない）。
     queue_lock: Mutex<()>,
     /// キューの処理が dot へ送る知らせ。`queue_lock` を放してから送る。
-    queue_notes: Mutex<Vec<(CoordinatorId, String)>>,
+    queue_notes: Mutex<Vec<(CoordinatorId, RepoRef, String)>>,
+    /// dot への知らせに付ける次の番号。
+    pub(crate) next_dot_notice: AtomicU64,
     /// 作業セッションに知らせた PR の節目（`merge_queue/notices.rs`）。ほかのロックを持たずに取る。
     pr_notices: Mutex<merge_queue::NoticeMemory>,
     /// 失敗の記録（`merge_queue/incidents.rs`、#150）。
@@ -914,6 +917,7 @@ impl Service {
             host_monitor: std::sync::OnceLock::new(),
             queue_lock: Mutex::default(),
             queue_notes: Mutex::default(),
+            next_dot_notice: AtomicU64::new(1),
             work_prs: Mutex::default(),
             pr_notices: Mutex::new(merge_queue::NoticeMemory::open(
                 data_dir.join(merge_queue::NOTICES_FILE),
@@ -977,7 +981,9 @@ impl Service {
         };
         // 停止の状態を復元してから、プロセスの整理と統括 bot の起動に進む（復元できなければ起動しない）。
         service.bot_open()?;
+        lock(&service.runtime).set_start_permit(service.bot.gate.clone());
         service.forget_owned_processes()?;
+        service.open_bot_outbox()?;
         service.open_coordinators()?;
         service.fail_interrupted_drafts();
         Ok(service)
@@ -1675,6 +1681,9 @@ impl Service {
         let resumable: Vec<SessionId> =
             held.into_iter().filter(|id| !queued.contains(id)).collect();
         self.keep_resumable(&resumable);
+        // メモリにためた dot への知らせを、保護中のリポジトリの分も含めて残す（#773）。次の版が、1通にまとめて
+        // 渡す。
+        self.keep_dot_results();
         self.stop_previews();
     }
 

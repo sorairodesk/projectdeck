@@ -5,8 +5,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use deck_agent::{BotStopRequest, STOP_DEADLINE, StartedBy, StopError, StopOp, StopPort};
@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use super::gate::{BotGate, BotTarget, PHASE_UNKNOWN, phase_code};
 use super::ledger::{
     Approval, ApprovalStatus, AttemptState, Grant, IssuanceKind, IssuanceRow, IssuanceState,
     READ_DELEGATION_SCOPE, READ_DELEGATION_TTL_SECS, ReadDelegation,
@@ -30,18 +31,14 @@ use super::scope::{self, PartitionRegistry};
 use super::state::{BotState, ExclusionSource, Item, ItemKind, ItemStatus, Release};
 use crate::service::{Service, api_error, internal, lock};
 
-const PHASE_UNKNOWN: u8 = 255;
-
 type RestoreHook = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// 停止の実行時の覚えと口。`Service` が1つ持つ。
 pub(crate) struct BotRuntime {
     /// コマンドと台帳の短い書き込みを直列にする。
     pub(super) lock: Mutex<()>,
-    /// bot 所有の起動は読み側で、停止のフェンス切替は書き側で取る。起動の「Running の確認から監督の登録まで」と
-    /// 「Running → Pausing」を同じ世代境界で直列にする。
-    pub(crate) launch_gate: RwLock<()>,
-    phase: AtomicU8,
+    /// 起動の門と、局面・保護範囲の写し。`ProcessPool` の順番待ちと共有する（[`BotGate`]）。
+    pub(crate) gate: Arc<BotGate>,
     generation: AtomicU64,
     pub(super) partitions: Mutex<PartitionRegistry>,
     pub(super) stop_port: Mutex<Option<StopPort>>,
@@ -52,9 +49,6 @@ pub(crate) struct BotRuntime {
     pub(super) inflight: Mutex<HashSet<String>>,
     pub(super) counter: AtomicU64,
     pub(super) boot: AtomicU64,
-    /// 有効な保護範囲（個別排他）の覚え。コミットのたびに更新する。`inner` のロックの内側から、ロックを取らずに
-    /// 範囲を確認するための写し（確かな源は永続した制御状態）。
-    exclusions: Mutex<Vec<BotScope>>,
     /// 台帳の行を最後に照合した時刻と、そのときの説明。GitHub を読み過ぎないように間隔をあける。
     pub(super) checked: Mutex<HashMap<String, (Timestamp, String)>>,
     /// 試験用：この名前の境界を通るときに、本物の停止（所有者の `pause`）を差し込む。
@@ -66,9 +60,7 @@ impl Default for BotRuntime {
     fn default() -> Self {
         Self {
             lock: Mutex::new(()),
-            launch_gate: RwLock::new(()),
-            // 状態を読み込むまでは、フェンスを閉じたままにする。
-            phase: AtomicU8::new(PHASE_UNKNOWN),
+            gate: Arc::new(BotGate::default()),
             generation: AtomicU64::new(0),
             partitions: Mutex::new(PartitionRegistry::default()),
             stop_port: Mutex::new(None),
@@ -78,20 +70,10 @@ impl Default for BotRuntime {
             inflight: Mutex::new(HashSet::new()),
             counter: AtomicU64::new(0),
             boot: AtomicU64::new(0),
-            exclusions: Mutex::new(Vec::new()),
             checked: Mutex::new(HashMap::new()),
             #[cfg(test)]
             test_pause_at: Mutex::new(None),
         }
-    }
-}
-
-fn phase_code(phase: BotPhase) -> u8 {
-    match phase {
-        BotPhase::Running => 0,
-        BotPhase::Pausing => 1,
-        BotPhase::Paused => 2,
-        BotPhase::Resuming => 3,
     }
 }
 
@@ -173,6 +155,14 @@ struct RequestRecord {
     response: BotControlResponse,
 }
 
+/// 対象のリポジトリが保護中のときの標準の拒否。
+pub(crate) fn held() -> ApiError {
+    conflict(
+        "bot_pause_handoff_scope_held",
+        "対象のリポジトリは保護中なので、bot の起動・指示は受けない",
+    )
+}
+
 impl Service {
     // ---- 読み込み・書き込み・覚え ----
 
@@ -190,7 +180,7 @@ impl Service {
     }
 
     fn bot_remember(&self, state: &BotState) {
-        *lock(&self.bot.exclusions) = state
+        *lock(&self.bot.gate.exclusions) = state
             .exclusions
             .iter()
             .filter(|e| e.active)
@@ -200,6 +190,7 @@ impl Service {
             .generation
             .store(state.generation, Ordering::SeqCst);
         self.bot
+            .gate
             .phase
             .store(phase_code(state.phase), Ordering::SeqCst);
         self.bot_sync_fence();
@@ -405,7 +396,7 @@ impl Service {
 
     /// 統括 bot 所有の新規起動・再開・指示・判断・書き込みを始めてよいか（Running のときだけ）。
     pub fn bot_running(&self) -> bool {
-        self.bot.phase.load(Ordering::SeqCst) == phase_code(BotPhase::Running)
+        self.bot.gate.running()
     }
 
     /// 今の稼働世代。旧世代の起点は新規確定できない。
@@ -413,14 +404,13 @@ impl Service {
         self.bot.generation.load(Ordering::SeqCst)
     }
 
-    /// bot 所有の起動の入口で取る。フェンスが閉じていれば `bot_pause_fenced`。取っている間、停止のフェンス
+    /// bot 所有の起動・送信の入口で取る。フェンスが閉じていれば `bot_pause_fenced`。取っている間、停止のフェンス
     /// 切替は待つので、起動は「登録済みで排出対象になる」か「開始されない」かのどちらかになる。
+    ///
+    /// ロックの順は `runtime` → これ → (`dots`) → `inner`。重ねて取らない（停止の書き込みの待ちがあると止まる
+    /// ため）。持っている間に `launch`・`pump_locked`・`deliver_queued`・`send_to_dot` を呼ばない。
     pub(crate) fn bot_launch_guard(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>, ApiError> {
-        let guard = self
-            .bot
-            .launch_gate
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.bot.gate.enter();
         if !self.bot_running() {
             return Err(conflict(
                 "bot_pause_fenced",
@@ -465,13 +455,7 @@ impl Service {
     /// [`Self::bot_repo_writable`] と同じ判定を、永続状態を読まずに（`inner` のロックを取らずに）行う版。
     /// `inner` のロックの内側から呼ぶための入口で、Running の確認と保護範囲の写しだけを見る。
     pub(crate) fn bot_repo_writable_unlocked(&self, repo: &deck_api::RepoRef) -> bool {
-        if !self.bot_running() {
-            return false;
-        }
-        let target = scope::repo_all(&format!("{}/{}", repo.owner, repo.name));
-        !lock(&self.bot.exclusions)
-            .iter()
-            .any(|held| scope::conflicts(held, &target))
+        self.bot.gate.allows(&BotTarget::repo(repo))
     }
 
     /// 利用者の merge／review 系の書込み（キューへの投入・取り外し）の入口用。保護中の範囲への書込みだけ断る。
@@ -567,7 +551,7 @@ impl Service {
     /// 試験用：制御状態を復元する前（起動の途中）に戻す。[`Self::bot_test_restart`] で復元する。
     #[cfg(test)]
     pub(crate) fn bot_test_forget_state(&self) {
-        self.bot.phase.store(PHASE_UNKNOWN, Ordering::SeqCst);
+        self.bot.gate.phase.store(PHASE_UNKNOWN, Ordering::SeqCst);
     }
 
     /// 試験用：作業を別の持ち主に引き渡したときの排他を有効にする。
@@ -631,7 +615,7 @@ impl Service {
 
     /// 制御状態を復元したか（起動の途中と、読めなかったときは偽）。
     pub(super) fn bot_restored(&self) -> bool {
-        self.bot.phase.load(Ordering::SeqCst) != PHASE_UNKNOWN
+        self.bot.gate.phase.load(Ordering::SeqCst) != PHASE_UNKNOWN
     }
 
     // ---- 認可 ----
@@ -818,11 +802,7 @@ impl Service {
         fingerprint: &str,
     ) -> Result<BotControlResponse, ApiError> {
         // 起動の「Running の確認から監督の登録まで」と同じ世代境界で、フェンスを先に閉じる。
-        let _launches = self
-            .bot
-            .launch_gate
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _launches = self.bot.gate.close();
         let _serial = lock(&self.bot.lock);
         let (mut state, revision) = self.bot_read().map_err(internal)?;
         self.bot_expect(command, revision)?;
@@ -852,6 +832,7 @@ impl Service {
             // 確認とコミットの間に割り込まないようにする。
             let _inner = lock(&self.inner);
             self.bot
+                .gate
                 .phase
                 .swap(phase_code(BotPhase::Pausing), Ordering::SeqCst)
         };
@@ -867,7 +848,7 @@ impl Service {
         ) {
             Ok(response) => Ok(response),
             Err(error) => {
-                self.bot.phase.store(before, Ordering::SeqCst);
+                self.bot.gate.phase.store(before, Ordering::SeqCst);
                 self.bot_sync_fence();
                 Err(error)
             }
@@ -881,6 +862,9 @@ impl Service {
         command: &BotControlCommand,
         fingerprint: &str,
     ) -> Result<BotControlResponse, ApiError> {
+        // 個別の保護を足して Running に戻す。起動・送信の門を先に閉じ、保護の写しを更新してから開く（`bot_remember` が
+        // 写しを先に、局面を後に書く）。保護の外れた一瞬に、bot の起動・送信が通らないようにする。
+        let _launches = self.bot.gate.close();
         let _serial = lock(&self.bot.lock);
         let (mut state, revision) = self.bot_read().map_err(internal)?;
         self.bot_expect(command, revision)?;
@@ -999,13 +983,9 @@ impl Service {
         let restore = lock(&self.bot.restore).clone();
         let restored = restore.map_or(Ok(()), |hook| hook());
         // Resuming → Running（失敗なら Paused に戻り、フェンスは開けない）。
-        // ロックの取得順は「起動の門（launch_gate）→ 直列化（bot.lock）」に統一する（`bot_do_pause` と同じ）。
+        // ロックの取得順は「起動の門（`BotGate`）→ 直列化（bot.lock）」に統一する（`bot_do_pause` と同じ）。
         // 逆順で取ると、停止と再開が重なったときに互いを待ってデッドロックする。
-        let launches = self
-            .bot
-            .launch_gate
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let launches = self.bot.gate.close();
         let _serial = lock(&self.bot.lock);
         let (mut state, current) = self.bot_read().map_err(internal)?;
         if current != revision {
@@ -1248,6 +1228,7 @@ impl Service {
         let mut found: BTreeSet<String> = BTreeSet::new();
         for execution in unproven.iter().flatten() {
             if execution.started_by == StartedBy::Bot
+                || execution.bot_work
                 || execution.role.as_deref() == Some("coordinator")
                 || workers
                     .dot_of(&SessionId(execution.execution_id.clone()))

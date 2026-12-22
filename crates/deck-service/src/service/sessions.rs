@@ -5,6 +5,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use deck_agent::{AgentError, AgentRuntime, LaunchSpec, StartFrom, StartedBy};
 use deck_api::*;
 
+use super::bot_control::gate::BotTarget;
 use super::{
     Chosen, MAX_PAGE, Service, agent_error, api_error, check_target, conflict, internal, invalid,
     is_ended, launch_spec, lock, not_found, page_limit, project_of, upstream,
@@ -479,10 +480,17 @@ impl Service {
         if spec.role != SessionRole::Chat {
             self.refuse_while_draining()?;
         }
-        // bot 一時停止（#773）：統括 bot の起動は、フェンスが開いている間だけ。取っている間は、停止のフェンス
-        // 切替が待つので、起動は「登録済みで排出対象」か「開始されない」かのどちらかになる。
-        let _bot_gate = if spec.role == SessionRole::Coordinator {
-            Some(self.bot_launch_guard()?)
+        // bot 一時停止（#773）：bot の起動は、フェンスが開いていて、対象が保護中でない間だけ。起動と最初の発言を
+        // 渡し終えるまで取っているので、停止のフェンス切替は待ち、起動は「登録済みで排出対象」か「開始されない」かの
+        // どちらかになる。枠の順番待ちに入ったときは、起こす側が対象を確かめ直す（`bot_repos`）。
+        let bot_gate = if spec.started_by == StartedBy::Bot {
+            let repos = self.repos_of_targets(&targets)?;
+            let guard = self.bot_launch_guard()?;
+            if !self.bot.gate.allows(&BotTarget::of(&repos)) {
+                return Err(super::bot_control::held());
+            }
+            spec.bot_repos = repos;
+            Some(guard)
         } else {
             None
         };
@@ -507,6 +515,8 @@ impl Service {
         let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
         stamp.model_source = model_source;
         let started = runtime.start(spec).map_err(agent_error)?;
+        // `pump_locked` は順番待ちを起こすときに門を取るので、呼ぶ前に放す。
+        drop(bot_gate);
         stamp.cli_version = started.cli_version.clone();
         self.note_agent_config(&started.id, &used);
         self.note_launch(&started.id, stamp);
@@ -900,7 +910,7 @@ impl Service {
                 state => state,
             };
             let target = deck_store::QueueTarget::Session(id.clone());
-            if super::send_queue::session_busy(state) || self.has_queued(&target)? {
+            if super::send_queue::session_busy(state) || self.has_deliverable(&target)? {
                 let outcome = self.enqueue_message(target, &text, &request.idempotency_key)?;
                 self.mark_attachments_sent(&prepared);
                 return Ok((outcome, Vec::new()));

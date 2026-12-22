@@ -63,6 +63,12 @@ pub struct RuntimeState {
     pub on_close: HashMap<SessionId, Vec<DeckEvent>>,
     /// 次の取り出しで渡す実行の記録（#160）。
     pub spans: Vec<TraceSpan>,
+    /// bot の仕事を受けたと記録された実行（#773）。
+    pub bot_work: Vec<SessionId>,
+    /// 今すぐ動かせないことにする実行（枠が空いていない、#773）。
+    pub no_room: bool,
+    /// 次の送信を、この失敗にする（渡していない）。
+    pub fail_send: Option<AgentError>,
 }
 
 /// [`FakeAgentRuntime`] に、本物の deck-agent が出す出来事を足した差し替え。
@@ -122,11 +128,23 @@ impl AgentRuntime for TestRuntime {
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError> {
         let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_send.take() {
+            return Err(error);
+        }
         let outcome = state.fake.send_with_images(id, text, images)?;
         state.seq += 1;
         let message = message(&id.0, state.seq, vec![text_block(text)]);
         state.pending.push_back(DeckEvent::MessageAppended(message));
         Ok(outcome)
+    }
+
+    fn mark_bot_work(&mut self, id: &SessionId) -> Result<(), AgentError> {
+        self.0.lock().unwrap().bot_work.push(id.clone());
+        Ok(())
+    }
+
+    fn can_run_now(&self, _: &SessionId) -> bool {
+        !self.0.lock().unwrap().no_room
     }
 
     fn answer_permission(
@@ -619,6 +637,32 @@ pub fn harness_with_models(
     gh_accounts: GhAccounts,
     models: DefaultModels,
 ) -> Harness {
+    let limits = idle_stop_secs.map(|secs| PoolLimits {
+        max_live_processes: None,
+        idle_stop_secs: Some(secs),
+    });
+    harness_with_limits(
+        store,
+        dots_dir,
+        work_folders,
+        limits,
+        devices,
+        gh_accounts,
+        models,
+    )
+}
+
+/// 同時に動かすプロセスの枠を決めた Harness。
+pub fn harness_with_limits(
+    store: impl DeckStore + 'static,
+    dots_dir: Option<PathBuf>,
+    work_folders: bool,
+    limits: Option<PoolLimits>,
+    devices: Devices,
+    gh_accounts: GhAccounts,
+    models: DefaultModels,
+) -> Harness {
+    let idle_stop_secs = limits.and_then(|limits| limits.idle_stop_secs);
     let runtime = TestRuntime::default();
     let agents = SharedAgents::default();
     let clock = Arc::new(TestClock(AtomicI64::new(T0)));
@@ -650,13 +694,9 @@ pub fn harness_with_models(
     let github = TestGitHub::default();
     let drafter = FakeIdeaDrafter::default();
     let picker = deck_agent::FakeWeeklyPicker::default();
-    let process: Box<dyn AgentRuntime> = match idle_stop_secs {
+    let process: Box<dyn AgentRuntime> = match limits {
         None => Box::new(runtime.clone()),
-        Some(secs) => {
-            let limits = PoolLimits {
-                max_live_processes: None,
-                idle_stop_secs: Some(secs),
-            };
+        Some(limits) => {
             let clock = clock.clone();
             let host = HostId("deck-server".into());
             Box::new(
@@ -1332,18 +1372,43 @@ pub fn pause_bot(h: &Harness) {
     assert!(!h.service.bot_running());
 }
 
-/// 止めた bot を動かす。停止済みなら再開し、停止の途中なら停止を取り消す（残った項目は、範囲つきの保護になる）。
+/// 停止ポートを、今あるすべてのセッションの実行を登録したものにする。`alive` の1つだけは動いていて、
+/// ほかは終わったと確かめられる。
+pub fn register_sessions(h: &Harness, alive: Option<&SessionId>) {
+    let port = deck_agent::StopPort::new(0);
+    for session in h.service.snapshot().unwrap().sessions {
+        port.register(deck_agent::Registration {
+            execution_id: session.id.0.clone(),
+            role: "work".into(),
+            started_by: deck_agent::StartedBy::Bot,
+            bot_work: false,
+            scope_digest: deck_agent::scope_digest(&["/tmp/ws-work", &session.id.0]),
+            supervisor: if alive == Some(&session.id) {
+                deck_agent::FakeSupervisor::alive()
+            } else {
+                deck_agent::FakeSupervisor::exited()
+            },
+        })
+        .unwrap();
+    }
+    h.service.set_bot_stop_port(port);
+}
+
+/// 停止を終わらせて（動いていた実行がすべて終わったと確かめられたことにする）から、再開する。
 pub fn resume_bot(h: &Harness) {
+    register_sessions(h, None);
+    h.service.bot_drive().unwrap();
+    let mut command = bot_command(h, BotOperation::Resume);
+    command.confirm = true;
+    run_bot_command(h, command);
+    assert!(h.service.bot_running());
+}
+
+/// 停止の途中で取り消す。終わったと確かめられなかった実行の範囲は、保護として残る。
+pub fn cancel_bot_pause(h: &Harness) {
     h.service.bot_drive().unwrap();
     let status = h.service.bot_status().unwrap();
-    let mut command = bot_command(
-        h,
-        if status.phase == BotPhase::Paused {
-            BotOperation::Resume
-        } else {
-            BotOperation::CancelPause
-        },
-    );
+    let mut command = bot_command(h, BotOperation::CancelPause);
     command.confirm = true;
     command.stop_generation = Some(status.generation);
     run_bot_command(h, command);

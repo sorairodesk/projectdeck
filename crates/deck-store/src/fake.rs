@@ -15,12 +15,13 @@ use deck_api::{
 
 use crate::{
     AgentConfigStore, AttentionLimitStore, AttentionPressureStore, BoardItem, BoardMove,
-    BoardSyncStore, BotControlCommit, BotControlRow, BotControlStore, BotTable, CoordinatorRecord,
-    CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, HarnessStore,
-    IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, PressureAudit, PressureCommit,
-    QueueTarget, QueuedRecord, SendQueueStore, SpanDetailRecord, SpanFilter, StoreError,
-    StoreWrite, StoredSettingsResponse, StoredState, TimelineScope, TraceStore, TrackRecord,
-    UiPickStore, attach_span_detail, merge_span_detail, span_elapsed_ms, span_replaces,
+    BoardSyncStore, BotControlCommit, BotControlRow, BotControlStore, BotMessage, BotMessageState,
+    BotOutboxStore, BotTable, CoordinatorRecord, CoordinatorSessionRecord, CoordinatorStore,
+    DeckStore, EventsSince, HarnessStore, IdempotentResponse, NewBotMessage, OUTBOX_MAX_ATTEMPTS,
+    OutboxEntry, PressureAudit, PressureCommit, QueueRow, QueueTarget, QueuedRecord,
+    SendQueueStore, SpanDetailRecord, SpanFilter, StoreError, StoreWrite, StoredSettingsResponse,
+    StoredState, TimelineScope, TraceStore, TrackRecord, UiPickStore, attach_span_detail,
+    merge_span_detail, span_elapsed_ms, span_replaces,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -47,7 +48,16 @@ pub struct MemoryStore {
     /// 足した順。
     ui_notes: Vec<UiNote>,
     /// 足した順。
-    send_queue: Vec<QueuedRecord>,
+    send_queue: Vec<QueueRow>,
+    /// 最後に割り当てた、利用者の発言と bot の発言の番号。本物と同じく使い回さない。
+    queue_seq: i64,
+    bot_outbox: Vec<BotMessage>,
+    bot_outbox_seq: i64,
+    /// 前の版と同じく、利用者のものかを書かずに発言を足す（#773）。複製とも共有する。
+    pub queue_without_origin: Arc<AtomicBool>,
+    /// bot の発言の、渡す直前の印を書けない・渡したあとに消せない（保存の失敗の試験用、#773）。複製とも共有する。
+    pub fail_bot_outbox_marks: Arc<AtomicBool>,
+    pub fail_bot_outbox_removes: Arc<AtomicBool>,
     agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
     launch_stamps: Vec<(SessionId, deck_api::LaunchStamp)>,
     project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
@@ -593,18 +603,27 @@ impl UiPickStore for MemoryStore {
 }
 
 impl SendQueueStore for MemoryStore {
+    fn queue_rows(&self, target: &QueueTarget) -> Result<Vec<QueueRow>, StoreError> {
+        Ok(self
+            .send_queue
+            .iter()
+            .filter(|r| &r.record.target == target)
+            .cloned()
+            .collect())
+    }
+
     fn queued_messages(&self, target: &QueueTarget) -> Result<Vec<QueuedRecord>, StoreError> {
         Ok(self
             .send_queue
             .iter()
-            .filter(|r| &r.target == target)
-            .cloned()
+            .filter(|r| &r.record.target == target)
+            .map(|r| r.record.clone())
             .collect())
     }
 
     fn queue_targets(&self) -> Result<Vec<QueueTarget>, StoreError> {
         let mut targets: Vec<QueueTarget> = Vec::new();
-        for record in &self.send_queue {
+        for QueueRow { record, .. } in &self.send_queue {
             if !targets.contains(&record.target) {
                 targets.push(record.target.clone());
             }
@@ -613,21 +632,123 @@ impl SendQueueStore for MemoryStore {
     }
 
     fn queued_message(&self, id: &QueuedMessageId) -> Result<Option<QueuedRecord>, StoreError> {
-        Ok(self.send_queue.iter().find(|r| &r.id == id).cloned())
+        Ok(self
+            .send_queue
+            .iter()
+            .find(|r| &r.record.id == id)
+            .map(|r| r.record.clone()))
     }
 
     fn put_queued_message(&mut self, record: &QueuedRecord) -> Result<(), StoreError> {
-        match self.send_queue.iter_mut().find(|r| r.id == record.id) {
-            Some(stored) => stored.text = record.text.clone(),
-            None => self.send_queue.push(record.clone()),
+        match self
+            .send_queue
+            .iter_mut()
+            .find(|r| r.record.id == record.id)
+        {
+            Some(stored) => stored.record.text = record.text.clone(),
+            None => {
+                self.queue_seq += 1;
+                self.send_queue.push(QueueRow {
+                    seq: self.queue_seq,
+                    user: !self.queue_without_origin.load(Ordering::SeqCst),
+                    record: record.clone(),
+                });
+            }
         }
         Ok(())
     }
 
     fn remove_queued_message(&mut self, id: &QueuedMessageId) -> Result<bool, StoreError> {
         let before = self.send_queue.len();
-        self.send_queue.retain(|r| &r.id != id);
+        self.send_queue.retain(|r| &r.record.id != id);
         Ok(self.send_queue.len() != before)
+    }
+}
+
+impl BotOutboxStore for MemoryStore {
+    fn bot_messages(&self) -> Result<Vec<BotMessage>, StoreError> {
+        Ok(self.bot_outbox.clone())
+    }
+
+    fn bot_messages_for(&self, target: &QueueTarget) -> Result<Vec<BotMessage>, StoreError> {
+        Ok(self
+            .bot_outbox
+            .iter()
+            .filter(|m| &m.message.target == target)
+            .cloned()
+            .collect())
+    }
+
+    fn put_bot_messages(&mut self, messages: &[NewBotMessage]) -> Result<(), StoreError> {
+        if messages
+            .iter()
+            .any(|new| self.bot_outbox.iter().any(|m| m.message.id == new.id))
+        {
+            return Err(StoreError::Conflict("同じ ID の発言がある".into()));
+        }
+        for new in messages {
+            self.bot_outbox_seq += 1;
+            self.bot_outbox.push(BotMessage {
+                seq: self.bot_outbox_seq,
+                after_seq: self.queue_seq,
+                state: BotMessageState::Waiting,
+                message: new.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn mark_bot_messages(
+        &mut self,
+        ids: &[QueuedMessageId],
+        state: BotMessageState,
+    ) -> Result<(), StoreError> {
+        if state == BotMessageState::Sending && self.fail_bot_outbox_marks.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("台本の失敗".into()));
+        }
+        if !ids
+            .iter()
+            .all(|id| self.bot_outbox.iter().any(|m| &m.message.id == id))
+        {
+            return Err(StoreError::NotFound);
+        }
+        for m in &mut self.bot_outbox {
+            if ids.contains(&m.message.id) {
+                m.state = state;
+            }
+        }
+        Ok(())
+    }
+
+    fn edit_bot_message(&mut self, id: &QueuedMessageId, text: &str) -> Result<bool, StoreError> {
+        let found = self
+            .bot_outbox
+            .iter_mut()
+            .find(|m| &m.message.id == id && m.state == BotMessageState::Waiting);
+        let edited = found.is_some();
+        if let Some(m) = found {
+            m.message.text = text.into();
+        }
+        Ok(edited)
+    }
+
+    fn remove_bot_messages(&mut self, ids: &[QueuedMessageId]) -> Result<(), StoreError> {
+        if self.fail_bot_outbox_removes.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("台本の失敗".into()));
+        }
+        self.bot_outbox.retain(|m| !ids.contains(&m.message.id));
+        Ok(())
+    }
+
+    fn settle_bot_messages(&mut self, before: Timestamp) -> Result<(), StoreError> {
+        for m in &mut self.bot_outbox {
+            if m.state == BotMessageState::Sending {
+                m.state = BotMessageState::Unknown;
+            }
+        }
+        self.bot_outbox
+            .retain(|m| m.state != BotMessageState::Unknown || m.message.queued_at >= before);
+        Ok(())
     }
 }
 

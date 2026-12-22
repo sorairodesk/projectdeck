@@ -1094,11 +1094,11 @@ impl DecisionExplanationStore for SqliteStore {
         let Some(rev) = rev else {
             return Ok(false);
         };
-        // 受付の ID は判断IDと閉鎖 rev で決まる。印と同じトランザクションなので、途中で落ちても
+        // 利用者の答えを運ぶので、利用者の発言として並べる（#773）。受付の ID は判断IDと閉鎖 rev で決まる。印と同じトランザクションなので、途中で落ちても
         // 「受付なしで印だけ」「印なしで受付だけ」にはならない。
         tx.execute(
-            "INSERT INTO send_queue(id, target_kind, target, text, queued_at)
-             VALUES (?1, 'coordinator', ?2, ?3, ?4)
+            "INSERT INTO send_queue(id, target_kind, target, text, queued_at, origin)
+             VALUES (?1, 'coordinator', ?2, ?3, ?4, 'user')
              ON CONFLICT(id) DO NOTHING",
             params![
                 format!("dq-{}-{rev}", judgment.0),

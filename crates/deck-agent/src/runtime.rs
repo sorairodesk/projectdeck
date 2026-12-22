@@ -204,7 +204,7 @@ where
             Some(port) => {
                 let digest = scope_digest(&[&spec.cwd.to_string_lossy(), &id.0]);
                 let reservation = port
-                    .reserve(&id.0, &digest, spec.started_by)
+                    .reserve_for(&id.0, &digest, spec.started_by, spec.bot_work)
                     .map_err(Refusal::from)?;
                 let gate = Arc::new(GatedSupervisor {
                     slot: Mutex::new(Slot::Waiting),
@@ -215,6 +215,7 @@ where
                     execution_id: id.0.clone(),
                     role: format!("{:?}", spec.role).to_ascii_lowercase(),
                     started_by: spec.started_by,
+                    bot_work: spec.bot_work,
                     scope_digest: digest,
                     supervisor: Arc::clone(&gate) as Arc<dyn Supervisor>,
                 };
@@ -490,6 +491,17 @@ where
 
     fn executor_name(&self) -> &'static str {
         self.launcher.executor().name()
+    }
+
+    fn mark_bot_work(&mut self, session: &SessionId) -> Result<(), AgentError> {
+        let handle = self.handle(session)?;
+        if let (Some(port), Some(generation)) = (&self.stop_port, handle.generation)
+            && !port.mark_bot_work(&session.0, generation)
+        {
+            // 登録がないのは、終わりを確かめて外したあと。
+            return Err(AgentError::NotOwned(session.clone()));
+        }
+        Ok(())
     }
 
     fn write_unknown(&self, session: &SessionId) -> bool {

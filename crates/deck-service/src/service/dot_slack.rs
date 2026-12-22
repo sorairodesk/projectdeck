@@ -393,7 +393,7 @@ impl Service {
         }
         match self.new_slack_counts(access, now) {
             Ok(counts) if !counts.is_empty() => {
-                self.push_dot_result(&global, slack_notice(&counts));
+                self.push_dot_result(&global, Vec::new(), slack_notice(&counts));
             }
             Ok(_) => {}
             Err(error) => eprintln!("deck-service: Slack の新しい発言を見られない: {error}"),

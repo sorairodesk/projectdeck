@@ -444,22 +444,20 @@ impl Service {
                 "採用した Track（Todo・作業中・Preview）につないだ Issue の作業セッションにだけ送れる。ほかは send_to_dot で bot に頼む",
             ));
         }
-        // 作業フォルダをチェックポイントへ戻している間は送らない。
-        self.ensure_not_restoring(&session)?;
         let text = format!("{}{text}", session_prefix(agent));
-        // 版の切り替えの前のドレインの間は渡さずにためる（切り替えたあとの版が渡す）。
-        if self.draining() {
-            self.hold_while_draining(deck_store::QueueTarget::Session(session.clone()), &text)?;
-            return Ok(json!({
-                "session": session,
-                "queued": true,
-                "note": "版の切り替えの準備中なので、順番待ちにためた。切り替えのあとに渡る。少し待ってから read_session で読む。",
-            }));
+        // 版の切り替えの前のドレインの間と、相手が作業中の間は、渡さずにためる。
+        let draining = self.draining();
+        let sent = self
+            .bot_send_to_session(runtime.as_mut(), &session, &text, &[])?
+            .accepted(self.bot_running())?;
+        if sent.queued {
+            let note = if draining {
+                "版の切り替えの準備中なので、順番待ちにためた。切り替えのあとに渡る。少し待ってから read_session で読む。"
+            } else {
+                "作業中なので、順番待ちにためた。今のターンのあとに渡る。少し待ってから read_session で読む。"
+            };
+            return Ok(json!({ "session": session, "queued": true, "note": note }));
         }
-        // サービスの再起動で前の実行のものになったセッションは、同じ会話を起こし直して送る。
-        self.revive_if_unknown(runtime.as_mut(), &session, StartedBy::Bot)?;
-        runtime.send(&session, &text).map_err(agent_error)?;
-        self.pump_locked(runtime.as_mut());
         Ok(json!({
             "session": session,
             "note": "送っただけで、返事はまだ。少し待ってから read_session で読む。",

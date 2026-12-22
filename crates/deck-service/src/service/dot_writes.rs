@@ -1472,7 +1472,8 @@ impl Service {
         let closed = self.close_dot_write(runtime, item.clone(), write.as_ref(), request, print);
         if let Some(coordinator) = requester {
             let report = dot_write_report(&item, &request.answer, write.as_ref(), &closed);
-            self.queue_dot_result(runtime, &coordinator, report);
+            let repos = self.repos_of_attention(&item);
+            self.queue_dot_result(runtime, &coordinator, repos, report);
         }
         closed.map(|(item, _)| item)
     }
@@ -1730,19 +1731,15 @@ impl Service {
                 if let Some(dot) = requester {
                     self.assign_worker(session, dot);
                 }
-                // 作業フォルダの worktree をチェックポイントへ戻している間は送らない。
-                self.ensure_not_restoring(session)?;
-                // ドレインの間は渡さずにためる（切り替えたあとの版が渡す）。
-                if self.draining() {
-                    let target = deck_store::QueueTarget::Session(session.clone());
-                    self.hold_while_draining(target, text)?;
-                    return Ok(done(json!({ "session": session, "queued": true })));
-                }
-                // サービスの再起動で前の実行のものになったセッションは、同じ会話を起こし直して送る。
-                self.revive_if_unknown(runtime, session, StartedBy::Bot)?;
-                runtime.send(session, text).map_err(agent_error)?;
-                self.pump_locked(runtime);
-                Ok(done(json!({ "session": session })))
+                // 相手が作業中か、ドレインの間は、ためておいてあとで渡す。
+                let sent = self
+                    .bot_send_to_session(runtime, session, text, &[])?
+                    .accepted(self.bot_running())?;
+                Ok(done(if sent.queued {
+                    json!({ "session": session, "queued": true })
+                } else {
+                    json!({ "session": session })
+                }))
             }
             DotWrite::EnqueuePr {
                 project,

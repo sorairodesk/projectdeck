@@ -36,6 +36,8 @@ use deck_api::*;
 use deck_store::StoredState;
 use serde::{Deserialize, Serialize};
 
+use super::super::bot_control::gate::BotTarget;
+use super::super::bot_send::{BotSent, track_repos};
 use super::super::dot_workers::WORKER_NOTICE;
 use super::super::fix_loop::{FixGo, PrLoop};
 use super::super::{Service, is_ended, lock};
@@ -133,6 +135,14 @@ pub(crate) enum FixMark {
     QueueFailed { pr: GitHubItem },
 }
 
+impl FixMark {
+    fn pr(&self) -> &GitHubItem {
+        match self {
+            Self::Failed { pr, .. } | Self::Passed { pr, .. } | Self::QueueFailed { pr } => pr,
+        }
+    }
+}
+
 /// 1件の知らせ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PrNotice {
@@ -156,6 +166,20 @@ pub(crate) struct PrNotice {
 pub(crate) enum NoticeTarget {
     Pr(GitHubItem),
     Track(TrackId),
+}
+
+impl NoticeTarget {
+    /// 知らせの対象のリポジトリ。
+    fn repos(&self, state: &StoredState) -> Vec<RepoRef> {
+        match self {
+            Self::Pr(pr) => vec![pr.repo().clone()],
+            Self::Track(id) => state
+                .tracks
+                .iter()
+                .find(|t| &t.id == id)
+                .map_or_else(Vec::new, track_repos),
+        }
+    }
 }
 
 /// 作業の PR の head の CI が通った節目の鍵。
@@ -618,8 +642,8 @@ impl NoticeMemory {
         }
     }
 
-    /// 今の節目のうち、まだ知らせていないものを返し、知らせ済みとして覚える。最初の回は、残した
-    /// 記録がなければ覚えるだけ。
+    /// 今の節目のうち、まだ知らせていないものを返す。選ぶだけで、知らせ済みにするのは [`Self::mark_seen`]。
+    /// 最初の回は、残した記録がなければ、全部を知らせ済みとして覚えるだけ。
     pub(crate) fn take_new(&mut self, notices: Vec<PrNotice>) -> Vec<PrNotice> {
         let seeding = !self.seeded;
         self.seeded = true;
@@ -627,10 +651,20 @@ impl NoticeMemory {
         self.failures
             .retain(|key, _| notices.iter().any(|n| &n.key == key));
         self.current = notices.iter().map(|n| n.key.clone()).collect();
+        if seeding {
+            self.seen.extend(notices.into_iter().map(|n| n.key));
+            return Vec::new();
+        }
+        let mut taken = HashSet::new();
         notices
             .into_iter()
-            .filter(|n| self.seen.insert(n.key.clone()) && !seeding)
+            .filter(|n| !self.seen.contains(&n.key) && taken.insert(n.key.clone()))
             .collect()
+    }
+
+    /// 知らせ済みとして覚える。送った、送れたか分からない、知らせないと決めた、のどれかになってから呼ぶ。
+    pub(crate) fn mark_seen(&mut self, key: &str) {
+        self.seen.insert(key.to_string());
     }
 
     /// 終わりの節目を知らせたあとで開き直した PR の、その節目を忘れる（close → 開き直し → merge で、
@@ -662,6 +696,14 @@ impl NoticeMemory {
         self.seen.retain(|key| !key.starts_with(prefix));
     }
 
+    /// CI の直しの記録を、進める前に戻す。
+    fn restore_loop(&mut self, key: String, before: Option<PrLoop>) {
+        match before {
+            Some(state) => self.loops.insert(key, state),
+            None => self.loops.remove(&key),
+        };
+    }
+
     pub(crate) fn loops(&self) -> &BTreeMap<String, PrLoop> {
         &self.loops
     }
@@ -676,16 +718,16 @@ impl NoticeMemory {
     }
 
     /// 送れなかった（送っていないと分かっている）知らせを数える。続けて [`NOTICE_RETRIES`] 回に
-    /// 達するまでは忘れて（知らせ済みにせず）、次の回に、まだ節目が残っていればもう一度送る。達したら
-    /// 知らせ済みのままにして `true`（送り直しをやめる）を返す。
+    /// 達するまでは知らせ済みにせず、次の回に、まだ節目が残っていればもう一度送る。達したら知らせ済みに
+    /// して `true`（送り直しをやめる）を返す。
     pub(crate) fn failed(&mut self, key: &str) -> bool {
         let count = self.failures.entry(key.to_string()).or_default();
         *count += 1;
         if *count >= NOTICE_RETRIES {
             self.failures.remove(key);
+            self.mark_seen(key);
             true
         } else {
-            self.seen.remove(key);
             false
         }
     }
@@ -729,9 +771,21 @@ impl Service {
             memory.take_new(current)
         };
         for mut notice in fresh {
+            // 保護中のリポジトリの分は、覚えも回数も変えずに飛ばし、解けたあとの回に知らせる（#773）。
+            let repos = notice.target.repos(&state);
+            if !self.bot.gate.allows(&BotTarget::of(&repos)) {
+                continue;
+            }
+            let seen = |key: &str| lock(&self.pr_notices).mark_seen(key);
             // CI の直しの知らせは、何回目かを送信の再送の鍵に入れる（同じ head を数え直したあとにもう一度
             // 知らせるとき、前の知らせの再送として捨てられないように）。
             let mut round = None;
+            // 渡せなかったときに、CI の直しの回数を戻すための写し。
+            let before = notice.fix.as_ref().map(|fix| {
+                let key = repo_key(fix.pr());
+                let state = lock(&self.pr_notices).loops().get(&key).cloned();
+                (key, state)
+            });
             match &notice.fix {
                 Some(FixMark::Failed { pr, head }) => {
                     match self.fix_failure(&state, pr, head, now) {
@@ -739,17 +793,24 @@ impl Service {
                             notice.text.push_str(&extra);
                             round = Some(r);
                         }
-                        FixGo::Skip => continue,
+                        FixGo::Skip => {
+                            seen(&notice.key);
+                            continue;
+                        }
                     }
                 }
                 // 前に失敗を知らせていた PR だけに、通ったことを知らせる（記録は数え直す）。
-                Some(FixMark::Passed { pr, .. }) if !self.fix_passed(pr, now) => continue,
+                Some(FixMark::Passed { pr, .. }) if !self.fix_passed(pr, now) => {
+                    seen(&notice.key);
+                    continue;
+                }
                 // 直しを止めた PR には、マージキューの失敗でも直しを頼まない（dot にも回さない）。この
                 // 節目は知らせ済みのままにし、止めをやめたあとにも送らない。
                 Some(FixMark::QueueFailed { pr }) if self.fix_stopped(pr) => {
                     eprintln!(
                         "deck-service: {pr} は CI の直しを止めているので、マージキューの失敗を知らせない"
                     );
+                    seen(&notice.key);
                     continue;
                 }
                 _ => {}
@@ -757,7 +818,7 @@ impl Service {
             if notice.to_worker_dot {
                 if let NoticeTarget::Pr(pr) = &notice.target {
                     for (dot, text) in self.converge_notices(&state, pr) {
-                        self.push_dot_result(&dot, text);
+                        self.push_dot_result(&dot, repos.clone(), text);
                     }
                 }
                 let mut told: Vec<CoordinatorId> = Vec::new();
@@ -766,10 +827,11 @@ impl Service {
                         continue;
                     };
                     if !told.contains(&dot) {
-                        self.push_dot_result(&dot, notice.text.clone());
+                        self.push_dot_result(&dot, repos.clone(), notice.text.clone());
                         told.push(dot);
                     }
                 }
+                seen(&notice.key);
                 continue;
             }
             let writers = writers(&state, &notice.target);
@@ -782,9 +844,18 @@ impl Service {
                         None => format!("pr-notice:{}", notice.key),
                     }),
                 };
-                match self.send_message(&session.id, request) {
-                    Ok(_) => {
-                        lock(&self.pr_notices).sent(&notice.key);
+                match self.send_pr_notice(&session.id, &request, &repos) {
+                    Ok(true) => {
+                        let mut memory = lock(&self.pr_notices);
+                        memory.sent(&notice.key);
+                        memory.mark_seen(&notice.key);
+                        continue;
+                    }
+                    // 確かめたあとに止まったか、保護された。何も渡していないので、進めた回数も戻す。
+                    Ok(false) => {
+                        if let Some((key, state)) = before {
+                            lock(&self.pr_notices).restore_loop(key, state);
+                        }
                         continue;
                     }
                     // 内部の失敗は、送ったあとの記録（再送の鍵など）で起きたかもしれない。送り直すと
@@ -794,6 +865,7 @@ impl Service {
                             "deck-service: PR の知らせを {} に送れたか分からない（送り直さない）: {}",
                             session.id, error.message
                         );
+                        seen(&notice.key);
                     }
                     Err(error) => {
                         eprintln!(
@@ -802,6 +874,7 @@ impl Service {
                         );
                         // CI が通った知らせは、届かなくても送り直さない（記録はもう捨ててある）。
                         if matches!(notice.fix, Some(FixMark::Passed { .. })) {
+                            seen(&notice.key);
                             continue;
                         }
                         // dot にも回さない知らせは、どこにも届かない。知らせ済みにせず、次の回に送り直す。
@@ -823,17 +896,24 @@ impl Service {
                                 }
                             );
                             if has_dot {
-                                self.push_dot_result(&dot, gave_up_text(&notice.text));
+                                self.push_dot_result(
+                                    &dot,
+                                    repos.clone(),
+                                    gave_up_text(&notice.text),
+                                );
                             }
                             continue;
                         }
                     }
                 }
             }
+            // 書いているセッションがないものは、dot に回すか、知らせないと決めたことになる。
+            seen(&notice.key);
             if notice.tell_dot {
                 let dot = coordinator_id(&notice.project);
                 self.push_dot_result(
                     &dot,
+                    repos.clone(),
                     format!(
                         "{}\n（この PR を書いている作業セッションが見つからないか、送れませんでした。\
                          直しが要るなら start_track_session か send_to_session で頼んでください。）",
@@ -845,6 +925,29 @@ impl Service {
         lock(&self.pr_notices).save(now.unix_secs());
         // 失敗の節目は、知らせたかにかかわらず失敗の記録に残す（#150）。
         self.record_incidents(&state, now);
+    }
+
+    /// PR の知らせを作業セッションに渡す（同じ鍵では1度だけ）。bot の停止か保護で渡さなかったら `false` で、
+    /// 鍵も覚えない。
+    fn send_pr_notice(
+        &self,
+        id: &SessionId,
+        request: &SendRequest,
+        repos: &[RepoRef],
+    ) -> Result<bool, ApiError> {
+        let mut runtime = lock(&self.runtime);
+        let print = Self::fingerprint(SessionRoute::SendMessage, &id.0, request);
+        let mut held = false;
+        let sent = self.once(&request.idempotency_key, print, || {
+            match self.bot_send_to_session(runtime.as_mut(), id, &request.text, repos)? {
+                BotSent::Sent(outcome) | BotSent::Queued(outcome) => Ok((outcome, Vec::new())),
+                BotSent::Held => {
+                    held = true;
+                    Err(super::super::bot_control::held())
+                }
+            }
+        });
+        if held { Ok(false) } else { sent.map(|_| true) }
     }
 }
 
@@ -866,17 +969,22 @@ mod tests {
         }
     }
 
+    /// 新しい節目を選び、全部を渡せたものとして知らせ済みにする。
+    fn take_and_tell(memory: &mut NoticeMemory, notices: Vec<PrNotice>) -> Vec<PrNotice> {
+        let fresh = memory.take_new(notices);
+        for notice in &fresh {
+            memory.mark_seen(&notice.key);
+        }
+        fresh
+    }
+
     #[test]
     fn the_first_round_only_remembers_and_later_rounds_send_each_once() {
         let mut memory = NoticeMemory::default();
-        assert!(memory.take_new(vec![notice("old")]).is_empty());
-        let fresh = memory.take_new(vec![notice("old"), notice("new")]);
+        assert!(take_and_tell(&mut memory, vec![notice("old")]).is_empty());
+        let fresh = take_and_tell(&mut memory, vec![notice("old"), notice("new")]);
         assert_eq!(fresh, vec![notice("new")]);
-        assert!(
-            memory
-                .take_new(vec![notice("old"), notice("new")])
-                .is_empty()
-        );
+        assert!(take_and_tell(&mut memory, vec![notice("old"), notice("new")]).is_empty());
     }
 
     #[test]
@@ -887,6 +995,7 @@ mod tests {
         // 送れなかったので忘れる。節目が残っていれば、次の回にもう一度出す。
         assert!(!memory.failed("a"));
         assert_eq!(memory.take_new(vec![notice("a")]), vec![notice("a")]);
+        memory.mark_seen("a");
         memory.sent("a");
         assert!(memory.take_new(vec![notice("a")]).is_empty());
     }
@@ -928,9 +1037,9 @@ mod tests {
         let file = dir.path().join(NOTICES_FILE);
         // ファイルがなければ、最初の回は今ある節目を覚えるだけ。
         let mut memory = NoticeMemory::open(file.clone(), NOW);
-        assert!(memory.take_new(vec![notice("old")]).is_empty());
+        assert!(take_and_tell(&mut memory, vec![notice("old")]).is_empty());
         assert_eq!(
-            memory.take_new(vec![notice("old"), notice("told")]),
+            take_and_tell(&mut memory, vec![notice("old"), notice("told")]),
             vec![notice("told")]
         );
         memory.loops_mut().insert(
@@ -947,16 +1056,17 @@ mod tests {
         // 再起動：前に知らせたものは送らず、再起動のあいだに現れたものは送る。数えた回数も残る。
         let mut memory = NoticeMemory::open(file.clone(), NOW);
         assert_eq!(memory.loops()["o/r#7"].rounds, 2);
-        let fresh = memory.take_new(vec![
-            notice("old"),
-            notice("told"),
-            notice("ci-failed:o/r#7:new"),
-        ]);
+        let fresh = take_and_tell(
+            &mut memory,
+            vec![notice("old"), notice("told"), notice("ci-failed:o/r#7:new")],
+        );
         assert_eq!(fresh, vec![notice("ci-failed:o/r#7:new")]);
         assert!(
-            memory
-                .take_new(vec![notice("old"), notice("ci-failed:o/r#7:new")])
-                .is_empty()
+            take_and_tell(
+                &mut memory,
+                vec![notice("old"), notice("ci-failed:o/r#7:new")]
+            )
+            .is_empty()
         );
         // 今の状態にない節目（told）は、ファイルに残さない。
         memory.save(NOW);
@@ -972,8 +1082,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(NOTICES_FILE);
         let mut memory = NoticeMemory::open(file.clone(), NOW);
-        memory.take_new(Vec::new());
-        assert_eq!(memory.take_new(vec![notice("told")]), vec![notice("told")]);
+        take_and_tell(&mut memory, Vec::new());
+        assert_eq!(
+            take_and_tell(&mut memory, vec![notice("told")]),
+            vec![notice("told")]
+        );
         memory.loops_mut().insert("o/r#7".into(), PrLoop::default());
         memory.save(NOW);
         let saved = std::fs::read_to_string(&file).unwrap();
@@ -983,20 +1096,16 @@ mod tests {
         let mut fresh = NoticeMemory::open(file.clone(), NOW + NOTICES_STALE_SECS);
         assert_eq!(fresh.loops().len(), 1);
         assert_eq!(
-            fresh.take_new(vec![notice("told"), notice("new")]),
+            take_and_tell(&mut fresh, vec![notice("told"), notice("new")]),
             vec![notice("new")]
         );
 
         // 1時間を過ぎたら、知らせ済みの節目も直しの記録も使わない。
         let mut stale = NoticeMemory::open(file.clone(), NOW + NOTICES_STALE_SECS + 1);
         assert!(stale.loops().is_empty());
-        assert!(
-            stale
-                .take_new(vec![notice("told"), notice("new")])
-                .is_empty()
-        );
+        assert!(take_and_tell(&mut stale, vec![notice("told"), notice("new")]).is_empty());
         assert_eq!(
-            stale.take_new(vec![notice("told"), notice("newer")]),
+            take_and_tell(&mut stale, vec![notice("told"), notice("newer")]),
             vec![notice("newer")]
         );
 
@@ -1008,7 +1117,7 @@ mod tests {
         .unwrap();
         let mut unknown = NoticeMemory::open(file.clone(), NOW);
         assert!(unknown.loops().is_empty());
-        assert!(unknown.take_new(vec![notice("new")]).is_empty());
+        assert!(take_and_tell(&mut unknown, vec![notice("new")]).is_empty());
     }
 
     /// 中身が変わらなければ書き直さないが、しばらく経ったら保存の時刻を新しくする。
@@ -1036,19 +1145,18 @@ mod tests {
             std::fs::write(&file, broken).unwrap();
             let mut memory = NoticeMemory::open(file.clone(), NOW);
             assert!(memory.loops().is_empty());
-            assert!(memory.take_new(vec![notice("old")]).is_empty(), "{broken}");
+            assert!(
+                take_and_tell(&mut memory, vec![notice("old")]).is_empty(),
+                "{broken}"
+            );
             assert_eq!(
-                memory.take_new(vec![notice("old"), notice("new")]),
+                take_and_tell(&mut memory, vec![notice("old"), notice("new")]),
                 vec![notice("new")]
             );
             // 次に書くときは、読める形に直す。
             memory.save(NOW);
             let mut again = NoticeMemory::open(file.clone(), NOW);
-            assert!(
-                again
-                    .take_new(vec![notice("old"), notice("new")])
-                    .is_empty()
-            );
+            assert!(take_and_tell(&mut again, vec![notice("old"), notice("new")]).is_empty());
         }
     }
 

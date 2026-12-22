@@ -1,19 +1,25 @@
 //! 統括 dot。定期整理は deck-agent の [`Dot`] が行い、ここは保存と API をつなぐ。
 //!
-//! dot は `runtime` のロックと同じ順で扱う（`runtime` → `dots` → `inner`）。読み取りは `inner` の
+//! dot は `runtime` のロックと同じ順で扱う（`runtime` → 起動の門（#773）→ `dots` → `inner`）。読み取りは `inner` の
 //! 保存と記憶のファイルだけを見るので、プロセスを終わらせている間も止まらない。
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use deck_agent::{
     AgentRuntime, Dot, DotError, DotFiles, DotLaunch, DotNote, DotPolicy, DotSent, DotState,
     ImageInput, ResumeInfo, dot_dir_name, dot_instructions,
 };
 use deck_api::*;
-use deck_store::{CoordinatorRecord, CoordinatorSessionRecord, QueueTarget, StoreError};
+use deck_store::{
+    BotMessage, BotMessageState, CoordinatorRecord, CoordinatorSessionRecord, QueueTarget,
+    StoreError,
+};
 
 use crate::Service;
+use crate::service::bot_control::gate::BotTarget;
+use crate::service::send_queue::Handed;
 use crate::service::{Chosen, Inner, agent_error, api_error, internal, lock, not_found};
 
 /// 全体の dot の ID。
@@ -53,8 +59,18 @@ pub(crate) struct DotEntry {
     saved: DotState,
     /// まだ保存できていない世代の開始と終了。失敗したら残して、次の機会にやり直す。
     notes: VecDeque<DotNote>,
-    /// まだ送れていない、承認の結果の知らせ。
-    results: VecDeque<String>,
+    /// まだ送れていない、Deck からの知らせ。
+    results: VecDeque<DotNotice>,
+}
+
+/// dot へのまだ送れていない知らせ1件。
+#[derive(Clone)]
+struct DotNotice {
+    /// 送れたものだけを消すための番号。
+    id: u64,
+    /// 何の話か。どれか1つでも保護中なら送らない。空は、リポジトリに属さない（#773）。
+    repos: Vec<RepoRef>,
+    text: String,
 }
 
 impl DotEntry {
@@ -123,6 +139,14 @@ fn dot_error(error: DotError) -> ApiError {
         DotError::Agent(error) => agent_error(error),
         DotError::Io(_) => internal(error),
     }
+}
+
+/// 停止中に dot へ送ろうとしたときの標準の拒否。
+fn dot_fenced() -> ApiError {
+    api_error(
+        ApiErrorKind::Conflict,
+        "bot_pause_fenced: bot は停止中（またはまだ状態を復元していない）ので、統括 bot へは送れない",
+    )
 }
 
 /// `http://127.0.0.1:<port>/…` のポート。loopback でなければ `None`（トンネルは要らない）。
@@ -466,14 +490,13 @@ impl Service {
         self.settle_stale_sessions(runtime.as_mut());
         self.close_stale_attention(runtime.as_mut());
         let ids: Vec<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
-        // ドレインの間は、引き継ぎや起こし直しで新しいターンを始めない。知らせは順番待ちにためる。
-        let draining = self.draining();
+        // ドレインの間は、引き継ぎや起こし直しで新しいターンを始めない。
+        let idle = fenced || self.draining();
         for id in ids {
-            if fenced {
-                continue;
-            }
-            if draining {
-                self.send_dot_results(runtime.as_mut(), &id);
+            // ためた知らせは、停止中もドレインの間も、毎回データベースへ移す。停止済みのときの切り替えはドレインに
+            // 入らないので、メモリに残すと消える（#773）。
+            if idle {
+                self.move_dot_results(&id);
                 continue;
             }
             if let Err(error) = self.tick_one(runtime.as_mut(), &id) {
@@ -486,67 +509,259 @@ impl Service {
         self.deliver_queued(runtime.as_mut());
     }
 
-    /// 承認の結果を dot の会話へ送る。`runtime` のロックを持ったまま呼ぶ。
+    /// 知らせを dot の会話へ送る。`repos` は何の話か（属さなければ空）。`runtime` のロックを持ったまま呼ぶ。
     pub(crate) fn queue_dot_result(
         &self,
         runtime: &mut dyn AgentRuntime,
         id: &CoordinatorId,
+        repos: Vec<RepoRef>,
         text: String,
     ) {
-        self.push_dot_result(id, text);
+        self.push_dot_result(id, repos, text);
         self.send_dot_results(runtime, id);
     }
 
     /// 知らせをためるだけで、送らない。続けて [`Self::send_dot_results`] を呼ぶと、ためた分を1通で送る。
-    pub(crate) fn push_dot_result(&self, id: &CoordinatorId, text: String) {
+    pub(crate) fn push_dot_result(&self, id: &CoordinatorId, repos: Vec<RepoRef>, text: String) {
         if let Some(entry) = lock(&self.dots).get_mut(id) {
-            entry.results.push_back(text);
+            entry.results.push_back(DotNotice {
+                id: self.next_dot_notice.fetch_add(1, Ordering::SeqCst),
+                repos,
+                text,
+            });
         }
     }
 
-    /// `head` で始まる知らせが、まだ送れずにたまっているか。
+    /// `head` で始まる知らせが、まだ送れずにたまっているか。データベースに移した分も見る。
     pub(crate) fn has_pending_result(&self, id: &CoordinatorId, head: &str) -> bool {
-        lock(&self.dots)
+        let in_memory = lock(&self.dots)
             .get(id)
-            .is_some_and(|entry| entry.results.iter().any(|text| text.starts_with(head)))
+            .is_some_and(|entry| entry.results.iter().any(|n| n.text.starts_with(head)));
+        in_memory
+            || lock(&self.inner)
+                .store
+                .bot_messages_for(&QueueTarget::Coordinator(id.clone()))
+                .is_ok_and(|rows| {
+                    rows.iter().any(|row| {
+                        row.state == BotMessageState::Waiting && row.message.text.starts_with(head)
+                    })
+                })
     }
 
-    /// 待っている知らせを、古い順に1通にまとめて送る。止まっている会話は再開する。
+    /// 待っている知らせを、古い順に1通にまとめて送る。止まっている会話は再開する。`runtime` のロックを持った
+    /// まま、起動の門・`dots`・`inner` は持たずに呼ぶ。
     ///
     /// dot がターンの途中か引き継ぎの途中なら送らずにため、ターンが終わってからの定期整理でまとめて
     /// 送る。知らせを1件ずつ送ると、dot は1件ごとにターンを使い、そのあいだ利用者の依頼が後ろで待つ
     /// ため。送れなければ残して、次の定期整理でやり直す。
+    ///
+    /// 停止・保護の確認と選別は、門の中で1件ずつ行う（#773）。保護中のリポジトリの知らせは残る。
     pub(crate) fn send_dot_results(&self, runtime: &mut dyn AgentRuntime, id: &CoordinatorId) {
         self.pump_locked(runtime);
-        let pending: Vec<String> = match lock(&self.dots).get(id) {
-            // ドレインの間は、dot がターンの途中でも順番待ちにためる（メモリに残すと切り替えで消える）。
-            Some(entry) if entry.ready_for_queue() || self.draining() => {
-                entry.results.iter().cloned().collect()
-            }
-            _ => return,
-        };
-        if pending.is_empty() {
+        if self.draining() || !self.bot_running() {
+            self.move_dot_results(id);
             return;
         }
-        let text = bundle_results(&pending);
-        if let Err(error) = self.send_to_dot(runtime, id, &text, &[]) {
+        let target = QueueTarget::Coordinator(id.clone());
+        let ready = lock(&self.dots)
+            .get(id)
+            .is_some_and(DotEntry::ready_for_queue);
+        // 送るものがなければ、起動の設定を作らない。
+        if !ready || self.pick_dot_results(id, &target).is_none() {
+            return;
+        }
+        if let Err(error) = self.prepare_dot(id) {
             eprintln!("deck-service: {id} に知らせを送れない: {}", error.message);
             return;
         }
-        if let Some(entry) = lock(&self.dots).get_mut(id) {
-            let sent = pending.len().min(entry.results.len());
-            entry.results.drain(..sent);
+        self.bot_boundary("dot_results");
+        let Some(permit) = self.bot.gate.open() else {
+            return;
+        };
+        let Some((rows, notices)) = self.pick_dot_results(id, &target) else {
+            return;
+        };
+        let saved: Vec<QueuedMessageId> = rows.iter().map(|row| row.message.id.clone()).collect();
+        if let Err(error) = lock(&self.inner)
+            .store
+            .mark_bot_messages(&saved, BotMessageState::Sending)
+        {
+            eprintln!("deck-service: 渡す印を書けないので、{id} に知らせを送らない: {error}");
+            return;
+        }
+        let quiet = lock(&self.dot_workers).take_quiet_line(id);
+        let mut text = bundle_results(
+            rows.iter()
+                .map(|row| row.message.text.as_str())
+                .chain(notices.iter().map(|notice| notice.text.as_str())),
+        );
+        if let Some((line, _)) = &quiet {
+            text.push_str(&format!("\n\n{line}"));
+        }
+        let handed = self.notice_to_dot(runtime, id, &text);
+        drop(permit);
+        if let Some((_, counts)) = quiet
+            && !matches!(handed, Handed::Yes | Handed::Unknown)
+        {
+            lock(&self.dot_workers).restore_quiet(id, counts);
+        }
+        let numbers: Vec<u64> = notices.iter().map(|notice| notice.id).collect();
+        if let Handed::Unknown = handed {
+            // 残すと、強制終了と再開のあとに、別の世代の dot へもう1度送ってしまう。
+            eprintln!(
+                "deck-service: {id} への知らせ {numbers:?} が届いたか分からない（送り直さない）"
+            );
+        }
+        if matches!(handed, Handed::Yes | Handed::Unknown) {
+            self.forget_dot_results(id, &numbers);
+        }
+        if saved.is_empty() {
+            if let Handed::Failed(error) = handed {
+                eprintln!("deck-service: {id} に知らせを送れない: {error}");
+            }
+        } else {
+            self.finish_bot_messages(&target, &saved, handed, self.clock.now());
+        }
+        // 失敗しても、起動した分の出来事と状態を保存する。
+        self.pump_locked(runtime);
+    }
+
+    /// 今送れる知らせ。データベースに移した分（前のもの）と、メモリの分。どちらもなければ `None`。
+    fn pick_dot_results(
+        &self,
+        id: &CoordinatorId,
+        target: &QueueTarget,
+    ) -> Option<(Vec<BotMessage>, Vec<DotNotice>)> {
+        let gate = &self.bot.gate;
+        let (rows, more) = match self.dot_rows_to_send(target) {
+            Ok(found) => found,
+            Err(error) => {
+                eprintln!("deck-service: {id} への知らせの順番待ちを読めない: {error}");
+                return None;
+            }
+        };
+        // 前の知らせがまだ順番待ちに残るなら、メモリの分だけを先に送らない。
+        let notices: Vec<DotNotice> = if more {
+            Vec::new()
+        } else {
+            let dots = lock(&self.dots);
+            let results = dots.get(id).map(|entry| &entry.results);
+            results
+                .into_iter()
+                .flatten()
+                .filter(|notice| gate.allows(&BotTarget::of(&notice.repos)))
+                .cloned()
+                .collect()
+        };
+        (!rows.is_empty() || !notices.is_empty()).then_some((rows, notices))
+    }
+
+    /// 門の中で、文を dot に渡す。枠が空いていなければ渡さない。
+    fn notice_to_dot(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &CoordinatorId,
+        text: &str,
+    ) -> Handed {
+        let mut dots = lock(&self.dots);
+        let Some(entry) = dots.get_mut(id) else {
+            return Handed::Failed("dot がいない".into());
+        };
+        let now = self.clock.now();
+        let sent = entry.dot.send_notice(runtime, text, now, &|session| {
+            resume_info(&self.inner, session)
+        });
+        match sent {
+            Ok(Some(_)) => Handed::Yes,
+            Ok(None) | Err(DotError::HandingOff) => Handed::No,
+            Err(DotError::Agent(error)) => Handed::of(Err(error)),
+            Err(error @ DotError::Io(_)) => Handed::Failed(error.to_string()),
         }
     }
 
+    /// 前の版がためた、dot 宛ての発言を渡す。bot のものかもしれないので、有効な排他が1つでもあれば渡さない。
+    pub(crate) fn send_old_to_dot(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &CoordinatorId,
+        text: &str,
+    ) -> Handed {
+        if let Err(error) = self.prepare_dot(id) {
+            return Handed::Failed(error.message);
+        }
+        let Some(permit) = self.bot.gate.permit(&BotTarget::Unknown) else {
+            return Handed::No;
+        };
+        let handed = self.notice_to_dot(runtime, id, text);
+        drop(permit);
+        self.pump_locked(runtime);
+        handed
+    }
+
+    fn forget_dot_results(&self, id: &CoordinatorId, numbers: &[u64]) {
+        if let Some(entry) = lock(&self.dots).get_mut(id) {
+            entry.results.retain(|notice| !numbers.contains(&notice.id));
+        }
+    }
+
+    /// メモリにためた知らせを、1件ずつ `bot_outbox` に移す。保存だけなので、停止中も行う。`runtime` のロックを
+    /// 持ったまま呼ぶ（送っている途中のものを移さないため）。
+    fn move_dot_results(&self, id: &CoordinatorId) {
+        let notices: Vec<DotNotice> = lock(&self.dots)
+            .get(id)
+            .map(|entry| entry.results.iter().cloned().collect())
+            .unwrap_or_default();
+        if notices.is_empty() {
+            return;
+        }
+        let numbers: Vec<u64> = notices.iter().map(|notice| notice.id).collect();
+        let messages: Vec<deck_store::NewBotMessage> = notices
+            .into_iter()
+            .map(|notice| {
+                let target = QueueTarget::Coordinator(id.clone());
+                self.new_bot_message(target, notice.repos, notice.text)
+            })
+            .collect();
+        if let Err(error) = lock(&self.inner).store.put_bot_messages(&messages) {
+            eprintln!("deck-service: {id} への知らせを順番待ちに移せない: {error}");
+            return;
+        }
+        self.forget_dot_results(id, &numbers);
+    }
+
+    /// Service を止める前に、すべての dot への知らせをデータベースに残す。`runtime` のロックを持ったまま呼ぶ。
+    pub(crate) fn keep_dot_results(&self) {
+        let ids: Vec<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
+        for id in ids {
+            self.move_dot_results(&id);
+        }
+    }
+
+    /// 起動に使う設定を新しくする。端末へのトンネルを張ることがあるので、起動の門を取る前に済ませる。
+    fn prepare_dot(&self, id: &CoordinatorId) -> Result<(), ApiError> {
+        let mut dots = lock(&self.dots);
+        let entry = dots.get_mut(id).ok_or_else(|| not_found(id))?;
+        let session = entry.dot.state().session.as_ref();
+        let launch = self.dot_launch(id, entry.project.as_ref(), session)?;
+        entry.dot.set_launch(launch);
+        Ok(())
+    }
+
     fn tick_one(&self, runtime: &mut dyn AgentRuntime, id: &CoordinatorId) -> Result<(), ApiError> {
+        self.prepare_dot(id)?;
+        self.bot_boundary("dot_tick");
+        // 引き継ぎは bot の新しいターンと起動なので、閉じたフェンスの後ろでは始めない（#773）。
+        let Some(_permit) = self.bot.gate.open() else {
+            return Ok(());
+        };
         let mut dots = lock(&self.dots);
         let Some(entry) = dots.get_mut(id) else {
             return Ok(());
         };
-        let session = entry.dot.state().session.as_ref();
-        let launch = self.dot_launch(id, entry.project.as_ref(), session)?;
-        entry.dot.set_launch(launch);
+        // 全体が保護中なら、新しい引き継ぎを始めない。始めてある引き継ぎは終わらせる。
+        if !entry.dot.handing_off() && !self.bot.gate.allows(&BotTarget::NoRepo) {
+            return Ok(());
+        }
         let now = self.clock.now();
         entry
             .dot
@@ -565,7 +780,11 @@ impl Service {
         let (mut sent, duplicate) = self.once(&request.idempotency_key, print, || {
             let prepared = self.prepare_attachments(&request)?;
             let text = prepared.text(&request.text);
-            // 作業中・引き継ぎの途中か、ためた発言が残っていれば、後ろに並べる。セッションがまだ
+            // 停止中は、待ちがあるかを見る前に断る（#773）。
+            if !self.bot_running() {
+                return Err(dot_fenced());
+            }
+            // 作業中・引き継ぎの途中か、今渡せる発言が残っていれば、後ろに並べる。セッションがまだ
             // なければ（起こす前）、そのまま送って起こす。
             self.pump_locked(runtime.as_mut());
             let (session, ready) = {
@@ -575,7 +794,7 @@ impl Service {
             };
             let target = QueueTarget::Coordinator(id.clone());
             if let Some(session) = session
-                && (!ready || self.has_queued(&target)?)
+                && (!ready || self.has_deliverable(&target)?)
             {
                 let outcome = self.enqueue_message(target, &text, &request.idempotency_key)?;
                 self.mark_attachments_sent(&prepared);
@@ -657,10 +876,7 @@ impl Service {
         // bot 一時停止（#773）：停止中は、利用者の発言でも統括 bot のプロセスを新しく起こさない
         // （別経路で bot の仕事を新規に起こさない。§3）。
         if !self.bot_running() {
-            return Err(api_error(
-                ApiErrorKind::Conflict,
-                "bot_pause_fenced: bot は停止中（またはまだ状態を復元していない）ので、統括 bot へは送れない",
-            ));
+            return Err(dot_fenced());
         }
         // ドレインの間は dot を起こさず、会話があれば順番待ちにためる（切り替えたあとの版が渡す）。
         if self.draining() {
@@ -682,12 +898,16 @@ impl Service {
         }
         // 終わったプロセスや引き継ぎの完了を、送る前に反映する。
         self.pump_locked(runtime);
+        self.prepare_dot(id)?;
+        self.bot_boundary("dot_send");
+        // 送り終えるまで停止のフェンス切替を待たせる。`pump_locked` は順番待ちを起こすときに門を取るので、その前に
+        // 放す。
+        let Some(permit) = self.bot.gate.open() else {
+            return Err(dot_fenced());
+        };
         let sent = {
             let mut dots = lock(&self.dots);
             let entry = dots.get_mut(id).ok_or_else(|| not_found(id))?;
-            let session = entry.dot.state().session.as_ref();
-            let launch = self.dot_launch(id, entry.project.as_ref(), session)?;
-            entry.dot.set_launch(launch);
             let now = self.clock.now();
             entry
                 .dot
@@ -695,6 +915,7 @@ impl Service {
                     resume_info(&self.inner, session)
                 })
         };
+        drop(permit);
         // 失敗しても、起動した分の出来事と状態を保存する。
         self.pump_locked(runtime);
         sent.map_err(dot_error)
@@ -873,9 +1094,10 @@ const RESULT_SEPARATOR: &str = "\n\n――――――――\n\n";
 
 /// dot にまとめて送る知らせ。1件ならそのまま、複数なら件数を添えて区切る。それぞれの知らせは先頭の
 /// 種類の印（［Deck からの…の知らせ］）を持ったまま並べる。画面は最初の知らせの印でカードにする。
-fn bundle_results(pending: &[String]) -> String {
-    match pending {
-        [one] => one.clone(),
+fn bundle_results<'a>(pending: impl Iterator<Item = &'a str>) -> String {
+    let pending: Vec<&str> = pending.collect();
+    match pending.as_slice() {
+        [one] => (*one).to_owned(),
         many => {
             let mut text = many.join(RESULT_SEPARATOR);
             text.push_str(&format!(

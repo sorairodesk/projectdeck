@@ -336,7 +336,13 @@ impl Service {
                 "deck-service: 区画の見張り: Track {} が区画の外を変えているので {} の dot に知らせる",
                 track.id.0, track.project.0
             );
-            self.queue_dot_result(runtime.as_mut(), &dot, dot_text(track, session, found));
+            let repos = super::bot_send::track_repos(track);
+            self.queue_dot_result(
+                runtime.as_mut(),
+                &dot,
+                repos,
+                dot_text(track, session, found),
+            );
             lock(&self.lane_drift).told(&id, found);
         }
         Ok(())

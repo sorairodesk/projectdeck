@@ -1073,7 +1073,9 @@ CREATE TABLE decision_answer_deliveries (
 );
 ";
 
-/// #773: Bot 一時停止の永続表。表を足すだけなので、前の版でも読める。制御状態は1行（版つきの比較更新）、
+/// #773: Bot 一時停止の永続表。表と、空を許す欄を足すだけなので、前の版でも読める。
+/// `bot_outbox` は bot の発言の順番待ちで、前の版は読まない（渡したか分からない発言を渡し直さない）。`send_queue` の
+/// `origin` は、前の版が書かないので空になる（bot のものかもしれないとして扱う）。制御状態は1行（版つきの比較更新）、
 /// 監査は足すだけ、ほかの表は ID ごとの本文（JSON）。
 const V44: &str = "
 CREATE TABLE bot_control (
@@ -1122,6 +1124,18 @@ CREATE TABLE bot_session_origins (
     body TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE bot_outbox (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    target_kind TEXT NOT NULL,
+    target TEXT NOT NULL,
+    repos TEXT NOT NULL,
+    text TEXT NOT NULL,
+    queued_at INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    after_seq INTEGER NOT NULL
+);
+ALTER TABLE send_queue ADD COLUMN origin TEXT;
 ";
 
 /// bot の一時停止の移行（#773）の版。
@@ -1141,7 +1155,24 @@ const BOT_CONTROL_SCHEMA: &[(&str, &[&str])] = &[
     ("bot_service_boots", &["id", "body", "updated_at"]),
     ("bot_control_requests", &["id", "body", "updated_at"]),
     ("bot_session_origins", &["id", "body", "updated_at"]),
+    (
+        "bot_outbox",
+        &[
+            "seq",
+            "id",
+            "target_kind",
+            "target",
+            "repos",
+            "text",
+            "queued_at",
+            "state",
+            "after_seq",
+        ],
+    ),
 ];
+
+/// V44 が前からある表に足す欄。
+const BOT_CONTROL_COLUMN: (&str, &str) = ("send_queue", "origin");
 
 /// V44 の表と欄が、保存先の版と合っているかを確かめる。
 ///
@@ -1174,6 +1205,19 @@ pub(crate) fn check_bot_control(connection: &Connection) -> Result<(), StoreErro
         if let Some(column) = columns.iter().find(|c| !found.iter().any(|f| f == *c)) {
             return refuse(format!("欄 {table}.{column} がない"));
         }
+    }
+    let (table, column) = BOT_CONTROL_COLUMN;
+    let there: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        [table, column],
+        |row| row.get(0),
+    )?;
+    if there != (version >= BOT_CONTROL_VERSION) {
+        return refuse(if there {
+            format!("版 {version} なのに欄 {table}.{column} がある")
+        } else {
+            format!("欄 {table}.{column} がない")
+        });
     }
     Ok(())
 }
@@ -1302,11 +1346,21 @@ mod tests {
             rows.collect::<Result<_, _>>().unwrap()
         };
         let c = Connection::open_in_memory().unwrap();
+        // 欄を足す先の表は、前の版が作る。
+        c.execute_batch(V21).unwrap();
+        let (table, column) = BOT_CONTROL_COLUMN;
+        let columns = format!("SELECT name FROM pragma_table_info('{table}')");
+        let before = names(&c, &columns);
         c.execute_batch(V44).unwrap();
-        let made = names(
+        assert_eq!(
+            names(&c, &columns),
+            [before, vec![column.to_owned()]].concat()
+        );
+        let mut made = names(
             &c,
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
         );
+        made.retain(|name| name != table);
         let listed: Vec<&str> = BOT_CONTROL_SCHEMA.iter().map(|(table, _)| *table).collect();
         assert_eq!(made, listed);
         for (table, columns) in BOT_CONTROL_SCHEMA {

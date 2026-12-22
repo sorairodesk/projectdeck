@@ -815,7 +815,7 @@ impl Service {
                 continue;
             }
             let text = self.worker_notice(&session, &milestone);
-            self.push_dot_result(&dot, text);
+            self.push_dot_result(&dot, self.repos_of_session(&session), text);
             if !dots.contains(&dot) {
                 dots.push(dot);
             }
@@ -834,7 +834,7 @@ impl Service {
         if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        let mut notices: Vec<(CoordinatorId, String)> = Vec::new();
+        let mut notices: Vec<(CoordinatorId, Vec<RepoRef>, String)> = Vec::new();
         // PR があるかを見るための状態。ターンの終了があるときだけ読む。
         let mut state: Option<Option<StoredState>> = None;
         for event in events {
@@ -886,12 +886,13 @@ impl Service {
                 lock(&self.dot_workers).count_quiet(&dot, kind);
                 continue;
             }
-            notices.push((dot, self.worker_notice(session, &milestone)));
+            let repos = self.repos_of_session(session);
+            notices.push((dot, repos, self.worker_notice(session, &milestone)));
         }
         // 同じ取り出しで届いた節目は、dot ごとに1通にまとめて送る。
         let mut dots: Vec<CoordinatorId> = Vec::new();
-        for (dot, text) in notices {
-            self.push_dot_result(&dot, text);
+        for (dot, repos, text) in notices {
+            self.push_dot_result(&dot, repos, text);
             if !dots.contains(&dot) {
                 dots.push(dot);
             }

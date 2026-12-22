@@ -929,7 +929,7 @@ impl Service {
             entry.state_label(),
             entry.message.as_deref().unwrap_or("")
         );
-        lock(&self.queue_notes).push((dot.clone(), text));
+        lock(&self.queue_notes).push((dot.clone(), entry.pr.repo().clone(), text));
     }
 
     /// たまった dot への知らせを送る。`queue_lock` を持たずに呼ぶ（`runtime` を取るので）。
@@ -939,8 +939,8 @@ impl Service {
             return;
         }
         let mut runtime = lock(&self.runtime);
-        for (dot, text) in notes {
-            self.queue_dot_result(runtime.as_mut(), &dot, text);
+        for (dot, repo, text) in notes {
+            self.queue_dot_result(runtime.as_mut(), &dot, vec![repo], text);
         }
     }
 }

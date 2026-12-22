@@ -345,6 +345,14 @@ async fn holding_the_later_track_waits_for_the_earlier_one_then_resumes_it() {
     };
     let _: Track = read(h.post(&format!("/v2/tracks/{}", pair.earlier), &done).await).await;
     h.service.start_ready_tracks().unwrap();
+    // まだターンの途中なので、続きは止まるよう頼んだ知らせの後ろに並び、ターンが終わるごとに1つずつ渡る。
+    assert_eq!(h.session_queue(&pair.later_session).await.len(), 2);
+    let next_turn = |state| h.owned_state(&pair.later_session, state, SessionRole::Work);
+    next_turn(SessionState::Idle);
+    assert!(sent_with(h, "の作業を続けてください").is_empty());
+    assert_eq!(sent_with(h, "そこで止まって").len(), 1);
+    next_turn(SessionState::Working);
+    next_turn(SessionState::Idle);
     let resumed = sent_with(h, "の作業を続けてください");
     assert_eq!(resumed.len(), 1, "{resumed:?}");
     assert_eq!(resumed[0].0.as_ref(), Some(&pair.later_session));

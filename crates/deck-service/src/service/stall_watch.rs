@@ -1160,7 +1160,13 @@ impl Service {
             let mut runtime = lock(&self.runtime);
             for (project, text) in &plan.dot_notices {
                 eprintln!("deck-service: 止まりの見張り: {project} の dot に止まりを知らせる");
-                self.queue_dot_result(runtime.as_mut(), &coordinator_id(project), text.clone());
+                let repos = self.repos_of_project(project);
+                self.queue_dot_result(
+                    runtime.as_mut(),
+                    &coordinator_id(project),
+                    repos,
+                    text.clone(),
+                );
             }
         }
         self.report_stalls(&state, &plan, now);

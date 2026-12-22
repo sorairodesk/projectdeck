@@ -499,9 +499,21 @@ pub struct QueuedRecord {
     pub queued_at: Timestamp,
 }
 
-/// 送る欄の順番待ち（すぐには渡せなかった発言）。渡したら消す。どの書き込みも出来事を記録せず、
-/// `rev` を進めない。
+/// 順番待ちの発言と、並びを決める値（#773）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueRow {
+    /// 足した順の番号。行が消えても使い回さない。
+    pub seq: i64,
+    /// 利用者の発言と分かっている。前の版が足した行は、bot のものかもしれないので `false`。
+    pub user: bool,
+    pub record: QueuedRecord,
+}
+
+/// 送る欄の順番待ち（すぐには渡せなかった利用者の発言）。渡したら消す。どの書き込みも出来事を記録せず、
+/// `rev` を進めない。bot の発言は [`BotOutboxStore`] に入れる（#773）。
 pub trait SendQueueStore {
+    /// [`Self::queued_messages`] に、並びの番号と、利用者の発言と分かっているかを添えたもの。
+    fn queue_rows(&self, target: &QueueTarget) -> Result<Vec<QueueRow>, StoreError>;
     /// 送り先の発言。足した順（渡す順）。
     fn queued_messages(&self, target: &QueueTarget) -> Result<Vec<QueuedRecord>, StoreError>;
     /// 発言が残っている送り先。いちばん古い発言を足した順。
@@ -511,6 +523,63 @@ pub trait SendQueueStore {
     fn put_queued_message(&mut self, record: &QueuedRecord) -> Result<(), StoreError>;
     /// 消す。なければ `false`。
     fn remove_queued_message(&mut self, id: &QueuedMessageId) -> Result<bool, StoreError>;
+}
+
+/// bot の発言の状態（[`BotOutboxStore`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotMessageState {
+    /// 渡すのを待っている。
+    Waiting,
+    /// 渡す直前に書く。渡し終えたら行を消すので、残っていれば、渡したか分からない。
+    Sending,
+    /// 渡したか分からない。自動では渡さず、記録だけを残す。
+    Unknown,
+}
+
+/// 足す bot の発言。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewBotMessage {
+    pub id: QueuedMessageId,
+    pub target: QueueTarget,
+    /// 対象のリポジトリ。分からないか、リポジトリに属さなければ空。
+    pub repos: Vec<deck_api::RepoRef>,
+    pub text: String,
+    pub queued_at: Timestamp,
+}
+
+/// ためた bot の発言1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotMessage {
+    /// 足した順の番号。
+    pub seq: i64,
+    /// 足した時点で、利用者の発言（[`SendQueueStore`]）に最後に割り当てられていた番号。この番号までの利用者の
+    /// 発言が先に渡る。
+    pub after_seq: i64,
+    pub state: BotMessageState,
+    pub message: NewBotMessage,
+}
+
+/// すぐには渡せなかった bot の発言（#773）。利用者の発言と別の表にして、前の版が渡したか分からない発言を渡し直す
+/// ことも、bot の発言を利用者の発言として渡すこともないようにする。どの書き込みも出来事を記録しない。
+pub trait BotOutboxStore {
+    /// 足した順にすべて。
+    fn bot_messages(&self) -> Result<Vec<BotMessage>, StoreError>;
+    /// 送り先の発言。足した順。
+    fn bot_messages_for(&self, target: &QueueTarget) -> Result<Vec<BotMessage>, StoreError>;
+    /// 順に足す。どれかが書けなければ何も足さない。利用者の発言の番号は、同じトランザクションで読む。
+    fn put_bot_messages(&mut self, messages: &[NewBotMessage]) -> Result<(), StoreError>;
+    /// 状態を書き換える。どれかが書けなければ何も変えない。
+    fn mark_bot_messages(
+        &mut self,
+        ids: &[QueuedMessageId],
+        state: BotMessageState,
+    ) -> Result<(), StoreError>;
+    /// 待っている発言の本文を書き直す。待っていなければ `false`。
+    fn edit_bot_message(&mut self, id: &QueuedMessageId, text: &str) -> Result<bool, StoreError>;
+    /// 消す。
+    fn remove_bot_messages(&mut self, ids: &[QueuedMessageId]) -> Result<(), StoreError>;
+    /// 起動時に、渡している途中で終わったものを「分からない」にし、`before` より前の「分からない」を消す。
+    fn settle_bot_messages(&mut self, before: Timestamp) -> Result<(), StoreError>;
 }
 
 /// Bot 一時停止（#773）の永続表。名前は設計書 v3.2 の表名と同じ。本文は deck-service が決めた JSON で、
@@ -795,6 +864,7 @@ pub trait DeckStore:
     + UiPickStore
     + TraceStore
     + SendQueueStore
+    + BotOutboxStore
     + AgentConfigStore
     + HarnessStore
     + AttentionLimitStore

@@ -742,7 +742,8 @@ impl Service {
     /// 閉じた dot の質問の答えを、頼んだ dot に送る。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn deliver_dot_answer(&self, runtime: &mut dyn AgentRuntime, item: &AttentionItem) {
         if let Some((coordinator, text)) = self.dot_answer_notice(item) {
-            self.queue_dot_result(runtime, &coordinator, text);
+            let repos = self.repos_of_attention(item);
+            self.queue_dot_result(runtime, &coordinator, repos, text);
         }
     }
 

@@ -8,6 +8,7 @@ mod attention_seen;
 mod attention_stale;
 mod auth;
 mod bot_control;
+mod bot_outbox;
 mod budget_policy;
 mod calibration;
 mod claude_account;
