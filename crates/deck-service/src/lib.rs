@@ -100,8 +100,8 @@ pub use otel::{
 // 企画のアイコンの提案（service/icon_suggest.rs）。
 pub use service::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
-    CloudReads, CommandLauncher, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo, RunningRelease,
-    SecondReview, Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
+    CloudReads, CommandLauncher, DeckReports, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo,
+    RunningRelease, SecondReview, Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
 };
 pub use service::{IconSuggest, RepoAbout};
 // ハーネスの作業の追記・プラグイン・権限のモードを起動の設定に重ねる（deck-eval も使う）。

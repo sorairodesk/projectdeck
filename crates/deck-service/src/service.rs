@@ -57,6 +57,9 @@ pub use cloud::{
     CloudReads, CommandLauncher, TokenCheck,
 };
 mod checkpoints;
+mod deck_reports;
+pub use deck_reports::DeckReports;
+pub(crate) use deck_reports::report_deck_issue_tool;
 mod devices;
 mod diff;
 pub use diff::DiffPlaces;
@@ -344,6 +347,8 @@ pub struct Service {
     cloud: std::sync::OnceLock<cloud::CloudAccess>,
     /// Slack の読み取り。config.json の `slack` がなければ空のまま。
     slack: std::sync::OnceLock<SlackAccess>,
+    /// Deck 自身の不具合の出し先（`deck_reports.rs`、#796）。版のリポジトリが分からなければ空のまま。
+    deck_reports: std::sync::OnceLock<DeckReports>,
     /// 判断待ちの通知の設定（#355）。
     notifications: std::sync::OnceLock<Arc<crate::Notifications>>,
     /// おやすみモード（#412）の ON・OFF と終わる時刻。
@@ -895,6 +900,7 @@ impl Service {
             restoring: Mutex::default(),
             cloud: std::sync::OnceLock::new(),
             slack: std::sync::OnceLock::new(),
+            deck_reports: std::sync::OnceLock::new(),
             notifications: std::sync::OnceLock::new(),
             overnight: Mutex::default(),
             host_monitor: std::sync::OnceLock::new(),

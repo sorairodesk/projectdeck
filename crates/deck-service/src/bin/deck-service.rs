@@ -516,6 +516,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             slack.check_every(),
         ))?;
     }
+    // Deck 自身の不具合の出し先（#796）。動いている版のリポジトリを持つ企画があるときだけ、bot に道具を出す。
+    if let Some(reports) = deck_service::DeckReports::from_config(
+        &config,
+        deck_service::Deployer::running(&SystemDeployer),
+    ) {
+        service.enable_deck_reports(reports)?;
+    }
     // 判断待ちの通知。画面で変えた値は notifications.json に残し、設定ファイルの ntfy に重ねる（#355）。
     let notifications = Arc::new(deck_service::Notifications::load(
         config.ntfy(),

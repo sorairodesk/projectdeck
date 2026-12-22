@@ -188,6 +188,7 @@ ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え
   - 作業のセッションと見直しの Claude は、手元の `gh` で同じ名義のコメントを書けるので、目印も書けてしまいます。bot も、作業のセッションへの頼み（`start_track_session` の `prompt`、`send_to_session`）を通して書かせられます。指示で書かないように決めていますが、仕組みでは止めていません。
 - fork から出た PR（fork が消えて持ち主を読めない PR も含む）は、`Fixes #12` で Deck の Issue を指しても、その作業と Track にはつなぎません（#405）。bot の `create_track` も fork の PR を付けられません（#440）。利用者は画面の Track API で付けられますが、マージキューには入りません（上の「fork から出た PR は通しません」）。マージキューは、fork の PR の `Closes #N` を理由に Deck の作業の PR を二重として見送ることもしません（#439）。
 - 作者での分け方も fork の PR の扱いも、リポジトリが公開か非公開かを見ず、どちらにも効かせています。
+- 逆の向き（ほかの企画から公開の Deck のリポジトリへ書く）は、Deck 自身の不具合の報告（`report_deck_issue`、#796）だけです。何を断り、いつ利用者が読むかは [deck-reports.md](deck-reports.md) にあります。
 - 残っていること: 外部 PR をカードに出して、Deck の承認で取り込む操作はまだありません（#319）。
 
 ### GitHub Actions
