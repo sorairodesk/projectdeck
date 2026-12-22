@@ -18,7 +18,7 @@ runs:
       shell: bash
       env:
         JOB: ${{ github.job }}
-        FILES: ${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'clippy.toml', '.clippy.toml', 'crates/*/clippy.toml', 'crates/*/.clippy.toml', '.github/actions/build-cache/action.yml') }}
+        FILES: ${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'clippy.toml', '.clippy.toml', 'crates/clippy.toml', 'crates/.clippy.toml', 'crates/*/clippy.toml', 'crates/*/.clippy.toml', '.github/actions/build-cache/action.yml') }}
       # Rust の版か依存が変わったら別の保存にする（古い結果が target に積み上がらないようにもなる）。
       # Clippy の設定も入れる。今はないので、保存した結果に「設定を読んだ」記録がなく、足しても cargo は検査し直さない。
       run: |

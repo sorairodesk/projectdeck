@@ -197,6 +197,20 @@ if [ -n "${DECK_AGENT_SERVICE:-}" ]; then
     c9i="$(commit harness-good)"
     check "通るハーネスの commit に進む" sync --now
     check "current が c9i" [ "$(current)" = "$c9i" ]
+    # harness-v1 のあとに読める形が続く版でも、確かめる版として使える（続きが長いと、読む側が先に
+    # 終わる作りでは必ず落ちる）。
+    chatty="$work/chatty-service"
+    cat >"$chatty" <<SH
+#!/usr/bin/env bash
+set -e
+if [ "\$1" = --features ]; then echo harness-v1; seq 1 100000; exit; fi
+exec "$DECK_AGENT_SERVICE" "\$@"
+SH
+    chmod +x "$chatty"
+    printf 'again\n' >>"$upstream/harnesses/hack/work.md"
+    c9i="$(commit harness-many-features)"
+    if ! DECK_AGENT_SERVICE="$chatty" sync --now; then fail "読める形が多い版で進めない"; fi
+    check "current が読める形の多い版で確かめた commit" [ "$(current)" = "$c9i" ]
     printf 'more\n' >>"$upstream/harnesses/hack/work.md"
     c9j="$(commit harness-no-checker)"
     if DECK_AGENT_SERVICE="$work/none" sync --now; then fail "確かめる版がないのに成功にした"; fi

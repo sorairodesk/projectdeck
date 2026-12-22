@@ -300,6 +300,42 @@ jobs:
       - name: 依存の脆弱性チェック
         run: cargo audit --file Cargo.lock
 
+  # crate を1つずつ組み立て、`Cargo.toml` に依存の機能（feature）を書き忘れていないかを見る。`--workspace` で組み立てる
+  # clippy と unit-tests は、ほかの crate が同じ機能を使っていると見落とす。PR では回さず、develop に入ったあとに拾う。
+  each-crate:
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: ビルドの結果を取り出す
+        uses: ./.github/actions/build-cache
+        with:
+          mode: restore
+      - name: crate を1つずつ組み立てる
+        run: |
+          # 先に変数へ入れる。for の中に直に書くと、cargo metadata が落ちても1つも調べずに通る。
+          names="$(cargo metadata --no-deps --locked --format-version 1 | jq -er '.packages[].name')"
+          bad=""
+          for name in $names; do
+            echo "::group::$name"
+            cargo check -p "$name" --locked || bad="$bad $name"
+            echo "::endgroup::"
+          done
+          if [ -n "$bad" ]; then
+            echo "::error::単独では組み立てられない crate:$bad（Cargo.toml の依存の features を見る）"
+            exit 1
+          fi
+      - name: ビルドの結果を保存する
+        if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
+        uses: ./.github/actions/build-cache
+        with:
+          mode: save
+
   # PR では回さない。unit-tests と同じ試験をもう一度回して lcov を成果物に置くだけで、合否は決めない。
   # PR のたびに回すと、CI の実行時間の約15%を使い、ほかの検査の順番待ちが延びた（2026-12-22 に数えた）。
   # develop・main への push と、定期・手動の実行（develop-ci が develop で起動するものを含む）で回す。
@@ -396,7 +432,7 @@ jobs:
   # develop で落ちたら、最後に緑だったあとに入った PR にコメントで知らせる（develop_ci.py の report）。
   # audit（新しい脆弱性の公表でも落ちる）と coverage（unit-tests と同じ試験）は見ない。
   develop-red:
-    needs: [format, test, wasm, decision-explanation-feature]
+    needs: [format, test, wasm, decision-explanation-feature, each-crate]
     # 時間切れの job は、失敗でなく cancelled になる（実行ごと止めたときは cancelled() が真なので知らせない）。
     if: ${{ !cancelled() && (failure() || contains(needs.*.result, 'cancelled')) && github.ref == 'refs/heads/develop' }}
     runs-on: ubuntu-latest
