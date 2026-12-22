@@ -23,6 +23,8 @@
 //! 書くツール（`service/dot_writes.rs`）：`create_track`、`move_track`、`start_track_session`、
 //! `send_to_session`、`create_issue`、`enqueue_pr`。企画の承認の設定が「手動」の種類は、行わずに判断待ちを開く
 //! （`create_issue` は企画の「Idea から Issue を作るときの設定」を見る）。
+//! `report_deck_issue`（`service/deck_reports.rs`、#796）は、受け持ちの外の Deck のリポジトリに、Deck 自身の
+//! 不具合の Issue を作る。動いている版のリポジトリを持つ企画があるときだけ出す。
 //! `enqueue_pr`（マージキューに入れる）は merge と本番投入の承認になるので、企画の設定は見ず、config.json の
 //! `merge_queue` の `dot_enqueue` が `auto` でなければ開く。承認の設定を
 //! 変えるツールと、判断待ちに答えるツールは出さない。
@@ -422,13 +424,18 @@ fn tools() -> Value {
     ])
 }
 
-/// dot のツール。Slack は設定しているときだけ出す。
+/// dot のツール。Slack と Deck の不具合の報告は、使えるときだけ出す。
 pub(crate) fn dot_tools(service: &Service) -> Value {
     let mut list = tools();
     if service.slack_enabled()
         && let Some(items) = list.as_array_mut()
     {
         items.push(read_slack_tool());
+    }
+    if service.deck_reports_enabled()
+        && let Some(items) = list.as_array_mut()
+    {
+        items.push(crate::service::report_deck_issue_tool());
     }
     list
 }
@@ -875,6 +882,7 @@ fn call(
             )
         }
         "read_slack" => service.dot_read_slack(coordinator, arguments),
+        "report_deck_issue" => service.dot_report_deck_issue(coordinator, arguments),
         "ask_user" => service.dot_ask(coordinator, arguments),
         "supersede_asks" => service.dot_supersede_asks(coordinator, arguments),
         "request_go_ahead" => service.dot_request_go_ahead(coordinator, arguments),
