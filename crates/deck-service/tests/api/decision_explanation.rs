@@ -85,11 +85,35 @@ impl Fixture {
             .await
     }
 
+    /// 断った回答が何も残さないことを比べるための、状態の版と記録の数。
+    fn footprint(&self) -> (Rev, Vec<i64>) {
+        let counts = [
+            "events",
+            "idempotency",
+            "decision_explanation_packs",
+            "decision_answer_deliveries",
+        ];
+        (
+            self.h.service.rev(),
+            counts.iter().map(|table| self.count(table)).collect(),
+        )
+    }
+
     fn jsonl_lines(&self) -> usize {
         std::fs::read_to_string(self.h.home.path().join("decision-packs.jsonl"))
             .map(|t| t.lines().count())
             .unwrap_or(0)
     }
+}
+
+/// 正式パックの対象ではないという 409（画面が従来の回答欄へ移る印つき）。
+async fn not_enrolled(response: axum::response::Response) {
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let error: ApiError = serde_json::from_slice(&bytes(response).await).unwrap();
+    assert!(
+        error.message.starts_with(DECISION_NOT_ENROLLED),
+        "{error:?}"
+    );
 }
 
 fn pick(index: u32) -> AttentionAnswer {
@@ -253,6 +277,35 @@ async fn turning_the_scope_on_is_refused_without_the_build_feature() {
     assert_eq!(response.status().as_u16(), 422);
     const { assert!(!deck_service::DECISION_EXPLANATION_BUILD) };
     assert_eq!(f.count("decision_explanation_scopes"), 0);
+}
+
+/// 対象外の判断（一度も ON にしていない企画）への正式回答は、従来の回答として確定せずに断る。
+#[tokio::test]
+async fn an_explained_answer_to_a_question_outside_the_scope_is_refused() {
+    let f = fixture().await;
+    let id = f.ask("対象外の問い").await;
+    let before = f.footprint();
+    let request = ExplainedAnswerRequest {
+        answer: AnswerRequest {
+            answer: pick(1),
+            idempotency_key: key("k-outside"),
+        },
+        presentation_id: "pr-unknown".into(),
+        reason: None,
+    };
+    let refused =
+        f.h.post(
+            &format!("/v2/attention/{}/explained-answer", id.0),
+            &request,
+        )
+        .await;
+    not_enrolled(refused).await;
+    assert_eq!(f.footprint(), before);
+    let open = f.h.state().await.attention;
+    assert!(open.iter().any(|item| item.id == id), "判断は開いたまま");
+    // 従来の口では、そのまま答えられる。
+    let closed: AttentionItem = read(answer(&f.h, &id, pick(1), "k-plain").await).await;
+    assert_eq!(closed.status, AttentionStatus::Answered);
 }
 
 #[tokio::test]
@@ -1341,5 +1394,110 @@ mod strict {
         // 別の要求（別の答え）を同じ鍵で送っても、他の応答は返さない。
         let other = explained(&f, &id, pick(0), &shown.presentation_id, None, "same").await;
         assert!(!other.status().is_success());
+    }
+
+    async fn disable(f: &Fixture, on: &DecisionScopeSetting) {
+        let off: DecisionScopeList = read(
+            f.put_scopes(vec![("ordinary_answer_attention", false, on.revision)])
+                .await,
+        )
+        .await;
+        assert_eq!(off.items[0].state, DecisionScopeState::NotEnabled);
+    }
+
+    /// 提示版を取ったあとに OFF になったら、新しい鍵の正式回答は従来の回答として確定しない。判断は開いたままで、
+    /// 出来事・冪等記録・パックは増えない。そのあと従来の口で答えると確定する。
+    #[tokio::test]
+    async fn an_explained_answer_after_turning_the_scope_off_is_refused_and_leaves_nothing() {
+        let f = fixture().await;
+        let on = enable(&f).await;
+        let id = f.ask("提示のあとに OFF になる問い").await;
+        let shown = presentation(&f, &id).await;
+        disable(&f, &on).await;
+        let before = f.footprint();
+        let text = AttentionAnswer::Text(TextAnswer {
+            text: "A で進める".into(),
+        });
+        let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
+        let reason = DecisionReason {
+            code: DecisionReasonCode::RiskTooHigh,
+            text: None,
+        };
+        for (k, answer, reason) in [
+            ("k-choice", pick(1), None),
+            ("k-text", text, None),
+            ("k-dismiss", dismiss, Some(reason)),
+        ] {
+            let refused = explained(&f, &id, answer, &shown.presentation_id, reason, k).await;
+            not_enrolled(refused).await;
+            assert_eq!(f.footprint(), before, "{k}");
+            let open = f.h.state().await.attention;
+            assert!(open.iter().any(|item| item.id == id), "{k}: 開いたまま");
+        }
+        let closed: AttentionItem = read(answer(&f.h, &id, pick(0), "k-plain").await).await;
+        assert_eq!(closed.status, AttentionStatus::Answered);
+        assert_eq!(closed.answer, Some(pick(0)));
+        assert_eq!(f.count("decision_explanation_packs"), 0);
+    }
+
+    /// 保存先のすべての表の、すべての列を1つの文字列にする。
+    fn dump(f: &Fixture) -> String {
+        let raw = f.raw();
+        let mut names = raw
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .unwrap();
+        let tables: Vec<String> = names
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut out = String::new();
+        for table in tables {
+            let mut statement = raw.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+            let columns = statement.column_count();
+            let mut rows = statement.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                for column in 0..columns {
+                    match row.get_ref(column).unwrap() {
+                        rusqlite::types::ValueRef::Text(bytes)
+                        | rusqlite::types::ValueRef::Blob(bytes) => {
+                            out.push_str(&String::from_utf8_lossy(bytes));
+                            out.push('\n');
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// OFF になったあとの正式回答に入っていた秘密は、断ったあとの保存先のどの表にも残らない。
+    #[tokio::test]
+    async fn secrets_in_an_explained_answer_refused_after_turning_the_scope_off_are_not_stored() {
+        let f = fixture().await;
+        let on = enable(&f).await;
+        let id = f.ask("秘密つきで答える問い").await;
+        let shown = presentation(&f, &id).await;
+        disable(&f, &on).await;
+        let text_secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+        let edits_secret = "ghp_BCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd";
+        let text = AttentionAnswer::Text(TextAnswer {
+            text: format!("{text_secret} で進める"),
+        });
+        let edited = AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![0],
+            edits: Some(format!("{edits_secret} に直す")),
+        });
+        for (k, answer, secret) in [
+            ("k-text", text, text_secret),
+            ("k-edits", edited, edits_secret),
+        ] {
+            let response = explained(&f, &id, answer, &shown.presentation_id, None, k).await;
+            let stored = dump(&f);
+            assert!(stored.contains("秘密つきで答える問い"), "表を読めている");
+            assert!(!stored.contains(secret), "{k}: 保存先に原文が残っている");
+            not_enrolled(response).await;
+        }
     }
 }

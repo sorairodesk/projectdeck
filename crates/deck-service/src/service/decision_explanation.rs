@@ -43,6 +43,13 @@ fn unsupported(message: impl std::fmt::Display) -> ApiError {
     )
 }
 
+/// 正式パックの対象でない判断待ちへの、提示・正式回答を断る 409。画面は印を見て従来の回答欄を出す。
+fn not_enrolled() -> ApiError {
+    conflict(format!(
+        "{DECISION_NOT_ENROLLED}: この判断待ちは正式パックの対象ではない"
+    ))
+}
+
 /// 新規 Open の登録の依頼（`dot_ask` が渡す）。
 pub(crate) struct EnrollRequest {
     pub id: AttentionId,
@@ -229,9 +236,7 @@ impl Service {
             return Err(not_found(format!("判断待ち {id}")));
         }
         let Some(enrollment) = self.strict_enrollment(&inner, id)? else {
-            return Err(conflict(format!(
-                "{DECISION_NOT_ENROLLED}: この判断待ちは正式パックの対象ではない"
-            )));
+            return Err(not_enrolled());
         };
         if item.status != AttentionStatus::Open {
             return Err(conflict("この判断待ちはもう閉じている"));
@@ -243,7 +248,9 @@ impl Service {
 
     // ---- 確定 ----
 
-    /// 正式パックの対象の判断待ちに、提示版つきで答える。対象外なら従来の回答と同じ。
+    /// 正式パックの対象の判断待ちに、提示版つきで答える。対象外なら [`DECISION_NOT_ENROLLED`] の 409 で断り、
+    /// 従来の回答としては確定しない（提示版の照合・理由・伏字を通らずに閉じてしまうため）。対象外になる前に
+    /// 確定した答えの再送だけは、保存済みの同じ応答を返す。
     pub fn explained_answer(
         &self,
         id: &AttentionId,
@@ -255,10 +262,6 @@ impl Service {
             presentation_id,
             reason,
         } = request;
-        let enrollment = {
-            let inner = lock(&self.inner);
-            self.strict_enrollment(&inner, id)?
-        };
         // 理由・答えの本文（修正指示・自由記述・却下の理由）は、冪等記録の指紋にもパックにも入る前に伏字・
         // trim する（原文はどこにも保存しない）。同じ原文の再送は同じ伏字になるので、再送の照合は変わらない。
         // 確定イベントが決める本文は、この伏字済みの版だけ。
@@ -272,25 +275,11 @@ impl Service {
             &masked_reason,
             &principal,
         );
-        let Some(enrollment) = enrollment else {
-            // 区分を OFF にしたあとの正式回答の再送：現行の設定とは分けて、保存済みの応答だけを照合する
-            // （同じ鍵・同じ要求・同じ主体なら、副作用なしで同じ応答を返す）。一致しなければ従来の回答へ。
-            let replayed = {
-                let _runtime = lock(&self.runtime);
-                Self::replay::<AttentionItem>(&lock(&self.inner), &original.idempotency_key, &print)
-                    .ok()
-                    .flatten()
-            };
-            if let Some(mut item) = replayed {
-                crate::attention::decorate(&mut item);
-                self.mark_explained(std::slice::from_mut(&mut item))?;
-                return Ok(item);
-            }
-            return self.answer_attention(id, original);
-        };
         let reason = masked_reason;
         let plain = masked_plain;
         let _runtime = lock(&self.runtime);
+        // 再送の照合は現行の設定に依らない。区分を OFF にしたあとでも、同じ鍵・同じ要求・同じ主体なら、
+        // 副作用なしで同じ応答を返す。
         let replayed =
             Self::replay::<AttentionItem>(&lock(&self.inner), &plain.idempotency_key, &print)?;
         if let Some(mut item) = replayed {
@@ -301,6 +290,10 @@ impl Service {
         let item = {
             let mut inner = lock(&self.inner);
             let mut item = inner.store.attention(id)?;
+            // 対象かどうかは、確定まで持ち続けるこのロックの中で読む（読んだあとに OFF になる隙間を作らない）。
+            let Some(enrollment) = self.strict_enrollment(&inner, id)? else {
+                return Err(not_enrolled());
+            };
             if item.status != AttentionStatus::Open {
                 return Err(conflict("この判断待ちはもう閉じている"));
             }

@@ -16,14 +16,16 @@ pub mod decision_explanation_paths {
     pub const SCOPES: &str = "/v2/projects/{project}/decision-explanation";
     /// 提示版を保存して返す（`POST`、本文なし → [`crate::DecisionPresentation`]）。
     pub const PRESENTATION: &str = "/v2/attention/{attention}/presentation";
-    /// 提示版つきで答える（`POST` [`crate::ExplainedAnswerRequest`] → [`crate::AttentionItem`]）。
+    /// 提示版つきで答える（`POST` [`crate::ExplainedAnswerRequest`] → [`crate::AttentionItem`]）。対象でない
+    /// 判断待ちは 409（[`crate::DECISION_NOT_ENROLLED`]）で断る。
     pub const EXPLAINED_ANSWER: &str = "/v2/attention/{attention}/explained-answer";
     /// 判断の説明の照会（`GET` → [`crate::DecisionExplanation`]）。
     pub const EXPLANATION: &str = "/v2/attention/{attention}/explanation";
 }
 
-/// 判断待ちが正式パックの対象でない（提示版を作らない）ときの 409 の印。メッセージの先頭に付く。画面はこれを
-/// 見て、従来の回答欄を出す。
+/// 判断待ちが正式パックの対象でないときの 409 の印。提示版を求められたときと、提示版つきの回答が来たとき
+/// （提示のあとに区分が OFF になったときを含む）に返す。メッセージの先頭に付く。画面はこれを見て、従来の
+/// 回答欄を出す。
 pub const DECISION_NOT_ENROLLED: &str = "decision_not_enrolled";
 /// 提示版IDのない（旧クライアントの）回答を断る 409 の印。画面は再提示へ誘導する。
 pub const DECISION_PRESENTATION_REQUIRED: &str = "decision_presentation_required";

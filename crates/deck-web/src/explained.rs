@@ -38,9 +38,16 @@ fn has_code(error: &ClientError, code: &str) -> bool {
         if api.kind == ApiErrorKind::Conflict && api.message.starts_with(code))
 }
 
-/// 提示版が古い・版 ID がないとして断られたか。提示し直して見せ直す（そのまま再送しない）。
+/// 提示版が古い・版 ID がない・対象ではなくなったとして断られたか。提示し直して見せ直す（そのまま再送しない）。
+/// 対象ではなくなったときは、取り直しで [`Presented::Ordinary`] になり、従来の回答欄が出る。
 pub fn needs_re_presentation(error: &ClientError) -> bool {
-    has_code(error, DECISION_PRESENTATION_STALE) || has_code(error, DECISION_PRESENTATION_REQUIRED)
+    [
+        DECISION_PRESENTATION_STALE,
+        DECISION_PRESENTATION_REQUIRED,
+        DECISION_NOT_ENROLLED,
+    ]
+    .iter()
+    .any(|code| has_code(error, code))
 }
 
 /// 画面に描く選択肢1つ。
@@ -314,6 +321,10 @@ mod tests {
         )));
         assert!(needs_re_presentation(&conflict(
             "decision_presentation_required: 版なし"
+        )));
+        // 答えているあいだに対象外になった。取り直すと対象外と分かり、従来の欄が出る。
+        assert!(needs_re_presentation(&conflict(
+            "decision_not_enrolled: 対象ではない"
         )));
         assert!(!needs_re_presentation(&conflict("別の競合")));
     }

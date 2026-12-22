@@ -54,6 +54,7 @@ pub async fn fetch_presentation(id: &AttentionId) -> Result<DecisionPresentation
 }
 
 /// 見せた提示版つきで答える（`POST /v2/attention/{attention}/explained-answer`）。
+/// 対象でなくなっていれば 409（[`deck_api::DECISION_NOT_ENROLLED`]）で、確定しない。
 pub async fn explained_answer(
     id: &AttentionId,
     request: &ExplainedAnswerRequest,
