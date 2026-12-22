@@ -168,6 +168,9 @@ pub struct MergeQueue {
     catch_up: Mutex<catch_up::CatchUp>,
     /// 衝突で自動マージを外した PR の覚え（[`conflicts`]）。
     conflicts: Mutex<conflicts::Conflicts>,
+    /// 引き戻したあとキューに戻し、自動マージが有効になるのを待っている PR（リポジトリと番号）と、待ち始めた
+    /// 時刻（[`withdraw`]）。
+    released: Mutex<HashMap<(String, u32), Timestamp>>,
     /// テストの案の判断待ちの覚え（[`test_ideas`]）。
     test_ideas: Mutex<test_ideas::Pending>,
     /// 2人目のレビュー担当（#685）。なければ1人目だけで読む。
@@ -193,6 +196,7 @@ impl MergeQueue {
             pr_gate: gate::default_gate(),
             catch_up: Default::default(),
             conflicts: Default::default(),
+            released: Default::default(),
             test_ideas: Default::default(),
             second_review: None,
         }
@@ -324,7 +328,6 @@ impl Service {
         let (entry, _) = self.once(&request.idempotency_key, print, || {
             // 利用者がカードから入れるのは、外部 PR を取り込む承認でもあるので、判定（[`gate`]）を通さない。
             let mut entry = self.new_entry(&request.project, &request.pr, None, false)?;
-            self.raise_for_user(&entry)?;
             self.hand_over(&mut entry)?;
             Ok((entry.clone(), vec![DeckEvent::MergeQueueUpdated(entry)]))
         })?;
@@ -342,7 +345,6 @@ impl Service {
         let _queue = lock(&self.queue_lock);
         let unapproved = self.queue_config(project, pr)?.dot_enqueue_auto;
         let mut entry = self.new_entry(project, pr, Some(dot.clone()), unapproved)?;
-        self.raise_for_user(&entry)?;
         self.hand_over(&mut entry)?;
         self.save_entry(&entry)?;
         Ok(entry)
@@ -394,8 +396,6 @@ impl Service {
         }
         match found.state {
             PrState::Open => {}
-            // Deck が引き戻して下げた PR は、利用者が入れるなら Ready に戻す（[`withdraw`]）。
-            PrState::Draft if !gated && withdraw::parked(&found) => {}
             PrState::Draft => return Err(conflict("Draft の PR はキューに入れられない")),
             PrState::Merged | PrState::Closed => {
                 return Err(conflict("閉じた PR はキューに入れられない"));
@@ -554,15 +554,18 @@ impl Service {
         if config.dependency_labels {
             self.label_dependency_updates(queue, config, &open);
         }
+        self.release_returned(queue, config, &mut open)?;
         if config.catch_up {
             self.restore_resolved(queue, config, &open);
             self.catch_up(queue, config, &open);
         }
-        if config.auto_enqueue {
-            self.advance_reviews(queue, config, open.clone())?;
-        }
+        let reviewed = match config.auto_enqueue {
+            true => self.advance_reviews(queue, config, open.clone()),
+            false => Ok(()),
+        };
+        // ほかの PR のレビューが進められなくても、止めている PR は見る。
         self.keep_withheld(queue, config, &open)?;
-        Ok(())
+        reviewed
     }
 
     /// 起動して最初の回に1度だけ、前の版（Deck が merge していたころ）の件を引き継ぐ。

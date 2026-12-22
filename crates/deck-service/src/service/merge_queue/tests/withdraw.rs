@@ -1,6 +1,6 @@
 //! レビューを通してキューに入れたあとに、待たせる・push・Draft に戻す、があったときの試験
 //! （[`super::super::withdraw`]）。GitHub の自動マージは、`auto-merge.yml` が Ready で有効にしたものとして
-//! `auto_merge` を手で立てる。偽の GitHub は、Draft に下げても自動マージを残す。
+//! `auto_merge` を手で立てる。
 
 use deck_api::{LinkOrigin, TrackLink};
 
@@ -87,6 +87,13 @@ fn live(h: &Harness) -> (bool, bool) {
     let pr = &repo.prs[&1];
     let queued = pr.labels.iter().any(|l| l == "queue");
     (queued, pr.auto_merge && pr.state == PrState::Open)
+}
+
+fn has(h: &Harness, name: &str) -> bool {
+    h.github.repo.lock().unwrap().prs[&1]
+        .labels
+        .iter()
+        .any(|l| l == name)
 }
 
 /// PR 1 のラベル `name` だけを外す。
@@ -256,7 +263,7 @@ fn auto_merge_turned_on_later_is_turned_off_while_the_pr_is_withheld() {
 #[test]
 fn a_pr_stays_in_the_queue_until_it_is_really_a_draft() {
     let h = queued();
-    let fail = |error| h.github.repo.lock().unwrap().fail_draft = error;
+    let fail = |error| h.github.repo.lock().unwrap().fail_auto_merge = error;
     fail(Some(SourceError::Failed("つながらない".into())));
     h.label(1, &["queue", "hold"]);
     h.tick();
@@ -301,6 +308,10 @@ fn removing_from_the_card_turns_auto_merge_off() {
         .remove_merge_queue_entry(&h.entry(1).id, request)
         .unwrap();
     assert_eq!(live(&h), STOPPED);
+    // 外したあとに利用者が自分で有効にした自動マージには、手を出さない。
+    set_pr(&h, 1, |pr| pr.auto_merge = true);
+    h.tick();
+    assert_eq!(live(&h), (false, true));
 }
 
 #[test]
@@ -349,7 +360,7 @@ fn moved_diff(line: u32, near: &str) -> String {
 fn a_change_is_still_seen_after_a_withdrawal_that_failed_once() {
     let h = queued();
     h.reviewer.reject(1, "直す");
-    let fail = |error| h.github.repo.lock().unwrap().fail_draft = error;
+    let fail = |error| h.github.repo.lock().unwrap().fail_auto_merge = error;
     fail(Some(SourceError::Failed("つながらない".into())));
     diff(&h, "+another change");
     h.push(1, "h1b");
@@ -412,26 +423,199 @@ fn the_same_lines_in_another_place_are_read_again() {
 }
 
 #[test]
-fn auto_merge_that_comes_late_cannot_merge_a_withdrawn_pr() {
+fn the_held_label_goes_on_before_auto_merge_is_turned_off() {
+    // `auto-merge.yml` は動く直前にこの印を見る。逆の順だと、外したすぐあとに有効にし直しうる。
     let h = queued();
-    set_pr(&h, 1, |pr| pr.auto_merge = false);
     h.label(1, &["queue", "hold"]);
     h.tick();
-    // 遅れて動いたワークフローが、引き戻したあとで有効にした。次の回を待たずに止まっている。
-    set_pr(&h, 1, |pr| pr.auto_merge = true);
-    assert_eq!(live(&h), STOPPED);
+    assert_eq!(
+        h.writes()[1..],
+        [
+            "label #1 merge:held",
+            "auto-merge #1 off",
+            "unlabel #1 queue"
+        ]
+    );
+    assert!(has(&h, "merge:held"));
 }
 
 #[test]
-fn coming_back_makes_the_pr_ready_again() {
+fn coming_back_takes_the_held_label_off_after_the_queue_label_is_on() {
     let h = queued();
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
     h.label(1, &["queue", "hold"]);
     h.tick();
     unlabel(&h, "hold");
     h.tick();
-    // 自動マージは `ready_for_review` で有効になる。
-    assert!(h.writes().contains(&"ready #1".into()), "{:?}", h.writes());
-    assert!(live(&h).0);
+    assert!(has(&h, "queue") && has(&h, "merge:held"));
+    h.tick();
+    // 外したことで `auto-merge.yml` が有効にする。
+    assert_eq!(h.writes().last().unwrap(), "unlabel #1 merge:held");
+    set_pr(&h, 1, |pr| pr.auto_merge = true);
+    let writes = h.writes();
+    h.wait(600);
+    h.tick();
+    assert_eq!(h.writes(), writes);
+}
+
+#[test]
+fn deck_turns_auto_merge_on_when_the_workflow_did_not() {
+    let h = queued();
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
+    h.label(1, &["queue", "hold"]);
+    h.tick();
+    unlabel(&h, "hold");
+    h.tick();
+    h.tick();
+    assert_eq!(live(&h), (true, false));
+    h.wait(30);
+    h.tick();
+    assert_eq!(live(&h), (true, false), "ワークフローを待つ");
+    h.wait(120);
+    h.tick();
+    assert_eq!(live(&h), (true, true));
+    // そのあと人が外した自動マージは、付け直さない。
+    set_pr(&h, 1, |pr| pr.auto_merge = false);
+    h.wait(600);
+    h.tick();
+    assert_eq!(live(&h), (true, false));
+}
+
+/// 待たせた PR 1 を、先の PR が入って衝突したままキューに戻したところ。
+fn returned_with_a_conflict(catch_up: bool) -> Harness {
+    let h = harness_with(|c| {
+        c.auto_enqueue = true;
+        c.agent_review = true;
+        c.catch_up = catch_up;
+    });
+    h.open_pr(1);
+    h.tick();
+    set_pr(&h, 1, |pr| pr.auto_merge = true);
+    track(&h, "a", None, Column::InProgress);
+    track(&h, "b", Some(1), Column::InProgress);
+    hold(&h, "b", "a");
+    h.tick();
+    assert_eq!(live(&h), STOPPED);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Conflicted);
+    finish_track(&h, "a");
+    for _ in 0..4 {
+        h.wait(120);
+        h.tick();
+    }
+    assert_eq!(live(&h), (true, false));
+    h
+}
+
+#[test]
+fn a_pr_that_comes_back_with_a_conflict_is_told_and_goes_on_when_fixed() {
+    let h = returned_with_a_conflict(true);
+    assert!(has(&h, "merge:conflict"));
+    assert_eq!(h.service.merge_conflict_notices().len(), 1);
+    // 両方の行を残す直し方で、差分は同じ。
+    h.push(1, "h1b");
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
+    h.tick();
+    h.tick();
+    assert_eq!(live(&h), (true, true));
+    assert!(!has(&h, "merge:conflict") && !has(&h, "merge:held"));
+    assert_eq!(h.reviewer.requests().len(), 1);
+}
+
+#[test]
+fn without_catch_up_a_conflicted_pr_keeps_the_label_until_it_is_fixed() {
+    let h = returned_with_a_conflict(false);
+    assert!(has(&h, "merge:held") && !has(&h, "merge:conflict"));
+    h.push(1, "h1b");
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
+    h.tick();
+    assert!(!has(&h, "merge:held"));
+}
+
+#[test]
+fn a_pr_that_goes_back_to_the_passed_head_comes_back() {
+    let h = queued();
+    h.reviewer.reject(1, "直す");
+    diff(&h, "+another change");
+    h.push(1, "h1b");
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+    diff(&h, "+change");
+    h.push(1, "h1");
+    h.tick();
+    assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
+    assert_eq!(h.reviewer.requests().len(), 2, "通した変更は読み直さない");
+}
+
+#[test]
+fn a_push_whose_diff_cannot_be_read_leaves_the_queue() {
+    let h = queued();
+    let repo = &h.github.repo;
+    repo.lock().unwrap().diffs.insert(1, None);
+    h.push(1, "h1b");
+    h.tick();
+    assert_eq!(live(&h), STOPPED);
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+}
+
+#[test]
+fn withheld_prs_are_watched_even_if_another_pr_fails() {
+    let h = queued_with(true);
+    h.label(1, &["queue", "hold"]);
+    h.tick();
+    h.open_pr(2);
+    set_pr(&h, 2, |pr| pr.state = PrState::Draft);
+    h.github.repo.lock().unwrap().fail_ready.insert(2);
+    h.tick();
+    h.wait(super::super::review::DRAFT_QUIET_SECS);
+    set_pr(&h, 1, |pr| pr.auto_merge = true);
+    h.tick();
+    assert!(h.writes().contains(&"ready #2".into()));
+    assert_eq!(live(&h), STOPPED);
+}
+
+#[test]
+fn a_withheld_pr_is_not_caught_up() {
+    let h = harness_with(|c| {
+        c.auto_enqueue = true;
+        c.agent_review = true;
+        c.catch_up = true;
+    });
+    h.open_pr(1);
+    h.tick();
+    h.label(1, &["queue", "hold"]);
+    h.tick();
+    unlabel(&h, "hold");
+    h.label(1, &["merge:held"]);
+    track(&h, "a", None, Column::InProgress);
+    track(&h, "b", Some(1), Column::InProgress);
+    hold(&h, "b", "a");
+    set_pr(&h, 1, |pr| {
+        pr.auto_merge = true;
+        pr.branch_state = BranchState::Behind;
+    });
+    h.tick();
+    assert!(
+        !h.writes().iter().any(|w| w.starts_with("update")),
+        "{:?}",
+        h.writes()
+    );
+}
+
+#[test]
+fn a_label_that_was_removed_although_github_said_it_failed_is_not_a_removal_by_a_person() {
+    let h = queued();
+    track(&h, "a", None, Column::InProgress);
+    track(&h, "b", Some(1), Column::InProgress);
+    hold(&h, "b", "a");
+    h.github.repo.lock().unwrap().fail_label = Some("queue".into());
+    h.tick();
+    h.github.repo.lock().unwrap().fail_label = None;
+    unlabel(&h, "queue");
+    h.tick();
+    assert_eq!(h.entry(1).state, MergeQueueState::Removed);
+    finish_track(&h, "a");
+    h.tick();
+    assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
 }
 
 #[test]
@@ -457,7 +641,7 @@ fn a_withdrawal_that_stopped_halfway_is_finished_next_time() {
     let fail = |label: Option<&str>| {
         h.github.repo.lock().unwrap().fail_label = label.map(str::to_owned);
     };
-    // Draft には下げられたが、キューのラベルを外せなかった。
+    // 自動マージは外せたが、キューのラベルを外せなかった。
     fail(Some("queue"));
     diff(&h, "+another change");
     h.push(1, "h1b");
@@ -511,11 +695,11 @@ fn the_user_can_queue_a_pr_deck_put_back() {
     assert_eq!(live(&h), STOPPED);
     h.enqueue(1);
     set_pr(&h, 1, |pr| {
-        assert_eq!(pr.state, PrState::Open);
-        assert_eq!(pr.labels, ["queue"]);
+        assert!(pr.labels.contains(&"queue".into()));
         pr.auto_merge = true;
     });
     h.tick();
+    assert!(!has(&h, "merge:held"));
     assert_eq!(
         live(&h),
         (true, true),

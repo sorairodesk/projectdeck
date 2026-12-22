@@ -12,6 +12,10 @@ name: auto-merge
 # 自動マージを外す。宣言を外したら有効にし直す。大文字小文字は区別しない（式の比べ方がそうなっている）。
 # deck-service のマージキューと追いつかせ（`service/merge_queue/rules.rs` の `is_wip_title`）も同じ頭を
 # 見るので、変えるときは両方を直す。題は式の中だけで比べ、シェルには渡さない。
+#
+# Deck は、キューに入れたあとに待たせた・中身の変わる push があった・Draft に戻った PR を引き戻し、
+# `merge:held` ラベルを付ける（`service/merge_queue/withdraw.rs`）。付いているあいだは、Ready にしても題を
+# 直しても有効にせず、キューに戻した Deck が外したら有効にする。
 on:
   pull_request:
     branches: [develop]
@@ -21,9 +25,19 @@ permissions:
   contents: write
   pull-requests: write
 
-# 同じ PR の有効にする・外すが入れ違わないよう、PR ごとに順に走らせる。
+# 同じ PR の有効にする・外すが入れ違わないよう、PR ごとに順に走らせる。待てる実行は1つだけで、次が来ると
+# 取り消されるので、どちらの job も動かない出来事（ほかのラベル、題でない編集）は別の組にする。
 concurrency:
-  group: auto-merge-${{ github.event.pull_request.number }}
+  group: >-
+    auto-merge-${{ github.event.pull_request.number }}${{
+      (
+        (
+          contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+          !contains(fromJSON('["hold","merge:held"]'), github.event.label.name)
+        ) ||
+        (github.event.action == 'edited' && github.event.changes.title.from == '')
+      ) && format('-{0}', github.run_id) || ''
+    }}
   cancel-in-progress: false
 
 jobs:
@@ -31,13 +45,17 @@ jobs:
     if: >-
       (
         contains(fromJSON('["opened","reopened","ready_for_review"]'), github.event.action) ||
-        (github.event.action == 'unlabeled' && github.event.label.name == 'hold') ||
+        (
+          github.event.action == 'unlabeled' &&
+          contains(fromJSON('["hold","merge:held"]'), github.event.label.name)
+        ) ||
         (github.event.action == 'edited' && github.event.changes.title.from != '')
       ) &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       contains(fromJSON('["sorairodesk"]'), github.event.pull_request.user.login) &&
       !contains(github.event.pull_request.labels.*.name, 'hold') &&
+      !contains(github.event.pull_request.labels.*.name, 'merge:held') &&
       !(
         github.event.pull_request.title == 'wip' ||
         startsWith(github.event.pull_request.title, 'wip:') ||
@@ -52,13 +70,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
-        run: gh pr merge --auto --squash "$PR_URL"
+        # 上の式が見るのは出来事が起きたときのラベル。遅れて動いたときのため、今のラベルも確かめる。
+        run: |
+          labels=$(gh pr view "$PR_URL" --json labels --jq '.labels[].name')
+          if grep -qixE 'hold|merge:held' <<< "$labels"; then
+            echo "保留か引き戻しのラベルがあるので、有効にしない"
+            exit 0
+          fi
+          gh pr merge --auto --squash "$PR_URL"
 
   hold:
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       (
-        (github.event.action == 'labeled' && github.event.label.name == 'hold') ||
+        (
+          github.event.action == 'labeled' &&
+          contains(fromJSON('["hold","merge:held"]'), github.event.label.name)
+        ) ||
         (
           github.event.action == 'edited' && github.event.changes.title.from != '' &&
           (

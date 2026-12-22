@@ -9,30 +9,32 @@
 //!    付いた。レビューは「見送り」に戻し、理由がなくなれば読み直さずに入れ直す。
 //! 2. **中身が変わる push**：レビューを通したものと違う（[`super::prechecks::change_print`]）。新しい head を
 //!    読み直し、通れば入れ直す。develop を取り込んだだけの push では外さない。
-//! 3. **人が Draft に戻した**：人が Ready に戻すまで見送る。そのあと push があっても、Deck は Ready に
-//!    しない。
+//! 3. **Draft に戻した**：Ready に戻るまで見送る。そのあと push があっても、Deck は Ready にしない。
 //!
-//! 引き戻すときは PR を Draft に下げ、[`HELD_LABEL`] を付ける。自動マージを外すだけでは、遅れて動いた
-//! ワークフローがまた有効にすると merge されうるが、Draft の PR は GitHub が merge しない。入れ直すときは
-//! 最初に入れるときと同じく Ready にするので、`ready_for_review` で自動マージが有効になる。ラベルは
-//! 「Deck が下げた」印で、人が戻した Draft と見分け、再起動のあとも残る。
+//! 引き戻すときは [`HELD_LABEL`] を付け、自動マージとキューのラベルを外す。`auto-merge.yml` は、この
+//! ラベルのある PR の自動マージを有効にしない（動く直前にも見る）ので、遅れて動いたときも、だれかが
+//! Ready にしたり題を直したりしたときも、merge されない。入れ直すときは、キューのラベルを付けてから
+//! [`HELD_LABEL`] を外す（[`Service::release_returned`]）。外したことで `auto-merge.yml` が有効にする。
 //!
 //! 1 と 2 は、レビューを通して Deck が入れた件だけにする。利用者がカードから入れた件は、利用者の承認なので
 //! 決まりでは外さない。GitHub の操作に失敗したら、件を残して次の回にやり直す。
 
 use deck_api::PrReviewState;
-use deck_sources::QueuePr;
+use deck_sources::{BranchState, QueuePr};
 
 use super::*;
 
-/// Deck が Draft に下げた PR に付けるラベル。
+/// 引き戻した PR に付けるラベル。付いているあいだ、`auto-merge.yml` は自動マージを有効にしない。
 pub(crate) const HELD_LABEL: &str = "merge:held";
 
-/// 人が Draft に戻した PR を見送る理由。
+/// Draft に戻った PR を見送る理由。
 const DRAFT_REASON: &str = "Draft に戻されたので見送った。Ready にすれば入れる";
 
 /// 引き戻しの途中で止まり、もう理由がなくなっていたとき。外し終えれば、次の判断で入れ直す。
 const UNFINISHED_REASON: &str = "引き戻しの途中だったので、外し終えてから決め直す";
+
+/// 印を外してから、`auto-merge.yml` が自動マージを有効にするのを待つ時間。過ぎたら Deck が有効にする。
+const RELEASE_WAIT_SECS: i64 = 120;
 
 /// キューから引き戻す理由。
 enum Why {
@@ -44,23 +46,18 @@ enum Why {
     Draft,
 }
 
-fn held(pr: &QueuePr) -> bool {
+pub(super) fn held(pr: &QueuePr) -> bool {
     pr.labels.iter().any(|l| l.eq_ignore_ascii_case(HELD_LABEL))
 }
 
-/// Deck が引き戻して Draft に下げた PR か。下げる前は Ready だったので、Draft でもレビューと判断を続ける。
-pub(super) fn parked(pr: &QueuePr) -> bool {
-    pr.state == PrState::Draft && held(pr)
-}
-
-/// 一度キューに入った（Ready だった）PR を、人が Draft に戻したか。戻したあとの push でも変わらない。
+/// 一度キューに入った（Ready だった）PR が Draft に戻ったか。戻したあとの push でも変わらない。Deck は
+/// Draft にしないので、戻したのは人か作業セッション。
 pub(super) fn returned_to_draft(
     state: &StoredState,
     config: &QueueRepo,
     pr: &QueuePr,
 ) -> Option<String> {
-    let returned =
-        pr.state == PrState::Draft && !held(pr) && last_entry(state, config, pr).is_some();
+    let returned = pr.state == PrState::Draft && last_entry(state, config, pr).is_some();
     returned.then(|| DRAFT_REASON.to_string())
 }
 
@@ -79,6 +76,11 @@ fn last_entry<'a>(
 fn entered_by<'a>(state: &'a StoredState, entry: &MergeQueueEntry) -> Option<&'a PrReview> {
     let mut reviews = state.pr_reviews.iter().rev();
     reviews.find(|r| r.entry.as_ref() == Some(&entry.id))
+}
+
+/// 引き戻して、そのあと別の head になったレビューの記録か。同じ head に戻ったら、もう一度読む。
+pub(super) fn withdrawn(review: &PrReview) -> bool {
+    review.state == PrReviewState::Closed && review.entry.is_some()
 }
 
 /// Deck が merge を止めている PR か：今の記録が見送りか、Deck が入れたキューの件が終わっていて、今の head が
@@ -100,9 +102,40 @@ fn withheld(state: &StoredState, config: &QueueRepo, pr: &QueuePr) -> bool {
     })
 }
 
+fn try_stop_merge(
+    queue: &MergeQueue,
+    config: &QueueRepo,
+    pr: &mut QueuePr,
+) -> Result<(), SourceError> {
+    let github = &queue.github;
+    // 印を先に付ける。逆だと、外したすぐあとにワークフローが有効にし直しうる。
+    if !held(pr) {
+        github.add_label(&config.repo, pr.number, HELD_LABEL)?;
+        pr.labels.push(HELD_LABEL.into());
+    }
+    if pr.auto_merge {
+        github.set_auto_merge(&config.repo, pr.number, false)?;
+    }
+    if pr.labels.contains(&config.label) {
+        github.remove_label(&config.repo, pr.number, &config.label)?;
+        pr.labels.retain(|label| label != &config.label);
+    }
+    Ok(())
+}
+
+fn clear_held(queue: &MergeQueue, config: &QueueRepo, pr: &mut QueuePr) -> Result<(), SourceError> {
+    if held(pr) {
+        queue
+            .github
+            .remove_label(&config.repo, pr.number, HELD_LABEL)?;
+        pr.labels.retain(|l| !l.eq_ignore_ascii_case(HELD_LABEL));
+    }
+    Ok(())
+}
+
 impl Service {
     /// キューにある件を見直し、入れたままにできないものを引き戻す。`open` はこの回に読んだ開いている PR で、
-    /// 引き戻した PR（途中で失敗したものも）は Draft に直し、この回の残りの処理が自動マージを扱わない
+    /// 引き戻した PR（途中で失敗したものも）は自動マージのない PR に直し、この回の残りの処理が扱わない
     /// ようにする。
     pub(super) fn withdraw_unfit(
         &self,
@@ -121,45 +154,58 @@ impl Service {
             };
             // ラベルのない件は、だれかが外したものとして [`Service::follow`] が終わらせる（引き戻しの途中を
             // 除く）。
-            if !open[at].labels.contains(&config.label) && !parked(&open[at]) {
+            let labeled = open[at].labels.contains(&config.label);
+            if !labeled && !held(&open[at]) {
                 continue;
             }
             let review = entered_by(&state, entry).filter(|_| config.agent_review);
-            let Some(why) = self.unfit(queue, config, &state, review, &open[at], open)? else {
-                self.clear_held(queue, config, &mut open[at]);
+            let why = self
+                .unfit(queue, config, &state, review, &open[at], open)?
+                .or_else(|| (!labeled).then(|| Why::Hold(UNFINISHED_REASON.into())));
+            let Some(why) = why else {
                 continue;
             };
-            let done = self.lower(queue, config, &mut open[at]);
-            open[at].state = PrState::Draft;
+            let done = self.stop_merge(queue, config, &mut open[at]);
+            open[at].auto_merge = false;
             if !done {
                 continue;
             }
-            let message = match why {
-                Why::Hold(reason) => {
-                    if let Some(review) = review {
-                        let mut review = review.clone();
-                        review.state = PrReviewState::Held;
-                        review.updated_at = self.clock.now();
-                        review.judgment = Some(reason.clone());
-                        review.message =
-                            Some("決まりに当たるので、キューから外した。外れたら入れ直す".into());
-                        self.save_review(&review)?;
-                    }
-                    format!("キューから外した：{reason}")
-                }
-                Why::Changed => {
+            let (message, review_state) = match &why {
+                Why::Hold(reason) => (
+                    format!("キューから外した：{reason}"),
+                    Some((
+                        PrReviewState::Held,
+                        "決まりに当たるので、キューから外した。外れたら入れ直す",
+                    )),
+                ),
+                Why::Changed => (
                     "レビューしていない変更が push されたので、キューから外した。読み直して、通れば入れ直す"
-                        .into()
-                }
-                Why::Draft => "Draft に戻されたので、キューから外した。入れるときは、Ready にしてから\
-                               もう一度キューに入れる"
-                    .into(),
+                        .into(),
+                    Some((
+                        PrReviewState::Closed,
+                        "新しい push があったので、新しい head を読み直す",
+                    )),
+                ),
+                Why::Draft => (
+                    "Draft に戻されたので、キューから外した。入れるときは、Ready にしてからもう一度キューに\
+                     入れる"
+                        .into(),
+                    None,
+                ),
             };
             let mut entry = entry.clone();
-            // 件に残すのはレビューを通した head にする。新しい head を「入れたことがある」とみなして
-            // 読まずに済ませないように。
-            if let Some(review) = review {
+            if let (Some(review), Some((next, text))) = (review, review_state) {
+                // 件に残すのはレビューを通した head にする。新しい head を「入れたことがある」とみなして
+                // 読まずに済ませないように。
                 entry.head_sha = review.head_sha.clone();
+                let mut review = review.clone();
+                review.state = next;
+                review.updated_at = self.clock.now();
+                review.message = Some(text.into());
+                if let Why::Hold(reason) = why {
+                    review.judgment = Some(reason);
+                }
+                self.save_review(&review)?;
             }
             self.finish(entry, MergeQueueState::Removed, message)?;
         }
@@ -180,11 +226,7 @@ impl Service {
         let Some(review) = review else {
             return Ok((pr.state == PrState::Draft).then_some(Why::Draft));
         };
-        if let Some(reason) = returned_to_draft(state, config, pr)
-            .or_else(|| super::rules::wait_reason(state, &config.repo, pr, open))
-        {
-            return Ok(Some(Why::Hold(reason)));
-        }
+        // 待たせるのと push が重なったときは、読み直すほうを先にする（読み直したあとに待たせる）。
         if review.head_sha != pr.head_sha {
             if !queue.same_as_passed(&config.repo, pr) {
                 return Ok(Some(Why::Changed));
@@ -194,13 +236,15 @@ impl Service {
             review.updated_at = self.clock.now();
             self.save_review(&review)?;
         }
-        Ok(parked(pr).then(|| Why::Hold(UNFINISHED_REASON.into())))
+        Ok(returned_to_draft(state, config, pr)
+            .or_else(|| super::rules::wait_reason(state, &config.repo, pr, open))
+            .map(Why::Hold))
     }
 
-    /// PR を merge されないようにする：Ready なら [`HELD_LABEL`] を付けて Draft に下げ、キューのラベルを
-    /// 外す。できなければログに出して `false`（次の回に続きからやり直す）。
-    fn lower(&self, queue: &MergeQueue, config: &QueueRepo, pr: &mut QueuePr) -> bool {
-        match self.try_lower(queue, config, pr) {
+    /// PR を merge されないようにする：[`HELD_LABEL`] を付け、自動マージとキューのラベルを外す。できなければ
+    /// ログに出して `false`（次の回にやり直す）。
+    fn stop_merge(&self, queue: &MergeQueue, config: &QueueRepo, pr: &mut QueuePr) -> bool {
+        match try_stop_merge(queue, config, pr) {
             Ok(()) => true,
             Err(error) => {
                 eprintln!(
@@ -212,103 +256,111 @@ impl Service {
         }
     }
 
-    fn try_lower(
+    /// キューに戻した PR の [`HELD_LABEL`] を外し、自動マージが有効になるのを見届ける。
+    ///
+    /// 衝突している PR では `pull_request` のワークフローが動かないので、印を外しても有効にならない。追いつかせ
+    /// と同じく衝突として知らせ、直ったら Deck が付ける（[`super::conflicts`]）。追いつかせを止めている
+    /// リポジトリでは、衝突が直るまで印を外さない。印を外しても [`RELEASE_WAIT_SECS`] のあいだ有効に
+    /// ならなければ（ワークフローの失敗など）、Deck が有効にする。GitHub の失敗はログに出すだけにする。
+    pub(super) fn release_returned(
+        &self,
+        queue: &MergeQueue,
+        config: &QueueRepo,
+        open: &mut [QueuePr],
+    ) -> Result<(), StoreError> {
+        let entries = self.queue_entries()?;
+        for pr in open {
+            let id = (super::conflicts::repo_name(config), pr.number);
+            let waiting = in_repo(&entries, config)
+                .any(|e| e.state == MergeQueueState::Waiting && e.pr.number().0 == pr.number);
+            let released = lock(&queue.released).get(&id).copied();
+            if !waiting
+                || pr.state != PrState::Open
+                || !pr.labels.contains(&config.label)
+                || super::rules::declared_hold(pr).is_some()
+                || (!held(pr) && pr.auto_merge)
+            {
+                lock(&queue.released).remove(&id);
+                continue;
+            }
+            let now = self.clock.now();
+            let due = held(pr)
+                || released.is_some_and(|at| now.unix_secs() - at.unix_secs() >= RELEASE_WAIT_SECS);
+            if !due {
+                continue;
+            }
+            match self.release_one(queue, config, pr, (released, now)) {
+                Ok(Some(at)) => {
+                    lock(&queue.released).insert(id, at);
+                }
+                Ok(None) => {
+                    lock(&queue.released).remove(&id);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "deck-service: キューに戻した {}#{} の自動マージを有効にできない: {error}",
+                        id.0, pr.number
+                    );
+                    if released.is_some() {
+                        lock(&queue.released).insert(id, now);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 1つの PR を [`Self::release_returned`] のとおりに進め、有効になるのを待ち始めた時刻（待たなくて
+    /// よければ `None`）を返す。
+    fn release_one(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
         pr: &mut QueuePr,
-    ) -> Result<(), SourceError> {
-        let github = &queue.github;
-        if pr.state == PrState::Open {
-            // 印を先に付ける。逆だと、あいだで止まったときに人が戻した Draft と見分けられない。
-            if !held(pr) {
-                github.add_label(&config.repo, pr.number, HELD_LABEL)?;
-                pr.labels.push(HELD_LABEL.into());
+        (released, now): (Option<Timestamp>, Timestamp),
+    ) -> Result<Option<Timestamp>, SourceError> {
+        if pr.auto_merge {
+            clear_held(queue, config, pr)?;
+            return Ok(None);
+        }
+        let branch = queue.github.branch(&config.repo, pr.number)?;
+        match branch.state {
+            BranchState::Unknown => Ok(released),
+            BranchState::Conflicted if !config.catch_up => Ok(released.map(|_| now)),
+            BranchState::Conflicted => {
+                self.withdraw_conflicted(queue, config, pr, &branch.head_sha)?;
+                pr.labels.push(super::conflicts::CONFLICT_LABEL.into());
+                clear_held(queue, config, pr)?;
+                Ok(None)
             }
-            github.convert_to_draft(&config.repo, pr.number)?;
-            pr.state = PrState::Draft;
-        }
-        // Draft なら merge はされないので、残った自動マージを外せなくても引き戻しは済んでいる。
-        if pr.auto_merge
-            && let Err(error) = github.set_auto_merge(&config.repo, pr.number, false)
-        {
-            eprintln!(
-                "deck-service: Draft に下げた #{} の自動マージを外せない: {error}",
-                pr.number
-            );
-        }
-        pr.auto_merge = false;
-        if pr.labels.contains(&config.label) {
-            github.remove_label(&config.repo, pr.number, &config.label)?;
-            pr.labels.retain(|label| label != &config.label);
-        }
-        Ok(())
-    }
-
-    /// Ready にした PR の [`HELD_LABEL`] を外す。外せなければ、キューにあるあいだ次の回にやり直す。
-    pub(super) fn clear_held(&self, queue: &MergeQueue, config: &QueueRepo, pr: &mut QueuePr) {
-        if !held(pr) {
-            return;
-        }
-        match queue
-            .github
-            .remove_label(&config.repo, pr.number, HELD_LABEL)
-        {
-            Ok(()) => pr.labels.retain(|l| !l.eq_ignore_ascii_case(HELD_LABEL)),
-            Err(error) => eprintln!(
-                "deck-service: #{} の {HELD_LABEL} ラベルを外せない: {error}",
-                pr.number
-            ),
+            _ if held(pr) => {
+                clear_held(queue, config, pr)?;
+                Ok(Some(now))
+            }
+            _ => {
+                queue.github.set_auto_merge(&config.repo, pr.number, true)?;
+                Ok(None)
+            }
         }
     }
 
-    /// Deck が下げた PR を、利用者がキューに入れたときに Ready へ戻す。
-    pub(super) fn raise_for_user(&self, entry: &MergeQueueEntry) -> Result<(), ApiError> {
-        let config = self.queue_config(&entry.project, &entry.pr)?;
-        let queue = self.queue()?;
-        let mut pr = queue
-            .github
-            .pr(&config.repo, entry.pr.number().0)
-            .map_err(upstream)?;
-        if parked(&pr) {
-            queue
-                .github
-                .mark_ready(&config.repo, pr.number)
-                .map_err(upstream)?;
-            self.clear_held(queue, config, &mut pr);
-        }
-        Ok(())
-    }
-
-    /// Ready にしたのにキューに入れられなかった PR を、また Draft に下げる（入れる直前に push されたときに、
-    /// 読んでいない head の自動マージが残らないように）。
-    pub(super) fn put_back(&self, queue: &MergeQueue, config: &QueueRepo, pr: &QueuePr) {
-        let mut pr = QueuePr {
-            state: PrState::Open,
-            ..pr.clone()
-        };
-        self.lower(queue, config, &mut pr);
-    }
-
-    /// Deck が止めている PR（[`withheld`]）で自動マージが有効なら引き戻す。人が Ready にしたときや、題の
-    /// 変更でワークフローが有効にし直したときのため、定期の処理のたびに見る。
+    /// Deck が止めている PR（[`withheld`]）で自動マージが有効なら外し、[`HELD_LABEL`] がなければ付ける。
+    /// だれかがラベルを外したときや、手で有効にしたときのため、定期の処理のたびに見る。
     pub(super) fn keep_withheld(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
         open: &[QueuePr],
     ) -> Result<(), StoreError> {
-        let live = |pr: &&QueuePr| pr.auto_merge && pr.state == PrState::Open;
-        if !config.agent_review || !open.iter().any(|pr| live(&pr)) {
+        if !config.agent_review || !open.iter().any(|pr| pr.auto_merge) {
             return Ok(());
         }
         let state = lock(&self.inner).store.state()?;
         for pr in open
             .iter()
-            .filter(live)
-            .filter(|pr| withheld(&state, config, pr))
+            .filter(|pr| pr.auto_merge && withheld(&state, config, pr))
         {
-            self.lower(queue, config, &mut pr.clone());
+            self.stop_merge(queue, config, &mut pr.clone());
         }
         Ok(())
     }

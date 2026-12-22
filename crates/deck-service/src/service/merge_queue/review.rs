@@ -401,7 +401,7 @@ fn run_review(
         });
     }
     let material = github
-        .review_material(repo, pr.number)
+        .review_material(repo, pr.number, &pr.head_sha)
         .map_err(|error| error.to_string())?;
     if material.from_fork {
         return Ok(Outcome {
@@ -643,7 +643,7 @@ impl MergeQueue {
         let Some(passed) = self.jobs().passed.get(&key).copied() else {
             return false;
         };
-        match self.github.review_material(repo, pr.number) {
+        match self.github.review_material(repo, pr.number, &pr.head_sha) {
             Ok(material) => material.diff.is_some_and(|diff| {
                 super::prechecks::change_print(&pr.title, &material.body, &diff) == passed
             }),
@@ -814,10 +814,8 @@ impl Service {
         ours.sort_by_key(|pr| super::rules::queue_order(pr));
         for pr in ours {
             let draft = pr.state == PrState::Draft;
-            let readable = pr.state == PrState::Open
-                || (draft
-                    && config.agent_review
-                    && (config.review_drafts || super::withdraw::parked(pr)));
+            let readable =
+                pr.state == PrState::Open || (draft && config.agent_review && config.review_drafts);
             if !readable {
                 continue;
             }
@@ -826,9 +824,16 @@ impl Service {
             if entries.iter().any(|e| e.pr == item && self.queue_active(e)) {
                 continue;
             }
-            let queued_before = entries
-                .iter()
-                .any(|e| e.pr == item && e.head_sha == pr.head_sha && !legacy_declined(e));
+            let reviews = self.review_records()?;
+            // 引き戻したあとに push があり、また前の head に戻った件は、入れたことがあるとみなさない。
+            let left = |e: &MergeQueueEntry| {
+                reviews
+                    .iter()
+                    .any(|r| r.entry.as_ref() == Some(&e.id) && super::withdraw::withdrawn(r))
+            };
+            let queued_before = entries.iter().any(|e| {
+                e.pr == item && e.head_sha == pr.head_sha && !legacy_declined(e) && !left(e)
+            });
             if !config.agent_review {
                 // レビューを挟まないときも、作者の「まだ入れない」（`hold`・`WIP:`）は守る（#93）。
                 if !queued_before && super::rules::declared_hold(pr).is_none() {
@@ -838,11 +843,12 @@ impl Service {
                 }
                 continue;
             }
-            let current = self
-                .review_records()?
-                .into_iter()
-                .rev()
-                .find(|r| r.pr == item && r.base == config.base && r.head_sha == pr.head_sha);
+            let current = reviews.into_iter().rev().find(|r| {
+                r.pr == item
+                    && r.base == config.base
+                    && r.head_sha == pr.head_sha
+                    && !super::withdraw::withdrawn(r)
+            });
             match current {
                 None if queued_before => {}
                 None => {
@@ -852,11 +858,7 @@ impl Service {
                         }
                         false => None,
                     };
-                    // Deck が下げた PR は、下げる前と同じく、書き終わりを待たずに読む。
-                    if draft
-                        && !super::withdraw::parked(pr)
-                        && !queue.draft_is_quiet(&config.repo, pr, now, writers_idle)
-                    {
+                    if draft && !queue.draft_is_quiet(&config.repo, pr, now, writers_idle) {
                         continue;
                     }
                     let issues = self.pr_issues(config, pr)?;
@@ -1040,7 +1042,6 @@ impl Service {
         drop(state);
         if pr.state == PrState::Draft {
             queue.github.mark_ready(&config.repo, pr.number)?;
-            self.clear_held(queue, config, &mut pr.clone());
         }
         let reason = "独立レビューを通り、キューに入れるのを止める決まりにも当たらなかった";
         let message = format!("{reason}ので、キューに入れた");
@@ -1054,8 +1055,15 @@ impl Service {
             }
             None => {
                 review.message = Some("キューに入れられなかったので、次の回に入れ直す".into());
-                if pr.state == PrState::Draft {
-                    self.put_back(queue, config, pr);
+                // 入れる直前に push されたときに、読んでいない head の自動マージが残らないよう、Draft に
+                // 戻しておく。
+                if pr.state == PrState::Draft
+                    && let Err(error) = queue.github.convert_to_draft(&config.repo, pr.number)
+                {
+                    eprintln!(
+                        "deck-service: {repo}#{} を Draft に戻せない: {error}",
+                        pr.number
+                    );
                 }
             }
         }

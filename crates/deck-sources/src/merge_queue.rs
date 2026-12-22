@@ -101,10 +101,15 @@ pub trait MergeQueueGitHub: Send + Sync {
     /// 1回に1度だけ読み、待っている件を合わせるのと、自動でキューに入れる（`auto_enqueue`）のに使う。
     fn open_prs(&self, repo: &RepoRef, base: &str) -> Result<Vec<QueuePr>, SourceError>;
     /// bot がレビューで読む本文と差分。`auto_enqueue` で bot がレビューするときだけ使う。
-    fn review_material(&self, repo: &RepoRef, number: u32) -> Result<ReviewMaterial, SourceError>;
+    fn review_material(
+        &self,
+        repo: &RepoRef,
+        number: u32,
+        head_sha: &str,
+    ) -> Result<ReviewMaterial, SourceError>;
     /// Draft の PR を Ready にする。bot がレビューで通した Draft の PR をキューに入れる前だけ使う。
     fn mark_ready(&self, repo: &RepoRef, number: u32) -> Result<(), SourceError>;
-    /// Ready の PR を Draft に下げる。キューに入れた PR を引き戻すときだけ使う。
+    /// Ready の PR を Draft に下げる。Ready にした PR をキューに入れられなかったときだけ使う。
     fn convert_to_draft(&self, repo: &RepoRef, number: u32) -> Result<(), SourceError>;
     /// `descendant` が `ancestor` と同じか、その先にあるか（`ancestor` を含むか）。短い sha でもよい。
     fn contains(
@@ -513,9 +518,17 @@ impl MergeQueueGitHub for GitHubMergeQueue {
             .collect())
     }
 
-    fn review_material(&self, repo: &RepoRef, number: u32) -> Result<ReviewMaterial, SourceError> {
+    fn review_material(
+        &self,
+        repo: &RepoRef,
+        number: u32,
+        head_sha: &str,
+    ) -> Result<ReviewMaterial, SourceError> {
         let path = format!("{}/pulls/{number}", repo_path(repo));
         let pr: ApiPr = self.read(repo, &path)?;
+        // PR の差分（`pulls/{number}`）は、push のすぐあとに前の head のものが返りうる。head を名指しした
+        // 比較（中身は PR の差分と同じ）を読む。
+        let path = format!("{}/compare/{}...{head_sha}", repo_path(repo), pr.base.name);
         let output = self.run(
             repo,
             &["api", &path, "-H", "Accept: application/vnd.github.diff"],
@@ -882,7 +895,7 @@ mod tests {
         for (head, fork) in cases {
             let (github, _) = queue(vec![ok(&pr(head)), ok(&pr(head)), ok("+x\n")]);
             assert_eq!(github.pr(&repo(), 7).unwrap().from_fork, fork, "{head}");
-            let material = github.review_material(&repo(), 7).unwrap();
+            let material = github.review_material(&repo(), 7, "abc").unwrap();
             assert_eq!(material.from_fork, fork, "{head}");
         }
     }
@@ -897,19 +910,22 @@ mod tests {
             ok(pr),
             fail("gh: Sorry, the diff exceeded the maximum number of lines (HTTP 406)"),
         ]);
-        let material = github.review_material(&repo(), 7).unwrap();
+        let material = github.review_material(&repo(), 7, "abc").unwrap();
         assert_eq!(material.body, "本文");
         assert_eq!(material.diff.as_deref(), Some("diff --git a/x b/x\n+1\n"));
         assert_eq!(
             script.calls.lock().unwrap()[1],
             [
                 "api",
-                "repos/example/project-deck/pulls/7",
+                "repos/example/project-deck/compare/develop...abc",
                 "-H",
                 "Accept: application/vnd.github.diff"
             ]
         );
-        assert_eq!(github.review_material(&repo(), 7).unwrap().diff, None);
+        assert_eq!(
+            github.review_material(&repo(), 7, "abc").unwrap().diff,
+            None
+        );
     }
 
     #[test]
@@ -1052,7 +1068,7 @@ mod tests {
                 .ok("gh api repos/Example-Org/deck/pulls/7", pr)
                 .ok("gh api repos/example-user/other/pulls/7", pr)
                 .ok(
-                    "gh api repos/Example-Org/deck/pulls/7 -H Accept: application/vnd.github.diff",
+                    "gh api repos/Example-Org/deck/compare/develop...abc -H Accept: application/vnd.github.diff",
                     "+x\n",
                 )
                 .ok(
@@ -1064,7 +1080,7 @@ mod tests {
         let github = GitHubMergeQueue::with_runner(Box::new(fake.clone())).with_accounts(accounts);
         github.pr(&deck, 7).unwrap();
         github.pr(&other, 7).unwrap();
-        github.review_material(&deck, 7).unwrap();
+        github.review_material(&deck, 7, "abc").unwrap();
         github.add_label(&other, 7, "queue").unwrap();
         let deck_dir = Some("/deck-gh".to_string());
         assert_eq!(

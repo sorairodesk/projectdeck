@@ -324,10 +324,12 @@ pub struct FakeQueueRepo {
     pub descendants: std::collections::HashSet<(String, String)>,
     /// `Some` なら、含むかの判定だけがこの失敗を返す。
     pub fail_contains: Option<SourceError>,
-    /// `Some` なら、Draft に下げる（`convert_to_draft`）ことだけがこの失敗を返す。
-    pub fail_draft: Option<SourceError>,
+    /// `Some` なら、自動マージの付け外し（`set_auto_merge`）だけがこの失敗を返す。
+    pub fail_auto_merge: Option<SourceError>,
     /// `Some` なら、この名前のラベルの付け外しだけが失敗する。
     pub fail_label: Option<String>,
+    /// Ready にできない PR。
+    pub fail_ready: std::collections::HashSet<u32>,
     /// PR の差分。ない PR は `+change`。`Some(None)` は GitHub が大きすぎて出さない差分。
     pub diffs: std::collections::HashMap<u32, Option<String>>,
     /// PR を1つずつ読んだ回数（開いている PR の一覧は数えない）。
@@ -435,6 +437,7 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
         &self,
         _: &RepoRef,
         number: u32,
+        _: &str,
     ) -> Result<crate::ReviewMaterial, SourceError> {
         self.with(|repo| {
             let pr = fake_pr(repo, number)?;
@@ -455,6 +458,9 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
     fn mark_ready(&self, _: &RepoRef, number: u32) -> Result<(), SourceError> {
         self.with(|repo| {
             repo.writes.push(format!("ready #{number}"));
+            if repo.fail_ready.contains(&number) {
+                return Err(SourceError::Failed("Ready にできない".into()));
+            }
             let pr = fake_pr(repo, number)?;
             if pr.state == deck_api::PrState::Draft {
                 pr.state = deck_api::PrState::Open;
@@ -466,9 +472,6 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
     fn convert_to_draft(&self, _: &RepoRef, number: u32) -> Result<(), SourceError> {
         self.with(|repo| {
             repo.writes.push(format!("draft #{number}"));
-            if let Some(error) = &repo.fail_draft {
-                return Err(error.clone());
-            }
             // 自動マージが外れるかは GitHub の説明にないので、残るものとしてまねる。
             fake_pr(repo, number)?.state = deck_api::PrState::Draft;
             Ok(())
@@ -535,6 +538,9 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
         self.with(|repo| {
             let word = if on { "on" } else { "off" };
             repo.writes.push(format!("auto-merge #{number} {word}"));
+            if let Some(error) = &repo.fail_auto_merge {
+                return Err(error.clone());
+            }
             fake_pr(repo, number)?.auto_merge = on;
             Ok(())
         })
