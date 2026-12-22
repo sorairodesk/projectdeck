@@ -590,7 +590,13 @@ impl Devices {
         .map_err(PlaceError::Plan)?;
         // 企画で PC を決めていても、データの PC に合わせて動かす先が変わっても、動かすホストの重さは見る。
         let run = plan.run.as_ref().unwrap_or(&self.service);
-        match placement::busy(&candidate(run, plan.run.is_none())) {
+        let run_on = candidate(run, plan.run.is_none());
+        // 利用者が始めるときは、測ったあとにつながるようになったかもしれないので、つないでみる。
+        let unreachable = matches!(asked, AskedBy::Bot(_)) && placement::unreachable(&run_on);
+        let why = unreachable
+            .then_some(Refusal::Unreachable)
+            .or_else(|| placement::busy(&run_on));
+        match why {
             Some(why) => Err(PlaceError::Refused(vec![(run.clone(), why)])),
             None => Ok(plan),
         }

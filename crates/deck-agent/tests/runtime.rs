@@ -512,7 +512,7 @@ fn pool_never_stops_a_process_with_background_work() {
     finish_turn(&mut pool, &first, &launcher.process(0));
     wait_background(&pool, &first, true);
 
-    clock.fetch_add(3_600, Ordering::SeqCst);
+    clock.fetch_add(1_700, Ordering::SeqCst);
     pool.drain_events();
     assert!(pool.parked_sessions().is_empty(), "時間では止めない");
     assert!(!pool.park(&first), "頼まれても止めない");
@@ -552,6 +552,32 @@ fn pool_parks_an_idle_process_on_request_and_resumes_it() {
         StartFrom::Resume(id.clone())
     );
     assert_eq!(pool.live_sessions(), [id]);
+}
+
+/// 置き忘れの裏の作業で上限が埋まっても、最後のターンから30分を過ぎたら、待っている会話のために止める。
+/// 待つものがなければ止めない。
+#[test]
+fn pool_stops_leftover_background_work_only_when_others_wait() {
+    let launcher = Launcher::default();
+    let (mut pool, clock) = pool(&launcher, Some(1), Some(900));
+    let first = pool.start(chat("a")).unwrap().id;
+    background(
+        &launcher.process(0),
+        json!([{ "task_id": "b1", "task_type": "local_bash", "description": "dev server" }]),
+    );
+    finish_turn(&mut pool, &first, &launcher.process(0));
+    wait_background(&pool, &first, true);
+    clock.fetch_add(24 * 60 * 60, Ordering::SeqCst);
+    pool.drain_events();
+    assert!(!pool.park(&first));
+    assert!(
+        pool.parked_sessions().is_empty(),
+        "待つものがなければ止めない"
+    );
+
+    let second = pool.start(chat("b")).unwrap().id;
+    assert_eq!(pool.parked_sessions(), [first]);
+    assert!(pool.can_run_now(&second));
 }
 
 /// 長い裏の作業が終わった瞬間（CLI が続きのターンを始める前）には止めない。

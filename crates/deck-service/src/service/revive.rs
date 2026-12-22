@@ -47,7 +47,14 @@ impl Service {
         runtime: &mut dyn AgentRuntime,
         id: &SessionId,
     ) -> Result<(), ApiError> {
-        if runtime.live_sessions().contains(id) || runtime.parked_sessions().contains(id) {
+        if runtime.live_sessions().contains(id) {
+            return Ok(());
+        }
+        if runtime.parked_sessions().contains(id) {
+            // このあとの送信でプロセスが起きるので、始めたばかりの作業に数える（#807）。
+            if let Ok(session) = self.owned_session(id) {
+                self.note_work_start(session.role.unwrap_or(SessionRole::Chat), &session);
+            }
             return Ok(());
         }
         let session = self.owned_session(id)?;
@@ -141,6 +148,7 @@ impl Service {
         } else {
             None
         };
+        let resumed = session.clone();
         let model = saved.model.or(session.model);
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
         spec.effort = saved.effort.or(session.effort);
@@ -150,6 +158,8 @@ impl Service {
         let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
         stamp.model_source = source;
         stamp.cli_version = runtime.start(spec).map_err(agent_error)?.cli_version;
+        // 再起動のあとにまとめて起こし直しているところへ、新しい作業を重ねないようにする（#807）。
+        self.note_work_start(role, &resumed);
         self.note_agent_config(id, &used);
         self.note_launch(id, stamp);
         self.pump_locked(runtime);

@@ -8,7 +8,8 @@
 //! - 順番待ち：上限に達していて止められるプロセスがない。発言をためておき、空いたら起こして送る。
 //!
 //! 処理中と、権限の確認を待っているプロセスは止めない。ターンが終わっていても、裏の作業（コマンド、
-//! サブエージェント）が動いているプロセスは止めない（#807。止めると裏の作業が失われる）。無操作の時間は、
+//! サブエージェント）が動いているプロセスは止めない（#807。止めると裏の作業が失われる。上限に届いて
+//! ほかに止められるものがなく、最後のターンから30分を過ぎたものだけは止める）。無操作の時間は、
 //! 裏の作業が終わってから数える。止めたセッションと順番待ちはメモリにだけ持つので、サービスを再起動すると、
 //! 順番待ちの発言は失われる。
 
@@ -35,6 +36,10 @@ const STOP_AT_ONCE: usize = 1;
 /// ので、その間に渡した発言や、裏の作業の終わりで始まる続きのターンを、止めて失わないようにする。
 const PARK_GRACE_SECS: i64 = 30;
 
+/// 裏の作業を置き忘れと見るまでの、最後のターンからの秒数（30分）。[`PoolLimits::max_live_processes`] に
+/// 届いて、ほかに止められるものがないときだけ使う。
+const LEFTOVER_SECS: i64 = 30 * 60;
+
 /// プロセスの制限。既定はどちらもなし。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PoolLimits {
@@ -52,7 +57,10 @@ struct Tracked {
     /// CLI に発言を渡したことがある。ないセッションは CLI に会話が残らず `--resume` できないので、
     /// 起こし直すときは最初と同じ始め方にする。
     has_input: bool,
+    /// 無操作の時間を数え始める時刻。裏の作業が動いている間は進める。
     last_activity: Timestamp,
+    /// 最後のターンが終わった時刻。裏の作業では進めない。
+    turn_ended: Timestamp,
     slot: Slot,
 }
 
@@ -132,6 +140,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
                     );
                     if *busy && !working {
                         tracked.last_activity = now;
+                        tracked.turn_ended = now;
                     }
                     *busy = working;
                     if session.usage.is_some() {
@@ -189,11 +198,24 @@ impl<R: AgentRuntime> ProcessPool<R> {
         })
     }
 
-    /// 止めてよいプロセスのうち、無操作がいちばん長いもの。
+    /// 場所を空けるときに止めるもの。止めてよいプロセスのうち、無操作がいちばん長いもの。なければ、最後の
+    /// ターンから [`LEFTOVER_SECS`] 秒を過ぎても裏の作業が残っているもの。置き忘れの開発サーバーで上限が
+    /// 埋まり、新しい会話がいつまでも起きなくなるのを避ける。
     fn longest_idle(&self) -> Option<SessionId> {
-        self.stoppable()
-            .min_by_key(|(id, tracked)| (tracked.last_activity.unix_secs(), &id.0))
-            .map(|(id, _)| id.clone())
+        let idle = self
+            .stoppable()
+            .min_by_key(|(id, tracked)| (tracked.last_activity.unix_secs(), &id.0));
+        let now = (self.clock)();
+        let leftover = || {
+            self.sessions
+                .iter()
+                .filter(|(_, tracked)| {
+                    matches!(tracked.slot, Slot::Running { busy: false })
+                        && tracked.turn_ended.secs_until(now) >= LEFTOVER_SECS
+                })
+                .min_by_key(|(id, tracked)| (tracked.turn_ended.unix_secs(), &id.0))
+        };
+        idle.or_else(leftover).map(|(id, _)| id.clone())
     }
 
     fn next_queued(&self) -> Option<SessionId> {
@@ -282,6 +304,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
             record,
             has_input,
             last_activity: (self.clock)(),
+            turn_ended: (self.clock)(),
             slot,
         };
         self.sessions.insert(id, tracked);

@@ -538,3 +538,301 @@ async fn started_after_a_restart(probe: FixedProbe, measured: bool) -> [usize; 3
         starts(&h, "を実装する").len()
     })
 }
+
+/// 作業フォルダの用意が失敗する（SSH が切れている）ことがある Mac と、サービスの PC。
+fn failing_mac(away: Arc<std::sync::atomic::AtomicBool>, limit: Option<u32>) -> Devices {
+    let mac = DeviceSettings {
+        id: HostId("macbook".into()),
+        name: "MacBook".into(),
+        kind: DeviceKind::Mac,
+        remote: Some(RemoteDevice {
+            ssh: "user@macbook".into(),
+            keys: SshKeys::default(),
+            program: "/Users/user/.local/bin/claude".into(),
+            workspaces: Arc::new(move |_, _, _| match away.load(Ordering::SeqCst) {
+                true => Err("user@macbook に SSH でつながらない".into()),
+                false => Ok(PathBuf::from("/Users/user/wt")),
+            }),
+        }),
+        mounts: Vec::new(),
+    };
+    let devices = Devices::in_memory(vec![mac]).serving(HostId("server".into()), Vec::new());
+    match limit {
+        Some(n) => devices.limiting([(HostId("macbook".into()), n)].into()),
+        None => devices,
+    }
+}
+
+fn put_on_mac(h: &Harness, id: &str, state: SessionState) {
+    let mut moved = session(id, state);
+    moved.role = Some(SessionRole::Work);
+    moved.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    moved.host = HostId("macbook".into());
+    h.runtime.push(DeckEvent::SessionUpdated(moved));
+    h.service.pump_runtime();
+}
+
+/// 端末に作業フォルダを用意できなくても、1回は待ってやり直す。2回続けば、待ちをやめて dot に知らせる。
+#[tokio::test]
+async fn a_folder_failure_on_a_device_is_retried_before_giving_up() {
+    let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (h, app) = open_queue(failing_mac(away.clone(), Some(1))).await;
+    let on = SetDeviceAvailableRequest { available: true };
+    read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+    let set = SetProjectHostsRequest {
+        work: Some(WorkHostChoice::Device(HostId("macbook".into()))),
+        data: None,
+    };
+    let _: ProjectHosts = read(h.post("/v2/projects/p/hosts", &set).await).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_on_mac(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    away.store(true, Ordering::SeqCst);
+    put_on_mac(&h, &first, SessionState::Idle);
+    h.service.start_ready_tracks().unwrap();
+    assert!(
+        badge(&h, 2).await.is_some(),
+        "つながらない1回で待ちが消えた"
+    );
+    h.advance(60);
+    h.service.start_ready_tracks().unwrap();
+    assert!(badge(&h, 2).await.is_some(), "まだやり直さない");
+    h.advance(60);
+    h.service.start_ready_tracks().unwrap();
+    assert!(badge(&h, 2).await.is_none());
+}
+
+/// 待っている Track を、端末につながらない間に dot が頼み直しても、前の待ちは消えない。
+#[cfg(unix)]
+#[tokio::test]
+async fn asking_again_while_unreachable_keeps_the_wait() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let away = dir.path().join("away");
+    let ssh = dir.path().join("ssh");
+    std::fs::write(&ssh, format!("#!/bin/sh\n[ -e '{}' ] && exit 255\nprintf 'cores 8\\nload 0.1\\ndisk 400000000 300000000 /\\n'\n", away.display())).unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let devices = devices()
+        .limiting([(HostId("macbook".into()), 1)].into())
+        .measuring(&ssh, dir.path().to_path_buf(), Default::default());
+    let (h, app) = open_queue(devices).await;
+    let on = SetDeviceAvailableRequest { available: true };
+    read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+    h.service.refresh_host_capacity();
+    let first = started_session(&start_on(&h, &app, 1, Some("macbook")).await);
+    put_on_mac(&h, &first, SessionState::Working);
+    assert_eq!(
+        start_on(&h, &app, 2, Some("macbook")).await["status"],
+        "waiting"
+    );
+    std::fs::write(&away, "").unwrap();
+    h.service.refresh_host_capacity();
+    let arguments = serde_json::json!({ "track": track_id(&h, 2).await, "prompt": "#2 を実装する（直した指示）", "model": "opus", "host": "macbook" });
+    let (is_error, text) = tool(&app, "project-p", "start_track_session", arguments).await;
+    assert!(is_error && text.contains("順番待ちに残って"), "{text}");
+    assert!(
+        badge(&h, 2).await.is_some(),
+        "頼み直しで、前からの待ちが消えた"
+    );
+}
+
+/// 途中で値を変えられる稼働状況。
+#[derive(Clone)]
+struct ChangingProbe(Arc<Mutex<FixedProbe>>);
+
+impl deck_service::HostProbe for ChangingProbe {
+    fn sample(&mut self, fresh: bool) -> deck_service::HostSample {
+        let mut now = *self.0.lock().unwrap();
+        now.sample(fresh)
+    }
+}
+
+/// 再起動のあとに続きを頼んだ作業も「続けて始めた数」に入り、待ち行列をその上に重ねない。
+#[tokio::test]
+async fn work_resumed_after_a_restart_counts_as_just_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = StoreLocation {
+        database: dir.path().join("deck.db"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let dots = dir.path().join("dots");
+    {
+        let store = SqliteStore::open(db.clone()).unwrap();
+        let (h, app) = open_house_in(false, None, store, Some(dots.clone())).await;
+        let probe = Arc::new(Mutex::new(ROOMY));
+        h.service
+            .enable_host_monitor(deck_service::HostMonitor::new(
+                Box::new(ChangingProbe(probe.clone())),
+                None,
+            ))
+            .unwrap();
+        h.service.refresh_host_capacity();
+        for issue in [1, 2] {
+            let id = track_id(&h, issue).await;
+            adopt(&h, &id, &format!("adopt-{issue}")).await;
+        }
+        for issue in 10..14 {
+            let id = started_session(&start(&h, &app, issue).await);
+            put_state(&h, &id, SessionState::Working);
+        }
+        // 4件がビルドに入って重くなり、残りの4件は待つ。
+        *probe.lock().unwrap() = HEAVY;
+        std::thread::sleep(Duration::from_secs(4)); // 稼働状況は少しの間、前の値を返す
+        h.service.refresh_host_capacity();
+        for issue in [14, 15, 1, 2] {
+            assert_eq!(start(&h, &app, issue).await["status"], "waiting");
+        }
+        h.runtime.0.lock().unwrap().silent_start = true;
+        h.service.shutdown();
+    }
+    let devices = Devices::in_memory(Vec::new()).serving(HostId("server".into()), Vec::new());
+    let h = harness_full(
+        SqliteStore::open(db).unwrap(),
+        Some(dots),
+        true,
+        None,
+        devices,
+    );
+    // 止まった直後なので、4コア・空き 8 GiB に見える。
+    monitor(
+        &h,
+        FixedProbe {
+            cores: 4,
+            free_mib: 8_192,
+            load: 0,
+        },
+    );
+    h.service.measure_before_first_start();
+    h.service.tick_coordinators();
+    h.service.start_ready_tracks().unwrap();
+    h.service.start_ready_tracks().unwrap();
+    let calls = h.runtime.calls();
+    let resumed = calls
+        .iter()
+        .filter(|c| matches!(c, RuntimeCall::Start(s) if s.role == SessionRole::Work && matches!(s.start, StartFrom::Resume(_))))
+        .count();
+    let new = starts(&h, "を実装する").len();
+    assert_eq!(resumed, 4);
+    assert_eq!(
+        new, 0,
+        "{resumed} 件を起こし直した直後に、さらに {new} 件始めた（4コアの決まりは2分に2件）"
+    );
+}
+
+/// 本物と同じく、測るのに 400 ms ほどかかる稼働状況。
+struct SlowProbe(FixedProbe);
+
+impl deck_service::HostProbe for SlowProbe {
+    fn sample(&mut self, fresh: bool) -> deck_service::HostSample {
+        std::thread::sleep(Duration::from_millis(400));
+        self.0.sample(fresh)
+    }
+}
+
+/// 定期の処理は、起動した直後でも重さを測ってから始めるので、重い機械では1件で止まる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_periodic_start_measures_the_host_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = StoreLocation {
+        database: dir.path().join("deck.db"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let dots = dir.path().join("dots");
+    {
+        let store = SqliteStore::open(db.clone()).unwrap();
+        let (h, app) = open_house_in(false, Some(HEAVY), store, Some(dots.clone())).await;
+        assert_eq!(start_six(&h, &app).await, 1);
+    }
+    let devices = Devices::in_memory(Vec::new()).serving(HostId("server".into()), Vec::new());
+    let h = harness_full(
+        SqliteStore::open(db).unwrap(),
+        Some(dots),
+        true,
+        None,
+        devices,
+    );
+    h.service
+        .enable_host_monitor(deck_service::HostMonitor::new(
+            Box::new(SlowProbe(HEAVY)),
+            None,
+        ))
+        .unwrap();
+    let tasks = deck_service::spawn_background(
+        h.service.clone(),
+        deck_service::Intervals {
+            coordinators: Duration::from_millis(100),
+            ..Default::default()
+        },
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for t in tasks {
+        t.abort();
+    }
+    let n = starts(&h, "を実装する").len();
+    assert_eq!(n, 1, "{n} 件始めた");
+}
+
+/// 待つ間に利用者が画面から始めたら、待ちは消えて二重には始まらない。
+#[tokio::test]
+async fn a_start_by_the_user_replaces_the_wait() {
+    let (h, app) = open_house(false, Some(HEAVY)).await;
+    assert_eq!(start_six(&h, &app).await, 1);
+    let request = StartSessionRequest {
+        target: BindingTarget::Work(work_ref(12)),
+        ..start_request(SessionRole::Work, "by-user-12")
+    };
+    assert!(h.post("/v2/sessions", &request).await.status().is_success());
+    assert!(badge(&h, 12).await.is_some());
+    h.service.start_ready_tracks().unwrap();
+    assert!(badge(&h, 12).await.is_none(), "待ちが残っている");
+    assert!(starts(&h, "#12 を実装する").is_empty());
+}
+
+/// 前の Track が終わって始まる自動の開始も、1回に2件まで。
+#[tokio::test]
+async fn automatic_starts_are_two_at_a_time() {
+    let (h, _app) = open_house(false, Some(ROOMY)).await;
+    let create = CreateTrackRequest {
+        column: Column::Done,
+        ..new_track("先に終わるもの", vec![], "before")
+    };
+    let before: Track = read(h.post("/v2/tracks", &create).await).await;
+    for issue in 10..16 {
+        let after = SetTrackAfterRequest {
+            after: vec![before.id.clone()],
+            auto_start: true,
+            prompt: Some("続きの作業".into()),
+            idempotency_key: key(&format!("after-{issue}")),
+        };
+        let path = format!("/v2/tracks/{}/after", track_id(&h, issue).await);
+        let _: Track = read(h.post(&path, &after).await).await;
+    }
+    h.service.start_ready_tracks().unwrap();
+    let n = starts(&h, "続きの作業").len();
+    assert!(n <= 2, "1回に {n} 件始めた");
+}
+
+/// UTF-8 として読めない待ち行列も、別の名前で残す。
+#[tokio::test]
+async fn a_queue_that_is_not_utf8_is_kept_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let dots = dir.path().join("dots");
+    std::fs::create_dir_all(&dots).unwrap();
+    std::fs::write(
+        dots.join("start_queue.json"),
+        b"{\"version\":1,\"waiting\":[\xff\xfe]}",
+    )
+    .unwrap();
+    let (h, app) = open_house_in(
+        false,
+        Some(HEAVY),
+        MemoryStore::default(),
+        Some(dots.clone()),
+    )
+    .await;
+    assert_eq!(start_six(&h, &app).await, 1);
+    assert!(
+        dots.join("start_queue.json.broken").exists(),
+        "中身が残らず、次の保存で上書きされた"
+    );
+}

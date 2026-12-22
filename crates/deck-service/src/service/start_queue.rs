@@ -34,13 +34,18 @@ use serde_json::{Value, json};
 
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::DotWrite;
+use super::sessions::DEVICE_FOLDER;
 use super::todo_notice::attention_held;
 use super::{Service, budget_policy, claude_account, devices, is_ended, lock, merge_queue, tracks};
 
 const FILE: &str = "start_queue.json";
 
-/// 1回に始める件数。残りは次の回（10秒後）に見る。
-const START_AT_ONCE: usize = 2;
+/// 1回に始める件数。前の Track を待つ自動の開始も合わせて数える。残りは次の回（10秒後）に見る。
+pub(super) const START_AT_ONCE: usize = 2;
+
+/// 端末に作業フォルダを用意できなかった作業を、やり直すまでの秒数。空きは約1分ごとに測るので、その間に
+/// つながらないことが分かり、つながるまで待つようになる。
+const FOLDER_RETRY_SECS: i64 = 120;
 
 /// 待っている作業1件。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +61,10 @@ struct Waiting {
     /// 頼んだとき、Track にもうあった作業のセッション。これ以外が動き出したら、別に始まったと見る。
     #[serde(default)]
     known: Vec<SessionId>,
+    /// 端末に作業フォルダを用意できなかった時刻。測る前に SSH が切れたのかもしれないので、
+    /// [`FOLDER_RETRY_SECS`] 秒あとに1回だけやり直す。
+    #[serde(default)]
+    folder_failed: Option<Timestamp>,
     /// 頼みの中身（[`DotWrite::StartSession`]）。
     write: DotWrite,
 }
@@ -81,8 +90,8 @@ impl StartQueue {
             return Self::default();
         }
         let path = dir.join(FILE);
-        let file = match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
+        let file = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
                 // 次の保存で上書きしないよう、別の名前で残す。
                 let kept = path.with_extension("json.broken");
                 eprintln!(
@@ -139,6 +148,17 @@ impl StartQueue {
             None => self.file.waiting.push(waiting),
         }
         self.save();
+    }
+
+    /// 作業フォルダを用意できなかったことを覚える。もう一度やり直してよければ `true`。
+    fn retry_folder(&mut self, track: &TrackId, now: Timestamp) -> bool {
+        let found = self.file.waiting.iter_mut().find(|w| &w.track == track);
+        let Some(waiting) = found.filter(|w| w.folder_failed.is_none()) else {
+            return false;
+        };
+        waiting.folder_failed = Some(now);
+        self.save();
+        true
     }
 
     fn remove(&mut self, track: &TrackId) {
@@ -291,6 +311,7 @@ impl Service {
                     dot: requester.cloned(),
                     adopted: found.is_some_and(|t| merge_queue::adopted_column(t.column)),
                     known: found.map_or_else(Vec::new, |t| open_sessions(&state, t)),
+                    folder_failed: None,
                     write: write.clone(),
                 });
                 Ok(json!({
@@ -302,6 +323,15 @@ impl Service {
                     ),
                 }))
             }
+            // 前から待っていれば、待てば始められる断りでは消さない。
+            Err(mut error)
+                if keeps_waiting(&error.message) && lock(&self.start_queue).contains(track) =>
+            {
+                error.message.push_str(
+                    "。前に頼んだ分は順番待ちに残っていて、始められるようになれば自動で始める",
+                );
+                Err(error)
+            }
             result => {
                 // 始まったか、区画の待ちに移ったか、頼んだ dot にわけを返す。
                 lock(&self.start_queue).remove(track);
@@ -310,10 +340,11 @@ impl Service {
         }
     }
 
-    /// 待っている作業を、空いているだけ始める。`runtime` のロックを持ったまま呼ぶ。
+    /// 待っている作業を、空いているだけ始める。`started` はこの回にもう始めた数。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn start_waiting_tracks(
         &self,
         runtime: &mut dyn AgentRuntime,
+        mut started: usize,
     ) -> Result<(), StoreError> {
         if lock(&self.start_queue).file.waiting.is_empty() {
             return Ok(());
@@ -322,7 +353,6 @@ impl Service {
         let order = lock(&self.start_queue).order(&state);
         // 混んでいて断られた、企画とホストの組。同じ組の残りは、この回はもう見ない。
         let mut full: Vec<(ProjectId, Option<WorkHostChoice>)> = Vec::new();
-        let mut started = 0;
         for id in order {
             if started >= START_AT_ONCE {
                 break;
@@ -334,6 +364,11 @@ impl Service {
             if let Some(reason) = no_longer_wanted(&state, &waiting) {
                 eprintln!("deck-service: {id} の空き待ちをやめる: {reason}");
                 lock(&self.start_queue).remove(&id);
+                continue;
+            }
+            if let Some(at) = waiting.folder_failed
+                && at.secs_until(self.clock.now()) < FOLDER_RETRY_SECS
+            {
                 continue;
             }
             let project = track_of(&state, &id).map(|t| t.project.clone());
@@ -355,6 +390,15 @@ impl Service {
                     if devices::is_busy_refusal(&error.message) {
                         full.extend(place);
                     }
+                }
+                Err(error)
+                    if error.message.starts_with(DEVICE_FOLDER)
+                        && lock(&self.start_queue).retry_folder(&id, self.clock.now()) =>
+                {
+                    eprintln!(
+                        "deck-service: {id} はあとでもう一度始める: {}",
+                        error.message
+                    );
                 }
                 Ok(done) => {
                     lock(&self.start_queue).remove(&id);
@@ -414,6 +458,7 @@ mod tests {
             dot: Some(CoordinatorId("project-p".into())),
             adopted: true,
             known: Vec::new(),
+            folder_failed: None,
             write: DotWrite::StartSession {
                 track: TrackId(track.into()),
                 work: WorkRef {

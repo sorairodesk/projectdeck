@@ -124,6 +124,9 @@ fn from_transcript(session: &AgentSession) -> bool {
     session.provider == Provider::ClaudeCode && matches!(session.ownership, Ownership::External(_))
 }
 
+/// 端末に作業フォルダを用意できない断りの文の頭。
+pub(super) const DEVICE_FOLDER: &str = "端末に作業フォルダを用意できない";
+
 impl Service {
     pub fn session(&self, id: &SessionId) -> Result<SessionResponse, ApiError> {
         let now = self.clock.now();
@@ -714,10 +717,7 @@ impl Service {
         let cwd = match data.and_then(|device| device.remote.as_ref().zip(Some(device))) {
             Some((remote, device)) => {
                 (remote.workspaces)(role, primary, hint).map_err(|reason| {
-                    conflict(format!(
-                        "{} に作業フォルダを用意できない: {reason}",
-                        device.name
-                    ))
+                    conflict(format!("{DEVICE_FOLDER}（{}）: {reason}", device.name))
                 })?
             }
             None => (self.workspaces)(role, primary, hint)

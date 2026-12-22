@@ -19,6 +19,7 @@ use deck_agent::AgentRuntime;
 use deck_api::*;
 use deck_store::{StoreError, StoredState};
 
+use super::start_queue::START_AT_ONCE;
 use super::tracks::{linked_pr, stored_track};
 use super::{Chosen, Service, held_sessions, invalid, is_ended, lane_lock, lock};
 
@@ -365,7 +366,11 @@ impl Service {
         if let Err(error) = self.settle_account_asks(&state) {
             eprintln!("deck-service: アカウントを使えない判断待ちを見直せない: {error}");
         }
+        let mut started = 0;
         for track in ready_to_start(&state) {
+            if started >= START_AT_ONCE {
+                break;
+            }
             if held.contains_key(&track.project) {
                 continue;
             }
@@ -374,11 +379,12 @@ impl Service {
             };
             // 始めないまま待つ（ハーネスを読めない）ときは結果を残さず、次の回にもう一度見る。
             if let Some(outcome) = self.auto_start(runtime.as_mut(), &state, track, plan)? {
+                started += usize::from(outcome.session.is_some());
                 self.record_auto_start(&track.id, outcome)?;
             }
         }
         // 続けて、ホストの空きを待っている作業（#807）。
-        self.start_waiting_tracks(runtime.as_mut())
+        self.start_waiting_tracks(runtime.as_mut(), started)
     }
 
     /// `runtime` のロックを持ったまま呼ぶ。企画が選んだハーネスを読めないときは始めず、判断待ちを出して

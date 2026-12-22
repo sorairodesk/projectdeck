@@ -132,19 +132,25 @@ impl Refusal {
 
 /// そのホストに新しい作業を置けないなら、そのわけ。
 pub fn refusal(candidate: &Candidate) -> Option<Refusal> {
-    if let Some(capacity) = candidate.capacity {
-        if !candidate.service && !capacity.reachable && capacity.error.is_some() {
-            return Some(Refusal::Unreachable);
-        }
-        if let Some(disk) = &capacity.disk
-            && disk.free_mib < MIN_FREE_DISK_MIB
-        {
-            return Some(Refusal::LowDisk {
-                free_mib: disk.free_mib,
-            });
-        }
+    if unreachable(candidate) {
+        return Some(Refusal::Unreachable);
+    }
+    if let Some(disk) = candidate.capacity.and_then(|c| c.disk.as_ref())
+        && disk.free_mib < MIN_FREE_DISK_MIB
+    {
+        return Some(Refusal::LowDisk {
+            free_mib: disk.free_mib,
+        });
     }
     busy(candidate)
+}
+
+/// 直近の測定で、SSH でつながらなかった端末か。
+pub fn unreachable(candidate: &Candidate) -> bool {
+    !candidate.service
+        && candidate
+            .capacity
+            .is_some_and(|c| !c.reachable && c.error.is_some())
 }
 
 /// 混んでいて新しい作業を待たせるわけ。どれも待てば解ける（[`Refusal::passes`]）。
