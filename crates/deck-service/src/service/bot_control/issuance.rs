@@ -530,6 +530,7 @@ impl Service {
                     detail,
                     reference: reference.clone(),
                     service_boot: None,
+                    outside: false,
                     created_at: ctx.now,
                 },
             )

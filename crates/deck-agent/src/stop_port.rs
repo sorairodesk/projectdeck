@@ -90,6 +90,11 @@ pub trait Supervisor: Send + Sync {
     fn end_leftovers(&self, _after: Duration) -> bool {
         false
     }
+    /// 別の端末（ssh）で動かす実行なら、手元の ssh が終わって回収したか。サービスの PC の実行では `None`。終わって
+    /// いても、接続先のことは分からないので、停止の証拠にはしない。
+    fn outside(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// 実行を始めた側。停止の確認対象を選ぶのに使う。入れ忘れが対象に入る側に倒れるよう、既定は `Bot`。
@@ -257,6 +262,26 @@ pub enum StopError {
 struct Entry {
     registration: Registration,
     generation: u64,
+    /// 別の端末の実行で、接続先で終わったことを所有者が確かめた。停止の証拠ではないので、照会の答えは変えない。
+    owner_confirmed: bool,
+}
+
+/// 別の端末で動かした実行の1つの世代。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutsideGeneration {
+    pub execution_generation: u64,
+    /// 手元の ssh が終わって回収した。
+    pub ssh_ended: bool,
+    pub owner_confirmed: bool,
+}
+
+/// 別の端末で動かす実行について残すこと。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutsideNote {
+    /// これから起こすか、動いているものが bot の仕事を受けた。
+    Runs { bot: bool },
+    /// 起こさなかったと確定した。
+    NeverLaunched,
 }
 
 /// 実終了を確かめて登録を外した実行。同じ世代への後の確認には、この証明で答える。
@@ -309,6 +334,15 @@ struct Registry {
 }
 
 impl Registry {
+    /// `execution_id` の、終わりを証明していない登録（旧世代の置き場にあるものを含む）。
+    fn live_of<'a>(&'a self, execution_id: &'a str) -> impl Iterator<Item = &'a Entry> {
+        self.entries
+            .get(execution_id)
+            .into_iter()
+            .chain(self.displaced.iter())
+            .filter(move |e| e.registration.execution_id == execution_id)
+    }
+
     /// `generation` の予約を外す。その世代の予約がなければ `None`。
     fn take_pending(&mut self, execution_id: &str, generation: u64) -> Option<Pending> {
         if self.pending.get(execution_id)?.generation != generation {
@@ -357,8 +391,8 @@ struct FirstRun {
 
 type FirstRunRecord = dyn Fn() -> Result<(), String> + Send + Sync;
 
-/// 別の端末で動かす実行（実行 ID と、bot の実行か）を残す処理。
-type OutsideRecord = dyn Fn(&str, bool) -> Result<(), String> + Send + Sync;
+/// 別の端末で動かす実行（実行 ID と世代）のことを残す処理。
+type OutsideRecord = dyn Fn(&str, u64, OutsideNote) -> Result<(), String> + Send + Sync;
 
 /// 停止ポート。複製しても同じ登録表を指す。
 #[derive(Clone)]
@@ -432,25 +466,79 @@ impl StopPort {
     }
 
     /// 別の端末で動かす実行を残す処理を渡す。手元の ssh の終わりは接続先の終わりを示さないので、起動し直したあとも
-    /// 未確認として扱えるように、起こす前と、bot の仕事を受けたときに呼ぶ。登録表のロックの外で呼ぶ。
+    /// 未確認として扱えるように、起こす前と、bot の仕事を受けたときと、起こさなかったと確定したときに呼ぶ。登録表の
+    /// ロックの外で呼ぶ。
     pub fn set_outside_record(
         &self,
-        record: impl Fn(&str, bool) -> Result<(), String> + Send + Sync + 'static,
+        record: impl Fn(&str, u64, OutsideNote) -> Result<(), String> + Send + Sync + 'static,
     ) {
         *self.outside.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(record));
     }
 
-    pub fn record_outside(&self, execution_id: &str, bot: bool) -> Result<(), StopError> {
+    pub fn record_outside(
+        &self,
+        execution_id: &str,
+        generation: u64,
+        note: OutsideNote,
+    ) -> Result<(), StopError> {
         let record = self
             .outside
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         record
-            .map_or(Ok(()), |record| record(execution_id, bot))
+            .map_or(Ok(()), |record| record(execution_id, generation, note))
             .map_err(|reason| {
                 StopError::NotRegistered(format!("別の端末で動かすことを記録できない（{reason}）"))
             })
+    }
+
+    /// `execution_id` の、終わりを証明していない世代のうち、別の端末で動かしたもの。
+    pub fn outside_generations(&self, execution_id: &str) -> Vec<OutsideGeneration> {
+        let entries: Vec<_> = self
+            .lock()
+            .live_of(execution_id)
+            .map(|e| {
+                let supervisor = Arc::clone(&e.registration.supervisor);
+                (e.generation, e.owner_confirmed, supervisor)
+            })
+            .collect();
+        // 監督者は、登録表のロックの外で見る。
+        entries
+            .into_iter()
+            .filter_map(|(execution_generation, owner_confirmed, supervisor)| {
+                Some(OutsideGeneration {
+                    execution_generation,
+                    ssh_ended: supervisor.outside()?,
+                    owner_confirmed,
+                })
+            })
+            .collect()
+    }
+
+    /// 接続先で終わったことを所有者が確かめた世代に印を付ける。付けるのは、別の端末の実行で、手元の ssh が終わった
+    /// 世代だけ。あとから起こした世代には及ばない。
+    pub fn confirm_outside(&self, execution_id: &str, generations: &[u64]) {
+        let ended: Vec<u64> = self
+            .outside_generations(execution_id)
+            .into_iter()
+            .filter(|g| g.ssh_ended && generations.contains(&g.execution_generation))
+            .map(|g| g.execution_generation)
+            .collect();
+        let mut registry = self.lock();
+        let Registry {
+            entries, displaced, ..
+        } = &mut *registry;
+        for entry in entries
+            .get_mut(execution_id)
+            .into_iter()
+            .chain(displaced.iter_mut())
+        {
+            if entry.registration.execution_id == execution_id && ended.contains(&entry.generation)
+            {
+                entry.owner_confirmed = true;
+            }
+        }
     }
 
     /// 終わりを証明していない `execution_id` の全部の世代で、直接の子の終わりから `after` たっても残っているものに
@@ -459,11 +547,7 @@ impl StopPort {
         let supervisors: Vec<_> = {
             let registry = self.lock();
             registry
-                .entries
-                .get(execution_id)
-                .into_iter()
-                .chain(registry.displaced.iter())
-                .filter(|e| e.registration.execution_id == execution_id)
+                .live_of(execution_id)
                 .map(|e| Arc::clone(&e.registration.supervisor))
                 .collect()
         };
@@ -611,6 +695,7 @@ impl StopPort {
             Entry {
                 registration,
                 generation,
+                owner_confirmed: false,
             },
         );
         Ok(registered)
@@ -649,6 +734,7 @@ impl StopPort {
             Entry {
                 registration,
                 generation,
+                owner_confirmed: false,
             },
         );
         Ok(registered)

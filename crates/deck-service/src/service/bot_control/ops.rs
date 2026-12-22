@@ -427,9 +427,9 @@ impl Service {
             service.bot_record_first_run()
         });
         let service = Arc::downgrade(self);
-        port.set_outside_record(move |run, bot| {
+        port.set_outside_record(move |run, generation, note| {
             let service = service.upgrade().ok_or("サービスが終わっている")?;
-            service.bot_record_outside(run, bot)
+            service.bot_record_outside(run, generation, note)
         });
         *lock(&self.bot.stop_port) = Some(port);
         self.bot_sync_fence();
@@ -1204,9 +1204,6 @@ impl Service {
                 return Err(conflict("bot_pause_fenced", "この保留はもう解除済み"));
             }
         }
-        let outside = observed
-            .as_ref()
-            .is_some_and(|observed| observed.get("owner_confirmed_outside").is_some());
         let mut audit_detail = json!({
             "hold_id": hold_id,
             "origin_generation": state.items[at].origin_generation,
@@ -1216,7 +1213,6 @@ impl Service {
         #[allow(clippy::needless_late_init)]
         let event;
         if resolving {
-            let observed = observed.unwrap_or_default();
             // 対象範囲に重なる active な引き渡しがあれば 409（保留を維持する）。
             let hold_scope = state.items[at].scope.clone();
             if state.handoffs.iter().any(|h| {
@@ -1239,7 +1235,7 @@ impl Service {
                     format!("外部発行 {} の解消証跡が揃っていない", open.reference),
                 ));
             }
-            audit_detail["observed"] = json!(observed);
+            audit_detail["observed"] = observed.as_ref().map_or(json!(null), HoldEvidence::audit);
             machine::resolve_item(&mut state, &hold_id);
             event = "local_hold_released";
         } else {
@@ -1264,14 +1260,15 @@ impl Service {
             fingerprint,
             (None, None),
         )?;
-        if outside {
+        // 監査と一緒に解除を保存したあとで印を付ける。途中で落ちても、もう一度聞くだけで済む。
+        if let Some(HoldEvidence::Owner { generations, .. }) = observed {
             match (prior_boot(&item0.reference), item0.service_boot) {
                 (Some(boot), _) => self.bot_confirm_outside(None, boot, boot + 1),
-                (None, Some(from)) => self.bot_confirm_outside(
-                    Some(&item0.reference),
-                    from,
-                    self.bot_boot_generation(),
-                ),
+                (None, Some(from)) => {
+                    let run = &item0.reference;
+                    self.bot_confirm_outside(Some(run), from, self.bot_boot_generation());
+                    self.bot_confirm_outside_now(run, &generations);
+                }
                 (None, None) => {}
             }
         }
@@ -1279,53 +1276,41 @@ impl Service {
     }
 
     /// 保留の元になった実行に、書き込めるプロセスが残っていないことの証拠。今の Service の停止の証拠と、前の Service の
-    /// 判定を見て、だめならホスト再起動の証跡を見る。どれもなければ失敗して保留を維持する。
-    fn bot_observe_hold(&self, hold: &Item) -> Result<serde_json::Value, ApiError> {
+    /// 判定を見て、だめならホスト再起動の証跡を見る。どれもなければ失敗して保留を維持する。残っているのが別の端末の
+    /// 実行だけなら、接続先のことは観測できないので、所有者が見て確かめたことを根拠にする。
+    fn bot_observe_hold(&self, hold: &Item) -> Result<HoldEvidence, ApiError> {
         let current = self.bot_boot_generation();
         let prior = self.bot_clear_prior_boots().map_err(internal)?;
         if let Some(boot) = prior_boot(&hold.reference) {
             if prior.ended(boot) {
-                return Ok(json!({"prior_boots_ended": [boot]}));
+                return Ok(HoldEvidence::Observed(json!({"prior_boots_ended": [boot]})));
             }
-            if let Some(runs) = prior.outside(boot) {
-                return Ok(json!({"owner_confirmed_outside": runs}));
+            if prior.only_outside(hold, boot) {
+                return Ok(HoldEvidence::Owner {
+                    runs: prior.outside(boot).to_vec(),
+                    generations: vec![],
+                });
             }
         } else if let Some(from) = hold.service_boot.filter(|boot| *boot <= current)
-            && (prior.run_ended(&hold.reference, from, current)
-                || prior.run_only_outside(&hold.reference, from, current))
+            && (from..current).all(|boot| prior.only_outside(hold, boot))
+            && let Some(now) = self.bot_observe_current(hold)?
         {
-            // 今の Service に同じ実行の世代があれば、その全部の証拠が要る。項目を作ったのが今の Service なら、世代が
-            // なければ証拠がない。
-            let port = self.bot_port();
-            let known = port.as_ref().is_some_and(|port| {
-                port.known()
-                    .iter()
-                    .any(|(run, _, _)| run.execution_id == hold.reference)
-            });
-            let proven = known
-                && matches!(
-                    self.bot_probe(
-                        port.as_ref(),
-                        &hold.reference,
-                        hold.origin_generation,
-                        Instant::now() + STOP_DEADLINE,
-                    ),
-                    Probe::Proven
-                );
-            if !known && prior.run_only_outside(&hold.reference, from, current) {
-                // 接続先のことは観測できない。所有者が見て確かめたことだけを根拠に解除し、監査でもそう残す。
-                return Ok(json!({"owner_confirmed_outside": [hold.reference]}));
+            let ended = prior.run_ended(&hold.reference, from, current);
+            if now.outside || !ended {
+                return Ok(HoldEvidence::Owner {
+                    runs: vec![hold.reference.clone()],
+                    generations: now.generations,
+                });
             }
-            if prior.run_ended(&hold.reference, from, current)
-                && (proven || (!known && from < current))
-            {
-                return Ok(json!({
-                    "stop_evidence": proven,
+            // 項目を作ったのが今の Service なら、世代がなければ証拠がない。
+            if now.known || from < current {
+                return Ok(HoldEvidence::Observed(json!({
+                    "stop_evidence": now.known,
                     "prior_boots_ended": (from..current).collect::<Vec<_>>(),
-                }));
+                })));
             }
         }
-        self.bot_observe_boot(hold).map_err(|error| {
+        let booted = self.bot_observe_boot(hold).map_err(|error| {
             conflict(
                 "bot_pause_manual_hold_required",
                 format!(
@@ -1333,7 +1318,41 @@ impl Service {
                     error.message
                 ),
             )
-        })
+        })?;
+        Ok(HoldEvidence::Observed(booted))
+    }
+
+    /// 保留の元の実行の、今の Service での様子。サービスの PC の世代に証拠のないものがあれば `None`。別の端末の世代は、
+    /// 手元の ssh が終わっていなければ断る。
+    fn bot_observe_current(&self, hold: &Item) -> Result<Option<CurrentRuns>, ApiError> {
+        let mut now = CurrentRuns::default();
+        let Some(port) = self.bot_port() else {
+            return Ok(Some(now));
+        };
+        let run = &hold.reference;
+        now.known = port.known().iter().any(|(r, _, _)| r.execution_id == *run);
+        if !now.known {
+            return Ok(Some(now));
+        }
+        // 読む順は、世代が先。あとから起こした世代は、下の確認で証拠がないと分かるか、確認の対象に入らない。
+        let far = port.outside_generations(run);
+        let deadline = Instant::now() + STOP_DEADLINE;
+        let probe = self.bot_probe(Some(&port), run, hold.origin_generation, deadline);
+        if matches!(probe, Probe::Unproven { .. }) {
+            return Ok(None);
+        }
+        if far.iter().any(|g| !g.owner_confirmed && !g.ssh_ended) {
+            return Err(conflict(
+                "bot_pause_manual_hold_required",
+                format!(
+                    "別の端末で動かした実行 {run} の、手元の ssh が終わったことを確かめられない。会話を終わらせて\
+                     から、接続先で終わりを確かめる"
+                ),
+            ));
+        }
+        now.outside = !far.is_empty();
+        now.generations = far.iter().map(|g| g.execution_generation).collect();
+        Ok(Some(now))
     }
 
     /// ホスト OS 再起動後の手動照合（観測は信頼済みの口だけ）。条件がそろわなければ失敗して保留を維持する。
@@ -1534,14 +1553,20 @@ impl Service {
                 scope,
                 outcome,
             } = fact;
-            match outcome {
-                Probe::Proven => {
+            let outside = matches!(outcome, Probe::Outside);
+            let left = match outcome {
+                Probe::Proven => None,
+                Probe::Outside => Some((OUTSIDE_CODE, OUTSIDE_RUN.to_string())),
+                Probe::Unproven { code, detail } => Some((code, detail)),
+            };
+            match left {
+                None => {
                     if let Some(id) = open_item_id(&state, ItemKind::Execution, &reference, stop) {
                         machine::resolve_item(&mut state, &id);
                     }
                 }
-                Probe::Unproven { code, detail } => {
-                    machine::add_item(
+                Some((code, detail)) => {
+                    let id = machine::add_item(
                         &mut state,
                         Item {
                             id: String::new(),
@@ -1553,9 +1578,15 @@ impl Service {
                             detail,
                             reference,
                             service_boot: Some(self.bot_boot_generation()),
+                            outside,
                             created_at: now,
                         },
                     );
+                    if let Some(item) = state.items.iter_mut().find(|i| i.id == id)
+                        && item.service_boot == Some(self.bot_boot_generation())
+                    {
+                        item.outside = outside;
+                    }
                 }
             }
         }
@@ -1596,10 +1627,11 @@ impl Service {
             (!prior.verdicts.is_empty()).then_some(PriorBootsSeen { ended, unknown });
         for (boot, verdict) in &prior.verdicts {
             let reference = format!("{PRIOR_BOOT}{boot}");
+            let outside = matches!(verdict, Some(Verdict::Outside { .. }));
             let (code, detail) = match verdict {
                 Some(Verdict::Alive(why)) => ("bot_pause_prior_boot_alive", why.clone()),
                 Some(Verdict::Unverified(why)) => ("bot_pause_prior_boot_unverified", why.clone()),
-                Some(Verdict::Outside(runs)) => (
+                Some(Verdict::Outside { runs, .. }) => (
                     "bot_pause_prior_boot_unverified",
                     format!(
                         "別の端末（ssh）で動かした bot の実行が、接続先で終わったかを確かめられない: {}",
@@ -1620,6 +1652,7 @@ impl Service {
                     detail: detail.clone(),
                     reference,
                     service_boot: Some(*boot),
+                    outside,
                     created_at: now,
                 },
             );
@@ -1627,6 +1660,8 @@ impl Service {
             if let Some(item) = state.items.iter_mut().find(|i| i.id == id) {
                 item.code = code.into();
                 item.detail = detail.clone();
+                // サービスの PC の実行が残っていた項目は、あとから別の端末だけの項目にしない。
+                item.outside &= outside;
             }
         }
         // 前の Service の実行の項目。停止の途中で再起動すると、今の停止ポートには登録がなく、証拠が出ない。その番号から
@@ -1642,7 +1677,8 @@ impl Service {
             .iter()
             .filter(|i| i.kind == ItemKind::Execution && i.status == ItemStatus::Open)
             .filter(|i| match (prior_boot(&i.reference), i.service_boot) {
-                (Some(boot), _) => prior.ended(boot),
+                // 別の端末だけの項目が、出所の分からない起動に戻ったのは、所有者が全部確かめたとき。
+                (Some(boot), _) => prior.outside(boot).is_empty() && prior.only_outside(i, boot),
                 (None, Some(from)) => {
                     from < current
                         && !known.contains(&i.reference)
@@ -1714,20 +1750,33 @@ impl Service {
                         .into(),
             };
         }
+        let outside = port.outside_generations(execution);
+        let mut left = Probe::Proven;
         for (registered, _, digest) in generations {
+            let generation = registered.execution_generation;
+            let far = outside
+                .iter()
+                .find(|g| g.execution_generation == generation);
+            // 所有者が接続先で確かめた世代は、もう聞かない。証拠とは別の扱いで、監査にもそう残してある。
+            if far.is_some_and(|g| g.owner_confirmed) {
+                continue;
+            }
             let probe = self.bot_probe_generation(
                 port,
                 execution,
                 stop,
                 deadline,
-                (registered.execution_generation, registered.service_boot),
+                (generation, registered.service_boot),
                 digest,
             );
-            if matches!(probe, Probe::Unproven { .. }) {
-                return probe;
+            match probe {
+                Probe::Proven => {}
+                _ if far.is_some() => left = Probe::Outside,
+                // サービスの PC の実行が残っていれば、そちらの理由を出す。
+                _ => return probe,
             }
         }
-        Probe::Proven
+        left
     }
 
     /// 実行ごとの cgroup を使っていない理由（分かっていれば）。
@@ -1761,15 +1810,6 @@ impl Service {
             Ok(evidence) if evidence.proves_no_write() => Probe::Proven,
             // 終了は観測したが、実行単位の監督能力がない配備。プロセス全体の子孫走査だけでは、書込み可能な
             // 引き渡しを許さない。
-            Ok(evidence)
-                if evidence.supervision_unverified() && self.bot_ran_outside(execution) =>
-            {
-                Probe::Unproven {
-                    code: "bot_pause_supervision_unsupported",
-                    detail: "別の端末（ssh）で動かした実行は、接続先で終わったかを確かめられない"
-                        .into(),
-                }
-            }
             Ok(evidence) if evidence.supervision_unverified() => Probe::Unproven {
                 code: "bot_pause_supervision_unsupported",
                 detail: format!(
@@ -1915,12 +1955,17 @@ impl Service {
         let (mut state, current) = self.bot_read().map_err(internal)?;
         let now = self.clock.now();
         let label = actor.label();
+        let outside = port
+            .outside_generations(&execution)
+            .iter()
+            .any(|g| g.execution_generation == exec_generation);
         let (code, detail, proven) = match &result {
             Ok(evidence) if terminate && evidence.proves_no_write() => (
                 "bot_pause_process_terminated",
                 "実終了と回収を監督者が観測した".to_string(),
                 true,
             ),
+            Ok(_) if terminate && outside => (OUTSIDE_CODE, OUTSIDE_RUN.into(), false),
             Ok(evidence) if terminate && evidence.supervision_unverified() => (
                 "bot_pause_supervision_unsupported",
                 format!(
@@ -1970,6 +2015,8 @@ impl Service {
                         detail: detail.clone(),
                         reference: execution.clone(),
                         service_boot: Some(registered.0.service_boot),
+                        // ほかの世代は見ていない。次の確認で決める。
+                        outside: false,
                         created_at: now,
                     },
                 );
@@ -2235,9 +2282,49 @@ enum Fact {
 }
 
 enum Probe {
+    /// 証拠がそろった（所有者が確かめた、別の端末の世代は除く）。
     Proven,
-    Unproven { code: &'static str, detail: String },
+    /// 残っているのは、接続先で終わったかを確かめられない、別の端末の世代だけ。
+    Outside,
+    Unproven {
+        code: &'static str,
+        detail: String,
+    },
 }
+
+/// 保留を解除してよい根拠。
+enum HoldEvidence {
+    /// Deck が観測した。
+    Observed(serde_json::Value),
+    /// 別の端末の実行 `runs` が接続先で終わったことを、所有者が確かめた。`generations` は、そのうち今の起動のもの。
+    Owner {
+        runs: Vec<String>,
+        generations: Vec<u64>,
+    },
+}
+
+impl HoldEvidence {
+    fn audit(&self) -> serde_json::Value {
+        match self {
+            HoldEvidence::Observed(observed) => observed.clone(),
+            HoldEvidence::Owner { runs, generations } => {
+                json!({"owner_confirmed_outside": runs, "execution_generations": generations})
+            }
+        }
+    }
+}
+
+/// 1つの実行の、今の Service での様子（[`Service::bot_observe_current`]）。
+#[derive(Default)]
+struct CurrentRuns {
+    known: bool,
+    /// 別の端末で動かした世代がある。
+    outside: bool,
+    generations: Vec<u64>,
+}
+
+const OUTSIDE_CODE: &str = "bot_pause_supervision_unsupported";
+const OUTSIDE_RUN: &str = "別の端末（ssh）で動かした実行は、接続先で終わったかを確かめられない";
 
 fn open_item_id(state: &BotState, kind: ItemKind, reference: &str, stop: u64) -> Option<String> {
     state

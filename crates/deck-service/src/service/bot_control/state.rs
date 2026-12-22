@@ -85,6 +85,9 @@ pub(crate) struct Item {
     /// 実行の起動世代（`bot_service_boots` と結ぶ）。
     #[serde(default)]
     pub service_boot: Option<u64>,
+    /// 残っているのが別の端末（ssh）で動かした実行だけで、サービスの PC の実行ではない。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
     pub created_at: Timestamp,
 }
 

@@ -652,6 +652,7 @@ pub(crate) fn add_persistent_exclusion(
             detail: detail.into(),
             reference: reference.into(),
             service_boot: None,
+            outside: false,
             created_at: ctx.now,
         },
     );
@@ -864,6 +865,7 @@ mod tests {
             detail: "証拠が足りない".into(),
             reference: reference.into(),
             service_boot: None,
+            outside: false,
             created_at: at(0),
         }
     }

@@ -12,10 +12,10 @@ use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, 
 
 use crate::{
     AgentError, AgentRuntime, CliChild, CliInput, CliLauncher, CliReader, CliWriter,
-    ExecutorSession, ExitProof, ImageInput, LaunchSpec, Observation, PermissionDecision,
-    ProcessCliLauncher, ProcessExit, Registration, SessionOutput, StartFrom, StartedBy,
-    StartedSession, StopError, StopPort, Supervision, Supervisor, WRITE_LIMIT, input::InputThread,
-    scope_digest, stop_port::NEVER_LAUNCHED,
+    ExecutorSession, ExitProof, ImageInput, LaunchSpec, Observation, OutsideNote,
+    PermissionDecision, ProcessCliLauncher, ProcessExit, Registration, SessionOutput, StartFrom,
+    StartedBy, StartedSession, StopError, StopPort, Supervision, Supervisor, WRITE_LIMIT,
+    input::InputThread, scope_digest, stop_port::NEVER_LAUNCHED,
 };
 
 /// 終わらせるときに、stdin を閉じてから kill するまで待つ時間。
@@ -141,6 +141,19 @@ where
         Ok(value)
     }
 
+    /// 別の端末の実行を起こさなかったと確定したので、起こす前に残した記録を外す。外せなければ、起動し直したあとに
+    /// 未確認と数えるだけなので、起動の失敗の理由は変えない。
+    fn never_launched(&self, spec: &LaunchSpec, id: &SessionId, generation: Option<u64>) {
+        let (Some(port), Some(generation)) = (&self.stop_port, generation) else {
+            return;
+        };
+        if spec.remote.is_some()
+            && let Err(error) = port.record_outside(&id.0, generation, OutsideNote::NeverLaunched)
+        {
+            eprintln!("deck-agent: {id} を起こさなかったことを記録できない: {error:?}");
+        }
+    }
+
     /// 子を終わらせて回収する。直接の子の回収に加え、プロセスグループの全員が消えたことまで確かめた
     /// 結果（実終了の証明）も返す。確かめられなかったときは `None`。
     fn shutdown(&self, handle: Handle<L::Writer>) -> (Result<(), AgentError>, Option<ExitProof>) {
@@ -212,15 +225,18 @@ where
                 let reservation = port
                     .reserve_for(&id.0, &digest, spec.started_by, spec.bot_work)
                     .map_err(Refusal::from)?;
+                let generation = reservation.execution_generation();
                 if spec.remote.is_some() {
                     // 接続先で終わったかは、サービスを起動し直しても分からない。起こす前に残す。
                     let bot = spec.started_by == StartedBy::Bot || spec.bot_work;
-                    port.record_outside(&id.0, bot).map_err(Refusal::from)?;
+                    port.record_outside(&id.0, generation, OutsideNote::Runs { bot })
+                        .map_err(Refusal::from)?;
                 }
                 let gate = Arc::new(GatedSupervisor {
                     slot: Mutex::new(Slot::Waiting),
                     events: self.events.clone(),
                     grace: self.close_grace,
+                    outside: spec.remote.is_some(),
                 });
                 let registration = Registration {
                     execution_id: id.0.clone(),
@@ -232,8 +248,11 @@ where
                     supervisor: Arc::clone(&gate) as Arc<dyn Supervisor>,
                 };
                 // 子はまだいない。登録できなければ何も起動せずに断る。
-                let registered = reservation.activate(registration).map_err(Refusal::from)?;
-                (Some(gate), Some(registered.execution_generation))
+                if let Err(error) = reservation.activate(registration) {
+                    self.never_launched(&spec, &id, Some(generation));
+                    return Err(Refusal::from(error).into());
+                }
+                (Some(gate), Some(generation))
             }
             None => (None, None),
         };
@@ -247,8 +266,8 @@ where
         let (pid, child, input, stdout, machine) = {
             // ゲートのロックを持ったまま、フェンスの確認と起動を行う（停止の要求はこのロックを待つ）。
             let mut slot = gate.as_ref().map(|gate| lock(&gate.slot));
-            if let (Some(slot), Some(port)) = (slot.as_mut(), &self.stop_port) {
-                let refuse = if !matches!(**slot, Slot::Waiting) {
+            if let (Some(held), Some(port)) = (slot.as_mut(), &self.stop_port) {
+                let refuse = if !matches!(**held, Slot::Waiting) {
                     // 停止の要求が、子を起こす前に先に取り消した。
                     Some(Refusal::Fenced)
                 } else if port.is_fenced() {
@@ -258,10 +277,12 @@ where
                 };
                 if let Some(refusal) = refuse {
                     // 子は起こしていない。起動しなかったことで確定して外す。
-                    **slot = Slot::Cancelled;
+                    **held = Slot::Cancelled;
                     if let Some(generation) = generation {
                         port.retire(&id.0, generation, NEVER_LAUNCHED);
                     }
+                    drop(slot);
+                    self.never_launched(&spec, &id, generation);
                     return Err(refusal.into());
                 }
             }
@@ -345,6 +366,7 @@ where
                     (pid, child, input, stdout, machine)
                 }
                 Err(error) => {
+                    let mut launched = true;
                     if let (Some(slot), Some(port)) = (slot.as_mut(), &self.stop_port) {
                         match &error {
                             // 子を起こしたあとの失敗は「起動しなかった」ではない。回収が確かめられたときだけ
@@ -369,12 +391,17 @@ where
                             }
                             // 子を一度も起こしていない。起動しなかったことで確定して外す。
                             _ => {
+                                launched = false;
                                 **slot = Slot::Cancelled;
                                 if let Some(generation) = generation {
                                     port.retire(&id.0, generation, NEVER_LAUNCHED);
                                 }
                             }
                         }
+                    }
+                    drop(slot);
+                    if !launched {
+                        self.never_launched(&spec, &id, generation);
                     }
                     return Err(error);
                 }
@@ -529,7 +556,7 @@ where
                 return Err(AgentError::NotOwned(session.clone()));
             }
             if handle.outside {
-                port.record_outside(&session.0, true)
+                port.record_outside(&session.0, generation, OutsideNote::Runs { bot: true })
                     .map_err(Refusal::from)?;
             }
         }
@@ -603,6 +630,8 @@ struct GatedSupervisor<W> {
     slot: Mutex<Slot<W>>,
     events: Sinks,
     grace: Duration,
+    /// 別の端末（ssh）で動かす。
+    outside: bool,
 }
 
 impl<W> GatedSupervisor<W> {
@@ -650,6 +679,15 @@ impl<W: CliWriter + 'static> Supervisor for GatedSupervisor<W> {
     fn end_leftovers(&self, after: Duration) -> bool {
         self.attached()
             .is_some_and(|child| child.end_leftovers(after))
+    }
+
+    fn outside(&self) -> Option<bool> {
+        let ended = || match &*lock(&self.slot) {
+            Slot::Attached(child) => matches!(lock(&child.child).try_wait(), Ok(Some(_))),
+            Slot::Cancelled | Slot::Settled(_) => true,
+            Slot::Waiting | Slot::Unsettled => false,
+        };
+        self.outside.then(ended)
     }
 }
 
@@ -932,6 +970,7 @@ mod gate_tests {
             slot: Mutex::new(Slot::Waiting),
             events: Sinks { events, spans },
             grace: Duration::from_millis(10),
+            outside: false,
         }
     }
 
@@ -1123,11 +1162,29 @@ mod gate_tests {
             assert_eq!(before.supervision, crate::Supervision::ProcessWide);
             assert!(!before.proves_no_write());
             assert!(!ask(&c.port, crate::StopOp::Terminate).proves_no_write());
+            let ssh_ended = |c: &Cells| c.port.outside_generations("s1")[0].ssh_ended;
+            assert!(ssh_ended(&c), "終了を頼んで回収した");
             let _ = c.runtime.close(&SessionId("s1".into()));
             // 手元の ssh は終わって回収した。それでも未確認のまま残る。
             let after = ask(&c.port, crate::StopOp::CapabilityCheck);
             assert!(!after.proves_no_write(), "cell={cells}: {after:?}");
             assert_eq!(c.port.unproven().len(), 1, "cell={cells}");
+            // 所有者が確かめたことも証拠にしない。あとから起こした世代には及ばない。
+            c.port.confirm_outside("s1", &[1, 2]);
+            assert!(!ask(&c.port, crate::StopOp::CapabilityCheck).proves_no_write());
+            c.runtime.start(c.spec.clone()).unwrap();
+            c.port.confirm_outside("s1", &[1, 2]);
+            let mut now = c.port.outside_generations("s1");
+            now.sort_by_key(|g| g.execution_generation);
+            let seen: Vec<_> = now
+                .iter()
+                .map(|g| (g.execution_generation, g.ssh_ended, g.owner_confirmed))
+                .collect();
+            assert_eq!(seen, [(1, true, true), (2, false, false)], "cell={cells}");
+            // サービスの PC の実行には印が付かない。
+            let mut local = self::cells();
+            local.runtime.start(local.spec.clone()).unwrap();
+            assert!(local.port.outside_generations("s1").is_empty());
         }
     }
 
@@ -1218,17 +1275,44 @@ mod gate_tests {
     fn a_remote_run_is_recorded_before_it_starts() {
         let (mut c, ran) = remote(true);
         c.spec.started_by = StartedBy::Manual;
-        let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
-        c.port.set_outside_record(|_, _| Err("書けない".into()));
+        let seen: Arc<Mutex<Vec<(String, u64, OutsideNote)>>> = Arc::default();
+        c.port.set_outside_record(|_, _, _| Err("書けない".into()));
         assert!(c.runtime.start(c.spec.clone()).is_err());
         assert!(!ran.exists() && c.port.unproven().is_empty());
         let notes = Arc::clone(&seen);
-        c.port.set_outside_record(move |id, bot| {
-            lock(&notes).push((id.into(), bot));
+        c.port.set_outside_record(move |id, generation, note| {
+            lock(&notes).push((id.into(), generation, note));
             Ok(())
         });
         c.runtime.start(c.spec.clone()).unwrap();
         c.runtime.mark_bot_work(&SessionId("s1".into())).unwrap();
-        assert_eq!(*lock(&seen), [("s1".into(), false), ("s1".into(), true)]);
+        let runs = |bot| ("s1".to_string(), 2, OutsideNote::Runs { bot });
+        assert_eq!(*lock(&seen), [runs(false), runs(true)]);
+        // 起こさなかったと確定したら、その世代だけを外す（停止が先に来た・起こす直前に閉じた・ssh がない）。
+        for how in 0..3 {
+            let (mut c, _) = remote(true);
+            let port = c.port.clone();
+            match how {
+                0 => {
+                    c.runtime.before_gate = Some(Arc::new(move || {
+                        ask(&port, crate::StopOp::Terminate);
+                    }))
+                }
+                1 => c.runtime.before_gate = Some(Arc::new(move || port.set_fence(true))),
+                _ => c.runtime.launcher.ssh_program = "/no/such/ssh".into(),
+            }
+            let seen: Arc<Mutex<Vec<(u64, OutsideNote)>>> = Arc::default();
+            let notes = Arc::clone(&seen);
+            c.port.set_outside_record(move |_, generation, note| {
+                lock(&notes).push((generation, note));
+                Ok(())
+            });
+            assert!(c.runtime.start(c.spec.clone()).is_err());
+            let expected = [
+                (1, OutsideNote::Runs { bot: true }),
+                (1, OutsideNote::NeverLaunched),
+            ];
+            assert_eq!(*lock(&seen), expected, "{how}");
+        }
     }
 }

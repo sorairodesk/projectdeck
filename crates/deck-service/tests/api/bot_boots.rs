@@ -1,11 +1,11 @@
 //! #773：Service の再起動をまたぐ停止の確認（起動の記録、前の Service の実行の判定、保留の解除）。
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 
 use deck_agent::{
-    ExecMode, FakeSupervisor, ProcessState, Registration, ServiceProcess, StartedBy, StopPort,
-    Supervision, TreeState, scope_digest,
+    ExecMode, FakeSupervisor, OutsideNote, ProcessState, Registration, ServiceProcess, StartedBy,
+    StopPort, Supervision, TreeState, scope_digest,
 };
 use deck_service::{HostObserver, RunSetup};
 use deck_store::{BotControlCommit, BotControlStore, BotTable, boot_id};
@@ -516,14 +516,55 @@ async fn an_abandoned_adoption_stops_counting_after_eight_days_without_a_write()
     }
 }
 
-/// 別の端末（ssh）で動かした実行を、本物の起動役と同じ順で残す。手元の ssh は終わっている。
-fn run_outside(port: &StopPort, id: &str, by: StartedBy) {
-    port.record_outside(id, by == StartedBy::Bot).unwrap();
-    port.register(Registration {
-        supervision: Supervision::ProcessWide,
-        ..run_of(id, by, FakeSupervisor::exited())
-    })
+/// 別の端末の実行の監督者。本物と同じく、手元の ssh が終わっても `Alive` を返し続ける。
+struct Far(AtomicBool);
+
+impl deck_agent::Supervisor for Far {
+    fn interrupt(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn terminate_and_reap(&self) -> Result<(), String> {
+        self.0.store(true, Ordering::SeqCst);
+        Err("子孫まで止められたかを確かめられない".into())
+    }
+    fn observe(&self) -> deck_agent::Observation {
+        deck_agent::Observation::Alive
+    }
+    fn outside(&self) -> Option<bool> {
+        Some(self.0.load(Ordering::SeqCst))
+    }
+}
+
+/// 別の端末（ssh）で動かす実行を、本物の起動役と同じ順で残す。
+fn run_ssh(port: &StopPort, id: &str, by: StartedBy, ended: bool) -> Arc<Far> {
+    let bot = by == StartedBy::Bot;
+    let digest = scope_digest(&["/work", id]);
+    let reserved = port.reserve(id, &digest, by).unwrap();
+    port.record_outside(
+        id,
+        reserved.execution_generation(),
+        OutsideNote::Runs { bot },
+    )
     .unwrap();
+    let ssh = Arc::new(Far(AtomicBool::new(ended)));
+    reserved
+        .activate(Registration {
+            supervision: Supervision::ProcessWide,
+            supervisor: ssh.clone(),
+            ..run_of(id, by, FakeSupervisor::alive())
+        })
+        .unwrap();
+    ssh
+}
+
+/// 手元の ssh がもう終わった、別の端末の実行。
+fn run_outside(port: &StopPort, id: &str, by: StartedBy) {
+    run_ssh(port, id, by, true);
+}
+
+/// 今の起動で動かした、別の端末の実行の項目。
+fn far() -> (String, String) {
+    ("bot_pause_supervision_unsupported".into(), "far".into())
 }
 
 /// 別の端末の bot の実行が接続先で終わったかは、再起動のあとに手元の cgroup が空でも、ホストが再起動しても分からない。
@@ -587,15 +628,251 @@ async fn only_the_local_runs_are_resolved_by_a_restart_in_the_middle_of_a_pause(
     let tree = root("/a.service", 10);
     now.show(ProcessState::Ended, &tree, TreeState::Gone);
     let (h, _port) = place.start(&now);
-    let far = (
-        "bot_pause_supervision_unsupported".to_string(),
-        "far".to_string(),
-    );
-    assert_eq!(left(&h), [far, unverified(1)]);
+    assert_eq!(left(&h), [far(), unverified(1)]);
     cancel_bot_pause(&h);
     resolve_bot_holds(&h).unwrap();
     pause_bot(&h);
     assert_eq!(left(&h), []);
+}
+
+/// 所有者の確認で外れた保護の監査。証明とは別の名前で残る。
+fn confirmed(place: &Place) -> serde_json::Value {
+    let released = place.audits("local_hold_released").pop().unwrap();
+    let observed = &released["observed"];
+    assert_eq!(observed["owner_confirmed_outside"][0], "far");
+    assert!(observed.get("stop_evidence").is_none(), "{observed}");
+    assert_eq!(released["evidence_ref"], "実行の終わりを見た");
+    observed.clone()
+}
+
+/// 別の端末の実行で残った保護は、サービスを起動し直さなくても、所有者が接続先で確かめて解除できる。確かめた世代は、
+/// 同じ起動の次の停止でも、起動し直したあとでも聞き直さない。
+#[tokio::test]
+async fn the_owner_clears_a_remote_run_without_restarting_the_service() {
+    let place = Place::new();
+    {
+        let (h, port) = place.start(&host("b1", ExecMode::Off, "/a.service", 10));
+        run_outside(&port, "far", StartedBy::Bot);
+        pause_bot(&h);
+        assert_eq!(left(&h), [far()]);
+        cancel_bot_pause(&h);
+        assert_eq!(h.service.bot_status().unwrap().exclusions.len(), 1);
+        resolve_bot_holds(&h).unwrap();
+        assert!(h.service.bot_status().unwrap().exclusions.is_empty());
+        assert_eq!(confirmed(&place)["execution_generations"][0], 1);
+        pause_bot(&h);
+        assert_eq!(left(&h), []);
+    }
+    let (h, _port) = place.start(&host("b2", ExecMode::Off, "/a.service", 20));
+    assert_eq!(left(&h), []);
+    assert!(place.record(1).get("outside_runs").is_none());
+}
+
+/// 起動し直したあとに利用者が同じ会話を起こし直しても、それを終えれば、前の分と一緒に確かめて解除できる。
+#[tokio::test]
+async fn the_owner_clears_a_remote_run_after_the_conversation_was_started_again() {
+    let place = Place::new();
+    {
+        let (h, port) = place.start(&host("b1", ExecMode::Ready, "/a.service", 10));
+        run_outside(&port, "far", StartedBy::Bot);
+        pause_bot(&h);
+        cancel_bot_pause(&h);
+    }
+    let now = host("b1", ExecMode::Ready, "/a.service", 20);
+    now.show(
+        ProcessState::Ended,
+        &root("/a.service", 10),
+        TreeState::Gone,
+    );
+    let (h, port) = place.start(&now);
+    let ssh = run_ssh(&port, "far", StartedBy::Manual, false);
+    assert!(resolve_bot_holds(&h).is_err());
+    ssh.0.store(true, Ordering::SeqCst);
+    resolve_bot_holds(&h).unwrap();
+    assert!(h.service.bot_status().unwrap().exclusions.is_empty());
+    confirmed(&place);
+    pause_bot(&h);
+    assert_eq!(left(&h), []);
+    for boot in [1, 2] {
+        assert!(place.record(boot).get("outside_runs").is_none());
+    }
+}
+
+/// 手元の ssh がまだ動いている世代があれば、所有者の確認でも解除しない。
+#[tokio::test]
+async fn a_remote_run_is_not_cleared_while_its_ssh_is_running() {
+    let place = Place::new();
+    let (h, port) = place.start(&host("b1", ExecMode::Ready, "/a.service", 10));
+    run_outside(&port, "far", StartedBy::Bot);
+    let ssh = run_ssh(&port, "far", StartedBy::Bot, false);
+    pause_bot(&h);
+    assert_eq!(left(&h), [far()]);
+    cancel_bot_pause(&h);
+    let refused = resolve_bot_holds(&h).unwrap_err();
+    assert!(
+        refused.message.contains("手元の ssh"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(h.service.bot_status().unwrap().exclusions.len(), 1);
+    assert!(place.audits("local_hold_released").is_empty());
+    // 断られた確認は、終わっていた世代にも効かない。
+    pause_bot(&h);
+    assert_eq!(left(&h).len(), 2);
+    cancel_bot_pause(&h);
+    ssh.0.store(true, Ordering::SeqCst);
+    resolve_bot_holds(&h).unwrap();
+    pause_bot(&h);
+    assert_eq!(left(&h), []);
+}
+
+/// 確認が効くのは、そのとき存在した世代だけ。あとから起こした世代は、同じ起動でも、起動し直したあとでも未確認になる。
+#[tokio::test]
+async fn a_remote_run_started_after_the_confirmation_is_unconfirmed_again() {
+    let place = Place::new();
+    {
+        let (h, port) = place.start(&host("b1", ExecMode::Ready, "/a.service", 10));
+        run_outside(&port, "far", StartedBy::Bot);
+        pause_bot(&h);
+        cancel_bot_pause(&h);
+        resolve_bot_holds(&h).unwrap();
+        run_outside(&port, "far", StartedBy::Bot);
+        pause_bot(&h);
+        assert_eq!(left(&h), [far()]);
+        cancel_bot_pause(&h);
+    }
+    let now = host("b2", ExecMode::Ready, "/a.service", 20);
+    let (h, _port) = place.start(&now);
+    pause_bot(&h);
+    assert!(left(&h).contains(&unverified(1)));
+}
+
+/// 同じ会話に、サービスの PC で動いたままの世代があれば、別の端末の世代を確かめても解除しない。
+#[tokio::test]
+async fn confirming_the_remote_side_never_covers_a_local_run() {
+    let place = Place::new();
+    let (h, port) = place.start(&host("b1", ExecMode::Ready, "/a.service", 10));
+    let near = FakeSupervisor::alive();
+    port.register(run_of("far", StartedBy::Bot, near.clone()))
+        .unwrap();
+    run_outside(&port, "far", StartedBy::Bot);
+    pause_bot(&h);
+    let shown = left(&h);
+    assert_eq!(shown[0].0, "bot_pause_stop_evidence_timeout");
+    cancel_bot_pause(&h);
+    assert!(resolve_bot_holds(&h).is_err());
+    near.set_observation(deck_agent::Observation::ExitedAndReaped(
+        deck_agent::FAKE_PROOF,
+    ));
+    resolve_bot_holds(&h).unwrap();
+    confirmed(&place);
+}
+
+/// PC の名前が変わって起動し直しても、別の端末の bot の実行の記録は見落とさない。
+#[tokio::test]
+async fn a_remote_run_survives_a_change_of_the_host_name() {
+    for paused_before in [false, true] {
+        let place = Place::new();
+        {
+            let (h, port) = place.start(&host("b1", ExecMode::Ready, "/a.service", 10));
+            run_outside(&port, "far", StartedBy::Bot);
+            if paused_before {
+                pause_bot(&h);
+                assert_eq!(left(&h), [far()]);
+            }
+        }
+        rename_host(&place, 1);
+        let (h, _port) = place.start(&host("b2", ExecMode::Ready, "/a.service", 20));
+        if !paused_before {
+            pause_bot(&h);
+        }
+        assert!(left(&h).contains(&unverified(1)), "{paused_before}");
+        let shown = h.service.bot_status().unwrap();
+        assert_eq!(shown.prior_boots.unwrap().unknown, 1);
+        cancel_bot_pause(&h);
+        resolve_bot_holds(&h).unwrap();
+        assert!(h.service.bot_status().unwrap().exclusions.is_empty());
+        pause_bot(&h);
+        assert_eq!(left(&h), []);
+    }
+}
+
+/// 手元の実行で残った保護は、同じ起動に別の端末の実行があっても、PC の名前が変われば所有者の確認では外せない。
+#[tokio::test]
+async fn a_local_hold_of_an_unknown_boot_is_not_cleared_through_a_remote_run() {
+    let place = Place::new();
+    {
+        let (h, port) = place.start(&host("b1", ExecMode::Ready, "/a.service", 10));
+        port.register(run_of("near", StartedBy::Bot, FakeSupervisor::alive()))
+            .unwrap();
+        pause_bot(&h);
+        cancel_bot_pause(&h);
+        run_outside(&port, "far", StartedBy::Bot);
+    }
+    rename_host(&place, 1);
+    let (h, _port) = place.start(&host("b2", ExecMode::Ready, "/a.service", 20));
+    assert!(resolve_bot_holds(&h).is_err());
+    assert_eq!(h.service.bot_status().unwrap().exclusions.len(), 1);
+}
+
+/// 起動の記録を、名前の違う PC のものにする。
+fn rename_host(place: &Place, boot: u64) {
+    let seen = place
+        .store()
+        .bot_doc(BotTable::ServiceBoots, &boot_id(boot));
+    let seen = seen.unwrap().unwrap();
+    let mut record: serde_json::Value = serde_json::from_str(&seen).unwrap();
+    record["host_id"] = "host-0".into();
+    let commit = BotControlCommit {
+        at: at(T0),
+        expected_revision: 0,
+        control: None,
+        audit: vec![],
+        docs: vec![],
+        remove: vec![],
+        boots: vec![deck_store::BootRewrite {
+            boot,
+            seen,
+            body: record.to_string(),
+            newest_only: false,
+        }],
+    };
+    place.store().bot_control_commit(&commit).unwrap();
+}
+
+fn remote_spec(cwd: &str) -> deck_agent::LaunchSpec {
+    let mut spec = deck_agent::LaunchSpec::work(cwd);
+    spec.remote = Some(deck_agent::RemoteHost {
+        host: HostId("mac".into()),
+        ssh: "user@mac".into(),
+        keys: deck_agent::SshKeys::default(),
+        program: "/opt/claude".into(),
+    });
+    spec
+}
+
+/// ssh を起こせなかった実行は、起動し直したあとの停止を妨げない。
+#[tokio::test]
+async fn a_remote_run_that_never_launched_leaves_nothing_behind() {
+    use deck_agent::AgentRuntime as _;
+    let place = Place::new();
+    let setup = |pid| host("b1", ExecMode::Off, "/a.service", pid);
+    {
+        let (_h, port) = place.start(&setup(10));
+        let mut launcher = deck_agent::ProcessCliLauncher::default();
+        launcher.ssh_program = "/no/such/ssh".into();
+        let mut runtime = deck_agent::ClaudeRuntime::new(launcher, HostId("h".into()))
+            .with_stop_port(port.clone());
+        let mut spec = remote_spec("/remote/work");
+        spec.session_id = Some(SessionId("far".into()));
+        assert!(runtime.start(spec.clone()).is_err());
+        assert!(port.unproven().is_empty());
+        assert!(place.record(1).get("outside_runs").is_none());
+        // 同じ会話のほかの起動は残す。
+        run_outside(&port, "far", StartedBy::Bot);
+        assert!(runtime.start(spec).is_err());
+        assert_eq!(place.record(1)["outside_runs"]["far"]["2"], true);
+    }
 }
 
 /// 残りを終える頼みを数える監督者。

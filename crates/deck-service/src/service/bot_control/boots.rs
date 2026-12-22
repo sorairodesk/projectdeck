@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use deck_agent::{ExecMode, ProcessState, TreeState};
+use deck_agent::{ExecMode, OutsideNote, ProcessState, TreeState};
 use deck_api::{SessionId, Timestamp};
 use deck_store::{BootRewrite, BotTable, StoreError};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use super::machine::Audit;
 use super::ops::random_hex;
 use super::ports::HostObserver;
+use super::state::Item;
 use crate::service::{Service, lock};
 
 /// 前の起動の実行を表す項目の参照の前半。後ろに起動の番号が付く。停止ポートへは照会しない。
@@ -58,9 +59,10 @@ pub(super) struct BootRecord {
     /// この起動の実行が残っていないと確かめた。次からは見ない。
     #[serde(default)]
     pub exec_cleared: bool,
-    /// 別の端末（ssh）で動かした実行と、bot の実行か。接続先のことは、ここから観測しても分からない。
+    /// 別の端末（ssh）で動かした実行の世代と、bot の実行か。接続先のことは、ここから観測しても分からない。起こさなかった
+    /// と確定した世代と、所有者が接続先で終わりを確かめた世代は外す。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub outside_runs: BTreeMap<String, bool>,
+    pub outside_runs: BTreeMap<String, BTreeMap<u64, bool>>,
     /// あとの版が足した欄と `started_at`。書き直すときに落とさない。
     #[serde(flatten)]
     pub rest: Map<String, Value>,
@@ -92,6 +94,16 @@ impl BootRecord {
     fn body(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
     }
+
+    /// 別の端末の実行 `run` の世代のうち、`gone` に当たるものを外す。
+    fn drop_outside(&mut self, run: &str, gone: impl Fn(u64) -> bool) {
+        if let Some(generations) = self.outside_runs.get_mut(run) {
+            generations.retain(|generation, _| !gone(*generation));
+            if generations.is_empty() {
+                self.outside_runs.remove(run);
+            }
+        }
+    }
 }
 
 /// 前の起動の実行が終わったと言える根拠。
@@ -119,8 +131,12 @@ impl Ended {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Verdict {
     Ended(Ended),
-    /// このホストの実行は終わった。別の端末で動かした bot の実行が、接続先で終わったかは分からない。
-    Outside(Vec<String>),
+    /// 別の端末で動かした bot の実行（`runs`）が、接続先で終わったかは分からない。
+    Outside {
+        runs: Vec<String>,
+        /// その起動の、サービスの PC の実行は終わった。偽なら、出所が分からず確かめていない。
+        local_ended: bool,
+    },
     /// 残っている（残っていないと言えない）。
     Alive(String),
     /// 確かめる手段がない。
@@ -213,21 +229,28 @@ fn has(runs: &[String], run: &str) -> bool {
 impl PriorBoots {
     /// 実行 `run` が、`from` から今の1つ前までのどの起動にも残っていないか。記録が全部あることも要る。
     pub(super) fn run_ended(&self, run: &str, from: u64, current: u64) -> bool {
-        (from..current)
-            .all(|boot| self.ended(boot) || self.outside(boot).is_some_and(|runs| !has(runs, run)))
+        (from..current).all(|boot| match self.verdicts.get(&boot) {
+            Some(Some(Verdict::Outside { runs, local_ended })) => *local_ended && !has(runs, run),
+            _ => self.ended(boot),
+        })
     }
 
-    /// `run` が残っているかもしれないのは、別の端末だけか。
-    pub(super) fn run_only_outside(&self, run: &str, from: u64, current: u64) -> bool {
-        !self.run_ended(run, from, current)
-            && (from..current).all(|boot| self.ended(boot) || self.outside(boot).is_some())
-    }
-
-    /// 起動 `boot` の、接続先で終わったか分からない実行。ほかの理由で終わったと言えない起動では `None`。
-    pub(super) fn outside(&self, boot: u64) -> Option<&[String]> {
+    /// `hold` の元が起動 `boot` に残っているとしても、別の端末だけか。出所が分からない起動では、項目を作ったときに
+    /// 別の端末の実行だけだったものに限る（サービスの PC の実行の保留を、所有者の確認で外させない）。
+    pub(super) fn only_outside(&self, hold: &Item, boot: u64) -> bool {
         match self.verdicts.get(&boot) {
-            Some(Some(Verdict::Outside(runs))) => Some(runs),
-            _ => None,
+            Some(Some(Verdict::Outside { local_ended, .. })) => *local_ended || hold.outside,
+            // 記録に残る別の端末の実行がもうないのは、所有者が全部確かめたから。
+            Some(Some(Verdict::Unknown)) => hold.outside,
+            _ => self.ended(boot),
+        }
+    }
+
+    /// 起動 `boot` の、接続先で終わったか分からない実行。
+    pub(super) fn outside(&self, boot: u64) -> &[String] {
+        match self.verdicts.get(&boot) {
+            Some(Some(Verdict::Outside { runs, .. })) => runs,
+            _ => &[],
         }
     }
 
@@ -240,19 +263,25 @@ impl PriorBoots {
 
     /// 終わったと確かめた件数と、出所が分からない件数。
     pub(super) fn counts(&self) -> (u32, u32) {
-        let unknown = self
-            .verdicts
-            .values()
-            .filter(|v| **v == Some(Verdict::Unknown))
-            .count();
         let ended = self.verdicts.keys().filter(|b| self.ended(**b)).count();
-        (ended as u32, unknown as u32)
+        (ended as u32, self.unknown().len() as u32)
     }
 
     pub(super) fn unknown(&self) -> Vec<u64> {
         self.verdicts
             .iter()
-            .filter(|(_, v)| **v == Some(Verdict::Unknown))
+            .filter(|(_, v)| {
+                matches!(
+                    v,
+                    Some(
+                        Verdict::Unknown
+                            | Verdict::Outside {
+                                local_ended: false,
+                                ..
+                            }
+                    )
+                )
+            })
             .map(|(boot, _)| *boot)
             .collect()
     }
@@ -292,11 +321,37 @@ impl Service {
         self.bot_rewrite_boot(|record| record.exec_started = Some(true))
     }
 
-    /// 別の端末で動かす実行を、起こす前に残す。bot の実行だった印は消さない。
-    pub(super) fn bot_record_outside(&self, run: &str, bot: bool) -> Result<(), String> {
-        self.bot_rewrite_boot(|record| {
-            *record.outside_runs.entry(run.to_string()).or_default() |= bot;
+    /// 別の端末で動かす実行の世代を、起こす前に残す。bot の実行だった印は消さない。起こさなかったと確定した世代は外す。
+    pub(super) fn bot_record_outside(
+        &self,
+        run: &str,
+        generation: u64,
+        note: OutsideNote,
+    ) -> Result<(), String> {
+        self.bot_rewrite_boot(|record| match note {
+            OutsideNote::Runs { bot } => {
+                let generations = record.outside_runs.entry(run.to_string()).or_default();
+                *generations.entry(generation).or_default() |= bot;
+            }
+            OutsideNote::NeverLaunched => record.drop_outside(run, |g| g == generation),
         })
+    }
+
+    /// 今の起動の、別の端末で動かした実行 `run` の `generations` を、所有者が接続先で終わりを確かめたものとする。
+    /// 停止ポートの印は同じ起動の次の停止に、記録から外すのは起動し直したあとに効く。
+    pub(super) fn bot_confirm_outside_now(&self, run: &str, generations: &[u64]) {
+        if generations.is_empty() {
+            return;
+        }
+        if let Some(port) = self.bot_port() {
+            port.confirm_outside(run, generations);
+        }
+        let dropped =
+            self.bot_rewrite_boot(|record| record.drop_outside(run, |g| generations.contains(&g)));
+        // 書けなければ、起動し直したあとの停止でもう一度確認を求める。
+        if let Err(error) = dropped {
+            eprintln!("deck-service: 別の端末の実行の確認を残せない: {error}");
+        }
     }
 
     /// 前の起動の、別の端末で動かした実行（`run` がなければその起動の全部）を、所有者が接続先で終わりを確かめた
@@ -332,14 +387,6 @@ impl Service {
                 error.message
             );
         }
-    }
-
-    /// 今の起動で、別の端末で動かした実行か。
-    pub(super) fn bot_ran_outside(&self, run: &str) -> bool {
-        lock(&self.bot.record)
-            .as_ref()
-            .and_then(|(_, seen)| serde_json::from_str::<BootRecord>(seen).ok())
-            .is_some_and(|record| record.outside_runs.contains_key(run))
     }
 
     /// 今の起動の記録を書き直す。変わらなければ書かない。
@@ -392,18 +439,23 @@ impl Service {
                 continue;
             }
             let mut verdict = judge(&record, &now, host.as_ref());
-            if matches!(verdict, Verdict::Ended(_)) {
+            // 出所が分からない起動でも、接続先の実行は、この PC の名前や起動とは関係なく残り得る。
+            if matches!(verdict, Verdict::Ended(_) | Verdict::Unknown) {
                 let workers = lock(&self.dot_workers);
                 let outside: Vec<String> = record
                     .outside_runs
                     .iter()
-                    .filter(|(id, bot)| {
-                        **bot || workers.dot_of(&SessionId((*id).clone())).is_some()
+                    .filter(|(id, generations)| {
+                        generations.values().any(|bot| *bot)
+                            || workers.dot_of(&SessionId((*id).clone())).is_some()
                     })
                     .map(|(id, _)| id.clone())
                     .collect();
                 if !outside.is_empty() {
-                    verdict = Verdict::Outside(outside);
+                    verdict = Verdict::Outside {
+                        runs: outside,
+                        local_ended: matches!(verdict, Verdict::Ended(_)),
+                    };
                 }
             }
             if let Verdict::Ended(evidence) = verdict {
@@ -519,7 +571,7 @@ mod tests {
     fn kind(verdict: Verdict) -> &'static str {
         match verdict {
             Verdict::Ended(evidence) => evidence.as_str(),
-            Verdict::Outside(_) => "outside",
+            Verdict::Outside { .. } => "outside",
             Verdict::Alive(_) => "alive",
             Verdict::Unverified(_) => "unverified",
             Verdict::Unknown => "unknown",
@@ -618,6 +670,23 @@ mod tests {
                 assert_eq!(kind(judge(&unrecorded, &other, &host)), "unverified");
             }
         }
+    }
+
+    /// 別の端末の実行は、世代ごとに残して外す。
+    #[test]
+    fn runs_elsewhere_are_kept_and_dropped_by_generation() {
+        let mut saved = record("ready", "/a.service");
+        for (run, generation) in [("a", 1), ("a", 2), ("b", 1)] {
+            let runs = saved.outside_runs.entry(run.into()).or_default();
+            runs.insert(generation, true);
+        }
+        let mut read: BootRecord = serde_json::from_str(&saved.body()).unwrap();
+        assert_eq!(read, saved);
+        read.drop_outside("a", |g| g == 1);
+        assert_eq!(read.outside_runs["a"], BTreeMap::from([(2, true)]));
+        read.drop_outside("a", |g| g == 2);
+        read.drop_outside("b", |g| g == 2);
+        assert_eq!(read.outside_runs.keys().collect::<Vec<_>>(), ["b"]);
     }
 
     /// 知らない欄を、書き直しても落とさない。
