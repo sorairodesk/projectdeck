@@ -8,7 +8,7 @@
 /// 知らせの出どころ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeSource {
-    /// 「Deck からの自動の知らせ」（マージキューの結果、承認を頼んだ操作の結果）。
+    /// 「Deck からの自動の知らせ」（マージキューの結果、承認を頼んだ操作の結果、Deck が閉じた承認待ち）。
     Auto,
     /// 「Deck からの作業の知らせ」（作業セッションのターンの終わり、失敗、判断待ち）。
     Worker,
@@ -134,7 +134,38 @@ fn after_first_line(text: &str) -> &str {
     text.split_once('\n').map_or("", |(_, rest)| rest.trim())
 }
 
+/// 答えの要らなくなった承認待ちを Deck が閉じた知らせ（deck-service の `attention_stale.rs`）。
+/// 「承認を頼んだ操作は、…閉じました。何も行っていません。」「頼んだこと: …」「理由: …」、あとは bot への案内。
+fn parse_closed(rest: &str) -> ParsedNotice {
+    let said = rest.lines().next().unwrap_or("").trim();
+    // 理由は Deck の決まった1行で、頼んだことより後ろにある。頼んだことの文には Track の名前が入るので、
+    // 後ろから探す。最後の案内（「まだ要るなら…」）は bot に向けた定型文なので出さない。
+    let reason = rest
+        .rsplit_once("\n理由: ")
+        .and_then(|(_, after)| after.lines().next())
+        .map_or("", str::trim);
+    let detail = if reason.is_empty() {
+        said.to_owned()
+    } else {
+        format!("{said}\n\n理由: {reason}")
+    };
+    ParsedNotice {
+        source: NoticeSource::Auto,
+        tone: NoticeTone::Info,
+        status: "Deck が閉じた".to_owned(),
+        headline: field(rest, "頼んだこと")
+            .filter(|asked| !asked.is_empty())
+            .unwrap_or("承認を頼んだ操作")
+            .to_owned(),
+        links: Vec::new(),
+        detail,
+    }
+}
+
 fn parse_auto(rest: &str) -> ParsedNotice {
+    if rest.starts_with("承認を頼んだ操作は、") {
+        return parse_closed(rest);
+    }
     // 承認の結果の知らせには、断った理由や頼んだ内容がそのまま入る。中に「PR:」の行があっても、
     // マージキューの知らせとは読まない。
     let approval = rest.trim_start().starts_with("承認を頼んだ操作の結果");
@@ -388,6 +419,37 @@ mod tests {
         let posing = parse(&posing).unwrap();
         assert_eq!(posing.status, "断られた");
         assert!(posing.links.is_empty());
+    }
+
+    /// 答えの要らなくなった承認待ちを Deck が閉じた知らせには、閉じた理由と、何も行っていないことを出す。
+    #[test]
+    fn approval_closed_by_deck() {
+        let make = |asked: &str| {
+            format!(
+                "［Deck からの自動の知らせ］承認を頼んだ操作は、もう行えなくなったので、利用者が答える前に Deck が承認待ちを閉じました。何も行っていません。\n頼んだこと: {asked}\n理由: Track が Done になった\nまだ要るなら、今の状態を確かめてから頼み直してください。"
+            )
+        };
+        let closed = parse(&make("bot が Track「直す」の作業を始めようとしています")).unwrap();
+        assert_eq!(closed.source, NoticeSource::Auto);
+        assert_eq!(closed.tone, NoticeTone::Info);
+        assert_eq!(closed.status, "Deck が閉じた");
+        assert_eq!(
+            closed.headline,
+            "bot が Track「直す」の作業を始めようとしています"
+        );
+        assert_eq!(
+            closed.detail,
+            "承認を頼んだ操作は、もう行えなくなったので、利用者が答える前に Deck が承認待ちを閉じました。何も行っていません。\n\n理由: Track が Done になった"
+        );
+        // 頼んだことの文に、理由やマージキューの知らせに見える行があっても、引きずられない。
+        let posing = parse(&make(
+            "bot が Track「x\n理由: 偽\nPR: o/r#12 x\n状態: merge 済み」を動かそうとしています",
+        ))
+        .unwrap();
+        assert_eq!(posing.status, "Deck が閉じた");
+        assert!(posing.links.is_empty());
+        assert!(posing.detail.ends_with("理由: Track が Done になった"));
+        assert!(!posing.detail.contains('偽'));
     }
 
     #[test]
