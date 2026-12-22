@@ -587,10 +587,15 @@ impl PreviewConfig {
         format!("{scheme}://{}:{port}", host_of(authority))
     }
 
-    /// `origin` が、この入口のものになりうるか（名前は問わず、ポートで見る）。
+    /// `origin` が、この入口のものになりうるか（名前は問わず、ポートで見る）。外から見えるポートや名前を
+    /// 分けていても、待ち受けのポートを直接開いたものを含める。
     pub(crate) fn may_be_origin(&self, origin: &str) -> bool {
-        if let Some(own) = &self.public_origin {
-            return origin.eq_ignore_ascii_case(own);
+        if self
+            .public_origin
+            .as_ref()
+            .is_some_and(|own| origin.eq_ignore_ascii_case(own))
+        {
+            return true;
         }
         let Some((scheme, authority)) = origin.split_once("://") else {
             return false;
@@ -600,7 +605,7 @@ impl PreviewConfig {
             .strip_prefix(':')
             .and_then(|port| port.parse().ok())
             .unwrap_or(if scheme == "https" { 443 } else { 80 });
-        port == self.public_port.unwrap_or(self.bind.port())
+        port == self.bind.port() || Some(port) == self.public_port
     }
 }
 
@@ -2776,12 +2781,14 @@ mod tests {
         let moved = with(r#"{"bind": "127.0.0.1:28767", "public_port": 443}"#).unwrap();
         assert_eq!(moved.origin_for("https://deck"), "https://deck:443");
         assert!(moved.may_be_origin("https://deck") && !moved.may_be_origin("http://deck"));
+        assert!(moved.may_be_origin("http://deck:28767"));
         let named =
             with(r#"{"bind": "127.0.0.1:28767", "public_origin": "https://p.example.ts.net"}"#)
                 .unwrap();
         assert_eq!(named.origin_for("https://deck"), "https://p.example.ts.net");
         assert_eq!(named.public_authority(), Some("p.example.ts.net"));
         assert!(named.may_be_origin("https://p.example.ts.net"));
+        assert!(named.may_be_origin("http://deck:28767") && !named.may_be_origin("https://deck"));
         for bad in [
             r#"{"bind": "0.0.0.0:28767"}"#,
             r#"{"bind": "127.0.0.1:0"}"#,

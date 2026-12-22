@@ -18,9 +18,9 @@ use tokio_stream::wrappers::ReceiverStream;
 
 /// つなぐまで待つ長さ。
 const CONNECT: Duration = Duration::from_secs(2);
-/// 要求の本文が進まないとき、やめるまでの長さ。
+/// ブラウザから要求の本文が届かないとき、やめるまでの長さ。
 const BODY_IDLE: Duration = Duration::from_secs(60);
-/// 要求を送り終えてから、応答の頭を待つ長さ（最初のビルドで長くかかる dev server がある）。
+/// 要求を送り終えてから、応答の頭を待つ長さ。本文を受け取らない dev server を待つ長さも同じ（最初のビルドで長くかかる dev server がある）。
 const HEAD_WAIT: Duration = Duration::from_secs(120);
 /// 応答の頭の長さの上限。
 const HEAD_MAX: usize = 64 * 1024;
@@ -326,9 +326,10 @@ fn chunk_size(line: &[u8]) -> io::Result<u64> {
 /// 要求の本文を送れなかったわけ。
 #[derive(Debug)]
 enum Unsent {
-    /// ブラウザから届かない（途中でやめた、止まった）。もう待たない。
-    Browser(io::Error),
-    /// dev server が受け取らない。断る応答（413 など）を先に返していることがあるので、応答は読む。
+    /// ブラウザから届かない（途中でやめた、止まった）か、dev server が受け取らないまま止まった。もう
+    /// 待たない。
+    GivenUp(io::Error),
+    /// dev server が受け取るのをやめた。断る応答（413 など）を先に返していることがあるので、応答は読む。
     Upstream,
 }
 
@@ -343,8 +344,8 @@ async fn write_body(
             Ok(None) => break,
             Ok(Some(Ok(part))) if part.is_empty() => continue,
             Ok(Some(Ok(part))) => part,
-            Ok(Some(Err(error))) => return Err(Unsent::Browser(io::Error::other(error))),
-            Err(_) => return Err(Unsent::Browser(io::ErrorKind::TimedOut.into())),
+            Ok(Some(Err(error))) => return Err(Unsent::GivenUp(io::Error::other(error))),
+            Err(_) => return Err(Unsent::GivenUp(io::ErrorKind::TimedOut.into())),
         };
         let write = async {
             if sent == Sent::Chunked {
@@ -357,14 +358,21 @@ async fn write_body(
             }
             io::Result::Ok(())
         };
-        if !matches!(timeout(BODY_IDLE, write).await, Ok(Ok(()))) {
-            return Err(Unsent::Upstream);
-        }
+        taken(write).await?;
     }
-    if sent == Sent::Chunked && stream.write_all(b"0\r\n\r\n").await.is_err() {
-        return Err(Unsent::Upstream);
+    if sent == Sent::Chunked {
+        taken(stream.write_all(b"0\r\n\r\n")).await?;
     }
     Ok(())
+}
+
+/// dev server が受け取るまで待つ。
+async fn taken(write: impl Future<Output = io::Result<()>>) -> Result<(), Unsent> {
+    match timeout(HEAD_WAIT, write).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(Unsent::Upstream),
+        Err(_) => Err(Unsent::GivenUp(io::ErrorKind::TimedOut.into())),
+    }
 }
 
 /// 落とすと止まる task（要求の途中で抜けても、dev server との接続を残さない）。
@@ -374,6 +382,18 @@ impl Drop for Writing {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// 要求の本文をもう送れないと分かるまで待つ。送り終えたら（`writing` を空にして）返らない。
+async fn given_up(writing: &mut Option<Writing>) {
+    if let Some(task) = writing {
+        let result = (&mut task.0).await;
+        *writing = None;
+        if matches!(result, Ok(Err(Unsent::GivenUp(_)))) {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 /// ふつうの要求を送り、応答の頭と本文を返す。本文は届いた分から流す。`permit` は、本文を流し終わるか、
@@ -408,29 +428,32 @@ pub async fn send(
         result
     }));
     let mut buf = Vec::new();
-    let head = {
+    let (head, writing) = {
         let mut reading = pin!(read_head(&mut read, &mut buf));
         // 送っているあいだは、応答を待つ時間に数えない（止まっていないかは `write_body` が見る）。
         let early = tokio::select! {
             head = &mut reading => Some(head?),
             written = &mut writing.0 => match written {
-                Ok(Err(Unsent::Browser(error))) => return Err(error),
+                Ok(Err(Unsent::GivenUp(error))) => return Err(error),
                 Err(error) => return Err(io::Error::other(error)),
                 Ok(Ok(()) | Err(Unsent::Upstream)) => None,
             },
         };
         match early {
-            Some(head) => head,
-            None => timeout(HEAD_WAIT, reading)
-                .await
-                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??,
+            Some(head) => (head, Some(writing)),
+            None => {
+                let head = timeout(HEAD_WAIT, reading)
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+                (head, None)
+            }
         }
     };
     if head.status == StatusCode::SWITCHING_PROTOCOLS {
         return Err(broken("頼んでいない 101"));
     }
     let framing = framing(method, &head)?;
-    let body = stream_body(BodyReader::new(read, buf, framing), permit, Some(writing));
+    let body = stream_body(BodyReader::new(read, buf, framing), permit, writing);
     Ok((settled(head, framing), body))
 }
 
@@ -438,7 +461,7 @@ pub async fn send(
 fn stream_body<R>(
     mut reader: BodyReader<R>,
     permit: OwnedSemaphorePermit,
-    writing: Option<Writing>,
+    mut writing: Option<Writing>,
 ) -> Body
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -448,12 +471,14 @@ where
     }
     let (sender, receiver) = mpsc::channel::<io::Result<Bytes>>(4);
     tokio::spawn(async move {
-        let _held = (permit, writing);
+        let _permit = permit;
         loop {
-            // 受け取る側がやめたら、黙っている相手（SSE）を待たずに切る。
+            // 受け取る側がやめたら（送っている途中の本文が切れたときも）、黙っている相手（SSE）を
+            // 待たずに切る。
             let next = tokio::select! {
                 next = reader.next() => next,
                 () = sender.closed() => break,
+                () = given_up(&mut writing) => break,
             };
             let Some(part) = next.transpose() else {
                 break;
@@ -580,6 +605,40 @@ mod tests {
         ] {
             assert!(all(bad, Framing::Chunked).await.is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn requests_are_sent_as_they_came() {
+        let of = |name: header::HeaderName, value: &'static str| {
+            Sent::of(&HeaderMap::from_iter([(
+                name,
+                HeaderValue::from_static(value),
+            )]))
+        };
+        assert_eq!(Sent::of(&HeaderMap::new()).unwrap(), Sent::None);
+        assert_eq!(of(header::CONTENT_LENGTH, "3").unwrap(), Sent::Length(3));
+        assert_eq!(
+            of(header::TRANSFER_ENCODING, "Chunked").unwrap(),
+            Sent::Chunked
+        );
+        assert!(of(header::TRANSFER_ENCODING, "gzip, chunked").is_err());
+    }
+
+    /// 応答が始まったあとでも、要求の本文が途中で切れたら、次を待たずにやめる。
+    #[tokio::test]
+    async fn an_answer_stops_when_the_request_breaks_off() {
+        let (_quiet, stream) = tokio::io::duplex(16);
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = permits.clone().acquire_owned().await.unwrap();
+        let writing = Writing(tokio::spawn(async {
+            Err(Unsent::GivenUp(io::ErrorKind::ConnectionReset.into()))
+        }));
+        let reader = BodyReader::new(stream, Vec::new(), Framing::UntilClose);
+        let _body = stream_body(reader, permit, Some(writing));
+        let _free = timeout(Duration::from_secs(10), permits.acquire())
+            .await
+            .expect("枠が残っている")
+            .unwrap();
     }
 
     fn head(text: &str) -> io::Result<Head> {

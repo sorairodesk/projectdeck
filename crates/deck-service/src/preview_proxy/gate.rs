@@ -204,6 +204,15 @@ mod tests {
             gate.ticket(grant("b")).unwrap();
         }
         assert!(gate.enter(&first, &[]).unwrap().is_none());
+        let ticket = gate.ticket(grant("d")).unwrap();
+        let (value, _) = gate.enter(&ticket, &[]).unwrap().unwrap();
+        let (key, _) = gate.session(value.as_bytes()).unwrap();
+        assert!(gate.left(key) > Duration::from_secs(SESSION_SECS - 60));
+        for kept in &mut gate.lock().sessions {
+            kept.until = Instant::now();
+        }
+        assert_eq!(gate.left(key), Duration::ZERO);
+        assert!(gate.session(value.as_bytes()).is_none());
         let ticket = gate.ticket(grant("c")).unwrap();
         for kept in &mut gate.lock().tickets {
             kept.until = Instant::now();

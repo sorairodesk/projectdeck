@@ -89,6 +89,7 @@ tailnet の中のブラウザからは、トークンを入れずに Tailscale �
 - 中継の先は、その worktree の今動いているプレビューの loopback のポートだけです。要求からは選べません。
 - Cookie はポートで分かれないので、Deck のトークンの Cookie・トークンと同じ値・Tailscale の見出し・`X-Forwarded-*` は、dev server へ渡す前に外します。
 - アプリの応答からは、host 全体に効いて Deck まで巻き込む見出し（`Strict-Transport-Security`・`Clear-Site-Data` など）と、Deck の Cookie を書き換える `Set-Cookie` を外します。枠に入れられるのは Deck と入口自身だけです。
+- オリジンを Track で共有するので、更新時刻（`Last-Modified`・`If-Modified-Since`）は中継しません。中身で決まる `ETag` だけで、前に受け取ったものを使えるか確かめます。
 - `Origin` が入口と違う要求と、`Origin` のない書き込み・WebSocket は断ります。
 - 企画の mod にこの入口のオリジンを書いても、UI pick の例外にはなりません。
 
