@@ -132,6 +132,11 @@ jobs:
     needs: scope
     if: ${{ needs.scope.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
+    # 試験の実行ファイルにデバッグ情報を付けない。組み立ての時間と保存の大きさが減る。落ちた試験の場所
+    # （ファイルと行）は変わらず出る。出なくなるのは、RUST_BACKTRACE を付けたときの途中の行番号だけ。
+    # 試験を組み立てるほかの job（orca・説明パック・coverage）も同じ。
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -149,6 +154,8 @@ jobs:
     needs: scope
     if: ${{ needs.scope.outputs.orca == 'true' }}
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -171,6 +178,8 @@ jobs:
     needs: scope
     if: ${{ needs.scope.outputs.explanation == 'true' }}
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -266,6 +275,8 @@ jobs:
   coverage:
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -306,15 +317,9 @@ jobs:
       - name: deck-api の WASM ビルド確認
         if: ${{ contains(fromJSON(needs.scope.outputs.crates), 'deck-api') }}
         run: cargo check -p deck-api --target wasm32-unknown-unknown --locked
-      - name: deck-pick の WASM ビルド確認
-        if: ${{ contains(fromJSON(needs.scope.outputs.crates), 'deck-pick') }}
-        run: cargo check -p deck-pick --target wasm32-unknown-unknown --features page --locked
-      - name: deck-ui の WASM ビルド確認
-        if: ${{ contains(fromJSON(needs.scope.outputs.crates), 'deck-ui') }}
-        run: cargo check -p deck-ui --target wasm32-unknown-unknown --locked
-      - name: deck-web の WASM ビルド確認
-        if: ${{ contains(fromJSON(needs.scope.outputs.crates), 'deck-web') }}
-        run: cargo check -p deck-web --target wasm32-unknown-unknown --locked
+      # deck-pick・deck-ui・deck-web は、下の Clippy が `cargo check` と同じ検査（試験でないビルドも）を含むので、
+      # check を別に回さない。結果を互いに使えず、同じ crate を2回調べることになる。deck-api は Clippy の対象に
+      # していないので、上の check で見る。
       # wasm 向けにしか組まれないモジュール（deck-web の view など）の試験は、clippy の job（native）では
       # 読まれず、古くなっても気づけない（#694）。wasm 向けに試験込みで clippy をかける。
       # この job は必須の検査（test）のまとめに入れていない。必須にするかは別に決める。
