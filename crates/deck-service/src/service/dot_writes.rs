@@ -517,6 +517,10 @@ fn dot_write_report(
         (AttentionAnswer::Deny(deny), Ok(_)) => {
             let reason = match deny.message.trim() {
                 "" => "（理由の記入なし）",
+                // 窓口から来た理由は1行にする。改行のあとに、偽の「内容:」「届けた人:」の行を書けないように。
+                reason if !via.is_empty() => {
+                    &reason.split_whitespace().collect::<Vec<_>>().join(" ")
+                }
                 reason => reason,
             };
             format!("断られました。何も行っていません。理由: {reason}")
