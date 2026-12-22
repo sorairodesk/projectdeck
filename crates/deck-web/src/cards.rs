@@ -5,15 +5,16 @@
 //! 並べ方と文言は egui の deck-ui（`crates/deck-ui/src/ui/`）の `/` の画面に合わせる。
 
 use deck_api::{
-    AttentionItem, BindingTarget, CardTone, Column, Coordinator, FetchState, GitHubItem,
-    IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview, PrReviewId,
-    PrReviewState, PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef,
+    AttentionItem, BindingTarget, BranchPush, CardTone, Column, Coordinator, FetchState,
+    GitHubItem, IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview,
+    PrReviewId, PrReviewState, PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef,
     RestartHandling, SessionId, SessionRole, SessionState, SourceKind, StateSnapshot, Tag,
-    Timestamp, TrackActor, TrackCard, TrackItem, TrackProvenance, WeeklyTimeUse, WorkRef,
-    percent_encode, project_hue,
+    Timestamp, TrackActor, TrackCard, TrackItem, TrackPlaces, TrackProvenance, TrackWorktree,
+    WeeklyTimeUse, WorkRef, WorktreeState, percent_encode, project_hue,
 };
 
 use crate::kind::kind_labels;
+use crate::markdown::safe_href;
 use crate::pulse::Pulse;
 use crate::route;
 
@@ -711,6 +712,182 @@ pub fn track_time_use_line(row: &WeeklyTimeUse) -> Option<String> {
         parts.push(format!("開いた判断待ち {} 件", row.attention_opened));
     }
     (!parts.is_empty()).then(|| parts.join("・"))
+}
+
+/// 企画の Track の場所を取る口のパス（`GET /v2/track-places?project=…`、#488）。
+pub fn track_places_path(project: &str) -> String {
+    format!(
+        "{}?project={}",
+        deck_api::TRACK_PLACES_PATH,
+        percent_encode(project)
+    )
+}
+
+/// 作業の詳細に「場所」の欄を出す列（#488）。まだ始めていない列では、行き先がないので出さない。
+pub fn shows_places(column: Column) -> bool {
+    matches!(column, Column::InProgress | Column::Preview | Column::Done)
+}
+
+/// 「場所」の欄を開いたときに、一覧を読み直すか（時刻は秒）。`found` は、最後の読み取りが通っていて、その
+/// Track の場所が一覧にあるか。作業中に worktree や PR は増えるので、見つかっていても1分で読み直す。
+/// 見つかっていないときと失敗したあとは、続けて開け閉めした分だけを省く。
+pub fn places_due(now: i64, tried_at: Option<i64>, found: bool) -> bool {
+    let fresh = if found { 60 } else { 5 };
+    // 端末の時計が戻ったとき（負になる）も読み直す。
+    tried_at.is_none_or(|at| !(0..fresh).contains(&(now - at)))
+}
+
+/// 作業の詳細の「場所」の欄（#488）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceRows {
+    pub worktrees: Vec<WorktreeRow>,
+    /// ブランチ、PR の順。
+    pub links: Vec<PlaceLink>,
+}
+
+/// worktree 1つの行。ブラウザからは開けないので、写して使う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeRow {
+    pub host: String,
+    pub path: String,
+    /// 端末に貼る行（[`cd_line`]）。片付いた worktree と、1行で書けないパスでは `None` で、パスも写させない。
+    pub cd: Option<String>,
+    /// 今の様子と、写せない理由。
+    pub notes: Vec<String>,
+}
+
+/// GitHub への行き先1つ。`href` がなければ押せない文字で出し、`note` に理由がある。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceLink {
+    pub label: String,
+    pub href: Option<String>,
+    pub note: Option<&'static str>,
+}
+
+/// 企画の Track の場所から、その Track の欄を作る。worktree も PR もない Track は一覧にないので `None`。
+pub fn track_place_rows(items: &[TrackPlaces], track: &str) -> Option<PlaceRows> {
+    let places = items.iter().find(|places| places.track.0 == track)?;
+    // ふつうは1つのリポジトリなので、2つ以上にまたがるときだけリポジトリの名前を添える。
+    let mut repos = places
+        .branches
+        .iter()
+        .filter_map(|branch| branch.repo.as_ref())
+        .chain(places.prs.iter().map(|pr| &pr.repo));
+    let first = repos.next();
+    let named = repos.any(|repo| Some(repo) != first);
+    let prefix = |repo: Option<&RepoRef>| match repo {
+        Some(repo) if named => format!("{}/{} ", repo.owner, repo.name),
+        _ => String::new(),
+    };
+    let branches = places.branches.iter().map(|branch| {
+        let label = format!("ブランチ {}{}", prefix(branch.repo.as_ref()), branch.name);
+        match branch.push {
+            BranchPush::Pushed => place_link(
+                label,
+                branch.url.as_deref(),
+                None,
+                "リポジトリが分からないので、リンクにできない",
+            ),
+            BranchPush::NotPushed => PlaceLink {
+                label,
+                href: None,
+                note: Some("まだ push していないので、GitHub にない"),
+            },
+            BranchPush::Unknown => PlaceLink {
+                label,
+                href: None,
+                note: Some("GitHub に今もあるか分からないので、リンクにしない"),
+            },
+        }
+    });
+    let prs = places.prs.iter().map(|pr| {
+        let mut label = format!("PR {}#{}", prefix(Some(&pr.repo)), pr.number.0);
+        if let Some(state) = pr.state {
+            label.push_str(&format!("（{}）", pr_state_label(state)));
+        }
+        let fork = pr.from_fork.then_some("ブランチは fork にある");
+        place_link(label, Some(&pr.url), fork, "URL を開けない")
+    });
+    Some(PlaceRows {
+        worktrees: places.worktrees.iter().map(worktree_row).collect(),
+        links: branches.chain(prs).collect(),
+    })
+}
+
+/// 開いてよい URL ならリンクに、そうでなければ押せない文字と `missing` の理由にする。
+fn place_link(
+    label: String,
+    url: Option<&str>,
+    note: Option<&'static str>,
+    missing: &'static str,
+) -> PlaceLink {
+    let href = url.filter(|url| safe_href(url)).map(str::to_owned);
+    let note = if href.is_some() { note } else { Some(missing) };
+    PlaceLink { label, href, note }
+}
+
+fn worktree_row(worktree: &TrackWorktree) -> WorktreeRow {
+    let host = worktree
+        .host_name
+        .clone()
+        .unwrap_or_else(|| worktree.host.0.clone());
+    let mut notes = Vec::new();
+    match worktree.state {
+        WorktreeState::Present if worktree.branch.is_none() => {
+            notes.push("ブランチを選んでいない（detached HEAD）".to_owned());
+        }
+        WorktreeState::Present => {}
+        WorktreeState::Removed => {
+            notes.push("もう片付いていて、フォルダがない".to_owned());
+        }
+        WorktreeState::Remote => {
+            notes.push("別の端末にある。今もあるかは確かめていない".to_owned());
+        }
+        WorktreeState::Unread => {
+            notes.push("フォルダはあるが、worktree として読めない".to_owned());
+        }
+    }
+    if worktree.main {
+        // clone の本体のブランチは、この Track のものとは限らないのでブランチの行に出ない。
+        notes.push(match &worktree.branch {
+            Some(branch) => format!("clone の本体（今のブランチは {branch}）"),
+            None => "clone の本体".to_owned(),
+        });
+    }
+    let mut cd = None;
+    if worktree.state != WorktreeState::Removed {
+        cd = cd_line(&host, &worktree.path);
+        if cd.is_none() {
+            notes.push("パスに改行などの特別な文字があるので、コピーできない".to_owned());
+        }
+    }
+    WorktreeRow {
+        cd,
+        host,
+        path: worktree.path.clone(),
+        notes,
+    }
+}
+
+/// 端末に貼る、端末の名前を付けた `cd` の行（`: deck-server; cd /w/issue-1`）。
+///
+/// 名前は、何もしない命令 `:` の引数にする。`#` のコメントは、zsh の対話の画面では既定でコメントに
+/// ならず `cd` が失敗するため使わない。改行などの制御文字があるパスは、貼ると途中で実行されるので作らない。
+pub fn cd_line(host: &str, path: &str) -> Option<String> {
+    if [host, path].iter().any(|s| s.contains(char::is_control)) {
+        return None;
+    }
+    Some(format!(": {}; cd {}", shell_word(host), shell_word(path)))
+}
+
+/// シェルの1語にする。そのままで安全な文字だけならそのまま、ほかは単引用符で囲む。
+fn shell_word(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@".contains(c);
+    if !text.is_empty() && text.chars().all(plain) {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
 }
 
 /// 振り分けの提案（#247 の④）に使う、Track の仕事の種類。Track のタグ `kind:` が先で、なければつないだ
@@ -2260,6 +2437,184 @@ mod tests {
             Some("Preview 2日1時間・止まり 30秒")
         );
         assert_eq!(time_use_path("a b"), "/v2/time-use?project=a%20b");
+    }
+
+    /// 場所の応答の見本。`parts` は `worktrees`・`branches`・`prs`。
+    fn places(track: &str, mut parts: serde_json::Value) -> TrackPlaces {
+        parts["track"] = track.into();
+        parts["project"] = "p".into();
+        parts["title"] = "題".into();
+        serde_json::from_value(parts).unwrap()
+    }
+
+    fn worktree(state: &str) -> serde_json::Value {
+        serde_json::json!({
+            "host": "deck-server", "path": "/w/issue-1", "state": state,
+            "branch": "issue-1", "sessions": ["s1"],
+        })
+    }
+
+    #[test]
+    fn a_running_card_reaches_its_worktree_branch_and_pr() {
+        let items = vec![
+            places("other", serde_json::json!({})),
+            places(
+                "t",
+                serde_json::json!({
+                    "worktrees": [worktree("present")],
+                    "branches": [{
+                        "repo": { "owner": "o", "name": "r" }, "name": "issue-1", "push": "pushed",
+                        "url": "https://github.com/o/r/tree/issue-1",
+                    }],
+                    "prs": [{
+                        "repo": { "owner": "o", "name": "r" }, "number": 12, "state": "open",
+                        "url": "https://github.com/o/r/pull/12", "branch": "issue-1",
+                    }],
+                }),
+            ),
+        ];
+        let rows = track_place_rows(&items, "t").unwrap();
+        assert_eq!(
+            rows.worktrees,
+            [WorktreeRow {
+                host: "deck-server".into(),
+                path: "/w/issue-1".into(),
+                cd: Some(": deck-server; cd /w/issue-1".into()),
+                notes: vec![],
+            }]
+        );
+        assert_eq!(
+            rows.links,
+            [
+                PlaceLink {
+                    label: "ブランチ issue-1".into(),
+                    href: Some("https://github.com/o/r/tree/issue-1".into()),
+                    note: None,
+                },
+                PlaceLink {
+                    label: "PR #12（Open）".into(),
+                    href: Some("https://github.com/o/r/pull/12".into()),
+                    note: None,
+                },
+            ]
+        );
+        // まだ worktree も PR もない Track は、一覧にない。
+        assert_eq!(track_place_rows(&items, "none"), None);
+        assert_eq!(track_places_path("a b"), "/v2/track-places?project=a%20b");
+    }
+
+    #[test]
+    fn a_place_that_cannot_be_opened_is_not_a_link_and_says_why() {
+        let items = [places(
+            "t",
+            serde_json::json!({
+                "worktrees": [worktree("removed")],
+                "branches": [
+                    { "repo": { "owner": "o", "name": "r" }, "name": "local", "push": "not_pushed" },
+                    { "repo": { "owner": "o", "name": "r" }, "name": "old", "push": "unknown" },
+                    { "name": "lost", "push": "pushed" },
+                ],
+                "prs": [{ "repo": { "owner": "o", "name": "r" }, "number": 3, "url": "javascript:alert(1)" }],
+            }),
+        )];
+        let rows = track_place_rows(&items, "t").unwrap();
+        let gone = &rows.worktrees[0];
+        assert_eq!(gone.cd, None);
+        assert_eq!(gone.notes, ["もう片付いていて、フォルダがない"]);
+        assert_eq!(rows.links.len(), 4);
+        for link in &rows.links {
+            assert_eq!(link.href, None, "{}", link.label);
+            assert!(link.note.is_some(), "{}", link.label);
+        }
+    }
+
+    #[test]
+    fn worktrees_elsewhere_can_be_copied_with_a_note() {
+        let mut remote = worktree("remote");
+        remote["host_name"] = "自宅の PC".into();
+        let mut main = worktree("present");
+        main["main"] = true.into();
+        let mut detached = worktree("present");
+        detached["branch"] = serde_json::Value::Null;
+        let items = [places(
+            "t",
+            serde_json::json!({ "worktrees": [remote, worktree("unread"), main, detached] }),
+        )];
+        let rows = track_place_rows(&items, "t").unwrap().worktrees;
+        assert!(rows.iter().all(|row| row.cd.is_some()));
+        assert_eq!(rows[0].host, "自宅の PC");
+        assert_eq!(rows[0].cd.as_deref(), Some(": '自宅の PC'; cd /w/issue-1"));
+        assert_eq!(
+            rows[0].notes,
+            ["別の端末にある。今もあるかは確かめていない"]
+        );
+        assert_eq!(rows[1].notes, ["フォルダはあるが、worktree として読めない"]);
+        assert_eq!(rows[2].notes, ["clone の本体（今のブランチは issue-1）"]);
+        assert_eq!(rows[3].notes, ["ブランチを選んでいない（detached HEAD）"]);
+    }
+
+    #[test]
+    fn places_name_the_repo_only_when_there_are_two() {
+        let items = [places(
+            "t",
+            serde_json::json!({
+                "branches": [{ "repo": { "owner": "o", "name": "a" }, "name": "x", "push": "not_pushed" }],
+                "prs": [{
+                    "repo": { "owner": "o", "name": "b" }, "number": 3, "state": "merged", "from_fork": true,
+                    "url": "https://github.com/o/b/pull/3",
+                }],
+            }),
+        )];
+        let rows = track_place_rows(&items, "t").unwrap();
+        assert_eq!(rows.links[0].label, "ブランチ o/a x");
+        assert_eq!(rows.links[1].label, "PR o/b #3（Merged）");
+        assert_eq!(rows.links[1].note, Some("ブランチは fork にある"));
+    }
+
+    #[test]
+    fn the_cd_line_is_one_safe_shell_line() {
+        assert_eq!(
+            cd_line("mac", "/w/it's $HOME; rm").as_deref(),
+            Some(r": mac; cd '/w/it'\''s $HOME; rm'")
+        );
+        assert_eq!(cd_line("mac", "/w/a\nrm"), None);
+        assert_eq!(cd_line("", "/w").as_deref(), Some(": ''; cd /w"));
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_one_line_is_not_copied_and_says_why() {
+        let mut broken = worktree("present");
+        broken["path"] = "/w/a\nrm".into();
+        let items = [places("t", serde_json::json!({ "worktrees": [broken] }))];
+        let row = &track_place_rows(&items, "t").unwrap().worktrees[0];
+        assert_eq!(row.cd, None);
+        assert_eq!(
+            row.notes,
+            ["パスに改行などの特別な文字があるので、コピーできない"]
+        );
+    }
+
+    #[test]
+    fn places_are_read_again_when_old_missing_or_failed() {
+        assert!(places_due(1000, None, false));
+        // 見つかっていれば1分は使い回す。
+        assert!(!places_due(1000, Some(1000), true));
+        assert!(!places_due(1059, Some(1000), true));
+        assert!(places_due(1060, Some(1000), true));
+        // まだ見つからない・失敗したあとは、すぐの開け閉めだけを省く。
+        assert!(!places_due(1004, Some(1000), false));
+        assert!(places_due(1005, Some(1000), false));
+        // 端末の時計が戻った。
+        assert!(places_due(900, Some(1000), true));
+    }
+
+    #[test]
+    fn places_are_shown_only_after_the_work_started() {
+        assert!(!shows_places(Column::Idea));
+        assert!(!shows_places(Column::Todo));
+        assert!(shows_places(Column::InProgress));
+        assert!(shows_places(Column::Preview));
+        assert!(shows_places(Column::Done));
     }
 
     #[test]

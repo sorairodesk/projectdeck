@@ -21,6 +21,7 @@ use crate::view::idea_consult::{IdeaConsultButton, show_returned_card};
 use crate::view::idea_judge::IdeaJudgeEntry;
 use crate::view::idea_swipe::IdeaSwipeEntry;
 use crate::view::idea_triage::IdeaTriagePanel;
+use crate::view::markdown::copy_text;
 use crate::view::measurement::{MeasurementChip, MeasurementIndex, MeasurementPanel};
 use crate::view::merge_queue::{EnqueueButton, MergeQueueBand, PrReviewBand};
 use crate::view::minute;
@@ -42,6 +43,8 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     MeasurementIndex::provide();
     // 作業の詳細の「時間の使い方」が使う、企画の Track ごとの直近7日の行（#254）。開いたときに1回だけ読む。
     TimeUseIndex::provide(project.clone());
+    // 作業の詳細の「場所」が使う、企画の Track の worktree・ブランチ・PR（#488）。欄を開いたときに読む。
+    PlacesIndex::provide(project.clone());
     let show_icon = Memo::new(move |_| !mode.get().mode.is_saver());
     let show_more = RwSignal::new(false);
     // スマホ幅で開いている列（1つまで）。はじめは WIP を開き、見出しを押して畳むと `None`。
@@ -919,6 +922,7 @@ fn TrackCardView(
                     </span>
                     {enqueue.map(|pr| view! { <EnqueueButton project=ProjectId(project.clone()) pr=pr /> })}
                     <div class="work-tools">
+                        {cards::shows_places(column).then(|| view! { <TrackPlacesPanel track=id.clone() /> })}
                         {relations_panel(&id, lanes.map(|l| l.overlaps).unwrap_or_default(), order)}
                         <OrderPanel shared=shared project=project.clone() track=id.clone() setting=order_setting />
                         <TrackModelPanel track=id.clone() model=model project=project.clone() kind=work_kind />
@@ -1032,6 +1036,216 @@ fn TrackKindPanel(track: String, kind: Option<&'static str>, tags: Vec<Tag>) -> 
             })}
         </details>
     }
+}
+
+/// 企画の Track の場所（#488）。どれかのカードで「場所」の欄を開いたときに企画をまとめて1回で読み、
+/// ほかのカードでも使う。サービスは git を動かして調べるので、看板を開いただけでは読まない。
+#[derive(Clone, Copy)]
+struct PlacesIndex {
+    project: StoredValue<ProjectId>,
+    /// 最後に読めた一覧。読み直している間も、前のものを出しておく。
+    items: RwSignal<Option<Vec<deck_api::TrackPlaces>>>,
+    error: RwSignal<Option<String>>,
+    reading: RwSignal<bool>,
+    /// 最後に読み始めた時刻（この端末の時計）。
+    tried_at: StoredValue<Option<i64>>,
+    /// 欄を開いているカードの Track。作業中のカードは観測が届くたびに作り直されるので、開いたままにする。
+    opened: StoredValue<Vec<String>>,
+}
+
+impl PlacesIndex {
+    fn provide(project: ProjectId) {
+        provide_context(PlacesIndex {
+            project: StoredValue::new(project),
+            items: RwSignal::new(None),
+            error: RwSignal::new(None),
+            reading: RwSignal::new(false),
+            tried_at: StoredValue::new(None),
+            opened: StoredValue::new(Vec::new()),
+        });
+    }
+}
+
+/// 作業の詳細の「場所」（#488）。中身は初めて開いたときに読む（[`places_body`]）。
+#[component]
+fn TrackPlacesPanel(track: String) -> impl IntoView {
+    let index = use_context::<PlacesIndex>();
+    let key = track.clone();
+    let opened = index.is_some_and(|index| index.opened.with_value(|ids| ids.contains(&track)));
+    let shown = RwSignal::new(opened);
+    // カードの作り直しで開いた状態に戻しただけか。利用者が開いたのでなければ、読み直さない。
+    let restored = StoredValue::new(opened);
+    let track = StoredValue::new(track);
+    let toggle = move |ev: leptos::ev::Event| {
+        let open = event_target::<leptos::web_sys::HtmlElement>(&ev).has_attribute("open");
+        // `open` を付けて作った欄でも `toggle` が届く。変わっていなければ何もしない。
+        if shown.get_untracked() == open {
+            return;
+        }
+        if let Some(index) = index {
+            let id = track.get_value();
+            index.opened.update_value(|ids| {
+                ids.retain(|other| *other != id);
+                if open {
+                    ids.push(id);
+                }
+            });
+        }
+        restored.set_value(false);
+        shown.set(open);
+    };
+    view! {
+        <details class="fold" data-ui="track-places" data-ui-key=key open=opened on:toggle=toggle>
+            <summary>"場所（worktree・ブランチ・PR）"</summary>
+            {move || index.filter(|_| shown.get()).map(|index| view! {
+                <Suspense fallback=|| view! { <p class="weak">"読み込み中…"</p> }>
+                    {Suspend::new(places_body(index, track.get_value(), restored.get_value()))}
+                </Suspense>
+            })}
+        </details>
+    }
+}
+
+/// 「場所」の中身。看板を開くのに要らないので、WASM を分けるビルドでは別の WASM に置く（#520）。
+/// 一覧を読む所と行を作る所は、ここからだけ呼ぶ（ほかから呼ぶと、看板の WASM に戻る）。
+#[cfg_attr(feature = "split", lazy)]
+async fn places_body(index: PlacesIndex, track: String, restored: bool) -> AnyView {
+    view! { <PlacesBody index=index track=track restored=restored /> }.into_any()
+}
+
+/// 企画の場所を読む。読んでいる最中と、読んだばかりのとき（[`cards::places_due`]）は何もしない。
+fn read_places(index: PlacesIndex, track: &str) {
+    let found = index.error.with_untracked(Option::is_none)
+        && index.items.with_untracked(|items| {
+            items
+                .as_ref()
+                .is_some_and(|items| items.iter().any(|places| places.track.0 == track))
+        });
+    let at = now().unix_secs();
+    if index.reading.get_untracked() || !cards::places_due(at, index.tried_at.get_value(), found) {
+        return;
+    }
+    index.tried_at.set_value(Some(at));
+    index.reading.set(true);
+    index.error.set(None);
+    let project = index.project.get_value();
+    spawn_local(async move {
+        match client::fetch_track_places(&project).await {
+            Ok(list) => {
+                index.items.try_set(Some(list.items));
+            }
+            Err(failed) => {
+                index
+                    .error
+                    .try_set(Some(format!("場所を取得できません：{failed}")));
+            }
+        }
+        index.reading.try_set(false);
+    });
+}
+
+/// worktree はブラウザから開けないので、パスと `cd` の行を写せるようにし、ブランチと PR は GitHub への
+/// リンクにする。開けないものは押せない文字にして、理由を添える。
+#[component]
+fn PlacesBody(index: PlacesIndex, track: String, restored: bool) -> impl IntoView {
+    if !restored || index.tried_at.get_value().is_none() {
+        read_places(index, &track);
+    }
+    let copied = RwSignal::new(None::<&'static str>);
+    // ほかの Track の場所だけが変わったときは作り直さない。
+    let rows = Memo::new(move |_| {
+        index
+            .items
+            .with(|items| cards::track_place_rows(items.as_deref()?, &track))
+    });
+    view! {
+        {move || match rows.get() {
+            Some(rows) => place_rows(rows, copied),
+            None if index.reading.get() => view! { <p class="weak">"読み込み中…"</p> }.into_any(),
+            None if index.error.with(Option::is_some) => ().into_any(),
+            None => view! {
+                <p class="weak">"worktree もブランチも PR も、まだ見つかりません"</p>
+            }
+            .into_any(),
+        }}
+        {move || index.error.get().map(|e| view! { <Notice kind=NoticeKind::Error>{e}</Notice> })}
+        <p class="hint" role="status">{move || copied.get()}</p>
+    }
+}
+
+/// 「場所」の行。worktree・ブランチ・PR の順に並べる。
+fn place_rows(rows: cards::PlaceRows, copied: RwSignal<Option<&'static str>>) -> AnyView {
+    let copy_button = move |label: &'static str, done: &'static str, text: String| {
+        let name = format!("{label}：{text}");
+        view! {
+            <button
+                type="button"
+                aria-label=name
+                on:click=move |ev| copy_place(event_target(&ev), text.clone(), done, copied)
+            >
+                {label}
+            </button>
+        }
+    };
+    let worktrees = rows.worktrees.into_iter().map(|row| {
+        let path = row.path.clone();
+        view! {
+            <li data-ui="track-worktree">
+                <span class="weak">{format!("worktree（{}）", row.host)}</span>
+                <code>{row.path}</code>
+                {row.notes.into_iter().map(|note| view! { <span class="weak">{note}</span> }).collect_view()}
+                {row.cd.map(|cd| view! {
+                    <span class="actions">
+                        {copy_button("パスをコピー", "パスをコピーした", path)}
+                        {copy_button("cd の行をコピー", "cd の行をコピーした", cd)}
+                    </span>
+                })}
+            </li>
+        }
+        .into_any()
+    });
+    let links = rows.links.into_iter().map(|link| {
+        view! {
+            <li data-ui="track-place-link">
+                {match link.href {
+                    Some(href) => entry_link(href, true, "place-link", link.label.into_any()),
+                    None => view! { <span>{link.label}</span> }.into_any(),
+                }}
+                {link.note.map(|note| view! { <span class="weak">{note}</span> })}
+            </li>
+        }
+        .into_any()
+    });
+    let rows: Vec<AnyView> = worktrees.chain(links).collect();
+    view! { <ul class="place-list">{rows}</ul> }.into_any()
+}
+
+/// 場所の文を写す。http で開いた画面では、写すときに焦点が隠した入力欄へ移って消える（[`copy_text`]）。
+/// 詳細の重ねは、マウスも焦点もカードの外にあると隠れるので、その間は開いたことにして、ボタンに焦点を戻す。
+fn copy_place(
+    button: web_sys::HtmlElement,
+    text: String,
+    done: &'static str,
+    copied: RwSignal<Option<&'static str>>,
+) {
+    let card = button
+        .closest(".work-card")
+        .ok()
+        .flatten()
+        .map(|card| card.class_list())
+        .filter(|classes| !classes.contains("open"));
+    copied.set(None);
+    spawn_local(async move {
+        if let Some(classes) = &card {
+            let _ = classes.add_1("open");
+        }
+        let ok = copy_text(&text).await;
+        let _ = button.focus();
+        if let Some(classes) = &card {
+            let _ = classes.remove_1("open");
+        }
+        copied.try_set(Some(if ok { done } else { "コピーできません" }));
+    });
 }
 
 /// 企画の Track ごとの直近7日の時間の使い方（#254）。看板を開いたときに1回だけ読み、作業の詳細に配る。
