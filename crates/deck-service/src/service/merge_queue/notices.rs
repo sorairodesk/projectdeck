@@ -21,9 +21,15 @@
 //! 作業の PR の CI の失敗の知らせは、`service/fix_loop.rs` が PR ごとに数え、止めどころ（回数・同じ
 //! 検査の失敗・時間）に当たったら送らずに利用者の判断待ちを開く。止めた PR には、マージキューの失敗も
 //! 知らせない。CI が通ったら、前に失敗を知らせていたセッションにだけ「CI が通りました」を1回知らせる。
+//!
+//! 作業の PR の merge か close は、作業セッションではなく、その dot に「次にすることがあれば」と知らせる。
+//! 作業の前に決めたことか確かめた食い違いのある作業の merge では、その前に「作業の終わりの確かめ」
+//! （converge、#95。`dot_workers.rs`）も知らせる。確かめてから次を決めるので、この順にする。どちらも
+//! 同じ節目の鍵（`work-pr-done:`）で1回だけ送り、確かめは `workers.json` の印でも二重を防ぐ。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use deck_agent::escape_data;
 use deck_api::*;
@@ -155,6 +161,11 @@ pub(crate) enum NoticeTarget {
 /// 作業の PR の head の CI が通った節目の鍵。
 pub(crate) fn ci_passed_key(item: &GitHubItem, head: &str) -> String {
     format!("ci-passed:{}:{head}", repo_key(item))
+}
+
+/// 作業の PR が merge か close で終わった節目の鍵。
+fn work_pr_done_key(item: &GitHubItem) -> String {
+    format!("work-pr-done:{}", repo_key(item))
 }
 
 pub(crate) fn repo_key(item: &GitHubItem) -> String {
@@ -312,7 +323,7 @@ pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
                     "merge されずに閉じられました"
                 };
                 notices.push(PrNotice {
-                    key: format!("work-pr-done:{}", repo_key(&item)),
+                    key: work_pr_done_key(&item),
                     project: work.work.project.clone(),
                     target: NoticeTarget::Pr(item.clone()),
                     text: format!(
@@ -598,6 +609,25 @@ impl NoticeMemory {
             .collect()
     }
 
+    /// 終わりの節目を知らせたあとで開き直した PR の、その節目を忘れる（close → 開き直し → merge で、
+    /// merge をもう一度知らせる）。同じ PR を持つ別の作業が `notices` に終わりの節目を出している間は
+    /// 忘れない（取得から外れた作業に古い値が残っていても、くり返し送らないため）。
+    pub(crate) fn forget_reopened(&mut self, state: &StoredState, notices: &[PrNotice]) {
+        for work in &state.works {
+            let Some(pr) = &work.pr else {
+                continue;
+            };
+            if !matches!(pr.state, PrState::Open | PrState::Draft) {
+                continue;
+            }
+            let item = GitHubItem::new(work.work.repo.clone(), IssueNumber(pr.number));
+            let key = work_pr_done_key(&item);
+            if self.seen.contains(&key) && !notices.iter().any(|n| n.key == key) {
+                self.seen.remove(&key);
+            }
+        }
+    }
+
     /// 知らせ済みの節目か。
     pub(crate) fn is_seen(&self, key: &str) -> bool {
         self.seen.contains(key)
@@ -649,6 +679,10 @@ impl Service {
     /// 新しい PR の節目を、書いている作業セッションか企画の dot に知らせる。`runtime`・`inner`・
     /// `queue_lock` を持たずに呼ぶ。
     pub(crate) fn send_pr_notices(&self) {
+        // 止めている間にためた知らせは dot に届かない。知らせ済みにせず、次の起動の最初の回に任せる。
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
         let state = match lock(&self.inner).store.state() {
             Ok(state) => state,
             Err(error) => {
@@ -660,7 +694,11 @@ impl Service {
         self.sweep_fix_loops(&state, now);
         let mut current = pr_notices(&state);
         current.extend(self.merge_conflict_notices());
-        let fresh = lock(&self.pr_notices).take_new(current);
+        let fresh = {
+            let mut memory = lock(&self.pr_notices);
+            memory.forget_reopened(&state, &current);
+            memory.take_new(current)
+        };
         for mut notice in fresh {
             // CI の直しの知らせは、何回目かを送信の再送の鍵に入れる（同じ head を数え直したあとにもう一度
             // 知らせるとき、前の知らせの再送として捨てられないように）。
@@ -688,6 +726,11 @@ impl Service {
                 _ => {}
             }
             if notice.to_worker_dot {
+                if let NoticeTarget::Pr(pr) = &notice.target {
+                    for (dot, text) in self.converge_notices(&state, pr) {
+                        self.push_dot_result(&dot, text);
+                    }
+                }
                 let mut told: Vec<CoordinatorId> = Vec::new();
                 for session in bound_sessions(&state, &notice.target) {
                     let Some(dot) = lock(&self.dot_workers).dot_of(session) else {
