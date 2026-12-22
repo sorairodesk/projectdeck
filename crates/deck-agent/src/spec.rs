@@ -43,7 +43,7 @@ pub const COORDINATOR_MCP_TOOLS: [&str; 15] = [
 /// 使う、ビルド・試験・手元の git・PR の読み書きは、ここで先に許して止まらないようにする。
 ///
 /// 規則は前からの一致なので、`:*` を付けると後ろにどんな旗でも足せる。付けるのは、どの旗を足しても
-/// 害が増えないものだけにする（#842）。`cargo` と `git` は、まとめて許さずサブコマンドごとに書く。
+/// 害が増えないものだけにし、残る旗は [`WORK_ASK_RULES`] で聞く（#842）。`cargo` と `git` は、まとめて許さずサブコマンドごとに書く。
 ///
 /// - 入れないもの：外へ出ていくもの（`git push`、`gh api`）、任意のコードを動かす汎用のもの
 ///   （`python3`、`node`、`sh`）、作業フォルダの外を消せるもの（`rm`、`find`）、知らない部品を入れるもの
@@ -131,19 +131,31 @@ pub const WORK_TOOLS: [&str; 59] = [
 ///
 /// `git restore` は既定で変更を捨てるので、`--staged` だけの形も含めて聞く（`ask` は許可より強く、
 /// 一部だけを除けない）。`git checkout` は、ファイルを戻す形と `--force` だけを聞く。
-pub const WORK_ASK_RULES: [&str; 21] = [
+///
+/// [`WORK_TOOLS`] で許した `cargo` のサブコマンドでも、フォルダの中身によらず旗だけで任意のコマンドを
+/// 動かす `--config`（`runner` や `rustc` の差し替え）と、任意のファイルを上書きする旗（試験の
+/// `--logfile`、clippy が rustc に渡す `--emit`・`--print`・`-o`）は聞く。
+pub const WORK_ASK_RULES: [&str; 29] = [
     "Bash(cargo install:*)",
-    "Bash(cargo * install *)",
+    "Bash(cargo -* install *)",
+    "Bash(cargo +* install *)",
     "Bash(cargo add:*)",
-    "Bash(cargo * add *)",
+    "Bash(cargo -* add *)",
+    "Bash(cargo +* add *)",
     "Bash(cargo update:*)",
     "Bash(cargo publish:*)",
+    "Bash(cargo *--config*)",
+    "Bash(cargo *--logfile*)",
+    "Bash(cargo *--emit*)",
+    "Bash(cargo clippy *--print*)",
+    "Bash(cargo clippy * -o*)",
     "Bash(git branch -d:*)",
     "Bash(git branch -D:*)",
     "Bash(git branch --delete:*)",
     "Bash(git branch * -D*)",
     "Bash(git checkout --:*)",
     "Bash(git checkout * -- *)",
+    "Bash(git checkout HEAD:*)",
     "Bash(git checkout .)",
     "Bash(git checkout -f:*)",
     "Bash(git checkout --force:*)",

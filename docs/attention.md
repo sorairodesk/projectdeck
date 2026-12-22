@@ -100,8 +100,8 @@
 作業用のセッションで聞かずに動くコマンドと、必ず聞くコマンドは、`crates/deck-agent/src/spec.rs` の `WORK_TOOLS`（`--allowedTools`）と `WORK_ASK_RULES`（`--settings` の `permissions.ask`）にあります（#842）。
 
 - 聞かずに動く：ビルド・試験・整形（`cargo build`・`test`・`clippy`・`fmt` など）、`git add`・`commit`・`merge`・`stash`、決まった形の `git fetch`・`pull`・`rebase`（`origin` の `develop`・`main` が相手のもの）、`gh` の PR と Issue の読み書き。`git status`・`diff`・`log` などの読むだけの形と `grep` は、Claude Code が自分で見分けて聞かずに動かします
-- 必ず聞く（`bypassPermissions` のほか、どの `work_permission_mode` でも）：`cargo install`・`add`・`update`・`publish`、ブランチの削除、`git checkout -- <ファイル>`、`git restore`、`git stash drop`・`clear`、変更を捨てる `git switch`・`checkout`（`--force` など）
-- どちらでもないもの（ほかの `cargo` のサブコマンド、`git switch`・`checkout -b`、ほかの相手への `git fetch`・`rebase`、`just` のほかの手順など）：`auto` では分類器が決め、`default` と `acceptEdits` では聞きます
+- 必ず聞く（`bypassPermissions` のほか、どの `work_permission_mode` でも）：`cargo install`・`add`・`update`・`publish`、ブランチの削除、`git checkout -- <ファイル>`、`git restore`、`git stash drop`・`clear`、変更を捨てる `git switch`・`checkout`（`--force` など）。許した `cargo` でも、旗だけで任意のコマンドを動かす `--config` と、ファイルを上書きする `--logfile`・`--emit` などは聞きます
+- どちらでもないもの（ほかの `cargo` のサブコマンド、`git switch`・`checkout -b`、ほかの相手への `git fetch`・`rebase`、`git reset --hard`、`git clean`、`just` のほかの手順など）：`auto` では分類器が決め、`default` と `acceptEdits` では聞きます
 
 規則はコマンドの書き方に当てるもので、囲いではありません。ビルドと試験は作業フォルダの中身を動かすので、その中身がすることは止められません。
 
@@ -117,7 +117,7 @@ bot の書き込みの承認（企画の承認の設定が「手動」のもの�
 - Deck に届いた `git push` の確認は、自分のブランチだけを origin の同じ名前へ送る形（`-u`・`--set-upstream` はあってもなくてもよい `git push origin <自分のブランチ>`、今 checkout しているのが自分のブランチのときの `git push origin HEAD`）を `reversible_write` にします。`HEAD` の形は確認のたびに作業フォルダの今のブランチを読み直します
 - 次はいつも `irreversible`（利用者が決める）です：引数のない `git push`（送り先が `push.default` と上流の設定しだい）、`<送るもの>:<送り先>` の形（`HEAD:heads/develop` は origin の develop になるなど、送り先の名前は git が補って読む）、`-f`・`--force`・`--force-with-lease`・`+` で始まる refspec、`--delete`・`-d`・`:` で始まる refspec、`--all`・`--mirror`・`--tags`、ほかの旗（`--no-verify`・`-o` など）、origin 以外の送り先、統合ブランチやほかのブランチ、複数の refspec、`&&`・`;`・`|`・`$(`・`` ` `` などでつないだコマンド
 - 別の端末で動くセッションには規則を足さず、`git push` はいつも `irreversible` です
-- 「origin の同じ名前のブランチにだけ送る」は、git の設定が origin の push の送り先を変えていないあいだだけ成り立ちます。起動のときに `remote.origin.push`・`remote.origin.pushurl`・`url.<base>.pushInsteadOf` のどれかがあるか、`push.default` が `upstream`・`tracking`（`git push origin <ブランチ>` をブランチの上流へ送り、上流は `git branch -u` で確認なしに変えられる）なら（`git config --get-regexp` で、リポジトリ・利用者・システムの設定を見る）、記録があっても自分のブランチを渡さず、push はいつも確認します。設定を読めないときも同じです。`remote.origin.url` と pre-push フックは git の設定に従います。`git config`・`git remote` は確認なしで使えるコマンドに入れておらず、Deck に届けば `irreversible` ですが、起動のあとで設定が変わっても、そのセッションの許可の規則は変わりません
+- 「origin の同じ名前のブランチにだけ送る」は、git の設定が origin の push の送り先を変えていないあいだだけ成り立ちます。起動のときに `remote.origin.push`・`remote.origin.pushurl`・`url.<base>.pushInsteadOf` のどれかがあるか、`push.default` が `upstream`・`tracking`（`git push origin <ブランチ>` をブランチの上流へ送り、上流は `git branch -u` で変えられる）なら（`git config --get-regexp` で、リポジトリ・利用者・システムの設定を見る）、記録があっても自分のブランチを渡さず、push はいつも確認します。設定を読めないときも同じです。`remote.origin.url` と pre-push フックは git の設定に従います。`git config`・`git remote` は確認なしで使えるコマンドに入れておらず、Deck に届けば `irreversible` ですが、起動のあとで設定が変わっても、そのセッションの許可の規則は変わりません
 
 ## 判断の答え合わせ（#216①）
 

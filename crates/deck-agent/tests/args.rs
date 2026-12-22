@@ -121,6 +121,7 @@ fn work_session_never_preallows_risky_forms() {
         "cargo update",
         "cargo publish",
         "cargo clean --target-dir /other",
+        "cargo fix --allow-dirty",
         "just deploy",
         "just test deploy",
         "just --command sh -c x",
@@ -200,13 +201,22 @@ fn work_session_always_asks_before_irreversible_forms() {
             "cargo add x",
             "cargo update",
             "cargo publish",
+            "cargo run --config target.x.runner=[\"sh\"]",
+            "cargo test --config=build.rustc=x",
+            "cargo tree --config build.rustc=x",
+            "cargo test -- --logfile=/other/file",
+            "cargo clippy -- --emit=dep-info=/other/file",
+            "cargo clippy -- --print=file-names=/other/file",
+            "cargo clippy -- -o /other/file",
             "git branch -D old",
             "git branch -d old",
             "git branch old -D",
             "git branch --delete --force old",
             "git checkout -- a.txt",
             "git checkout HEAD -- a.txt",
+            "git checkout HEAD a.txt",
             "git checkout .",
+            "git switch -f main",
             "git switch --discard-changes main",
             "git restore a.txt",
             "git restore .",
@@ -218,7 +228,14 @@ fn work_session_always_asks_before_irreversible_forms() {
                 "{mode:?} {command}"
             );
         }
-        for command in ["git checkout -b x", "git switch main", "git branch"] {
+        for command in [
+            "cargo test add foo",
+            "cargo run -p deck-cli -- idea add foo",
+            "cargo clippy --offline -p deck-store --test install -- -D warnings",
+            "git checkout -b x",
+            "git switch main",
+            "git branch",
+        ] {
             let hit = ask.iter().find(|rule| matches(rule, command));
             assert_eq!(hit, None, "{command}");
         }
