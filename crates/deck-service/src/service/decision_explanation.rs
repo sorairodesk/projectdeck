@@ -230,7 +230,7 @@ impl Service {
         principal: Option<String>,
     ) -> Result<AttentionItem, ApiError> {
         let ExplainedAnswerRequest {
-            answer: plain,
+            answer: original,
             presentation_id,
             reason,
         } = request;
@@ -242,7 +242,7 @@ impl Service {
         // trim する（原文はどこにも保存しない）。同じ原文の再送は同じ伏字になるので、再送の照合は変わらない。
         // 確定イベントが決める本文は、この伏字済みの版だけ。
         let masked_reason = reason.clone().map(redact_reason);
-        let mut masked_plain = plain.clone();
+        let mut masked_plain = original.clone();
         masked_plain.answer = redact_answer(masked_plain.answer);
         let print = Self::explained_print(
             id,
@@ -256,7 +256,7 @@ impl Service {
             // （同じ鍵・同じ要求・同じ主体なら、副作用なしで同じ応答を返す）。一致しなければ従来の回答へ。
             let replayed = {
                 let _runtime = lock(&self.runtime);
-                Self::replay::<AttentionItem>(&lock(&self.inner), &plain.idempotency_key, &print)
+                Self::replay::<AttentionItem>(&lock(&self.inner), &original.idempotency_key, &print)
                     .ok()
                     .flatten()
             };
@@ -265,7 +265,7 @@ impl Service {
                 self.mark_explained(std::slice::from_mut(&mut item))?;
                 return Ok(item);
             }
-            return self.answer_attention(id, plain);
+            return self.answer_attention(id, original);
         };
         let reason = masked_reason;
         let plain = masked_plain;
@@ -294,7 +294,9 @@ impl Service {
             let Some(operation) = operation_of(&plain.answer) else {
                 return Err(invalid("通常の判断待ちには allow・deny で答えられない"));
             };
-            super::check_answer(&item, &plain.answer)?;
+            // 検査は、伏字と trim の前の原文の答えで行う（空白だけ・長すぎる修正指示を、伏字のあとの
+            // 形で通常の承認に変えない）。冪等の再送の照合は上で済んでいる。
+            super::check_answer(&item, &original.answer)?;
             // 理由は人の却下・見送りに必須（伏字は上で済んでいる）。
             let answer = match plain.answer.clone() {
                 AttentionAnswer::Dismiss(_) => {
@@ -679,14 +681,12 @@ impl Service {
 
 // ---- 純粋な組み立て ----
 
-/// 答えの本文に伏字・正規化（trim）をかける。空の修正指示は「なし」にする。
+/// 答えの本文に伏字・正規化（trim）をかける。
 fn redact_answer(answer: AttentionAnswer) -> AttentionAnswer {
     match answer {
         AttentionAnswer::Choice(mut c) => {
-            c.edits = c
-                .edits
-                .map(|e| redact::redacted(e.trim()))
-                .filter(|e| !e.is_empty());
+            // 空になった修正指示も `Some("")` のまま残す（原文の検査で断られるので保存はされない）。
+            c.edits = c.edits.map(|e| redact::redacted(e.trim()));
             AttentionAnswer::Choice(c)
         }
         AttentionAnswer::Text(mut t) => {

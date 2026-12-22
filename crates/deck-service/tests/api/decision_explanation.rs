@@ -557,6 +557,76 @@ mod strict {
         assert!(!events.contains(inner_secret), "パックに原文");
     }
 
+    /// 空・空白だけ・長すぎる修正指示は、従来の回答と同じ種類のエラーで断る。通常の承認に変えて確定しない。
+    /// 断ったあとも、判断は開いたまま、パック・冪等記録・配信待ちは増えない。
+    #[tokio::test]
+    async fn an_empty_or_oversized_edit_is_refused_instead_of_becoming_a_plain_approval() {
+        let f = fixture().await;
+        enable(&f).await;
+        let id = f.ask("修正して承認する問い").await;
+        let shown = presentation(&f, &id).await;
+        let with_edits = |edits: String| {
+            AttentionAnswer::Choice(ChoiceAnswer {
+                indexes: vec![0],
+                edits: Some(edits),
+            })
+        };
+        let before = (
+            f.count("decision_explanation_packs"),
+            f.count("idempotency"),
+            f.count("decision_answer_deliveries"),
+        );
+        for (n, edits) in ["".to_string(), "  \n\t ".to_string(), "あ".repeat(4001)]
+            .into_iter()
+            .enumerate()
+        {
+            let refused = explained(
+                &f,
+                &id,
+                with_edits(edits),
+                &shown.presentation_id,
+                None,
+                &format!("bad-{n}"),
+            )
+            .await;
+            error(refused, ApiErrorKind::Invalid).await;
+            let after = (
+                f.count("decision_explanation_packs"),
+                f.count("idempotency"),
+                f.count("decision_answer_deliveries"),
+            );
+            assert_eq!(after, before, "{n} 番目の断りのあと");
+            let open = f.h.state().await.attention;
+            assert!(open.iter().any(|item| item.id == id), "判断は開いたまま");
+        }
+        // 従来の回答でも同じ種類で断る（同じ検査を通る）。
+        let plain =
+            f.h.post(
+                &format!("/v2/attention/{}/answer", id.0),
+                &AnswerRequest {
+                    answer: with_edits("   ".into()),
+                    idempotency_key: key("plain-bad"),
+                },
+            )
+            .await;
+        assert_ne!(plain.status(), axum::http::StatusCode::OK);
+        // 有効な修正指示は、修正して承認として通る。
+        let done: AttentionItem = read(
+            explained(
+                &f,
+                &id,
+                with_edits("  ここを直す  ".into()),
+                &shown.presentation_id,
+                None,
+                "good",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(done.status, AttentionStatus::Answered);
+        assert_eq!(f.count("decision_explanation_packs"), 1);
+    }
+
     #[tokio::test]
     async fn a_conditional_approval_and_a_free_text_answer_are_reproduced_as_decided() {
         let f = fixture().await;
