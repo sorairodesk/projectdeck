@@ -265,6 +265,89 @@ fn dangerous_operations_always_ask() {
     );
 }
 
+/// 既定の許可の一覧（`WORK_TOOLS`）から外した危ない形（#842）も、この決まりでは1つずつ見て許さない。
+#[test]
+fn forms_dropped_from_the_default_allow_list_are_not_let_through_either() {
+    for command in [
+        "cargo install x",
+        "cargo --locked install x",
+        "cargo +stable install x",
+        "cargo add x",
+        "cargo --quiet add x",
+        "cargo +stable add x",
+        "cargo update",
+        "cargo publish",
+        "cargo run --locked",
+        "cargo test --locked --config 'target.x.runner=\"sh\"'",
+        "cargo test --config=a.toml --locked",
+        "cargo --config a.toml build --locked",
+        "cargo test --locked -- --logfile x",
+        "cargo test --locked -- --logfile=x",
+        "cargo fmt -- --emit files",
+        "cargo fmt -- --print-config default x",
+        "cargo fmt -- --config-path x",
+        "cargo rustc --locked -- --emit=link",
+        "cargo clippy --locked -- --print link-args",
+        "cargo build --locked -Z unstable-options",
+        "cargo build --locked -Zscript",
+        "cargo clippy --locked -- -o x",
+        "cargo clippy --locked -- -vo x",
+        "cargo clippy --locked -- -C linker=x",
+        "cargo clippy --locked -- -Clinker=x",
+        "cargo clippy --locked -- --codegen link-arg=x",
+        "cargo clippy --locked -- @x",
+        "cargo clippy --locked -- -D warnings @x",
+        "cargo clippy --locked --fix",
+        "cargo test --locked -p x --target-dir=/x",
+        "cargo doc --locked --open",
+        "just --command sh -c x",
+        "just test deploy",
+        "just -f x test",
+        "just test x=1",
+        "git branch -d x",
+        "git branch -D x",
+        "git branch --delete x",
+        "git branch -m x",
+        "git branch --edit-description",
+        "git checkout -- a.rs",
+        "git checkout HEAD a.rs",
+        "git checkout HEAD~1 -- a.rs",
+        "git checkout .",
+        "git checkout -f",
+        "git checkout --force x",
+        "git switch -f x",
+        "git switch --discard-changes x",
+        "git restore a.rs",
+        "git restore --staged --worktree a.rs",
+        "git restore -SW a.rs",
+        "git stash drop",
+        "git stash clear",
+        "git stash pop",
+        "git stash branch x",
+        "git diff --output=x",
+        "git diff --output x",
+        "git log --output=x -p",
+        "git show --output=x",
+        "git blame --output=x a.rs",
+        "git fetch --upload-pack=x",
+        "git pull --upload-pack x origin develop",
+        "git rebase --exec x develop",
+        "git rebase -x x develop",
+        "git rebase --skip",
+        "git merge -s x origin/develop",
+        "git commit --amend",
+        "grep -r x .",
+        "rustup update",
+        "swift package update",
+    ] {
+        let verdict = bash(command);
+        assert!(
+            matches!(verdict, Verdict::Ask(_) | Verdict::Rephrase(_)),
+            "{command:?}: {verdict:?}"
+        );
+    }
+}
+
 /// 聞くはずの操作を、つなぎ・置き換え・引用・台本などで包んでも、許さない。
 #[test]
 fn wrapping_a_dangerous_command_never_gets_it_through() {
