@@ -484,7 +484,7 @@ fn issue_links(track: &Track) -> impl Iterator<Item = &GitHubItem> {
 }
 
 /// 承認を頼んだ dot。この記録を持たない前の版の承認待ちは、頼んだときの会話から探す。
-fn dot_requester(
+pub(super) fn dot_requester(
     inner: &mut Inner,
     item: &AttentionItem,
 ) -> Result<Option<CoordinatorId>, StoreError> {

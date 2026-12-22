@@ -64,6 +64,9 @@
 //!   まとめる。同じ種類の判断待ちが開いている間は、新しく開かない。
 //! - 1つの止まりを利用者に知らせるのは1回まで。止まりが解けて（始まった、merge された、など）また
 //!   止まれば、また知らせる。
+//! - 開いている判断待ちに並べた止まりがすべて解けて、同じ種類の別の止まりだけが残っていれば、閉じて、残った
+//!   止まりで開き直す（解けた Track のカードに印が残らないように。#798）。
+//! - 企画から外したリポジトリの PR は、もう取得しないので状態が古いまま変わらない。止まりに数えない。
 //! - 止まりがすべて解けたら、開いている判断待ちは失効させる（`superseded`）。dot の作業が多い間、
 //!   失敗の時刻が読めない間、同じ head の CI が走り直している間は、数えないが解けたことにもしない
 //!   （行ったり来たりで判断待ちを開き直さないため）。
@@ -89,6 +92,7 @@ use deck_store::{StoreError, StoredState};
 use deck_api::WorkSummary;
 use serde::{Deserialize, Serialize};
 
+use super::attention_stale::{repo_left, unneeded};
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
 use super::moved::MovedMemo;
@@ -532,6 +536,10 @@ impl StallWatch {
                 let Some(head) = &pr.head_sha else {
                     continue;
                 };
+                // 企画から外したリポジトリの PR は、もう取得しないので開いたままに見える。
+                if repo_left(state, &track.project, item.repo()) {
+                    continue;
+                }
                 let limit = match pr.state {
                     PrState::Open => PR_STALL_SECS,
                     PrState::Draft => DRAFT_STALL_SECS,
@@ -1015,6 +1023,40 @@ fn session_titles(state: &StoredState) -> HashMap<SessionId, String> {
     map
 }
 
+/// 判断待ちに並べた行の、どの止まりかを表す頭（「「題」（#番号）」「PR o/r#番号（…）」）。後ろの理由と時間は
+/// 見張りのたびに変わるので比べない。
+fn subject(line: &str) -> &str {
+    line.split_once(": ").map_or(line, |(subject, _)| subject)
+}
+
+/// 開いている判断待ちに並べた止まりが、どれももう止まっていないか。今は数えていない止まり（`held`）が
+/// あるか、並べきれなかった止まりがあれば、解けたと言い切らない。
+fn lists_only_gone(
+    open: &AttentionItem,
+    stalls: &[Stall],
+    held: &[(ProjectId, StallKind, String)],
+) -> bool {
+    let Some((kind, project)) = parse_id(&open.id) else {
+        return false;
+    };
+    // サブエージェントの行には、どれかを表す決まった頭がない。
+    if kind == StallKind::Subagent
+        || held.iter().any(|(p, k, _)| *p == project && *k == kind)
+        || open.ask.lines().any(|line| line.starts_with("- ほか "))
+    {
+        return false;
+    }
+    !stalls
+        .iter()
+        .filter(|s| s.project == project && s.kind == kind)
+        .any(|s| {
+            open.ask
+                .lines()
+                .filter_map(|line| line.strip_prefix("- "))
+                .any(|line| subject(line) == subject(&s.line))
+        })
+}
+
 /// 判断待ちの問い。
 fn ask_text(kind: StallKind, stalls: &[&Stall]) -> String {
     let mut lines = vec![kind.heading().to_owned()];
@@ -1308,6 +1350,7 @@ impl Service {
             .retain(|key| current.contains(key.as_str()));
         let mut changed = watch.file.reported.len() != before;
         // 止まりがなくなった種類の、開いている判断待ちは失効させる。
+        let mut replaced: HashSet<&AttentionId> = HashSet::new();
         for open in state
             .open_attention
             .iter()
@@ -1316,8 +1359,13 @@ impl Service {
             let still = parse_id(&open.id).is_some_and(|(kind, project)| {
                 groups.contains_key(&(&project, kind)) || held.contains(&(&project, kind))
             });
+            // 並べた止まりがすべて解けて、別の止まりだけが残っていれば、閉じて出し直す（前の Track のカードに
+            // 印が残らないように）。
             if !still {
-                self.close_stall(&open.id, now);
+                self.close_unneeded_stall(&open.id, "止まりが解けた", now);
+            } else if lists_only_gone(open, &plan.stalls, &plan.held) {
+                self.close_unneeded_stall(&open.id, "並べた止まりが解けた", now);
+                replaced.insert(&open.id);
             }
         }
         for ((project, kind), list) in groups {
@@ -1325,7 +1373,7 @@ impl Service {
             if state
                 .open_attention
                 .iter()
-                .any(|a| a.id.0.starts_with(&head))
+                .any(|a| a.id.0.starts_with(&head) && !replaced.contains(&a.id))
             {
                 continue;
             }
@@ -1382,7 +1430,12 @@ impl Service {
         }
     }
 
-    /// 止まり（やぶつかり）が解けた判断待ちを失効させる。
+    /// 止まりが解けた判断待ちを、理由を残して失効させる。
+    fn close_unneeded_stall(&self, id: &AttentionId, reason: &str, now: Timestamp) {
+        self.close_open_stall(id, unneeded(id, reason, now), now);
+    }
+
+    /// ぶつかりが解けた判断待ちを失効させる。
     pub(super) fn close_stall(&self, id: &AttentionId, now: Timestamp) {
         let resolved = AttentionResolved {
             id: id.clone(),
@@ -1391,6 +1444,10 @@ impl Service {
             resolved_at: now,
             resolution: Some(AttentionResolution::Superseded),
         };
+        self.close_open_stall(id, DeckEvent::AttentionResolved(resolved), now);
+    }
+
+    fn close_open_stall(&self, id: &AttentionId, closed: DeckEvent, now: Timestamp) {
         let mut inner = lock(&self.inner);
         let open = inner
             .store
@@ -1399,7 +1456,7 @@ impl Service {
         if !open {
             return;
         }
-        if let Err(error) = self.record(&mut inner, now, DeckEvent::AttentionResolved(resolved)) {
+        if let Err(error) = self.record(&mut inner, now, closed) {
             eprintln!("deck-service: 解けた止まりの判断待ちを閉じられない: {error}");
         }
     }
