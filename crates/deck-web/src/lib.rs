@@ -31,6 +31,7 @@ pub mod explained;
 pub mod highlight;
 pub mod host_load;
 pub mod hosts;
+pub mod idea_consult;
 pub mod idea_draft;
 pub mod ideas;
 pub mod insert_menu;
