@@ -1,0 +1,283 @@
+//! 作っているアプリ（Track の dev server、#102）。セッションの画面の「アプリを見る」から開く。
+//!
+//! 始める・止める・出力の最後を見る・枠の中で見る。枠の URL は1回だけ使える切符の入ったもので、開くたびに
+//! 取り直す。枠の中は別のオリジン（別のポート）で、Deck の画面を移したり、Deck の API を呼んだりはできない
+//! （docs/security.md）。文と押せるものは [`crate::preview`]。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use deck_api::{PreviewState, TrackId, TrackPreview, TrackPreviewLog};
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::browser;
+use crate::client;
+use crate::preview::{
+    Device, can_start, is_live, poll_ms, setup_text, state_text, unviewable_text,
+};
+use crate::view::parts::{Notice, NoticeKind};
+
+/// 枠の中のページに許すこと。Deck の画面を移す許し（`allow-top-navigation`）は付けない。
+const SANDBOX: &str = "allow-scripts allow-same-origin allow-forms allow-popups allow-modals \
+                       allow-downloads";
+/// 見えていないあいだ、また見えたかを確かめる間隔。
+const HIDDEN_MS: i32 = 1_000;
+
+#[component]
+pub fn PreviewView(
+    track: TrackId,
+    /// 今見えているか。見えているあいだだけ、様子を取り直して「見ている印」を付ける。
+    #[prop(into)]
+    shown: Signal<bool>,
+) -> impl IntoView {
+    let track = StoredValue::new(track);
+    let preview = RwSignal::new(None::<TrackPreview>);
+    // 押した操作の失敗。次に押すまで残す。
+    let error = RwSignal::new(None::<String>);
+    // 様子を取れなかったわけ（取り直せたら消す）。
+    let poll_error = RwSignal::new(None::<String>);
+    // 始める・止める・開くの途中（同時に1つだけ）。
+    let working = RwSignal::new(false);
+    // 枠に出している URL。
+    let frame = RwSignal::new(None::<String>);
+    let device = RwSignal::new(Device::Fit);
+    let log = RwSignal::new(None::<TrackPreviewLog>);
+    let log_open = RwSignal::new(false);
+
+    let state = Memo::new(move |_| preview.with(|p| p.as_ref().map(|p| p.state)));
+    let live = Memo::new(move |_| state.get().is_some_and(is_live));
+    let viewable = Memo::new(move |_| preview.with(|p| p.as_ref().is_some_and(|p| p.viewable)));
+
+    let load_log = move || {
+        spawn_local(async move {
+            let Some(id) = track.try_get_value() else {
+                return;
+            };
+            match client::fetch_preview_log(&id).await {
+                Ok(found) => {
+                    log.try_set(Some(found));
+                }
+                Err(failure) => {
+                    error.try_set(Some(format!("出力を取得できません：{failure}")));
+                }
+            }
+        });
+    };
+    // 取れた様子を映す。止まったら枠を片付け、失敗したら出力を開いて見せる。
+    let show = move |now: TrackPreview| {
+        let failed = now.state == PreviewState::Failed;
+        let was = state.try_get_untracked().flatten();
+        if !is_live(now.state) {
+            frame.try_set(None);
+        }
+        let changed = was != Some(now.state);
+        preview.try_set(Some(now));
+        if failed && changed {
+            log_open.try_set(true);
+        }
+        if log_open.try_get_untracked() == Some(true) {
+            load_log();
+        }
+    };
+
+    // 見えているあいだ、様子を取り直す。動いていれば、見ている印も付ける（だれも見ないと 30 分で止まる）。
+    let alive = Arc::new(AtomicBool::new(true));
+    on_cleanup({
+        let alive = Arc::clone(&alive);
+        move || alive.store(false, Ordering::Relaxed)
+    });
+    spawn_local(async move {
+        while alive.load(Ordering::Relaxed) {
+            let seen = shown.try_get_untracked() == Some(true) && browser::is_visible();
+            // 押した操作の途中の様子は、その応答で映す。
+            if !seen || working.try_get_untracked() != Some(false) {
+                client::sleep(HIDDEN_MS).await;
+                continue;
+            }
+            let Some(id) = track.try_get_value() else {
+                break;
+            };
+            let found = match live.try_get_untracked() {
+                Some(true) => client::touch_preview(&id).await,
+                _ => client::fetch_preview(&id).await,
+            };
+            if working.try_get_untracked() == Some(false) {
+                match found {
+                    Ok(now) => {
+                        show(now);
+                        poll_error.try_set(None);
+                    }
+                    Err(failure) => {
+                        poll_error
+                            .try_set(Some(format!("アプリの様子を取得できません：{failure}")));
+                    }
+                }
+            }
+            client::sleep(poll_ms(state.try_get_untracked().flatten())).await;
+        }
+    });
+
+    let act = move |start: bool| {
+        if working.try_get_untracked() != Some(false) {
+            return;
+        }
+        let Some(id) = track.try_get_value() else {
+            return;
+        };
+        working.try_set(true);
+        error.try_set(None);
+        spawn_local(async move {
+            let done = match start {
+                true => client::start_preview(&id).await,
+                false => client::stop_preview(&id).await,
+            };
+            match done {
+                Ok(now) => show(now),
+                Err(failure) => {
+                    let what = if start {
+                        "始められません"
+                    } else {
+                        "止められません"
+                    };
+                    error.try_set(Some(format!("{what}：{failure}")));
+                }
+            }
+            working.try_set(false);
+        });
+    };
+    let open_here = move |_| {
+        if working.try_get_untracked() != Some(false) {
+            return;
+        }
+        let Some(id) = track.try_get_value() else {
+            return;
+        };
+        working.try_set(true);
+        error.try_set(None);
+        spawn_local(async move {
+            match client::open_preview(&id).await {
+                Ok(opening) => {
+                    frame.try_set(Some(opening.url));
+                }
+                Err(failure) => {
+                    error.try_set(Some(format!("開けません：{failure}")));
+                }
+            }
+            working.try_set(false);
+        });
+    };
+    let open_tab = move |_| {
+        let Some(id) = track.try_get_value() else {
+            return;
+        };
+        // 押したその場で開かないと、ブラウザが止める。行き先は切符が取れてから入れる。
+        let Some(tab) =
+            web_sys::window().and_then(|w| w.open_with_url("about:blank").ok().flatten())
+        else {
+            error.try_set(Some(
+                "新しいタブを開けません（ブラウザが止めました）。".into(),
+            ));
+            return;
+        };
+        // アプリのページから、Deck の画面を動かせないようにする。
+        let _ = tab.set_opener(&wasm_bindgen::JsValue::NULL);
+        error.try_set(None);
+        spawn_local(async move {
+            match client::open_preview(&id).await {
+                Ok(opening) => {
+                    let _ = tab.location().replace(&opening.url);
+                }
+                Err(failure) => {
+                    let _ = tab.close();
+                    error.try_set(Some(format!("開けません：{failure}")));
+                }
+            }
+        });
+    };
+    let toggle_log = move |_| {
+        let open = !log_open.try_get_untracked().unwrap_or(false);
+        log_open.try_set(open);
+        if open {
+            load_log();
+        }
+    };
+
+    view! {
+        <section class="app-preview" aria-label="作っているアプリ">
+            <div class="app-preview-head">
+                <p class="app-preview-state" role="status">
+                    {move || state.get().map_or("確かめています…", state_text)}
+                </p>
+                <div class="actions">
+                    <Show when=move || live.get()>
+                        <button type="button" disabled=move || working.get() on:click=move |_| act(false)>
+                            "止める"
+                        </button>
+                    </Show>
+                    <Show when=move || !live.get()>
+                        <button
+                            type="button"
+                            class="primary"
+                            disabled=move || working.get() || !preview.with(|p| p.as_ref().is_some_and(can_start))
+                            on:click=move |_| act(true)
+                        >
+                            {move || if working.get() { "始めています…" } else { "始める" }}
+                        </button>
+                    </Show>
+                    <Show when=move || viewable.get()>
+                        <button type="button" class:primary=move || frame.with(Option::is_none) disabled=move || working.get() on:click=open_here>
+                            {move || if frame.with(Option::is_some) { "開き直す" } else { "ここで開く" }}
+                        </button>
+                        <button type="button" on:click=open_tab>"新しいタブで開く"</button>
+                    </Show>
+                    <button type="button" aria-expanded=move || log_open.get().to_string() on:click=toggle_log>
+                        "出力"
+                    </button>
+                </div>
+            </div>
+            {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{m}</Notice> })}
+            {move || poll_error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{m}</Notice> })}
+            {move || preview.with(|p| p.as_ref().and_then(|p| p.reason.clone())).map(|m| view! {
+                <Notice kind=NoticeKind::Warn>{format!("前の回の終わり：{m}")}</Notice>
+            })}
+            {move || preview.with(|p| p.as_ref().and_then(setup_text)).map(|m| view! { <p class="hint">{m}</p> })}
+            {move || preview.with(|p| p.as_ref().and_then(unviewable_text)).map(|m| view! { <p class="hint">{m}</p> })}
+            <Show when=move || log_open.get()>
+                <pre class="app-preview-log" tabindex="0" aria-label="アプリの出力の最後">
+                    {move || log.with(|l| match l {
+                        None => "取得中…".to_string(),
+                        Some(l) if l.text.is_empty() => "まだ出力がありません。".to_string(),
+                        Some(l) if l.truncated => format!("…（前は省いています）\n{}", l.text),
+                        Some(l) => l.text.clone(),
+                    })}
+                </pre>
+            </Show>
+            {move || frame.get().map(|url| view! {
+                <div class="app-preview-devices" role="group" aria-label="枠の大きさ">
+                    {Device::ALL.map(|one| view! {
+                        <button
+                            type="button"
+                            class="tab"
+                            class:on=move || device.get() == one
+                            aria-pressed=move || (device.get() == one).to_string()
+                            on:click=move |_| { device.try_set(one); }
+                        >
+                            {one.label()}
+                        </button>
+                    })}
+                </div>
+                <div class="app-preview-frame" class:fit=move || device.get() == Device::Fit>
+                    <iframe
+                        title="作っているアプリ"
+                        src=url
+                        sandbox=SANDBOX
+                        referrerpolicy="no-referrer"
+                        style=move || device.get().style()
+                    ></iframe>
+                </div>
+                <p class="hint">"同じブラウザで見られるのは、あとから開いた作業のアプリだけです。前に開いた作業のアプリのタブは閉じてください。"</p>
+            })}
+        </section>
+    }
+}

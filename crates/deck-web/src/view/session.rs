@@ -31,6 +31,7 @@ use crate::view::diff::{ReviewDraft, ReviewPending, SessionDiffView};
 use crate::view::markdown::markdown_view;
 use crate::view::notice_card::NoticeCard;
 use crate::view::parts::{BackLink, Chip, Notice, NoticeKind, PageHead};
+use crate::view::preview::PreviewView;
 use crate::view::quote_reply::quote_button;
 use crate::view::saver::saver_signal;
 use crate::view::start_thread::{StartThreadButton, ThreadLinks};
@@ -186,13 +187,15 @@ where
 }
 
 /// セッションの画面で出しているもの。作業用のセッションだけ、作業の変更（diff）とチェックポイントを
-/// 出せる。実行の記録（トレース）は、Deck が起動したセッションなら出せる。
+/// 出せる。実行の記録（トレース）は、Deck が起動したセッションなら出せる。作っているアプリは、Track に紐づいた
+/// 作業用のセッションで出す。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionTab {
     Chat = 0,
     Diff = 1,
     Checkpoints = 2,
     Trace = 3,
+    Preview = 4,
 }
 
 /// 今の縦のスクロールの位置（`pane` があれば欄の中、なければページ）。
@@ -290,12 +293,33 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 .is_some_and(|i| i.session.ownership.accepts_send())
         })
     });
+    // 作っているアプリは、Track に紐づいた作業だけ（dev server は Track ごとに1つ）。
+    let preview_track = Memo::new(move |_| {
+        let track = shared.snapshot.with(|s| {
+            let s = s.as_ref()?;
+            id.with_value(|id| crate::preview::track_of(&s.bindings, id))
+        })?;
+        can_diff.get().then_some(track)
+    });
+    let showing_preview =
+        Memo::new(move |_| preview_track.get().is_some() && tab.get() == SessionTab::Preview);
     let showing_trace = Memo::new(move |_| can_trace.get() && tab.get() == SessionTab::Trace);
     let showing_diff = Memo::new(move |_| can_diff.get() && tab.get() == SessionTab::Diff);
     let showing_checkpoints =
         Memo::new(move |_| can_diff.get() && tab.get() == SessionTab::Checkpoints);
-    let away_from_chat =
-        Memo::new(move |_| showing_diff.get() || showing_checkpoints.get() || showing_trace.get());
+    let away_from_chat = Memo::new(move |_| {
+        showing_diff.get()
+            || showing_checkpoints.get()
+            || showing_preview.get()
+            || showing_trace.get()
+    });
+    // アプリの様子も、初めて開いたときに読む。開いたアプリは、タブを替えても残す。
+    let preview_mounted = RwSignal::new(false);
+    Effect::new(move |_| {
+        if showing_preview.get() {
+            preview_mounted.try_set(true);
+        }
+    });
     // 実行の記録も、初めて開いたときに読む（開き直すたびに取り直す）。
     let trace_mounted = RwSignal::new(false);
     Effect::new(move |_| {
@@ -346,7 +370,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         Some(pane) => pane.jump_to_latest(),
         None => scroll_to_bottom(),
     };
-    let tab_tops = StoredValue::new([None::<f64>; 4]);
+    let tab_tops = StoredValue::new([None::<f64>; 5]);
     let switch_tab = move |to: SessionTab| {
         let Some(from) = tab.try_get_untracked() else {
             return;
@@ -608,6 +632,17 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                     "チェックポイント"
                 </button>
                 </Show>
+                <Show when=move || preview_track.get().is_some()>
+                <button
+                    type="button"
+                    class="tab"
+                    class:on=move || tab.get() == SessionTab::Preview
+                    aria-pressed=move || (tab.get() == SessionTab::Preview).to_string()
+                    on:click=move |_| switch_tab(SessionTab::Preview)
+                >
+                    "アプリを見る"
+                </button>
+                </Show>
                 <button
                     type="button"
                     class="tab"
@@ -640,6 +675,11 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 />
             </div>
         </Show>
+        {move || preview_mounted.get().then(|| preview_track.get()).flatten().map(|track| view! {
+            <div class="session-pane" hidden=move || !showing_preview.get()>
+                <PreviewView track=track shown=Signal::derive(move || showing_preview.get()) />
+            </div>
+        })}
         <Show when=move || trace_mounted.get() && can_trace.get()>
             <div class="session-pane" hidden=move || !showing_trace.get()>
                 <SessionTraceView
