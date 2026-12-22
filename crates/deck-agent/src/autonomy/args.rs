@@ -11,10 +11,14 @@ use crate::Worktree;
 pub(super) struct Flags {
     /// 値のない1文字の旗。まとめて書ける（`-la`）。
     pub short: &'static str,
-    /// 値を取る1文字の旗（`-n 5`・`-n5`）。
+    /// 値を取る1文字の旗（`-n 5`・`-n5`）。値を省ける旗は入れない（次の語は、値でなく旗や場所になる）。
     pub short_value: &'static str,
+    /// くっつけたときだけ値を受ける1文字の旗（`-U5`）。値がなければ受けない。
+    pub short_inline: &'static str,
     /// 読むファイルを取る1文字の旗。
     pub short_path: &'static str,
+    /// `-F=x` の `=` を、値でなく区切りとして捨てる道具（gh）か。読み違えるので受けない。
+    pub drops_equals: bool,
     /// `-20` のような数だけの旗を受ける。
     pub number: bool,
     /// 値のない長い旗。
@@ -48,6 +52,17 @@ impl Args<'_> {
                 .any(|(name, _)| names.contains(&name.as_str()))
     }
 
+    /// `names` の旗の値が、どれも数（`5`・`+5`）か。
+    pub fn numeric(&self, names: &[&str]) -> bool {
+        self.values
+            .iter()
+            .filter(|(name, _)| names.contains(&name.as_str()))
+            .all(|(_, value)| {
+                let digits = value.strip_prefix('+').unwrap_or(value);
+                !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+            })
+    }
+
     pub fn value(&self, names: &[&str]) -> Option<&str> {
         self.values
             .iter()
@@ -56,6 +71,9 @@ impl Args<'_> {
             .map(|(_, value)| value.as_str())
     }
 }
+
+/// 文を値に取る旗。
+const TEXT_FLAGS: [&str; 6] = ["m", "message", "b", "body", "t", "title"];
 
 /// `words` を旗とほかの語に分ける。知らない旗があれば、その旗を返す。
 pub(super) fn split<'a>(words: &'a [Word], flags: &Flags) -> Result<Args<'a>, String> {
@@ -75,11 +93,20 @@ pub(super) fn split<'a>(words: &'a [Word], flags: &Flags) -> Result<Args<'a>, St
         if word.glob {
             return Err(text.into());
         }
-        let mut next = |inline: Option<&str>| -> Result<String, String> {
+        let mut next = |name: &str, inline: Option<&str>| -> Result<String, String> {
             match inline {
                 Some(value) => Ok(value.to_string()),
+                // 旗に見える値は、読み方がずれたときに旗を隠せるので受けない。必ず値を取る、文の旗は別
+                // （本文は `- ` で始まることが多い）。
                 None => match words.next() {
-                    Some(value) if !value.glob => Ok(value.text.clone()),
+                    Some(value)
+                        if !value.glob
+                            && (!value.text.starts_with('-')
+                                || value.text == "-"
+                                || TEXT_FLAGS.contains(&name)) =>
+                    {
+                        Ok(value.text.clone())
+                    }
                     _ => Err(text.to_string()),
                 },
             }
@@ -94,9 +121,9 @@ pub(super) fn split<'a>(words: &'a [Word], flags: &Flags) -> Result<Args<'a>, St
             } else if flags.long_value.contains(&name)
                 || (inline.is_some() && flags.long_inline.contains(&name))
             {
-                args.values.push((name.into(), next(inline)?));
+                args.values.push((name.into(), next(name, inline)?));
             } else if flags.long_path.contains(&name) {
-                let value = next(inline)?;
+                let value = next(name, inline)?;
                 args.files.push(plain(&value));
                 args.values.push((name.into(), value));
             } else {
@@ -115,11 +142,15 @@ pub(super) fn split<'a>(words: &'a [Word], flags: &Flags) -> Result<Args<'a>, St
                 continue;
             }
             let path = flags.short_path.contains(c);
-            if !path && !flags.short_value.contains(c) {
+            let tail = &cluster[at + c.len_utf8()..];
+            let inline = flags.short_inline.contains(c) && !tail.is_empty();
+            if !path && !inline && !flags.short_value.contains(c) {
                 return Err(text.into());
             }
-            let tail = &cluster[at + c.len_utf8()..];
-            let value = next((!tail.is_empty()).then_some(tail))?;
+            if flags.drops_equals && tail.starts_with('=') {
+                return Err(text.into());
+            }
+            let value = next(&name, (!tail.is_empty()).then_some(tail))?;
             if path {
                 args.files.push(plain(&value));
             }
@@ -138,13 +169,16 @@ pub(super) fn plain(text: &str) -> Word {
 }
 
 /// 秘密が入っていることの多い名前（フォルダとファイル）。
-const SECRET_NAMES: [&str; 18] = [
+const SECRET_NAMES: [&str; 27] = [
     ".git",
+    ".env",
+    ".envs",
     ".envrc",
     ".ssh",
     ".gnupg",
     ".aws",
     ".kube",
+    ".docker",
     ".netrc",
     ".npmrc",
     ".pypirc",
@@ -155,13 +189,41 @@ const SECRET_NAMES: [&str; 18] = [
     "credentials.toml",
     "auth.json",
     "secrets",
+    "secrets.json",
+    "secrets.yaml",
+    "secrets.yml",
+    "secrets.toml",
+    "secrets.txt",
+    "secrets.properties",
     "service-account.json",
     "service_account.json",
 ];
-/// この名前で始まるもの（公開鍵の `.pub` を除く）。
-const SECRET_HEADS: [&str; 4] = ["id_rsa", "id_ed25519", "id_ecdsa", "secrets."];
+/// この名前で始まるもの（公開鍵の `.pub` と、見本の `.example` などを除く）。
+const SECRET_HEADS: [&str; 7] = [
+    "id_rsa",
+    "id_dsa",
+    "id_ed25519",
+    "id_ecdsa",
+    ".env.",
+    ".env-",
+    ".env_",
+];
 /// この名前で終わるもの。
-const SECRET_ENDS: [&str; 7] = [".pem", ".key", ".p12", ".pfx", ".env", ".jks", ".keystore"];
+const SECRET_ENDS: [&str; 9] = [
+    ".pem",
+    ".key",
+    ".p8",
+    ".p12",
+    ".pfx",
+    ".env",
+    ".jks",
+    ".keystore",
+    ".tfvars",
+];
+/// 控えの名前の終わり。元の名前で見る。
+const BACKUP_ENDS: [&str; 5] = [".bak", ".old", ".orig", ".backup", "~"];
+/// 値の入っていない見本。
+const SAMPLE_ENDS: [&str; 3] = [".example", ".sample", ".template"];
 
 pub(super) const SECRET: &str = "秘密の入ることが多いファイルに触る";
 
@@ -169,35 +231,44 @@ pub(super) const SECRET: &str = "秘密の入ることが多いファイルに�
 pub(super) fn is_secret(path: &str) -> bool {
     path.split('/').any(|name| {
         let lower = name.to_ascii_lowercase();
-        // 控えの名前（`server.key.bak`）は、元の名前で見る。
-        let name = [".bak", ".old", ".orig", ".backup", "~"]
+        let name = BACKUP_ENDS
             .iter()
             .find_map(|end| lower.strip_suffix(end))
             .unwrap_or(&lower);
-        let example = [".example", ".sample", ".template"]
-            .iter()
-            .any(|end| name.ends_with(end));
-        if SECRET_NAMES.contains(&name) {
-            return true;
-        }
-        if let Some(rest) = name.strip_prefix(".env") {
-            return !example && !rest.starts_with(char::is_alphabetic);
-        }
-        (SECRET_HEADS.iter().any(|head| name.starts_with(head)) && !name.ends_with(".pub"))
+        let public = name.ends_with(".pub") || SAMPLE_ENDS.iter().any(|end| name.ends_with(end));
+        SECRET_NAMES.contains(&name)
+            || (SECRET_HEADS.iter().any(|head| name.starts_with(head)) && !public)
             || SECRET_ENDS.iter().any(|end| name.ends_with(end))
     })
 }
 
-/// `Read` の道具にも同じ名前を聞かせる、Claude Code の規則。
-pub(super) fn secret_rules() -> impl Iterator<Item = String> {
-    let names = SECRET_NAMES
+/// `Read` の道具にも同じ名前を聞かせる、Claude Code の規則。[`is_secret`] より広くてよい（届いたものは
+/// Deck が見て、見本などは許す）。
+pub(super) fn secret_rules() -> Vec<String> {
+    let mut patterns: Vec<String> = Vec::new();
+    let mut add = |name: String| {
+        patterns.extend(BACKUP_ENDS.iter().map(|end| format!("{name}{end}")));
+        patterns.push(name);
+    };
+    for name in SECRET_NAMES {
+        add(name.to_string());
+    }
+    for head in SECRET_HEADS {
+        add(format!("{head}*"));
+    }
+    for end in SECRET_ENDS {
+        add(format!("*{end}"));
+    }
+    let mut rules: Vec<String> = patterns
         .iter()
-        .flat_map(|name| [format!("Read(**/{name})"), format!("Read(**/{name}/**)")]);
-    let heads = SECRET_HEADS.iter().map(|head| format!("Read(**/{head}*)"));
-    let ends = SECRET_ENDS
-        .iter()
-        .flat_map(|end| [format!("Read(**/*{end})"), format!("Read(**/*{end}.*)")]);
-    names.chain(heads).chain(ends)
+        .map(|pattern| format!("Read(**/{pattern})"))
+        .collect();
+    rules.extend(
+        SECRET_NAMES
+            .iter()
+            .map(|name| format!("Read(**/{name}/**)")),
+    );
+    rules
 }
 
 /// `path`（絶対パスか、作業フォルダからの道のり）の、字面とリンクの先のどちらかが秘密の名前か。
@@ -246,9 +317,29 @@ pub(super) struct Places<'a> {
     pub tree: &'a Worktree,
     pub autonomy: &'a WorkAutonomy,
     pub cwd: PathBuf,
-    /// 前のコマンドかファイルから、標準入力に中身が渡るか。
+    /// 前のコマンドかヒアドキュメントから、標準入力に中身が渡るか。
     pub piped: bool,
+    /// 同じ文の前のコマンドが、作業フォルダをどう変えるか。確かめるのは文が動く前なので、変わったあとの
+    /// ことは分からない。
+    pub changed: Changed,
 }
+
+/// 同じ文の前のコマンドによる変わり方。並びは軽い順。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Changed {
+    /// 変わらない。
+    No,
+    /// ファイルを書く・消すか、空のフォルダを作る。どれも1つずつ確かめた場所なので、まとめて読んでもよい。
+    Files,
+    /// フォルダごと移るか、`.gitignore` が変わる。どこに何があり、何が無視されるかは分からない。
+    Moved,
+    /// 何が置かれるか分からない（`git merge`・`git stash apply` など）。
+    Any,
+}
+
+/// 前のコマンドの結果しだいで変わる確かめを、別の実行に分けさせる。
+pub(super) const SPLIT: &str = "同じ文の前のコマンドがファイルを変えるので、先に確かめられない。\
+ここで分けて、別々に実行する";
 
 impl Places<'_> {
     /// 今いる場所からの道のりを、作業フォルダからの道のりにする（絶対パスはそのまま）。
@@ -292,6 +383,9 @@ impl Places<'_> {
         if path.contains('^') {
             return Verdict::rephrase("`^` を含む名前は読めない");
         }
+        if self.changed == Changed::Any {
+            return Verdict::rephrase(SPLIT);
+        }
         let resolved = self.resolve(path);
         if touches_secret(self.tree, &resolved) {
             Verdict::ask(SECRET)
@@ -309,6 +403,9 @@ impl Places<'_> {
         let path = word.text.as_str();
         if !word.glob {
             return Ok(vec![path.to_string()]);
+        }
+        if self.changed >= Changed::Moved {
+            return Err(Verdict::rephrase(SPLIT));
         }
         // 展開した名前が旗にならない形だけ。
         if path.starts_with(['*', '?', '[', '-'])
@@ -371,29 +468,91 @@ impl Places<'_> {
         Ok(found)
     }
 
-    /// `word`（`*` などを含んでよい）が、今あるフォルダに当たるか。
+    /// `word`（`*` などを含んでよい）が、フォルダに当たりうるか。同じ文でフォルダが移るときは、まだない
+    /// 場所もフォルダとみなす。
     pub fn hits_dir(&self, word: &Word) -> bool {
         self.expand(word).is_ok_and(|paths| {
-            paths.iter().any(|path| {
-                self.tree
-                    .on_disk(&self.resolve(path))
-                    .is_some_and(|path| path.is_dir())
-            })
+            paths
+                .iter()
+                .any(|path| match self.tree.on_disk(&self.resolve(path)) {
+                    Some(path) => path.is_dir(),
+                    None => self.changed >= Changed::Moved,
+                })
         })
     }
 
-    /// `path` のフォルダの中に、git に入れておらず無視もしていない秘密があるか。調べられなければ、
-    /// あるとみなす。
-    pub fn has_loose_secret(&self, path: &str) -> bool {
-        let Some(dir) = self.tree.relative(&self.resolve(path)) else {
-            return true;
-        };
-        self.tree
-            .loose_files(&dir.to_string_lossy())
-            .is_none_or(|files| files.iter().any(|file| is_secret(file)))
+    /// 作業フォルダの中か（依存のソースなどの、読むだけのフォルダを含まない）。その場所のコードを動かす
+    /// ものに使う。
+    pub fn own(&self, word: &Word) -> Verdict {
+        if word.glob {
+            return Verdict::rephrase("動かすものの場所は、`*` を使わずに書く");
+        }
+        match self.read(word) {
+            Verdict::Read if !self.tree.contains(&self.resolve(&word.text)) => {
+                Verdict::ask("作業フォルダの外のコードを動かす")
+            }
+            verdict => verdict,
+        }
     }
 
-    /// まとめて移す・写す・消すものの中に、リンク（移すと指す先が変わる）も守る場所もないか。
+    /// `dir`（作業フォルダからの道のり）の中の、git にまだ入っていない変更をまとめて扱ってよいか。
+    /// `untracked` は、git に入れていないファイルも含めるか。
+    pub fn changes_ok(&self, dir: &str, untracked: bool) -> Verdict {
+        if self.changed >= Changed::Moved {
+            return Verdict::rephrase(SPLIT);
+        }
+        match self.tree.changed_files(dir, untracked) {
+            Some(files) if !files.iter().any(|file| is_secret(file)) => Verdict::Read,
+            Some(_) => Verdict::ask("秘密らしいファイルが、まとめて入る"),
+            None => Verdict::ask("まとめて入るファイルを調べられない"),
+        }
+    }
+
+    /// `word` に当たるフォルダを、1つずつ `check` で確かめる。
+    pub fn each_dir(&self, word: &Word, check: impl Fn(&str) -> Verdict) -> Verdict {
+        if !self.hits_dir(word) {
+            return Verdict::Read;
+        }
+        match self.expand(word) {
+            Ok(paths) => paths
+                .iter()
+                .filter(|path| self.hits_dir(&plain(path)))
+                .map(|path| check(path))
+                .fold(Verdict::Read, Verdict::and),
+            Err(refused) => refused,
+        }
+    }
+
+    /// `rg` でフォルダ `path` の中を探してよいか。`rg` は、名前で渡したフォルダは無視していても読み、
+    /// `.ignore` の決まりも使う。
+    pub fn searchable(&self, path: &str) -> Verdict {
+        if self.changed >= Changed::Moved {
+            return Verdict::rephrase(SPLIT);
+        }
+        const HOW: &str =
+            "秘密らしいファイルか、git で無視しているフォルダに当たる。`git grep -n <語>` を使う";
+        let dir = match self.tree.relative(&self.resolve(path)) {
+            Some(dir) => dir.to_string_lossy().into_owned(),
+            // 読んでよい依存のソース。
+            None => return Verdict::Read,
+        };
+        let own_rules = [".ignore", ".rgignore"]
+            .iter()
+            .any(|name| self.tree.on_disk(name).is_some());
+        let ok = !own_rules
+            && !self.tree.is_ignored(&dir)
+            && self
+                .tree
+                .changed_files(&dir, true)
+                .is_some_and(|files| !files.iter().any(|file| is_secret(file)));
+        if ok {
+            Verdict::Read
+        } else {
+            Verdict::rephrase(HOW)
+        }
+    }
+
+    /// まとめて移す・写す・消すものの中に、リンク（移すと指す先が変わる）も、守る場所も、秘密もないか。
     pub fn movable(&self, path: &str) -> Verdict {
         const LINK: &str = "リンクを含むものは、まとめて移す・写す・消すことができない";
         let Some(top) = self.tree.on_disk(&self.resolve(path)) else {
@@ -424,6 +583,9 @@ impl Places<'_> {
                 if is_link(&path) {
                     return Verdict::rephrase(LINK);
                 }
+                if is_secret(&entry.file_name().to_string_lossy()) {
+                    return Verdict::ask(SECRET);
+                }
                 if crate::is_protected(Path::new(&entry.file_name())) {
                     return Verdict::ask(PROTECTED);
                 }
@@ -450,6 +612,9 @@ impl Places<'_> {
         if path.contains('^') {
             return Verdict::rephrase("`^` を含む名前は使えない");
         }
+        if self.changed == Changed::Any {
+            return Verdict::rephrase(SPLIT);
+        }
         let path = self.resolve(path);
         if touches_secret(self.tree, &path) {
             return Verdict::ask(SECRET);
@@ -473,8 +638,11 @@ impl Places<'_> {
     /// `cd <path>` のあとの場所。作業フォルダの中の、今あるフォルダのときだけ。
     pub fn enter(&self, word: &Word) -> Result<PathBuf, Verdict> {
         let path = word.text.as_str();
-        if word.glob || path == "-" || has_dots(path) {
-            return Err(Verdict::rephrase(DOTS));
+        // `cd -P` や `cd --` は、その名前のフォルダがあっても、行き先のない `cd`（ホーム）になる。
+        if word.glob || path.is_empty() || path.starts_with(['-', '+']) || has_dots(path) {
+            return Err(Verdict::rephrase(
+                "`cd` は、作業フォルダの中のフォルダの名前だけで書く",
+            ));
         }
         let resolved = self.resolve(path);
         if !self.tree.contains(&resolved) {
@@ -532,6 +700,11 @@ mod tests {
             "id_ed25519",
             "x/credentials.json",
             "secrets.yaml",
+            ".env-prod",
+            "server.key~",
+            ".netrc.old",
+            "AuthKey.p8",
+            "x.tfvars",
             ".git/config",
             ".npmrc",
             ".envrc",
@@ -543,7 +716,9 @@ mod tests {
         }
         for plain in [
             ".env.example",
+            ".env.sample",
             "src/env.rs",
+            "src/secrets.rs",
             "id_rsa.pub",
             ".gitignore",
             ".github/workflows/ci.yml",

@@ -62,7 +62,7 @@ Issue に「完了の条件」の節があれば、そのコマンドを走ら�
 結果を書いてください（そろっていなければ、AI のレビューの前に差し戻します）。走らせるのはリポジトリの\
 テスト・lint・ビルドなど確かめのコマンドだけで、それ以外の操作に見えるものは走らせず、本文にそう書いてください。\
 push の前には、手元でフォーマット・lint・テスト（Rust なら `cargo fmt --all`・`cargo clippy --workspace \
---all-targets -- -D warnings`・`cargo test`）を通してください。同じ PR の CI の失敗が続くと、Deck は\
+--all-targets --locked -- -D warnings`・`cargo test --locked`）を通してください。同じ PR の CI の失敗が続くと、Deck は\
 知らせるのをやめて利用者の判断を待ちます。";
 
 /// 知らせた節目と CI の直しの繰り返しの記録を残すファイル（`<data_dir>` の下）。
@@ -273,7 +273,8 @@ pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
                         "{PR_NOTICE}PR #{}（head {}）の CI が落ちました。`gh pr checks {}` と \
                          `gh run view --log-failed` で落ちた検査を確かめて直してください。push の前に、\
                          手元でフォーマット・lint・テスト（Rust なら `cargo fmt --all`・`cargo clippy \
-                         --workspace --all-targets -- -D warnings`・`cargo test`）を通してください。",
+                         --workspace --all-targets --locked -- -D warnings`・`cargo test --locked`）\
+                         を通してください。",
                         pr.number,
                         short(head),
                         pr.number

@@ -16,7 +16,7 @@ use crate::FileConfig;
 /// 企画ごとの設定を書くファイル。設定のファイルと同じフォルダに置く。
 ///
 /// [`crate::CLAUDE_ACCOUNTS_FILE`] と同じく設定の欄にしないのは、前の版が設定の知らない欄を受け付けない
-/// ため。別のファイルなら、書いたままでも前の版に戻せる（前の版は読まず、今までどおり聞く）。
+/// ため。別のファイルなら、書いたままでも前の版に戻せる（前の版は読まず、今までの許可の規則で動かす）。
 ///
 /// 中身は `{"projects": {"projectdeck": {"enabled": true, "commands": ["python3 scripts/check.py"]}}}`。
 pub const WORK_AUTONOMY_FILE: &str = "work-autonomy.json";
@@ -174,7 +174,7 @@ impl Service {
         };
         if spec.push_branch.is_none() {
             eprintln!(
-                "deck-service: {} は Deck が用意した作業フォルダでないので、許可は今までどおり聞く",
+                "deck-service: {} は Deck が用意した作業フォルダでないので、今までの許可の規則で動かす",
                 spec.cwd.display()
             );
             return Ok(());

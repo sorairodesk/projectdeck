@@ -1,11 +1,75 @@
 //! git と gh のほかのコマンドの判定。知っているコマンドの、知っている旗だけを許す。
 
-use super::args::{Args, Flags, Places, placed, split};
+use super::args::{Args, Changed, Flags, Places, placed, split};
 use super::shell::Word;
 use super::{Verdict, git};
 
+/// 引用符の外の `*` などを渡せるコマンド（[`READERS`] のほか）。場所として展開して確かめる。
+const TAKES_GLOBS: [&str; 10] = [
+    "git", "grep", "egrep", "fgrep", "rg", "jq", "sed", "uniq", "timeout", "time",
+];
+
 /// 1つのコマンド（環境変数・リダイレクトを除いたもの）の扱い。
 pub(super) fn judge(places: &Places, words: &[Word]) -> Verdict {
+    let verdict = judge_known(places, words);
+    let takes_globs = words.first().is_none_or(|first| {
+        let name = first.text.as_str();
+        TAKES_GLOBS.contains(&name) || READERS.iter().any(|(reader, _)| *reader == name)
+    });
+    if takes_globs || !words.iter().any(|word| word.glob) {
+        verdict
+    } else {
+        verdict.and(Verdict::rephrase(
+            "引用符の外の `*`・`?`・`[ ]` は、ファイルの名前に変わりうる。引用符で囲むか、名前を1つずつ書く",
+        ))
+    }
+}
+
+/// このコマンドのあとで、作業フォルダがどう変わっているか（[`Changed`]）。
+pub(super) fn effect(places: &Places, words: &[Word]) -> Changed {
+    let Some((first, rest)) = words.split_first() else {
+        return Changed::No;
+    };
+    match first.text.as_str() {
+        "timeout" => effect(places, rest.get(1..).unwrap_or_default()),
+        "time" => effect(places, rest),
+        "touch" | "tee" | "rm" | "mkdir" | "rmdir" | "chmod" => writes(places, rest, 0),
+        // 最後の語は先。
+        "cp" | "mv" => writes(places, rest, rest.len().saturating_sub(1)),
+        "git" => match rest.iter().find(|word| !word.text.starts_with('-')) {
+            Some(sub) => match sub.text.as_str() {
+                "merge" | "pull" | "cherry-pick" | "revert" | "stash" | "checkout" | "switch" => {
+                    Changed::Any
+                }
+                "rm" | "mv" => writes(places, rest, rest.len()),
+                _ => Changed::No,
+            },
+            None => Changed::No,
+        },
+        _ => Changed::No,
+    }
+}
+
+/// `words` に書く・消すときの変わり方。先頭の `moved` 個は、フォルダなら中身ごと移る。
+fn writes(places: &Places, words: &[Word], moved: usize) -> Changed {
+    let heavy = words.iter().enumerate().any(|(at, word)| {
+        changes_ignores(word)
+            || (at < moved && !word.text.starts_with('-') && places.hits_dir(word))
+    });
+    if heavy {
+        Changed::Moved
+    } else {
+        Changed::Files
+    }
+}
+
+/// 書くと、git が無視するファイルが変わるか。
+pub(super) fn changes_ignores(word: &Word) -> bool {
+    let name = word.text.trim_end_matches('/').rsplit('/').next();
+    name.is_some_and(|name| name.eq_ignore_ascii_case(".gitignore"))
+}
+
+fn judge_known(places: &Places, words: &[Word]) -> Verdict {
     let Some((first, rest)) = words.split_first() else {
         return Verdict::rephrase("コマンドがない");
     };
@@ -76,6 +140,19 @@ pub(super) fn judge(places: &Places, words: &[Word]) -> Verdict {
                 Verdict::ask("時計を変えうる `date`")
             }
         }
+        "hostname" | "tty" if rest.is_empty() => Verdict::Read,
+        "seq" => {
+            let number = |word: &Word| {
+                let text = word.text.as_str();
+                text.len() <= 6 && !text.is_empty() && text.chars().all(|c| c.is_ascii_digit())
+            };
+            if (1..=3).contains(&rest.len()) && rest.iter().all(number) {
+                Verdict::Read
+            } else {
+                Verdict::rephrase("`seq` は数だけを書く")
+            }
+        }
+        "swift" => swift(places, rest),
         "find" => find(places, rest),
         "grep" | "egrep" | "fgrep" => grep(places, rest),
         "rg" => ripgrep(places, rest),
@@ -111,6 +188,9 @@ pub(super) fn judge(places: &Places, words: &[Word]) -> Verdict {
                         && args.rest.iter().any(|word| places.hits_dir(word)) =>
                 {
                     Verdict::rephrase(format!("`{name}` は、フォルダでなくファイルを1つずつ書く"))
+                }
+                Ok(args) if !args.numeric(&["n", "lines", "bytes", "U", "max-depth", "L"]) => {
+                    Verdict::rephrase(format!("`{name}` の数の旗には、数だけを書く"))
                 }
                 Ok(args) => read_all(places, &args),
                 Err(flag) => unknown_flag(name, &flag),
@@ -199,7 +279,9 @@ const fn flags(short: &'static str) -> Flags {
     Flags {
         short,
         short_value: "",
+        short_inline: "",
         short_path: "",
+        drops_equals: false,
         number: false,
         long: &[],
         long_inline: &[],
@@ -209,7 +291,7 @@ const fn flags(short: &'static str) -> Flags {
 }
 
 /// 残りの語をすべて「読むファイル」とみなせるコマンド。
-const READERS: [(&str, Flags); 20] = [
+const READERS: [(&str, Flags); 23] = [
     ("cat", flags("nAbEsTvet")),
     ("tac", flags("")),
     ("nl", flags("")),
@@ -235,7 +317,8 @@ const READERS: [(&str, Flags); 20] = [
     (
         "stat",
         Flags {
-            short_value: "cf",
+            // `-f` は、GNU では値のない旗、macOS では書式。
+            short_value: "c",
             long_value: &["format"],
             ..flags("L")
         },
@@ -288,6 +371,27 @@ const READERS: [(&str, Flags); 20] = [
         },
     ),
     ("comm", flags("123")),
+    (
+        "paste",
+        Flags {
+            short_value: "d",
+            ..flags("s")
+        },
+    ),
+    (
+        "column",
+        Flags {
+            short_value: "s",
+            ..flags("t")
+        },
+    ),
+    (
+        "base64",
+        Flags {
+            long: &["decode"],
+            ..flags("d")
+        },
+    ),
     ("sha256sum", flags("")),
 ];
 
@@ -415,6 +519,9 @@ fn grep(places: &Places, words: &[Word]) -> Verdict {
     };
     // Claude Code の中の `grep` は別のもの（ugrep、`--hidden`）に替わっていて、フォルダを渡すか、読むものを
     // 渡さないと、`-r` がなくても隠しファイルまで読む。
+    if !args.numeric(&CONTEXT) {
+        return Verdict::rephrase(NUMBERS);
+    }
     let given = args.has(&["e", "regexp"]);
     let files = args.rest.get(usize::from(!given)..).unwrap_or_default();
     if (files.is_empty() && !places.piped) || files.iter().any(|word| places.hits_dir(word)) {
@@ -425,8 +532,28 @@ fn grep(places: &Places, words: &[Word]) -> Verdict {
     read_after_pattern(places, &args, given)
 }
 
+/// 前後の行の数などの、数を取る旗。
+pub(super) const CONTEXT: [&str; 11] = [
+    "A",
+    "B",
+    "C",
+    "m",
+    "M",
+    "context",
+    "after-context",
+    "before-context",
+    "max-count",
+    "max-depth",
+    "max-columns",
+];
+pub(super) const NUMBERS: &str = "前後の行や件数の旗には、数だけを書く";
+const PATTERN: &str = "探す語や式は、引用符で囲む（`*` や `[ ]` が、ファイルの名前に変わりうる）";
+
 /// 最初の語が探す語で、残りが読むファイル。
 fn read_after_pattern(places: &Places, args: &Args, given: bool) -> Verdict {
+    if !given && args.rest.first().is_some_and(|word| word.glob) {
+        return Verdict::rephrase(PATTERN);
+    }
     args.files
         .iter()
         .chain(args.rest.iter().copied().skip(usize::from(!given)))
@@ -481,48 +608,44 @@ fn ripgrep(places: &Places, words: &[Word]) -> Verdict {
         Ok(args) => args,
         Err(flag) => return unknown_flag("rg", &flag),
     };
-    // 絞り込みの `-g` は、無視するファイルと隠しファイルの決まりを上書きして読ませる。
-    let globs_ok = args
+    if !args.numeric(&CONTEXT) {
+        return Verdict::rephrase(NUMBERS);
+    }
+    // 当たるものを選ぶ `-g` は、無視するファイルと隠しファイルの決まりを上書きして読ませる。
+    let only_excludes = args
         .values
         .iter()
         .filter(|(name, _)| name == "g" || name == "glob")
-        .all(|(_, value)| glob_filter_ok(value));
-    if !globs_ok {
-        return Verdict::rephrase("`rg -g` は `'*.rs'` のような拡張子か、除く `'!…'` だけにする");
+        .all(|(_, value)| value.starts_with('!') && !value[1..].starts_with('!'));
+    if !only_excludes {
+        return Verdict::rephrase(
+            "`rg -g` は、無視しているファイルも読む。`rg -t rust <語>` のような種類か、\
+             `git grep -n <語> -- '*.rs'` を使う",
+        );
     }
     let given = args.has(&["e", "regexp", "files"]);
     let verdict = read_after_pattern(places, &args, given);
-    // フォルダの中を探すと、git に入れていないファイルも読む。名前で絞っていれば当たらない。
-    let named = args
-        .values
-        .iter()
-        .any(|(name, value)| (name == "g" || name == "glob") && !value.starts_with('!'));
-    let dirs = args.rest.get(usize::from(!given)..).unwrap_or_default();
-    let loose = match dirs {
-        [] => !places.piped && places.has_loose_secret("."),
-        dirs => dirs.iter().any(|word| {
-            places.hits_dir(word) && (word.glob || places.has_loose_secret(&word.text))
-        }),
-    };
-    if verdict == Verdict::Read && !named && !args.has(&["files"]) && loose {
-        return Verdict::rephrase(
-            "秘密らしい名前の、git に入れていないファイルがある。`git grep -n <語>` を使う",
-        );
+    if args.has(&["files"]) {
+        return verdict;
     }
-    verdict
+    // フォルダの中を探すと、git に入れていないファイルも読む。
+    let searched = match args.rest.get(usize::from(!given)..).unwrap_or_default() {
+        [] if places.piped => Verdict::Read,
+        [] => places.searchable("."),
+        paths => paths
+            .iter()
+            .map(|word| places.each_dir(word, |dir| places.searchable(dir)))
+            .fold(Verdict::Read, Verdict::and),
+    };
+    verdict.and(searched)
 }
 
+/// git に渡す場所の形。`'*.rs'` のように、最後が拡張子で絞られているか、`*` などがないものだけ。
 pub(super) fn glob_filter_ok(value: &str) -> bool {
-    if value.starts_with('!') {
-        return true;
-    }
     let last = value.rsplit('/').next().unwrap_or_default();
     let named = match last.strip_prefix("*.") {
         Some(end) => !end.is_empty() && end.chars().all(|c| c.is_ascii_alphanumeric()),
-        None => {
-            last.starts_with(|c: char| c.is_ascii_alphanumeric())
-                && !last.contains(['*', '?', '[', '{'])
-        }
+        None => !value.contains(['*', '?', '[', '{']),
     };
     named && !super::args::is_secret(value) && !value.split('/').any(|part| part.starts_with('.'))
 }
@@ -582,6 +705,7 @@ fn jq(places: &Places, words: &[Word]) -> Verdict {
         Err(flag) => return unknown_flag("jq", &flag),
     };
     match args.rest.first() {
+        Some(program) if program.glob => Verdict::rephrase(PATTERN),
         Some(program) if jq_program_ok(&program.text) => read_after_pattern(places, &args, false),
         _ => Verdict::rephrase("`jq` の式で環境変数やほかのファイルは読めない"),
     }
@@ -632,6 +756,7 @@ fn copy(places: &Places, name: &str, words: &[Word]) -> Verdict {
     // 先が今あるファイルでなければ、フォルダに入れるとき（同じ文の `mkdir` で作るものも）にできる
     // ファイルの名前でも確かめる（`cp docs/CLAUDE.md .` など）。
     let onto_file = sources.len() == 1
+        && places.changed == Changed::No
         && !target.text.ends_with('/')
         && places
             .tree
@@ -653,7 +778,8 @@ fn copy(places: &Places, name: &str, words: &[Word]) -> Verdict {
             .and(places.movable(&source.text));
         if !onto_file {
             verdict = verdict.and(match placed(&target.text, &source.text) {
-                Some(word) => places.write(&word),
+                // 先に同じ名前のフォルダがあれば、その中のリンクの先にも書く。
+                Some(word) => places.write(&word).and(places.movable(&word.text)),
                 None => Verdict::rephrase("写す・移すファイルの名前を読めない"),
             });
         }
@@ -706,7 +832,7 @@ fn cargo(places: &Places, words: &[Word]) -> Verdict {
             "keep-going",
             "document-private-items",
         ],
-        long_inline: &["color", "message-format"],
+        long_inline: &["color"],
         long_value: &[
             "package",
             "exclude",
@@ -722,6 +848,7 @@ fn cargo(places: &Places, words: &[Word]) -> Verdict {
             "edition",
             "invert",
             "format-version",
+            "message-format",
         ],
         long_path: &["manifest-path"],
         ..flags("rqvi")
@@ -758,7 +885,8 @@ fn cargo(places: &Places, words: &[Word]) -> Verdict {
         return Verdict::rephrase("`cargo` の旗の値がない");
     }
     // 依存を書き換えた Cargo.toml で動かすと、新しいパッケージを取ってきて、その build.rs が動く。
-    if sub != "fmt" && !args.has(&["locked", "offline", "frozen"]) {
+    // `--offline` だけでは Cargo.lock を書き換え、手元にある別の版を動かす。
+    if sub != "fmt" && !args.has(&["locked", "frozen"]) {
         return Verdict::rephrase(format!(
             "`cargo {sub}` には `--locked` を付ける（依存を変えない）。依存を変える必要があるなら、\
              `cargo update` か `cargo add` を実行すると利用者に聞く"
@@ -793,8 +921,42 @@ fn cargo(places: &Places, words: &[Word]) -> Verdict {
     }
     args.files
         .iter()
-        .map(|word| places.read(word))
+        .map(|word| places.own(word))
         .fold(Verdict::Write, Verdict::and)
+}
+
+/// `swift build`・`swift test`。依存を新しく解かせない。
+fn swift(places: &Places, words: &[Word]) -> Verdict {
+    const FLAGS: Flags = Flags {
+        short_value: "cj",
+        long: &[
+            "disable-automatic-resolution",
+            "build-tests",
+            "parallel",
+            "quiet",
+            "verbose",
+            "skip-build",
+        ],
+        long_value: &["configuration", "target", "product", "filter", "skip"],
+        long_path: &["package-path"],
+        ..flags("qv")
+    };
+    let rest = match words {
+        [sub, rest @ ..] if ["build", "test"].contains(&sub.text.as_str()) => rest,
+        _ => return Verdict::ask("Swift のビルドと試験のほかの命令"),
+    };
+    match split(rest, &FLAGS) {
+        Ok(args) if !args.has(&["disable-automatic-resolution"]) => Verdict::rephrase(
+            "`swift` には `--disable-automatic-resolution` を付ける（依存を変えない）",
+        ),
+        Ok(args) if !args.rest.is_empty() => Verdict::rephrase("`swift` の知らない語がある"),
+        Ok(args) => args
+            .files
+            .iter()
+            .map(|word| places.own(word))
+            .fold(Verdict::Write, Verdict::and),
+        Err(flag) => unknown_flag("swift", &flag),
+    }
 }
 
 /// rustc の lint の旗だけか（`-D warnings`・`-Aclippy::x`）。`-C linker=…` などは受けない。
@@ -923,7 +1085,7 @@ fn pytest(places: &Places, words: &[Word]) -> Verdict {
             }
             // `tests/a.py::test_b` のファイルの部分。
             let file = word.text.split("::").next().unwrap_or_default();
-            places.read(&Word {
+            places.own(&Word {
                 text: file.into(),
                 ..(*word).clone()
             })
@@ -944,19 +1106,33 @@ fn python(places: &Places, words: &[Word]) -> Verdict {
                     ..flags("vqf")
                 };
                 match split(rest, &FLAGS) {
-                    // 残りの語は、試験の名前か `discover`。
+                    Ok(args) if args.value(&["p"]).is_some_and(|p| p.contains('/')) => {
+                        Verdict::rephrase("`-p` には、`test_*.py` のようなファイルの名前だけを書く")
+                    }
+                    // 残りの語は、`discover` とその場所か、試験の名前（場所としても読まれる）。
                     Ok(args) => args
                         .files
                         .iter()
-                        .map(|word| places.read(word))
+                        .chain(args.rest.iter().copied())
+                        .map(|word| places.own(word))
                         .fold(Verdict::Write, Verdict::and),
                     Err(flag) => unknown_flag("unittest", &flag),
                 }
             }
-            "py_compile" | "compileall" => match split(rest, &flags("q")) {
-                Ok(args) => Verdict::Write.and(read_all(places, &args)),
-                Err(flag) => unknown_flag("python3", &flag),
-            },
+            // `-` は標準入力からファイルの名前を読む。
+            "py_compile"
+                if !rest.is_empty()
+                    && rest.iter().all(|word| {
+                        word.text.ends_with(".py") && !word.text.starts_with(['-', '@'])
+                    }) =>
+            {
+                rest.iter()
+                    .map(|word| places.write(word))
+                    .fold(Verdict::Write, Verdict::and)
+            }
+            "py_compile" | "compileall" => {
+                Verdict::rephrase("`python3 -m py_compile <ファイル>.py` の形で、1つずつ書く")
+            }
             "pip" | "ensurepip" | "venv" => Verdict::ask("パッケージを入れるか、依存を変える"),
             _ => Verdict::ask("Deck が知らない Python のモジュールを動かす"),
         },
@@ -967,16 +1143,27 @@ fn python(places: &Places, words: &[Word]) -> Verdict {
 /// 台本を動かすもの。中身をその場で書く形は言い直させ、ファイルの台本は聞く。
 fn interpreter(places: &Places, name: &str, words: &[Word]) -> Verdict {
     match words {
-        [check, file] if check.text == "-n" && ["bash", "sh", "zsh"].contains(&name) => {
+        // `+n` は `-n` を打ち消し、`-` は標準入力の台本を動かす。
+        [check, file]
+            if check.text == "-n"
+                && ["bash", "sh", "zsh"].contains(&name)
+                && !file.glob
+                && !file.text.is_empty()
+                && !file.text.starts_with(['-', '+']) =>
+        {
             places.read(file)
         }
         [test, rest @ ..]
             if name == "node"
                 && test.text == "--test"
-                && rest.iter().all(|word| !word.text.starts_with('-')) =>
+                // node も、`*` や `{ }` を自分で展開する。
+                && rest.iter().all(|word| {
+                    !word.text.starts_with('-')
+                        && !word.text.contains(['*', '?', '[', ']', '{', '}', '(', '!'])
+                }) =>
         {
             rest.iter()
-                .map(|word| places.read(word))
+                .map(|word| places.own(word))
                 .fold(Verdict::Write, Verdict::and)
         }
         [] => Verdict::rephrase(format!("`{name}` に渡す中身は Deck が確かめられない")),

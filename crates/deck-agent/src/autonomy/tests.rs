@@ -36,7 +36,8 @@ fn an_ordinary_issue_runs_to_a_draft_pr_without_asking() {
             "ls -la docs crates/deck-agent/src",
             "cat README.md | head -40",
             "sed -n '10,40p' src/main.rs",
-            "rg -n 'fn main' src -g '*.rs'",
+            "rg -n 'fn main' src -t rust",
+            "rg -n TODO -g '!docs/**'",
             "git grep -n \"risk_policy\" -- crates | head -20",
             "find . -name '*.md' -maxdepth 2 | sort | head",
             "gh issue view 12 --json title,body --jq '.title'",
@@ -67,7 +68,6 @@ fn an_ordinary_issue_runs_to_a_draft_pr_without_asking() {
             "git restore --staged src/main.rs",
             "git reset HEAD src/main.rs",
             "git push -u origin feature/x",
-            "git push origin HEAD",
             "gh pr create --draft --base develop --title '直す' --body-file target/pr.md",
             "gh pr create -d -B develop -t x -b \"$(cat <<'EOF'\nBefore\nEOF\n)\"",
             "gh pr edit --body-file target/pr.md",
@@ -84,6 +84,31 @@ fn an_ordinary_issue_runs_to_a_draft_pr_without_asking() {
             "git ls-files '*.md' | wc -l",
             "git log -L10,20:src/main.rs",
             "gh pr list --search 'is:open label:bug'",
+            // 書いてから、まとめて git に入れる。
+            "cat > target/m.txt <<'EOF'\nfix: x\nEOF\ngit add -A && git commit -F target/m.txt",
+            "echo x > docs/a.md && git add docs/a.md && git commit -m x && git push -u origin feature/x",
+            "mkdir -p docs/x && touch docs/x/a && git add -A",
+            "cp docs/a.md docs/b.md && git add docs/b.md",
+            "git fetch origin develop && git merge --no-edit origin/develop && cargo test --locked",
+            "git merge --no-edit origin/develop && git diff --stat origin/develop",
+            "git pull --no-rebase origin develop && git status",
+            "git log -U5 -p -3",
+            "git diff -U10 HEAD~1",
+            "git status -uno",
+            "git reflog -5",
+            "git remote -v",
+            "git config --get user.name",
+            "git commit -m '- 1つめ'",
+            "gh pr edit --body '- 直した'",
+            "diff -U 3 a.txt b.txt",
+            "head -n +5 a.txt",
+            "seq 1 3",
+            "paste a.txt b.txt",
+            "swift test --disable-automatic-resolution --filter Deck",
+            "cargo test --locked --message-format short",
+            "cargo test --frozen",
+            "python3 -m py_compile a.py b/c.py",
+            "bash -n scripts/x.sh",
             "npm run test:unit",
             "just build-web",
         ],
@@ -486,6 +511,106 @@ fn flags_that_run_or_write_are_not_let_through() {
         "wc --files0-from=/etc/x",
         "file -m x a",
         "du --files0-from=x",
+        // 標準入力の台本を動かす形と、行き先のない `cd`。
+        "bash -n +n",
+        "echo 'touch hit' | bash -n +n",
+        "bash -n -",
+        "bash -n ./*.sh",
+        "cd -P && ls",
+        "cd -- && ls",
+        "cd +1 && ls",
+        "cd '' && ls",
+        // 値を省ける旗と、`=` を捨てる旗で、次の語や値の読み方をずらす。
+        "git log -U --output=x",
+        "git diff -U .env /dev/null",
+        "git diff -U --no-index a b",
+        "git log -n --output=x",
+        "git status -u .env",
+        "gh pr create --draft --base develop --title x -F=/etc/passwd",
+        "gh pr edit -F=/etc/passwd",
+        "gh pr view -R=other/private",
+        "gh api -X=DELETE repos/o/r",
+        "grep -A --recursive x a",
+        "grep -A x a.txt b.txt",
+        "rg -A x a.txt b.txt",
+        // 展開で語の数と位置が変わる形。
+        "grep -v certs/* README.md",
+        "rg certs/* README.md",
+        "git grep certs/* README.md",
+        "jq -n [e]nv",
+        "sed -n [1]p a.txt",
+        "echo ./*",
+        "git ls-files ./*",
+        "git reset HEAD ./*",
+        "git restore --staged ./*",
+        // 無視しているファイルまで読む形。
+        "rg x -g '*.local'",
+        "rg x -g 'private/**'",
+        "rg x -g '!!*.local'",
+        "rg --glob '*.rs' x",
+        // 同じ文の前のコマンドで、確かめが古くなる形。
+        "git merge --no-edit origin/develop && cat docs/a",
+        "git merge --no-edit origin/develop; git diff docs/a",
+        "git merge --no-edit origin/develop && echo x > docs/a",
+        "git pull --no-rebase origin develop && ls docs/a",
+        "git stash apply && cat a",
+        "git cherry-pick abc && rm a/b",
+        "git merge --no-edit origin/develop && ls ./*",
+        "git checkout feature/x && cat a/b",
+        "timeout 5 git stash apply && cat a",
+        "echo > .gitignore && git add -A",
+        "echo > apps/.gitignore && git add apps",
+        "rm .gitignore && git add -A && git commit -m x",
+        "touch .gitignore && rg KEY",
+        "rg KEY > .gitignore",
+        "rg KEY | tee .gitignore",
+        "tee .gitignore < a | rg KEY .",
+        "mv x/.gitignore y && git stash push -u",
+        // 控えと、ほかの人の書いたもの。
+        "git show stash@{0}",
+        "git show 'stash@{0}'",
+        "git show 'stash^3'",
+        "git diff stash",
+        "git log -p refs/stash",
+        "git show stash:.x",
+        "git stash show -p",
+        "git stash list -p",
+        "git log --all -p",
+        "git merge FETCH_HEAD",
+        "git merge abc",
+        "git merge stash",
+        "git fetch origin pull/1/head",
+        "git fetch origin refs/pull/1/head",
+        "git pull --no-rebase origin pull/1/head",
+        // 作業フォルダの外を、git の比べに渡す。
+        "git diff a.txt /dev/null",
+        "git diff /etc/passwd a.txt",
+        "git show 'HEAD:cert*/prod'",
+        "gh api 'repos/{owner}/{repo}/contents/.env'",
+        "git config --get http.extraheader",
+        "git config --get credential.helper",
+        // 名前を標準入力や展開から取る形。
+        "python3 -m py_compile -",
+        "python3 -m compileall",
+        "python3 -m compileall .",
+        "python3 -m unittest discover -s tests -p '../x*.py'",
+        "python3 -m unittest /etc/x.py",
+        "python3 -m unittest discover /etc",
+        "node --test '**/*.js'",
+        "node --test '{a,b}.js'",
+        "node --test /etc/x.js",
+        "pytest /etc/x.py",
+        "cargo check --offline",
+        "stat -f /etc/passwd a",
+        "swift build",
+        "swift run --disable-automatic-resolution",
+        "swift test --disable-automatic-resolution --package-path /etc",
+        "seq 1 x",
+        "cat .env-prod",
+        "cat server.key~",
+        "cat x.tfvars",
+        "echo x > AGENTS.md",
+        "echo x > .ignore",
         "chmod 777 a.txt",
         "chmod u+s a.txt",
         "test -f a && ./x",
@@ -504,6 +629,13 @@ fn rephrasing_tells_how_to_write_it() {
     for (command, part) in [
         ("git push", "git push -u origin feature/x"),
         ("git push origin", "git push -u origin feature/x"),
+        ("git push origin HEAD", "git push -u origin feature/x"),
+        ("rg x -g '*.rs'", "rg -t rust"),
+        ("cargo test --offline", "--locked"),
+        ("swift test", "--disable-automatic-resolution"),
+        ("git merge", "origin/"),
+        ("git merge FETCH_HEAD", "origin/"),
+        ("git pull origin develop", "--no-rebase"),
         ("cargo test", "--locked"),
         ("gh pr create --base develop --title x --body y", "--draft"),
         ("gh pr create --draft --title x --body y", "--base develop"),
@@ -721,7 +853,7 @@ fn real_places_and_branches_are_checked() {
     ask("rg TOKEN");
     ask("rg TOKEN apps");
     assert_eq!(judge("rg fn src"), Verdict::Read);
-    assert_eq!(judge("rg fn -g '*.rs'"), Verdict::Read);
+    ask("rg fn");
     assert_eq!(judge("cat src/main.rs | rg fn"), Verdict::Read);
     std::fs::remove_dir_all(root.join("apps")).unwrap();
 
@@ -760,6 +892,178 @@ fn real_places_and_branches_are_checked() {
             "{base}"
         );
     }
+}
+
+/// 本物の git のフォルダで、無視しているファイル・リンク・フォルダごとの移動・同じ文の中での変化を確かめる。
+#[test]
+fn stale_and_ignored_places_are_not_let_through() {
+    let dir = TempDir::new();
+    let root = dir.path().canonicalize().unwrap().join("wt");
+    let outside = root.parent().unwrap().join("outside");
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    };
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(outside.join("crate/tests")).unwrap();
+    std::fs::write(outside.join("crate/tests/a.py"), "").unwrap();
+    git(&["init", "--quiet", "--initial-branch", "feature/x"]);
+    write(".gitignore", "target\nprivate\ncredentials.json\n*.local\n");
+    write("README.md", "x\n");
+    write("src/main.rs", "fn main() {}\n");
+    write("src/lib.rs", "x\n");
+    write("data/a.txt", "x\n");
+    write("certs/server.pem", "KEY\n");
+    write("日本/手順.md", "x\n");
+    git(&["add", "-A"]);
+    git(&["commit", "--quiet", "-m", "x"]);
+    write("private/prod.env", "TOKEN=x\n");
+    write("private/note.txt", "TOKEN=x\n");
+    write("credentials.json", "{}\n");
+    write("target/dest/x/keep", "");
+    std::os::unix::fs::symlink(&outside, root.join("target/dest/x/out")).unwrap();
+    write("x/a.txt", "x\n");
+
+    let tree = Worktree::launched(&root, Some("feature/x")).with_japanese_names();
+    let autonomy = autonomy().with_read_dirs([outside.join("crate")]);
+    let judge =
+        |command: &str| autonomy.judge("Bash", &json!({ "command": command }), None, Some(&tree));
+    let lib = outside.join("crate");
+    let lib = lib.display();
+    for command in [
+        "rg fn",
+        "rg fn src",
+        "rg fn ./src ./data",
+        "cd src && rg fn",
+        "rg --files",
+        "git grep -n fn -- '*.rs'",
+        "git add -A && git commit -m x",
+        "cd src && git add -A",
+        "echo x > data/b.txt && git add -A && git commit -m x",
+        "cp -r data target/copy",
+        "cp data/a.txt data/b.txt && git add data",
+        "mv data/a.txt data/c.txt && git add -A",
+        "git mv data docs && git commit -m x",
+        "git stash push -u -m x",
+        "git commit -am x",
+        "cat '日本/手順.md' && git add '日本/手順.md'",
+        "cat ./src/*.rs",
+        "git diff README.md",
+        "python3 -m unittest discover -s src",
+    ] {
+        let verdict = judge(command);
+        assert!(
+            matches!(verdict, Verdict::Read | Verdict::Write),
+            "{command:?}: {verdict:?}"
+        );
+    }
+    let refuse = |command: &str| {
+        let verdict = judge(command);
+        assert!(
+            matches!(verdict, Verdict::Ask(_) | Verdict::Rephrase(_)),
+            "{command:?}: {verdict:?}"
+        );
+    };
+    for command in [
+        // 無視しているフォルダは、名前で渡すと rg が読む。
+        "rg KEY private",
+        "rg KEY ./private",
+        "rg KEY ./priv*",
+        "cd private && rg KEY",
+        "grep KEY private",
+        "cat credentials.json",
+        "cat private/prod.env",
+        // 秘密を含むフォルダを、名前を変えて読む。
+        "cp -r certs target/c",
+        "mv certs target/c",
+        "cp -r private target/p",
+        "git mv certs docs",
+        // 先にある同じ名前のフォルダの中の、リンクの先に書く。
+        "cp -r x target/dest",
+        // 移したあとの場所は、先に確かめられない。
+        "mv data d2 && git add d2",
+        "mv data d2 && rg KEY d2",
+        "mv data d2 && grep KEY d2",
+        "mv data d2 && cat ./d2/*",
+        "git rm -r data && git add -A",
+        "cp -r x y && git add -A",
+        "mv data d2 | git add -A",
+        "git add -A | mv data d2",
+        "rm README.md && mkdir README.md && cp docs/CLAUDE.md README.md",
+        // 作業フォルダの外のコード。
+        &format!("pytest {lib}/tests/a.py"),
+        &format!("python3 -m unittest discover -s {lib}/tests"),
+        &format!("python3 -m unittest discover {lib}/tests"),
+        &format!("cargo test --locked --manifest-path {lib}/Cargo.toml"),
+        &format!("git diff {lib}/tests/a.py README.md"),
+        "python3 -m py_compile",
+    ] {
+        refuse(command);
+    }
+    // 追跡している秘密を変えたあとは、まとめて commit しない。
+    write("certs/server.pem", "NEW\n");
+    for command in [
+        "git commit -am x",
+        "git add -u",
+        "git add -A",
+        "cd src && git add -A",
+        "cd src && git add -u",
+        "git add certs",
+        "git commit -m x certs",
+        "rg KEY",
+    ] {
+        refuse(command);
+    }
+    git(&["checkout", "--quiet", "--", "certs"]);
+    write("src/prod.env", "TOKEN=x\n");
+    refuse("git stash push -u");
+    refuse("git stash push -u -- src");
+    refuse("cd data && git add -A");
+    // `<` のファイルがあっても、rg はフォルダを読むことがある。
+    refuse("rg KEY < README.md");
+    refuse("rg KEY < /dev/null");
+    std::fs::remove_file(root.join("src/prod.env")).unwrap();
+    // rg だけの決まりがあれば、無視するものが変わる。
+    write(".ignore", "!private\n");
+    refuse("rg KEY");
+    std::fs::remove_file(root.join(".ignore")).unwrap();
+
+    // 送り先に鍵があれば見せない。途中に git のフォルダに見えるものがあれば、git も gh も動かさない。
+    assert_eq!(judge("git remote -v"), Verdict::Read);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://u:KEY@github.com/o/r.git",
+    ]);
+    refuse("git remote -v");
+    assert_eq!(judge("cd data && gh pr view"), Verdict::Read);
+    std::os::unix::fs::symlink("nowhere", root.join("data/HEAD")).unwrap();
+    refuse("cd data && git status");
+    refuse("cd data && gh pr view");
+
+    // 子のエージェントの設定に、別の作業フォルダの指定があれば聞く。
+    let agent = json!({ "description": "d", "prompt": "p", "effort": "low" });
+    let judge = || autonomy.judge("Agent", &agent, None, Some(&tree));
+    write(".claude/agents/a.md", "---\nname: a\n---\n");
+    assert_eq!(judge(), Verdict::Read);
+    write(
+        ".claude/agents/b.md",
+        "---\nname: b\nisolation: worktree\n---\n",
+    );
+    assert!(matches!(judge(), Verdict::Ask(_)));
 }
 
 /// 案内に書いた形は、そのとおりに書けば聞かれも言い直しもされない。
@@ -966,22 +1270,29 @@ fn repeated_rephrasing_ends_in_a_question() {
     let mut rephrases = Rephrases::default();
     let mode = Some("default");
     let bad = || Verdict::rephrase("こう書く");
-    for _ in 0..REPHRASE_IN_A_ROW {
-        let decision = rephrases.decide(bad(), mode);
-        assert_eq!(decision.action, TierAction::Deny);
-        assert!(decision.message.unwrap().contains("こう書く"));
+    // 1つの返答で並べて頼んだものは、いくつあっても1回と数える。
+    for id in 0..REPHRASE_IN_A_ROW {
+        for _ in 0..5 {
+            rephrases.message(Some(&id.to_string()));
+            let decision = rephrases.decide(bad(), mode);
+            assert_eq!(decision.action, TierAction::Deny);
+            assert!(decision.message.unwrap().contains("こう書く"));
+        }
     }
+    rephrases.message(Some("next"));
     let asked = rephrases.decide(bad(), mode);
     assert_eq!(asked.action, TierAction::Ask);
     assert!(asked.why.unwrap().contains("書き直しが続いた"));
     // 聞いたら数え直す。許せば続きの数だけを戻す。
     for _ in 0..REPHRASE_IN_ALL {
+        rephrases.message(None);
         assert_eq!(rephrases.decide(bad(), mode).action, TierAction::Deny);
         assert_eq!(
             rephrases.decide(Verdict::Read, mode).action,
             TierAction::Auto
         );
     }
+    rephrases.message(None);
     assert_eq!(rephrases.decide(bad(), mode).action, TierAction::Ask);
 }
 

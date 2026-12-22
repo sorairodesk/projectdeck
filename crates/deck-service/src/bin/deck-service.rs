@@ -151,7 +151,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Ok(settings) => settings,
         Err(error) if check => return Err(error.into()),
         Err(error) => {
-            eprintln!("deck-service: {error}（どの企画も、許可は今までどおり聞く）");
+            eprintln!(
+                "deck-service: {error}（どの企画も、この決まりは使わず、今までの許可の規則で動かす）"
+            );
             Default::default()
         }
     };

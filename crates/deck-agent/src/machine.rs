@@ -125,10 +125,14 @@ impl Machine {
                 .clone()
                 .filter(|_| crate::autonomy::applies(spec)),
             rephrases: Rephrases::default(),
-            worktree: spec
-                .remote
-                .is_none()
-                .then(|| Worktree::launched(spec.cwd.clone(), spec.push_branch.as_deref())),
+            worktree: spec.remote.is_none().then(|| {
+                let tree = Worktree::launched(spec.cwd.clone(), spec.push_branch.as_deref());
+                if crate::autonomy::applies(spec) {
+                    tree.with_japanese_names()
+                } else {
+                    tree
+                }
+            }),
             launch_permission_mode: if crate::autonomy::applies(spec) {
                 Some("default".into())
             } else {
@@ -531,6 +535,7 @@ impl Machine {
 
     fn assistant(&mut self, value: &Value, now: Timestamp, out: &mut Output) {
         let message = &value["message"];
+        self.rephrases.message(str_of(message, "id"));
         let parent_tool = str_of(value, "parent_tool_use_id").map(String::from);
         if parent_tool.is_none()
             && let Some(usage) = message.get("usage")

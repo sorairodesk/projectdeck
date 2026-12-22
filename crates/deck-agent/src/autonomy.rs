@@ -26,7 +26,7 @@ use deck_api::RiskTier;
 use serde_json::{Value, json};
 
 use crate::{TierAction, Worktree, auto_allowed_in, classify_tool};
-use args::{Places, SECRET, secret_rules, tool_write, touches_secret};
+use args::{Changed, Places, SECRET, secret_rules, tool_write, touches_secret};
 use shell::{Link, Redirect, Simple};
 
 /// 企画ごとの決まり。
@@ -208,7 +208,8 @@ impl WorkAutonomy {
             // 子のエージェントの操作も、1つずつ Deck に届く。別の作業フォルダで動かす指定と、権限の
             // モードの指定は、ここでの確かめが当たらなくなるので受けない。
             "Agent" | "Task" => {
-                const KNOWN: [&str; 6] = [
+                const KNOWN: [&str; 7] = [
+                    "effort",
                     "description",
                     "prompt",
                     "subagent_type",
@@ -219,7 +220,9 @@ impl WorkAutonomy {
                 let known = input
                     .as_object()
                     .is_some_and(|map| map.keys().all(|key| KNOWN.contains(&key.as_str())));
-                if known {
+                if known && agents_move_away(tree) {
+                    Verdict::ask("子のエージェントの設定に、別の作業フォルダか権限の指定がある")
+                } else if known {
                     Verdict::Read
                 } else {
                     Verdict::rephrase(
@@ -249,16 +252,17 @@ impl WorkAutonomy {
             autonomy: self,
             cwd: PathBuf::new(),
             piped: false,
+            changed: Changed::No,
         };
         let mut verdict = Verdict::Read;
         // `cd` は、どこで動くかが決まる「先頭から続く `cd … &&`」だけを受ける。
         let mut leading = true;
+        // 今のパイプの前までの変わり方。
+        let mut before_pipe = Changed::No;
         for (at, simple) in parsed.iter().enumerate() {
-            places.piped = simple.link == Link::Pipe
-                || simple
-                    .redirects
-                    .iter()
-                    .any(|redirect| !matches!(redirect, Redirect::Out(_)));
+            // `<` のファイルは、道具によっては標準入力とみなさず、フォルダを読む。
+            places.piped =
+                simple.link == Link::Pipe || simple.redirects.contains(&Redirect::HereDoc);
             let is_cd = simple.words[0].text == "cd";
             if is_cd {
                 let next = parsed.get(at + 1).map(|next| next.link);
@@ -279,10 +283,82 @@ impl WorkAutonomy {
                 continue;
             }
             leading = false;
+            // リダイレクトの先は、コマンドより先に空になる。パイプでつないだものは同時に動く。
+            let before = if simple.link == Link::Pipe {
+                before_pipe
+            } else {
+                places.changed
+            };
+            before_pipe = before;
+            let start = (0..at)
+                .rev()
+                .take_while(|&i| parsed[i + 1].link == Link::Pipe);
+            let end = (at + 1..parsed.len()).take_while(|&i| parsed[i].link == Link::Pipe);
+            let beside = start
+                .chain(end)
+                .map(|other| effect(&places, &parsed[other]))
+                .filter(|changed| *changed >= Changed::Moved)
+                .fold(Changed::No, Changed::max);
+            let own = effect(&places, simple);
+            places.changed = before.max(beside).max(redirected(simple));
             verdict = verdict.and(simple_command(&places, simple));
+            places.changed = places.changed.max(own);
         }
         verdict
     }
+}
+
+/// リダイレクトの書き込みによる変わり方。
+fn redirected(simple: &Simple) -> Changed {
+    simple
+        .redirects
+        .iter()
+        .map(|redirect| match redirect {
+            Redirect::Out(word) if commands::changes_ignores(word) => Changed::Moved,
+            Redirect::Out(word) if word.text != "/dev/null" => Changed::Files,
+            _ => Changed::No,
+        })
+        .fold(Changed::No, Changed::max)
+}
+
+/// コマンドとリダイレクトのあとの変わり方。
+fn effect(places: &Places, simple: &Simple) -> Changed {
+    redirected(simple).max(commands::effect(places, &simple.words))
+}
+
+/// 子のエージェントの設定（リポジトリと利用者の `.claude/agents`）に、別の作業フォルダで動かす指定か、
+/// 権限のモードの指定があるか。あると、ここでの確かめが当たらない。調べられなければ `true`。
+fn agents_move_away(tree: &Worktree) -> bool {
+    const MAX_FILES: usize = 500;
+    let home = std::env::var_os("HOME").map(|home| Path::new(&home).join(".claude/agents"));
+    let mut dirs: Vec<PathBuf> = tree.on_disk(".claude/agents").into_iter().collect();
+    dirs.extend(home.filter(|dir| dir.is_dir()));
+    let mut seen = 0;
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return true;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            seen += 1;
+            if seen > MAX_FILES {
+                return true;
+            }
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|end| end == "md")
+                && std::fs::read_to_string(&path).map_or(true, |text| {
+                    text.lines().any(|line| {
+                        ["isolation", "permissionMode"]
+                            .iter()
+                            .any(|key| line.trim_start().trim_matches('"').starts_with(key))
+                    })
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 環境変数・コマンド・リダイレクトを合わせた扱い。
@@ -338,10 +414,14 @@ const REPHRASE_IN_A_ROW: u32 = 3;
 const REPHRASE_IN_ALL: u32 = 20;
 
 /// 言い直させた回数。同じ所で回り続けないように数える。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Rephrases {
     in_a_row: u32,
     in_all: u32,
+    /// 今の返答で、もう数えたか。並べて頼んだ道具は、まとめて1回と数える。
+    counted: bool,
+    /// 今の返答の番号。
+    message: Option<String>,
 }
 
 /// 決めた扱い（[`crate::machine`] が答えに使う）。
@@ -356,6 +436,14 @@ pub(crate) struct Decision {
 }
 
 impl Rephrases {
+    /// Claude の返答 `id` が届いた。
+    pub(crate) fn message(&mut self, id: Option<&str>) {
+        if id.is_none() || self.message.as_deref() != id {
+            self.counted = false;
+            self.message = id.map(String::from);
+        }
+    }
+
     /// `verdict` から、許す・断る・聞くを決める。`mode` は今の CLI の権限のモードで、毎回聞くモードで
     /// なければ、確かめの前提が違うので許さずに聞く。
     pub(crate) fn decide(&mut self, verdict: Verdict, mode: Option<&str>) -> Decision {
@@ -380,12 +468,17 @@ impl Rephrases {
                 }
             }
             Verdict::Rephrase(how) => {
-                if self.in_a_row >= REPHRASE_IN_A_ROW || self.in_all >= REPHRASE_IN_ALL {
-                    *self = Self::default();
+                if !self.counted
+                    && (self.in_a_row >= REPHRASE_IN_A_ROW || self.in_all >= REPHRASE_IN_ALL)
+                {
+                    self.in_a_row = 0;
+                    self.in_all = 0;
                     return ask(format!("書き直しが続いた：{how}"));
                 }
-                self.in_a_row += 1;
-                self.in_all += 1;
+                if !std::mem::replace(&mut self.counted, true) {
+                    self.in_a_row += 1;
+                    self.in_all += 1;
+                }
                 Decision {
                     action: TierAction::Deny,
                     risk,
@@ -454,7 +547,13 @@ const DENIED_READS: [&str; 6] = [
 
 /// 作業セッションの起動の引数のうち、この決まりで変わるところ。`--allowedTools` は渡さない。
 pub(crate) fn launch_args(chat_deny: &[&str]) -> [(&'static str, String); 3] {
-    let deny: Vec<&str> = chat_deny.iter().chain(&DENIED_READS).copied().collect();
+    // `.env.example` などの見本は読ませたいので、`.env.*` は断らずに Deck へ聞かせる（[`secret_rules`]）。
+    let deny: Vec<&str> = chat_deny
+        .iter()
+        .chain(&DENIED_READS)
+        .copied()
+        .filter(|rule| *rule != "Read(**/.env.*)")
+        .collect();
     let ask: Vec<String> = ASKED
         .iter()
         .map(|tool| tool.to_string())
@@ -463,6 +562,7 @@ pub(crate) fn launch_args(chat_deny: &[&str]) -> [(&'static str, String); 3] {
     let settings = json!({
         "permissions": { "ask": ask, "deny": deny },
         "sandbox": { "autoAllowBashIfSandboxed": false },
+        "env": { (KEEP_CWD_ENV.0): KEEP_CWD_ENV.1 },
     });
     [
         ("--permission-mode", "default".into()),

@@ -91,6 +91,8 @@ pub struct Worktree {
     /// 決まった形の `git push` を `reversible_write` にする。ないときは `None`（push はいつも
     /// `irreversible`）。
     branch: Option<String>,
+    /// ひらがな・カタカナ・漢字の名前も、普通の名前とみなす。
+    japanese: bool,
 }
 
 /// 作業フォルダの中を指すパスの、作業フォルダからの相対パス。
@@ -108,6 +110,7 @@ impl Worktree {
             root: root.into(),
             follow_links: true,
             branch: None,
+            japanese: false,
         }
     }
 
@@ -121,6 +124,7 @@ impl Worktree {
             root,
             follow_links: true,
             branch,
+            japanese: false,
         }
     }
 
@@ -130,6 +134,7 @@ impl Worktree {
             root: root.into(),
             follow_links: false,
             branch: None,
+            japanese: false,
         }
     }
 
@@ -137,6 +142,13 @@ impl Worktree {
     /// 自分のブランチはない。字面だけで確かめる作業フォルダでは、今のブランチもこれとみなす。
     pub fn with_branch(mut self, branch: &str) -> Self {
         self.branch = is_own_branch_name(branch).then(|| branch.to_string());
+        self
+    }
+
+    /// ひらがな・カタカナ・漢字のファイルの名前を受ける（#810 の決まりを入れた企画だけ）。見かけの同じ
+    /// 別の文字で、守る名前を隠すことはできない（守る名前はどれも ASCII）。
+    pub fn with_japanese_names(mut self) -> Self {
+        self.japanese = true;
         self
     }
 
@@ -192,7 +204,7 @@ impl Worktree {
     }
 
     /// 今いる場所 `cwd`（作業フォルダからの相対の道のり）で git を動かすと、この作業フォルダのものとして
-    /// 動くか。途中のフォルダに別の `.git` か、git のフォルダに見えるもの（`HEAD` と `objects`）があると、
+    /// 動くか。途中のフォルダに別の `.git` か、git のフォルダに見えるもの（`HEAD`）があると、
     /// その中の設定（動かすプログラムを書ける）が使われる。
     pub(crate) fn owns_git_at(&self, cwd: &Path) -> bool {
         if !self.follow_links {
@@ -205,7 +217,9 @@ impl Worktree {
         else {
             return false;
         };
-        let bare = |dir: &Path| dir.join("HEAD").exists() && dir.join("objects").exists();
+        // `HEAD` があれば、先のないリンクでも、`objects` が別の場所（`commondir`）でも、git のフォルダに
+        // なりうる。
+        let bare = |dir: &Path| dir.join("HEAD").symlink_metadata().is_ok();
         !bare(&self.root)
             && [cwd, real.as_path()].into_iter().all(|path| {
                 let mut dir = self.root.clone();
@@ -216,8 +230,8 @@ impl Worktree {
             })
     }
 
-    /// origin のリポジトリ（`owner/name`、小文字）。git の設定のファイルを読む。分からなければ `None`。
-    pub(crate) fn origin_repo(&self) -> Option<String> {
+    /// origin の URL（小文字）。git の設定のファイルを読む。分からなければ `None`。
+    fn origin_url(&self) -> Option<String> {
         if !self.follow_links {
             return None;
         }
@@ -228,15 +242,19 @@ impl Worktree {
             Err(_) => git,
         };
         let config = std::fs::read_to_string(common.join("config")).ok()?;
-        let url = config
+        config
             .lines()
             .map(str::trim)
             .skip_while(|line| *line != "[remote \"origin\"]")
             .skip(1)
             .take_while(|line| !line.starts_with('['))
-            .find_map(|line| line.strip_prefix("url")?.trim_start().strip_prefix('='))?
-            .trim()
-            .to_ascii_lowercase();
+            .find_map(|line| line.strip_prefix("url")?.trim_start().strip_prefix('='))
+            .map(|url| url.trim().to_ascii_lowercase())
+    }
+
+    /// origin のリポジトリ（`owner/name`、小文字）。分からなければ `None`。
+    pub(crate) fn origin_repo(&self) -> Option<String> {
+        let url = self.origin_url()?;
         let mut parts = url
             .trim_end_matches('/')
             .trim_end_matches(".git")
@@ -257,25 +275,66 @@ impl Worktree {
         (self.follow_links && full.symlink_metadata().is_ok()).then_some(full)
     }
 
-    /// 作業フォルダの下の `dir`（作業フォルダからの道のり）の中の、git に入れておらず、無視もしていない
-    /// ファイル。`git add` でまとめて入るもの。git で調べられなければ `None`。
-    pub(crate) fn loose_files(&self, dir: &str) -> Option<Vec<String>> {
-        if !self.follow_links {
-            return Some(Vec::new());
-        }
-        let output = std::process::Command::new("git")
+    /// 作業フォルダで、git を読み取りだけに使う。設定に書かれた見張りのプログラムは動かさない。
+    fn git(&self, args: &[&str], dir: &str) -> Option<std::process::Output> {
+        std::process::Command::new("git")
             .arg("-C")
             .arg(&self.root)
-            // 設定に書かれた見張りのプログラムを動かさない。場所は記号の形として読ませない。
-            .args(["-c", "core.fsmonitor=false", "--literal-pathspecs"])
-            .args(["ls-files", "-z", "--others", "--exclude-standard", "--"])
-            .arg(if dir.is_empty() { "." } else { dir })
+            .args(["-c", "core.fsmonitor=false"])
+            .args(args)
+            .arg("--")
+            .arg(dir)
             .stdin(std::process::Stdio::null())
             .output()
             .ok()
-            .filter(|output| output.status.success())?;
-        let names = String::from_utf8(output.stdout).ok()?;
-        Some(names.split_terminator('\0').map(String::from).collect())
+    }
+
+    /// 作業フォルダの下の `dir`（作業フォルダからの道のり）の中の、最後の commit から変わったファイル。
+    /// `untracked` なら、git に入れておらず無視もしていないものも（`git add` でまとめて入るもの）。git で
+    /// 調べられなければ `None`。
+    pub(crate) fn changed_files(&self, dir: &str, untracked: bool) -> Option<Vec<String>> {
+        if !self.follow_links {
+            return Some(Vec::new());
+        }
+        let dir = if dir.is_empty() { "." } else { dir };
+        let mut names = Vec::new();
+        let mut run = |args: &[&str]| {
+            let output = self
+                .git(args, dir)
+                .filter(|output| output.status.success())?;
+            let text = String::from_utf8(output.stdout).ok()?;
+            names.extend(text.split_terminator('\0').map(String::from));
+            Some(())
+        };
+        run(&["--literal-pathspecs", "ls-files", "-z", "--modified"])?;
+        if untracked {
+            run(&[
+                "--literal-pathspecs",
+                "ls-files",
+                "-z",
+                "--others",
+                "--exclude-standard",
+            ])?;
+        }
+        Some(names)
+    }
+
+    /// `dir`（作業フォルダからの道のり）を git が無視しているか。調べられなければ `true`。
+    pub(crate) fn is_ignored(&self, dir: &str) -> bool {
+        if !self.follow_links || dir.is_empty() {
+            return false;
+        }
+        // 無視していれば 0、していなければ 1 で終わる。
+        self.git(&["check-ignore", "-q"], &format!("./{dir}"))
+            .is_none_or(|output| output.status.code() != Some(1))
+    }
+
+    /// origin の URL に、利用者の名前か鍵が書いてあるか（`https://<鍵>@…`）。
+    pub(crate) fn origin_has_login(&self) -> bool {
+        self.origin_url().is_some_and(|url| {
+            url.split_once("://")
+                .is_some_and(|(_, rest)| rest.split('/').next().is_some_and(|h| h.contains('@')))
+        })
     }
 
     fn locate(&self, path: &str) -> Option<Inside> {
@@ -288,7 +347,7 @@ impl Worktree {
         }
         let target = normalize(&root.join(path))?;
         let literal = target.strip_prefix(&root).ok()?.to_path_buf();
-        if has_odd_name(&literal) {
+        if has_odd_name(&literal, self.japanese) {
             return None;
         }
         if !self.follow_links {
@@ -300,7 +359,7 @@ impl Worktree {
         let real_root = std::fs::canonicalize(&root).ok()?;
         let real = real_path(&target)?;
         let real = real.strip_prefix(&real_root).ok()?.to_path_buf();
-        if has_odd_name(&real) {
+        if has_odd_name(&real, self.japanese) {
             return None;
         }
         Some(Inside {
@@ -440,18 +499,24 @@ fn real_path(path: &Path) -> Option<PathBuf> {
 /// 変わった名前。ASCII でない文字・制御文字を含むもの、`~`（Windows の短い名前）・`:`・`\` を含む
 /// もの、`.` か空白で終わるもの（Windows では落とされて別の名前と同じになる）。見かけと実際に開く
 /// ものがずれうるので、`auto` の段階には入れない。
-fn is_odd_name(name: &OsStr) -> bool {
+fn is_odd_name(name: &OsStr, japanese: bool) -> bool {
     let Some(name) = name.to_str() else {
         return true;
     };
-    name.chars()
-        .any(|c| !c.is_ascii() || c.is_ascii_control() || "~:\\".contains(c))
-        || name.ends_with(['.', ' '])
+    name.chars().any(|c| {
+        !(c.is_ascii() || japanese && is_japanese(c)) || c.is_ascii_control() || "~:\\".contains(c)
+    }) || name.ends_with(['.', ' '])
 }
 
-fn has_odd_name(relative: &Path) -> bool {
+/// ひらがな・カタカナ・漢字と、名前によく使う記号。
+fn is_japanese(c: char) -> bool {
+    matches!(c, '\u{3001}' | '\u{3002}' | '\u{3005}' | '\u{3041}'..='\u{3096}' | '\u{3099}'
+        | '\u{309a}' | '\u{30a1}'..='\u{30fc}' | '\u{4e00}'..='\u{9fff}')
+}
+
+fn has_odd_name(relative: &Path, japanese: bool) -> bool {
     relative.components().any(|component| match component {
-        Component::Normal(name) => is_odd_name(name),
+        Component::Normal(name) => is_odd_name(name, japanese),
         _ => true,
     })
 }
@@ -460,7 +525,17 @@ fn has_odd_name(relative: &Path) -> bool {
 /// direnv・`.env`、エディタ・開発コンテナの設定）や、エージェントの権限・指示を変えるもの（Claude Code
 /// の設定と CLAUDE.md、MCP の設定）の名前。パスのどこかにこの名前があれば、書き込みは `irreversible`。
 /// 大文字と小文字を区別しない書き込み先があるので、区別せずに比べる。
-const PROTECTED_NAMES: [&str; 31] = [
+const PROTECTED_NAMES: [&str; 41] = [
+    ".justfile",
+    ".ignore",
+    ".rgignore",
+    ".lfsconfig",
+    ".swiftpm",
+    "agents.md",
+    "gemini.md",
+    "compose.yml",
+    "compose.yaml",
+    "pnpm-workspace.yaml",
     ".git",
     ".claude",
     ".mcp.json",
