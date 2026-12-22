@@ -19,6 +19,10 @@ use crate::view::time::{now, utc_offset_secs};
 /// 1回に読むターンの数。
 const TURNS: u32 = 20;
 
+/// 金額の目安（#98）の説明。どちらへずれるかの詳しい理由は、計算する側
+/// （`deck-service/src/host_status/claude_usage/trace_cost.rs`）に書いてある。
+const COST_HINT: &str = "「約$」の金額は、記録のモデルとトークン数を API の単価に直した目安で、サブスクリプションで払う額ではありません。ターンの金額は、中で呼んだサブエージェントの分を含みます。1時間のキャッシュへの書き込みと高速モードの分は、実際より低く出ます。単価の分からないモデルの分は足さず、「一部不明」と出します。";
+
 /// セッションの画面の「実行の記録」。`shown` が真になるたびに取り直す（隠れている間に進んだ分を映す）。
 #[component]
 pub fn SessionTraceView(
@@ -60,23 +64,42 @@ pub fn SessionTraceView(
     });
     let turns = Memo::new(move |_| {
         list.with(|l| {
-            l.as_ref()
-                .map(|l| trace::turns(&l.spans, browser::now_ms() as i64, now(), utc_offset_secs()))
+            l.as_ref().map(|l| {
+                trace::turns(
+                    &l.spans,
+                    l.llm_cost_micro_usd.as_ref(),
+                    browser::now_ms() as i64,
+                    now(),
+                    utc_offset_secs(),
+                )
+            })
         })
     });
     let agents = Memo::new(move |_| {
         let labels = labels.map(|l| l.get()).unwrap_or_default();
         list.with(|l| {
             l.as_ref()
-                .map(|l| subagents::tree(&l.spans, &labels, browser::now_ms() as i64))
+                .map(|l| {
+                    subagents::tree(
+                        &l.spans,
+                        l.llm_cost_micro_usd.as_ref(),
+                        &labels,
+                        browser::now_ms() as i64,
+                    )
+                })
                 .unwrap_or_default()
         })
+    });
+    // 金額の説明は、金額が届いたとき（前の版のサービスでないとき）だけ出す。
+    let has_costs = Memo::new(move |_| {
+        list.with(|l| l.as_ref().is_some_and(|l| l.llm_cost_micro_usd.is_some()))
     });
     view! {
         <div class="trace-view" data-ui="session-trace">
             <div class="trace-head">
                 <p class="hint">
                     "ターンごとに、LLM の呼び出しとツールの実行を、かかった長さの横棒で並べます。サブエージェントの呼び出しは、呼んだツールの下に出ます。権限の確認で待った分は、棒の中の薄い部分です。Claude Code から細かい記録が届いた呼び出しには、最初の応答までの時間、再試行の回数、失敗の種類、待ちと実際に動いた長さの内訳も出します。"
+                    {move || has_costs.get().then_some(COST_HINT)}
                 </p>
                 <button type="button" disabled=move || loading.get() on:click=move |_| load()>
                     "取り直す"
