@@ -9,13 +9,13 @@ use deck_api::{
     ThreadPost, ThreadRoute,
 };
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::markdown::safe_external;
 use crate::reports::{self, Target};
 use crate::route;
 use crate::sync::Shared;
+use crate::view::small::{Show, click_fn, effect, memo, spawn_local};
 use crate::view::time::local_time;
 
 #[component]
@@ -29,14 +29,14 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
     let loading_older = RwSignal::new(false);
     // 最初のページの取り直しの通し番号。重なったときは、最後に始めたものの結果だけを使う。
     let latest = StoredValue::new(0_u64);
-    let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
+    let saver = memo(move |_| shared.mode.get().mode.is_saver());
     // 出来事が届くたびに変わる値。
-    let pulse = Memo::new(move |_| {
+    let pulse = memo(move |_| {
         shared
             .timeline
             .with(|live| (live.generation, live.entries.len()))
     });
-    let name = Memo::new(move |_| {
+    let name = memo(move |_| {
         let project = project.get_value();
         shared
             .snapshot
@@ -101,7 +101,7 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
     };
 
     // 出来事が届いたら最初のページを取り直す。省通信の間は、最初の1回のあとは操作を待つ。
-    Effect::new(move |_| {
+    effect(move |_| {
         pulse.track();
         if saver.get() && history.with_untracked(Option::is_some) {
             return;
@@ -121,7 +121,7 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
         {move || error.get().map(|error| view! { <p class="notice notice-error" role="alert">{error}</p> })}
         <Show when=move || saver.get() || error.with(Option::is_some)>
             <div class="actions">
-                <button type="button" on:click=move |_| load_first() disabled=move || loading_first.get()>
+                <button type="button" on:click=click_fn(move |_| load_first()) disabled=move || loading_first.get()>
                     "読み直す"
                 </button>
             </div>
@@ -155,7 +155,7 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
         }}
         <Show when=move || history.with(|h| h.as_ref().is_some_and(|h| h.has_more))>
             <div class="actions history-older">
-                <button type="button" on:click=move |_| load_older() disabled=move || loading_older.get()>
+                <button type="button" on:click=click_fn(move |_| load_older()) disabled=move || loading_older.get()>
                     {move || if loading_older.get() { "読み込み中…" } else { "↓ 古い履歴を読み込む" }}
                 </button>
             </div>

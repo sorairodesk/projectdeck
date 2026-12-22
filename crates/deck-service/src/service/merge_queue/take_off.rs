@@ -1,15 +1,17 @@
 //! 自動マージとキューのラベルを外す書き込み（#773 の決定5）と、停止中・保護中に外すところ。
 //!
-//! 外す操作は、遅れて届いても PR が merge されにくくなる向きにしか動かないので、bot の停止中も送る。停止中に
-//! 送るのは次の2つだけで、ほかの書き込みはしない。
+//! 外す操作は、遅れて届いても PR が merge されにくくなる向きにしか動かないので、bot の停止中も送る。送れるのは
+//! 自動マージとキューのラベルを外すことだけで、ほかの書き込みはしない。外すのは次のとき。
 //!
+//! - 引き戻す理由（待たせた、読んでいない push、Draft に戻した）ができた件の、自動マージとラベル
+//!   （[`super::withdraw`] の `take_off_unfit`）。続きは再開したあとに行う。
 //! - merge 先が変わったのに `queue` ラベルが残っている件のラベル。放っておくと、Actions のキューが、承認した
 //!   ときと違う merge 先に入れてしまう。
 //! - 停止の前に送って結果の分からない「自動マージを外す」の送り直し（まだ外れていないときだけ）。
 //!
 //! 件の記録と dot への知らせは変えない。再開したあとの `follow` が、同じ理由で件を終わらせる。
 //!
-//! 同じ件と同じ新しい merge 先につき、外すのは1度だけ（[`Service::label_settled`]）。利用者が新しい merge 先の
+//! merge 先が変わった件では、同じ件と同じ新しい merge 先につき、外すのは1度だけ（[`Service::label_settled`]）。利用者が新しい merge 先の
 //! つもりで付け直したラベルを、外し続けないため。判定は台帳で行うので、再起動しても同じ。
 
 use std::collections::{HashMap, HashSet};
@@ -38,15 +40,20 @@ pub(super) struct TakeOffs {
 }
 
 impl Service {
-    /// 外す操作を送る。送れるのは [`Withdraw`] の2つだけで、ラベルの名前は設定から取る。
+    /// 外す操作を送る。送れるのは [`Withdraw`] の2つだけで、ラベルの名前は設定から取る。`follow_up` なら、引き
+    /// 戻しの続きがあることを台帳に残す（[`FollowUp::Withdraw`](super::super::bot_control::FollowUp::Withdraw)）。
     pub(super) fn bot_withdraw_write(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
         what: Withdraw<'_>,
         pr: &QueuePr,
+        follow_up: bool,
     ) -> Tracked {
-        let target = queue.write_target(config, pr.number, &pr.head_sha);
+        let target = WriteTarget {
+            follow_up,
+            ..queue.write_target(config, pr.number, &pr.head_sha)
+        };
         let result = self.bot_withdraw_begin(what, &target, || match what {
             Withdraw::AutoMergeOff => {
                 queue
@@ -95,7 +102,9 @@ impl Service {
         })();
         match known {
             Ok(true) => true,
-            Ok(false) => self.bot_withdraw_write(queue, config, what, pr) == Tracked::Applied,
+            Ok(false) => {
+                self.bot_withdraw_write(queue, config, what, pr, false) == Tracked::Applied
+            }
             Err(error) => {
                 let error: ApiError = error;
                 eprintln!(
@@ -113,6 +122,7 @@ impl Service {
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
+        open: &mut OpenList<'_>,
     ) -> Result<(), QueueError> {
         if !self.bot_may_withdraw(&config.repo) {
             return Ok(());
@@ -136,15 +146,19 @@ impl Service {
             let memory = lock(&queue.take_offs);
             in_repo(&entries, config)
                 .filter(|e| e.state == MergeQueueState::Waiting)
-                .filter(|e| !memory.merged.contains(&e.id) && due(memory.read.get(&e.id)))
+                .filter(|e| !memory.merged.contains(&e.id))
                 .collect()
         };
-        if waiting.is_empty() {
+        if waiting.is_empty() && !config.agent_review {
             return Ok(());
         }
         // 一覧は merge 先で絞ってあるので、merge 先の変わった PR は出てこない。
-        let open = queue.github.open_prs(&config.repo, &config.base)?;
+        let open = open.read()?;
+        self.take_off_unfit(queue, config, open)?;
         for entry in waiting {
+            if !due(lock(&queue.take_offs).read.get(&entry.id)) {
+                continue;
+            }
             let number = entry.pr.number().0;
             if open
                 .iter()
@@ -205,7 +219,7 @@ impl Service {
             let pr = queue.github.pr(&config.repo, number)?;
             let open = matches!(pr.state, PrState::Open | PrState::Draft);
             if open && pr.auto_merge {
-                self.bot_withdraw_write(queue, config, Withdraw::AutoMergeOff, &pr);
+                self.bot_withdraw_write(queue, config, Withdraw::AutoMergeOff, &pr, false);
             } else {
                 self.auto_merge_seen_off(config, number);
             }
@@ -226,6 +240,33 @@ impl Service {
     }
 }
 
+/// 停止中と保護中の1回分の、開いている PR の一覧。要るときに1度だけ読む。
+pub(super) struct OpenList<'a> {
+    queue: &'a MergeQueue,
+    config: &'a QueueRepo,
+    read: Option<Vec<QueuePr>>,
+}
+
+impl<'a> OpenList<'a> {
+    pub(super) fn new(queue: &'a MergeQueue, config: &'a QueueRepo) -> Self {
+        Self {
+            queue,
+            config,
+            read: None,
+        }
+    }
+
+    pub(super) fn read(&mut self) -> Result<&[QueuePr], SourceError> {
+        if self.read.is_none() {
+            let config = self.config;
+            let mut open = self.queue.github.open_prs(&config.repo, &config.base)?;
+            open.retain(|pr| pr.base == config.base);
+            self.read = Some(open);
+        }
+        Ok(self.read.as_deref().unwrap_or_default())
+    }
+}
+
 impl MergeQueue {
     /// この回に許された書き込みの対象。
     pub(super) fn write_target<'a>(
@@ -240,6 +281,7 @@ impl MergeQueue {
             head,
             base: &config.base,
             permit: self.permit.load(Ordering::SeqCst),
+            follow_up: false,
         }
     }
 }

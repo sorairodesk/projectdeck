@@ -102,6 +102,15 @@ pub(super) enum DotWrite {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         adopted_track: bool,
     },
+    /// Deck 自身の不具合の報告（`report_deck_issue`、`deck_reports.rs`）。`CreateIssue` に印を付けず別の
+    /// 種類にするのは、前の版に戻したとき、ふつうの Issue と読んで検査も利用者の目も通さずに作らせない
+    /// ため（前の版は知らない種類を読めず、承認待ちを開いたままにする）。
+    ReportDeckIssue {
+        project: ProjectId,
+        repo: RepoRef,
+        title: String,
+        body: String,
+    },
     /// Idea の Track のつないだ Issue に、精査のコメントを書く（#163）。勧めを書くだけで、採用・保留・
     /// 見送りは利用者が決める。
     ReviewIdea {
@@ -126,6 +135,7 @@ impl DotWrite {
             DotWrite::SendMessage { .. } => DotWriteKind::SendMessage.risk(),
             DotWrite::EnqueuePr { .. }
             | DotWrite::CreateIssue { .. }
+            | DotWrite::ReportDeckIssue { .. }
             | DotWrite::ReviewIdea { .. } => RiskTier::Irreversible,
         }
     }
@@ -141,7 +151,7 @@ impl DotWrite {
 
 /// 承認の設定のどれを見るか。
 #[derive(Debug, Clone, Copy)]
-enum Gate {
+pub(super) enum Gate {
     Kind(DotWriteKind),
     /// Issue を作るのは、企画の「Idea から Issue を作るときの設定」を見る（保存していなければ手動）。
     /// 画面で Idea から Issue を作るときと同じ設定にそろえる。
@@ -157,7 +167,7 @@ enum Gate {
 }
 
 /// ツールの入力を確かめた結果。
-enum Resolved {
+pub(super) enum Resolved {
     /// 行うことがない（もうその状態）。
     Unchanged(Value),
     Write {
@@ -289,7 +299,7 @@ struct SendArgs {
     text: String,
 }
 
-fn arguments<T: DeserializeOwned>(value: &Value) -> Result<T, ApiError> {
+pub(super) fn arguments<T: DeserializeOwned>(value: &Value) -> Result<T, ApiError> {
     T::deserialize(value).map_err(|error| invalid(format!("引数が正しくない: {error}")))
 }
 
@@ -506,9 +516,14 @@ fn dot_write_report(
     answer: &AttentionAnswer,
     write: Option<&DotWrite>,
     closed: &Result<(AttentionItem, Option<Value>), ApiError>,
+    via: &str,
 ) -> String {
     let edited = matches!(answer, AttentionAnswer::Allow(allow) if allow.edited_input.is_some());
     let outcome = match (answer, closed) {
+        // 断りの理由には、利用者が直した文の言葉（ほかの企画の名前など）が入るので、bot には渡さない。
+        (_, Err(_)) if edited && matches!(write, Some(DotWrite::ReportDeckIssue { .. })) => {
+            "行えませんでした。利用者が直した内容では作れなかったためで、利用者には理由を示してあります。\n承認待ちは開いたままです。同じ操作を呼び直さないでください。".into()
+        }
         (_, Err(error)) => format!(
             "行えませんでした。理由: {}\n承認待ちは開いたままです。同じ操作を呼び直さないでください。",
             error.message
@@ -516,6 +531,10 @@ fn dot_write_report(
         (AttentionAnswer::Deny(deny), Ok(_)) => {
             let reason = match deny.message.trim() {
                 "" => "（理由の記入なし）",
+                // 窓口から来た理由は1行にする。改行のあとに、偽の「内容:」「届けた人:」の行を書けないように。
+                reason if !via.is_empty() => {
+                    &reason.split_whitespace().collect::<Vec<_>>().join(" ")
+                }
                 reason => reason,
             };
             format!("断られました。何も行っていません。理由: {reason}")
@@ -542,8 +561,14 @@ fn dot_write_report(
         }
         _ => shown.to_owned(),
     };
+    // だれが届けたかは最後に置く。画面は「結果」の行を JSON として読み、カードにする（deck-web の
+    // `bot_cards.rs`）ので、間に挟まない。
+    let brought = match via {
+        "" => String::new(),
+        via => format!("\n\n届けた人: {via}"),
+    };
     format!(
-        "［Deck からの自動の知らせ］承認を頼んだ操作の結果です。\n頼んだこと: {}\n結果: {outcome}\n内容:\n{content}",
+        "［Deck からの自動の知らせ］承認を頼んだ操作の結果です。\n頼んだこと: {}\n結果: {outcome}\n内容:\n{content}{brought}",
         item.ask
     )
 }
@@ -653,7 +678,7 @@ fn editable_fields(op: &str) -> &'static [&'static str] {
         "move_track" => &["reason"],
         "start_session" => &["prompt"],
         "send_message" => &["text"],
-        "create_issue" => &["title", "body"],
+        "create_issue" | "report_deck_issue" => &["title", "body"],
         "review_idea" => &["text"],
         _ => &[],
     }
@@ -872,12 +897,12 @@ impl Service {
                 })?;
             match pr.origin {
                 Some(origin) if !origin.cross_repository => {}
-                Some(origin) => {
+                Some(_) => {
                     return Err(api_error(
                         ApiErrorKind::Forbidden,
+                        // 出した人の名前は外の人が決めた文字なので、bot に返さない。
                         format!(
-                            "{item} は fork から出た PR（{}）なので、Track に付けるのは利用者が決める",
-                            origin.author
+                            "{item} は fork から出た PR なので、Track に付けるのは利用者が決める"
                         ),
                     ));
                 }
@@ -1259,6 +1284,7 @@ impl Service {
                     }),
                 })
             }
+            "report_deck_issue" => self.resolve_deck_report(coordinator, &state, input),
             "review_idea" => {
                 let args: ReviewIdeaArgs = arguments(input)?;
                 let text = args.text.trim().to_string();
@@ -1399,6 +1425,7 @@ impl Service {
                         input_preview: preview,
                         truncation: None,
                         blocked_path: None,
+                        approval: None,
                     }),
                     answer: None,
                     created_at: now,
@@ -1410,6 +1437,7 @@ impl Service {
                     replaces: None,
                     resolution: None,
                     risk: Some(write.risk()),
+                    high_impact: None,
                     by_policy: None,
                     reversal: None,
                     display: None,
@@ -1469,9 +1497,27 @@ impl Service {
         };
         let requester = dot_requester(&mut inner, &item)?;
         drop(inner);
-        let closed = self.close_dot_write(runtime, item.clone(), write.as_ref(), request, print);
+        let edited = match (&request.answer, &write, &item.permission) {
+            (
+                AttentionAnswer::Allow(allow),
+                Some(DotWrite::ReportDeckIssue { title, body, .. }),
+                Some(shown),
+            ) if allow.edited_input.is_some() => {
+                self.check_edited_report(&shown.input_preview, title, body)
+            }
+            _ => Ok(()),
+        };
+        let closed = edited.and_then(|()| {
+            self.close_dot_write(runtime, item.clone(), write.as_ref(), request, print)
+        });
         if let Some(coordinator) = requester {
-            let report = dot_write_report(&item, &request.answer, write.as_ref(), &closed);
+            let report = dot_write_report(
+                &item,
+                &request.answer,
+                write.as_ref(),
+                &closed,
+                &self.via_note(&item.id),
+            );
             let repos = self.repos_of_attention(&item);
             self.queue_dot_result(runtime, &coordinator, repos, report);
         }
@@ -1653,6 +1699,7 @@ impl Service {
             DotWrite::StartSession { .. }
             | DotWrite::SendMessage { .. }
             | DotWrite::CreateIssue { .. }
+            | DotWrite::ReportDeckIssue { .. }
             | DotWrite::ReviewIdea { .. }
             | DotWrite::EnqueuePr { .. } => {
                 return Err(internal("Track を変える書き込みではない"));
@@ -1890,6 +1937,12 @@ impl Service {
                 }
                 Ok(done(value))
             }
+            DotWrite::ReportDeckIssue {
+                project,
+                repo,
+                title,
+                body,
+            } => Ok(done(self.make_deck_report(project, repo, title, body)?)),
             DotWrite::CreateTrack { .. } | DotWrite::MoveTrack { .. } => {
                 Err(internal("子プロセスを操作する書き込みではない"))
             }

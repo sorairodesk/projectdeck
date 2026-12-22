@@ -407,7 +407,7 @@ fn question(item: &AttentionItem) -> String {
 }
 
 /// `ask_user` が問いの後ろに足す、選択肢ごとの影響の一覧の見出し（`dot_questions.rs`）。
-const IMPACTS_HEADING: &str = "\n\n選択肢ごとの影響:";
+pub(super) const IMPACTS_HEADING: &str = "\n\n選択肢ごとの影響:";
 
 /// 答えの出た問い1つを「問い → 答え（誰が決めたか）」の1行にする。
 fn decided_line(item: &AttentionItem, overnight: bool) -> Result<String, ApiError> {

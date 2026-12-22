@@ -17,6 +17,8 @@
 //! - 結果の分からない自動マージの有効化は、あとから無効にしても遅れて届き得る。確実に止めるには、PR を Draft
 //!   に戻すか、必須のチェックで止める。
 
+use std::collections::HashSet;
+
 use deck_api::{
     ApiError, ApiErrorKind, BotControlStatus, BotLateAutoMergeView, BotPhase, BotScope,
     BotWithdrawnView, IdeaIssue, PrState, RepoRef, Timestamp,
@@ -28,8 +30,8 @@ use serde_json::json;
 use super::ideas::{IdeaRow, IdeaState};
 use super::issuance::{Verdict, ledger_item};
 use super::ledger::{
-    AUTO_MERGE_OFF, AUTO_MERGE_ON, Attempt, AttemptState, IssuanceKind, IssuanceRow, IssuanceState,
-    QUEUE_LABEL_OFF, UPDATE_BRANCH, fingerprint,
+    AUTO_MERGE_OFF, AUTO_MERGE_ON, Attempt, AttemptState, HELD_LABEL_OFF, HELD_LABEL_ON,
+    IssuanceKind, IssuanceRow, IssuanceState, QUEUE_LABEL_OFF, UPDATE_BRANCH, fingerprint,
 };
 use super::machine::{self, Audit, Ctx};
 use super::ops::{conflict, fenced, sha256_hex};
@@ -58,6 +60,8 @@ pub(crate) enum WriteOp<'a> {
     DepLabel { add: bool, name: &'a str },
     /// 衝突のラベル。
     ConflictLabel { add: bool },
+    /// 引き戻した PR の印（`merge:held`）。
+    HeldLabel { add: bool },
     /// 自動マージを有効にする。
     AutoMergeOn,
     /// merge 先を取り込む。
@@ -70,6 +74,8 @@ impl WriteOp<'_> {
         match self {
             WriteOp::DepLabel { add, name } => format!("dep-label:{}{name}", sign(*add)),
             WriteOp::ConflictLabel { add } => format!("conflict-label:{}", sign(*add)),
+            WriteOp::HeldLabel { add: true } => HELD_LABEL_ON.into(),
+            WriteOp::HeldLabel { add: false } => HELD_LABEL_OFF.into(),
             WriteOp::AutoMergeOn => AUTO_MERGE_ON.into(),
             WriteOp::UpdateBranch => UPDATE_BRANCH.into(),
         }
@@ -85,7 +91,7 @@ impl WriteOp<'_> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Withdraw<'a> {
     AutoMergeOff,
-    /// merge 先が `base` に変わった件 `entry` の、キューのラベル。
+    /// 件 `entry` の、キューのラベル。`base` は今の merge 先（件と違えば、merge 先が変わった件）。
     QueueLabelOff {
         entry: &'a str,
         base: &'a str,
@@ -101,6 +107,29 @@ impl Withdraw<'_> {
     }
 }
 
+/// 書き込みのあとに残る続き。送る前に台帳の行へ書き（[`WriteTarget::follow_up`]）、続きを終えたら消す
+/// （[`Service::bot_follow_up_done`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowUp {
+    /// 引き戻しのために外した。印を付けて引き戻しを終えるか、理由がなければ入れ直す。
+    Withdraw,
+    /// 印を外した。自動マージが有効になるのを見届ける。
+    Release,
+    /// 衝突の解けた PR に、印を付け外しするために付けた。外す。
+    LetGo,
+}
+
+impl FollowUp {
+    fn covers(self, row: &IssuanceRow) -> bool {
+        row.follow_up
+            && match self {
+                FollowUp::Withdraw => row.withdraws(),
+                FollowUp::Release => row.is_op(HELD_LABEL_OFF),
+                FollowUp::LetGo => row.is_op(HELD_LABEL_ON),
+            }
+    }
+}
+
 /// 書き込む PR。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WriteTarget<'a> {
@@ -110,6 +139,8 @@ pub(crate) struct WriteTarget<'a> {
     pub base: &'a str,
     /// 書くと決めたとき（定期の処理のその回の初め）の世代。停止をまたいだ許可は使えない。
     pub permit: u64,
+    /// この操作のあとに続きがある（[`FollowUp`]）。
+    pub follow_up: bool,
 }
 
 /// 作る Issue の要求。
@@ -163,6 +194,7 @@ struct Plan<'a> {
     bound_to_head: bool,
     base: &'a str,
     entry: Option<&'a str>,
+    follow_up: bool,
     gate: Gate,
 }
 
@@ -321,10 +353,12 @@ impl Service {
                 // 届いていない試行は、何の証拠にもならないので残さない（断られ続けても行が太らない）。
                 row.attempts.retain(|a| a.state != AttemptState::NotSent);
                 row.attempts.push(attempt(generation, now));
+                row.follow_up |= plan.follow_up;
                 row
             }
             None => IssuanceRow {
                 kind: IssuanceKind::Maintenance,
+                follow_up: plan.follow_up,
                 pr: Some(plan.pr),
                 head_sha: Some(plan.head.to_string()),
                 operation: Some(plan.operation.clone()),
@@ -388,6 +422,7 @@ impl Service {
             base: None,
             attempts: vec![attempt(generation, now)],
             gone: false,
+            follow_up: false,
             request: None,
             marker: None,
             issue: None,
@@ -414,6 +449,7 @@ impl Service {
             bound_to_head: op.bound_to_head(),
             base: target.base,
             entry: None,
+            follow_up: target.follow_up,
             gate: Gate::Running {
                 permit: target.permit,
             },
@@ -446,6 +482,7 @@ impl Service {
             bound_to_head: false,
             base,
             entry,
+            follow_up: target.follow_up,
             gate: Gate::Withdraw,
         };
         self.bot_send(&plan, IssueResult::Applied, send)
@@ -510,6 +547,59 @@ impl Service {
     pub(crate) fn bot_auto_merge_may_arrive(&self, repo: &RepoRef, pr: u32) -> bool {
         self.bot_maintenance_rows(repo, pr, AUTO_MERGE_ON)
             .map_or(true, |rows| rows.iter().any(|row| row.state.open()))
+    }
+
+    /// `repo` で、`which` の続きが残っている PR。
+    pub(crate) fn bot_follow_ups(
+        &self,
+        repo: &RepoRef,
+        which: FollowUp,
+    ) -> Result<HashSet<u32>, ApiError> {
+        let repo = repo_id(repo);
+        Ok(self
+            .bot_docs::<IssuanceRow>(BotTable::Issuance)?
+            .iter()
+            .filter(|row| which.covers(row) && row.repo.as_deref() == Some(&repo))
+            .filter_map(|row| row.pr)
+            .collect())
+    }
+
+    /// `pr` の `which` の続きを終えた。書けなければログに残す（続きは何度行っても同じになる）。
+    pub(crate) fn bot_follow_up_done(&self, repo: &RepoRef, pr: u32, which: FollowUp) {
+        let done = || -> Result<(), ApiError> {
+            let _serial = lock(&self.bot.lock);
+            let repo = repo_id(repo);
+            for mut row in self.bot_docs::<IssuanceRow>(BotTable::Issuance)? {
+                if which.covers(&row) && row.pr == Some(pr) && row.repo.as_deref() == Some(&repo) {
+                    row.follow_up = false;
+                    self.bot_save_row(&row)?;
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = done() {
+            eprintln!(
+                "deck-service: 続きを終えたのを台帳に書けない（もう1度行う）: {}",
+                error.message
+            );
+        }
+    }
+
+    /// 件 `entry` のキューのラベルを、head `head` で外したことがあるか。
+    pub(crate) fn bot_label_taken_off(
+        &self,
+        repo: &RepoRef,
+        pr: u32,
+        entry: &str,
+        head: &str,
+    ) -> Result<bool, ApiError> {
+        Ok(self
+            .bot_maintenance_rows(repo, pr, QUEUE_LABEL_OFF)?
+            .iter()
+            .filter(|row| {
+                row.entry_id.as_deref() == Some(entry) && row.head_sha.as_deref() == Some(head)
+            })
+            .any(|row| row.gone || row.has_attempt(AttemptState::Applied)))
     }
 
     /// 件 `entry` のキューのラベルを、同じ新しい merge 先 `base` について、もう外してあるか。

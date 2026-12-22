@@ -98,7 +98,9 @@ use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
 use super::moved::MovedMemo;
 use super::todo_notice::BUSY_LIMIT;
-use super::{Service, dot_questions, is_ended, lock, subagent_watch, track_order, tracks};
+use super::{
+    Service, dot_questions, is_ended, lock, measurement, subagent_watch, track_order, tracks,
+};
 use crate::coordinator::coordinator_id;
 
 /// 見張りの間隔（5分）。定期の処理（10秒おき）から呼び、この間隔より詰めない。
@@ -890,11 +892,13 @@ fn waits_in_order(track: &Track, state: &StoredState) -> bool {
 }
 
 /// Track の作業かセッションについて、利用者の答えを待つ判断待ちが開いているか（止まりの知らせは除く）。
+/// 計測の結果を採るかの問い（#205）は、答えなくても作業が進むので除く。
 fn asks_user(track: &Track, state: &StoredState) -> bool {
     let sessions = tracks::track_session_ids(track, &state.bindings);
     let works: Vec<&WorkRef> = linked_works(track, state).iter().map(|w| &w.work).collect();
     state.open_attention.iter().any(|a| {
         !a.id.0.starts_with(STALL_PREFIX)
+            && !measurement::is_measurement_ask(&a.id)
             && (a.work.as_ref().is_some_and(|w| works.contains(&w))
                 || a.session.as_ref().is_some_and(|s| sessions.contains(s)))
     })
@@ -1423,6 +1427,7 @@ impl Service {
                 replaces: None,
                 resolution: None,
                 risk: None,
+                high_impact: None,
                 by_policy: None,
                 reversal: None,
                 display: None,
@@ -1660,6 +1665,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -2321,6 +2327,29 @@ mod tests {
         state.open_attention.clear();
         world.plan(&mut watch, &state, at(4400));
         assert_eq!(watch.left_behind(at(4400)), left);
+    }
+
+    /// 計測の結果を採るかの問い（#205）は、作業を待たせないので、取り残しを隠さない。
+    #[test]
+    fn a_measurement_ask_does_not_hide_a_left_track() {
+        let left_with = |id: &str| {
+            let mut ask = attention(id, at(0));
+            ask.session = Some(SessionId("s1".into()));
+            let state = StoredState {
+                tracks: vec![track("a", Column::InProgress, 1)],
+                sessions: vec![session("s1", SessionState::Idle)],
+                bindings: vec![bind("s1", "a")],
+                open_attention: vec![ask],
+                ..StoredState::default()
+            };
+            let world = World::new();
+            let mut watch = StallWatch::default();
+            world.plan(&mut watch, &state, at(0));
+            world.plan(&mut watch, &state, at(3600));
+            watch.left_behind(at(3600)).len()
+        };
+        assert_eq!(left_with("measurement:track:0a:a"), 1);
+        assert_eq!(left_with("fix-loop:o:r:1:abc"), 0);
     }
 
     #[test]

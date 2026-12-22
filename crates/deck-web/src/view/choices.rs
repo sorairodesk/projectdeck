@@ -10,6 +10,7 @@ use leptos::prelude::*;
 
 use crate::choices::{self, Choice, Segment};
 use crate::view::markdown::markdown_view;
+use crate::view::small::click_fn;
 
 /// 会話の中の選択肢を押して答えるための、発言ごとの文脈。
 /// 無いところでは、選択肢の囲みも含めてそのまま Markdown として描く。
@@ -124,7 +125,7 @@ pub fn ChoiceButtons(
                         class:choice-recommended=item.recommended
                         aria-pressed=move || on().to_string()
                         disabled=move || locked.get()
-                        on:click=move |_| pick.run(index)
+                        on:click=click_fn(move |_| pick.run(index))
                     >
                         <span class="choice-label">{item.label}</span>
                         {item.recommended.then(|| view! { <span class="chip">"推奨"</span> })}

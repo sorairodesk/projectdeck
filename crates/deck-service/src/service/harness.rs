@@ -330,6 +330,7 @@ fn unreadable_item(
         replaces,
         resolution: None,
         risk: Some(RiskTier::ReversibleWrite),
+        high_impact: None,
         by_policy: None,
         reversal: Some(ReversalPlan {
             reversibility: Reversibility::Instant,

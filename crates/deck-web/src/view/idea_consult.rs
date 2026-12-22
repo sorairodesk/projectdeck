@@ -13,7 +13,6 @@ use deck_api::{ChannelRef, Column, ProjectId, ThreadAnchor, TrackId};
 use leptos::prelude::*;
 use leptos::wasm_bindgen::JsCast;
 use leptos::web_sys;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::base::{ClientError, RetryKey};
 use crate::cards;
@@ -23,6 +22,7 @@ use crate::route;
 use crate::sync::Shared;
 use crate::view::idea_triage::IdeaTriagePanel;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{click_fn, effect, memo, spawn_local};
 use crate::view::time::local_date;
 
 thread_local! {
@@ -89,7 +89,7 @@ pub fn IdeaConsultButton(shared: Shared, track: String) -> impl IntoView {
                 title="この Idea のスレッドを開いて Claude に相談する。まだなければ作る（送るまで Claude は動かない）"
                 // `disabled` にすると焦点が落ち、続けて押した Enter が「1枚ずつ見る」の画面に取られる。
                 aria-disabled=move || busy.get().to_string()
-                on:click=open
+                on:click=click_fn(open)
                 // 「1枚ずつ見る」で、押下をスワイプの判定に使わない。
                 on:pointerdown=|ev| ev.stop_propagation()
                 on:pointerup=|ev| ev.stop_propagation()
@@ -134,18 +134,17 @@ pub fn IdeaConsultHead(shared: Shared, project: ProjectId, track: TrackId) -> im
     let board = route::works_href(&project);
     let track = StoredValue::new(track);
     // 外側の `None` は、まだ状態が届いていない。内側の `None` は、看板にない。
-    let card = Memo::new(move |_| {
+    let card = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref()
                 .map(|s| track.with_value(|track| card_now(s, track)))
         })
     });
     let on_board = move || card.with(|c| matches!(c, Some(Some(_))));
-    let idea =
-        Memo::new(move |_| card.with(|c| matches!(c, Some(Some(c)) if c.column == Column::Idea)));
+    let idea = memo(move |_| card.with(|c| matches!(c, Some(Some(c)) if c.column == Column::Idea)));
     // 保留を書いても欄を作り直さない（書けた知らせを残す）ので、出すかどうかだけを見る。
     let can_triage =
-        Memo::new(move |_| idea.get() && card.with(|c| matches!(c, Some(Some(c)) if c.has_issue)));
+        memo(move |_| idea.get() && card.with(|c| matches!(c, Some(Some(c)) if c.has_issue)));
     let state = move || {
         card.with(|c| match c {
             None => None,
@@ -182,7 +181,7 @@ pub fn IdeaConsultHead(shared: Shared, project: ProjectId, track: TrackId) -> im
     // 決めると、押したボタンが欄ごと消えて焦点が文書の頭へ落ちる。欄の中を触っていたなら、戻る道に移す。
     let touched = RwSignal::new(false);
     let back = NodeRef::<leptos::html::A>::new();
-    Effect::new(move |was: Option<bool>| {
+    effect(move |was: Option<bool>| {
         let now = idea.get();
         if !now {
             // ほかの道で Todo に上がったら、前の失敗の知らせは残さない。
@@ -217,7 +216,7 @@ pub fn IdeaConsultHead(shared: Shared, project: ProjectId, track: TrackId) -> im
             on:focusin=move |_| touched.set(true)
         >
             <div class="actions">
-                <a class="button" href=board node_ref=back data-ui="idea-consult-back" on:click=leave>
+                <a class="button" href=board node_ref=back data-ui="idea-consult-back" on:click=click_fn(leave)>
                     {move || if on_board() { "カードへ戻る" } else { "看板へ戻る" }}
                 </a>
                 {move || idea.get().then(|| view! {
@@ -228,7 +227,7 @@ pub fn IdeaConsultHead(shared: Shared, project: ProjectId, track: TrackId) -> im
                         title="この Idea を採用し、看板の Todo に移す"
                         // 失敗しても焦点がボタンに残るように、`disabled` にしない。
                         aria-disabled=move || busy.get().to_string()
-                        on:click=adopt
+                        on:click=click_fn(adopt)
                     >
                         "Todo に上げる"
                     </button>

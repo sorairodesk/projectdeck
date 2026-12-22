@@ -1,17 +1,88 @@
 //! 正式パック（#246）の対象の判断待ちの回答欄。サービスが保存して返した提示版だけを描き、その版の ID で
 //! 答える（ライブの判断待ちの行は表示に使わない）。対象でなければ従来の欄（`fallback`）を出す。
-//! 古い版・版 ID なしの断りは、提示し直して見せ直す。
+//! 古い版・版 ID なしの断りは、提示し直して見せ直す。書きかけの答えと直前のエラーの文は [`drafts`] が
+//! 欄の外に持つので、見せ直しても（判断待ちの行が届き直して欄ごと作り直されても）消えない。
 
 use deck_api::{
     AttentionId, AttentionItem, AttentionKind, DecisionPresentation, DecisionReason,
-    DecisionReasonCode,
+    DecisionReasonCode, ExplainedAnswerRequest, IdempotencyKey,
 };
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
-use crate::explained::{self, ExplainedView, Presented};
+use crate::explained::{self, Draft, Drafts, ExplainedView, Picked, Presented};
+use crate::view::answer::{EditFold, edit_fold, receipt_for};
+use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
-use crate::{client, snooze, view::answer::receipt_for};
+use crate::{client, snooze};
+
+thread_local! {
+    /// 書きかけの答え。アプリが開いている間ずっと持つ（画面の Owner に属さない）。
+    static DRAFTS: ArcRwSignal<Drafts> = ArcRwSignal::new(Drafts::default());
+}
+
+fn drafts() -> ArcRwSignal<Drafts> {
+    DRAFTS.with(Clone::clone)
+}
+
+/// 対象から外れて従来の回答欄に替わった判断待ちの、書きかけの文とエラーの文を受け取る。エラーの文は、欄が
+/// 替わる前に送った答えの失敗があとから届くこともあるので、変わったら読み直せる形で渡す。
+pub(super) fn hand_over(id: &AttentionId) -> Option<(String, Memo<Option<String>>)> {
+    let text = drafts().try_update(|d| d.hand_over(id)).flatten()?;
+    let (all, id) = (drafts(), id.clone());
+    let error = memo(move |_| all.with(|d| d.read(&id, |d| d.error.clone())));
+    Some((text, error))
+}
+
+/// 引き継いだあとに従来の欄で書き足した文を、欄が作り直されても残るように書き戻す。
+pub(super) fn keep_text(id: &AttentionId, text: String) {
+    drafts().maybe_update(|d| d.keep_text(id, text));
+}
+
+/// 従来の欄から送り直した。引き継いだエラーの文を消す。
+pub(super) fn clear_error(id: &AttentionId) {
+    drafts().maybe_update(|d| d.clear_error(id));
+}
+
+/// 答え終えた。書きかけを捨てる。
+pub(super) fn forget(id: &AttentionId) {
+    drafts().maybe_update(|d| d.forget(id));
+}
+
+/// 見せている提示版と再送用の鍵から、送る要求を作る。送るものがなければ `None`。
+type BuildRequest =
+    Box<dyn FnOnce(&DecisionPresentation, IdempotencyKey) -> Option<ExplainedAnswerRequest>>;
+
+/// 判断待ち1件の書きかけを読み書きする手がかり。
+#[derive(Clone, Copy)]
+struct DraftOf(StoredValue<AttentionId>);
+
+impl DraftOf {
+    /// 読んで、書きかけが変わったら描き直す。
+    fn track<T>(self, read: impl FnOnce(&Draft) -> T) -> T {
+        self.0.with_value(|id| drafts().with(|d| d.read(id, read)))
+    }
+
+    /// 読むだけ（変わっても描き直さない）。
+    fn read<T>(self, read: impl FnOnce(&Draft) -> T) -> T {
+        self.0
+            .with_value(|id| drafts().with_untracked(|d| d.read(id, read)))
+    }
+
+    fn edit(self, edit: impl FnOnce(&mut Draft)) {
+        // 書き換える中身ごとに同じ手順が作り直されないよう、手順は1つにする（WASM の大きさ）。
+        let mut edit = Some(edit);
+        self.edit_dyn(&mut |draft| {
+            if let Some(edit) = edit.take() {
+                edit(draft);
+            }
+        });
+    }
+
+    fn edit_dyn(self, edit: &mut dyn FnMut(&mut Draft)) {
+        let id = self.0.get_value();
+        drafts().update(|d| edit(d.edit(&id)));
+    }
+}
 
 /// 提示版を取り、対象なら提示版の回答欄、対象外なら `fallback` の従来の欄を出す。
 ///
@@ -25,11 +96,12 @@ pub fn ExplainedGate(
 ) -> impl IntoView {
     let id = item.id.clone();
     let kind = item.kind;
-    let kind_label = super::attention::display(&item).kind_label;
+    let item = StoredValue::new(item);
+    let kind_label = item.with_value(|item| super::attention::display(item).kind_label);
     // 提示のやり直しのたびに増やす。増えると提示版を取り直す。
     let round = RwSignal::new(0_u32);
     let state = RwSignal::new(None::<Presented>);
-    Effect::new({
+    effect({
         let id = id.clone();
         move |_| {
             round.track();
@@ -54,7 +126,7 @@ pub fn ExplainedGate(
         Some(Presented::Failed(message)) => wrap(
             view! {
                 <p class="notice notice-error" role="alert">{message}</p>
-                <button type="button" on:click=move |_| { state.set(None); round.update(|r| *r += 1) }>
+                <button type="button" on:click=click_fn(move |_| { state.set(None); round.update(|r| *r += 1) })>
                     "もう一度提示する"
                 </button>
             }
@@ -63,7 +135,7 @@ pub fn ExplainedGate(
         Some(Presented::Strict(presentation)) => wrap(
             view! {
                 <ExplainedAnswer
-                    id=id.clone()
+                    item=item
                     presentation=*presentation
                     refresh=Callback::new(move |()| { state.set(None); round.update(|r| *r += 1) })
                     header=card.then(|| (kind, kind_label.clone()))
@@ -77,61 +149,63 @@ pub fn ExplainedGate(
 
 #[component]
 fn ExplainedAnswer(
-    id: AttentionId,
+    /// 「修正して承認」を出すかだけに使う（問い・選択肢・推奨は提示版から描く）。
+    item: StoredValue<AttentionItem>,
     presentation: DecisionPresentation,
     refresh: Callback<()>,
     /// カード全体を描くとき（種類・種類の名前）。提示版から種類の札と問いを描く。
     header: Option<(AttentionKind, String)>,
 ) -> impl IntoView {
     let view_model: ExplainedView = explained::view_of(&presentation);
+    let can_edit = item.with_value(|item| explained::offers_edit(item, &view_model));
     let presentation = StoredValue::new(presentation);
-    let selected = RwSignal::new(Vec::<String>::new());
-    let text = RwSignal::new(String::new());
-    let reason_text = RwSignal::new(String::new());
-    let reason_code = RwSignal::new(DecisionReasonCode::InsufficientEvidence);
-    let busy = RwSignal::new(false);
+    let shown = StoredValue::new(view_model.clone());
+    let id = StoredValue::new(item.with_value(|item| item.id.clone()));
+    let draft = DraftOf(id);
+    let reason_code = draft.read(|d| d.reason_code);
+    // 打つたびに知らせを読み上げ直さないよう、変わったときだけ描く。
+    let error = memo(move |_| draft.track(|d| d.error.clone()));
     let done = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
-    // 同じ内容の再送には同じ鍵（二重に答えない）。内容が変わったら新しい鍵。
-    let sent = StoredValue::new(None::<(String, deck_api::IdempotencyKey)>);
-    let id = StoredValue::new(id);
 
-    let send = move |request: Option<deck_api::ExplainedAnswerRequest>| {
+    // `content` は送る内容の印。同じ版への同じ内容の再送には同じ鍵（二重に答えない）。
+    let send = move |content: String, build: BuildRequest| {
+        let request = presentation.with_value(|p| {
+            let mut key = None;
+            draft.edit(|d| key = Some(d.key_for(&p.presentation_id, &content, client::new_key)));
+            build(p, key?)
+        });
         let Some(request) = request else { return };
-        busy.set(true);
-        error.set(None);
+        draft.edit(|d| {
+            d.sending = true;
+            d.error = None;
+        });
+        // 送っている間に欄が作り直されることがあるので、結果は欄の外の書きかけに書く。
+        let id = id.get_value();
         spawn_local(async move {
-            match client::explained_answer(&id.get_value(), &request).await {
+            let result = client::explained_answer(&id, &request).await;
+            let failed = |message: String| {
+                drafts().maybe_update(|d| d.fail(&id, message));
+            };
+            match result {
                 Ok(item) => {
-                    receipt_for(&item);
                     done.try_set(true);
+                    // 書きかけもここで捨てる。
+                    receipt_for(&item);
                 }
                 Err(failure) if explained::needs_re_presentation(&failure) => {
-                    error.try_set(Some(
-                        "提示が更新されました。内容を見直して、もう一度答えてください。".to_owned(),
-                    ));
-                    refresh.run(());
+                    failed(
+                        "提示が更新されました。内容を見直して、もう一度答えてください。書いた文は残してあります。"
+                            .to_owned(),
+                    );
+                    refresh.try_run(());
                 }
-                Err(failure) => {
-                    error.try_set(Some(failure.to_string()));
-                }
+                Err(failure) => failed(failure.to_string()),
             }
-            busy.try_set(false);
         });
     };
-    let key_for = move |label: String| {
-        sent.try_update_value(|slot| match slot {
-            Some((previous, key)) if *previous == label => key.clone(),
-            _ => {
-                let key = client::new_key();
-                *slot = Some((label, key.clone()));
-                key
-            }
-        })
-        .unwrap_or_else(client::new_key)
-    };
 
-    let multi = view_model.multi_select;
+    let locked = move || draft.track(|d| d.sending) || done.get();
+    let selected = move |d: &Draft| shown.with_value(|view| d.selected_keys(view));
     let options = view_model
         .options
         .iter()
@@ -143,10 +217,12 @@ fn ExplainedAnswer(
             } else {
                 ""
             };
-            let pick_key = key.clone();
+            let option = option.clone();
             let is_on = {
                 let key = key.clone();
-                move || selected.with(|s| s.contains(&key))
+                move || {
+                    shown.with_value(|view| draft.track(|d| d.selected_keys(view).contains(&key)))
+                }
             };
             view! {
                 <button
@@ -154,15 +230,9 @@ fn ExplainedAnswer(
                     class="choice"
                     data-key=key
                     aria-pressed=move || is_on().to_string()
-                    disabled=move || busy.get() || done.get()
-                    on:click=move |_| selected.update(|s| {
-                        if s.contains(&pick_key) {
-                            s.retain(|k| k != &pick_key);
-                        } else if multi {
-                            s.push(pick_key.clone());
-                        } else {
-                            *s = vec![pick_key.clone()];
-                        }
+                    disabled=locked
+                    on:click=click_fn(move |_| {
+                        shown.with_value(|view| draft.edit(|d| d.toggle(&option, view)));
                     })
                 >
                     {format!("{label}{mark}")}
@@ -207,11 +277,26 @@ fn ExplainedAnswer(
     });
     let missing = (!view_model.missing.is_empty())
         .then(|| view! { <p class="weak">{format!("材料が足りない項目：{}", view_model.missing.join("、"))}</p> });
-    let locked = move || busy.get() || done.get();
+    let edit = can_edit.then(|| {
+        edit_view(
+            draft,
+            shown,
+            Signal::derive(locked),
+            Callback::new(move |(option_key, edits): (String, String)| {
+                send(
+                    format!("edit:{option_key}:{}", edits.trim()),
+                    Box::new(move |p, key| explained::edited_request(p, &option_key, &edits, key)),
+                );
+            }),
+        )
+    });
 
     view! {
         <div class="answer-explained" data-presentation=view_model.presentation_id.clone()>
-            {head.is_none().then(|| view! { <p class="ask">{view_model.ask.clone()}</p> })}
+            {head.is_none().then(|| {
+                let kind = item.with_value(|item| item.kind);
+                super::attention::ask_view(kind, view_model.ask.clone(), "attention-ask")
+            })}
             {head}
             {deadline}
             {details}
@@ -222,33 +307,40 @@ fn ExplainedAnswer(
                 <button
                     type="button"
                     class="primary"
-                    disabled=move || locked() || selected.with(Vec::is_empty)
-                    on:click=move |_| {
-                        let keys = selected.get_untracked();
-                        let key = key_for(format!("choice:{}", keys.join(",")));
-                        send(presentation.with_value(|p| explained::choice_request(p, &keys, None, key)))
-                    }
+                    disabled=move || locked() || draft.track(selected).is_empty()
+                    on:click=click_fn(move |_| {
+                        let keys = draft.read(selected);
+                        send(
+                            format!("choice:{}", keys.join(",")),
+                            Box::new(move |p, key| explained::choice_request(p, &keys, None, key)),
+                        );
+                    })
                 >
                     "この案で回答する"
                 </button>
             </div>
+            {edit}
             <textarea
                 class="draft-text"
                 rows="3"
                 placeholder="文章で答える"
                 aria-label="文章で答える"
-                prop:value=move || text.get()
-                on:input=move |ev| text.set(event_target_value(&ev))
+                prop:value=move || draft.track(|d| d.text.clone())
+                on:input=change_fn(move |ev| {
+                    draft.edit(|d| d.text = event_target_value(&ev));
+                })
             ></textarea>
             <div class="actions">
                 <button
                     type="button"
-                    disabled=move || locked() || text.with(|t| t.trim().is_empty())
-                    on:click=move |_| {
-                        let body = text.get_untracked();
-                        let key = key_for(format!("text:{}", body.trim()));
-                        send(presentation.with_value(|p| explained::text_request(p, &body, key)))
-                    }
+                    disabled=move || locked() || draft.track(|d| d.text.trim().is_empty())
+                    on:click=click_fn(move |_| {
+                        let body = draft.read(|d| d.text.clone());
+                        send(
+                            format!("text:{}", body.trim()),
+                            Box::new(move |p, key| explained::text_request(p, &body, key)),
+                        );
+                    })
                 >
                     "文章で回答する"
                 </button>
@@ -256,38 +348,42 @@ fn ExplainedAnswer(
             <div class="answer-dismiss">
                 <select
                     aria-label="見送る理由"
-                    on:change=move |ev| reason_code.set(match event_target_value(&ev).as_str() {
-                        "risk_too_high" => DecisionReasonCode::RiskTooHigh,
-                        "low_priority" => DecisionReasonCode::LowPriority,
-                        "other" => DecisionReasonCode::Other,
-                        "undisclosed" => DecisionReasonCode::Undisclosed,
-                        _ => DecisionReasonCode::InsufficientEvidence,
+                    on:change=change_fn(move |ev| {
+                        let picked = event_target_value(&ev);
+                        if let Some((code, ..)) = REASONS.iter().find(|(_, value, _)| *value == picked) {
+                            draft.edit(|d| d.reason_code = *code);
+                        }
                     })
                 >
-                    <option value="insufficient_evidence">"根拠不足"</option>
-                    <option value="risk_too_high">"リスク過大"</option>
-                    <option value="low_priority">"優先度不足"</option>
-                    <option value="undisclosed">"理由は非開示"</option>
-                    <option value="other">"その他（説明を書く）"</option>
+                    {REASONS
+                        .iter()
+                        .map(|(code, value, label)| view! {
+                            <option value=*value selected=*code == reason_code>{*label}</option>
+                        })
+                        .collect_view()}
                 </select>
                 <input
                     type="text"
                     aria-label="見送る理由の説明"
-                    prop:value=move || reason_text.get()
-                    on:input=move |ev| reason_text.set(event_target_value(&ev))
+                    prop:value=move || draft.track(|d| d.reason_text.clone())
+                    on:input=change_fn(move |ev| {
+                        draft.edit(|d| d.reason_text = event_target_value(&ev));
+                    })
                 />
                 <button
                     type="button"
                     disabled=locked
-                    on:click=move |_| {
-                        let note = reason_text.get_untracked();
+                    on:click=click_fn(move |_| {
+                        let note = draft.read(|d| d.reason_text.clone());
                         let reason = DecisionReason {
-                            code: reason_code.get_untracked(),
+                            code: draft.read(|d| d.reason_code),
                             text: (!note.trim().is_empty()).then(|| note.trim().to_owned()),
                         };
-                        let key = key_for(format!("dismiss:{:?}:{}", reason.code, note.trim()));
-                        send(presentation.with_value(|p| explained::dismiss_request(p, reason, key)))
-                    }
+                        send(
+                            format!("dismiss:{:?}:{}", reason.code, note.trim()),
+                            Box::new(move |p, key| explained::dismiss_request(p, reason, key)),
+                        );
+                    })
                 >
                     "見送る"
                 </button>
@@ -296,4 +392,73 @@ fn ExplainedAnswer(
             {move || error.get().map(|message| view! { <p class="notice notice-error" role="alert">{message}</p> })}
         </div>
     }
+}
+
+/// 見送る理由の選択肢：コード、値、名前。
+const REASONS: [(DecisionReasonCode, &str, &str); 5] = [
+    (
+        DecisionReasonCode::InsufficientEvidence,
+        "insufficient_evidence",
+        "根拠不足",
+    ),
+    (
+        DecisionReasonCode::RiskTooHigh,
+        "risk_too_high",
+        "リスク過大",
+    ),
+    (
+        DecisionReasonCode::LowPriority,
+        "low_priority",
+        "優先度不足",
+    ),
+    (
+        DecisionReasonCode::Undisclosed,
+        "undisclosed",
+        "理由は非開示",
+    ),
+    (DecisionReasonCode::Other, "other", "その他（説明を書く）"),
+];
+
+/// 修正して承認：提示版の案を選び、直してほしいことを添えて送る。折りたたみは従来の回答欄と同じもの。
+fn edit_view(
+    draft: DraftOf,
+    shown: StoredValue<ExplainedView>,
+    locked: Signal<bool>,
+    send: Callback<(String, String)>,
+) -> AnyView {
+    // 直す案の位置。取り直して選んだ案がなくなっていれば `None`。
+    let picked = Signal::derive(move || {
+        shown.with_value(|view| {
+            let key = draft.track(|d| d.edit_target(view).map(|option| option.key.clone()))?;
+            (0_u32..)
+                .zip(&view.options)
+                .find_map(|(index, option)| (option.key == key).then_some(index))
+        })
+    });
+    edit_fold(EditFold {
+        labels: shown.with_value(|view| view.options.iter().map(|o| o.label.clone()).collect()),
+        // 書きかけがあれば、見せ直したあとも開いておく。
+        open: draft.read(|d| !d.edits.trim().is_empty()),
+        picked,
+        pick: Callback::new(move |index: u32| {
+            let picked = shown.with_value(|view| view.options.get(index as usize).map(Picked::of));
+            draft.edit(|d| d.edit_pick = picked);
+        }),
+        edits: Signal::derive(move || draft.track(|d| d.edits.clone())),
+        write: Callback::new(move |text: String| {
+            shown.with_value(|view| draft.edit(|d| d.write_edits(text, view)));
+        }),
+        locked,
+        send: Callback::new(move |()| {
+            let target = shown.with_value(|view| {
+                draft.read(|d| {
+                    d.edit_target(view)
+                        .map(|o| (o.key.clone(), d.edits.clone()))
+                })
+            });
+            if let Some(target) = target {
+                send.try_run(target);
+            }
+        }),
+    })
 }

@@ -21,7 +21,8 @@
 //! 止められない。そのプロセスが worktree の中を作業フォルダにしていれば、片付けはその worktree を外さない
 //! （[`super::Shell::in_use`]）。
 //!
-//! Track の ID で呼ぶ api は `service/preview.rs`。画面と、Deck を通して見る proxy は次の段（#102）。
+//! Track の ID で呼ぶ api は `service/preview.rs`、Deck を通して見る入口は `preview_proxy.rs`、
+//! 画面は deck-web の `view/preview.rs`。
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -120,7 +121,6 @@ impl std::fmt::Display for End {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     /// dev server に渡したポート。
-    #[cfg_attr(not(test), allow(dead_code))] // 次の段の proxy が使う。
     pub port: u16,
     pub state: State,
     /// 出力を残しているファイル。
@@ -190,7 +190,7 @@ impl Preview {
     /// （`false`。待たずに返すと、KILL を送る前に Deck が抜けて dev server が残りうる）。
     fn end(&self, why: End) -> bool {
         if self.ending.swap(true, Ordering::SeqCst) {
-            let deadline = Instant::now() + STOP_GRACE + Duration::from_secs(1);
+            let deadline = Instant::now() + STOP_GRACE + KILL_GRACE + Duration::from_secs(1);
             while !matches!(self.state(), State::Ended(_)) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(20));
             }
@@ -217,7 +217,7 @@ impl Preview {
         }
         // sh が終わっても、まとまりに残った孫（npm が起こした node など）を止める。
         signal_group(self.pgid, Signal::KILL);
-        wait_gone(self.pgid, &self.worktree);
+        wait_gone(self.pgid, &self.worktree, Some(self.port));
         remove_pid_file(&self.git_dir, self.pgid);
         self.note(&format!("終わり：{why}"));
         *lock(&self.state) = State::Ended(why);
@@ -527,18 +527,17 @@ fn now() -> u64 {
 /// [`PID_FILE`] のまとまりの番号が `pgid` のときだけ消す（新しく始めたものの記録は消さない）。
 fn remove_pid_file(git_dir: &Path, pgid: u32) {
     let file = git_dir.join(PID_FILE);
-    if read_pid_file(&file).is_some_and(|recorded| recorded == pgid) {
+    if read_pid_file(&file).is_some_and(|(recorded, _)| recorded == pgid) {
         let _ = fs::remove_file(file);
     }
 }
 
-fn read_pid_file(file: &Path) -> Option<u32> {
-    fs::read_to_string(file)
-        .ok()?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
+/// [`PID_FILE`] のまとまりの番号とポート。
+fn read_pid_file(file: &Path) -> Option<(u32, Option<u16>)> {
+    let text = fs::read_to_string(file).ok()?;
+    let mut parts = text.split_whitespace();
+    let pgid = parts.next()?.parse().ok()?;
+    Some((pgid, parts.next().and_then(|port| port.parse().ok())))
 }
 
 /// 前の Deck が残した（Deck が止まって登録が消えた）[`PID_FILE`] のまとまりの番号。このあいだに始めて
@@ -552,7 +551,7 @@ fn stale_group(
     if !file.exists() {
         return None;
     }
-    let Some(pgid) = read_pid_file(&file) else {
+    let Some((pgid, _)) = read_pid_file(&file) else {
         let _ = fs::remove_file(&file);
         return None;
     };
@@ -567,6 +566,7 @@ fn stale_group(
 /// 止めない）。止めたら `true`。
 fn stop_group(worktree: &Path, git_dir: &Path, pgid: u32) -> bool {
     let mut stopped = false;
+    let port = read_pid_file(&git_dir.join(PID_FILE)).and_then(|(_, port)| port);
     if group_inside(pgid, worktree) {
         signal_group(pgid, Signal::TERM);
         let deadline = Instant::now() + STOP_GRACE;
@@ -574,18 +574,20 @@ fn stop_group(worktree: &Path, git_dir: &Path, pgid: u32) -> bool {
             thread::sleep(Duration::from_millis(50));
         }
         signal_group(pgid, Signal::KILL);
-        wait_gone(pgid, worktree);
+        wait_gone(pgid, worktree, port);
         stopped = true;
     }
     remove_pid_file(git_dir, pgid);
     stopped
 }
 
-/// KILL を送ったまとまりが消えるまで待つ（長くて [`KILL_GRACE`]）。消える前に戻ると、始め直すときにポートが
-/// まだ開いて見える。
-fn wait_gone(pgid: u32, worktree: &Path) {
+/// KILL を送ったまとまりが消えて、使っていたポートが閉じるまで待つ（長くて [`KILL_GRACE`]）。先に戻ると、
+/// 始め直すときに、ポートがほかのプロセスに使われていると見えて断る。作業フォルダを変えたプロセスは
+/// まとまりから見つけられないので、ポートでも確かめる。
+fn wait_gone(pgid: u32, worktree: &Path, port: Option<u16>) {
     let deadline = Instant::now() + KILL_GRACE;
-    while group_inside(pgid, worktree) && Instant::now() < deadline {
+    while (group_inside(pgid, worktree) || port.is_some_and(port_open)) && Instant::now() < deadline
+    {
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -775,6 +777,7 @@ pub(crate) mod tests {
             format!("{port} preview")
         );
         let recorded = read_pid_file(&pid_file(&path)).unwrap();
+        assert_eq!(recorded.1, Some(port));
         // 2つ目は起こさない（同じまとまりのまま）。
         let again = start(&path, Some(data.path()), Limits::default()).unwrap();
         assert_eq!(again.state, State::Ready);
@@ -931,7 +934,10 @@ pub(crate) mod tests {
         start(&path, None, Limits::default()).unwrap();
         let _ = left.wait();
         assert!(wait_until(|| state(&path) == Some(State::Ready)));
-        assert_ne!(read_pid_file(&pid_file(&path)), Some(left.id()));
+        assert_ne!(
+            read_pid_file(&pid_file(&path)).map(|(pgid, _)| pgid),
+            Some(left.id())
+        );
         assert!(stop(&path));
         assert!(wait_until(|| !anything_inside(&path)));
     }
@@ -1054,5 +1060,19 @@ pub(crate) mod tests {
         registry()
             .get(worktree)
             .is_some_and(|preview| preview.is_live())
+    }
+
+    /// まとまりが見つからなくても、使っていたポートが閉じるまで待つ。
+    #[test]
+    fn stopping_waits_for_the_port_to_close() {
+        let port = free_port();
+        let held = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let closing = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        wait_gone(u32::MAX, Path::new("/nonexistent"), Some(port));
+        assert!(!port_open(port));
+        closing.join().unwrap();
     }
 }

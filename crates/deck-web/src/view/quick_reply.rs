@@ -20,6 +20,7 @@ use crate::browser;
 use crate::quick_reply::{self, MAX_CHARS, MAX_ITEMS, QuickReplies};
 use crate::route;
 use crate::view::parts::{Notice, NoticeKind, PageHead, PageTitle};
+use crate::view::small::{change_fn, click_fn, effect, memo};
 
 thread_local! {
     /// 並べる定型文。アプリが開いている間ずっと持つ。保存先が使えなければ既定の定型文。
@@ -96,8 +97,8 @@ pub fn QuickRepliesPage() -> impl IntoView {
     let elsewhere = RwSignal::new(false);
     let saved = RwSignal::new(None::<Saved>);
     // 書いている文を分けた結果（保存する前に、外す行を知らせる）。
-    let parsed = Memo::new(move |_| text.with(|text| quick_reply::parse(text)));
-    Effect::new(move |_| {
+    let parsed = memo(move |_| text.with(|text| quick_reply::parse(text)));
+    effect(move |_| {
         let Some(now) = current.try_get() else {
             return;
         };
@@ -112,9 +113,9 @@ pub fn QuickRepliesPage() -> impl IntoView {
         }
     });
     // 保存先に新しい版の deck-web が書いたものがある（読むだけにする）。
-    let newer = Memo::new(move |_| current.with(QuickReplies::is_newer));
+    let newer = memo(move |_| current.with(QuickReplies::is_newer));
     // 並べているものと同じか。保存が無いときは、既定の定型文と同じなら変わっていない。
-    let unchanged = Memo::new(move |_| {
+    let unchanged = memo(move |_| {
         let now = current.get();
         parsed.with(|p| p.items == now.items())
     });
@@ -177,7 +178,7 @@ pub fn QuickRepliesPage() -> impl IntoView {
 
     view! {
         <PageHead>
-            <a class="button" href=route::HOME_HREF on:click=on_back>"← 戻る"</a>
+            <a class="button" href=route::HOME_HREF on:click=click_fn(on_back)>"← 戻る"</a>
             <PageTitle>"定型文"</PageTitle>
         </PageHead>
         <section class="card quick-replies" aria-labelledby="quick-replies-title">
@@ -202,7 +203,7 @@ pub fn QuickRepliesPage() -> impl IntoView {
                 <Notice kind=NoticeKind::Warn>
                     "ほかのタブで変わりました。読み直すと、この欄の書きかけは消えます。"
                     " "
-                    <button type="button" on:click=on_reload>"読み直す"</button>
+                    <button type="button" on:click=click_fn(on_reload)>"読み直す"</button>
                 </Notice>
             })}
             <textarea
@@ -213,11 +214,11 @@ pub fn QuickRepliesPage() -> impl IntoView {
                 placeholder="了解\n続けて\n違う、止まって聞いて"
                 readonly=move || newer.get()
                 prop:value=move || text.get()
-                on:input=move |ev| {
+                on:input=change_fn(move |ev| {
                     text.try_set(event_target_value(&ev));
                     edited.try_set(true);
                     saved.try_set(None);
-                }
+                })
             ></textarea>
             <p id="quick-replies-note" class="hint" aria-live="polite">
                 {move || {
@@ -238,7 +239,7 @@ pub fn QuickRepliesPage() -> impl IntoView {
                     type="button"
                     class="primary"
                     disabled=move || unchanged.get() || newer.get()
-                    on:click=on_save
+                    on:click=click_fn(on_save)
                 >
                     "保存"
                 </button>
@@ -246,7 +247,7 @@ pub fn QuickRepliesPage() -> impl IntoView {
                     type="button"
                     disabled=move || !current.get().is_saved() || newer.get()
                     title="保存した定型文を消して、既定の定型文に戻す"
-                    on:click=on_reset
+                    on:click=click_fn(on_reset)
                 >
                     "既定の定型文に戻す"
                 </button>

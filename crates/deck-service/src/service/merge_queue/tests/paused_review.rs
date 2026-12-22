@@ -6,15 +6,15 @@ use super::*;
 
 /// 停止か、個別の保護。
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Fence {
+pub(super) enum Fence {
     Paused,
     Protected,
 }
 
-const FENCES: [Fence; 2] = [Fence::Paused, Fence::Protected];
+pub(super) const FENCES: [Fence; 2] = [Fence::Paused, Fence::Protected];
 
 impl Fence {
-    fn close(self, h: &Harness) {
+    pub(super) fn close(self, h: &Harness) {
         match self {
             Fence::Paused => {
                 pause(h);
@@ -24,7 +24,7 @@ impl Fence {
         }
     }
 
-    fn open(self, h: &Harness) {
+    pub(super) fn open(self, h: &Harness) {
         match self {
             Fence::Paused => resume(h),
             Fence::Protected => h.service.bot_test_clear_exclusions(),
@@ -74,7 +74,11 @@ fn reviews_run_and_are_saved_behind_the_fence_and_go_on_once_after_it() {
 
         fence.open(&h);
         ticks(&h, 4);
-        assert_eq!(h.writes(), ["ready #1", "label #1 queue"], "{fence:?}");
+        assert_eq!(
+            h.writes(),
+            ["label #1 merge:held", "ready #1", "label #1 queue"],
+            "{fence:?}"
+        );
         assert_eq!(open_questions(&h), 1);
         assert_eq!(h.reviewer.requests().len(), 1, "読み直さない");
         assert_eq!(h.review(1).state, PrReviewState::Enqueued);

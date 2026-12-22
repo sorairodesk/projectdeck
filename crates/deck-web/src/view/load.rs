@@ -5,9 +5,9 @@ use std::future::Future;
 use std::rc::Rc;
 
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::base::ClientError;
+use crate::view::small::{effect, spawn_local};
 
 /// 取った値と、直近の失敗。失敗しても値は消さない。
 pub struct Loaded<T: Send + Sync + 'static> {
@@ -35,7 +35,7 @@ where
         error: RwSignal::new(None),
     };
     let latest = Rc::new(Cell::new(0_u64));
-    Effect::new(move |_| {
+    effect(move |_| {
         let future = fetch();
         let id = latest.get() + 1;
         latest.set(id);

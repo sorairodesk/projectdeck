@@ -10,7 +10,9 @@ use leptos::task::spawn_local;
 
 use crate::client;
 use crate::run_tally::{self, TallyPeriod, TallyRow};
+use crate::sort::SmallSort;
 use crate::view::parts::{Notice, NoticeKind, SectionTitle};
+use crate::view::small::{change_fn, effect, memo};
 use crate::view::time::{local_time, now};
 
 /// 取れた実績表と、取ったときの期間。画面の期間の言葉は、選んだ値ではなくこちらから出す。
@@ -31,7 +33,7 @@ pub fn RunTallyPanel(
     let table = RwSignal::new(None::<Loaded>);
     let error = RwSignal::new(None::<String>);
     let latest = StoredValue::new(0_u64);
-    Effect::new(move |before: Option<(Option<ProjectId>, TallyPeriod)>| {
+    effect(move |before: Option<(Option<ProjectId>, TallyPeriod)>| {
         again.track();
         let picked = (project.get(), period.get());
         // 絞り方を替えたら前の表を消す。取れるまで（取れなかったときも）前の絞り方の数を残さない。
@@ -68,13 +70,13 @@ pub fn RunTallyPanel(
         picked
     });
     // 企画の選ぶ欄は名前の順。
-    let choices = Memo::new(move |_| {
+    let choices = memo(move |_| {
         names.with(|names| {
             let mut list: Vec<(ProjectId, String)> = names
                 .iter()
                 .map(|(id, name)| (id.clone(), name.clone()))
                 .collect();
-            list.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.0.cmp(&b.0.0)));
+            list.small_sort_by(|a, b| a.1.cmp(&b.1).then(a.0.0.cmp(&b.0.0)));
             list
         })
     });
@@ -85,10 +87,10 @@ pub fn RunTallyPanel(
                 <SectionTitle>"実績表"</SectionTitle>
                 <select
                     aria-label="企画で絞る"
-                    on:change=move |ev| {
+                    on:change=change_fn(move |ev| {
                         let value = event_target_value(&ev);
                         project.set((!value.is_empty()).then_some(ProjectId(value)));
-                    }
+                    })
                 >
                     <option value="">"すべての企画"</option>
                     {move || choices
@@ -99,7 +101,7 @@ pub fn RunTallyPanel(
                 </select>
                 <select
                     aria-label="期間で絞る"
-                    on:change=move |ev| period.set(TallyPeriod::from_value(&event_target_value(&ev)))
+                    on:change=change_fn(move |ev| period.set(TallyPeriod::from_value(&event_target_value(&ev))))
                 >
                     {TallyPeriod::ALL
                         .map(|p| view! { <option value=p.value()>{p.label()}</option> })

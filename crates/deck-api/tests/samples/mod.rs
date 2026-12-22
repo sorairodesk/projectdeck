@@ -293,6 +293,7 @@ fn permission_attention() -> AttentionItem {
                 total_bytes: 912,
             }),
             blocked_path: None,
+            approval: None,
         }),
         answer: None,
         created_at: at("2026-12-01T09:29:50Z"),
@@ -303,6 +304,7 @@ fn permission_attention() -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: Some(RiskTier::ReversibleWrite),
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: Some(AttentionDisplay {
@@ -347,6 +349,7 @@ fn decision_attention() -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: Some(false),
         by_policy: None,
         reversal: None,
         display: Some(AttentionDisplay {

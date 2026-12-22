@@ -693,6 +693,7 @@ async fn runs_on_the_sqlite_store() {
             text: "はい".into(),
         }),
         idempotency_key: key("a"),
+        approval: None,
     };
     let item: AttentionItem = read(h.post("/v2/attention/q/answer", &answer).await).await;
     assert_eq!(item.status, AttentionStatus::Answered);

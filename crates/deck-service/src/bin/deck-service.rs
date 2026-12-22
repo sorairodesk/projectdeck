@@ -33,9 +33,10 @@ use deck_api::HostId;
 use deck_service::{
     ApiToken, ClientAddr, ClientAddressListener, CloudAccess, CommandLauncher, Deps, Devices,
     DiffPlaces, DuetGateway, FileConfig, HARNESS_FEATURE, HostMonitor, LocalLinuxHost, MergeQueue,
-    PROXY_V1_FEATURE, SecondReview, Service, Shell, SlackAccess, SystemClock, SystemDeployer,
-    TailscaleIdentity, Workspaces, check_harnesses, cloud_router, examine_config, has_refusal,
-    hold_service_lock, mcp_router, router_with_web, spawn_background,
+    PREVIEW_FEATURE, PROXY_V1_FEATURE, SecondReview, Service, Shell, SlackAccess, SystemClock,
+    SystemDeployer, TailscaleIdentity, Workspaces, check_harnesses, cloud_router, examine_config,
+    has_refusal, hold_service_lock, mcp_router, router_with_web, spawn_background,
+    spawn_preview_proxy,
 };
 use deck_sources::{
     ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubIssueWriter, GitHubMergeQueue,
@@ -91,6 +92,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         println!("{PROXY_V1_FEATURE}");
         println!("{HARNESS_FEATURE}");
         println!("store-v{SUPPORTED_SCHEMA}");
+        println!("{PREVIEW_FEATURE}");
         return Ok(());
     }
     // deckctl agent-sync が、書き出した commit のハーネス（`harnesses/*/harness.json`）を確かめる（#296）。
@@ -148,6 +150,44 @@ async fn main() -> Result<(), Box<dyn Error>> {
             deck_service::CLAUDE_ACCOUNTS_FILE,
             claude_accounts.ignored.join("、")
         );
+    }
+    // 会話の中の `gh` で書いてよい名義（設定の隣の github-identities.json、#306）。読めなければ、確かめる
+    // ときも起動するときも断る（読めないまま起動すると、その企画を黙って関門なしで動かすため）。
+    let gh_identities = deck_service::load_gh_identities(Path::new(path), &config)?;
+    for (owner, login) in gh_identities.entries() {
+        let line = format!("会話の中の gh で {owner} に書けるのは、名義 {login} だけ");
+        if check {
+            println!("{line}");
+        } else {
+            eprintln!("deck-service: {line}");
+        }
+    }
+    // 作業セッションを許可待ちで止めずに進める企画（設定の隣の work-autonomy.json、#810）。読めなければ、
+    // 確かめるときは断り、起動するときは切で続ける（今までの許可の規則で動く）。
+    let work_autonomy = match deck_service::load_work_autonomy(Path::new(path), &config) {
+        Ok(settings) => settings,
+        Err(error) if check => return Err(error.into()),
+        Err(error) => {
+            eprintln!(
+                "deck-service: {error}（どの企画も、この決まりは使わず、今までの許可の規則で動かす）"
+            );
+            Default::default()
+        }
+    };
+    if !work_autonomy.ignored.is_empty() {
+        eprintln!(
+            "deck-service: {} の知らない欄を読み飛ばした: {}",
+            deck_service::WORK_AUTONOMY_FILE,
+            work_autonomy.ignored.join("、")
+        );
+    }
+    for project in work_autonomy.projects() {
+        let line = format!("企画 {project} の作業セッションは、戻せる操作を聞かずに進める");
+        if check {
+            println!("{line}");
+        } else {
+            eprintln!("deck-service: {line}");
+        }
     }
     // 危ない設定の組み合わせ。待ち受けを始める前に調べる。
     let findings = examine_config(&config, Path::new(path));
@@ -347,6 +387,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let stop_port = deck_agent::StopPort::new(0);
     stop_port.set_first_run_record(|| Err("起動の途中".into()));
     let bot_host = Arc::new(LocalLinuxHost::new(config.host_id.clone(), exec));
+    let idea_judge_dir = draft_dir.join("idea-judge");
+    let idea_materials = GitHubSource::new(projects.clone()).with_accounts(gh_accounts.clone());
     let service = Arc::new(Service::new(Deps {
         store: Box::new(store),
         runtime: Box::new(ProcessPool::new(
@@ -399,6 +441,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         host: bot_host,
     })?);
     service.set_bot_stop_port(stop_port);
+    // Idea の一括の判定（#163）。精査は統括 bot の仕事なので、統括のモデルで動かす。作業フォルダは下書きと
+    // 同じ置き場の中なので、セッションの一覧に出ない。
+    service.enable_idea_judge(deck_service::IdeaJudging {
+        judge: Arc::new(deck_agent::ClaudeIdeaJudge::new(
+            ProcessCliLauncher::default(),
+            idea_judge_dir,
+            config.default_models().coordinator,
+        )),
+        materials: Arc::new(idea_materials),
+    })?;
     if cloud.is_some() {
         let mut access = CloudAccess::load(&settings.data_dir)?;
         // 掲示板。書き込みは手元の gh で行い、見直しは設定の命令で起こす。
@@ -464,12 +516,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Arc::new(deck_agent::ProcessLoginCheck::default()),
         settings.data_dir.join("claude-account-choices.json"),
     )?;
+    // 作業セッションを許可待ちで止めずに進める企画（docs/work-autonomy.md）。
+    service.enable_work_autonomy(work_autonomy)?;
     // 企画のアイコンの提案（#169）。モデルは Idea の下書きと同じ、会話用の既定にする。
     service.enable_icon_suggest(deck_service::IconSuggest::system(
         &settings.data_dir,
         config.default_models().chat,
         gh_accounts.clone(),
     ))?;
+    // 会話の中の `gh` の名義の関門（docs/gh-identity.md）。
+    service.enable_gh_gate(gh_identities, &settings.data_dir.join("gh-gate"))?;
     // CI の直しの止めどころ。落ちた検査の名前は owner ごとのアカウントの gh で読む。
     service.enable_fix_loop(deck_service::FixLoop {
         settings: config.fix_loop_settings(),
@@ -541,6 +597,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             slack.check_every(),
         ))?;
     }
+    // Deck 自身の不具合の出し先（#796）。動いている版のリポジトリを持つ企画があるときだけ、bot に道具を出す。
+    if let Some(reports) = deck_service::DeckReports::from_config(
+        &config,
+        deck_service::Deployer::running(&SystemDeployer),
+    ) {
+        service.enable_deck_reports(reports)?;
+    }
     // 判断待ちの通知。画面で変えた値は notifications.json に残し、設定ファイルの ntfy に重ねる（#355）。
     let notifications = Arc::new(deck_service::Notifications::load(
         config.ntfy(),
@@ -560,6 +623,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         background.push(spawn_overnight_tick(service.clone()));
         if config.slack.is_some() {
             background.push(spawn_slack_tick(service.clone()));
+        }
+        if let Some(preview) = config.preview.clone() {
+            service.enable_preview_proxy(preview)?;
+            background.extend(spawn_preview_proxy(service.clone()));
         }
     }
 
@@ -672,7 +739,7 @@ fn spawn_board_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
 const OVERNIGHT_TICK: Duration = Duration::from_secs(60);
 
 /// おやすみモードの夜が終わったら、朝のまとめを携帯の通知で1通送る。期限の近い判断待ちの知らせ
-/// （#268）、1日の目安に届いた企画の判断待ちの朝のまとめ（#272）、閉じた判断待ちの見た時刻の数え（#237・#254）と、週に1回の費用の見張り（#229 の③）と表示の速さの見張り（#243）も、同じ1分ごとに見る。
+/// （#268）、1日の目安に届いた企画の判断待ちの朝のまとめ（#272）、閉じた判断待ちの見た時刻の数え（#237・#254）と、週に1回の費用の見張り（#229 の③）と表示の速さの見張り（#243）、`gh` の名義の関門が止めた記録（#306）も、同じ1分ごとに見る。
 fn spawn_overnight_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(OVERNIGHT_TICK);
@@ -686,6 +753,7 @@ fn spawn_overnight_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
                 service.settle_attention_seen();
                 service.cost_watch_tick();
                 service.perf_watch_tick();
+                service.gh_gate_tick();
             })
             .await
             {

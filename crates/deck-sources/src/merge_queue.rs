@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::command::{SystemRunner, graphql_refused, http_status, stderr_excerpt, write_failure};
+use crate::squash_body::{Commit, squash_body};
 use crate::{CommandRunner, GhAccounts, SourceError};
 
 /// キューが見る PR の今の状態。
@@ -93,6 +94,10 @@ pub struct ReviewMaterial {
     pub from_fork: bool,
 }
 
+/// [`MergeQueueGitHub::all_open_prs`] が返す上限（GitHub の1ページ）。この数だけ返ったら、ほかにもあるかも
+/// しれない。
+pub const OPEN_PRS_MAX: usize = 100;
+
 /// GitHub の自動マージの切り替え。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoMerge<'a> {
@@ -125,8 +130,16 @@ pub trait MergeQueueGitHub: Send + Sync {
     /// merge 先が `base` の開いている PR（Draft も含む）。fork からの PR は入れない。定期の処理で
     /// 1回に1度だけ読み、待っている件を合わせるのと、自動でキューに入れる（`auto_enqueue`）のに使う。
     fn open_prs(&self, repo: &RepoRef, base: &str) -> Result<Vec<QueuePr>, SourceError>;
+    /// 開いている PR の新しい方から [`OPEN_PRS_MAX`] 件まで。merge 先を問わず、Draft と **fork からの PR も
+    /// 入れる**。外部 PR を利用者に見せる（#319）ときだけ使う。自動の流れ（レビュー・キュー）には渡さない。
+    fn all_open_prs(&self, repo: &RepoRef) -> Result<Vec<QueuePr>, SourceError>;
     /// bot がレビューで読む本文と差分。`auto_enqueue` で bot がレビューするときだけ使う。
-    fn review_material(&self, repo: &RepoRef, number: u32) -> Result<ReviewMaterial, SourceError>;
+    fn review_material(
+        &self,
+        repo: &RepoRef,
+        number: u32,
+        head_sha: &str,
+    ) -> Result<ReviewMaterial, SourceError>;
     /// Draft の PR を Ready にする。bot がレビューで通した Draft の PR をキューに入れる前だけ使う。
     fn mark_ready(&self, repo: &RepoRef, number: u32) -> Result<(), SourceError>;
     /// `descendant` が `ancestor` と同じか、その先にあるか（`ancestor` を含むか）。短い sha でもよい。
@@ -178,6 +191,18 @@ pub trait MergeQueueGitHub: Send + Sync {
         path: &str,
         sha: &str,
     ) -> Result<Option<String>, SourceError>;
+}
+
+#[derive(Deserialize)]
+struct ApiCommitMessage {
+    commit: ApiCommitText,
+    #[serde(default)]
+    parents: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct ApiCommitText {
+    message: String,
 }
 
 #[derive(Deserialize)]
@@ -407,6 +432,27 @@ impl GitHubMergeQueue {
             })
     }
 
+    /// PR のコミット（古い順）。GitHub が返すのは 250 個まで。
+    fn commits(&self, repo: &RepoRef, number: u32) -> Result<Vec<Commit>, SourceError> {
+        let mut found = Vec::new();
+        for page in 1..=3 {
+            let path = format!(
+                "{}/pulls/{number}/commits?per_page=100&page={page}",
+                repo_path(repo)
+            );
+            let batch: Vec<ApiCommitMessage> = self.read(repo, &path)?;
+            let last = batch.len() < 100;
+            found.extend(batch.into_iter().map(|c| Commit {
+                message: c.commit.message,
+                parents: c.parents.len(),
+            }));
+            if last {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
     /// HTTP の失敗も [`SourceError`] にする読み取り。
     fn read<T: DeserializeOwned>(&self, repo: &RepoRef, path: &str) -> Result<T, SourceError> {
         self.call(repo, &[path])?
@@ -416,18 +462,23 @@ impl GitHubMergeQueue {
     /// 書き込みの前に読む、PR の GraphQL の ID。読めなければ、書き込みは送っていない。
     fn node_id(&self, repo: &RepoRef, number: u32) -> Result<String, SourceError> {
         let path = format!("{}/pulls/{number}", repo_path(repo));
-        let pr: ApiPr = self.read(repo, &path).map_err(|error| match error {
-            SourceError::Failed(message) => {
-                SourceError::Refused(format!("送る前に PR を読めない: {message}"))
-            }
-            other => other,
-        })?;
+        let pr: ApiPr = self.read(repo, &path).map_err(not_sent)?;
         if pr.node_id.is_empty() {
             return Err(SourceError::Refused(format!(
                 "gh api {path}: node_id がない"
             )));
         }
         Ok(pr.node_id)
+    }
+}
+
+/// 書き込みの前の読み取りの失敗。書き込みは送っていない。
+fn not_sent(error: SourceError) -> SourceError {
+    match error {
+        SourceError::Failed(message) => {
+            SourceError::Refused(format!("送る前に PR を読めない: {message}"))
+        }
+        other => other,
     }
 }
 
@@ -556,9 +607,26 @@ impl MergeQueueGitHub for GitHubMergeQueue {
             .collect())
     }
 
-    fn review_material(&self, repo: &RepoRef, number: u32) -> Result<ReviewMaterial, SourceError> {
+    fn all_open_prs(&self, repo: &RepoRef) -> Result<Vec<QueuePr>, SourceError> {
+        let path = format!(
+            "{}/pulls?state=open&per_page={OPEN_PRS_MAX}",
+            repo_path(repo)
+        );
+        let prs: Vec<ApiPr> = self.read(repo, &path)?;
+        Ok(prs.into_iter().map(|pr| queue_pr(pr, repo)).collect())
+    }
+
+    fn review_material(
+        &self,
+        repo: &RepoRef,
+        number: u32,
+        head_sha: &str,
+    ) -> Result<ReviewMaterial, SourceError> {
         let path = format!("{}/pulls/{number}", repo_path(repo));
         let pr: ApiPr = self.read(repo, &path)?;
+        // PR の差分（`pulls/{number}`）は、push のすぐあとに前の head のものが返りうる。head を名指しした
+        // 比較（中身は PR の差分と同じ）を読む。
+        let path = format!("{}/compare/{}...{head_sha}", repo_path(repo), pr.base.name);
         let output = self.run(
             repo,
             &["api", &path, "-H", "Accept: application/vnd.github.diff"],
@@ -696,14 +764,18 @@ impl MergeQueueGitHub for GitHubMergeQueue {
     ) -> Result<(), SourceError> {
         let id = format!("id={}", self.node_id(repo, number)?);
         let mut args = vec!["graphql", "-f"];
-        let head;
+        let (head, body);
         let (mutation, what) = match to {
             AutoMerge::On { expected_head } => {
                 args.push(
-                    "query=mutation($id: ID!, $head: GitObjectID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { pullRequest { number } } }",
+                    "query=mutation($id: ID!, $head: GitObjectID!, $body: String!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head, commitBody: $body}) { pullRequest { number } } }",
                 );
                 head = format!("head={expected_head}");
-                args.extend(["-f", head.as_str()]);
+                // 本文を渡さないと、エージェントの署名の行が merge 先に残る（[`squash_body`]）。読めなければ、
+                // 書き込みは送っていない。
+                let commits = self.commits(repo, number).map_err(not_sent)?;
+                body = format!("body={}", squash_body(&commits, number));
+                args.extend(["-f", head.as_str(), "-f", body.as_str()]);
                 ("enablePullRequestAutoMerge", "付けられない")
             }
             AutoMerge::Off => {
@@ -857,6 +929,39 @@ mod tests {
         );
     }
 
+    /// 外部 PR を見せるための一覧は、merge 先を絞らず、fork と消えた fork の PR も返す（#319）。
+    #[test]
+    fn lists_every_open_pr_with_forks_for_the_user_to_see() {
+        let (github, script) = queue(vec![ok(r#"[
+            {"number":1,"title":"a","html_url":"u1","state":"open","draft":false,"user":{"login":"me"},
+             "base":{"ref":"develop"},"head":{"ref":"x","sha":"h1","repo":{"full_name":"Example/project-deck"}}},
+            {"number":2,"title":"fork","html_url":"u2","state":"open","draft":true,"user":{"login":"someone"},
+             "base":{"ref":"main"},"head":{"ref":"y","sha":"h2","repo":{"full_name":"someone/project-deck"}}},
+            {"number":3,"title":"gone","html_url":"u3","state":"open","draft":false,"user":null,
+             "base":{"ref":"main"},"head":{"ref":"z","sha":"h3","repo":null}}
+        ]"#)]);
+        let prs = github.all_open_prs(&repo()).unwrap();
+        let seen: Vec<_> = prs
+            .iter()
+            .map(|p| (p.number, p.from_fork, p.base.as_str(), p.author.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (1, false, "develop", "me"),
+                (2, true, "main", "someone"),
+                (3, true, "main", ""),
+            ]
+        );
+        assert_eq!(
+            script.calls.lock().unwrap()[0],
+            [
+                "api",
+                "repos/example/project-deck/pulls?state=open&per_page=100"
+            ]
+        );
+    }
+
     #[test]
     fn reads_auto_merge_the_branch_state_and_checks_and_updates_a_branch() {
         let (github, script) = queue(vec![
@@ -955,7 +1060,7 @@ mod tests {
         for (head, fork) in cases {
             let (github, _) = queue(vec![ok(&pr(head)), ok(&pr(head)), ok("+x\n")]);
             assert_eq!(github.pr(&repo(), 7).unwrap().from_fork, fork, "{head}");
-            let material = github.review_material(&repo(), 7).unwrap();
+            let material = github.review_material(&repo(), 7, "abc").unwrap();
             assert_eq!(material.from_fork, fork, "{head}");
         }
     }
@@ -970,19 +1075,22 @@ mod tests {
             ok(pr),
             fail("gh: Sorry, the diff exceeded the maximum number of lines (HTTP 406)"),
         ]);
-        let material = github.review_material(&repo(), 7).unwrap();
+        let material = github.review_material(&repo(), 7, "abc").unwrap();
         assert_eq!(material.body, "本文");
         assert_eq!(material.diff.as_deref(), Some("diff --git a/x b/x\n+1\n"));
         assert_eq!(
             script.calls.lock().unwrap()[1],
             [
                 "api",
-                "repos/example/project-deck/pulls/7",
+                "repos/example/project-deck/compare/develop...abc",
                 "-H",
                 "Accept: application/vnd.github.diff"
             ]
         );
-        assert_eq!(github.review_material(&repo(), 7).unwrap().diff, None);
+        assert_eq!(
+            github.review_material(&repo(), 7, "abc").unwrap().diff,
+            None
+        );
     }
 
     #[test]
@@ -1006,12 +1114,16 @@ mod tests {
     fn turns_auto_merge_on_and_off_with_graphql() {
         let pr = r#"{"number":7,"node_id":"PR_x","title":"t","html_url":"u","state":"open","draft":false,
             "base":{"ref":"develop"},"head":{"sha":"abc"}}"#;
+        let commits = r#"[{"commit":{"message":"題\n\n説明\n\nCo-Authored-By: Claude <noreply@anthropic.com>"},
+            "parents":[{"sha":"p"}]}]"#;
         let (github, script) = queue(vec![
             ok(pr),
             ok(r#"{"data":{"disablePullRequestAutoMerge":{"pullRequest":{"number":7}}}}"#),
             ok(pr),
+            ok(commits),
             ok(r#"{"data":{"enablePullRequestAutoMerge":{"pullRequest":{"number":7}}}}"#),
             ok(pr),
+            ok(commits),
             ok(r#"{"data":null,"errors":[{"message":"no"}]}"#),
         ]);
         github.set_auto_merge(&repo(), 7, AutoMerge::Off).unwrap();
@@ -1021,10 +1133,20 @@ mod tests {
         github.set_auto_merge(&repo(), 7, on).unwrap();
         let calls = script.calls.lock().unwrap().clone();
         assert!(calls[1].join(" ").contains("disablePullRequestAutoMerge"));
-        assert!(calls[3].join(" ").contains("mergeMethod: SQUASH"));
+        assert_eq!(
+            calls[3].last().unwrap(),
+            "repos/example/project-deck/pulls/7/commits?per_page=100&page=1"
+        );
+        assert!(calls[4].join(" ").contains("mergeMethod: SQUASH"));
         // 有効化は、見ていた head のときだけ受け付けてもらう（#773）。
-        assert!(calls[3].join(" ").contains("expectedHeadOid: $head"));
-        assert!(calls[3].contains(&"head=abc".to_string()), "{:?}", calls[3]);
+        assert!(calls[4].join(" ").contains("expectedHeadOid: $head"));
+        assert!(calls[4].contains(&"head=abc".to_string()), "{:?}", calls[4]);
+        // エージェントの署名の行を残さない。
+        assert!(
+            calls[4].contains(&"body=説明".to_string()),
+            "{:?}",
+            calls[4]
+        );
         assert!(!calls[1].join(" ").contains("expectedHeadOid"));
         assert!(github.set_auto_merge(&repo(), 7, on).is_err());
     }
@@ -1215,7 +1337,7 @@ mod tests {
                 .ok("gh api repos/Example-Org/deck/pulls/7", pr)
                 .ok("gh api repos/example-user/other/pulls/7", pr)
                 .ok(
-                    "gh api repos/Example-Org/deck/pulls/7 -H Accept: application/vnd.github.diff",
+                    "gh api repos/Example-Org/deck/compare/develop...abc -H Accept: application/vnd.github.diff",
                     "+x\n",
                 )
                 .ok(
@@ -1227,7 +1349,7 @@ mod tests {
         let github = GitHubMergeQueue::with_runner(Box::new(fake.clone())).with_accounts(accounts);
         github.pr(&deck, 7).unwrap();
         github.pr(&other, 7).unwrap();
-        github.review_material(&deck, 7).unwrap();
+        github.review_material(&deck, 7, "abc").unwrap();
         github.add_label(&other, 7, "queue").unwrap();
         let deck_dir = Some("/deck-gh".to_string());
         assert_eq!(

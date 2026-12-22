@@ -140,6 +140,9 @@ pub struct LaunchSpec {
     /// （[`crate::CLAUDE_TOKEN_VARS`]）を外す。サービスの PC でも別の端末でも渡す（フォルダの道のりは、
     /// 呼ぶ側がその端末のものを入れる）。
     pub claude_account: Option<crate::ClaudeAccount>,
+    /// 戻せる操作を聞かずに進める決まり（#810）。作業用のセッションで、サービスの PC で動くときだけ使う。
+    /// `None` なら今までどおり（`permission_mode`・`allowed_tools`・`risk_policy` で決まる）。
+    pub autonomy: Option<crate::WorkAutonomy>,
 }
 
 /// セッションを動かす別の端末。[`crate::ProcessCliLauncher`] は

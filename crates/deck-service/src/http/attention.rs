@@ -25,5 +25,7 @@ pub(super) fn dispatch(
             let id = AttentionId(param(0));
             json(service.mark_attention_seen(&id, body(headers, payload)?)?)
         }
+        AttentionRoute::RecordAttentionGroup => attention_groups::record(service, headers, payload),
+        AttentionRoute::ListAttentionGroups => attention_groups::list(service),
     }
 }

@@ -1541,7 +1541,7 @@ impl BotControlStore for MemoryStore {
             test_ideas: bodies(BotTable::TestIdeas)?,
         };
         let needed = self.bot_reader_rule.is_some_and(|rule| rule(&rows, at));
-        Ok(if needed { 44 } else { 22 })
+        Ok(if needed { 45 } else { 22 })
     }
 
     fn bot_doc(&self, table: BotTable, id: &str) -> Result<Option<String>, StoreError> {
@@ -1615,6 +1615,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,

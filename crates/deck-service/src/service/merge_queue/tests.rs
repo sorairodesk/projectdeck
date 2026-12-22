@@ -20,6 +20,9 @@ use deck_store::{IconStore, IdeaStore};
 use super::*;
 use crate::{Clock, DefaultModels, Deps, DotSettings};
 
+mod withdraw;
+mod withdraw_paused;
+
 const T0: i64 = 1_796_117_400;
 
 fn at(unix_secs: i64) -> Timestamp {
@@ -621,7 +624,12 @@ fn removing_takes_the_label_off_and_moving_is_refused() {
     assert_eq!(h.entry(1).state, MergeQueueState::Removed);
     assert_eq!(
         h.writes(),
-        ["label #1 queue", "label #2 queue", "unlabel #1 queue"]
+        [
+            "label #1 queue",
+            "label #2 queue",
+            "label #1 merge:held",
+            "unlabel #1 queue"
+        ]
     );
 }
 
@@ -705,6 +713,7 @@ fn an_old_promote_question_is_closed_without_moving_main() {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: None,
@@ -725,6 +734,7 @@ fn an_old_promote_question_is_closed_without_moving_main() {
                     edits: None,
                 }),
                 idempotency_key: h.key(),
+                approval: None,
             },
         )
         .unwrap();
@@ -1163,7 +1173,7 @@ fn a_new_head_with_the_same_change_keeps_the_earlier_review() {
     assert_eq!(h.review(1).state, PrReviewState::Held);
     assert_eq!(h.reviewer.requests().len(), 1);
 
-    // develop を取り込んだだけの push（変えた行が同じ）は読み直さない。
+    // develop を取り込んだだけの push（差分が同じ）は読み直さない。
     h.push(1, "h1b");
     h.tick();
     assert_eq!(h.reviewer.requests().len(), 1);
@@ -1174,7 +1184,7 @@ fn a_new_head_with_the_same_change_keeps_the_earlier_review() {
         "{kept:?}"
     );
 
-    // 変えた行が違えば読み直す。
+    // 差分が違えば読み直す。
     h.github
         .repo
         .lock()
@@ -1246,7 +1256,11 @@ fn reads_a_quiet_draft_and_marks_it_ready_when_enqueued() {
     h.wait(review::DRAFT_QUIET_SECS);
     h.tick();
     assert!(h.reviewer.requests()[0].draft);
-    assert_eq!(h.writes(), ["ready #1", "label #1 queue"]);
+    // 件を記録するまで、`auto-merge.yml` が自動マージを有効にしないようにする。
+    assert_eq!(
+        h.writes(),
+        ["label #1 merge:held", "ready #1", "label #1 queue"]
+    );
 }
 
 #[test]
@@ -1775,6 +1789,7 @@ fn choose(h: &Harness, id: &AttentionId, index: u32) {
                     edits: None,
                 }),
                 idempotency_key: h.key(),
+                approval: None,
             },
         )
         .unwrap();
@@ -2350,7 +2365,10 @@ fn mark_ready_is_tracked_in_the_issuance_ledger_and_unknown_results_stay_open() 
     h.tick();
     h.wait(review::DRAFT_QUIET_SECS);
     h.tick();
-    assert_eq!(h.writes(), ["ready #1", "label #1 queue"]);
+    assert_eq!(
+        h.writes(),
+        ["label #1 merge:held", "ready #1", "label #1 queue"]
+    );
     assert!(
         h.service
             .bot_test_issuance()
@@ -2363,7 +2381,7 @@ fn mark_ready_is_tracked_in_the_issuance_ledger_and_unknown_results_stay_open() 
     {
         let mut repo = h.github.repo.lock().unwrap();
         repo.prs.get_mut(&1).unwrap().state = PrState::Draft;
-        repo.fail_ready = Some(SourceError::Failed("timeout".into()));
+        repo.ready_error = Some(SourceError::Failed("timeout".into()));
     }
     h.tick();
     h.wait(review::DRAFT_QUIET_SECS);
@@ -2465,11 +2483,16 @@ fn a_pause_right_after_ready_goes_no_further_than_the_ledgered_ready() {
     h.service.bot_test_pause_at("ready_sent");
     h.tick();
     assert_fenced_and_idle(&h, 1);
-    // 送った Ready 化は台帳に1件だけ（結果つき）。ラベル（auto_add）は付けない。
-    assert_eq!(h.writes(), ["ready #1"]);
+    // 送った印と Ready 化は台帳に1件ずつ（結果つき）。ラベル（auto_add）は付けない。
+    assert_eq!(h.writes(), ["label #1 merge:held", "ready #1"]);
+    let mut sent = h.service.bot_test_issuance();
+    sent.sort_by_key(|(kind, _)| *kind == IssuanceKind::MarkReady);
     assert_eq!(
-        h.service.bot_test_issuance(),
-        vec![(IssuanceKind::MarkReady, IssuanceState::Settled)]
+        sent,
+        vec![
+            (IssuanceKind::Maintenance, IssuanceState::Settled),
+            (IssuanceKind::MarkReady, IssuanceState::Settled)
+        ]
     );
 }
 

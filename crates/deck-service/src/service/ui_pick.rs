@@ -276,6 +276,9 @@ impl Service {
         project: &ProjectId,
         origin: &str,
     ) -> Result<bool, ApiError> {
+        if self.is_preview_origin(origin) {
+            return Ok(false);
+        }
         Ok(self.enabled_mods()?.iter().any(|m| {
             &m.project == project
                 && pages(&m.config)
@@ -287,6 +290,9 @@ impl Service {
     /// 別のオリジンの画面に CORS を開けるオリジンか。どれかの企画の有効な mod の画面の
     /// 指定にあるもの。書き込みを通すかは、ルートごとに [`Self::pick_origin_allowed`] などで決める。
     pub(crate) fn pick_cors_origin(&self, origin: &str) -> Result<bool, ApiError> {
+        if self.is_preview_origin(origin) {
+            return Ok(false);
+        }
         Ok(self.enabled_mods()?.iter().any(|m| {
             pages(&m.config)
                 .iter()

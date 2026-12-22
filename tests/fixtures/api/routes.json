@@ -130,6 +130,16 @@
     "path": "/v2/attention/{attention}/seen"
   },
   {
+    "method": "POST",
+    "name": "record_attention_group",
+    "path": "/v2/attention/groups"
+  },
+  {
+    "method": "GET",
+    "name": "list_attention_groups",
+    "path": "/v2/attention/groups"
+  },
+  {
     "method": "GET",
     "name": "list_coordinators",
     "path": "/v2/coordinators"

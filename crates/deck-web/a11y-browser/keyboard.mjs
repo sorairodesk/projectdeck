@@ -1,5 +1,7 @@
 // キーボードだけで、判断・似た判断待ち・スレッドへの返信・看板を最後まで通せるかを確かめる（#220、#718）。
-// 判断待ちのキー（#383）と、判断待ちを開いたときの「見た」（#237・#254、ここだけマウスも使う）も見る。
+// 判断待ちのキー（#383）と、判断待ちを開いたときの「見た」（#237・#254）も見る。
+// 判断待ちの続きのセッションの行と、入口の数の印（#482）も見る。
+// 広い画面の3つ並び（#384）と、UI pick の欄を開いたときの並び（#895）も見る。
 // 同じ流れで、焦点が移るたびに読み上げで聞こえるもの（役割・名前・状態）を記録し、読み上げで通せるかも見る。
 //
 // 使い方: node keyboard.mjs <deck-web の出力先> <API のオリジン>
@@ -8,7 +10,7 @@
 // 配り方は run.mjs と同じ（serve を使う）。
 //
 // 押すのは Tab・Shift+Tab・Enter・Space・Esc・矢印と、文を書く文字だけ。マウスも、要素を直接押す・
-// 焦点を当てる操作も使わない。焦点のある要素は、Chrome が読み上げに使う名前と役割（DevTools の
+// 焦点を当てる操作も使わない（「見た」「判断のキー」とその残り、「右の欄の権限の確認」「片付ける順」「UI pick の欄」は、場面を作るためにマウスなども使う）。焦点のある要素は、Chrome が読み上げに使う名前と役割（DevTools の
 // アクセシビリティの木）で見る。各段で、焦点の当たった要素に名前があるかも確かめる。
 //
 // 通せなかったところ（たどり着けない・名前がない・答えが届かない など）は、
@@ -48,6 +50,8 @@ const PAIR = { from: "sample-att-3", to: "sample-att-4", option: "発送のと�
 const SAMPLES = ["sample-att-1", "sample-att-2", "sample-att-3", "sample-att-4"];
 /// キーで回す判断待ち：推す案のあるもの、推す案も選択肢もなくセッションの会話があるもの、権限の確認に見せかけるもの。
 const KEYED = { recommended: "sample-att-3", option: "注文の直後", plain: "sample-att-1", permission: "sample-att-4" };
+/// 判断待ちの続きに出すセッション（#482）。見本のサーバーには Deck が持つセッションがないので、画面に届く応答に足す。
+const QUEUE = { unread: "queue-unread", working: "queue-working", idle: "queue-idle" };
 /// 右の欄が並ぶ画面（セッションの会話）。
 const SESSION = "5a3e1c20-0000-4000-8000-000000000012";
 const BOARD_PROJECT = "shop";
@@ -261,9 +265,10 @@ async function clues(page, writes) {
   return [`書き込み: ${writes.join(", ") || "なし"}`, ...notes.map((n) => `知らせ: ${n.slice(0, 120)}`)].join(" / ");
 }
 
-/// 送った要求のうち、id の判断待ちへの name（seen・answer）の数。
+/// 送った要求のうち、id の判断待ちへの name（seen・answer）の数。`calibration:…` のような id は、道のりでは
+/// 記号を `%3A` に直して送られる（`route::api_path`）。
 function countCalls(writes, name, id) {
-  return writes.filter((w) => w.includes(`/v2/attention/${id}/${name}`)).length;
+  return writes.filter((w) => w.includes(`/v2/attention/${encodeURIComponent(id)}/${name}`)).length;
 }
 
 const rowOf = (id) => `[data-ui="attention-item"][data-ui-key="${id}"]`;
@@ -375,18 +380,23 @@ async function patchAttention(context, id, change) {
   });
 }
 
-/// 判断のキー（#383）：矢印で移り、A で推す案、R で理由の欄、Enter で会話、Esc で一覧へ。
-async function decisionKeys({ fresh }, base, api, gaps) {
-  const context = await fresh();
-  // 1件を権限の確認に見せかける（見本のサーバーは、CLI のない権限の確認を起動のときに閉じる）。
-  await patchAttention(context, KEYED.permission, (item) => ({
+/// 判断待ちを、権限の確認に見せかける。
+function asPermission(item) {
+  return {
     ...item,
     kind: "permission",
     options: ["許可", "拒否"],
     recommended: 0,
     permission: { request_id: "sample-request", tool_name: "Bash", input_preview: "ls" },
     display: { ...item.display, one_tap: true },
-  }));
+  };
+}
+
+/// 判断のキー（#383）：矢印で移り、A で推す案、R で理由の欄、Enter で会話、Esc で一覧へ。
+async function decisionKeys({ fresh }, base, api, gaps) {
+  const context = await fresh();
+  // 1件を権限の確認に見せかける（見本のサーバーは、CLI のない権限の確認を起動のときに閉じる）。
+  await patchAttention(context, KEYED.permission, asPermission);
   const { page, cdp, errors, writes } = await open(context, base, "#/attention", '[data-ui="attention-item"]');
   const flow = new Flow("判断のキー", page, cdp, gaps);
   const say = (label, ok, note = "") => {
@@ -495,6 +505,325 @@ async function decisionKeys({ fresh }, base, api, gaps) {
   say("キーを試す間に答えを送っていない", answers() === 0, writes.join(", "));
   if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
   await context.close();
+  return flow;
+}
+
+/// 判断のキーの残り（#876）：戻せない判断が送り先に混ざるとき、答えを送っている間、変えた選択があるとき、
+/// 畳んだ「あとで見る」の1件を開いているとき、右上の道具に焦点があるとき。
+async function decisionKeysRest({ fresh }, base, gaps) {
+  const context = await fresh();
+  // 似た判断待ちの片方を戻せない判断にし、もう片方は会話のあるもの（KEYED.plain と同じ）にする。
+  await context.route("**/v2/state**", async (route) => {
+    const response = await route.fetch();
+    if (!response.ok()) return route.fulfill({ response });
+    const body = await response.json();
+    const session = body.attention.find((item) => item.id === KEYED.plain)?.session;
+    const change = {
+      [PAIR.from]: { session },
+      [PAIR.to]: { risk: "irreversible" },
+      [DECISION.id]: { multi_select: true },
+    };
+    body.attention = body.attention.map((item) => ({ ...item, ...change[item.id] }));
+    return route.fulfill({ response, json: body });
+  });
+  // 答えは見本のサーバーへ渡さず、送っている間のままにする（後の流れが同じ判断待ちを使う）。
+  const sent = [];
+  await context.route("**/v2/attention/*/answer", (route) => void sent.push(route.request().url()));
+  const { page, cdp, errors } = await open(context, base, "#/attention", '[data-ui="attention-item"]');
+  const flow = new Flow("判断のキーの残り", page, cdp, gaps);
+  const say = (label, ok, note = "") => {
+    if (!flow.step(label, ok, note)) flow.gap("not-applied", label, note);
+    return ok;
+  };
+  const opened = () => page.evaluate(() => document.querySelector('.attention-items [data-ui="attention-item"][aria-pressed="true"]')?.getAttribute("data-ui-key") ?? "");
+  const hash = () => page.evaluate(() => location.hash);
+  const held = () => page.$(".attention-detail .answer-hold");
+  const order = await page.$$eval('[data-ui="attention-item"]', (rows) => rows.map((row) => row.getAttribute("data-ui-key")));
+
+  // 右上の道具に焦点が残っていても、左の欄と同じく矢印で移れて、答えはしない。
+  await page.click(rowOf(order[0]));
+  await flow.tabTo("右上の道具", (i) => i.ownUi === "top-refresh", { back: true });
+  await flow.press("ArrowDown");
+  let now = await flow.now();
+  say("右上の道具に焦点があっても、↓ で次を開く", (await opened()) === order[1] && now?.key === order[1], short(now));
+  await page.click(rowOf(PAIR.from));
+  if (await flow.tabTo("右上の道具（A）", (i) => i.ownUi === "top-refresh", { back: true })) {
+    await flow.press("a");
+    say("右上の道具に焦点があるときは、A で答えない", !(await held()));
+  }
+
+  // 送り先に戻せない判断が混ざるときは、A が効かない。切り替えを外すと効く。
+  await page.click(rowOf(PAIR.from));
+  const forward = '[data-ui="merge-forward"] input';
+  await page.check(forward);
+  await page.focus(rowOf(PAIR.from));
+  await flow.press("a");
+  say("戻せない判断にも同じ答えを送るときは、A が効かない", !(await held()));
+  await page.uncheck(forward);
+  await page.focus(rowOf(PAIR.from));
+  await flow.press("a");
+  if (say("同じ答えを送らなければ、A が効く", !!(await held()))) {
+    await flow.press("Enter");
+    say("取り消せる", !(await held()));
+  }
+  // 切り替えを入れたまま「あとで見る」に回すと、送り先の覚えが残り、切り替えは見えなくなる。
+  await page.check(forward);
+  await page.click('.attention-detail [data-ui="snooze-open"]');
+  await page.click('.attention-detail [data-ui="snooze-choice"]');
+  await page.waitForSelector(forward, { state: "detached" });
+  await page.click('[data-ui="attention-snoozed"] > summary');
+  await page.click(`[data-ui="attention-snoozed-item"][data-ui-key="${PAIR.from}"]`);
+  await page.evaluate(() => document.activeElement?.blur());
+  await flow.press("a");
+  say("切り替えを入れたまま「あとで見る」に回すと、A が効かない", !(await held()));
+  await page.click(`[data-ui="attention-snoozed-item"][data-ui-key="${PAIR.from}"] ~ [data-ui="snooze-wake"]`);
+  await page.waitForSelector(rowOf(PAIR.from));
+
+  // 変えた選択があるときは、矢印で移らない。
+  await page.click(rowOf(DECISION.id));
+  const check = page.locator('.attention-detail .option[role="checkbox"]').last();
+  await check.click();
+  await flow.press("ArrowDown");
+  await flow.press("ArrowUp");
+  await flow.press("ArrowUp");
+  say("変えた選択があるときは、矢印で移らない", (await opened()) === DECISION.id && (await check.getAttribute("aria-checked")) === "true");
+  await check.click();
+  await flow.press(order.indexOf(DECISION.id) === 0 ? "ArrowDown" : "ArrowUp");
+  say("選択を元に戻すと、矢印で移れる", (await opened()) !== DECISION.id, await opened());
+
+  // 畳んだ「あとで見る」の1件を開いているとき、Esc で見えている行へ戻る。
+  await page.click(rowOf(KEYED.permission));
+  await page.click('.attention-detail [data-ui="snooze-open"]');
+  await page.click('.attention-detail [data-ui="snooze-choice"]');
+  await page.waitForSelector('[data-ui="attention-snoozed"]');
+  await page.click('[data-ui="attention-snoozed"] > summary');
+  await page.click(`[data-ui="attention-snoozed-item"][data-ui-key="${KEYED.permission}"]`);
+  await page.click('[data-ui="attention-snoozed"] > summary');
+  await flow.tabTo("開いた1件の中身", (i) => i.ownUi === "snooze-wake");
+  now = await flow.press("Escape");
+  const visible = await page.evaluate(() => document.activeElement?.closest("details:not([open])") === null);
+  say("畳んだ「あとで見る」の1件からも、Esc で見えている行へ戻る", now?.ownUi === "attention-item" && visible, short(now));
+
+  // 答えを送っている間は、Enter で会話を開かない。送る前なら開く（空回りしていないか）。
+  await page.click(rowOf(PAIR.from));
+  await flow.press("Enter");
+  if (say("答える前は、Enter で会話を開く", (await hash()).startsWith("#/sessions/"), await hash())) {
+    await page.goBack();
+    await page.waitForSelector(rowOf(PAIR.from));
+    await page.click(rowOf(PAIR.from));
+    await flow.press("a");
+    const sending = await until(10_000, async () => sent.length > 0 && !(await held()));
+    say("取り消せる数秒が過ぎると、答えを送り始める", sending, sent.join(", "));
+    now = await flow.press("Enter");
+    say("答えを送っている間は、Enter で会話を開かない", (await hash()).startsWith("#/attention"), `${await hash()} ${short(now)}`);
+  }
+  if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
+  // 止めてある答えは、止めるのをやめると見本のサーバーへ届いてしまうので、止めたまま閉じる。
+  await context.unroute("**/v2/state**");
+  await context.close();
+  return flow;
+}
+
+/// 右の欄での権限の確認（#876）：A が効かず、R で理由の欄へ移り、そこから Tab で「拒否」へ移る。
+async function sidePermission({ fresh }, base, gaps) {
+  const context = await fresh({ width: 1600, height: 900 });
+  await patchAttention(context, KEYED.permission, asPermission);
+  const row = `[data-ui="side-rail-ask"][data-ui-key="${KEYED.permission}"]`;
+  const { page, cdp, errors, writes } = await open(context, base, `#/sessions/${SESSION}`, row);
+  const flow = new Flow("右の欄の権限の確認", page, cdp, gaps);
+  const say = (label, ok, note = "") => {
+    if (!flow.step(label, ok, note)) flow.gap("not-applied", label, note);
+  };
+  await page.click(row);
+  await page.waitForSelector('.side-rail [data-ui="answer-deny"]');
+  await flow.press("a");
+  // 効いてしまえば、取り消せる数秒のあとで答えが届く。
+  await new Promise((r) => setTimeout(r, 5_000));
+  const answers = () => writes.filter((w) => w.includes("/answer")).length;
+  say("右の欄の権限の確認では A が効かない", (await page.$(".side-rail .answer-hold")) === null && answers() === 0, writes.join(", "));
+  let now = await flow.press("r");
+  const value = await page.evaluate(() => document.activeElement?.value ?? "");
+  say("右の欄でも、R で拒否の理由の欄へ移り、文字は入らない", now?.name === "拒否する理由" && value === "", short(now));
+  await page.keyboard.type("x");
+  now = await flow.press("Tab");
+  say("右の欄でも、理由の欄から Tab で「拒否」へ移る（「許可」ではない）", now?.name === "拒否", short(now));
+  say("右の欄で、キーを試す間に答えを送っていない", answers() === 0, writes.join(", "));
+  if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
+  await context.close();
+  return flow;
+}
+
+/// 画面に届く応答に、Deck が持つセッションを3つ足す：終わって未読、作業中、待機。既読の位置は、昔から数え始めた
+/// ことにして、足した発言を未読にする。KEYED.permission は権限の確認に見せかける（「拒否する理由」の欄を出す）。
+async function addQueue(context) {
+  await context.addInitScript(() => localStorage.setItem("deck-web.read-marks", JSON.stringify({ v: 1, floor: 1, items: {} })));
+  await context.route("**/v2/state**", async (route) => {
+    const response = await route.fetch();
+    if (!response.ok()) return route.fulfill({ response });
+    const body = await response.json();
+    const own = (id, state, freshness) => ({
+      ...body.sessions[0],
+      id,
+      state,
+      freshness,
+      name: id,
+      ownership: { kind: "owned", data: { pid: 1 } },
+    });
+    // 終わったプロセスの観測は、5分で古くなる。
+    body.sessions = [...body.sessions, own(QUEUE.unread, "done", "stale"), own(QUEUE.working, "working", "fresh"), own(QUEUE.idle, "idle", "fresh")];
+    body.attention = body.attention.map((item) => (item.id === KEYED.permission ? asPermission(item) : item));
+    body.said = [...(body.said ?? []), { session: QUEUE.unread, seq: 1, at: body.generated_at }];
+    return route.fulfill({ response, json: body });
+  });
+  await context.route("**/v2/agents**", async (route) => {
+    const response = await route.fetch();
+    if (!response.ok()) return route.fulfill({ response });
+    const body = await response.json();
+    const row = (id, state) => ({ session: id, title: id, state, role: "work" });
+    // サービスの区分の並び（deck-service の agents.rs）。待機は作業中と同じ区分で届く。
+    body.sections = [
+      ...body.sections,
+      { kind: "active", rows: [row(QUEUE.idle, "idle"), row(QUEUE.working, "working")] },
+      { kind: "others", rows: [row(QUEUE.unread, "unknown")] },
+    ];
+    return route.fulfill({ response, json: body });
+  });
+}
+
+/// 片付ける順（#482）：判断待ちの続きに、終わって未読・動いている・待機が並ぶか。その行で押したキーが、選んである
+/// 判断待ちに効かないか。入口の数の印から、1件を直接開けるか。
+async function waitingQueue({ fresh }, base, gaps) {
+  const restRow = '[data-ui="attention-rest"] [data-ui="agent-row"]';
+  const jump = (key) => `[data-ui="nav-jump"][data-ui-key="${key}"]`;
+  const context = await fresh();
+  await addQueue(context);
+  const { page, cdp, errors, writes } = await open(context, base, "#/attention", restRow);
+  const flow = new Flow("片付ける順", page, cdp, gaps);
+  const say = (label, ok, note = "") => {
+    if (!flow.step(label, ok, note)) flow.gap("not-applied", label, note);
+    return ok;
+  };
+  const opened = (on = page) => on.evaluate(() => document.querySelector('.attention-items [data-ui="attention-item"][aria-pressed="true"]')?.getAttribute("data-ui-key") ?? "");
+  const hash = (on = page) => on.evaluate(() => location.hash);
+  const held = () => page.$(".attention-detail .answer-hold");
+  /// 続きの組の名前と、中の行。上にあるものから。
+  const groups = (on) =>
+    on.$$eval('[data-ui="attention-rest"] [data-ui="agent-group"]', (list) =>
+      list
+        .map((el) => ({ top: el.getBoundingClientRect().top, text: `${el.getAttribute("data-ui-key")} ${[...el.querySelectorAll('[data-ui="agent-row"]')].map((row) => row.getAttribute("data-ui-key")).join(",")}` }))
+        .sort((a, b) => a.top - b.top)
+        .map((el) => el.text)
+        .join(" / "),
+    );
+  const wanted = `終わって未読 ${QUEUE.unread} / 動いている ${QUEUE.working} / 待機 ${QUEUE.idle}`;
+  const shown = await groups(page);
+  say("続きに、終わって未読・動いている・待機がこの順で並ぶ", shown === wanted, shown);
+
+  // 続きの行で押したキーは、選んである判断待ちに効かない。
+  await page.click(rowOf(KEYED.recommended));
+  const onRow = await flow.tabTo("動いている行", (i) => i.ownUi === "agent-row" && i.key === QUEUE.working);
+  if (onRow) {
+    let now = await flow.press("a");
+    say("続きの行で A を押しても、選んである判断待ちに答えない", !(await held()), short(now));
+    now = await flow.press("ArrowDown");
+    say("続きの行で ↓ を押しても、選んである判断待ちが替わらない", (await opened()) === KEYED.recommended && now?.key === QUEUE.working, short(now));
+    // 行が別の組へ移ると、焦点は文書の頭へ落ちる。それと同じ様子にする。
+    await page.evaluate(() => document.activeElement?.blur());
+    // A が効いてしまうと、次の Enter が「取り消す」を押して跡が消えるので、1つずつ見る。
+    await flow.press("a");
+    say("続きの行から焦点が落ちたあとも、A が効かない", !(await held()));
+    await flow.press("Enter");
+    say("続きの行から焦点が落ちたあとも、Enter が効かない", (await hash()) === "#/attention", await hash());
+  }
+  // R は「拒否する理由」の欄がある1件（権限の確認）を選んだときに見る。
+  await page.click(rowOf(KEYED.permission));
+  await page.waitForSelector('.attention-detail textarea[aria-label="拒否する理由"]');
+  const denyRow = await flow.tabTo("動いている行（権限の確認を選んだとき）", (i) => i.ownUi === "agent-row" && i.key === QUEUE.working);
+  if (denyRow) {
+    const now = await flow.press("r");
+    say("続きの行で R を押しても、拒否の理由の欄へ移らない", now?.key === QUEUE.working, short(now));
+  }
+  // 効かないのは続きの行のときだけ（上の確かめが空回りしていないか）。
+  await page.click(rowOf(KEYED.recommended));
+  await flow.press("a");
+  if (say("判断待ちの行へ戻ると A が効く", !!(await held()))) {
+    await flow.press("Enter");
+    say("取り消せる", !(await held()));
+  }
+
+  // 判断待ちの数の印：いちばん上の1件を開く。
+  const order = await page.$$eval('[data-ui="attention-item"]', (rows) => rows.map((row) => row.getAttribute("data-ui-key")));
+  await page.click('.deck-nav a[href="#/ideas"]');
+  await page.waitForSelector('[data-ui="attention-rest"]', { state: "detached" });
+  const top = `#/attention/${encodeURIComponent(order[0])}`;
+  const badge = await flow.tabTo("判断待ちの数の印", (i) => i.ownUi === "nav-jump" && i.key === "attention");
+  if (badge) {
+    say("判断待ちの数の印は、件数と行き先を名前に持つ", badge.name === `判断待ち ${order.length} 件。いちばん上の1件を開く`, short(badge));
+    await flow.press("Enter");
+    await page.waitForSelector('[data-ui="attention-item"][aria-pressed="true"]');
+    say("印を Enter で押すと、いちばん上の1件が開く", (await opened()) === order[0] && (await hash()) === top, `${await opened()} ${await hash()}`);
+    // 行き先が今と同じでも、別の1件か「回答済み」を見ていれば戻す。
+    await page.click(rowOf(order[1]));
+    await page.click(jump("attention"));
+    say("別の1件を見ているときに印を押すと、いちばん上へ戻る", await until(3_000, async () => (await opened()) === order[0]), await opened());
+    await page.click('.attention-list .tab:not([data-ui="attention-open-tab"])');
+    await page.waitForSelector('[data-ui="attention-item"]', { state: "detached" });
+    await page.click(jump("attention"));
+    const back = await until(3_000, async () => (await opened()) === order[0]);
+    say("「回答済み」を見ているときに印を押すと、いちばん上へ戻る", back, await opened());
+  }
+
+  // 終わって未読の数の印：その会話を開く。
+  const colors = await page.$$eval(".deck-nav .nav-jump .nav-count", (list) => list.map((el) => getComputedStyle(el).color));
+  say("終わって未読の印は、判断待ちの印と色が違う", colors.length === 2 && colors[0] !== colors[1], colors.join(" / "));
+  say("答えを送っていない", !writes.some((w) => w.includes("/answer")), writes.join(", "));
+  if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
+  // ここから先は、見本のサーバーにないセッションを開く。行き先だけを見て、中身とエラーは見ない。
+  const working = await flow.tabTo("動いている行（会話を開く）", (i) => i.ownUi === "agent-row" && i.key === QUEUE.working);
+  if (working) {
+    await flow.press("Enter");
+    say("続きの行で Enter を押すと、その行の会話が開く", (await hash()) === `#/sessions/${QUEUE.working}`, await hash());
+  }
+  const unread = await flow.tabTo("終わって未読の数の印", (i) => i.ownUi === "nav-jump" && i.key === "agents");
+  if (unread) {
+    say("終わって未読の数の印は、件数と行き先を名前に持つ", unread.name === "終わって未読 1 件。いちばん新しい1件を開く", short(unread));
+    await flow.press("Enter");
+    say("印を Enter で押すと、その会話が開く", (await hash()) === `#/sessions/${QUEUE.unread}`, await hash());
+  }
+  await context.unrouteAll({ behavior: "ignoreErrors" });
+  await context.close();
+
+  // 狭い画面：並びは同じ。下のタブの印を押すと1件が、タブの名前を押すと一覧が開く。
+  const phone = await fresh({ width: 390, height: 844 });
+  await addQueue(phone);
+  const small = await open(phone, base, "#/attention", restRow);
+  const narrow = await groups(small.page);
+  const below = await small.page.evaluate(() => {
+    const top = (selector) => document.querySelector(selector).getBoundingClientRect().top;
+    return top(".attention-items") < top('[data-ui="attention-rest"]');
+  });
+  say("狭い画面でも、判断待ちのあとに同じ順で並ぶ", narrow === wanted && below, narrow);
+  const tab = small.page.locator('.tab-bar [data-ui="tab-item"][data-ui-key="attention"]');
+  await small.page.click('.tab-bar [data-ui="tab-item"][data-ui-key="ideas"]');
+  await small.page.waitForSelector('[data-ui="attention-rest"]', { state: "detached" });
+  await small.page.click(`.tab-bar ${jump("attention")}`);
+  await small.page.waitForSelector('[data-ui="attention-item"][aria-pressed="true"]');
+  // `#/attention` を開いただけでも先頭は選ばれるので、行き先と、中身が一覧より先に出ることも見る。
+  const detailFirst = await small.page.evaluate(() => {
+    const at = (selector) => document.querySelector(selector).getBoundingClientRect().top;
+    return at(".attention-detail") < at(".attention-items");
+  });
+  say(
+    "下のタブの印を押すと、いちばん上の1件が開く",
+    (await opened(small.page)) === order[0] && (await hash(small.page)) === top && detailFirst,
+    `${await opened(small.page)} ${await hash(small.page)} ${detailFirst ? "中身が先" : "一覧が先"}`,
+  );
+  await tab.locator(".tab-label").click();
+  say("下のタブの名前を押すと、一覧が開く", await until(3_000, async () => (await hash(small.page)) === "#/attention"), await hash(small.page));
+  await small.page.click(`.tab-bar ${jump("agents")}`);
+  say("下のタブの終わって未読の印を押すと、その会話が開く", await until(3_000, async () => (await hash(small.page)) === `#/sessions/${QUEUE.unread}`), await hash(small.page));
+  await phone.unrouteAll({ behavior: "ignoreErrors" });
+  await phone.close();
   return flow;
 }
 
@@ -673,6 +1002,143 @@ async function threadReply(context, base, api, gaps) {
   return flow;
 }
 
+/// 看板の並び：列の上の端と左右の端、本文の中に収まっているか、ページの横のはみ出し。
+async function boardLayout(page) {
+  return page.evaluate(() => {
+    const box = (el) => el.getBoundingClientRect();
+    const columns = [...document.querySelectorAll('.works-center [data-ui="column"]')].map(box);
+    const center = box(document.querySelector(".works-center"));
+    return {
+      columns: columns.length,
+      oneRow: columns.every((c, i) => Math.abs(c.top - columns[0].top) < 1 && (i === 0 || c.left >= columns[i - 1].right - 1)),
+      inside: columns.every((c) => c.left >= center.left - 1 && c.right <= center.right + 1),
+      over: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      width: Math.round(center.width),
+    };
+  });
+}
+
+/// 3つ並び（#384、#896）：1760px で、看板の3列が1段に並ぶか。Tab が看板 → bot の欄 → 判断待ちの順に進むか。
+/// 判断待ちの欄を畳んでも焦点が残り、読み直しても畳んだままか。
+async function threePanes({ fresh }, base, gaps) {
+  const context = await fresh({ width: 1760, height: 1000 });
+  const { page, cdp, errors } = await open(context, base, `#/projects/${BOARD_PROJECT}`, '[data-ui="work-card"]');
+  const flow = new Flow("3つ並び", page, cdp, gaps);
+  const say = (label, ok, note = "") => {
+    if (!flow.step(label, ok, note)) flow.gap("not-applied", label, note);
+    return ok;
+  };
+  const shape = await boardLayout(page);
+  say("看板・bot の欄・判断待ちが並ぶ", (await page.isVisible('[data-ui="bot-pane"]')) && (await page.isVisible('[data-ui="asks-pane"] .rail-section')));
+  say("看板の3列が1段に並び、横にはみ出さない", shape.columns === 3 && shape.oneRow && shape.inside && shape.over <= 0, JSON.stringify(shape));
+
+  // 焦点の止まった欄を、替わったときだけ並べる。
+  const pane = () => page.evaluate(() => document.activeElement?.closest(".works-center, .bot-pane, .asks-pane")?.classList[0] ?? "");
+  const trail = [];
+  for (let i = 0; i < MAX_TABS && !(trail.length > 0 && (await pane()) === ""); i += 1) {
+    await flow.press("Tab");
+    const at = await pane();
+    if (at && at !== trail.at(-1)) trail.push(at);
+  }
+  say("Tab が、看板 → bot の欄 → 判断待ちの順に進む", trail.join(" ") === "works-center bot-pane asks-pane", trail.join(" → "));
+
+  const toggle = '[data-ui="asks-toggle"]';
+  const button = await flow.tabTo("判断待ちの欄を畳むボタン", (i) => i.ownUi === "asks-toggle", { back: true });
+  if (button) {
+    const now = await flow.press("Enter");
+    const folded = async () => (await page.getAttribute(toggle, "aria-expanded")) === "false" && (await page.$(".asks-pane .rail-section")) === null;
+    say("判断待ちの欄を畳んでも、焦点がボタンに残る", (await folded()) && now?.ownUi === "asks-toggle" && now.states.expanded === "false", short(now));
+    await page.reload({ waitUntil: "load" });
+    await page.waitForSelector(toggle);
+    say("読み直しても畳んだまま", await folded());
+  }
+  if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
+  await context.close();
+  return flow;
+}
+
+/// UI pick の欄を開いたとき（#895）：右上の道具が、ほかのボタンや文字に重ならないか。1760px 以上では、看板の3列が
+/// 1段のままか。上に知らせが出ているときも見る。
+async function pickPanel({ fresh }, base, gaps) {
+  const flows = [];
+  for (const [width, bot] of [[1280, false], [1280, true], [1760, true], [1920, true]]) {
+    const context = await fresh({ width, height: 900 });
+    // 見本のサーバーには UI pick の設定がないので、使える画面だと答える。
+    await context.route("**/v2/ui-pick/context**", (route) => route.fulfill({ json: { project: BOARD_PROJECT, destinations: [] } }));
+    const { page, cdp, errors } = await open(context, base, `#/projects/${BOARD_PROJECT}`, '[data-ui="work-card"]');
+    const flow = new Flow(`UI pick の欄（${width}px・bot の欄${bot ? "あり" : "なし"}）`, page, cdp, gaps);
+    flows.push(flow);
+    const say = (label, ok, note = "") => {
+      if (!flow.step(label, ok, note)) flow.gap("not-applied", label, note);
+      return ok;
+    };
+    if ((await page.getAttribute('[data-ui="works-bot"]', "aria-expanded")) !== String(bot)) await page.click('[data-ui="works-bot"]');
+    await page.keyboard.press("Alt+Shift+KeyP");
+    await page.click(".works-name");
+    const shown = await page.waitForSelector("html.up-with-panel", { timeout: 5_000 }).catch(() => null);
+    if (say("UI pick の欄を開く", !!shown && (await page.isVisible(".up-panel")))) {
+      const covered = await toolsOverlap(page);
+      say("道具が、ほかのボタンや文字に重ならない", covered.length === 0, covered.join(" / "));
+      const shape = await boardLayout(page);
+      say("看板が、並べた欄や画面の外へはみ出さない", shape.inside && shape.over <= 0, JSON.stringify(shape));
+      if (width >= 1760) {
+        say("看板の3列が1段で読める", shape.columns === 3 && shape.oneRow && shape.inside && shape.over <= 0, JSON.stringify(shape));
+      }
+      // 上の知らせ。見本では出ないので、同じ形のものを本文の先頭に置く。
+      const notice = await page.evaluate(() => {
+        const el = document.createElement("p");
+        el.className = "notice notice-amber";
+        el.textContent = "GitHub から取り直せませんでした。つながったら、もう一度取り直してください。";
+        document.querySelector("main").prepend(el);
+        return Math.round(el.getBoundingClientRect().width);
+      });
+      await page.waitForTimeout(300);
+      const over = await toolsOverlap(page);
+      say("上に知らせが出ても、道具が重ならず、知らせが細くならない", over.length === 0 && notice >= 300, `知らせの幅 ${notice}px ${over.join(" / ")}`);
+    }
+    if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
+    await context.close();
+  }
+  return flows;
+}
+
+/// 右上の道具と重なっている、見えているボタン・リンク・文字。
+async function toolsOverlap(page) {
+  return page.evaluate(() => {
+    const cross = (a, b) => ({ left: Math.max(a.left, b.left), top: Math.max(a.top, b.top), right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) });
+    const real = (r) => r.right - r.left > 1 && r.bottom - r.top > 1;
+    /// 見えている範囲。中で送る枠や、はみ出しを隠す枠の外は除く。
+    const seen = (el, rect) => {
+      let shown = rect;
+      for (let up = el; up; up = up.parentElement) {
+        if (getComputedStyle(up).overflowX !== "visible" || getComputedStyle(up).overflowY !== "visible") shown = cross(shown, up.getBoundingClientRect());
+      }
+      return shown;
+    };
+    const tools = [...document.querySelectorAll(".top button, .top a")].filter((el) => el.checkVisibility()).map((el) => el.getBoundingClientRect());
+    // 道具を見つけられなければ、確かめたことにしない。
+    const found = new Set(tools.length ? [] : ["右上の道具が見つからない"]);
+    const look = (el, rect, name) => {
+      const shown = seen(el, rect);
+      if (real(shown) && tools.some((tool) => real(cross(tool, shown)))) found.add(name.replace(/\s+/g, " ").trim().slice(0, 40));
+    };
+    const pick = document.querySelector(".up-host")?.shadowRoot?.querySelector(".up-panel");
+    if (pick) look(pick, pick.getBoundingClientRect(), "UI pick の欄");
+    for (const el of document.querySelectorAll("main button, main a, main input, main summary, main textarea, main .notice")) {
+      if (el.checkVisibility()) look(el, el.getBoundingClientRect(), el.getAttribute("aria-label") ?? el.innerText);
+    }
+    const texts = document.createTreeWalker(document.querySelector("main"), NodeFilter.SHOW_TEXT);
+    while (texts.nextNode()) {
+      const text = texts.currentNode;
+      if (!text.data.trim() || !text.parentElement.checkVisibility()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      for (const rect of range.getClientRects()) look(text.parentElement, rect, text.data);
+    }
+    return [...found];
+  });
+}
+
 /// 看板：列とカードを Tab で移り、カードの畳んだ欄を Enter で開いて閉じる。狭い画面では、列ごとの
 /// 折りたたみ（details／summary）の見出しに Tab で届き、Enter・Space で開け閉めして、中のカードへ移る。
 async function board(contexts, base, gaps) {
@@ -826,10 +1292,15 @@ async function main() {
     const runs = [
       ["見た", () => seenOnce({ desktop, mobile, fresh }, base, gaps)],
       ["判断のキー", () => decisionKeys({ fresh }, base, api, gaps)],
+      ["判断のキーの残り", () => decisionKeysRest({ fresh }, base, gaps)],
+      ["右の欄の権限の確認", () => sidePermission({ fresh }, base, gaps)],
+      ["片付ける順", () => waitingQueue({ fresh }, base, gaps)],
       ["判断", () => decision(desktop, base, api, gaps)],
       ["似た判断待ち", () => similarDecisions(desktop, base, api, gaps)],
       ["スレッド返信", () => threadReply(desktop, base, api, gaps)],
       ["看板", () => board({ desktop, mobile }, base, gaps)],
+      ["3つ並び", () => threePanes({ fresh }, base, gaps)],
+      ["UI pick の欄", () => pickPanel({ fresh }, base, gaps)],
     ];
     for (const [name, run] of runs) {
       console.log(`${name}:`);

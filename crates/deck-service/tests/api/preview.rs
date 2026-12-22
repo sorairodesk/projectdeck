@@ -45,16 +45,16 @@ fn open(port: u16) -> bool {
 }
 
 /// 作業中の Track と、その作業用のセッションの worktree が1つある Deck。
-struct Place {
-    h: Harness,
-    track: TrackId,
-    dir: PathBuf,
-    port: u16,
+pub(crate) struct Place {
+    pub(crate) h: Harness,
+    pub(crate) track: TrackId,
+    pub(crate) dir: PathBuf,
+    pub(crate) port: u16,
     _places: tempfile::TempDir,
 }
 
 impl Place {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let h = harness();
         let places = tempfile::tempdir().unwrap();
         h.service
@@ -76,7 +76,7 @@ impl Place {
     }
 
     /// Track に、worktree `name` で動く作業用のセッションを足す。
-    async fn add_worktree(&self, name: &str, started: i64) -> (PathBuf, u16) {
+    pub(crate) async fn add_worktree(&self, name: &str, started: i64) -> (PathBuf, u16) {
         let dir = self._places.path().join(name);
         std::fs::create_dir_all(dir.join(".deck")).unwrap();
         git_init(&dir);
@@ -102,13 +102,13 @@ impl Place {
         (dir, port)
     }
 
-    fn declare(&self, dir: &Path, command: &str) {
+    pub(crate) fn declare(&self, dir: &Path, command: &str) {
         let json = serde_json::json!({ "preview": command }).to_string();
         std::fs::write(dir.join(".deck/hooks.json"), json).unwrap();
     }
 
     /// 利用者が承認したときと同じ記録を残す。
-    fn approve(&self, dir: &Path) {
+    pub(crate) fn approve(&self, dir: &Path) {
         let bytes = std::fs::read(dir.join(".deck/hooks.json")).unwrap();
         let digest: String = Sha256::digest(&bytes)
             .iter()
@@ -117,13 +117,13 @@ impl Place {
         std::fs::write(dir.join(".git/deck-hooks-approved"), format!("{digest}\n")).unwrap();
     }
 
-    fn request(&self) -> PreviewRequest {
+    pub(crate) fn request(&self) -> PreviewRequest {
         PreviewRequest {
             track: self.track.clone(),
         }
     }
 
-    async fn write(&self, path: &str) -> TrackPreview {
+    pub(crate) async fn write(&self, path: &str) -> TrackPreview {
         read(self.h.post(path, &self.request()).await).await
     }
 
@@ -146,7 +146,7 @@ impl Place {
     }
 
     /// 状態が `state` になるまで待つ。
-    async fn until(&self, state: PreviewState) -> TrackPreview {
+    pub(crate) async fn until(&self, state: PreviewState) -> TrackPreview {
         let limit = Instant::now() + Duration::from_secs(20);
         loop {
             let now = self.now().await;
@@ -426,4 +426,164 @@ async fn a_draining_deck_starts_no_preview() {
     place.write(PREVIEW_START_PATH).await;
     place.until(PreviewState::Running).await;
     place.write(PREVIEW_STOP_PATH).await;
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{args:?}");
+}
+
+/// 選んだ要素のソースは、worktree の、git が無視していないファイルからだけ見つかり、読める。プレビューが
+/// 動いていなくてもよい。
+#[tokio::test]
+async fn sources_are_found_only_among_the_files_of_the_worktree() {
+    let place = Place::new().await;
+    let dir = &place.dir;
+    let put = |path: &str, text: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    put(".gitignore", ".env\nnode_modules/\n");
+    put(".env", "KEY=1");
+    put("node_modules/lib/index.js", "x");
+    put("src/main.ts", "top");
+    put("web/src/main.ts", "web");
+    put("web/src/App.tsx", "one\ntwo\nthree\n");
+    put("web/src/gone.tsx", "x");
+    put("web/日本 語.tsx", "x");
+    put("logo.bin", "a\0b");
+    std::fs::write(dir.parent().unwrap().join("outside.ts"), "x").unwrap();
+    std::os::unix::fs::symlink("../outside.ts", dir.join("link.ts")).unwrap();
+    git(dir, &["add", "web/src/App.tsx", "web/src/gone.tsx"]);
+    git(dir, &["commit", "-qm", "a"]);
+    std::fs::remove_file(dir.join("web/src/gone.tsx")).unwrap();
+
+    let ask = |files: Vec<String>| {
+        let request = ResolvePreviewSourceRequest {
+            track: place.track.clone(),
+            files,
+        };
+        let h = &place.h;
+        async move { h.post(PREVIEW_SOURCE_RESOLVE_PATH, &request).await }
+    };
+    let absolute = format!("{}/src/main.ts", dir.display());
+    let found: PreviewSourceMatches = read(
+        ask([
+            "/src/App.tsx",
+            "/src/main.ts",
+            &absolute,
+            "日本 語.tsx",
+            ".env",
+            "link.ts",
+            "src/gone.tsx",
+            "../outside.ts",
+        ]
+        .map(str::to_owned)
+        .to_vec())
+        .await,
+    )
+    .await;
+    let paths: Vec<Vec<&str>> = found
+        .files
+        .iter()
+        .map(|file| file.paths.iter().map(String::as_str).collect())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            vec!["web/src/App.tsx"],
+            vec!["src/main.ts", "web/src/main.ts"],
+            vec!["src/main.ts"],
+            vec!["web/日本 語.tsx"],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ]
+    );
+    assert_eq!(found.sessions.len(), 1);
+    assert_eq!(
+        ask(vec!["a".to_owned(); PREVIEW_SOURCE_FILES_MAX + 1])
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let open = |path: &str, line: u32| {
+        let url = format!(
+            "{PREVIEW_SOURCE_PATH}?track={}&path={path}&line={line}",
+            place.track.0
+        );
+        let h = &place.h;
+        async move { h.get(&url).await }
+    };
+    let part: PreviewSource = read(open("web/src/App.tsx", 2).await).await;
+    assert_eq!((part.line, part.start, part.total), (Some(2), 1, 3));
+    assert_eq!(part.lines, ["one", "two", "three"]);
+    for path in [
+        ".env",
+        ".git/config",
+        "node_modules/lib/index.js",
+        "link.ts",
+        "web/src/gone.tsx",
+        "../outside.ts",
+        "/etc/hostname",
+        "src",
+        "",
+    ] {
+        assert_eq!(
+            open(path, 1).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    assert_eq!(open("logo.bin", 1).await.status(), StatusCode::CONFLICT);
+
+    // あとから作業が増えると、別の worktree を読む。どのセッションのものかで分かる。
+    assert_eq!(part.sessions, found.sessions);
+    let (newer, _) = place.add_worktree("two", T0 + 60).await;
+    std::fs::create_dir_all(newer.join("web/src")).unwrap();
+    std::fs::write(newer.join("web/src/App.tsx"), "other").unwrap();
+    let other: PreviewSource = read(open("web/src/App.tsx", 1).await).await;
+    assert_eq!(other.lines, ["other"]);
+    assert_ne!(other.sessions, part.sessions);
+}
+
+/// マージの衝突の途中では、git は1つのファイルを段ごとに並べる。2つ以上とは数えない。
+#[tokio::test]
+async fn a_file_in_conflict_is_still_one_file() {
+    let place = Place::new().await;
+    let dir = &place.dir;
+    let commit = |text: &str| {
+        std::fs::write(dir.join("a.ts"), text).unwrap();
+        git(dir, &["add", "a.ts"]);
+        git(dir, &["commit", "-qm", text]);
+    };
+    commit("base");
+    git(dir, &["checkout", "-qb", "other"]);
+    commit("other");
+    git(dir, &["checkout", "-q", "-"]);
+    commit("ours");
+    let merge = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["merge", "-q", "other"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+    let request = ResolvePreviewSourceRequest {
+        track: place.track.clone(),
+        files: vec!["a.ts".to_owned()],
+    };
+    let found: PreviewSourceMatches =
+        read(place.h.post(PREVIEW_SOURCE_RESOLVE_PATH, &request).await).await;
+    assert_eq!(found.files[0].paths, ["a.ts"]);
 }

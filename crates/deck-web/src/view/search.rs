@@ -16,6 +16,7 @@ use crate::search::{self, Hit, HitGroup, KeyAction, Results};
 use crate::search_log::SearchTracker;
 use crate::sync::Shared;
 use crate::view::parts::{Loading, PageHead, PageTitle};
+use crate::view::small::{change_fn, click_fn, effect, memo};
 
 /// 結果の一覧の `id`（入力欄の `aria-controls` が指す）。
 const RESULTS_ID: &str = "search-results";
@@ -30,7 +31,7 @@ fn hit_id(at: usize) -> String {
 pub fn SearchPage(shared: Shared, query: RwSignal<String>) -> impl IntoView {
     let input = NodeRef::<Input>::new();
     let selected = RwSignal::new(0_usize);
-    let results = Memo::new(move |_| {
+    let results = memo(move |_| {
         let text = query.get();
         shared.snapshot.with(|s| {
             s.as_ref()
@@ -38,17 +39,17 @@ pub fn SearchPage(shared: Shared, query: RwSignal<String>) -> impl IntoView {
         })
     });
     // 語が空か。一覧の描き直しを、結果か空かが変わったときだけにするため、語は直に読まない。
-    let blank = Memo::new(move |_| query.with(|q| q.trim().is_empty()));
-    let loading = Memo::new(move |_| shared.snapshot.with(Option::is_none));
+    let blank = memo(move |_| query.with(|q| q.trim().is_empty()));
+    let loading = memo(move |_| shared.snapshot.with(Option::is_none));
     // 出しているものの数。
-    let shown = Memo::new(move |_| results.with(|r| r.as_ref().map_or(0, Results::shown)));
-    let status = Memo::new(move |_| {
+    let shown = memo(move |_| results.with(|r| r.as_ref().map_or(0, Results::shown)));
+    let status = memo(move |_| {
         if blank.get() {
             return String::new();
         }
         results.with(|r| r.as_ref().map(Results::status).unwrap_or_default())
     });
-    let active = Memo::new(move |_| {
+    let active = memo(move |_| {
         let len = shown.get();
         (len > 0).then(|| hit_id(selected.get().min(len - 1)))
     });
@@ -59,7 +60,7 @@ pub fn SearchPage(shared: Shared, query: RwSignal<String>) -> impl IntoView {
         None,
         &query.get_untracked(),
     ));
-    Effect::new(move |_| {
+    effect(move |_| {
         let Some(hits) = results.with(|r| r.as_ref().map(Results::shown)) else {
             return;
         };
@@ -80,14 +81,14 @@ pub fn SearchPage(shared: Shared, query: RwSignal<String>) -> impl IntoView {
     });
 
     // 結果が変わったら、いちばん上を選び直す（語が変わっても結果が同じなら、選んだままにする）。
-    Effect::new(move |_| {
+    effect(move |_| {
         results.track();
         selected.try_set(0);
     });
     // 語が空のときだけ、開いたら入力欄に焦点を置く。語があるとき（開いた先から戻ったとき）は、
     // スマホでキーボードが急に出ないよう置かない。
     let focus_on_open = query.with_untracked(|q| q.trim().is_empty());
-    Effect::new(move |_| {
+    effect(move |_| {
         if focus_on_open && let Some(field) = input.get() {
             let _ = field.focus();
         }
@@ -145,10 +146,10 @@ pub fn SearchPage(shared: Shared, query: RwSignal<String>) -> impl IntoView {
                 enterkeyhint="go"
                 autofocus=focus_on_open
                 prop:value=move || query.get()
-                on:input=move |event| {
+                on:input=change_fn(move |event| {
                     crate::view::perf::search_typed();
                     query.try_set(event_target_value(&event));
-                }
+                })
                 on:keydown=on_key
                 data-ui="search-input"
             />
@@ -259,7 +260,7 @@ fn hit_line(
                 aria-selected=move || on().to_string()
                 data-ui="search-hit"
                 data-ui-key=kind.key()
-                on:click=move |_| opened.run(at)
+                on:click=click_fn(move |_| opened.run(at))
                 on:pointermove=move |_| {
                     if selected.try_get_untracked().is_some_and(|current| current != at) {
                         selected.try_set(at);

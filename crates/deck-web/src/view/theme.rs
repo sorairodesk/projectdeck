@@ -1,10 +1,12 @@
 //! 見た目（配色 #168、文字の大きさ・コードのフォント #265、表示の密度 #238）の、この端末の設定の欄。決め事は
-//! [`crate::theme`]。
+//! [`crate::theme`]。下に、指の操作の一覧（#264、[`crate::view::gestures`]）を続ける。
 
 use leptos::prelude::*;
 
 use crate::browser;
 use crate::theme::{self, CodeFont, Density, TextSize, ThemeChoice};
+use crate::view::gestures::GestureSettings;
+use crate::view::small::change_fn;
 
 /// 「この端末の設定」に置く、配色・文字の大きさ・コードのフォント・表示の密度の選び方。選ぶとすぐに当たり、
 /// この端末にだけ残る。
@@ -47,7 +49,7 @@ pub fn ThemeSwitch() -> impl IntoView {
             <span>"配色"</span>
             // 選んでいる肢は <option> の selected で示す（<select> の prop:value は肢が入る前に当たり、
             // 効かない。view/vault.rs のエディタの選び方と同じ形）
-            <select aria-label="配色" on:change=pick>
+            <select aria-label="配色" on:change=change_fn(pick)>
                 {theme::ALL
                     .into_iter()
                     .map(|option| {
@@ -65,7 +67,7 @@ pub fn ThemeSwitch() -> impl IntoView {
         </p>
         <p class="menu-line">
             <span>"文字の大きさ"</span>
-            <select aria-label="文字の大きさ" on:change=pick_size>
+            <select aria-label="文字の大きさ" on:change=change_fn(pick_size)>
                 {TextSize::ALL
                     .into_iter()
                     .map(|option| {
@@ -83,7 +85,7 @@ pub fn ThemeSwitch() -> impl IntoView {
         </p>
         <p class="menu-line">
             <span>"コードのフォント"</span>
-            <select aria-label="コードのフォント" on:change=pick_font>
+            <select aria-label="コードのフォント" on:change=change_fn(pick_font)>
                 {CodeFont::ALL
                     .into_iter()
                     .map(|option| {
@@ -101,7 +103,7 @@ pub fn ThemeSwitch() -> impl IntoView {
         </p>
         <p class="menu-line">
             <span>"表示の密度"</span>
-            <select aria-label="表示の密度" on:change=pick_density>
+            <select aria-label="表示の密度" on:change=change_fn(pick_density)>
                 {Density::ALL
                     .into_iter()
                     .map(|option| {
@@ -117,5 +119,6 @@ pub fn ThemeSwitch() -> impl IntoView {
                     .collect_view()}
             </select>
         </p>
+        <GestureSettings />
     }
 }

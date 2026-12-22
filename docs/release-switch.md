@@ -26,7 +26,7 @@
 
 | 場所 | 中身 |
 |---|---|
-| `config.json` | 本番の設定。`bind`・`web_dir`・`cloud_mcp.bind` は版ごとに deckctl が上書きする |
+| `config.json` | 本番の設定。`bind`・`web_dir`・`cloud_mcp.bind`・`preview.bind` は版ごとに deckctl が上書きする |
 | `entry.json` | 入口の設定（雛形 [`deploy/entry.example.json`](../deploy/entry.example.json)） |
 | `active.json` | 今の版と中継先。deckctl が書き、入口が読む |
 | `previous` | 1つ前の版の名前 |
@@ -44,6 +44,15 @@
 3. [`deploy/systemd/`](../deploy/systemd/) の2つのユニットを `~/.config/systemd/user/` に置き、`systemctl --user daemon-reload`。`deck-service@.service` の `Environment` は今の本番のユニットに合わせる。ログアウト中も動かすには `loginctl enable-linger`。
 4. 最初の版を `deckctl install` で作り、その `bin/deck-entry` を `DECK_HOME/bin/` に置く。
 5. 定期のバックアップを有効にする（[定期のバックアップ](#定期のバックアップ)）。
+
+### プレビューの入口を使うとき
+
+作っているアプリを Deck を通して見る入口（[security.md](security.md#作っているアプリのプレビューの入口任意既定は使わない)）を本番で使うには、次の2つを足します。
+
+1. `config.json` に `"preview": { "bind": "127.0.0.1:28767" }` を書く（ブラウザに見せるポートを `bind` に書く。deckctl が版の設定で枠のポートに替え、元のポートを `public_port` に残す）。https で別の名前にするときは `public_origin` を足す。
+2. `entry.json` の `listen` に、そのポートの待ち受けを足して、入口を起こし直す（例：`{ "bind": "100.64.0.1:28767", "target": "preview" }`）。
+
+次の `switch` から効きます。枠ごとのポートは、クラウドの MCP の次の番号（18783 と 18793）です。`DECK_SLOT_A`・`DECK_SLOT_B`・`DECK_CHECK` の3つ目で変えられます。入口を知らない版（`deck-service --features` に `preview-v1` を出さない）へ切り替えるときは、deckctl が版の設定から外して知らせます。そのあいだ、この入口は答えません。`rollback` はその版が前に動いたときの設定で戻すので、`preview` を書く前に動かした版へ戻したときも、次に進めるまでこの入口は答えません。
 
 ## 毎回の手順
 
@@ -87,7 +96,7 @@ deploy/deckctl rollback
 
 ### 前の版が保存先を読めないとき
 
-保存先には、読める最も古い版（`min_reader`）が書いてあります。bot を停止している間や、結果の分からない GitHub への書き込みが残っている間などは、停止の仕組みを知らない版（移行 V44 より前）に開かせないように、この値が 44 になります（理由の一覧と決め方は [data-compat.md](data-compat.md)）。前の版で開くと、停止中の bot が動き出したり、Issue が二重にできたりするためです。
+保存先には、読める最も古い版（`min_reader`）が書いてあります。bot を停止している間や、結果の分からない GitHub への書き込みが残っている間などは、停止の仕組みを知らない版（移行 V45 より前）に開かせないように、この値が 45 になります（理由の一覧と決め方は [data-compat.md](data-compat.md)）。前の版で開くと、停止中の bot が動き出したり、Issue が二重にできたりするためです。
 
 `deckctl` は、`rollback`、`switch`、自動の切り戻しのどれでも、版の `reads_store` と `min_reader` を2回比べます。
 
@@ -96,7 +105,7 @@ deploy/deckctl rollback
 
 どちらも終了コードは 3 です。`deckctl status` も、前の版へ戻せないときは理由を出します。切り替えが途中で失敗し、前の版が保存先を読めなくなっていたときは、新しい版を起こし直します。起動確認を通り、入口と次に起動するユニットを向け直し、入口から答えたときだけ「新しい版で復旧した」と出します。起こし直した版が答えないときは、読めない版を代わりに起こすことはせず、通知します。
 
-`reads_store` のない版（この欄を書かない `deckctl` で置いた版）は、41 までしか読めないとみなします。移行 V44 を含む最初の版を前の `deckctl` で置いた場合も同じで、その版へ戻そうとすると、停止中などは断られます。戻す先にするなら、新しい `deckctl` で、同じ commit を別の名前で `install` し直します。
+`reads_store` のない版（この欄を書かない `deckctl` で置いた版）は、41 までしか読めないとみなします。移行 V45 を含む最初の版を前の `deckctl` で置いた場合も同じで、その版へ戻そうとすると、停止中などは断られます。戻す先にするなら、新しい `deckctl` で、同じ commit を別の名前で `install` し直します。
 
 **代償**：この間に新しい版が動かなくなっても、自動では前の版に戻りません。`deckctl auto` も戻さずに「前の版に戻せません」と通知します。
 
@@ -108,7 +117,7 @@ deploy/deckctl rollback
 
 ### 採用したテストの案の Issue が二重になることがある
 
-テストの案に「Track にする」と答え、Issue と Track ができたあとは、切り戻しを断りません。移行 V43 までの版は、答えてから7日以内に起動し直すと、同じ答えをもう1度処理します。このとき、利用者が Issue の本文から目印を消していると、Issue を作り直します。その版を再起動するだけでも起きる動きで、切り戻しで増えるものではありません。新しい版では、採用を終えた記録（`bot_test_ideas`）が残るので起きません。戻したあとに同じ題の Issue が2つあれば、新しいほうを閉じます。
+テストの案に「Track にする」と答え、Issue と Track ができたあとは、切り戻しを断りません。移行 V44 までの版は、答えてから7日以内に起動し直すと、同じ答えをもう1度処理します。このとき、利用者が Issue の本文から目印を消していると、Issue を作り直します。その版を再起動するだけでも起きる動きで、切り戻しで増えるものではありません。新しい版では、採用を終えた記録（`bot_test_ideas`）が残るので起きません。戻したあとに同じ題の Issue が2つあれば、新しいほうを閉じます。
 
 ## bot の停止を最後まで進める設定（#773）
 
@@ -149,7 +158,7 @@ Environment=DECK_EXEC_CGROUP=1
 | `<data_dir>` の下 | 写すか | 理由 |
 |---|---|---|
 | `deck.sqlite3` | 写す（1） | 保存先。Online Backup API で写す |
-| `ideas/`・`icons/`・`reports/`・`thread-posts/`・`attachments/`・`ui-picks/`・`coordinators/`・`docs/`・`devices.json`・`cloud.json`・`slack-seen.json`・`run-outcomes.jsonl`・`measurement-contracts.json`・`measurement-results.jsonl`・`search-log.jsonl`・`gateway.json`・`gateway-events.json`・`gateway-reads.json`・`mcp-servers.json`・`notifications.json`・`overnight.json`・`pr-notices.json`・`incidents.jsonl`・`review-findings.jsonl`・`mcp-calls.jsonl`・`perf.jsonl`・`decision-packs.jsonl`・`claude-account-choices.json` | 写す（3） | Idea、アイコン、報告と投稿の本体、添付・ピックの画像、統括 bot の記憶、Vault（企画ごとの書類。正本は `docs/<企画 ID>/` で、SMB はそれを見せているだけ。上書きした前の中身の `docs/.history/` も写す）、端末とクラウドの MCP の状態、Slack の読んだ位置、実績の台帳、計測の契約と候補ごとの結果、検索の記録、窓口のトークンの指紋と出来事の控えと読んでよい企画、MCP サーバーの一覧、通知とおやすみモードの設定、PR の知らせ済みの印、失敗・レビュー・MCP の呼び出し・表示時間の記録、判断の控え、画面で選んだ企画の Claude アカウント。ほかから作り直せない |
+| `ideas/`・`icons/`・`reports/`・`thread-posts/`・`attachments/`・`ui-picks/`・`coordinators/`・`docs/`・`devices.json`・`cloud.json`・`slack-seen.json`・`run-outcomes.jsonl`・`measurement-contracts.json`・`measurement-results.jsonl`・`attention-feedback.json`・`idea-judgments.json`・`search-log.jsonl`・`gateway.json`・`gateway-events.json`・`gateway-reads.json`・`gateway-answers.json`・`mcp-servers.json`・`notifications.json`・`overnight.json`・`pr-notices.json`・`incidents.jsonl`・`review-findings.jsonl`・`mcp-calls.jsonl`・`perf.jsonl`・`decision-packs.jsonl`・`claude-account-choices.json` | 写す（3） | Idea、アイコン、報告と投稿の本体、添付・ピックの画像、統括 bot の記憶、Vault（企画ごとの書類。正本は `docs/<企画 ID>/` で、SMB はそれを見せているだけ。上書きした前の中身の `docs/.history/` も写す）、端末とクラウドの MCP の状態、Slack の読んだ位置、実績の台帳、計測の契約と候補ごとの結果、答えたあとの「材料が足りなかった」の印、Idea の一括の判定とその費用、検索の記録、窓口のトークンの指紋と出来事の控えと読んでよい企画と届いた答え、MCP サーバーの一覧、通知とおやすみモードの設定、PR の知らせ済みの印、失敗・レビュー・MCP の呼び出し・表示時間の記録、判断の控え、画面で選んだ企画の Claude アカウント。ほかから作り直せない |
 | `chat/`・`drafts/`・`reviews/`・`judges/` | 写さない | 使い捨ての claude の作業フォルダ。会話の記録と保存先に残る |
 | `duet-gateway/`・`duet-gateway-settings.json` | 写さない | 起動のたびに設定から書き直す |
 | `vault-index.sqlite3` | 写さない | Vault の検索の索引。`docs/` から作り直す |
@@ -158,6 +167,7 @@ Environment=DECK_EXEC_CGROUP=1
 | `agent-check/` | 写さない | `deck-service --agent-check` の使い捨ての作業フォルダ |
 | `claude-account-limits.json` | 写さない | Claude のアカウントの枠切れの記録。なくしても次の枠切れで書き直す |
 | `service.lock` | 写さない | 同じ保存先で動く deck-service を1つにする排他。中身はない |
+| `gh-gate/` | 写さない | 会話の中の `gh` の[名義の関門](gh-identity.md)。起動のたびに置き直す。止めた記録は1分ほどで判断待ちになる |
 | `integrity-backups/` | 写さない | 整合性の監査で直す前に取った保存先の写し（新しい3つだけ残す）。写しそのもの |
 
 表にない名前が `data_dir` にあると、`backup-files` が「知らない名前なので写していない」と出します。サービスに新しいデータの置き場所を足したら、`crates/deck-store/src/data_files.rs` の表にも足します。足し忘れは deck-service のテスト（`tests/data_files.rs`）が、`data_dir.join(…)` の名前を拾って落とします。写すもの（`attachments/` など）が `data_dir` の直下で symlink（別のディスクを指す、など）なら、写さずに「symlink なので写していない」と出すので、指す先は別に守ります。その下の symlink は、指す先をたどらず symlink のまま写します。

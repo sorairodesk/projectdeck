@@ -9,13 +9,13 @@ use deck_api::{
     ProjectId, Timestamp, WeeklyDecision, WeeklyIncident, WeeklyPicks, WeeklyReview, WeeklyTrack,
 };
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::markdown::safe_external;
 use crate::route;
 use crate::sync::Shared;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::{local_time, utc_offset_secs};
 use crate::weekly_review::{self as review, Count};
 
@@ -86,12 +86,12 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
             }
         });
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         project.track();
         days.track();
         load();
     });
-    let projects = Memo::new(move |_| {
+    let projects = memo(move |_| {
         snapshot.with(|s| {
             s.as_ref()
                 .map(|s| {
@@ -124,7 +124,7 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
                                 class="tab"
                                 class:on=move || days.get() == d
                                 aria-pressed=move || (days.get() == d).to_string()
-                                on:click=move |_| days.set(d)
+                                on:click=click_fn(move |_| days.set(d))
                             >
                                 {review::days_label(d)}
                             </button>
@@ -133,7 +133,7 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
                 </div>
                 <label class="weekly-project">
                     "企画 "
-                    <select on:change=on_project>
+                    <select on:change=change_fn(on_project)>
                         <option value="" selected=move || project.with(Option::is_none)>"すべて"</option>
                         {move || projects
                             .get()
@@ -152,7 +152,7 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
                             .collect_view()}
                     </select>
                 </label>
-                <button type="button" disabled=move || loading.get() on:click=move |_| load()>
+                <button type="button" disabled=move || loading.get() on:click=click_fn(move |_| load())>
                     "取り直す"
                 </button>
             </div>
@@ -307,7 +307,7 @@ fn PicksSection(
                 {lines.into_iter().map(|line| view! { <PickRow line=line /> }).collect_view()}
             </ul>
             <p>
-                <button type="button" disabled=move || picking.get() on:click=move |_| ask.run(redo)>
+                <button type="button" disabled=move || picking.get() on:click=click_fn(move |_| ask.run(redo))>
                     {label}
                 </button>
                 {move || picking.get().then(|| view! {
@@ -502,7 +502,7 @@ fn TimeUseRow(
 }
 
 /// 判断にかかった時間の節（#254）。振り返りと同じ期間で、最初に見てから答えるまでの時間を長い順に並べる。
-/// 見た記録のない判断待ちは、0分とせず「分からない」件数で出す。
+/// 見た記録のない判断は、0分とせず「分からない」件数で出す。
 #[component]
 fn DecisionTimeSection(
     since: Timestamp,
@@ -559,7 +559,7 @@ fn DecisionTimeSection(
         <section class="weekly-section" data-ui="weekly-decision-time">
             <h2>"判断にかかった時間"</h2>
             {body}
-            <p class="hint">"最初に見てから答えるまでの時間の長い順。権限の確認や、取り下げたものも数えます。知らせ方や判断の流れを見直すための数字で、人の評価には使いません。"</p>
+            <p class="hint">"最初に見てから答えるまでの時間の長い順。数えるのは「決めた判断」のうち、利用者が答えたもの（取り下げを含む）です。権限の確認と、Deck が閉じたものは数えません。知らせ方や判断の流れを見直すための数字で、人の評価には使いません。"</p>
         </section>
     }
 }
@@ -573,7 +573,7 @@ fn DecisionTimeRow(
     if let Some(project) = &line.project {
         meta.push(name_of(project));
     }
-    meta.push(format!("{} に閉じた", local_time(line.answered_at)));
+    meta.push(format!("{} に回答", local_time(line.answered_at)));
     view! {
         <li class="weekly-line">
             <a href=route::attention_href(&line.attention)>{line.ask}</a>
@@ -710,7 +710,7 @@ fn DecisionRow(
     }
     meta.push(local_time(at));
     if decision.by_deck {
-        meta.push("Deck が決めた".to_owned());
+        meta.push("Deck が閉じた".to_owned());
     }
     let title = match &decision.session {
         Some(session) => {

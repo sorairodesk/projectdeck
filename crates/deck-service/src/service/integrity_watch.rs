@@ -415,6 +415,7 @@ pub(crate) fn integrity_item(
         replaces: None,
         resolution: None,
         risk: Some(RiskTier::ReversibleWrite),
+        high_impact: None,
         by_policy: None,
         reversal: Some(ReversalPlan {
             reversibility: Reversibility::Instant,
@@ -571,6 +572,7 @@ fn fixed_note(ask: String, now: Timestamp) -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: None,
@@ -955,6 +957,7 @@ mod tests {
                             edits: None,
                         }),
                         idempotency_key: IdempotencyKey(format!("k-{}", id.0)),
+                        approval: None,
                     },
                 )
                 .unwrap();

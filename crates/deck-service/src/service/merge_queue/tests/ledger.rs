@@ -66,6 +66,7 @@ pub(super) fn restart(h: &Harness) {
     *lock(&queue.conflicts) = Default::default();
     *lock(&queue.take_offs) = Default::default();
     lock(&queue.taken_over).clear();
+    lock(&queue.released).clear();
     *lock(&queue.jobs) = Default::default();
     *lock(&queue.test_ideas) = Default::default();
     h.service.bot_test_restart();
@@ -88,13 +89,14 @@ pub(super) fn states(row: &IssuanceRow) -> Vec<AttemptState> {
     row.attempts.iter().map(|a| a.state).collect()
 }
 
-fn target<'a>(h: &Harness, repo: &'a RepoRef, number: u32) -> WriteTarget<'a> {
+pub(super) fn target<'a>(h: &Harness, repo: &'a RepoRef, number: u32) -> WriteTarget<'a> {
     WriteTarget {
         repo,
         pr: number,
         head: "h1",
         base: "develop",
         permit: h.service.bot_generation(),
+        follow_up: false,
     }
 }
 

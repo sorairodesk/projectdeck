@@ -61,6 +61,8 @@ pub struct RuntimeState {
     pub hosts: HashMap<SessionId, HostId>,
     /// 閉じたときに出す出来事（本物の CLI が閉じるときに権限の確認を取り下げるのを真似る）。
     pub on_close: HashMap<SessionId, Vec<DeckEvent>>,
+    /// 権限の確認に答えたときに、続けて出す出来事（答えの途中でほかの状態が変わる場合の代わり）。
+    pub on_permission: Vec<DeckEvent>,
     /// 次の取り出しで渡す実行の記録（#160）。
     pub spans: Vec<TraceSpan>,
     /// bot の仕事を受けたと記録された実行（#773）。
@@ -177,6 +179,8 @@ impl AgentRuntime for TestRuntime {
                 resolved_at: at(T0),
                 resolution,
             }));
+        let changes = std::mem::take(&mut state.on_permission);
+        state.pending.extend(changes);
         Ok(())
     }
 
@@ -356,6 +360,7 @@ pub fn permission(id: &str, session: &str) -> AttentionItem {
         input_preview: "{}".into(),
         truncation: None,
         blocked_path: None,
+        approval: None,
     });
     item
 }
@@ -381,6 +386,7 @@ pub fn attention(id: &str, kind: AttentionKind) -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: None,
@@ -682,6 +688,7 @@ pub fn harness_with_limits(
             gh_accounts,
             models,
             host: Arc::new(deck_service::UnwiredHostObserver),
+            process: None,
         },
     )
 }
@@ -701,6 +708,7 @@ pub fn harness_on_host(
             gh_accounts: GhAccounts::default(),
             models: DefaultModels::default(),
             host,
+            process: None,
         },
     )
 }
@@ -713,6 +721,8 @@ struct Setup {
     gh_accounts: GhAccounts,
     models: DefaultModels,
     host: Arc<dyn deck_service::HostObserver>,
+    /// `Some` なら、`TestRuntime` の代わりにこの実行環境で動かす（偽の `claude` を本当に起動する試験）。
+    process: Option<Box<dyn AgentRuntime>>,
 }
 
 fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
@@ -724,6 +734,7 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
         gh_accounts,
         models,
         host,
+        process,
     } = setup;
     let idle_stop_secs = limits.and_then(|limits| limits.idle_stop_secs);
     let runtime = TestRuntime::default();
@@ -757,9 +768,10 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
     let github = TestGitHub::default();
     let drafter = FakeIdeaDrafter::default();
     let picker = deck_agent::FakeWeeklyPicker::default();
-    let process: Box<dyn AgentRuntime> = match limits {
-        None => Box::new(runtime.clone()),
-        Some(limits) => {
+    let process: Box<dyn AgentRuntime> = match (process, limits) {
+        (Some(process), _) => process,
+        (None, None) => Box::new(runtime.clone()),
+        (None, Some(limits)) => {
             let clock = clock.clone();
             let host = HostId("deck-server".into());
             Box::new(
@@ -830,6 +842,25 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
         drafter,
         picker,
     }
+}
+
+/// `process` の実行環境で動かす Harness。
+pub fn harness_on(process: Box<dyn AgentRuntime>) -> Harness {
+    let harness = build(
+        MemoryStore::default(),
+        Setup {
+            dots_dir: None,
+            work_folders: false,
+            limits: None,
+            devices: Devices::none(),
+            gh_accounts: GhAccounts::default(),
+            models: DefaultModels::default(),
+            host: Arc::new(deck_service::UnwiredHostObserver),
+            process: Some(process),
+        },
+    );
+    harness.service.poll_works().unwrap();
+    harness
 }
 
 /// 企画と作業を取り込んだ状態。
@@ -1196,6 +1227,7 @@ pub async fn answer(h: &Harness, id: &AttentionId, answer: AttentionAnswer, k: &
     let request = AnswerRequest {
         answer,
         idempotency_key: key(k),
+        approval: None,
     };
     h.post(&format!("/v2/attention/{}/answer", id.0), &request)
         .await

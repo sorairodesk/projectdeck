@@ -10,6 +10,7 @@ use deck_api::{
 
 use crate::cards::TRACK_KINDS;
 use crate::claude_usage::usd;
+use crate::sort::SmallSort;
 use crate::trace::duration_text;
 
 /// 実績表の期間。最後の決着の時刻で絞る。
@@ -137,7 +138,7 @@ pub fn share(part: u32, whole: u32) -> String {
 /// 表の行。種類の順、同じ種類の中は件数の多い順。
 pub fn rows(table: &RunTallyTable) -> Vec<TallyRow> {
     let mut rows: Vec<&RunTallyRow> = table.rows.iter().collect();
-    rows.sort_by(|a, b| {
+    rows.small_sort_by(|a, b| {
         kind_of(&a.kind)
             .0
             .cmp(&kind_of(&b.kind).0)

@@ -25,6 +25,7 @@ pub mod orca;
 mod path_policy;
 mod sessions;
 mod slack;
+mod squash_body;
 #[cfg(test)]
 mod testing;
 mod transcript;
@@ -37,8 +38,8 @@ pub use command::{SystemRunner, stop_commands};
 pub use github::{GitHubBoard, GitHubSource, ProjectConfig};
 pub use issue_writer::{GitHubIssueWriter, PostedComment};
 pub use merge_queue::{
-    AutoMerge, BranchState, ChecksSummary, GitHubMergeQueue, MergeQueueGitHub, PrBranch, PrCommit,
-    QueuePr, ReviewMaterial,
+    AutoMerge, BranchState, ChecksSummary, GitHubMergeQueue, MergeQueueGitHub, OPEN_PRS_MAX,
+    PrBranch, PrCommit, QueuePr, ReviewMaterial,
 };
 #[cfg(feature = "orca-import")]
 pub use orca::{OrcaCli, OrcaInventory, OrcaItemQuestion, OrcaTranscript};

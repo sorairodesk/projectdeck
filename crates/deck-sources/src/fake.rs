@@ -1,5 +1,6 @@
 //! テスト用の取得元。deck-service などの担当が、本物の `gh`・`claude` なしでテストするために使う。
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use deck_api::{
@@ -8,8 +9,8 @@ use deck_api::{
 };
 
 use crate::{
-    AgentSource, BoardReader, BoardWriter, Fetched, GitHubBoard, ProjectItem, SourceError,
-    WorkSource,
+    AgentSource, BoardReader, BoardWriter, Fetched, GitHubBoard, IdeaMaterial, IdeaMaterialSource,
+    ProjectItem, SourceError, WorkSource,
 };
 
 /// 決めた企画と作業を返す [`WorkSource`]。`fail_with` を入れると失敗を返す。
@@ -92,6 +93,41 @@ impl WorkSource for FakeWorkSource {
                     .find_map(|work| work.pr.clone().filter(|pr| pr.number == number))
             })
             .ok_or_else(|| SourceError::Failed(format!("PR がない: #{number}")))
+    }
+}
+
+/// 決めた材料を返す [`IdeaMaterialSource`]。読んだ番号を覚える。
+#[derive(Debug, Clone, Default)]
+pub struct FakeIdeaMaterials(pub Arc<Mutex<FakeIdeaMaterialsState>>);
+
+#[derive(Debug, Default)]
+pub struct FakeIdeaMaterialsState {
+    /// Issue の番号ごとの材料。
+    pub materials: HashMap<u32, IdeaMaterial>,
+    /// `materials` にない番号に返す材料（見本のサーバー用）。`None` なら読めなかったことにする。
+    pub otherwise: Option<IdeaMaterial>,
+    pub fail_with: Option<SourceError>,
+    pub calls: Vec<Vec<u32>>,
+}
+
+impl IdeaMaterialSource for FakeIdeaMaterials {
+    fn idea_materials(
+        &self,
+        _repo: &RepoRef,
+        numbers: &[u32],
+    ) -> Result<HashMap<u32, IdeaMaterial>, SourceError> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.calls.push(numbers.to_vec());
+        if let Some(error) = &state.fail_with {
+            return Err(error.clone());
+        }
+        Ok(numbers
+            .iter()
+            .filter_map(|n| {
+                let found = state.materials.get(n).or(state.otherwise.as_ref())?;
+                Some((*n, found.clone()))
+            })
+            .collect())
     }
 }
 
@@ -324,10 +360,22 @@ pub struct FakeQueueRepo {
     pub descendants: std::collections::HashSet<(String, String)>,
     /// `Some` なら、含むかの判定だけがこの失敗を返す。
     pub fail_contains: Option<SourceError>,
+    /// `Some` なら、自動マージの付け外し（`set_auto_merge`）だけがこの失敗を返す。
+    pub fail_auto_merge: Option<SourceError>,
+    /// `Some` なら、この名前のラベルの付け外しだけを断る（反映されない）。
+    pub fail_label: Option<String>,
+    /// Ready にできない PR。
+    pub fail_ready: std::collections::HashSet<u32>,
+    /// `true` なら、次に Ready にするとき、効いたのに失敗と返す。
+    pub ready_then_fail: bool,
+    /// `Some` なら、次に Ready にするのと同時に、この head が push される。
+    pub push_on_ready: Option<String>,
     /// PR の差分。ない PR は `+change`。`Some(None)` は GitHub が大きすぎて出さない差分。
     pub diffs: std::collections::HashMap<u32, Option<String>>,
     /// PR を1つずつ読んだ回数（開いている PR の一覧は数えない）。
     pub pr_reads: u32,
+    /// fork も入れた一覧（`all_open_prs`）を読んだ回数。
+    pub all_open_reads: u32,
     /// 含むかを聞いた回数。
     pub contains_calls: u32,
     /// 呼ばれた書き込み（`ready #7`、`label #7 queue`、`unlabel #7 queue`、`update #7 abc` の形）。
@@ -335,7 +383,7 @@ pub struct FakeQueueRepo {
     /// `Some` なら、追いつかせ（`update_branch`）だけがこの失敗を返す。
     pub fail_update: Option<SourceError>,
     /// `Some` なら、`mark_ready` は送信（書き込みの記録）のあとでこの失敗を返す（結果不明の再現）。
-    pub fail_ready: Option<SourceError>,
+    pub ready_error: Option<SourceError>,
     pub fail_with: Option<SourceError>,
     /// 決めた書き込みだけを失敗させる。
     pub fail_writes: Vec<FakeWriteFailure>,
@@ -399,6 +447,13 @@ fn fake_pr(repo: &mut FakeQueueRepo, number: u32) -> Result<&mut FakeQueuePr, So
         .ok_or_else(|| SourceError::Failed(format!("PR #{number} がない")))
 }
 
+fn fake_label(repo: &FakeQueueRepo, label: &str) -> Result<(), SourceError> {
+    match repo.fail_label.as_deref() == Some(label) {
+        true => Err(SourceError::Refused("ラベルを変えられない".into())),
+        false => Ok(()),
+    }
+}
+
 fn fake_queue_pr(repo: &mut FakeQueueRepo, number: u32) -> Result<crate::QueuePr, SourceError> {
     let pr = fake_pr(repo, number)?;
     Ok(crate::QueuePr {
@@ -453,10 +508,34 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
         })
     }
 
+    fn all_open_prs(&self, _: &RepoRef) -> Result<Vec<crate::QueuePr>, SourceError> {
+        let mut repo = self.repo.lock().expect("偽のリポジトリのロック");
+        repo.all_open_reads += 1;
+        if let Some(error) = &repo.fail_with {
+            return Err(error.clone());
+        }
+        let open = |pr: &FakeQueuePr| {
+            matches!(pr.state, deck_api::PrState::Open | deck_api::PrState::Draft)
+        };
+        let mut numbers: Vec<u32> = repo
+            .prs
+            .iter()
+            .filter(|(_, pr)| open(pr))
+            .map(|(number, _)| *number)
+            .collect();
+        numbers.sort_unstable_by(|a, b| b.cmp(a));
+        numbers.truncate(crate::OPEN_PRS_MAX);
+        numbers
+            .into_iter()
+            .map(|number| fake_queue_pr(&mut repo, number))
+            .collect()
+    }
+
     fn review_material(
         &self,
         _: &RepoRef,
         number: u32,
+        _: &str,
     ) -> Result<crate::ReviewMaterial, SourceError> {
         self.with(|repo| {
             let pr = fake_pr(repo, number)?;
@@ -477,13 +556,22 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
     fn mark_ready(&self, _: &RepoRef, number: u32) -> Result<(), SourceError> {
         self.with(|repo| {
             repo.writes.push(format!("ready #{number}"));
+            if repo.fail_ready.contains(&number) {
+                return Err(SourceError::Failed("Ready にできない".into()));
+            }
             let pr = fake_pr(repo, number)?;
             if pr.state == deck_api::PrState::Draft {
                 pr.state = deck_api::PrState::Open;
             }
-            match &repo.fail_ready {
-                Some(error) => Err(error.clone()),
-                None => Ok(()),
+            if let Some(head) = repo.push_on_ready.take() {
+                fake_pr(repo, number)?.head_sha = head;
+            }
+            if let Some(error) = &repo.ready_error {
+                return Err(error.clone());
+            }
+            match std::mem::take(&mut repo.ready_then_fail) {
+                true => Err(SourceError::Failed("時間切れ".into())),
+                false => Ok(()),
             }
         })
     }
@@ -504,6 +592,7 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
     fn add_label(&self, _: &RepoRef, number: u32, label: &str) -> Result<(), SourceError> {
         self.with(|repo| {
             let (applied, result) = fake_write(repo, format!("label #{number} {label}"));
+            fake_label(repo, label)?;
             let pr = fake_pr(repo, number)?;
             if applied && !pr.labels.iter().any(|l| l == label) {
                 pr.labels.push(label.to_owned());
@@ -515,9 +604,11 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
     fn remove_label(&self, _: &RepoRef, number: u32, label: &str) -> Result<(), SourceError> {
         self.with(|repo| {
             let (applied, result) = fake_write(repo, format!("unlabel #{number} {label}"));
+            fake_label(repo, label)?;
             let pr = fake_pr(repo, number)?;
             if applied {
                 pr.labels.retain(|l| l != label);
+                pr.labeled_before.push(label.to_string());
             }
             result
         })
@@ -560,6 +651,9 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
                 crate::AutoMerge::Off => (false, "off"),
             };
             let (applied, result) = fake_write(repo, format!("auto-merge #{number} {word}"));
+            if let Some(error) = &repo.fail_auto_merge {
+                return Err(error.clone());
+            }
             let pr = fake_pr(repo, number)?;
             if applied {
                 pr.auto_merge = on;

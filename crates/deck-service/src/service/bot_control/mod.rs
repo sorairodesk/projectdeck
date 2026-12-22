@@ -33,4 +33,4 @@ pub use ops::BotActor;
 pub(crate) use ops::{BotRuntime, Opening};
 pub(crate) use ops::{fenced, held};
 pub use scope::PartitionRegistry;
-pub(crate) use writes::{NewIssue, Tracked, Withdraw, WriteOp, WriteTarget};
+pub(crate) use writes::{FollowUp, NewIssue, Tracked, Withdraw, WriteOp, WriteTarget};

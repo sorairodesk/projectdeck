@@ -16,7 +16,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44,
+    V41, V42, V43, V44, V45,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -36,7 +36,7 @@ pub(crate) const DECISION_EXPLANATION_VERSION: u32 = 43;
 
 /// bot の一時停止の移行（#773）の版。停止中など、この表を知らない版に開かせてはいけない間だけ、`min_reader` を
 /// この版にする（`bot_control::update_min_reader`）。
-pub(crate) const BOT_CONTROL_VERSION: u32 = 44;
+pub(crate) const BOT_CONTROL_VERSION: u32 = 45;
 
 /// 読める最も古い版を書いておく表。移行（`user_version`）とは別に持ち、版を進めない。
 /// この表を知らない版は、この表を読まずに無視する。
@@ -1077,11 +1077,17 @@ CREATE TABLE decision_answer_deliveries (
 );
 ";
 
+/// #829: 判断待ちが main・費用・権限・公開にかかわるか（`AttentionItem::high_impact`）。NULL を許す列を
+/// 足すだけで、前の版は知らずに無視し、前の版が開いた判断待ちは印なし（かかわるか分からない）になる。
+const V44: &str = "
+ALTER TABLE attention ADD COLUMN high_impact INTEGER;
+";
+
 /// #773: Bot 一時停止の永続表。表と、空を許す欄を足すだけなので、前の版でも読める。
 /// `bot_outbox` は bot の発言の順番待ちで、前の版は読まない（渡したか分からない発言を渡し直さない）。`send_queue` の
 /// `origin` は、前の版が書かないので空になる（bot のものかもしれないとして扱う）。制御状態は1行（版つきの比較更新）、
 /// 監査は足すだけ、ほかの表は ID ごとの本文（JSON）。
-const V44: &str = "
+const V45: &str = "
 CREATE TABLE bot_control (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     revision INTEGER NOT NULL,
@@ -1147,7 +1153,7 @@ CREATE TABLE bot_outbox (
 ALTER TABLE send_queue ADD COLUMN origin TEXT;
 ";
 
-/// V44 が足す表と欄。V44 へ表や欄を足すときは、ここにも足す（[`check_bot_control`] が起動時に照らす）。
+/// V45 が足す表と欄。V45 へ表や欄を足すときは、ここにも足す（[`check_bot_control`] が起動時に照らす）。
 const BOT_CONTROL_SCHEMA: &[(&str, &[&str])] = &[
     ("bot_control", &["id", "revision", "body", "updated_at"]),
     ("bot_control_audit", &["seq", "at", "body"]),
@@ -1178,14 +1184,14 @@ const BOT_CONTROL_SCHEMA: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// V44 が前からある表に足す欄。
+/// V45 が前からある表に足す欄。
 const BOT_CONTROL_COLUMN: (&str, &str) = ("send_queue", "origin");
 
-/// V44 の表と欄が、保存先の版と合っているかを確かめる。
+/// V45 の表と欄が、保存先の版と合っているかを確かめる。
 ///
-/// V44 の表は、開発中に別の版の番号（42）で作られたことがあり、中身もあとから増えた。移行は版の
-/// 番号だけを見るので、そのまま開くと表が重なるか、足した表がないまま動く。そこで、V44 より前の版
-/// なのに表がある保存先と、V44 以降なのに表か欄が欠けている保存先を、どちらも断る。
+/// V45 の表は、開発中に別の版の番号（42 と 44）で作られたことがあり、中身もあとから増えた。移行は版の
+/// 番号だけを見るので、そのまま開くと表が重なるか、足した表がないまま動く。そこで、V45 より前の版
+/// なのに表がある保存先と、V45 以降なのに表か欄が欠けている保存先を、どちらも断る。
 /// 移行と写しの前と、移行のあとに呼ぶ。
 pub(crate) fn check_bot_control(connection: &Connection) -> Result<(), StoreError> {
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -1345,7 +1351,7 @@ pub(crate) fn migrate(connection: &mut Connection, migrations: &[&str]) -> Resul
 mod tests {
     use super::*;
 
-    /// 起動時に照らす一覧が、V44 の SQL が作る表と欄に一致する（足し忘れを見つける）。
+    /// 起動時に照らす一覧が、V45 の SQL が作る表と欄に一致する（足し忘れを見つける）。
     #[test]
     fn the_bot_control_list_matches_the_migration() {
         let names = |c: &Connection, sql: &str| -> Vec<String> {
@@ -1359,7 +1365,7 @@ mod tests {
         let (table, column) = BOT_CONTROL_COLUMN;
         let columns = format!("SELECT name FROM pragma_table_info('{table}')");
         let before = names(&c, &columns);
-        c.execute_batch(V44).unwrap();
+        c.execute_batch(V45).unwrap();
         assert_eq!(
             names(&c, &columns),
             [before, vec![column.to_owned()]].concat()

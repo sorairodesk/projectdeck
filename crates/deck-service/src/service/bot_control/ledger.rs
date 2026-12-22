@@ -116,6 +116,9 @@ pub(crate) const AUTO_MERGE_OFF: &str = "auto-merge:off";
 pub(crate) const QUEUE_LABEL_OFF: &str = "queue-label:-";
 pub(crate) const AUTO_MERGE_ON: &str = "auto-merge:on";
 pub(crate) const UPDATE_BRANCH: &str = "update-branch";
+/// 引き戻した PR の印（`merge:held`）の付け外し。
+pub(crate) const HELD_LABEL_ON: &str = "held-label:+";
+pub(crate) const HELD_LABEL_OFF: &str = "held-label:-";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct IssuanceRow {
@@ -166,6 +169,10 @@ pub(crate) struct IssuanceRow {
     /// 外す操作のあと、外れているのを見た。
     #[serde(default)]
     pub gone: bool,
+    /// この操作のあとに続きがあり、まだ終えていない（[`super::FollowUp`]）。停止や再起動をまたいでも忘れない
+    /// よう、送る前に書く。
+    #[serde(default)]
+    pub follow_up: bool,
     /// `IssueCreate` の要求の番号（許した答えの判断待ちの ID）と、本文に入れた、この要求だけの目印。
     #[serde(default)]
     pub request: Option<String>,

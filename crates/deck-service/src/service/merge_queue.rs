@@ -9,7 +9,8 @@
 //!
 //! 定期の処理（[`Service::advance_merge_queue`]）は、リポジトリごとに件を PR の様子に合わせるだけにする：
 //! merge されたら merge 済み、動いているサービスの版がそれを含んだら本番に投入済み、閉じたら・ラベルが
-//! 外れたら・merge 先が変わったら外れた。GitHub に聞くのは1回の処理で開いている PR の一覧の1回と、
+//! 外れたら・merge 先が変わったら外れた。レビューを通して入れた件は、待たせる・中身の変わる push・Draft に
+//! 戻す、があれば引き戻す（[`withdraw`]）。GitHub に聞くのは1回の処理で開いている PR の一覧の1回と、
 //! 一覧にない件（merge されたか閉じた件）だけにする。
 //!
 //! GitHub の操作は時間がかかるので、`inner` のロックは持たずに行う。キューの書き込みと定期の処理は
@@ -172,10 +173,15 @@ pub struct MergeQueue {
     take_offs: Mutex<take_off::TakeOffs>,
     /// 定期の処理のこの回を始めたときの世代。書くと決めたあとに停止をまたいだら、送らない（#773）。
     permit: AtomicU64,
+    /// 引き戻したあとキューに戻し、自動マージが有効になるのを待っている PR（リポジトリと番号）と、待ち始めた
+    /// 時刻（[`withdraw`]）。
+    released: Mutex<HashMap<(String, u32), withdraw::Retry>>,
     /// テストの案の判断待ちの覚え（[`test_ideas`]）。
     test_ideas: Mutex<test_ideas::Pending>,
     /// 2人目のレビュー担当（#685）。なければ1人目だけで読む。
     second_review: Option<SecondReview>,
+    /// 外部 PR を出すために読んだ、開いている PR の一覧の覚え（[`external`]）。
+    open_lists: external::OpenLists,
 }
 
 impl MergeQueue {
@@ -199,8 +205,10 @@ impl MergeQueue {
             conflicts: Default::default(),
             take_offs: Default::default(),
             permit: Default::default(),
+            released: Default::default(),
             test_ideas: Default::default(),
             second_review: None,
+            open_lists: Default::default(),
         }
     }
 
@@ -475,7 +483,7 @@ impl Service {
         })
     }
 
-    /// 待っている件をキューから外す（PR のラベルも外す）。merge したあとの件は外せない。
+    /// 待っている件をキューから外す（PR の自動マージとラベルも外す）。merge したあとの件は外せない。
     pub fn remove_merge_queue_entry(
         &self,
         id: &MergeQueueEntryId,
@@ -494,10 +502,14 @@ impl Service {
             }
             let config = self.queue_config(&entry.project, &entry.pr)?;
             self.bot_repo_exclusion_gate(&config.repo)?;
-            self.queue()?
+            let queue = self.queue()?;
+            // ラベルを外すだけでは、有効になった GitHub の自動マージが残り、チェックが通ると merge される。
+            // これから動くワークフローも有効にしないよう、引き戻すときと同じように止める。
+            let pr = queue
                 .github
-                .remove_label(&config.repo, entry.pr.number().0, &config.label)
+                .pr(&config.repo, entry.pr.number().0)
                 .map_err(upstream)?;
+            withdraw::stop_for_user(queue, config, &pr).map_err(upstream)?;
             entry.state = MergeQueueState::Removed;
             entry.updating_from = None;
             entry.updated_at = self.clock.now();
@@ -582,8 +594,9 @@ impl Service {
         queue: &MergeQueue,
         config: &QueueRepo,
     ) -> Result<(), StoreError> {
-        report(config, self.take_off_only(queue, config))?;
-        report(config, self.review_only_repo(queue, config))
+        let mut open = take_off::OpenList::new(queue, config);
+        report(config, self.take_off_only(queue, config, &mut open))?;
+        report(config, self.review_only_repo(queue, config, &mut open))
     }
 
     /// 1つのリポジトリを進める。開いている PR の一覧を1回だけ読み、件を合わせてから、レビューを進める
@@ -610,10 +623,27 @@ impl Service {
                 lock(&queue.taken_over).insert(key);
             }
         }
+        let unfinished = self.withdraw_unfit(queue, config, &mut open)?;
+        let advanced = self.advance_open(queue, config, &mut open, &unfinished, &left);
+        // ほかの PR の失敗で途中で終わっても、止めている PR は見る。
+        self.keep_withheld(queue, config, &open)?;
+        advanced
+    }
+
+    fn advance_open(
+        &self,
+        queue: &MergeQueue,
+        config: &QueueRepo,
+        open: &mut [QueuePr],
+        unfinished: &[u32],
+        left: &HashSet<MergeQueueEntryId>,
+    ) -> Result<(), QueueError> {
         let entries = self.queue_entries()?;
-        // ラベルを付け終えていない前の版の件は、「ラベルがないので外れた」とみなさない。
+        // ラベルを付け終えていない前の版の件と、引き戻しを終えていない件は、「ラベルがないので外れた」とみなさ
+        // ない。
         let mut waiting: Vec<MergeQueueEntry> = in_repo(&entries, config)
             .filter(|e| e.state == MergeQueueState::Waiting && !left.contains(&e.id))
+            .filter(|e| !unfinished.contains(&e.pr.number().0))
             .cloned()
             .collect();
         waiting.sort_by_key(|e| e.position);
@@ -622,14 +652,15 @@ impl Service {
             self.follow(queue, config, entry, found)?;
         }
         if config.dependency_labels {
-            self.label_dependency_updates(queue, config, &open);
+            self.label_dependency_updates(queue, config, open);
         }
+        self.release_returned(queue, config, open, unfinished)?;
         if config.catch_up {
-            self.restore_resolved(queue, config, &open);
-            self.catch_up(queue, config, &open);
+            self.restore_resolved(queue, config, open);
+            self.catch_up(queue, config, open);
         }
         if config.auto_enqueue {
-            self.advance_reviews(queue, config, open)?;
+            self.advance_reviews(queue, config, open.to_vec())?;
         }
         Ok(())
     }
@@ -783,7 +814,8 @@ impl Service {
         Ok(())
     }
 
-    /// 自動でキューに入れ、入れた件を返す。調べている間に head が変わっていたら入れず、次の回にもう一度
+    /// 自動でキューに入れ、入れた件と台帳の控えを返す。件の記録は呼ぶ側がし、記録したら
+    /// [`Self::bot_issue_settle`] で追跡を終える。調べている間に head が変わっていたら入れず、次の回にもう一度
     /// 見る。
     fn auto_add(
         &self,
@@ -791,7 +823,7 @@ impl Service {
         item: &GitHubItem,
         pr: &QueuePr,
         message: String,
-    ) -> Result<Option<MergeQueueEntryId>, QueueError> {
+    ) -> Option<(MergeQueueEntry, super::bot_control::IssueTicket)> {
         let mut entry = match self.new_entry(&config.project, item, None, true) {
             Ok(entry) => entry,
             Err(error) => {
@@ -799,7 +831,7 @@ impl Service {
                     "deck-service: マージキュー {}/{} の #{} を自動で入れられなかった: {}",
                     config.repo.owner, config.repo.name, pr.number, error.message
                 );
-                return Ok(None);
+                return None;
             }
         };
         if entry.head_sha != pr.head_sha {
@@ -807,24 +839,21 @@ impl Service {
                 "deck-service: マージキュー {}/{} の #{} は調べている間に push があったので、次の回に見直す",
                 config.repo.owner, config.repo.name, pr.number
             );
-            return Ok(None);
+            return None;
         }
         entry.message = Some(message);
         // ラベルを付ける直前に、停止のフェンス・保護範囲を台帳の取引の内側で再照合する（#773）。
         // 停止が先なら送らず、次の回に見直す。
-        let ticket = match self.hand_over_tracked(&mut entry) {
-            Ok(ticket) => ticket,
+        match self.hand_over_tracked(&mut entry) {
+            Ok(ticket) => Some((entry, ticket)),
             Err(error) => {
                 eprintln!(
                     "deck-service: マージキュー {}/{} の #{} に Actions のラベルを付けられなかった: {}",
                     config.repo.owner, config.repo.name, pr.number, error.message
                 );
-                return Ok(None);
+                None
             }
-        };
-        self.save_entry(&entry)?;
-        self.bot_issue_settle(&ticket);
-        Ok(Some(entry.id))
+        }
     }
 
     /// merge 済みの件のうち、動いているサービスの版が merge のコミットを含むようになったものを「本番に
@@ -977,6 +1006,7 @@ fn report(config: &QueueRepo, result: Result<(), QueueError>) -> Result<(), Stor
 }
 
 /// 定期の処理の失敗。GitHub の失敗は次の回にやり直す。
+#[derive(Debug)]
 enum QueueError {
     Store(StoreError),
     Source(SourceError),
@@ -1000,6 +1030,7 @@ mod catch_up;
 mod conflicts;
 mod deps;
 mod done_checks;
+mod external;
 mod gate;
 mod incidents;
 pub(super) use gate::adopted as adopted_column;
@@ -1015,6 +1046,7 @@ mod rules;
 mod take_off;
 mod test_ideas;
 mod test_map;
+mod withdraw;
 pub(super) use review::{card_badge as review_badge, visible_reviews};
 #[cfg(test)]
 mod tests;

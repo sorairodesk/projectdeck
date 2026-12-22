@@ -13,6 +13,7 @@ use deck_api::{
 
 use crate::cards::clock;
 use crate::route;
+use crate::sort::SmallSort;
 
 /// 木の深さの上限。これより深い呼び出しは、この深さで字下げをやめる（表示が横に流れないように）。
 const MAX_DEPTH: usize = 6;
@@ -115,9 +116,9 @@ pub fn turns(
         }
     }
     for list in children.values_mut() {
-        list.sort_by_key(|s| s.started_ms);
+        list.small_sort_by_key(|s| s.started_ms);
     }
-    roots.sort_by_key(|s| s.started_ms);
+    roots.small_sort_by_key(|s| s.started_ms);
     roots
         .into_iter()
         .rev()

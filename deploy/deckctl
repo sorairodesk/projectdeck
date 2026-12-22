@@ -17,7 +17,7 @@
 # 仕組みと決まりは docs/release-switch.md と docs/data-compat.md、AI の構成は docs/agent-config.md。
 #
 # 置き場所（DECK_HOME、既定 ~/.local/share/projectdeck-deploy）:
-#   config.json             本番の設定（bind・web_dir・cloud_mcp.bind は版ごとに上書きする）
+#   config.json             本番の設定（bind・web_dir・cloud_mcp.bind・preview.bind は版ごとに上書きする）
 #   entry.json              入口（deck-entry）の設定
 #   active.json             今の版と中継先。入口が接続ごとに読む
 #   previous                1つ前の版の名前
@@ -31,6 +31,7 @@
 # 環境変数:
 #   DECK_SYSTEMCTL   サービスを動かす命令（既定 "systemctl --user"）
 #   DECK_SLOT_A=18781,18782  DECK_SLOT_B=18791,18792  DECK_CHECK=18771,18772  枠ごとの API とクラウドのポート
+#                    （3つ目にプレビューの入口のポートを書ける。省くとクラウドのポートの次）
 #   DECK_TOKEN_FILE  起動確認で API に送るトークンのファイル（省くと本番の設定の api_token_file）
 #   DECK_HEALTH_SECS 起動確認を待つ秒数（既定 60）
 #   DECK_SOURCE_REPO install で release.json に書く、版を作ったソースのリポジトリ（owner/name）。
@@ -92,7 +93,9 @@ PY
 }
 
 # 設定（本番の設定か、その版が前に使った設定）から版の設定を作る。待ち受けはこのPCの中（loopback）の
-# 枠のポートだけにし、外からは入口（deck-entry）を通す。
+# 枠のポートだけにし、外からは入口（deck-entry）を通す。プレビューの入口（preview）は PREVIEW_PORT で待ち受け、
+# ブラウザから見えるポートを書いていなければ、元の設定の bind のポート（入口が待ち受ける所）を書き足す。
+# PREVIEW_PORT が空なら、この欄を知らない版なので外す（知らない欄があると起動しない）。
 make_config() { # <元の設定> <出力> <API のポート> <クラウドのポート> <web_dir> [<data_dir>]
     python3 -I - "$@" <<'PY'
 import json, os, sys
@@ -103,6 +106,13 @@ if web:
     config["web_dir"] = web
 if config.get("cloud_mcp"):
     config["cloud_mcp"]["bind"] = f"127.0.0.1:{cloud}"
+preview = config.get("preview")
+if preview and not os.environ.get("PREVIEW_PORT"):
+    del config["preview"]
+elif preview:
+    if not preview.get("public_port") and not preview.get("public_origin"):
+        preview["public_port"] = int(preview["bind"].rsplit(":", 1)[1])
+    preview["bind"] = "127.0.0.1:" + os.environ["PREVIEW_PORT"]
 if rest and rest[0]:
     config["data_dir"] = rest[0]
 # 版は入口（deck-entry）の後ろで動くので、Tailscale Serve の見出しは入口の PROXY の行がある接続だけで
@@ -136,6 +146,28 @@ except BaseException:
         pass
     raise
 PY
+}
+
+# 枠のポート（API、クラウド、プレビューの入口）を、空白で分けて出す。
+slot_ports() { # <DECK_SLOT_A などの値>
+    local api cloud preview
+    IFS=, read -r api cloud preview <<<"$1"
+    printf '%s %s %s' "$api" "$cloud" "${preview:-$((cloud + 1))}"
+}
+
+# 版がプレビューの入口（config.json の preview、#102）を知っていれば、そのポートを返す。知らない版の
+# 設定からは欄を外すので、設定に書いてあれば知らせる。
+preview_port() { # <版の deck-service> <元の設定> <ポート> <API のポート> <クラウドのポート>
+    local out
+    out="$("$1" --features 2>/dev/null)" || out=""
+    if grep -qx 'preview-v1' <<<"$out"; then
+        if [ -n "$(config_field "$2" preview.bind)" ] && { [ "$3" = "$4" ] || [ "$3" = "$5" ]; }; then
+            die "プレビューの入口のポート $3 が、同じ枠の API かクラウドのポートと重なる（DECK_SLOT_A・DECK_SLOT_B・DECK_CHECK の3つ目に別のポートを書く）"
+        fi
+        printf '%s' "$3"
+    elif [ -n "$(config_field "$2" preview.bind)" ]; then
+        say "注意: この版はプレビューの入口（preview）を知らないので、版の設定から外す" >&2
+    fi
 }
 
 # 入口（deck-entry）が loopback の外（tailnet など）で API を待ち受けるのに、版の設定に api_token_file が
@@ -303,11 +335,13 @@ active_target() { # <名前>  今の版の中継先（host:port）。PROXY の�
 
 # <PROXY の行: 1 か 0> が 1 なら、api の中継先を proxy_targets に書き、入口に中継の初めに PROXY の行を
 # 送らせる（#148。check_entry_tailscale）。cloud へは送らない。
-write_active() { # <版> <枠> <API のポート> <クラウドのポート> <前の版> <PROXY の行: 1 か 0>
+write_active() { # <版> <枠> <API のポート> <クラウドのポート> <前の版> <PROXY の行: 1 か 0> <プレビューの入口のポートか空>
     if ! python3 -I - "$DECK_HOME/active.json" "$@" <<'PY'
 import datetime, json, os, sys
-out, version, slot, api, cloud, previous, proxy = sys.argv[1:]
+out, version, slot, api, cloud, previous, proxy, preview = sys.argv[1:]
 targets = {"api": f"127.0.0.1:{api}", "cloud": f"127.0.0.1:{cloud}"}
+if preview:
+    targets["preview"] = f"127.0.0.1:{preview}"
 active = {
     "version": version,
     "slot": slot,
@@ -450,7 +484,7 @@ PY
 
 cmd_preflight() {
     [ $# -eq 1 ] || die "使い方: deckctl preflight <版>"
-    local version="$1" rel data db snap api cloud pid ok=0
+    local version="$1" rel data db snap api cloud preview pid ok=0
     check_version_name "$version"
     rel="$(release_dir "$version")"
     [ -x "$rel/bin/deck-service" ] || die "版がない: $rel"
@@ -459,6 +493,8 @@ cmd_preflight() {
     mkdir -p "$DECK_HOME/preflight"
     check_entry_token "$(base_config)"
     check_entry_tailscale "$(base_config)" "$rel"
+    read -r api cloud preview <<<"$(slot_ports "$CHECK")"
+    preview="$(preview_port "$rel/bin/deck-service" "$(base_config)" "$preview" "$api" "$cloud")" || exit 1
     snap="$(mktemp -d "$DECK_HOME/preflight/$version.XXXXXX")"
     # data_dir になるので、本番と同じく持ち主だけが入れるように作る（起動前の検査が注意を出さないように）。
     mkdir -p -m 700 "$snap/data"
@@ -481,8 +517,7 @@ cmd_preflight() {
         done
         if [ "$skip" = 0 ]; then cp -a "$entry" "$snap/data/"; fi
     done
-    IFS=, read -r api cloud <<<"$CHECK"
-    make_config "$(base_config)" "$snap/config.json" "$api" "$cloud" "$rel/site" "$snap/data"
+    PREVIEW_PORT="$preview" make_config "$(base_config)" "$snap/config.json" "$api" "$cloud" "$rel/site" "$snap/data"
     say "待機の起動で確かめる（127.0.0.1:$api）"
     "$rel/bin/deck-service" --standby "$snap/config.json" >"$snap/service.log" 2>&1 &
     pid=$!
@@ -539,7 +574,7 @@ SWITCH_NEW=""
 SWITCH_DB=""
 # 前の版を止めたときの、保存先を読める最も古い版。前の版はこれで動いていたので、ここまでは読める。
 SWITCH_FLOOR=""
-# 新しい版の枠・ポート・PROXY の行（write_active に渡す）。
+# 新しい版の枠・ポート・PROXY の行・プレビューの入口のポート（write_active に渡す）。
 SWITCH_PLACE=()
 recover() {
     local status=$?
@@ -584,11 +619,11 @@ recover_with_new() {
 }
 
 # 起こした版の起動確認と、入口の向け直し。
-finish_switch() { # <版> <前の版> <枠> <API のポート> <クラウドのポート> <PROXY の行: 1 か 0>
-    local version="$1" previous="$2" slot="$3" api="$4" cloud="$5" proxy="$6"
+finish_switch() { # <版> <前の版> <枠> <API のポート> <クラウドのポート> <PROXY の行: 1 か 0> <プレビューの入口のポートか空>
+    local version="$1" previous="$2" slot="$3" api="$4" cloud="$5" proxy="$6" preview="$7"
     wait_healthy "127.0.0.1:$api" "$(cloud_target "$(release_dir "$version")/config.json" "$cloud")" "$(has_web "$version")" ||
         return 1
-    write_active "$version" "$slot" "$api" "$cloud" "$previous" "$proxy"
+    write_active "$version" "$slot" "$api" "$cloud" "$previous" "$proxy" "$preview"
 }
 
 # 次に PC を起動したときに動く版を向け直す。
@@ -640,7 +675,7 @@ cmd_switch() {
         shift
     done
     [ $# -eq 1 ] || die "使い方: deckctl switch [--no-drain] [--force] <版>"
-    local version="$1" rel current slot ports api cloud data db before="" started snapshot
+    local version="$1" rel current slot ports api cloud preview data db before="" started snapshot
     check_version_name "$version"
     rel="$(release_dir "$version")"
     [ -x "$rel/bin/deck-service" ] || die "版がない: $rel"
@@ -696,7 +731,7 @@ cmd_switch() {
     [ "$current" = "$version" ] && { say "もう $version で動いている"; return 0; }
     # 今の版がいない枠を使う。
     if [ "$(active_field slot)" = a ]; then slot=b; ports="$SLOT_B"; else slot=a; ports="$SLOT_A"; fi
-    IFS=, read -r api cloud <<<"$ports"
+    read -r api cloud preview <<<"$(slot_ports "$ports")"
     # ドレインとロックを待っている間に変わっていないか。
     check_store "$version" "$current" "$db"
     # 本番に手を入れる前に、入口の待ち受けとトークンを確かめる。戻すときは止めずに注意だけ出す。
@@ -707,10 +742,13 @@ cmd_switch() {
         check_entry_token "$source"
         check_entry_tailscale "$source" "$rel"
     fi
-    TAILSCALE_OFF="$TAILSCALE_OFF" make_config "$source" "$rel/config.json" "$api" "$cloud" "$rel/site"
+    preview="$(preview_port "$rel/bin/deck-service" "$source" "$preview" "$api" "$cloud")" || exit 1
+    TAILSCALE_OFF="$TAILSCALE_OFF" PREVIEW_PORT="$preview" make_config "$source" "$rel/config.json" "$api" "$cloud" "$rel/site"
     # 見出しを使う版へは、入口に PROXY の行を送らせる（入口と版が扱えることは上で確かめた）。
     local proxy=0
     if [ -n "$(tailscale_enabled "$rel/config.json")" ]; then proxy=1; fi
+    # 入口が中継するのは、設定で使うときだけ。
+    if [ -z "$(config_field "$rel/config.json" preview.bind)" ]; then preview=""; fi
     if [ -f "$db" ]; then
         before="$(schema_of "$db")"
         snapshot="$("$rel/bin/deck-store-admin" backup "$db" "$DECK_HOME/backups")" ||
@@ -722,7 +760,7 @@ cmd_switch() {
     started=$SECONDS
     SWITCH_DB="$db"
     SWITCH_FLOOR="$STORE_FLOOR"
-    SWITCH_PLACE=("$slot" "$api" "$cloud" "$proxy")
+    SWITCH_PLACE=("$slot" "$api" "$cloud" "$proxy" "$preview")
     trap recover EXIT INT TERM HUP
     SWITCH_NEW="$version"
     if [ -n "$current" ]; then
@@ -1574,14 +1612,17 @@ PY
 # ハーネスを確かめる deck-service（DECK_AGENT_SERVICE か、今の版のもの）。ハーネスを読めない（--features に
 # harness-v1 がない）版しかなければ失敗にする。
 agent_harness_checker() {
-    local service="${DECK_AGENT_SERVICE:-}" version
+    local service="${DECK_AGENT_SERVICE:-}" version features
     if [ -z "$service" ]; then
         version="$(active_field version)"
         [ -n "$version" ] || return 1
         service="$(release_dir "$version")/bin/deck-service"
     fi
     [ -x "$service" ] || return 1
-    "$service" --features 2>/dev/null 7>&- 8>&- 9>&- | grep -qx 'harness-v1' || return 1
+    # 出力を全部受け取ってから探す。`| grep -q` だと、見つけた grep が先に終わって書き手が落ち（pipefail）、
+    # harness-v1 があるのに、ときどき「ない」になる。
+    features="$("$service" --features 2>/dev/null 7>&- 8>&- 9>&-)" || return 1
+    grep -qx 'harness-v1' <<<"$features" || return 1
     printf '%s\n' "$service"
 }
 

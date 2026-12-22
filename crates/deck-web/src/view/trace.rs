@@ -7,13 +7,13 @@ use std::collections::HashMap;
 
 use deck_api::{ProjectId, SessionId, StateSnapshot, TraceList};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::browser;
 use crate::client;
 use crate::subagents::{self, AgentNode};
 use crate::trace::{self, SpanFilter, SpanRow, TraceRow, TurnView};
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
 
 /// 1回に読むターンの数。
@@ -57,12 +57,12 @@ pub fn SessionTraceView(
             loading.try_set(false);
         });
     };
-    Effect::new(move |_| {
+    effect(move |_| {
         if shown.get() {
             load();
         }
     });
-    let turns = Memo::new(move |_| {
+    let turns = memo(move |_| {
         list.with(|l| {
             l.as_ref().map(|l| {
                 trace::turns(
@@ -75,7 +75,7 @@ pub fn SessionTraceView(
             })
         })
     });
-    let agents = Memo::new(move |_| {
+    let agents = memo(move |_| {
         let labels = labels.map(|l| l.get()).unwrap_or_default();
         list.with(|l| {
             l.as_ref()
@@ -91,9 +91,8 @@ pub fn SessionTraceView(
         })
     });
     // 金額の説明は、金額が届いたとき（前の版のサービスでないとき）だけ出す。
-    let has_costs = Memo::new(move |_| {
-        list.with(|l| l.as_ref().is_some_and(|l| l.llm_cost_micro_usd.is_some()))
-    });
+    let has_costs =
+        memo(move |_| list.with(|l| l.as_ref().is_some_and(|l| l.llm_cost_micro_usd.is_some())));
     view! {
         <div class="trace-view" data-ui="session-trace">
             <div class="trace-head">
@@ -101,7 +100,7 @@ pub fn SessionTraceView(
                     "ターンごとに、LLM の呼び出しとツールの実行を、かかった長さの横棒で並べます。サブエージェントの呼び出しは、呼んだツールの下に出ます。権限の確認で待った分は、棒の中の薄い部分です。Claude Code から細かい記録が届いた呼び出しには、最初の応答までの時間、再試行の回数、失敗の種類、待ちと実際に動いた長さの内訳も出します。"
                     {move || has_costs.get().then_some(COST_HINT)}
                 </p>
-                <button type="button" disabled=move || loading.get() on:click=move |_| load()>
+                <button type="button" disabled=move || loading.get() on:click=click_fn(move |_| load())>
                     "取り直す"
                 </button>
             </div>
@@ -264,14 +263,14 @@ pub fn SlowCallsView(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView
             }
         });
     };
-    Effect::new(move |_| {
+    effect(move |_| {
         filter.track();
         project.track();
         if open.get() {
             load();
         }
     });
-    let projects = Memo::new(move |_| {
+    let projects = memo(move |_| {
         snapshot.with(|s| {
             s.as_ref()
                 .map(|s| {
@@ -283,7 +282,7 @@ pub fn SlowCallsView(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView
                 .unwrap_or_default()
         })
     });
-    let rows = Memo::new(move |_| {
+    let rows = memo(move |_| {
         list.with(|l| {
             l.as_ref().map(|l| {
                 snapshot.with(|s| {
@@ -329,7 +328,7 @@ pub fn SlowCallsView(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView
                                     class="tab"
                                     class:on=move || filter.get() == f
                                     aria-pressed=move || (filter.get() == f).to_string()
-                                    on:click=move |_| filter.set(f)
+                                    on:click=click_fn(move |_| filter.set(f))
                                 >
                                     {f.label()}
                                 </button>
@@ -338,7 +337,7 @@ pub fn SlowCallsView(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView
                     </div>
                     <label class="slow-calls-project">
                         "企画"
-                        <select on:change=on_project>
+                        <select on:change=change_fn(on_project)>
                             <option value="" selected=move || project.with(Option::is_none)>"すべて"</option>
                             {move || projects
                                 .get()

@@ -4,12 +4,12 @@
 
 use deck_api::{SearchQueryCount, SearchStats};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::base::ClientError;
 use crate::client;
 use crate::search_stats::{self, SurfaceRow, Trend};
 use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle};
+use crate::view::small::{change_fn, click_fn, effect, spawn_local};
 
 /// 直近の集計と、2倍の日数の集計。
 type Pair = (SearchStats, SearchStats);
@@ -23,7 +23,7 @@ pub fn SearchStatsPage() -> impl IntoView {
     let again = RwSignal::new(0_u32);
     let latest = StoredValue::new(0_u64);
 
-    Effect::new(move |_| {
+    effect(move |_| {
         again.track();
         let days = days.get();
         let id = latest.get_value() + 1;
@@ -58,11 +58,11 @@ pub fn SearchStatsPage() -> impl IntoView {
                     <select
                         aria-label="比べる日数"
                         prop:value=move || days.get().to_string()
-                        on:change=move |ev| {
+                        on:change=change_fn(move |ev| {
                             if let Ok(value) = event_target_value(&ev).parse() {
                                 days.set(value);
                             }
-                        }
+                        })
                     >
                         {search_stats::DAY_CHOICES
                             .into_iter()
@@ -71,7 +71,7 @@ pub fn SearchStatsPage() -> impl IntoView {
                             })
                             .collect_view()}
                     </select>
-                    <button type="button" class="button" disabled=move || loading.get() on:click=move |_| again.update(|n| *n += 1)>"読み直す"</button>
+                    <button type="button" class="button" disabled=move || loading.get() on:click=click_fn(move |_| again.update(|n| *n += 1))>"読み直す"</button>
                 </span>
             </PageHead>
             <p class="hint">

@@ -11,8 +11,8 @@ use deck_store::{BotControlCommit, BotControlStore, BotTable, boot_id};
 
 use crate::common::*;
 
-/// 停止の表を足した版（移行 V44）。
-const BOT_TABLES: u32 = 44;
+/// 停止の表を足した版（移行 V45）。
+const BOT_TABLES: u32 = 45;
 
 /// 起動ごとに作る偽のホスト。前の Service のプロセスと cgroup の見え方を、試験の途中で変えられる。
 struct Host {

@@ -15,6 +15,7 @@ use crate::client;
 use crate::overnight::{self, DEFAULT_CLOCK, SummaryRow, SummarySection, SummaryView};
 use crate::view::load::load;
 use crate::view::minute;
+use crate::view::small::{Show, change_fn, click_fn, effect, memo};
 use crate::view::time::{self, local_time, utc_offset_secs};
 
 /// サービスに聞き直す間隔。ほかの端末で切り替えたときにも追いつく。
@@ -157,7 +158,7 @@ pub fn OvernightButton() -> impl IntoView {
                 aria-label=title
                 aria-expanded=move || open.get().to_string()
                 aria-controls="overnight-panel"
-                on:click=move |_| open.update(|o| *o = !*o)
+                on:click=click_fn(move |_| open.update(|o| *o = !*o))
                 data-ui="overnight-button"
             >
                 {moon_icon()}
@@ -223,7 +224,7 @@ fn OvernightPanel(
                 <input
                     type="time"
                     prop:value=move || clock.get()
-                    on:input=move |ev| clock.set(event_target_value(&ev))
+                    on:input=change_fn(move |ev| clock.set(event_target_value(&ev)))
                     data-ui="overnight-clock"
                 />
             </label>
@@ -241,7 +242,7 @@ fn OvernightPanel(
                     type="button"
                     class="primary"
                     disabled=move || state.sending.get() || picked().is_none()
-                    on:click=move |_| send()
+                    on:click=click_fn(move |_| send())
                     data-ui="overnight-on"
                 >
                     {move || if on() { "時刻を変える" } else { "ON にする" }}
@@ -250,13 +251,13 @@ fn OvernightPanel(
                     <button
                         type="button"
                         disabled=move || state.sending.get()
-                        on:click=move |_| state.set(None)
+                        on:click=click_fn(move |_| state.set(None))
                         data-ui="overnight-off"
                     >
                         "いま終える"
                     </button>
                 </Show>
-                <button type="button" on:click=move |_| close.run(())>
+                <button type="button" on:click=click_fn(move |_| close.run(()))>
                     "閉じる"
                 </button>
             </div>
@@ -280,7 +281,7 @@ fn MorningSummary(
     open: RwSignal<bool>,
 ) -> impl IntoView {
     let shown = RwSignal::new(false);
-    let night = Memo::new(move |_| state.last_night(now.get()));
+    let night = memo(move |_| state.last_night(now.get()));
     // 状態をまだ聞けていない間は、夜がなかったとは言わない。
     let known = move || state.mode.with(Option::is_some);
     view! {
@@ -299,7 +300,7 @@ fn MorningSummary(
                         class="overnight-morning-toggle"
                         aria-expanded=move || shown.get().to_string()
                         aria-controls="overnight-summary"
-                        on:click=move |_| shown.update(|s| *s = !*s)
+                        on:click=click_fn(move |_| shown.update(|s| *s = !*s))
                         data-ui="overnight-summary-toggle"
                     >
                         "朝のまとめ"
@@ -327,7 +328,7 @@ fn SummaryBody(
     });
     // 取れたまとめが画面の思う夜と違えば、状態から聞き直す（聞き直すと、まとめも取り直す）。待つのは1本だけ。
     let waiting = StoredValue::new(false);
-    Effect::new(move |_| {
+    effect(move |_| {
         let behind = loaded.data.with(|d| {
             d.as_ref()
                 .is_some_and(|d| d.as_ref().map(|d| d.night) != night.get_untracked())
@@ -347,7 +348,7 @@ fn SummaryBody(
         });
     });
     // 中身が変わったときだけ描き直す（取り直しのたびに、中の焦点が消えないように）。
-    let view = Memo::new(move |_| {
+    let view = memo(move |_| {
         loaded.data.with(|d| {
             d.as_ref()
                 .map(|d| overnight::summary_view(d.as_ref(), now.get()))
@@ -418,7 +419,7 @@ fn row_view(row: SummaryRow, open: RwSignal<bool>) -> impl IntoView {
     };
     let ask = match href {
         Some(href) => view! {
-            <a class="overnight-ask" href=href on:click=move |_| open.set(false)>{ask}</a>
+            <a class="overnight-ask" href=href on:click=click_fn(move |_| open.set(false))>{ask}</a>
         }
         .into_any(),
         None => view! { <span class="overnight-ask">{ask}</span> }.into_any(),
@@ -466,7 +467,7 @@ pub fn OvernightBand() -> impl IntoView {
                             type="button"
                             class="notice-action"
                             disabled=move || state.sending.get()
-                            on:click=move |_| state.set(None)
+                            on:click=click_fn(move |_| state.set(None))
                             data-ui="overnight-band-off"
                         >
                             "いま終える"

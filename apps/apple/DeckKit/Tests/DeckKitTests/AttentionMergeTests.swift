@@ -15,18 +15,18 @@ final class AttentionMergeTests: XCTestCase {
             id: id, kind: kind, status: .open, ask: ask, options: options, multi_select: false, recommended: nil,
             work: nil, session: nil, permission: nil, answer: nil, created_at: base.addingTimeInterval(created),
             resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil,
-            risk: nil, by_policy: nil, reversal: nil, display: nil)
+            risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: nil)
     }
 
     private func permission(_ id: String, _ created: TimeInterval, _ tool: String, _ input: String) -> AttentionItem {
         let request = PermissionRequest(
             request_id: "r-\(id)", tool_name: tool, tool_use_id: nil, block_id: nil, input_preview: input,
-            truncation: nil, blocked_path: nil)
+            truncation: nil, blocked_path: nil, approval: nil)
         return AttentionItem(
             id: id, kind: .permission, status: .open, ask: "\(tool) を使ってよいか", options: [], multi_select: false,
             recommended: nil, work: nil, session: nil, permission: request, answer: nil,
             created_at: base.addingTimeInterval(created), resolved_at: nil, deadline: nil, on_timeout: nil,
-            premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil)
+            premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: nil)
     }
 
     private func choice(_ indexes: [UInt32]) -> AttentionAnswer {
@@ -63,6 +63,14 @@ final class AttentionMergeTests: XCTestCase {
         let a = item("a", 1, .question, "API のベース URL は何にしますか？", [])
         let b = item("b", 2, .question, "API のベース URL を何にしますか", [])
         XCTAssertEqual(AttentionMerge.groups([a, b]).first?.reason, "問いがよく似ている")
+    }
+
+    func testAnswerConflictsNeverMerge() {
+        let ask = "似た質問に、違う答えが出ています。どちらにそろえますか。"
+        let options = ["前の答え「はい」にそろえる", "後の答え「いいえ」にそろえる", "別の問いなのでこのまま"]
+        let a = item("answer-conflict:dot-ask:p:1", 1, .decision, ask, options)
+        let b = item("answer-conflict:dot-ask:p:2", 2, .decision, ask, options)
+        XCTAssertTrue(AttentionMerge.groups([a, b]).isEmpty)
     }
 
     func testDifferentKindsNeverMerge() {
@@ -106,7 +114,7 @@ final class AttentionMergeTests: XCTestCase {
             id: "m", kind: .decision, status: .open, ask: b.ask, options: b.options, multi_select: true,
             recommended: nil, work: nil, session: nil, permission: nil, answer: nil, created_at: b.created_at,
             resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil,
-            risk: nil, by_policy: nil, reversal: nil, display: nil)
+            risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: nil)
         XCTAssertEqual(AttentionMerge.canSendTogether(a, multi), "選択肢が違う")
         let open = item("d", 4, .question, "設定は？", [])
         XCTAssertEqual(AttentionMerge.canSendTogether(open, open), "選択肢のない問い")
@@ -149,7 +157,7 @@ final class AttentionMergeTests: XCTestCase {
             id: id, kind: .decision, status: .answered, ask: ask, options: ["YAML", "TOML"], multi_select: false,
             recommended: nil, work: nil, session: nil, permission: nil, answer: nil, created_at: base,
             resolved_at: base.addingTimeInterval(resolved), deadline: nil, on_timeout: nil, premise: nil,
-            replaces: nil, resolution: nil, risk: nil, by_policy: byPolicy, reversal: nil,
+            replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: byPolicy, reversal: nil,
             display: AttentionDisplay(
                 kind_label: "判断", title: ask, recommendation: nil, permission_input: nil, answer_summary: answered,
                 can_remember: false, one_tap: false, can_edit: false, impact: nil, missing: [],

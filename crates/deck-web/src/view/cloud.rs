@@ -6,12 +6,12 @@
 
 use deck_api::{StateSnapshot, TrackId};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::cloud::{CloudReads, board_line, markable, token_line};
 use crate::view::load::load;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{For, Show, change_fn, click_fn, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
 
 #[component]
@@ -135,7 +135,7 @@ pub fn CloudMenu(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
                 <h2>"クラウド接続"</h2>
                 <p class="weak">{move || cloud.data.with(|s| s.as_ref().map(|s| token_line(s, now(), utc_offset_secs())))}</p>
                 <p class="menu-line">
-                    <button type="button" disabled=move || busy.get() on:click=new_token>
+                    <button type="button" disabled=move || busy.get() on:click=click_fn(new_token)>
                         {move || if cloud.data.with(|s| s.as_ref().and_then(|s| s.token.as_ref()).is_some_and(|t| t.set)) {
                             "作り直す"
                         } else {
@@ -143,7 +143,7 @@ pub fn CloudMenu(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
                         }}
                     </button>
                     <Show when=move || cloud.data.with(|s| s.as_ref().and_then(|s| s.token.as_ref()).is_some_and(|t| t.set))>
-                        <button type="button" disabled=move || busy.get() on:click=revoke>"取り消す"</button>
+                        <button type="button" disabled=move || busy.get() on:click=click_fn(revoke)>"取り消す"</button>
                     </Show>
                 </p>
                 <Show when=move || cloud.data.with(|s| s.as_ref().and_then(|s| s.token.as_ref()).is_some_and(|t| t.set))>
@@ -175,21 +175,21 @@ pub fn CloudMenu(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
                             <p class="menu-line">
                                 <span>{title}</span>
                                 {(!entry.open).then(|| view! { <span class="weak">"Done かしまったので読めない"</span> })}
-                                <button type="button" disabled=move || busy.get() on:click=move |_| clear(remove_id.clone())>"外す"</button>
+                                <button type="button" disabled=move || busy.get() on:click=click_fn(move |_| clear(remove_id.clone()))>"外す"</button>
                             </p>
                             <label class="check">
                                 <input type="checkbox" prop:checked=reads.work
-                                    on:change=toggle(|r, on| r.work = on) />
+                                    on:change=change_fn(toggle(|r, on| r.work = on)) />
                                 "Issue と PR"
                             </label>
                             <label class="check">
                                 <input type="checkbox" prop:checked=reads.track_docs
-                                    on:change=toggle(|r, on| r.track_docs = on) />
+                                    on:change=change_fn(toggle(|r, on| r.track_docs = on)) />
                                 "Track の書類"
                             </label>
                             <label class="check">
                                 <input type="checkbox" prop:checked=reads.project_docs
-                                    on:change=toggle(|r, on| r.project_docs = on) />
+                                    on:change=change_fn(toggle(|r, on| r.project_docs = on)) />
                                 "企画の書類すべて"
                             </label>
                         }
@@ -199,7 +199,7 @@ pub fn CloudMenu(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
                     <select
                         aria-label="クラウドで動かす Track"
                         prop:value=move || picked.get()
-                        on:change=move |ev| picked.set(event_target_value(&ev))
+                        on:change=change_fn(move |ev| picked.set(event_target_value(&ev)))
                     >
                         <option value="">"Track を選ぶ"</option>
                         <For
@@ -208,18 +208,18 @@ pub fn CloudMenu(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
                             children=|(id, title)| view! { <option value=id.0>{title}</option> }
                         />
                     </select>
-                    <button type="button" disabled=move || busy.get() || picked.get().is_empty() on:click=mark>"クラウドで動かす"</button>
+                    <button type="button" disabled=move || busy.get() || picked.get().is_empty() on:click=click_fn(mark)>"クラウドで動かす"</button>
                 </p>
                 <p class="hint">"印を付けた Track だけを、クラウドのエージェントが読み書きできる"</p>
                 <Show when=move || cloud.data.with(|s| s.as_ref().is_some_and(|s| s.board_enabled()))>
                     <h3>"Muse の掲示板"</h3>
                     <p class="weak">{move || cloud.data.with(|s| s.as_ref().and_then(|s| s.board.as_ref()).map(|b| board_line(b, now(), utc_offset_secs())))}</p>
                     <p class="menu-line">
-                        <button type="button" disabled=move || busy.get() on:click=new_board_token>
+                        <button type="button" disabled=move || busy.get() on:click=click_fn(new_board_token)>
                             {move || if board_set() { "作り直す" } else { "掲示板のトークンを作る" }}
                         </button>
                         <Show when=board_set>
-                            <button type="button" disabled=move || busy.get() on:click=revoke_board>"取り消す"</button>
+                            <button type="button" disabled=move || busy.get() on:click=click_fn(revoke_board)>"取り消す"</button>
                         </Show>
                     </p>
                     {move || fresh_board.get().map(|token| view! {

@@ -756,6 +756,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "jsonschema",
+ "pulldown-cmark",
  "schemars",
  "serde",
  "serde_json",
@@ -819,6 +820,9 @@ dependencies = [
  "deck-store",
  "flate2",
  "http-body-util",
+ "httparse",
+ "hyper",
+ "hyper-util",
  "image",
  "rusqlite",
  "rustix 1.1.6",

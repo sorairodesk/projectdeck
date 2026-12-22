@@ -23,6 +23,7 @@ pub(super) fn dispatch(
             let Some(principal) = authenticated.filter(|_| !mod_origin_only) else {
                 return Err(ApiError {
                     hint: None,
+                    approval_kind: None,
                     kind: ApiErrorKind::Forbidden,
                     message: "bot の停止・再開は、トークンなどで認証した Deck の所有者だけができる"
                         .into(),
