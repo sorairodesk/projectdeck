@@ -466,6 +466,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     )?;
     // 作業セッションを許可待ちで止めずに進める企画（docs/work-autonomy.md）。
     service.enable_work_autonomy(work_autonomy)?;
+    // 企画のアイコンの提案（#169）。モデルは Idea の下書きと同じ、会話用の既定にする。
+    service.enable_icon_suggest(deck_service::IconSuggest::system(
+        &settings.data_dir,
+        config.default_models().chat,
+        gh_accounts.clone(),
+    ))?;
     // CI の直しの止めどころ。落ちた検査の名前は owner ごとのアカウントの gh で読む。
     service.enable_fix_loop(deck_service::FixLoop {
         settings: config.fix_loop_settings(),
