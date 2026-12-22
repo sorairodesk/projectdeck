@@ -65,6 +65,14 @@ final class AttentionMergeTests: XCTestCase {
         XCTAssertEqual(AttentionMerge.groups([a, b]).first?.reason, "問いがよく似ている")
     }
 
+    func testAnswerConflictsNeverMerge() {
+        let ask = "似た質問に、違う答えが出ています。どちらにそろえますか。"
+        let options = ["前の答え「はい」にそろえる", "後の答え「いいえ」にそろえる", "別の問いなのでこのまま"]
+        let a = item("answer-conflict:dot-ask:p:1", 1, .decision, ask, options)
+        let b = item("answer-conflict:dot-ask:p:2", 2, .decision, ask, options)
+        XCTAssertTrue(AttentionMerge.groups([a, b]).isEmpty)
+    }
+
     func testDifferentKindsNeverMerge() {
         let a = item("a", 1, .question, "API のベース URL は何にしますか？", [])
         let b = item("b", 2, .decision, "API のベース URL は何にしますか？", [])

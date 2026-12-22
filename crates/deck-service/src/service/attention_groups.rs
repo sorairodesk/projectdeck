@@ -95,7 +95,8 @@ struct Conflict {
     /// 聞いているあいだに加わった、どちらの側とも言えないもの。そろえると決まったら、これにも知らせる。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     others: Vec<AttentionId>,
-    /// 決まったあとに加わったもの。決まったことを知ったうえの答えかもしれないので、知らせない。
+    /// 決まったあとに加わったものと、並べた質問より詳しいことを聞いていたもの。わざと違う答えにしたのかも
+    /// しれないので、知らせない。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     after: Vec<AttentionId>,
     /// 決まったことを、頼んだ先に知らせ終えたか。
@@ -301,19 +302,58 @@ fn asking(question: &str) -> String {
     }
 }
 
-/// 2つの問いの、名前と指す語を見る範囲。尋ねている文だけで何のことか分かる（名前が2つ以上ある）なら、背景の
-/// 文は見ない（同じ問いに、それぞれの事情を添えているだけのため）。「直しますか」のように短ければ、背景も見る。
-fn focus(a: &str, b: &str) -> (String, String) {
-    let clear = |asking: &str| {
-        let names = names(asking);
-        names.iter().filter(|name| name.chars().count() > 1).count() > 1
+/// 許しを求める問い（「〜してよいですか」、「はい／いいえ」で答える問い）か。案のどれかを選ぶ問いは含まない。
+fn asks_permission(item: &AttentionItem) -> bool {
+    const CHOOSING: [&str; 4] = ["どちら", "どっち", "どれ", "いずれ"];
+    const PERMIT: [&str; 7] = [
+        "てよい",
+        "ていい",
+        "ても",
+        "でよい",
+        "でいい",
+        "問題な",
+        "問題あり",
+    ];
+    let has = |words: &[&str]| {
+        let asking = asking(question(item));
+        words.iter().any(|word| asking.contains(word))
     };
-    let (asking_a, asking_b) = (asking(a), asking(b));
-    if clear(&asking_a) && clear(&asking_b) {
+    let yes_no = || {
+        let options = item.options.iter().map(|option| normalize(option));
+        options.into_iter().any(|option| {
+            option.starts_with("はい") || option.starts_with("いいえ") || option == "yes"
+        })
+    };
+    !has(&CHOOSING) && (has(&PERMIT) || yes_no())
+}
+
+/// 2つの問いの、名前と指す語を見る範囲。案を選ぶ問いで、尋ねている文だけで何のことか分かる（名前が2つ以上ある）
+/// なら、背景の文は見ない（同じ問いに、それぞれの事情を添えているだけのため）。「警告を無視して merge して
+/// よいですか」のような許しを求める問い（[`asks_permission`]）と、「直しますか」のように短い問いは、事情ごとに
+/// 答えが変わるので、背景も見る。
+fn focus(a: &AttentionItem, b: &AttentionItem) -> (String, String) {
+    let clear = |item: &AttentionItem, asking: &str| {
+        let names = names(asking);
+        !asks_permission(item) && names.iter().filter(|name| name.chars().count() > 1).count() > 1
+    };
+    let (asking_a, asking_b) = (asking(question(a)), asking(question(b)));
+    if clear(a, &asking_a) && clear(b, &asking_b) {
         (asking_a, asking_b)
     } else {
-        (a.to_owned(), b.to_owned())
+        (question(a).to_owned(), question(b).to_owned())
     }
+}
+
+/// `from` が名指ししているものが、すべて `to` にもあるか。
+fn within(from: &BTreeSet<String>, to: &BTreeSet<String>) -> bool {
+    from.iter().all(|name| covered(name, to))
+}
+
+/// 片方だけが詳しいのでもなく、同じものを名指ししているか（同じ問いのうち）。
+fn same_names(a: &AttentionItem, b: &AttentionItem) -> bool {
+    let (a, b) = focus(a, b);
+    let (a, b) = (names(&a), names(&b));
+    within(&a, &b) && within(&b, &a)
 }
 
 /// 打ち消しの問い（「〜しないようにしますか」）か。同じ「はい」でも、逆の意味になる。尋ねている文だけを見て、
@@ -386,7 +426,7 @@ fn same_question(a: &AttentionItem, b: &AttentionItem) -> bool {
         ..item.clone()
     };
     let (a, b) = (bare(a), bare(b));
-    let (focus_a, focus_b) = focus(&a.ask, &b.ask);
+    let (focus_a, focus_b) = focus(&a, &b);
     if points_at_its_own(&focus_a) || points_at_its_own(&focus_b) {
         return false;
     }
@@ -394,7 +434,6 @@ fn same_question(a: &AttentionItem, b: &AttentionItem) -> bool {
         return false;
     }
     let (names_a, names_b) = (names(&focus_a), names(&focus_b));
-    let within = |from: &BTreeSet<String>, to| from.iter().all(|name: &String| covered(name, to));
     if !within(&names_a, &names_b) && !within(&names_b, &names_a) {
         return false;
     }
@@ -778,6 +817,13 @@ fn state_of(inner: &Inner, conflict: &Conflict) -> Option<AnswerConflictState> {
     })
 }
 
+/// 食い違いを決めた時刻。まだ決まっていなければ、見つけた時刻。
+fn settled_at(inner: &Inner, conflict: &Conflict) -> Timestamp {
+    let card = conflict.attention.as_ref();
+    card.and_then(|id| inner.store.attention(id).ok()?.resolved_at)
+        .unwrap_or(conflict.found_at)
+}
+
 /// 食い違いの決まり方のうち、質問をした相手に伝えるもの。
 struct Settled {
     answer: String,
@@ -1002,10 +1048,10 @@ impl Service {
 
     /// もう聞いた組なら、`later` を記録に足して `true`。`earlier` は、`later` と食い違う前の答え（新しい順）。
     ///
-    /// 同じ企画の記録だけを見る。開いている判断待ちには、並べた質問と同じ問いの答えを、食い違っていなくても足す
-    /// （決まったことを、その相手にも知らせるため）。閉じたものは、`earlier` のどれかが入っているか、並べた質問が
+    /// 同じ企画の記録だけを見る。開いている判断待ちには、並べた質問と同じものを聞いた問いの答えを、食い違って
+    /// いなくても足す（決まったことを、その相手にも知らせるため）。閉じたものは、`earlier` のどれかが入っているか、並べた質問が
     /// `later`・`earlier` のいちばん新しいもののどちらとも同じ問いなら、同じ組とみなす。ただし「別の問い」と
-    /// 答えたものか、24時間のうちに聞いたものだけ（そろえると決めたあと日がたって、また食い違ったら聞く）。
+    /// 答えたものか、決めて24時間のうちのものだけ（そろえると決めたあと日がたって、また食い違ったら聞く）。
     /// 上限で聞かなかったものは、まだ聞いていない。
     fn join_conflict(
         &self,
@@ -1026,8 +1072,8 @@ impl Service {
             let open = state == AnswerConflictState::Open;
             let lasting = open
                 || state == AnswerConflictState::Separate
-                || record.found_at.secs_until(now) <= EARLIER_ANSWER_SECS;
-            if !lasting || (!open && earlier.is_empty()) {
+                || settled_at(inner, record).secs_until(now) <= EARLIER_ANSWER_SECS;
+            if !lasting {
                 return None;
             }
             let sides = (asked(record.earlier.first()), asked(record.later.first()));
@@ -1036,11 +1082,15 @@ impl Service {
                 shown().any(|asked| same_question(asked, item))
                     && !shown().any(|asked| self.told_apart(asked, item))
             };
-            let joins = earlier.iter().any(|item| record.has(&item.id))
-                || (same(later) && (open || earlier.first().is_some_and(same)));
-            joins.then_some((at, state, sides))
+            // 一段詳しい問いにわざと違う答えを返したのかもしれないので、並べた質問と同じものを名指ししている
+            // ときだけ、決まったことを知らせる側に入れる。
+            let tell = open && same(later) && shown().any(|asked| same_names(asked, later));
+            let joins = tell
+                || earlier.iter().any(|item| record.has(&item.id))
+                || (same(later) && earlier.first().is_some_and(same));
+            joins.then_some((at, tell, sides))
         });
-        let Some((at, state, sides)) = found else {
+        let Some((at, tell, sides)) = found else {
             return false;
         };
         let matches = |side: &Option<AttentionItem>| {
@@ -1049,7 +1099,7 @@ impl Service {
         };
         lock(&self.attention_groups).change(|file| {
             let record = &mut file.conflicts[at];
-            let side = if state != AnswerConflictState::Open {
+            let side = if !tell {
                 &mut record.after
             } else if matches(&sides.1) {
                 &mut record.later
@@ -1337,6 +1387,14 @@ mod tests {
                 "PR #12 の CI が落ちました。直しますか？",
                 "PR #34 の CI が落ちました。直しますか？",
             ),
+            (
+                "PR #12 の CI で警告が出ています。警告を無視して merge してよいですか？",
+                "PR #34 の CI で警告が出ています。警告を無視して merge してよいですか？",
+            ),
+            (
+                "検索のテストが不安定です。テストを一時的に無効にしてよいですか？",
+                "同期のテストが不安定です。テストを一時的に無効にしてよいですか？",
+            ),
             // 聞いた相手ごとに、指すものが違う。
             (
                 "この方針で進めてよいですか？",
@@ -1401,6 +1459,31 @@ mod tests {
             "Should we delete the search feature?",
             "Should we delete the notification feature?"
         ));
+    }
+
+    #[test]
+    fn the_background_matters_only_when_asking_for_permission() {
+        let options = |choosing: bool| match choosing {
+            true => ["YAML", "TOML"],
+            false => ["はい", "いいえ"],
+        };
+        for (choosing, ask) in [
+            // 案を選ぶ問いは、背景だけが違っても同じ問い。
+            (true, "設定ファイルの形式はどうしますか？"),
+            (true, "設定ファイルは YAML か TOML にしますか？"),
+            (true, "設定ファイルは YAML と TOML のいずれにしますか？"),
+            (true, "設定ファイルは YAML と TOML のどちらにしますか？"),
+            // 許しを求める問いは、背景が違えば別の問い。
+            (false, "どの警告も無視して merge してよいですか？"),
+            (false, "何もせずに古いブランチを消しても問題ないですか？"),
+            (false, "テストの期待値を更新しますか？"),
+        ] {
+            let with = |background: &str| dot(&format!("{background}{ask}"), &options(choosing));
+            let (a, b) = (with("読み込みは #12 です。"), with("書き出しは #34 です。"));
+            assert!(similar(&a, &b).is_some(), "{ask}");
+            assert_eq!(same_question(&a, &b), choosing, "{ask}");
+            assert!(same_question(&a, &with("")), "{ask}");
+        }
     }
 
     #[test]
