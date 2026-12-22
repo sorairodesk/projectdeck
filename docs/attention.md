@@ -127,7 +127,7 @@ bot の書き込みの承認（企画の承認の設定が「手動」のもの�
 
 ## 答え合わせの集計（#216②）
 
-`GET /v2/calibration-stats`（`crates/deck-service/src/service/calibration.rs`・`src/http/calibration_stats.rs`、型は `deck_api::CalibrationStats`）。CLI は `deck-cli attention calibration`。画面は次の段で足します。
+`GET /v2/calibration-stats`（`crates/deck-service/src/service/calibration.rs`・`src/http/calibration_stats.rs`、型は `deck_api::CalibrationStats`）。CLI は `deck-cli attention calibration`。画面は Web の週の振り返りの「判断の答え合わせ」です。
 
 - **期間：** 今から `weeks` 週（既定 4、1〜104）さかのぼり、今から7日ずつ区切った週ごとに数えます（暦の週ではありません）。週は始まりを含み終わりを含みません。最後の週だけは今ちょうどに開いた回も含みます。
 - **どの週に入るか：** 答え合わせを開いた時刻（判断待ちの作成時刻。記録がなければ ID の時刻）で決めます。答えた時刻ではありません。

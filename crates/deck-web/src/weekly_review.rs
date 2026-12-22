@@ -3,13 +3,16 @@
 //! サービスが集めた1週間分（`GET /v2/weekly-review`）を、見出しの数と、節ごとの行の文に直す。
 
 use deck_api::{
-    AttentionId, CostLedger, CostTally, FollowUpTrackState, ProjectId, StateSnapshot, TrackId,
-    WeeklyEvidence, WeeklyFollowUp, WeeklyIncidentKind, WeeklyPicks, WeeklyPicksRequest,
-    WeeklyReview, WeeklyTimeUse, percent_encode, weekly_review_paths,
+    AttentionId, CALIBRATION_STATS_DEFAULT_WEEKS, CALIBRATION_STATS_MAX_WEEKS,
+    CALIBRATION_STATS_PATH, CalibrationCounts, CalibrationStats, CalibrationTally, CostLedger,
+    CostTally, DecisionTime, FollowUpTrackState, ProjectId, StateSnapshot, TIME_USE_PATH,
+    TimeUseReport, Timestamp, TrackId, WeeklyEvidence, WeeklyFollowUp, WeeklyIncidentKind,
+    WeeklyPicks, WeeklyPicksRequest, WeeklyReview, WeeklyTimeUse, percent_encode,
+    weekly_review_paths,
 };
 
 use crate::cards::column_label;
-use crate::claude_usage::usd;
+use crate::claude_usage::{month_day, usd};
 use crate::cost_ledger::share;
 
 /// 問い合わせのパス。企画を省くと全部の企画。
@@ -412,6 +415,267 @@ fn time_use_line(row: &WeeklyTimeUse) -> TimeUseLine {
     }
 }
 
+/// 件数がこれより少ないときは、割合や中央値を目安として扱う（割合には「件数が少ないので目安」を添え、
+/// 中央値は出さずに1件ずつの行だけにする）。
+pub const FEW: usize = 5;
+
+/// 判断にかかった時間の節で、畳まずに出す判断の数。
+pub const DECISION_TIMES_SHOWN: usize = 5;
+
+/// 振り返りと同じ期間・同じ企画で、時間の使い方（判断ごとの人の時間、#254）を読むパス。
+pub fn decision_times_path(
+    since: Timestamp,
+    until: Timestamp,
+    project: Option<&ProjectId>,
+) -> String {
+    let mut path = format!(
+        "{TIME_USE_PATH}?since={}&until={}",
+        percent_encode(&since.to_string()),
+        percent_encode(&until.to_string())
+    );
+    if let Some(project) = project {
+        path.push_str(&format!("&project={}", percent_encode(&project.0)));
+    }
+    path
+}
+
+/// 判断にかかった時間の節（#254）。最初に見てから答えるまでの時間。仕組み（知らせ方・判断の流れ）を
+/// 見直すための数字で、人の評価には使わない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionTimeSection {
+    /// 時間の分かる件数と、分からない件数。分からない分は0分とせず、件数で書く。
+    pub summary: String,
+    /// 時間の長い順の、はじめの [`DECISION_TIMES_SHOWN`] 件。
+    pub shown: Vec<DecisionTimeLine>,
+    /// 残り（畳んで出す）。同じ順。
+    pub folded: Vec<DecisionTimeLine>,
+}
+
+/// 判断にかかった時間の1件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionTimeLine {
+    pub attention: AttentionId,
+    pub ask: String,
+    pub project: Option<ProjectId>,
+    /// 「1時間40分」。
+    pub span: String,
+    pub answered_at: Timestamp,
+}
+
+/// 時間の使い方の応答から節を作る。見た記録のない判断待ちは、時間の行には入れず件数だけを出す。
+/// サービスは権限の確認や、答えずに取り下げたものも数えるので、「決めた判断」の数とは合わない。
+pub fn decision_time_section(report: &TimeUseReport) -> DecisionTimeSection {
+    let unknown = report.decisions_unknown;
+    let mut rows: Vec<&DecisionTime> = report.decisions.iter().collect();
+    rows.sort_by(|a, b| {
+        b.human_secs
+            .cmp(&a.human_secs)
+            .then_with(|| b.answered_at.cmp(&a.answered_at))
+            .then_with(|| a.attention.0.cmp(&b.attention.0))
+    });
+    let known = rows.len();
+    let summary = match (known, unknown) {
+        // 前の版のサービスはどちらも送らないので、「閉じた判断待ちがない」とは言い切らない。
+        (0, 0) => "この期間に数えた判断待ちはありません。".to_owned(),
+        (0, unknown) => {
+            format!("閉じた判断待ち {unknown} 件は、どれも見た記録がないので、時間は分かりません。")
+        }
+        (known, unknown) => {
+            let mut text = format!("時間の分かる判断待ち {known} 件");
+            if known >= FEW {
+                text.push_str(&format!("（中央値 {}）", time_span(median_secs(&rows))));
+            }
+            if unknown > 0 {
+                text.push_str(&format!(
+                    "・見た記録がなく、時間の分からない判断待ち {unknown} 件"
+                ));
+            }
+            text
+        }
+    };
+    let mut lines: Vec<DecisionTimeLine> = rows
+        .into_iter()
+        .map(|row| DecisionTimeLine {
+            attention: row.attention.clone(),
+            ask: row.ask.clone(),
+            project: row.project.clone(),
+            span: time_span(row.human_secs),
+            answered_at: row.answered_at,
+        })
+        .collect();
+    let folded = lines.split_off(lines.len().min(DECISION_TIMES_SHOWN));
+    DecisionTimeSection {
+        summary,
+        shown: lines,
+        folded,
+    }
+}
+
+/// 長い順に並べた判断の時間の中央値（秒）。偶数なら真ん中の2つの平均。
+fn median_secs(sorted: &[&DecisionTime]) -> i64 {
+    let half = sorted.len() / 2;
+    match sorted {
+        [] => 0,
+        rows if rows.len() % 2 == 1 => rows[half].human_secs,
+        rows => (rows[half - 1].human_secs + rows[half].human_secs) / 2,
+    }
+}
+
+/// 答え合わせを数える週の数。聞くのは週に1回なので、振り返りの期間が短くても直近4週は数え、長ければ
+/// その期間が入る週の数にする。
+pub fn calibration_weeks(since: Timestamp, until: Timestamp) -> u32 {
+    let days = u32::try_from(since.secs_until(until).max(0) / 86_400).unwrap_or(u32::MAX);
+    days.div_ceil(7)
+        .clamp(CALIBRATION_STATS_DEFAULT_WEEKS, CALIBRATION_STATS_MAX_WEEKS)
+}
+
+/// 答え合わせの集計（#216）を読むパス。
+pub fn calibration_path(weeks: u32, project: Option<&ProjectId>) -> String {
+    let base = format!("{CALIBRATION_STATS_PATH}?weeks={weeks}");
+    match project {
+        Some(project) => format!("{base}&project={}", percent_encode(&project.0)),
+        None => base,
+    }
+}
+
+/// 答え合わせの節（#216）。採用と見送りの、合計と週ごと。判断の基準を見直すための数字で、人の評価には
+/// 使わない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalibrationSection {
+    /// 「直近 4 週（11/24〜12/22）」。
+    pub period: String,
+    /// 採用・見送りの合計。期間に聞いたものがなければ空。
+    pub total: Vec<CalibrationLine>,
+    /// 週ごと（新しい順）。期間に聞いたものがなければ空。
+    pub weeks: Vec<CalibrationLine>,
+}
+
+/// 答え合わせの節の1行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalibrationLine {
+    /// 「採用したもの」か、週の「12/15〜12/22」。
+    pub label: String,
+    pub line: String,
+}
+
+/// 聞いたものがないときの文。
+const NOT_ASKED: &str = "聞いたものはありません";
+
+/// 答え合わせの集計から節を作る。日付は時差 `offset_secs` の時間帯で書く。
+pub fn calibration_section(stats: &CalibrationStats, offset_secs: i64) -> CalibrationSection {
+    let range = |since: Timestamp, until: Timestamp| {
+        format!(
+            "{}〜{}",
+            month_day(since, offset_secs),
+            month_day(until, offset_secs)
+        )
+    };
+    let period = format!(
+        "直近 {} 週（{}）",
+        stats.weeks,
+        range(stats.since, stats.until)
+    );
+    if !any_asked(&stats.total) {
+        return CalibrationSection {
+            period,
+            total: Vec::new(),
+            weeks: Vec::new(),
+        };
+    }
+    let total = [
+        ("採用したもの", adopted_text(&stats.total)),
+        ("見送ったもの", declined_text(&stats.total)),
+    ]
+    .into_iter()
+    .map(|(label, text)| CalibrationLine {
+        label: label.to_owned(),
+        line: text.unwrap_or_else(|| NOT_ASKED.to_owned()),
+    })
+    .collect();
+    let weeks = stats
+        .by_week
+        .iter()
+        .rev()
+        .map(|week| {
+            let parts: Vec<String> = [
+                ("採用", adopted_text(&week.tally)),
+                ("見送り", declined_text(&week.tally)),
+            ]
+            .into_iter()
+            .filter_map(|(label, text)| Some(format!("{label}：{}", text?)))
+            .collect();
+            CalibrationLine {
+                label: range(week.since, week.until),
+                line: if parts.is_empty() {
+                    NOT_ASKED.to_owned()
+                } else {
+                    parts.join(" ／ ")
+                },
+            }
+        })
+        .collect();
+    CalibrationSection {
+        period,
+        total,
+        weeks,
+    }
+}
+
+fn any_asked(tally: &CalibrationTally) -> bool {
+    tally.adopted.asked + tally.declined.asked > 0
+}
+
+fn adopted_text(tally: &CalibrationTally) -> Option<String> {
+    let counts = &tally.adopted;
+    counts_text(
+        counts,
+        ("やってよかった", counts.hits),
+        ("的中率", tally.adopted_hit_percent),
+    )
+}
+
+fn declined_text(tally: &CalibrationTally) -> Option<String> {
+    let counts = &tally.declined;
+    counts_text(
+        counts,
+        ("取りこぼし", counts.misses),
+        ("取りこぼし率", tally.declined_miss_percent),
+    )
+}
+
+/// 「答えた 3 件のうち、やってよかった 2 件（的中率 66%、件数が少ないので目安）・未回答 1 件・
+/// 答え待ち 1 件」。割合だけでは出さず、いつも件数を先に書く。答えたものがなければ割合は「まだ
+/// 分からない」とし、0% にしない。聞いたものがなければ `None`。
+fn counts_text(
+    counts: &CalibrationCounts,
+    (picked, picked_count): (&str, u32),
+    (rate, percent): (&str, Option<u32>),
+) -> Option<String> {
+    if counts.asked == 0 {
+        return None;
+    }
+    let answered = counts.answered();
+    let mut text = match percent {
+        Some(percent) if answered > 0 => {
+            let few = if (answered as usize) < FEW {
+                "、件数が少ないので目安"
+            } else {
+                ""
+            };
+            format!(
+                "答えた {answered} 件のうち、{picked} {picked_count} 件（{rate} {percent}%{few}）"
+            )
+        }
+        _ => format!("{rate}はまだ分からない（答えたものがない）"),
+    };
+    for (label, count) in [("未回答", counts.unanswered), ("答え待ち", counts.open)] {
+        if count > 0 {
+            text.push_str(&format!("・{label} {count} 件"));
+        }
+    }
+    Some(text)
+}
+
 /// 秒を「45秒」「52分」「1時間40分」「2日3時間」にする（稼働状況の経過時間と同じ書き方）。
 pub fn time_span(secs: i64) -> String {
     match secs.max(0) {
@@ -439,7 +703,7 @@ mod tests {
     use super::*;
     use deck_api::{
         Column, CostLedgerRow, CostLedgerRowKind, FollowUpDecision, FollowUpDecisionState,
-        FollowUpIncident, FollowUpIncidentState, FollowUpTrack, IssueNumber, RepoRef, Timestamp,
+        FollowUpIncident, FollowUpIncidentState, FollowUpTrack, IssueNumber, RepoRef,
         WeeklyIncident, WeeklyTrack,
     };
 
@@ -841,5 +1105,235 @@ mod tests {
         let request = picks_request(&review(), true);
         assert_eq!(request.days, Some(7));
         assert!(request.redo);
+    }
+
+    fn time_report(secs: &[i64], unknown: u32) -> TimeUseReport {
+        TimeUseReport {
+            since: at(0),
+            until: at(7 * 86_400),
+            project: None,
+            rows: vec![],
+            decisions: secs
+                .iter()
+                .enumerate()
+                .map(|(n, secs)| DecisionTime {
+                    attention: AttentionId(format!("a{n}")),
+                    project: Some(ProjectId("p".into())),
+                    track: None,
+                    ask: format!("問い {n}"),
+                    first_seen_at: at(1_000),
+                    answered_at: at(1_000 + secs),
+                    human_secs: *secs,
+                })
+                .collect(),
+            decisions_unknown: unknown,
+        }
+    }
+
+    #[test]
+    fn decision_times_without_any_data_say_so() {
+        let section = decision_time_section(&time_report(&[], 0));
+        assert_eq!(section.summary, "この期間に数えた判断待ちはありません。");
+        assert!(section.shown.is_empty() && section.folded.is_empty());
+        // 前の版のサービスは decisions も decisions_unknown も送らない
+        let old: TimeUseReport = serde_json::from_value(serde_json::json!({
+            "since": at(0), "until": at(86_400), "rows": [],
+        }))
+        .unwrap();
+        assert_eq!(decision_time_section(&old), section);
+    }
+
+    #[test]
+    fn unseen_decisions_are_unknown_and_never_zero() {
+        // どれも見た記録がない
+        let section = decision_time_section(&time_report(&[], 4));
+        assert_eq!(
+            section.summary,
+            "閉じた判断待ち 4 件は、どれも見た記録がないので、時間は分かりません。"
+        );
+        assert!(section.shown.is_empty());
+        // 一部だけ分かる。少ないので中央値は出さず、長い順に1件ずつ並べる
+        let section = decision_time_section(&time_report(&[600, 6_000], 3));
+        assert_eq!(
+            section.summary,
+            "時間の分かる判断待ち 2 件・見た記録がなく、時間の分からない判断待ち 3 件"
+        );
+        let shown: Vec<(&str, &str)> = section
+            .shown
+            .iter()
+            .map(|l| (l.ask.as_str(), l.span.as_str()))
+            .collect();
+        assert_eq!(shown, [("問い 1", "1時間40分"), ("問い 0", "10分")]);
+    }
+
+    #[test]
+    fn many_decision_times_get_a_median_and_fold() {
+        let section = decision_time_section(&time_report(&[60, 120, 180, 240, 86_400], 0));
+        assert_eq!(section.summary, "時間の分かる判断待ち 5 件（中央値 3分）");
+        assert!(section.folded.is_empty());
+        // 1件でも少なければ中央値は出さない
+        let section = decision_time_section(&time_report(&[60, 120, 180, 240], 0));
+        assert_eq!(section.summary, "時間の分かる判断待ち 4 件");
+        // 偶数なら真ん中の2つの平均
+        let section = decision_time_section(&time_report(&[60, 120, 180, 300, 600, 900], 1));
+        assert_eq!(
+            section.summary,
+            "時間の分かる判断待ち 6 件（中央値 4分）・見た記録がなく、時間の分からない判断待ち 1 件"
+        );
+        assert_eq!(section.shown.len(), DECISION_TIMES_SHOWN);
+        assert_eq!(section.folded.len(), 1);
+        assert_eq!(section.folded[0].span, "1分");
+    }
+
+    #[test]
+    fn decision_times_are_read_for_the_same_week_and_project() {
+        assert_eq!(
+            decision_times_path(at(0), at(86_400), None),
+            format!(
+                "/v2/time-use?since={}&until={}",
+                percent_encode(&at(0).to_string()),
+                percent_encode(&at(86_400).to_string())
+            )
+        );
+        assert!(
+            decision_times_path(at(0), at(86_400), Some(&ProjectId("a b".into())))
+                .ends_with("&project=a%20b")
+        );
+    }
+
+    fn asked(hits: u32, misses: u32, unanswered: u32, open: u32) -> CalibrationCounts {
+        CalibrationCounts {
+            asked: hits + misses + unanswered + open,
+            hits,
+            misses,
+            unanswered,
+            open,
+        }
+    }
+
+    /// 2週分。先の週は聞いたものがなく、あとの週に `tally` を聞いた。
+    fn calibration(adopted: CalibrationCounts, declined: CalibrationCounts) -> CalibrationStats {
+        let tally = CalibrationTally {
+            adopted,
+            declined,
+            ..CalibrationTally::default()
+        }
+        .with_percents();
+        CalibrationStats {
+            weeks: 2,
+            since: at(0),
+            until: at(14 * 86_400),
+            project: None,
+            total: tally.clone(),
+            by_week: vec![
+                deck_api::CalibrationWeek {
+                    since: at(0),
+                    until: at(7 * 86_400),
+                    tally: CalibrationTally::default(),
+                },
+                deck_api::CalibrationWeek {
+                    since: at(7 * 86_400),
+                    until: at(14 * 86_400),
+                    tally,
+                },
+            ],
+            by_project: vec![],
+        }
+    }
+
+    fn lines(list: &[CalibrationLine]) -> Vec<(&str, &str)> {
+        list.iter()
+            .map(|l| (l.label.as_str(), l.line.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn calibration_without_any_question_has_no_lines() {
+        let none = CalibrationCounts::default();
+        let section = calibration_section(&calibration(none.clone(), none), 9 * 3_600);
+        assert_eq!(section.period, "直近 2 週（1/1〜1/15）");
+        assert!(section.total.is_empty() && section.weeks.is_empty());
+    }
+
+    #[test]
+    fn calibration_shows_counts_with_the_rates_in_total_and_by_week() {
+        let section = calibration_section(&calibration(asked(4, 2, 1, 1), asked(1, 1, 0, 0)), 0);
+        assert_eq!(
+            lines(&section.total),
+            [
+                (
+                    "採用したもの",
+                    "答えた 6 件のうち、やってよかった 4 件（的中率 66%）・未回答 1 件・答え待ち 1 件"
+                ),
+                (
+                    "見送ったもの",
+                    "答えた 2 件のうち、取りこぼし 1 件（取りこぼし率 50%、件数が少ないので目安）"
+                ),
+            ]
+        );
+        // 新しい週が先
+        assert_eq!(
+            lines(&section.weeks),
+            [
+                (
+                    "1/8〜1/15",
+                    "採用：答えた 6 件のうち、やってよかった 4 件（的中率 66%）・未回答 1 件・答え待ち 1 件 ／ 見送り：答えた 2 件のうち、取りこぼし 1 件（取りこぼし率 50%、件数が少ないので目安）"
+                ),
+                ("1/1〜1/8", "聞いたものはありません"),
+            ]
+        );
+    }
+
+    #[test]
+    fn calibration_does_not_turn_missing_answers_into_zero_percent() {
+        // 採用だけ聞いて、まだ答えがない
+        let section = calibration_section(
+            &calibration(asked(0, 0, 2, 1), CalibrationCounts::default()),
+            0,
+        );
+        assert_eq!(
+            lines(&section.total),
+            [
+                (
+                    "採用したもの",
+                    "的中率はまだ分からない（答えたものがない）・未回答 2 件・答え待ち 1 件"
+                ),
+                ("見送ったもの", "聞いたものはありません"),
+            ]
+        );
+        assert_eq!(
+            section.weeks[0].line,
+            "採用：的中率はまだ分からない（答えたものがない）・未回答 2 件・答え待ち 1 件"
+        );
+        // 4件までは目安と書く
+        let section = calibration_section(
+            &calibration(asked(3, 1, 0, 0), CalibrationCounts::default()),
+            0,
+        );
+        assert_eq!(
+            section.total[0].line,
+            "答えた 4 件のうち、やってよかった 3 件（的中率 75%、件数が少ないので目安）"
+        );
+        // 答えた結果の 0% は、そのまま件数と一緒に出す
+        let section = calibration_section(
+            &calibration(CalibrationCounts::default(), asked(5, 0, 0, 0)),
+            0,
+        );
+        assert_eq!(
+            section.total[1].line,
+            "答えた 5 件のうち、取りこぼし 0 件（取りこぼし率 0%）"
+        );
+    }
+
+    #[test]
+    fn calibration_counts_at_least_four_weeks() {
+        for (days, weeks) in [(7, 4), (14, 4), (28, 4), (30, 5), (9_999, 104)] {
+            assert_eq!(calibration_weeks(at(0), at(days * 86_400)), weeks, "{days}");
+        }
+        assert_eq!(calibration_path(4, None), "/v2/calibration-stats?weeks=4");
+        assert_eq!(
+            calibration_path(5, Some(&ProjectId("a b".into()))),
+            "/v2/calibration-stats?weeks=5&project=a%20b"
+        );
     }
 }
