@@ -54,6 +54,7 @@ use deck_cli::{
     fetch_measurement_results, measurement_result_lines, measurement_results_lines,
     record_measurement,
 };
+use deck_cli::{fetch_track_places, track_places_lines};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -335,6 +336,15 @@ fn run_track(args: &[String], server: Option<String>) -> Result<(), CliError> {
                 }
             }
             Ok(())
+        }
+        TrackCommand::Places(cmd) => {
+            let places = fetch_track_places(&cmd)?;
+            if cmd.json {
+                print_json(&places)
+            } else {
+                print_lines(track_places_lines(&places));
+                Ok(())
+            }
         }
         TrackCommand::ModelSuggestion(cmd) => {
             let suggestion = fetch_model_suggestion(&cmd)?;

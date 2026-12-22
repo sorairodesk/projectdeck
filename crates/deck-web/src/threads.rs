@@ -1,10 +1,54 @@
-//! スレッドの画面に出す値の計算。下書きの状態、共有で渡すもの、容量の表記、チャンネルの表示。
-//! ブラウザなしで試験できる。
+//! スレッドの画面に出す値の計算。下書きの状態、共有で渡すもの、容量の表記、チャンネルの表示、
+//! 発言から作ったスレッドの引き方。ブラウザなしで試験できる。
+
+use std::collections::HashMap;
 
 use deck_api::{
-    BindingTarget, ChannelRef, DraftState, PostDraft, ProjectId, ReportMedia, SessionId,
-    ThreadPost, TrackCard, WorkBinding,
+    BindingTarget, ChannelRef, DraftState, MessageRef, PostDraft, ProjectId, ReportMedia,
+    SessionId, ThreadId, ThreadListItem, ThreadPost, TrackCard, WorkBinding,
 };
+
+/// 発言から作ったスレッド1つ。発言の下の「スレッド N件」に出す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginThread {
+    pub id: ThreadId,
+    pub title: String,
+}
+
+/// 起点の発言（セッションと `seq`）から、そこから作ったスレッドを引く表。
+///
+/// 企画のスレッドの一覧から1回作り、発言ごとに引く（発言ごとに読みに行かない）。並びは一覧と同じ。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OriginThreads(HashMap<MessageRef, Vec<OriginThread>>);
+
+impl OriginThreads {
+    /// 起点の発言がないスレッド（報告だけの投稿など）は入れない。
+    pub fn new(threads: &[ThreadListItem]) -> Self {
+        let mut by_origin: HashMap<MessageRef, Vec<OriginThread>> = HashMap::new();
+        for thread in threads {
+            if let Some(message) = &thread.anchor.message {
+                by_origin
+                    .entry(message.clone())
+                    .or_default()
+                    .push(OriginThread {
+                        id: thread.id.clone(),
+                        title: thread.title.clone(),
+                    });
+            }
+        }
+        Self(by_origin)
+    }
+
+    /// `message` の発言から作ったスレッド。なければ空。
+    pub fn of(&self, message: &MessageRef) -> &[OriginThread] {
+        self.0.get(message).map_or(&[], Vec::as_slice)
+    }
+
+    /// 表に入っているスレッドの数。
+    pub fn count(&self) -> usize {
+        self.0.values().map(Vec::len).sum()
+    }
+}
 
 /// 投稿を一覧に出すか。起点の発言から始めたスレッドの、中身のない最初の投稿は出さない。
 pub fn has_content(post: &ThreadPost) -> bool {
@@ -155,7 +199,7 @@ pub fn format_size(bytes: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use deck_api::{SessionId, ThreadId, ThreadPostId, Timestamp};
+    use deck_api::{ThreadPostId, Timestamp};
 
     use super::*;
 
@@ -192,6 +236,54 @@ mod tests {
             width: 1280,
             height: 720,
         }
+    }
+
+    fn listed(id: &str, message: Option<(&str, u32)>) -> ThreadListItem {
+        let project = ProjectId("demo".into());
+        ThreadListItem {
+            id: ThreadId(id.into()),
+            project: project.clone(),
+            title: format!("{id} の題"),
+            post_count: 1,
+            created_at: at(),
+            last_post_at: at(),
+            latest_post_id: ThreadPostId("tp1-ab".into()),
+            latest_media: None,
+            anchor: deck_api::ThreadAnchor {
+                channel: ChannelRef::Project(project),
+                message: message.map(|(session, seq)| MessageRef {
+                    session: SessionId(session.into()),
+                    seq,
+                }),
+            },
+            session: None,
+        }
+    }
+
+    #[test]
+    fn a_message_finds_only_the_threads_started_from_it() {
+        let origin = |session: &str, seq| MessageRef {
+            session: SessionId(session.into()),
+            seq,
+        };
+        let table = OriginThreads::new(&[
+            listed("th3", Some(("s1", 4))),
+            listed("th2", None),
+            listed("th1", Some(("s1", 4))),
+            listed("th0", Some(("s2", 7))),
+        ]);
+        let ids = |message: &MessageRef| -> Vec<String> {
+            table.of(message).iter().map(|t| t.id.0.clone()).collect()
+        };
+
+        // 同じ発言から作ったものは、一覧の並びのまま全部出る。
+        assert_eq!(ids(&origin("s1", 4)), ["th3", "th1"]);
+        assert_eq!(table.of(&origin("s1", 4))[0].title, "th3 の題");
+        // `seq` が同じでも、別のセッションの発言には出ない。
+        assert!(ids(&origin("s2", 4)).is_empty());
+        assert!(ids(&origin("s1", 7)).is_empty());
+        assert_eq!(ids(&origin("s2", 7)), ["th0"]);
+        assert_eq!(table.count(), 3);
     }
 
     #[test]

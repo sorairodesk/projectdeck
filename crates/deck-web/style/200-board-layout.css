@@ -4,7 +4,7 @@
 .works-center > .works-head { padding-right: var(--width-tools); margin-bottom: 0; }
 .works-center .works-name { font-weight: var(--weight-strong); }
 .works-stats { white-space: nowrap; }
-.works-back, .bot-backdrop, .col-switch { display: none; }
+.works-back, .bot-backdrop { display: none; }
 /* bot の欄は既定で閉じ、看板を広く使う（#351）。見出しの bot のボタンで開け閉めし、広い画面では
    開け閉めを覚える（works.rs）。閉じているときは看板が全幅になる */
 .works-bot { display: inline-flex; align-items: center; justify-content: center; }

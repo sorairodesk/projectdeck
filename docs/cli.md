@@ -23,6 +23,7 @@
 | 採用と見送りの判断が当たっていたか（的中率・取りこぼし率） | [`attention calibration`](#判断待ちattention) |
 | 看板のカード（Track）の状態、PR と CI | [`track list`・`track show`](#看板のカードtrack) |
 | Track をだれが作り、いつだれが採用したか、Track か PR の作業をどのモデルと設定で動かしたか | [`track provenance`](#看板のカードtrack) |
+| Track の作業がどの端末のどの worktree とブランチにあり、どの PR か | [`track places`](#看板のカードtrack) |
 | 仕事の種類ごとに、どのモデルが向いていそうか（振り分けの提案） | [`track model-suggestion`](#看板のカードtrack) |
 | 番号や語で Track・Idea・判断待ちを探す | [`search`](#探すsearch) |
 | 思いつきを Idea として残す | [`idea add`](#ideaidea) |
@@ -81,12 +82,15 @@ deck-cli track list [--project <企画のID>] [--column <列>]  # 列の順に�
 deck-cli track show --id <Track の ID>                    # 判断待ちの数、PR と CI、区画、セッション
 deck-cli track provenance --id <Track の ID>              # だれが作ったか、いつだれが採用したか、どのモデルと設定で動かしたか
 deck-cli track provenance --repo <owner/name> --pr <番号>  # 同じものを PR から引く
+deck-cli track places [--project <企画のID>] [--id <Track の ID>]  # 作業の worktree・ブランチ・PR の場所
 deck-cli track model-suggestion --kind implement [--project <企画のID>]  # 振り分けの提案
 ```
 
 `track provenance` だけは `GET /v2/track-provenance?track=…`（#319）を読みます。作った人（利用者・統括 bot・Duet・窓口・Issue から取り込み）と、Idea から上げた記録を古い順に出し、窓口の `adopt_track` で上げたときは承認の文も出します。時刻はこの機械の時間帯です。
 
 続けて、カードに出る作業セッションごとに、起動の記録（#225）を古い順に出します。実行役・モデル・モデルを決めた層・推論の強さ・権限のモード・設定のハッシュ・CLI の版・アカウントの名前で、途中で設定が変わればその分だけ行が増えます。記録のないセッション（記録を残す前の版で起動した、Deck が起動していない）は「記録なし」です。起動の記録のモデルは `opus` のような別名のことがあるので、解いた名前はセッションの行の「最後のモデル」で見ます。`--repo` と `--pr` で引くと `GET /v2/pr-provenance?repo=…&number=…` を読み、PR をつないだ Track と、PR が今対応している Issue の Track を全部出します（前に対応していただけで link の残っていない Track は出ません）。Deck は「どのセッションがどの PR を出したか」までは持たないので、Track に PR が複数あれば、その Track のセッションが全部出ます。しまった Track は出ません。
+
+`track places` は `GET /v2/track-places?project=…&track=…`（#488）を読みます。Track ごとに、作業のセッションの worktree（端末と絶対パス）、ブランチ、つないだ PR を1行ずつ出します。worktree やブランチが2つ以上ある Track も全部出し、worktree がもう片付いている・別の端末にある・worktree として読めない、ブランチを push していない・分からない、を書き分けます。別の端末の worktree は、まだあるかを確かめません。clone の本体で動いたセッションは「clone の本体」と印を付け、そのブランチは作業のブランチに数えません。push の有無は、開いている PR と、サービスの PC の clone が最後に見た origin から決めます（GitHub には聞きません）。
 
 `track model-suggestion` は `GET /v2/model-suggestion`（#247 の④）を読みます。種類は implement・research・review・optimize・docs のどれかで、知らない種類はサービスが断ります。おすすめの実行役（実行役・モデル・推論の強さ）と、2番手が上回るかもしれないときの試す候補を、根拠の件数（何件中何件採用）と費用の中央値つきで出し、サービスの根拠の文を添えます。割合は [`run-tally`](#実績表run-tally) と同じく出しません。`--project` を省くと全部の企画の実績から決めます。目安で、Deck はこの提案でモデルを変えません（Track・企画の設定のモデルが先）。
 
@@ -259,7 +263,7 @@ Deck の側が作業のセッションや bot に使わせる MCP サーバー�
 deck-cli perf [--days 7]  # 日数は既定 7、上限 30
 ```
 
-`GET /v2/perf` を読み、Web の画面の操作ごとの p50・p95・最大を、p95 の目標を超えたものから並べます。20 回に満たない操作は「回数が少ない」とだけ出します。目標の値は `crates/deck-cli/src/perf.rs` と Web の `crates/deck-web/src/perf_budget.rs` の両方にあるので、変えるときは両方を変えます（`--json` には目標は入りません）。
+`GET /v2/perf` を読み、Web の画面の操作ごとの p50・p95・最大を、p95 の目標を超えたものから並べます。20 回に満たない操作は「回数が少ない」とだけ出します。目標の値は `crates/deck-api/src/perf.rs` の1か所にあり、Web の画面と週に1回の見張りも同じ値を読みます（`--json` には目標は入りません）。
 
 ## 検索の記録（search-stats）
 
@@ -331,6 +335,7 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 | `track show` | `TrackCard` 1つ | 同上 |
 | `track provenance --id` | `TrackProvenanceDetail` | `track`・`created_by`・`created_at`・`adoptions`（`at`・`by`・`approval`）・`sessions`（`session`・`started_at`・`last_model`・`launches`。`launches` が空なら記録なし） |
 | `track provenance --repo --pr` | `PrProvenance` | `pr`・`tracks`（上の `TrackProvenanceDetail` の配列） |
+| `track places` | `TrackPlacesList` | `generated_at`・`items`（`track`・`project`・`title`・`worktrees`（`host`・`host_name`・`path`・`state`・`repo`・`branch`・`main`・`sessions`）・`branches`（`repo`・`name`・`push`・`url`）・`prs`（`repo`・`number`・`url`・`state`・`branch`・`from_fork`）） |
 | `track model-suggestion` | `ModelSuggestion` | `kind`・`project`・`recording`・`pick`・`explore`（`executor`・`model`・`effort`・`runs`・`adopted`・`adoption_permille`・`low_permille`・`high_permille`・`median_cost_micro_usd`・`evidence`）・`note` |
 | `idea add`・`idea show` | `Idea`（`schema/api/Idea.schema.json`） | `id`・`text`・`state`・`target`・`issue`・`draft` |
 | `idea list` | `Idea` の配列 | 同上 |

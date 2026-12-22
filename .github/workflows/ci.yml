@@ -47,6 +47,17 @@ jobs:
       # .github/scripts の Python の試験（取り込み直す番の決め方など）。GitHub は読まない。
       - name: スクリプトの試験
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+      # 入ったコミットに、エージェントの署名の行が残っていないか。もう書き換えられないので、知らせるだけにする。
+      - name: 署名の行の確認（develop だけ）
+        if: ${{ github.ref == 'refs/heads/develop' }}
+        run: |
+          code=0
+          left="$(python3 .github/scripts/squash_message.py --check HEAD)" || code=$?
+          case "$code" in
+            0) ;;
+            1) echo "::warning::develop のコミットに署名の行が残っている: $left（merge のときに squash_message.py の本文を渡す）" ;;
+            *) echo "::warning::develop のコミットに署名の行が残っているかを確かめられない" ;;
+          esac
       # ドキュメント（cargo doc）が壊れたリンクなしでビルドできるか。中の決まりの説明は非公開の項目を
       # 指すことが多いので、非公開の項目へのリンクだけは許す。ほかの警告は落とす。必須のチェックの
       # 中で回すよう、この job に置く（#20）。

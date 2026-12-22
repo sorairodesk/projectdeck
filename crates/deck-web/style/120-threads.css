@@ -51,3 +51,12 @@ h3 { font-size: var(--text-md); color: var(--ink-muted); }
 /* スレッドの会話の見せ方（会話かステップか、#486）。ステップを見ている間は発言の並びを隠す */
 .thread-views { margin-bottom: var(--space-3); }
 .posts[hidden] { display: none; }
+
+/* 発言から作ったスレッドへの入口（#40）。スマホの幅で操作の列が折り返さないよう、いつも操作の下の行に置く */
+.post-threads { flex-basis: 100%; min-width: 0; }
+/* 自分の発言の吹き出しの中のリンクの下線を消し、隣のボタンと同じ見た目にする */
+.posts > .post-user .post-threads > .post-action { text-decoration: none; }
+.post-threads > ul { list-style: none; margin: var(--space-2) 0 0; padding: 0; display: grid; gap: var(--space-2); }
+.post-threads > ul[hidden] { display: none; }
+.post-threads > ul a { display: inline-flex; align-items: center; min-height: var(--size-control); overflow-wrap: anywhere; }
+@media (pointer: coarse), (max-width: 759px) { .post-threads > ul a { min-height: var(--size-touch); } }

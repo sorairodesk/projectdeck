@@ -484,7 +484,7 @@ fn issue_links(track: &Track) -> impl Iterator<Item = &GitHubItem> {
 }
 
 /// 承認を頼んだ dot。この記録を持たない前の版の承認待ちは、頼んだときの会話から探す。
-fn dot_requester(
+pub(super) fn dot_requester(
     inner: &mut Inner,
     item: &AttentionItem,
 ) -> Result<Option<CoordinatorId>, StoreError> {
@@ -517,6 +517,10 @@ fn dot_write_report(
         (AttentionAnswer::Deny(deny), Ok(_)) => {
             let reason = match deny.message.trim() {
                 "" => "（理由の記入なし）",
+                // 窓口から来た理由は1行にする。改行のあとに、偽の「内容:」「届けた人:」の行を書けないように。
+                reason if !via.is_empty() => {
+                    &reason.split_whitespace().collect::<Vec<_>>().join(" ")
+                }
                 reason => reason,
             };
             format!("断られました。何も行っていません。理由: {reason}")
@@ -915,6 +919,7 @@ impl Service {
                 if title.is_empty() {
                     return Err(invalid("title が空"));
                 }
+                super::tracks::check_priority(args.priority)?;
                 if args.tags.iter().any(|tag| tag.0.trim().is_empty()) {
                     return Err(invalid("空のタグがある"));
                 }
@@ -1140,6 +1145,10 @@ impl Service {
                     return Err(invalid("本文が空"));
                 }
                 let session = self.dot_send_target(&args.session)?;
+                // 終わったセッションには、許可されても送れない。承認を頼む前に断る。
+                if super::is_ended(session.state) {
+                    return Err(super::revive::ended_session());
+                }
                 let bound: Vec<&BindingTarget> = state
                     .bindings
                     .iter()

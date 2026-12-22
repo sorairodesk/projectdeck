@@ -346,6 +346,7 @@ async fn requests_without_the_token_learn_nothing_about_the_host() {
         "/v2/calibration-stats",
         "/v2/track-provenance?track=t",
         "/v2/pr-provenance?repo=o/r&number=1",
+        "/v2/track-places",
         "/v2/time-use",
         "/v2/agent-defaults",
         "/v2/harnesses",

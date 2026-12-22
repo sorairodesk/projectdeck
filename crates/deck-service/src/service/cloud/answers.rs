@@ -83,6 +83,8 @@ struct AnswersState {
 pub(super) struct AnswerLog {
     file: PathBuf,
     state: Mutex<AnswersState>,
+    /// 覚えから外した印が、まだファイルに残っているか（外すのを書けなかったとき）。
+    unsaved: AtomicBool,
 }
 
 impl AnswerLog {
@@ -107,6 +109,7 @@ impl AnswerLog {
         Ok(Self {
             file,
             state: Mutex::new(state),
+            unsaved: AtomicBool::new(false),
         })
     }
 
@@ -127,6 +130,7 @@ impl AnswerLog {
         write_private(&tmp, text.as_bytes()).map_err(internal)?;
         fs::rename(&tmp, &self.file).map_err(internal)?;
         *state = next;
+        self.unsaved.store(false, Ordering::Relaxed);
         Ok(out)
     }
 
@@ -194,12 +198,14 @@ impl AnswerLog {
     }
 
     /// 質問に「かかわらない」の印を付けるか外す。変わらなければ書かない。外すときは、書けなくても
-    /// 覚えからは先に外す（書けるように戻ったあとに、前の印で答えられないように）。
+    /// 覚えからは先に外し（書けるように戻ったあとに、前の印で答えられないように）、次に出し直したときに
+    /// 書き直す。
     fn set_low_impact(&self, attention: &AttentionId, low: bool) -> Result<(), ApiError> {
-        if self.is_low_impact(attention) == low {
+        if self.is_low_impact(attention) == low && !self.unsaved.load(Ordering::Relaxed) {
             return Ok(());
         }
-        if !low {
+        if !low && self.is_low_impact(attention) {
+            self.unsaved.store(true, Ordering::Relaxed);
             lock(&self.state).low_impact.retain(|id| id != attention);
         }
         self.change(|state| {
