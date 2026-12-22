@@ -6,7 +6,7 @@
 // 見本のページで、入口と同じ所に本物の inspect.js を入れる。
 //
 // 見ること：選ぶ・ソースを開く・候補を替える・入力欄に入れる、頼んでいない知らせやよそのオリジンの知らせを
-// 受けない、選んでいる途中の読み込み直し、Escape、スクリプトのないページの断り。
+// 受けない、壊れた文字、速い押し直し、選んでいる途中の読み込み直し、Escape、スクリプトのないページの断り。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -19,7 +19,7 @@ const SCRIPT = fs.readFileSync(new URL("../../deck-service/src/preview_proxy/ins
 const LINES = Array.from({ length: 41 }, (_, n) => `const line${n + 10} = "<b>${n}</b>";`);
 
 const appPage = (script) => `<!doctype html><html><head>${script ? '<script src="/inspect.js"></script>' : ""}<title>店</title></head>
-<body><button id="buy" data-loc="src/Buy.tsx:30:2">買う</button><p id="note" data-loc="src/index.ts:1">説明</p>
+<body><button id="buy" data-loc="src/Buy.tsx:30:2">買う</button><div data-loc="src/Layout.tsx:7"><p id="note" data-loc="src/index.ts:1">説明</p></div>
 <script>window.clicks = 0; buy.onclick = () => { clicks += 1; };
 window.tell = (message) => parent.postMessage(JSON.stringify(message), "*");</script></body></html>`;
 
@@ -133,9 +133,16 @@ async function main() {
     assert.ok(seen, "指す行が見えない");
     assert.deepEqual(resolved, [["src/Buy.tsx"]]);
     assert.equal(await frame.evaluate(() => clicks), 0);
-    await card(at).getByRole("button", { name: "入力欄に入れる" }).click();
+    // 下に貼り付いた入力欄に隠れず、そのまま押せる。
+    const insert = card(at).getByRole("button", { name: "入力欄に入れる" });
+    const clear = await insert.evaluate((button) => {
+      const { left, top, width, height } = button.getBoundingClientRect();
+      return document.elementFromPoint(left + width / 2, top + height / 2) === button;
+    });
+    assert.ok(clear, "「入力欄に入れる」が隠れている");
+    await insert.click();
     const text = await page.locator(".session-foot textarea").inputValue();
-    assert.ok(text.includes("`web/src/Buy.tsx:30`") && text.includes("「買う」"), text);
+    assert.ok(text.includes("`web/src/Buy.tsx:30`") && text.includes("`買う`"), text);
     // 終わったら、アプリはふつうに動く。
     await (mobile ? buy.tap() : buy.click());
     assert.equal(await frame.evaluate(() => clicks), 1);
@@ -156,7 +163,7 @@ async function main() {
       await card(at).getByLabel("b/src/index.ts の一部").waitFor();
       assert.equal(await second.getAttribute("aria-pressed"), "true");
     },
-    async "頼んでいない知らせと、よそのオリジンの知らせは受けない"() {
+    async "頼んでいない知らせと、枠の外からの知らせは受けない"() {
       const at = await open();
       const fake = {
         deck_inspect: "picked",
@@ -176,11 +183,23 @@ async function main() {
       await card(at).getByText("うそ").waitFor();
       assert.equal(await card(at).getByText("2つ目").count(), 0);
     },
+    async "枠がよそのオリジンへ移ったら、そこからの知らせは受けない"() {
+      const at = await open();
+      await start(at);
+      await at.frame.evaluate((to) => location.replace(to), `${origin.replace("127.0.0.1", "localhost")}/bare`);
+      await until(() => at.frame.url().includes("localhost"), "移ること");
+      await at.frame.waitForFunction(() => document.readyState === "complete" && window.tell);
+      await at.frame.evaluate(() =>
+        tell({ deck_inspect: "picked", page: { path: "/", title: "" }, element: { tag: "b", text: "うそ", selector: "b" }, sources: [] }),
+      );
+      await at.page.getByText("このページでは要素を選べません").waitFor();
+      assert.equal(await card(at).count(), 0);
+    },
     async "選んでいる途中で読み込み直しても、続けて選べる。Escape でやめる"() {
       const at = await open();
       await start(at);
-      await at.frame.evaluate(() => location.reload());
-      await at.frame.waitForFunction(() => document.readyState === "complete" && window.clicks === 0);
+      await at.frame.evaluate(() => { window.old = true; location.reload(); });
+      await at.frame.waitForFunction(() => !window.old && document.readyState === "complete" && window.clicks === 0);
       await at.page.waitForTimeout(500);
       await at.frame.locator("#buy").click();
       await card(at).waitFor();
@@ -190,6 +209,27 @@ async function main() {
       await at.page.waitForTimeout(700);
       await at.frame.locator("#buy").click();
       assert.equal(await at.frame.evaluate(() => clicks), 1);
+    },
+    async "絵文字の半分のような、壊れた文字のある要素も選べる"() {
+      const at = await open();
+      await at.frame.evaluate(() => { buy.textContent = "\ud83d"; });
+      await start(at);
+      await at.frame.locator("#buy").click();
+      await card(at).getByText("\ufffd").waitFor();
+    },
+    async "速く押し直しても、枠だけが選ぶ状態に残らない"() {
+      const at = await open();
+      await at.page.evaluate(() => {
+        const button = document.querySelector(".app-pick-start button");
+        for (let n = 0; n < 3; n += 1) button.click();
+      });
+      await at.page.waitForTimeout(500);
+      const on = await at.page.getByRole("button", { name: "選ぶのをやめる" }).count();
+      await at.frame.locator("#buy").click();
+      await at.page.waitForTimeout(700);
+      // 選べるか、アプリに届くかのどちらか。どちらでもない（飲み込まれる）ことがない。
+      assert.equal(await card(at).count(), on);
+      assert.equal(await at.frame.evaluate(() => clicks), 1 - on);
     },
     async "スクリプトの入らないページでは、選べないと言う"() {
       const at = await open("/bare");

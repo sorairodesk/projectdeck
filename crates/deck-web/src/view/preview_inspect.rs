@@ -30,6 +30,9 @@ pub fn PreviewInspect(
     /// 今見えているか。隠れたら、選ぶのをやめる。
     #[prop(into)]
     shown: Signal<bool>,
+    /// 枠の中で、ページを読み込み終えた回数。
+    #[prop(into)]
+    loads: Signal<u32>,
     /// 枠に出している URL。
     #[prop(into)]
     url: Signal<Option<String>>,
@@ -42,7 +45,8 @@ pub fn PreviewInspect(
     let picked = RwSignal::new(None::<Picked>);
     // `None` は確かめている途中。
     let rows = RwSignal::new(None::<Vec<Row>>);
-    let elsewhere = RwSignal::new(false);
+    // この会話と別の worktree のアプリか。確かめられていなければ `None`。
+    let elsewhere = RwSignal::new(None::<bool>);
     let place = RwSignal::new(None::<Place>);
     let source = RwSignal::new(None::<PreviewSource>);
     let inserted = RwSignal::new(false);
@@ -129,7 +133,7 @@ pub fn PreviewInspect(
         rows.try_set(None);
         place.try_set(None);
         source.try_set(None);
-        elsewhere.try_set(false);
+        elsewhere.try_set(None);
         inserted.try_set(false);
         error.try_set(None);
         reveal(card);
@@ -188,6 +192,9 @@ pub fn PreviewInspect(
                 answered.try_set_value(asked.try_get_value().unwrap_or_default());
                 if on {
                     error.try_set(None);
+                } else {
+                    // 速く押し直したときなど。枠だけが選ぶ状態に残ると、次に押したことが飲み込まれる。
+                    say(inspect::STOP);
                 }
             }
             FromApp::Picking { on: false } => {
@@ -202,7 +209,10 @@ pub fn PreviewInspect(
         }
     });
     let keys = window_event_listener(ev::keydown, move |event| {
-        if event.key() == "Escape" && picking.try_get_untracked() == Some(true) {
+        if event.key() == "Escape"
+            && !event.is_composing()
+            && picking.try_get_untracked() == Some(true)
+        {
             event.prevent_default();
             stop();
         }
@@ -223,6 +233,14 @@ pub fn PreviewInspect(
         now
     });
 
+    // 選んでいる途中で読み込み終えたら、もう一度頼む。スクリプトの入らないページへ移っていれば、返事が
+    // 来ないので断りが出る。
+    Effect::new(move |before: Option<()>| {
+        loads.get();
+        if before.is_some() && picking.get_untracked() {
+            start();
+        }
+    });
     Effect::new(move |_| {
         if !shown.get() && picking.get_untracked() {
             stop();
@@ -231,10 +249,23 @@ pub fn PreviewInspect(
 
     let slot = use_context::<ComposerSlot>();
     let can_insert = move || slot.is_some_and(|slot| slot.attached() && !slot.blocked());
+    // 場所と、どの worktree のものかが決まるまでは入れない。
+    let finding = move || {
+        rows.with(Option::is_none)
+            || place.with(Option::is_some)
+                && source.with(Option::is_none)
+                && error.with(Option::is_none)
+    };
     let insert = move |_| {
         let quote = picked.with_untracked(|picked| {
             let picked = picked.as_ref()?;
-            let place = place.get_untracked();
+            let mut place = place.get_untracked();
+            // 行がファイルの長さを超えていたら、引用にも入れない。
+            source.with_untracked(|source| {
+                if let (Some(place), Some(source)) = (&mut place, source) {
+                    place.line = source.line;
+                }
+            });
             Some(inspect::quote(
                 picked,
                 place.as_ref(),
@@ -256,7 +287,15 @@ pub fn PreviewInspect(
                 {move || if picking.get() { "選ぶのをやめる" } else { "要素を選ぶ" }}
             </button>
             <span class="hint" role="status">
-                {move || picking.get().then_some("アプリの中の、調べたい所を1回押してください。")}
+                {move || {
+                    if picking.get() {
+                        "アプリの中の、調べたい所を1回押してください。"
+                    } else if picked.with(Option::is_some) {
+                        "選びました。結果はこの下です。"
+                    } else {
+                        ""
+                    }
+                }}
             </span>
         </div>
         {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{m}</Notice> })}
@@ -269,7 +308,7 @@ pub fn PreviewInspect(
                             <code>{element.tag}</code>
                             {(!element.text.is_empty()).then(|| format!("「{}」", element.text))}
                         </p>
-                        {move || elsewhere.get().then(|| view! {
+                        {move || (elsewhere.get() == Some(true)).then(|| view! {
                             <p class="hint">"この会話とは別の作業フォルダで動いているアプリです。"</p>
                         })}
                         {move || match rows.get() {
@@ -285,7 +324,7 @@ pub fn PreviewInspect(
                         }}
                         {move || source.get().map(source_view)}
                         <div class="actions">
-                            <button type="button" disabled=move || !can_insert() on:click=insert>
+                            <button type="button" disabled=move || finding() || !can_insert() on:click=insert>
                                 "入力欄に入れる"
                             </button>
                             <span class="hint" role="status">
@@ -299,10 +338,18 @@ pub fn PreviewInspect(
     }
 }
 
-/// 結果を見える所へ送る（枠が画面の高さほどあるので、下に隠れる）。
+/// 結果を見える所へ送る（枠が画面の高さほどあるので、下に隠れる）。画面の下には会話の入力欄が貼り付いて
+/// いるので、その上までにする。
 fn reveal(card: NodeRef<Div>) {
     request_animation_frame(move || {
         if let Some(card) = card.try_get_untracked().flatten() {
+            let foot = document().query_selector(".session-foot").ok().flatten();
+            let height = window().inner_height().ok().and_then(|h| h.as_f64());
+            if let (Some(foot), Some(height)) = (foot, height) {
+                let covered = (height - foot.get_bounding_client_rect().top()).max(0.0);
+                let style = web_sys::HtmlElement::style(&card);
+                let _ = style.set_property("scroll-margin-bottom", &format!("{covered}px"));
+            }
             let nearest = web_sys::ScrollIntoViewOptions::new();
             nearest.set_block(web_sys::ScrollLogicalPosition::Nearest);
             card.scroll_into_view_with_scroll_into_view_options(&nearest);
@@ -310,9 +357,13 @@ fn reveal(card: NodeRef<Div>) {
     });
 }
 
-fn note_place(elsewhere: RwSignal<bool>, here: StoredValue<SessionId>, sessions: &[SessionId]) {
+fn note_place(
+    elsewhere: RwSignal<Option<bool>>,
+    here: StoredValue<SessionId>,
+    sessions: &[SessionId],
+) {
     if let Some(is) = here.try_with_value(|here| inspect::elsewhere(sessions, here)) {
-        elsewhere.try_set(is);
+        elsewhere.try_set(Some(is));
     }
 }
 

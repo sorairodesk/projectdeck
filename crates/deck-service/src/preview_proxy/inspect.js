@@ -249,7 +249,12 @@
     });
   }
 
-  const post = (message, origin) => window.parent.postMessage(JSON.stringify(message), origin);
+  /// 片割れのサロゲート（絵文字の半分）は、受ける側が全部を読めなくなるので替える。
+  const whole = (text) => Array.from(text, (c) => (/^[\ud800-\udfff]$/.test(c) ? "\ufffd" : c)).join("");
+  const post = (message, origin) => {
+    const text = JSON.stringify(message, (_, value) => (typeof value === "string" ? whole(value) : value));
+    window.parent.postMessage(text, origin);
+  };
 
   function hide() {
     clearTimeout(hiding);

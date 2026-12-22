@@ -47,6 +47,7 @@ pub fn PreviewView(
     let working = RwSignal::new(false);
     // 枠に出している URL。
     let frame = RwSignal::new(None::<String>);
+    let loads = RwSignal::new(0_u32);
     let frame_node = NodeRef::<leptos::html::Iframe>::new();
     let device = RwSignal::new(Device::Fit);
     let log = RwSignal::new(None::<TrackPreviewLog>);
@@ -311,6 +312,7 @@ pub fn PreviewView(
                 <div class="app-preview-frame" class:fit=move || device.get() == Device::Fit>
                     <iframe
                         node_ref=frame_node
+                        on:load=move |_| { loads.try_update(|count| *count += 1); }
                         title="作っているアプリ"
                         src=url
                         sandbox=SANDBOX
@@ -318,7 +320,7 @@ pub fn PreviewView(
                         style=move || device.get().style()
                     ></iframe>
                 </div>
-                <PreviewInspect track session shown frame=frame_node url=frame />
+                <PreviewInspect track session shown frame=frame_node loads url=frame />
                 <p class="hint">"同じブラウザで見られるのは、あとから開いた作業のアプリだけです。前に開いた作業のアプリのタブは閉じてください。"</p>
             })}
         </section>
