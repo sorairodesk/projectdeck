@@ -128,8 +128,7 @@ fn policy_fingerprint(
 /// `If-Match` が今の `ETag` と一致するか（強い比較）。`*` は、ヘッダー全体が `*` のときだけ、存在する企画との
 /// 一致とみなす。形の崩れたヘッダーは、途中に今の `ETag` があっても一致しない。
 fn if_match_holds(header: &str, current: &str) -> bool {
-    header.trim() == "*"
-        || strong_tags(header).is_some_and(|tags| tags.iter().any(|tag| *tag == current))
+    header.trim() == "*" || strong_tags(header).is_some_and(|tags| tags.contains(&current))
 }
 
 /// entity-tag のリストから、強いタグ（引用符を含む）を取り出す。引用符の中のカンマは区切りにせず、空の要素は
