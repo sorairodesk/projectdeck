@@ -651,6 +651,56 @@ pub struct TrackProvenanceQuery {
     pub track: TrackId,
 }
 
+/// PR の番号から、つながる Track の出所を引く口（`GET /v2/pr-provenance?repo=<owner/name>&number=<番号>`、
+/// #225）。[`crate::Route`] には入れない。
+pub const PR_PROVENANCE_PATH: &str = "/v2/pr-provenance";
+
+/// [`PR_PROVENANCE_PATH`] の問い合わせ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PrProvenanceQuery {
+    /// `owner/name`。大文字と小文字は区別しない。
+    pub repo: String,
+    /// PR の番号。
+    pub number: u32,
+}
+
+/// Track の作業セッション1つの、起動の記録（#225）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionProvenance {
+    pub session: SessionId,
+    /// Track かつないだ Issue に紐づいた時刻（[`CardSession::started_at`]）。読めなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+    /// 実行役が最後に使ったモデル（`AgentSession::model`）。起動の記録の `model` は `opus` のような別名の
+    /// ことがあるので、解いた名前をここで見る。途中で変わったときも最後の1つだけ。分からなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_model: Option<String>,
+    /// 起動の古い順で、設定が変わったときだけ増える。空なら記録なし（記録を残す前の版で起動した、Deck が
+    /// 起動していない）で、省かずに空の配列で出す。
+    pub launches: Vec<crate::LaunchStamp>,
+}
+
+/// [`TRACK_PROVENANCE_PATH`] の応答：[`TrackProvenance`] の欄に、作業セッションの起動の記録を足したもの
+/// （#225）。`sessions` を知らない読み手は [`TrackProvenance`] のまま読める。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TrackProvenanceDetail {
+    #[serde(flatten)]
+    pub provenance: TrackProvenance,
+    /// 看板のカードに出るのと同じ作業セッション（[`TrackCard::sessions`]。会話用と統括 bot は入らない）。
+    /// 始めた時刻の古い順で、時刻が読めないものは後ろ。なければ空（省く）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<SessionProvenance>,
+}
+
+/// [`PR_PROVENANCE_PATH`] の応答（#225）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PrProvenance {
+    pub pr: GitHubItem,
+    /// PR をつないだ Track と、PR が対応する Issue をつないだ Track（最初に作った順）。しまった Track は
+    /// 入らない。1つもなければ空。
+    pub tracks: Vec<TrackProvenanceDetail>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

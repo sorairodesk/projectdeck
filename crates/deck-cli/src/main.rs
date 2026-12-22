@@ -48,6 +48,7 @@ use deck_cli::{
     overnight_on_request, overnight_summary_lines, parse_mcp_calls, parse_overnight, parse_queue,
     picked_entry, queue_entry_title, queue_lines, remove_prompt, remove_queue_entry, set_overnight,
 };
+use deck_cli::{ProvenanceOf, fetch_pr_provenance, pr_provenance_lines};
 use deck_cli::{calibration_lines, fetch_calibration};
 
 fn main() -> ExitCode {
@@ -313,13 +314,23 @@ fn run_track(args: &[String], server: Option<String>) -> Result<(), CliError> {
             }
         }
         TrackCommand::Provenance(cmd) => {
-            let provenance = fetch_provenance(&cmd.server, &cmd.id)?;
-            if cmd.json {
-                print_json(&provenance)
-            } else {
-                print_lines(provenance_lines(&provenance, local_utc_offset()));
-                Ok(())
+            match &cmd.of {
+                ProvenanceOf::Track(id) => {
+                    let found = fetch_provenance(&cmd.server, id)?;
+                    if cmd.json {
+                        return print_json(&found);
+                    }
+                    print_lines(provenance_lines(&found, local_utc_offset()));
+                }
+                ProvenanceOf::Pr { repo, number } => {
+                    let found = fetch_pr_provenance(&cmd.server, repo, *number)?;
+                    if cmd.json {
+                        return print_json(&found);
+                    }
+                    print_lines(pr_provenance_lines(&found, local_utc_offset()));
+                }
             }
+            Ok(())
         }
         TrackCommand::ModelSuggestion(cmd) => {
             let suggestion = fetch_model_suggestion(&cmd)?;
