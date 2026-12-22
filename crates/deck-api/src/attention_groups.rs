@@ -77,7 +77,9 @@ pub enum AnswerConflictState {
     KeepLater,
     /// 別の問いなのでこのままにすると決めた。同じ組では、もう聞かない。
     Separate,
-    /// 選ばずに閉じた。
+    /// 案を選ばず、文章で答えた。その文を、両方の側の相手に伝える。
+    Written,
+    /// 答えずに閉じた。
     Dismissed,
     /// 1日の上限を超えたので、判断待ちを開かずに記録だけした。
     OverLimit,

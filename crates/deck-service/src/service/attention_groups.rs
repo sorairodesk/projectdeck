@@ -33,7 +33,8 @@
 //! ## 決まったあと
 //!
 //! Deck は閉じた答えを書き換えない。変わる側の質問をした bot には決まった答えを知らせ、クラウドの
-//! エージェントには `get_answers` の `settled` で返す。もう進んだ作業を戻すかは、頼んだ側が利用者に聞く。
+//! エージェントには `get_answers` の `settled` で返す。利用者が3つの案でなく文章で答えたら、その文を両方の
+//! 相手に伝える（[`settled`]）。もう進んだ作業を戻すかは、頼んだ側が利用者に聞く。
 //!
 //! この判断待ちには期限を付けない（`hold`）。窓口とおやすみモードの線（`cloud/answer_line.rs`）には
 //! 書かないので、利用者が画面で答えるまで待つ。企画の「判断待ちが多いので作業を止める」数にも入れない
@@ -71,8 +72,10 @@ const GROUP_MAX: usize = 200;
 const LISTED: usize = 100;
 /// 食い違いの判断待ちに出す、問いの長さの上限（文字）。
 const ASK_CHARS: usize = 300;
-/// 食い違いの判断待ちに出す、答えの長さの上限（文字）。
-const ANSWER_CHARS: usize = 80;
+/// 食い違いの判断待ちの本文に出す、答えと添えた直しの長さの上限（文字）。
+const BODY_CHARS: usize = 1_000;
+/// 選択肢と出どころに短く出す文の長さの上限（文字）。
+const LABEL_CHARS: usize = 80;
 /// 選択肢の3つ目。
 const SEPARATE_OPTION: &str = "別の問いなのでこのまま";
 
@@ -281,11 +284,73 @@ fn covered(name: &str, others: &BTreeSet<String>) -> bool {
     rest.trim().is_empty()
 }
 
-/// 打ち消しの問い（「〜しないようにしますか」）か。同じ「はい」でも、逆の意味になる。
+/// 打ち消しの問い（「〜しないようにしますか」）か。同じ「はい」でも、逆の意味になる。尋ねている文だけを見て、
+/// 「〜で問題ないですか」のような決まった尋ね方は除く。
 fn negated(question: &str) -> bool {
-    ["ない", "ません"]
+    const PLAIN: [&str; 9] = [
+        "問題ない",
+        "問題ありません",
+        "構わない",
+        "構いません",
+        "かまわない",
+        "かまいません",
+        "ではない",
+        "じゃない",
+        "ではありません",
+    ];
+    let mut asking = Vec::new();
+    let mut all = Vec::new();
+    for sentence in question.split_inclusive(['。', '？', '?', '\n']) {
+        all.push(sentence);
+        let end = sentence.trim_end_matches(|c: char| c.is_whitespace() || c == '。' || c == '*');
+        if end.ends_with(['か', '？', '?']) {
+            asking.push(sentence);
+        }
+    }
+    let sentences = if asking.is_empty() { all } else { asking };
+    sentences.into_iter().any(|sentence| {
+        let rest = PLAIN
+            .iter()
+            .fold(sentence.to_owned(), |rest, word| rest.replace(word, ""));
+        rest.contains("ない") || rest.contains("ません")
+    })
+}
+
+/// 聞いた相手ごとに指すものが違う問い（「この PR を入れてよいですか」「どう進めますか」）か。文が同じでも、
+/// 別のことを聞いている。
+fn points_at_its_own(question: &str) -> bool {
+    const POINTING: [&str; 16] = [
+        "この",
+        "その",
+        "今の",
+        "今回",
+        "上の",
+        "上記",
+        "以下",
+        "次の",
+        "どう進め",
+        "どう対応",
+        "this pr",
+        "this pull request",
+        "this change",
+        "this plan",
+        "this approach",
+        "these changes",
+    ];
+    // 指していても、だれが聞いても同じもの。
+    const SHARED: [&str; 5] = [
+        "そのまま",
+        "この企画",
+        "このプロジェクト",
+        "このリポジトリ",
+        "このアプリ",
+    ];
+    let question = SHARED
         .iter()
-        .any(|word| question.contains(word))
+        .fold(question.to_ascii_lowercase(), |rest, word| {
+            rest.replace(word, "")
+        });
+    POINTING.iter().any(|word| question.contains(word))
 }
 
 /// 同じことを聞いているか。画面の組と同じ見分けに、名指ししているものと前提の確かめを足す。画面は
@@ -298,6 +363,9 @@ fn same_question(a: &AttentionItem, b: &AttentionItem) -> bool {
         ..item.clone()
     };
     let (a, b) = (bare(a), bare(b));
+    if points_at_its_own(&a.ask) || points_at_its_own(&b.ask) {
+        return false;
+    }
     if similar(&a, &b).is_none() {
         return false;
     }
@@ -419,7 +487,7 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
-/// 答えの文（鍵らしい文字列は伏せる）。文に差し込むので、かぎ括弧は中で閉じない形に替える。
+/// 答えの全文（鍵らしい文字列は伏せる）。相手に伝えるのはこれで、途中で切らない。
 fn answer_text(item: &AttentionItem) -> String {
     let text = match &item.answer {
         Some(AttentionAnswer::Choice(choice)) => choice
@@ -432,19 +500,35 @@ fn answer_text(item: &AttentionItem) -> String {
         Some(AttentionAnswer::Text(text)) => text.text.clone(),
         _ => String::new(),
     };
-    clip(&crate::redact::redacted(&text), ANSWER_CHARS)
-        .replace('「', "『")
-        .replace('」', "』")
+    crate::redact::redacted(text.trim())
 }
 
-/// 選んだ案に添えた、直してほしいこと。
+/// 選んだ案に添えた、直してほしいこと（全文）。
 fn answer_edits(item: &AttentionItem) -> Option<String> {
     match &item.answer {
         Some(AttentionAnswer::Choice(ChoiceAnswer {
             edits: Some(edits), ..
-        })) => Some(clip(&crate::redact::redacted(edits), ASK_CHARS)),
+        })) if !edits.trim().is_empty() => Some(crate::redact::redacted(edits.trim())),
         _ => None,
     }
+}
+
+/// 判断待ちに出す答え。1行にして上限で切り、文に差し込むので、かぎ括弧は中で閉じない形に替える。`other`
+/// （もう片方の答え）と上限まで同じなら、違いの出る所から出す。
+fn shown_text(text: &str, other: &str, max: usize) -> String {
+    let line = |text: &str| clip(text, usize::MAX);
+    let (text, other) = (line(text), line(other));
+    let mut cut = clip(&text, max);
+    if text != other && cut == clip(&other, max) {
+        let same = text
+            .chars()
+            .zip(other.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let rest: String = text.chars().skip(same.saturating_sub(10)).collect();
+        cut = format!("…{}", clip(&rest, max));
+    }
+    cut.replace('「', "『").replace('」', "』")
 }
 
 /// どの範囲の質問か。同じ範囲のものだけを比べる。
@@ -502,7 +586,7 @@ fn source(item: &AttentionItem, state: &StoredState, dots: &[CoordinatorRecord])
         .as_ref()
         .map_or_else(String::new, |id| format!("{} の", name(id)));
     let title = track.map_or_else(String::new, |track| {
-        format!("「{}」", clip(&track.title, ANSWER_CHARS))
+        format!("「{}」", clip(&track.title, LABEL_CHARS))
     });
     Source {
         scope: project.map_or(Scope::Unknown, Scope::Project),
@@ -548,10 +632,13 @@ struct Shown<'a> {
 }
 
 impl Shown<'_> {
-    fn lines(&self, head: &str) -> String {
+    fn lines(&self, head: &str, other: &AttentionItem) -> String {
+        let edits = answer_edits(self.item).map_or_else(String::new, |edits| {
+            format!("\n添えた直し：{}", clip(&edits, BODY_CHARS))
+        });
         format!(
-            "**{head}：**「{}」\n{}、{}（{} の質問）\n> {}",
-            answer_text(self.item),
+            "**{head}：**「{}」{edits}\n{}、{}（{} の質問）\n> {}",
+            shown_text(&answer_text(self.item), &answer_text(other), BODY_CHARS),
             self.at,
             self.who,
             self.source,
@@ -572,6 +659,10 @@ fn conflict_item(
         0 => String::new(),
         n => format!("\n\nほかに {n} 件の似た質問も、前と同じ答えです。"),
     };
+    let label = |item, other| {
+        let (text, other) = (answer_text(item), answer_text(other));
+        shown_text(&text, &other, LABEL_CHARS)
+    };
     AttentionItem {
         id,
         kind: AttentionKind::Decision,
@@ -579,14 +670,14 @@ fn conflict_item(
         ask: format!(
             "似た質問に、違う答えが出ています。どちらにそろえますか。\n\n{}{more}\n\n{}\n\n\
              そろえると、答えが変わる側の質問をしたエージェントに、決まった答えを知らせます\
-             （クラウドの作業には、次に答えを読みに来たときに伝わります）。\
+             （クラウドの作業には、次に答えを読みに来たときに伝わります）。文章で答えると、両方に伝えます。\
              閉じた答えの記録は書き換えず、もう進んだ作業も自動では戻しません。",
-            earlier.lines("前の答え"),
-            later.lines("後の答え"),
+            earlier.lines("前の答え", later.item),
+            later.lines("後の答え", earlier.item),
         ),
         options: vec![
-            format!("前の答え「{}」にそろえる", answer_text(earlier.item)),
-            format!("後の答え「{}」にそろえる", answer_text(later.item)),
+            format!("前の答え「{}」にそろえる", label(earlier.item, later.item)),
+            format!("後の答え「{}」にそろえる", label(later.item, earlier.item)),
             SEPARATE_OPTION.into(),
         ],
         multi_select: false,
@@ -610,20 +701,20 @@ fn conflict_item(
     }
 }
 
-/// 決まった答えを、違う答えを受け取っていた bot に知らせる文。
-fn settled_notice(asked: &AttentionItem, decided: &AttentionItem) -> String {
-    let edits = answer_edits(decided).map_or_else(String::new, |edits| {
+/// 決まった答えを、質問をした bot に知らせる文。
+fn settled_notice(asked: &AttentionItem, settled: &Settled) -> String {
+    let edits = settled.edits.as_ref().map_or_else(String::new, |edits| {
         format!("\n決まった答えに添えて直してほしいこと: {edits}")
     });
     format!(
         "［Deck からの答えの知らせ］あなたの質問と似た質問に違う答えが出ていたので、Deck が利用者に、どちらに\
-         そろえるかを聞きました。利用者は、下の「決まった答え」にそろえると決めました。\n\
+         そろえるかを聞きました。利用者は、下の「決まった答え」のとおりに決めました。\n\
          質問: {}\nあなたが受け取った答え: 「{}」\n決まった答え: 「{}」{edits}\n\
          この先は、決まった答えに合わせて進めてください。もう進めた作業は、自分の判断で戻さないでください。\
          戻す必要があれば、何をどう戻すかを書いて ask_user で利用者に聞いてください。",
         clip(question(asked), ASK_CHARS),
         answer_text(asked),
-        answer_text(decided),
+        settled.answer,
     )
 }
 
@@ -640,24 +731,46 @@ fn state_of(inner: &Inner, conflict: &Conflict) -> Option<AnswerConflictState> {
             [1] => AnswerConflictState::KeepLater,
             _ => AnswerConflictState::Separate,
         },
+        (_, Some(AttentionAnswer::Text(_))) => AnswerConflictState::Written,
         _ => AnswerConflictState::Dismissed,
     })
 }
 
-/// 決まった答えと、答えが変わる質問。そろえると決めたものだけ。
-fn settled(
-    conflict: &Conflict,
-    state: AnswerConflictState,
-) -> Option<(&AttentionId, Vec<&AttentionId>)> {
-    let (kept, changed) = match state {
-        AnswerConflictState::KeepEarlier => (&conflict.earlier, &conflict.later),
-        AnswerConflictState::KeepLater => (&conflict.later, &conflict.earlier),
+/// 食い違いの決まり方のうち、質問をした相手に伝えるもの。
+struct Settled {
+    answer: String,
+    edits: Option<String>,
+    /// 伝える相手の質問。
+    changed: Vec<AttentionId>,
+    decided_at: Option<Timestamp>,
+}
+
+/// 利用者がどう決めたか。まだ決まっていないものと、だれにも伝えることのないもの（「別の問い」、答えずに
+/// 閉じた）は `None`。
+///
+/// そろえると決めたら、答えが変わる側と、聞いているあいだに加わったものに伝える。文章で答えたときは、
+/// どちらの側にも関わるので、全部の相手に伝える。
+fn settled(inner: &Inner, conflict: &Conflict) -> Option<Settled> {
+    let read = |id: &AttentionId| inner.store.attention(id).ok();
+    let card = read(conflict.attention.as_ref()?)?;
+    let none = Vec::new();
+    let (decided, [one, two]) = match state_of(inner, conflict)? {
+        AnswerConflictState::KeepEarlier => {
+            (read(conflict.earlier.first()?)?, [&conflict.later, &none])
+        }
+        AnswerConflictState::KeepLater => {
+            (read(conflict.later.first()?)?, [&conflict.earlier, &none])
+        }
+        AnswerConflictState::Written => (card.clone(), [&conflict.earlier, &conflict.later]),
         _ => return None,
     };
-    Some((
-        kept.first()?,
-        changed.iter().chain(&conflict.others).collect(),
-    ))
+    let changed = one.iter().chain(two).chain(&conflict.others);
+    Some(Settled {
+        answer: answer_text(&decided),
+        edits: answer_edits(&decided),
+        changed: changed.cloned().collect(),
+        decided_at: card.resolved_at,
+    })
 }
 
 impl Service {
@@ -849,7 +962,7 @@ impl Service {
     ///
     /// `earlier` のどれかが入っている記録か、並べた質問が `later`・`newest`（`earlier` のいちばん新しいもの）の
     /// どちらとも同じ問いの記録を、同じ組とみなす。
-    /// 後のほうは、開いているもの・「別の問い」と答えたもの・24時間のうちに聞いたものだけ（そろえると決めた
+    /// どちらも、開いているもの・「別の問い」と答えたもの・24時間のうちに聞いたものだけ（そろえると決めた
     /// あと日がたって、また食い違ったら聞く）。上限で聞かなかったものは、まだ聞いていない。
     fn join_conflict(
         &self,
@@ -864,14 +977,14 @@ impl Service {
         let found = records.iter().enumerate().rev().find_map(|(at, record)| {
             record.attention.as_ref()?;
             let state = state_of(inner, record)?;
-            let member = earlier.iter().any(|item| record.has(&item.id));
             let lasting = matches!(
                 state,
                 AnswerConflictState::Open | AnswerConflictState::Separate
-            ) || record.found_at.secs_until(now) < EARLIER_ANSWER_SECS;
-            if !member && !lasting {
+            ) || record.found_at.secs_until(now) <= EARLIER_ANSWER_SECS;
+            if !lasting {
                 return None;
             }
+            let member = earlier.iter().any(|item| record.has(&item.id));
             let sides = (asked(record.earlier.first()), asked(record.later.first()));
             let same = |item: &AttentionItem| {
                 [&sides.0, &sides.1]
@@ -904,8 +1017,8 @@ impl Service {
         true
     }
 
-    /// 答えの出た食い違いを、答えが変わる側の bot に知らせる。知らせる前に落ちたものも、次に呼ばれたときに
-    /// 知らせる。
+    /// 答えの出た食い違いを、質問をした bot に知らせる。ここへ来る前に落ちたものも、次に呼ばれたときに
+    /// 知らせる。bot がターンの途中なら、ふつうの答えの知らせと同じ列で待つ（その間に落ちると消えるのも同じ）。
     fn tell_settled_conflicts(&self, runtime: &mut dyn AgentRuntime) {
         let waiting: Vec<Conflict> = lock(&self.attention_groups)
             .file
@@ -923,20 +1036,14 @@ impl Service {
                 if state == AnswerConflictState::Open {
                     continue;
                 }
-                let read = |id: &AttentionId| inner.store.attention(id).ok();
-                settled(&conflict, state)
-                    .and_then(|(decided, changed)| Some((read(decided)?, changed)))
-                    .map(|(decided, changed)| {
-                        changed
-                            .into_iter()
-                            .filter_map(read)
-                            .filter_map(|asked| {
-                                let dot = dot_questions::asker(&asked.id)?;
-                                Some((dot, settled_notice(&asked, &decided)))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
+                settled(&inner, &conflict).map_or_else(Vec::new, |settled| {
+                    let told = |id: &AttentionId| {
+                        let dot = dot_questions::asker(id)?;
+                        let asked = inner.store.attention(id).ok()?;
+                        Some((dot, settled_notice(&asked, &settled)))
+                    };
+                    settled.changed.iter().filter_map(told).collect()
+                })
             };
             for (dot, text) in notices {
                 self.queue_dot_result(runtime, &dot, text);
@@ -959,17 +1066,14 @@ impl Service {
             if !conflict.has(id) {
                 return None;
             }
-            let (decided, changed) = settled(conflict, state_of(inner, conflict)?)?;
-            if !changed.contains(&id) {
-                return None;
-            }
-            let decided = inner.store.attention(decided).ok()?;
-            let asked = inner.store.attention(conflict.attention.as_ref()?).ok()?;
-            Some(json!({
-                "answer": answer_text(&decided),
-                "edits": answer_edits(&decided),
-                "decided_at": asked.resolved_at,
-            }))
+            let settled = settled(inner, conflict)?;
+            settled.changed.contains(id).then(|| {
+                json!({
+                    "answer": settled.answer,
+                    "edits": settled.edits,
+                    "decided_at": settled.decided_at,
+                })
+            })
         })
     }
 
@@ -1182,6 +1286,19 @@ mod tests {
                 "失敗したら自動で再起動するようにしますか",
                 "失敗しても自動で再起動しないようにしますか",
             ),
+            // 聞いた相手ごとに、指すものが違う。
+            (
+                "この方針で進めてよいですか？",
+                "この方針で進めてよいですか？",
+            ),
+            (
+                "この PR をマージしてよいですか？",
+                "この PR をマージしてよいですか？",
+            ),
+            (
+                "テストが落ちました。どう進めますか？",
+                "テストが落ちました。どう進めますか？",
+            ),
         ] {
             assert!(!same(a, b), "{a} / {b}");
             assert!(!same(b, a), "{b} / {a}");
@@ -1197,6 +1314,14 @@ mod tests {
             (
                 "ダークモードを既定にしますか",
                 "ダークモードを既定にしてよいですか",
+            ),
+            (
+                "検索機能を削除してよいですか",
+                "検索機能を削除しても問題ないですか",
+            ),
+            (
+                "設定ファイルは YAML と TOML のどちらにしますか",
+                "設定ファイルは YAML と TOML のどちらにしますか？\n今は設定がないので、どちらでも移行は要りません。",
             ),
         ] {
             assert!(same(a, b), "{a} / {b}");
@@ -1356,12 +1481,29 @@ mod tests {
         assert!(
             made.options
                 .iter()
-                .all(|option| option.chars().count() < ANSWER_CHARS + 20)
+                .all(|option| option.chars().count() < LABEL_CHARS + 20)
         );
         assert_eq!(made.options.iter().collect::<HashSet<_>>().len(), 3);
         // 2026-11-30T00:53:20Z。
         assert_eq!(clock_label(now, 9 * 3600), "11/30 09:53");
         assert_eq!(clock_label(now, -3600), "11/29 23:53");
+    }
+
+    #[test]
+    fn long_answers_are_shown_where_they_differ() {
+        let head = "古い形式の設定ファイルを読み込む処理は残す。".repeat(5);
+        let (a, b) = (format!("{head}両方読む"), format!("{head}移行だけする"));
+        let (short_a, short_b) = (shown_text(&a, &b, 80), shown_text(&b, &a, 80));
+        assert!(
+            short_a.starts_with('…') && short_a.ends_with("両方読む"),
+            "{short_a}"
+        );
+        assert!(short_b.ends_with("移行だけする"), "{short_b}");
+        // 上限までに違いがあれば、頭から出す。
+        assert!(shown_text(&a, "別の答え", 80).starts_with("古い形式"));
+        assert_eq!(shown_text("「A」", "B", 80), "『A』");
+        // 相手に伝える文は切らない。
+        assert_eq!(answer_text(&wrote(dot("？", &[]), &a)), a);
     }
 
     #[test]

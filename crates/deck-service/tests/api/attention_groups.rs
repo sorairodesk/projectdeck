@@ -342,6 +342,60 @@ async fn a_third_answer_is_told_too_when_it_came_before_the_decision() {
 }
 
 #[tokio::test]
+async fn a_written_decision_reaches_both_sides() {
+    let h = deck().await;
+    answered(&h, ask("1", QUESTION), pick(0)).await;
+    answered(&h, ask("2", QUESTION), pick(1)).await;
+    let given = AttentionAnswer::Text(TextAnswer {
+        text: "どちらでもなく JSON に".into(),
+    });
+    reply(&h, &conflict_id("2"), given).await;
+    let told = settled_notices(&h).await;
+    assert_eq!(told.len(), 2, "{told:?}");
+    let decided = "決まった答え: 「どちらでもなく JSON に」";
+    assert!(told.iter().all(|text| text.contains(decided)), "{told:?}");
+    let record = &log(&h).await.conflicts[0];
+    assert_eq!(record.state, AnswerConflictState::Written);
+}
+
+#[tokio::test]
+async fn long_answers_and_their_edits_arrive_whole() {
+    let h = deck().await;
+    let head = "古い形式の設定ファイルを読み込む処理は残す。".repeat(6);
+    let options = [format!("{head}両方読む"), format!("{head}移行だけする")];
+    for (name, index) in [("1", 0), ("2", 1)] {
+        let mut item = ask(name, QUESTION);
+        item.options = options.to_vec();
+        let given = AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![index],
+            edits: Some(format!("字下げは{index}つ")),
+        });
+        answered(&h, item, given).await;
+    }
+    let card = conflicts(&h).await.remove(0);
+    for part in [
+        &options[0],
+        &options[1],
+        "添えた直し：字下げは0つ",
+        "添えた直し：字下げは1つ",
+    ] {
+        assert!(card.ask.contains(part), "{part}: {}", card.ask);
+    }
+    assert!(card.options[0].contains("両方読む"), "{:?}", card.options);
+    assert!(
+        card.options[1].contains("移行だけする"),
+        "{:?}",
+        card.options
+    );
+    reply(&h, &card.id, pick(0)).await;
+    let told = settled_notices(&h).await;
+    assert_eq!(told.len(), 1);
+    assert!(told[0].contains(&format!("受け取った答え: 「{}」", options[1])));
+    assert!(told[0].contains(&format!("決まった答え: 「{}」", options[0])));
+    assert!(told[0].contains("字下げは0つ"));
+}
+
+#[tokio::test]
 async fn a_separate_question_is_never_asked_again() {
     let h = deck().await;
     answered(&h, ask("1", QUESTION), pick(0)).await;

@@ -122,8 +122,13 @@
           "type": "string"
         },
         {
+          "const": "written",
+          "description": "案を選ばず、文章で答えた。その文を、両方の側の相手に伝える。",
+          "type": "string"
+        },
+        {
           "const": "dismissed",
-          "description": "選ばずに閉じた。",
+          "description": "答えずに閉じた。",
           "type": "string"
         },
         {
