@@ -147,7 +147,7 @@ impl Worktree {
 
     /// 今 checkout されているブランチ。セッションは `git checkout`・`git switch` でブランチを移れるので、
     /// `HEAD` を push する形はそのたびに読み直す。字面だけで確かめるときは自分のブランチとみなす。
-    fn current_branch(&self) -> Option<String> {
+    pub(crate) fn current_branch(&self) -> Option<String> {
         if self.follow_links {
             head_branch(&self.root)
         } else {
@@ -170,6 +170,91 @@ impl Worktree {
             !is_protected(&inside.literal)
                 && inside.real.as_deref().is_none_or(|r| !is_protected(r))
         })
+    }
+
+    /// 作業フォルダの中の `path` の、作業フォルダからの相対の道のり。中でなければ `None`。
+    pub(crate) fn relative(&self, path: &str) -> Option<PathBuf> {
+        self.locate(path).map(|inside| inside.literal)
+    }
+
+    /// 作業フォルダの中の `path` が、今あるフォルダか。字面だけで確かめるときは、いつもあるとみなす。
+    pub(crate) fn is_dir(&self, path: &str) -> bool {
+        self.contains(path) && (!self.follow_links || self.root.join(path).is_dir())
+    }
+
+    /// 絶対パスの、作業フォルダより下の部分。作業フォルダで始まらなければそのまま（字面だけで見る）。
+    pub(crate) fn inside_text<'a>(&self, path: &'a str) -> &'a str {
+        self.root
+            .to_str()
+            .and_then(|root| path.strip_prefix(root))
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            .unwrap_or(path)
+    }
+
+    /// 今いる場所 `cwd`（作業フォルダからの相対の道のり）で git を動かすと、この作業フォルダのものとして
+    /// 動くか。途中のフォルダに別の `.git` か、git のフォルダに見えるもの（`HEAD` と `objects`）があると、
+    /// その中の設定（動かすプログラムを書ける）が使われる。
+    pub(crate) fn owns_git_at(&self, cwd: &Path) -> bool {
+        if !self.follow_links {
+            return true;
+        }
+        let mut dir = self.root.clone();
+        if dir.join("HEAD").exists() && dir.join("objects").exists() {
+            return false;
+        }
+        for part in cwd.components() {
+            dir.push(part);
+            if dir.join(".git").symlink_metadata().is_ok()
+                || (dir.join("HEAD").exists() && dir.join("objects").exists())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// origin のリポジトリ（`owner/name`、小文字）。git の設定のファイルを読む。分からなければ `None`。
+    pub(crate) fn origin_repo(&self) -> Option<String> {
+        if !self.follow_links {
+            return None;
+        }
+        let git = git_dir(&self.root)?;
+        // `git worktree add` で作ったフォルダの設定は、共通の git のフォルダにある。
+        let common = match std::fs::read_to_string(git.join("commondir")) {
+            Ok(common) => git.join(common.trim()),
+            Err(_) => git,
+        };
+        let config = std::fs::read_to_string(common.join("config")).ok()?;
+        let url = config
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| *line != "[remote \"origin\"]")
+            .skip(1)
+            .take_while(|line| !line.starts_with('['))
+            .find_map(|line| line.strip_prefix("url")?.trim_start().strip_prefix('='))?
+            .trim()
+            .to_ascii_lowercase();
+        let mut parts = url
+            .trim_end_matches('/')
+            .trim_end_matches(".git")
+            .rsplit(['/', ':']);
+        let (name, owner) = (parts.next()?, parts.next()?);
+        (!name.is_empty() && !owner.is_empty()).then(|| format!("{owner}/{name}"))
+    }
+
+    /// 作業フォルダの直下に、`.gitignore` で外していない `.env` があるか（まとめて `git add` すると入る）。
+    pub(crate) fn has_loose_env(&self) -> bool {
+        if !self.follow_links {
+            return false;
+        }
+        let ignored = std::fs::read_to_string(self.root.join(".gitignore")).is_ok_and(|text| {
+            text.lines()
+                .any(|line| [".env", "/.env", ".env*", "/.env*", "*.env"].contains(&line.trim()))
+        });
+        !ignored
+            && [".env", ".env.local"]
+                .iter()
+                .any(|name| self.root.join(name).symlink_metadata().is_ok())
     }
 
     fn locate(&self, path: &str) -> Option<Inside> {
@@ -528,7 +613,7 @@ pub fn classify_bash(command: &str, worktree: &Worktree) -> RiskTier {
 /// refspec）、`--delete`・`-d`・`:` で始まる refspec、`--all`・`--mirror`・`--tags`、ほかの旗、origin
 /// 以外の送り先、ほかのブランチ、複数の refspec、シェルが特別に読む文字（`;` `&` `|` `$` `` ` `` など）を
 /// 含むものはすべて受けない。
-fn is_own_branch_push(command: &str, worktree: &Worktree) -> bool {
+pub(crate) fn is_own_branch_push(command: &str, worktree: &Worktree) -> bool {
     let Some(own) = worktree.branch() else {
         return false;
     };

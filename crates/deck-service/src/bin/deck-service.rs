@@ -145,6 +145,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
             claude_accounts.ignored.join("、")
         );
     }
+    // 作業セッションを許可待ちで止めずに進める企画（設定の隣の work-autonomy.json、#810）。読めなければ、
+    // 確かめるときは断り、起動するときは切で続ける（今までどおり聞くので、安全なほうに倒れる）。
+    let work_autonomy = match deck_service::load_work_autonomy(Path::new(path), &config) {
+        Ok(settings) => settings,
+        Err(error) if check => return Err(error.into()),
+        Err(error) => {
+            eprintln!("deck-service: {error}（どの企画も、許可は今までどおり聞く）");
+            Default::default()
+        }
+    };
+    if !work_autonomy.ignored.is_empty() {
+        eprintln!(
+            "deck-service: {} の知らない欄を読み飛ばした: {}",
+            deck_service::WORK_AUTONOMY_FILE,
+            work_autonomy.ignored.join("、")
+        );
+    }
+    for project in work_autonomy.projects() {
+        let line = format!("企画 {project} の作業セッションは、戻せる操作を聞かずに進める");
+        if check {
+            println!("{line}");
+        } else {
+            eprintln!("deck-service: {line}");
+        }
+    }
     // 危ない設定の組み合わせ。待ち受けを始める前に調べる。
     let findings = examine_config(&config, Path::new(path));
     if check {
@@ -439,6 +464,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Arc::new(deck_agent::ProcessLoginCheck::default()),
         settings.data_dir.join("claude-account-choices.json"),
     )?;
+    // 作業セッションを許可待ちで止めずに進める企画（docs/work-autonomy.md）。
+    service.enable_work_autonomy(work_autonomy)?;
     // CI の直しの止めどころ。落ちた検査の名前は owner ごとのアカウントの gh で読む。
     service.enable_fix_loop(deck_service::FixLoop {
         settings: config.fix_loop_settings(),

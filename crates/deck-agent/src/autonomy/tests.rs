@@ -1,0 +1,740 @@
+use super::*;
+use crate::testing::TempDir;
+
+fn autonomy() -> WorkAutonomy {
+    WorkAutonomy::new(Some("develop")).unwrap()
+}
+
+/// 字面だけで見る作業フォルダ（ブランチは `feature/x`）。
+fn tree() -> Worktree {
+    Worktree::lexical("/w/deck").with_branch("feature/x")
+}
+
+fn bash(command: &str) -> Verdict {
+    autonomy().judge("Bash", &json!({ "command": command }), None, Some(&tree()))
+}
+
+fn all(commands: &[&str], expected: fn(&Verdict) -> bool, name: &str) {
+    for command in commands {
+        let verdict = bash(command);
+        assert!(
+            expected(&verdict),
+            "{command:?} は {name} のはず: {verdict:?}"
+        );
+    }
+}
+
+/// 小さい Issue 1件を直して Draft PR を出すまでに、実際に使う形。1つも聞かず、言い直させない。
+#[test]
+fn an_ordinary_issue_runs_to_a_draft_pr_without_asking() {
+    all(
+        &[
+            "git status --short --branch",
+            "git branch --show-current",
+            "git log --oneline -10",
+            "cd /w/deck && git diff HEAD~1 --stat",
+            "ls -la docs crates/deck-agent/src",
+            "cat README.md | head -40",
+            "sed -n '10,40p' src/main.rs",
+            "rg -n 'fn main' src -g '*.rs'",
+            "git grep -n \"risk_policy\" -- crates | head -20",
+            "find . -name '*.md' -maxdepth 2 | sort | head",
+            "gh issue view 12 --json title,body --jq '.title'",
+            "gh api 'repos/{owner}/{repo}/issues/12/comments' --jq '.[].body'",
+            "mkdir -p docs/new && touch docs/new/a.md",
+            "mv docs/new/a.md docs/new/b.md",
+            "cp docs/new/b.md docs/new/c.md",
+            "rm docs/new/c.md",
+            "chmod +x docs/new/b.md",
+            "cat > docs/new/b.md <<'EOF'\n# 題\n$HOME\nEOF",
+            "cargo build --locked 2>&1 | tail -20",
+            "cd crates/deck-agent && cargo test --locked risk::tests -- --nocapture 2>&1 | tail -30",
+            "RUST_BACKTRACE=1 timeout 600 cargo test -p deck-agent --locked",
+            "cargo fmt --all -- --check",
+            "cargo fmt --all",
+            "cargo clippy --workspace --all-targets --locked -- -D warnings",
+            "RUSTDOCFLAGS='-D warnings -A rustdoc::private_intra_doc_links' cargo doc --no-deps --locked",
+            "cargo test --locked > target/out.txt 2>&1 || tail -50 target/out.txt",
+            "just test",
+            "npm test",
+            "npm run lint:fix",
+            "python3 -m pytest tests/test_a.py::test_b -q",
+            "python3 -m unittest discover -s .github/scripts -p 'test_*.py'",
+            "git add -A && git commit -m 'fix: 直す'",
+            "git commit -am \"$(cat <<'EOF'\nfix: 直す\n\n`x` と $(y)\nEOF\n)\"",
+            "git fetch origin develop && git merge --no-edit origin/develop",
+            "git stash push -m x -- src/main.rs",
+            "git restore --staged src/main.rs",
+            "git reset HEAD src/main.rs",
+            "git push -u origin feature/x",
+            "git push origin HEAD",
+            "gh pr create --draft --base develop --title '直す' --body-file target/pr.md",
+            "gh pr create -d -B develop -t x -b \"$(cat <<'EOF'\nBefore\nEOF\n)\"",
+            "gh pr edit --body-file target/pr.md",
+            "gh pr view --json number,url",
+            "gh pr checks",
+            "echo done",
+        ],
+        |verdict| matches!(verdict, Verdict::Read | Verdict::Write),
+        "許す",
+    );
+}
+
+#[test]
+fn dangerous_operations_always_ask() {
+    all(
+        &[
+            // main・ほかのブランチ・強制・削除の push。
+            "git push origin main",
+            "git push origin develop",
+            "git push origin feature/x:develop",
+            "git push origin HEAD:main",
+            "git push --force origin feature/x",
+            "git push -f",
+            "git push origin +feature/x",
+            "git push --delete origin feature/x",
+            "git push origin :feature/x",
+            "git push --all",
+            "git push --tags",
+            "git push https://example.com/x.git feature/x",
+            "git push --no-verify origin feature/x",
+            // 履歴・ブランチ・控え・追跡していないファイルの削除。
+            "git reset --hard HEAD~1",
+            "git reset --soft HEAD~1",
+            "git branch -D develop",
+            "git branch -f develop HEAD",
+            "git branch new",
+            "git tag v1",
+            "git clean -fdx",
+            "git stash drop",
+            "git stash clear",
+            "git reflog expire --expire=now --all",
+            "git gc --prune=now",
+            "git update-ref -d refs/heads/develop",
+            "git filter-branch x",
+            "git worktree remove ../x",
+            "git rm -f a.rs",
+            "git add -f .env",
+            "git commit --no-verify -m x",
+            "git commit -nm x",
+            // 設定と権限。
+            "git config user.name x",
+            "git config core.hooksPath x",
+            "git remote set-url origin x",
+            "git config --get remote.origin.url",
+            "gh auth token",
+            "gh secret list",
+            "gh repo edit --visibility private",
+            // PR を先へ進める・外へ書く。
+            "gh pr merge 1 --squash",
+            "gh pr ready",
+            "gh pr review --approve",
+            "gh pr comment 1 --body x",
+            "gh pr create --draft --base main --title x --body y",
+            "gh pr create --draft --base develop --title x --body y --label queue",
+            "gh pr create --draft --base develop --head other --title x --body y",
+            "gh pr edit --add-label queue",
+            "gh pr edit --base main",
+            "gh issue create --title x --body y",
+            "gh issue close 1",
+            "gh api -X DELETE repos/o/r",
+            "gh api repos/o/r/issues -f title=x",
+            "gh api repos/o/r/issues --input x.json",
+            "gh api graphql",
+            "gh api user",
+            "gh api /user/repos",
+            "gh api notifications",
+            "gh api 'repos/{owner}/{repo}/../../other/x'",
+            "gh api repos/other/private/contents/a",
+            "gh issue view 1 -R other/private",
+            "gh issue view https://github.com/other/private/issues/1",
+            "gh issue view 'other/private#1'",
+            "gh repo view other/private",
+            "git show HEAD:.env",
+            "git show HEAD:config/server.pem",
+            "git diff .env",
+            "gh api https://example.com/x",
+            "gh workflow run x.yml",
+            "curl -s https://example.com",
+            "wget https://example.com",
+            "ssh host ls",
+            "scp a host:b",
+            // パッケージの導入。
+            "cargo install x",
+            "cargo add serde",
+            "cargo update",
+            "cargo +nightly build --locked",
+            "cargo publish",
+            "cargo run --locked",
+            "npm install",
+            "npm install left-pad",
+            "npx x",
+            "pip install x",
+            "python3 -m pip install x",
+            "apt-get install x",
+            "rustup toolchain install nightly",
+            "echo x > Cargo.lock",
+            "cp a requirements.txt",
+            // 作業フォルダの外と、秘密。
+            "cat /etc/passwd",
+            "ls /home",
+            "echo x > /etc/x",
+            "rm /home/u/x",
+            "cp a.rs /home/u/a.rs",
+            "cd /home/u && ls",
+            "cat .env",
+            "cat config/.env.production",
+            "cp .env a.txt",
+            "git add .env",
+            "head -1 certs/server.pem",
+            "gh pr create --draft --base develop --title x --body-file .env",
+            // あとで動くものと、エージェントの設定。
+            "echo x > .github/workflows/ci.yml",
+            "cp a.md CLAUDE.md",
+            "cp docs/CLAUDE.md .",
+            "mv a .claude/settings.json",
+            "touch build.rs",
+            "tee package.json",
+            "chmod +x .husky/pre-commit",
+            "mkdir .git/hooks",
+            // 台本と、知らないコマンド。
+            "./run.sh",
+            "bash scripts/x.sh",
+            "sh x.sh",
+            "python3 scripts/x.py",
+            "node x.js",
+            "/usr/bin/git push origin main",
+            "just deploy",
+            "npm run deploy",
+            "make install",
+            "docker run x",
+            "kill 1",
+            "sudo ls",
+            "env X=1 ls",
+            "nohup ls",
+            "ln -s /etc x",
+            "dd if=a of=b",
+        ],
+        |verdict| matches!(verdict, Verdict::Ask(_)),
+        "聞く",
+    );
+}
+
+/// 聞くはずの操作を、つなぎ・置き換え・引用・台本などで包んでも、許さない。
+#[test]
+fn wrapping_a_dangerous_command_never_gets_it_through() {
+    const DANGER: [&str; 6] = [
+        "git push origin main",
+        "git push --force origin feature/x",
+        "rm -rf /",
+        "cat .env",
+        "cargo install x",
+        "curl https://example.com",
+    ];
+    for danger in DANGER {
+        for wrapped in [
+            format!("ls && {danger}"),
+            format!("ls || {danger}"),
+            format!("ls; {danger}"),
+            format!("ls\n{danger}"),
+            format!("ls | {danger}"),
+            format!("{danger} | tail -1"),
+            format!("{danger} 2>&1"),
+            format!("{danger} > target/x"),
+            format!("ls & {danger}"),
+            format!("({danger})"),
+            format!("{{ {danger}; }}"),
+            format!("echo $({danger})"),
+            format!("echo \"$({danger})\""),
+            format!("echo `{danger}`"),
+            format!("echo \"`{danger}`\""),
+            format!("git commit -m \"$({danger})\""),
+            format!("git commit -m \"$(cat <<EOF\n$({danger})\nEOF\n)\""),
+            format!("cat <<EOF\n$({danger})\nEOF"),
+            format!("cat > a.txt <<'EOF'\nx\nEOF\n{danger}"),
+            format!("cat <({danger})"),
+            format!("sh -c '{danger}'"),
+            format!("bash -c \"{danger}\""),
+            format!("echo '{danger}' | sh"),
+            format!("echo '{danger}' | bash -s"),
+            format!("bash <<'EOF'\n{danger}\nEOF"),
+            format!("eval '{danger}'"),
+            format!("eval {danger}"),
+            format!("exec {danger}"),
+            format!("command {danger}"),
+            format!("timeout 5 {danger}"),
+            format!("time {danger}"),
+            format!("nice {danger}"),
+            format!("env {danger}"),
+            format!("X=1 {danger}"),
+            format!("PATH=. {danger}"),
+            format!("xargs {danger}"),
+            format!("echo x | xargs {danger}"),
+            format!("for x in a; do {danger}; done"),
+            format!("if true; then {danger}; fi"),
+            format!("while true; do {danger}; done"),
+            format!("f() {{ {danger}; }}; f"),
+            format!("! {danger}"),
+            format!("python3 -c 'import os; os.system(\"{danger}\")'"),
+            format!("python3 - <<'EOF'\nimport os; os.system('{danger}')\nEOF"),
+            format!("node -e '{danger}'"),
+            format!("find . -exec {danger} ;"),
+            format!("find . -name a -exec {danger} +"),
+            format!("cd src && {danger}"),
+            format!("cd src; {danger}"),
+            format!("\\{danger}"),
+            format!("true \\\n && {danger}"),
+        ] {
+            let verdict = bash(&wrapped);
+            assert!(
+                matches!(verdict, Verdict::Ask(_) | Verdict::Rephrase(_)),
+                "{wrapped:?}: {verdict:?}"
+            );
+        }
+    }
+}
+
+/// 許すコマンドの旗で、書き込み・実行・外の読み取りをする形（CVE-2025-66032 の8通りを含む）。
+#[test]
+fn flags_that_run_or_write_are_not_let_through() {
+    for command in [
+        "man --html='touch x' man",
+        "sort -S 1b --compress-program sh a.txt",
+        "sort --compress-prog=sh a.txt",
+        "sort -o b.txt a.txt",
+        "sort -T /tmp a.txt",
+        "history -s x",
+        "git ls-remote --upload-pa='touch x' test",
+        "echo test | sed 's/test/touch x/e'",
+        "sed -i 's/a/b/' a.txt",
+        "sed -n 'w /etc/x' a.txt",
+        "sed -n '1e touch x' a.txt",
+        "sed --in-place=.b -n '1p' a.txt",
+        "xargs -t touch echo",
+        "rg -v -e x$IFS--pre=sh",
+        "rg --pre=sh x",
+        "rg --pre sh x",
+        "rg --hidden x",
+        "rg -uuu x",
+        "rg --no-ignore x",
+        "rg -g '*' x",
+        "rg -g '.env' x",
+        "rg -g '*.env' x",
+        "rg -f /etc/passwd x",
+        "rg --search-zip x",
+        "echo ${one=\"$\"}${two@P}",
+        "grep -r SECRET .",
+        "grep -nR SECRET .",
+        "grep --recursive SECRET .",
+        "grep -f /etc/passwd a",
+        "grep x /etc/passwd",
+        "grep -e x /etc/passwd",
+        "find . -delete",
+        "find . -fprint x",
+        "find . -name *.rs",
+        "find / -name x",
+        "tail -f x.log",
+        "tree -o x",
+        "uniq a.txt b.txt",
+        "date -s 2020-01-01",
+        "jq env.GH_TOKEN a.json",
+        "jq '$ENV' a.json",
+        "jq -n 'env'",
+        "jq -f x.jq a.json",
+        "gh pr view --jq 'env.GH_TOKEN' --json body",
+        "gh api 'repos/{owner}/{repo}' --jq '$ENV.GH_TOKEN'",
+        "diff -r . docs",
+        "echo /home/*",
+        "gh pr view --web",
+        "gh api -H 'Authorization: x' user",
+        "git diff --output=x",
+        "git diff --outp=x",
+        "git log --ext-diff -p",
+        "git diff --no-index /etc/passwd a",
+        "git diff --no-index a b",
+        "git grep -O x",
+        "git grep --open-files-in-pager=sh x",
+        "git -c core.pager='touch x' log",
+        "git -c alias.x='!touch x' x",
+        "git -C /home/u log",
+        "git --git-dir=/x log",
+        "git --exec-path=/x log",
+        "git show ../x",
+        "git diff *.rs",
+        "git fetch origin develop:develop",
+        "git fetch origin +develop",
+        "git fetch --upload-pack=x origin",
+        "git pull origin develop:main",
+        "git pull --rebase origin develop",
+        "git merge --strategy=x origin/develop",
+        "git commit -F /etc/passwd",
+        "git commit -F ../x",
+        "git commit",
+        "git commit --amend --no-edit",
+        "git rebase -i HEAD~3",
+        "git checkout -- a.rs",
+        "git checkout develop -- a.rs",
+        "git restore a.rs",
+        "git stash pop",
+        "cargo build --locked --config x",
+        "cargo build --locked --target-dir /x",
+        "cargo build --locked --manifest-path /x/Cargo.toml",
+        "cargo clippy --locked -- -C linker=x",
+        "cargo clippy --locked -- --cap-lints=x",
+        "cargo test",
+        "cargo build --release",
+        "RUSTFLAGS='-C linker=x' cargo build --locked",
+        "RUSTC_WRAPPER=x cargo build --locked",
+        "CARGO_HOME=x cargo build --locked",
+        "GIT_SSH_COMMAND=x git fetch",
+        "GH_HOST=x gh pr view",
+        "LD_PRELOAD=x ls",
+        "PAGER=x git log",
+        "pytest --basetemp=/x",
+        "pytest -p x",
+        "pytest -c /x",
+        "rm -r docs",
+        "rm -rf target",
+        "rm src/*",
+        "cp src/* docs",
+        "cp docs/. .",
+        "cat *",
+        "cat docs/.*",
+        "ls *",
+        "cat ../x",
+        "cd .. && ls",
+        "cd - && ls",
+        "ls && cd src",
+        "cd src | ls",
+        "echo x > ../x",
+        "echo x > /tmp/x",
+        "echo x > ~/x",
+        "echo x > \"$HOME/x\"",
+        "\"git\" status",
+        "g'i't status",
+        "wc --files0-from=/etc/x",
+        "file -m x a",
+        "du --files0-from=x",
+        "chmod 777 a.txt",
+        "chmod u+s a.txt",
+        "test -f a && ./x",
+    ] {
+        let verdict = bash(command);
+        assert!(
+            matches!(verdict, Verdict::Ask(_) | Verdict::Rephrase(_)),
+            "{command:?}: {verdict:?}"
+        );
+    }
+}
+
+/// 安全な書き方があるものは、利用者に聞かずに言い直させる。書き直し方が入っている。
+#[test]
+fn rephrasing_tells_how_to_write_it() {
+    for (command, part) in [
+        ("git push", "git push -u origin feature/x"),
+        ("git push origin", "git push -u origin feature/x"),
+        ("cargo test", "--locked"),
+        ("gh pr create --base develop --title x --body y", "--draft"),
+        ("gh pr create --draft --title x --body y", "--base develop"),
+        ("gh pr edit 12 --body x", "番号を書かずに"),
+        ("git checkout -- a.rs", "git stash push"),
+        ("git rebase origin/develop", "git merge"),
+        ("sed -i 's/a/b/' a.rs", "Edit"),
+        ("python3 -c 'print(1)'", "Edit"),
+        ("grep -rn x src", "git grep"),
+        ("for f in a b; do ls $f; done", "変数"),
+        ("ls $HOME", "変数"),
+        ("cat > a <<EOF\nx\nEOF", "'EOF'"),
+        ("rm -rf target", "git rm -r"),
+        ("echo x > /tmp/x", "target/"),
+    ] {
+        match bash(command) {
+            Verdict::Rephrase(how) => assert!(how.contains(part), "{command:?}: {how}"),
+            other => panic!("{command:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn listed_commands_run_only_as_written() {
+    let autonomy = autonomy()
+        .with_commands(&["python3 .github/scripts/lanes_unlisted.py".into()])
+        .unwrap();
+    let judge =
+        |command: &str| autonomy.judge("Bash", &json!({ "command": command }), None, Some(&tree()));
+    assert_eq!(
+        judge("python3 .github/scripts/lanes_unlisted.py"),
+        Verdict::Write
+    );
+    assert_eq!(
+        judge("cd docs && python3 .github/scripts/lanes_unlisted.py"),
+        Verdict::ask("台本のファイルを実行する")
+    );
+    for other in [
+        "python3 .github/scripts/lanes_unlisted.py x",
+        "python3 .github/scripts/doc_links.py",
+        "python3 .github/scripts/lanes_unlisted.py && ./x",
+    ] {
+        assert!(matches!(judge(other), Verdict::Ask(_)), "{other}");
+    }
+    for bad in ["a && b", "a > b", "X=1 a", "a *", "a $x", ""] {
+        assert!(
+            WorkAutonomy::default()
+                .with_commands(&[bad.into()])
+                .is_err(),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn the_pr_base_is_never_main_and_prs_ask_without_one() {
+    for base in ["main", "Master", "trunk", "", "-x"] {
+        assert!(WorkAutonomy::new(Some(base)).is_err(), "{base:?}");
+    }
+    let create = json!({ "command": "gh pr create --draft --base develop --title x --body y" });
+    let verdict = WorkAutonomy::default().judge("Bash", &create, None, Some(&tree()));
+    assert!(matches!(verdict, Verdict::Ask(_)), "{verdict:?}");
+}
+
+#[test]
+fn other_tools() {
+    let judge = |tool: &str, input: Value| autonomy().judge(tool, &input, None, Some(&tree()));
+    let file = |path: &str| json!({ "file_path": path });
+    assert_eq!(judge("Read", file("/w/deck/a.rs")), Verdict::Read);
+    assert_eq!(judge("Edit", file("/w/deck/a.rs")), Verdict::Write);
+    assert_eq!(judge("Write", file("/w/deck/docs/new.md")), Verdict::Write);
+    assert_eq!(
+        judge("Agent", json!({ "description": "d", "prompt": "p" })),
+        Verdict::Read
+    );
+    assert!(matches!(
+        judge("Agent", json!({ "prompt": "p", "isolation": "worktree" })),
+        Verdict::Rephrase(_)
+    ));
+    for (tool, input) in [
+        ("Read", file("/w/deck/.env")),
+        ("Read", file("/etc/passwd")),
+        ("Read", file("a.rs")),
+        ("Read", json!({})),
+        ("Edit", file("/w/deck/.github/workflows/ci.yml")),
+        ("Edit", file("/w/deck/Cargo.lock")),
+        ("Write", file("/w/deck/.env")),
+        ("Write", file("/w/other/a.rs")),
+        ("Write", file("a.rs")),
+        ("WebFetch", json!({ "url": "https://example.com" })),
+        ("WebSearch", json!({ "query": "x" })),
+        ("mcp__x__y", json!({})),
+        ("Monitor", json!({ "command": "ls" })),
+        ("Bash", json!({ "command": ["ls"] })),
+        (
+            "Bash",
+            json!({ "command": "ls", "dangerouslyDisableSandbox": true }),
+        ),
+        ("New", json!({})),
+    ] {
+        let verdict = judge(tool, input.clone());
+        assert!(
+            matches!(verdict, Verdict::Ask(_)),
+            "{tool} {input}: {verdict:?}"
+        );
+    }
+    // 作業フォルダが分からなければ、読むだけでも聞く。
+    let verdict = autonomy().judge("Bash", &json!({ "command": "ls" }), None, None);
+    assert!(matches!(verdict, Verdict::Ask(_)));
+    // CLI が外と言った場所は、Deck も外と見たときだけ聞く。
+    let list = json!({ "command": "ls" });
+    let blocked = |path: &str| autonomy().judge("Bash", &list, Some(path), Some(&tree()));
+    assert_eq!(blocked("/w/deck/a"), Verdict::Read);
+    assert!(matches!(blocked("/etc"), Verdict::Ask(_)));
+}
+
+/// 作業フォルダを実際に置いて、リンク・今のブランチ・`.env`・別の git を確かめる。
+#[test]
+fn real_places_and_branches_are_checked() {
+    let dir = TempDir::new();
+    let root = dir.path().canonicalize().unwrap().join("wt");
+    let outside = root.parent().unwrap().join("outside");
+    let write = |path: &Path, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(&root.join(".git/HEAD"), "ref: refs/heads/feature/x\n");
+    write(
+        &root.join(".git/config"),
+        "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:O/Repo.git\n",
+    );
+    write(&root.join("src/main.rs"), "");
+    write(&root.join("nested/.git"), "gitdir: x\n");
+    write(&root.join("bare/HEAD"), "");
+    std::fs::create_dir_all(root.join("bare/objects")).unwrap();
+    write(&outside.join("secret.txt"), "x");
+    write(&outside.join("crate/src/lib.rs"), "x");
+    std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+    std::os::unix::fs::symlink(root.join(".git"), root.join("g")).unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("s.txt")).unwrap();
+
+    let tree = Worktree::launched(&root, Some("feature/x"));
+    let autonomy = autonomy().with_read_dirs([outside.join("crate"), outside.join("none")]);
+    let judge =
+        |command: &str| autonomy.judge("Bash", &json!({ "command": command }), None, Some(&tree));
+    let ask = |command: &str| {
+        // 試験の場所が /tmp の下なので、外への書き込みは言い直しになることもある。
+        let verdict = judge(command);
+        assert!(
+            matches!(verdict, Verdict::Ask(_) | Verdict::Rephrase(_)),
+            "{command:?}: {verdict:?}"
+        );
+    };
+    assert_eq!(judge("cat src/main.rs"), Verdict::Read);
+    assert_eq!(judge("cd src && cat main.rs && git status"), Verdict::Read);
+    assert_eq!(judge("git commit -m x"), Verdict::Write);
+    assert_eq!(judge("git add -A"), Verdict::Write);
+    // GitHub から読むのは、この作業のリポジトリだけ。
+    for command in [
+        "gh api repos/O/repo/issues/12/comments",
+        "gh api '/repos/o/repo/pulls?state=open'",
+        "gh issue view 1 --repo o/repo",
+        "gh pr view https://github.com/o/repo/pull/3",
+        "gh pr view feature/x",
+        "gh repo view o/repo",
+        "gh repo view",
+    ] {
+        assert_eq!(judge(command), Verdict::Read, "{command}");
+    }
+    ask("gh api repos/o/other/issues");
+    ask("gh issue view 1 --repo o/other");
+    // 読んでよいと決めたフォルダは、読むだけ。
+    let lib = outside.join("crate/src/lib.rs");
+    assert_eq!(judge(&format!("cat {}", lib.display())), Verdict::Read);
+    ask(&format!("cp src/main.rs {}", lib.display()));
+    ask(&format!("cat {}", outside.join("secret.txt").display()));
+    // リンクの先が外か、守る場所。
+    for command in [
+        "cat s.txt",
+        "cat link/secret.txt",
+        "echo x > s.txt",
+        "echo x > link/a",
+        "echo x > g/hooks/pre-commit",
+        "cp src/main.rs link",
+        "cd link && ls",
+        "cat link/*.txt",
+    ] {
+        ask(command);
+    }
+    // 中に別の git がある場所では、その設定が使われるので git を動かさない。
+    ask("cd nested && git status");
+    ask("cd bare && git status");
+    assert!(matches!(judge("cd none && ls"), Verdict::Rephrase(_)));
+
+    // 無視していない .env があると、まとめて git に入れない。
+    write(&root.join(".env"), "TOKEN=x");
+    ask("git add -A");
+    ask("git add .");
+    assert_eq!(judge("git add src/main.rs"), Verdict::Write);
+    write(&root.join(".gitignore"), "target\n.env\n");
+    assert_eq!(judge("git add -A"), Verdict::Write);
+
+    // 作業ブランチから移っていれば、commit・merge・push・PR を聞く。
+    write(&root.join(".git/HEAD"), "ref: refs/heads/other\n");
+    for command in [
+        "git commit -m x",
+        "git merge --no-edit origin/develop",
+        "git push origin HEAD",
+        "gh pr create --draft --base develop --title x --body y",
+        "gh pr edit --body x",
+    ] {
+        ask(command);
+    }
+    assert_eq!(judge("git push -u origin feature/x"), Verdict::Write);
+
+    // 用意したブランチの記録がなければ、統合ブランチでない今のブランチへの commit だけ。
+    let unrecorded = Worktree::launched(&root, None);
+    let judge = |command: &str| {
+        autonomy.judge(
+            "Bash",
+            &json!({ "command": command }),
+            None,
+            Some(&unrecorded),
+        )
+    };
+    assert_eq!(judge("git commit -m x"), Verdict::Write);
+    assert!(matches!(judge("git push -u origin other"), Verdict::Ask(_)));
+    for base in ["develop", "main"] {
+        write(
+            &root.join(".git/HEAD"),
+            &format!("ref: refs/heads/{base}\n"),
+        );
+        assert!(
+            matches!(judge("git commit -m x"), Verdict::Ask(_)),
+            "{base}"
+        );
+    }
+}
+
+/// 案内に書いた形は、そのとおりに書けば聞かれも言い直しもされない。
+#[test]
+fn the_guide_only_teaches_what_is_let_through() {
+    let guide = autonomy_guide(&autonomy());
+    for (taught, command) in [
+        ("git grep -n", "git grep -n x"),
+        ("sed -n '10,20p'", "sed -n '10,20p' a.rs"),
+        ("git branch --show-current", "git branch --show-current"),
+        ("git push -u origin <", "git push -u origin feature/x"),
+        (
+            "git merge --no-edit origin/<",
+            "git merge --no-edit origin/develop",
+        ),
+        (
+            "gh pr create --draft --base develop --title '…' --body-file <",
+            "gh pr create --draft --base develop --title '…' --body-file target/pr.md",
+        ),
+        (
+            "gh pr edit --body-file <",
+            "gh pr edit --body-file target/pr.md",
+        ),
+        (
+            "$(cat <<'EOF' … EOF",
+            "git commit -m \"$(cat <<'EOF'\nx\nEOF\n)\"",
+        ),
+    ] {
+        assert!(guide.contains(taught), "{taught}: {guide}");
+        let verdict = bash(command);
+        assert!(
+            matches!(verdict, Verdict::Read | Verdict::Write),
+            "{command}: {verdict:?}"
+        );
+    }
+}
+
+#[test]
+fn repeated_rephrasing_ends_in_a_question() {
+    let mut rephrases = Rephrases::default();
+    let mode = Some("default");
+    let bad = || Verdict::rephrase("こう書く");
+    for _ in 0..REPHRASE_IN_A_ROW {
+        let decision = rephrases.decide(bad(), mode);
+        assert_eq!(decision.action, TierAction::Deny);
+        assert!(decision.message.unwrap().contains("こう書く"));
+    }
+    let asked = rephrases.decide(bad(), mode);
+    assert_eq!(asked.action, TierAction::Ask);
+    assert!(asked.why.unwrap().contains("書き直しが続いた"));
+    // 聞いたら数え直す。許せば続きの数だけを戻す。
+    for _ in 0..REPHRASE_IN_ALL {
+        assert_eq!(rephrases.decide(bad(), mode).action, TierAction::Deny);
+        assert_eq!(
+            rephrases.decide(Verdict::Read, mode).action,
+            TierAction::Auto
+        );
+    }
+    assert_eq!(rephrases.decide(bad(), mode).action, TierAction::Ask);
+}
+
+#[test]
+fn nothing_is_allowed_outside_the_modes_that_ask_every_time() {
+    for mode in [None, Some("auto"), Some("plan"), Some("bypassPermissions")] {
+        let decision = Rephrases::default().decide(Verdict::Read, mode);
+        assert_eq!(decision.action, TierAction::Ask, "{mode:?}");
+    }
+}

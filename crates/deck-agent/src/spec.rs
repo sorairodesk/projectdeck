@@ -121,6 +121,7 @@ impl LaunchSpec {
             push_branch: None,
             plugin_dirs: Vec::new(),
             claude_account: None,
+            autonomy: None,
         }
     }
 

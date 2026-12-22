@@ -126,6 +126,8 @@ impl Service {
             super::harness::apply_harness(&mut spec, &harness);
             used.push(harness.used);
         }
+        // 許可の決まりも、その時点の設定で重ねる（#810）。
+        self.apply_work_autonomy(&mut spec, &targets)?;
         // 企画のアカウントは、このセッションに残った名前で渡す（会話の記録はそのアカウントのフォルダに
         // ある）。名前が残っていなければ、その時点の企画の対応で渡す（#646）。使えなければ起こし直さない。
         let recorded = self.recorded_account(id)?;

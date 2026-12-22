@@ -107,6 +107,8 @@ pub use service::{
     is_unprocessable,
 };
 pub use service::{DRAIN_MAX_SECS, DRAIN_PATH};
+// 作業セッションを許可待ちで止めずに進める企画（service/work_autonomy.rs）。
+pub use service::{WORK_AUTONOMY_FILE, WorkAutonomySettings, load_work_autonomy};
 pub use workspace::{Shell, Workspaces};
 // 判断待ちをスマホに知らせる。
 pub use config::NtfyConfig;

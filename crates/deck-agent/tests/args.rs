@@ -324,3 +324,47 @@ fn system_prompt_texts_follow_the_files() {
         ["記憶\n\n案内"]
     );
 }
+
+/// 許可待ちで止めない決まり（#810）を渡した作業用のセッションは、すべてのコマンドと編集を Deck に聞く。
+#[test]
+fn an_autonomous_work_session_sends_every_command_to_deck() {
+    let mut spec = with_id(LaunchSpec::work("/work"));
+    spec.permission_mode = Some("bypassPermissions".into());
+    let before = claude_args(&spec).unwrap();
+    spec.autonomy = Some(deck_agent::WorkAutonomy::new(Some("develop")).unwrap());
+    let args = claude_args(&spec).unwrap();
+    assert_eq!(all_values(&args, "--permission-mode"), ["default"]);
+    assert_eq!(value_of(&args, "--permission-prompt-tool"), Some("stdio"));
+    assert_eq!(value_of(&args, "--allowedTools"), None);
+    let settings: serde_json::Value =
+        serde_json::from_str(all_values(&args, "--settings")[0]).unwrap();
+    let ask = settings["permissions"]["ask"].as_array().unwrap();
+    for tool in ["Bash", "Edit", "Agent", "WebFetch", "WebSearch"] {
+        assert!(ask.iter().any(|rule| rule == tool), "{tool}");
+    }
+    let deny = settings["permissions"]["deny"].as_array().unwrap();
+    assert!(deny.iter().any(|rule| rule == "Read(~/.aws/**)"));
+    let off = value_of(&args, "--disallowedTools").unwrap();
+    for tool in [
+        "AskUserQuestion",
+        "EnterWorktree",
+        "Monitor",
+        "ExitPlanMode",
+    ] {
+        assert!(off.split(',').any(|name| name == tool), "{tool}");
+    }
+
+    // 別の端末で動くセッションと、作業用でないセッションでは使わない。
+    let mut chat = with_id(LaunchSpec::chat("/work"));
+    let plain = claude_args(&chat).unwrap();
+    chat.autonomy = spec.autonomy.clone();
+    assert_eq!(claude_args(&chat).unwrap(), plain);
+    // 渡さなければ今までどおり。
+    spec.autonomy = None;
+    assert_eq!(claude_args(&spec).unwrap(), before);
+    assert_eq!(
+        value_of(&before, "--permission-mode"),
+        Some("bypassPermissions")
+    );
+    assert!(value_of(&before, "--allowedTools").is_some());
+}

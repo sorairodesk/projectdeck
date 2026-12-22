@@ -1,0 +1,476 @@
+//! 作業セッションを、許可待ちで止めずに進めるための決まり（#810、docs/work-autonomy.md）。
+//!
+//! 企画ごとに入れる（既定は切）。入れた作業セッションは、Claude Code にすべてのコマンドと編集を Deck へ
+//! 聞かせ（[`launch_args`]）、Deck が1つずつ決める（[`WorkAutonomy::judge`]）。
+//!
+//! - 許す（[`Verdict::Read`]・[`Verdict::Write`]）：作業フォルダの中で終わり、戻せると確かめられたもの。
+//! - 言い直させる（[`Verdict::Rephrase`]）：Deck が中身を読めない形と、安全な別の書き方があるもの。実行は
+//!   しないで、書き直し方を返す。利用者がいなくても進む。続くときは聞く（[`Rephrases`]）。
+//! - 聞く（[`Verdict::Ask`]）：ほかのすべて。
+//!
+//! コマンドは前方一致で見ない。[`shell`] が読み切れる形だけに絞って分け、全部のコマンドが許せるときだけ
+//! 許す。旗は知っているものだけを受け、場所はリンクをたどった実際の場所で、ブランチは作業フォルダを
+//! 読んで確かめる。
+//!
+//! 防げないもの：ビルドと試験は作業フォルダのコードを動かすので、エージェントが書いた試験の中身が外へ
+//! 出ることは、コマンドを読むだけでは止められない（今までの [`crate::WORK_TOOLS`] でも同じ）。
+
+mod args;
+mod commands;
+mod git;
+mod shell;
+
+use std::path::{Path, PathBuf};
+
+use deck_api::RiskTier;
+use serde_json::{Value, json};
+
+use crate::{TierAction, Worktree, auto_allowed_in, classify_tool};
+use args::{Places, is_secret, tool_write};
+use shell::{Link, Redirect, Simple};
+
+/// 企画ごとの決まり。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkAutonomy {
+    /// Draft PR を出してよい merge 先（マージキューの設定の `base`）。`None` なら PR はいつも聞く。
+    pub pr_base: Option<String>,
+    /// 設定で足した、聞かずに動かしてよいコマンド（語の並び。完全一致だけ）。
+    commands: Vec<Vec<String>>,
+    /// 作業フォルダのほかに読んでよいフォルダ（依存のソースなど）。実際の場所。
+    read_dirs: Vec<PathBuf>,
+}
+
+/// 1つの操作の扱い。並びは軽い順。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// 読むだけ。
+    Read,
+    /// 作業フォルダの中で終わり、戻せる。
+    Write,
+    /// 実行せずに断り、書き直し方を返す。
+    Rephrase(String),
+    /// 利用者に聞く。理由を添える。
+    Ask(String),
+}
+
+impl Verdict {
+    fn rephrase(how: impl Into<String>) -> Self {
+        Self::Rephrase(how.into())
+    }
+
+    fn ask(why: impl Into<String>) -> Self {
+        Self::Ask(why.into())
+    }
+
+    fn weight(&self) -> u8 {
+        match self {
+            Self::Read => 0,
+            Self::Write => 1,
+            Self::Rephrase(_) => 2,
+            Self::Ask(_) => 3,
+        }
+    }
+
+    /// 重いほう。
+    fn and(self, other: Self) -> Self {
+        if other.weight() > self.weight() {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// リスクの段階。
+    pub fn risk(&self) -> RiskTier {
+        match self {
+            Self::Read => RiskTier::Read,
+            Self::Write => RiskTier::ReversibleWrite,
+            Self::Rephrase(_) | Self::Ask(_) => RiskTier::Irreversible,
+        }
+    }
+}
+
+/// 足すコマンドの数の上限。
+const MAX_COMMANDS: usize = 32;
+
+impl WorkAutonomy {
+    /// `pr_base` に Draft PR を出してよい決まり。`main` などの公開のブランチは断る。
+    pub fn new(pr_base: Option<&str>) -> Result<Self, String> {
+        if let Some(base) = pr_base {
+            let base = base.to_ascii_lowercase();
+            if ["main", "master", "trunk", "head"].contains(&base.as_str())
+                || base.starts_with('-')
+                || base.is_empty()
+            {
+                return Err(format!("{base:?} への PR は、聞かずに出せない"));
+            }
+        }
+        Ok(Self {
+            pr_base: pr_base.map(String::from),
+            ..Self::default()
+        })
+    }
+
+    /// 聞かずに動かしてよいコマンドを足す。1つのコマンドだけ（つなぎ・リダイレクト・`*`・環境変数は
+    /// 使えない）で、書いたとおりの語の並びのときだけ許す。
+    pub fn with_commands(mut self, commands: &[String]) -> Result<Self, String> {
+        if commands.len() > MAX_COMMANDS {
+            return Err(format!("commands は {MAX_COMMANDS} 個までにする"));
+        }
+        for command in commands {
+            let parsed = shell::parse(command)
+                .map_err(|error| format!("commands の {command:?}: {error}"))?;
+            match parsed.as_slice() {
+                [one]
+                    if one.env.is_empty()
+                        && one.redirects.is_empty()
+                        && one.words.iter().all(|word| !word.glob) =>
+                {
+                    let words = one.words.iter().map(|word| word.text.clone()).collect();
+                    self.commands.push(words);
+                }
+                _ => {
+                    return Err(format!(
+                        "commands の {command:?} は、つなぎやリダイレクトのない1つのコマンドにする"
+                    ));
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    /// 作業フォルダのほかに読んでよいフォルダを足す。ないフォルダは飛ばす。
+    pub fn with_read_dirs(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.read_dirs
+            .extend(dirs.into_iter().filter_map(|dir| dir.canonicalize().ok()));
+        self
+    }
+
+    /// 足したコマンドと同じ語の並びか。
+    fn lists(&self, words: &[shell::Word]) -> bool {
+        words.iter().all(|word| !word.glob)
+            && self.commands.iter().any(|command| {
+                command.len() == words.len() && command.iter().zip(words).all(|(a, b)| *a == b.text)
+            })
+    }
+
+    fn is_base(&self, branch: &str) -> bool {
+        self.pr_base.as_deref() == Some(branch)
+    }
+
+    /// `path`（絶対パス）の実際の場所が、読んでよいフォルダの中か。
+    fn in_read_dirs(&self, path: &str) -> bool {
+        Path::new(path).is_absolute()
+            && Path::new(path)
+                .canonicalize()
+                .is_ok_and(|real| self.read_dirs.iter().any(|dir| real.starts_with(dir)))
+    }
+
+    /// 1つの操作をどう扱うか。`worktree` がなければ（別の端末など）いつも聞く。
+    pub fn judge(
+        &self,
+        tool: &str,
+        input: &Value,
+        blocked_path: Option<&str>,
+        worktree: Option<&Worktree>,
+    ) -> Verdict {
+        let Some(tree) = worktree else {
+            return Verdict::ask("作業フォルダを確かめられない");
+        };
+        if blocked_path.is_some_and(|path| !tree.contains(path) && !self.in_read_dirs(path)) {
+            return Verdict::ask("作業フォルダの外に触る");
+        }
+        let text = |key: &str| input.get(key).and_then(Value::as_str);
+        match tool {
+            "Bash" => {
+                if input.get("dangerouslyDisableSandbox") == Some(&Value::Bool(true)) {
+                    return Verdict::ask("囲いの外で実行する");
+                }
+                match text("command") {
+                    Some(command) => self.bash(command, tree),
+                    None => Verdict::ask("コマンドを読めない"),
+                }
+            }
+            "Read" | "NotebookRead" => match text("file_path").or_else(|| text("notebook_path")) {
+                Some(path) if !Path::new(path).is_absolute() => {
+                    Verdict::ask("絶対パスでない場所を読む")
+                }
+                Some(path) if is_secret(tree.inside_text(path)) => {
+                    Verdict::ask("秘密の入ることが多いファイルに触る")
+                }
+                Some(path) if tree.contains(path) || self.in_read_dirs(path) => Verdict::Read,
+                _ => Verdict::ask("作業フォルダの外を読む"),
+            },
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => {
+                match text("file_path").or_else(|| text("notebook_path")) {
+                    Some(path) if Path::new(path).is_absolute() => tool_write(tree, path),
+                    _ => Verdict::ask("絶対パスでない場所に書く"),
+                }
+            }
+            // 子のエージェントの操作も、1つずつ Deck に届く。別の作業フォルダで動かす指定と、権限の
+            // モードの指定は、ここでの確かめが当たらなくなるので受けない。
+            "Agent" | "Task" => {
+                const KNOWN: [&str; 6] = [
+                    "description",
+                    "prompt",
+                    "subagent_type",
+                    "model",
+                    "run_in_background",
+                    "name",
+                ];
+                let known = input
+                    .as_object()
+                    .is_some_and(|map| map.keys().all(|key| KNOWN.contains(&key.as_str())));
+                if known {
+                    Verdict::Read
+                } else {
+                    Verdict::rephrase(
+                        "子のエージェントは、別の作業フォルダ（`isolation`）や権限の指定を付けずに起こす",
+                    )
+                }
+            }
+            _ => match classify_tool(tool, input, None, worktree) {
+                RiskTier::Read => Verdict::Read,
+                RiskTier::ReversibleWrite => Verdict::Write,
+                RiskTier::Irreversible => Verdict::ask("外に出るか、Deck が知らない道具"),
+            },
+        }
+    }
+
+    /// Bash の文の扱い。読み切れない形は言い直させ、つないだものは全部のうち最も重いものにする。
+    fn bash(&self, command: &str, tree: &Worktree) -> Verdict {
+        let parsed = match shell::parse(command) {
+            Ok(parsed) => parsed,
+            Err(error) => return Verdict::rephrase(error),
+        };
+        let mut places = Places {
+            tree,
+            autonomy: self,
+            cwd: PathBuf::new(),
+        };
+        let mut verdict = Verdict::Read;
+        // `cd` は、どこで動くかが決まる「先頭から続く `cd … &&`」だけを受ける。
+        let mut leading = true;
+        for (at, simple) in parsed.iter().enumerate() {
+            let is_cd = simple.words[0].text == "cd";
+            if is_cd {
+                let next = parsed.get(at + 1).map(|next| next.link);
+                let plain = leading
+                    && simple.env.is_empty()
+                    && simple.redirects.is_empty()
+                    && simple.words.len() == 2
+                    && matches!(next, None | Some(Link::And));
+                if !plain {
+                    return verdict.and(Verdict::rephrase(
+                        "`cd` は文の先頭の `cd <フォルダ> && …` だけ使える（次のコマンドには残らない）",
+                    ));
+                }
+                match places.enter(&simple.words[1]) {
+                    Ok(cwd) => places.cwd = cwd,
+                    Err(refused) => return verdict.and(refused),
+                }
+                continue;
+            }
+            leading = false;
+            verdict = verdict.and(simple_command(&places, simple));
+        }
+        verdict
+    }
+}
+
+/// 環境変数・コマンド・リダイレクトを合わせた扱い。
+fn simple_command(places: &Places, simple: &Simple) -> Verdict {
+    let mut verdict = commands::judge(places, &simple.words);
+    for (name, value) in &simple.env {
+        if !env_ok(name, value) {
+            verdict = verdict.and(Verdict::rephrase(format!(
+                "環境変数 `{name}` は付けずに実行する"
+            )));
+        }
+    }
+    for redirect in &simple.redirects {
+        verdict = verdict.and(match redirect {
+            Redirect::Out(word) => places.write(word),
+            Redirect::In(word) => places.read(word),
+            Redirect::HereDoc => Verdict::Read,
+        });
+    }
+    verdict
+}
+
+/// 動かすプログラムや送り先を変えない環境変数だけ。
+fn env_ok(name: &str, value: &str) -> bool {
+    const PLAIN: [&str; 13] = [
+        "RUST_BACKTRACE",
+        "RUST_LOG",
+        "RUST_TEST_THREADS",
+        "CARGO_TERM_COLOR",
+        "CARGO_INCREMENTAL",
+        "CI",
+        "NO_COLOR",
+        "FORCE_COLOR",
+        "LANG",
+        "LC_ALL",
+        "TZ",
+        "NODE_ENV",
+        "PYTHONDONTWRITEBYTECODE",
+    ];
+    if ["RUSTFLAGS", "RUSTDOCFLAGS"].contains(&name) {
+        return commands::lint_flags_ok(value.split_ascii_whitespace());
+    }
+    PLAIN.contains(&name)
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-.,:=/".contains(c))
+        && !value.contains("..")
+        && !value.starts_with('/')
+}
+
+/// 言い直しを続けて頼む回数の上限。越えたら聞く（Claude Code の auto のモードの上限と同じ数）。
+const REPHRASE_IN_A_ROW: u32 = 3;
+const REPHRASE_IN_ALL: u32 = 20;
+
+/// 言い直させた回数。同じ所で回り続けないように数える。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Rephrases {
+    in_a_row: u32,
+    in_all: u32,
+}
+
+/// 決めた扱い（[`crate::machine`] が答えに使う）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Decision {
+    pub action: TierAction,
+    pub risk: RiskTier,
+    /// 断るときに Claude に返す文。
+    pub message: Option<String>,
+    /// 聞くときに、判断待ちに添える理由。
+    pub why: Option<String>,
+}
+
+impl Rephrases {
+    /// `verdict` から、許す・断る・聞くを決める。`mode` は今の CLI の権限のモードで、毎回聞くモードで
+    /// なければ、確かめの前提が違うので許さずに聞く。
+    pub(crate) fn decide(&mut self, verdict: Verdict, mode: Option<&str>) -> Decision {
+        let risk = verdict.risk();
+        let ask = |why: String| Decision {
+            action: TierAction::Ask,
+            risk,
+            message: None,
+            why: Some(why),
+        };
+        match verdict {
+            Verdict::Read | Verdict::Write if !auto_allowed_in(mode) => {
+                ask("Claude Code の権限のモードが変わっている".into())
+            }
+            Verdict::Read | Verdict::Write => {
+                self.in_a_row = 0;
+                Decision {
+                    action: TierAction::Auto,
+                    risk,
+                    message: None,
+                    why: None,
+                }
+            }
+            Verdict::Rephrase(how) => {
+                if self.in_a_row >= REPHRASE_IN_A_ROW || self.in_all >= REPHRASE_IN_ALL {
+                    *self = Self::default();
+                    return ask(format!("書き直しが続いた：{how}"));
+                }
+                self.in_a_row += 1;
+                self.in_all += 1;
+                Decision {
+                    action: TierAction::Deny,
+                    risk,
+                    message: Some(format!(
+                        "Deck: この書き方は実行していません。{how}。直した形でもう一度実行してください。"
+                    )),
+                    why: None,
+                }
+            }
+            Verdict::Ask(why) => {
+                self.in_a_row = 0;
+                ask(why)
+            }
+        }
+    }
+}
+
+/// この決まりが当たる起動か（作業用で、サービスの PC で動くもの）。
+pub(crate) fn applies(spec: &crate::LaunchSpec) -> bool {
+    spec.autonomy.is_some() && spec.role == deck_api::SessionRole::Work && spec.remote.is_none()
+}
+
+/// 使わせない道具。選択式の質問は答えを返せず、`EnterWorktree` は確かめる作業フォルダからずれ、計画の
+/// モードは毎回聞くモードでなくなり、`Monitor` は別の道からコマンドを動かし、`CronCreate` はあとで動く。
+const DISALLOWED: [&str; 7] = [
+    "AskUserQuestion",
+    "EnterWorktree",
+    "ExitWorktree",
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "Monitor",
+    "CronCreate",
+];
+
+/// Claude Code に、いつも Deck へ聞かせる道具。許可の規則（利用者の設定やリポジトリのもの、「以後も
+/// 許可」）より先に効くので、Deck を通らずに動くコマンドがない。
+const ASKED: [&str; 5] = ["Bash", "Edit", "Agent", "WebFetch", "WebSearch"];
+
+/// 会話用のセッションの決まりに足す、読ませないファイル。
+const DENIED_READS: [&str; 6] = [
+    "Read(~/.aws/**)",
+    "Read(~/.kube/**)",
+    "Read(~/.netrc)",
+    "Read(~/.npmrc)",
+    "Read(~/.git-credentials)",
+    "Read(~/.cargo/credentials*)",
+];
+
+/// 作業セッションの起動の引数のうち、この決まりで変わるところ。`--allowedTools` は渡さない。
+pub(crate) fn launch_args(chat_deny: &[&str]) -> [(&'static str, String); 3] {
+    let deny: Vec<&str> = chat_deny.iter().chain(&DENIED_READS).copied().collect();
+    let settings = json!({ "permissions": { "ask": ASKED, "deny": deny } });
+    [
+        ("--permission-mode", "default".into()),
+        ("--settings", settings.to_string()),
+        ("--disallowedTools", DISALLOWED.join(",")),
+    ]
+}
+
+/// 毎回のコマンドを作業フォルダで始めさせる環境変数（前の `cd` を残さない）。Deck は作業フォルダからの
+/// 道のりとして確かめるので、残っているとずれる。
+pub const KEEP_CWD_ENV: (&str, &str) = ("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "1");
+
+/// 作業セッションに渡す、書き方の案内。言い直しを減らす。セッションごとに変わるもの（ブランチの名前など）は
+/// 入れない（起動の設定の記録が、同じ設定でも別のものになる。[`crate::launch_stamp`]）。
+pub fn autonomy_guide(autonomy: &WorkAutonomy) -> String {
+    let base = autonomy.pr_base.as_deref().map_or_else(
+        || "PR の作成はいつも利用者に聞く。".to_string(),
+        |base| {
+            format!(
+                "PR は `gh pr create --draft --base {base} --title '…' --body-file <ファイル>` で作り、本文は\
+                 番号を書かずに `gh pr edit --body-file <ファイル>` で直す。"
+            )
+        },
+    );
+    format!(
+        "# コマンドの書き方\n\n\
+         この作業では、作業フォルダの中で終わる戻せる操作は、利用者に聞かずに進む。Deck がコマンドを1つずつ\
+         読んで決めるので、読める形で書く。\n\n\
+         - 値をそのまま書く。変数・`$( )`・`for`・`python3 -c`・`awk`・`xargs` は使わない。`&&`・`|`・`>` は使える。\
+         commit の文などの `\"$(cat <<'EOF' … EOF\\n)\"` は使える。\n\
+         - `cd` は次のコマンドに残らない。作業フォルダからの道のりで書く。一時ファイルも作業フォルダの中\
+         （`target/` など）に置く。\n\
+         - ファイルは Edit と Write で直す。探すのは `git grep -n` か `rg`、行を見るのは `sed -n '10,20p'`。\n\
+         - cargo には `--locked` を付ける。\n\
+         - push は `git push -u origin <作業ブランチの名前>`（名前は `git branch --show-current`）。develop などを取り込むのは `git merge --no-edit origin/<ブランチ>`。`--amend`・`rebase`・\
+         `git checkout -- <ファイル>` は使わない。\n\
+         - {base}\n\
+         - パッケージの導入、台本のファイルの実行、作業フォルダの外、設定と CI のファイル、コメントの投稿は利用者に\
+         聞く。答えがなければ断られるので、その手順は飛ばしてほかを終え、最後の返答に「許可待ち」として書く。"
+    )
+}
+
+#[cfg(test)]
+mod tests;

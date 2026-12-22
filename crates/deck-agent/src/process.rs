@@ -144,7 +144,14 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         {
             push("--mcp-config", config);
         }
-        if let Some(mode) = &spec.permission_mode {
+        // 戻せる操作を聞かずに進める決まり（#810）では、許可の規則を渡さず、すべて Deck が決める。
+        let autonomous = crate::autonomy::applies(spec);
+        if autonomous {
+            for (flag, value) in crate::autonomy::launch_args(&CHAT_DENY_RULES) {
+                push(flag, &value);
+            }
+        }
+        if let Some(mode) = spec.permission_mode.as_ref().filter(|_| !autonomous) {
             push("--permission-mode", mode);
         }
         let mut allowed = spec.allowed_tools.clone();
@@ -158,11 +165,13 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         {
             allowed.extend(own_push_rules(&branch));
         }
-        if !allowed.is_empty() {
+        if !allowed.is_empty() && !autonomous {
             push("--allowedTools", &allowed.join(","));
         }
         // 選択式の質問は PermissionDecision で答えを返せないので、本文で質問させる。
-        push("--disallowedTools", "AskUserQuestion");
+        if !autonomous {
+            push("--disallowedTools", "AskUserQuestion");
+        }
         // AI の構成のプラグイン（skill など）は作業用のセッションにだけ渡す。パスはサービスの PC のものなので、
         // 別の端末で動くセッションには渡さない。
         if spec.role == SessionRole::Work && spec.remote.is_none() {

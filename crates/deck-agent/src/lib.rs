@@ -14,12 +14,14 @@
 //!   本物は [`ClaudePrReviewer`]。2人目（別の会社のモデル）は [`AntigravityPrReviewer`]。
 //! - [`classify_tool`]・[`RiskPolicy`]：権限の確認をリスクの段階に分け、段階ごとに自動で許可するか、
 //!   聞くか、断るかを決める。
+//! - [`WorkAutonomy`]：作業セッションの戻せる操作を、利用者に聞かずに進める決まり（#810、企画ごと）。
 //! - [`otel`]：Claude Code 自身のトレース（OpenTelemetry）を Deck へ送らせ、受けたものを読む（#524）。
 //! - [`WeeklyPicker`]：週の振り返りから、来週の判断に効く材料を根拠つきで選ぶ（#230）。本物は
 //!   [`ClaudeWeeklyPicker`]。
 //! - [`ProcessPool`]：同時に動かすプロセスの数を抑え、無操作のプロセスを止める [`AgentRuntime`]。
 
 mod account;
+mod autonomy;
 mod base;
 mod check;
 mod cli_version;
@@ -44,6 +46,7 @@ mod trace;
 mod weekly_pick;
 
 pub use account::*;
+pub use autonomy::{KEEP_CWD_ENV, Verdict, WorkAutonomy, autonomy_guide};
 pub use base::*;
 pub use check::*;
 pub use cli_version::{CliVersion, Probe as CliVersionProbe};
