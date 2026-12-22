@@ -263,13 +263,6 @@ impl Draft {
     }
 }
 
-/// 従来の回答欄へ引き渡すもの（[`Drafts::hand_over`]）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HandedOver {
-    pub text: String,
-    pub error: Option<String>,
-}
-
 /// 判断待ちごとの書きかけの答え。回答の欄より長く持つ。
 #[derive(Debug, Clone, Default)]
 pub struct Drafts(Vec<(AttentionId, Draft)>);
@@ -303,10 +296,9 @@ impl Drafts {
         &mut self.0[at].1
     }
 
-    /// 対象から外れて従来の回答欄に替わるときに、書いた文とエラーの文を引き渡す。何も書いておらずエラーも
-    /// なければ `None`。印が届き直すと従来の欄も作り直されるので、渡しても答え終えるまで（[`Self::forget`]）
+    /// 対象から外れて従来の回答欄に替わるときに、書いた文を引き渡す。書きかけがなければ `None`。印が届き直すと従来の欄も作り直されるので、渡しても答え終えるまで（[`Self::forget`]）
     /// 手放さない。従来の欄は、書き足した文を [`Self::keep_text`] で書き戻す。
-    pub fn hand_over(&mut self, id: &AttentionId) -> Option<HandedOver> {
+    pub fn hand_over(&mut self, id: &AttentionId) -> Option<String> {
         let draft = self.find(id)?;
         // 従来の欄に案や見送りの理由の欄までは移せないので、書いた文は全部文章の欄へまとめる。
         draft.text = [
@@ -318,10 +310,7 @@ impl Drafts {
         .filter(|text| !text.trim().is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
-        (!draft.text.is_empty() || draft.error.is_some()).then(|| HandedOver {
-            text: draft.text.clone(),
-            error: draft.error.clone(),
-        })
+        Some(draft.text.clone())
     }
 
     /// 引き渡したあとに、従来の欄で書き足した文。書きかけがなければ何もせず `false`。
@@ -689,31 +678,28 @@ mod tests {
             d.reason_text = "費用が合わない".into();
             d.error = Some("提示が更新されました".into());
         }
-        let handed = HandedOver {
-            text: "書きかけ\n\n題を短く\n\n費用が合わない".into(),
-            error: Some("提示が更新されました".into()),
-        };
-        assert_eq!(drafts.hand_over(&id), Some(handed.clone()));
-        // 印が届き直して従来の欄が作り直されても、同じ文が残る。書き足した文も残る。
-        assert_eq!(drafts.hand_over(&id), Some(handed));
+        let handed = "書きかけ\n\n題を短く\n\n費用が合わない";
+        assert_eq!(drafts.hand_over(&id).as_deref(), Some(handed));
+        // 印が届き直して従来の欄が作り直されても、同じ文とエラーが残る。書き足した文も残る。
+        assert_eq!(drafts.hand_over(&id).as_deref(), Some(handed));
+        let error = |drafts: &Drafts| drafts.read(&id, |d| d.error.clone());
+        assert_eq!(error(&drafts).as_deref(), Some("提示が更新されました"));
         assert!(drafts.keep_text(&id, "書き足した".into()));
         assert!(drafts.clear_error(&id));
-        assert_eq!(
-            drafts.hand_over(&id),
-            Some(HandedOver {
-                text: "書き足した".into(),
-                error: None,
-            })
-        );
+        assert_eq!(drafts.hand_over(&id).as_deref(), Some("書き足した"));
+        assert_eq!(error(&drafts), None);
         // 答え終えたら残らない。
         assert!(drafts.forget(&id));
         assert_eq!(drafts.hand_over(&id), None);
-        // 理由だけを書いていても渡す。案を選んだだけなら、渡すものはない。
-        drafts.edit(&id).reason_text = "費用が合わない".into();
-        assert_eq!(drafts.hand_over(&id).unwrap().text, "費用が合わない");
-        drafts.forget(&id);
-        drafts.edit(&id).toggle(&view.options[0], &view);
-        assert_eq!(drafts.hand_over(&id), None);
+        // 案を選んで送っている間に外れても引き継ぐ（あとから分かった失敗を、従来の欄が出せるように）。
+        {
+            let d = drafts.edit(&id);
+            d.toggle(&view.options[0], &view);
+            d.sending = true;
+        }
+        assert_eq!(drafts.hand_over(&id).as_deref(), Some(""));
+        drafts.edit(&id).error = Some("届きませんでした".into());
+        assert_eq!(error(&drafts).as_deref(), Some("届きませんでした"));
     }
 
     #[test]

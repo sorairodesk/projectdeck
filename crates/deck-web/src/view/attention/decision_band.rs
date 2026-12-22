@@ -18,7 +18,7 @@ use deck_api::{AttentionId, AttentionItem, AttentionKind, HeldProject};
 use leptos::prelude::*;
 
 use crate::answer::renotified::{Renotified, pin_first, renotified, renotified_text};
-use crate::answer::{budget_line, held_line, row_key};
+use crate::answer::{band_fields, budget_line, held_line, row_key};
 use crate::cards;
 use crate::client;
 use crate::route;
@@ -205,7 +205,10 @@ fn DecisionRow(row: Row, renotify: RwSignal<HashMap<AttentionId, Renotified>>) -
         shown.kind_label,
         cards::ago(item.created_at, now())
     );
-    let missing = super::missing_chip(&shown);
+    // 正式パックの対象（`display.explained`）では、すぐ下の回答の欄が見せた版の問いを描くので、ここには出さない。
+    let fields = band_fields(&item);
+    let missing = fields.missing.map(super::missing_chip_text);
+    let kind = item.kind;
     let id: AttentionId = item.id.clone();
     let class = if item.kind == AttentionKind::Permission {
         "card attention-card attention-permission decision-card"
@@ -218,7 +221,7 @@ fn DecisionRow(row: Row, renotify: RwSignal<HashMap<AttentionId, Renotified>>) -
                 <span class="weak">{meta}</span>
                 {renotified}
                 {missing}
-                {super::ask_view(item.kind, shown.title, "attention-ask decision-ask")}
+                {fields.ask.map(|ask| super::ask_view(kind, ask, "attention-ask decision-ask"))}
                 <AnswerPanel item=item.clone() />
                 <SnoozeControl item=item />
             </article>

@@ -10,7 +10,7 @@ use deck_api::{
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::explained::{self, Draft, Drafts, ExplainedView, HandedOver, Picked, Presented};
+use crate::explained::{self, Draft, Drafts, ExplainedView, Picked, Presented};
 use crate::view::answer::{EditFold, edit_fold, receipt_for};
 use crate::view::time::{now, utc_offset_secs};
 use crate::{client, snooze};
@@ -24,9 +24,13 @@ fn drafts() -> ArcRwSignal<Drafts> {
     DRAFTS.with(Clone::clone)
 }
 
-/// 対象から外れて従来の回答欄に替わった判断待ちの、書きかけの文とエラーの文を受け取る。
-pub(super) fn hand_over(id: &AttentionId) -> Option<HandedOver> {
-    drafts().try_update(|d| d.hand_over(id)).flatten()
+/// 対象から外れて従来の回答欄に替わった判断待ちの、書きかけの文とエラーの文を受け取る。エラーの文は、欄が
+/// 替わる前に送った答えの失敗があとから届くこともあるので、変わったら読み直せる形で渡す。
+pub(super) fn hand_over(id: &AttentionId) -> Option<(String, Memo<Option<String>>)> {
+    let text = drafts().try_update(|d| d.hand_over(id)).flatten()?;
+    let (all, id) = (drafts(), id.clone());
+    let error = Memo::new(move |_| all.with(|d| d.read(&id, |d| d.error.clone())));
+    Some((text, error))
 }
 
 /// 引き継いだあとに従来の欄で書き足した文を、欄が作り直されても残るように書き戻す。
@@ -454,7 +458,7 @@ fn edit_view(
                 })
             });
             if let Some(target) = target {
-                send.run(target);
+                send.try_run(target);
             }
         }),
     })

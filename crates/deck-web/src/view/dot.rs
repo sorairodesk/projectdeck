@@ -5,9 +5,10 @@
 
 pub(crate) mod ask;
 
-use deck_api::{CoordinatorList, DotProgressKind, DotReport, ProjectId};
+use deck_api::{AttentionItem, CoordinatorList, DotProgressKind, DotReport, ProjectId};
 use leptos::prelude::*;
 
+use crate::answer::ask_or_label;
 use crate::cards;
 use crate::client;
 use crate::route;
@@ -19,6 +20,16 @@ use crate::view::pick::Pick;
 use crate::view::snooze as snoozing;
 use crate::view::time::local_time;
 use crate::view::ui_pick::{QuoteClose, QuotePane, Quotes};
+
+/// 「注意が要るもの」の1行。正式パックの対象（`display.explained`、#246）は、問いの代わりに種類と作業を出す。
+fn ask_line(shared: Shared, item: &AttentionItem) -> String {
+    let origin = shared.snapshot.with_untracked(|s| {
+        s.as_ref()
+            .map(|s| cards::attention_origin(s, item))
+            .unwrap_or_default()
+    });
+    ask_or_label(item, &origin)
+}
 
 /// 企画の画面の上に置く dot の報告欄。dot の名前、進捗の報告、注意が要るものを並べる。
 #[component]
@@ -143,7 +154,11 @@ pub fn DotPanel(shared: Shared, project: ProjectId) -> impl IntoView {
                                     {report
                                         .attention
                                         .iter()
-                                        .map(|item| view! { <li title=item.ask.clone()>{item.ask.clone()}</li> })
+                                        .map(|item| {
+                                            let line = ask_line(shared, item);
+                                            let title = line.clone();
+                                            view! { <li title=title>{line}</li> }
+                                        })
                                         .collect_view()}
                                 </ul>
                                 <span class="dot-more">
