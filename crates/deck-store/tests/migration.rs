@@ -967,3 +967,148 @@ fn the_explanation_migration_adds_the_explanation_tables_and_keeps_existing_data
         .unwrap();
     assert_eq!(floor, OLDEST_READER, "OFF のままでは前の版を締め出さない");
 }
+
+fn open_decision(id: &str) -> AttentionItem {
+    AttentionItem {
+        id: AttentionId(id.into()),
+        kind: AttentionKind::Decision,
+        status: AttentionStatus::Open,
+        ask: "どれにするか".into(),
+        options: vec!["A".into(), "B".into()],
+        multi_select: false,
+        recommended: Some(0),
+        work: None,
+        session: None,
+        permission: None,
+        answer: None,
+        created_at: at(),
+        resolved_at: None,
+        deadline: None,
+        on_timeout: TimeoutDefault::Hold,
+        premise: None,
+        replaces: None,
+        resolution: None,
+        risk: None,
+        by_policy: None,
+        reversal: None,
+        display: None,
+    }
+}
+
+/// 名前が `prefix` で始まる表の数。
+fn tables_starting_with(location: &StoreLocation, prefix: &str) -> i64 {
+    rusqlite::Connection::open(&location.database)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND substr(name, 1, length(?1)) = ?1",
+            [prefix],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// 注意予算（#272、V42）も説明パック（#246、V43）も知らない V41 の保存先を開くと、両方の表ができ、
+/// 旧い上限の設定と開いている判断待ちはそのまま残る。
+#[test]
+fn a_v41_store_gains_the_pressure_and_explanation_tables_and_keeps_limits_and_open_decisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let before = {
+        let mut store = SqliteStore::create_up_to_version(location.clone(), 41).unwrap();
+        store
+            .commit(
+                at(),
+                vec![project(), DeckEvent::AttentionOpened(open_decision("a1"))],
+            )
+            .unwrap();
+        store
+            .set_attention_limit(&ProjectId("p".into()), Some((4, Some(20))), at2())
+            .unwrap();
+        store.state().unwrap()
+    };
+    assert_eq!(tables_starting_with(&location, "attention_pressure_"), 0);
+    assert_eq!(tables_starting_with(&location, "decision_"), 0);
+
+    let store = SqliteStore::open(location.clone()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+    let after = store.state().unwrap();
+    assert_eq!(after.attention_limits.len(), 1);
+    assert_eq!(after.attention_limits, before.attention_limits);
+    assert_eq!(after.open_attention.len(), 1);
+    assert_eq!(after.open_attention, before.open_attention);
+    assert_eq!(tables_starting_with(&location, "attention_pressure_"), 2);
+    assert_eq!(
+        tables_starting_with(&location, "attention_settings_idempotency"),
+        1
+    );
+    assert_eq!(tables_starting_with(&location, "decision_"), 8);
+}
+
+/// 注意予算の設定を入れた V42 の保存先を開くと、設定が残り、説明パックの表が足される。区分を ON に
+/// しないままなら、V42 までの版で開き直しても読み書きでき、その書き込みは新しい版でも残る。
+#[test]
+fn a_v42_store_keeps_its_pressure_policy_and_stays_open_to_v42_while_scopes_are_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let p = ProjectId("p".into());
+    let commit = |record: &PressureRecord| deck_store::PressureCommit {
+        project: p.clone(),
+        record: record.clone(),
+        legacy: Some(Some((6, None))),
+        idempotency: None,
+        older_version_reply: None,
+        audit: Vec::new(),
+        at: at2(),
+        expect: None,
+    };
+    let policy = PressureRecord {
+        generation: 1,
+        mode: Mode::Enforce,
+        l1: Some(StageConfig {
+            trigger: 4,
+            release: Some(2),
+            source: Some(ReleaseSource::Explicit),
+        }),
+        checked_hold_limit: Some(6),
+        ..Default::default()
+    };
+    {
+        let mut store = SqliteStore::create_up_to_version(location.clone(), 42).unwrap();
+        store.commit(at(), vec![project()]).unwrap();
+        store.commit_pressure(commit(&policy)).unwrap();
+    }
+    assert_eq!(tables_starting_with(&location, "decision_"), 0);
+
+    let store = SqliteStore::open(location.clone()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+    assert_eq!(store.pressure_record(&p).unwrap(), Some(policy.clone()));
+    assert_eq!(store.state().unwrap().attention_limits[0].hold_limit, 6);
+    assert_eq!(tables_starting_with(&location, "decision_"), 8);
+    drop(store);
+
+    let changed = PressureRecord {
+        generation: 2,
+        mode: Mode::Observe,
+        ..policy.clone()
+    };
+    {
+        let mut previous = SqliteStore::create_up_to_version(location.clone(), 42).unwrap();
+        assert_eq!(previous.pressure_record(&p).unwrap(), Some(policy));
+        previous.commit_pressure(commit(&changed)).unwrap();
+        previous
+            .commit(at3(), vec![DeckEvent::AttentionOpened(open_decision("a1"))])
+            .unwrap();
+    }
+    let store = SqliteStore::open(location).unwrap();
+    assert_eq!(store.pressure_record(&p).unwrap(), Some(changed));
+    assert_eq!(
+        store.attention(&AttentionId("a1".into())).unwrap().status,
+        AttentionStatus::Open
+    );
+}
