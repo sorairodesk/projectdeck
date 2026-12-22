@@ -337,6 +337,7 @@ fn JudgedIdea(panel: Panel, row: JudgedRow) -> impl IntoView {
         return None;
     };
     let id = slide.id.clone();
+    let row_key = id.clone();
     let (href, target) = if slide.external {
         (safe_external(slide.href), "_blank")
     } else {
@@ -380,7 +381,7 @@ fn JudgedIdea(panel: Panel, row: JudgedRow) -> impl IntoView {
     let triage = matches!(judgment.verdict, IdeaVerdict::Decline | IdeaVerdict::Later)
         .then(|| judgment.reason.clone());
     Some(view! {
-        <li class="idea-judge-row" data-ui="idea-judge-row" data-ui-key=id.clone()>
+        <li class="idea-judge-row" data-ui="idea-judge-row" data-ui-key=row_key>
             <a class="idea-judge-title" href=href target=target rel="noopener noreferrer">
                 {format!("#{} {}", slide.number, slide.title)}
             </a>
