@@ -9,7 +9,7 @@ use leptos::prelude::*;
 
 use crate::base::Connection;
 use crate::browser;
-use crate::cards::{self, ProjectCard};
+use crate::cards::{self, ProjectCard, SourceHealth};
 use crate::route::{self, Page, Tab};
 use crate::sync::Shared;
 use crate::view::cloud::CloudMenu;
@@ -365,12 +365,16 @@ fn MoreMenu(
     } = shared;
     let tab = Signal::derive(move || page.with(Page::tab));
     let current = Memo::new(move |_| page.with(|p| p.project().cloned()));
-    let github = Memo::new(move |_| {
+    // 取得元ごとの行。「接続」の印もここから決める（#315）。
+    let sources = Memo::new(move |_| {
+        let online = connection.get() == Connection::Online;
         snapshot.with(|s| {
             s.as_ref()
-                .map(|s| cards::github_fetched(s, now(), utc_offset_secs()))
+                .map(|s| cards::source_rows(s, online, now(), utc_offset_secs()))
+                .unwrap_or_default()
         })
     });
+    let health = Memo::new(move |_| sources.with(|rows| cards::sources_health(rows)));
     let menu_link =
         move |target: Tab, key: &'static str, href: &'static str, name: &'static str| {
             let on = move || tab.get() == target;
@@ -417,15 +421,24 @@ fn MoreMenu(
             <p class="menu-line">
                 {move || match connection.get() {
                     Connection::Connecting => view! { <span class="link-state">"接続中"</span> }.into_any(),
-                    Connection::Online => view! { <span class="link-state online">"接続"</span> }.into_any(),
+                    Connection::Online => view! {
+                        <span class=health_class(health.get())>{online_label(health.get())}</span>
+                    }.into_any(),
                     Connection::Offline(_) => view! {
                         <span class="link-state offline">
                             {move || retry_label(shared.retry_in.get())}
                         </span>
                     }.into_any(),
                 }}
-                {move || github.get().map(|text| view! { <span class="weak">{text}</span> })}
             </p>
+            <ul aria-label="取得元">
+                {move || sources.get().into_iter().map(|row| view! {
+                    <li class="menu-line" data-ui="source-status" data-ui-key=row.key>
+                        <span class=health_class(row.health)>{row.name}</span>
+                        <span class="weak">{row.text}</span>
+                    </li>
+                }).collect_view()}
+            </ul>
         </section>
     }
 }
@@ -525,6 +538,24 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
                 <span class="tab-label">"その他"</span>
             </button>
         </nav>
+    }
+}
+
+/// 取得元と「接続」の印の色。色は補助で、失敗と未取得は横の文にも書く。
+fn health_class(health: SourceHealth) -> &'static str {
+    match health {
+        SourceHealth::Ok => "link-state online",
+        SourceHealth::Unknown => "link-state",
+        SourceHealth::Failed => "link-state failed",
+    }
+}
+
+/// サービスにつながっているときの「接続」の文。どの取得元かは下の行に出す。
+fn online_label(health: SourceHealth) -> &'static str {
+    match health {
+        SourceHealth::Ok => "接続",
+        SourceHealth::Unknown => "接続（未取得あり）",
+        SourceHealth::Failed => "接続（取得の失敗あり）",
     }
 }
 

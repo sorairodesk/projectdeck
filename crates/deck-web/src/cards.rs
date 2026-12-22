@@ -1713,15 +1713,77 @@ pub fn held_writes(snapshot: &StateSnapshot) -> Option<String> {
     ))
 }
 
-/// GitHub の最終取得の表示（上のバーの右）。
-pub fn github_fetched(snapshot: &StateSnapshot, now: Timestamp, offset: i64) -> String {
-    let github = snapshot
+/// 取得元1つの様子と、全部をまとめた「接続」の印。正常と失敗のほかに、どちらとも言えないときを分ける。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceHealth {
+    Ok,
+    /// まだ取得していない、取得している途中、またはサービスにつながっておらず今の様子が分からない。
+    Unknown,
+    Failed,
+}
+
+/// 「その他」の「通信と取得」に並べる、取得元1つの行（#315）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceRow {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub health: SourceHealth,
+    /// 名前の横の文。色が見えなくても分かるよう、失敗は言葉でも書く。
+    pub text: String,
+}
+
+/// 取得元の行。帯（[`source_failures`]）を閉じていても、失敗している間は失敗のまま並べる。
+/// `online` はサービスにつながっているか。切れている間は、正常だった取得元を正常と言い切らない。
+pub fn source_rows(
+    snapshot: &StateSnapshot,
+    online: bool,
+    now: Timestamp,
+    offset: i64,
+) -> Vec<SourceRow> {
+    snapshot
         .sources
         .iter()
-        .find(|source| source.source == SourceKind::GitHub);
-    match github.and_then(|s| s.last_success_at) {
-        Some(at) => format!("GitHub {} 取得", clock(at, now, offset)),
-        None => "GitHub 未取得".to_owned(),
+        .map(|source| {
+            let (key, name) = match source.source {
+                SourceKind::GitHub => ("github", "GitHub"),
+                SourceKind::ClaudeCode => ("claude-code", "Claude Code"),
+                SourceKind::GitHubProjects => ("github-projects", "GitHub Projects"),
+            };
+            let fetched = source.last_success_at.map(|at| clock(at, now, offset));
+            let health = match source.state {
+                FetchState::Failed => SourceHealth::Failed,
+                FetchState::Ok if online => SourceHealth::Ok,
+                FetchState::Ok | FetchState::NotFetched | FetchState::Fetching => {
+                    SourceHealth::Unknown
+                }
+            };
+            let text = match (source.state, fetched) {
+                (FetchState::Failed, Some(at)) => format!("失敗（{at} の内容を表示）"),
+                (FetchState::Failed, None) => "失敗（まだ取得できていない）".to_owned(),
+                (FetchState::Fetching, _) => "取得中".to_owned(),
+                (_, Some(at)) => format!("{at} 取得"),
+                (_, None) => "未取得".to_owned(),
+            };
+            SourceRow {
+                key,
+                name,
+                health,
+                text,
+            }
+        })
+        .collect()
+}
+
+/// サービスにつながっているときの「接続」の印。取得元が全部正常なときだけ `Ok` にし、1つでも失敗して
+/// いれば `Failed` にする。取得元の様子がまだ1つも届いていなければ、正常とは言わない。
+pub fn sources_health(rows: &[SourceRow]) -> SourceHealth {
+    let any = |health| rows.iter().any(|row| row.health == health);
+    if any(SourceHealth::Failed) {
+        SourceHealth::Failed
+    } else if rows.is_empty() || any(SourceHealth::Unknown) {
+        SourceHealth::Unknown
+    } else {
+        SourceHealth::Ok
     }
 }
 
@@ -3151,9 +3213,8 @@ mod tests {
     }
 
     #[test]
-    fn github_and_failure_texts_match_deck_ui() {
+    fn a_failure_says_what_is_shown_and_keeps_the_reason_apart() {
         let mut state = snapshot(vec![], vec![], vec![]);
-        assert_eq!(github_fetched(&state, at(), 0), "GitHub 未取得");
         state.sources = vec![SourceStatus {
             source: SourceKind::GitHub,
             state: FetchState::Failed,
@@ -3161,7 +3222,6 @@ mod tests {
             message: Some("gh が見つからない".into()),
             held_writes: None,
         }];
-        assert_eq!(github_fetched(&state, at(), 0), "GitHub 0:16 取得");
         let failures = source_failures(&state, at(), 0);
         assert_eq!(failures.len(), 1);
         assert_eq!(
@@ -3170,6 +3230,115 @@ mod tests {
         );
         assert_eq!(failures[0].detail.as_deref(), Some("gh が見つからない"));
         assert_eq!(held_writes(&state), None);
+    }
+
+    fn source(source: SourceKind, state: FetchState, last: Option<Timestamp>) -> SourceStatus {
+        SourceStatus {
+            source,
+            state,
+            last_success_at: last,
+            message: None,
+            held_writes: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_source_shows_in_the_list_and_takes_the_ok_mark_off_the_connection() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        // #315 の状態。GitHub は取れていて、Claude Code だけが失敗している。
+        state.sources = vec![
+            source(SourceKind::GitHub, FetchState::Ok, Some(at())),
+            source(SourceKind::ClaudeCode, FetchState::Failed, Some(at())),
+            source(SourceKind::GitHubProjects, FetchState::Failed, None),
+        ];
+        let rows = source_rows(&state, true, at(), 0);
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|row| (row.name, row.health, row.text.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("GitHub", SourceHealth::Ok, "0:16 取得"),
+                (
+                    "Claude Code",
+                    SourceHealth::Failed,
+                    "失敗（0:16 の内容を表示）"
+                ),
+                (
+                    "GitHub Projects",
+                    SourceHealth::Failed,
+                    "失敗（まだ取得できていない）"
+                ),
+            ]
+        );
+        assert_eq!(sources_health(&rows), SourceHealth::Failed);
+    }
+
+    #[test]
+    fn the_connection_is_ok_only_when_every_source_is_ok() {
+        use FetchState::{Failed, Fetching, NotFetched, Ok};
+        let states = [Ok, NotFetched, Fetching, Failed];
+        let mut state = snapshot(vec![], vec![], vec![]);
+        for github in states {
+            for claude in states {
+                for board in states {
+                    let all = [github, claude, board];
+                    state.sources = vec![
+                        source(SourceKind::GitHub, github, Some(at())),
+                        source(SourceKind::ClaudeCode, claude, Some(at())),
+                        source(SourceKind::GitHubProjects, board, Some(at())),
+                    ];
+                    let expected = if all.contains(&Failed) {
+                        SourceHealth::Failed
+                    } else if all == [Ok, Ok, Ok] {
+                        SourceHealth::Ok
+                    } else {
+                        SourceHealth::Unknown
+                    };
+                    let rows = source_rows(&state, true, at(), 0);
+                    assert_eq!(sources_health(&rows), expected, "{all:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sources_are_not_called_ok_before_they_are_known() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        assert_eq!(
+            sources_health(&source_rows(&state, true, at(), 0)),
+            SourceHealth::Unknown
+        );
+        state.sources = vec![
+            source(SourceKind::GitHub, FetchState::NotFetched, None),
+            source(SourceKind::ClaudeCode, FetchState::Fetching, Some(at())),
+        ];
+        let rows = source_rows(&state, true, at(), 0);
+        assert_eq!(rows[0].text, "未取得");
+        assert_eq!(rows[1].text, "取得中");
+        // サービスにつながっていない間は、正常だったものは分からないにし、失敗は失敗のまま出す。
+        state.sources = vec![
+            source(SourceKind::GitHub, FetchState::Ok, Some(at())),
+            source(SourceKind::ClaudeCode, FetchState::Failed, Some(at())),
+        ];
+        let rows = source_rows(&state, false, at(), 0);
+        assert_eq!(rows[0].health, SourceHealth::Unknown);
+        assert_eq!(rows[0].text, "0:16 取得");
+        assert_eq!(rows[1].health, SourceHealth::Failed);
+    }
+
+    #[test]
+    fn stopped_board_writes_leave_the_connection_ok() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.sources = vec![SourceStatus {
+            held_writes: Some(3),
+            ..source(SourceKind::GitHubProjects, FetchState::Ok, Some(at()))
+        }];
+        assert_eq!(
+            sources_health(&source_rows(&state, true, at(), 0)),
+            SourceHealth::Ok
+        );
     }
 
     #[test]
