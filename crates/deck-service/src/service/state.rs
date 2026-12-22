@@ -7,8 +7,8 @@ use deck_api::*;
 use deck_store::EventsSince;
 
 use super::{
-    HeldDetail, Inner, MAX_REPLAY, REPLAY_PAGE, Service, Subscription, api_error, lock,
-    merge_queue, page_limit, session_of, tracks, upstream,
+    HeldDetail, HeldWorkColumns, Inner, MAX_REPLAY, REPLAY_PAGE, Service, Subscription,
+    WorkColumns, api_error, lock, merge_queue, page_limit, session_of, tracks, upstream,
 };
 use crate::{attention, view};
 
@@ -65,6 +65,8 @@ impl Service {
             });
         let Inner { store, said, .. } = &mut *inner;
         let said = said.said(&**store, &state.sessions);
+        let columns = WorkColumns::of(&state.tracks);
+        state.works.iter_mut().for_each(|work| columns.show(work));
         Ok(StateSnapshot {
             rev: state.rev,
             generated_at: now,
@@ -135,6 +137,8 @@ impl Service {
             }
             None => self.fetch_detail(work, stored)?,
         };
+        // 持っている詳細は看板の値のままにし、返す分だけ置き換える。
+        self.show_work_column(&mut HeldWorkColumns::default(), &mut fetched.summary)?;
         view::work_detail(&mut fetched, detail);
         Ok(fetched)
     }
