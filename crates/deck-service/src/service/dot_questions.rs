@@ -130,7 +130,7 @@ pub(crate) fn ask_impact_properties() -> Map<String, Value> {
         json!({
             "type": "string",
             "enum": ["instant", "windowed", "irreversible"],
-            "description": "選んだ案をやったあとに戻せるか。instant はいつでもすぐ戻せる（Git の revert、Track を元の列に戻す、など）、windowed は期限までなら戻せる（rollback と rollback_until_minutes が要る）、irreversible は戻せない（外の人に届く、お金、本番、データの削除など。rollback に被害を小さくする手順を書く）。付けると判断の重さが一覧とカードに出る。reversible と一緒に渡すなら食い違わせない（instant・windowed は reversible: true、irreversible は false）",
+            "description": "選んだ案をやったあとに戻せるか。instant はいつでもすぐ戻せる（Git の revert、Track を元の列に戻す、など）、windowed は期限までなら戻せる（rollback と rollback_until_minutes が要る）、irreversible は戻せない（外の人に届く、お金、本番、データの削除など。rollback に被害を小さくする手順を書く）。付けると判断の重さが一覧とカードに出る。戻せる（instant・windowed）と付けた質問だけ、利用者は Duet や Muse のチャットからも答えられる（付けないと Deck の画面で答えるまで待つ）。reversible と一緒に渡すなら食い違わせない（instant・windowed は reversible: true、irreversible は false）",
         }),
     );
     properties.insert(
@@ -783,7 +783,13 @@ impl Service {
                 item.ask
             ),
             None => format!(
-                "［Deck からの答えの知らせ］あなたが判断待ちに出した質問に、利用者が答えました。\n質問: {}\n{answer}",
+                "［Deck からの答えの知らせ］あなたが判断待ちに出した質問に、利用者が答えました{}。\n質問: {}\n{answer}",
+                self.answered_via(&item.id)
+                    .map(|via| format!(
+                        "（MCP の窓口の {} が、利用者の答えとして届けた。根拠：{}）",
+                        via.agent, via.approval
+                    ))
+                    .unwrap_or_default(),
                 item.ask
             ),
         };

@@ -135,6 +135,10 @@ impl Service {
         let mut items = inner.store.closed_attention(MAX_PAGE)?;
         items.retain(|a| a.session.as_ref().is_none_or(|id| !hidden.contains(id)));
         items.iter_mut().for_each(attention::decorate);
+        // 窓口のエージェントが届けた答えは、利用者が画面から直接答えたものと見分けられるようにする（#791）。
+        items
+            .iter_mut()
+            .for_each(|item| self.show_answered_via(item));
         Ok(ResolvedAttentionList { items })
     }
 }

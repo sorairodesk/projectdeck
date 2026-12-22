@@ -524,7 +524,7 @@ fn invisible(c: char) -> bool {
 }
 
 /// 承認の1行を、空白をまとめ、見えない文字を除いた1行にする。空と長すぎるものは断る。
-fn approval_line(text: &str) -> Result<String, ApiError> {
+pub(super) fn approval_line(text: &str) -> Result<String, ApiError> {
     let visible: String = text
         .chars()
         .map(|c| if c.is_whitespace() { ' ' } else { c })

@@ -36,6 +36,12 @@
 
 同じ文・選択肢の問いでも `premise` が違えば、別の問いとして新しく開きます（前の問いは残ります。2つの PR に同じ文で聞くことがあるため）。同じ問い・同じ `premise` を、違う `deadline_minutes` か `on_timeout` で出し直したときは、前の問いを失効させて今の設定で出し直します（`hold` で出し直したのに前の `proceed` のまま進む、といったことを防ぎます）。どの場合も、失効させた問いの ID は `ask_user` の応答の `superseded`（`supersede_asks` も `superseded`）に返します。
 
+## 窓口（Duet・Muse）からの答え
+
+利用者がチャットで決めた答えを、Duet や Muse が MCP の窓口から届けられます（#791）。画面と同じ道で閉じるので、期限・おやすみモード・画面の答えと重なっても、先に閉じた1つだけが効きます。閉じた一覧の答えには「窓口の duet から。根拠：…」と付きます。どの種類に答えられるかと守りは [bot-gateway.md](bot-gateway.md#判断待ちに答えるread_attentionanswer_attention) にあります。
+
+新しい種類の判断待ちを足すときは、`crates/deck-service/src/service/cloud/answer_line.rs` でどの組に入れるかを決めます。書かないうちは、窓口からは答えられません。
+
 ## 判断待ちを見た時刻
 
 画面やアプリが判断待ちを開いたときに `POST /v2/attention/{id}/seen`（`SeenRequest`、応答は `AttentionSeen`）を送ると、Deck は判断待ちごとに最初に見た時刻と最後に見た時刻だけを残します（#237・#254）。何度送っても最初の時刻は変わらず、同じ `idempotency_key` の再送は最初の応答を返します。閉じた判断待ちに送られたものは何も残さず `open: false` を返し、ない判断待ちは `not_found` です。覚えは bot の記憶のフォルダの `attention_seen.json` に置き（DB の形は変えません）、判断待ちが閉じたら、人が答えたものは最初に見てから答えるまでの時間を数えてから見た時刻を消します（約1分ごとの定期の処理と、`GET /v2/time-use` を読むとき）。数えた時間は62日より古いものから消します。

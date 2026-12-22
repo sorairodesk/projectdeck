@@ -48,6 +48,8 @@ use super::dot_questions::{Ask, Prepared, ask_note, asked_reply, parse_ask, prep
 use super::dot_writes::same_repo;
 use super::*;
 
+mod answer_line;
+mod answers;
 mod board;
 mod gateway;
 mod mcp_scopes;
@@ -188,6 +190,8 @@ pub struct CloudAccess {
     session_log: sessions::SessionLog,
     /// 窓口から読んでよい企画（`<data_dir>/gateway-reads.json`）。
     project_reads: reads::ProjectReads,
+    /// 窓口から届いた答えの控え（`<data_dir>/gateway-answers.json`、#791）。
+    answers: answers::AnswerLog,
 }
 
 impl CloudAccess {
@@ -208,6 +212,7 @@ impl CloudAccess {
             sessions::SessionLog::open(state_file.with_file_name("gateway-events.json"))?;
         let project_reads =
             reads::ProjectReads::open(state_file.with_file_name("gateway-reads.json"))?;
+        let answers = answers::AnswerLog::open(state_file.with_file_name("gateway-answers.json"))?;
         Ok(Self {
             state_file,
             docs_root,
@@ -217,6 +222,7 @@ impl CloudAccess {
             gateway,
             session_log,
             project_reads,
+            answers,
         })
     }
 
@@ -1252,12 +1258,13 @@ impl Service {
                     "resolution": item.resolution,
                     "replaces": item.replaces,
                     "by_overnight": self.decided_overnight(&item.id),
+                    "via": self.answered_via(&item.id),
                 })
             })
             .collect();
         Ok(json!({
             "answers": answers,
-            "note": "status が open の問いは、まだ答えがない（overdue が true なら期限を過ぎても待っている）。dismissed は答えずに閉じたもの。resolution が expired なら、利用者ではなく Deck が期限で閉じた（answered なら recommended の既定の案で進める、dismissed ならその判断が要る手順はやめる）。superseded は前提が変わって失効させたもの。answer に edits があれば、利用者はその案を直したうえで選んだ（修正して承認）ので、出し直さずに edits のとおり直して進める。by_overnight が true なら、利用者が寝ている間（おやすみモード）に、reversible の印に従って Deck が recommended を選んだ（利用者が選んだものではなく、朝に戻すよう頼まれることがある）。by_overnight は今の夜と最後の夜の分だけ持つので、それより前に答えた問いでは false になる。",
+            "note": "status が open の問いは、まだ答えがない（overdue が true なら期限を過ぎても待っている）。dismissed は答えずに閉じたもの。resolution が expired なら、利用者ではなく Deck が期限で閉じた（answered なら recommended の既定の案で進める、dismissed ならその判断が要る手順はやめる）。superseded は前提が変わって失効させたもの。answer に edits があれば、利用者はその案を直したうえで選んだ（修正して承認）ので、出し直さずに edits のとおり直して進める。by_overnight が true なら、利用者が寝ている間（おやすみモード）に、reversible の印に従って Deck が recommended を選んだ（利用者が選んだものではなく、朝に戻すよう頼まれることがある）。by_overnight は今の夜と最後の夜の分だけ持つので、それより前に答えた問いでは false になる。via があれば、窓口のエージェント（Duet など）が利用者の答えとして届けたもの（approval は届けた側が書いた根拠）。",
         }))
     }
 }

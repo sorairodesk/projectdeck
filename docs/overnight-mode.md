@@ -48,6 +48,7 @@
 
 - 接続済みの MCP 窓口のクライアント（Duet・Muse）は、夜も `send_to_dot` で dot に頼めます。その結果の dot の書き込みは、夜は上の表の扱いになります。窓口のクライアントは利用者が許可したものなので、そのままにします。
 - 窓口の `adopt_track`（Idea の Track を Todo に上げる）は dot の書き込みではないので、この表の関門を通りません。使ってよいのは利用者がチャットで名指しして指示したときだけで、夜の間も同じです。Deck やおやすみモードが自分で採用することはありません（[bot-gateway.md](bot-gateway.md#チャットでの採用adopt_track)）。
+- 窓口の `answer_attention`（利用者がチャットで決めた答えを判断待ちに届ける）は、昼も夜も同じ線で受けます。bot の書き込みの承認にどこまで答えられるかは、上の表と同じ判定です（[bot-gateway.md](bot-gateway.md#判断待ちに答えるread_attentionanswer_attention)、#791）。おやすみモードと窓口の答えが重なったら、先に閉じたほうが勝ちます。
 
 ## ON・OFF のしかた
 

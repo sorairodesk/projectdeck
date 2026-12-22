@@ -31,6 +31,19 @@ const CHAT_DENY_RULES: [&str; 9] = [
     "Read(~/.orca/**)",
 ];
 
+/// 作業のセッションに使わせない道具（会話用と統括 dot は `dontAsk` なので、許可した道具だけが動く）。
+///
+/// - `AskUserQuestion`：選択式の質問は PermissionDecision で答えを返せないので、本文で質問させる。
+/// - Deck の窓口（`/mcp-cloud`）の、利用者の代わりに決めたことを届ける道具。Claude Code は claude.ai の
+///   ログインで動くとき claude.ai のコネクタを自動で使えるようにするので、利用者が Duet につないだ窓口が
+///   ここにも見えうる。bot が自分の判断待ちに自分で答えたり、採用を自分で進めたりできないように外す
+///   （#791）。コネクタの名前は利用者が決めるので、サーバーの名前は glob で受ける。
+const DISALLOWED_TOOLS: [&str; 3] = [
+    "AskUserQuestion",
+    "mcp__*__answer_attention",
+    "mcp__*__adopt_track",
+];
+
 /// Deck のサービスが別の Claude Code や Orca の中から起動されたときに、親のセッションの情報として
 /// 引き継いではいけない環境変数。`ORCA_` で始まるものも落とす。
 const SESSION_ENV: [&str; 13] = [
@@ -161,8 +174,7 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         if !allowed.is_empty() {
             push("--allowedTools", &allowed.join(","));
         }
-        // 選択式の質問は PermissionDecision で答えを返せないので、本文で質問させる。
-        push("--disallowedTools", "AskUserQuestion");
+        push("--disallowedTools", &DISALLOWED_TOOLS.join(","));
         // AI の構成のプラグイン（skill など）は作業用のセッションにだけ渡す。パスはサービスの PC のものなので、
         // 別の端末で動くセッションには渡さない。
         if spec.role == SessionRole::Work && spec.remote.is_none() {

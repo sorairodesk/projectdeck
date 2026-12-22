@@ -58,6 +58,7 @@ pub const DATA_FILES: &[&str] = &[
     // 窓口から読んでよい企画と、だれがいつ変えたかの記録（#646、`service/cloud/reads.rs`、cloud.json の
     // 横）。利用者が決めたもので、ほかから作り直せない（なくすと、どの企画も窓口に中身を出さない側に戻る）。
     "gateway-reads.json",
+    "gateway-answers.json",
     // MCP サーバーの一覧（#88）。画面で足したもので、ほかから作り直せない。
     "mcp-servers.json",
     // 判断待ちの通知（ntfy）の、画面で変えた設定（#355）。
