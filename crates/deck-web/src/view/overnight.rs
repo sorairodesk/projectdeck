@@ -9,6 +9,7 @@ use deck_api::{OvernightMode, OvernightSpan, Timestamp};
 use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use wasm_bindgen::JsCast as _;
 
 use crate::client;
 use crate::overnight::{self, DEFAULT_CLOCK, SummaryRow, SummarySection, SummaryView};
@@ -98,13 +99,19 @@ fn minute_now() -> Signal<Timestamp> {
     minute::current(RwSignal::new(0))
 }
 
-/// 焦点が、月のボタンか欄の中にあるか、どこにもないか。ほかの部品（パレットや書きかけの欄）に焦点がある
-/// ときの Esc は、その部品のもの。
-fn focus_is_ours() -> bool {
-    document().active_element().is_none_or(|active| {
-        active.tag_name().eq_ignore_ascii_case("body")
-            || matches!(active.closest(".overnight-host"), Ok(Some(_)))
-    })
+/// 月のボタンか欄の中で押したキーか、焦点がどこにもないときに押したキーか。ほかの部品（パレットや書きかけの
+/// 欄）で押した Esc は、その部品のもの。その部品が閉じて焦点が動いたあとに届くので、今の焦点ではなく、
+/// 押した要素で見る。
+fn is_ours(event: &web_sys::KeyboardEvent) -> bool {
+    event
+        .target()
+        .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+        .is_none_or(|element| {
+            matches!(
+                element.tag_name().to_ascii_lowercase().as_str(),
+                "body" | "html"
+            ) || matches!(element.closest(".overnight-host"), Ok(Some(_)))
+        })
 }
 
 /// 上のバーの月のボタンと、押すと開く欄。
@@ -133,7 +140,7 @@ pub fn OvernightButton() -> impl IntoView {
     });
     // Esc で閉じる。欄の中の描き直しで焦点が消えたあとも閉じられるように、window で受ける。
     let esc = window_event_listener(leptos::ev::keydown, move |ev: web_sys::KeyboardEvent| {
-        if open.get_untracked() && ev.key() == "Escape" && !ev.is_composing() && focus_is_ours() {
+        if open.get_untracked() && ev.key() == "Escape" && !ev.is_composing() && is_ours(&ev) {
             ev.prevent_default();
             close.run(());
         }
