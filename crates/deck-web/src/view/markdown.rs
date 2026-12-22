@@ -89,7 +89,7 @@ fn code_view(lang: Option<String>, body: String) -> AnyView {
 
 /// 文をクリップボードへ写す。http で開いた画面（localhost 以外）には `navigator.clipboard` がなく、
 /// 呼ぶと例外になるので、あるときだけ使い、ないときは隠した入力欄を選んでコピーの命令で写す。
-async fn copy_text(text: &str) -> bool {
+pub(crate) async fn copy_text(text: &str) -> bool {
     use wasm_bindgen::JsCast as _;
     let Some(window) = web_sys::window() else {
         return false;
