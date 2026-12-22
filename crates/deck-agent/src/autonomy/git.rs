@@ -46,7 +46,9 @@ fn revision(places: &Places, word: &Word) -> Verdict {
         return places.read(word);
     }
     // 控え（stash）は、同じリポジトリのほかの作業フォルダのものも並ぶ。
-    let name = text.strip_prefix("refs/").unwrap_or(text);
+    // 大文字と小文字を区別しないディスクでは、`Stash` でも読める。
+    let lower = text.to_ascii_lowercase();
+    let name = lower.strip_prefix("refs/").unwrap_or(&lower);
     if name
         .strip_prefix("stash")
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(['@', '^', '~', ':']))
@@ -273,9 +275,10 @@ pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {
     let list = texts(rest);
     // 引用符の外の `*` は、場所として1つずつ確かめる命令だけ。
     if rest.iter().any(|word| word.glob)
-        && !["diff", "log", "show", "blame", "grep", "add", "push"].contains(&name)
+        && !["diff", "log", "show", "blame", "grep", "push"].contains(&name)
     {
-        return Verdict::rephrase("引用符の外の `*` は使わず、名前を1つずつ書く");
+        // シェルで当たらない `*` は git にそのまま渡り、git は下のフォルダまで広げる。
+        return Verdict::rephrase("引用符の外の `*` は使わず、名前を1つずつか、フォルダで書く");
     }
     match name {
         "status" => {
@@ -433,6 +436,16 @@ pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {
                 ..Flags::default()
             },
         ) {
+            // 出るのは名前だけ。
+            Ok(args)
+                if args.has(&["list"])
+                    && args
+                        .rest
+                        .iter()
+                        .all(|word| plain_ref(&word.text.replace(['*', '?'], "x"))) =>
+            {
+                Verdict::Read
+            }
             Ok(args) if args.rest.is_empty() || args.has(&["list", "merged", "no-merged"]) => {
                 revisions(places, &args)
             }
@@ -627,6 +640,16 @@ fn fetches_plainly(places: &Places) -> bool {
 const ODD_FETCH: &str =
     "git の設定（`remote.origin.fetch` など）で、取ってくるものが origin のブランチだけでない";
 
+/// 1つの commit の名前（ブランチか番号に、`~2`・`^2` が付いたもの）か。`X^-`・`X^@`・`X^!` は、いくつもの
+/// commit になる。
+fn is_one_commit(text: &str) -> bool {
+    let base = text.find(['~', '^']).unwrap_or(text.len());
+    plain_ref(&text[..base])
+        && text[base..]
+            .bytes()
+            .all(|byte| matches!(byte, b'~' | b'^') || byte.is_ascii_digit())
+}
+
 /// 取り込む commit に、守る場所か秘密らしいファイルが入っていないか。
 fn picked(places: &Places, args: &Args) -> Verdict {
     if places.changed != Changed::No {
@@ -638,7 +661,7 @@ fn picked(places: &Places, args: &Args) -> Verdict {
     args.rest
         .iter()
         .map(|word| {
-            if word.text.contains("..") || word.text.starts_with('^') {
+            if !is_one_commit(&word.text) {
                 return Verdict::rephrase("取り込む commit は、範囲でなく1つずつ書く");
             }
             match places.tree.commit_files(&word.text) {
@@ -1313,20 +1336,24 @@ fn names_own_repo(places: &Places, args: &Args, rest_is_repo: bool) -> bool {
     let named = args
         .value(&["R", "repo"])
         .is_none_or(|repo| is_own_repo(places, repo));
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    // 知っている形だけ。gh は `http:/other/private/issues/1` のような崩れた URL も、その先のリポジトリとして
+    // 読む。
     named
         && args.rest.iter().all(|word| {
             let text = word.text.as_str();
-            let repo = match text.strip_prefix("https://github.com/") {
-                Some(path) => path,
-                None if text.contains("://") => return false,
-                None => match text.split_once('#') {
-                    Some((repo, _)) if !repo.is_empty() => repo,
-                    _ if rest_is_repo => text,
-                    _ => return true,
-                },
-            };
-            let repo: Vec<&str> = repo.splitn(3, '/').take(2).collect();
-            is_own_repo(places, &repo.join("/"))
+            if rest_is_repo {
+                return text.split('/').count() == 2 && is_own_repo(places, text);
+            }
+            if let Some(path) = text.strip_prefix("https://github.com/") {
+                let parts: Vec<&str> = path.split('/').collect();
+                return matches!(
+                    parts.as_slice(),
+                    [owner, name, "pull" | "issues", id]
+                        if number(id) && is_own_repo(places, &format!("{owner}/{name}"))
+                );
+            }
+            number(text.strip_prefix('#').unwrap_or(text)) || plain_ref(text)
         })
 }
 

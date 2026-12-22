@@ -68,7 +68,8 @@ fn git_effect(places: &Places, words: &[Word]) -> Changed {
             ..,
         ]
         | ["stash", "list" | "show", ..]
-        | [] => Changed::No,
+        | []
+        | ["--version"] => Changed::No,
         ["rm" | "mv", ..] => writes(places, &words[1..], words.len()),
         // `fetch` から `commit` は、通信か、利用者のフックを待つ。`reset` と `restore` は索引を戻すので、
         // 手元で外してあったファイルが、また追跡される。
@@ -303,7 +304,7 @@ fn judge_known(places: &Places, words: &[Word]) -> Verdict {
                 Ok(args) if ["head", "tail"].contains(&name) && !args.numeric(&["c"]) => {
                     Verdict::rephrase(format!("`{name}` の数の旗には、数だけを書く"))
                 }
-                Ok(args) if !args.numeric(&["n", "lines", "bytes", "U", "max-depth", "L"]) => {
+                Ok(args) if !args.numeric(&["n", "w", "lines", "bytes", "U", "max-depth", "L"]) => {
                     Verdict::rephrase(format!("`{name}` の数の旗には、数だけを書く"))
                 }
                 // 名前や大きさだけを出す。
@@ -461,7 +462,13 @@ const fn flags(short: &'static str) -> Flags {
 const READERS: [(&str, Flags); 26] = [
     ("cat", flags("nAbEsTvet")),
     ("tac", flags("")),
-    ("nl", flags("")),
+    (
+        "nl",
+        Flags {
+            short_inline: "b",
+            ..flags("")
+        },
+    ),
     ("head", TAIL),
     ("tail", TAIL),
     ("wc", flags("lwcmL")),
@@ -548,7 +555,13 @@ const READERS: [(&str, Flags); 26] = [
             ..flags("")
         },
     ),
-    ("fold", flags("s")),
+    (
+        "fold",
+        Flags {
+            short_value: "w",
+            ..flags("s")
+        },
+    ),
     ("sha1sum", flags("")),
     ("md5sum", flags("")),
 ];
@@ -933,7 +946,18 @@ fn copy(places: &Places, name: &str, words: &[Word]) -> Verdict {
     {
         return Verdict::rephrase(SPLIT);
     }
-    let mut verdict = Verdict::Write.and(places.write(target));
+    // 今あるフォルダに入れるだけなら、フォルダそのものは変わらない。できるファイルの名前だけを見る。
+    let into_dir = places.changed == Changed::No
+        && !target.glob
+        && places
+            .tree
+            .on_disk(&resolved)
+            .is_some_and(|path| path.is_dir());
+    let mut verdict = if into_dir {
+        places.read(target).and(Verdict::Write)
+    } else {
+        Verdict::Write.and(places.write(target))
+    };
     for source in sources {
         if source.glob || source.text.ends_with(['/', '.']) {
             return Verdict::rephrase(
@@ -1407,15 +1431,25 @@ fn python(places: &Places, words: &[Word]) -> Verdict {
             .any(|name| places.tree.on_disk(&places.resolve(name)).is_some())
     };
     match words {
+        // `-I` は、今いる場所のファイルを読み込まない。ないと、`types.py` などが標準のものの代わりに動く。
+        // `-` は標準入力からファイルの名前を読む。
+        [alone, flag, module, rest @ ..]
+            if alone.text == "-I"
+                && flag.text == "-m"
+                && module.text == "py_compile"
+                && !rest.is_empty()
+                && rest.iter().all(|word| {
+                    word.text.ends_with(".py") && !word.text.starts_with(['-', '@'])
+                }) =>
+        {
+            rest.iter()
+                .map(|word| places.write(word))
+                .fold(Verdict::Write, Verdict::and)
+        }
         [flag, module, ..]
             if flag.text == "-m"
-                && ["pytest", "ruff", "unittest", "py_compile"].contains(&module.text.as_str())
-                && (shadowed(&module.text)
-                    // `py_compile` が読み込むもの。
-                    || (module.text == "py_compile"
-                        && ["argparse", "enum", "importlib", "os", "traceback", "gettext", "re"]
-                            .into_iter()
-                            .any(shadowed))) =>
+                && ["pytest", "ruff", "unittest"].contains(&module.text.as_str())
+                && shadowed(&module.text) =>
         {
             Verdict::ask("Python の道具と同じ名前のファイルが、代わりに動く")
         }
@@ -1424,18 +1458,8 @@ fn python(places: &Places, words: &[Word]) -> Verdict {
             "ruff" => ruff(places, rest),
             "unittest" => unittest(places, rest),
             // `-` は標準入力からファイルの名前を読む。
-            "py_compile"
-                if !rest.is_empty()
-                    && rest.iter().all(|word| {
-                        word.text.ends_with(".py") && !word.text.starts_with(['-', '@'])
-                    }) =>
-            {
-                rest.iter()
-                    .map(|word| places.write(word))
-                    .fold(Verdict::Write, Verdict::and)
-            }
             "py_compile" | "compileall" => {
-                Verdict::rephrase("`python3 -m py_compile <ファイル>.py` の形で、1つずつ書く")
+                Verdict::rephrase("`python3 -I -m py_compile <ファイル>.py` の形で、1つずつ書く")
             }
             "json.tool" => Verdict::rephrase("`jq . <ファイル>` を使う"),
             "pip" | "ensurepip" | "venv" => Verdict::ask("パッケージを入れるか、依存を変える"),
@@ -1534,16 +1558,18 @@ fn interpreter(places: &Places, name: &str, words: &[Word]) -> Verdict {
     }
 }
 
-/// ruff の設定に、`check` で書き換える決まり（`fix = true`）があるか。
+/// ruff の設定に、`check` で書き換える決まり（`fix`・`fix-only`）か、ほかの設定を読む `extend` があるか。
 fn fixes_by_default(places: &Places) -> bool {
     ["ruff.toml", ".ruff.toml", "pyproject.toml"]
         .iter()
         .filter_map(|name| places.tree.found_above(&places.cwd, &[name]))
         .any(|text| {
             text.lines().any(|line| {
-                line.trim()
-                    .strip_prefix("fix")
-                    .is_some_and(|rest| rest.trim_start().starts_with('='))
+                line.split_once('=').is_some_and(|(key, _)| {
+                    let key = key.trim().trim_matches(['"', '\'']);
+                    let key = key.rsplit('.').next().unwrap_or_default();
+                    ["fix", "fix-only", "extend"].contains(&key)
+                })
             })
         })
 }
@@ -1561,17 +1587,12 @@ fn ruff(places: &Places, words: &[Word]) -> Verdict {
                 Ok(args) if args.rest.iter().any(|word| word.text.starts_with('@')) => {
                     Verdict::rephrase("旗をファイルから渡せない")
                 }
-                Ok(args)
-                    if sub.text == "check"
-                        && !args.has(&["fix", "no-fix", "diff"])
-                        && fixes_by_default(places) =>
-                {
-                    Verdict::rephrase("設定が直す決まりなので、見るだけなら `--no-fix` を付ける")
-                }
-                // `--fix` のない `check` と、`format --check` は、見るだけ。
+                // `--fix` のない `check`（設定で直す決まりのときを除く）と、`format --check` は、見るだけ。
                 Ok(args)
                     if !args.has(&["fix"])
-                        && (sub.text == "check" || args.has(&["check", "diff"])) =>
+                        && (args.has(&["diff"])
+                            || (sub.text == "format" && args.has(&["check"]))
+                            || (sub.text == "check" && !fixes_by_default(places))) =>
                 {
                     Verdict::Write.and(read_all(places, &args))
                 }

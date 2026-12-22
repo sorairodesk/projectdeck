@@ -360,19 +360,31 @@ impl Worktree {
             return Some(Vec::new());
         }
         let text = self.git(&["config", "--list", "-z"])?;
-        Some(
-            text.split_terminator('\0')
-                .map(|entry| {
-                    let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
-                    // 場所の値は、git が `~/` をホームに直して使う。
-                    let value = match (value.strip_prefix("~/"), std::env::var("HOME")) {
-                        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
-                        _ => value.to_string(),
-                    };
-                    (key.to_ascii_lowercase(), value)
-                })
-                .collect(),
-        )
+        let mut config: Vec<(String, String)> = text
+            .split_terminator('\0')
+            .map(|entry| {
+                let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+                // 場所の値は、git が `~/` をホームに直して使う。
+                let value = match (value.strip_prefix("~/"), std::env::var("HOME")) {
+                    (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+                    _ => value.to_string(),
+                };
+                (key.to_ascii_lowercase(), value)
+            })
+            .collect();
+        // `docs/../hooks` やリンクごしの場所は、実際の場所でも見られるように足す。
+        let real: Vec<(String, String)> = config
+            .iter()
+            .filter(|(key, _)| ["core.hookspath", "core.excludesfile"].contains(&key.as_str()))
+            .filter_map(|(key, value)| {
+                let root = std::fs::canonicalize(&self.root).ok()?;
+                let real = real_path(&self.root.join(value))?;
+                let inside = self.root.join(real.strip_prefix(root).ok()?);
+                Some((key.clone(), inside.to_str()?.to_string()))
+            })
+            .collect();
+        config.extend(real);
+        Some(config)
     }
 
     /// commit `rev` が変えたファイル。見つからなければ `None`。

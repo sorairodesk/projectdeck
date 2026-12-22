@@ -302,7 +302,7 @@ pub(super) const SECRET: &str = "秘密の入ることが多いファイルに�
 fn is_named_secret(name: &str) -> bool {
     let (stem, end) = name.rsplit_once('.').unwrap_or((name, ""));
     let mut words = stem.split(['-', '_', '.']);
-    (["json", "txt", "csv", "yml", "yaml", ""].contains(&end)
+    (["json", "txt", "csv", "yml", "yaml", "toml", ""].contains(&end)
         && name.contains(['-', '_', '.'])
         && words.any(|word| {
             [
@@ -320,9 +320,13 @@ fn is_named_secret(name: &str) -> bool {
             && (stem.starts_with("service-account")
                 || stem.starts_with("service_account")
                 || stem.contains("firebase-adminsdk")))
-        || (["", "txt", "json", "yml", "yaml"].contains(&end)
+        || (["", "txt", "json"].contains(&end)
             && (["_key", "-key"].iter().any(|tail| stem.ends_with(tail))
                 || ["apikey", "apikeys"].contains(&stem)))
+        || (["yml", "yaml", "toml", "csv"].contains(&end)
+            && ["apikey", "api_key", "api-key", "secret_key", "private_key"]
+                .iter()
+                .any(|word| stem.contains(word)))
 }
 
 /// 秘密が入っていることの多い名前か。読むのも、`git add` で出すのも聞く。
@@ -426,7 +430,9 @@ pub(super) fn touches_secret(tree: &Worktree, path: &str) -> bool {
 }
 
 /// 依存を決めるファイル。書き換えると、次のビルドで新しいパッケージが入って動く。
-const DEPENDENCY_FILES: [&str; 28] = [
+const DEPENDENCY_FILES: [&str; 30] = [
+    "environment.yml",
+    "environment.yaml",
     ".terraform.lock.hcl",
     "constraints.txt",
     "gradle-wrapper.properties",
@@ -465,8 +471,9 @@ fn is_dependency_file(path: &Path) -> bool {
     DEPENDENCY_FILES.contains(&name.as_str())
         || ((name.ends_with(".txt") || name.ends_with(".in"))
             && (name.starts_with("requirements")
-                || name.ends_with("-requirements.txt")
-                || name.ends_with("_requirements.txt")
+                || ["-", "_", "."]
+                    .iter()
+                    .any(|dot| name.contains(&format!("{dot}requirements.")))
                 || path
                     .parent()
                     .and_then(Path::file_name)
@@ -475,7 +482,11 @@ fn is_dependency_file(path: &Path) -> bool {
 
 /// あとで勝手に動くものか、エージェントの設定のうち、[`crate::is_protected`] にないもの。あちらの一覧は
 /// この決まりを入れていない企画にも効くので、足さずにここで見る。
-const ALSO_PROTECTED: [&str; 150] = [
+const ALSO_PROTECTED: [&str; 154] = [
+    "wrangler.jsonc",
+    "firebase.json",
+    ".goreleaser.yml",
+    ".goreleaser.yaml",
     ".simple-git-hooks.json",
     ".simple-git-hooks.cjs",
     "simple-git-hooks.json",
@@ -638,7 +649,15 @@ fn is_also_protected(path: &Path) -> bool {
         ALSO_PROTECTED.contains(&name.as_str())
             || name.ends_with(".just")
             || name.ends_with(".code-workspace")
-            || name.starts_with("containerfile.")
+            || [
+                "containerfile.",
+                ".releaserc",
+                "release.config.",
+                ".renovaterc",
+                ".huskyrc",
+            ]
+            .iter()
+            .any(|head| name.starts_with(head))
             || name.ends_with(".dockerfile")
             || name.starts_with(".lintstagedrc")
             || name.starts_with("lint-staged.config.")

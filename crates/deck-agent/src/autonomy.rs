@@ -582,8 +582,11 @@ pub(crate) fn applies(spec: &crate::LaunchSpec) -> bool {
 /// `ScheduleWakeup` はあとで動き、`SendMessage` はほかのエージェントへ、`Artifact`・`PushNotification`・
 /// `RemoteTrigger`（claude.ai のログインで増える）は外へ送る。`answer_attention` と
 /// `adopt_track` は、つながっている Deck の窓口から自分の許可に答えられる（#791）。
-const DISALLOWED: [&str; 14] = [
+const DISALLOWED: [&str; 17] = [
     "Artifact",
+    "ArtifactCheck",
+    "ArtifactComments",
+    "ArtifactData",
     "PushNotification",
     "RemoteTrigger",
     "Grep",

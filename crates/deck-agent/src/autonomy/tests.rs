@@ -169,7 +169,7 @@ fn an_ordinary_issue_runs_to_a_draft_pr_without_asking() {
             "swift test --disable-automatic-resolution --filter Deck",
             "cargo test --locked --message-format short",
             "cargo test --frozen",
-            "python3 -m py_compile a.py b/c.py",
+            "python3 -I -m py_compile a.py b/c.py",
             "bash -n scripts/x.sh",
             "npm run test:unit",
             "just build-web",
@@ -784,6 +784,23 @@ fn flags_that_run_or_write_are_not_let_through() {
         "sleep 20 && git stash apply",
         "git stash apply 'stash@{+1}'",
         "git stash show -p 'stash@{+1}'",
+        // 崩れた URL も、gh はほかのリポジトリとして読む。
+        "gh issue view http:/other/private/issues/1",
+        "gh issue view http:/other/private/issues/1 --comments --json title",
+        "gh pr view https:/other/private/pull/1 --json title,body",
+        "gh pr checks HTTP:/other/private/pull/1",
+        "gh repo view o/repo/x",
+        "git add e/*.txt",
+        "git add -A src/[Q]*",
+        "git cherry-pick 'origin/m^-'",
+        "git cherry-pick 'origin/m^@'",
+        "git cherry-pick 'origin/m^!'",
+        "git show 'Stash@{0}'",
+        "git show REFS/stash",
+        "python3 -m py_compile a.py",
+        "cat my-secrets.toml",
+        "echo x > .releaserc.json",
+        "echo x > dev-requirements.in",
         // 題やファイルの名前が、`stash` の命令と同じ語。
         "git stash push -m show && git add -A && git commit -m x",
         "git stash push -m list -- .gitignore ; git add -A",
@@ -1468,7 +1485,7 @@ fn links_and_git_settings_do_not_move_the_checks() {
         pass(command);
     }
     // 設定を1つずつ変えて、当たるものだけが止まる。
-    let settings: [(&str, &str, &[&str]); 11] = [
+    let settings: [(&str, &str, &[&str]); 13] = [
         (
             "remote.origin.push",
             "refs/heads/feature/x:refs/heads/other",
@@ -1523,6 +1540,16 @@ fn links_and_git_settings_do_not_move_the_checks() {
                 "cp -r x/scripts .",
             ],
         ),
+        (
+            "core.hooksPath",
+            "scripts/../tools/hk",
+            &["echo x > scripts/a.py", "cp a.txt tools/hk/post-commit"],
+        ),
+        (
+            "core.excludesFile",
+            "scripts/../.ignored",
+            &["echo x > .ignored && git add -A"],
+        ),
         ("include.path", "../shared.cfg", &["echo x > shared.cfg"]),
     ];
     for (key, value, commands) in settings {
@@ -1550,6 +1577,34 @@ fn automatic_notes_are_turned_back_without_asking() {
     let input = json!({ "file_path": "/home/x/.claude/projects/-w-deck/memory/a.md" });
     let verdict = autonomy().judge("Write", &input, None, Some(&tree()));
     assert!(matches!(verdict, Verdict::Rephrase(_)), "{verdict:?}");
+}
+
+/// ruff の設定に直す決まりがあれば、見るだけの `check` も、書き換えとして確かめる。
+#[test]
+fn ruff_settings_that_fix_are_treated_as_writes() {
+    let dir = TempDir::new();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join(".github")).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join(".github/a.py"), "").unwrap();
+    std::fs::write(root.join("src/a.py"), "").unwrap();
+    let tree = Worktree::local(&root);
+    let judge =
+        |command: &str| autonomy().judge("Bash", &json!({ "command": command }), None, Some(&tree));
+    for text in [
+        "[lint]\nselect = []\n",
+        "fix = true\n",
+        "fix-only = true\n",
+        "\"fix\" = true\n",
+        "extend = \"base.toml\"\n",
+    ] {
+        std::fs::write(root.join("ruff.toml"), text).unwrap();
+        let fixes = !text.contains("select");
+        let all = judge("ruff check .");
+        assert_eq!(all != Verdict::Write, fixes, "{text:?}: {all:?}");
+        assert_eq!(judge("ruff check src"), Verdict::Write, "{text:?}");
+        assert_eq!(judge("ruff check --diff ."), Verdict::Write, "{text:?}");
+    }
 }
 
 /// 起動の設定で、後ろで動かす仕組みと、確かめをずらす環境変数を切る。
@@ -1796,6 +1851,8 @@ fn stale_and_ignored_places_are_not_let_through() {
     refuse("cp -r b/tools .");
     refuse("mv tools t2");
     refuse("mkdir tools");
+    // フックに触らなければ、直下にも写せる。
+    assert_eq!(judge("cp src/lib.rs ."), Verdict::Write);
     git(&["config", "--unset", "core.hooksPath"]);
 
     // フォルダごとか、リンクごしに、依存を決めるファイルを替えない。
@@ -2012,7 +2069,6 @@ fn secrets_and_outside_files_are_found_on_disk() {
         "cat src/a.rs | grep x",
         "git diff src/a.rs",
         "git add src",
-        "git add src/*.rs",
         "cp -r plain docs",
         "mv plain docs",
         "cp src/a.rs src/c.rs",
