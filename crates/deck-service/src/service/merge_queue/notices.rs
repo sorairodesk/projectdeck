@@ -21,9 +21,15 @@
 //! 作業の PR の CI の失敗の知らせは、`service/fix_loop.rs` が PR ごとに数え、止めどころ（回数・同じ
 //! 検査の失敗・時間）に当たったら送らずに利用者の判断待ちを開く。止めた PR には、マージキューの失敗も
 //! 知らせない。CI が通ったら、前に失敗を知らせていたセッションにだけ「CI が通りました」を1回知らせる。
+//!
+//! 作業の PR の merge か close は、作業セッションではなく、その dot に「次にすることがあれば」と知らせる。
+//! 作業の前に決めたことか確かめた食い違いのある作業の merge では、その前に「作業の終わりの確かめ」
+//! （converge、#95。`dot_workers.rs`）も知らせる。確かめてから次を決めるので、この順にする。どちらも
+//! 同じ節目の鍵（`work-pr-done:`）で1回だけ送り、確かめは `workers.json` の印でも二重を防ぐ。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use deck_agent::escape_data;
 use deck_api::*;
@@ -157,6 +163,11 @@ pub(crate) fn ci_passed_key(item: &GitHubItem, head: &str) -> String {
     format!("ci-passed:{}:{head}", repo_key(item))
 }
 
+/// 作業の PR が merge か close で終わった節目の鍵。
+fn work_pr_done_key(item: &GitHubItem) -> String {
+    format!("work-pr-done:{}", repo_key(item))
+}
+
 pub(crate) fn repo_key(item: &GitHubItem) -> String {
     format!(
         "{}/{}#{}",
@@ -195,13 +206,36 @@ fn short(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
+/// 差し戻したレビューと、その節目の鍵。題か本文だけを直した同じ head をまた差し戻したら
+/// （[`super::reread`]）、2回目からは鍵に回数を付け、新しい理由も知らせる。1回目の鍵は前の版と同じにする
+/// （知らせ済みの節目を、版を替えたときに送り直さないため）。
+pub(super) fn declined_reviews(state: &StoredState) -> Vec<(String, &PrReview)> {
+    let mut times: HashMap<String, u32> = HashMap::new();
+    state
+        .pr_reviews
+        .iter()
+        .filter(|review| review.state == PrReviewState::Declined)
+        .map(|review| {
+            let first = format!(
+                "review-declined:{}:{}",
+                repo_key(&review.pr),
+                review.head_sha
+            );
+            let count = times.entry(first.clone()).or_default();
+            *count += 1;
+            let key = match *count {
+                1 => first,
+                n => format!("{first}:{n}"),
+            };
+            (key, review)
+        })
+        .collect()
+}
+
 /// 今の状態にある節目を、まだ知らせたかを問わずに全部挙げる。
 pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
     let mut notices = Vec::new();
-    for review in &state.pr_reviews {
-        if review.state != PrReviewState::Declined {
-            continue;
-        }
+    for (key, review) in declined_reviews(state) {
         // テストの対応表（#251）は記録に残すだけで、作業セッションには送らない。
         let reason = review
             .review
@@ -209,15 +243,16 @@ pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
             .map(super::test_map::without_table)
             .unwrap_or("（理由の記録なし）");
         notices.push(PrNotice {
-            key: format!("review-declined:{}:{}", repo_key(&review.pr), review.head_sha),
+            key,
             project: review.project.clone(),
             target: NoticeTarget::Pr(review.pr.clone()),
             text: format!(
                 "{PR_NOTICE}PR #{}（head {}）は、独立レビューで差し戻されました。下の <reason> の直す点を\
-                 確かめて直し、push してください。新しい head はもう一度レビューされます。<reason> に\
+                 確かめて直し、push してください。題か本文だけを直せばよいものなら、push は要りません（Deck が\
+                 同じ head を読み直します）。<reason> に\
                  「再現:」があれば、先にそのテストを足して（コマンドなら動かして）今のコードで失敗することを\
                  確かめてから直してください。再現しなければ直さずに、そのことと試した結果を PR の本文に書いて\
-                 push してください。\n\n{}",
+                 ください。\n\n{}",
                 review.pr.number().0,
                 short(&review.head_sha),
                 data_block(&[
@@ -312,7 +347,7 @@ pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
                     "merge されずに閉じられました"
                 };
                 notices.push(PrNotice {
-                    key: format!("work-pr-done:{}", repo_key(&item)),
+                    key: work_pr_done_key(&item),
                     project: work.work.project.clone(),
                     target: NoticeTarget::Pr(item.clone()),
                     text: format!(
@@ -598,6 +633,25 @@ impl NoticeMemory {
             .collect()
     }
 
+    /// 終わりの節目を知らせたあとで開き直した PR の、その節目を忘れる（close → 開き直し → merge で、
+    /// merge をもう一度知らせる）。同じ PR を持つ別の作業が `notices` に終わりの節目を出している間は
+    /// 忘れない（取得から外れた作業に古い値が残っていても、くり返し送らないため）。
+    pub(crate) fn forget_reopened(&mut self, state: &StoredState, notices: &[PrNotice]) {
+        for work in &state.works {
+            let Some(pr) = &work.pr else {
+                continue;
+            };
+            if !matches!(pr.state, PrState::Open | PrState::Draft) {
+                continue;
+            }
+            let item = GitHubItem::new(work.work.repo.clone(), IssueNumber(pr.number));
+            let key = work_pr_done_key(&item);
+            if self.seen.contains(&key) && !notices.iter().any(|n| n.key == key) {
+                self.seen.remove(&key);
+            }
+        }
+    }
+
     /// 知らせ済みの節目か。
     pub(crate) fn is_seen(&self, key: &str) -> bool {
         self.seen.contains(key)
@@ -649,6 +703,10 @@ impl Service {
     /// 新しい PR の節目を、書いている作業セッションか企画の dot に知らせる。`runtime`・`inner`・
     /// `queue_lock` を持たずに呼ぶ。
     pub(crate) fn send_pr_notices(&self) {
+        // 止めている間にためた知らせは dot に届かない。知らせ済みにせず、次の起動の最初の回に任せる。
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
         let state = match lock(&self.inner).store.state() {
             Ok(state) => state,
             Err(error) => {
@@ -660,7 +718,11 @@ impl Service {
         self.sweep_fix_loops(&state, now);
         let mut current = pr_notices(&state);
         current.extend(self.merge_conflict_notices());
-        let fresh = lock(&self.pr_notices).take_new(current);
+        let fresh = {
+            let mut memory = lock(&self.pr_notices);
+            memory.forget_reopened(&state, &current);
+            memory.take_new(current)
+        };
         for mut notice in fresh {
             // CI の直しの知らせは、何回目かを送信の再送の鍵に入れる（同じ head を数え直したあとにもう一度
             // 知らせるとき、前の知らせの再送として捨てられないように）。
@@ -688,6 +750,11 @@ impl Service {
                 _ => {}
             }
             if notice.to_worker_dot {
+                if let NoticeTarget::Pr(pr) = &notice.target {
+                    for (dot, text) in self.converge_notices(&state, pr) {
+                        self.push_dot_result(&dot, text);
+                    }
+                }
                 let mut told: Vec<CoordinatorId> = Vec::new();
                 for session in bound_sessions(&state, &notice.target) {
                     let Some(dot) = lock(&self.dot_workers).dot_of(session) else {
@@ -1015,6 +1082,7 @@ mod tests {
                 judgment: None,
                 entry: None,
                 message: None,
+                text_print: None,
                 started_at: now,
                 updated_at: now,
             }],
