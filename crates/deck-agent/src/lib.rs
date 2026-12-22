@@ -17,6 +17,8 @@
 //! - [`otel`]：Claude Code 自身のトレース（OpenTelemetry）を Deck へ送らせ、受けたものを読む（#524）。
 //! - [`WeeklyPicker`]：週の振り返りから、来週の判断に効く材料を根拠つきで選ぶ（#230）。本物は
 //!   [`ClaudeWeeklyPicker`]。
+//! - [`IconSuggester`]：企画の README と概要から、アイコンの図柄と色を選ぶ（#169）。本物は
+//!   [`ClaudeIconSuggester`]。
 //! - [`ProcessPool`]：同時に動かすプロセスの数を抑え、無操作のプロセスを止める [`AgentRuntime`]。
 
 mod account;
@@ -27,6 +29,7 @@ mod dot;
 mod draft;
 mod executor;
 pub mod fake;
+mod icon_suggest;
 mod machine;
 mod memory;
 pub mod otel;
@@ -50,6 +53,7 @@ pub use cli_version::{CliVersion, Probe as CliVersionProbe};
 pub use dot::*;
 pub use draft::*;
 pub use executor::*;
+pub use icon_suggest::*;
 pub use memory::{DotFiles, dot_dir_name};
 pub use pool::*;
 pub use process::*;

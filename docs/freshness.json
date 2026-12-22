@@ -1,0 +1,97 @@
+{
+  "docs": {
+    "README.md": {
+      "commit": "1d015bde76a8fefdb2cc3b6839071f7c9db2f040",
+      "date": "2026-12-14"
+    },
+    "docs/agent-config.md": {
+      "commit": "69061f59810962af08a5c29bbb49fee848db392b",
+      "date": "2026-12-14"
+    },
+    "docs/attention.md": {
+      "commit": "5da53b11785957ef702f0df3c3d9ae8afc065bb8",
+      "date": "2026-12-22"
+    },
+    "docs/before-work.md": {
+      "commit": "1d015bde76a8fefdb2cc3b6839071f7c9db2f040",
+      "date": "2026-12-14"
+    },
+    "docs/bot-gateway.md": {
+      "commit": "3a78f141018bf40e2cb23fd374ff6f2af601c952",
+      "date": "2026-12-15"
+    },
+    "docs/budget-policy.md": {
+      "commit": "50629c74cad746e46760693d606738966506b78d",
+      "date": "2026-12-14"
+    },
+    "docs/claude-accounts.md": {
+      "commit": "aef1aa0af6aed6453e67089c31b7c1746abd9dbf",
+      "date": "2026-12-15"
+    },
+    "docs/cli.md": {
+      "commit": "9fd0686580108cf5011c8131fff6ff7eb750400a",
+      "date": "2026-12-15"
+    },
+    "docs/crates.md": {
+      "commit": "21911ef125d7af5f24d792ad91e34f0d8f74d574",
+      "date": "2026-12-14"
+    },
+    "docs/data-compat.md": {
+      "commit": "691763c713333b7bfb553beb6cd078ed436063bf",
+      "date": "2026-12-22"
+    },
+    "docs/decision-explanation.md": {
+      "commit": "691763c713333b7bfb553beb6cd078ed436063bf",
+      "date": "2026-12-22"
+    },
+    "docs/evals.md": {
+      "commit": "dee8d5f0671a6315bc2539e04e7323844a857ab9",
+      "date": "2026-12-14"
+    },
+    "docs/export.md": {
+      "commit": "c5d4ab1baaf1d563d72e0ce0ccdcfc9be33fc5f7",
+      "date": "2026-12-14"
+    },
+    "docs/github.md": {
+      "commit": "354d2169bca495b7cef9a93d2dd9998673e86ec0",
+      "date": "2026-12-14"
+    },
+    "docs/harness.md": {
+      "commit": "f2de43cb865950c05106ea4cdcd82dfe4cddf7d9",
+      "date": "2026-12-14"
+    },
+    "docs/lanes.md": {
+      "commit": "691763c713333b7bfb553beb6cd078ed436063bf",
+      "date": "2026-12-22",
+      "moves_only": true
+    },
+    "docs/observability.md": {
+      "commit": "f972c7c791a45f85e6473ae54b8d11596b902aa3",
+      "date": "2026-12-15"
+    },
+    "docs/overnight-mode.md": {
+      "commit": "1dfeaf5397943dcff6a77aacb021b09b03a4bd39",
+      "date": "2026-12-14"
+    },
+    "docs/release-switch.md": {
+      "commit": "3a78f141018bf40e2cb23fd374ff6f2af601c952",
+      "date": "2026-12-15"
+    },
+    "docs/security.md": {
+      "commit": "294d25e11b7717cad64c34d0a9151c53d6672745",
+      "date": "2026-12-14"
+    },
+    "docs/settings.md": {
+      "commit": "5ed02c442f57110b01467408b09d6662fb3ca6d5",
+      "date": "2026-12-14"
+    },
+    "docs/wasm-size.md": {
+      "commit": "417ad06a7c018c7e854d39555b2b908b032930a0",
+      "date": "2026-12-14"
+    },
+    "docs/worktree-hooks.md": {
+      "commit": "79dd195ec56cf57058fab20e20f2e437147a27e7",
+      "date": "2026-12-14"
+    }
+  }
+}

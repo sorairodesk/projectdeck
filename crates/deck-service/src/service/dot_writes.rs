@@ -910,6 +910,7 @@ impl Service {
                 if title.is_empty() {
                     return Err(invalid("title が空"));
                 }
+                super::tracks::check_priority(args.priority)?;
                 if args.tags.iter().any(|tag| tag.0.trim().is_empty()) {
                     return Err(invalid("空のタグがある"));
                 }
