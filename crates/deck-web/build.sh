@@ -53,9 +53,12 @@ cd "$(dirname "$0")/../.."
 # （aefbcc6a）まで積み上がり、#944（カードからアプリを開く入口）の約 870 バイトで 2,215,267 になって超えた。
 # 新しい依存はなく、ふつうの積み上がりと見た。余りは前と同じ約 4.3%（約 95 KB）。最初の分（672,033）と
 # 一番大きい部品（140,520）は予算の中なので変えない。
+# 合計 2310000 → 2250000：#944 で上げたあと、並べ替えを1つの処理にまとめ（src/sort.rs、約 -43 KB）、wasm-opt の
+# かけ方を直して（下、約 -19 KB）減らした分を引いた。画面の PR は1本で約 10〜18 KB 増えるので、余りの約 100 KB は
+# 5〜10 本分。次に超えたら、上げる前に docs/wasm-size.md の測り方と策を見る。
 wasm_budget_first=705000
 wasm_budget_part=150000
-wasm_budget_total=2310000
+wasm_budget_total=2250000
 
 # wasm-opt のかけ方。分けたあと・wasm-bindgen のあとに、1つずつかける。
 # - 分ける前には置けない：wasm-split-cli はリンカが残す再配置の情報（--emit-relocs）を見て分けるが、wasm-opt は
@@ -67,8 +70,14 @@ wasm_budget_total=2310000
 # - -Oz・-Os をそのまま使うと、1か所からしか呼ばれない関数を大きさの上限なしに埋め込み、そのままの大きさは
 #   減るが gzip では最初の分が約 12% 増えた。埋め込む大きさを 10 に抑えた -O2 が gzip で一番小さかった
 #   （-Oz・-Os・-O2 と上限 0〜80 を比べた）。
+# - とても小さい関数は、いつも埋め込む（--always-inline-max-function-size 4、既定は 2）。呼び出しの手間が減って
+#   合計が gzip で 0.75% 減る。0〜20 を比べ、4〜6 で一番小さく、8 からは最初の分が増えた。
+# - 作った道具の名前と機能の一覧の節は、ブラウザが読まないので落とす（部品の数だけ付くので、合わせて 2.7 KB）。
+# - --gufa-optimizing は合計が 5% 減って見えるが、使わない。分けた部品の関数は本体の表を通して呼ばれるので、
+#   「どこからも呼ばれない」と読み違えて消している恐れがある（表を持つ最初の分だけは減らない）。
 # - 機能（bulk memory など）は rustc の wasm32-unknown-unknown の既定に合わせて書く。書かないと検証で落ちる。
-wasm_opt_args=(-O2 --one-caller-inline-max-function-size 10
+wasm_opt_args=(-O2 --one-caller-inline-max-function-size 10 --always-inline-max-function-size 4
+    --strip-producers --strip-target-features
     --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext
     --enable-reference-types --enable-multivalue --enable-mutable-globals)
 
