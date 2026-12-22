@@ -110,6 +110,7 @@ use std::path::{Path, PathBuf};
 
 use deck_agent::{AgentRuntime, PermissionDecision};
 use deck_api::*;
+use deck_store::ClosureCause;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -135,10 +136,6 @@ pub(super) const TIMEOUT_CANCEL_REASON: &str = "期限までに利用者の答�
 
 /// 前提が変わって失効させた判断待ちの取り下げの理由。
 pub(super) const SUPERSEDED_REASON: &str = "前提が変わったので失効させました。";
-/// 前提の印（`key=value`）の value が変わったことで失効させたときの理由（#246）。置換（明示の失効・
-/// 出し直し）と区別して、閉鎖の原因 `stale_premise` に結び付ける。
-pub(super) const STALE_PREMISE_REASON: &str =
-    "前提の期限が切れた（同じ前提の印の値が変わった）ので失効させました。";
 
 /// 期限の何秒前に知らせるか（2時間）。
 pub(super) const REMIND_BEFORE_SECS: i64 = 2 * 60 * 60;
@@ -248,17 +245,6 @@ pub(super) fn superseded(id: &AttentionId, now: Timestamp) -> DeckEvent {
         resolved_at: now,
         resolution: Some(AttentionResolution::Superseded),
     })
-}
-
-/// 前提の印の value が変わったことで失効させる出来事。形は [`superseded`] と同じで、理由だけが違う。
-pub(super) fn superseded_by_premise(id: &AttentionId, now: Timestamp) -> DeckEvent {
-    let DeckEvent::AttentionResolved(mut resolved) = superseded(id, now) else {
-        unreachable!("superseded は AttentionResolved を返す");
-    };
-    resolved.answer = Some(AttentionAnswer::Dismiss(DismissAnswer {
-        reason: Some(STALE_PREMISE_REASON.into()),
-    }));
-    DeckEvent::AttentionResolved(resolved)
 }
 
 /// 期限と、期限を過ぎたときに実際にすること。期限で閉じない判断待ちは `None`。
@@ -897,17 +883,21 @@ impl Service {
             .filter(|a| ids.contains(&a.id) || stale_premise(a.premise.as_deref()))
             .collect();
         if !stale.is_empty() {
-            let events = stale
+            let events = stale.iter().map(|a| superseded(&a.id, now)).collect();
+            // 閉鎖の原因は、失効させた経路で決める（理由の文からは推さない）。ID を直接指定したものは
+            // `superseded`、前提の印の value が変わったことで失効させたものは `stale_premise`。
+            let causes: HashMap<AttentionId, ClosureCause> = stale
                 .iter()
                 .map(|a| {
-                    if ids.contains(&a.id) {
-                        superseded(&a.id, now)
+                    let cause = if ids.contains(&a.id) {
+                        ClosureCause::Superseded
                     } else {
-                        superseded_by_premise(&a.id, now)
-                    }
+                        ClosureCause::StalePremise
+                    };
+                    (a.id.clone(), cause)
                 })
                 .collect();
-            self.record_all(inner, now, events)?;
+            self.record_all_closing(inner, now, events, &causes)?;
         }
         Ok(stale)
     }

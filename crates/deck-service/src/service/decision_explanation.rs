@@ -8,6 +8,8 @@
 //! - 閉鎖のタグ：厳格範囲の Open を閉じる出来事（期限・置換・夜間）に、サーバー側の発行元として原因を付ける。
 //! - 読み出し：パックの照合は deck-store、ここは権限の確認と現在の伏字方針の投影だけ。
 
+use std::collections::HashMap;
+
 use deck_api::*;
 use deck_store::{
     AttentionClosureTag, AttentionEnrollment, ClosureCause, DecisionEnrollment, DecisionPackCommit,
@@ -517,7 +519,7 @@ impl Service {
     // ---- 厳格範囲の閉鎖のタグと登録 ----
 
     /// 最終バッチから、書込みを組み立てる。厳格範囲の Open を閉じる出来事に、サーバー側の発行元として
-    /// 原因を付ける（期限・置換・夜間。`closing` があれば、閉鎖すべてにその原因）。`enroll` があれば、新規 Open の登録を添える。人の回答は
+    /// 原因を付ける（期限・置換・夜間。`closing` に判断の ID があれば、その閉鎖にはその原因）。`enroll` があれば、新規 Open の登録を添える。人の回答は
     /// [`Service::explained_answer`] が自分で付けるので、ここでは付けない（付かなければ store が断る）。
     pub(crate) fn decision_write(
         &self,
@@ -525,7 +527,7 @@ impl Service {
         events: Vec<DeckEvent>,
         enroll: Option<&EnrollRequest>,
         response: Option<deck_store::IdempotentResponse>,
-        closing: Option<ClosureCause>,
+        closing: &HashMap<AttentionId, ClosureCause>,
     ) -> Result<StoreWrite, StoreError> {
         let mut closures = Vec::new();
         for (index, event) in events.iter().enumerate() {
@@ -539,24 +541,13 @@ impl Service {
             if !strict {
                 continue;
             }
-            let cause = match resolved.resolution {
-                // 呼ぶ側が原因を決めた閉鎖（整合性の監査の修復）は、出来事の形や答えの文から推さない。
-                _ if closing.is_some() => closing,
-                Some(AttentionResolution::Expired) => Some(ClosureCause::JudgmentTimeout),
-                // 前提の期限切れ（印の value が変わった）は、通常の置換と区別して保存する。
-                Some(AttentionResolution::Superseded) => Some(
-                    if matches!(
-                        &resolved.answer,
-                        Some(AttentionAnswer::Dismiss(d))
-                            if d.reason.as_deref()
-                                == Some(super::attention_timeout::STALE_PREMISE_REASON)
-                    ) {
-                        ClosureCause::StalePremise
-                    } else {
-                        ClosureCause::Superseded
-                    },
-                ),
-                None => (lock(&self.decision_packs).deciding_by(&resolved.id)
+            let cause = match (closing.get(&resolved.id), resolved.resolution) {
+                // 呼ぶ側が原因を決めた閉鎖（整合性の監査の修復、前提の印での失効）は、出来事の形や
+                // 答えの文から推さない。
+                (Some(cause), _) => Some(*cause),
+                (None, Some(AttentionResolution::Expired)) => Some(ClosureCause::JudgmentTimeout),
+                (None, Some(AttentionResolution::Superseded)) => Some(ClosureCause::Superseded),
+                (None, None) => (lock(&self.decision_packs).deciding_by(&resolved.id)
                     == Some(DecidedBy::Overnight))
                 .then_some(ClosureCause::Overnight),
             };

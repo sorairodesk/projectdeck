@@ -1139,7 +1139,7 @@ impl Service {
         events: Vec<DeckEvent>,
         enroll: Option<&decision_explanation::EnrollRequest>,
     ) -> Result<(), StoreError> {
-        self.record_batch(inner, at, events, enroll, None)
+        self.record_batch(inner, at, events, enroll, &HashMap::new())
     }
 
     /// 整合性の監査の修復が閉じる判断待ちを記録する。正式対象の閉鎖には原因 `repair` を付ける
@@ -1150,13 +1150,28 @@ impl Service {
         at: Timestamp,
         events: Vec<DeckEvent>,
     ) -> Result<(), StoreError> {
-        self.record_batch(
-            inner,
-            at,
-            events,
-            None,
-            Some(deck_store::ClosureCause::Repair),
-        )
+        let causes: HashMap<AttentionId, deck_store::ClosureCause> = events
+            .iter()
+            .filter_map(|event| match event {
+                DeckEvent::AttentionResolved(resolved) => {
+                    Some((resolved.id.clone(), deck_store::ClosureCause::Repair))
+                }
+                _ => None,
+            })
+            .collect();
+        self.record_batch(inner, at, events, None, &causes)
+    }
+
+    /// [`Service::record_all`] に、判断の ID ごとの閉鎖の原因を添えたもの（呼ぶ側が原因を決める閉鎖。
+    /// 載っていない判断は、出来事の形から決まる原因になる）。
+    pub(crate) fn record_all_closing(
+        &self,
+        inner: &mut Inner,
+        at: Timestamp,
+        events: Vec<DeckEvent>,
+        closing: &HashMap<AttentionId, deck_store::ClosureCause>,
+    ) -> Result<(), StoreError> {
+        self.record_batch(inner, at, events, None, closing)
     }
 
     fn record_batch(
@@ -1165,7 +1180,7 @@ impl Service {
         at: Timestamp,
         events: Vec<DeckEvent>,
         enroll: Option<&decision_explanation::EnrollRequest>,
-        closing: Option<deck_store::ClosureCause>,
+        closing: &HashMap<AttentionId, deck_store::ClosureCause>,
     ) -> Result<(), StoreError> {
         if events.is_empty() {
             return Ok(());
@@ -1639,7 +1654,7 @@ impl Service {
                 key: key.clone(),
                 response: stored,
             }),
-            None,
+            &HashMap::new(),
         )?;
         match inner.store.write(now, write) {
             Ok(rev) => self.publish(&inner, rev, count)?,

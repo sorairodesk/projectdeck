@@ -175,6 +175,54 @@ async fn ordinary_questions_and_answers_are_untouched_while_the_scope_is_off() {
 }
 
 /// 正式対象の印（`display.explained`）は、OFF のあいだは一覧にも閉じた一覧にも出ない（欄ごと省く）。
+/// 前提の印で失効させた判断待ちの理由の文は、機能が OFF の既定のビルドでも、明示の失効と同じ（develop と同じ）。
+#[tokio::test]
+async fn a_premise_supersede_keeps_the_reason_text_of_an_ordinary_replacement() {
+    let f = fixture().await;
+    let ask = |premise: &'static str| {
+        let app = f.app.clone();
+        async move {
+            let arguments = serde_json::json!({
+                "question": "この PR を merge しますか", "options": ["はい", "いいえ"],
+                "recommended": 0, "premise": premise,
+            });
+            let (is_error, text) = tool(&app, "project-p", "ask_user", arguments).await;
+            assert!(!is_error, "{text}");
+            let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+            AttentionId(reply["attention"].as_str().unwrap().into())
+        }
+    };
+    let by_premise = ask("pr/1=aaa").await;
+    let (is_error, text) = tool(
+        &f.app,
+        "project-p",
+        "supersede_asks",
+        serde_json::json!({ "premise": "pr/1=bbb" }),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    let by_id = ask("pr/2=aaa").await;
+    let (is_error, text) = tool(
+        &f.app,
+        "project-p",
+        "supersede_asks",
+        serde_json::json!({ "attention": [by_id.0.clone()] }),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    let closed: ResolvedAttentionList = read(f.h.get("/v2/attention/resolved").await).await;
+    for id in [&by_premise, &by_id] {
+        let item = closed.items.iter().find(|item| &item.id == id).unwrap();
+        assert_eq!(
+            item.answer,
+            Some(AttentionAnswer::Dismiss(DismissAnswer {
+                reason: Some("前提が変わったので失効させました。".into())
+            })),
+            "{id:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_explained_mark_is_absent_while_the_scope_is_off() {
     let f = fixture().await;
