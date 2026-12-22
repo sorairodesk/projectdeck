@@ -52,6 +52,8 @@ struct Launcher {
     launch_error: Option<AgentError>,
     /// 開始の許可（`release`）の最中に呼ぶ（フェンスの更新が割り込む試験用）。
     during_release: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 開始の許可（SIGCONT）に失敗する。
+    release_fails: bool,
     /// 停止状態で起こせない起動先（別の端末など）として振る舞う。
     cannot_hold: bool,
 }
@@ -60,6 +62,7 @@ struct Writer {
     process: Process,
     ignores_eof: bool,
     during_release: Option<Arc<dyn Fn() + Send + Sync>>,
+    release_fails: bool,
 }
 
 struct Reader(Receiver<String>);
@@ -100,6 +103,9 @@ impl CliWriter for Writer {
     fn release(&mut self) -> Result<(), AgentError> {
         if let Some(hook) = &self.during_release {
             hook();
+        }
+        if self.release_fails {
+            return Err(AgentError::Io("止めた子を動かせない".into()));
         }
         *self.process.released.lock().unwrap() = true;
         Ok(())
@@ -168,6 +174,7 @@ impl CliLauncher for Launcher {
                 process,
                 ignores_eof: self.ignores_eof,
                 during_release: self.during_release.clone(),
+                release_fails: self.release_fails,
             },
             stdout: Reader(receiver),
         })
@@ -918,6 +925,57 @@ mod stop_registration_first {
         outcome.lock().unwrap().take().unwrap().join().unwrap();
         // 起動が済んでから停止が届き、子は回収された（起動しなかったことにはならない）。
         assert!(*launcher.process(0).killed.lock().unwrap());
+    }
+
+    /// 止めた子を動かすのに失敗し、同時に停止の要求が来ても、止まらずに終わる。子は実行役を動かさないまま止められ、
+    /// 子孫の消滅まで確かめられない配備では、終わったとは答えずに未確認として残る。
+    #[test]
+    fn a_failed_release_racing_with_a_stop_ends_and_stays_unproven() {
+        use deck_agent::{BotStopRequest, StopOp};
+        let port = StopPort::new(1);
+        let stop: Arc<Mutex<Option<std::thread::JoinHandle<_>>>> = Arc::default();
+        let launcher = Launcher {
+            release_fails: true,
+            during_release: Some({
+                let port = port.clone();
+                let stop = Arc::clone(&stop);
+                Arc::new(move || {
+                    let port = port.clone();
+                    // 開始の許可はフェンスと同じ排他の中なので、登録の照会も停止の要求も、許可の失敗の直後に進む。
+                    *stop.lock().unwrap() = Some(std::thread::spawn(move || {
+                        let (reg, _, scope_digest) = port.known()[0].clone();
+                        port.request(
+                            BotStopRequest {
+                                request_id: "r1".into(),
+                                stop_generation: 1,
+                                execution_id: reg.execution_id,
+                                execution_generation: reg.execution_generation,
+                                service_boot: reg.service_boot,
+                                scope_digest,
+                                op: StopOp::Terminate,
+                            },
+                            Instant::now() + Duration::from_secs(5),
+                        )
+                    }));
+                })
+            }),
+            ..Default::default()
+        };
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        let started = Instant::now();
+        assert!(runtime.start(spec()).is_err());
+        let answer = stop.lock().unwrap().take().unwrap().join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(8));
+        assert!(
+            answer
+                .as_ref()
+                .map_or(true, |evidence| !evidence.proves_no_write()),
+            "{answer:?}"
+        );
+        assert_eq!(port.unproven().len(), 1);
+        let process = launcher.process(0);
+        assert!(*process.killed.lock().unwrap());
+        assert!(!*process.released.lock().unwrap());
     }
 
     #[test]

@@ -2405,6 +2405,32 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         assert_eq!(child.stdin.group_empty(), Some(true));
     }
 
+    /// cgroup があるときは、サブリーパーを設定できなくても `populated` だけで決まる。ないときは、逃げた子孫を
+    /// 確かめられないので、グループが空でも「分からない」。
+    #[test]
+    fn without_a_subreaper_only_the_cgroup_can_say_empty() {
+        for cells in [true, false] {
+            let dir = TempDir::new();
+            let fake = crate::testing::FakeCgroup::new();
+            let launcher = if cells {
+                in_cells(dir.path(), &fake, "exit 0")
+            } else {
+                ProcessCliLauncher::default().with_program(script(dir.path(), "claude", "exit 0"))
+            };
+            let mut child = launcher.launch_held(&work(dir.path())).unwrap().stdin;
+            child.watch = false;
+            child.release().unwrap();
+            child.wait().unwrap();
+            if let Some(cell) = child.cell.as_ref().map(|cell| cell.path().to_string()) {
+                assert_eq!(child.group_empty(), Some(false));
+                fake.set_events(&cell, "populated 0\n");
+                assert_eq!(child.group_empty(), Some(true));
+            } else {
+                assert_eq!(child.group_empty(), None);
+            }
+        }
+    }
+
     /// 移したあとの道のりが違えば、起動を断って子を回収し、cgroup を消す。実行役は動かない。
     #[test]
     fn a_child_that_did_not_enter_its_cgroup_is_refused_and_reaped() {
