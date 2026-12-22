@@ -293,6 +293,13 @@ impl Service {
                 continue;
             }
             let project = project_of(target, &state.tracks);
+            // しまった Track の会話も続けられるので、名義は決める（アカウントは今までどおり渡さない）。
+            let archived = match (project, target) {
+                (None, BindingTarget::Track(id)) => self.project_of_archived(id),
+                _ => None,
+            };
+            unknown |= archived.is_some();
+            let project = project.or(archived.as_ref());
             let repos = project
                 .and_then(|id| state.projects.iter().find(|p| &p.id == id))
                 .map(|project| project.repos.as_slice())
@@ -311,6 +318,17 @@ impl Service {
             return self.gh_accounts.gate_env(owners);
         }
         gh_env_for(&self.gh_accounts, owners)
+    }
+
+    /// しまった Track の企画（今の一覧にはないので、版の記録から引く）。
+    fn project_of_archived(&self, id: &TrackId) -> Option<ProjectId> {
+        let now = self.clock.now();
+        let columns = lock(&self.inner).store.track_columns(now, now).ok()?;
+        columns
+            .into_iter()
+            .rev()
+            .find(|column| &column.track == id)
+            .map(|column| column.project)
     }
 
     /// 保存しているセッションの紐づけ先に合わせた環境変数（[`Service::gh_env`]）。`--resume` で

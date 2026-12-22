@@ -435,6 +435,19 @@ async fn recorded_repos_never_carry_a_credential() {
         pair("api POST", "")
     );
     assert_eq!(noted(&["repo", "delete", "o/x"]), pair("repo delete", ""));
+    // URL で指したものは、そのリポジトリ。
+    assert_eq!(
+        noted(&["pr", "comment", "https://github.com/x/y/pull/1", "-b", "z"]),
+        pair("pr comment", "x/y")
+    );
+    assert_eq!(
+        noted(&["issue", "close", "https://github.com/x/y/issues/3"]),
+        pair("issue close", "x/y")
+    );
+    assert_eq!(
+        noted(&["pr", "merge", "1", "-m", "-R", "x/y"]),
+        pair("pr merge", "x/y")
+    );
     // 本文の中の `-R` は、リポジトリとして読まない。
     let body = "-Rghp_secret/x";
     assert_eq!(
@@ -618,4 +631,56 @@ fn a_broken_identity_file_is_refused_by_the_check() {
     assert!(!out.status.success());
     let said = String::from_utf8(out.stderr).unwrap();
     assert!(said.contains("unknown-owner"), "{said}");
+}
+
+#[tokio::test]
+async fn sessions_of_an_archived_track_keep_the_gate() {
+    let h = harness_of(&["o"], r#"{"o": "bot"}"#);
+    let create = new_track("作業", vec![], "t1");
+    let mut track: Track = read(h.post("/v2/tracks", &create).await).await;
+    let mut request = start_request(SessionRole::Chat, "c1");
+    request.target = BindingTarget::Track(track.id.clone());
+    let started: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    let before = launched_spec(&h).env;
+    assert!(!before.is_empty());
+    h.service.pump_runtime();
+
+    track.archived_at = Some(at(T0));
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
+    h.advance(60);
+    h.fork(&started.session.id, "f1").await;
+    assert_eq!(launched_spec(&h).env, before);
+}
+
+#[tokio::test]
+async fn a_login_that_cannot_be_compared_is_not_a_match() {
+    let gate = Gate::new(r#"{"o": "bot"}"#).await;
+    gate.set("login", "other\n");
+    // `tr` も `cat` もない PATH。偽物は sh だけで動く形にする。
+    let sh = ["/bin/sh", "/usr/bin/sh"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).exists())
+        .unwrap();
+    let fake = "#!/bin/sh\n[ \"$1\" = api ] && echo other && exit\necho written\n";
+    let bare = gate.h.home.path().join("bare");
+    let write = Command::new(sh)
+        .args([
+            "-c",
+            "mkdir \"$1\" && printf %s \"$2\" >\"$1/gh\" && chmod 755 \"$1/gh\"",
+            "sh",
+        ])
+        .arg(&bare)
+        .arg(fake)
+        .status();
+    assert!(write.unwrap().success());
+    let folder = gate.env[0].1.split(':').next().unwrap().to_string();
+    let out = Command::new(sh)
+        .arg(format!("{folder}/gh"))
+        .args(["pr", "merge", "1"])
+        .env("PATH", format!("{folder}:{}", bare.display()))
+        .env("DECK_GH_LOGIN", "bot")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
 }

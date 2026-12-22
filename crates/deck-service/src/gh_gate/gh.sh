@@ -163,7 +163,9 @@ actual=
 if [ -n "$expected" ]; then
   actual=$(GH_FORCE_TTY='' GH_PAGER=cat "$real" api ${host:+--hostname "$host"} user --jq .login \
     </dev/null 2>/dev/null) || actual=
-  if [ -n "$actual" ] && [ "$(lower "$actual")" = "$(lower "$expected")" ]; then
+  # 変換できずに空どうしが同じに見えないよう、変えたあとの値で確かめる。
+  now=$(lower "$actual") || now=
+  if [ -n "$now" ] && [ "$now" = "$(lower "$expected")" ]; then
     exec "$real" "$@"
   fi
 fi
@@ -210,7 +212,12 @@ repo_of() {
     done
     return
   fi
+  # `pr merge` の -m は --merge で、値を取らない。
+  merge=
+  [ "$1 ${2-}" = 'pr merge' ] && merge=1
+  url=
   while [ $# -gt 0 ]; do
+    [ -n "$merge" ] && [ "$1" = -m ] && shift && continue
     case $1 in
       # 文を取る旗の値は読み飛ばす（本文の一部をリポジトリとして残さない）。
       -b | --body | -t | --title | -F | --body-file | -n | --notes | -m | --message)
@@ -228,10 +235,16 @@ repo_of() {
         printf '%s' "${1#-R}"
         return
         ;;
+      https://*/*/*/pull/* | https://*/*/*/issues/*)
+        url=${1%%/pull/*}
+        url=${url%%/issues/*}
+        ;;
     esac
     shift
   done
-  if [ -n "${GH_REPO-}" ]; then
+  if [ -n "$url" ]; then
+    printf '%s' "$url"
+  elif [ -n "${GH_REPO-}" ]; then
     printf '%s' "$GH_REPO"
   elif [ -n "$origin" ]; then
     git config --get remote.origin.url 2>/dev/null
