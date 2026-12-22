@@ -27,6 +27,7 @@ use crate::view::parts::{
     ColumnHeading, Entry, IconSize, Loading, Notice, NoticeKind, ProjectIcon, entry_icon,
     priority_chip, tag_row,
 };
+use crate::view::side_rail::RailAttention;
 use crate::view::snooze as snoozing;
 use crate::view::time::{self, now, utc_offset_secs};
 use crate::view::track_order::{OrderPanel, TrackModelPanel, order_rows, order_texts};
@@ -45,20 +46,34 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     let picked = RwSignal::new(Some(Column::InProgress));
     // 列を折りたたみにする狭い画面か。画面の幅が変わったら合わせる（列の要素と role が変わる）。
     let narrow_now = RwSignal::new(narrow_screen());
+    // 看板・bot の欄・判断待ちの3つを横に並べる広い画面か（#384）。
+    let three_panes = RwSignal::new(three_panes_fit());
+    // bot の欄を開いているか。広い画面では看板の右に並べ、開け閉めを覚えておく（既定は閉じて、
+    // 看板を広く使う。#351）。広くない画面では右から重ねて開き、開いたまま始めはしない。
+    // 3つを並べる画面では既定で開き、畳んだことを別に覚える。
+    let bot_open = RwSignal::new(bot_starts_open(three_panes.get_untracked()));
+    let asks_open = RwSignal::new(!pane_hidden(ASKS_HIDDEN_KEY));
     let resize = window_event_listener(leptos::ev::resize, move |_| {
         let now = narrow_screen();
         if narrow_now.get_untracked() != now {
             narrow_now.set(now);
         }
+        let now = three_panes_fit();
+        if three_panes.get_untracked() != now {
+            three_panes.set(now);
+            bot_open.set(bot_starts_open(now));
+        }
     });
     on_cleanup(move || resize.remove());
     let narrow = Signal::from(narrow_now);
-    // bot の欄を開いているか。広い画面では看板の右に並べ、開け閉めを覚えておく（既定は閉じて、
-    // 看板を広く使う。#351）。広くない画面では右から重ねて開き、開いたまま始めはしない。
-    let bot_open = RwSignal::new(browser::wide_screen() && browser::stored_bot_pane_open());
     Effect::new(move |previous: Option<()>| {
         let open = bot_open.get();
-        if previous.is_some() && browser::wide_screen() {
+        if previous.is_none() {
+            return;
+        }
+        if three_panes.get_untracked() {
+            store_pane_hidden(BOT_HIDDEN_KEY, !open);
+        } else if browser::wide_screen() {
             browser::store_bot_pane_open(open);
         }
     });
@@ -114,7 +129,12 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     };
 
     view! {
-        <div class="works-split" class:bot-open=move || bot_open.get()>
+        <div
+            class="works-split"
+            class:bot-open=move || bot_open.get()
+            class:three-panes=move || three_panes.get()
+            class:asks-open=move || asks_open.get()
+        >
         <section class="works-center" aria-label="看板">
         {move || match (loaded.get(), summary.get()) {
             (false, _) => view! { <Loading /> }.into_any(),
@@ -216,7 +236,87 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
             <div class="bot-backdrop" on:click=move |_| bot_open.set(false)></div>
             <BotPane shared=shared project=pane_project.clone() open=bot_open />
         </Show>
+        // bot の欄とは別の Show に置く（bot の欄が provide_context した値を、こちらで拾わないため）。
+        <Show when=move || three_panes.get() && summary.with(Option::is_some)>
+            <AsksPane shared=shared open=asks_open />
+        </Show>
         </div>
+    }
+}
+
+/// 3つを並べる画面の、右端の判断待ちの欄（#384）。中身はチャットの右の欄と同じ部品で、全企画の先頭の
+/// 数件を出す。畳むと開け閉めのボタンだけが残る（ボタンは同じ要素のままなので、焦点は動かない）。
+#[component]
+fn AsksPane(shared: Shared, open: RwSignal<bool>) -> impl IntoView {
+    let label = move || {
+        if open.get() {
+            "判断待ちの欄を畳む"
+        } else {
+            "判断待ちの欄を開く"
+        }
+    };
+    let toggle = move |_| {
+        let next = !open.get_untracked();
+        store_pane_hidden(ASKS_HIDDEN_KEY, !next);
+        open.set(next);
+    };
+    view! {
+        <aside class="asks-pane" aria-label="判断待ちの欄" data-ui="asks-pane">
+            <button
+                type="button"
+                class="icon-button asks-toggle"
+                title=label
+                aria-label=label
+                aria-expanded=move || open.get().to_string()
+                data-ui="asks-toggle"
+                on:click=toggle
+            >
+                {crate::view::icons::sidebar_icon()}
+            </button>
+            <Show when=move || open.get()>
+                <RailAttention shared=shared />
+            </Show>
+        </aside>
+    }
+}
+
+/// 看板・bot の欄・判断待ちの3つを横に並べる画面の幅の下限（CSS の px、#384）。並べ方は
+/// style/245-three-panes.css が `three-panes` のクラスで決めるので、境はここだけに置く。
+const THREE_PANES_MIN_PX: f64 = 1760.0;
+
+/// 3つを横に並べられる広さの画面か。
+fn three_panes_fit() -> bool {
+    screen_width().is_some_and(|width| width >= THREE_PANES_MIN_PX)
+}
+
+/// 3つを並べる画面で、bot の欄・判断待ちの欄を畳んだことを覚えるキー。
+const BOT_HIDDEN_KEY: &str = "deck-web.three-panes.bot-hidden";
+const ASKS_HIDDEN_KEY: &str = "deck-web.three-panes.asks-hidden";
+
+fn pane_hidden(key: &str) -> bool {
+    web_sys::window()
+        .and_then(|window| window.local_storage().ok().flatten())
+        .and_then(|storage| storage.get_item(key).ok().flatten())
+        .is_some_and(|value| value == "1")
+}
+
+/// 畳んだかを保存する。書けなくても画面は動く。
+fn store_pane_hidden(key: &str, hidden: bool) {
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = if hidden {
+            storage.set_item(key, "1")
+        } else {
+            storage.remove_item(key)
+        };
+    }
+}
+
+/// 画面を開いたとき（と、3つを並べる幅をまたいだとき）に、bot の欄を開いておくか。
+fn bot_starts_open(three_panes: bool) -> bool {
+    if three_panes {
+        !pane_hidden(BOT_HIDDEN_KEY)
+    } else {
+        browser::wide_screen() && browser::stored_bot_pane_open()
     }
 }
 
@@ -225,10 +325,12 @@ const NARROW_MAX_PX: f64 = 759.0;
 
 /// 列を折りたたみにする狭い画面か。
 fn narrow_screen() -> bool {
-    web_sys::window()
-        .and_then(|window| window.inner_width().ok())
-        .and_then(|width| width.as_f64())
-        .is_some_and(|width| width <= NARROW_MAX_PX)
+    screen_width().is_some_and(|width| width <= NARROW_MAX_PX)
+}
+
+/// 画面の幅（CSS の px）。
+fn screen_width() -> Option<f64> {
+    web_sys::window()?.inner_width().ok()?.as_f64()
 }
 
 /// スマホ幅で列を移る、左右のスワイプの長さ（CSS の px）。

@@ -1,0 +1,36 @@
+/* 広い画面で、看板・bot の欄・判断待ちの3つを横に並べる（#384）。境の幅（1760px）は works.rs が見て
+   three-panes のクラスを付けるので、ここには書かない。クラスのない画面には、どの規則も当たらない。
+   判断待ちの欄の幅は --pane-asks。畳んでいる間は、開け閉めのボタンと右の間の分だけを残す */
+.shell-main:has(.works-split.three-panes) { --pane-asks: calc(var(--size-control) + var(--space-5) + var(--border-hair) * 2); }
+.shell-main:has(.works-split.three-panes.asks-open) { --pane-asks: var(--width-list); }
+.works-split.three-panes { grid-template-columns: minmax(0, 1fr) var(--pane-asks); }
+.works-split.three-panes.bot-open { grid-template-columns: minmax(0, 1fr) var(--width-list) var(--pane-asks); }
+
+/* 右上の道具は、看板の右上（並べた欄の左）に置く。上に知らせが出ている間は、欄が知らせの下から始まるので、
+   知らせが空けている右端（ふだんの位置）に戻し、知らせの文字に重ねない */
+.shell-main:has(.works-split.three-panes) .top { right: calc(var(--pane-asks) + var(--space-6) * 2); }
+.shell-main:has(.works-split.three-panes.bot-open) .top { right: calc(var(--width-list) + var(--pane-asks) + var(--space-6) * 3); }
+.shell-main:has(> main > .notice):has(.works-split.three-panes) .top { right: var(--space-6); }
+
+/* 欄を並べた分だけ看板が狭くなる。1760px で3つとも開いても3列が1段に並ぶよう、列の下限を下げる */
+.works-split.three-panes .board { grid-template-columns: repeat(auto-fit, minmax(calc(var(--width-column) * 0.8), 1fr)); }
+
+/* 判断待ちの欄。画面の上に貼り付け、長いときは欄の中で送る */
+.asks-pane {
+  position: sticky;
+  top: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+  max-height: calc(100dvh - var(--space-5) * 2);
+  overflow-y: auto;
+  padding: var(--space-4) var(--space-5);
+  background: var(--surface-side);
+  border: var(--border-hair) solid var(--line);
+  border-radius: var(--radius-card);
+}
+.asks-toggle { flex: none; align-self: flex-end; display: inline-flex; align-items: center; justify-content: center; }
+.asks-toggle .glyph { transform: scaleX(-1); }
+/* 畳んだときは枠と面を消す。ボタンは開いているときと同じ位置に残す（右の欄と同じ。#638） */
+.works-split:not(.asks-open) .asks-pane { padding-left: 0; overflow: visible; background: transparent; border-color: transparent; }

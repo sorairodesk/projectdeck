@@ -104,7 +104,7 @@ fn RailToggle(state: RailState) -> impl IntoView {
 
 /// 判断待ち。判断待ちの画面と同じ並びで数件を出し、行を押すと下で答えられる。スヌーズ中のものは出さない。
 #[component]
-fn RailAttention(shared: Shared) -> impl IntoView {
+pub fn RailAttention(shared: Shared) -> impl IntoView {
     let items = Memo::new(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref().map(|s| {
