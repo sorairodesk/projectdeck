@@ -130,7 +130,8 @@ pub struct TrackPreviewLog {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ResolvePreviewSourceRequest {
     pub track: TrackId,
-    /// [`PREVIEW_SOURCE_FILES_MAX`] 件まで。
+    /// [`PREVIEW_SOURCE_FILES_MAX`] 件まで。ファイルのパスとして読む。URL から取ったものは、ページの側で問い合わせ
+    /// （`?t=…`）・`%` の符号・`/@fs` などを外しておく。
     pub files: Vec<String>,
 }
 
@@ -148,12 +149,22 @@ pub struct PreviewSourceMatches {
 /// 1つのパスに当たった、worktree のファイル（追跡しているか、無視していないもの）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PreviewSourceMatch {
-    /// worktree の一番上からのパス。空ならない。1つなら決まり。2つ以上なら決められない（dev server が
-    /// worktree の中のどのフォルダで動いているかは分からないため）。
+    /// worktree の一番上からのパス（[`PREVIEW_SOURCE_PATHS_MAX`] 件まで）。空ならない。2つ以上なら決められない
+    /// （dev server が worktree の中のどのフォルダで動いているかは分からないため）。
     pub paths: Vec<String>,
-    /// `paths`（[`PREVIEW_SOURCE_PATHS_MAX`] 件まで）のほかにもある。
+    /// `paths` のほかにも当たったものがある（多すぎるか、消したか、開けない）。
     #[serde(default)]
     pub more: bool,
+}
+
+impl PreviewSourceMatch {
+    /// 1つに決まったファイル。
+    pub fn decided(&self) -> Option<&str> {
+        match self.paths.as_slice() {
+            [one] if !self.more => Some(one),
+            _ => None,
+        }
+    }
 }
 
 /// ソースのどこを読むか。
@@ -170,6 +181,9 @@ pub struct PreviewSourceQuery {
 /// ソースの一部。鍵らしい文字列と個人情報の形は伏字にしてある。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PreviewSource {
+    /// 読んだ worktree で動く作業のセッション（[`PreviewSourceMatches::sessions`] と同じ意味）。突き合わせたあとに
+    /// 作業が増えると、別の worktree を読むことがある。
+    pub sessions: Vec<SessionId>,
     pub path: String,
     /// 頼まれた行。頭から読んだときは省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]

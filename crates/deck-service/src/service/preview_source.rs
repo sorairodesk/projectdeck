@@ -91,7 +91,7 @@ impl Service {
             return Err(unshown());
         }
         let text = String::from_utf8(bytes).map_err(|_| unshown())?;
-        Ok(excerpt(&query.path, &text, query.line))
+        Ok(excerpt(place.sessions, &query.path, &text, query.line))
     }
 }
 
@@ -174,30 +174,31 @@ impl Said {
 
     /// 当たるファイル。一番上からと分かっていなければ、そのままの一致も、後ろの一致の1つに数える（dev
     /// server が `web/` で動くと `src/main.ts` は `web/src/main.ts` のことなので、一番上の `src/main.ts` に
-    /// 決めない）。`there` は、今もあるか（消したばかりのファイルも一覧に残る）。
+    /// 決めない）。`there` は、今も開けるか（消したばかりのファイルも一覧に残る）。開けないものは返さないが、
+    /// 残りの1つに決まったとも言わない（`more`）。
     fn find(&self, names: &BTreeSet<&str>, there: impl Fn(&str) -> bool) -> PreviewSourceMatch {
-        let mut found = names
-            .iter()
-            .filter(|name| match name.strip_suffix(self.path.as_str()) {
-                Some("") => true,
-                Some(before) => !self.from_top && before.ends_with('/'),
-                None => false,
-            })
-            .filter(|name| there(name));
-        let paths: Vec<String> = found
-            .by_ref()
-            .take(PREVIEW_SOURCE_PATHS_MAX)
-            .map(|name| (*name).to_owned())
-            .collect();
-        PreviewSourceMatch {
-            paths,
-            more: found.next().is_some(),
+        let mut out = PreviewSourceMatch::default();
+        let fits = |name: &&&str| match name.strip_suffix(self.path.as_str()) {
+            Some("") => true,
+            Some(before) => !self.from_top && before.ends_with('/'),
+            None => false,
+        };
+        for name in names.iter().filter(fits) {
+            if out.paths.len() == PREVIEW_SOURCE_PATHS_MAX {
+                out.more = true;
+                break;
+            }
+            match there(name) {
+                true => out.paths.push((*name).to_owned()),
+                false => out.more = true,
+            }
         }
+        out
     }
 }
 
 /// `line` の前後（なければ頭から）を、伏字にして切り出す。
-fn excerpt(path: &str, text: &str, line: Option<u32>) -> PreviewSource {
+fn excerpt(sessions: Vec<SessionId>, path: &str, text: &str, line: Option<u32>) -> PreviewSource {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     crate::redact::redact_lines(&mut lines);
     let total = u32::try_from(lines.len()).unwrap_or(u32::MAX);
@@ -220,6 +221,7 @@ fn excerpt(path: &str, text: &str, line: Option<u32>) -> PreviewSource {
         })
         .collect();
     PreviewSource {
+        sessions,
         path: path.to_owned(),
         line,
         start,
@@ -295,6 +297,13 @@ mod tests {
         assert_eq!(find("src/main.ts", true), ["src/main.ts"]);
         assert!(find("src/only.ts", true).is_empty());
         assert!(find("src/gone.ts", false).is_empty());
+        // 消したばかりのものがあれば、残りの1つに決まったとも言わない。
+        let main = Said {
+            path: "src/main.ts".to_owned(),
+            from_top: false,
+        };
+        let found = main.find(&names, |name| !name.starts_with("web/"));
+        assert_eq!((found.paths.len(), found.more), (1, true));
         assert!(find("nly.ts", false).is_empty());
 
         let many: Vec<String> = (0..7).map(|n| format!("p{n}/index.ts")).collect();
@@ -310,22 +319,35 @@ mod tests {
         );
     }
 
+    fn shown(text: &str, line: Option<u32>) -> PreviewSource {
+        excerpt(Vec::new(), "a", text, line)
+    }
+
+    /// 頭の行に見えるものが並ぶ長い行でも、時間をかけない（読む枠を塞がないように）。
+    #[test]
+    fn a_long_line_of_key_heads_is_quick() {
+        let heads = format!("{}BEGIN", "-".repeat(5)).repeat(FILE_MAX as usize / 10);
+        let started = Instant::now();
+        shown(&heads, None);
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    }
+
     #[test]
     fn lines_around_keep_their_numbers() {
         let text: String = (1..=100).map(|n| format!("{n}\n")).collect();
-        let part = excerpt("a", &text, Some(50));
+        let part = shown(&text, Some(50));
         assert_eq!((part.start, part.total, part.line), (30, 100, Some(50)));
         assert_eq!((part.lines[0].as_str(), part.lines.len()), ("30", 41));
         assert_eq!(part.lines[20], "50");
-        let near = excerpt("a", &text, Some(95));
+        let near = shown(&text, Some(95));
         assert_eq!((near.start, near.lines.len()), (75, 26));
         for line in [None, Some(0), Some(101), Some(u32::MAX)] {
-            let head = excerpt("a", &text, line);
+            let head = shown(&text, line);
             assert_eq!((head.line, head.start, head.lines.len()), (None, 1, 40));
         }
-        let empty = excerpt("a", "", Some(1));
+        let empty = shown("", Some(1));
         assert_eq!((empty.total, empty.lines.len(), empty.start), (0, 0, 1));
-        let long = excerpt("a", &"あ".repeat(LINE_CHARS + 1), None);
+        let long = shown(&"あ".repeat(LINE_CHARS + 1), None);
         assert_eq!(long.lines[0].chars().count(), LINE_CHARS + 1);
         assert!(long.lines[0].ends_with('…'));
     }
@@ -338,10 +360,18 @@ mod tests {
         lines.extend((0..60).map(|n| format!("MIIEvsecret{n}")));
         lines.push(format!("{dashes}END PRIVATE KEY{dashes}"));
         lines.push("after".to_owned());
-        let part = excerpt("a", &lines.join("\n"), Some(50));
+        let part = shown(&lines.join("\n"), Some(50));
         assert!(!part.lines.iter().any(|line| line.contains("secret")));
         assert_eq!(part.total, 63);
         assert_eq!(part.lines.last().unwrap(), "after");
         assert_eq!(part.start as usize + part.lines.len() - 1, 63);
+
+        // 前のものの終わりと、鍵の頭が1行につながっている。
+        let joined = format!(
+            "{dashes}END CERTIFICATE{dashes}{dashes}BEGIN PRIVATE KEY{dashes}\nMIIEvsecret\n{dashes}END PRIVATE KEY{dashes}\nafter"
+        );
+        let part = shown(&joined, None);
+        assert!(!part.lines.iter().any(|line| line.contains("secret")));
+        assert_eq!(part.lines[3], "after");
     }
 }

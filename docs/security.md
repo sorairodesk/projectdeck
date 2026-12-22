@@ -92,7 +92,7 @@ tailnet の中のブラウザからは、トークンを入れずに Tailscale �
 - オリジンを Track で共有するので、更新時刻（`Last-Modified`・`If-Modified-Since`）は中継しません。中身で決まる `ETag` だけで、前に受け取ったものを使えるか確かめます。
 - `Origin` が入口と違う要求と、`Origin` のない書き込み・WebSocket は断ります。
 - 企画の mod にこの入口のオリジンを書いても、UI pick の例外にはなりません。
-- アプリのページが言うソースの場所は信じません。Deck が見せるのは、その作業の worktree の、git が無視していないファイルだけです（`.env`・`node_modules`・`.git`・worktree の外・symlink の先は見せません）。中身は伏字にしてから Deck の画面にだけ出し、アプリのページには渡しません（`/v2/track-preview/source`。画面はまだありません）。
+- アプリのページが言うソースの場所は信じません。Deck が見せるのは、その作業の worktree の、git が無視していないファイルだけです（`.gitignore` に書いた `.env` や `node_modules`・`.git`・worktree の外・symlink の先は見せません。コミットしてある `.env` は、ほかのファイルと同じに見せます）。中身は伏字にしてから Deck の画面にだけ出し、アプリのページには渡しません（`/v2/track-preview/source`。画面はまだありません）。
 
 残る限り：
 

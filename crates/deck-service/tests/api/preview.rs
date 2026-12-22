@@ -545,6 +545,15 @@ async fn sources_are_found_only_among_the_files_of_the_worktree() {
         );
     }
     assert_eq!(open("logo.bin", 1).await.status(), StatusCode::CONFLICT);
+
+    // あとから作業が増えると、別の worktree を読む。どのセッションのものかで分かる。
+    assert_eq!(part.sessions, found.sessions);
+    let (newer, _) = place.add_worktree("two", T0 + 60).await;
+    std::fs::create_dir_all(newer.join("web/src")).unwrap();
+    std::fs::write(newer.join("web/src/App.tsx"), "other").unwrap();
+    let other: PreviewSource = read(open("web/src/App.tsx", 1).await).await;
+    assert_eq!(other.lines, ["other"]);
+    assert_ne!(other.sessions, part.sessions);
 }
 
 /// マージの衝突の途中では、git は1つのファイルを段ごとに並べる。2つ以上とは数えない。
