@@ -41,10 +41,13 @@ a.work-body:hover { text-decoration: none; }
 .relation-text { margin: 0 0 var(--space-2); overflow-wrap: anywhere; }
 
 /* 作業の詳細の「場所」（#488）。長いパスとブランチの名前は折り返して全部見せる */
-.place-list { margin: 0; padding: 0; list-style: none; display: grid; gap: var(--space-4); font-size: var(--text-sm); }
+.place-list { display: grid; gap: var(--space-4); font-size: var(--text-sm); }
 .place-list > li { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2) var(--space-3); min-width: 0; }
 .place-list > li > * { min-width: 0; overflow-wrap: anywhere; }
-.track-places > .hint { margin: 0; }
+.place-list code { font-family: var(--font-mono); }
+@media (pointer: coarse), (max-width: 759px) {
+  .place-link { display: inline-flex; align-items: center; min-height: var(--size-touch); }
+}
 
 /* Idea の保留と見送り（#163）。保留中のカードは寝かせているので題を薄くし、マウスで触れていない間は
    カード全体も薄くする（触れない端末では操作が出たままなので、全体は薄くしない）。見送りの確かめは赤で分ける */

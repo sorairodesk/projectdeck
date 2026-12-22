@@ -728,12 +728,21 @@ pub fn shows_places(column: Column) -> bool {
     matches!(column, Column::InProgress | Column::Preview | Column::Done)
 }
 
+/// 「場所」の欄を開いたときに、一覧を読み直すか（時刻は秒）。`found` は、最後の読み取りが通っていて、その
+/// Track の場所が一覧にあるか。作業中に worktree や PR は増えるので、見つかっていても1分で読み直す。
+/// 見つかっていないときと失敗したあとは、続けて開け閉めした分だけを省く。
+pub fn places_due(now: i64, tried_at: Option<i64>, found: bool) -> bool {
+    let fresh = if found { 60 } else { 5 };
+    // 端末の時計が戻ったとき（負になる）も読み直す。
+    tried_at.is_none_or(|at| !(0..fresh).contains(&(now - at)))
+}
+
 /// 作業の詳細の「場所」の欄（#488）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaceRows {
     pub worktrees: Vec<WorktreeRow>,
-    pub branches: Vec<PlaceLink>,
-    pub prs: Vec<PlaceLink>,
+    /// ブランチ、PR の順。
+    pub links: Vec<PlaceLink>,
 }
 
 /// worktree 1つの行。ブラウザからは開けないので、写して使う。
@@ -741,10 +750,8 @@ pub struct PlaceRows {
 pub struct WorktreeRow {
     pub host: String,
     pub path: String,
-    /// 端末に貼る行（[`cd_line`]）。片付いた worktree と、1行で書けないパスでは `None`。
+    /// 端末に貼る行（[`cd_line`]）。片付いた worktree と、1行で書けないパスでは `None` で、パスも写させない。
     pub cd: Option<String>,
-    /// パスを写せるか。片付いた worktree では写させない。
-    pub copyable: bool,
     /// 今の様子と、写せない理由。
     pub notes: Vec<String>,
 }
@@ -761,21 +768,19 @@ pub struct PlaceLink {
 pub fn track_place_rows(items: &[TrackPlaces], track: &str) -> Option<PlaceRows> {
     let places = items.iter().find(|places| places.track.0 == track)?;
     // ふつうは1つのリポジトリなので、2つ以上にまたがるときだけリポジトリの名前を添える。
-    let mut repos: Vec<&RepoRef> = places
+    let mut repos = places
         .branches
         .iter()
         .filter_map(|branch| branch.repo.as_ref())
-        .chain(places.prs.iter().map(|pr| &pr.repo))
-        .collect();
-    repos.sort();
-    repos.dedup();
-    let named = repos.len() > 1;
+        .chain(places.prs.iter().map(|pr| &pr.repo));
+    let first = repos.next();
+    let named = repos.any(|repo| Some(repo) != first);
     let prefix = |repo: Option<&RepoRef>| match repo {
         Some(repo) if named => format!("{}/{} ", repo.owner, repo.name),
         _ => String::new(),
     };
     let branches = places.branches.iter().map(|branch| {
-        let label = format!("{}{}", prefix(branch.repo.as_ref()), branch.name);
+        let label = format!("ブランチ {}{}", prefix(branch.repo.as_ref()), branch.name);
         match branch.push {
             BranchPush::Pushed => place_link(
                 label,
@@ -796,7 +801,7 @@ pub fn track_place_rows(items: &[TrackPlaces], track: &str) -> Option<PlaceRows>
         }
     });
     let prs = places.prs.iter().map(|pr| {
-        let mut label = format!("{}#{}", prefix(Some(&pr.repo)), pr.number.0);
+        let mut label = format!("PR {}#{}", prefix(Some(&pr.repo)), pr.number.0);
         if let Some(state) = pr.state {
             label.push_str(&format!("（{}）", pr_state_label(state)));
         }
@@ -805,8 +810,7 @@ pub fn track_place_rows(items: &[TrackPlaces], track: &str) -> Option<PlaceRows>
     });
     Some(PlaceRows {
         worktrees: places.worktrees.iter().map(worktree_row).collect(),
-        branches: branches.collect(),
-        prs: prs.collect(),
+        links: branches.chain(prs).collect(),
     })
 }
 
@@ -830,7 +834,7 @@ fn worktree_row(worktree: &TrackWorktree) -> WorktreeRow {
     let mut notes = Vec::new();
     match worktree.state {
         WorktreeState::Present if worktree.branch.is_none() => {
-            notes.push("ブランチの上にいない".to_owned());
+            notes.push("ブランチを選んでいない（detached HEAD）".to_owned());
         }
         WorktreeState::Present => {}
         WorktreeState::Removed => {
@@ -850,12 +854,17 @@ fn worktree_row(worktree: &TrackWorktree) -> WorktreeRow {
             None => "clone の本体".to_owned(),
         });
     }
-    let copyable = worktree.state != WorktreeState::Removed;
+    let mut cd = None;
+    if worktree.state != WorktreeState::Removed {
+        cd = cd_line(&host, &worktree.path);
+        if cd.is_none() {
+            notes.push("パスに改行などの特別な文字があるので、コピーできない".to_owned());
+        }
+    }
     WorktreeRow {
-        cd: copyable.then(|| cd_line(&host, &worktree.path)).flatten(),
+        cd,
         host,
         path: worktree.path.clone(),
-        copyable,
         notes,
     }
 }
@@ -2471,25 +2480,23 @@ mod tests {
                 host: "deck-server".into(),
                 path: "/w/issue-1".into(),
                 cd: Some(": deck-server; cd /w/issue-1".into()),
-                copyable: true,
                 notes: vec![],
             }]
         );
         assert_eq!(
-            rows.branches,
-            [PlaceLink {
-                label: "issue-1".into(),
-                href: Some("https://github.com/o/r/tree/issue-1".into()),
-                note: None,
-            }]
-        );
-        assert_eq!(
-            rows.prs,
-            [PlaceLink {
-                label: "#12（Open）".into(),
-                href: Some("https://github.com/o/r/pull/12".into()),
-                note: None,
-            }]
+            rows.links,
+            [
+                PlaceLink {
+                    label: "ブランチ issue-1".into(),
+                    href: Some("https://github.com/o/r/tree/issue-1".into()),
+                    note: None,
+                },
+                PlaceLink {
+                    label: "PR #12（Open）".into(),
+                    href: Some("https://github.com/o/r/pull/12".into()),
+                    note: None,
+                },
+            ]
         );
         // まだ worktree も PR もない Track は、一覧にない。
         assert_eq!(track_place_rows(&items, "none"), None);
@@ -2512,10 +2519,10 @@ mod tests {
         )];
         let rows = track_place_rows(&items, "t").unwrap();
         let gone = &rows.worktrees[0];
-        assert!(!gone.copyable);
         assert_eq!(gone.cd, None);
         assert_eq!(gone.notes, ["もう片付いていて、フォルダがない"]);
-        for link in rows.branches.iter().chain(&rows.prs) {
+        assert_eq!(rows.links.len(), 4);
+        for link in &rows.links {
             assert_eq!(link.href, None, "{}", link.label);
             assert!(link.note.is_some(), "{}", link.label);
         }
@@ -2534,7 +2541,7 @@ mod tests {
             serde_json::json!({ "worktrees": [remote, worktree("unread"), main, detached] }),
         )];
         let rows = track_place_rows(&items, "t").unwrap().worktrees;
-        assert!(rows.iter().all(|row| row.copyable));
+        assert!(rows.iter().all(|row| row.cd.is_some()));
         assert_eq!(rows[0].host, "自宅の PC");
         assert_eq!(rows[0].cd.as_deref(), Some(": '自宅の PC'; cd /w/issue-1"));
         assert_eq!(
@@ -2543,7 +2550,7 @@ mod tests {
         );
         assert_eq!(rows[1].notes, ["フォルダはあるが、worktree として読めない"]);
         assert_eq!(rows[2].notes, ["clone の本体（今のブランチは issue-1）"]);
-        assert_eq!(rows[3].notes, ["ブランチの上にいない"]);
+        assert_eq!(rows[3].notes, ["ブランチを選んでいない（detached HEAD）"]);
     }
 
     #[test]
@@ -2559,9 +2566,9 @@ mod tests {
             }),
         )];
         let rows = track_place_rows(&items, "t").unwrap();
-        assert_eq!(rows.branches[0].label, "o/a x");
-        assert_eq!(rows.prs[0].label, "o/b #3（Merged）");
-        assert_eq!(rows.prs[0].note, Some("ブランチは fork にある"));
+        assert_eq!(rows.links[0].label, "ブランチ o/a x");
+        assert_eq!(rows.links[1].label, "PR o/b #3（Merged）");
+        assert_eq!(rows.links[1].note, Some("ブランチは fork にある"));
     }
 
     #[test]
@@ -2572,6 +2579,33 @@ mod tests {
         );
         assert_eq!(cd_line("mac", "/w/a\nrm"), None);
         assert_eq!(cd_line("", "/w").as_deref(), Some(": ''; cd /w"));
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_one_line_is_not_copied_and_says_why() {
+        let mut broken = worktree("present");
+        broken["path"] = "/w/a\nrm".into();
+        let items = [places("t", serde_json::json!({ "worktrees": [broken] }))];
+        let row = &track_place_rows(&items, "t").unwrap().worktrees[0];
+        assert_eq!(row.cd, None);
+        assert_eq!(
+            row.notes,
+            ["パスに改行などの特別な文字があるので、コピーできない"]
+        );
+    }
+
+    #[test]
+    fn places_are_read_again_when_old_missing_or_failed() {
+        assert!(places_due(1000, None, false));
+        // 見つかっていれば1分は使い回す。
+        assert!(!places_due(1000, Some(1000), true));
+        assert!(!places_due(1059, Some(1000), true));
+        assert!(places_due(1060, Some(1000), true));
+        // まだ見つからない・失敗したあとは、すぐの開け閉めだけを省く。
+        assert!(!places_due(1004, Some(1000), false));
+        assert!(places_due(1005, Some(1000), false));
+        // 端末の時計が戻った。
+        assert!(places_due(900, Some(1000), true));
     }
 
     #[test]
