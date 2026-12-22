@@ -5746,7 +5746,8 @@ public struct OvernightUndo: Codable, Sendable, Equatable, Hashable {
 public struct OvernightSummary: Codable, Sendable, Equatable, Hashable {
 	/// まとめた夜。
 	public let night: OvernightSpan
-	/// 夜のあいだに開き、今も利用者の答えを待っている判断待ち。止まりとぶつかりの知らせは
+	/// 夜のあいだに開き、今も利用者の答えを待っている判断待ちと、前から開いていて、夜に期限が
+	/// 来ても推す案で進めずに待たせた質問。止まりとぶつかりの知らせは
 	/// `notices` に分ける。
 	public let waiting: [AttentionItem]
 	/// 夜のあいだに、おやすみモードで Deck が答えた判断待ち（`docs/overnight-mode.md` の表で「決める」

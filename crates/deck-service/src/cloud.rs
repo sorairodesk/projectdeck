@@ -304,11 +304,11 @@ fn answer(service: &Arc<Service>, request: &Value, kind: &Kind) -> Result<Value,
                 .mcp_usage
                 .called(kind.server(), name, &tools, &text, is_error);
             // 相手が送った文字（道具の名前、Track、失敗の文に入る引数）は、改行などで別の行を
-            // 装えないよう、制御文字を逃がして書く。
+            // 装えないよう、制御文字を逃がして書く。鍵らしい文字列は、呼び出しの記録と同じく伏せる（#829）。
             if is_error {
                 eprintln!(
                     "deck-service: クラウドの MCP: {name:?} {scope} 失敗（返却 約{tokens}トークン）: {}",
-                    text.escape_debug()
+                    crate::redact::redacted(&text).escape_debug()
                 );
             } else {
                 eprintln!(

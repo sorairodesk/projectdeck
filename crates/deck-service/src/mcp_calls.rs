@@ -322,7 +322,7 @@ fn shrink(value: &Value) -> Value {
                     } else {
                         shrink(value)
                     };
-                    (name.clone(), value)
+                    (redacted(name), value)
                 })
                 .collect(),
         ),
@@ -396,6 +396,9 @@ mod tests {
             "approval": secret,
             "choices": [secret],
             "nested": { "note": secret },
+            "env": { secret.as_str(): "x" },
+            // JSON を文字にした値では、改行が `\\n` の2文字になる。
+            "json": json!({ "command": format!("export A=1\n{secret}") }).to_string(),
         }));
         assert!(!summary.contains("ghp_"), "{summary}");
         assert!(summary.contains("[伏字: GitHub のトークン]"), "{summary}");
@@ -408,6 +411,18 @@ mod tests {
             McpCallServer::CloudAgent,
             None,
             "answer_attention",
+            Some(&error),
+        );
+        // 型の違う引数の失敗の文は、値を逃がして写す。
+        let error = format!(
+            "invalid type: string {:?}, expected",
+            format!("A\n{secret}")
+        );
+        record(
+            &calls,
+            McpCallServer::CloudAgent,
+            None,
+            "ask_user",
             Some(&error),
         );
         let text = std::fs::read_to_string(dir.path().join(MCP_CALLS_FILE)).unwrap();

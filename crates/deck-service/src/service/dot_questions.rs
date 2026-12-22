@@ -141,7 +141,7 @@ pub(crate) fn ask_impact_properties() -> Map<String, Value> {
         "high_impact".into(),
         json!({
             "type": "boolean",
-            "description": "どれかの案が次のどれかにかかわるなら true、どの案もかかわらないなら false と、はっきり書く：main（本番が追うブランチ）へのマージや本番への反映、費用（API・契約・購入）、権限・鍵・設定や公開範囲の変更、外への公開・送信。revert できるものや、迷うものも true。impacts に費用（「なし」のほか）か destinations を書いた質問は、false でも true と同じに扱う。戻せる（reversibility が instant・windowed）うえに false の質問だけ、利用者は Duet や Muse のチャットからも答えられ、利用者が寝ている間（おやすみモード）は Deck が recommended で答える。on_timeout: proceed も false のときだけ使える。true か省いた質問は、利用者が Deck の画面で答えるまで待つ",
+            "description": "どれかの案が次のどれかにかかわるなら true、どの案もかかわらないなら false と、はっきり書く：main（本番が追うブランチ）へのマージや本番への反映、費用（API・契約・購入）、権限・鍵・設定や公開範囲の変更、外への公開・送信。revert できるものや、迷うものも true。データや作業を消すなど、あとで戻せないことは、ここでなく reversibility: irreversible に書く。impacts に費用（「なし」のほか）か destinations を書いた質問は、false でも true と同じに扱う。戻せる（reversibility が instant・windowed）うえに false の質問だけ、利用者は Duet や Muse のチャットからも答えられ、利用者が寝ている間（おやすみモード）は Deck が recommended で答える。on_timeout: proceed も false のときだけ使える。true か省いた質問は、利用者が Deck の画面で答えるまで待つ",
         }),
     );
     properties.insert(
@@ -502,6 +502,12 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &str) -> Result<As
     if on_timeout == TimeoutDefault::Proceed && high_impact != Some(false) {
         return Err(invalid(
             "on_timeout: proceed は high_impact: false（どの案も、main へのマージや本番への反映・費用・権限・外への公開や送信にかかわらない）と付けた問いにだけ使える。かかわるか迷うなら hold（待つ）か cancel（やめる）にする",
+        ));
+    }
+    // 戻せるか分からない判断（データの削除など）も、期限で推す案に進めない。夜の線と同じ（#829）。
+    if on_timeout == TimeoutDefault::Proceed && reversal.is_none() {
+        return Err(invalid(
+            "on_timeout: proceed は、戻せると付けた問い（reversibility: instant か windowed）にだけ使える。戻せるか分からないなら hold（待つ）か cancel（やめる）にする",
         ));
     }
     // 期限で進めたあと、利用者が気づく前に戻せなくなる判断も、推す案に進めない（#844）。

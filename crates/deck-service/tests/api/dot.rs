@@ -1041,6 +1041,7 @@ async fn an_unanswered_ask_proceeds_with_the_recommended_option_once() {
     let arguments = serde_json::json!({
         "question": "どちらの案で進めますか", "options": ["A 案", "B 案"], "recommended": 1,
         "deadline_minutes": 1, "on_timeout": "proceed", "high_impact": false,
+        "reversibility": "instant",
     });
     let id = asked_id(&written(&app, "ask_user", arguments).await);
     h.advance(30);
@@ -1162,6 +1163,7 @@ async fn a_human_answer_before_the_deadline_wins() {
     let arguments = serde_json::json!({
         "question": "どちら？", "options": ["A", "B"], "recommended": 1,
         "deadline_minutes": 1, "on_timeout": "proceed", "high_impact": false,
+        "reversibility": "instant",
     });
     let id = asked_id(&written(&app, "ask_user", arguments).await);
     let pick = AttentionAnswer::Choice(ChoiceAnswer {
@@ -1336,6 +1338,7 @@ async fn asking_again_with_another_timeout_replaces_the_old_ask() {
         serde_json::json!({
             "question": "どちらの案で進めますか", "options": ["A 案", "B 案"], "recommended": 1,
             "deadline_minutes": minutes, "on_timeout": on_timeout, "high_impact": false,
+            "reversibility": "instant",
         })
     };
     let proceed = written(&app, "ask_user", ask("proceed", 2)).await;
@@ -5428,4 +5431,56 @@ async fn a_deadline_applied_late_or_at_night_waits_when_the_undo_window_is_short
     assert!(open_ids(&h).await.contains(&id), "夜のあいだ");
     h.advance(8 * 60 * 60);
     assert!(open_ids(&h).await.contains(&id), "夜のあと");
+}
+
+/// 戻せるかの印がない質問は、夜の線と同じく、期限でも進めない。開くときに断り、前の版で開いたものは待つ
+/// （#829）。
+#[tokio::test]
+async fn an_ask_without_a_reversibility_mark_never_proceeds_by_its_deadline() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let ask = serde_json::json!({
+        "question": "古い作業フォルダを消しますか", "options": ["消す", "残す"], "recommended": 0,
+        "high_impact": false, "deadline_minutes": 1, "on_timeout": "proceed",
+    });
+    let (is_error, refused) = tool(&app, "project-p", "ask_user", ask).await;
+    assert!(is_error && refused.contains("reversibility"), "{refused}");
+
+    let mut old = attention("dot-ask:project-p:old", AttentionKind::Decision);
+    old.options = vec!["消す".into(), "残す".into()];
+    old.recommended = Some(0);
+    old.high_impact = Some(false);
+    old.on_timeout = TimeoutDefault::Proceed;
+    old.deadline = Some(at(h.clock.now().unix_secs() + 60));
+    let mut marked = old.clone();
+    marked.id = AttentionId("dot-ask:project-p:marked".into());
+    marked.risk = Some(RiskTier::ReversibleWrite);
+    let (old_id, marked_id) = (old.id.clone(), marked.id.clone());
+    h.emit(vec![
+        DeckEvent::AttentionOpened(old),
+        DeckEvent::AttentionOpened(marked),
+    ]);
+    h.advance(60);
+    let open = open_ids(&h).await;
+    assert!(open.contains(&old_id), "{open:?}");
+    assert!(!open.contains(&marked_id), "{open:?}");
+}
+
+/// 夜の前に開き、夜のあいだに期限が来ても待たせた質問は、朝のまとめの「待っている」に入る。
+#[tokio::test]
+async fn a_proceed_held_at_night_is_in_the_morning_summary() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let held = asked_id(&written(&app, "ask_user", proceeding_ask(60, 6 * 60)).await);
+    let mut hold = proceeding_ask(60, 7 * 60);
+    hold["on_timeout"] = "hold".into();
+    let hold = asked_id(&written(&app, "ask_user", hold).await);
+    h.advance(60);
+    let night = SetOvernightRequest {
+        on: true,
+        until: Some(at(h.clock.now().unix_secs() + 8 * 3600)),
+    };
+    h.service.set_overnight(night).unwrap();
+    h.advance(8 * 3600 + 60);
+    let waiting = h.service.overnight_summary().unwrap().waiting;
+    assert!(waiting.iter().any(|a| a.id == held), "{waiting:?}");
+    assert!(!waiting.iter().any(|a| a.id == hold), "{waiting:?}");
 }

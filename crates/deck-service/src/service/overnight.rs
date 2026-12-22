@@ -219,7 +219,11 @@ impl Service {
                 decided.push(item.clone());
                 continue;
             }
-            if !night.contains(item.created_at) {
+            // 前から開いていて、夜のあいだに期限が来たのに、推す案で進めずに待たせたもの（#829・#844）。頼んだ
+            // bot は進むつもりでいるので、朝に知らせる。
+            let held = item.on_timeout == TimeoutDefault::Proceed
+                && item.deadline.is_some_and(|at| night.contains(at));
+            if !night.contains(item.created_at) && !held {
                 continue;
             }
             match is_notice(item) {

@@ -55,13 +55,16 @@ impl Service {
                 continue;
             }
             // 前の答えで状態が変わったり、時間がたったりするので、答える直前にもう一度全部を読み直して
-            // 決め直す。見回りの途中で夜が終わったら、そこでやめる。質問の中身が変わっていたら答えず、
-            // 次の見回りで見る。
+            // 決め直す。見回りの途中で夜が終わったら、そこでやめる。もう開いていなければ答えない。
             let Some(look) = self.look_overnight() else {
                 return;
             };
-            let unchanged = look.state.open_attention.iter().find(|now| *now == item);
-            let Some(answer) = unchanged.and_then(|item| look.answer_to(item)) else {
+            let still = look
+                .state
+                .open_attention
+                .iter()
+                .find(|now| now.id == item.id);
+            let Some(answer) = still.and_then(|item| look.answer_to(item)) else {
                 continue;
             };
             let now = look.now;

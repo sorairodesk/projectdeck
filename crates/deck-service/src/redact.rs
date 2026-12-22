@@ -244,8 +244,8 @@ fn token_ranges_by_index(text: &str) -> Vec<(Range<usize>, usize)> {
     let mut ranges = Vec::new();
     for (index, secret) in SECRETS.iter().enumerate() {
         for (at, _) in text.match_indices(secret.prefix) {
-            let before = text[..at].chars().next_back();
-            if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            let before = &text[..at];
+            if before.ends_with(|c: char| c.is_ascii_alphanumeric()) && !after_escape(before) {
                 continue;
             }
             let start = at + secret.prefix.len();
@@ -260,6 +260,21 @@ fn token_ranges_by_index(text: &str) -> Vec<(Range<usize>, usize)> {
         }
     }
     ranges
+}
+
+/// `before` の終わりが、文字で書いた改行などの逃がし（`\n`・`\r`・`\t`・`\u000a`）か。JSON を文字にした値や、
+/// 型の違う引数の失敗の文では、改行がこの形になる。続く文字は、語の途中ではなく頭（#829）。
+fn after_escape(before: &str) -> bool {
+    if ["\\n", "\\r", "\\t"].iter().any(|e| before.ends_with(e)) {
+        return true;
+    }
+    let Some(at) = before.len().checked_sub(6) else {
+        return false;
+    };
+    before.as_bytes()[at..].starts_with(b"\\u")
+        && before.as_bytes()[at + 2..]
+            .iter()
+            .all(u8::is_ascii_hexdigit)
 }
 
 // ---- 個人情報の形 ----
@@ -1513,6 +1528,20 @@ mod tests {
             "{KEY_DASHES}{KEY_END_WORD} RSA {KEY_KIND}{KEY_DASHES}"
         ));
         lines.join("\n")
+    }
+
+    /// 文字で書いた改行の直後は語の頭とみなす。語の途中にある形は、今までどおり伏せない。
+    #[test]
+    fn a_token_after_an_escaped_newline_is_hidden() {
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        for before in ["A\\n", "A\\r\\n", "\\t", "\\u000a", "あ\\u000A"] {
+            let hidden = redacted(&format!("{before}{token}"));
+            assert_eq!(hidden, format!("{before}[伏字: GitHub のトークン]"));
+        }
+        for before in ["n", "A", "u000a", "\\x"] {
+            let text = format!("{before}{token}");
+            assert_eq!(redacted(&text), text);
+        }
     }
 
     #[test]

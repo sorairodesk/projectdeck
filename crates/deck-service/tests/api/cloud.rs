@@ -1314,7 +1314,7 @@ async fn cloud_asks_carry_a_deadline_and_a_premise_and_replace_only_their_own() 
         serde_json::json!({
             "track": track, "question": "この PR を merge しますか", "options": ["はい", "いいえ"],
             "recommended": 0, "deadline_minutes": 30, "on_timeout": "proceed", "premise": premise,
-            "high_impact": false,
+            "high_impact": false, "reversibility": "instant",
         })
     };
     let first = ask(question(&tracks[0], "pr/1=aaa")).await;
