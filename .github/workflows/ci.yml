@@ -185,7 +185,11 @@ jobs:
       - name: 依存の脆弱性チェック
         run: cargo audit --file Cargo.lock
 
+  # PR では回さない。unit-tests と同じ試験をもう一度回して lcov を成果物に置くだけで、合否は決めない。
+  # PR のたびに回すと、CI の実行時間の約15%を使い、ほかの検査の順番待ちが延びた（2026-12-22 に数えた）。
+  # develop・main への push と、定期・手動の実行（auto-update が develop で起動するものを含む）で回す。
   coverage:
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
