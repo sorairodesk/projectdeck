@@ -4,8 +4,8 @@
 //! （docs/worktree-hooks.md の「プレビュー（dev server）」）。始める要求はポートが開くのを待たずに返すので、
 //! 開いたかは [`PREVIEW_PATH`] を読み直して見る（[`PreviewState::Starting`] から [`PreviewState::Running`] へ）。
 //!
-//! dev server のポートと URL は返さない（Deck の外から dev server へ直接つなぐ道を作らない。見る入口は次の
-//! 段の proxy で足す）。Swift には書き出さず（typeshare なし）、[`crate::Route`] にも入れない。
+//! dev server のポートと URL は返さない（Deck の外から dev server へ直接つなぐ道を作らない）。見るときは、
+//! [`PREVIEW_OPEN_PATH`] で、Deck を通す入口の URL を取る。Swift には書き出さず（typeshare なし）、[`crate::Route`] にも入れない。
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,9 @@ pub const PREVIEW_STOP_PATH: &str = "/v2/track-preview/stop";
 pub const PREVIEW_TOUCH_PATH: &str = "/v2/track-preview/touch";
 /// 出力の最後（`GET`、問い合わせは [`PreviewQuery`]、応答は [`TrackPreviewLog`]）。止まったあとも読める。
 pub const PREVIEW_LOG_PATH: &str = "/v2/track-preview/log";
+/// 見る入口の URL を取る（`POST`、本文は [`PreviewRequest`]、応答は [`PreviewOpening`]）。動いているか
+/// 始めている途中で、入口が待ち受けているとき（[`TrackPreview::viewable`]）だけ取れる。
+pub const PREVIEW_OPEN_PATH: &str = "/v2/track-preview/open";
 
 /// 返す出力の長さの上限（バイト。伏字にしたあと）。
 pub const PREVIEW_LOG_MAX_BYTES: usize = 16 * 1024;
@@ -78,6 +81,24 @@ pub struct TrackPreview {
     /// とき（Deck を起こし直したあとなど）は省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// 今、Deck を通して見られるか（[`PREVIEW_OPEN_PATH`]）。Deck に入口の設定がなければ、いつも `false`。
+    #[serde(default)]
+    pub viewable: bool,
+}
+
+/// 見る入口（[`PREVIEW_OPEN_PATH`]）。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PreviewOpening {
+    /// 開く URL。1回だけ使える切符が入っているので、記録や画面の文に出さない。
+    pub url: String,
+    /// 切符を使えるまでの秒数。
+    pub expires_secs: u64,
+}
+
+impl std::fmt::Debug for PreviewOpening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PreviewOpening(…)")
+    }
 }
 
 /// プレビューの出力の最後。鍵らしい文字列と個人情報の形は伏字にしてある。
