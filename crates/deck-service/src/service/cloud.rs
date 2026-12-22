@@ -1115,7 +1115,7 @@ impl Service {
         }
         let now = self.clock.now();
         let track = &scoped.track;
-        let ask = parse_ask(&input, now, &format!("クラウド {}", track.id.0))?;
+        let ask = parse_ask(&input, now, &self.cloud_track_asker(&track.id))?;
         let note = ask_note(&ask);
         let prefix = format!("{CLOUD_ASK_PREFIX}{}:", track.id.0);
         // 判断待ちには Track の名前を頭に付けて保存するので、同じ問いかは、頭を付ける前の文を別に

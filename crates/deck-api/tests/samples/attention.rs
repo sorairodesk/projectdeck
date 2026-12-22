@@ -394,6 +394,7 @@ fn stats() -> AttentionStats {
             answered_today: 7,
             day_start: at("2026-11-30T15:00:00Z"),
         }),
+        material: None,
     }
 }
 

@@ -10,7 +10,8 @@
 //! 立てる（承認率95%超は形骸化の合図）。設定は変えず、変えるかは利用者が決める。
 //!
 //! あわせて、判断パケットの機械チェック（#226、`packets`）で材料が欠けていた割合と、注意の予算（#272、
-//! `budget`）：いま開いている数・いちばん古い待ち・今日答えた数を数える。
+//! `budget`）：いま開いている数・いちばん古い待ち・今日答えた数を数える。答えたあとに付いた「材料が
+//! 足りなかった」の割合と出し手ごとの数（`material`）は、[`super::attention_feedback`] が数える。
 
 use super::*;
 
@@ -247,7 +248,16 @@ pub(crate) fn count(
             .collect(),
         packets: packet_stats(items),
         budget: None,
+        material: None,
     }
+}
+
+/// 閉じた判断待ち（閉じたのが新しい順に `limit` 件まで読んだもの）が、漏れなくそろっている始まり。
+/// 上限に届いていなければ全部あるので `None`。
+fn counted_from(closed: &[AttentionItem], limit: u32) -> Option<Timestamp> {
+    (closed.len() >= limit as usize)
+        .then(|| closed.iter().filter_map(|item| item.resolved_at).min())
+        .flatten()
 }
 
 impl Service {
@@ -272,7 +282,8 @@ impl Service {
             .filter(|s| matches!(s.role, Some(SessionRole::Chat | SessionRole::Coordinator)))
             .map(|s| s.id.clone())
             .collect();
-        let mut items = state.open_attention;
+        let counted_from = counted_from(&human, STATS_CLOSED_LIMIT);
+        let mut items = state.open_attention.clone();
         items.extend(human);
         items.extend(auto);
         items.retain(|a| a.session.as_ref().is_none_or(|id| !hidden.contains(id)));
@@ -287,6 +298,7 @@ impl Service {
         let now = self.clock.now();
         let mut stats = count(&items, in_tiers, closed_counted, now);
         stats.budget = Some(budget(&items, now, day_start(now, utc_offset_secs)));
+        stats.material = self.count_material(&items, counted_from, &state);
         Ok(stats)
     }
 }

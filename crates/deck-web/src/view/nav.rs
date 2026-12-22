@@ -89,7 +89,7 @@ fn in_tab_bar(tab: Tab) -> bool {
     )
 }
 
-/// 数の印。押すと1件を直接開く（#482）。`which` はどの1件か。リンクの中にリンクは置けないので、行き先のリンクの隣に
+/// 数の印。押すと1件を直接開く（#482）。`which` はどの1件か（「1件」の前に付ける言葉）。リンクの中にリンクは置けないので、行き先のリンクの隣に
 /// 置いて重ねる。
 fn jump_badge(
     jump: Jump,
@@ -100,7 +100,7 @@ fn jump_badge(
 ) -> impl IntoView {
     // 数や行き先が変わっても要素は作り直さず、置いた焦点を落とさない。
     let count = move || jump.with(|j| j.as_ref().map_or(0, |(n, _)| *n));
-    let label = move || format!("{what} {} 件。{which}の1件を開く", count());
+    let label = move || format!("{what} {} 件。{which}1件を開く", count());
     view! {
         <Show when=move || jump.with(Option::is_some)>
             <a
@@ -283,7 +283,7 @@ pub fn DeckNav(shared: Shared, page: Signal<Page>) -> impl IntoView {
             <SectionHead fold=entries_fold name="入口" key="entries" href=None />
             <div class="nav-section" class:folded=move || entries_fold.on.get()>
             {link(Tab::Attention, "attention", route::ATTENTION_HREF, inbox_icon().into_any(), "判断待ち", None,
-                Some(jump_badge(waiting, "判断待ち", "いちばん上", "attention", "nav-count").into_any()))}
+                Some(jump_badge(waiting, "判断待ち", "いちばん上の", "attention", "nav-count").into_any()))}
             {link(Tab::Ideas, "ideas", route::IDEAS_HREF, bulb_icon().into_any(), "Idea", None, None)}
             {link(Tab::Timeline, "timeline", route::TIMELINE_HREF, pulse_icon().into_any(), "全体の流れ", None, None)}
             {link(Tab::Agents, "agents", route::AGENTS_HREF, bot_icon().into_any(), "Agent",
@@ -577,7 +577,7 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
             {item(Tab::Deck, "deck", route::HOME_HREF, grid_icon().into_any(), "Deck",
                 Some((move || bots_fresh.get().then(|| view! { <NewDot /> })).into_any()), None)}
             {item(Tab::Attention, "attention", route::ATTENTION_HREF, inbox_icon().into_any(), "判断待ち", None,
-                Some(jump_badge(waiting, "判断待ち", "いちばん上", "attention", "tab-count").into_any()))}
+                Some(jump_badge(waiting, "判断待ち", "いちばん上の", "attention", "tab-count").into_any()))}
             {item(Tab::Ideas, "ideas", route::IDEAS_HREF, bulb_icon().into_any(), "Idea", None, None)}
             {item(Tab::Timeline, "timeline", route::TIMELINE_HREF, pulse_icon().into_any(), "全体の流れ", None, None)}
             {item(Tab::Agents, "agents", route::AGENTS_HREF, bot_icon().into_any(), "Agent",

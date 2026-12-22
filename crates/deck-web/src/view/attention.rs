@@ -4,10 +4,12 @@
 //! 「あとで見る」でスヌーズしたものは一覧から外し、下の畳んだ「あとで見る (n)」にまとめる（[`crate::snooze`]）。
 //! 開いて中身が画面に出た1件は「見た」とサービスへ知らせる（[`watch_seen`]、#237・#254）。
 //! 矢印・A・R・Enter・Esc で次々に答えられる（[`keys`]、#383）。
+//! 答えたあとは「材料が足りなかった」を付けられる（[`feedback`]、#226）。
 //! 一覧の続きに、終わって未読・動いている・待機のセッションを並べ、上から順に片付けられるようにする（[`AttentionRest`]、#482）。
 //! 似た判断待ちは組にして並べ、切り替えを入れたときだけ同じ答えを組のほかへも送る（[`forward`]、#270）。
 
 mod decision_band;
+mod feedback;
 mod forward;
 mod keys;
 
@@ -55,6 +57,7 @@ const JUMP: &str = r#"[data-ui="nav-jump"][data-ui-key="attention"]"#;
 const MAX_CONTEXT_MEDIA: usize = 4;
 
 pub(super) use decision_band::{AttentionBudgetLine, DecisionBand};
+pub(super) use feedback::MaterialMarkButton;
 pub(super) use forward::answered;
 pub(super) use keys::{Keys, Move, focus_row, has_draft, press};
 
@@ -1145,12 +1148,14 @@ fn ResolvedList(shared: Shared) -> impl IntoView {
                 .await
                 .map(|list| list.items)
                 .map_err(|failure| failure.to_string());
+            feedback::load().await;
             // 取っている間に未回答へ切り替えることがある。
             fetched.try_set(Some(result));
         });
     });
 
     view! {
+        <feedback::MaterialSummary />
         {move || match fetched.get() {
             None => view! { <p class="weak">"読み込み中…"</p> }.into_any(),
             Some(Err(message)) => view! { <p class="notice notice-error" role="alert">{message}</p> }.into_any(),
@@ -1202,6 +1207,7 @@ fn ResolvedRow(entry: Entry) -> impl IntoView {
                     <span>{text}</span>
                 </p>
             })}
+            {feedback::row_button(&item.id)}
         </li>
     }
 }

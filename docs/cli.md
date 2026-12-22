@@ -60,7 +60,7 @@ deck-cli attention answer --id <ID> --text "来週にする"      # 文で答え
 deck-cli attention answer --id <ID> --allow once            # 権限の確認を許可（always は、このセッションでは以後も）
 deck-cli attention answer --id <ID> --deny "本番には触らない" # 権限の確認を拒否
 deck-cli attention answer --id <ID> --dismiss ""            # 答えずに閉じる（権限の確認には使えない）
-deck-cli attention stats [--utc-offset +09:00]              # 注意の予算と材料不足の割合
+deck-cli attention stats [--utc-offset +09:00]              # 注意の予算と材料不足の割合・出し手ごとの材料の質
 deck-cli attention calibration [--weeks 8] [--project <企画のID>]  # 答え合わせの的中率と取りこぼし率を週ごとに
 deck-cli attention limits                                   # 企画ごとの上限と1日の目安、いま止めている企画
 deck-cli attention limits set --project <企画のID> --limit 5 --daily 8  # 上限と目安を決める
@@ -68,7 +68,7 @@ deck-cli attention limits set --project <企画のID> --clear  # 設定を消し
 ```
 
 - 答えは `--choice`・`--text`・`--allow`・`--deny`・`--dismiss` のどれか1つです。送る前に状態を取り直し、もう閉じた判断待ちには送りません。
-- `attention stats` は `GET /v2/attention-stats` を読みます。開いている数・いちばん古い待ち・今日答えた数（[注意の予算](observability.md#判断待ちが多いときの止め272②)）と、材料不足の割合（[判断待ちと答え方](attention.md)）です。「今日」の区切りは `--utc-offset` で決め、省くとこの機械の時差（`date +%z`）を使います。
+- `attention stats` は `GET /v2/attention-stats` を読みます。開いている数・いちばん古い待ち・今日答えた数（[注意の予算](observability.md#判断待ちが多いときの止め272②)）と、材料不足の割合（[判断待ちと答え方](attention.md)）、出し手ごとの材料の質（[答えたあとの「材料が足りなかった」](attention.md#答えたあとの材料が足りなかった226)）です。「今日」の区切りは `--utc-offset` で決め、省くとこの機械の時差（`date +%z`）を使います。
 - `attention calibration` は `GET /v2/calibration-stats`（#216②）を読みます。直近の週ごと（既定は4週）と企画ごとに、採用と見送りの当たり・外れ・答えなし・待ちと、的中率・取りこぼし率を出します。数え方は[答え合わせの集計](attention.md#答え合わせの集計216②)です。`--json` は API の型をそのまま出します。
 - `attention limits` は `GET /v2/attention-limits`（#272）を読みます。企画ごとの上限（開いている判断待ちがこの数以上なら、新しい作業の始まりを止める。設定のない企画は既定の 10）と1日の目安（今は表示と記録だけ）、いま上限に届いて止めている企画です。
 - `attention limits set` は `POST /v2/attention-limits` に送ります。`--limit` を省くと上限は既定、`--daily` を省くと目安なしで、どちらも 1 以上です。両方を省くと設定が消えるので、うっかり消さないよう、消すときは `--clear` を付けます。ほかの書き込みと同じく `--key` で送り直せます。
@@ -329,7 +329,7 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 |---|---|---|
 | `attention list` | `AttentionItem` の配列（`schema/api/AttentionItem.schema.json`） | `id`・`kind`・`status`・`ask`・`options`・`recommended`・`created_at`・`deadline`・`risk` |
 | `attention answer` | 答えたあとの `AttentionItem` | 同上（`answer`・`resolved_at` が入る） |
-| `attention stats` | `AttentionStats`（`schema/api/AttentionStats.schema.json`） | `budget`・`tiers`・`kinds`・`packets`・`closed_counted`・`generated_at` |
+| `attention stats` | `AttentionStats`（`schema/api/AttentionStats.schema.json`） | `budget`・`tiers`・`kinds`・`packets`・`material`・`closed_counted`・`generated_at` |
 | `attention limits`・`attention limits set` | `AttentionLimits` | `default_hold_limit`・`limits`（`project`・`hold_limit`・`daily_target`・`updated_at`）・`held`（`project`・`open`・`limit`・`since`） |
 | `track list` | `TrackCard` の配列 | `track`・`open_attention`・`pr`・`lane_lock`・`sessions`・`display` |
 | `track show` | `TrackCard` 1つ | 同上 |

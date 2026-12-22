@@ -103,6 +103,8 @@ pub(crate) struct DecisionPacks {
     /// `None` なら残さない。
     file: Option<PathBuf>,
     written: HashSet<AttentionId>,
+    /// `written` のうち、おやすみモードの夜に Deck が答えたもの。人の判断と分けて数えるのに使う（#226）。
+    overnight: HashSet<AttentionId>,
     /// 利用者・おやすみモードが答えている最中の判断待ち（閉じた出来事が、その答えのあいだに届く）。
     deciding: HashMap<AttentionId, DecidedBy>,
     /// `deciding` のうち、窓口のエージェントが届けているもの（#791）。
@@ -112,12 +114,13 @@ pub(crate) struct DecisionPacks {
 impl DecisionPacks {
     /// 残したファイルを読み、書いた判断待ちを覚える。読めない行は飛ばす。
     pub(crate) fn open(file: PathBuf) -> Self {
-        let written = std::fs::read_to_string(&file)
+        let (written, overnight) = std::fs::read_to_string(&file)
             .map(|text| ids_of(&text))
             .unwrap_or_default();
         Self {
             file: Some(file),
             written,
+            overnight,
             deciding: HashMap::new(),
             vias: HashMap::new(),
         }
@@ -131,6 +134,11 @@ impl DecisionPacks {
     /// 旧控え（JSONL）に書いた判断待ちか。
     pub(crate) fn has_receipt(&self, id: &AttentionId) -> bool {
         self.written.contains(id)
+    }
+
+    /// おやすみモードの夜に Deck が答えた判断待ち。
+    pub(crate) fn overnight(&self) -> &HashSet<AttentionId> {
+        &self.overnight
     }
 
     /// 書いた控えの数（試験用）。
@@ -150,6 +158,9 @@ impl DecisionPacks {
             let line = serde_json::to_string(&pack).map_err(std::io::Error::other)?;
             lines.push_str(&line);
             lines.push('\n');
+            if pack.decided_by == DecidedBy::Overnight {
+                self.overnight.insert(pack.id.clone());
+            }
             self.written.insert(pack.id);
             count += 1;
         }
@@ -202,15 +213,25 @@ impl DecisionPacks {
     }
 }
 
-fn ids_of(text: &str) -> HashSet<AttentionId> {
+/// 書いた判断待ちと、そのうちおやすみモードの夜に Deck が答えたもの。
+fn ids_of(text: &str) -> (HashSet<AttentionId>, HashSet<AttentionId>) {
     #[derive(Deserialize)]
-    struct Id {
+    struct Line {
         id: AttentionId,
+        /// 知らない値の行も、書いた判断待ちには数える。
+        #[serde(default)]
+        decided_by: serde_json::Value,
     }
-    text.lines()
-        .filter_map(|line| serde_json::from_str::<Id>(line).ok())
-        .map(|line| line.id)
-        .collect()
+    let lines: Vec<Line> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let overnight = lines
+        .iter()
+        .filter(|line| line.decided_by == "overnight")
+        .map(|line| line.id.clone())
+        .collect();
+    (lines.into_iter().map(|line| line.id).collect(), overnight)
 }
 
 /// 閉じた判断待ちを、だれが決めたか。控えを残さないものは `None`。
@@ -477,5 +498,28 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], first, "前の行はそのまま");
         assert_eq!(lines[1].decided_by, DecidedBy::Timeout);
+    }
+
+    #[test]
+    fn what_was_decided_at_night_is_known_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(DECISION_PACKS_FILE);
+        let state = StoredState::default();
+        let mut packs = DecisionPacks::open(file.clone());
+        packs
+            .write(vec![
+                pack(&state, closed("day"), 1, DecidedBy::User),
+                pack(&state, closed("night"), 2, DecidedBy::Overnight),
+            ])
+            .unwrap();
+        let night = HashSet::from([AttentionId("night".into())]);
+        assert_eq!(packs.overnight(), &night);
+        // 決めた人の分からない行も、書いた判断待ちには数える。
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str("{\"id\":\"old\"}\n");
+        std::fs::write(&file, text).unwrap();
+        let reopened = DecisionPacks::open(file);
+        assert_eq!(reopened.overnight(), &night);
+        assert_eq!(reopened.written(), 3);
     }
 }

@@ -36,6 +36,7 @@ mod activity;
 mod attachments;
 mod attention;
 mod attention_digest;
+mod attention_feedback;
 mod attention_groups;
 mod attention_seen;
 mod attention_stale;
@@ -278,6 +279,8 @@ pub struct Service {
     pressure_enforcement_connected: AtomicBool,
     /// 判断待ちを見た時刻と、数えた人の時間（#237・#254、`attention_seen.rs`）。持ったままほかのロックは取らない。
     attention_seen: Mutex<attention_seen::AttentionSeenLog>,
+    /// 「材料が足りなかった」の印と差し戻しの記録（#226、`attention_feedback.rs`）。持ったままほかのロックは取らない。
+    attention_feedback: Mutex<attention_feedback::AttentionFeedback>,
     /// まとめて送った答えと、答えの食い違いの記録（#270、`attention_groups.rs`）。持ったままほかのロックは取らない。
     attention_groups: Mutex<attention_groups::AttentionGroups>,
     /// 期限の前の知らせを送った判断待ち（#268）。
@@ -947,6 +950,10 @@ impl Service {
             )),
             measurements: Mutex::new(measurement::Measurements::open(
                 data_dir.join(measurement::MEASUREMENT_FILE),
+            )),
+            attention_feedback: Mutex::new(attention_feedback::AttentionFeedback::open(
+                data_dir.join(attention_feedback::ATTENTION_FEEDBACK_FILE),
+                started,
             )),
             idea_judgments: Mutex::new(idea_judgments::IdeaJudgments::open(
                 data_dir.join(idea_judgments::IDEA_JUDGMENTS_FILE),
