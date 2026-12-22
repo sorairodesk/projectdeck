@@ -22,14 +22,19 @@ fn git_init(dir: &Path) {
     assert!(status.success());
 }
 
-/// 帯の最初のポートで、今だれも使っていないもの。
+/// 帯の最初のポートで、今だれも使っていないもの。同時に走る別の試験のプロセスとも重ならないように、帯ごとの
+/// ファイルの鍵を、プロセスが終わるまで持つ（`src/workspace/preview.rs` の試験も同じ）。
 fn free_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let start = (std::process::id() % 500) as u16 + 500;
+    let locks = std::env::temp_dir().join("deck-preview-test-ports");
+    std::fs::create_dir_all(&locks).unwrap();
+    let start = (std::process::id() % 1000) as u16;
     loop {
         let index = (start + NEXT.fetch_add(1, Ordering::SeqCst)) % 1000;
         let port = 10_000 + index * 10;
-        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+        let held = std::fs::File::create(locks.join(port.to_string())).unwrap();
+        if held.try_lock().is_ok() && TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            std::mem::forget(held);
             return port;
         }
     }
@@ -191,10 +196,11 @@ async fn a_preview_is_started_watched_and_stopped_by_its_track() {
     assert_eq!(started.state, PreviewState::Starting);
     let group = place.group();
     // 始めている途中でも、動いてからでも、もう一度始めて2つ目は起こさない。
-    assert_eq!(
+    assert_ne!(
         place.write(PREVIEW_START_PATH).await.state,
-        PreviewState::Starting
+        PreviewState::Stopped
     );
+    assert_eq!(place.group(), group);
     place.until(PreviewState::Running).await;
     assert!(open(place.port));
     assert_eq!(
@@ -344,6 +350,25 @@ async fn the_running_worktree_is_the_one_shown() {
     assert!(open(port) && !open(place.port));
     place.write(PREVIEW_STOP_PATH).await;
     assert!(!open(port));
+}
+
+/// 新しい worktree が増えたあとに前のものが失敗しても、失敗したわけと出力は、始めたほうのものを見せる。
+/// 承認は、次に始めるほうのもの。
+#[tokio::test]
+async fn a_failure_is_shown_even_after_a_newer_worktree_appears() {
+    let place = Place::new().await;
+    place.declare(
+        &place.dir,
+        "echo こわれた; while [ ! -e stop ]; do sleep 0.05; done; exit 3",
+    );
+    place.approve(&place.dir);
+    place.write(PREVIEW_START_PATH).await;
+    place.add_worktree("two", T0 + 60).await;
+    std::fs::write(place.dir.join("stop"), "").unwrap();
+    let failed = place.until(PreviewState::Failed).await;
+    assert!(failed.reason.is_some());
+    assert_eq!(failed.approval, PreviewApproval::Missing);
+    assert!(place.log().await.text.contains("こわれた"));
 }
 
 /// Deck が止まるときは、その Deck が始めた dev server を残さない（始めている途中のものも）。ほかの Deck の

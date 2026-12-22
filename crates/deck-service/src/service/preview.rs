@@ -3,8 +3,8 @@
 //! 確かめ、状態と出力を画面に返せる形にする。
 //!
 //! - worktree は、Track（か、つないだ Issue）に紐づいた作業用のセッションの作業フォルダ。使えるのは変更
-//!   （diff）と同じ、サービスの PC の、Deck の置き場所の中のものだけ（[`Service::work_dir`]）。複数あれば、
-//!   プレビューが動いているもの、終わっていないセッションのもの、新しいもの、の順に選ぶ。
+//!   （diff）と同じ、サービスの PC の、Deck の置き場所の中のものだけ（[`Service::work_dir`]）。複数あれば
+//!   [`Dirs`] のとおりに選ぶ。
 //! - 始める要求はポートが開くのを待たない。
 //! - 出力は、伏字にしてから切り詰める（先に切ると、秘密の途中で切れて形で見つけられなくなる）。
 //! - Deck を止めるときは、このサービスが始めたものを止める（[`Service::stop_previews`]）。
@@ -19,32 +19,46 @@ use crate::workspace::preview::{self, End, Readiness, State};
 
 use super::*;
 
-/// 出力の最後を返すために、ファイルの終わりから読む長さ。返す長さより十分に長くして、読み始めの位置に
-/// またがる秘密（複数の行の秘密鍵など）が、返す範囲に入らないようにする。
+/// 出力の最後を返すために、ファイルの終わりから読む長さ。端末の飾りを外すと短くなるので、返す長さより
+/// 長く読む。
 const LOG_READ_BYTES: u64 = 128 * 1024;
 
-/// このサービスが始めたプレビューの worktree。始めるあいだは鍵を持ったままにして、同じ Track の2つの
-/// 要求が別の worktree で始めたり、止めている途中に始めたりしないようにする。ほかのロックを持たずに取る。
+/// このサービスが始めたプレビュー。
 #[derive(Default)]
-pub(super) struct Previews(Mutex<BTreeSet<PathBuf>>);
+pub(super) struct Previews {
+    /// 始めた worktree。始めるあいだは鍵を持ったままにして、同じ Track の2つの要求が別の worktree で
+    /// 始めたり、Deck が止まり始めたあとに始めたりしないようにする。様子を読む要求は取らない。
+    started: Mutex<BTreeSet<PathBuf>>,
+    /// Track ごとの、最後に始めた worktree。持ったままほかのロックは取らない。
+    last: Mutex<HashMap<TrackId, PathBuf>>,
+}
+
+/// Track の作業の worktree（どれも実体のパス）。
+struct Dirs {
+    /// 次に始める所：動いているもの、終わっていないセッションのもの、新しいもの、の順。
+    start: PathBuf,
+    /// 様子と出力を見せる所：動いているもの、最後に始めたもの、なければ `start`。
+    view: PathBuf,
+    all: Vec<PathBuf>,
+}
 
 impl Service {
     /// Track のプレビューの様子（[`PREVIEW_PATH`]）。
     pub fn track_preview(&self, track: &TrackId) -> Result<TrackPreview, ApiError> {
-        let dirs = self.preview_dirs(track)?;
-        Ok(shown(track, &dirs[0]))
+        Ok(shown(track, &self.preview_dirs(track)?))
     }
 
-    /// Track のプレビューを始める（[`PREVIEW_START_PATH`]）。ポートが開くのは待たない。
+    /// Track のプレビューを始める（[`PREVIEW_START_PATH`]）。ポートが開くのは待たない（前のものがまだ
+    /// 止まりきっていなければ、それが止まるまでの数秒だけ待つ）。
     pub fn start_track_preview(&self, track: &TrackId) -> Result<TrackPreview, ApiError> {
-        let mut started = lock(&self.previews.0);
+        let mut started = lock(&self.previews.started);
         // 止めるほう（`stop_previews`）は印を立ててから鍵を取るので、ここを抜けたものは必ず止められる。
         if self.stopping.load(Ordering::SeqCst) || self.draining() {
             return Err(conflict(
                 "Deck の版の切り替えか停止の途中なので、プレビューは始めない。終わってからやり直す",
             ));
         }
-        let dir = self.preview_dirs(track)?.swap_remove(0);
+        let dir = self.preview_dirs(track)?.start;
         match preview::readiness(&dir) {
             Readiness::Approved => {}
             Readiness::Missing => {
@@ -62,32 +76,32 @@ impl Service {
             }
         }
         self.start_preview(&dir).map_err(conflict)?;
-        let now = shown(track, &dir);
-        started.insert(dir);
-        Ok(now)
+        started.insert(dir.clone());
+        lock(&self.previews.last).insert(track.clone(), dir);
+        Ok(shown(track, &self.preview_dirs(track)?))
     }
 
     /// Track のプレビューを止める（[`PREVIEW_STOP_PATH`]）。終わるまで待つ。
     pub fn stop_track_preview(&self, track: &TrackId) -> Result<TrackPreview, ApiError> {
         let dirs = self.preview_dirs(track)?;
-        for dir in &dirs {
+        for dir in &dirs.all {
             self.stop_preview(dir);
         }
-        Ok(shown(track, &dirs[0]))
+        Ok(shown(track, &dirs))
     }
 
     /// Track のプレビューを使っている印（[`PREVIEW_TOUCH_PATH`]）。
     pub fn touch_track_preview(&self, track: &TrackId) -> Result<TrackPreview, ApiError> {
         let dirs = self.preview_dirs(track)?;
-        preview::touch(&dirs[0]);
-        Ok(shown(track, &dirs[0]))
+        preview::touch(&dirs.view);
+        Ok(shown(track, &dirs))
     }
 
     /// Track のプレビューの出力の最後（[`PREVIEW_LOG_PATH`]）。
     pub fn track_preview_log(&self, track: &TrackId) -> Result<TrackPreviewLog, ApiError> {
-        let dirs = self.preview_dirs(track)?;
-        let live = is_live(&dirs[0]);
-        let tail = match preview::log_file(&dirs[0], self.mcp_calls.data_dir()) {
+        let dir = self.preview_dirs(track)?.view;
+        let live = is_live(&dir);
+        let tail = match preview::log_file(&dir, self.mcp_calls.data_dir()) {
             Some(file) => read_tail(&file, LOG_READ_BYTES).map_err(|error| {
                 eprintln!("deck-service: {} を読めない: {error}", file.display());
                 internal("プレビューの出力を読めない")
@@ -95,7 +109,7 @@ impl Service {
             None => None,
         };
         let (text, truncated) = tail.map_or_else(Default::default, |(text, cut)| {
-            let (text, dropped) = shown_log(&text, live, PREVIEW_LOG_MAX_BYTES);
+            let (text, dropped) = shown_log(&text, cut, live, PREVIEW_LOG_MAX_BYTES);
             (text, cut || dropped)
         });
         Ok(TrackPreviewLog {
@@ -108,7 +122,7 @@ impl Service {
     /// このサービスが始めたプレビューをすべて止める（[`Service::shutdown`]）。1つずつ待つと長くなるので、
     /// 並べて止める。
     pub(super) fn stop_previews(&self) {
-        let dirs = std::mem::take(&mut *lock(&self.previews.0));
+        let dirs = std::mem::take(&mut *lock(&self.previews.started));
         std::thread::scope(|scope| {
             for dir in &dirs {
                 scope.spawn(|| preview::stop_started(dir));
@@ -116,8 +130,8 @@ impl Service {
         });
     }
 
-    /// Track のプレビューを動かす worktree（実体のパス）。先頭が選んだもの。1つ以上ある。
-    fn preview_dirs(&self, id: &TrackId) -> Result<Vec<PathBuf>, ApiError> {
+    /// Track のプレビューを動かす worktree。1つもなければ、わけを返す。
+    fn preview_dirs(&self, id: &TrackId) -> Result<Dirs, ApiError> {
         let mut sessions: Vec<AgentSession> = {
             let inner = lock(&self.inner);
             let state = inner.store.state()?;
@@ -149,15 +163,23 @@ impl Service {
         }
         // 並べ替えは順を保つので、動いているものだけが前に出る。
         dirs.sort_by_key(|dir| !is_live(dir));
-        if dirs.is_empty() {
+        let Some(start) = dirs.first().cloned() else {
             return Err(refused.unwrap_or_else(|| {
                 api_error(
                     ApiErrorKind::NotFound,
                     "この Track の作業の worktree がない（作業を始めると作られる）",
                 )
             }));
-        }
-        Ok(dirs)
+        };
+        let last = lock(&self.previews.last).get(id).cloned();
+        let view = last
+            .filter(|last| !is_live(&start) && dirs.contains(last))
+            .unwrap_or_else(|| start.clone());
+        Ok(Dirs {
+            start,
+            view,
+            all: dirs,
+        })
     }
 }
 
@@ -165,9 +187,9 @@ fn is_live(dir: &Path) -> bool {
     preview::status(dir).is_some_and(|status| !matches!(status.state, State::Ended(_)))
 }
 
-/// worktree `dir` の今の様子を、画面に返す形にする。
-fn shown(track: &TrackId, dir: &Path) -> TrackPreview {
-    let (state, reason) = match preview::status(dir).map(|status| status.state) {
+/// 今の様子を、画面に返す形にする。承認は、次に始める所のもの。
+fn shown(track: &TrackId, dirs: &Dirs) -> TrackPreview {
+    let (state, reason) = match preview::status(&dirs.view).map(|status| status.state) {
         None | Some(State::Ended(End::Stopped)) => (PreviewState::Stopped, None),
         Some(State::Starting) => (PreviewState::Starting, None),
         Some(State::Ready) => (PreviewState::Running, None),
@@ -177,7 +199,7 @@ fn shown(track: &TrackId, dir: &Path) -> TrackPreview {
     TrackPreview {
         track: track.clone(),
         state,
-        approval: match preview::readiness(dir) {
+        approval: match preview::readiness(&dirs.start) {
             Readiness::Missing => PreviewApproval::Missing,
             Readiness::Unreadable(_) => PreviewApproval::Unreadable,
             Readiness::Unapproved => PreviewApproval::Needed,
@@ -204,59 +226,135 @@ fn read_tail(file: &Path, max: u64) -> std::io::Result<Option<(String, bool)>> {
     )))
 }
 
-/// 出力を画面に返す形にして、最後の `max` バイトまでにする。前を省いたら `true`。
+/// 外した端末の飾りの跡に、伏せ終わるまで置く目印。元の文の NUL も制御文字として外すので、紛れない。
+const MARK: char = '\0';
+
+/// 出力（ファイルの前を省いて読んだら `cut`）を画面に返す形にして、最後の `max` バイトまでにする。前を
+/// 省いたら `true`。
 ///
-/// 端末の飾り（色など）は、秘密の頭にくっつくと形で見つけられなくなるので、伏せる前に外す。動いている
-/// あいだ（`live`）は、書いている途中の最後の行を出さない（秘密の途中までしか届いていないことがある）。
-fn shown_log(text: &str, live: bool, max: usize) -> (String, bool) {
-    let mut text = without_escapes(text);
+/// 動いているあいだ（`live`）は、書いている途中の最後の行を出さない（秘密の途中までしか届いていないことが
+/// ある）。前を省いて読んだときは、秘密の途中から始まりうるので、最初の行と、頭のない秘密鍵の続きを捨てる。
+fn shown_log(text: &str, cut: bool, live: bool, max: usize) -> (String, bool) {
+    let mut text = mark_escapes(text);
+    if cut {
+        text.drain(..text.find('\n').map_or(text.len(), |at| at + 1));
+        text.drain(..headless_key_end(&text));
+    }
     if live {
         text.truncate(text.rfind('\n').map_or(0, |at| at + 1));
     }
-    let text = crate::redact::redacted(&text);
+    let text = redact_marked(&text);
     if text.len() <= max {
         return (text, false);
     }
-    let cut = (text.len() - max..=text.len())
+    let from = (text.len() - max..=text.len())
         .find(|at| text.is_char_boundary(*at))
         .unwrap_or(text.len());
     // 行の途中からは始めない（1行が長すぎるときは、そのまま途中から）。
-    let cut = match text[cut..].find('\n') {
-        Some(at) if cut + at + 1 < text.len() => cut + at + 1,
-        _ => cut,
+    let from = match text[from..].find('\n') {
+        Some(at) if from + at + 1 < text.len() => from + at + 1,
+        _ => from,
     };
-    (text[cut..].to_string(), true)
+    (text[from..].to_string(), true)
 }
 
-/// 端末のエスケープシーケンスと、改行・タブのほかの制御文字を外す。行の頭へ戻る印（`\r`）は改行にする。
-fn without_escapes(text: &str) -> String {
+/// 文が秘密鍵の途中から始まっていれば（頭の行より先に終わりの行があれば）、その終わりの行まで。
+fn headless_key_end(text: &str) -> usize {
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        at += line.len();
+        let line: String = line.chars().filter(|c| *c != MARK).collect();
+        if line.contains("PRIVATE KEY-----") {
+            return if line.contains("-----END ") && !line.contains("-----BEGIN ") {
+                at
+            } else {
+                0
+            };
+        }
+    }
+    0
+}
+
+/// 目印の入った文を伏字にして、目印を外す。
+///
+/// 飾りは文字の間のどこにでも入る。すぐ前の語とくっつけて読むと秘密の頭が分からず（`token` に続く色つきの
+/// 秘密）、離して読むと途中に飾りのある秘密が分からないので、離した形とくっつけた形の両方で伏せる。
+fn redact_marked(text: &str) -> String {
+    let mut text = crate::redact::redacted(text);
+    if !text.contains(MARK) {
+        return text;
+    }
+    // 途中の飾りまでで秘密の形になったものは、飾りの後ろに続きが残る。続きも捨てる。
+    const MASK: &str = "[伏字: ";
+    let mut at = 0;
+    while let Some(found) = text[at..].find(MASK) {
+        let start = at + found + MASK.len();
+        let Some(end) = text[start..].find(']').map(|end| start + end + 1) else {
+            break;
+        };
+        if text[end..].starts_with(MARK) {
+            let rest = text[end..]
+                .find(|c: char| c != MARK && !c.is_ascii_alphanumeric() && !"-_.+/=".contains(c))
+                .map_or(text.len(), |rest| end + rest);
+            text.drain(end..rest);
+        }
+        at = end;
+    }
+    text.retain(|c| c != MARK);
+    crate::redact::redacted(&text)
+}
+
+/// 端末のエスケープシーケンスと、改行・タブのほかの制御文字を [`MARK`] に替える。行の頭へ戻る印（`\r`）は
+/// 改行にする。
+fn mark_escapes(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        match c {
-            '\u{1b}' => match chars.next() {
-                // CSI（色・カーソル）：終わりの文字（`@`〜`~`）まで。
-                Some('[') => {
-                    chars.by_ref().find(|c| ('@'..='~').contains(c));
-                }
-                // OSC（題・リンク）：BEL か ST（ESC と `\`）まで。閉じていなければ、行の終わりまで。
-                Some(']') => {
-                    while let Some(c) = chars.next_if(|c| *c != '\n') {
-                        if c == '\u{7}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            },
+        // 1文字の形（C1）も、ESC と2文字目の形にそろえる。
+        let kind = match c {
+            '\u{1b}' => chars.next_if(|c| (' '..='~').contains(c)),
+            '\u{9b}' => Some('['),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => Some(']'),
             '\r' => {
                 if chars.peek() != Some(&'\n') {
                     out.push('\n');
                 }
+                continue;
             }
-            '\n' | '\t' => out.push(c),
-            c if c.is_control() => {}
-            c => out.push(c),
+            '\n' | '\t' => {
+                out.push(c);
+                continue;
+            }
+            c if c.is_control() => None,
+            c => {
+                out.push(c);
+                continue;
+            }
+        };
+        out.push(MARK);
+        match kind {
+            // CSI（色・カーソル）：引数のあと、終わりの1文字まで。
+            Some('[') => {
+                while chars.next_if(|c| (' '..='?').contains(c)).is_some() {}
+                chars.next_if(|c| ('@'..='~').contains(c));
+            }
+            // OSC（題・リンク）・DCS など：BEL か ST（ESC と `\`、C1 の ST）まで。閉じていなければ、行の
+            // 終わりまで。
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                while let Some(c) = chars.next_if(|c| *c != '\n') {
+                    if matches!(c, '\u{7}' | '\u{9c}')
+                        || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some())
+                    {
+                        break;
+                    }
+                }
+            }
+            // 文字の組の切り替え（`ESC ( B`）など：間の文字のあと、終わりの1文字まで。
+            Some(' '..='/') => {
+                while chars.next_if(|c| (' '..='/').contains(c)).is_some() {}
+                chars.next_if(|c| ('0'..='~').contains(c));
+            }
+            _ => {}
         }
     }
     out
@@ -270,47 +368,89 @@ mod tests {
         format!("ghp_{}", "a1B2c3D4e5F6".repeat(3))
     }
 
-    /// 出力の秘密は伏せる。色の印が頭にくっついていても、切り詰める位置にかかっていても伏せる。
+    /// 出力の秘密は伏せる。端末の飾りが前・中・後ろのどこに付いていても、すぐ前に語があっても伏せる。
+    #[test]
+    fn secrets_are_hidden_whatever_the_terminal_escapes() {
+        let token = token();
+        let (head, rest) = token.split_at(9);
+        for line in [
+            format!("key {token}"),
+            format!("key \u{1b}[32m{token}\u{1b}[39m"),
+            format!("key: \u{1b}(B\u{1b}[m{token}"),
+            format!("token\u{1b}[32m{token}"),
+            format!("loading\u{1b}[2K\u{1b}[1G{token}"),
+            format!("50\u{8}\u{8}{token}"),
+            format!("a\u{1b}\u{1b}[32m{token}"),
+            format!("a\u{9b}32m{token}"),
+            format!("a\u{1b}Pq\u{1b}\\{token}"),
+            format!("a\u{1b}]0;title\u{7}{token}"),
+            format!("key {head}\u{1b}[1m{rest}"),
+            format!("a\0{token}"),
+        ] {
+            let (text, dropped) = shown_log(&format!("{line}\n"), false, true, 1024);
+            assert!(!dropped);
+            assert!(text.contains("伏字"), "{line:?}: {text:?}");
+            assert!(!text.contains(&rest[..8]), "{line:?}: {text:?}");
+            assert!(!text.contains(['\u{1b}', '\0', '\u{8}']), "{text:?}");
+        }
+    }
+
+    /// 伏せてから切るので、どこで切っても秘密の続きは出ない。
     #[test]
     fn the_log_is_redacted_before_it_is_cut() {
         let token = token();
-        let (text, cut) = shown_log(&format!("key \u{1b}[32m{token}\u{1b}[39m\n"), false, 1024);
-        assert!(!cut);
-        assert!(
-            text.contains("伏字") && !text.contains(&token[..10]),
-            "{text}"
-        );
-        assert!(!text.contains('\u{1b}'));
-
-        // どこで切っても、秘密の続きは出ない。
         let long = format!("{}\nTOKEN={token}\nend\n", "x".repeat(200));
         for max in 1..long.len() {
-            let (text, _) = shown_log(&long, false, max);
+            let (text, _) = shown_log(&long, false, false, max);
             assert!(text.len() <= max);
             assert!(!text.contains(&token[token.len() - 8..]), "{max}: {text}");
         }
     }
 
+    /// 前を省いて読んだときは、秘密の途中から始まっていても、続きを出さない。
+    #[test]
+    fn a_read_from_the_middle_drops_what_it_cannot_judge() {
+        let token = token();
+        assert_eq!(
+            shown_log(&format!("{}\nready\n", &token[8..]), true, true, 1024).0,
+            "ready\n"
+        );
+        assert_eq!(shown_log(&token[8..], true, false, 1024).0, "");
+        let dashes = "-".repeat(5);
+        let key = format!("x\nMIIEowIBAAKC\nAQEA1234\n{dashes}END RSA PRIVATE KEY{dashes}\nok\n");
+        assert_eq!(shown_log(&key, true, true, 1024).0, "ok\n");
+        // 頭のある鍵は、伏字にするほうに任せる。
+        let whole = format!(
+            "x\nbefore\n{dashes}BEGIN PRIVATE KEY{dashes}\nMIIE\n{dashes}END PRIVATE KEY{dashes}\nok\n"
+        );
+        let text = shown_log(&whole, true, true, 1024).0;
+        assert!(
+            text.starts_with("before\n") && text.ends_with("ok\n") && !text.contains("MIIE"),
+            "{text}"
+        );
+    }
+
     /// 動いているあいだは、書いている途中の行を出さない。終わったら最後まで出す。
     #[test]
     fn an_unfinished_line_waits_while_it_runs() {
-        let token = token();
-        let half = format!("ready\nTOKEN={}", &token[..12]);
-        assert_eq!(shown_log(&half, true, 1024).0, "ready\n");
-        assert_eq!(shown_log("half", true, 1024).0, "");
-        assert_eq!(shown_log("ready\nbye", false, 1024).0, "ready\nbye");
+        let half = format!("ready\nTOKEN={}", &token()[..12]);
+        assert_eq!(shown_log(&half, false, true, 1024).0, "ready\n");
+        assert_eq!(shown_log("half", false, true, 1024).0, "");
+        assert_eq!(shown_log("ready\nbye", false, false, 1024).0, "ready\nbye");
     }
 
     #[test]
     fn terminal_escapes_are_removed() {
+        let shown = |text: &str| shown_log(text, false, false, 1024).0;
         assert_eq!(
-            without_escapes(
+            shown(
                 "\u{1b}[1;32mok\u{1b}[0m\r\n10%\r20%\n\u{1b}]8;;http://x\u{7}link\u{1b}]8;;\u{1b}\\\u{8}\n"
             ),
             "ok\n10%\n20%\nlink\n"
         );
-        assert_eq!(without_escapes("a\u{1b}]open\nb"), "a\nb");
-        assert_eq!(without_escapes("a\u{1b}"), "a");
+        assert_eq!(shown("a\u{1b}]open\nb"), "a\nb");
+        assert_eq!(shown("a\u{1b}[31\nb"), "a\nb");
+        assert_eq!(shown("a\u{1b}(Bb\u{1b}7c\u{1b}"), "abc");
     }
 
     #[test]

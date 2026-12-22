@@ -182,9 +182,14 @@ impl Preview {
         note(&self.log, text);
     }
 
-    /// まとまりごと止めて、状態を `why` で終わらせる。もう止め始めていたら何もしない（`false`）。
+    /// まとまりごと止めて、状態を `why` で終わらせる。もう止め始めていたら、止まるのを待つだけにする
+    /// （`false`。待たずに返すと、KILL を送る前に Deck が抜けて dev server が残りうる）。
     fn end(&self, why: End) -> bool {
         if self.ending.swap(true, Ordering::SeqCst) {
+            let deadline = Instant::now() + STOP_GRACE + Duration::from_secs(1);
+            while !matches!(self.state(), State::Ended(_)) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
             return false;
         }
         signal_group(self.pgid, Signal::TERM);
@@ -225,18 +230,21 @@ fn key_of(worktree: &Path) -> PathBuf {
     fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf())
 }
 
+/// 動いていれば、触ったことにして今の様子を返す。
+fn running(key: &Path, previews: &HashMap<PathBuf, Arc<Preview>>) -> Option<Status> {
+    let preview = previews.get(key).filter(|preview| preview.is_live())?;
+    preview.touch();
+    Some(preview.status())
+}
+
 /// worktree `worktree` で、承認された `preview` のコマンドを動かし始める。もう動いていれば、新しく起こさず
 /// 今のものを返す（触ったことにする）。`data_dir` は Deck のデータのフォルダ（出力を残す。`None` なら
 /// worktree の git のフォルダ）。ポートが開くのは待たない（[`status`] で見る）。
 pub fn start(worktree: &Path, data_dir: Option<&Path>, limits: Limits) -> Result<Status, String> {
     let key =
         fs::canonicalize(worktree).map_err(|error| format!("{}: {error}", worktree.display()))?;
-    let mut previews = registry();
-    if let Some(preview) = previews.get(&key)
-        && preview.is_live()
-    {
-        preview.touch();
-        return Ok(preview.status());
+    if let Some(status) = running(&key, &registry()) {
+        return Ok(status);
     }
     let declared = hooks::declared(&key)?.ok_or(".deck/hooks.json がない")?;
     let command = declared
@@ -249,11 +257,19 @@ pub fn start(worktree: &Path, data_dir: Option<&Path>, limits: Limits) -> Result
     }
     let slot = slots::slot_of(&key).ok_or("worktree のポートの帯がない")?;
     let git_dir = deck_agent::git_dir(&key).ok_or("worktree の git のフォルダが分からない")?;
-    // 前の Deck が残したもの（Deck が止まって登録が消えた）を先に止める。
-    if let Some(pgid) = stale_group(&key, &git_dir, &previews) {
+    // 前の Deck が残したもの（Deck が止まって登録が消えた）と、止めている途中のものを先に止める。長くて
+    // 数秒かかるので、鍵は外しておく（ほかの worktree の様子を読む要求を待たせない）。
+    let stale = stale_group(&key, &git_dir, &registry());
+    if let Some(pgid) = stale {
         stop_group(&key, &git_dir, pgid);
     }
-    if port_open(slot.port) {
+    let taken = port_open(slot.port);
+    let mut previews = registry();
+    // 鍵を外しているあいだに、別の要求が始めていれば、それを返す（ポートもそれが開いている）。
+    if let Some(status) = running(&key, &previews) {
+        return Ok(status);
+    }
+    if taken {
         return Err(format!(
             "ポート {} はもう使われている（ほかのプロセスが開いている）",
             slot.port
@@ -590,14 +606,22 @@ pub(crate) mod tests {
         assert!(status.success(), "git {args:?}");
     }
 
-    /// 帯の最初のポートで、今だれも使っていないもの（試験ごとに別の帯）。
+    /// 帯の最初のポートで、今だれも使っていないもの（試験ごとに別の帯）。同時に走る別の試験のプロセスとも
+    /// 重ならないように、帯ごとのファイルの鍵を、プロセスが終わるまで持つ（`tests/api/preview.rs` も同じ）。
     pub(crate) fn free_port() -> u16 {
         static NEXT: AtomicU16 = AtomicU16::new(0);
-        let start = (std::process::id() % 500) as u16;
+        let locks = std::env::temp_dir().join("deck-preview-test-ports");
+        fs::create_dir_all(&locks).unwrap();
+        let start = (std::process::id() % 1000) as u16;
         loop {
             let index = (start + NEXT.fetch_add(1, Ordering::SeqCst)) % slots::SLOT_COUNT;
             let port = slots::PORT_BASE + index * slots::PORTS_PER_SLOT;
-            if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() && !port_open(port) {
+            let held = File::create(locks.join(port.to_string())).unwrap();
+            if held.try_lock().is_ok()
+                && TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+                && !port_open(port)
+            {
+                std::mem::forget(held);
                 return port;
             }
         }
@@ -927,5 +951,49 @@ pub(crate) mod tests {
         // 利用者が止めるときは、残ったものも止める。
         assert!(stop(&path));
         other.wait().unwrap();
+    }
+
+    /// TERM で終わらない dev server を時間切れで止めている途中に Deck が止まっても、止まるまで待つ。そのあいだに
+    /// 始め直す要求が来ても、ほかの worktree の様子はすぐ読める。
+    #[test]
+    fn a_slow_stop_is_waited_for_and_does_not_block_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, port) = worktree(dir.path());
+        approve_preview(
+            &path,
+            r#"{"preview": "exec python3 -c 'import signal,sys,http.server as h; signal.signal(signal.SIGTERM, signal.SIG_IGN); h.HTTPServer((\"127.0.0.1\", int(sys.argv[1])), h.SimpleHTTPRequestHandler).serve_forever()' \"$PORT\""}"#,
+        );
+        let short = Limits {
+            idle: Duration::from_millis(500),
+            start: Duration::from_secs(20),
+        };
+        start(&path, None, short).unwrap();
+        // 時間切れで止め始める（TERM では終わらない）。
+        assert!(wait_until(|| !is_live_now(&path)));
+        assert!(port_open(port), "まだ動いている");
+        let again = thread::spawn({
+            let path = path.clone();
+            move || start(&path, None, Limits::default())
+        });
+        thread::sleep(Duration::from_millis(300));
+        let asked = Instant::now();
+        assert_eq!(status(dir.path()), None);
+        assert!(asked.elapsed() < Duration::from_secs(1), "待たされた");
+        again.join().unwrap().unwrap();
+        // 2つ目も、止めている途中に Deck の停止が重なる。
+        let first = Arc::clone(registry().get(&path).unwrap());
+        let ending = thread::spawn(move || first.end(End::Idle));
+        thread::sleep(Duration::from_millis(300));
+        stop_started(&path);
+        assert!(!anything_inside(&path), "止まるまで待つ");
+        assert!(!port_open(port));
+        assert!(ending.join().unwrap());
+    }
+
+    /// 動いているか（触らない。止め始めていれば `false`）。
+    fn is_live_now(worktree: &Path) -> bool {
+        registry()
+            .get(worktree)
+            .is_some_and(|preview| preview.is_live())
     }
 }
