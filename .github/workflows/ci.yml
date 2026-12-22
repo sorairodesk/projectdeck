@@ -55,9 +55,10 @@ jobs:
           RUSTDOCFLAGS: -D warnings -A rustdoc::private_intra_doc_links
         run: cargo doc --workspace --no-deps --locked
 
-  # 必須の検査 `test` は、Clippy・テスト・Orca の3つの job を並べて走らせ、最後に結果をまとめる。待ちの
-  # 時間が3つの合計から、最も長い1本の時間に縮む。キャッシュは job ごとに別の鍵（rust-cache は job の ID を
-  # 鍵に入れる）で、Clippy の検査用の成果物とテストのビルドの成果物が取り合わないようにする。
+  # 必須の検査 `test` は、Clippy・テスト・Orca・説明パック（#246 の機能つきのビルド）の4つの job を並べて
+  # 走らせ、最後に結果をまとめる。待ちの時間が4つの合計から、最も長い1本の時間に縮む。キャッシュは job
+  # ごとに別の鍵（rust-cache は job の ID を鍵に入れる）で、Clippy の検査用の成果物とテストのビルドの成果物が
+  # 取り合わないようにする。
   clippy:
     runs-on: ubuntu-latest
     steps:
@@ -104,7 +105,8 @@ jobs:
 
   # #246 の有効化ビルド機能 decision_explanation_ordinary_enrollment の構成確認（設計 §3(c)）。
   # 両 crate で一致した候補は通り、feature 統合で store 側だけ有効になる構成は（service の同名 feature は store へ転送するため、service のみは作れない）
-  # コンパイルを断る。
+  # コンパイルを断る。普段のビルドでは組まれないコードなので、deck-service の src の試験と Clippy もここで回す。
+  # この job も必須の検査（test）のまとめに入れている。
   decision-explanation-feature:
     runs-on: ubuntu-latest
     steps:
@@ -112,34 +114,46 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
       - name: 両 crate で一致した候補ビルドの試験
         run: |
           cargo test -p deck-store --test decision_explanation --features decision_explanation_ordinary_enrollment --locked
+          cargo test -p deck-service --lib --bins --features decision_explanation_ordinary_enrollment --locked
           cargo test -p deck-service --test api --features decision_explanation_ordinary_enrollment --locked decision_explanation
+      - name: 候補ビルドの Clippy
+        run: cargo clippy -p deck-store -p deck-service --all-targets --features deck-service/decision_explanation_ordinary_enrollment --locked -- -D warnings
+      # 別の理由（依存の取得、ほかのコンパイルの誤り）で落ちても通らないよう、断ったときの文も確かめる。
+      # 文は crates/deck-service/src/service.rs の assert! のもの。変えるときは両方を直す。
       - name: 片側だけ有効な構成はコンパイルを断る（負例）
         run: |
-          if cargo check -p deck-service --features deck-store/decision_explanation_ordinary_enrollment --locked; then
-            echo "feature 統合で store 側だけ有効な構成が通ってしまった" >&2; exit 1
+          log="$RUNNER_TEMP/one-sided.log"
+          if cargo check -p deck-service --features deck-store/decision_explanation_ordinary_enrollment --locked 2> "$log"; then
+            echo "::error::feature 統合で store 側だけ有効な構成が通ってしまった"; exit 1
+          fi
+          cat "$log"
+          if ! grep -qF 'decision_explanation_ordinary_enrollment は deck-service と deck-store で同じにする' "$log"; then
+            echo "::error::片側だけ有効な構成が、断る文（service.rs の assert!）とは別の理由で落ちた"; exit 1
           fi
 
-  # ブランチ保護の必須の検査の名前（`test`）を保つためのまとめ。3つのどれかが落ちた・止まった・飛ばされた
+  # ブランチ保護の必須の検査の名前（`test`）を保つためのまとめ。4つのどれかが落ちた・止まった・飛ばされた
   # ときも、この job が落ちるように `always()` で必ず走らせる（飛ばされた必須の検査は通った扱いになるため）。
   test:
     runs-on: ubuntu-latest
-    needs: [clippy, unit-tests, orca]
+    needs: [clippy, unit-tests, orca, decision-explanation-feature]
     if: ${{ always() }}
     steps:
-      - name: Clippy・テスト・Orca の結果
+      - name: Clippy・テスト・Orca・説明パックの結果
         env:
           CLIPPY: ${{ needs.clippy.result }}
           TESTS: ${{ needs.unit-tests.result }}
           ORCA: ${{ needs.orca.result }}
+          EXPLANATION: ${{ needs.decision-explanation-feature.result }}
         run: |
-          echo "clippy=$CLIPPY unit-tests=$TESTS orca=$ORCA"
-          if [ "$CLIPPY" != success ] || [ "$TESTS" != success ] || [ "$ORCA" != success ]; then
+          echo "clippy=$CLIPPY unit-tests=$TESTS orca=$ORCA decision-explanation-feature=$EXPLANATION"
+          if [ "$CLIPPY" != success ] || [ "$TESTS" != success ] || [ "$ORCA" != success ] || [ "$EXPLANATION" != success ]; then
             echo "::error::落ちた job があります。上の結果が success でない job のログを見てください。"
             exit 1
           fi

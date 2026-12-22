@@ -8,6 +8,9 @@
 //!
 //! Claude Code 自身のトレース（#524、`crate::otel`）から分かった細かいことは、別の表に書き、読むときに
 //! スパンへ結ぶ（[`Service::record_span_details`]）。
+//!
+//! セッションの記録を返すときは、LLM の呼び出しの金額の目安を計算して付ける（#98、
+//! `host_status/claude_usage/trace_cost.rs`）。
 
 use std::collections::HashSet;
 
@@ -16,6 +19,7 @@ use deck_store::{SpanDetailRecord, SpanFilter};
 
 use super::{Service, invalid, lock};
 use crate::activity::project_sessions;
+use crate::host_status::HostMonitor;
 
 /// スパンを残す日数。
 pub(crate) const RETENTION_DAYS: i64 = 90;
@@ -133,7 +137,12 @@ impl Service {
         let spans = inner
             .store
             .session_spans(session, query.turn.as_ref(), turns)?;
-        Ok(TraceList { spans })
+        drop(inner);
+        let costs = HostMonitor::llm_costs(self.host_monitor.get(), &spans);
+        Ok(TraceList {
+            spans,
+            llm_cost_micro_usd: Some(costs),
+        })
     }
 
     /// `GET /v2/trace-spans`。条件に合うスパンを、長い順に返す。
@@ -173,6 +182,9 @@ impl Service {
             limit: query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT),
         };
         let spans = inner.store.find_spans(&filter)?;
-        Ok(TraceList { spans })
+        Ok(TraceList {
+            spans,
+            llm_cost_micro_usd: None,
+        })
     }
 }
