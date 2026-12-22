@@ -850,6 +850,12 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
             sending.error.set(handed.error);
         }
     }
+    let write = Callback::new(move |value: String| {
+        sending
+            .id
+            .with_value(|id| explained::keep_text(id, value.clone()));
+        text.set(value);
+    });
     // 戻せない判断（#268）は、選んだあとにもう一度押して決める。
     let heavy = answer::needs_second_press(&item, now());
     let how = StoredValue::new(reversal_how(&item));
@@ -876,7 +882,7 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
         .as_ref()
         .map(|d| d.missing.clone())
         .unwrap_or_default();
-    let missing = (!missing.is_empty()).then(|| missing_view(missing, text, others_locked));
+    let missing = (!missing.is_empty()).then(|| missing_view(missing, write, others_locked));
     view! {
         {reversal}
         {missing}
@@ -889,11 +895,7 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
             placeholder="文章で答える"
             aria-label="文章で答える"
             prop:value=move || text.get()
-            on:input=move |ev| {
-                let value = event_target_value(&ev);
-                sending.id.with_value(|id| explained::keep_text(id, value.clone()));
-                text.set(value);
-            }
+            on:input=move |ev| write.run(event_target_value(&ev))
         ></textarea>
         <div class="actions">
             <button
@@ -955,7 +957,7 @@ fn rollback_view(
 /// 利用者（「文章で回答する」）。今はまだ Deck が頼んだ側へ自動で差し戻さない。
 fn missing_view(
     missing: Vec<deck_api::PacketGap>,
-    text: RwSignal<String>,
+    write: Callback<String>,
     locked: impl Fn() -> bool + Send + Sync + 'static,
 ) -> impl IntoView {
     let ask_back = answer::ask_back_text(&missing).unwrap_or_default();
@@ -973,7 +975,7 @@ fn missing_view(
                 class="notice-action"
                 data-ui="attention-ask-back"
                 disabled=locked
-                on:click=move |_| text.set(ask_back.clone())
+                on:click=move |_| write.run(ask_back.clone())
             >
                 "聞き返す文を入れる"
             </button>
@@ -1086,6 +1088,8 @@ fn one_tap_choices(
                 return;
             };
             confirming.set(None);
+            sending.error.set(None);
+            explained::clear_error(&id);
             hold_choice(id.clone(), index, label, ask.clone());
         }
     };
@@ -1258,33 +1262,94 @@ fn edit_choice_view(
     sending: Sending,
     others_locked: impl Fn() -> bool + Copy + Send + Sync + 'static,
 ) -> AnyView {
-    let labels = StoredValue::new(item.options.clone());
     let picked = RwSignal::new(answer::edit_choice(item));
     let edits = RwSignal::new(String::new());
+    edit_fold(EditFold {
+        labels: item.options.clone(),
+        open: false,
+        picked: Signal::derive(move || Some(picked.get())),
+        pick: Callback::new(move |index| {
+            picked.try_set(index);
+        }),
+        edits: edits.into(),
+        write: Callback::new(move |text| {
+            edits.try_set(text);
+        }),
+        locked: Signal::derive(others_locked),
+        send: Callback::new(move |()| {
+            let (Some(index), Some(text)) = (picked.try_get_untracked(), edits.try_get_untracked())
+            else {
+                return;
+            };
+            if let Some(answer) = answer::edited_choice(index, &text) {
+                sending.send(answer);
+            }
+        }),
+    })
+}
+
+/// 「修正して承認する」の折りたたみの中身。書きかけの持ち方と送り方は、使う側（従来の回答欄と、正式パックの
+/// 回答欄 `view::explained`）が渡す。
+pub(super) struct EditFold {
+    /// 案の名前。
+    pub labels: Vec<String>,
+    /// 最初から開いておくか。
+    pub open: bool,
+    /// 直す案の位置。`None` なら選び直してもらう。
+    pub picked: Signal<Option<u32>>,
+    pub pick: Callback<u32>,
+    /// 直してほしいこと。
+    pub edits: Signal<String>,
+    pub write: Callback<String>,
+    pub locked: Signal<bool>,
+    pub send: Callback<()>,
+}
+
+/// 「修正して承認する」の折りたたみ。
+pub(super) fn edit_fold(fold: EditFold) -> AnyView {
+    let EditFold {
+        labels,
+        open,
+        picked,
+        pick,
+        edits,
+        write,
+        locked,
+        send,
+    } = fold;
     let first = picked.get_untracked();
     let options = (0_u32..)
-        .zip(item.options.clone())
+        .zip(labels.clone())
         .map(|(index, label)| {
-            view! { <option value=index.to_string() selected=index == first>{label}</option> }
+            view! { <option value=index.to_string() selected=Some(index) == first>{label}</option> }
         })
         .collect_view();
-    let label = move || {
-        labels
-            .with_value(|l| l.get(picked.get() as usize).cloned())
-            .unwrap_or_default()
+    let pick_again = first.is_none().then(|| {
+        view! { <option value="" selected=true disabled=true>"案を選び直してください"</option> }
+    });
+    let labels = StoredValue::new(labels);
+    let send_label = move || {
+        let label = picked
+            .get()
+            .and_then(|index| labels.with_value(|l| l.get(index as usize).cloned()));
+        match label {
+            Some(label) => format!("「{label}」に直してほしいことを添えて回答"),
+            None => "案を選び直してください".to_owned(),
+        }
     };
     view! {
-        <details class="fold answer-edit" data-ui="answer-edit">
+        <details class="fold answer-edit" data-ui="answer-edit" open=open>
             <summary>"修正して承認する"</summary>
             <p class="weak">"案を選び、直してほしいことを添えて答えます。相手は出し直さずに、選んだ案をそのとおり直して進めます。"</p>
             <select
                 aria-label="直す案"
                 on:change=move |ev| {
                     if let Ok(index) = event_target_value(&ev).parse::<u32>() {
-                        picked.try_set(index);
+                        pick.run(index);
                     }
                 }
             >
+                {pick_again}
                 {options}
             </select>
             <textarea
@@ -1293,27 +1358,20 @@ fn edit_choice_view(
                 placeholder="直してほしいこと（例：題を短くする）"
                 aria-label="直してほしいこと"
                 prop:value=move || edits.get()
-                on:input=move |ev| {
-                    edits.try_set(event_target_value(&ev));
-                }
+                on:input=move |ev| write.run(event_target_value(&ev))
             ></textarea>
             <div class="actions">
                 <button
                     type="button"
                     class="primary"
-                    disabled=move || others_locked() || edits.with(|t| t.trim().is_empty())
-                    on:click=move |_| {
-                        let (Some(index), Some(text)) =
-                            (picked.try_get_untracked(), edits.try_get_untracked())
-                        else {
-                            return;
-                        };
-                        if let Some(answer) = answer::edited_choice(index, &text) {
-                            sending.send(answer);
-                        }
+                    disabled=move || {
+                        locked.get()
+                            || picked.with(Option::is_none)
+                            || edits.with(|t| t.trim().is_empty())
                     }
+                    on:click=move |_| send.run(())
                 >
-                    {move || format!("「{}」に直してほしいことを添えて回答", label())}
+                    {send_label}
                 </button>
             </div>
         </details>

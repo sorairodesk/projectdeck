@@ -8,8 +8,6 @@
 //! 書きかけの答えと直前のエラーの文は、回答の欄ではなく [`Drafts`] が判断待ちごとに持つ。提示を取り直すと
 //! 欄は作り直されるが、書いた文は消えない。
 
-use std::collections::BTreeMap;
-
 use deck_api::{
     ApiErrorKind, AttentionId, AttentionItem, DECISION_NOT_ENROLLED,
     DECISION_PRESENTATION_REQUIRED, DECISION_PRESENTATION_STALE, DecisionPresentation,
@@ -274,26 +272,42 @@ pub struct HandedOver {
 
 /// 判断待ちごとの書きかけの答え。回答の欄より長く持つ。
 #[derive(Debug, Clone, Default)]
-pub struct Drafts(BTreeMap<AttentionId, Draft>);
+pub struct Drafts(Vec<(AttentionId, Draft)>);
 
 impl Drafts {
     /// 書きかけを読む。なければ空のもの。
     pub fn read<T>(&self, id: &AttentionId, read: impl FnOnce(&Draft) -> T) -> T {
-        match self.0.get(id) {
+        match self.0.iter().find(|(other, _)| other == id).map(|(_, d)| d) {
             Some(draft) => read(draft),
             None => read(&Draft::default()),
         }
     }
 
-    pub fn edit<T>(&mut self, id: &AttentionId, edit: impl FnOnce(&mut Draft) -> T) -> T {
-        edit(self.0.entry(id.clone()).or_default())
+    fn find(&mut self, id: &AttentionId) -> Option<&mut Draft> {
+        self.0
+            .iter_mut()
+            .find(|(other, _)| other == id)
+            .map(|(_, draft)| draft)
+    }
+
+    /// 書き換える。なければ空のものを作る。
+    pub fn edit(&mut self, id: &AttentionId) -> &mut Draft {
+        let at = self
+            .0
+            .iter()
+            .position(|(other, _)| other == id)
+            .unwrap_or_else(|| {
+                self.0.push((id.clone(), Draft::default()));
+                self.0.len() - 1
+            });
+        &mut self.0[at].1
     }
 
     /// 対象から外れて従来の回答欄に替わるときに、書いた文とエラーの文を引き渡す。何も書いておらずエラーも
     /// なければ `None`。印が届き直すと従来の欄も作り直されるので、渡しても答え終えるまで（[`Self::forget`]）
     /// 手放さない。従来の欄は、書き足した文を [`Self::keep_text`] で書き戻す。
     pub fn hand_over(&mut self, id: &AttentionId) -> Option<HandedOver> {
-        let draft = self.0.get_mut(id)?;
+        let draft = self.find(id)?;
         // 従来の欄に案や見送りの理由の欄までは移せないので、書いた文は全部文章の欄へまとめる。
         draft.text = [
             std::mem::take(&mut draft.text),
@@ -312,7 +326,7 @@ impl Drafts {
 
     /// 引き渡したあとに、従来の欄で書き足した文。書きかけがなければ何もせず `false`。
     pub fn keep_text(&mut self, id: &AttentionId, text: String) -> bool {
-        let Some(draft) = self.0.get_mut(id) else {
+        let Some(draft) = self.find(id) else {
             return false;
         };
         draft.text = text;
@@ -321,12 +335,14 @@ impl Drafts {
 
     /// 送り直した。直前のエラーの文を消す。
     pub fn clear_error(&mut self, id: &AttentionId) -> bool {
-        self.0.get_mut(id).is_some_and(|d| d.error.take().is_some())
+        self.find(id).is_some_and(|d| d.error.take().is_some())
     }
 
     /// 答え終えた。書きかけを捨てる。
     pub fn forget(&mut self, id: &AttentionId) -> bool {
-        self.0.remove(id).is_some()
+        let before = self.0.len();
+        self.0.retain(|(other, _)| other != id);
+        self.0.len() < before
     }
 }
 
@@ -631,13 +647,14 @@ mod tests {
         let id = AttentionId("a".into());
         let mut drafts = Drafts::default();
         let first = view_of(&presentation());
-        drafts.edit(&id, |d| {
+        {
+            let d = drafts.edit(&id);
             d.text = "書きかけ".into();
             d.reason_text = "理由".into();
             d.write_edits("題を短く".into(), &first);
             d.toggle(&first.options[0], &first);
             d.error = Some("提示が更新されました".into());
-        });
+        }
         // 取り直した版でも、書いた文・選んだ案・エラーの文はそのまま。
         let mut again = presentation();
         again.presentation_id = "pr-2".into();
@@ -665,12 +682,13 @@ mod tests {
         assert_eq!(drafts.hand_over(&id), None);
         assert!(!drafts.keep_text(&id, "x".into()));
         let view = view_of(&presentation());
-        drafts.edit(&id, |d| {
+        {
+            let d = drafts.edit(&id);
             d.text = "書きかけ".into();
             d.write_edits("題を短く".into(), &view);
             d.reason_text = "費用が合わない".into();
             d.error = Some("提示が更新されました".into());
-        });
+        }
         let handed = HandedOver {
             text: "書きかけ\n\n題を短く\n\n費用が合わない".into(),
             error: Some("提示が更新されました".into()),
@@ -691,10 +709,10 @@ mod tests {
         assert!(drafts.forget(&id));
         assert_eq!(drafts.hand_over(&id), None);
         // 理由だけを書いていても渡す。案を選んだだけなら、渡すものはない。
-        drafts.edit(&id, |d| d.reason_text = "費用が合わない".into());
+        drafts.edit(&id).reason_text = "費用が合わない".into();
         assert_eq!(drafts.hand_over(&id).unwrap().text, "費用が合わない");
         drafts.forget(&id);
-        drafts.edit(&id, |d| d.toggle(&view.options[0], &view));
+        drafts.edit(&id).toggle(&view.options[0], &view);
         assert_eq!(drafts.hand_over(&id), None);
     }
 
