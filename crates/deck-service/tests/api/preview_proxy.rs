@@ -44,6 +44,23 @@ async fn serve_one(mut stream: TcpStream, release: Arc<Notify>) -> Option<()> {
         )
     };
     match path.as_str() {
+        "/page" | "/part" => {
+            let html = match path.as_str() {
+                "/page" => "<!doctype html><html><head><title>x</title></head></html>",
+                _ => "<li>x</li>",
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nETag: \"a\"\r\nX-Asked: {}\r\n\
+                 Content-Length: {}\r\n\r\n{html}",
+                text.to_ascii_lowercase()
+                    .lines()
+                    .filter(|line| line.starts_with("if-") || line.starts_with("accept-enc"))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                html.len()
+            );
+            stream.write_all(head.as_bytes()).await.ok()?;
+        }
         "/danger" => {
             let head = "HTTP/1.1 302 Found\r\n\
                 Location: http://localhost:PORT/next\r\n\
@@ -337,6 +354,44 @@ async fn the_app_is_shown_without_deck_credentials() {
             .body
             .starts_with("GET /echo HTTP/1.1\r\nHost: localhost:")
     );
+}
+
+/// 要素を選ぶスクリプトは、ページの移動の HTML にだけ入る。ほかの要求と応答は、そのまま通る。
+#[tokio::test]
+async fn only_pages_get_the_script() {
+    let entry = Entry::running().await;
+    let cookie = format!("Cookie: {}\r\n", entry.enter().await);
+    let fresh = "If-None-Match: \"a\"\r\nAccept-Encoding: gzip\r\n";
+    let visit = format!("{cookie}{fresh}Accept: text/html,application/xml;q=0.9,*/*;q=0.8\r\n");
+    let page = entry.get("/page", &visit).await;
+    assert_eq!(page.header("x-asked"), ["accept-encoding: identity"]);
+    assert!(page.header("etag").is_empty() && page.header("content-length").is_empty());
+    let src = page
+        .body
+        .split_once("<head><script src=\"")
+        .and_then(|(_, rest)| rest.split_once("\"></script><title>x</title></head></html>"))
+        .unwrap_or_else(|| panic!("{}", page.body))
+        .0
+        .to_owned();
+    // 中身は秘密でないので、Cookie なしで取れる。
+    let script = entry.get(&src, "").await;
+    assert_eq!(script.status, 200);
+    assert_eq!(
+        script.header("content-type"),
+        ["text/javascript; charset=utf-8"]
+    );
+    assert!(script.body.contains("deck_inspect"));
+
+    // 画面の部品を取る要求（fetch など）と、部品だけの HTML。
+    let fetched = entry
+        .get("/page", &format!("{cookie}{fresh}Accept: */*\r\n"))
+        .await;
+    assert!(!fetched.body.contains("<script"));
+    assert_eq!(fetched.header("etag"), ["\"a\""]);
+    assert!(fetched.header("x-asked")[0].contains("gzip"));
+    let part = entry.get("/part", &visit).await;
+    assert_eq!(part.body, "<li>x</li>");
+    assert_eq!(part.header("content-length"), ["10"]);
 }
 
 /// host 全体に効く見出しと、Deck の Cookie の上書きは、ブラウザに届かない。

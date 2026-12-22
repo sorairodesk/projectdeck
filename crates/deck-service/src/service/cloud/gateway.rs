@@ -518,7 +518,7 @@ struct AdoptArgs {
 }
 
 /// 制御文字と、見えない書式の文字（幅のない空白・向きの上書きなど）。窓口から来た文から取り除く。
-pub(super) fn invisible(c: char) -> bool {
+pub(in crate::service) fn invisible(c: char) -> bool {
     c.is_control() || super::oauth::invisible(c)
 }
 

@@ -59,6 +59,7 @@ mod sessions;
 pub use board::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudBoard, CloudBoardConfig, CommandLauncher,
 };
+pub(super) use gateway::invisible;
 pub(crate) use gateway::{AGENT_TOKEN_PREFIX, gateway_text};
 pub(crate) use mcp_scopes::is_mcp_scope_ask;
 pub(crate) use oauth::{OAuthError, OAuthWait, is_connect_ask};

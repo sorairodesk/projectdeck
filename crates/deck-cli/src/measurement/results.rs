@@ -2,7 +2,7 @@
 //! /v2/measurement-results` を、ターミナルや計測のスクリプトから使う。判定はサービスが付ける。
 
 use deck_api::{
-    IdeaId, IdempotencyKey, MeasuredBy, MeasurementResult, MeasurementResultList,
+    AttentionStatus, IdeaId, IdempotencyKey, MeasuredBy, MeasurementResult, MeasurementResultList,
     MeasurementTarget, MeasurementVerdict, RecordMeasurementResultRequest, Timestamp, TrackId,
     measurement_paths, percent_encode,
 };
@@ -192,6 +192,22 @@ pub fn measurement_result_lines(item: &MeasurementResult, offset_secs: i32) -> V
         let labels: Vec<&str> = item.reasons.iter().map(|r| r.label()).collect();
         lines.push(format!("  理由：{}", labels.join("、")));
     }
+    if let Some(ask) = &item.ask {
+        lines.push(match (ask.status, ask.decided) {
+            (AttentionStatus::Open, _) => {
+                format!("  判断待ち：答えを待っている（{}）", ask.attention.0)
+            }
+            (_, Some(verdict)) => {
+                let at = ask.resolved_at.map(|at| short(at, offset_secs));
+                format!(
+                    "  利用者の答え：{}  {}",
+                    verdict_text(verdict),
+                    at.unwrap_or_default()
+                )
+            }
+            (_, None) => "  判断待ち：答えないまま閉じた".into(),
+        });
+    }
     lines
 }
 
@@ -226,7 +242,8 @@ pub fn measurement_results_lines(list: &MeasurementResultList, offset_secs: i32)
 #[cfg(test)]
 mod tests {
     use deck_api::{
-        AcceptRule, AttachedMeasurement, MeasurementContract, MeasurementReason, MetricDirection,
+        AcceptRule, AttachedMeasurement, AttentionId, MeasurementAsk, MeasurementContract,
+        MeasurementReason, MetricDirection,
     };
 
     use super::super::parse_measurement;
@@ -335,6 +352,7 @@ mod tests {
             }),
             verdict: MeasurementVerdict::Reject,
             reasons: vec![MeasurementReason::TargetNotReached],
+            ask: None,
         };
         let unclear = MeasurementResult {
             contract: None,
@@ -361,6 +379,23 @@ mod tests {
         assert_eq!(lines[5], "  理由：目標に届いていない");
         assert!(lines[7].ends_with("（人）"));
         assert_eq!(lines[8], "  契約なし");
+        let mut asked = list.items[1].clone();
+        asked.ask = Some(MeasurementAsk {
+            attention: AttentionId("measurement:1".into()),
+            status: AttentionStatus::Open,
+            decided: None,
+            resolved_at: None,
+        });
+        let last = |item: &MeasurementResult| measurement_result_lines(item, 0).pop().unwrap();
+        assert_eq!(
+            last(&asked),
+            "  判断待ち：答えを待っている（measurement:1）"
+        );
+        let ask = asked.ask.as_mut().unwrap();
+        ask.status = AttentionStatus::Answered;
+        ask.decided = Some(MeasurementVerdict::Accept);
+        ask.resolved_at = Some(at);
+        assert!(last(&asked).starts_with("  利用者の答え：採る  "));
         assert_eq!(shown_mean(298.0 / 3.0).to_string(), "99.3333333");
         assert_eq!(
             measurement_results_lines(&MeasurementResultList::default(), 0),

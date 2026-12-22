@@ -18,6 +18,7 @@
 //! | worktree のフックの承認（`worktree_hooks.rs`） | セッションがないか終わった。作業が終わった |
 //! | CI の直しを止めた知らせ（`fix_loop.rs`） | 作業が終わった（CI が通った、PR が閉じたときは `fix_loop.rs` が閉じる） |
 //! | クラウドのエージェントの質問 | Track が Done かしまわれた（エージェントはもう答えを読めない） |
+//! | 計測の結果を採るか（`measurement/ask.rs`） | Track が Done かしまわれた（Idea に付けたものは、Idea を消したときに閉じる） |
 //! | bot の書き込みの承認（`dot_writes.rs`） | 始める Track の作業が終わった。動かす・送る・キューに入れる先が変わっていて、許可しても断られる（[`write_reason`]） |
 //! | 前の版の「main へ進めるか」 | いつでも（Deck はもう main を進めない） |
 //!
@@ -53,7 +54,7 @@ use deck_store::StoredState;
 
 use super::dot_writes::{DotWrite, dot_requester, same_repo};
 use super::stall_watch::track_prs;
-use super::{Inner, Service, is_dot_write, is_ended, lock, merge_queue, tracks};
+use super::{Inner, Service, is_dot_write, is_ended, lock, measurement, merge_queue, tracks};
 use super::{restart_permission, worktree_hooks};
 
 /// 再起動のあとの「作業を再開するか」に答えがないまま、開いておく長さ（7日）。
@@ -290,6 +291,10 @@ fn stale_reason(state: &Look<'_>, item: &AttentionItem, now: Timestamp) -> Optio
         write_reason(state, item)
     } else if super::is_cloud_ask(id) {
         cloud_asker(id)
+            .and_then(|track| track_id_over(state, &track, item.created_at))
+            .map(Over::reason)
+    } else if measurement::is_measurement_ask(id) {
+        measurement::asked_track(id)
             .and_then(|track| track_id_over(state, &track, item.created_at))
             .map(Over::reason)
     } else if worktree_hooks::is_hook_ask(id) {
