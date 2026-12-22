@@ -12,11 +12,11 @@ use deck_api::{
     MeasurementTarget,
 };
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::measurement::{self as m, ContractForm};
 use crate::route;
+use crate::view::small::{change_fn, click_fn, memo, spawn_local};
 use crate::view::time::local_time;
 
 /// 付いている契約の一覧。読み終わるまでは `None`。読めなかったときは理由。
@@ -107,9 +107,9 @@ pub fn MeasurementChip(target: MeasurementTarget) -> impl IntoView {
 pub fn MeasurementPanel(target: MeasurementTarget) -> impl IntoView {
     let index = use_context::<MeasurementIndex>().unwrap_or_else(MeasurementIndex::provide);
     let target = StoredValue::new(target);
-    let attached = Memo::new(move |_| target.with_value(|t| index.get(t)));
+    let attached = memo(move |_| target.with_value(|t| index.get(t)));
     // 読み直すたびに欄を作り直すと、書いている途中の入力欄から焦点が外れる。読めたかどうかだけを見る。
-    let loaded = Memo::new(move |_| index.items.with(Option::is_some));
+    let loaded = memo(move |_| index.items.with(Option::is_some));
     let editing = RwSignal::new(false);
     let confirming = RwSignal::new(false);
     let busy = RwSignal::new(false);
@@ -239,7 +239,7 @@ pub fn MeasurementPanel(target: MeasurementTarget) -> impl IntoView {
             None => view! {
                 <p class="weak">"付いていません。候補を試す前に、何を測り、どこまで良くなれば採るかを決めて付けます。"</p>
                 <div class="actions">
-                    <button type="button" on:click=start data-ui="measurement-attach">"付ける"</button>
+                    <button type="button" on:click=click_fn(start) data-ui="measurement-attach">"付ける"</button>
                 </div>
             }
             .into_any(),
@@ -252,13 +252,13 @@ pub fn MeasurementPanel(target: MeasurementTarget) -> impl IntoView {
                     </ul>
                     <p class="meta">{fixed}</p>
                     <div class="actions">
-                        <button type="button" disabled=move || busy.get() on:click=start data-ui="measurement-edit">
+                        <button type="button" disabled=move || busy.get() on:click=click_fn(start) data-ui="measurement-edit">
                             "付け直す"
                         </button>
                         <button
                             type="button"
                             disabled=move || busy.get()
-                            on:click=move |_| confirming.set(true)
+                            on:click=click_fn(move |_| confirming.set(true))
                             data-ui="measurement-remove"
                         >
                             "外す"
@@ -268,8 +268,8 @@ pub fn MeasurementPanel(target: MeasurementTarget) -> impl IntoView {
                         <div class="measurement-confirm" role="group" aria-label="計測の契約を外す">
                             <p class="hint">"外すと、この契約で測った候補を判定する基準がなくなります。"</p>
                             <div class="actions">
-                                <button type="button" disabled=move || busy.get() on:click=remove>"外す"</button>
-                                <button type="button" on:click=move |_| confirming.set(false)>"やめる"</button>
+                                <button type="button" disabled=move || busy.get() on:click=click_fn(remove)>"外す"</button>
+                                <button type="button" on:click=click_fn(move |_| confirming.set(false))>"やめる"</button>
                             </div>
                         </div>
                     })}
@@ -287,7 +287,7 @@ pub fn MeasurementPanel(target: MeasurementTarget) -> impl IntoView {
                 <TextField label="測るもの（単位も）" value=metric placeholder="p95 の応答時間（ms）" />
                 <label class="measurement-field">
                     "良くなる向き"
-                    <select on:change=move |ev| higher.set(event_target_value(&ev) == "higher")>
+                    <select on:change=change_fn(move |ev| higher.set(event_target_value(&ev) == "higher"))>
                         <option value="higher" selected=move || higher.get()>"大きいほど良い"</option>
                         <option value="lower" selected=move || !higher.get()>"小さいほど良い"</option>
                     </select>
@@ -302,13 +302,13 @@ pub fn MeasurementPanel(target: MeasurementTarget) -> impl IntoView {
                     <textarea
                         rows="3"
                         prop:value=move || forbidden.get()
-                        on:input=move |ev| forbidden.set(event_target_value(&ev))
+                        on:input=change_fn(move |ev| forbidden.set(event_target_value(&ev)))
                     ></textarea>
                     <span class="hint">{m::forbidden_hint()}</span>
                 </label>
                 <label class="measurement-field">
                     "採る条件"
-                    <select on:change=move |ev| rule.set(m::rule_of(&event_target_value(&ev)))>
+                    <select on:change=change_fn(move |ev| rule.set(m::rule_of(&event_target_value(&ev))))>
                         {m::RULES.into_iter().map(|(r, value, label)| view! {
                             <option value=value selected=move || rule.get() == r>{label}</option>
                         }).collect_view()}
@@ -318,7 +318,7 @@ pub fn MeasurementPanel(target: MeasurementTarget) -> impl IntoView {
                     <button type="submit" class="primary" disabled=move || busy.get()>
                         {move || if attached.with(Option::is_some) { "付け直す" } else { "付ける" }}
                     </button>
-                    <button type="button" on:click=move |_| editing.set(false)>"やめる"</button>
+                    <button type="button" on:click=click_fn(move |_| editing.set(false))>"やめる"</button>
                 </div>
             </form>
         })
@@ -359,7 +359,7 @@ fn MeasurementResults(
 ) -> impl IntoView {
     let all = RwSignal::new(false);
     // ボタンは一覧の外に置く。一覧と一緒に作り直すと、押したときに焦点が外れる。
-    let more = Memo::new(move |_| {
+    let more = memo(move |_| {
         let len = results.with(|r| r.as_ref().map_or(0, |list| list.items.len()));
         len.saturating_sub(m::RESULTS_SHOWN)
     });
@@ -398,7 +398,7 @@ fn MeasurementResults(
                 <button
                     type="button"
                     aria-expanded=move || all.get().to_string()
-                    on:click=move |_| all.update(|all| *all = !*all)
+                    on:click=click_fn(move |_| all.update(|all| *all = !*all))
                     data-ui="measurement-results-all"
                 >
                     {move || match all.get() {
@@ -448,7 +448,7 @@ fn TextField(
                 type="text"
                 placeholder=placeholder
                 prop:value=move || value.get()
-                on:input=move |ev| value.set(event_target_value(&ev))
+                on:input=change_fn(move |ev| value.set(event_target_value(&ev)))
             />
         </label>
     }

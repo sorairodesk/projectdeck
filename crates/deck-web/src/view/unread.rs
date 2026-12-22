@@ -23,6 +23,7 @@ use crate::sync::Shared;
 use crate::unread::{self, Before, Key, NewAt, ReadMarks, SaidIndex};
 use crate::view::minute;
 use crate::view::session::PaneScroll;
+use crate::view::small::{effect, memo};
 
 thread_local! {
     /// この端末の既読の位置。アプリが開いている間ずっと持つ。
@@ -266,7 +267,7 @@ pub fn install(shared: Shared) {
         VISIBLE.with(|visible| visible.try_set(browser::is_visible()));
     });
     // 取り直すたびに読み書きしないよう、セッションの顔ぶれが変わったときだけ片付ける。
-    let sessions = Memo::new(move |_| {
+    let sessions = memo(move |_| {
         let live = shared.cached.try_get() == Some(false);
         shared.snapshot.with(|s| {
             s.as_ref().filter(|_| live).map(|s| {
@@ -276,7 +277,7 @@ pub fn install(shared: Shared) {
             })
         })
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         if sessions.try_with(Option::is_none) != Some(false) {
             return;
         }
@@ -338,7 +339,7 @@ pub fn keep_read(target: Memo<Option<Reading>>) -> ReadSignal<Option<(Key, Befor
             showing.try_set(None);
         }
     };
-    Effect::new(move |_| {
+    effect(move |_| {
         let visible = VISIBLE.with(|v| v.try_get()).unwrap_or(true);
         if let Some(PaneShown(shown)) = shown {
             shown.track();

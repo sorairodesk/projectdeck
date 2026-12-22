@@ -8,10 +8,10 @@ use deck_api::{
     DecisionReasonCode, ExplainedAnswerRequest, IdempotencyKey,
 };
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::explained::{self, Draft, Drafts, ExplainedView, Picked, Presented};
 use crate::view::answer::{EditFold, edit_fold, receipt_for};
+use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
 use crate::{client, snooze};
 
@@ -29,7 +29,7 @@ fn drafts() -> ArcRwSignal<Drafts> {
 pub(super) fn hand_over(id: &AttentionId) -> Option<(String, Memo<Option<String>>)> {
     let text = drafts().try_update(|d| d.hand_over(id)).flatten()?;
     let (all, id) = (drafts(), id.clone());
-    let error = Memo::new(move |_| all.with(|d| d.read(&id, |d| d.error.clone())));
+    let error = memo(move |_| all.with(|d| d.read(&id, |d| d.error.clone())));
     Some((text, error))
 }
 
@@ -101,7 +101,7 @@ pub fn ExplainedGate(
     // 提示のやり直しのたびに増やす。増えると提示版を取り直す。
     let round = RwSignal::new(0_u32);
     let state = RwSignal::new(None::<Presented>);
-    Effect::new({
+    effect({
         let id = id.clone();
         move |_| {
             round.track();
@@ -126,7 +126,7 @@ pub fn ExplainedGate(
         Some(Presented::Failed(message)) => wrap(
             view! {
                 <p class="notice notice-error" role="alert">{message}</p>
-                <button type="button" on:click=move |_| { state.set(None); round.update(|r| *r += 1) }>
+                <button type="button" on:click=click_fn(move |_| { state.set(None); round.update(|r| *r += 1) })>
                     "もう一度提示する"
                 </button>
             }
@@ -164,7 +164,7 @@ fn ExplainedAnswer(
     let draft = DraftOf(id);
     let reason_code = draft.read(|d| d.reason_code);
     // 打つたびに知らせを読み上げ直さないよう、変わったときだけ描く。
-    let error = Memo::new(move |_| draft.track(|d| d.error.clone()));
+    let error = memo(move |_| draft.track(|d| d.error.clone()));
     let done = RwSignal::new(false);
 
     // `content` は送る内容の印。同じ版への同じ内容の再送には同じ鍵（二重に答えない）。
@@ -231,9 +231,9 @@ fn ExplainedAnswer(
                     data-key=key
                     aria-pressed=move || is_on().to_string()
                     disabled=locked
-                    on:click=move |_| {
+                    on:click=click_fn(move |_| {
                         shown.with_value(|view| draft.edit(|d| d.toggle(&option, view)));
-                    }
+                    })
                 >
                     {format!("{label}{mark}")}
                 </button>
@@ -308,13 +308,13 @@ fn ExplainedAnswer(
                     type="button"
                     class="primary"
                     disabled=move || locked() || draft.track(selected).is_empty()
-                    on:click=move |_| {
+                    on:click=click_fn(move |_| {
                         let keys = draft.read(selected);
                         send(
                             format!("choice:{}", keys.join(",")),
                             Box::new(move |p, key| explained::choice_request(p, &keys, None, key)),
                         );
-                    }
+                    })
                 >
                     "この案で回答する"
                 </button>
@@ -326,21 +326,21 @@ fn ExplainedAnswer(
                 placeholder="文章で答える"
                 aria-label="文章で答える"
                 prop:value=move || draft.track(|d| d.text.clone())
-                on:input=move |ev| {
+                on:input=change_fn(move |ev| {
                     draft.edit(|d| d.text = event_target_value(&ev));
-                }
+                })
             ></textarea>
             <div class="actions">
                 <button
                     type="button"
                     disabled=move || locked() || draft.track(|d| d.text.trim().is_empty())
-                    on:click=move |_| {
+                    on:click=click_fn(move |_| {
                         let body = draft.read(|d| d.text.clone());
                         send(
                             format!("text:{}", body.trim()),
                             Box::new(move |p, key| explained::text_request(p, &body, key)),
                         );
-                    }
+                    })
                 >
                     "文章で回答する"
                 </button>
@@ -348,12 +348,12 @@ fn ExplainedAnswer(
             <div class="answer-dismiss">
                 <select
                     aria-label="見送る理由"
-                    on:change=move |ev| {
+                    on:change=change_fn(move |ev| {
                         let picked = event_target_value(&ev);
                         if let Some((code, ..)) = REASONS.iter().find(|(_, value, _)| *value == picked) {
                             draft.edit(|d| d.reason_code = *code);
                         }
-                    }
+                    })
                 >
                     {REASONS
                         .iter()
@@ -366,14 +366,14 @@ fn ExplainedAnswer(
                     type="text"
                     aria-label="見送る理由の説明"
                     prop:value=move || draft.track(|d| d.reason_text.clone())
-                    on:input=move |ev| {
+                    on:input=change_fn(move |ev| {
                         draft.edit(|d| d.reason_text = event_target_value(&ev));
-                    }
+                    })
                 />
                 <button
                     type="button"
                     disabled=locked
-                    on:click=move |_| {
+                    on:click=click_fn(move |_| {
                         let note = draft.read(|d| d.reason_text.clone());
                         let reason = DecisionReason {
                             code: draft.read(|d| d.reason_code),
@@ -383,7 +383,7 @@ fn ExplainedAnswer(
                             format!("dismiss:{:?}:{}", reason.code, note.trim()),
                             Box::new(move |p, key| explained::dismiss_request(p, reason, key)),
                         );
-                    }
+                    })
                 >
                     "見送る"
                 </button>

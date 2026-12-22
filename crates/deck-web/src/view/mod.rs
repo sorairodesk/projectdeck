@@ -76,6 +76,7 @@ mod send_queue;
 mod session;
 mod share_panel;
 mod side_rail;
+mod small;
 mod snooze;
 mod start_thread;
 mod theme;

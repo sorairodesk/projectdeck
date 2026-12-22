@@ -18,7 +18,6 @@ use deck_api::{Column, TrackId, TriageDecision, TriageDecline, TriageHold};
 use leptos::prelude::*;
 use leptos::wasm_bindgen::JsCast;
 use leptos::web_sys;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::cards::{self, IdeaSlide};
 use crate::client;
@@ -30,6 +29,7 @@ use crate::view::idea_consult::IdeaConsultButton;
 use crate::view::idea_triage::{day_after, day_start};
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{Show, click_fn, effect, memo, spawn_local};
 
 /// 見送りを Issue に書くまで待つ時間（ミリ秒）。この間は取り消せる。
 const DECLINE_DELAY_MS: i32 = 5000;
@@ -85,7 +85,7 @@ pub fn IdeaSwipeEntry(shared: Shared, project: String) -> impl IntoView {
             data-ui="idea-swipe-open"
             node_ref=entry
             title="精査の要約を見ながら、Idea を1枚ずつ採用・見送り・保留する"
-            on:click=move |_| open.set(true)
+            on:click=click_fn(move |_| open.set(true))
         >
             "1枚ずつ見る"
         </button>
@@ -102,7 +102,7 @@ pub fn IdeaSwipeEntry(shared: Shared, project: String) -> impl IntoView {
 fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoView {
     // 決めたカード（採用・保留が書けた、見送りを待っている）。出来事が届いて列から消えるまで隠す。
     let acted = RwSignal::new(Vec::<String>::new());
-    let slides = Memo::new(move |_| {
+    let slides = memo(move |_| {
         let all = shared.snapshot.with(|s| {
             s.as_ref()
                 .map(|s| cards::idea_slides(s, &project))
@@ -118,7 +118,7 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
     // 今のカードが並びから消えたら（決めた、ほかで動いた）、同じ位置の次のカードにする。
     let index = RwSignal::new(0usize);
     let shown = RwSignal::new(None::<String>);
-    let current = Memo::new(move |_| {
+    let current = memo(move |_| {
         slides.with(|list| {
             let at = shown
                 .with(|id| {
@@ -129,7 +129,7 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
             list.get(at).cloned().map(|slide| (at, slide))
         })
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         let now = current.with(|c| c.as_ref().map(|(at, s)| (*at, s.id.clone())));
         if let Some((at, id)) = now {
             index.set(at);
@@ -153,7 +153,7 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
     let dialog = NodeRef::<leptos::html::Div>::new();
 
     // 開いたら、画面にフォーカスを移す。
-    Effect::new(move |_| {
+    effect(move |_| {
         if let Some(el) = dialog.get() {
             let _ = el.focus();
         }
@@ -442,13 +442,13 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
         (act.clone(), act.clone(), act.clone(), act.clone(), act);
     // 採用と見送りのボタンは、指で払う向きと矢印のキーと同じ側に置く。
     let decline = view! {
-        <button type="button" data-ui="idea-swipe-decline" disabled=move || busy.get() || none() on:click=move |_| act_d(Act::Decline)>
+        <button type="button" data-ui="idea-swipe-decline" disabled=move || busy.get() || none() on:click=click_fn(move |_| act_d(Act::Decline))>
             {if swapped { "見送る →" } else { "← 見送る" }}
         </button>
     }
     .into_any();
     let adopt = view! {
-        <button type="button" class="primary" data-ui="idea-swipe-adopt" disabled=move || busy.get() || none() on:click=move |_| act_a(Act::Adopt)>
+        <button type="button" class="primary" data-ui="idea-swipe-adopt" disabled=move || busy.get() || none() on:click=click_fn(move |_| act_a(Act::Adopt))>
             {if swapped { "← 採用" } else { "採用 →" }}
         </button>
     }
@@ -477,7 +477,7 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
             <div class="idea-swipe-head">
                 <strong>"Idea を1枚ずつ見る"</strong>
                 <span class="weak">{count}</span>
-                <button type="button" data-ui="idea-swipe-close" on:click=move |_| close.run(())>"閉じる"</button>
+                <button type="button" data-ui="idea-swipe-close" on:click=click_fn(move |_| close.run(()))>"閉じる"</button>
             </div>
             <p class="hint">
                 {adopt_key}" 採用、"{decline_key}" 見送り（5 秒のうちは取り消せる）、↑↓ 前と次、Enter 詳しく、H 2週間の保留。保留中と Issue のない Idea は出さない"
@@ -508,16 +508,16 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
             }}
             <div class="actions idea-swipe-actions">
                 {left}
-                <button type="button" data-ui="idea-swipe-prev" disabled=at_first on:click=move |_| act_p(Act::Prev)>"↑ 前"</button>
-                <button type="button" data-ui="idea-swipe-hold" disabled=move || busy.get() || none() on:click=move |_| act_h(Act::Hold)>"2週間保留"</button>
-                <button type="button" data-ui="idea-swipe-next" disabled=at_last on:click=move |_| act_n(Act::Next)>"↓ 次"</button>
+                <button type="button" data-ui="idea-swipe-prev" disabled=at_first on:click=click_fn(move |_| act_p(Act::Prev))>"↑ 前"</button>
+                <button type="button" data-ui="idea-swipe-hold" disabled=move || busy.get() || none() on:click=click_fn(move |_| act_h(Act::Hold))>"2週間保留"</button>
+                <button type="button" data-ui="idea-swipe-next" disabled=at_last on:click=click_fn(move |_| act_n(Act::Next))>"↓ 次"</button>
                 {right}
             </div>
             <div aria-live="polite">
                 {move || pending.get().map(|wait| view! {
                     <div class="idea-swipe-pending" data-ui="idea-swipe-pending">
                         <span>{format!("見送ります：{}", wait.label)}</span>
-                        <button type="button" data-ui="idea-swipe-undo" on:click=undo.clone()>"取り消す"</button>
+                        <button type="button" data-ui="idea-swipe-undo" on:click=click_fn(undo.clone())>"取り消す"</button>
                     </div>
                 })}
                 {move || note.get().map(|text| view! { <p class="hint">{text}</p> })}

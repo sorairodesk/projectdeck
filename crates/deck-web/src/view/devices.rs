@@ -4,11 +4,11 @@
 
 use deck_api::{Device, DeviceKind, DeviceList, HostId};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::view::load::load;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{For, Show, change_fn, spawn_local};
 
 /// 画面に出す、端末の説明。
 fn caption(device: &Device) -> &'static str {
@@ -95,7 +95,7 @@ pub fn DeviceMenu() -> impl IntoView {
                                 <input
                                     type="checkbox"
                                     prop:checked=device.available
-                                    on:change=move |ev| toggle(id.clone(), event_target_checked(&ev))
+                                    on:change=change_fn(move |ev| toggle(id.clone(), event_target_checked(&ev)))
                                 />
                                 {device.name.clone()}
                             </label>

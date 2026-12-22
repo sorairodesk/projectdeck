@@ -3,7 +3,6 @@
 
 use deck_api::{SessionId, StateSnapshot};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::agent_list::{self, RowView, SectionView};
 use crate::base::Connection;
@@ -13,6 +12,7 @@ use crate::sync::Shared;
 use crate::view::load::load;
 use crate::view::minute;
 use crate::view::parts::ColumnHeading;
+use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use crate::view::time::utc_offset_secs;
 use crate::view::trace::SlowCallsView;
 use crate::view::unread::{self as reads, NewMark};
@@ -32,7 +32,7 @@ fn paced<T: PartialEq + Send + Sync + 'static>(shared: Shared, inputs: Memo<T>) 
     // 待っている間か、その間に変わったか。
     let waiting = StoredValue::new(false);
     let changed = StoredValue::new(false);
-    Effect::new(move |ran: Option<()>| {
+    effect(move |ran: Option<()>| {
         // Memo は読むまで元の値を購読しない。
         inputs.with(|_| ());
         if ran.is_none() {
@@ -80,7 +80,7 @@ fn queue(shared: Shared, pace: bool) -> Queue {
         ..
     } = shared;
     // 一覧の元になる値と接続が変わったら取り直す。値は出来事（SSE）で手元の状態に入る。
-    let inputs = Memo::new(move |_| {
+    let inputs = memo(move |_| {
         let online = connection.with(|c| *c == Connection::Online);
         snapshot.with(|s| {
             let values = s.as_ref().map(|s| {
@@ -105,13 +105,13 @@ fn queue(shared: Shared, pace: bool) -> Queue {
         }
         client::fetch_agents()
     });
-    let offline = Memo::new(move |_| {
+    let offline = memo(move |_| {
         connection.with(|c| matches!(c, Connection::Offline(_)))
             || loaded.error.with(Option::is_some)
     });
     // 「何分前」は1分ごとに進める。比べる相手はサービスの時刻なので、サービスの時計に寄せる。
     let minute = minute::current(clock_skew);
-    let sections = Memo::new(move |_| {
+    let sections = memo(move |_| {
         let now = minute.get();
         snapshot.with(|s| {
             // 一覧の応答にない事柄は、手元の状態から引く。
@@ -151,7 +151,7 @@ fn Sections(
             key=|section| section.name
             children=move |section| {
                 let name = section.name;
-                let rows = Memo::new(move |_| {
+                let rows = memo(move |_| {
                     sections.with(|all| {
                         all.iter()
                             .find(|s| s.name == name)
@@ -191,7 +191,7 @@ pub fn AttentionRest(shared: Shared) -> impl IntoView {
 async fn attention_rest(shared: Shared) -> AnyView {
     let snapshot = shared.snapshot;
     let Queue { sections, error } = queue(shared, true);
-    let shown = Memo::new(move |_| agent_list::after_questions(sections.get().unwrap_or_default()));
+    let shown = memo(move |_| agent_list::after_questions(sections.get().unwrap_or_default()));
     view! {
         {move || error.get().map(|error| view! { <p class="notice notice-error">{error}</p> })}
         <Sections snapshot=snapshot sections=shown />
@@ -206,11 +206,10 @@ async fn attention_rest(shared: Shared) -> AnyView {
 pub fn AgentsPage(shared: Shared) -> impl IntoView {
     let snapshot = shared.snapshot;
     let Queue { sections, error } = queue(shared, false);
-    let shown = Memo::new(move |_| sections.get().unwrap_or_default());
-    let count = Memo::new(move |_| sections.with(|s| s.as_ref().map(Vec::len)));
+    let shown = memo(move |_| sections.get().unwrap_or_default());
+    let count = memo(move |_| sections.with(|s| s.as_ref().map(Vec::len)));
     // どれかに新着があれば、まとめて既読にする操作を出す。
-    let any_new =
-        Memo::new(move |_| snapshot.with(|s| s.as_ref().is_some_and(reads::agents_any_new)));
+    let any_new = memo(move |_| snapshot.with(|s| s.as_ref().is_some_and(reads::agents_any_new)));
     let read_all = move |_| {
         snapshot.try_with_untracked(|s| {
             if let Some(s) = s {
@@ -223,7 +222,7 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
             {move || error.get().map(|error| view! { <p class="notice notice-error">{error}</p> })}
             <Show when=move || any_new.get()>
                 <div class="actions">
-                    <button type="button" data-ui="agents-read-all" on:click=read_all>
+                    <button type="button" data-ui="agents-read-all" on:click=click_fn(read_all)>
                         "すべて既読にする"
                     </button>
                 </div>
@@ -253,14 +252,14 @@ fn AgentRow(
     let href = first.href.clone();
     let row = {
         let key = key.clone();
-        Memo::new(move |_| {
+        memo(move |_| {
             rows.with(|rows| rows.iter().find(|row| row.key == key).cloned())
                 .unwrap_or_else(|| first.clone())
         })
     };
     // まだ読んでいない bot の返答か節目の知らせがあれば、印を添える。
     let session = SessionId(key.clone());
-    let fresh = Memo::new(move |_| {
+    let fresh = memo(move |_| {
         snapshot.with(|s| {
             s.as_ref()
                 .is_some_and(|s| reads::session_is_new(s, &session))

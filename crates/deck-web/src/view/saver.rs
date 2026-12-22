@@ -4,6 +4,7 @@ use leptos::prelude::*;
 
 use crate::base::{DataMode, ModeState, SaverReason};
 use crate::sync::{self, Shared};
+use crate::view::small::{Show, click_fn};
 
 fn reason_text(reason: Option<SaverReason>) -> &'static str {
     match reason {
@@ -46,7 +47,7 @@ pub fn SaverBand(shared: Shared) -> impl IntoView {
                 <button
                     type="button"
                     class="saver-button"
-                    on:click=move |_| sync::choose_mode(shared, DataMode::Normal)
+                    on:click=click_fn(move |_| sync::choose_mode(shared, DataMode::Normal))
                 >
                     "通常に戻す"
                 </button>
@@ -64,7 +65,7 @@ pub fn SaverSwitch(shared: Shared) -> impl IntoView {
             <button
                 type="button"
                 class="saver-button saver-switch"
-                on:click=move |_| sync::choose_mode(shared, DataMode::Saver)
+                on:click=click_fn(move |_| sync::choose_mode(shared, DataMode::Saver))
             >
                 "通信量を抑える"
             </button>

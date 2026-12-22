@@ -12,9 +12,9 @@ use std::collections::HashMap;
 use deck_api::attention_groups::RecordGroupAnswerRequest;
 use deck_api::{AnswerRequest, AttentionId, AttentionItem};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::attention_merge;
+use crate::view::small::{click_fn, spawn_local};
 use crate::view::time::now;
 use crate::{answer, client};
 
@@ -168,7 +168,7 @@ pub(super) fn ForwardReportView() -> impl IntoView {
             <div class=class role="status" data-ui="merge-report">
                 <p>{head}</p>
                 <ul class="merge-report-lines">{lines}</ul>
-                <button type="button" class="button" on:click=move |_| report.set(None)>"閉じる"</button>
+                <button type="button" class="button" on:click=click_fn(move |_| report.set(None))>"閉じる"</button>
             </div>
         })
     }

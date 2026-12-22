@@ -15,13 +15,14 @@ use crate::threads::{self, Handoff};
 use crate::view::load::{Loaded, load};
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::root::embedded_frame;
+use crate::view::small::{click_fn, effect, memo};
 
 /// 出来事のストリームがつながり直した回数。取り直すきっかけに使う。切れたときには進めない（切れている
 /// ときに取りに行くと、失敗の知らせが出るだけになる）。
 pub fn reconnects(shared: Shared) -> RwSignal<u32> {
     let count = RwSignal::new(0);
-    let online = Memo::new(move |_| shared.connection.with(|c| matches!(c, Connection::Online)));
-    Effect::new(move |seen: Option<()>| {
+    let online = memo(move |_| shared.connection.with(|c| matches!(c, Connection::Online)));
+    effect(move |seen: Option<()>| {
         if online.get() && seen.is_some() {
             count.update(|count: &mut u32| *count = count.wrapping_add(1));
         }
@@ -52,7 +53,7 @@ pub fn ThreadHandoff(
         reconnected.track();
         client::fetch_coordinators()
     });
-    let has_bot = Memo::new(move |_| {
+    let has_bot = memo(move |_| {
         let project = data.with(|page| page.as_ref().map(|page| page.project.clone()))?;
         coordinators.data.with(|list| {
             let list = list.as_ref()?;
@@ -62,7 +63,7 @@ pub fn ThreadHandoff(
     // bot の画面の右の欄（iframe）の中では渡さない。左に開いている bot の入力欄には、ここで足した下書きが
     // 入らず、左で書いた文に上書きされるため。
     let framed = embedded_frame();
-    let blocked = Memo::new(move |_| {
+    let blocked = memo(move |_| {
         if framed {
             return Some(
                 "bot の画面の右の欄からは渡せません。スレッドの画面を直接開くと渡せます。",
@@ -132,7 +133,7 @@ pub fn ThreadHandoff(
                 aria-describedby=HINT_ID
                 disabled=move || blocked.with(Option::is_some)
                 data-ui="thread-handoff"
-                on:click=hand_off
+                on:click=click_fn(hand_off)
             >
                 "結論を bot に渡す"
             </button>

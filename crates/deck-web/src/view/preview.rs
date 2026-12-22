@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use deck_api::{PreviewState, SessionId, TrackId, TrackPreview, TrackPreviewLog};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::browser;
 use crate::client;
@@ -18,6 +17,7 @@ use crate::preview::{
 };
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::preview_inspect::PreviewInspect;
+use crate::view::small::{Show, click_fn, memo, spawn_local};
 
 /// 枠の中のページに許すこと。Deck の画面を移す許し（`allow-top-navigation`）は付けない。
 const SANDBOX: &str = "allow-scripts allow-same-origin allow-forms allow-popups allow-modals \
@@ -58,9 +58,9 @@ pub fn PreviewView(
     // 押した操作の数。操作の前に頼んだ取り直しの遅い応答で、結果を上書きしない。
     let acts = StoredValue::new(0_u32);
 
-    let state = Memo::new(move |_| preview.with(|p| p.as_ref().map(|p| p.state)));
-    let live = Memo::new(move |_| state.get().is_some_and(is_live));
-    let viewable = Memo::new(move |_| preview.with(|p| p.as_ref().is_some_and(|p| p.viewable)));
+    let state = memo(move |_| preview.with(|p| p.as_ref().map(|p| p.state)));
+    let live = memo(move |_| state.get().is_some_and(is_live));
+    let viewable = memo(move |_| preview.with(|p| p.as_ref().is_some_and(|p| p.viewable)));
 
     let load_log = move || {
         spawn_local(async move {
@@ -263,17 +263,17 @@ pub fn PreviewView(
                         class:primary=move || !live.get()
                         disabled=move || !live.get() && !preview.with(|p| p.as_ref().is_some_and(can_start))
                         aria-busy=move || acting.get().is_some().to_string()
-                        on:click=act
+                        on:click=click_fn(act)
                     >
                         {move || acting.get().unwrap_or(if live.get() { "止める" } else { "始める" })}
                     </button>
                     <Show when=move || viewable.get()>
-                        <button type="button" class:primary=move || frame.with(Option::is_none) disabled=move || working.get() on:click=open_here>
+                        <button type="button" class:primary=move || frame.with(Option::is_none) disabled=move || working.get() on:click=click_fn(open_here)>
                             {move || if frame.with(Option::is_some) { "開き直す" } else { "ここで開く" }}
                         </button>
-                        <button type="button" on:click=open_tab>"新しいタブで開く"</button>
+                        <button type="button" on:click=click_fn(open_tab)>"新しいタブで開く"</button>
                     </Show>
-                    <button type="button" aria-expanded=move || log_open.get().to_string() on:click=toggle_log>
+                    <button type="button" aria-expanded=move || log_open.get().to_string() on:click=click_fn(toggle_log)>
                         "出力"
                     </button>
                 </div>
@@ -303,7 +303,7 @@ pub fn PreviewView(
                             class="tab"
                             class:on=move || device.get() == one
                             aria-pressed=move || (device.get() == one).to_string()
-                            on:click=move |_| { device.try_set(one); }
+                            on:click=click_fn(move |_| { device.try_set(one); })
                         >
                             {one.label()}
                         </button>

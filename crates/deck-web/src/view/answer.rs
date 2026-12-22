@@ -38,11 +38,11 @@ use deck_api::{
     ChoiceAnswer, DenyAnswer, DismissAnswer, PermissionRequest, StateSnapshot, TextAnswer,
 };
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::answer::{self, Dropped, Hold, Holds, Notice, Outcome, SentAnswer};
 use crate::view::choices::{ChoiceButtons, ChoiceItem};
 use crate::view::explained::{self, ExplainedGate};
+use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
 use crate::{browser, client};
 
@@ -148,7 +148,7 @@ pub fn install(snapshot: RwSignal<Option<StateSnapshot>>) {
     }
     SNAPSHOT.set(Some(snapshot));
     let all = holds();
-    let open = Memo::new(move |_| {
+    let open = memo(move |_| {
         snapshot.with(|s| {
             s.as_ref().map(|s| {
                 s.attention
@@ -160,7 +160,7 @@ pub fn install(snapshot: RwSignal<Option<StateSnapshot>>) {
     });
     {
         let all = all.clone();
-        Effect::new(move |_| {
+        effect(move |_| {
             open.with(|open| {
                 if let Some(open) = open {
                     all.maybe_update(|h| h.close_missing(|id| open.contains(id)));
@@ -171,7 +171,7 @@ pub fn install(snapshot: RwSignal<Option<StateSnapshot>>) {
     }
     {
         let all = all.clone();
-        Effect::new(move |_| {
+        effect(move |_| {
             let pending = all.with(Holds::pending);
             store_pending(&pending);
         });
@@ -412,7 +412,7 @@ fn notice_text(notice: &Notice) -> String {
 pub fn HeldNotices(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
     let holds = holds();
     let last = receipt();
-    let open = Memo::new(move |_| {
+    let open = memo(move |_| {
         snapshot.with(|s| {
             s.as_ref()
                 .map(|s| {
@@ -441,7 +441,7 @@ pub fn HeldNotices(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
                 {shown.material.then(|| view! {
                     <super::attention::MaterialMarkButton id=shown.id />
                 })}
-                <button type="button" class="notice-action" on:click=move |_| last.set(None)>
+                <button type="button" class="notice-action" on:click=click_fn(move |_| last.set(None))>
                     "閉じる"
                 </button>
             </div>
@@ -464,7 +464,7 @@ pub fn HeldNotices(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
                             <button
                                 type="button"
                                 class="notice-action"
-                                on:click=move |_| holds.update(|h| h.dismiss(&id))
+                                on:click=click_fn(move |_| holds.update(|h| h.dismiss(&id)))
                             >
                                 "閉じる"
                             </button>
@@ -481,7 +481,7 @@ pub fn HeldNotices(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
             view! {
                 <div class="notice notice-amber answer-queued-count" role="status" data-ui="answer-queued-count">
                     <span>{format!("未送信の答えが {count} 件あります。つながったら順に送ります。")}</span>
-                    <button type="button" class="notice-action" on:click=move |_| flush_queued()>
+                    <button type="button" class="notice-action" on:click=click_fn(move |_| flush_queued())>
                         "今送ってみる"
                     </button>
                 </div>
@@ -660,7 +660,7 @@ fn PermissionAnswer(
     // 修正して許可するときの、直している入力。`None` は直していない。
     let editing = RwSignal::new(None::<String>);
     // 直しているか。打つたびに欄を描き直さない（入力の場所を失わない）よう、切り替わりだけを伝える。
-    let is_editing = Memo::new(move |_| editing.with(Option::is_some));
+    let is_editing = memo(move |_| editing.with(Option::is_some));
     let edit_error = RwSignal::new(None::<&'static str>);
     let bot_write = answer::is_bot_write(&item.id);
     let impact = impact_view(&item);
@@ -675,7 +675,7 @@ fn PermissionAnswer(
         .as_ref()
         .map(|path| format!("止められたパス：{path}"));
     let request = StoredValue::new(request);
-    let allowed = Memo::new(move |_| {
+    let allowed = memo(move |_| {
         full.with(|full| request.with_value(|r| answer::can_allow(r, full.as_deref())))
     });
 
@@ -749,9 +749,9 @@ fn PermissionAnswer(
                         rows="8"
                         aria-label="直す入力"
                         prop:value=move || editing.get().unwrap_or_default()
-                        on:input=move |ev| {
+                        on:input=change_fn(move |ev| {
                             editing.try_set(Some(event_target_value(&ev)));
-                        }
+                        })
                     ></textarea>
                     {move || edit_error.get().map(|text| view! { <p class="notice notice-error" role="alert">{text}</p> })}
                     <div class="actions">
@@ -759,17 +759,17 @@ fn PermissionAnswer(
                             type="button"
                             class="primary"
                             disabled=move || sending.locked()
-                            on:click=send_edit
+                            on:click=click_fn(send_edit)
                         >
                             "この内容で許可"
                         </button>
                         <button
                             type="button"
                             disabled=move || sending.locked()
-                            on:click=move |_| {
+                            on:click=click_fn(move |_| {
                                 editing.try_set(None);
                                 edit_error.try_set(None);
-                            }
+                            })
                         >
                             "やめる"
                         </button>
@@ -790,7 +790,7 @@ fn PermissionAnswer(
                     view! {
                         <p class="notice notice-amber">"内容が省略されています。全文を読み込むと許可できます。"</p>
                         <div class="actions">
-                            <button type="button" disabled=move || loading.get() on:click=load>
+                            <button type="button" disabled=move || loading.get() on:click=click_fn(load)>
                                 "全文を読み込む"
                             </button>
                         </div>
@@ -813,9 +813,9 @@ fn PermissionAnswer(
                     <input
                         type="checkbox"
                         prop:checked=move || remember.get()
-                        on:change=move |ev| {
+                        on:change=change_fn(move |ev| {
                             remember.try_set(event_target_checked(&ev));
-                        }
+                        })
                     />
                     "このセッションでは以後も許可する"
                 </label>
@@ -827,9 +827,9 @@ fn PermissionAnswer(
             placeholder="拒否する理由（任意）"
             aria-label="拒否する理由"
             prop:value=move || reason.get()
-            on:input=move |ev| {
+            on:input=change_fn(move |ev| {
                 reason.try_set(event_target_value(&ev));
-            }
+            })
         ></textarea>
         <div class="actions">
             // 直しているあいだは、見せた入力のままの「許可」は押せない（直した入力は「この内容で許可」で送る）。
@@ -837,7 +837,7 @@ fn PermissionAnswer(
                 type="button"
                 class="primary"
                 disabled=move || sending.locked() || !allowed.get() || is_editing.get()
-                on:click=move |_| {
+                on:click=click_fn(move |_| {
                     if is_editing.try_get_untracked() != Some(false) {
                         return;
                     }
@@ -846,7 +846,7 @@ fn PermissionAnswer(
                         edited_input: None,
                         edited_risk: None,
                     }))
-                }
+                })
             >
                 "許可"
             </button>
@@ -855,7 +855,7 @@ fn PermissionAnswer(
                     type="button"
                     data-ui="answer-edit"
                     disabled=move || sending.locked() || !allowed.get() || is_editing.get()
-                    on:click=start_edit
+                    on:click=click_fn(start_edit)
                 >
                     "修正して許可"
                 </button>
@@ -864,13 +864,13 @@ fn PermissionAnswer(
                 type="button"
                 data-ui="answer-deny"
                 disabled=move || sending.locked()
-                on:click=move |_| {
+                on:click=click_fn(move |_| {
                     sending.send(AttentionAnswer::Deny(DenyAnswer {
                         message: reason
                             .try_with_untracked(|r| r.trim().to_owned())
                             .unwrap_or_default(),
                     }))
-                }
+                })
             >
                 "拒否"
             </button>
@@ -884,15 +884,14 @@ fn PermissionAnswer(
 fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
     let id = item.id.clone();
     let holds = holds();
-    let hold = Memo::new(move |_| {
-        holds.with(|h| h.get(&id).map(|held| held.hold.clone()).unwrap_or_default())
-    });
+    let hold =
+        memo(move |_| holds.with(|h| h.get(&id).map(|held| held.hold.clone()).unwrap_or_default()));
     let text = RwSignal::new(String::new());
     // 正式パック（#246）の対象から外れてこの欄に替わったときは、そこで書いていた文とエラーの文を引き継ぐ。
     // 印が届き直すとこの欄も作り直されるので、書き足した文も書き戻しておく（引き継いだときだけ残る）。
     if let Some((handed, error)) = explained::hand_over(&item.id) {
         text.set(handed);
-        Effect::new(move |_| {
+        effect(move |_| {
             if let Some(error) = error.get() {
                 sending.error.set(Some(error));
             }
@@ -948,19 +947,19 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
             placeholder="文章で答える"
             aria-label="文章で答える"
             prop:value=move || text.get()
-            on:input=move |ev| {
+            on:input=change_fn(move |ev| {
                 write.try_run(event_target_value(&ev));
-            }
+            })
         ></textarea>
         <div class="actions">
             <button
                 type="button"
                 disabled=move || others_locked() || text.with(|t| t.trim().is_empty())
-                on:click=move |_| {
+                on:click=click_fn(move |_| {
                     sending.send(AttentionAnswer::Text(TextAnswer {
                         text: text.get_untracked().trim().to_owned(),
                     }))
-                }
+                })
             >
                 "文章で回答する"
             </button>
@@ -968,9 +967,9 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
                 type="button"
                 disabled=others_locked
                 hidden=move || blocked.get()
-                on:click=move |_| {
+                on:click=click_fn(move |_| {
                     sending.send(AttentionAnswer::Dismiss(DismissAnswer { reason: None }))
-                }
+                })
             >
                 "取り下げ"
             </button>
@@ -996,9 +995,9 @@ fn rollback_view(
                         class="notice-action"
                         data-ui="answer-rollback-dismiss"
                         disabled=locked
-                        on:click=move |_| {
+                        on:click=click_fn(move |_| {
                             sending.send(AttentionAnswer::Dismiss(DismissAnswer { reason: None }))
-                        }
+                        })
                     >
                         {answer::ROLLBACK_DISMISS_LABEL}
                     </button>
@@ -1030,9 +1029,9 @@ fn missing_view(
                 class="notice-action"
                 data-ui="attention-ask-back"
                 disabled=locked
-                on:click=move |_| {
+                on:click=click_fn(move |_| {
                     write.try_run(ask_back.clone());
-                }
+                })
             >
                 "聞き返す文を入れる"
             </button>
@@ -1100,10 +1099,10 @@ fn second_press_view(
                 </p>
             })}
             <div class="actions">
-                <button type="button" class="primary" on:click=move |_| decide()>
+                <button type="button" class="primary" on:click=click_fn(move |_| decide())>
                     {decide_label}
                 </button>
-                <button type="button" on:click=move |_| back()>"選び直す"</button>
+                <button type="button" on:click=click_fn(move |_| back())>"選び直す"</button>
             </div>
         </div>
     }
@@ -1226,15 +1225,15 @@ fn one_tap_choices(
                     <button
                         type="button"
                         class="primary"
-                        on:click=move |_| {
+                        on:click=click_fn(move |_| {
                             holds().update(|h| {
                                 h.undo(&id.get_value());
                             });
-                        }
+                        })
                     >
                         "取り消す"
                     </button>
-                    <button type="button" on:click=move |_| send_held(id.get_value(), true)>
+                    <button type="button" on:click=click_fn(move |_| send_held(id.get_value(), true))>
                         "今すぐ送る"
                     </button>
                     <span class="answer-hold-left" aria-hidden="true">
@@ -1263,7 +1262,7 @@ fn one_tap_choices(
                 <button
                     type="button"
                     class="notice-action"
-                    on:click=move |_| send_held(id.get_value(), true)
+                    on:click=click_fn(move |_| send_held(id.get_value(), true))
                 >
                     "もう一度送る"
                 </button>
@@ -1401,11 +1400,11 @@ pub(super) fn edit_fold(fold: EditFold) -> AnyView {
             <select
                 aria-label="直す案"
                 prop:value=move || picked.get().map(|index| index.to_string()).unwrap_or_default()
-                on:change=move |ev| {
+                on:change=change_fn(move |ev| {
                     if let Ok(index) = event_target_value(&ev).parse::<u32>() {
                         pick.try_run(index);
                     }
-                }
+                })
             >
                 {pick_again}
                 {options}
@@ -1416,9 +1415,9 @@ pub(super) fn edit_fold(fold: EditFold) -> AnyView {
                 placeholder="直してほしいこと（例：題を短くする）"
                 aria-label="直してほしいこと"
                 prop:value=move || edits.get()
-                on:input=move |ev| {
+                on:input=change_fn(move |ev| {
                     write.try_run(event_target_value(&ev));
-                }
+                })
             ></textarea>
             <div class="actions">
                 <button
@@ -1429,9 +1428,9 @@ pub(super) fn edit_fold(fold: EditFold) -> AnyView {
                             || picked.with(Option::is_none)
                             || edits.with(|t| t.trim().is_empty())
                     }
-                    on:click=move |_| {
+                    on:click=click_fn(move |_| {
                         send.try_run(());
-                    }
+                    })
                 >
                     {send_label}
                 </button>
@@ -1554,10 +1553,10 @@ fn multi_choices(
                     role="checkbox"
                     aria-checked=move || on().to_string()
                     disabled=move || blocked.get()
-                    on:click=move |_| {
+                    on:click=click_fn(move |_| {
                         confirming.set(false);
                         selected.update(|s| answer::toggle(s, index, true));
-                    }
+                    })
                 >
                     <span class="option-box multi" aria-hidden="true"></span>
                     <span>{option}</span>
@@ -1582,13 +1581,13 @@ fn multi_choices(
                 type="button"
                 class="primary"
                 disabled=move || sending.locked() || blocked.get() || selected.with(Vec::is_empty)
-                on:click=move |_| {
+                on:click=click_fn(move |_| {
                     if heavy {
                         confirming.set(true);
                     } else {
                         send();
                     }
-                }
+                })
             >
                 "回答する"
             </button>

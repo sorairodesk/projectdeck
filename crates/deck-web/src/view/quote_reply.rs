@@ -8,6 +8,7 @@ use leptos::prelude::*;
 use crate::composer::{InsertAt, InsertShape};
 use crate::quote_reply::{quote_reply, source};
 use crate::view::composer::ComposerSlot;
+use crate::view::small::click_fn;
 
 /// 発言の本文から引用を作り、引ける行があれば引用して返すボタンを返す（空白やコードの囲みだけの
 /// 発言では出さない）。引用は発言を並べるときに1度だけ作り、本文は持たない。
@@ -70,7 +71,7 @@ fn QuoteReplyButton(
                 aria-label=move || label.try_get_value().unwrap_or_default()
                 disabled=move || slot.blocked()
                 on:pointerdown=on_press
-                on:click=on_click
+                on:click=click_fn(on_click)
             >
                 "引用して返す"
             </button>

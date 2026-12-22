@@ -23,6 +23,7 @@ use crate::view::minute;
 use crate::view::parts::{IconSize, ProjectIcon};
 use crate::view::pins;
 use crate::view::saver::SaverSwitch;
+use crate::view::small::{For, Show, click_fn, effect, memo};
 use crate::view::snooze as snoozing;
 use crate::view::theme::ThemeSwitch;
 use crate::view::time::{now, utc_offset_secs};
@@ -33,7 +34,7 @@ type Jump = Memo<Option<(usize, String)>>;
 
 /// 開いている判断待ちの数（スヌーズ中を除く）と、一覧のいちばん上の1件。
 fn waiting_jump(shared: Shared) -> Jump {
-    Memo::new(move |_| {
+    memo(move |_| {
         shared.snapshot.with(|s| {
             let s = s.as_ref()?;
             let first = snoozing::shown(s).into_iter().next()?;
@@ -46,7 +47,7 @@ fn waiting_jump(shared: Shared) -> Jump {
 /// （[`unread::agents_have_new`]）で、bot が知らせる作業のセッションは入れない（一覧の組には出すので、組の件数の
 /// ほうが多いことがある）。
 fn finished_jump(shared: Shared) -> Jump {
-    Memo::new(move |_| {
+    memo(move |_| {
         shared.snapshot.with(|s| {
             let s = s.as_ref()?;
             let bots = unread::projects_with_bot(s);
@@ -59,7 +60,7 @@ fn finished_jump(shared: Shared) -> Jump {
 
 /// Agent の一覧に出るセッション（bot を除く）に、まだ読んでいない返答や知らせがあるか（未読の印）。
 fn agents_new(shared: Shared) -> Memo<bool> {
-    Memo::new(move |_| {
+    memo(move |_| {
         shared
             .snapshot
             .with(|s| s.as_ref().is_some_and(unread::agents_have_new))
@@ -167,7 +168,7 @@ fn SectionHead(
                 aria-expanded=move || (!fold.on.get()).to_string()
                 data-ui="nav-section-toggle"
                 data-ui-key=key
-                on:click=move |_| fold.toggle()
+                on:click=click_fn(move |_| fold.toggle())
             >
                 {chevron_icon()}
             </button>
@@ -180,13 +181,12 @@ fn SectionHead(
 #[component]
 pub fn DeckNav(shared: Shared, page: Signal<Page>) -> impl IntoView {
     let Shared { snapshot, mode, .. } = shared;
-    let show_icons = Memo::new(move |_| !mode.get().mode.is_saver());
-    let board = Memo::new(move |_| snapshot.with(|s| s.as_ref().map(pins::board)));
-    let active = Memo::new(move |_| {
-        board.with(|b| b.as_ref().map(|b| b.active.clone()).unwrap_or_default())
-    });
-    let inactive = Memo::new(move |_| board.with(|b| b.as_ref().map_or(0, |b| b.inactive.len())));
-    let current = Memo::new(move |_| page.with(|p| p.project().map(|id| id.0.clone())));
+    let show_icons = memo(move |_| !mode.get().mode.is_saver());
+    let board = memo(move |_| snapshot.with(|s| s.as_ref().map(pins::board)));
+    let active =
+        memo(move |_| board.with(|b| b.as_ref().map(|b| b.active.clone()).unwrap_or_default()));
+    let inactive = memo(move |_| board.with(|b| b.as_ref().map_or(0, |b| b.inactive.len())));
+    let current = memo(move |_| page.with(|p| p.project().map(|id| id.0.clone())));
     let tab = Signal::derive(move || page.with(Page::tab));
     let waiting = waiting_jump(shared);
     let finished = finished_jump(shared);
@@ -247,7 +247,7 @@ pub fn DeckNav(shared: Shared, page: Signal<Page>) -> impl IntoView {
                 aria-label=move || if bar.on.get() { "左のバーを開く" } else { "左のバーを畳む" }
                 aria-expanded=move || (!bar.on.get()).to_string()
                 data-ui="nav-toggle"
-                on:click=move |_| bar.toggle()
+                on:click=click_fn(move |_| bar.toggle())
             >
                 {sidebar_icon()}
                 <span class="nav-label">"バーを畳む"</span>
@@ -298,7 +298,7 @@ pub fn DeckNav(shared: Shared, page: Signal<Page>) -> impl IntoView {
                 title=move || if more_open() { "その他を畳む" } else { "その他を開く" }
                 aria-expanded=move || more_open().to_string()
                 data-ui="nav-more"
-                on:click=move |_| more_fold.toggle()
+                on:click=click_fn(move |_| more_fold.toggle())
             >
                 {more_icon()}
                 <span class="nav-label">"その他"</span>
@@ -417,9 +417,9 @@ fn MoreMenu(
         ..
     } = shared;
     let tab = Signal::derive(move || page.with(Page::tab));
-    let current = Memo::new(move |_| page.with(|p| p.project().cloned()));
+    let current = memo(move |_| page.with(|p| p.project().cloned()));
     // 取得元ごとの行。「接続」の印もここから決める（#315）。
-    let sources = Memo::new(move |_| {
+    let sources = memo(move |_| {
         let online = connection.get() == Connection::Online;
         snapshot.with(|s| {
             s.as_ref()
@@ -427,7 +427,7 @@ fn MoreMenu(
                 .unwrap_or_default()
         })
     });
-    let health = Memo::new(move |_| sources.with(|rows| cards::sources_health(rows)));
+    let health = memo(move |_| sources.with(|rows| cards::sources_health(rows)));
     let menu_link =
         move |target: Tab, key: &'static str, href: &'static str, name: &'static str| {
             let on = move || tab.get() == target;
@@ -436,7 +436,7 @@ fn MoreMenu(
                     href=href
                     class:on=on
                     aria-current=move || on().then_some("page")
-                    on:click=move |_| on_pick.run(())
+                    on:click=click_fn(move |_| on_pick.run(()))
                     data-ui="menu-link"
                     data-ui-key=key
                 >
@@ -448,7 +448,7 @@ fn MoreMenu(
         {move || current.get().map(|project| view! {
             <section>
                 <h2>"この企画"</h2>
-                <a href=route::settings_href(&project) on:click=move |_| on_pick.run(())>"企画の設定"</a>
+                <a href=route::settings_href(&project) on:click=click_fn(move |_| on_pick.run(()))>"企画の設定"</a>
             </section>
         })}
         <section>
@@ -503,14 +503,14 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
     let waiting = waiting_jump(shared);
     let finished = finished_jump(shared);
     // 未読の印。Deck は企画の bot、Agent は Agent の一覧。
-    let bots_fresh = Memo::new(move |_| {
+    let bots_fresh = memo(move |_| {
         shared
             .snapshot
             .with(|s| s.as_ref().is_some_and(unread::any_bot_has_new))
     });
     let agents_fresh = agents_new(shared);
     let sheet = RwSignal::new(false);
-    Effect::new(move |_| {
+    effect(move |_| {
         page.track();
         sheet.set(false);
     });
@@ -526,7 +526,7 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
         }
     });
     on_cleanup(move || esc.remove());
-    let more_on = Memo::new(move |_| sheet.get() || !in_tab_bar(tab.get()));
+    let more_on = memo(move |_| sheet.get() || !in_tab_bar(tab.get()));
     let item = move |target: Tab,
                      key: &'static str,
                      href: &'static str,
@@ -554,7 +554,7 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
     };
     view! {
         <Show when=move || sheet.get()>
-            <div class="sheet-backdrop" on:click=move |_| sheet.set(false)></div>
+            <div class="sheet-backdrop" on:click=click_fn(move |_| sheet.set(false))></div>
             <div class="sheet menu-body" role="dialog" aria-label="その他">
                 // 閉じる手がかりを画面に出す（#368）。背景を押しても、Esc でも閉じる。
                 <div class="sheet-head">
@@ -565,7 +565,7 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
                         title="閉じる"
                         aria-label="その他を閉じる"
                         data-ui="sheet-close"
-                        on:click=move |_| sheet.set(false)
+                        on:click=click_fn(move |_| sheet.set(false))
                     >
                         {close_icon()}
                     </button>
@@ -591,7 +591,7 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
                 data-ui="tab-item"
                 data-ui-key="more"
                 node_ref=more_button
-                on:click=move |_| sheet.update(|open| *open = !*open)
+                on:click=click_fn(move |_| sheet.update(|open| *open = !*open))
             >
                 <span class="tab-icon">{more_icon()}</span>
                 <span class="tab-label">"その他"</span>
