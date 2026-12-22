@@ -67,6 +67,7 @@ pub struct MemoryStore {
     bot_control: Option<BotControlRow>,
     bot_audit: Vec<String>,
     bot_docs: BTreeMap<(u8, String), String>,
+    bot_reader_rule: Option<crate::BotReaderRule>,
     pressure: BTreeMap<ProjectId, deck_api::PressureRecord>,
     settings_responses:
         BTreeMap<(String, String, ProjectId, IdempotencyKey), StoredSettingsResponse>,
@@ -1428,6 +1429,18 @@ fn bot_table_key(table: BotTable) -> u8 {
     BotTable::ALL.iter().position(|t| *t == table).unwrap_or(0) as u8
 }
 
+impl MemoryStore {
+    fn newest_boot(&self) -> u64 {
+        let key = bot_table_key(BotTable::ServiceBoots);
+        self.bot_docs
+            .keys()
+            .filter(|(table, _)| *table == key)
+            .filter_map(|(_, id)| id.parse().ok())
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 impl BotControlStore for MemoryStore {
     fn bot_control_load(&self) -> Result<Option<BotControlRow>, StoreError> {
         Ok(self.bot_control.clone())
@@ -1450,7 +1463,25 @@ impl BotControlStore for MemoryStore {
         {
             return Err(StoreError::Io("起動元の保存に失敗（試験）".into()));
         }
+        let boots = bot_table_key(BotTable::ServiceBoots);
+        for rewrite in &commit.boots {
+            if rewrite.newest_only && self.newest_boot() != rewrite.boot {
+                return Err(StoreError::Conflict(format!(
+                    "起動 {} より新しい起動の記録がある",
+                    rewrite.boot
+                )));
+            }
+            if self.bot_docs.get(&(boots, crate::boot_id(rewrite.boot))) != Some(&rewrite.seen) {
+                return Err(StoreError::Conflict(format!(
+                    "起動 {} の記録が、読んだときと違う",
+                    rewrite.boot
+                )));
+            }
+        }
         for (table, id, _) in &commit.docs {
+            if *table == BotTable::ServiceBoots {
+                return Err(StoreError::Conflict("起動の記録は上書きしない".into()));
+            }
             if *table == BotTable::Requests
                 && self
                     .bot_docs
@@ -1467,6 +1498,10 @@ impl BotControlStore for MemoryStore {
                 body: body.clone(),
             });
         }
+        for rewrite in &commit.boots {
+            self.bot_docs
+                .insert((boots, crate::boot_id(rewrite.boot)), rewrite.body.clone());
+        }
         self.bot_audit.extend(commit.audit.iter().cloned());
         for (table, id, body) in &commit.docs {
             self.bot_docs
@@ -1476,6 +1511,37 @@ impl BotControlStore for MemoryStore {
             self.bot_docs.remove(&(bot_table_key(*table), id.clone()));
         }
         Ok(next)
+    }
+
+    fn bot_boot_open(
+        &mut self,
+        _at: Timestamp,
+        body: &dyn Fn(u64) -> String,
+    ) -> Result<u64, StoreError> {
+        let boot = self.newest_boot() + 1;
+        self.bot_docs.insert(
+            (bot_table_key(BotTable::ServiceBoots), crate::boot_id(boot)),
+            body(boot),
+        );
+        Ok(boot)
+    }
+
+    fn set_bot_reader_rule(&mut self, rule: crate::BotReaderRule) {
+        self.bot_reader_rule = Some(rule);
+    }
+
+    /// `min_reader` を持たないので、決まりの答えだけを版にして返す。
+    fn refresh_min_reader(&mut self, at: Timestamp) -> Result<u32, StoreError> {
+        let bodies = |table| -> Result<Vec<String>, StoreError> {
+            Ok(self.bot_docs(table)?.into_iter().map(|(_, b)| b).collect())
+        };
+        let rows = crate::BotReaderRows {
+            control: self.bot_control.as_ref().map(|row| row.body.clone()),
+            issuance: bodies(BotTable::Issuance)?,
+            test_ideas: bodies(BotTable::TestIdeas)?,
+        };
+        let needed = self.bot_reader_rule.is_some_and(|rule| rule(&rows, at));
+        Ok(if needed { 44 } else { 22 })
     }
 
     fn bot_doc(&self, table: BotTable, id: &str) -> Result<Option<String>, StoreError> {

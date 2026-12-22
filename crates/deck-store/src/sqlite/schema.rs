@@ -34,6 +34,10 @@ pub(crate) const MIN_READER: u32 = 22;
 /// 初めて ON にした取引で、保存先の `min_reader` をこの版に上げる（`set_decision_scopes`）。
 pub(crate) const DECISION_EXPLANATION_VERSION: u32 = 43;
 
+/// bot の一時停止の移行（#773）の版。停止中など、この表を知らない版に開かせてはいけない間だけ、`min_reader` を
+/// この版にする（`bot_control::update_min_reader`）。
+pub(crate) const BOT_CONTROL_VERSION: u32 = 44;
+
 /// 読める最も古い版を書いておく表。移行（`user_version`）とは別に持ち、版を進めない。
 /// この表を知らない版は、この表を読まずに無視する。
 const COMPAT_TABLE: &str = "
@@ -1143,9 +1147,6 @@ CREATE TABLE bot_outbox (
 ALTER TABLE send_queue ADD COLUMN origin TEXT;
 ";
 
-/// bot の一時停止の移行（#773）の版。
-const BOT_CONTROL_VERSION: usize = 44;
-
 /// V44 が足す表と欄。V44 へ表や欄を足すときは、ここにも足す（[`check_bot_control`] が起動時に照らす）。
 const BOT_CONTROL_SCHEMA: &[(&str, &[&str])] = &[
     ("bot_control", &["id", "revision", "body", "updated_at"]),
@@ -1199,7 +1200,7 @@ pub(crate) fn check_bot_control(connection: &Connection) -> Result<(), StoreErro
         let found = statement
             .query_map([table], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        if version < BOT_CONTROL_VERSION {
+        if version < BOT_CONTROL_VERSION as usize {
             if !found.is_empty() {
                 return refuse(format!("版 {version} なのに表 {table} がある"));
             }
@@ -1218,7 +1219,7 @@ pub(crate) fn check_bot_control(connection: &Connection) -> Result<(), StoreErro
         [table, column],
         |row| row.get(0),
     )?;
-    if there != (version >= BOT_CONTROL_VERSION) {
+    if there != (version >= BOT_CONTROL_VERSION as usize) {
         return refuse(if there {
             format!("版 {version} なのに欄 {table}.{column} がある")
         } else {
@@ -1288,8 +1289,9 @@ pub(crate) fn min_reader(connection: &Connection) -> Result<Option<u32>, StoreEr
         .optional()?)
 }
 
-/// 移行を終えた保存先に、読める最も古い版を書く。前に書いた値より下げない（古い版が読めない移行を
-/// 一度でも当てたら、その先の版でも読めないままにする）。知っている版より新しい保存先には書かない。
+/// 移行を終えた保存先に、読める最も古い版を書く。開くだけでは、前に書いた値より下げない（古い版が読めない移行を
+/// 一度でも当てたら、その先の版でも読めないままにする。機能の側の理由がなくなったかは、ここでは分からない。
+/// 理由ごとの計算は `bot_control::update_min_reader`）。知っている版より新しい保存先には書かない。
 pub(crate) fn raise_min_reader(
     connection: &mut Connection,
     migrations: usize,

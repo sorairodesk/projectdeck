@@ -7,6 +7,7 @@ mod attention_digest;
 mod attention_seen;
 mod attention_stale;
 mod auth;
+mod bot_boots;
 mod bot_control;
 mod bot_outbox;
 mod budget_policy;

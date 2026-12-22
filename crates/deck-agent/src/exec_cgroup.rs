@@ -209,6 +209,18 @@ impl ExecCgroup {
         Self::detect_in(enabled, ExecPaths::default())
     }
 
+    /// 実行を起こさない起動（待機の起動など）で、確かめずに使わないと決める。
+    pub fn off(reason: &str) -> Self {
+        let paths = ExecPaths::default();
+        Self {
+            mode: ExecMode::Off,
+            reason: Some(reason.to_string()),
+            unit_cgroup: paths.cgroup_of("self"),
+            process: service_process(&paths),
+            root: None,
+        }
+    }
+
     /// 場所と指定を決めて確かめる。
     pub fn detect_in(enabled: bool, paths: ExecPaths) -> Self {
         let mut found = Self {

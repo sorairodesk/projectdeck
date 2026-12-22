@@ -125,6 +125,7 @@ impl IdeaRow {
                 .iter()
                 .map(|id| (BotTable::TestIdeas, id.clone()))
                 .collect(),
+            boots: vec![],
         })?;
         Ok(())
     }

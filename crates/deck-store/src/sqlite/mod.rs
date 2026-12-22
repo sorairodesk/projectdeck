@@ -52,6 +52,10 @@ impl From<std::io::Error> for StoreError {
     }
 }
 
+/// この版が読める保存先の版。`deck-service --features` が `store-v<番号>` として出し、deckctl が版と一緒に書いておく。
+/// 保存先の `min_reader` がこれより大きければ、この版では開けない（`docs/data-compat.md`）。
+pub const SUPPORTED_SCHEMA: u32 = SUPPORTED.0;
+
 /// SQLite のファイルに保存する [`DeckStore`]。
 pub struct SqliteStore {
     pub(crate) connection: Connection,
@@ -59,6 +63,8 @@ pub struct SqliteStore {
     /// セッションを初めて記録した時刻（[`AgentSession::started_at`]）の覚え。版は消さないので、一度
     /// 分かった時刻は変わらない。
     started: Mutex<Started>,
+    /// #773 の表を知らない版に開かせてはいけない間かの決まり。
+    bot_reader_rule: Option<crate::BotReaderRule>,
 }
 
 /// [`SqliteStore::started`] の中身。
@@ -107,6 +113,7 @@ impl SqliteStore {
             connection,
             location,
             started: Mutex::default(),
+            bot_reader_rule: None,
         })
     }
 
@@ -817,8 +824,9 @@ mod tests {
         ));
     }
 
+    /// 開くだけでは下げない（理由がなくなったときに下げるのは、理由ごとの計算だけ。`bot_control.rs`）。
     #[test]
-    fn min_reader_is_never_lowered() {
+    fn opening_never_lowers_min_reader() {
         let dir = tempfile::tempdir().unwrap();
         let location = location(dir.path());
         drop(SqliteStore::open(location.clone()).unwrap());

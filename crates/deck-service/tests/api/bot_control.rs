@@ -885,6 +885,7 @@ async fn a_restart_while_paused_separates_bot_and_manual_sessions_of_the_same_pr
                         .into(),
                 )],
                 remove: vec![],
+                boots: vec![],
             })
             .unwrap();
     }
@@ -1310,6 +1311,97 @@ async fn work_started_in_order_without_a_dot_keeps_the_pause_open_until_it_ends(
     h.service.poll_works().unwrap();
     let session = started_in_order(&h).await;
     the_pause_waits_for(&h, &session);
+}
+
+/// 停止の途中に、待機中の bot のプロセスだけを終える。ターン中・待機が60秒未満・手動のセッションは終えない。
+/// 終わったことは停止ポートで確かめ、再開後の発言で同じ会話の続きから起きる。
+#[tokio::test]
+async fn an_idle_bot_process_is_ended_while_pausing_and_continues_after_the_resume() {
+    let limits = PoolLimits {
+        max_live_processes: None,
+        idle_stop_secs: None,
+    };
+    let h = harness_with_limits(
+        MemoryStore::default(),
+        None,
+        true,
+        Some(limits),
+        Devices::none(),
+        GhAccounts::default(),
+        DefaultModels::default(),
+    );
+    h.service.poll_works().unwrap();
+    // 企画に dot はない。
+    let auto = started_in_order(&h).await;
+    let port = deck_agent::StopPort::new(0);
+    let supervisor = supervise(&h, &port, &auto);
+    let hand = started_by_hand(&h, 1, "hand").await;
+    supervise(&h, &port, &hand);
+    h.service.set_bot_stop_port(port);
+    let closed = |h: &Harness| -> Vec<SessionId> {
+        let calls = h.runtime.calls().into_iter();
+        calls
+            .filter_map(|call| match call {
+                RuntimeCall::Close(id) => Some(id),
+                _ => None,
+            })
+            .collect()
+    };
+    let show = |id: &SessionId, state: SessionState| {
+        let mut shown = h.service.snapshot().unwrap().sessions;
+        let mut shown = shown.swap_remove(shown.iter().position(|s| s.id == *id).unwrap());
+        shown.state = state;
+        h.emit(vec![DeckEvent::SessionUpdated(shown)]);
+    };
+    let wait = |secs: i64| {
+        h.clock.0.fetch_add(secs, Ordering::SeqCst);
+        h.service.tick_coordinators();
+    };
+    show(&auto, SessionState::Idle);
+    show(&hand, SessionState::Idle);
+    wait(600);
+    assert!(closed(&h).is_empty(), "停止していない間は終えない");
+    show(&auto, SessionState::Working);
+    run(&h, pause_none("p1", 0)).unwrap();
+    wait(600);
+    assert!(closed(&h).is_empty(), "ターン中は終えない");
+    show(&auto, SessionState::Idle);
+    wait(59);
+    assert!(closed(&h).is_empty(), "待機が60秒に足りない");
+    wait(1);
+    assert_eq!(closed(&h), std::slice::from_ref(&auto));
+    h.service.bot_drive().unwrap();
+    assert_eq!(
+        h.service.bot_status().unwrap().phase,
+        BotPhase::Pausing,
+        "終えたことは証拠にしない"
+    );
+    supervisor.set_observation(deck_agent::Observation::ExitedAndReaped(
+        deck_agent::FAKE_PROOF,
+    ));
+    h.service.bot_drive().unwrap();
+    assert_eq!(pausing_on(&h), (BotPhase::Paused, vec![]));
+    wait(600);
+    assert_eq!(closed(&h).len(), 1, "手動のセッションは終えない");
+
+    resume_bot(&h);
+    let _: SendOutcome = read(
+        h.post(
+            &format!("/v2/sessions/{}/messages", auto.0),
+            &say("続けて", "again"),
+        )
+        .await,
+    )
+    .await;
+    let last = h.runtime.calls().into_iter().rev();
+    let resumed = last.filter_map(|call| match call {
+        RuntimeCall::Start(spec) => Some(spec.start),
+        _ => None,
+    });
+    assert_eq!(
+        resumed.take(1).collect::<Vec<_>>(),
+        [deck_agent::StartFrom::Resume(auto)]
+    );
 }
 
 /// 利用者が直接始めただけの作業は、動いていても確認対象にならず、停止を妨げない。

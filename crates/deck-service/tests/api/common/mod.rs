@@ -672,6 +672,59 @@ pub fn harness_with_limits(
     gh_accounts: GhAccounts,
     models: DefaultModels,
 ) -> Harness {
+    build(
+        store,
+        Setup {
+            dots_dir,
+            work_folders,
+            limits,
+            devices,
+            gh_accounts,
+            models,
+            host: Arc::new(deck_service::UnwiredHostObserver),
+        },
+    )
+}
+
+/// ホストの観測口（起動の記録と、前の Service の実行の観測）を渡して組み立てる。
+pub fn harness_on_host(
+    store: impl DeckStore + 'static,
+    host: Arc<dyn deck_service::HostObserver>,
+) -> Harness {
+    build(
+        store,
+        Setup {
+            dots_dir: None,
+            work_folders: false,
+            limits: None,
+            devices: Devices::none(),
+            gh_accounts: GhAccounts::default(),
+            models: DefaultModels::default(),
+            host,
+        },
+    )
+}
+
+struct Setup {
+    dots_dir: Option<PathBuf>,
+    work_folders: bool,
+    limits: Option<PoolLimits>,
+    devices: Devices,
+    gh_accounts: GhAccounts,
+    models: DefaultModels,
+    host: Arc<dyn deck_service::HostObserver>,
+}
+
+fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
+    let Setup {
+        dots_dir,
+        work_folders,
+        limits,
+        devices,
+        gh_accounts,
+        models,
+        host,
+    } = setup;
     let idle_stop_secs = limits.and_then(|limits| limits.idle_stop_secs);
     let runtime = TestRuntime::default();
     let agents = SharedAgents::default();
@@ -757,6 +810,7 @@ pub fn harness_with_limits(
             vault_exclude_names: vec!["company".into()],
             devices,
             gh_accounts,
+            host,
         })
         .unwrap(),
     );
@@ -1393,7 +1447,7 @@ pub fn register_sessions(h: &Harness, alive: Option<&SessionId>) {
     register_sessions_on(&h.service, alive);
 }
 
-pub fn register_sessions_on(service: &Service, alive: Option<&SessionId>) {
+pub fn register_sessions_on(service: &Arc<Service>, alive: Option<&SessionId>) {
     let port = deck_agent::StopPort::new(0);
     for session in service.snapshot().unwrap().sessions {
         port.register(deck_agent::Registration {
@@ -1441,16 +1495,30 @@ pub fn cancel_bot_pause_on(service: &Service) {
 }
 
 fn run_bot_command(service: &Service, command: BotControlCommand) {
-    service
-        .bot_command(
-            &deck_service::BotActor::Owner("deck".into()),
-            "web",
-            command,
-        )
-        .unwrap();
+    try_bot_command(service, command).unwrap();
 }
 
-fn bot_command(service: &Service, op: BotOperation) -> BotControlCommand {
+pub fn try_bot_command(
+    service: &Service,
+    command: BotControlCommand,
+) -> Result<BotControlResponse, ApiError> {
+    let owner = deck_service::BotActor::Owner("deck".into());
+    service.bot_command(&owner, "web", command)
+}
+
+/// 停止を取り消したあとの保留を、所有者として全部解除する。1つでも断られたら、その理由を返す。
+pub fn resolve_bot_holds(h: &Harness) -> Result<(), ApiError> {
+    for held in h.service.bot_status().unwrap().unresolved {
+        let mut command = bot_command(&h.service, BotOperation::ResolveLocalHold);
+        command.hold_id = held.item_id;
+        command.stop_generation = held.origin_generation;
+        command.evidence_ref = Some("実行の終わりを見た".into());
+        try_bot_command(&h.service, command)?;
+    }
+    Ok(())
+}
+
+pub fn bot_command(service: &Service, op: BotOperation) -> BotControlCommand {
     let revision = service.bot_status().unwrap().revision;
     BotControlCommand {
         op,

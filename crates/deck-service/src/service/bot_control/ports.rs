@@ -2,6 +2,11 @@
 //! 「回収未確認」「証跡なし」のまま Pausing／保留を維持する（設計書 §3.2.1「初版で証拠を採取できない構成の
 //! 既定表示は『回収未確認』」）。
 
+use deck_agent::{
+    ExecCgroup, ExecMode, ExecPaths, ProcessState, ServiceProcess, TreeState, observe_process,
+    observe_tree,
+};
+
 /// GitHub 上のラベルの観測。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LabelObservation {
@@ -131,6 +136,17 @@ impl HandoffPort for UnwiredHandoffPort {
     }
 }
 
+/// この起動の記録に残す、実行の動かし方と Service 自身の識別。
+#[derive(Debug, Clone, Default)]
+pub struct RunSetup {
+    pub mode: Option<ExecMode>,
+    /// 実行ごとの cgroup を使えない理由。
+    pub reason: Option<String>,
+    pub unit_cgroup: Option<String>,
+    pub exec_root: Option<String>,
+    pub process: Option<ServiceProcess>,
+}
+
 /// ホスト観測口（信頼済み）。ブートIDは入力欄やコマンド出力の貼付ではなく、カーネルから直接読む。
 pub trait HostObserver: Send + Sync {
     /// 登録ホストの認証済み識別子。
@@ -141,6 +157,21 @@ pub trait HostObserver: Send + Sync {
     fn execution_bound_to_host(&self, execution: &str) -> Result<bool, String>;
     /// 復元・自動再起動等で、対象が現世代へ継続していない（VM 復元や遠隔実行を除外できた）か。
     fn execution_not_continued(&self, execution: &str) -> Result<bool, String>;
+    /// ブートID を読めなければサービスを起動しないか。
+    fn boot_id_required(&self) -> bool {
+        false
+    }
+    fn run_setup(&self) -> RunSetup {
+        RunSetup::default()
+    }
+    /// 開始時刻 `started` のプロセス `pid` がまだあるか。
+    fn process_state(&self, _pid: u32, _started: u64) -> ProcessState {
+        ProcessState::Unreadable
+    }
+    /// cgroup `path` とその配下に、生きたプロセスがいるか。
+    fn tree_state(&self, _path: &str) -> TreeState {
+        TreeState::Unreadable
+    }
 }
 
 /// 配線がない既定。ホスト再起動後の手動照合を使えない。
@@ -163,7 +194,15 @@ impl HostObserver for UnwiredHostObserver {
 
 /// Linux のカーネルから直接 boot_id を読む本番のホスト観測口（ローカルのホストだけ）。
 pub struct LocalLinuxHost {
-    pub host_id: String,
+    host_id: String,
+    exec: ExecCgroup,
+}
+
+impl LocalLinuxHost {
+    /// `exec` は、起動時に1度だけ確かめた、実行ごとの cgroup の使い方（起動役と同じもの）。
+    pub fn new(host_id: String, exec: ExecCgroup) -> Self {
+        Self { host_id, exec }
+    }
 }
 
 impl HostObserver for LocalLinuxHost {
@@ -181,5 +220,23 @@ impl HostObserver for LocalLinuxHost {
     }
     fn execution_not_continued(&self, _: &str) -> Result<bool, String> {
         Ok(false)
+    }
+    fn boot_id_required(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+    fn run_setup(&self) -> RunSetup {
+        RunSetup {
+            mode: Some(self.exec.mode()),
+            reason: self.exec.reason().map(str::to_string),
+            unit_cgroup: self.exec.unit_cgroup().map(str::to_string),
+            exec_root: self.exec.exec_root().map(str::to_string),
+            process: self.exec.process().cloned(),
+        }
+    }
+    fn process_state(&self, pid: u32, started: u64) -> ProcessState {
+        observe_process(&ExecPaths::default(), pid, started)
+    }
+    fn tree_state(&self, path: &str) -> TreeState {
+        observe_tree(&ExecPaths::default(), path)
     }
 }

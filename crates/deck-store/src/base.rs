@@ -592,7 +592,22 @@ pub trait BotControlStore {
     /// 1つのトランザクションで、制御状態の比較更新・監査・要求・各表の行を書く。新しい制御の版を返す
     /// （`control` がなければ今の版）。版が合わない・要求IDが記録済みなら [`StoreError::Conflict`] で
     /// 何も書かない。
+    ///
+    /// [`Self::set_bot_reader_rule`] で決まりを渡してあれば、`min_reader` も同じトランザクションで計算し直す。
     fn bot_control_commit(&mut self, commit: &BotControlCommit) -> Result<i64, StoreError>;
+    /// Service の起動の記録を1件足し、その番号を返す。番号の採番（最大の次）と追加は1つのトランザクションで、
+    /// 既にある行には書かない。`body` は、決まった番号から本文を作る。
+    fn bot_boot_open(
+        &mut self,
+        at: Timestamp,
+        body: &dyn Fn(u64) -> String,
+    ) -> Result<u64, StoreError>;
+    /// #773 の表を知らない版に開かせてはいけない間かを決める決まりを渡す。渡すまでは `min_reader` を計算し直さない
+    /// （控えと検査の道具は渡さない）。
+    fn set_bot_reader_rule(&mut self, rule: BotReaderRule);
+    /// 読める最も古い版（`min_reader`）を理由ごとに計算し直し、その値を返す。時間がたつとなくなる理由があるので、
+    /// 書き込みがなくても、起動時と定期に呼ぶ。
+    fn refresh_min_reader(&mut self, at: Timestamp) -> Result<u32, StoreError>;
     /// 表の1行の本文。
     fn bot_doc(&self, table: BotTable, id: &str) -> Result<Option<String>, StoreError>;
     /// 表の全行（ID の順）。
@@ -608,7 +623,22 @@ pub struct BotControlRow {
     pub body: String,
 }
 
-/// [`BotControlStore`] の表。`Requests` は足すだけ（同じ ID の2回目は Conflict）で、ほかは置き換える。
+/// [`BotReaderRule`] が見る、書き込みを当てたあとの行。
+#[derive(Debug, Clone, Default)]
+pub struct BotReaderRows {
+    /// 制御状態の本文。
+    pub control: Option<String>,
+    /// [`BotTable::Issuance`] の本文。
+    pub issuance: Vec<String>,
+    /// [`BotTable::TestIdeas`] の本文。
+    pub test_ideas: Vec<String>,
+}
+
+/// 真なら、この版の表を知らない版に保存先を開かせない。保存は本文を読まないので、決まりは deck-service が持つ。
+pub type BotReaderRule = fn(&BotReaderRows, Timestamp) -> bool;
+
+/// [`BotControlStore`] の表。`Requests` は足すだけ（同じ ID の2回目は Conflict）、
+/// `ServiceBoots` は [`BotControlStore::bot_boot_open`] と [`BootRewrite`] だけで書き、ほかは置き換える。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BotTable {
     /// `bot_external_issuance`：外部発行台帳。
@@ -670,6 +700,25 @@ pub struct BotControlCommit {
     pub docs: Vec<(BotTable, String, String)>,
     /// 消す行：（表、ID）。なければ何もしない。`docs` のあとに消す。
     pub remove: Vec<(BotTable, String)>,
+    /// 起動の記録の書き直し。`docs` では書けない。
+    pub boots: Vec<BootRewrite>,
+}
+
+/// 起動の記録（[`BotTable::ServiceBoots`]）の書き直し。読んだときの本文のままのときだけ書く。本文には起動ごとの乱数が
+/// 入っているので、番号が同じ別の起動の記録や、ほかの Service が書き直した記録には書かない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootRewrite {
+    pub boot: u64,
+    /// 読んだときの本文。
+    pub seen: String,
+    pub body: String,
+    /// 自分より新しい起動の記録があれば断る（実行を起こすことの記録）。
+    pub newest_only: bool,
+}
+
+/// 起動の記録の ID。
+pub fn boot_id(boot: u64) -> String {
+    format!("{boot:012}")
 }
 
 /// 作業セッションの起動に使った AI の構成（[`deck_api::AgentConfigUse`]）の記録。画面に出る一覧

@@ -180,6 +180,13 @@ pub struct BotUnresolvedView {
     pub scope: BotScope,
     /// 不足している証拠・次の確認。
     pub detail: String,
+    /// 保留の操作（`resolve_local_hold`・`retire_local_hold`）の `hold_id` に使う ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    /// 項目が生まれた停止の世代。保留の操作の `stop_generation` に使う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[typeshare(serialized_as = "Option<U53>")]
+    pub origin_generation: Option<u64>,
 }
 
 /// 有効な個別排他。
@@ -219,6 +226,18 @@ pub struct BotLateAutoMergeView {
     pub detail: String,
 }
 
+/// 過去の起動の確認。停止の途中・停止済みのときだけ付く。残っている・確かめられない起動は `unresolved` に出る。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotPriorBootsView {
+    /// 実行が残っていないと確かめた起動の数。
+    pub ended: u32,
+    /// 出所が分からず（この版より前か、別のホストの記録）、確かめていない起動の数。停止済みは妨げない。
+    pub unknown: u32,
+    /// 人に向けた説明。
+    pub detail: String,
+}
+
 /// `GET /v2/bot-control` の応答。通信断のときクライアントは最終確認時刻（`checked_at`）と状態未確認を出し、
 /// 成功を先取りしない。
 #[typeshare]
@@ -252,6 +271,9 @@ pub struct BotControlStatus {
     /// 解除条件・次にできること（理由コード）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<String>,
+    /// 過去の起動（再起動の前の Service）の実行を確かめたか。起動の記録が1件もなければ省く（今の起動だけの停止）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_boots: Option<BotPriorBootsView>,
     /// 停止中に外したもの（この停止の間に送った分）。停止中も、この2つの外す操作だけは GitHub に書く。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withdrawn: Vec<BotWithdrawnView>,
@@ -288,6 +310,8 @@ pub const BOT_PAUSE_REASONS: &[&str] = &[
     "bot_pause_stop_registration_failed",
     "bot_pause_stop_evidence_timeout",
     "bot_pause_supervision_unsupported",
+    "bot_pause_prior_boot_alive",
+    "bot_pause_prior_boot_unverified",
     "bot_pause_force_interrupt",
     "bot_pause_process_terminated",
     "bot_pause_cancelled_by_owner",

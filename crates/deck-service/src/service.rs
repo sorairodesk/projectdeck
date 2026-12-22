@@ -76,7 +76,7 @@ mod dot_writes;
 mod drain;
 pub use bot_control::ports::{
     HandoffPort, HostObserver, InertProof, LabelObservation, LocalLinuxHost, RunObservation,
-    UnwiredHandoffPort, UnwiredHostObserver,
+    RunSetup, UnwiredHandoffPort, UnwiredHostObserver,
 };
 pub use bot_control::{BotActor, PartitionRegistry};
 pub(crate) use dot_writes::{dot_write_editable, is_dot_write};
@@ -220,6 +220,8 @@ pub struct Deps {
     /// GitHub の owner ごとの `gh` のアカウント（設定の `github_accounts`）。サービスの PC で起こす
     /// セッションに、紐づけ先の owner のアカウントを `GH_CONFIG_DIR` で渡す。
     pub gh_accounts: GhAccounts,
+    /// ホストの観測口（#773）。起動の記録に使うので、組み立てのときに渡す。
+    pub host: Arc<dyn HostObserver>,
 }
 
 pub(crate) struct Inner {
@@ -980,6 +982,7 @@ impl Service {
             )),
         };
         // 停止の状態を復元してから、プロセスの整理と統括 bot の起動に進む（復元できなければ起動しない）。
+        *lock(&service.bot.host) = deps.host;
         service.bot_open()?;
         lock(&service.runtime).set_start_permit(service.bot.gate.clone());
         service.forget_owned_processes()?;

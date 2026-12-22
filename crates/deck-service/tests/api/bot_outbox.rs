@@ -75,8 +75,7 @@ fn told(h: &Harness) -> Vec<String> {
     sent
 }
 
-/// `session` が動いているまま停止して取り消し、そのリポジトリを保護する。保護が解けたあとに届く
-/// ことは、`merge_queue/tests/bot_send.rs` で確かめる。
+/// `session` が動いているまま停止して取り消し、そのリポジトリを保護する。
 fn protect(h: &Harness, session: &SessionId) {
     register_sessions(h, Some(session));
     pause_bot(h);
@@ -267,6 +266,23 @@ async fn a_protected_repository_gets_no_bot_message_and_the_others_do() {
     h.service.tick_coordinators();
     assert!(h.sent_to(&held).is_empty());
     assert_eq!(h.session_queue(&held).await, ["b1"]);
+
+    // 元の実行が残っている間は、所有者でも解除できない。終わっても自動では解除せず、所有者が解除したあとに
+    // 1回だけ渡る。
+    let refused = resolve_bot_holds(&h).unwrap_err();
+    assert!(
+        refused.message.contains("bot_pause_manual_hold_required"),
+        "{refused:?}"
+    );
+    register_sessions(&h, None);
+    h.service.bot_drive().unwrap();
+    h.service.tick_coordinators();
+    assert!(h.sent_to(&held).is_empty(), "自動で解除した");
+    resolve_bot_holds(&h).unwrap();
+    assert!(h.service.bot_status().unwrap().exclusions.is_empty());
+    turn(&h, &held);
+    h.service.tick_coordinators();
+    assert_eq!(h.sent_to(&held), ["b1"]);
 }
 
 /// 保護中のリポジトリの作業は、dot からも自動でも始まらない。利用者の開始は妨げない。

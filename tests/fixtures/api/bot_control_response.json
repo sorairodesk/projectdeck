@@ -43,6 +43,11 @@
     "origin": "web",
     "overlong": false,
     "phase": "paused",
+    "prior_boots": {
+      "detail": "過去の起動 1 件は確かめていない",
+      "ended": 2,
+      "unknown": 1
+    },
     "reason": "external_agent_work",
     "revision": 4,
     "since": "2026-12-18T01:00:00Z",
@@ -50,6 +55,8 @@
       {
         "code": "bot_pause_handoff_unresolved",
         "detail": "ラベル発行の結果が未確認",
+        "item_id": "item-0001",
+        "origin_generation": 1,
         "scope": {
           "kind": "repo_all",
           "repo": "example/project-deck"

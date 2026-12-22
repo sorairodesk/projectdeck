@@ -15,11 +15,12 @@ use deck_api::{
     BotControlStatus, BotHandoffMode, BotOperation, BotPhase, BotScope, DeckEvent, Ownership,
     SessionId, SessionRole, SessionState, Timestamp,
 };
-use deck_store::{BotControlCommit, BotTable, StoreError};
+use deck_store::{BootRewrite, BotControlCommit, BotTable, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use super::boots::{PRIOR_BOOT, PriorBoots, Verdict, prior_boot};
 use super::gate::{BotGate, BotTarget, PHASE_UNKNOWN, phase_code};
 use super::ledger::{
     Approval, ApprovalStatus, AttemptState, Grant, IssuanceKind, IssuanceRow, IssuanceState,
@@ -28,8 +29,13 @@ use super::ledger::{
 use super::machine::{self, Audit, CancelInput, Ctx, Finalize, PauseInput, Reject, RejectKind};
 use super::ports::{HandoffPort, HostObserver, UnwiredHandoffPort, UnwiredHostObserver};
 use super::scope::{self, PartitionRegistry};
-use super::state::{BotState, ExclusionSource, Item, ItemKind, ItemStatus, Release};
+use super::state::{
+    BotState, ExclusionSource, Item, ItemKind, ItemStatus, PriorBootsSeen, Release,
+};
 use crate::service::{Service, api_error, internal, lock};
+
+/// 停止の途中に、待機中の bot のプロセスを終えるまでの秒数。
+const IDLE_STOP_SECS: u32 = 60;
 
 /// [`Service::bot_open_attention`] の結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,12 +61,14 @@ pub(crate) struct BotRuntime {
     pub(super) partitions: Mutex<PartitionRegistry>,
     pub(super) stop_port: Mutex<Option<StopPort>>,
     pub(super) handoff: Mutex<Arc<dyn HandoffPort>>,
-    pub(super) host: Mutex<Arc<dyn HostObserver>>,
+    pub(in crate::service) host: Mutex<Arc<dyn HostObserver>>,
     restore: Mutex<Option<RestoreHook>>,
     /// 送信中（結果の記録待ち）の台帳の操作ID。再起動で消えるので、残った `Sending` は結果不明になる。
     pub(super) inflight: Mutex<HashSet<String>>,
     pub(super) counter: AtomicU64,
     pub(super) boot: AtomicU64,
+    /// この起動の記録の番号と、保存先にある本文。
+    pub(super) record: Mutex<Option<(u64, String)>>,
     /// 台帳の行を最後に照合した時刻と、そのときの説明。GitHub を読み過ぎないように間隔をあける。
     pub(super) checked: Mutex<HashMap<String, (Timestamp, String)>>,
     /// 試験用：この名前の境界を通るときに、本物の停止（所有者の `pause`）を差し込む。
@@ -85,6 +93,7 @@ impl Default for BotRuntime {
             inflight: Mutex::new(HashSet::new()),
             counter: AtomicU64::new(0),
             boot: AtomicU64::new(0),
+            record: Mutex::new(None),
             checked: Mutex::new(HashMap::new()),
             #[cfg(test)]
             test_pause_at: Mutex::new(None),
@@ -229,6 +238,18 @@ impl Service {
         audits: &[Audit],
         docs: Vec<(BotTable, String, String)>,
     ) -> Result<i64, ApiError> {
+        self.bot_write_all(revision, state, audits, docs, vec![])
+    }
+
+    /// [`Self::bot_write`] に、起動の記録の書き直しを足したもの。
+    fn bot_write_all(
+        &self,
+        revision: i64,
+        state: &BotState,
+        audits: &[Audit],
+        docs: Vec<(BotTable, String, String)>,
+        boots: Vec<BootRewrite>,
+    ) -> Result<i64, ApiError> {
         let now = self.clock.now();
         let body = serde_json::to_string(state).map_err(internal)?;
         let commit = BotControlCommit {
@@ -245,6 +266,7 @@ impl Service {
                 .collect(),
             docs,
             remove: vec![],
+            boots,
         };
         let next = lock(&self.inner)
             .store
@@ -272,6 +294,24 @@ impl Service {
         audits: &[Audit],
         docs: Vec<(BotTable, String, String)>,
     ) -> Result<(), ApiError> {
+        self.bot_write_rows(audits, docs, vec![])
+    }
+
+    /// 起動の記録の書き直しと、その監査だけを書く。
+    pub(super) fn bot_write_boots(
+        &self,
+        audits: &[Audit],
+        boots: Vec<BootRewrite>,
+    ) -> Result<(), ApiError> {
+        self.bot_write_rows(audits, vec![], boots)
+    }
+
+    fn bot_write_rows(
+        &self,
+        audits: &[Audit],
+        docs: Vec<(BotTable, String, String)>,
+        boots: Vec<BootRewrite>,
+    ) -> Result<(), ApiError> {
         let now = self.clock.now();
         let commit = BotControlCommit {
             at: now,
@@ -287,6 +327,7 @@ impl Service {
                 .collect(),
             docs,
             remove: vec![],
+            boots,
         };
         lock(&self.inner)
             .store
@@ -323,26 +364,13 @@ impl Service {
     pub(crate) fn bot_open(&self) -> Result<(), StoreError> {
         let (state, _) = self.bot_read()?;
         let now = self.clock.now();
-        let boots = lock(&self.inner).store.bot_docs(BotTable::ServiceBoots)?;
-        let boot = boots
-            .iter()
-            .filter_map(|(id, _)| id.parse::<u64>().ok())
-            .max()
-            .unwrap_or(0)
-            + 1;
+        lock(&self.inner)
+            .store
+            .set_bot_reader_rule(super::floor::needs_bot_tables);
+        // 自分の起動の記録を確定してから、前の記録を読む。
+        let boot = self.bot_open_boot()?;
         self.bot.boot.store(boot, Ordering::SeqCst);
-        let host = lock(&self.bot.host).clone();
-        let record = json!({
-            "boot_generation": boot,
-            "host_id": host.host_id(),
-            "boot_id": host.current_boot_id().ok(),
-            "started_at": now.unix_secs(),
-        });
-        let mut docs = vec![(
-            BotTable::ServiceBoots,
-            format!("{boot:012}"),
-            record.to_string(),
-        )];
+        let mut docs = Vec::new();
         // 前の実行が送信に着手したまま結果を記録していない台帳は、結果不明として扱う。
         let rows = lock(&self.inner).store.bot_docs(BotTable::Issuance)?;
         for (id, body) in rows {
@@ -371,8 +399,18 @@ impl Service {
                 audit: vec![],
                 docs,
                 remove: vec![],
+                boots: vec![],
             })?;
         self.bot_remember(&state);
+        // 前の Service が終わったばかりだと、まだ残りが見えることがある。そのときは定期の処理と停止の進行が見直す。
+        let prior = self.bot_clear_prior_boots()?;
+        let unknown = prior.unknown();
+        if !unknown.is_empty() {
+            eprintln!(
+                "deck-service: 出所の分からない過去の起動がある（実行が残っているかは確かめていない）: {unknown:?}"
+            );
+        }
+        lock(&self.inner).store.refresh_min_reader(now)?;
         Ok(())
     }
 
@@ -381,8 +419,13 @@ impl Service {
         self.bot.boot.load(Ordering::SeqCst)
     }
 
-    pub fn set_bot_stop_port(&self, port: StopPort) {
+    pub fn set_bot_stop_port(self: &Arc<Self>, port: StopPort) {
         port.set_service_boot(self.bot_boot_generation());
+        let service = Arc::downgrade(self);
+        port.set_first_run_record(move || {
+            let service = service.upgrade().ok_or("サービスが終わっている")?;
+            service.bot_record_first_run()
+        });
         *lock(&self.bot.stop_port) = Some(port);
         self.bot_sync_fence();
     }
@@ -393,10 +436,6 @@ impl Service {
 
     pub fn set_bot_handoff_port(&self, port: Arc<dyn HandoffPort>) {
         *lock(&self.bot.handoff) = port;
-    }
-
-    pub fn set_bot_host_observer(&self, host: Arc<dyn HostObserver>) {
-        *lock(&self.bot.host) = host;
     }
 
     /// 再開のとき、手動 OFF だった機能・設定を復元する処理。停止は設定を変えないので、既定は何もしない。
@@ -1129,7 +1168,7 @@ impl Service {
             .cloned()
             .ok_or_else(|| api_error(ApiErrorKind::NotFound, format!("保留 {hold_id} がない")))?;
         let observed = if resolving {
-            Some(self.bot_observe_boot(&item0)?)
+            Some(self.bot_observe_hold(&item0)?)
         } else {
             None
         };
@@ -1219,6 +1258,54 @@ impl Service {
         )
     }
 
+    /// 保留の元になった実行に、書き込めるプロセスが残っていないことの証拠。今の Service の停止の証拠と、前の Service の
+    /// 判定を見て、だめならホスト再起動の証跡を見る。どれもなければ失敗して保留を維持する。
+    fn bot_observe_hold(&self, hold: &Item) -> Result<serde_json::Value, ApiError> {
+        let current = self.bot_boot_generation();
+        let prior = self.bot_clear_prior_boots().map_err(internal)?;
+        if let Some(boot) = prior_boot(&hold.reference) {
+            if prior.ended(boot) {
+                return Ok(json!({"prior_boots_ended": [boot]}));
+            }
+        } else if let Some(from) = hold.service_boot.filter(|boot| *boot <= current)
+            && prior.all_ended(from, current)
+        {
+            // 今の Service に同じ実行の世代があれば、その全部の証拠が要る。項目を作ったのが今の Service なら、世代が
+            // なければ証拠がない。
+            let port = self.bot_port();
+            let known = port.as_ref().is_some_and(|port| {
+                port.known()
+                    .iter()
+                    .any(|(run, _, _)| run.execution_id == hold.reference)
+            });
+            let proven = known
+                && matches!(
+                    self.bot_probe(
+                        port.as_ref(),
+                        &hold.reference,
+                        hold.origin_generation,
+                        Instant::now() + STOP_DEADLINE,
+                    ),
+                    Probe::Proven
+                );
+            if proven || (!known && from < current) {
+                return Ok(json!({
+                    "stop_evidence": proven,
+                    "prior_boots_ended": (from..current).collect::<Vec<_>>(),
+                }));
+            }
+        }
+        self.bot_observe_boot(hold).map_err(|error| {
+            conflict(
+                "bot_pause_manual_hold_required",
+                format!(
+                    "停止の証拠も、前の Service の実行が終わった証拠もない。{}",
+                    error.message
+                ),
+            )
+        })
+    }
+
     /// ホスト OS 再起動後の手動照合（観測は信頼済みの口だけ）。条件がそろわなければ失敗して保留を維持する。
     fn bot_observe_boot(&self, hold: &Item) -> Result<serde_json::Value, ApiError> {
         let host = lock(&self.bot.host).clone();
@@ -1233,7 +1320,7 @@ impl Service {
             .ok_or_else(|| fail("旧実行の受付記録に起動世代がない（移行前の実行は照合不能）"))?;
         let record = lock(&self.inner)
             .store
-            .bot_doc(BotTable::ServiceBoots, &format!("{boot:012}"))?
+            .bot_doc(BotTable::ServiceBoots, &deck_store::boot_id(boot))?
             .ok_or_else(|| fail("旧ブートの記録（bot_service_boots）がない"))?;
         let record: serde_json::Value = serde_json::from_str(&record).map_err(internal)?;
         let old_boot = record["boot_id"]
@@ -1372,6 +1459,7 @@ impl Service {
             if item.kind == ItemKind::Execution
                 && item.status == ItemStatus::Open
                 && item.origin_generation == stop
+                && prior_boot(&item.reference).is_none()
                 && !targets.iter().any(|(id, _)| *id == item.reference)
             {
                 targets.push((item.reference.clone(), item.scope.clone()));
@@ -1385,6 +1473,8 @@ impl Service {
                 outcome,
             });
         }
+        // 前の Service の実行は、停止ポートでは分からない。起動の記録と観測で決める。
+        let prior = self.bot_judge_prior_boots().map_err(internal)?;
         // 2. 台帳：送信中・結果不明の外部発行を読み取り専用で照合する。
         let rows = self.bot_issuance_open_rows()?;
         let mut ledger = Vec::new();
@@ -1439,20 +1529,118 @@ impl Service {
                 }
             }
         }
+        self.bot_apply_prior_boots(&mut state, &prior, stop, now);
         for (row, verdict) in ledger {
             self.bot_apply_ledger(&mut state, &ctx, stop, row, verdict, &mut docs);
         }
         self.bot_resolve_finished_items(&mut state)?;
         let finalize = machine::try_finalize(&mut state, &ctx);
-        let audits = match finalize {
+        let mut audits = match finalize {
             Finalize::Paused(audits) => audits,
             Finalize::Blocked => Vec::new(),
         };
+        // 今の起動だけを確かめた停止と、過去の起動まで確かめた停止を分けて残す。
+        for audit in audits.iter_mut().filter(|a| a.0["event"] == "paused") {
+            audit.0["detail"]["prior_boots"] =
+                json!({"ended": prior.counts().0, "unknown": prior.unknown()});
+        }
+        audits.extend(prior.audits);
         let after = serde_json::to_string(&state).map_err(internal)?;
-        if before != after || !docs.is_empty() {
-            self.bot_write(revision, &state, &audits, docs)?;
+        if before != after || !docs.is_empty() || !prior.cleared.is_empty() {
+            self.bot_write_all(revision, &state, &audits, docs, prior.cleared)?;
         }
         Ok(state.phase)
+    }
+
+    /// 前の Service の判定を、確認対象の項目に反映する。
+    fn bot_apply_prior_boots(
+        &self,
+        state: &mut BotState,
+        prior: &PriorBoots,
+        stop: u64,
+        now: Timestamp,
+    ) {
+        let current = self.bot_boot_generation();
+        let (ended, unknown) = prior.counts();
+        state.prior_boots =
+            (!prior.verdicts.is_empty()).then_some(PriorBootsSeen { ended, unknown });
+        for (boot, verdict) in &prior.verdicts {
+            let reference = format!("{PRIOR_BOOT}{boot}");
+            let (code, detail) = match verdict {
+                Some(Verdict::Alive(why)) => ("bot_pause_prior_boot_alive", why),
+                Some(Verdict::Unverified(why)) => ("bot_pause_prior_boot_unverified", why),
+                _ => continue,
+            };
+            let id = machine::add_item(
+                state,
+                Item {
+                    id: String::new(),
+                    kind: ItemKind::Execution,
+                    scope: scope::instance_all(),
+                    origin_generation: stop,
+                    status: ItemStatus::Open,
+                    code: code.into(),
+                    detail: detail.clone(),
+                    reference,
+                    service_boot: Some(*boot),
+                    created_at: now,
+                },
+            );
+            // 残っている・確かめられないは、見るたびに変わり得る。
+            if let Some(item) = state.items.iter_mut().find(|i| i.id == id) {
+                item.code = code.into();
+                item.detail = detail.clone();
+            }
+        }
+        // 前の Service の実行の項目。停止の途中で再起動すると、今の停止ポートには登録がなく、証拠が出ない。その番号から
+        // 今の1つ前までの起動が全部終わっていれば、その実行も終わっている。
+        let known: BTreeSet<String> = self
+            .bot_port()
+            .map(|port| port.known().into_iter().map(|(r, _, _)| r.execution_id))
+            .into_iter()
+            .flatten()
+            .collect();
+        let ended: Vec<String> = state
+            .items
+            .iter()
+            .filter(|i| i.kind == ItemKind::Execution && i.status == ItemStatus::Open)
+            .filter(|i| match (prior_boot(&i.reference), i.service_boot) {
+                (Some(boot), _) => prior.ended(boot),
+                (None, Some(from)) => {
+                    from < current
+                        && !known.contains(&i.reference)
+                        && prior.all_ended(from, current)
+                }
+                (None, None) => false,
+            })
+            .map(|i| i.id.clone())
+            .collect();
+        for id in ended {
+            machine::resolve_item(state, &id);
+        }
+    }
+
+    /// 停止の途中に、待機中の bot のプロセスを終える。確認対象と同じ実行（[`Self::bot_executions`]）を選ぶ。終えた
+    /// ことは証拠にしない（証拠は停止ポートから取る）。`runtime` のロックを持ったまま、`inner` は持たずに呼ぶ。
+    pub(crate) fn bot_stop_idle_runs(&self, runtime: &mut dyn deck_agent::AgentRuntime) {
+        if self.bot.gate.phase.load(Ordering::SeqCst) != phase_code(BotPhase::Pausing) {
+            return;
+        }
+        let runs = match self.bot_executions() {
+            Ok(runs) => runs,
+            Err(error) => {
+                eprintln!(
+                    "deck-service: 待機中の bot の実行を選べない: {}",
+                    error.message
+                );
+                return;
+            }
+        };
+        for (id, _) in runs {
+            if let Err(error) = runtime.stop_if_idle(&SessionId(id.clone()), IDLE_STOP_SECS) {
+                eprintln!("deck-service: 待機中の bot の実行 {id} を終えられない: {error}");
+            }
+        }
     }
 
     /// 1つの実行の停止証拠を取る。未登録・期限超過・照合不一致・生存のまま、は証拠にしない。
@@ -1500,6 +1688,15 @@ impl Service {
         Probe::Proven
     }
 
+    /// 実行ごとの cgroup を使っていない理由（分かっていれば）。
+    fn bot_unsupported_reason(&self) -> String {
+        let setup = lock(&self.bot.host).run_setup();
+        match (setup.mode, setup.reason) {
+            (Some(mode), Some(reason)) => format!("（{}: {reason}）", mode.as_str()),
+            _ => String::new(),
+        }
+    }
+
     fn bot_probe_generation(
         &self,
         port: &StopPort,
@@ -1524,7 +1721,10 @@ impl Service {
             // 引き渡しを許さない。
             Ok(evidence) if evidence.supervision_unverified() => Probe::Unproven {
                 code: "bot_pause_supervision_unsupported",
-                detail: "この配備は実行単位の停止証拠（cgroup など）を持たず、プロセス全体の走査だけでは書込み可能な引き渡しを許可できない".into(),
+                detail: format!(
+                    "この配備は実行単位の停止証拠（cgroup など）を持たず、プロセス全体の走査だけでは書込み可能な引き渡しを許可できない{}",
+                    self.bot_unsupported_reason()
+                ),
             },
             Ok(evidence) => Probe::Unproven {
                 code: "bot_pause_stop_evidence_timeout",
@@ -1672,8 +1872,10 @@ impl Service {
             ),
             Ok(evidence) if terminate && evidence.supervision_unverified() => (
                 "bot_pause_supervision_unsupported",
-                "終了は観測したが、実行単位の停止証拠（cgroup など）がない配備なので、書込み可能な引き渡しを許可しない"
-                    .to_string(),
+                format!(
+                    "終了は観測したが、実行単位の停止証拠（cgroup など）がない配備なので、書込み可能な引き渡しを許可しない{}",
+                    self.bot_unsupported_reason()
+                ),
                 false,
             ),
             Ok(evidence) => (

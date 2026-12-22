@@ -2864,7 +2864,8 @@ impl deck_service::FailedChecks for HookedChecks {
     }
 }
 
-/// CI の失敗を調べている間に停止・保護が入ったら、直しを止めた判断待ちは開かず、再開後に1件だけ開く（#773）。
+/// CI の失敗を調べている間に停止・保護が入ったら、直しを止めた判断待ちは開かず、再開後（保護の
+/// 解除のあと）に1件だけ開く（#773）。
 #[tokio::test]
 async fn a_pause_while_reading_the_failed_checks_opens_no_fix_stop_until_it_is_over() {
     for protected in [false, true] {
@@ -2893,10 +2894,16 @@ async fn a_pause_while_reading_the_failed_checks_opens_no_fix_stop_until_it_is_o
         }
         assert!(fix_stops(&h.state().await).is_empty(), "保護 {protected}");
         if protected {
-            // 保護を解く口は、この試験からは使えない。開かないことだけを見る。
-            continue;
+            // 終わったと確かめられないうちは解除できず、終わっても自動では解除しない。
+            assert!(resolve_bot_holds(&h).is_err());
+            register_sessions(&h, None);
+            h.service.bot_drive().unwrap();
+            h.service.advance_merge_queue().unwrap();
+            assert!(fix_stops(&h.state().await).is_empty());
+            resolve_bot_holds(&h).unwrap();
+        } else {
+            resume_bot(&h);
         }
-        resume_bot(&h);
         for _ in 0..3 {
             h.service.advance_merge_queue().unwrap();
         }

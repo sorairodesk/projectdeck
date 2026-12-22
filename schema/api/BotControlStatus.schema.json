@@ -98,6 +98,33 @@
       ],
       "type": "string"
     },
+    "BotPriorBootsView": {
+      "description": "過去の起動の確認。停止の途中・停止済みのときだけ付く。残っている・確かめられない起動は `unresolved` に出る。",
+      "properties": {
+        "detail": {
+          "description": "人に向けた説明。",
+          "type": "string"
+        },
+        "ended": {
+          "description": "実行が残っていないと確かめた起動の数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unknown": {
+          "description": "出所が分からず（この版より前か、別のホストの記録）、確かめていない起動の数。停止済みは妨げない。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ended",
+        "unknown",
+        "detail"
+      ],
+      "type": "object"
+    },
     "BotScope": {
       "description": "作業範囲。`repo` は正規の repo ID（`owner/name`、小文字）。`InstanceAll` では持たない。\n`partition` は `Partition` だけが持つ。",
       "properties": {
@@ -141,6 +168,22 @@
         "detail": {
           "description": "不足している証拠・次の確認。",
           "type": "string"
+        },
+        "item_id": {
+          "description": "保留の操作（`resolve_local_hold`・`retire_local_hold`）の `hold_id` に使う ID。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origin_generation": {
+          "description": "項目が生まれた停止の世代。保留の操作の `stop_generation` に使う。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "scope": {
           "$ref": "#/$defs/BotScope"
@@ -274,6 +317,17 @@
     },
     "phase": {
       "$ref": "#/$defs/BotPhase"
+    },
+    "prior_boots": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BotPriorBootsView"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "過去の起動（再起動の前の Service）の実行を確かめたか。起動の記録が1件もなければ省く（今の起動だけの停止）。"
     },
     "reason": {
       "type": [

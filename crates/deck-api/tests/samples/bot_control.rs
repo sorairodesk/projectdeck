@@ -34,6 +34,8 @@ fn status_paused() -> BotControlStatus {
             target: "op-0001".into(),
             scope: repo_all(),
             detail: "ラベル発行の結果が未確認".into(),
+            item_id: Some("item-0001".into()),
+            origin_generation: Some(1),
         }],
         exclusions: vec![BotExclusionView {
             exclusion_id: "excl-0001".into(),
@@ -42,6 +44,11 @@ fn status_paused() -> BotControlStatus {
             source: "ledger".into(),
         }],
         conditions: vec!["release_handoff".into(), "resume".into()],
+        prior_boots: Some(BotPriorBootsView {
+            ended: 2,
+            unknown: 1,
+            detail: "過去の起動 1 件は確かめていない".into(),
+        }),
         withdrawn: vec![BotWithdrawnView {
             repo: "example/project-deck".into(),
             pr: 12,

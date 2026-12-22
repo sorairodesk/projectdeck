@@ -492,6 +492,8 @@ impl Service {
             self.decide_overnight(runtime.as_mut());
             self.report_interrupted_workers(runtime.as_mut());
         }
+        // 停止の途中は、待機中の bot のプロセスを終える。終わらないと、確認対象に残り続ける。
+        self.bot_stop_idle_runs(runtime.as_mut());
         self.settle_stale_sessions(runtime.as_mut());
         self.close_stale_attention(runtime.as_mut());
         let ids: Vec<CoordinatorId> = lock(&self.dots).keys().cloned().collect();

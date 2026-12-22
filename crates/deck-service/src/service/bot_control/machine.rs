@@ -6,7 +6,8 @@
 
 use deck_api::{
     BOT_PAUSE_DEFAULT_REASON, BOT_PAUSE_OVERLONG_SECS, BotControlStatus, BotExclusionView,
-    BotHandoffMode, BotHandoffView, BotPhase, BotScope, BotUnresolvedView, Timestamp,
+    BotHandoffMode, BotHandoffView, BotPhase, BotPriorBootsView, BotScope, BotUnresolvedView,
+    Timestamp,
 };
 use serde_json::{Value, json};
 
@@ -753,6 +754,8 @@ pub(crate) fn status(state: &BotState, revision: i64, now: Timestamp) -> BotCont
                 target: i.reference.clone(),
                 scope: i.scope.clone(),
                 detail: i.detail.clone(),
+                item_id: Some(i.id.clone()),
+                origin_generation: Some(i.origin_generation),
             })
             .collect(),
         exclusions: state
@@ -767,6 +770,23 @@ pub(crate) fn status(state: &BotState, revision: i64, now: Timestamp) -> BotCont
             })
             .collect(),
         conditions,
+        prior_boots: state
+            .prior_boots
+            .filter(|_| state.phase != BotPhase::Running)
+            .map(|seen| BotPriorBootsView {
+                ended: seen.ended,
+                unknown: seen.unknown,
+                detail: if seen.unknown > 0 {
+                    format!(
+                        "過去の起動 {} 件は確かめていない（この版より前か、別のホストの記録）",
+                        seen.unknown
+                    )
+                } else if state.phase == BotPhase::Pausing {
+                    "過去の起動を確かめている".into()
+                } else {
+                    "過去の起動まで確かめた".into()
+                },
+            }),
         // 台帳から作る（`bot_status_of`）。
         withdrawn: Vec::new(),
         late_auto_merge: Vec::new(),

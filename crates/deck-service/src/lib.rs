@@ -46,6 +46,7 @@ mod perf;
 mod progress;
 mod redact;
 mod service;
+mod service_lock;
 mod terminal;
 mod tunnel;
 mod view;
@@ -98,6 +99,7 @@ pub use service::{
     SecondReview, Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
 };
 pub use service::{IconSuggest, RepoAbout};
+pub use service_lock::{ServiceLock, hold_service_lock};
 // ハーネスの作業の追記・プラグイン・権限のモードを起動の設定に重ねる（deck-eval も使う）。
 pub use service::apply_work_harness;
 pub use service::{
@@ -113,7 +115,7 @@ pub use service::{DRAIN_MAX_SECS, DRAIN_PATH};
 // bot 一時停止（#773）の外部口と操作者。
 pub use service::{
     BotActor, HandoffPort, HostObserver, InertProof, LabelObservation, LocalLinuxHost,
-    PartitionRegistry, RunObservation, UnwiredHandoffPort, UnwiredHostObserver,
+    PartitionRegistry, RunObservation, RunSetup, UnwiredHandoffPort, UnwiredHostObserver,
 };
 pub use workspace::{Shell, Workspaces};
 // 判断待ちをスマホに知らせる。

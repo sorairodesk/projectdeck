@@ -118,6 +118,7 @@ fn build(works: Vec<WorkSummary>, github_projects_write: bool) -> Harness {
         vault_exclude_names: Vec::new(),
         devices: crate::Devices::none(),
         gh_accounts: Default::default(),
+        host: Arc::new(crate::UnwiredHostObserver),
     })
     .unwrap();
     Harness {

@@ -264,6 +264,9 @@ pub async fn serve(service: Arc<Service>, listener: TcpListener) -> std::io::Res
 /// ホストごとの空きを測り直す間隔。
 const HOST_CAPACITY_EVERY: Duration = Duration::from_secs(60);
 
+/// 保存先を古い版で開けない理由と、過去の起動を見直す間隔。
+const BOT_REVIEW_EVERY: Duration = Duration::from_secs(60 * 60);
+
 /// 出来事の取り出し、`freshness` の判定、取得元の定期取得を始める。
 /// 取得が遅くてもほかが止まらないように、別々の task にする。
 pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHandle<()>> {
@@ -298,6 +301,8 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             }
             Ok(())
         }),
+        // 過去の起動の観測と、時間がたつとなくなる理由での `min_reader` の計算し直し（#773）。
+        repeat(service.clone(), BOT_REVIEW_EVERY, Service::bot_hourly),
         repeat(service.clone(), every.freshness, Service::refresh_freshness),
         repeat(service.clone(), every.agents, Service::poll_agents),
         repeat(service.clone(), every.owned, Service::observe_owned),

@@ -1711,12 +1711,18 @@ public struct BotUnresolvedView: Codable, Sendable, Equatable, Hashable {
 	public let scope: BotScope
 	/// 不足している証拠・次の確認。
 	public let detail: String
+	/// 保留の操作（`resolve_local_hold`・`retire_local_hold`）の `hold_id` に使う ID。
+	public let item_id: String?
+	/// 項目が生まれた停止の世代。保留の操作の `stop_generation` に使う。
+	public let origin_generation: UInt64?
 
-	public init(code: String, target: String, scope: BotScope, detail: String) {
+	public init(code: String, target: String, scope: BotScope, detail: String, item_id: String?, origin_generation: UInt64?) {
 		self.code = code
 		self.target = target
 		self.scope = scope
 		self.detail = detail
+		self.item_id = item_id
+		self.origin_generation = origin_generation
 	}
 }
 
@@ -1734,6 +1740,22 @@ public struct BotExclusionView: Codable, Sendable, Equatable, Hashable {
 		self.scope = scope
 		self.origin_generation = origin_generation
 		self.source = source
+	}
+}
+
+/// 過去の起動の確認。停止の途中・停止済みのときだけ付く。残っている・確かめられない起動は `unresolved` に出る。
+public struct BotPriorBootsView: Codable, Sendable, Equatable, Hashable {
+	/// 実行が残っていないと確かめた起動の数。
+	public let ended: UInt32
+	/// 出所が分からず（この版より前か、別のホストの記録）、確かめていない起動の数。停止済みは妨げない。
+	public let unknown: UInt32
+	/// 人に向けた説明。
+	public let detail: String
+
+	public init(ended: UInt32, unknown: UInt32, detail: String) {
+		self.ended = ended
+		self.unknown = unknown
+		self.detail = detail
 	}
 }
 
@@ -1789,6 +1811,8 @@ public struct BotControlStatus: Codable, Sendable, Equatable, Hashable {
 	public let exclusions: [BotExclusionView]?
 	/// 解除条件・次にできること（理由コード）。
 	public let conditions: [String]?
+	/// 過去の起動（再起動の前の Service）の実行を確かめたか。起動の記録が1件もなければ省く（今の起動だけの停止）。
+	public let prior_boots: BotPriorBootsView?
 	/// 停止中に外したもの（この停止の間に送った分）。停止中も、この2つの外す操作だけは GitHub に書く。
 	public let withdrawn: [BotWithdrawnView]?
 	/// 遅れて自動マージが入り得る PR。
@@ -1801,7 +1825,7 @@ public struct BotControlStatus: Codable, Sendable, Equatable, Hashable {
 	public let overlong: Bool
 	public let checked_at: Date
 
-	public init(phase: BotPhase, revision: Int64, generation: UInt64, reason: String?, note: String?, origin: String?, actor: String?, since: Date?, handoff_mode: BotHandoffMode?, handoffs: [BotHandoffView]?, unresolved: [BotUnresolvedView]?, exclusions: [BotExclusionView]?, conditions: [String]?, withdrawn: [BotWithdrawnView]?, late_auto_merge: [BotLateAutoMergeView]?, external_work_ready: Bool, cancelled_unconfirmed: Bool, overlong: Bool, checked_at: Date) {
+	public init(phase: BotPhase, revision: Int64, generation: UInt64, reason: String?, note: String?, origin: String?, actor: String?, since: Date?, handoff_mode: BotHandoffMode?, handoffs: [BotHandoffView]?, unresolved: [BotUnresolvedView]?, exclusions: [BotExclusionView]?, conditions: [String]?, prior_boots: BotPriorBootsView?, withdrawn: [BotWithdrawnView]?, late_auto_merge: [BotLateAutoMergeView]?, external_work_ready: Bool, cancelled_unconfirmed: Bool, overlong: Bool, checked_at: Date) {
 		self.phase = phase
 		self.revision = revision
 		self.generation = generation
@@ -1815,6 +1839,7 @@ public struct BotControlStatus: Codable, Sendable, Equatable, Hashable {
 		self.unresolved = unresolved
 		self.exclusions = exclusions
 		self.conditions = conditions
+		self.prior_boots = prior_boots
 		self.withdrawn = withdrawn
 		self.late_auto_merge = late_auto_merge
 		self.external_work_ready = external_work_ready

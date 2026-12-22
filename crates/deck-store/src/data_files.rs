@@ -116,6 +116,8 @@ pub const NOT_COPIED: &[&str] = &[
     // Claude のアカウントの枠切れの記録（#683）。なくしても、全部使えるものとして始め、次の枠切れで
     // 書き直す。
     "claude-account-limits.json",
+    // 保存先に書く Service を1つにする排他（#773）。中身はなく、起動のたびに取り直す。
+    "service.lock",
 ];
 
 /// 名前が SQLite の横のファイルか、書きかけの一時フォルダか。

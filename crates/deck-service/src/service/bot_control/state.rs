@@ -128,6 +128,15 @@ pub(crate) struct Exclusion {
     pub active: bool,
 }
 
+/// 過去の起動の判定の件数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PriorBootsSeen {
+    /// 実行が残っていないと確かめた。
+    pub ended: u32,
+    /// 出所が分からず、確かめていない。
+    pub unknown: u32,
+}
+
 /// 制御状態の全体。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BotState {
@@ -158,6 +167,9 @@ pub(crate) struct BotState {
     /// `Pausing → Paused` を妨げている理由（`bot_pause_handoff_scope_held` など）。表示用。
     #[serde(default)]
     pub blocked: Option<String>,
+    /// 今の停止で見た、過去の起動の件数。記録が1件もなければ `None`。
+    #[serde(default)]
+    pub prior_boots: Option<PriorBootsSeen>,
     /// 連番（項目・排他・引き渡しの ID を作る）。
     #[serde(default)]
     pub seq: u64,
@@ -179,6 +191,7 @@ impl Default for BotState {
             items: Vec::new(),
             exclusions: Vec::new(),
             blocked: None,
+            prior_boots: None,
             seq: 0,
         }
     }

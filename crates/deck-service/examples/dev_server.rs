@@ -96,6 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         vault_exclude_names: Vec::new(),
         devices: deck_service::Devices::none(),
         gh_accounts: Default::default(),
+        host: Arc::new(deck_service::UnwiredHostObserver),
     })?);
     if with_sample {
         sample::arrange(&service)?;
