@@ -141,7 +141,7 @@ fn RailAttention(shared: Shared) -> impl IntoView {
             <ul class="attention-items">
                 <For
                     each=shown
-                    key=|(item, _)| item.id.clone()
+                    key=|(item, _)| crate::answer::row_key(item)
                     children=move |(item, origin)| view! { <RailAsk item=item origin=origin open=open /> }
                 />
             </ul>

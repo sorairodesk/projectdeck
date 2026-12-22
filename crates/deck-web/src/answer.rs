@@ -944,6 +944,13 @@ pub fn shows_live_question(item: &AttentionItem) -> bool {
         .is_some_and(|display| display.explained == Some(true))
 }
 
+/// 判断待ちの行を並べるときのキー。`<For>` は同じキーの行を作り直さず、行は作ったときの判断待ちを持ち続ける
+/// ので、ID だけでは正式パックの印が変わっても前の表示が残る。書きかけの答えを消さないよう、行が変わる項目は
+/// ほかに足さない。
+pub fn row_key(item: &AttentionItem) -> (AttentionId, bool) {
+    (item.id.clone(), shows_live_question(item))
+}
+
 /// 一覧・合流・読み上げの1行の名前。ライブの問いを出してよい行は問い（`display.title`、なければ `ask`）、
 /// 正式対象の行は種類と出所・経過だけの識別用。`detail` は出所（`・企画 #番号`）か経過の文字で、空でもよい。
 pub fn row_label(item: &AttentionItem, detail: &str, max: usize) -> String {
@@ -1448,6 +1455,22 @@ mod tests {
         let mut off = decision.clone();
         off.display.as_mut().unwrap().explained = Some(false);
         assert!(shows_live_question(&off));
+    }
+
+    #[test]
+    fn a_row_key_changes_with_the_explained_mark_and_with_nothing_else() {
+        let on = explained(item(&["A", "B"], false, Some(0)));
+        let mut off = on.clone();
+        off.display.as_mut().unwrap().explained = None;
+        assert_ne!(row_key(&on), row_key(&off), "印が消えたら行を作り直す");
+        for original in [on, off] {
+            let mut changed = original.clone();
+            changed.ask = "問いを直した".into();
+            changed.display.as_mut().unwrap().title = "問いを直した".into();
+            changed.deadline = Some(at(1_796_117_400));
+            changed.display.as_mut().unwrap().recommendation = Some("B を推す".into());
+            assert_eq!(row_key(&original), row_key(&changed), "書きかけを消さない");
+        }
     }
 
     #[test]

@@ -316,7 +316,7 @@ pub fn AttentionPage(
                         <ul class="attention-items" on:focusin=on_row_focus>
                             <For
                                 each=move || entries.get().unwrap_or_default()
-                                key=|entry| entry.item.id.clone()
+                                key=|entry| answer::row_key(&entry.item)
                                 children=move |entry| view! { <OpenRow entry=entry selected=selected /> }
                             />
                         </ul>
@@ -457,8 +457,22 @@ fn MergeCandidates(
     selected: RwSignal<Option<AttentionId>>,
     excluded: RwSignal<HashSet<AttentionId>>,
 ) -> impl IntoView {
-    move || {
+    // 組の顔ぶれが同じでも、正式パックの印が変わったら行の名前を描き直す（行は作ったときの名前を持ち続ける）。
+    let shown = Memo::new(move |_| {
         let groups = groups.get();
+        let keys: Vec<_> = entries.with(|e| {
+            let entries = e.as_deref().unwrap_or_default();
+            groups
+                .iter()
+                .flat_map(|group| &group.ids)
+                .filter_map(|id| entries.iter().find(|entry| &entry.item.id == id))
+                .map(|entry| answer::row_key(&entry.item))
+                .collect()
+        });
+        (groups, keys)
+    });
+    move || {
+        let (groups, _) = shown.get();
         (!groups.is_empty()).then(|| {
             view! {
                 <section class="merge-candidates" data-ui="merge-candidates" aria-label="似た判断待ち">
@@ -734,7 +748,7 @@ fn SnoozedList(
                 <ul class="attention-items">
                     <For
                         each=move || resting.get()
-                        key=|(entry, until)| (entry.item.id.clone(), *until)
+                        key=|(entry, until)| (answer::row_key(&entry.item), *until)
                         children=move |(entry, until)| view! { <SnoozedRow entry=entry until=until selected=selected /> }
                     />
                 </ul>
