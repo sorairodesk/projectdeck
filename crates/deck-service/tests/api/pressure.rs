@@ -2994,4 +2994,48 @@ async fn every_if_match_header_line_is_checked() {
     let again = put_with_if_match_lines(&h, &[stale, &current], &body).await;
     assert_eq!(again.status().as_u16(), 200);
     assert_eq!(etag_of(&again), tag);
+    // 1行目と本文が同じでも、2行目だけが違えば別の要求。
+    refuse(
+        put_with_if_match_lines(&h, &[stale, &tag], &body).await,
+        PressureErrorCode::IdempotencyConflict,
+    )
+    .await;
+}
+
+// ---- #272 修正（Codex 第4回 P1-1）：If-Match を引用符を踏まえて読む ----
+
+#[tokio::test]
+async fn a_star_inside_a_quoted_if_match_tag_is_not_a_wildcard() {
+    let (_dir, location) = fresh_location();
+    let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+    h.service.poll_works().unwrap();
+    let (_, old) = snapshot(&h).await;
+    let update = with(Mode::Observe, "other", |r| r.l1_trigger = Patch::Value(5));
+    assert_eq!(put(&h, Some(&old), &update).await.status().as_u16(), 200);
+
+    let before = snapshot(&h).await;
+    let saved = |k: &str| {
+        let store = SqliteStore::open(location.clone()).unwrap();
+        (
+            store.pressure_record(&project()).unwrap(),
+            store.pressure_audit(&project()).unwrap(),
+            store
+                .settings_idempotency("local", POLICY_ROUTE, &project(), &key(k))
+                .unwrap()
+                .is_some(),
+        )
+    };
+    let stored = saved("late");
+    let late = with(Mode::Observe, "late", |r| {
+        r.l1_trigger = Patch::Value(6);
+        r.l1_release_below_or_at = Patch::Value(1);
+    });
+    refuse(
+        put(&h, Some("\"old,*,tag\""), &late).await,
+        PressureErrorCode::ConfigGenerationConflict,
+    )
+    .await;
+    assert_eq!(snapshot(&h).await, before);
+    assert_eq!(saved("late"), stored);
+    assert!(!stored.2, "控えを残さない");
 }

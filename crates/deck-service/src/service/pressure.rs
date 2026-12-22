@@ -113,12 +113,37 @@ pub(crate) fn etag(snapshot: &AttentionPressurePolicySnapshot) -> Result<String,
     Ok(format!("\"pp-{id}\""))
 }
 
-/// `If-Match` が今の `ETag` と一致するか（強い比較。`*` は存在する企画なら一致）。
+/// `If-Match` が今の `ETag` と一致するか（強い比較）。`*` は、ヘッダー全体が `*` のときだけ、存在する企画との
+/// 一致とみなす。形の崩れたヘッダーは、途中に今の `ETag` があっても一致しない。
 fn if_match_holds(header: &str, current: &str) -> bool {
-    header
-        .split(',')
-        .map(str::trim)
-        .any(|tag| tag == "*" || tag == current)
+    header.trim() == "*"
+        || strong_tags(header).is_some_and(|tags| tags.iter().any(|tag| *tag == current))
+}
+
+/// entity-tag のリストから、強いタグ（引用符を含む）を取り出す。引用符の中のカンマは区切りにせず、空の要素は
+/// 読み飛ばす。形が崩れていれば `None`。
+fn strong_tags(header: &str) -> Option<Vec<&str>> {
+    let mut tags = Vec::new();
+    let mut rest = header.trim();
+    while !rest.is_empty() {
+        if let Some(next) = rest.strip_prefix(',') {
+            rest = next.trim_start();
+            continue;
+        }
+        let weak = rest.strip_prefix("W/");
+        let quoted = weak.unwrap_or(rest);
+        let opaque_len = quoted.strip_prefix('"')?.find('"')?;
+        // 前後の引用符の2バイトを足す。
+        let (tag, after) = quoted.split_at(opaque_len + 2);
+        if weak.is_none() {
+            tags.push(tag);
+        }
+        rest = after.trim_start();
+        if !rest.is_empty() && !rest.starts_with(',') {
+            return None;
+        }
+    }
+    Some(tags)
 }
 
 /// 前の版が旧上限だけを変えていれば（検査した上限と今の実効旧上限が違う）、互換処理を掛けた状態を返す。
@@ -1235,5 +1260,43 @@ mod tests {
             !if_match_holds(&format!("W/{current}"), &current),
             "弱い ETag は強い比較で一致しない"
         );
+    }
+
+    #[test]
+    fn if_match_reads_quoted_tags_and_refuses_a_malformed_header_as_a_whole() {
+        let current = "\"pp-1\"";
+        for header in [
+            "\"old,*,tag\", \"pp-1\"",
+            "*",
+            " * ",
+            ", ,\"old\",, \"pp-1\" ,",
+            "\"old\"\t,\t\"pp-1\"",
+            "W/\"old\",\"pp-1\"",
+        ] {
+            assert!(if_match_holds(header, current), "一致する: {header}");
+        }
+        for header in [
+            "",
+            " , ,",
+            "\"old,*,tag\"",
+            "\"*\"",
+            "\"old,pp-1,tag\"",
+            // リストの中の `*` は、今のタグが並んでいても認めない。
+            "*, \"pp-1\"",
+            "\"pp-1\", *",
+            "*, *",
+            "W/\"pp-1\"",
+            // 形が崩れていれば、今のタグが途中にあっても全体を不一致にする。
+            "\"pp-1\", \"open",
+            "\"pp-1",
+            "pp-1",
+            "\"pp-1\", pp-1",
+            "\"pp-1\"x",
+            "\"pp-1\" \"old\"",
+            "\"pp-1\", W/",
+            "w/\"old\", \"pp-1\"",
+        ] {
+            assert!(!if_match_holds(header, current), "一致しない: {header}");
+        }
     }
 }
