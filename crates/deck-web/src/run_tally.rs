@@ -1,20 +1,93 @@
 //! 「稼働状況」の実績表（`GET /v2/run-tally`、#247 の③）の、問い合わせと行の作り方。
 //!
-//! 数えるのはサービスで、件数だけが返る。ここは、企画で絞る問い合わせを作ることと、1行を表の1行に
+//! 数えるのはサービスで、件数だけが返る。ここは、企画と期間で絞る問い合わせを作ることと、1行を表の1行に
 //! すること（決着の割合、費用と時間の中央値、件数の少ない行の印）だけを行う。ブラウザにも通信にも
 //! 依存しないので、native の試験で確かめる。
 
-use deck_api::{RUN_TALLY_PATH, RunTallyQuery, RunTallyRow, RunTallyTable, percent_encode};
+use deck_api::{
+    RUN_TALLY_PATH, RunTallyQuery, RunTallyRow, RunTallyTable, Timestamp, percent_encode,
+};
 
 use crate::cards::TRACK_KINDS;
 use crate::claude_usage::usd;
 use crate::trace::duration_text;
 
+/// 実績表の期間。最後の決着の時刻で絞る。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TallyPeriod {
+    /// 絞らない（台帳のすべて）。
+    #[default]
+    All,
+    /// 直近7日。
+    Week,
+    /// 直近30日。
+    Month,
+}
+
+impl TallyPeriod {
+    /// 選ぶ欄に出す順。
+    pub const ALL: [Self; 3] = [Self::All, Self::Week, Self::Month];
+
+    /// 選ぶ欄の値。
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::All => "",
+            Self::Week => "7",
+            Self::Month => "30",
+        }
+    }
+
+    /// 選ぶ欄の値から。知らない値は絞らない。
+    pub fn from_value(value: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|period| period.value() == value)
+            .unwrap_or_default()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "すべての期間",
+            Self::Week => "直近7日",
+            Self::Month => "直近30日",
+        }
+    }
+
+    fn days(self) -> Option<i64> {
+        match self {
+            Self::All => None,
+            Self::Week => Some(7),
+            Self::Month => Some(30),
+        }
+    }
+
+    /// 期間の始まり（この時刻を含む）。今からちょうど日数の分だけ前で、`deck-cli run-tally --days` と
+    /// 同じ数え方。終わりは決めない（今までの全部）。
+    pub fn since(self, now: Timestamp) -> Option<Timestamp> {
+        Timestamp::from_unix_secs(now.unix_secs() - self.days()? * 86_400)
+    }
+}
+
 /// `GET /v2/run-tally` のパスと問い合わせ文字列。
 pub fn api_path(query: &RunTallyQuery) -> String {
-    match &query.project {
-        Some(project) => format!("{RUN_TALLY_PATH}?project={}", percent_encode(&project.0)),
-        None => RUN_TALLY_PATH.to_owned(),
+    let RunTallyQuery {
+        project,
+        since,
+        until,
+    } = query;
+    let time = |at: &Option<Timestamp>| at.map(|at| at.to_string());
+    let pairs: Vec<String> = [
+        ("project", project.as_ref().map(|p| p.0.clone())),
+        ("since", time(since)),
+        ("until", time(until)),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some(format!("{name}={}", percent_encode(&value?))))
+    .collect();
+    if pairs.is_empty() {
+        RUN_TALLY_PATH.to_owned()
+    } else {
+        format!("{RUN_TALLY_PATH}?{}", pairs.join("&"))
     }
 }
 
@@ -106,16 +179,24 @@ pub fn rows(table: &RunTallyTable) -> Vec<TallyRow> {
         .collect()
 }
 
-/// 表の上の1文。記録を止めているときは、行が空でも実績がないとは限らないことを言う。
-pub fn status_line(table: &RunTallyTable) -> Option<&'static str> {
+/// 表の上の1文。記録を止めているときは、行が空でも実績がないとは限らないことを言う。期間で絞って
+/// 空のときは、期間の外にはあるかもしれないことを言う。
+pub fn status_line(table: &RunTallyTable, period: TallyPeriod) -> Option<String> {
     if !table.recording {
         Some(
-            "実績の記録を止めています（読めない記録のファイルがあります）。表が空でも、実績がないとは限りません。",
+            "実績の記録を止めています（読めない記録のファイルがあります）。表が空でも、実績がないとは限りません。"
+                .to_owned(),
         )
-    } else if table.rows.is_empty() {
-        Some("まだ決着した Track の実績はありません。")
-    } else {
+    } else if !table.rows.is_empty() {
         None
+    } else if period == TallyPeriod::All {
+        Some("まだ決着した Track の実績はありません。".to_owned())
+    } else {
+        Some(format!(
+            "{}に決着した Track の実績はありません。それより前の分は「{}」で見られます。",
+            period.label(),
+            TallyPeriod::All.label()
+        ))
     }
 }
 
@@ -150,6 +231,45 @@ mod tests {
             ..RunTallyQuery::default()
         };
         assert_eq!(api_path(&query), "/v2/run-tally?project=my%20deck");
+    }
+
+    #[test]
+    fn the_period_becomes_a_query_string() {
+        let now = Timestamp::parse_rfc3339("2026-12-22T06:40:08Z").unwrap();
+        let query = RunTallyQuery {
+            since: TallyPeriod::Week.since(now),
+            ..RunTallyQuery::default()
+        };
+        assert_eq!(
+            api_path(&query),
+            "/v2/run-tally?since=2026-12-15T06%3A40%3A08Z"
+        );
+        let query = RunTallyQuery {
+            project: Some(ProjectId("deck".into())),
+            since: TallyPeriod::Month.since(now),
+            until: Some(now),
+        };
+        assert_eq!(
+            api_path(&query),
+            "/v2/run-tally?project=deck&since=2026-11-22T06%3A40%3A08Z&until=2026-12-22T06%3A40%3A08Z"
+        );
+    }
+
+    #[test]
+    fn the_period_starts_whole_days_before_now() {
+        let now = Timestamp::from_unix_secs(1_800_000_000).unwrap();
+        let start = |period: TallyPeriod| period.since(now).map(Timestamp::unix_secs);
+        assert_eq!(start(TallyPeriod::All), None);
+        assert_eq!(start(TallyPeriod::Week), Some(1_800_000_000 - 604_800));
+        assert_eq!(start(TallyPeriod::Month), Some(1_800_000_000 - 2_592_000));
+    }
+
+    #[test]
+    fn the_period_survives_the_select_value() {
+        for period in TallyPeriod::ALL {
+            assert_eq!(TallyPeriod::from_value(period.value()), period);
+        }
+        assert_eq!(TallyPeriod::from_value("365"), TallyPeriod::All);
     }
 
     #[test]
@@ -190,7 +310,8 @@ mod tests {
         assert_eq!(rows[0].time, "12分34秒");
         assert!(!rows[0].thin);
         assert!(rows[2].thin);
-        assert_eq!(status_line(&table), None);
+        assert_eq!(status_line(&table, TallyPeriod::All), None);
+        assert_eq!(status_line(&table, TallyPeriod::Week), None);
     }
 
     #[test]
@@ -199,8 +320,15 @@ mod tests {
             recording: true,
             ..RunTallyTable::default()
         };
-        assert!(status_line(&table).unwrap().contains("まだ"));
+        let line = |table: &RunTallyTable, period| status_line(table, period).unwrap();
+        assert!(line(&table, TallyPeriod::All).contains("まだ"));
+        // 期間で絞って空のときは「まだない」と言わない（期間の外にはあるかもしれない）。
+        let week = line(&table, TallyPeriod::Week);
+        assert!(week.starts_with("直近7日に決着した Track の実績はありません。"));
+        assert!(week.contains("「すべての期間」"));
         table.recording = false;
-        assert!(status_line(&table).unwrap().contains("止めています"));
+        for period in TallyPeriod::ALL {
+            assert!(line(&table, period).contains("止めています"));
+        }
     }
 }
