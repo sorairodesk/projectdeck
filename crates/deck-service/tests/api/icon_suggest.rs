@@ -2,7 +2,7 @@
 //! 読めない・AI が失敗したときも、理由が分かる形で返す。
 
 use deck_agent::fake::FakeCliLauncher;
-use deck_agent::{ClaudeIconSuggester, FakeIconSuggester, IconSuggester};
+use deck_agent::{AgentError, ClaudeIconSuggester, FakeIconSuggester, IconSubject, IconSuggester};
 use deck_service::{IconSuggest, RepoAbout};
 
 use crate::common::*;
@@ -177,4 +177,98 @@ async fn unknown_projects_and_a_deck_without_the_suggester_are_refused() {
         ApiErrorKind::Conflict,
     )
     .await;
+}
+
+/// 合図があるまで返さない選ぶ役。始まったことも知らせる。
+struct Waiting {
+    started: std::sync::mpsc::SyncSender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl IconSuggester for Waiting {
+    fn suggest(&self, _: &IconSubject) -> Result<Vec<IconSuggestion>, AgentError> {
+        self.started.send(()).unwrap();
+        self.release.lock().unwrap().recv().unwrap();
+        Ok(candidates())
+    }
+}
+
+#[tokio::test]
+async fn only_one_suggestion_runs_at_a_time() {
+    let (started, wait_started) = std::sync::mpsc::sync_channel(8);
+    let (release, wait_release) = std::sync::mpsc::sync_channel(8);
+    let waiting = Waiting {
+        started,
+        release: Mutex::new(wait_release),
+    };
+    let h = enabled_with(Ok(None), waiting);
+    let service = h.service.clone();
+    let first = std::thread::spawn(move || service.suggest_icons(&request("p")));
+    wait_started.recv().unwrap();
+
+    let refused = h.service.suggest_icons(&request("p")).unwrap_err();
+    assert_eq!(refused.kind, ApiErrorKind::Conflict);
+
+    release.send(()).unwrap();
+    assert_eq!(first.join().unwrap().unwrap().items, candidates());
+    // 終わったあとは、また頼める。
+    release.send(()).unwrap();
+    assert!(h.service.suggest_icons(&request("p")).is_ok());
+}
+
+#[tokio::test]
+async fn a_draining_deck_does_not_start_a_suggestion() {
+    let (h, suggester) = enabled(Ok(None));
+    let drain = serde_json::json!({ "secs": 600 });
+    read::<serde_json::Value>(h.post(deck_service::DRAIN_PATH, &drain).await).await;
+    error(
+        h.post(ICON_SUGGESTIONS_PATH, &request("p")).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert!(suggester.calls().is_empty());
+}
+
+/// README は最初に見つかったものだけを、頭だけ渡す。リポジトリの名前は全部渡す。
+#[tokio::test]
+async fn the_first_readme_found_is_cut_and_every_repository_is_named() {
+    struct Second;
+    impl RepoAbout for Second {
+        fn description(&self, _: &RepoRef) -> Result<Option<String>, SourceError> {
+            Ok(None)
+        }
+
+        fn readme(&self, repo: &RepoRef) -> Result<Option<String>, SourceError> {
+            match repo.name.as_str() {
+                "second" => Ok(Some("あ".repeat(20_000))),
+                "third" => panic!("見つかったあとは読まない"),
+                _ => Ok(None),
+            }
+        }
+    }
+    let h = harness();
+    h.works.lock().unwrap().projects[0].repos = ["first", "second", "third"]
+        .map(|name| RepoRef {
+            owner: "o".into(),
+            name: name.into(),
+        })
+        .to_vec();
+    h.service.poll_works().unwrap();
+    let suggester = FakeIconSuggester::default();
+    suggester.answer(candidates());
+    let icons = IconSuggest::new(Arc::new(suggester.clone()), Box::new(Second));
+    h.service.enable_icon_suggest(icons).unwrap();
+
+    assert!(h.service.suggest_icons(&request("p")).unwrap().readme);
+
+    let call = suggester.calls().remove(0);
+    assert_eq!(call.readme.unwrap().chars().count(), 8_000);
+    assert_eq!(
+        call.overview,
+        [
+            "リポジトリ: first",
+            "リポジトリ: second",
+            "リポジトリ: third"
+        ]
+    );
 }

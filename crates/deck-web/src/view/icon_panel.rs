@@ -26,20 +26,24 @@ const GLYPH_SCALE: f64 = 0.68;
 /// 線の太さ（図柄の升目の単位）。
 const STROKE: f64 = 1.7;
 
-/// 通信を1回行う。終わるまで、ほかの操作は押せない。
+/// 操作を1回行う。終わるまで、ほかの操作は押せない。失敗は、画面に出す文で返す。
 fn run(
     busy: RwSignal<bool>,
     error: RwSignal<Option<String>>,
-    call: impl Future<Output = Result<(), ClientError>> + 'static,
+    call: impl Future<Output = Result<(), String>> + 'static,
 ) {
     busy.set(true);
     error.set(None);
     spawn_local(async move {
         if let Err(failure) = call.await {
-            error.set(Some(failure.to_string()));
+            error.set(Some(failure));
         }
         busy.set(false);
     });
+}
+
+fn shown(failure: ClientError) -> String {
+    failure.to_string()
 }
 
 /// 角の丸い四角を今の道筋に足す。
@@ -209,7 +213,9 @@ pub fn IconPanel(
                 let project = project.clone();
                 status.set("");
                 run(busy, error, async move {
-                    client::set_project_icon(&project, &file).await
+                    client::set_project_icon(&project, &file)
+                        .await
+                        .map_err(shown)
                 });
             }
         }
@@ -220,7 +226,7 @@ pub fn IconPanel(
         let project = project.get_value();
         status.set("");
         run(busy, error, async move {
-            client::remove_project_icon(&project).await
+            client::remove_project_icon(&project).await.map_err(shown)
         });
     };
     let suggest = move |_| {
@@ -231,20 +237,32 @@ pub fn IconPanel(
             let result = client::suggest_icons(&project).await;
             suggesting.set(false);
             status.set("");
-            let icons = result?;
+            let icons = result.map_err(shown)?;
             status.set("候補が出ました。選ぶまで、今のアイコンは変わりません。");
             found.set(Some(icons));
             Ok(())
         });
     };
+    // 候補を閉じると、押したボタンも消える。キーボードの位置を、残るボタンに移す（押せる状態に戻ってから）。
+    let suggest_button = NodeRef::<leptos::html::Button>::new();
+    let refocus = move || {
+        request_animation_frame(move || {
+            if let Some(button) = suggest_button.get_untracked() {
+                let _ = button.focus();
+            }
+        });
+    };
     let choose = Callback::new(move |(glyph, color)| {
         let project = project.get_value();
         run(busy, error, async move {
-            let image = png(glyph, color).await.ok_or_else(|| {
-                ClientError::Offline("このブラウザでは、アイコンの画像を作れません".into())
-            })?;
-            client::set_project_icon(&project, &image).await?;
+            let image = png(glyph, color)
+                .await
+                .ok_or("このブラウザでは、アイコンの画像を作れません。")?;
+            client::set_project_icon(&project, &image)
+                .await
+                .map_err(shown)?;
             found.set(None);
+            refocus();
             status.set("アイコンを登録しました。");
             Ok(())
         });
@@ -252,6 +270,7 @@ pub fn IconPanel(
     let dismiss = move |_| {
         found.set(None);
         status.set("");
+        refocus();
     };
 
     view! {
@@ -275,7 +294,12 @@ pub fn IconPanel(
             </div>
             <p class="hint">"PNG か JPEG の画像"</p>
             <div class="actions">
-                <button type="button" disabled=move || busy.get() on:click=suggest>
+                <button
+                    type="button"
+                    node_ref=suggest_button
+                    disabled=move || busy.get()
+                    on:click=suggest
+                >
                     {move || match (suggesting.get(), found.with(Option::is_some)) {
                         (true, _) => "選んでいます…",
                         (false, true) => "ほかの候補を出す",
@@ -289,7 +313,7 @@ pub fn IconPanel(
                 </Show>
             </div>
             <p class="hint">
-                "企画の README と概要を AI が読み、図柄と色の候補を3つ出します。"
+                "企画の README と概要を AI が読み、図柄と色の候補を3つまで出します。"
             </p>
             <p class="hint" role="status">{move || status.get()}</p>
             {move || {

@@ -160,6 +160,14 @@ impl Service {
             .map_err(|_| "アイコンの提案はもう設定してある".to_string())
     }
 
+    /// 止まる途中と版の切り替えの途中は断る（始めると、終わるまでサービスが止まるのを待たせる）。
+    fn refuse_icons_while_stopping(&self) -> Result<(), ApiError> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(draining_refusal());
+        }
+        self.refuse_while_draining()
+    }
+
     /// 企画のアイコンの候補を選ぶ（`POST /v2/project-icon-suggestions`）。企画は変えない。
     pub fn suggest_icons(
         &self,
@@ -167,6 +175,7 @@ impl Service {
     ) -> Result<IconSuggestions, ApiError> {
         // 取得と AI の呼び出しは長いので、`inner` のロックは企画を読む間だけ持つ。
         let project = stored_project(&lock(&self.inner), &request.project)?;
+        self.refuse_icons_while_stopping()?;
         let Some(icons) = self.icon_suggest.get() else {
             return Err(conflict("この Deck では、アイコンの提案を使えない"));
         };
@@ -180,6 +189,8 @@ impl Service {
             }
         };
         let subject = icons.subject(&project);
+        // README を読んでいる間に止まり始めたら、`claude` は起動しない。
+        self.refuse_icons_while_stopping()?;
         let items = icons.suggester.suggest(&subject).map_err(|error| {
             let error = agent_error(error);
             let message = format!("アイコンの候補を選べなかった（{}）", error.message);
