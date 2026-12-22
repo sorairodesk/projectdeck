@@ -606,16 +606,26 @@ async fn a_crash_ends_the_run_and_a_second_run_or_a_drain_is_refused() {
 #[tokio::test]
 async fn an_idea_crowded_by_outside_comments_keeps_its_judgment() {
     let j = ideas(&["案"]);
+    {
+        let mut state = j.materials.0.lock().unwrap();
+        let material = state.materials.get_mut(&1).unwrap();
+        material.comments.push("要相談への答え".into());
+    }
     j.run().await;
     {
         let mut state = j.materials.0.lock().unwrap();
         let material = state.materials.get_mut(&1).unwrap();
-        material.merged_prs.push((9, "直した".into()));
+        material.comments.clear();
         material.crowded = true;
     }
     let list = j.run().await;
     assert_eq!(j.judge.calls().len(), 1);
     assert_eq!((list.run.unwrap().unchanged, list.waiting), (1, 0));
+
+    // コメントのほかが変われば読み直す。
+    j.rewrite(1, "前提が変わった");
+    j.run().await;
+    assert_eq!(j.judge.calls().len(), 2);
 
     // 前の判定がなければ、見える範囲で判定する。
     let j = ideas(&["案"]);
@@ -629,4 +639,33 @@ async fn an_idea_crowded_by_outside_comments_keeps_its_judgment() {
         .crowded = true;
     j.run().await;
     assert_eq!(j.sent_after(0), ["案"]);
+}
+
+#[tokio::test]
+async fn the_same_question_asked_again_takes_a_new_answer_but_a_replay_does_not_mark_a_new_one() {
+    let j = ideas_with(
+        &["案"],
+        script(|ideas| {
+            let question = if ideas[0].body == "直した" {
+                "いつ？"
+            } else {
+                "使う？"
+            };
+            Some(Ok(vec![asking(&ideas[0], question, &["よい", "だめ"])]))
+        }),
+    );
+    let first = j.run().await.rows[0].clone();
+    read::<IdeaAnswer>(j.answer(&first, "まだ", "a1").await).await;
+    j.rewrite(1, "少し足した");
+    let again = j.run().await.rows[0].clone();
+    assert_eq!(again.answer, None);
+    read::<IdeaAnswer>(j.answer(&again, "まだ", "a2").await).await;
+    assert_eq!(j.comments().len(), 2);
+
+    // 問いが替わったあとに、前の要求（同じ鍵）が届き直しても、書き足さず、新しい問いにも付けない。
+    j.rewrite(1, "直した");
+    j.run().await;
+    read::<IdeaAnswer>(j.answer(&again, "まだ", "a2").await).await;
+    assert_eq!(j.comments().len(), 2);
+    assert_eq!(j.list().await.rows[0].answer, None);
 }

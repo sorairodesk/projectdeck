@@ -64,6 +64,9 @@ struct Record {
     judgment: IdeaJudgment,
     /// 判定したときの題と材料の指紋。
     fingerprint: String,
+    /// コメントを除いた指紋。コメントが見えなくなったとき（[`IdeaMaterial::crowded`]）に比べる。
+    #[serde(default)]
+    base: String,
     /// 判定したときの題と、つないだ Issue の更新時刻。画面の「動いた」の印に使う。
     title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,6 +194,7 @@ struct Ready {
     target: Target,
     idea: IdeaToJudge,
     fingerprint: String,
+    base: String,
     /// 材料を読む前に、もう答えが付いていた。あとから付いた答えと見分ける。
     answered: bool,
 }
@@ -465,12 +469,14 @@ impl Service {
                 unread += 1;
                 continue;
             }
-            let fingerprint = fingerprint(&target.title, &read);
-            // 利用者の答えが範囲の外に押し出されたかもしれないときは、前の判定を残す（同じことを聞き直さない）。
+            let fingerprint = fingerprint(&target.title, &read, true);
+            let base = self::fingerprint(&target.title, &read, false);
+            // 前に読んだ利用者の答えが範囲の外に押し出されたかもしれないときは、コメントの違いだけでは読み
+            // 直さない（答えのない材料で、同じことを聞き直さない）。
             let crowded = read.iter().any(|material| material.crowded);
             let known = lock(&self.idea_judgments)
                 .record(&target.track)
-                .is_some_and(|r| crowded || r.fingerprint == fingerprint);
+                .is_some_and(|r| r.fingerprint == fingerprint || (crowded && r.base == base));
             if known {
                 same.push(target);
             } else {
@@ -480,6 +486,7 @@ impl Service {
                     target,
                     idea,
                     fingerprint,
+                    base,
                 });
             }
         }
@@ -574,6 +581,7 @@ impl Service {
                         model: reply.model.clone(),
                     },
                     fingerprint: ready.fingerprint.clone(),
+                    base: ready.base.clone(),
                     title: ready.target.title.clone(),
                     issue_updated_at: ready.target.issue_updated_at,
                     answer: None,
@@ -657,10 +665,8 @@ impl Service {
         let mut changed = false;
         for target in same {
             if let Some(record) = next.judgments.iter_mut().find(|r| r.track == target.track)
-                && (record.issue_updated_at != target.issue_updated_at
-                    || record.title != target.title)
+                && record.issue_updated_at != target.issue_updated_at
             {
-                record.title = target.title.clone();
                 record.issue_updated_at = target.issue_updated_at;
                 changed = true;
             }
@@ -739,11 +745,12 @@ fn target(track: &Track, state: &StoredState) -> Option<Target> {
     })
 }
 
-/// 題と材料の全部（切る前）の指紋。ラベルは判定に効きにくいので入れない。
-fn fingerprint(title: &str, materials: &[&IdeaMaterial]) -> String {
+/// 題と材料の全部（切る前）の指紋。ラベルは判定に効きにくいので入れない。`comments` が偽なら、コメントも
+/// 入れない。
+fn fingerprint(title: &str, materials: &[&IdeaMaterial], comments: bool) -> String {
     let parts: Vec<_> = materials
         .iter()
-        .map(|m| (&m.body, &m.comments, &m.merged_prs))
+        .map(|m| (&m.body, comments.then_some(&m.comments), &m.merged_prs))
         .collect();
     let text = serde_json::to_string(&(title, parts)).unwrap_or_default();
     Sha256::digest(text.as_bytes())
@@ -774,9 +781,10 @@ fn to_judge(target: &Target, materials: &[&IdeaMaterial]) -> IdeaToJudge {
 }
 
 /// AI の書いた文を1行にし、公開のコメントに載っても、人への呼びかけ（`@名前`）が通知にならず、文字に隠した
-/// リンクや画像にならないようにする。
+/// リンクや画像（HTML のものも）にならないようにする。
 fn plain(text: &str) -> String {
     text.replace('@', "＠")
+        .replace('<', "＜")
         .replace(['\n', '\r'], " ")
         .replace("](", "] (")
         .replace("][", "] [")
@@ -810,29 +818,34 @@ mod tests {
 
     #[test]
     fn the_fingerprint_changes_with_the_title_body_comments_and_merged_prs() {
+        let print = |title: &str, material: &IdeaMaterial| fingerprint(title, &[material], true);
         let base = material("本文");
-        let same = fingerprint("題", &[&base]);
-        assert_eq!(same, fingerprint("題", &[&base.clone()]));
+        let same = print("題", &base);
+        assert_eq!(same, print("題", &base.clone()));
         assert_eq!(same.len(), 64);
         let mut commented = base.clone();
         commented.comments.push("決めた".into());
         let mut merged = base.clone();
         merged.merged_prs.push((3, "直した".into()));
         for other in [
-            fingerprint("別の題", &[&base]),
-            fingerprint("題", &[&material("別の本文")]),
-            fingerprint("題", &[&commented]),
-            fingerprint("題", &[&merged]),
+            print("別の題", &base),
+            print("題", &material("別の本文")),
+            print("題", &commented),
+            print("題", &merged),
         ] {
             assert_ne!(same, other);
         }
+        // コメントを除いた指紋は、コメントだけの違いでは変わらない。
+        let bare = |material: &IdeaMaterial| fingerprint("題", &[material], false);
+        assert_eq!(bare(&base), bare(&commented));
+        assert_ne!(bare(&base), bare(&merged));
     }
 
     #[test]
     fn text_from_the_judge_calls_no_one_and_hides_no_link() {
         assert_eq!(
-            plain("@someone に\n[聞く](https://example.com)？ ![絵][1]"),
-            "＠someone に [聞く] (https://example.com)？ ![絵] [1]"
+            plain("@someone に\n[聞く](https://example.com)？ ![絵][1] <a href=\"x\">"),
+            "＠someone に [聞く] (https://example.com)？ ![絵] [1] ＜a href=\"x\">"
         );
     }
 

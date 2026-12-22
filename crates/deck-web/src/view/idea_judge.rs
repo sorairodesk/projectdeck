@@ -534,6 +534,8 @@ fn SendAnswers(panel: Panel, rows: Memo<Vec<JudgedRow>>, watch: Callback<()>) ->
                     Ok(_) => {
                         sent += 1;
                         panel.drafts.try_update(|d| d.remove(&draft));
+                        // 送れたので鍵も捨てる。同じ問いがまた出て同じ答えを送れば、別の答えとして書く。
+                        panel.keys.try_update_value(|keys| keys.remove(&draft));
                     }
                     Err(error) => failed.push(format!("#{number}：{error}")),
                 }
