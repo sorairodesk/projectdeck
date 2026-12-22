@@ -23,4 +23,5 @@
 .outside-note { margin: 0; padding: 0 var(--space-5); }
 .outside-line > a { flex: 1 1 12em; overflow-wrap: anywhere; }
 .outside-line .actions { display: inline-flex; gap: var(--space-3); margin-left: auto; }
+.outside-confirm { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }
 .outside-toggle { margin: 0 var(--space-5) var(--space-5); font-size: var(--text-sm); }

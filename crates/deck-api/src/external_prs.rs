@@ -3,10 +3,10 @@
 //!
 //! 公開のリポジトリでは誰でも fork から PR を出せる。**題・作者・ブランチの名前は外の人が書ける文字なので、
 //! エージェントに渡さない。** このためルートを [`crate::Route`] に入れず、MCP（統括 bot・Duet・窓口）の
-//! 道具も、作業セッションが使える `deck-cli` のコマンドも作らない。画面を作るときは飾りのない文字として出す。
+//! 道具も、作業セッションが使える `deck-cli` のコマンドも作らない。画面は飾りのない文字として出す。
 //!
 //! 読むだけの口で、取り込む操作は今ある [`crate::MergeQueueRoute::EnqueuePr`] と Track の API を使う。
-//! 使うのは Web の画面だけの見込みなので（画面はまだない）、Swift に書き出さない（typeshare なし）。
+//! 使うのは Web の看板だけなので、Swift に書き出さない（typeshare なし）。
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

@@ -21,6 +21,7 @@ mod dot_approval;
 mod dot_channel;
 mod draft;
 mod explained;
+mod external_prs;
 mod gestures;
 mod host_load;
 mod host_panel;
