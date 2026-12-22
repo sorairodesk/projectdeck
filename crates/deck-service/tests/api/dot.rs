@@ -470,7 +470,7 @@ async fn dot_reads_deck_through_read_only_mcp_tools() {
 /// 企画 `p` の承認の設定をすべて「自動」にした dot。
 /// 作業を始める・送るの承認を「自動」にし、#1・#2 の Track を利用者が採用した（Todo に上げた）dot。
 /// bot が承認なしに始めるのは、採用した Track の Issue だけ（#299）。
-async fn dot_harness(store: impl DeckStore + 'static) -> (Harness, Router) {
+pub(crate) async fn dot_harness(store: impl DeckStore + 'static) -> (Harness, Router) {
     let (h, app) = new_project_dot_harness(store).await;
     for kind in [DotWriteKind::StartSession, DotWriteKind::SendMessage] {
         let k = format!("auto-{kind:?}");
@@ -484,7 +484,7 @@ async fn dot_harness(store: impl DeckStore + 'static) -> (Harness, Router) {
 }
 
 /// 取り込んだばかりの企画の dot。
-async fn new_project_dot_harness(store: impl DeckStore + 'static) -> (Harness, Router) {
+pub(crate) async fn new_project_dot_harness(store: impl DeckStore + 'static) -> (Harness, Router) {
     let h = harness_built(store, None, true, None);
     h.service.poll_works().unwrap();
     let create = CreateCoordinatorRequest {
@@ -496,7 +496,11 @@ async fn new_project_dot_harness(store: impl DeckStore + 'static) -> (Harness, R
 }
 
 /// 成功する dot の書き込み。
-async fn written(app: &Router, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+pub(crate) async fn written(
+    app: &Router,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
     let (is_error, text) = tool(app, "project-p", name, arguments).await;
     assert!(!is_error, "{name}: {text}");
     serde_json::from_str(&text).unwrap()
@@ -550,7 +554,7 @@ fn agent_calls(h: &Harness) -> (usize, usize) {
 }
 
 /// dot の会話に届いた知らせ。
-fn notices(h: &Harness) -> Vec<(SessionId, String)> {
+pub(crate) fn notices(h: &Harness) -> Vec<(SessionId, String)> {
     h.runtime
         .calls()
         .into_iter()
@@ -4486,6 +4490,81 @@ async fn nothing_to_clarify_leaves_the_prompt_as_it_was() {
     );
 }
 
+/// GitHub の作業 #1 を `work` に替えて、画面の「取り直す」（`POST /v2/sources/refresh`）を呼び、続けて
+/// PR の節目を見る定期の処理と、dot へ送る定期整理を1回ずつ回す。本番で merge が dot に届く道と同じ
+/// （runtime は `WorkUpdated` を出さない。#847）。
+async fn refetched(h: &Harness, work: WorkSummary) {
+    h.works.lock().unwrap().works[0] = work;
+    h.advance(61);
+    let fetches = h.work_fetches.load(Ordering::SeqCst);
+    let _: SourceStatus = read(h.post("/v2/sources/refresh", &()).await).await;
+    assert_eq!(h.work_fetches.load(Ordering::SeqCst), fetches + 1);
+    notice_round(h);
+}
+
+fn notice_round(h: &Harness) {
+    h.service.advance_merge_queue().unwrap();
+    h.service.tick_coordinators();
+}
+
+/// 作業 #1 の PR が `state` の、GitHub の作業。
+fn work_with_pr(number: u32, state: PrState) -> WorkSummary {
+    let mut work = work_summary(1, Column::InProgress);
+    let mut this = pr(state);
+    this.number = number;
+    work.pr = Some(this);
+    work
+}
+
+/// dot に届いた、「次にすることがあれば」の知らせ（作業の PR の merge か close）。
+fn next_notices(h: &Harness) -> Vec<String> {
+    worker_notices(h)
+        .into_iter()
+        .filter(|text| text.contains("この作業で次にすることがあれば"))
+        .collect()
+}
+
+/// #847：GitHub の取り直しで見つけた merge で、決めたこと・食い違い・原則を添えた確かめが1回だけ届く。
+/// 「次にすることがあれば」の知らせより先に、同じ1通で届く。
+#[tokio::test]
+async fn a_merge_found_by_a_refetch_sends_the_end_of_work_check_once_before_the_next_step() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    put_principles(&h, "- テストを先に書く\n".as_bytes());
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({
+        "track": track, "prompt": "実装して",
+        "clarify": { "analyzed": { "found": ["Issue は notes.md だが完了の条件は README.md"] } },
+    });
+    written(&app, "start_track_session", start).await;
+
+    // PR がまだ開いている間は、どちらも知らせない。
+    refetched(&h, work_with_pr(7, PrState::Open)).await;
+    assert!(converge_notices(&h).is_empty());
+    assert!(next_notices(&h).is_empty());
+
+    refetched(&h, work_with_pr(7, PrState::Merged)).await;
+    let notices = converge_notices(&h);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    for line in [
+        "PR #7",
+        "- Issue は notes.md だが完了の条件は README.md",
+        "- テストを先に書く",
+    ] {
+        assert!(notices[0].contains(line), "{line}: {}", notices[0]);
+    }
+    let check = notices[0].find("作業の終わりの確かめ").unwrap();
+    let next = notices[0].find("この作業で次にすることがあれば");
+    assert!(next.is_some_and(|next| check < next), "{}", notices[0]);
+
+    // 取り直しと定期の処理を重ねても、作業のほかの値が変わっても、もう届かない。
+    let mut renamed = work_with_pr(7, PrState::Merged);
+    renamed.title = "題を変えた".into();
+    refetched(&h, renamed).await;
+    notice_round(&h);
+    assert_eq!(converge_notices(&h).len(), 1);
+    assert_eq!(next_notices(&h).len(), 1);
+}
+
 #[tokio::test]
 async fn a_merged_pr_asks_dot_to_check_it_against_what_was_decided_once() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
@@ -4505,15 +4584,12 @@ async fn a_merged_pr_asks_dot_to_check_it_against_what_was_decided_once() {
     written(&app, "start_track_session", start).await;
 
     // PR がまだ開いている間は知らせない。
-    let mut work = work_summary(1, Column::InProgress);
-    work.pr = Some(pr(PrState::Open));
-    h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+    refetched(&h, work_with_pr(7, PrState::Open)).await;
     assert!(converge_notices(&h).is_empty());
 
     // merge されたら、決めたことを添えて1回だけ知らせる。
-    work.pr = Some(pr(PrState::Merged));
-    h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
-    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    refetched(&h, work_with_pr(7, PrState::Merged)).await;
+    refetched(&h, work_with_pr(7, PrState::Merged)).await;
     let notices = converge_notices(&h);
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(
@@ -4529,12 +4605,7 @@ async fn a_merged_pr_of_an_earlier_stage_or_a_restart_is_told_once() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
     let track = card_of(&h.state().await, 1).track.id.0;
     // 前の段の PR がもう merge されている Issue。
-    let mut work = work_summary(1, Column::InProgress);
-    let mut earlier = pr(PrState::Merged);
-    earlier.number = 40;
-    work.pr = Some(earlier);
-    h.works.lock().unwrap().works[0] = work.clone();
-    h.service.poll_works().unwrap();
+    refetched(&h, work_with_pr(40, PrState::Merged)).await;
 
     let ask = serde_json::json!({
         "question": "一覧は何順に並べますか", "options": ["新しい順", "優先度順"], "recommended": 1,
@@ -4553,14 +4624,11 @@ async fn a_merged_pr_of_an_earlier_stage_or_a_restart_is_told_once() {
     written(&app, "start_track_session", start).await;
 
     // 前の段の PR では知らせない。
-    h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+    refetched(&h, work_with_pr(40, PrState::Merged)).await;
     assert!(converge_notices(&h).is_empty());
 
     // この作業の PR の merge は、2つのセッションがあっても1通。
-    let mut this = pr(PrState::Merged);
-    this.number = 41;
-    work.pr = Some(this);
-    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    refetched(&h, work_with_pr(41, PrState::Merged)).await;
     let notices = converge_notices(&h);
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("PR #41"), "{}", notices[0]);
@@ -4578,10 +4646,94 @@ async fn a_merged_pr_of_work_started_without_decisions_is_not_told() {
     let track = card_of(&h.state().await, 1).track.id.0;
     let start = serde_json::json!({ "track": track, "prompt": "実装して" });
     written(&app, "start_track_session", start).await;
-    let mut work = work_summary(1, Column::InProgress);
-    work.pr = Some(pr(PrState::Merged));
-    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    refetched(&h, work_with_pr(7, PrState::Open)).await;
+    refetched(&h, work_with_pr(7, PrState::Merged)).await;
     assert!(converge_notices(&h).is_empty());
+    assert_eq!(next_notices(&h).len(), 1);
+}
+
+/// merge されずに閉じた PR では確かめない。開き直して merge されたら確かめる。
+#[tokio::test]
+async fn a_closed_pr_is_checked_only_after_it_is_reopened_and_merged() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    start_with_difference(&h, &app).await;
+    refetched(&h, work_with_pr(7, PrState::Open)).await;
+    refetched(&h, work_with_pr(7, PrState::Closed)).await;
+    assert!(converge_notices(&h).is_empty());
+    assert_eq!(next_notices(&h).len(), 1);
+    refetched(&h, work_with_pr(7, PrState::Open)).await;
+    refetched(&h, work_with_pr(7, PrState::Merged)).await;
+    assert_eq!(converge_notices(&h).len(), 1);
+    assert_eq!(next_notices(&h).len(), 2);
+}
+
+/// 食い違いを1つ確かめて、作業 #1 を始める。
+async fn start_with_difference(h: &Harness, app: &Router) {
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({
+        "track": track, "prompt": "実装して",
+        "clarify": { "analyzed": { "found": ["Issue は一覧だが計画は表"] } },
+    });
+    let started = written(app, "start_track_session", start).await;
+    assert!(started["session"].is_string(), "{started}");
+}
+
+/// Deck を再起動したあとの最初の取り直しで、前からある merge は知らせ直さない（知らせたものも、確かめが
+/// 届かなかった前の版で merge されたものも）。再起動のあとに見つけた merge は1回だけ知らせる。
+#[tokio::test]
+async fn a_restart_does_not_repeat_old_merges_but_tells_new_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let dots = dir.path().join("coordinators");
+    let open = || {
+        let store = SqliteStore::open(location.clone()).unwrap();
+        harness_built(store, Some(dots.clone()), true, None)
+    };
+    {
+        let h = open();
+        h.service.poll_works().unwrap();
+        let create = CreateCoordinatorRequest {
+            project: ProjectId("p".into()),
+        };
+        let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+        for kind in [DotWriteKind::StartSession, DotWriteKind::SendMessage] {
+            set_mode(&h, kind, ApprovalMode::Auto, &format!("auto-{kind:?}")).await;
+        }
+        let track = card_of(&h.state().await, 1).track.id.0;
+        adopt(&h, &track, "adopt-1").await;
+        start_with_difference(&h, &mcp_router(h.service.clone())).await;
+        refetched(&h, work_with_pr(7, PrState::Open)).await;
+        refetched(&h, work_with_pr(7, PrState::Merged)).await;
+        assert_eq!(converge_notices(&h).len(), 1);
+        // 前の版と同じ、merge は保存したが確かめを送っていない状態（取り直しだけして、節目を見ない）。
+        h.works.lock().unwrap().works[0] = work_with_pr(8, PrState::Merged);
+        h.advance(61);
+        h.service.poll_works().unwrap();
+        assert_eq!(converge_notices(&h).len(), 1);
+        h.service.shutdown();
+        // 止めたあとに回っても、知らせ済みにしない。
+        h.service.advance_merge_queue().unwrap();
+        let workers = std::fs::read_to_string(dots.join("workers.json")).unwrap();
+        let workers: serde_json::Value = serde_json::from_str(&workers).unwrap();
+        assert_eq!(workers["workers"][0]["converged"], serde_json::json!([7]));
+    }
+    let h = open();
+    notice_round(&h);
+    refetched(&h, work_with_pr(8, PrState::Merged)).await;
+    refetched(&h, work_with_pr(7, PrState::Merged)).await;
+    assert!(
+        converge_notices(&h).is_empty(),
+        "{:?}",
+        converge_notices(&h)
+    );
+    refetched(&h, work_with_pr(9, PrState::Merged)).await;
+    refetched(&h, work_with_pr(9, PrState::Merged)).await;
+    let notices = converge_notices(&h);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("PR #9"), "{}", notices[0]);
 }
 
 /// 企画 `p` の原則の書類（`<data_dir>/docs/p/constitution.md`）を置く。
@@ -4627,9 +4779,8 @@ async fn principles_and_checked_differences_go_to_the_work_and_back_to_the_merge
     assert!(prompt.contains("- テストを先に書く"), "{prompt}");
     assert!(prompt.contains("- 完了の条件に並びがない"), "{prompt}");
 
-    let mut work = work_summary(1, Column::InProgress);
-    work.pr = Some(pr(PrState::Merged));
-    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    refetched(&h, work_with_pr(7, PrState::Open)).await;
+    refetched(&h, work_with_pr(7, PrState::Merged)).await;
     let notices = converge_notices(&h);
     assert_eq!(notices.len(), 1, "{notices:?}");
     for line in [
@@ -4658,9 +4809,8 @@ async fn analyzed_alone_is_checked_at_the_merge_and_principles_need_no_clarify()
         "{prompt}"
     );
     assert!(!prompt.contains("## この企画の原則"), "原則の書類がない");
-    let mut work = work_summary(1, Column::InProgress);
-    work.pr = Some(pr(PrState::Merged));
-    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    refetched(&h, work_with_pr(7, PrState::Open)).await;
+    refetched(&h, work_with_pr(7, PrState::Merged)).await;
     let notices = converge_notices(&h);
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(

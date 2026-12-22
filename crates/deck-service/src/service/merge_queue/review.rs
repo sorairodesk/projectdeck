@@ -7,7 +7,8 @@
 //!    [`DRAFT_QUIET_SECS`] 変わっていないものだけ（作業セッションが書いている途中の PR を読まないため）。
 //!    書いている Deck の作業セッションがどれも手を止めていれば、待つのは
 //!    [`super::notices::DRAFT_IDLE_QUIET_SECS`] でよい。
-//!    通さなければ「差し戻し」で止め、新しい push があれば読み直す。AI を呼ぶ前に決まった検査
+//!    通さなければ「差し戻し」で止め、新しい push か、題・本文の直し（[`super::reread`]）があれば
+//!    読み直す。AI を呼ぶ前に決まった検査
 //!    （[`super::prechecks`]）を通し、書きかけの印と秘密の形はその場で差し戻す。差分と
 //!    題・本文が前に通した head と同じなら（develop の取り込みだけ）、読み直さずに前の判断を引き継ぐ。
 //! 2. キューに入れるかの判断：レビューを通した PR を、決まり（[`super::rules`]）で「今キューに
@@ -851,7 +852,11 @@ impl Service {
                     && r.head_sha == pr.head_sha
                     && r.state != PrReviewState::Closed
             });
-            match current {
+            // 差し戻したあとに題か本文だけを直した PR は、同じ head でも読み直す（#786）。
+            let reread = current
+                .as_ref()
+                .is_some_and(|r| super::reread::wanted(r, pr));
+            match current.filter(|_| !reread) {
                 None if queued_before => {}
                 None => {
                     let writers_idle = match draft {
@@ -878,6 +883,7 @@ impl Service {
                             judgment: None,
                             entry: None,
                             message: Some("独立したレビュー担当が読んでいる".into()),
+                            text_print: Some(super::reread::text_print(pr)),
                             started_at: now,
                             updated_at: now,
                         };
@@ -938,10 +944,16 @@ impl Service {
                 Taken::Busy => return Ok(()),
                 Taken::Idle => {
                     let issues = self.pr_issues(config, pr)?;
-                    if queue.start_review(config, pr, self.review_guide(&config.project), issues)
-                        && queue.review_inline
-                    {
-                        return self.step_review(queue, config, open, pr, review, now);
+                    if queue.start_review(config, pr, self.review_guide(&config.project), issues) {
+                        // 前に読み始めてから題か本文が変わっていれば、今から読む方の指紋にする。
+                        let print = Some(super::reread::text_print(pr));
+                        if review.text_print != print {
+                            review.text_print = print;
+                            self.save_review(&review)?;
+                        }
+                        if queue.review_inline {
+                            return self.step_review(queue, config, open, pr, review, now);
+                        }
                     }
                     return Ok(());
                 }
@@ -1001,7 +1013,9 @@ impl Service {
                     });
                     if !verdict.pass {
                         review.state = PrReviewState::Declined;
-                        review.message = Some("差し戻した。新しい push があれば読み直す".into());
+                        review.message = Some(
+                            "差し戻した。新しい push か、題・本文の直しがあれば読み直す".into(),
+                        );
                         self.save_review(&review)?;
                         return Ok(());
                     }
@@ -1133,6 +1147,7 @@ mod tests {
             judgment: None,
             entry: None,
             message: None,
+            text_print: None,
             started_at: time,
             updated_at: time,
         }

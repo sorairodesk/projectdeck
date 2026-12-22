@@ -12,6 +12,8 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use super::reread::NO_AI;
+
 /// 題がこれで始まり、すぐ後が区切り（[`ends_mark`]）なら書きかけ（英字は小文字にして比べる）。
 /// 「作業中の列に…」のように語の続く題は印でない（#635）。
 const TITLE_STARTS: [&str; 3] = ["wip", "作業中", "書きかけ"];
@@ -130,12 +132,12 @@ pub(crate) fn secret(diff: &str) -> Option<String> {
 pub(crate) fn decline_reason(title: &str, body: &str, diff: &str) -> Option<String> {
     if let Some(mark) = wip_mark(title, body) {
         return Some(format!(
-            "{mark}ので、書きかけとして差し戻した（AI のレビューは呼んでいない）。仕上がったら印を外して push してください"
+            "{mark}ので、書きかけとして差し戻した{NO_AI}。仕上がったら印を外してください（push は要りません）"
         ));
     }
     if let Some(found) = secret(diff) {
         return Some(format!(
-            "{found}ので差し戻した（AI のレビューは呼んでいない）。秘密を消し、履歴から外してから push し、\
+            "{found}ので差し戻した{NO_AI}。秘密を消し、履歴から外してから push し、\
              漏れた値は無効にしてください。テスト用の偽の値なら、実行時に組み立てる形にしてください"
         ));
     }

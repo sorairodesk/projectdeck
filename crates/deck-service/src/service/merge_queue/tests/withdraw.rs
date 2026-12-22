@@ -1000,3 +1000,28 @@ fn a_withheld_pr_closed_and_reopened_is_read_again() {
     }
     assert_eq!(live(&h), (true, true));
 }
+
+/// 引き戻したあとに差し戻された head も、本文だけの直し（#786）で読み直して入れ直す。
+#[test]
+fn a_withdrawn_pr_that_was_declined_comes_back_after_a_body_fix() {
+    let h = queued();
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
+    diff(&h, "+other");
+    h.reviewer.reject(1, "説明が違う");
+    h.push(1, "h1b");
+    h.tick();
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+    assert_eq!(live(&h), STOPPED);
+    h.body(1, "まだ違う");
+    h.tick();
+    assert_eq!(live(&h), STOPPED);
+    assert!(has(&h, "merge:held"));
+    h.reviewer.accept(1);
+    h.body(1, "直した");
+    h.tick();
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Enqueued);
+    assert!(!has(&h, "merge:held"));
+    assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
+}
