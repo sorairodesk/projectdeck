@@ -82,7 +82,7 @@ fn row(found: &ExternalPrRepo, pr: &ExternalPr, state: &StateSnapshot) -> Row {
         !pr.from_fork && pr.state == PrState::Open && pr.base == found.queue_base && !queued;
     let queue = accepts.then(|| {
         format!(
-            "#{number} を、独立レビューなしでキューに入れます。検査が通ると {} に merge されます。題は bot にも見えます。Deck の名義でない人の PR は、待ったままになることがあります。",
+            "#{number} を、独立レビューなしでキューに入れます。検査が通ると {} に merge されます。題は bot にも見えます。`hold` や WIP の PR と、Deck の名義でない人の PR は、待ったままになることがあります。",
             pr.base
         )
     });
@@ -149,7 +149,11 @@ pub fn warnings(list: &ExternalPrList) -> Vec<String> {
         .flat_map(|r| {
             let name = format!("{}/{}", r.repo.owner, r.repo.name);
             let failed = r.error.as_ref().map(|e| {
-                format!("{name} の今の PR を読めません。前に読めた分だけを出しています：{e}")
+                let shown = match r.fetched_at {
+                    Some(_) => "前に読めた分だけを出しています",
+                    None => "まだ一度も読めていません",
+                };
+                format!("{name} の今の PR を読めません。{shown}：{e}")
             });
             let more = r.more.then(|| {
                 format!(
@@ -168,7 +172,7 @@ pub fn track_title(pr: &GitHubItem) -> String {
 
 #[cfg(test)]
 mod tests {
-    use deck_api::TrackCard;
+    use deck_api::{Timestamp, TrackCard};
 
     use super::*;
 
@@ -335,6 +339,9 @@ mod tests {
         let texts = warnings(&found);
         assert_eq!(texts.len(), 2);
         assert!(texts[0].contains("o/r") && texts[0].contains("落ちている"));
+        assert!(texts[0].contains("一度も読めていません"));
+        found.repos[0].fetched_at = Some(Timestamp("2026-12-22T00:00:00Z".into()));
+        assert!(warnings(&found)[0].contains("前に読めた分"));
         assert_eq!(heading(&[]), "外部 PR を確かめられません");
         assert_eq!(
             api_path(&ProjectId("a b".into())),

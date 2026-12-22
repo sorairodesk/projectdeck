@@ -65,6 +65,9 @@ pub fn ExternalPrBand(shared: Shared, project: ProjectId) -> impl IntoView {
     let open = RwSignal::new(false);
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
+    // 一覧が変わると行は作り直されるので、確かめている操作と Track にした PR は帯が覚える。
+    let asking = RwSignal::new(None::<(String, Take)>);
+    let taken = RwSignal::new(Vec::<String>::new());
     view! {
         <Show when=move || rows.with(|r| !r.is_empty()) || !warnings().is_empty()>
             <section class="queue-band outside-band" class:open=move || open.get() data-ui="external-prs">
@@ -83,7 +86,7 @@ pub fn ExternalPrBand(shared: Shared, project: ProjectId) -> impl IntoView {
                     </p>
                     <ol class="queue-lines">
                         {move || rows.get().into_iter().map(|row| view! {
-                            <ExternalRow project=project row=row busy=busy error=error again=again />
+                            <ExternalRow project=project row=row busy=busy error=error again=again asking=asking taken=taken />
                         }).collect_view()}
                     </ol>
                     {move || warnings().into_iter().map(|text| view! {
@@ -103,11 +106,11 @@ fn ExternalRow(
     busy: RwSignal<bool>,
     error: RwSignal<Option<String>>,
     again: RwSignal<u32>,
+    /// 確かめている PR と操作。
+    asking: RwSignal<Option<(String, Take)>>,
+    /// Track にした PR。同じ PR の Track をサービスは断らないので、状態に出るまで待たずに、もう押させない。
+    taken: RwSignal<Vec<String>>,
 ) -> impl IntoView {
-    // 確かめている操作と、それで起きること。
-    let asking = RwSignal::new(None::<(Take, String)>);
-    // 送れたら、結果が状態に出て行が作り直されるまで、もう一度は押させない（Track が2つできるため）。
-    let sent = RwSignal::new(false);
     let line = NodeRef::<leptos::html::Li>::new();
     // 押したボタンは消えるので、残るボタンへ焦点を移す。
     let refocus = move |selector: &'static str| {
@@ -133,7 +136,10 @@ fn ExternalRow(
         queue,
     } = row;
     let number = pr.number().0;
+    let (can_track, can_queue) = (track.is_some(), queue.is_some());
     let about = format!("external-take-{number}");
+    let key = StoredValue::new(key);
+    let is_taken = move || taken.with(|t| key.with_value(|k| t.contains(k)));
     let confirm = move |take: Take| {
         let project = project.get_value();
         let pr = pr.clone();
@@ -144,28 +150,33 @@ fn ExternalRow(
                 Take::Track => client::take_in_pr(&project, pr).await.map(|_| ()),
                 Take::Queue => client::enqueue_pr(&project, &pr).await.map(|_| ()),
             };
-            match result {
+            // 取り込めたら操作は減るので、いつも残る題のリンクへ移す。
+            let next = match result {
                 Ok(()) => {
-                    sent.try_set(true);
+                    if take == Take::Track {
+                        taken.try_update(|t| t.extend(key.try_get_value()));
+                    }
+                    "a"
                 }
                 Err(e) => {
                     error.try_set(Some(format!("#{number} を取り込めません：{e}")));
+                    ".actions button"
                 }
-            }
+            };
             asking.try_set(None);
             busy.try_set(false);
             again.try_update(|n| *n += 1);
-            refocus(".actions button");
+            refocus(next);
         });
     };
-    let ask = move |take: Take, label: &'static str, what: String| {
+    let ask = move |take: Take, label: &'static str| {
         view! {
             <button
                 type="button"
                 aria-label=format!("#{number}：{label}")
                 disabled=move || busy.get()
                 on:click=move |_| {
-                    asking.set(Some((take, what.clone())));
+                    asking.set(Some((key.get_value(), take)));
                     refocus("[data-ui=external-cancel]");
                 }
             >
@@ -173,15 +184,27 @@ fn ExternalRow(
             </button>
         }
     };
+    // この行で確かめている操作と、それで起きること（一覧が変わって、できなくなっていれば閉じる）。
+    let asked = move || {
+        let (at, take) = asking.get()?;
+        let what = match take {
+            Take::Track if is_taken() => None,
+            Take::Track => track.clone(),
+            Take::Queue => queue.clone(),
+        };
+        what.filter(|_| key.with_value(|k| *k == at))
+            .map(|what| (take, what))
+    };
     view! {
-        <li class="queue-line outside-line external-line" node_ref=line data-ui="external-pr" data-ui-key=key>
+        <li class="queue-line outside-line external-line" node_ref=line data-ui="external-pr" data-ui-key=key.get_value()>
             <a href=url target="_blank" rel="noopener noreferrer" title="GitHub で開く">
                 {format!("#{number} ")}
                 <bdi>{title}</bdi>
             </a>
             {from_fork.then(|| view! { <span class="chip">"fork"</span> })}
             {facts.into_iter().map(|fact| view! { <span class="weak">{fact}</span> }).collect_view()}
-            {move || match asking.get() {
+            <span class="weak" role="status">{move || is_taken().then_some("Track にしました")}</span>
+            {move || match asked() {
                 Some((take, what)) => {
                     let confirm = confirm.clone();
                     view! {
@@ -211,11 +234,10 @@ fn ExternalRow(
                 }
                 .into_any()
                 }
-                None if sent.get() => view! { <span class="weak">"取り込みました"</span> }.into_any(),
                 None => view! {
                     <span class="actions">
-                        {track.clone().map(|what| ask(Take::Track, "Track にする…", what))}
-                        {queue.clone().map(|what| ask(Take::Queue, "キューに入れる…", what))}
+                        {(can_track && !is_taken()).then(|| ask(Take::Track, "Track にする…"))}
+                        {can_queue.then(|| ask(Take::Queue, "キューに入れる…"))}
                     </span>
                 }
                 .into_any(),
