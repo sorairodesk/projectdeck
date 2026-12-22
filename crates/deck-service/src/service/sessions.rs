@@ -944,6 +944,10 @@ impl Service {
             self.pump_locked(runtime.as_mut());
             Ok((outcome, Vec::new()))
         })?;
+        // 発言はもう渡したので、ここの失敗では断らない（送り直すと2回届く）。
+        if !duplicate && let Err(error) = self.user_moved(id) {
+            eprintln!("deck-service: {id} の再開の判断待ちを閉じられない: {error}");
+        }
         outcome.duplicate |= duplicate;
         Ok(outcome)
     }
@@ -972,8 +976,8 @@ impl Service {
                 if is_ended(session.state) || session.state == SessionState::Unknown => {}
             closed => closed.map_err(agent_error)?,
         }
-        // 再起動で出し直した、再開の判断待ちはもう要らない。
-        self.close_restart_asks(id)?;
+        // 再起動で出し直した再開の判断待ちと、続きの頼みは、もう要らない。
+        self.user_moved(id)?;
         self.session(id)
     }
 

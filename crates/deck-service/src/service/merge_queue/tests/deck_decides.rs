@@ -378,6 +378,62 @@ fn an_interrupted_work_of_a_protected_repository_is_continued_after_the_protecti
     }
 }
 
+/// 保護が解けるのを待つ間に、利用者がその作業を自分で進めるか終わらせていたら、古い「続き」を頼まず、頼めなかったとも
+/// 知らせない。
+#[test]
+fn an_interrupted_work_that_the_user_took_over_is_not_continued_later() {
+    for dot in [true, false] {
+        for closes in [true, false] {
+            let what = format!("dot={dot} 終わらせた={closes}");
+            let (h, runtime) = interrupted(dot);
+            h.service
+                .bot_test_exclusion(scope::repo_all("example/project-deck"), true);
+            report(&h);
+            if closes {
+                h.service.close_session(&session()).unwrap();
+            } else {
+                user_says(&h, "こう直して");
+            }
+            h.service.bot_test_clear_exclusions();
+            report(&h);
+            report(&h);
+            let (asked, told) = asked_and_told(&runtime);
+            assert_eq!(asked, 0, "{what}: 続きを頼んだ");
+            assert_eq!(told.len(), usize::from(!closes), "{what}: {told:?}");
+            assert!(
+                !lock(&h.service.dot_workers).is_recorded(&session()),
+                "{what}"
+            );
+        }
+    }
+}
+
+/// 停止で開き直した「作業を再開するか」の問いは、利用者がその会話を進めたら閉じ、再開のあとに答えない。
+#[test]
+fn a_reopened_ask_is_closed_once_the_user_moves_the_conversation() {
+    let (h, runtime) = stopped_by_restart();
+    open(&h, &restart_ask());
+    night(&h);
+    h.service.bot_test_pause_at("bot_send");
+    decide(&h);
+    assert!(!h.service.bot_running(), "境界に当たっていない");
+    assert_eq!(waiting(&h).len(), 1);
+    user_says(&h, "こう直して");
+    assert_eq!(waiting(&h), []);
+    resume(&h);
+    decide(&h);
+    assert_eq!(sent(&runtime), ["こう直して"]);
+}
+
+fn user_says(h: &Harness, text: &str) {
+    let request = deck_api::SendRequest {
+        text: text.into(),
+        idempotency_key: IdempotencyKey(format!("say-{text}")),
+        attachments: vec![],
+    };
+    h.service.send_message(&session(), request).unwrap();
+}
+
 /// 続きが届いたか分からないときは、頼めなかったと知らせない（dot が頼み直すと2回届く）。
 #[test]
 fn an_unconfirmed_continuation_is_not_reported_as_a_failure() {
@@ -433,6 +489,52 @@ fn a_held_instruction_does_not_change_who_is_told_about_the_work() {
         assert!(sent(&runtime).contains(&"続けて".to_owned()));
         assert_eq!(owner().unwrap().0, GLOBAL_COORDINATOR);
     }
+}
+
+/// dot の指示が届いたか分からないときは、行ったものとして承認待ちを閉じ、送り直さず、会話を見て確かめるよう dot に
+/// 知らせる。
+#[test]
+fn an_unconfirmed_instruction_closes_its_approval_and_tells_the_dot() {
+    let (h, runtime) = sending();
+    let ask = dot_write(&serde_json::json!({
+        "op": "send_message", "session": session(), "text": "続けて",
+    }));
+    open(&h, &ask);
+    *lock(&runtime.fail_send) = Some(AgentError::DeliveryUnknown);
+    let allow = || {
+        AttentionAnswer::Allow(AllowAnswer {
+            remember: false,
+            edited_input: None,
+            edited_risk: None,
+        })
+    };
+    let first = answer(&h, &ask.id, allow());
+    assert_eq!(waiting(&h), [], "開いたまま残った");
+    first.unwrap();
+    let told = sent(&runtime);
+    let told: Vec<_> = told
+        .iter()
+        .filter(|t| t.contains("承認を頼んだ操作の結果"))
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    for word in ["届いたか分かりません", "read_session"] {
+        assert!(told[0].contains(word), "{}", told[0]);
+    }
+    assert!(!told[0].contains("行いました"), "{}", told[0]);
+    // もう一度許可しても、夜になっても、送らない。
+    assert!(
+        answer(
+            &h,
+            &ask.id,
+            AttentionAnswer::Deny(DenyAnswer {
+                message: "x".into()
+            })
+        )
+        .is_err()
+    );
+    night(&h);
+    decide(&h);
+    assert!(!sent(&runtime).contains(&"続けて".to_owned()));
 }
 
 /// 許可する直前に止まったら、許可しない。試したとも数えず、再開後の同じ夜に許可する。

@@ -511,6 +511,10 @@ pub(super) fn dot_requester(
         .map(|r| r.id))
 }
 
+/// 送ったが、届いたか分からないときの状態と、確かめ方。
+const UNCONFIRMED: &str = "unconfirmed";
+const UNCONFIRMED_SEND: &str = "ただし、届いたか分かりません。同じ指示を送り直さず、read_session で相手の会話を見て、届いたかを確かめてください。";
+
 /// 答えの結果を dot に知らせる文。
 fn dot_write_report(
     item: &AttentionItem,
@@ -539,6 +543,9 @@ fn dot_write_report(
                 reason => reason,
             };
             format!("断られました。何も行っていません。理由: {reason}")
+        }
+        (_, Ok((_, Some(result)))) if result["status"] == UNCONFIRMED => {
+            format!("許可され、送りました。{UNCONFIRMED_SEND}")
         }
         (_, Ok((_, result))) => {
             let verb = match edited {
@@ -1785,6 +1792,15 @@ impl Service {
                 // 停止か保護で渡していないので、節目の知らせ先も変えない。
                 if sent == BotSent::Held {
                     self.restore_worker(session, before.as_ref());
+                }
+                // 届いたか分からない送信は、もう送り直さない。失敗にすると判断待ちが開いたまま残り、もう一度の
+                // 許可で二重に送るので、行ったものとして閉じ、確かめ方を返す。
+                if matches!(sent, BotSent::Unconfirmed) {
+                    return Ok(json!({
+                        "status": UNCONFIRMED,
+                        "session": session,
+                        "message": UNCONFIRMED_SEND,
+                    }));
                 }
                 let sent = sent.accepted(self.bot_running())?;
                 Ok(done(if sent.queued {

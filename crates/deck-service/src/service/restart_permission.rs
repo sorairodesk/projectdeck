@@ -319,6 +319,19 @@ impl Service {
         self.close_restart_asks_locked(&mut inner, now, session)
     }
 
+    /// 再起動で止まった `session` を、利用者が自分で進めたか閉じた。古い「続き」を頼まないように、中断の一覧から
+    /// 外し、再開の判断待ちを閉じる（保護が解けるのを待つ間は、どちらも何日も残り得る）。
+    pub(super) fn user_moved(&self, session: &SessionId) -> Result<(), StoreError> {
+        if lock(&self.dot_workers).drop_interrupted(session) {
+            self.record_restart_handling(
+                session,
+                deck_api::RestartAction::Left,
+                super::restart_record::reason::USER_MOVED,
+            );
+        }
+        self.close_restart_asks(session)
+    }
+
     /// [`Self::close_restart_asks`] の、`inner` を持っているときの形。
     pub(super) fn close_restart_asks_locked(
         &self,

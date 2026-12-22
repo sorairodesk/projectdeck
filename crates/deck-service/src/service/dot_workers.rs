@@ -401,6 +401,17 @@ impl DotWorkers {
         }
     }
 
+    /// ターンの途中で止まった `session` に、もう続きを頼まない。残っていたら `true`。
+    pub(crate) fn drop_interrupted(&mut self, session: &SessionId) -> bool {
+        let before = self.interrupted.len();
+        self.interrupted.retain(|s| s != session);
+        let dropped = self.interrupted.len() != before;
+        if dropped {
+            self.save_interrupted();
+        }
+        dropped
+    }
+
     /// 止まったことを、まだ dot に知らせていないセッションか。
     pub(crate) fn is_recorded(&self, session: &SessionId) -> bool {
         self.interrupted.contains(session) || self.stopped_idle.contains(session)
