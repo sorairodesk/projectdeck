@@ -26,7 +26,7 @@
 
 use deck_store::CoordinatorRecord;
 
-use super::answer_line::{is_notice, refusal};
+use super::answer_line::{By, is_notice, refusal};
 use super::sessions::Visibility;
 use super::*;
 use crate::service::decision_packs::AnswerVia;
@@ -34,8 +34,6 @@ use crate::service::{dot_questions, overlap_watch};
 
 /// 残す答えの数。
 const ANSWERS_KEPT: usize = 500;
-/// 「かかわらない」の印を残す質問の数。あふれた古い質問は、読むだけに戻る。
-const LOW_IMPACT_KEPT: usize = 1000;
 /// 送り手ごとに、1時間に受ける答えの数。漏れたトークンや取り違えで、まとめて答えられないように。
 const ANSWERS_PER_HOUR: usize = 60;
 /// 答えている途中で落ちた控えを、この答えで閉じたとみなす、受けてから閉じるまでの秒数。
@@ -73,18 +71,12 @@ struct GatewayAnswer {
 struct AnswersState {
     #[serde(default)]
     answers: Vec<GatewayAnswer>,
-    /// main・費用・権限・公開にかかわらないと、頼んだエージェントが明示した質問（`ask_user` の
-    /// `high_impact: false`）。ここにないものは、窓口からは読むだけ。
-    #[serde(default)]
-    low_impact: Vec<AttentionId>,
 }
 
 /// 窓口から届いた答えの控え。`runtime`・`inner` を持ったまま取ってよい（中でほかの錠を取らない）。
 pub(super) struct AnswerLog {
     file: PathBuf,
     state: Mutex<AnswersState>,
-    /// 覚えから外した印が、まだファイルに残っているか（外すのを書けなかったとき）。
-    unsaved: AtomicBool,
 }
 
 impl AnswerLog {
@@ -109,7 +101,6 @@ impl AnswerLog {
         Ok(Self {
             file,
             state: Mutex::new(state),
-            unsaved: AtomicBool::new(false),
         })
     }
 
@@ -130,7 +121,6 @@ impl AnswerLog {
         write_private(&tmp, text.as_bytes()).map_err(internal)?;
         fs::rename(&tmp, &self.file).map_err(internal)?;
         *state = next;
-        self.unsaved.store(false, Ordering::Relaxed);
         Ok(out)
     }
 
@@ -191,32 +181,6 @@ impl AnswerLog {
         let state = lock(&self.state);
         let open = state.answers.iter().filter(|a| a.closed_at.is_none());
         open.cloned().collect()
-    }
-
-    fn is_low_impact(&self, attention: &AttentionId) -> bool {
-        lock(&self.state).low_impact.contains(attention)
-    }
-
-    /// 質問に「かかわらない」の印を付けるか外す。変わらなければ書かない。外すときは、書けなくても
-    /// 覚えからは先に外し（書けるように戻ったあとに、前の印で答えられないように）、次に出し直したときに
-    /// 書き直す。
-    fn set_low_impact(&self, attention: &AttentionId, low: bool) -> Result<(), ApiError> {
-        if self.is_low_impact(attention) == low && !self.unsaved.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        if !low && self.is_low_impact(attention) {
-            self.unsaved.store(true, Ordering::Relaxed);
-            lock(&self.state).low_impact.retain(|id| id != attention);
-        }
-        self.change(|state| {
-            state.low_impact.retain(|id| id != attention);
-            if low {
-                state.low_impact.push(attention.clone());
-            }
-            let over = state.low_impact.len().saturating_sub(LOW_IMPACT_KEPT);
-            state.low_impact.drain(..over);
-            Ok(())
-        })
     }
 
     fn find(&self, attention: &AttentionId) -> Option<AnswerVia> {
@@ -623,9 +587,7 @@ impl Service {
         look: &Look,
         now: Timestamp,
     ) -> Option<&'static str> {
-        let access = self.cloud.get();
-        let low_impact = access.is_some_and(|access| access.answers.is_low_impact(&item.id));
-        refusal(item, &look.state, &look.dots, low_impact, now)
+        refusal(item, &look.state, &look.dots, By::Gateway, now)
     }
 
     /// 正式パック（#246）の対象の質問か。対象の答えは「利用者に見せた提示版」と一緒に固定して残す決まり
@@ -862,20 +824,6 @@ impl Service {
                 quoted(&via.approval)
             )
         })
-    }
-
-    /// 質問を開いたとき、main・費用・権限・公開にかかわらないと明示されたかを控える。控えを書けなければ、
-    /// 窓口からは読むだけのまま。`inner` を持ったまま呼んでよい。
-    pub(in crate::service) fn note_low_impact(&self, id: &AttentionId, low: bool) {
-        let Some(access) = self.cloud.get() else {
-            return;
-        };
-        if let Err(error) = access.answers.set_low_impact(id, low) {
-            eprintln!(
-                "deck-service: 質問 {id} の high_impact の印を書けない（窓口からは読むだけになる）: {}",
-                error.message
-            );
-        }
     }
 
     /// 起動のとき、答えている途中で落ちた控えを片付ける。保存先でその答えのまま閉じていれば、窓口から

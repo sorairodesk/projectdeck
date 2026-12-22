@@ -141,7 +141,7 @@ pub fn summary_view(summary: Option<&OvernightSummary>, now: Timestamp) -> Summa
         SummarySection {
             key: "waiting",
             title: "待っている判断",
-            // サービスは夜に開いたものだけを載せる。前から開いている判断までないとは言わない。
+            // サービスは、夜に開いたものと、期限が来ても進めずに待たせたものだけを載せる。前から開いている判断までないとは言わない。
             empty: Some("夜のあいだに出た判断で、待っているものはありません。"),
             rows: plain(&summary.waiting),
         },

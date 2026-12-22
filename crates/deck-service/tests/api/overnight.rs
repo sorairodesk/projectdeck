@@ -645,3 +645,47 @@ async fn a_restart_that_cannot_resume_is_decided_once_and_the_new_ask_waits() {
         Some(&summary.decided[0].id)
     );
 }
+
+/// 夜の見回りの途中で状態が変わったら、変わったあとの状態で決め直す（#829）。1件目に答えたことで送り先が
+/// 作業のセッションでなくなったら、同じ見回りの中でも、そこへ送る承認には答えない。
+#[tokio::test]
+async fn at_night_each_answer_looks_again_just_before_it_is_given() {
+    for changes in [false, true] {
+        let h = harness();
+        let create = CreateCoordinatorRequest {
+            project: ProjectId("p".into()),
+        };
+        let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+        let work = h.start(SessionRole::Work, "k").await.session;
+        if changes {
+            let mut chat = work.clone();
+            chat.role = Some(SessionRole::Chat);
+            let mut runtime = h.runtime.0.lock().unwrap();
+            runtime.on_permission = vec![DeckEvent::SessionUpdated(chat)];
+        }
+        let mut send = permission("send", "");
+        send.id = AttentionId("dot-write:1".into());
+        send.session = None;
+        let write = send.permission.as_mut().unwrap();
+        write.request_id = "project-p".into();
+        write.input_preview = serde_json::json!({
+            "op": "send_message", "session": work.id, "text": "続けて",
+        })
+        .to_string();
+        send.created_at = at(T0 + 1);
+        h.emit(vec![
+            DeckEvent::AttentionOpened(cli_permission(&work.id, "read", RiskTier::Read)),
+            DeckEvent::AttentionOpened(send.clone()),
+        ]);
+        night_until(&h, T0 + 8 * 3600);
+        h.advance(20);
+        let answered = h
+            .runtime
+            .calls()
+            .iter()
+            .any(|c| matches!(c, RuntimeCall::AnswerPermission { .. }));
+        assert!(answered, "1件目には答える");
+        let waits = h.state().await.attention.iter().any(|a| a.id == send.id);
+        assert_eq!(waits, changes, "送り先が変わった: {changes}");
+    }
+}

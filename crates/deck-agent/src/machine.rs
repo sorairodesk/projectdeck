@@ -798,6 +798,7 @@ impl Machine {
             replaces: None,
             resolution: None,
             risk: Some(risk),
+            high_impact: None,
             by_policy: (action != TierAction::Ask).then_some(true),
             reversal: None,
             display: None,

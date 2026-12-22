@@ -243,7 +243,7 @@ public final class DeckModel {
                     id: item.id, kind: item.kind, status: closed.status, ask: item.ask, options: item.options,
                     multi_select: item.multi_select, recommended: item.recommended, work: item.work,
                     session: item.session, permission: item.permission, answer: closed.answer,
-                    created_at: item.created_at, resolved_at: closed.resolved_at, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: item.display))
+                    created_at: item.created_at, resolved_at: closed.resolved_at, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: item.display))
         }
         state?.apply(envelope)
         lastFetched = Date()

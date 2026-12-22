@@ -95,7 +95,7 @@ Duet や Muse のチャットで、Deck の判断待ちを見て答えるため�
 
 ### どこまで答えられるか
 
-答えられるのは**戻せるものだけ**です（2026-12-22 に利用者が決めました）。線は `crates/deck-service/src/service/cloud/answer_line.rs` の1か所にあります。答えられないものも `read_attention` で読め、`can_answer` が `false` で、`why_not` に理由が付きます。
+答えられるのは**戻せるものだけ**です（2026-12-22 に利用者が決めました）。線は `crates/deck-service/src/service/cloud/answer_line.rs` の1か所にあり、おやすみモードの夜に Deck が答えるときも同じ線を通ります（#829）。答えられないものも `read_attention` で読め、`can_answer` が `false` で、`why_not` に理由が付きます。
 
 | 線 | 判断待ち |
 |---|---|
@@ -104,7 +104,7 @@ Duet や Muse のチャットで、Deck の判断待ちを見て答えるため�
 | 読むだけ（見せた内容ごと記録する） | 判断の説明パックの対象の質問（[decision-explanation.md](decision-explanation.md)）。利用者に見せた提示版と答えを一緒に残す決まりで、エージェントがチャットで何を見せたかは Deck が確かめられないため |
 | 読むだけ（戻せるか・何にかかわるか分からない） | 段階のない権限の確認、`ask_user` の `reversibility` か `high_impact` の印がない質問、戻せる期限を過ぎた質問、ここに書いていない新しい種類 |
 
-bot とクラウドの質問は、頼んだ側が `ask_user` に付けた2つの印だけで決まります。`reversibility` が `instant` か `windowed`（期限の前）で、`high_impact: false`（main へのマージや本番への反映・費用・権限・外への公開や送信のどれにもかかわらない、と明示）のときだけ、窓口から答えられます。選択肢の影響（`impacts`）に「なし」でない費用か、外への送り先（`destinations`）があれば、`high_impact: false` でも読むだけです。Deck は問いの文が印と合うかは確かめません。`high_impact` の印は `<data_dir>/gateway-answers.json` に残し、窓口を設定していない Deck や、前の版で開いた質問は読むだけになります。
+bot とクラウドの質問は、頼んだ側が `ask_user` に付けた2つの印だけで決まります。`reversibility` が `instant` か `windowed`（期限の前）で、`high_impact: false`（main へのマージや本番への反映・費用・権限・外への公開や送信のどれにもかかわらない、と明示）のときだけ、窓口から答えられます。選択肢の影響（`impacts`）に「なし」でない費用か、外への送り先（`destinations`）があれば、`high_impact: false` でも読むだけです。Deck は問いの文が印と合うかは確かめません。`high_impact` の印は判断待ちそのもの（保存先の `attention` の列）に残し、開いたあとは変わりません。同じ質問を違う印で出し直すと、前の質問を失効させて新しい質問に替えます。前の版で開いた質問には印がないので、読むだけになります。
 
 bot の書き込みの線は、おやすみモードの表（[overnight-mode.md](overnight-mode.md)）より狭くしています。表は「利用者が寝ている間に Deck が決めてよいか」の線で、公開の GitHub に書くものや作業を始めるものも「決める」に入りますが、書いたものは通知やメールで届き、動いた作業は無かったことにできないので、窓口からは読むだけです。両方の線を通ったものだけに答えられます。
 

@@ -250,6 +250,33 @@ mod tests {
         assert!(lines[4].starts_with("レビューの採点: 0 人分"));
     }
 
+    /// 計測の結果（#205）の欄は、あってもなくても読め、件数の行は変わらない。
+    #[test]
+    fn measurement_results_are_read_when_present() {
+        let old = read_export(&sample()).unwrap();
+        assert_eq!(old.measurement_results, None);
+        let mut body: serde_json::Value = serde_json::from_str(&sample()).unwrap();
+        body["measurement_results"] = serde_json::json!({
+            "items": [{
+                "target": { "kind": "track", "id": "t-1" },
+                "candidate": "索引を足す",
+                "samples": [98.0],
+                "value": 98.0,
+                "measured_at": "2026-12-14T00:00:00Z",
+                "measured_by": "bot",
+                "recorded_at": "2026-12-14T00:00:00Z",
+                "verdict": "exception",
+                "reasons": ["no_contract"]
+            }],
+            "unreadable": 1
+        });
+        let new = read_export(&body.to_string()).unwrap();
+        let results = new.measurement_results.as_ref().unwrap();
+        assert_eq!(results.items[0].candidate, "索引を足す");
+        assert_eq!(results.unreadable, 1);
+        assert_eq!(export_lines(&new), export_lines(&old));
+    }
+
     #[test]
     fn the_file_keeps_the_body_and_is_never_overwritten() {
         let dir = std::env::temp_dir().join(format!("deck-cli-export-{}", std::process::id()));

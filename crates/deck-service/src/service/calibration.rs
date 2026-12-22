@@ -372,6 +372,7 @@ pub(crate) fn calibration_item(asked: &[(Asked, String)], now: Timestamp) -> Att
         replaces: None,
         resolution: None,
         risk: Some(RiskTier::Read),
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: None,

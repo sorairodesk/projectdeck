@@ -8,7 +8,7 @@ use deck_store::{
 };
 
 /// いまの最新の版（判断の説明パックの移行）。移行を足すときはここだけ直す。
-const LATEST: u32 = 43;
+const LATEST: u32 = 44;
 /// 説明パックの移行の直前の版。
 const BEFORE_LATEST: usize = LATEST as usize - 1;
 /// 区分を ON にしていない保存先が書く「読める最も古い版」。
@@ -921,7 +921,7 @@ fn the_explanation_migration_adds_the_explanation_tables_and_keeps_existing_data
         backup_dir: dir.path().join("backups"),
     };
     {
-        drop(SqliteStore::create_up_to_version(location.clone(), BEFORE_LATEST).unwrap());
+        drop(SqliteStore::create_up_to_version(location.clone(), 42).unwrap());
         let c = rusqlite::Connection::open(&location.database).unwrap();
         let before: i64 = c
             .query_row(
@@ -989,6 +989,7 @@ fn open_decision(id: &str) -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: None,
@@ -1111,4 +1112,55 @@ fn a_v42_store_keeps_its_pressure_policy_and_stays_open_to_v42_while_scopes_are_
         store.attention(&AttentionId("a1".into())).unwrap().status,
         AttentionStatus::Open
     );
+}
+
+/// #829: V43 で開いた質問は、印の列が足されても「かかわるか分からない」（`None`）のまま読める。新しい版で
+/// 付けた印は残り、`min_reader` は上がらない。前の版（V43 までの移行だけを知るコード）でも開け、前の版が
+/// 開いた質問は、戻ってきたときに印なしになる。
+#[test]
+fn a_v43_store_gains_the_impact_mark_and_stays_open_to_v43() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let marks = |store: &SqliteStore| -> Vec<(String, Option<bool>)> {
+        let open = store.state().unwrap().open_attention;
+        open.into_iter().map(|a| (a.id.0, a.high_impact)).collect()
+    };
+    let mark = |id: &str, high_impact| {
+        let mut item = open_decision(id);
+        item.high_impact = high_impact;
+        DeckEvent::AttentionOpened(item)
+    };
+    {
+        let mut old = SqliteStore::create_up_to_version(location.clone(), BEFORE_LATEST).unwrap();
+        old.commit(at(), vec![project(), mark("old", None)])
+            .unwrap();
+    }
+    {
+        let mut store = SqliteStore::open(location.clone()).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+        assert_eq!(marks(&store), [("old".to_string(), None)]);
+        let marked = vec![mark("yes", Some(true)), mark("no", Some(false))];
+        store.commit(at2(), marked).unwrap();
+    }
+    let floor: u32 = rusqlite::Connection::open(&location.database)
+        .unwrap()
+        .query_row("SELECT min_reader FROM deck_compat", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(floor, OLDEST_READER);
+    {
+        let mut back = SqliteStore::create_up_to_version(location.clone(), BEFORE_LATEST).unwrap();
+        back.commit(at2(), vec![mark("from-old", None)]).unwrap();
+    }
+    let mut read = marks(&SqliteStore::open(location).unwrap());
+    read.sort();
+    let expect = [
+        ("from-old", None),
+        ("no", Some(false)),
+        ("old", None),
+        ("yes", Some(true)),
+    ];
+    assert_eq!(read, expect.map(|(id, mark)| (id.to_string(), mark)));
 }

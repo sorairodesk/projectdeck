@@ -117,6 +117,7 @@ fn ask(id: &str) -> AttentionItem {
     item.options = vec!["A 案".into(), "B 案".into()];
     item.recommended = Some(0);
     item.risk = Some(RiskTier::ReversibleWrite);
+    item.high_impact = Some(false);
     item
 }
 
@@ -877,12 +878,59 @@ async fn asks_about_main_money_or_access_are_answered_on_the_screen() {
             assert_eq!(item["version"].is_string(), can_answer, "{extra}: {item}");
         }
     }
-    // 開いている同じ質問をもう一度出したら、あとの印に合わせる。
+    // 開いている同じ質問を違う印で出したら、前の質問を失効させて、あとの印の質問に替える。
     let id = asked(&mcp, question(9, json!({ "high_impact": false }))).await;
     assert_eq!(g.read(&id).await["can_answer"], true);
     let again = asked(&mcp, question(9, json!({ "high_impact": true }))).await;
-    assert_eq!(again, id);
-    assert_eq!(g.read(&id).await["can_answer"], false);
+    assert_ne!(again, id);
+    assert!(!g.is_open(&id).await);
+    assert_eq!(g.read(&again).await["can_answer"], false);
+}
+
+/// 窓口から答えられない質問に、おやすみモードの夜の Deck が答えることはない（同じ線を通る、#829）。
+#[tokio::test]
+async fn at_night_the_deck_answers_no_question_that_the_gateway_may_not() {
+    let g = Gateway::new().await;
+    let mcp = bot(&g.h).await;
+    let mut asks = Vec::new();
+    for reversibility in [None, Some("instant"), Some("irreversible")] {
+        for high_impact in [None, Some(true), Some(false)] {
+            for impact in [
+                json!({ "time": "約10分" }),
+                json!({ "cost": "なし" }),
+                json!({ "cost": "月 $50" }),
+                json!({ "destinations": ["X（公開の投稿）"] }),
+            ] {
+                let mut ask = json!({
+                    "question": format!("{reversibility:?} {high_impact:?} {impact}"),
+                    "options": ["する", "しない"], "recommended": 0, "deadline_minutes": 1440,
+                    "impacts": [impact, null],
+                });
+                if let Some(reversibility) = reversibility {
+                    ask["reversibility"] = reversibility.into();
+                    ask["rollback"] = "git revert する".into();
+                }
+                if let Some(high_impact) = high_impact {
+                    ask["high_impact"] = high_impact.into();
+                }
+                let id = asked(&mcp, ask).await;
+                let can_answer = g.read(&id).await["can_answer"] == true;
+                asks.push((id, can_answer));
+            }
+        }
+    }
+    let on = SetOvernightRequest {
+        on: true,
+        until: Some(at(g.h.clock.now().unix_secs() + 8 * 3600)),
+    };
+    g.h.service.set_overnight(on).unwrap();
+    g.h.advance(20);
+    for (id, can_answer) in &asks {
+        let item = g.read(id).await;
+        assert_eq!(item["status"] == "answered", *can_answer, "{item}");
+    }
+    let answered = asks.iter().filter(|(_, can_answer)| *can_answer).count();
+    assert_eq!(answered, 2, "戻せて、かかわらないと明示したものだけ");
 }
 
 /// 見えない文字と、Deck の知らせの見出しに見える文で、だれの言葉かを紛らわせない。
@@ -1217,9 +1265,8 @@ async fn asks_kept_with_their_decision_explanation_are_answered_on_the_screen() 
     );
     assert!(g.is_open(&id).await);
     assert!(g.packs().is_empty(), "断った答えは控えに残さない");
-    let saved = std::fs::read(g.dir.path().join("gateway-answers.json")).unwrap();
-    let saved: Value = serde_json::from_slice(&saved).unwrap();
-    assert_eq!(saved["answers"], json!([]));
+    // 控えのファイルは、答えを届けるまで作らない（#829 で、印は判断待ちの側に移した）。
+    assert!(!g.dir.path().join("gateway-answers.json").exists());
 
     set(false, 1).await;
     let (is_error, done) = g.answer(&id, pick).await;
@@ -1227,7 +1274,7 @@ async fn asks_kept_with_their_decision_explanation_are_answered_on_the_screen() 
     assert_eq!(g.read(&id).await["via"]["agent"], "duet");
 }
 
-/// 「かかわらない」と付けても、影響に外への送り先があれば読むだけ。印を外す書き込みに失敗しても、前の印では
+/// 「かかわらない」と付けても、影響に外への送り先があれば読むだけ。印を外して出し直した質問は、前の印では
 /// 答えられない。
 #[tokio::test]
 async fn a_named_destination_or_a_withdrawn_mark_keeps_the_ask_on_the_screen() {
@@ -1249,16 +1296,9 @@ async fn a_named_destination_or_a_withdrawn_mark_keeps_the_ask_on_the_screen() {
     other["question"] = "どちらにしますか".into();
     let id = asked(&mcp, other.clone()).await;
     assert_eq!(g.read(&id).await["can_answer"], true);
-    // 控えの一時ファイルの場所にディレクトリを置いて、書けなくする。
-    let block = g.dir.path().join("gateway-answers.json.tmp");
-    std::fs::create_dir(&block).unwrap();
     other["high_impact"] = true.into();
-    assert_eq!(asked(&mcp, other.clone()).await, id);
-    assert_eq!(g.read(&id).await["can_answer"], false);
-    // 書けるように戻ってから出し直すと、ファイルからも消える（再起動しても前の印は戻らない）。
-    let saved = || std::fs::read_to_string(g.dir.path().join("gateway-answers.json")).unwrap();
-    assert!(saved().contains(&id));
-    std::fs::remove_dir(&block).unwrap();
-    assert_eq!(asked(&mcp, other).await, id);
-    assert!(!saved().contains(&id), "{}", saved());
+    let again = asked(&mcp, other).await;
+    assert_ne!(again, id, "印は開いたあとに変えず、出し直しで置き換える");
+    assert!(!g.is_open(&id).await);
+    assert_eq!(g.read(&again).await["can_answer"], false);
 }
