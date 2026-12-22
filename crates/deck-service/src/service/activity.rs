@@ -88,6 +88,7 @@ impl Service {
             activity::dot_attention(found.state, project)
         };
         attention.iter_mut().for_each(crate::attention::decorate);
+        self.mark_explained(&mut attention)?;
         // 引き継ぎのファイルは、ロックを放してから読む。
         let progress = self
             .last_project_handoff(project)?
