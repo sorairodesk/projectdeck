@@ -193,7 +193,7 @@ pub fn status_line(table: &RunTallyTable, period: TallyPeriod) -> Option<String>
         Some("まだ決着した Track の実績はありません。".to_owned())
     } else {
         Some(format!(
-            "{}に決着した Track の実績はありません。それより前の分は「{}」で見られます。",
+            "{}に決着した Track の実績はありません。それより前の分があれば、「{}」で見られます。",
             period.label(),
             TallyPeriod::All.label()
         ))

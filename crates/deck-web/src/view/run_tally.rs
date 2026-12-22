@@ -115,14 +115,18 @@ pub fn RunTallyPanel(
             {move || error.get().map(|m| view! {
                 <Notice kind=NoticeKind::Error>{format!("実績表を読めません：{m}")}</Notice>
             })}
-            // 部品の `Loading` は画面の表示時間（#243）に数えられるので使わない。表を待たずに稼働状況の画面は使える。
-            {move || (table.with(Option::is_none) && error.with(Option::is_none)).then(|| view! {
-                <p class="weak">"読み込み中…"</p>
-            })}
-            {move || table.with(|t| t.as_ref().map(|t| (run_tally::status_line(&t.table, t.period), run_tally::rows(&t.table)))).map(|(status, rows)| view! {
-                {status.map(|line| view! { <p class="weak">{line}</p> })}
-                {(!rows.is_empty()).then(|| tally_table(rows))}
-            })}
+            // 読み上げに伝わるよう、行はいつも置いて文だけを替える。部品の `Loading` は画面の表示時間（#243）に
+            // 数えられるので使わない。表を待たずに稼働状況の画面は使える。
+            <p class="weak load-legend-note" role="status">
+                {move || table.with(|t| match t {
+                    Some(t) => run_tally::status_line(&t.table, t.period),
+                    None => error.with(Option::is_none).then(|| "読み込み中…".to_owned()),
+                })}
+            </p>
+            {move || table
+                .with(|t| t.as_ref().map(|t| run_tally::rows(&t.table)))
+                .filter(|rows| !rows.is_empty())
+                .map(tally_table)}
         </section>
     }
 }
