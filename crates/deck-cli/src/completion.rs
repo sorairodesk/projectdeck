@@ -134,7 +134,7 @@ const COMMANDS: &[Command] = &[
             },
             Action {
                 name: "provenance",
-                options: &["--id", "--json", "--server"],
+                options: &["--id", "--repo", "--pr", "--json", "--server"],
             },
             Action {
                 name: "model-suggestion",
