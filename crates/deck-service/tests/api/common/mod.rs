@@ -332,6 +332,7 @@ pub fn permission(id: &str, session: &str) -> AttentionItem {
         input_preview: "{}".into(),
         truncation: None,
         blocked_path: None,
+        approval: None,
     });
     item
 }
@@ -1138,6 +1139,7 @@ pub async fn answer(h: &Harness, id: &AttentionId, answer: AttentionAnswer, k: &
     let request = AnswerRequest {
         answer,
         idempotency_key: key(k),
+        approval: None,
     };
     h.post(&format!("/v2/attention/{}/answer", id.0), &request)
         .await

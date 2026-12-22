@@ -469,6 +469,7 @@ mod tests {
             kind: ApiErrorKind::Conflict,
             message: message.into(),
             hint: None,
+            approval_kind: None,
         })
     }
 

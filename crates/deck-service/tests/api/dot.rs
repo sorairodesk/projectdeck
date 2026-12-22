@@ -2820,6 +2820,7 @@ fn choose(index: u32, k: &str) -> AnswerRequest {
             edits: None,
         }),
         idempotency_key: key(k),
+        approval: None,
     }
 }
 
@@ -2983,6 +2984,7 @@ async fn a_kept_or_dismissed_stop_stays_stopped_on_new_heads() {
         let request = AnswerRequest {
             answer,
             idempotency_key: key(name),
+            approval: None,
         };
         h.service.answer_attention(&id, request).unwrap();
         ci_round(&h, &mut work, "3333333aaa", CiState::Failed);

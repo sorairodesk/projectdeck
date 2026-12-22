@@ -291,6 +291,7 @@ fn permission_attention() -> AttentionItem {
                 total_bytes: 912,
             }),
             blocked_path: None,
+            approval: None,
         }),
         answer: None,
         created_at: at("2026-12-01T09:29:50Z"),

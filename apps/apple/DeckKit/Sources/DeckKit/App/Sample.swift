@@ -169,7 +169,7 @@ public enum Sample {
                 permission: PermissionRequest(
                     request_id: "req-1", tool_name: "Bash", tool_use_id: "toolu-3", block_id: "toolu-3",
                     input_preview: "{\"command\":\"cargo run -p inventory -- import ~/samples/stock.csv --apply\"}",
-                    truncation: nil, blocked_path: "~/samples/stock.csv"),
+                    truncation: nil, blocked_path: "~/samples/stock.csv", approval: nil),
                 answer: nil, created_at: now.ago(120), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil,
                 reversal: ReversalPlan(
                     reversibility: .irreversible, how: "取り込んだ行は自動では消えない。おかしければ在庫の表を手で直す", until: nil),
@@ -453,7 +453,7 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
             if case .choice = answer, RollbackGate.refusesChoice(item) {
                 let error = ApiError(
                     kind: .invalid, message: "戻し方のない戻せない判断なので、選んで進めることはできない",
-                    hint: .rollbackNeeded)
+                    hint: .rollbackNeeded, approval_kind: nil)
                 return (400, try encoder.encode(error))
             }
             return (200, try encoder.encode(resolve(item, with: answer, now: now)))
@@ -461,7 +461,7 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
         if !isGet, let entry = try mergeQueueWrite(parts: parts, body: request.httpBody, now: now) {
             return (200, try encoder.encode(entry))
         }
-        let error = ApiError(kind: .forbidden, message: "見本のデータではできない操作です", hint: nil)
+        let error = ApiError(kind: .forbidden, message: "見本のデータではできない操作です", hint: nil, approval_kind: nil)
         return (403, try encoder.encode(error))
     }
 

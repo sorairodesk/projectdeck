@@ -182,6 +182,7 @@ fn stream(
                     hint: None,
                     kind: ApiErrorKind::Upstream,
                     message: format!("HTTP {}", response.status().as_u16()),
+                    approval_kind: None,
                 })));
                 return;
             }

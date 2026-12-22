@@ -167,6 +167,7 @@ impl Model {
             request: AnswerRequest {
                 answer,
                 idempotency_key: key,
+                approval: None,
             },
         }));
     }
@@ -568,6 +569,7 @@ mod tests {
                 hint: None,
                 kind: ApiErrorKind::Conflict,
                 message: "閉じています".into(),
+                approval_kind: None,
             })));
         model.answer(
             &mut client,

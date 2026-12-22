@@ -953,6 +953,7 @@ mod tests {
                             edits: None,
                         }),
                         idempotency_key: IdempotencyKey(format!("k-{}", id.0)),
+                        approval: None,
                     },
                 )
                 .unwrap();

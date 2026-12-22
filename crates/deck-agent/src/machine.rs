@@ -785,6 +785,7 @@ impl Machine {
                 input_preview: input.to_string(),
                 truncation: None,
                 blocked_path: blocked_path.clone(),
+                approval: None,
             }),
             answer: None,
             created_at: now,

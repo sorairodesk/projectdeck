@@ -160,6 +160,7 @@ impl Service {
             hint: None,
             kind: ApiErrorKind::Invalid,
             message,
+            approval_kind: None,
         };
         for (at, scope) in request.servers.iter().enumerate() {
             if request.servers[..at]
@@ -180,6 +181,7 @@ impl Service {
             hint: None,
             kind: ApiErrorKind::Internal,
             message: format!("MCP の範囲の設定を書けない: {error}"),
+            approval_kind: None,
         })?;
         Ok(self.mcp_scopes())
     }

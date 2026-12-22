@@ -21,7 +21,7 @@ final class AttentionMergeTests: XCTestCase {
     private func permission(_ id: String, _ created: TimeInterval, _ tool: String, _ input: String) -> AttentionItem {
         let request = PermissionRequest(
             request_id: "r-\(id)", tool_name: tool, tool_use_id: nil, block_id: nil, input_preview: input,
-            truncation: nil, blocked_path: nil)
+            truncation: nil, blocked_path: nil, approval: nil)
         return AttentionItem(
             id: id, kind: .permission, status: .open, ask: "\(tool) を使ってよいか", options: [], multi_select: false,
             recommended: nil, work: nil, session: nil, permission: request, answer: nil,

@@ -53,6 +53,7 @@ fn view(record: QueuedRecord) -> QueuedMessage {
         id: record.id,
         text: record.text,
         queued_at: record.queued_at,
+        state: None,
     }
 }
 

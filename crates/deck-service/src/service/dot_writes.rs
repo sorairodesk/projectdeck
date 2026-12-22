@@ -1417,6 +1417,7 @@ impl Service {
                         input_preview: preview,
                         truncation: None,
                         blocked_path: None,
+                        approval: None,
                     }),
                     answer: None,
                     created_at: now,

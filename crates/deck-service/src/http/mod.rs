@@ -165,6 +165,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
                     hint: None,
                     kind: ApiErrorKind::Internal,
                     message: error.to_string(),
+                    approval_kind: None,
                 })
             })
             .unwrap_or_else(|error| error_response(shown_error(error, mod_origin_only)))
@@ -217,6 +218,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
                         hint: None,
                         kind: ApiErrorKind::NotFound,
                         message: "そのパスはない".into(),
+                        approval_kind: None,
                     })
                 })
             }
@@ -375,6 +377,7 @@ async fn check_host(State(service): State<Arc<Service>>, request: Request, next:
             hint: None,
             kind: ApiErrorKind::Forbidden,
             message: "この Host では受けない".into(),
+            approval_kind: None,
         }),
         _ => next.run(request).await,
     }
@@ -451,6 +454,7 @@ fn shown_error(error: ApiError, mod_origin_only: bool) -> ApiError {
         hint: None,
         kind: error.kind,
         message: message.into(),
+        approval_kind: None,
     }
 }
 
@@ -540,6 +544,7 @@ fn other_site() -> ApiError {
         hint: None,
         kind: ApiErrorKind::Forbidden,
         message: "別のサイトからの書き込みは受けない".into(),
+        approval_kind: None,
     }
 }
 
@@ -645,6 +650,7 @@ fn invalid(message: String) -> ApiError {
         hint: None,
         kind: ApiErrorKind::Invalid,
         message,
+        approval_kind: None,
     }
 }
 
@@ -653,6 +659,7 @@ fn internal(message: String) -> ApiError {
         hint: None,
         kind: ApiErrorKind::Internal,
         message,
+        approval_kind: None,
     }
 }
 
@@ -963,6 +970,7 @@ async fn blocking(
                 hint: None,
                 kind: ApiErrorKind::Internal,
                 message: error.to_string(),
+                approval_kind: None,
             })
         })
         .unwrap_or_else(error_response)
@@ -1243,6 +1251,7 @@ fn file_response(
             hint: None,
             kind: ApiErrorKind::NotFound,
             message: "報告のファイルがない".into(),
+            approval_kind: None,
         },
         _ => internal(format!("ファイルを読めない: {error}")),
     })?;
