@@ -157,7 +157,14 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         {
             push("--mcp-config", config);
         }
-        if let Some(mode) = &spec.permission_mode {
+        // 戻せる操作を聞かずに進める決まり（#810）では、許可の規則を渡さず、すべて Deck が決める。
+        let autonomous = crate::autonomy::applies(spec);
+        if autonomous {
+            for (flag, value) in crate::autonomy::launch_args(&CHAT_DENY_RULES, &DISALLOWED_TOOLS) {
+                push(flag, &value);
+            }
+        }
+        if let Some(mode) = spec.permission_mode.as_ref().filter(|_| !autonomous) {
             push("--permission-mode", mode);
         }
         let mut allowed = spec.allowed_tools.clone();
@@ -171,18 +178,20 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         {
             allowed.extend(own_push_rules(&branch));
         }
-        // 戻せない操作は、`auto` の分類器に任せず必ず聞く（#842）。`ask` は確認をすべて省くモードでも
-        // 効いてしまうので、利用者がそのモードを選んだときは渡さない。
-        if spec.role == SessionRole::Work
-            && spec.permission_mode.as_deref() != Some("bypassPermissions")
-        {
-            let settings = json!({ "permissions": { "ask": WORK_ASK_RULES.as_slice() } });
-            push("--settings", &settings.to_string());
+        if !autonomous {
+            // 戻せない操作は、`auto` の分類器に任せず必ず聞く（#842）。`ask` は確認をすべて省くモードでも
+            // 効いてしまうので、利用者がそのモードを選んだときは渡さない。
+            if spec.role == SessionRole::Work
+                && spec.permission_mode.as_deref() != Some("bypassPermissions")
+            {
+                let settings = json!({ "permissions": { "ask": WORK_ASK_RULES.as_slice() } });
+                push("--settings", &settings.to_string());
+            }
+            if !allowed.is_empty() {
+                push("--allowedTools", &allowed.join(","));
+            }
+            push("--disallowedTools", &DISALLOWED_TOOLS.join(","));
         }
-        if !allowed.is_empty() {
-            push("--allowedTools", &allowed.join(","));
-        }
-        push("--disallowedTools", &DISALLOWED_TOOLS.join(","));
         // AI の構成のプラグイン（skill など）は作業用のセッションにだけ渡す。パスはサービスの PC のものなので、
         // 別の端末で動くセッションには渡さない。
         if spec.role == SessionRole::Work && spec.remote.is_none() {
