@@ -363,6 +363,43 @@ mod strict {
         assert_eq!(explained_in(&open, &enrolled), Some(true));
     }
 
+    /// 印を付けられない出来事は、普通の質問として配信しない。代わりに Gap（id なし）を送り、
+    /// 画面に状態を取り直させる（印は一覧の道で付く）。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opened_event_whose_mark_cannot_be_decided_is_replaced_by_a_gap() {
+        let f = fixture().await;
+        enable(&f).await;
+        let since = f.h.service.rev().0;
+        let id = f.ask("印を確かめられない問い").await;
+        // 印の照会だけが失敗するように、パックの表を壊す（製品コードには仕掛けを足さない）。
+        f.raw()
+            .execute_batch("DROP TABLE decision_explanation_packs")
+            .unwrap();
+        let mut events =
+            f.h.get(&format!("/v2/events?since={since}"))
+                .await
+                .into_body();
+        let gap = loop {
+            let text = chunk(&mut events).await;
+            let envelope = envelope(&text);
+            match envelope.event {
+                DeckEvent::AttentionOpened(item) if item.id == id => {
+                    panic!("印を付けられない質問が、普通の質問として届いた")
+                }
+                DeckEvent::Gap(gap) => {
+                    assert!(
+                        !text.lines().any(|line| line.starts_with("id:")),
+                        "Gap には id を付けない: {text}"
+                    );
+                    break (envelope.rev, gap);
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(gap.1.since.0, gap.0.0 - 1, "since は1つ前の rev");
+        assert!(!gap.1.reason.is_empty());
+    }
+
     #[tokio::test]
     async fn a_new_question_is_enrolled_and_an_answer_leaves_one_atomic_pack() {
         let f = fixture().await;
