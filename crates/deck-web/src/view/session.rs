@@ -693,7 +693,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         </Show>
         {move || preview_shown.get().map(|track| view! {
             <div class="session-pane" hidden=move || !showing_preview.get()>
-                <PreviewView track=track shown=Signal::derive(move || showing_preview.get()) />
+                <PreviewView track=track session=id.get_value() shown=Signal::derive(move || showing_preview.get()) />
             </div>
         })}
         <Show when=move || trace_mounted.get() && can_trace.get()>

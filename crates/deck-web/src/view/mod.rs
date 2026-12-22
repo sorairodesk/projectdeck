@@ -58,6 +58,7 @@ mod pins;
 mod poll;
 mod post;
 mod preview;
+mod preview_inspect;
 mod project_card;
 mod project_settings;
 mod quick_reply;

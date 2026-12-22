@@ -16,10 +16,11 @@ use deck_api::{
 };
 use serde_json::{Value, json};
 
+use crate::autonomy::{Decision, Rephrases};
 use crate::trace::{LlmLine, ToolCall, Tracer, TurnEnd};
 use crate::{
     AgentError, ImageInput, LaunchSpec, PermissionDecision, RiskPolicy, StartFrom, TierAction,
-    Worktree, classify_tool,
+    WorkAutonomy, Worktree, classify_tool,
 };
 
 /// 一覧に出す最後の発言の長さ（文字数）。
@@ -54,6 +55,10 @@ pub(crate) struct Machine {
     permissions: HashMap<String, PendingPermission>,
     /// 権限の確認をリスクの段階ごとにどう扱うか。
     risk_policy: RiskPolicy,
+    /// 戻せる操作を聞かずに進める決まり（#810）。`None` なら `risk_policy` だけで決める。
+    autonomy: Option<WorkAutonomy>,
+    /// この決まりで言い直させた回数。
+    rephrases: Rephrases,
     /// パスを持つ操作の段階を決めるための作業フォルダ。別の端末で動くセッションは `None`（リンクの先を
     /// 確かめられないので、パスを持つ操作はいつも `irreversible`）。
     worktree: Option<Worktree>,
@@ -115,11 +120,25 @@ impl Machine {
             turns_at_result: 0,
             permissions: HashMap::new(),
             risk_policy: spec.risk_policy,
-            worktree: spec
-                .remote
-                .is_none()
-                .then(|| Worktree::launched(spec.cwd.clone(), spec.push_branch.as_deref())),
-            launch_permission_mode: spec.permission_mode.clone(),
+            autonomy: spec
+                .autonomy
+                .clone()
+                .filter(|_| crate::autonomy::applies(spec))
+                .map(|autonomy| autonomy.with_agent_dirs(spec)),
+            rephrases: Rephrases::default(),
+            worktree: spec.remote.is_none().then(|| {
+                let tree = Worktree::launched(spec.cwd.clone(), spec.push_branch.as_deref());
+                if crate::autonomy::applies(spec) {
+                    tree.with_japanese_names()
+                } else {
+                    tree
+                }
+            }),
+            launch_permission_mode: if crate::autonomy::applies(spec) {
+                Some("default".into())
+            } else {
+                spec.permission_mode.clone()
+            },
             next_seq: spec.first_seq,
             interrupting: false,
             cost_seen: match (&spec.start, &spec.prior_usage) {
@@ -329,12 +348,13 @@ impl Machine {
         pending: &PendingPermission,
         updated: &Value,
     ) -> Result<Option<RiskTier>, AgentError> {
-        let risk = classify_tool(
-            &pending.tool_name,
-            updated,
-            pending.blocked_path.as_deref(),
-            self.worktree.as_ref(),
-        );
+        let blocked = pending.blocked_path.as_deref();
+        let risk = match &self.autonomy {
+            Some(autonomy) => autonomy
+                .judge(&pending.tool_name, updated, blocked, self.worktree.as_ref())
+                .risk(),
+            None => classify_tool(&pending.tool_name, updated, blocked, self.worktree.as_ref()),
+        };
         if self.risk_policy.action_in(risk, self.permission_mode()) == TierAction::Deny {
             return Err(AgentError::EditRefused(format!(
                 "直した入力は{}の操作で、Deck の設定（risk_policy）で断る段階です。拒否して出し直してもらってください",
@@ -516,6 +536,7 @@ impl Machine {
 
     fn assistant(&mut self, value: &Value, now: Timestamp, out: &mut Output) {
         let message = &value["message"];
+        self.rephrases.message(str_of(message, "id"));
         let parent_tool = str_of(value, "parent_tool_use_id").map(String::from);
         if parent_tool.is_none()
             && let Some(usage) = message.get("usage")
@@ -756,20 +777,30 @@ impl Machine {
 
         let input = request["input"].clone();
         let blocked_path = str_of(request, "blocked_path").map(String::from);
-        let risk = classify_tool(
-            &tool_name,
-            &input,
-            blocked_path.as_deref(),
-            self.worktree.as_ref(),
-        );
-        // `auto` は、CLI が毎回聞くモード（`default`・`acceptEdits`）のときだけ効かせる。
-        let action = self.risk_policy.action_in(risk, self.permission_mode());
+        let Decision {
+            action,
+            risk,
+            message: refusal,
+            why,
+        } = self.decide(&tool_name, &input, blocked_path.as_deref());
+        // この決まりで読むだけの操作は、記録を残さずに許す（すべてのコマンドが届くので、残すと1件の作業で
+        // 何百件にもなる。何をしたかは会話の記録に残る）。
+        if self.autonomy.is_some() && action == TierAction::Auto && risk == RiskTier::Read {
+            out.replies.push(control_success(
+                request_id,
+                json!({ "behavior": "allow", "updatedInput": input }),
+            ));
+            return;
+        }
         let attention = AttentionId(format!("permission:{}:{request_id}", self.session.id));
         out.events.push(DeckEvent::AttentionOpened(AttentionItem {
             id: attention.clone(),
             kind: AttentionKind::Permission,
             status: AttentionStatus::Open,
-            ask: format!("{tool_name} を使ってよいですか"),
+            ask: match &why {
+                Some(why) => format!("{tool_name} を使ってよいですか（{why}）"),
+                None => format!("{tool_name} を使ってよいですか"),
+            },
             options: Vec::new(),
             multi_select: false,
             recommended: None,
@@ -815,10 +846,12 @@ impl Machine {
                 }),
             )),
             TierAction::Deny => {
-                let message = format!(
-                    "Deck の設定（risk_policy）で、{}の操作は利用者に聞かずに断っています。",
-                    risk.label()
-                );
+                let message = refusal.unwrap_or_else(|| {
+                    format!(
+                        "Deck の設定（risk_policy）で、{}の操作は利用者に聞かずに断っています。",
+                        risk.label()
+                    )
+                });
                 Some((
                     json!({ "behavior": "deny", "message": message }),
                     AttentionAnswer::Deny(DenyAnswer { message }),
@@ -838,14 +871,16 @@ impl Machine {
             return;
         }
         // CLI が「以後も許可する」を出すなと言う確認では、規則を返さない。
-        let suggestions = if request["suppress_always_allow_rule"] == true {
-            Vec::new()
-        } else {
-            request["permission_suggestions"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-        };
+        // この決まりでは、規則を足しても毎回 Deck に届くので、「以後も許可」は効かない。
+        let suggestions =
+            if request["suppress_always_allow_rule"] == true || self.autonomy.is_some() {
+                Vec::new()
+            } else {
+                request["permission_suggestions"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            };
         let tool_use_id = str_of(request, "tool_use_id").map(String::from);
         if let Some(tool) = &tool_use_id {
             let ms = self.ms(now);
@@ -864,6 +899,30 @@ impl Machine {
             },
         );
         self.session.state = SessionState::WaitingPermission;
+    }
+
+    /// 権限の確認1件の扱いを決める。
+    fn decide(&mut self, tool: &str, input: &Value, blocked_path: Option<&str>) -> Decision {
+        let mode = self.permission_mode().map(String::from);
+        if let Some(autonomy) = &self.autonomy {
+            let verdict = autonomy.judge(tool, input, blocked_path, self.worktree.as_ref());
+            let mut decision = self.rephrases.decide(verdict, mode.as_deref());
+            // 設定で断ると決めた段階は、この決まりでも断る。
+            if decision.message.is_none()
+                && self.risk_policy.action(decision.risk) == TierAction::Deny
+            {
+                decision.action = TierAction::Deny;
+            }
+            return decision;
+        }
+        let risk = classify_tool(tool, input, blocked_path, self.worktree.as_ref());
+        Decision {
+            // `auto` は、CLI が毎回聞くモード（`default`・`acceptEdits`）のときだけ効かせる。
+            action: self.risk_policy.action_in(risk, mode.as_deref()),
+            risk,
+            message: None,
+            why: None,
+        }
     }
 
     fn dismiss_permissions(&mut self, now: Timestamp, out: &mut Output) {

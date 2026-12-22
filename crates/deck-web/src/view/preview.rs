@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use deck_api::{PreviewState, TrackId, TrackPreview, TrackPreviewLog};
+use deck_api::{PreviewState, SessionId, TrackId, TrackPreview, TrackPreviewLog};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -17,6 +17,7 @@ use crate::preview::{
     Device, can_start, is_live, poll_ms, setup_text, state_text, unviewable_text,
 };
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::preview_inspect::PreviewInspect;
 
 /// 枠の中のページに許すこと。Deck の画面を移す許し（`allow-top-navigation`）は付けない。
 const SANDBOX: &str = "allow-scripts allow-same-origin allow-forms allow-popups allow-modals \
@@ -29,11 +30,14 @@ const FOLLOW_PX: i32 = 24;
 #[component]
 pub fn PreviewView(
     track: TrackId,
+    /// 開いている会話。
+    session: SessionId,
     /// 今見えているか。見えているあいだだけ、様子を取り直して「見ている印」を付ける。
     #[prop(into)]
     shown: Signal<bool>,
 ) -> impl IntoView {
     let track = StoredValue::new(track);
+    let session = StoredValue::new(session);
     let preview = RwSignal::new(None::<TrackPreview>);
     // 押した操作の失敗。次に押すまで残す。
     let error = RwSignal::new(None::<String>);
@@ -43,6 +47,8 @@ pub fn PreviewView(
     let working = RwSignal::new(false);
     // 枠に出している URL。
     let frame = RwSignal::new(None::<String>);
+    let loads = RwSignal::new(0_u32);
+    let frame_node = NodeRef::<leptos::html::Iframe>::new();
     let device = RwSignal::new(Device::Fit);
     let log = RwSignal::new(None::<TrackPreviewLog>);
     let log_open = RwSignal::new(false);
@@ -305,6 +311,8 @@ pub fn PreviewView(
                 </div>
                 <div class="app-preview-frame" class:fit=move || device.get() == Device::Fit>
                     <iframe
+                        node_ref=frame_node
+                        on:load=move |_| { loads.try_update(|count| *count += 1); }
                         title="作っているアプリ"
                         src=url
                         sandbox=SANDBOX
@@ -312,6 +320,7 @@ pub fn PreviewView(
                         style=move || device.get().style()
                     ></iframe>
                 </div>
+                <PreviewInspect track session shown frame=frame_node loads url=frame />
                 <p class="hint">"同じブラウザで見られるのは、あとから開いた作業のアプリだけです。前に開いた作業のアプリのタブは閉じてください。"</p>
             })}
         </section>

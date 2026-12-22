@@ -107,6 +107,7 @@ pub use merge_queue::{
 };
 mod harness;
 pub use harness::apply_work_harness;
+pub use work_autonomy::{WORK_AUTONOMY_FILE, WorkAutonomySettings, load_work_autonomy};
 mod decision_explanation;
 /// このビルドが #246 の有効化ビルド機能を付けているか。deck-store の値と違うビルド（別の crate が
 /// deck-store の feature だけを有効にした構成）はコンパイルを断る。
@@ -154,6 +155,7 @@ mod tracks;
 mod ui_pick;
 mod vault;
 mod weekly_review;
+mod work_autonomy;
 mod work_column;
 pub(crate) use work_column::{HeldWorkColumns, WorkColumns};
 mod work_prs;
@@ -416,6 +418,8 @@ pub struct Service {
     harness_waited: Mutex<HashMap<String, Timestamp>>,
     /// 企画ごとの Claude のアカウント（`claude_account.rs`、#646）。設定しなければ今までどおり。
     claude_accounts: std::sync::OnceLock<claude_account::AccountsUse>,
+    /// 作業セッションを許可待ちで止めずに進める企画（`work_autonomy.rs`、#810）。なければ今までどおり。
+    work_autonomy: std::sync::OnceLock<work_autonomy::WorkAutonomySettings>,
     /// 企画のアカウントのログインを確かめた覚え（`claude_account.rs`）。ほかのロックを持ったまま取ってよい。
     account_checks: Mutex<claude_account::LoginMemory>,
     /// 順番待ちの発言を渡せなかった相手。ほかのロックを持ったまま取ってよい。
@@ -971,6 +975,7 @@ impl Service {
             harness_readable: Mutex::default(),
             harness_waited: Mutex::default(),
             claude_accounts: Default::default(),
+            work_autonomy: Default::default(),
             account_checks: Mutex::default(),
             queue_retry: Mutex::default(),
             drain_until: std::sync::atomic::AtomicI64::new(0),

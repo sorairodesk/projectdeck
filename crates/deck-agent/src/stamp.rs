@@ -17,7 +17,11 @@ pub fn launch_stamp(executor: &str, spec: &LaunchSpec, at: Timestamp) -> LaunchS
         executor: executor.to_string(),
         model: spec.model.clone(),
         effort: spec.effort,
-        permission_mode: spec.permission_mode.clone(),
+        permission_mode: if crate::autonomy::applies(spec) {
+            Some("default".into())
+        } else {
+            spec.permission_mode.clone()
+        },
         settings_hash: settings_hash(executor, spec),
         at,
         // 起動の仕様はモデルを決めた層を知らない。起こす側が決めたときに入れる（#613）。
@@ -108,6 +112,14 @@ fn settings_hash(executor: &str, spec: &LaunchSpec) -> String {
     // 今までのハッシュを保つ。
     if let Some(account) = &spec.claude_account {
         h.field("claude_account", &account.name);
+    }
+    // 戻せる操作を聞かずに進める決まり（#810）。なければ入れず、今までのハッシュを保つ。
+    if let Some(autonomy) = spec
+        .autonomy
+        .as_ref()
+        .filter(|_| crate::autonomy::applies(spec))
+    {
+        h.field("autonomy", &format!("{autonomy:?}"));
     }
     let digest = h.0.finalize();
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
@@ -244,7 +256,8 @@ mod tests {
     #[test]
     fn the_hash_changes_with_the_settings_and_the_executor() {
         let base = launch_stamp("claude_code", &spec(), at("2026-12-14T00:00:00Z"));
-        let changes: [fn(&mut LaunchSpec); 17] = [
+        let changes: [fn(&mut LaunchSpec); 18] = [
+            |s| s.autonomy = Some(crate::WorkAutonomy::default()),
             |s| s.model = Some("sonnet".into()),
             |s| s.effort = Some(Effort::Max),
             |s| s.permission_mode = None,
