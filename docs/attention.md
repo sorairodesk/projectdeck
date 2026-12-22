@@ -36,6 +36,12 @@
 
 同じ文・選択肢の問いでも `premise` が違えば、別の問いとして新しく開きます（前の問いは残ります。2つの PR に同じ文で聞くことがあるため）。同じ問い・同じ `premise` を、違う `deadline_minutes` か `on_timeout` で出し直したときは、前の問いを失効させて今の設定で出し直します（`hold` で出し直したのに前の `proceed` のまま進む、といったことを防ぎます）。どの場合も、失効させた問いの ID は `ask_user` の応答の `superseded`（`supersede_asks` も `superseded`）に返します。
 
+## 窓口（Duet・Muse）からの答え
+
+利用者がチャットで決めた答えを、Duet や Muse が MCP の窓口から届けられます（#791）。画面と同じ道で閉じるので、期限・おやすみモード・画面の答えと重なっても、先に閉じた1つだけが効きます。閉じた一覧の答えには「窓口の duet から。根拠：…」と付きます。どの種類に答えられるかと守りは [bot-gateway.md](bot-gateway.md#判断待ちに答えるread_attentionanswer_attention) にあります。
+
+新しい種類の判断待ちを足すときは、`crates/deck-service/src/service/cloud/answer_line.rs` でどの組に入れるかを決めます。書かないうちは、窓口からは答えられません。
+
 ## 判断待ちを見た時刻
 
 画面やアプリが判断待ちを開いたときに `POST /v2/attention/{id}/seen`（`SeenRequest`、応答は `AttentionSeen`）を送ると、Deck は判断待ちごとに最初に見た時刻と最後に見た時刻だけを残します（#237・#254）。何度送っても最初の時刻は変わらず、同じ `idempotency_key` の再送は最初の応答を返します。閉じた判断待ちに送られたものは何も残さず `open: false` を返し、ない判断待ちは `not_found` です。覚えは bot の記憶のフォルダの `attention_seen.json` に置き（DB の形は変えません）、判断待ちが閉じたら、人が答えたものは最初に見てから答えるまでの時間を数えてから見た時刻を消します（約1分ごとの定期の処理と、`GET /v2/time-use` を読むとき）。数えた時間は62日より古いものから消します。
@@ -76,7 +82,7 @@ Web の判断待ちの画面と、右の欄の判断待ちは、キーボード�
 | 止まりの知らせ（`stall:`） | 並べた止まりがすべて解けた。別の止まりだけが残っていれば、閉じて、残った止まりを指すものを出し直す（5分ごとの見張り） |
 | 前の版の「main へ進めるか」 | いつでも（Deck はもう main を進めない） |
 
-「作業が終わった」は、紐づく Track がすべて、判断待ちを開いたあとに Done になった・しまわれた・企画から外したリポジトリの Issue と PR だけをつないでいる、のどれかのことです。聞いたときにもう Done だった Track は、列の記録で見分けて残します。再開の確認・フックの承認・CI の直しの知らせは、Done でも開いた PR が残っていれば閉じません。別の企画へ移したリポジトリは、外したことにしません。企画から外したリポジトリの PR はもう取得しないので、「CI が通ったまま止まっている PR」にも数えません。
+「作業が終わった」は、紐づく Track がすべて、判断待ちを開いたあとに Done になったか、しまわれたことです。聞いたときにもう Done だった Track は、列の記録で見分けて残します。再開の確認・フックの承認・CI の直しの知らせは、Done でも開いた PR が残っていれば閉じません。リポジトリが企画の設定（`repos`）にないことは、終わった理由にしません。外したのか、名前を変えたのかを見分けられず、閉じたものは設定を直しても戻らないためです。外したリポジトリの作業の確認は、答えるか、Track を Done にすれば閉じます（保存に開いた PR が残っていれば、答えるまで残ります）。企画から外したリポジトリの PR はもう取得しないので、「CI が通ったまま止まっている PR」にも数えません。
 
 閉じたものは `dismissed`（`resolution` は `superseded`）にし、理由を `answer` の `reason` に残します。閉じた一覧には「失効（Track が Done になった）」のように理由が出ます。bot の書き込みの承認を閉じたときは、何も行っていないことと理由を、頼んだ bot に知らせます。
 
@@ -143,6 +149,14 @@ worktree のフックの承認は、セッションが終わったあとに答�
 
 `work_permission_mode` との関係：先に Claude Code が `work_permission_mode` と許可の規則（「以後も許可」で覚えたものを含む）で聞くかを決め、Deck に聞いてきた確認にだけ `risk_policy` が効きます。`bypassPermissions` では何も聞いてこず、`auto`（既定）では Claude Code が危ないと見たものだけが届くので、どちらでも `auto` は効かせません。毎回聞く `default` と組み合わせると、読み取りを `auto` にして確認の数を減らせます。会話用のセッションと統括 dot の確認は今までどおりすべて断ります。
 
+作業用のセッションで聞かずに動くコマンドと、必ず聞くコマンドは、`crates/deck-agent/src/spec.rs` の `WORK_TOOLS`（`--allowedTools`）と `WORK_ASK_RULES`（`--settings` の `permissions.ask`）にあります（#842）。
+
+- 聞かずに動く：ビルド・試験・整形（`cargo build`・`test`・`clippy`・`fmt` など）、`git add`・`commit`・`merge`・`stash`、決まった形の `git fetch`・`pull`・`rebase`（`origin` の `develop`・`main` が相手のもの）、`gh` の PR と Issue の読み書き。`git status`・`diff`・`log` などの読むだけの形と `grep` は、Claude Code が自分で見分けて聞かずに動かします
+- 必ず聞く（`bypassPermissions` のほか、どの `work_permission_mode` でも）：`cargo install`・`add`・`update`・`publish`、ブランチの削除、`git checkout -- <ファイル>`、`git restore`、`git stash drop`・`clear`、変更を捨てる `git switch`・`checkout`（`--force` など）。許した `cargo` でも、旗だけで任意のコマンドを動かす `--config`・clippy の `-C` と、ファイルを上書きする `--logfile`・`--emit` などは聞きます
+- どちらでもないもの（ほかの `cargo` のサブコマンド、`git switch`・`checkout -b`、ほかの相手への `git fetch`・`rebase`、`git reset --hard`、`git clean`、`just` のほかの手順など）：`auto` では分類器が決め、`default` と `acceptEdits` では聞きます
+
+規則はコマンドの書き方に当てるもので、囲いではありません。ビルドと試験は作業フォルダの中身を動かすので、その中身がすることは止められません。
+
 bot の書き込みの承認（企画の承認の設定が「手動」のもの）は利用者が決めるもので、段階を添えるだけにし、`risk_policy` にかかわらず自動では答えません。
 
 企画ごとに、作業フォルダの中で終わる戻せる操作を聞かずに進めることもできます（既定は切）。入れた企画の作業セッションでは、下の「自分のブランチの push」の許可の規則も `work_permission_mode` も使わず、Deck がコマンドを1つずつ読んで決めます（[work-autonomy.md](work-autonomy.md)）。
@@ -157,7 +171,7 @@ bot の書き込みの承認（企画の承認の設定が「手動」のもの�
 - Deck に届いた `git push` の確認は、自分のブランチだけを origin の同じ名前へ送る形（`-u`・`--set-upstream` はあってもなくてもよい `git push origin <自分のブランチ>`、今 checkout しているのが自分のブランチのときの `git push origin HEAD`）を `reversible_write` にします。`HEAD` の形は確認のたびに作業フォルダの今のブランチを読み直します
 - 次はいつも `irreversible`（利用者が決める）です：引数のない `git push`（送り先が `push.default` と上流の設定しだい）、`<送るもの>:<送り先>` の形（`HEAD:heads/develop` は origin の develop になるなど、送り先の名前は git が補って読む）、`-f`・`--force`・`--force-with-lease`・`+` で始まる refspec、`--delete`・`-d`・`:` で始まる refspec、`--all`・`--mirror`・`--tags`、ほかの旗（`--no-verify`・`-o` など）、origin 以外の送り先、統合ブランチやほかのブランチ、複数の refspec、`&&`・`;`・`|`・`$(`・`` ` `` などでつないだコマンド
 - 別の端末で動くセッションには規則を足さず、`git push` はいつも `irreversible` です
-- 「origin の同じ名前のブランチにだけ送る」は、git の設定が origin の push の送り先を変えていないあいだだけ成り立ちます。起動のときに `remote.origin.push`・`remote.origin.pushurl`・`url.<base>.pushInsteadOf` のどれかがあるか、`push.default` が `upstream`・`tracking`（`git push origin <ブランチ>` をブランチの上流へ送り、上流は `git branch -u` で確認なしに変えられる）なら（`git config --get-regexp` で、リポジトリ・利用者・システムの設定を見る）、記録があっても自分のブランチを渡さず、push はいつも確認します。設定を読めないときも同じです。`remote.origin.url` と pre-push フックは git の設定に従います。`git config`・`git remote` は確認なしで使えるコマンドに入れておらず、Deck に届けば `irreversible` ですが、起動のあとで設定が変わっても、そのセッションの許可の規則は変わりません
+- 「origin の同じ名前のブランチにだけ送る」は、git の設定が origin の push の送り先を変えていないあいだだけ成り立ちます。起動のときに `remote.origin.push`・`remote.origin.pushurl`・`url.<base>.pushInsteadOf` のどれかがあるか、`push.default` が `upstream`・`tracking`（`git push origin <ブランチ>` をブランチの上流へ送り、上流は `git branch -u` で変えられる）なら（`git config --get-regexp` で、リポジトリ・利用者・システムの設定を見る）、記録があっても自分のブランチを渡さず、push はいつも確認します。設定を読めないときも同じです。`remote.origin.url` と pre-push フックは git の設定に従います。`git config`・`git remote` は確認なしで使えるコマンドに入れておらず、Deck に届けば `irreversible` ですが、起動のあとで設定が変わっても、そのセッションの許可の規則は変わりません
 
 ## 判断の答え合わせ（#216①）
 

@@ -24,6 +24,8 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  # develop の検査の起動（develop_ci.py）
+  actions: write
 
 # 同じ PR の有効にする・外すが入れ違わないよう、PR ごとに順に走らせる。
 concurrency:
@@ -68,6 +70,14 @@ jobs:
           ACTION: ${{ github.event.action }}
           PR: ${{ github.event.pull_request.number }}
         run: python3 .github/scripts/auto_merge.py "$PR" --action "$ACTION"
+      # 検査がもう緑なら、有効にしたその場で入る。GITHUB_TOKEN が有効にした自動マージの push では develop の
+      # 検査が起動しないので、入るのを少し待って起動する（develop-ci.yml）。まだ入らなければ何もしない
+      # （ci.yml の after-merge が、検査の通ったあとに起動する）。
+      - name: 入ったら develop の検査を起動する
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: python3 .github/scripts/develop_ci.py ensure --after-pr "$PR"
 
   hold:
     if: >-

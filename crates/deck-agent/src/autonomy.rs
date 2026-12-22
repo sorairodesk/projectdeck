@@ -546,7 +546,7 @@ const DENIED_READS: [&str; 6] = [
 ];
 
 /// 作業セッションの起動の引数のうち、この決まりで変わるところ。`--allowedTools` は渡さない。
-pub(crate) fn launch_args(chat_deny: &[&str]) -> [(&'static str, String); 3] {
+pub(crate) fn launch_args(chat_deny: &[&str], disallowed: &[&str]) -> [(&'static str, String); 3] {
     // `.env.example` などの見本は読ませたいので、`.env.*` は断らずに Deck へ聞かせる（[`secret_rules`]）。
     let deny: Vec<&str> = chat_deny
         .iter()
@@ -559,6 +559,8 @@ pub(crate) fn launch_args(chat_deny: &[&str]) -> [(&'static str, String); 3] {
         .map(|tool| tool.to_string())
         .chain(secret_rules())
         .collect();
+    let mut blocked = DISALLOWED.to_vec();
+    blocked.extend(disallowed.iter().filter(|tool| !DISALLOWED.contains(tool)));
     let settings = json!({
         "permissions": { "ask": ask, "deny": deny },
         "sandbox": { "autoAllowBashIfSandboxed": false },
@@ -567,7 +569,7 @@ pub(crate) fn launch_args(chat_deny: &[&str]) -> [(&'static str, String); 3] {
     [
         ("--permission-mode", "default".into()),
         ("--settings", settings.to_string()),
-        ("--disallowedTools", DISALLOWED.join(",")),
+        ("--disallowedTools", blocked.join(",")),
     ]
 }
 

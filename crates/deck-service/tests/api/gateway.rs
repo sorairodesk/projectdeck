@@ -2,7 +2,7 @@
 
 use crate::common::*;
 
-async fn gateway_request(
+pub(crate) async fn gateway_request(
     app: &Router,
     token: &str,
     method: &str,
@@ -19,7 +19,7 @@ async fn gateway_request(
         .unwrap()
 }
 
-async fn gateway_tool(
+pub(crate) async fn gateway_tool(
     app: &Router,
     token: &str,
     name: &str,
@@ -36,14 +36,14 @@ async fn gateway_tool(
     )
 }
 
-fn enable_cloud(h: &Harness) -> tempfile::TempDir {
+pub(crate) fn enable_cloud(h: &Harness) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let access = CloudAccess::open(dir.path().join("cloud.json"), dir.path().join("docs")).unwrap();
     h.service.enable_cloud(access).unwrap();
     dir
 }
 
-async fn agent_token(h: &Harness, agent: &str) -> String {
+pub(crate) async fn agent_token(h: &Harness, agent: &str) -> String {
     let made: serde_json::Value = read(
         h.post(
             &format!("/v2/cloud/agents/{agent}/token"),
@@ -95,6 +95,8 @@ async fn agents_talk_to_the_bot_under_their_own_names() {
             "read_session",
             "send_to_session",
             "adopt_track",
+            "read_attention",
+            "answer_attention",
             "list_sessions",
             "read_events",
             "read_mailbox"
@@ -755,7 +757,7 @@ async fn a_refused_or_expired_connect_returns_no_code() {
 }
 
 /// ログインを確かめず、いつも使えると答える（窓口の守りは確かめの結果を見ない）。
-struct AlwaysReady;
+pub(crate) struct AlwaysReady;
 
 impl deck_agent::LoginCheck for AlwaysReady {
     fn check(

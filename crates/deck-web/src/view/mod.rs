@@ -75,6 +75,7 @@ mod snooze;
 mod start_thread;
 mod theme;
 mod thread_chat;
+mod thread_handoff;
 mod thread_list;
 mod thread_page;
 mod time;
