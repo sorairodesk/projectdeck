@@ -76,6 +76,20 @@ fn strict_repos<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<RepoRe
     Ok(repos.into_iter().map(RepoRef::from).collect())
 }
 
+/// 企画の優先度を読む。前の版が保存先を読めなくなる値（[`Priority::WRITABLE`] にない）は断る。
+fn writable_priority<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Priority>, D::Error> {
+    let priority = Option::<Priority>::deserialize(deserializer)?;
+    if let Some(refused) = priority.filter(|p| !p.is_writable()) {
+        return Err(serde::de::Error::custom(format!(
+            "優先度 p{} はこの版ではまだ使えない（p1〜p3）",
+            refused.value()
+        )));
+    }
+    Ok(priority)
+}
+
 /// 作業の列（Status）を読む GitHub Projects。企画の Active はここから決めない。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,7 +106,7 @@ pub struct ProjectSettings {
     pub name: String,
     /// 画面は使わない（企画の層は API で切り替える Active で分ける）。
     pub column: Column,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "writable_priority")]
     pub priority: Option<Priority>,
     #[serde(default)]
     pub tags: Vec<Tag>,
@@ -973,7 +987,12 @@ pub fn parse_second_review(text: &str) -> Result<Option<SecondReviewSettings>, S
 /// [`CLAUDE_PRICES_FILE`] と同じく設定の欄にしないのは、前の版が設定の知らない欄を受け付けないため。
 /// 中身は `{"accounts": {"lab": {"config_dir": "~/.claude-lab", "devices": {"gpu": "/home/u/.claude-lab"}}},
 /// "projects": {"basketstar": "lab"}}`。書いていない企画は今までどおり、サービスの環境の Claude で動く。
+/// `"order": ["team", "default"]` を書くと、書いていない企画の作業を、その順で使えるアカウントから始める
+/// （#683）。
 pub const CLAUDE_ACCOUNTS_FILE: &str = "claude-accounts.json";
+
+/// `order` の中で、その端末の既定のログイン（サービスの環境の Claude）を指す決まった語（#683）。
+pub(crate) const DEFAULT_LOGIN: &str = "default";
 
 /// [`CLAUDE_ACCOUNTS_FILE`] の中身。
 #[derive(Debug, Default, Deserialize)]
@@ -983,6 +1002,9 @@ struct ClaudeAccountsFile {
     /// 企画の ID → アカウントの名前。
     #[serde(default)]
     projects: BTreeMap<String, String>,
+    /// 企画にアカウントを決めていない作業で使う順番（#683）。アカウントの名前か [`DEFAULT_LOGIN`]。
+    #[serde(default)]
+    order: Vec<String>,
     /// この版の知らない欄（読み飛ばす）。
     #[serde(flatten)]
     unknown: BTreeMap<String, serde_json::Value>,
@@ -1024,19 +1046,44 @@ struct AccountDirs {
     devices: BTreeMap<HostId, String>,
 }
 
+/// 順番（`order`）の1つ（#683）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AccountSlot {
+    /// その端末の既定のログイン（[`DEFAULT_LOGIN`]）。
+    DefaultLogin,
+    /// `accounts` に書いたアカウント。
+    Named(String),
+}
+
+impl AccountSlot {
+    /// 設定に書く名前。
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::DefaultLogin => DEFAULT_LOGIN,
+            Self::Named(name) => name,
+        }
+    }
+}
+
 /// 読んで確かめた、企画ごとの Claude のアカウント。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClaudeAccounts {
     accounts: BTreeMap<String, AccountDirs>,
     projects: BTreeMap<ProjectId, String>,
+    order: Vec<AccountSlot>,
     /// 読み飛ばした欄の名前（起動のときに知らせる）。
     pub ignored: Vec<String>,
 }
 
 impl ClaudeAccounts {
-    /// どの企画にもアカウントを書いていない（今までどおり）。
+    /// どの企画にもアカウントを書いておらず、順番もない（今までどおり）。
     pub fn is_empty(&self) -> bool {
-        self.projects.is_empty()
+        self.projects.is_empty() && self.order.is_empty()
+    }
+
+    /// 企画にアカウントを決めていない作業で、先頭から使う順番（#683）。書いていなければ空。
+    pub(crate) fn order(&self) -> &[AccountSlot] {
+        &self.order
     }
 
     /// 企画に書いたアカウントの名前。書いていなければ `None`（サービスの環境の Claude で動く）。
@@ -1123,7 +1170,7 @@ pub fn load_claude_accounts(
 }
 
 /// [`CLAUDE_ACCOUNTS_FILE`] の中身を読んで確かめる。知らないアカウントを指す企画、設定にない企画・
-/// 端末、使えないフォルダは誤りにする（黙って既定のアカウントで動かさない）。
+/// 端末、使えないフォルダ、読み違えうる順番は誤りにする（黙って既定のアカウントで動かさない）。
 pub fn parse_claude_accounts(text: &str, config: &FileConfig) -> Result<ClaudeAccounts, String> {
     let hosts: Vec<&str> = std::iter::once(config.host_id.as_str())
         .chain(config.devices.iter().map(|d| d.id.as_str()))
@@ -1197,11 +1244,42 @@ fn read_claude_accounts(
         }
         projects.insert(ProjectId(project), name);
     }
+    let order = read_account_order(file.order, &accounts)?;
     Ok(ClaudeAccounts {
         accounts,
         projects,
+        order,
         ignored,
     })
+}
+
+/// `order` を確かめる（#683）。書いていない（空の）ときは何も断らない：`default` という名前のアカウントも、
+/// 順番を使わなければ今までどおり使える。
+fn read_account_order(
+    names: Vec<String>,
+    accounts: &BTreeMap<String, AccountDirs>,
+) -> Result<Vec<AccountSlot>, String> {
+    if !names.is_empty() && accounts.contains_key(DEFAULT_LOGIN) {
+        return Err(format!(
+            "order を書くときは、accounts に {DEFAULT_LOGIN} という名前を使えない\
+             （order の {DEFAULT_LOGIN} は端末の既定のログインを指す）"
+        ));
+    }
+    let mut order: Vec<AccountSlot> = Vec::new();
+    for name in names {
+        let slot = if name == DEFAULT_LOGIN {
+            AccountSlot::DefaultLogin
+        } else if accounts.contains_key(&name) {
+            AccountSlot::Named(name)
+        } else {
+            return Err(format!("order のアカウント {name} は accounts にない"));
+        };
+        if order.contains(&slot) {
+            return Err(format!("order に {} を2回書いている", slot.name()));
+        }
+        order.push(slot);
+    }
+    Ok(order)
 }
 
 impl MergeQueueSettings {
@@ -1929,6 +2007,25 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.json");
         let text = std::fs::read_to_string(&path).unwrap();
         FileConfig::parse(&text).unwrap();
+    }
+
+    #[test]
+    fn a_project_priority_the_previous_version_cannot_read_is_refused() {
+        let with = |priority: &str| {
+            let text = SAMPLE.replace(
+                r#""column": "todo","#,
+                &format!(r#""column": "todo", "priority": "{priority}","#),
+            );
+            assert!(text.contains(priority));
+            FileConfig::parse(&text)
+        };
+        for priority in ["p1", "p2", "p3"] {
+            with(priority).unwrap();
+        }
+        for priority in ["p0", "p4"] {
+            let error = with(priority).unwrap_err().to_string();
+            assert!(error.contains(priority), "{error}");
+        }
     }
 
     #[test]
@@ -2857,6 +2954,47 @@ mod tests {
             "[]",
         ] {
             assert!(parse_claude_accounts(text, &config).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_account_order_is_read_and_checked() {
+        let config = config_with_device();
+        let read = |order: &str, accounts: &str| {
+            parse_claude_accounts(
+                &format!(r#"{{"accounts": {{{accounts}}}, "order": {order}}}"#),
+                &config,
+            )
+        };
+        let team = r#""team": {"config_dir": "~/.claude-team"}"#;
+
+        // 順番だけを書いた設定も「今までどおり」ではない。
+        let ordered = read(r#"["team", "default"]"#, team).unwrap();
+        assert!(!ordered.is_empty());
+        assert_eq!(
+            ordered.order(),
+            [AccountSlot::Named("team".into()), AccountSlot::DefaultLogin]
+        );
+        assert!(ordered.ignored.is_empty());
+        assert!(!read(r#"["default"]"#, "").unwrap().is_empty());
+
+        // 空の順番は、書いていないのと同じ。順番がなければ default という名前も今までどおり使える。
+        assert!(read("[]", team).unwrap().is_empty());
+        let named_default = r#""default": {"config_dir": "/a/b"}"#;
+        assert!(read("[]", named_default).unwrap().order().is_empty());
+
+        for (order, accounts, reason) in [
+            (r#"["other"]"#, team, "accounts にない"),
+            (r#"["Default"]"#, team, "accounts にない"),
+            (r#"["team", "team"]"#, team, "2回"),
+            (r#"["default", "team", "default"]"#, team, "2回"),
+            (r#"["default"]"#, named_default, "使えない"),
+        ] {
+            let error = read(order, accounts).unwrap_err();
+            assert!(error.contains(reason), "{order}: {error}");
+        }
+        for broken in [r#""team""#, "[null]", "null", r#"{"team": 1}"#] {
+            assert!(read(broken, team).is_err(), "{broken}");
         }
     }
 
