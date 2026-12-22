@@ -36,6 +36,7 @@ mod perf;
 mod perf_watch;
 mod pressure;
 mod preview;
+mod preview_proxy;
 mod projects;
 mod reports;
 mod risk;

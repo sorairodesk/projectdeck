@@ -23,6 +23,11 @@ deck-store = { path = "../deck-store" }
 flate2 = "1"
 # 同じく brotli も1回だけ作って使い回す（WASM は gzip より3割ほど小さくなる）。重いので裏で作る。
 brotli = "9"
+# プレビューの入口（#102）：dev server の応答の頭を読む。
+httparse = "1"
+# 同じく、WebSocket に替わった接続（axum が使っている hyper から受け取る）を双方向に流す。
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 serde.workspace = true
 # クラウド接続のトークンと書類の版を、ハッシュで持つ。
 sha2 = "0.10"
@@ -32,7 +37,7 @@ schemars.workspace = true
 # Linux の /proc と /sys を自分で読むより、Mac で開発用に動かしたときも同じ値が取れるため。
 sysinfo = { version = "0.40", default-features = false, features = ["component", "disk", "system"] }
 # axum の実行環境。保存と子プロセスの操作は同期の処理なので spawn_blocking に出す。
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 # SSE に流すストリームを、tokio のチャネルから作る。
 tokio-stream = "0.1"
 # Accept-Encoding: gzip への圧縮（SSE は圧縮しない）。
@@ -55,7 +60,7 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 # アイコンの登録の試験で送る PNG を作る（deck-store が使うのと同じ crate）。
 image = { version = "0.25", default-features = false, features = ["png"] }
 # 30秒ごとのコメント行を、時計を進めて確かめる。
-tokio = { version = "1", features = ["io-util", "test-util"] }
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 
 [lints]
