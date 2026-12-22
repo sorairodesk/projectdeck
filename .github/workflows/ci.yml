@@ -13,17 +13,49 @@ permissions:
   contents: read
 
 # 同じ PR の古い実行は、新しい push が来たら止める（push のたびに古い実行が残って
-# CI が詰まるため）。develop・main への push と定期・手動の実行は、実行ごとに別の組にして止めない
-# （組が同じだと、待っている実行が新しい実行に置き換わって消える）。
+# CI が詰まるため）。develop では、走っている実行は終わらせ、待つのは最新の1つだけにする（続けて何本も
+# 入っても、終わらない実行が積み上がらず、最新の先頭が必ず確かめられる）。main への push と定期・PR の
+# ブランチの手動の実行は、実行ごとに別の組にして止めない。
+#
+# PR では、変えた所に関わる検査だけを回す（.github/scripts/ci_scope.py）。変えた crate とそれに依存する crate だけを
+# 見て、関わらない job は飛ばす。develop・main に入ったあとと、定期・手動の実行では全部を回す。
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
+  group: >-
+    ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number)
+    || github.ref == 'refs/heads/develop' && 'ci-develop'
+    || format('ci-run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # 回す範囲を決める。決められなければ全部になり、この job が落ちれば必須の `test` も落ちる。
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      packages: ${{ steps.scope.outputs.packages }}
+      crates: ${{ steps.scope.outputs.crates }}
+      rust: ${{ steps.scope.outputs.rust }}
+      orca: ${{ steps.scope.outputs.orca }}
+      explanation: ${{ steps.scope.outputs.explanation }}
+      wasm: ${{ steps.scope.outputs.wasm }}
+      audit: ${{ steps.scope.outputs.audit }}
+      reason: ${{ steps.scope.outputs.reason }}
+    steps:
+      # PR では merge したあとの commit が来る。1つ目の親（取り込み先）との差を見るので、2つ分を取る。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: 回す範囲を決める
+        id: scope
+        run: python3 .github/scripts/ci_scope.py
+
   format:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -60,17 +92,26 @@ jobs:
           esac
       # ドキュメント（cargo doc）が壊れたリンクなしでビルドできるか。中の決まりの説明は非公開の項目を
       # 指すことが多いので、非公開の項目へのリンクだけは許す。ほかの警告は落とす。必須のチェックの
-      # 中で回すよう、この job に置く（#20）。
+      # 中で回すよう、この job に置く（#20）。PR では、変えた所に関わる crate だけ。scope の job を待つと、
+      # 必須の `format` が始まるのが遅れるので、ここでも同じスクリプトで決める。
+      - name: ドキュメントの範囲を決める
+        id: scope
+        run: env -u GITHUB_STEP_SUMMARY python3 .github/scripts/ci_scope.py
       - name: ドキュメントのビルド確認
+        if: ${{ steps.scope.outputs.rust == 'true' }}
         env:
           RUSTDOCFLAGS: -D warnings -A rustdoc::private_intra_doc_links
-        run: cargo doc --workspace --no-deps --locked
+          PACKAGES: ${{ steps.scope.outputs.packages }}
+        # 範囲は `-p 名前` の並びなので、引用符で囲まずに分けて渡す（下の Clippy とテストも同じ）。
+        run: cargo doc $PACKAGES --no-deps --locked
 
   # 必須の検査 `test` は、Clippy・テスト・Orca・説明パック（#246 の機能つきのビルド）の4つの job を並べて
   # 走らせ、最後に結果をまとめる。待ちの時間が4つの合計から、最も長い1本の時間に縮む。キャッシュは job
   # ごとに別の鍵（rust-cache は job の ID を鍵に入れる）で、Clippy の検査用の成果物とテストのビルドの成果物が
   # 取り合わないようにする。
   clippy:
+    needs: scope
+    if: ${{ needs.scope.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -83,9 +124,13 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        env:
+          PACKAGES: ${{ needs.scope.outputs.packages }}
+        run: cargo clippy $PACKAGES --all-targets --locked -- -D warnings
 
   unit-tests:
+    needs: scope
+    if: ${{ needs.scope.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -96,9 +141,13 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
       - name: テスト
-        run: cargo test --workspace --locked
+        env:
+          PACKAGES: ${{ needs.scope.outputs.packages }}
+        run: cargo test $PACKAGES --locked
 
   orca:
+    needs: scope
+    if: ${{ needs.scope.outputs.orca == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -119,6 +168,8 @@ jobs:
   # コンパイルを断る。普段のビルドでは組まれないコードなので、deck-service の src の試験と Clippy もここで回す。
   # この job も必須の検査（test）のまとめに入れている。
   decision-explanation-feature:
+    needs: scope
+    if: ${{ needs.scope.outputs.explanation == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -151,25 +202,49 @@ jobs:
 
   # ブランチ保護の必須の検査の名前（`test`）を保つためのまとめ。4つのどれかが落ちた・止まった・飛ばされた
   # ときも、この job が落ちるように `always()` で必ず走らせる（飛ばされた必須の検査は通った扱いになるため）。
+  # 飛ばされてよいのは、scope が「関わる変更がない」と決めた job だけ。
   test:
     runs-on: ubuntu-latest
-    needs: [clippy, unit-tests, orca, decision-explanation-feature]
+    needs: [scope, clippy, unit-tests, orca, decision-explanation-feature]
     if: ${{ always() }}
     steps:
       - name: Clippy・テスト・Orca・説明パックの結果
         env:
-          CLIPPY: ${{ needs.clippy.result }}
-          TESTS: ${{ needs.unit-tests.result }}
-          ORCA: ${{ needs.orca.result }}
-          EXPLANATION: ${{ needs.decision-explanation-feature.result }}
+          SCOPE: ${{ needs.scope.result }}
+          REASON: ${{ needs.scope.outputs.reason }}
+          # 名前=結果=回すと決めたか
+          RESULTS: >-
+            clippy=${{ needs.clippy.result }}=${{ needs.scope.outputs.rust }}
+            unit-tests=${{ needs.unit-tests.result }}=${{ needs.scope.outputs.rust }}
+            orca=${{ needs.orca.result }}=${{ needs.scope.outputs.orca }}
+            decision-explanation-feature=${{ needs.decision-explanation-feature.result }}=${{ needs.scope.outputs.explanation }}
         run: |
-          echo "clippy=$CLIPPY unit-tests=$TESTS orca=$ORCA decision-explanation-feature=$EXPLANATION"
-          if [ "$CLIPPY" != success ] || [ "$TESTS" != success ] || [ "$ORCA" != success ] || [ "$EXPLANATION" != success ]; then
-            echo "::error::落ちた job があります。上の結果が success でない job のログを見てください。"
+          if [ "$SCOPE" != success ]; then
+            echo "::error::回す範囲を決める job（scope）が $SCOPE。何も確かめていないので落とす。"
+            exit 1
+          fi
+          echo "範囲：$REASON" | tee -a "$GITHUB_STEP_SUMMARY"
+          bad=0
+          for item in $RESULTS; do
+            IFS='=' read -r name result wanted <<< "$item"
+            if [ "$result" = success ] && [ "$wanted" = true ]; then
+              said="通った"
+            elif [ "$result" = skipped ] && [ "$wanted" = false ]; then
+              said="飛ばした（関わる変更がない）"
+            else
+              said="通っていない（$result）"
+              bad=1
+            fi
+            echo "- $name：$said" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          if [ "$bad" != 0 ]; then
+            echo "::error::落ちた・止まった job があります。上の結果が「通った」でない job のログを見てください。"
             exit 1
           fi
 
   audit:
+    needs: scope
+    if: ${{ needs.scope.outputs.audit == 'true' }}
     runs-on: ubuntu-latest
     # cargo-audit はビルド済みのものを GitHub Releases から入れる（ソースからのビルドを省く）。
     # 落ちるのは脆弱性があるときだけ。使われなくなったクレートなどの警告は出すだけで落とさない
@@ -214,6 +289,8 @@ jobs:
           path: lcov.info
 
   wasm:
+    needs: scope
+    if: ${{ needs.scope.outputs.wasm == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -227,30 +304,40 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
       - name: deck-api の WASM ビルド確認
+        if: ${{ contains(fromJSON(needs.scope.outputs.crates), 'deck-api') }}
         run: cargo check -p deck-api --target wasm32-unknown-unknown --locked
       - name: deck-pick の WASM ビルド確認
+        if: ${{ contains(fromJSON(needs.scope.outputs.crates), 'deck-pick') }}
         run: cargo check -p deck-pick --target wasm32-unknown-unknown --features page --locked
       - name: deck-ui の WASM ビルド確認
+        if: ${{ contains(fromJSON(needs.scope.outputs.crates), 'deck-ui') }}
         run: cargo check -p deck-ui --target wasm32-unknown-unknown --locked
       - name: deck-web の WASM ビルド確認
+        if: ${{ contains(fromJSON(needs.scope.outputs.crates), 'deck-web') }}
         run: cargo check -p deck-web --target wasm32-unknown-unknown --locked
       # wasm 向けにしか組まれないモジュール（deck-web の view など）の試験は、clippy の job（native）では
       # 読まれず、古くなっても気づけない（#694）。wasm 向けに試験込みで clippy をかける。
       # この job は必須の検査（test）のまとめに入れていない。必須にするかは別に決める。
       - name: deck-pick の WASM 向け Clippy（試験込み）
+        if: ${{ contains(fromJSON(needs.scope.outputs.crates), 'deck-pick') }}
         run: cargo clippy -p deck-pick --all-targets --target wasm32-unknown-unknown --features page --locked -- -D warnings
       - name: deck-ui の WASM 向け Clippy（試験込み）
+        if: ${{ contains(fromJSON(needs.scope.outputs.crates), 'deck-ui') }}
         run: cargo clippy -p deck-ui --all-targets --target wasm32-unknown-unknown --locked -- -D warnings
       - name: deck-web の WASM 向け Clippy（試験込み）
+        if: ${{ contains(fromJSON(needs.scope.outputs.crates), 'deck-web') }}
         run: cargo clippy -p deck-web --all-targets --target wasm32-unknown-unknown --locked -- -D warnings
       - name: deck-web の WASM 向け Clippy（試験込み、画面ごとに分ける split）
+        if: ${{ contains(fromJSON(needs.scope.outputs.crates), 'deck-web') }}
         run: cargo clippy -p deck-web --all-targets --target wasm32-unknown-unknown --features split --locked -- -D warnings
 
   # 自動マージ待ちの PR は、必須の検査が通るとここで入る。その push では develop の検査が起動しないので、
   # merge を少し待って起動する（develop-ci.yml）。自動マージ待ちでない PR では、すぐ終わる。
   after-merge:
     needs: [format, test]
+    # 飛ばした job があると、書かない success() は偽になるので、結果を名指しで見る。
     if: >-
+      !cancelled() && needs.format.result == 'success' && needs.test.result == 'success' &&
       github.event_name == 'pull_request' &&
       github.event.pull_request.base.ref == 'develop' &&
       github.event.pull_request.head.repo.full_name == github.repository
@@ -274,7 +361,7 @@ jobs:
   # audit（新しい脆弱性の公表でも落ちる）と coverage（unit-tests と同じ試験）は見ない。
   develop-red:
     needs: [format, test, wasm, decision-explanation-feature]
-    if: ${{ failure() && github.ref == 'refs/heads/develop' }}
+    if: ${{ !cancelled() && failure() && github.ref == 'refs/heads/develop' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

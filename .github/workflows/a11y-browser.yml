@@ -6,7 +6,8 @@ name: A11y browser
 # 入ったあとに回す。画面だけを変えた PR で回していなかったとき、#779 で落ちたのに気づけなかった（#790）。
 # 順番待ちを増やさないよう、Draft の PR では、この検査そのものを変えたときだけ回す（scope の job）。Draft を
 # 外すと回る。Draft のまま確かめたいときは、手動（workflow_dispatch）でブランチを選んで回す。
-# 必須のチェックではないので、これを待たずに自動マージされることがある（落ちたら、新しい違反を直す）。
+# 必須のチェックではなく、必須のチェックは Draft のうちに通っていることが多いので、たいていこれを待たずに
+# 入る。壊れは develop に入ったあとの実行で見つけて知らせる（develop-red）。先に確かめたい PR は、手動で回す。
 # 台本と表は crates/deck-web/a11y-browser/ にある。
 # 同じ headless Chrome で、起動の速さも測る（startup の job、startup.mjs）。本番と同じ release の分けた
 # WASM を作り、見本のデータの #/ が描けるまでの時間と、最初に読む量を表にして実行の要約に出す。
@@ -35,7 +36,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('a11y-browser-pr-{0}', github.event.pull_request.number) || 'a11y-browser-develop' }}
+  group: ${{ github.event_name == 'pull_request' && format('a11y-browser-pr-{0}', github.event.pull_request.number) || format('a11y-browser-{0}', github.ref) }}
   # develop では止めない。続けて入っても、走っているものは終わらせ、待つのは最新の1つだけにする。
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -220,7 +221,7 @@ jobs:
   # develop で落ちたら、最後に緑だったあとに入った PR にコメントで知らせる（develop_ci.py の report）。
   develop-red:
     needs: [axe, startup]
-    if: ${{ failure() && github.ref == 'refs/heads/develop' }}
+    if: ${{ !cancelled() && failure() && github.ref == 'refs/heads/develop' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

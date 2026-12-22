@@ -34,11 +34,26 @@ OK, ERROR_USAGE, ERROR_GITHUB = 0, 2, 3
 
 # develop で起動する検査と、起動する条件（前の実行からこの道のりが変わったとき。None はいつも）。
 # Apple は入れていない：macOS のランナーが使えないあいだ、終わらない実行が残るため。
+# 道のりは、それぞれのワークフローの push の paths と同じ（試験で確かめている）。
 CHECKS: dict[str, tuple[str, ...] | None] = {
     "ci.yml": None,
-    "a11y-browser.yml": ("crates/deck-web/", "crates/deck-api/"),
-    "wasm-size.yml": ("crates/deck-web/", "crates/deck-api/", "crates/deck-pick/", "Cargo.toml", "Cargo.lock"),
+    "a11y-browser.yml": (
+        "crates/deck-web/",
+        "crates/deck-api/",
+        "crates/deck-service/examples/",
+        ".github/workflows/a11y-browser.yml",
+    ),
+    "wasm-size.yml": (
+        "crates/deck-web/",
+        "crates/deck-api/",
+        "crates/deck-pick/",
+        "Cargo.toml",
+        "Cargo.lock",
+        ".github/workflows/wasm-size.yml",
+    ),
 }
+# 落ちていても、赤とは数えない job。audit は新しい脆弱性の公表でも落ち、coverage は unit-tests と同じ試験。
+NOT_RED = {"audit", "coverage"}
 # GITHUB_TOKEN が有効にした自動マージで、merge した人になる名前。
 BOT = "github-actions[bot]"
 # --after-pr で merge を待つ間隔（秒）と回数。
@@ -116,10 +131,10 @@ def ensure(repo: str, base: str) -> int:
     for workflow, paths in CHECKS.items():
         try:
             runs = branch_runs(repo, base, workflow)
-            if any(run["head_sha"] == head for run in runs):
+            # 止められた実行は何も確かめていないので、あるとは数えない。
+            if any(run["head_sha"] == head and run.get("conclusion") != "cancelled" for run in runs):
                 print(f"{workflow}: {base} の先頭（{head[:7]}）に実行がある。")
                 continue
-            # 止められた実行は何も確かめていないので、比べる相手にしない。
             before = next((run["head_sha"] for run in runs if run.get("conclusion") != "cancelled"), None)
             if paths and before and not touched(repo, before, head, paths):
                 print(f"{workflow}: 前の実行（{before[:7]}）から、見るものが変わっていない。")
@@ -143,6 +158,14 @@ def merged_numbers(messages: list[str]) -> list[int]:
     return numbers
 
 
+def was_red(repo: str, run: dict) -> bool:
+    """終わった実行が、知らせる検査で落ちていたか。audit だけの失敗は赤と数えない（数えると、直すまでほかの壊れを知らせない）。"""
+    if run["conclusion"] == "success":
+        return False
+    jobs = gh_api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100").get("jobs") or []
+    return any(job.get("conclusion") == "failure" and job["name"] not in NOT_RED for job in jobs)
+
+
 def report(repo: str, base: str, workflow: str, run_id: int) -> int:
     """落ちた実行の前に終わった実行が緑なら、そのあいだに入った PR にコメントを書く。"""
     try:
@@ -156,28 +179,34 @@ def report(repo: str, base: str, workflow: str, run_id: int) -> int:
             print("比べる前の実行がない。知らせない。")
             return OK
         before = older[0]
-        if before["conclusion"] == "failure":
+        if was_red(repo, before):
             print(f"前の実行（{before['html_url']}）も落ちている。もう知らせてあるので書かない。")
             return OK
         compared = gh_api(f"repos/{repo}/compare/{before['head_sha']}...{run['head_sha']}")
         messages = [c["commit"]["message"] for c in reversed(compared.get("commits") or [])]
-        numbers = merged_numbers(messages)[:REPORT_MAX]
+        found = merged_numbers(messages)
+        numbers = found[:REPORT_MAX]
         if not numbers:
             print("緑だった所からのあいだに入った PR がない（外の理由かもしれない）。知らせない。")
             return OK
-        listed = "、".join(f"#{n}" for n in numbers)
+        listed = "、".join(f"#{n}" for n in found)
         body = (
             f"{base} の検査（{run['name']}）が赤くなりました：{run['html_url']}\n\n"
-            f"最後に緑だったのは `{before['head_sha'][:7]}` で、そのあとに入ったのは {listed} です。"
+            f"その前に確かめて緑だったのは `{before['head_sha'][:7]}` で、そのあとに入ったのは {listed} です。"
             "原因と決まったわけではありません。自分の変更が原因なら、ほかの作業より先に直しの PR を出してください。"
         )
-        for number in numbers:
-            gh_api(f"repos/{repo}/issues/{number}/comments", "-X", "POST", "-f", f"body={body}")
-            print(f"#{number} に知らせた。")
     except GitHubError as e:
         print(f"知らせられない: {e}", file=sys.stderr)
         return ERROR_GITHUB
-    return OK
+    code = OK
+    for number in numbers:
+        try:
+            gh_api(f"repos/{repo}/issues/{number}/comments", "-X", "POST", "-f", f"body={body}")
+            print(f"#{number} に知らせた。")
+        except GitHubError as e:
+            print(f"#{number} に知らせられない: {e}", file=sys.stderr)
+            code = ERROR_GITHUB
+    return code
 
 
 def main(argv: list[str]) -> int:

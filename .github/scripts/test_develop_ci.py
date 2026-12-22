@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import re
 import unittest
+from pathlib import Path
 
 import develop_ci
 from develop_ci import ERROR_GITHUB, ERROR_USAGE, OK, GitHubError, main, merged_numbers
@@ -82,6 +84,20 @@ class Ensure(Fake):
         self.assertEqual(self.ensure(), OK)
         self.assertEqual(self.started(), ["a11y-browser.yml"])
 
+    def test_a_cancelled_run_on_the_head_does_not_count(self):
+        self.runs("ci.yml", run(HEAD, conclusion="cancelled"), run("old", conclusion="success"))
+        self.runs("a11y-browser.yml", run(HEAD))
+        self.runs("wasm-size.yml", run(HEAD, conclusion=None))
+        self.assertEqual(self.ensure(), OK)
+        self.assertEqual(self.started(), ["ci.yml"])
+
+    def test_paths_are_the_same_as_the_push_paths(self):
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        for workflow, paths in develop_ci.CHECKS.items():
+            push = (workflows / workflow).read_text(encoding="utf-8").split("\n  push:\n")[1].split("\n\n")[0]
+            listed = {p.removesuffix("**") for p in re.findall(r"^      - (\S+)$", push, re.M)}
+            self.assertEqual(listed, set(paths or ()), workflow)
+
     def test_a_moved_file_and_a_cut_list_count_as_a_change(self):
         for files in (
             [{"filename": "docs/a.md", "previous_filename": "crates/deck-web/a.md"}],
@@ -148,8 +164,31 @@ class Report(Fake):
         self.assertEqual([number for number, _ in self.comments()], ["4", "3"])
         self.assertIn("#4、#3", self.comments()[0][1])
 
+    def jobs(self, **results):
+        self.answers["/runs/8/jobs"] = {"jobs": [{"name": n.replace("_", "-"), "conclusion": c} for n, c in results.items()]}
+
+    def test_a_red_audit_does_not_hide_a_new_break(self):
+        self.jobs(audit="failure", coverage="failure", format="success", test="success")
+        self.answers["/compare/red..."] = {"commits": [{"commit": {"message": "feat: b (#4)"}}]}
+        self.assertEqual(self.report(run("red", id=8, run_number=8, conclusion="failure")), OK)
+        self.assertEqual([number for number, _ in self.comments()], ["4"])
+
+    def test_one_failed_comment_does_not_stop_the_rest(self):
+        inner = develop_ci.gh_api
+
+        def fails_on_4(path, *extra):
+            if path.endswith("/issues/4/comments"):
+                raise GitHubError("書けない")
+            return inner(path, *extra)
+
+        develop_ci.gh_api = fails_on_4
+        self.answers["/compare/green..."] = {"commits": [{"commit": {"message": m}} for m in ("a (#3)", "b (#4)")]}
+        self.assertEqual(self.report(run("green", run_number=7, conclusion="success")), ERROR_GITHUB)
+        self.assertEqual([number for number, _ in self.comments()], ["3"])
+
     def test_says_nothing_when_it_was_already_red(self):
-        older = [run("red", run_number=8, conclusion="failure"), run("green", run_number=7, conclusion="success")]
+        self.jobs(audit="success", test="failure")
+        older = [run("red", id=8, run_number=8, conclusion="failure"), run("green", run_number=7, conclusion="success")]
         self.assertEqual(self.report(*older), OK)
         self.assertEqual(self.comments(), [])
 
