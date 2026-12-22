@@ -330,6 +330,7 @@ impl Service {
                 screen
                     .hits(text)
                     .into_iter()
+                    .chain(screen.titles(text))
                     .map(move |hit| format!("{name} に{hit}"))
             })
             .collect();
@@ -399,6 +400,33 @@ impl Service {
                 body: text.body,
             }),
         })
+    }
+
+    /// 利用者が直した文に、ほかの企画の作業などの題が新しく入っていないか。直していないところは、頼まれた
+    /// ときに見てある。そのあとで同じ題の Track などができても、許可した報告は作る。
+    pub(super) fn check_edited_report(
+        &self,
+        shown: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<(), ApiError> {
+        let reports = self.deck_reports()?;
+        let state = lock(&self.inner).store.state()?;
+        let screen = Screen::new(reports, &state, &boilerplate());
+        let before = match serde_json::from_str(shown) {
+            Ok(DotWrite::ReportDeckIssue { title, body, .. }) => format!("{title}\n{body}"),
+            _ => String::new(),
+        };
+        let before = screen.titles(&before);
+        let added: Vec<String> = screen
+            .titles(&format!("{title}\n{body}"))
+            .into_iter()
+            .filter(|title| !before.contains(title))
+            .collect();
+        match added.is_empty() {
+            true => Ok(()),
+            false => Err(refused(&added)),
+        }
     }
 
     /// 許可された報告を Issue にする。利用者が直した文と、承認を待つ間に増えた企画の名前を、ここでもう一度

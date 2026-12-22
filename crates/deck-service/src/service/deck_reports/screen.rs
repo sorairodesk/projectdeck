@@ -29,7 +29,7 @@ use super::DeckReports;
 /// この長さより短い名前は、ふつうの言葉と区別できないので見ない（英数字だけの名前、そのほか）。
 const MIN_ASCII: usize = 3;
 const MIN_OTHER: usize = 2;
-/// 区切りを抜いて比べる（`Basket Star` と `basket-star`）のは、この長さから。
+/// 区切りを抜いて比べる（`Hidden Tool` と `hidden-tool`）のは、この長さから。
 const MIN_COMPACT: usize = 6;
 /// 企画の名前を区切った1つを、それだけで名前とみなす長さ（英数字だけの語、そのほか）。
 const MIN_PART_ASCII: usize = 5;
@@ -90,14 +90,125 @@ const PLAIN_WORDS: [&str; 46] = [
     "worktree",
 ];
 
+/// 端末の名前が、この語と型の番号だけでできていれば（`MacBook Air`・`iPhone 15 Pro`）、製品の名前で、手元の
+/// PC の名前とはみなさない。
+const DEVICE_WORDS: [&str; 48] = [
+    "air",
+    "android",
+    "apple",
+    "aquos",
+    "chromebook",
+    "desktop",
+    "galaxy",
+    "google",
+    "imac",
+    "ios",
+    "ipad",
+    "iphone",
+    "laptop",
+    "linux",
+    "mac",
+    "macbook",
+    "macos",
+    "max",
+    "mini",
+    "neo",
+    "notebook",
+    "notepc",
+    "pc",
+    "phone",
+    "pi",
+    "pixel",
+    "plus",
+    "pro",
+    "raspberry",
+    "raspberrypi",
+    "se",
+    "smartphone",
+    "studio",
+    "surface",
+    "tablet",
+    "thinkpad",
+    "ubuntu",
+    "ultra",
+    "watch",
+    "windows",
+    "wsl",
+    "xperia",
+    "スマホ",
+    "スマートフォン",
+    "タブレット",
+    "デスクトップ",
+    "ノートpc",
+    "パソコン",
+];
+
 /// 企画や端末の名前がこれと同じなら、断らずに、承認の問いで利用者に示す（ふつうの言葉として出ることが多い）。
-const DOUBTFUL_WORDS: [&str; 49] = [
-    "alert", "alerts", "archive", "article", "blog", "board", "books", "build", "calendar", "chat",
-    "data", "design", "desktop", "dev", "editor", "game", "games", "general", "library", "log",
-    "logs", "memo", "mobile", "model", "models", "news", "note", "office", "plan", "plans",
-    "portal", "queue", "random", "release", "report", "reports", "research", "review", "search",
-    "session", "sessions", "settings", "status", "study", "task", "tasks", "thread", "tools",
+const DOUBTFUL_WORDS: [&str; 64] = [
+    "alert",
+    "alerts",
+    "archive",
+    "article",
+    "blog",
+    "board",
+    "books",
+    "build",
+    "calendar",
+    "chat",
+    "data",
+    "design",
+    "desktop",
+    "dev",
+    "editor",
+    "game",
+    "games",
+    "general",
+    "image",
+    "images",
+    "library",
+    "log",
+    "logs",
+    "memo",
+    "mobile",
+    "model",
+    "models",
+    "news",
+    "note",
+    "notification",
+    "notifications",
+    "office",
+    "plan",
+    "plans",
+    "portal",
+    "queue",
+    "random",
+    "release",
+    "report",
+    "reports",
+    "research",
+    "review",
+    "schedule",
+    "search",
+    "session",
+    "sessions",
+    "settings",
+    "status",
+    "study",
+    "task",
+    "tasks",
+    "terminal",
+    "thread",
+    "tools",
+    "voice",
     "wiki",
+    "お知らせ",
+    "エディタ",
+    "カレンダー",
+    "スケジュール",
+    "ターミナル",
+    "ダッシュボード",
+    "チャット",
+    "開発環境",
 ];
 /// 企画の名前が英数字だけでなく、この文字数までなら、同じくふつうの言葉かもしれない（「作業」「検索」）。
 const DOUBTFUL_OTHER: usize = 3;
@@ -137,29 +248,32 @@ const ROUTE_HEADS: [&str; 6] = ["v1", "v2", "v3", "web", "mcp", "mcp-duet"];
 
 /// 鍵や会話の ID の頭。続きに数字を含む10文字以上があれば当てる（[`crate::redact`] の表より広く、ここだけで
 /// 使う。伏字に使うと、ふつうの文まで伏せるため）。
-const TOKEN_HEADS: [&str; 16] = [
+const TOKEN_HEADS: [&str; 17] = [
     "sk-", "sk_", "pk_", "rk_", "xapp-", "xox", "aiza", "glpat-", "npm_", "hf_", "ya29.",
-    "session_", "cse_", "cmsg_", "toolu_", "pda_",
+    "session_", "cse_", "cmsg_", "toolu_", "pda_", "bearer ",
 ];
 const TOKEN_MIN: usize = 10;
 /// `名前=値`・`名前: 値` の形の秘密の名前。
-const SECRET_NAMES: [&str; 9] = [
-    "password",
-    "passwd",
-    "secret",
-    "token",
-    "api_key",
+const SECRET_NAMES: [&str; 11] = [
+    "access_key",
     "api-key",
+    "api_key",
     "apikey",
+    "passwd",
+    "password",
+    "secret",
+    "secret_access_key",
+    "token",
     "パスワード",
     "合言葉",
 ];
 const SECRET_MIN: usize = 6;
 
 /// `https://` を付けない URL とみなす、名前の終わり。
-const DOMAIN_ENDS: [&str; 19] = [
-    "ai", "app", "cloud", "com", "dev", "edu", "gov", "info", "io", "jp", "me", "net", "org",
-    "page", "site", "tech", "tv", "us", "xyz",
+const DOMAIN_ENDS: [&str; 31] = [
+    "ai", "app", "be", "cloud", "cn", "co", "com", "de", "dev", "edu", "eu", "fr", "gg", "gov",
+    "in", "info", "io", "jp", "kr", "ly", "me", "net", "org", "page", "site", "so", "tech", "tv",
+    "uk", "us", "xyz",
 ];
 
 /// 分けて書いた濁点・半濁点（macOS のファイル名の形）を、1文字にまとめる。
@@ -210,6 +324,20 @@ pub(super) fn compact(text: &str) -> String {
         .collect()
 }
 
+/// 製品の名前と型の番号（`15`・`s24`・`m3`）だけの、端末の名前か。
+fn is_product(folded: &str) -> bool {
+    let mut words = folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .peekable();
+    words.peek().is_some()
+        && words.all(|word| {
+            let name = word.trim_end_matches(|c: char| c.is_ascii_digit());
+            DEVICE_WORDS.contains(&name)
+                || (name.len() <= 1 && name.is_ascii() && name.len() < word.len())
+        })
+}
+
 /// 公開の場所に書かない言葉1つ。
 #[derive(Debug, Clone)]
 struct Word {
@@ -220,6 +348,8 @@ struct Word {
     compact: String,
     /// ふつうの言葉かもしれない。断らずに、承認の問いで示す。
     doubtful: bool,
+    /// 作業や Track の題。あとから同じものができやすいので、頼まれたときと、利用者が直したときだけ見る。
+    title: bool,
 }
 
 /// 公開の場所に書かない言葉。
@@ -237,13 +367,10 @@ impl PrivateWords {
             words.name(HOST, host);
         }
         // `ssh` の `利用者@ホスト` は、分けたそれぞれでも見る。
-        for part in config
-            .devices
-            .iter()
-            .filter_map(|d| d.ssh.as_deref())
-            .flat_map(|ssh| ssh.split(['@', ':']))
-        {
-            words.name("PC の名前か利用者の名前", part);
+        for ssh in config.devices.iter().filter_map(|d| d.ssh.as_deref()) {
+            let (user, host) = ssh.split_once('@').unwrap_or(("", ssh));
+            words.name("利用者の名前", user);
+            words.name(HOST, host.split(':').next().unwrap_or_default());
         }
         let folders = [&config.data_dir, &config.worktree_root]
             .into_iter()
@@ -293,7 +420,10 @@ impl PrivateWords {
         } else {
             MIN_OTHER
         };
-        if compact.chars().count() < min || PLAIN_WORDS.contains(&compact.as_str()) {
+        if compact.chars().count() < min
+            || PLAIN_WORDS.contains(&compact.as_str())
+            || (kind == HOST && is_product(&folded))
+        {
             return;
         }
         let ordinary = DOUBTFUL_WORDS.contains(&compact.as_str())
@@ -306,6 +436,7 @@ impl PrivateWords {
             folded,
             compact,
             doubtful: ordinary && DOUBTFUL_KINDS.contains(&kind),
+            title: false,
         });
     }
 
@@ -323,6 +454,7 @@ impl PrivateWords {
                 folded: folded(title.trim()),
                 compact,
                 doubtful: false,
+                title: true,
             });
         }
     }
@@ -447,12 +579,23 @@ impl Screen {
     }
 
     /// 書いてある言葉（種類と、その言葉）。Deck のリポジトリの名前は、その一部がほかの名前と同じでも数えない。
-    fn found(&self, text: &str, doubtful: bool) -> Vec<String> {
-        let folded = folded(text).replace(&self.own, " ");
+    fn found(&self, text: &str, wanted: impl Fn(&Word) -> bool) -> BTreeSet<String> {
+        let mut folded = folded(text);
+        let mut from = 0;
+        while let Some(at) = folded[from..].find(&self.own).map(|at| at + from) {
+            let end = at + self.own.len();
+            let more = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+            if folded[end..].starts_with(more) {
+                from = end;
+            } else {
+                folded.replace_range(at..end, " ");
+                from = at + 1;
+            }
+        }
         let compact = compact(&folded);
         self.words
             .iter()
-            .filter(|word| word.doubtful == doubtful && word.is_in(&folded, &compact))
+            .filter(|word| wanted(word) && word.is_in(&folded, &compact))
             // 道のりをそのまま返すと、画面に出す前に理由ごと落とされる（手元の道のりは画面に出さない）。
             .map(|word| match word.kind {
                 FOLDER => FOLDER.to_owned(),
@@ -463,16 +606,22 @@ impl Screen {
 
     /// ほかの企画などの名前かもしれない、ふつうの言葉。断らずに、承認の問いで利用者に示す。
     pub(super) fn doubtful(&self, text: &str) -> BTreeSet<String> {
-        self.found(text, true).into_iter().collect()
+        self.found(text, |word| word.doubtful && !word.title)
     }
 
-    /// 書いてはいけないもの（種類と、秘密でなければその言葉）。同じものは1つにまとめる。
+    /// ほかの企画の作業・Track・セッションの題の引き写し。
+    pub(super) fn titles(&self, text: &str) -> BTreeSet<String> {
+        self.found(text, |word| word.title)
+    }
+
+    /// 書いてはいけないもの（種類と、秘密でなければその言葉）。同じものは1つにまとめる。題は
+    /// [`Self::titles`] で別に見る。
     pub(super) fn hits(&self, text: &str) -> Vec<String> {
         let mut hits: Vec<String> = Vec::new();
         if let Some((_, found)) = crate::redact::redact(text) {
             hits.extend(found.kinds().map(|(kind, _)| kind.to_owned()));
         }
-        hits.extend(self.found(text, false));
+        hits.extend(self.found(text, |word| !word.doubtful && !word.title));
         let folded = folded(text);
         let shapes = [
             (has_invisible(text), "見えない文字"),
@@ -630,11 +779,13 @@ fn has_secret(folded: &str) -> bool {
                 return false;
             };
             let value = rest[1..].trim_start_matches(['"', '\'', ' ']);
+            let token = name.ends_with("token");
             let value = head(value, |c| {
                 c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '`')
             });
             // `token: missing` のような説明は当てない。
             value.len() >= SECRET_MIN
+                && !(token && value.chars().all(|c| c.is_ascii_digit()))
                 && (sign == '=' || value.contains(|c: char| c.is_ascii_digit()))
         })
     });
@@ -644,7 +795,13 @@ fn has_secret(folded: &str) -> bool {
 /// 承認する人に見えないまま公開される文字（幅のない文字、向きを変える文字、タグの文字）。絵文字の
 /// 見た目を選ぶ U+FE0F は除く。
 fn has_invisible(text: &str) -> bool {
+    let mut before = ' ';
     text.chars().any(|c| {
+        let last = std::mem::replace(&mut before, c);
+        // 家族などの絵文字は、U+200D でつないで1つにする。
+        if c == '\u{200d}' && matches!(last as u32, 0x2600..=0x27bf | 0xfe0f | 0x1f000..=0x1faff) {
+            return false;
+        }
         matches!(
             c as u32,
             0xad | 0x34f
@@ -654,9 +811,11 @@ fn has_invisible(text: &str) -> bool {
                 | 0x180b..=0x180e
                 | 0x200b..=0x200f
                 | 0x202a..=0x202e
+                | 0x2028..=0x2029
                 | 0x2060..=0x206f
                 | 0x2800
                 | 0x3164
+                | 0xfe00..=0xfe0e
                 | 0xfeff
                 | 0xffa0
                 | 0xfff9..=0xfffb
@@ -699,11 +858,8 @@ fn has_folder(folded: &str) -> bool {
     // 相対の道のり（`./a/b`）は除く。
     let rooted = folded.match_indices('/').any(|(at, _)| {
         let starts = !before(at).is_some_and(|c| {
-            c.is_alphanumeric()
-                || matches!(
-                    c,
-                    '/' | '#' | '.' | '-' | '_' | '}' | '>' | ']' | ')' | ':' | '*'
-                )
+            (c.is_alphanumeric() && !('ぁ'..='ん').contains(&c))
+                || matches!(c, '/' | '#' | '.' | '-' | '_' | '}' | '>' | ']' | ')' | '*')
         });
         let first = head(&folded[at + 1..], name);
         let second = folded[at + 1 + first.len()..]
@@ -758,14 +914,11 @@ fn has_address(folded: &str) -> bool {
     });
     let host = |suffix: &str| {
         folded.match_indices(suffix).any(|(at, _)| {
-            folded[..at]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric())
-                && !folded[at + suffix.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric())
+            let rest = &folded[at + suffix.len()..];
+            // `settings.local.json` はファイルの名前。
+            let more = rest.strip_prefix('.').unwrap_or(rest);
+            folded[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
+                && !more.starts_with(|c: char| c.is_ascii_alphanumeric())
         })
     };
     v4 || v6
@@ -792,18 +945,30 @@ fn has_mention(folded: &str) -> bool {
 
 fn mentions(text: &str) -> bool {
     text.lines().any(|line| {
-        let parts: Vec<&str> = line.split('`').collect();
-        let last = parts.len() - 1;
-        parts.iter().enumerate().any(|(index, part)| {
-            // 閉じていない最後の `` ` `` のあとは、囲みの外。
-            let code = index % 2 == 1 && index != last;
-            !code
-                && part.match_indices('@').any(|(at, _)| {
-                    let before = part[..at].chars().next_back();
-                    let after = part[at + 1..].chars().next();
-                    !before.is_some_and(|c| c.is_ascii_alphanumeric())
-                        && after.is_some_and(|c| c.is_ascii_alphanumeric())
-                })
+        let mut rest = line;
+        let mut outside = String::new();
+        // 囲みは、同じ数の `` ` `` で閉じる。閉じていなければ、囲みではない。
+        while let Some(at) = rest.find('`') {
+            let ticks = head(&rest[at..], |c| c == '`');
+            let after = &rest[at + ticks.len()..];
+            let mut from = 0;
+            let mut close = None;
+            while let Some(next) = after[from..].find('`').map(|next| next + from) {
+                let found = head(&after[next..], |c| c == '`').len();
+                if found == ticks.len() {
+                    close = Some(next + found);
+                    break;
+                }
+                from = next + found;
+            }
+            outside.push_str(&rest[..at]);
+            outside.push('`');
+            rest = &after[close.unwrap_or(0)..];
+        }
+        outside.push_str(rest);
+        outside.match_indices('@').any(|(at, _)| {
+            !outside[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
+                && outside[at + 1..].starts_with(|c: char| c.is_ascii_alphanumeric())
         })
     })
 }

@@ -18,8 +18,8 @@ const CONFIG: &str = r#"{
     "ntfy": {"topic": "deck-topic-x7"},
     "projects": [
         {"id": "p", "name": "P", "column": "todo", "repos": [{"owner": "o", "name": "r"}]},
-        {"id": "LAB-0001", "name": "Star Gripper（水中の研究）", "column": "todo",
-         "repos": [{"owner": "secret-lab", "name": "gripper-sim"}]}
+        {"id": "LAB-0001", "name": "Hidden Tool（ひみつの道具）", "column": "todo",
+         "repos": [{"owner": "hidden-org", "name": "parts-kit"}]}
     ]
 }"#;
 
@@ -46,16 +46,16 @@ async fn lab_harness_with(config: &str) -> (Harness, Router) {
         let mut works = h.works.lock().unwrap();
         let mut other = project();
         other.id = lab();
-        other.name = "Star Gripper（水中の研究）".into();
+        other.name = "Hidden Tool（ひみつの道具）".into();
         works.projects.push(other);
         let repo = RepoRef {
-            owner: "secret-lab".into(),
-            name: "gripper-sim".into(),
+            owner: "hidden-org".into(),
+            name: "parts-kit".into(),
         };
         let mut work = work_summary(9, Column::Todo);
         work.work.project = lab();
         work.work.repo = repo;
-        work.title = "触手の絡みつきを水槽で測り直す".into();
+        work.title = "ひみつの部品の長さを工場で測り直す".into();
         works.works.push(work);
         works.works[0].title = "判断待ちに答えると一覧の先頭に戻る".into();
         works.works[1].title = "看板のカードが Done のあとも残る".into();
@@ -135,7 +135,7 @@ async fn the_tool_appears_only_when_one_project_has_the_running_source() {
         );
     }
     let twice = CONFIG.replace(
-        r#"[{"owner": "secret-lab", "name": "gripper-sim"}]"#,
+        r#"[{"owner": "hidden-org", "name": "parts-kit"}]"#,
         r#"[{"owner": "o", "name": "r"}]"#,
     );
     let twice = FileConfig::parse(&twice).unwrap();
@@ -196,7 +196,7 @@ async fn another_projects_bot_opens_an_issue_after_the_user_reads_all_of_it() {
     ] {
         assert!(body.contains(part), "{part}\n{body}");
     }
-    for part in ["LAB-0001", "Gripper", "secret-lab", "fake-session"] {
+    for part in ["LAB-0001", "Hidden", "hidden-org", "fake-session"] {
         assert!(!body.contains(part), "{part}\n{body}");
     }
     let labels = h.github.state().labels.clone();
@@ -267,17 +267,14 @@ async fn private_things_are_refused_in_every_field() {
     let token = format!("ghp_{}", "a1".repeat(18));
     let key = "Zx9".repeat(12);
     for (text, why) in [
-        ("Star Gripper の看板で起きる", "企画の名前"),
-        ("star-gripper の看板で起きる", "企画の名前"),
-        ("水中の研究の看板で起きる", "企画の名前"),
+        ("Hidden Tool の看板で起きる", "企画の名前"),
+        ("hidden-tool の看板で起きる", "企画の名前"),
+        ("ひみつの道具の看板で起きる", "企画の名前"),
         ("LAB-0001 の看板で起きる", "企画の ID"),
-        ("gripper-sim の Issue が出ない", "リポジトリの名前"),
-        (
-            "Ｇｒｉｐｐｅｒ－ｓｉｍ の Issue が出ない",
-            "リポジトリの名前",
-        ),
-        ("secret-lab/x の Issue が出ない", "GitHub の持ち主"),
-        ("「触手の絡みつきを水槽で測り直す」が出ない", "作業の題"),
+        ("parts-kit の Issue が出ない", "リポジトリの名前"),
+        ("Ｐａｒｔｓ－ｋｉｔ の Issue が出ない", "リポジトリの名前"),
+        ("hidden-org/x の Issue が出ない", "GitHub の持ち主"),
+        ("「ひみつの部品の長さを工場で測り直す」が出ない", "作業の題"),
         ("thinkbox で開くと落ちる", "PC の名前"),
         ("taro の Mac で落ちる", "利用者の名前"),
         ("companyのフォルダが出る", "除く名前"),
@@ -316,11 +313,18 @@ async fn private_things_are_refused_in_every_field() {
         ("\\\\nas\\lab で落ちる", "フォルダの道のり"),
         ("Documents/draft.tex が出る", "フォルダの道のり"),
         ("2001:db8:1:2::5 につながらない", "IP アドレス"),
-        ("触手の絡みつきを水槽て\u{3099}測り直す", "作業の題"),
+        ("ひみつの部品の長さを工場て\u{3099}測り直す", "作業の題"),
         ("ta\u{200b}ro で起きる", "見えない文字"),
         ("普通の\u{202e}文\u{202c}", "見えない文字"),
         ("普通の文\u{e0061}\u{e0062}", "見えない文字"),
         ("\\`@octocat\\` に聞いた", "@名前"),
+        ("` @octocat ``", "@名前"),
+        ("保存先は/data2/lab/plan が出る", "フォルダの道のり"),
+        ("保存先：/data2/lab/plan が出る", "フォルダの道のり"),
+        ("discord.gg/abcd で聞いた", "URL"),
+        ("Authorization: Bearer abc123def456ghi789", "鍵の形"),
+        ("aws_secret_access_key = wJalrXUtnFEMI", "鍵の形"),
+        ("普通\u{fe01}の\u{2028}文", "見えない文字"),
         (key.as_str(), "長い英数字"),
     ] {
         for field in ["title", "happened", "expected", "screen", "steps"] {
@@ -352,6 +356,7 @@ async fn words_a_deck_bug_needs_are_not_refused() {
         "`std::fs::read` が失敗し、`session_withheld` が true になる",
         "/web/#/projects と /v2/state と /mcp/global を開く。/compact と /goal は使える",
         "看板/一覧/Track/Issue の並びと、macOS の ✔️ の印",
+        "`settings.local.json` と、token: 200000 と、`` a ` @b `` と、👨\u{200d}👩\u{200d}👧 の絵文字",
         "github.com/o/r/pull/3 と o/r#12 のあと、09:00:00 に起きる",
     ]
     .into_iter()
@@ -374,7 +379,7 @@ async fn text_edited_while_approving_is_checked_again() {
     let item = asked(&h, &sent(&app, report()).await).await;
     let preview = item.permission.as_ref().unwrap().input_preview.clone();
     let mut edited: Value = serde_json::from_str(&preview).unwrap();
-    edited["body"] = "gripper-sim で起きた".into();
+    edited["body"] = "parts-kit で起きた".into();
     let allow_edited = |edited: &Value| {
         AttentionAnswer::Allow(AllowAnswer {
             remember: false,
@@ -390,10 +395,7 @@ async fn text_edited_while_approving_is_checked_again() {
     for (field, value) in [
         ("op", json!("create_issue")),
         ("project", json!("LAB-0001")),
-        (
-            "repo",
-            json!({"owner": "secret-lab", "name": "gripper-sim"}),
-        ),
+        ("repo", json!({"owner": "hidden-org", "name": "parts-kit"})),
     ] {
         let mut changed: Value = serde_json::from_str(&preview).unwrap();
         changed[field] = value;
@@ -498,7 +500,7 @@ async fn incomplete_reports_are_refused() {
 async fn another_projects_report_never_goes_out_unseen_and_does_not_block_its_bot() {
     let (h, app) = lab_harness().await;
     all_auto(&h).await;
-    let secret = "「ほしふりの庭」の発売日を早める作業のカードで、題が途中で切れて出る。";
+    let secret = "「作品X」の発売日を早める作業のカードで、題が途中で切れて出る。";
     let reply = sent(
         &app,
         with(json!({"title": "カードの題が途中で切れる", "happened": secret})),
@@ -697,4 +699,82 @@ async fn an_older_version_cannot_take_a_waiting_report_for_an_ordinary_issue() {
     let preview = &item.permission.as_ref().unwrap().input_preview;
     let shown: Value = serde_json::from_str(preview).unwrap();
     assert_eq!(shown["op"], "report_deck_issue", "{shown}");
+}
+
+/// 型の付いた製品の名前の端末も、断らない。手元で付けた名前は断る。
+#[tokio::test]
+async fn product_names_with_a_model_do_not_stop_reports() {
+    for (id, name) in [
+        ("iphone-15-pro", "iPhone 15 Pro"),
+        ("macbook-air", "MacBook Air M3"),
+        ("mac-mini", "Mac mini"),
+        ("galaxy", "Galaxy S24"),
+        ("thinkpad", "ThinkPad"),
+        ("raspberry-pi", "Raspberry Pi 5"),
+        ("tablet", "タブレット"),
+        ("notepc", "ノートPC"),
+        ("phone", "スマホ"),
+    ] {
+        let device = format!(r#""devices": [{{"id": "{id}", "name": "{name}", "kind": "phone"}},"#);
+        let (h, app) = lab_harness_with(&CONFIG.replace(r#""devices": ["#, &device)).await;
+        let text = format!("{name} で開くと崩れる。{id} でも同じ");
+        let item = asked(&h, &sent(&app, with(json!({"happened": text}))).await).await;
+        let response = answer(&h, &item.id, allow(), "a").await;
+        assert!(response.status().is_success(), "{name}");
+    }
+    let device = r#""devices": [{"id": "taro-iphone", "name": "たろうの iPhone", "kind": "phone"},
+        {"id": "thinkpad-server", "name": "ThinkPad", "kind": "other"},"#;
+    let (_h, app) = lab_harness_with(&CONFIG.replace(r#""devices": ["#, device)).await;
+    for text in [
+        "taro-iphone で崩れる",
+        "たろうの iPhone で崩れる",
+        "thinkpad-server で崩れる",
+    ] {
+        let (is_error, reply) = send(&app, with(json!({"happened": text}))).await;
+        assert!(is_error && reply.contains("PC の名前"), "{text}: {reply}");
+    }
+}
+
+/// 頼んだあとで同じ題の Track ができても、許可した報告は作れる。利用者が直して新しく入れた題は断る。
+#[tokio::test]
+async fn a_title_made_after_the_report_does_not_stop_the_approval() {
+    let (h, app) = lab_harness().await;
+    let item = asked(&h, &sent(&app, report()).await).await;
+    let title = json!({"title": report()["title"]});
+    let (is_error, text) = tool(&app, LAB_DOT, "create_track", title).await;
+    assert!(!is_error, "{text}");
+    let preview = &item.permission.as_ref().unwrap().input_preview;
+    let edit = |body: &str| {
+        let mut edited: Value = serde_json::from_str(preview).unwrap();
+        edited["body"] = body.into();
+        AttentionAnswer::Allow(AllowAnswer {
+            remember: false,
+            edited_input: Some(edited.to_string()),
+            edited_risk: None,
+        })
+    };
+    let failed = answer(
+        &h,
+        &item.id,
+        edit("ひみつの部品の長さを工場で測り直す"),
+        "e",
+    )
+    .await;
+    assert!(!failed.status().is_success());
+    assert!(h.github.state().issues.is_empty());
+    let response = answer(&h, &item.id, edit("直した本文"), "a").await;
+    assert!(response.status().is_success(), "許可したのに作られない");
+}
+
+/// Deck のリポジトリの名前で始まる、別のリポジトリも見つける。
+#[tokio::test]
+async fn a_repository_that_extends_decks_own_name_is_private() {
+    let (h, app) = lab_harness().await;
+    h.works.lock().unwrap().projects[1].repos = vec![RepoRef {
+        owner: "o".into(),
+        name: "r-lab".into(),
+    }];
+    h.service.poll_works().unwrap();
+    let (is_error, reply) = send(&app, with(json!({"happened": "o/r-lab で起きる"}))).await;
+    assert!(is_error && reply.contains("リポジトリの名前"), "{reply}");
 }
