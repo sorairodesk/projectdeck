@@ -261,13 +261,21 @@ async fn only_an_approved_preview_starts() {
     )
     .await;
 
-    std::fs::write(place.dir.join(".deck/hooks.json"), "{").unwrap();
+    // 形が違うときの文に、書いてあった値の秘密を出さない。
+    let token = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+    let json = serde_json::json!({ "setup": format!("curl -H {token}") }).to_string();
+    std::fs::write(place.dir.join(".deck/hooks.json"), json).unwrap();
     assert_eq!(place.now().await.approval, PreviewApproval::Unreadable);
-    error(
+    let refused = error(
         place.h.post(PREVIEW_START_PATH, &place.request()).await,
         ApiErrorKind::Conflict,
     )
     .await;
+    assert!(
+        refused.message.contains("形が違う") && !refused.message.contains("a1B2c3D4"),
+        "{}",
+        refused.message
+    );
     assert_eq!(place.now().await.state, PreviewState::Stopped);
 }
 

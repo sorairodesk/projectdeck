@@ -145,6 +145,8 @@ struct Preview {
     /// プロセスのまとまりの番号（`sh` のプロセスの番号と同じ）。
     pgid: u32,
     log: PathBuf,
+    /// 実体のパス（登録の鍵）。
+    worktree: PathBuf,
     git_dir: PathBuf,
     limits: Limits,
     started: Instant,
@@ -215,6 +217,7 @@ impl Preview {
         }
         // sh が終わっても、まとまりに残った孫（npm が起こした node など）を止める。
         signal_group(self.pgid, Signal::KILL);
+        wait_gone(self.pgid, &self.worktree);
         remove_pid_file(&self.git_dir, self.pgid);
         self.note(&format!("終わり：{why}"));
         *lock(&self.state) = State::Ended(why);
@@ -315,6 +318,7 @@ pub fn start(worktree: &Path, data_dir: Option<&Path>, limits: Limits) -> Result
         port: slot.port,
         pgid,
         log,
+        worktree: key.clone(),
         git_dir,
         limits,
         started: now,
@@ -436,7 +440,7 @@ fn watch(preview: &Preview) {
             }
         }
         // 片付けと行き違いに始めると、worktree が外れたあとに残る。だれも止められなくなるので止める。
-        if !preview.git_dir.exists() {
+        if !preview.git_dir.exists() || !preview.worktree.is_dir() {
             preview.end(End::Error("worktree がなくなった".into()));
             return;
         }
@@ -570,15 +574,20 @@ fn stop_group(worktree: &Path, git_dir: &Path, pgid: u32) -> bool {
             thread::sleep(Duration::from_millis(50));
         }
         signal_group(pgid, Signal::KILL);
-        // 消える前に戻ると、始め直すときにポートがまだ開いて見える。
-        let deadline = Instant::now() + KILL_GRACE;
-        while group_inside(pgid, worktree) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
+        wait_gone(pgid, worktree);
         stopped = true;
     }
     remove_pid_file(git_dir, pgid);
     stopped
+}
+
+/// KILL を送ったまとまりが消えるまで待つ（長くて [`KILL_GRACE`]）。消える前に戻ると、始め直すときにポートが
+/// まだ開いて見える。
+fn wait_gone(pgid: u32, worktree: &Path) {
+    let deadline = Instant::now() + KILL_GRACE;
+    while group_inside(pgid, worktree) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// まとまり `pgid` のプロセスのどれかが、`worktree`（実体のパス）の中を作業フォルダにしているか
@@ -947,11 +956,36 @@ pub(crate) mod tests {
             &dir.path().join("repo"),
             &["worktree", "remove", "--force", path.to_str().unwrap()],
         );
-        assert!(wait_until(|| matches!(
-            state(&path),
-            Some(State::Ended(End::Error(_)))
-        )));
+        let gone = |path: &Path| matches!(state(path), Some(State::Ended(End::Error(_))));
+        assert!(wait_until(|| gone(&path)));
         assert!(!port_open(port));
+
+        // git を通さずにフォルダだけを消したとき。
+        let other = tempfile::tempdir().unwrap();
+        let (path, port) = worktree(other.path());
+        approve_preview(&path, FAKE_SERVER);
+        start(&path, None, Limits::default()).unwrap();
+        assert!(wait_until(|| state(&path) == Some(State::Ready)));
+        fs::remove_dir_all(&path).unwrap();
+        assert!(wait_until(|| gone(&path)));
+        assert!(!port_open(port));
+    }
+
+    /// 起こしたコマンドが先に終わり、TERM で終わらない孫が残る形でも、止めてすぐ始め直せる。
+    #[test]
+    fn it_can_be_started_again_right_after_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, port) = worktree(dir.path());
+        approve_preview(
+            &path,
+            r#"{"preview": "python3 -c 'import signal,sys,http.server as h; signal.signal(signal.SIGTERM, signal.SIG_IGN); x=bytearray(200000000); h.HTTPServer((\"127.0.0.1\", int(sys.argv[1])), h.SimpleHTTPRequestHandler).serve_forever()' \"$PORT\"; true"}"#,
+        );
+        for _ in 0..3 {
+            start(&path, None, Limits::default()).unwrap();
+            assert!(wait_until(|| state(&path) == Some(State::Ready)));
+            assert!(stop(&path));
+            assert!(!port_open(port) && !anything_inside(&path));
+        }
     }
 
     /// Deck を止めるときの停止は、このプロセスが始めたものだけ。次の版の Deck が同じ worktree で始めた
@@ -985,12 +1019,11 @@ pub(crate) mod tests {
             &path,
             r#"{"preview": "exec python3 -c 'import signal,sys,http.server as h; signal.signal(signal.SIGTERM, signal.SIG_IGN); h.HTTPServer((\"127.0.0.1\", int(sys.argv[1])), h.SimpleHTTPRequestHandler).serve_forever()' \"$PORT\""}"#,
         );
-        let short = Limits {
-            idle: Duration::from_millis(500),
-            start: Duration::from_secs(20),
-        };
-        start(&path, None, short).unwrap();
+        start(&path, None, Limits::default()).unwrap();
+        assert!(wait_until(|| state(&path) == Some(State::Ready)));
         // 時間切れで止め始める（TERM では終わらない）。
+        let first = Arc::clone(registry().get(&path).unwrap());
+        thread::spawn(move || first.end(End::Idle));
         assert!(wait_until(|| !is_live_now(&path)));
         assert!(port_open(port), "まだ動いている");
         let again = thread::spawn({

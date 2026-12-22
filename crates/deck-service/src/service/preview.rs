@@ -66,7 +66,8 @@ impl Service {
                     "作業の worktree の .deck/hooks.json に preview（dev server のコマンド）が書いてない",
                 ));
             }
-            Readiness::Unreadable(error) => return Err(conflict(error)),
+            // 形が違うときの文には、書いてあった値がそのまま入る。
+            Readiness::Unreadable(error) => return Err(conflict(crate::redact::redacted(&error))),
             Readiness::Unapproved => {
                 return Err(api_error(
                     ApiErrorKind::Forbidden,
@@ -75,7 +76,8 @@ impl Service {
                 ));
             }
         }
-        self.start_preview(&dir).map_err(conflict)?;
+        self.start_preview(&dir)
+            .map_err(|error| conflict(crate::redact::redacted(&error)))?;
         started.insert(dir.clone());
         lock(&self.previews.last).insert(track.clone(), dir);
         Ok(shown(track, &self.preview_dirs(track)?))
