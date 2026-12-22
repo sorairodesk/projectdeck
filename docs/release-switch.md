@@ -15,6 +15,7 @@
 - 利用者がつなぐ先は入口だけで、入口は版を変えても止めません。版は枠 a・b を交互に使い、このPCの中（loopback）だけで待ち受けます。
 - 入口は HTTP を解かず TCP のまま中継するので、`Host` のヘッダーや SSE はそのまま deck-service に届きます。中継先はこのPCの中に限ります。
 - 統括 bot・定期の取得・通知・マージキューは、同じ保存先に対して2つ同時に動くと二重に働くので、**全部の仕事をする版は常に1つ**です。そのため切り替えは「前の版を止める → 新しい版を立てる → 確かめる → 入口を向け直す」の順で、その間に来た接続は入口が待たせます（`hold_secs`、既定120秒）。手元の試験では止まっていた時間は1〜2秒でした。前の版が動かしている claude を終わらせるのに時間がかかると、そのぶん延びます（最長で停止60秒と起動確認60秒）。利用者からは少し遅い応答に見えるだけで、失敗にはなりません。
+- 同じ保存先で deck-service が2つ動かないように、`deck-service` は保存先を開く前に `<data_dir>/service.lock` の排他を取り、プロセスが終わるまで放しません。ほかの deck-service が持っていれば、30秒まで待ってから起動を断ります。前の版を止めたあとの切り替えには影響しません。
 - 前の版はファイルも設定も残すので、戻すのも同じ手順で数秒です。
 - 新しい版を本番で立てる前に、本番の保存先の写しで「待機の起動」（`deck-service --standby`。読むだけの要求に答える API と画面の配信だけで、裏方の処理も書き込みも動かさない）を確かめます。本番には触りません。
 - `switch` と `rollback` は同時に1つしか動かず（`DECK_HOME/.lock`）、前の版を止めてから入口を向け直すまでに失敗したり中断したりしたら、前の版を立て直します。Deck の中（deck-service が起こした claude など）から呼ぶと、前の版を止めた時点で自分も止まるので、別のユニット（`deck-switch-<時刻>`）として動かし直します。
@@ -31,7 +32,7 @@
 | `previous` | 1つ前の版の名前 |
 | `bin/deck-entry` | 入口のプログラム（入口を更新するときだけ置き換える） |
 | `bin/deckctl` | 定期のバックアップのユニットが呼ぶ deckctl（`deploy/deckctl` の写し） |
-| `releases/<版>/` | `bin/`（deck-service・deck-store-admin・deck-entry）、`site/web/`（画面）、`config.json`、`release.json`（版・`commit`・`repo`（`owner/name`）・作った時刻。マージキューは `repo` が同じリポジトリの件だけ、本番に入ったかを `commit` で見る。`repo` は `DECK_SOURCE_REPO` か origin の URL から読む） |
+| `releases/<版>/` | `bin/`（deck-service・deck-store-admin・deck-entry）、`site/web/`（画面）、`config.json`、`release.json`（版・`commit`・`repo`（`owner/name`）・作った時刻・`reads_store`（この版が読める保存先の版）。マージキューは `repo` が同じリポジトリの件だけ、本番に入ったかを `commit` で見る。`repo` は `DECK_SOURCE_REPO` か origin の URL から読む） |
 | `backups/` | 切り替えの直前に取った保存先の写し |
 | `backups/daily/` | 定期のバックアップ（`deckctl backup`）の写し。`DECK_BACKUP_DIR` で別の場所にできる |
 | `backups/.staging/` | 定期のバックアップが、保存先を `DECK_BACKUP_DIR` へ写す前に置く一時の置き場所 |
@@ -55,7 +56,7 @@ deploy/deckctl status
 
 - `preflight` は保存先の形が進むかも出します（例: `本番 v22 → この版で開いたあと v23`）。進む場合は [data-compat.md](data-compat.md) の決まりで、前の版でも読めるかが分かります。
 - `deck-service` は起動の前に危ない設定（トークンなしの loopback の外の待ち受け、だれでも書ける設定ファイルや `data_dir` など）を調べ、断るものがあれば起動しません。deckctl が作る版の設定は `bind` と `cloud_mcp.bind` を `127.0.0.1` の枠のポートにするので、トークンの有無では断られません（`api_token_file` は本番の設定のものをそのまま使い、そのファイルとフォルダの権限は調べます）。注意（`data_dir` の権限など）は `preflight` の記録と journal に出ます。本番の設定は、切り替えの前に `releases/<版>/bin/deck-service --check DECK_HOME/config.json` でも確かめられます。入口（deck-entry）の `listen` はこの検査の外なので、`deckctl preflight` と `deckctl switch` は、本番に手を入れる前に `entry.json` を読み、`target` が `api` の待ち受けに loopback の外（IPv4 の `127.0.0.0/8` と IPv6 の `::1` 以外。tailnet の `100.64.0.1` など）があるのに、版の設定の元（本番の設定か、`rollback` では戻す版が前に使った設定）に `api_token_file` がなければ止めます（`rollback` は急ぎで戻すためのものなので止めず、注意を出してそのまま戻します。deckctl は deck-service と同じ利用者で走らせます（版の設定は 0600 なので）。この変更より前に作った版の設定は 0644 のままなので、`chmod 600 DECK_HOME/config.json DECK_HOME/releases/*/config.json` で合わせます）。tailnet で待ち受けるなら本番の設定に `api_token_file` を書きます。`cloud` の待ち受けはクラウドの MCP が自分のトークンで守るので、この確かめの外です。版の設定（`releases/<版>/config.json` と `preflight` の写しの設定）は、ntfy の topic などの秘密が入ることがあるので、持ち主だけが読めるように作ります（0600。本番の設定がそれより狭ければ合わせます）。`preflight` の写しの `data` フォルダも 0700 で作ります。
-- `switch` は、新しい版が60秒以内に起動確認を通らなければ、新しい版を止めて前の版を立て直し、入口は向け直しません。
+- `switch` は、新しい版が60秒以内に起動確認を通らなければ、新しい版を止めて前の版を立て直し、入口は向け直しません。前の版が保存先を読めなくなっていれば、前の版は起こしません（[前の版が保存先を読めないとき](#前の版が保存先を読めないとき)）。
 - 起動確認は、`GET /v2/state` が JSON を返すこと、画面を配る版なら `GET /web/` が 200、クラウドの MCP の待ち受けがあれば `GET /mcp-cloud` が 405（POST だけを受ける）を返すことです。本番の設定に `api_token_file` があれば、そのトークンを送ります（`DECK_TOKEN_FILE` で別のファイルも渡せます）。
 
 ## 戻す
@@ -84,6 +85,51 @@ deploy/deckctl rollback
 
 写しから戻すと、写しのあとの書き込みは失われます。定期のバックアップ（`DECK_BACKUP_DIR`、既定 `DECK_HOME/backups/daily/`）の `deck-<時刻>.sqlite3` からも同じ手順で戻せます。
 
+### 前の版が保存先を読めないとき
+
+保存先には、読める最も古い版（`min_reader`）が書いてあります。bot を停止している間や、結果の分からない GitHub への書き込みが残っている間などは、停止の仕組みを知らない版（移行 V44 より前）に開かせないように、この値が 44 になります（理由の一覧と決め方は [data-compat.md](data-compat.md)）。前の版で開くと、停止中の bot が動き出したり、Issue が二重にできたりするためです。
+
+`deckctl` は、`rollback`、`switch`、自動の切り戻しのどれでも、版の `reads_store` と `min_reader` を2回比べます。
+
+1. 今の版を止める前。読めなければ、何も変えずに断ります。
+2. 今の版を止めたあと。その間に値が上がっていれば、戻す先を起こさず、止めた版をそのまま起こし直してから断ります。
+
+どちらも終了コードは 3 です。`deckctl status` も、前の版へ戻せないときは理由を出します。切り替えが途中で失敗し、前の版が保存先を読めなくなっていたときは、新しい版を起こし直します。起動確認を通り、入口と次に起動するユニットを向け直し、入口から答えたときだけ「新しい版で復旧した」と出します。起こし直した版が答えないときは、読めない版を代わりに起こすことはせず、通知します。
+
+`reads_store` のない版（この欄を書かない `deckctl` で置いた版）は、41 までしか読めないとみなします。移行 V44 を含む最初の版を前の `deckctl` で置いた場合も同じで、その版へ戻そうとすると、停止中などは断られます。戻す先にするなら、新しい `deckctl` で、同じ commit を別の名前で `install` し直します。
+
+**代償**：この間に新しい版が動かなくなっても、自動では前の版に戻りません。`deckctl auto` も戻さずに「前の版に戻せません」と通知します。
+
+手で直すときは、次の順に試します。
+
+1. 今の版が答えるなら、値を上げている理由をなくしてから `deckctl rollback` をやり直す。停止しているなら再開するか取り消し、残った保護を解除し、聞かれているテストの案に答える（停止の状態は `GET /v2/bot-control`）。戻した版には停止の仕組みがないので、戻すと bot は動きます。
+2. 今の版が答えないなら、`journalctl --user -u deck-service@<今の版>` で理由を調べ、直した版を `install` して `switch` する。
+3. どちらもできなければ、値が上がる前に取った写しから戻す（上の手順）。写しのあとの書き込みは失われます。写しのあとに bot が作った Issue や Track を保存先が覚えていないので、同じものがもう1度できることがあります。`min_reader` を手で書き換えて開かせることはしません。
+
+### 採用したテストの案の Issue が二重になることがある
+
+テストの案に「Track にする」と答え、Issue と Track ができたあとは、切り戻しを断りません。移行 V43 までの版は、答えてから7日以内に起動し直すと、同じ答えをもう1度処理します。このとき、利用者が Issue の本文から目印を消していると、Issue を作り直します。その版を再起動するだけでも起きる動きで、切り戻しで増えるものではありません。新しい版では、採用を終えた記録（`bot_test_ideas`）が残るので起きません。戻したあとに同じ題の Issue が2つあれば、新しいほうを閉じます。
+
+## bot の停止を最後まで進める設定（#773）
+
+bot を停止したとき、動いていた実行のプロセスが残っていないと確かめるには、実行ごとの cgroup（v2）が要ります。`deploy/systemd/deck-service@.service` の次の2行で使えるようになります。
+
+```ini
+Delegate=yes
+Environment=DECK_EXEC_CGROUP=1
+```
+
+この2行がないと、停止しても「停止済み」に進みません（停止の途中のまま、新しい着手だけが止まります）。ほかの動きは変わりません。
+
+- **入れる**：`~/.config/systemd/user/deck-service@.service` に2行を足し、`systemctl --user daemon-reload` したあと、次の版へ切り替えます。動いている版には効きません。`KillMode=mixed` は変えません。
+- **入れる前に確かめる**：カーネルが 5.14 以上、cgroup が v2 だけの構成（`/sys/fs/cgroup/cgroup.controllers` がある）。
+- **入れたあとに確かめる**：`systemctl --user show -p Delegate deck-service@<版>` が `yes`、journal に「実行ごとの cgroup を使う」と出ている、作業を1つ動かすと `systemctl --user status deck-service@<版>` に `deck-exec-…/e-…` が出て、終えると `e-…` が消える。
+- **使えないとき**：2行があっても条件に合わなければ、サービスは今まで通り動き、理由を journal と停止の状態に出します。版を戻す必要はありません。
+- **戻す**：2行を外し、`systemctl --user daemon-reload` して、次の版へ切り替えます。
+- 2行のないまま同じ版を再起動すると、再起動の前の実行が残っていないことを確かめられず、次の停止が停止済みにならないことがあります。別の版への切り替えなら、前のユニットの cgroup が空になったことで確かめます。
+
+停止済みの表示が何を確かめたものかは [github.md](github.md#停止済みが言えること) にあります。
+
 ## 定期のバックアップ
 
 切り替えの前と移行の前の写しだけでは、ディスクの故障や誤操作に備えられません。1日1回、サービスを止めずに次を行います（`deckctl backup`）。
@@ -111,6 +157,7 @@ deploy/deckctl rollback
 | `backups/` | 写さない | 移行の前の写しの置き場所 |
 | `agent-check/` | 写さない | `deck-service --agent-check` の使い捨ての作業フォルダ |
 | `claude-account-limits.json` | 写さない | Claude のアカウントの枠切れの記録。なくしても次の枠切れで書き直す |
+| `service.lock` | 写さない | 同じ保存先で動く deck-service を1つにする排他。中身はない |
 | `integrity-backups/` | 写さない | 整合性の監査で直す前に取った保存先の写し（新しい3つだけ残す）。写しそのもの |
 
 表にない名前が `data_dir` にあると、`backup-files` が「知らない名前なので写していない」と出します。サービスに新しいデータの置き場所を足したら、`crates/deck-store/src/data_files.rs` の表にも足します。足し忘れは deck-service のテスト（`tests/data_files.rs`）が、`data_dir.join(…)` の名前を拾って落とします。写すもの（`attachments/` など）が `data_dir` の直下で symlink（別のディスクを指す、など）なら、写さずに「symlink なので写していない」と出すので、指す先は別に守ります。その下の symlink は、指す先をたどらず symlink のまま写します。
@@ -221,7 +268,7 @@ $B/releases/<今の版>/bin/deck-store-admin prune $B/backups 10
 4. `preflight`。そのうえで、新しい版で開いたあとの保存先の写しを、今の版の `deck-store-admin drill` で開けるかを確かめる。開けなければ「古い版で読めない形の変更」なので、切り替えずに止めて知らせる（手で切り替える。docs/data-compat.md）。続けて、新しい版で小さなエージェントを1つ動かす（下の「エージェントで確かめる」）。通らなければ切り替えない。
 5. （ドレインを使えない版では）確かめている間に作業が始まっていれば、次の回に回す。
 6. 切り替えのロックが空くのを待つ。作業中のセッションがあれば今の版をドレインに入れ、ターンが終わるのを待ってから `switch --no-drain`（上限を過ぎたら見送る。上の「ターンの切れ目で切り替える」）。新しい版が起動確認を通らなければ、`switch` が前の版に戻す。ビルド・確かめ・切り替えの失敗は、同じ commit で3回まで試し（一時の失敗のため）、そのあとは止めて知らせる。失敗のあと入口が答えなければ「本番が答えていません」と知らせる。
-7. `DECK_AUTO_SETTLE`（既定 30）秒待ってから、入口で60秒まで確かめ直し、そのあと切り替えた版の環境で小さなエージェントを1つ動かす。どちらかが通らなければ `rollback`。
+7. `DECK_AUTO_SETTLE`（既定 30）秒待ってから、入口で60秒まで確かめ直し、そのあと切り替えた版の環境で小さなエージェントを1つ動かす。どちらかが通らなければ `rollback`。前の版が保存先を読めなければ戻さずに知らせる（「前の版が保存先を読めないとき」）。
 8. 成功したら、`DECK_HOME/bin/deckctl` を新しい版の `deploy/deckctl` にそろえる。
 
 結果は本番の設定の `ntfy` で知らせ、journal にも出します。版ごとの記録は `DECK_HOME/auto/<版>.log`、最後の結果は `DECK_HOME/auto/auto.json` です。失敗した commit（`failed`）と、形の変更で止めた commit（`blocked`）は試し直しません。直した commit が main に入れば、その commit で試します。同じ commit を試し直すときは `deckctl auto --retry` です。

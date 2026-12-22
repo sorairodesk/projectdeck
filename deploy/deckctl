@@ -22,7 +22,7 @@
 #   active.json             今の版と中継先。入口が接続ごとに読む
 #   previous                1つ前の版の名前
 #   releases/<版>/          bin/（deck-service・deck-store-admin・deck-entry）、site/web/、config.json、
-#                           release.json（版・commit・repo・作った時刻）
+#                           release.json（版・commit・repo・作った時刻・読める保存先の版）
 #   backups/                切り替えの直前に取った保存先の写し
 #   backups/daily/          deckctl backup の写し（DECK_BACKUP_DIR で変えられる）
 #   backups/.staging/       deckctl backup が保存先を DECK_BACKUP_DIR へ写す前に置く一時の置き場所
@@ -239,6 +239,57 @@ print(f"v{version}" + (f"（v{floor[0]} 以降の版で読める）" if floor el
 PY
 }
 
+# 保存先を読める最も古い版（番号だけ）。保存先がまだなければ 0。印の表（deck_compat）がない保存先は、今の版で
+# しか読めない。読めなければ 0 以外で終わる。
+store_floor() { # <保存先>
+    [ -f "$1" ] || { echo 0; return 0; }
+    python3 -I - "$1" 2>/dev/null <<'PY'
+import pathlib, sqlite3, sys
+db = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+floor = None
+if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deck_compat'").fetchone():
+    floor = db.execute("SELECT min_reader FROM deck_compat WHERE id = 1").fetchone()
+print(int((floor or db.execute("PRAGMA user_version").fetchone())[0]))
+PY
+}
+
+# その版が読める保存先の版。版を置くとき（install）に書く。書いていない版は、書くようになる前の版とみなす。
+UNRECORDED_READS=41
+release_reads() { # <版>
+    python3 -I - "$(release_dir "$1")/release.json" "$UNRECORDED_READS" <<'PY'
+import json, sys
+try:
+    reads = json.load(open(sys.argv[1])).get("reads_store")
+except (OSError, ValueError, AttributeError):
+    reads = None
+print(reads if type(reads) is int else sys.argv[2])
+PY
+}
+
+# 版が保存先を読めるか。読めなければ、理由を STORE_REFUSAL に入れて 1 を返す（確かめられないときも同じ）。
+STORE_REFUSAL=""
+STORE_FLOOR=""
+store_readable_by() { # <版> <保存先>
+    local reads
+    STORE_FLOOR=""
+    STORE_FLOOR="$(store_floor "$2")" || {
+        STORE_REFUSAL="保存先を読める版を確かめられない: $2"
+        return 1
+    }
+    reads="$(release_reads "$1")"
+    ((STORE_FLOOR > reads)) || return 0
+    STORE_REFUSAL="保存先は v$STORE_FLOOR 以降の版でしか読めないが、$1 が読めるのは v$reads まで"
+    return 1
+}
+
+# 戻す先が保存先を読めないので切り替えなかったときの終わり方（deckctl auto が見分ける）。
+EXIT_UNREADABLE=3
+refuse_unreadable() { # <文>
+    printf 'deckctl: %s\n' "$1" >&2
+    printf 'deckctl: 読めない間の決まりと直し方は docs/release-switch.md の「前の版が保存先を読めないとき」\n' >&2
+    exit "$EXIT_UNREADABLE"
+}
+
 active_field() {
     local file="$DECK_HOME/active.json"
     [ -f "$file" ] || return 0
@@ -253,7 +304,7 @@ active_target() { # <名前>  今の版の中継先（host:port）。PROXY の�
 # <PROXY の行: 1 か 0> が 1 なら、api の中継先を proxy_targets に書き、入口に中継の初めに PROXY の行を
 # 送らせる（#148。check_entry_tailscale）。cloud へは送らない。
 write_active() { # <版> <枠> <API のポート> <クラウドのポート> <前の版> <PROXY の行: 1 か 0>
-    python3 -I - "$DECK_HOME/active.json" "$@" <<'PY'
+    if ! python3 -I - "$DECK_HOME/active.json" "$@" <<'PY'
 import datetime, json, os, sys
 out, version, slot, api, cloud, previous, proxy = sys.argv[1:]
 targets = {"api": f"127.0.0.1:{api}", "cloud": f"127.0.0.1:{cloud}"}
@@ -274,6 +325,7 @@ with open(tmp, "w") as f:
     f.write("\n")
 os.replace(tmp, out)  # 入口が書きかけを読まないよう、置き換えで書く
 PY
+    then return 1; fi
     if [ -n "$5" ]; then
         printf '%s\n' "$5" >"$DECK_HOME/previous.tmp"
         mv "$DECK_HOME/previous.tmp" "$DECK_HOME/previous"
@@ -364,13 +416,16 @@ cmd_install() {
     cp "$target/release/deck-service" "$target/release/deck-store-admin" \
         "$target/release/deck-entry" "$work/bin/"
     "$source/crates/deck-web/build.sh" "$work/site/web"
+    # この版が読める保存先の版。戻す前に、保存先の側の印（min_reader）と比べる。
+    local reads
+    reads="$("$work/bin/deck-service" --features | sed -n 's/^store-v\([0-9][0-9]*\)$/\1/p')" || reads=""
     # repo（owner/name）は、マージキューが「本番に入った」を見るリポジトリを決める。
     # DECK_SOURCE_REPO があればそれを、なければ origin の URL（GitHub の形）から読む。
     python3 -I - "$work/release.json" "$version" \
         "$(git -C "$source" rev-parse HEAD 2>/dev/null || true)" \
-        "${DECK_SOURCE_REPO:-$(git -C "$source" remote get-url origin 2>/dev/null || true)}" <<'PY'
+        "${DECK_SOURCE_REPO:-$(git -C "$source" remote get-url origin 2>/dev/null || true)}" "$reads" <<'PY'
 import datetime, json, re, sys
-out, version, commit, origin = sys.argv[1:]
+out, version, commit, origin, reads = sys.argv[1:]
 
 def repo_of(url):
     # owner/name、git@github.com:owner/name.git、https://github.com/owner/name(.git)、
@@ -379,12 +434,15 @@ def repo_of(url):
     m = re.fullmatch(r"(?:[^/:@]+@[^:/]+:|[a-z+]+://(?:[^@/]+@)?[^/]+/)?([^/:\s]+)/([^/\s]+?)(?:\.git)?/?", url)
     return f"{m.group(1)}/{m.group(2)}" if m else None
 
-json.dump({
+release = {
     "version": version,
     "commit": commit or None,
     "repo": repo_of(origin),
     "built_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-}, open(out, "w"), indent=2)
+}
+if reads:
+    release["reads_store"] = int(reads)
+json.dump(release, open(out, "w"), indent=2)
 PY
     mv "$work" "$dest"
     say "置いた: $dest"
@@ -474,31 +532,98 @@ take_lock() {
     flock -n 9 || die "ほかの deckctl が切り替えかバックアップをしている"
 }
 
-# 前の版を止めてから入口を向け直すまでに失敗・中断したら、前の版を立て直す。
+# 前の版を止めてから入口を向け直すまでに失敗・中断したら、前の版を立て直す。前の版が保存先を読めなくなって
+# いれば、読める新しい版で復旧する。
 SWITCH_STOPPED=""
 SWITCH_NEW=""
+SWITCH_DB=""
+# 前の版を止めたときの、保存先を読める最も古い版。前の版はこれで動いていたので、ここまでは読める。
+SWITCH_FLOOR=""
+# 新しい版の枠・ポート・PROXY の行（write_active に渡す）。
+SWITCH_PLACE=()
 recover() {
     local status=$?
     trap - EXIT INT TERM HUP
     if [ -n "$SWITCH_NEW" ]; then
         say "切り替えが途中で終わったので、元に戻す"
         ctl stop "deck-service@$SWITCH_NEW.service" || true
-        if [ -n "$SWITCH_STOPPED" ]; then
-            ctl start "deck-service@$SWITCH_STOPPED.service" || true
-            local cur_cloud=""
-            cur_cloud="$(cloud_target "$(release_dir "$SWITCH_STOPPED")/config.json" "$(active_target cloud | cut -d: -f2)")"
-            if wait_healthy "$(active_target api)" "$cur_cloud" "$(has_web "$SWITCH_STOPPED")"; then
-                say "$SWITCH_STOPPED に戻った（入口は向け直していない）"
-            else
-                say "$SWITCH_STOPPED も起動確認を通らない。保存先の形が変わっていれば、写しから戻す（docs/release-switch.md）"
-            fi
-        else
+        if [ -z "$SWITCH_STOPPED" ]; then
             say "前の版は入口の外にあるので、手で起こし直す（docs/release-switch.md の最初の移行）"
+        elif store_readable_by "$SWITCH_STOPPED" "$SWITCH_DB" ||
+            { [ -n "$STORE_FLOOR" ] && [ -n "$SWITCH_FLOOR" ] && ((STORE_FLOOR <= SWITCH_FLOOR)); }; then
+            restart_stopped || say "$SWITCH_STOPPED も起動確認を通らない。保存先の形が変わっていれば、写しから戻す（docs/release-switch.md）"
+        else
+            recover_with_new
         fi
     fi
     # 前の版を止められずに残ったときも、入ったドレインを解く（起こし直した版には何もしない）。
     if [ -n "$DRAIN_STARTED" ]; then auto_drain stop || true; fi
     exit "$((status == 0 ? 1 : status))"
+}
+
+# 止めた版を、元の枠と設定のまま起こし直す（入口は向け直していない）。
+restart_stopped() {
+    ctl start "deck-service@$SWITCH_STOPPED.service" || true
+    local cur_cloud
+    cur_cloud="$(cloud_target "$(release_dir "$SWITCH_STOPPED")/config.json" "$(active_target cloud | cut -d: -f2)")"
+    wait_healthy "$(active_target api)" "$cur_cloud" "$(has_web "$SWITCH_STOPPED")" || return 1
+    say "$SWITCH_STOPPED に戻った（入口は向け直していない）"
+}
+
+# 前の版が保存先を読めないときの復旧。新しい版を起こし直し、普段の切り替えの後半（入口と、次に起動するユニット）
+# まで済ませて、入口から答えたときだけ復旧したと言う。前の版は起こさない。
+recover_with_new() {
+    say "前の版 $SWITCH_STOPPED は起こさない（$STORE_REFUSAL）。$SWITCH_NEW を起こし直す"
+    ctl start "deck-service@$SWITCH_NEW.service" || true
+    if finish_switch "$SWITCH_NEW" "$SWITCH_STOPPED" "${SWITCH_PLACE[@]}" &&
+        enable_only "$SWITCH_NEW" "$SWITCH_STOPPED" && auto_entry_answers "$SWITCH_NEW" "$HEALTH_SECS"; then
+        say "新しい版 $SWITCH_NEW で復旧した（入口も $SWITCH_NEW を向いている）"
+        return 0
+    fi
+    auto_notify "本番が答えていません" "$SWITCH_NEW への切り替えに失敗し、前の版 $SWITCH_STOPPED は保存先を読めない（$STORE_REFUSAL）ので起こしていない。$SWITCH_NEW での復旧も確かめられない。手で見てください（deckctl status、docs/release-switch.md の「前の版が保存先を読めないとき」）"
+}
+
+# 起こした版の起動確認と、入口の向け直し。
+finish_switch() { # <版> <前の版> <枠> <API のポート> <クラウドのポート> <PROXY の行: 1 か 0>
+    local version="$1" previous="$2" slot="$3" api="$4" cloud="$5" proxy="$6"
+    wait_healthy "127.0.0.1:$api" "$(cloud_target "$(release_dir "$version")/config.json" "$cloud")" "$(has_web "$version")" ||
+        return 1
+    write_active "$version" "$slot" "$api" "$cloud" "$previous" "$proxy"
+}
+
+# 次に PC を起動したときに動く版を向け直す。
+enable_only() { # <版> <前の版>
+    local status=0
+    ctl enable "deck-service@$1.service" >/dev/null 2>&1 || status=1
+    if [ -n "$2" ]; then ctl disable "deck-service@$2.service" >/dev/null 2>&1 || status=1; fi
+    return "$status"
+}
+
+# 今の版を止める前の確かめ。版が保存先を読めなければ、何も変えずに断る。
+check_store() { # <版> <今の版> <保存先>
+    store_readable_by "$1" "$3" && return 0
+    if [ -n "$DRAIN_STARTED" ]; then drain_release; fi
+    if [ -n "$2" ] && ! probe "$(active_target api)" "" 0; then
+        auto_notify "本番が答えていません" "今の版 $2 が答えないが、$1 には切り替えない（$STORE_REFUSAL）。手で見てください（deckctl status、docs/release-switch.md の「前の版が保存先を読めないとき」）"
+    fi
+    refuse_unreadable "$1 に切り替えない: $STORE_REFUSAL。何も変えていない"
+}
+
+# 今の版を止めたあとに読めないと分かったとき。止めた版をそのまま起こし直してから断る。
+back_out() { # <版> <止めた版か空>
+    local refusal="$STORE_REFUSAL" outcome="前の版は入口の外にあるので、手で起こし直す"
+    say "$1 は起こさない: $refusal"
+    if [ -n "$2" ]; then
+        if restart_stopped; then
+            outcome="$2 をそのまま起こし直した"
+        else
+            outcome="$2 を起こし直したが答えない"
+            auto_notify "本番が答えていません" "$1 は保存先を読めない（$refusal）ので起こさず、止めた $2 を起こし直したが答えない。手で見てください（deckctl status、docs/release-switch.md の「前の版が保存先を読めないとき」）"
+        fi
+    fi
+    SWITCH_NEW=""
+    trap - EXIT INT TERM HUP
+    refuse_unreadable "$1 に切り替えない: $refusal。$outcome"
 }
 
 cmd_switch() {
@@ -523,6 +648,17 @@ cmd_switch() {
     # 切り替える」）。待つ間はロックを取らない（定期のバックアップを止めない）。
     local running
     running="$(active_field version)"
+    # 戻すときは、その版が前に動いたときの設定を使う（本番の設定に新しい欄を足していると、
+    # 古い版は知らない欄として断るため）。進めるときは本番の設定から作る。
+    local source
+    if [ "$keep_config" = 1 ] && [ -f "$rel/config.json" ]; then
+        source="$rel/config.json"
+    else
+        source="$(base_config)"
+    fi
+    data="$(config_field "$source" data_dir)"
+    db="$data/deck.sqlite3"
+    [ "$running" = "$version" ] || check_store "$version" "$running" "$db"
     local drained=0
     if [ "$drain" = 1 ] && [ -n "$running" ] && [ "$running" != "$version" ] && auto_drain_supported; then
         local minutes="${DECK_SWITCH_DRAIN_MINUTES:-30}" status=0
@@ -561,14 +697,8 @@ cmd_switch() {
     # 今の版がいない枠を使う。
     if [ "$(active_field slot)" = a ]; then slot=b; ports="$SLOT_B"; else slot=a; ports="$SLOT_A"; fi
     IFS=, read -r api cloud <<<"$ports"
-    # 戻すときは、その版が前に動いたときの設定を使う（本番の設定に新しい欄を足していると、
-    # 古い版は知らない欄として断るため）。進めるときは本番の設定から作る。
-    local source
-    if [ "$keep_config" = 1 ] && [ -f "$rel/config.json" ]; then
-        source="$rel/config.json"
-    else
-        source="$(base_config)"
-    fi
+    # ドレインとロックを待っている間に変わっていないか。
+    check_store "$version" "$current" "$db"
     # 本番に手を入れる前に、入口の待ち受けとトークンを確かめる。戻すときは止めずに注意だけ出す。
     if [ "$keep_config" = 1 ]; then
         check_entry_token "$source" warn
@@ -581,8 +711,6 @@ cmd_switch() {
     # 見出しを使う版へは、入口に PROXY の行を送らせる（入口と版が扱えることは上で確かめた）。
     local proxy=0
     if [ -n "$(tailscale_enabled "$rel/config.json")" ]; then proxy=1; fi
-    data="$(config_field "$rel/config.json" data_dir)"
-    db="$data/deck.sqlite3"
     if [ -f "$db" ]; then
         before="$(schema_of "$db")"
         snapshot="$("$rel/bin/deck-store-admin" backup "$db" "$DECK_HOME/backups")" ||
@@ -592,29 +720,38 @@ cmd_switch() {
 
     say "メンテナンス開始: ${current:-（入口の外の版）} → $version（枠 $slot、127.0.0.1:$api）"
     started=$SECONDS
+    SWITCH_DB="$db"
+    SWITCH_FLOOR="$STORE_FLOOR"
+    SWITCH_PLACE=("$slot" "$api" "$cloud" "$proxy")
     trap recover EXIT INT TERM HUP
     SWITCH_NEW="$version"
     if [ -n "$current" ]; then
         SWITCH_STOPPED="$current"
         ctl stop "deck-service@$current.service"
     fi
+    # 保存先に書く版がいなくなったところで、もう1度確かめる（止める直前に、今の版が値を上げていることがある）。
+    store_readable_by "$version" "$db" || { SWITCH_FLOOR="$STORE_FLOOR"; back_out "$version" "$current"; }
+    SWITCH_FLOOR="$STORE_FLOOR"
     ctl start "deck-service@$version.service"
-    if ! wait_healthy "127.0.0.1:$api" "$(cloud_target "$rel/config.json" "$cloud")" "$(has_web "$version")"; then
-        say "$version が起動確認を通らない。記録: journalctl --user -u deck-service@$version"
+    if ! finish_switch "$version" "$current" "${SWITCH_PLACE[@]}"; then
+        say "$version が起動確認を通らないか、入口を向け直せない。記録: journalctl --user -u deck-service@$version"
         exit 1
     fi
-    write_active "$version" "$slot" "$api" "$cloud" "$current" "$proxy"
     SWITCH_NEW=""
     trap - EXIT INT TERM HUP
-    ctl enable "deck-service@$version.service" >/dev/null 2>&1 || true
-    if [ -n "$current" ]; then ctl disable "deck-service@$current.service" >/dev/null 2>&1 || true; fi
+    enable_only "$version" "$current" || true
     say "切り替えた: 入口は $version を向いている（止まっていた時間 約 $((SECONDS - started)) 秒。その間の接続は入口が待たせた）"
     if [ -f "$db" ]; then
         local after
         after="$(schema_of "$db")"
         if [ "$before" != "$after" ]; then say "保存先の形が変わった: ${before:-（なし）} → $after"; fi
     fi
-    if [ -n "$current" ]; then say "戻すとき: deckctl rollback（$current へ）"; fi
+    if [ -z "$current" ]; then return 0; fi
+    if store_readable_by "$current" "$db"; then
+        say "戻すとき: deckctl rollback（$current へ）"
+    else
+        say "今は $current へ戻せない（$STORE_REFUSAL）"
+    fi
 }
 
 cmd_rollback() {
@@ -637,6 +774,10 @@ cmd_status() {
     for unit in deck-entry.service ${current:+deck-service@$current.service} ${previous:+deck-service@$previous.service}; do
         say "$unit: $(ctl is-active "$unit" 2>/dev/null || true)"
     done
+    if [ -n "$current" ] && [ -n "$previous" ] && [ -f "$(release_dir "$current")/config.json" ] &&
+        ! store_readable_by "$previous" "$(config_field "$(release_dir "$current")/config.json" data_dir)/deck.sqlite3"; then
+        say "今は $previous へ戻せない: $STORE_REFUSAL"
+    fi
     if [ -f "$DECK_HOME/entry.json" ]; then
         local entry_api
         entry_api="$(python3 -I -c 'import json,sys; print(next((l["bind"] for l in json.load(open(sys.argv[1]))["listen"] if l["target"]=="api"), ""))' "$DECK_HOME/entry.json")"
@@ -928,7 +1069,7 @@ PY
 
 # 入口で、何度か試して確かめる。
 auto_entry_answers() { # <版> [<秒>]
-    local entry_api="" until=$((SECONDS + ${2:-60}))
+    local entry_api="" until=$((SECONDS + ${2:-$HEALTH_SECS}))
     [ -f "$DECK_HOME/entry.json" ] || return 0
     entry_api="$(python3 -I -c 'import json,sys; print(next((l["bind"] for l in json.load(open(sys.argv[1]))["listen"] if l["target"]=="api"), ""))' "$DECK_HOME/entry.json")"
     [ -n "$entry_api" ] || return 0
@@ -1140,7 +1281,7 @@ cmd_auto() {
     fi
     # ドレインはここまでに済ませた（switch で二度待たない）。
     if ! DECK_DETACHED=1 "$0" switch --no-drain "$version" >>"$log" 2>&1 9>&- 8>&-; then
-        if ! auto_entry_answers "$(active_field version)" 60 >>"$log" 2>&1; then
+        if ! auto_entry_answers "$(active_field version)" "$HEALTH_SECS" >>"$log" 2>&1; then
             auto_record "$commit" failed "切り替えに失敗し、本番が答えない" "version=$version" "tries=$tries"
             auto_notify "本番が答えていません" "$version への切り替えに失敗し、入口が答えない。手で見てください（deckctl status、記録: $log）"
             exit 1
@@ -1152,15 +1293,22 @@ cmd_auto() {
     sleep "${DECK_AUTO_SETTLE:-30}"
     # 入口が答え、切り替えた版の環境で小さなエージェントが1ターンを終えられるか。どちらかが駄目なら戻す。
     local broken=""
-    if ! auto_entry_answers "$version" 60 >>"$log" 2>&1; then
+    if ! auto_entry_answers "$version" "$HEALTH_SECS" >>"$log" 2>&1; then
         broken="入口が答えない"
     elif ! auto_agent_check "$version" "$rel/config.json" >>"$log" 2>&1 9>&- 8>&-; then
         broken="小さなエージェントが1ターンを終えられない"
     fi
     if [ -n "$broken" ]; then
         flock -w 900 "$DECK_HOME/.lock" true 9>&- 8>&- || true
-        if DECK_DETACHED=1 "$0" rollback >>"$log" 2>&1 9>&- 8>&- && auto_entry_answers "$current" 60 >>"$log" 2>&1; then
+        local rolled=0
+        DECK_DETACHED=1 "$0" rollback >>"$log" 2>&1 9>&- 8>&- || rolled=$?
+        if [ "$rolled" = 0 ] && auto_entry_answers "$current" "$HEALTH_SECS" >>"$log" 2>&1; then
             auto_fail "切り替えたあとに確かめる" "${broken}ので $current に戻した" failed final
+        fi
+        if [ "$rolled" = "$EXIT_UNREADABLE" ]; then
+            auto_record "$commit" failed "戻さなかった（前の版が保存先を読めない）" "version=$version" "tries=$tries"
+            auto_notify "前の版に戻せません" "$version に切り替えたあと${broken}が、$current は今の保存先を読めないので戻していない（$version のまま）。手で見てください（docs/release-switch.md の「前の版が保存先を読めないとき」、記録: $log）"
+            exit 1
         fi
         auto_record "$commit" failed "戻せなかった" "version=$version" "tries=$tries"
         auto_notify "本番が答えていません" "$version に切り替えたあと${broken}ので $current へ戻したが、入口が答えない。手で見てください（deckctl status、記録: $log）"

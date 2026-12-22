@@ -5,7 +5,7 @@ use std::process::Command;
 
 /// 試験が使う道具がそろっているか。そろっていない PC（flock のない macOS など）では飛ばす。
 fn tools_ready() -> bool {
-    ["bash", "git", "python3", "flock", "tar", "timeout"]
+    ["bash", "git", "python3", "flock", "tar", "timeout", "curl"]
         .iter()
         .all(|tool| {
             Command::new("sh")
@@ -15,13 +15,14 @@ fn tools_ready() -> bool {
         })
 }
 
-#[test]
-fn deckctl_agent_sync() {
+fn run_script(name: &str) {
     if !tools_ready() {
-        eprintln!("bash・git・python3・flock・tar・timeout のどれかがないので飛ばす");
+        eprintln!("bash・git・python3・flock・tar・timeout・curl のどれかがないので飛ばす");
         return;
     }
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/tests/agent-sync.sh");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/tests")
+        .join(name);
     // ハーネスの確かめ（`--harness-check`）には、この試験で作った deck-service を使う。
     let output = Command::new("bash")
         .arg(&script)
@@ -34,4 +35,27 @@ fn deckctl_agent_sync() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn deckctl_agent_sync() {
+    run_script("agent-sync.sh");
+}
+
+/// 切り替えと切り戻しで、保存先を読めない版を起こさない（#773）。
+#[test]
+fn deckctl_switch() {
+    run_script("switch.sh");
+}
+
+/// deckctl が版と一緒に書いておく、読める保存先の版。
+#[test]
+fn the_service_says_which_stores_it_can_read() {
+    let output = Command::new(env!("CARGO_BIN_EXE_deck-service"))
+        .arg("--features")
+        .output()
+        .unwrap();
+    let lines = String::from_utf8(output.stdout).unwrap();
+    let expected = format!("store-v{}", deck_store::SUPPORTED_SCHEMA);
+    assert!(lines.lines().any(|line| line == expected), "{lines}");
 }
