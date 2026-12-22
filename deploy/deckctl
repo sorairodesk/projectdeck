@@ -435,6 +435,8 @@ cmd_preflight() {
     mkdir -p "$DECK_HOME/preflight"
     check_entry_token "$(base_config)"
     check_entry_tailscale "$(base_config)" "$rel"
+    read -r api cloud preview <<<"$(slot_ports "$CHECK")"
+    preview="$(preview_port "$rel/bin/deck-service" "$(base_config)" "$preview" "$api" "$cloud")" || exit 1
     snap="$(mktemp -d "$DECK_HOME/preflight/$version.XXXXXX")"
     # data_dir になるので、本番と同じく持ち主だけが入れるように作る（起動前の検査が注意を出さないように）。
     mkdir -p -m 700 "$snap/data"
@@ -457,8 +459,6 @@ cmd_preflight() {
         done
         if [ "$skip" = 0 ]; then cp -a "$entry" "$snap/data/"; fi
     done
-    read -r api cloud preview <<<"$(slot_ports "$CHECK")"
-    preview="$(preview_port "$rel/bin/deck-service" "$(base_config)" "$preview" "$api" "$cloud")" || exit 1
     PREVIEW_PORT="$preview" make_config "$(base_config)" "$snap/config.json" "$api" "$cloud" "$rel/site" "$snap/data"
     say "待機の起動で確かめる（127.0.0.1:$api）"
     "$rel/bin/deck-service" --standby "$snap/config.json" >"$snap/service.log" 2>&1 &

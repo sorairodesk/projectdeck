@@ -47,6 +47,8 @@ pub fn PreviewView(
     let log = RwSignal::new(None::<TrackPreviewLog>);
     let log_open = RwSignal::new(false);
     let log_node = NodeRef::<leptos::html::Pre>::new();
+    // 始める・止めるの途中に、ボタンに出す文。
+    let acting = RwSignal::new(None::<&'static str>);
     // 押した操作の数。操作の前に頼んだ取り直しの遅い応答で、結果を上書きしない。
     let acts = StoredValue::new(0_u32);
 
@@ -91,7 +93,8 @@ pub fn PreviewView(
         }
         let changed = was != Some(now.state);
         preview.try_set(Some(now));
-        if failed && changed {
+        if failed && changed && log_open.try_get_untracked() == Some(false) {
+            log.try_set(None);
             log_open.try_set(true);
         }
         if log_open.try_get_untracked() == Some(true) {
@@ -114,7 +117,12 @@ pub fn PreviewView(
             let due = waited >= poll_ms(state.try_get_untracked().flatten());
             if !due || !seen || working.try_get_untracked() != Some(false) {
                 client::sleep(TICK_MS).await;
-                waited = waited.saturating_add(TICK_MS);
+                // 隠れていたあとは、見えたらすぐ取る。
+                waited = if seen {
+                    waited.saturating_add(TICK_MS)
+                } else {
+                    i32::MAX
+                };
                 continue;
             }
             let before = acts.try_get_value();
@@ -147,10 +155,15 @@ pub fn PreviewView(
             return;
         }
         let start = live.try_get_untracked() != Some(true);
-        acts.try_update_value(|count| *count += 1);
         let Some(id) = track.try_get_value() else {
             return;
         };
+        acts.try_update_value(|count| *count += 1);
+        acting.try_set(Some(if start {
+            "始めています…"
+        } else {
+            "止めています…"
+        }));
         working.try_set(true);
         error.try_set(None);
         spawn_local(async move {
@@ -169,6 +182,7 @@ pub fn PreviewView(
                     error.try_set(Some(format!("{what}：{failure}")));
                 }
             }
+            acting.try_set(None);
             working.try_set(false);
         });
     };
@@ -225,6 +239,7 @@ pub fn PreviewView(
         let open = !log_open.try_get_untracked().unwrap_or(false);
         log_open.try_set(open);
         if open {
+            log.try_set(None);
             load_log();
         }
     };
@@ -241,10 +256,10 @@ pub fn PreviewView(
                         type="button"
                         class:primary=move || !live.get()
                         disabled=move || !live.get() && !preview.with(|p| p.as_ref().is_some_and(can_start))
-                        aria-busy=move || working.get().to_string()
+                        aria-busy=move || acting.get().is_some().to_string()
                         on:click=act
                     >
-                        {move || if live.get() { "止める" } else { "始める" }}
+                        {move || acting.get().unwrap_or(if live.get() { "止める" } else { "始める" })}
                     </button>
                     <Show when=move || viewable.get()>
                         <button type="button" class:primary=move || frame.with(Option::is_none) disabled=move || working.get() on:click=open_here>

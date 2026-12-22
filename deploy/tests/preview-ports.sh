@@ -71,7 +71,7 @@ release() { # <版> <--features の答え>
     cat >"$DECK_HOME/releases/$1/bin/deck-service" <<SH
 #!/usr/bin/env bash
 if [ "\$1" = --features ]; then printf '%s\n' $2; exit 0; fi
-exec python3 -I "$work/server.py" "\$1"
+exec python3 -I "$work/server.py" "\${!#}"
 SH
     chmod +x "$DECK_HOME/releases/$1/bin/deck-service"
 }
@@ -152,5 +152,14 @@ if DECK_SLOT_A="$((a1 + 1)),$a1" "$deckctl" switch --no-drain one >"$work/log" 2
 fi
 grep -q '重なる' "$work/log" || fail "重なったわけを出さない: $(cat "$work/log")"
 [ -f "$work/two.pid" ] || fail "断ったのに、今の版を止めた"
+
+# 切り替えの前の確かめ（preflight）。断るときは、本番の写しを作る前に断る。
+export DECK_CHECK="$a1,$((a1 + 1))"
+switch preflight one
+left="$(ls "$DECK_HOME/preflight")"
+if DECK_CHECK="$((a1 + 1)),$a1" "$deckctl" preflight one >"$work/log" 2>&1; then
+    fail "重なるポートを preflight が断らない"
+fi
+[ "$(ls "$DECK_HOME/preflight")" = "$left" ] || fail "断ったのに、本番の写しを作った"
 
 echo "preview-ports の試験: 通った"
