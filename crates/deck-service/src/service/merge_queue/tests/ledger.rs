@@ -64,7 +64,7 @@ pub(super) fn restart(h: &Harness) {
     let queue = h.service.merge_queue.get().unwrap();
     *lock(&queue.catch_up) = Default::default();
     *lock(&queue.conflicts) = Default::default();
-    *lock(&queue.withdrawals) = Default::default();
+    *lock(&queue.take_offs) = Default::default();
     lock(&queue.taken_over).clear();
     *lock(&queue.jobs) = Default::default();
     *lock(&queue.test_ideas) = Default::default();

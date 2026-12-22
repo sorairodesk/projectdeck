@@ -24,7 +24,7 @@ use deck_sources::{AutoMerge, BranchState, QueuePr, SourceError};
 use super::super::bot_control::{Tracked, Withdraw, WriteOp};
 use super::notices::{NoticeTarget, PR_NOTICE, PrNotice, clip, data_block, repo_key};
 use super::rules::declared_hold;
-use super::withdraw::log_write;
+use super::take_off::log_write;
 use super::*;
 
 /// Deck が衝突で自動マージを外した PR に付けるラベル。

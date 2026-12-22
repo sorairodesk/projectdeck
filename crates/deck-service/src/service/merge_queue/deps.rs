@@ -18,7 +18,7 @@
 use deck_sources::QueuePr;
 
 use super::super::bot_control::{Tracked, WriteOp};
-use super::withdraw::log_write;
+use super::take_off::log_write;
 use super::*;
 
 /// 更新の大きさのラベル。大きい順。

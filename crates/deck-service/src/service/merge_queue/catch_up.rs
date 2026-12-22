@@ -33,7 +33,7 @@ use deck_sources::{BranchState, QueuePr};
 
 use super::super::bot_control::{Tracked, WriteOp};
 use super::rules::{declared_hold, queue_order};
-use super::withdraw::log_write;
+use super::take_off::log_write;
 use super::*;
 
 /// 追いつかせた PR を、チェックが見えなくても待つ時間。

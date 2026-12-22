@@ -168,8 +168,8 @@ pub struct MergeQueue {
     catch_up: Mutex<catch_up::CatchUp>,
     /// 衝突で自動マージを外した PR の覚え（[`conflicts`]）。
     conflicts: Mutex<conflicts::Conflicts>,
-    /// 停止中と保護中に外すときの覚え（[`withdraw`]）。
-    withdrawals: Mutex<withdraw::Withdrawals>,
+    /// 停止中と保護中に外すときの覚え（[`take_off`]）。
+    take_offs: Mutex<take_off::TakeOffs>,
     /// 定期の処理のこの回を始めたときの世代。書くと決めたあとに停止をまたいだら、送らない（#773）。
     permit: AtomicU64,
     /// テストの案の判断待ちの覚え（[`test_ideas`]）。
@@ -197,7 +197,7 @@ impl MergeQueue {
             pr_gate: gate::default_gate(),
             catch_up: Default::default(),
             conflicts: Default::default(),
-            withdrawals: Default::default(),
+            take_offs: Default::default(),
             permit: Default::default(),
             test_ideas: Default::default(),
             second_review: None,
@@ -536,7 +536,7 @@ impl Service {
         let permit = self.bot_generation();
         // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。行うのは、
         // 自動レビューの実行と結果の保存、テストの案の行の照合（Deck の中の保存だけ）と、2つの外す操作
-        // （[`withdraw`]）だけ。
+        // （[`take_off`]）だけ。
         if !self.bot_running() {
             let Some(queue) = self.merge_queue.get() else {
                 return Ok(());
@@ -582,7 +582,7 @@ impl Service {
         queue: &MergeQueue,
         config: &QueueRepo,
     ) -> Result<(), StoreError> {
-        report(config, self.withdraw_only(queue, config))?;
+        report(config, self.take_off_only(queue, config))?;
         report(config, self.review_only_repo(queue, config))
     }
 
@@ -1012,9 +1012,9 @@ mod review_findings;
 mod review_scores;
 pub(crate) use review_findings::{REVIEW_FINDINGS_FILE, ReviewFindings};
 mod rules;
+mod take_off;
 mod test_ideas;
 mod test_map;
-mod withdraw;
 pub(super) use review::{card_badge as review_badge, visible_reviews};
 #[cfg(test)]
 mod tests;

@@ -24,7 +24,7 @@ pub(super) const REREAD_SECS: i64 = 300;
 
 /// 停止中に外すときの覚え。
 #[derive(Debug, Default)]
-pub(super) struct Withdrawals {
+pub(super) struct TakeOffs {
     /// 下の時刻を覚えたときの世代。停止・再開で変わったら、1回目はすぐ読む。
     generation: Option<u64>,
     /// merge 済みと分かった件。もう読まない。
@@ -78,7 +78,7 @@ impl Service {
             base: &pr.base,
         };
         let pair = (entry.id.clone(), pr.base.clone());
-        if lock(&queue.withdrawals).unlabelled.contains(&pair) {
+        if lock(&queue.take_offs).unlabelled.contains(&pair) {
             return true;
         }
         let known = (|| {
@@ -89,7 +89,7 @@ impl Service {
                 return Ok(false);
             }
             if !self.bot_withdraw_seen_gone(what, &config.repo, pr.number)? {
-                lock(&queue.withdrawals).unlabelled.insert(pair);
+                lock(&queue.take_offs).unlabelled.insert(pair);
             }
             Ok(true)
         })();
@@ -109,7 +109,7 @@ impl Service {
 
     /// 停止中（途中と、再開の途中を含む）と保護中のリポジトリで、外す操作だけを行う。GitHub の失敗はログに
     /// 出し、間をあけて見直す。
-    pub(super) fn withdraw_only(
+    pub(super) fn take_off_only(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
@@ -119,7 +119,7 @@ impl Service {
         }
         let now = self.clock.now();
         {
-            let mut memory = lock(&queue.withdrawals);
+            let mut memory = lock(&queue.take_offs);
             let generation = Some(self.bot_generation());
             if memory.generation != generation {
                 memory.generation = generation;
@@ -133,7 +133,7 @@ impl Service {
         self.resend_auto_merge_off(queue, config, now)?;
         let entries = self.queue_entries()?;
         let waiting: Vec<&MergeQueueEntry> = {
-            let memory = lock(&queue.withdrawals);
+            let memory = lock(&queue.take_offs);
             in_repo(&entries, config)
                 .filter(|e| e.state == MergeQueueState::Waiting)
                 .filter(|e| !memory.merged.contains(&e.id) && due(memory.read.get(&e.id)))
@@ -152,7 +152,7 @@ impl Service {
             {
                 continue;
             }
-            lock(&queue.withdrawals).read.insert(entry.id.clone(), now);
+            lock(&queue.take_offs).read.insert(entry.id.clone(), now);
             let pr = match queue.github.pr(&config.repo, number) {
                 Ok(pr) => pr,
                 Err(error) => {
@@ -165,7 +165,7 @@ impl Service {
             };
             match pr.state {
                 PrState::Merged => {
-                    lock(&queue.withdrawals).merged.insert(entry.id.clone());
+                    lock(&queue.take_offs).merged.insert(entry.id.clone());
                 }
                 PrState::Open | PrState::Draft if pr.base != entry.base => {
                     self.label_settled(queue, config, entry, &pr);
@@ -197,11 +197,11 @@ impl Service {
                 number,
             );
             let wait = |at: Timestamp| now.unix_secs() - at.unix_secs() < REREAD_SECS;
-            let read = lock(&queue.withdrawals).auto_merge.get(&id).copied();
+            let read = lock(&queue.take_offs).auto_merge.get(&id).copied();
             if wait(sent) || read.is_some_and(wait) {
                 continue;
             }
-            lock(&queue.withdrawals).auto_merge.insert(id, now);
+            lock(&queue.take_offs).auto_merge.insert(id, now);
             let pr = queue.github.pr(&config.repo, number)?;
             let open = matches!(pr.state, PrState::Open | PrState::Draft);
             if open && pr.auto_merge {
