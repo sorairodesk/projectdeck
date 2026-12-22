@@ -345,6 +345,86 @@ mod strict {
         );
     }
 
+    /// 区分を変えると状態の版が進み、前の ETag の条件つき取得が 200 になって古い印が消える。変化のない更新では
+    /// 版が進まない。
+    #[tokio::test]
+    async fn changing_a_scope_advances_the_state_revision_so_a_stale_etag_is_not_reused() {
+        let f = fixture().await;
+        let start = f.h.service.rev();
+        enable(&f).await;
+        let on_rev = f.h.service.rev();
+        assert!(on_rev.0 > start.0, "ON でも版が進む");
+        let id = f.ask("ON のあとの問い").await;
+        let response = f.h.get("/v2/state").await;
+        let etag = response.headers()[header::ETAG].clone();
+        let state: StateSnapshot = read(response).await;
+        assert_eq!(explained_in(&state.attention, &id), Some(true));
+
+        // 条件つき取得は、何も変わらなければ 304。
+        let conditional = |etag: &axum::http::HeaderValue| {
+            Request::get("/v2/state")
+                .header(header::IF_NONE_MATCH, etag.clone())
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            f.h.raw(conditional(&etag)).await.status(),
+            StatusCode::NOT_MODIFIED
+        );
+
+        // OFF にすると、ほかの出来事がなくても、前の ETag は 200 になり、印が消える。
+        let before_off = f.h.service.rev();
+        let response = f
+            .put_scopes(vec![("ordinary_answer_attention", false, 1)])
+            .await;
+        assert!(response.status().is_success());
+        assert!(f.h.service.rev().0 > before_off.0, "OFF で版が進む");
+        let response = f.h.raw(conditional(&etag)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let state: StateSnapshot = read(response).await;
+        assert_eq!(explained_in(&state.attention, &id), None);
+
+        // 変化のない更新（OFF のまま OFF）では版を進めない。
+        let settled = f.h.service.rev();
+        let response = f
+            .put_scopes(vec![("ordinary_answer_attention", false, 2)])
+            .await;
+        assert!(response.status().is_success());
+        assert_eq!(f.h.service.rev(), settled);
+    }
+
+    /// 区分を変えると、生の購読者に企画の更新と Gap が届き、画面が状態を取り直せる。Gap には id を付けない。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changing_a_scope_sends_a_gap_to_live_subscribers() {
+        let f = fixture().await;
+        let since = f.h.service.rev().0;
+        let mut events =
+            f.h.get(&format!("/v2/events?since={since}"))
+                .await
+                .into_body();
+        // 購読が済んだことを、最初の出来事が届くことで確かめる（Gap は流すだけで、あとからは取れない）。
+        let signal = f.ask("購読の合図").await;
+        let _ = opened_with_mark(&mut events, &signal).await;
+        enable(&f).await;
+        let mut saw_project = false;
+        loop {
+            let text = chunk(&mut events).await;
+            match envelope(&text).event {
+                DeckEvent::ProjectUpdated(project) if project.id.0 == "p" => saw_project = true,
+                DeckEvent::Gap(gap) => {
+                    assert!(saw_project, "企画の更新のあとに Gap");
+                    assert!(
+                        !text.lines().any(|line| line.starts_with("id:")),
+                        "Gap には id を付けない: {text}"
+                    );
+                    assert!(!gap.reason.is_empty());
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// 出来事で届いた新しい質問にも、一覧と同じ印が付く。
     #[tokio::test(flavor = "multi_thread")]
     async fn an_opened_event_carries_the_same_explained_mark_as_the_list() {

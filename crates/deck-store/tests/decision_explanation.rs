@@ -503,8 +503,8 @@ mod strict {
                 }],
                 at(1),
             )
-            .unwrap()
-            .remove(0)
+            .unwrap();
+        f.store.decision_scopes(&project()).unwrap().remove(0)
     }
 
     fn disable(f: &mut Fixture, expected: i64) {
@@ -643,6 +643,86 @@ mod strict {
         );
         assert!(matches!(broken, Err(StoreError::Conflict(_))), "{broken:?}");
         assert!(f.store.decision_scopes(&project()).unwrap().is_empty());
+    }
+
+    fn rev_now(f: &Fixture) -> i64 {
+        f.store.state().unwrap().rev.0
+    }
+
+    fn events_after(f: &Fixture, since: i64) -> Vec<DeckEvent> {
+        match f.store.events_since(Rev(since), 100).unwrap() {
+            deck_store::EventsSince::Events(events) => {
+                events.into_iter().map(|envelope| envelope.event).collect()
+            }
+            other => panic!("続きを送れない: {other:?}"),
+        }
+    }
+
+    fn the_project(f: &Fixture) -> ProjectSummary {
+        f.store
+            .state()
+            .unwrap()
+            .projects
+            .into_iter()
+            .find(|p| p.id == project())
+            .unwrap()
+    }
+
+    /// 区分が変わった取引で、企画の今の値の出来事を1件記録して状態の版を進める。変化がなければ進めない。
+    #[test]
+    fn a_changed_scope_advances_the_state_revision_with_one_project_event() {
+        let mut f = fixture();
+        let before = rev_now(&f);
+        enable(&mut f, 0);
+        assert_eq!(rev_now(&f), before + 1, "ON で版が進む");
+        let events = events_after(&f, before);
+        assert_eq!(events, vec![DeckEvent::ProjectUpdated(the_project(&f))]);
+
+        let mid = rev_now(&f);
+        disable(&mut f, 1);
+        assert_eq!(rev_now(&f), mid + 1, "OFF でも版が進む");
+
+        // 変化のない更新（OFF のまま OFF）では、設定の revision だけが食い違わなければ何も記録しない。
+        let off = rev_now(&f);
+        f.store
+            .set_decision_scopes(
+                &project(),
+                &[DecisionScopeUpdate {
+                    scope: DecisionScope::OrdinaryAnswerAttention,
+                    enabled: false,
+                    expected_revision: 2,
+                }],
+                at(3),
+            )
+            .unwrap();
+        assert_eq!(rev_now(&f), off, "変化がなければ版を進めない");
+    }
+
+    /// 取引が失敗したら、版も設定も `min_reader` も変わらない。
+    #[test]
+    fn a_failed_change_leaves_the_revision_the_setting_and_the_reader_floor() {
+        let mut f = fixture();
+        // 企画の出来事の記録だけを失敗させる（設定の書き込みと min_reader の更新は先に済んでいる）。
+        f.raw()
+            .execute_batch(
+                "CREATE TRIGGER fail_project_version BEFORE INSERT ON project_versions
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END",
+            )
+            .unwrap();
+        let before = rev_now(&f);
+        let failed = f.store.set_decision_scopes(
+            &project(),
+            &[DecisionScopeUpdate {
+                scope: DecisionScope::OrdinaryAnswerAttention,
+                enabled: true,
+                expected_revision: 0,
+            }],
+            at(1),
+        );
+        assert!(failed.is_err());
+        assert_eq!(rev_now(&f), before);
+        assert!(f.store.decision_scopes(&project()).unwrap().is_empty());
+        assert_eq!(f.min_reader(), OLDEST_READER);
     }
 
     #[test]

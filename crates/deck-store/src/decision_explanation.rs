@@ -7,7 +7,7 @@
 use deck_api::{
     AttentionAnswer, AttentionId, AttentionResolution, AttentionResolved, AttentionStatus,
     DecisionExplanationPack, DecisionPresentation, DecisionReason, DecisionScope, IdempotencyKey,
-    ProjectId, Timestamp,
+    ProjectId, Rev, Timestamp,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -222,12 +222,16 @@ pub trait DecisionExplanationStore {
 
     /// 設定を変える。1つのトランザクションで、どれかが食い違えば何も変えない。ONにするときは、
     /// このビルドが対応している（[`ENROLLMENT_BUILD`]）ことを確かめる。
+    ///
+    /// 実際に変わった区分が1つでもあれば、同じ取引で、その企画の今の値の `ProjectUpdated` を1件記録して
+    /// 状態の版を進め、その版を返す（印が変わるので、画面に状態を取り直させる元になる）。変化がなければ
+    /// `None`。
     fn set_decision_scopes(
         &mut self,
         _project: &ProjectId,
         _updates: &[DecisionScopeUpdate],
         _at: Timestamp,
-    ) -> Result<Vec<DecisionScopeRow>, StoreError> {
+    ) -> Result<Option<Rev>, StoreError> {
         Err(StoreError::Conflict(
             "この保存先は判断の説明パックに対応していない".into(),
         ))

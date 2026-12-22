@@ -748,11 +748,12 @@ impl DecisionExplanationStore for SqliteStore {
         project: &ProjectId,
         updates: &[DecisionScopeUpdate],
         at: Timestamp,
-    ) -> Result<Vec<DecisionScopeRow>, StoreError> {
+    ) -> Result<Option<Rev>, StoreError> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut seen = HashSet::new();
+        let mut changed = false;
         for update in updates {
             if !seen.insert(update.scope) {
                 return conflict("同じ区分を2回変えることはできない");
@@ -780,6 +781,7 @@ impl DecisionExplanationStore for SqliteStore {
             if update.enabled == enabled {
                 continue;
             }
+            changed = true;
             // ON にするたびに世代を進める。OFF の間に開いた判断待ちと、前の世代の Open は対象にしない。
             let next_generation = if update.enabled {
                 generation + 1
@@ -815,8 +817,23 @@ impl DecisionExplanationStore for SqliteStore {
                 }
             }
         }
+        // 印（`explained`）が変わるので、状態の版を進めて、条件つきの取得（ETag）の古い印を残さない。
+        // 今ある出来事の記録の道で、その企画の今の値を1件記録する。失敗したら設定ごと戻る。
+        let rev = if changed {
+            let current: i64 = tx.query_row(
+                "SELECT rev FROM projects WHERE id = ?1",
+                [&project.0],
+                |row| row.get(0),
+            )?;
+            let summary = super::read::project(&tx, Rev(current))?;
+            let (rev, _) =
+                super::apply_events_revs(&tx, at, &[DeckEvent::ProjectUpdated(summary)])?;
+            Some(rev)
+        } else {
+            None
+        };
         tx.commit()?;
-        self.decision_scopes(project)
+        Ok(rev)
     }
 
     fn decision_explained(&self, ids: &[AttentionId]) -> Result<HashSet<AttentionId>, StoreError> {

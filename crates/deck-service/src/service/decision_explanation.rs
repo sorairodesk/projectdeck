@@ -135,9 +135,25 @@ impl Service {
         {
             let mut inner = lock(&self.inner);
             self.check_project(&inner, project)?;
-            inner
-                .store
-                .set_decision_scopes(project, &updates, self.clock.now())?;
+            let now = self.clock.now();
+            // 変わった区分があれば、ストアが同じ取引で企画の出来事を1件記録して版を進めている。配ったあと、
+            // 開いている画面には Gap を流して状態を取り直させる（印が変わるため）。購読者は SSE の窓口と
+            // ntfy の見張りだけで、Gap は SSE の窓口が id なしで送り、ntfy は読み飛ばす。
+            if let Some(rev) = inner.store.set_decision_scopes(project, &updates, now)? {
+                if let Err(error) = self.publish(&inner, rev, 1) {
+                    eprintln!("deck-service: 区分の変更の配信に失敗した（保存済み）: {error}");
+                }
+                let gap = EventEnvelope {
+                    rev,
+                    at: now,
+                    event: DeckEvent::Gap(Gap {
+                        since: Rev((rev.0 - 1).max(0)),
+                        reason: "判断の説明パックの区分が変わったので、状態を取り直してください"
+                            .into(),
+                    }),
+                };
+                let _ = self.live.send(std::sync::Arc::new(gap));
+            }
         }
         self.decision_scopes(project)
     }
