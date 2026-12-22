@@ -186,8 +186,15 @@ const checks = {
     const client = await at.page.context().newCDPSession(at.page);
     const swipe = async () => {
       const before = await at.frame.evaluate(() => scrollY);
-      await client.send("Input.synthesizeScrollGesture", { x: 200, y: 500, yDistance: -300, gestureSourceType: "touch" });
-      await at.page.waitForTimeout(300);
+      const touch = (type, y) =>
+        client.send("Input.dispatchTouchEvent", { type, touchPoints: y === null ? [] : [{ x: 200, y }] });
+      await touch("touchStart", 500);
+      for (let y = 480; y >= 200; y -= 20) {
+        await touch("touchMove", y);
+        await at.page.waitForTimeout(16);
+      }
+      await touch("touchEnd", null);
+      await at.page.waitForTimeout(500);
       return (await at.frame.evaluate(() => scrollY)) - before;
     };
     assert.ok((await swipe()) > 100, "選んでいなくても画面が動かない（試験の側の誤り）");
