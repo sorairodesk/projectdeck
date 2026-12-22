@@ -172,7 +172,7 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: linear-gradient(
   -webkit-line-clamp: 4;
   overflow: hidden;
 }
-.decision-ask.attention-ask-md { display: block; max-height: 12lh; overflow-y: auto; }
+.decision-ask.attention-ask-md, .decision-card .attention-ask-md { display: block; max-height: 12lh; overflow-y: auto; }
 .decision-more { align-self: flex-start; font-size: var(--text-sm); color: var(--link); }
 
 /* 修正して承認と、許可すると起きること */

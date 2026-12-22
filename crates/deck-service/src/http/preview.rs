@@ -21,7 +21,27 @@ pub(super) fn routes() -> Router<Arc<Service>> {
         .await
     }
 
+    async fn open(
+        State(service): State<Arc<Service>>,
+        headers: HeaderMap,
+        payload: Body,
+    ) -> Response {
+        let Some(origin) = deck_origin(&headers) else {
+            return error_response(invalid("Host がない".into()));
+        };
+        let mut response = write(service, headers, payload, move |s, track| {
+            s.open_track_preview(track, &origin)
+        })
+        .await;
+        // 切符が入っている。
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+    }
+
     Router::new()
+        .route(PREVIEW_OPEN_PATH, post(open))
         .route(PREVIEW_PATH, get(status))
         .route(PREVIEW_LOG_PATH, get(log))
         .route(
@@ -44,12 +64,21 @@ pub(super) fn routes() -> Router<Arc<Service>> {
         )
 }
 
-/// 本文の Track に `run` を行い、そのあとの様子を返す。
-async fn write(
+/// Deck を開いているオリジン。`Host` と `Origin` は、ここへ来る前に確かめてある（合っている）。
+fn deck_origin(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    let https = headers
+        .get(header::ORIGIN)
+        .is_some_and(|origin| origin.as_bytes().starts_with(b"https://"));
+    Some(format!("{}://{host}", if https { "https" } else { "http" }))
+}
+
+/// 本文の Track に `run` を行い、その結果を返す。
+async fn write<T: Serialize + 'static>(
     service: Arc<Service>,
     headers: HeaderMap,
     payload: Body,
-    run: fn(&Service, &TrackId) -> Result<TrackPreview, ApiError>,
+    run: impl FnOnce(&Service, &TrackId) -> Result<T, ApiError> + Send + 'static,
 ) -> Response {
     let payload = match read_limited(payload, &headers, JSON_BODY_MAX).await {
         Ok(payload) => payload,

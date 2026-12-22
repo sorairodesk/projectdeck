@@ -732,6 +732,25 @@ async fn irreversible_bot_writes_are_allowed_only_on_the_screen() {
         json!({ "track": track, "recommend": "decline", "text": "公開に出る精査" }),
     )
     .await;
+    // Deck の不具合の報告（#796）は、だれでも読める場所に出るので、利用者が Deck の画面で全文を読んで決める。
+    let config = deck_service::FileConfig::parse(
+        r#"{"bind": ["127.0.0.1:18767"], "data_dir": "/srv-data/deck/data",
+            "host_id": "server", "worktree_root": "/work-area/deck/trees",
+            "projects": [{"id": "p", "name": "P", "column": "todo", "repos": [{"owner": "o", "name": "r"}]}]}"#,
+    )
+    .unwrap();
+    let running = deck_service::RunningRelease {
+        commit: "0123456789ab".into(),
+        repo: Some("o/r".into()),
+    };
+    let reports = deck_service::DeckReports::from_config(&config, Some(running)).unwrap();
+    g.h.service.enable_deck_reports(reports).unwrap();
+    refused(
+        "report_deck_issue",
+        json!({ "title": "一覧の並びが変わる", "happened": "並びが変わる", "expected": "変わらない",
+            "surface": "web", "screen": "判断待ち" }),
+    )
+    .await;
     assert!(g.h.github.state().issues.is_empty());
 
     // 採用した Track の作業を始めるのと、その作業に送るのも、おやすみモードの表では「決める」側。

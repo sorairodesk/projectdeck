@@ -513,6 +513,110 @@ pub struct CloudMcpConfig {
     pub board: Option<crate::CloudBoardConfig>,
 }
 
+/// 作っているアプリのプレビュー（dev server）を Deck を通して見る入口（#102、[`crate::preview_router`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewConfig {
+    /// 待ち受ける場所。画面の API と同じく、loopback か 100.64.0.0/10 だけ。ほかの待ち受けと別の固定のポート。
+    pub bind: SocketAddr,
+    /// ブラウザから見えるポート（deck-entry や Tailscale Serve の後ろで `bind` と違うとき）。省くと `bind` の
+    /// ポート。
+    #[serde(default)]
+    pub public_port: Option<u16>,
+    /// ブラウザから見えるオリジン（`https://preview.example.ts.net` のように、Deck と名前を分けるとき）。
+    /// `public_port` とは、どちらか1つだけ書く。
+    #[serde(default)]
+    pub public_origin: Option<String>,
+}
+
+impl PreviewConfig {
+    fn check(&self, taken: impl IntoIterator<Item = u16>) -> Result<(), String> {
+        check_bind(self.bind).map_err(|error| format!("preview の bind: {error}"))?;
+        let port = self.bind.port();
+        if port == 0 || taken.into_iter().any(|other| other == port) {
+            return Err(
+                "preview の bind は、画面の API・クラウドの MCP と別の固定のポートにする".into(),
+            );
+        }
+        if self.public_port == Some(0) {
+            return Err("preview の public_port は 1 以上にする".into());
+        }
+        if self.public_port.is_some() && self.public_origin.is_some() {
+            return Err("preview の public_port と public_origin は、どちらか1つだけ書く".into());
+        }
+        if let Some(origin) = &self.public_origin {
+            let authority = ["https://", "http://"]
+                .iter()
+                .find_map(|scheme| origin.strip_prefix(scheme));
+            // CSP の1語としてそのまま書けて、パスや利用者の名前が混ざらない形だけ。
+            let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':');
+            // ブラウザは既定のポートを省いて送るので、書いてあると `Host` と合わない。
+            let default = if origin.starts_with("https:") {
+                ":443"
+            } else {
+                ":80"
+            };
+            if !authority
+                .is_some_and(|a| !a.is_empty() && a.chars().all(plain) && !a.ends_with(default))
+            {
+                return Err(format!(
+                    "preview の public_origin は https://<名前> の形にする（パスと、既定のポートは付けない）: {origin:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `public_origin` の `名前:ポート` の部分。
+    pub(crate) fn public_authority(&self) -> Option<&str> {
+        self.public_origin
+            .as_deref()
+            .and_then(|origin| origin.split_once("://"))
+            .map(|(_, authority)| authority)
+    }
+
+    /// Deck を `deck_origin`（`<scheme>://<host>[:<ポート>]`）で開いているブラウザから見た、入口のオリジン。
+    pub(crate) fn origin_for(&self, deck_origin: &str) -> String {
+        if let Some(origin) = &self.public_origin {
+            return origin.clone();
+        }
+        let (scheme, authority) = deck_origin
+            .split_once("://")
+            .unwrap_or(("http", deck_origin));
+        let port = self.public_port.unwrap_or(self.bind.port());
+        format!("{scheme}://{}:{port}", host_of(authority))
+    }
+
+    /// `origin` が、この入口のものになりうるか（名前は問わず、ポートで見る）。外から見えるポートや名前を
+    /// 分けていても、待ち受けのポートを直接開いたものを含める。
+    pub(crate) fn may_be_origin(&self, origin: &str) -> bool {
+        if self
+            .public_origin
+            .as_ref()
+            .is_some_and(|own| origin.eq_ignore_ascii_case(own))
+        {
+            return true;
+        }
+        let Some((scheme, authority)) = origin.split_once("://") else {
+            return false;
+        };
+        let host = host_of(authority);
+        let port = authority[host.len()..]
+            .strip_prefix(':')
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(if scheme == "https" { 443 } else { 80 });
+        port == self.bind.port() || Some(port) == self.public_port
+    }
+}
+
+/// `host[:ポート]` の host（IPv6 は `[…]` のまま）。
+fn host_of(authority: &str) -> &str {
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => authority,
+    }
+}
+
 /// Tailscale Serve の利用者の見出しで認証する（#148）。
 ///
 /// 見出しを信じるのは、相手が loopback で、そのことを確かな出どころから知った要求だけ
@@ -677,6 +781,9 @@ pub struct FileConfig {
     /// クラウド接続。省くと待ち受けず、トークンも Track の印も使えない。
     #[serde(default)]
     pub cloud_mcp: Option<CloudMcpConfig>,
+    /// 作っているアプリのプレビューを、Deck を通して見る入口。省くと待ち受けず、見られない。
+    #[serde(default)]
+    pub preview: Option<PreviewConfig>,
     /// 無操作の Claude Code のプロセスを止めるまでの秒数（dot も含む）。省くと止めない。1以上。
     #[serde(default)]
     pub idle_stop_secs: Option<u32>,
@@ -1555,6 +1662,10 @@ impl FileConfig {
                 board.check()?;
             }
         }
+        if let Some(preview) = &config.preview {
+            let cloud = config.cloud_mcp.as_ref().map(|cloud| cloud.bind);
+            preview.check(config.bind.iter().chain(&cloud).map(SocketAddr::port))?;
+        }
         for name in config.repos.keys() {
             if name.split('/').count() != 2 {
                 return Err(format!("repos の {name} は owner/name の形にする"));
@@ -2029,6 +2140,7 @@ mod tests {
             "/cloud_mcp",
             "/cloud_mcp/board",
             "/cloud_mcp/board/review",
+            "/preview",
             "/devices/0",
             "/projects/0",
             "/projects/0/repos/0",
@@ -2647,6 +2759,51 @@ mod tests {
         );
         for bad in ["0.0.0.0:18766", "100.64.1.3:18766", "127.0.0.1:0"] {
             assert!(FileConfig::parse(&with(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn preview_has_its_own_port_and_a_plain_origin() {
+        assert_eq!(FileConfig::parse(SAMPLE).unwrap().preview, None);
+        let with = |preview: &str| {
+            FileConfig::parse(&SAMPLE.replace(
+                "\"host_id\"",
+                &format!("\"cloud_mcp\": {{\"bind\": \"127.0.0.1:18766\"}}, \"preview\": {preview}, \"host_id\""),
+            ))
+            .map(|config| config.preview.unwrap())
+        };
+        let own = with(r#"{"bind": "127.0.0.1:28767"}"#).unwrap();
+        assert_eq!(own.origin_for("http://deck"), "http://deck:28767");
+        assert_eq!(own.origin_for("http://[::1]:18765"), "http://[::1]:28767");
+        assert_eq!(own.origin_for("https://a.b:8443"), "https://a.b:28767");
+        assert!(own.may_be_origin("http://other:28767"));
+        assert!(!own.may_be_origin("http://other:5173") && !own.may_be_origin("http://other"));
+        let moved = with(r#"{"bind": "127.0.0.1:28767", "public_port": 443}"#).unwrap();
+        assert_eq!(moved.origin_for("https://deck"), "https://deck:443");
+        assert!(moved.may_be_origin("https://deck") && !moved.may_be_origin("http://deck"));
+        assert!(moved.may_be_origin("http://deck:28767"));
+        let named =
+            with(r#"{"bind": "127.0.0.1:28767", "public_origin": "https://p.example.ts.net"}"#)
+                .unwrap();
+        assert_eq!(named.origin_for("https://deck"), "https://p.example.ts.net");
+        assert_eq!(named.public_authority(), Some("p.example.ts.net"));
+        assert!(named.may_be_origin("https://p.example.ts.net"));
+        assert!(named.may_be_origin("http://deck:28767") && !named.may_be_origin("https://deck"));
+        for bad in [
+            r#"{"bind": "0.0.0.0:28767"}"#,
+            r#"{"bind": "127.0.0.1:0"}"#,
+            r#"{"bind": "127.0.0.1:18767"}"#,
+            r#"{"bind": "127.0.0.1:18766"}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_port": 0}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_port": 1, "public_origin": "https://a"}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_origin": "a.example"}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_origin": "https://a/b"}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_origin": "https://a; script-src *"}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_origin": "https://"}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_origin": "https://a.example:443"}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_origin": "http://a.example:80"}"#,
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
         }
     }
 
