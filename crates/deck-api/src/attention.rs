@@ -341,6 +341,11 @@ pub struct AttentionDisplay {
     /// 開いている間だけ入れる。揃っていれば空で、省く。画面は「材料不足」の印を出す。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<PacketGap>,
+    /// 正式パック（#246）の対象（今も有効な登録がある。閉じた判断は、閉じたときに対象だったもの）なら
+    /// `true`。ほかは省く。画面は `true` の行だけ、問い・答えをライブの値でなく固定の提示版から描く。
+    /// 欄がない前の版は対象外として読む。保存はせず、画面に返す道でサービスが付ける。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explained: Option<bool>,
 }
 
 /// 判断パケット（判断待ちを出す側が揃える材料）で欠けているもの。

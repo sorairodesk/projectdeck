@@ -42,6 +42,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::answer::{self, Dropped, Hold, Holds, Notice, Outcome, SentAnswer};
 use crate::view::choices::{ChoiceButtons, ChoiceItem};
+use crate::view::explained::ExplainedGate;
 use crate::view::time::{now, utc_offset_secs};
 use crate::{browser, client};
 
@@ -106,7 +107,7 @@ fn show_receipt(id: AttentionId, text: String, ok: bool) {
 
 /// サービスが返した閉じた判断待ちから、答え終えた知らせを出す。答えはどの道（1タップの持ち・文章・権限の確認）
 /// でもここを通るので、似た判断待ちへ同じ答えを送るのもここから始める（切り替えを入れたものだけ、#270）。
-fn receipt_for(item: &AttentionItem) {
+pub(crate) fn receipt_for(item: &AttentionItem) {
     super::attention::answered(item);
     let summary = item
         .display
@@ -549,7 +550,13 @@ impl Sending {
 }
 
 #[component]
-pub fn AnswerPanel(item: AttentionItem) -> impl IntoView {
+pub fn AnswerPanel(
+    item: AttentionItem,
+    /// 提示版の対象外と分かっているとき（呼び出し側のカードがすでに確かめた）。再び提示版を取らない。
+    /// 印（`display.explained`）が `true` のときだけ、提示版を取る。
+    #[prop(optional)]
+    ungated: bool,
+) -> impl IntoView {
     let sending = Sending {
         id: StoredValue::new(item.id.clone()),
         ask: StoredValue::new(short_ask(&item)),
@@ -564,7 +571,22 @@ pub fn AnswerPanel(item: AttentionItem) -> impl IntoView {
             view! { <PermissionAnswer item=item.clone() request=request.clone() sending=sending /> }
                 .into_any()
         }
-        _ => view! { <ReplyAnswer item=item sending=sending /> }.into_any(),
+        // 正式パック（#246）の対象なら、提示版を描いて提示版の ID で答える欄にする。対象外は従来の欄。
+        _ if ungated || crate::answer::shows_live_question(&item) => {
+            view! { <ReplyAnswer item=item.clone() sending=sending /> }.into_any()
+        }
+        _ => {
+            let plain = item.clone();
+            view! {
+                <ExplainedGate
+                    item=item
+                    fallback=std::sync::Arc::new(move || {
+                        view! { <ReplyAnswer item=plain.clone() sending=sending /> }.into_any()
+                    })
+                />
+            }
+            .into_any()
+        }
     };
     view! {
         <div class="answer">

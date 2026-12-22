@@ -102,6 +102,10 @@ pub use service::{
 };
 // CI の直しの止めどころ（service/fix_loop.rs）。
 pub use service::{CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks};
+pub use service::{
+    DECISION_EXPLANATION_BUILD, PRESENTATION_REQUIRED, SCOPE_NOT_SUPPORTED, SCOPE_ROUTE_CONFLICT,
+    is_unprocessable,
+};
 pub use service::{DRAIN_MAX_SECS, DRAIN_PATH};
 pub use workspace::{Shell, Workspaces};
 // 判断待ちをスマホに知らせる。

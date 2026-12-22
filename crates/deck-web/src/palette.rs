@@ -614,6 +614,7 @@ mod tests {
             can_edit: false,
             impact: None,
             missing: Vec::new(),
+            explained: None,
         });
         item
     }

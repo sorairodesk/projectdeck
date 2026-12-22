@@ -127,6 +127,8 @@ impl Service {
                 events: Vec::new(),
                 moves,
                 response: None,
+
+                ..StoreWrite::default()
             },
         )?;
         self.publish(&inner, rev, 0)?;

@@ -35,6 +35,7 @@ impl Service {
             .open_attention
             .iter_mut()
             .for_each(attention::decorate);
+        self.mark_explained_in(&inner, &mut state.open_attention)?;
         // 看板のバッジは処理が続いている件だけから作る。
         let (active, finished) = self.visible_queue(std::mem::take(&mut state.merge_queue));
         state.merge_queue = active;
@@ -175,7 +176,8 @@ impl Service {
         });
     }
 
-    /// `since` より後の出来事と、以後の出来事を受け取る。`since` がなければ以後の分だけ。
+    /// `since` より後の出来事と、以後の出来事を受け取る。`since` がなければ以後の分だけ。`since` のあとに
+    /// 判断の説明パックの区分が変わっていれば、続きの代わりに `Gap` を1件だけ返す。
     pub fn subscribe(&self, since: Option<Rev>) -> Result<Subscription, ApiError> {
         let inner = lock(&self.inner);
         // 記録は inner を持って行うので、ここで購読すると backlog と重ならない。
@@ -189,6 +191,16 @@ impl Service {
             at: self.clock.now(),
             event: DeckEvent::Gap(Gap { since, reason }),
         };
+        // 区分の変更で変わる印（`explained`）は、記録した出来事（企画の更新）を当てても直らない。続きを
+        // 送ると画面の版だけが進んで古い印が残るので、変更より前の版からの再購読には状態を取り直させる。
+        if inner
+            .store
+            .decision_scopes_changed_rev()?
+            .is_some_and(|changed| since < changed)
+        {
+            backlog.push(gap("判断の説明パックの区分が変わった".into()));
+            return Ok(Subscription { backlog, live });
+        }
         let mut cursor = since;
         loop {
             match inner.store.events_since(cursor, REPLAY_PAGE)? {

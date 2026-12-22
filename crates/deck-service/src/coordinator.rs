@@ -453,6 +453,7 @@ impl Service {
         let mut runtime = lock(&self.runtime);
         self.pump_locked(runtime.as_mut());
         self.expire_attention(runtime.as_mut());
+        self.resend_pending_answers();
         self.decide_overnight(runtime.as_mut());
         self.report_interrupted_workers(runtime.as_mut());
         self.settle_stale_sessions(runtime.as_mut());

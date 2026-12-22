@@ -1,4 +1,7 @@
-use deck_api::{AnswerRequest, AttentionId, AttentionItem, AttentionRoute, ResolvedAttentionList};
+use deck_api::{
+    AnswerRequest, AttentionId, AttentionItem, AttentionRoute, DecisionPresentation,
+    ExplainedAnswerRequest, ResolvedAttentionList, decision_explanation_paths,
+};
 
 use super::{ClientError, json_call, json_call_keepalive, json_text};
 use crate::route;
@@ -34,6 +37,33 @@ pub async fn fetch_attention_stats(
             deck_api::ATTENTION_STATS_PATH
         ),
         None,
+    )
+    .await
+}
+
+/// 正式パックの対象の判断待ちの提示版を保存して返す（`POST /v2/attention/{attention}/presentation`）。
+/// 対象でなければ 409（[`deck_api::DECISION_NOT_ENROLLED`]）。
+pub async fn fetch_presentation(id: &AttentionId) -> Result<DecisionPresentation, ClientError> {
+    json_call(
+        "POST",
+        &decision_explanation_paths::PRESENTATION
+            .replace("{attention}", &deck_api::percent_encode(&id.0)),
+        None,
+    )
+    .await
+}
+
+/// 見せた提示版つきで答える（`POST /v2/attention/{attention}/explained-answer`）。
+/// 対象でなくなっていれば 409（[`deck_api::DECISION_NOT_ENROLLED`]）で、確定しない。
+pub async fn explained_answer(
+    id: &AttentionId,
+    request: &ExplainedAnswerRequest,
+) -> Result<AttentionItem, ClientError> {
+    json_call_keepalive(
+        "POST",
+        &decision_explanation_paths::EXPLAINED_ANSWER
+            .replace("{attention}", &deck_api::percent_encode(&id.0)),
+        Some(json_text(request)?),
     )
     .await
 }
