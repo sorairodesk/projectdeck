@@ -107,7 +107,9 @@ fn show_receipt(id: AttentionId, text: String, ok: bool) {
 
 /// サービスが返した閉じた判断待ちから、答え終えた知らせを出す。答えはどの道（1タップの持ち・文章・権限の確認）
 /// でもここを通るので、似た判断待ちへ同じ答えを送るのもここから始める（切り替えを入れたものだけ、#270）。
+/// 正式パックの欄の書きかけ（`view::explained`）も、ここで捨てる。
 pub(crate) fn receipt_for(item: &AttentionItem) {
+    explained::forget(&item.id);
     super::attention::answered(item);
     let summary = item
         .display
@@ -515,6 +517,7 @@ impl Sending {
         let ask = self.ask.get_value();
         self.busy.set(true);
         self.error.set(None);
+        explained::clear_error(&id);
         spawn_local(async move {
             // 送っている間に画面から消えることがある（出来事が先に届いた場合）。
             match client::answer_attention(&id, &request).await {
@@ -840,6 +843,7 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
     });
     let text = RwSignal::new(String::new());
     // 正式パック（#246）の対象から外れてこの欄に替わったときは、そこで書いていた文とエラーの文を引き継ぐ。
+    // 印が届き直すとこの欄も作り直されるので、書き足した文も書き戻しておく（引き継いだときだけ残る）。
     if let Some(handed) = explained::hand_over(&item.id) {
         text.set(handed.text);
         if handed.error.is_some() {
@@ -885,7 +889,11 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
             placeholder="文章で答える"
             aria-label="文章で答える"
             prop:value=move || text.get()
-            on:input=move |ev| text.set(event_target_value(&ev))
+            on:input=move |ev| {
+                let value = event_target_value(&ev);
+                sending.id.with_value(|id| explained::keep_text(id, value.clone()));
+                text.set(value);
+            }
         ></textarea>
         <div class="actions">
             <button

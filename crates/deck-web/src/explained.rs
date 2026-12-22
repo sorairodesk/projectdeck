@@ -137,11 +137,13 @@ pub fn view_of(presentation: &DecisionPresentation) -> ExplainedView {
 }
 
 /// 「修正して承認」を出すか。従来の回答欄と同じ条件（サービスが `display.can_edit` を付けた、1つ選択の質問）
-/// で、案は提示版のものを使う。
+/// で、案は提示版のものを使う。戻し方がなく選んで進められない判断（[`crate::answer::refuses_choice`]）では、
+/// サービスが断るので出さない。
 pub fn offers_edit(item: &AttentionItem, view: &ExplainedView) -> bool {
     item.display.as_ref().is_some_and(|d| d.can_edit)
         && !view.options.is_empty()
         && !view.multi_select
+        && !crate::answer::refuses_choice(item)
 }
 
 /// 選んだ案。提示を取り直して同じキーが別の案を指すようになったら選び直してもらうため、名前も持つ。
@@ -287,25 +289,44 @@ impl Drafts {
         edit(self.0.entry(id.clone()).or_default())
     }
 
-    /// 対象から外れて従来の回答欄に替わるときに、書いた文とエラーの文を引き渡す。渡したら手放す（従来の欄が
-    /// 持つ）。何も書いておらずエラーもなければ `None`。
+    /// 対象から外れて従来の回答欄に替わるときに、書いた文とエラーの文を引き渡す。何も書いておらずエラーも
+    /// なければ `None`。印が届き直すと従来の欄も作り直されるので、渡しても答え終えるまで（[`Self::forget`]）
+    /// 手放さない。従来の欄は、書き足した文を [`Self::keep_text`] で書き戻す。
     pub fn hand_over(&mut self, id: &AttentionId) -> Option<HandedOver> {
-        let draft = self.0.remove(id)?;
-        // 従来の欄に案の指定までは移せないので、直してほしいことも文章の欄へ入れる。
-        let text = [draft.text, draft.edits]
-            .into_iter()
-            .filter(|text| !text.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        (!text.is_empty() || draft.error.is_some()).then_some(HandedOver {
-            text,
-            error: draft.error,
+        let draft = self.0.get_mut(id)?;
+        // 従来の欄に案や見送りの理由の欄までは移せないので、書いた文は全部文章の欄へまとめる。
+        draft.text = [
+            std::mem::take(&mut draft.text),
+            std::mem::take(&mut draft.edits),
+            std::mem::take(&mut draft.reason_text),
+        ]
+        .into_iter()
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+        (!draft.text.is_empty() || draft.error.is_some()).then(|| HandedOver {
+            text: draft.text.clone(),
+            error: draft.error.clone(),
         })
     }
 
+    /// 引き渡したあとに、従来の欄で書き足した文。書きかけがなければ何もせず `false`。
+    pub fn keep_text(&mut self, id: &AttentionId, text: String) -> bool {
+        let Some(draft) = self.0.get_mut(id) else {
+            return false;
+        };
+        draft.text = text;
+        true
+    }
+
+    /// 送り直した。直前のエラーの文を消す。
+    pub fn clear_error(&mut self, id: &AttentionId) -> bool {
+        self.0.get_mut(id).is_some_and(|d| d.error.take().is_some())
+    }
+
     /// 答え終えた。書きかけを捨てる。
-    pub fn forget(&mut self, id: &AttentionId) {
-        self.0.remove(id);
+    pub fn forget(&mut self, id: &AttentionId) -> bool {
+        self.0.remove(id).is_some()
     }
 }
 
@@ -581,9 +602,13 @@ mod tests {
         let mut none = view.clone();
         none.options.clear();
         assert!(!offers_edit(&editable(true, Some(true)), &none));
-        let mut many = view;
+        let mut many = view.clone();
         many.multi_select = true;
         assert!(!offers_edit(&editable(true, Some(true)), &many));
+        // 戻せないのに戻し方がない判断は、選んで進められない。
+        let mut stuck = editable(true, Some(true));
+        stuck.risk = Some(deck_api::RiskTier::Irreversible);
+        assert!(!offers_edit(&stuck, &view));
     }
 
     #[test]
@@ -634,25 +659,41 @@ mod tests {
     }
 
     #[test]
-    fn leaving_the_scope_hands_the_written_text_to_the_ordinary_panel_once() {
+    fn leaving_the_scope_hands_everything_written_to_the_ordinary_panel_until_it_is_answered() {
         let id = AttentionId("a".into());
         let mut drafts = Drafts::default();
         assert_eq!(drafts.hand_over(&id), None);
+        assert!(!drafts.keep_text(&id, "x".into()));
         let view = view_of(&presentation());
         drafts.edit(&id, |d| {
             d.text = "書きかけ".into();
             d.write_edits("題を短く".into(), &view);
+            d.reason_text = "費用が合わない".into();
             d.error = Some("提示が更新されました".into());
         });
+        let handed = HandedOver {
+            text: "書きかけ\n\n題を短く\n\n費用が合わない".into(),
+            error: Some("提示が更新されました".into()),
+        };
+        assert_eq!(drafts.hand_over(&id), Some(handed.clone()));
+        // 印が届き直して従来の欄が作り直されても、同じ文が残る。書き足した文も残る。
+        assert_eq!(drafts.hand_over(&id), Some(handed));
+        assert!(drafts.keep_text(&id, "書き足した".into()));
+        assert!(drafts.clear_error(&id));
         assert_eq!(
             drafts.hand_over(&id),
             Some(HandedOver {
-                text: "書きかけ\n\n題を短く".into(),
-                error: Some("提示が更新されました".into()),
+                text: "書き足した".into(),
+                error: None,
             })
         );
+        // 答え終えたら残らない。
+        assert!(drafts.forget(&id));
         assert_eq!(drafts.hand_over(&id), None);
-        // 案を選んだだけなら、渡すものはない。
+        // 理由だけを書いていても渡す。案を選んだだけなら、渡すものはない。
+        drafts.edit(&id, |d| d.reason_text = "費用が合わない".into());
+        assert_eq!(drafts.hand_over(&id).unwrap().text, "費用が合わない");
+        drafts.forget(&id);
         drafts.edit(&id, |d| d.toggle(&view.options[0], &view));
         assert_eq!(drafts.hand_over(&id), None);
     }

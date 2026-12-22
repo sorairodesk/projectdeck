@@ -25,12 +25,22 @@ fn drafts() -> ArcRwSignal<Drafts> {
 
 /// 対象から外れて従来の回答欄に替わった判断待ちの、書きかけの文とエラーの文を受け取る。
 pub(super) fn hand_over(id: &AttentionId) -> Option<HandedOver> {
-    let all = drafts();
-    all.try_maybe_update(|d| {
-        let handed = d.hand_over(id);
-        (handed.is_some(), handed)
-    })
-    .flatten()
+    drafts().try_update(|d| d.hand_over(id)).flatten()
+}
+
+/// 引き継いだあとに従来の欄で書き足した文を、欄が作り直されても残るように書き戻す。
+pub(super) fn keep_text(id: &AttentionId, text: String) {
+    drafts().maybe_update(|d| d.keep_text(id, text));
+}
+
+/// 従来の欄から送り直した。引き継いだエラーの文を消す。
+pub(super) fn clear_error(id: &AttentionId) {
+    drafts().maybe_update(|d| d.clear_error(id));
+}
+
+/// 答え終えた。書きかけを捨てる。
+pub(super) fn forget(id: &AttentionId) {
+    drafts().maybe_update(|d| d.forget(id));
 }
 
 /// 見せている提示版と再送用の鍵から、送る要求を作る。送るものがなければ `None`。
@@ -178,9 +188,9 @@ fn ExplainedAnswer(
             };
             match result {
                 Ok(item) => {
-                    receipt_for(&item);
                     done.try_set(true);
-                    drafts().update(|d| d.forget(&id));
+                    // 書きかけもここで捨てる。
+                    receipt_for(&item);
                 }
                 Err(failure) if explained::needs_re_presentation(&failure) => {
                     failed(

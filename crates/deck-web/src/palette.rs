@@ -378,8 +378,14 @@ pub fn answer_choices(item: &AttentionItem, now: Timestamp) -> Choices {
         pick: Pick::Open(route::attention_href(&item.id)),
     };
     if !shows_live_question(item) {
+        // 「順にさばく」では番号の欄が出ないので、題で見分けられるように付ける。
+        let origin = item
+            .work
+            .as_ref()
+            .map(|w| format!("・#{}", w.issue.0))
+            .unwrap_or_default();
         return Choices {
-            title: ask_or_label(item, ""),
+            title: ask_or_label(item, &origin),
             note: Some(
                 "見せた内容と答えを残す質問です。開いて、内容を確かめてから答えます。".to_owned(),
             ),
@@ -780,7 +786,7 @@ mod tests {
         let item = one_tap(ask("a", "どれにしますか"), &["A 案", "B 案"], Some(1));
         let mut explained = marked(item.clone(), Some(true));
         let picked = answer_choices(&explained, now());
-        assert_eq!(picked.title, "質問");
+        assert_eq!(picked.title, "質問・#7");
         assert_eq!(picked.items.len(), 1);
         assert_eq!(picked.items[0].pick, Pick::Open("#/attention/a".into()));
         assert!(!format!("{picked:?}").contains("どれにしますか"));
@@ -791,7 +797,10 @@ mod tests {
             how: Some("相手に訂正を送る".into()),
             until: None,
         });
-        assert_eq!(answer_choices(&explained, now()).title, "質問");
+        assert_eq!(answer_choices(&explained, now()).title, "質問・#7");
+        // 対象の質問どうしは、作業の番号で見分けられる。
+        explained.work.as_mut().unwrap().issue = IssueNumber(8);
+        assert_eq!(answer_choices(&explained, now()).title, "質問・#8");
 
         // 対象外は従来どおり、その場で答える。`display` のない前の版は、開いて答える。
         let [off, unmarked, old] = not_explained(&item);

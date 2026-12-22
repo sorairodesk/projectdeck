@@ -917,7 +917,8 @@ pub fn sort_projects(cards: &mut [ProjectCard]) {
     });
 }
 
-/// 企画の画面の dot の欄に出す、注意が要るもの（開いている判断待ちの問い）。新しい順に `limit` 件まで。
+/// 企画の開いている判断待ちの1行ずつ。新しい順に `limit` 件まで。企画の画面の dot の欄が、変わったら報告を
+/// 取り直すきっかけに使う（欄に出すのは、サービスが返す報告の中身）。
 /// `hidden`（この端末でスヌーズ中のもの）は除く。正式パックの対象（`display.explained`、#246）は、問いの
 /// 代わりに種類と作業を出す（[`crate::answer::ask_or_label`]）。
 pub fn project_attention(
