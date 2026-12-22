@@ -119,6 +119,7 @@ mod measurement;
 mod pressure;
 mod pressure_access;
 mod pressure_policy;
+mod preview;
 mod projects;
 mod reports;
 mod restart_permission;
@@ -410,6 +411,8 @@ pub struct Service {
     pub(crate) mcp_calls: crate::mcp_calls::McpCalls,
     /// Deck の側が使う MCP サーバーの一覧（`crate::mcp_servers`、#88）。
     pub(crate) mcp_servers: crate::mcp_servers::McpServers,
+    /// このサービスが始めたプレビュー（`preview.rs`、#102）。
+    previews: preview::Previews,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
     block_reads: Arc<tokio::sync::Semaphore>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
@@ -948,6 +951,7 @@ impl Service {
             mcp_servers: crate::mcp_servers::McpServers::open(
                 data_dir.join(crate::mcp_servers::MCP_SERVERS_FILE),
             ),
+            previews: Default::default(),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
                 sessions::CONCURRENT_BLOCK_READS,
@@ -1639,6 +1643,7 @@ impl Service {
         let resumable: Vec<SessionId> =
             held.into_iter().filter(|id| !queued.contains(id)).collect();
         self.keep_resumable(&resumable);
+        self.stop_previews();
     }
 
     // ---- 書き込み ----

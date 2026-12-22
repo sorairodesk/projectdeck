@@ -35,6 +35,7 @@ mod overnight;
 mod perf;
 mod perf_watch;
 mod pressure;
+mod preview;
 mod projects;
 mod reports;
 mod risk;
