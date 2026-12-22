@@ -1,10 +1,10 @@
 use deck_api::{
-    ProjectId, ProjectKind, ProjectRoute, ProjectSummary, SetProjectActiveRequest,
-    SetProjectKindsRequest,
+    ICON_SUGGESTIONS_PATH, IconSuggestions, ProjectId, ProjectKind, ProjectRoute, ProjectSummary,
+    SetProjectActiveRequest, SetProjectKindsRequest, SuggestIconsRequest,
 };
-use web_sys::{AbortSignal, File, RequestInit};
+use web_sys::{AbortSignal, Blob, RequestInit};
 
-use super::{ClientError, REQUEST_TIMEOUT_MS, fetch, json_call, json_text, send};
+use super::{ClientError, REQUEST_TIMEOUT_MS, fetch, json_call, json_call_within, json_text, send};
 use crate::route;
 
 /// 企画の Active を切り替える（`POST /v2/projects/{project}/active`）。
@@ -28,8 +28,8 @@ pub async fn set_project_kinds(
 }
 
 /// 企画のアイコンを登録・変更する（`POST /v2/projects/{project}/icon`）。本文は画像そのもので、
-/// `Content-Type` はブラウザがファイルの種類から付ける。反映は出来事のストリームで届く。
-pub async fn set_project_icon(project: &ProjectId, image: &File) -> Result<(), ClientError> {
+/// `Content-Type` はブラウザが画像の種類から付ける。反映は出来事のストリームで届く。
+pub async fn set_project_icon(project: &ProjectId, image: &Blob) -> Result<(), ClientError> {
     let init = RequestInit::new();
     init.set_method("POST");
     init.set_signal(Some(&AbortSignal::timeout_with_u32(REQUEST_TIMEOUT_MS)));
@@ -52,4 +52,21 @@ pub async fn remove_project_icon(project: &ProjectId) -> Result<(), ClientError>
     )
     .await
     .map(drop)
+}
+
+/// アイコンの提案を待つ時間の上限。サービスの上限（README の取得と AI の呼び出し）より少し長くする。
+const ICON_SUGGEST_TIMEOUT_MS: u32 = 180_000;
+
+/// 企画のアイコンの候補を AI に選んでもらう（`POST /v2/project-icon-suggestions`、#169）。企画は変わらない。
+pub async fn suggest_icons(project: &ProjectId) -> Result<IconSuggestions, ClientError> {
+    let body = json_text(&SuggestIconsRequest {
+        project: project.clone(),
+    })?;
+    json_call_within(
+        "POST",
+        ICON_SUGGESTIONS_PATH,
+        Some(body),
+        ICON_SUGGEST_TIMEOUT_MS,
+    )
+    .await
 }
