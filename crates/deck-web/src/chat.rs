@@ -1,5 +1,6 @@
 //! 開いている会話の状態と、画面に出す判断。ブラウザに触れないので、そのまま試験できる。
 
+use crate::sort::SmallSort;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -277,7 +278,7 @@ pub fn agent_config_label(uses: &[AgentConfigUse]) -> Option<String> {
             let last = mine.last()?;
             let short: String = last.commit.chars().take(12).collect();
             let mut kinds: Vec<&str> = mine.iter().map(|u| u.commit.as_str()).collect();
-            kinds.sort_unstable();
+            kinds.small_sort();
             kinds.dedup();
             Some(if kinds.len() > 1 {
                 format!(
@@ -303,7 +304,7 @@ pub fn cli_version_label(launches: &[LaunchStamp], current: Option<&str>) -> Opt
         .collect();
     let now = current.or_else(|| read.last().copied())?;
     let mut kinds = read.clone();
-    kinds.sort_unstable();
+    kinds.small_sort();
     kinds.dedup();
     Some(if kinds.len() > 1 {
         format!(

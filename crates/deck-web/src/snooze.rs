@@ -20,6 +20,7 @@
 //! それより新しい版の状態に判断待ちが無いときだけにする（裏から戻ったばかりのタブの古い状態で、
 //! ほかのタブが今スヌーズしたものを捨てない）。
 
+use crate::sort::SmallSort;
 use std::collections::{BTreeMap, HashSet};
 
 use deck_api::{
@@ -237,7 +238,7 @@ impl Snoozes {
             .filter(|(id, _)| Some(id.as_str()) != keep)
             .map(|(id, snooze)| (snooze.at, id.clone()))
             .collect();
-        order.sort();
+        order.small_sort();
         let over = self.items.len() - MAX_ENTRIES;
         for (_, id) in order.into_iter().take(over) {
             self.items.remove(&id);
@@ -308,7 +309,7 @@ pub fn deadline_badge(
 /// 出し、残りは新しい順。判断待ちの画面、Deck の一番上の帯、右の欄で同じ並びにする。
 pub fn sort(items: &mut [&AttentionItem], now: Timestamp) {
     let now = now.unix_secs();
-    items.sort_by_key(|item| {
+    items.small_sort_by_key(|item| {
         match timeout(item)
             .map(|(deadline, _)| deadline.unix_secs())
             .filter(|deadline| deadline.saturating_sub(now) <= URGENT_SECS)
@@ -350,7 +351,7 @@ pub fn snoozed<'a>(
         .iter()
         .filter_map(|item| Some((item, snoozes.until(&item.id, now)?)))
         .collect();
-    snoozed.sort_by_key(|(item, until)| (*until, item.id.0.clone()));
+    snoozed.small_sort_by_key(|(item, until)| (*until, item.id.0.clone()));
     snoozed
 }
 

@@ -19,6 +19,7 @@ use deck_api::{
 };
 
 use crate::answer;
+use crate::sort::SmallSort;
 
 pub use deck_api::attention_groups::{MergeGroup, can_send_together, group_of, groups, similar};
 
@@ -103,7 +104,7 @@ pub fn earlier_answers(
         })
         .filter(|r| similar(item, r).is_some())
         .collect();
-    closed.sort_by_key(|r| std::cmp::Reverse(r.resolved_at));
+    closed.small_sort_by_key(|r| std::cmp::Reverse(r.resolved_at));
     let mut found: Vec<EarlierAnswer> = Vec::new();
     for r in closed {
         let Some(answer) = r

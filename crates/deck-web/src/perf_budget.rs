@@ -4,6 +4,7 @@
 //! 判定に要る回数は deck-api の [`PerfOp::budget_ms`]・[`PerfOp::label`]・[`PERF_MIN_COUNT`] を読む
 //! （サービスの週に1回の見張りと同じ表、#689）。決めた理由は deck-api の `perf.rs` の説明。
 
+use crate::sort::SmallSort;
 use deck_api::{PERF_MIN_COUNT, PERF_PATH, PerfOp, PerfOpStats, PerfReport};
 
 /// 数える日数の選択肢。サービスの既定は 7、上限は 30。
@@ -95,7 +96,7 @@ pub fn rows(report: &PerfReport) -> Vec<PerfRow> {
             }
         })
         .collect();
-    rows.sort_by_key(|row| row.verdict != Verdict::Over);
+    rows.small_sort_by_key(|row| row.verdict != Verdict::Over);
     rows
 }
 
