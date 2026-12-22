@@ -351,7 +351,7 @@ fn tools() -> Value {
         {
             "name": "start_track_session",
             "annotations": scopes::hints(false, true),
-            "description": format!("Track の Issue の worktree で、作業用のセッションを始める。作業で触る区画（lanes）がほかの Track に使われていれば始めず、status が waiting の結果を返す。そのときは、使っている Track が Done の列に入るかしまわれたら、Deck がこの指示で自動で始める。{APPROVAL_NOTE}"),
+            "description": format!("Track の Issue の worktree で、作業用のセッションを始める。作業で触る区画（lanes）がほかの Track に使われていれば始めず、status が waiting の結果を返す。そのときは、使っている Track が Done の列に入るかしまわれたら、Deck がこの指示で自動で始める。ホストの枠か機械の重さで始められないときも waiting で、順番待ちに入り、空きしだい Deck が自動で始める。{APPROVAL_NOTE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -362,7 +362,7 @@ fn tools() -> Value {
                     "model": { "type": "string", "description": "作業に使うモデル（sonnet、opus など）。省くと Track のモデル、企画の設定、既定の順" },
                     "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "推論の強さ。省くと企画の設定か既定" },
                     "lanes": LANES_SCHEMA.clone(),
-                    "host": { "type": "string", "description": "起こすホスト（deck_state の hosts にある host。サービスの PC は service でもよい）。省くと、企画で決めた PC か、決めていなければ空き（ディスクの空き、ホストごとの作業の上限、CPU）を見て Deck が選ぶ。空きのないホストは断る" },
+                    "host": { "type": "string", "description": "起こすホスト（deck_state の hosts にある host。サービスの PC は service でもよい）。省くと、企画で決めた PC か、決めていなければ空き（ディスクの空き、ホストごとの作業の上限、メモリ、CPU）を見て Deck が選ぶ" },
                     "clarify": {
                         "type": "object",
                         "description": "作業の前に曖昧な点と食い違いを確かめた結果。asked か none のどちらか1つと、analyzed を渡す（どれか1つは要る）。asked の問いと答えは「作業の前に決めたこと」、analyzed.found は「作業の前に確かめた食い違い」として、Deck が prompt の後ろに足す。企画の書類に constitution.md があれば、clarify を省いても「この企画の原則」として足す",
@@ -684,6 +684,7 @@ pub(crate) fn duet_call(
         "deck_state" => {
             let options = StateOptions::from_arguments(arguments)?;
             let mut summary = state_summary(service.snapshot()?, &all, &options);
+            service.mark_waiting_tracks(&mut summary);
             if options.wants("hosts") {
                 summary["hosts"] = hosts_summary(service, &options)?;
             }
@@ -836,6 +837,7 @@ fn call(
         "deck_state" => {
             let options = StateOptions::from_arguments(arguments)?;
             let mut summary = state_summary(service.snapshot()?, &in_scope, &options);
+            service.mark_waiting_tracks(&mut summary);
             if options.wants("ideas") {
                 let in_scope = |p: &ProjectId| in_scope(p) && options.project_matches(p);
                 summary["ideas"] = ideas_summary(service, &in_scope, scope.is_none());

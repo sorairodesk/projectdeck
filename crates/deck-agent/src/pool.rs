@@ -7,7 +7,8 @@
 //!   `--resume` する。
 //! - 順番待ち：上限に達していて止められるプロセスがない。発言をためておき、空いたら起こして送る。
 //!
-//! 処理中と、権限の確認を待っているプロセスは止めない。止めたセッションと順番待ちはメモリにだけ持つので、
+//! 処理中と、権限の確認を待っているプロセスは止めない。ターンが終わっていても、裏の作業（コマンド、
+//! サブエージェント）が動いているプロセスは止めない（#807。止めると裏の作業が失われる）。止めたセッションと順番待ちはメモリにだけ持つので、
 //! サービスを再起動すると、順番待ちの発言は失われる。
 
 use std::collections::HashMap;
@@ -164,11 +165,17 @@ impl<R: AgentRuntime> ProcessPool<R> {
             .count()
     }
 
+    /// 止めてよいプロセス。ターンの途中でなく、裏の作業も動いていないもの。
+    fn stoppable(&self) -> impl Iterator<Item = (&SessionId, &Tracked)> {
+        let background = self.inner.background_sessions();
+        self.sessions.iter().filter(move |(id, tracked)| {
+            matches!(tracked.slot, Slot::Running { busy: false }) && !background.contains(id)
+        })
+    }
+
     /// 止めてよいプロセスのうち、無操作がいちばん長いもの。
     fn longest_idle(&self) -> Option<SessionId> {
-        self.sessions
-            .iter()
-            .filter(|(_, tracked)| matches!(tracked.slot, Slot::Running { busy: false }))
+        self.stoppable()
             .min_by_key(|(id, tracked)| (tracked.last_activity.unix_secs(), &id.0))
             .map(|(id, _)| id.clone())
     }
@@ -232,12 +239,8 @@ impl<R: AgentRuntime> ProcessPool<R> {
         };
         let now = (self.clock)();
         let idle: Vec<SessionId> = self
-            .sessions
-            .iter()
-            .filter(|(_, tracked)| {
-                matches!(tracked.slot, Slot::Running { busy: false })
-                    && tracked.last_activity.secs_until(now) >= i64::from(limit)
-            })
+            .stoppable()
+            .filter(|(_, tracked)| tracked.last_activity.secs_until(now) >= i64::from(limit))
             .map(|(id, _)| id.clone())
             .collect();
         for id in idle {
@@ -517,6 +520,20 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
                 .map(|(id, _)| id.clone()),
         );
         live
+    }
+
+    fn background_sessions(&self) -> Vec<SessionId> {
+        self.inner.background_sessions()
+    }
+
+    /// 待機しているプロセスを、[`PoolLimits::idle_stop_secs`] を待たずに止める。
+    fn park(&mut self, session: &SessionId) -> bool {
+        self.sync();
+        let stoppable = self.stoppable().any(|(id, _)| id == session);
+        if stoppable {
+            self.stop(session);
+        }
+        stoppable
     }
 
     fn executor_name(&self) -> &'static str {

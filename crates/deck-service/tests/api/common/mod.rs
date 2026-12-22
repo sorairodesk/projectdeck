@@ -63,6 +63,8 @@ pub struct RuntimeState {
     pub on_close: HashMap<SessionId, Vec<DeckEvent>>,
     /// 次の取り出しで渡す実行の記録（#160）。
     pub spans: Vec<TraceSpan>,
+    /// 裏の作業が動いているセッション（#807）。
+    pub background: Vec<SessionId>,
 }
 
 /// [`FakeAgentRuntime`] に、本物の deck-agent が出す出来事を足した差し替え。
@@ -86,6 +88,10 @@ impl AgentRuntime for TestRuntime {
 
     fn live_sessions(&self) -> Vec<SessionId> {
         self.0.lock().unwrap().fake.live_sessions()
+    }
+
+    fn background_sessions(&self) -> Vec<SessionId> {
+        self.0.lock().unwrap().background.clone()
     }
 
     fn start(&mut self, spec: LaunchSpec) -> Result<StartedSession, AgentError> {

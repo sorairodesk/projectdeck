@@ -28,7 +28,7 @@ pub(crate) fn is_dot_write(id: &AttentionId) -> bool {
 }
 
 /// 行う内容を確定した dot の書き込み1件。
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(super) enum DotWrite {
     CreateTrack {
@@ -791,7 +791,7 @@ impl Service {
             self.post_move_reason(&write, now);
             return Ok(value);
         }
-        self.process_dot_write(runtime.as_mut(), &write, Some(coordinator))
+        self.run_dot_write(runtime.as_mut(), &write, Some(coordinator))
     }
 
     /// bot が理由を添えて Track を動かしたら、理由を Track のスレッドに1行書く。書けなくても、
@@ -1485,7 +1485,7 @@ impl Service {
         if let Some(write) = write.filter(|w| !w.changes_track())
             && !lock(&self.inner).performed_dot_writes.contains(&id)
         {
-            result = Some(self.process_dot_write(runtime, write, requester.as_ref())?);
+            result = Some(self.run_dot_write(runtime, write, requester.as_ref())?);
             lock(&self.inner).performed_dot_writes.insert(id.clone());
         }
         let mut inner = lock(&self.inner);
@@ -1655,7 +1655,7 @@ impl Service {
     /// 子プロセスを操作する書き込みと、マージキューに入れる書き込みを行う。`runtime` のロックを持ったまま
     /// 呼ぶ。始めたか送ったセッションは、頼んだ dot（`requester`）の worker にして、節目を知らせる
     /// （`dot_workers.rs`）。
-    fn process_dot_write(
+    pub(super) fn process_dot_write(
         &self,
         runtime: &mut dyn AgentRuntime,
         write: &DotWrite,

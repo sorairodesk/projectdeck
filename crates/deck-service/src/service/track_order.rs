@@ -353,6 +353,8 @@ impl Service {
         }
         let mut runtime = lock(&self.runtime);
         let state = lock(&self.inner).store.state()?;
+        // 作業の終わった会話のプロセスを止めて、メモリを空けてから始める（#807）。
+        self.park_finished_sessions(runtime.as_mut(), &state);
         // 判断待ちが多い企画は、始めずに待つ（下回ったら次の回に始める）。
         let held = super::todo_notice::attention_held(&state);
         // ハーネスを読めない判断待ちのうち、もう当てはまらないものを閉じる（#296）。
@@ -375,7 +377,8 @@ impl Service {
                 self.record_auto_start(&track.id, outcome)?;
             }
         }
-        Ok(())
+        // 続けて、ホストの空きを待っている作業（#807）。
+        self.start_waiting_tracks(runtime.as_mut())
     }
 
     /// `runtime` のロックを持ったまま呼ぶ。企画が選んだハーネスを読めないときは始めず、判断待ちを出して
@@ -408,8 +411,9 @@ impl Service {
         if outcome.error.as_deref().is_some_and(|error| {
             super::budget_policy::is_budget_refusal(error)
                 || super::claude_account::is_account_refusal(error)
+                || super::devices::is_busy_refusal(error)
         }) {
-            // 企画のアカウントを使えないときも同じく待つ（直ったら次の回に始める。#646）。
+            // 企画のアカウントを使えないとき（#646）と、ホストが混んでいるとき（#807）も同じく待つ。
             return Ok(None);
         }
         // 起動のときに読み直したハーネスが、読んだあとに読めなくなっていたら、同じく待つ。

@@ -260,6 +260,17 @@ where
             .collect()
     }
 
+    fn background_sessions(&self) -> Vec<SessionId> {
+        self.sessions
+            .iter()
+            .filter(|(_, handle)| {
+                let machine = lock(&handle.machine);
+                machine.exit_code().is_none() && machine.background_tasks() > 0
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     fn executor_name(&self) -> &'static str {
         self.launcher.executor().name()
     }

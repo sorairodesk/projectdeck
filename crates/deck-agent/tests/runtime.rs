@@ -482,6 +482,76 @@ fn pool_keeps_a_permission_wait_and_queues_until_a_slot_opens() {
     assert_eq!(pool.live_sessions(), [second]);
 }
 
+/// 動いている裏の作業の一覧（Claude Code の `background_tasks_changed`）。
+fn background(process: &Process, tasks: serde_json::Value) {
+    process
+        .print(json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": tasks }));
+}
+
+/// 裏の作業の一覧が読まれるまで待つ。出来事にはならないので、`background_sessions` を見る。
+fn wait_background(pool: &Pool, id: &SessionId, running: bool) {
+    for _ in 0..500 {
+        if pool.background_sessions().contains(id) == running {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("裏の作業の知らせが届かない");
+}
+
+/// ターンが終わっても裏の作業が動いていれば、時間でも件数の上限でも頼まれても止めない（#807）。
+#[test]
+fn pool_never_stops_a_process_with_background_work() {
+    let launcher = Launcher::default();
+    let (mut pool, clock) = pool(&launcher, Some(1), Some(60));
+    let first = pool.start(chat("a")).unwrap().id;
+    background(
+        &launcher.process(0),
+        json!([{ "task_id": "b1", "task_type": "local_bash", "description": "build" }]),
+    );
+    finish_turn(&mut pool, &first, &launcher.process(0));
+    wait_background(&pool, &first, true);
+
+    clock.fetch_add(3_600, Ordering::SeqCst);
+    pool.drain_events();
+    assert!(pool.parked_sessions().is_empty(), "時間では止めない");
+    assert!(!pool.park(&first), "頼まれても止めない");
+    let second = pool.start(chat("b")).unwrap();
+    assert_eq!(second.pid, 0, "止めずに、順番待ちにする");
+    assert!(!pool.can_run_now(&second.id));
+
+    // 見張り（ambient）だけが残っても、作業は動いていない。
+    background(
+        &launcher.process(0),
+        json!([{ "task_id": "m1", "task_type": "monitor", "description": "watch", "ambient": true }]),
+    );
+    wait_background(&pool, &first, false);
+    pool.drain_events();
+    assert_eq!(pool.parked_sessions(), [first]);
+    assert_eq!(launcher.process(1).spec.session_id, Some(second.id));
+}
+
+#[test]
+fn pool_parks_an_idle_process_on_request_and_resumes_it() {
+    let launcher = Launcher::default();
+    let (mut pool, _clock) = pool(&launcher, None, None);
+    let id = pool.start(chat("a")).unwrap().id;
+    assert!(!pool.park(&id), "ターンの途中は止めない");
+    finish_turn(&mut pool, &id, &launcher.process(0));
+    assert!(pool.park(&id));
+    assert!(!pool.park(&id), "もう止めてある");
+    assert!(pool.live_sessions().is_empty());
+    assert_eq!(pool.parked_sessions(), std::slice::from_ref(&id));
+    assert!(!pool.drain_events().iter().any(state_is(SessionState::Done)));
+
+    pool.send(&id, "続き").unwrap();
+    assert_eq!(
+        launcher.process(1).spec.start,
+        StartFrom::Resume(id.clone())
+    );
+    assert_eq!(pool.live_sessions(), [id]);
+}
+
 #[test]
 fn pool_closes_queued_and_parked_sessions_without_launching() {
     let launcher = Launcher::default();

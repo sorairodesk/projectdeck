@@ -7,6 +7,14 @@ fn launched_spec(h: &Harness) -> LaunchSpec {
     }
 }
 
+/// 作業用のセッションをターンの途中にする。枠を使うのは動いている会話だけ（#807）。
+pub fn working(h: &Harness, started: &AgentSession) {
+    let mut busy = started.clone();
+    busy.state = SessionState::Working;
+    h.runtime.push(DeckEvent::SessionUpdated(busy));
+    h.service.pump_runtime();
+}
+
 #[tokio::test]
 async fn work_sessions_run_on_the_device_that_is_marked_available() {
     let h = harness_full(MemoryStore::default(), None, true, None, devices());
@@ -34,7 +42,8 @@ async fn work_sessions_run_on_the_device_that_is_marked_available() {
     assert_eq!(phone.changed_at, Some(at(T0)));
     let mut work = start_request(SessionRole::Work, "w1");
     work.target = BindingTarget::Work(work_ref(1));
-    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    let started = read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    working(&h, &started.session);
     let spec = launched_spec(&h);
     assert_eq!(spec.remote, None);
     assert_eq!(spec.cwd, PathBuf::from("/tmp/ws-work"));
@@ -279,7 +288,8 @@ async fn host_capacity_lists_each_host_with_its_work_sessions_and_project_pools(
             .with_service_pid(42),
         )
         .unwrap();
-    h.start(SessionRole::Work, "capacity-1").await;
+    let started = h.start(SessionRole::Work, "capacity-1").await;
+    working(&h, &started.session);
     read::<ProjectHosts>(
         h.post(
             "/v2/projects/p/hosts",
@@ -327,7 +337,8 @@ async fn new_work_avoids_hosts_at_their_session_limit() {
     h.service.poll_works().unwrap();
     let mut work = start_request(SessionRole::Work, "limit-1");
     work.target = BindingTarget::Work(work_ref(1));
-    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    let started = read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    working(&h, &started.session);
     assert_eq!(launched_spec(&h).remote, None);
 
     // サービスの PC は上限の1件に届いていて、ほかに使える端末もないので断る。
@@ -347,7 +358,8 @@ async fn new_work_avoids_hosts_at_their_session_limit() {
     let on = SetDeviceAvailableRequest { available: true };
     read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
     work.idempotency_key = key("limit-3");
-    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    let on_mac = read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    working(&h, &on_mac.session);
     assert_eq!(
         launched_spec(&h).remote.map(|remote| remote.host),
         Some(HostId("macbook".into()))
@@ -374,7 +386,8 @@ async fn new_work_skips_explicit_devices_unless_the_project_chose_one() {
 
     let mut work = start_request(SessionRole::Work, "explicit-1");
     work.target = BindingTarget::Work(work_ref(1));
-    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    let started = read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    working(&h, &started.session);
     assert_eq!(launched_spec(&h).remote, None);
 
     // サービスの PC が上限に届いても、explicit の Mac へは逃がさず、わけを添えて断る。
@@ -638,7 +651,8 @@ async fn sessions_get_the_gh_account_of_the_github_owner() {
     // 作業用のセッションは、Issue の repo の owner のアカウントを使う。
     let mut work = start_request(SessionRole::Work, "w1");
     work.target = BindingTarget::Work(work_ref(1));
-    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    let started = read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    working(&h, &started.session);
     let spec = launched_spec(&h);
     assert_eq!(spec.remote, None);
     assert_eq!(spec.env, gh_env("/home/u/deck-gh"));

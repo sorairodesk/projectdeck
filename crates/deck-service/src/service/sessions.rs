@@ -736,6 +736,7 @@ impl Service {
         if let Some(once) = once {
             self.use_budget_once(once);
         }
+        self.note_work_start(role, &response.session);
         Ok(response)
     }
 

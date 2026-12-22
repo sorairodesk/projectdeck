@@ -5,11 +5,19 @@ use std::collections::BTreeMap;
 use deck_agent::RemoteHost;
 use deck_api::*;
 
-use super::{Service, conflict, internal, lock, not_found, stored_project};
+use super::{Service, conflict, internal, lock, not_found, stored_project, work_slots};
 use crate::WorkHostError;
 use crate::devices::PlaceError;
 use crate::host_status::{AccountUsage, ClaudeBlockLeft, HostMonitor, SessionInfo};
 use deck_store::StoredState;
+
+/// ホストが混んでいて、待てば始められる断りの文の頭。
+const HOSTS_BUSY: &str = "ホストが混んでいるので、新しい作業はまだ始められない";
+
+/// ホストが混んでいるだけの断りか（#807）。始める側は失敗にせず、空くのを待つ。
+pub(super) fn is_busy_refusal(message: &str) -> bool {
+    message.starts_with(HOSTS_BUSY)
+}
 
 impl Service {
     /// 判断待ちがまだ開いているか（ntfy の知らせを送る前に確かめる）。読めなければ `false`。
@@ -105,21 +113,24 @@ impl Service {
         }
     }
 
-    /// ホストごとの、動いている Deck の作業用のセッションの数。
+    /// ホストごとの、枠を使っている作業用のセッションの数（`work_slots.rs`）。待機中は数えない。
     fn work_sessions_by_host(&self, state: &StoredState) -> BTreeMap<HostId, u32> {
+        let background = self.background_in_slots();
         let mut work_sessions: BTreeMap<HostId, u32> = BTreeMap::new();
         for session in &state.sessions {
-            if session.role == Some(SessionRole::Work)
-                && matches!(session.ownership, Ownership::Owned(_))
-                && !matches!(
-                    session.state,
-                    SessionState::Done | SessionState::Failed | SessionState::Unknown
-                )
-            {
+            if work_slots::takes_slot(session, &background) {
                 *work_sessions.entry(self.session_host(session)).or_default() += 1;
             }
         }
         work_sessions
+    }
+
+    /// 作業を始めたことを、そのホストの重さの見込みに入れる（`devices/placement.rs`）。
+    pub(super) fn note_work_start(&self, role: SessionRole, session: &AgentSession) {
+        if role == SessionRole::Work {
+            let host = self.session_host(session);
+            self.devices.capacity().note_start(&host, self.clock.now());
+        }
     }
 
     /// 新しい作業用のセッションを、どのホストで起こし、どこにフォルダを置くか。`host` は bot が
@@ -213,10 +224,12 @@ impl Service {
                     .iter()
                     .map(|(host, why)| format!("{}: {}", self.host_name(host), why.describe()))
                     .collect();
-                format!(
-                    "新しい作業を置けるホストがない（{}）。動いている作業が終わるか、空きができるのを待つ",
-                    reasons.join("、")
-                )
+                // 1台でも、待てば空くホストがあれば待てる。
+                let head = match refused.iter().any(|(_, why)| why.passes()) {
+                    true => HOSTS_BUSY,
+                    false => "新しい作業を置けるホストがない",
+                };
+                format!("{head}（{}）", reasons.join("、"))
             }
         }
     }

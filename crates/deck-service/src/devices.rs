@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::WorkspaceResolver;
 use crate::tunnel::Tunnels;
 use capacity::{HostCapacities, ProbeTarget};
-use placement::{Candidate, DEFAULT_MAX_WORK_SESSIONS, Refusal};
+use placement::{Candidate, Refusal};
 
 /// SSH で入って作業用のセッションを動かす端末の設定。
 #[derive(Clone)]
@@ -151,7 +151,7 @@ pub struct Devices {
     /// ホストごとの空き。
     capacity: HostCapacities,
     /// ホストごとの、同時に動かす作業用のセッションの上限（設定の `max_work_sessions`）。
-    /// ないホストは [`DEFAULT_MAX_WORK_SESSIONS`]。
+    /// ないホストは、件数では止めない（機械の重さで待たせる、[`placement`]）。
     limits: BTreeMap<HostId, u32>,
     /// `host` を省いた作業を置かない端末（設定の `placement: "explicit"`）。
     explicit: BTreeSet<HostId>,
@@ -236,7 +236,7 @@ impl Devices {
         self
     }
 
-    /// ホストごとの、同時に動かす作業用のセッションの上限。書かないホストは既定の上限。
+    /// ホストごとの、同時に動かす作業用のセッションの上限。書かないホストは件数では止めない。
     pub fn limiting(mut self, limits: BTreeMap<HostId, u32>) -> Self {
         self.limits = limits;
         self
@@ -248,12 +248,9 @@ impl Devices {
         self
     }
 
-    /// ホストの作業用のセッションの上限。
-    pub fn work_limit(&self, host: &HostId) -> u32 {
-        self.limits
-            .get(host)
-            .copied()
-            .unwrap_or(DEFAULT_MAX_WORK_SESSIONS)
+    /// ホストの作業用のセッションの上限。書いていなければ `None`。
+    pub fn work_limit(&self, host: &HostId) -> Option<u32> {
+        self.limits.get(host).copied()
     }
 
     /// ホストごとの空きの置き場。
@@ -517,6 +514,8 @@ impl Devices {
             service,
             capacity: capacity.host(id),
             limit: self.work_limit(id),
+            free_memory_mib: self.capacity.free_memory(id),
+            starting: self.capacity.starting(id, capacity.generated_at),
         };
         let work = match host {
             Some(choice) => {
@@ -971,7 +970,10 @@ mod tests {
     fn places_new_work_on_a_host_with_room_unless_the_project_chose_one() {
         let devices = Devices::in_memory(vec![settings("mac", DeviceKind::Mac, true)])
             .serving(HostId("server".into()), Vec::new())
-            .limiting(BTreeMap::from([(HostId("server".into()), 2)]));
+            .limiting(BTreeMap::from([
+                (HostId("server".into()), 2),
+                (HostId("mac".into()), 4),
+            ]));
         let mac = HostId("mac".into());
         let server = HostId("server".into());
         let p = ProjectId("p".into());
