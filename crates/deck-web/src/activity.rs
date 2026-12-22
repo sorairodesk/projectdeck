@@ -9,6 +9,7 @@ use deck_api::{
 };
 
 use crate::route;
+use crate::sort::SmallSort;
 
 /// 1回に取る出来事の件数。
 pub const PAGE_SIZE: u32 = 50;
@@ -60,7 +61,7 @@ fn absorb(tree: &mut ProjectActivity, extra: ProjectActivity) {
                     found.entries.extend(item.entries);
                     found
                         .entries
-                        .sort_by_key(|entry| std::cmp::Reverse(entry.rev));
+                        .small_sort_by_key(|entry| std::cmp::Reverse(entry.rev));
                 }
                 None => into.items.push(item),
             }

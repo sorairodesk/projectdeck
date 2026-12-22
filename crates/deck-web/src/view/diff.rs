@@ -26,6 +26,7 @@ use crate::browser;
 use crate::client;
 use crate::highlight::{self, Tok};
 use crate::review::{Comment, LineSide, NewComment, Review, cut_graphemes};
+use crate::sort::SmallSort;
 use crate::view::parts::{Notice, NoticeKind};
 
 /// この行数より多いファイルは、畳んだまま出す。
@@ -371,7 +372,7 @@ fn FileView(index: usize, file: DiffFile, start_open: bool, parts: LineParts) ->
                     .filter(|c| !lines.contains(&(c.new_line, c.old_line, c.line_text.clone())))
                     .cloned()
                     .collect();
-                list.sort_by_key(|c| c.id);
+                list.small_sort_by_key(|c| c.id);
                 list
             })
         })

@@ -13,6 +13,7 @@ use deck_api::{
 use serde::{Deserialize, Serialize};
 
 use crate::base::{ClientError, RetryKey};
+use crate::sort::SmallSort;
 
 pub mod limits;
 pub mod renotified;
@@ -137,7 +138,7 @@ pub fn toggle(selected: &mut Vec<u32>, index: u32, multi: bool) {
         selected.remove(at);
     } else {
         selected.push(index);
-        selected.sort_unstable();
+        selected.small_sort();
     }
 }
 
@@ -832,7 +833,7 @@ impl Holds {
                 ))
             })
             .collect();
-        notices.sort_by_key(|(seq, _)| *seq);
+        notices.small_sort_by_key(|(seq, _)| *seq);
         notices.into_iter().map(|(_, notice)| notice).collect()
     }
 
@@ -874,7 +875,7 @@ impl Holds {
             .filter(|(_, held)| matches!(held.hold, Hold::Held { .. }))
             .map(|(id, _)| id.clone())
             .collect();
-        ids.sort();
+        ids.small_sort();
         ids
     }
 
@@ -903,7 +904,8 @@ impl Holds {
             })
             .collect();
         // つながるのを待っている答えを待った順に先に並べる（開き直したページはこの順に送る）。
-        pending.sort_by(|(a_order, a), (b_order, b)| a_order.cmp(b_order).then(a.id.cmp(&b.id)));
+        pending
+            .small_sort_by(|(a_order, a), (b_order, b)| a_order.cmp(b_order).then(a.id.cmp(&b.id)));
         pending.into_iter().map(|(_, pending)| pending).collect()
     }
 
@@ -946,7 +948,7 @@ impl Holds {
             .filter(|(_, held)| matches!(held.hold, Hold::Queued { .. }))
             .map(|(id, held)| (held.queued_seq, id.clone()))
             .collect();
-        queued.sort();
+        queued.small_sort();
         queued.into_iter().map(|(_, id)| id).collect()
     }
 }
