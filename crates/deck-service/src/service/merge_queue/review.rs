@@ -636,6 +636,27 @@ impl MergeQueue {
         self.jobs().passed.insert((repo_key(repo), number), print);
     }
 
+    /// `pr` の変えた行と題・本文が、最後に通した head と同じか（develop を取り込んだだけか）。前に通した
+    /// 記録がない（サービスを入れ替えたあとなど）か、差分を読めなければ、違うものとして扱う。
+    pub(super) fn same_as_passed(&self, repo: &RepoRef, pr: &QueuePr) -> bool {
+        let key = (repo_key(repo), pr.number);
+        let Some(passed) = self.jobs().passed.get(&key).copied() else {
+            return false;
+        };
+        match self.github.review_material(repo, pr.number) {
+            Ok(material) => material.diff.is_some_and(|diff| {
+                super::prechecks::change_print(&pr.title, &material.body, &diff) == passed
+            }),
+            Err(error) => {
+                eprintln!(
+                    "deck-service: {}#{} の新しい head の差分を読めないので、読み直す: {error}",
+                    key.0, pr.number
+                );
+                false
+            }
+        }
+    }
+
     /// 開いている PR の番号を覚え直す（Merged と Closed は含めない）。
     fn remember_open(&self, repo: &RepoRef, open: &[QueuePr]) {
         let numbers = open
@@ -996,7 +1017,9 @@ impl Service {
             .collect();
         waiting.sort_by_key(|e| e.position);
         let waiting: Vec<GitHubItem> = waiting.iter().map(|e| e.pr.clone()).collect();
-        if let Some(reason) = super::rules::hold_reason(&state, &config.repo, pr, open, &waiting) {
+        let reason = super::withdraw::returned_to_draft(pr, &review)
+            .or_else(|| super::rules::hold_reason(&state, &config.repo, pr, open, &waiting));
+        if let Some(reason) = reason {
             // 理由が変わったときだけ記録を書く（決まりは毎回見直すので、同じ理由では書かない）。
             if review.state != PrReviewState::Held || review.judgment.as_deref() != Some(&reason) {
                 review.state = PrReviewState::Held;

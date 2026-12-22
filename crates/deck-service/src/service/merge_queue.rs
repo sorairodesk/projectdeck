@@ -9,7 +9,8 @@
 //!
 //! 定期の処理（[`Service::advance_merge_queue`]）は、リポジトリごとに件を PR の様子に合わせるだけにする：
 //! merge されたら merge 済み、動いているサービスの版がそれを含んだら本番に投入済み、閉じたら・ラベルが
-//! 外れたら・merge 先が変わったら外れた。GitHub に聞くのは1回の処理で開いている PR の一覧の1回と、
+//! 外れたら・merge 先が変わったら外れた。レビューを通して入れた件は、待たせる・中身の変わる push・Draft に
+//! 戻す、があれば引き戻す（[`withdraw`]）。GitHub に聞くのは1回の処理で開いている PR の一覧の1回と、
 //! 一覧にない件（merge されたか閉じた件）だけにする。
 //!
 //! GitHub の操作は時間がかかるので、`inner` のロックは持たずに行う。キューの書き込みと定期の処理は
@@ -426,7 +427,7 @@ impl Service {
         })
     }
 
-    /// 待っている件をキューから外す（PR のラベルも外す）。merge したあとの件は外せない。
+    /// 待っている件をキューから外す（PR の自動マージとラベルも外す）。merge したあとの件は外せない。
     pub fn remove_merge_queue_entry(
         &self,
         id: &MergeQueueEntryId,
@@ -444,9 +445,19 @@ impl Service {
                 return Err(conflict(format!("{}ので外せない", entry.state_label())));
             }
             let config = self.queue_config(&entry.project, &entry.pr)?;
-            self.queue()?
-                .github
-                .remove_label(&config.repo, entry.pr.number().0, &config.label)
+            let (github, number) = (&self.queue()?.github, entry.pr.number().0);
+            // ラベルを外すだけでは、有効になった GitHub の自動マージが残り、チェックが通ると merge される。
+            if github
+                .pr(&config.repo, number)
+                .map_err(upstream)?
+                .auto_merge
+            {
+                github
+                    .set_auto_merge(&config.repo, number, false)
+                    .map_err(upstream)?;
+            }
+            github
+                .remove_label(&config.repo, number, &config.label)
                 .map_err(upstream)?;
             entry.state = MergeQueueState::Removed;
             entry.updating_from = None;
@@ -525,6 +536,7 @@ impl Service {
             self.take_over_old_entries(queue, config, &mut open)?;
             lock(&queue.taken_over).insert(key);
         }
+        self.withdraw_unfit(queue, config, &mut open)?;
         let entries = self.queue_entries()?;
         let mut waiting: Vec<MergeQueueEntry> = in_repo(&entries, config)
             .filter(|e| e.state == MergeQueueState::Waiting)
@@ -543,8 +555,9 @@ impl Service {
             self.catch_up(queue, config, &open);
         }
         if config.auto_enqueue {
-            self.advance_reviews(queue, config, open)?;
+            self.advance_reviews(queue, config, open.clone())?;
         }
+        self.keep_withheld(queue, config, &open)?;
         Ok(())
     }
 
@@ -891,6 +904,7 @@ pub(crate) use review_findings::{REVIEW_FINDINGS_FILE, ReviewFindings};
 mod rules;
 mod test_ideas;
 mod test_map;
+mod withdraw;
 pub(super) use review::{card_badge as review_badge, visible_reviews};
 #[cfg(test)]
 mod tests;

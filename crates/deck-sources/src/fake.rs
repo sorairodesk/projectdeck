@@ -324,6 +324,8 @@ pub struct FakeQueueRepo {
     pub descendants: std::collections::HashSet<(String, String)>,
     /// `Some` なら、含むかの判定だけがこの失敗を返す。
     pub fail_contains: Option<SourceError>,
+    /// `Some` なら、自動マージの付け外し（`set_auto_merge`）だけがこの失敗を返す。
+    pub fail_auto_merge: Option<SourceError>,
     /// PR の差分。ない PR は `+change`。`Some(None)` は GitHub が大きすぎて出さない差分。
     pub diffs: std::collections::HashMap<u32, Option<String>>,
     /// PR を1つずつ読んだ回数（開いている PR の一覧は数えない）。
@@ -510,6 +512,9 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
         self.with(|repo| {
             let word = if on { "on" } else { "off" };
             repo.writes.push(format!("auto-merge #{number} {word}"));
+            if let Some(error) = &repo.fail_auto_merge {
+                return Err(error.clone());
+            }
             fake_pr(repo, number)?.auto_merge = on;
             Ok(())
         })

@@ -20,6 +20,8 @@ use deck_store::{IconStore, IdeaStore};
 use super::*;
 use crate::{Clock, DefaultModels, Deps, DotSettings};
 
+mod withdraw;
+
 const T0: i64 = 1_796_117_400;
 
 fn at(unix_secs: i64) -> Timestamp {
