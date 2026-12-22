@@ -614,6 +614,23 @@ async fn dot_writes_run_directly_by_default() {
         let (is_error, text) = tool(&app, "project-p", "create_track", new).await;
         assert!(is_error && text.contains("採用"), "{column}: {text}");
     }
+    // 前の版が読めない優先度は、道具の定義に出さず、渡されても承認に回さず断る。
+    for priority in ["p0", "p4"] {
+        let new = serde_json::json!({ "title": "優先度", "priority": priority });
+        let (is_error, text) = tool(&app, "project-p", "create_track", new).await;
+        assert!(is_error && text.contains(priority), "{priority}: {text}");
+    }
+    let listed = mcp(&app, "project-p", "tools/list", serde_json::json!({})).await;
+    let create = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "create_track")
+        .unwrap();
+    assert_eq!(
+        create["inputSchema"]["properties"]["priority"]["enum"],
+        serde_json::json!(["p1", "p2", "p3"])
+    );
     // Done から開き直すのも採用と同じ。
     let done = written(
         &app,
