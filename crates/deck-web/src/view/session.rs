@@ -576,6 +576,10 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         })
     });
     let reading = Memo::new(move |_| {
+        // 会話を出していないあいだ（アプリから開いたときなど）は、読んだことにしない。
+        if away_from_chat.get() {
+            return None;
+        }
         let session = id.get_value();
         let loaded = said_here.with(|list| list.last().map(|(seq, _)| *seq));
         // 既読の位置は Deck が持つセッションだけ覚える。
