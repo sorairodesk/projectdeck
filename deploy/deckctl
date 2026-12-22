@@ -1471,8 +1471,8 @@ agent_harness_checker() {
         service="$(release_dir "$version")/bin/deck-service"
     fi
     [ -x "$service" ] || return 1
-    # パイプで `grep -q` に渡さない。見つけた grep が先に終わると、残りを書いている deck-service が書けずに落ち、
-    # pipefail で全体が失敗になることがある。
+    # 出力を全部受け取ってから探す。`| grep -q` だと、見つけた grep が先に終わって書き手が落ち（pipefail）、
+    # harness-v1 があるのに、ときどき「ない」になる。
     features="$("$service" --features 2>/dev/null 7>&- 8>&- 9>&-)" || return 1
     grep -qx 'harness-v1' <<<"$features" || return 1
     printf '%s\n' "$service"

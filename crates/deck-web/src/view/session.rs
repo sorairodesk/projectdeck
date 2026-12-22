@@ -252,7 +252,14 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     crate::view::composer::ComposerSlot::provide();
     // 変更の行へのコメント（送る前のレビュー）。端末の中にセッションごとに残す。
     let review = ReviewDraft::new(&session);
-    let tab = RwSignal::new(SessionTab::Chat);
+    // 看板の「アプリ」から来たときは、作っているアプリを先に出す。
+    let hash = web_sys::window().and_then(|w| w.location().hash().ok());
+    let tab = RwSignal::new(
+        match hash.is_some_and(|hash| route::opens_app(&hash, &session)) {
+            true => SessionTab::Preview,
+            false => SessionTab::Chat,
+        },
+    );
     let id = StoredValue::new(session);
     let alive = Arc::new(AtomicBool::new(true));
     on_cleanup({
@@ -367,10 +374,11 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         Some(pane) => pane.away.get(),
         None => page_away.get(),
     });
-    let jump_latest = move |_| match pane {
+    let to_latest = move || match pane {
         Some(pane) => pane.jump_to_latest(),
         None => scroll_to_bottom(),
     };
+    let jump_latest = move |_| to_latest();
     let tab_tops = StoredValue::new([None::<f64>; 5]);
     let switch_tab = move |to: SessionTab| {
         let Some(from) = tab.try_get_untracked() else {
@@ -382,8 +390,11 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         let top = scroll_top(pane);
         tab_tops.try_update_value(|tops| tops[from as usize] = top);
         tab.try_set(to);
-        if let Some(Some(back)) = tab_tops.try_with_value(|tops| tops[to as usize]) {
-            request_animation_frame(move || scroll_top_to(pane, back));
+        match tab_tops.try_with_value(|tops| tops[to as usize]).flatten() {
+            Some(back) => request_animation_frame(move || scroll_top_to(pane, back)),
+            // アプリから開いて、会話を初めて出すとき。
+            None if to == SessionTab::Chat => request_animation_frame(to_latest),
+            None => {}
         }
     };
     let missing = RwSignal::new(None::<String>);
@@ -422,7 +433,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                             chat.put_latest(page);
                             ours
                         });
-                        if follow {
+                        if follow && away_from_chat.try_get_untracked() != Some(true) {
                             scroll_to_bottom();
                         }
                     }
@@ -565,6 +576,10 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         })
     });
     let reading = Memo::new(move |_| {
+        // 会話を出していないあいだ（アプリから開いたときなど）は、読んだことにしない。
+        if away_from_chat.get() {
+            return None;
+        }
         let session = id.get_value();
         let loaded = said_here.with(|list| list.last().map(|(seq, _)| *seq));
         // 既読の位置は Deck が持つセッションだけ覚える。
@@ -1432,7 +1447,7 @@ fn SessionComposer(
                         let location = window.location();
                         if location
                             .hash()
-                            .is_ok_and(|hash| hash == route::session_href(&from))
+                            .is_ok_and(|hash| route::is_session(&hash, &from))
                         {
                             let _ = location.set_hash(&route::session_href(&session));
                         }
