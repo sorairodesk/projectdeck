@@ -43,39 +43,72 @@ pub const COORDINATOR_MCP_TOOLS: [&str; 16] = [
 /// なる。答えられるのは利用者だけなので、利用者がいないと止まる。作業フォルダ（worktree）の中で毎回
 /// 使う、ビルド・試験・手元の git・PR の読み書きは、ここで先に許して止まらないようにする。
 ///
-/// 外へ出ていくもの（`git push`、`gh api`）と、任意のコードを動かす汎用のもの（`python3`、`node`、
-/// `sh`）、作業フォルダの外を消せるもの（`rm`、`find`）は入れない。ビルドや試験のコマンド（`cargo`、
-/// `just`）は作業フォルダの中身を実行しうるが、作業用セッションの前提として許す。それ以外は分類器に任せ、通らなければ
-/// 判断待ちになる（待つ上限を過ぎたら Deck が断って先へ進ませる）。
+/// 規則は前からの一致なので、`:*` を付けると後ろにどんな旗でも足せる。付けるのは、どの旗を足しても
+/// 害が増えないものだけにし、残る旗は [`WORK_ASK_RULES`] で聞く（#842）。`cargo` と `git` は、まとめて許さずサブコマンドごとに書く。
+///
+/// - 入れないもの：外へ出ていくもの（`git push`、`gh api`）、任意のコードを動かす汎用のもの
+///   （`python3`、`node`、`sh`）、作業フォルダの外を消せるもの（`rm`、`find`）、知らない部品を入れるもの
+///   （`cargo install`・`add`・`update`）、commit していない変更やブランチを消せるもの（`git checkout`・
+///   `switch`・`restore`・`branch`、`git stash drop`・`clear`）。
+/// - 決まった形だけ許すもの：`git fetch`・`pull`（`--upload-pack`）と `git rebase`（`--exec`）は、旗で
+///   任意のコマンドを動かせる。`just` は、名前を並べると別の手順も動き、`--command` で何でも動く。
+/// - 書かないもの：`git diff`・`log`・`show`・`blame`（`--output` でどのファイルも上書きできる）、
+///   `git branch` の一覧、`grep`。読むだけの形は CLI が自分で見分けて聞かずに動かす。
+///
+/// ビルドや試験のコマンドは作業フォルダの中身を実行しうるが、作業用セッションの前提として許す。それ以外は
+/// 分類器に任せ、通らなければ判断待ちになる（待つ上限を過ぎたら Deck が断って先へ進ませる）。
 ///
 /// `git push` だけは、Deck が作業のために用意して記録したブランチ（[`LaunchSpec::push_branch`]）を、
 /// 起動のときにも checkout しているときに限り、名前で書いた決まった形を起動のときに足す
 /// （[`crate::own_push_rules`]。サービスの PC で動くセッションだけ）。force の push、ほかのブランチ、
 /// develop・main などの統合ブランチへの push は入らない。
-pub const WORK_TOOLS: [&str; 37] = [
-    "Bash(cargo:*)",
-    "Bash(just:*)",
+pub const WORK_TOOLS: [&str; 59] = [
+    "Bash(cargo build:*)",
+    "Bash(cargo check:*)",
+    "Bash(cargo clippy:*)",
+    "Bash(cargo test:*)",
+    "Bash(cargo bench:*)",
+    "Bash(cargo run:*)",
+    "Bash(cargo doc:*)",
+    "Bash(cargo fmt:*)",
+    "Bash(cargo tree:*)",
+    "Bash(cargo metadata:*)",
+    "Bash(cargo --version)",
+    "Bash(just --list)",
+    "Bash(just build)",
+    "Bash(just check)",
+    "Bash(just test)",
+    "Bash(just lint)",
+    "Bash(just fmt)",
+    "Bash(just ci)",
     "Bash(rustup show:*)",
     "Bash(swift build:*)",
     "Bash(swift test:*)",
     "Bash(git status:*)",
-    "Bash(git diff:*)",
-    "Bash(git log:*)",
-    "Bash(git show:*)",
-    "Bash(git blame:*)",
     "Bash(git rev-parse:*)",
     "Bash(git ls-files:*)",
-    "Bash(git branch:*)",
     "Bash(git add:*)",
     "Bash(git commit:*)",
-    "Bash(git restore:*)",
-    "Bash(git stash:*)",
-    "Bash(git fetch:*)",
-    "Bash(git pull:*)",
-    "Bash(git rebase:*)",
     "Bash(git merge:*)",
-    "Bash(git checkout:*)",
-    "Bash(git switch:*)",
+    "Bash(git stash)",
+    "Bash(git stash push:*)",
+    "Bash(git stash apply:*)",
+    "Bash(git stash pop:*)",
+    "Bash(git fetch)",
+    "Bash(git fetch origin)",
+    "Bash(git fetch origin develop)",
+    "Bash(git fetch origin main)",
+    "Bash(git pull)",
+    "Bash(git pull --ff-only)",
+    "Bash(git pull origin develop)",
+    "Bash(git pull origin main)",
+    "Bash(git rebase develop)",
+    "Bash(git rebase main)",
+    "Bash(git rebase origin/develop)",
+    "Bash(git rebase origin/main)",
+    "Bash(git rebase --continue)",
+    "Bash(git rebase --skip)",
+    "Bash(git rebase --abort)",
     "Bash(gh pr view:*)",
     "Bash(gh pr list:*)",
     "Bash(gh pr diff:*)",
@@ -89,7 +122,57 @@ pub const WORK_TOOLS: [&str; 37] = [
     "Bash(gh run list:*)",
     "Bash(ls:*)",
     "Bash(wc:*)",
-    "Bash(grep:*)",
+];
+
+/// 作業用のセッションで、権限のモードが `auto` でも必ず利用者に聞く操作（CLI の `permissions.ask`）。
+///
+/// [`WORK_TOOLS`] にないだけだと、`auto` では分類器が通すことがある。元に戻せないか、知らない部品を
+/// 入れる操作のよくある書き方を、分類器に任せず判断待ちにする（#842）。書き方を変えたもの（引用符で
+/// 分けるなど）までは当たらないので、守りの本体は [`WORK_TOOLS`] を狭く保つこと。
+///
+/// `git restore` は既定で変更を捨てるので、`--staged` だけの形も含めて聞く（`ask` は許可より強く、
+/// 一部だけを除けない）。`git checkout` は、ファイルを戻す形と `--force` だけを聞く。
+///
+/// [`WORK_TOOLS`] で許した `cargo` のサブコマンドでも、フォルダの中身によらず旗だけで任意のコマンドを
+/// 動かすもの（`--config` の `runner` や `rustc` の差し替え、clippy が rustc に渡す `-C linker`・
+/// `link-arg`）と、任意のファイルを上書きするもの（試験の `--logfile`、rustfmt の `--print-config`、
+/// rustc の `--emit`・`--print`・`-o`）は聞く。rustc の旗は `-vo` のようにまとめても `@ファイル` からも
+/// 渡せるので、その形も聞く。
+pub const WORK_ASK_RULES: [&str; 34] = [
+    "Bash(cargo install:*)",
+    "Bash(cargo -* install *)",
+    "Bash(cargo +* install *)",
+    "Bash(cargo add:*)",
+    "Bash(cargo -* add *)",
+    "Bash(cargo +* add *)",
+    "Bash(cargo update:*)",
+    "Bash(cargo publish:*)",
+    "Bash(cargo *--config*)",
+    "Bash(cargo *--logfile*)",
+    "Bash(cargo *--emit*)",
+    "Bash(cargo *--print*)",
+    "Bash(cargo * -Z*)",
+    "Bash(cargo clippy * -o*)",
+    "Bash(cargo clippy * -C*)",
+    "Bash(cargo clippy *--codegen*)",
+    "Bash(cargo clippy *-- -v*)",
+    "Bash(cargo clippy * @*)",
+    "Bash(git branch -d:*)",
+    "Bash(git branch -D:*)",
+    "Bash(git branch --delete:*)",
+    "Bash(git branch * -D*)",
+    "Bash(git checkout --:*)",
+    "Bash(git checkout * -- *)",
+    "Bash(git checkout HEAD:*)",
+    "Bash(git checkout .)",
+    "Bash(git checkout -f:*)",
+    "Bash(git checkout --force:*)",
+    "Bash(git switch -f:*)",
+    "Bash(git switch --force:*)",
+    "Bash(git switch --discard-changes:*)",
+    "Bash(git restore:*)",
+    "Bash(git stash drop:*)",
+    "Bash(git stash clear:*)",
 ];
 
 /// Deck の MCP サーバーの名前。
@@ -140,8 +223,8 @@ impl LaunchSpec {
         spec
     }
 
-    /// 作業用。権限のモードは利用者の設定に従い、[`WORK_TOOLS`] は確認なしで使え、ほかの確認が要る
-    /// 操作は判断待ちになる。
+    /// 作業用。権限のモードは利用者の設定に従い、[`WORK_TOOLS`] は確認なしで使え、
+    /// [`WORK_ASK_RULES`] とほかの確認が要る操作は判断待ちになる。
     pub fn work(cwd: impl Into<PathBuf>) -> Self {
         let mut spec = Self::new(SessionRole::Work, cwd.into());
         spec.allowed_tools = WORK_TOOLS.iter().map(|tool| tool.to_string()).collect();

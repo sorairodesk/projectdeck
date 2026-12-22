@@ -58,6 +58,11 @@ pub const MAX_MINUTES_RANGE: std::ops::RangeInclusive<u32> = 5..=7 * 24 * 60;
 /// 判断待ちの ID の頭。
 const FIX_STOP_PREFIX: &str = "fix-loop:";
 
+/// CI の直しを止めたことを聞く判断待ちか。
+pub(crate) fn is_fix_stop(id: &AttentionId) -> bool {
+    id.0.starts_with(FIX_STOP_PREFIX)
+}
+
 /// 判断待ちの選択肢。先頭が「続けさせる」。
 const STOP_OPTIONS: [&str; 2] = [
     "直しを続けさせる（回数と時間を数え直す）",

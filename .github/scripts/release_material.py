@@ -39,8 +39,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from urllib.parse import quote
 
-from merge_turn import repo_from_git
-
 OK, PARTIAL, ERROR_USAGE, ERROR_GITHUB = 0, 1, 2, 3
 
 # main へ入れるのに必須の検査。main の ruleset（required_status_checks）と同じ名前にする。
@@ -133,10 +131,26 @@ TODO_LINE = re.compile(
     r"(?:確かめて|試して)いない|(?:確かめて|試して)いません|未確認|未実施|(?:確認|確かめ)が(?:要る(?!か)|要り|必要)"
     r"|(?:main|本番)`? ?(?:の|[にへ](?:入れる|出す))前"
 )
+# 試しの Deck・本物の claude・実機・thinkpad で、これから確かめると書いた行（「試しの Deck で本物の claude を通す：要」など）。
+# 済んだこと（「確かめた」「通した」）は拾わない。
+TRIAL_PLACE = re.compile(r"試しの Deck|本物の `?claude|実機|thinkpad で")
+TRIAL_NEED = re.compile(r"手順|確認(?!し|済)|確かめ(?!た|て|まし)|通す")
+# 要らないと書いた行（「不要な」のような形容と、「まだ」が続くものは除かない）。
+TRIAL_SKIP = re.compile(r"不要(?![なに])(?!.*まだ)")
+# 要るとはっきり書いた行。同じ行に別の項目の「不要」があっても出す。
+TRIAL_SURE = re.compile(r"(?<![不必重主])要\**(?=[。、（(・ ]|$)|要る(?!か)|必要(?:が|で)?ある|必要で")
+# 確かめる場所に触れた行。上の決まりで要るとも要らないとも読めないものは、落とさずに別の欄に出す。
+PLACE_MENTION = re.compile(
+    r"試しの ?Deck|本物の `?[Cc]laude\b|実機|thinkpad|macOS"
+    r"|(?:Mac|iPhone) ?[での][^、。]{0,6}(?:確認|確かめ|ビルド|build|試験|テスト)"
+)
+# PR のテンプレートの見出し。
+TEMPLATE_HEADING = re.compile(r"^#+ 確かめたこと（.*の要否）$")
 HEADING = re.compile(r"^\s{0,3}(#{1,6})\s")
 # 本文の終わりに付く区切り・署名・`Refs` の行。節をまとめて取るときに除く。
 FOOTER = re.compile(r"^\s*(?:-{3,}|_?(?:🤖 )?Generated (?:by|with) .*|(?:Refs|Closes|Fixes) #\d+)\s*$")
-FENCE = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(`{3,}|~{3,})")
+# 囲みの始まり。印のあとに ` があるものは、1行で閉じたコードなので囲みではない。
+FENCE = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(`{3,}(?=[^`]*$)|~{3,})")
 LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s")
 
 
@@ -173,6 +187,8 @@ class Change:
     areas: list[str] | None = None
     # 本文の、確かめることの行。None は本文を読めなかった。
     todo: list[str] | None = None
+    # 本文の、確かめる場所に触れているが、要るかどうかを読み取れない行。todo と一緒に読めなくなる。
+    unsure: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
 
@@ -377,8 +393,16 @@ def closing_issues(repo: str, text: str) -> list[int]:
 
 def strip_code(body: str) -> str:
     """コードの囲みを除く（囲みの中の `Fixes #番号` では、GitHub は Issue を閉じない）。"""
-    body = re.sub(r"^\s*(`{3,}|~{3,}).*?(?:^\s*\1|\Z)", "", body, flags=re.DOTALL | re.MULTILINE)
+    body = re.sub(r"^\s*(`{3,}(?=[^`\n]*$)|~{3,}).*?(?:^\s*\1|\Z)", "", body, flags=re.DOTALL | re.MULTILINE)
     return re.sub(r"`[^`\n]*`", "", body)
+
+
+def is_todo(line: str) -> bool:
+    if TODO_LINE.search(line):
+        return True
+    if not TRIAL_PLACE.search(line):
+        return False
+    return bool(TRIAL_SURE.search(line) or (TRIAL_NEED.search(line) and not TRIAL_SKIP.search(line)))
 
 
 def todo_lines(body: str) -> list[str]:
@@ -390,7 +414,7 @@ def todo_lines(body: str) -> list[str]:
     while i < len(lines):
         start = i
         i += 1
-        if not TODO_LINE.search(lines[start]):
+        if not is_todo(lines[start]):
             continue
         if HEADING.match(lines[start]) and not fenced[start]:
             i = end_of_section(lines, fenced, start)
@@ -398,6 +422,20 @@ def todo_lines(body: str) -> list[str]:
             i = end_of_list(lines, fenced, start)
         out += [line for line in lines[start:i] if line and not FOOTER.match(line)]
     return out
+
+
+def unsure_lines(body: str) -> list[str]:
+    """確かめる場所に触れた行のうち、`todo_lines` にも「不要」にも入らないもの。言い回しの漏れをここで受ける。"""
+    known = set(todo_lines(body))
+    lines = (line.rstrip() for line in strip_comments(body).split("\n"))
+    return [
+        line
+        for line in lines
+        if PLACE_MENTION.search(line)
+        and line not in known
+        and not TRIAL_SKIP.search(line)
+        and not TEMPLATE_HEADING.match(line)
+    ]
 
 
 def in_fence(lines: list[str]) -> list[bool]:
@@ -550,6 +588,7 @@ def describe_pr(repo: str, number: int, commit: Commit, detail: dict | None) -> 
         labels=labels,
         closes_in_body=closing_issues(repo, f"{title}\n{strip_code(strip_comments(body))}"),
         todo=todo_lines(body),
+        unsure=unsure_lines(body),
     )
     if not detail.get("merged_at"):
         change.notes.append("この PR は merge されていない（中身だけが head にある）")
@@ -566,7 +605,7 @@ CHECK_WORDS = {
     "timed_out": "時間切れ",
     "skipped": "飛ばした",
     "running": "まだ終わっていない",
-    "missing": "見つからない（この head では走っていない）",
+    "missing": "見つからない（前の検査を待っているか、この head では走っていない）",
 }
 
 
@@ -631,8 +670,14 @@ def markdown(m: Material) -> str:
         out += [line_of(change), ""] + [f"  > {line}" for line in change.todo or []] + [""]
     if no_body or not noted:
         out.append(f"- {'ほかは' if noted else ''}{none_or_unread(no_body)}")
+    out += ["", "### 試しの Deck・実機・Mac に触れているが、要るかどうかを読み取れない行", ""]
+    unsure = [c for c in changes if c.unsure]
+    for change in unsure:
+        out += [line_of(change), ""] + [f"  > {line}" for line in change.unsure] + [""]
+    if no_body or not unsure:
+        out.append(f"- {'ほかは' if unsure else ''}{none_or_unread(no_body)}")
     if changes:
-        out += ["", "書いた人が気づいたことだけなので、ここにない PR も、確かめ終えたとは限らない。"]
+        out += ["", "書いた人が気づいたことだけなので、この2つの欄にない PR も、確かめ終えたとは限らない。"]
 
     out += ["", "### 触った所"]
     for name, heading, *_ in AREAS:
@@ -694,6 +739,17 @@ def ref_name(text: str) -> str:
     if not text.strip():
         raise argparse.ArgumentTypeError("枝かコミットの名前が空")
     return text
+
+
+def repo_from_git() -> str | None:
+    try:
+        url = subprocess.run(
+            ["git", "remote", "get-url", "origin"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return None
+    m = re.search(r"[/:]([^/:]+)/([^/]+?)(?:\.git)?/?$", url)
+    return f"{m.group(1)}/{m.group(2)}" if m else None
 
 
 def main(argv: list[str]) -> int:

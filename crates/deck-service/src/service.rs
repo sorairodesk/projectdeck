@@ -149,6 +149,8 @@ mod tracks;
 mod ui_pick;
 mod vault;
 mod weekly_review;
+mod work_column;
+pub(crate) use work_column::{HeldWorkColumns, WorkColumns};
 mod work_prs;
 mod worktree_hooks;
 

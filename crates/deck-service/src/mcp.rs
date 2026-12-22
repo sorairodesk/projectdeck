@@ -313,7 +313,7 @@ fn tools() -> Value {
                     "project": { "type": "string", "description": "企画の ID。企画の dot は省ける" },
                     "title": { "type": "string" },
                     "column": column_schema(),
-                    "priority": { "type": "string", "enum": deck_api::Priority::WRITABLE },
+                    "priority": { "type": "string", "enum": deck_api::Priority::WRITABLE, "description": "優先度（p1 がいちばん高い）。企画のリポジトリに優先度の決まり（docs/priority.md）があれば、それで決める。決められないときは省く" },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "タグ。仕事の種類は tags ではなく kind で付ける（kind: のタグも5種類のどれかに限る）" },
                     "links": {
                         "type": "array",
