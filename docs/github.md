@@ -73,7 +73,9 @@ Deck の記録を作り直したときなど、GitHub の看板のほうが正�
 
 ## 自動マージ待ちの PR を追いつかせる（`service/merge_queue/catch_up.rs`）
 
-develop のブランチ保護は「merge の前に最新に追いつく」を求めています。1本 merge されるたびに、自動マージを待っていたほかの PR は古くなって止まります。GitHub のマージキューは個人のアカウントのリポジトリでは使えないので、Deck が「Update branch」を代わりに押します。
+**このリポジトリの develop は、2026-12-22 から「merge の前に最新に追いつく」を求めていません**（次の節）。古い PR も `behind` にならないので、ここの処理は何もしません。求めるブランチを `base` にしたリポジトリのために残しています。
+
+ブランチ保護で「merge の前に最新に追いつく」を求めると、1本 merge されるたびに、自動マージを待っていたほかの PR は古くなって止まります。GitHub のマージキューは個人のアカウントのリポジトリでは使えないので、Deck が「Update branch」を代わりに押します。
 
 - マージキューの設定（`config.json` の `merge_queue`）があるリポジトリで、マージキューの定期の処理のついでに動きます。対象は、GitHub の自動マージが有効で、fork でなく、作者が「まだ入れない」と宣言していない（下の「マージの保留と優先」）、merge 先が `base` の PR です。
 - 一度に追いつかせるのは1本だけです。`merge:priority` ラベルの PR から、その中は古い番号から見て、今 merge できる PR か、チェックが走っている PR があれば、それが merge されるのを待ちます。なければ、古くなった PR のうち最も古い番号の1本を追いつかせます。全部を一度に追いつかせると、1本が merge された時点で残りがまた古くなり、CI を無駄に回すためです（Kodiak と同じ考え方）。
@@ -82,28 +84,29 @@ develop のブランチ保護は「merge の前に最新に追いつく」を求
 - `gh` のアカウントには、PR と Contents の書き込みと、Checks の読み取りが要ります。
 - 止めるときは、その `merge_queue` の項目に `"catch_up": false` を書きます。GitHub の設定は何も変えていないので、それで元どおりです。
 
-### 番が来るまで取り込み直さない（`.github/scripts/merge_turn.py`）
+### develop は入ったあとの検査で守る（`.github/scripts/develop_ci.py`）
 
-本番の Deck で上の追いつかせが動いていないあいだは、各自が自分の PR に develop を取り込み直します。一斉に取り込み直すと、先に CI が終わった1本だけが入り、残りはまた古くなって CI を無駄に回します。そこで、**自動マージを待つ PR は、番が来るまで develop を取り込み直しません。**
+develop 向けの PR は、必須のチェック（`format`・`test`）が通っていれば、develop より古くても merge できます。前は「merge の前に最新に追いつく」を求めていましたが、PR を何十本も並べると、1本入るたびに残りの全部が CI を回し直し、順番待ちが延びました。そこで 2026-12-22 に外しました。
 
-```sh
-python3 .github/scripts/merge_turn.py <PR の番号> && git merge origin/develop  # 番なら取り込む
-python3 .github/scripts/merge_turn.py                                       # 今の順番を見るだけ
-python3 .github/scripts/merge_turn.py --update                              # 番の PR に「Update branch」を押す
-```
+- **develop を取り込むのは、衝突したときと、develop の変更が要るときだけにします。** 古いというだけでは取り込みません。
+- **引き換え：** 別々には通る PR が合わさって壊れたときは、develop に入ったあとの検査で見つけます。main に入れる前の確認は変わりません。
+- **検査が抜けないようにする：** 自動マージ（GITHUB_TOKEN が有効にしたもの）で入った push ではワークフローが起動しません（[GitHub の説明](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)、#682）。そこで `develop_ci.py ensure` が、develop の先頭に実行がなければ workflow_dispatch で起動します。`ci.yml` はいつも、`a11y-browser.yml` と `wasm-size.yml` は前の実行から画面が変わったときだけです。`auto-merge.yml`（有効にした直後）、`ci.yml` の `after-merge`（必須のチェックが通った直後）、`develop-ci.yml`（控え）が呼びます。同じ先頭で2回続けて止められたときは起動し直しません。もう一度確かめるときは、Actions の画面から手動で起動します。
+- **赤くなったら：** 緑から赤に変わったときだけ、最後に緑だったあとに入った PR（画面と WASM の検査では、見る所を変えた PR だけ）に、Actions がコメントで知らせます（`develop_ci.py report`）。受け取った側は、自分の変更が原因なら、ほかの作業より先に直しの PR を出します。README の CI の印も develop の先頭を示します。Issue は立てません。脆弱性（`audit`）とカバレッジ（`coverage`）だけが落ちたときは、赤とは数えません。
+- **続けて入ったとき：** develop の `ci.yml` は、走っている実行を終わらせ、待つのは最新の1つだけにします。間の commit は、次の実行がまとめて確かめます。
+- `ci.yml` の依存のビルド結果は、develop・main で走ったときだけ保存します（PR のブランチで手動で起動した実行は保存しない）。
+- Apple のアプリの検査は `ensure` に入れていません。macOS のランナーが使えないあいだ、終わらない実行が残るためです。
 
-- 番の決め方は上の追いつかせと同じです。今 merge できる PR・検査が走っている PR・取り込み直した直後で検査がまだ見えない PR（5分まで）があれば、それが入るのを待ちます。なければ、古くなった PR のうち検査が落ちていない最も古い番号（`merge:priority` の PR が先）の1本が番です。30分たっても動かない PR は止まったとみなして飛ばします。
-- 終わりの値は、取り込み直してよいなら 0、待つなら 1 です（2 は使い方の誤り、3 は GitHub を読めない）。待つときは数分おいて、もう一度確かめます。
-- develop と衝突している PR、自動マージを待っていない PR（Draft・`hold`・`WIP:` など）は順番の外です。番を待たずに取り込んで構いません。
-- 検査が落ちて古くなった PR は飛ばされます。落ちた検査を直して push すれば、順番に戻ります。
-- `--update` は、番の PR に GitHub の「Update branch」を押します（その PR のブランチに develop を取り込むコミットが足されます。押す前の head を渡すので、その間に push があれば押しません）。ほかの人のブランチに書くことになるので、使うのはその PR の持ち主が任せたときだけにします。
-- `--update` を付けなければ、読むのは GitHub の REST API（`gh api`）だけで、何も書き換えません。
-- **今は止めています（2026-12-14）。** github-actions[bot] の取り込みが PR の最後の push になると、ruleset の「書いた人が分からない変更には追加の承認」が効いて、検査が緑でも自動マージが止まりました（#687）。設定が変わるまでは、レーンが自分で取り込み直します。最後の push が github-actions[bot] の取り込みになった PR は、develop に追いついて検査が緑でも `blocked` のままです（#691 でも同じでした）。レーンが自分のコミットを push すれば進みます。下の2つは押すのに戻したときの動きです。
-- `auto-update` ラベルの付いた PR は、`.github/workflows/auto-update.yml` が `--label auto-update --update --dispatch ci.yml` で追いつかせます。develop への push・develop 向けの PR の動き・5分おき（既定のブランチの main に入ってから）・手動で動きます。番になるのはラベルの付いた PR だけで、ラベルのない PR は待つ相手にだけ数えます。
-- GITHUB_TOKEN で作ったコミットの push では CI が走りません（[GitHub の説明](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)）。例外の workflow_dispatch を使い、追いつかせたあと新しい head ができたら、その PR のブランチで `ci.yml` を起動します。検査は head のコミットに付くので、必須のチェック（`format`・`test`）もそれで満たします。PAT や secret は使いません。
-- GITHUB_TOKEN には workflows の権限がないので、develop のワークフローの変更を取り込む追いつかせは GitHub に断られます。押す前と断られたときには、その PR がもう develop を取り込んでいるか（`compare` の `behind_by` が 0 か）を確かめ、取り込み済みなら何もしません（押した直後は GitHub の `mergeable_state` が古いままのことがあるため）。取り込めていないのに断られたら、その PR から `auto-update` を外して PR に理由を書き、レーンが自分で取り込み直します（外さないと、同じ PR が番のままほかが進まない）。
-- 自動マージ（GITHUB_TOKEN が有効にしたもの）で入った develop への push でも `ci.yml` は起動しません。`--base-ci ci.yml` を付けると、develop の先頭のコミットに `ci.yml` の実行がなければ develop で起動します（#682）。auto-update.yml は動くたびにこれを行うので、develop の CI と依存のキャッシュの保存が抜けません。
-- `ci.yml` の依存のビルド結果は、develop・main で走ったときだけ保存します（PR のブランチで手動で起動した実行は保存しない）。本番に追いつかせ（#476）が入れば、Deck が代わりに1本ずつ取り込み直すので、このスクリプトは要らなくなります。
+### PR の CI は変えた所だけを回す（`.github/scripts/ci_scope.py`）
+
+develop 向けの PR では、変えた crate と、それに依存する crate だけを Clippy・テスト・ドキュメントの対象にし、関わらない job は飛ばします。develop と main に入ったあと、main 向けの PR、定期と手動の実行では、全部を回します。
+
+- **範囲の決め方：** 変えたファイルから crate を決め、`cargo metadata` の依存を逆にたどります。文書や Swift だけの PR では、Rust の job を回しません。`format` の中の整形・区画の表・リンク・スクリプトの試験は、いつも回します。
+- **全部を回す変更：** `Cargo.toml`・`Cargo.lock`・ツールチェーン・`.cargo/`・`.github/workflows/`・このスクリプト。どこに関わるか分からないファイルと、差を読めないときも全部です。
+- **crate の外を読む試験：** `docs/lanes.md` や `schema/api/` のように、試験が crate の外のファイルを読むときは、`ci_scope.py` の `READERS` に「ファイル → 読む crate」を書きます。書き忘れると、`docs/lanes.md` のように `/` を含む道のりが文字列にそのまま出ていれば、`test_ci_scope.py` が落ちます。名前を組み立てる書き方、根の直下のファイル、`crates/` から書いたほかの crate の中は見つけられないことがあるので、`include_str!("../../…")` のように書きます。見逃しても、develop に入ったあとの全部の検査で見つかります。
+- **必須のチェック：** `format` と `test` はいつも結果を出します。`test` は、範囲を決める job が通り、「回す」と決めた job が全部通り、飛んだのが「関わらない」と決めた job だけのときに通ります。何をなぜ飛ばしたかは、実行の要約に出ます。
+- **merge 先を main に変えたとき：** 変えただけでは CI は回り直さず、絞った結果が残ります。main に入れる前に、push するか閉じて開き直して全部を回し、`test` の要約の「範囲」が全部になっているのを確かめます。
+- **カバレッジ：** PR では測りません（同じ試験を `unit-tests` が回すため）。
+- 手元で範囲を見るには `python3 .github/scripts/ci_scope.py --files crates/deck-web/src/lib.rs` のように、変えたファイルを渡します。
 
 ### 独立レビューの差し戻しは再現で示す（`deck-agent/src/review.rs`、#146）
 
