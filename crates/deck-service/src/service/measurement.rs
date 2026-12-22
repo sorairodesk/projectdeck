@@ -24,7 +24,7 @@ use super::{Service, internal, invalid, lock, not_found};
 
 mod ask;
 mod results;
-pub(super) use ask::{check_measurement_answer, is_measurement_ask};
+pub(super) use ask::{asked_track, check_measurement_answer, is_measurement_ask};
 
 /// 保存するファイルの名前（データのフォルダの中）。
 pub(super) const MEASUREMENT_FILE: &str = "measurement-contracts.json";

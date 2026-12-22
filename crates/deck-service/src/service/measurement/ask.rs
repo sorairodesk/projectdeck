@@ -8,13 +8,15 @@
 
 use deck_api::{
     ApiError, AttentionAnswer, AttentionId, AttentionItem, AttentionKind, AttentionStatus,
-    DeckEvent, GitHubItem, IdempotencyKey, MeasurementAsk, MeasurementResult, MeasurementTarget,
-    MeasurementVerdict, TimeoutDefault, Track, TrackItem, WorkRef,
+    DeckEvent, GitHubItem, IdeaId, IdempotencyKey, MeasurementAsk, MeasurementResult,
+    MeasurementTarget, MeasurementVerdict, TimeoutDefault, Track, TrackId, TrackItem, WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 use sha2::{Digest, Sha256};
 
+use super::super::attention_stale::unneeded;
 use super::super::attention_timeout::superseded;
+use super::super::cloud::invisible;
 use super::super::{Service, internal, invalid, lock};
 use super::results::Line;
 
@@ -40,11 +42,40 @@ pub(in crate::service) fn check_measurement_answer(
     Ok(())
 }
 
-/// 結果の判断待ちの ID。再送の鍵は長さも文字も自由なので、要約して使う。
-fn ask_id(key: &IdempotencyKey) -> AttentionId {
+/// 結果の判断待ちの ID（`measurement:<track か idea>:<鍵の要約>:<付けた先の ID>`）。再送の鍵は長さも文字も
+/// 自由なので、要約して使う。付けた先は、作業が終わったときに閉じるため（[`asked_track`]）に入れる。
+fn ask_id(target: &MeasurementTarget, key: &IdempotencyKey) -> AttentionId {
     let digest = Sha256::digest(key.0.as_bytes());
     let short: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
-    AttentionId(format!("{PREFIX}{short}"))
+    AttentionId(match target {
+        MeasurementTarget::Track(id) => format!("{PREFIX}track:{short}:{}", id.0),
+        MeasurementTarget::Idea(id) => format!("{PREFIX}idea:{short}:{}", id.0),
+    })
+}
+
+impl Line {
+    fn ask_id(&self) -> AttentionId {
+        ask_id(&self.result.target, &self.key)
+    }
+}
+
+/// 判断待ちの ID から、結果を付けた先。
+fn target_of(id: &AttentionId) -> Option<MeasurementTarget> {
+    let mut parts = id.0.strip_prefix(PREFIX)?.splitn(3, ':');
+    let (kind, _, target) = (parts.next()?, parts.next()?, parts.next()?);
+    match kind {
+        "track" => Some(MeasurementTarget::Track(TrackId(target.to_owned()))),
+        "idea" => Some(MeasurementTarget::Idea(IdeaId(target.to_owned()))),
+        _ => None,
+    }
+}
+
+/// Track に付けた結果の判断待ちなら、その Track。
+pub(in crate::service) fn asked_track(id: &AttentionId) -> Option<TrackId> {
+    match target_of(id)? {
+        MeasurementTarget::Track(track) => Some(track),
+        MeasurementTarget::Idea(_) => None,
+    }
 }
 
 /// 1件を残したあとに、判断待ちをどうするか。
@@ -73,9 +104,9 @@ pub(super) fn plan(lines: &[Line], key: &IdempotencyKey) -> Option<Plan> {
             .iter()
             .filter(same)
             .filter(undecided)
-            .map(|line| ask_id(&line.key))
+            .map(Line::ask_id)
             .collect(),
-        open: undecided(&&lines[at]).then(|| (ask_id(key), result.clone())),
+        open: undecided(&&lines[at]).then(|| (lines[at].ask_id(), result.clone())),
     })
 }
 
@@ -91,6 +122,21 @@ fn verdict_of(item: &AttentionItem) -> Option<MeasurementVerdict> {
     }
 }
 
+/// 問いの文に入れる、ほかで決めた名前（候補・題・測るもの）。改行と見えない文字を空白にし、かぎかっこを
+/// 替えて、Deck が書いた文と見分けられるようにする。
+fn quoted(text: &str) -> String {
+    let shown: String = text
+        .chars()
+        .map(|c| match c {
+            '「' => '『',
+            '」' => '』',
+            c if invisible(c) => ' ',
+            c => c,
+        })
+        .collect();
+    shown.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// 問いの文。候補の名前と、決められなかった理由、値を1つにまとめる。
 fn ask_text(result: &MeasurementResult, place: &str) -> String {
     let reasons: Vec<_> = result.reasons.iter().map(|r| r.label()).collect();
@@ -102,15 +148,17 @@ fn ask_text(result: &MeasurementResult, place: &str) -> String {
         Some(attached) => {
             let c = &attached.contract;
             format!(
-                "{} は平均 {mean}（基準 {} → 目標 {}）",
-                c.metric, c.baseline, c.target
+                "「{}」は平均 {mean}（基準 {} → 目標 {}）",
+                quoted(&c.metric),
+                c.baseline,
+                c.target
             )
         }
         None => format!("平均は {mean}"),
     };
     format!(
         "{place}の計測の候補「{}」を採りますか。{}ので、契約の式では決められませんでした。{numbers}。",
-        result.candidate,
+        quoted(&result.candidate),
         reasons.join("、"),
     )
 }
@@ -141,14 +189,20 @@ fn work_of(state: &StoredState, track: &Track) -> Option<WorkRef> {
 impl Service {
     /// `key` の結果を残したあとに、判断待ちを開く・失効させる。同じ鍵の再送でも呼び、前に開けなかった
     /// ものはここで開く。計測の記録と本体のロックを持たずに呼ぶ。
-    pub(super) fn settle_measurement_ask(&self, key: &IdempotencyKey) -> Result<(), ApiError> {
-        let plan = lock(&self.measurements).results.plan(key)?;
-        let Some(Plan { stale, open }) = plan else {
-            return Ok(());
+    pub(super) fn settle_measurement_ask(
+        &self,
+        target: &MeasurementTarget,
+        key: &IdempotencyKey,
+    ) -> Result<(), ApiError> {
+        let idea = match target {
+            MeasurementTarget::Idea(id) => Some(self.get_idea(id)?),
+            MeasurementTarget::Track(_) => None,
         };
-        let idea = match open.as_ref().map(|(_, result)| &result.target) {
-            Some(MeasurementTarget::Idea(id)) => Some(self.get_idea(id)?),
-            _ => None,
+        // 計測の記録のロックは、判断待ちを残し終わるまで持つ。先に放すと、同じ候補の計り直しが間に入り、
+        // 古い結果の判断待ちをあとから開いてしまう。2つのロックは、いつも計測の記録、本体の順に取る。
+        let measurements = lock(&self.measurements);
+        let Some(Plan { stale, open }) = measurements.results.plan(key)? else {
+            return Ok(());
         };
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
@@ -170,12 +224,12 @@ impl Service {
                     (
                         track.map_or_else(
                             || format!("Track {}", id.0),
-                            |track| format!("作業「{}」", track.title),
+                            |track| format!("作業「{}」", quoted(&track.title)),
                         ),
                         track.and_then(|track| work_of(&state, track)),
                     )
                 }
-                (_, Some(idea)) => (format!("Idea「{}」", idea_name(&idea.text)), None),
+                (_, Some(idea)) => (format!("Idea「{}」", quoted(&idea_name(&idea.text))), None),
                 (MeasurementTarget::Idea(id), None) => (format!("Idea {}", id.0), None),
             };
             events.push(DeckEvent::AttentionOpened(AttentionItem {
@@ -206,10 +260,31 @@ impl Service {
                 display: None,
             }));
         }
-        for event in events {
-            self.record(&mut inner, now, event)?;
+        if !events.is_empty() {
+            self.record_all(&mut inner, now, events)?;
         }
         Ok(())
+    }
+
+    /// 消した Idea に付けた結果の判断待ちを閉じる。閉じられなくても、Idea を消したことは変わらない。
+    pub(in crate::service) fn close_measurement_asks_of(&self, idea: &IdeaId) {
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        let closed = inner.store.state().and_then(|state| {
+            let gone = Some(MeasurementTarget::Idea(idea.clone()));
+            let asks = state.open_attention.iter().map(|item| &item.id);
+            let events: Vec<_> = asks
+                .filter(|id| target_of(id) == gone)
+                .map(|id| unneeded(id, "Idea が消された", now))
+                .collect();
+            match events.is_empty() {
+                true => Ok(()),
+                false => self.record_all(&mut inner, now, events),
+            }
+        });
+        if let Err(error) = closed {
+            eprintln!("deck-service: 消した Idea の計測の判断待ちを閉じられない: {error}");
+        }
     }
 
     /// 「人が決める」の結果に、判断待ちとその答えを添える。判断待ちを出す前の版が残した結果には付かない。
@@ -219,12 +294,11 @@ impl Service {
     ) -> Result<Vec<MeasurementResult>, ApiError> {
         let inner = lock(&self.inner);
         let mut results = Vec::with_capacity(lines.len());
-        for Line {
-            key, mut result, ..
-        } in lines
-        {
+        for line in lines {
+            let id = line.ask_id();
+            let mut result = line.result;
             if result.verdict == MeasurementVerdict::Exception {
-                result.ask = match inner.store.attention(&ask_id(&key)) {
+                result.ask = match inner.store.attention(&id) {
                     Ok(item) => Some(MeasurementAsk {
                         decided: verdict_of(&item),
                         resolved_at: item.resolved_at,
@@ -255,7 +329,7 @@ fn status_of(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_api::{MeasuredBy, MeasurementReason, Timestamp, TrackId};
+    use deck_api::{MeasuredBy, MeasurementReason, Timestamp};
 
     fn line(key: &str, candidate: &str, verdict: MeasurementVerdict) -> Line {
         let at = Timestamp::from_unix_secs(1).unwrap();
@@ -279,7 +353,10 @@ mod tests {
     }
 
     fn id(key: &str) -> AttentionId {
-        ask_id(&IdempotencyKey(key.into()))
+        ask_id(
+            &MeasurementTarget::Track(TrackId("t".into())),
+            &IdempotencyKey(key.into()),
+        )
     }
 
     #[test]
@@ -304,6 +381,37 @@ mod tests {
         // 古い結果の再送と、知らない鍵では何もしない。
         assert_eq!(plan_of(&lines, "a1"), None);
         assert_eq!(plan_of(&lines, "nope"), None);
+    }
+
+    #[test]
+    fn the_id_keeps_what_was_measured() {
+        let key = IdempotencyKey("k:1".into());
+        for target in [
+            MeasurementTarget::Track(TrackId("t:1".into())),
+            MeasurementTarget::Idea(IdeaId("i".into())),
+        ] {
+            let id = ask_id(&target, &key);
+            assert!(is_measurement_ask(&id));
+            assert_eq!(target_of(&id), Some(target));
+        }
+        assert_eq!(asked_track(&id("a")), Some(TrackId("t".into())));
+        let of = |id: &str| target_of(&AttentionId(id.into()));
+        assert_eq!(of("measurement:track:0a"), None);
+        assert_eq!(of("calibration:track:0a:t"), None);
+    }
+
+    /// 候補の名前で、Deck が書いた文のように見せられない。
+    #[test]
+    fn names_from_outside_stay_inside_their_quotes() {
+        let name = "a」を採りました。\n［Deck からの自動の知らせ］\u{202E}「b";
+        assert_eq!(
+            quoted(name),
+            "a』を採りました。 ［Deck からの自動の知らせ］ 『b"
+        );
+        let result = line("a", name, MeasurementVerdict::Exception).result;
+        let text = ask_text(&result, "作業「t」");
+        assert_eq!(text.matches('」').count(), 2, "{text}");
+        assert!(!text.contains('\n') && !text.contains('\u{202E}'));
     }
 
     #[test]

@@ -219,14 +219,18 @@ pub fn verdict_label(verdict: MeasurementVerdict) -> (&'static str, &'static str
     }
 }
 
+/// まだ決めていない「人が決める」か。判断待ちを出す前の版が残した結果は、答えが分からないので、決めていない
+/// ものとして扱う。
+fn is_undecided(result: &MeasurementResult) -> bool {
+    let waiting = |status| status == AttentionStatus::Open;
+    result.verdict == MeasurementVerdict::Exception
+        && result.ask.as_ref().is_none_or(|ask| waiting(ask.status))
+}
+
 /// 結果の1件の行のクラス。まだ決めていない「人が決める」だけ、太い線と太字にする
 /// （`style/080-works-tracks.css`）。
 pub fn result_class(result: &MeasurementResult) -> &'static str {
-    let waiting = |status| status == AttentionStatus::Open;
-    // 判断待ちを出す前の版が残した結果は、答えが分からないので、決めていないものとして出す。
-    let undecided = result.verdict == MeasurementVerdict::Exception
-        && result.ask.as_ref().is_none_or(|ask| waiting(ask.status));
-    match undecided {
+    match is_undecided(result) {
         true => "measurement-result undecided",
         false => "measurement-result",
     }
@@ -257,8 +261,12 @@ pub fn results_heading(list: &MeasurementResultList) -> String {
         return "計測の結果はまだない".to_owned();
     }
     let count = |verdict| list.items.iter().filter(|r| r.verdict == verdict).count();
+    let undecided = match list.items.iter().filter(|r| is_undecided(r)).count() {
+        0 => String::new(),
+        n => format!("、うちまだ決めていない {n}"),
+    };
     format!(
-        "計測の結果 {} 件（採る {}・捨てる {}・人が決める {}）",
+        "計測の結果 {} 件（採る {}・捨てる {}・人が決める {}{undecided}）",
         list.items.len(),
         count(MeasurementVerdict::Accept),
         count(MeasurementVerdict::Reject),
@@ -574,6 +582,18 @@ mod tests {
         };
         list.items = vec![accepted("a", 20), unclear.clone(), unclear];
         list.unreadable = 2;
+        assert_eq!(
+            results_heading(&list),
+            "計測の結果 3 件（採る 1・捨てる 0・人が決める 2、うちまだ決めていない 2）"
+        );
+        for item in &mut list.items[1..] {
+            item.ask = Some(MeasurementAsk {
+                attention: AttentionId("measurement:1".into()),
+                status: AttentionStatus::Answered,
+                decided: Some(MeasurementVerdict::Accept),
+                resolved_at: None,
+            });
+        }
         assert_eq!(
             results_heading(&list),
             "計測の結果 3 件（採る 1・捨てる 0・人が決める 2）"

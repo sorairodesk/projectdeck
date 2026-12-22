@@ -504,6 +504,7 @@ async fn exceptions_are_asked_once_and_the_answer_is_shown_with_the_result() {
     assert_eq!(ask.kind, AttentionKind::Decision);
     assert_eq!(ask.options, ["採る", "捨てる"]);
     assert_eq!((ask.recommended, ask.deadline), (None, None));
+    assert_eq!(ask.work, Some(work_ref(1)), "企画に結び付く");
     assert_eq!(ask.on_timeout, TimeoutDefault::Hold);
     for part in [track.title.as_str(), "few", "seed の数と違う", "平均 90"] {
         assert!(ask.ask.contains(part), "{part}: {}", ask.ask);
@@ -604,4 +605,113 @@ async fn measuring_a_candidate_again_replaces_its_ask() {
     let open = open_asks(&h).await;
     assert_eq!(open.len(), 2);
     assert!(open.iter().all(|a| a.id != second.attention));
+}
+
+/// 結果だけが残り、判断待ちを開く前に止まったときは、同じ鍵の再送で開く（#205）。
+#[tokio::test]
+async fn a_resend_opens_the_ask_that_a_crash_left_out() {
+    let results = measurement_paths::MEASUREMENT_RESULTS;
+    let h = harness();
+    let before = MeasurementTarget::Track(h.state().await.tracks[0].track.id.clone());
+    let mut kept: MeasurementResult =
+        read(h.post(results, &result(&before, "a", &[1.0])).await).await;
+
+    // 同じ結果の行だけがあり、判断待ちのない Deck。
+    let after = harness();
+    kept.target = MeasurementTarget::Track(after.state().await.tracks[0].track.id.clone());
+    let request = result(&kept.target, "a", &[1.0]);
+    let line = serde_json::json!({ "v": 1, "key": request.idempotency_key, "result": kept });
+    let file = after.home.path().join("measurement-results.jsonl");
+    std::fs::write(file, format!("{line}\n")).unwrap();
+    assert_eq!(listed(&after).await[0].ask, None);
+    read::<MeasurementResult>(after.post(results, &request).await).await;
+    assert_eq!(open_asks(&after).await.len(), 1);
+    assert!(listed(&after).await[0].ask.is_some());
+}
+
+/// 同じ候補の結果が同時に届いても、開いて残る判断待ちは最新の1つだけ（#205）。
+#[tokio::test]
+async fn results_that_arrive_together_leave_one_ask() {
+    let h = harness();
+    let target = MeasurementTarget::Track(h.state().await.tracks[0].track.id.clone());
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // 状態を読み続けて、記録のとちゅうで順番が入れ替わりやすくする。
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                h.service.snapshot().unwrap();
+            }
+        });
+        for round in 0..25 {
+            let candidate = format!("c{round}");
+            std::thread::scope(|scope| {
+                for n in 0..3 {
+                    let mut request = result(&target, &candidate, &[1.0]);
+                    request.idempotency_key = IdempotencyKey(format!("{candidate}-{n}"));
+                    let service = &h.service;
+                    scope.spawn(move || service.record_measurement_result(request).unwrap());
+                }
+            });
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let mut latest = std::collections::BTreeMap::new();
+    for item in listed(&h).await {
+        latest.insert(item.candidate, item.ask);
+    }
+    // 先を越された前の結果は、聞かれないまま終わることもある。
+    let latest = latest.into_values().map(|ask| ask.unwrap().attention);
+    let mut latest: Vec<_> = latest.collect();
+    let mut open: Vec<_> = open_asks(&h).await.into_iter().map(|a| a.id).collect();
+    latest.sort();
+    open.sort();
+    assert_eq!(open, latest);
+}
+
+/// 計測の判断待ちは、新しい作業を止める数に入らず、夜も Deck は答えず、作業が終わるか Idea が消えると
+/// 閉じる（#205）。
+#[tokio::test]
+async fn asks_hold_nothing_back_and_close_with_their_work() {
+    let h = harness();
+    let id = h.state().await.tracks[0].track.id.clone();
+    let track = MeasurementTarget::Track(id.clone());
+    let idea = h.create_idea_for_project("速くする", "i1").await;
+    let on_idea = MeasurementTarget::Idea(idea.id.clone());
+    let results = measurement_paths::MEASUREMENT_RESULTS;
+    for (target, candidate) in [(&track, "a"), (&track, "b"), (&on_idea, "c")] {
+        let request = result(target, candidate, &[1.0]);
+        read::<MeasurementResult>(h.post(results, &request).await).await;
+    }
+    let pressure: deck_api::AttentionPressureResponse =
+        read(h.get("/v2/attention-pressure?project=p").await).await;
+    assert_eq!(pressure.metrics.open_count.value, Some(0));
+
+    let night = SetOvernightRequest {
+        on: true,
+        until: Some(at(T0 + 8 * 3600)),
+    };
+    read::<OvernightMode>(h.post("/v2/overnight", &night).await).await;
+    h.advance(3600);
+    h.service.tick_coordinators();
+    assert_eq!(open_asks(&h).await.len(), 3);
+
+    let done = UpdateTrackRequest {
+        column: Some(Column::Done),
+        ..track_change("d")
+    };
+    read::<Track>(h.post(&format!("/v2/tracks/{id}"), &done).await).await;
+    h.service.tick_coordinators();
+    let left = open_asks(&h).await;
+    assert_eq!(left.len(), 1);
+    assert!(left[0].ask.contains("Idea「速くする」"));
+
+    let path = format!("/v2/ideas/{}/delete", idea.id.0);
+    assert!(h.post(&path, &()).await.status().is_success());
+    assert!(open_asks(&h).await.is_empty());
+    let asks: Vec<_> = listed(&h)
+        .await
+        .into_iter()
+        .map(|r| r.ask.unwrap())
+        .collect();
+    assert!(asks.iter().all(|a| a.decided.is_none()), "{asks:?}");
 }

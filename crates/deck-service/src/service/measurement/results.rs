@@ -249,10 +249,10 @@ impl Service {
             .cloned();
         // 写した契約の決めた時刻より前にならないように、時刻は写したあとに読む。
         let now = self.clock.now();
-        let key = request.idempotency_key.clone();
+        let (target, key) = (request.target.clone(), request.idempotency_key.clone());
         let result = measurements.results.record(request, contract, now)?;
         drop(measurements);
-        self.settle_measurement_ask(&key).map_err(|error| {
+        self.settle_measurement_ask(&target, &key).map_err(|error| {
             // 結果は残っている。同じ鍵で送り直せば、判断待ちだけを開き直す。
             api_error(
                 error.kind,
