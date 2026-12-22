@@ -343,6 +343,12 @@ impl Parser {
         if number.is_some() {
             return Err("番号つきの `<` は読めない");
         }
+        // zsh は `a<1-9>b` を、ファイルの名前の形として読む。
+        let digits =
+            (0..).take_while(|&i| self.peek(i).is_some_and(|c| c.is_ascii_digit() || c == '-'));
+        if self.peek(digits.count()) == Some('>') {
+            return Err("この形のリダイレクトは読めない");
+        }
         if self.peek(0) != Some('<') {
             return self.start_target(Target::In);
         }

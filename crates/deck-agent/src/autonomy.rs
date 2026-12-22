@@ -38,6 +38,8 @@ pub struct WorkAutonomy {
     commands: Vec<Vec<String>>,
     /// 作業フォルダのほかに読んでよいフォルダ（依存のソースなど）。実際の場所。
     read_dirs: Vec<PathBuf>,
+    /// 子のエージェントの設定を置くフォルダ（作業フォルダのほか）。
+    agent_dirs: Vec<PathBuf>,
 }
 
 /// 1つの操作の扱い。並びは軽い順。
@@ -146,6 +148,23 @@ impl WorkAutonomy {
         self
     }
 
+    /// 子のエージェントの設定を置くフォルダを足す（利用者の設定のフォルダと、渡すプラグインの中）。
+    pub(crate) fn with_agent_dirs(mut self, spec: &crate::LaunchSpec) -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let config = match &spec.claude_account {
+            Some(account) => match (account.config_dir.strip_prefix("~/"), &home) {
+                (Some(rest), Some(home)) => Some(home.join(rest)),
+                _ => Some(PathBuf::from(&account.config_dir)),
+            },
+            None => std::env::var_os(crate::CLAUDE_CONFIG_DIR)
+                .map(PathBuf::from)
+                .or_else(|| home.map(|home| home.join(".claude"))),
+        };
+        let dirs = config.into_iter().chain(spec.plugin_dirs.iter().cloned());
+        self.agent_dirs.extend(dirs.map(|dir| dir.join("agents")));
+        self
+    }
+
     /// 足したコマンドと同じ語の並びか。
     fn lists(&self, words: &[shell::Word]) -> bool {
         words.iter().all(|word| !word.glob)
@@ -220,7 +239,7 @@ impl WorkAutonomy {
                 let known = input
                     .as_object()
                     .is_some_and(|map| map.keys().all(|key| KNOWN.contains(&key.as_str())));
-                if known && agents_move_away(tree) {
+                if known && self.agents_move_away(tree) {
                     Verdict::ask("子のエージェントの設定に、別の作業フォルダか権限の指定がある")
                 } else if known {
                     Verdict::Read
@@ -230,7 +249,10 @@ impl WorkAutonomy {
                     )
                 }
             }
-            "Grep" | "Glob" if text("path").is_some_and(|path| touches_secret(tree, path)) => {
+            "Grep" => Verdict::rephrase(
+                "`Grep` は git が無視しているファイルも読むことがある。Bash の `git grep -n <語>` を使う",
+            ),
+            "Glob" if text("path").is_some_and(|path| touches_secret(tree, path)) => {
                 Verdict::ask(SECRET)
             }
             _ => match classify_tool(tool, input, None, worktree) {
@@ -239,6 +261,40 @@ impl WorkAutonomy {
                 RiskTier::Irreversible => Verdict::ask("外に出るか、Deck が知らない道具"),
             },
         }
+    }
+
+    /// 子のエージェントの設定に、別の作業フォルダで動かす指定か、権限のモードの指定があるか。あると、
+    /// ここでの確かめが当たらない。調べられなければ `true`。
+    fn agents_move_away(&self, tree: &Worktree) -> bool {
+        const MAX_FILES: usize = 500;
+        let own = tree.on_disk(".claude/agents");
+        let shared = self.agent_dirs.iter().filter(|dir| dir.is_dir()).cloned();
+        let mut dirs: Vec<PathBuf> = own.into_iter().chain(shared).collect();
+        let mut seen = 0;
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return true;
+            };
+            for path in entries.flatten().map(|entry| entry.path()) {
+                seen += 1;
+                if seen > MAX_FILES {
+                    return true;
+                }
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|end| end == "md")
+                    && std::fs::read_to_string(&path).map_or(true, |text| {
+                        text.lines().any(|line| {
+                            let line = line.trim_start().trim_start_matches(['"', '\'']);
+                            line.starts_with("isolation") || line.starts_with("permissionMode")
+                        })
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Bash の文の扱い。読み切れない形は言い直させ、つないだものは全部のうち最も重いものにする。
@@ -324,41 +380,6 @@ fn redirected(simple: &Simple) -> Changed {
 /// コマンドとリダイレクトのあとの変わり方。
 fn effect(places: &Places, simple: &Simple) -> Changed {
     redirected(simple).max(commands::effect(places, &simple.words))
-}
-
-/// 子のエージェントの設定（リポジトリと利用者の `.claude/agents`）に、別の作業フォルダで動かす指定か、
-/// 権限のモードの指定があるか。あると、ここでの確かめが当たらない。調べられなければ `true`。
-fn agents_move_away(tree: &Worktree) -> bool {
-    const MAX_FILES: usize = 500;
-    let home = std::env::var_os("HOME").map(|home| Path::new(&home).join(".claude/agents"));
-    let mut dirs: Vec<PathBuf> = tree.on_disk(".claude/agents").into_iter().collect();
-    dirs.extend(home.filter(|dir| dir.is_dir()));
-    let mut seen = 0;
-    while let Some(dir) = dirs.pop() {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return true;
-        };
-        for path in entries.flatten().map(|entry| entry.path()) {
-            seen += 1;
-            if seen > MAX_FILES {
-                return true;
-            }
-            if path.is_dir() {
-                dirs.push(path);
-            } else if path.extension().is_some_and(|end| end == "md")
-                && std::fs::read_to_string(&path).map_or(true, |text| {
-                    text.lines().any(|line| {
-                        ["isolation", "permissionMode"]
-                            .iter()
-                            .any(|key| line.trim_start().trim_matches('"').starts_with(key))
-                    })
-                })
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// 環境変数・コマンド・リダイレクトを合わせた扱い。
@@ -505,7 +526,8 @@ pub(crate) fn applies(spec: &crate::LaunchSpec) -> bool {
 /// モードは毎回聞くモードでなくなり、`Monitor` は別の道からコマンドを動かし、`CronCreate` と
 /// `ScheduleWakeup` はあとで動き、`SendMessage` はほかのエージェントへ送る。`answer_attention` と
 /// `adopt_track` は、つながっている Deck の窓口から自分の許可に答えられる（#791）。
-const DISALLOWED: [&str; 11] = [
+const DISALLOWED: [&str; 10] = [
+    "Workflow",
     "AskUserQuestion",
     "EnterWorktree",
     "ExitWorktree",
@@ -515,8 +537,6 @@ const DISALLOWED: [&str; 11] = [
     "CronCreate",
     "ScheduleWakeup",
     "SendMessage",
-    "mcp__*__answer_attention",
-    "mcp__*__adopt_track",
 ];
 
 /// Claude Code に、いつも Deck へ聞かせる道具。許可の規則（利用者の設定やリポジトリのもの、「以後も
@@ -597,7 +617,7 @@ pub fn autonomy_guide(autonomy: &WorkAutonomy) -> String {
          commit の文などの `\"$(cat <<'EOF' … EOF\\n)\"` は使える。\n\
          - `cd` は次のコマンドに残らない。作業フォルダからの道のりで書く。一時ファイルも作業フォルダの中\
          （`target/` など）に置く。\n\
-         - ファイルは Edit と Write で直す。探すのは `git grep -n` か `rg`、行を見るのは `sed -n '10,20p'`。\n\
+         - ファイルは Edit と Write で直す。探すのは `git grep -n`、ファイルの一覧は `git ls-files`、行を見るのは `sed -n '10,20p'`。\n\
          - cargo には `--locked` を付ける。\n\
          - push は `git push -u origin <作業ブランチの名前>`（名前は `git branch --show-current`）。develop などを取り込むのは `git merge --no-edit origin/<ブランチ>`。`--amend`・`rebase`・\
          `git checkout -- <ファイル>` は使わない。\n\

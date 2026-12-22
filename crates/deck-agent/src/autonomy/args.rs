@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use super::shell::Word;
 use super::{Verdict, WorkAutonomy};
 use crate::Worktree;
+use crate::risk::Sweep;
 
 /// コマンドが受ける旗。ここにないものは「知らない旗」になる。
 #[derive(Debug, Clone, Copy, Default)]
@@ -169,7 +170,19 @@ pub(super) fn plain(text: &str) -> Word {
 }
 
 /// 秘密が入っていることの多い名前（フォルダとファイル）。
-const SECRET_NAMES: [&str; 27] = [
+const SECRET_NAMES: [&str; 39] = [
+    ".dev.vars",
+    ".htpasswd",
+    ".my.cnf",
+    ".pgpass",
+    ".secrets",
+    ".token",
+    ".vault-token",
+    "credentials.yaml",
+    "credentials.yml",
+    "kubeconfig",
+    "secret.json",
+    "serviceaccountkey.json",
     ".git",
     ".env",
     ".envs",
@@ -209,7 +222,11 @@ const SECRET_HEADS: [&str; 7] = [
     ".env_",
 ];
 /// この名前で終わるもの。
-const SECRET_ENDS: [&str; 9] = [
+const SECRET_ENDS: [&str; 13] = [
+    ".tfstate",
+    ".ppk",
+    ".kdbx",
+    ".ovpn",
     ".pem",
     ".key",
     ".p8",
@@ -304,6 +321,73 @@ fn is_dependency_file(path: &Path) -> bool {
         || (name.starts_with("requirements") && name.ends_with(".txt"))
 }
 
+/// あとで勝手に動くものか、エージェントの設定のうち、[`crate::is_protected`] にないもの。あちらの一覧は
+/// この決まりを入れていない企画にも効くので、足さずにここで見る。
+const ALSO_PROTECTED: [&str; 36] = [
+    ".agents",
+    ".circleci",
+    ".codex",
+    ".cursor",
+    ".cursorrules",
+    ".exrc",
+    ".gemini",
+    ".gitlab-ci.yml",
+    ".ignore",
+    ".justfile",
+    ".lfsconfig",
+    ".mise.toml",
+    ".nvim.lua",
+    ".nvimrc",
+    ".pnpmfile.cjs",
+    ".rgignore",
+    ".swiftpm",
+    ".windsurf",
+    ".windsurfrules",
+    ".yarn",
+    "action.yaml",
+    "action.yml",
+    "agents.md",
+    "bunfig.toml",
+    "compose.yaml",
+    "compose.yml",
+    "containerfile",
+    "gemini.md",
+    "jenkinsfile",
+    "mise.toml",
+    "noxfile.py",
+    "pnpm-workspace.yaml",
+    "taskfile.yaml",
+    "taskfile.yml",
+    "tox.ini",
+    "warp.md",
+];
+
+fn is_also_protected(path: &Path) -> bool {
+    path.iter().any(|name| {
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        ALSO_PROTECTED.contains(&name.as_str())
+            || name.ends_with(".just")
+            || name.ends_with(".code-workspace")
+            || (name.starts_with("compose.") && name.ends_with("ml"))
+    })
+}
+
+/// `path` が、git の設定で決めたフックの場所（`core.hooksPath`）の中か。
+fn is_hook(tree: &Worktree, path: &Path) -> bool {
+    let Some(config) = tree.git_config() else {
+        return true;
+    };
+    config
+        .iter()
+        .filter(|(key, _)| key == "core.hookspath")
+        .any(|(_, dir)| {
+            tree.relative(dir).is_some_and(|dir| path.starts_with(dir))
+                || tree
+                    .real_relative(dir)
+                    .is_some_and(|dir| path.starts_with(dir))
+        })
+}
+
 const PROTECTED: &str = "あとで勝手に動くものか、エージェントの設定を書き換える";
 const DOTS: &str = "`..` は使わず、作業フォルダからの道のりで書く";
 
@@ -353,16 +437,25 @@ impl Places<'_> {
 
     /// `path` を読んでよいか。`*` などは、シェルより広めに展開して、当たるものを1つずつ確かめる。
     pub fn read(&self, word: &Word) -> Verdict {
+        self.look(word, false)
+    }
+
+    /// `path` の名前や大きさだけを見てよいか。中身は出ないので、秘密の名前でもよい。
+    pub fn list(&self, word: &Word) -> Verdict {
+        self.look(word, true)
+    }
+
+    fn look(&self, word: &Word, names_only: bool) -> Verdict {
         let paths = match self.expand(word) {
             Ok(paths) => paths,
             Err(refused) => return refused,
         };
         if !word.glob {
-            return self.read_one(&word.text);
+            return self.look_one(&word.text, names_only);
         }
         if paths
             .iter()
-            .all(|path| self.read_one(path) == Verdict::Read)
+            .all(|path| self.look_one(path, names_only) == Verdict::Read)
         {
             Verdict::Read
         } else {
@@ -372,7 +465,7 @@ impl Places<'_> {
         }
     }
 
-    fn read_one(&self, path: &str) -> Verdict {
+    fn look_one(&self, path: &str, names_only: bool) -> Verdict {
         if path == "-" || path == "/dev/null" {
             return Verdict::Read;
         }
@@ -387,10 +480,14 @@ impl Places<'_> {
             return Verdict::rephrase(SPLIT);
         }
         let resolved = self.resolve(path);
-        if touches_secret(self.tree, &resolved) {
+        if names_only && self.tree.contains(&resolved) {
+            Verdict::Read
+        } else if touches_secret(self.tree, &resolved) {
             Verdict::ask(SECRET)
         } else if self.tree.contains(&resolved) || self.autonomy.in_read_dirs(path) {
             Verdict::Read
+        } else if path.starts_with("/tmp/claude-") || path.contains("/.claude/projects/") {
+            Verdict::rephrase("Claude Code が置いた長い出力の控えは、Read の道具で読む")
         } else {
             Verdict::ask("作業フォルダの外を読む")
         }
@@ -437,7 +534,7 @@ impl Places<'_> {
             for base in &found {
                 // 読んでよくないフォルダは、中を見ずに断る。
                 let here = if base.is_empty() { "." } else { base };
-                match self.read_one(here) {
+                match self.look_one(here, false) {
                     Verdict::Read => {}
                     refused => return Err(refused),
                 }
@@ -495,13 +592,17 @@ impl Places<'_> {
         }
     }
 
-    /// `dir`（作業フォルダからの道のり）の中の、git にまだ入っていない変更をまとめて扱ってよいか。
-    /// `untracked` は、git に入れていないファイルも含めるか。
-    pub fn changes_ok(&self, dir: &str, untracked: bool) -> Verdict {
-        if self.changed >= Changed::Moved {
+    /// `dir`（作業フォルダからの道のり）の中の、git に入れていない変更をまとめて扱ってよいか。
+    pub fn changes_ok(&self, dir: &str, sweep: Sweep) -> Verdict {
+        // `git add` してあるものは、`git merge` などのほかでは、確かめたコマンドでしか変わらない。
+        let limit = match sweep {
+            Sweep::Staged => Changed::Any,
+            Sweep::Tracked | Sweep::Everything => Changed::Moved,
+        };
+        if self.changed >= limit {
             return Verdict::rephrase(SPLIT);
         }
-        match self.tree.changed_files(dir, untracked) {
+        match self.tree.swept_files(dir, sweep) {
             Some(files) if !files.iter().any(|file| is_secret(file)) => Verdict::Read,
             Some(_) => Verdict::ask("秘密らしいファイルが、まとめて入る"),
             None => Verdict::ask("まとめて入るファイルを調べられない"),
@@ -520,35 +621,6 @@ impl Places<'_> {
                 .map(|path| check(path))
                 .fold(Verdict::Read, Verdict::and),
             Err(refused) => refused,
-        }
-    }
-
-    /// `rg` でフォルダ `path` の中を探してよいか。`rg` は、名前で渡したフォルダは無視していても読み、
-    /// `.ignore` の決まりも使う。
-    pub fn searchable(&self, path: &str) -> Verdict {
-        if self.changed >= Changed::Moved {
-            return Verdict::rephrase(SPLIT);
-        }
-        const HOW: &str =
-            "秘密らしいファイルか、git で無視しているフォルダに当たる。`git grep -n <語>` を使う";
-        let dir = match self.tree.relative(&self.resolve(path)) {
-            Some(dir) => dir.to_string_lossy().into_owned(),
-            // 読んでよい依存のソース。
-            None => return Verdict::Read,
-        };
-        let own_rules = [".ignore", ".rgignore"]
-            .iter()
-            .any(|name| self.tree.on_disk(name).is_some());
-        let ok = !own_rules
-            && !self.tree.is_ignored(&dir)
-            && self
-                .tree
-                .changed_files(&dir, true)
-                .is_some_and(|files| !files.iter().any(|file| is_secret(file)));
-        if ok {
-            Verdict::Read
-        } else {
-            Verdict::rephrase(HOW)
         }
     }
 
@@ -586,7 +658,12 @@ impl Places<'_> {
                 if is_secret(&entry.file_name().to_string_lossy()) {
                     return Verdict::ask(SECRET);
                 }
-                if crate::is_protected(Path::new(&entry.file_name())) {
+                // `config` と `head` を守るのは、ファイルのときだけ。
+                let mut name = PathBuf::from(entry.file_name());
+                if path.is_dir() {
+                    name.push("x");
+                }
+                if crate::is_protected(&name) || is_also_protected(&name) {
                     return Verdict::ask(PROTECTED);
                 }
                 if path.is_dir() {
@@ -616,22 +693,15 @@ impl Places<'_> {
             return Verdict::rephrase(SPLIT);
         }
         let path = self.resolve(path);
-        if touches_secret(self.tree, &path) {
-            return Verdict::ask(SECRET);
-        }
-        if is_dependency_file(Path::new(&path)) {
-            return Verdict::ask("依存を決めるファイルを書き換える（パッケージの導入になりうる）");
-        }
-        if self.tree.writable(&path) {
-            Verdict::Write
-        } else if self.tree.contains(&path) {
-            Verdict::ask(PROTECTED)
-        } else if path == "/tmp" || path.starts_with("/tmp/") {
-            Verdict::rephrase(
-                "一時ファイルは /tmp でなく、作業フォルダの target/ などの追跡しない場所に書く",
-            )
-        } else {
-            Verdict::ask("作業フォルダの外に書く")
+        match tool_write(self.tree, &path) {
+            Verdict::Ask(_)
+                if !self.tree.contains(&path) && (path == "/tmp" || path.starts_with("/tmp/")) =>
+            {
+                Verdict::rephrase(
+                    "一時ファイルは /tmp でなく、作業フォルダの target/ などの追跡しない場所に書く",
+                )
+            }
+            verdict => verdict,
         }
     }
 
@@ -670,6 +740,12 @@ pub(super) fn tool_write(tree: &Worktree, path: &str) -> Verdict {
         Verdict::ask(SECRET)
     } else if is_dependency_file(Path::new(path)) {
         Verdict::ask("依存を決めるファイルを書き換える（パッケージの導入になりうる）")
+    } else if [tree.relative(path), tree.real_relative(path)]
+        .iter()
+        .flatten()
+        .any(|path| is_also_protected(path) || is_hook(tree, path))
+    {
+        Verdict::ask(PROTECTED)
     } else if tree.writable(path) {
         Verdict::Write
     } else if tree.contains(path) {

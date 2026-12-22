@@ -123,7 +123,8 @@ impl Machine {
             autonomy: spec
                 .autonomy
                 .clone()
-                .filter(|_| crate::autonomy::applies(spec)),
+                .filter(|_| crate::autonomy::applies(spec))
+                .map(|autonomy| autonomy.with_agent_dirs(spec)),
             rephrases: Rephrases::default(),
             worktree: spec.remote.is_none().then(|| {
                 let tree = Worktree::launched(spec.cwd.clone(), spec.push_branch.as_deref());

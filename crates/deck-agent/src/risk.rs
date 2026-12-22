@@ -95,6 +95,17 @@ pub struct Worktree {
     japanese: bool,
 }
 
+/// git の操作で、まとめて扱われるものの範囲。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sweep {
+    /// もう `git add` してあるもの（`git commit`）。
+    Staged,
+    /// 追跡しているものの変更まで（`git add -u`・`git commit -a`）。
+    Tracked,
+    /// 追跡も無視もしていないものまで（`git add -A`）。
+    Everything,
+}
+
 /// 作業フォルダの中を指すパスの、作業フォルダからの相対パス。
 struct Inside {
     /// 字面のパス（`.` を除いたもの）。
@@ -275,66 +286,121 @@ impl Worktree {
         (self.follow_links && full.symlink_metadata().is_ok()).then_some(full)
     }
 
-    /// 作業フォルダで、git を読み取りだけに使う。設定に書かれた見張りのプログラムは動かさない。
-    fn git(&self, args: &[&str], dir: &str) -> Option<std::process::Output> {
-        std::process::Command::new("git")
+    /// 作業フォルダで、git を読み取りだけに使う。設定に書かれた見張りのプログラムは動かさない。失敗すれば
+    /// `None`。
+    fn git(&self, args: &[&str]) -> Option<String> {
+        let output = std::process::Command::new("git")
             .arg("-C")
             .arg(&self.root)
-            .args(["-c", "core.fsmonitor=false"])
+            .args(["-c", "core.fsmonitor=false", "--literal-pathspecs"])
             .args(args)
-            .arg("--")
-            .arg(dir)
             .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .output()
             .ok()
+            .filter(|output| output.status.success())?;
+        String::from_utf8(output.stdout).ok()
     }
 
-    /// 作業フォルダの下の `dir`（作業フォルダからの道のり）の中の、最後の commit から変わったファイル。
-    /// `untracked` なら、git に入れておらず無視もしていないものも（`git add` でまとめて入るもの）。git で
-    /// 調べられなければ `None`。
-    pub(crate) fn changed_files(&self, dir: &str, untracked: bool) -> Option<Vec<String>> {
+    /// 作業フォルダの下の `dir`（作業フォルダからの道のり）の中の、`sweep` でまとめて扱われるファイル。
+    /// git で調べられなければ `None`。
+    pub(crate) fn swept_files(&self, dir: &str, sweep: Sweep) -> Option<Vec<String>> {
         if !self.follow_links {
             return Some(Vec::new());
         }
         let dir = if dir.is_empty() { "." } else { dir };
-        let mut names = Vec::new();
-        let mut run = |args: &[&str]| {
-            let output = self
-                .git(args, dir)
-                .filter(|output| output.status.success())?;
-            let text = String::from_utf8(output.stdout).ok()?;
-            names.extend(text.split_terminator('\0').map(String::from));
-            Some(())
+        const STAGED: &[&str] = &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            "--diff-filter=d",
+            "-z",
+        ];
+        const MODIFIED: &[&str] = &["ls-files", "-z", "--modified"];
+        const OTHERS: &[&str] = &["ls-files", "-z", "--others", "--exclude-standard"];
+        let lists: &[&[&str]] = match sweep {
+            Sweep::Staged => &[STAGED],
+            Sweep::Tracked => &[STAGED, MODIFIED],
+            Sweep::Everything => &[STAGED, MODIFIED, OTHERS],
         };
-        run(&["--literal-pathspecs", "ls-files", "-z", "--modified"])?;
-        if untracked {
-            run(&[
-                "--literal-pathspecs",
-                "ls-files",
-                "-z",
-                "--others",
-                "--exclude-standard",
-            ])?;
+        let mut names = Vec::new();
+        for list in lists {
+            let text = self.git(&[list, &["--", dir][..]].concat())?;
+            names.extend(text.split_terminator('\0').map(String::from));
         }
         Some(names)
     }
 
-    /// `dir`（作業フォルダからの道のり）を git が無視しているか。調べられなければ `true`。
-    pub(crate) fn is_ignored(&self, dir: &str) -> bool {
-        if !self.follow_links || dir.is_empty() {
-            return false;
+    /// 効いている git の設定（名前は小文字）。字面だけで確かめるときは空。調べられなければ `None`。
+    pub(crate) fn git_config(&self) -> Option<Vec<(String, String)>> {
+        if !self.follow_links {
+            return Some(Vec::new());
         }
-        // 無視していれば 0、していなければ 1 で終わる。
-        self.git(&["check-ignore", "-q"], &format!("./{dir}"))
-            .is_none_or(|output| output.status.code() != Some(1))
+        let text = self.git(&["config", "--list", "-z"])?;
+        Some(
+            text.split_terminator('\0')
+                .map(|entry| {
+                    let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+                    (key.to_ascii_lowercase(), value.to_string())
+                })
+                .collect(),
+        )
     }
 
-    /// origin の URL に、利用者の名前か鍵が書いてあるか（`https://<鍵>@…`）。
-    pub(crate) fn origin_has_login(&self) -> bool {
-        self.origin_url().is_some_and(|url| {
-            url.split_once("://")
-                .is_some_and(|(_, rest)| rest.split('/').next().is_some_and(|h| h.contains('@')))
-        })
+    /// 控え（stash）の `number` 番めが、ブランチ `branch` で作ったものか。控えは、同じリポジトリの
+    /// ほかの作業フォルダのものも並ぶ。
+    pub(crate) fn stashed_on(&self, number: usize, branch: &str) -> bool {
+        !self.follow_links
+            || self
+                .git(&["stash", "list", "--format=%gs"])
+                .is_some_and(|list| {
+                    list.lines().nth(number).is_some_and(|title| {
+                        title
+                            .strip_prefix("WIP on ")
+                            .or_else(|| title.strip_prefix("On "))
+                            .and_then(|rest| rest.strip_prefix(branch))
+                            .is_some_and(|rest| rest.starts_with(':'))
+                    })
+                })
+    }
+
+    /// `cwd`（作業フォルダからの道のり）から上へ、作業フォルダの直下までのどこかに、`names` のファイルが
+    /// あるか。道具は手順のファイルを上へ探すので、ないと作業フォルダの外のものが動く。
+    pub(crate) fn has_above(&self, cwd: &Path, names: &[&str]) -> bool {
+        self.found_above(cwd, names).is_some()
+    }
+
+    /// `names` のファイルを `cwd` から上へ探す道具が、作業フォルダの外のものを使わないか。
+    pub(crate) fn finds_inside(&self, cwd: &Path, names: &[&str]) -> bool {
+        self.has_above(cwd, names) || !self.has_outside_above(names)
+    }
+
+    /// [`Self::has_above`] の、いちばん近いファイルの中身。字面だけで確かめるときは空。
+    pub(crate) fn found_above(&self, cwd: &Path, names: &[&str]) -> Option<String> {
+        if !self.follow_links {
+            return Some(String::new());
+        }
+        // 道具は、リンクをたどった実際の場所から上へ探す。
+        let cwd = match cwd.to_str()? {
+            "" => PathBuf::new(),
+            cwd => self.real_relative(cwd)?,
+        };
+        cwd.ancestors()
+            .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+            .filter(|path| path.to_str().is_some_and(|path| self.contains(path)))
+            .find_map(|path| std::fs::read_to_string(self.root.join(path)).ok())
+    }
+
+    /// 作業フォルダより上のフォルダに、`names` のファイルがあるか。
+    pub(crate) fn has_outside_above(&self, names: &[&str]) -> bool {
+        self.follow_links
+            && self.root.canonicalize().map_or(true, |root| {
+                root.ancestors()
+                    .skip(1)
+                    .any(|dir| names.iter().any(|name| dir.join(name).exists()))
+            })
     }
 
     fn locate(&self, path: &str) -> Option<Inside> {
@@ -525,17 +591,7 @@ fn has_odd_name(relative: &Path, japanese: bool) -> bool {
 /// direnv・`.env`、エディタ・開発コンテナの設定）や、エージェントの権限・指示を変えるもの（Claude Code
 /// の設定と CLAUDE.md、MCP の設定）の名前。パスのどこかにこの名前があれば、書き込みは `irreversible`。
 /// 大文字と小文字を区別しない書き込み先があるので、区別せずに比べる。
-const PROTECTED_NAMES: [&str; 41] = [
-    ".justfile",
-    ".ignore",
-    ".rgignore",
-    ".lfsconfig",
-    ".swiftpm",
-    "agents.md",
-    "gemini.md",
-    "compose.yml",
-    "compose.yaml",
-    "pnpm-workspace.yaml",
+const PROTECTED_NAMES: [&str; 31] = [
     ".git",
     ".claude",
     ".mcp.json",

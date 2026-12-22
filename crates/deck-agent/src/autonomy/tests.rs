@@ -36,8 +36,10 @@ fn an_ordinary_issue_runs_to_a_draft_pr_without_asking() {
             "ls -la docs crates/deck-agent/src",
             "cat README.md | head -40",
             "sed -n '10,40p' src/main.rs",
-            "rg -n 'fn main' src -t rust",
-            "rg -n TODO -g '!docs/**'",
+            "git grep -n 'fn main' -- src '*.rs'",
+            "cat a.txt | rg -n fn",
+            "rg -n fn src/main.rs",
+            "git diff | grep -C 3 fn",
             "git grep -n \"risk_policy\" -- crates | head -20",
             "find . -name '*.md' -maxdepth 2 | sort | head",
             "gh issue view 12 --json title,body --jq '.title'",
@@ -90,6 +92,20 @@ fn an_ordinary_issue_runs_to_a_draft_pr_without_asking() {
             "mkdir -p docs/x && touch docs/x/a && git add -A",
             "cp docs/a.md docs/b.md && git add docs/b.md",
             "git fetch origin develop && git merge --no-edit origin/develop && cargo test --locked",
+            "cargo fmt --all && git add -A && git commit -m x",
+            "cargo test --locked && git commit -m x && git push -u origin feature/x",
+            "mkdir -p src/config",
+            "test -f .env && echo yes",
+            "ls -la .env",
+            "md5sum a.txt",
+            "git log --all --oneline -5",
+            "git diff origin/develop...HEAD --stat",
+            "git log origin/develop..HEAD",
+            "git branch -r --contains HEAD",
+            "git stash apply 'stash@{0}'",
+            "npm run type-check",
+            "tree -L 2 src",
+            "ruff check src",
             "git merge --no-edit origin/develop && git diff --stat origin/develop",
             "git pull --no-rebase origin develop && git status",
             "git log -U5 -p -3",
@@ -694,6 +710,61 @@ fn flags_that_run_or_write_are_not_let_through() {
         "cat x.tfvars",
         "echo x > AGENTS.md",
         "echo x > .ignore",
+        // ugrep の数だけの旗は、フォルダをたどる深さ。
+        "echo x | grep -3 TOKEN",
+        "cat a.txt | grep -n -1 TOKEN",
+        "grep -3 TOKEN <<'E'\nx\nE",
+        // 2つめに当たったファイルに書く。
+        "uniq ./build.*",
+        "uniq .github/workflows/*",
+        "time uniq ./x*",
+        "tree -Po x CLAUDE.md",
+        "tree -Io target CLAUDE.md",
+        "rg --files --json KEY private",
+        "rg -e KEY --files --json private",
+        "rg KEY -t rust src",
+        // 控えを、範囲や `--all` で読む。
+        "git show --all",
+        "git show --all --oneline -3",
+        "git diff HEAD..stash",
+        "git diff 'HEAD..stash@{0}'",
+        "git diff HEAD...refs/stash",
+        "git log -p HEAD..stash",
+        "git log -p ^HEAD stash",
+        "git log '^stash^' HEAD",
+        "git blame HEAD..stash -- a.txt",
+        "git diff HEAD~1:.env..HEAD:README.md",
+        "git diff HEAD...HEAD:.env",
+        "git log --all --word-diff",
+        "git log --all -L1,2:a.rs",
+        "git shortlog --all",
+        "git stash apply abc",
+        // ほかの人の書いたものと、共有のタグ。
+        "git fetch origin 0123456789012345678901234567890123456789",
+        "git pull --no-rebase origin 0123456789abcdef0123456789abcdef01234567",
+        "git fetch origin tag v1",
+        "git merge --abort",
+        "git cherry-pick --abort",
+        "git revert --skip",
+        // 動かしたあとの、まとめての取り込み。
+        "cargo test --locked && git add -A && git commit -m x",
+        "npm run build && git add -A",
+        "just test; git commit -am x",
+        "pytest -- -p x",
+        "python3 -m pytest -- -p x",
+        "ruff format",
+        "ruff check --fix",
+        "npm run test:watch",
+        "echo x > .codex/config.toml",
+        "echo x > .gemini/settings.json",
+        "touch .cursor/mcp.json",
+        "echo x > action.yml",
+        "echo x > ci.just",
+        "touch config",
+        "cat credentials.yml",
+        "cat infra/x.tfstate",
+        "cat link<1-1>x",
+        "rm data<1-9>x",
         "chmod 777 a.txt",
         "chmod u+s a.txt",
         "test -f a && ./x",
@@ -713,7 +784,16 @@ fn rephrasing_tells_how_to_write_it() {
         ("git push", "git push -u origin feature/x"),
         ("git push origin", "git push -u origin feature/x"),
         ("git push origin HEAD", "git push -u origin feature/x"),
-        ("rg x -g '*.rs'", "rg -t rust"),
+        ("rg x -g '*.rs'", "git grep"),
+        ("rg x", "git grep"),
+        ("rg --files", "git ls-files"),
+        ("git diff | grep -3 x", "-C 3"),
+        ("npm test -- --run", "引数や旗を付けず"),
+        ("npm --prefix web test", "cd <フォルダ>"),
+        ("pnpm lint", "pnpm run lint"),
+        ("tail -50 /tmp/claude-1/x/tasks/a.output", "Read"),
+        ("git log --all -p", "--branches"),
+        ("cargo test --locked && git add -A", "分けて"),
         ("cargo test --offline", "--locked"),
         ("swift test", "--disable-automatic-resolution"),
         ("git merge", "origin/"),
@@ -935,8 +1015,6 @@ fn real_places_and_branches_are_checked() {
     assert_eq!(judge("git add src"), Verdict::Write);
     ask("rg TOKEN");
     ask("rg TOKEN apps");
-    assert_eq!(judge("rg fn src"), Verdict::Read);
-    ask("rg fn");
     assert_eq!(judge("cat src/main.rs | rg fn"), Verdict::Read);
     std::fs::remove_dir_all(root.join("apps")).unwrap();
 
@@ -1026,11 +1104,8 @@ fn stale_and_ignored_places_are_not_let_through() {
     let lib = outside.join("crate");
     let lib = lib.display();
     for command in [
-        "rg fn",
-        "rg fn src",
-        "rg fn ./src ./data",
-        "cd src && rg fn",
-        "rg --files",
+        "rg fn src/main.rs README.md",
+        "cd src && rg fn ./*.rs",
         "git grep -n fn -- '*.rs'",
         "git add -A && git commit -m x",
         "cd src && git add -A",
@@ -1118,11 +1193,6 @@ fn stale_and_ignored_places_are_not_let_through() {
     refuse("rg KEY < README.md");
     refuse("rg KEY < /dev/null");
     std::fs::remove_file(root.join("src/prod.env")).unwrap();
-    // rg だけの決まりがあれば、無視するものが変わる。
-    write(".ignore", "!private\n");
-    refuse("rg KEY");
-    std::fs::remove_file(root.join(".ignore")).unwrap();
-
     // 送り先に鍵があれば見せない。途中に git のフォルダに見えるものがあれば、git も gh も動かさない。
     assert_eq!(judge("git remote -v"), Verdict::Read);
     git(&[
@@ -1136,6 +1206,85 @@ fn stale_and_ignored_places_are_not_let_through() {
     std::os::unix::fs::symlink("nowhere", root.join("data/HEAD")).unwrap();
     refuse("cd data && git status");
     refuse("cd data && gh pr view");
+
+    std::fs::remove_file(root.join("data/HEAD")).unwrap();
+
+    // もう git に入れてある秘密は、`-a` のない commit でも入る。
+    write("src/prod.env", "TOKEN=x\n");
+    git(&["add", "src/prod.env"]);
+    refuse("git commit -m x");
+    refuse("git add -A && git commit -m x");
+    refuse("git commit -am x");
+    git(&["rm", "--quiet", "-f", "src/prod.env"]);
+    assert_eq!(judge("git commit -m x"), Verdict::Write);
+
+    // 控えは、自分のブランチで作ったものだけを戻す。
+    refuse("git stash apply");
+    write("src/main.rs", "fn main() { }\n");
+    git(&["stash", "--quiet"]);
+    assert_eq!(judge("git stash apply"), Verdict::Write);
+    refuse("git stash apply 'stash@{1}'");
+    git(&["checkout", "--quiet", "-b", "other"]);
+    write("src/main.rs", "fn main() {  }\n");
+    git(&["stash", "push", "--quiet", "-m", "x"]);
+    git(&["checkout", "--quiet", "feature/x"]);
+    refuse("git stash apply");
+    assert_eq!(judge("git stash apply 'stash@{1}'"), Verdict::Write);
+
+    // origin より先に使われる送り先があれば、gh には送り先を書かせる。
+    let create = "gh pr create --draft --base develop --title x --body y";
+    assert_eq!(judge(create), Verdict::Write);
+    git(&["config", "push.default", "upstream"]);
+    refuse(create);
+    refuse("gh pr edit --body x");
+    git(&["config", "--unset", "push.default"]);
+    git(&["remote", "add", "upstream", "https://github.com/up/r.git"]);
+    for command in [
+        create,
+        "gh pr edit --body x",
+        "gh pr view 5",
+        "gh api 'repos/{owner}/{repo}/issues'",
+        "gh pr create --draft --base develop --title x --body y --repo up/r",
+    ] {
+        refuse(command);
+    }
+    assert_eq!(judge("gh pr view 5 --repo o/r"), Verdict::Read);
+    assert_eq!(judge(&format!("{create} --repo o/r")), Verdict::Write);
+
+    // フックの場所を変えてあれば、そこも守る。
+    assert_eq!(judge("touch tools/hooks/pre-commit"), Verdict::Write);
+    git(&["config", "core.hooksPath", "tools/hooks"]);
+    refuse("touch tools/hooks/pre-commit");
+    git(&["config", "--unset", "core.hooksPath"]);
+
+    // 手順のファイルが作業フォルダになければ、上のフォルダのものが動きうる。
+    let up = root.parent().unwrap();
+    for (command, file, text) in [
+        ("npm test", "package.json", "{}"),
+        ("just test", "justfile", "test:"),
+        ("cargo test --locked", "Cargo.toml", "[workspace]\n"),
+        (
+            "swift test --disable-automatic-resolution",
+            "Package.swift",
+            "",
+        ),
+        ("pytest", "pytest.ini", ""),
+    ] {
+        std::fs::write(up.join(file), text).unwrap();
+        refuse(command);
+        refuse(&format!("cd src && {command}"));
+        write(file, text);
+        assert_eq!(judge(command), Verdict::Write, "{command}");
+        assert_eq!(judge(&format!("cd src && {command}")), Verdict::Write);
+        std::fs::remove_file(up.join(file)).unwrap();
+        std::fs::remove_file(root.join(file)).unwrap();
+    }
+
+    // フォルダを渡した整形は、中に守る場所があれば聞かずには動かさない。
+    assert_eq!(judge("ruff format src"), Verdict::Write);
+    write("tools/.github/a.py", "");
+    refuse("ruff format tools");
+    refuse("ruff format .");
 
     // 子のエージェントの設定に、別の作業フォルダの指定があれば聞く。
     let agent = json!({ "description": "d", "prompt": "p", "effort": "low" });
