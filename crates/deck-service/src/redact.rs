@@ -183,7 +183,8 @@ fn key_header(text: &str, from: usize) -> Option<usize> {
         if text[at..line_end].contains(&format!("{KEY_KIND}{KEY_DASHES}")) {
             return Some(at);
         }
-        search = at + begin.len();
+        // この行の後ろのほうにも、頭の行の終わりはない（1つずつ見直すと、長い行で時間がかかる）。
+        search = line_end;
     }
     None
 }
@@ -863,14 +864,14 @@ pub(crate) fn redact_diff(files: &mut [DiffFile]) -> Found {
         for hunk in &mut file.hunks {
             for line in &mut hunk.lines {
                 if inside.contains(&line.kind) {
-                    let closes = line.text.contains(&end_mark);
+                    let closes = line.text.contains(&end_mark) && !opens_key(&line.text);
                     line.text = mask(PRIVATE_KEY);
                     if closes {
                         inside.retain(|kind| *kind != line.kind);
                     }
                     continue;
                 }
-                let opens = key_header(&line.text, 0).is_some() && !line.text.contains(&end_mark);
+                let opens = opens_key(&line.text);
                 redact_in_place(&mut line.text, &mut found);
                 if opens {
                     inside.push(line.kind);
@@ -879,6 +880,32 @@ pub(crate) fn redact_diff(files: &mut [DiffFile]) -> Found {
         }
     }
     found
+}
+
+/// ファイルの行を、頭から順に伏字にする。秘密鍵は、頭の行から終わりの行まで全部伏せる。行の数は変えない
+/// （行の番号がずれないように、つないだ文には掛けない）。一部だけを見せるときも、鍵の途中から始まらないよう、
+/// 切り出す前に全部の行に掛ける。
+pub(crate) fn redact_lines(lines: &mut [String]) {
+    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+    let mut inside = false;
+    let mut found = Found::default();
+    for line in lines {
+        let before = inside;
+        inside = opens_key(line) || (before && !line.contains(&end_mark));
+        if before {
+            *line = mask(PRIVATE_KEY);
+        } else {
+            redact_in_place(line, &mut found);
+        }
+    }
+}
+
+/// この行の終わりで、秘密鍵の中にいるか（頭の行があり、そのあとに終わりの行がない）。終わりの行と次の頭の
+/// 行が、1行につながっていることもある。
+fn opens_key(line: &str) -> bool {
+    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+    let from = line.rfind(&end_mark).map_or(0, |at| at + end_mark.len());
+    key_header(line, from).is_some()
 }
 
 /// 発言の本文（文・ツールの入力・ツールの結果）を伏字にする。添付と省いた区切りには文がない。
