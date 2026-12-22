@@ -534,8 +534,8 @@ impl Service {
             self.take_over_old_entries(queue, config, &mut open)?;
             lock(&queue.taken_over).insert(key);
         }
-        self.withdraw_unfit(queue, config, &mut open)?;
-        let advanced = self.advance_open(queue, config, &mut open);
+        let unfinished = self.withdraw_unfit(queue, config, &mut open)?;
+        let advanced = self.advance_open(queue, config, &mut open, &unfinished);
         // ほかの PR の失敗で途中で終わっても、止めている PR は見る。
         self.keep_withheld(queue, config, &open)?;
         advanced
@@ -546,6 +546,7 @@ impl Service {
         queue: &MergeQueue,
         config: &QueueRepo,
         open: &mut [QueuePr],
+        unfinished: &[u32],
     ) -> Result<(), QueueError> {
         let entries = self.queue_entries()?;
         let mut waiting: Vec<MergeQueueEntry> = in_repo(&entries, config)
@@ -560,7 +561,7 @@ impl Service {
         if config.dependency_labels {
             self.label_dependency_updates(queue, config, open);
         }
-        self.release_returned(queue, config, open)?;
+        self.release_returned(queue, config, open, unfinished)?;
         if config.catch_up {
             self.restore_resolved(queue, config, open);
             self.catch_up(queue, config, open);

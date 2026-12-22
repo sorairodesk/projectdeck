@@ -63,15 +63,16 @@ impl Service {
         pr: &QueuePr,
         head: &str,
     ) -> Result<(), SourceError> {
-        if pr.auto_merge {
-            queue
-                .github
-                .set_auto_merge(&config.repo, pr.number, false)?;
-        }
+        // 印を先に付ける。逆だと、あいだで失敗したときに、直っても自動マージを付け直せない。
         if !has_label(pr, CONFLICT_LABEL) {
             queue
                 .github
                 .add_label(&config.repo, pr.number, CONFLICT_LABEL)?;
+        }
+        if pr.auto_merge {
+            queue
+                .github
+                .set_auto_merge(&config.repo, pr.number, false)?;
         }
         let conflict = Conflict {
             project: config.project.clone(),

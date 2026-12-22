@@ -825,15 +825,14 @@ impl Service {
                 continue;
             }
             let reviews = self.review_records()?;
-            // 引き戻したあとに push があり、また前の head に戻った件は、入れたことがあるとみなさない。
-            let left = |e: &MergeQueueEntry| {
-                reviews
-                    .iter()
-                    .any(|r| r.entry.as_ref() == Some(&e.id) && super::withdraw::withdrawn(r))
-            };
-            let queued_before = entries.iter().any(|e| {
-                e.pr == item && e.head_sha == pr.head_sha && !legacy_declined(e) && !left(e)
+            // 引き戻したあとに push があり、また前の head に戻った PR は、入れたことがあるとみなさない。
+            let came_back = reviews.iter().any(|r| {
+                r.pr == item && r.head_sha == pr.head_sha && super::withdraw::withdrawn(r)
             });
+            let queued_before = !came_back
+                && entries
+                    .iter()
+                    .any(|e| e.pr == item && e.head_sha == pr.head_sha && !legacy_declined(e));
             if !config.agent_review {
                 // レビューを挟まないときも、作者の「まだ入れない」（`hold`・`WIP:`）は守る（#93）。
                 if !queued_before && super::rules::declared_hold(pr).is_none() {
@@ -845,11 +844,12 @@ impl Service {
                 }
                 continue;
             }
+            // 終わった記録（閉じた、別の head になった）は使わない。同じ head に戻ったら、もう一度読む。
             let current = reviews.into_iter().rev().find(|r| {
                 r.pr == item
                     && r.base == config.base
                     && r.head_sha == pr.head_sha
-                    && !super::withdraw::withdrawn(r)
+                    && r.state != PrReviewState::Closed
             });
             match current {
                 None if queued_before => {}

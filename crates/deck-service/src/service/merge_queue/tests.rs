@@ -1522,8 +1522,8 @@ fn a_conflicted_pr_loses_auto_merge_until_the_conflict_is_fixed() {
     assert_eq!(
         h.writes(),
         [
-            "auto-merge #1 off",
             "label #1 merge:conflict",
+            "auto-merge #1 off",
             "update #2 h2"
         ]
     );

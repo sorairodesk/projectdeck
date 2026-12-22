@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::command::{SystemRunner, stderr_excerpt};
+use crate::squash_body::{Commit, squash_body};
 use crate::{CommandRunner, GhAccounts, SourceError};
 
 /// キューが見る PR の今の状態。
@@ -149,6 +150,18 @@ pub trait MergeQueueGitHub: Send + Sync {
         path: &str,
         sha: &str,
     ) -> Result<Option<String>, SourceError>;
+}
+
+#[derive(Deserialize)]
+struct ApiCommit {
+    commit: ApiCommitText,
+    #[serde(default)]
+    parents: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct ApiCommitText {
+    message: String,
 }
 
 #[derive(Deserialize)]
@@ -349,6 +362,27 @@ impl GitHubMergeQueue {
     }
 
     /// HTTP の失敗も [`SourceError`] にする読み取り。
+    /// PR のコミット（古い順）。GitHub が返すのは 250 個まで。
+    fn commits(&self, repo: &RepoRef, number: u32) -> Result<Vec<Commit>, SourceError> {
+        let mut found = Vec::new();
+        for page in 1..=3 {
+            let path = format!(
+                "{}/pulls/{number}/commits?per_page=100&page={page}",
+                repo_path(repo)
+            );
+            let batch: Vec<ApiCommit> = self.read(repo, &path)?;
+            let last = batch.len() < 100;
+            found.extend(batch.into_iter().map(|c| Commit {
+                message: c.commit.message,
+                parents: c.parents.len(),
+            }));
+            if last {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
     fn read<T: DeserializeOwned>(&self, repo: &RepoRef, path: &str) -> Result<T, SourceError> {
         self.call(repo, &[path])?
             .map_err(|failure| SourceError::Failed(format!("gh api {path}: {}", failure.message)))
@@ -643,7 +677,7 @@ impl MergeQueueGitHub for GitHubMergeQueue {
         let (mutation, query) = match on {
             true => (
                 "enablePullRequestAutoMerge",
-                "query=mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH}) { pullRequest { number } } }",
+                "query=mutation($id: ID!, $body: String!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH, commitBody: $body}) { pullRequest { number } } }",
             ),
             false => (
                 "disablePullRequestAutoMerge",
@@ -651,19 +685,26 @@ impl MergeQueueGitHub for GitHubMergeQueue {
             ),
         };
         let id = format!("id={}", pr.node_id);
+        let mut args = vec!["graphql", "-f", query, "-f", &id];
+        // 本文を渡さないと、エージェントの署名の行が merge 先に残る（[`squash_body`]）。
+        let body = match on {
+            true => format!("body={}", squash_body(&self.commits(repo, number)?, number)),
+            false => String::new(),
+        };
+        if on {
+            args.extend(["-f", &body]);
+        }
         let what = if on {
             "付けられない"
         } else {
             "外せない"
         };
-        let reply: serde_json::Value = self
-            .call(repo, &["graphql", "-f", query, "-f", &id])?
-            .map_err(|failure| {
-                SourceError::Failed(format!(
-                    "#{number} の自動マージを{what}: {}",
-                    failure.message
-                ))
-            })?;
+        let reply: serde_json::Value = self.call(repo, &args)?.map_err(|failure| {
+            SourceError::Failed(format!(
+                "#{number} の自動マージを{what}: {}",
+                failure.message
+            ))
+        })?;
         if reply["data"][mutation]["pullRequest"]["number"] == number {
             Ok(())
         } else {
@@ -927,19 +968,29 @@ mod tests {
     fn turns_auto_merge_on_and_off_with_graphql() {
         let pr = r#"{"number":7,"node_id":"PR_x","title":"t","html_url":"u","state":"open","draft":false,
             "base":{"ref":"develop"},"head":{"sha":"abc"}}"#;
+        let commits = r#"[{"commit":{"message":"題\n\n説明\n\nCo-Authored-By: Claude <noreply@anthropic.com>"},
+            "parents":[{"sha":"p"}]}]"#;
         let (github, script) = queue(vec![
             ok(pr),
             ok(r#"{"data":{"disablePullRequestAutoMerge":{"pullRequest":{"number":7}}}}"#),
             ok(pr),
+            ok(commits),
             ok(r#"{"data":{"enablePullRequestAutoMerge":{"pullRequest":{"number":7}}}}"#),
             ok(pr),
+            ok(commits),
             ok(r#"{"data":null,"errors":[{"message":"no"}]}"#),
         ]);
         github.set_auto_merge(&repo(), 7, false).unwrap();
         github.set_auto_merge(&repo(), 7, true).unwrap();
         let calls = script.calls.lock().unwrap().clone();
         assert!(calls[1].join(" ").contains("disablePullRequestAutoMerge"));
-        assert!(calls[3].join(" ").contains("mergeMethod: SQUASH"));
+        assert_eq!(
+            calls[3].last().unwrap(),
+            "repos/example/project-deck/pulls/7/commits?per_page=100&page=1"
+        );
+        assert!(calls[4].join(" ").contains("mergeMethod: SQUASH"));
+        // エージェントの署名の行を残さない。
+        assert_eq!(calls[4].last().unwrap(), "body=説明");
         assert!(github.set_auto_merge(&repo(), 7, true).is_err());
     }
 

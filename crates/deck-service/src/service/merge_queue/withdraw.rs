@@ -161,13 +161,14 @@ fn clear_held(queue: &MergeQueue, config: &QueueRepo, pr: &mut QueuePr) -> Resul
 impl Service {
     /// キューにある件を見直し、入れたままにできないものを引き戻す。`open` はこの回に読んだ開いている PR で、
     /// 引き戻した PR（途中で失敗したものも）は自動マージのない PR に直し、この回の残りの処理が扱わない
-    /// ようにする。
+    /// ようにする。引き戻しを終えられなかった PR の番号を返す。
     pub(super) fn withdraw_unfit(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
         open: &mut [QueuePr],
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<u32>, StoreError> {
+        let mut unfinished = Vec::new();
         let state = lock(&self.inner).store.state()?;
         for entry in in_repo(&state.merge_queue, config) {
             if entry.state != MergeQueueState::Waiting {
@@ -193,6 +194,7 @@ impl Service {
             let done = self.stop_merge(queue, config, &mut open[at]);
             open[at].auto_merge = false;
             if !done {
+                unfinished.push(number);
                 continue;
             }
             let (message, review_state) = match &why {
@@ -218,7 +220,11 @@ impl Service {
                     None,
                 ),
             };
+            let mut entry = entry.clone();
             if let (Some(review), Some((next, text))) = (review, review_state) {
+                // 失敗した回に [`Service::follow`] が進めた head を、レビューを通した head に戻す。新しい head を
+                // 「入れたことがある」とみなして読まずに済ませないように。
+                entry.head_sha = review.head_sha.clone();
                 let mut review = review.clone();
                 review.state = next;
                 review.updated_at = self.clock.now();
@@ -228,9 +234,9 @@ impl Service {
                 }
                 self.save_review(&review)?;
             }
-            self.finish(entry.clone(), MergeQueueState::Removed, message)?;
+            self.finish(entry, MergeQueueState::Removed, message)?;
         }
-        Ok(())
+        Ok(unfinished)
     }
 
     /// キューに入れたままにできない理由。`review` は、この件を入れたレビューの記録（利用者か dot が入れた件
@@ -287,9 +293,14 @@ impl Service {
         queue: &MergeQueue,
         config: &QueueRepo,
         open: &mut [QueuePr],
+        unfinished: &[u32],
     ) -> Result<(), StoreError> {
         let entries = self.queue_entries()?;
-        for pr in open {
+        // 引き戻しを終えられなかった PR も「印あり・待っている」に見えるので、ここで印を外さない。
+        for pr in open
+            .iter_mut()
+            .filter(|pr| !unfinished.contains(&pr.number))
+        {
             let id = (super::conflicts::repo_name(config), pr.number);
             let waiting = in_repo(&entries, config)
                 .any(|e| e.state == MergeQueueState::Waiting && e.pr.number().0 == pr.number);
@@ -321,9 +332,8 @@ impl Service {
                         "deck-service: キューに戻した {}#{} の自動マージを有効にできない: {error}",
                         id.0, pr.number
                     );
-                    if released.is_some() {
-                        lock(&queue.released).insert(id, now);
-                    }
+                    // 失敗と返っても印は外れていて、その出来事ではワークフローが動かなかったかもしれない。
+                    lock(&queue.released).insert(id, now);
                 }
             }
         }

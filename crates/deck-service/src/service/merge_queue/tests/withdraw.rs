@@ -330,7 +330,7 @@ fn a_fixed_conflict_does_not_bring_back_auto_merge_while_the_pr_waits() {
         pr.branch_state = BranchState::Conflicted;
     });
     h.tick();
-    assert_eq!(h.writes().last().unwrap(), "label #1 merge:conflict");
+    assert!(has(&h, "merge:conflict") && !live(&h).1);
     // 衝突を直した push と一緒に待たせる。
     h.label(1, &["queue", "merge:conflict"]);
     track(&h, "a", None, Column::InProgress);
@@ -845,4 +845,158 @@ fn deck_does_not_turn_auto_merge_on_while_the_author_holds_the_pr() {
     unlabel(&h, "hold");
     h.tick();
     assert!(!has(&h, "merge:held"));
+}
+
+/// [`Harness::tick`] のあと、その回の書き込みで動く `auto-merge.yml` をまねる。
+fn tick_with_workflow(h: &Harness) {
+    let from = h.writes().len();
+    h.tick();
+    for event in &h.writes()[from..] {
+        set_pr(h, 1, |pr| {
+            let held = pr.labels.iter().any(|l| l == "hold" || l == "merge:held");
+            match event.as_str() {
+                _ if pr.branch_state == BranchState::Conflicted => {}
+                "label #1 merge:held" => pr.auto_merge &= !held,
+                "unlabel #1 merge:held" | "ready #1" if !held => pr.auto_merge = true,
+                _ => {}
+            }
+        });
+    }
+}
+
+/// 検査を待っている PR 1 を、待たせるか（`push` なら）中身の変わる push をしたところ。
+fn about_to_withdraw(push: bool) -> Harness {
+    let h = queued();
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
+    if push {
+        diff(&h, "+another change");
+        h.push(1, "h1b");
+    } else {
+        track(&h, "a", None, Column::InProgress);
+        track(&h, "b", Some(1), Column::InProgress);
+        hold(&h, "b", "a");
+    }
+    h
+}
+
+#[test]
+fn a_withdrawal_that_failed_keeps_the_held_label_in_the_same_round() {
+    for push in [false, true] {
+        // 自動マージを外せない。
+        let h = about_to_withdraw(push);
+        h.reviewer.reject(1, "直す");
+        h.github.repo.lock().unwrap().fail_auto_merge =
+            Some(SourceError::Failed("回数の上限".into()));
+        for _ in 0..3 {
+            tick_with_workflow(&h);
+            assert!(has(&h, "merge:held"), "push={push}");
+        }
+        assert_eq!(live(&h), STOPPED, "ワークフローが外す。push={push}");
+        // キューのラベルを外せない。
+        let h = about_to_withdraw(push);
+        h.github.repo.lock().unwrap().fail_label = Some("queue".into());
+        tick_with_workflow(&h);
+        assert!(has(&h, "merge:held") && !live(&h).1, "push={push}");
+    }
+}
+
+#[test]
+fn a_queue_label_removed_with_an_error_does_not_bring_auto_merge_back() {
+    for push in [false, true] {
+        let h = about_to_withdraw(push);
+        h.reviewer.reject(1, "直す");
+        h.github.repo.lock().unwrap().fail_label = Some("queue".into());
+        tick_with_workflow(&h);
+        h.github.repo.lock().unwrap().fail_label = None;
+        unlabel(&h, "queue");
+        for _ in 0..3 {
+            tick_with_workflow(&h);
+        }
+        assert_eq!(live(&h), STOPPED, "push={push}");
+        assert_eq!(h.entry(1).state, MergeQueueState::Removed);
+        let reads = if push { 2 } else { 1 };
+        assert_eq!(h.reviewer.requests().len(), reads, "push={push}");
+    }
+}
+
+#[test]
+fn a_held_label_removed_with_an_error_during_a_conflict_is_followed_up() {
+    let h = about_to_withdraw(false);
+    tick_with_workflow(&h);
+    finish_track(&h, "a");
+    tick_with_workflow(&h);
+    assert!(has(&h, "queue") && has(&h, "merge:held"));
+    // 印は外れたのに失敗と返り、すぐ衝突したので、ワークフローは動かなかった。
+    h.github.repo.lock().unwrap().fail_label = Some("merge:held".into());
+    h.tick();
+    h.github.repo.lock().unwrap().fail_label = None;
+    unlabel(&h, "merge:held");
+    h.wait(120);
+    tick_with_workflow(&h);
+    assert_eq!(live(&h), (true, true));
+}
+
+#[test]
+fn a_pr_removed_from_the_card_can_come_back() {
+    let remove = |h: &Harness| {
+        let request = MergeQueueEntryRequest {
+            idempotency_key: h.key(),
+        };
+        let id = h.entry(1).id;
+        h.service.remove_merge_queue_entry(&id, request).unwrap();
+    };
+    // 利用者が入れ直すときと、直した push を Deck が入れ直すとき。
+    for push in [false, true] {
+        let h = queued();
+        set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
+        remove(&h);
+        tick_with_workflow(&h);
+        assert_eq!(live(&h), STOPPED);
+        if push {
+            diff(&h, "+fixed");
+            h.push(1, "h1b");
+        } else {
+            h.enqueue(1);
+        }
+        for _ in 0..3 {
+            tick_with_workflow(&h);
+        }
+        assert_eq!(live(&h), (true, true), "push={push}");
+    }
+}
+
+#[test]
+fn a_pr_that_waited_once_also_comes_back_to_the_passed_head() {
+    let h = about_to_withdraw(false);
+    tick_with_workflow(&h);
+    finish_track(&h, "a");
+    tick_with_workflow(&h);
+    tick_with_workflow(&h);
+    assert_eq!(live(&h), (true, true));
+    h.reviewer.reject(1, "直す");
+    diff(&h, "+another change");
+    h.push(1, "h1b");
+    tick_with_workflow(&h);
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+    diff(&h, "+change");
+    h.push(1, "h1");
+    for _ in 0..3 {
+        tick_with_workflow(&h);
+    }
+    assert_eq!(live(&h), (true, true));
+}
+
+#[test]
+fn a_withheld_pr_closed_and_reopened_is_read_again() {
+    let h = about_to_withdraw(false);
+    tick_with_workflow(&h);
+    set_pr(&h, 1, |pr| pr.state = PrState::Closed);
+    tick_with_workflow(&h);
+    assert_eq!(h.review(1).state, PrReviewState::Closed);
+    set_pr(&h, 1, |pr| pr.state = PrState::Open);
+    finish_track(&h, "a");
+    for _ in 0..3 {
+        tick_with_workflow(&h);
+    }
+    assert_eq!(live(&h), (true, true));
 }
