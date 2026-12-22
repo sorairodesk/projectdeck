@@ -103,6 +103,12 @@ pub fn reversal_badge(plan: &ReversalPlan, now: Timestamp, offset_secs: i64) -> 
     }
 }
 
+/// main・費用・権限・公開にかかわる質問（`high_impact`、#829）に出す札の文言。おやすみモードの夜も、期限が
+/// 来ても、Deck が代わりに答えないもの。ほかは出さない。
+pub fn high_impact_badge(item: &AttentionItem) -> Option<&'static str> {
+    (item.high_impact == Some(true)).then_some("main・費用・権限・公開にかかわる")
+}
+
 /// 戻し方の欄の名前。戻せない判断の `how` は、通したあとに傷を小さくする手。
 pub fn reversal_how_label(plan: &ReversalPlan) -> &'static str {
     if plan.reversibility == Reversibility::Irreversible {
@@ -978,6 +984,8 @@ pub struct OpenRowFields {
     pub deadline: Option<(String, crate::snooze::Urgency)>,
     /// 戻しやすさ。
     pub reversal: Option<ReversalPlan>,
+    /// main・費用・権限・公開にかかわることの札の文字。
+    pub high_impact: Option<&'static str>,
     /// 材料不足の札の文字。
     pub missing: Option<String>,
 }
@@ -995,6 +1003,7 @@ pub fn open_row_fields(
             recommendation: None,
             deadline: None,
             reversal: None,
+            high_impact: None,
             missing: None,
         };
     }
@@ -1007,6 +1016,7 @@ pub fn open_row_fields(
         recommendation: shown.and_then(|d| d.recommendation.clone()),
         deadline: crate::snooze::deadline_badge(item, now, offset_secs),
         reversal: reversal_of(item),
+        high_impact: high_impact_badge(item),
         missing: shown.and_then(|d| missing_label(&d.missing)),
     }
 }
@@ -1495,6 +1505,7 @@ mod tests {
     /// 一覧の開いた行に出す項目の元になる、推奨・期限・戻しやすさ・材料不足を持つ判断待ち。
     fn rich(explained_mark: bool) -> AttentionItem {
         let mut decision = item(&["A", "B"], false, Some(0));
+        decision.high_impact = Some(true);
         decision.deadline = Some(at(1_796_117_400 + 3600));
         decision.reversal = Some(ReversalPlan {
             reversibility: Reversibility::Irreversible,
@@ -1510,6 +1521,15 @@ mod tests {
         decision
     }
 
+    #[test]
+    fn only_a_question_marked_as_high_impact_gets_the_badge() {
+        let mut decision = item(&["A", "B"], false, Some(0));
+        for (mark, shown) in [(Some(true), true), (Some(false), false), (None, false)] {
+            decision.high_impact = mark;
+            assert_eq!(high_impact_badge(&decision).is_some(), shown, "{mark:?}");
+        }
+    }
+
     const ROW_NOW: i64 = 1_796_117_400;
 
     #[test]
@@ -1519,6 +1539,7 @@ mod tests {
         assert_eq!(fields.recommendation.as_deref(), Some("A を推す"));
         assert!(fields.deadline.is_some(), "期限の札");
         assert!(fields.reversal.is_some(), "戻しやすさ");
+        assert_eq!(fields.high_impact, Some("main・費用・権限・公開にかかわる"));
         assert!(fields.missing.is_some(), "材料不足の札");
         // 印のない前の版のサービス（`display` がない）も、問いだけは出す。
         let mut old = rich(false);
@@ -1538,6 +1559,7 @@ mod tests {
                 recommendation: None,
                 deadline: None,
                 reversal: None,
+                high_impact: None,
                 missing: None,
             }
         );

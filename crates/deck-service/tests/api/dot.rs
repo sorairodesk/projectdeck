@@ -1019,7 +1019,7 @@ async fn an_unanswered_ask_proceeds_with_the_recommended_option_once() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
     let arguments = serde_json::json!({
         "question": "どちらの案で進めますか", "options": ["A 案", "B 案"], "recommended": 1,
-        "deadline_minutes": 1, "on_timeout": "proceed",
+        "deadline_minutes": 1, "on_timeout": "proceed", "high_impact": false,
     });
     let id = asked_id(&written(&app, "ask_user", arguments).await);
     h.advance(30);
@@ -1061,6 +1061,61 @@ async fn an_unanswered_ask_proceeds_with_the_recommended_option_once() {
     assert_eq!(answer_notices(&h).len(), 1);
 }
 
+/// main・費用・権限・公開にかかわるか、かかわるか分からない質問は、期限が来ても推す案に進めない（#829）。
+#[tokio::test]
+async fn an_ask_about_main_or_money_never_proceeds_by_its_deadline() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let ask = |extra: serde_json::Value| {
+        let mut arguments = serde_json::json!({
+            "question": "main にマージしますか", "options": ["する", "しない"], "recommended": 0,
+            "reversibility": "instant", "deadline_minutes": 1, "on_timeout": "proceed",
+        });
+        for (name, value) in extra.as_object().unwrap() {
+            arguments[name] = value.clone();
+        }
+        arguments
+    };
+    for extra in [
+        serde_json::json!({}),
+        serde_json::json!({ "high_impact": true }),
+        serde_json::json!({ "high_impact": false, "impacts": [{ "cost": "約 $20" }, null] }),
+    ] {
+        let (is_error, refused) = tool(&app, "project-p", "ask_user", ask(extra.clone())).await;
+        assert!(
+            is_error && refused.contains("high_impact"),
+            "{extra}: {refused}"
+        );
+    }
+
+    // 前の版で開いたもの（印がない）と、期限までに戻せなくなるものは、期限を過ぎても待つ。
+    let stored = |id: &str| {
+        let mut item = attention(&format!("dot-ask:project-p:{id}"), AttentionKind::Decision);
+        item.options = vec!["する".into(), "しない".into()];
+        item.recommended = Some(0);
+        item.risk = Some(RiskTier::ReversibleWrite);
+        item.on_timeout = TimeoutDefault::Proceed;
+        item.deadline = Some(at(h.clock.now().unix_secs() + 60));
+        item
+    };
+    let old = stored("old");
+    let mut closing = stored("closing");
+    closing.high_impact = Some(false);
+    closing.reversal = Some(ReversalPlan {
+        reversibility: Reversibility::Windowed,
+        how: Some("前の版に戻す".into()),
+        until: Some(at(h.clock.now().unix_secs() + 30)),
+    });
+    let ids = [old.id.clone(), closing.id.clone()];
+    h.emit(vec![
+        DeckEvent::AttentionOpened(old),
+        DeckEvent::AttentionOpened(closing),
+    ]);
+    h.advance(120);
+    let open = open_ids(&h).await;
+    assert!(ids.iter().all(|id| open.contains(id)), "{open:?}");
+    assert!(answer_notices(&h).is_empty());
+}
+
 #[tokio::test]
 async fn an_unanswered_ask_can_be_cancelled_and_the_dot_is_told_to_stop() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
@@ -1085,7 +1140,7 @@ async fn a_human_answer_before_the_deadline_wins() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
     let arguments = serde_json::json!({
         "question": "どちら？", "options": ["A", "B"], "recommended": 1,
-        "deadline_minutes": 1, "on_timeout": "proceed",
+        "deadline_minutes": 1, "on_timeout": "proceed", "high_impact": false,
     });
     let id = asked_id(&written(&app, "ask_user", arguments).await);
     let pick = AttentionAnswer::Choice(ChoiceAnswer {
@@ -1259,7 +1314,7 @@ async fn asking_again_with_another_timeout_replaces_the_old_ask() {
     let ask = |on_timeout: &str, minutes: u32| {
         serde_json::json!({
             "question": "どちらの案で進めますか", "options": ["A 案", "B 案"], "recommended": 1,
-            "deadline_minutes": minutes, "on_timeout": on_timeout,
+            "deadline_minutes": minutes, "on_timeout": on_timeout, "high_impact": false,
         })
     };
     let proceed = written(&app, "ask_user", ask("proceed", 2)).await;
@@ -4287,7 +4342,7 @@ async fn at_night_only_asks_marked_reversible_are_answered_with_the_recommended_
         "ask_user",
         serde_json::json!({
             "question": "どちらの書き方にしますか", "options": ["A 案", "B 案"], "recommended": 1,
-            "reversible": true,
+            "reversible": true, "high_impact": false,
         }),
     )
     .await;
@@ -4299,6 +4354,16 @@ async fn at_night_only_asks_marked_reversible_are_answered_with_the_recommended_
         }),
     )
     .await;
+    // 戻せても、main・費用・権限・公開にかかわるもの、かかわるか書いていないものは待たせる（#829）。
+    let about_main = serde_json::json!({
+        "question": "main にマージしますか", "options": ["する", "しない"], "recommended": 0,
+        "reversibility": "instant", "rollback": "git revert する",
+    });
+    let impact_unknown = written(&app, "ask_user", about_main.clone()).await;
+    let mut high_impact = about_main;
+    high_impact["question"] = "本番に出しますか".into();
+    high_impact["high_impact"] = true.into();
+    let high_impact = written(&app, "ask_user", high_impact).await;
     let not_reversible = written(
         &app,
         "ask_user",
@@ -4311,7 +4376,7 @@ async fn at_night_only_asks_marked_reversible_are_answered_with_the_recommended_
     let free = written(
         &app,
         "ask_user",
-        serde_json::json!({ "question": "名前は何にしますか", "reversible": true }),
+        serde_json::json!({ "question": "名前は何にしますか", "reversible": true, "high_impact": false }),
     )
     .await;
     let state = h.state().await;
@@ -4351,7 +4416,13 @@ async fn at_night_only_asks_marked_reversible_are_answered_with_the_recommended_
         .map(|a| a.id)
         .collect();
     assert!(!open.contains(&asked_id(&marked)));
-    for waits in [&unmarked, &not_reversible, &free] {
+    for waits in [
+        &unmarked,
+        &impact_unknown,
+        &high_impact,
+        &not_reversible,
+        &free,
+    ] {
         assert!(open.contains(&asked_id(waits)), "{waits}");
     }
 
@@ -4377,11 +4448,14 @@ async fn at_night_only_asks_marked_reversible_are_answered_with_the_recommended_
 #[tokio::test]
 async fn asking_again_with_another_mark_or_pick_reopens_the_question() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
-    let ask = async |reversible: bool, recommended: u32| {
+    let ask = async |reversible: bool, recommended: u32, high_impact: Option<bool>| {
         let mut arguments = serde_json::json!({
             "question": "どちらの書き方にしますか", "options": ["A 案", "B 案"],
             "recommended": recommended, "reversible": reversible,
         });
+        if let Some(high_impact) = high_impact {
+            arguments["high_impact"] = high_impact.into();
+        }
         if !reversible {
             arguments["rollback"] = "書き直しの PR を出す".into();
             arguments["deadline_minutes"] = 1440.into();
@@ -4389,11 +4463,18 @@ async fn asking_again_with_another_mark_or_pick_reopens_the_question() {
         let asked = written(&app, "ask_user", arguments).await;
         asked_id(&asked)
     };
-    let first = ask(true, 0).await;
-    assert_eq!(ask(true, 0).await, first, "同じなら増やさない");
-    let not_reversible = ask(false, 0).await;
-    assert_ne!(not_reversible, first, "印を変えたら出し直す");
-    let other_pick = ask(false, 1).await;
+    let first = ask(true, 0, Some(false)).await;
+    assert_eq!(ask(true, 0, Some(false)).await, first, "同じなら増やさない");
+    let high_impact = ask(true, 0, Some(true)).await;
+    assert_ne!(
+        high_impact, first,
+        "main などにかかわるかの印を変えたら出し直す"
+    );
+    let impact_unknown = ask(true, 0, None).await;
+    assert_ne!(impact_unknown, high_impact);
+    let not_reversible = ask(false, 0, None).await;
+    assert_ne!(not_reversible, impact_unknown, "印を変えたら出し直す");
+    let other_pick = ask(false, 1, None).await;
     assert_ne!(other_pick, not_reversible, "推す案を変えたら出し直す");
     let open: Vec<_> = h.state().await.attention.into_iter().collect();
     let asks: Vec<_> = open
@@ -5060,4 +5141,40 @@ async fn the_unbindable_todo_route_refuses_enforce_and_still_notifies_p3_and_p1(
 
 fn pressure_of(h: &Harness) -> AttentionPressureResponse {
     h.service.attention_pressure(&me(), &project_p()).unwrap()
+}
+
+/// 夜は、朝になって気づいた利用者が戻せるもの（戻せる期限が夜の終わりの3時間後より先）にだけ答える
+/// （#844 の夜の側。再現は #834）。
+#[tokio::test]
+async fn at_night_an_ask_that_cannot_be_undone_by_morning_waits() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let night = SetOvernightRequest {
+        on: true,
+        until: Timestamp::from_unix_secs(h.clock.now().unix_secs() + 8 * 3600),
+    };
+    h.service.set_overnight(night).unwrap();
+    let mut asked = Vec::new();
+    for (minutes, waits) in [
+        (None, false),
+        (Some(2 * 60), true),
+        (Some(11 * 60), true),
+        (Some(11 * 60 + 5), false),
+    ] {
+        let mut ask = serde_json::json!({
+            "question": format!("切り替えますか（{minutes:?}）"), "options": ["切り替える", "待つ"],
+            "recommended": 0, "high_impact": false, "reversibility": "instant",
+        });
+        if let Some(minutes) = minutes {
+            ask["reversibility"] = "windowed".into();
+            ask["rollback"] = "切り替え前の版に戻す".into();
+            ask["rollback_until_minutes"] = minutes.into();
+        }
+        let id = asked_id(&written(&app, "ask_user", ask).await);
+        asked.push((minutes, id, waits));
+    }
+    h.advance(60);
+    let open = h.state().await.attention;
+    for (minutes, id, waits) in asked {
+        assert_eq!(open.iter().any(|a| a.id == id), waits, "{minutes:?}");
+    }
 }

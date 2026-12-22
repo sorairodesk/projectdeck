@@ -301,6 +301,7 @@ fn permission_attention() -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: Some(RiskTier::ReversibleWrite),
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: Some(AttentionDisplay {
@@ -345,6 +346,7 @@ fn decision_attention() -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: Some(false),
         by_policy: None,
         reversal: None,
         display: Some(AttentionDisplay {

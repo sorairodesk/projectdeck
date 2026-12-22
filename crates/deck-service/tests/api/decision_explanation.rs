@@ -1026,6 +1026,7 @@ mod strict {
         let arguments = serde_json::json!({
             "question": "この PR を merge しますか", "options": ["はい", "いいえ"], "recommended": 0,
             "deadline_minutes": 30, "on_timeout": "proceed", "premise": "pr/1=aaa",
+            "high_impact": false,
         });
         let (is_error, text) = tool(&f.app, "project-p", "ask_user", arguments).await;
         assert!(!is_error, "{text}");

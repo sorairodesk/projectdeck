@@ -845,6 +845,10 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
     let heavy = answer::needs_second_press(&item, now());
     let how = StoredValue::new(reversal_how(&item));
     let reversal = reversal_view(&item);
+    // main・費用・権限・公開にかかわる質問（#829）。
+    let high_impact = answer::high_impact_badge(&item).map(|text| {
+        view! { <p data-ui="answer-high-impact"><span class="chip high-impact">{text}</span></p> }
+    });
     // 戻し方がなく選んで進められない（#668）。答える前から分かるときと、選んで断られたとき。
     let blocked = Signal::derive(move || sending.rollback.get() || hold.with(Hold::needs_rollback));
     let choices = if answer::answers_in_one_tap(&item) {
@@ -870,6 +874,7 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
     let missing = (!missing.is_empty()).then(|| missing_view(missing, text, others_locked));
     view! {
         {reversal}
+        {high_impact}
         {missing}
         {rollback}
         {choices}

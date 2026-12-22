@@ -85,8 +85,9 @@ struct AskArgs {
     rollback: Option<String>,
     /// 戻せる期限（今から何分後か）。期限つきで戻せる判断でだけ使い、そのときは要る。
     rollback_until_minutes: Option<u32>,
-    /// main・費用・権限・外への公開や送信のどれかにかかわるか。`false` と明示した質問だけ、窓口
-    /// （Duet・Muse）から答えられる（`cloud/answer_line.rs`、#791）。
+    /// main・費用・権限・外への公開や送信のどれかにかかわるか。`false` と明示した質問にだけ、窓口
+    /// （Duet・Muse）から答えられ、おやすみモードと期限（`on_timeout: proceed`）が推す案で答える
+    /// （`cloud/answer_line.rs`、#791 #829）。
     high_impact: Option<bool>,
     /// 選択肢ごとの影響。`options` と同じ順で、影響を書かない案は `null`。
     #[serde(default)]
@@ -140,7 +141,7 @@ pub(crate) fn ask_impact_properties() -> Map<String, Value> {
         "high_impact".into(),
         json!({
             "type": "boolean",
-            "description": "どれかの案が次のどれかにかかわるなら true、どの案もかかわらないなら false と、はっきり書く：main（本番が追うブランチ）へのマージや本番への反映、費用（API・契約・購入）、権限・鍵・設定や公開範囲の変更、外への公開・送信。revert できるものや、迷うものも true。戻せる（reversibility が instant・windowed）うえに false の質問だけ、利用者は Duet や Muse のチャットからも答えられる。true か省いた質問は、Deck の画面で答えるまで待つ",
+            "description": "どれかの案が次のどれかにかかわるなら true、どの案もかかわらないなら false と、はっきり書く：main（本番が追うブランチ）へのマージや本番への反映、費用（API・契約・購入）、権限・鍵・設定や公開範囲の変更、外への公開・送信。revert できるものや、迷うものも true。戻せる（reversibility が instant・windowed）うえに false の質問だけ、利用者は Duet や Muse のチャットからも答えられ、利用者が寝ている間（おやすみモード）は Deck が recommended で答える。on_timeout: proceed も false のときだけ使える。true か省いた質問は、利用者が Deck の画面で答えるまで待つ",
         }),
     );
     properties.insert(
@@ -383,9 +384,9 @@ pub(super) struct Ask {
     pub risk: Option<RiskTier>,
     /// 戻せるか・戻し方・戻せる期限（#268）。判断待ちの `reversal` に入れる。
     pub reversal: Option<ReversalPlan>,
-    /// main・費用・権限・公開にかかわらないと、頼んだエージェントが明示したか（`high_impact: false`）。
-    /// 選択肢の影響に費用があれば、明示していても `false`。
-    pub low_impact: bool,
+    /// main・費用・権限・公開にかかわるか（`high_impact`）。省けば `None`（分からない）。選択肢の影響に
+    /// 費用があれば、`false` と付けていても `Some(true)`。判断待ちの `high_impact` に入れる。
+    pub high_impact: Option<bool>,
 }
 
 /// `ask_user` の引数を読んで確かめる。dot とクラウドのエージェント（`super::cloud`）で使う。
@@ -491,6 +492,16 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &str) -> Result<As
             "戻せない判断（reversibility: irreversible、reversible: false）に on_timeout: proceed は付けられない。期限に答えがなければ hold（待つ）か cancel（やめる）にする",
         ));
     }
+    let high_impact = match costs_money(impacts) {
+        true => Some(true),
+        false => args.high_impact,
+    };
+    // main・費用・権限・公開にかかわるか、かかわるか分からない判断も、期限で推す案に進めない（#829）。
+    if on_timeout == TimeoutDefault::Proceed && high_impact != Some(false) {
+        return Err(invalid(
+            "on_timeout: proceed は high_impact: false（どの案も、main へのマージや本番への反映・費用・権限・外への公開や送信にかかわらない）と付けた問いにだけ使える。かかわるか迷うなら hold（待つ）か cancel（やめる）にする",
+        ));
+    }
     Ok(Ask {
         question,
         options,
@@ -503,7 +514,7 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &str) -> Result<As
         replaces,
         risk: reversal.as_ref().map(|plan| plan.reversibility.risk_tier()),
         reversal,
-        low_impact: args.high_impact == Some(false) && !costs_money(impacts),
+        high_impact,
     })
 }
 
@@ -536,8 +547,9 @@ pub(super) struct Prepared {
 ///   違えば別の質問なので、前の質問はそのまま残して新しく開く。
 /// - 同じ質問でも、期限の長さか `on_timeout` が違えば（[`same_timeout`]）、前の質問を失効させて今の設定で
 ///   出し直す。前の質問のままだと、頼んだものと違う既定で閉じるため。推す案（`recommended`）と
-///   「やり直せる」の印（`risk`）も同じで、違えば出し直す。前の質問のままだと、夜におやすみモードが
-///   前の印と推す案で答えるため。
+///   「やり直せる」の印（`risk`）、main などにかかわるかの印（`high_impact`）も同じで、違えば出し直す。
+///   前の質問のままだと、夜におやすみモードが前の印と推す案で答えるため。開いた質問の印は、あとから
+///   変わらない。
 pub(super) fn prepare_ask(
     store: &dyn DeckStore,
     ask: &Ask,
@@ -575,6 +587,7 @@ pub(super) fn prepare_ask(
             if !same_timeout(&item, ask.deadline, ask.on_timeout, now)
                 || item.recommended != ask.recommended
                 || item.risk != ask.risk
+                || item.high_impact != ask.high_impact
                 || !same_reversal(item.reversal.as_ref(), ask.reversal.as_ref()) =>
         {
             replaces = replaces.or(Some(item.id.clone()));
@@ -659,7 +672,7 @@ impl Service {
             replaces: _,
             risk,
             reversal,
-            low_impact,
+            high_impact,
         } = ask;
         let mut enroll = None;
         let id = match waiting {
@@ -691,6 +704,7 @@ impl Service {
                     replaces,
                     resolution: None,
                     risk,
+                    high_impact,
                     by_policy: None,
                     reversal,
                     display: None,
@@ -710,7 +724,6 @@ impl Service {
         };
         // 前の質問の失効と新しい質問は、1つのトランザクションで記録する。
         self.record_all_enrolling(&mut inner, now, events, enroll.as_ref())?;
-        self.note_low_impact(&id, low_impact);
         Ok(asked_reply(
             &id,
             &superseded,

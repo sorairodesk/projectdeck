@@ -15,7 +15,9 @@
 //! 既定はどれも、利用者の代わりに何かを決めない側に寄せる。権限の確認は期限で許可しない。作業セッションの
 //! 権限の確認は、何時間も CLI を止めないように前から10分で断っていたので、入っている期限と既定に
 //! かかわらず、開いてから10分（それより早い期限があればその期限）でいつも断る（[`due`]）。
-//! `proceed`（推す選択肢で進める）は、エージェントが `ask_user` で明示したときだけ使う。
+//! `proceed`（推す選択肢で進める）は、エージェントが `ask_user` で明示し、main・費用・権限・公開に
+//! かかわらない（`high_impact: false`）とも付けたときだけ使う（#829）。前の版で開いた、印のない `proceed` は
+//! 進めずに待つ。
 //!
 //! 定期整理（[`Service::expire_attention`]）が期限を過ぎた判断待ちに `on_timeout` を当てる。
 //!
@@ -150,10 +152,10 @@ pub(super) const ROLLBACK_REMIND_BEFORE_SECS: i64 = 60 * 60;
 pub(crate) fn ask_timeout_properties() -> Map<String, Value> {
     let properties = json!({
         "deadline_minutes": { "type": "integer", "minimum": DEADLINE_MINUTES_MIN, "maximum": DEADLINE_MINUTES_MAX, "description": "答えの期限（今から何分後か、1〜43200）。省くと 1440（24時間）" },
-        "on_timeout": { "type": "string", "enum": ["hold", "proceed", "cancel"], "description": "期限までに答えがなかったときにすること。hold は待ち続ける（期限切れの印だけ付く）、proceed は recommended の選択肢で答えたことにして進める（options と recommended を渡すときだけ使える。戻せない判断には使えない）、cancel は取り下げて、その判断が要る手順をやめるよう伝える。省くと hold" },
+        "on_timeout": { "type": "string", "enum": ["hold", "proceed", "cancel"], "description": "期限までに答えがなかったときにすること。hold は待ち続ける（期限切れの印だけ付く）、proceed は recommended の選択肢で答えたことにして進める（options と recommended を渡し、high_impact: false を付けたときだけ使える。戻せない判断には使えない）、cancel は取り下げて、その判断が要る手順をやめるよう伝える。省くと hold" },
         "premise": { "type": "string", "description": "問いの前提の印（200 文字まで）。key=value の形（例 pr/123=abc123、doc/plan.md=v3）にすると、dot は supersede_asks で同じ key の古い value の問いをまとめて失効させられる。同じ問いでも premise が違えば別の問いとして開く（前の問いは自動では失効しない）" },
         "replaces": { "type": "string", "description": "前提が変わって出し直すときの、前の問いの attention の ID（自分が出した ask_user の問いだけ）。前の問いが開いていれば失効させ、応答の superseded に返す" },
-        "reversible": { "type": "boolean", "description": "どの選択肢を選んでも、あとで元に戻せるか（Git の revert、Track を元の列に戻す、などで）。true にすると、利用者が寝ている間（おやすみモード）は Deck が recommended の選択肢で答えて進める。外の人に届く、お金、本番、データの削除、採用（Idea から先へ動かす）に関わる問いは true にしない。迷うなら省く（省くと、夜は朝まで待つ）" },
+        "reversible": { "type": "boolean", "description": "どの選択肢を選んでも、あとで元に戻せるか（Git の revert、Track を元の列に戻す、などで）。true にして high_impact: false も付けると、利用者が寝ている間（おやすみモード）は Deck が recommended の選択肢で答えて進める。外の人に届く、お金、本番、データの削除、採用（Idea から先へ動かす）に関わる問いは true にしない。迷うなら省く（省くと、夜は朝まで待つ）" },
     });
     match properties {
         Value::Object(map) => map,
@@ -764,8 +766,15 @@ impl Service {
                         AttentionAnswer::Dismiss(DismissAnswer { reason }),
                     );
                 }
+                // 期限までに戻せる期限も過ぎていたら、もう戻せないので進めずに待つ（#829）。
+                TimeoutDefault::Proceed
+                    if item
+                        .reversal
+                        .as_ref()
+                        .is_some_and(|plan| !plan.gaps(now).is_empty()) => {}
                 TimeoutDefault::Proceed => {
-                    // `timeout_action` が推す選択肢のあるものだけを `proceed` にする。
+                    // `timeout_action` が、推す選択肢があって、main・費用・権限・公開にかかわらないと
+                    // 明示されたものだけを `proceed` にする。
                     let Some(index) = item.recommended else {
                         continue;
                     };
@@ -985,6 +994,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -993,10 +1003,12 @@ mod tests {
 
     #[test]
     fn due_never_allows_a_permission_and_keeps_dot_writes() {
-        assert_eq!(
-            due(&item("d", AttentionKind::Decision)),
-            Some((at(50), TimeoutDefault::Proceed))
-        );
+        let mut decision = item("d", AttentionKind::Decision);
+        decision.high_impact = Some(false);
+        assert_eq!(due(&decision), Some((at(50), TimeoutDefault::Proceed)));
+        // main・費用・権限・公開にかかわるか分からないもの（前の版で開いたものなど）は進めない（#829）。
+        decision.high_impact = None;
+        assert_eq!(due(&decision), Some((at(50), TimeoutDefault::Hold)));
         // 権限の確認は、入っている既定が proceed でも hold でも、いつも断る。
         assert_eq!(
             due(&item("p", AttentionKind::Permission)),

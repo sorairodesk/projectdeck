@@ -226,6 +226,13 @@ pub struct AttentionItem {
     /// 判断待ちは省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk: Option<RiskTier>,
+    /// main（本番が追うブランチ）への反映・費用・権限・外への公開や送信のどれかにかかわるか（#829）。dot と
+    /// クラウドのエージェントの質問に、頼んだ側が `ask_user` の `high_impact` で付けたものを入れる。
+    /// `false` と明示された質問にだけ、利用者の代わり（おやすみモード、期限の `proceed`）や窓口から
+    /// 答えられる。印のない質問は、かかわるか分からないものとして利用者を待つ。ほかの判断待ちと、欄がない
+    /// 前の版の判断待ちは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_impact: Option<bool>,
     /// リスクの段階の設定（`risk_policy`）で、Deck が利用者に聞かずに答えた権限の確認なら `true`。
     /// 開いたときに決まり、同じときに閉じる（答えは `answer` の allow か deny）。ほかは省く。
     /// 記録として残し、`GET /v2/attention-stats` の `auto_approved`・`auto_denied` に数える。
@@ -248,11 +255,19 @@ impl AttentionItem {
         self.by_policy == Some(true)
     }
 
+    /// main・費用・権限・公開にかかわらないと、頼んだ側が明示したか。印のないものは `false`。
+    pub fn is_low_impact(&self) -> bool {
+        self.high_impact == Some(false)
+    }
+
     /// 期限を過ぎたときに実際に行うこと。`proceed` は、推す選択肢が `options` の中にある `decision`
-    /// のときだけで、ほか（権限の確認を含む）は `hold` にする。
+    /// で、main・費用・権限・公開にかかわらないと明示されたもの（[`Self::is_low_impact`]）だけで、
+    /// ほか（権限の確認を含む）は `hold` にする。
     pub fn timeout_action(&self) -> TimeoutDefault {
         match self.on_timeout {
-            TimeoutDefault::Proceed if !self.can_proceed() || self.cannot_undo() => {
+            TimeoutDefault::Proceed
+                if !self.can_proceed() || self.cannot_undo() || !self.is_low_impact() =>
+            {
                 TimeoutDefault::Hold
             }
             other => other,
@@ -484,6 +499,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: Some(false),
             by_policy: None,
             reversal: None,
             display: None,
@@ -542,6 +558,7 @@ mod tests {
         assert_eq!(item.resolution, None);
         assert_eq!(item.risk, None);
         assert_eq!(item.by_policy, None);
+        assert_eq!(item.high_impact, None);
         let old = r#"{"id":"a","status":"answered","resolved_at":"2026-12-01T00:00:00Z"}"#;
         let resolved: AttentionResolved = serde_json::from_str(old).unwrap();
         assert_eq!(resolved.resolution, None);
@@ -551,6 +568,12 @@ mod tests {
     fn proceed_falls_back_to_hold_without_a_recommended_option() {
         let mut item = decision();
         assert_eq!(item.timeout_action(), TimeoutDefault::Proceed);
+        // main・費用・権限・公開にかかわるか、かかわるか分からないものは、期限で進めない（#829）。
+        for high_impact in [Some(true), None] {
+            item.high_impact = high_impact;
+            assert_eq!(item.timeout_action(), TimeoutDefault::Hold);
+        }
+        item.high_impact = Some(false);
         item.recommended = Some(2);
         assert_eq!(item.timeout_action(), TimeoutDefault::Hold);
         item.recommended = None;

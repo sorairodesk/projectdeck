@@ -675,6 +675,7 @@ fn an_old_promote_question_is_closed_without_moving_main() {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: None,

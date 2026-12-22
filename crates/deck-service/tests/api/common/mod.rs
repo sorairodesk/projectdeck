@@ -61,6 +61,8 @@ pub struct RuntimeState {
     pub hosts: HashMap<SessionId, HostId>,
     /// 閉じたときに出す出来事（本物の CLI が閉じるときに権限の確認を取り下げるのを真似る）。
     pub on_close: HashMap<SessionId, Vec<DeckEvent>>,
+    /// 権限の確認に答えたときに、続けて出す出来事（答えの途中でほかの状態が変わる場合の代わり）。
+    pub on_permission: Vec<DeckEvent>,
     /// 次の取り出しで渡す実行の記録（#160）。
     pub spans: Vec<TraceSpan>,
 }
@@ -149,6 +151,8 @@ impl AgentRuntime for TestRuntime {
                 resolved_at: at(T0),
                 resolution,
             }));
+        let changes = std::mem::take(&mut state.on_permission);
+        state.pending.extend(changes);
         Ok(())
     }
 
@@ -353,6 +357,7 @@ pub fn attention(id: &str, kind: AttentionKind) -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: None,

@@ -1,15 +1,19 @@
-//! 窓口（Duet・Muse など）から、どの種類の判断待ちに答えられるかの線（#791）。
+//! 利用者がその場にいないときに、どの判断待ちへ答えてよいかの線。窓口（Duet・Muse など、#791）と、
+//! おやすみモードの夜に Deck が答える道（`overnight_decide.rs`、#829）が、同じ [`refusal`] を通る。
 //!
-//! 線を引くのはここだけ（[`refusal`]）。答えられるのは**戻せるもの**だけで、ほかは読むだけにして Deck の
-//! 画面で答えてもらう（2026-12-22 に利用者が決めた）。
+//! 線を引くのはここだけ。答えられるのは**戻せるもの**だけで、ほかは Deck の画面で利用者が答えるまで待つ
+//! （2026-12-22 に利用者が決めた）。
 //!
 //! - 答えられる：段階が「読み取り」「元に戻せる」の権限の確認、おやすみモードの表
 //!   （`docs/overnight-mode.md`）で「決める」bot の書き込み、戻せて、しかも main・費用・権限・公開に
 //!   かかわらないと印の付いたエージェントの質問、
 //!   Deck が自分で出す戻せる問いと知らせ。
-//! - 読むだけ：戻せないもの、`main` へ進める判断、費用や権限が動くもの、**戻せるか分からないもの**。窓口に
+//! - 答えない：戻せないもの、`main` へ進める判断、費用や権限が動くもの、**戻せるか分からないもの**。窓口に
 //!   つなぐ許可など、窓口や bot の権限・設定そのものを変えるものもここ（自分の権限を自分で広げさせない）。
 //! - 新しい種類の判断待ちを足したら、ここに書くまで答えられない。
+//!
+//! 夜は、この線を通ったものから、さらに `overnight_decide.rs` の表で「決める」ものだけに答える（夜だけが
+//! 広く答えることはない）。
 
 use deck_api::*;
 use deck_store::{CoordinatorRecord, StoredState};
@@ -17,6 +21,7 @@ use deck_store::{CoordinatorRecord, StoredState};
 use super::is_cloud_ask;
 use super::mcp_scopes::is_mcp_scope_ask;
 use super::oauth::is_connect_ask;
+use crate::service::attention_timeout::after;
 use crate::service::dot_writes::DotWrite;
 use crate::service::{
     budget_policy, calibration, claude_account, fix_loop, harness, integrity_watch, is_dot_ask,
@@ -24,13 +29,35 @@ use crate::service::{
     stall_watch, worktree_hooks,
 };
 
-/// 窓口から答えられない理由。答えられるなら `None`。`low_impact` は、エージェントの質問で、頼んだ側が
-/// main・費用・権限・外への公開にかかわらないと明示したか（`ask_user` の `high_impact: false`）。
-pub(super) fn refusal(
+/// 夜の終わりのあと、利用者が気づいて戻すのに残す時間（3時間、#844）。
+const UNDO_AFTER_NIGHT_SECS: i64 = 3 * 60 * 60;
+
+/// 利用者の画面の外で、だれが答えるか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::service) enum By {
+    /// 利用者がチャットで決めた答えを、窓口が届ける。
+    Gateway,
+    /// おやすみモードの夜に、Deck が推す案で答える。`ends` は夜の終わる時刻。
+    Overnight { ends: Timestamp },
+}
+
+impl By {
+    /// 期限つきで戻せる判断が、いつまで戻せれば「戻せる」とするか。夜は、利用者が起きてから戻せるように、
+    /// 夜の終わりの3時間後まで戻せるものに限る。
+    fn undoable_at(self, now: Timestamp) -> Option<Timestamp> {
+        match self {
+            By::Gateway => Some(now),
+            By::Overnight { ends } => after(ends.max(now), UNDO_AFTER_NIGHT_SECS),
+        }
+    }
+}
+
+/// `by` が答えられない理由（窓口に返す文）。答えられるなら `None`。
+pub(in crate::service) fn refusal(
     item: &AttentionItem,
     state: &StoredState,
     dots: &[CoordinatorRecord],
-    low_impact: bool,
+    by: By,
     now: Timestamp,
 ) -> Option<&'static str> {
     let id = &item.id;
@@ -83,14 +110,20 @@ pub(super) fn refusal(
         if item.cannot_undo() || item.lacks_rollback() {
             return Some("頼んだ側が「戻せない」と印を付けた判断なので、Deck の画面で答える");
         }
-        if !low_impact {
+        if !item.is_low_impact() {
             return Some(
                 "頼んだ側が「main・費用・権限・外への公開にかかわらない」（high_impact: false）と付けていないので、Deck の画面で答える",
             );
         }
         return match (&item.reversal, item.risk) {
             // 戻せる期限を過ぎたものも、もう戻せない。
-            (Some(plan), _) if plan.gaps(now).is_empty() => None,
+            (Some(plan), _)
+                if by
+                    .undoable_at(now)
+                    .is_some_and(|at| plan.gaps(at).is_empty()) =>
+            {
+                None
+            }
             (None, Some(RiskTier::Read | RiskTier::ReversibleWrite)) => None,
             _ => Some(
                 "頼んだ側が、戻せるかの印（reversibility）を付けていないか、戻せる期限が過ぎているので、Deck の画面で答える",
@@ -162,6 +195,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -170,7 +204,7 @@ mod tests {
 
     fn refused(item: &AttentionItem) -> bool {
         let now = Timestamp::from_unix_secs(1000).unwrap();
-        refusal(item, &StoredState::default(), &[], true, now).is_some()
+        refusal(item, &StoredState::default(), &[], By::Gateway, now).is_some()
     }
 
     #[test]
@@ -220,6 +254,7 @@ mod tests {
     #[test]
     fn agent_questions_need_the_mark_that_they_can_be_undone() {
         let mut ask = item("dot-ask:project-p:1", AttentionKind::Decision);
+        ask.high_impact = Some(false);
         assert!(refused(&ask), "印がない");
         ask.risk = Some(RiskTier::ReversibleWrite);
         assert!(!refused(&ask));
@@ -241,10 +276,34 @@ mod tests {
         // 戻せても、main・費用・権限・公開にかかわらないと付けていなければ答えられない。
         ask.reversal = None;
         ask.risk = Some(RiskTier::ReversibleWrite);
-        let now = Timestamp::from_unix_secs(1000).unwrap();
-        for (low_impact, screen_only) in [(true, false), (false, true)] {
-            let why = refusal(&ask, &StoredState::default(), &[], low_impact, now);
-            assert_eq!(why.is_some(), screen_only);
+        for (high_impact, screen_only) in [(Some(false), false), (Some(true), true), (None, true)] {
+            ask.high_impact = high_impact;
+            assert_eq!(refused(&ask), screen_only, "{high_impact:?}");
+        }
+    }
+
+    /// 夜は、利用者が起きてから戻せるものだけ（夜の途中や、起きてすぐに戻せなくなるものは待たせる）。
+    #[test]
+    fn at_night_a_windowed_question_must_stay_undoable_until_the_morning() {
+        let at = |secs| Timestamp::from_unix_secs(secs).unwrap();
+        let (now, ends) = (at(1000), at(30_000));
+        let mut ask = item("dot-ask:project-p:1", AttentionKind::Decision);
+        ask.risk = Some(RiskTier::ReversibleWrite);
+        ask.high_impact = Some(false);
+        for (until, waits) in [
+            (20_000, true),
+            (30_001, true),
+            (40_800, true),
+            (40_801, false),
+        ] {
+            ask.reversal = Some(ReversalPlan {
+                reversibility: Reversibility::Windowed,
+                how: Some("元の値に戻す".into()),
+                until: Some(at(until)),
+            });
+            let why = |by| refusal(&ask, &StoredState::default(), &[], by, now);
+            assert_eq!(why(By::Overnight { ends }).is_some(), waits, "{until}");
+            assert_eq!(why(By::Gateway), None, "{until}");
         }
     }
 }

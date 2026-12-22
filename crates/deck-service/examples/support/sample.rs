@@ -317,6 +317,7 @@ pub fn seed_events(now: Timestamp) -> Result<Vec<DeckEvent>, serde_json::Error> 
             "created_at": now,
             "deadline": deadline,
             "on_timeout": "proceed",
+            "high_impact": false,
         }),
         // 似た判断待ちの組（#270、#718）。2つのエージェントが、同じことを別の言い方で聞いている。選択肢が同じで、
         // 問いもよく似ているので、判断待ちの画面で「似た判断待ち」の組になる。上の並べ替えの問いとは組にならない。
