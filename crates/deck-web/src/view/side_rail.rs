@@ -6,12 +6,15 @@
 
 use deck_api::{AttentionId, AttentionItem};
 use leptos::prelude::*;
+use wasm_bindgen::JsCast as _;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::sync::Shared;
 use crate::timeline::Timeline;
 use crate::view::answer::{AnswerPanel, HeldNotices};
-use crate::view::attention::display;
+use crate::view::attention::{
+    Keys, Move, conversation_href, display, focus_row, last_place, press, watch_seen,
+};
 use crate::view::icons::sidebar_icon;
 use crate::view::parts::ColumnHeading;
 use crate::view::snooze::{self as snoozing, SnoozeControl};
@@ -103,6 +106,7 @@ fn RailToggle(state: RailState) -> impl IntoView {
 }
 
 /// 判断待ち。判断待ちの画面と同じ並びで数件を出し、行を押すと下で答えられる。スヌーズ中のものは出さない。
+/// 開いて回答の欄が出たら「見た」と知らせ、この欄に焦点があれば判断待ちの画面と同じキーで答えられる。
 #[component]
 fn RailAttention(shared: Shared) -> impl IntoView {
     let items = Memo::new(move |_| {
@@ -125,9 +129,139 @@ fn RailAttention(shared: Shared) -> impl IntoView {
                 .unwrap_or_default()
         })
     };
+    let ids = Memo::new(move |_| {
+        shown()
+            .into_iter()
+            .map(|(item, _)| item.id)
+            .collect::<Vec<_>>()
+    });
+    let section = NodeRef::<leptos::html::Section>::new();
+    // 開いている1件。欄の外へ押し出されたもの（後から急ぐものが来た）は、開いていないものとして扱う。
+    let opened = Memo::new(move |_| open.get().filter(|id| ids.with(|ids| ids.contains(id))));
+    // 中身（回答の欄）は開いたときだけ出る。正式パックの提示版を取っている間は、どれもまだない。
+    watch_seen(
+        opened,
+        StoredValue::new(None),
+        move || section.try_get_untracked().flatten().map(Into::into),
+        ".answer .choices, .answer .preview, .answer textarea",
+    );
+    let last = last_place(ids, open.read_only());
+    // 焦点のある行（その下の回答の欄を含む）と、その位置。答えて消えたら、同じ位置に詰まってきた行（なければ
+    // 前の行）へ焦点を移し、続けてキーで回せるようにする。開きはしない。
+    let focused = StoredValue::new(None::<(AttentionId, usize)>);
+    let on_focus = move |event: web_sys::FocusEvent| {
+        let id = event
+            .target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .and_then(|target| target.closest(".attention-items > li").ok().flatten())
+            .and_then(|li| li.query_selector(".attention-item").ok().flatten())
+            .and_then(|row| row.get_attribute("data-ui-key"))
+            .map(AttentionId);
+        focused.set_value(id.and_then(|id| {
+            let index = ids.with_untracked(|ids| ids.iter().position(|x| x == &id))?;
+            Some((id, index))
+        }));
+    };
+    // 利用者が欄の外へ移ったら忘れる。押したボタンが消えて焦点が落ちただけなら覚えておく。
+    let on_blur = move |event: web_sys::FocusEvent| {
+        let Some(left) = event
+            .target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+        else {
+            return;
+        };
+        request_animation_frame(move || {
+            let inside = section
+                .try_get_untracked()
+                .flatten()
+                .is_some_and(|section| section.contains(document().active_element().as_deref()));
+            if left.is_connected() && !inside {
+                focused.try_set_value(None);
+            }
+        });
+    };
+    // 押したボタンが消えて焦点が落ちたら（「取り消す」など）、その判断待ちの行へ戻す。
+    let on_press = move |_| {
+        request_animation_frame(move || {
+            let Some((id, _)) = focused.try_get_value().flatten() else {
+                return;
+            };
+            if let (true, Some(section)) = (focus_is_lost(), section.try_get_untracked().flatten())
+            {
+                focus_row(&section, Some(&id));
+            }
+        });
+    };
+    Effect::new(move |_| {
+        let list = ids.get();
+        let Some((_, index)) = focused
+            .try_update_value(|focused| focused.take_if(|(id, _)| !list.contains(id)))
+            .flatten()
+        else {
+            return;
+        };
+        let next = list.get(index).or(list.last()).cloned();
+        request_animation_frame(move || {
+            if let (true, Some(next), Some(section)) =
+                (focus_is_lost(), next, section.try_get_untracked().flatten())
+            {
+                focus_row(&section, Some(&next));
+            }
+        });
+    });
+    // 判断待ちの画面と同じキー（#383）。どの画面にも出る欄なので、焦点がこの欄の中にあるときだけ受ける。
+    let on_key = move |event: web_sys::KeyboardEvent| {
+        let Some(root) = section.get_untracked() else {
+            return;
+        };
+        let list = ids.get_untracked();
+        let now_open = open.get_untracked();
+        let item = items.with_untracked(|items| {
+            items
+                .as_ref()?
+                .iter()
+                .map(|(item, _)| item)
+                .find(|item| opened.with_untracked(|open| open.as_ref() == Some(&item.id)))
+                .cloned()
+        });
+        let moved = press(
+            &event,
+            Keys {
+                root: &root,
+                ids: &list,
+                open: now_open.as_ref(),
+                item: item.as_ref(),
+                last: last.get_value(),
+                answer: Some(root.clone().into()),
+                conversation: item
+                    .as_ref()
+                    .and_then(|item| conversation_href(shared, item)),
+            },
+        );
+        match moved {
+            Some(Move::Open(id)) => {
+                focus_row(&root, Some(&id));
+                open.set(Some(id));
+            }
+            // 開いている欄を閉じて、その行へ戻る。
+            Some(Move::List) => {
+                focus_row(&root, now_open.as_ref());
+                open.set(None);
+            }
+            None => {}
+        }
+    };
     let rest = move || count.get().saturating_sub(RAIL_ASKS);
     view! {
-        <section class="rail-section" aria-label="判断待ち">
+        <section
+            class="rail-section"
+            aria-label="判断待ち"
+            node_ref=section
+            on:keydown=on_key
+            on:focusin=on_focus
+            on:focusout=on_blur
+            on:click=on_press
+        >
             <ColumnHeading name="判断待ち" class="ses-waiting" count=count />
             <HeldNotices snapshot=shared.snapshot />
             {move || {
@@ -151,6 +285,13 @@ fn RailAttention(shared: Shared) -> impl IntoView {
             </span>
         </section>
     }
+}
+
+/// 焦点がどこにもないか（文書の頭へ落ちている）。
+fn focus_is_lost() -> bool {
+    document()
+        .active_element()
+        .is_none_or(|active| active.tag_name() == "BODY" || !active.is_connected())
 }
 
 /// 判断待ち1件。押すと回答の欄を開き、もう一度押すと閉じる。
