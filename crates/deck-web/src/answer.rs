@@ -1021,6 +1021,30 @@ pub fn open_row_fields(
     }
 }
 
+/// セッションの画面の「答えを待っているもの」に出す項目。正式パックの対象は、どれも空（種類の札と判断待ちの
+/// 画面への案内だけにし、問いと選択肢は開いたカードが見せた版から描く）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingFields {
+    /// 問い。
+    pub ask: Option<String>,
+    /// 選択肢の1行。
+    pub options: Option<String>,
+}
+
+/// [`WaitingFields`] を選ぶ。
+pub fn waiting_fields(item: &AttentionItem) -> WaitingFields {
+    if !shows_live_question(item) {
+        return WaitingFields {
+            ask: None,
+            options: None,
+        };
+    }
+    WaitingFields {
+        ask: Some(item.ask.clone()),
+        options: (!item.options.is_empty()).then(|| format!("選択肢：{}", item.options.join("／"))),
+    }
+}
+
 /// 一覧の片付いた行（`ResolvedRow`）に出す項目。正式パックの対象だった行は、どちらも空。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedRowFields {
@@ -1565,6 +1589,30 @@ mod tests {
                 deadline: None,
                 reversal: None,
                 missing: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_waiting_card_in_a_session_hides_the_live_question_and_options_when_explained() {
+        let decision = item(&["A", "B"], false, Some(0));
+        let live = WaitingFields {
+            ask: Some(decision.ask.clone()),
+            options: Some("選択肢：A／B".into()),
+        };
+        assert_eq!(waiting_fields(&decision), live);
+        let mut off = decision.clone();
+        off.display.as_mut().unwrap().explained = Some(false);
+        assert_eq!(waiting_fields(&off), live);
+        let mut old = decision.clone();
+        old.display = None;
+        assert_eq!(waiting_fields(&old), live);
+        assert_eq!(waiting_fields(&item(&[], false, None)).options, None);
+        assert_eq!(
+            waiting_fields(&explained(decision)),
+            WaitingFields {
+                ask: None,
+                options: None,
             }
         );
     }
