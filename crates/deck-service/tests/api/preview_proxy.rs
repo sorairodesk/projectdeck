@@ -362,7 +362,7 @@ async fn only_pages_get_the_script() {
     let entry = Entry::running().await;
     let cookie = format!("Cookie: {}\r\n", entry.enter().await);
     let fresh = "If-None-Match: \"a\"\r\nAccept-Encoding: gzip\r\n";
-    let visit = format!("{cookie}{fresh}Accept: text/html,*/*;q=0.8\r\n");
+    let visit = format!("{cookie}{fresh}Accept: text/html,application/xml;q=0.9,*/*;q=0.8\r\n");
     let page = entry.get("/page", &visit).await;
     assert_eq!(page.header("x-asked"), ["accept-encoding: identity"]);
     assert!(page.header("etag").is_empty() && page.header("content-length").is_empty());

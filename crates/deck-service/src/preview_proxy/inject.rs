@@ -55,7 +55,8 @@ pub fn script(path: &str) -> Option<Response> {
     Some((headers, SCRIPT).into_response())
 }
 
-/// 枠の中へのページの移動か。`Sec-Fetch-Dest` は https か localhost でしか付かないので、あるときだけ見る。
+/// 枠の中へのページの移動か。`Sec-Fetch-Dest` は https か localhost でしか付かない。ないときは、ブラウザが
+/// 移動にだけ付ける `application/xml` で見分ける（Turbo や jQuery が HTML を取るときは `text/html` だけ）。
 pub fn is_page_visit(method: &Method, headers: &HeaderMap) -> bool {
     let has = |name, word: &[u8]| {
         headers
@@ -65,9 +66,10 @@ pub fn is_page_visit(method: &Method, headers: &HeaderMap) -> bool {
     };
     method == Method::GET
         && has(header::ACCEPT, b"text/html")
-        && headers
-            .get("sec-fetch-dest")
-            .is_none_or(|dest| dest == "iframe")
+        && headers.get("sec-fetch-dest").map_or_else(
+            || has(header::ACCEPT, b"application/xml"),
+            |dest| dest == "iframe",
+        )
 }
 
 /// ページの移動の要求を、そのまま入れられる応答が返るものにする：圧縮なし、全部、写しを確かめない（入れる前の
@@ -134,7 +136,9 @@ fn allowed(headers: &HeaderMap, https: bool) -> Option<Option<String>> {
                     .iter()
                     .any(|source| source.eq_ignore_ascii_case(word))
             };
-            if find("sandbox").is_some_and(|flags| !has(flags, "allow-scripts")) {
+            // 自分のオリジンを持てないページでは、同じオリジンのスクリプトとして読めない。
+            let runs = ["allow-scripts", "allow-same-origin"];
+            if find("sandbox").is_some_and(|flags| !runs.iter().all(|flag| has(flags, flag))) {
                 return None;
             }
             // スクリプトの決まりがない方針は、止めない。
@@ -281,19 +285,21 @@ fn place(text: &[u8]) -> Place {
             Some(byte) if byte.is_ascii_whitespace() => {}
             Some(_) => return found.map_or(Place::Nowhere, Place::At),
         }
-        // 属性の値の中の `>` は、終わりではない（doctype では終わり）。
+        // 引用符で囲んだ属性の値の中の `>` は、終わりではない（doctype では終わり）。囲みは `=` の後ろで始まる。
         let mut quote = None;
-        let end = rest.iter().position(|byte| match (quote, byte) {
-            (None, b'>') => true,
-            (None, b'"' | b'\'') if tag != b"<!doctype" => {
-                quote = Some(*byte);
-                false
+        let mut before = 0;
+        let end = rest.iter().position(|&byte| {
+            match quote {
+                Some(open) if open == byte => quote = None,
+                Some(_) => return false,
+                None if byte == b'>' => return true,
+                None if matches!(byte, b'"' | b'\'') && before == b'=' => quote = Some(byte),
+                None => {}
             }
-            (Some(open), byte) if open == *byte => {
-                quote = None;
-                false
+            if !byte.is_ascii_whitespace() {
+                before = byte;
             }
-            _ => false,
+            false
         });
         let Some(end) = end else {
             return Place::More(found);
@@ -347,6 +353,7 @@ mod tests {
             "<!--><html data-x='>'><head\n>|x",
             // <head> を省いたページ。スクリプトの中の文字には当たらない。
             "<!doctype html>|<title>x</title><script>const a = \"<head>\";</script>",
+            "<html data-x=it's a = \"b>\"><head>|<script>var a='<div>';</script>",
             "<!doctype html><html>|<body><header></header>",
             "<html>|<header>x</header>",
             "<html>|",
@@ -422,7 +429,10 @@ mod tests {
 
     #[test]
     fn only_a_visit_to_a_page_is_asked_plainly() {
-        let html = ("accept", "text/html,application/xhtml+xml,*/*;q=0.8");
+        let html = (
+            "accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        );
         assert!(is_page_visit(&Method::GET, &headers(&[html])));
         assert!(is_page_visit(
             &Method::GET,
@@ -432,6 +442,11 @@ mod tests {
             (Method::POST, vec![html]),
             (Method::HEAD, vec![html]),
             (Method::GET, vec![("accept", "*/*")]),
+            (
+                Method::GET,
+                vec![("accept", "text/html, application/xhtml+xml")],
+            ),
+            (Method::GET, vec![("accept", "text/html, */*; q=0.01")]),
             (Method::GET, vec![]),
             (Method::GET, vec![html, ("sec-fetch-dest", "document")]),
             (Method::GET, vec![html, ("sec-fetch-dest", "empty")]),
@@ -499,7 +514,7 @@ mod tests {
             &["default-src 'none'; script-src 'SELF' 'unsafe-inline'"],
             &["script-src 'none'; script-src-elem *"],
             &["script-src http:"],
-            &["sandbox allow-scripts; script-src 'self'"],
+            &["sandbox allow-scripts allow-same-origin; script-src 'self'"],
         ] {
             assert_eq!(ask(free), Some(None), "{free:?}");
         }
@@ -513,6 +528,7 @@ mod tests {
             &["script-src 'sha256-abc='"],
             &["script-src"],
             &["sandbox"],
+            &["sandbox allow-scripts"],
             &["script-src 'nonce-a', script-src 'nonce-b'"],
             &["script-src 'nonce-a\"b'"],
             // 先に書いたものだけが効く。

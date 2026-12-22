@@ -45,6 +45,7 @@ test("スタックの行は、Chrome と Safari の両方の形を読む", () =>
     ["Button@http://deck:28767/src/Button.tsx:12:34", "http://deck:28767/src/Button.tsx"],
     ["@http://deck:28767/src/Button.tsx:12:34", "http://deck:28767/src/Button.tsx"],
     ["    at Page (webpack-internal:///(app)/./src/app/page.tsx:3:4)", "webpack-internal:///(app)/./src/app/page.tsx"],
+    ["    at Page (about://React/Server/webpack-internal:///(rsc)/./a.tsx?12:3:4)", "webpack-internal:///(rsc)/./a.tsx?12"],
     ["Error: react-stack-top-frame", null],
     ["    at <anonymous>", null],
   ]) {
@@ -59,7 +60,9 @@ test("アプリの書いたファイルだけを、パスにする", () => {
     [`${ORIGIN}/@fs/home/me/w/packages/ui/a.tsx`, "/home/me/w/packages/ui/a.tsx"],
     ["webpack-internal:///(app)/./src/app/(shop)/page.tsx", "src/app/(shop)/page.tsx"],
     ["webpack-internal:///./src/a.js", "src/a.js"],
+    ["webpack-internal:///(rsc)/./src/app/page.tsx?12", "src/app/page.tsx"],
     ["file:///w/src/a.ts", "/w/src/a.ts"],
+    ["file:///w/app/.next/dev/server/chunks/ssr/%5Broot%5D_0ab._.js?12", null],
     ["https://cdn.example/src/App.tsx", null],
     [`${ORIGIN}/node_modules/.vite/deps/react.js`, null],
     [`${ORIGIN}/@fs/w/node_modules/x/a.js`, null],

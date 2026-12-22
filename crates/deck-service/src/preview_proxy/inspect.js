@@ -69,7 +69,7 @@
   function fileOfUrl(url, origin) {
     let path;
     if (url.startsWith("webpack-internal:///")) {
-      path = url.slice("webpack-internal:///".length).replace(/^\([^)]*\)\//, "").replace(/^\.\//, "");
+      path = url.slice("webpack-internal:///".length).replace(/\?.*$/, "").replace(/^\([^)]*\)\//, "").replace(/^\.\//, "");
     } else if (url.startsWith("file://")) {
       path = attempt(() => decodeURIComponent(new URL(url).pathname), null);
     } else {
@@ -81,7 +81,7 @@
       // まとめたファイルと、開発の道具のもの。元のファイルを指さない。
       else if (path && /^\/(@|_next\/|\.vite\/|\.deck-preview\/)/.test(path)) return null;
     }
-    if (!path || /(^|\/)(node_modules|\.vite)\//.test(path)) return null;
+    if (!path || /(^|\/)(node_modules|\.vite|\.next)\//.test(path)) return null;
     return /\.(?:[cm]?[jt]sx?|vue|svelte|astro|mdx?|html?)$/i.test(path) ? path : null;
   }
 
@@ -233,6 +233,19 @@
   let asker = null;
   let box = null;
   let hiding = 0;
+  /// 選んでいる間、中の枠（iframe）に押したことが届かないようにする決まり。要素には手を入れない。
+  const shield = attempt(() => {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync("iframe, frame, object, embed { pointer-events: none !important; }");
+    return sheet;
+  }, null);
+
+  function cover(on) {
+    attempt(() => {
+      const others = document.adoptedStyleSheets.filter((sheet) => sheet !== shield);
+      document.adoptedStyleSheets = on && shield ? [...others, shield] : others;
+    });
+  }
 
   const post = (message, origin) => window.parent.postMessage(JSON.stringify(message), origin);
 
@@ -273,8 +286,30 @@
     box.style.height = `${rect.height}px`;
   }
 
+  /// 同じ押しの続き（click など）を、しばらくアプリに渡さない。
+  function swallow() {
+    clearTimeout(swallowing);
+    swallowing = setTimeout(swallowed, SWALLOW_MS);
+  }
+
+  function swallowed() {
+    clearTimeout(swallowing);
+    swallowing = 0;
+    if (!picking) cover(false);
+  }
+
   /// 画面のその場所にある、一番内側の要素。
   function elementAt(x, y) {
+    // 中の枠そのものは選べるようにする。
+    if (shield) shield.disabled = true;
+    try {
+      return innermostAt(x, y);
+    } finally {
+      if (shield) shield.disabled = false;
+    }
+  }
+
+  function innermostAt(x, y) {
     let found = document.elementFromPoint(x, y);
     for (let depth = 0; found?.shadowRoot && depth < MAX_DEPTH; depth += 1) {
       const inner = found.shadowRoot.elementFromPoint(x, y);
@@ -308,8 +343,10 @@
     for (let at = element, depth = 0; at && depth < MAX_DEPTH; at = at.parentElement, depth += 1) {
       const tag = at.localName;
       let part = CSS.escape(tag);
-      if (at.id) {
-        part = `#${CSS.escape(at.id)}`;
+      // フォームの at.id は、名前が id の欄になることがある。
+      const id = at.getAttribute("id");
+      if (id) {
+        part = `#${CSS.escape(id)}`;
       } else if (at.parentElement) {
         const same = Array.from(at.parentElement.children).filter((other) => other.localName === tag);
         if (same.length > 1) part += `:nth-of-type(${same.indexOf(at) + 1})`;
@@ -326,9 +363,7 @@
     const element = elementAt(x, y);
     if (!element) return;
     picking = false;
-    swallowing = setTimeout(() => {
-      swallowing = 0;
-    }, SWALLOW_MS);
+    swallow();
     outline(element);
     hiding = setTimeout(hide, SHOWN_MS);
     post(
@@ -347,9 +382,11 @@
   }
 
   function stop() {
-    // 同じ押しの続きを飲み込むのは、途中でやめない。
+    // 押している途中なら、その続きも渡さない。選び終えた押しの続きを飲み込むのも、途中でやめない。
+    if (pressed) swallow();
     picking = false;
     pressed = null;
+    if (!swallowing) cover(false);
     // 選び終えた枠は、時間がたつと消える。
     if (!hiding) hide();
   }
@@ -360,10 +397,7 @@
     // 触り始めを取り消すと、画面を送れなくなる。離したときだけ取り消して、続く click を起こさない。
     if (event.type !== "touchstart" && event.type !== "touchmove" && event.cancelable) event.preventDefault();
     if (!picking) {
-      if (event.type === "click") {
-        clearTimeout(swallowing);
-        swallowing = 0;
-      }
+      if (event.type === "click") swallowed();
       return;
     }
     switch (event.type) {
@@ -422,6 +456,7 @@
         hide();
         pressed = null;
         picking = true;
+        cover(true);
       } else {
         stop();
       }

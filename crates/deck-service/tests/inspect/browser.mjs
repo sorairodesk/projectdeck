@@ -31,14 +31,21 @@ const APP = (nonce) => `<!doctype html><html><head><script src="/inspect.js" non
 <form id="form"><label>名前<input id="field" value="ひみつ"></label><textarea>ひみつ2</textarea>
 <button id="save" data-loc="src/Save.tsx:3">保存</button></form>
 <button id="off" disabled>使えない</button>
+<form id="edit"><input type="hidden" name="id" value="1"><p><span>編集</span></p></form>
+<iframe id="inner" src="/inner" style="width: 200px; height: 60px; border: 0"></iframe>
 <div id="menu" hidden><a id="item">項目</a></div>
 <dialog id="modal"><button id="delete">削除</button></dialog>
-<div style="height: 3000px"></div>
+<p><span>別</span></p><div style="height: 3000px"></div>
 <script nonce="${nonce}">
   document.addEventListener("pointerdown", (event) => { if (!menu.contains(event.target)) menu.hidden = true; });
   document.getElementById("delete").addEventListener("click", () => log.push("deleted"));
   document.getElementById("form").addEventListener("submit", (event) => event.preventDefault());
 </script></body></html>`;
+
+/// 見本のアプリの中の枠。
+const INNER = `<!doctype html><body style="margin: 0"><button id="deep" style="width: 200px; height: 60px">中</button>
+<script>window.log = []; addEventListener("pointerdown", () => log.push("pointerdown"), true);
+addEventListener("click", () => log.push("click"), true);</script>`;
 
 /// Deck の側。枠から来たものを `got` に残す。
 const DECK = (app) => `<!doctype html><title>Deck</title><meta name="viewport" content="width=device-width">
@@ -65,6 +72,7 @@ function serve(answer) {
 const HTML = "text/html; charset=utf-8";
 const [appServer, app] = await serve((url) => {
   if (url.pathname === "/inspect.js") return ["text/javascript", script];
+  if (url.pathname === "/inner") return [HTML, INNER];
   const strict = { "content-security-policy": "default-src 'none'; script-src 'nonce-n1'; require-trusted-types-for 'script'" };
   return [HTML, APP("n1"), url.pathname === "/strict" ? strict : {}];
 });
@@ -154,6 +162,35 @@ const checks = {
     assert.equal(await at.frame.evaluate(() => menu.hidden), false);
     await at.frame.evaluate(() => modal.showModal());
     assert.equal((await pick(at, () => press(at, "#delete"))).element.selector, "#delete");
+    assert.deepEqual(await at.log(), []);
+  },
+  async "アプリの中の枠は、枠そのものが選ばれ、中には届かない。終わればふつうに押せる"() {
+    const at = await open("/");
+    const inner = at.page.frames().find((one) => one.url().endsWith("/inner"));
+    const log = () => inner.evaluate(() => log.splice(0));
+    assert.equal((await pick(at, () => press(at, "#inner"))).element.selector, "#inner");
+    assert.deepEqual(await log(), []);
+    await press(at, "#inner");
+    assert.deepEqual(await log(), ["pointerdown", "click"]);
+    assert.equal(await at.frame.evaluate(() => document.adoptedStyleSheets.length), 0);
+  },
+  async "名前が id の欄のあるフォームの中でも、セレクタが要素を指す"() {
+    const at = await open("/");
+    const { selector } = (await pick(at, () => press(at, "#edit span"))).element;
+    assert.equal(await at.frame.evaluate((found) => document.querySelector(found).textContent, selector), "編集");
+    assert.ok(!selector.includes("object"), selector);
+  },
+  async "押している途中でやめても、その続きはアプリに届かない"() {
+    const at = await open("/");
+    await at.page.evaluate(() => say("start"));
+    await at.page.waitForFunction(() => got.at(-1).on);
+    const box = await at.frame.locator("#save").boundingBox();
+    await at.page.mouse.move(box.x + 5, box.y + 5);
+    await at.page.mouse.down();
+    await at.page.evaluate(() => say("stop"));
+    await at.page.waitForFunction(() => got.at(-1).on === false);
+    await at.page.mouse.up();
+    await at.page.waitForTimeout(700);
     assert.deepEqual(await at.log(), []);
   },
   async "stop と Escape でやめる。結果のすぐあとの stop は、続きの click を通さない"() {

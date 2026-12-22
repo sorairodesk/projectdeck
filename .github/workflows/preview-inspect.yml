@@ -8,6 +8,7 @@ on:
     paths:
       - crates/deck-service/src/preview_proxy/inspect.js
       - crates/deck-service/tests/inspect/**
+      - crates/deck-web/a11y-browser/package-lock.json
       - .github/workflows/preview-inspect.yml
 
 permissions:
