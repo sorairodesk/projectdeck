@@ -208,6 +208,13 @@ fn question(item: &AttentionItem) -> &str {
 
 /// 何を選ぶかを尋ねるだけの、1文字の漢字（「どちらを使いますか」「どれを選びますか」）。
 const ASKING: &str = "使選決採取進言思良";
+/// 日本語を含まない問いで、名指しとみなさない英語の語。
+const PLAIN_WORDS: [&str; 40] = [
+    "a", "an", "and", "are", "be", "can", "do", "does", "for", "i", "in", "is", "it", "its", "may",
+    "of", "ok", "okay", "on", "or", "please", "shall", "should", "that", "the", "these", "this",
+    "those", "to", "use", "using", "want", "we", "what", "which", "will", "with", "would", "you",
+    "your",
+];
 
 fn is_kanji(c: char) -> bool {
     matches!(c, '々' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
@@ -218,7 +225,7 @@ fn is_katakana(c: char) -> bool {
 }
 
 /// 問いが名指ししているもの：英字と数字の語、カタカナの続き、漢字の続き、かぎ括弧の中。日本語を含まない
-/// 問いでは、ふつうの語と見分けられないので、数字を含む語だけ。
+/// 問いでは、どの問いにも出る語（[`PLAIN_WORDS`]）を除く。
 fn names(question: &str) -> BTreeSet<String> {
     // 全角の英数字と記号は半角にそろえる。
     let question: String = question
@@ -237,8 +244,8 @@ fn names(question: &str) -> BTreeSet<String> {
             .filter(|run| !run.is_empty())
     };
     let words = runs(|c| c.is_ascii_alphanumeric())
-        .filter(|word| japanese || word.contains(|c: char| c.is_ascii_digit()))
-        .map(str::to_ascii_lowercase);
+        .map(str::to_ascii_lowercase)
+        .filter(|word| japanese || !PLAIN_WORDS.contains(&word.as_str()));
     let quoted = question
         .split(['「', '『'])
         .skip(1)
@@ -1195,12 +1202,16 @@ mod tests {
             assert!(same(a, b), "{a} / {b}");
             assert!(same(b, a), "{b} / {a}");
         }
-        // 日本語のない問いは、ふつうの語の違いでは分けず、数字だけで分ける。
+        // 日本語のない問い。
         assert!(same(
             "Should the config file use YAML or TOML?",
             "Should this config file use TOML or YAML?"
         ));
         assert!(!same("Merge pull request 12?", "Merge pull request 13?"));
+        assert!(!same(
+            "Should we delete the search feature?",
+            "Should we delete the notification feature?"
+        ));
     }
 
     #[test]
