@@ -154,6 +154,17 @@ mod tests {
         }
     }
 
+    /// 読むだけの要求にも、`Origin` が付くことがある。
+    #[test]
+    fn a_read_may_carry_the_same_origin() {
+        let facts = Facts {
+            cookie: true,
+            origin: Origin::Same,
+            ..screen(Ask::Read)
+        };
+        assert_eq!(actor(&facts), Ok(Actor::Person));
+    }
+
     #[test]
     fn a_bearer_is_always_a_token_even_from_a_screen() {
         for ask in ASKS {

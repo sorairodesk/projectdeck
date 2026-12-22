@@ -146,6 +146,21 @@ mod tests {
         assert_eq!(ring.replay(None, 100), again(0, "hello world"));
     }
 
+    /// 捨てていないうちは、行の途中を探さず最初の行から返す。
+    #[test]
+    fn output_that_never_overflowed_is_sent_from_the_first_line() {
+        let ring = ring(100, &["$ ls\r\na b\r\n$ "]);
+        assert_eq!(ring.replay(None, 100), again(0, "$ ls\r\na b\r\n$ "));
+    }
+
+    #[test]
+    fn the_default_ring_keeps_256_kb() {
+        let mut ring = Ring::default();
+        ring.push(&vec![b'a'; 300 * 1024]);
+        let replay = ring.replay(None, usize::MAX);
+        assert_eq!((replay.start, replay.bytes.len()), (44 * 1024, 256 * 1024));
+    }
+
     #[test]
     fn an_empty_ring_has_nothing_to_send() {
         let ring = Ring::default();
@@ -204,5 +219,9 @@ mod tests {
         ring.push("あいう".as_bytes());
         // 9 バイトのうち後ろの 7 バイト。「あ」の3バイト目から始まる。
         assert_eq!(ring.replay(None, 7), again(3, "いう"));
+        // 4バイトの文字の2バイト目から始まる。
+        let mut ring = Ring::with_capacity(4);
+        ring.push("🦀b".as_bytes());
+        assert_eq!(ring.replay(None, 4), again(4, "b"));
     }
 }

@@ -143,6 +143,15 @@ mod tests {
     const SEC: Duration = Duration::from_secs(1);
     const MIN: Duration = Duration::from_secs(60);
 
+    /// 設計で決めた長さ。ほかの試験は定数を使うので、長さそのものはここで見る。
+    #[test]
+    fn the_lengths_are_the_ones_we_decided() {
+        assert_eq!(
+            [IDLE, DETACHED_IDLE, DETACHED_RUNNING, LONGEST, NOTICE].map(|time| time.as_secs()),
+            [3600, 600, 3600, 43200, 120]
+        );
+    }
+
     /// 開いてからの時間で動かす。
     struct Run {
         start: Instant,

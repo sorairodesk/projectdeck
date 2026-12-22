@@ -72,6 +72,7 @@ pub fn load(path: &Path) -> Result<Settings, String> {
 }
 
 /// 残す。途中で止まっても前の中身が残るように、別の名前で書き終えてから置き換える。
+/// 途中の名前は1つなので、同時に2つ呼ばない（呼ぶ側が1つの鍵で囲む）。
 pub fn save(path: &Path, settings: Settings) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(&Saved {
         version: VERSION,
@@ -101,6 +102,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let settings = load(&dir.path().join("switch.json")).unwrap();
         assert_eq!(settings, Settings::OFF);
+        // 入れるだけで、エージェントも使える。
+        assert!(settings.agents);
         assert!(!settings.allows(Actor::Person));
         assert!(!settings.allows(Actor::Token));
     }
