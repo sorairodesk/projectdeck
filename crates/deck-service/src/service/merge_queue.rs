@@ -883,6 +883,7 @@ mod incidents;
 pub(super) use gate::adopted as adopted_column;
 pub(crate) use incidents::{INCIDENTS_FILE, Incidents};
 mod prechecks;
+mod reread;
 mod review;
 pub use review::SecondReview;
 mod review_findings;

@@ -17,6 +17,7 @@ use crate::route;
 use crate::sync::Shared;
 use crate::view::bot_pane::BotPane;
 use crate::view::icons::{back_icon, bot_icon};
+use crate::view::idea_consult::{IdeaConsultButton, show_returned_card};
 use crate::view::idea_swipe::IdeaSwipeEntry;
 use crate::view::idea_triage::IdeaTriagePanel;
 use crate::view::measurement::{MeasurementChip, MeasurementIndex, MeasurementPanel};
@@ -41,9 +42,11 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     TimeUseIndex::provide(project.clone());
     let show_icon = Memo::new(move |_| !mode.get().mode.is_saver());
     let show_more = RwSignal::new(false);
-    // スマホ幅で出す列。開いたときは WIP を出す。
-    let picked = RwSignal::new(Column::InProgress);
-    // 列の切り替え（タブ）を出す狭い画面か。画面の幅が変わったら合わせる（列の role が変わる）。
+    // スマホ幅で開いている列（1つまで）。はじめは WIP を開き、見出しを押して畳むと `None`。
+    let picked = RwSignal::new(Some(Column::InProgress));
+    // 相談のスレッドの「カードへ戻る」で来たら、そのカードの列を出す（#166）。
+    show_returned_card(shared, &project, show_more, picked);
+    // 列を折りたたみにする狭い画面か。画面の幅が変わったら合わせる（列の要素と role が変わる）。
     let narrow_now = RwSignal::new(narrow_screen());
     let resize = window_event_listener(leptos::ev::resize, move |_| {
         let now = narrow_screen();
@@ -101,35 +104,16 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     let columns = Memo::new(move |_| cards::board_columns(show_more.get()));
     // 出している列から外れたら、WIP に戻す。
     Effect::new(move |_| {
-        if !columns.with(|c| c.contains(&picked.get_untracked())) {
-            picked.set(Column::InProgress);
+        let gone = |column| !columns.with(|c| c.contains(&column));
+        if picked.get_untracked().is_some_and(gone) {
+            picked.set(Some(Column::InProgress));
         }
     });
-    let counts = move |column: Column| {
-        summary.with(|s| {
-            s.as_ref().map_or(0, |(_, _, _, c, _, _)| match column {
-                Column::Idea => c.idea,
-                Column::Todo => c.todo,
-                Column::InProgress => c.wip,
-                Column::Preview => c.review,
-                Column::Done => c.done,
-            })
-        })
-    };
     // 左右のスワイプで、スマホ幅の列を移る。
     let touch_x = StoredValue::new(None::<i32>);
     let step = move |delta: isize| {
-        let list = columns.get_untracked();
-        let at = list
-            .iter()
-            .position(|c| *c == picked.get_untracked())
-            .unwrap_or(0);
-        let next = at
-            .saturating_add_signed(delta)
-            .min(list.len().saturating_sub(1));
-        if let Some(column) = list.get(next) {
-            picked.set(*column);
-        }
+        let next = cards::swipe_column(&columns.get_untracked(), picked.get_untracked(), delta);
+        picked.set(next);
     };
 
     view! {
@@ -183,45 +167,6 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
             .into_any(),
         }}
         <Show when=move || summary.with(Option::is_some)>
-            // WAI-ARIA のタブの型（#706）：選んでいるタブだけ Tab で止まり、→・←・Home・End で焦点を
-            // 移す。列を出すのは Enter・Space（on:click）。
-            <div class="col-switch" role="tablist" aria-label="列" data-ui="column-switch">
-                <For
-                    each=move || columns.get()
-                    key=|column| *column
-                    children=move |column| {
-                        let on = move || picked.get() == column;
-                        let keys = move |ev: web_sys::KeyboardEvent| {
-                            let list = columns.get_untracked();
-                            let at = list.iter().position(|c| *c == column).unwrap_or(0);
-                            if let Some(to) = cards::tab_key_target(&ev.key(), at, list.len()) {
-                                ev.prevent_default();
-                                focus_by_id(&column_tab_id(list[to]));
-                            }
-                        };
-                        view! {
-                            <button
-                                type="button"
-                                role="tab"
-                                id=column_tab_id(column)
-                                class="col-switch-item"
-                                class:on=on
-                                aria-selected=move || on().to_string()
-                                aria-controls=column_panel_id(column)
-                                tabindex=move || if on() { "0" } else { "-1" }
-                                data-ui-key=column_key(column)
-                                on:click=move |_| picked.set(column)
-                                on:keydown=keys
-                            >
-                                {move || match counts(column) {
-                                    0 if column == Column::Done => column_label(column).to_owned(),
-                                    n => format!("{} {n}", column_label(column)),
-                                }}
-                            </button>
-                        }
-                    }
-                />
-            </div>
             // 看板全体の列の出し方。列の下に浮かせると列の操作に見えるので、看板の上に置く（#371）。
             <div class="board-view" data-ui="board-view">
                 <label class="check board-more">
@@ -278,37 +223,15 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     }
 }
 
-/// 列の切り替え（タブ）を出す画面の幅の上限（CSS の px、style/240-responsive.css の `@media (max-width: 759px)`）。
+/// 列を折りたたみにする画面の幅の上限（CSS の px、style/240-responsive.css の `@media (max-width: 759px)`）。
 const NARROW_MAX_PX: f64 = 759.0;
 
-/// 列の切り替え（タブ）を出す狭い画面か。
+/// 列を折りたたみにする狭い画面か。
 fn narrow_screen() -> bool {
     web_sys::window()
         .and_then(|window| window.inner_width().ok())
         .and_then(|width| width.as_f64())
         .is_some_and(|width| width <= NARROW_MAX_PX)
-}
-
-/// 列の切り替えのタブの id。列の側の `aria-labelledby` から指す。
-fn column_tab_id(column: Column) -> String {
-    format!("col-tab-{}", column_key(column))
-}
-
-/// 列（タブの中身）の id。タブの `aria-controls` から指す。
-fn column_panel_id(column: Column) -> String {
-    format!("col-panel-{}", column_key(column))
-}
-
-/// id の要素に焦点を移す。
-fn focus_by_id(id: &str) {
-    use wasm_bindgen::JsCast;
-    if let Some(element) = web_sys::window()
-        .and_then(|window| window.document())
-        .and_then(|document| document.get_element_by_id(id))
-        .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok())
-    {
-        let _ = element.focus();
-    }
 }
 
 /// スマホ幅で列を移る、左右のスワイプの長さ（CSS の px）。
@@ -319,9 +242,9 @@ fn WorkColumn(
     shared: Shared,
     project: String,
     column: Column,
-    /// スマホ幅で出している列。ほかの列は CSS で隠す。
-    picked: RwSignal<Column>,
-    /// 列の切り替え（タブ）を出す狭い画面か。狭い画面では列をタブの中身（tabpanel）にする。
+    /// スマホ幅で開いている列。ほかの列は見出しだけに畳む。
+    picked: RwSignal<Option<Column>>,
+    /// 狭い画面か。狭い画面では列を折りたたみ（details／summary）にする。
     narrow: Signal<bool>,
 ) -> impl IntoView {
     let board = project.clone();
@@ -349,21 +272,20 @@ fn WorkColumn(
             selected.update(|s| s.retain(|id| ids.contains(id)));
         });
     }
-    // 狭い画面では列を details/summary の折りたたみにし、タップで開く（▶/▼）。開いている列は
-    // `picked`（既定は WIP）で決め、左右のスワイプもそのまま動く。タブの切り替えはスマホ幅では
-    // 出さない。広い画面では今までどおり section の列を並べる。
+    // 狭い画面では列を details/summary の折りたたみにし、見出しのタップか Enter・Space で開け閉めする
+    // （▶/▼）。開いている列は `picked`（既定は WIP）で決め、左右のスワイプでも移る。
+    // 広い画面では section の列を並べる。
     let fold = move |ev: leptos::ev::MouseEvent| {
         ev.prevent_default();
-        picked.set(column);
+        picked.update(|open| *open = (*open != Some(column)).then_some(column));
     };
     view! {
         {move || if narrow.get() {
             view! {
                 <details
                     class="column column-fold"
-                    id=column_panel_id(column)
                     aria-label=column_label(column)
-                    prop:open=move || picked.get() == column
+                    prop:open=move || picked.get() == Some(column)
                     data-ui="column"
                     data-ui-key=column_key(column)
                 >
@@ -386,8 +308,6 @@ fn WorkColumn(
             view! {
                 <section
                     class="column"
-                    class:picked=move || picked.get() == column
-                    id=column_panel_id(column)
                     role="listitem"
                     aria-label=column_label(column)
                     data-ui="column"
@@ -897,6 +817,7 @@ fn TrackCardView(
                     <TrackProvenancePanel track=id.clone() />
                     <TrackTimeUsePanel track=id.clone() />
                         <MeasurementPanel target=MeasurementTarget::Track(TrackId(id.clone())) />
+                        {(column == Column::Idea).then(|| view! { <IdeaConsultButton shared=shared track=id.clone() /> })}
                         // 保留と見送りはつないだ Issue に書くので、Issue のない Track には出さない。
                         {(column == Column::Idea && has_issue).then(|| view! { <IdeaTriagePanel track=id.clone() held_until=held_until /> })}
                         <MoveButtons id=id column=column />

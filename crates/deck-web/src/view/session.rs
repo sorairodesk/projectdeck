@@ -33,7 +33,7 @@ use crate::view::notice_card::NoticeCard;
 use crate::view::parts::{BackLink, Chip, Notice, NoticeKind, PageHead};
 use crate::view::quote_reply::quote_button;
 use crate::view::saver::saver_signal;
-use crate::view::start_thread::StartThreadButton;
+use crate::view::start_thread::{StartThreadButton, ThreadLinks};
 use crate::view::time::{local_time, now, utc_offset_secs};
 use crate::view::trace::SessionTraceView;
 use crate::view::unread as reads;
@@ -444,21 +444,37 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         }
     });
 
-    // 新しい発言や途中経過が来たら、一番下を見ているときだけ追いかける。変更やチェックポイントを見ている
-    // 間は追わず（読んでいるものが下へ送られないように）、会話へ戻ったときに追いつく。
-    let tail = Memo::new(move |previous: Option<&(Option<u32>, Option<usize>)>| {
-        if away_from_chat.get()
-            && let Some(previous) = previous
-        {
-            return *previous;
-        }
-        shared.chat.with(|c| {
-            (
-                c.messages().last().map(|m| m.seq),
-                c.partial().map(str::len),
-            )
+    // 発言からスレッドを始めるときの、企画とチャンネル。紐づけのない会話からは始められない。
+    let channel = Memo::new(move |_| {
+        shared.snapshot.with(|s| {
+            let s = s.as_ref()?;
+            id.with_value(|id| threads::session_channel(&s.bindings, &s.tracks, id))
         })
     });
+    let links = ThreadLinks::provide(shared, move || {
+        channel.with(|c| c.as_ref().map(|(project, _)| project.clone()))
+    });
+
+    // 新しい発言や途中経過が来たら、一番下を見ているときだけ追いかける。変更やチェックポイントを見ている
+    // 間は追わず（読んでいるものが下へ送られないように）、会話へ戻ったときに追いつく。
+    let tail = Memo::new(
+        move |previous: Option<&(Option<u32>, Option<usize>, usize)>| {
+            if away_from_chat.get()
+                && let Some(previous) = previous
+            {
+                return *previous;
+            }
+            // スレッドへの入口の行が増えたときも、一番下がずれないように追いかける。
+            let links = links.count();
+            shared.chat.with(|c| {
+                (
+                    c.messages().last().map(|m| m.seq),
+                    c.partial().map(str::len),
+                    links,
+                )
+            })
+        },
+    );
     follow_bottom(tail);
 
     let loading_older = RwSignal::new(false);
@@ -492,14 +508,6 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
             loading_older.try_set(false);
         });
     };
-
-    // 発言からスレッドを始めるときの、企画とチャンネル。紐づけのない会話からは始められない。
-    let channel = Memo::new(move |_| {
-        shared.snapshot.with(|s| {
-            let s = s.as_ref()?;
-            id.with_value(|id| threads::session_channel(&s.bindings, &s.tracks, id))
-        })
-    });
 
     let messages = move || {
         shared.chat.with(|c| {
@@ -939,7 +947,7 @@ pub(super) fn Message(
                             session=session
                             channel=channel
                             seq=seq
-                            label=format!("{who}（{at}）の発言からスレッドを作る")
+                            of=format!("{who}（{at}）の発言")
                         />
                     </div>
                 }
@@ -949,18 +957,18 @@ pub(super) fn Message(
     .into_any()
 }
 
-/// この発言を起点にスレッドを始めるボタン。
+/// この発言を起点にスレッドを始めるボタンと、この発言から作ったスレッドへの入口。
 #[component]
 fn StartFrom(
     session: StoredValue<SessionId>,
     channel: Memo<Option<(ProjectId, ChannelRef)>>,
     seq: u32,
-    /// 読み上げ名（[`StartThreadButton`] の `label`）。
-    label: String,
+    /// どの発言か（[`StartThreadButton`] の `of`）。
+    of: String,
 ) -> impl IntoView {
     move || {
         channel.get().map(|(project, channel)| {
-            let label = label.clone();
+            let of = of.clone();
             let anchor = ThreadAnchor {
                 channel,
                 message: Some(MessageRef {
@@ -968,7 +976,7 @@ fn StartFrom(
                     seq,
                 }),
             };
-            view! { <StartThreadButton project=project anchor=anchor label=label /> }
+            view! { <StartThreadButton project=project anchor=anchor of=of /> }
         })
     }
 }

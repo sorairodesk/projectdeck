@@ -3,10 +3,12 @@
 //! 見出し、種類の名前、推奨の案、回答の要約は、サービスが返す `display` を描く。
 //! 「あとで見る」でスヌーズしたものは一覧から外し、下の畳んだ「あとで見る (n)」にまとめる（[`crate::snooze`]）。
 //! 開いて中身が画面に出た1件は「見た」とサービスへ知らせる（[`watch_seen`]、#237・#254）。
+//! 矢印・A・R・Enter・Esc で次々に答えられる（[`keys`]、#383）。
 //! 似た判断待ちは組にして並べ、切り替えを入れたときだけ同じ答えを組のほかへも送る（[`forward`]、#270）。
 
 mod decision_band;
 mod forward;
+mod keys;
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -24,7 +26,7 @@ use web_sys::ResizeObserver;
 
 use crate::attention_context::{Conversation, Links, conversation_of, project_of, related_threads};
 use crate::attention_merge::{self, MergeGroup};
-use crate::attention_seen::SeenGate;
+use crate::attention_seen::{DWELL_MS, SeenGate, SeenSent};
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::explained::ExplainedGate;
@@ -45,6 +47,7 @@ const MAX_CONTEXT_MEDIA: usize = 4;
 
 pub(super) use decision_band::{AttentionBudgetLine, DecisionBand};
 pub(super) use forward::answered;
+pub(super) use keys::{Keys, Move, focus_row, has_draft, press};
 
 /// カードの問い。権限の確認の題名はツール名を入れた1行なので平文のまま、ほかは Markdown で描く
 /// （コマンドをコードの囲みで書ける）。長いときは枠の中でスクロールし、下の回答の欄を押せるままにする。
@@ -278,14 +281,31 @@ pub fn AttentionPage(
             .with(|s| s.as_ref()?.attention.iter().find(|a| a.id == id).cloned())
     });
     let detail = NodeRef::<leptos::html::Div>::new();
-    watch_seen(current, chosen_by_page, detail);
+    let opened = Memo::new(move |_| current.with(|item| item.as_ref().map(|item| item.id.clone())));
+    // 正式パックの提示版を取っている間と、取れなかったときのカードには問いがないので、中身が出たことにしない。
+    watch_seen(
+        opened,
+        chosen_by_page,
+        move || detail.try_get_untracked().flatten().map(Into::into),
+        ".attention-card .attention-ask",
+    );
+    let page = NodeRef::<leptos::html::Div>::new();
+    watch_keys(PageKeys {
+        shared,
+        page,
+        detail,
+        entries,
+        current,
+        selected,
+        show_resolved,
+    });
 
     view! {
         <Show
             when=move || entries.with(Option::is_some)
             fallback=|| view! { <Loading /> }
         >
-            <div class="attention" class:focused=focused>
+            <div class="attention" class:focused=focused node_ref=page>
                 <div class="attention-list">
                     <ColumnHeading name="判断待ち" class="ses-waiting" count=count />
                     <div class="tabs">
@@ -309,6 +329,7 @@ pub fn AttentionPage(
                             "回答済み"
                         </button>
                     </div>
+                    <keys::KeyHelp />
                     {move || packets.get().map(|line| view! {
                         <p class="weak attention-packets" data-ui="attention-packets">{line}</p>
                     })}
@@ -365,51 +386,153 @@ pub fn AttentionPage(
     }
 }
 
-thread_local! {
-    /// 今開いている1件と、最近「見た」と知らせたもの。画面を行き来しても送りすぎないよう、アプリが開いて
-    /// いる間ずっと持つ。
-    static SEEN: RefCell<SeenGate> = RefCell::new(SeenGate::default());
+/// 判断待ちの画面のキーボードの操作に要るもの。
+#[derive(Clone, Copy)]
+struct PageKeys {
+    shared: Shared,
+    page: NodeRef<leptos::html::Div>,
+    detail: NodeRef<leptos::html::Div>,
+    entries: Memo<Option<Vec<Entry>>>,
+    current: Memo<Option<AttentionItem>>,
+    selected: RwSignal<Option<AttentionId>>,
+    show_resolved: RwSignal<bool>,
 }
 
-/// 右に開いた1件が画面に出たら、「見た」とサービスへ知らせる（#237・#254）。数える決まりは
-/// [`crate::attention_seen`]。送れなくても画面には何も出さず、回答とは別に送るので、回答を待たせない。
-fn watch_seen(
-    current: Memo<Option<AttentionItem>>,
-    chosen_by_page: StoredValue<Option<AttentionId>>,
-    detail: NodeRef<leptos::html::Div>,
-) {
-    let check = move || {
-        if !SEEN.with_borrow(SeenGate::waiting) {
+/// 判断待ちの画面をキーボードで回す（#383）。焦点がこの画面の中か、どこにもないとき、この画面へ来る
+/// ときに押した行き先の並びに残っているときに受ける（ほかの欄のキーは、その欄のもの）。「回答済み」を見ている間は何もしない。
+fn watch_keys(on: PageKeys) {
+    let PageKeys {
+        shared,
+        page,
+        detail,
+        entries,
+        current,
+        selected,
+        show_resolved,
+    } = on;
+    let ids = Memo::new(move |_| {
+        entries.with(|e| {
+            e.as_ref()
+                .map(|e| e.iter().map(|e| e.item.id.clone()).collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+    });
+    let last = last_place(ids, selected.read_only());
+    let handle = window_event_listener(leptos::ev::keydown, move |event| {
+        let Some(page) = page.try_get_untracked().flatten() else {
+            return;
+        };
+        let here = event
+            .target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .is_none_or(|target| {
+                page.contains(Some(&target))
+                    || matches!(target.tag_name().as_str(), "BODY" | "HTML")
+                    || target.closest(keys::NAV).ok().flatten().is_some()
+            });
+        if !here || show_resolved.get_untracked() {
             return;
         }
-        let on_screen = detail
-            .try_get_untracked()
-            .flatten()
-            .is_some_and(|detail| ask_on_screen(&detail));
-        let seen = SEEN
-            .with_borrow_mut(|gate| gate.take(browser::is_visible(), on_screen, now().unix_secs()));
+        let list = ids.get_untracked();
+        let open = selected.get_untracked();
+        let item = current.get_untracked();
+        let moved = press(
+            &event,
+            Keys {
+                root: &page,
+                ids: &list,
+                open: open.as_ref(),
+                item: item.as_ref(),
+                last: last.get_value(),
+                answer: detail.get_untracked().map(Into::into),
+                conversation: item
+                    .as_ref()
+                    .and_then(|item| conversation_href(shared, item)),
+            },
+        );
+        match moved {
+            Some(Move::Open(id)) => {
+                focus_row(&page, Some(&id));
+                selected.set(Some(id));
+            }
+            Some(Move::List) => focus_row(&page, open.as_ref()),
+            None => {}
+        }
+    });
+    on_cleanup(move || handle.remove());
+}
+
+/// 開いた1件が一覧にあった、最後の位置。答えて消えたあとも、続きの位置から次と前へ移れるように覚える。
+pub(super) fn last_place(
+    ids: Memo<Vec<AttentionId>>,
+    open: ReadSignal<Option<AttentionId>>,
+) -> StoredValue<usize> {
+    let last = StoredValue::new(0);
+    Effect::new(move |_| {
+        let at = open.with(|open| {
+            let open = open.as_ref()?;
+            ids.with(|ids| ids.iter().position(|id| id == open))
+        });
+        if let Some(at) = at {
+            last.set_value(at);
+        }
+    });
+    last
+}
+
+thread_local! {
+    /// 最近「見た」と知らせた判断待ち。画面を行き来しても送りすぎないよう、アプリが開いている間ずっと持つ。
+    static SEEN: RefCell<SeenSent> = RefCell::new(SeenSent::default());
+}
+
+/// 開いた1件（`opened`）が画面に出たら、「見た」とサービスへ知らせる（#237・#254）。数える決まりは
+/// [`crate::attention_seen`]。送れなくても画面には何も出さず、回答とは別に送るので、回答を待たせない。
+///
+/// `root` は中身の出る要素、`content` はその中で、中身が出たときだけある要素の選び方。
+pub(super) fn watch_seen(
+    opened: Memo<Option<AttentionId>>,
+    chosen_by_page: StoredValue<Option<AttentionId>>,
+    root: impl Fn() -> Option<web_sys::Element> + Copy + 'static,
+    content: &'static str,
+) {
+    let gate = StoredValue::new(SeenGate::default());
+    let check = move || {
+        if gate.try_with_value(SeenGate::waiting) != Some(true) {
+            return;
+        }
+        let on_screen = root().is_some_and(|root| content_on_screen(&root, content));
+        let visible = browser::is_visible();
+        let seen = gate
+            .try_update_value(|gate| {
+                SEEN.with_borrow_mut(|sent| {
+                    gate.take(sent, visible, on_screen, browser::now_ms() as i64)
+                })
+            })
+            .flatten();
         if let Some(id) = seen {
             spawn_local(async move {
                 if client::mark_attention_seen(&id).await.is_err() {
-                    SEEN.with_borrow_mut(|gate| gate.failed(&id));
+                    SEEN.with_borrow_mut(|sent| sent.failed(&id));
                 }
             });
         }
     };
-    // 中身が書き直されただけ（同じ判断待ち）では、開き直したことにしない。
-    let opened = Memo::new(move |_| current.with(|item| item.as_ref().map(|item| item.id.clone())));
+    // `opened` は ID だけなので、中身が書き直されただけでは開き直したことにならない。
     Effect::new(move |_| {
         let id = opened.get();
         let by_page = chosen_by_page
             .try_update_value(|chosen| chosen.take_if(|chosen| Some(&*chosen) == id.as_ref()))
             .flatten()
             .is_some();
-        SEEN.with_borrow_mut(|gate| gate.open(id, !by_page));
-        // 中身が描かれてから確かめる。
-        request_animation_frame(check);
+        gate.update_value(|gate| gate.open(id, !by_page, browser::now_ms() as i64));
+        // 通り過ぎただけでないと分かってから確かめる。
+        spawn_local(async move {
+            client::sleep(DWELL_MS as i32 + 1).await;
+            check();
+        });
     });
     let touched = move || {
-        SEEN.with_borrow_mut(SeenGate::touched);
+        gate.try_update_value(SeenGate::touched);
         check();
     };
     let moved = window_event_listener(leptos::ev::pointermove, move |_| touched());
@@ -417,19 +540,23 @@ fn watch_seen(
     let typed = window_event_listener(leptos::ev::keydown, move |_| touched());
     let scrolled = window_event_listener(leptos::ev::scroll, move |_| check());
     let shown = window_event_listener(leptos::ev::visibilitychange, move |_| check());
-    // 操作がなくても中身が替わるとき：正式パックの提示版が届いた、「回答済み」から戻した。欄の高さで気づく。
+    // 操作がなくても中身が替わるとき：正式パックの提示版が届いた、「回答済み」から戻した。高さで気づく。
     let on_resize = Closure::<dyn FnMut()>::new(check);
     let observer = ResizeObserver::new(on_resize.as_ref().unchecked_ref()).ok();
     let watch = StoredValue::new_local(observer.map(|observer| (observer, on_resize)));
     Effect::new(move |_| {
-        let Some(detail) = detail.get() else {
-            return;
-        };
-        watch.with_value(|watch| {
-            if let Some((observer, _)) = watch {
-                observer.disconnect();
-                observer.observe(&detail);
-            }
+        // 開いた1件が替わると要素も替わることがある（右の欄）ので、見張り直す。描かれてから探す。
+        opened.track();
+        request_animation_frame(move || {
+            let Some(root) = root() else {
+                return;
+            };
+            watch.try_with_value(|watch| {
+                if let Some((observer, _)) = watch {
+                    observer.disconnect();
+                    observer.observe(&root);
+                }
+            });
         });
     });
     on_cleanup(move || {
@@ -443,14 +570,12 @@ fn watch_seen(
         typed.remove();
         scrolled.remove();
         shown.remove();
-        SEEN.with_borrow_mut(|gate| gate.open(None, false));
     });
 }
 
-/// 右に開いた判断待ちの問いの頭が、画面の中に出ているか。正式パックの提示版を取っている間と、取れなかった
-/// ときのカードには問いがないので、中身が出たことにしない。狭い画面では、下のタブに隠れる分を除く。
-fn ask_on_screen(detail: &web_sys::Element) -> bool {
-    let Ok(Some(ask)) = detail.query_selector(".attention-card .attention-ask") else {
+/// 開いた判断待ちの中身の頭が、画面の中に出ているか。狭い画面では、下のタブに隠れる分を除く。
+fn content_on_screen(root: &web_sys::Element, content: &str) -> bool {
+    let Ok(Some(content)) = root.query_selector(content) else {
         return false;
     };
     let height = window()
@@ -465,7 +590,7 @@ fn ask_on_screen(detail: &web_sys::Element) -> bool {
         .map(|bar| bar.get_bounding_client_rect())
         .filter(|bar| bar.height() > 0.0)
         .map_or(height, |bar| bar.top().min(height));
-    let rect = ask.get_bounding_client_rect();
+    let rect = content.get_bounding_client_rect();
     rect.height() > 0.0 && rect.bottom() > 0.0 && rect.top() + ASK_HEAD_PX <= bottom
 }
 
@@ -1045,21 +1170,34 @@ fn live_card(item: AttentionItem, ungated: bool) -> impl IntoView {
     }
 }
 
-/// 判断待ちを読む手がかり：会話と作業への行き先と、同じセッションや Track のスレッドの画像と動画。
-#[component]
-fn AttentionContext(shared: Shared, item: AttentionItem) -> impl IntoView {
-    let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
-    // 元の会話へ。続きを読んで書けるところ（セッションの画面か bot の画面）へ行く。
-    let conversation = shared.snapshot.with_untracked(|s| {
+/// 判断待ちの元の会話。状態をまだ取っていなければ `None`。
+fn conversation(shared: Shared, item: &AttentionItem) -> Option<Conversation> {
+    shared.snapshot.with_untracked(|s| {
         let s = s.as_ref()?;
         let coordinator = item.session.as_ref().is_some_and(|id| {
             s.sessions
                 .iter()
                 .any(|x| &x.id == id && x.role == Some(SessionRole::Coordinator))
         });
-        Some(conversation_of(&Links::of(s), &item, coordinator))
-    });
-    let session = match conversation {
+        Some(conversation_of(&Links::of(s), item, coordinator))
+    })
+}
+
+/// 判断待ちの元の会話の行き先。つながる会話がなければ `None`。
+pub(super) fn conversation_href(shared: Shared, item: &AttentionItem) -> Option<String> {
+    match conversation(shared, item)? {
+        Conversation::Session(session) => Some(route::session_href(&session)),
+        Conversation::Bot(project) => Some(route::dot_href(&project)),
+        Conversation::None => None,
+    }
+}
+
+/// 判断待ちを読む手がかり：会話と作業への行き先と、同じセッションや Track のスレッドの画像と動画。
+#[component]
+fn AttentionContext(shared: Shared, item: AttentionItem) -> impl IntoView {
+    let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
+    // 元の会話へ。続きを読んで書けるところ（セッションの画面か bot の画面）へ行く。
+    let session = match conversation(shared, &item) {
         Some(Conversation::Session(session)) => view! {
             <a class="button" href=route::session_href(&session)>"会話を開く（続きを書けます）"</a>
         }

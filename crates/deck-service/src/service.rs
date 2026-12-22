@@ -37,11 +37,12 @@ mod attachments;
 mod attention;
 mod attention_digest;
 mod attention_seen;
+mod attention_stale;
 mod attention_stats;
 mod attention_timeout;
 mod calibration;
 pub(crate) use attention_digest::PushPlan;
-pub(crate) use attention_timeout::ask_timeout_properties;
+pub(crate) use attention_timeout::{SUPERSEDED_REASON, ask_timeout_properties};
 mod board_sync;
 mod budget_policy;
 mod clarify;
@@ -119,6 +120,7 @@ mod measurement;
 mod pressure;
 mod pressure_access;
 mod pressure_policy;
+mod preview;
 mod projects;
 mod reports;
 mod restart_permission;
@@ -140,6 +142,7 @@ mod time_use;
 mod todo_notice;
 mod traces;
 mod track_order;
+mod track_places;
 mod tracks;
 mod ui_pick;
 mod vault;
@@ -412,6 +415,8 @@ pub struct Service {
     pub(crate) mcp_calls: crate::mcp_calls::McpCalls,
     /// Deck の側が使う MCP サーバーの一覧（`crate::mcp_servers`、#88）。
     pub(crate) mcp_servers: crate::mcp_servers::McpServers,
+    /// このサービスが始めたプレビュー（`preview.rs`、#102）。
+    previews: preview::Previews,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
     block_reads: Arc<tokio::sync::Semaphore>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
@@ -951,6 +956,7 @@ impl Service {
             mcp_servers: crate::mcp_servers::McpServers::open(
                 data_dir.join(crate::mcp_servers::MCP_SERVERS_FILE),
             ),
+            previews: Default::default(),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
                 sessions::CONCURRENT_BLOCK_READS,
@@ -1642,6 +1648,7 @@ impl Service {
         let resumable: Vec<SessionId> =
             held.into_iter().filter(|id| !queued.contains(id)).collect();
         self.keep_resumable(&resumable);
+        self.stop_previews();
     }
 
     // ---- 書き込み ----

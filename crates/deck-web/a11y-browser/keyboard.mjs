@@ -1,4 +1,5 @@
 // キーボードだけで、判断・似た判断待ち・スレッドへの返信・看板を最後まで通せるかを確かめる（#220、#718）。
+// 判断待ちのキー（#383）と、判断待ちを開いたときの「見た」（#237・#254、ここだけマウスも使う）も見る。
 // 同じ流れで、焦点が移るたびに読み上げで聞こえるもの（役割・名前・状態）を記録し、読み上げで通せるかも見る。
 //
 // 使い方: node keyboard.mjs <deck-web の出力先> <API のオリジン>
@@ -43,6 +44,12 @@ const DECISION = { id: "sample-att-2", ask: "並べ替えの既定", option: "�
 /// 似た判断待ちの組（#718）。PAIR.from に答え、切り替えで PAIR.to にも同じ答えを送る。選択肢の並びは2件で
 /// 逆なので、送る答えは選択肢の文で突き合わせ直される（attention_merge.rs の forwarded）。
 const PAIR = { from: "sample-att-3", to: "sample-att-4", option: "発送のとき" };
+/// 見本の判断待ち。
+const SAMPLES = ["sample-att-1", "sample-att-2", "sample-att-3", "sample-att-4"];
+/// キーで回す判断待ち：推す案のあるもの、推す案も選択肢もなくセッションの会話があるもの、権限の確認に見せかけるもの。
+const KEYED = { recommended: "sample-att-3", option: "注文の直後", plain: "sample-att-1", permission: "sample-att-4" };
+/// 右の欄が並ぶ画面（セッションの会話）。
+const SESSION = "5a3e1c20-0000-4000-8000-000000000012";
 const BOARD_PROJECT = "shop";
 const REPLY_TEXT = "キーボードだけで書いた返信";
 
@@ -254,6 +261,243 @@ async function clues(page, writes) {
   return [`書き込み: ${writes.join(", ") || "なし"}`, ...notes.map((n) => `知らせ: ${n.slice(0, 120)}`)].join(" / ");
 }
 
+/// 送った要求のうち、id の判断待ちへの name（seen・answer）の数。
+function countCalls(writes, name, id) {
+  return writes.filter((w) => w.includes(`/v2/attention/${id}/${name}`)).length;
+}
+
+const rowOf = (id) => `[data-ui="attention-item"][data-ui-key="${id}"]`;
+
+/// 見た（#237・#254）：開いて中身が出たときだけ、1回送るか。
+async function seenOnce({ desktop, mobile, fresh }, base, gaps) {
+  const { page, cdp, errors, writes } = await open(desktop, base, "#/attention", '[data-ui="attention-item"]');
+  const flow = new Flow("見た", page, cdp, gaps);
+  const expect = async (label, list, id, want) => {
+    await new Promise((r) => setTimeout(r, 700));
+    const got = id ? countCalls(list, "seen", id) : list.filter((w) => w.includes("/seen")).length;
+    if (!flow.step(label, got === want, `${got} 回（望み ${want} 回）`)) flow.gap("not-applied", label, list.join(", "));
+  };
+  await expect("開いただけで操作がなければ送らない", writes, "", 0);
+  const auto = await page.getAttribute('[data-ui="attention-item"][aria-pressed="true"]', "data-ui-key");
+  await page.mouse.move(600, 500);
+  await page.mouse.move(610, 510);
+  await expect("操作したら、開いている先頭の1件を送る", writes, auto, 1);
+  await expect("一覧に並んだだけのものは送らない", writes, "", 1);
+  const [first, second, third] = SAMPLES.filter((id) => id !== auto);
+  await page.click(rowOf(first));
+  await expect("押して開いた1件を送る", writes, first, 1);
+  await page.click(rowOf(second));
+  await page.click(rowOf(first));
+  await expect("開き直しても、すぐには送らない", writes, first, 1);
+  await page.evaluate(() => Object.defineProperty(document, "hidden", { configurable: true, get: () => true }));
+  await page.click(rowOf(third));
+  await expect("裏のタブでは送らない", writes, third, 0);
+  await page.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+  });
+  await expect("前に戻ったら送る", writes, third, 1);
+  if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
+  await page.close();
+
+  // 右の欄：行を開くと送る。欄は幅 1440 以上でだけ出る。
+  const wide = await fresh({ width: 1600, height: 900 });
+  const side = await open(wide, base, `#/sessions/${SESSION}`, '[data-ui="side-rail-ask"]');
+  await expect("右の欄に並んだだけでは送らない", side.writes, "", 0);
+  await side.page.click(`[data-ui="side-rail-ask"][data-ui-key="${first}"]`);
+  await expect("右の欄で開いた1件を送る", side.writes, first, 1);
+  // 右の欄の中では、判断待ちの画面と同じキーで移れる（#383）。
+  const openAsks = () => side.page.$$eval('[data-ui="side-rail-ask"][aria-expanded="true"]', (rows) => rows.map((row) => row.getAttribute("data-ui-key")));
+  const asks = await side.page.$$eval('[data-ui="side-rail-ask"]', (rows) => rows.map((row) => row.getAttribute("data-ui-key")));
+  const key = asks.indexOf(first) + 1 < asks.length ? "ArrowDown" : "ArrowUp";
+  const next = asks[asks.indexOf(first) + (key === "ArrowDown" ? 1 : -1)];
+  await side.page.keyboard.press(key);
+  await expect("右の欄で矢印で移った1件を送る", side.writes, next, 1);
+  const moved = (await openAsks()).join(",");
+  if (!flow.step("右の欄で、矢印で隣の1件だけを開く", moved === next, moved)) flow.gap("not-applied", "右の欄の矢印");
+  await side.page.keyboard.press("Escape");
+  const asked = asks.find((id) => id === KEYED.recommended);
+  if (asked) {
+    await side.page.click(`[data-ui="side-rail-ask"][data-ui-key="${asked}"]`);
+    await side.page.keyboard.press("a");
+    await side.page.waitForSelector(".side-rail .answer-hold");
+    await side.page.waitForTimeout(200);
+    await side.page.keyboard.press("Enter");
+    await side.page.waitForTimeout(200);
+    const at = await side.page.evaluate(() => document.activeElement?.getAttribute("data-ui-key") ?? "");
+    const undone = (await side.page.$(".side-rail .answer-hold")) === null;
+    if (!flow.step("右の欄で、A を取り消すと行へ戻る", undone && at === asked, at)) flow.gap("not-applied", "右の欄の A と取り消し");
+    await side.page.keyboard.press("Escape");
+  }
+  if (!flow.step("右の欄で、Esc で閉じる", (await openAsks()).length === 0)) flow.gap("not-applied", "右の欄の Esc");
+  await wide.close();
+
+  // 狭い画面：中身は一覧の下に出る。そこまで送ってから数える。
+  const small = await open(mobile, base, "#/attention", '[data-ui="attention-item"]');
+  await small.page.mouse.move(200, 300);
+  await small.page.mouse.move(210, 310);
+  await expect("狭い画面で、中身が画面の下にある間は送らない", small.writes, "", 0);
+  await small.page.evaluate(() => document.querySelector(".attention-detail .attention-ask").scrollIntoView());
+  await expect("狭い画面で、中身まで動かしたら送る", small.writes, "", 1);
+  await small.page.close();
+
+  // 正式パック：提示版が届くまでと、取れなかったときは、問いを読めていない。
+  const context = await fresh();
+  let enrolled = false;
+  await patchAttention(context, SAMPLES[0], (item) => ({ ...item, display: { ...item.display, explained: true } }));
+  await context.route("**/presentation", async (route) => {
+    await new Promise((r) => setTimeout(r, 1500));
+    await route.fulfill(
+      enrolled
+        ? { status: 409, json: { kind: "conflict", message: "decision_not_enrolled: 見本" } }
+        : { status: 500, json: { kind: "internal", message: "失敗の見本" } },
+    );
+  });
+  const pack = await open(context, base, `#/attention/${SAMPLES[0]}`, ".attention-detail .notice-error");
+  await pack.page.mouse.move(600, 500);
+  await expect("提示版を取れなかった間は送らない", pack.writes, SAMPLES[0], 0);
+  enrolled = true;
+  await pack.page.click(".attention-detail .attention-card button");
+  await expect("提示版を取り直している間は送らない", pack.writes, SAMPLES[0], 0);
+  await pack.page.waitForSelector(".attention-detail .attention-card .attention-ask");
+  await expect("中身が出たら送る", pack.writes, SAMPLES[0], 1);
+  await context.close();
+  return flow;
+}
+
+/// 画面に届く状態のうち、id の判断待ちだけを書き換える（見本のサーバーのデータは変えない）。
+async function patchAttention(context, id, change) {
+  await context.route("**/v2/state**", async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    body.attention = (body.attention ?? []).map((item) => (item.id === id ? change(item) : item));
+    await route.fulfill({ response, json: body });
+  });
+}
+
+/// 判断のキー（#383）：矢印で移り、A で推す案、R で理由の欄、Enter で会話、Esc で一覧へ。
+async function decisionKeys({ fresh }, base, api, gaps) {
+  const context = await fresh();
+  // 1件を権限の確認に見せかける（見本のサーバーは、CLI のない権限の確認を起動のときに閉じる）。
+  await patchAttention(context, KEYED.permission, (item) => ({
+    ...item,
+    kind: "permission",
+    options: ["許可", "拒否"],
+    recommended: 0,
+    permission: { request_id: "sample-request", tool_name: "Bash", input_preview: "ls" },
+    display: { ...item.display, one_tap: true },
+  }));
+  const { page, cdp, errors, writes } = await open(context, base, "#/attention", '[data-ui="attention-item"]');
+  const flow = new Flow("判断のキー", page, cdp, gaps);
+  const say = (label, ok, note = "") => {
+    if (!flow.step(label, ok, note)) flow.gap("not-applied", label, note);
+    return ok;
+  };
+  const opened = () => page.evaluate(() => document.querySelector('.attention-items [data-ui="attention-item"][aria-pressed="true"]')?.getAttribute("data-ui-key") ?? "");
+  const order = await page.$$eval('[data-ui="attention-item"]', (rows) => rows.map((row) => row.getAttribute("data-ui-key")));
+  const answers = () => writes.filter((w) => w.includes("/answer")).length;
+  const held = () => page.$(".attention-detail .answer-hold");
+  /// 矢印で id まで移る。
+  const goTo = async (id) => {
+    for (let i = 0; i < order.length; i += 1) await flow.press("ArrowUp");
+    for (let i = 0; i < order.indexOf(id); i += 1) await flow.press("ArrowDown");
+    return (await opened()) === id;
+  };
+
+  /// 入力欄の中ではキーが効かないので、Shift+Tab で欄の外へ出る。
+  const leaveField = () => flow.tabTo("欄の外", (i) => i.tag !== "textarea" && i.tag !== "input", { back: true });
+
+  // 左の欄のリンクから入ると、焦点はそのリンクに残る。そのままでもキーが効く。
+  await page.click('.deck-nav a[href="#/ideas"]');
+  await page.click('.deck-nav a[href="#/attention"]');
+  await page.waitForSelector('[data-ui="attention-item"][aria-pressed="true"]');
+  await flow.press("ArrowDown");
+  let now = await flow.now();
+  say("↓ で次を開き、その行へ焦点が移る", (await opened()) === order[1] && now?.key === order[1], short(now));
+  await flow.press("ArrowLeft");
+  say("← で前へ戻る", (await opened()) === order[0]);
+  await flow.press("ArrowUp");
+  say("先頭で ↑ を押しても先頭のまま", (await opened()) === order[0]);
+  for (let i = 0; i <= order.length; i += 1) await flow.press("ArrowRight");
+  say("→ で最後まで移って止まる", (await opened()) === order.at(-1));
+
+  if (say("推す案のある判断を開く", await goTo(KEYED.recommended))) {
+    await flow.press("Control+a");
+    await flow.press("Shift+A");
+    say("修飾キーと一緒の A は効かない", !(await held()));
+    await flow.press("a");
+    const text = (await (await held())?.innerText()) ?? "";
+    say("A で推す案を選び、取り消せる間に入る", text.includes(KEYED.option), text.replace(/\s+/g, " "));
+    now = await flow.now();
+    say("「取り消す」へ焦点が移る", now?.name === "取り消す", short(now));
+    await flow.press("Enter");
+    now = await flow.now();
+    say("取り消せて、その行へ焦点が戻る", !(await held()) && now?.key === KEYED.recommended, short(now));
+    // 開いていない行に焦点があるときは、開いている1件に答えない。
+    const other = await flow.tabTo("開いていない行", (i) => i.ownUi === "attention-item" && i.key !== KEYED.recommended);
+    if (other) {
+      await flow.press("a");
+      say("開いていない行に焦点があると A は効かない", !(await held()));
+    }
+    // コマンドパレットの後ろの判断待ちには答えない（焦点が欄から落ちていても）。
+    await goTo(KEYED.recommended);
+    await page.keyboard.press("Control+k");
+    await page.waitForSelector(".palette");
+    await page.evaluate(() => document.activeElement?.blur());
+    await page.keyboard.press("a");
+    await page.waitForTimeout(300);
+    say("コマンドパレットが出ている間は A が効かない", !(await held()));
+    await page.keyboard.press("Control+k");
+    await page.waitForSelector(".palette", { state: "detached" });
+  }
+  if (say("推す案のない問いを開く", await goTo(KEYED.plain))) {
+    await flow.press("a");
+    say("推す案のない問いでは A が効かない", !(await held()));
+    const box = await flow.tabTo("文章の欄", (i) => i.tag === "textarea" && i.name.includes("文章で答える"));
+    if (box) {
+      await page.keyboard.type("arA");
+      await flow.press("ArrowUp");
+      const value = await page.evaluate(() => document.activeElement?.value ?? "");
+      say("入力欄の中では、ただの文字になる", value === "arA" && (await opened()) === KEYED.plain, value);
+      await leaveField();
+      await flow.press("ArrowDown");
+      await flow.press("ArrowUp");
+      await flow.press("ArrowUp");
+      const kept = await page.inputValue('.attention-detail textarea[aria-label="文章で答える"]');
+      say("書きかけの答えがある間は、矢印で移らない", (await opened()) === KEYED.plain && kept === "arA", kept);
+      await page.fill('.attention-detail textarea[aria-label="文章で答える"]', "");
+    }
+  }
+  await leaveField();
+  if (say("権限の確認を開く", await goTo(KEYED.permission))) {
+    await flow.press("a");
+    await new Promise((r) => setTimeout(r, 5_000));
+    say("権限の確認では A が効かない", !(await held()) && answers() === 0, writes.join(", "));
+    now = await flow.press("r");
+    const value = await page.evaluate(() => document.activeElement?.value ?? "");
+    say("R で拒否の理由の欄へ移り、文字は入らない", now?.name === "拒否する理由" && value === "", short(now));
+    say("R では送らない", answers() === 0);
+    await page.keyboard.type("x");
+    now = await flow.press("Tab");
+    say("理由の欄から Tab で「拒否」へ移る（「許可」ではない）", now?.name === "拒否", short(now));
+    await page.fill('.attention-detail textarea[aria-label="拒否する理由"]', "");
+  }
+  await leaveField();
+  if (say("会話のある判断を開く", await goTo(KEYED.plain))) {
+    // 焦点を中身のボタンへ移してから、Esc で行へ戻る。
+    await flow.tabTo("中身のボタン", (i) => i.role === "button" && i.name.includes("取り下げ"));
+    now = await flow.press("Escape");
+    say("Esc で一覧の行へ戻る", now?.key === KEYED.plain && now?.ownUi === "attention-item", short(now));
+    await flow.press("Enter");
+    const hash = await page.evaluate(() => location.hash);
+    say("Enter で元の会話を開く", hash.startsWith("#/sessions/"), hash);
+  }
+  say("キーを試す間に答えを送っていない", answers() === 0, writes.join(", "));
+  if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
+  await context.close();
+  return flow;
+}
+
 /// 判断：判断待ちの一覧から1件を開き、肢を1つ選んで答え、見本のサーバーに届いたかを見る。
 async function decision(context, base, api, gaps) {
   const { page, cdp, errors, writes } = await open(context, base, "#/attention", '[data-ui="attention-item"]');
@@ -285,6 +529,12 @@ async function decision(context, base, api, gaps) {
       }
       if (!flow.step("答えが見本のサーバーに届く", delivered, delivered ? "" : await clues(page, writes))) {
         flow.gap("not-delivered", "答え");
+      }
+      if (delivered) {
+        // 次の判断待ちを自動で開かない（#383）。次が権限の確認だったときの二度押しを防ぐ。
+        await until(3_000, async () => (await page.$(`[data-ui="attention-item"][data-ui-key="${DECISION.id}"]`)) === null);
+        const opened = await page.$('.attention-items [aria-pressed="true"]');
+        if (!flow.step("答えたあと、次の判断待ちを自動で開かない", opened === null)) flow.gap("not-applied", "答えたあと、次の判断待ちを自動で開かない");
       }
       const last = await flow.now();
       if (!last) flow.gap("focus-lost", "答えたあと", `押した直後の焦点: ${short(after)}`);
@@ -423,8 +673,8 @@ async function threadReply(context, base, api, gaps) {
   return flow;
 }
 
-/// 看板：列とカードを Tab で移り、カードの畳んだ欄を Enter で開いて閉じる。狭い画面では、列の
-/// 切り替え（タブの並び）を矢印で移る。
+/// 看板：列とカードを Tab で移り、カードの畳んだ欄を Enter で開いて閉じる。狭い画面では、列ごとの
+/// 折りたたみ（details／summary）の見出しに Tab で届き、Enter・Space で開け閉めして、中のカードへ移る。
 async function board(contexts, base, gaps) {
   const { desktop, mobile } = contexts;
   const { page, cdp, errors } = await open(desktop, base, `#/projects/${BOARD_PROJECT}`, '[data-ui="work-card"]');
@@ -451,24 +701,48 @@ async function board(contexts, base, gaps) {
   if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
   await page.close();
 
-  // 狭い画面：列はタブの並びで1つずつ出す。タブの並びは矢印で移るのが決まりの形（WAI-ARIA の tabs）。
-  const narrow = await open(mobile, base, `#/projects/${BOARD_PROJECT}`, '[data-ui="column-switch"]');
+  // 狭い画面：列は1つずつ開く折りたたみ。開いたときは WIP が開いていて、手前の Todo は畳まれている。
+  const narrow = await open(mobile, base, `#/projects/${BOARD_PROJECT}`, 'details[data-ui="column"] > summary');
   const small = new Flow("看板（狭い画面）", narrow.page, narrow.cdp, gaps);
-  const tab = await small.tabTo("列の切り替え", (i) => i.role === "tab");
-  if (tab) {
-    small.step("列の切り替えに入る", true, short(tab));
-    const moved = await small.press("ArrowRight");
-    const arrow = !!moved && moved.role === "tab" && moved.name !== tab.name;
-    if (!small.step("矢印で隣の列へ移る", arrow, short(moved))) {
-      small.gap("not-applied", "列の切り替え（矢印）", "→ で隣のタブへ焦点が移らない");
-      // 矢印が効かなくても、Tab で隣へ移って先を確かめる。
-      await small.tabTo("隣の列（Tab）", (i) => i.role === "tab" && i.name !== tab.name, { max: 3 });
+  const isHead = (i) => i.tag === "summary" && i.card === "" && i.column !== "";
+  // 列が開いているか。画面（open）と読み上げ（expanded）の両方がそろっているときだけ、そのとおりと見る。
+  const shows = async (column, want) => {
+    const dom = await narrow.page.evaluate(
+      (key) => document.querySelector(`details[data-ui="column"][data-ui-key="${key}"]`)?.open ?? null,
+      column,
+    );
+    const now = await small.now();
+    return dom === want && !!now && isHead(now) && now.column === column && now.states.expanded === String(want);
+  };
+  const toggle = async (head, key, want) => {
+    const info = await small.press(key);
+    const ok = await until(2_000, () => shows(head.column, want));
+    const label = `${key} で列を${want ? "開く" : "畳む"}`;
+    if (!small.step(label, ok, `${head.column} ${short(info)}`)) small.gap("not-applied", label);
+    return ok;
+  };
+  const head = await small.tabTo("畳まれた列の見出し", (i) => isHead(i) && i.states.expanded === "false");
+  if (head) {
+    small.step("畳まれた列の見出しに入る", true, `${head.column} ${short(head)}`);
+    await toggle(head, "Enter", true);
+    const card = await small.tabTo("開いた列のカード", (i) => i.card !== "" && i.column === head.column, { max: 5 });
+    if (card) small.step("開いた列のカードへ移る", true, `${card.column} ${short(card)}`);
+    const back = await small.tabTo("列の見出しへ戻る", (i) => isHead(i) && i.column === head.column, { back: true, max: 5 });
+    if (back) {
+      small.step("Shift+Tab で列の見出しへ戻る", true, short(back));
+      await toggle(head, "Space", false);
+      // 畳んだ列のカードには止まらず、次の列の見出しへ進む。
+      const next = await small.press("Tab");
+      const skipped = !!next && isHead(next) && next.column !== head.column;
+      if (!small.step("畳んだ列を飛ばして次の見出しへ移る", skipped, `${next?.column ?? ""} ${short(next)}`)) {
+        small.gap("unreachable", "次の列の見出し", "畳んだ列の次の Tab が、次の列の見出しに止まらない");
+      }
+      if (skipped) {
+        await toggle(next, "Space", true);
+        const other = await small.tabTo("別の列のカード", (i) => i.card !== "" && i.column === next.column, { max: 5 });
+        if (other) small.step("別の列のカードへ移る", true, `${other.column} ${short(other)}`);
+      }
     }
-    const now = await small.press("Enter");
-    const selected = await narrow.page.evaluate(() => document.activeElement?.getAttribute("aria-selected"));
-    if (!small.step("Enter で列を出す", selected === "true", short(now))) small.gap("not-applied", "列の切り替え（Enter）");
-    const card = await small.tabTo("出した列のカード", (i) => i.card !== "");
-    if (card) small.step("出した列のカードへ移る", true, `${card.column} ${short(card)}`);
   }
   if (narrow.errors.length) small.step("ページのエラーがない", false, narrow.errors.join(" / "));
   await narrow.page.close();
@@ -546,8 +820,12 @@ async function main() {
   try {
     const desktop = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce", colorScheme: "dark" });
     const mobile = await browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: "reduce", colorScheme: "dark" });
+    // 前の流れの保存（localStorage の状態など）を持たない、新しいブラウザの場。
+    const fresh = (viewport = { width: 1280, height: 900 }) => browser.newContext({ viewport, reducedMotion: "reduce", colorScheme: "dark" });
     // 流れごとに失敗を閉じ込める（1つが投げても、ほかの流れは確かめる）。
     const runs = [
+      ["見た", () => seenOnce({ desktop, mobile, fresh }, base, gaps)],
+      ["判断のキー", () => decisionKeys({ fresh }, base, api, gaps)],
       ["判断", () => decision(desktop, base, api, gaps)],
       ["似た判断待ち", () => similarDecisions(desktop, base, api, gaps)],
       ["スレッド返信", () => threadReply(desktop, base, api, gaps)],

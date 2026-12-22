@@ -1,7 +1,7 @@
 //! Claude のモデルごとの単価（#526）。使った量を金額の目安にするのに使う。
 //!
 //! 組み込みの表は Anthropic の公開価格（<https://platform.claude.com/docs/en/about-claude/pricing>、
-//! 2026-12-13 に読んだもの）。設定の隣の `claude-prices.json` で、モデルごとに上書き・追加できる。
+//! 2026-12-22 に読んだもの）。設定の隣の `claude-prices.json` で、モデルごとに上書き・追加できる。
 //!
 //! - 単価は「1トークンあたりの 10億分の1ドル」で持つ。100万トークンあたり $0.01 も整数で表せる。
 //! - キャッシュの書き込みは5分と1時間で単価が違う。記録が分けていなければ5分として数える（ccusage と同じ）。
@@ -74,8 +74,10 @@ pub fn builtin() -> Vec<(&'static str, ModelPrice)> {
     let fable_5_2 = rates(8_000, 10_000, 16_000, 200, 40_000);
     let fable_5_1 = rates(10_000, 12_500, 20_000, 250, 50_000);
     let fable_5 = rates(10_000, 12_500, 20_000, 1_000, 50_000);
+    let opus_5_5 = rates(4_000, 5_000, 8_000, 200, 20_000);
     let opus_5 = rates(5_000, 6_250, 10_000, 500, 25_000);
     let opus_4 = rates(15_000, 18_750, 30_000, 1_500, 75_000);
+    let sonnet_5_5 = rates(2_000, 2_500, 4_000, 100, 10_000);
     let sonnet_4 = rates(3_000, 3_750, 6_000, 300, 15_000);
     let fast = |price: ModelPrice, input: i64, output: i64| ModelPrice {
         fast: Some((input, output)),
@@ -88,14 +90,8 @@ pub fn builtin() -> Vec<(&'static str, ModelPrice)> {
         ("claude-mythos-5-1", plain(fable_5_1)),
         ("claude-fable-5", plain(fable_5)),
         ("claude-mythos-5", plain(fable_5)),
-        (
-            "claude-opus-5-5",
-            fast(
-                plain(rates(4_000, 5_000, 8_000, 200, 20_000)),
-                8_000,
-                40_000,
-            ),
-        ),
+        ("claude-opus-5-6", fast(plain(opus_5_5), 8_000, 40_000)),
+        ("claude-opus-5-5", fast(plain(opus_5_5), 8_000, 40_000)),
         ("claude-opus-5", fast(plain(opus_5), 10_000, 50_000)),
         ("claude-opus-4-8", plain(opus_5)),
         ("claude-opus-4-7", plain(opus_5)),
@@ -103,10 +99,8 @@ pub fn builtin() -> Vec<(&'static str, ModelPrice)> {
         ("claude-opus-4-5", plain(opus_5)),
         ("claude-opus-4-1", plain(opus_4)),
         ("claude-opus-4", plain(opus_4)),
-        (
-            "claude-sonnet-5-5",
-            plain(rates(2_000, 2_500, 4_000, 100, 10_000)),
-        ),
+        ("claude-sonnet-5-6", plain(sonnet_5_5)),
+        ("claude-sonnet-5-5", plain(sonnet_5_5)),
         (
             "claude-sonnet-5",
             plain(rates(2_000, 2_500, 4_000, 200, 10_000)),
@@ -341,6 +335,40 @@ mod tests {
             Some(50_000_500 + 2_500_000_000)
         );
         assert_eq!(table.cost_nano_usd("claude-unknown-1", &usage), None);
+    }
+
+    /// `opus` と `sonnet` の別名がいま指す版（<https://code.claude.com/docs/en/model-config>）の単価。
+    /// 前の版の `claude-opus-5` などには当てない（単価が違う）。
+    #[test]
+    fn prices_the_versions_the_aliases_point_to() {
+        let table = PriceTable::default();
+        // 入力 100万・5分の書き込み 100万・1時間の書き込み 100万・読み 100万・出力 100万。
+        let usage = Billable {
+            input: 1_000_000,
+            output: 1_000_000,
+            cache_write_1h: 1_000_000,
+            cache_write: 2_000_000,
+            cache_read: 1_000_000,
+            fast: false,
+        };
+        // Opus 5.6：$4 + $5 + $8 + $0.2 + $20。
+        assert_eq!(
+            table.cost_nano_usd("claude-opus-5-6", &usage),
+            Some(37_200_000_000)
+        );
+        assert_eq!(
+            table.find("claude-opus-5-6[1m]"),
+            table.find("claude-opus-5-6")
+        );
+        assert_eq!(
+            table.find("claude-opus-5-6").unwrap().fast,
+            Some((8_000, 40_000))
+        );
+        // Sonnet 5.6：$2 + $2.5 + $4 + $0.1 + $10。
+        assert_eq!(
+            table.cost_nano_usd("claude-sonnet-5-6", &usage),
+            Some(18_600_000_000)
+        );
     }
 
     #[test]

@@ -432,6 +432,18 @@ impl Service {
     }
 }
 
+/// 新しく付ける優先度を確かめる。前の版が保存先を読めなくなる値（[`Priority::WRITABLE`] にない）は断る。
+pub(super) fn check_priority(priority: Option<Priority>) -> Result<(), ApiError> {
+    match priority.filter(|p| !p.is_writable()) {
+        Some(refused) => Err(invalid(format!(
+            "優先度 p{}（{}）はこの版ではまだ付けられない（p1〜p3 を使う）",
+            refused.value(),
+            refused.label()
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub(super) fn new_track(
     inner: &Inner,
     request: &CreateTrackRequest,
@@ -439,6 +451,7 @@ pub(super) fn new_track(
 ) -> Result<Change, ApiError> {
     let title = track_title(&request.title)?;
     stored_project(inner, &request.project)?;
+    check_priority(request.priority)?;
     if let Some(model) = &request.model {
         check_model(model).map_err(invalid)?;
     }
@@ -500,6 +513,10 @@ pub(super) fn updated_track(
     }
     if let Some(column) = request.column {
         track.column = column;
+    }
+    // 今の値と同じなら、付け直しではないので通す。
+    if request.priority != before.priority {
+        check_priority(request.priority)?;
     }
     if request.priority.is_some() || request.clear_priority {
         track.priority = request.priority;

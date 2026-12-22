@@ -5901,7 +5901,7 @@ public struct PrDetail: Codable, Sendable, Equatable, Hashable {
 public enum PrReviewState: String, Codable, Sendable, Equatable, Hashable {
 	/// 独立したレビュー担当が読んでいる（読めなかったときの読み直し待ちも含む）。
 	case reviewing
-	/// レビュー担当が通さなかった。直す点は `review` にある。新しい push で読み直す。
+	/// レビュー担当が通さなかった。直す点は `review` にある。新しい push か、題・本文の直しで読み直す。
 	case declined
 	/// レビューを通した。決まり（`hold` ラベル、前の Track、本文の `前: #123`、二重）で、今キューに
 	/// 入れてよいかを確かめている。
@@ -5936,10 +5936,13 @@ public struct PrReview: Codable, Sendable, Equatable, Hashable {
 	public let entry: MergeQueueEntryId?
 	/// 最後の動き（読めなかった理由など）。画面にそのまま出す1行。
 	public let message: String?
+	/// 読んだ題と本文の指紋。差し戻しのあと、題か本文だけを直した PR を読み直すのに使う（#786）。
+	/// この欄を足す前の版の記録では省く。
+	public let text_print: String?
 	public let started_at: Date
 	public let updated_at: Date
 
-	public init(id: PrReviewId, project: ProjectId, pr: GitHubItem, title: String, url: String, base: String, head_sha: String, state: PrReviewState, review: String?, judgment: String?, entry: MergeQueueEntryId?, message: String?, started_at: Date, updated_at: Date) {
+	public init(id: PrReviewId, project: ProjectId, pr: GitHubItem, title: String, url: String, base: String, head_sha: String, state: PrReviewState, review: String?, judgment: String?, entry: MergeQueueEntryId?, message: String?, text_print: String?, started_at: Date, updated_at: Date) {
 		self.id = id
 		self.project = project
 		self.pr = pr
@@ -5952,6 +5955,7 @@ public struct PrReview: Codable, Sendable, Equatable, Hashable {
 		self.judgment = judgment
 		self.entry = entry
 		self.message = message
+		self.text_print = text_print
 		self.started_at = started_at
 		self.updated_at = updated_at
 	}
