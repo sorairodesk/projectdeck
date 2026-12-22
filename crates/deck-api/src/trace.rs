@@ -17,6 +17,8 @@
 //! 今は Web 版だけが使うので、型は Swift に書き出さず（typeshare なし）、ルートも [`crate::Route`] に
 //! 入れない。パスは [`trace_paths`] に置く。Swift のアプリで使うときに、typeshare と `Route` に移す。
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -174,6 +176,14 @@ impl TraceSpan {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TraceList {
     pub spans: Vec<TraceSpan>,
+    /// LLM の呼び出しごとの金額の目安（スパンの ID から、100万分の1ドル、#98）。読むときに、記録の
+    /// モデルとトークン数を API の単価に直した額で、サブスクリプションで払う額ではない。
+    ///
+    /// 単価の分からないモデルの呼び出しは入らない（0 ではない）。欄そのものがなければ、金額を計算して
+    /// いない：前の版のサービスか、セッションをまたぐ [`trace_paths::SPANS`]（スパンの ID はセッションの
+    /// 中でだけ一意なので、入れない）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_cost_micro_usd: Option<BTreeMap<String, i64>>,
 }
 
 /// [`trace_paths::session`] の問い合わせ。
@@ -284,5 +294,22 @@ mod tests {
         assert_eq!(query.kind, Some(SpanKind::Tool));
         assert_eq!(query.status, Some(SpanStatus::Running));
         assert_eq!(query.project, None);
+    }
+
+    /// 金額の欄は省ける。前の版の応答（欄なし）も読め、ないときは書き出さない。
+    #[test]
+    fn a_trace_list_without_costs_still_reads() {
+        let old: TraceList = serde_json::from_str(r#"{"spans":[]}"#).unwrap();
+        assert_eq!(old, TraceList::default());
+        assert_eq!(old.llm_cost_micro_usd, None);
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"spans":[]}"#);
+
+        let list = TraceList {
+            spans: Vec::new(),
+            llm_cost_micro_usd: Some(BTreeMap::from([("llm:msg_1".into(), 90_000)])),
+        };
+        let value = serde_json::to_value(&list).unwrap();
+        assert_eq!(value["llm_cost_micro_usd"]["llm:msg_1"], 90_000);
+        assert_eq!(serde_json::from_value::<TraceList>(value).unwrap(), list);
     }
 }

@@ -1323,3 +1323,67 @@ pub fn card_of(state: &StateSnapshot, issue: u32) -> TrackCard {
         .unwrap_or_else(|| panic!("#{issue} の Track がない"))
         .clone()
 }
+
+/// bot を止める（#773）。引き渡しのない停止で、停止済みまで進むかは見ない。
+pub fn pause_bot(h: &Harness) {
+    let mut command = bot_command(h, BotOperation::Pause);
+    command.handoff_mode = Some(BotHandoffMode::Without);
+    run_bot_command(h, command);
+    assert!(!h.service.bot_running());
+}
+
+/// 止めた bot を動かす。停止済みなら再開し、停止の途中なら停止を取り消す（残った項目は、範囲つきの保護になる）。
+pub fn resume_bot(h: &Harness) {
+    h.service.bot_drive().unwrap();
+    let status = h.service.bot_status().unwrap();
+    let mut command = bot_command(
+        h,
+        if status.phase == BotPhase::Paused {
+            BotOperation::Resume
+        } else {
+            BotOperation::CancelPause
+        },
+    );
+    command.confirm = true;
+    command.stop_generation = Some(status.generation);
+    run_bot_command(h, command);
+    assert!(h.service.bot_running());
+}
+
+fn run_bot_command(h: &Harness, command: BotControlCommand) {
+    h.service
+        .bot_command(
+            &deck_service::BotActor::Owner("deck".into()),
+            "web",
+            command,
+        )
+        .unwrap();
+}
+
+fn bot_command(h: &Harness, op: BotOperation) -> BotControlCommand {
+    let revision = h.service.bot_status().unwrap().revision;
+    BotControlCommand {
+        op,
+        request_id: format!("bot-{revision}"),
+        expected_revision: revision,
+        stop_generation: None,
+        reason: None,
+        note: None,
+        handoff_mode: None,
+        scopes: Vec::new(),
+        handoff_id: None,
+        operation_id: None,
+        hold_id: None,
+        execution_id: None,
+        execution_generation: None,
+        run_id: None,
+        run_attempt: None,
+        approval_id: None,
+        approval_kind: None,
+        evidence_ref: None,
+        link: None,
+        confirm: false,
+        grant_operation: None,
+        subject: None,
+    }
+}

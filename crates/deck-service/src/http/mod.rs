@@ -37,7 +37,9 @@ use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Pr
 
 use crate::limits::{BodyError, JSON_BODY_MAX, announced_length, read_limited, shown_limit};
 use crate::media::{Format, too_large};
-use crate::service::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, media_error, url_origin};
+use crate::service::{
+    HeldWorkColumns, NOTE_ISSUE_NO_TARGET, hide_delivery_error, media_error, url_origin,
+};
 use crate::{Intervals, Service, Subscription, view, web};
 
 mod attention;
@@ -48,10 +50,12 @@ mod decision_explanation;
 mod devices;
 mod dot;
 mod export;
+mod icon_suggest;
 mod ideas;
 mod mcp_scopes;
 mod measurement;
 mod merge_queue;
+mod preview;
 mod projects;
 mod reports;
 mod run_tally;
@@ -61,6 +65,7 @@ mod settings;
 mod state;
 mod threads;
 mod time_use;
+mod track_places;
 mod track_provenance;
 mod tracks;
 mod ui_pick;
@@ -179,6 +184,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(search_log::routes())
         .merge(measurement::routes())
         .merge(export::routes())
+        .merge(icon_suggest::routes())
         .merge(decision_explanation::routes())
         .merge(mcp_usage_routes())
         .merge(mcp_scopes::routes())
@@ -187,6 +193,8 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(run_tally::routes())
         .merge(calibration_stats::routes())
         .merge(track_provenance::routes())
+        .merge(preview::routes())
+        .merge(track_places::routes())
         .merge(perf_routes())
         .merge(drain_routes())
         .merge(auth::routes())

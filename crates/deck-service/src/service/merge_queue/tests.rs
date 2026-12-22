@@ -1325,6 +1325,7 @@ fn a_review_left_unfinished_by_a_restart_is_read_again() {
             judgment: None,
             entry: None,
             message: None,
+            text_print: None,
             started_at: now,
             updated_at: now,
         })
@@ -2474,3 +2475,5 @@ fn a_pause_just_before_auto_add_puts_no_label_and_makes_no_entry() {
 
 /// 定期の処理の書き込みと外部発行台帳（#773）。
 mod ledger;
+/// 題か本文だけを直した差し戻しの読み直し（#786）。
+mod reread;

@@ -5,7 +5,7 @@
 //!   引き継ぎは数えない）。誰の判断か（モデル・指示の版・足した AI の構成、`reviewer`）と、通したか、
 //!   当たった項目（`kind`）、再現があったか、理由、読んだ差分の指紋（`diff`）を残す。
 //! - 結果（`"type": "outcome"`）：
-//!   - 差し戻した PR の次の head の判断が出たとき、差分の指紋が変わっていれば `adopted`（直した）、
+//!   - 差し戻した PR の次の判断（次の head か、題・本文だけを直した同じ head）が出たとき、差分の指紋が変わっていれば `adopted`（直した）、
 //!     同じなら `rejected`（差分は変えず、本文などで押し返した）。どちらか分からなければ書かない。
 //!   - 差し戻しのまま PR が開いている一覧から消えたら `pr_closed`（閉じたか、レビューの外で merge
 //!     された）。
@@ -101,7 +101,6 @@ pub(crate) enum FindingLine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Open {
     review: String,
-    head: String,
     diff: Option<String>,
 }
 
@@ -152,7 +151,6 @@ impl ReviewFindings {
                 review,
                 repo,
                 pr,
-                head,
                 pass,
                 diff,
                 ..
@@ -167,7 +165,6 @@ impl ReviewFindings {
                             key,
                             Open {
                                 review: review.clone(),
-                                head: head.clone(),
                                 diff: diff.clone(),
                             },
                         );
@@ -306,7 +303,7 @@ impl Service {
             .get(&(repo.clone(), pr))
             .cloned();
         if let Some(open) = open
-            && open.head != review.head_sha
+            && open.review != review.id.0
             && let (Some(before), Some(after)) = (&open.diff, judged.diff)
         {
             let outcome = match before.as_str() == after {

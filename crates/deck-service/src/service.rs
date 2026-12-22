@@ -39,11 +39,12 @@ mod attachments;
 mod attention;
 mod attention_digest;
 mod attention_seen;
+mod attention_stale;
 mod attention_stats;
 mod attention_timeout;
 mod calibration;
 pub(crate) use attention_digest::PushPlan;
-pub(crate) use attention_timeout::ask_timeout_properties;
+pub(crate) use attention_timeout::{SUPERSEDED_REASON, ask_timeout_properties};
 mod board_sync;
 mod bot_control;
 mod budget_policy;
@@ -83,6 +84,7 @@ pub use drain::{DRAIN_MAX_SECS, DRAIN_PATH};
 pub(crate) use sessions::{BlockAttachment, BlockReply, append_launch, gh_env_for};
 mod export;
 mod fix_loop;
+mod icon_suggest;
 mod ideas;
 mod integrity_watch;
 mod lane_drift;
@@ -100,6 +102,7 @@ pub use fix_loop::{
     CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks, MAX_MINUTES_RANGE,
     MAX_ROUNDS_RANGE,
 };
+pub use icon_suggest::{IconSuggest, RepoAbout};
 pub use merge_queue::{
     Deployer, MergeQueue, QueueRepo, RunningRelease, SecondReview, SystemDeployer,
 };
@@ -124,6 +127,7 @@ mod measurement;
 mod pressure;
 mod pressure_access;
 mod pressure_policy;
+mod preview;
 mod projects;
 mod reports;
 mod restart_permission;
@@ -145,10 +149,13 @@ mod time_use;
 mod todo_notice;
 mod traces;
 mod track_order;
+mod track_places;
 mod tracks;
 mod ui_pick;
 mod vault;
 mod weekly_review;
+mod work_column;
+pub(crate) use work_column::{HeldWorkColumns, WorkColumns};
 mod work_prs;
 mod worktree_hooks;
 
@@ -305,6 +312,8 @@ pub struct Service {
     tailscale_identity: std::sync::OnceLock<crate::auth::TailscaleIdentity>,
     /// 画像と版の食い違いを防ぐため、書き込みと削除は `inner` のロックを持ったまま行う。
     icons: IconStore,
+    /// アイコンの提案（`icon_suggest.rs`、#169）。設定しなければ、提案は断る。
+    icon_suggest: std::sync::OnceLock<icon_suggest::IconSuggest>,
     /// 企画の GitHub Projects。dot の `gh` のアカウントを決めるのにも使う。
     pub(crate) boards: HashMap<ProjectId, BoardRef>,
     live: broadcast::Sender<Arc<EventEnvelope>>,
@@ -414,6 +423,8 @@ pub struct Service {
     pub(crate) mcp_servers: crate::mcp_servers::McpServers,
     /// Deck 内 bot の一時停止（#773）の実行時の覚えと口。
     pub(crate) bot: bot_control::BotRuntime,
+    /// このサービスが始めたプレビュー（`preview.rs`、#102）。
+    previews: preview::Previews,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
     block_reads: Arc<tokio::sync::Semaphore>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
@@ -868,6 +879,7 @@ impl Service {
             api_token: std::sync::OnceLock::new(),
             tailscale_identity: std::sync::OnceLock::new(),
             icons: deps.icons,
+            icon_suggest: std::sync::OnceLock::new(),
             boards: deps.boards,
             live: broadcast::channel(LIVE_BUFFER).0,
             rev: AtomicI64::new(rev.0),
@@ -953,6 +965,7 @@ impl Service {
             mcp_servers: crate::mcp_servers::McpServers::open(
                 data_dir.join(crate::mcp_servers::MCP_SERVERS_FILE),
             ),
+            previews: Default::default(),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
             bot: Default::default(),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
@@ -1659,6 +1672,7 @@ impl Service {
         let resumable: Vec<SessionId> =
             held.into_iter().filter(|id| !queued.contains(id)).collect();
         self.keep_resumable(&resumable);
+        self.stop_previews();
     }
 
     // ---- 書き込み ----

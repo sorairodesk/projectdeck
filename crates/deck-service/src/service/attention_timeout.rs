@@ -135,7 +135,7 @@ pub(crate) const PERMISSION_TIMEOUT_MESSAGE: &str = "Deck: 10分たっても利�
 pub(super) const TIMEOUT_CANCEL_REASON: &str = "期限までに利用者の答えがなかったので、Deck が取り下げました。この判断が要る手順はやめてください。";
 
 /// 前提が変わって失効させた判断待ちの取り下げの理由。
-pub(super) const SUPERSEDED_REASON: &str = "前提が変わったので失効させました。";
+pub(crate) const SUPERSEDED_REASON: &str = "前提が変わったので失効させました。";
 
 /// 期限の何秒前に知らせるか（2時間）。
 pub(super) const REMIND_BEFORE_SECS: i64 = 2 * 60 * 60;

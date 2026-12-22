@@ -39,6 +39,15 @@ fn previous_process_alive(pid: u32, id: &SessionId) -> bool {
         .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(id.0.as_str()))
 }
 
+/// 終わったセッションへの送信を断る誤り。
+pub(super) fn ended_session() -> ApiError {
+    conflict(
+        "このセッションは終わっていて再開できない。Track の作業なら start_track_session で新しい\
+         セッションを始める",
+    )
+    .with_hint(ApiErrorHint::NewSession)
+}
+
 impl Service {
     /// `id` が前の実行のもの（`Unknown`）で、この実行のプロセスが持っていなければ、`--resume` で
     /// 起こし直す。それ以外のときは何もしない。`runtime` のロックを持ったまま呼ぶ。
@@ -57,11 +66,7 @@ impl Service {
         // 終わったセッションは起こせない。送っても「Deck が持つセッションでない」と断られるだけなので、
         // 次にすることが分かる文で断る。
         if is_ended(session.state) {
-            return Err(conflict(
-                "このセッションは終わっていて再開できない。Track の作業なら start_track_session で新しい\
-                 セッションを始める",
-            )
-            .with_hint(ApiErrorHint::NewSession));
+            return Err(ended_session());
         }
         if session.state != SessionState::Unknown {
             return Ok(());

@@ -1,6 +1,6 @@
 //! スレッド1件。起点の発言、投稿（古い順）、会話の順に並べる。
 
-use deck_api::{ProjectId, ThreadId};
+use deck_api::{ChannelRef, ProjectId, ThreadId};
 use leptos::prelude::*;
 
 use crate::client;
@@ -8,6 +8,7 @@ use crate::route;
 use crate::sync::Shared;
 use crate::threads;
 use crate::unread;
+use crate::view::idea_consult::IdeaConsultHead;
 use crate::view::load::load;
 use crate::view::parts::{BackLink, Loading, Notice, NoticeKind, PageHead};
 use crate::view::post::PostView;
@@ -55,6 +56,13 @@ pub fn ThreadPageView(shared: Shared, thread: ThreadId) -> impl IntoView {
             threads::channel_label(&channel, tracks)
         })
     };
+    // Track のチャンネルのスレッドなら、その Track。カードへ戻る道と、Idea の判断を上に出す（#166）。
+    let track = Memo::new(move |_| {
+        data.with(|page| match &page.as_ref()?.anchor.channel {
+            ChannelRef::Track(id) => Some((page.as_ref()?.project.clone(), id.clone())),
+            ChannelRef::Project(_) => None,
+        })
+    });
     // 起点の発言。発言があるのに本文がなければ、記録を読めなかったことを出す。
     let origin = Memo::new(move |_| {
         data.with(|page| {
@@ -136,6 +144,11 @@ pub fn ThreadPageView(shared: Shared, thread: ThreadId) -> impl IntoView {
                     .then(|| view! { <Loading /> })
             }}
             {move || channel().map(|label| view! { <p class="meta">{label}" のスレッド"</p> })}
+            {move || {
+                track
+                    .get()
+                    .map(|(project, track)| view! { <IdeaConsultHead shared=shared project=project track=track /> })
+            }}
             <div class="posts">
                 {move || {
                     origin

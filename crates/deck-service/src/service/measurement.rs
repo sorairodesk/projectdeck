@@ -8,6 +8,8 @@
 //! Idea から作った Issue が Track に入ったら、Idea の契約を Track に写す（#205④b、
 //! [`Service::carry_idea_contracts`]）。決めた時刻は写した時刻にする（写す前の候補の結果を数えないため）。
 //! 写したことはファイルに残し、一度写したら、Idea の契約が変わっても、Track の契約を外しても写し直さない。
+//!
+//! 候補ごとの結果は別のファイルに残す（[`results`]）。
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +21,8 @@ use deck_api::{
 use serde::{Deserialize, Serialize};
 
 use super::{Service, internal, invalid, lock, not_found};
+
+mod results;
 
 /// 保存するファイルの名前（データのフォルダの中）。
 pub(super) const MEASUREMENT_FILE: &str = "measurement-contracts.json";
@@ -47,6 +51,8 @@ pub(super) struct Measurements {
     file: PathBuf,
     items: Vec<AttachedMeasurement>,
     carried: Vec<Carried>,
+    /// 候補ごとの結果。契約を読んで判定を付けるところから残すまでを、同じロックの中で済ませる。
+    results: results::Results,
     /// 読めなかった理由。あれば書き込みを断る。
     broken: Option<String>,
 }
@@ -72,6 +78,7 @@ impl Measurements {
             );
         }
         Self {
+            results: results::Results::open(file.with_file_name(results::MEASUREMENT_RESULTS_FILE)),
             file,
             items: read.items,
             carried: read.carried,

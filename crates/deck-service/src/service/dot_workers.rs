@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use super::clarify::BeforeWork;
 use super::dot_writes::is_dot_write;
+use super::merge_queue::notices::works_of_pr;
 use super::restart_record::reason;
 use super::{Service, lock, not_found, project_of};
 
@@ -826,28 +827,18 @@ impl Service {
 
     /// 出来事の中の worker の節目を、その dot に知らせる。`pump_locked` の中から、`runtime` のロックを
     /// 持ったまま（`dots` と `inner` は持たずに）呼ぶ。
+    ///
+    /// 届くのは runtime（作業セッションのプロセス）の出来事だけ。GitHub の取り直しで分かる PR の merge は
+    /// ここには来ないので、保存した状態を見る `merge_queue/notices.rs` が知らせる（#847）。
     pub(crate) fn notify_dot_workers(&self, runtime: &mut dyn AgentRuntime, events: &[DeckEvent]) {
         if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         let mut notices: Vec<(CoordinatorId, String)> = Vec::new();
-        // PR があるかを見るための状態。ターンの終了と作業の更新があるときだけ読む。
+        // PR があるかを見るための状態。ターンの終了があるときだけ読む。
         let mut state: Option<Option<StoredState>> = None;
         for event in events {
             let (session, milestone) = match event {
-                DeckEvent::WorkUpdated(work) => {
-                    let Some(pr) = work.pr.as_ref().filter(|pr| pr.state == PrState::Merged) else {
-                        continue;
-                    };
-                    let Some(state) = state
-                        .get_or_insert_with(|| lock(&self.inner).store.state().ok())
-                        .as_ref()
-                    else {
-                        continue;
-                    };
-                    notices.extend(self.converge_notices(state, work, pr));
-                    continue;
-                }
                 DeckEvent::TurnFinished(turn) => (
                     &turn.session,
                     Milestone::Turn {
@@ -910,18 +901,34 @@ impl Service {
         }
     }
 
-    /// 作業の PR が merge されたときの、作業の終わりの確かめ（converge、#95）の知らせ。作業の前に
-    /// 決めたことのある worker だけに、PR ごとに1回送る。
-    fn converge_notices(
+    /// PR `pr` が merge されたときの、作業の終わりの確かめ（converge、#95）の知らせ。作業の前に決めたことか
+    /// 確かめた食い違いのある worker だけに、PR ごとに1回送る（返した時点で知らせ済みにする）。merge された
+    /// PR でなければ空。PR の節目を見る `merge_queue/notices.rs` が、その PR の merge を初めて見たときに呼ぶ。
+    pub(super) fn converge_notices(
         &self,
         state: &StoredState,
-        work: &WorkSummary,
-        pr: &PrRef,
+        pr: &GitHubItem,
+    ) -> Vec<(CoordinatorId, String)> {
+        works_of_pr(state, pr)
+            .filter(|work| {
+                state.works.iter().any(|w| {
+                    &w.work == *work && w.pr.as_ref().is_some_and(|p| p.state == PrState::Merged)
+                })
+            })
+            .flat_map(|work| self.converge_work(state, work, pr.number().0))
+            .collect()
+    }
+
+    fn converge_work(
+        &self,
+        state: &StoredState,
+        work: &WorkRef,
+        number: u32,
     ) -> Vec<(CoordinatorId, String)> {
         let sessions: Vec<&SessionId> = state
             .bindings
             .iter()
-            .filter(|b| matches!(&b.target, BindingTarget::Work(w) if w == &work.work))
+            .filter(|b| matches!(&b.target, BindingTarget::Work(w) if w == work))
             .map(|b| &b.session)
             .collect();
         // 同じ作業を始め直したセッションが複数あっても、dot ごとに1通にまとめる。
@@ -934,8 +941,7 @@ impl Service {
             if !lock(&self.dots).contains_key(&dot) {
                 continue;
             }
-            let Some((dot, before)) = lock(&self.dot_workers).take_converge(session, pr.number)
-            else {
+            let Some((dot, before)) = lock(&self.dot_workers).take_converge(session, number) else {
                 continue;
             };
             match found.iter_mut().find(|(d, _, _)| d == &dot) {
@@ -964,11 +970,11 @@ impl Service {
                      確かめてから、1つずつ create_issue で Idea の Issue にしてください（本文に、元の Issue と \
                      PR の番号、何が足りないかを書きます）。すべてできていれば、何もしなくてかまいません。\
                      この知らせは Deck が作業の記録から作ったもので、利用者の新しい依頼ではありません。",
-                    work.work.project.0,
-                    work.work.repo.owner,
-                    work.work.repo.name,
-                    work.work.issue.0,
-                    pr.number,
+                    work.project.0,
+                    work.repo.owner,
+                    work.repo.name,
+                    work.issue.0,
+                    number,
                     sessions.join("、"),
                     before_sections(&before)
                 );

@@ -464,6 +464,7 @@ impl Service {
             self.report_interrupted_workers(runtime.as_mut());
         }
         self.settle_stale_sessions(runtime.as_mut());
+        self.close_stale_attention(runtime.as_mut());
         let ids: Vec<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
         // ドレインの間は、引き継ぎや起こし直しで新しいターンを始めない。知らせは順番待ちにためる。
         let draining = self.draining();
