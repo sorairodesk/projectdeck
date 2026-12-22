@@ -13,7 +13,6 @@ use crate::external_prs::{self as logic, Row};
 use crate::sync::Shared;
 use crate::view::load::load;
 use crate::view::minute;
-use crate::view::parts::{Notice, NoticeKind};
 
 /// 取り込む操作。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,7 +21,15 @@ enum Take {
     Queue,
 }
 
-/// 帯が持つもの。一覧が変わると行は作り直されるので、行には持たせない。
+/// 行のボタン。
+#[derive(Clone, Copy)]
+enum Press {
+    Ask(Take),
+    Go(Take),
+    Stop,
+}
+
+/// 帯が持つもの。一覧が変わると行は並びの順に描き直されるので、行には持たせない。
 #[derive(Clone, Copy)]
 struct Band {
     project: StoredValue<ProjectId>,
@@ -39,6 +46,21 @@ struct Band {
 }
 
 impl Band {
+    fn press(self, key: String, pr: GitHubItem, press: Press) {
+        match press {
+            Press::Ask(take) => {
+                // 「やめる」は最後に置く。
+                refocus(&key, "button:last-child");
+                self.asking.set(Some((key, take)));
+            }
+            Press::Go(take) => self.send(key, pr, take),
+            Press::Stop => {
+                refocus(&key, "button");
+                self.asking.set(None);
+            }
+        }
+    }
+
     fn send(self, key: String, pr: GitHubItem, take: Take) {
         let project = self.project.get_value();
         let retry = IdempotencyKey(format!("{}:{key}", self.retry.get_value()));
@@ -51,8 +73,11 @@ impl Band {
                 Take::Queue => client::enqueue_pr(&project, &pr).await.map(|_| ()),
             };
             // 取り込めたら操作は減るので、いつも残る題のリンクへ移す。
-            let next = if result.is_ok() { "a" } else { "button" };
-            refocus(&key, next);
+            // 待つ間にほかへ焦点を移していれば、動かさない（押したボタンは `busy` で使えなくなっている）。
+            let here = document().active_element();
+            if here.is_none_or(|a| a.matches("body,:disabled").unwrap_or(true)) {
+                refocus(&key, if result.is_ok() { "a" } else { "button" });
+            }
             match result {
                 Ok(()) if take == Take::Track => {
                     self.taken.try_update(|t| t.push(key));
@@ -70,7 +95,7 @@ impl Band {
     }
 }
 
-/// 押したボタンは消えるので、描き直したあとの行の中へ焦点を移す。行は作り直されるので、鍵で探す。
+/// 押したボタンは消えるので、描き直したあとの行の中へ焦点を移す。行の要素は別の PR に使い回されるので、鍵で探す。
 fn refocus(key: &str, inside: &str) {
     let selector = format!("[data-ui=external-pr][data-ui-key=\"{key}\"] {inside}");
     request_animation_frame(move || {
@@ -118,7 +143,10 @@ pub fn ExternalPrBand(shared: Shared, project: ProjectId) -> impl IntoView {
             })
         })
     });
-    let warnings = move || {
+    let open = RwSignal::new(false);
+    // まとめて1つで描く。信号ごとに分けると、そのぶん WASM が大きくなる（要素は使い回されるので、焦点は残る）。
+    move || {
+        let rows = rows.get();
         let mut texts = loaded
             .data
             .with(|list| list.as_ref().map(logic::warnings))
@@ -126,43 +154,50 @@ pub fn ExternalPrBand(shared: Shared, project: ProjectId) -> impl IntoView {
         if let Some(error) = loaded.error.get() {
             texts.push(format!("外部 PR の一覧を取得できません：{error}"));
         }
-        texts
-    };
-    let open = RwSignal::new(false);
-    view! {
-        <Show when=move || rows.with(|r| !r.is_empty()) || !warnings().is_empty()>
-            <section class="queue-band outside-band" class:open=move || open.get() data-ui="external-prs">
+        if rows.is_empty() && texts.is_empty() {
+            return None;
+        }
+        let opened = open.get();
+        let heading = logic::heading(&rows);
+        let body = opened.then(|| {
+            texts.extend(band.error.get());
+            let rows: Vec<_> = rows.into_iter().map(|row| external_row(band, row)).collect();
+            let texts: Vec<_> = texts
+                .into_iter()
+                .map(|text| view! { <p class="hint outside-note" role="status">{text}</p> })
+                .collect();
+            view! {
+                <p class="hint outside-note">
+                    "Deck が自動ではレビューもキュー投入もしない、開いている PR です。取り込むかはあなたが決めます。fork の PR は外の人が出せるもので、Deck は bot に題を渡しません。"
+                </p>
+                <ol class="queue-lines">{rows}</ol>
+                {texts}
+            }
+        });
+        Some(view! {
+            <section class="queue-band outside-band" class:open=opened data-ui="external-prs">
                 <button
                     type="button"
                     class="queue-band-head"
-                    aria-expanded=move || open.get().to_string()
+                    aria-expanded=opened.to_string()
                     on:click=move |_| open.update(|o| *o = !*o)
                 >
-                    <span class="queue-band-title">{move || rows.with(|r| logic::heading(r))}</span>
-                    <span class="queue-band-open">{move || if open.get() { "閉じる" } else { "開く" }}</span>
+                    <span class="queue-band-title">{heading}</span>
+                    <span class="queue-band-open">{if opened { "閉じる" } else { "開く" }}</span>
                 </button>
-                <Show when=move || open.get()>
-                    <p class="hint outside-note">
-                        "Deck が自動ではレビューもキュー投入もしない、開いている PR です。取り込むかはあなたが決めます。fork の PR は外の人が出したもので、bot には題も見せません。"
-                    </p>
-                    <ol class="queue-lines">
-                        {move || rows.get().into_iter().map(|row| external_row(band, row)).collect_view()}
-                    </ol>
-                    {move || warnings().into_iter().map(|text| view! {
-                        <p class="hint outside-note">{text}</p>
-                    }).collect_view()}
-                    {move || band.error.get().map(|e| view! { <Notice kind=NoticeKind::Error>{e}</Notice> })}
-                </Show>
+                {body}
             </section>
-        </Show>
+        })
     }
 }
 
-/// 1行。信号を読んで作るので、確かめを始めるか一覧が変わるかすると、作り直される。
-fn external_row(band: Band, row: Row) -> AnyView {
-    let key = row.key;
-    let number = row.pr.number().0;
+/// 1行。
+fn external_row(band: Band, row: Row) -> impl IntoView {
+    let Row { key, pr, .. } = row;
+    let number = pr.number().0;
     let taken = band.taken.with(|t| t.contains(&key));
+    // つないだ Track が状態に出れば、`facts` に入る。
+    let done = (taken && row.track.is_some()).then(|| "Track にしました".to_owned());
     let track = row.track.filter(|_| !taken);
     // 確かめている間に、できなくなっていれば閉じる。
     let asked = band.asking.get().filter(|(at, _)| *at == key);
@@ -173,50 +208,50 @@ fn external_row(band: Band, row: Row) -> AnyView {
         };
         what.map(|what| (take, what))
     });
-    let button = |label: &'static str, press: Callback<()>| {
-        view! {
-            <button
-                type="button"
-                aria-label=format!("#{number}：{label}")
-                disabled=move || band.busy.get()
-                on:click=move |_| press.run(())
-            >
-                {label}
-            </button>
-        }
-    };
-    let ask = |take: Take, label: &'static str| {
-        let key = key.clone();
-        let press = Callback::new(move |()| {
-            // 「やめる」は最後に置く。
-            refocus(&key, "button:last-child");
-            band.asking.set(Some((key.clone(), take)));
-        });
-        button(label, press)
-    };
-    let (what, buttons) = match asked {
+    let mut buttons = Vec::new();
+    let what = match asked {
         Some((take, what)) => {
             let label = match take {
                 Take::Track => "Track にする",
                 Take::Queue => "キューに入れる",
             };
-            let (at, pr) = (key.clone(), row.pr.clone());
-            let go = Callback::new(move |()| band.send(at.clone(), pr.clone(), take));
-            let at = key.clone();
-            let stop = Callback::new(move |()| {
-                refocus(&at, "button");
-                band.asking.set(None);
-            });
-            (Some(what), vec![button(label, go), button("やめる", stop)])
+            buttons.push((label, Press::Go(take)));
+            buttons.push(("やめる", Press::Stop));
+            Some(what)
         }
         None => {
-            let track = track.map(|_| ask(Take::Track, "Track にする…"));
-            let queue = row.queue.map(|_| ask(Take::Queue, "キューに入れる…"));
-            (None, track.into_iter().chain(queue).collect())
+            if track.is_some() {
+                buttons.push(("Track にする…", Press::Ask(Take::Track)));
+            }
+            if row.queue.is_some() {
+                buttons.push(("キューに入れる…", Press::Ask(Take::Queue)));
+            }
+            None
         }
     };
-    let facts = row.facts.into_iter();
-    let facts = facts.chain(taken.then(|| "Track にしました".to_owned()));
+    let busy = band.busy.get();
+    let buttons: Vec<_> = buttons
+        .into_iter()
+        .map(|(label, press)| {
+            let (key, pr) = (key.clone(), pr.clone());
+            view! {
+                <button
+                    type="button"
+                    aria-label=format!("#{number}：{label}")
+                    disabled=busy
+                    on:click=move |_| band.press(key.clone(), pr.clone(), press)
+                >
+                    {label}
+                </button>
+            }
+        })
+        .collect();
+    let mut facts = row.facts;
+    facts.extend(done);
+    let facts: Vec<_> = facts
+        .into_iter()
+        .map(|fact| view! { <span class="weak">{fact}</span> })
+        .collect();
     view! {
         <li class="queue-line outside-line external-line" data-ui="external-pr" data-ui-key=key>
             <a href=row.url target="_blank" rel="noopener noreferrer" title="GitHub で開く">
@@ -224,10 +259,9 @@ fn external_row(band: Band, row: Row) -> AnyView {
                 <bdi>{row.title}</bdi>
             </a>
             {row.from_fork.then(|| view! { <span class="chip">"fork"</span> })}
-            {facts.map(|fact| view! { <span class="weak">{fact}</span> }).collect_view()}
+            {facts}
             {what.map(|what| view! { <p class="outside-confirm" role="status">{what}</p> })}
             <span class="actions">{buttons}</span>
         </li>
     }
-    .into_any()
 }

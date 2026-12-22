@@ -72,7 +72,7 @@ fn row(found: &ExternalPrRepo, pr: &ExternalPr, state: &StateSnapshot) -> Row {
     // 「はい」で起きること。題は入れない。
     let track = linked.is_none().then(|| {
         let then = match pr.from_fork {
-            true => "bot に見えるのは番号だけです。つないでもキューには入りません。merge は、中身を確かめて GitHub で行います。",
+            true => "Deck が bot に渡すのは番号だけです。つないでもキューには入りません。merge は、中身を確かめて GitHub で行います。",
             false => "つないだだけではキューに入らず、その Track を採用するまで自動の流れにも入りません。",
         };
         format!("Idea に Track「{}」を作り、#{number} をつなぎます（GitHub Projects への書き込みが有効なら、そこにも載ります）。{then}", track_title(&item))
