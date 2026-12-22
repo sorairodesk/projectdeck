@@ -21,16 +21,13 @@ use deck_store::{CoordinatorRecord, StoredState};
 use super::is_cloud_ask;
 use super::mcp_scopes::is_mcp_scope_ask;
 use super::oauth::is_connect_ask;
-use crate::service::attention_timeout::after;
+use crate::service::attention_timeout::undoable_after;
 use crate::service::dot_writes::DotWrite;
 use crate::service::{
     budget_policy, calibration, claude_account, fix_loop, harness, integrity_watch, is_dot_ask,
     is_dot_go, is_dot_write, is_promote, overlap_watch, overnight_decide, restart_permission,
     stall_watch, worktree_hooks,
 };
-
-/// 夜の終わりのあと、利用者が気づいて戻すのに残す時間（3時間、#844）。
-const UNDO_AFTER_NIGHT_SECS: i64 = 3 * 60 * 60;
 
 /// 利用者の画面の外で、だれが答えるか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,12 +39,12 @@ pub(in crate::service) enum By {
 }
 
 impl By {
-    /// 期限つきで戻せる判断が、いつまで戻せれば「戻せる」とするか。夜は、利用者が起きてから戻せるように、
-    /// 夜の終わりの3時間後まで戻せるものに限る。
-    fn undoable_at(self, now: Timestamp) -> Option<Timestamp> {
+    /// 「戻せる」と印の付いた判断を、答えたあとに本当に戻せるか。窓口では利用者がたった今決めているので、
+    /// 今戻せればよい。夜は、利用者が起きてから余裕をもって戻せるもの（[`undoable_after`]）に限る。
+    fn can_undo(self, plan: &ReversalPlan, now: Timestamp) -> bool {
         match self {
-            By::Gateway => Some(now),
-            By::Overnight { ends } => after(ends.max(now), UNDO_AFTER_NIGHT_SECS),
+            By::Gateway => plan.gaps(now).is_empty(),
+            By::Overnight { ends } => undoable_after(plan, ends.max(now)),
         }
     }
 }
@@ -117,13 +114,7 @@ pub(in crate::service) fn refusal(
         }
         return match (&item.reversal, item.risk) {
             // 戻せる期限を過ぎたものも、もう戻せない。
-            (Some(plan), _)
-                if by
-                    .undoable_at(now)
-                    .is_some_and(|at| plan.gaps(at).is_empty()) =>
-            {
-                None
-            }
+            (Some(plan), _) if by.can_undo(plan, now) => None,
             (None, Some(RiskTier::Read | RiskTier::ReversibleWrite)) => None,
             _ => Some(
                 "頼んだ側が、戻せるかの印（reversibility）を付けていないか、戻せる期限が過ぎているので、Deck の画面で答える",

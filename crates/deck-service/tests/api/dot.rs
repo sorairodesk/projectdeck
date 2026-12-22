@@ -5195,3 +5195,87 @@ async fn at_night_an_ask_that_cannot_be_undone_by_morning_waits() {
         assert_eq!(open.iter().any(|a| a.id == id), waits, "{minutes:?}");
     }
 }
+
+/// `until` 分後まで戻せて、`deadline` 分後に答えがなければ推す案で進める問い。
+fn proceeding_ask(deadline: u32, until: u32) -> serde_json::Value {
+    serde_json::json!({
+        "question": format!("切り替えますか（{deadline}・{until}）"),
+        "options": ["切り替える", "待つ"], "recommended": 0, "high_impact": false,
+        "reversibility": "windowed", "rollback": "切り替え前の版に戻す",
+        "rollback_until_minutes": until,
+        "deadline_minutes": deadline, "on_timeout": "proceed",
+    })
+}
+
+/// 期限で推す案に進める問いは、答えの期限の3時間後より先まで戻せるものだけ開ける（#844。再現は #834）。
+#[tokio::test]
+async fn an_ask_whose_undo_window_is_almost_over_does_not_proceed_at_its_deadline() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    for until in [61, 60 + 180] {
+        let ask = proceeding_ask(60, until);
+        let (is_error, refused) = tool(&app, "project-p", "ask_user", ask).await;
+        assert!(
+            is_error && refused.contains("rollback_until_minutes"),
+            "{until}: {refused}"
+        );
+    }
+    // 期限を省くと 24 時間。
+    let mut ask = proceeding_ask(60, 24 * 60);
+    ask.as_object_mut().unwrap().remove("deadline_minutes");
+    let (is_error, refused) = tool(&app, "project-p", "ask_user", ask).await;
+    assert!(is_error, "{refused}");
+
+    // 足りていれば、今までどおり期限で進む。
+    let enough = asked_id(&written(&app, "ask_user", proceeding_ask(60, 60 + 181)).await);
+    // 待つ（hold）なら、戻せる期限が短くても開ける。
+    let mut hold = proceeding_ask(60, 61);
+    hold["on_timeout"] = "hold".into();
+    let hold = asked_id(&written(&app, "ask_user", hold).await);
+
+    // 前の版で開いた、あと1分で戻せなくなるもの。
+    let mut old = attention("dot-ask:project-p:old", AttentionKind::Decision);
+    old.options = vec!["切り替える".into(), "待つ".into()];
+    old.recommended = Some(0);
+    old.risk = Some(RiskTier::ReversibleWrite);
+    old.high_impact = Some(false);
+    old.on_timeout = TimeoutDefault::Proceed;
+    old.deadline = Some(at(h.clock.now().unix_secs() + 60 * 60));
+    old.reversal = Some(ReversalPlan {
+        reversibility: Reversibility::Windowed,
+        how: Some("切り替え前の版に戻す".into()),
+        until: Some(at(h.clock.now().unix_secs() + 61 * 60)),
+    });
+    let old_id = old.id.clone();
+    h.emit(vec![DeckEvent::AttentionOpened(old)]);
+
+    h.advance(60 * 60);
+    let open = open_ids(&h).await;
+    assert!(!open.contains(&enough), "{open:?}");
+    assert!(open.contains(&hold), "{open:?}");
+    assert!(open.contains(&old_id), "{open:?}");
+}
+
+/// 開いたときは足りていても、進める直前に足りなくなっていれば待つ（#844）。
+#[tokio::test]
+async fn a_deadline_applied_late_or_at_night_waits_when_the_undo_window_is_short() {
+    // サービスの停止などで、期限の1時間後に当てる。残りは、ちょうど3時間なら待ち、それより長ければ進む。
+    for (until, waits) in [(60 + 60 + 180, true), (60 + 60 + 181, false)] {
+        let (h, app) = dot_harness(MemoryStore::default()).await;
+        let id = asked_id(&written(&app, "ask_user", proceeding_ask(60, until)).await);
+        h.advance(2 * 60 * 60);
+        assert_eq!(open_ids(&h).await.contains(&id), waits, "{until}");
+    }
+
+    // 開いたあとに夜になり、夜のあいだに期限が来る。夜が明けても、もう戻せないので待つ。
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let id = asked_id(&written(&app, "ask_user", proceeding_ask(60, 6 * 60)).await);
+    let night = SetOvernightRequest {
+        on: true,
+        until: Some(at(h.clock.now().unix_secs() + 8 * 3600)),
+    };
+    h.service.set_overnight(night).unwrap();
+    h.advance(60 * 60);
+    assert!(open_ids(&h).await.contains(&id), "夜のあいだ");
+    h.advance(8 * 60 * 60);
+    assert!(open_ids(&h).await.contains(&id), "夜のあと");
+}

@@ -17,7 +17,9 @@
 //! かかわらず、開いてから10分（それより早い期限があればその期限）でいつも断る（[`due`]）。
 //! `proceed`（推す選択肢で進める）は、エージェントが `ask_user` で明示し、main・費用・権限・公開に
 //! かかわらない（`high_impact: false`）とも付けたときだけ使う（#829）。前の版で開いた、印のない `proceed` は
-//! 進めずに待つ。
+//! 進めずに待つ。戻せる期限（`reversal.until`）が、利用者が次に見る時刻の3時間後（[`UNDO_MARGIN_SECS`]）までに
+//! 切れるものも進めない（#844）。`ask_user` を開くときは答えの期限から数えて断り、期限で進める直前には、今の
+//! 時刻と夜の終わりも合わせて見る。
 //!
 //! 定期整理（[`Service::expire_attention`]）が期限を過ぎた判断待ちに `on_timeout` を当てる。
 //!
@@ -148,11 +150,23 @@ const REMIND_TRIES: u32 = 3;
 /// 期限つきで戻せる判断を通したあと、戻せる期限の何秒前に知らせるか（1時間、#268④）。
 pub(super) const ROLLBACK_REMIND_BEFORE_SECS: i64 = 60 * 60;
 
+/// Deck が利用者の代わりに決めてよいのは、利用者が次に見る時刻から、この秒数（3時間）より先まで戻せるもの
+/// だけ（#844）。
+pub(super) const UNDO_MARGIN_SECS: i64 = 3 * 60 * 60;
+
+/// 利用者が `sees_at` に気づいてからでも、余裕（[`UNDO_MARGIN_SECS`]）をもって戻せるか。夜の答え
+/// （`cloud/answer_line.rs`）・答えの期限・`ask_user` を開くときの3か所が使う。すぐ戻せるものは、いつでも
+/// 戻せる。戻せる期限のない `windowed` は戻せないとする。
+pub(super) fn undoable_after(plan: &ReversalPlan, sees_at: Timestamp) -> bool {
+    !plan.is_irreversible()
+        && after(sees_at, UNDO_MARGIN_SECS).is_some_and(|at| plan.gaps(at).is_empty())
+}
+
 /// `ask_user` の期限と前提の引数の説明。dot とクラウドの MCP のツールの説明に足す。
 pub(crate) fn ask_timeout_properties() -> Map<String, Value> {
     let properties = json!({
         "deadline_minutes": { "type": "integer", "minimum": DEADLINE_MINUTES_MIN, "maximum": DEADLINE_MINUTES_MAX, "description": "答えの期限（今から何分後か、1〜43200）。省くと 1440（24時間）" },
-        "on_timeout": { "type": "string", "enum": ["hold", "proceed", "cancel"], "description": "期限までに答えがなかったときにすること。hold は待ち続ける（期限切れの印だけ付く）、proceed は recommended の選択肢で答えたことにして進める（options と recommended を渡し、high_impact: false を付けたときだけ使える。戻せない判断には使えない）、cancel は取り下げて、その判断が要る手順をやめるよう伝える。省くと hold" },
+        "on_timeout": { "type": "string", "enum": ["hold", "proceed", "cancel"], "description": "期限までに答えがなかったときにすること。hold は待ち続ける（期限切れの印だけ付く）、proceed は recommended の選択肢で答えたことにして進める（options と recommended を渡し、high_impact: false を付けたときだけ使える。戻せない判断と、答えの期限から3時間以内に戻せなくなる判断には使えない）、cancel は取り下げて、その判断が要る手順をやめるよう伝える。省くと hold" },
         "premise": { "type": "string", "description": "問いの前提の印（200 文字まで）。key=value の形（例 pr/123=abc123、doc/plan.md=v3）にすると、dot は supersede_asks で同じ key の古い value の問いをまとめて失効させられる。同じ問いでも premise が違えば別の問いとして開く（前の問いは自動では失効しない）" },
         "replaces": { "type": "string", "description": "前提が変わって出し直すときの、前の問いの attention の ID（自分が出した ask_user の問いだけ）。前の問いが開いていれば失効させ、応答の superseded に返す" },
         "reversible": { "type": "boolean", "description": "どの選択肢を選んでも、あとで元に戻せるか（Git の revert、Track を元の列に戻す、などで）。true にして high_impact: false も付けると、利用者が寝ている間（おやすみモード）は Deck が recommended の選択肢で答えて進める。外の人に届く、お金、本番、データの削除、採用（Idea から先へ動かす）に関わる問いは true にしない。迷うなら省く（省くと、夜は朝まで待つ）" },
@@ -766,12 +780,8 @@ impl Service {
                         AttentionAnswer::Dismiss(DismissAnswer { reason }),
                     );
                 }
-                // 期限までに戻せる期限も過ぎていたら、もう戻せないので進めずに待つ（#829）。
-                TimeoutDefault::Proceed
-                    if item
-                        .reversal
-                        .as_ref()
-                        .is_some_and(|plan| !plan.gaps(now).is_empty()) => {}
+                // 利用者が気づいたときに戻せなくなっているものは、進めずに待つ（#844）。
+                TimeoutDefault::Proceed if !self.undoable_when_seen(&item, deadline) => {}
                 TimeoutDefault::Proceed => {
                     // `timeout_action` が、推す選択肢があって、main・費用・権限・公開にかかわらないと
                     // 明示されたものだけを `proceed` にする。
@@ -793,6 +803,23 @@ impl Service {
         if answered {
             self.pump_locked(runtime);
         }
+    }
+
+    /// 答えの期限が来た質問を推す案で進めても、利用者が気づいてから戻せるか（#844）。
+    ///
+    /// 利用者が次に見るのは、答えの期限・今・夜の終わり（夜のとき）のいちばん遅いものとする。夜の設定は質問を
+    /// 開いたあとに変わり、一時停止やサービスの停止のあとに期限を過ぎてから進むこともあるので、開いたときに
+    /// 確かめていても、進める直前にもう一度見る。戻し方の欄がない質問（前の版）は今までどおり。
+    fn undoable_when_seen(&self, item: &AttentionItem, deadline: Timestamp) -> bool {
+        let Some(plan) = &item.reversal else {
+            return true;
+        };
+        let seen = deadline.max(self.clock.now());
+        let seen = match self.overnight().active {
+            Some(night) => seen.max(night.until),
+            None => seen,
+        };
+        undoable_after(plan, seen)
     }
 
     /// 期限の答えを、利用者の答えと同じ道で返す。利用者が先に答えていれば何もしない。

@@ -27,7 +27,7 @@ use std::hash::{BuildHasher, RandomState};
 use serde_json::{Map, Value, json};
 
 use super::attention_timeout::{
-    ask_timeout, parse_premise, premise_key_value, same_timeout, superseded,
+    ask_timeout, parse_premise, premise_key_value, same_timeout, superseded, undoable_after,
 };
 use super::*;
 
@@ -500,6 +500,15 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &str) -> Result<As
     if on_timeout == TimeoutDefault::Proceed && high_impact != Some(false) {
         return Err(invalid(
             "on_timeout: proceed は high_impact: false（どの案も、main へのマージや本番への反映・費用・権限・外への公開や送信にかかわらない）と付けた問いにだけ使える。かかわるか迷うなら hold（待つ）か cancel（やめる）にする",
+        ));
+    }
+    // 期限で進めたあと、利用者が気づく前に戻せなくなる判断も、推す案に進めない（#844）。
+    if on_timeout == TimeoutDefault::Proceed
+        && let (Some(plan), Some(deadline)) = (&reversal, deadline)
+        && !undoable_after(plan, deadline)
+    {
+        return Err(invalid(
+            "on_timeout: proceed は、答えの期限（deadline_minutes、省くと 1440）の3時間後より先まで戻せる問いにだけ使える。rollback_until_minutes を deadline_minutes ＋ 180 より大きくする（本当に戻せるときだけ）か、deadline_minutes を短くするか、on_timeout を hold（待つ）にする",
         ));
     }
     Ok(Ask {
