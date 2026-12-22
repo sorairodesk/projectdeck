@@ -163,7 +163,7 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         if spec.role == SessionRole::Work
             && spec.permission_mode.as_deref() != Some("bypassPermissions")
         {
-            let settings = json!({ "permissions": { "ask": WORK_ASK_RULES } });
+            let settings = json!({ "permissions": { "ask": WORK_ASK_RULES.as_slice() } });
             push("--settings", &settings.to_string());
         }
         if !allowed.is_empty() {

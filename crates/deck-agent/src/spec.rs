@@ -133,9 +133,11 @@ pub const WORK_TOOLS: [&str; 59] = [
 /// 一部だけを除けない）。`git checkout` は、ファイルを戻す形と `--force` だけを聞く。
 ///
 /// [`WORK_TOOLS`] で許した `cargo` のサブコマンドでも、フォルダの中身によらず旗だけで任意のコマンドを
-/// 動かす `--config`（`runner` や `rustc` の差し替え）と、任意のファイルを上書きする旗（試験の
-/// `--logfile`、rustfmt の `--print-config`、clippy が rustc に渡す `--emit`・`--print`・`-o`）は聞く。
-pub const WORK_ASK_RULES: [&str; 29] = [
+/// 動かすもの（`--config` の `runner` や `rustc` の差し替え、clippy が rustc に渡す `-C linker`・
+/// `link-arg`）と、任意のファイルを上書きするもの（試験の `--logfile`、rustfmt の `--print-config`、
+/// rustc の `--emit`・`--print`・`-o`）は聞く。rustc の旗は `-vo` のようにまとめても `@ファイル` からも
+/// 渡せるので、その形も聞く。
+pub const WORK_ASK_RULES: [&str; 34] = [
     "Bash(cargo install:*)",
     "Bash(cargo -* install *)",
     "Bash(cargo +* install *)",
@@ -148,7 +150,12 @@ pub const WORK_ASK_RULES: [&str; 29] = [
     "Bash(cargo *--logfile*)",
     "Bash(cargo *--emit*)",
     "Bash(cargo *--print*)",
+    "Bash(cargo * -Z*)",
     "Bash(cargo clippy * -o*)",
+    "Bash(cargo clippy * -C*)",
+    "Bash(cargo clippy *--codegen*)",
+    "Bash(cargo clippy *-- -v*)",
+    "Bash(cargo clippy * @*)",
     "Bash(git branch -d:*)",
     "Bash(git branch -D:*)",
     "Bash(git branch --delete:*)",
