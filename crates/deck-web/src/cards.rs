@@ -917,8 +917,10 @@ pub fn sort_projects(cards: &mut [ProjectCard]) {
     });
 }
 
-/// 企画の画面の dot の欄に出す、注意が要るもの（開いている判断待ちの問い）。新しい順に `limit` 件まで。
-/// `hidden`（この端末でスヌーズ中のもの）は除く。
+/// 企画の開いている判断待ちの1行ずつ。新しい順に `limit` 件まで。企画の画面の dot の欄が、変わったら報告を
+/// 取り直すきっかけに使う（欄に出すのは、サービスが返す報告の中身）。
+/// `hidden`（この端末でスヌーズ中のもの）は除く。正式パックの対象（`display.explained`、#246）は、問いの
+/// 代わりに種類と作業を出す（[`crate::answer::ask_or_label`]）。
 pub fn project_attention(
     snapshot: &StateSnapshot,
     project: &ProjectId,
@@ -932,7 +934,7 @@ pub fn project_attention(
     items
         .into_iter()
         .take(limit)
-        .map(|a| a.ask.clone())
+        .map(|a| crate::answer::ask_or_label(a, &attention_origin(snapshot, a)))
         .collect()
 }
 
@@ -3039,6 +3041,41 @@ mod tests {
         let hidden = |a: &AttentionItem| a.id.0 == "a2";
         assert_eq!(project_attention(&snap, &p1, 3, &hidden), vec!["古い"]);
         assert!(project_attention(&snap, &ProjectId("p9".into()), 3, &|_| false).is_empty());
+    }
+
+    #[test]
+    fn project_attention_names_an_explained_question_without_its_live_text() {
+        let p1 = ProjectId("p1".into());
+        let shown = |item: AttentionItem| {
+            let snap = snapshot(vec![], vec![], vec![item]);
+            project_attention(&snap, &p1, 3, &|_| false)
+        };
+        let marked = |explained: Option<bool>| {
+            let mut item = attention("p1", "a1");
+            item.ask = "今の問い".into();
+            item.display = Some(deck_api::AttentionDisplay {
+                kind_label: "質問".into(),
+                title: item.ask.clone(),
+                recommendation: None,
+                permission_input: None,
+                answer_summary: None,
+                can_remember: false,
+                one_tap: true,
+                can_edit: false,
+                impact: None,
+                missing: vec![],
+                explained,
+            });
+            item
+        };
+        let line = shown(marked(Some(true)));
+        assert_eq!(line.len(), 1);
+        assert!(line[0].starts_with("質問・p1 #"), "{line:?}");
+        assert_eq!(shown(marked(Some(false))), ["今の問い"]);
+        assert_eq!(shown(marked(None)), ["今の問い"]);
+        let mut old = marked(None);
+        old.display = None;
+        assert_eq!(shown(old), ["今の問い"]);
     }
 
     #[test]

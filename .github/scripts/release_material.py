@@ -39,8 +39,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from urllib.parse import quote
 
-from merge_turn import repo_from_git
-
 OK, PARTIAL, ERROR_USAGE, ERROR_GITHUB = 0, 1, 2, 3
 
 # main へ入れるのに必須の検査。main の ruleset（required_status_checks）と同じ名前にする。
@@ -741,6 +739,17 @@ def ref_name(text: str) -> str:
     if not text.strip():
         raise argparse.ArgumentTypeError("枝かコミットの名前が空")
     return text
+
+
+def repo_from_git() -> str | None:
+    try:
+        url = subprocess.run(
+            ["git", "remote", "get-url", "origin"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return None
+    m = re.search(r"[/:]([^/:]+)/([^/]+?)(?:\.git)?/?$", url)
+    return f"{m.group(1)}/{m.group(2)}" if m else None
 
 
 def main(argv: list[str]) -> int:
