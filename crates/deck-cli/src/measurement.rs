@@ -1,8 +1,9 @@
-//! 計測の契約（`measurement`、#205 の続き）。`GET/PUT /v2/measurement-contracts` と
+//! 計測の契約と候補ごとの結果（`measurement`、#205 の続き）。`GET/PUT /v2/measurement-contracts` と
 //! `POST /v2/measurement-contracts/remove` を、ターミナルから見る・付ける・外す。
 //!
 //! 付けるときは、サービスに送る前に手元でも契約の欠け（[`MeasurementContract::gaps`]）を確かめ、
-//! 欠けがあれば送らずに欠けの中身を出す（サービスも同じ確かめで断る）。
+//! 欠けがあれば送らずに欠けの中身を出す（サービスも同じ確かめで断る）。候補ごとの結果を残す・
+//! 一覧にするのは [`results`]。
 
 use deck_api::{
     AcceptRule, AttachedMeasurement, IdeaId, MeasurementContract, MeasurementContractList,
@@ -15,6 +16,9 @@ use crate::http::{get_json, post_no_content, put_json};
 use crate::weekly::short;
 use crate::{CliError, Endpoint, args};
 
+mod results;
+pub use results::*;
+
 pub const MEASUREMENT_USAGE: &str = "deck-cli measurement list [--json] [--server <URL>]
     Idea と Track に付けた計測の契約を、決めた時刻の古い順に出す。
 
@@ -26,7 +30,17 @@ deck-cli measurement set (--track <Track の ID> | --idea <Idea の ID>) --metri
     --forbidden は何回でも書ける。
 
 deck-cli measurement remove (--track <Track の ID> | --idea <Idea の ID>) [--server <URL>]
-    契約を外す。付いていなければ何もしない。";
+    契約を外す。付いていなければ何もしない。
+
+deck-cli measurement record (--track <Track の ID> | --idea <Idea の ID>) --candidate <候補の名前>
+        --value <seed ごとの値>... --by bot|user [--measured-at <計った時刻>] [--key <再送の鍵>]
+        [--json] [--server <URL>]
+    候補を計った結果を残す。付いている契約に当てて、採る・捨てる・人が決める、のどれかを付ける
+    （記録だけで、コードや Track には何もしない）。--value は seed の数だけ書く。--measured-at は
+    2026-12-22T15:00:00+09:00 の形で、省けば今。
+
+deck-cli measurement results [--track <Track の ID> | --idea <Idea の ID>] [--json] [--server <URL>]
+    残した結果と判定を、残した順に、計ったときの契約と一緒に出す。";
 
 /// `measurement list` の内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,11 +69,14 @@ pub enum MeasurementCommand {
     List(MeasurementListCommand),
     Set(MeasurementSetCommand),
     Remove(MeasurementRemoveCommand),
+    Record(MeasurementRecordCommand),
+    Results(MeasurementResultsCommand),
 }
 
 pub fn parse_measurement(
     args: &[String],
     server: Option<String>,
+    new_key: impl FnOnce() -> String,
 ) -> Result<MeasurementCommand, CliError> {
     let usage = |message: &str| CliError::Usage(format!("{message}\n{MEASUREMENT_USAGE}"));
     let [command, action, rest @ ..] = args else {
@@ -67,6 +84,9 @@ pub fn parse_measurement(
     };
     if command != "measurement" {
         return Err(usage("知らないコマンド"));
+    }
+    if matches!(action.as_str(), "record" | "results") {
+        return results::parse(action == "record", rest, server, new_key, &usage);
     }
     let (rest, json) = args::take_flag(rest, "--json");
     let mut server = server;
@@ -335,7 +355,9 @@ mod tests {
 
     #[test]
     fn set_collects_the_contract() {
-        let MeasurementCommand::Set(command) = parse_measurement(&words(SET), None).unwrap() else {
+        let MeasurementCommand::Set(command) =
+            parse_measurement(&words(SET), None, String::new).unwrap()
+        else {
             panic!("set ではない");
         };
         let request = command.request;
@@ -356,7 +378,7 @@ mod tests {
 
     #[test]
     fn set_refuses_gaps_missing_options_and_two_targets() {
-        let err = |line: &str| match parse_measurement(&words(line), None) {
+        let err = |line: &str| match parse_measurement(&words(line), None, String::new) {
             Err(CliError::Usage(message)) => message,
             other => panic!("{other:?}"),
         };
@@ -376,14 +398,14 @@ mod tests {
     #[test]
     fn list_and_remove() {
         assert_eq!(
-            parse_measurement(&words("measurement list --json"), None).unwrap(),
+            parse_measurement(&words("measurement list --json"), None, String::new).unwrap(),
             MeasurementCommand::List(MeasurementListCommand {
                 server: endpoint(None),
                 json: true,
             })
         );
         assert_eq!(
-            parse_measurement(&words("measurement remove --idea i-1"), None).unwrap(),
+            parse_measurement(&words("measurement remove --idea i-1"), None, String::new).unwrap(),
             MeasurementCommand::Remove(MeasurementRemoveCommand {
                 server: endpoint(None),
                 target: MeasurementTarget::Idea(IdeaId("i-1".into())),
@@ -393,7 +415,9 @@ mod tests {
 
     #[test]
     fn lines_show_the_contract() {
-        let MeasurementCommand::Set(command) = parse_measurement(&words(SET), None).unwrap() else {
+        let MeasurementCommand::Set(command) =
+            parse_measurement(&words(SET), None, String::new).unwrap()
+        else {
             panic!("set ではない");
         };
         let item = AttachedMeasurement {

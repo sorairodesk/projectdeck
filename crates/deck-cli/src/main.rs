@@ -50,6 +50,10 @@ use deck_cli::{
 };
 use deck_cli::{ProvenanceOf, fetch_pr_provenance, pr_provenance_lines};
 use deck_cli::{calibration_lines, fetch_calibration};
+use deck_cli::{
+    fetch_measurement_results, measurement_result_lines, measurement_results_lines,
+    record_measurement,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -484,7 +488,7 @@ fn run_time_use(args: &[String], server: Option<String>) -> Result<(), CliError>
 }
 
 fn run_measurement(args: &[String], server: Option<String>) -> Result<(), CliError> {
-    match parse_measurement(args, server)? {
+    match parse_measurement(args, server, new_key)? {
         MeasurementCommand::List(cmd) => {
             let list = fetch_measurements(&cmd.server)?;
             if cmd.json {
@@ -508,6 +512,23 @@ fn run_measurement(args: &[String], server: Option<String>) -> Result<(), CliErr
                 "{} の計測の契約を外した（付いていなければ何もしていない）",
                 target_text(&cmd.target)
             );
+            Ok(())
+        }
+        MeasurementCommand::Record(cmd) => {
+            let result = record_measurement(&cmd)?;
+            if cmd.json {
+                return print_json(&result);
+            }
+            println!("計測の結果を残した:");
+            print_lines(measurement_result_lines(&result, local_utc_offset()));
+            Ok(())
+        }
+        MeasurementCommand::Results(cmd) => {
+            let list = fetch_measurement_results(&cmd)?;
+            if cmd.json {
+                return print_json(&list);
+            }
+            print_lines(measurement_results_lines(&list, local_utc_offset()));
             Ok(())
         }
     }
