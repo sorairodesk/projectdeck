@@ -147,6 +147,11 @@ fn verdict_text(verdict: MeasurementVerdict) -> &'static str {
     }
 }
 
+/// 平均を有効数字9桁に丸めて見せる（99.33333333333331 のような端数を出さない）。
+fn shown_mean(value: f64) -> f64 {
+    format!("{value:.8e}").parse().unwrap_or(value)
+}
+
 /// 結果1つの行。見出しの行のあとに、字下げした行を続ける。
 pub fn measurement_result_lines(item: &MeasurementResult, offset_secs: i32) -> Vec<String> {
     let by = match item.measured_by {
@@ -163,7 +168,7 @@ pub fn measurement_result_lines(item: &MeasurementResult, offset_secs: i32) -> V
         ),
         format!(
             "  平均 {}（{}）  計った {}（{by}）",
-            item.value,
+            shown_mean(item.value),
             samples.join(" "),
             short(item.measured_at, offset_secs)
         ),
@@ -356,6 +361,7 @@ mod tests {
         assert_eq!(lines[5], "  理由：目標に届いていない");
         assert!(lines[7].ends_with("（人）"));
         assert_eq!(lines[8], "  契約なし");
+        assert_eq!(shown_mean(298.0 / 3.0).to_string(), "99.3333333");
         assert_eq!(
             measurement_results_lines(&MeasurementResultList::default(), 0),
             vec!["残した計測の結果はない".to_string()]
