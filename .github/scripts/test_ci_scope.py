@@ -140,8 +140,9 @@ class Changed(unittest.TestCase):
 
 def names_in(text, path, crate):
     """text の文字列のうち、リポジトリにあるファイルかフォルダで、crate の試験が読むと範囲がずれるもの。"""
-    for name in re.findall(r'"([^"\\\n]+)"', text):
-        if "/" not in name:
+    text = re.sub(r"'\\?\"'", "", text)  # 文字の '"' で、引用符の組がずれないように
+    for name in re.findall(r'"((?:[^"\\\n]|\\.)*)"', text):
+        if "/" not in name or "\\" in name:
             continue
         climbs = name.lstrip("/").startswith("../")
         for base in (path.parent, crate) if climbs else (crate, ROOT):
@@ -230,6 +231,7 @@ class Readers(unittest.TestCase):
             ('include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/github.md"))', "docs/github.md"),
             ('let r = repo_root(); r.join("docs/github.md")', "docs/github.md"),
             ('include_str!(r"../../../docs/github.md")', "docs/github.md"),
+            ('assert!(a, "x\\n"); let q = \'"\'; read(root.join("docs/github.md"))', "docs/github.md"),
             ('fs::read("../../README.md")', "README.md"),
             ('include_str!("../a11y-browser/run.mjs")', "crates/deck-web/a11y-browser/run.mjs"),
         ):

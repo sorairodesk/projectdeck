@@ -166,7 +166,8 @@ class Report(Fake):
         self.answers["/compare/green..."] = {
             "commits": [{"commit": {"message": m}} for m in ("fix: a (#3)\n\n(#1)", "直接の push", "feat: b (#4)")]
         }
-        cancelled = run("mid", run_number=8, conclusion="cancelled")
+        cancelled = run("mid", id=8, run_number=8, conclusion="cancelled")
+        self.jobs(test="cancelled", develop_red="skipped")
         self.assertEqual(self.report(cancelled, run("green", run_number=7, conclusion="success")), OK)
         self.assertEqual([number for number, _ in self.comments()], ["4", "3"])
         self.assertIn("#4、#3", self.comments()[0][1])
@@ -189,6 +190,12 @@ class Report(Fake):
         self.answers["/pulls/5/files"] = GitHubError("読めない")
         self.assertEqual(main(["--repo", "o/r", "report", "--workflow", "a11y-browser.yml", "--run-id", "9"]), OK)
         self.assertEqual([number for number, _ in self.comments()], ["5", "4"])
+
+    def test_a_timeout_that_was_already_told_is_not_told_again(self):
+        self.jobs(axe="cancelled", develop_red="success")
+        timeout = run("slow", id=8, run_number=8, conclusion="cancelled")
+        self.assertEqual(self.report(timeout, run("green", run_number=7, conclusion="success")), OK)
+        self.assertEqual(self.comments(), [])
 
     def test_a_newer_run_is_not_compared(self):
         self.answers["/compare/green..."] = {"commits": [{"commit": {"message": "b (#4)"}}]}

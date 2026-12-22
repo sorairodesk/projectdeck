@@ -179,6 +179,9 @@ def was_red(repo: str, run: dict) -> bool:
     if run["conclusion"] == "success":
         return False
     jobs = gh_api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100").get("jobs") or []
+    if run["conclusion"] == "cancelled":
+        # 時間切れなら develop-red が動いて知らせている。人が止めた・待ちのまま置き換わった実行では動かない。
+        return any(job["name"] == "develop-red" and job.get("conclusion") == "success" for job in jobs)
     return any(job.get("conclusion") == "failure" and job["name"] not in NOT_RED for job in jobs)
 
 
@@ -189,14 +192,19 @@ def report(repo: str, base: str, workflow: str, run_id: int) -> int:
         older = [
             r
             for r in branch_runs(repo, base, workflow)
-            if r["run_number"] < run["run_number"] and r.get("conclusion") in ("success", "failure")
+            if r["run_number"] < run["run_number"] and r.get("conclusion") in ("success", "failure", "cancelled")
         ]
-        if not older:
+        # 止められただけの実行は何も確かめていないので、さらに前を見る。
+        before = None
+        for one in older:
+            if was_red(repo, one):
+                print(f"前の実行（{one['html_url']}）も落ちている。もう知らせてあるので書かない。")
+                return OK
+            if one["conclusion"] != "cancelled":
+                before = one
+                break
+        if before is None:
             print("比べる前の実行がない。知らせない。")
-            return OK
-        before = older[0]
-        if was_red(repo, before):
-            print(f"前の実行（{before['html_url']}）も落ちている。もう知らせてあるので書かない。")
             return OK
         compared = gh_api(f"repos/{repo}/compare/{before['head_sha']}...{run['head_sha']}")
         messages = [c["commit"]["message"] for c in reversed(compared.get("commits") or [])]
