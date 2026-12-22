@@ -105,18 +105,7 @@ impl Service {
             memory.checked.retain(|k, _| still(k));
         }
         let now = self.clock.now();
-        let state = match lock(&self.inner).store.state() {
-            Ok(state) => state,
-            Err(error) => {
-                eprintln!("deck-service: 衝突の解けた PR を確かめられない: {error}");
-                return;
-            }
-        };
         for pr in labelled {
-            // Deck が待たせているか読み直している PR は、キューに戻るまで付け直さない。
-            if super::withdraw::withheld(&state, config, pr) {
-                continue;
-            }
             if pr.from_fork || pr.state != PrState::Open || declared_hold(pr).is_some() {
                 continue;
             }
@@ -155,10 +144,7 @@ impl Service {
                 .insert(id.clone(), (branch.head_sha, now));
             return Ok(());
         }
-        // キューに入れ直したときにワークフローが先に有効にしていることがある。
-        if !pr.auto_merge {
-            queue.github.set_auto_merge(&config.repo, pr.number, true)?;
-        }
+        queue.github.set_auto_merge(&config.repo, pr.number, true)?;
         queue
             .github
             .remove_label(&config.repo, pr.number, CONFLICT_LABEL)?;

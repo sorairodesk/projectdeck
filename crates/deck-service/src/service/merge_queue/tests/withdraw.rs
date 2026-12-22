@@ -1,6 +1,6 @@
 //! レビューを通してキューに入れたあとに、待たせる・push・Draft に戻す、があったときの試験
 //! （[`super::super::withdraw`]）。GitHub の自動マージは、`auto-merge.yml` が Ready で有効にしたものとして
-//! `auto_merge` を手で立てる。
+//! `auto_merge` を手で立てる。偽の GitHub は、Draft に下げても自動マージを残す。
 
 use deck_api::{LinkOrigin, TrackLink};
 
@@ -80,11 +80,18 @@ fn diff(h: &Harness, text: &str) {
     repo.diffs.insert(1, Some(text.into()));
 }
 
-/// PR 1 の今の（キューのラベルが付いているか, 自動マージが有効か）。
+/// PR 1 の今の（キューのラベルが付いているか, 検査が通れば merge されるか）。Draft は自動マージが有効でも
+/// merge されない。
 fn live(h: &Harness) -> (bool, bool) {
     let repo = h.github.repo.lock().unwrap();
     let pr = &repo.prs[&1];
-    (pr.labels.iter().any(|l| l == "queue"), pr.auto_merge)
+    let queued = pr.labels.iter().any(|l| l == "queue");
+    (queued, pr.auto_merge && pr.state == PrState::Open)
+}
+
+/// PR 1 のラベル `name` だけを外す。
+fn unlabel(h: &Harness, name: &str) {
+    set_pr(h, 1, |pr| pr.labels.retain(|l| l != name));
 }
 
 const STOPPED: (bool, bool) = (false, false);
@@ -190,7 +197,7 @@ fn a_hold_label_on_a_queued_pr_takes_it_out_until_it_is_removed() {
     h.tick();
     assert_eq!(live(&h), STOPPED);
     assert_eq!(h.review(1).state, PrReviewState::Held);
-    h.label(1, &[]);
+    unlabel(&h, "hold");
     h.tick();
     assert!(live(&h).0);
     assert_eq!(h.reviewer.requests().len(), 1);
@@ -247,9 +254,9 @@ fn auto_merge_turned_on_later_is_turned_off_while_the_pr_is_withheld() {
 }
 
 #[test]
-fn a_pr_stays_in_the_queue_until_auto_merge_is_really_off() {
+fn a_pr_stays_in_the_queue_until_it_is_really_a_draft() {
     let h = queued();
-    let fail = |error| h.github.repo.lock().unwrap().fail_auto_merge = error;
+    let fail = |error| h.github.repo.lock().unwrap().fail_draft = error;
     fail(Some(SourceError::Failed("つながらない".into())));
     h.label(1, &["queue", "hold"]);
     h.tick();
@@ -328,4 +335,209 @@ fn a_fixed_conflict_does_not_bring_back_auto_merge_while_the_pr_waits() {
     h.tick();
     assert_eq!(live(&h), (true, true));
     assert_eq!(h.writes().last().unwrap(), "unlabel #1 merge:conflict");
+}
+
+/// PR 1 の差分の置き場所だけを変える。
+fn moved_diff(line: u32, near: &str) -> String {
+    format!(
+        "diff --git a/a.rs b/a.rs\nindex 1..2 100644\n--- a/a.rs\n+++ b/a.rs\n\
+         @@ -{line},2 +{line},3 @@ fn {near}() {{\n {near}\n+    return;\n }}\n"
+    )
+}
+
+#[test]
+fn a_change_is_still_seen_after_a_withdrawal_that_failed_once() {
+    let h = queued();
+    h.reviewer.reject(1, "直す");
+    let fail = |error| h.github.repo.lock().unwrap().fail_draft = error;
+    fail(Some(SourceError::Failed("つながらない".into())));
+    diff(&h, "+another change");
+    h.push(1, "h1b");
+    h.tick();
+    assert_eq!(live(&h), (true, true));
+    fail(None);
+    h.tick();
+    assert_eq!(live(&h), STOPPED);
+    assert_eq!(h.reviewer.requests().len(), 2, "新しい head を読む");
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+}
+
+#[test]
+fn a_push_to_a_pr_put_back_to_draft_does_not_make_it_ready() {
+    let h = queued_with(true);
+    set_pr(&h, 1, |pr| pr.state = PrState::Draft);
+    h.tick();
+    diff(&h, "+another change");
+    h.push(1, "h1b");
+    for _ in 0..3 {
+        h.wait(super::super::review::DRAFT_QUIET_SECS);
+        h.tick();
+    }
+    assert_eq!(live(&h), STOPPED);
+    assert!(
+        !h.writes().iter().any(|w| w.starts_with("ready")),
+        "{:?}",
+        h.writes()
+    );
+}
+
+#[test]
+fn a_pr_that_took_in_develop_and_then_waited_comes_back() {
+    let h = queued();
+    h.push(1, "h1b");
+    h.tick();
+    track(&h, "a", None, Column::InProgress);
+    track(&h, "b", Some(1), Column::InProgress);
+    hold(&h, "b", "a");
+    h.tick();
+    assert_eq!(live(&h), STOPPED);
+    finish_track(&h, "a");
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Enqueued);
+    assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
+    assert_eq!(h.reviewer.requests().len(), 1, "同じ変更は読み直さない");
+}
+
+#[test]
+fn the_same_lines_in_another_place_are_read_again() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    diff(&h, &moved_diff(10, "a"));
+    h.tick();
+    assert_eq!(h.reviewer.requests().len(), 1);
+    diff(&h, &moved_diff(50, "b"));
+    h.push(1, "h1b");
+    h.tick();
+    assert_eq!(h.reviewer.requests().len(), 2);
+}
+
+#[test]
+fn auto_merge_that_comes_late_cannot_merge_a_withdrawn_pr() {
+    let h = queued();
+    set_pr(&h, 1, |pr| pr.auto_merge = false);
+    h.label(1, &["queue", "hold"]);
+    h.tick();
+    // 遅れて動いたワークフローが、引き戻したあとで有効にした。次の回を待たずに止まっている。
+    set_pr(&h, 1, |pr| pr.auto_merge = true);
+    assert_eq!(live(&h), STOPPED);
+}
+
+#[test]
+fn coming_back_makes_the_pr_ready_again() {
+    let h = queued();
+    h.label(1, &["queue", "hold"]);
+    h.tick();
+    unlabel(&h, "hold");
+    h.tick();
+    // 自動マージは `ready_for_review` で有効になる。
+    assert!(h.writes().contains(&"ready #1".into()), "{:?}", h.writes());
+    assert!(live(&h).0);
+}
+
+#[test]
+fn a_pr_only_the_user_queued_keeps_the_auto_merge_the_user_turned_on() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.reviewer.reject(1, "直す");
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+    // 差し戻しを見た上で利用者が入れ、あとでキューのラベルだけを GitHub で外した。
+    h.enqueue(1);
+    h.label(1, &[]);
+    h.tick();
+    set_pr(&h, 1, |pr| pr.auto_merge = true);
+    h.tick();
+    h.tick();
+    assert_eq!(live(&h), (false, true));
+}
+
+#[test]
+fn a_withdrawal_that_stopped_halfway_is_finished_next_time() {
+    let h = queued();
+    let fail = |label: Option<&str>| {
+        h.github.repo.lock().unwrap().fail_label = label.map(str::to_owned);
+    };
+    // Draft には下げられたが、キューのラベルを外せなかった。
+    fail(Some("queue"));
+    diff(&h, "+another change");
+    h.push(1, "h1b");
+    h.tick();
+    assert_eq!(live(&h), (true, false), "merge はもうされない");
+    assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
+    fail(None);
+    h.tick();
+    assert_eq!(h.reviewer.requests().len(), 2);
+    assert_eq!(h.entry(1).head_sha, "h1b");
+    assert!(live(&h).0);
+    // 続けて待つ理由がなくなっていても、外し終えてから入れ直す。
+    fail(Some("queue"));
+    h.label(1, &["queue", "hold"]);
+    h.tick();
+    unlabel(&h, "hold");
+    fail(None);
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Enqueued);
+    assert!(live(&h).0);
+}
+
+#[test]
+fn a_draft_made_ready_but_not_queued_goes_back_to_draft() {
+    let h = reviewing(true);
+    h.open_pr(1);
+    set_pr(&h, 1, |pr| pr.state = PrState::Draft);
+    h.tick();
+    h.github.repo.lock().unwrap().fail_label = Some("queue".into());
+    h.wait(super::super::review::DRAFT_QUIET_SECS);
+    h.tick();
+    assert!(h.writes().contains(&"ready #1".into()), "{:?}", h.writes());
+    set_pr(&h, 1, |pr| {
+        assert_eq!(pr.state, PrState::Draft);
+        pr.auto_merge = true;
+    });
+    h.github.repo.lock().unwrap().fail_label = None;
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Enqueued);
+    assert_eq!(live(&h), (true, true));
+    assert_eq!(h.reviewer.requests().len(), 1);
+}
+
+#[test]
+fn the_user_can_queue_a_pr_deck_put_back() {
+    let h = queued();
+    track(&h, "a", None, Column::InProgress);
+    track(&h, "b", Some(1), Column::InProgress);
+    hold(&h, "b", "a");
+    h.tick();
+    assert_eq!(live(&h), STOPPED);
+    h.enqueue(1);
+    set_pr(&h, 1, |pr| {
+        assert_eq!(pr.state, PrState::Open);
+        assert_eq!(pr.labels, ["queue"]);
+        pr.auto_merge = true;
+    });
+    h.tick();
+    assert_eq!(
+        live(&h),
+        (true, true),
+        "利用者が入れたので、待つ決まりでは外さない"
+    );
+}
+
+#[test]
+fn a_draft_the_user_made_is_told_apart_after_deck_put_the_pr_back_once() {
+    let h = queued_with(true);
+    h.label(1, &["queue", "hold"]);
+    h.tick();
+    unlabel(&h, "hold");
+    h.tick();
+    assert!(live(&h).0);
+    // 入れ直した PR に印は残らないので、人が戻した Draft は人のものとして扱う。
+    set_pr(&h, 1, |pr| pr.state = PrState::Draft);
+    let ready = |h: &Harness| h.writes().iter().filter(|w| *w == "ready #1").count();
+    let before = ready(&h);
+    h.tick();
+    h.wait(super::super::review::DRAFT_QUIET_SECS);
+    h.tick();
+    assert_eq!(ready(&h), before);
+    assert_eq!(live(&h), STOPPED);
 }

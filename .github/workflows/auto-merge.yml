@@ -12,11 +12,6 @@ name: auto-merge
 # 自動マージを外す。宣言を外したら有効にし直す。大文字小文字は区別しない（式の比べ方がそうなっている）。
 # deck-service のマージキューと追いつかせ（`service/merge_queue/rules.rs` の `is_wip_title`）も同じ頭を
 # 見るので、変えるときは両方を直す。題は式の中だけで比べ、シェルには渡さない。
-#
-# Deck がレビューを通してキューに入れた PR には `queue` ラベルが付く。Deck は、入れたあとに待たせる・中身の
-# 変わる push・Draft に戻す、があると自動マージを外してラベルも外し、また入れてよくなればラベルを付け直す
-# （`service/merge_queue/withdraw.rs`）。そのとき PR はもう Ready で `ready_for_review` は起きないので、
-# `queue` ラベルが付いたときにも有効にし、外れたら（人が外したときも）無効にする。
 on:
   pull_request:
     branches: [develop]
@@ -37,7 +32,6 @@ jobs:
       (
         contains(fromJSON('["opened","reopened","ready_for_review"]'), github.event.action) ||
         (github.event.action == 'unlabeled' && github.event.label.name == 'hold') ||
-        (github.event.action == 'labeled' && github.event.label.name == 'queue') ||
         (github.event.action == 'edited' && github.event.changes.title.from != '')
       ) &&
       github.event.pull_request.draft == false &&
@@ -58,21 +52,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
-        # Ready と `queue` ラベルが続けて来るので、もう有効なら何もしない。
-        run: |
-          enabled=$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')
-          if [ "$enabled" = "true" ]; then
-            echo "自動マージはもう有効"
-            exit 0
-          fi
-          gh pr merge --auto --squash "$PR_URL"
+        run: gh pr merge --auto --squash "$PR_URL"
 
   hold:
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       (
         (github.event.action == 'labeled' && github.event.label.name == 'hold') ||
-        (github.event.action == 'unlabeled' && github.event.label.name == 'queue') ||
         (
           github.event.action == 'edited' && github.event.changes.title.from != '' &&
           (

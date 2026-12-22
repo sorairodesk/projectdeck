@@ -324,6 +324,7 @@ impl Service {
         let (entry, _) = self.once(&request.idempotency_key, print, || {
             // 利用者がカードから入れるのは、外部 PR を取り込む承認でもあるので、判定（[`gate`]）を通さない。
             let mut entry = self.new_entry(&request.project, &request.pr, None, false)?;
+            self.raise_for_user(&entry)?;
             self.hand_over(&mut entry)?;
             Ok((entry.clone(), vec![DeckEvent::MergeQueueUpdated(entry)]))
         })?;
@@ -341,6 +342,7 @@ impl Service {
         let _queue = lock(&self.queue_lock);
         let unapproved = self.queue_config(project, pr)?.dot_enqueue_auto;
         let mut entry = self.new_entry(project, pr, Some(dot.clone()), unapproved)?;
+        self.raise_for_user(&entry)?;
         self.hand_over(&mut entry)?;
         self.save_entry(&entry)?;
         Ok(entry)
@@ -392,6 +394,8 @@ impl Service {
         }
         match found.state {
             PrState::Open => {}
+            // Deck が引き戻して下げた PR は、利用者が入れるなら Ready に戻す（[`withdraw`]）。
+            PrState::Draft if !gated && withdraw::parked(&found) => {}
             PrState::Draft => return Err(conflict("Draft の PR はキューに入れられない")),
             PrState::Merged | PrState::Closed => {
                 return Err(conflict("閉じた PR はキューに入れられない"));

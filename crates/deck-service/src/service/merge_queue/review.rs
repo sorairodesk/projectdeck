@@ -8,7 +8,7 @@
 //!    書いている Deck の作業セッションがどれも手を止めていれば、待つのは
 //!    [`super::notices::DRAFT_IDLE_QUIET_SECS`] でよい。
 //!    通さなければ「差し戻し」で止め、新しい push があれば読み直す。AI を呼ぶ前に決まった検査
-//!    （[`super::prechecks`]）を通し、書きかけの印と秘密の形はその場で差し戻す。差分の変えた行と
+//!    （[`super::prechecks`]）を通し、書きかけの印と秘密の形はその場で差し戻す。差分と
 //!    題・本文が前に通した head と同じなら（develop の取り込みだけ）、読み直さずに前の判断を引き継ぐ。
 //! 2. キューに入れるかの判断：レビューを通した PR を、決まり（[`super::rules`]）で「今キューに
 //!    入れてよいか」を決める。入れてよければキューに入れ（Draft なら先に Ready にする）、見送ったら定期の
@@ -469,7 +469,7 @@ fn run_review(
     }
     let print = super::prechecks::change_print(&pr.title, &material.body, &diff);
     if passed == Some(print) {
-        let reason = "変えた行と題・本文が前に通した head と同じ（develop の取り込みだけ）なので、\
+        let reason = "差分と題・本文が前に通した head と同じ（develop の取り込みだけ）なので、\
                       読み直さずに前のレビューを引き継いだ";
         return done(true, reason.into(), Some(print));
     }
@@ -636,7 +636,7 @@ impl MergeQueue {
         self.jobs().passed.insert((repo_key(repo), number), print);
     }
 
-    /// `pr` の変えた行と題・本文が、最後に通した head と同じか（develop を取り込んだだけか）。前に通した
+    /// `pr` の差分と題・本文が、最後に通した head と同じか（develop を取り込んだだけか）。前に通した
     /// 記録がない（サービスを入れ替えたあとなど）か、差分を読めなければ、違うものとして扱う。
     pub(super) fn same_as_passed(&self, repo: &RepoRef, pr: &QueuePr) -> bool {
         let key = (repo_key(repo), pr.number);
@@ -814,8 +814,10 @@ impl Service {
         ours.sort_by_key(|pr| super::rules::queue_order(pr));
         for pr in ours {
             let draft = pr.state == PrState::Draft;
-            let readable =
-                pr.state == PrState::Open || (draft && config.agent_review && config.review_drafts);
+            let readable = pr.state == PrState::Open
+                || (draft
+                    && config.agent_review
+                    && (config.review_drafts || super::withdraw::parked(pr)));
             if !readable {
                 continue;
             }
@@ -850,7 +852,11 @@ impl Service {
                         }
                         false => None,
                     };
-                    if draft && !queue.draft_is_quiet(&config.repo, pr, now, writers_idle) {
+                    // Deck が下げた PR は、下げる前と同じく、書き終わりを待たずに読む。
+                    if draft
+                        && !super::withdraw::parked(pr)
+                        && !queue.draft_is_quiet(&config.repo, pr, now, writers_idle)
+                    {
                         continue;
                     }
                     let issues = self.pr_issues(config, pr)?;
@@ -1017,7 +1023,7 @@ impl Service {
             .collect();
         waiting.sort_by_key(|e| e.position);
         let waiting: Vec<GitHubItem> = waiting.iter().map(|e| e.pr.clone()).collect();
-        let reason = super::withdraw::returned_to_draft(pr, &review)
+        let reason = super::withdraw::returned_to_draft(&state, config, pr)
             .or_else(|| super::rules::hold_reason(&state, &config.repo, pr, open, &waiting));
         if let Some(reason) = reason {
             // 理由が変わったときだけ記録を書く（決まりは毎回見直すので、同じ理由では書かない）。
@@ -1034,6 +1040,7 @@ impl Service {
         drop(state);
         if pr.state == PrState::Draft {
             queue.github.mark_ready(&config.repo, pr.number)?;
+            self.clear_held(queue, config, &mut pr.clone());
         }
         let reason = "独立レビューを通り、キューに入れるのを止める決まりにも当たらなかった";
         let message = format!("{reason}ので、キューに入れた");
@@ -1047,6 +1054,9 @@ impl Service {
             }
             None => {
                 review.message = Some("キューに入れられなかったので、次の回に入れ直す".into());
+                if pr.state == PrState::Draft {
+                    self.put_back(queue, config, pr);
+                }
             }
         }
         self.save_review(&review)?;

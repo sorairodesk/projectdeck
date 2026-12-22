@@ -1135,7 +1135,7 @@ fn a_new_head_with_the_same_change_keeps_the_earlier_review() {
     assert_eq!(h.review(1).state, PrReviewState::Held);
     assert_eq!(h.reviewer.requests().len(), 1);
 
-    // develop を取り込んだだけの push（変えた行が同じ）は読み直さない。
+    // develop を取り込んだだけの push（差分が同じ）は読み直さない。
     h.push(1, "h1b");
     h.tick();
     assert_eq!(h.reviewer.requests().len(), 1);
@@ -1146,7 +1146,7 @@ fn a_new_head_with_the_same_change_keeps_the_earlier_review() {
         "{kept:?}"
     );
 
-    // 変えた行が違えば読み直す。
+    // 差分が違えば読み直す。
     h.github
         .repo
         .lock()
