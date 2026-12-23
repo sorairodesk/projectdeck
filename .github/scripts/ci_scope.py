@@ -40,6 +40,8 @@ READERS: dict[str, tuple[str, ...]] = {
     # deck-service の tests/deploy.rs が deploy/tests/agent-sync.sh を動かし、その中で deploy/deckctl を使う。
     "deploy/": ("deck-service",),
     "evals/": ("deck-eval",),
+    # Deck 自身のプレビュー。deck-web の example がコマンドを確かめる。
+    ".deck/hooks.json": ("deck-web",),
 }
 # Rust の検査に関わらないもの。apps は Apple の検査、a11y-browser はブラウザの検査が見る。
 QUIET_FILES = {"README.md", "typeshare.toml", "rustfmt.toml", ".gitignore", ".editorconfig"}
