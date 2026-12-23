@@ -243,6 +243,7 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
             message: None,
         }],
         said: vec![],
+        steps: vec![],
     }
 }
 
