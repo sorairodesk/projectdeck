@@ -46,6 +46,16 @@ struct Secret {
     chars: fn(char) -> bool,
 }
 
+impl Secret {
+    /// `text` の頭がこの形なら、その長さ。
+    fn len_at(&self, text: &str) -> Option<usize> {
+        let rest = text.strip_prefix(self.prefix)?;
+        // 続く文字は ASCII だけなので、文字数とバイト数は同じ。
+        let run = rest.chars().take_while(|c| (self.chars)(*c)).count();
+        (run >= self.min).then_some(self.prefix.len() + run)
+    }
+}
+
 fn alnum(c: char) -> bool {
     c.is_ascii_alphanumeric()
 }
@@ -125,7 +135,7 @@ const KEY_DASHES: &str = "-----";
 const KEY_BEGIN: &str = "BEGIN";
 const KEY_END_WORD: &str = "END";
 const KEY_KIND: &str = "PRIVATE KEY";
-const PRIVATE_KEY: &str = "秘密鍵";
+pub(crate) const PRIVATE_KEY: &str = "秘密鍵";
 
 /// 伏せたものの種類ごとの件数。値は持たない。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -244,22 +254,28 @@ fn token_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
 fn token_ranges_by_index(text: &str) -> Vec<(Range<usize>, usize)> {
     let mut ranges = Vec::new();
     for (index, secret) in SECRETS.iter().enumerate() {
+        let mut done = 0;
         for (at, _) in text.match_indices(secret.prefix) {
-            if mid_word(&text[..at]) {
+            // 前に見つけた範囲の中から始まるものは、同じ所で終わる。1つずつ見直すと、同じ頭が並ぶ長い文で
+            // 時間がかかる。
+            if at < done || mid_word(&text[..at]) {
                 continue;
             }
-            let start = at + secret.prefix.len();
-            // 続く文字は ASCII だけなので、文字数とバイト数は同じ。
-            let run = text[start..]
-                .chars()
-                .take_while(|c| (secret.chars)(*c))
-                .count();
-            if run >= secret.min {
-                ranges.push((at..start + run, index));
+            if let Some(len) = secret.len_at(&text[at..]) {
+                done = at + len;
+                ranges.push((at..done, index));
             }
         }
     }
     ranges
+}
+
+/// `text` の頭がトークンなら、その長さ・これだけあればトークンとみなす長さ・種類（前の文字は見ない）。
+pub(crate) fn token_at_start(text: &str) -> Option<(usize, usize, &'static str)> {
+    SECRETS.iter().find_map(|secret| {
+        let len = secret.len_at(text)?;
+        Some((len, secret.prefix.len() + secret.min, secret.name))
+    })
 }
 
 /// `before` の続きが語の途中か（トークンの頭とはみなさない）。
@@ -296,7 +312,7 @@ const MY_NUMBER: &str = "マイナンバー";
 const EMAIL: &str = "メールアドレス";
 
 /// 個人情報の形の種類（秘密の形と重なれば、秘密のほうを数える）。
-fn personal(kind: &str) -> bool {
+pub(crate) fn personal(kind: &str) -> bool {
     matches!(kind, PHONE | CARD | MY_NUMBER | EMAIL)
 }
 
@@ -769,7 +785,7 @@ fn without_overlaps(
 
 /// 伏せる形の範囲と種類を、重なりを除いて頭の順に返す。秘密（秘密鍵とトークン）に重なる個人情報の形は
 /// 除く（URL の `user:token@host` をメールアドレスと数えず、トークンとして数えるため）。
-fn shape_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
+pub(crate) fn shape_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
     let mut secrets: Vec<(Range<usize>, &'static str)> = key_ranges(text)
         .into_iter()
         .map(|range| (range, PRIVATE_KEY))
