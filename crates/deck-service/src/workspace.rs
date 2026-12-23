@@ -556,8 +556,8 @@ enum Tidied {
 const HANDED_OUT_GRACE: Duration = Duration::from_secs(600);
 
 /// git が無視していて、worktree を外すときに一緒に消えてよいフォルダ（`git status` が出す、最上位からの
-/// 道のり）。ビルドの出力と、文章の検査の道具 yomiyasu の作業記録（原稿の写しと検査の結果）で、どちらも
-/// 作り直せるか、成果が PR に入っている。ほかの無視するファイルは、残すべきものか分からないので足さない。
+/// 道のり）。`target/` はビルドの出力で、作り直せる。`.yomiyasu/` は文章の検査の道具 yomiyasu の記録で、
+/// 検査した文の写しと結果だけが入る。ほかの無視するファイルは、残すべきものか分からないので足さない。
 const DISPOSABLE: [&str; 2] = ["target/", ".yomiyasu/"];
 
 /// 作業用の worktree を渡した時刻。鍵を兼ねていて、[`Workspaces::work`] と片付けの1件分は
