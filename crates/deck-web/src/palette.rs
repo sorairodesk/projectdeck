@@ -559,6 +559,7 @@ mod tests {
             merge_queue: vec![],
             pr_reviews: vec![],
             said: vec![],
+            steps: vec![],
         }
     }
 

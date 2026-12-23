@@ -35,6 +35,7 @@ use crate::view::quote_reply::quote_button;
 use crate::view::saver::saver_signal;
 use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use crate::view::start_thread::{StartThreadButton, ThreadLinks};
+use crate::view::steps::StepList;
 use crate::view::time::{local_time, now, utc_offset_secs};
 use crate::view::trace::SessionTraceView;
 use crate::view::unread as reads;
@@ -1209,6 +1210,7 @@ fn Footer(
     });
     view! {
         <div class="composer">
+            <StepList shared=shared id=id />
             <Show when=move || !waiting.with(Vec::is_empty)>
                 <section class="composer-waiting" aria-label="答えを待っているもの">
                     {move || waiting.get().into_iter().map(waiting_view).collect_view()}
