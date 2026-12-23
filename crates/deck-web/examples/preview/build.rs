@@ -371,6 +371,7 @@ impl Builder {
         self.building("ほかの作業の組み立てが終わるのを待っている");
         let lock = File::create(&self.plan.lock).and_then(|file| file.lock().map(|()| file));
         // 鍵を待つあいだの変更も入るように、始める直前に見る。
+        let at = SystemTime::now();
         let (web, server) = {
             let mut inner = self.inner();
             inner.tried = Some(self.sources());
@@ -382,7 +383,7 @@ impl Builder {
         let began = Instant::now();
         let built = lock
             .map_err(|error| format!("{}: {error}", self.plan.lock.display()))
-            .and_then(|_held| self.build_parts(parts, web, server));
+            .and_then(|_held| self.build_parts(parts, at, web, server));
         match built {
             Ok(served) => {
                 println!("画面を差し替えた（{} 秒）", began.elapsed().as_secs());
@@ -398,6 +399,7 @@ impl Builder {
     fn build_parts(
         &self,
         parts: &mut Parts,
+        began: SystemTime,
         web: Snapshot,
         server: Snapshot,
     ) -> Result<Served, String> {
@@ -416,7 +418,7 @@ impl Builder {
                 "web-a"
             });
             self.building("画面を組み立てている（初回は数分かかる）");
-            self.compile(WEB, &web, (self.plan.web)(&next), "画面の組み立て")?;
+            self.compile(WEB, (began, &web), (self.plan.web)(&next), "画面の組み立て")?;
             shrink(&next);
             dir = Some(next);
         }
@@ -424,7 +426,12 @@ impl Builder {
         if parts.child.is_none() || parts.server.as_ref() != Some(&server) {
             self.building("見本のサーバーを組み立てている（初回は数分かかる）");
             let command = (self.plan.server)();
-            self.compile(SERVER, &server, command, "見本のサーバーの組み立て")?;
+            self.compile(
+                SERVER,
+                (began, &server),
+                command,
+                "見本のサーバーの組み立て",
+            )?;
             let (child, port) = self.start_server(parts.count)?;
             // 前のものは、ここで手放して止める。
             parts.child = Some(child);
@@ -446,11 +453,11 @@ impl Builder {
         })
     }
 
-    /// `first` が使うソース `sources` を、`command` で組み立てる。
+    /// `first` が使うソース（`began` に見た `sources`）を、`command` で組み立てる。
     fn compile(
         &self,
         first: &str,
-        sources: &Snapshot,
+        (began, sources): (SystemTime, &Snapshot),
         command: Command,
         what: &str,
     ) -> Result<(), String> {
@@ -466,8 +473,7 @@ impl Builder {
         // 途中で止まっても、次は変わったものを全部疑うように、先に書く。
         record.write(sources, None).map_err(fail)?;
         let built = self.command(command, what);
-        let until = Some(SystemTime::now());
-        record.write(sources, until).map_err(fail)?;
+        record.write(sources, Some(began)).map_err(fail)?;
         built
     }
 
@@ -812,7 +818,7 @@ mod tests {
             let clean = cargo.clone();
             plan.web = Box::new(move |out| {
                 let mut command = cargo(
-                    "run -q --offline > page && mkdir -p \"$OUT\" && mv page \"$OUT/index.html\"",
+                    "--version; while [ -e pause ]; do sleep 0.02; done; rm -f ran; cargo run -q --offline > page && touch ran && sleep 0.2 && mkdir -p \"$OUT\" && mv page \"$OUT/index.html\"",
                 );
                 command.env("OUT", out);
                 command
@@ -837,6 +843,21 @@ mod tests {
         fs::rename(deck.root.join("saved"), deck.root.join(main)).unwrap();
         deck.wait("ready");
         assert!(deck.get("/web/", "").contains("<p>one</p>"));
+        // 1回の組み立ての最中に、直して戻したとき。直した方を cargo が読んだあとでも、戻した中身になる。
+        deck.write(main, "fn main() { println!(\"<p>1ne</p>\") }");
+        deck.write("pause", "");
+        let _ = fs::remove_file(deck.root.join("ran"));
+        deck.wait("building");
+        fs::copy(deck.root.join(main), deck.root.join("saved")).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        deck.write(main, "fn main() { println!(\"<p>2wo</p>\") }");
+        fs::remove_file(deck.root.join("pause")).unwrap();
+        while !deck.root.join("ran").exists() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        fs::rename(deck.root.join("saved"), deck.root.join(main)).unwrap();
+        deck.wait("ready");
+        assert!(deck.get("/web/", "").contains("<p>1ne</p>"));
     }
 
     /// 動いているあいだに足した依存の crate の直しにも気づく。

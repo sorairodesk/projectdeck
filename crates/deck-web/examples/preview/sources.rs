@@ -3,15 +3,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// ファイル（リポジトリの根からの道のり）ごとの更新時刻と大きさ。前のものと同じなら、変わっていない
-/// （消えたファイルと、古い時刻のファイルに置き換わったものも分かる）。
-pub type Snapshot = BTreeMap<PathBuf, (SystemTime, u64)>;
+/// ファイル（リポジトリの根からの道のり）ごとの様子。前のものと同じなら、変わっていない（消えたファイルと、
+/// 古い時刻のファイルに置き換わったものも分かる）。
+pub type Snapshot = BTreeMap<PathBuf, Seen>;
 
-/// 控えから読んだもの：道のりごとの更新時刻（ナノ秒）と大きさ。
-type Noted = BTreeMap<String, (u64, u64)>;
+/// 1つのファイルの様子。時刻はナノ秒。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    /// 更新時刻。`mv` や `cp -p` は、元のファイルのものを引き継ぐ。
+    written: u64,
+    /// inode の変更時刻。`mv` や `cp -p` でも、置いた時刻になる。
+    placed: u64,
+    len: u64,
+}
+
+/// 更新時刻と置いた時刻が、これより離れていたら、別の所で書いたものを置いたと見る。
+const PLACED_LATER: u64 = 20_000_000;
 
 /// 全部の crate に効くファイル。
 const SHARED: [&str; 2] = ["Cargo.toml", "Cargo.lock"];
@@ -56,10 +67,15 @@ pub fn snapshot(root: &Path, firsts: &[&str]) -> Snapshot {
 
 fn note(root: &Path, file: &Path, out: &mut Snapshot) {
     if let Ok(meta) = fs::symlink_metadata(file)
-        && let Ok(changed) = meta.modified()
         && let Ok(rel) = file.strip_prefix(root)
     {
-        out.insert(rel.to_owned(), (changed, meta.len()));
+        let nanos = |secs: i64, rest: i64| (secs * 1_000_000_000 + rest) as u64;
+        let seen = Seen {
+            written: nanos(meta.mtime(), meta.mtime_nsec()),
+            placed: nanos(meta.ctime(), meta.ctime_nsec()),
+            len: meta.len(),
+        };
+        out.insert(rel.to_owned(), seen);
     }
 }
 
@@ -88,44 +104,56 @@ pub struct Record {
 }
 
 impl Record {
-    /// 控えを書く。`until` は組み立てが終わった時刻（始める前に書くときは `None`）。
-    pub fn write(&self, sources: &Snapshot, until: Option<SystemTime>) -> io::Result<()> {
-        let mut text = format!("{}\n", until.map_or(u64::MAX, nanos));
-        for (file, (changed, len)) in sources {
-            text.push_str(&format!("{} {len} {}\n", nanos(*changed), file.display()));
+    /// 控えを書く。`began` は組み立てを始めた時刻（終わる前に書くときは `None`）。
+    pub fn write(&self, sources: &Snapshot, began: Option<SystemTime>) -> io::Result<()> {
+        let mut text = format!("{}\n", began.map_or(u64::MAX, nanos));
+        for (file, seen) in sources {
+            let Seen {
+                written,
+                placed,
+                len,
+            } = seen;
+            text.push_str(&format!("{written} {placed} {len} {}\n", file.display()));
         }
         fs::write(&self.file, text)
     }
 
     /// `now` を組み立てるとき、cargo が変わったと気づかないかもしれない crate。控えがなければ `first` が使う
     /// crate の全部。
+    ///
+    /// その場で書いたファイル（更新時刻と置いた時刻が同じ）は疑わない：前の組み立ての始まりより新しければ、
+    /// cargo が自分で気づくか、もう新しい中身を読んでいる。
     pub fn distrusted(&self, root: &Path, first: &str, now: &Snapshot) -> Vec<String> {
-        let Some((until, before)) = self.read() else {
+        let Some((began, before)) = self.read() else {
             return crates_used_by(root, first).into_iter().collect();
         };
         let crates: BTreeSet<&str> = now
             .iter()
-            .filter(|(_, (changed, _))| nanos(*changed) <= until)
-            .filter(|(file, (changed, len))| {
-                before.get(&file.display().to_string()) != Some(&(nanos(*changed), *len))
+            .filter(|(file, seen)| before.get(&file.display().to_string()) != Some(seen))
+            .filter(|(_, seen)| {
+                seen.written <= began || seen.placed > seen.written.saturating_add(PLACED_LATER)
             })
             .filter_map(|(file, _)| file.strip_prefix("crates").ok()?.iter().next()?.to_str())
             .collect();
         crates.into_iter().map(str::to_owned).collect()
     }
 
-    fn read(&self) -> Option<(u64, Noted)> {
+    fn read(&self) -> Option<(u64, BTreeMap<String, Seen>)> {
         let text = fs::read_to_string(&self.file).ok()?;
         let mut lines = text.lines();
-        let until = lines.next()?.parse().ok()?;
+        let began = lines.next()?.parse().ok()?;
         let files = lines
             .map(|line| {
-                let mut parts = line.splitn(3, ' ');
-                let numbers = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
-                Some((parts.next()?.to_owned(), numbers))
+                let mut parts = line.splitn(4, ' ');
+                let seen = Seen {
+                    written: parts.next()?.parse().ok()?,
+                    placed: parts.next()?.parse().ok()?,
+                    len: parts.next()?.parse().ok()?,
+                };
+                Some((parts.next()?.to_owned(), seen))
             })
             .collect::<Option<_>>()?;
-        Some((until, files))
+        Some((began, files))
     }
 }
 
