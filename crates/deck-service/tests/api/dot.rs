@@ -1976,12 +1976,11 @@ fn a_reasoned_move_of_a_track_with_a_thread_does_not_stop_later_writes() {
             async move { written(&app, "move_track", arguments).await }
         };
 
-        // 1回目は節目のスレッドを作り、2回目からはそのスレッドに書き足す。
+        // 1回目は節目のスレッドを作り、2回目からはそのスレッドに書き足す。時計は進めないので、
+        // 同じ秒に続けて動かしても理由が抜けないことも見る。
         assert_eq!(move_to("done", "1回目").await["status"], "done");
         let thread = thread_of().await;
-        h.advance(1);
         assert_eq!(move_to("idea", "2回目").await["status"], "done");
-        h.advance(1);
 
         // 利用者の投稿と重なっても、投稿の番号は重ならず、抜けもない。
         let posts_path = format!("{thread}/posts");
