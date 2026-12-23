@@ -699,9 +699,9 @@ pub struct FileConfig {
     pub worktree_root: PathBuf,
     /// PR がマージされたか閉じられた作業の worktree を片付ける。省くと片付けない。動いている
     /// セッションも、そのフォルダを cwd にしたプロセスもない worktree のうち、何も失わないもの
-    /// （続きを送れるセッションがなく、変更・追跡していないファイル・`target/` 以外の無視する
-    /// ファイルがなく、HEAD が PR の head と同じ）は外し、そうでないものは `target/` だけを消す
-    /// （`Workspaces::clean_merged`）。
+    /// （続きを送れるセッションがなく、変更・追跡していないファイル・`target/` と `.yomiyasu/`
+    /// 以外の無視するファイルがなく、HEAD が PR の head と同じ）は外し、そうでないものは `target/`
+    /// だけを消す（`Workspaces::clean_merged`）。
     #[serde(default)]
     pub cleanup_merged_worktrees: bool,
     /// `owner/name` ごとの手元の clone。ここにないリポジトリの作業用セッションは起動できない。

@@ -555,6 +555,11 @@ enum Tidied {
 /// まで（起こす順番を待つ `queued` の前を含む）のあいだを覆う。
 const HANDED_OUT_GRACE: Duration = Duration::from_secs(600);
 
+/// git が無視していて、worktree を外すときに一緒に消えてよいフォルダ（`git status` が出す、最上位からの
+/// 道のり）。`target/` はビルドの出力で、作り直せる。`.yomiyasu/` は文章の検査の道具 yomiyasu の記録で、
+/// 検査した文の写しと結果だけが入る。ほかの無視するファイルは、残すべきものか分からないので足さない。
+const DISPOSABLE: [&str; 2] = ["target/", ".yomiyasu/"];
+
 /// 作業用の worktree を渡した時刻。鍵を兼ねていて、[`Workspaces::work`] と片付けの1件分は
 /// 同時に動かない。
 static HANDED_OUT: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
@@ -592,7 +597,7 @@ impl Workspaces {
     /// `git worktree prune` する。
     ///
     /// - 続きを送れるセッション（`idle` など）がない
-    /// - 変更も、追跡していないファイルもなく、git が無視するファイルは `target/` だけ
+    /// - 変更も、追跡していないファイルもなく、git が無視するファイルは [`DISPOSABLE`] だけ
     ///   （`.env` や `data/` のような、無視しているが残すべきかもしれないファイルがない）
     /// - HEAD が PR の head と同じ（push していないコミットがない）
     ///
@@ -788,7 +793,7 @@ impl Workspaces {
     }
 
     /// worktree を外しても何も失わないか。変更も追跡していないファイルもなく、git が無視する
-    /// ファイルは `target/` だけで、HEAD が PR の head と同じ。head が分からなければ、push したかを
+    /// ファイルは [`DISPOSABLE`] だけで、HEAD が PR の head と同じ。head が分からなければ、push したかを
     /// 確かめられないので `false`。
     fn nothing_to_lose(&self, path: &Path, head: Option<&str>) -> Result<bool, String> {
         let Some(head) = head else {
@@ -805,7 +810,11 @@ impl Workspaces {
                 "--untracked-files=normal",
             ],
         )?;
-        if !status.lines().all(|line| line == "!! target/") {
+        let disposable = |line: &str| {
+            line.strip_prefix("!! ")
+                .is_some_and(|path| DISPOSABLE.contains(&path))
+        };
+        if !status.lines().all(disposable) {
             return Ok(false);
         }
         Ok(self.shell.git(path, &["rev-parse", "HEAD"])? == head)
@@ -1537,6 +1546,38 @@ mod tests {
         assert_eq!(sweep.cleared, vec![path.clone()]);
         assert!(path.join("data/deck.sqlite3").exists());
         assert!(!path.join("target").exists());
+    }
+
+    #[test]
+    fn yomiyasu_records_do_not_keep_the_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (workspaces, paths, head) = built_worktrees(dir.path(), &[1, 2, 3]);
+        // yomiyasu は記録のフォルダに、自分も含めて全部を無視する `.gitignore` を置く。
+        let record = |folder: PathBuf| {
+            fs::create_dir_all(folder.join("inputs")).unwrap();
+            fs::write(folder.join(".gitignore"), "*\n").unwrap();
+            fs::write(folder.join("state.json"), "{}").unwrap();
+            fs::write(folder.join("inputs/a.bin"), "x").unwrap();
+        };
+        let [plain, with_data, nested] = paths.as_slice() else {
+            panic!("worktree は3つ: {paths:?}");
+        };
+        record(plain.join(".yomiyasu"));
+        // ほかに残すべきかもしれないファイルがあれば、記録も含めて残す。
+        record(with_data.join(".yomiyasu"));
+        fs::create_dir_all(with_data.join("data")).unwrap();
+        fs::write(with_data.join("data/deck.sqlite3"), "x").unwrap();
+        // 最上位でない同じ名前のフォルダは、yomiyasu の置き場所ではないので残す。
+        record(nested.join("notes/.yomiyasu"));
+
+        let works = [1, 2, 3].map(|issue| merged(issue, &head));
+        let sweep = workspaces.clean(&works, now(vec![]), Duration::ZERO);
+        assert_eq!(sweep.removed, vec![plain.clone()]);
+        assert_eq!(sweep.cleared, vec![with_data.clone(), nested.clone()]);
+        assert!(!plain.exists());
+        assert!(with_data.join("data/deck.sqlite3").exists());
+        assert!(with_data.join(".yomiyasu/inputs/a.bin").exists());
+        assert!(nested.join("notes/.yomiyasu/inputs/a.bin").exists());
     }
 
     #[test]
