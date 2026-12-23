@@ -265,6 +265,8 @@ impl StepList {
 struct Known {
     /// 当て終えた最新の発言の `seq`。まだ何も読んでいなければ `None`。
     newest: Option<u32>,
+    /// 初めて読んだときに失敗したか。次に引くときは、まだ試していないものより後に読む。
+    failed: bool,
     /// 結果を待つ呼び出し。
     waiting: Vec<ToolCall>,
     list: StepList,
@@ -276,7 +278,8 @@ pub(crate) struct StepsMemo {
     known: HashMap<SessionId, Known>,
     /// [`FIRST_READ_BUDGET`]。試験では変える。
     budget: Duration,
-    /// まだ読んでいないセッションが残っているか。起こし直した直後は、読んでみるまで残っているものとする。
+    /// まだ読もうとしていないセッションが残っているか。起こし直した直後は、読んでみるまで残っているものとする。
+    /// 読もうとして失敗したものは数えない（数えると、読めない間は [`Service::read_steps`] が終わらない）。
     unread: bool,
 }
 
@@ -324,8 +327,11 @@ impl StepsMemo {
                 recent.then_some((&session.id, newest, at))
             })
             .collect();
-        // 新しく動いたものから読む。
-        wanted.sort_by_key(|(_, _, at)| std::cmp::Reverse(*at));
+        // 新しく動いたものから読む。前に失敗したものは、まだ試していないものの時間を使わないよう後に回す。
+        wanted.sort_by_key(|(id, _, at)| {
+            let failed = self.known.get(*id).is_some_and(|known| known.failed);
+            (failed, std::cmp::Reverse(*at))
+        });
         let mut next = HashMap::new();
         let mut out = Vec::new();
         let mut first_read = None::<Instant>;
@@ -336,7 +342,8 @@ impl StepsMemo {
                 match first_read {
                     None => first_read = Some(Instant::now()),
                     Some(started) if started.elapsed() >= self.budget => {
-                        self.unread = true;
+                        self.unread |= !known.failed;
+                        next.insert(id.clone(), known);
                         continue;
                     }
                     Some(_) => {}
@@ -347,6 +354,7 @@ impl StepsMemo {
                     Ok(read) => known = read,
                     Err(error) => {
                         eprintln!("deck-service: セッション {id} の手順を読めない: {error}");
+                        known.failed = known.newest.is_none();
                     }
                 }
             }
@@ -362,7 +370,7 @@ impl Service {
     /// 読み残したセッションの手順を、短く区切って全部読む。区切りごとにロックを放し、ほかの要求を通す。
     ///
     /// 状態を返す前に呼ぶ。残したまま返すと、同じ版番号で中身の違う状態になり、次に出来事があるまで画面が
-    /// 欠けたままになる。
+    /// 欠けたままになる。1回ごとに、まだ試していないセッションが少なくとも1つ減るので、必ず終わる。
     pub(super) fn read_steps(&self, now: Timestamp) -> Result<(), StoreError> {
         loop {
             {
@@ -408,6 +416,7 @@ fn advance<S: StepSource + ?Sized>(
     }
     Ok(Known {
         newest: Some(newest),
+        failed: false,
         waiting,
         list,
     })

@@ -11,6 +11,7 @@ use deck_store::fake::MemoryStore;
 use serde_json::json;
 
 use super::*;
+use crate::{Clock, SystemClock};
 
 const NOW: i64 = 100 * 24 * 60 * 60;
 
@@ -408,11 +409,12 @@ fn leaves_out_old_and_observed_only_sessions() {
     assert_eq!(count(waiting, NOW + RECENT_SECS), 1);
 }
 
-/// 読んだ回数を数え、`fail` なら失敗する。
+/// 読んだ回数を数え、`fail` なら失敗する。`broken` のセッションは、呼び出しを読めない。
 struct Counted<'a> {
     store: &'a MemoryStore,
     calls: Cell<u32>,
     fail: Cell<bool>,
+    broken: &'a [&'a str],
 }
 
 impl Counted<'_> {
@@ -431,6 +433,9 @@ impl StepSource for Counted<'_> {
 
     fn calls(&self, session: &SessionId, after: Option<u32>) -> Result<Vec<ToolCall>, StoreError> {
         self.calls.set(self.calls.get() + 1);
+        if self.broken.contains(&session.0.as_str()) {
+            return Err(StoreError::Io("読めない".into()));
+        }
         self.store().calls(session, after)
     }
 
@@ -452,6 +457,7 @@ fn reads_only_when_a_message_arrived_and_keeps_the_list_when_it_cannot_read() {
         store: &chat.store,
         calls: Cell::new(0),
         fail: Cell::new(false),
+        broken: &[],
     };
     let sessions = [session("s", SessionState::Working)];
     let mut memo = StepsMemo::default();
@@ -465,12 +471,11 @@ fn reads_only_when_a_message_arrived_and_keeps_the_list_when_it_cannot_read() {
     assert!(memo.known.is_empty());
 }
 
-/// 起こし直した直後に多くのセッションがあっても、1回に読み始めるのは決めた時間まで。残りは次に読む。
-#[test]
-fn reads_the_newest_sessions_first_and_the_rest_next_time() {
+/// 手順を1つずつ書いた、`new`・`middle`・`old`（最後の発言が新しい順）の3つのセッション。
+fn three_sessions(now: i64) -> (MemoryStore, Vec<AgentSession>) {
     let mut store = MemoryStore::default();
     let mut sessions = Vec::new();
-    for (i, id) in ["old", "new", "middle"].into_iter().enumerate() {
+    for (id, before) in [("old", 3), ("new", 1), ("middle", 2)] {
         let mut chat = Chat::default();
         chat.create(1, id);
         let page = chat.store.messages(
@@ -482,32 +487,84 @@ fn reads_the_newest_sessions_first_and_the_rest_next_time() {
                 detail: deck_api::Detail::Full,
             },
         );
-        for mut message in page.unwrap().messages {
-            message.session = SessionId(id.into());
-            message.at = at(NOW + [0, 2, 1][i]);
-            store
-                .commit(at(NOW), vec![DeckEvent::MessageAppended(message)])
-                .unwrap();
-        }
-        sessions.push(session(id, SessionState::Idle));
+        let session = session(id, SessionState::Idle);
+        let mut events = vec![DeckEvent::SessionUpdated(session.clone())];
+        events.extend(page.unwrap().messages.into_iter().map(|mut message| {
+            message.session = session.id.clone();
+            message.at = at(now - before);
+            DeckEvent::MessageAppended(message)
+        }));
+        store.commit(at(now), events).unwrap();
+        sessions.push(session);
     }
-    let store: &dyn DeckStore = &store;
-    let mut memo = StepsMemo {
+    (store, sessions)
+}
+
+/// 初めて引くセッションを、1回に1つしか読めない覚え。
+fn short_of_time() -> StepsMemo {
+    StepsMemo {
         budget: Duration::ZERO,
         ..StepsMemo::default()
+    }
+}
+
+/// 1回引いて、手順が出たセッションと、読み残しがあるかを返す。
+fn read<S: StepSource + ?Sized>(
+    memo: &mut StepsMemo,
+    source: &S,
+    sessions: &[AgentSession],
+) -> (String, bool) {
+    let found = memo.steps(source, sessions, at(NOW));
+    let ids: Vec<_> = found.into_iter().map(|s| s.session.0).collect();
+    (ids.join(" "), memo.unread)
+}
+
+/// 起こし直した直後に多くのセッションがあっても、1回に読み始めるのは決めた時間まで。残りは次に読む。
+#[test]
+fn reads_the_newest_sessions_first_and_the_rest_next_time() {
+    let (store, sessions) = three_sessions(NOW);
+    let store: &dyn DeckStore = &store;
+    let mut memo = short_of_time();
+    for expected in [
+        ("new", true),
+        ("new middle", true),
+        ("new middle old", false),
+    ] {
+        let (ids, unread) = read(&mut memo, store, &sessions);
+        assert_eq!((ids.as_str(), unread), expected);
+    }
+    let all = StepsMemo::default().steps(store, &sessions, at(NOW));
+    assert_eq!(all.len(), 3);
+}
+
+/// 読めないセッションがあっても、残りを全部読んで終わる。読めないものは、次に引くときに読み直す。
+#[test]
+fn sessions_that_cannot_be_read_do_not_keep_it_reading() {
+    let (store, sessions) = three_sessions(NOW);
+    let mut source = Counted {
+        store: &store,
+        calls: Cell::new(0),
+        fail: Cell::new(false),
+        broken: &["new", "middle"],
     };
-    let mut read = || {
-        let found = memo.steps(store, &sessions, at(NOW + 3));
-        let ids: Vec<_> = found.into_iter().map(|s| s.session.0).collect();
-        (ids.join(" "), memo.unread)
-    };
-    assert_eq!(read(), ("new".into(), true));
-    assert_eq!(read(), ("new middle".into(), true));
-    assert_eq!(read(), ("new middle old".into(), false));
-    assert_eq!(
-        StepsMemo::default()
-            .steps(store, &sessions, at(NOW + 3))
-            .len(),
-        3
-    );
+    let mut memo = short_of_time();
+    for expected in [("", true), ("", true), ("old", false), ("old", false)] {
+        let (ids, unread) = read(&mut memo, &source, &sessions);
+        assert_eq!((ids.as_str(), unread), expected);
+    }
+    assert_eq!(source.calls.get(), 4);
+    source.broken = &[];
+    let mut read_again = || read(&mut memo, &source, &sessions).0;
+    assert_eq!(read_again(), "old new");
+    assert_eq!(read_again(), "new old middle");
+}
+
+/// 起こし直した直後の1回目の状態にも、時間切れで切らずに全部のセッションの手順が入る。
+#[test]
+fn the_first_state_has_every_session() {
+    let home = tempfile::tempdir().unwrap();
+    let (store, _) = three_sessions(SystemClock.now().unix_secs());
+    let service = super::super::checkpoints::tests::service_over(home.path(), Box::new(store));
+    lock(&service.inner).steps = short_of_time();
+    assert_eq!(service.snapshot().unwrap().steps.len(), 3);
 }

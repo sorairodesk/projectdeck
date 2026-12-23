@@ -240,6 +240,8 @@ async fn run(
 ) {
     let mut need_state = true;
     let mut failures: u32 = 0;
+    // 開き直しても覚えておく。開き直す前に呼んだ道具の結果が、あとから届くためである。
+    let step_calls = Rc::<RefCell<deck::StepCalls>>::default();
     loop {
         liveness.settle();
         // 古いストリームは先に閉じる。取り直す間の出来事は、取ったあとの `since` で受け直す。
@@ -273,7 +275,7 @@ async fn run(
         let notify = {
             let resync = Rc::clone(&resync);
             let outdated = Rc::clone(&outdated);
-            let step_calls = RefCell::<deck::StepCalls>::default();
+            let step_calls = Rc::clone(&step_calls);
             let liveness = liveness.clone();
             move |notice: StreamNotice| {
                 on_notice(shared, &resync, &outdated, &step_calls, &liveness, notice)
