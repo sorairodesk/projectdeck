@@ -1881,6 +1881,76 @@ async fn the_dot_cannot_adopt_an_idea_and_leaves_its_move_reason_in_the_thread()
     assert!(is_error, "{text}");
 }
 
+/// 書き込みどうしが待ち合って止まると、`#[tokio::test]` は終わるときに止まったスレッドを待ち続ける。
+/// 止まったことを失敗として出せるように、時間を切り、残ったスレッドは待たずに捨てる。
+fn must_return(scenario: impl Future<Output = ()>) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let ended = runtime.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), scenario).await
+    });
+    runtime.shutdown_background();
+    assert!(ended.is_ok(), "Deck の書き込みが止まったまま返らない");
+}
+
+#[test]
+fn a_reasoned_move_of_a_track_with_a_thread_does_not_stop_later_writes() {
+    must_return(async {
+        let (h, app) = dot_harness(MemoryStore::default()).await;
+        let created = written(&app, "create_track", serde_json::json!({ "title": "候補" })).await;
+        let track = created["track"]["id"].as_str().unwrap().to_string();
+        let thread_of = || async {
+            let threads: ThreadListPage = read(h.get("/v2/projects/p/threads").await).await;
+            let found = threads
+                .threads
+                .iter()
+                .find(|t| t.anchor.channel == ChannelRef::Track(TrackId(track.clone())))
+                .expect("Track のスレッドがある");
+            format!("/v2/threads/{}", found.id.0)
+        };
+        let move_to = |column: &str, reason: &str| {
+            let arguments =
+                serde_json::json!({ "track": track, "column": column, "reason": reason });
+            let app = app.clone();
+            async move { written(&app, "move_track", arguments).await }
+        };
+
+        // 1回目は節目のスレッドを作り、2回目からはそのスレッドに書き足す。
+        assert_eq!(move_to("done", "1回目").await["status"], "done");
+        let thread = thread_of().await;
+        h.advance(1);
+        assert_eq!(move_to("idea", "2回目").await["status"], "done");
+        h.advance(1);
+
+        // 利用者の投稿と重なっても、投稿の番号は重ならず、抜けもない。
+        let posts_path = format!("{thread}/posts");
+        let post = |n: usize| {
+            let request = AddTextPostRequest {
+                idempotency_key: IdempotencyKey(format!("post-{n}")),
+                body: format!("投稿{n}"),
+                author: None,
+            };
+            let (h, path) = (&h, &posts_path);
+            async move { read::<ThreadPost>(h.post(path, &request).await).await }
+        };
+        let (moved, ..) = tokio::join!(move_to("done", "3回目"), post(1), post(2), post(3));
+        assert_eq!(moved["status"], "done");
+
+        let page: ThreadPage = read(h.get(&thread).await).await;
+        assert_eq!(
+            page.posts.iter().map(|p| p.pos).collect::<Vec<_>>(),
+            (0..6).collect::<Vec<_>>()
+        );
+        for reason in ["1回目", "2回目", "3回目"] {
+            let told = page.posts.iter().filter(|p| p.body.ends_with(reason));
+            assert_eq!(told.count(), 1, "{reason}: {:?}", page.posts);
+        }
+
+        // そのあとの bot の書き込みも通る。
+        let after = written(&app, "create_track", serde_json::json!({ "title": "次" })).await;
+        assert_eq!(after["status"], "done");
+    });
+}
+
 #[tokio::test]
 async fn a_track_moved_while_waiting_is_not_moved_back_by_permission() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
