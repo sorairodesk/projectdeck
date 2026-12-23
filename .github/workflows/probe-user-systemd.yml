@@ -1,0 +1,51 @@
+# #1237 段0 の試し。develop には入れない。
+name: 試し（利用者の systemd と cgroup v2）
+
+on:
+  push:
+    branches: [claude/project-thread-9z2a03]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash .github/probe/user-systemd.sh
+
+  # PR #782 の、普段は飛ばしている本物の cgroup の試験
+  real-cgroup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 146896359e25c0337a3f3ae824d6189a70be6f6a
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: 利用者の systemd を使えるようにする
+        run: |
+          if ! systemd-run --user --wait --quiet --collect true; then
+            sudo loginctl enable-linger "$(id -un)"
+            sudo systemctl start "user@$(id -u).service"
+            echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+            echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+          fi
+      - name: ビルド
+        run: |
+          cargo test --locked -p deck-agent --test stop_real_cgroup --no-run 2>&1 | tee agent.txt
+          cargo test --locked -p deck-service --test real_cgroup --no-run
+      - name: deck-agent の試験
+        run: |
+          bin=$(sed -n 's/.*(\(target[^)]*\)).*/\1/p' agent.txt | tail -1)
+          systemd-run --user --wait --pipe --collect --working-directory="$PWD" -p Delegate=yes -p KillMode=mixed -E DECK_EXEC_CGROUP=1 -E PATH="$PATH" "$PWD/$bin" --ignored --test-threads=1
+      - name: deck-service の試験
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p deck-service --test real_cgroup -- --ignored --test-threads=1
