@@ -813,6 +813,9 @@ impl Service {
             )?;
             self.publish(&inner, rev, count)?;
             drop(inner);
+            // 理由の投稿は、番号を決めるために `runtime` のロックを自分で取る。持ったまま呼ぶと、
+            // 自分を待って止まり、あとの書き込みも全部止まる。
+            drop(runtime);
             self.post_move_reason(&write, now);
             return Ok(value);
         }
@@ -820,7 +823,7 @@ impl Service {
     }
 
     /// bot が理由を添えて Track を動かしたら、理由を Track のスレッドに1行書く。書けなくても、
-    /// 動かしたことは取り消さない。
+    /// 動かしたことは取り消さない。`runtime` と `inner` のロックを持たずに呼ぶ。
     fn post_move_reason(&self, write: &DotWrite, now: Timestamp) {
         let DotWrite::MoveTrack {
             track,
