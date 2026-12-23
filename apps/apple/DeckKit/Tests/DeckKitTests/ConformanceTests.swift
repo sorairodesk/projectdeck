@@ -30,6 +30,12 @@ final class ConformanceTests: XCTestCase {
         case "agent_defaults": try roundTrip(AgentDefaults.self, name)
         case "harnesses_response": try roundTrip(HarnessesResponse.self, name)
         case "set_project_harness_request": try roundTrip(SetProjectHarnessRequest.self, name)
+        case "claude_accounts_response": try roundTrip(ClaudeAccountsResponse.self, name)
+        case "set_project_claude_account_request": try roundTrip(SetProjectClaudeAccountRequest.self, name)
+        case "attention_limits": try roundTrip(AttentionLimits.self, name)
+        case "attention_seen", "attention_seen_closed": try roundTrip(AttentionSeen.self, name)
+        case "seen_request": try roundTrip(SeenRequest.self, name)
+        case "set_attention_limit_request": try roundTrip(SetAttentionLimitRequest.self, name)
         case "notification_settings": try roundTrip(NotificationSettings.self, name)
         case "notification_attempt": try roundTrip(NotificationAttempt.self, name)
         case "set_notification_settings_request": try roundTrip(SetNotificationSettingsRequest.self, name)
@@ -47,6 +53,12 @@ final class ConformanceTests: XCTestCase {
         case "host_status": try roundTrip(HostStatus.self, name)
         case "cost_ledger": try roundTrip(CostLedger.self, name)
         case "cost_ledger_query": try roundTrip(CostLedgerQuery.self, name)
+        case "run_tally_table": try roundTrip(RunTallyTable.self, name)
+        case "run_tally_query": try roundTrip(RunTallyQuery.self, name)
+        case "model_suggestion": try roundTrip(ModelSuggestion.self, name)
+        case "model_suggestion_query": try roundTrip(ModelSuggestionQuery.self, name)
+        case "calibration_stats": try roundTrip(CalibrationStats.self, name)
+        case "calibration_stats_query": try roundTrip(CalibrationStatsQuery.self, name)
         case "set_device_available_request": try roundTrip(SetDeviceAvailableRequest.self, name)
         case "project_hosts": try roundTrip(ProjectHosts.self, name)
         case "set_project_hosts_request": try roundTrip(SetProjectHostsRequest.self, name)
@@ -144,6 +156,7 @@ final class ConformanceTests: XCTestCase {
         case _ where name.hasPrefix("answer_request_"): try roundTrip(AnswerRequest.self, name)
         case _ where name.hasPrefix("api_error_"): try roundTrip(ApiError.self, name)
         case _ where name.hasPrefix("triage_track_request_"): try roundTrip(TriageTrackRequest.self, name)
+        case _ where name.hasPrefix("track_provenance_"): try roundTrip(TrackProvenance.self, name)
         case _ where name.hasPrefix("attention_item_"): try roundTrip(AttentionItem.self, name)
         case _ where name.hasPrefix("session_response_"): try roundTrip(SessionResponse.self, name)
         case _ where name.hasPrefix("event_"):
@@ -160,7 +173,16 @@ final class ConformanceTests: XCTestCase {
     func testEveryFixtureRoundTrips() throws {
         let files = try FileManager.default.contentsOfDirectory(atPath: fixtureDirectory.path)
         // 一つの式にまとめると、macOS の型の確かめが時間切れになる。型を書いて分ける。
-        let skipped: Set<String> = ["routes", "constants"]
+        // 注意予算の5件は、deck-api の型に `#[typeshare]` を付けておらず、Swift の型がないので外す。
+        // Swift で使うときは、型を生成して `check` に case を足し、ここから外す。
+        let skipped: Set<String> = [
+            "routes", "constants",
+            "attention_pressure_policy_snapshot",
+            "attention_pressure_query",
+            "attention_pressure_response",
+            "pressure_error_body",
+            "set_pressure_policy_request",
+        ]
         var names: [String] = []
         for file in files where file.hasSuffix(".json") {
             let name = String(file.dropLast(5))

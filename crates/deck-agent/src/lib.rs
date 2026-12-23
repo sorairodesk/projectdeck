@@ -11,14 +11,18 @@
 //!   記憶と引き継ぎの Markdown は [`DotFiles`]。
 //! - [`IdeaDrafter`]：Idea の一言から Issue の下書きを作る。本物は [`ClaudeIdeaDrafter`]。
 //! - [`PrReviewer`]：マージキューの前の独立レビュー。PR の差分を読み、merge してよい内容かを判断する。
-//!   本物は [`ClaudePrReviewer`]。
+//!   本物は [`ClaudePrReviewer`]。2人目（別の会社のモデル）は [`AntigravityPrReviewer`]。
 //! - [`classify_tool`]・[`RiskPolicy`]：権限の確認をリスクの段階に分け、段階ごとに自動で許可するか、
 //!   聞くか、断るかを決める。
 //! - [`otel`]：Claude Code 自身のトレース（OpenTelemetry）を Deck へ送らせ、受けたものを読む（#524）。
+//! - [`WeeklyPicker`]：週の振り返りから、来週の判断に効く材料を根拠つきで選ぶ（#230）。本物は
+//!   [`ClaudeWeeklyPicker`]。
 //! - [`ProcessPool`]：同時に動かすプロセスの数を抑え、無操作のプロセスを止める [`AgentRuntime`]。
 
+mod account;
 mod base;
 mod check;
+mod cli_version;
 mod dot;
 mod draft;
 mod executor;
@@ -29,6 +33,7 @@ pub mod otel;
 mod pool;
 mod process;
 mod review;
+mod review_antigravity;
 mod risk;
 mod runtime;
 mod spec;
@@ -36,9 +41,12 @@ mod stamp;
 #[cfg(test)]
 mod testing;
 mod trace;
+mod weekly_pick;
 
+pub use account::*;
 pub use base::*;
 pub use check::*;
+pub use cli_version::{CliVersion, Probe as CliVersionProbe};
 pub use dot::*;
 pub use draft::*;
 pub use executor::*;
@@ -46,7 +54,9 @@ pub use memory::{DotFiles, dot_dir_name};
 pub use pool::*;
 pub use process::*;
 pub use review::*;
+pub use review_antigravity::*;
 pub use risk::*;
 pub use runtime::*;
 pub use spec::*;
 pub use stamp::*;
+pub use weekly_pick::*;

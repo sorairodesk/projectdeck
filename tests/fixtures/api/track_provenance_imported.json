@@ -1,0 +1,16 @@
+{
+  "adoptions": [
+    {
+      "approval": "Duet のチャット 2026-12-14 11:38 JST、利用者の指示",
+      "at": "2026-12-14T02:38:00Z",
+      "by": {
+        "data": "duet",
+        "kind": "gateway"
+      }
+    }
+  ],
+  "created_by": {
+    "kind": "imported"
+  },
+  "track": "tr6a1f0000-0123456789abcdef"
+}

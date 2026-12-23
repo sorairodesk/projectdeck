@@ -9,6 +9,8 @@
 //!
 //! - 値を持つ enum は `#[serde(tag = "kind", content = "data")]`（隣接タグ）にし、
 //!   各 variant は struct を1つ包む形にする。値を持たない enum は snake_case の文字列にする。
+//!   読み取りは derive にせず、`adjacent_deserialize!`（`adjacent.rs`）で書く。derive は `data` が先に来た
+//!   ときのための溜め置きを variant ごとに作り、Web の WASM を大きくするため（#745）。
 //! - 整数は `u32` を使う。typeshare が `i64`・`u64` を受けず、JS の数は 2^53 までしか正確に
 //!   表せないため。例外は全体の版番号 [`Rev`] とセッションの累計 [`UsageTotal`] と5時間の利用枠 [`ClaudeUsage`] のトークン数で、`i64` を 54 ビットの範囲（typeshare の `I54`）
 //!   として書き出す。
@@ -16,17 +18,22 @@
 //! - 値のない `Option` は JSON に書かない（`skip_serializing_if`）。読むときは欠けていれば `None`。
 
 mod activity;
+mod adjacent;
 mod agent_list;
 mod api;
 mod approval;
 mod attachment;
 mod attention;
+mod attention_seen;
 mod auth;
 mod board;
+mod calibration;
 mod checkpoint;
+mod claude_accounts;
 mod conversation;
 mod coordinator;
 mod cost_ledger;
+mod decision_explanation;
 mod deck;
 mod device;
 mod diff;
@@ -39,6 +46,7 @@ mod idea;
 mod idea_triage;
 mod ids;
 mod mcp_call;
+mod mcp_scope;
 mod mcp_server;
 mod measurement;
 mod merge_queue;
@@ -47,12 +55,14 @@ mod overnight;
 mod percent;
 mod perf;
 mod pr_review;
+mod pressure;
 mod project_hue;
 mod project_kind;
 mod report;
 mod reversal;
 mod review_scores;
 mod risk;
+mod run_tally;
 mod said;
 mod search_log;
 mod send_queue;
@@ -60,6 +70,7 @@ mod session;
 mod settings;
 mod thread;
 mod time;
+mod time_use;
 mod trace;
 mod track;
 mod ui_pick;
@@ -72,12 +83,16 @@ pub use api::*;
 pub use approval::*;
 pub use attachment::*;
 pub use attention::*;
+pub use attention_seen::*;
 pub use auth::*;
 pub use board::*;
+pub use calibration::*;
 pub use checkpoint::*;
+pub use claude_accounts::*;
 pub use conversation::*;
 pub use coordinator::*;
 pub use cost_ledger::*;
+pub use decision_explanation::*;
 pub use deck::*;
 pub use device::*;
 pub use diff::*;
@@ -90,6 +105,7 @@ pub use idea::*;
 pub use idea_triage::*;
 pub use ids::*;
 pub use mcp_call::*;
+pub use mcp_scope::*;
 pub use mcp_server::*;
 pub use measurement::*;
 pub use merge_queue::*;
@@ -98,12 +114,14 @@ pub use overnight::*;
 pub use percent::*;
 pub use perf::*;
 pub use pr_review::*;
+pub use pressure::*;
 pub use project_hue::*;
 pub use project_kind::*;
 pub use report::*;
 pub use reversal::*;
 pub use review_scores::*;
 pub use risk::*;
+pub use run_tally::*;
 pub use said::*;
 pub use search_log::*;
 pub use send_queue::*;
@@ -111,6 +129,7 @@ pub use session::*;
 pub use settings::*;
 pub use thread::*;
 pub use time::*;
+pub use time_use::*;
 pub use trace::*;
 pub use track::*;
 pub use ui_pick::*;

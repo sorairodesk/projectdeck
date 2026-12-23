@@ -42,6 +42,8 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::answer::{self, Dropped, Hold, Holds, Notice, Outcome, SentAnswer};
 use crate::view::choices::{ChoiceButtons, ChoiceItem};
+use crate::view::explained::ExplainedGate;
+use crate::view::time::{now, utc_offset_secs};
 use crate::{browser, client};
 
 /// 閉じた判断待ちの知らせに出す、問いの長さの上限（文字）。
@@ -103,8 +105,10 @@ fn show_receipt(id: AttentionId, text: String, ok: bool) {
     });
 }
 
-/// サービスが返した閉じた判断待ちから、答え終えた知らせを出す。
-fn receipt_for(item: &AttentionItem) {
+/// サービスが返した閉じた判断待ちから、答え終えた知らせを出す。答えはどの道（1タップの持ち・文章・権限の確認）
+/// でもここを通るので、似た判断待ちへ同じ答えを送るのもここから始める（切り替えを入れたものだけ、#270）。
+pub(crate) fn receipt_for(item: &AttentionItem) {
+    super::attention::answered(item);
     let summary = item
         .display
         .as_ref()
@@ -489,6 +493,9 @@ struct Sending {
     busy: RwSignal<bool>,
     done: RwSignal<bool>,
     error: RwSignal<Option<String>>,
+    /// 戻し方がないので、選んで進められない（#668）。答える前から分かるとき（[`answer::refuses_choice`]）と、
+    /// 選んで答えて `rollback_needed` で断られたとき（前の版の画面から答えたなど）に立てる。
+    rollback: RwSignal<bool>,
 }
 
 impl Sending {
@@ -520,6 +527,10 @@ impl Sending {
                     receipt_for(&item);
                     self.done.try_set(true);
                 }
+                Err(failure) if answer::needs_rollback(&failure) => {
+                    // 断りの文ではなく、選べない理由と取り下げて聞き直す道を欄の中に出す。
+                    self.rollback.try_set(true);
+                }
                 Err(failure) => {
                     // 送っている間に判断待ちが閉じて回答の欄が消えていると、欄の中の理由は見えない。
                     // そのときは欄の外の知らせで、届かなかったことを伝える。
@@ -539,7 +550,13 @@ impl Sending {
 }
 
 #[component]
-pub fn AnswerPanel(item: AttentionItem) -> impl IntoView {
+pub fn AnswerPanel(
+    item: AttentionItem,
+    /// 提示版の対象外と分かっているとき（呼び出し側のカードがすでに確かめた）。再び提示版を取らない。
+    /// 印（`display.explained`）が `true` のときだけ、提示版を取る。
+    #[prop(optional)]
+    ungated: bool,
+) -> impl IntoView {
     let sending = Sending {
         id: StoredValue::new(item.id.clone()),
         ask: StoredValue::new(short_ask(&item)),
@@ -547,13 +564,29 @@ pub fn AnswerPanel(item: AttentionItem) -> impl IntoView {
         busy: RwSignal::new(false),
         done: RwSignal::new(false),
         error: RwSignal::new(None),
+        rollback: RwSignal::new(answer::refuses_choice(&item)),
     };
     let body = match &item.permission {
         Some(request) if item.kind == AttentionKind::Permission => {
             view! { <PermissionAnswer item=item.clone() request=request.clone() sending=sending /> }
                 .into_any()
         }
-        _ => view! { <ReplyAnswer item=item sending=sending /> }.into_any(),
+        // 正式パック（#246）の対象なら、提示版を描いて提示版の ID で答える欄にする。対象外は従来の欄。
+        _ if ungated || crate::answer::shows_live_question(&item) => {
+            view! { <ReplyAnswer item=item.clone() sending=sending /> }.into_any()
+        }
+        _ => {
+            let plain = item.clone();
+            view! {
+                <ExplainedGate
+                    item=item
+                    fallback=std::sync::Arc::new(move || {
+                        view! { <ReplyAnswer item=plain.clone() sending=sending /> }.into_any()
+                    })
+                />
+            }
+            .into_any()
+        }
     };
     view! {
         <div class="answer">
@@ -808,18 +841,27 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
         holds.with(|h| h.get(&id).map(|held| held.hold.clone()).unwrap_or_default())
     });
     let text = RwSignal::new(String::new());
+    // 戻せない判断（#268）は、選んだあとにもう一度押して決める。
+    let heavy = answer::needs_second_press(&item, now());
+    let how = StoredValue::new(reversal_how(&item));
+    let reversal = reversal_view(&item);
+    // 戻し方がなく選んで進められない（#668）。答える前から分かるときと、選んで断られたとき。
+    let blocked = Signal::derive(move || sending.rollback.get() || hold.with(Hold::needs_rollback));
     let choices = if answer::answers_in_one_tap(&item) {
-        Some(one_tap_choices(&item, sending, hold))
+        Some(one_tap_choices(&item, sending, hold, heavy, how, blocked))
     } else if item.options.is_empty() {
         None
     } else {
-        Some(multi_choices(&item, sending))
+        Some(multi_choices(&item, sending, heavy, how, blocked))
     };
     let others_locked = move || sending.locked() || hold.with(Hold::locks_other_answers);
+    let rollback =
+        (!item.options.is_empty()).then(|| rollback_view(sending, blocked, others_locked));
     let can_edit = item.display.as_ref().is_some_and(|d| d.can_edit)
         && !item.options.is_empty()
         && !item.multi_select;
-    let edit = can_edit.then(|| edit_choice_view(&item, sending, others_locked));
+    let edit = can_edit
+        .then(|| edit_choice_view(&item, sending, move || others_locked() || blocked.get()));
     let missing = item
         .display
         .as_ref()
@@ -827,7 +869,9 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
         .unwrap_or_default();
     let missing = (!missing.is_empty()).then(|| missing_view(missing, text, others_locked));
     view! {
+        {reversal}
         {missing}
+        {rollback}
         {choices}
         {edit}
         <textarea
@@ -853,6 +897,7 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
             <button
                 type="button"
                 disabled=others_locked
+                hidden=move || blocked.get()
                 on:click=move |_| {
                     sending.send(AttentionAnswer::Dismiss(DismissAnswer { reason: None }))
                 }
@@ -860,6 +905,36 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
                 "取り下げ"
             </button>
         </div>
+    }
+}
+
+/// 戻し方がなく選んで進められない判断待ち（#668）の、理由と次の一手。取り下げると、サービスが戻し方を
+/// 付けて聞き直すよう頼んだ側に返す。選べるようになるまでは出さない（`blocked` が偽なら空）。
+fn rollback_view(
+    sending: Sending,
+    blocked: Signal<bool>,
+    locked: impl Fn() -> bool + Copy + Send + Sync + 'static,
+) -> impl IntoView {
+    move || {
+        blocked.get().then(|| {
+            view! {
+                <div class="notice notice-amber answer-rollback" role="status" data-ui="answer-rollback-needed">
+                    <p>{format!("{}。", answer::ROLLBACK_BLOCKED_TEXT)}</p>
+                    <p class="weak">"取り下げると、戻し方を付けて聞き直すよう頼んだ側に返します。"</p>
+                    <button
+                        type="button"
+                        class="notice-action"
+                        data-ui="answer-rollback-dismiss"
+                        disabled=locked
+                        on:click=move |_| {
+                            sending.send(AttentionAnswer::Dismiss(DismissAnswer { reason: None }))
+                        }
+                    >
+                        {answer::ROLLBACK_DISMISS_LABEL}
+                    </button>
+                </div>
+            }
+        })
     }
 }
 
@@ -893,8 +968,86 @@ fn missing_view(
     }
 }
 
-/// 1つ選択：押すと送る待ちに入り、その下に取り消しと残り時間を出す。
-fn one_tap_choices(item: &AttentionItem, sending: Sending, hold: Memo<Hold>) -> AnyView {
+/// 戻しやすさの欄（#268）。札（すぐ戻せる・いつまで戻せる・戻せない）と、戻し方か通したあとの手当て。
+fn reversal_view(item: &AttentionItem) -> Option<AnyView> {
+    let plan = answer::reversal_of(item)?;
+    let at = now();
+    let tone = answer::reversal_tone(&plan, at);
+    let badge = answer::reversal_badge(&plan, at, utc_offset_secs());
+    let class = match tone {
+        answer::ReversalTone::Light => "answer-reversal",
+        answer::ReversalTone::Windowed => "answer-reversal windowed",
+        answer::ReversalTone::Heavy => "answer-reversal heavy",
+    };
+    let how = reversal_how(item);
+    let missing = (how.is_none() && tone == answer::ReversalTone::Heavy)
+        .then(|| view! { <p class="weak">"戻し方は添えられていません。"</p> });
+    Some(
+        view! {
+            <div class=class data-ui="answer-reversal">
+                <p><span class=tone.class()>{badge}</span></p>
+                {how.map(|(label, text)| view! {
+                    <p class="answer-reversal-how">
+                        <span class="weak">{format!("{label}：")}</span>
+                        {text}
+                    </p>
+                })}
+                {missing}
+            </div>
+        }
+        .into_any(),
+    )
+}
+
+/// 戻し方の欄の名前と中身。添えていなければ `None`。
+fn reversal_how(item: &AttentionItem) -> Option<(&'static str, String)> {
+    let plan = answer::reversal_of(item)?;
+    let how = plan
+        .how
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())?;
+    Some((answer::reversal_how_label(&plan), how.to_owned()))
+}
+
+/// 戻せない判断で、選んだあとに出す確かめ。もう一度押すと決まる。
+fn second_press_view(
+    note: String,
+    how: StoredValue<Option<(&'static str, String)>>,
+    decide_label: String,
+    decide: impl Fn() + Send + Sync + 'static,
+    back: impl Fn() + Send + Sync + 'static,
+) -> AnyView {
+    view! {
+        <div class="answer-confirm" role="status" data-ui="answer-second-press">
+            <p class="answer-confirm-text">{note}</p>
+            {how.get_value().map(|(label, text)| view! {
+                <p class="answer-reversal-how">
+                    <span class="weak">{format!("{label}：")}</span>
+                    {text}
+                </p>
+            })}
+            <div class="actions">
+                <button type="button" class="primary" on:click=move |_| decide()>
+                    {decide_label}
+                </button>
+                <button type="button" on:click=move |_| back()>"選び直す"</button>
+            </div>
+        </div>
+    }
+    .into_any()
+}
+
+/// 1つ選択：押すと送る待ちに入り、その下に取り消しと残り時間を出す。戻せない判断は、押すと戻せない
+/// ことを出し、もう一度押すと送る待ちに入る（数秒の取り消しはそのあとも付く）。
+fn one_tap_choices(
+    item: &AttentionItem,
+    sending: Sending,
+    hold: Memo<Hold>,
+    heavy: bool,
+    how: StoredValue<Option<(&'static str, String)>>,
+    blocked: Signal<bool>,
+) -> AnyView {
     let labels = StoredValue::new(item.options.clone());
     let buttons = (0_u32..)
         .zip(&item.options)
@@ -903,18 +1056,37 @@ fn one_tap_choices(item: &AttentionItem, sending: Sending, hold: Memo<Hold>) -> 
             recommended: item.recommended == Some(index),
         })
         .collect();
-    let chosen = Signal::derive(move || hold.with(|h| h.chosen().map(|i| i as usize)));
-    let locked = Signal::derive(move || sending.locked() || hold.with(Hold::locks_choices));
-    let pick = {
+    // 戻せない判断で、選んで確かめを出している肢。
+    let confirming = RwSignal::new(None::<u32>);
+    let chosen = Signal::derive(move || {
+        hold.with(|h| h.chosen())
+            .or_else(|| confirming.get())
+            .map(|i| i as usize)
+    });
+    let locked =
+        Signal::derive(move || sending.locked() || blocked.get() || hold.with(Hold::locks_choices));
+    let decide = {
         let id = item.id.clone();
         let ask = short_ask(item);
-        Callback::new(move |index: usize| {
-            let Some(label) = labels.with_value(|l| l.get(index).cloned()) else {
+        move |index: u32| {
+            let Some(label) = labels.with_value(|l| l.get(index as usize).cloned()) else {
                 return;
             };
-            if let Ok(index) = u32::try_from(index) {
-                hold_choice(id.clone(), index, label, ask.clone());
+            confirming.set(None);
+            hold_choice(id.clone(), index, label, ask.clone());
+        }
+    };
+    let pick = {
+        let decide = decide.clone();
+        Callback::new(move |index: usize| {
+            let Ok(index) = u32::try_from(index) else {
+                return;
+            };
+            if heavy && confirming.get_untracked() != Some(index) {
+                confirming.set(Some(index));
+                return;
             }
+            decide(index);
         })
     };
     let id = StoredValue::new(item.id.clone());
@@ -925,15 +1097,39 @@ fn one_tap_choices(item: &AttentionItem, sending: Sending, hold: Memo<Hold>) -> 
     };
     let status = move || {
         match hold.get() {
-        Hold::Idle => view! {
-            <p class="weak answer-hint">
-                {format!(
-                    "押すと {} 秒後に送ります。送るまでは取り消せます。",
-                    answer::UNDO_MS / 1_000.0,
-                )}
-            </p>
-        }
-        .into_any(),
+        // 選べない理由は [`rollback_view`] が出すので、押し方の案内は出さない。
+        Hold::Idle if blocked.get() => ().into_any(),
+        Hold::RollbackNeeded { .. } => ().into_any(),
+        Hold::Idle => match confirming.get() {
+            Some(index) => {
+                let decide = decide.clone();
+                second_press_view(
+                    answer::second_press_note(&label_of(index)),
+                    how,
+                    format!("「{}」で決める", label_of(index)),
+                    move || decide(index),
+                    move || confirming.set(None),
+                )
+            }
+            None if heavy => view! {
+                <p class="weak answer-hint">
+                    {format!(
+                        "戻せない判断です。押すと戻せないことを出し、もう一度押すと決まります。決めたあと {} 秒は取り消せます。",
+                        answer::UNDO_MS / 1_000.0,
+                    )}
+                </p>
+            }
+            .into_any(),
+            None => view! {
+                <p class="weak answer-hint">
+                    {format!(
+                        "押すと {} 秒後に送ります。送るまでは取り消せます。",
+                        answer::UNDO_MS / 1_000.0,
+                    )}
+                </p>
+            }
+            .into_any(),
+        },
         Hold::Held { index, due_ms } => {
             // 残りの時間だけ帯を縮める。別の画面から戻ったときも、残りから数える。
             let left = (due_ms - browser::now_ms()).max(0.0);
@@ -1195,8 +1391,23 @@ fn seconds_left(due_ms: f64) -> u32 {
 }
 
 /// 複数選択：選んでから「回答する」で送る。推奨の案は最初から選んでおく。
-fn multi_choices(item: &AttentionItem, sending: Sending) -> AnyView {
+fn multi_choices(
+    item: &AttentionItem,
+    sending: Sending,
+    heavy: bool,
+    how: StoredValue<Option<(&'static str, String)>>,
+    blocked: Signal<bool>,
+) -> AnyView {
     let selected = RwSignal::new(answer::initial_selection(item));
+    // 戻せない判断（#268）で、「回答する」を一度押して確かめを出しているか。選び直すと消す。
+    let confirming = RwSignal::new(false);
+    let send = move || {
+        confirming.set(false);
+        sending.send(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: selected.get_untracked(),
+            edits: None,
+        }))
+    };
     let recommended = item.recommended;
     let options = (0_u32..)
         .zip(item.options.clone())
@@ -1209,7 +1420,11 @@ fn multi_choices(item: &AttentionItem, sending: Sending) -> AnyView {
                     class:on=on
                     role="checkbox"
                     aria-checked=move || on().to_string()
-                    on:click=move |_| selected.update(|s| answer::toggle(s, index, true))
+                    disabled=move || blocked.get()
+                    on:click=move |_| {
+                        confirming.set(false);
+                        selected.update(|s| answer::toggle(s, index, true));
+                    }
                 >
                     <span class="option-box multi" aria-hidden="true"></span>
                     <span>{option}</span>
@@ -1220,16 +1435,26 @@ fn multi_choices(item: &AttentionItem, sending: Sending) -> AnyView {
         .collect_view();
     view! {
         {options}
-        <div class="actions">
+        {move || confirming.get().then(|| {
+            second_press_view(
+                "選んだ答えは、通すと戻せません。".to_owned(),
+                how,
+                "このまま回答する".to_owned(),
+                send,
+                move || confirming.set(false),
+            )
+        })}
+        <div class="actions" hidden=move || confirming.get()>
             <button
                 type="button"
                 class="primary"
-                disabled=move || sending.locked() || selected.with(Vec::is_empty)
+                disabled=move || sending.locked() || blocked.get() || selected.with(Vec::is_empty)
                 on:click=move |_| {
-                    sending.send(AttentionAnswer::Choice(ChoiceAnswer {
-                        indexes: selected.get_untracked(),
-                        edits: None,
-                    }))
+                    if heavy {
+                        confirming.set(true);
+                    } else {
+                        send();
+                    }
                 }
             >
                 "回答する"

@@ -12,6 +12,8 @@
 //!   ほかの利用者からも見えるので、`detail` の判断待ちの中身を出さないため。
 //! - 送れなくても Deck の動きは止めない。標準エラーに書くだけにする。
 //! - おやすみモード（#412）の夜は、MCP 窓口の接続の許可だけを知らせ、ほかは朝のまとめに回す。
+//! - 企画の1日の目安に届いたら、急ぎでない判断待ちは1件ずつ送らず、次の朝の1通にまとめる
+//!   （#272、`service/attention_digest.rs`）。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,7 +21,7 @@ use std::time::Duration;
 
 use deck_api::{
     AttentionId, AttentionItem, AttentionKind, AttentionStatus, DeckEvent, OvernightSummary,
-    TimeoutDefault, percent_encode,
+    Reversibility, TimeoutDefault, percent_encode,
 };
 use deck_sources::{CommandRunner, SystemRunner};
 use serde_json::{Value, json};
@@ -29,6 +31,7 @@ use tokio::task::{JoinHandle, spawn_blocking};
 use super::notifications::Notifications;
 use crate::Service;
 use crate::attention;
+use crate::service::PushPlan;
 
 /// 知らせる中身に入れる `ask` の長さの上限（文字）。
 const MAX_DETAIL_CHARS: usize = 200;
@@ -127,6 +130,103 @@ impl Ntfy {
             "message": message,
             "tags": ["hourglass"],
             "priority": 4,
+        });
+        if let Some(click) = &self.settings.click {
+            body["click"] = json!(attention_url(click, &item.id));
+        }
+        body
+    }
+
+    /// 期限つきで戻せる判断を通したあと、戻せる期限の前の知らせ（[`Service::remind_deadlines`]、#268④）。
+    /// `left_secs` は戻せる期限までの秒数。中身（`ask`・作業・戻し方）は `detail` のときだけ送る。
+    pub fn rollback_message(&self, item: &AttentionItem, left_secs: i64) -> Value {
+        let mut item = item.clone();
+        attention::decorate(&mut item);
+        let mut message = format!(
+            "通した判断を戻せるのはあと{}です。過ぎると戻せません",
+            left_text(left_secs)
+        );
+        if self.settings.detail {
+            message.push('\n');
+            message.push_str(&detail_text(&item));
+            let how = item
+                .reversal
+                .as_ref()
+                .and_then(|plan| plan.how.as_deref())
+                .map(str::trim)
+                .filter(|how| !how.is_empty());
+            if let Some(how) = how {
+                let mut text: String = how.chars().take(MAX_DETAIL_CHARS).collect();
+                if how.chars().count() > MAX_DETAIL_CHARS {
+                    text.push('…');
+                }
+                message.push_str(&format!("\n戻し方: {text}"));
+            }
+        }
+        let mut body = json!({
+            "topic": self.settings.topic,
+            "title": "Deck: 戻せる期限が近い判断",
+            "message": message,
+            "tags": ["rewind"],
+            "priority": 4,
+        });
+        if let Some(click) = &self.settings.click {
+            body["click"] = json!(attention_url(click, &item.id));
+        }
+        body
+    }
+
+    /// 答えのないリスクの高い判断待ち1件の知らせ直し（[`Service::remind_deadlines`]、#237①）。
+    /// `waited_secs` は開いてからの秒数、`round` は何回目の知らせ直しか（1回目は優先度4、2回目からは5）。
+    /// 中身（`ask` と作業）は、[`Ntfy::message`] と同じく `detail` のときだけ送る。
+    /// 答えのない判断の知らせ直し（#237①）。`seen_secs_ago` は最後に画面で見てからの秒数で、まだ見て
+    /// いなければ `None`。見ていないものと、見たがまだ答えていないもので文を分ける（#237・#254）。
+    pub fn escalation_message(
+        &self,
+        item: &AttentionItem,
+        waited_secs: i64,
+        seen_secs_ago: Option<i64>,
+        round: u32,
+    ) -> Value {
+        let mut item = item.clone();
+        attention::decorate(&mut item);
+        let label = item
+            .display
+            .as_ref()
+            .map_or("判断待ち", |display| display.kind_label.as_str());
+        let kind = match &item.reversal {
+            Some(plan) if plan.reversibility != Reversibility::Irreversible => {
+                "リスクの高い判断です"
+            }
+            _ => "やり直せない判断です",
+        };
+        let (state, mut message) = match seen_secs_ago {
+            None => (
+                "まだ見ていない",
+                format!(
+                    "開いてから{}、まだ画面で開かれていません。{kind}",
+                    left_text(waited_secs)
+                ),
+            ),
+            Some(ago) => (
+                "見たまま答えを待っている",
+                format!(
+                    "開いてから{}、答えがありません。最後に画面で開いたのは{}前です。{kind}",
+                    left_text(waited_secs),
+                    left_text(ago)
+                ),
+            ),
+        };
+        if self.settings.detail {
+            message.push('\n');
+            message.push_str(&detail_text(&item));
+        }
+        let mut body = json!({
+            "topic": self.settings.topic,
+            "title": format!("Deck: {state}{label}（{round}回目の知らせ直し）"),
+            "message": message,
+            "tags": ["warning"],
+            "priority": if round >= 2 { 5 } else { 4 },
         });
         if let Some(click) = &self.settings.click {
             body["click"] = json!(attention_url(click, &item.id));
@@ -313,7 +413,18 @@ pub fn spawn_push(service: Arc<Service>, notifications: Arc<Notifications>) -> J
                     let Some(ntfy) = notifications.sender() else {
                         return;
                     };
-                    let result = ntfy.send(&ntfy.message(&item));
+                    // 1日の目安に届いた企画の急ぎでない判断待ちは、朝のまとめに回す（#272）。
+                    let result = match service.attention_push_plan(&item) {
+                        PushPlan::Send => ntfy.send(&ntfy.message(&item)),
+                        PushPlan::Held => return,
+                        PushPlan::Reached(reached) => {
+                            let result = ntfy.send(&reached.body(&ntfy));
+                            if result.is_ok() {
+                                service.mark_attention_target_reached(&reached);
+                            }
+                            result
+                        }
+                    };
                     if let Err(error) = &result {
                         eprintln!("deck-service: ntfy に送れなかった: {error}");
                     }
@@ -476,6 +587,66 @@ mod tests {
         assert_eq!(
             detailed["message"],
             "期限まであと1時間41分。期限を過ぎると推す案で進めます\nどちらの案で進めますか\no/r#7"
+        );
+    }
+
+    #[test]
+    fn the_rollback_reminder_says_how_long_it_can_still_be_undone() {
+        let mut passed = item();
+        passed.reversal = Some(deck_api::ReversalPlan {
+            reversibility: deck_api::Reversibility::Windowed,
+            how: Some("古い版に戻す".into()),
+            until: None,
+        });
+        let body = Ntfy::with_runner(settings(false), Arc::new(Recorder::default()))
+            .rollback_message(&passed, 3600);
+        assert_eq!(body["title"], "Deck: 戻せる期限が近い判断");
+        assert_eq!(
+            body["message"],
+            "通した判断を戻せるのはあと1時間です。過ぎると戻せません"
+        );
+        assert_eq!(body["click"], "http://100.64.1.3:18765/web/#/attention/a1");
+        let detailed = Ntfy::with_runner(settings(true), Arc::new(Recorder::default()))
+            .rollback_message(&passed, 59 * 60);
+        assert_eq!(
+            detailed["message"],
+            "通した判断を戻せるのはあと59分です。過ぎると戻せません\nどちらの案で進めますか\no/r#7\n戻し方: 古い版に戻す"
+        );
+    }
+
+    #[test]
+    fn the_resend_says_how_long_it_waited_and_raises_the_priority() {
+        let ntfy = Ntfy::with_runner(settings(false), Arc::new(Recorder::default()));
+        let mut risky = item();
+        risky.risk = Some(deck_api::RiskTier::Irreversible);
+        // まだ画面で見ていない判断待ち。
+        let first = ntfy.escalation_message(&risky, 4 * 3600, None, 1);
+        assert_eq!(
+            first["title"],
+            "Deck: まだ見ていない決めてほしいこと（1回目の知らせ直し）"
+        );
+        assert_eq!(
+            first["message"],
+            "開いてから4時間、まだ画面で開かれていません。やり直せない判断です"
+        );
+        assert_eq!(first["priority"], 4);
+        assert_eq!(first["click"], "http://100.64.1.3:18765/web/#/attention/a1");
+        risky.reversal = Some(deck_api::ReversalPlan {
+            reversibility: Reversibility::Windowed,
+            how: None,
+            until: None,
+        });
+        let second = Ntfy::with_runner(settings(true), Arc::new(Recorder::default()))
+            .escalation_message(&risky, 8 * 3600, Some(90 * 60), 2);
+        assert_eq!(second["priority"], 5);
+        // 見たがまだ答えていない判断待ち。
+        assert_eq!(
+            second["title"],
+            "Deck: 見たまま答えを待っている決めてほしいこと（2回目の知らせ直し）"
+        );
+        assert_eq!(
+            second["message"],
+            "開いてから8時間、答えがありません。最後に画面で開いたのは1時間30分前です。リスクの高い判断です\nどちらの案で進めますか\no/r#7"
         );
     }
 

@@ -49,6 +49,23 @@ public enum Sample {
     }
 
     /// 看板のカード。キューに入れられる PR を持つものと、Muse が提案したもの（#464）を置く。
+    /// 見本の費用の台帳（直近7日）。最初の Track に $3.42、Deck 全体で $12.80。
+    public static func costLedger(tracks: [TrackCard], now: Date) -> CostLedger {
+        func tally(_ micro: Int64, turns: UInt32, sessions: UInt32) -> CostTally {
+            CostTally(
+                cost_micro_usd: micro, input_tokens: micro / 4, output_tokens: micro / 40,
+                cache_read_tokens: micro * 2, turns: turns, sessions: sessions)
+        }
+        let rows = tracks.prefix(1).map { card in
+            CostLedgerRow(
+                kind: .track, label: card.track.title, project: card.track.project, track: card.track.id,
+                role: nil, model: nil, tally: tally(3_420_000, turns: 6, sessions: 2))
+        }
+        return CostLedger(
+            generated_at: now, since: now.addingTimeInterval(-7 * 86_400), until: now,
+            total: tally(12_800_000, turns: 21, sessions: 5), by_project: [], by_track: rows, by_executor: [])
+    }
+
     public static func tracks(now: Date) -> [TrackCard] {
         let repo = RepoRef(owner: "sample", name: "bike-notes")
         let track = Track(
@@ -153,16 +170,51 @@ public enum Sample {
                     request_id: "req-1", tool_name: "Bash", tool_use_id: "toolu-3", block_id: "toolu-3",
                     input_preview: "{\"command\":\"cargo run -p inventory -- import ~/samples/stock.csv --apply\"}",
                     truncation: nil, blocked_path: "~/samples/stock.csv"),
-                answer: nil, created_at: now.ago(120), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil),
+                answer: nil, created_at: now.ago(120), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil,
+                reversal: ReversalPlan(
+                    reversibility: .irreversible, how: "取り込んだ行は自動では消えない。おかしければ在庫の表を手で直す", until: nil),
+                display: nil),
             AttentionItem(
                 id: "a-photo", kind: .decision, status: .open, ask: "写真の保存先はどちらにしますか。",
                 options: ["データのフォルダに置く", "SQLite に埋め込む"], multi_select: nil, recommended: 0,
                 work: ref("plant-log", 14), session: "s-photo", permission: nil, answer: nil,
-                created_at: now.ago(360), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil),
+                created_at: now.ago(360), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil,
+                reversal: ReversalPlan(
+                    reversibility: .windowed, how: "設定で保存先を戻し、移した写真を元のフォルダに戻す",
+                    until: now.addingTimeInterval(3 * 86_400)),
+                display: nil),
             AttentionItem(
                 id: "a-review", kind: .reviewRequest, status: .open, ask: "PR #22 の画面を確認してください",
                 options: nil, multi_select: nil, recommended: nil, work: ref("bike", 6), session: nil,
                 permission: nil, answer: nil, created_at: now.ago(3600), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil),
+            // 別のセッションが同じことを聞いている（#711）。選択肢の並びが違っても、同じ答えを送れる。
+            AttentionItem(
+                id: "a-photo-again", kind: .decision, status: .open, ask: "写真の保存先は、どちらにしますか？",
+                options: ["SQLite に埋め込む", "データのフォルダに置く"], multi_select: nil, recommended: nil,
+                work: ref("plant-log", 14), session: nil, permission: nil, answer: nil,
+                created_at: now.ago(300), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil,
+                reversal: nil, display: nil),
+            // 戻し方のない戻せない判断（#668）。選択肢は押せず、取り下げて聞き直す。
+            AttentionItem(
+                id: "a-announce", kind: .decision, status: .open, ask: "利用者に料金の改定のお知らせを送りますか。",
+                options: ["今日送る", "来週送る"], multi_select: nil, recommended: 0, work: ref("bike", 6),
+                session: nil, permission: nil, answer: nil, created_at: now.ago(7200), resolved_at: nil,
+                deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil,
+                reversal: ReversalPlan(reversibility: .irreversible, how: nil, until: nil),
+                display: nil),
+        ]
+    }
+
+    /// 閉じた判断待ち。開いている写真の保存先の問いに似た、前の答えを1つ持つ（#711 の食い違いの注意）。
+    public static func resolvedAttention(now: Date) -> [AttentionItem] {
+        [
+            AttentionItem(
+                id: "a-photo-earlier", kind: .decision, status: .answered, ask: "写真の保存先はどこにしますか。",
+                options: ["データのフォルダに置く", "SQLite に埋め込む"], multi_select: nil, recommended: nil,
+                work: ref("plant-log", 12), session: nil, permission: nil,
+                answer: .choice(ChoiceAnswer(indexes: [1], edits: nil)), created_at: now.ago(10_800),
+                resolved_at: now.ago(7200), deadline: nil, on_timeout: nil, premise: nil, replaces: nil,
+                resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil)
         ]
     }
 
@@ -371,6 +423,13 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
         if isGet, parts.count == 4, parts[1] == "projects", parts[3] == "threads" {
             return (200, try encoder.encode(ThreadListPage(project: parts[2], threads: [])))
         }
+        // 作業の詳細の「費用（直近7日）」。見本では最初の Track だけが動いたことにする。
+        if isGet, parts == ["v2", "cost-ledger"] {
+            return (200, try encoder.encode(Sample.costLedger(tracks: snapshot.tracks ?? [], now: now)))
+        }
+        if isGet, parts == ["v2", "attention", "resolved"] {
+            return (200, try encoder.encode(ResolvedAttentionList(items: Sample.resolvedAttention(now: now))))
+        }
         if isGet, parts == ["v2", "timeline"] {
             return (200, try encoder.encode(TimelinePage(entries: Sample.timeline(now: now), has_more: false)))
         }
@@ -390,6 +449,13 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
             let item = snapshot.attention.first(where: { $0.id == parts[2] }), let body = request.httpBody
         {
             let answer = try DeckJSON.decoder().decode(AnswerRequest.self, from: body).answer
+            // サービスと同じく、戻し方のない戻せない判断を選んで進めることは断る（#668）。
+            if case .choice = answer, RollbackGate.refusesChoice(item) {
+                let error = ApiError(
+                    kind: .invalid, message: "戻し方のない戻せない判断なので、選んで進めることはできない",
+                    hint: .rollbackNeeded)
+                return (400, try encoder.encode(error))
+            }
             return (200, try encoder.encode(resolve(item, with: answer, now: now)))
         }
         if !isGet, let entry = try mergeQueueWrite(parts: parts, body: request.httpBody, now: now) {

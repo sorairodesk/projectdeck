@@ -133,8 +133,8 @@ impl Service {
         let info = resume_info(&self.inner, id);
         spec.first_seq = info.first_seq;
         spec.prior_usage = info.prior_usage;
-        let stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
-        runtime.start(spec).map_err(agent_error)?;
+        let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
+        stamp.cli_version = runtime.start(spec).map_err(agent_error)?.cli_version;
         self.note_launch(id, stamp);
         self.pump_locked(runtime);
         Ok(())
@@ -158,6 +158,14 @@ impl Service {
                 .filter(|s| s.provider == Provider::ClaudeCode && s.cwd.is_some())
                 // 別の端末で動いたセッションの記録は、この PC にない。
                 .filter(|s| self.devices.find(&s.host).is_none())
+        });
+        // Claude のアカウントで起こした作業セッションの会話は、そのアカウントのフォルダにある。会話用の
+        // セッションは既定のログインで動くので、fork せず新しいセッションにする（#646）。
+        let parent = parent.filter(|s| {
+            !matches!(
+                self.recorded_account(&s.id),
+                Ok(super::claude_account::RecordedAccount::Named(_))
+            )
         });
         let (project, own) = {
             let state = lock(&self.inner).store.state()?;
@@ -191,7 +199,7 @@ impl Service {
         spec.effort = own.effort.or(project.effort);
         spec.prior_usage = prior_usage;
         let session = self
-            .launch(runtime, spec, vec![target], own, None)?
+            .launch(runtime, spec, vec![target], own, None, None)?
             .session
             .id;
         let event = DeckEvent::ThreadSessionStarted(ThreadSession {

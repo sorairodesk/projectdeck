@@ -330,15 +330,23 @@ async fn a_track_chooses_the_model_of_its_work() {
     let started = |request: StartSessionRequest| {
         let h = &h;
         async move {
-            read::<SessionResponse>(h.post("/v2/sessions", &request).await).await;
-            launched(h).0
+            let response: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+            // 起動の記録に、モデルを決めた層も残る（#613）。
+            let source = response
+                .launches
+                .last()
+                .and_then(|stamp| stamp.model_source);
+            (launched(h).0, source)
         }
     };
 
     // 省けば今までどおり（企画の設定、なければ既定）。作業用のセッションは同時に4件までなので、
     // 起動は4回にする。
     h.set(project_target(), Some("opus"), None, "p1").await;
-    assert_eq!(started(start(None, "s1")).await.as_deref(), Some("opus"));
+    assert_eq!(
+        started(start(None, "s1")).await,
+        (Some("opus".into()), Some(ModelSource::Project))
+    );
 
     // Track のモデルは企画の設定より先。始める要求のモデルが一番先。
     let choose = UpdateTrackRequest {
@@ -351,10 +359,13 @@ async fn a_track_chooses_the_model_of_its_work() {
     };
     let chosen: Track = read(h.post(&path, &choose).await).await;
     assert_eq!(chosen.model.as_deref(), Some("haiku"));
-    assert_eq!(started(start(None, "s2")).await.as_deref(), Some("haiku"));
     assert_eq!(
-        started(start(Some("fable"), "s3")).await.as_deref(),
-        Some("fable")
+        started(start(None, "s2")).await,
+        (Some("haiku".into()), Some(ModelSource::Track))
+    );
+    assert_eq!(
+        started(start(Some("fable"), "s3")).await,
+        (Some("fable".into()), Some(ModelSource::Request))
     );
 
     // 外すと継承に戻る。両方の指定と、渡せない値は断る。
@@ -364,14 +375,20 @@ async fn a_track_chooses_the_model_of_its_work() {
     };
     let cleared: Track = read(h.post(&path, &clear).await).await;
     assert_eq!(cleared.model, None);
-    assert_eq!(started(start(None, "s4")).await.as_deref(), Some("opus"));
+    assert_eq!(
+        started(start(None, "s4")).await,
+        (Some("opus".into()), Some(ModelSource::Project))
+    );
     // 会話用のセッションは Track のモデルを使わない。
     let _: Track = read(h.post(&path, &choose_again()).await).await;
     let chat = StartSessionRequest {
         role: SessionRole::Chat,
         ..start(None, "s5")
     };
-    assert_eq!(started(chat).await.as_deref(), Some("opus"));
+    assert_eq!(
+        started(chat).await,
+        (Some("opus".into()), Some(ModelSource::Project))
+    );
     let both = UpdateTrackRequest {
         model: Some("haiku".into()),
         clear_model: true,
@@ -750,7 +767,7 @@ async fn work_and_pr_states_move_the_track_forward_and_are_written_to_its_thread
         posts,
         [
             "PR #7 を Draft で作った\n列を「WIP」に動かした",
-            "PR #7 を Ready にした\n列を「Review」に動かした",
+            "PR #7 を Ready にした\n列を「Preview」に動かした",
         ]
     );
     assert!(
@@ -1019,4 +1036,50 @@ async fn a_partly_written_triage_keeps_what_was_written_and_resumes() {
     let state = h.state().await;
     assert!(declined(&state, 2));
     assert!(state.tracks.iter().all(|card| card.track.id != first.id));
+}
+
+/// `p0`・`p4` は、前の版（`p1`〜`p3` だけを読む）が保存先を読めなくなるので、この版では付けられない。
+#[tokio::test]
+async fn priorities_the_previous_version_cannot_read_are_refused() {
+    let h = harness();
+    for priority in [Priority::P0, Priority::P4] {
+        let request = CreateTrackRequest {
+            priority: Some(priority),
+            ..new_track("優先度", vec![], &format!("c-{priority:?}"))
+        };
+        error(h.post("/v2/tracks", &request).await, ApiErrorKind::Invalid).await;
+    }
+    let request = CreateTrackRequest {
+        priority: Some(Priority::P3),
+        ..new_track("優先度", vec![], "c")
+    };
+    let track: Track = read(h.post("/v2/tracks", &request).await).await;
+    let path = format!("/v2/tracks/{}", track.id);
+    for priority in [Priority::P0, Priority::P4] {
+        let update = UpdateTrackRequest {
+            priority: Some(priority),
+            ..track_change(&format!("u-{priority:?}"))
+        };
+        error(h.post(&path, &update).await, ApiErrorKind::Invalid).await;
+    }
+    let state = h.state().await;
+    let kept = state
+        .tracks
+        .iter()
+        .find(|c| c.track.id == track.id)
+        .unwrap();
+    assert_eq!(
+        kept.track.priority,
+        Some(Priority::P3),
+        "断った値は残らない"
+    );
+    assert_eq!(
+        state
+            .tracks
+            .iter()
+            .filter(|c| c.track.title == "優先度")
+            .count(),
+        1,
+        "断った Track は作らない"
+    );
 }

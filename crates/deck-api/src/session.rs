@@ -87,12 +87,16 @@ pub struct ExternalSession {
 /// `external`（ターミナルや Remote Control で開いているもの）に送ると会話が枝分かれするので、
 /// サービスは送信を `forbidden` で断る。続けて送るときは fork した新しいセッションにする。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum Ownership {
     Owned(OwnedProcess),
     External(ExternalSession),
 }
+crate::adjacent::adjacent_deserialize!(Ownership, content = "data", {
+    "owned" => Owned(OwnedProcess),
+    "external" => External(ExternalSession),
+});
 
 impl Ownership {
     pub fn accepts_send(&self) -> bool {
@@ -253,6 +257,65 @@ pub struct LaunchStamp {
     pub settings_hash: String,
     /// この設定で起動した時刻。
     pub at: Timestamp,
+    /// モデルを決めた層（#613）。新しく始める・fork・その起こし直し以外の起動（統括 dot・スレッドの
+    /// 会話）と、層を残す前の版の記録は持たない。この版が知らない層も持たない扱いにする。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_model_source"
+    )]
+    #[schemars(with = "Option<ModelSource>")]
+    pub model_source: Option<ModelSource>,
+    /// 起動した実行役の CLI の版（`claude --version` の版、#671）。起動の前に読めたときだけ持つ。別の
+    /// 端末で動かすセッションと、読めなかった起動と、この欄を足す前の版の記録は持たない（そのときの版は
+    /// `AgentSession::cli_version` にあることがある）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_version: Option<String>,
+    /// 作業セッションを起こした Claude のアカウントの名前（#646、docs/claude-accounts.md）。フォルダの
+    /// 道のりは持たない。その端末の既定のログインで起こしたときと、この欄を足す前の版の記録は持たない。
+    /// 再開と fork は、最後の記録のこの名前で起こす。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_account: Option<String>,
+    /// 作業セッションを、アカウントを使わずその端末の既定のログインで起こした（#646）。名前を残す前の版の
+    /// 記録（`false` で `claude_account` もない）と分けるための印。再開と fork は、企画のアカウントが
+    /// 後で変わっても既定のログインで起こす（会話の記録は既定のフォルダにあるため）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claude_default_login: bool,
+}
+
+/// [`ModelSource`] を読む。後の版が足した、この版の知らない層は `None` にする（行や応答ごと
+/// 読めなくしない）。
+pub fn known_model_source<'de, D>(deserializer: D) -> Result<Option<ModelSource>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::IntoDeserializer;
+    let text = Option::<String>::deserialize(deserializer)?;
+    Ok(text.and_then(|text| {
+        let value: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
+            text.as_str().into_deserializer();
+        ModelSource::deserialize(value).ok()
+    }))
+}
+
+/// 起動のモデルを決めた層。上から順に見て、最初に決まっていた層。振り分けの提案（#247 の④・⑤）は、
+/// 手で決めた層（`request`・`track`・`project`・`parent`）を上書きしない。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSource {
+    /// 起動の要求か、そのセッションに保存した設定。
+    Request,
+    /// 紐づけた Track のモデル。
+    Track,
+    /// 企画の設定。
+    Project,
+    /// fork した元のセッションのモデル。
+    Parent,
+    /// 企画が選んだハーネスの `work_model`。
+    Harness,
+    /// 役割の既定。
+    RoleDefault,
 }
 
 /// 作業セッションの起動に渡した AI の構成（skill のプラグインを置いた別リポジトリ、設定の
@@ -271,13 +334,18 @@ pub struct AgentConfigUse {
 
 /// セッションを紐づける先。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum BindingTarget {
     Project(ProjectId),
     Work(WorkRef),
     Track(TrackId),
 }
+crate::adjacent::adjacent_deserialize!(BindingTarget, content = "data", {
+    "project" => Project(ProjectId),
+    "work" => Work(WorkRef),
+    "track" => Track(TrackId),
+});
 
 /// 企画・作業とセッションの紐づけ。1つのセッションを複数の先に紐づけてよい（統括 dot など）。
 #[typeshare]
@@ -293,4 +361,31 @@ pub struct WorkBinding {
 pub struct BindingRequest {
     pub binding: WorkBinding,
     pub idempotency_key: IdempotencyKey,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 後の版が足した、この版の知らない層は、応答ごと読めなくせず `None` にする（#613）。
+    #[test]
+    fn an_unknown_model_source_reads_as_none() {
+        let stamp = |source: &str| {
+            serde_json::json!({
+                "executor": "claude_code",
+                "settings_hash": "0123456789abcdef",
+                "at": "2026-12-01T09:29:00Z",
+                "model_source": source,
+            })
+        };
+        let known: LaunchStamp = serde_json::from_value(stamp("role_default")).unwrap();
+        assert_eq!(known.model_source, Some(ModelSource::RoleDefault));
+        let later: LaunchStamp = serde_json::from_value(stamp("later")).unwrap();
+        assert_eq!(later.model_source, None);
+        let missing = serde_json::json!({
+            "executor": "claude_code", "settings_hash": "0123456789abcdef", "at": "2026-12-01T09:29:00Z",
+        });
+        let older: LaunchStamp = serde_json::from_value(missing).unwrap();
+        assert_eq!(older.model_source, None);
+    }
 }

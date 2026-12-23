@@ -109,10 +109,32 @@ pub(crate) fn post_json<T: DeserializeOwned>(
     send_json(agent().post(server.url(path)), body)
 }
 
+/// `body` を JSON にして `path` へ POST する。応答の本文のない口（`204 No Content`）に使う。
+pub(crate) fn post_no_content(
+    server: &Endpoint,
+    path: &str,
+    body: &impl Serialize,
+) -> Result<(), CliError> {
+    let (status, text) = send(agent().post(server.url(path)), body)?;
+    if status.is_success() {
+        Ok(())
+    } else {
+        reply::<serde::de::IgnoredAny>(status, &text).map(|_| ())
+    }
+}
+
 fn send_json<T: DeserializeOwned>(
     request: ureq::RequestBuilder<ureq::typestate::WithBody>,
     body: &impl Serialize,
 ) -> Result<T, CliError> {
+    let (status, text) = send(request, body)?;
+    reply(status, &text)
+}
+
+fn send(
+    request: ureq::RequestBuilder<ureq::typestate::WithBody>,
+    body: &impl Serialize,
+) -> Result<(ureq::http::StatusCode, String), CliError> {
     let body = serde_json::to_string(body)
         .map_err(|e| CliError::Unreachable(format!("リクエストを作れない: {e}")))?;
     let unreachable = |e: ureq::Error| CliError::Unreachable(format!("{e}"));
@@ -123,7 +145,7 @@ fn send_json<T: DeserializeOwned>(
     let mut response = request.send(body.as_bytes()).map_err(unreachable)?;
     let status = response.status();
     let text = response.body_mut().read_to_string().map_err(unreachable)?;
-    reply(status, &text)
+    Ok((status, text))
 }
 
 /// `path` を GET し、応答を読む。

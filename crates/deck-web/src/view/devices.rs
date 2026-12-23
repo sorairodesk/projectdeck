@@ -126,6 +126,7 @@ mod tests {
             runs_sessions,
             available,
             changed_at: None,
+            mounts: Vec::new(),
         }
     }
 
@@ -136,6 +137,9 @@ mod tests {
             devices: vec![device("iphone", false, false), device("mac", true, false)],
             work_host: None,
             go_ahead: false,
+            project_hosts: Vec::new(),
+            service_host: HostId("pc".into()),
+            service_mounts: Vec::new(),
         };
         assert_eq!(
             work_line(&list),

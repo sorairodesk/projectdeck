@@ -1,9 +1,13 @@
 //! SQLite の [`DeckStore`]。
 
 mod agent_config;
+mod attention_limits;
+mod attention_pressure;
 mod board;
 mod coordinator;
+mod decision_explanation;
 mod harness;
+mod provenance;
 mod read;
 mod schema;
 mod send_queue;
@@ -31,7 +35,7 @@ pub(crate) use schema::{Found, SUPPORTED, inspect};
 use crate::backup::{backup_into_dir, now};
 use crate::{
     DeckStore, EventsSince, IdempotentResponse, SchemaVersion, StoreError, StoreLocation,
-    StoreWrite, StoredState, TimelineScope,
+    StoreWrite, StoredState, TimelineScope, TrackRecord,
 };
 
 impl From<rusqlite::Error> for StoreError {
@@ -195,8 +199,34 @@ pub(crate) fn apply_events(
     Ok(rev)
 }
 
+/// [`apply_events`] と同じで、出来事ごとに割り当てた `rev` も返す（閉鎖のイベント固有の rev を捕まえる）。
+pub(crate) fn apply_events_revs(
+    tx: &Transaction<'_>,
+    at: Timestamp,
+    events: &[DeckEvent],
+) -> Result<(Rev, Vec<Rev>), StoreError> {
+    let mut rev = read::current_rev(tx)?;
+    let mut revs = Vec::with_capacity(events.len());
+    for event in events {
+        rev = Rev(rev.0 + 1);
+        write::apply(tx, rev, at, event)?;
+        revs.push(rev);
+    }
+    Ok((rev, revs))
+}
+
 impl DeckStore for SqliteStore {
     fn write(&mut self, at: Timestamp, write: StoreWrite) -> Result<Rev, StoreError> {
+        self.write_with_records(at, write, &[], None)
+    }
+
+    fn write_with_records(
+        &mut self,
+        at: Timestamp,
+        write: StoreWrite,
+        records: &[TrackRecord],
+        decision_pack: Option<crate::DecisionPackCommit>,
+    ) -> Result<Rev, StoreError> {
         let tx = self.write_transaction()?;
         if let Some(IdempotentResponse { key, .. }) = &write.response {
             let known: bool = tx.query_row(
@@ -222,7 +252,10 @@ impl DeckStore for SqliteStore {
                 new_sessions.push(session.id.clone());
             }
         }
-        let rev = apply_events(&tx, at, &write.events)?;
+        // 判断の説明パック（#246）：イベント適用の前に、厳格範囲の閉鎖のタグ・パック・登録を検査する。
+        let plan = decision_explanation::plan(&tx, &write, decision_pack.as_ref())?;
+        let (rev, revs) = apply_events_revs(&tx, at, &write.events)?;
+        decision_explanation::finish(&tx, at, &write, &plan, &revs)?;
         board::enqueue(&tx, at, &write.moves)?;
         if let Some(IdempotentResponse { key, response }) = &write.response {
             tx.execute(
@@ -230,6 +263,7 @@ impl DeckStore for SqliteStore {
                 params![key.0, response],
             )?;
         }
+        provenance::record(&tx, at.unix_secs(), records)?;
         tx.commit()?;
         let mut started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
         for id in new_sessions {
@@ -255,6 +289,13 @@ impl DeckStore for SqliteStore {
             return Err(StoreError::NotFound);
         }
         Ok(())
+    }
+
+    fn track_provenance(
+        &self,
+        track: &deck_api::TrackId,
+    ) -> Result<deck_api::TrackProvenance, StoreError> {
+        provenance::provenance(&self.connection, track)
     }
 
     fn session_rev(&self, session: &SessionId) -> Result<Option<Rev>, StoreError> {
@@ -371,7 +412,9 @@ impl DeckStore for SqliteStore {
             .into_iter()
             .map(|rev| read::pr_review(&tx, rev))
             .collect::<Result<_, _>>()?;
+        let attention_limits = attention_limits::read(&tx)?;
         Ok(StoredState {
+            attention_limits,
             tracks,
             merge_queue,
             pr_reviews,
@@ -510,6 +553,14 @@ impl DeckStore for SqliteStore {
         until: deck_api::Timestamp,
     ) -> Result<Vec<(deck_api::Timestamp, deck_api::TurnFinished)>, StoreError> {
         read::finished_turns(&self.connection, since, until)
+    }
+
+    fn track_columns(
+        &self,
+        since: deck_api::Timestamp,
+        until: deck_api::Timestamp,
+    ) -> Result<Vec<crate::TrackColumnAt>, StoreError> {
+        read::track_columns(&self.connection, since, until)
     }
 
     fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError> {

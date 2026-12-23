@@ -32,6 +32,8 @@ pub struct Filter {
     pub caller: String,
     pub tool: String,
     pub failed_only: bool,
+    /// 範囲の外で止めた呼び出しだけ（#244）。
+    pub out_of_scope_only: bool,
 }
 
 impl Filter {
@@ -45,6 +47,7 @@ impl Filter {
             caller: text(&self.caller),
             tool: text(&self.tool),
             failed: self.failed_only.then_some(true),
+            out_of_scope: self.out_of_scope_only.then_some(true),
         }
     }
 }
@@ -69,6 +72,9 @@ pub fn api_path(query: &McpCallQuery) -> String {
     }
     if query.failed == Some(true) {
         parts.push("failed=true".into());
+    }
+    if query.out_of_scope == Some(true) {
+        parts.push("out_of_scope=true".into());
     }
     let path = route::api_path(ReportRoute::ListMcpCalls, &[]);
     if parts.is_empty() {
@@ -130,6 +136,8 @@ pub struct CallRow {
     /// 引数の要約。なければ「—」。
     pub arguments: String,
     pub failed: bool,
+    /// 範囲の外なので実行しなかった（#244）。
+    pub out_of_scope: bool,
     /// 「成功」か、失敗の文。
     pub outcome: String,
     /// 「1,234 文字」。
@@ -158,6 +166,7 @@ fn row(call: &McpCall, offset_secs: i64) -> CallRow {
             call.arguments.clone()
         },
         failed: call.failed,
+        out_of_scope: call.out_of_scope,
         outcome: if call.failed {
             match &call.error {
                 Some(error) if !error.is_empty() => format!("失敗：{error}"),
@@ -218,6 +227,7 @@ mod tests {
             error: failed.then(|| "だめ".into()),
             result_chars: 12_345,
             duration_ms: 1_234,
+            out_of_scope: false,
         }
     }
 
@@ -244,10 +254,11 @@ mod tests {
             caller: "muse".into(),
             tool: "send_to_dot".into(),
             failed_only: true,
+            out_of_scope_only: true,
         };
         assert_eq!(
             api_path(&filter.query(Some(McpCallId("mc-1-0001".into())))),
-            "/v2/mcp-calls?before=mc-1-0001&limit=50&server=cloud_agent&caller=muse&tool=send_to_dot&failed=true"
+            "/v2/mcp-calls?before=mc-1-0001&limit=50&server=cloud_agent&caller=muse&tool=send_to_dot&failed=true&out_of_scope=true"
         );
         let spaced = Filter {
             caller: "a b".into(),
@@ -289,6 +300,9 @@ mod tests {
         assert_eq!(rows[0].duration, "1.2 秒");
         assert!(rows[1].failed);
         assert_eq!(rows[1].outcome, "失敗：だめ");
+        assert!(!rows[1].out_of_scope);
+        page.calls[1].out_of_scope = true;
+        assert!(super::rows(&page, 0)[1].out_of_scope);
         assert_eq!(duration(12), "12 ms");
         assert_eq!(grouped(999), "999");
         assert_eq!(grouped(1_000_000), "1,000,000");

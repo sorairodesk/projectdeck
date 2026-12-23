@@ -75,10 +75,23 @@ fn sse_event(service: &Service, envelope: &EventEnvelope, detail: Detail) -> Opt
     if let DeckEvent::MessageAppended(appended) = &mut event {
         service.restore_attachments(appended);
     }
+    let mut event = view::event(event, detail)?;
+    // 新しく開いた判断待ちにも、一覧と同じ正式対象の印を付ける（`view::event` は保存先を見ない）。
+    // 印の照会に失敗したら、普通の質問として送らず、代わりに Gap を送って画面に状態を取り直させる
+    // （一覧の道で印が付く）。
+    if let DeckEvent::AttentionOpened(item) = &mut event
+        && let Err(error) = service.mark_explained(std::slice::from_mut(item))
+    {
+        eprintln!("deck-service: 判断待ちの正式対象の印を付けられない: {error}");
+        event = DeckEvent::Gap(Gap {
+            since: Rev((envelope.rev.0 - 1).max(0)),
+            reason: "判断待ちの印を確かめられなかったので、状態を取り直してください".into(),
+        });
+    }
     let envelope = EventEnvelope {
         rev: envelope.rev,
         at: envelope.at,
-        event: view::event(event, detail)?,
+        event,
     };
     // 記録しない出来事には id を付けない（Last-Event-ID を進めないため）。
     let recorded = !matches!(

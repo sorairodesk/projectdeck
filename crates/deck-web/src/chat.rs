@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use deck_api::{
     AgentConfigUse, AgentSession, AttentionItem, BindingTarget, ContentBlock, ConversationMessage,
-    DeckEvent, MessagePage, SessionId, SessionRole, SessionState, StateSnapshot, WorkBinding,
-    WorkRef,
+    DeckEvent, LaunchStamp, MessagePage, SessionId, SessionRole, SessionState, StateSnapshot,
+    WorkBinding, WorkRef,
 };
 
 /// 一度に取る発言の数。
@@ -293,6 +293,45 @@ pub fn agent_config_label(uses: &[AgentConfigUse]) -> Option<String> {
     (!parts.is_empty()).then(|| format!("AI の構成 {}", parts.join("、")))
 }
 
+/// セッションの実行役の CLI の版の一行（#671）。今の版はセッションの記録（最後の実行が知らせた版）を、
+/// なければ版の読めた最後の起動の記録を使う。起動の記録に版が2つ以上あれば、何回の起動で何種類の版を
+/// 使ったかを添える。どちらにも版がなければ `None`。
+pub fn cli_version_label(launches: &[LaunchStamp], current: Option<&str>) -> Option<String> {
+    let read: Vec<&str> = launches
+        .iter()
+        .filter_map(|l| l.cli_version.as_deref())
+        .collect();
+    let now = current.or_else(|| read.last().copied())?;
+    let mut kinds = read.clone();
+    kinds.sort_unstable();
+    kinds.dedup();
+    Some(if kinds.len() > 1 {
+        format!(
+            "CLI {now}（{}回の起動で{}種類の版）",
+            launches.len(),
+            kinds.len()
+        )
+    } else {
+        format!("CLI {now}")
+    })
+}
+
+/// セッションの見出しの下の、起動の出所の一行（CLI の版と AI の構成）。どちらもなければ `None`。
+pub fn launch_label(
+    launches: &[LaunchStamp],
+    current: Option<&str>,
+    uses: &[AgentConfigUse],
+) -> Option<String> {
+    let parts: Vec<String> = [
+        cli_version_label(launches, current),
+        agent_config_label(uses),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| parts.join("・"))
+}
+
 /// 作業に紐づくセッション。新しく紐づけたものを先に出す。
 pub fn work_sessions<'a>(snapshot: &'a StateSnapshot, work: &WorkRef) -> Vec<&'a AgentSession> {
     let mut ids: Vec<&SessionId> = Vec::new();
@@ -471,6 +510,48 @@ mod tests {
             agent_config_label(&[used("skills", a), used("skills", a)]).as_deref(),
             Some("AI の構成 skills@aaaaaaaaaaaa")
         );
+    }
+
+    #[test]
+    fn the_cli_version_line_names_the_current_version_and_counts_changes() {
+        let stamp = |version: Option<&str>| LaunchStamp {
+            executor: "claude_code".into(),
+            model: None,
+            effort: None,
+            permission_mode: None,
+            settings_hash: "0000000000000000".into(),
+            at: Timestamp::from_unix_secs(1).unwrap(),
+            model_source: None,
+            cli_version: version.map(Into::into),
+            claude_account: None,
+            claude_default_login: false,
+        };
+        assert_eq!(cli_version_label(&[], None), None);
+        assert_eq!(cli_version_label(&[stamp(None)], None), None);
+        // 起動の記録のない古いセッションでも、セッションの記録の版は出す。
+        assert_eq!(
+            cli_version_label(&[], Some("2.1.33")).as_deref(),
+            Some("CLI 2.1.33")
+        );
+        assert_eq!(
+            cli_version_label(&[stamp(Some("2.1.33"))], None).as_deref(),
+            Some("CLI 2.1.33")
+        );
+        let upgraded = [stamp(None), stamp(Some("2.1.33")), stamp(Some("2.1.34"))];
+        assert_eq!(
+            cli_version_label(&upgraded, Some("2.1.34")).as_deref(),
+            Some("CLI 2.1.34（3回の起動で2種類の版）")
+        );
+        let used = AgentConfigUse {
+            name: "skills".into(),
+            commit: "aaaaaaaaaaaaaaaa".into(),
+            at: Timestamp::from_unix_secs(1).unwrap(),
+        };
+        assert_eq!(
+            launch_label(&[], Some("2.1.33"), &[used]).as_deref(),
+            Some("CLI 2.1.33・AI の構成 skills@aaaaaaaaaaaa")
+        );
+        assert_eq!(launch_label(&[], None, &[]), None);
     }
 
     #[test]

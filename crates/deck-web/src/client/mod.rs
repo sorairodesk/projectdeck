@@ -189,6 +189,11 @@ pub async fn fetch_perf(days: u32) -> Result<deck_api::PerfReport, ClientError> 
     json_call("GET", &crate::perf_budget::api_path(days), None).await
 }
 
+/// 検索の質の集計（直近 `days` 日）。
+pub async fn fetch_search_stats(days: u32) -> Result<deck_api::SearchStats, ClientError> {
+    json_call("GET", &crate::search_stats::api_path(days), None).await
+}
+
 async fn decode<T: DeserializeOwned>(response: &Response) -> Result<T, ClientError> {
     let text = response_text(response).await?;
     serde_json::from_str(&text).map_err(|error| ClientError::Decode(error.to_string()))

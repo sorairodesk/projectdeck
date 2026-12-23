@@ -870,6 +870,10 @@ public enum ApiErrorHint: String, Codable, Sendable, Equatable, Hashable {
 	/// 今は受け付けられないが、少し待って同じことをすれば通る（前の実行のプロセスがまだ動いている、
 	/// チェックポイントへ戻している途中 など）。
 	case retryLater = "retry_later"
+	/// 戻し方のない戻せない判断（[`crate::AttentionItem::lacks_rollback`]）なので、進める答え（選択肢を
+	/// 選ぶこと）は受け付けない（#268③）。取り下げる（dismiss）と、戻し方を付けて聞き直すよう
+	/// エージェントに返す。
+	case rollbackNeeded = "rollback_needed"
 }
 
 /// 失敗の応答。
@@ -1042,8 +1046,12 @@ public struct AttentionDisplay: Codable, Sendable, Equatable, Hashable {
 	/// 判断パケットで欠けているもの（#226）。エージェントが `ask_user` で出した判断待ちだけを調べ、
 	/// 開いている間だけ入れる。揃っていれば空で、省く。画面は「材料不足」の印を出す。
 	public let missing: [PacketGap]?
+	/// 正式パック（#246）の対象（今も有効な登録がある。閉じた判断は、閉じたときに対象だったもの）なら
+	/// `true`。ほかは省く。画面は `true` の行だけ、問い・答えをライブの値でなく固定の提示版から描く。
+	/// 欄がない前の版は対象外として読む。保存はせず、画面に返す道でサービスが付ける。
+	public let explained: Bool?
 
-	public init(kind_label: String, title: String, recommendation: String?, permission_input: String?, answer_summary: String?, can_remember: Bool, one_tap: Bool?, can_edit: Bool?, impact: ActionImpact?, missing: [PacketGap]?) {
+	public init(kind_label: String, title: String, recommendation: String?, permission_input: String?, answer_summary: String?, can_remember: Bool, one_tap: Bool?, can_edit: Bool?, impact: ActionImpact?, missing: [PacketGap]?, explained: Bool?) {
 		self.kind_label = kind_label
 		self.title = title
 		self.recommendation = recommendation
@@ -1054,6 +1062,7 @@ public struct AttentionDisplay: Codable, Sendable, Equatable, Hashable {
 		self.can_edit = can_edit
 		self.impact = impact
 		self.missing = missing
+		self.explained = explained
 	}
 }
 
@@ -1253,6 +1262,61 @@ public struct AttentionKindStats: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 企画ごとの判断待ちの上限と、1日に答える数の目安（#272）。設定のない企画は記録しない
+/// （上限は [`DEFAULT_ATTENTION_HOLD_LIMIT`]、目安なし）。
+public struct ProjectAttentionLimit: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// 開いている判断待ちがこの数以上なら、新しい作業の始まりを止める（1 以上）。
+	public let hold_limit: UInt32
+	/// 1日に答える判断待ちの数の目安。今は表示と記録だけで、何も止めない。
+	public let daily_target: UInt32?
+	public let updated_at: Date
+
+	public init(project: ProjectId, hold_limit: UInt32, daily_target: UInt32?, updated_at: Date) {
+		self.project = project
+		self.hold_limit = hold_limit
+		self.daily_target = daily_target
+		self.updated_at = updated_at
+	}
+}
+
+/// 判断待ちが多いので、新しい作業の始まり（Todo の Track の知らせと、前の Track を待つ Track の自動の
+/// 開始）を止めている企画（#272）。開いている数が `limit` を下回れば戻る。
+public struct HeldProject: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// その企画の開いている判断待ちの数（Deck が設定で答えたものと、判断の答え合わせは数えない）。
+	public let open: UInt32
+	/// その企画の上限（[`ProjectAttentionLimit::hold_limit`]、設定がなければ
+	/// [`DEFAULT_ATTENTION_HOLD_LIMIT`]）。
+	public let limit: UInt32
+	/// 止めた時刻。止めてから定期の処理がまだ回っていなければ省く。
+	public let since: Date?
+
+	public init(project: ProjectId, open: UInt32, limit: UInt32, since: Date?) {
+		self.project = project
+		self.open = open
+		self.limit = limit
+		self.since = since
+	}
+}
+
+/// `GET /v2/attention-limits` の応答（`POST` の応答も同じ）。注意の予算（[`AttentionBudget`]）に
+/// 並べて読む。
+public struct AttentionLimits: Codable, Sendable, Equatable, Hashable {
+	/// 設定のない企画の上限（[`DEFAULT_ATTENTION_HOLD_LIMIT`]）。
+	public let default_hold_limit: UInt32
+	/// 設定のある企画（企画の ID の順）。
+	public let limits: [ProjectAttentionLimit]
+	/// いま上限に届いていて、新しい作業の始まりを止めている企画（企画の ID の順）。
+	public let held: [HeldProject]?
+
+	public init(default_hold_limit: UInt32, limits: [ProjectAttentionLimit], held: [HeldProject]?) {
+		self.default_hold_limit = default_hold_limit
+		self.limits = limits
+		self.held = held
+	}
+}
+
 /// 判断待ちが閉じた出来事の中身。
 public struct AttentionResolved: Codable, Sendable, Equatable, Hashable {
 	public let id: AttentionId
@@ -1268,6 +1332,24 @@ public struct AttentionResolved: Codable, Sendable, Equatable, Hashable {
 		self.answer = answer
 		self.resolved_at = resolved_at
 		self.resolution = resolution
+	}
+}
+
+/// 判断待ちを見た時刻の覚え（`POST /v2/attention/{attention}/seen` の応答）。
+public struct AttentionSeen: Codable, Sendable, Equatable, Hashable {
+	public let attention: AttentionId
+	/// 今も開いているか。閉じた判断待ちに送られた見た印は残さない（`false`、時刻は省く）。
+	public let open: Bool
+	/// 最初に見た時刻。
+	public let first_seen_at: Date?
+	/// 最後に見た時刻。
+	public let last_seen_at: Date?
+
+	public init(attention: AttentionId, open: Bool, first_seen_at: Date?, last_seen_at: Date?) {
+		self.attention = attention
+		self.open = open
+		self.first_seen_at = first_seen_at
+		self.last_seen_at = last_seen_at
 	}
 }
 
@@ -1472,6 +1554,114 @@ public struct BlockBody: Codable, Sendable, Equatable, Hashable {
 		self.block_id = block_id
 		self.media_type = media_type
 		self.text = text
+	}
+}
+
+/// 件数。`asked` は `hits`・`misses`・`unanswered`・`open` の合計。
+public struct CalibrationCounts: Codable, Sendable, Equatable, Hashable {
+	/// 聞いた数。
+	public let asked: UInt32
+	/// 当たり。
+	public let hits: UInt32
+	/// 外れ（「どれも当たりではなかった」を含む）。
+	public let misses: UInt32
+	/// 答えなし（期限で取り下げた、など）。
+	public let unanswered: UInt32
+	/// まだ答えを待っている。
+	public let open: UInt32
+
+	public init(asked: UInt32, hits: UInt32, misses: UInt32, unanswered: UInt32, open: UInt32) {
+		self.asked = asked
+		self.hits = hits
+		self.misses = misses
+		self.unanswered = unanswered
+		self.open = open
+	}
+}
+
+/// 採用と見送りの集計と、その率。
+public struct CalibrationTally: Codable, Sendable, Equatable, Hashable {
+	/// 採用して終えた Track。
+	public let adopted: CalibrationCounts
+	/// 見送った Idea。
+	public let declined: CalibrationCounts
+	/// 的中率：採用して良かった割合（%、切り捨て）。採用で答えたものがなければ省く。
+	public let adopted_hit_percent: UInt32?
+	/// 取りこぼし率：見送って良くなかった割合（%、切り捨て）。見送りで答えたものがなければ省く。
+	public let declined_miss_percent: UInt32?
+
+	public init(adopted: CalibrationCounts, declined: CalibrationCounts, adopted_hit_percent: UInt32?, declined_miss_percent: UInt32?) {
+		self.adopted = adopted
+		self.declined = declined
+		self.adopted_hit_percent = adopted_hit_percent
+		self.declined_miss_percent = declined_miss_percent
+	}
+}
+
+/// 1つの企画の集計。
+public struct CalibrationProject: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	public let tally: CalibrationTally
+
+	public init(project: ProjectId, tally: CalibrationTally) {
+		self.project = project
+		self.tally = tally
+	}
+}
+
+/// 1週の集計。
+public struct CalibrationWeek: Codable, Sendable, Equatable, Hashable {
+	/// 週の始まり（含む）。
+	public let since: Date
+	/// 週の終わり（含まない。最後の週だけは `until` ちょうどを含む）。
+	public let until: Date
+	public let tally: CalibrationTally
+
+	public init(since: Date, until: Date, tally: CalibrationTally) {
+		self.since = since
+		self.until = until
+		self.tally = tally
+	}
+}
+
+/// 答え合わせの集計（`GET /v2/calibration-stats` の応答）。
+public struct CalibrationStats: Codable, Sendable, Equatable, Hashable {
+	/// 数えた週の数。
+	public let weeks: UInt32
+	/// 数えた期間の始まり（含む）。
+	public let since: Date
+	/// 数えた期間の終わり（数えた時刻。ちょうどこの時刻に開いた回は含む）。
+	public let until: Date
+	/// 絞り込んだ企画。
+	public let project: ProjectId?
+	/// 期間の全部。
+	public let total: CalibrationTally
+	/// 週ごと（古い順、`weeks` 件）。聞いたものがない週も入る。
+	public let by_week: [CalibrationWeek]
+	/// 企画ごと（企画の名前の順）。聞いたもののある企画だけ。
+	public let by_project: [CalibrationProject]
+
+	public init(weeks: UInt32, since: Date, until: Date, project: ProjectId?, total: CalibrationTally, by_week: [CalibrationWeek], by_project: [CalibrationProject]) {
+		self.weeks = weeks
+		self.since = since
+		self.until = until
+		self.project = project
+		self.total = total
+		self.by_week = by_week
+		self.by_project = by_project
+	}
+}
+
+/// 答え合わせの集計の絞り込み（`GET /v2/calibration-stats` のクエリ）。
+public struct CalibrationStatsQuery: Codable, Sendable, Equatable, Hashable {
+	/// 数える週の数（1〜[`CALIBRATION_STATS_MAX_WEEKS`]）。省けば [`CALIBRATION_STATS_DEFAULT_WEEKS`]。
+	public let weeks: UInt32?
+	/// この企画の判断だけ。
+	public let project: ProjectId?
+
+	public init(weeks: UInt32?, project: ProjectId?) {
+		self.weeks = weeks
+		self.project = project
 	}
 }
 
@@ -1931,6 +2121,67 @@ public struct ClaudeUsageBlock: Codable, Sendable, Equatable, Hashable {
 		self.projected_cost_micro_usd = projected_cost_micro_usd
 		self.unpriced_requests = unpriced_requests
 		self.breakdown = breakdown
+	}
+}
+
+/// Claude のアカウント1つの、5時間の利用枠（#646）。
+public struct ClaudeAccountUsage: Codable, Sendable, Equatable, Hashable {
+	/// `claude-accounts.json` に書いたアカウントの名前。既定のログイン（`~/.claude`）は省く。
+	public let account: String?
+	/// この PC にそのアカウントの記録の置き場がない（この PC では使っていない）。
+	public let no_records: Bool?
+	/// いまのブロック（金額と見込みを含む。内訳は入れない）。いまのブロックがなければ（始まりから5時間を
+	/// 過ぎたか、最後に使ってから5時間あいたら）省く。
+	public let current: ClaudeUsageBlock?
+	/// そのアカウントの終わったブロックのうち、合計のトークンが最も多かった量。上限の目安。
+	public let largest_finished_tokens: Int64?
+	/// 最後に使った時刻。数えた範囲（直近3日）に使っていなければ省く。
+	public let last_used_at: Date?
+
+	public init(account: String?, no_records: Bool?, current: ClaudeUsageBlock?, largest_finished_tokens: Int64?, last_used_at: Date?) {
+		self.account = account
+		self.no_records = no_records
+		self.current = current
+		self.largest_finished_tokens = largest_finished_tokens
+		self.last_used_at = last_used_at
+	}
+}
+
+/// 企画のアカウントをどこで決めたか。
+public enum ClaudeAccountSource: String, Codable, Sendable, Equatable, Hashable {
+	/// 画面か API で選んだ。
+	case screen
+	/// `claude-accounts.json` の `projects` に書いた。
+	case file
+}
+
+/// 企画の今のアカウント。
+public struct ProjectClaudeAccount: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// アカウントの名前。省くと、その端末の既定のログイン（画面で「既定のログイン」を選んだ）。
+	public let account: String?
+	public let source: ClaudeAccountSource
+
+	public init(project: ProjectId, account: String?, source: ClaudeAccountSource) {
+		self.project = project
+		self.account = account
+		self.source = source
+	}
+}
+
+/// 選べるアカウントと、企画ごとの今の選択（`GET /v2/claude-accounts`、`POST /v2/project-claude-account`
+/// の応答）。フォルダの道のりは返さない。
+public struct ClaudeAccountsResponse: Codable, Sendable, Equatable, Hashable {
+	/// `claude-accounts.json` に書いたアカウントの名前（名前の順）。ファイルがなければ空。
+	public let accounts: [String]
+	/// 企画ごとの今の選択（企画の ID の順）。画面で選んだか、ファイルに書いた企画だけ。ない企画は既定の
+	/// ログインで動く。選んだアカウントが今のファイルになくても残す（その企画の作業は始めずに判断待ち
+	/// にする）。
+	public let selected: [ProjectClaudeAccount]
+
+	public init(accounts: [String], selected: [ProjectClaudeAccount]) {
+		self.accounts = accounts
+		self.selected = selected
 	}
 }
 
@@ -2565,11 +2816,15 @@ public enum Column: String, Codable, Sendable, Equatable, Hashable {
 	case done
 }
 
-/// 優先度（GitHub のタグ `priority:1/2/3`）。
+/// 優先度（GitHub のタグ `priority:0/1/2/3/4`）。値は小さいほど高く、0 が最も高い。
+/// 旧3段階（`P1`/`P2`/`P3`）はそのまま `1`/`2`/`3` に対応し、並び順は変わらない。
+/// シリアライズは `p0`〜`p4` で、保存済みの `p1`/`p2`/`p3` は読み替えなしに読める。
 public enum Priority: String, Codable, Sendable, Equatable, Hashable {
+	case p0
 	case p1
 	case p2
 	case p3
+	case p4
 }
 
 /// Track に入れるもの。
@@ -2820,6 +3075,367 @@ public struct CreateVaultDocRequest: Codable, Sendable, Equatable, Hashable {
 		self.text = text
 		self.track = track
 		self.idempotency_key = idempotency_key
+	}
+}
+
+/// 読み出し時の表示区分（設計書 §6）。初版で③になるのは、既存フィールド（`by_policy`、`Superseded`
+/// など）から確認できる場合だけ。セッション終了による閉鎖など、保存済みの原因がないものは④になる。
+public enum DecisionRecordClass: String, Codable, Sendable, Equatable, Hashable {
+	/// ① 正式パック。
+	case formalPack = "formal_pack"
+	/// ② 旧控え（#655 の JSONL）あり。
+	case legacyReceipt = "legacy_receipt"
+	/// ③ 旧控え対象外（既存フィールドから確認できた場合だけ）。
+	case notEligibleForLegacy = "not_eligible_for_legacy"
+	/// ④ 旧記録・スナップショットなし（記録なし・対象性未確認）。
+	case noRecord = "no_record"
+}
+
+/// 設定で有効化できる判断の区分（初版は 1 つだけ）。未許可・未知の値は [`DecisionScope::parse`] が断る。
+public enum DecisionScope: String, Codable, Sendable, Equatable, Hashable {
+	case ordinaryAnswerAttention = "ordinary_answer_attention"
+}
+
+/// 提示版の選択肢1つ。`key` は表示順と独立した安定キー。
+public struct PresentedOption: Codable, Sendable, Equatable, Hashable {
+	public let key: String
+	public let label: String
+
+	public init(key: String, label: String) {
+		self.key = key
+		self.label = label
+	}
+}
+
+/// サービスが組み立てて deck-store に渡す、提示版の中身。ハッシュは入れない（store が算出する）。
+public struct DecisionSnapshot: Codable, Sendable, Equatable, Hashable {
+	public let model_version: UInt32
+	/// 提示した問い（伏字済み）。
+	public let ask: String
+	public let options: [PresentedOption]?
+	public let multi_select: Bool?
+	public let recommended_key: String?
+	public let recommendation_basis: String?
+	/// リスク階層（`risk` の文字列）、可逆性、期限、前提の表示。
+	public let risk: String?
+	public let reversibility: String?
+	public let deadline: Date?
+	public let premise: String?
+	/// 提示できなかった・材料が足りなかった項目の印。
+	public let missing: [String]?
+
+	public init(model_version: UInt32, ask: String, options: [PresentedOption]?, multi_select: Bool?, recommended_key: String?, recommendation_basis: String?, risk: String?, reversibility: String?, deadline: Date?, premise: String?, missing: [String]?) {
+		self.model_version = model_version
+		self.ask = ask
+		self.options = options
+		self.multi_select = multi_select
+		self.recommended_key = recommended_key
+		self.recommendation_basis = recommendation_basis
+		self.risk = risk
+		self.reversibility = reversibility
+		self.deadline = deadline
+		self.premise = premise
+		self.missing = missing
+	}
+}
+
+/// 却下・見送りの理由コード。`Other` だけでは足りない（説明が要る）。
+public enum DecisionReasonCode: String, Codable, Sendable, Equatable, Hashable {
+	case insufficientEvidence = "insufficient_evidence"
+	case riskTooHigh = "risk_too_high"
+	case lowPriority = "low_priority"
+	case other
+	/// 機微な事情のため理由は非開示（本人の理由を創作しない）。
+	case undisclosed
+}
+
+/// 人が却下・見送りするときの理由。
+public struct DecisionReason: Codable, Sendable, Equatable, Hashable {
+	public let code: DecisionReasonCode
+	public let text: String?
+
+	public init(code: DecisionReasonCode, text: String?) {
+		self.code = code
+		self.text = text
+	}
+}
+
+/// パックの確定の部分（設計書 §2 `resolution`）。
+public struct PackResolution: Codable, Sendable, Equatable, Hashable {
+	public let resolved_at: Date
+	/// 閉鎖イベント固有の rev。バッチ末尾の rev ではない。
+	public let event_rev: Int64
+	/// 操作者の種別（初版は `user` のみ）。
+	public let actor_kind: String
+	/// 認証由来の主体参照。個人を識別できなければ `None`（本人名は推測しない）。
+	public let principal_ref: String?
+	/// 選んだ案のキー。
+	public let chosen_keys: [String]?
+	/// 操作：`approve`（選択）／`approve_with_edits`（修正して承認＝条件付き承認）／`text`（自由記述）／
+	/// `dismiss`（見送り・却下）。
+	public let operation: String
+	/// 条件付き承認で添えた修正指示（伏字済み）。`approve_with_edits` のときだけ入る。
+	public let edits: String?
+	/// 自由記述の答え（伏字済み）。`text` のときだけ入る。
+	public let answer_text: String?
+	public let reason: DecisionReason?
+
+	public init(resolved_at: Date, event_rev: Int64, actor_kind: String, principal_ref: String?, chosen_keys: [String]?, operation: String, edits: String?, answer_text: String?, reason: DecisionReason?) {
+		self.resolved_at = resolved_at
+		self.event_rev = event_rev
+		self.actor_kind = actor_kind
+		self.principal_ref = principal_ref
+		self.chosen_keys = chosen_keys
+		self.operation = operation
+		self.edits = edits
+		self.answer_text = answer_text
+		self.reason = reason
+	}
+}
+
+/// 提示版が見せた判断材料1つ。出所のスタンプを必ず持つ（設計書 §2）。
+public struct DecisionMaterial: Codable, Sendable, Equatable, Hashable {
+	public let material_id: String
+	/// 発生元（例：`attention`）。
+	public let origin: String
+	/// 種類（例：`premise`、`session`）。
+	public let kind: String
+	/// 安定識別子（判断 ID、セッション ID など）。
+	public let stable_id: String
+	/// 版／rev。取れないときは `None` にして `version_absent_reason` を書く。
+	public let version: String?
+	public let version_absent_reason: String?
+	/// 取得時刻。取れていない資料に時刻を作らない。
+	public let fetched_at: Date?
+	/// 取得・公開の状態（`fetched`／`not_fetched` など）。
+	public let status: String
+	/// 提示に使った、伏字済みの要約・抜粋。
+	public let excerpt: String
+	/// 抜粋（UTF-8、伏字済み）の SHA-256（16 進）。サービスは渡さず、deck-store が算出する。
+	public let excerpt_hash: String?
+
+	public init(material_id: String, origin: String, kind: String, stable_id: String, version: String?, version_absent_reason: String?, fetched_at: Date?, status: String, excerpt: String, excerpt_hash: String?) {
+		self.material_id = material_id
+		self.origin = origin
+		self.kind = kind
+		self.stable_id = stable_id
+		self.version = version
+		self.version_absent_reason = version_absent_reason
+		self.fetched_at = fetched_at
+		self.status = status
+		self.excerpt = excerpt
+		self.excerpt_hash = excerpt_hash
+	}
+}
+
+/// 関係セッションの固定位置。
+public struct SessionRef: Codable, Sendable, Equatable, Hashable {
+	public let session: String
+	public let seq: UInt32?
+
+	public init(session: String, seq: UInt32?) {
+		self.session = session
+		self.seq = seq
+	}
+}
+
+/// 伏字の置換箇所1つ。元の値や元の位置・長さは持たない。
+public struct Replacement: Codable, Sendable, Equatable, Hashable {
+	/// 置換したフィールドのパス（例：`ask`、`options[1]`）。
+	public let path: String
+	/// 置換の種類（秘密の名前など）。
+	public let kind: String
+	public let marker: String
+
+	public init(path: String, kind: String, marker: String) {
+		self.path = path
+		self.kind = kind
+		self.marker = marker
+	}
+}
+
+/// 伏字の記録（設計書 §2 `redaction`）。
+public struct RedactionRecord: Codable, Sendable, Equatable, Hashable {
+	public let ruleset_id: String
+	public let ruleset_version: UInt32
+	public let replacements: [Replacement]?
+	/// 欠損として扱った欄。
+	public let missing: [String]?
+	/// 切り詰めた欄。
+	public let truncated: [String]?
+
+	public init(ruleset_id: String, ruleset_version: UInt32, replacements: [Replacement]?, missing: [String]?, truncated: [String]?) {
+		self.ruleset_id = ruleset_id
+		self.ruleset_version = ruleset_version
+		self.replacements = replacements
+		self.missing = missing
+		self.truncated = truncated
+	}
+}
+
+/// パックの整合性。
+public struct PackIntegrity: Codable, Sendable, Equatable, Hashable {
+	public let canonical_version: UInt32
+	public let hash_algorithm: String
+	/// `integrity.content_hash` 自身を除く全欄の正規化 JSON の SHA-256。保存・内部照合用の原本の値で、
+	/// 追加伏字をかけた読み出しと、書き出しでは返さない（空で、JSON には出ない）。
+	public let content_hash: String?
+	/// 読み出し専用。読み出しで返す本文（現在の伏字方針の追加伏字を当てたあと）の SHA-256 で、書き出し
+	/// （export）の返却 JSON には出ない（export の検証は `export_hash` を使う）。`content_hash` は保存した
+	/// 原本の値のままで、追加伏字があると返した本文とは一致しない。読み出した本文の検証にはこちらを使う。
+	/// 保存した本文には入らない（`integrity.projection_hash` を除いた全欄の正規化 JSON から算出する）。
+	public let projection_hash: String?
+
+	public init(canonical_version: UInt32, hash_algorithm: String, content_hash: String?, projection_hash: String?) {
+		self.canonical_version = canonical_version
+		self.hash_algorithm = hash_algorithm
+		self.content_hash = content_hash
+		self.projection_hash = projection_hash
+	}
+}
+
+/// 確定した正式パック。
+public struct DecisionExplanationPack: Codable, Sendable, Equatable, Hashable {
+	public let schema_version: UInt32
+	public let record_kind: String
+	public let pack_id: String
+	public let judgment_id: AttentionId
+	public let project_id: ProjectId
+	public let scope: DecisionScope
+	public let presentation_id: String
+	/// 保存した提示版のハッシュ（原本の値）。追加伏字をかけた読み出しでは返さない（空で、JSON には出ない）。
+	public let presentation_hash: String?
+	public let snapshot: DecisionSnapshot
+	public let resolution: PackResolution
+	public let materials: [DecisionMaterial]
+	public let session_refs: [SessionRef]
+	public let redaction: RedactionRecord
+	public let integrity: PackIntegrity
+
+	public init(schema_version: UInt32, record_kind: String, pack_id: String, judgment_id: AttentionId, project_id: ProjectId, scope: DecisionScope, presentation_id: String, presentation_hash: String?, snapshot: DecisionSnapshot, resolution: PackResolution, materials: [DecisionMaterial], session_refs: [SessionRef], redaction: RedactionRecord, integrity: PackIntegrity) {
+		self.schema_version = schema_version
+		self.record_kind = record_kind
+		self.pack_id = pack_id
+		self.judgment_id = judgment_id
+		self.project_id = project_id
+		self.scope = scope
+		self.presentation_id = presentation_id
+		self.presentation_hash = presentation_hash
+		self.snapshot = snapshot
+		self.resolution = resolution
+		self.materials = materials
+		self.session_refs = session_refs
+		self.redaction = redaction
+		self.integrity = integrity
+	}
+}
+
+/// 判断の説明の照会結果（`GET /v2/attention/{id}/explanation`）。
+public struct DecisionExplanation: Codable, Sendable, Equatable, Hashable {
+	public let judgment_id: AttentionId
+	public let `class`: DecisionRecordClass
+	/// ① のときだけ。照合に成功した本文。
+	public let pack: DecisionExplanationPack?
+	/// 照合に失敗した（未知版・ハッシュ不一致）。本文は返さず、再現不能として隔離する。
+	public let unreproducible: Bool?
+	/// 厳格範囲の閉鎖に保存した原因（`stale_premise`＝前提の期限切れ、`superseded`＝置換 など）。
+	/// 閉鎖の原因を保存していない判断では入らない。
+	public let closure_cause: String?
+	/// 表示に添える注意（旧控えの「提示内容の整合性は未検証」など）。
+	public let notes: [String]?
+
+	public init(judgment_id: AttentionId, class: DecisionRecordClass, pack: DecisionExplanationPack?, unreproducible: Bool?, closure_cause: String?, notes: [String]?) {
+		self.judgment_id = judgment_id
+		self.class = `class`
+		self.pack = pack
+		self.unreproducible = unreproducible
+		self.closure_cause = closure_cause
+		self.notes = notes
+	}
+}
+
+/// 保存した提示版（`POST /v2/attention/{id}/presentation` の応答と、パックの元）。
+public struct DecisionPresentation: Codable, Sendable, Equatable, Hashable {
+	/// 提示版 ID。確定のときにクライアントが返す。
+	public let presentation_id: String
+	public let judgment_id: AttentionId
+	public let project_id: ProjectId
+	public let scope: DecisionScope
+	public let presented_at: Date
+	public let snapshot: DecisionSnapshot
+	public let materials: [DecisionMaterial]?
+	public let session_refs: [SessionRef]?
+	public let redaction: RedactionRecord
+	/// 版付き正規化 JSON の SHA-256。クライアントの値は採用しない（store が算出する）。
+	public let presentation_hash: String?
+
+	public init(presentation_id: String, judgment_id: AttentionId, project_id: ProjectId, scope: DecisionScope, presented_at: Date, snapshot: DecisionSnapshot, materials: [DecisionMaterial]?, session_refs: [SessionRef]?, redaction: RedactionRecord, presentation_hash: String?) {
+		self.presentation_id = presentation_id
+		self.judgment_id = judgment_id
+		self.project_id = project_id
+		self.scope = scope
+		self.presented_at = presented_at
+		self.snapshot = snapshot
+		self.materials = materials
+		self.session_refs = session_refs
+		self.redaction = redaction
+		self.presentation_hash = presentation_hash
+	}
+}
+
+/// 区分の有効化・無効化の変更1件。
+public struct DecisionScopeChange: Codable, Sendable, Equatable, Hashable {
+	/// 区分名。許可リストにない値は、変更全体を `422 decision_scope_not_supported` で断る。
+	public let scope: String
+	public let enabled: Bool
+	/// 読んだときの `revision`。食い違えば `409`。未設定の区分には `0`。
+	public let expected_revision: Int64
+
+	public init(scope: String, enabled: Bool, expected_revision: Int64) {
+		self.scope = scope
+		self.enabled = enabled
+		self.expected_revision = expected_revision
+	}
+}
+
+/// 区分が今どういう状態か（画面に理由を見せる）。
+public enum DecisionScopeState: String, Codable, Sendable, Equatable, Hashable {
+	/// 明示有効化され、このビルドも対応している。
+	case enabled
+	/// 利用者がまだ有効化していない（または OFF にした）。
+	case notEnabled = "not_enabled"
+	/// 設定は ON だが、このビルドが対応しない（有効化ビルド機能なし）。厳格な強制はしない。
+	case buildUnavailable = "build_unavailable"
+}
+
+/// 企画×区分の設定1件（`GET /v2/projects/{project}/decision-explanation`）。
+public struct DecisionScopeSetting: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	public let scope: DecisionScope
+	/// 保存してある設定（ビルドが対応しなくても保存値は見せる）。
+	public let enabled: Bool
+	/// 同時更新の検査用。有効化世代（`generation`）とは別。
+	public let revision: Int64
+	/// 有効化するたびに進む世代。新規 Open はこの世代で登録され、世代が違う Open は強制しない。
+	public let generation: Int64
+	public let state: DecisionScopeState
+
+	public init(project: ProjectId, scope: DecisionScope, enabled: Bool, revision: Int64, generation: Int64, state: DecisionScopeState) {
+		self.project = project
+		self.scope = scope
+		self.enabled = enabled
+		self.revision = revision
+		self.generation = generation
+		self.state = state
+	}
+}
+
+/// 設定の一覧の応答。
+public struct DecisionScopeList: Codable, Sendable, Equatable, Hashable {
+	public let items: [DecisionScopeSetting]
+
+	public init(items: [DecisionScopeSetting]) {
+		self.items = items
 	}
 }
 
@@ -3573,6 +4189,54 @@ public struct EventsQuery: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 正式パックの対象の判断への答え（`POST /v2/attention/{id}/explained-answer`）。
+/// 既存の [`AnswerRequest`] は変えず、見せた提示版と理由を足して送る。旧クライアントが従来の回答の
+/// 道で対象の判断に答えると、確定せずに再表示を求める。
+public struct ExplainedAnswerRequest: Codable, Sendable, Equatable, Hashable {
+	public let answer: AnswerRequest
+	/// 見せた提示版の ID（`DecisionPresentation::presentation_id`）。
+	public let presentation_id: String
+	/// 却下・見送りの理由。人の却下・見送りでは必須。
+	public let reason: DecisionReason?
+
+	public init(answer: AnswerRequest, presentation_id: String, reason: DecisionReason?) {
+		self.answer = answer
+		self.presentation_id = presentation_id
+		self.reason = reason
+	}
+}
+
+/// 判断の説明パックの書き出し1件（`GET /v2/export` の `decision_explanation_packs`、#207）。
+public struct ExportedDecisionPack: Codable, Sendable, Equatable, Hashable {
+	public let kind: String
+	public let schema_version: UInt32
+	public let judgment_id: AttentionId
+	public let pack_id: String
+	public let snapshot: DecisionSnapshot
+	public let resolution: PackResolution
+	public let materials: [DecisionMaterial]
+	public let session_refs: [SessionRef]
+	public let redaction: RedactionRecord
+	public let integrity: PackIntegrity
+	/// この書き出し1件（`export_hash` 自身を除く全欄）の正規化 JSON の SHA-256。返した JSON から再計算できる。
+	/// 保存した原本の `integrity.content_hash` は返さない（この値で検証する）。
+	public let export_hash: String?
+
+	public init(kind: String, schema_version: UInt32, judgment_id: AttentionId, pack_id: String, snapshot: DecisionSnapshot, resolution: PackResolution, materials: [DecisionMaterial], session_refs: [SessionRef], redaction: RedactionRecord, integrity: PackIntegrity, export_hash: String?) {
+		self.kind = kind
+		self.schema_version = schema_version
+		self.judgment_id = judgment_id
+		self.pack_id = pack_id
+		self.snapshot = snapshot
+		self.resolution = resolution
+		self.materials = materials
+		self.session_refs = session_refs
+		self.redaction = redaction
+		self.integrity = integrity
+		self.export_hash = export_hash
+	}
+}
+
 /// Deck が観測しているだけのセッション。
 public struct ExternalSession: Codable, Sendable, Equatable, Hashable {
 	public let source: ExternalSource
@@ -3999,8 +4663,12 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
 	public let note: String?
 	/// Claude の5時間の利用枠のうち、この PC で使った量。Claude Code の記録の置き場がなければ省く。
 	public let claude_usage: ClaudeUsage?
+	/// Claude の5時間の利用枠を、アカウントごとに分けたもの（#646、docs/claude-accounts.md）。最初が既定の
+	/// ログインで、そのあとが `claude-accounts.json` に書いたアカウント（名前の順）。枠はアカウントごとに
+	/// 別なので、合計はしない。アカウントを書いていなければ空（省く）で、`claude_usage` だけを見る。
+	public let claude_accounts: [ClaudeAccountUsage]?
 
-	public init(generated_at: Date, host: HostId, host_name: String?, cpu: CpuStatus, memory: MemoryStatus, gpus: [GpuStatus], disks: [DiskStatus], jobs: [HostJob], live_processes: UInt32, max_live_processes: UInt32?, note: String?, claude_usage: ClaudeUsage?) {
+	public init(generated_at: Date, host: HostId, host_name: String?, cpu: CpuStatus, memory: MemoryStatus, gpus: [GpuStatus], disks: [DiskStatus], jobs: [HostJob], live_processes: UInt32, max_live_processes: UInt32?, note: String?, claude_usage: ClaudeUsage?, claude_accounts: [ClaudeAccountUsage]?) {
 		self.generated_at = generated_at
 		self.host = host
 		self.host_name = host_name
@@ -4013,6 +4681,7 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
 		self.max_live_processes = max_live_processes
 		self.note = note
 		self.claude_usage = claude_usage
+		self.claude_accounts = claude_accounts
 	}
 }
 
@@ -4257,6 +4926,23 @@ public struct LaneLock: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 起動のモデルを決めた層。上から順に見て、最初に決まっていた層。振り分けの提案（#247 の④・⑤）は、
+/// 手で決めた層（`request`・`track`・`project`・`parent`）を上書きしない。
+public enum ModelSource: String, Codable, Sendable, Equatable, Hashable {
+	/// 起動の要求か、そのセッションに保存した設定。
+	case request
+	/// 紐づけた Track のモデル。
+	case track
+	/// 企画の設定。
+	case project
+	/// fork した元のセッションのモデル。
+	case parent
+	/// 企画が選んだハーネスの `work_model`。
+	case harness
+	/// 役割の既定。
+	case roleDefault = "role_default"
+}
+
 /// セッションを起動したときの実行役と主な設定（出所の記録、#225）。起動・fork・起こし直しのたびに
 /// 見て、前の記録と変わったときだけ足す（上書きしない）。鍵・トークン・環境変数の値・プロンプトの
 /// 中身は持たない。
@@ -4272,14 +4958,33 @@ public struct LaunchStamp: Codable, Sendable, Equatable, Hashable {
 	public let settings_hash: String
 	/// この設定で起動した時刻。
 	public let at: Date
+	/// モデルを決めた層（#613）。新しく始める・fork・その起こし直し以外の起動（統括 dot・スレッドの
+	/// 会話）と、層を残す前の版の記録は持たない。この版が知らない層も持たない扱いにする。
+	public let model_source: ModelSource?
+	/// 起動した実行役の CLI の版（`claude --version` の版、#671）。起動の前に読めたときだけ持つ。別の
+	/// 端末で動かすセッションと、読めなかった起動と、この欄を足す前の版の記録は持たない（そのときの版は
+	/// `AgentSession::cli_version` にあることがある）。
+	public let cli_version: String?
+	/// 作業セッションを起こした Claude のアカウントの名前（#646、docs/claude-accounts.md）。フォルダの
+	/// 道のりは持たない。その端末の既定のログインで起こしたときと、この欄を足す前の版の記録は持たない。
+	/// 再開と fork は、最後の記録のこの名前で起こす。
+	public let claude_account: String?
+	/// 作業セッションを、アカウントを使わずその端末の既定のログインで起こした（#646）。名前を残す前の版の
+	/// 記録（`false` で `claude_account` もない）と分けるための印。再開と fork は、企画のアカウントが
+	/// 後で変わっても既定のログインで起こす（会話の記録は既定のフォルダにあるため）。
+	public let claude_default_login: Bool?
 
-	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date) {
+	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date, model_source: ModelSource?, cli_version: String?, claude_account: String?, claude_default_login: Bool?) {
 		self.executor = executor
 		self.model = model
 		self.effort = effort
 		self.permission_mode = permission_mode
 		self.settings_hash = settings_hash
 		self.at = at
+		self.model_source = model_source
+		self.cli_version = cli_version
+		self.claude_account = claude_account
+		self.claude_default_login = claude_default_login
 	}
 }
 
@@ -4317,8 +5022,10 @@ public struct McpCall: Codable, Sendable, Equatable, Hashable {
 	public let result_chars: UInt32
 	/// 呼ばれてから返すまでの時間（ミリ秒）。
 	public let duration_ms: UInt32
+	/// 範囲（`mcp-scopes.json`）の外だったので、実行せずに判断待ちへ回したか。前の版の行は偽。
+	public let out_of_scope: Bool?
 
-	public init(id: McpCallId, at: Date, server: McpCallServer, caller: String?, tool: String, arguments: String, failed: Bool, error: String?, result_chars: UInt32, duration_ms: UInt32) {
+	public init(id: McpCallId, at: Date, server: McpCallServer, caller: String?, tool: String, arguments: String, failed: Bool, error: String?, result_chars: UInt32, duration_ms: UInt32, out_of_scope: Bool?) {
 		self.id = id
 		self.at = at
 		self.server = server
@@ -4329,6 +5036,7 @@ public struct McpCall: Codable, Sendable, Equatable, Hashable {
 		self.error = error
 		self.result_chars = result_chars
 		self.duration_ms = duration_ms
+		self.out_of_scope = out_of_scope
 	}
 }
 
@@ -4372,14 +5080,17 @@ public struct McpCallQuery: Codable, Sendable, Equatable, Hashable {
 	public let tool: String?
 	/// 真なら失敗だけ。
 	public let failed: Bool?
+	/// 真なら範囲の外だったものだけ。
+	public let out_of_scope: Bool?
 
-	public init(before: McpCallId?, limit: UInt32?, server: McpCallServer?, caller: String?, tool: String?, failed: Bool?) {
+	public init(before: McpCallId?, limit: UInt32?, server: McpCallServer?, caller: String?, tool: String?, failed: Bool?, out_of_scope: Bool?) {
 		self.before = before
 		self.limit = limit
 		self.server = server
 		self.caller = caller
 		self.tool = tool
 		self.failed = failed
+		self.out_of_scope = out_of_scope
 	}
 }
 
@@ -4717,6 +5428,88 @@ public struct MessagePageQuery: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 提案の中の実行役1つと、その根拠の数。
+public struct SuggestedExecutor: Codable, Sendable, Equatable, Hashable {
+	/// 実行役の名前（分からなければ省く）。
+	public let executor: String?
+	/// モデル。
+	public let model: String
+	/// 推論の強さ（省けば既定）。
+	public let effort: Effort?
+	/// 数えた件数。
+	public let runs: UInt32
+	/// 採用の件数。
+	public let adopted: UInt32
+	/// 採用の割合の見込み（Beta 分布の平均）。千分率。
+	public let adoption_permille: UInt32
+	/// 採用の割合の 90% 信用区間の下端（千分率）。
+	public let low_permille: UInt32
+	/// 採用の割合の 90% 信用区間の上端（千分率）。
+	public let high_permille: UInt32
+	/// 費用（100万分の1ドル）の中央値。
+	public let median_cost_micro_usd: Int64
+	/// 根拠の文（「この種類では sonnet（claude_code・high）が 12 件中 9 件採用」）。
+	public let evidence: String
+
+	public init(executor: String?, model: String, effort: Effort?, runs: UInt32, adopted: UInt32, adoption_permille: UInt32, low_permille: UInt32, high_permille: UInt32, median_cost_micro_usd: Int64, evidence: String) {
+		self.executor = executor
+		self.model = model
+		self.effort = effort
+		self.runs = runs
+		self.adopted = adopted
+		self.adoption_permille = adoption_permille
+		self.low_permille = low_permille
+		self.high_permille = high_permille
+		self.median_cost_micro_usd = median_cost_micro_usd
+		self.evidence = evidence
+	}
+}
+
+/// 振り分けの提案（`GET /v2/model-suggestion` の応答）。実績表（[`RunTallyRow`]）から決める根拠つきの
+/// 目安で、Track・企画の設定のモデルが優先する。Deck はこの提案でモデルを変えない。
+/// 
+/// - [`RUN_TALLY_THIN_RUNS`] 件より少ない実行役と、モデルの分からない行は候補にしない。
+/// - 順位は採用の Beta 分布（採用 + 1、それ以外 + 1）の平均。上の2つの差が 0.05 以内のときだけ、費用の
+/// 中央値の安い方を上にする。
+/// - 2番手の 90% 信用区間の上端が1番手の平均を超えるときだけ、2番手を試す候補として添える。乱数は使わず、
+/// 同じ実績からはいつも同じ答えになる。
+public struct ModelSuggestion: Codable, Sendable, Equatable, Hashable {
+	/// 仕事の種類。
+	public let kind: String
+	/// 絞った企画。
+	public let project: ProjectId?
+	/// 台帳に記録しているか（[`RunTallyTable::recording`] と同じ）。
+	public let recording: Bool
+	/// 提案する実行役。件数が足りないときは省く。
+	public let pick: SuggestedExecutor?
+	/// 試す候補（2番手が1番手を上回るかもしれないとき）。
+	public let explore: SuggestedExecutor?
+	/// 提案の根拠か、提案がない理由の文。
+	public let note: String
+
+	public init(kind: String, project: ProjectId?, recording: Bool, pick: SuggestedExecutor?, explore: SuggestedExecutor?, note: String) {
+		self.kind = kind
+		self.project = project
+		self.recording = recording
+		self.pick = pick
+		self.explore = explore
+		self.note = note
+	}
+}
+
+/// 振り分けの提案の問い合わせ（`GET /v2/model-suggestion` のクエリ）。
+public struct ModelSuggestionQuery: Codable, Sendable, Equatable, Hashable {
+	/// 仕事の種類（`implement`・`research`・`review`・`optimize`・`docs` のどれか）。
+	public let kind: String
+	/// この企画の Track の実績だけで決める。省けば全部の企画。
+	public let project: ProjectId?
+
+	public init(kind: String, project: ProjectId?) {
+		self.kind = kind
+		self.project = project
+	}
+}
+
 /// `POST /v2/merge-queue/{entry}/move` の本文。
 public struct MoveMergeQueueEntryRequest: Codable, Sendable, Equatable, Hashable {
 	/// 同じリポジトリの待っている件の中で、何番目にするか（0 が先頭）。件数より大きければ最後。
@@ -4858,12 +5651,17 @@ public struct NotificationSettings: Codable, Sendable, Equatable, Hashable {
 	public let click: String?
 	/// 判断待ちが開いてから送るまで待つ秒数。その間に答えたものは送らない。
 	public let delay_secs: UInt32
+	/// 答えのない重い判断待ち（リスクの段階が高いか戻せないもの）を知らせ直すまでの分（#237）。前の
+	/// 知らせ（開いたとき、または前の知らせ直し）から数える。
+	public let renotify_after_minutes: UInt32
+	/// 1件の判断待ちを知らせ直す回数の上限（#237）。0 なら知らせ直さない。
+	public let renotify_max: UInt32
 	/// 画面で変えた値があるか（`reset` で設定ファイルの値に戻せる）。
 	public let changed_on_screen: Bool
 	/// サービスが起きてから最後に送ったときの結果。まだ送っていなければ省く。
 	public let last: NotificationAttempt?
 
-	public init(enabled: Bool, server: String, topic: String?, uses_token: Bool, detail: Bool, click: String?, delay_secs: UInt32, changed_on_screen: Bool, last: NotificationAttempt?) {
+	public init(enabled: Bool, server: String, topic: String?, uses_token: Bool, detail: Bool, click: String?, delay_secs: UInt32, renotify_after_minutes: UInt32, renotify_max: UInt32, changed_on_screen: Bool, last: NotificationAttempt?) {
 		self.enabled = enabled
 		self.server = server
 		self.topic = topic
@@ -4871,6 +5669,8 @@ public struct NotificationSettings: Codable, Sendable, Equatable, Hashable {
 		self.detail = detail
 		self.click = click
 		self.delay_secs = delay_secs
+		self.renotify_after_minutes = renotify_after_minutes
+		self.renotify_max = renotify_max
 		self.changed_on_screen = changed_on_screen
 		self.last = last
 	}
@@ -5652,6 +6452,77 @@ public struct RestoreCheckpointRequest: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 実績表の絞り込み（`GET /v2/run-tally` のクエリ）。どれも省けば台帳のすべて。
+public struct RunTallyQuery: Codable, Sendable, Equatable, Hashable {
+	/// この企画の Track だけ。
+	public let project: ProjectId?
+	/// 最後の決着がこの時刻以後（含む）のものだけ。
+	public let since: Date?
+	/// 最後の決着がこの時刻より前（含まない）のものだけ。
+	public let until: Date?
+
+	public init(project: ProjectId?, since: Date?, until: Date?) {
+		self.project = project
+		self.since = since
+		self.until = until
+	}
+}
+
+/// 実績表の1行（仕事の種類 × 実行役）。
+public struct RunTallyRow: Codable, Sendable, Equatable, Hashable {
+	/// 仕事の種類（`implement`・`research`・`review`・`optimize`・`docs` か `unknown`）。
+	public let kind: String
+	/// 実行役の名前。起動の記録がない古いセッションは省く。
+	public let executor: String?
+	public let model: String?
+	public let effort: Effort?
+	/// 数えた（Track, セッション）の数。
+	public let runs: UInt32
+	/// 採用（一度も差し戻されずに採用のまま）。
+	public let adopted: UInt32
+	/// 差し戻し（採用で決着したあとに Done から戻された）。
+	public let reverted: UInt32
+	/// 取りやめ。
+	public let abandoned: UInt32
+	/// 失敗（セッションがエラーで終わった）。
+	public let failed: UInt32
+	/// 費用（100万分の1ドル）の中央値。
+	public let median_cost_micro_usd: Int64
+	/// 人を待った長さを除いた所要時間（ミリ秒）の中央値。
+	public let median_active_ms: Int64
+	/// 件数が [`RUN_TALLY_THIN_RUNS`] より少ない。
+	public let thin: Bool
+
+	public init(kind: String, executor: String?, model: String?, effort: Effort?, runs: UInt32, adopted: UInt32, reverted: UInt32, abandoned: UInt32, failed: UInt32, median_cost_micro_usd: Int64, median_active_ms: Int64, thin: Bool) {
+		self.kind = kind
+		self.executor = executor
+		self.model = model
+		self.effort = effort
+		self.runs = runs
+		self.adopted = adopted
+		self.reverted = reverted
+		self.abandoned = abandoned
+		self.failed = failed
+		self.median_cost_micro_usd = median_cost_micro_usd
+		self.median_active_ms = median_active_ms
+		self.thin = thin
+	}
+}
+
+/// 実績表（`GET /v2/run-tally` の応答）。
+public struct RunTallyTable: Codable, Sendable, Equatable, Hashable {
+	/// 台帳に記録しているか。読めないファイルがあって記録を止めているときは `false`（行が空でも、
+	/// 「まだ実績がない」とは限らない）。
+	public let recording: Bool
+	/// 種類 × 実行役ごとの行。件数の少ない行も入る。
+	public let rows: [RunTallyRow]
+
+	public init(recording: Bool, rows: [RunTallyRow]) {
+		self.recording = recording
+		self.rows = rows
+	}
+}
+
 /// `POST /v2/projects/{project}/vault/doc`：書類を保存する。
 /// 
 /// `version` が今の版と違えば上書きせず `conflict`。ただし今の中身が `text` と同じなら（再送）、そのまま
@@ -5666,6 +6537,17 @@ public struct SaveVaultDocRequest: Codable, Sendable, Equatable, Hashable {
 		self.path = path
 		self.text = text
 		self.version = version
+	}
+}
+
+/// 判断待ちを見たことを知らせる（`POST /v2/attention/{attention}/seen`）。応答は [`AttentionSeen`]。
+/// 何度送ってもよい。同じ鍵の再送は最初の応答を返す。
+public struct SeenRequest: Codable, Sendable, Equatable, Hashable {
+	/// 再送しても二重に数えないための鍵。
+	public let idempotency_key: IdempotencyKey
+
+	public init(idempotency_key: IdempotencyKey) {
+		self.idempotency_key = idempotency_key
 	}
 }
 
@@ -5769,6 +6651,33 @@ public struct SetAgentSettingsRequest: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 企画の判断待ちの上限と1日の目安を決める・消す（`POST /v2/attention-limits`）。利用者の操作だけで、
+/// bot の道具には出さない。
+public struct SetAttentionLimitRequest: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// 上限（1 以上。0 は断る）。省くと [`DEFAULT_ATTENTION_HOLD_LIMIT`]。
+	public let hold_limit: UInt32?
+	/// 1日に答える数の目安（1 以上。0 は断る）。省くと目安なし。
+	public let daily_target: UInt32?
+	public let idempotency_key: IdempotencyKey
+
+	public init(project: ProjectId, hold_limit: UInt32?, daily_target: UInt32?, idempotency_key: IdempotencyKey) {
+		self.project = project
+		self.hold_limit = hold_limit
+		self.daily_target = daily_target
+		self.idempotency_key = idempotency_key
+	}
+}
+
+/// 有効化・無効化の要求（`PUT /v2/projects/{project}/decision-explanation`）。
+public struct SetDecisionScopeRequest: Codable, Sendable, Equatable, Hashable {
+	public let changes: [DecisionScopeChange]
+
+	public init(changes: [DecisionScopeChange]) {
+		self.changes = changes
+	}
+}
+
 /// 端末の「開発に使える」の印を切り替える（`POST /v2/devices/{device}/available`）。値を置き換える
 /// だけで、同じ要求を何度送っても同じ結果になるので、鍵を持たない。
 public struct SetDeviceAvailableRequest: Codable, Sendable, Equatable, Hashable {
@@ -5852,8 +6761,12 @@ public struct SetNotificationSettingsRequest: Codable, Sendable, Equatable, Hash
 	public let click: String?
 	/// 0〜3600。
 	public let delay_secs: UInt32?
+	/// [`RENOTIFY_AFTER_MINUTES_MIN`]〜[`RENOTIFY_AFTER_MINUTES_MAX`]。
+	public let renotify_after_minutes: UInt32?
+	/// 0〜[`RENOTIFY_MAX_LIMIT`]。0 で知らせ直さない。
+	public let renotify_max: UInt32?
 
-	public init(reset: Bool?, enabled: Bool?, server: String?, topic: String?, detail: Bool?, click: String?, delay_secs: UInt32?) {
+	public init(reset: Bool?, enabled: Bool?, server: String?, topic: String?, detail: Bool?, click: String?, delay_secs: UInt32?, renotify_after_minutes: UInt32?, renotify_max: UInt32?) {
 		self.reset = reset
 		self.enabled = enabled
 		self.server = server
@@ -5861,6 +6774,8 @@ public struct SetNotificationSettingsRequest: Codable, Sendable, Equatable, Hash
 		self.detail = detail
 		self.click = click
 		self.delay_secs = delay_secs
+		self.renotify_after_minutes = renotify_after_minutes
+		self.renotify_max = renotify_max
 	}
 }
 
@@ -5884,6 +6799,24 @@ public struct SetProjectActiveRequest: Codable, Sendable, Equatable, Hashable {
 
 	public init(active: Bool) {
 		self.active = active
+	}
+}
+
+/// 企画のアカウントを選ぶ（`POST /v2/project-claude-account`）。`account` も `default_login` も
+/// 省くと、画面の選択を外してファイルの対応に戻す。
+public struct SetProjectClaudeAccountRequest: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// 選ぶアカウントの名前（[`ClaudeAccountsResponse::accounts`] にあるもの）。
+	public let account: String?
+	/// 既定のログインで動かす（ファイルに書いた対応も使わない）。`account` とは一緒に送らない。
+	public let default_login: Bool?
+	public let idempotency_key: IdempotencyKey
+
+	public init(project: ProjectId, account: String?, default_login: Bool?, idempotency_key: IdempotencyKey) {
+		self.project = project
+		self.account = account
+		self.default_login = default_login
+		self.idempotency_key = idempotency_key
 	}
 }
 
@@ -6344,6 +7277,94 @@ public struct ToolUseBlock: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// Track を作った・採用したのがだれか（#319）。あとから見るための記録で、マージキューの判定には
+/// 使わない（採用は利用者だけの操作なので、判定は列で足りる）。
+public enum TrackActor: Codable, Sendable, Equatable, Hashable {
+	/// 利用者（画面・HTTP の操作）。
+	case user
+	/// 統括の bot（dot）。
+	case dot(CoordinatorId)
+	/// Duet（Deck の MCP）。
+	case duet
+	/// MCP 窓口のエージェント（トークンの名前）。
+	case gateway(String)
+	/// GitHub の Issue から取り込んだ Track。作った人を残す前の版で作った Track もこれにする。
+	case imported
+
+	enum CodingKeys: String, CodingKey, Codable {
+		case user,
+			dot,
+			duet,
+			gateway,
+			imported
+	}
+
+	private enum ContainerCodingKeys: String, CodingKey {
+		case kind, data
+	}
+
+	public init(from decoder: Decoder) throws {
+		let container = try decoder.container(keyedBy: ContainerCodingKeys.self)
+		if let type = try? container.decode(CodingKeys.self, forKey: .kind) {
+			switch type {
+			case .user:
+				self = .user
+				return
+			case .dot:
+				if let content = try? container.decode(CoordinatorId.self, forKey: .data) {
+					self = .dot(content)
+					return
+				}
+			case .duet:
+				self = .duet
+				return
+			case .gateway:
+				if let content = try? container.decode(String.self, forKey: .data) {
+					self = .gateway(content)
+					return
+				}
+			case .imported:
+				self = .imported
+				return
+			}
+		}
+		throw DecodingError.typeMismatch(TrackActor.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for TrackActor"))
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContainerCodingKeys.self)
+		switch self {
+		case .user:
+			try container.encode(CodingKeys.user, forKey: .kind)
+		case .dot(let content):
+			try container.encode(CodingKeys.dot, forKey: .kind)
+			try container.encode(content, forKey: .data)
+		case .duet:
+			try container.encode(CodingKeys.duet, forKey: .kind)
+		case .gateway(let content):
+			try container.encode(CodingKeys.gateway, forKey: .kind)
+			try container.encode(content, forKey: .data)
+		case .imported:
+			try container.encode(CodingKeys.imported, forKey: .kind)
+		}
+	}
+}
+
+/// Track を採用した（Idea から Todo・作業中・Preview へ上げた）記録1つ（#319）。
+public struct TrackAdoption: Codable, Sendable, Equatable, Hashable {
+	public let at: Date
+	public let by: TrackActor
+	/// 利用者の承認の文（窓口の `adopt_track` で上げたとき、どこで・いつ指示したか）。利用者が自分で
+	/// 上げたときは省く。
+	public let approval: String?
+
+	public init(at: Date, by: TrackActor, approval: String?) {
+		self.at = at
+		self.by = by
+		self.approval = approval
+	}
+}
+
 /// `POST /v2/tracks/{track}/links` と `.../links/remove` の本文。
 public struct TrackLinkRequest: Codable, Sendable, Equatable, Hashable {
 	public let item: TrackItem
@@ -6352,6 +7373,23 @@ public struct TrackLinkRequest: Codable, Sendable, Equatable, Hashable {
 	public init(item: TrackItem, idempotency_key: IdempotencyKey) {
 		self.item = item
 		self.idempotency_key = idempotency_key
+	}
+}
+
+/// Track の出所（#319）：作った人と、採用の記録。
+public struct TrackProvenance: Codable, Sendable, Equatable, Hashable {
+	public let track: TrackId
+	public let created_by: TrackActor
+	/// 作った人を記録した時刻。取り込んだ Track と、記録を残す前の版の Track は省く。
+	public let created_at: Date?
+	/// 古い順。採用していなければ空（省く）。
+	public let adoptions: [TrackAdoption]?
+
+	public init(track: TrackId, created_by: TrackActor, created_at: Date?, adoptions: [TrackAdoption]?) {
+		self.track = track
+		self.created_by = created_by
+		self.created_at = created_at
+		self.adoptions = adoptions
 	}
 }
 

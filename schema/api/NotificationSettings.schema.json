@@ -75,6 +75,18 @@
       ],
       "description": "サービスが起きてから最後に送ったときの結果。まだ送っていなければ省く。"
     },
+    "renotify_after_minutes": {
+      "description": "答えのない重い判断待ち（リスクの段階が高いか戻せないもの）を知らせ直すまでの分（#237）。前の\n知らせ（開いたとき、または前の知らせ直し）から数える。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "renotify_max": {
+      "description": "1件の判断待ちを知らせ直す回数の上限（#237）。0 なら知らせ直さない。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
     "server": {
       "description": "ntfy のサーバー（`https://ntfy.sh` など）。",
       "type": "string"
@@ -97,6 +109,8 @@
     "uses_token",
     "detail",
     "delay_secs",
+    "renotify_after_minutes",
+    "renotify_max",
     "changed_on_screen"
   ],
   "title": "NotificationSettings",

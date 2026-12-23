@@ -179,6 +179,8 @@ pub struct FakeAgentRuntime {
     /// 次の呼び出しを失敗にする（起動できないときの試験用）。
     pub fail_start: bool,
     pub fail_close: bool,
+    /// 起動のたびに読めたことにする CLI の版（[`StartedSession::cli_version`]、#671）。
+    pub cli_version: Option<String>,
 }
 
 impl FakeAgentRuntime {
@@ -217,6 +219,7 @@ impl AgentRuntime for FakeAgentRuntime {
         Ok(StartedSession {
             id,
             pid: 20_000 + self.owned.len() as u32,
+            cli_version: self.cli_version.clone(),
         })
     }
 
@@ -357,6 +360,10 @@ struct FakeReviews {
     /// PR の番号ごとの判断。ない番号は通す。
     verdicts: std::collections::HashMap<u32, PrVerdict>,
     failure: Option<String>,
+    /// 飛ばす理由（[`AgentError::ReviewSkipped`]）。
+    skipped: Option<String>,
+    /// 名前（なければ `fake`）。
+    name: Option<String>,
 }
 
 impl FakePrReviewer {
@@ -414,6 +421,16 @@ impl FakePrReviewer {
         self.state().failure = reason.map(str::to_string);
     }
 
+    /// これ以降のレビューを飛ばす（ログインしていない、など）。`None` で戻す。
+    pub fn skip(&self, reason: Option<&str>) {
+        self.state().skipped = reason.map(str::to_string);
+    }
+
+    /// 名前を変える（2人目の担当を見分けるため）。
+    pub fn set_name(&self, name: &str) {
+        self.state().name = Some(name.to_string());
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, FakeReviews> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -425,6 +442,9 @@ impl PrReviewer for FakePrReviewer {
         state.requests.push(request.clone());
         if let Some(reason) = &state.failure {
             return Err(AgentError::Review(reason.clone()));
+        }
+        if let Some(reason) = &state.skipped {
+            return Err(AgentError::ReviewSkipped(reason.clone()));
         }
         Ok(state
             .verdicts
@@ -439,7 +459,7 @@ impl PrReviewer for FakePrReviewer {
     }
 
     fn name(&self) -> String {
-        "fake".into()
+        self.state().name.clone().unwrap_or_else(|| "fake".into())
     }
 }
 
@@ -469,6 +489,7 @@ mod tests {
             first_seq: 1,
             add_dirs: vec![],
             mcp_config: None,
+            mcp_server_names: Vec::new(),
             persist_session: true,
             prior_usage: None,
             remote: None,
@@ -476,6 +497,7 @@ mod tests {
             env: vec![],
             push_branch: None,
             plugin_dirs: vec![],
+            claude_account: None,
         }
     }
 

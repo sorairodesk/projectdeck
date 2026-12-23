@@ -12,14 +12,22 @@ struct AskCard: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Theme.amber)
             MarkdownBody(content: item.ask)
+            ReversalSummary(plan: item.reversal)
+            // 直近に答えた似た問いがあれば、食い違いに気づけるよう答える前に見せる（#711）。
+            EarlierAnswersNote(item: item)
             if item.kind == .permission, let request = item.permission {
                 PermissionBody(item: item, request: request)
             } else {
                 QuestionBody(item: item)
             }
+            // 似た判断待ちがほかにあれば添え、同じ答えを送る切り替えを出す（#711）。
+            MergeNoteView(item: item)
+            // つながらなくても答えられる。送れなかった答えは未送信として待ち、つながったら送る（#219②）。
+            QueuedAnswerLine(item: item)
         }
         .plateStyle(.waiting)
-        .disabled(!model.isOnline)
+        // 前の答えの注意（#711）のために、閉じた判断待ちを読む。1分以内に読んでいれば読まない。
+        .task(id: item.id) { await model.loadResolved() }
     }
 }
 
@@ -34,6 +42,9 @@ struct PermissionBody: View {
     @State var remember = false
     @State var denying = false
     @State var reason = ""
+    /// 戻せない判断で、確かめを待っている答え（#268）。
+    @State var pending: AttentionAnswer?
+    @Environment(\.deckNow) var now
     /// 内容の1行の高さ。文字の大きさの設定に合わせて伸びる。
     @ScaledMetric(relativeTo: .caption) var lineHeight: CGFloat = 17
 
@@ -69,6 +80,8 @@ struct PermissionBody: View {
                         .buttonStyle(DeckButtonStyle(kind: .primary))
                 }
             }
+            // 拒否の確かめと同じ view に重ねないよう、ボタンの列に付ける。
+            .irreversibleConfirm(item, pending: $pending)
         }
         // 届かなくて取れなかったときは、つながり直したら取り直す。
         .task(id: model.isOnline) {
@@ -92,14 +105,18 @@ struct PermissionBody: View {
 
     private var command: some View {
         Text(shownText)
-            .font(.caption.monospaced())
+            .codeFont(.caption)
             .textSelection(.enabled)
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func reply(_ answer: AttentionAnswer) {
-        Task { await model.answer(item, with: answer) }
+        if ReversalPresentation.needsSecondConfirm(item, answer: answer, now: now) {
+            pending = answer
+        } else {
+            Task { await model.answer(item, with: answer) }
+        }
     }
 }
 
@@ -110,6 +127,9 @@ struct QuestionBody: View {
     @State var selected: Set<UInt32>
     @State var writing = false
     @State var text = ""
+    /// 戻せない判断で、確かめを待っている答え（#268）。
+    @State var pending: AttentionAnswer?
+    @Environment(\.deckNow) var now
 
     init(item: AttentionItem) {
         self.item = item
@@ -118,10 +138,17 @@ struct QuestionBody: View {
 
     private var options: [String] { item.options ?? [] }
 
+    /// 戻し方がなく、選んで進められない（#668）。選択肢は押せない形で出し、文章で答えるのは残す。
+    private var blocked: Bool { !options.isEmpty && model.choicesBlocked(item) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if blocked {
+                RollbackNotice(item: item)
+            }
             ForEach(Array(options.enumerated()), id: \.offset) { index, option in
                 optionRow(UInt32(index), option)
+                    .disabled(blocked)
             }
             if writing {
                 MarkdownInput(text: $text, placeholder: "答えを入力")
@@ -135,14 +162,17 @@ struct QuestionBody: View {
                 if !options.isEmpty && !writing {
                     Button("この案で回答") { reply(.choice(ChoiceAnswer(indexes: selected.sorted(), edits: nil))) }
                         .buttonStyle(DeckButtonStyle(kind: .primary))
-                        .disabled(selected.isEmpty)
+                        .disabled(selected.isEmpty || blocked)
                 }
             }
         }
+        .irreversibleConfirm(item, pending: $pending)
     }
 
     private func optionRow(_ index: UInt32, _ option: String) -> some View {
-        Button {
+        // 選べないときは、推奨の印は残し、選んだ形にはしない。
+        let isSelected = !blocked && selected.contains(index)
+        return Button {
             if item.multi_select == true {
                 selected.formSymmetricDifference([index])
             } else {
@@ -150,7 +180,7 @@ struct QuestionBody: View {
             }
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: selected.contains(index) ? "largecircle.fill.circle" : "circle")
+                Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
                 Text(option).fontWeight(.semibold).multilineTextAlignment(.leading)
                 if item.recommended == index {
                     TagView(text: "推奨")
@@ -162,13 +192,18 @@ struct QuestionBody: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
                     .stroke(
-                        selected.contains(index) ? Theme.link : Theme.strongLine,
-                        lineWidth: selected.contains(index) ? 1.5 : 1))
+                        isSelected ? Theme.link : Theme.strongLine,
+                        lineWidth: isSelected ? 1.5 : 1))
+            .opacity(blocked ? 0.5 : 1)
         }
         .buttonStyle(.plain)
     }
 
     private func reply(_ answer: AttentionAnswer) {
-        Task { await model.answer(item, with: answer) }
+        if ReversalPresentation.needsSecondConfirm(item, answer: answer, now: now) {
+            pending = answer
+        } else {
+            Task { await model.answer(item, with: answer) }
+        }
     }
 }

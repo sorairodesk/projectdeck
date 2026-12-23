@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::{
     AgentError, CHAT_TOOLS, COORDINATOR_MCP_TOOLS, ClaudeCodeExecutor, CliChild, CliLauncher,
     CliReader, CliWriter, Executor, LaunchSpec, ProcessExit, RemoteHost, SshKeys, StartFrom,
-    launch_push_branch, own_push_rules,
+    WORK_ASK_RULES, launch_push_branch, own_push_rules,
 };
 
 /// 普通の会話用のセッションでも読ませないファイル。`--restricted` は利用者の設定の deny を
@@ -134,6 +134,16 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         }
     } else {
         push("--permission-prompt-tool", "stdio");
+        // 利用者が足した MCP サーバー（#88）は作業用のセッションにだけ渡す。ファイルはサービスの PC の
+        // ものなので、別の端末で動くセッションには渡さない。`--strict-mcp-config` は付けず、作業フォルダの
+        // `.mcp.json` や利用者の設定のサーバーも今までどおり使う。ツールは許可に足さないので、使うときは
+        // 権限の確認（リスクの段階）を通る。
+        if spec.role == SessionRole::Work
+            && spec.remote.is_none()
+            && let Some(config) = &spec.mcp_config
+        {
+            push("--mcp-config", config);
+        }
         if let Some(mode) = &spec.permission_mode {
             push("--permission-mode", mode);
         }
@@ -147,6 +157,14 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
             && let Some(branch) = launch_push_branch(spec.push_branch.as_deref(), &spec.cwd)
         {
             allowed.extend(own_push_rules(&branch));
+        }
+        // 戻せない操作は、`auto` の分類器に任せず必ず聞く（#842）。`ask` は確認をすべて省くモードでも
+        // 効いてしまうので、利用者がそのモードを選んだときは渡さない。
+        if spec.role == SessionRole::Work
+            && spec.permission_mode.as_deref() != Some("bypassPermissions")
+        {
+            let settings = json!({ "permissions": { "ask": WORK_ASK_RULES.as_slice() } });
+            push("--settings", &settings.to_string());
         }
         if !allowed.is_empty() {
             push("--allowedTools", &allowed.join(","));
@@ -293,8 +311,14 @@ pub fn remote_command_for(
         .iter()
         .map(|port| wait_for_port(*port))
         .collect();
+    // 企画のアカウント（#646）。前置き（`~/.config/deck/env` を読む）のあとに、そこのトークンを外して
+    // フォルダを渡す。
+    let account = match &spec.claude_account {
+        Some(account) => account.remote_prefix().map_err(AgentError::Spawn)?,
+        None => String::new(),
+    };
     Ok(format!(
-        "{wait}cd {} && {}",
+        "{account}{wait}cd {} && {}",
         shell_quote(cwd),
         words.join(" ")
     ))
@@ -325,6 +349,8 @@ pub struct ProcessCliLauncher {
     /// 起動する実行役（#90）。既定は [`ClaudeCodeExecutor`]。`program` と食い違わないよう、
     /// [`ProcessCliLauncher::with_executor`] でだけ決める。
     executor: Arc<dyn Executor>,
+    /// `program` の版を覚えておく（#225 の③。実行ファイルが変わったときだけ読み直す）。
+    version: Arc<crate::CliVersion>,
 }
 
 impl Default for ProcessCliLauncher {
@@ -341,6 +367,7 @@ impl ProcessCliLauncher {
             ssh_program: PathBuf::from("ssh"),
             trace_export: None,
             executor,
+            version: Arc::default(),
         }
     }
 
@@ -388,6 +415,16 @@ impl ProcessCliLauncher {
                 }
             }
             command.envs(spec.env.iter().map(|(key, value)| (key, value)));
+            // 企画のアカウント（#646）。フォルダのログインより先に使われる環境のトークンを外す。
+            if let Some(account) = &spec.claude_account {
+                let dir = account
+                    .local_dir(std::env::var_os("HOME").as_deref())
+                    .map_err(AgentError::Spawn)?;
+                for key in crate::account::token_vars() {
+                    command.env_remove(key);
+                }
+                command.env(crate::CLAUDE_CONFIG_DIR, dir);
+            }
             return Ok(command);
         };
         // `spec.env` は別の端末では渡さない。値（`GH_CONFIG_DIR` のフォルダなど）はサービスの PC の
@@ -410,7 +447,7 @@ impl ProcessCliLauncher {
 }
 
 /// サービスの環境の変数のうち、親のセッションの情報として引き継いではいけないものの名前。
-fn inherited_session_env(
+pub(crate) fn inherited_session_env(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> impl Iterator<Item = OsString> {
     vars.into_iter().map(|(key, _)| key).filter(|key| {
@@ -441,6 +478,32 @@ impl CliLauncher for ProcessCliLauncher {
 
     fn executor(&self) -> &dyn Executor {
         self.executor.as_ref()
+    }
+
+    /// サービスの PC で起動するときだけ読む。別の端末の CLI の版は、その端末の `init` で分かる。
+    /// 起動と同じ PATH と作業フォルダで探し、親のセッションの変数と `gh` のトークンは渡さない。
+    fn cli_version(&self, spec: &LaunchSpec) -> Option<String> {
+        if spec.remote.is_some() {
+            return None;
+        }
+        let args = self.executor.version_args()?;
+        let path_var = spec
+            .env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| std::ffi::OsStr::new(value.as_str()));
+        let mut remove: Vec<OsString> = inherited_session_env(std::env::vars_os()).collect();
+        remove.extend(GH_TOKEN_VARS.map(OsString::from));
+        self.version.of(
+            crate::cli_version::Probe {
+                program: &self.program,
+                path_var,
+                cwd: &spec.cwd,
+                args,
+            },
+            remove,
+        )
     }
 
     fn launch(
@@ -767,6 +830,42 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         assert!(args.iter().any(|arg| arg == "--plugin-dir"));
     }
 
+    /// 利用者が足した MCP サーバーは、サービスの PC で動く作業用のセッションにだけ `--mcp-config` で渡し、
+    /// ほかの設定のサーバーを外す `--strict-mcp-config` は付けない（#88）。
+    #[test]
+    fn local_work_session_gets_the_added_mcp_servers() {
+        let config = "/deck/data/mcp-servers.launch.json";
+        let mut spec = LaunchSpec::work(Path::new("/w"));
+        spec.session_id = Some(SessionId("new-id".into()));
+        let args = claude_args(&spec).unwrap();
+        assert!(!args.iter().any(|arg| arg == "--mcp-config"), "{args:?}");
+        spec.mcp_config = Some(config.into());
+        let args = claude_args(&spec).unwrap();
+        let at = args.iter().position(|arg| arg == "--mcp-config").unwrap();
+        assert_eq!(args[at + 1], config);
+        // 値は1つで、次は別の指定（`--mcp-config` は空白区切りで続けて読むため）。
+        assert!(args.get(at + 2).is_some_and(|next| next.starts_with("--")));
+        assert!(!args.iter().any(|arg| arg == "--strict-mcp-config"));
+        // 許可には足さない（使うときは権限の確認を通る）。
+        assert!(
+            !allowed_tools(&spec)
+                .iter()
+                .any(|tool| tool.starts_with("mcp__"))
+        );
+
+        let mut remote = remote_spec(Path::new("/remote/work"), Path::new("/c"));
+        remote.mcp_config = Some(config.into());
+        let args = claude_args(&remote).unwrap();
+        assert!(!args.iter().any(|arg| arg == "--mcp-config"), "{args:?}");
+
+        let mut chat = LaunchSpec::work(Path::new("/w"));
+        chat.role = SessionRole::Chat;
+        chat.session_id = Some(SessionId("new-id".into()));
+        chat.mcp_config = Some(config.into());
+        let args = claude_args(&chat).unwrap();
+        assert!(!args.iter().any(|arg| arg == "--mcp-config"), "{args:?}");
+    }
+
     fn allowed_tools(spec: &LaunchSpec) -> Vec<String> {
         let args = claude_args(spec).unwrap();
         let at = args.iter().position(|arg| arg == "--allowedTools");
@@ -948,6 +1047,102 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         assert!(env_of(&spec).is_empty());
     }
 
+    /// 企画のアカウント（#646）：アカウントがなければ今と同じ。あればサービスの PC では
+    /// `CLAUDE_CONFIG_DIR` を付けて3つのトークンを外す。
+    #[test]
+    fn a_project_account_passes_its_folder_and_drops_the_tokens_locally() {
+        let dir = TempDir::new();
+        let names = ["CLAUDE_CONFIG_DIR"]
+            .into_iter()
+            .chain(crate::CLAUDE_TOKEN_VARS)
+            .collect::<Vec<_>>();
+        let env_of = |spec: &LaunchSpec| -> Vec<(String, Option<String>)> {
+            let command = ProcessCliLauncher::default().command(spec).unwrap();
+            command
+                .get_envs()
+                .filter(|(key, _)| names.iter().any(|name| *key == *name))
+                .map(|(key, value)| {
+                    let value = value.map(|v| v.to_string_lossy().into_owned());
+                    (key.to_string_lossy().into_owned(), value)
+                })
+                .collect()
+        };
+        let mut spec = LaunchSpec::work(dir.path());
+        spec.session_id = Some(SessionId("new-id".into()));
+        assert!(env_of(&spec).is_empty());
+        spec.claude_account = Some(crate::ClaudeAccount {
+            name: "lab".into(),
+            config_dir: "/home/u/.claude-lab".into(),
+        });
+        assert_eq!(
+            env_of(&spec),
+            [
+                ("ANTHROPIC_API_KEY".to_string(), None),
+                ("ANTHROPIC_AUTH_TOKEN".to_string(), None),
+                ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), None),
+                (
+                    "CLAUDE_CONFIG_DIR".to_string(),
+                    Some("/home/u/.claude-lab".to_string())
+                ),
+            ]
+        );
+    }
+
+    /// 偽物の claude を本当に起動し、親の環境にトークンがあっても、子にはフォルダだけが渡る。
+    #[test]
+    fn a_launched_fake_claude_sees_only_the_account_folder() {
+        let dir = TempDir::new();
+        let claude = script(
+            dir.path(),
+            "claude",
+            r#"printf '%s|%s|%s|%s\n' "$CLAUDE_CONFIG_DIR" "${ANTHROPIC_API_KEY-unset}" "${ANTHROPIC_AUTH_TOKEN-unset}" "${CLAUDE_CODE_OAUTH_TOKEN-unset}""#,
+        );
+        let launcher = ProcessCliLauncher::default().with_program(claude);
+        let mut spec = LaunchSpec::work(dir.path());
+        spec.session_id = Some(SessionId("new-id".into()));
+        spec.claude_account = Some(crate::ClaudeAccount {
+            name: "lab".into(),
+            config_dir: "/srv/lab".into(),
+        });
+        let output = launcher
+            .command(&spec)
+            .unwrap()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        // サービスの環境にトークンがあっても、外したので子には渡らない。
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "/srv/lab|unset|unset|unset"
+        );
+    }
+
+    /// 別の端末では、前置きのあとにトークンを外してフォルダを渡し、そのあとで作業フォルダに移る。
+    #[test]
+    fn a_remote_command_sets_the_account_after_the_prelude() {
+        let mut spec = remote_spec(Path::new("/w"), Path::new("/c"));
+        let plain = remote_command(&spec, spec.remote.as_ref().unwrap()).unwrap();
+        assert!(!plain.contains("CLAUDE_CONFIG_DIR"));
+        spec.claude_account = Some(crate::ClaudeAccount {
+            name: "lab".into(),
+            config_dir: "~/.claude-lab".into(),
+        });
+        let command = remote_command(&spec, spec.remote.as_ref().unwrap()).unwrap();
+        assert!(
+            command.starts_with(
+                "unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN; \
+                 CLAUDE_CONFIG_DIR=\"$HOME\"/'.claude-lab'; export CLAUDE_CONFIG_DIR; cd '/w' && exec env "
+            ),
+            "{command}"
+        );
+        // ssh に渡す文では、~/.config/deck/env を読む前置きが先に来る。
+        let args = ssh_args("mac", &command).unwrap();
+        let last = args.last().unwrap();
+        let prelude = last.find(". \"$HOME/.config/deck/env\"").unwrap();
+        let unset = last.find("unset CLAUDE_CODE_OAUTH_TOKEN").unwrap();
+        assert!(prelude < unset);
+    }
+
     /// 引数と環境変数が Claude Code と違う実行役（#90）。
     #[derive(Debug)]
     struct OtherAgent;
@@ -1089,6 +1284,101 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
                 .get_envs()
                 .all(|(key, _)| !key.to_string_lossy().starts_with("OTEL_"))
         );
+    }
+
+    /// 偽の `claude`：`--version` には版を答え、起動されたら `init` を1行出して stdin が閉じるまで待つ。
+    fn versioned_claude(dir: &Path, version: &str, init: &str) -> PathBuf {
+        let body = format!(
+            "if [ \"$1\" = --version ]; then echo '{version} (Claude Code)'; exit 0; fi\n\
+             echo '{init}'\ncat > /dev/null"
+        );
+        script(dir, "claude", &body)
+    }
+
+    /// 起動の前に読んだ CLI の版がセッションの記録に入り、CLI が `init` で知らせた版が届いたら、
+    /// そちらに置き換わる（#225 の③）。別の端末の起動では読まない。
+    #[test]
+    fn a_work_session_carries_the_cli_version_until_init_tells_its_own() {
+        use crate::{AgentRuntime, ClaudeRuntime};
+        use deck_api::DeckEvent;
+
+        let versions = |runtime: &mut ClaudeRuntime<ProcessCliLauncher>, want: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut seen = Vec::new();
+            while std::time::Instant::now() < deadline {
+                for event in runtime.drain_events() {
+                    if let DeckEvent::SessionUpdated(session) = event {
+                        seen.push(session.cli_version);
+                    }
+                }
+                if seen.last().is_some_and(|v| v.as_deref() == Some(want)) {
+                    return seen;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("{want} が届かない: {seen:?}");
+        };
+
+        // init が版を知らせないなら、起動の前に読んだ版のまま。
+        let dir = TempDir::new();
+        let claude = versioned_claude(
+            dir.path(),
+            "2.1.33",
+            r#"{"type":"system","subtype":"init"}"#,
+        );
+        let launcher = ProcessCliLauncher::default().with_program(&claude);
+        let mut spec = LaunchSpec::work(dir.path());
+        // 版は裏で読むので、初めの起動では待たずに「不明」になる。読み終えてから起動する。
+        assert_eq!(launcher.cli_version(&spec), None);
+        launcher.version.settle();
+        assert_eq!(launcher.cli_version(&spec).as_deref(), Some("2.1.33"));
+        let mut runtime = ClaudeRuntime::new(launcher.clone(), HostId("host".into()));
+        let started = runtime.start(spec.clone()).unwrap();
+        let seen = versions(&mut runtime, "2.1.33");
+        assert!(
+            seen.iter().all(|v| v.as_deref() == Some("2.1.33")),
+            "{seen:?}"
+        );
+        runtime.close(&started.id).unwrap();
+
+        // init が版を知らせたら、そちらにする。
+        let other = TempDir::new();
+        let told = versioned_claude(
+            other.path(),
+            "2.1.33",
+            r#"{"type":"system","subtype":"init","claude_code_version":"2.1.40"}"#,
+        );
+        let launcher_told = ProcessCliLauncher::default().with_program(&told);
+        spec.cwd = other.path().to_path_buf();
+        launcher_told.cli_version(&spec);
+        launcher_told.version.settle();
+        let mut runtime = ClaudeRuntime::new(launcher_told, HostId("host".into()));
+        let started = runtime.start(spec).unwrap();
+        let seen = versions(&mut runtime, "2.1.40");
+        assert_eq!(
+            seen.first().cloned().flatten().as_deref(),
+            Some("2.1.33"),
+            "{seen:?}"
+        );
+        runtime.close(&started.id).unwrap();
+
+        // 別の端末で起動するときは、サービスの PC の CLI を読まない。
+        assert_eq!(
+            launcher.cli_version(&remote_spec(dir.path(), &claude)),
+            None
+        );
+    }
+
+    /// 版の聞き方を持たない実行役は、版を読まない（`--version` で別のことをする CLI を起こさない）。
+    #[test]
+    fn an_executor_without_version_args_is_not_asked() {
+        let dir = TempDir::new();
+        let agent = versioned_claude(dir.path(), "1.0.0", "{}");
+        let launcher = ProcessCliLauncher::with_executor(Arc::new(OtherAgent)).with_program(&agent);
+        let spec = LaunchSpec::work(dir.path());
+        assert_eq!(launcher.cli_version(&spec), None);
+        launcher.version.settle();
+        assert_eq!(launcher.cli_version(&spec), None);
     }
 
     #[test]

@@ -40,6 +40,7 @@ use deck_sources::{CommandOutput, CommandRunner, GH_CONFIG_DIR, GhAccounts, Syst
 use crate::WorkHint;
 
 pub(crate) mod hooks;
+pub(crate) mod preview;
 mod slots;
 
 pub use slots::slot_of;
@@ -270,8 +271,8 @@ impl Workspaces {
         Ok(path)
     }
 
-    /// サービスの PC の worktree `path` に、ポートの帯と DB 名を記録する（[`slots`]。記録があれば
-    /// 変えない）。鍵のブランチは、今 checkout されているブランチ（detached HEAD なら `HEAD`）。
+    /// サービスの PC の worktree `path` に、ポートの帯と DB 名を記録し（[`slots`]。記録があれば
+    /// 変えない）、コミットのフックの shim を合わせる（[`hooks::sync_commit_shims`]）。鍵のブランチは、今 checkout されているブランチ（detached HEAD なら `HEAD`）。
     /// 書けなくても作業フォルダは使う。[`HANDED_OUT`] の鍵を持って呼ぶので、同時に用意している
     /// ほかの worktree と同じ帯を選ばない。
     fn record_slot(&self, work: &WorkRef, path: &Path) {
@@ -291,6 +292,14 @@ impl Workspaces {
             &branch,
             self.repos.values().map(PathBuf::as_path),
         );
+        // コミットの前後のフックの shim を、起こす前に今の承認済みの中身に合わせる（セッションの
+        // `core.hooksPath` は起こすときの shim のありなしで決まる）。
+        if let Err(error) = hooks::sync_commit_shims(path) {
+            eprintln!(
+                "deck-service: {} のコミットのフックを用意できない: {error}",
+                path.display()
+            );
+        }
     }
 
     fn prepare_work(&self, work: &WorkRef, hint: WorkHint<'_>) -> Result<PathBuf, String> {
@@ -546,6 +555,11 @@ enum Tidied {
 /// まで（起こす順番を待つ `queued` の前を含む）のあいだを覆う。
 const HANDED_OUT_GRACE: Duration = Duration::from_secs(600);
 
+/// git が無視していて、worktree を外すときに一緒に消えてよいフォルダ（`git status` が出す、最上位からの
+/// 道のり）。`target/` はビルドの出力で、作り直せる。`.yomiyasu/` は文章の検査の道具 yomiyasu の記録で、
+/// 検査した文の写しと結果だけが入る。ほかの無視するファイルは、残すべきものか分からないので足さない。
+const DISPOSABLE: [&str; 2] = ["target/", ".yomiyasu/"];
+
 /// 作業用の worktree を渡した時刻。鍵を兼ねていて、[`Workspaces::work`] と片付けの1件分は
 /// 同時に動かない。
 static HANDED_OUT: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
@@ -583,7 +597,7 @@ impl Workspaces {
     /// `git worktree prune` する。
     ///
     /// - 続きを送れるセッション（`idle` など）がない
-    /// - 変更も、追跡していないファイルもなく、git が無視するファイルは `target/` だけ
+    /// - 変更も、追跡していないファイルもなく、git が無視するファイルは [`DISPOSABLE`] だけ
     ///   （`.env` や `data/` のような、無視しているが残すべきかもしれないファイルがない）
     /// - HEAD が PR の head と同じ（push していないコミットがない）
     ///
@@ -636,7 +650,15 @@ impl Workspaces {
                         }
                     };
                     let used = usage(&sessions, &path);
-                    if used == Use::Active || self.shell.in_use(&path) {
+                    if used == Use::Active {
+                        continue;
+                    }
+                    // PR が終わった作業の dev server（[`preview`]）は止める。動いたままだと、その
+                    // プロセスが作業フォルダを使っているので外せない。
+                    if self.shell == Shell::Local {
+                        preview::stop(&path);
+                    }
+                    if self.shell.in_use(&path) {
                         continue;
                     }
                     let owners = users(&sessions, &path);
@@ -688,6 +710,10 @@ impl Workspaces {
         // 外すときも、先に target/ を移しておくと `git worktree remove` がすぐ終わる。
         let moved = self.take_target(work, path)?;
         if removable {
+            // 外す前に必ず止める（[`preview`]。片付けの前に止めてあるが、ほかの道から来ても）。
+            if *shell == Shell::Local {
+                preview::stop(path);
+            }
             self.run_remove_hooks(path);
             let path_text = path.to_str().ok_or("worktree のパスが UTF-8 でない")?;
             match shell.git(repo, &["worktree", "remove", path_text]) {
@@ -767,7 +793,7 @@ impl Workspaces {
     }
 
     /// worktree を外しても何も失わないか。変更も追跡していないファイルもなく、git が無視する
-    /// ファイルは `target/` だけで、HEAD が PR の head と同じ。head が分からなければ、push したかを
+    /// ファイルは [`DISPOSABLE`] だけで、HEAD が PR の head と同じ。head が分からなければ、push したかを
     /// 確かめられないので `false`。
     fn nothing_to_lose(&self, path: &Path, head: Option<&str>) -> Result<bool, String> {
         let Some(head) = head else {
@@ -784,7 +810,11 @@ impl Workspaces {
                 "--untracked-files=normal",
             ],
         )?;
-        if !status.lines().all(|line| line == "!! target/") {
+        let disposable = |line: &str| {
+            line.strip_prefix("!! ")
+                .is_some_and(|path| DISPOSABLE.contains(&path))
+        };
+        if !status.lines().all(disposable) {
             return Ok(false);
         }
         Ok(self.shell.git(path, &["rev-parse", "HEAD"])? == head)
@@ -1367,6 +1397,42 @@ mod tests {
         assert_eq!(fs::read_to_string(&marks).unwrap(), "remove issue-2\n");
     }
 
+    /// 片付けで外す worktree の dev server（プレビュー）は、外す前に止める。
+    #[test]
+    fn preview_is_stopped_before_the_worktree_is_removed() {
+        use preview::tests::{FAKE_SERVER, approve_preview, free_port, set_slot, wait_until};
+        let dir = tempfile::tempdir().unwrap();
+        let (workspaces, paths, _) = built_worktrees(dir.path(), &[1]);
+        let path = &paths[0];
+        fs::create_dir_all(path.join(".deck")).unwrap();
+        fs::write(path.join(hooks::HOOKS_FILE), FAKE_SERVER).unwrap();
+        git(path, &["add", hooks::HOOKS_FILE]).unwrap();
+        commit(path, "hooks");
+        let head = git(path, &["rev-parse", "HEAD"]).unwrap();
+        approve_preview(path, FAKE_SERVER);
+        let port = free_port();
+        set_slot(path, port);
+        preview::start(path, None, preview::Limits::default()).unwrap();
+        assert!(wait_until(
+            || preview::status(path).is_some_and(|status| status.state == preview::State::Ready)
+        ));
+        // 動いているセッションがあるうちは止めない。
+        let works = vec![merged(1, &head)];
+        let sweep = workspaces.clean(
+            &works,
+            now(vec![session(path, SessionState::Working)]),
+            Duration::ZERO,
+        );
+        assert_eq!(sweep, Sweep::default());
+        assert!(preview::status(path).is_some_and(|status| status.state == preview::State::Ready));
+        // 終わったら、止めてから外す（動いたままだと作業フォルダを使っているので外せない）。
+        let sweep = workspaces.clean(&works, now(vec![]), Duration::ZERO);
+        assert_eq!(sweep.removed, vec![path.clone()]);
+        assert!(!path.exists());
+        assert_eq!(preview::status(path), None);
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+
     #[test]
     fn worktree_used_by_a_live_process_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -1480,6 +1546,38 @@ mod tests {
         assert_eq!(sweep.cleared, vec![path.clone()]);
         assert!(path.join("data/deck.sqlite3").exists());
         assert!(!path.join("target").exists());
+    }
+
+    #[test]
+    fn yomiyasu_records_do_not_keep_the_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (workspaces, paths, head) = built_worktrees(dir.path(), &[1, 2, 3]);
+        // yomiyasu は記録のフォルダに、自分も含めて全部を無視する `.gitignore` を置く。
+        let record = |folder: PathBuf| {
+            fs::create_dir_all(folder.join("inputs")).unwrap();
+            fs::write(folder.join(".gitignore"), "*\n").unwrap();
+            fs::write(folder.join("state.json"), "{}").unwrap();
+            fs::write(folder.join("inputs/a.bin"), "x").unwrap();
+        };
+        let [plain, with_data, nested] = paths.as_slice() else {
+            panic!("worktree は3つ: {paths:?}");
+        };
+        record(plain.join(".yomiyasu"));
+        // ほかに残すべきかもしれないファイルがあれば、記録も含めて残す。
+        record(with_data.join(".yomiyasu"));
+        fs::create_dir_all(with_data.join("data")).unwrap();
+        fs::write(with_data.join("data/deck.sqlite3"), "x").unwrap();
+        // 最上位でない同じ名前のフォルダは、yomiyasu の置き場所ではないので残す。
+        record(nested.join("notes/.yomiyasu"));
+
+        let works = [1, 2, 3].map(|issue| merged(issue, &head));
+        let sweep = workspaces.clean(&works, now(vec![]), Duration::ZERO);
+        assert_eq!(sweep.removed, vec![plain.clone()]);
+        assert_eq!(sweep.cleared, vec![with_data.clone(), nested.clone()]);
+        assert!(!plain.exists());
+        assert!(with_data.join("data/deck.sqlite3").exists());
+        assert!(with_data.join(".yomiyasu/inputs/a.bin").exists());
+        assert!(nested.join("notes/.yomiyasu/inputs/a.bin").exists());
     }
 
     #[test]

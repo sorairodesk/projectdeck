@@ -33,6 +33,7 @@ public enum DeckRoute: CaseIterable, Sendable {
     // MARK: - attention
     case answerAttention
     case listResolvedAttention
+    case markAttentionSeen
 
     // MARK: - dot
     case listCoordinators
@@ -57,12 +58,19 @@ public enum DeckRoute: CaseIterable, Sendable {
     case setAgentSettings
     case getHarnesses
     case setProjectHarness
+    case getClaudeAccounts
+    case setProjectClaudeAccount
     case getNotificationSettings
     case setNotificationSettings
     case testNotification
     case getOvernight
     case setOvernight
     case getOvernightSummary
+    case getAttentionLimits
+    case setAttentionLimit
+    case getAttentionPressure
+    case getAttentionPressurePolicy
+    case setAttentionPressurePolicy
     case listMcpServers
     case setMcpServer
     case deleteMcpServer
@@ -173,6 +181,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         // MARK: - attention
         case .answerAttention: return "answer_attention"
         case .listResolvedAttention: return "list_resolved_attention"
+        case .markAttentionSeen: return "mark_attention_seen"
 
         // MARK: - dot
         case .listCoordinators: return "list_coordinators"
@@ -197,12 +206,19 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .setAgentSettings: return "set_agent_settings"
         case .getHarnesses: return "get_harnesses"
         case .setProjectHarness: return "set_project_harness"
+        case .getClaudeAccounts: return "get_claude_accounts"
+        case .setProjectClaudeAccount: return "set_project_claude_account"
         case .getNotificationSettings: return "get_notification_settings"
         case .setNotificationSettings: return "set_notification_settings"
         case .testNotification: return "test_notification"
         case .getOvernight: return "get_overnight"
         case .setOvernight: return "set_overnight"
         case .getOvernightSummary: return "get_overnight_summary"
+        case .getAttentionLimits: return "get_attention_limits"
+        case .setAttentionLimit: return "set_attention_limit"
+        case .getAttentionPressure: return "get_attention_pressure"
+        case .getAttentionPressurePolicy: return "get_attention_pressure_policy"
+        case .setAttentionPressurePolicy: return "set_attention_pressure_policy"
         case .listMcpServers: return "list_mcp_servers"
         case .setMcpServer: return "set_mcp_server"
         case .deleteMcpServer: return "delete_mcp_server"
@@ -315,6 +331,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         // MARK: - attention
         case .answerAttention: return "POST"
         case .listResolvedAttention: return "GET"
+        case .markAttentionSeen: return "POST"
 
         // MARK: - dot
         case .listCoordinators: return "GET"
@@ -339,12 +356,19 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .setAgentSettings: return "POST"
         case .getHarnesses: return "GET"
         case .setProjectHarness: return "POST"
+        case .getClaudeAccounts: return "GET"
+        case .setProjectClaudeAccount: return "POST"
         case .getNotificationSettings: return "GET"
         case .setNotificationSettings: return "POST"
         case .testNotification: return "POST"
         case .getOvernight: return "GET"
         case .setOvernight: return "POST"
         case .getOvernightSummary: return "GET"
+        case .getAttentionLimits: return "GET"
+        case .setAttentionLimit: return "POST"
+        case .getAttentionPressure: return "GET"
+        case .getAttentionPressurePolicy: return "GET"
+        case .setAttentionPressurePolicy: return "PUT"
         case .listMcpServers: return "GET"
         case .setMcpServer: return "POST"
         case .deleteMcpServer: return "POST"
@@ -458,6 +482,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         // MARK: - attention
         case .answerAttention: return "/v2/attention/{attention}/answer"
         case .listResolvedAttention: return "/v2/attention/resolved"
+        case .markAttentionSeen: return "/v2/attention/{attention}/seen"
 
         // MARK: - dot
         case .listCoordinators: return "/v2/coordinators"
@@ -482,12 +507,19 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .setAgentSettings: return "/v2/agent-settings"
         case .getHarnesses: return "/v2/harnesses"
         case .setProjectHarness: return "/v2/project-harness"
+        case .getClaudeAccounts: return "/v2/claude-accounts"
+        case .setProjectClaudeAccount: return "/v2/project-claude-account"
         case .getNotificationSettings: return "/v2/notification-settings"
         case .setNotificationSettings: return "/v2/notification-settings"
         case .testNotification: return "/v2/notification-settings/test"
         case .getOvernight: return "/v2/overnight"
         case .setOvernight: return "/v2/overnight"
         case .getOvernightSummary: return "/v2/overnight/summary"
+        case .getAttentionLimits: return "/v2/attention-limits"
+        case .setAttentionLimit: return "/v2/attention-limits"
+        case .getAttentionPressure: return "/v2/attention-pressure"
+        case .getAttentionPressurePolicy: return "/v2/attention-pressure/{project}/policy"
+        case .setAttentionPressurePolicy: return "/v2/attention-pressure/{project}/policy"
         case .listMcpServers: return "/v2/mcp-servers"
         case .setMcpServer: return "/v2/mcp-servers"
         case .deleteMcpServer: return "/v2/mcp-servers/delete"

@@ -2,22 +2,27 @@
 //! 権限の確認は、一覧の行の下でもそのまま答えられる。
 //! 見出し、種類の名前、推奨の案、回答の要約は、サービスが返す `display` を描く。
 //! 「あとで見る」でスヌーズしたものは一覧から外し、下の畳んだ「あとで見る (n)」にまとめる（[`crate::snooze`]）。
+//! 似た判断待ちは組にして並べ、切り替えを入れたときだけ同じ答えを組のほかへも送る（[`forward`]、#270）。
 
 mod decision_band;
+mod forward;
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
 
 use deck_api::{
     AttentionDisplay, AttentionId, AttentionItem, AttentionKind, ReportMediaKind, SessionRole,
     StateSnapshot, ThreadPost, ThreadRoute, Timestamp,
 };
 use leptos::prelude::*;
+use wasm_bindgen::JsCast as _;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::attention_context::{Conversation, Links, conversation_of, project_of, related_threads};
 use crate::attention_merge::{self, MergeGroup};
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
+use crate::view::explained::ExplainedGate;
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{Chip, ColumnHeading, Loading};
 use crate::view::snooze::{self as snoozing, SnoozeControl, WakeButton};
@@ -31,10 +36,11 @@ const ROW_ASK_CHARS: usize = 120;
 const MAX_CONTEXT_MEDIA: usize = 4;
 
 pub(super) use decision_band::{AttentionBudgetLine, DecisionBand};
+pub(super) use forward::answered;
 
 /// カードの問い。権限の確認の題名はツール名を入れた1行なので平文のまま、ほかは Markdown で描く
 /// （コマンドをコードの囲みで書ける）。長いときは枠の中でスクロールし、下の回答の欄を押せるままにする。
-fn ask_view(kind: AttentionKind, title: String, class: &'static str) -> AnyView {
+pub(super) fn ask_view(kind: AttentionKind, title: String, class: &'static str) -> AnyView {
     if kind == AttentionKind::Permission {
         view! { <p class=class>{title}</p> }.into_any()
     } else {
@@ -46,19 +52,21 @@ fn ask_view(kind: AttentionKind, title: String, class: &'static str) -> AnyView 
 /// 判断パケットの材料不足の印（#226）。欠けがなければ出さない。押しても何も起きない札で、答えは
 /// いつもどおり返せる（今はまだ頼んだ側へ差し戻さない）。
 fn missing_chip(shown: &AttentionDisplay) -> Option<AnyView> {
-    let text = crate::answer::missing_label(&shown.missing)?;
-    Some(
-        view! {
-            <span
-                class="chip chip-warn attention-missing"
-                data-ui="attention-missing"
-                title="頼んだ側が揃えるべき材料（選択肢・推し・前提・やり直せない判断の期限）が欠けています"
-            >
-                {text}
-            </span>
-        }
-        .into_any(),
-    )
+    crate::answer::missing_label(&shown.missing).map(missing_chip_text)
+}
+
+/// 材料不足の札。文字は [`crate::answer::missing_label`] が決める。
+fn missing_chip_text(text: String) -> AnyView {
+    view! {
+        <span
+            class="chip chip-warn attention-missing"
+            data-ui="attention-missing"
+            title="頼んだ側が揃えるべき材料（選択肢・推し・前提・やり直せない判断の期限）が欠けています"
+        >
+            {text}
+        </span>
+    }
+    .into_any()
 }
 
 #[derive(Clone, PartialEq)]
@@ -89,6 +97,7 @@ pub(super) fn display(item: &AttentionItem) -> AttentionDisplay {
         can_edit: false,
         impact: None,
         missing: Vec::new(),
+        explained: None,
     })
 }
 
@@ -124,14 +133,27 @@ pub fn AttentionPage(
         })
     });
     let count = Signal::derive(move || entries.with(|e| e.as_ref().map_or(0, Vec::len)));
-    // 似た判断待ち（合流の候補、#270）。今一覧に出ているものの中だけで探す。
+    // 「この組から外す」で外した判断待ち。この画面のあいだだけ覚え、サービスには送らない。
+    let excluded = RwSignal::new(HashSet::<AttentionId>::new());
+    // 似た判断待ち（合流の候補、#270）。今一覧に出ているもののうち、外していないものの中だけで探す。
     let merge = Memo::new(move |_| {
-        entries.with(|e| {
-            e.as_ref()
-                .map(|e| attention_merge::groups(&e.iter().map(|e| &e.item).collect::<Vec<_>>()))
-                .unwrap_or_default()
+        excluded.with(|excluded| {
+            entries.with(|e| {
+                e.as_ref()
+                    .map(|e| {
+                        attention_merge::groups(
+                            &e.iter()
+                                .map(|e| &e.item)
+                                .filter(|item| !excluded.contains(&item.id))
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .unwrap_or_default()
+            })
         })
     });
+    // 直近に閉じた判断待ち。似た問いへの前の答え（食い違いの注意）に使う。読めなければ出さない。
+    let resolved = RwSignal::new(Vec::<AttentionItem>::new());
     let show_resolved = RwSignal::new(false);
     // 材料不足の集計（#226）。開いている顔ぶれが変わるたびに取り直す。読めなければ出さない。
     let packets = RwSignal::new(None::<String>);
@@ -148,6 +170,9 @@ pub fn AttentionPage(
         spawn_local(async move {
             if let Ok(stats) = client::fetch_attention_stats(utc_offset_secs()).await {
                 packets.try_set(answer::packet_stats_line(&stats.packets));
+            }
+            if let Ok(list) = client::fetch_resolved_attention().await {
+                resolved.try_set(list.items);
             }
         });
     });
@@ -175,6 +200,65 @@ pub fn AttentionPage(
             selected.set(Some(first));
         }
     });
+    // 答えた判断待ちが一覧から消えて焦点が文書の頭へ落ちたら、一覧の同じ位置の次の1件（なければ前の1件、
+    // それもなければ「未回答」）へ焦点を移す（#704）。消える前の位置を覚えておく。
+    let place = StoredValue::new(None::<(AttentionId, usize)>);
+    Effect::new(move |_| {
+        let Some(id) = selected.get() else {
+            return;
+        };
+        let ids: Vec<AttentionId> = entries.with(|e| {
+            e.as_ref()
+                .map(|e| e.iter().map(|e| e.item.id.clone()).collect())
+                .unwrap_or_default()
+        });
+        if let Some(index) = ids.iter().position(|other| other == &id) {
+            place.set_value(Some((id, index)));
+            return;
+        }
+        let Some(index) = place
+            .try_update_value(|p| p.take_if(|(was, _)| was == &id).map(|(_, index)| index))
+            .flatten()
+        else {
+            return;
+        };
+        let next = ids.get(index).or(ids.last()).cloned();
+        request_animation_frame(move || focus_after_answer(next.as_ref()));
+    });
+    // 焦点のある一覧の行。選んだ1件でなくても、その判断待ちが一覧から消えたら（似た判断待ちへ同じ答えを
+    // 送って閉じた など、#718）、同じ位置の次の1件へ焦点を移す（落ちていなければ動かさない）。
+    let focused_row = StoredValue::new(None::<(AttentionId, usize)>);
+    let on_row_focus = move |event: web_sys::FocusEvent| {
+        let key = event
+            .target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .and_then(|el| el.closest(r#"[data-ui="attention-item"]"#).ok().flatten())
+            .and_then(|row| row.get_attribute("data-ui-key"));
+        let found = key.and_then(|key| {
+            entries.with_untracked(|e| {
+                e.as_ref()?
+                    .iter()
+                    .position(|e| e.item.id.0 == key)
+                    .map(|index| (AttentionId(key), index))
+            })
+        });
+        focused_row.set_value(found);
+    };
+    Effect::new(move |_| {
+        let ids: Vec<AttentionId> = entries.with(|e| {
+            e.as_ref()
+                .map(|e| e.iter().map(|e| e.item.id.clone()).collect())
+                .unwrap_or_default()
+        });
+        let Some((_, index)) = focused_row
+            .try_update_value(|f| f.take_if(|(was, _)| !ids.contains(was)))
+            .flatten()
+        else {
+            return;
+        };
+        let next = ids.get(index).or(ids.last()).cloned();
+        request_animation_frame(move || focus_after_answer(next.as_ref()));
+    });
     // 選んだ1件。スヌーズ中のものも選んで読める。
     let current = Memo::new(move |_| {
         let id = selected.get()?;
@@ -195,6 +279,7 @@ pub fn AttentionPage(
                         <button
                             type="button"
                             class="tab"
+                            data-ui="attention-open-tab"
                             class:on=move || !show_resolved.get()
                             aria-pressed=move || (!show_resolved.get()).to_string()
                             on:click=move |_| show_resolved.set(false)
@@ -227,11 +312,11 @@ pub fn AttentionPage(
                             };
                             view! { <p>{text}</p> }
                         })}
-                        <MergeCandidates groups=merge entries=entries selected=selected />
-                        <ul class="attention-items">
+                        <MergeCandidates groups=merge entries=entries selected=selected excluded=excluded />
+                        <ul class="attention-items" on:focusin=on_row_focus>
                             <For
                                 each=move || entries.get().unwrap_or_default()
-                                key=|entry| entry.item.id.clone()
+                                key=|entry| answer::row_key(&entry.item)
                                 children=move |entry| view! { <OpenRow entry=entry selected=selected /> }
                             />
                         </ul>
@@ -240,6 +325,7 @@ pub fn AttentionPage(
                 </div>
                 <div class="attention-detail">
                     <HeldNotices snapshot=shared.snapshot />
+                    <forward::ForwardReportView />
                     {move || focus_closed.get().map(|()| view! {
                         <p class="notice" role="status">"通知の判断待ちは、もう答えてあります。「回答済み」で確かめられます。"</p>
                     })}
@@ -249,8 +335,9 @@ pub fn AttentionPage(
                         {move || match current.get() {
                             // 会話の続きの注記は、選んだ判断待ちに添える。空の欄に注記だけが浮かないようにする（#328）。
                             Some(item) => view! {
+                                <forward::EarlierAnswers item=item.clone() resolved=resolved />
                                 <AttentionCard item=item.clone() />
-                                <MergeNote id=item.id.clone() groups=merge entries=entries selected=selected />
+                                <MergeNote item=item.clone() groups=merge entries=entries selected=selected shared=shared />
                                 <SnoozeControl item=item.clone() />
                                 <AttentionContext shared=shared item=item />
                                 <p class="weak">"会話の続きは iPhone か Mac のアプリで行います。"</p>
@@ -265,30 +352,86 @@ pub fn AttentionPage(
     }
 }
 
-/// 候補の中の判断待ちを選ぶボタン（問いを記号を外した1行で）。
+/// 答えた判断待ちが消えたあと（または組から外したあと）、焦点が落ちていれば（文書の頭か、なにもない）、
+/// 一覧の `next` の行へ、なければ「未回答」のタブへ焦点を置く。ほかへ焦点を移していれば動かさない。
+/// ID を CSS の選び方に埋めないよう、行を集めて比べる。
+fn focus_after_answer(next: Option<&AttentionId>) {
+    let document = document();
+    let lost = document.active_element().is_none_or(|active| {
+        document.body().is_some_and(|body| *body == active) || !active.is_connected()
+    });
+    if !lost {
+        return;
+    }
+    let row = next.and_then(|next| {
+        let rows = document
+            .query_selector_all(r#"[data-ui="attention-item"]"#)
+            .ok()?;
+        (0..rows.length())
+            .filter_map(|i| rows.get(i))
+            .filter_map(|node| node.dyn_into::<web_sys::HtmlElement>().ok())
+            .find(|row| row.get_attribute("data-ui-key").as_deref() == Some(next.0.as_str()))
+    });
+    let target = row.or_else(|| {
+        document
+            .query_selector(r#"[data-ui="attention-open-tab"]"#)
+            .ok()
+            .flatten()
+            .and_then(|tab| tab.dyn_into::<web_sys::HtmlElement>().ok())
+    });
+    if let Some(target) = target {
+        let _ = target.focus();
+    }
+}
+
+/// 候補の中の判断待ちを選ぶボタン（問いを記号を外した1行で）。`excluded` を渡すと、組から外すボタンも付ける。
 fn merge_member(
     id: AttentionId,
     entries: Memo<Option<Vec<Entry>>>,
     selected: RwSignal<Option<AttentionId>>,
+    excluded: Option<RwSignal<HashSet<AttentionId>>>,
 ) -> impl IntoView {
     let (ask, origin) = entries.with_untracked(|e| {
         e.as_ref()
             .and_then(|e| e.iter().find(|e| e.item.id == id))
             .map(|e| {
                 (
-                    answer::plain_line(&display(&e.item).title, ROW_ASK_CHARS),
+                    answer::row_label(&e.item, &e.origin, ROW_ASK_CHARS),
                     e.origin.clone(),
                 )
             })
             .unwrap_or_default()
     });
     let key = id.0.clone();
+    let leave = excluded.map(|excluded| {
+        let id = id.clone();
+        let key = key.clone();
+        view! {
+            <button
+                type="button"
+                class="button merge-leave"
+                data-ui="merge-leave"
+                data-ui-key=key
+                aria-label=format!("この組から外す：{ask}")
+                on:click=move |_| {
+                    excluded.update(|e| {
+                        e.insert(id.clone());
+                    });
+                    // 押したボタンは組と一緒に消えるので、焦点が落ちたら一覧の同じ判断待ちの行へ置く（#718）。
+                    let id = id.clone();
+                    request_animation_frame(move || focus_after_answer(Some(&id)));
+                }
+            >
+                "この組から外す"
+            </button>
+        }
+    });
     let on = {
         let id = id.clone();
         move || selected.with(|s| s.as_ref() == Some(&id))
     };
     view! {
-        <li>
+        <li class="merge-row">
             <button
                 type="button"
                 class="merge-member"
@@ -301,6 +444,7 @@ fn merge_member(
                 <span class="merge-member-ask">{ask}</span>
                 {(!origin.is_empty()).then(|| view! { <span class="weak">{origin}</span> })}
             </button>
+            {leave}
         </li>
     }
 }
@@ -311,15 +455,30 @@ fn MergeCandidates(
     groups: Memo<Vec<MergeGroup>>,
     entries: Memo<Option<Vec<Entry>>>,
     selected: RwSignal<Option<AttentionId>>,
+    excluded: RwSignal<HashSet<AttentionId>>,
 ) -> impl IntoView {
-    move || {
+    // 組の顔ぶれが同じでも、正式パックの印が変わったら行の名前を描き直す（行は作ったときの名前を持ち続ける）。
+    let shown = Memo::new(move |_| {
         let groups = groups.get();
+        let keys: Vec<_> = entries.with(|e| {
+            let entries = e.as_deref().unwrap_or_default();
+            groups
+                .iter()
+                .flat_map(|group| &group.ids)
+                .filter_map(|id| entries.iter().find(|entry| &entry.item.id == id))
+                .map(|entry| answer::row_key(&entry.item))
+                .collect()
+        });
+        (groups, keys)
+    });
+    move || {
+        let (groups, _) = shown.get();
         (!groups.is_empty()).then(|| {
             view! {
                 <section class="merge-candidates" data-ui="merge-candidates" aria-label="似た判断待ち">
                     <p class="merge-title">"似た判断待ち"</p>
                     <p class="hint">
-                        "別のエージェントが同じことを聞いているかもしれません。答えが食い違わないよう、続けて見てください。"
+                        "別のエージェントが同じことを聞いているかもしれません。答えが食い違わないよう、続けて見てください。別の問いなら「この組から外す」で外せます（この画面のあいだ）。"
                     </p>
                     {groups
                         .into_iter()
@@ -332,7 +491,7 @@ fn MergeCandidates(
                                         {group
                                             .ids
                                             .into_iter()
-                                            .map(|id| merge_member(id, entries, selected))
+                                            .map(|id| merge_member(id, entries, selected, Some(excluded)))
                                             .collect_view()}
                                     </ul>
                                 </div>
@@ -345,34 +504,134 @@ fn MergeCandidates(
     }
 }
 
-/// 選んだ判断待ちが合流の候補に入っていれば、ほかの似た判断待ちを添える。
+/// 選んだ判断待ちが合流の候補に入っていれば、ほかの似た判断待ちを添える。同じ答えを送れるものがあれば、
+/// 「似た N 件にも同じ答えを送る」の切り替えを出す（既定は切）。
 #[component]
 fn MergeNote(
-    id: AttentionId,
+    item: AttentionItem,
     groups: Memo<Vec<MergeGroup>>,
     entries: Memo<Option<Vec<Entry>>>,
     selected: RwSignal<Option<AttentionId>>,
+    shared: Shared,
 ) -> impl IntoView {
+    let id = item.id.clone();
+    // 組のほかの判断待ちを、同じ答えを送れるものと送れないもの（理由つき）に分ける。
+    let split = {
+        let item = item.clone();
+        Memo::new(move |_| {
+            let others = groups.with(|groups| {
+                attention_merge::group_of(groups, &item.id).map(|group| group.others(&item.id))
+            })?;
+            let found: Vec<AttentionItem> = entries.with(|e| {
+                e.as_ref()
+                    .map(|e| {
+                        e.iter()
+                            .filter(|e| others.contains(&e.item.id))
+                            .map(|e| e.item.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            let (mut can, mut cannot) = (Vec::new(), Vec::new());
+            for other in found {
+                match attention_merge::can_send_together(&item, &other) {
+                    Ok(()) => can.push(other),
+                    Err(reason) => cannot.push((other, reason)),
+                }
+            }
+            Some((others, can, cannot))
+        })
+    };
+    let on = RwSignal::new(forward::is_on(&id));
+    // 切り替えと組の顔ぶれに合わせて、答えが届いたら送る相手を覚え直す。この1件が一覧から消えたら
+    // （答えた）、覚えた相手はそのままにする。答えが届くより先に一覧が更新されると組がほどけ、送る相手を
+    // 忘れてしまうため（#718 のキーボードの検査で見つけた）。
+    {
+        let id = id.clone();
+        Effect::new(move |_| {
+            let open = entries.with(|e| {
+                e.as_ref()
+                    .is_some_and(|e| e.iter().any(|entry| entry.item.id == id))
+            });
+            if !open {
+                return;
+            }
+            let targets = if on.get() {
+                split.with(|s| {
+                    s.as_ref()
+                        .map(|(_, can, _)| can.clone())
+                        .unwrap_or_default()
+                })
+            } else {
+                Vec::new()
+            };
+            forward::set_targets(&id, targets);
+        });
+    }
+    // 答えずに画面を離れたら忘れる。答えて閉じた（または送る待ちの）ものは、届いたときに送るので残す。
+    {
+        let id = id.clone();
+        on_cleanup(move || {
+            let open = shared
+                .snapshot
+                .try_with_untracked(|s| {
+                    s.as_ref()
+                        .is_some_and(|s| s.attention.iter().any(|a| a.id == id))
+                })
+                .unwrap_or(false);
+            if open && !crate::view::answer::is_pending(&id) {
+                forward::set_targets(&id, Vec::new());
+            }
+        });
+    }
     move || {
-        groups.with(|groups| {
-            let group = attention_merge::group_of(groups, &id)?;
-            let others = group.others(&id);
-            let text = format!(
-                "似た判断待ちがほかに {} 件あります（{}）。同じ答えでよいか、合わせて見てください。",
-                others.len(),
-                group.reason
-            );
-            Some(view! {
-                <div class="merge-note" role="note" data-ui="merge-note">
-                    <p>{text}</p>
-                    <ul class="merge-members">
-                        {others
-                            .into_iter()
-                            .map(|other| merge_member(other, entries, selected))
-                            .collect_view()}
-                    </ul>
+        let (others, can, cannot) = split.get()?;
+        let group_reason = groups
+            .with(|groups| attention_merge::group_of(groups, &id).map_or("", |group| group.reason));
+        let text = format!(
+            "似た判断待ちがほかに {} 件あります（{group_reason}）。同じ答えでよいか、合わせて見てください。",
+            others.len(),
+        );
+        let toggle = (!can.is_empty()).then(|| {
+            let label = format!("似た {} 件にも同じ答えを送る", can.len());
+            view! {
+                <label class="merge-forward" data-ui="merge-forward">
+                    <input
+                        type="checkbox"
+                        prop:checked=move || on.get()
+                        on:change=move |event| on.set(event_target_checked(&event))
+                    />
+                    <span>{label}</span>
+                </label>
+            }
+        });
+        let refused = (!cannot.is_empty()).then(|| {
+            let lines = cannot
+                .into_iter()
+                .map(|(other, reason)| {
+                    let ask = answer::row_label(&other, "", ROW_ASK_CHARS);
+                    view! { <li>{format!("{ask}（{reason}）")}</li> }
+                })
+                .collect_view();
+            view! {
+                <div class="weak merge-refused" data-ui="merge-refused">
+                    <p>"同じ答えを送らないもの："</p>
+                    <ul class="merge-report-lines">{lines}</ul>
                 </div>
-            })
+            }
+        });
+        Some(view! {
+            <div class="merge-note" role="note" data-ui="merge-note">
+                <p>{text}</p>
+                <ul class="merge-members">
+                    {others
+                        .into_iter()
+                        .map(|other| merge_member(other, entries, selected, None))
+                        .collect_view()}
+                </ul>
+                {toggle}
+                {refused}
+            </div>
         })
     }
 }
@@ -415,16 +674,26 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
         shown.kind_label,
         cards::ago(item.created_at, now())
     );
-    let deadline =
-        snooze::deadline_badge(&item, now(), utc_offset_secs()).map(|(text, urgency)| {
-            let class = match urgency {
-                snooze::Urgency::Overdue => "chip deadline overdue",
-                snooze::Urgency::Soon => "chip deadline soon",
-                snooze::Urgency::Later => "chip deadline",
-            };
-            view! { <span class=class data-ui="attention-deadline">{text}</span> }
-        });
-    let missing = missing_chip(&shown);
+    // 一覧の行に出す項目は `answer::open_row_fields` が選ぶ。正式パックの対象（`display.explained`）の行は、
+    // ライブの問い・推奨・期限・戻しやすさ・材料不足をどれも出さず、識別用（種類・出所・経過）だけにする。
+    // それらは開いたときの右のカードが固定の提示版から描く。対象外の行は従来の表示のまま。
+    let fields = answer::open_row_fields(&item, now(), utc_offset_secs(), ROW_ASK_CHARS);
+    let deadline = fields.deadline.map(|(text, urgency)| {
+        let class = match urgency {
+            snooze::Urgency::Overdue => "chip deadline overdue",
+            snooze::Urgency::Soon => "chip deadline soon",
+            snooze::Urgency::Later => "chip deadline",
+        };
+        view! { <span class=class data-ui="attention-deadline">{text}</span> }
+    });
+    let missing = fields.missing.map(missing_chip_text);
+    // 戻しやすさ（#268）。戻せない判断は赤、期限つきは琥珀の札にする。
+    let reversal = fields.reversal.map(|plan| {
+        let at = now();
+        let class = answer::reversal_tone(&plan, at).class();
+        let text = answer::reversal_badge(&plan, at, utc_offset_secs());
+        view! { <span class=class data-ui="attention-reversal">{text}</span> }
+    });
     let id = item.id.clone();
     let key = id.0.clone();
     let on = {
@@ -452,10 +721,12 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
                 <span class="attention-meta">
                     <span class="weak">{meta}</span>
                     {deadline}
+                    {reversal}
                     {missing}
                 </span>
-                <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span>
-                {shown.recommendation.map(|text| view! { <span class="weak">{text}</span> })}
+                {fields.ask.map(|ask| view! { <span class="attention-ask">{ask}</span> })}
+                // 推奨の案は補足の項目。詰める密度（#238）では畳み、行を選んで開くと出す（右の欄はいつも全部出す）。
+                {fields.recommendation.map(|text| view! { <span class="weak" data-detail="more">{text}</span> })}
             </button>
             {inline}
         </li>
@@ -477,7 +748,7 @@ fn SnoozedList(
                 <ul class="attention-items">
                     <For
                         each=move || resting.get()
-                        key=|(entry, until)| (entry.item.id.clone(), *until)
+                        key=|(entry, until)| (answer::row_key(&entry.item), *until)
                         children=move |(entry, until)| view! { <SnoozedRow entry=entry until=until selected=selected /> }
                     />
                 </ul>
@@ -513,6 +784,10 @@ fn SnoozedRow(
             selected.try_set(Some(id.clone()));
         }
     };
+    // 正式パックの対象の行は、問いを出さず識別用（種類・出所・戻る時刻）だけにする。対象外の行は従来どおり。
+    let live_ask = answer::shows_live_question(&item).then(|| {
+        view! { <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span> }
+    });
     view! {
         <li>
             <button
@@ -525,7 +800,7 @@ fn SnoozedRow(
                 on:click=pick
             >
                 <span class="weak">{meta}</span>
-                <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span>
+                {live_ask}
             </button>
             <WakeButton item=item />
         </li>
@@ -589,14 +864,18 @@ fn ResolvedRow(entry: Entry) -> impl IntoView {
     } else {
         "chip attention-done"
     };
+    // 閉じた判断待ちは提示版を取れない（取ると保存を伴う）ので、正式パックの対象だった行は識別用（種類・出所・
+    // 経過・結果の札）だけにする。対象外の行は、従来どおり問いと答えを出す。
+    let item_kind = item.kind;
+    let fields = answer::resolved_row_fields(&item);
     view! {
         <li class="card attention-resolved" data-ui="attention-resolved">
             <div class="attention-resolved-head">
                 <span class=chip>{label}</span>
                 <span class="weak">{meta}</span>
             </div>
-            {ask_view(item.kind, shown.title, "attention-ask")}
-            {shown.answer_summary.map(|text| view! {
+            {fields.ask.map(|title| ask_view(item_kind, title, "attention-ask"))}
+            {fields.answer.map(|text| view! {
                 <p class="attention-answer">
                     <span class="attention-answer-label">"答え"</span>
                     <span>{text}</span>
@@ -608,6 +887,24 @@ fn ResolvedRow(entry: Entry) -> impl IntoView {
 
 #[component]
 pub fn AttentionCard(item: AttentionItem) -> impl IntoView {
+    // 正式パックの対象（`display.explained`）だけ、カード全体を同じ提示版から描く（提示版を取る前や取得失敗の
+    // ときも、ライブの問いと選択の表示は出さない）。ほかは提示版を取りに行かず、従来のカードのまま。
+    if answer::shows_live_question(&item) {
+        return live_card(item, false).into_any();
+    }
+    let plain = item.clone();
+    view! {
+        <ExplainedGate
+            item=item
+            card=true
+            fallback=std::sync::Arc::new(move || live_card(plain.clone(), true).into_any())
+        />
+    }
+    .into_any()
+}
+
+/// ライブの判断待ちの行から描く従来のカード。`ungated` は、すでに提示版の対象外と分かっているとき。
+fn live_card(item: AttentionItem, ungated: bool) -> impl IntoView {
     let shown = display(&item);
     let missing = missing_chip(&shown);
     let choice = (!item.options.is_empty()).then(|| {
@@ -626,7 +923,7 @@ pub fn AttentionCard(item: AttentionItem) -> impl IntoView {
                 {missing}
             </div>
             {ask_view(item.kind, shown.title, "attention-ask")}
-            <AnswerPanel item=item />
+            <AnswerPanel item=item ungated=ungated />
         </article>
     }
 }

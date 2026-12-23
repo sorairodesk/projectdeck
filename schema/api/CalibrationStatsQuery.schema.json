@@ -1,0 +1,34 @@
+{
+  "$defs": {
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "答え合わせの集計の絞り込み（`GET /v2/calibration-stats` のクエリ）。",
+  "properties": {
+    "project": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProjectId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "この企画の判断だけ。"
+    },
+    "weeks": {
+      "description": "数える週の数（1〜[`CALIBRATION_STATS_MAX_WEEKS`]）。省けば [`CALIBRATION_STATS_DEFAULT_WEEKS`]。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "title": "CalibrationStatsQuery",
+  "type": "object"
+}

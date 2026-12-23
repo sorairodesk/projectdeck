@@ -1,6 +1,6 @@
 # worktree ごとのポート・DB 名とフック
 
-Deck は Issue の作業ごとに worktree を作ります（`<worktree の置き場所>/<owner>/<repo>/issue-<番号>`）。同じリポジトリの作業を並べて動かしても、開発用のサーバーや DB がぶつからないように、worktree ごとにポートの帯と DB 名を決めます。また、リポジトリに書いたコマンド（フック）を、作業を始めるときと worktree を片付けるときに動かせます（#94）。
+Deck は Issue の作業ごとに worktree を作ります（`<worktree の置き場所>/<owner>/<repo>/issue-<番号>`）。同じリポジトリの作業を並べて動かしても、開発用のサーバーや DB がぶつからないように、worktree ごとにポートの帯と DB 名を決めます。また、リポジトリに書いたコマンド（フック）を、作業を始めるとき、コミットの前後、worktree を片付けるときに動かせます（#94）。
 
 ## ポートの帯と DB 名
 
@@ -24,27 +24,60 @@ Deck は Issue の作業ごとに worktree を作ります（`<worktree の置�
 ```json
 {
   "setup": ["npm ci", "createdb \"$DECK_DB_NAME\" || true"],
-  "remove": ["dropdb --if-exists \"$DECK_DB_NAME\""]
+  "pre-commit": ["npm run lint"],
+  "post-commit": ["./scripts/notify.sh"],
+  "remove": ["dropdb --if-exists \"$DECK_DB_NAME\""],
+  "preview": "npm run dev -- --port \"$PORT\""
 }
 ```
 
 - `setup`：作業用のセッションを起こすときに動かします。セッションは待たせず、別に動かします。
+- `pre-commit`：作業用のセッションの中の `git commit` の前に動かします。失敗したらコミットを止めます。
+- `post-commit`：作業用のセッションの中の `git commit` の後に動かします。失敗してもコミットは止めません。
 - `remove`：Deck が worktree を片付ける（`git worktree remove`）前に動かします。
+- `preview`：作っているアプリの dev server です。ほかと違い、1つのコマンドを文字列で書きます。プレビューを開いたときに動かし、止めるまで動かし続けます（下の「プレビュー（dev server）」）。
 - コマンドは worktree のフォルダで `sh -c` で順に動かし、1つ失敗したらそこで止めます。`setup` は 15 分、`remove` は 2 分で止めます（子のプロセスも止めます）。
-- コマンドには上の環境変数と、`DECK_WORKTREE`（worktree のフォルダ）、`DECK_HOOK_EVENT`（`setup` か `remove`）を渡します。GitHub のトークン（`GH_TOKEN`・`GITHUB_TOKEN`）は渡しません。
+- コマンドには上の環境変数と、`DECK_WORKTREE`（worktree のフォルダ）、`DECK_HOOK_EVENT`（`setup`・`pre-commit`・`post-commit`・`remove`・`preview`）を渡します。GitHub のトークン（`GH_TOKEN`・`GITHUB_TOKEN`）は渡しません。
 - 出力と結果は worktree の git フォルダの `deck-hooks.log` に残ります。
-- 同じ中身のフックは、worktree ごとに1回だけ動かします。失敗しても、起動のたびに動かし直しません。直すときは中身を変えます。
+- 同じ中身の `setup`・`remove` は、worktree ごとに1回だけ動かします。失敗しても、起動のたびに動かし直しません。直すときは中身を変えます。`pre-commit`・`post-commit` はコミットのたびに動かします（1つのコマンドは 15 分で止めます）。
 
-### 承認
+### プレビュー（dev server）
 
-リポジトリに書いたコマンドを、利用者が見ないまま動かさないようにします。
+`preview` のコマンドは、作業の worktree の中で動かす dev server です（#102）。この段では、起動・停止の仕組みだけが入っています。画面から開く・止めるのと、Deck を通して見るための入口（api・proxy）は次の段で足します。
 
-- フックは、中身（ファイル全体の SHA-256）を利用者が承認したものだけ動かします。承認は clone ごとに、clone の git フォルダの `deck-hooks-approved` に残ります。
-- 承認されていない中身の `setup` があると、Deck はコマンドを見せて「承認して動かす／動かさない」の判断待ちを出します。承認すると記録して、その worktree の `setup` を動かします。
-- 判断待ちを出したあとにファイルが書き換えられていたら、承認しても記録せず、動かしません（次にセッションを起こしたとき、新しい中身でもう一度聞きます）。
-- 中身が1文字でも変わったら、もう一度聞きます。
-- 承認されていない `remove` は動かさずに、worktree を片付けます。
-- `.deck/hooks.json` がリンクだったり、64 KiB を超えたり、コマンドが 20 個を超えたりするときは、読みません。
+- `.deck/hooks.json` のほかのフックと同じく、承認した中身だけを動かします。作業用のセッションを起こしたとき、`preview` が書いてあれば承認を聞きます。
+- ポートは、worktree の帯の先頭（`DECK_PORT` と同じ値）を `PORT` で渡します。dev server はそのポートで待ち受けるように書きます。帯のほかのポート（`DECK_PORT + 1` から）は、セッションがテストなどに使えます。始める前にそのポートがもう開いていたら、始めません。
+- 1つの worktree（Track）に1つまでです。動いているうちにもう一度開いても、2つ目は起こしません。
+- ポートが開くまで待ちます（3 分。開かなければ止めます）。開いたら使える状態になります。
+- だれも見なくなって 30 分たったら止めます。
+- コマンドが自分で終わったら、終了コードを残します。もう一度開けば、また始めます。
+- 止めるときは、子と孫をまとめて（プロセスのまとまりごと）TERM で止め、5 秒たっても終わらなければ KILL します。
+- PR がマージされたか閉じられて Deck が worktree を片付けるときは、外す前に必ず止めます（動いているセッションがあるうちは止めません）。
+- 出力は Deck のデータのフォルダの `previews/<DB 名>.log` に残ります。前の回の出力は `.log.old` に回します。
+- 動かしているプロセスのまとまりの番号を、worktree の git フォルダの `deck-preview.pid` に書きます。Deck を再起動しても、次に開くときと片付けるときに、そのプロセスが worktree の中で動いていると確かめてから止めます。
+- `setsid` などで自分でまとまりから抜ける（デーモンになる）dev server は止められません。そのプロセスが worktree の中で動いていると、片付けはその worktree を外しません（`target/` だけを消します）。
+
+### コミットの前後のフックの仕組み
+
+- 承認した中身のコマンドを埋め込んだ小さな sh のスクリプト（shim）を、worktree の git フォルダの `deck-hooks/` に書きます。
+- 作業用のセッションにだけ、`GIT_CONFIG_COUNT`・`GIT_CONFIG_KEY_n`・`GIT_CONFIG_VALUE_n` で、`includeIf.gitdir:<worktree の git フォルダ>` を渡します。読ませるのは、`core.hooksPath` を `deck-hooks/` に向けた設定ファイル（git フォルダの `deck-hooks.config`）です。そのため、向け先はその worktree の git にだけ効き、同じセッションでほかのリポジトリ（clone 本体やテストの一時のリポジトリ）でコミットしても、Deck のコマンドは動かず、そのリポジトリのフックが動きます。サービスの環境に `GIT_CONFIG_COUNT` があれば、その続きの番号に足します。clone の設定ファイルは書き換えません。Deck が自分で動かす git や、`setup`・`remove` のコマンドには渡しません。
+- shim は動くたびに、もともとのフックのフォルダ（clone の `core.hooksPath`、なければ clone の git フォルダの `hooks/`）を探し、同じ名前の実行できるファイルをまず動かして、そのあと Deck のコマンドを動かします。もともとの `pre-commit` が失敗したら、そこで止めます。`commit-msg`・`pre-push` などのほかのフックの名前にも、もともとのフックへそのまま渡す shim を置きます（あとで足したフックも動きます。`reference-transaction`・`post-index-change` は何度も呼ばれるので、書いたときにもともとのフックがあったときだけ置きます）。
+- shim は作業用の worktree をセッションに渡すときと、承認したときに書き直します。セッションの途中で承認したときは、次にセッションを起こしたときから動きます。
+- `.deck/hooks.json` からコミットのフックを消したら、承認の前でも、shim はもともとのフックへ渡すだけになり、次に起こすセッションからは向けません（動くコマンドが減るだけなので）。
+- 作業用のセッションの中で `git config core.hooksPath` を見ると `deck-hooks/` を指します。そこへフックを入れる道具（lefthook など）を動かすと、次に shim を書き直すときに上書きされます。フックの道具は、セッションの外で入れてください。
+- 時間の上限は `timeout -k` が使える環境だけで効きます（macOS には `timeout` がないので、上限なしで動きます）。
+
+### ほかのツールのフックとの対応
+
+Worktrunk などにある名前のうち、Deck では次のものが同じ役を受け持ちます。`.deck/hooks.json` に書いても動かさず、作業用のセッションを起こすときにサービスのログに1行残します。`deck-service --check` と起動のときの調べ（doctor）も、設定の `repos` の clone ごとに1行の注意を出します。
+
+| 名前 | Deck での受け持ち |
+|---|---|
+| `switch`（`pre-switch`・`post-switch`） | Deck は worktree を切り替えません。作業ごとに worktree を作るので、始めるときのコマンドは `setup` に書きます |
+| `pre-merge` | マージの前の確かめは、CI の必須のチェックが受け持ちます。CI に書きます |
+| `post-merge` | マージのあとの片付けは `remove`（worktree を外す前）が受け持ちます |
+
+ほかの知らない名前も動かしません（中身のハッシュには入るので、承認の対象にはなります）。
 
 ## 参考にしたもの
 

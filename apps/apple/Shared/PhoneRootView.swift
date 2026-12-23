@@ -40,16 +40,10 @@ import SwiftUI
                     .tag(DeckTab.attention)
             }
             .onOpenURL { url in
-                switch url.host {
-                case "idea": tab = .ideas
-                case "dot": tab = .dot
-                case "deck": tab = .deck
-                case "agent": tab = .agent
-                case "report":
+                switch DeepLink.parse(url) {
+                case .tab(let linked): tab = Self.tab(linked)
+                case .report(let projectId, let reportId):
                     // deck://report/{projectId}/{reportId}
-                    let parts = url.pathComponents.filter { $0 != "/" }
-                    guard parts.count >= 2 else { break }
-                    let projectId = parts[0], reportId = parts[1]
                     for page in model.progressPages.values where page.project == projectId {
                         for item in page.items {
                             if case .report(let r) = item.content, r.id == reportId {
@@ -59,20 +53,29 @@ import SwiftUI
                             }
                         }
                     }
-                default: break
+                case nil: break
                 }
             }
         }
 
-        private static func initialDeckPath() -> [AppRoute] {
-            let args = ProcessInfo.processInfo.arguments
-            guard let i = args.firstIndex(of: "-project-id"), i + 1 < args.count else { return [] }
-            let pid = args[i + 1]
-            let rid = args.firstIndex(of: "-report-id").flatMap { ri in
-                ri + 1 < args.count ? args[ri + 1] : nil
+        /// 起動の引数から読み取った初めの画面。
+        private static let launch = LaunchRoute(arguments: ProcessInfo.processInfo.arguments)
+
+        private static func tab(_ tab: DeepLinkTab) -> DeckTab {
+            switch tab {
+            case .deck: return .deck
+            case .ideas: return .ideas
+            case .dot: return .dot
+            case .agent: return .agent
+            case .attention: return .attention
             }
-            if args.contains("-report-video") { return [.project(pid), .report(demoReport(id: rid ?? "r-video-001", project: pid, kind: .video))] }
-            if args.contains("-report-image") { return [.project(pid), .report(demoReport(id: rid ?? "r-image-001", project: pid, kind: .image))] }
+        }
+
+        private static func initialDeckPath() -> [AppRoute] {
+            guard let pid = launch.project else { return [] }
+            if let demo = launch.demoReport {
+                return [.project(pid), .report(demoReport(id: demo.id, project: pid, kind: demo.kind))]
+            }
             return [.project(pid)]
         }
 
@@ -93,30 +96,15 @@ import SwiftUI
         }
 
         private static func initialAgentPath() -> [AppRoute] {
-            ProcessInfo.processInfo.arguments.contains("-agent-settings") ? [.agentSettings] : []
+            launch.agentSettings ? [.agentSettings] : []
         }
 
         private static func initialDotPath() -> [AppRoute] {
-            let args = ProcessInfo.processInfo.arguments
-            if let i = args.firstIndex(of: "-dot-id"), i + 1 < args.count {
-                return [.coordinator(args[i + 1])]
-            }
-            return []
+            launch.coordinator.map { [.coordinator($0)] } ?? []
         }
 
         private static func initialTab() -> DeckTab {
-            let args = ProcessInfo.processInfo.arguments
-            if args.contains("-project-id") { return .deck }
-            if let i = args.firstIndex(of: "-tab"), i + 1 < args.count {
-                switch args[i + 1] {
-                case "idea": return .ideas
-                case "dot": return .dot
-                case "deck": return .deck
-                case "agent": return .agent
-                default: break
-                }
-            }
-            return .agent
+            tab(launch.tab)
         }
 
         private func stack<Content: View>(

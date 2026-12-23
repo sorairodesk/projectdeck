@@ -88,6 +88,22 @@ const COMMANDS: &[Command] = &[
                 options: &["--utc-offset", "--json", "--server"],
             },
             Action {
+                name: "calibration",
+                options: &["--weeks", "--project", "--json", "--server"],
+            },
+            Action {
+                name: "limits",
+                options: &[
+                    "--project",
+                    "--limit",
+                    "--daily",
+                    "--clear",
+                    "--key",
+                    "--json",
+                    "--server",
+                ],
+            },
+            Action {
                 name: "answer",
                 options: &[
                     "--id",
@@ -116,6 +132,14 @@ const COMMANDS: &[Command] = &[
                 name: "show",
                 options: &["--id", "--json", "--server"],
             },
+            Action {
+                name: "provenance",
+                options: &["--id", "--json", "--server"],
+            },
+            Action {
+                name: "model-suggestion",
+                options: &["--kind", "--project", "--json", "--server"],
+            },
         ],
         options: &[],
     },
@@ -141,6 +165,24 @@ const COMMANDS: &[Command] = &[
             Action {
                 name: "show",
                 options: &["--id", "--json", "--server"],
+            },
+        ],
+        options: &[],
+    },
+    Command {
+        name: "gateway-reads",
+        actions: &[
+            Action {
+                name: "list",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "allow",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "deny",
+                options: &["--json", "--server"],
             },
         ],
         options: &[],
@@ -176,9 +218,206 @@ const COMMANDS: &[Command] = &[
         options: &["--days", "--project", "--json", "--server"],
     },
     Command {
+        name: "run-tally",
+        actions: &[],
+        options: &["--days", "--project", "--json", "--server"],
+    },
+    Command {
+        name: "time-use",
+        actions: &[],
+        options: &["--days", "--project", "--json", "--server"],
+    },
+    Command {
+        name: "harness",
+        actions: &[],
+        options: &["--project", "--json", "--server"],
+    },
+    Command {
+        name: "queue",
+        actions: &[
+            Action {
+                name: "list",
+                options: &["--project", "--all", "--json", "--server"],
+            },
+            Action {
+                name: "move",
+                options: &["--id", "--pr", "--to", "--key", "--json", "--server"],
+            },
+            Action {
+                name: "remove",
+                options: &["--id", "--pr", "--yes", "--key", "--json", "--server"],
+            },
+        ],
+        options: &[],
+    },
+    Command {
+        name: "mcp-calls",
+        actions: &[],
+        options: &[
+            "--days",
+            "--tool",
+            "--project",
+            "--via",
+            "--caller",
+            "--failed",
+            "--limit",
+            "--json",
+            "--server",
+        ],
+    },
+    Command {
+        name: "overnight",
+        actions: &[
+            Action {
+                name: "status",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "on",
+                options: &["--until", "--utc-offset", "--json", "--server"],
+            },
+            Action {
+                name: "off",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "summary",
+                options: &["--json", "--server"],
+            },
+        ],
+        options: &[],
+    },
+    Command {
+        name: "hosts",
+        actions: &[
+            Action {
+                name: "list",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "status",
+                options: &["--jobs", "--json", "--server"],
+            },
+        ],
+        options: &[],
+    },
+    Command {
+        name: "notify",
+        actions: &[
+            Action {
+                name: "show",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "on",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "off",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "set",
+                options: &[
+                    "--ntfy-server",
+                    "--topic",
+                    "--detail",
+                    "--click",
+                    "--delay",
+                    "--renotify-after",
+                    "--renotify-max",
+                    "--json",
+                    "--server",
+                ],
+            },
+            Action {
+                name: "reset",
+                options: &["--yes", "--json", "--server"],
+            },
+            Action {
+                name: "test",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "log",
+                options: &["--attention", "--limit", "--json", "--server"],
+            },
+        ],
+        options: &[],
+    },
+    Command {
+        name: "mcp-servers",
+        actions: &[
+            Action {
+                name: "list",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "test",
+                options: &["--name", "--json", "--server"],
+            },
+            Action {
+                name: "remove",
+                options: &["--name", "--yes", "--json", "--server"],
+            },
+            Action {
+                name: "import",
+                options: &[
+                    "--from",
+                    "--file",
+                    "--preview",
+                    "--pick",
+                    "--all",
+                    "--yes",
+                    "--json",
+                    "--server",
+                ],
+            },
+        ],
+        options: &[],
+    },
+    Command {
+        name: "measurement",
+        actions: &[
+            Action {
+                name: "list",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "set",
+                options: &[
+                    "--track",
+                    "--idea",
+                    "--metric",
+                    "--direction",
+                    "--baseline",
+                    "--target",
+                    "--noise",
+                    "--seeds",
+                    "--held-out",
+                    "--forbidden",
+                    "--rule",
+                    "--json",
+                    "--server",
+                ],
+            },
+            Action {
+                name: "remove",
+                options: &["--track", "--idea", "--server"],
+            },
+        ],
+        options: &[],
+    },
+    Command {
         name: "export",
         actions: &[],
-        options: &["--project", "--out", "--json", "--server"],
+        options: &[
+            "--project",
+            "--out",
+            "--json",
+            "--decision-packs",
+            "--server",
+        ],
     },
     Command {
         name: "completion",
@@ -204,6 +443,15 @@ const VALUES: &[(&str, &str)] = &[
     ("--choice", "recommended"),
     ("--state", "saved creating column_pending promoted"),
     ("--utc-offset", "+09:00 +00:00"),
+    ("--direction", "higher lower"),
+    ("--rule", "beats_baseline reaches_target both"),
+    ("--via", "dot duet cloud_track cloud_board cloud_agent"),
+    ("--until", "06:00 07:00 08:00 09:00"),
+    ("--detail", "on off"),
+    ("--from", "claude-code"),
+    ("--renotify-after", "60 120 240 480"),
+    ("--renotify-max", "0 1 2 3 4 5"),
+    ("--kind", "implement research review optimize docs"),
 ];
 
 /// bash の補完のスクリプト。
@@ -223,8 +471,12 @@ pub fn bash_script() -> String {
         ));
     }
     s.push_str("        --file) COMPREPLY=($(compgen -f -- \"$cur\")); return ;;\n");
+    s.push_str("        --track) COMPREPLY=($(compgen -W \"$(deck-cli __ids track 2>/dev/null)\" -- \"$cur\")); return ;;\n");
+    s.push_str("        --idea) COMPREPLY=($(compgen -W \"$(deck-cli __ids idea 2>/dev/null)\" -- \"$cur\")); return ;;\n");
+    s.push_str("        --attention) COMPREPLY=($(compgen -W \"$(deck-cli __ids attention 2>/dev/null)\" -- \"$cur\")); return ;;\n");
+    s.push_str("        --name) [[ $cmd == mcp-servers ]] && COMPREPLY=($(compgen -W \"$(deck-cli __ids mcp-servers 2>/dev/null)\" -- \"$cur\")); return ;;\n");
     s.push_str(
-        "        --id)\n            case \"$cmd\" in\n                attention|track|idea) COMPREPLY=($(compgen -W \"$(deck-cli __ids \"$cmd\" 2>/dev/null)\" -- \"$cur\")) ;;\n            esac\n            return ;;\n",
+        "        --id)\n            case \"$cmd\" in\n                attention|track|idea|queue) COMPREPLY=($(compgen -W \"$(deck-cli __ids \"$cmd\" 2>/dev/null)\" -- \"$cur\")) ;;\n            esac\n            return ;;\n",
     );
     s.push_str("    esac\n");
     s.push_str("    if [[ $COMP_CWORD -eq 2 ]]; then\n        case \"$cmd\" in\n");
@@ -285,6 +537,8 @@ mod tests {
             }
         }
         assert!(script.contains("deck-cli __ids \"$cmd\""));
+        assert!(script.contains("deck-cli __ids mcp-servers"));
+        assert!(script.contains("deck-cli __ids attention"));
         assert!(script.ends_with("complete -F _deck_cli deck-cli\n"));
         assert!(zsh_script().contains("bashcompinit"));
     }

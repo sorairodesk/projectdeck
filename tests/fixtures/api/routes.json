@@ -125,6 +125,11 @@
     "path": "/v2/attention/resolved"
   },
   {
+    "method": "POST",
+    "name": "mark_attention_seen",
+    "path": "/v2/attention/{attention}/seen"
+  },
+  {
     "method": "GET",
     "name": "list_coordinators",
     "path": "/v2/coordinators"
@@ -216,6 +221,16 @@
   },
   {
     "method": "GET",
+    "name": "get_claude_accounts",
+    "path": "/v2/claude-accounts"
+  },
+  {
+    "method": "POST",
+    "name": "set_project_claude_account",
+    "path": "/v2/project-claude-account"
+  },
+  {
+    "method": "GET",
     "name": "get_notification_settings",
     "path": "/v2/notification-settings"
   },
@@ -243,6 +258,31 @@
     "method": "GET",
     "name": "get_overnight_summary",
     "path": "/v2/overnight/summary"
+  },
+  {
+    "method": "GET",
+    "name": "get_attention_limits",
+    "path": "/v2/attention-limits"
+  },
+  {
+    "method": "POST",
+    "name": "set_attention_limit",
+    "path": "/v2/attention-limits"
+  },
+  {
+    "method": "GET",
+    "name": "get_attention_pressure",
+    "path": "/v2/attention-pressure"
+  },
+  {
+    "method": "GET",
+    "name": "get_attention_pressure_policy",
+    "path": "/v2/attention-pressure/{project}/policy"
+  },
+  {
+    "method": "PUT",
+    "name": "set_attention_pressure_policy",
+    "path": "/v2/attention-pressure/{project}/policy"
   },
   {
     "method": "GET",

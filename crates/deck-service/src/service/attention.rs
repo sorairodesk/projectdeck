@@ -15,10 +15,15 @@ impl Service {
         id: &AttentionId,
         request: AnswerRequest,
     ) -> Result<AttentionItem, ApiError> {
+        // 正式パックの対象（#246）の判断待ちは、共有の `deciding` や専用経路に入る前に断る。
+        self.guard_strict_route(id)?;
+        // この答えで閉じたら、利用者が決めた判断として控えを残す（#246）。
+        let _deciding = self.deciding(id, super::decision_packs::DecidedBy::User);
         let print = Self::fingerprint(AttentionRoute::AnswerAttention, &id.0, &request);
         if merge_queue::is_promote(id) {
             let mut item = self.answer_promote(id, &request, print)?;
             attention::decorate(&mut item);
+            self.mark_explained(std::slice::from_mut(&mut item))?;
             return Ok(item);
         }
         let mut runtime = lock(&self.runtime);
@@ -39,6 +44,7 @@ impl Service {
         if is_dot_write(id) {
             let mut item = self.answer_dot_write(runtime, id, &request, print)?;
             attention::decorate(&mut item);
+            self.mark_explained(std::slice::from_mut(&mut item))?;
             return Ok(item);
         }
         let (item, duplicate) = self.once(&request.idempotency_key, print, || {
@@ -106,8 +112,24 @@ impl Service {
         if !duplicate && super::worktree_hooks::is_hook_ask(id) {
             self.deliver_hook_answer(&item);
         }
+        if !duplicate && super::harness::is_harness_unreadable_ask(id) {
+            self.deliver_harness_answer(&item);
+        }
+        if !duplicate && super::overlap_watch::is_pair_ask(id) {
+            self.deliver_overlap_answer(runtime, &item);
+        }
+        if !duplicate && super::cloud::is_mcp_scope_ask(id) {
+            self.deliver_mcp_scope_answer(&item);
+        }
+        if !duplicate && super::budget_policy::is_budget_ask(id) {
+            self.deliver_budget_answer(&item);
+        }
+        if !duplicate && super::integrity_watch::is_integrity_ask(id) {
+            self.deliver_integrity_answer(&item);
+        }
         let mut item = item;
         attention::decorate(&mut item);
+        self.mark_explained(std::slice::from_mut(&mut item))?;
         Ok(item)
     }
 
@@ -118,6 +140,7 @@ impl Service {
         let mut items = inner.store.closed_attention(MAX_PAGE)?;
         items.retain(|a| a.session.as_ref().is_none_or(|id| !hidden.contains(id)));
         items.iter_mut().for_each(attention::decorate);
+        self.mark_explained_in(&inner, &mut items)?;
         Ok(ResolvedAttentionList { items })
     }
 }

@@ -462,6 +462,7 @@ impl Service {
         targets: Vec<BindingTarget>,
         settings: Chosen,
         harness: Option<super::harness::HarnessUse>,
+        model_source: Option<ModelSource>,
     ) -> Result<SessionResponse, ApiError> {
         // ドレインの間は新しいプロセスを起こさない（スレッドの会話は止めない。`service/drain.rs`）。
         if spec.role != SessionRole::Chat {
@@ -480,12 +481,15 @@ impl Service {
         let setup_dir =
             (spec.remote.is_none() && spec.role == SessionRole::Work).then(|| spec.cwd.clone());
         let mut used = self.add_agent_plugins(&mut spec, || self.agent_plugins_for(&targets));
+        self.add_mcp_servers(&mut spec);
         if let Some(harness) = harness {
             super::harness::apply_harness(&mut spec, &harness);
             used.push(harness.used);
         }
-        let stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
+        let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
+        stamp.model_source = model_source;
         let started = runtime.start(spec).map_err(agent_error)?;
+        stamp.cli_version = started.cli_version.clone();
         self.note_agent_config(&started.id, &used);
         self.note_launch(&started.id, stamp);
         self.pump_locked(runtime);
@@ -641,22 +645,7 @@ impl Service {
             }
             _ => (None, None),
         };
-        let cwd = match data.and_then(|device| device.remote.as_ref().zip(Some(device))) {
-            Some((remote, device)) => {
-                (remote.workspaces)(role, primary, hint).map_err(|reason| {
-                    conflict(format!(
-                        "{} に作業フォルダを用意できない: {reason}",
-                        device.name
-                    ))
-                })?
-            }
-            None => (self.workspaces)(role, primary, hint)
-                .map_err(|reason| conflict(format!("作業フォルダを用意できない: {reason}")))?,
-        };
-        let mut spec = launch_spec(role, cwd, StartFrom::New, prompt);
-        spec.permission_mode = self.permission_mode_for(role);
-        spec.risk_policy = self.risk_policy_for(role);
-        spec.remote = run.and_then(DeviceSettings::remote_host);
+        let remote = run.and_then(DeviceSettings::remote_host);
         let (project, track_model) = {
             let state = lock(&self.inner).store.state()?;
             let project = project_of(primary, &state.tracks)
@@ -697,20 +686,57 @@ impl Service {
             (project, track_model)
         };
         // 企画が選んだハーネスの既定は、起動の要求・Track・企画の設定より後、役割の既定より先。
-        let harness = self.work_harness(role, spec.remote.is_some(), &targets)?;
+        let harness = self.work_harness(role, remote.is_some(), &targets)?;
+        // 企画のアカウント（#646）。使えなければ作業フォルダを用意せずに断る（既定のアカウントには回さない）。
+        let account = self.work_account(role, &targets, remote.as_ref())?;
         let defaults = harness.as_ref().map(|h| &h.harness);
-        let model = own
-            .model
-            .clone()
-            .or(track_model)
-            .or(project.model)
-            .or_else(|| defaults.and_then(|h| h.work_model.clone()));
-        spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
+        // モデルを決めた層も一緒に残す（#613。振り分けの提案は手で決めた層を上書きしない）。
+        let (model, source) = [
+            (own.model.clone(), ModelSource::Request),
+            (track_model, ModelSource::Track),
+            (project.model, ModelSource::Project),
+            (
+                defaults.and_then(|h| h.work_model.clone()),
+                ModelSource::Harness,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(model, source)| model.map(|model| (model, source)))
+        .unwrap_or_else(|| (self.models.for_role(role).into(), ModelSource::RoleDefault));
+        // 予算の決まり（#223）。新しく始める作業セッションだけを下げるか止める。
+        // 止めるときは作業フォルダを用意しない。
+        let (model, once) = match self.budget_gate(role, &targets, model, source)? {
+            super::budget_policy::Gate::Start { model, once } => (model, once),
+            super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
+        };
+        let cwd = match data.and_then(|device| device.remote.as_ref().zip(Some(device))) {
+            Some((remote, device)) => {
+                (remote.workspaces)(role, primary, hint).map_err(|reason| {
+                    conflict(format!(
+                        "{} に作業フォルダを用意できない: {reason}",
+                        device.name
+                    ))
+                })?
+            }
+            None => (self.workspaces)(role, primary, hint)
+                .map_err(|reason| conflict(format!("作業フォルダを用意できない: {reason}")))?,
+        };
+        let mut spec = launch_spec(role, cwd, StartFrom::New, prompt);
+        spec.permission_mode = self.permission_mode_for(role);
+        spec.risk_policy = self.risk_policy_for(role);
+        spec.remote = remote;
+        spec.claude_account = account;
+        spec.model = Some(model);
         spec.effort = own
             .effort
             .or(project.effort)
             .or_else(|| defaults.and_then(|h| h.work_effort));
-        self.launch(runtime, spec, targets, own, harness)
+        let response = self.launch(runtime, spec, targets, own, harness, Some(source))?;
+        // 「今回だけ」は、始められてから使い切る。
+        if let Some(once) = once {
+            self.use_budget_once(once);
+        }
+        Ok(response)
     }
 
     pub fn fork_session(
@@ -766,21 +792,41 @@ impl Service {
             // 元のセッションに設定がなければ、同じ会話は元のモデルで続ける。元のモデルも分からなければ、
             // 企画の設定、役割の既定の順にする。
             let harness = self.work_harness(role, spec.remote.is_some(), &targets)?;
+            // fork 先は、元のセッションに残ったアカウントで起こす（元の会話の記録はそのアカウントの
+            // フォルダにある）。名前が残っていなければ、今の企画のアカウントで起こす（#646）。
+            let recorded = self.recorded_account(id)?;
+            spec.claude_account =
+                self.session_account(role, &targets, spec.remote.as_ref(), &recorded)?;
             let defaults = harness.as_ref().map(|h| &h.harness);
-            let model = own
-                .model
-                .clone()
-                .or(parent.model)
-                .or(project.model)
-                .or_else(|| defaults.and_then(|h| h.work_model.clone()));
-            spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
+            let (model, source) = [
+                (own.model.clone(), ModelSource::Request),
+                (parent.model, ModelSource::Parent),
+                (project.model, ModelSource::Project),
+                (
+                    defaults.and_then(|h| h.work_model.clone()),
+                    ModelSource::Harness,
+                ),
+            ]
+            .into_iter()
+            .find_map(|(model, source)| model.map(|model| (model, source)))
+            .unwrap_or_else(|| (self.models.for_role(role).into(), ModelSource::RoleDefault));
+            // 予算の決まり（#223）。fork の元から引き継いだモデルは下げずに知らせるだけ。
+            let (model, once) = match self.budget_gate(role, &targets, model, source)? {
+                super::budget_policy::Gate::Start { model, once } => (model, once),
+                super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
+            };
+            spec.model = Some(model);
             spec.effort = own
                 .effort
                 .or(project.effort)
                 .or_else(|| defaults.and_then(|h| h.work_effort));
             // CLI の累計は fork 先に引き継がれるので、元の累計を渡して差分を数える。
             spec.prior_usage = parent.usage;
-            let response = self.launch(runtime.as_mut(), spec, targets, own, harness)?;
+            let response =
+                self.launch(runtime.as_mut(), spec, targets, own, harness, Some(source))?;
+            if let Some(once) = once {
+                self.use_budget_once(once);
+            }
             Ok((response, Vec::new()))
         })?;
         Ok(response)
@@ -933,6 +979,14 @@ pub(crate) fn append_launch(inner: &mut super::Inner, id: &SessionId, stamp: Lau
             return;
         }
     };
+    // 起こし直しのように層を決めずに起こしたときは、前の記録の層を引き継ぐ（起こし直しは前の実行の
+    // モデルを、CLI が解いた名前で渡すので、モデルの名前が変わっても同じ決めの続き）。
+    let mut stamp = stamp;
+    if stamp.model_source.is_none()
+        && let Some(last) = &last
+    {
+        stamp.model_source = last.model_source;
+    }
     if last.is_some_and(|last| deck_agent::same_launch(&last, &stamp)) {
         return;
     }

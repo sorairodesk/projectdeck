@@ -45,6 +45,30 @@ pub fn cases() -> Vec<Case> {
             ),
         ),
         case(
+            "seen_request",
+            SeenRequest {
+                idempotency_key: IdempotencyKey("9b2d6c1e-seen-0001".into()),
+            },
+        ),
+        case(
+            "attention_seen",
+            AttentionSeen {
+                attention: AttentionId("att-1".into()),
+                open: true,
+                first_seen_at: Some(at("2026-12-01T09:20:00Z")),
+                last_seen_at: Some(at(NOW)),
+            },
+        ),
+        case(
+            "attention_seen_closed",
+            AttentionSeen {
+                attention: AttentionId("att-2".into()),
+                open: false,
+                first_seen_at: None,
+                last_seen_at: None,
+            },
+        ),
+        case(
             "answer_request_allow",
             AnswerRequest {
                 answer: AttentionAnswer::Allow(AllowAnswer {
@@ -143,6 +167,8 @@ pub fn root_schemas() -> Vec<(String, Value)> {
     vec![
         schema::<AttentionItem>(),
         schema::<AnswerRequest>(),
+        schema::<SeenRequest>(),
+        schema::<AttentionSeen>(),
         schema::<ResolvedAttentionList>(),
         schema::<AttentionStats>(),
         schema::<ReversalPlan>(),
@@ -304,6 +330,8 @@ fn incomplete_packet() -> AttentionItem {
         display.recommendation = None;
         display.answer_summary = None;
         display.missing = vec![PacketGap::Recommendation, PacketGap::Premise];
+        // 正式パックの対象（#246）の質問の見本。
+        display.explained = Some(true);
     }
     item
 }
@@ -339,6 +367,7 @@ fn editable_permission() -> AttentionItem {
             more_diffs: None,
         }),
         missing: Vec::new(),
+        explained: None,
     });
     item
 }

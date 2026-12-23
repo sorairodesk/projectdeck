@@ -14,10 +14,15 @@ struct ThreadListRow: View {
     let item: ThreadListItem
     @Environment(DeckModel.self) var model
     @State private var thumbnail: Image? = nil
+    /// 表示の密度（#238）。詰めるときは補足の項目を畳む。
+    @AppStorage(Density.settingsKey) private var densityRaw = Density.standard.rawValue
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            thumbnailView
+            // 写真は補足。詰めるときは畳み、開いたスレッドでは出す（#238）。
+            if Density.stored(densityRaw).showsDetails {
+                thumbnailView
+            }
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.title).font(.headline)
                 HStack(spacing: 8) {
@@ -85,6 +90,7 @@ struct ThreadDetailView: View {
     private var textInputSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("投稿を追加").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.ink2)
+            OutboxNotice(target: .thread(item.id), draft: $postBody)
             TextEditor(text: $postBody)
                 .frame(minHeight: 80)
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.line))
@@ -94,7 +100,8 @@ struct ThreadDetailView: View {
                 let body = postBody
                 postBody = ""
                 Task {
-                    await model.addTextPost(item.id, body: body, author: nil)
+                    // つながらなくても文は送り待ちに預かり、つながったら押した順に送る（#219③）。
+                    await model.addTextPost(item.id, body: body)
                     isSending = false
                 }
             } label: {
@@ -195,7 +202,7 @@ private struct ThreadPostRow: View {
 
     private var shareConfirmTitle: String {
         if let media = post.media {
-            return "動画 \(formatBytes(media.size_bytes)) を取得して共有します"
+            return "動画 \(Presentation.threadMediaSize(media.size_bytes)) を取得して共有します"
         }
         return "動画を取得して共有します"
     }
@@ -318,7 +325,7 @@ private struct ThreadPostRow: View {
     private func startVideoDownload(media: ReportMedia) {
         isDownloading = true
         cleanUpTempFile()
-        let ext = fileExtension(for: media.content_type)
+        let ext = Presentation.videoFileExtension(for: media.content_type)
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
             .appendingPathExtension(ext)
@@ -362,7 +369,7 @@ private struct ThreadPostRow: View {
                 VStack(spacing: 4) {
                     thumbnailView(aspect: aspect)
                     if media.kind == .video {
-                        Text(formatBytes(media.size_bytes))
+                        Text(Presentation.threadMediaSize(media.size_bytes))
                             .font(.caption2)
                             .foregroundStyle(Theme.ink2)
                     }
@@ -410,25 +417,6 @@ private struct ThreadPostRow: View {
 #endif
 
 // MARK: - 共通
-
-private func fileExtension(for contentType: String) -> String {
-    switch contentType {
-    case "video/mp4": return "mp4"
-    case "video/quicktime": return "mov"
-    case "video/x-m4v": return "m4v"
-    default: return "mp4"
-    }
-}
-
-private func formatBytes(_ bytes: UInt32) -> String {
-    let mb = Double(bytes) / 1_048_576
-    if mb >= 1 {
-        return String(format: "%.1f MB", mb)
-    } else {
-        let kb = Double(bytes) / 1024
-        return String(format: "%.0f KB", kb)
-    }
-}
 
 private func makeThreadImage(_ data: Data) -> Image? {
     #if os(iOS)

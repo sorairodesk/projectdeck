@@ -1,7 +1,7 @@
 use deck_api::{
     Column, CreateTrackRequest, GitHubItem, IdempotencyKey, IssueNumber, ProjectId, RepoRef,
-    SetTrackAfterRequest, Track, TrackId, TrackItem, TrackRoute, TriageDecision,
-    TriageTrackRequest, UpdateTrackRequest,
+    SetTrackAfterRequest, Tag, Track, TrackId, TrackItem, TrackProvenance, TrackRoute,
+    TriageDecision, TriageTrackRequest, UpdateTrackRequest,
 };
 
 use super::{ClientError, json_call, json_text, new_key};
@@ -69,6 +69,48 @@ pub async fn set_track_model(track: &TrackId, model: Option<String>) -> Result<T
         Some(body),
     )
     .await
+}
+
+/// Track のタグを差し替える（`POST /v2/tracks/{track}`）。作業の詳細で仕事の種類（#247）を選び直すとき、
+/// `kind:` タグを1つだけ入れ替えたタグすべてを送る（[`crate::cards::with_track_kind`]）。
+/// 画面には `TrackUpdated` の出来事で反映する。
+pub async fn set_track_tags(track: &TrackId, tags: Vec<Tag>) -> Result<Track, ClientError> {
+    let body = json_text(&UpdateTrackRequest {
+        title: None,
+        column: None,
+        priority: None,
+        clear_priority: false,
+        tags: Some(tags),
+        model: None,
+        clear_model: false,
+        idempotency_key: new_key(),
+    })?;
+    json_call(
+        "POST",
+        &route::api_path(TrackRoute::UpdateTrack, &[&track.0]),
+        Some(body),
+    )
+    .await
+}
+
+/// Track の出所（`GET /v2/track-provenance?track=…`、#319）：作った人と採用の記録。
+pub async fn fetch_track_provenance(track: &TrackId) -> Result<TrackProvenance, ClientError> {
+    json_call("GET", &crate::cards::track_provenance_path(&track.0), None).await
+}
+
+/// 企画の Track ごとの直近7日の時間の使い方（`GET /v2/time-use?project=…`、#254）。
+pub async fn fetch_time_use(project: &ProjectId) -> Result<deck_api::TimeUseReport, ClientError> {
+    json_call("GET", &crate::cards::time_use_path(&project.0), None).await
+}
+
+/// 実績からの振り分けの提案（`GET /v2/model-suggestion?kind=…&project=…`、#247 の④）。企画を省けば
+/// 全部の企画の実績から。
+pub async fn fetch_model_suggestion(
+    kind: &str,
+    project: Option<&ProjectId>,
+) -> Result<deck_api::ModelSuggestion, ClientError> {
+    let path = crate::cards::model_suggestion_path(kind, project.map(|p| p.0.as_str()));
+    json_call("GET", &path, None).await
 }
 
 /// 外の人が書いた Issue を取り込み、Idea の Track にする（`POST /v2/tracks` に Issue の link を付ける、

@@ -1,0 +1,118 @@
+# Web 画面の WASM の大きさ
+
+Web 画面（`crates/deck-web`）の WASM が、何でどれだけ大きくなっているかの測り方と、減らす策の一覧です（#520）。予算は `crates/deck-web/build.sh --check-size` が見ています（gzip で 最初の分 705,000・ほかの1つ 150,000・合計 2,115,000）。予算は上げずに、ここにある策で減らします。
+
+`build.sh` はもう `opt-level = "z"`・LTO・`codegen-units = 1`・`panic = "abort"`・strip・`--cfg erase_components`・分割（`wasm-split-cli`）・`wasm-opt -O2` をかけています。設定で減らせる余地はほぼないので、減らすにはコードの側を変えます。
+
+## 測り方
+
+`--check-size` と同じ作り方で、関数の名前だけ残した WASM を作り、[twiggy](https://github.com/rustwasm/twiggy) にかけます。手元に `wasm-split-cli`・`wasm-bindgen 0.2.130`・`wasm-opt 0.116.1`・`twiggy` を入れておきます（`cargo install --locked twiggy`）。
+
+```sh
+export CARGO_TARGET_DIR=/tmp/wsz/target   # ふだんの target を汚さない
+RUSTFLAGS="--cfg erase_components -Clink-args=--emit-relocs" \
+CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_LTO=true \
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_PANIC=abort \
+CARGO_PROFILE_RELEASE_STRIP=false \
+  cargo build --release --locked --target wasm32-unknown-unknown -p deck-web --features split
+wasm-split-cli --out-name deck_web $CARGO_TARGET_DIR/wasm32-unknown-unknown/release/deck_web.wasm /tmp/wsz/split
+wasm-bindgen --target web --no-typescript --keep-lld-exports --keep-debug \
+  --out-dir /tmp/wsz/split/out /tmp/wsz/split/deck_web.wasm
+
+twiggy top -n 1000000 -f csv /tmp/wsz/split/out/deck_web_bg.wasm > first.csv   # 最初に読む分
+for f in /tmp/wsz/split/*.wasm; do                                                  # 分けた分
+  case $f in */deck_web.wasm) continue;; esac
+  twiggy top -n 1000000 -f csv "$f" > "part_$(basename $f).csv"
+done
+twiggy monos -m 12 -n 3 /tmp/wsz/split/out/deck_web_bg.wasm                        # 型ごとに作り直された関数
+```
+
+- `STRIP=false` と `--keep-debug` は、twiggy に関数の名前を見せるためだけのものです。本番の作り方（`build.sh`）は変えません。
+- ここの数字は `wasm-opt` の前の生の大きさ（バイト）です。`--check-size` の gzip の数字とは違います。生の大きさに、最初の分ではおよそ 0.28、合計ではおよそ 0.31 をかけると、gzip でどれだけ減るかの見込みになります。
+- 「関数の名前」の節（`"function names" subsection` など）は測るために残したものなので、割合から外します。
+- `twiggy dominators` は、ほとんどの関数が `table[0]`（間接呼び出しの表）の下にぶら下がって見えるため、この WASM では役に立ちません。`top` を仕組みごとにまとめ、`monos` と合わせて見ます。
+- CSV を仕組みごと（serde、`.rodata`、`reactive_graph`、画面ごと、など）にまとめるときは、名前の `[0123456789abcdef]` のハッシュを外し、`deck_web::view::<画面>`・crate の名前・`serde`/`serde_json`/`serde_core` で振り分けます。
+
+## 上位（2026-12-14、develop 4d2835f）
+
+### 最初に読む分（deck_web_bg.wasm）
+
+生の大きさ。左が直す前、右が下の「済み 1」を入れた後です。
+
+| 仕組み | 直す前 | 割合 | 直した後 | 割合 |
+|---|---:|---:|---:|---:|
+| serde（JSON の読み書き） | 905,877 | 34.3% | 621,274 | 26.3% |
+| 定数のデータ（.rodata） | 199,211 | 7.5% | 199,691 | 8.5% |
+| reactive_graph（Leptos の反応） | 177,855 | 6.7% | 176,577 | 7.5% |
+| 画面 view::attention | 119,416 | 4.5% | 119,384 | 5.1% |
+| alloc | 114,668 | 4.3% | 113,567 | 4.8% |
+| core | 94,869 | 3.6% | 94,947 | 4.0% |
+| tachys（Leptos の描画） | 84,576 | 3.2% | 84,549 | 3.6% |
+| 画面 view::answer | 83,278 | 3.2% | 83,241 | 3.5% |
+| Markdown（pulldown_cmark） | 72,989 | 2.8% | 72,932 | 3.1% |
+| wasm の表・型・出入り口 | 58,391 | 2.2% | 57,523 | 2.4% |
+| hashbrown | 39,410 | 1.5% | 39,407 | 1.7% |
+| deck_web::snooze | 38,745 | 1.5% | 38,809 | 1.6% |
+| 画面 view::nav | 38,321 | 1.4% | 38,308 | 1.6% |
+| deck_web::answer | 36,300 | 1.4% | 36,412 | 1.5% |
+| 文字の組み立て（core::fmt・浮動小数） | 34,750 | 1.3% | 34,884 | 1.5% |
+| Unicode の表（unicase など） | 10,084 | 0.4% | 10,084 | 0.4% |
+| **合計** | **2,643,198** | | **2,361,244** | |
+
+serde の内訳（最初の分）:
+
+| 内訳 | 直す前 | 直した後 |
+|---|---:|---:|
+| 読み取り（Deserialize） | 525,292 | 482,008 |
+| Content（`tag`+`content` の溜め置き） | 321,171 | 53,145 |
+| 書き出し（Serialize） | 50,456 | 75,560 |
+
+- 書き出しのほとんどは `cache.rs` が状態（`StateSnapshot`）をブラウザに保存するときのものです（`AttentionItem`・`AgentSession`・`StateSnapshot`・`TrackCard`… と型ごとに 1〜2KB ずつ）。
+- 読み取りは型ごとに 5〜12KB（`AttentionItem`・`AgentSession`・`MergeQueueEntry`・`PrReview`・`StateSnapshot`・`CardDisplay`・`Track` が上位）。`serde_json` の本体が 56KB。
+- `twiggy monos` の上位（直す前）: `visit_content_map` 91KB・`visit_content_seq` 52KB（どちらも Content の溜め置き）、`untrack_with_diagnostics` 65KB（Leptos。型ごとに作り直されている）、型を捨てる処理（drop glue）41KB、並べ替え（sort）の作り直し計 35KB ほど。
+- 正規表現（regex）は入っていません。日時（chrono）は RFC 3339 の読み書きだけで 6.6KB です。`format!` の組み立てそのものは小さく、浮動小数の表示（`flt2dec` の dragon・grisu、約 15KB）が目立つ程度です。
+
+### 合計（最初の分＋分けた分、直した後）
+
+| 仕組み | 生の大きさ | 割合 |
+|---|---:|---:|
+| serde | 1,459,453 | 19.4% |
+| reactive_graph | 627,992 | 8.4% |
+| 定数のデータ（.rodata） | 473,362 | 6.3% |
+| alloc | 263,708 | 3.5% |
+| deck_web::cards | 158,204 | 2.1% |
+| 画面 view::session | 143,938 | 1.9% |
+| 画面 view::attention | 119,384 | 1.6% |
+| 画面 view::ideas | 97,958 | 1.3% |
+| 画面 view::vault | 97,097 | 1.3% |
+| 画面 view::works | 88,431 | 1.2% |
+| Markdown（pulldown_cmark） | 73,037 | 1.0% |
+| deck_pick | 63,560 | 0.8% |
+| **合計** | **7,507,269** | |
+
+合計でも serde がいちばん大きく、そのうち Content が 141,929（9.7%）、書き出しが 115,528 です。分けた分ごとに同じ型の読み取りが入り直している（分割で別の WASM になるため）ことも、合計を押し上げています。`reactive_graph` は分けた分それぞれに入っています。
+
+## 済み
+
+1. **出来事（`DeckEvent`）を種類を見てから読む**（web.shell、`src/deck.rs`、#520）。`DeckEvent` は `#[serde(tag = "kind", content = "data")]` の隣接タグで、serde の derive は `data` が `kind` より先に来たときのために、24 種類すべての中身を一度 `Content` に溜めて読み直す道を作ります。`kind` を先に読み、`data` は `RawValue` で受けて、その種類の型だけで読むようにしました。並びの順は derive と同じく問わず、知らない種類は今までどおり読み飛ばします。種類の一覧は JSON Schema と突き合わせる試験で守っています。
+   - `--check-size`（gzip）: 最初の分 684,144 → 633,431（−50,713）、合計 2,084,467 → 2,027,274（−57,193）、いちばん大きい分 135,538 → 135,795。
+
+2. **deck-api の隣接タグの enum を手書きの読み取りにする**（api、`crates/deck-api/src/adjacent.rs`、#745）。19 個の隣接タグの enum の `Deserialize` を、`adjacent_deserialize!` で書くようにしました。`kind` が先なら `data` をその種類の型で直接読み、`data` が先のとき（`serde_json::Value` から読むときはキーが名前の順なので、いつもこちら）だけ `data` を `RawValue` で受けて、種類が分かってから読みます。受け付ける形は derive と同じで、derive と同じ結果になるかを入力の表で突き合わせる試験、`kind` の一覧を JSON Schema と突き合わせる試験、見本（`tests/fixtures/api`）を両方の道で読む試験で守っています。書き出しと JSON Schema・Swift の生成物は変わりません。
+   - `--check-size`（gzip、develop df7ccf8 の上で前後）: 最初の分 625,819 → 610,816（−15,003）、合計 2,042,880 → 2,014,746（−28,134）、いちばん大きい分 142,009 → 141,613。
+   - 残りの Content は、内部タグ（`#[serde(tag = "kind")]` だけ）の `WeeklyEvidence`（合計で生 17KB ほど、振り返りの画面）です。`#[serde(other)]` を持つので、同じ形では置き換えられません。
+
+## 減らす策の候補
+
+見込みは gzip です（生の減り幅 × 0.28、合計は × 0.31 のおおよそ）。「動きが変わる」策は Issue に書くだけで、直すのは担当の区画です。
+
+| 策 | 見込み | 区画 | 危うさ |
+|---|---|---|---|
+| 状態のキャッシュ（`cache.rs`）を、受け取った JSON の文字列のまま保存し、書き出し（Serialize）を最初の分から外す（#746） | 最初の分 −15〜20KB | web.shell | 保存する中身と時機が変わる（出来事を当てた後の状態をどう残すか）。動きが変わるので Issue |
+| Markdown（pulldown_cmark・unicase）を分けた分に移し、初めて Markdown を出すときに読む（#747） | 最初の分 −20〜23KB（合計はほぼ同じ） | web.shell（呼ぶ側は web.sessions の `answer.rs` ほか） | 初めて Markdown を出すときに一瞬待つ。動きが変わるので Issue |
+| 判断待ちの画面（view::attention・view::answer・`answer.rs`・`snooze.rs`）のうち、開いたときだけ要る欄（回答の入力の詳しい部品、あとで見る、似た判断の組など）を分けた分に移す（#748） | 最初の分 −30〜50KB（移す量しだい） | web.sessions | 開いたときに一瞬待つ。動きが変わるので Issue |
+| 浮動小数の表示（`{:.1}` など）を整数の割り算で組み立てる | 最初の分 −4〜5KB | 呼ぶ側の区画ごと | 小さい。表示の丸め方が変わらないか試験で確かめる |
+| `untrack_with_diagnostics` が型ごとに作り直されている所（Leptos の `untrack`）をまとめる | 最初の分 −10KB 前後 | 呼ぶ側の区画ごと | Leptos の中なので、呼び方を減らすしかない。調べてから |
+| 分けた分ごとに入り直している同じ型の読み取りを、最初の分の1つにまとめる | 合計 −数十KB | web.shell | 最初の分が少し増える。分割の仕組み（wasm-split）の持ち方しだいで、調べてから |
+| serde_json に代わる小さい読み取り（miniserde など）にする | 大きいが見積もれない | api・web 全体 | 契約の型の derive を全部変える。最後の手 |
+
+`deck_pick`（要素を選ぶ）はほとんど分けた分に入っていて、最初の分は 3KB ほどです。

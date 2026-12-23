@@ -6,12 +6,16 @@
 use std::collections::HashMap;
 
 use deck_api::{
-    AnswerRequest, ApiErrorKind, AttentionAnswer, AttentionId, AttentionItem, AttentionKind,
-    AttentionResolution, AttentionStatus, IdempotencyKey, PermissionRequest,
+    AnswerRequest, ApiErrorHint, ApiErrorKind, AttentionAnswer, AttentionId, AttentionItem,
+    AttentionKind, AttentionResolution, AttentionStatus, IdempotencyKey, PermissionRequest,
+    ReversalPlan, Reversibility, RiskTier, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::base::{ClientError, RetryKey};
+
+pub mod limits;
+pub mod renotified;
 
 /// 1つ選択の肢を押してから送るまで、取り消せる時間（ミリ秒）。
 pub const UNDO_MS: f64 = 4_000.0;
@@ -35,6 +39,88 @@ pub fn answers_in_one_tap(item: &AttentionItem) -> bool {
         && item.kind != AttentionKind::Permission
         && item.permission.is_none()
         && item.display.as_ref().is_some_and(|d| d.one_tap)
+}
+
+/// 判断の戻しやすさ（#268）。頼んだ側が添えた `reversal` を使う。添えていない前の版の判断待ちでも、
+/// 「やり直せない」の印（`risk` が `irreversible`）があれば、戻し方の分からない「戻せない」として扱う。
+/// 権限の確認は操作の段階（`risk`）なので、ここでは扱わない。
+pub fn reversal_of(item: &AttentionItem) -> Option<ReversalPlan> {
+    if item.kind == AttentionKind::Permission || item.permission.is_some() {
+        return None;
+    }
+    item.reversal.clone().or_else(|| {
+        (item.risk == Some(RiskTier::Irreversible)).then_some(ReversalPlan {
+            reversibility: Reversibility::Irreversible,
+            how: None,
+            until: None,
+        })
+    })
+}
+
+/// 戻しやすさの重さ。札の色と、確かめを重くするかを決める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReversalTone {
+    /// すぐ戻せる。
+    Light,
+    /// 期限までなら戻せる（期限の前）。
+    Windowed,
+    /// 戻せない。期限つきで期限を過ぎたものも含む。
+    Heavy,
+}
+
+impl ReversalTone {
+    /// 札の class。
+    pub const fn class(self) -> &'static str {
+        match self {
+            ReversalTone::Light => "chip reversal",
+            ReversalTone::Windowed => "chip reversal windowed",
+            ReversalTone::Heavy => "chip reversal heavy",
+        }
+    }
+}
+
+/// 戻しやすさの重さ。`now` は今の時刻。
+pub fn reversal_tone(plan: &ReversalPlan, now: Timestamp) -> ReversalTone {
+    match plan.reversibility {
+        Reversibility::Instant => ReversalTone::Light,
+        Reversibility::Windowed if plan.until.is_some_and(|until| until > now) => {
+            ReversalTone::Windowed
+        }
+        Reversibility::Windowed | Reversibility::Irreversible => ReversalTone::Heavy,
+    }
+}
+
+/// 一覧の行と右の欄に出す、戻しやすさの札の文言。期限は `今日 18:00` の形（`offset_secs` は時間帯）。
+pub fn reversal_badge(plan: &ReversalPlan, now: Timestamp, offset_secs: i64) -> String {
+    match (plan.reversibility, plan.until) {
+        (Reversibility::Instant, _) => "すぐ戻せる".to_owned(),
+        (Reversibility::Windowed, Some(until)) if until > now => format!(
+            "{} まで戻せる",
+            crate::snooze::when_label(until, now, offset_secs)
+        ),
+        (Reversibility::Windowed, _) => "戻せる期限を過ぎた".to_owned(),
+        (Reversibility::Irreversible, _) => "戻せない".to_owned(),
+    }
+}
+
+/// 戻し方の欄の名前。戻せない判断の `how` は、通したあとに傷を小さくする手。
+pub fn reversal_how_label(plan: &ReversalPlan) -> &'static str {
+    if plan.reversibility == Reversibility::Irreversible {
+        "通したあとの手当て"
+    } else {
+        "戻し方"
+    }
+}
+
+/// 選んだあと、もう一度押して決める（確かめを一段重くする）判断待ちか。戻せない判断と、戻せる期限を
+/// 過ぎた判断。数秒の取り消しは、決めたあとも今までどおり付く。
+pub fn needs_second_press(item: &AttentionItem, now: Timestamp) -> bool {
+    reversal_of(item).is_some_and(|plan| reversal_tone(&plan, now) == ReversalTone::Heavy)
+}
+
+/// 選んだあとに出す、戻せないことの知らせ。
+pub fn second_press_note(label: &str) -> String {
+    format!("「{label}」は、通すと戻せません。")
 }
 
 /// 案を押したあとの選択。1つ選択は入れ替え、複数選択は足し引きする。
@@ -164,9 +250,36 @@ pub fn budget_line(open: usize, oldest: Option<&str>, answered_today: Option<u32
     line
 }
 
+/// 注意の予算の1行のあとに出す、判断待ちが多いので新しい作業の始まりを止めている企画の1行（#272）。
+pub fn held_line(name: &str, open: u32, limit: u32) -> String {
+    format!("止めている：{name}（{open} 件/上限 {limit} 件。{limit} 件を下回れば戻ります）")
+}
+
 /// bot の書き込みの承認か。ツールの名前ではなく、Deck が付ける判断待ちの ID で見分ける。
 pub fn is_bot_write(id: &deck_api::AttentionId) -> bool {
     id.0.starts_with("dot-write:")
+}
+
+/// 選んで進められない判断待ちに出す理由（#668）。
+pub const ROLLBACK_BLOCKED_TEXT: &str = "戻し方がないので、このままでは進められません";
+
+/// 選んで進められない判断待ちで、取り下げて戻し方を付けて聞き直してもらうボタンの文（#668）。
+pub const ROLLBACK_DISMISS_LABEL: &str = "取り下げて聞き直す";
+
+/// 選択肢で答えてもサービスが断る判断待ちか（#668）。戻し方のない戻せない判断
+/// （[`AttentionItem::lacks_rollback`]）のうち、Deck 自身が中身を決めて出す承認（bot の書き込みと、
+/// マージキューの採用）はサービスと同じく除く。ここで見落としても、断り（`rollback_needed`）が返れば
+/// 同じ表示に切り替える（[`Hold::RollbackNeeded`]、[`needs_rollback`]）。
+pub fn refuses_choice(item: &AttentionItem) -> bool {
+    item.lacks_rollback()
+        && !is_bot_write(&item.id)
+        && !item.id.0.starts_with("merge-queue-promote:")
+}
+
+/// 選んで答えたら、戻し方がないので進められないと断られたか（`rollback_needed`、#668）。前の版の画面から
+/// 答えたときなど、画面が [`refuses_choice`] を知らずに選ばせたときに返る。
+pub fn needs_rollback(error: &ClientError) -> bool {
+    matches!(error, ClientError::Api(error) if error.hint == Some(ApiErrorHint::RollbackNeeded))
 }
 
 /// 差分の見本の見出し。長くて切ったもの、一致をすべて置き換えるものはそう添える。
@@ -224,6 +337,9 @@ pub enum Hold {
     Queued { index: u32 },
     /// サービスが受け付けなかった（400 など）。送り直しても同じなので、送り直さずに理由だけ出す。
     Rejected { index: u32, reason: String },
+    /// 戻し方がないので選んで進められないと断られた（`rollback_needed`、#668）。肢は押せなくし、
+    /// 取り下げて聞き直す道を出す。選んだ肢は使われていないので、選んでいない形で出す。
+    RollbackNeeded { index: u32 },
     /// 送る前か送っている間に、判断待ちが閉じた（ほかで答えた・期限切れ・失効）。この答えは使われていない。
     Closed { index: u32 },
     /// 送った（が応答を受け取れなかった）答えのある判断待ちが閉じ、その答えが届いたか分からない。
@@ -238,6 +354,8 @@ pub enum Outcome {
     Closed,
     /// 要求を受け付けなかった（400 など）。送り直しても同じ。
     Rejected(String),
+    /// 戻し方がないので選んで進められないと断られた（400 と `rollback_needed`）。
+    RollbackNeeded,
     /// サービスの中の失敗など。同じ鍵で送り直せる。
     Failed(String),
     /// サービスに届かなかった（つながらない）。つながったら同じ鍵で送り直す。
@@ -252,6 +370,7 @@ impl Outcome {
         };
         match failure {
             ClientError::Api(error) if error.kind == ApiErrorKind::Conflict => Outcome::Closed,
+            _ if needs_rollback(failure) => Outcome::RollbackNeeded,
             ClientError::Api(error)
                 if matches!(
                     error.kind,
@@ -283,6 +402,7 @@ impl Hold {
             Hold::Sending { .. }
             | Hold::Sent { .. }
             | Hold::Rejected { .. }
+            | Hold::RollbackNeeded { .. }
             | Hold::Closed { .. }
             | Hold::Unknown { .. } => false,
         }
@@ -333,6 +453,7 @@ impl Hold {
             Outcome::Sent => Hold::Sent { index },
             Outcome::Closed => Hold::Closed { index },
             Outcome::Rejected(reason) => Hold::Rejected { index, reason },
+            Outcome::RollbackNeeded => Hold::RollbackNeeded { index },
             Outcome::Failed(reason) => Hold::Failed { index, reason },
             Outcome::Offline => Hold::Queued { index },
         };
@@ -350,10 +471,11 @@ impl Hold {
         }
     }
 
-    /// 選んだ肢（持っている・送っている・送った・送れなかった・閉じた・分からない）。
+    /// 選んだ肢（持っている・送っている・送った・送れなかった・閉じた・分からない）。進められないと
+    /// 断られた肢は使われていないので、選んでいない扱いにする。
     pub fn chosen(&self) -> Option<u32> {
         match *self {
-            Hold::Idle => None,
+            Hold::Idle | Hold::RollbackNeeded { .. } => None,
             Hold::Held { index, .. }
             | Hold::Sending { index }
             | Hold::Sent { index }
@@ -378,8 +500,13 @@ impl Hold {
     pub fn locks_other_answers(&self) -> bool {
         !matches!(
             self,
-            Hold::Idle | Hold::Failed { .. } | Hold::Rejected { .. }
+            Hold::Idle | Hold::Failed { .. } | Hold::Rejected { .. } | Hold::RollbackNeeded { .. }
         )
+    }
+
+    /// 戻し方がないので選んで進められないと断られたか（#668）。
+    pub fn needs_rollback(&self) -> bool {
+        matches!(self, Hold::RollbackNeeded { .. })
     }
 
     /// 送る答え。
@@ -707,7 +834,10 @@ impl Holds {
         let forget = self.items.get(id).is_some_and(|held| {
             matches!(
                 held.hold,
-                Hold::Idle | Hold::Failed { .. } | Hold::Rejected { .. }
+                Hold::Idle
+                    | Hold::Failed { .. }
+                    | Hold::Rejected { .. }
+                    | Hold::RollbackNeeded { .. }
             )
         });
         if forget {
@@ -799,6 +929,109 @@ impl Holds {
             .collect();
         queued.sort();
         queued.into_iter().map(|(_, id)| id).collect()
+    }
+}
+
+/// 一覧・合流・読み上げの行に、判断待ちのライブの問い・答えを出してよいか。正式パックの対象
+/// （`display.explained` が `Some(true)`）でないものだけ。印がない行と、`display` がない行（前の版の
+/// サービス）は対象外とみなし、従来どおり出す。対象の行は、開いたときのカードが提示版から描く。
+///
+/// 一覧の1タップの権限の操作（`kind == Permission`）は、これとは別に「権限の確認で要求つき」だけに出す。
+pub fn shows_live_question(item: &AttentionItem) -> bool {
+    !item
+        .display
+        .as_ref()
+        .is_some_and(|display| display.explained == Some(true))
+}
+
+/// 判断待ちの行を並べるときのキー。`<For>` は同じキーの行を作り直さず、行は作ったときの判断待ちを持ち続ける
+/// ので、ID だけでは正式パックの印が変わっても前の表示が残る。書きかけの答えを消さないよう、行が変わる項目は
+/// ほかに足さない。
+pub fn row_key(item: &AttentionItem) -> (AttentionId, bool) {
+    (item.id.clone(), shows_live_question(item))
+}
+
+/// 一覧・合流・読み上げの1行の名前。ライブの問いを出してよい行は問い（`display.title`、なければ `ask`）、
+/// 正式対象の行は種類と出所・経過だけの識別用。`detail` は出所（`・企画 #番号`）か経過の文字で、空でもよい。
+pub fn row_label(item: &AttentionItem, detail: &str, max: usize) -> String {
+    let shown = item.display.as_ref();
+    if shows_live_question(item) {
+        let title = shown.map_or(item.ask.as_str(), |d| d.title.as_str());
+        return plain_line(title, max);
+    }
+    let kind = shown
+        .map(|d| d.kind_label.as_str())
+        .filter(|k| !k.is_empty())
+        .unwrap_or("判断待ち");
+    format!("{kind}{detail}")
+}
+
+/// 一覧の開いた行（`OpenRow`）に出す項目。ライブの問いを出してよい行（[`shows_live_question`]）だけが持つ。
+/// 正式パックの対象の行は、どれも空で、種類・出所・経過の識別用だけを描く。view はこの結果だけを描く。
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenRowFields {
+    /// 問い（1行に縮めたもの）。
+    pub ask: Option<String>,
+    /// 推奨の案。
+    pub recommendation: Option<String>,
+    /// 期限の札（文字と近さ）。
+    pub deadline: Option<(String, crate::snooze::Urgency)>,
+    /// 戻しやすさ。
+    pub reversal: Option<ReversalPlan>,
+    /// 材料不足の札の文字。
+    pub missing: Option<String>,
+}
+
+/// [`OpenRowFields`] を選ぶ。`now`・`offset_secs` は期限の札の文字に使う。
+pub fn open_row_fields(
+    item: &AttentionItem,
+    now: Timestamp,
+    offset_secs: i64,
+    ask_max: usize,
+) -> OpenRowFields {
+    if !shows_live_question(item) {
+        return OpenRowFields {
+            ask: None,
+            recommendation: None,
+            deadline: None,
+            reversal: None,
+            missing: None,
+        };
+    }
+    let shown = item.display.as_ref();
+    OpenRowFields {
+        ask: Some(plain_line(
+            shown.map_or(item.ask.as_str(), |d| d.title.as_str()),
+            ask_max,
+        )),
+        recommendation: shown.and_then(|d| d.recommendation.clone()),
+        deadline: crate::snooze::deadline_badge(item, now, offset_secs),
+        reversal: reversal_of(item),
+        missing: shown.and_then(|d| missing_label(&d.missing)),
+    }
+}
+
+/// 一覧の片付いた行（`ResolvedRow`）に出す項目。正式パックの対象だった行は、どちらも空。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRowFields {
+    /// 問い。
+    pub ask: Option<String>,
+    /// 答えの要約。
+    pub answer: Option<String>,
+}
+
+/// [`ResolvedRowFields`] を選ぶ。
+pub fn resolved_row_fields(item: &AttentionItem) -> ResolvedRowFields {
+    if !shows_live_question(item) {
+        return ResolvedRowFields {
+            ask: None,
+            answer: None,
+        };
+    }
+    let shown = item.display.as_ref();
+    ResolvedRowFields {
+        ask: Some(shown.map_or(item.ask.clone(), |d| d.title.clone())),
+        answer: shown.and_then(|d| d.answer_summary.clone()),
     }
 }
 
@@ -914,6 +1147,14 @@ mod tests {
     }
 
     #[test]
+    fn held_line_names_the_way_back() {
+        assert_eq!(
+            super::held_line("Deck", 12, 10),
+            "止めている：Deck（12 件/上限 10 件。10 件を下回れば戻ります）"
+        );
+    }
+
+    #[test]
     fn asking_back_lists_what_to_add() {
         use deck_api::PacketGap;
         assert_eq!(super::ask_back_text(&[]), None);
@@ -996,6 +1237,67 @@ mod tests {
             },
         }))
         .unwrap()
+    }
+
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_unix_secs(secs).unwrap()
+    }
+
+    fn with_reversal(reversal: serde_json::Value) -> AttentionItem {
+        let mut item = item(&["A", "B"], false, Some(0));
+        item.reversal = Some(serde_json::from_value(reversal).unwrap());
+        item
+    }
+
+    #[test]
+    fn 戻しやすさの札と重さ() {
+        let now = at(1_800_000_000);
+        let jst = 9 * 3_600;
+        let instant = with_reversal(serde_json::json!({ "reversibility": "instant" }));
+        let plan = reversal_of(&instant).unwrap();
+        assert_eq!(reversal_badge(&plan, now, jst), "すぐ戻せる");
+        assert_eq!(reversal_tone(&plan, now), ReversalTone::Light);
+        assert!(!needs_second_press(&instant, now));
+
+        let until = now.unix_secs() + 3_600;
+        let windowed = with_reversal(serde_json::json!({
+            "reversibility": "windowed",
+            "how": "古い版に戻す",
+            "until": Timestamp::from_unix_secs(until).unwrap(),
+        }));
+        let plan = reversal_of(&windowed).unwrap();
+        assert!(reversal_badge(&plan, now, jst).ends_with(" まで戻せる"));
+        assert_eq!(reversal_tone(&plan, now), ReversalTone::Windowed);
+        assert_eq!(reversal_how_label(&plan), "戻し方");
+        assert!(!needs_second_press(&windowed, now));
+        // 期限を過ぎたら、戻せない判断と同じく重くする
+        let later = at(until + 1);
+        assert_eq!(reversal_badge(&plan, later, jst), "戻せる期限を過ぎた");
+        assert!(needs_second_press(&windowed, later));
+
+        let gone = with_reversal(serde_json::json!({
+            "reversibility": "irreversible",
+            "how": "相手に訂正を送る",
+        }));
+        let plan = reversal_of(&gone).unwrap();
+        assert_eq!(reversal_badge(&plan, now, jst), "戻せない");
+        assert_eq!(reversal_tone(&plan, now).class(), "chip reversal heavy");
+        assert_eq!(reversal_how_label(&plan), "通したあとの手当て");
+        assert!(needs_second_press(&gone, now));
+    }
+
+    #[test]
+    fn 戻しやすさがない判断待ちは印から読む() {
+        let now = at(1_800_000_000);
+        let mut old = item(&["A", "B"], false, None);
+        assert!(reversal_of(&old).is_none());
+        assert!(!needs_second_press(&old, now));
+        old.risk = Some(RiskTier::Irreversible);
+        assert!(needs_second_press(&old, now));
+        assert!(reversal_of(&old).unwrap().how.is_none());
+        // 権限の確認の段階は操作のもので、判断の戻しやすさではない
+        old.kind = AttentionKind::Permission;
+        assert!(reversal_of(&old).is_none());
     }
 
     fn resolved(id: &str, answer: AttentionAnswer) -> AttentionItem {
@@ -1130,6 +1432,152 @@ mod tests {
             blocked_path: None,
         });
         assert!(!answers_in_one_tap(&with_permission));
+    }
+
+    /// 正式対象の印（`display.explained`）を付けた判断待ち。
+    fn explained(mut item: AttentionItem) -> AttentionItem {
+        item.display.as_mut().unwrap().explained = Some(true);
+        item
+    }
+
+    #[test]
+    fn an_ordinary_row_shows_its_live_question_as_before() {
+        let decision = item(&["A", "B"], false, Some(0));
+        // 印のない普通の質問は、従来どおりライブの問いを出す。
+        assert!(shows_live_question(&decision));
+        assert_eq!(row_label(&decision, "・企画 #3", 40), "どれにしますか");
+        // 印のない前の版のサービス（`display` がない）も、対象外として問い（`ask`）を出す。
+        let mut old = decision.clone();
+        old.display = None;
+        assert!(shows_live_question(&old));
+        assert_eq!(row_label(&old, "", 40), "どれにしますか");
+        // 印が `false` でも対象外。
+        let mut off = decision.clone();
+        off.display.as_mut().unwrap().explained = Some(false);
+        assert!(shows_live_question(&off));
+    }
+
+    #[test]
+    fn a_row_key_changes_with_the_explained_mark_and_with_nothing_else() {
+        let on = explained(item(&["A", "B"], false, Some(0)));
+        let mut off = on.clone();
+        off.display.as_mut().unwrap().explained = None;
+        assert_ne!(row_key(&on), row_key(&off), "印が消えたら行を作り直す");
+        for original in [on, off] {
+            let mut changed = original.clone();
+            changed.ask = "問いを直した".into();
+            changed.display.as_mut().unwrap().title = "問いを直した".into();
+            changed.deadline = Some(at(1_796_117_400));
+            changed.display.as_mut().unwrap().recommendation = Some("B を推す".into());
+            assert_eq!(row_key(&original), row_key(&changed), "書きかけを消さない");
+        }
+    }
+
+    #[test]
+    fn a_row_label_never_carries_the_live_question_of_an_explained_row() {
+        let decision = explained(item(&["A", "B"], false, Some(0)));
+        assert!(!shows_live_question(&decision));
+        assert_eq!(
+            row_label(&decision, "・企画 #3", 40),
+            "決めてほしいこと・企画 #3"
+        );
+        assert!(!row_label(&decision, "", 40).contains("どれにしますか"));
+        // 閉じた行も同じ（答えの要約は出さない側の判定が同じ）。
+        let mut closed = decision.clone();
+        closed.status = AttentionStatus::Answered;
+        assert!(!shows_live_question(&closed));
+        // 種類の名前がなければ「判断待ち」だけ。
+        let mut bare = decision.clone();
+        bare.display.as_mut().unwrap().kind_label = String::new();
+        assert_eq!(row_label(&bare, "", 40), "判断待ち");
+    }
+
+    /// 一覧の開いた行に出す項目の元になる、推奨・期限・戻しやすさ・材料不足を持つ判断待ち。
+    fn rich(explained_mark: bool) -> AttentionItem {
+        let mut decision = item(&["A", "B"], false, Some(0));
+        decision.deadline = Some(at(1_796_117_400 + 3600));
+        decision.reversal = Some(ReversalPlan {
+            reversibility: Reversibility::Irreversible,
+            how: Some("訂正を送る".into()),
+            until: None,
+        });
+        let display = decision.display.as_mut().unwrap();
+        display.recommendation = Some("A を推す".into());
+        display.missing = vec![deck_api::PacketGap::Premise];
+        if explained_mark {
+            display.explained = Some(true);
+        }
+        decision
+    }
+
+    const ROW_NOW: i64 = 1_796_117_400;
+
+    #[test]
+    fn an_ordinary_open_row_has_the_question_the_recommendation_the_deadline_and_the_reversal() {
+        let fields = open_row_fields(&rich(false), at(ROW_NOW), 0, 120);
+        assert_eq!(fields.ask.as_deref(), Some("どれにしますか"));
+        assert_eq!(fields.recommendation.as_deref(), Some("A を推す"));
+        assert!(fields.deadline.is_some(), "期限の札");
+        assert!(fields.reversal.is_some(), "戻しやすさ");
+        assert!(fields.missing.is_some(), "材料不足の札");
+        // 印のない前の版のサービス（`display` がない）も、問いだけは出す。
+        let mut old = rich(false);
+        old.display = None;
+        let fields = open_row_fields(&old, at(ROW_NOW), 0, 120);
+        assert_eq!(fields.ask.as_deref(), Some("どれにしますか"));
+        assert!(fields.recommendation.is_none() && fields.missing.is_none());
+    }
+
+    #[test]
+    fn an_explained_open_row_has_none_of_the_live_fields() {
+        let fields = open_row_fields(&rich(true), at(ROW_NOW), 0, 120);
+        assert_eq!(
+            fields,
+            OpenRowFields {
+                ask: None,
+                recommendation: None,
+                deadline: None,
+                reversal: None,
+                missing: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_closed_ordinary_row_shows_its_question_and_answer_but_an_explained_one_does_not() {
+        let mut closed = item(&["A", "B"], false, None);
+        closed.status = AttentionStatus::Answered;
+        closed.display.as_mut().unwrap().answer_summary = Some("A".into());
+        let fields = resolved_row_fields(&closed);
+        assert_eq!(fields.ask.as_deref(), Some("どれにしますか"));
+        assert_eq!(fields.answer.as_deref(), Some("A"));
+        // 印つきの片付いた行は、問いも答えも出さない。
+        let fields = resolved_row_fields(&explained(closed));
+        assert_eq!(
+            fields,
+            ResolvedRowFields {
+                ask: None,
+                answer: None
+            }
+        );
+    }
+
+    #[test]
+    fn permission_requests_keep_their_live_row() {
+        // 権限の確認（要求つき）は正式対象にならないので、印がなく、問いを出す。
+        let mut permission = item(&["A", "B"], false, None);
+        permission.kind = AttentionKind::Permission;
+        permission.permission = Some(PermissionRequest {
+            request_id: "r".into(),
+            tool_name: "Bash".into(),
+            tool_use_id: None,
+            block_id: None,
+            input_preview: "ls".into(),
+            truncation: None,
+            blocked_path: None,
+        });
+        assert!(shows_live_question(&permission));
+        assert_eq!(row_label(&permission, "・x", 40), "どれにしますか");
     }
 
     #[test]
@@ -1563,6 +2011,97 @@ mod tests {
         holds.finish(&id, outcome(api_error(ApiErrorKind::Invalid)));
         assert!(holds.close_missing(|_| false));
         assert!(holds.is_empty());
+    }
+
+    #[test]
+    fn items_without_a_way_back_refuse_choices_like_the_service() {
+        // 戻し方を添えるべきなのに戻し方の欄が空・戻し方がなくリスクが戻せない、は選ばせない（#668）
+        let empty_how = with_reversal(serde_json::json!({ "reversibility": "irreversible" }));
+        assert!(refuses_choice(&empty_how));
+        let blank_how = with_reversal(serde_json::json!({
+            "reversibility": "windowed",
+            "how": "  ",
+            "until": at(10),
+        }));
+        assert!(refuses_choice(&blank_how));
+        let mut risky = item(&["A", "B"], false, Some(0));
+        risky.risk = Some(RiskTier::Irreversible);
+        assert!(refuses_choice(&risky));
+        // 戻し方があれば、ふだんどおり選べる
+        let with_how = with_reversal(serde_json::json!({
+            "reversibility": "irreversible",
+            "how": "相手に訂正を送る",
+        }));
+        assert!(!refuses_choice(&with_how));
+        assert!(!refuses_choice(&item(&["A", "B"], false, Some(0))));
+        let instant = with_reversal(serde_json::json!({ "reversibility": "instant" }));
+        assert!(!refuses_choice(&instant));
+        // Deck 自身が中身を決めて出す承認は、サービスと同じく除く
+        for id in ["dot-write:c:1", "merge-queue-promote:p:1"] {
+            let mut own = risky.clone();
+            own.id = AttentionId(id.into());
+            assert!(!refuses_choice(&own), "{id}");
+        }
+        // 権限の確認は判断の戻しやすさではない
+        let mut permission = risky.clone();
+        permission.kind = AttentionKind::Permission;
+        assert!(!refuses_choice(&permission));
+    }
+
+    #[test]
+    fn a_rollback_needed_reply_turns_the_choice_into_the_same_blocked_state() {
+        let rollback = || {
+            ClientError::Api(deck_api::ApiError {
+                hint: Some(ApiErrorHint::RollbackNeeded),
+                kind: ApiErrorKind::Invalid,
+                message: "戻し方のない戻せない判断".into(),
+            })
+        };
+        assert!(needs_rollback(&rollback()));
+        assert!(!needs_rollback(&api_error(ApiErrorKind::Invalid)));
+        assert!(!needs_rollback(&ClientError::Offline("x".into())));
+        let outcome = |error| Outcome::of(&Err::<(), _>(error));
+        assert_eq!(outcome(rollback()), Outcome::RollbackNeeded);
+        // ほかの 400 はこれまでどおり受け付けなかった扱い
+        assert!(matches!(
+            outcome(api_error(ApiErrorKind::Invalid)),
+            Outcome::Rejected(_)
+        ));
+
+        // 前の版の画面から選んで断られたら、肢は押せず選んでいない形にし、取り下げや文章では答えられる
+        let mut hold = Hold::default();
+        hold.tap(0, 0.0);
+        hold.send_now();
+        hold.finish(outcome(rollback()));
+        assert_eq!(hold, Hold::RollbackNeeded { index: 0 });
+        assert!(hold.needs_rollback());
+        assert_eq!(hold.chosen(), None);
+        assert!(!hold.tap(1, 0.0));
+        assert_eq!(hold.send_now(), None);
+        assert!(hold.locks_choices());
+        assert!(!hold.locks_other_answers());
+        assert!(
+            !Hold::Rejected {
+                index: 0,
+                reason: "x".into()
+            }
+            .needs_rollback()
+        );
+
+        // 取り下げて答えたら記録を忘れ、閉じたら知らせずに消す
+        let id = AttentionId("a1".into());
+        let mut holds = Holds::default();
+        holds.tap(&id, 0, "A".into(), "どれ".into(), 0.0);
+        holds.start_send(&id, 0.0, true, keys()).unwrap();
+        holds.finish(&id, outcome(rollback()));
+        assert!(holds.pending().is_empty());
+        assert!(holds.forget(&id));
+        holds.tap(&id, 0, "A".into(), "どれ".into(), 0.0);
+        holds.start_send(&id, 0.0, true, keys()).unwrap();
+        holds.finish(&id, outcome(rollback()));
+        holds.close_missing(|_| false);
+        assert!(holds.is_empty());
+        assert!(holds.notices().is_empty());
     }
 
     #[test]

@@ -185,14 +185,19 @@ async fn launches_are_stamped_and_appended_only_when_the_settings_change() {
     let h = harness();
     enable(&h, &dir);
     let work = tempfile::tempdir().unwrap();
+    // 起動の前に読めた CLI の版も、起動の記録に入る（#671）。
+    h.runtime.0.lock().unwrap().fake.cli_version = Some("2.1.33".into());
     let started = h.start(SessionRole::Work, "k").await;
     let id = started.session.id;
     assert_eq!(started.launches.len(), 1, "{:?}", started.launches);
     let first = started.launches[0].clone();
+    assert_eq!(first.cli_version.as_deref(), Some("2.1.33"));
     assert_eq!(first.executor, "claude_code");
     assert_eq!(first.model, last_start(&h).model);
     assert_eq!(first.settings_hash.len(), 16);
     assert_eq!(first.at, at(T0));
+    // 要求にも Track にも企画にもモデルがなければ、役割の既定で決まった（#613）。
+    assert_eq!(first.model_source, Some(ModelSource::RoleDefault));
 
     let mut round = 0;
     let mut revive = async || {
@@ -223,6 +228,8 @@ async fn launches_are_stamped_and_appended_only_when_the_settings_change() {
     assert_eq!(last_start(&h).model.as_deref(), Some("claude-resolved-1"));
     assert_eq!(pinned.len(), 2, "{pinned:?}");
     assert_eq!(pinned[1].model.as_deref(), Some("claude-resolved-1"));
+    // 起こし直しは前の実行のモデルの続きなので、決めた層を引き継ぐ。
+    assert_eq!(pinned[1].model_source, Some(ModelSource::RoleDefault));
     // 同じ設定で起こし直しても、記録は増えない。
     let same = revive().await;
     assert_eq!(same, pinned);
@@ -234,6 +241,27 @@ async fn launches_are_stamped_and_appended_only_when_the_settings_change() {
     assert_eq!(changed[2].executor, "claude_code");
     assert_eq!(changed[2].model, pinned[1].model);
     assert_ne!(changed[2].settings_hash, pinned[1].settings_hash);
+    // セッションに同じモデルを保存して起こし直すと、モデルも設定も同じでも層が手の層に変わるので、
+    // 記録を1つ足す（#613）。
+    let own = SettingsTarget::Session(id.clone());
+    h.set(own, Some("claude-resolved-1"), None, "s1").await;
+    let set_by_hand = revive().await;
+    assert_eq!(set_by_hand.len(), 4, "{set_by_hand:?}");
+    assert_eq!(set_by_hand[..3], changed[..]);
+    assert_eq!(set_by_hand[3].model, changed[2].model);
+    assert_eq!(set_by_hand[3].settings_hash, changed[2].settings_hash);
+    assert_eq!(set_by_hand[3].model_source, Some(ModelSource::Request));
+    // 版が読めなかった起こし直しは、記録を増やさない（版が変わったとは言えない）。
+    h.runtime.0.lock().unwrap().fake.cli_version = None;
+    let unread = revive().await;
+    assert_eq!(unread, set_by_hand);
+    // CLI を上げて起こし直すと、設定が同じでも記録を1つ足す（#671）。
+    h.runtime.0.lock().unwrap().fake.cli_version = Some("2.1.34".into());
+    let upgraded = revive().await;
+    assert_eq!(upgraded.len(), 5, "{upgraded:?}");
+    assert_eq!(upgraded[..4], set_by_hand[..]);
+    assert_eq!(upgraded[4].cli_version.as_deref(), Some("2.1.34"));
+    assert_eq!(upgraded[4].settings_hash, set_by_hand[3].settings_hash);
 }
 
 /// 起こし直した作業セッションにも、作業用の worktree のポートの帯と DB 名を渡す（新しく起動したときと

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use deck_agent::{AgentError, AgentRuntime, IdeaDrafter, LaunchSpec, StartFrom};
+use deck_agent::{AgentError, AgentRuntime, IdeaDrafter, LaunchSpec, StartFrom, WeeklyPicker};
 use deck_api::*;
 use deck_sources::{
     AgentSource, BoardReader, BoardWriter, CommandRunner, GhAccounts, GitHubIssueWriter,
@@ -35,15 +35,21 @@ use crate::{Clock, DefaultModels, Devices, DotSettings, WorkspaceResolver};
 mod activity;
 mod attachments;
 mod attention;
+mod attention_digest;
+mod attention_seen;
 mod attention_stats;
 mod attention_timeout;
 mod calibration;
+pub(crate) use attention_digest::PushPlan;
 pub(crate) use attention_timeout::ask_timeout_properties;
 mod board_sync;
+mod budget_policy;
 mod clarify;
+mod claude_account;
 mod cloud;
 mod cost_watch;
 mod costs;
+mod model_suggest;
 pub(crate) use cloud::{AGENT_TOKEN_PREFIX, OAuthError, OAuthWait, gateway_text, is_cloud_ask};
 pub use cloud::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
@@ -70,6 +76,7 @@ pub(crate) use sessions::{BlockAttachment, BlockReply, append_launch, gh_env_for
 mod export;
 mod fix_loop;
 mod ideas;
+mod integrity_watch;
 mod lane_drift;
 mod mcp_servers;
 mod merge_queue;
@@ -78,18 +85,37 @@ mod notifications;
 mod overlap_watch;
 mod overnight;
 mod overnight_decide;
+mod perf_watch;
 pub(crate) use merge_queue::is_promote;
 
 pub use fix_loop::{
     CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks, MAX_MINUTES_RANGE,
     MAX_ROUNDS_RANGE,
 };
-pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDeployer};
+pub use merge_queue::{
+    Deployer, MergeQueue, QueueRepo, RunningRelease, SecondReview, SystemDeployer,
+};
 mod harness;
 pub use harness::apply_work_harness;
+mod decision_explanation;
+/// このビルドが #246 の有効化ビルド機能を付けているか。deck-store の値と違うビルド（別の crate が
+/// deck-store の feature だけを有効にした構成）はコンパイルを断る。
+pub const DECISION_EXPLANATION_BUILD: bool =
+    cfg!(feature = "decision_explanation_ordinary_enrollment");
+const _: () = assert!(
+    DECISION_EXPLANATION_BUILD == deck_store::ENROLLMENT_BUILD,
+    "decision_explanation_ordinary_enrollment は deck-service と deck-store で同じにする（feature の統合で片側だけ有効になっている）"
+);
+pub use decision_explanation::{
+    PRESENTATION_REQUIRED, SCOPE_NOT_SUPPORTED, SCOPE_ROUTE_CONFLICT, is_unprocessable,
+};
+mod decision_packs;
 mod lane_lock;
 mod lane_plan;
 mod measurement;
+mod pressure;
+mod pressure_access;
+mod pressure_policy;
 mod projects;
 mod reports;
 mod restart_permission;
@@ -107,6 +133,7 @@ mod state;
 mod subagent_watch;
 mod thread_chat;
 mod threads;
+mod time_use;
 mod todo_notice;
 mod traces;
 mod track_order;
@@ -117,6 +144,9 @@ mod weekly_review;
 mod work_prs;
 mod worktree_hooks;
 
+pub use pressure::PressureReply;
+pub use pressure_access::Principal;
+pub use pressure_policy::{Admission, AdmissionBasis, AdmissionEffect, PriorityState};
 pub(crate) use ui_pick::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, url_origin};
 
 /// 会話と全体の流れの1ページと、閉じた判断待ちの一覧の上限。
@@ -149,6 +179,8 @@ pub struct Deps {
     pub issues: GitHubIssueWriter,
     /// Idea の一言から Issue の下書きを作る。
     pub drafter: Arc<dyn IdeaDrafter>,
+    /// 週の振り返りから、来週の判断に効く材料を選ぶ（#230）。
+    pub picker: Arc<dyn WeeklyPicker>,
     /// 節目の報告の動画と画像を置くフォルダ。
     pub reports_dir: PathBuf,
     /// 報告のファイルの合計の上限（バイト）。
@@ -206,6 +238,9 @@ pub struct Service {
     drafter: Arc<dyn IdeaDrafter>,
     /// 下書きは1件ずつ作る（`claude` を同時に何個も起動しない）。
     drafting: Mutex<()>,
+    picker: Arc<dyn WeeklyPicker>,
+    /// 来週の材料は1つずつ選ぶ（写しを見てから選ぶまでを1つずつにし、同じ週を2回選ばない）。
+    picking: Mutex<()>,
     pub(crate) runtime: Mutex<Box<dyn AgentRuntime>>,
     /// `runtime` のロックのあと、`inner` のロックの前に取る。
     pub(crate) dots: Mutex<Dots>,
@@ -218,6 +253,16 @@ pub struct Service {
     stall_watch: Mutex<stall_watch::StallWatch>,
     /// 費用の見張り（#229 の③、`cost_watch.rs`）の覚え。見張りだけが取る。持ったまま `inner` を取る。
     cost_watch: Mutex<cost_watch::CostWatch>,
+    /// 表示の速さの見張り（#243、`perf_watch.rs`）の覚え。見張りだけが取り、持ったままほかのロックは取らない。
+    perf_watch: Mutex<perf_watch::PerfWatch>,
+    /// 1日の目安に届いて朝のまとめに回した判断待ち（#272、`attention_digest.rs`）。持ったままほかのロックは取らない。
+    attention_digest: Mutex<attention_digest::AttentionDigest>,
+    /// 新ポリシーの `enforce` が、実際に生成を止める機能につながっているか（#272）。まだどの生成経路も
+    /// つながっていないので既定は `false`。試験だけが変えられる（`set_pressure_enforcement_connected`）。
+    /// HTTP・設定ファイル・環境変数からは変えられない。
+    pressure_enforcement_connected: AtomicBool,
+    /// 判断待ちを見た時刻と、数えた人の時間（#237・#254、`attention_seen.rs`）。持ったままほかのロックは取らない。
+    attention_seen: Mutex<attention_seen::AttentionSeenLog>,
     /// 期限の前の知らせを送った判断待ち（#268）。
     deadline_reminders: Mutex<attention_timeout::DeadlineReminders>,
     /// 取り残しの Track（作業中の列なのに作業が動いていない。`stall_watch.rs` が見張りのたびに置き、
@@ -227,8 +272,13 @@ pub struct Service {
     overlap_watch: Mutex<overlap_watch::OverlapWatch>,
     /// 区画の外を触り始めた Track の見張りの覚え（`lane_drift.rs`、#248）。見張りだけが取る。
     lane_drift: Mutex<lane_drift::LaneDrift>,
+    /// Issue の本文から出す区画の見込みの覚え（`lane_plan.rs`、#309。看板のカードも読む）。ほかのロック
+    /// を持ったまま取ってよく、これを持ったまま別のロックは取らない。
+    lane_plan: Mutex<lane_plan::BodyPlans>,
     /// 判断の答え合わせの覚え（`calibration.rs`、#216）。
     calibration: Mutex<calibration::Calibration>,
+    /// 週に1回の整合性の監査の覚え（`integrity_watch.rs`、#242 の③）。
+    integrity_watch: Mutex<integrity_watch::IntegrityWatch>,
     pub(crate) inner: Mutex<Inner>,
     work_source: Arc<dyn WorkSource>,
     /// 前回、企画と作業の取得を終えた時刻。取得の間はロックを持ち、定期と要求の取得を重ねない。
@@ -303,6 +353,8 @@ pub struct Service {
     review_findings: Mutex<merge_queue::ReviewFindings>,
     /// 実績の台帳（`run_outcomes.rs`、#247）。`inner` を持ったまま取る。
     run_outcomes: Mutex<run_outcomes::RunOutcomes>,
+    /// 判断の控え（`decision_packs.rs`、#246）。`inner` を持ったまま取る。
+    decision_packs: Mutex<decision_packs::DecisionPacks>,
     /// 検索の質の記録（`search_log.rs`、#218）。
     search_log: Mutex<search_log::SearchLog>,
     /// Idea と Track に付けた計測の契約（`measurement.rs`、#205）。
@@ -325,6 +377,19 @@ pub struct Service {
     delivering: AtomicBool,
     /// セッションの状態が変わってから、まだ順番待ちを渡そうとしていない。
     queue_dirty: AtomicBool,
+    /// セッションごとの直前の途中経過の末尾。2つの途中経過にまたがる秘密の形を数える（#617）。
+    delta_tails: Mutex<crate::redact::DeltaTails>,
+    /// 企画が選んだハーネスを最後に読めた時刻（`harness.rs`、#296）。読めない判断待ちで「待つ」と
+    /// 答えたあとに、読めるようになってからまた読めなくなったかを見分ける。ほかのロックを持ったまま
+    /// 取ってよい。
+    harness_readable: Mutex<HashMap<String, Timestamp>>,
+    /// 読めないハーネスの判断待ちに「待つ」と答えた（取り下げを含む）時刻。企画・ハーネス・理由ごと
+    /// （`harness.rs`、#296）。ほかのロックを持ったまま取ってよい。
+    harness_waited: Mutex<HashMap<String, Timestamp>>,
+    /// 企画ごとの Claude のアカウント（`claude_account.rs`、#646）。設定しなければ今までどおり。
+    claude_accounts: std::sync::OnceLock<claude_account::AccountsUse>,
+    /// 企画のアカウントのログインを確かめた覚え（`claude_account.rs`）。ほかのロックを持ったまま取ってよい。
+    account_checks: Mutex<claude_account::LoginMemory>,
     /// 順番待ちの発言を渡せなかった相手。ほかのロックを持ったまま取ってよい。
     queue_retry: Mutex<send_queue::QueueRetry>,
     /// ドレインの期限（unix 秒）。0 はドレインしていない（`service/drain.rs`）。
@@ -473,7 +538,8 @@ pub(crate) fn agent_error(error: AgentError) -> ApiError {
         | AgentError::Io(_)
         | AgentError::Protocol(_)
         | AgentError::Draft(_)
-        | AgentError::Review(_) => ApiErrorKind::Upstream,
+        | AgentError::Review(_)
+        | AgentError::ReviewSkipped(_) => ApiErrorKind::Upstream,
         AgentError::EditRefused(_) => ApiErrorKind::Invalid,
     };
     api_error(kind, error.to_string())
@@ -744,19 +810,30 @@ impl Service {
             triage: Mutex::default(),
             drafter: deps.drafter,
             drafting: Mutex::default(),
+            picker: deps.picker,
+            picking: Mutex::default(),
             runtime: Mutex::new(deps.runtime),
             dots: Mutex::default(),
             dot_workers: Mutex::new(dot_workers::DotWorkers::open(&deps.dots.dir)),
             todo_notices: Mutex::new(todo_notice::TodoNotices::open(&deps.dots.dir)),
             stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
             cost_watch: Mutex::new(cost_watch::CostWatch::open(&deps.dots.dir)),
+            perf_watch: Mutex::new(perf_watch::PerfWatch::open(&deps.dots.dir)),
+            attention_digest: Mutex::new(attention_digest::AttentionDigest::open(&deps.dots.dir)),
+            pressure_enforcement_connected: AtomicBool::new(false),
+            attention_seen: Mutex::new(attention_seen::AttentionSeenLog::open(&deps.dots.dir)),
             deadline_reminders: Mutex::new(attention_timeout::DeadlineReminders::open(
                 &deps.dots.dir,
             )),
             left_tracks: Mutex::new(BTreeSet::new()),
             overlap_watch: Mutex::new(overlap_watch::OverlapWatch::open(&deps.dots.dir)),
             lane_drift: Mutex::new(lane_drift::LaneDrift::open(&deps.dots.dir)),
+            lane_plan: Mutex::new(lane_plan::BodyPlans::default()),
             calibration: Mutex::new(calibration::Calibration::open(&deps.dots.dir)),
+            integrity_watch: Mutex::new(integrity_watch::IntegrityWatch::open(
+                &deps.dots.dir,
+                data_dir.join("deck.sqlite3"),
+            )),
             dot_settings: deps.dots,
             inner: Mutex::new(Inner {
                 store: deps.store,
@@ -825,6 +902,9 @@ impl Service {
             review_findings: Mutex::new(merge_queue::ReviewFindings::open(
                 data_dir.join(merge_queue::REVIEW_FINDINGS_FILE),
             )),
+            decision_packs: Mutex::new(decision_packs::DecisionPacks::open(
+                data_dir.join(decision_packs::DECISION_PACKS_FILE),
+            )),
             run_outcomes: Mutex::new(run_outcomes::RunOutcomes::open(
                 data_dir.join(run_outcomes::RUN_OUTCOMES_FILE),
                 &at_start,
@@ -845,6 +925,11 @@ impl Service {
             works_changed: AtomicBool::new(false),
             delivering: AtomicBool::new(false),
             queue_dirty: AtomicBool::new(true),
+            delta_tails: Mutex::default(),
+            harness_readable: Mutex::default(),
+            harness_waited: Mutex::default(),
+            claude_accounts: Default::default(),
+            account_checks: Mutex::default(),
             queue_retry: Mutex::default(),
             drain_until: std::sync::atomic::AtomicI64::new(0),
             drain_held: std::sync::atomic::AtomicU64::new(0),
@@ -1054,12 +1139,67 @@ impl Service {
         at: Timestamp,
         events: Vec<DeckEvent>,
     ) -> Result<(), StoreError> {
+        self.record_all_enrolling(inner, at, events, None)
+    }
+
+    /// [`Service::record_all`] に、新規 Open の登録（#246、`dot_ask` の新規質問だけ）を添えたもの。
+    pub(crate) fn record_all_enrolling(
+        &self,
+        inner: &mut Inner,
+        at: Timestamp,
+        events: Vec<DeckEvent>,
+        enroll: Option<&decision_explanation::EnrollRequest>,
+    ) -> Result<(), StoreError> {
+        self.record_batch(inner, at, events, enroll, &HashMap::new())
+    }
+
+    /// 整合性の監査の修復が閉じる判断待ちを記録する。正式対象の閉鎖には原因 `repair` を付ける
+    /// （答えの文では見分けない）。
+    pub(crate) fn record_all_repairing(
+        &self,
+        inner: &mut Inner,
+        at: Timestamp,
+        events: Vec<DeckEvent>,
+    ) -> Result<(), StoreError> {
+        let causes: HashMap<AttentionId, deck_store::ClosureCause> = events
+            .iter()
+            .filter_map(|event| match event {
+                DeckEvent::AttentionResolved(resolved) => {
+                    Some((resolved.id.clone(), deck_store::ClosureCause::Repair))
+                }
+                _ => None,
+            })
+            .collect();
+        self.record_batch(inner, at, events, None, &causes)
+    }
+
+    /// [`Service::record_all`] に、判断の ID ごとの閉鎖の原因を添えたもの（呼ぶ側が原因を決める閉鎖。
+    /// 載っていない判断は、出来事の形から決まる原因になる）。
+    pub(crate) fn record_all_closing(
+        &self,
+        inner: &mut Inner,
+        at: Timestamp,
+        events: Vec<DeckEvent>,
+        closing: &HashMap<AttentionId, deck_store::ClosureCause>,
+    ) -> Result<(), StoreError> {
+        self.record_batch(inner, at, events, None, closing)
+    }
+
+    fn record_batch(
+        &self,
+        inner: &mut Inner,
+        at: Timestamp,
+        events: Vec<DeckEvent>,
+        enroll: Option<&decision_explanation::EnrollRequest>,
+        closing: &HashMap<AttentionId, deck_store::ClosureCause>,
+    ) -> Result<(), StoreError> {
         if events.is_empty() {
             return Ok(());
         }
         let batch = batch(inner, at, events)?;
         let count = batch.len();
-        let rev = inner.store.commit(at, batch)?;
+        let write = self.decision_write(inner, batch, enroll, None, closing)?;
+        let rev = inner.store.write(at, write)?;
         self.publish(inner, rev, count)
     }
 
@@ -1082,6 +1222,30 @@ impl Service {
                 .collect();
             let state = inner.store.state()?;
             self.record_run_outcomes(inner.store.as_ref(), &state, &tracks);
+            // 閉じた判断待ちの控えを残す（#246）。
+            let closed: Vec<(AttentionItem, i64)> = events
+                .iter()
+                .filter_map(|envelope| match &envelope.event {
+                    DeckEvent::AttentionResolved(resolved) => {
+                        // 同じ判断IDと閉鎖 rev の正式パックがあれば、旧控え（JSONL）は書かない（#246）。
+                        // フラグだけでは抑止せず、確定済みのパックと rev の一致を読んで確かめる。
+                        if inner
+                            .store
+                            .decision_pack_matches(&resolved.id, envelope.rev.0)
+                            .unwrap_or(false)
+                        {
+                            return None;
+                        }
+                        inner
+                            .store
+                            .attention(&resolved.id)
+                            .ok()
+                            .map(|item| (item, envelope.rev.0))
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.record_decision_packs(&state, closed);
             let hidden = self.hidden_ids(&state);
             for envelope in events {
                 if self.hidden_event(&envelope.event, &hidden) {
@@ -1121,7 +1285,8 @@ impl Service {
             }
         }
         // 鍵らしい文字列は、保存して配る前に伏せる（#228）。
-        crate::redact::redact_events(&mut events);
+        // 途中経過をまとめたあとで見るので、またがるのは別の回に届いた途中経過のあいだだけ（#617）。
+        crate::redact::redact_events(&mut events, &mut lock(&self.delta_tails));
         self.record_events(&events);
         self.record_spans(&runtime.drain_spans());
         // 統括 dot は出来事を記録したあとで見る（紐づけの記録がセッションの後になる）。
@@ -1326,6 +1491,8 @@ impl Service {
                     events,
                     moves,
                     response: None,
+
+                    ..StoreWrite::default()
                 },
             )?;
             self.publish(&inner, rev, count)?;
@@ -1489,10 +1656,18 @@ impl Service {
         let mut inner = lock(&self.inner);
         let batch = batch(&inner, now, events)?;
         let count = batch.len();
-        match inner
-            .store
-            .commit_with_response(now, batch, key.clone(), stored)
-        {
+        // 厳格範囲（#246）の Open を閉じる期限・置換・夜間には、サーバー側の発行元として原因を付ける。
+        let write = self.decision_write(
+            &inner,
+            batch,
+            None,
+            Some(deck_store::IdempotentResponse {
+                key: key.clone(),
+                response: stored,
+            }),
+            &HashMap::new(),
+        )?;
+        match inner.store.write(now, write) {
             Ok(rev) => self.publish(&inner, rev, count)?,
             Err(error) if count > 0 => return Err(error.into()),
             // 子プロセスへの操作は済んでいるので、鍵を記録できなくても結果は返す。
@@ -1579,9 +1754,19 @@ impl Service {
 const EDITS_MAX_CHARS: usize = 4000;
 
 /// 答えの形が判断待ちの種類に合うかを確かめる。
+/// 戻し方のない戻せない判断に、選択肢で答えたときの断り（#268③）。
+const ROLLBACK_NEEDED_MESSAGE: &str = "戻し方のない戻せない判断なので、選んで進めることはできない。取り下げると、戻し方を付けて聞き直すようエージェントに返す";
+
 fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), ApiError> {
     check_edits(item, answer)?;
     calibration::check_calibration_answer(item, answer)?;
+    integrity_watch::check_integrity_answer(item, answer)?;
+    if matches!(answer, AttentionAnswer::Choice(_)) && attention_timeout::refuses_proceeding(item) {
+        return Err(
+            ApiError::new(ApiErrorKind::Invalid, ROLLBACK_NEEDED_MESSAGE)
+                .with_hint(ApiErrorHint::RollbackNeeded),
+        );
+    }
     let permission = item.kind == AttentionKind::Permission;
     match answer {
         AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_) if permission => Ok(()),

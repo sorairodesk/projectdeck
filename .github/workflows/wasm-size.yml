@@ -34,7 +34,7 @@ jobs:
   size:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -53,12 +53,23 @@ jobs:
       # 作ったコマンドを版ごとに保存して使い回す。
       - name: wasm-split-cli の取り出し
         id: wasm-split
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/wasm-split-cli
           key: wasm-split-cli-0.2.5-${{ runner.os }}
       - name: wasm-split-cli の導入
         if: steps.wasm-split.outputs.cache-hit != 'true'
         run: cargo install --locked wasm_split_cli_support@0.2.5 --features build-binary
+      # 配る WASM を小さくする wasm-opt（binaryen 116）。本番と同じくかけたあとの大きさを測り、かける前と並べて出す。
+      # 版は build.sh の入れ方と揃える。C++ から作るので、作ったコマンドを版ごとに保存して使い回す。
+      - name: wasm-opt の取り出し
+        id: wasm-opt
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/wasm-opt
+          key: wasm-opt-0.116.1-${{ runner.os }}
+      - name: wasm-opt の導入
+        if: steps.wasm-opt.outputs.cache-hit != 'true'
+        run: cargo install --locked wasm-opt@0.116.1
       - name: deck-web の WASM の大きさ
         run: crates/deck-web/build.sh --check-size

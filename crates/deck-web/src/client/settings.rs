@@ -1,7 +1,8 @@
 use deck_api::{
-    AgentDefaults, AgentSettings, Effort, HarnessRef, HarnessesResponse, NotificationAttempt,
-    NotificationSettings, ProjectId, SetAgentSettingsRequest, SetNotificationSettingsRequest,
-    SetProjectHarnessRequest, SettingsRoute, SettingsTarget,
+    AgentDefaults, AgentSettings, AttentionLimits, Effort, HarnessRef, HarnessesResponse,
+    NotificationAttempt, NotificationSettings, ProjectId, SetAgentSettingsRequest,
+    SetAttentionLimitRequest, SetNotificationSettingsRequest, SetProjectHarnessRequest,
+    SettingsRoute, SettingsTarget,
 };
 
 use super::{ClientError, json_call, json_text, new_key};
@@ -44,9 +45,61 @@ pub async fn set_project_harness(
     json_call("POST", SettingsRoute::SetProjectHarness.path(), Some(body)).await
 }
 
+/// 選べる Claude のアカウントと、企画ごとの今の選択（`GET /v2/claude-accounts`、#646）。
+pub async fn fetch_claude_accounts() -> Result<deck_api::ClaudeAccountsResponse, ClientError> {
+    json_call("GET", SettingsRoute::GetClaudeAccounts.path(), None).await
+}
+
+/// 企画の Claude のアカウントを選ぶ（`POST /v2/project-claude-account`、#646）。`account` も
+/// `default_login` もなければ、ファイルの対応に戻す。
+pub async fn set_project_claude_account(
+    project: ProjectId,
+    account: Option<String>,
+    default_login: bool,
+) -> Result<deck_api::ClaudeAccountsResponse, ClientError> {
+    let body = json_text(&deck_api::SetProjectClaudeAccountRequest {
+        project,
+        account,
+        default_login,
+        idempotency_key: new_key(),
+    })?;
+    json_call(
+        "POST",
+        SettingsRoute::SetProjectClaudeAccount.path(),
+        Some(body),
+    )
+    .await
+}
+
+/// 企画ごとの判断待ちの上限と1日の目安、いま止めている企画（`GET /v2/attention-limits`、#272）。
+pub async fn fetch_attention_limits() -> Result<AttentionLimits, ClientError> {
+    json_call("GET", SettingsRoute::GetAttentionLimits.path(), None).await
+}
+
+/// 企画の判断待ちの上限と1日の目安を決める。両方 `None` なら設定を消して既定に戻す
+/// （`POST /v2/attention-limits`）。
+pub async fn set_attention_limit(
+    project: ProjectId,
+    hold_limit: Option<u32>,
+    daily_target: Option<u32>,
+) -> Result<AttentionLimits, ClientError> {
+    let body = json_text(&SetAttentionLimitRequest {
+        project,
+        hold_limit,
+        daily_target,
+        idempotency_key: new_key(),
+    })?;
+    json_call("POST", SettingsRoute::SetAttentionLimit.path(), Some(body)).await
+}
+
 /// 判断待ちの通知（ntfy）の設定と、最後に送った結果（`GET /v2/notification-settings`）。
 pub async fn fetch_notification_settings() -> Result<NotificationSettings, ClientError> {
     json_call("GET", SettingsRoute::GetNotificationSettings.path(), None).await
+}
+
+/// 答えのない判断待ちを知らせ直した回の履歴（`GET /v2/renotify-log`、#237）。新しい順。
+pub async fn fetch_renotify_log() -> Result<deck_api::RenotifyLog, ClientError> {
+    json_call("GET", deck_api::RENOTIFY_LOG_PATH, None).await
 }
 
 /// 通知の設定を変える（`POST /v2/notification-settings`）。省いた項目は変わらない。

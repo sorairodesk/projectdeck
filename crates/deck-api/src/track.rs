@@ -19,18 +19,22 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::{
-    CardIdea, Column, Freshness, IdempotencyKey, IssueNumber, PrRef, Priority, ProjectId, RepoRef,
-    SessionId, SessionState, Tag, Timestamp, TrackId, WorkRef,
+    CardIdea, Column, CoordinatorId, Freshness, IdempotencyKey, IssueNumber, PrRef, Priority,
+    ProjectId, RepoRef, SessionId, SessionState, Tag, Timestamp, TrackId, WorkRef,
 };
 
 /// 会話の場所（チャンネル）。企画と Track から決まるので、表に保存しない。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum ChannelRef {
     Project(ProjectId),
     Track(TrackId),
 }
+crate::adjacent::adjacent_deserialize!(ChannelRef, content = "data", {
+    "project" => Project(ProjectId),
+    "track" => Track(TrackId),
+});
 
 /// GitHub の Issue か PR 1つ。Issue と PR は同じリポジトリの中で同じ番号の空間を使うので、
 /// （リポジトリ、番号）で1つに決まる。
@@ -99,13 +103,18 @@ pub struct DocItem {
 
 /// Track に入れるもの。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum TrackItem {
     Issue(GitHubItem),
     Pr(GitHubItem),
     Doc(DocItem),
 }
+crate::adjacent::adjacent_deserialize!(TrackItem, content = "data", {
+    "issue" => Issue(GitHubItem),
+    "pr" => Pr(GitHubItem),
+    "doc" => Doc(DocItem),
+});
 
 impl TrackItem {
     /// Issue か PR なら、その（リポジトリ、番号）。1つの Issue・PR は高々1つの Track に入る。
@@ -580,6 +589,66 @@ impl TrackCard {
             SessionState::Unknown => 8,
         })
     }
+}
+
+/// Track の出所を返す口（`GET /v2/track-provenance?track=…`、#319）。[`crate::Route`] には入れない。
+pub const TRACK_PROVENANCE_PATH: &str = "/v2/track-provenance";
+
+/// Track を作った・採用したのがだれか（#319）。あとから見るための記録で、マージキューの判定には
+/// 使わない（採用は利用者だけの操作なので、判定は列で足りる）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, JsonSchema)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum TrackActor {
+    /// 利用者（画面・HTTP の操作）。
+    User,
+    /// 統括の bot（dot）。
+    Dot(CoordinatorId),
+    /// Duet（Deck の MCP）。
+    Duet,
+    /// MCP 窓口のエージェント（トークンの名前）。
+    Gateway(String),
+    /// GitHub の Issue から取り込んだ Track。作った人を残す前の版で作った Track もこれにする。
+    Imported,
+}
+crate::adjacent::adjacent_deserialize!(TrackActor, content = "data", {
+    "user" => User,
+    "dot" => Dot(CoordinatorId),
+    "duet" => Duet,
+    "gateway" => Gateway(String),
+    "imported" => Imported,
+});
+
+/// Track を採用した（Idea から Todo・作業中・Preview へ上げた）記録1つ（#319）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TrackAdoption {
+    pub at: Timestamp,
+    pub by: TrackActor,
+    /// 利用者の承認の文（窓口の `adopt_track` で上げたとき、どこで・いつ指示したか）。利用者が自分で
+    /// 上げたときは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
+}
+
+/// Track の出所（#319）：作った人と、採用の記録。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TrackProvenance {
+    pub track: TrackId,
+    pub created_by: TrackActor,
+    /// 作った人を記録した時刻。取り込んだ Track と、記録を残す前の版の Track は省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<Timestamp>,
+    /// 古い順。採用していなければ空（省く）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adoptions: Vec<TrackAdoption>,
+}
+
+/// [`TRACK_PROVENANCE_PATH`] の問い合わせ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TrackProvenanceQuery {
+    pub track: TrackId,
 }
 
 #[cfg(test)]

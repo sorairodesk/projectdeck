@@ -76,19 +76,46 @@ async fn session_settings_override_project_settings_and_clear_to_inherit() {
     )
     .await;
     assert_eq!(h.runtime.calls().len(), calls);
-    h.fork(&first, "f1").await;
+    let source = |response: &SessionResponse| response.launches.last().and_then(|s| s.model_source);
+    let forked = h.fork(&first, "f1").await;
     assert_eq!(launched(&h), chosen("opus", Some(Effort::Max)));
+    // モデルを決めた層（#613）：セッションに保存した設定は手の層。
+    assert_eq!(source(&forked), Some(ModelSource::Request));
 
     // 継承に戻すと設定が消え、fork は元の会話のモデルと企画の推論の強さを使う。
     let cleared = h.set(session_target, None, None, "s3").await;
     assert!(cleared.is_empty());
     assert_eq!(saved(&first, &h.state().await), None);
-    h.fork(&first, "f2").await;
+    let forked = h.fork(&first, "f2").await;
     assert_eq!(launched(&h).1, Some(Effort::Low));
+    // 元の会話のモデルが分からなければ、企画の設定（#613）。
+    assert_eq!(source(&forked), Some(ModelSource::Project));
 
     h.set(project_target(), None, None, "s4").await;
     h.start(SessionRole::Work, "w2").await;
     assert_eq!(launched(&h), chosen("sonnet", None), "役割の既定");
+}
+
+/// fork は、元の会話のモデルが分かればそれで続け、モデルを決めた層を `parent` と残す（#613）。
+#[tokio::test]
+async fn a_fork_keeps_the_model_of_its_parent() {
+    let h = harness();
+    h.set(project_target(), Some("haiku"), None, "s1").await;
+    let first = h.start(SessionRole::Work, "w1").await.session.id;
+    let state = h.state().await;
+    let mut known = state
+        .sessions
+        .iter()
+        .find(|s| s.id == first)
+        .unwrap()
+        .clone();
+    known.model = Some("claude-resolved-1".into());
+    known.cwd = Some(std::env::temp_dir().display().to_string());
+    h.emit(vec![DeckEvent::SessionUpdated(known)]);
+    let forked = h.fork(&first, "f1").await;
+    assert_eq!(launched(&h).0.as_deref(), Some("claude-resolved-1"));
+    let source = forked.launches.last().and_then(|s| s.model_source);
+    assert_eq!(source, Some(ModelSource::Parent));
 }
 
 #[tokio::test]
@@ -208,4 +235,59 @@ async fn agent_settings_survive_a_restart_and_a_github_fetch() {
     assert_eq!(launched(&h).1, Some(Effort::Medium));
     h.start(SessionRole::Chat, "c").await;
     assert_eq!(launched(&h), chosen("haiku", Some(Effort::High)));
+}
+
+fn limit(
+    project: &str,
+    hold: Option<u32>,
+    target: Option<u32>,
+    k: &str,
+) -> SetAttentionLimitRequest {
+    SetAttentionLimitRequest {
+        project: ProjectId(project.into()),
+        hold_limit: hold,
+        daily_target: target,
+        idempotency_key: key(k),
+    }
+}
+
+/// 判断待ちの上限（#272）は企画ごとに残り、0 と知らない企画は断り、両方省くと既定の 10 件に戻す。
+#[tokio::test]
+async fn the_attention_hold_limit_is_kept_per_project_and_can_go_back() {
+    let h = harness();
+    let path = "/v2/attention-limits";
+    let empty: AttentionLimits = read(h.get(path).await).await;
+    assert_eq!(empty.default_hold_limit, DEFAULT_ATTENTION_HOLD_LIMIT);
+    assert!(empty.limits.is_empty() && empty.held.is_empty());
+
+    let set: AttentionLimits = read(h.post(path, &limit("p", Some(4), Some(20), "l1")).await).await;
+    assert_eq!(set.limits.len(), 1);
+    assert_eq!(
+        (set.limits[0].hold_limit, set.limits[0].daily_target),
+        (4, Some(20))
+    );
+    assert_eq!(read::<AttentionLimits>(h.get(path).await).await, set);
+    // 同じ鍵の再送は最初の結果のまま。
+    assert_eq!(
+        read::<AttentionLimits>(h.post(path, &limit("p", Some(4), Some(20), "l1")).await).await,
+        set
+    );
+
+    for (request, kind) in [
+        (limit("p", Some(0), None, "l2"), ApiErrorKind::Invalid),
+        (limit("p", None, Some(0), "l3"), ApiErrorKind::Invalid),
+        (limit("ghost", Some(3), None, "l4"), ApiErrorKind::NotFound),
+    ] {
+        error(h.post(path, &request).await, kind).await;
+    }
+    assert_eq!(read::<AttentionLimits>(h.get(path).await).await, set);
+
+    // 目安だけなら上限は既定のまま残す。
+    let target: AttentionLimits = read(h.post(path, &limit("p", None, Some(5), "l5")).await).await;
+    assert_eq!(
+        (target.limits[0].hold_limit, target.limits[0].daily_target),
+        (DEFAULT_ATTENTION_HOLD_LIMIT, Some(5))
+    );
+    let cleared: AttentionLimits = read(h.post(path, &limit("p", None, None, "l6")).await).await;
+    assert!(cleared.limits.is_empty());
 }

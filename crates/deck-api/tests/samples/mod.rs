@@ -1,6 +1,7 @@
 //! 準拠テストの見本の値と、Schema を書き出す型の一覧。値はすべて架空（実データではない）。
 
 mod attention;
+mod calibration;
 mod devices;
 mod dot;
 mod ideas;
@@ -38,6 +39,7 @@ pub fn root_schemas() -> Vec<(String, Value)> {
     schemas.extend(merge_queue::root_schemas());
     schemas.extend(ui_pick::root_schemas());
     schemas.extend(vault::root_schemas());
+    schemas.extend(calibration::root_schemas());
     schemas
 }
 
@@ -66,9 +68,20 @@ pub struct Case {
     pub round_trip: fn(&Value) -> Value,
 }
 
+/// 見本を読んで書き直す。`Value` から読むとキーが名前の順（`data` が `kind` より先）になり、
+/// 書き出した文字列から読むと `kind` が先になる。隣接タグの enum の手書きの読み取り（#745）の
+/// 両方の道を通すため、2回読んで同じになることも確かめる。
 fn round_trip<T: Serialize + DeserializeOwned>(value: &Value) -> Value {
     let typed: T = serde_json::from_value(value.clone()).unwrap();
-    serde_json::to_value(typed).unwrap()
+    let text = serde_json::to_string(&typed).unwrap();
+    let again: T = serde_json::from_str(&text).unwrap();
+    let first = serde_json::to_value(typed).unwrap();
+    assert_eq!(
+        serde_json::to_value(again).unwrap(),
+        first,
+        "kind が先の JSON から読むと変わる"
+    );
+    first
 }
 
 fn case<T: Serialize + DeserializeOwned>(fixture: &'static str, value: T) -> Case {
@@ -303,6 +316,7 @@ fn permission_attention() -> AttentionItem {
             can_edit: false,
             impact: None,
             missing: Vec::new(),
+            explained: None,
         }),
     }
 }
@@ -344,6 +358,7 @@ fn decision_attention() -> AttentionItem {
             can_edit: false,
             impact: None,
             missing: Vec::new(),
+            explained: None,
         }),
     }
 }
@@ -710,5 +725,6 @@ pub fn cases() -> Vec<Case> {
     cases.extend(merge_queue::cases());
     cases.extend(ui_pick::cases());
     cases.extend(vault::cases());
+    cases.extend(calibration::cases());
     cases
 }

@@ -114,11 +114,15 @@ import SwiftUI
         let open: (AppRoute) -> Void
         @Environment(DeckModel.self) var model
         @Environment(\.deckNow) var now
+        /// 表示の密度（#238）。詰めるときは補足の項目を畳み、カードの間隔を詰める。
+        @AppStorage(Density.settingsKey) private var densityRaw = Density.standard.rawValue
 
         var body: some View {
             ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: Density.stored(densityRaw).listSpacing(8)) {
                     ColumnHeading("判断待ち", count: model.state?.attention.count ?? 0, tone: .waiting)
+                    AnswerQueueNotice()
+                    MergeCandidatesView()
                     ForEach(model.state?.attention ?? [], id: \.id) { item in
                         card(item)
                     }
@@ -150,7 +154,9 @@ import SwiftUI
                 .font(.caption)
                 .foregroundStyle(Theme.ink2)
                 Text(Presentation.attentionTitle(item)).fontWeight(.semibold)
-                if let recommendation = Presentation.recommendation(item) {
+                ReversalBadge(plan: item.reversal)
+                // 推奨の案は補足。開いた答えの欄ではいつも出す（#238）。
+                if Density.stored(densityRaw).showsDetails, let recommendation = Presentation.recommendation(item) {
                     Text(recommendation).font(.caption).foregroundStyle(Theme.ink2)
                 }
                 HStack {
@@ -159,11 +165,15 @@ import SwiftUI
                     } else {
                         Button("開く") { open(.attention(item.id)) }
                     }
-                    if let recommended = item.recommended {
+                    // 戻せない判断は、開いて戻し方を見てから答える（#268）。
+                    // 戻し方がなく選んで進められないもの（#668）も、開いて取り下げて聞き直す。
+                    if let recommended = item.recommended,
+                        !ReversalPresentation.isIrreversible(item.reversal, now: now),
+                        !model.choicesBlocked(item)
+                    {
                         Button("推奨で回答") {
                             Task { await model.answer(item, with: .choice(ChoiceAnswer(indexes: [recommended], edits: nil))) }
                         }
-                        .disabled(!model.isOnline)
                     }
                 }
                 .buttonStyle(DeckButtonStyle())

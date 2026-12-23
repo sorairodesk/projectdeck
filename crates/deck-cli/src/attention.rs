@@ -21,6 +21,10 @@ deck-cli attention stats [--utc-offset <+09:00 の形>] [--json] [--server <URL>
     注意の予算（開いている数・いちばん古い待ち・今日答えた数）と、材料不足の割合を出す。
     「今日」は --utc-offset の時間帯の0時から（省けば手元の時間帯）。--json は集計の JSON をそのまま出す。
 
+deck-cli attention calibration [--weeks <週の数>] [--project <企画のID>] [--json] [--server <URL>]
+    判断の答え合わせ（採用・見送りが当たっていたか）を、直近の週ごと（既定は4週、1〜104）と企画ごとに数える。
+    的中率は採用して答えたうちの当たり、取りこぼし率は見送って答えたうちの外れ。--json は API の型をそのまま出す。
+
 deck-cli attention answer --id <判断待ちの ID> <答え> [--key <再送の鍵>] [--json] [--server <URL>]
     答えは次のどれか1つ。
     --choice <番号>[,<番号>...]  選択肢を選ぶ（番号は一覧の 1 から。複数は選べる判断待ちだけ）
@@ -30,7 +34,15 @@ deck-cli attention answer --id <判断待ちの ID> <答え> [--key <再送の�
     --allow once|always          権限の確認を許可する（always は、このセッションでは以後も許可）
     --deny <理由>                権限の確認を拒否する
     --dismiss <理由>             答えずに閉じる（権限の確認には使えない。理由は \"\" でもよい）
-    --json は、一覧なら判断待ちの JSON の配列を、答えなら答えたあとの判断待ちの JSON を出す。";
+    --json は、一覧なら判断待ちの JSON の配列を、答えなら答えたあとの判断待ちの JSON を出す。
+
+deck-cli attention limits [--json] [--server <URL>]
+    企画ごとの判断待ちの上限と1日の目安、いま上限に届いて新しい作業の始まりを止めている企画を出す。
+
+deck-cli attention limits set --project <企画のID> [--limit <数>] [--daily <数>] [--key <再送の鍵>] [--json] [--server <URL>]
+deck-cli attention limits set --project <企画のID> --clear [--key <再送の鍵>] [--json] [--server <URL>]
+    企画の上限（開いている判断待ちがこの数以上なら止める。省くと既定）と1日の目安（今は表示と記録だけ。
+    省くと目安なし）を決める。--clear は設定を消して既定に戻す。--json は API の型をそのまま出す。";
 
 /// `attention list` の内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +85,9 @@ pub enum AttentionCommand {
     List(AttentionListCommand),
     Stats(crate::AttentionStatsCommand),
     Answer(AnswerCommand),
+    Limits(crate::AttentionLimitsCommand),
+    SetLimit(crate::SetAttentionLimitCommand),
+    Calibration(crate::CalibrationCommand),
 }
 
 pub fn parse_attention(
@@ -128,6 +143,10 @@ pub fn parse_attention(
                 utc_offset_secs: offset,
                 json,
             }))
+        }
+        "limits" => crate::attention_limits::parse_limits(&rest, json, server, now_key, &usage),
+        "calibration" => {
+            crate::attention_calibration::parse_calibration(&rest, json, server, &usage)
         }
         "answer" => {
             let (mut id, mut key, mut edits) = (None, None, None);

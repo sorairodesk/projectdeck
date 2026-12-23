@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 
-use deck_api::{ClaudeUsage, HostCapacityList, HostStatus, ProjectId, Timestamp, TrackId};
+use deck_api::{
+    ClaudeAccountUsage, ClaudeUsage, HostCapacityList, HostStatus, ProjectId, Timestamp, TrackId,
+};
 use leptos::prelude::*;
 
 use crate::claude_usage::{self, CurrentBlock, FinishedRow, ShareRow, ShareScope, UsageShares};
@@ -13,9 +15,11 @@ use crate::cost_ledger::{self, LedgerTables};
 use crate::host_load::{self, Bar, CapacityRow, JobRow, ResourceRow, Segment};
 use crate::sync::Shared;
 use crate::view::mcp_calls::McpCallsPanel;
+use crate::view::mcp_scopes::McpScopesPanel;
 use crate::view::mcp_servers::McpServersPanel;
 use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle};
 use crate::view::poll::{Polled, poll};
+use crate::view::run_tally::RunTallyPanel;
 use crate::view::time::utc_offset_secs;
 
 /// 取り直す間隔（秒）。
@@ -101,6 +105,7 @@ pub fn LoadPage(shared: Shared) -> impl IntoView {
                 Some(status) => {
                     let rows = host_load::resource_rows(&status);
                     let usage = status.claude_usage.clone();
+                    let accounts = status.claude_accounts.clone();
                     let now = status.generated_at;
                     let projects = names.get();
                     let tracks = tracks.get();
@@ -109,13 +114,14 @@ pub fn LoadPage(shared: Shared) -> impl IntoView {
                             {rows.into_iter().map(resource_row).collect_view()}
                             <Legend />
                         </section>
-                        {usage.map(|usage| view! { <ClaudeUsagePanel usage now scope tracks projects /> })}
+                        {usage.map(|usage| view! { <ClaudeUsagePanel usage accounts now scope tracks projects /> })}
                     }
                     .into_any()
                 }
             }}
             // 費用の台帳は5秒ごとに描き直す欄の外に置き、開いたときと「取り直す」でだけ取る（#229）。
             <CostLedgerPanel again names />
+            <RunTallyPanel again names />
             {move || loaded.data.get().map(|status| {
                 let (running, queued) = status.job_counts();
                 let jobs = names.with(|names| host_load::job_rows(&status, names, clock.get()));
@@ -131,6 +137,7 @@ pub fn LoadPage(shared: Shared) -> impl IntoView {
                 }
             })}
             <McpCallsPanel />
+            <McpScopesPanel />
             <McpServersPanel />
         </div>
     }
@@ -289,12 +296,15 @@ fn Legend() -> impl IntoView {
 #[component]
 fn ClaudeUsagePanel(
     usage: ClaudeUsage,
+    /// アカウントごとの利用枠（#646）。アカウントを書いていなければ空で、今までの見た目のまま。
+    accounts: Vec<ClaudeAccountUsage>,
     now: Timestamp,
     scope: RwSignal<ShareScope>,
     tracks: HashMap<TrackId, String>,
     projects: HashMap<ProjectId, String>,
 ) -> impl IntoView {
     let panel = claude_usage::usage_panel(&usage, now, utc_offset_secs());
+    let accounts = claude_usage::account_rows(&accounts, utc_offset_secs());
     let has_current = usage
         .current
         .as_ref()
@@ -315,9 +325,10 @@ fn ClaudeUsagePanel(
                 <SectionTitle>"Claude の利用枠（5時間）"</SectionTitle>
                 <span class="weak">"この PC で使った分"</span>
             </div>
+            {(!accounts.is_empty()).then(|| usage_table(ACCOUNT_TABLE, accounts))}
             {panel.current.map(current_usage)}
             {panel.idle.map(|line| view! { <p class="weak">{line}</p> })}
-            {(!panel.finished.is_empty()).then(|| finished_usage(panel.finished))}
+            {(!panel.finished.is_empty()).then(|| usage_table(FINISHED_TABLE, panel.finished))}
             {shares}
             <p class="hint load-legend-note">
                 "5時間の区切りは ccusage と同じ数え方です（最初に使った時刻の「時」から5時間）。"
@@ -380,23 +391,45 @@ fn current_usage(current: CurrentBlock) -> impl IntoView {
     }
 }
 
-fn finished_usage(rows: Vec<FinishedRow>) -> impl IntoView {
+/// 利用枠の表の見出し（読み上げの名前、`data-ui`、4つの列）。
+type UsageTable = (&'static str, &'static str, [&'static str; 4]);
+
+const FINISHED_TABLE: UsageTable = (
+    "終わった5時間枠の表",
+    "load-usage-finished",
+    ["終わったブロック", "合計", "金額の目安", "応答"],
+);
+
+/// アカウントごとの今のブロック（#646）。枠はアカウントごとに別なので、合計しない。
+const ACCOUNT_TABLE: UsageTable = (
+    "アカウントごとの5時間枠の表",
+    "load-usage-account",
+    [
+        "アカウントといまのブロック",
+        "合計",
+        "金額の目安",
+        "終わりの見込み",
+    ],
+);
+
+fn usage_table((label, ui, heads): UsageTable, rows: Vec<FinishedRow>) -> impl IntoView {
+    let [first, total, cost, last] = heads;
     view! {
-        <div class="load-table scroll-x" tabindex="0" role="region" aria-label="終わった5時間枠の表">
+        <div class="load-table scroll-x" tabindex="0" role="region" aria-label=label>
             <table>
                 <thead>
                     <tr>
-                        <th>"終わったブロック"</th>
-                        <th class="num">"合計"</th>
-                        <th class="num">"金額の目安"</th>
-                        <th class="num">"応答"</th>
+                        <th>{first}</th>
+                        <th class="num">{total}</th>
+                        <th class="num">{cost}</th>
+                        <th class="num">{last}</th>
                     </tr>
                 </thead>
                 <tbody>
                     {rows
                         .into_iter()
                         .map(|row| view! {
-                            <tr data-ui="load-usage-finished" data-ui-key=row.key>
+                            <tr data-ui=ui data-ui-key=row.key>
                                 <td>
                                     {row.window}
                                     {row.largest.then(|| view! { <span class="badge">"目安"</span> })}

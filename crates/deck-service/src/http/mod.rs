@@ -42,19 +42,25 @@ use crate::{Intervals, Service, Subscription, view, web};
 
 mod attention;
 mod auth;
+mod calibration_stats;
+mod decision_explanation;
 mod devices;
 mod dot;
 mod export;
 mod ideas;
+mod mcp_scopes;
 mod measurement;
 mod merge_queue;
 mod projects;
 mod reports;
+mod run_tally;
 mod search_log;
 mod sessions;
 mod settings;
 mod state;
 mod threads;
+mod time_use;
+mod track_provenance;
 mod tracks;
 mod ui_pick;
 mod vault;
@@ -164,12 +170,19 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(send_queue_routes())
         .merge(trace_routes())
         .merge(weekly_review_routes())
+        .merge(time_use::routes())
         .merge(merge_queue::review_score_routes())
         .merge(search_log::routes())
         .merge(measurement::routes())
         .merge(export::routes())
+        .merge(decision_explanation::routes())
         .merge(mcp_usage_routes())
+        .merge(mcp_scopes::routes())
         .merge(attention_stats_routes())
+        .merge(renotify_log_routes())
+        .merge(run_tally::routes())
+        .merge(calibration_stats::routes())
+        .merge(track_provenance::routes())
         .merge(perf_routes())
         .merge(drain_routes())
         .merge(auth::routes())
@@ -301,11 +314,23 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             every.coordinators,
             Service::watch_lane_drift,
         ),
+        // Issue の本文から区画の見込みを出す（#309）。15分より詰めない。
+        repeat(
+            service.clone(),
+            every.coordinators,
+            Service::watch_lane_plan,
+        ),
         // 判断の答え合わせを週に1回開く（#216。中で間隔を数える）。
         repeat(
             service.clone(),
             every.coordinators,
             Service::ask_calibration,
+        ),
+        // 保存先の整合性を週に1回調べる（#242 の③。読むだけ。中で間隔を数える）。
+        repeat(
+            service.clone(),
+            every.coordinators,
+            Service::watch_integrity,
         ),
         repeat(service.clone(), every.boards, Service::fetch_boards),
         // 看板の振り分け（看板にない Issue を足す。列は上げない）。取得のあとの値で決める。
@@ -737,8 +762,8 @@ fn trace_routes() -> Router<Arc<Service>> {
         .route(trace_paths::SPANS, get(spans))
 }
 
-/// 週ごとの振り返り（[`deck_api::weekly_review_paths`]、#230）。読み取りだけ。今は Web 版だけが使い、
-/// [`Route`] に入れないので、ここで足す。
+/// 週ごとの振り返り（[`deck_api::weekly_review_paths`]、#230）と、来週の材料を AI に選ばせる口。
+/// 今は Web 版だけが使い、[`Route`] に入れないので、ここで足す。
 fn weekly_review_routes() -> Router<Arc<Service>> {
     use axum::routing::get;
     use deck_api::{WeeklyReviewQuery, weekly_review_paths};
@@ -751,7 +776,33 @@ fn weekly_review_routes() -> Router<Arc<Service>> {
         .await
     }
 
-    Router::new().route(weekly_review_paths::WEEKLY_REVIEW, get(review))
+    // 来週の材料を AI に選ばせる（#230 の残り）。claude を待つので、答えまで時間がかかる。
+    async fn picks(
+        State(service): State<Arc<Service>>,
+        headers: HeaderMap,
+        payload: Body,
+    ) -> Response {
+        let payload = match read_limited(payload, &headers, JSON_BODY_MAX).await {
+            Ok(payload) => payload,
+            Err(error) => {
+                return body_error_response(error, || {
+                    format!("本文は {} までにする", shown_limit(JSON_BODY_MAX))
+                });
+            }
+        };
+        blocking(service, move |s| {
+            let request: deck_api::WeeklyPicksRequest = body(&headers, &payload)?;
+            json(s.weekly_picks(&request)?)
+        })
+        .await
+    }
+
+    Router::new()
+        .route(weekly_review_paths::WEEKLY_REVIEW, get(review))
+        .route(
+            weekly_review_paths::WEEKLY_PICKS,
+            axum::routing::post(picks),
+        )
 }
 
 /// MCP の道具の定義と返却の見積もり（`crate::mcp_usage`）。読み取りだけ。画面は使わないので
@@ -777,6 +828,18 @@ fn attention_stats_routes() -> Router<Arc<Service>> {
     }
 
     Router::new().route(deck_api::ATTENTION_STATS_PATH, axum::routing::get(stats))
+}
+
+/// 答えのない判断の知らせ直しの履歴（#237①）。今は画面がなく、[`Route`] に入れないので、ここで足す。
+fn renotify_log_routes() -> Router<Arc<Service>> {
+    async fn log(
+        State(service): State<Arc<Service>>,
+        Query(query): Query<deck_api::RenotifyLogQuery>,
+    ) -> Response {
+        blocking(service, move |s| json(s.renotify_log(&query)?)).await
+    }
+
+    Router::new().route(deck_api::RENOTIFY_LOG_PATH, axum::routing::get(log))
 }
 
 /// 画面の表示時間の記録（`crate::perf`、#243）。今は Web 版だけが使い、[`Route`] に入れないので、
@@ -876,6 +939,13 @@ fn error_response(error: ApiError) -> Response {
     let status =
         StatusCode::from_u16(error.kind.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, axum::Json(error)).into_response()
+}
+
+/// 注意予算の設定 API の失敗。既存の包絡（`kind`・`message`）に、機械判定用の `code` を足す。状態は `code` で決まる。
+fn pressure_error_response(failure: PressureFailure) -> Response {
+    let status = StatusCode::from_u16(failure.code.http_status())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, axum::Json(failure.body())).into_response()
 }
 
 fn json<T: Serialize>(value: T) -> Result<Response, ApiError> {

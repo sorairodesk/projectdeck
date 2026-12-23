@@ -1,4 +1,5 @@
 //! 判断の答え合わせ（#216①）。週に1回、採用して終えた Track と見送った Idea をまとめて聞く。
+//! その集計（#216②、`GET /v2/calibration-stats`）。
 
 use crate::common::*;
 
@@ -134,4 +135,80 @@ async fn nothing_is_opened_when_there_is_nothing_to_look_back_on() {
     h.advance(7 * DAY);
     h.service.ask_calibration().unwrap();
     assert_eq!(calibrations(&h.state().await).len(), 1);
+}
+
+#[tokio::test]
+async fn the_stats_count_answered_and_withdrawn_rounds_per_week() {
+    let h = harness();
+    h.emit(vec![
+        DeckEvent::TrackUpdated(track("a", Column::Done, T0 - DAY)),
+        DeckEvent::TrackUpdated(track("b", Column::Done, T0 - DAY)),
+        declined(5, T0 - 2 * DAY),
+    ]);
+    // 1週目：採用 a を当たり、b を外れ、見送り #5 を当たりにする。
+    h.service.ask_calibration().unwrap();
+    let first = calibrations(&h.state().await).remove(0);
+    let ok = answer(&h, &first.id, choice(vec![0, 2]), "c1").await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    // 2週目：答えずに期限で取り下げる（答えなし）。
+    h.advance(7 * DAY);
+    h.emit(vec![DeckEvent::TrackUpdated(track(
+        "c",
+        Column::Done,
+        T0 + 7 * DAY - 60,
+    ))]);
+    h.service.ask_calibration().unwrap();
+    assert_eq!(calibrations(&h.state().await).len(), 1);
+    h.advance(7 * DAY);
+    assert!(calibrations(&h.state().await).is_empty());
+    // 3週目：開いたまま（待ち）。
+    h.emit(vec![DeckEvent::TrackUpdated(track(
+        "d",
+        Column::Done,
+        T0 + 14 * DAY - 60,
+    ))]);
+    h.service.ask_calibration().unwrap();
+
+    let stats: CalibrationStats = read(h.get(CALIBRATION_STATS_PATH).await).await;
+    assert_eq!(stats.weeks, CALIBRATION_STATS_DEFAULT_WEEKS);
+    let adopted = &stats.total.adopted;
+    assert_eq!(
+        (
+            adopted.asked,
+            adopted.hits,
+            adopted.misses,
+            adopted.unanswered,
+            adopted.open
+        ),
+        (4, 1, 1, 1, 1)
+    );
+    let declined = &stats.total.declined;
+    assert_eq!((declined.asked, declined.hits, declined.misses), (1, 1, 0));
+    assert_eq!(stats.total.adopted_hit_percent, Some(50));
+    assert_eq!(stats.total.declined_miss_percent, Some(0));
+    let asked: Vec<u32> = stats
+        .by_week
+        .iter()
+        .map(|w| w.tally.adopted.asked + w.tally.declined.asked)
+        .collect();
+    // 週は今から7日ずつ区切る。2回目（7日前）と3回目（今ちょうど）は最後の週に入る。
+    assert_eq!(asked, [0, 0, 3, 2]);
+    assert_eq!(stats.by_project.len(), 1);
+
+    // 企画で絞る・週の数を変える。
+    let other: CalibrationStats = read(
+        h.get(&format!("{CALIBRATION_STATS_PATH}?project=other"))
+            .await,
+    )
+    .await;
+    assert_eq!(other.total.adopted.asked + other.total.declined.asked, 0);
+    assert!(other.by_project.is_empty());
+    let one: CalibrationStats =
+        read(h.get(&format!("{CALIBRATION_STATS_PATH}?weeks=1")).await).await;
+    assert_eq!(one.by_week.len(), 1);
+    assert_eq!(one.total.adopted.open, 1);
+    for bad in ["weeks=0", "weeks=105", "weeks=x"] {
+        let response = h.get(&format!("{CALIBRATION_STATS_PATH}?{bad}")).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
 }

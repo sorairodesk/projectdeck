@@ -15,7 +15,7 @@
 use std::hash::{BuildHasher, RandomState};
 
 use crate::check_model;
-use deck_store::{BoardMove, IdempotentResponse, StoreWrite};
+use deck_store::{BoardMove, IdempotentResponse, StoreWrite, TrackRecord};
 use serde_json::{Map, Value, json};
 
 use super::*;
@@ -186,6 +186,8 @@ struct CreateTrackArgs {
     #[serde(default)]
     lanes: Vec<String>,
     model: Option<String>,
+    /// 仕事の種類（#247 の②）。タグ `kind:<種類>` として残す。
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -289,6 +291,43 @@ struct SendArgs {
 
 fn arguments<T: DeserializeOwned>(value: &Value) -> Result<T, ApiError> {
     T::deserialize(value).map_err(|error| invalid(format!("引数が正しくない: {error}")))
+}
+
+/// `create_track` の仕事の種類（`kind` とタグの `kind:<種類>`）を確かめる。決まった5つ
+/// （[`run_outcomes::TASK_KINDS`]）のどれかで、1つの Track に1つだけ。言葉から推し量って付ける
+/// ものではないので、決められないときは省く（台帳では「不明」）。種類のタグは大文字小文字や
+/// 前後の空白が違っても種類のタグとみなし、5つ以外なら断る。
+fn checked_kind(kind: Option<&str>, tags: &[Tag]) -> Result<Option<&'static str>, ApiError> {
+    let known = run_outcomes::known_kind;
+    let kinds = run_outcomes::TASK_KINDS.join("・");
+    let mut found: Option<&'static str> = None;
+    let mut keep = |candidate: &'static str| match found {
+        Some(earlier) if earlier != candidate => Err(invalid("仕事の種類は1つの Track に1つだけ")),
+        _ => {
+            found = Some(candidate);
+            Ok(())
+        }
+    };
+    if let Some(named) = kind {
+        let candidate = known(named).ok_or_else(|| {
+            invalid(format!(
+                "kind は {kinds} のどれか（決められないときは省く）"
+            ))
+        })?;
+        keep(candidate)?;
+    }
+    for tag in tags {
+        if let Some(value) = run_outcomes::tag_kind(tag) {
+            let candidate = known(value).ok_or_else(|| {
+                invalid(format!(
+                    "タグ {} の種類は {kinds} のどれか（種類は kind で付ける）",
+                    tag.0.trim()
+                ))
+            })?;
+            keep(candidate)?;
+        }
+    }
+    Ok(found)
 }
 
 fn parse_repo(repo: &str) -> Result<RepoRef, ApiError> {
@@ -731,28 +770,36 @@ impl Service {
             // 取得も Track を書くので、読んでから記録するまで `inner` を持つ。
             let now = self.clock.now();
             let mut inner = lock(&self.inner);
-            let (value, events, moves) = self.track_dot_write(&inner, &write, now)?;
+            let (value, events, moves, records) =
+                self.track_dot_write(&inner, &write, Some(coordinator), now)?;
             let events = batch(&inner, now, events)?;
             let count = events.len();
-            let rev = inner.store.write(
+            let rev = inner.store.write_with_records(
                 now,
                 StoreWrite {
                     events,
                     moves,
                     response: None,
+
+                    ..StoreWrite::default()
                 },
+                &records,
+                None,
             )?;
             self.publish(&inner, rev, count)?;
             drop(inner);
-            self.post_move_reason(&write, now);
+            // 理由の投稿は、番号を決めるために `runtime` のロックを自分で取る。持ったまま呼ぶと、
+            // 自分を待って止まり、あとの書き込みも全部止まる。
+            drop(runtime);
+            self.post_move_reason(&write, rev);
             return Ok(value);
         }
         self.process_dot_write(runtime.as_mut(), &write, Some(coordinator))
     }
 
     /// bot が理由を添えて Track を動かしたら、理由を Track のスレッドに1行書く。書けなくても、
-    /// 動かしたことは取り消さない。
-    fn post_move_reason(&self, write: &DotWrite, now: Timestamp) {
+    /// 動かしたことは取り消さない。`runtime` と `inner` のロックを持たずに呼ぶ。
+    fn post_move_reason(&self, write: &DotWrite, rev: Rev) {
         let DotWrite::MoveTrack {
             track,
             from,
@@ -778,7 +825,8 @@ impl Service {
             tracks::column_name(*from),
             tracks::column_name(*to)
         );
-        let key = format!("move:{}", now.unix_secs());
+        // 時刻だと、同じ秒に2度動かしたときに鍵が重なり、2度目の理由が書けない。
+        let key = format!("move:{}", rev.0);
         if let Err(error) = self.post_milestone(&state, found, &text, &key) {
             eprintln!(
                 "deck-service: Track {track} の理由を書けない: {}",
@@ -864,6 +912,7 @@ impl Service {
                 if title.is_empty() {
                     return Err(invalid("title が空"));
                 }
+                super::tracks::check_priority(args.priority)?;
                 if args.tags.iter().any(|tag| tag.0.trim().is_empty()) {
                     return Err(invalid("空のタグがある"));
                 }
@@ -872,6 +921,11 @@ impl Service {
                     if !tags.contains(&tag) {
                         tags.push(tag);
                     }
+                }
+                // 種類のタグは、表記をそろえた1つだけにする。
+                if let Some(kind) = checked_kind(args.kind.as_deref(), &tags)? {
+                    tags.retain(|tag| run_outcomes::tag_kind(tag).is_none());
+                    tags.push(run_outcomes::kind_tag(kind));
                 }
                 let links =
                     args.links
@@ -1014,10 +1068,16 @@ impl Service {
                         )
                     })
                     .transpose()?;
+                // 企画の原則は、clarify を省いた始め方でも足す（`service/clarify.rs`）。
+                let principles = self.project_principles(&track.project);
+                let prompt = super::clarify::with_principles(&args.prompt, principles.as_deref());
                 let prompt = clarified
                     .as_ref()
-                    .map_or_else(|| args.prompt.clone(), |c| c.append_to(&args.prompt));
-                let clarified_note = clarified.as_ref().map(|c| c.note()).unwrap_or_default();
+                    .map_or_else(|| prompt.clone(), |c| c.append_to(&prompt));
+                let mut clarified_note = clarified.as_ref().map(|c| c.note()).unwrap_or_default();
+                if principles.is_some() {
+                    clarified_note.push_str("（企画の原則を添える）");
+                }
                 let lanes = args
                     .lanes
                     .as_deref()
@@ -1423,25 +1483,26 @@ impl Service {
         // 子プロセスへの操作は中で `inner` を取るので、`inner` を持たずに行う。このあと閉じる記録に
         // 失敗すると判断待ちが開いたまま残るので、行ったものは覚えておき、もう一度の許可では閉じるだけに
         // する。
+        let requester = item
+            .permission
+            .as_ref()
+            .map(|p| CoordinatorId(p.request_id.clone()));
         if let Some(write) = write.filter(|w| !w.changes_track())
             && !lock(&self.inner).performed_dot_writes.contains(&id)
         {
-            let requester = item
-                .permission
-                .as_ref()
-                .map(|p| CoordinatorId(p.request_id.clone()));
             result = Some(self.process_dot_write(runtime, write, requester.as_ref())?);
             lock(&self.inner).performed_dot_writes.insert(id.clone());
         }
         let mut inner = lock(&self.inner);
         let now = self.clock.now();
-        let (mut events, moves) = match write.filter(|w| w.changes_track()) {
+        let (mut events, moves, records) = match write.filter(|w| w.changes_track()) {
             Some(write) => {
-                let (value, events, moves) = self.track_dot_write(&inner, write, now)?;
+                let (value, events, moves, records) =
+                    self.track_dot_write(&inner, write, requester.as_ref(), now)?;
                 result = Some(json!({ "track": value["track"]["id"] }));
-                (events, moves)
+                (events, moves, records)
             }
-            None => (Vec::new(), Vec::new()),
+            None => (Vec::new(), Vec::new(), Vec::new()),
         };
         item.status = AttentionStatus::Answered;
         item.answer = Some(request.answer.clone());
@@ -1459,13 +1520,17 @@ impl Service {
         });
         let events = batch(&inner, now, events)?;
         let count = events.len();
-        let rev = inner.store.write(
+        let rev = inner.store.write_with_records(
             now,
             StoreWrite {
                 events,
                 moves,
                 response,
+
+                ..StoreWrite::default()
             },
+            &records,
+            None,
         )?;
         self.publish(&inner, rev, count)?;
         Ok((item, result))
@@ -1504,12 +1569,16 @@ impl Service {
 
     /// Track を作る・動かす書き込みから、記録する内容を作る。中身は Track の API と同じにする。
     /// 承認を待つ間に変わりうるので、対象があることと、動かす前の列はここでも確かめる。
+    ///
+    /// Track を作ったら、頼んだ dot（`requester`）を作った人として残す記録も返す（#319）。dot は採用の
+    /// 列へ上げられないので、採用の記録は出ない。
     fn track_dot_write(
         &self,
         inner: &Inner,
         write: &DotWrite,
+        requester: Option<&CoordinatorId>,
         now: Timestamp,
-    ) -> Result<(Value, Vec<DeckEvent>, Vec<BoardMove>), ApiError> {
+    ) -> Result<TrackDotWrite, ApiError> {
         let state = inner.store.state()?;
         let change = match write {
             DotWrite::CreateTrack {
@@ -1580,8 +1649,12 @@ impl Service {
                 return Err(internal("Track を変える書き込みではない"));
             }
         };
+        let records = match requester {
+            Some(dot) => change.records(&TrackActor::Dot(dot.clone()), None, now),
+            None => Vec::new(),
+        };
         let (track, events, moves) = self.track_records(change);
-        Ok((done(json!({ "track": track })), events, moves))
+        Ok((done(json!({ "track": track })), events, moves, records))
     }
 
     /// 子プロセスを操作する書き込みと、マージキューに入れる書き込みを行う。`runtime` のロックを持ったまま
@@ -1813,6 +1886,9 @@ impl Service {
         }
     }
 }
+
+/// `track_dot_write` が返すもの：応答、イベント、盤の移動、Track の記録（#319）。
+type TrackDotWrite = (Value, Vec<DeckEvent>, Vec<BoardMove>, Vec<TrackRecord>);
 
 #[cfg(test)]
 mod tests {

@@ -155,16 +155,16 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
         rev: Rev(100),
         generated_at: now,
         projects: vec![
-            project("plant-log", "植物観察ログ", Priority::P1),
+            project("plant-log", "植物観察ログ", Priority::P0),
             project("shelf-stock", "棚の在庫帳", Priority::P1),
             project("bike-care", "自転車の整備記録", Priority::P2),
             ProjectSummary {
                 active: false,
-                ..project("old-prototype", "古い試作", Priority::P3)
+                ..project("old-prototype", "古い試作", Priority::P4)
             },
         ],
         works: vec![
-            card(21, "地図に観察場所を出す", Column::Idea, Priority::P3, None),
+            card(21, "地図に観察場所を出す", Column::Idea, Priority::P0, None),
             card(
                 11,
                 "種の名前を入力補完する",

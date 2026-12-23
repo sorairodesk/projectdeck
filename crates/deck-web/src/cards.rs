@@ -8,8 +8,9 @@ use deck_api::{
     AttentionItem, BindingTarget, CardTone, Column, Coordinator, FetchState, GitHubItem,
     IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview, PrReviewId,
     PrReviewState, PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef,
-    RestartHandling, SessionId, SessionRole, SessionState, SourceKind, StateSnapshot, Timestamp,
-    TrackCard, TrackItem, WorkRef, percent_encode, project_hue,
+    RestartHandling, SessionId, SessionRole, SessionState, SourceKind, StateSnapshot, Tag,
+    Timestamp, TrackActor, TrackCard, TrackItem, TrackProvenance, WeeklyTimeUse, WorkRef,
+    percent_encode, project_hue,
 };
 
 use crate::kind::kind_labels;
@@ -112,8 +113,14 @@ pub struct BoardCard {
     pub title: String,
     pub column: Column,
     pub priority: Option<Priority>,
-    /// 出すタグ（3つまで）。
+    /// 出すタグ（3つまで）。種類の `kind:` タグは札（`kind`）で出すので外してある。
     pub tags: Vec<String>,
+    /// 仕事の種類（#247、[`TRACK_KINDS`] の値）。付いていなければ `None`。
+    pub kind: Option<&'static str>,
+    /// Track のタグすべて。作業の詳細で種類を選び直すとき、ほかのタグを残して送るのに使う。
+    pub track_tags: Vec<Tag>,
+    /// 振り分けの提案（#247 の④）に使う種類（[`work_kind`]：Track のタグ、なければつないだ Issue のラベル）。
+    pub work_kind: Option<&'static str>,
     /// つないだ最初の Issue。Issue のない Track は `None`。
     pub issue: Option<IssueEntry>,
     /// つないだ PR。なければ `None`。
@@ -297,7 +304,9 @@ pub struct LaneEntry {
     pub fixed: Vec<String>,
     /// 区画の見込み（つないだ Issue の `area:` ラベル）。確定にある名前は除く。
     pub planned: Vec<String>,
-    /// 区画が重なる採用済みの Track。
+    /// 区画が重なり、今ぶつかりうる Track（作業中と Preview の、まだ develop に入っていないもの）。
+    /// サービスは Todo どうしも数えるが、Todo は始めるときに区画のロックで順番になるので、ここでは除く
+    /// （[`collides_now`]）。カードには件数だけを出し、一覧は作業の詳細で出す。
     pub overlaps: Vec<LaneOverlap>,
     /// 重なりがなく、採用しても並列に走れる見込みか。見込みのある Idea・Todo のカードだけ。
     pub parallel: bool,
@@ -311,10 +320,24 @@ pub struct LaneOverlap {
     pub lanes: Vec<String>,
 }
 
-/// カードの区画の欄。見込みも重なりもなければ `None`。
-fn lane_entry(card: &TrackCard) -> Option<LaneEntry> {
+/// 区画が重なる相手が、今ぶつかりうるか。作業中（WIP）と Preview（マージ待ち）だけを数える。
+/// Todo・Idea どうしはまだ走っておらず、Done は develop に入っている。見つからない Track も数えない。
+fn collides_now(snapshot: &StateSnapshot, track: &deck_api::TrackId) -> bool {
+    snapshot.tracks.iter().any(|other| {
+        &other.track.id == track
+            && matches!(other.track.column, Column::InProgress | Column::Preview)
+    })
+}
+
+/// カードの区画の欄。見込みも、今ぶつかりうる重なりもなければ `None`。
+fn lane_entry(snapshot: &StateSnapshot, card: &TrackCard) -> Option<LaneEntry> {
     let display = &card.display;
-    if display.planned_lanes.is_empty() && display.lane_overlaps.is_empty() {
+    let colliding = display
+        .lane_overlaps
+        .iter()
+        .filter(|o| collides_now(snapshot, &o.track))
+        .collect::<Vec<_>>();
+    if display.planned_lanes.is_empty() && colliding.is_empty() {
         return None;
     }
     let fixed = card.track.lanes.clone();
@@ -324,9 +347,8 @@ fn lane_entry(card: &TrackCard) -> Option<LaneEntry> {
         .filter(|lane| !fixed.contains(lane))
         .cloned()
         .collect::<Vec<_>>();
-    let overlaps = display
-        .lane_overlaps
-        .iter()
+    let overlaps = colliding
+        .into_iter()
         .map(|o| LaneOverlap {
             title: o.title.clone(),
             lanes: o.lanes.clone(),
@@ -412,13 +434,13 @@ pub struct CardSessions {
     pub restart: Option<RestartHandling>,
 }
 
-/// 列の表示名。In progress は「WIP」、Preview は「Review」と出す（API の値は変えない）。
+/// 列の表示名。In progress は「WIP」と出す（API の値は変えない）。
 pub fn column_label(column: Column) -> &'static str {
     match column {
         Column::Idea => "Idea",
         Column::Todo => "Todo",
         Column::InProgress => "WIP",
-        Column::Preview => "Review",
+        Column::Preview => "Preview",
         Column::Done => "Done",
     }
 }
@@ -445,6 +467,30 @@ pub fn column_class(column: Column) -> &'static str {
     }
 }
 
+/// 列の段階の色を選ぶ CSS のクラスの名前。上面の進捗バーに使う。`col-*` は枠の色（`--tone`）も
+/// 決めるので、カードの面にはこちらの専用の名前を使う。
+pub fn column_stage_class(column: Column) -> &'static str {
+    match column {
+        Column::Idea => "stage-idea",
+        Column::Todo => "stage-todo",
+        Column::InProgress => "stage-wip",
+        Column::Preview => "stage-preview",
+        Column::Done => "stage-done",
+    }
+}
+
+/// 列の進みの割合（0〜100）。上面の進捗バーが左から満たす長さ。段階の位置だけを表し、作業量
+/// ではない（Idea 10・Todo 30・WIP 55・Preview 85・Done 100）。
+pub fn column_progress(column: Column) -> u8 {
+    match column {
+        Column::Idea => 10,
+        Column::Todo => 30,
+        Column::InProgress => 55,
+        Column::Preview => 85,
+        Column::Done => 100,
+    }
+}
+
 /// タグの色を選ぶ CSS のクラスの名前。API はラベルの色を持たないので、deck-ui と同じく名前から選ぶ
 /// （`needs:` は黄、`priority:` は赤、ほかは文字のバイトの和で4色から）。
 pub fn tag_class(name: &str) -> &'static str {
@@ -458,12 +504,315 @@ pub fn tag_class(name: &str) -> &'static str {
     ["tag tag-0", "tag tag-1", "tag tag-2", "tag tag-3"][sum % 4]
 }
 
-pub fn priority_label(priority: Priority) -> &'static str {
-    match priority {
-        Priority::P1 => "P1",
-        Priority::P2 => "P2",
-        Priority::P3 => "P3",
+/// カードの面に出す札（1つ）。面には区画（`area:`）を出し、状態管理の札は出さない。
+/// `area:` がなければ、状態管理の札以外の最初の札を出す。どれもなければ `None`。
+pub fn face_tag(tags: &[String]) -> Option<&str> {
+    tags.iter()
+        .find(|tag| tag.starts_with("area:"))
+        .map(String::as_str)
+        .or_else(|| {
+            tags.iter()
+                .find(|tag| !is_state_tag(tag))
+                .map(String::as_str)
+        })
+}
+
+/// 状態管理の札（進捗バーと色で示すので、カードの面には出さない）。
+fn is_state_tag(tag: &str) -> bool {
+    [
+        "design:",
+        "design-review:",
+        "impl:",
+        "impl-review:",
+        "triage:",
+        "user-review:",
+        "needs:",
+        "kanban:",
+        "priority:",
+        "kind:",
+    ]
+    .iter()
+    .any(|prefix| tag.starts_with(prefix))
+}
+
+/// Track の仕事の種類（#247）。bot が Track に付けるタグ `kind:<種類>` の値と、画面に出す名前。
+/// 並びは作業の詳細で選ぶ欄の順。サービスの `run_outcomes::TASK_KINDS` と同じ5つ。
+pub const TRACK_KINDS: [(&str, &str); 5] = [
+    ("implement", "実装"),
+    ("research", "調査"),
+    ("review", "レビュー"),
+    ("optimize", "最適化"),
+    ("docs", "文書"),
+];
+
+/// 仕事の種類のタグの頭。サービスと同じく大文字と小文字は区別しない。
+const TRACK_KIND_PREFIX: &str = "kind:";
+
+/// タグが知っている種類の `kind:` タグなら、その種類の値（[`TRACK_KINDS`] の書き方）。
+/// 知らない値の `kind:` タグはふつうのタグとして扱う（隠さずにそのまま出す）。
+fn known_kind_tag(tag: &str) -> Option<&'static str> {
+    let head = tag.get(..TRACK_KIND_PREFIX.len())?;
+    if !head.eq_ignore_ascii_case(TRACK_KIND_PREFIX) {
+        return None;
     }
+    let value = tag[TRACK_KIND_PREFIX.len()..].trim();
+    TRACK_KINDS
+        .iter()
+        .map(|(known, _)| *known)
+        .find(|known| known.eq_ignore_ascii_case(value))
+}
+
+/// Track の仕事の種類。タグのうち最初に見つかった、知っている種類の `kind:` タグから取る。
+/// 付いていなければ `None`（題や本文から推し量っては付けない）。
+pub fn track_kind(tags: &[Tag]) -> Option<&'static str> {
+    tags.iter().find_map(|tag| known_kind_tag(&tag.0))
+}
+
+/// カードと作業の詳細に出す種類の札の文言。「種類：実装」、付いていなければ「種類なし」。
+pub fn track_kind_label(kind: Option<&str>) -> String {
+    let name = kind.and_then(|kind| {
+        TRACK_KINDS
+            .iter()
+            .find(|(value, _)| *value == kind)
+            .map(|(_, name)| *name)
+    });
+    match name {
+        Some(name) => format!("種類：{name}"),
+        None => "種類なし".to_owned(),
+    }
+}
+
+/// 生のタグの一覧から、種類の札で出す `kind:` タグを外す（api の `visible_tags` が外すまでの間、
+/// Web の側で外す）。
+pub fn without_kind_tags(tags: impl IntoIterator<Item = String>) -> Vec<String> {
+    tags.into_iter()
+        .filter(|tag| known_kind_tag(tag).is_none())
+        .collect()
+}
+
+/// 種類を選び直したあとの Track のタグ。知っている種類の `kind:` タグを外して、選んだ種類のタグを
+/// 1つだけ入れる（前の種類のタグがあった位置に。なければ最後に）。ほかのタグは順も含めてそのまま。
+/// `None` なら種類のタグを外すだけ。
+pub fn with_track_kind(tags: &[Tag], kind: Option<&str>) -> Vec<Tag> {
+    let at = tags.iter().position(|tag| known_kind_tag(&tag.0).is_some());
+    let mut next: Vec<Tag> = tags
+        .iter()
+        .filter(|tag| known_kind_tag(&tag.0).is_none())
+        .cloned()
+        .collect();
+    if let Some(kind) = kind {
+        let tag = Tag(format!("{TRACK_KIND_PREFIX}{kind}"));
+        // 前の種類のタグより前にあった、外していないタグの数が入れる位置。
+        let index = at.map_or(next.len(), |at| {
+            tags[..at]
+                .iter()
+                .filter(|tag| known_kind_tag(&tag.0).is_none())
+                .count()
+        });
+        next.insert(index, tag);
+    }
+    next
+}
+
+/// 狭い画面の列の切り替え（タブ）で、キーを押したとき焦点を移す先のタブの位置（#706）。
+/// WAI-ARIA のタブの型（<https://www.w3.org/WAI/ARIA/apg/patterns/tabs/>）のとおり、→・← で隣へ
+/// （端では反対の端へ）、Home・End で最初・最後へ。ほかのキーとタブのない組は `None`。
+pub fn tab_key_target(key: &str, at: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let at = at.min(len - 1);
+    match key {
+        "ArrowRight" => Some((at + 1) % len),
+        "ArrowLeft" => Some((at + len - 1) % len),
+        "Home" => Some(0),
+        "End" => Some(len - 1),
+        _ => None,
+    }
+}
+
+/// Track の出所（#319）を取る口のパス（`GET /v2/track-provenance?track=…`）。
+pub fn track_provenance_path(track: &str) -> String {
+    format!(
+        "{}?track={}",
+        deck_api::TRACK_PROVENANCE_PATH,
+        percent_encode(track)
+    )
+}
+
+/// Track を作った・採用したのがだれかの名前（#319）。
+pub fn track_actor_label(actor: &TrackActor) -> String {
+    match actor {
+        TrackActor::User => "利用者".to_owned(),
+        TrackActor::Dot(_) => "統括の bot".to_owned(),
+        TrackActor::Duet => "Duet".to_owned(),
+        TrackActor::Gateway(name) => format!("窓口の {name}"),
+        TrackActor::Imported => "GitHub の Issue から取り込み".to_owned(),
+    }
+}
+
+/// 作業の詳細の「出どころ」の行（#319）。作った人と、採用の記録を古い順に。時刻は [`clock`] の書き方。
+pub fn track_provenance_lines(
+    provenance: &TrackProvenance,
+    now: Timestamp,
+    offset: i64,
+) -> Vec<String> {
+    let when = |at: Option<Timestamp>| at.map(|at| format!("（{}）", clock(at, now, offset)));
+    let mut lines = vec![format!(
+        "作った：{}{}",
+        track_actor_label(&provenance.created_by),
+        when(provenance.created_at).unwrap_or_default()
+    )];
+    if provenance.adoptions.is_empty() {
+        lines.push("採用：まだ".to_owned());
+    }
+    for adoption in &provenance.adoptions {
+        let mut line = format!(
+            "採用：{}{}",
+            track_actor_label(&adoption.by),
+            when(Some(adoption.at)).unwrap_or_default()
+        );
+        if let Some(approval) = &adoption.approval {
+            line.push_str(&format!("・承認：{approval}"));
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// 企画の Track ごとの時間の使い方を取る口のパス（`GET /v2/time-use?project=…`、#254）。期間は
+/// api の既定（直近 [`deck_api::TIME_USE_DAYS`] 日）のまま。
+pub fn time_use_path(project: &str) -> String {
+    format!(
+        "{}?project={}",
+        deck_api::TIME_USE_PATH,
+        percent_encode(project)
+    )
+}
+
+/// 時間の使い方の行から、その Track の行を選ぶ。
+pub fn track_time_use<'a>(rows: &'a [WeeklyTimeUse], track: &str) -> Option<&'a WeeklyTimeUse> {
+    rows.iter().find(|row| row.track.0 == track)
+}
+
+/// 作業の詳細に出す、その Track の時間の使い方の1行（#254）。「着手待ち 5時間0分・作業中 40分・
+/// 判断待ち 3時間0分・開いた判断待ち 2 件」。0 の項目は省き、全部 0 なら `None`（欄ごと出さない）。
+/// 時間の書き方は週の振り返りと同じ（[`crate::weekly_review::time_span`]）。
+pub fn track_time_use_line(row: &WeeklyTimeUse) -> Option<String> {
+    let mut parts: Vec<String> = [
+        ("着手待ち", row.todo_secs),
+        ("作業中", row.in_progress_secs),
+        ("Preview", row.preview_secs),
+        ("止まり", row.blocked_secs),
+        ("判断待ち", row.waiting_secs),
+    ]
+    .into_iter()
+    .filter(|(_, secs)| *secs > 0)
+    .map(|(label, secs)| format!("{label} {}", crate::weekly_review::time_span(secs)))
+    .collect();
+    if row.attention_opened > 0 {
+        parts.push(format!("開いた判断待ち {} 件", row.attention_opened));
+    }
+    (!parts.is_empty()).then(|| parts.join("・"))
+}
+
+/// 振り分けの提案（#247 の④）に使う、Track の仕事の種類。Track のタグ `kind:` が先で、なければつないだ
+/// Issue のラベル `kind:`（つないだ順）。サービスの実績の数え方（`run_outcomes::kind_of`）と同じ決まりで、
+/// 5つの種類のどれでもなければ `None`（分からない）。
+pub fn work_kind(snapshot: &StateSnapshot, track: &deck_api::Track) -> Option<&'static str> {
+    track_kind(&track.tags).or_else(|| {
+        track.links.iter().find_map(|link| {
+            let TrackItem::Issue(item) = &link.item else {
+                return None;
+            };
+            snapshot
+                .works
+                .iter()
+                .find(|w| &GitHubItem::new(w.work.repo.clone(), w.work.issue) == item)
+                .and_then(|w| track_kind(&w.tags))
+        })
+    })
+}
+
+/// 振り分けの提案を取る口のパス（`GET /v2/model-suggestion?kind=…&project=…`）。企画を省けば全部の企画。
+pub fn model_suggestion_path(kind: &str, project: Option<&str>) -> String {
+    let mut path = format!(
+        "{}?kind={}",
+        deck_api::MODEL_SUGGESTION_PATH,
+        percent_encode(kind)
+    );
+    if let Some(project) = project {
+        path.push_str("&project=");
+        path.push_str(&percent_encode(project));
+    }
+    path
+}
+
+/// 提案の実行役の名前（「sonnet（claude_code・high）」）。実行役と推論の強さは分かるものだけ添える。
+fn suggested_name(executor: &deck_api::SuggestedExecutor) -> String {
+    let extra: Vec<&str> = [
+        executor.executor.as_deref(),
+        executor.effort.map(deck_api::Effort::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if extra.is_empty() {
+        executor.model.clone()
+    } else {
+        format!("{}（{}）", executor.model, extra.join("・"))
+    }
+}
+
+/// 提案の根拠の数（「12 件中 9 件採用・費用の中央値 $0.42」）。
+fn suggested_basis(executor: &deck_api::SuggestedExecutor) -> String {
+    format!(
+        "{} 件中 {} 件採用・費用の中央値 {}",
+        executor.runs,
+        executor.adopted,
+        crate::claude_usage::usd(executor.median_cost_micro_usd)
+    )
+}
+
+/// モデルの欄に出す振り分けの提案の文（#247 の④）。`all_projects` は企画の実績で提案がなく、全部の
+/// 企画で聞き直した答えか。提案がなければ「件数が足りないので提案なし」。応答の注記も最後に添える。
+pub fn model_suggestion_lines(
+    suggestion: &deck_api::ModelSuggestion,
+    all_projects: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !suggestion.recording {
+        lines.push("実績の台帳を今は記録していない（読めないファイルがある）ので、実績が足りないことがある".to_owned());
+    }
+    match &suggestion.pick {
+        Some(pick) => {
+            let scope = if all_projects {
+                "（全部の企画の実績から）"
+            } else {
+                ""
+            };
+            lines.push(format!("提案：{}{scope}", suggested_name(pick)));
+            lines.push(format!("根拠：{}", suggested_basis(pick)));
+        }
+        None => lines.push("件数が足りないので提案なし".to_owned()),
+    }
+    if let Some(explore) = &suggestion.explore {
+        lines.push(format!(
+            "試す候補：{}・{}",
+            suggested_name(explore),
+            suggested_basis(explore)
+        ));
+    }
+    let note = suggestion.note.trim();
+    if !note.is_empty() {
+        lines.push(note.to_owned());
+    }
+    lines
+}
+
+/// #775 で決めた表示名（0 最優先〜4 保留）。
+pub fn priority_label(priority: Priority) -> &'static str {
+    priority.label()
 }
 
 /// 企画のアイコンの画像の URL（版つき）。アイコンがなければ `None`。
@@ -680,7 +1029,7 @@ pub const ALL_COLUMNS: [Column; 5] = [
     Column::Done,
 ];
 
-/// 下の層の列の並び。案C のとおり Todo・WIP・Review を出し、Idea と Done は `show_more` のときだけ足す。
+/// 下の層の列の並び。案C のとおり Todo・WIP・Preview を出し、Idea と Done は `show_more` のときだけ足す。
 pub fn board_columns(show_more: bool) -> Vec<Column> {
     if show_more {
         ALL_COLUMNS.to_vec()
@@ -726,7 +1075,10 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
         title: card.track.title.clone(),
         column: card.track.column,
         priority: card.track.priority,
-        tags: card.display.tags.clone(),
+        tags: without_kind_tags(card.display.tags.iter().cloned()),
+        kind: track_kind(&card.track.tags),
+        track_tags: card.track.tags.clone(),
+        work_kind: work_kind(snapshot, &card.track),
         issue: card.display.issue.as_ref().map(|issue| IssueEntry {
             number: issue.number.0,
             href: issue
@@ -781,7 +1133,7 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
                 .unwrap_or_default(),
         },
         model: card.track.model.clone(),
-        lanes: lane_entry(card),
+        lanes: lane_entry(snapshot, card),
         proposed_by: card.display.proposed_by.clone(),
         idea: card
             .display
@@ -1806,6 +2158,239 @@ mod tests {
     }
 
     #[test]
+    fn tab_keys_move_round_the_column_switch() {
+        assert_eq!(tab_key_target("ArrowRight", 0, 3), Some(1));
+        // 端では反対の端へ。
+        assert_eq!(tab_key_target("ArrowRight", 2, 3), Some(0));
+        assert_eq!(tab_key_target("ArrowLeft", 0, 3), Some(2));
+        assert_eq!(tab_key_target("Home", 2, 5), Some(0));
+        assert_eq!(tab_key_target("End", 0, 5), Some(4));
+        // ほかのキーは焦点を動かさない（Enter・Space は押した列を出す）。
+        assert_eq!(tab_key_target("Enter", 1, 3), None);
+        assert_eq!(tab_key_target("ArrowRight", 0, 0), None);
+    }
+
+    #[test]
+    fn provenance_lines_name_the_maker_and_each_adoption() {
+        use deck_api::{CoordinatorId, TrackAdoption};
+        let made = Timestamp::from_unix_secs(at().unix_secs() - 3600).unwrap();
+        let mut provenance = TrackProvenance {
+            track: TrackId("t".into()),
+            created_by: TrackActor::Gateway("Muse".into()),
+            created_at: Some(made),
+            adoptions: vec![],
+        };
+        let lines = |p: &TrackProvenance| track_provenance_lines(p, at(), 0);
+        assert_eq!(
+            lines(&provenance),
+            [
+                format!("作った：窓口の Muse（{}）", clock(made, at(), 0)),
+                "採用：まだ".to_owned()
+            ]
+        );
+        provenance.created_by = TrackActor::Imported;
+        provenance.created_at = None;
+        provenance.adoptions = vec![
+            TrackAdoption {
+                at: at(),
+                by: TrackActor::Dot(CoordinatorId("c".into())),
+                approval: Some("チャットで 12/14 11:38 に指示".into()),
+            },
+            TrackAdoption {
+                at: at(),
+                by: TrackActor::User,
+                approval: None,
+            },
+        ];
+        let now = clock(at(), at(), 0);
+        assert_eq!(
+            lines(&provenance),
+            [
+                "作った：GitHub の Issue から取り込み".to_owned(),
+                format!("採用：統括の bot（{now}）・承認：チャットで 12/14 11:38 に指示"),
+                format!("採用：利用者（{now}）"),
+            ]
+        );
+        assert_eq!(track_actor_label(&TrackActor::Duet), "Duet");
+        assert_eq!(
+            track_provenance_path("a b"),
+            "/v2/track-provenance?track=a%20b"
+        );
+    }
+
+    #[test]
+    fn time_use_line_picks_the_track_and_skips_zeros() {
+        let row = |track: &str| WeeklyTimeUse {
+            track: TrackId(track.into()),
+            project: ProjectId("p".into()),
+            title: Some("題".into()),
+            todo_secs: 0,
+            in_progress_secs: 0,
+            preview_secs: 0,
+            blocked_secs: 0,
+            waiting_secs: 0,
+            attention_opened: 0,
+        };
+        let mut busy = row("t");
+        busy.todo_secs = 5 * 3600;
+        busy.in_progress_secs = 40 * 60;
+        busy.waiting_secs = 3 * 3600;
+        busy.attention_opened = 2;
+        let rows = vec![row("other"), busy];
+        let picked = track_time_use(&rows, "t").unwrap();
+        assert_eq!(
+            track_time_use_line(picked).as_deref(),
+            Some("着手待ち 5時間0分・作業中 40分・判断待ち 3時間0分・開いた判断待ち 2 件")
+        );
+        // 全部 0 の行と、行のない Track は欄ごと出さない。
+        assert_eq!(
+            track_time_use_line(track_time_use(&rows, "other").unwrap()),
+            None
+        );
+        assert!(track_time_use(&rows, "none").is_none());
+        let mut stuck = row("s");
+        stuck.preview_secs = 2 * 86_400 + 3600;
+        stuck.blocked_secs = 30;
+        assert_eq!(
+            track_time_use_line(&stuck).as_deref(),
+            Some("Preview 2日1時間・止まり 30秒")
+        );
+        assert_eq!(time_use_path("a b"), "/v2/time-use?project=a%20b");
+    }
+
+    #[test]
+    fn work_kind_prefers_the_track_tag_then_the_linked_issue() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let mut card = track("t", "p", Column::Todo, vec![TrackItem::Issue(item(1))]);
+        let mut issue = work("p", 1, "Issue", Column::Todo);
+        issue.tags = tags(&["kind:docs"]);
+        state.works = vec![issue];
+        assert_eq!(work_kind(&state, &card.track), Some("docs"));
+        card.track.tags = tags(&["kind:review"]);
+        assert_eq!(work_kind(&state, &card.track), Some("review"));
+        // 5つのどれでもなければ分からない。
+        card.track.tags = tags(&["kind:design"]);
+        state.works[0].tags = tags(&["ui"]);
+        assert_eq!(work_kind(&state, &card.track), None);
+        assert_eq!(
+            model_suggestion_path("docs", Some("a b")),
+            "/v2/model-suggestion?kind=docs&project=a%20b"
+        );
+        assert_eq!(
+            model_suggestion_path("docs", None),
+            "/v2/model-suggestion?kind=docs"
+        );
+    }
+
+    #[test]
+    fn model_suggestion_lines_give_the_pick_and_its_basis() {
+        use deck_api::{Effort, ModelSuggestion, SuggestedExecutor};
+        let executor = |model: &str, runs, adopted| SuggestedExecutor {
+            executor: Some("claude_code".into()),
+            model: model.into(),
+            effort: Some(Effort::High),
+            runs,
+            adopted,
+            adoption_permille: 700,
+            low_permille: 500,
+            high_permille: 850,
+            median_cost_micro_usd: 420_000,
+            evidence: String::new(),
+        };
+        let mut suggestion = ModelSuggestion {
+            kind: "implement".into(),
+            project: None,
+            recording: true,
+            pick: Some(executor("sonnet", 12, 9)),
+            explore: Some(SuggestedExecutor {
+                executor: None,
+                effort: None,
+                ..executor("opus", 6, 5)
+            }),
+            note: "Track と企画の設定のモデルが優先する".into(),
+        };
+        assert_eq!(
+            model_suggestion_lines(&suggestion, true),
+            [
+                "提案：sonnet（claude_code・high）（全部の企画の実績から）",
+                "根拠：12 件中 9 件採用・費用の中央値 $0.42",
+                "試す候補：opus・6 件中 5 件採用・費用の中央値 $0.42",
+                "Track と企画の設定のモデルが優先する",
+            ]
+        );
+        suggestion.pick = None;
+        suggestion.explore = None;
+        suggestion.recording = false;
+        suggestion.note = String::new();
+        let lines = model_suggestion_lines(&suggestion, false);
+        assert!(lines[0].starts_with("実績の台帳を今は記録していない"));
+        assert_eq!(lines[1], "件数が足りないので提案なし");
+        assert_eq!(lines.len(), 2);
+    }
+
+    fn tags(names: &[&str]) -> Vec<Tag> {
+        names.iter().map(|name| Tag((*name).into())).collect()
+    }
+
+    #[test]
+    fn track_kind_reads_only_known_kind_tags() {
+        assert_eq!(track_kind(&tags(&["ui", "kind:review"])), Some("review"));
+        // サービスと同じく、頭と値の大文字と小文字、値の前後の空白は区別しない。
+        assert_eq!(track_kind(&tags(&["KIND: Docs "])), Some("docs"));
+        // 知らない値と、種類のタグのない Track は種類なし。言葉から推し量っては付けない。
+        assert_eq!(track_kind(&tags(&["kind:design", "調査"])), None);
+        assert_eq!(track_kind(&tags(&[])), None);
+        // 頭の途中に日本語があっても落ちない。
+        assert_eq!(track_kind(&tags(&["種類:実装"])), None);
+    }
+
+    #[test]
+    fn track_kind_label_names_the_kind_or_none() {
+        assert_eq!(track_kind_label(Some("implement")), "種類：実装");
+        assert_eq!(track_kind_label(Some("optimize")), "種類：最適化");
+        assert_eq!(track_kind_label(None), "種類なし");
+        assert_eq!(track_kind_label(Some("design")), "種類なし");
+    }
+
+    #[test]
+    fn with_track_kind_swaps_exactly_one_kind_tag() {
+        let current = tags(&["ui", "kind:implement", "lane:web", "Kind:docs"]);
+        // 前の種類のタグの位置に1つだけ入り、ほかのタグは順もそのまま。
+        assert_eq!(
+            with_track_kind(&current, Some("review")),
+            tags(&["ui", "kind:review", "lane:web"])
+        );
+        // 種類のタグがなければ最後に入る。
+        assert_eq!(
+            with_track_kind(&tags(&["ui"]), Some("research")),
+            tags(&["ui", "kind:research"])
+        );
+        // 種類なしを選ぶと外すだけ。知らない値の kind: タグは触らない。
+        assert_eq!(
+            with_track_kind(&tags(&["kind:design", "kind:docs", "ui"]), None),
+            tags(&["kind:design", "ui"])
+        );
+    }
+
+    #[test]
+    fn board_card_shows_the_kind_as_a_badge_not_a_raw_tag() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let mut card = track("t", "p", Column::Todo, vec![]);
+        card.track.tags = tags(&["ui", "kind:research"]);
+        card.display.tags = vec!["ui".into(), "kind:research".into()];
+        state.tracks = vec![card];
+        let shown = &board_cards(&state, "p", Column::Todo, at(), true)[0];
+        assert_eq!(shown.kind, Some("research"));
+        assert_eq!(shown.tags, ["ui"]);
+        assert_eq!(shown.track_tags, tags(&["ui", "kind:research"]));
+        state.tracks[0].track.tags = tags(&["ui"]);
+        assert_eq!(
+            board_cards(&state, "p", Column::Todo, at(), true)[0].kind,
+            None
+        );
+    }
+
+    #[test]
     fn board_card_marks_an_agent_proposal() {
         let mut state = snapshot(vec![], vec![], vec![]);
         state.tracks = vec![track("t", "p", Column::Idea, vec![])];
@@ -1938,6 +2523,44 @@ mod tests {
     }
 
     #[test]
+    fn only_running_or_unmerged_tracks_count_as_overlaps() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let overlap = |id: &str| deck_api::CardLaneOverlap {
+            track: TrackId(id.into()),
+            title: format!("Track {id}"),
+            lanes: vec!["api".into()],
+        };
+        let mut card = track("t", "p", Column::Todo, vec![]);
+        card.display.lane_overlaps = ["todo", "wip", "preview", "done", "gone"]
+            .into_iter()
+            .map(overlap)
+            .collect();
+        state.tracks = vec![
+            card,
+            track("todo", "p", Column::Todo, vec![]),
+            track("wip", "p", Column::InProgress, vec![]),
+            track("preview", "p", Column::Preview, vec![]),
+            track("done", "p", Column::Done, vec![]),
+        ];
+        let lanes = board_cards(&state, "p", Column::Todo, at(), true)[0]
+            .lanes
+            .clone()
+            .unwrap();
+        let titles = lanes
+            .overlaps
+            .iter()
+            .map(|o| o.title.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(titles, ["Track wip", "Track preview"]);
+        // Todo どうしの重なりだけなら、区画の欄は出さない。
+        state.tracks[0].display.lane_overlaps = vec![overlap("todo")];
+        assert_eq!(
+            board_cards(&state, "p", Column::Todo, at(), true)[0].lanes,
+            None
+        );
+    }
+
+    #[test]
     fn board_card_tells_planned_lanes_from_fixed_ones() {
         let mut state = snapshot(vec![], vec![], vec![]);
         state.tracks = vec![track("t", "p", Column::Idea, vec![])];
@@ -1963,6 +2586,9 @@ mod tests {
             title: "別の作業".into(),
             lanes: vec!["api".into()],
         }];
+        state
+            .tracks
+            .push(track("u", "p", Column::InProgress, vec![]));
         let lanes = board_cards(&state, "p", Column::Idea, at(), true)[0]
             .lanes
             .clone()
@@ -1977,6 +2603,7 @@ mod tests {
             }]
         );
         assert!(!lanes.parallel);
+        state.tracks.pop();
         // 作業中のカードは重なりがなくても「並列に走れる見込み」は出さない。
         state.tracks[0].display.lane_overlaps = vec![];
         state.tracks[0].track.column = Column::InProgress;
@@ -2301,8 +2928,15 @@ mod tests {
     #[test]
     fn labels_match_deck_ui() {
         assert_eq!(column_label(Column::InProgress), "WIP");
-        assert_eq!(column_label(Column::Preview), "Review");
+        assert_eq!(column_label(Column::Preview), "Preview");
         assert_eq!(column_class(Column::InProgress), "col-wip");
+        assert_eq!(column_stage_class(Column::Todo), "stage-todo");
+        assert_eq!(column_stage_class(Column::Preview), "stage-preview");
+        assert_eq!(column_progress(Column::Idea), 10);
+        assert_eq!(column_progress(Column::Todo), 30);
+        assert_eq!(column_progress(Column::InProgress), 55);
+        assert_eq!(column_progress(Column::Preview), 85);
+        assert_eq!(column_progress(Column::Done), 100);
         assert_eq!(
             board_columns(false),
             [Column::Todo, Column::InProgress, Column::Preview]
@@ -2320,6 +2954,49 @@ mod tests {
         // "Rust" のバイトの和は 82+117+115+116=430、430 % 4 = 2。
         assert_eq!(tag_class("Rust"), "tag tag-2");
         assert_eq!(tag_class(""), "tag tag-0");
+    }
+
+    #[test]
+    fn priority_label_shows_the_names_decided_in_775() {
+        assert_eq!(priority_label(Priority::P0), "最優先");
+        assert_eq!(priority_label(Priority::P1), "急ぎ");
+        assert_eq!(priority_label(Priority::P2), "普通");
+        assert_eq!(priority_label(Priority::P3), "後でいい");
+        assert_eq!(priority_label(Priority::P4), "保留");
+    }
+
+    #[test]
+    fn face_tag_prefers_area_and_hides_state_tags() {
+        // 区画が先頭になくても、状態管理の札より区画を出す。
+        assert_eq!(
+            face_tag(&[
+                "design:done".to_owned(),
+                "area:deck-web".to_owned(),
+                "impl:wip".to_owned(),
+            ]),
+            Some("area:deck-web")
+        );
+        // 区画がなければ、状態管理の札以外の最初の札を出す。
+        assert_eq!(
+            face_tag(&["triage:candidate".to_owned(), "Rust".to_owned()]),
+            Some("Rust")
+        );
+        // 状態管理の札だけなら出さない。
+        assert_eq!(
+            face_tag(&[
+                "design:done".to_owned(),
+                "design-review:blocked".to_owned(),
+                "impl:wip".to_owned(),
+                "impl-review:pass".to_owned(),
+                "triage:accepted".to_owned(),
+                "user-review:done".to_owned(),
+                "needs:decision".to_owned(),
+                "kanban:wip".to_owned(),
+                "priority:1".to_owned(),
+            ]),
+            None
+        );
+        assert_eq!(face_tag(&[]), None);
     }
 
     fn coordinator(name: &str, scope: &[&str]) -> Coordinator {

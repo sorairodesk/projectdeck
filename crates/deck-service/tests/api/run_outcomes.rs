@@ -69,7 +69,12 @@ async fn a_settled_track_writes_one_line_per_work_session_and_a_reopen_is_kept()
     let mut request = start_request(SessionRole::Work, "w1");
     request.target = BindingTarget::Track(track.clone());
     let work: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
-    let session = work.session.id;
+    let session = work.session.id.clone();
+    let launched_at = work.launches.last().unwrap().at;
+    // CLI が `init` で知らせた版は、セッションの記録に入る（#225 の③）。
+    let mut told = work.session.clone();
+    told.cli_version = Some("2.1.40".into());
+    h.emit(vec![DeckEvent::SessionUpdated(told)]);
     // Track に紐づかない作業セッションは数えない。
     let other = h.start(SessionRole::Work, "w2").await.session.id;
     h.emit(vec![
@@ -115,6 +120,14 @@ async fn a_settled_track_writes_one_line_per_work_session_and_a_reopen_is_kept()
     assert_eq!(run["merged_prs"], 1);
     assert_eq!(run["executor"], "claude_code");
     assert_eq!(run["launches"], 1);
+    // 要求にも Track にも企画にもモデルがなかったので、役割の既定で決まった（#613）。
+    assert_eq!(run["model_source"], "role_default");
+    // 行から Track の起動の記録を辿れるよう、最後の起動の時刻と CLI の版を残す（#225 の③）。
+    assert_eq!(
+        run["launched_at"],
+        serde_json::to_value(launched_at).unwrap()
+    );
+    assert_eq!(run["harness_version"], "2.1.40");
     assert!(run["settings_hash"].as_str().is_some_and(|h| h.len() == 16));
     assert_eq!(run["cost_micro_usd"], 750_000);
     assert_eq!(run["turns"], 2);
@@ -140,6 +153,32 @@ async fn a_settled_track_writes_one_line_per_work_session_and_a_reopen_is_kept()
     assert_eq!(reopened.last().unwrap()["track"], track.0.as_str());
     move_to(&h, &track, Column::Done, "m3").await;
     assert_eq!(of_type(&lines(&h), "run").len(), 2);
+
+    // 実績表では、同じ（Track, セッション）は1件で、戻されたあとの採用は差し戻し。
+    let report = h
+        .service
+        .run_outcome_tally(&RunTallyQuery::default())
+        .unwrap();
+    assert!(report.recording);
+    let rows = report.rows;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row.kind, "implement");
+    assert_eq!(row.executor.as_deref(), Some("claude_code"));
+    assert_eq!((row.runs, row.adopted, row.reverted), (1, 0, 1));
+    assert_eq!(row.median_cost_micro_usd, 750_000);
+    assert!(row.thin);
+    let elsewhere = RunTallyQuery {
+        project: Some(ProjectId("other".into())),
+        ..RunTallyQuery::default()
+    };
+    assert!(
+        h.service
+            .run_outcome_tally(&elsewhere)
+            .unwrap()
+            .rows
+            .is_empty()
+    );
 }
 
 #[tokio::test]

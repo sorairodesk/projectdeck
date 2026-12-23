@@ -355,6 +355,14 @@ impl Service {
         let state = lock(&self.inner).store.state()?;
         // 判断待ちが多い企画は、始めずに待つ（下回ったら次の回に始める）。
         let held = super::todo_notice::attention_held(&state);
+        // ハーネスを読めない判断待ちのうち、もう当てはまらないものを閉じる（#296）。
+        if let Err(error) = self.settle_harness_asks(&state) {
+            eprintln!("deck-service: ハーネスを読めない判断待ちを見直せない: {error}");
+        }
+        // 企画の Claude のアカウントを使えない判断待ちのうち、直ったものを閉じる（#646）。
+        if let Err(error) = self.settle_account_asks(&state) {
+            eprintln!("deck-service: アカウントを使えない判断待ちを見直せない: {error}");
+        }
         for track in ready_to_start(&state) {
             if held.contains_key(&track.project) {
                 continue;
@@ -362,36 +370,88 @@ impl Service {
             let Some(plan) = plan(track, &state) else {
                 continue;
             };
-            let outcome = self.auto_start(runtime.as_mut(), &state, track, plan);
-            self.record_auto_start(&track.id, outcome)?;
+            // 始めないまま待つ（ハーネスを読めない）ときは結果を残さず、次の回にもう一度見る。
+            if let Some(outcome) = self.auto_start(runtime.as_mut(), &state, track, plan)? {
+                self.record_auto_start(&track.id, outcome)?;
+            }
         }
         Ok(())
     }
 
-    /// `runtime` のロックを持ったまま呼ぶ。
+    /// `runtime` のロックを持ったまま呼ぶ。企画が選んだハーネスを読めないときは始めず、判断待ちを出して
+    /// `None`（Track は待ったままにし、組み込みに戻すか直したら、次の回に始める。#296）。
     fn auto_start(
         &self,
         runtime: &mut dyn AgentRuntime,
         state: &StoredState,
         track: &Track,
         plan: Plan,
+    ) -> Result<Option<AutoStarted>, StoreError> {
+        let (work, issue) = match plan {
+            Plan::Start { work, issue } => (work, issue),
+            Plan::Fail(error) => {
+                return Ok(Some(AutoStarted {
+                    at: self.clock.now(),
+                    session: None,
+                    error: Some(error),
+                }));
+            }
+        };
+        let harness_start = match self.read_project_harness(&track.project)? {
+            Ok(harness) => {
+                harness.and_then(|h| h.harness.start_body(&issue.to_string(), &track.title))
+            }
+            Err(unreadable) => return self.hold_for_harness(&track.project, &unreadable),
+        };
+        let outcome = self.start_track_work(runtime, state, track, work, issue, harness_start);
+        // 予算の決まりで止めたときは、結果を残さずに待つ（答えか期間の切り替わりのあと、次の回に始める。#223）。
+        if outcome.error.as_deref().is_some_and(|error| {
+            super::budget_policy::is_budget_refusal(error)
+                || super::claude_account::is_account_refusal(error)
+        }) {
+            // 企画のアカウントを使えないときも同じく待つ（直ったら次の回に始める。#646）。
+            return Ok(None);
+        }
+        // 起動のときに読み直したハーネスが、読んだあとに読めなくなっていたら、同じく待つ。
+        if outcome.session.is_none()
+            && let Err(unreadable) = self.read_project_harness(&track.project)?
+        {
+            return self.hold_for_harness(&track.project, &unreadable);
+        }
+        Ok(Some(outcome))
+    }
+
+    /// ハーネスを読めないので始めずに待ち、判断待ちを出す。出せなくても Track は待ったままにする（次の
+    /// 回に出し直す）。
+    fn hold_for_harness(
+        &self,
+        project: &ProjectId,
+        unreadable: &super::harness::Unreadable,
+    ) -> Result<Option<AutoStarted>, StoreError> {
+        if let Err(error) = self.ask_harness_unreadable(project, unreadable) {
+            eprintln!(
+                "deck-service: 企画 {} のハーネスを読めない判断待ちを出せない: {error}",
+                project.0
+            );
+        }
+        Ok(None)
+    }
+
+    /// 自動で始める作業のセッションを始める（もう持っていれば、そこへ送る）。
+    fn start_track_work(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        state: &StoredState,
+        track: &Track,
+        work: WorkRef,
+        issue: GitHubItem,
+        harness_start: Option<String>,
     ) -> AutoStarted {
         let at = self.clock.now();
         let failed = |error: String| AutoStarted {
             at,
             session: None,
             error: Some(error),
-        };
-        let (work, issue) = match plan {
-            Plan::Start { work, issue } => (work, issue),
-            Plan::Fail(error) => return failed(error),
-        };
-        // 企画が選んだハーネスを読めなければ始めない（理由を Track に残す）。
-        let harness_start = match self.project_harness(&track.project) {
-            Ok(harness) => {
-                harness.and_then(|h| h.harness.start_body(&issue.to_string(), &track.title))
-            }
-            Err(error) => return failed(error.message),
         };
         let prompt = start_prompt(track, state, &issue, harness_start);
         // Deck がもう持っている、この Track の作業のセッションがあれば、そこへ送る。

@@ -1,11 +1,14 @@
 //! 企画の設定。上のバーの歯車から開く。Active の切り替え、アイコンの変更、種類のタグの付け外し、
-//! AI を動かす PC とデータの PC、dot の書き込みの承認、mod の設定を置く。
+//! AI を動かす PC とデータの PC、Claude のアカウント（#646）、dot の書き込みの承認、判断待ちの上限
+//! （#272）、mod の設定を置く。
 
 use deck_api::ProjectId;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::answer::limits;
 use crate::cards;
+use crate::claude_accounts::{self as accounts, Pick as AccountPick};
 use crate::client;
 use crate::deck;
 use crate::route;
@@ -14,6 +17,7 @@ use crate::view::dot_approval::DotApprovalPanel;
 use crate::view::host_panel::HostPanel;
 use crate::view::icon_panel::IconPanel;
 use crate::view::kind_panel::KindPanel;
+use crate::view::load::load;
 use crate::view::mod_settings::ModSettings;
 use crate::view::parts::{BackLink, Loading, Notice, NoticeKind, PageHead, PageTitle};
 use crate::view::pick::Pick;
@@ -70,7 +74,9 @@ pub fn ProjectSettingsPage(shared: Shared, project: ProjectId, pick: Pick) -> im
                 <IconPanel project=project.get_value() has_icon=has_icon />
                 <KindPanel shared=shared project=project.get_value() kinds=kinds />
                 <HostPanel project=project.get_value() />
+                <ClaudeAccountPanel project=project.get_value() />
                 <DotApprovalPanel shared=shared project=project.get_value() />
+                <AttentionLimitPanel project=project.get_value() />
                 <ModSettings project=project.get_value() pick=pick />
                 <AddProjectHint />
                 <p class="weak">
@@ -180,5 +186,190 @@ fn ActivePanel(shared: Shared, project: ProjectId) -> impl IntoView {
         {move || error.get().map(|message| view! {
             <Notice kind=NoticeKind::Error>{format!("切り替えに失敗しました：{message}")}</Notice>
         })}
+    }
+}
+
+/// 作業セッションを動かす Claude のアカウント（#646）。選ぶとすぐ保存する。アカウントは設定の隣の
+/// `claude-accounts.json` に書いたものから選び、書いていなければ書き方の案内だけを出す。
+#[component]
+fn ClaudeAccountPanel(project: ProjectId) -> impl IntoView {
+    let loaded = load(client::fetch_claude_accounts);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let saved = RwSignal::new(false);
+    // 保存できなかったときに、選ぶ欄を前の値で描き直すための印。
+    let redraw = RwSignal::new(0u32);
+    let project = StoredValue::new(project);
+    // 選択肢と今の選択。取れるまでは `None`。アカウントを1つも書いていなければ空の選択肢。
+    let choices = Memo::new(move |_| {
+        loaded.data.with(|r| {
+            r.as_ref().map(|r| {
+                let id = project.get_value();
+                if r.accounts.is_empty() {
+                    return (Vec::new(), String::new());
+                }
+                (accounts::options(r, &id), accounts::current(r, &id).value())
+            })
+        })
+    });
+    let save = move |pick: AccountPick| {
+        let id = project.get_value();
+        let (account, default_login) = pick.request();
+        busy.set(true);
+        error.set(None);
+        saved.set(false);
+        spawn_local(async move {
+            match client::set_project_claude_account(id, account, default_login).await {
+                Ok(updated) => {
+                    loaded.data.set(Some(updated));
+                    saved.set(true);
+                }
+                Err(failure) => {
+                    error.set(Some(failure.to_string()));
+                    redraw.update(|n| *n += 1);
+                }
+            }
+            busy.set(false);
+        });
+    };
+    view! {
+        <details class="fold" open=true data-ui="claude-account-panel">
+            <summary>"Claude のアカウント"</summary>
+            {move || match (redraw.track(), choices.get()).1 {
+                None => None,
+                Some((list, _)) if list.is_empty() => Some(view! {
+                    <p class="hint">
+                        "サービスの設定ファイルの隣の claude-accounts.json にアカウントを書くと、ここで企画ごとに選べます。書いていなければ、作業セッションはその PC の既定のログインで動きます。"
+                    </p>
+                }.into_any()),
+                Some((list, now)) => Some(view! {
+                    <label>
+                        "作業セッションを動かすアカウント "
+                        <select
+                            aria-label="Claude のアカウント"
+                            disabled=move || busy.get()
+                            on:change=move |ev| {
+                                if let Some(pick) = AccountPick::parse(&event_target_value(&ev)) {
+                                    save(pick);
+                                }
+                            }
+                        >
+                            {list.into_iter().map(|(value, label)| {
+                                let on = value == now;
+                                view! { <option value=value prop:selected=on>{label}</option> }
+                            }).collect_view()}
+                        </select>
+                    </label>
+                    <p class="hint">
+                        "次に起動する作業セッションから効きます。変えると、前のセッションを再開できないことがあります。"
+                    </p>
+                }.into_any()),
+            }}
+            {move || saved.get().then(|| view! { <p class="hint" role="status">"保存しました"</p> })}
+            {move || loaded.error.get().or_else(|| error.get()).map(|message| view! {
+                <p class="notice notice-error" role="alert">{message}</p>
+            })}
+        </details>
+    }
+}
+
+/// 判断待ちの上限と1日の目安（#272）。選ぶとすぐ保存する。いま止めていれば、その理由と戻る条件も出す。
+#[component]
+fn AttentionLimitPanel(project: ProjectId) -> impl IntoView {
+    let limits = load(client::fetch_attention_limits);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let saved = RwSignal::new(false);
+    let project = StoredValue::new(project);
+    // 今の値（上限・目安、既定の上限）。取れるまでは `None`。
+    let current = Memo::new(move |_| {
+        limits.data.with(|limits| {
+            limits.as_ref().map(|limits| {
+                let mine = limits::limit_of(limits, &project.get_value());
+                (
+                    mine.map(|l| l.hold_limit),
+                    mine.and_then(|l| l.daily_target),
+                    limits.default_hold_limit,
+                )
+            })
+        })
+    });
+    let held = Memo::new(move |_| {
+        limits.data.with(|limits| {
+            limits
+                .as_ref()
+                .and_then(|limits| limits::held_of(limits, &project.get_value()))
+                .map(limits::held_text)
+        })
+    });
+    let save = move |hold: Option<u32>, target: Option<u32>| {
+        let id = project.get_value();
+        busy.set(true);
+        error.set(None);
+        saved.set(false);
+        spawn_local(async move {
+            match client::set_attention_limit(id, hold, target).await {
+                Ok(updated) => {
+                    limits.data.set(Some(updated));
+                    saved.set(true);
+                }
+                Err(failure) => error.set(Some(failure.to_string())),
+            }
+            busy.set(false);
+        });
+    };
+    let options = |list: Vec<(String, String)>, now: String| {
+        list.into_iter()
+            .map(|(value, label)| {
+                let on = value == now;
+                view! { <option value=value prop:selected=on>{label}</option> }
+            })
+            .collect_view()
+    };
+    let value = |n: Option<u32>| n.map_or_else(|| limits::UNSET.to_owned(), |n| n.to_string());
+    view! {
+        <details class="fold" open=true data-ui="attention-limit-panel">
+            <summary>"判断待ちの上限"</summary>
+            <label>
+                "開いている判断待ちがこの数に届いたら、新しい作業の始まりを止める "
+                <select
+                    aria-label="判断待ちの上限"
+                    disabled=move || busy.get() || current.get().is_none()
+                    on:change=move |ev| {
+                        let target = current.get_untracked().and_then(|c| c.1);
+                        save(limits::parse_choice(&event_target_value(&ev)), target);
+                    }
+                >
+                    {move || current.get().map(|(hold, _, default)| {
+                        options(limits::hold_options(hold, default), value(hold))
+                    })}
+                </select>
+            </label>
+            <label>
+                "1日に答える数の目安 "
+                <select
+                    aria-label="1日に答える数の目安"
+                    disabled=move || busy.get() || current.get().is_none()
+                    on:change=move |ev| {
+                        let hold = current.get_untracked().and_then(|c| c.0);
+                        save(hold, limits::parse_choice(&event_target_value(&ev)));
+                    }
+                >
+                    {move || current.get().map(|(_, target, _)| {
+                        options(limits::target_options(target), value(target))
+                    })}
+                </select>
+            </label>
+            <p class="hint">
+                "止めるのは、Todo の Track の dot への知らせと、前の Track を待つ Track の自動の開始です。動いている作業と、dot が頼まれて始める作業は止めません。上限を下回れば戻ります。1日の目安は今は表示と記録だけです。"
+            </p>
+            {move || held.get().map(|text| view! {
+                <p class="notice notice-amber" role="status" data-ui="attention-held">{text}</p>
+            })}
+            {move || saved.get().then(|| view! { <p class="hint" role="status">"保存しました"</p> })}
+            {move || limits.error.get().or_else(|| error.get()).map(|message| view! {
+                <p class="notice notice-error" role="alert">{message}</p>
+            })}
+        </details>
     }
 }

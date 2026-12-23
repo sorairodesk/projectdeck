@@ -167,6 +167,75 @@ fn a_work_session_starts_the_track() {
     assert_eq!(advanced(&now.tracks[0], &refs), Some(Column::InProgress));
 }
 
+/// 前の Track が終わって、自動の開始が続きを送った。
+fn auto_started(track: &mut Track, session: &str, secs: i64) {
+    track.auto_start = Some(AutoStart {
+        prompt: None,
+        started: Some(AutoStarted {
+            at: at(secs),
+            session: Some(SessionId(session.into())),
+            error: None,
+        }),
+    });
+}
+
+#[test]
+fn an_auto_start_into_a_session_it_already_had_moves_the_track_to_in_progress() {
+    let mut memory = ProgressMemory::default();
+    // 待たされて Todo に戻った Track。作業のセッションはもう持っている。
+    let mut before = state(vec![track("t", Column::Todo, 1)], vec![work(1, None)]);
+    before.sessions = vec![session("s", SessionRole::Work)];
+    before.bindings = vec![WorkBinding {
+        target: BindingTarget::Track(TrackId("t".into())),
+        session: SessionId("s".into()),
+    }];
+    before.tracks[0].auto_start = Some(AutoStart {
+        prompt: None,
+        started: None,
+    });
+    fresh(&mut memory, &before);
+    assert!(fresh(&mut memory, &before).is_empty());
+
+    let mut now = before.clone();
+    auto_started(&mut now.tracks[0], "s", 100);
+    let found = fresh(&mut memory, &now);
+    assert_eq!(texts(&found), ["前の Track が終わったので、作業を続けた"]);
+    let refs: Vec<&Milestone> = found.iter().collect();
+    assert_eq!(advanced(&now.tracks[0], &refs), Some(Column::InProgress));
+    // 次の回には出ない（利用者が手で戻した列は戻さない）。
+    assert!(fresh(&mut memory, &now).is_empty());
+
+    // 始められなかったときは節目にしない。
+    let mut failed = before.clone();
+    failed.tracks[0].auto_start = Some(AutoStart {
+        prompt: None,
+        started: Some(AutoStarted {
+            at: at(200),
+            session: None,
+            error: Some("送れない".into()),
+        }),
+    });
+    assert!(fresh(&mut memory, &failed).is_empty());
+}
+
+#[test]
+fn an_auto_start_with_a_new_session_is_one_line() {
+    let mut memory = ProgressMemory::default();
+    let before = state(vec![track("t", Column::Todo, 1)], vec![work(1, None)]);
+    fresh(&mut memory, &before);
+    let mut now = before.clone();
+    now.sessions = vec![session("s", SessionRole::Work)];
+    now.bindings = vec![WorkBinding {
+        target: BindingTarget::Track(TrackId("t".into())),
+        session: SessionId("s".into()),
+    }];
+    auto_started(&mut now.tracks[0], "s", 100);
+    let found = fresh(&mut memory, &now);
+    assert_eq!(texts(&found), ["作業のセッションを始めた"]);
+    let refs: Vec<&Milestone> = found.iter().collect();
+    assert_eq!(advanced(&now.tracks[0], &refs), Some(Column::InProgress));
+}
+
 #[test]
 fn a_draft_pr_moves_to_in_progress_and_ready_moves_to_preview() {
     let mut memory = ProgressMemory::default();

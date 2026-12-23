@@ -15,11 +15,21 @@ Issue が立っただけ、ラベルや Status を変えただけで、実装の
 
 ## Track の列を動かすもの
 
-- 利用者の Deck での操作（画面のカードの移動、候補の「採用」）。Idea から Todo に上げる（採用する）のはこれだけです。
+- 利用者の Deck での操作（画面のカードの移動、候補の「採用」）。Idea から Todo に上げる（採用する）のは、これと次の `adopt_track` だけです。
+- クラウドの MCP の窓口（`/mcp-cloud`）の `adopt_track`。利用者がチャットで名指しして指示したときに、窓口につないだエージェント（Duet など）が Idea の Track を Todo に上げます（[settings.md](settings.md#採用の判断idea-から-todo)、[bot-gateway.md](bot-gateway.md#チャットでの採用adopt_track)）。
 - bot（dot）の `move_track`。Idea から Todo には動かせず、断られます。
 - Deck の処理が作業と PR の状態から動かすもの：Todo から作業中、作業中から Preview、Issue の close・PR のマージで Done（`service/tracks/`）。
 
 GitHub Projects の Status は、Track の列を動かしません。
+
+### 作った人と採用の記録（`deck-store/src/sqlite/provenance.rs`、#319）
+
+Track ごとに、だれが作ったか（利用者・dot・Duet・窓口のエージェント・GitHub からの取り込み）と、Idea から上げた（採用した）記録（いつ・だれが・窓口なら承認の一行）を残します。`GET /v2/track-provenance?track=…` で読めます。あとから見るための記録で、マージキューの判定には使いません。
+
+- 表は `track_creators` と `track_adoptions`（V39）。Track の書き込みと同じトランザクションで書きます。
+- 作った記録がない Track は「取り込み」として読みます。GitHub の Issue から入った Track と、この記録より前の版で作った Track がこれです。
+- 採用の記録は、Idea から Todo・作業中・Preview に上げたとき（利用者の画面・HTTP と `adopt_track`）と、利用者がはじめからその列に作ったときに残します。Done から戻すときは残しません。
+- 読めない種類の記録（新しい版が足したもの）は読み飛ばします。
 
 ## Idea の精査・保留・見送り（#163）
 
@@ -74,13 +84,21 @@ develop のブランチ保護は「merge の前に最新に追いつく」を求
 ```sh
 python3 .github/scripts/merge_turn.py <PR の番号> && git merge origin/develop  # 番なら取り込む
 python3 .github/scripts/merge_turn.py                                       # 今の順番を見るだけ
+python3 .github/scripts/merge_turn.py --update                              # 番の PR に「Update branch」を押す
 ```
 
 - 番の決め方は上の追いつかせと同じです。今 merge できる PR・検査が走っている PR・取り込み直した直後で検査がまだ見えない PR（5分まで）があれば、それが入るのを待ちます。なければ、古くなった PR のうち検査が落ちていない最も古い番号（`merge:priority` の PR が先）の1本が番です。30分たっても動かない PR は止まったとみなして飛ばします。
 - 終わりの値は、取り込み直してよいなら 0、待つなら 1 です（2 は使い方の誤り、3 は GitHub を読めない）。待つときは数分おいて、もう一度確かめます。
 - develop と衝突している PR、自動マージを待っていない PR（Draft・`hold`・`WIP:` など）は順番の外です。番を待たずに取り込んで構いません。
 - 検査が落ちて古くなった PR は飛ばされます。落ちた検査を直して push すれば、順番に戻ります。
-- 読むのは GitHub の REST API（`gh api`）だけで、何も書き換えません。本番に追いつかせ（#476）が入れば、Deck が代わりに1本ずつ取り込み直すので、このスクリプトは要らなくなります。
+- `--update` は、番の PR に GitHub の「Update branch」を押します（その PR のブランチに develop を取り込むコミットが足されます。押す前の head を渡すので、その間に push があれば押しません）。ほかの人のブランチに書くことになるので、使うのはその PR の持ち主が任せたときだけにします。
+- `--update` を付けなければ、読むのは GitHub の REST API（`gh api`）だけで、何も書き換えません。
+- **今は止めています（2026-12-14）。** github-actions[bot] の取り込みが PR の最後の push になると、ruleset の「書いた人が分からない変更には追加の承認」が効いて、検査が緑でも自動マージが止まりました（#687）。設定が変わるまでは、レーンが自分で取り込み直します。最後の push が github-actions[bot] の取り込みになった PR は、develop に追いついて検査が緑でも `blocked` のままです（#691 でも同じでした）。レーンが自分のコミットを push すれば進みます。下の2つは押すのに戻したときの動きです。
+- `auto-update` ラベルの付いた PR は、`.github/workflows/auto-update.yml` が `--label auto-update --update --dispatch ci.yml` で追いつかせます。develop への push・develop 向けの PR の動き・5分おき（既定のブランチの main に入ってから）・手動で動きます。番になるのはラベルの付いた PR だけで、ラベルのない PR は待つ相手にだけ数えます。
+- GITHUB_TOKEN で作ったコミットの push では CI が走りません（[GitHub の説明](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)）。例外の workflow_dispatch を使い、追いつかせたあと新しい head ができたら、その PR のブランチで `ci.yml` を起動します。検査は head のコミットに付くので、必須のチェック（`format`・`test`）もそれで満たします。PAT や secret は使いません。
+- GITHUB_TOKEN には workflows の権限がないので、develop のワークフローの変更を取り込む追いつかせは GitHub に断られます。押す前と断られたときには、その PR がもう develop を取り込んでいるか（`compare` の `behind_by` が 0 か）を確かめ、取り込み済みなら何もしません（押した直後は GitHub の `mergeable_state` が古いままのことがあるため）。取り込めていないのに断られたら、その PR から `auto-update` を外して PR に理由を書き、レーンが自分で取り込み直します（外さないと、同じ PR が番のままほかが進まない）。
+- 自動マージ（GITHUB_TOKEN が有効にしたもの）で入った develop への push でも `ci.yml` は起動しません。`--base-ci ci.yml` を付けると、develop の先頭のコミットに `ci.yml` の実行がなければ develop で起動します（#682）。auto-update.yml は動くたびにこれを行うので、develop の CI と依存のキャッシュの保存が抜けません。
+- `ci.yml` の依存のビルド結果は、develop・main で走ったときだけ保存します（PR のブランチで手動で起動した実行は保存しない）。本番に追いつかせ（#476）が入れば、Deck が代わりに1本ずつ取り込み直すので、このスクリプトは要らなくなります。
 
 ### 独立レビューの差し戻しは再現で示す（`deck-agent/src/review.rs`、#146）
 
@@ -88,6 +106,38 @@ python3 .github/scripts/merge_turn.py                                       # �
 - 「誤り」の差し戻しは、今のコードで起きることを示す再現（失敗するテストか、コマンドと期待・実際の違い）が要ります。再現のない「誤り」は差し戻しに数えず、レビューの記録に「再現のない誤りの疑い」として残して通します（CI はそのあとも止めます）。再現できない指摘は出さないという運用です（[FlowHunt](https://www.flowhunt.io/blog/ai-code-review-false-positives/)）。
 - 再現は差し戻しの理由に添えて作業セッションに届きます。作業セッションは、先にその再現で失敗を確かめてから直します。再現しなければ、直さずに試した結果を PR の本文に書きます。
 - ほかの項目（秘密・テストの弱化など）は、差分を読めば分かるので、今までどおり再現なしで差し戻します。
+
+### 別の目のレビュー（`deck-agent/src/review_antigravity.rs`・`service/merge_queue/review.rs`、#685）
+
+Claude とは別の会社のモデルを、Antigravity CLI（`agy`）で2人目のレビュー担当にします（Gemini CLI は個人向けの受け付けを 2026-06-18 に止めたため、後継の `agy` を使います）。マージキューの独立レビューで、1人目（Claude）が通した PR のうち、決めた区画かファイルに触るものを2人目にも読ませます。
+
+- 動かし方：`agy -p <指示> --output-format json --json-schema <判断の形> --sandbox --mode plan --print-timeout <秒>s [--model <名前>]`。PR ごとに空の作業フォルダを作り、PR の中身（題・本文・差分。`<` `>` `&` は文字参照にしたもの）を `pr.md`、企画のレビューの決まりがあれば `guide.md` に置いて読ませます。リポジトリは置きません。`--mode plan`（書き換えない）と `--sandbox` で動かし、`permissions.allow` に何も足さないので、作業フォルダの外への書き込みやコマンドは対話なしでは断られます（ネットワークを止めきるのは `agy` の sandbox の作りしだいです）。時間切れのときは、`agy` が起こした子ごと止めます。
+- 判断の決まりは1人目（Claude）と同じです。再現のない「誤り」は差し戻しに数えません。
+- 飛ばすとき：`agy` がない、ログインしていない、利用の枠が切れた（`RESOURCE_EXHAUSTED`・429・quota）ときは、失敗にせず飛ばします。
+- 設定：設定のファイルの隣の `second-review.json`。ファイルがなければ使いません。前の版に戻しても読めるよう、設定のファイルの欄にはしていません。
+
+```json
+{
+  "antigravity": {
+    "program": "agy",
+    "model": "<agy models の名前。省くと agy の既定>",
+    "lanes": ["merge", "redact", "store.schema"],
+    "paths": ["crates/deck-service/src/harness.rs", "crates/deck-service/src/service/harness.rs", "crates/deck-service/src/agent_config.rs", "schema/harness.json"],
+    "timeout_secs": 600
+  }
+}
+```
+
+`program` は名前だけ（`PATH` から探す）か絶対の道です。`lanes`・`paths`・`timeout_secs` を省くと上の値になります。`lanes` は [区画の表](lanes.md) の名前で、差分がその区画か `paths` のファイルに触る PR だけを読みます（ハーネスは区画では `core` に入っているので、ファイルで挙げます）。
+
+区画は merge 先のブランチの区画の表で決めます（PR の中で表を書き換えても外れません）。表を読めなかったときは念のため読ませ、表のないリポジトリではファイルだけで決めます。
+
+- 記録：2人目の判断は、レビューの記録（理由の欄）に `［別の目の指摘］<担当>：通す` か `差し戻し相当（<項目>）。merge は止めない` と理由を足します。読めなかったとき（飛ばした・失敗した）は「別の目のレビューなし（理由）」を足して、1人目の判断のまま進めます。やり直しはしません。
+- 止めるとき：2人目が再現を付けた「誤り」で差し戻したときだけ、PR を差し戻します（#146 と同じ）。「誤り」は deck-agent が再現の印（`再現:`）を付けたものだけ数えます。記録は2人目の指摘が先で、1人目の理由が後ろに付きます。
+- 当たり外れの記録（`review-findings.jsonl`）：1人目の判断は、2人目の指摘を足す前の理由のまま残します。2人目の判断は、止めたときだけ2人目の担当の行として足します（止めなかった判断は、今は入れていません）。
+- 2人目の理由に記録の区切りの印（`［テストの対応］` など）が入っていたら、似た形の文字に置き換えてから足します。
+- 変えたファイルは差分の頭から読みます。git が引用符で囲む名前（ASCII でない文字など）も戻して読み、それでも読めないファイルがあれば念のため2人目に読ませます。
+- `agy` へのログインは、Deck が動く端末で本人が一度だけ対話の `agy` から行います。
 
 ### 完了の条件（`service/merge_queue/done_checks.rs`、#146）
 
@@ -187,7 +237,8 @@ PR の作業の Issue（作業の Issue と、PR が入っている Track につ
 - **優先**：`merge:priority` ラベルを付けます。
   - 追いつかせは、優先の PR を番号に関わらず先に見ます。今 merge できる PR やチェックの走っている PR があれば、それを待ってから優先の PR を追いつかせます（走っている CI を無駄にしないため）。
   - Deck のマージキューは、優先の PR を先に読み、先にキューに入れます。もう並んでいる PR の順は変えません。
-- **依存の更新**（`service/merge_queue/deps.rs`）：Dependabot の PR は自動マージしません（`auto-merge.yml` の許可リストに入れていません）。Deck の作業セッションのブランチから出ていないので外部 PR として扱い、独立レビューにもキューにも自動では入れず、追いつかせもしません。merge は利用者が中身を見て決めます。
+- **依存の更新**（`service/merge_queue/deps.rs`）：Dependabot の PR は自動マージしません（`auto-merge.yml` の許可リストに入れていません）。Deck の作業セッションのブランチから出ていないので外部 PR として扱い、独立レビューにもキューにも自動では入れず、追いつかせもしません。
+  - 版上げは、`ci` の区画の作業が入れます。変更履歴で大きな版の変わり目（設定の形・既定の変わったこと・要る Node と runner の版・SHA と版の注記の一致）を確かめ、同じ変更に要る直しを足した PR を自分の枝から develop へ出し、Dependabot の PR は閉じます。
   - 読む手がかりに、Deck が更新の大きさのラベルを1つ付けます：`deps:major`・`deps:minor`・`deps:patch`。題と本文（変更履歴の `<details>` より前）の「from 〈版〉 to 〈版〉」を比べ、まとめた PR はいちばん大きい更新に合わせます。版が読めない（SHA・`stable` など）、比べるものがない、`0.x` の minor が変わる、のどれかは major にします。
   - 見分けるのは、作者が `dependabot[bot]` で、head が同じリポジトリの `dependabot/` のブランチの PR です。Dependabot の PR では Actions のトークンが読み取りだけになるので、ラベルは Deck の定期の処理で付けます。
   - 止めるときは、その `merge_queue` の項目に `"dependency_labels": false` を書きます（この項目を知らない前の版に戻すときは、項目を消します）。

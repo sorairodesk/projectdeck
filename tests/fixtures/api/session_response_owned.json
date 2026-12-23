@@ -10,11 +10,25 @@
   "launches": [
     {
       "at": "2026-12-01T09:29:00Z",
+      "claude_account": "lab",
+      "cli_version": "2.1.33",
       "effort": "high",
       "executor": "claude_code",
       "model": "opus",
+      "model_source": "track",
       "permission_mode": "acceptEdits",
       "settings_hash": "0123456789abcdef"
+    },
+    {
+      "at": "2026-12-01T10:00:00Z",
+      "claude_default_login": true,
+      "cli_version": "2.1.33",
+      "effort": "high",
+      "executor": "claude_code",
+      "model": "opus",
+      "model_source": "track",
+      "permission_mode": "acceptEdits",
+      "settings_hash": "fedcba9876543210"
     }
   ],
   "session": {

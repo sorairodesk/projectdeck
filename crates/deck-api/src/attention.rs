@@ -157,7 +157,7 @@ pub struct DismissAnswer {
 
 /// 判断待ちへの答え。`allow`・`deny` は `permission` の判断待ちにだけ使える。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum AttentionAnswer {
     Choice(ChoiceAnswer),
@@ -166,6 +166,13 @@ pub enum AttentionAnswer {
     Deny(DenyAnswer),
     Dismiss(DismissAnswer),
 }
+crate::adjacent::adjacent_deserialize!(AttentionAnswer, content = "data", {
+    "choice" => Choice(ChoiceAnswer),
+    "text" => Text(TextAnswer),
+    "allow" => Allow(AllowAnswer),
+    "deny" => Deny(DenyAnswer),
+    "dismiss" => Dismiss(DismissAnswer),
+});
 
 /// 判断待ち。
 #[typeshare]
@@ -245,9 +252,38 @@ impl AttentionItem {
     /// のときだけで、ほか（権限の確認を含む）は `hold` にする。
     pub fn timeout_action(&self) -> TimeoutDefault {
         match self.on_timeout {
-            TimeoutDefault::Proceed if !self.can_proceed() => TimeoutDefault::Hold,
+            TimeoutDefault::Proceed if !self.can_proceed() || self.cannot_undo() => {
+                TimeoutDefault::Hold
+            }
             other => other,
         }
+    }
+
+    /// 戻せない判断か。戻し方（`reversal`）が `irreversible` か、戻し方がなくリスクの段階が
+    /// `irreversible`。権限の確認は除く（1つの操作の段階で、判断の戻しやすさではない）。
+    pub fn cannot_undo(&self) -> bool {
+        self.kind != AttentionKind::Permission
+            && match &self.reversal {
+                Some(plan) => plan.is_irreversible(),
+                None => self.risk == Some(RiskTier::Irreversible),
+            }
+    }
+
+    /// 戻し方のない、戻せない（または期限つきで戻せる）判断か（#268③）。戻し方がなくリスクの段階が
+    /// `irreversible` か、戻し方を添えるべき判断なのに戻し方の欄が空。権限の確認は除く。
+    ///
+    /// サービスはこの判断待ちへの進める答え（選択肢を選ぶこと）を断り（[`ApiErrorHint::RollbackNeeded`](crate::ApiErrorHint::RollbackNeeded)）、
+    /// 取り下げたら戻し方を付けて聞き直すようエージェントに返す。Deck 自身が出す bot の書き込みの承認は、
+    /// 承認すると行う中身が決まっているので、サービスが ID で除く。
+    pub fn lacks_rollback(&self) -> bool {
+        self.kind != AttentionKind::Permission
+            && match &self.reversal {
+                Some(plan) => {
+                    plan.reversibility.needs_how()
+                        && plan.how.as_deref().is_none_or(|how| how.trim().is_empty())
+                }
+                None => self.risk == Some(RiskTier::Irreversible),
+            }
     }
 
     /// 期限で推す選択肢に進めてよいか。推す選択肢が `options` の中にある `decision` だけ。
@@ -305,6 +341,11 @@ pub struct AttentionDisplay {
     /// 開いている間だけ入れる。揃っていれば空で、省く。画面は「材料不足」の印を出す。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<PacketGap>,
+    /// 正式パック（#246）の対象（今も有効な登録がある。閉じた判断は、閉じたときに対象だったもの）なら
+    /// `true`。ほかは省く。画面は `true` の行だけ、問い・答えをライブの値でなく固定の提示版から描く。
+    /// 欄がない前の版は対象外として読む。保存はせず、画面に返す道でサービスが付ける。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explained: Option<bool>,
 }
 
 /// 判断パケット（判断待ちを出す側が揃える材料）で欠けているもの。
@@ -447,6 +488,47 @@ mod tests {
             reversal: None,
             display: None,
         }
+    }
+
+    #[test]
+    fn an_irreversible_decision_without_a_rollback_cannot_proceed() {
+        use crate::Reversibility;
+        let plan = |reversibility, how: Option<&str>| {
+            Some(ReversalPlan {
+                reversibility,
+                how: how.map(str::to_string),
+                until: None,
+            })
+        };
+        let mut item = decision();
+        assert!(!item.lacks_rollback() && !item.cannot_undo());
+        assert_eq!(item.timeout_action(), TimeoutDefault::Proceed);
+        // 戻し方がなく、リスクの段階だけ戻せない（前の版の reversible: false など）。
+        item.risk = Some(RiskTier::Irreversible);
+        assert!(item.lacks_rollback() && item.cannot_undo());
+        assert_eq!(
+            item.timeout_action(),
+            TimeoutDefault::Hold,
+            "期限で進めない"
+        );
+        // 戻し方の欄が空の戻せない判断。
+        item.reversal = plan(Reversibility::Irreversible, Some("  "));
+        assert!(item.lacks_rollback());
+        // 戻し方があっても、戻せない判断は期限で進めない。
+        item.reversal = plan(Reversibility::Irreversible, Some("相手に訂正を送る"));
+        assert!(!item.lacks_rollback() && item.cannot_undo());
+        assert_eq!(item.timeout_action(), TimeoutDefault::Hold);
+        // 期限つきで戻せるのに戻し方がないものも断る。すぐ戻せるものは戻し方なしでよい。
+        item.reversal = plan(Reversibility::Windowed, None);
+        assert!(item.lacks_rollback() && !item.cannot_undo());
+        item.reversal = plan(Reversibility::Instant, None);
+        assert!(!item.lacks_rollback());
+        assert_eq!(item.timeout_action(), TimeoutDefault::Proceed);
+        // 権限の確認は、操作の段階なので対象にしない。
+        let mut permission = decision();
+        permission.kind = AttentionKind::Permission;
+        permission.risk = Some(RiskTier::Irreversible);
+        assert!(!permission.lacks_rollback() && !permission.cannot_undo());
     }
 
     #[test]

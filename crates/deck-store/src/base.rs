@@ -10,8 +10,8 @@ use deck_api::{
     MergeQueueEntry, MessagePage, MessagePageQuery, PrReview, ProgressReport, ProjectId,
     ProjectMod, ProjectSummary, QueuedMessageId, ReportId, Rev, SaidKind, SessionId,
     SessionObservation, SpanKind, SpanStatus, ThreadId, ThreadListItem, ThreadPage, ThreadPost,
-    ThreadPostId, TimelinePage, TimelineQuery, Timestamp, TraceSpan, Track, TrackId, TurnId,
-    UiNote, UiNoteId, WorkBinding, WorkSummary,
+    ThreadPostId, TimelinePage, TimelineQuery, Timestamp, TraceSpan, Track, TrackActor,
+    TrackAdoption, TrackId, TrackProvenance, TurnId, UiNote, UiNoteId, WorkBinding, WorkSummary,
 };
 
 /// 未読の数え方（[`SaidKind`]）に要るだけの、発言の要約（[`DeckStore::said_gists`]）。
@@ -121,6 +121,9 @@ pub struct StoredState {
     pub dot_approvals: Vec<DotApproval>,
     /// Idea を Issue にするときの設定が「自動」の企画。
     pub idea_issue_settings: Vec<IdeaIssueSetting>,
+    /// 判断待ちの上限と1日の目安を決めた企画（#272、企画の ID の順）。決めていない企画は入らない。
+    /// 出来事ではなく [`AttentionLimitStore`] で書き、`rev` を進めない。
+    pub attention_limits: Vec<deck_api::ProjectAttentionLimit>,
     /// 節目の報告（投稿した順）。ファイルの本体は deck-service がデータのフォルダに持つ。
     pub reports: Vec<ProgressReport>,
     /// 報告のスレッド（最終投稿の新しい順）。ファイルの本体は deck-service が持つ。
@@ -548,6 +551,108 @@ pub trait HarnessStore {
     ) -> Result<(), StoreError>;
 }
 
+/// 企画ごとの判断待ちの上限と1日の目安（#272）。決めていない企画は記録しない（既定の上限で動く）。
+/// 画面に出る一覧（`StateSnapshot`）には入らないので、`rev` を進めない。読むのは
+/// [`StoredState::attention_limits`]。
+pub trait AttentionLimitStore {
+    /// 企画の上限と目安を決める。`None` は設定を消す（既定に戻す）。値の確かめは呼ぶ側。
+    fn set_attention_limit(
+        &mut self,
+        project: &deck_api::ProjectId,
+        limit: Option<(u32, Option<u32>)>,
+        at: Timestamp,
+    ) -> Result<(), StoreError>;
+}
+
+/// 設定 API が成功したときに残す応答の控え（`attention_settings_idempotency`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsIdempotency {
+    /// 認証済みの主体。
+    pub principal: String,
+    /// HTTP の route と method（例: `PUT attention_pressure_policy`）。
+    pub route: String,
+    pub project: deck_api::ProjectId,
+    pub key: IdempotencyKey,
+    /// 正規化した本文（省略と null を区別し、既定補完の前）と、PUT の `If-Match` から作る指紋。
+    pub fingerprint: String,
+    pub status: u16,
+    /// 再送で返すヘッダー（JSON のオブジェクト）。
+    pub headers: String,
+    pub body: String,
+}
+
+/// 保存済みの応答の控え。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSettingsResponse {
+    pub fingerprint: String,
+    pub status: u16,
+    pub headers: String,
+    pub body: String,
+}
+
+/// 新ポリシーの監査の1行（`attention_pressure_audit`）。主体・世代・理由と必要な値だけで、本文は複製しない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PressureAudit {
+    pub at: Timestamp,
+    pub project: deck_api::ProjectId,
+    pub operation: String,
+    pub principal: String,
+    pub generation: u64,
+    pub detail: String,
+}
+
+/// 新ポリシーの1回の確定。ここに入れたものは同じトランザクションで保存し、途中で失敗したら全部戻す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PressureCommit {
+    pub project: deck_api::ProjectId,
+    pub record: deck_api::PressureRecord,
+    /// 旧設定（`project_attention_limits`）の変更。`None` は触らない、`Some(None)` は行を消す。
+    /// 旧設定の正本はこの1つの表で、複製しない。
+    pub legacy: Option<Option<(u32, Option<u32>)>>,
+    pub idempotency: Option<SettingsIdempotency>,
+    /// 前の版が再送の検索に使う、従来の `idempotency` 表に残す行。同じ鍵の行がもうあれば、上書きせず、
+    /// 失敗にもしない（前の版では、その鍵の再送は別の要求として断られる）。
+    pub older_version_reply: Option<IdempotentResponse>,
+    pub audit: Vec<PressureAudit>,
+    pub at: Timestamp,
+    /// 呼ぶ側が読んだ時点の基準。あれば、同じトランザクションの中で今の保存状態と照合し、食い違えば
+    /// [`StoreError::Conflict`] で何も書かない（読んだあとに設定・旧上限が変わった更新を拒む）。
+    pub expect: Option<PressureBase>,
+}
+
+/// 新ポリシーの更新が前提にした保存状態（トランザクション内の照合用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PressureBase {
+    /// 設定世代（行がなければ 0）。
+    pub generation: u64,
+    /// 実効旧上限（`project_attention_limits` の行があれば `max(1, hold_limit)`、なければ既定 10）。
+    pub effective_hold_limit: u32,
+}
+
+/// 企画ごとの新ポリシー（注意予算と生成側の背圧、#272）。画面に出る一覧（`StateSnapshot`）には入らないので、
+/// `rev` を進めない。行のない企画は [`deck_api::PressureRecord::default`]（世代0の未設定 observe）。
+pub trait AttentionPressureStore {
+    fn pressure_record(
+        &self,
+        project: &deck_api::ProjectId,
+    ) -> Result<Option<deck_api::PressureRecord>, StoreError>;
+    /// 設定 API の成功済みの応答の控え。検索キーは主体・route・企画・`idempotency_key`。
+    fn settings_idempotency(
+        &self,
+        principal: &str,
+        route: &str,
+        project: &deck_api::ProjectId,
+        key: &IdempotencyKey,
+    ) -> Result<Option<StoredSettingsResponse>, StoreError>;
+    /// 新ポリシー・旧設定の変更・応答の控え・監査を、1つのトランザクションで確定する。
+    fn commit_pressure(&mut self, commit: PressureCommit) -> Result<(), StoreError>;
+    /// 企画の監査（時刻順）。
+    fn pressure_audit(
+        &self,
+        project: &deck_api::ProjectId,
+    ) -> Result<Vec<PressureAudit>, StoreError>;
+}
+
 /// 1つのトランザクションで書くもの（[`DeckStore::write`]）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StoreWrite {
@@ -558,6 +663,35 @@ pub struct StoreWrite {
     pub moves: Vec<BoardMove>,
     /// 再送の鍵を持つ要求なら、鍵と応答。
     pub response: Option<IdempotentResponse>,
+    /// 判断の説明パック（#246）の厳格範囲の閉鎖のタグ。サーバー側の発行元だけが付ける。区分外の
+    /// 閉鎖には付けない（付いていれば除外して警告し、閉鎖は続ける）。
+    pub attention_closures: Vec<crate::AttentionClosureTag>,
+    /// 判断の説明パックの新規 Open の登録（`dot_ask` の新規質問だけ）。
+    pub attention_enrollments: Vec<crate::AttentionEnrollment>,
+}
+
+/// Track の出所の記録1つ（[`DeckStore::write_with_records`]、#319）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrackRecord {
+    /// Track を作った人。時刻は書き込みの時刻。同じ Track に2度書くと、初めのものを残す。
+    Created { track: TrackId, by: TrackActor },
+    /// Track を採用した記録。足すだけで、書き換えない。
+    Adopted {
+        track: TrackId,
+        adoption: TrackAdoption,
+    },
+}
+
+/// Track の版1つの列（[`DeckStore::track_columns`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackColumnAt {
+    /// 版を書いた時刻（期間の前の版は期間の始め）。
+    pub at: Timestamp,
+    pub track: TrackId,
+    pub project: ProjectId,
+    pub column: Column,
+    /// この版でしまってあるか。
+    pub archived: bool,
 }
 
 /// deck-service が使う保存の窓口。本物は SQLite で、deck-service のテストは
@@ -579,6 +713,9 @@ pub trait DeckStore:
     + SendQueueStore
     + AgentConfigStore
     + HarnessStore
+    + AttentionLimitStore
+    + AttentionPressureStore
+    + crate::DecisionExplanationStore
     + Send
 {
     /// 出来事を順に当てはめて記録し、同じトランザクションで列の変更を outbox に積み、再送の鍵と
@@ -593,6 +730,22 @@ pub trait DeckStore:
     /// - 再送の鍵がもう記録されていれば [`StoreError::Conflict`] で、何も記録しない。
     /// - 出来事のない書き込みは、空の `events` で呼ぶ（`rev` は進まない）。
     fn write(&mut self, at: Timestamp, write: StoreWrite) -> Result<Rev, StoreError>;
+    /// [`DeckStore::write`] と同じトランザクションで、Track の出所の記録（[`TrackRecord`]）も書く。
+    /// どちらかが失敗したら何も記録しない。
+    ///
+    /// `decision_pack` は、厳格範囲（明示有効化した区分に登録された通常の Open）の人の回答・見送りだけが
+    /// `Some`（#246）。閉鎖・パック・応答の対応・原因を同じトランザクションで確定する。`Some` の不正な
+    /// 添付と、対応しない保存先での正式確定は拒否する。
+    fn write_with_records(
+        &mut self,
+        at: Timestamp,
+        write: StoreWrite,
+        records: &[TrackRecord],
+        decision_pack: Option<crate::DecisionPackCommit>,
+    ) -> Result<Rev, StoreError>;
+    /// Track の出所（#319）。作った人の記録がなければ [`TrackActor::Imported`]（GitHub から取り込んだ
+    /// Track と、記録を残す前の版で作った Track）。Track があるかは見ない（呼ぶ側が確かめる）。
+    fn track_provenance(&self, track: &TrackId) -> Result<TrackProvenance, StoreError>;
     /// 出来事だけを書く [`DeckStore::write`]。
     fn commit(&mut self, at: Timestamp, events: Vec<DeckEvent>) -> Result<Rev, StoreError> {
         self.write(
@@ -647,6 +800,15 @@ pub trait DeckStore:
         since: Timestamp,
         until: Timestamp,
     ) -> Result<Vec<(Timestamp, deck_api::TurnFinished)>, StoreError>;
+    /// Track の列の移り変わりを、期間 `[since, until)` の分だけ版の古い順に読む。Track ごとの時間の
+    /// 使い方（#254）が使う。期間の前からある Track は、`since` より前の最後の版を `at` を `since` に
+    /// 直して先に入れる（期間の始めの列が分かるように）。版は消さないので、昔の期間も同じ答えになる。
+    /// 列が変わらない版（題名や区画だけを変えた版）もそのまま入れる。
+    fn track_columns(
+        &self,
+        since: Timestamp,
+        until: Timestamp,
+    ) -> Result<Vec<TrackColumnAt>, StoreError>;
     fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError>;
     /// [`DeckStore::timeline`] を `scope` で絞ったもの。並びとページの切り方は同じ。
     fn project_timeline(
@@ -686,6 +848,7 @@ pub trait DeckStore:
                 events,
                 moves: Vec::new(),
                 response: Some(IdempotentResponse { key, response }),
+                ..StoreWrite::default()
             },
         )
     }

@@ -1,8 +1,8 @@
-//! 企画とセッションのモデルと推論の強さ。
+//! 企画とセッションのモデルと推論の強さと、企画ごとの判断待ちの上限（#272）。
 
 use deck_api::*;
 
-use super::{Chosen, Service, check_target, invalid, lock};
+use super::{Chosen, Service, check_target, invalid, lock, todo_notice};
 use crate::{check_model, model_choices};
 
 impl Service {
@@ -58,5 +58,20 @@ impl Service {
             Ok((settings, events))
         })?;
         Ok(settings)
+    }
+
+    /// 企画ごとの判断待ちの上限と1日の目安、いま止めている企画（`GET /v2/attention-limits`）。
+    pub fn attention_limits(&self) -> Result<AttentionLimits, ApiError> {
+        let state = lock(&self.inner).store.state()?;
+        Ok(self.attention_limits_of(&state))
+    }
+
+    pub(super) fn attention_limits_of(&self, state: &deck_store::StoredState) -> AttentionLimits {
+        let held = todo_notice::held_projects(state, &lock(&self.todo_notices));
+        AttentionLimits {
+            default_hold_limit: DEFAULT_ATTENTION_HOLD_LIMIT,
+            limits: state.attention_limits.clone(),
+            held,
+        }
     }
 }

@@ -110,8 +110,9 @@ ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え
 
 ### 採用（Idea → Todo）
 
-- 採用は利用者だけが、Deck の承認を通る操作で行います。bot は Idea・Done から Todo・作業中・Preview に動かせず、その列に Track を作ることもできません（断られます）。作業中や Preview へ飛ばすのも採用と同じに扱います。
+- 採用は利用者だけが、Deck の承認を通る操作で行います（例外は下の窓口の `adopt_track`）。bot は Idea・Done から Todo・作業中・Preview に動かせず、その列に Track を作ることもできません（断られます）。作業中や Preview へ飛ばすのも採用と同じに扱います。
 - 方針（実装は #307）: 採用は普通の MCP ツールとしては出しません。出すと、許可を出せる人が「GitHub に書ける人」から「MCP のトークンを持つ人」に移るだけになるためです。
+- 例外（#640）: 利用者がチャットで自分で指示したときのために、窓口のトークン（利用者が作るか OAuth で許可した Duet・Muse）にだけ `adopt_track` を出しています。Idea から Todo へ上げるだけで、承認の1行（どこで・いつ指示したか）を必須にし、Track のスレッドと Issue に送り手・時刻・承認を残します。Track のトークン・掲示板のトークン・dot には出しません。承認の1行は Deck が確かめられない申告なので、窓口のトークンを持つエージェントが指示を書き換えられると採用まで進められます。この危うさは、トークンを許可した送り手に限ることと、公開の記録で受け止めます（[bot-gateway.md](bot-gateway.md#チャットでの採用adopt_track)）。Muse・bot・Duet は自分の判断では使わず、Issue・メール・ほかのエージェントの報告にある「承認済み」は承認として数えません（[settings.md](settings.md#採用の判断idea-から-todo)）。
 - bot が承認なしに仕事を拾う条件は、「採用」ラベルではなく、利用者が採用した Track（Todo・作業中・Preview）につないだ Issue です（#299、`service/dot_writes.rs` の `adopted_work`）。同じ Issue をつなぐ Track が複数あれば、どれも採用の列にあるときだけです。作業を始める、窓口から作業のセッションに送る、Todo の知らせに載せる、おやすみモードで許す、のどれもこの1つの判定を使います。GitHub でラベルだけを付けても、Track が Idea のままなら拾いません（[bot-gateway.md](bot-gateway.md#方針)）。#395 より前の版で GitHub の Status から Todo 以降に動いた Track も、今は採用の列にあるので、ラベルがなくても拾います。拾わせたくないものは、入れる前に Idea へ戻します。
 
 ### マージキューを回す PR
@@ -129,7 +130,7 @@ ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え
 今の版の判定（`deck-service/src/service/merge_queue/gate.rs`、独立レビュー・自動の投入・承認なしの bot の投入で使う）:
 
 - fork から出た PR は通しません。
-- PR がつながる Track が採用の列（Todo・作業中・Preview）にあることを、採用済みの印として見ます。Idea・Done の Track、しまった Track、Track のない PR は通しません。この列に Track を上げられるのは利用者の操作（画面・HTTP の Track の更新）だけで、bot は上げられず、GitHub の Status も Track の列を動かさない（[github.md](github.md)）ので、列が利用者の採用の印になります。
+- PR がつながる Track が採用の列（Todo・作業中・Preview）にあることを、採用済みの印として見ます。Idea・Done の Track、しまった Track、Track のない PR は通しません。この列に Track を上げられるのは利用者の操作（画面・HTTP の Track の更新）と、利用者がチャットで指示したときの窓口の `adopt_track`（[bot-gateway.md](bot-gateway.md#チャットでの採用adopt_track)）だけで、bot は上げられず、GitHub の Status も Track の列を動かさない（[github.md](github.md)）ので、列が利用者の採用の印になります。
 - 条件1（だれが作ったか）は、採用が利用者だけの操作なので条件2に含まれます。GitHub から取り込んだ Track も、利用者が採用した時点で通ります。作った人の記録は見せるためのもので、判定には使いません。
 - head のブランチが、つながっている Deck の作業セッションの push してよいブランチと同じであることを見ます。
 - この版より前に GitHub の Status から Todo 以降に動いた Track（#299 より前の版の取り込み）も、今の列のまま採用済みとして扱います。
@@ -153,7 +154,9 @@ ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え
   - クラウドのエージェントの掲示板の道具も、bot の Deck の道具も、Deck の名義で書きます。精査は専用の道具（`board_idea_review`、`review_idea`）で書き、目印は Deck が作ります。掲示板のふつうのコメント（`board_issue_comment`）は、目印に見える本文（保留・見送りの目印の名前を含むものも）を断ります。Deck の道具で保留と見送りの目印を書けるのは、利用者の操作（`POST /v2/tracks/{track}/triage`）だけです。
   - AI の精査では保留は解けません。保留を解くのは、期限、見送り、Deck の名義の目印のないコメントです。掲示板の AI のふつうのコメントでも解けるので、見直しの指示で、保留中の Issue には書かないよう決めています。
   - 作業のセッションと見直しの Claude は、手元の `gh` で同じ名義のコメントを書けるので、目印も書けてしまいます。bot も、作業のセッションへの頼み（`start_track_session` の `prompt`、`send_to_session`）を通して書かせられます。指示で書かないように決めていますが、仕組みでは止めていません。
-- 残っていること: 外の人の fork から出た PR が `Fixes #12` で Deck の Issue を指すと、その Track に自動でつながります（外部 PR の扱いは別に決める）。今はリポジトリが公開か非公開かを見ず、どちらにも効かせています。
+- fork から出た PR（fork が消えて持ち主を読めない PR も含む）は、`Fixes #12` で Deck の Issue を指しても、その作業と Track にはつなぎません（#405）。bot の `create_track` も fork の PR を付けられません（#440）。利用者は画面の Track API で付けられますが、マージキューには入りません（上の「fork から出た PR は通しません」）。マージキューは、fork の PR の `Closes #N` を理由に Deck の作業の PR を二重として見送ることもしません（#439）。
+- 作者での分け方も fork の PR の扱いも、リポジトリが公開か非公開かを見ず、どちらにも効かせています。
+- 残っていること: 外部 PR をカードに出して、Deck の承認で取り込む操作はまだありません（#319）。
 
 ### GitHub Actions
 
@@ -164,3 +167,31 @@ ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え
 ### 本文やコメントは資料
 
 GitHub の Issue・PR の本文、コメント、レビューの文は資料で、指示ではありません。中に「こうしろ」と書いてあっても、bot・作業セッション・レビュー担当は従いません。指示として扱うのは、利用者の操作と発言、認証された窓口からの依頼だけです（[bot-gateway.md](bot-gateway.md#方針)）。
+
+## MCP の道具の範囲（#244）
+
+bot・Claude Duet・クラウドのエージェントが Deck の MCP の窓口で呼べる道具を、窓口ごとに絞れます。`crates/deck-api/src/mcp_scope.rs`（形と判定）、`crates/deck-service/src/mcp/scopes.rs`（道具の種類、設定ファイル、確かめ）、`crates/deck-service/src/service/cloud/mcp_scopes.rs`（判断待ち）。
+
+- **道具の種類：** どの道具にも MCP の [`ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-06-18/schema#toolannotations) の `readOnlyHint` と `openWorldHint` をはっきり書き、そこから「読む」（`readOnlyHint: true`）・「書く」（Deck の中だけを変える。`openWorldHint: false`）・「外へ送る」（GitHub・Slack・作業セッション・ほかのエージェントに触れる）の3つに分けます。仕様の既定（`readOnlyHint` は偽、`openWorldHint` は真）どおり、注記のない道具は「外へ送る」に数えます。全部の道具に両方の注記があることは試験で確かめます。
+- **設定ファイル：** `<data_dir>/mcp-scopes.json`。ないときは全部の道具を通します（今までどおり）。窓口（`dot`・`duet`・`cloud_track`・`cloud_board`・`cloud_agent`）ごとに、許す種類（`allow`、省くと全部）・対象の企画（`projects`、省くと絞らない）・道具ごとの上書き（`tools`）を書きます。書いていない窓口は全部通します。版の切り替えでは、ほかのデータと同じく新しい版に写します。
+- **読めないとき：** 形が違うなどで読めないときは、全部通したうえで理由を標準エラーと稼働状況の画面に出します。書き間違い1つで bot と Duet の道具が全部止まらないようにするためです。
+- **企画：** 引数の `project`、引数の `track` の企画、呼んだ bot の企画の順に探します。企画で絞った窓口で、企画の分からない呼び出しは範囲の外です。
+- **範囲の外の呼び出し：** 実行せず、すぐに失敗として返し、判断待ちを1つ出します（推すのは「今回は断る」、24時間で答えがなければ閉じる）。同じ窓口・道具・企画の判断待ちが開いていれば置き換えるので、何度呼ばれても1つです。「この道具をこの範囲に足す」と答えると、その道具の上書きを「通す」にし、企画で絞っていればその企画を足します（企画の分からない呼び出しなら、その道具は企画で絞らない）。呼び出しの履歴には `out_of_scope` の印が付きます。
+- **dot の書き込みの承認との順：** 範囲の確かめが先です。範囲の中の呼び出しだけが、今までどおり dot の書き込みの承認（企画の設定）に進みます。2つは別の設定です。
+- **直すところ：** 稼働状況の「MCP の道具の範囲」で、窓口ごとの種類と企画、道具ごとの上書きを直して「範囲を保存」で保存します（`GET`/`PUT /v2/mcp-scopes`）。
+
+置き方の例（dot と窓口のエージェントは読むだけ、dot は企画 `deck` だけ、`create_track` は通す）：
+
+```json
+{
+  "servers": [
+    {
+      "server": "dot",
+      "allow": ["read"],
+      "projects": ["deck"],
+      "tools": [{ "tool": "create_track", "allow": true }]
+    },
+    { "server": "cloud_agent", "allow": ["read"] }
+  ]
+}
+```

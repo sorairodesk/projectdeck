@@ -12,6 +12,13 @@ lane_routes! {
         /// 企画のハーネスを選ぶ・既定に戻す。利用者の操作だけで、bot の道具には出さない。
         /// [`crate::SetProjectHarnessRequest`] → [`crate::HarnessesResponse`]
         SetProjectHarness = (Post, "/v2/project-harness", "set_project_harness"),
+        /// 選べる Claude のアカウントの名前と、企画ごとの今の選択とその出どころ（#646）。フォルダの道のりは
+        /// 返さない。→ [`crate::ClaudeAccountsResponse`]
+        GetClaudeAccounts = (Get, "/v2/claude-accounts", "get_claude_accounts"),
+        /// 企画の Claude のアカウントを選ぶ・既定のログインにする・ファイルの対応に戻す。利用者の操作
+        /// だけで、bot の道具には出さない。
+        /// [`crate::SetProjectClaudeAccountRequest`] → [`crate::ClaudeAccountsResponse`]
+        SetProjectClaudeAccount = (Post, "/v2/project-claude-account", "set_project_claude_account"),
         /// 判断待ちの通知（ntfy）の設定と、最後に送った結果（#355）。→ [`crate::NotificationSettings`]
         GetNotificationSettings = (Get, "/v2/notification-settings", "get_notification_settings"),
         /// 通知の設定を変える。利用者の操作だけで、bot の道具には出さない。
@@ -27,6 +34,19 @@ lane_routes! {
         /// 最後に終わった夜のまとめ。まだ一度も終わっていなければ `not_found`。
         /// → [`crate::OvernightSummary`]
         GetOvernightSummary = (Get, "/v2/overnight/summary", "get_overnight_summary"),
+        /// 企画ごとの判断待ちの上限と1日の目安（#272）。→ [`crate::AttentionLimits`]
+        GetAttentionLimits = (Get, "/v2/attention-limits", "get_attention_limits"),
+        /// 企画の判断待ちの上限と1日の目安を決める・消す。利用者の操作だけで、bot の道具には出さない。
+        /// [`crate::SetAttentionLimitRequest`] → [`crate::AttentionLimits`]
+        SetAttentionLimit = (Post, "/v2/attention-limits", "set_attention_limit"),
+        /// 企画の注意予算と背圧の今の状態（#272）。副作用なし（読むだけ）。クエリは `project`。
+        /// → [`crate::AttentionPressureResponse`]
+        GetAttentionPressure = (Get, "/v2/attention-pressure", "get_attention_pressure"),
+        /// 企画の新ポリシーの保存状態と設定世代（強い `ETag`）。→ [`crate::AttentionPressurePolicySnapshot`]
+        GetAttentionPressurePolicy = (Get, "/v2/attention-pressure/{project}/policy", "get_attention_pressure_policy"),
+        /// 企画の新ポリシーを置き換えずに更新する。`If-Match` と `idempotency_key` が必須。利用者の操作だけで、
+        /// bot の道具には出さない。[`crate::SetPressurePolicyRequest`] → [`crate::AttentionPressureResponse`]
+        SetAttentionPressurePolicy = (Put, "/v2/attention-pressure/{project}/policy", "set_attention_pressure_policy"),
         /// Deck の側が使う MCP サーバーの一覧（#88）。値の鍵は返さない。→ [`crate::McpServerList`]
         ListMcpServers = (Get, "/v2/mcp-servers", "list_mcp_servers"),
         /// MCP サーバーを足すか直す。利用者の操作だけで、bot の道具には出さない。

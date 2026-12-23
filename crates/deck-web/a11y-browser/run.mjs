@@ -43,6 +43,7 @@ const ROUTES = [
   { route: "#/search" },
   { route: "#/quick-replies" },
   { route: "#/perf" },
+  { route: "#/search-stats" },
   { route: "#/", label: "#/ その他の欄", mobileOnly: true, after: '[data-ui="tab-item"][data-ui-key="more"]' },
 ];
 
@@ -51,6 +52,8 @@ const VIEWS = [
   { name: "desktop-dark", viewport: { width: 1280, height: 900 }, theme: "dark" },
   { name: "desktop-light", viewport: { width: 1280, height: 900 }, theme: "light" },
   { name: "mobile-dark", viewport: { width: 390, height: 844 }, theme: "dark", mobile: true },
+  // 高いコントラスト（#265）。色の差の約束はダークより強いので、広い画面で1通り見る
+  { name: "desktop-contrast", viewport: { width: 1280, height: 900 }, theme: "contrast" },
 ];
 
 const TYPES = {
@@ -101,7 +104,13 @@ export function serve(webDir, api, { gzip = false } = {}) {
         port: upstream.port,
         method: req.method,
         path: req.url,
-        headers: { ...req.headers, host: upstream.host },
+        // 画面と API は、この台本の上では同じオリジン。サービスは Origin と Host が合わない書き込みを
+        // 断るので、この台本のオリジンから来た書き込みは、サービスのオリジンから来たものとして渡す。
+        headers: {
+          ...req.headers,
+          host: upstream.host,
+          ...(req.headers.origin === `http://${req.headers.host}` ? { origin: upstream.origin } : {}),
+        },
       },
       (answer) => {
         res.writeHead(answer.statusCode ?? 502, answer.headers);
@@ -161,7 +170,7 @@ async function main() {
         isMobile: !!view.mobile,
         hasTouch: !!view.mobile,
         reducedMotion: "reduce",
-        colorScheme: view.theme,
+        colorScheme: view.theme === "light" ? "light" : "dark",
       });
       for (const step of ROUTES) {
         if (step.mobileOnly && !view.mobile) continue;

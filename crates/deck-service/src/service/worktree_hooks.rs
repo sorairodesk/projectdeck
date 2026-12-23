@@ -1,4 +1,6 @@
 //! worktree のフック（`.deck/hooks.json`、#94）の setup を、作業用のセッションを起こすときに動かす。
+//! コミットの前後のフック（`pre-commit`・`post-commit`）も、承認を聞くのはここ。承認したら shim を書き
+//! （`workspace/hooks.rs` の `sync_commit_shims`）、次に起こす作業用のセッションから `git commit` で動く。
 //!
 //! 承認済みの中身なら、セッションを起こしたあと別のスレッドで動かす（セッションは待たせない。結果は
 //! worktree の git フォルダの `deck-hooks.log` に残る）。承認されていない中身なら、コマンドを見せて
@@ -8,12 +10,16 @@
 //! 判断待ちの ID は `worktree-hook:<セッションの ID>:<中身のハッシュ>` にする。答えたときは、セッションの
 //! フォルダで中身をもう一度読み、ハッシュが同じときだけ承認する（聞いたあとに書き換えられた中身を
 //! 承認しない）。
+//!
+//! `preview`（作っているアプリの dev server、#102）も同じ問いで承認を聞き、[`Service::start_preview`] は
+//! 承認した中身だけを動かす（`workspace/preview.rs`）。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use crate::workspace::hooks::{self, Declared, Event};
+use crate::workspace::preview;
 
 use super::*;
 
@@ -72,38 +78,77 @@ fn spawn_setup(worktree: PathBuf, declared: Declared) {
     }
 }
 
-/// 承認を聞く問い。
+/// 承認を聞く問い。書いてある時機ごとにコマンドを並べる。
 fn ask_text(worktree: &Path, declared: &Declared) -> String {
-    let commands: Vec<String> = declared
-        .hooks
-        .setup
-        .iter()
-        .map(|command| {
-            let shown: String = command
+    let mut lines = Vec::new();
+    for event in Event::ALL {
+        let commands = declared.hooks.commands(event);
+        if commands.is_empty() {
+            continue;
+        }
+        let when = match event {
+            Event::Setup => "作業を始めるとき",
+            Event::Remove => "片付けで worktree を外す前",
+            Event::PreCommit => {
+                "作業用のセッションの git commit の前（失敗したらコミットを止める）"
+            }
+            Event::PostCommit => "作業用のセッションの git commit の後",
+            Event::Preview => "プレビューを開いたとき（止めるまで動かす。PORT を渡す）",
+        };
+        lines.push(format!("{}（{when}）:", event.name()));
+        for command in commands {
+            let mut shown: String = command
                 .chars()
                 .map(|c| if c.is_control() { ' ' } else { c })
                 .take(COMMAND_PREVIEW_CHARS)
                 .collect();
-            format!("・{shown}")
-        })
-        .collect();
+            let rest = command
+                .chars()
+                .count()
+                .saturating_sub(COMMAND_PREVIEW_CHARS);
+            if rest > 0 {
+                // 見せていない部分も承認すると動くので、省いたことを必ず書く。
+                shown.push_str(&format!(
+                    "…（あと {rest} 文字。全文は {}）",
+                    hooks::HOOKS_FILE
+                ));
+            }
+            lines.push(format!("・{shown}"));
+        }
+    }
+    let now = if declared.hooks.setup.is_empty() {
+        ""
+    } else {
+        "setup はいま動かします。"
+    };
+    let commit = if declared.hooks.has_commit_hooks() {
+        "コミットの前後のフックは、次に起こす作業用のセッションから動きます。"
+    } else {
+        ""
+    };
+    let preview = if declared.hooks.preview.is_some() {
+        "preview は、プレビューを開いたときに動かし、だれも見なくなったら止めます。"
+    } else {
+        ""
+    };
     format!(
-        "worktree {} の {} に、作業を始めるときに動かすコマンド（setup）が書いてあります。\n{}\n\
-         承認すると、この clone で同じ中身のフックを動かしてよいと記録し、いま動かします（結果は \
-         worktree の git フォルダの {} に残ります）。中身が変わったら、もう一度聞きます。",
+        "worktree {} の {} に、Deck が動かすコマンドが書いてあります。\n{}\n\
+         承認すると、この clone で同じ中身のフックを動かしてよいと記録します。{now}{commit}{preview}\
+         結果は worktree の git フォルダの {} に残ります。中身が変わったら、もう一度聞きます。",
         worktree.display(),
         hooks::HOOKS_FILE,
-        commands.join("\n"),
+        lines.join("\n"),
         hooks::LOG_FILE,
     )
 }
 
 impl Service {
-    /// 作業用のセッション `session` を `worktree` で起こしたときに呼ぶ。まだ動かしていない setup が
-    /// あれば、承認済みなら動かし、そうでなければ判断待ちを出す（同じセッションの同じ中身の問いが
-    /// 開いていれば増やさない）。失敗してもセッションの起動は止めない。
+    /// 作業用のセッション `session` を `worktree` で起こしたときに呼ぶ。承認済みの中身なら、まだ動かして
+    /// いない setup を動かし、コミットのフックの shim を合わせる。承認されていない中身で、まだ動かして
+    /// いない setup かコミットのフックがあれば、判断待ちを出す（同じセッションの同じ中身の問いが開いて
+    /// いれば増やさない）。知らない名前はログに残す。失敗してもセッションの起動は止めない。
     pub(super) fn start_worktree_setup(&self, session: &SessionId, worktree: &Path) {
-        let declared = match hooks::pending(worktree, Event::Setup) {
+        let declared = match hooks::declared(worktree) {
             Ok(Some(declared)) => declared,
             Ok(None) => return,
             Err(error) => {
@@ -115,8 +160,24 @@ impl Service {
                 return;
             }
         };
+        for line in hooks::unknown_lines(&declared.hooks) {
+            eprintln!("deck-service: {}: {line}", worktree.display());
+        }
+        let setup = hooks::pending(worktree, Event::Setup).ok().flatten();
         if hooks::is_approved(worktree, &declared.digest) {
-            spawn_setup(worktree.to_path_buf(), declared);
+            if let Err(error) = hooks::sync_commit_shims(worktree) {
+                eprintln!(
+                    "deck-service: {} のコミットのフックを用意できない: {error}",
+                    worktree.display()
+                );
+            }
+            if let Some(setup) = setup {
+                spawn_setup(worktree.to_path_buf(), setup);
+            }
+            return;
+        }
+        if setup.is_none() && !declared.hooks.has_commit_hooks() && declared.hooks.preview.is_none()
+        {
             return;
         }
         if let Err(error) = self.ask_hook_approval(session, worktree, &declared) {
@@ -170,7 +231,8 @@ impl Service {
         self.record(&mut inner, now, DeckEvent::AttentionOpened(item))
     }
 
-    /// 利用者が答えたフックの承認。承認なら、聞いたときと同じ中身のときだけ承認を記録し、setup を動かす。
+    /// 利用者が答えたフックの承認。承認なら、聞いたときと同じ中身のときだけ承認を記録し、コミットの
+    /// フックの shim を書き、setup を動かす。
     pub(super) fn deliver_hook_answer(&self, item: &AttentionItem) {
         if !approved_chosen(item.answer.as_ref()) {
             return;
@@ -197,6 +259,12 @@ impl Service {
                     eprintln!("deck-service: フックの承認を記録できない: {error}");
                     return;
                 }
+                if let Err(error) = hooks::sync_commit_shims(&worktree) {
+                    eprintln!(
+                        "deck-service: {} のコミットのフックを用意できない: {error}",
+                        worktree.display()
+                    );
+                }
                 if let Ok(Some(declared)) = hooks::pending(&worktree, Event::Setup) {
                     spawn_setup(worktree, declared);
                 }
@@ -206,6 +274,25 @@ impl Service {
                 worktree.display()
             ),
         }
+    }
+}
+
+// 画面と api（#102 の次の段）から呼ぶ。それまでは試験だけが使う。
+#[cfg_attr(not(test), allow(dead_code))]
+impl Service {
+    /// 作業用の worktree `worktree` で、承認された `preview` の dev server を始める（[`preview`]。もう
+    /// 動いていれば今のもの）。出力は Deck のデータのフォルダに残す。画面と api は次の段（#102）。
+    pub(crate) fn start_preview(&self, worktree: &Path) -> Result<preview::Status, String> {
+        preview::start(
+            worktree,
+            self.mcp_calls.data_dir(),
+            preview::Limits::default(),
+        )
+    }
+
+    /// `worktree` のプレビューを止める（終わるまで待つ）。止めたものがあれば `true`。
+    pub(crate) fn stop_preview(&self, worktree: &Path) -> bool {
+        preview::stop(worktree)
     }
 }
 
@@ -325,5 +412,83 @@ mod tests {
         );
         let digest = hooks::declared(&repo).unwrap().unwrap().digest;
         assert!(!hooks::is_approved(&repo, &digest));
+    }
+
+    /// コミットのフックだけの中身も承認を聞き、承認したら shim を書く。中身が変わったら聞き直し、
+    /// 承認し直すまで shim は前に承認した中身のまま。
+    #[test]
+    fn commit_hooks_are_asked_and_their_shims_follow_the_approval() {
+        let home = tempfile::tempdir().unwrap();
+        let places = tempfile::tempdir().unwrap();
+        let repo = places.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        let write = |command: &str| {
+            std::fs::create_dir_all(repo.join(".deck")).unwrap();
+            let json = serde_json::json!({ "pre-commit": [command], "pre-merge": ["x"] });
+            std::fs::write(repo.join(hooks::HOOKS_FILE), json.to_string()).unwrap();
+        };
+        write("echo one");
+        let service = service(home.path());
+        let session = work_session(&service, &repo);
+        let shim = repo.join(".git").join(hooks::SHIM_DIR).join("pre-commit");
+
+        service.start_worktree_setup(&session, &repo);
+        let asks = hook_asks(&service);
+        assert_eq!(asks.len(), 1);
+        assert!(asks[0].ask.contains("pre-commit"), "{}", asks[0].ask);
+        assert!(asks[0].ask.contains("echo one"));
+        assert!(
+            !asks[0].ask.contains("pre-merge"),
+            "知らない名前は承認の問いに載せない"
+        );
+        assert!(!shim.exists(), "承認の前は書かない");
+
+        approve_answer(&service, &asks[0].id, "k1");
+        assert!(std::fs::read_to_string(&shim).unwrap().contains("echo one"));
+
+        write("echo two");
+        service.start_worktree_setup(&session, &repo);
+        let asks = hook_asks(&service);
+        assert_eq!(asks.len(), 1, "変わった中身を聞き直す");
+        assert!(asks[0].ask.contains("echo two"));
+        let text = std::fs::read_to_string(&shim).unwrap();
+        assert!(text.contains("echo one") && !text.contains("echo two"));
+    }
+
+    /// preview だけの中身も承認を聞き、承認するまでプレビューは始めない。承認したら始められる。
+    #[test]
+    fn preview_waits_for_the_approval() {
+        use crate::workspace::preview::tests::{FAKE_SERVER, free_port, set_slot, wait_until};
+        let home = tempfile::tempdir().unwrap();
+        let places = tempfile::tempdir().unwrap();
+        let repo = places.path().join("repo");
+        std::fs::create_dir_all(repo.join(".deck")).unwrap();
+        git(&repo, &["init", "-q"]);
+        set_slot(&repo, free_port());
+        std::fs::write(repo.join(hooks::HOOKS_FILE), FAKE_SERVER).unwrap();
+        let service = service(home.path());
+        let session = work_session(&service, &repo);
+
+        service.start_worktree_setup(&session, &repo);
+        let asks = hook_asks(&service);
+        assert_eq!(asks.len(), 1);
+        assert!(
+            asks[0].ask.contains("preview（プレビューを開いたとき"),
+            "{}",
+            asks[0].ask
+        );
+        assert!(asks[0].ask.contains("http.server"));
+        let error = service.start_preview(&repo).unwrap_err();
+        assert!(error.contains("承認されていない"), "{error}");
+
+        approve_answer(&service, &asks[0].id, "k1");
+        let started = service.start_preview(&repo).unwrap();
+        assert!(wait_until(
+            || preview::status(&repo).is_some_and(|status| status.state == preview::State::Ready)
+        ));
+        assert!(started.log.exists());
+        assert!(service.stop_preview(&repo));
+        assert!(!service.stop_preview(&repo));
     }
 }

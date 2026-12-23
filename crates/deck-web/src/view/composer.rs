@@ -16,8 +16,6 @@
 //! （[`InsertMenu`]、コードの囲み・引用）は、選んだ文に記号を付ける [`Draft::mark`] を、定型文の札は
 //! [`Draft::quick_reply`] を使う。
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ops::Range;
 
 use leptos::html::Textarea;
@@ -31,10 +29,11 @@ use crate::annotate;
 use crate::browser;
 use crate::composer::{
     self, InsertAt, InsertShape, Inserted, Keystroke, Measured, SEND_SHORTCUTS, can_send,
-    fit_height, is_send_key, parse_px, put_back, sized_by_css,
+    fit_height, is_send_key, kept_on_leave, parse_px, put_back, sized_by_css,
 };
-use crate::draft_store::{self, AfterSend};
+use crate::draft_store;
 use crate::insert_menu::{self, Markup};
+use crate::outbox::Outbox;
 use crate::quick_reply;
 use crate::view::attach::{AttachBar, Staged, on_dragover, on_drop, on_paste};
 use crate::view::icons::send_icon;
@@ -42,23 +41,12 @@ use crate::view::insert_menu::InsertMenu;
 use crate::view::markdown::markdown_view;
 use crate::view::session::PaneScroll;
 
-thread_local! {
-    /// いま開いている欄（下書きの保存先の名前 → 欄）。送っている間に画面を移って戻ってきたとき、
-    /// 送れたら新しい欄の文を確かめるのに使う（[`Sending::done`]）。
-    static LIVE_DRAFTS: RefCell<HashMap<String, Draft>> = RefCell::new(HashMap::new());
-}
-
-/// いま開いている、その会話の欄。
-fn live_draft(saved: &str) -> Option<Draft> {
-    LIVE_DRAFTS.with_borrow(|live| live.get(saved).copied())
-}
-
 /// 1つの会話の、書きかけの文と添える写真。
 ///
 /// 会話ごとの鍵（[`crate::composer::DraftKey`]）があれば、書きかけの文を会話ごとにブラウザへ残す
 /// （下書きの自動保存）：作るとき（[`Draft::new`]）に残した文を読んで欄へ戻し、文が変わったら
 /// 少し待ってから残し、送る文を順番待ちに入れて欄を空にしたとき（[`Draft::clear`]）や送れたとき
-/// （[`Sending::done`]）に消す。残すのは文だけで、添える写真は残さない。省データモードでも残す。
+/// 残すのは文だけで、添える写真は残さない。省データモードでも残す。
 #[derive(Clone, Copy)]
 pub struct Draft {
     text: RwSignal<String>,
@@ -100,16 +88,9 @@ impl Draft {
                     browser::save_draft(name.clone(), now);
                 }
             });
-            LIVE_DRAFTS.with_borrow_mut(|live| live.insert(saved.clone(), draft));
             on_cleanup(move || {
                 // 画面を移って欄が片付くときは、待たずに書く。
                 browser::flush_drafts();
-                // 同じ会話の新しい欄が先にできていたら、そちらは外さない。
-                LIVE_DRAFTS.with_borrow_mut(|live| {
-                    if live.get(&saved).is_some_and(|other| other.text == text) {
-                        live.remove(&saved);
-                    }
-                });
             });
         }
         draft
@@ -273,30 +254,32 @@ impl Draft {
         }
     }
 
-    /// いまの文を送り始める。送れたら [`Sending::done`] を呼ぶ。送れなかったときは何もしない
-    /// （欄の文も残した下書きもそのまま）。
-    pub fn sending(self) -> Sending {
-        Sending {
-            draft: self,
-            body: self.text(),
-            saved: self.saved(),
-        }
-    }
-
     /// 送れなかった文を欄へ戻す。書きかけの文があれば、その前に置く。戻した文は下書きとして残る。
     pub fn put_back(self, back: &str) {
         self.text.try_update(|t| *t = put_back(t, back));
     }
 
-    /// 画面を移って欄が片付くときに、まだ送っていない文（順番待ちに残った文）を、書きかけの文の前に
-    /// 置いて下書きとして残す。戻ってきたら欄に戻る。欄が片付く処理（`on_cleanup`）から呼ぶ。
-    pub fn keep_unsent(self, unsent: &str) {
+    /// 画面を移って欄が片付くときに、まだ送っていない文（`outbox` に残った文）を、書きかけの文の前に
+    /// 置いて下書きとして残す（[`crate::composer::kept_on_leave`]）。戻ってきたら欄に戻る。`in_flight`
+    /// なら先頭の文は送っている途中なので残さない。欄が片付く処理（`on_cleanup`）から呼ぶ。
+    pub fn keep_unsent(self, outbox: RwSignal<Outbox>, in_flight: bool) {
         let Some(saved) = self.saved() else {
             return;
         };
         let now = self.text.try_get_untracked().unwrap_or_default();
-        browser::save_draft(saved, put_back(&now, unsent));
+        let Some(kept) = outbox
+            .try_with_untracked(|o| kept_on_leave(&now, o, in_flight))
+            .flatten()
+        else {
+            return;
+        };
+        browser::save_draft(saved, kept);
         browser::flush_drafts();
+    }
+
+    /// 欄の文。自前の `textarea` で書く欄（スレッドの返信の欄）が、下書きの保存だけを使うときに読み書きする。
+    pub fn field(self) -> RwSignal<String> {
+        self.text
     }
 
     /// 文か上げ済みの写真があり、写真を上げている途中でなく、止められていないか（追う）。
@@ -317,56 +300,6 @@ impl Draft {
             .try_get_value()
             .flatten()
             .map(|key| draft_store::storage_key(&key))
-    }
-}
-
-/// 送っている途中の文（[`Draft::sending`]）。
-pub struct Sending {
-    draft: Draft,
-    body: String,
-    saved: Option<String>,
-}
-
-impl Sending {
-    /// 送る文。
-    pub fn body(&self) -> &str {
-        &self.body
-    }
-
-    /// 送れた。その会話の欄（送った欄、または送っている間に画面を移って戻ってきたあとの新しい欄）が
-    /// 送った文のままなら、欄と残した下書きを空にする。送っている間に改行して書き足した文は、
-    /// 書き足した部分だけを残し、書き換えた文はそのままにする（[`draft_store::after_send`]）。
-    /// 欄が無ければ、残した下書きが送った文のままなら消す（戻ってきたとき、送った文と下書きが
-    /// 二重に見えないように）。
-    pub fn done(self) {
-        let field = if self.draft.text.try_get_untracked().is_some() {
-            Some(self.draft)
-        } else {
-            self.saved.as_deref().and_then(live_draft)
-        };
-        let live = field.and_then(|field| field.text.try_get_untracked());
-        let stored = match (&live, &self.saved) {
-            (None, Some(saved)) => browser::stored_draft(saved).map(|r| r.text),
-            _ => None,
-        };
-        match draft_store::after_send(live.as_deref(), stored.as_deref(), &self.body) {
-            AfterSend::Clear => {
-                if let Some(field) = field {
-                    field.clear();
-                }
-            }
-            AfterSend::Keep(added) => {
-                if let Some(field) = field {
-                    field.text.try_set(added);
-                }
-            }
-            AfterSend::Forget => {
-                if let Some(saved) = &self.saved {
-                    browser::forget_draft(saved);
-                }
-            }
-            AfterSend::Leave => {}
-        }
     }
 }
 

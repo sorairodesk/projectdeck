@@ -72,8 +72,11 @@ pub struct LaunchSpec {
     pub first_seq: u32,
     /// 統括 dot で、追加で読ませるフォルダ（リポジトリの clone）。ほかの役割では使わない。
     pub add_dirs: Vec<PathBuf>,
-    /// 統括 dot に渡す MCP の設定（`--mcp-config` の JSON）。ほかの役割では使わない。
+    /// `--mcp-config` に渡す値。統括 dot は Deck の窓口の JSON、作業用のセッションは利用者が足した
+    /// MCP サーバーを書き出したファイルのパス（#88。サービスの PC で動くときだけ）。会話用では使わない。
     pub mcp_config: Option<String>,
+    /// 作業用のセッションに `mcp_config` で渡した MCP サーバーの名前（起動の記録に入れる。値は入れない）。
+    pub mcp_server_names: Vec<String>,
     /// `false` なら会話の記録を残さない（`--no-session-persistence`）。使い捨てのセッションで使う。
     pub persist_session: bool,
     /// `Resume` と `Fork` で、元のセッションの保存済みの累計。CLI の費用の累計は再開先と fork 先に
@@ -99,6 +102,11 @@ pub struct LaunchSpec {
     /// 変わらない。会話用と統括 dot（skill を読まない）と、別の端末で動くセッション（パスがその端末にない）
     /// には渡さない。
     pub plugin_dirs: Vec<PathBuf>,
+    /// 作業のセッションを動かす Claude のアカウント（#646）。`None` はその端末の既定のログイン（今まで
+    /// どおり）。あれば `CLAUDE_CONFIG_DIR` にそのフォルダを渡し、環境のトークン
+    /// （[`crate::CLAUDE_TOKEN_VARS`]）を外す。サービスの PC でも別の端末でも渡す（フォルダの道のりは、
+    /// 呼ぶ側がその端末のものを入れる）。
+    pub claude_account: Option<crate::ClaudeAccount>,
 }
 
 /// セッションを動かす別の端末。[`crate::ProcessCliLauncher`] は
@@ -174,6 +182,9 @@ impl SshKeys {
 pub struct StartedSession {
     pub id: SessionId,
     pub pid: u32,
+    /// 起動する前に読めた CLI の版（#225 の③）。起動の記録（[`crate::launch_stamp`]）に入れる（#671）。
+    /// 別の端末で動かすときと、読めなかったときは `None`。
+    pub cli_version: Option<String>,
 }
 
 /// 権限の確認への答え。deck-service が `AttentionAnswer` の `allow`・`deny` から作る。
@@ -214,6 +225,9 @@ pub enum AgentError {
     Draft(String),
     /// PR のレビューができなかった。理由だけを持つ。
     Review(String),
+    /// 別の目のレビュー（[`crate::AntigravityPrReviewer`]）を、失敗でなく飛ばした（CLI がない、ログインして
+    /// いない、利用の枠が切れた）。理由だけを持つ。呼ぶ側は「別の目のレビューなし（理由）」として残す。
+    ReviewSkipped(String),
     /// 修正して許可した入力を受けられない（断る段階か、見せた入力より上の段階）。権限の確認は開いたまま。
     EditRefused(String),
 }
@@ -233,6 +247,7 @@ impl fmt::Display for AgentError {
             AgentError::Draft(reason)
             | AgentError::Review(reason)
             | AgentError::EditRefused(reason) => f.write_str(reason),
+            AgentError::ReviewSkipped(reason) => write!(f, "レビューを飛ばした（{reason}）"),
         }
     }
 }
@@ -343,4 +358,9 @@ pub trait CliLauncher: Send + Sync {
     fn executor(&self) -> &dyn crate::Executor;
     fn launch(&self, spec: &LaunchSpec)
     -> Result<CliChild<Self::Writer, Self::Reader>, AgentError>;
+    /// `spec` を起動する実行役の CLI の版（#225 の③）。分からなければ `None`（起動は止めない）。
+    /// 別の起動役を包むものは、中身の `cli_version()` をそのまま返す。
+    fn cli_version(&self, _spec: &LaunchSpec) -> Option<String> {
+        None
+    }
 }

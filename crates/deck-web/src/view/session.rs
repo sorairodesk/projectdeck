@@ -328,6 +328,24 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     });
     // タブごとの縦のスクロールの位置。替えたら、そのタブで見ていた所へ戻す。
     let pane = use_context::<PaneScroll>();
+    // ページ全体のスクロールで一番下から離れたか。「最新へ」のボタンを出す目印。
+    // 欄の中のときは PaneScroll.away を使う（dot 画面の jump-latest と同じ目印）。
+    // ページ全体のときだけ window のスクロールを聞く。描いた直後の位置でも出るよう、初期値は今の位置で決める。
+    let page_away = RwSignal::new(!near_bottom());
+    if pane.is_none() {
+        let page_scroll_listener = window_event_listener(leptos::ev::scroll, move |_| {
+            page_away.try_set(!near_bottom());
+        });
+        on_cleanup(move || page_scroll_listener.remove());
+    }
+    let away = Signal::derive(move || match pane {
+        Some(pane) => pane.away.get(),
+        None => page_away.get(),
+    });
+    let jump_latest = move |_| match pane {
+        Some(pane) => pane.jump_to_latest(),
+        None => scroll_to_bottom(),
+    };
     let tab_tops = StoredValue::new([None::<f64>; 4]);
     let switch_tab = move |to: SessionTab| {
         let Some(from) = tab.try_get_untracked() else {
@@ -347,7 +365,11 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     spawn_local(async move {
         match client::fetch_session(&id.get_value()).await {
             Ok(response) => {
-                agent_configs.try_set(chat::agent_config_label(&response.agent_configs));
+                agent_configs.try_set(chat::launch_label(
+                    &response.launches,
+                    response.session.cli_version.as_deref(),
+                    &response.agent_configs,
+                ));
                 fetched.try_set(Some(Info {
                     session: response.session,
                     generated_at: response.generated_at,
@@ -674,7 +696,14 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 }}
             </ol>
         </div>
-        <Footer shared=shared info=info id=id refresh=refresh review=review tab=tab />
+        <div class="chat-foot session-foot">
+            <Show when=move || away.get()>
+                <button type="button" class="jump-latest" on:click=jump_latest>
+                    "最新へ ↓"
+                </button>
+            </Show>
+            <Footer shared=shared info=info id=id refresh=refresh review=review tab=tab />
+        </div>
     }
 }
 
@@ -1189,7 +1218,9 @@ fn SessionComposer(
     use crate::composer::DraftKey;
     use crate::outbox::Outbox;
     use crate::view::composer::{Composer, Draft};
-    use crate::view::send_queue::{OutboxView, QueueOwner, QueuedMessages, drain_outbox};
+    use crate::view::send_queue::{
+        OutboxView, QueueOwner, QueuedMessages, drain_outbox, resume_on_connect,
+    };
 
     let draft = Draft::new(Some(id.with_value(|id| DraftKey::Session(id).key())));
     let preview = RwSignal::new(false);
@@ -1201,9 +1232,7 @@ fn SessionComposer(
     // 送っている途中の文は、届いたかどうか分からないので戻さない。
     on_cleanup(move || {
         let in_flight = running.try_get_untracked().unwrap_or(false);
-        if let Some(unsent) = outbox.try_with_untracked(|o| o.unsent(in_flight)).flatten() {
-            draft.keep_unsent(&unsent);
-        }
+        draft.keep_unsent(outbox, in_flight);
     });
     // 送れたら増やして、順番待ちを取り直す。
     let reload = RwSignal::new(0_u32);
@@ -1255,6 +1284,8 @@ fn SessionComposer(
             }),
         );
     };
+    // つながらずに待っている文は、つながり直したら押した順に送る（#219）。
+    resume_on_connect(shared, outbox, drain);
     // 押せるかどうか（空でない、写真を上げ終えた、終わっていない）は入力欄の部品が確かめてから呼ぶ。
     let send = Callback::new(move |()| {
         outbox.update(|o| o.push_with(draft.text(), draft.staged().take(), client::new_key()));

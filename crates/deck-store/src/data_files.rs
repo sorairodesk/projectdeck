@@ -45,15 +45,56 @@ pub const DATA_FILES: &[&str] = &[
     // 実績の台帳（#247）。Track の決着ごとの実行役と結果。ターンの記録から作り直せない（決着した
     // 時点の結果とつないだ PR の状態を残す）。
     "run-outcomes.jsonl",
+    // Idea・Track に付けた計測の契約（#205）。ほかから作り直せない。
+    "measurement-contracts.json",
+    // 検索の質の記録（#218）。探した語と開いたかの記録で、ほかから作り直せない。
+    "search-log.jsonl",
+    // 窓口（Duet・Muse など）のトークンの指紋と便り（`service/cloud/gateway.rs`、cloud.json の横）。
+    // なくすと窓口のトークンが通らなくなり、作り直して渡し直すことになる。
+    "gateway.json",
+    // 窓口の出来事の控え（#646、`service/cloud/sessions.rs`、cloud.json の横）。状態の変化と送り手ごとの
+    // 読んだ位置。なくすと窓口の read_events が取りこぼしを知らせて今から始め直す。
+    "gateway-events.json",
+    // 窓口から読んでよい企画と、だれがいつ変えたかの記録（#646、`service/cloud/reads.rs`、cloud.json の
+    // 横）。利用者が決めたもので、ほかから作り直せない（なくすと、どの企画も窓口に中身を出さない側に戻る）。
+    "gateway-reads.json",
+    // MCP サーバーの一覧（#88）。画面で足したもので、ほかから作り直せない。
+    "mcp-servers.json",
+    // 判断待ちの通知（ntfy）の、画面で変えた設定（#355）。
+    "notifications.json",
+    // おやすみモードの状態（#412）。なくすと今のモードと、夜の間に Deck が答えた判断待ちの記録
+    // （朝のまとめに使う）が消える。
+    "overnight.json",
+    // PR の節目の知らせ済みの印と CI の直しの繰り返しの記録。なくすと同じ知らせをもう一度送る。
+    "pr-notices.json",
+    // 失敗の記録（#150）。ほかから作り直せない（今の失敗は書き直せるが、過去の分は消える）。
+    "incidents.jsonl",
+    // 週の振り返りの写し（#230）。前の週と照らすのに使い、その週の時点の記録なのでほかから作り直せない。
+    "weekly-reviews.json",
+    // レビューの当たり外れの記録（#249）。
+    "review-findings.jsonl",
+    // MCP の窓口で呼ばれた道具の履歴（#244）。後から辿るための記録。
+    "mcp-calls.jsonl",
+    // MCP の窓口の道具ごとの範囲（#244）。画面と判断待ちで書いたもので、ほかから作り直せない。
+    "mcp-scopes.json",
+    // 画面の表示時間の記録（#243）。版の切り替えで消えないようファイルに残している。
+    "perf.jsonl",
+    // 企画ごとの Claude のアカウントの、画面で選んだもの（#646）。ほかから作り直せない（なくすと
+    // claude-accounts.json の対応に戻る）。
+    "claude-account-choices.json",
+    // 判断の控え（#246）。判断が決まった時点の材料で、あとから作り直せない（材料は後で変わる）。
+    "decision-packs.jsonl",
 ];
 
 /// 写さないもの。どれも理由があって外す。ここにも [`DATA_FILES`] にもない名前は、知らないものとして
 /// 知らせる（新しいデータの置き場所を足したときに、写し忘れに気づけるように）。
-const NOT_COPIED: &[&str] = &[
+pub const NOT_COPIED: &[&str] = &[
     // 保存先。backup_database で Online Backup API を使って写す（ファイルのコピーでは WAL を取りこぼす）。
     "deck.sqlite3",
     // 写しの置き場所そのもの。
     "backups",
+    // 整合性の監査で直す前に取る写し（#242 の④）。新しいものから数件だけ残す。
+    "integrity-backups",
     // 会話・下書き・PR の見直し・前の版の判断の、使い捨ての claude の作業フォルダ。中身は会話の記録
     // （~/.claude/projects/）と保存先に残るので、なくしても作り直せる。
     "chat",
@@ -68,6 +109,8 @@ const NOT_COPIED: &[&str] = &[
     // 端末に入る SSH の鍵（devices の identity_file・known_hosts の置き場所）。鍵は写しに入れない。
     // なくしたら鍵を作り直して端末に登録し直す。
     "ssh",
+    // `deck-service --agent-check` の使い捨ての作業フォルダ。
+    "agent-check",
 ];
 
 /// 名前が SQLite の横のファイルか、書きかけの一時フォルダか。

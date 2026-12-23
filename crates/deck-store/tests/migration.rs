@@ -2,8 +2,17 @@
 
 use deck_api::*;
 use deck_store::{
-    BoardSyncStore, DeckStore, EventsSince, SchemaVersion, SqliteStore, StoreError, StoreLocation,
+    AgentConfigStore, AttentionLimitStore, AttentionPressureStore, BoardSyncStore, DeckStore,
+    EventsSince, IdempotentResponse, SchemaVersion, SqliteStore, StoreError, StoreLocation,
+    StoreWrite, TrackRecord,
 };
+
+/// いまの最新の版（判断の説明パックの移行）。移行を足すときはここだけ直す。
+const LATEST: u32 = 43;
+/// 説明パックの移行の直前の版。
+const BEFORE_LATEST: usize = LATEST as usize - 1;
+/// 区分を ON にしていない保存先が書く「読める最も古い版」。
+const OLDEST_READER: u32 = 22;
 
 fn at() -> Timestamp {
     Timestamp::from_unix_secs(1_796_117_400).unwrap()
@@ -110,8 +119,8 @@ fn v8_reports_are_migrated_to_v9_threads() {
     let store = SqliteStore::open(location).unwrap();
     assert_eq!(
         store.schema_version().unwrap(),
-        SchemaVersion(36),
-        "user_version が 36 になる"
+        SchemaVersion(LATEST),
+        "user_version が最新の版になる"
     );
 
     let state = store.state().unwrap();
@@ -176,7 +185,7 @@ fn thread_created_and_post_added_events_are_in_events_since() {
         backup_dir: dir.path().join("backups"),
     };
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(36));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
 
     // 企画とスレッドを作る。
     store.commit(at(), vec![project()]).unwrap();
@@ -260,7 +269,7 @@ fn v9_to_v10_adds_thread_post_drafts_table() {
         backup_dir: dir.path().join("backups"),
     };
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(36));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
 
     // 投稿を作り、下書きを保存・確認できる。
     let thread_id = ThreadId("th-draft-test".into());
@@ -364,7 +373,7 @@ fn v10_to_v11_keeps_old_data_and_adds_tracks() {
         store.commit(at(), vec![project()]).unwrap();
     }
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(36));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
     let before = store.state().unwrap();
     assert_eq!(before.rev, Rev(1));
     assert_eq!(before.projects.len(), 1);
@@ -437,7 +446,7 @@ fn v15_to_v16_keeps_threads_and_drafts_in_the_project_channel() {
     }
 
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(36));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
     let id = ThreadId("th-old".into());
     let anchor = ThreadAnchor::project(ProjectId("p".into()));
 
@@ -550,7 +559,7 @@ fn v17_to_v18_keeps_tracks_without_order_and_stores_the_order() {
     }
 
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(36));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
     assert_eq!(store.state().unwrap().tracks, vec![plain("a")]);
 
     let waiting = Track {
@@ -624,9 +633,482 @@ fn v27_to_v28_reads_old_waits_without_a_label() {
     }
 
     let store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(36));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
     let outbox = store.outbox().unwrap();
     assert_eq!(outbox.len(), 1);
     assert_eq!(outbox[0].column, Column::Todo);
     assert_eq!(outbox[0].label, None);
+}
+
+#[test]
+fn v38_to_v39_reads_old_tracks_as_imported_and_keeps_new_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let track = Track {
+        id: TrackId("a".into()),
+        project: ProjectId("p".into()),
+        title: "Track a".into(),
+        column: Column::Idea,
+        priority: None,
+        tags: vec![],
+        links: vec![],
+        created_at: at(),
+        updated_at: at(),
+        archived_at: None,
+        after: vec![],
+        auto_start: None,
+        lanes: vec![],
+        model: None,
+    };
+    // V38 までのサービスが作った Track には、作った人の記録がない。
+    {
+        let mut store = SqliteStore::create_up_to_version(location.clone(), 38).unwrap();
+        store
+            .commit(
+                at(),
+                vec![project(), DeckEvent::TrackUpdated(track.clone())],
+            )
+            .unwrap();
+    }
+
+    let mut store = SqliteStore::open(location.clone()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+    assert_eq!(store.state().unwrap().tracks, vec![track.clone()]);
+    let old = store.track_provenance(&track.id).unwrap();
+    assert_eq!(old.created_by, TrackActor::Imported);
+    assert_eq!(old.created_at, None);
+    assert!(old.adoptions.is_empty());
+
+    // 新しい Track の作った人と採用は、Track と同じ書き込みで残る。作った人の2度目は初めのものを残す。
+    let mut todo = Track {
+        id: TrackId("b".into()),
+        column: Column::Todo,
+        ..track.clone()
+    };
+    let adoption = TrackAdoption {
+        at: at2(),
+        by: TrackActor::Gateway("duet".into()),
+        approval: Some("Duet のチャット".into()),
+    };
+    store
+        .write_with_records(
+            at2(),
+            StoreWrite {
+                events: vec![DeckEvent::TrackUpdated(todo.clone())],
+                ..StoreWrite::default()
+            },
+            &[
+                TrackRecord::Created {
+                    track: todo.id.clone(),
+                    by: TrackActor::Dot(CoordinatorId("project-p".into())),
+                },
+                TrackRecord::Created {
+                    track: todo.id.clone(),
+                    by: TrackActor::User,
+                },
+                TrackRecord::Adopted {
+                    track: todo.id.clone(),
+                    adoption: adoption.clone(),
+                },
+            ],
+            None,
+        )
+        .unwrap();
+    let made = store.track_provenance(&todo.id).unwrap();
+    assert_eq!(
+        made,
+        TrackProvenance {
+            track: todo.id.clone(),
+            created_by: TrackActor::Dot(CoordinatorId("project-p".into())),
+            created_at: Some(at2()),
+            adoptions: vec![adoption.clone()],
+        }
+    );
+
+    // 書き込みが失敗したら（すでに使った再送の鍵）、記録も残らない。
+    let key = IdempotencyKey("k".into());
+    let respond = |text: &str| StoreWrite {
+        response: Some(IdempotentResponse {
+            key: key.clone(),
+            response: text.into(),
+        }),
+        ..StoreWrite::default()
+    };
+    store.write(at3(), respond("1")).unwrap();
+    todo.title = "変えた".into();
+    let refused = store.write_with_records(
+        at3(),
+        StoreWrite {
+            events: vec![DeckEvent::TrackUpdated(todo.clone())],
+            ..respond("2")
+        },
+        &[TrackRecord::Adopted {
+            track: todo.id.clone(),
+            adoption: TrackAdoption {
+                at: at3(),
+                by: TrackActor::User,
+                approval: None,
+            },
+        }],
+        None,
+    );
+    assert!(refused.is_err());
+    assert_eq!(store.track_provenance(&todo.id).unwrap(), made);
+
+    // 後の版が足した呼び手の行は、読めなくせずに飛ばす（作った人は取り込みと読む）。
+    let c = rusqlite::Connection::open(&location.database).unwrap();
+    c.execute_batch(
+        r#"INSERT INTO track_creators(track, actor, at) VALUES ('a', '{"kind":"later"}', 0);
+           INSERT INTO track_adoptions(track, at, actor, approval)
+               VALUES ('b', 0, '{"kind":"later"}', NULL);"#,
+    )
+    .unwrap();
+    assert_eq!(
+        store.track_provenance(&track.id).unwrap().created_by,
+        TrackActor::Imported
+    );
+    assert_eq!(store.track_provenance(&todo.id).unwrap(), made);
+}
+
+#[test]
+fn v39_to_v40_starts_with_no_attention_limits_and_keeps_new_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    // V39 までの保存には企画ごとの判断待ちの上限がない（#272）。全企画が既定の上限で読める。
+    {
+        let mut store = SqliteStore::create_up_to_version(location.clone(), 39).unwrap();
+        store.commit(at(), vec![project()]).unwrap();
+    }
+
+    let mut store = SqliteStore::open(location.clone()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+    let before = store.state().unwrap();
+    assert!(before.attention_limits.is_empty());
+
+    store
+        .set_attention_limit(&ProjectId("p".into()), Some((4, Some(20))), at2())
+        .unwrap();
+    drop(store);
+    let store = SqliteStore::open(location).unwrap();
+    let after = store.state().unwrap();
+    assert_eq!(after.rev, before.rev, "上限は出来事に書かない");
+    assert_eq!(
+        after.attention_limits,
+        vec![ProjectAttentionLimit {
+            project: ProjectId("p".into()),
+            hold_limit: 4,
+            daily_target: Some(20),
+            updated_at: at2(),
+        }]
+    );
+}
+
+#[test]
+fn v40_to_v41_reads_old_launches_without_an_account_and_keeps_new_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let stamp = |hash: &str, account: Option<&str>| LaunchStamp {
+        executor: "claude_code".into(),
+        model: Some("sonnet".into()),
+        effort: None,
+        permission_mode: None,
+        settings_hash: hash.into(),
+        at: at(),
+        model_source: None,
+        cli_version: None,
+        claude_account: account.map(Into::into),
+        claude_default_login: false,
+    };
+    let session = SessionId("s".into());
+    // V40 までの起動の記録にはアカウントの名前がない（#646）。名前なしで読める。
+    {
+        drop(SqliteStore::create_up_to_version(location.clone(), 40).unwrap());
+        let c = rusqlite::Connection::open(&location.database).unwrap();
+        c.execute(
+            "INSERT INTO session_launches(session, at, executor, model, settings_hash)
+             VALUES ('s', ?1, 'claude_code', 'sonnet', 'h0')",
+            [at().unix_secs()],
+        )
+        .unwrap();
+    }
+
+    let mut store = SqliteStore::open(location.clone()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+    assert_eq!(store.launch_stamps(&session).unwrap(), [stamp("h0", None)]);
+    store
+        .add_launch_stamp(&session, &stamp("h1", Some("lab")))
+        .unwrap();
+    // 既定のログインで起こした印も残る（印のない古い行とは分かれる）。
+    let default = LaunchStamp {
+        claude_default_login: true,
+        ..stamp("h2", None)
+    };
+    store.add_launch_stamp(&session, &default).unwrap();
+    drop(store);
+    let store = SqliteStore::open(location).unwrap();
+    assert_eq!(
+        store.launch_stamps(&session).unwrap(),
+        [stamp("h0", None), stamp("h1", Some("lab")), default]
+    );
+}
+
+#[test]
+fn v41_to_v42_adds_the_pressure_tables_without_touching_the_legacy_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    // V41 までの保存には新ポリシーの表がない（#272）。旧設定（project_attention_limits）はそのまま読める。
+    {
+        let mut store = SqliteStore::create_up_to_version(location.clone(), 41).unwrap();
+        store.commit(at(), vec![project()]).unwrap();
+        store
+            .set_attention_limit(&ProjectId("p".into()), Some((4, Some(20))), at2())
+            .unwrap();
+    }
+    let mut store = SqliteStore::open(location.clone()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+    assert_eq!(
+        store.state().unwrap().attention_limits.len(),
+        1,
+        "旧設定は唯一の正本のまま"
+    );
+    let project = ProjectId("p".into());
+    assert_eq!(
+        store.pressure_record(&project).unwrap(),
+        None,
+        "行がなければ世代0の未設定 observe"
+    );
+    assert_eq!(store.pressure_audit(&project).unwrap(), Vec::new());
+    let record = deck_api::PressureRecord {
+        generation: 1,
+        ..Default::default()
+    };
+    store
+        .commit_pressure(deck_store::PressureCommit {
+            project: project.clone(),
+            record: record.clone(),
+            legacy: None,
+            idempotency: None,
+            older_version_reply: None,
+            audit: Vec::new(),
+            at: at2(),
+            expect: None,
+        })
+        .unwrap();
+    drop(store);
+    let store = SqliteStore::open(location).unwrap();
+    assert_eq!(store.pressure_record(&project).unwrap(), Some(record));
+}
+
+/// #246: 直前の版（V42）の保存先から、V43（判断の説明パック）が正しく適用される。既存のデータは
+/// そのまま、足す表は空で、`min_reader` は上げない（区分を初めて ON にした取引で上げる）。
+#[test]
+fn the_explanation_migration_adds_the_explanation_tables_and_keeps_existing_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    {
+        drop(SqliteStore::create_up_to_version(location.clone(), BEFORE_LATEST).unwrap());
+        let c = rusqlite::Connection::open(&location.database).unwrap();
+        let before: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name LIKE 'decision_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, 0, "V42 には説明パックの表がない");
+        c.execute(
+            "INSERT INTO session_launches(session, at, executor, model, settings_hash)
+             VALUES ('s', ?1, 'claude_code', 'sonnet', 'h0')",
+            [at().unix_secs()],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(location.clone()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+    assert_eq!(
+        store.launch_stamps(&SessionId("s".into())).unwrap().len(),
+        1,
+        "既存の行は残る"
+    );
+    drop(store);
+    let c = rusqlite::Connection::open(&location.database).unwrap();
+    for table in [
+        "decision_explanation_scopes",
+        "decision_scope_enrollments",
+        "decision_presentations",
+        "decision_explanation_packs",
+        "decision_explanation_receipts",
+        "decision_explanation_corrections",
+        "decision_closure_causes",
+        "decision_answer_deliveries",
+    ] {
+        let rows: i64 = c
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "{table} は空で作られる");
+    }
+    let floor: u32 = c
+        .query_row("SELECT min_reader FROM deck_compat", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(floor, OLDEST_READER, "OFF のままでは前の版を締め出さない");
+}
+
+fn open_decision(id: &str) -> AttentionItem {
+    AttentionItem {
+        id: AttentionId(id.into()),
+        kind: AttentionKind::Decision,
+        status: AttentionStatus::Open,
+        ask: "どれにするか".into(),
+        options: vec!["A".into(), "B".into()],
+        multi_select: false,
+        recommended: Some(0),
+        work: None,
+        session: None,
+        permission: None,
+        answer: None,
+        created_at: at(),
+        resolved_at: None,
+        deadline: None,
+        on_timeout: TimeoutDefault::Hold,
+        premise: None,
+        replaces: None,
+        resolution: None,
+        risk: None,
+        by_policy: None,
+        reversal: None,
+        display: None,
+    }
+}
+
+/// 名前が `prefix` で始まる表の数。
+fn tables_starting_with(location: &StoreLocation, prefix: &str) -> i64 {
+    rusqlite::Connection::open(&location.database)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND substr(name, 1, length(?1)) = ?1",
+            [prefix],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// 注意予算（#272、V42）も説明パック（#246、V43）も知らない V41 の保存先を開くと、両方の表ができ、
+/// 旧い上限の設定と開いている判断待ちはそのまま残る。
+#[test]
+fn a_v41_store_gains_the_pressure_and_explanation_tables_and_keeps_limits_and_open_decisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let before = {
+        let mut store = SqliteStore::create_up_to_version(location.clone(), 41).unwrap();
+        store
+            .commit(
+                at(),
+                vec![project(), DeckEvent::AttentionOpened(open_decision("a1"))],
+            )
+            .unwrap();
+        store
+            .set_attention_limit(&ProjectId("p".into()), Some((4, Some(20))), at2())
+            .unwrap();
+        store.state().unwrap()
+    };
+    assert_eq!(tables_starting_with(&location, "attention_pressure_"), 0);
+    assert_eq!(tables_starting_with(&location, "decision_"), 0);
+
+    let store = SqliteStore::open(location.clone()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+    let after = store.state().unwrap();
+    assert_eq!(after.attention_limits.len(), 1);
+    assert_eq!(after.attention_limits, before.attention_limits);
+    assert_eq!(after.open_attention.len(), 1);
+    assert_eq!(after.open_attention, before.open_attention);
+    assert_eq!(tables_starting_with(&location, "attention_pressure_"), 2);
+    assert_eq!(
+        tables_starting_with(&location, "attention_settings_idempotency"),
+        1
+    );
+    assert_eq!(tables_starting_with(&location, "decision_"), 8);
+}
+
+/// 注意予算の設定を入れた V42 の保存先を開くと、設定が残り、説明パックの表が足される。区分を ON に
+/// しないままなら、V42 までの版で開き直しても読み書きでき、その書き込みは新しい版でも残る。
+#[test]
+fn a_v42_store_keeps_its_pressure_policy_and_stays_open_to_v42_while_scopes_are_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let p = ProjectId("p".into());
+    let commit = |record: &PressureRecord| deck_store::PressureCommit {
+        project: p.clone(),
+        record: record.clone(),
+        legacy: Some(Some((6, None))),
+        idempotency: None,
+        older_version_reply: None,
+        audit: Vec::new(),
+        at: at2(),
+        expect: None,
+    };
+    let policy = PressureRecord {
+        generation: 1,
+        mode: Mode::Enforce,
+        l1: Some(StageConfig {
+            trigger: 4,
+            release: Some(2),
+            source: Some(ReleaseSource::Explicit),
+        }),
+        checked_hold_limit: Some(6),
+        ..Default::default()
+    };
+    {
+        let mut store = SqliteStore::create_up_to_version(location.clone(), 42).unwrap();
+        store.commit(at(), vec![project()]).unwrap();
+        store.commit_pressure(commit(&policy)).unwrap();
+    }
+    assert_eq!(tables_starting_with(&location, "decision_"), 0);
+
+    let store = SqliteStore::open(location.clone()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+    assert_eq!(store.pressure_record(&p).unwrap(), Some(policy.clone()));
+    assert_eq!(store.state().unwrap().attention_limits[0].hold_limit, 6);
+    assert_eq!(tables_starting_with(&location, "decision_"), 8);
+    drop(store);
+
+    let changed = PressureRecord {
+        generation: 2,
+        mode: Mode::Observe,
+        ..policy.clone()
+    };
+    {
+        let mut previous = SqliteStore::create_up_to_version(location.clone(), 42).unwrap();
+        assert_eq!(previous.pressure_record(&p).unwrap(), Some(policy));
+        previous.commit_pressure(commit(&changed)).unwrap();
+        previous
+            .commit(at3(), vec![DeckEvent::AttentionOpened(open_decision("a1"))])
+            .unwrap();
+    }
+    let store = SqliteStore::open(location).unwrap();
+    assert_eq!(store.pressure_record(&p).unwrap(), Some(changed));
+    assert_eq!(
+        store.attention(&AttentionId("a1".into())).unwrap().status,
+        AttentionStatus::Open
+    );
 }

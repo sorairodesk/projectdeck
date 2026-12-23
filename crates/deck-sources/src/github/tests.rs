@@ -221,6 +221,46 @@ fn works_get_column_priority_tags_and_pr() {
 }
 
 #[test]
+fn priority_labels_cover_0_to_4_highest_wins_and_out_of_range_stays_a_tag() {
+    let labels = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| Label {
+                name: (*name).to_string(),
+            })
+            .collect::<Vec<_>>()
+    };
+    // 0 と 4 は、前の版が読めない値なので、この版では優先度にせずタグのまま残す。
+    for name in ["priority:0", "priority:4"] {
+        let (priority, tags) = priority_and_tags(&labels(&[name]));
+        assert_eq!(priority, None, "{name}");
+        assert_eq!(tags, [Tag(name.into())]);
+    }
+    // 複数あれば高いほう（小さい値）を採る。
+    assert_eq!(
+        priority_and_tags(&labels(&["priority:4", "priority:1"])).0,
+        Some(Priority::P1)
+    );
+    assert_eq!(
+        priority_and_tags(&labels(&["priority:3", "priority:0"])).0,
+        Some(Priority::P3)
+    );
+    // 旧3段階の意味は変わらない。
+    assert_eq!(
+        priority_and_tags(&labels(&["priority:1", "priority:2"])).0,
+        Some(Priority::P1)
+    );
+    // 範囲外は優先度にせずタグのまま残す。
+    let (priority, tags) = priority_and_tags(&labels(&["priority:5", "feature"]));
+    assert_eq!(priority, None);
+    assert_eq!(tags, [Tag("priority:5".into()), Tag("feature".into())]);
+    // 優先度ラベルはタグに出さない。
+    let (priority, tags) = priority_and_tags(&labels(&["priority:2", "feature"]));
+    assert_eq!(priority, Some(Priority::P2));
+    assert_eq!(tags, [Tag("feature".into())]);
+}
+
+#[test]
 fn pr_choice_prefers_closing_then_open_then_newest() {
     let prs: Vec<Pr> = serde_json::from_str(&json(vec![
         pr(10, "MERGED", false, "", &[1]),

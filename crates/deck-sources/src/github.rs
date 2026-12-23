@@ -1,7 +1,7 @@
 //! GitHub の企画と作業の取得（`gh`）。呼ばれたときだけ取得し、保存はしない。
 //!
 //! - 企画は設定（[`ProjectConfig`]）から作る。GitHub には企画にあたるものがないため。
-//! - 作業は企画の repo の Issue。列は GitHub Projects の Status、優先度は `priority:1/2/3` のラベル。
+//! - 作業は企画の repo の Issue。列は GitHub Projects の Status、優先度は `priority:0/1/2/3/4` のラベル。
 //! - PR との対応は、PR の「閉じる Issue」と、本文の最初の `Refs #番号`（このプロジェクトの書き方）。
 
 use std::collections::HashMap;
@@ -302,19 +302,17 @@ pub(crate) fn column_from_status(status: &str) -> Result<Column, SourceError> {
     }
 }
 
-/// `priority:1/2/3` を優先度にし、残りのラベルをタグにする。複数あれば高いほうを採る。
+/// `priority:0/1/2/3/4` を優先度にし、残りのラベルをタグにする。複数あれば高いほうを採る。
+/// 範囲外（`priority:5` など）と、この版ではまだ付けない値（[`Priority::WRITABLE`] にない
+/// `priority:0`・`priority:4`）は、優先度にせずタグのまま残す。
 fn priority_and_tags(labels: &[Label]) -> (Option<Priority>, Vec<Tag>) {
     let mut priority: Option<Priority> = None;
     let mut tags = Vec::new();
     for label in labels {
-        let found = match label.name.as_str() {
-            "priority:1" => Priority::P1,
-            "priority:2" => Priority::P2,
-            "priority:3" => Priority::P3,
-            _ => {
-                tags.push(Tag(label.name.clone()));
-                continue;
-            }
+        let Some(found) = Priority::from_github_label(&label.name).filter(|p| p.is_writable())
+        else {
+            tags.push(Tag(label.name.clone()));
+            continue;
         };
         priority = Some(priority.map_or(found, |current| current.min(found)));
     }

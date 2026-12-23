@@ -22,8 +22,11 @@
 //!
 //! # 判断待ちが多いときの止め（#272②）
 //!
-//! 企画の開いている判断待ちが [`ATTENTION_HOLD_LIMIT`] 件以上あれば、その企画では新しい作業の始まりを
-//! 止める。利用者が捌ききれないのに、作業を増やして判断待ちをさらに積まないため。
+//! 企画の開いている判断待ちが上限（企画の設定 `ProjectAttentionLimit::hold_limit`、なければ
+//! [`ATTENTION_HOLD_LIMIT`] 件）以上あれば、その企画では新しい作業の始まりを止める。利用者が捌ききれない
+//! のに、作業を増やして判断待ちをさらに積まないため。上限は企画の設定の画面と
+//! `POST /v2/attention-limits` で変える。止めている企画と戻る条件は `GET /v2/attention-limits` の
+//! `held` に出し、画面の注意の予算の1行に載せる。
 //!
 //! - 止めるもの：Todo の Track の dot への知らせ（ここ）と、前の Track や区画を待つ Track の自動の開始
 //!   （`track_order.rs`）。止まりの見張りも、その企画の Todo を「始まらない」とは数えない。
@@ -33,8 +36,8 @@
 //!   数えない。
 //! - 止めたら、その企画の dot に1回だけ、止めた理由（開いている数と上限）と戻る条件を知らせる。止めている
 //!   企画は `todo_notices.json` の `held` に、止めた時刻・数・知らせた時刻を残す。
-//! - 上限を下回ったら戻す。dot に止めたことを知らせていれば、次の Todo の知らせの頭に、戻したことを
-//!   書く。
+//! - 上限を下回ったら戻す（上限を上げて下回ったときも同じ）。dot に止めたことを知らせていれば、次の
+//!   Todo の知らせの頭に、戻したことを書く。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -42,8 +45,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use deck_api::{
-    AttentionStatus, Column, CoordinatorId, ProjectId, SessionRole, SessionState, Timestamp, Track,
-    TrackId, TrackItem, WorkRef,
+    AttentionItem, AttentionStatus, Column, CoordinatorId, DEFAULT_ATTENTION_HOLD_LIMIT,
+    HeldProject, ProjectId, SessionRole, SessionState, Timestamp, Track, TrackId, TrackItem,
+    WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
@@ -64,9 +68,9 @@ pub(crate) const MAX_TRACKS: usize = 5;
 /// dot の作業セッションのうち、動いているものがこの数以上なら知らせない（ビルドを伴う作業は2〜3まで）。
 pub(crate) const BUSY_LIMIT: usize = 3;
 
-/// 企画の開いている判断待ちがこの数以上なら、新しい作業の始まりを止める（#272②）。今は定数で、
-/// 企画ごとの設定は API の区画で足す。
-pub(crate) const ATTENTION_HOLD_LIMIT: usize = 10;
+/// 企画の開いている判断待ちがこの数以上なら、新しい作業の始まりを止める（#272②）。企画の設定
+/// （[`hold_limit`]）がない企画の上限。
+pub(crate) const ATTENTION_HOLD_LIMIT: usize = DEFAULT_ATTENTION_HOLD_LIMIT as usize;
 
 /// 知らせの頭。dot の指示（`deck-agent` の `dot.rs`）と同じ言葉にする。
 pub(crate) const TODO_NOTICE: &str = "［Deck からの Todo の知らせ］";
@@ -174,11 +178,33 @@ impl TodoNotices {
     }
 }
 
-/// 企画ごとの、開いている判断待ちの数（[`ATTENTION_HOLD_LIMIT`] と比べる）。Track のある企画だけを
+/// 企画の開いている判断待ちの上限。企画の設定があればその値、なければ [`ATTENTION_HOLD_LIMIT`]。
+pub(super) fn hold_limit(state: &StoredState, project: &ProjectId) -> usize {
+    state
+        .attention_limits
+        .iter()
+        .find(|limit| &limit.project == project)
+        .map_or(ATTENTION_HOLD_LIMIT, |limit| {
+            usize::try_from(limit.hold_limit.max(1)).unwrap_or(usize::MAX)
+        })
+}
+
+/// 企画ごとの、開いている判断待ちの数（[`hold_limit`] と比べる）。Track のある企画だけを
 /// 数える。リスクの段階の設定で Deck が答えたものは数えない。
 pub(super) fn open_attention_by_project(state: &StoredState) -> BTreeMap<ProjectId, usize> {
+    open_attention_items_by_project(state)
+        .into_iter()
+        .map(|(project, items)| (project, items.len()))
+        .collect()
+}
+
+/// [`open_attention_by_project`] の数える判断待ちそのもの（#272 の新しい段階制御が、既存の開始ゲートと
+/// 同じ企画帰属・除外規則で、重複なく集計し、最古の作成時刻を読むために使う）。
+pub(super) fn open_attention_items_by_project(
+    state: &StoredState,
+) -> BTreeMap<ProjectId, Vec<&AttentionItem>> {
     let projects: BTreeSet<&ProjectId> = state.tracks.iter().map(|t| &t.project).collect();
-    let mut counts = BTreeMap::new();
+    let mut found: BTreeMap<ProjectId, Vec<&AttentionItem>> = BTreeMap::new();
     for item in state
         .open_attention
         .iter()
@@ -193,36 +219,59 @@ pub(super) fn open_attention_by_project(state: &StoredState) -> BTreeMap<Project
                 || asker.as_ref() == Some(&coordinator_id(project))
                 || stall.as_ref() == Some(*project);
             if of_project {
-                *counts.entry((*project).clone()).or_insert(0) += 1;
+                found.entry((*project).clone()).or_default().push(item);
             }
         }
     }
-    counts
+    found
 }
 
-/// 判断待ちが多いので、新しい作業の始まりを止める企画と、その開いている判断待ちの数。
+/// 判断待ちが多いので、新しい作業の始まりを止める企画と、その開いている判断待ちの数。上限は企画ごと
+/// （[`hold_limit`]）。
 pub(super) fn attention_held(state: &StoredState) -> BTreeMap<ProjectId, usize> {
     open_attention_by_project(state)
         .into_iter()
-        .filter(|(_, open)| *open >= ATTENTION_HOLD_LIMIT)
+        .filter(|(project, open)| *open >= hold_limit(state, project))
+        .collect()
+}
+
+/// 画面に出す、止めている企画（企画の ID の順）。止めた時刻は、定期の処理が残した記録（`held`）から
+/// 読む。上限を変えた直後など、まだ記録がなければ省く。
+pub(super) fn held_projects(state: &StoredState, notices: &TodoNotices) -> Vec<HeldProject> {
+    attention_held(state)
+        .into_iter()
+        .map(|(project, open)| {
+            let since = notices
+                .file
+                .held
+                .get(&project)
+                .filter(|hold| hold.released.is_none())
+                .map(|hold| hold.since);
+            HeldProject {
+                open: u32::try_from(open).unwrap_or(u32::MAX),
+                limit: u32::try_from(hold_limit(state, &project)).unwrap_or(u32::MAX),
+                since,
+                project,
+            }
+        })
         .collect()
 }
 
 /// 止めたことを dot に知らせる本文。
-fn hold_text(open: usize) -> String {
+fn hold_text(open: usize, limit: usize) -> String {
     format!(
-        "{TODO_NOTICE}この企画の開いている判断待ちが {open} 件あり、上限の {ATTENTION_HOLD_LIMIT} 件に\
+        "{TODO_NOTICE}この企画の開いている判断待ちが {open} 件あり、上限の {limit} 件に\
          届いたので、Deck は新しい作業の始まり（Todo の Track の知らせと、前の Track を待つ Track の自動の\
          開始）を止めました。利用者が判断待ちを捌くまで、新しい Todo の Track は始めないでください。\
-         今動いている作業はそのまま続けてください。開いている判断待ちが {ATTENTION_HOLD_LIMIT} 件を\
+         今動いている作業はそのまま続けてください。開いている判断待ちが {limit} 件を\
          下回れば、Deck が知らせを戻します。"
     )
 }
 
 /// 戻したことを、次の Todo の知らせの頭に書く1行。
-fn released_text(open: usize) -> String {
+fn released_text(open: usize, limit: u32) -> String {
     format!(
-        "開いている判断待ちが {open} 件に減った（上限 {ATTENTION_HOLD_LIMIT} 件）ので、止めていた \
+        "開いている判断待ちが {open} 件で上限の {limit} 件を下回ったので、止めていた \
          Todo の Track の知らせを戻します。"
     )
 }
@@ -290,10 +339,14 @@ fn adopted_issues(track: &Track, state: &StoredState) -> Vec<u32> {
 
 /// 送る知らせの本文。Track ごとに、採用している Issue の番号を添える（ほかの Issue で始めると、また
 /// 承認待ちになるため）。
-fn notice_text(tracks: &[(&Track, Vec<u32>)], more: usize, released: Option<usize>) -> String {
+fn notice_text(
+    tracks: &[(&Track, Vec<u32>)],
+    more: usize,
+    released: Option<(usize, u32)>,
+) -> String {
     let mut head = TODO_NOTICE.to_owned();
-    if let Some(open) = released {
-        head.push_str(&released_text(open));
+    if let Some((open, limit)) = released {
+        head.push_str(&released_text(open, limit));
     }
     let mut lines = vec![format!(
         "{head}作業の始まっていない Todo の Track が {} 件あります。",
@@ -323,21 +376,23 @@ fn update_holds(
     holds: &mut BTreeMap<ProjectId, Hold>,
     held: &BTreeMap<&ProjectId, usize>,
     counts: &BTreeMap<ProjectId, usize>,
+    limit_of: impl Fn(&ProjectId) -> usize,
     now: Timestamp,
 ) -> bool {
     let before = holds.clone();
     for (project, open) in held {
         let open = u32::try_from(*open).unwrap_or(u32::MAX);
+        let limit = limit_of(project);
         let fresh = Hold {
             since: now,
             open,
-            limit: u32::try_from(ATTENTION_HOLD_LIMIT).unwrap_or(u32::MAX),
+            limit: u32::try_from(limit).unwrap_or(u32::MAX),
             told: None,
             released: None,
         };
         let hold = holds.entry((*project).clone()).or_insert_with(|| {
             eprintln!(
-                "deck-service: 企画 {project} の開いている判断待ちが {open} 件（上限 {ATTENTION_HOLD_LIMIT} 件）なので、新しい作業の始まりを止める"
+                "deck-service: 企画 {project} の開いている判断待ちが {open} 件（上限 {limit} 件）なので、新しい作業の始まりを止める"
             );
             fresh.clone()
         });
@@ -346,15 +401,19 @@ fn update_holds(
             hold.released = None;
         }
         hold.open = open;
+        // 止めている間に上限を変えたら、戻す条件として今の上限を残す。
+        hold.limit = u32::try_from(limit).unwrap_or(u32::MAX);
     }
     for (project, hold) in holds.iter_mut() {
         if hold.released.is_none() && !held.contains_key(project) {
             let open = counts.get(project).copied().unwrap_or(0);
             eprintln!(
-                "deck-service: 企画 {project} の開いている判断待ちが {open} 件に減ったので、新しい作業の始まりを戻す"
+                "deck-service: 企画 {project} の開いている判断待ちが {open} 件で上限を下回ったので、新しい作業の始まりを戻す"
             );
             hold.released = Some(now);
             hold.open = u32::try_from(open).unwrap_or(u32::MAX);
+            // 上限を上げて戻したときも、戻した時点の上限で伝える。
+            hold.limit = u32::try_from(limit_of(project)).unwrap_or(u32::MAX);
         }
     }
     holds.retain(|_, hold| hold.released.is_none() || hold.told.is_some());
@@ -371,10 +430,14 @@ impl Service {
         let state = lock(&self.inner).store.state()?;
         let now = self.clock.now();
         let waiting = self.waiting_todo(&state);
+        // 未解決の件数は1回だけ数え、新ポリシーの段の更新と、旧い開始ゲートの両方で使う。
         let counts = open_attention_by_project(&state);
+        // 新ポリシー（#272）の段の入った時刻を、最新の実測に合わせる。ここでの旧い開始ゲートの判定は変えない。
+        self.tick_pressure_locked(&state, &counts, now);
+        let limit_of = |project: &ProjectId| hold_limit(&state, project);
         let held: BTreeMap<&ProjectId, usize> = counts
             .iter()
-            .filter(|(_, open)| **open >= ATTENTION_HOLD_LIMIT)
+            .filter(|(project, open)| **open >= limit_of(project))
             .map(|(project, open)| (project, *open))
             .collect();
         // 止めたことを知らせる企画：始めるもの（Todo の Track か、自動で始める Track）があるもの。
@@ -407,7 +470,7 @@ impl Service {
                 .collect();
             notices.file.tracks.retain(|id, _| in_todo.contains(id));
             let mut changed = before != (notices.file.tracks.len(), notices.file.sent.len());
-            changed |= update_holds(&mut notices.file.held, &held, &counts, now);
+            changed |= update_holds(&mut notices.file.held, &held, &counts, limit_of, now);
             // 止めた企画の dot に、止めたことを1回だけ知らせる。
             for (project, open) in &held {
                 let dot = coordinator_id(project);
@@ -424,7 +487,7 @@ impl Service {
                 }
                 hold.told = Some(now);
                 changed = true;
-                sent.push((dot, hold_text(*open)));
+                sent.push((dot, hold_text(*open, limit_of(project))));
             }
             for (project, list) in &waiting {
                 let dot = coordinator_id(project);
@@ -473,7 +536,7 @@ impl Service {
                     .file
                     .held
                     .remove(*project)
-                    .map(|_| counts.get(*project).copied().unwrap_or(0));
+                    .map(|hold| (counts.get(*project).copied().unwrap_or(0), hold.limit));
                 sent.push((dot, notice_text(&listed, rest.len(), released)));
             }
             if changed {
@@ -617,6 +680,33 @@ mod tests {
     }
 
     #[test]
+    fn waiting_tracks_put_p0_first_p4_before_unlabelled() {
+        // P0・P4・未設定が混在しても、P0 → P2 → P4 → 未設定（古い順）の並びになる。
+        let state = StoredState {
+            tracks: vec![
+                track("p4", Column::Todo, Some(Priority::P4), 1),
+                track("unlabelled-old", Column::Todo, None, 2),
+                track("p0", Column::Todo, Some(Priority::P0), 3),
+                track("p2", Column::Todo, Some(Priority::P2), 4),
+                track("unlabelled-new", Column::Todo, None, 5),
+            ],
+            works: [1, 2, 3, 4, 5]
+                .into_iter()
+                .map(|issue| work(issue, "採用"))
+                .collect(),
+            ..StoredState::default()
+        };
+        let cloud = |_: &TrackId| false;
+        let outside = Outside { cloud: &cloud };
+        let waiting = waiting_tracks(&state, &outside);
+        let ids: Vec<&str> = waiting[&ProjectId("p".into())]
+            .iter()
+            .map(|t| t.id.0.as_str())
+            .collect();
+        assert_eq!(ids, ["p0", "p2", "p4", "unlabelled-old", "unlabelled-new"]);
+    }
+
+    #[test]
     fn the_notice_names_each_track_and_the_rest() {
         let mut a = track("a", Column::Todo, None, 12);
         // Idea の Track にもつないだ Issue（#13）は知らせに載せない（そこから始めると承認待ちになる）。
@@ -641,10 +731,10 @@ mod tests {
         assert!(text.contains("ほか 2 件"), "{text}");
         assert!(!text.contains("戻します"), "{text}");
         // 止めていたのを戻したあとの最初の知らせは、頭にそう書く。
-        let text = notice_text(&[(&a, issues)], 0, Some(4));
+        let text = notice_text(&[(&a, issues)], 0, Some((4, 10)));
         assert!(
             text.starts_with(&format!(
-                "{TODO_NOTICE}開いている判断待ちが 4 件に減った（上限 10 件）ので"
+                "{TODO_NOTICE}開いている判断待ちが 4 件で上限の 10 件を下回ったので"
             )),
             "{text}"
         );
@@ -727,6 +817,10 @@ mod tests {
         assert!(attention_held(&many).is_empty(), "下回れば戻す");
     }
 
+    fn ten(_: &ProjectId) -> usize {
+        ATTENTION_HOLD_LIMIT
+    }
+
     #[test]
     fn holds_are_kept_until_the_dot_hears_they_ended() {
         let p = ProjectId("p".into());
@@ -737,6 +831,7 @@ mod tests {
             &mut holds,
             &BTreeMap::from([(&p, 10)]),
             &counts(10),
+            ten,
             at(1)
         ));
         assert_eq!(holds[&p].since, at(1));
@@ -745,6 +840,7 @@ mod tests {
             &mut holds,
             &BTreeMap::from([(&p, 12)]),
             &counts(12),
+            ten,
             at(2)
         ));
         assert_eq!((holds[&p].since, holds[&p].open), (at(1), 12));
@@ -752,6 +848,7 @@ mod tests {
             &mut holds,
             &BTreeMap::from([(&p, 12)]),
             &counts(12),
+            ten,
             at(3)
         ));
         // dot に知らせる前に下回れば、伝えることがないので記録ごと消す。
@@ -759,24 +856,37 @@ mod tests {
             &mut holds,
             &BTreeMap::new(),
             &counts(9),
+            ten,
             at(4)
         ));
         assert!(holds.is_empty());
         // 知らせたあとに下回れば、戻した時刻を残す（次の Todo の知らせで伝える）。
-        update_holds(&mut holds, &BTreeMap::from([(&p, 10)]), &counts(10), at(5));
+        update_holds(
+            &mut holds,
+            &BTreeMap::from([(&p, 10)]),
+            &counts(10),
+            ten,
+            at(5),
+        );
         holds.get_mut(&p).unwrap().told = Some(at(5));
-        update_holds(&mut holds, &BTreeMap::new(), &counts(3), at(6));
+        update_holds(&mut holds, &BTreeMap::new(), &counts(3), ten, at(6));
         assert_eq!(holds[&p].released, Some(at(6)));
         assert_eq!(holds[&p].open, 3);
         // 伝える前にまた届いたら、止めたままにする（知らせ直さない）。
-        update_holds(&mut holds, &BTreeMap::from([(&p, 11)]), &counts(11), at(7));
+        update_holds(
+            &mut holds,
+            &BTreeMap::from([(&p, 11)]),
+            &counts(11),
+            ten,
+            at(7),
+        );
         assert_eq!(holds[&p].released, None);
         assert_eq!(holds[&p].told, Some(at(5)));
     }
 
     #[test]
     fn the_hold_notice_names_the_count_and_the_way_back() {
-        let text = hold_text(12);
+        let text = hold_text(12, 10);
         assert!(text.starts_with(TODO_NOTICE), "{text}");
         assert!(text.contains("12 件"), "{text}");
         assert!(text.contains("上限の 10 件"), "{text}");
@@ -798,6 +908,7 @@ mod tests {
             &mut notices.file.held,
             &BTreeMap::from([(&p, 10)]),
             &BTreeMap::from([(p.clone(), 10)]),
+            ten,
             at(10),
         );
         notices.save();
@@ -812,5 +923,89 @@ mod tests {
         )
         .unwrap();
         assert!(TodoNotices::open(dir.path()).file.held.is_empty());
+    }
+    #[test]
+    fn each_project_is_held_at_its_own_limit() {
+        let mut other = track("other", Column::Todo, None, 2);
+        other.project = ProjectId("q".into());
+        let p = ProjectId("p".into());
+        let mut state = StoredState {
+            tracks: vec![track("a", Column::Todo, None, 1), other],
+            open_attention: (0..4)
+                .map(|i| ask(&format!("p{i}"), Some("p"), None))
+                .chain((0..4).map(|i| ask(&format!("q{i}"), Some("q"), None)))
+                .collect(),
+            ..StoredState::default()
+        };
+        // 設定のない企画は 10 のまま。
+        assert_eq!(hold_limit(&state, &p), ATTENTION_HOLD_LIMIT);
+        assert!(attention_held(&state).is_empty());
+        state.attention_limits = vec![deck_api::ProjectAttentionLimit {
+            project: p.clone(),
+            hold_limit: 4,
+            daily_target: Some(12),
+            updated_at: at(0),
+        }];
+        let held = attention_held(&state);
+        assert_eq!(
+            held,
+            BTreeMap::from([(p.clone(), 4)]),
+            "q は設定がないので 10 のまま"
+        );
+        // 画面に出す止めている企画。止めた時刻は定期の処理が残した記録から読む。
+        let mut notices = TodoNotices::default();
+        assert_eq!(
+            held_projects(&state, &notices),
+            [HeldProject {
+                project: p.clone(),
+                open: 4,
+                limit: 4,
+                since: None,
+            }]
+        );
+        let counts = open_attention_by_project(&state);
+        let limit_of = |project: &ProjectId| hold_limit(&state, project);
+        update_holds(
+            &mut notices.file.held,
+            &BTreeMap::from([(&p, 4)]),
+            &counts,
+            limit_of,
+            at(3),
+        );
+        assert_eq!(notices.file.held[&p].limit, 4);
+        assert_eq!(held_projects(&state, &notices)[0].since, Some(at(3)));
+        // 上限を上げれば、数が同じでも戻る。
+        state.attention_limits[0].hold_limit = 5;
+        assert!(attention_held(&state).is_empty());
+        assert!(held_projects(&state, &notices).is_empty());
+    }
+
+    #[test]
+    fn a_hold_follows_a_changed_limit_and_tells_it_on_release() {
+        let p = ProjectId("p".into());
+        let counts = |open: usize| BTreeMap::from([(p.clone(), open)]);
+        let mut holds = BTreeMap::new();
+        update_holds(
+            &mut holds,
+            &BTreeMap::from([(&p, 6)]),
+            &counts(6),
+            |_: &ProjectId| 6,
+            at(1),
+        );
+        assert_eq!(holds[&p].limit, 6);
+        // 止めている間に上限を下げたら、戻る条件も今の上限にする。
+        update_holds(
+            &mut holds,
+            &BTreeMap::from([(&p, 6)]),
+            &counts(6),
+            |_: &ProjectId| 3,
+            at(2),
+        );
+        assert_eq!((holds[&p].since, holds[&p].limit), (at(1), 3));
+        let text = hold_text(6, 3);
+        assert!(text.contains("上限の 3 件"), "{text}");
+        assert!(text.contains("3 件を下回れば"), "{text}");
+        let text = released_text(2, 3);
+        assert!(text.contains("2 件で上限の 3 件を下回った"), "{text}");
     }
 }

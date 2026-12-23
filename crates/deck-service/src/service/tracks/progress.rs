@@ -4,11 +4,12 @@
 //! `report_progress` で節目を書いていた。どちらも Deck が知っている状態の写しなので、ここで書く。
 //!
 //! - 節目は、Deck の記録から決まる出来事に鍵を付けて見つける（[`milestones`]）。作業のセッションを
-//!   始めた、PR を作った、Ready にした、マージキューに入った・外れた、merge された・閉じた。
+//!   始めた、前の Track が終わって自動で作業を始めた（もう持っているセッションへ続きを送ったときも）、
+//!   PR を作った、Ready にした、マージキューに入った・外れた、merge された・閉じた。
 //! - 定期の処理のたびに鍵の集まりを作り、前の回になかった鍵だけを新しい節目として扱う。起動して最初の
 //!   回は今ある鍵を覚えるだけにする（止まっていたあいだの節目は書かない。`merge_queue/notices.rs` と同じ）。
 //! - 列は前へ進む向きだけで、新しい節目が出たときに1回だけ動かす。作業のセッションを始めたか、Issue を
-//!   閉じる PR ができたら Todo から作業中へ。PR が Ready になったか、マージキューに入ったら、Todo か作業中
+//!   閉じる PR ができたか、自動で作業を始めたら Todo から作業中へ。PR が Ready になったか、マージキューに入ったら、Todo か作業中
 //!   から Preview へ。Idea は動かさない（Idea → Todo はやると決める判断なので bot が動かす）。Done への
 //!   移動は `done.rs`が受け持つ。利用者が手で戻した列は、次の節目まで戻さない。
 //! - GitHub Projects へは、ほかの列の変更と同じ outbox で書く。Project でもう同じか先の列にある項目には
@@ -93,7 +94,7 @@ pub(in crate::service) fn column_name(column: Column) -> &'static str {
         Column::Idea => "Idea",
         Column::Todo => "Todo",
         Column::InProgress => "WIP",
-        Column::Preview => "Review",
+        Column::Preview => "Preview",
         Column::Done => "Done",
     }
 }
@@ -136,13 +137,34 @@ pub(crate) fn milestones(state: &StoredState) -> Vec<Milestone> {
             .collect();
         sessions.sort();
         sessions.dedup();
-        for session in sessions {
+        for session in &sessions {
             found.push(Milestone {
                 key: format!("start:{}:{}", id.0, session.0),
                 track: id.clone(),
                 text: Some("作業のセッションを始めた".into()),
                 advance: Some(Column::InProgress),
                 merged_into: None,
+            });
+        }
+        // 前の Track が終わって、自動で作業を始めた。もう持っているセッションへ続きを送ったときは、
+        // セッションを始めた節目が出ないので、これで作業中へ進める（#715）。新しいセッションを始めた
+        // ときは、その行にまとめる。
+        if let Some(AutoStart {
+            started:
+                Some(AutoStarted {
+                    at,
+                    session: Some(session),
+                    error: None,
+                }),
+            ..
+        }) = &track.auto_start
+        {
+            found.push(Milestone {
+                key: format!("auto-start:{}:{}:{}", id.0, session.0, at.unix_secs()),
+                track: id.clone(),
+                text: Some("前の Track が終わったので、作業を続けた".into()),
+                advance: Some(Column::InProgress),
+                merged_into: Some(format!("start:{}:{}", id.0, session.0)),
             });
         }
         // PR の節目。
@@ -342,13 +364,16 @@ impl Service {
                 events,
                 moves,
                 response: None,
+
+                ..StoreWrite::default()
             },
         )?;
         self.publish(&inner, rev, count)?;
         Ok(moved)
     }
 
-    /// Track のスレッドに節目を書く。スレッドがなければ作る。
+    /// Track のスレッドに節目を書く。スレッドがなければ作る。投稿が `runtime` と `inner` のロックを取るので、
+    /// どちらも持たずに呼ぶ。
     pub(in crate::service) fn post_milestone(
         &self,
         state: &StoredState,

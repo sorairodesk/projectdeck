@@ -25,16 +25,16 @@ use std::time::Duration;
 
 use deck_agent::otel::TraceExport;
 use deck_agent::{
-    AgentCheck, ClaudeIdeaDrafter, ClaudePrReviewer, ClaudeRuntime, DEFAULT_AGENT_CHECK_TIMEOUT,
-    ProcessCliLauncher, ProcessPool, run_agent_check,
+    AgentCheck, AntigravityPrReviewer, ClaudeIdeaDrafter, ClaudePrReviewer, ClaudeRuntime,
+    DEFAULT_AGENT_CHECK_TIMEOUT, PrReviewer, ProcessCliLauncher, ProcessPool, run_agent_check,
 };
 use deck_api::HostId;
 use deck_service::{
     ApiToken, ClientAddr, ClientAddressListener, CloudAccess, CommandLauncher, Deps, Devices,
     DiffPlaces, DuetGateway, FileConfig, HARNESS_FEATURE, HostMonitor, MergeQueue,
-    PROXY_V1_FEATURE, Service, Shell, SlackAccess, SystemClock, SystemDeployer, TailscaleIdentity,
-    Workspaces, check_harnesses, cloud_router, examine_config, has_refusal, mcp_router,
-    router_with_web, spawn_background,
+    PROXY_V1_FEATURE, SecondReview, Service, Shell, SlackAccess, SystemClock, SystemDeployer,
+    TailscaleIdentity, Workspaces, check_harnesses, cloud_router, examine_config, has_refusal,
+    mcp_router, router_with_web, spawn_background,
 };
 use deck_sources::{
     ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubIssueWriter, GitHubMergeQueue,
@@ -118,6 +118,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Vec::new()
         }
     };
+    // 別の目のレビュー（設定の隣の second-review.json、#685）。読めなければ、確かめるときは断り、
+    // 起動するときは使わずに続ける（2人目のレビューは merge を止めないので、なくても動く）。
+    let second_review = match deck_service::load_second_review(Path::new(path)) {
+        Ok(settings) => settings,
+        Err(error) if check => return Err(error.into()),
+        Err(error) => {
+            eprintln!("deck-service: {error}（別の目のレビューは使わない）");
+            None
+        }
+    };
+    if let Some(settings) = second_review.as_ref().filter(|s| !s.ignored.is_empty()) {
+        eprintln!(
+            "deck-service: {} の知らない欄を読み飛ばした: {}",
+            deck_service::SECOND_REVIEW_FILE,
+            settings.ignored.join("、")
+        );
+    }
+    // 企画ごとの Claude のアカウント（設定の隣の claude-accounts.json、#646）。読めなければ、確かめる
+    // ときも起動するときも断る（読めないまま起動すると、その企画を黙って既定のアカウントで動かすため）。
+    let claude_accounts = deck_service::load_claude_accounts(Path::new(path), &config)?;
+    if !claude_accounts.ignored.is_empty() {
+        eprintln!(
+            "deck-service: {} の知らない欄を読み飛ばした: {}",
+            deck_service::CLAUDE_ACCOUNTS_FILE,
+            claude_accounts.ignored.join("、")
+        );
+    }
     // 危ない設定の組み合わせ。待ち受けを始める前に調べる。
     let findings = examine_config(&config, Path::new(path));
     if check {
@@ -214,7 +241,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .into_iter()
         .chain(duet.iter().map(|d| d.dir.clone())),
     );
-    let transcripts = Arc::new(TranscriptReader::for_home(&home).with_exclusions(exclusions));
+    // claude-accounts.json に書いたアカウントは、使う企画がなくても、このPCのフォルダの会話の記録と
+    // 起動中の一覧を読む（#646）。`~/` はこのPCの HOME で解く。
+    let account_dirs: Vec<(String, std::path::PathBuf)> = claude_accounts
+        .on_host(&host)
+        .into_iter()
+        .filter_map(|account| match account.local_dir(Some(&home)) {
+            Ok(dir) => Some((account.name, dir)),
+            Err(error) => {
+                eprintln!(
+                    "deck-service: Claude のアカウント {} を読まない: {error}",
+                    account.name
+                );
+                None
+            }
+        })
+        .collect();
+    let transcripts = Arc::new(
+        TranscriptReader::for_home(&home)
+            .with_exclusions(exclusions)
+            .with_accounts(account_dirs.clone()),
+    );
     let projects: Vec<_> = config
         .projects
         .iter()
@@ -289,7 +336,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ),
         agent_source: Arc::new(ClaudeSessions::new(
             host.clone(),
-            ClaudeAgentsSource::new(host),
+            ClaudeAgentsSource::new(host).with_accounts(account_dirs.clone()),
             transcripts.clone(),
         )),
         transcripts,
@@ -299,6 +346,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         host_names: config.host_names.clone(),
         ideas: IdeaStore::new(settings.data_dir.join("ideas")),
         issues: GitHubIssueWriter::new(projects).with_accounts(gh_accounts.clone()),
+        // 来週の材料を選ぶ使い捨ての `claude` の作業フォルダ。下書きと同じ置き場の中なので、セッションの
+        // 一覧に出ない。
+        picker: Arc::new(deck_agent::ClaudeWeeklyPicker::new(
+            ProcessCliLauncher::default(),
+            draft_dir.join("weekly-picks"),
+            "sonnet",
+        )),
         drafter: Arc::new(ClaudeIdeaDrafter::new(
             ProcessCliLauncher::default(),
             draft_dir,
@@ -372,10 +426,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     service.enable_host_monitor(
         HostMonitor::system(config.pool_limits().max_live_processes)
-            .with_claude_prices(claude_prices),
+            .with_claude_prices(claude_prices)
+            // 5時間の枠はアカウントごとに別なので、分けて数える（#646）。
+            .with_claude_accounts(account_dirs),
     )?;
     // 作業セッションに渡す AI の構成（docs/agent-config.md）。
     service.enable_agent_plugins(config.agent_plugins())?;
+    // 企画ごとの Claude のアカウント（docs/claude-accounts.md）。作業セッションだけに使う。画面で選んだ
+    // 対応は claude-account-choices.json に残し、ファイルの対応より先に使う。
+    service.enable_claude_accounts_saved(
+        claude_accounts,
+        Arc::new(deck_agent::ProcessLoginCheck::default()),
+        settings.data_dir.join("claude-account-choices.json"),
+    )?;
     // CI の直しの止めどころ。落ちた検査の名前は owner ごとのアカウントの gh で読む。
     service.enable_fix_loop(deck_service::FixLoop {
         settings: config.fix_loop_settings(),
@@ -399,15 +462,37 @@ async fn main() -> Result<(), Box<dyn Error>> {
         // キューに入れるかの判断は、AI でなく決まりで行う。
         let reviewer = ClaudePrReviewer::new(
             ProcessCliLauncher::default(),
-            review_dir,
+            review_dir.clone(),
             config.default_models().coordinator,
         );
-        service.enable_merge_queue(MergeQueue::new(
+        let mut queue = MergeQueue::new(
             queue_repos,
             Arc::new(GitHubMergeQueue::default().with_accounts(gh_accounts.clone())),
             Arc::new(SystemDeployer),
             Arc::new(reviewer),
-        ))?;
+        );
+        // 2人目のレビュー担当（別の会社のモデル、#685）。1人目が通した PR のうち、決めた区画か
+        // ファイルに触るものを読む。merge を止めるのは再現を付けた「誤り」だけ。
+        if let Some(settings) = &second_review {
+            let second = AntigravityPrReviewer::new(
+                settings.program.clone(),
+                review_dir.join("antigravity"),
+                settings.model.clone(),
+            )
+            .with_timeout(settings.timeout);
+            eprintln!(
+                "deck-service: 別の目のレビュー: {}（区画 {}、ファイル {} 件）",
+                second.name(),
+                settings.lanes.join("・"),
+                settings.paths.len()
+            );
+            queue = queue.with_second_review(SecondReview {
+                reviewer: Arc::new(second),
+                lanes: settings.lanes.clone(),
+                paths: settings.paths.clone(),
+            });
+        }
+        service.enable_merge_queue(queue)?;
     }
     // Slack の読み取り。トークンはファイルの場所だけを curl に渡し、サービスは中身を読まない。
     if let Some(slack) = config.slack.as_ref().filter(|_| !standby) {
@@ -556,7 +641,7 @@ fn spawn_board_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
 const OVERNIGHT_TICK: Duration = Duration::from_secs(60);
 
 /// おやすみモードの夜が終わったら、朝のまとめを携帯の通知で1通送る。期限の近い判断待ちの知らせ
-/// （#268）と、週に1回の費用の見張り（#229 の③）も、同じ1分ごとに見る。
+/// （#268）、1日の目安に届いた企画の判断待ちの朝のまとめ（#272）、閉じた判断待ちの見た時刻の数え（#237・#254）と、週に1回の費用の見張り（#229 の③）と表示の速さの見張り（#243）も、同じ1分ごとに見る。
 fn spawn_overnight_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(OVERNIGHT_TICK);
@@ -566,7 +651,10 @@ fn spawn_overnight_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
             if let Err(error) = tokio::task::spawn_blocking(move || {
                 service.overnight_tick();
                 service.remind_deadlines();
+                service.attention_digest_tick();
+                service.settle_attention_seen();
                 service.cost_watch_tick();
+                service.perf_watch_tick();
             })
             .await
             {

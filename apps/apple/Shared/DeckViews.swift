@@ -44,6 +44,9 @@ struct DeckView: View {
     let open: (AppRoute) -> Void
     @Environment(DeckModel.self) var model
     @Environment(\.deckNow) var now
+    /// 表示の密度（#238）。一覧の間隔と、補足の項目を出すか。
+    @AppStorage(Density.settingsKey) private var densityRaw = Density.standard.rawValue
+    private var density: Density { Density.stored(densityRaw) }
     @State private var showsInactive = false
 
     var body: some View {
@@ -73,7 +76,7 @@ struct DeckView: View {
 
     private var phoneBody: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: density.listSpacing(10)) {
                 if let state = model.state {
                     SourceLines(sources: state.sources)
                     let active = state.activeProjects
@@ -107,7 +110,7 @@ struct DeckView: View {
         ScrollView([.horizontal, .vertical]) {
             if let state = model.state {
                 HStack(alignment: .top, spacing: 20) {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: density.listSpacing(10)) {
                         let active = state.activeProjects
                         ColumnHeading("アクティブ", count: active.count, tone: .unknown)
                         ForEach(active, id: \.id) { project in
@@ -115,7 +118,7 @@ struct DeckView: View {
                         }
                     }
                     .frame(minWidth: 260, maxWidth: 320, alignment: .top)
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: density.listSpacing(10)) {
                         let inactive = state.inactiveProjects
                         ColumnHeading("非アクティブ", count: inactive.count, tone: .unknown)
                         ForEach(inactive, id: \.id) { project in
@@ -161,7 +164,7 @@ struct DeckView: View {
                         ForEach(project.repos ?? [], id: \.self) { repo in
                             Text("\(repo.owner)/\(repo.name)").font(.caption).foregroundStyle(Theme.ink2)
                         }
-                        Text(counts(project.id, state: state)).font(.caption).foregroundStyle(Theme.ink2)
+                        Text(Presentation.projectCounts(project.id, state: state)).font(.caption).foregroundStyle(Theme.ink2)
                         TagList(project.tags, limit: 6)
                     }
                 }
@@ -179,12 +182,6 @@ struct DeckView: View {
             }
         }
         .plateStyle(.unknown, strength: 0.5)
-    }
-
-    private func counts(_ project: ProjectId, state: DeckState) -> String {
-        [DeckKit.Column.inProgress, .todo, .preview]
-            .map { "\(Presentation.columnTitle($0)) \(state.works(of: project, in: $0).count)" }
-            .joined(separator: "・")
     }
 
     private func consult(_ project: ProjectId, state: DeckState) {
@@ -208,6 +205,9 @@ struct ProjectView: View {
     let open: (AppRoute) -> Void
     @Environment(DeckModel.self) var model
     @Environment(\.deckNow) var now
+    /// 表示の密度（#238）。一覧の間隔と、補足の項目を出すか。
+    @AppStorage(Density.settingsKey) private var densityRaw = Density.standard.rawValue
+    private var density: Density { Density.stored(densityRaw) }
     @State private var showsDone = false
     @State private var togglingActive = false
     @State private var enqueueTarget: EnqueueTarget?
@@ -215,7 +215,7 @@ struct ProjectView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: density.listSpacing(10)) {
                 if let state = model.state {
                     iconAndActiveRow(state)
                     MergeQueueSection(projectID: projectID)
@@ -310,7 +310,8 @@ struct ProjectView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.accent(.column(summary.column)))
                 // 提案したエージェント（Muse など）の札。Web の看板と同じく、番号の隣に置く（#464）。
-                if let proposer = state.proposedBy(summary) {
+                // 詰めるときは補足として畳む（#238）。開いた作業の詳細には出る。
+                if density.showsDetails, let proposer = state.proposedBy(summary) {
                     TagView(text: proposer)
                 }
                 if let priority = summary.priority {
@@ -328,14 +329,16 @@ struct ProjectView: View {
             if let idea = state.cardIdea(summary) {
                 HStack(spacing: 6) { IdeaTriageTags(idea: idea) }
             }
-            TagList(summary.tags, limit: 3)
+            if density.showsDetails {
+                TagList(summary.tags, limit: 3)
+            }
             Divider().overlay(Theme.line)
             EntryRow {
                 Button("要件", systemImage: "doc.text") { open(.work(summary.work)) }
                     .buttonStyle(EntryButtonStyle(kind: .requirements))
                 if let pr = summary.pr, let url = URL(string: pr.url) {
                     Link(destination: url) {
-                        Label(prLabel(pr), systemImage: "arrow.triangle.pull")
+                        Label(Presentation.prLabel(pr), systemImage: "arrow.triangle.pull")
                     }
                     .buttonStyle(EntryButtonStyle(kind: .pr))
                 }
@@ -378,7 +381,7 @@ struct ProjectView: View {
                 .disabled(!model.isOnline)
             }
         }
-        .plateStyle(tone(of: summary.work, state: state))
+        .plateStyle(model.plateTone(of: summary.work, state: state, now: now))
     }
 
     private func startWork(_ work: WorkRef) {
@@ -394,20 +397,6 @@ struct ProjectView: View {
             if let id = await model.startSession(role: .chat, work: work) {
                 open(.session(id))
             }
-        }
-    }
-
-    private func tone(of work: WorkRef, state: DeckState) -> PlateTone {
-        let tones = state.sessions(work: work).map { model.status(of: $0, now: now).badge.plate }
-        return tones.first { $0 != .unknown } ?? .unknown
-    }
-
-    private func prLabel(_ pr: PrRef) -> String {
-        switch pr.state {
-        case .draft: return "Draft #\(pr.number)"
-        case .open: return "PR #\(pr.number)"
-        case .merged: return "マージ済み #\(pr.number)"
-        case .closed: return "閉じた PR #\(pr.number)"
         }
     }
 
@@ -441,6 +430,14 @@ struct WorkDetailView: View {
             VStack(alignment: .leading, spacing: 12) {
                 if let detail {
                     Text(detail.summary.title).font(.title3.weight(.semibold))
+                    // 一覧で「詰める」にすると畳む補足（提案した人・付け札、#238）は、開いた先ではいつも出す。
+                    let proposer = model.state?.proposedBy(detail.summary)
+                    if proposer != nil || !CardTags.visible(detail.summary.tags, limit: 6).isEmpty {
+                        HStack(spacing: 6) {
+                            if let proposer { TagView(text: proposer) }
+                            TagList(detail.summary.tags, limit: 6)
+                        }
+                    }
                     Text("GitHub \(Presentation.clock(detail.fetched_at)) 取得")
                         .font(.caption)
                         .foregroundStyle(Theme.ink2)
@@ -448,12 +445,16 @@ struct WorkDetailView: View {
                     if let triage = detail.summary.triage {
                         IdeaTriageSection(triage: triage)
                     }
+                    if let card = model.state?.trackCard(for: work) {
+                        Divider()
+                        TrackCostSection(track: card.track.id)
+                    }
                     if let pr = detail.pr {
                         Divider()
                         Text("PR #\(String(pr.pr.number)) \(pr.title)").font(.headline)
                         MarkdownBody(content: pr.body_markdown)
                         ForEach(pr.files, id: \.path) { file in
-                            Text("\(file.path)　+\(file.additions) −\(file.deletions)").font(.caption.monospaced())
+                            Text("\(file.path)　+\(file.additions) −\(file.deletions)").codeFont(.caption)
                         }
                     }
                 } else {

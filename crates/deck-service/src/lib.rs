@@ -65,7 +65,10 @@ pub use config::{
     BoardSettings, CloudMcpConfig, CoordinatorSettings, DeviceConfig, DuetGatewayConfig,
     FileConfig, LegacyOrcaSettings, MergeQueueSettings, ProjectSettings, TailscaleIdentityConfig,
 };
-pub use config::{CLAUDE_PRICES_FILE, load_claude_prices};
+pub use config::{
+    CLAUDE_ACCOUNTS_FILE, CLAUDE_PRICES_FILE, ClaudeAccounts, SECOND_REVIEW_FILE,
+    SecondReviewSettings, load_claude_accounts, load_claude_prices, load_second_review,
+};
 pub use coordinator::{DotSettings, GLOBAL_COORDINATOR};
 pub use devices::{DeviceSettings, Devices, RemoteDevice, WorkHostError};
 pub use harness::{
@@ -78,7 +81,8 @@ pub use duet::{
     DuetGatewaySettings,
 };
 pub use host_status::{
-    ClaudePrice, HostMonitor, HostProbe, HostSample, ProcRow, SystemProbe, per_mtok,
+    AccountUsage, ClaudeBlockLeft, ClaudePrice, HostMonitor, HostProbe, HostSample, ProcRow,
+    SystemProbe, per_mtok,
 };
 pub use http::{router, router_with_web, serve, spawn_background};
 pub use mcp::{DUET_MCP_PATH, mcp_router};
@@ -89,15 +93,22 @@ pub use otel::{
 pub use service::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
     CloudReads, CommandLauncher, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo, RunningRelease,
-    Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
+    SecondReview, Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
 };
 // ハーネスの作業の追記・プラグイン・権限のモードを起動の設定に重ねる（deck-eval も使う）。
 pub use service::apply_work_harness;
+pub use service::{
+    Admission, AdmissionBasis, AdmissionEffect, PressureReply, Principal, PriorityState,
+};
 // CI の直しの止めどころ（service/fix_loop.rs）。
 pub use service::{CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks};
+pub use service::{
+    DECISION_EXPLANATION_BUILD, PRESENTATION_REQUIRED, SCOPE_NOT_SUPPORTED, SCOPE_ROUTE_CONFLICT,
+    is_unprocessable,
+};
 pub use service::{DRAIN_MAX_SECS, DRAIN_PATH};
 pub use workspace::{Shell, Workspaces};
 // 判断待ちをスマホに知らせる。
 pub use config::NtfyConfig;
-pub use devices::notifications::Notifications;
+pub use devices::notifications::{Notifications, RenotifyPolicy};
 pub use devices::push::{Ntfy, NtfySettings, spawn_push};

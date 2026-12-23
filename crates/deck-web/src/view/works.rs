@@ -1,13 +1,15 @@
 //! Deck の下の層：企画の作業を列に並べた看板（deck-ui の `works_header` と `works_board`）。
 
-use deck_api::{Column, MeasurementTarget, ProjectId, TrackId};
+use deck_api::{Column, MeasurementTarget, ProjectId, Tag, TrackId};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::agent_list;
 use crate::base::Connection;
 use crate::browser;
-use crate::cards::{self, BoardCard, column_class, column_key, column_label};
+use crate::cards::{
+    self, BoardCard, column_class, column_key, column_label, column_progress, column_stage_class,
+};
 use crate::client;
 use crate::markdown::safe_external;
 use crate::pulse::{PulseKind, PulseLine};
@@ -27,7 +29,7 @@ use crate::view::parts::{
 };
 use crate::view::snooze as snoozing;
 use crate::view::time::{self, now, utc_offset_secs};
-use crate::view::track_order::{OrderPanel, TrackModelPanel, order_rows};
+use crate::view::track_order::{OrderPanel, TrackModelPanel, order_rows, order_texts};
 use crate::view::unread::{self, NewDot};
 
 #[component]
@@ -35,10 +37,22 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     let Shared { snapshot, mode, .. } = shared;
     // カードの「計測の契約」の札と、作業の詳細の欄が使う一覧（#205）。
     MeasurementIndex::provide();
+    // 作業の詳細の「時間の使い方」が使う、企画の Track ごとの直近7日の行（#254）。開いたときに1回だけ読む。
+    TimeUseIndex::provide(project.clone());
     let show_icon = Memo::new(move |_| !mode.get().mode.is_saver());
     let show_more = RwSignal::new(false);
-    // スマホ幅で出す列。案C のとおり、開いたときは WIP を出す。
+    // スマホ幅で出す列。開いたときは WIP を出す。
     let picked = RwSignal::new(Column::InProgress);
+    // 列の切り替え（タブ）を出す狭い画面か。画面の幅が変わったら合わせる（列の role が変わる）。
+    let narrow_now = RwSignal::new(narrow_screen());
+    let resize = window_event_listener(leptos::ev::resize, move |_| {
+        let now = narrow_screen();
+        if narrow_now.get_untracked() != now {
+            narrow_now.set(now);
+        }
+    });
+    on_cleanup(move || resize.remove());
+    let narrow = Signal::from(narrow_now);
     // bot の欄を開いているか。広い画面では看板の右に並べ、開け閉めを覚えておく（既定は閉じて、
     // 看板を広く使う。#351）。広くない画面では右から重ねて開き、開いたまま始めはしない。
     let bot_open = RwSignal::new(browser::wide_screen() && browser::stored_bot_pane_open());
@@ -169,21 +183,35 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
             .into_any(),
         }}
         <Show when=move || summary.with(Option::is_some)>
+            // WAI-ARIA のタブの型（#706）：選んでいるタブだけ Tab で止まり、→・←・Home・End で焦点を
+            // 移す。列を出すのは Enter・Space（on:click）。
             <div class="col-switch" role="tablist" aria-label="列" data-ui="column-switch">
                 <For
                     each=move || columns.get()
                     key=|column| *column
                     children=move |column| {
                         let on = move || picked.get() == column;
+                        let keys = move |ev: web_sys::KeyboardEvent| {
+                            let list = columns.get_untracked();
+                            let at = list.iter().position(|c| *c == column).unwrap_or(0);
+                            if let Some(to) = cards::tab_key_target(&ev.key(), at, list.len()) {
+                                ev.prevent_default();
+                                focus_by_id(&column_tab_id(list[to]));
+                            }
+                        };
                         view! {
                             <button
                                 type="button"
                                 role="tab"
+                                id=column_tab_id(column)
                                 class="col-switch-item"
                                 class:on=on
                                 aria-selected=move || on().to_string()
+                                aria-controls=column_panel_id(column)
+                                tabindex=move || if on() { "0" } else { "-1" }
                                 data-ui-key=column_key(column)
                                 on:click=move |_| picked.set(column)
+                                on:keydown=keys
                             >
                                 {move || match counts(column) {
                                     0 if column == Column::Done => column_label(column).to_owned(),
@@ -202,9 +230,9 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                 </label>
                 <span class="hint">
                     {move || if show_more.get() {
-                        "5列（Idea・Todo・WIP・Review・Done）を出しています"
+                        "5列（Idea・Todo・WIP・Preview・Done）を出しています"
                     } else {
-                        "いまは Todo・WIP・Review の3列です"
+                        "いまは Todo・WIP・Preview の3列です"
                     }}
                 </span>
             </div>
@@ -213,7 +241,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
             <OutsideIssueBand shared=shared project=dot_project.clone() />
             <div
                 class="board"
-                role="list"
+                role=move || (!narrow.get()).then_some("list")
                 data-ui="works-board"
                 data-ui-key=board_key.clone()
                 on:touchstart=move |ev: web_sys::TouchEvent| {
@@ -236,7 +264,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                     key=|column| *column
                     children={
                         let id = id.clone();
-                        move |column| view! { <WorkColumn shared=shared project=id.clone() column=column picked=picked /> }
+                        move |column| view! { <WorkColumn shared=shared project=id.clone() column=column picked=picked narrow=narrow /> }
                     }
                 />
             </div>
@@ -250,6 +278,39 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     }
 }
 
+/// 列の切り替え（タブ）を出す画面の幅の上限（CSS の px、style/240-responsive.css の `@media (max-width: 759px)`）。
+const NARROW_MAX_PX: f64 = 759.0;
+
+/// 列の切り替え（タブ）を出す狭い画面か。
+fn narrow_screen() -> bool {
+    web_sys::window()
+        .and_then(|window| window.inner_width().ok())
+        .and_then(|width| width.as_f64())
+        .is_some_and(|width| width <= NARROW_MAX_PX)
+}
+
+/// 列の切り替えのタブの id。列の側の `aria-labelledby` から指す。
+fn column_tab_id(column: Column) -> String {
+    format!("col-tab-{}", column_key(column))
+}
+
+/// 列（タブの中身）の id。タブの `aria-controls` から指す。
+fn column_panel_id(column: Column) -> String {
+    format!("col-panel-{}", column_key(column))
+}
+
+/// id の要素に焦点を移す。
+fn focus_by_id(id: &str) {
+    use wasm_bindgen::JsCast;
+    if let Some(element) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.get_element_by_id(id))
+        .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = element.focus();
+    }
+}
+
 /// スマホ幅で列を移る、左右のスワイプの長さ（CSS の px）。
 const SWIPE_PX: i32 = 60;
 
@@ -260,6 +321,8 @@ fn WorkColumn(
     column: Column,
     /// スマホ幅で出している列。ほかの列は CSS で隠す。
     picked: RwSignal<Column>,
+    /// 列の切り替え（タブ）を出す狭い画面か。狭い画面では列をタブの中身（tabpanel）にする。
+    narrow: Signal<bool>,
 ) -> impl IntoView {
     let board = project.clone();
     let minute = minute::current(shared.clock_skew);
@@ -286,40 +349,91 @@ fn WorkColumn(
             selected.update(|s| s.retain(|id| ids.contains(id)));
         });
     }
+    // 狭い画面では列を details/summary の折りたたみにし、タップで開く（▶/▼）。開いている列は
+    // `picked`（既定は WIP）で決め、左右のスワイプもそのまま動く。タブの切り替えはスマホ幅では
+    // 出さない。広い画面では今までどおり section の列を並べる。
+    let fold = move |ev: leptos::ev::MouseEvent| {
+        ev.prevent_default();
+        picked.set(column);
+    };
     view! {
-        <section
-            class="column"
-            class:picked=move || picked.get() == column
-            role="listitem"
-            aria-label=column_label(column)
-            data-ui="column"
-            data-ui-key=column_key(column)
-        >
-            <ColumnHeading
-                name=column_label(column)
-                class=column_class(column)
-                count=Signal::derive(move || tracks.with(Vec::len))
-            />
-            {selected.map(|selected| {
-                let project = project.clone();
-                view! {
-                    <AdoptBar selected=selected />
-                    <div class="adopt-bar">
-                        <IdeaSwipeEntry shared=shared project=project />
-                    </div>
+        {move || if narrow.get() {
+            view! {
+                <details
+                    class="column column-fold"
+                    id=column_panel_id(column)
+                    aria-label=column_label(column)
+                    prop:open=move || picked.get() == column
+                    data-ui="column"
+                    data-ui-key=column_key(column)
+                >
+                    <summary
+                        class=format!("column-heading column-fold-head {}", column_class(column))
+                        on:click=fold
+                    >
+                        <span class="column-fold-inner">
+                            <span class="dot" aria-hidden="true"></span>
+                            <span class="column-fold-marker" aria-hidden="true">"▶"</span>
+                            <span class="column-name">{column_label(column)}</span>
+                            <span class="column-count">{move || tracks.with(Vec::len)}</span>
+                        </span>
+                    </summary>
+                    <WorkColumnBody shared=shared project=project.clone() selected=selected tracks=tracks />
+                </details>
+            }
+            .into_any()
+        } else {
+            view! {
+                <section
+                    class="column"
+                    class:picked=move || picked.get() == column
+                    id=column_panel_id(column)
+                    role="listitem"
+                    aria-label=column_label(column)
+                    data-ui="column"
+                    data-ui-key=column_key(column)
+                >
+                    <ColumnHeading
+                        name=column_label(column)
+                        class=column_class(column)
+                        count=Signal::derive(move || tracks.with(Vec::len))
+                    />
+                    <WorkColumnBody shared=shared project=project.clone() selected=selected tracks=tracks />
+                </section>
+            }
+            .into_any()
+        }}
+    }
+}
+
+/// 列の中身（採用の欄とカードの一覧）。広い画面の section と、狭い画面の details で共用する。
+#[component]
+fn WorkColumnBody(
+    shared: Shared,
+    project: String,
+    selected: Option<RwSignal<Vec<String>>>,
+    tracks: Memo<Vec<BoardCard>>,
+) -> impl IntoView {
+    view! {
+        {selected.map(|selected| {
+            let project = project.clone();
+            view! {
+                <AdoptBar selected=selected />
+                <div class="adopt-bar">
+                    <IdeaSwipeEntry shared=shared project=project />
+                </div>
+            }
+        })}
+        <ul class="work-cards">
+            <For
+                each=move || tracks.get()
+                key=|card| card.clone()
+                children={
+                    let project = project.clone();
+                    move |card| view! { <TrackCardView shared=shared project=project.clone() card=card selected=selected /> }
                 }
-            })}
-            <ul class="work-cards">
-                <For
-                    each=move || tracks.get()
-                    key=|card| card.clone()
-                    children={
-                        let project = project.clone();
-                        move |card| view! { <TrackCardView shared=shared project=project.clone() card=card selected=selected /> }
-                    }
-                />
-            </ul>
-        </section>
+            />
+        </ul>
     }
 }
 
@@ -494,6 +608,7 @@ fn MoveButtons(id: String, column: Column) -> impl IntoView {
 }
 
 /// 区画の確定と見込み、重なる Track（#309）。見込みは点線の枠で、ロックに使わないと添える。
+/// 重なる Track はカードには件数の札1つだけを出し、一覧は作業の詳細の欄（[`relations_panel`]）で出す。
 fn lane_rows(lanes: cards::LaneEntry) -> impl IntoView {
     let cards::LaneEntry {
         fixed,
@@ -522,13 +637,18 @@ fn lane_rows(lanes: cards::LaneEntry) -> impl IntoView {
             </span>
         }
     });
-    let overlaps = overlaps
-        .into_iter()
-        .map(|o| {
-            let text = format!("重なる：{}（{}）", o.title, o.lanes.join("・"));
-            view! { <span class="weak lane-overlap" data-ui="lane-overlap">{text}</span> }
-        })
-        .collect_view();
+    let overlaps = (!overlaps.is_empty()).then(|| {
+        let count = overlaps.len();
+        view! {
+            <span
+                class="chip lane-overlap"
+                data-ui="lane-overlap"
+                title="区画が重なり、今ぶつかりうる Track（作業中と Preview）の数。一覧は作業の詳細の「重なりと順番」"
+            >
+                {format!("重なる {count}")}
+            </span>
+        }
+    });
     view! {
         {chips}
         {overlaps}
@@ -554,6 +674,9 @@ fn TrackCardView(
         column,
         priority,
         tags,
+        kind: track_kind,
+        track_tags,
+        work_kind,
         issue,
         pr,
         agent,
@@ -585,7 +708,8 @@ fn TrackCardView(
     // 最後の動きからの経過。文言は画面全体の「今」（1分ごと）で作り直す。
     let minute = minute::current(shared.clock_skew);
     let pulse = pulse.map(|pulse| Memo::new(move |_| pulse.line(column, waiting, minute.get())));
-    let stalled = move || pulse.is_some_and(|line| line.with(|l| l.warn));
+    // 指で触る画面では指を乗せたときの重ねが出ないので、操作の欄は押すボタンで開く。
+    let more_open = RwSignal::new(false);
     let key = id.clone();
     let key_docs = id.clone();
     // 再起動のあと Deck がこの作業をどう扱ったか（#491）。1日以内で、そのあと作業のセッションが
@@ -593,66 +717,92 @@ fn TrackCardView(
     let restart = sessions.restart.clone().map(|handling| {
         Memo::new(move |_| agent_list::restart_label(&handling, minute.get(), utc_offset_secs()))
     });
-    // 案C の作業のカード：番号と題、札（Issue か PR、CI、判断待ち、キュー）、bot の今の様子を1行。
-    let body = view! {
+    // カードの面（140px）：上面の進捗バー、題2行、bot の様子、付け札（区画・優先度）。
+    // 状態管理の札（design:done など）は面には出さず、進捗バーと色で示す。札や動きの様子など
+    // ほかの行は「操作・詳細」の重ね（.work-details）へ移す。
+    let face = view! {
+        <span class="work-progress" aria-hidden="true">
+            <span
+                class="work-progress-fill"
+                style=format!("width: {}%", column_progress(column))
+            ></span>
+        </span>
+        {waiting.then(|| view! { <span class="work-wait-badge">"判断待ち"</span> })}
         <span class="work-title-row">
             {issue.as_ref().map(|issue| view! {
                 <span class=format!("issue {}", column_class(column))>{format!("#{}", issue.number)}</span>
             })}
             <span class="work-title">{title}</span>
         </span>
-        <span class="work-chips">
-            <span class=kind.1>{kind.0}</span>
-            // エージェントの提案（#289）。利用者と bot の Track と見分けられるように、種類の札の隣に出す。
-            {proposed_by.map(|name| {
-                let title = format!("{name} が立てた提案");
-                view! { <span class="chip" data-ui="proposed-by" title=title>{name}</span> }
-            })}
-            // Idea の精査（AI の意見）と、利用者が置いた保留（#163）。
-            {idea.map(|idea| view! {
-                {idea.review.map(|(label, class)| view! {
-                    <span class=class data-ui="idea-review" title="AI の精査の勧め。本文は Issue のコメントにある">{label}</span>
-                })}
-                {idea.held_until.map(|until| {
-                    let day = time::local_date(until);
-                    let this_year = time::local_date(now()).year;
-                    let label = if day.year == this_year {
-                        format!("保留・{}/{} に戻る", day.month, day.day)
-                    } else {
-                        format!("保留・{}/{}/{} に戻る", day.year, day.month, day.day)
-                    };
-                    view! { <span class="chip" data-ui="idea-held" title="利用者が置いた保留。その日になるか、Deck の名義で Issue にふつうのコメントを書くと戻る">{label}</span> }
-                })}
-            })}
-            // 計測の契約が付いているか（#205）。中身は作業の詳細の欄で見る。
-            <MeasurementChip target=MeasurementTarget::Track(TrackId(id.clone())) />
-            {ci.map(|(label, tone)| view! { <span class=format!("chip chip-tone {tone}")>{label}</span> })}
-            {waiting.then(|| view! { <span class="chip chip-warn">"判断待ち"</span> })}
-            {queue.map(|label| view! { <span class="chip chip-tone ses-done" data-ui="queue-badge">{label}</span> })}
-            {priority_chip(priority)}
-        </span>
-        {tag_row(tags)}
         <span class=format!("work-status {tone}") title=observed.unwrap_or_default()>
             <i class="dot"></i>
             {agent}
         </span>
-        {pulse.map(|line| view! {
-            <span
-                class=move || line.with(|l| format!("work-pulse {}", pulse_class(l)))
-                title=move || line.with(|l| l.note)
-                data-ui="work-pulse"
-            >
-                {move || line.with(|l| l.text.clone())}
+        <span class="work-meta">
+            {cards::face_tag(&tags).map(|tag| view! { <span class=cards::tag_class(tag)>{tag.to_owned()}</span> })}
+            {priority_chip(priority)}
+        </span>
+    }
+    .into_any();
+    // 面から外した行。カードを開いたときに「操作・詳細」の重ねで出す。
+    let details = view! {
+        <div class="work-details">
+            <span class="work-chips">
+                <span class=kind.1>{kind.0}</span>
+                // エージェントの提案（#289）。利用者と bot の Track と見分けられるように、種類の札の隣に出す。
+                {proposed_by.map(|name| {
+                    let title = format!("{name} が立てた提案");
+                    view! { <span class="chip" data-ui="proposed-by" data-detail="more" title=title>{name}</span> }
+                })}
+                // Idea の精査（AI の意見）と、利用者が置いた保留（#163）。
+                {idea.map(|idea| view! {
+                    {idea.review.map(|(label, class)| view! {
+                        <span class=class data-ui="idea-review" title="AI の精査の勧め。本文は Issue のコメントにある">{label}</span>
+                    })}
+                    {idea.held_until.map(|until| {
+                        let day = time::local_date(until);
+                        let this_year = time::local_date(now()).year;
+                        let label = if day.year == this_year {
+                            format!("保留・{}/{} に戻る", day.month, day.day)
+                        } else {
+                            format!("保留・{}/{}/{} に戻る", day.year, day.month, day.day)
+                        };
+                        view! { <span class="chip" data-ui="idea-held" title="利用者が置いた保留。その日になるか、Deck の名義で Issue にふつうのコメントを書くと戻る">{label}</span> }
+                    })}
+                })}
+                // 仕事の種類（#247）。選び直すのは作業の詳細の欄だけで、カードでは変えない。
+                <span
+                    class="chip"
+                    data-ui="track-kind"
+                    title="この Track の仕事の種類。作業の詳細の欄で選ぶ"
+                >
+                    {cards::track_kind_label(track_kind)}
+                </span>
+                // 計測の契約が付いているか（#205）。中身は作業の詳細の欄で見る。
+                <MeasurementChip target=MeasurementTarget::Track(TrackId(id.clone())) />
+                {ci.map(|(label, tone)| view! { <span class=format!("chip chip-tone {tone}")>{label}</span> })}
+                {queue.map(|label| view! { <span class="chip chip-tone ses-done" data-ui="queue-badge">{label}</span> })}
             </span>
-        })}
-        {restart.map(|text| view! { <span class="weak work-restart" data-ui="work-restart">{move || text.get()}</span> })}
-        {lanes.map(lane_rows)}
-        {order_rows(order)}
+            // 付け札は補足の項目。詰める密度（#238）では畳む。
+            {tag_row(tags).map(|row| view! { <div class="work-tags" data-detail="more">{row}</div> })}
+            {pulse.map(|line| view! {
+                <span
+                    class=move || line.with(|l| format!("work-pulse {}", pulse_class(l)))
+                    title=move || line.with(|l| l.note)
+                    data-ui="work-pulse"
+                >
+                    {move || line.with(|l| l.text.clone())}
+                </span>
+            })}
+            {restart.map(|text| view! { <span class="weak work-restart" data-ui="work-restart">{move || text.get()}</span> })}
+            {lanes.clone().map(lane_rows)}
+            {order_rows(order.clone())}
+        </div>
     }
     .into_any();
     let body = match &issue {
-        Some(issue) => entry_link(issue.href.clone(), issue.external, "work-body", body),
-        None => view! { <div class="work-body">{body}</div> }.into_any(),
+        Some(issue) => entry_link(issue.href.clone(), issue.external, "work-body", face),
+        None => view! { <div class="work-body">{face}</div> }.into_any(),
     };
     let issue_entry = match issue {
         Some(issue) => entry_link(
@@ -699,42 +849,239 @@ fn TrackCardView(
     view! {
         <li>
             <div
-                class=format!("plate work-card {tone}")
-                class:stalled=stalled
+                class=format!("plate work-card {tone} {}", column_stage_class(column))
                 class:held=held
+                class:open=move || more_open.get()
                 data-ui="work-card"
                 data-ui-key=key
             >
                 {selected.map(|selected| pick_check(id.clone(), selected))}
                 {body}
-                <span class="entries">
-                    {issue_entry}
-                    {pr_entry}
-                    {agent_entry}
-                    {chat_entry}
-                    <a
-                        class="entry-link entry-docs"
-                        href=route::docs_href(&ProjectId(project.clone()), Some(&TrackId(key_docs)))
-                        title="この Track の書類を開く・作る"
-                        aria-label="この Track の書類を開く・作る"
-                        data-ui="work-docs"
-                    >
-                        "書類"
-                    </a>
-                    {pr_label.map(|label| view! { <span class="pr-label">{label}</span> })}
-                </span>
-                {enqueue.map(|pr| view! { <EnqueueButton project=ProjectId(project.clone()) pr=pr /> })}
-                <div class="work-tools">
-                    <OrderPanel shared=shared project=project track=id.clone() setting=order_setting />
-                    <TrackModelPanel track=id.clone() model=model />
-                    <TrackCostPanel track=id.clone() />
-                    <MeasurementPanel target=MeasurementTarget::Track(TrackId(id.clone())) />
-                    // 保留と見送りはつないだ Issue に書くので、Issue のない Track には出さない。
-                    {(column == Column::Idea && has_issue).then(|| view! { <IdeaTriagePanel track=id.clone() held_until=held_until /> })}
-                    <MoveButtons id=id column=column />
+                // 指で触る画面では、開く入口と操作は押すボタンで開く（カードの大きさは変えない）。
+                // 指を乗せられる画面では、指を乗せたときだけ重ねて出すのでこのボタンは出さない。
+                <button
+                    type="button"
+                    class="button work-more-toggle"
+                    aria-expanded=move || more_open.get().to_string()
+                    on:click=move |_| more_open.update(|open| *open = !*open)
+                >
+                    {move || if more_open.get() { "操作を閉じる" } else { "操作・詳細" }}
+                </button>
+                // 開く入口と操作。指を乗せられる画面では指を乗せたときだけ、指で触る画面では
+                // 「操作・詳細」のボタンで開いたときだけ、カードの下に重ねて出す（カードの大きさは変えない）。
+                <div class="work-more">
+                    {details}
+                    <span class="entries">
+                        {issue_entry}
+                        {pr_entry}
+                        {agent_entry}
+                        {chat_entry}
+                        <a
+                            class="entry-link entry-docs"
+                            href=route::docs_href(&ProjectId(project.clone()), Some(&TrackId(key_docs)))
+                            title="この Track の書類を開く・作る"
+                            aria-label="この Track の書類を開く・作る"
+                            data-ui="work-docs"
+                        >
+                            "書類"
+                        </a>
+                        {pr_label.map(|label| view! { <span class="pr-label">{label}</span> })}
+                    </span>
+                    {enqueue.map(|pr| view! { <EnqueueButton project=ProjectId(project.clone()) pr=pr /> })}
+                    <div class="work-tools">
+                        {relations_panel(&id, lanes.map(|l| l.overlaps).unwrap_or_default(), order)}
+                        <OrderPanel shared=shared project=project.clone() track=id.clone() setting=order_setting />
+                        <TrackModelPanel track=id.clone() model=model project=project.clone() kind=work_kind />
+                        <TrackKindPanel track=id.clone() kind=track_kind tags=track_tags />
+                        <TrackCostPanel track=id.clone() />
+                    <TrackProvenancePanel track=id.clone() />
+                    <TrackTimeUsePanel track=id.clone() />
+                        <MeasurementPanel target=MeasurementTarget::Track(TrackId(id.clone())) />
+                        // 保留と見送りはつないだ Issue に書くので、Issue のない Track には出さない。
+                        {(column == Column::Idea && has_issue).then(|| view! { <IdeaTriagePanel track=id.clone() held_until=held_until /> })}
+                        <MoveButtons id=id column=column />
+                    </div>
                 </div>
             </div>
         </li>
+    }
+}
+
+/// 作業の詳細の「重なりと順番」。カードでは件数と1行に省いた、区画が重なる Track の一覧と、前後の
+/// Track と待ちの全文を出す。どちらもなければ出さない。
+fn relations_panel(
+    track: &str,
+    overlaps: Vec<cards::LaneOverlap>,
+    order: Option<cards::OrderEntry>,
+) -> Option<impl IntoView + use<>> {
+    let badge = order
+        .as_ref()
+        .and_then(|o| o.badge.as_ref().map(|(label, _)| label.clone()));
+    let lines = order.as_ref().map(order_texts).unwrap_or_default();
+    if overlaps.is_empty() && badge.is_none() && lines.is_empty() {
+        return None;
+    }
+    let summary = if overlaps.is_empty() {
+        "順番の全文".to_owned()
+    } else {
+        format!("重なりと順番（重なる {}）", overlaps.len())
+    };
+    Some(view! {
+        <details class="fold" data-ui="track-relations" data-ui-key=track.to_owned()>
+            <summary>{summary}</summary>
+            {(!overlaps.is_empty()).then(|| view! {
+                <p class="hint">"区画が重なり、今ぶつかりうる Track（作業中と Preview）。同じ区画の作業は同時に1つだけ走る"</p>
+                <ul class="relation-list" data-ui="lane-overlap-list">
+                    {overlaps
+                        .into_iter()
+                        .map(|o| view! { <li>{format!("{}（{}）", o.title, o.lanes.join("・"))}</li> })
+                        .collect_view()}
+                </ul>
+            })}
+            {badge.map(|label| view! { <p class="weak relation-text">{label}</p> })}
+            {lines
+                .into_iter()
+                .map(|text| view! { <p class="weak relation-text">{text}</p> })
+                .collect_view()}
+        </details>
+    })
+}
+
+/// 作業の詳細の「種類」（#247）。5つの仕事の種類から選ぶか、種類なしにする。選ぶと Track の更新で
+/// `kind:` タグを1つだけ入れ替える。看板のカードには札だけを出し、ここでしか変えない。
+#[component]
+fn TrackKindPanel(track: String, kind: Option<&'static str>, tags: Vec<Tag>) -> impl IntoView {
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let key = track.clone();
+    let track = StoredValue::new(TrackId(track));
+    let tags = StoredValue::new(tags);
+    let choose = move |ev: leptos::ev::Event| {
+        let value = event_target_value(&ev);
+        let chosen = cards::TRACK_KINDS
+            .iter()
+            .map(|(known, _)| *known)
+            .find(|known| *known == value);
+        if chosen == kind {
+            return;
+        }
+        let next = tags.with_value(|tags| cards::with_track_kind(tags, chosen));
+        let track = track.get_value();
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            // 保存できるとカードが作り直され、この欄の信号はなくなる。
+            if let Err(failed) = client::set_track_tags(&track, next).await {
+                error.try_set(Some(format!("保存できません：{failed}")));
+            }
+            busy.try_set(false);
+        });
+    };
+    view! {
+        <details class="fold" data-ui="track-kind-panel" data-ui-key=key>
+            <summary>{cards::track_kind_label(kind)}</summary>
+            <p class="hint">"この Track の仕事の種類。bot の実績を種類ごとに数えるのに使う"</p>
+            <select
+                aria-label="この Track の仕事の種類"
+                data-ui="track-kind-select"
+                disabled=move || busy.get()
+                on:change=choose
+            >
+                <option value="" selected=kind.is_none()>"種類なし"</option>
+                {cards::TRACK_KINDS
+                    .iter()
+                    .map(|(value, name)| {
+                        let on = kind == Some(*value);
+                        view! { <option value=*value selected=on>{*name}</option> }
+                    })
+                    .collect_view()}
+            </select>
+            {move || error.get().map(|e| view! {
+                <Notice kind=NoticeKind::Error>{e}</Notice>
+            })}
+        </details>
+    }
+}
+
+/// 企画の Track ごとの直近7日の時間の使い方（#254）。看板を開いたときに1回だけ読み、作業の詳細に配る。
+/// 読めなかったときは `None` のままにして、欄を出さない（詳細のほかの部分は止めない）。
+#[derive(Clone, Copy)]
+struct TimeUseIndex {
+    rows: RwSignal<Option<Vec<deck_api::WeeklyTimeUse>>>,
+}
+
+impl TimeUseIndex {
+    fn provide(project: ProjectId) {
+        let index = TimeUseIndex {
+            rows: RwSignal::new(None),
+        };
+        spawn_local(async move {
+            if let Ok(report) = client::fetch_time_use(&project).await {
+                index.rows.try_set(Some(report.rows));
+            }
+        });
+        provide_context(index);
+    }
+}
+
+/// 作業の詳細の「時間の使い方（直近7日）」（#254）。その Track の行がないか、全部 0 なら欄ごと出さない。
+#[component]
+fn TrackTimeUsePanel(track: String) -> impl IntoView {
+    let index = use_context::<TimeUseIndex>();
+    let key = track.clone();
+    let line = Memo::new(move |_| {
+        index?.rows.with(|rows| {
+            cards::track_time_use(rows.as_deref()?, &track).and_then(cards::track_time_use_line)
+        })
+    });
+    move || {
+        line.get().map(|line| {
+            view! {
+                <details class="fold" data-ui="track-time-use" data-ui-key=key.clone()>
+                    <summary>"時間の使い方（直近7日）"</summary>
+                    <p class="weak">{line}</p>
+                    <p class="hint">"判断の流れや確認の待ちを見直すための数字で、人の評価には使わない"</p>
+                </details>
+            }
+        })
+    }
+}
+
+/// 作業の詳細の「出どころ」（#319）。開いたときに Track の出所を読み、作った人と採用の記録を出す。
+/// 看板の全部のカードで読むと重いので、カードの面には出さない。
+#[component]
+fn TrackProvenancePanel(track: String) -> impl IntoView {
+    let lines = RwSignal::new(None::<Vec<String>>);
+    let key = track.clone();
+    let track = StoredValue::new(TrackId(track));
+    let open = move |ev: leptos::ev::Event| {
+        let details = event_target::<leptos::web_sys::HtmlElement>(&ev);
+        if !details.has_attribute("open") || lines.with_untracked(Option::is_some) {
+            return;
+        }
+        spawn_local(async move {
+            let text = match client::fetch_track_provenance(&track.get_value()).await {
+                Ok(provenance) => {
+                    cards::track_provenance_lines(&provenance, now(), utc_offset_secs())
+                }
+                Err(failed) => vec![format!("出どころを取得できません：{failed}")],
+            };
+            lines.try_set(Some(text));
+        });
+    };
+    view! {
+        <details class="fold" data-ui="track-provenance" data-ui-key=key on:toggle=open>
+            <summary>"出どころ"</summary>
+            {move || match lines.get() {
+                None => view! { <p class="weak">"読み込み中…"</p> }.into_any(),
+                Some(lines) => lines
+                    .into_iter()
+                    .map(|line| view! { <p class="weak">{line}</p> })
+                    .collect_view()
+                    .into_any(),
+            }}
+            <p class="hint">"Track を作った人と、Idea から上げた（採用した）記録"</p>
+        </details>
     }
 }
 

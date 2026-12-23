@@ -282,15 +282,12 @@ fn column(status: &str) -> Result<Column, StoreError> {
     })
 }
 
-/// タグ `priority:1/2/3` の中でいちばん高いもの。ほかの付け方（`priority:P0` など）はタグのまま残す。
+/// タグ `priority:0/1/2/3/4` の中でいちばん高いもの。ほかの付け方（`priority:P0` など）と、この版では
+/// まだ付けない値（[`Priority::WRITABLE`] にない `priority:0`・`priority:4`）はタグのまま残す。
 fn priority(tags: &[OldTag]) -> Option<Priority> {
     tags.iter()
-        .filter_map(|tag| match tag.name.as_str() {
-            "priority:1" => Some(Priority::P1),
-            "priority:2" => Some(Priority::P2),
-            "priority:3" => Some(Priority::P3),
-            _ => None,
-        })
+        .filter_map(|tag| Priority::from_github_label(&tag.name))
+        .filter(|priority| priority.is_writable())
         .min()
 }
 
@@ -604,5 +601,29 @@ impl SqliteStore {
             })?
             .collect::<Result<_, _>>()?;
         Ok(links)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn priorities_the_previous_version_cannot_read_stay_tags() {
+        let old = |names: &[&str]| -> Vec<OldTag> {
+            names
+                .iter()
+                .map(|name| OldTag {
+                    name: (*name).to_owned(),
+                })
+                .collect()
+        };
+        assert_eq!(priority(&old(&["priority:0"])), None);
+        assert_eq!(priority(&old(&["priority:4"])), None);
+        assert_eq!(
+            priority(&old(&["priority:0", "priority:2"])),
+            Some(Priority::P2)
+        );
+        assert_eq!(tags(&old(&["priority:0"])), [Tag("priority:0".into())]);
     }
 }

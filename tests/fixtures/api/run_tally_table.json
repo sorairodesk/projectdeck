@@ -1,0 +1,30 @@
+{
+  "recording": true,
+  "rows": [
+    {
+      "abandoned": 1,
+      "adopted": 9,
+      "effort": "high",
+      "executor": "claude_code",
+      "failed": 1,
+      "kind": "implement",
+      "median_active_ms": 1260000,
+      "median_cost_micro_usd": 1350000,
+      "model": "sonnet",
+      "reverted": 1,
+      "runs": 12,
+      "thin": false
+    },
+    {
+      "abandoned": 1,
+      "adopted": 1,
+      "failed": 0,
+      "kind": "unknown",
+      "median_active_ms": 540000,
+      "median_cost_micro_usd": 400000,
+      "reverted": 0,
+      "runs": 2,
+      "thin": true
+    }
+  ]
+}

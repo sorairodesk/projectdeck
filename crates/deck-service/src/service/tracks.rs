@@ -8,7 +8,7 @@ use std::hash::{BuildHasher, RandomState};
 
 use crate::check_model;
 use deck_api::*;
-use deck_store::{BoardMove, IdempotentResponse, StoreWrite, StoredState};
+use deck_store::{BoardMove, IdempotentResponse, StoreWrite, StoredState, TrackRecord};
 
 use super::{
     Inner, Service, batch, board_sync, check_doc_path, internal, invalid, lane_lock, lane_plan,
@@ -45,6 +45,40 @@ impl Change {
         self
     }
 
+    /// この変更で残す出所の記録（#319）。新しい Track なら作った人を、Idea から（新しい Track なら
+    /// 作るときに）Todo・作業中・Preview へ上げたなら採用を、`by` の名で残す。変わらない変更は何も
+    /// 残さない。
+    pub(super) fn records(
+        &self,
+        by: &TrackActor,
+        approval: Option<&str>,
+        now: Timestamp,
+    ) -> Vec<TrackRecord> {
+        let mut records = Vec::new();
+        if !self.changed {
+            return records;
+        }
+        let track = self.track.id.clone();
+        if self.before.is_none() {
+            records.push(TrackRecord::Created {
+                track: track.clone(),
+                by: by.clone(),
+            });
+        }
+        let from_idea = self.before.is_none_or(|column| column == Column::Idea);
+        if from_idea && super::merge_queue::adopted_column(self.track.column) {
+            records.push(TrackRecord::Adopted {
+                track,
+                adoption: TrackAdoption {
+                    at: now,
+                    by: by.clone(),
+                    approval: approval.map(str::to_owned),
+                },
+            });
+        }
+        records
+    }
+
     fn none(track: Track) -> Self {
         Change {
             before: Some(track.column),
@@ -61,6 +95,14 @@ impl Service {
         self.write_track(&request.idempotency_key, print, |inner, _, now| {
             new_track(inner, &request, now)
         })
+    }
+
+    /// Track の出所（#319、`GET /v2/track-provenance`）：作った人と採用の記録。しまった Track も読める。
+    pub fn track_provenance(&self, id: &TrackId) -> Result<TrackProvenance, ApiError> {
+        let inner = lock(&self.inner);
+        let state = inner.store.state()?;
+        stored_track(&state, id)?;
+        Ok(inner.store.track_provenance(id)?)
     }
 
     pub fn update_track(
@@ -167,6 +209,62 @@ impl Service {
         })
     }
 
+    /// merge でぶつかりそうな組の後の Track を、先の Track が終わるまで待たせる（#248、
+    /// `overlap_watch.rs`）。前の Track に `earlier` を足し、終わったら `prompt` で自動で続ける印を付け、
+    /// 作業中なら Todo に戻す。利用者が判断待ちで選んだ変更として記録する。`runtime` のロックを持ったまま
+    /// 呼ぶ。
+    pub(super) fn hold_track_after(
+        &self,
+        later: &TrackId,
+        earlier: &TrackId,
+        prompt: &str,
+        key: &IdempotencyKey,
+    ) -> Result<Track, ApiError> {
+        let print = format!("hold-track-after:{}:{}", later.0, earlier.0);
+        self.write_track_held(key, print, |_, state, now| {
+            let before = stored_track(state, later)?;
+            if !matches!(
+                before.column,
+                Column::Todo | Column::InProgress | Column::Preview
+            ) {
+                return Err(invalid(format!(
+                    "Track「{}」はもう Todo でも作業中でも Preview でもない",
+                    before.title
+                )));
+            }
+            let mut after = before.after.clone();
+            if !after.contains(earlier) {
+                after.push(earlier.clone());
+            }
+            let request = SetTrackAfterRequest {
+                after,
+                auto_start: true,
+                prompt: Some(prompt.to_owned()),
+                idempotency_key: key.clone(),
+            };
+            let mut track = track_order::with_after(state, before, &request)?;
+            if track.column == Column::InProgress {
+                track.column = Column::Todo;
+            }
+            mark_manual_move(before.column, &mut track);
+            if &track == before {
+                return Ok(Change::none(track));
+            }
+            let moved = if track.column == before.column {
+                Vec::new()
+            } else {
+                github_items(&track)
+            };
+            track.updated_at = now;
+            Ok(Change {
+                before: Some(before.column),
+                track,
+                changed: true,
+                moved,
+            })
+        })
+    }
+
     /// 再送の確認、読み取り、書き込みを、`inner` を持ったまま行う。取得（`fetch_works_locked`）も
     /// `inner` を持って Track を書くので、間に手放すと、どちらかの変更が消える。
     fn write_track(
@@ -192,20 +290,27 @@ impl Service {
         }
         let now = self.clock.now();
         let state = inner.store.state()?;
-        let (track, events, moves) = self.track_records(run(&inner, &state, now)?);
+        let change = run(&inner, &state, now)?;
+        // HTTP の Track の操作は利用者のもの（dot が Track に付けるのも、作らず列も変えないので残らない）。
+        let records = change.records(&TrackActor::User, None, now);
+        let (track, events, moves) = self.track_records(change);
         let response = Some(IdempotentResponse {
             key: key.clone(),
             response: Self::remembered(request, &track).map_err(internal)?,
         });
         let events = batch(&inner, now, events)?;
         let count = events.len();
-        let rev = inner.store.write(
+        let rev = inner.store.write_with_records(
             now,
             StoreWrite {
                 events,
                 moves,
                 response,
+
+                ..StoreWrite::default()
             },
+            &records,
+            None,
         )?;
         self.publish(&inner, rev, count)?;
         Ok(track)
@@ -300,10 +405,24 @@ impl Service {
                 events,
                 moves,
                 response: None,
+
+                ..StoreWrite::default()
             },
         )?;
         self.publish(inner, rev, count)?;
         Ok(())
+    }
+}
+
+/// 新しく付ける優先度を確かめる。前の版が保存先を読めなくなる値（[`Priority::WRITABLE`] にない）は断る。
+pub(super) fn check_priority(priority: Option<Priority>) -> Result<(), ApiError> {
+    match priority.filter(|p| !p.is_writable()) {
+        Some(refused) => Err(invalid(format!(
+            "優先度 p{}（{}）はこの版ではまだ付けられない（p1〜p3 を使う）",
+            refused.value(),
+            refused.label()
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -314,6 +433,7 @@ pub(super) fn new_track(
 ) -> Result<Change, ApiError> {
     let title = track_title(&request.title)?;
     stored_project(inner, &request.project)?;
+    check_priority(request.priority)?;
     if let Some(model) = &request.model {
         check_model(model).map_err(invalid)?;
     }
@@ -375,6 +495,10 @@ pub(super) fn updated_track(
     }
     if let Some(column) = request.column {
         track.column = column;
+    }
+    // 今の値と同じなら、付け直しではないので通す。
+    if request.priority != before.priority {
+        check_priority(request.priority)?;
     }
     if request.priority.is_some() || request.clear_priority {
         track.priority = request.priority;
@@ -606,6 +730,7 @@ pub(super) fn track_session_ids<'a>(
 /// `queueable` は、企画のその PR をマージキューに入れられる（キューを設定してある）か。
 /// `moved` は、セッションが最後に動いた時刻（[`deck_store::DeckStore::session_moved_at`] を今の版で引いたもの）。
 /// `left` は、止まりの見張り（`stall_watch.rs`）が取り残しと見た Track か。
+/// `from_body` は、Issue の本文から出した区画の見込み（[`lane_plan`]、#309）。
 pub(super) fn track_cards(
     state: &StoredState,
     now: Timestamp,
@@ -613,6 +738,7 @@ pub(super) fn track_cards(
     cloud: &dyn Fn(&TrackId) -> bool,
     moved: &dyn Fn(&SessionId) -> Option<Timestamp>,
     left: &dyn Fn(&TrackId) -> bool,
+    from_body: &HashMap<GitHubItem, Vec<String>>,
 ) -> Vec<TrackCard> {
     let holders = lane_lock::holders(state);
     let mut cards: Vec<TrackCard> = state
@@ -629,7 +755,7 @@ pub(super) fn track_cards(
             mark_left(card, track, left(&track.id) && !moved_lately)
         })
         .collect();
-    lane_plan::fill_cards(state, &mut cards);
+    lane_plan::fill_cards(state, &mut cards, from_body);
     cards
 }
 
@@ -1078,13 +1204,9 @@ fn agent_badge(
 }
 
 /// 列の中の並び。判断待ちがあるもの、優先度の高い順、更新の新しい順。
+/// 優先度は 0 が最も高く、4 保留が最後。優先度のない Track は 保留のあと。
 fn sort_key(track: &Track, waiting: bool, updated: Timestamp) -> String {
-    let priority = match track.priority {
-        Some(Priority::P1) => 1,
-        Some(Priority::P2) => 2,
-        Some(Priority::P3) => 3,
-        None => 4,
-    };
+    let priority = track.priority.map_or(5, |p| p.value());
     let age = SORT_TIME_MAX - updated.unix_secs().clamp(0, SORT_TIME_MAX);
     format!("{}{priority}{age:012}{}", u8::from(!waiting), track.id)
 }
@@ -1209,9 +1331,15 @@ mod tests {
             agent("elsewhere", SessionState::Working, Some(SessionRole::Work)),
         ];
 
-        let card = track_cards(&state, at(), &|_, _| false, &|_| false, &|_| None, &|_| {
-            false
-        })
+        let card = track_cards(
+            &state,
+            at(),
+            &|_, _| false,
+            &|_| false,
+            &|_| None,
+            &|_| false,
+            &HashMap::new(),
+        )
         .remove(0);
         let shown: Vec<(&str, Option<Timestamp>)> = card
             .sessions
@@ -1323,9 +1451,15 @@ mod tests {
             _ => Some(Timestamp::from_unix_secs(at().unix_secs() + 100).unwrap()),
         };
         let now = Timestamp::from_unix_secs(at().unix_secs() + 130).unwrap();
-        let cards = track_cards(&state, now, &|_, _| false, &|_| false, &moved_of, &|_| {
-            false
-        });
+        let cards = track_cards(
+            &state,
+            now,
+            &|_, _| false,
+            &|_| false,
+            &moved_of,
+            &|_| false,
+            &HashMap::new(),
+        );
         // 出す状態（作業中）のセッションの時刻だけを使う。
         assert_eq!(cards[0].activity, Some(SessionState::Working));
         assert_eq!(
@@ -1335,10 +1469,43 @@ mod tests {
         assert_eq!(cards[0].moved_at, Some(at()));
 
         state.bindings.clear();
-        let cards = track_cards(&state, now, &|_, _| false, &|_| false, &moved_of, &|_| {
-            false
-        });
+        let cards = track_cards(
+            &state,
+            now,
+            &|_, _| false,
+            &|_| false,
+            &moved_of,
+            &|_| false,
+            &HashMap::new(),
+        );
         assert_eq!(cards[0].moved_at, None, "セッションがなければ省く");
+    }
+
+    #[test]
+    fn sort_key_orders_priority_0_first_held_4_last_and_unassigned_after() {
+        let track = |priority: Option<Priority>| Track {
+            id: TrackId("t".into()),
+            project: ProjectId("p".into()),
+            title: "T".into(),
+            column: Column::Todo,
+            priority,
+            tags: Vec::new(),
+            links: Vec::new(),
+            created_at: at(),
+            updated_at: at(),
+            archived_at: None,
+            after: Vec::new(),
+            auto_start: None,
+            lanes: vec![],
+            model: None,
+        };
+        let key = |priority: Option<Priority>| sort_key(&track(priority), false, at());
+        assert!(key(Some(Priority::P0)) < key(Some(Priority::P1)));
+        assert!(key(Some(Priority::P1)) < key(Some(Priority::P2)));
+        assert!(key(Some(Priority::P2)) < key(Some(Priority::P3)));
+        assert!(key(Some(Priority::P3)) < key(Some(Priority::P4)));
+        // 4 保留は優先度つきの最後で、優先度なしはさらにあと。
+        assert!(key(Some(Priority::P4)) < key(None));
     }
 
     #[test]
@@ -1377,9 +1544,15 @@ mod tests {
         ];
         let state = fetched(works);
         let card = |n: u32| {
-            let cards = track_cards(&state, at(), &|_, _| false, &|_| false, &|_| None, &|_| {
-                false
-            });
+            let cards = track_cards(
+                &state,
+                at(),
+                &|_, _| false,
+                &|_| false,
+                &|_| None,
+                &|_| false,
+                &HashMap::new(),
+            );
             cards
                 .into_iter()
                 .find(|c| {
@@ -1445,9 +1618,15 @@ mod tests {
             },
         ];
         let state = fetched(works);
-        let cards = track_cards(&state, at(), &|_, _| false, &|_| false, &|_| None, &|_| {
-            false
-        });
+        let cards = track_cards(
+            &state,
+            at(),
+            &|_, _| false,
+            &|_| false,
+            &|_| None,
+            &|_| false,
+            &HashMap::new(),
+        );
         let card = |n: u32| {
             cards
                 .iter()
@@ -1624,9 +1803,15 @@ mod tests {
             ..StoredState::default()
         };
         let card = || {
-            track_cards(&state, at(), &|_, _| false, &|_| false, &|_| None, &|_| {
-                true
-            })
+            track_cards(
+                &state,
+                at(),
+                &|_, _| false,
+                &|_| false,
+                &|_| None,
+                &|_| true,
+                &HashMap::new(),
+            )
             .remove(0)
         };
         // セッションがないときは、もとの赤い札のまま。

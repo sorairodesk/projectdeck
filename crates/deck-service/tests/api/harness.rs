@@ -296,6 +296,10 @@ async fn a_picked_harness_layers_onto_work_launches_without_touching_the_core() 
     assert_eq!(layered.effort, Some(Effort::High));
     // 本番の設定より狭めるときだけ効く。
     assert_eq!(layered.permission_mode.as_deref(), Some("acceptEdits"));
+    // モデルを決めた層も残る（#613）。
+    let source = |response: &SessionResponse| response.launches.last().and_then(|s| s.model_source);
+    assert_eq!(source(&plain), Some(ModelSource::RoleDefault));
+    assert_eq!(source(&started), Some(ModelSource::Harness));
     let core = core_args(&default);
     for flag in [
         "--permission-prompt-tool",
@@ -304,7 +308,10 @@ async fn a_picked_harness_layers_onto_work_launches_without_touching_the_core() 
     ] {
         assert!(core.iter().any(|(f, _)| f == flag), "{flag} を比べている");
     }
-    assert_eq!(core_args(&layered), core, "芯の引数は同じ");
+    // 必ず聞く操作（`--settings` の `ask`、#842）は権限のモードで決まるので、モードをそろえて比べる。
+    let mut same_mode = layered.clone();
+    same_mode.permission_mode = default.permission_mode.clone();
+    assert_eq!(core_args(&same_mode), core, "芯の引数は同じ");
     assert_eq!(layered.allowed_tools, default.allowed_tools);
     assert_eq!(layered.risk_policy, default.risk_policy);
     // どのハーネスの、どの commit で動いたかが、セッションの記録に残る。
@@ -320,7 +327,8 @@ async fn a_picked_harness_layers_onto_work_launches_without_touching_the_core() 
     // 企画の設定はハーネスの既定より先。
     h.set(project_target(), Some("opus"), Some(Effort::Low), "s1")
         .await;
-    h.start(SessionRole::Work, "w2").await;
+    let by_project = h.start(SessionRole::Work, "w2").await;
+    assert_eq!(source(&by_project), Some(ModelSource::Project));
     let set_by_project = last_start(&h);
     assert_eq!(set_by_project.model.as_deref(), Some("opus"));
     assert_eq!(set_by_project.effort, Some(Effort::Low));
@@ -419,4 +427,320 @@ async fn a_picked_harness_appends_to_the_project_bot_only() {
     let broken = h.launched().pop().unwrap();
     assert_eq!(broken.system_prompt_files.len(), 1);
     assert!(prompt_of(&broken).contains("今は読めない"));
+}
+
+/// #2 の Track を、#1 の Track の PR が merge されたら自動で始める形にする（始める直前まで）。
+async fn waiting_track(h: &Harness) {
+    h.service.poll_works().unwrap();
+    let state = h.state().await;
+    let first = card_of(&state, 1).track.id;
+    let second = card_of(&state, 2).track.id;
+    let after = SetTrackAfterRequest {
+        after: vec![first.clone()],
+        auto_start: true,
+        prompt: None,
+        idempotency_key: key("after"),
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{second}/after"), &after).await).await;
+    let link = link_request(TrackItem::Pr(item(7)), "link");
+    let _: Track = read(h.post(&format!("/v2/tracks/{first}/links"), &link).await).await;
+    let mut work = work_summary(1, Column::Todo);
+    work.updated_at = Some(at(T0));
+    work.pr = Some(pr(PrState::Merged));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+}
+
+/// 開いている「ハーネスを読めない」判断待ち。
+async fn harness_asks(h: &Harness) -> Vec<AttentionItem> {
+    h.state()
+        .await
+        .attention
+        .into_iter()
+        .filter(|item| item.id.0.starts_with("harness-unreadable:"))
+        .collect()
+}
+
+/// 閉じた判断待ち。
+fn closed(h: &Harness, id: &AttentionId) -> AttentionItem {
+    h.service
+        .resolved_attention()
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|item| &item.id == id)
+        .unwrap_or_else(|| panic!("{} が閉じていない", id.0))
+}
+
+/// #2 の Track の自動で始めた結果。
+async fn second_started(h: &Harness) -> Option<AutoStarted> {
+    card_of(&h.state().await, 2)
+        .track
+        .auto_start
+        .and_then(|auto| auto.started)
+}
+
+fn choose(index: u32) -> AttentionAnswer {
+    AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![index],
+        edits: None,
+    })
+}
+
+/// `loop` を選び、作業の追記を消して読めなくした企画で、#2 の Track を始める直前にする。
+async fn broken_loop(dir: &Path) -> (Harness, PathBuf) {
+    let (append, _) = loop_harness(dir);
+    let h = harness_built(MemoryStore::default(), None, true, None);
+    enable(&h, dir);
+    waiting_track(&h).await;
+    read::<HarnessesResponse>(
+        h.post("/v2/project-harness", &set("p", Some(pick("loop")), "h1"))
+            .await,
+    )
+    .await;
+    std::fs::remove_file(&append).unwrap();
+    (h, append)
+}
+
+/// 自動の開始で、企画が選んだハーネスを読めなければ始めず、Deck が判断待ちを1つだけ出す（何度見回っても
+/// 重ねない）。判断パケットの材料（選択肢2つ・推す案・前提）がそろい、「組み込みに戻す」と答えると
+/// 企画のハーネスが組み込みに戻り、次の見回りで止めていた作業が組み込みのハーネスで始まる。
+#[tokio::test]
+async fn an_unreadable_harness_asks_once_and_the_answer_can_go_back_to_built_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let (h, _) = broken_loop(&dir).await;
+
+    let before = starts(&h);
+    for _ in 0..3 {
+        h.service.start_ready_tracks().unwrap();
+        h.advance(60);
+    }
+    assert_eq!(starts(&h), before, "始めない");
+    assert_eq!(second_started(&h).await, None, "Track は待ったまま");
+    let asks = harness_asks(&h).await;
+    let [ask] = asks.as_slice() else {
+        panic!("1件だけ: {asks:?}");
+    };
+    assert!(
+        ask.id.0.starts_with("harness-unreadable:p:skills:loop:"),
+        "{}",
+        ask.id.0
+    );
+    assert!(!ask.id.0.contains('/'), "URL の道のりに置ける");
+    assert_eq!(ask.kind, AttentionKind::Decision);
+    assert_eq!(ask.options, ["組み込みのハーネスに戻す", "直すまで待つ"]);
+    assert_eq!(ask.recommended, Some(0));
+    assert!(
+        ask.ask
+            .contains("企画 p が選んだハーネス skills/loop を読めない"),
+        "{}",
+        ask.ask
+    );
+    let premise = ask.premise.clone().unwrap();
+    assert!(premise.contains("work.md"), "{premise}");
+    assert_eq!(ask.on_timeout, TimeoutDefault::Hold);
+    assert_eq!(ask.deadline, None);
+    assert!(!ask.lacks_rollback());
+
+    // 手で始めるときは、今までどおり断るだけ（判断待ちは増やさない）。
+    error(
+        h.post("/v2/sessions", &start_request(SessionRole::Work, "w1"))
+            .await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert_eq!(harness_asks(&h).await.len(), 1);
+
+    let id = ask.id.clone();
+    let answered: AttentionItem = read(answer(&h, &id, choose(0), "a1").await).await;
+    assert_eq!(answered.status, AttentionStatus::Answered);
+    let listed: HarnessesResponse = read(h.get("/v2/harnesses").await).await;
+    assert!(listed.selected.is_empty(), "組み込みに戻した");
+
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h), before + 1, "次の見回りで始める");
+    let spec = last_start(&h);
+    assert!(spec.system_prompt_files.is_empty());
+    assert!(spec.plugin_dirs.is_empty());
+    let started = second_started(&h).await.unwrap();
+    assert!(started.session.is_some());
+    assert_eq!(started.error, None);
+    assert!(harness_asks(&h).await.is_empty());
+}
+
+/// 「直すまで待つ」は閉じるだけで、同じ理由のあいだは出し直さない。ハーネスを直すと、次の見回りで
+/// 選んだハーネスのまま始める。
+#[tokio::test]
+async fn waiting_for_a_fix_starts_the_work_once_the_harness_reads_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let (h, append) = broken_loop(&dir).await;
+    let before = starts(&h);
+    h.service.start_ready_tracks().unwrap();
+    let id = harness_asks(&h).await[0].id.clone();
+    h.advance(60);
+    let _: AttentionItem = read(answer(&h, &id, choose(1), "a1").await).await;
+    let listed: HarnessesResponse = read(h.get("/v2/harnesses").await).await;
+    assert_eq!(listed.selected.len(), 1, "選択は変えない");
+
+    for _ in 0..2 {
+        h.advance(60);
+        h.service.start_ready_tracks().unwrap();
+    }
+    assert!(
+        harness_asks(&h).await.is_empty(),
+        "待つと答えたので出し直さない"
+    );
+    assert_eq!(starts(&h), before);
+    assert_eq!(second_started(&h).await, None);
+
+    std::fs::write(&append, "追記").unwrap();
+    h.advance(60);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h), before + 1);
+    assert_eq!(last_start(&h).system_prompt_files, [append]);
+}
+
+/// 開いている判断待ちは、ハーネスが読めるようになると Deck が失効させて閉じる。理由が変わったら、前の
+/// ものを失効させて出し直す（同じ企画・ハーネスで2件は開かない）。
+#[tokio::test]
+async fn the_ask_closes_itself_once_the_harness_reads_and_follows_a_new_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let (h, append) = broken_loop(&dir).await;
+    h.service.start_ready_tracks().unwrap();
+    let first = harness_asks(&h).await[0].id.clone();
+
+    // 理由が変わった（作業の追記は戻したが、始めの文が欠けた）。
+    let start = append.with_file_name("start.md");
+    std::fs::write(&append, "追記").unwrap();
+    std::fs::remove_file(&start).unwrap();
+    h.advance(60);
+    h.service.start_ready_tracks().unwrap();
+    let asks = harness_asks(&h).await;
+    let [second] = asks.as_slice() else {
+        panic!("1件だけ: {asks:?}");
+    };
+    assert_ne!(second.id, first);
+    assert_eq!(second.replaces.as_ref(), Some(&first));
+    assert!(second.premise.as_deref().unwrap().contains("start.md"));
+    let old = closed(&h, &first);
+    assert_eq!(old.resolution, Some(AttentionResolution::Superseded));
+
+    // 直すと、開いていたものは閉じ、作業が始まる。
+    std::fs::write(&start, "{issue} を回す").unwrap();
+    h.advance(60);
+    let before = starts(&h);
+    h.service.start_ready_tracks().unwrap();
+    assert!(harness_asks(&h).await.is_empty());
+    let done = closed(&h, &second.id);
+    assert_eq!(done.status, AttentionStatus::Dismissed);
+    assert_eq!(done.resolution, Some(AttentionResolution::Superseded));
+    assert_eq!(starts(&h), before + 1);
+}
+
+/// 取り下げも「待つ」と同じに閉じるだけ。そのあと一度でもハーネスを読めてから、同じ理由でまた読めなく
+/// なったら、出し直す。
+#[tokio::test]
+async fn after_waiting_a_new_breakage_asks_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let (h, append) = broken_loop(&dir).await;
+    h.service.start_ready_tracks().unwrap();
+    let first = harness_asks(&h).await[0].id.clone();
+    h.advance(60);
+    let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
+    let _: AttentionItem = read(answer(&h, &first, dismiss, "a1").await).await;
+    h.advance(60);
+    h.service.start_ready_tracks().unwrap();
+    assert!(
+        harness_asks(&h).await.is_empty(),
+        "取り下げのあとは出し直さない"
+    );
+
+    // 直して、手で始める作業で一度読めた。
+    std::fs::write(&append, "追記").unwrap();
+    h.advance(60);
+    h.start(SessionRole::Work, "w1").await;
+    // 同じ理由でまた読めなくなった。
+    std::fs::remove_file(&append).unwrap();
+    h.advance(60);
+    h.service.start_ready_tracks().unwrap();
+    let asks = harness_asks(&h).await;
+    let [again] = asks.as_slice() else {
+        panic!("1件だけ: {asks:?}");
+    };
+    assert_ne!(again.id, first);
+}
+
+/// 同じ企画で止めた Track が2つあっても、判断待ちは1件。企画のハーネスを選び直す（ここでは画面から
+/// 組み込みに戻す）と、開いている判断待ちを閉じて、両方を始める。
+#[tokio::test]
+async fn two_waiting_tracks_share_one_ask_and_choosing_again_closes_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let (h, _) = broken_loop(&dir).await;
+    // #3 の Track も、#1 の Track のあとに自動で始める。
+    h.emit(vec![DeckEvent::WorkUpdated(work_summary(3, Column::Todo))]);
+    let made = new_track("三つめ", vec![TrackItem::Issue(item(3))], "t3");
+    let third: Track = read(h.post("/v2/tracks", &made).await).await;
+    let first = card_of(&h.state().await, 1).track.id;
+    let after = SetTrackAfterRequest {
+        after: vec![first],
+        auto_start: true,
+        prompt: None,
+        idempotency_key: key("after3"),
+    };
+    let _: Track = read(
+        h.post(&format!("/v2/tracks/{}/after", third.id), &after)
+            .await,
+    )
+    .await;
+
+    let before = starts(&h);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h), before);
+    let asks = harness_asks(&h).await;
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    let id = asks[0].id.clone();
+
+    read::<HarnessesResponse>(h.post("/v2/project-harness", &set("p", None, "h2")).await).await;
+    h.advance(60);
+    h.service.start_ready_tracks().unwrap();
+    assert!(harness_asks(&h).await.is_empty());
+    assert_eq!(
+        closed(&h, &id).resolution,
+        Some(AttentionResolution::Superseded)
+    );
+    assert_eq!(starts(&h), before + 2);
+}
+
+/// 止めていた Track の自動の開始を外すと、待つものがないので判断待ちを閉じる（あとで答えて企画の
+/// ハーネスが変わらないように）。
+#[tokio::test]
+async fn the_ask_closes_when_no_track_waits_for_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let (h, _) = broken_loop(&dir).await;
+    h.service.start_ready_tracks().unwrap();
+    let id = harness_asks(&h).await[0].id.clone();
+    let state = h.state().await;
+    let first = card_of(&state, 1).track.id;
+    let second = card_of(&state, 2).track.id;
+    let off = SetTrackAfterRequest {
+        after: vec![first],
+        auto_start: false,
+        prompt: None,
+        idempotency_key: key("off"),
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{second}/after"), &off).await).await;
+    h.advance(60);
+    h.service.start_ready_tracks().unwrap();
+    assert!(harness_asks(&h).await.is_empty());
+    assert_eq!(
+        closed(&h, &id).resolution,
+        Some(AttentionResolution::Superseded)
+    );
+    let listed: HarnessesResponse = read(h.get("/v2/harnesses").await).await;
+    assert_eq!(listed.selected.len(), 1, "選択は変えない");
 }

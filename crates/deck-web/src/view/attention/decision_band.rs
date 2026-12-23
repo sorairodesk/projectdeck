@@ -3,13 +3,22 @@
 //! 一覧の画面（判断待ち）と同じ並び（急ぐもの、新しいものの順）と回答の欄（`AnswerPanel`）を使う。
 //! スヌーズ中のものは出さず、数えない。
 //!
+//! 知らせ直しても答えのない判断待ち（#237）は、知らせ直しの履歴（`GET /v2/renotify-log`）を読んで、今の
+//! 並びより前に固定し、「知らせ直し n 回・○時間待ち」を添える。送れずに諦めた回も数える。履歴は帯を
+//! 開いたときと、判断待ちの顔ぶれが変わったとき（出来事が届いたとき）に読み直し、読めなければ今の
+//! 並びのまま出す。答えれば帯から消えるので、固定も一緒に外れる。
+//!
 //! 看板の上の注意の予算（#272）の1行（[`AttentionBudgetLine`]）もここに置く。こちらはスヌーズ中も含めて
-//! 開いている数を数える（溜まっている量を見るため）。
+//! 開いている数を数える（溜まっている量を見るため）。判断待ちが上限に届いて新しい作業の始まりを止めて
+//! いる企画があれば、その企画と戻る条件も続けて出す。
 
-use deck_api::{AttentionId, AttentionItem, AttentionKind};
+use std::collections::HashMap;
+
+use deck_api::{AttentionId, AttentionItem, AttentionKind, HeldProject};
 use leptos::prelude::*;
 
-use crate::answer::budget_line;
+use crate::answer::renotified::{Renotified, pin_first, renotified, renotified_text};
+use crate::answer::{budget_line, held_line, row_key};
 use crate::cards;
 use crate::client;
 use crate::route;
@@ -28,23 +37,49 @@ const SHOWN: usize = 3;
 struct Row {
     item: AttentionItem,
     origin: String,
+    /// 知らせ直した回がある（先頭に寄せる）。添える文は行の中で履歴から読む（答えの書きかけを消さないように、
+    /// 行を作り直さない）。
+    pinned: bool,
 }
 
 #[component]
 pub fn DecisionBand(shared: Shared) -> impl IntoView {
+    // 知らせ直しの履歴のまとめ。読めないあいだは空（今の並びのまま）。
+    let renotify = RwSignal::new(HashMap::<AttentionId, Renotified>::new());
     let rows = Memo::new(move |_| {
-        shared.snapshot.with(|s| {
+        let rows = shared.snapshot.with(|s| {
             let Some(s) = s else {
                 return Vec::new();
             };
-            snoozing::shown(s)
-                .into_iter()
-                .map(|item| Row {
-                    origin: cards::attention_origin(s, item),
-                    item: item.clone(),
-                })
-                .collect::<Vec<_>>()
-        })
+            renotify.with(|seen| {
+                snoozing::shown(s)
+                    .into_iter()
+                    .map(|item| Row {
+                        origin: cards::attention_origin(s, item),
+                        pinned: seen.contains_key(&item.id),
+                        item: item.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+        });
+        pin_first(rows, |row| row.pinned)
+    });
+    // 帯に出る判断待ちの顔ぶれ。変わったら（出来事が届いて開いた・閉じた）履歴を読み直す。
+    let ids = Memo::new(move |_| {
+        let mut ids: Vec<AttentionId> =
+            rows.with(|rows| rows.iter().map(|r| r.item.id.clone()).collect());
+        ids.sort();
+        ids
+    });
+    Effect::new(move |_| {
+        if ids.with(Vec::is_empty) {
+            return;
+        }
+        spawn_local(async move {
+            if let Ok(log) = client::fetch_renotify_log().await {
+                renotify.set(renotified(&log));
+            }
+        });
     });
     let total = Memo::new(move |_| rows.with(Vec::len));
     let shown =
@@ -61,8 +96,8 @@ pub fn DecisionBand(shared: Shared) -> impl IntoView {
                 <ul class="decision-items">
                     <For
                         each=move || shown.get()
-                        key=|row| row.item.id.clone()
-                        children=move |row| view! { <DecisionRow row=row /> }
+                        key=|row| row_key(&row.item)
+                        children=move |row| view! { <DecisionRow row=row renotify=renotify /> }
                     />
                 </ul>
                 <Show when=move || { total.get() > SHOWN }>
@@ -92,6 +127,8 @@ pub fn AttentionBudgetLine(shared: Shared) -> impl IntoView {
         })
     });
     let answered = RwSignal::new(None::<u32>);
+    // 判断待ちが多いので新しい作業の始まりを止めている企画（#272）。読めなければ出さない。
+    let held = RwSignal::new(Vec::<HeldProject>::new());
     Effect::new(move |_| {
         // 顔ぶれが変わったときだけ取り直す（`open` は値が同じなら知らせない）。
         if open.with(Option::is_none) {
@@ -102,8 +139,38 @@ pub fn AttentionBudgetLine(shared: Shared) -> impl IntoView {
             if let Ok(stats) = client::fetch_attention_stats(utc_offset_secs()).await {
                 answered.set(stats.budget.map(|budget| budget.answered_today));
             }
+            if let Ok(limits) = client::fetch_attention_limits().await {
+                held.set(limits.held);
+            }
         });
     });
+    let held_lines = move || {
+        let names = shared.snapshot.with(|s| {
+            s.as_ref()
+                .map(|s| {
+                    s.projects
+                        .iter()
+                        .map(|p| (p.id.clone(), p.name.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        });
+        held.get()
+            .into_iter()
+            .map(|h| {
+                let name = names
+                    .iter()
+                    .find(|(id, _)| *id == h.project)
+                    .map_or_else(|| h.project.0.clone(), |(_, name)| name.clone());
+                let href = route::settings_href(&h.project);
+                view! {
+                    <a class="weak attention-held" data-ui="attention-held" href=href>
+                        {held_line(&name, h.open, h.limit)}
+                    </a>
+                }
+            })
+            .collect_view()
+    };
     let line = move || {
         open.with(|open| {
             open.as_ref().map(|(ids, oldest)| {
@@ -117,13 +184,21 @@ pub fn AttentionBudgetLine(shared: Shared) -> impl IntoView {
             <span class="weak attention-budget" data-ui="attention-budget" aria-label="注意の予算">
                 {line}
             </span>
+            {held_lines}
         </Show>
     }
 }
 
 #[component]
-fn DecisionRow(row: Row) -> impl IntoView {
-    let Row { item, origin } = row;
+fn DecisionRow(row: Row, renotify: RwSignal<HashMap<AttentionId, Renotified>>) -> impl IntoView {
+    let Row { item, origin, .. } = row;
+    let (key, created_at) = (item.id.clone(), item.created_at);
+    let renotified = move || {
+        renotify.with(|seen| seen.get(&key).copied()).map(|seen| {
+            let text = renotified_text(seen, created_at.secs_until(now()));
+            view! { <span class="chip chip-warn decision-renotified" data-ui="decision-renotified">{text}</span> }
+        })
+    };
     let shown = display(&item);
     let meta = format!(
         "{}{origin}・{}",
@@ -141,6 +216,7 @@ fn DecisionRow(row: Row) -> impl IntoView {
         <li>
             <article class=class data-ui="decision-card" data-ui-key=id.0>
                 <span class="weak">{meta}</span>
+                {renotified}
                 {missing}
                 {super::ask_view(item.kind, shown.title, "attention-ask decision-ask")}
                 <AnswerPanel item=item.clone() />

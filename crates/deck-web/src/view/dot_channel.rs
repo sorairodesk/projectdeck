@@ -512,7 +512,7 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
         <section class="posts" aria-label="bot の判断待ち">
             <For
                 each=move || asks.get()
-                key=|item| item.id.clone()
+                key=crate::answer::row_key
                 children=|item| view! { <AttentionCard item=item /> }
             />
         </section>
@@ -584,7 +584,9 @@ fn DotComposer(
 ) -> impl IntoView {
     use crate::outbox::Outbox;
     use crate::view::composer::{Composer, Draft};
-    use crate::view::send_queue::{OutboxView, QueueOwner, QueuedMessages, drain_outbox};
+    use crate::view::send_queue::{
+        OutboxView, QueueOwner, QueuedMessages, drain_outbox, resume_on_connect,
+    };
 
     let draft = Draft::new(Some(draft_key));
     // 右の欄（画面の欄）で選んだ要素の引用が届いたら、入力欄の末尾に足す。
@@ -601,9 +603,7 @@ fn DotComposer(
     // 送っている途中の文は、届いたかどうか分からないので戻さない。
     on_cleanup(move || {
         let in_flight = running.try_get_untracked().unwrap_or(false);
-        if let Some(unsent) = outbox.try_with_untracked(|o| o.unsent(in_flight)).flatten() {
-            draft.keep_unsent(&unsent);
-        }
+        draft.keep_unsent(outbox, in_flight);
     });
     // 送れたら増やして、順番待ちを取り直す。
     let reload = RwSignal::new(0_u32);
@@ -625,6 +625,8 @@ fn DotComposer(
             }),
         );
     };
+    // つながらずに待っている文は、つながり直したら押した順に送る（#219）。
+    resume_on_connect(shared, outbox, drain);
     // 押せるかどうか（空でない、写真を上げ終えた、送り先の dot が分かっている）は入力欄の部品が確かめる。
     let send = Callback::new(move |()| {
         outbox.update(|o| o.push_with(draft.text(), draft.staged().take(), client::new_key()));

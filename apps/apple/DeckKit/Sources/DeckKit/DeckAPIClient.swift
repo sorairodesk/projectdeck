@@ -80,6 +80,17 @@ public struct DeckAPIClient: Sendable {
             query: [("detail", detail.rawValue)])
     }
 
+    /// 費用の台帳。期間を渡さなければサービスの既定（直近7日）。
+    public func costLedger(since: Date? = nil, until: Date? = nil) async throws -> CostLedger {
+        try await get(
+            .getCostLedger,
+            query: [("since", since.map(Self.timestamp)), ("until", until.map(Self.timestamp))])
+    }
+
+    private static func timestamp(_ date: Date) -> String {
+        ISO8601DateFormatter().string(from: date)
+    }
+
     public func session(_ id: SessionId) async throws -> SessionResponse {
         try await get(.getSession, params: ["session": id])
     }
@@ -285,6 +296,11 @@ public struct DeckAPIClient: Sendable {
 
     public func answer(_ id: AttentionId, _ body: AnswerRequest) async throws -> AttentionItem {
         try await post(.answerAttention, params: ["attention": id], body: body)
+    }
+
+    /// 閉じた判断待ち（回答済みと取り下げ）。閉じたのが新しいものから。
+    public func resolvedAttention() async throws -> ResolvedAttentionList {
+        try await get(.listResolvedAttention)
     }
 
     public func createIdea(_ body: CreateIdeaRequest) async throws -> Idea {

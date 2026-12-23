@@ -76,6 +76,20 @@ fn strict_repos<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<RepoRe
     Ok(repos.into_iter().map(RepoRef::from).collect())
 }
 
+/// 企画の優先度を読む。前の版が保存先を読めなくなる値（[`Priority::WRITABLE`] にない）は断る。
+fn writable_priority<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Priority>, D::Error> {
+    let priority = Option::<Priority>::deserialize(deserializer)?;
+    if let Some(refused) = priority.filter(|p| !p.is_writable()) {
+        return Err(serde::de::Error::custom(format!(
+            "優先度 p{} はこの版ではまだ使えない（p1〜p3）",
+            refused.value()
+        )));
+    }
+    Ok(priority)
+}
+
 /// 作業の列（Status）を読む GitHub Projects。企画の Active はここから決めない。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,7 +106,7 @@ pub struct ProjectSettings {
     pub name: String,
     /// 画面は使わない（企画の層は API で切り替える Active で分ける）。
     pub column: Column,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "writable_priority")]
     pub priority: Option<Priority>,
     #[serde(default)]
     pub tags: Vec<Tag>,
@@ -581,9 +595,9 @@ pub struct FileConfig {
     pub worktree_root: PathBuf,
     /// PR がマージされたか閉じられた作業の worktree を片付ける。省くと片付けない。動いている
     /// セッションも、そのフォルダを cwd にしたプロセスもない worktree のうち、何も失わないもの
-    /// （続きを送れるセッションがなく、変更・追跡していないファイル・`target/` 以外の無視する
-    /// ファイルがなく、HEAD が PR の head と同じ）は外し、そうでないものは `target/` だけを消す
-    /// （`Workspaces::clean_merged`）。
+    /// （続きを送れるセッションがなく、変更・追跡していないファイル・`target/` と `.yomiyasu/`
+    /// 以外の無視するファイルがなく、HEAD が PR の head と同じ）は外し、そうでないものは `target/`
+    /// だけを消す（`Workspaces::clean_merged`）。
     #[serde(default)]
     pub cleanup_merged_worktrees: bool,
     /// `owner/name` ごとの手元の clone。ここにないリポジトリの作業用セッションは起動できない。
@@ -804,6 +818,396 @@ impl ClaudePriceConfig {
                 .map(|(i, o)| (i.0, o.0)),
         }
     }
+}
+
+/// 別の目のレビュー（#685 の段取り A）の設定のファイル。設定のファイルと同じフォルダに置く。なければ使わない。
+///
+/// [`CLAUDE_PRICES_FILE`] と同じく設定の欄にしないのは、前の版が設定の知らない欄を受け付けないため。別の
+/// ファイルなら、書いたままでも前の版に戻せる。同じ理由で、このファイルの知らない欄は断らずに知らせて読み
+/// 飛ばす（後の版で欄を足しても、この版に戻せるように）。
+pub const SECOND_REVIEW_FILE: &str = "second-review.json";
+
+/// 別の目のレビューを使う区画の既定：マージキュー・秘密の伏字・保存するデータの形。
+pub const DEFAULT_SECOND_REVIEW_LANES: [&str; 3] = ["merge", "redact", "store.schema"];
+/// 別の目のレビューを使うファイルの既定：ハーネス（区画では core に入っているもの、#296）。
+pub const DEFAULT_SECOND_REVIEW_PATHS: [&str; 4] = [
+    "crates/deck-service/src/harness.rs",
+    "crates/deck-service/src/service/harness.rs",
+    "crates/deck-service/src/agent_config.rs",
+    "schema/harness.json",
+];
+/// 1件を待つ時間の既定と範囲（秒）。
+const DEFAULT_SECOND_REVIEW_SECS: u32 = 600;
+const SECOND_REVIEW_SECS: std::ops::RangeInclusive<u32> = 60..=3600;
+
+/// [`SECOND_REVIEW_FILE`] の中身。
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct SecondReviewFile {
+    /// Antigravity CLI（`agy`）を2人目のレビュー担当にする。書けば使う。
+    #[serde(default)]
+    pub antigravity: Option<AntigravityReviewConfig>,
+    /// この版の知らない欄（読み飛ばす）。
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, serde_json::Value>,
+}
+
+/// `antigravity` の欄。
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct AntigravityReviewConfig {
+    /// `agy` の場所。省くと `PATH` の `agy`。
+    #[serde(default)]
+    pub program: Option<PathBuf>,
+    /// `--model` に渡すモデル（`agy models` の名前）。省くと agy の既定。
+    #[serde(default)]
+    pub model: Option<String>,
+    /// 使う区画（docs/lanes.md の名前）。差分がこの区画のファイルに触る PR だけを読む。省くと
+    /// [`DEFAULT_SECOND_REVIEW_LANES`]。
+    #[serde(default)]
+    pub lanes: Option<Vec<String>>,
+    /// 区画のほかに、触れば読むファイル（リポジトリの直下から。`/**` で終われば下のすべて）。省くと
+    /// [`DEFAULT_SECOND_REVIEW_PATHS`]。
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
+    /// 1件を待つ秒数（60〜3600）。省くと600。
+    #[serde(default)]
+    pub timeout_secs: Option<u32>,
+    /// この版の知らない欄（読み飛ばす）。
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, serde_json::Value>,
+}
+
+/// 読んで確かめた、別の目のレビュー（Antigravity）の設定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecondReviewSettings {
+    pub program: PathBuf,
+    pub model: Option<String>,
+    pub lanes: Vec<String>,
+    pub paths: Vec<String>,
+    pub timeout: Duration,
+    /// 読み飛ばした欄の名前（起動のときに知らせる）。
+    pub ignored: Vec<String>,
+}
+
+impl SecondReviewSettings {
+    /// `path`（リポジトリの直下からの道のり）が [`SecondReviewSettings::paths`] に当たるか。
+    pub fn matches_path(&self, path: &str) -> bool {
+        path_listed(&self.paths, path)
+    }
+}
+
+/// `path` が `paths`（ファイルの道のりか、`/**` で終わるフォルダ）のどれかに当たるか。
+pub(crate) fn path_listed(paths: &[String], path: &str) -> bool {
+    paths.iter().any(|entry| match entry.strip_suffix("/**") {
+        Some(dir) => path.starts_with(&format!("{dir}/")),
+        None => path == entry,
+    })
+}
+
+/// 設定のファイル（`config_path`）の隣の [`SECOND_REVIEW_FILE`] を読む。ファイルがないか `antigravity` が
+/// なければ `None`（使わない）。
+pub fn load_second_review(config_path: &Path) -> Result<Option<SecondReviewSettings>, String> {
+    // 設定のファイルの隣（data_dir ではない）。
+    let path = config_path
+        .parent()
+        .unwrap_or(Path::new(""))
+        .join(SECOND_REVIEW_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    parse_second_review(&text).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// [`SECOND_REVIEW_FILE`] の中身を読んで確かめる。
+pub fn parse_second_review(text: &str) -> Result<Option<SecondReviewSettings>, String> {
+    let file: SecondReviewFile = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let mut ignored: Vec<String> = file.unknown.into_keys().collect();
+    let Some(agy) = file.antigravity else {
+        return Ok(None);
+    };
+    ignored.extend(
+        agy.unknown
+            .into_keys()
+            .map(|key| format!("antigravity.{key}")),
+    );
+    if let Some(model) = &agy.model {
+        check_model(model)?;
+    }
+    let program = agy.program.unwrap_or_else(|| PathBuf::from("agy"));
+    let program_text = program.to_string_lossy();
+    // 相対の道（`bin/agy` など）は、空の作業フォルダから探すことになり見つからないので、絶対の道か名前だけにする。
+    if program_text.is_empty()
+        || program_text.starts_with('-')
+        || (!program.is_absolute() && program_text.contains('/'))
+    {
+        return Err(format!("antigravity の program が不正: {program_text:?}"));
+    }
+    let list = |given: Option<Vec<String>>, default: &[&str], name: &str| {
+        let list = given.unwrap_or_else(|| default.iter().map(|s| s.to_string()).collect());
+        if list
+            .iter()
+            .any(|item| item.trim().is_empty() || item.trim() != item)
+        {
+            return Err(format!(
+                "antigravity の {name} に空の名前か前後の空白がある"
+            ));
+        }
+        Ok(list)
+    };
+    let lanes = list(agy.lanes, &DEFAULT_SECOND_REVIEW_LANES, "lanes")?;
+    let paths = list(agy.paths, &DEFAULT_SECOND_REVIEW_PATHS, "paths")?;
+    if lanes.is_empty() && paths.is_empty() {
+        return Err("antigravity の lanes と paths が両方空で、読む PR がない".into());
+    }
+    let secs = agy.timeout_secs.unwrap_or(DEFAULT_SECOND_REVIEW_SECS);
+    if !SECOND_REVIEW_SECS.contains(&secs) {
+        return Err("antigravity の timeout_secs は60から3600にする".into());
+    }
+    Ok(Some(SecondReviewSettings {
+        program,
+        model: agy.model,
+        lanes,
+        paths,
+        timeout: Duration::from_secs(u64::from(secs)),
+        ignored,
+    }))
+}
+
+/// 企画ごとの Claude のアカウント（#646）を書くファイル。設定のファイルと同じフォルダに置く。
+///
+/// [`CLAUDE_PRICES_FILE`] と同じく設定の欄にしないのは、前の版が設定の知らない欄を受け付けないため。
+/// 中身は `{"accounts": {"lab": {"config_dir": "~/.claude-lab", "devices": {"gpu": "/home/u/.claude-lab"}}},
+/// "projects": {"basketstar": "lab"}}`。書いていない企画は今までどおり、サービスの環境の Claude で動く。
+pub const CLAUDE_ACCOUNTS_FILE: &str = "claude-accounts.json";
+
+/// [`CLAUDE_ACCOUNTS_FILE`] の中身。
+#[derive(Debug, Default, Deserialize)]
+struct ClaudeAccountsFile {
+    #[serde(default)]
+    accounts: BTreeMap<String, ClaudeAccountEntry>,
+    /// 企画の ID → アカウントの名前。
+    #[serde(default)]
+    projects: BTreeMap<String, String>,
+    /// この版の知らない欄（読み飛ばす）。
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde_json::Value>,
+}
+
+/// `accounts` の1つ。
+#[derive(Debug, Default, Deserialize)]
+struct ClaudeAccountEntry {
+    /// サービスの PC と、`devices` に書いていない端末で使う `CLAUDE_CONFIG_DIR`。絶対パスか `~/…`。
+    #[serde(default)]
+    config_dir: Option<String>,
+    /// 端末の ID（設定の `host_id` か `devices` の `id`）→ その端末で使う `CLAUDE_CONFIG_DIR`。
+    #[serde(default)]
+    devices: BTreeMap<String, String>,
+    /// この版の知らない欄（読み飛ばす）。
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde_json::Value>,
+}
+
+/// アカウントの名前に使える文字（英数字と `-` `_`、32文字まで）。判断待ちの ID に `:` で区切って入れる。
+pub(crate) fn check_account_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 32
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "アカウントの名前は英数字と - _ だけで、32文字までにする: {name:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// 1つのアカウントのフォルダ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AccountDirs {
+    default: Option<String>,
+    devices: BTreeMap<HostId, String>,
+}
+
+/// 読んで確かめた、企画ごとの Claude のアカウント。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaudeAccounts {
+    accounts: BTreeMap<String, AccountDirs>,
+    projects: BTreeMap<ProjectId, String>,
+    /// 読み飛ばした欄の名前（起動のときに知らせる）。
+    pub ignored: Vec<String>,
+}
+
+impl ClaudeAccounts {
+    /// どの企画にもアカウントを書いていない（今までどおり）。
+    pub fn is_empty(&self) -> bool {
+        self.projects.is_empty()
+    }
+
+    /// 企画に書いたアカウントの名前。書いていなければ `None`（サービスの環境の Claude で動く）。
+    pub fn account_of(&self, project: &ProjectId) -> Option<&str> {
+        self.projects.get(project).map(String::as_str)
+    }
+
+    /// 書いたすべてのアカウント（使う企画がなくても）の、`host` で使うフォルダ。その端末のフォルダを
+    /// 書いていないアカウントは入れない。Deck が会話の記録と起動中の一覧を読む場所に使う。
+    pub fn on_host(&self, host: &HostId) -> Vec<deck_agent::ClaudeAccount> {
+        self.accounts
+            .iter()
+            .filter_map(|(name, dirs)| {
+                let dir = dirs.devices.get(host).or(dirs.default.as_ref())?;
+                Some(deck_agent::ClaudeAccount {
+                    name: name.clone(),
+                    config_dir: dir.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// 企画のアカウントを、`host` で使うフォルダで解く。企画に書いていなければ `None`。書いてあるのに
+    /// その端末のフォルダがなければ `Some(Err(理由))`（既定のアカウントには回さない）。
+    pub fn for_project(
+        &self,
+        project: &ProjectId,
+        host: &HostId,
+    ) -> Option<Result<deck_agent::ClaudeAccount, String>> {
+        self.for_account(self.projects.get(project)?, host)
+    }
+
+    /// アカウントの名前を、`host` で使うフォルダで解く（#646。画面で選んだものと、セッションに残った
+    /// 名前で使う）。書いていない名前なら `None`。その端末のフォルダがなければ `Some(Err(理由))`。
+    pub fn for_account(
+        &self,
+        name: &str,
+        host: &HostId,
+    ) -> Option<Result<deck_agent::ClaudeAccount, String>> {
+        let dirs = self.accounts.get(name)?;
+        let dir = dirs.devices.get(host).or(dirs.default.as_ref());
+        Some(match dir {
+            Some(dir) => Ok(deck_agent::ClaudeAccount {
+                name: name.to_string(),
+                config_dir: dir.clone(),
+            }),
+            None => Err(format!(
+                "アカウント {name} に端末 {} で使うフォルダを書いていない（config_dir か devices.{}）",
+                host.0, host.0
+            )),
+        })
+    }
+
+    /// 書いたアカウントの名前（名前の順）。フォルダの道のりは返さない（#646）。
+    pub fn account_names(&self) -> impl Iterator<Item = &str> {
+        self.accounts.keys().map(String::as_str)
+    }
+
+    /// ファイルの `projects` に書いた、企画とアカウントの対応（企画の ID の順）。
+    pub fn file_projects(&self) -> impl Iterator<Item = (&ProjectId, &str)> {
+        self.projects.iter().map(|(p, a)| (p, a.as_str()))
+    }
+}
+
+/// 設定のファイル（`config_path`）の隣の [`CLAUDE_ACCOUNTS_FILE`] を読み、`config` の企画と端末と
+/// 突き合わせる。ファイルがなければ空（今までどおり）。
+pub fn load_claude_accounts(
+    config_path: &Path,
+    config: &FileConfig,
+) -> Result<ClaudeAccounts, String> {
+    // 設定のファイルの隣（data_dir ではない）。
+    let path = config_path
+        .parent()
+        .unwrap_or(Path::new(""))
+        .join(CLAUDE_ACCOUNTS_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ClaudeAccounts::default());
+        }
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    parse_claude_accounts(&text, config).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// [`CLAUDE_ACCOUNTS_FILE`] の中身を読んで確かめる。知らないアカウントを指す企画、設定にない企画・
+/// 端末、使えないフォルダは誤りにする（黙って既定のアカウントで動かさない）。
+pub fn parse_claude_accounts(text: &str, config: &FileConfig) -> Result<ClaudeAccounts, String> {
+    let hosts: Vec<&str> = std::iter::once(config.host_id.as_str())
+        .chain(config.devices.iter().map(|d| d.id.as_str()))
+        .collect();
+    let projects: Vec<&str> = config.projects.iter().map(|p| p.id.0.as_str()).collect();
+    ClaudeAccounts::read(text, &hosts, &projects)
+}
+
+impl ClaudeAccounts {
+    /// [`CLAUDE_ACCOUNTS_FILE`] の中身を、知っている端末（`hosts`）と企画（`projects`）と突き合わせて読む。
+    pub fn read(text: &str, hosts: &[&str], projects: &[&str]) -> Result<Self, String> {
+        read_claude_accounts(text, hosts, projects)
+    }
+}
+
+fn read_claude_accounts(
+    text: &str,
+    hosts: &[&str],
+    known_projects: &[&str],
+) -> Result<ClaudeAccounts, String> {
+    let file: ClaudeAccountsFile = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let mut ignored: Vec<String> = file.unknown.into_keys().collect();
+    let mut accounts = BTreeMap::new();
+    for (name, entry) in file.accounts {
+        check_account_name(&name)?;
+        ignored.extend(
+            entry
+                .unknown
+                .into_keys()
+                .map(|key| format!("accounts.{name}.{key}")),
+        );
+        let check = |dir: &str, place: &str| {
+            deck_agent::ClaudeAccount::check_dir(dir)
+                .map_err(|reason| format!("アカウント {name} の {place}: {reason}"))
+        };
+        if let Some(dir) = &entry.config_dir {
+            check(dir, "config_dir")?;
+        }
+        let mut devices = BTreeMap::new();
+        for (host, dir) in entry.devices {
+            if !hosts.contains(&host.as_str()) {
+                return Err(format!(
+                    "アカウント {name} の devices の {host} は host_id にも devices にもない"
+                ));
+            }
+            check(&dir, &format!("devices.{host}"))?;
+            devices.insert(HostId(host), dir);
+        }
+        if entry.config_dir.is_none() && devices.is_empty() {
+            return Err(format!("アカウント {name} に config_dir も devices もない"));
+        }
+        accounts.insert(
+            name,
+            AccountDirs {
+                default: entry.config_dir,
+                devices,
+            },
+        );
+    }
+    let mut projects = BTreeMap::new();
+    for (project, name) in file.projects {
+        if !known_projects.contains(&project.as_str()) {
+            return Err(format!(
+                "projects の企画 {project} は設定の projects にない"
+            ));
+        }
+        if !accounts.contains_key(&name) {
+            return Err(format!(
+                "企画 {project} のアカウント {name} は accounts にない"
+            ));
+        }
+        projects.insert(ProjectId(project), name);
+    }
+    Ok(ClaudeAccounts {
+        accounts,
+        projects,
+        ignored,
+    })
 }
 
 impl MergeQueueSettings {
@@ -1527,6 +1931,25 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.json");
         let text = std::fs::read_to_string(&path).unwrap();
         FileConfig::parse(&text).unwrap();
+    }
+
+    #[test]
+    fn a_project_priority_the_previous_version_cannot_read_is_refused() {
+        let with = |priority: &str| {
+            let text = SAMPLE.replace(
+                r#""column": "todo","#,
+                &format!(r#""column": "todo", "priority": "{priority}","#),
+            );
+            assert!(text.contains(priority));
+            FileConfig::parse(&text)
+        };
+        for priority in ["p1", "p2", "p3"] {
+            with(priority).unwrap();
+        }
+        for priority in ["p0", "p4"] {
+            let error = with(priority).unwrap_err().to_string();
+            assert!(error.contains(priority), "{error}");
+        }
     }
 
     #[test]
@@ -2315,6 +2738,206 @@ mod tests {
         ] {
             let text = SAMPLE.replace("\"host_id\"", &format!("{broken}, \"host_id\""));
             assert!(FileConfig::parse(&text).is_err(), "{broken}");
+        }
+    }
+
+    fn config_with_device() -> FileConfig {
+        let text = SAMPLE.replacen(
+            "\"projects\"",
+            r#""devices": [{"id": "gpu", "name": "GPU", "kind": "other"}], "projects""#,
+            1,
+        );
+        FileConfig::parse(&text).unwrap()
+    }
+
+    #[test]
+    fn the_claude_accounts_file_is_optional_and_maps_projects_to_folders() {
+        let config = config_with_device();
+        let empty = parse_claude_accounts("{}", &config).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(
+            empty.for_project(&ProjectId("P1".into()), &HostId("h".into())),
+            None
+        );
+
+        let accounts = parse_claude_accounts(
+            r#"{"accounts": {"lab": {"config_dir": "~/.claude-lab",
+                                     "devices": {"gpu": "/home/u/.claude-lab"}, "note": 1}},
+                "projects": {"P1": "lab"}, "later": true}"#,
+            &config,
+        )
+        .unwrap();
+        assert!(!accounts.is_empty());
+        assert_eq!(accounts.ignored, ["later", "accounts.lab.note"]);
+        let p1 = ProjectId("P1".into());
+        assert_eq!(accounts.account_of(&p1), Some("lab"));
+        let here = accounts.for_project(&p1, &HostId("h".into()));
+        assert_eq!(
+            here,
+            Some(Ok(deck_agent::ClaudeAccount {
+                name: "lab".into(),
+                config_dir: "~/.claude-lab".into()
+            }))
+        );
+        let gpu = accounts
+            .for_project(&p1, &HostId("gpu".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(gpu.config_dir, "/home/u/.claude-lab");
+        assert_eq!(
+            accounts.for_project(&ProjectId("P2".into()), &HostId("h".into())),
+            None
+        );
+
+        // 端末だけに書いたアカウントは、ほかの端末では使えない（既定のアカウントには回さない）。
+        let only_gpu = parse_claude_accounts(
+            r#"{"accounts": {"lab": {"devices": {"gpu": "/home/u/.claude-lab"}}},
+                "projects": {"P1": "lab"}}"#,
+            &config,
+        )
+        .unwrap();
+        assert!(matches!(
+            only_gpu.for_project(&p1, &HostId("h".into())),
+            Some(Err(_))
+        ));
+
+        let dir = std::env::temp_dir().join(format!("deck-claude-accounts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        assert!(load_claude_accounts(&path, &config).unwrap().is_empty());
+        std::fs::write(
+            dir.join(CLAUDE_ACCOUNTS_FILE),
+            "{\"projects\": {\"P1\": \"x\"}}",
+        )
+        .unwrap();
+        let error = load_claude_accounts(&path, &config).unwrap_err();
+        assert!(error.contains("accounts にない"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accounts_without_a_project_are_still_listed_for_reading() {
+        let config = config_with_device();
+        let accounts = parse_claude_accounts(
+            r#"{"accounts": {"lab": {"config_dir": "~/.claude-lab"},
+                             "spare": {"config_dir": "/srv/.claude-spare"},
+                             "gpu_only": {"devices": {"gpu": "/home/u/.claude-g"}}},
+                "projects": {"P1": "lab"}}"#,
+            &config,
+        )
+        .unwrap();
+        let names = |host: &str| -> Vec<(String, String)> {
+            accounts
+                .on_host(&HostId(host.into()))
+                .into_iter()
+                .map(|a| (a.name, a.config_dir))
+                .collect()
+        };
+        assert_eq!(
+            names("h"),
+            [
+                ("lab".to_string(), "~/.claude-lab".to_string()),
+                ("spare".to_string(), "/srv/.claude-spare".to_string()),
+            ]
+        );
+        assert_eq!(names("gpu").len(), 3);
+        assert!(
+            ClaudeAccounts::default()
+                .on_host(&HostId("h".into()))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_claude_accounts_file_refuses_what_would_run_on_the_wrong_account() {
+        let config = config_with_device();
+        for text in [
+            // 知らないアカウントを指す企画。
+            r#"{"projects": {"P1": "lab"}}"#,
+            // 設定にない企画。
+            r#"{"accounts": {"lab": {"config_dir": "/a/b"}}, "projects": {"P9": "lab"}}"#,
+            // 設定にない端末。
+            r#"{"accounts": {"lab": {"devices": {"mac": "/a/b"}}}}"#,
+            // フォルダがない。
+            r#"{"accounts": {"lab": {}}}"#,
+            // 相対のフォルダ・ホームそのもの・別の人のホーム。
+            r#"{"accounts": {"lab": {"config_dir": "claude-lab"}}}"#,
+            r#"{"accounts": {"lab": {"config_dir": "~/"}}}"#,
+            r#"{"accounts": {"lab": {"config_dir": "~other/.claude"}}}"#,
+            // 名前に使えない文字（判断待ちの ID の区切り）。
+            r#"{"accounts": {"a:b": {"config_dir": "/a/b"}}}"#,
+            r#"{"accounts": {"": {"config_dir": "/a/b"}}}"#,
+            // 形の違い。
+            r#"{"projects": ["P1"]}"#,
+            "[]",
+        ] {
+            assert!(parse_claude_accounts(text, &config).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn claude_accounts_are_not_a_config_field() {
+        let with = SAMPLE.replacen("\"host_id\"", "\"claude_accounts\": {}, \"host_id\"", 1);
+        assert!(FileConfig::parse(&with).is_err());
+    }
+
+    #[test]
+    fn the_second_review_file_is_optional_and_has_defaults() {
+        assert_eq!(parse_second_review("{}").unwrap(), None);
+        let settings = parse_second_review(r#"{"antigravity": {}}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.program, PathBuf::from("agy"));
+        assert_eq!(settings.model, None);
+        assert_eq!(settings.lanes, DEFAULT_SECOND_REVIEW_LANES);
+        assert_eq!(settings.paths, DEFAULT_SECOND_REVIEW_PATHS);
+        assert_eq!(settings.timeout, Duration::from_secs(600));
+        assert!(settings.ignored.is_empty());
+        assert!(settings.matches_path("crates/deck-service/src/harness.rs"));
+        assert!(!settings.matches_path("crates/deck-service/src/harness.rs.bak"));
+
+        let dir = std::env::temp_dir().join(format!("deck-second-review-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.json");
+        assert_eq!(
+            load_second_review(&config).unwrap(),
+            None,
+            "ファイルがなければ使わない"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_second_review_file_reads_its_fields_and_skips_unknown_ones() {
+        let settings = parse_second_review(
+            r#"{"antigravity": {"program": "/opt/agy/bin/agy", "model": "gemini-3-pro",
+                "lanes": ["merge"], "paths": ["schema/**"], "timeout_secs": 900, "later": 1},
+               "copilot": {}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(settings.program, PathBuf::from("/opt/agy/bin/agy"));
+        assert_eq!(settings.model.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(settings.lanes, ["merge"]);
+        assert!(settings.matches_path("schema/harness.json"));
+        assert!(!settings.matches_path("schemas/x.json"));
+        assert_eq!(settings.timeout, Duration::from_secs(900));
+        assert_eq!(settings.ignored, ["copilot", "antigravity.later"]);
+    }
+
+    #[test]
+    fn the_second_review_file_refuses_bad_values() {
+        for text in [
+            r#"{"antigravity": {"model": "-x"}}"#,
+            r#"{"antigravity": {"program": "--help"}}"#,
+            r#"{"antigravity": {"program": "bin/agy"}}"#,
+            r#"{"antigravity": {"lanes": [" merge"]}}"#,
+            r#"{"antigravity": {"paths": [""]}}"#,
+            r#"{"antigravity": {"lanes": [], "paths": []}}"#,
+            r#"{"antigravity": {"timeout_secs": 30}}"#,
+            r#"{"antigravity": {"lanes": "merge"}}"#,
+        ] {
+            assert!(parse_second_review(text).is_err(), "{text}");
         }
     }
 }

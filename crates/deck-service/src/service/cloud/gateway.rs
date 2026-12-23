@@ -12,7 +12,7 @@
 //! `<data_dir>/gateway.json`（本人だけが読める）。トークンは SHA-256 だけを残す。古い版はこのファイルを
 //! 読まないので、戻したあとは窓口が使えないだけで、ほかは変わらない。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::*;
 use crate::service::dot_writes::adopted_work;
@@ -29,6 +29,8 @@ const READ_MAX: usize = 50;
 pub(crate) const SEND_MAX_CHARS: usize = 16_000;
 /// 送り手の名前の長さの上限。
 const AGENT_NAME_MAX: usize = 32;
+/// `adopt_track` の承認の1行の上限（文字数）。
+const APPROVAL_MAX_CHARS: usize = 200;
 
 /// 窓口のトークン1つ。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +249,7 @@ impl Gateway {
         agent: &str,
         after: Option<u64>,
         limit: Option<usize>,
+        visibility: impl Fn(&str) -> (Vec<ProjectId>, bool),
     ) -> Result<Value, ApiError> {
         let limit = limit.unwrap_or(20).clamp(1, READ_MAX);
         let state = lock(&self.state).clone();
@@ -257,13 +260,16 @@ impl Gateway {
             .iter()
             .take(limit)
             .map(|m| {
+                let (projects, withheld) = visibility(&m.dot);
                 json!({
                     "id": m.id,
                     "at": m.at,
                     "dot": m.dot,
                     "kind": m.kind,
+                    "projects": projects,
                     "issue": m.issue,
-                    "text": m.text,
+                    "text": if withheld { None } else { Some(&m.text) },
+                    "content_withheld": withheld,
                 })
             })
             .collect();
@@ -291,7 +297,7 @@ impl Gateway {
             "latest": latest,
             "oldest": oldest,
             "missed": missed,
-            "note": "bot からの質問（question）と報告（report）。古い順。bot は返事を待たずに自分で決めて進むので、答えるときは send_to_dot で、便りの id を添えて送る。",
+            "note": "bot からの質問（question）と報告（report）。古い順。bot は返事を待たずに自分で決めて進むので、答えるときは send_to_dot で、便りの id を添えて送る。content_withheld の便りは、既定でない Claude のアカウントの企画で、利用者が窓口から読んでよいにしていないので本文（text）を出さない。",
         }))
     }
 
@@ -386,7 +392,23 @@ impl Service {
         let limit = arguments["limit"]
             .as_u64()
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
-        access.gateway.read(agent, after, limit)
+        // 既定でないアカウントの企画の bot の便りは、読んでよいにしていなければ本文を伏せる（#646。
+        // read_session・read_events と同じ。どの企画から何の種類の便りが来たかは残す）。
+        let seen = self.gateway_visibility();
+        let dots: HashMap<String, Vec<ProjectId>> = self
+            .coordinators()
+            .map(|list| {
+                list.coordinators
+                    .into_iter()
+                    .map(|dot| (dot.id.0, dot.scope))
+                    .collect()
+            })
+            .unwrap_or_default();
+        access.gateway.read(agent, after, limit, |dot| {
+            let scope = dots.get(dot).cloned().unwrap_or_default();
+            let withheld = seen.mail_withheld(&scope);
+            (scope, withheld)
+        })
     }
 
     /// 窓口の `read_session`：作業セッション（統括 bot でないもの）の最近の発言。
@@ -395,6 +417,8 @@ impl Service {
         let number = |key: &str| arguments[key].as_u64().and_then(|n| u32::try_from(n).ok());
         // Deck が起こした作業セッションだけ（統括 bot と、PC で手で開いたセッションは読ませない）。
         self.dot_send_target(&session)?;
+        // 既定でない Claude のアカウントの会話は、窓口に出さない（#646、service/cloud/sessions.rs）。
+        self.refuse_withheld_session(&session)?;
         self.read_session_messages(&session, number("limit"), number("before"))
     }
 
@@ -485,6 +509,189 @@ impl Service {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdoptArgs {
+    track: TrackId,
+    /// 利用者がどこで・いつ承認したかの1行。
+    approval: String,
+}
+
+/// 見えない書式の文字（幅のない空白・向きの上書きなど）。承認の1行から取り除く。
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+
+/// 承認の1行を、空白をまとめ、見えない文字を除いた1行にする。空と長すぎるものは断る。
+fn approval_line(text: &str) -> Result<String, ApiError> {
+    let visible: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !invisible(*c))
+        .collect();
+    let line = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return Err(invalid(
+            "approval に、利用者がどこで・いつ指示したかを1行で書く（例：Duet のチャット 2026-12-14 11:38 JST、利用者の指示）",
+        ));
+    }
+    if line.chars().count() > APPROVAL_MAX_CHARS {
+        return Err(invalid(format!(
+            "approval は {APPROVAL_MAX_CHARS} 文字までの1行にする"
+        )));
+    }
+    Ok(line)
+}
+
+/// 公開の Issue のコメントに、外から来た文（題・承認の1行）を書くときの形。人を呼ぶ `@`、ほかの Issue を
+/// 指す `#`、Markdown と HTML の記号を全角にし、ただの文として見せる。秘密らしいものは伏せる。
+fn plain_text(text: &str) -> String {
+    crate::redact::redacted(text)
+        .chars()
+        .map(|c| match c {
+            '@' => '＠',
+            '#' => '＃',
+            '<' => '＜',
+            '>' => '＞',
+            '[' => '［',
+            ']' => '］',
+            '(' => '（',
+            ')' => '）',
+            '!' => '！',
+            '`' => '｀',
+            '*' => '＊',
+            '_' => '＿',
+            '|' => '｜',
+            '\\' => '＼',
+            '~' => '～',
+            c if invisible(c) => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+/// 採用を残す Issue のコメント。送り手と時刻（Deck が決めるもの）を先に書く。
+fn adopt_comment(title: &str, agent: &str, approval: &str, now: Timestamp) -> String {
+    format!(
+        "Deck の窓口から、この Issue の Track「{}」を Idea から Todo に上げました（採用）。\n\n- 送り手：{agent}\n- Deck が受けた時刻：{now}\n- 承認（送り手が書いた1行）：{}",
+        plain_text(title),
+        plain_text(approval),
+    )
+}
+
+impl Service {
+    /// 窓口の `adopt_track`：利用者がチャットで指示した Track を、Idea から Todo に上げる。ほかの列への
+    /// 動きと、Idea にない Track は断る。動かしたら Track のスレッドと、つないだ Issue に承認を残す。
+    pub(crate) fn cloud_agent_adopt_track(
+        &self,
+        agent: &str,
+        arguments: &Value,
+    ) -> Result<Value, ApiError> {
+        let args = AdoptArgs::deserialize(arguments)
+            .map_err(|error| invalid(format!("引数が正しくない: {error}")))?;
+        let approval = approval_line(&args.approval)?;
+        self.cloud_access()?;
+        let now = self.clock.now();
+        let track = {
+            // Track の API と同じ順にロックを取り、確かめてから記録するまで `inner` を持つ（取得も
+            // Track を書くので、間に手放すと列が変わりうる）。
+            let _writes = lock(&self.runtime);
+            let mut inner = lock(&self.inner);
+            let state = inner.store.state()?;
+            let found = state
+                .tracks
+                .iter()
+                .find(|t| t.id == args.track && t.archived_at.is_none())
+                .ok_or_else(|| not_found(format!("Track {}", args.track)))?;
+            if merge_queue::adopted_column(found.column) {
+                return Err(conflict(format!(
+                    "Track「{}」はもう採用済み（「{}」にある）なので、何もしない",
+                    found.title,
+                    super::super::tracks::column_name(found.column)
+                )));
+            }
+            if found.column != Column::Idea {
+                return Err(conflict(format!(
+                    "Track「{}」は Idea ではなく「{}」にあるので動かさない。この道具は Idea から Todo に上げるだけ",
+                    found.title,
+                    super::super::tracks::column_name(found.column)
+                )));
+            }
+            let request = UpdateTrackRequest {
+                title: None,
+                column: Some(Column::Todo),
+                priority: None,
+                clear_priority: false,
+                tags: None,
+                // `once` を通さないので、鍵は使わない（2度目は Idea にないので断る）。
+                idempotency_key: IdempotencyKey(String::new()),
+                clear_model: false,
+                model: None,
+            };
+            let change = super::super::tracks::updated_track(&state, &args.track, &request, now)?;
+            // 採用の記録は、上げたのと同じ書き込みで残す（#319）。承認の文も残す。
+            let by = deck_api::TrackActor::Gateway(agent.to_owned());
+            let records = change.records(&by, Some(&approval), now);
+            let (track, events, moves) = self.track_records(change);
+            let events = batch(&inner, now, events)?;
+            let count = events.len();
+            let rev = inner.store.write_with_records(
+                now,
+                deck_store::StoreWrite {
+                    events,
+                    moves,
+                    response: None,
+
+                    ..StoreWrite::default()
+                },
+                &records,
+                None,
+            )?;
+            self.publish(&inner, rev, count)?;
+            track
+        };
+        // 記録はここから。書けなくても、上げたことは取り消さない（書けなかったものを返す）。
+        let line = format!(
+            "窓口（{agent}）が、利用者の承認を受けて列を「Idea」から「Todo」に上げた。承認：{approval}"
+        );
+        // 状態は先に読んで錠を放す（`post_milestone` が `inner` を取る）。
+        let state = lock(&self.inner).store.state();
+        let thread = state.map_err(ApiError::from).and_then(|state| {
+            self.post_milestone(&state, &track, &line, &format!("adopt:{}", now.unix_secs()))
+        });
+        let body = adopt_comment(&track.title, agent, &approval, now);
+        let mut written = Vec::new();
+        let mut failed = Vec::new();
+        for link in &track.links {
+            let TrackItem::Issue(item) = &link.item else {
+                continue;
+            };
+            match self.issues.comment(item.repo(), item.number(), &body) {
+                Ok(comment) => {
+                    written.push(json!({ "issue": item.to_string(), "url": comment.url }))
+                }
+                Err(error) => {
+                    failed.push(json!({ "issue": item.to_string(), "error": error.to_string() }))
+                }
+            }
+        }
+        Ok(json!({
+            "status": "adopted",
+            "track": track.id.0,
+            "title": track.title,
+            "column": "todo",
+            "thread": match thread {
+                Ok(()) => json!("written"),
+                Err(error) => json!({ "error": error.message }),
+            },
+            "comments": written,
+            "failed": failed,
+            "note": "Todo に上げた。bot が拾えるようになる。作業を頼むときは send_to_dot で bot に送る。Todo より先へは動かさない（Deck が作業と PR から動かす）。",
+        }))
+    }
+}
+
 fn session_argument(arguments: &Value) -> Result<SessionId, ApiError> {
     arguments["session"]
         .as_str()
@@ -554,18 +761,19 @@ mod tests {
                 .post("global", "question", &format!("問い{n}"), None, at(n))
                 .unwrap();
         }
-        let first = gateway.read("duet", None, Some(2)).unwrap();
+        let open = |_: &str| (Vec::new(), false);
+        let first = gateway.read("duet", None, Some(2), open).unwrap();
         assert_eq!(first["items"].as_array().unwrap().len(), 2);
         assert_eq!(first["has_more"], true);
-        let rest = gateway.read("duet", None, None).unwrap();
+        let rest = gateway.read("duet", None, None, open).unwrap();
         assert_eq!(rest["items"][0]["text"], "問い2");
         assert_eq!(
-            gateway.read("duet", None, None).unwrap()["items"],
+            gateway.read("duet", None, None, open).unwrap()["items"],
             json!([])
         );
         // ほかの送り手は、自分の読んだところから。
         assert_eq!(
-            gateway.read("muse", None, None).unwrap()["items"]
+            gateway.read("muse", None, None, open).unwrap()["items"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -573,7 +781,7 @@ mod tests {
         );
         // after を渡せば読み直せる。
         assert_eq!(
-            gateway.read("duet", Some(0), Some(1)).unwrap()["items"][0]["id"],
+            gateway.read("duet", Some(0), Some(1), open).unwrap()["items"][0]["id"],
             1
         );
     }

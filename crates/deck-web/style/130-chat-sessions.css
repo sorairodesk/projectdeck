@@ -1,10 +1,16 @@
 /* 会話：入力欄は下に固定し、答えを待っているものをその上に出す */
 .composer { position: sticky; bottom: 0; display: grid; gap: var(--space-4); max-width: var(--width-read); padding: var(--space-4) 0; background: var(--surface-page); }
+/* 「最新へ」ボタンと入力欄を包む枠。入力欄だけを包むと sticky の基準が枠になって画面下に
+   固定されなくなるので、sticky は枠の方へ移す（.chat-foot の relative より強く書く）。 */
+.chat-foot.session-foot { position: sticky; bottom: 0; }
 .composer-preview, .composer-waiting { max-height: var(--size-scroll-max); overflow-y: auto; }
 /* 送る欄の順番待ち。まだ渡していない文は破線の枠で、送った発言と見分ける */
 .queued { display: grid; gap: var(--space-4); max-height: var(--size-scroll-max); overflow-y: auto; }
 .queued-post { border-style: dashed; }
 .queued-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* つながらずに待っている文（#219）。件数の札と、つながったら送るという断り */
+.outbox-count { margin: 0; }
+.outbox-waiting .queued-post { opacity: 0.85; }
 
 /* チャットの右の欄：全体の流れと判断待ち。会話は左に --width-read まで、欄は右端に寄せる。
    欄の上端は右上の道具の下から始め、ページを送っても見えるように貼り付ける */

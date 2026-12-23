@@ -289,7 +289,11 @@ impl<R: AgentRuntime> ProcessPool<R> {
         let order = self.order();
         self.track(id.clone(), NO_PID, spec, Slot::Queued { order, messages });
         self.announce(&id, SessionState::Queued);
-        Ok(StartedSession { id, pid: NO_PID })
+        Ok(StartedSession {
+            id,
+            pid: NO_PID,
+            cli_version: None,
+        })
     }
 
     fn order(&mut self) -> u64 {

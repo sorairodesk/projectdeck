@@ -2,6 +2,8 @@
 //! 本物と同じ取り決め（出来事ごとに rev を進める、保存しない出来事を断る）を守る。
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use deck_api::{
     ApprovalMode, AttentionId, AttentionItem, AttentionStatus, CoordinatorId, DeckEvent,
@@ -12,11 +14,12 @@ use deck_api::{
 };
 
 use crate::{
-    AgentConfigStore, BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord,
-    CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, HarnessStore,
-    IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, QueueTarget, QueuedRecord,
-    SendQueueStore, SpanDetailRecord, SpanFilter, StoreError, StoreWrite, StoredState,
-    TimelineScope, TraceStore, UiPickStore, attach_span_detail, merge_span_detail, span_elapsed_ms,
+    AgentConfigStore, AttentionLimitStore, AttentionPressureStore, BoardItem, BoardMove,
+    BoardSyncStore, CoordinatorRecord, CoordinatorSessionRecord, CoordinatorStore, DeckStore,
+    EventsSince, HarnessStore, IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, PressureAudit,
+    PressureCommit, QueueTarget, QueuedRecord, SendQueueStore, SpanDetailRecord, SpanFilter,
+    StoreError, StoreWrite, StoredSettingsResponse, StoredState, TimelineScope, TraceStore,
+    TrackRecord, UiPickStore, attach_span_detail, merge_span_detail, span_elapsed_ms,
     span_replaces,
 };
 
@@ -46,6 +49,17 @@ pub struct MemoryStore {
     agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
     launch_stamps: Vec<(SessionId, deck_api::LaunchStamp)>,
     project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
+    attention_limits: BTreeMap<ProjectId, deck_api::ProjectAttentionLimit>,
+    pressure: BTreeMap<ProjectId, deck_api::PressureRecord>,
+    settings_responses:
+        BTreeMap<(String, String, ProjectId, IdempotencyKey), StoredSettingsResponse>,
+    pressure_audit: Vec<PressureAudit>,
+    /// 立てると、新ポリシーの確定（[`AttentionPressureStore::commit_pressure`]）が何も書かずに失敗する
+    /// （確定の障害のテスト用。複製とも共有する）。
+    pressure_fault: Arc<AtomicBool>,
+    /// 0 でない間、`commit_pressure` の前に別の書き手が世代を1つ進めたことにして、数を1つ減らす
+    /// （読んだあとの競合のテスト用。複製とも共有する）。
+    pressure_race: Arc<std::sync::atomic::AtomicUsize>,
     /// セッションを初めて記録した時刻。本物と同じく、記録するときに渡した値は使わない。
     started: HashMap<SessionId, Timestamp>,
     /// セッションごとのいちばん新しい再起動のあとの扱い（本物は版ごとに読むが、ここでは最新だけ）。
@@ -53,9 +67,23 @@ pub struct MemoryStore {
     /// 足した順。同じ（セッション、`span_id`）は置き換える。
     spans: Vec<deck_api::TraceSpan>,
     span_details: Vec<SpanDetailRecord>,
+    /// Track を作った人（#319）。初めの記録を残す。
+    track_creators: HashMap<deck_api::TrackId, (deck_api::TrackActor, Timestamp)>,
+    /// 足した順。
+    track_adoptions: Vec<(deck_api::TrackId, deck_api::TrackAdoption)>,
 }
 
 impl MemoryStore {
+    /// 新ポリシーの確定を失敗させる印。立てている間、`commit_pressure` は何も書かずに失敗する。
+    pub fn pressure_fault(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.pressure_fault)
+    }
+
+    /// 次の `n` 回の新ポリシーの確定の直前に、別の書き手が世代を進めたことにする（読んだあとの競合）。
+    pub fn pressure_race(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.pressure_race)
+    }
+
     fn apply(&mut self, event: &DeckEvent) -> Result<(), StoreError> {
         let state = &mut self.state;
         match event {
@@ -640,6 +668,153 @@ impl AgentConfigStore for MemoryStore {
     }
 }
 
+impl AttentionLimitStore for MemoryStore {
+    fn set_attention_limit(
+        &mut self,
+        project: &ProjectId,
+        limit: Option<(u32, Option<u32>)>,
+        at: Timestamp,
+    ) -> Result<(), StoreError> {
+        match limit {
+            Some((hold_limit, daily_target)) => {
+                self.attention_limits.insert(
+                    project.clone(),
+                    deck_api::ProjectAttentionLimit {
+                        project: project.clone(),
+                        hold_limit,
+                        daily_target,
+                        updated_at: at,
+                    },
+                );
+            }
+            None => {
+                self.attention_limits.remove(project);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl AttentionPressureStore for MemoryStore {
+    fn pressure_record(
+        &self,
+        project: &ProjectId,
+    ) -> Result<Option<deck_api::PressureRecord>, StoreError> {
+        Ok(self.pressure.get(project).cloned())
+    }
+
+    fn settings_idempotency(
+        &self,
+        principal: &str,
+        route: &str,
+        project: &ProjectId,
+        key: &IdempotencyKey,
+    ) -> Result<Option<StoredSettingsResponse>, StoreError> {
+        Ok(self
+            .settings_responses
+            .get(&(
+                principal.to_owned(),
+                route.to_owned(),
+                project.clone(),
+                key.clone(),
+            ))
+            .cloned())
+    }
+
+    fn commit_pressure(&mut self, commit: PressureCommit) -> Result<(), StoreError> {
+        if self.pressure_fault.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("新ポリシーの確定の障害（テスト）".into()));
+        }
+        let rival = self
+            .pressure_race
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if rival {
+            self.pressure
+                .entry(commit.project.clone())
+                .or_default()
+                .generation += 1;
+        }
+        if let Some(expect) = commit.expect {
+            let now = crate::PressureBase {
+                generation: self
+                    .pressure
+                    .get(&commit.project)
+                    .map_or(0, |r| r.generation),
+                effective_hold_limit: self
+                    .attention_limits
+                    .get(&commit.project)
+                    .map_or(deck_api::DEFAULT_ATTENTION_HOLD_LIMIT, |limit| {
+                        limit.hold_limit.max(1)
+                    }),
+            };
+            if now != expect {
+                return Err(StoreError::Conflict(format!(
+                    "設定が読んだあとに変わった（世代 {}→{}）",
+                    expect.generation, now.generation
+                )));
+            }
+        }
+        // 同じ主体・経路・企画・キーの控えがすでにあれば、SQLite の主キー違反と同じく、全体を何も変えずに失敗させる。
+        if let Some(saved) = &commit.idempotency
+            && self.settings_responses.contains_key(&(
+                saved.principal.clone(),
+                saved.route.clone(),
+                saved.project.clone(),
+                saved.key.clone(),
+            ))
+        {
+            return Err(StoreError::Io(
+                "UNIQUE constraint failed: attention_settings_idempotency.principal, attention_settings_idempotency.route, attention_settings_idempotency.project, attention_settings_idempotency.key"
+                    .into(),
+            ));
+        }
+        self.pressure.insert(commit.project.clone(), commit.record);
+        match commit.legacy {
+            Some(Some((hold_limit, daily_target))) => {
+                self.attention_limits.insert(
+                    commit.project.clone(),
+                    deck_api::ProjectAttentionLimit {
+                        project: commit.project.clone(),
+                        hold_limit,
+                        daily_target,
+                        updated_at: commit.at,
+                    },
+                );
+            }
+            Some(None) => {
+                self.attention_limits.remove(&commit.project);
+            }
+            None => {}
+        }
+        if let Some(saved) = commit.idempotency {
+            self.settings_responses.insert(
+                (saved.principal, saved.route, saved.project, saved.key),
+                StoredSettingsResponse {
+                    fingerprint: saved.fingerprint,
+                    status: saved.status,
+                    headers: saved.headers,
+                    body: saved.body,
+                },
+            );
+        }
+        if let Some(IdempotentResponse { key, response }) = commit.older_version_reply {
+            self.responses.entry(key).or_insert(response);
+        }
+        self.pressure_audit.extend(commit.audit);
+        Ok(())
+    }
+
+    fn pressure_audit(&self, project: &ProjectId) -> Result<Vec<PressureAudit>, StoreError> {
+        Ok(self
+            .pressure_audit
+            .iter()
+            .filter(|a| &a.project == project)
+            .cloned()
+            .collect())
+    }
+}
+
 impl HarnessStore for MemoryStore {
     fn project_harnesses(&self) -> Result<Vec<deck_api::ProjectHarness>, StoreError> {
         Ok(self.project_harnesses.values().cloned().collect())
@@ -670,8 +845,29 @@ impl HarnessStore for MemoryStore {
     }
 }
 
+impl crate::DecisionExplanationStore for MemoryStore {}
+
 impl DeckStore for MemoryStore {
     fn write(&mut self, at: Timestamp, write: StoreWrite) -> Result<Rev, StoreError> {
+        self.write_with_records(at, write, &[], None)
+    }
+
+    fn write_with_records(
+        &mut self,
+        at: Timestamp,
+        write: StoreWrite,
+        records: &[TrackRecord],
+        decision_pack: Option<crate::DecisionPackCommit>,
+    ) -> Result<Rev, StoreError> {
+        // 判断の説明パック（#246）は SQLite だけが対応する。未対応の保存先での正式確定・タグ・登録は断る。
+        if decision_pack.is_some()
+            || !write.attention_closures.is_empty()
+            || !write.attention_enrollments.is_empty()
+        {
+            return Err(StoreError::Conflict(
+                "この保存先は判断の説明パックに対応していない".into(),
+            ));
+        }
         if let Some(IdempotentResponse { key, .. }) = &write.response
             && self.responses.contains_key(key)
         {
@@ -755,8 +951,41 @@ impl DeckStore for MemoryStore {
         if let Some(IdempotentResponse { key, response }) = write.response {
             next.responses.insert(key, response);
         }
+        for record in records {
+            match record {
+                TrackRecord::Created { track, by } => {
+                    next.track_creators
+                        .entry(track.clone())
+                        .or_insert((by.clone(), at));
+                }
+                TrackRecord::Adopted { track, adoption } => {
+                    next.track_adoptions.push((track.clone(), adoption.clone()));
+                }
+            }
+        }
         *self = next;
         Ok(self.state.rev)
+    }
+
+    fn track_provenance(
+        &self,
+        track: &deck_api::TrackId,
+    ) -> Result<deck_api::TrackProvenance, StoreError> {
+        let (created_by, created_at) = match self.track_creators.get(track) {
+            Some((by, at)) => (by.clone(), Some(*at)),
+            None => (deck_api::TrackActor::Imported, None),
+        };
+        Ok(deck_api::TrackProvenance {
+            track: track.clone(),
+            created_by,
+            created_at,
+            adoptions: self
+                .track_adoptions
+                .iter()
+                .filter(|(t, _)| t == track)
+                .map(|(_, a)| a.clone())
+                .collect(),
+        })
     }
 
     fn observe(
@@ -801,6 +1030,7 @@ impl DeckStore for MemoryStore {
     fn state(&self) -> Result<StoredState, StoreError> {
         let mut state = self.state.clone();
         state.tracks.retain(|t| t.archived_at.is_none());
+        state.attention_limits = self.attention_limits.values().cloned().collect();
         state.open_attention = self
             .attention
             .iter()
@@ -905,6 +1135,40 @@ impl DeckStore for MemoryStore {
                 _ => None,
             })
             .collect())
+    }
+
+    fn track_columns(
+        &self,
+        since: deck_api::Timestamp,
+        until: deck_api::Timestamp,
+    ) -> Result<Vec<crate::TrackColumnAt>, StoreError> {
+        let column = |at: deck_api::Timestamp, track: &deck_api::Track| crate::TrackColumnAt {
+            at,
+            track: track.id.clone(),
+            project: track.project.clone(),
+            column: track.column,
+            archived: track.archived_at.is_some(),
+        };
+        // 期間の前の最後の版（Track ごと）と、期間の中の版を、版の順に並べる。
+        let mut before: HashMap<&deck_api::TrackId, (Rev, &deck_api::Track)> = HashMap::new();
+        let mut rows = Vec::new();
+        for e in &self.events {
+            let DeckEvent::TrackUpdated(track) = &e.event else {
+                continue;
+            };
+            if e.at < since {
+                before.insert(&track.id, (e.rev, track));
+            } else if e.at < until {
+                rows.push((e.rev, column(e.at, track)));
+            }
+        }
+        rows.extend(
+            before
+                .into_values()
+                .map(|(rev, track)| (rev, column(since, track))),
+        );
+        rows.sort_by_key(|(rev, _)| *rev);
+        Ok(rows.into_iter().map(|(_, row)| row).collect())
     }
 
     fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError> {

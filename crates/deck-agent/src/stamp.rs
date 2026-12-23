@@ -20,16 +20,32 @@ pub fn launch_stamp(executor: &str, spec: &LaunchSpec, at: Timestamp) -> LaunchS
         permission_mode: spec.permission_mode.clone(),
         settings_hash: settings_hash(executor, spec),
         at,
+        // 起動の仕様はモデルを決めた層を知らない。起こす側が決めたときに入れる（#613）。
+        model_source: None,
+        // CLI の版は起動するときに読む。起こす側が起動のあとで入れる（[`crate::StartedSession`]、#671）。
+        cli_version: None,
+        // 作業セッションを起こしたアカウントの名前（#646）。フォルダの道のりは残さない。
+        claude_account: spec.claude_account.as_ref().map(|a| a.name.clone()),
+        // 作業セッションを既定のログインで起こしたことも残す（名前を残す前の版の記録と分ける）。
+        claude_default_login: spec.role == SessionRole::Work && spec.claude_account.is_none(),
     }
 }
 
-/// 2つの記録が、起動した時刻のほかは同じか（同じなら追記しない）。
+/// 2つの記録が、起動した時刻のほかは同じか（同じなら追記しない）。モデルを決めた層が変わったときも
+/// 追記する（同じモデルでも、手で決めたかどうかが変わるため）。CLI の版は、新しい記録 `b` で版が
+/// 読めて、前の記録 `a` と違うときだけ違うとみなす（読めなかった起動では追記しない、#671）。アカウントの
+/// 名前か、既定のログインで起こした印が変わったときも追記する（名前を残す前の版の記録のあとでも、1度足して
+/// 残す、#646）。
 pub fn same_launch(a: &LaunchStamp, b: &LaunchStamp) -> bool {
-    a.executor == b.executor
+    (b.cli_version.is_none() || a.cli_version == b.cli_version)
+        && a.executor == b.executor
         && a.model == b.model
+        && a.model_source == b.model_source
         && a.effort == b.effort
         && a.permission_mode == b.permission_mode
         && a.settings_hash == b.settings_hash
+        && a.claude_account == b.claude_account
+        && a.claude_default_login == b.claude_default_login
 }
 
 /// 設定のハッシュ（SHA-256 の先頭16桁）。
@@ -72,6 +88,13 @@ fn settings_hash(executor: &str, spec: &LaunchSpec) -> String {
             "no"
         },
     );
+    // 作業用のセッションに渡した MCP サーバーの名前（#88）。空なら入れず、今までのハッシュを保つ。
+    if !spec.mcp_server_names.is_empty() {
+        let mut names: Vec<&str> = spec.mcp_server_names.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        names.dedup();
+        h.list("mcp_servers", names);
+    }
     h.field(
         "persist_session",
         if spec.persist_session { "yes" } else { "no" },
@@ -81,6 +104,11 @@ fn settings_hash(executor: &str, spec: &LaunchSpec) -> String {
     env.sort_unstable();
     env.dedup();
     h.list("env_keys", env);
+    // 企画の Claude のアカウント（#646）。名前だけを入れ、フォルダの道のりは入れない。なければ入れず、
+    // 今までのハッシュを保つ。
+    if let Some(account) = &spec.claude_account {
+        h.field("claude_account", &account.name);
+    }
     let digest = h.0.finalize();
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -190,12 +218,33 @@ mod tests {
         let later = launch_stamp("claude_code", &other, at("2026-12-14T01:00:00Z"));
         assert_eq!(base.settings_hash, later.settings_hash);
         assert!(same_launch(&base, &later));
+        // モデルを決めた層が変われば、同じ設定でも別の記録。
+        let mut sourced = later.clone();
+        sourced.model_source = Some(deck_api::ModelSource::Track);
+        assert!(!same_launch(&base, &sourced));
+    }
+
+    #[test]
+    fn a_new_cli_version_is_a_new_launch_but_an_unread_one_is_not() {
+        let mut base = launch_stamp("claude_code", &spec(), at("2026-12-14T00:00:00Z"));
+        assert_eq!(base.cli_version, None, "版は起こす側が起動のあとで入れる");
+        base.cli_version = Some("2.1.33".into());
+        let mut later = launch_stamp("claude_code", &spec(), at("2026-12-14T01:00:00Z"));
+        // 読めなかった起動では追記しない。
+        assert!(same_launch(&base, &later));
+        later.cli_version = Some("2.1.33".into());
+        assert!(same_launch(&base, &later));
+        // CLI を更新したら追記する。前の記録に版がなくても、読めた版は残す。
+        later.cli_version = Some("2.1.34".into());
+        assert!(!same_launch(&base, &later));
+        base.cli_version = None;
+        assert!(!same_launch(&base, &later));
     }
 
     #[test]
     fn the_hash_changes_with_the_settings_and_the_executor() {
         let base = launch_stamp("claude_code", &spec(), at("2026-12-14T00:00:00Z"));
-        let changes: [fn(&mut LaunchSpec); 16] = [
+        let changes: [fn(&mut LaunchSpec); 17] = [
             |s| s.model = Some("sonnet".into()),
             |s| s.effort = Some(Effort::Max),
             |s| s.permission_mode = None,
@@ -205,6 +254,7 @@ mod tests {
             |s| s.plugin_dirs.push("/cfg/abc123".into()),
             |s| s.env.push(("OTHER".into(), "1".into())),
             |s| s.mcp_config = None,
+            |s| s.mcp_server_names.push("github".into()),
             |s| s.persist_session = !s.persist_session,
             |s| s.risk_policy.reversible_write = TierAction::Deny,
             |s| s.risk_policy.irreversible = TierAction::Deny,
@@ -229,6 +279,68 @@ mod tests {
         }
         let codex = launch_stamp("codex", &spec(), at("2026-12-14T00:00:00Z"));
         assert_ne!(base.settings_hash, codex.settings_hash);
+    }
+
+    /// 企画のアカウント（#646）は名前だけを数え、フォルダの道のりは数えない。アカウントがなければ
+    /// 今までのハッシュのまま。
+    #[test]
+    fn the_hash_counts_the_account_name_but_not_its_folder() {
+        let base = launch_stamp("claude_code", &spec(), at("2026-12-14T00:00:00Z"));
+        let with = |name: &str, dir: &str| {
+            let mut s = spec();
+            s.claude_account = Some(crate::ClaudeAccount {
+                name: name.into(),
+                config_dir: dir.into(),
+            });
+            launch_stamp("claude_code", &s, at("2026-12-14T00:00:00Z")).settings_hash
+        };
+        assert_ne!(with("lab", "~/.claude-lab"), base.settings_hash);
+        assert_eq!(with("lab", "~/.claude-lab"), with("lab", "/srv/other"));
+        assert_ne!(with("lab", "~/.claude-lab"), with("work", "~/.claude-lab"));
+
+        // 記録には名前だけが残り、名前が違えば追記する。
+        let mut s = spec();
+        s.claude_account = Some(crate::ClaudeAccount {
+            name: "lab".into(),
+            config_dir: "/srv/lab".into(),
+        });
+        let stamp = launch_stamp("claude_code", &s, at("2026-12-14T00:00:00Z"));
+        assert_eq!(stamp.claude_account.as_deref(), Some("lab"));
+        assert!(!stamp.claude_default_login);
+        assert!(!serde_json::to_string(&stamp).unwrap().contains("/srv/lab"));
+        let older = LaunchStamp {
+            claude_account: None,
+            ..stamp.clone()
+        };
+        assert!(!same_launch(&older, &stamp));
+        assert!(same_launch(&stamp, &stamp.clone()));
+
+        // 作業セッションを既定のログインで起こしたら印を残す。前の版の記録（印なし）のあとは1度追記する。
+        let mut s = spec();
+        s.role = SessionRole::Work;
+        let default = launch_stamp("claude_code", &s, at("2026-12-14T00:00:00Z"));
+        assert!(default.claude_default_login);
+        assert_eq!(default.claude_account, None);
+        let older = LaunchStamp {
+            claude_default_login: false,
+            ..default.clone()
+        };
+        assert!(!same_launch(&older, &default));
+        // 作業用でないセッションには付けない（アカウントで起こすのは作業セッションだけ）。
+        s.role = SessionRole::Coordinator;
+        assert!(!launch_stamp("claude_code", &s, at("2026-12-14T00:00:00Z")).claude_default_login);
+    }
+
+    /// 渡した MCP サーバーは名前だけで数え、並びは見ない（#88）。
+    #[test]
+    fn the_hash_counts_mcp_server_names_in_any_order() {
+        let mut a = spec();
+        a.mcp_server_names = vec!["github".into(), "linear".into()];
+        let mut b = spec();
+        b.mcp_server_names = vec!["linear".into(), "github".into()];
+        let a = launch_stamp("claude_code", &a, at("2026-12-14T00:00:00Z"));
+        let b = launch_stamp("claude_code", &b, at("2026-12-14T00:00:00Z"));
+        assert_eq!(a.settings_hash, b.settings_hash);
     }
 
     #[test]

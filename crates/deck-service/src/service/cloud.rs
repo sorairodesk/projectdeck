@@ -44,17 +44,21 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::doc_files::{DocDir, keep_history, open_dir_beneath, split_path};
-use super::dot_questions::{Ask, Prepared, asked_reply, parse_ask, prepare_ask};
+use super::dot_questions::{Ask, Prepared, ask_note, asked_reply, parse_ask, prepare_ask};
 use super::dot_writes::same_repo;
 use super::*;
 
 mod board;
 mod gateway;
+mod mcp_scopes;
 mod oauth;
+mod reads;
+mod sessions;
 pub use board::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudBoard, CloudBoardConfig, CommandLauncher,
 };
 pub(crate) use gateway::{AGENT_TOKEN_PREFIX, gateway_text};
+pub(crate) use mcp_scopes::is_mcp_scope_ask;
 pub(crate) use oauth::{OAuthError, OAuthWait, is_connect_ask};
 
 /// Track のトークンで使うツール。掲示板のトークンでは断る。
@@ -180,6 +184,10 @@ pub struct CloudAccess {
     board: Option<board::BoardRuntime>,
     /// 窓口（`<data_dir>/gateway.json`）。
     gateway: gateway::Gateway,
+    /// 窓口の `read_events` の控え（`<data_dir>/gateway-events.json`）。
+    session_log: sessions::SessionLog,
+    /// 窓口から読んでよい企画（`<data_dir>/gateway-reads.json`）。
+    project_reads: reads::ProjectReads,
 }
 
 impl CloudAccess {
@@ -196,6 +204,10 @@ impl CloudAccess {
             Err(error) => return Err(error),
         };
         let gateway = gateway::Gateway::open(state_file.with_file_name("gateway.json"))?;
+        let session_log =
+            sessions::SessionLog::open(state_file.with_file_name("gateway-events.json"))?;
+        let project_reads =
+            reads::ProjectReads::open(state_file.with_file_name("gateway-reads.json"))?;
         Ok(Self {
             state_file,
             docs_root,
@@ -203,6 +215,8 @@ impl CloudAccess {
             failures: Mutex::new(VecDeque::new()),
             board: None,
             gateway,
+            session_log,
+            project_reads,
         })
     }
 
@@ -1091,8 +1105,9 @@ impl Service {
             object.remove("track");
         }
         let now = self.clock.now();
-        let ask = parse_ask(&input, now)?;
         let track = &scoped.track;
+        let ask = parse_ask(&input, now, &format!("クラウド {}", track.id.0))?;
+        let note = ask_note(&ask);
         let prefix = format!("{CLOUD_ASK_PREFIX}{}:", track.id.0);
         // 判断待ちには Track の名前を頭に付けて保存するので、同じ問いかは、頭を付ける前の文を別に
         // 覚えたもの（`questions`）で比べる。Track の名前が変わっても同じ問いと分かる。覚えていない
@@ -1184,6 +1199,7 @@ impl Service {
             &id,
             &superseded,
             "利用者の判断待ちに出した。答えは届かないので、しばらくしてから get_answers で確かめる。待つ間は、答えに関わらない作業を進める。同じ質問を繰り返し呼ばない。",
+            note,
         ))
     }
 
@@ -1212,6 +1228,12 @@ impl Service {
                         answer
                     }
                     Some(AttentionAnswer::Text(text)) => json!({ "text": text.text }),
+                    // 戻し方のない戻せない判断は、戻し方を付けて聞き直すよう添える（#268③）。
+                    Some(AttentionAnswer::Dismiss(_))
+                        if super::attention_timeout::refuses_proceeding(&item) =>
+                    {
+                        json!({ "dismissed": true, "reask": super::attention_timeout::ROLLBACK_REASK })
+                    }
                     Some(AttentionAnswer::Dismiss(_)) => json!({ "dismissed": true }),
                     _ => Value::Null,
                 };

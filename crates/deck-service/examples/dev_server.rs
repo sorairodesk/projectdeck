@@ -81,6 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         issues: GitHubIssueWriter::new(Vec::new()),
         // 下書きは決まった形で返し、`claude` を呼ばない。
         drafter: Arc::new(FakeIdeaDrafter::default()),
+        picker: Arc::new(deck_agent::FakeWeeklyPicker::default()),
         // 投稿を試せるように、一時フォルダに置く。起動ごとのフォルダなので、ほかの dev_server の
         // 受け取り中のファイルを消すこともない。
         reports_dir: root.path().join("reports"),
