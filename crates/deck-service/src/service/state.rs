@@ -63,8 +63,11 @@ impl Service {
                     .get()
                     .is_some_and(|queue| queue.is_open_pr(pr))
             });
-        let Inner { store, said, .. } = &mut *inner;
+        let Inner {
+            store, said, steps, ..
+        } = &mut *inner;
         let said = said.said(&**store, &state.sessions);
+        let steps = steps.steps(&**store, &state.sessions, now);
         let columns = WorkColumns::of(&state.tracks);
         state.works.iter_mut().for_each(|work| columns.show(work));
         Ok(StateSnapshot {
@@ -83,6 +86,7 @@ impl Service {
             merge_queue,
             pr_reviews,
             said,
+            steps,
         })
     }
 

@@ -957,11 +957,102 @@ fn said_gists_match_the_kinds_of_the_full_messages() {
             ]
         );
         let latest = store
-            .latest_message_seqs(&[s.clone(), SessionId("none".into())])
+            .latest_messages(&[s.clone(), SessionId("none".into())])
             .unwrap();
         assert_eq!(latest.len(), 1);
-        assert_eq!(latest.get(&s), Some(&11));
-        assert!(store.latest_message_seqs(&[]).unwrap().is_empty());
+        assert_eq!(latest.get(&s), Some(&(11, at(0))));
+        assert!(store.latest_messages(&[]).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn tool_calls_and_outputs_are_read_by_name_and_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let tool = |id: &str, name: &str| {
+        ContentBlock::ToolUse(ToolUseBlock {
+            block_id: BlockId(id.into()),
+            tool_use_id: id.into(),
+            name: name.into(),
+            input_preview: format!("{{\"n\":\"{id}\"}}"),
+            truncation: None,
+        })
+    };
+    let output = |id: &str, is_error: bool| {
+        ContentBlock::ToolResult(ToolResultBlock {
+            block_id: BlockId(format!("{id}:result")),
+            tool_use_id: id.into(),
+            is_error,
+            preview: format!("結果 {id}"),
+            truncation: None,
+        })
+    };
+    let mut turned = message(1, vec![tool("a", "Make"), tool("b", "Bash")]);
+    turned.turn_id = Some(TurnId("t1".into()));
+    let mut inner = message(4, vec![tool("inner", "Make")]);
+    inner.parent_tool_use_id = Some("b".into());
+    let mut other = message(9, vec![tool("other", "Make")]);
+    other.session = SessionId("other".into());
+    let events: Vec<DeckEvent> = [
+        turned,
+        message(2, vec![output("b", false), output("a", true)]),
+        message(3, every_block()),
+        inner,
+        message(5, vec![tool("c", "Change"), tool("d", "Make")]),
+        message(6, vec![output("c", false)]),
+        other,
+    ]
+    .into_iter()
+    .map(DeckEvent::MessageAppended)
+    .collect();
+    memory.commit(at(0), events.clone()).unwrap();
+    sqlite.commit(at(0), events).unwrap();
+    let s = SessionId("s".into());
+    for store in [&sqlite as &dyn DeckStore, &memory] {
+        let calls = |after| store.tool_calls(&s, &["Make", "Change"], after).unwrap();
+        let found: Vec<_> = calls(None)
+            .into_iter()
+            .map(|c| {
+                (
+                    c.seq,
+                    c.turn_id.map(|t| t.0),
+                    c.tool_use_id,
+                    c.name,
+                    c.input,
+                )
+            })
+            .collect();
+        let row = |seq: u32, turn: Option<&str>, id: &str, name: &str| {
+            let input = format!("{{\"n\":\"{id}\"}}");
+            (seq, turn.map(String::from), id.into(), name.into(), input)
+        };
+        assert_eq!(
+            found,
+            [
+                row(1, Some("t1"), "a", "Make"),
+                row(5, None, "c", "Change"),
+                row(5, None, "d", "Make"),
+            ]
+        );
+        assert_eq!(calls(Some(1)).len(), 2);
+        assert!(calls(Some(5)).is_empty());
+        assert!(store.tool_calls(&s, &[], None).unwrap().is_empty());
+
+        let ids = ["a".to_owned(), "c".to_owned(), "d".to_owned()];
+        let outputs = |after| store.tool_outputs(&s, &ids, after).unwrap();
+        let found: Vec<_> = outputs(None)
+            .into_iter()
+            .map(|o| (o.seq, o.tool_use_id, o.is_error, o.text))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (2, "a".into(), true, "結果 a".into()),
+                (6, "c".into(), false, "結果 c".to_owned()),
+            ]
+        );
+        assert_eq!(outputs(Some(2)).len(), 1);
     }
 }
 

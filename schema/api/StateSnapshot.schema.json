@@ -2578,6 +2578,40 @@
         }
       ]
     },
+    "SessionSteps": {
+      "description": "セッションごとの手順の一覧（[`crate::StateSnapshot::steps`]）。",
+      "properties": {
+        "done": {
+          "description": "済んだ数。`steps` から省いた分も数える。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "steps": {
+          "description": "手順。エージェントが書いた順。[`MAX_STEPS`] 件より多ければ、先に済んだものから省く。",
+          "items": {
+            "$ref": "#/$defs/Step"
+          },
+          "type": "array"
+        },
+        "total": {
+          "description": "全部の数。`steps` から省いた分も数える。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "session",
+        "done",
+        "total",
+        "steps"
+      ],
+      "type": "object"
+    },
     "SettingsTarget": {
       "description": "設定を持つ先。",
       "oneOf": [
@@ -2672,6 +2706,43 @@
         "state"
       ],
       "type": "object"
+    },
+    "Step": {
+      "description": "手順1つ。",
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/StepState"
+        },
+        "text": {
+          "description": "手順の文（1行。長ければサービスが先頭だけにして「…」を付ける）。鍵らしい文字列は伏字にしてある。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "state"
+      ],
+      "type": "object"
+    },
+    "StepState": {
+      "description": "手順1つの進み。",
+      "oneOf": [
+        {
+          "const": "pending",
+          "description": "まだ。",
+          "type": "string"
+        },
+        {
+          "const": "in_progress",
+          "description": "今やっている。",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "済み。",
+          "type": "string"
+        }
+      ]
     },
     "Tag": {
       "description": "企画と作業に付けるタグ。",
@@ -3236,6 +3307,13 @@
     "sources": {
       "items": {
         "$ref": "#/$defs/SourceStatus"
+      },
+      "type": "array"
+    },
+    "steps": {
+      "description": "セッションごとの、エージェントが書いた手順の一覧（#1226）。一覧を書いた、Deck が持つセッションの\nうち、動いているものと最近動いたものだけを入れる。出来事では届かないので、`said` と同じく全体を\n取り直したときに変わる。Swift の型には書き出さない（アプリはまだ使わない）。",
+      "items": {
+        "$ref": "#/$defs/SessionSteps"
       },
       "type": "array"
     },

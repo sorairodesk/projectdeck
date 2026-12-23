@@ -73,6 +73,7 @@ pub mod search_log;
 pub mod search_stats;
 pub mod snooze;
 pub mod sort;
+pub mod steps;
 pub mod subagents;
 pub mod theme;
 pub mod threads;

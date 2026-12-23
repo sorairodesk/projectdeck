@@ -103,6 +103,25 @@ pub fn cases() -> Vec<Case> {
                     seq: 41,
                     at: at("2026-12-01T09:27:00Z"),
                 }],
+                steps: vec![SessionSteps {
+                    session: session_owned().id,
+                    done: 1,
+                    total: 3,
+                    steps: vec![
+                        Step {
+                            text: "失敗する試験を書く".into(),
+                            state: StepState::Completed,
+                        },
+                        Step {
+                            text: "保存の処理を直す".into(),
+                            state: StepState::InProgress,
+                        },
+                        Step {
+                            text: "説明書を直す".into(),
+                            state: StepState::Pending,
+                        },
+                    ],
+                }],
             },
         ),
         case(

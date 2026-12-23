@@ -144,6 +144,7 @@ mod settings;
 mod settle;
 mod stall_watch;
 mod state;
+mod steps;
 mod subagent_watch;
 mod thread_chat;
 mod threads;
@@ -238,6 +239,8 @@ pub(crate) struct Inner {
     moved: moved::MovedMemo,
     /// スナップショットに出す、セッションごとの人に向けた最新の発言の覚え。
     said: said::SaidMemo,
+    /// スナップショットに出す、セッションごとの手順の一覧の覚え。
+    steps: steps::StepsMemo,
 }
 
 /// 出来事の購読。`backlog` を送ってから `live` を送る。重なりも抜けもない。
@@ -880,6 +883,7 @@ impl Service {
                 performed_dot_writes: HashSet::new(),
                 moved: moved::MovedMemo::default(),
                 said: said::SaidMemo::default(),
+                steps: steps::StepsMemo::default(),
             }),
             work_source: deps.work_source,
             works_fetched_at: Mutex::new(None),

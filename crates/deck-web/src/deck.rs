@@ -50,6 +50,12 @@ pub fn changes_said(event: &DeckEvent) -> bool {
     )
 }
 
+/// この出来事で、手順の一覧（[`StateSnapshot::steps`]）が変わりうるか。サービスが計算する欄なので、当てた
+/// あとに全体を取り直す。
+pub fn changes_steps(event: &DeckEvent) -> bool {
+    matches!(event, DeckEvent::MessageAppended(message) if message.writes_steps())
+}
+
 /// 同じ識別のものがあれば置き換え、なければ末尾に足す。
 fn upsert<T>(items: &mut Vec<T>, item: T, same: impl Fn(&T, &T) -> bool) {
     match items.iter_mut().find(|existing| same(existing, &item)) {
@@ -313,6 +319,7 @@ mod tests {
             merge_queue: vec![],
             pr_reviews: vec![],
             said: vec![],
+            steps: vec![],
         }
     }
 
@@ -525,6 +532,35 @@ mod tests {
         assert!(!changes_said(&DeckEvent::ProjectUpdated(project(
             "p1", "企画"
         ))));
+    }
+
+    #[test]
+    fn refetches_steps_only_after_the_step_tools() {
+        let message = |name: &str, parent: Option<&str>| {
+            DeckEvent::MessageAppended(deck_api::ConversationMessage {
+                session: deck_api::SessionId("s".into()),
+                seq: 1,
+                role: deck_api::MessageRole::Assistant,
+                blocks: vec![deck_api::ContentBlock::ToolUse(deck_api::ToolUseBlock {
+                    block_id: deck_api::BlockId("b".into()),
+                    tool_use_id: "b".into(),
+                    name: name.into(),
+                    input_preview: "{}".into(),
+                    truncation: None,
+                })],
+                at: at(0),
+                turn_id: None,
+                uuid: None,
+                parent_uuid: None,
+                parent_tool_use_id: parent.map(Into::into),
+                attachments: Vec::new(),
+            })
+        };
+        for name in ["TaskCreate", "TaskUpdate", "TodoWrite"] {
+            assert!(changes_steps(&message(name, None)), "{name}");
+            assert!(!changes_steps(&message(name, Some("agent"))), "{name}");
+        }
+        assert!(!changes_steps(&message("Bash", None)));
     }
 
     #[test]

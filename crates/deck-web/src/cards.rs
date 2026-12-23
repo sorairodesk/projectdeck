@@ -437,6 +437,18 @@ pub struct CardSessions {
     /// 1日より前のとき、扱いのあとそのセッションが発言したときは `None`
     /// （[`crate::agent_list::shown_restart`]）。
     pub restart: Option<RestartHandling>,
+    /// 作業のセッションが書いた手順の、進みの1行（「3/7 試験を直す」、#1226）。一覧がないとき、進みを見せる列に
+    /// ないとき（[`shows_steps`]）は `None`。
+    pub steps: Option<String>,
+}
+
+/// カードに手順の進みを出すか。候補と済みの列には出さない。作業中の列のほかでは、残りがあるときだけ出す。
+fn shows_steps(column: Column, steps: &deck_api::SessionSteps) -> bool {
+    match column {
+        Column::InProgress => true,
+        Column::Todo | Column::Preview => steps.done < steps.total,
+        Column::Idea | Column::Done => false,
+    }
 }
 
 /// 列の表示名。In progress は「WIP」と出す（API の値は変えない）。
@@ -1171,6 +1183,10 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
     let restart = work.and_then(|(_, _, session)| {
         crate::agent_list::shown_restart(session, &snapshot.said, now).cloned()
     });
+    let steps = work
+        .and_then(|(_, id, _)| crate::steps::of(snapshot, id))
+        .filter(|steps| shows_steps(card.track.column, steps))
+        .map(crate::steps::line);
     let app = work
         .filter(|(_, id, session)| {
             session.role == Some(SessionRole::Work)
@@ -1185,6 +1201,7 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
         chat: href(chat),
         app,
         restart,
+        steps,
     }
 }
 
@@ -1979,6 +1996,7 @@ mod tests {
             merge_queue: vec![],
             pr_reviews: vec![],
             said: vec![],
+            steps: vec![],
         }
     }
 
@@ -3095,6 +3113,7 @@ mod tests {
                 chat: Some(route::session_href(&SessionId("chat".into()))),
                 app: None,
                 restart: None,
+                steps: None,
             }
         );
 
@@ -3110,6 +3129,7 @@ mod tests {
                 chat: None,
                 app: None,
                 restart: None,
+                steps: None,
             }
         );
 
@@ -3177,6 +3197,60 @@ mod tests {
         assert_eq!(app(&state), None);
         state.sessions = vec![session("w", Some(SessionRole::Work))];
         assert_eq!(app(&state), None);
+    }
+
+    /// 手順の進み（#1226）は、カードが開く作業のセッションの分だけを、進みを見せる列に出す。
+    #[test]
+    fn a_card_shows_the_steps_of_its_work_session() {
+        use deck_api::StepState::{self, Completed, InProgress};
+        use deck_api::{SessionSteps, Step};
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.sessions = vec![
+            session("w", Some(SessionRole::Work)),
+            session("c", Some(SessionRole::Chat)),
+        ];
+        state.bindings = ["w", "c"]
+            .into_iter()
+            .map(|id| WorkBinding {
+                target: BindingTarget::Track(TrackId("t".into())),
+                session: SessionId(id.into()),
+            })
+            .collect();
+        let steps = |id: &str, states: &[StepState]| SessionSteps {
+            session: SessionId(id.into()),
+            done: states.iter().filter(|s| **s == Completed).count() as u32,
+            total: states.len() as u32,
+            steps: states
+                .iter()
+                .map(|state| Step {
+                    text: format!("{id} の手順"),
+                    state: *state,
+                })
+                .collect(),
+        };
+        let mut line = |column: Column, steps: Vec<SessionSteps>| {
+            state.tracks = vec![track("t", "p", column, vec![])];
+            state.steps = steps;
+            board_cards(&state, "p", column, at(), true)[0]
+                .sessions
+                .steps
+                .clone()
+        };
+        assert_eq!(line(Column::InProgress, vec![]), None);
+        let chat = steps("c", &[InProgress]);
+        assert_eq!(line(Column::InProgress, vec![chat.clone()]), None);
+        let running = vec![chat, steps("w", &[Completed, InProgress])];
+        let shown = Some("1/2 w の手順".to_owned());
+        assert_eq!(line(Column::InProgress, running.clone()), shown);
+        assert_eq!(line(Column::Preview, running.clone()), shown);
+        assert_eq!(line(Column::Done, running.clone()), None);
+        assert_eq!(line(Column::Idea, running), None);
+        let finished = vec![steps("w", &[Completed])];
+        assert_eq!(
+            line(Column::InProgress, finished.clone()),
+            Some("1/1 すべて済み".into())
+        );
+        assert_eq!(line(Column::Preview, finished), None);
     }
 
     /// 再起動のあとの扱い（#491）は、カードが開く作業のセッションの分を、1日以内で、そのあと
