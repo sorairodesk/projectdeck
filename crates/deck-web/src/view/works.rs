@@ -773,8 +773,9 @@ fn TrackCardView(
             <i class="dot"></i>
             {agent}
             // エージェントが書いた手順の、済んだ数と今の行（#1226）。1行に収め、入らない分は省く。
-            {sessions.steps.clone().map(|line| view! {
-                <span class="work-steps" data-ui="work-steps" title=line.clone()>{line}</span>
+            {sessions.steps.clone().map(|line| {
+                let title = line.clone();
+                view! { <span class="work-steps" data-ui="work-steps" title=title>{line}</span> }
             })}
         </span>
         <span class="work-meta">

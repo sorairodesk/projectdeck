@@ -7,14 +7,19 @@
 //! 読む道具は2つの形がある。
 //!
 //! - 今の形：`TaskCreate` で1つ足し、`TaskUpdate` で進みや文を変える。番号は `TaskCreate` の結果の文
-//!   （「Task #1 created successfully: …」）で分かる。結果が失敗か、番号を読めない形なら、その手順は進みを
-//!   追えないので一覧から外す。
+//!   （「Task #1 created successfully: …」）で分かる。
 //! - 前の形：`TodoWrite` が、呼ぶたびに一覧の全部を渡す。
 //!
-//! 知らない形の入力は、その呼び出しだけを読み飛ばす。サブエージェントの中の呼び出しは読まない（本体の一覧では
-//! ない）。すべて済んだあと、別のターンで `TaskCreate` が来たら、次の仕事の一覧として初めから数える。
+//! 呼び出しは、成功した結果が届いたときに、結果の順に当てる。1回の応答に並べた `TaskCreate` と `TaskUpdate`
+//! は、呼び出しが全部届いてから結果が届くので、番号を知ってから当てられる。失敗した呼び出しと、結果が届く前に
+//! 止まった呼び出しは、一覧に入らない。
+//!
+//! 知らない形の入力や結果は、その呼び出しだけを読み飛ばす。サブエージェントの中の呼び出しは読まない（本体の
+//! 一覧ではない）。すべて済んだあと、別のターンで `TaskCreate` が来たら、次の仕事の一覧として初めから数える。
+//! 番号が前より小さくなったら（`/clear` のあとは1から始まる）、前の一覧の手順は外す。
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use deck_api::{
     AgentSession, MAX_STEPS, STEP_TOOLS, SessionId, SessionSteps, Step, StepState, TASK_CREATE,
@@ -29,6 +34,13 @@ const RECENT_SECS: i64 = 7 * 24 * 60 * 60;
 
 /// 手順の文の長さの上限（文字）。
 const TEXT_CHARS: usize = 120;
+
+/// 1回のスナップショットで、初めて引くセッションを読み始めてよい時間。読む間は保存のロックを持つので、起こし
+/// 直した直後にほかの要求を長く待たせないように切る。残りは次のスナップショットで読む。
+const FIRST_READ_BUDGET: Duration = Duration::from_millis(200);
+
+/// 結果を待つ呼び出しを覚えておく数。結果が届かないまま止まったものが増え続けないようにする。
+const MAX_WAITING: usize = 100;
 
 /// 手順の道具の呼び出しを読む先。サービスでは保存（[`DeckStore`]）。
 pub(crate) trait StepSource {
@@ -67,21 +79,19 @@ impl StepSource for dyn DeckStore {
 /// 一覧の中の手順1つ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Item {
-    /// 足した `TaskCreate` の呼び出し。`TodoWrite` の手順では空。
-    call: String,
-    /// `TaskUpdate` が指す番号。`TaskCreate` の結果が届くまで `None`。
+    /// `TaskUpdate` が指す番号。`TodoWrite` の手順にはない。
     task: Option<String>,
+    /// 足したターン。
+    turn: Option<TurnId>,
     step: Step,
 }
 
 /// 1つのセッションの今の一覧。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 struct StepList {
     items: Vec<Item>,
-    /// 最後に道具を呼んだターン。
+    /// 最後に当てた呼び出しのターン。
     turn: Option<TurnId>,
-    /// `TodoWrite` で書いた一覧か。
-    todo: bool,
 }
 
 /// 手順の文を、画面に出す1行にする。空なら `None`。伏字は切り詰める前に掛ける（鍵の途中で切れると、鍵の形に
@@ -115,97 +125,94 @@ fn created_task(text: &str) -> Option<String> {
 }
 
 impl StepList {
-    fn call(&mut self, call: &ToolCall) {
+    /// 成功した呼び出し1つを当てる。`output` は結果の文。
+    fn apply(&mut self, call: &ToolCall, output: &str) {
         let Ok(input) = serde_json::from_str::<Value>(&call.input) else {
             return;
         };
-        match call.name.as_str() {
-            TODO_WRITE => {
-                let Some(todos) = input["todos"].as_array() else {
-                    return;
-                };
-                self.items = todos
-                    .iter()
-                    .filter_map(|todo| {
-                        Some(Item {
-                            call: String::new(),
-                            task: None,
-                            step: Step {
-                                text: line(&todo["content"])?,
-                                state: state(&todo["status"]).unwrap_or_default(),
-                            },
-                        })
-                    })
-                    .collect();
-                self.todo = true;
-            }
-            TASK_CREATE => {
-                let Some(text) = line(&input["subject"]) else {
-                    return;
-                };
-                let finished = self
-                    .items
-                    .iter()
-                    .all(|item| item.step.state == StepState::Completed);
-                if self.todo || (finished && self.turn != call.turn_id) {
-                    self.items.clear();
-                }
-                self.todo = false;
-                self.items.push(Item {
-                    call: call.tool_use_id.clone(),
-                    task: None,
-                    step: Step {
-                        text,
-                        state: StepState::Pending,
-                    },
-                });
-            }
-            TASK_UPDATE => {
-                let task = match &input["taskId"] {
-                    Value::String(id) => id.clone(),
-                    Value::Number(id) => id.to_string(),
-                    _ => return,
-                };
-                let same = |item: &Item| item.task.as_ref() == Some(&task);
-                let Some(at) = self.items.iter().position(same) else {
-                    return;
-                };
-                if input["status"].as_str() == Some("deleted") {
-                    self.items.remove(at);
-                } else {
-                    let step = &mut self.items[at].step;
-                    if let Some(state) = state(&input["status"]) {
-                        step.state = state;
-                    }
-                    if let Some(text) = line(&input["subject"]) {
-                        step.text = text;
-                    }
-                }
-            }
-            _ => return,
-        }
-        self.turn = call.turn_id.clone();
-    }
-
-    fn output(&mut self, output: &ToolOutput) {
-        let made = |item: &Item| item.task.is_none() && item.call == output.tool_use_id;
-        let Some(at) = self.items.iter().position(made) else {
-            return;
+        let applied = match call.name.as_str() {
+            TODO_WRITE => self.write_all(&input),
+            TASK_CREATE => self.create(call, &input, output),
+            TASK_UPDATE => self.update(&input),
+            _ => None,
         };
-        match created_task(&output.text).filter(|_| !output.is_error) {
-            Some(task) => self.items[at].task = Some(task),
-            None => {
-                self.items.remove(at);
-            }
+        if applied.is_some() {
+            self.turn = call.turn_id.clone();
         }
     }
 
-    /// 番号の届いていない `TaskCreate` の呼び出し。
-    fn unnumbered(&self) -> impl Iterator<Item = String> {
-        self.items
+    fn write_all(&mut self, input: &Value) -> Option<()> {
+        let item = |todo: &Value| {
+            Some(Item {
+                task: None,
+                turn: None,
+                step: Step {
+                    text: line(&todo["content"])?,
+                    state: state(&todo["status"]).unwrap_or_default(),
+                },
+            })
+        };
+        self.items = input["todos"].as_array()?.iter().filter_map(item).collect();
+        Some(())
+    }
+
+    fn create(&mut self, call: &ToolCall, input: &Value, output: &str) -> Option<()> {
+        let text = line(&input["subject"])?;
+        // 番号が分からなければ、進みを追えないので足さない。
+        let task = created_task(output)?;
+        let finished = self
+            .items
             .iter()
-            .filter(|item| item.task.is_none() && !item.call.is_empty())
-            .map(|item| item.call.clone())
+            .all(|item| item.step.state == StepState::Completed);
+        if finished && self.turn != call.turn_id {
+            self.items.clear();
+        }
+        // 前のターンの手順より小さい番号が付いたら、番号が振り直されている（`/clear` のあと）。その前の手順は
+        // もう進まないので外す。`TodoWrite` で書いた手順（番号がない）も、形が替わったら残さない。
+        let number = |task: &str| task.parse::<u64>().ok();
+        let new = number(&task);
+        let earlier = |item: &Item| item.turn != call.turn_id;
+        let restarted = new.is_some()
+            && self
+                .items
+                .iter()
+                .any(|item| earlier(item) && item.task.as_deref().and_then(number) >= new);
+        self.items.retain(|item| {
+            item.task.is_some()
+                && item.task.as_ref() != Some(&task)
+                && !(restarted && earlier(item))
+        });
+        self.items.push(Item {
+            task: Some(task),
+            turn: call.turn_id.clone(),
+            step: Step {
+                text,
+                state: StepState::Pending,
+            },
+        });
+        Some(())
+    }
+
+    fn update(&mut self, input: &Value) -> Option<()> {
+        let task = match &input["taskId"] {
+            Value::String(id) => id.clone(),
+            Value::Number(id) => id.to_string(),
+            _ => return None,
+        };
+        let same = |item: &Item| item.task.as_ref() == Some(&task);
+        let at = self.items.iter().position(same)?;
+        if input["status"].as_str() == Some("deleted") {
+            self.items.remove(at);
+            return Some(());
+        }
+        let step = &mut self.items[at].step;
+        if let Some(state) = state(&input["status"]) {
+            step.state = state;
+        }
+        if let Some(text) = line(&input["subject"]) {
+            step.text = text;
+        }
+        Some(())
     }
 
     fn shown(&self, session: &SessionId) -> Option<SessionSteps> {
@@ -213,20 +220,30 @@ impl StepList {
         if total == 0 {
             return None;
         }
-        let completed = |item: &&Item| item.step.state == StepState::Completed;
-        let done = self.items.iter().filter(completed).count();
-        // 多すぎれば、先に済んだものから省き、それでも多ければ後ろを省く。
-        let mut skip = total.saturating_sub(MAX_STEPS).min(done);
+        let count = |state| self.items.iter().filter(|i| i.step.state == state).count();
+        let (done, pending) = (count(StepState::Completed), count(StepState::Pending));
+        // 多すぎれば、先に済んだものから省き、それでも多ければ、まだのものを後ろから省く。
+        let over = total.saturating_sub(MAX_STEPS);
+        let mut skip_done = over.min(done);
+        let mut keep_pending = pending.saturating_sub(over - skip_done);
         let steps = self
             .items
             .iter()
-            .filter(|item| {
-                let omit = skip > 0 && completed(item);
-                skip -= usize::from(omit);
-                !omit
+            .map(|item| &item.step)
+            .filter(|step| match step.state {
+                StepState::Completed if skip_done > 0 => {
+                    skip_done -= 1;
+                    false
+                }
+                StepState::Pending if keep_pending == 0 => false,
+                StepState::Pending => {
+                    keep_pending -= 1;
+                    true
+                }
+                StepState::Completed | StepState::InProgress => true,
             })
             .take(MAX_STEPS)
-            .map(|item| item.step.clone())
+            .cloned()
             .collect();
         Some(SessionSteps {
             session: session.clone(),
@@ -242,13 +259,26 @@ impl StepList {
 struct Known {
     /// 当て終えた最新の発言の `seq`。まだ何も読んでいなければ `None`。
     newest: Option<u32>,
+    /// 結果を待つ呼び出し。
+    waiting: Vec<ToolCall>,
     list: StepList,
 }
 
 /// 前のスナップショットで引いたセッションの一覧。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct StepsMemo {
     known: HashMap<SessionId, Known>,
+    /// [`FIRST_READ_BUDGET`]。試験では変える。
+    budget: Duration,
+}
+
+impl Default for StepsMemo {
+    fn default() -> Self {
+        Self {
+            known: HashMap::new(),
+            budget: FIRST_READ_BUDGET,
+        }
+    }
 }
 
 impl StepsMemo {
@@ -275,18 +305,29 @@ impl StepsMemo {
                     .collect();
             }
         };
+        // 観測の時刻は、サービスを起こし直すと消えるので、最後の発言の時刻で切る。
+        let mut wanted: Vec<(&SessionId, u32, Timestamp)> = owned
+            .iter()
+            .filter_map(|session| {
+                let &(newest, at) = latest.get(&session.id)?;
+                let recent = session.state.in_turn() || at.secs_until(now) < RECENT_SECS;
+                recent.then_some((&session.id, newest, at))
+            })
+            .collect();
+        // 新しく動いたものから読む。
+        wanted.sort_by_key(|(_, _, at)| std::cmp::Reverse(*at));
         let mut next = HashMap::new();
         let mut out = Vec::new();
-        for session in owned {
-            let id = &session.id;
-            let Some(&(newest, at)) = latest.get(id) else {
-                continue;
-            };
-            // 観測の時刻は、サービスを起こし直すと消えるので使わない。
-            if !session.state.in_turn() && at.secs_until(now) >= RECENT_SECS {
-                continue;
-            }
+        let mut first_read = None::<Instant>;
+        for (id, newest, _) in wanted {
             let mut known = self.known.remove(id).unwrap_or_default();
+            if known.newest.is_none() {
+                match first_read {
+                    None => first_read = Some(Instant::now()),
+                    Some(started) if started.elapsed() >= self.budget => continue,
+                    Some(_) => {}
+                }
+            }
             if known.newest.is_none_or(|read| read < newest) {
                 match advance(source, id, &known, newest) {
                     Ok(read) => known = read,
@@ -303,7 +344,7 @@ impl StepsMemo {
     }
 }
 
-/// 覚えた一覧に、それより新しい呼び出しと結果を、発言の順に当てる。
+/// 覚えた一覧に、それより新しい呼び出しを、結果の届いた順に当てる。
 fn advance<S: StepSource + ?Sized>(
     source: &S,
     id: &SessionId,
@@ -311,27 +352,29 @@ fn advance<S: StepSource + ?Sized>(
     newest: u32,
 ) -> Result<Known, StoreError> {
     let mut list = known.list.clone();
-    let calls = source.calls(id, known.newest)?;
-    let created = calls
-        .iter()
-        .filter(|call| call.name == TASK_CREATE)
-        .map(|call| call.tool_use_id.clone());
-    let waiting: Vec<String> = list.unnumbered().chain(created).collect();
-    let outputs = if waiting.is_empty() {
-        Vec::new()
-    } else {
-        source.outputs(id, &waiting, known.newest)?
-    };
-    let mut outputs = outputs.iter().peekable();
-    for call in &calls {
-        while let Some(output) = outputs.next_if(|output| output.seq < call.seq) {
-            list.output(output);
+    let mut waiting = known.waiting.clone();
+    waiting.extend(source.calls(id, known.newest)?);
+    if !waiting.is_empty() {
+        let ids: Vec<String> = waiting.iter().map(|c| c.tool_use_id.clone()).collect();
+        let mut calls: HashMap<String, ToolCall> = waiting
+            .drain(..)
+            .map(|call| (call.tool_use_id.clone(), call))
+            .collect();
+        for output in source.outputs(id, &ids, known.newest)? {
+            if let Some(call) = calls.remove(&output.tool_use_id)
+                && !output.is_error
+            {
+                list.apply(&call, &output.text);
+            }
         }
-        list.call(call);
+        waiting = calls.into_values().collect();
+        waiting.sort_by_key(|call| call.seq);
+        let dropped = waiting.len().saturating_sub(MAX_WAITING);
+        waiting.drain(..dropped);
     }
-    outputs.for_each(|output| list.output(output));
     Ok(Known {
         newest: Some(newest),
+        waiting,
         list,
     })
 }

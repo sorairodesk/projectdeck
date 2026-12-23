@@ -33,6 +33,7 @@ fn written(session: &str) -> Vec<DeckEvent> {
         vec![call("t2", "TaskCreate", create(&format!("{key} を消す")))],
         vec![result("t2", "Task #2 created successfully: x")],
         vec![call("t3", "TaskUpdate", start)],
+        vec![result("t3", "Updated task #1 status")],
     ]
     .into_iter()
     .zip(10..)

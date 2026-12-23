@@ -334,27 +334,6 @@
       "state": "ok"
     }
   ],
-  "steps": [
-    {
-      "done": 1,
-      "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
-      "steps": [
-        {
-          "state": "completed",
-          "text": "失敗する試験を書く"
-        },
-        {
-          "state": "in_progress",
-          "text": "保存の処理を直す"
-        },
-        {
-          "state": "pending",
-          "text": "説明書を直す"
-        }
-      ],
-      "total": 3
-    }
-  ],
   "tracks": [
     {
       "activity": "waiting_permission",

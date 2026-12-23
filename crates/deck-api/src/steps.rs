@@ -106,4 +106,23 @@ mod tests {
         );
         assert_eq!(text(&steps(&[Completed, Completed])), None);
     }
+
+    #[test]
+    fn json_shape() {
+        use StepState::*;
+        let mut list = steps(&[Completed, InProgress, Pending]);
+        list.done = 1;
+        let json = serde_json::json!({
+            "session": "s",
+            "done": 1,
+            "total": 3,
+            "steps": [
+                { "text": "0", "state": "completed" },
+                { "text": "1", "state": "in_progress" },
+                { "text": "2", "state": "pending" },
+            ],
+        });
+        assert_eq!(serde_json::to_value(&list).unwrap(), json);
+        assert_eq!(serde_json::from_value::<SessionSteps>(json).unwrap(), list);
+    }
 }

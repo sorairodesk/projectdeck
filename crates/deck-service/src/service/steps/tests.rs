@@ -101,6 +101,12 @@ impl Chat {
         );
     }
 
+    /// ツールを呼び、成功した結果まで届ける。
+    fn run(&mut self, name: &str, input: Value) {
+        let call = self.call(name, input);
+        self.result(&call, false, "Todos have been modified successfully.");
+    }
+
     fn create(&mut self, task: u32, subject: &str) {
         let call = self.call(
             "TaskCreate",
@@ -184,34 +190,64 @@ fn follows_task_create_and_update() {
     assert_eq!(chat.shown(), expected);
 }
 
+/// 1回の応答に並べた呼び出しは、全部届いてから結果が届く（Claude Code 2.1.357 で確かめた順）。
 #[test]
-fn a_result_that_comes_later_numbers_the_step() {
+fn applies_calls_made_side_by_side_when_their_results_come() {
     let mut chat = Chat::default();
     let mut memo = StepsMemo::default();
-    let call = chat.call("TaskCreate", json!({ "subject": "直す" }));
-    assert_eq!(show(chat.read(&mut memo)), "0/1 未:直す");
-    chat.result(&call, false, "Task #7 created successfully: 直す");
-    assert_eq!(show(chat.read(&mut memo)), "0/1 未:直す");
-    chat.update(7, json!({ "status": "in_progress" }));
-    assert_eq!(show(chat.read(&mut memo)), "0/1 今:直す");
-    assert_eq!(chat.shown(), "0/1 今:直す");
+    let create = chat.call("TaskCreate", json!({ "subject": "A" }));
+    let other = chat.call("TaskCreate", json!({ "subject": "B" }));
+    let start = json!({ "taskId": "1", "status": "in_progress" });
+    let update = chat.call("TaskUpdate", start);
+    assert_eq!(show(chat.read(&mut memo)), "なし");
+    chat.result(&create, false, "Task #1 created successfully: A");
+    assert_eq!(show(chat.read(&mut memo)), "0/1 未:A");
+    chat.result(&other, false, "Task #2 created successfully: B");
+    chat.result(&update, false, "Updated task #1 status");
+    assert_eq!(show(chat.read(&mut memo)), "0/2 今:A 未:B");
+    assert_eq!(chat.shown(), "0/2 今:A 未:B");
+}
+
+/// `/clear` のあと、Claude Code は番号を1から付け直す。
+#[test]
+fn numbers_that_start_over_drop_the_list_before_them() {
+    let mut chat = Chat::default();
+    chat.turn("t1");
+    chat.create(1, "P");
+    chat.create(2, "Q");
+    chat.update(1, json!({ "status": "deleted" }));
+    chat.turn("t2");
+    chat.create(1, "R");
+    assert_eq!(chat.shown(), "0/1 未:R");
+    chat.create(2, "S");
+    chat.update(1, json!({ "status": "in_progress" }));
+    assert_eq!(chat.shown(), "0/2 今:R 未:S");
+    // 並べた呼び出しの番号が前後しても、前のターンの残りは続きのまま。
+    chat.turn("t3");
+    chat.create(4, "U");
+    chat.create(3, "T");
+    assert_eq!(chat.shown(), "0/4 今:R 未:S 未:U 未:T");
 }
 
 #[test]
-fn drops_steps_it_cannot_follow() {
+fn leaves_out_calls_that_failed_or_never_finished() {
     let mut chat = Chat::default();
     chat.create(1, "直す");
     let failed = chat.call("TaskCreate", json!({ "subject": "失敗" }));
     chat.result(&failed, true, "Task #2 created successfully: 失敗");
     let unknown = chat.call("TaskCreate", json!({ "subject": "知らない形" }));
     chat.result(&unknown, false, "作りました");
+    let todo = json!({ "todos": [{ "content": "x", "status": "completed" }] });
+    let refused = chat.call("TodoWrite", todo);
+    chat.result(&refused, true, "No such tool available: TodoWrite");
+    chat.call("TaskCreate", json!({ "subject": "結果が届かない" }));
     assert_eq!(chat.shown(), "0/1 未:直す");
 }
 
 #[test]
 fn todo_write_replaces_the_whole_list() {
     let mut chat = Chat::default();
-    chat.call(
+    chat.run(
         "TodoWrite",
         json!({ "todos": [
             { "content": "調べる", "status": "in_progress", "activeForm": "調べている" },
@@ -219,7 +255,7 @@ fn todo_write_replaces_the_whole_list() {
         ] }),
     );
     assert_eq!(chat.shown(), "0/2 今:調べる 未:直す");
-    chat.call(
+    chat.run(
         "TodoWrite",
         json!({ "todos": [
             { "content": "調べる", "status": "completed" },
@@ -231,7 +267,7 @@ fn todo_write_replaces_the_whole_list() {
     // 形が替わったら、前の一覧は残さない。
     chat.create(1, "新しい形");
     assert_eq!(chat.shown(), "0/1 未:新しい形");
-    chat.call("TodoWrite", json!({ "todos": [] }));
+    chat.run("TodoWrite", json!({ "todos": [] }));
     assert_eq!(chat.shown(), "なし");
 }
 
@@ -259,19 +295,19 @@ fn a_new_turn_after_everything_is_done_starts_a_new_list() {
 fn skips_shapes_it_does_not_know() {
     let mut chat = Chat::default();
     chat.create(1, "直す");
-    chat.call("TaskCreate", json!({ "title": "文がない" }));
-    chat.call("TaskCreate", json!("文字だけ"));
-    chat.call("TaskUpdate", json!({ "status": "completed" }));
-    chat.call(
+    chat.run("TaskCreate", json!({ "title": "文がない" }));
+    chat.run("TaskCreate", json!("文字だけ"));
+    chat.run("TaskUpdate", json!({ "status": "completed" }));
+    chat.run(
         "TaskUpdate",
         json!({ "taskId": "99", "status": "completed" }),
     );
-    chat.call("TaskUpdate", json!({ "taskId": 1, "status": "blocked" }));
-    chat.call("TodoWrite", json!({ "todos": "なし" }));
-    chat.call("Bash", json!({ "command": "ls" }));
+    chat.run("TaskUpdate", json!({ "taskId": 1, "status": "blocked" }));
+    chat.run("TodoWrite", json!({ "todos": "なし" }));
+    chat.run("Bash", json!({ "command": "ls" }));
     assert_eq!(chat.shown(), "0/1 未:直す");
     // 番号が数で来ても読む。
-    chat.call("TaskUpdate", json!({ "taskId": 1, "status": "completed" }));
+    chat.run("TaskUpdate", json!({ "taskId": 1, "status": "completed" }));
     assert_eq!(chat.shown(), "1/1 済:直す");
 }
 
@@ -281,7 +317,7 @@ fn ignores_subagents() {
     chat.create(1, "直す");
     chat.parent = Some("toolu_task".into());
     chat.create(2, "中の手順");
-    chat.call("TodoWrite", json!({ "todos": [] }));
+    chat.run("TodoWrite", json!({ "todos": [] }));
     assert_eq!(chat.shown(), "0/1 未:直す");
 }
 
@@ -290,7 +326,7 @@ fn hides_secrets_before_cutting_the_text() {
     let mut chat = Chat::default();
     let key = format!("ghp_{}", "a1B2".repeat(9));
     let subject = format!("{}\n{key} を消す", "あ".repeat(TEXT_CHARS - 10));
-    chat.call(
+    chat.run(
         "TodoWrite",
         json!({ "todos": [{ "content": subject, "status": "pending" }] }),
     );
@@ -310,12 +346,32 @@ fn a_long_list_omits_done_steps_first_but_counts_them() {
             json!({ "content": i.to_string(), "status": status })
         })
         .collect();
-    chat.call("TodoWrite", json!({ "todos": todos }));
+    chat.run("TodoWrite", json!({ "todos": todos }));
     let steps = chat.read(&mut StepsMemo::default()).unwrap();
     assert_eq!((steps.done, steps.total), (10, MAX_STEPS as u32 + 5));
     assert_eq!(steps.steps.len(), MAX_STEPS);
     assert_eq!(steps.steps[0].text, "5");
     assert_eq!(steps.current().unwrap().text, "10");
+}
+
+#[test]
+fn a_long_list_keeps_the_running_step() {
+    let mut chat = Chat::default();
+    let todos: Vec<Value> = (0..MAX_STEPS + 5)
+        .map(|i| {
+            let status = match i {
+                0 | 1 => "completed",
+                52 => "in_progress",
+                _ => "pending",
+            };
+            json!({ "content": i.to_string(), "status": status })
+        })
+        .collect();
+    chat.run("TodoWrite", json!({ "todos": todos }));
+    let steps = chat.read(&mut StepsMemo::default()).unwrap();
+    assert_eq!(steps.steps.len(), MAX_STEPS);
+    assert_eq!(steps.steps[0].text, "2");
+    assert_eq!(steps.current().unwrap().text, "52");
 }
 
 #[test]
@@ -396,4 +452,50 @@ fn reads_only_when_a_message_arrived_and_keeps_the_list_when_it_cannot_read() {
     // 一覧に出なくなったセッションの覚えは捨てる。
     assert!(memo.steps(&source, &[], at(NOW)).is_empty());
     assert!(memo.known.is_empty());
+}
+
+/// 起こし直した直後に多くのセッションがあっても、1回に読み始めるのは決めた時間まで。残りは次に読む。
+#[test]
+fn reads_the_newest_sessions_first_and_the_rest_next_time() {
+    let mut store = MemoryStore::default();
+    let mut sessions = Vec::new();
+    for (i, id) in ["old", "new", "middle"].into_iter().enumerate() {
+        let mut chat = Chat::default();
+        chat.create(1, id);
+        let page = chat.store.messages(
+            &SessionId("s".into()),
+            &deck_api::MessagePageQuery {
+                before: None,
+                after: None,
+                limit: 10,
+                detail: deck_api::Detail::Full,
+            },
+        );
+        for mut message in page.unwrap().messages {
+            message.session = SessionId(id.into());
+            message.at = at(NOW + [0, 2, 1][i]);
+            store
+                .commit(at(NOW), vec![DeckEvent::MessageAppended(message)])
+                .unwrap();
+        }
+        sessions.push(session(id, SessionState::Idle));
+    }
+    let store: &dyn DeckStore = &store;
+    let mut memo = StepsMemo {
+        budget: Duration::ZERO,
+        ..StepsMemo::default()
+    };
+    let mut read = || {
+        let found = memo.steps(store, &sessions, at(NOW + 3));
+        found.into_iter().map(|s| s.session.0).collect::<Vec<_>>()
+    };
+    assert_eq!(read(), ["new"]);
+    assert_eq!(read(), ["new", "middle"]);
+    assert_eq!(read(), ["new", "middle", "old"]);
+    assert_eq!(
+        StepsMemo::default()
+            .steps(store, &sessions, at(NOW + 3))
+            .len(),
+        3
+    );
 }
