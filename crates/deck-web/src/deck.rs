@@ -5,8 +5,9 @@
 use std::borrow::Cow;
 
 use deck_api::{
-    ApprovalMode, AttentionItem, AttentionStatus, Column, DeckEvent, EventEnvelope, GitHubItem,
-    ProjectSummary, Rev, SaidKind, SourceStatus, StateSnapshot, Timestamp, Track, TrackCard,
+    ApprovalMode, AttentionItem, AttentionStatus, Column, ContentBlock, DeckEvent, EventEnvelope,
+    GitHubItem, ProjectSummary, Rev, STEP_TOOLS, SaidKind, SourceStatus, StateSnapshot, Timestamp,
+    Track, TrackCard,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -50,10 +51,43 @@ pub fn changes_said(event: &DeckEvent) -> bool {
     )
 }
 
-/// この出来事で、手順の一覧（[`StateSnapshot::steps`]）が変わりうるか。サービスが計算する欄なので、当てた
-/// あとに全体を取り直す。
-pub fn changes_steps(event: &DeckEvent) -> bool {
-    matches!(event, DeckEvent::MessageAppended(message) if message.writes_steps())
+/// 結果を待つ手順の道具の呼び出し（#1226）。手順の一覧（[`StateSnapshot::steps`]）はサービスが計算する欄で、
+/// 呼び出しの結果が届いたときに変わる。結果にはツールの名前がないので、呼び出しの ID を覚えておいて見分ける。
+#[derive(Debug, Default)]
+pub struct StepCalls(Vec<String>);
+
+/// 覚えておく呼び出しの数。結果が届かないまま止まったものが増え続けないようにする。
+const MAX_STEP_CALLS: usize = 100;
+
+impl StepCalls {
+    /// 届いた出来事で、手順の一覧が変わりうるか。変わりうるなら、当てたあとに全体を取り直す。
+    pub fn changes_steps(&mut self, event: &DeckEvent) -> bool {
+        let DeckEvent::MessageAppended(message) = event else {
+            return false;
+        };
+        let mut changes = false;
+        for block in &message.blocks {
+            match block {
+                ContentBlock::ToolUse(tool)
+                    if message.parent_tool_use_id.is_none()
+                        && STEP_TOOLS.contains(&tool.name.as_str()) =>
+                {
+                    if self.0.len() == MAX_STEP_CALLS {
+                        self.0.remove(0);
+                    }
+                    self.0.push(tool.tool_use_id.clone());
+                }
+                ContentBlock::ToolResult(result) => {
+                    if let Some(at) = self.0.iter().position(|id| *id == result.tool_use_id) {
+                        self.0.remove(at);
+                        changes = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        changes
+    }
 }
 
 /// 同じ識別のものがあれば置き換え、なければ末尾に足す。
@@ -535,19 +569,13 @@ mod tests {
     }
 
     #[test]
-    fn refetches_steps_only_after_the_step_tools() {
-        let message = |name: &str, parent: Option<&str>| {
+    fn refetches_steps_when_the_result_of_a_step_tool_comes() {
+        let message = |parent: Option<&str>, block: ContentBlock| {
             DeckEvent::MessageAppended(deck_api::ConversationMessage {
                 session: deck_api::SessionId("s".into()),
                 seq: 1,
                 role: deck_api::MessageRole::Assistant,
-                blocks: vec![deck_api::ContentBlock::ToolUse(deck_api::ToolUseBlock {
-                    block_id: deck_api::BlockId("b".into()),
-                    tool_use_id: "b".into(),
-                    name: name.into(),
-                    input_preview: "{}".into(),
-                    truncation: None,
-                })],
+                blocks: vec![block],
                 at: at(0),
                 turn_id: None,
                 uuid: None,
@@ -556,11 +584,43 @@ mod tests {
                 attachments: Vec::new(),
             })
         };
-        for name in ["TaskCreate", "TaskUpdate", "TodoWrite"] {
-            assert!(changes_steps(&message(name, None)), "{name}");
-            assert!(!changes_steps(&message(name, Some("agent"))), "{name}");
+        let call = |id: &str, name: &str| {
+            ContentBlock::ToolUse(deck_api::ToolUseBlock {
+                block_id: deck_api::BlockId(id.into()),
+                tool_use_id: id.into(),
+                name: name.into(),
+                input_preview: "{}".into(),
+                truncation: None,
+            })
+        };
+        let result = |id: &str| {
+            message(
+                None,
+                ContentBlock::ToolResult(deck_api::ToolResultBlock {
+                    block_id: deck_api::BlockId(format!("{id}:result")),
+                    tool_use_id: id.into(),
+                    is_error: false,
+                    preview: String::new(),
+                    truncation: None,
+                }),
+            )
+        };
+        let mut calls = StepCalls::default();
+        for name in STEP_TOOLS {
+            assert!(!calls.changes_steps(&message(None, call("a", name))));
+            assert!(calls.changes_steps(&result("a")), "{name}");
+            assert!(!calls.changes_steps(&result("a")), "{name}");
         }
-        assert!(!changes_steps(&message("Bash", None)));
+        // サブエージェントの中の呼び出しと、ほかのツールでは取り直さない。
+        assert!(!calls.changes_steps(&message(Some("agent"), call("b", "TaskCreate"))));
+        assert!(!calls.changes_steps(&message(None, call("c", "Bash"))));
+        assert!(!calls.changes_steps(&result("b")) && !calls.changes_steps(&result("c")));
+        // 結果の届かない呼び出しは、古いものから忘れる。
+        for i in 0..=MAX_STEP_CALLS {
+            calls.changes_steps(&message(None, call(&i.to_string(), "TaskUpdate")));
+        }
+        assert!(!calls.changes_steps(&result("0")));
+        assert!(calls.changes_steps(&result("1")));
     }
 
     #[test]

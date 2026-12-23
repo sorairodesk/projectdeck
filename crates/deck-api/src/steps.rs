@@ -7,7 +7,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{ContentBlock, ConversationMessage, SessionId};
+use crate::SessionId;
 
 /// 一覧に手順を1つ足す道具。
 pub const TASK_CREATE: &str = "TaskCreate";
@@ -17,16 +17,6 @@ pub const TASK_UPDATE: &str = "TaskUpdate";
 pub const TODO_WRITE: &str = "TodoWrite";
 /// 手順の道具の名前（Claude Code）。
 pub const STEP_TOOLS: [&str; 3] = [TASK_CREATE, TASK_UPDATE, TODO_WRITE];
-
-impl ConversationMessage {
-    /// 手順の一覧を変えうる発言か（セッションの本体が手順の道具を呼んだ）。
-    pub fn writes_steps(&self) -> bool {
-        self.parent_tool_use_id.is_none()
-            && self.blocks.iter().any(|block| {
-                matches!(block, ContentBlock::ToolUse(tool) if STEP_TOOLS.contains(&tool.name.as_str()))
-            })
-    }
-}
 
 /// 手順1つの進み。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]

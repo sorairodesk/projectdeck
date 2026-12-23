@@ -28,6 +28,8 @@ use deck_api::{
 use deck_store::{DeckStore, StoreError, ToolCall, ToolOutput};
 use serde_json::Value;
 
+use super::{Inner, Service, lock};
+
 /// 動いていないセッションの一覧を、最後の発言からどれだけ出すか（7日）。起こし直したサービスは、初めて引く
 /// セッションの会話を初めから読むので、古いものまで読まないように切る。
 const RECENT_SECS: i64 = 7 * 24 * 60 * 60;
@@ -35,8 +37,8 @@ const RECENT_SECS: i64 = 7 * 24 * 60 * 60;
 /// 手順の文の長さの上限（文字）。
 const TEXT_CHARS: usize = 120;
 
-/// 1回のスナップショットで、初めて引くセッションを読み始めてよい時間。読む間は保存のロックを持つので、起こし
-/// 直した直後にほかの要求を長く待たせないように切る。残りは次のスナップショットで読む。
+/// 1回に、初めて引くセッションを読み始めてよい時間。読む間は保存のロックを持つので、起こし直した直後にほかの
+/// 要求を長く待たせないように切り、ロックを放してから残りを読む（[`Service::read_steps`]）。
 const FIRST_READ_BUDGET: Duration = Duration::from_millis(200);
 
 /// 結果を待つ呼び出しを覚えておく数。結果が届かないまま止まったものが増え続けないようにする。
@@ -133,7 +135,7 @@ impl StepList {
         let applied = match call.name.as_str() {
             TODO_WRITE => self.write_all(&input),
             TASK_CREATE => self.create(call, &input, output),
-            TASK_UPDATE => self.update(&input),
+            TASK_UPDATE => self.update(&input, output),
             _ => None,
         };
         if applied.is_some() {
@@ -193,7 +195,11 @@ impl StepList {
         Some(())
     }
 
-    fn update(&mut self, input: &Value) -> Option<()> {
+    fn update(&mut self, input: &Value, output: &str) -> Option<()> {
+        // フックが完了を断ったときなどは、失敗の印がなく、断った文だけが届く。
+        if !output.trim_start().starts_with("Updated task #") {
+            return None;
+        }
         let task = match &input["taskId"] {
             Value::String(id) => id.clone(),
             Value::Number(id) => id.to_string(),
@@ -270,6 +276,8 @@ pub(crate) struct StepsMemo {
     known: HashMap<SessionId, Known>,
     /// [`FIRST_READ_BUDGET`]。試験では変える。
     budget: Duration,
+    /// まだ読んでいないセッションが残っているか。起こし直した直後は、読んでみるまで残っているものとする。
+    unread: bool,
 }
 
 impl Default for StepsMemo {
@@ -277,6 +285,7 @@ impl Default for StepsMemo {
         Self {
             known: HashMap::new(),
             budget: FIRST_READ_BUDGET,
+            unread: true,
         }
     }
 }
@@ -298,6 +307,7 @@ impl StepsMemo {
         let latest = match source.latest(&ids) {
             Ok(latest) => latest,
             Err(error) => {
+                self.unread = false;
                 eprintln!("deck-service: セッションの最新の発言を読めない: {error}");
                 return ids
                     .iter()
@@ -319,12 +329,16 @@ impl StepsMemo {
         let mut next = HashMap::new();
         let mut out = Vec::new();
         let mut first_read = None::<Instant>;
+        self.unread = false;
         for (id, newest, _) in wanted {
             let mut known = self.known.remove(id).unwrap_or_default();
             if known.newest.is_none() {
                 match first_read {
                     None => first_read = Some(Instant::now()),
-                    Some(started) if started.elapsed() >= self.budget => continue,
+                    Some(started) if started.elapsed() >= self.budget => {
+                        self.unread = true;
+                        continue;
+                    }
                     Some(_) => {}
                 }
             }
@@ -341,6 +355,26 @@ impl StepsMemo {
         }
         self.known = next;
         out
+    }
+}
+
+impl Service {
+    /// 読み残したセッションの手順を、短く区切って全部読む。区切りごとにロックを放し、ほかの要求を通す。
+    ///
+    /// 状態を返す前に呼ぶ。残したまま返すと、同じ版番号で中身の違う状態になり、次に出来事があるまで画面が
+    /// 欠けたままになる。
+    pub(super) fn read_steps(&self, now: Timestamp) -> Result<(), StoreError> {
+        loop {
+            {
+                let mut inner = lock(&self.inner);
+                let Inner { store, steps, .. } = &mut *inner;
+                if !steps.unread {
+                    return Ok(());
+                }
+                steps.steps(&**store, &store.state()?.sessions, now);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 

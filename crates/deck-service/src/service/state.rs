@@ -19,6 +19,7 @@ const DETAIL_FRESH_SECS: i64 = 60;
 impl Service {
     pub fn snapshot(&self) -> Result<StateSnapshot, ApiError> {
         let now = self.clock.now();
+        self.read_steps(now)?;
         let mut inner = lock(&self.inner);
         self.refresh_locked(&mut inner, now)?;
         let mut state = inner.store.state()?;

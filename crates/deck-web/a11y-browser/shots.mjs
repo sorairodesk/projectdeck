@@ -87,11 +87,8 @@ async function main() {
         // 手順が増えても、開いた一覧が閉じないか。
         extra = 2;
         const before = await page.locator(".step").count();
-        await context.setOffline(true);
-        await page.waitForTimeout(1500);
-        await context.setOffline(false);
-        await page.evaluate(() => { window.dispatchEvent(new Event("online")); document.dispatchEvent(new Event("visibilitychange")); });
-        await page.waitForTimeout(8000);
+        await page.getByText("取り直す").first().click();
+        await page.waitForTimeout(4000);
         console.log(shot.name, "steps", before, "->", await page.locator(".step").count(), "open:", await page.locator('[data-ui="session-steps"]').evaluate((e) => e.open));
       }
       await context.close();

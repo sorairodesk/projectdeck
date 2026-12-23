@@ -273,8 +273,11 @@ async fn run(
         let notify = {
             let resync = Rc::clone(&resync);
             let outdated = Rc::clone(&outdated);
+            let step_calls = RefCell::<deck::StepCalls>::default();
             let liveness = liveness.clone();
-            move |notice: StreamNotice| on_notice(shared, &resync, &outdated, &liveness, notice)
+            move |notice: StreamNotice| {
+                on_notice(shared, &resync, &outdated, &step_calls, &liveness, notice)
+            }
         };
         // 開いた時から、届くまでの時間を数える。
         liveness.seen();
@@ -337,6 +340,7 @@ fn on_notice(
     shared: Shared,
     resync: &Cell<bool>,
     outdated: &Cell<bool>,
+    step_calls: &RefCell<deck::StepCalls>,
     liveness: &Liveness,
     notice: StreamNotice,
 ) {
@@ -363,9 +367,11 @@ fn on_notice(
                     .timeline
                     .update(|live| live.entries.push(entry.clone()));
             }
-            let changes_cards = deck::changes_cards(&event.event)
-                || deck::changes_said(&event.event)
-                || deck::changes_steps(&event.event);
+            // 呼び出しを覚えるので、ほかの条件によらず必ず見せる。
+            let changes_steps = step_calls.borrow_mut().changes_steps(&event.event);
+            let changes_cards = changes_steps
+                || deck::changes_cards(&event.event)
+                || deck::changes_said(&event.event);
             let mut applied = Applied::Stale;
             shared.snapshot.update(|current| {
                 if let Some(snapshot) = current {

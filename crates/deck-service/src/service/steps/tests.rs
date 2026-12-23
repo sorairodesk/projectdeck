@@ -104,7 +104,11 @@ impl Chat {
     /// ツールを呼び、成功した結果まで届ける。
     fn run(&mut self, name: &str, input: Value) {
         let call = self.call(name, input);
-        self.result(&call, false, "Todos have been modified successfully.");
+        let text = match name {
+            "TaskUpdate" => "Updated task #1 status",
+            _ => "Todos have been modified successfully.",
+        };
+        self.result(&call, false, text);
     }
 
     fn create(&mut self, task: u32, subject: &str) {
@@ -240,6 +244,13 @@ fn leaves_out_calls_that_failed_or_never_finished() {
     let todo = json!({ "todos": [{ "content": "x", "status": "completed" }] });
     let refused = chat.call("TodoWrite", todo);
     chat.result(&refused, true, "No such tool available: TodoWrite");
+    let done = json!({ "taskId": "1", "status": "completed" });
+    let blocked = chat.call("TaskUpdate", done);
+    chat.result(
+        &blocked,
+        false,
+        "TaskCompleted hook feedback: 試験が落ちています",
+    );
     chat.call("TaskCreate", json!({ "subject": "結果が届かない" }));
     assert_eq!(chat.shown(), "0/1 未:直す");
 }
@@ -487,11 +498,12 @@ fn reads_the_newest_sessions_first_and_the_rest_next_time() {
     };
     let mut read = || {
         let found = memo.steps(store, &sessions, at(NOW + 3));
-        found.into_iter().map(|s| s.session.0).collect::<Vec<_>>()
+        let ids: Vec<_> = found.into_iter().map(|s| s.session.0).collect();
+        (ids.join(" "), memo.unread)
     };
-    assert_eq!(read(), ["new"]);
-    assert_eq!(read(), ["new", "middle"]);
-    assert_eq!(read(), ["new", "middle", "old"]);
+    assert_eq!(read(), ("new".into(), true));
+    assert_eq!(read(), ("new middle".into(), true));
+    assert_eq!(read(), ("new middle old".into(), false));
     assert_eq!(
         StepsMemo::default()
             .steps(store, &sessions, at(NOW + 3))
