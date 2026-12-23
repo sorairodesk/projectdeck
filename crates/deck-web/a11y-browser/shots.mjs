@@ -68,6 +68,16 @@ async function main() {
         state.steps = [{ session: ID, done: 2, total: steps.length, steps }];
         await route.fulfill({ response, json: state });
       });
+      if (shot.open) {
+        // 1回目の接続は8秒で切れてつなぎ直し、2回目は断られる。画面は全体を取り直す。
+        let connects = 0;
+        await page.route("**/v2/events*", async (route) => {
+          connects += 1;
+          if (connects === 1) await route.fulfill({ status: 200, contentType: "text/event-stream", body: "retry: 8000\n\n" });
+          else if (connects === 2) await route.fulfill({ status: 500, body: "" });
+          else await route.continue();
+        });
+      }
       await page.goto(`${base}/web/?theme=${shot.theme}${shot.route}`);
       await page.waitForSelector("[data-ui]", { state: "attached" });
       // 状態と字体の読み込みを待つ。出来事のつながり（EventSource）が開いたままなので、
@@ -87,8 +97,7 @@ async function main() {
         // 手順が増えても、開いた一覧が閉じないか。
         extra = 2;
         const before = await page.locator(".step").count();
-        await page.getByText("取り直す").first().click();
-        await page.waitForTimeout(4000);
+        await page.waitForTimeout(12000);
         console.log(shot.name, "steps", before, "->", await page.locator(".step").count(), "open:", await page.locator('[data-ui="session-steps"]').evaluate((e) => e.open));
       }
       await context.close();
