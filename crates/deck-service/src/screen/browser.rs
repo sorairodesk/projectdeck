@@ -174,17 +174,25 @@ impl Browser {
         }
     }
 
-    /// 起こせなかったわけ。Chrome が標準エラーに書いた最後の行を添える。
-    fn complaint(&self) -> String {
+    fn stderr(&self) -> String {
         let text = fs::read(self.dir.join(STDERR)).unwrap_or_default();
-        let text = String::from_utf8_lossy(&text);
-        if text.contains("No usable sandbox") {
+        String::from_utf8_lossy(&text).into_owned()
+    }
+
+    /// 起こせなかったわけ。
+    fn complaint(&self) -> String {
+        if self.stderr().contains("No usable sandbox") {
             return "この PC では Chrome を sandbox 付きで起こせないので、使えない".into();
         }
+        format!("Chrome を起こせない: {}", self.said())
+    }
+
+    /// Chrome が標準エラーに書いた最後の行。
+    pub(super) fn said(&self) -> String {
+        let text = self.stderr();
         let last = text.lines().rev().find(|line| !line.trim().is_empty());
-        let last = crate::redact::redacted(last.unwrap_or("何も言わずに終わった"));
-        let last: String = last.chars().take(COMPLAINT_CHARS).collect();
-        format!("Chrome を起こせない: {last}")
+        let last = crate::redact::redacted(last.unwrap_or("何も言っていない"));
+        last.chars().take(COMPLAINT_CHARS).collect()
     }
 
     /// `method` を呼び、返事を待つ。`session` はタブ（なければブラウザ）。返事が来なければ、ブラウザごと止める。
@@ -273,6 +281,7 @@ impl Drop for Browser {
         }
         self.kill();
         let _ = lock(&self.child).wait();
+        remove_socket(&self.dir);
         let until = Instant::now() + CLEAN_WAIT;
         // 親を失った孫が書き終わるまで、少しのあいだ消せないことがある。
         while fs::remove_dir_all(&self.dir).is_err() && self.dir.exists() && Instant::now() < until
@@ -295,7 +304,7 @@ fn spawn(
         .args(["-c", "exec \"$0\" \"$@\" 3<&0 4>&1 </dev/null >/dev/null"])
         .arg(chrome)
         .args(flags)
-        .arg(format!("--user-data-dir={}", dir.join("profile").display()))
+        .arg(format!("--user-data-dir={}", dir.join(PROFILE).display()))
         .arg("about:blank")
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -409,6 +418,27 @@ fn parse(bytes: &mut [u8]) -> Option<Value> {
     serde_json::from_slice(bytes).ok()
 }
 
+/// プロフィールの置き場所（使い捨てのフォルダの中）。
+const PROFILE: &str = "profile";
+
+/// Chrome は、二重に起こさないためのソケットを `/tmp` の自分のフォルダに置き、プロフィールからそこへリンクする。
+/// KILL されると残るので、消す。
+fn remove_socket(dir: &Path) {
+    let Ok(socket) = fs::read_link(dir.join(PROFILE).join("SingletonSocket")) else {
+        return;
+    };
+    let Some(own) = socket.parent() else { return };
+    let name = own.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    // リンクの先は Chrome が書いたものなので、Chrome のフォルダに見えるときだけ消す。
+    if own.parent() == Some(Path::new("/tmp"))
+        && ["com.google.", "org.chromium."]
+            .iter()
+            .any(|head| name.starts_with(head))
+    {
+        let _ = fs::remove_dir_all(own);
+    }
+}
+
 /// 使い捨てのフォルダを作る。名前の頭は Deck のプロセスの番号（[`remove_leftovers`]）。
 fn new_dir(dirs: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(dirs)?;
@@ -433,6 +463,7 @@ pub fn remove_leftovers(dirs: &Path) {
             && pid != std::process::id()
             && is_gone(pid)
         {
+            remove_socket(&entry.path());
             let _ = fs::remove_dir_all(entry.path());
         }
     }

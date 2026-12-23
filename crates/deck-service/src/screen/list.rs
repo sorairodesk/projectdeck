@@ -188,8 +188,8 @@ const JOINED: [&str; 14] = [
     "image",
 ];
 
-/// 前後の文と分かれて見える役割。ここにも [`JOINED`] にもないものは、ボタンの端と同じに扱う（知らない役割で
-/// 割れた秘密も、またいで読む）。
+/// 前後の文と分かれて見える役割。ここにも [`JOINED`]・[`ACTS`] にもないものは、改行と同じに扱う（知らない役割で
+/// 割れた秘密も、つなげて読む）。
 const APART: [&str; 42] = [
     "RootWebArea",
     "Iframe",
@@ -317,8 +317,10 @@ impl Walk<'_> {
             Edge::Joined
         } else if APART.contains(&role) {
             Edge::Apart
-        } else {
+        } else if acts {
             Edge::Control
+        } else {
+            Edge::Line
         };
         self.passed(edge);
         // 枠の木は、使い終わったらすぐ手放す。
@@ -640,9 +642,9 @@ mod tests {
             (10, "row", &begin, &[12]),
             (12, "cell", &begin, &[13]),
             (13, "StaticText", &begin, &[]),
-            (20, "row", "MIIEvQ x", &[22]),
-            (22, "cell", "MIIEvQ", &[23]),
-            (23, "StaticText", "MIIEvQ", &[]),
+            (20, "row", "MIIEvQIBADANBgkqhkiG x", &[22]),
+            (22, "cell", "MIIEvQIBADANBgkqhkiG", &[23]),
+            (23, "StaticText", "MIIEvQIBADANBgkqhkiG", &[]),
         ]);
         let all = texts(&tree).join("\n");
         for part in ["ghp_", "c3D4", "BEGIN", "MIIE"] {

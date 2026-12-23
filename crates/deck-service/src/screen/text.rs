@@ -15,7 +15,9 @@ const OPEN_KEYS_MAX: usize = 20;
 pub enum Edge {
     /// つながって見える（`<b>` など）。
     Joined,
-    /// ボタンやリンクの端・改行。秘密なら、またいで読む。
+    /// 改行と、知らない役割の端。秘密なら、つながっているのと同じに読む。
+    Line,
+    /// ボタンやリンクの端。秘密なら、またいで読む。もう形になった秘密は、続きに見えるときだけ。
     Control,
     /// 空白か、段落などの区切り。秘密鍵だけ、またいで読む。
     Apart,
@@ -159,7 +161,14 @@ impl Read<'_> {
                 let known = whole
                     .iter()
                     .any(|(other, _)| other.start < range.end && range.start < other.end);
-                if joined && !known {
+                // 1〜2桁ずつ並んだ数は、時刻や日付のことが多い。
+                let bits = (first..=last).any(|at| {
+                    let (start, text) = (self.starts[at].0, self.pieces[at].1);
+                    let from = range.start.max(start) - start;
+                    let part = &text[from..text.len().min(range.end - start)];
+                    part.len() <= 2 && part.bytes().all(|b| b.is_ascii_digit())
+                });
+                if joined && !known && !bits {
                     found.push((range, kind));
                 }
             } else {
@@ -268,10 +277,14 @@ fn shapes(text: &str) -> Vec<Shape> {
 /// 秘密鍵の終わりの行の頭（この表で自分を見つけないよう、分けて書く）。
 const END: &str = concat!("-----", "END");
 
-/// `start` の頭の行のあとに、鍵の中身に見える行が続く所。
+/// 秘密鍵の中身の、最初の行の長さの下限。
+const BODY_MIN: usize = 16;
+
+/// `start` の頭の行のあとに、鍵の中身に見える行が続く所。中身は長い行から始まる（行の番号は飛ばす）。
 fn open_key_end(text: &str, start: usize) -> usize {
     let line_end = |from: usize| text[from..].find('\n').map_or(text.len(), |end| from + end);
-    let mut end = line_end(start);
+    let head = line_end(start);
+    let (mut end, mut body) = (head, false);
     while end < text.len() {
         let next = line_end(end + 1);
         let line = text[end + 1..next].replace('\0', "");
@@ -281,17 +294,19 @@ fn open_key_end(text: &str, start: usize) -> usize {
             || ["Proc-Type:", "DEK-Info:"]
                 .iter()
                 .any(|head| line.starts_with(head));
-        if !inside {
+        let number = line.len() <= 4 && line.bytes().all(|b| b.is_ascii_digit());
+        if !inside || !body && !number && line.len() < BODY_MIN {
             break;
         }
+        body |= !number;
         end = next;
     }
-    end
+    if body { end } else { head }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Edge::{Apart, Control, Joined};
+    use super::Edge::{Apart, Control, Joined, Line};
     use super::*;
 
     /// 偽の値は、マージキューの検査に掛からないよう実行時に組み立てる。
@@ -314,7 +329,7 @@ mod tests {
         let (head, tail) = key.split_at(8);
         assert!(hide(&[]).is_empty());
         assert_eq!(hide(&[(Joined, "ふつうの"), (Joined, "文")]), [None, None]);
-        for edge in [Joined, Control] {
+        for edge in [Joined, Line, Control] {
             assert_eq!(
                 shown(&[(Apart, "前"), (edge, head), (edge, tail), (Apart, "後ろ 1")]),
                 ["前", &mask, "", "後ろ 1"]
@@ -344,6 +359,9 @@ mod tests {
         let long = ["sk-ant-", "a1b2c3d4e5f6g7h8i9j0k1"].concat();
         let shown_long = shown(&[(Apart, &long), (Control, "z9y8x7w6v5"), (Control, "Copy")]);
         assert_eq!(shown_long[1..], ["", "Copy"]);
+        // 折り返した長い鍵は、数字のない行のあとも伏せる。
+        let folded = [(Apart, &*long), (Line, "QwErTyUiOp"), (Line, "z9y8")];
+        assert_eq!(shown(&folded)[1..], ["", ""]);
         let mail = mask_text("メールアドレス");
         assert_eq!(
             shown(&[
@@ -357,7 +375,17 @@ mod tests {
             shown(&[(Apart, "tanaka@"), (Joined, "corp.jp")]),
             [&mail, ""]
         );
-        for edge in [Control, Apart] {
+        let days = [
+            (Apart, "09"),
+            (Joined, "10"),
+            (Joined, "11"),
+            (Joined, "12"),
+            (Joined, "13"),
+        ];
+        assert_eq!(shown(&days), ["09", "10", "11", "12", "13"]);
+        let phone = [(Apart, "090"), (Joined, "-1234-"), (Joined, "5678")];
+        assert_eq!(shown(&phone), [&*mask_text("電話番号"), "", ""]);
+        for edge in [Line, Control, Apart] {
             assert_eq!(
                 shown(&[(Apart, "0901234"), (edge, "5678")]),
                 ["0901234", "5678"]
@@ -370,7 +398,7 @@ mod tests {
         let line = |word: &str| format!("-----{word} PRIVATE KEY-----");
         let (begin, end) = (line("BEGIN"), line("END"));
         let mask = mask_text(PRIVATE_KEY);
-        for edge in [Joined, Control, Apart] {
+        for edge in [Joined, Line, Control, Apart] {
             let all = [
                 (Apart, "前"),
                 (edge, &*begin),
@@ -384,11 +412,15 @@ mod tests {
         // 終わりの行がないときは、中身に見える行まで。
         let open = [
             (Apart, &*begin),
-            (Apart, "MIIEvQ"),
+            (Apart, "1"),
+            (Apart, "MIIEvQIBADANBgkqhkiG"),
+            (Apart, "AbCd"),
             (Apart, "ここから 説明"),
             (Apart, "Save"),
         ];
-        assert_eq!(shown(&open), [&mask, "", "ここから 説明", "Save"]);
+        assert_eq!(shown(&open), [&mask, "", "", "", "ここから 説明", "Save"]);
+        let example = [(Apart, &*begin), (Apart, "Save"), (Apart, "Cancel")];
+        assert_eq!(shown(&example), [&mask, "Save", "Cancel"]);
         // 終わりの行のない頭の行ばかりでも、手間取らない。
         let many = [(Apart, &*begin), (Apart, "説 明")].repeat(5_000);
         assert!(!shown(&many).concat().contains("BEGIN"));

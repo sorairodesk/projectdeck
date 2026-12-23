@@ -321,6 +321,29 @@ fn a_slow_app_is_waited_for() {
     );
 }
 
+/// Worker の台本の終わりの知らせはタブに来ない。それを待ち続けない。
+#[test]
+#[ignore = "Chrome が要る"]
+fn a_worker_is_not_waited_for() {
+    let dirs = tempfile::tempdir().unwrap();
+    let port = app(&[
+        (
+            "/",
+            "<p>a</p><button>b</button><script>new Worker('/w.js'); new SharedWorker('/w.js')</script>",
+        ),
+        ("/w.js", "1"),
+    ]);
+    let mut screen = screen(dirs.path(), port);
+    let began = Instant::now();
+    let list = screen.page().open("/", Width::Pc).unwrap();
+    let pressed = click(&mut screen, &list, "\"b\"").unwrap();
+    assert!(began.elapsed() < Duration::from_secs(4), "{pressed}");
+    assert!(
+        !format!("{list}{pressed}").contains("まだ通信中"),
+        "{list}{pressed}"
+    );
+}
+
 /// 枠をたくさん並べたページで、メモリも時間も使いすぎない。
 #[test]
 #[ignore = "Chrome が要る"]
@@ -368,6 +391,8 @@ fn odd_pages_are_read_as_they_are() {
              <button style='pointer-events:none'>飾り</button>\
              <label>止めた種類 <select disabled><option>あ</option></select></label>\
              <label>音量 <input type=range min=0 max=9 value=4></label>\
+             <label>切り替え <input type=checkbox style='opacity:0;width:0;height:0;margin:0' onchange=\"x.textContent = '切った'\"></label>\
+             <iframe srcdoc=\"<body style='margin:0'><button style='display:block;height:30px' onclick=b.textContent='一を押した'>一</button><button style='display:block;height:30px' onclick=b.textContent='二を押した'>二</button><p id=b></p>\" style='padding:30px;transform:scale(.5)'></iframe>\
              <label>裏 <input oninput=\"document.title='裏'\"></label>\
              <label>裏の種類 <select onchange=\"document.title='裏'\"><option>a</option><option>b</option></select></label>\
              <button onclick=\"document.querySelector('dialog').showModal()\">開く</button>\
@@ -405,6 +430,11 @@ fn odd_pages_are_read_as_they_are() {
     let at = number(&list, "\"止めた種類\"");
     let error = screen.page().act(&select(at, "あ")).unwrap_err();
     assert!(error.contains("disabled"), "{error}");
+    let toggled = click(&mut screen, &list, "checkbox").unwrap();
+    assert!(toggled.contains("切った"), "{toggled}");
+    // 余白と縮尺の付いた枠の中でも、頼んだものを押す。
+    let framed = click(&mut screen, &list, "\"二\"").unwrap();
+    assert!(framed.contains("二を押した"), "{framed}");
     // 窓の下の欄に入れても、窓の中の欄には入らない。
     let fill = Act::Fill {
         at: number(&list, "textbox \"裏\""),
@@ -656,6 +686,7 @@ fn secrets_on_the_page_are_hidden() {
     let page = "<div><a href=/x><h3>h<span style='display:inline-block'>ghp_a1B2</span><span style='display:inline-block'>c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8</span></h3></a></div>\
          <button><img alt=鍵 src=/none><b>ghp_a1B2</b> <b style='display:inline-block'>c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8</b></button>\
          <p>ghp_a1B2<br>c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8</p>\
+         <p>sk-@ant-api03-aB3dE5fG7hJ9kLmN2<br>pQ4rS6tU8vW-QwErTyUiOpAs<br>DfGhJkZxCvBnMmQqWwEeRrTt<br>Yy1Uu2Ii3Oo4</p>\
          <p><cite>ghp_a1B2</cite><dfn>c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8</dfn></p>\
          <p><ruby>ghp_a1B2</ruby>c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8 gh@p_a1B2\u{200b}c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8</p>\
          <table><tr><td>1<td>-----BE@GIN PRIVATE KEY-----<tr><td>2<td>MIIEvQIBADANBg<tr><td>3<td>-----END PRIVATE KEY-----</table>\
@@ -672,7 +703,9 @@ fn secrets_on_the_page_are_hidden() {
     let list = screen.page().open("/", Width::Pc).unwrap();
     let all = format!("{list}\n{}", screen.errors());
     println!("{all}");
-    for part in ["c3D4", "x7W6", "ghp_", "E3r4", "e5F6", "MIIE", "BEGIN"] {
+    for part in [
+        "c3D4", "x7W6", "ghp_", "E3r4", "e5F6", "MIIE", "BEGIN", "DfGh", "Yy1U",
+    ] {
         assert!(!all.contains(part), "{part} が出た");
     }
     assert!(all.matches("伏字").count() >= 5);

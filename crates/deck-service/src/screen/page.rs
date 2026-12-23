@@ -179,7 +179,9 @@ impl Heard {
                 self.ask(&text(&params["request"]["url"]));
                 // つなぎっぱなしのものと、返事を待たないものは数えない。
                 let apart = ["EventSource", "WebSocket", "Ping", "Preflight"];
+                // 文書の番号のないもの（Worker の台本など）は、終わりの知らせがこのタブに来ない。
                 if self.waiting.len() < WAITING_MAX
+                    && params["loaderId"].as_str().is_some_and(|id| !id.is_empty())
                     && !apart.contains(&params["type"].as_str().unwrap_or(""))
                 {
                     let of = (text(&params["frameId"]), text(&params["loaderId"]));
@@ -199,12 +201,13 @@ impl Heard {
                 self.active = Instant::now();
                 self.waiting.remove(&text(&params["requestId"]));
             }
-            // 前の文書の要求は、終わりの知らせが来ないことがある。
+            // 前の文書の要求は、終わりの知らせが来ないことがある。いちばん上の枠が移ったら、中の枠の分も外す。
             "Page.frameNavigated" => {
                 self.active = Instant::now();
                 let (frame, loader) = (&params["frame"]["id"], &params["frame"]["loaderId"]);
+                let top = params["frame"]["parentId"].is_null();
                 self.waiting
-                    .retain(|_, (of, by)| *frame != **of || *loader == **by);
+                    .retain(|_, (of, by)| *loader == **by || !top && *frame != **of);
             }
             "Page.frameDetached" => self.waiting.retain(|_, (of, _)| params["frameId"] != **of),
             "Page.navigatedWithinDocument" | "Page.loadEventFired" => self.active = Instant::now(),
@@ -268,14 +271,14 @@ impl Heard {
     }
 }
 
-/// コンソールに出した値を1行にする。色分けなどで割れた秘密は、つなげて読んで伏せる。
+/// コンソールに出した値を1行にする。色分け（`%c`）などで割れた秘密は、つなげて読んで伏せる。
 fn console_text(args: &[Value]) -> String {
     let args: Vec<String> = args
         .iter()
         .take(20)
         .map(|arg| {
             let text = match &arg["value"] {
-                Value::String(text) => text.clone(),
+                Value::String(text) => text.replace("%c", ""),
                 Value::Null => arg["description"].as_str().unwrap_or("null").to_owned(),
                 other => other.to_string(),
             };
@@ -659,7 +662,10 @@ impl Page {
             }
         };
         let place = self.place()?;
-        let lines = self.listed(&range.collect::<Vec<_>>());
+        let mut lines = self.listed(&range.collect::<Vec<_>>());
+        if lines.is_empty() {
+            lines.push_str("（何も見えない。screen_errors でエラーを見る）");
+        }
         Ok(self.framed(format!("{place}\n{}{lines}", still(waiting)).trim_end()))
     }
 
@@ -913,7 +919,9 @@ const HIT: &str = r"function (choosing) {
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   let win = el.ownerDocument.defaultView;
   let spot = null;
-  for (const r of el.getClientRects()) {
+  const labels = [...(el.labels || [])];
+  // 大きさのない入力（見た目を <label> で作る切り替えなど）は、その <label> を押す。
+  for (const r of [el, ...labels].flatMap((n) => [...n.getClientRects()])) {
     const left = Math.max(r.left, 0), right = Math.min(r.right, win.innerWidth);
     const top = Math.max(r.top, 0), bottom = Math.min(r.bottom, win.innerHeight);
     if (right - left >= 1 && bottom - top >= 1) {
@@ -925,7 +933,6 @@ const HIT: &str = r"function (choosing) {
   const doc = el.ownerDocument;
   const hit = topAt(doc, spot.x, spot.y);
   const whole = hit === doc.documentElement || hit === doc.body;
-  const labels = [...(el.labels || [])];
   if (!hit || !(up(hit, el) || labels.some((l) => up(hit, l)))) {
     if (win.getComputedStyle(el).pointerEvents === 'none') return { why: 'dead' };
     if (!hit || whole || !up(el, hit)) return { why: 'covered' };
@@ -933,9 +940,15 @@ const HIT: &str = r"function (choosing) {
   while (win !== win.top) {
     const frame = win.frameElement;
     if (!frame) return { why: 'hidden' };
-    const r = frame.getBoundingClientRect();
-    spot = { x: spot.x + r.left + frame.clientLeft, y: spot.y + r.top + frame.clientTop };
     win = frame.ownerDocument.defaultView;
+    const r = frame.getBoundingClientRect();
+    const css = win.getComputedStyle(frame);
+    // 縮めて見せている枠では、中の長さも縮む。
+    const wide = r.width / frame.offsetWidth || 1, high = r.height / frame.offsetHeight || 1;
+    spot = {
+      x: r.left + (frame.clientLeft + parseFloat(css.paddingLeft) + spot.x) * wide,
+      y: r.top + (frame.clientTop + parseFloat(css.paddingTop) + spot.y) * high,
+    };
     if (topAt(frame.ownerDocument, spot.x, spot.y) !== frame) return { why: 'covered' };
   }
   return spot;

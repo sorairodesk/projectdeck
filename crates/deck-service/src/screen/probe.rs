@@ -77,12 +77,18 @@ pub(super) fn attempt(
     let reached = Reached::default();
     let closed = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
+    // 試しのページのサーバーに来た要求（最後まで動かなかったときに、わけを見分けるため）。
+    let asked = Reached::default();
     let servers = [
         {
             let (closed, done) = (Arc::clone(&closed), Arc::clone(&done));
+            let asked = Arc::clone(&asked);
             thread::spawn(move || {
                 each(&app, &closed, |stream, line| {
-                    answer(stream, line, ports, &done);
+                    if let Some(line) = line {
+                        note(&asked, line.to_owned());
+                        answer(stream, line, ports, &done);
+                    }
                 });
             })
         },
@@ -90,8 +96,13 @@ pub(super) fn attempt(
             let (closed, reached) = (Arc::clone(&closed), Arc::clone(&reached));
             thread::spawn(move || {
                 each(&other, &closed, |stream, line| {
-                    note(&reached, format!("TCP {line}"));
-                    respond(stream, "200 OK", "Access-Control-Allow-Origin: *\r\n", "x");
+                    note(
+                        &reached,
+                        format!("TCP {}", line.unwrap_or("（つながった）")),
+                    );
+                    if line.is_some() {
+                        respond(stream, "200 OK", "Access-Control-Allow-Origin: *\r\n", "x");
+                    }
                 });
             })
         },
@@ -117,7 +128,16 @@ pub(super) fn attempt(
         let until = Instant::now() + RUN_WAIT;
         while !done.load(Ordering::SeqCst) {
             if Instant::now() > until {
-                return Err("Chrome の確かめのページが最後まで動かなかった".to_owned());
+                let asked = asked.lock().unwrap_or_else(PoisonError::into_inner);
+                let alive = if browser.is_alive() {
+                    "動いている"
+                } else {
+                    "止まった"
+                };
+                return Err(format!(
+                    "Chrome の確かめのページが最後まで動かなかった（Chrome は{alive}。来た要求: {asked:?}。{}）",
+                    browser.said()
+                ));
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -133,8 +153,11 @@ pub(super) fn attempt(
     for server in servers {
         let _ = server.join();
     }
-    result?;
     let mut reached = reached.lock().unwrap_or_else(PoisonError::into_inner);
+    // 途中で止まっても、届いたものがあれば、それが答え。
+    if reached.is_empty() {
+        result?;
+    }
     Ok(std::mem::take(&mut *reached))
 }
 
@@ -146,7 +169,14 @@ struct Ports {
 }
 
 /// つながるたびに、要求の1行目を渡す。`closed` のあとのつなぎは数えない。
-fn each(listener: &TcpListener, closed: &AtomicBool, take: impl Fn(&mut TcpStream, &str) + Sync) {
+///
+/// Chrome は先につないでおき、あとからそこに要求を送る。何も来なかったつなぎ（`None`）に返事を書くと、次の要求の
+/// 返事として読まれるので、書かずに閉じる。
+fn each(
+    listener: &TcpListener,
+    closed: &AtomicBool,
+    take: impl Fn(&mut TcpStream, Option<&str>) + Sync,
+) {
     thread::scope(|scope| {
         for stream in listener.incoming() {
             if closed.load(Ordering::SeqCst) {
@@ -159,7 +189,7 @@ fn each(listener: &TcpListener, closed: &AtomicBool, take: impl Fn(&mut TcpStrea
                 let mut buf = [0; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                take(&mut stream, text.lines().next().unwrap_or("（つながった）"));
+                take(&mut stream, text.lines().next());
             });
         }
     });
