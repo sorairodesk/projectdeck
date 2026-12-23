@@ -78,7 +78,8 @@ Deck は Issue の作業ごとに worktree を作ります（`<worktree の置�
 - すぐに待ち受け、最初の組み立てが済むまでは「組み立て中」の画面を返します。そのあとは、画面（deck-web）か見本のサーバー（deck-service の `dev_server`）が使う crate のソースが変わるたびに、変わった方を debug のビルドで組み立て直して差し替えます。失敗したら、画面にエラーを出します。開いている画面は読み直しません。
 - `/web/` は組み立てた物、ほかは `dev_server --sample` です。データは作りもので、GitHub にも本物の保存先にも触りません。
 - `wasm32-unknown-unknown` と、`Cargo.lock` と同じ版の `wasm-bindgen` が要ります。なければ、何が足りないかを画面に出します（勝手には入れません）。
-- 組み立ては、この PC で同時に1つだけです（`~/.cache/project-deck/preview-build.lock`）。ほかの worktree の組み立てが終わるのを待ちます。組み立てた物は worktree の `target/deck-preview/` に置きます。
+- 組み立ては、この PC で同時に1つだけです（`~/.cache/project-deck/preview-build.lock`）。ほかの worktree の組み立てが終わるのを待ちます。組み立てた物は worktree の `target/deck-preview/` に、作業の `cargo test` などとは分けて置きます（合わせて 4 GB ほど。worktree を片付けると消えます）。
+- 控えを `mv` や `cp -p` で戻すと、中身が変わっても更新時刻は古いままで、cargo は組み立て直しません。そのときは、その crate の組み立てた物を消してから組み立てます（1分ほどかかります）。
 - この道具そのものを直したときは、プレビューを止めて始め直します。
 
 ### コミットの前後のフックの仕組み

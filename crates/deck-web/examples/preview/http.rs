@@ -22,6 +22,9 @@ pub const BUILD_PATH: &str = "/.deck-build";
 const HEAD_MAX: usize = 64 * 1024;
 /// 要求の頭を待つ長さ。
 const HEAD_WAIT: Duration = Duration::from_secs(10);
+/// 返事のあと、読み捨てる本文を待つ長さと、大きさの上限。
+const LEFT_WAIT: Duration = Duration::from_secs(1);
+const LEFT_MAX: u64 = 8 * 1024 * 1024;
 
 pub fn serve(listener: &TcpListener, builder: &Arc<Builder>) {
     for stream in listener.incoming().flatten() {
@@ -185,7 +188,8 @@ fn building(stream: &mut TcpStream, what: &str, head: bool) -> io::Result<()> {
     html(stream, "503 Service Unavailable", &body, head)
 }
 
-/// 知らせの画面。済んだら出し直すように、自分で読み直す。
+/// 知らせの画面。済んだら出し直すように、見えているあいだだけ自分で読み直す（隠れたタブが読み直し続けると、
+/// だれも見ていないプレビューが止まらない）。
 fn shell(title: &str, text: &str) -> String {
     let text = text
         .replace('&', "&amp;")
@@ -194,7 +198,8 @@ fn shell(title: &str, text: &str) -> String {
     format!(
         "<!doctype html><html lang=\"ja\"><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width\">\
-         <meta http-equiv=\"refresh\" content=\"3\"><title>{title}</title>\
+         <title>{title}</title>\
+         <script>setInterval(()=>document.hidden||location.reload(),3000)</script>\
          <style>:root{{color-scheme:light dark}}body{{font:16px/1.6 system-ui;margin:24px}}\
          pre{{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}}</style>\
          <h1>{title}</h1><pre>{text}</pre></html>"
@@ -225,7 +230,10 @@ fn reply(
     if !head {
         stream.write_all(body)?;
     }
-    stream.flush()
+    // 読んでいない本文を残して閉じると、相手が返事を読む前に接続が切れる。
+    stream.shutdown(Shutdown::Write)?;
+    stream.set_read_timeout(Some(LEFT_WAIT))?;
+    io::copy(&mut stream.take(LEFT_MAX), &mut io::sink()).map(drop)
 }
 
 /// 見本のサーバーへ中継する。画面と API はここでは同じオリジンだが、サービスは `Origin` と `Host` の合わない

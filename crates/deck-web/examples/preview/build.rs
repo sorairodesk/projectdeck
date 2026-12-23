@@ -1,6 +1,5 @@
 //! ソースを見張り、変わったら画面と見本のサーバーを組み立て直して差し替える。
 
-use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -10,7 +9,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::sources::{self, Snapshot};
+use super::sources::{self, Record, Snapshot};
 
 /// ソースを見る間隔。
 const TICK: Duration = Duration::from_millis(500);
@@ -22,6 +21,11 @@ const RECHECK: Duration = Duration::from_secs(2);
 const SERVER_START: Duration = Duration::from_secs(30);
 /// エラーの画面に出す、出力の最後の行数。
 const TAIL_LINES: usize = 80;
+/// 組み立てる2つのもの。それぞれ、この crate と、それが使う crate から作る。
+const WEB: &str = "deck-web";
+const SERVER: &str = "deck-service";
+
+type Clean = Box<dyn Fn(&str, &[String]) -> Command + Send + Sync>;
 
 /// 何をどう組み立てるか（試験では、偽のコマンドに替える）。
 pub struct Plan {
@@ -35,6 +39,8 @@ pub struct Plan {
     /// 画面を、渡した場所に組み立てる。
     pub web: Box<dyn Fn(&Path) -> Command + Send + Sync>,
     pub server: Box<dyn Fn() -> Command + Send + Sync>,
+    /// [`WEB`] か [`SERVER`] のために組み立てた物のうち、渡した crate の分を消す。
+    pub clean: Clean,
     /// 組み立てた見本のサーバーを、渡したポートで起こす。
     pub start: Box<dyn Fn(u16) -> Command + Send + Sync>,
 }
@@ -43,32 +49,51 @@ impl Plan {
     /// このリポジトリの組み立て方。
     pub fn here() -> io::Result<Self> {
         let root = fs::canonicalize(repo_root())?;
-        let target = std::env::var_os("CARGO_TARGET_DIR")
-            .map_or_else(|| root.join("target"), |dir| root.join(dir));
-        let (web_root, server_root, tools_root) = (root.clone(), root.clone(), root.clone());
+        let work = root.join("target/deck-preview");
+        // 作業の `cargo test` などと分ける：互いの鍵を待たず、消しても作業の分が残る。その分だけ場所を取るので、
+        // デバッグ情報は付けない。
+        let target = work.join("target");
         let server = target.join("debug/examples/dev_server");
+        let cargo = {
+            let (root, target) = (root.clone(), target.clone());
+            move |args: &[&str]| {
+                let mut command = Command::new("cargo");
+                command
+                    .current_dir(&root)
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("CARGO_PROFILE_DEV_DEBUG", "0")
+                    .args(args);
+                command
+            }
+        };
+        let clean = cargo.clone();
+        let (web_root, tools_root) = (root.clone(), root.clone());
         Ok(Self {
-            work: target.join("deck-preview"),
+            work,
             lock: lock_file()?,
             missing: Box::new(move || missing(&tools_root)),
             web: Box::new(move |out| {
                 let mut command = Command::new("bash");
                 command
                     .current_dir(&web_root)
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("CARGO_PROFILE_DEV_DEBUG", "0")
                     .args(["crates/deck-web/build.sh", "--dev"])
                     .arg(out);
                 command
             }),
             server: Box::new(move || {
-                let mut command = Command::new("cargo");
-                command.current_dir(&server_root).args([
-                    "build",
-                    "--locked",
-                    "-p",
-                    "deck-service",
-                    "--example",
-                    "dev_server",
-                ]);
+                let what = ["-p", "deck-service", "--example", "dev_server"];
+                let mut command = cargo(&["build", "--locked"]);
+                command.args(what);
+                command
+            }),
+            clean: Box::new(move |first, crates| {
+                let mut command = clean(&["clean", "--locked"]);
+                if first == WEB {
+                    command.args(["--target", "wasm32-unknown-unknown"]);
+                }
+                command.args(crates.iter().flat_map(|name| ["-p", name]));
                 command
             }),
             start: Box::new(move |port| {
@@ -173,6 +198,21 @@ struct Inner {
     tried: Option<Snapshot>,
 }
 
+impl Inner {
+    /// `now` と比べて、組み立て直しが要るか。配っている物が `cargo clean` などで消えたときも要る。
+    fn is_stale(&self, now: &Snapshot) -> bool {
+        self.tried.as_ref() != Some(now)
+            || matches!(self.phase, Phase::Done)
+                && !self.served.as_ref().is_some_and(Served::is_there)
+    }
+}
+
+impl Served {
+    fn is_there(&self) -> bool {
+        self.web.join("index.html").is_file()
+    }
+}
+
 /// `/web/` で見せるもの。
 pub enum View {
     Page(Served),
@@ -182,9 +222,6 @@ pub enum View {
 
 pub struct Builder {
     plan: Plan,
-    web: BTreeSet<String>,
-    server: BTreeSet<String>,
-    all: BTreeSet<String>,
     inner: Mutex<Inner>,
 }
 
@@ -198,24 +235,20 @@ struct Parts {
     child: Option<Running>,
 }
 
-/// 動いている見本のサーバー。手放すと止める。
-struct Running(Child);
+/// 動いている見本のサーバーと、その一時ファイルの置き場所。手放すと止めて消す。
+struct Running(Child, PathBuf);
 
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+        let _ = fs::remove_dir_all(&self.1);
     }
 }
 
 impl Builder {
     pub fn new(plan: Plan) -> Self {
-        let web = sources::crates_used_by(&plan.root, "deck-web");
-        let server = sources::crates_used_by(&plan.root, "deck-service");
         Self {
-            all: web.union(&server).cloned().collect(),
-            web,
-            server,
             plan,
             inner: Mutex::new(Inner {
                 phase: Phase::Building("始めている"),
@@ -223,6 +256,10 @@ impl Builder {
                 tried: None,
             }),
         }
+    }
+
+    fn sources(&self) -> Snapshot {
+        sources::snapshot(&self.plan.root, &[WEB, SERVER])
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
@@ -247,7 +284,7 @@ impl Builder {
     /// 前の変更も `stale` になる）。
     pub fn state(&self) -> (String, &'static str) {
         // 先に見る。あとで見ると、組み立ての始まりと行き違いになった変更を見落とす。
-        let now = sources::snapshot(&self.plan.root, &self.all);
+        let now = self.sources();
         let inner = self.inner();
         let id = inner
             .served
@@ -255,7 +292,7 @@ impl Builder {
             .map_or_else(String::new, |s| s.id.clone());
         let state = match inner.phase {
             Phase::Building(_) => "building",
-            _ if inner.tried.as_ref() != Some(&now) => "stale",
+            _ if inner.is_stale(&now) => "stale",
             Phase::Failed(_) => "failed",
             Phase::Done => "ready",
         };
@@ -265,10 +302,12 @@ impl Builder {
     /// `going` のあいだ、ソースを見張り続ける。終わったら見本のサーバーも止める。
     pub fn run(&self, going: impl Fn() -> bool) {
         let mut parts = Parts::default();
+        // 前の回が片付けずに止まった分。
+        let _ = fs::remove_dir_all(self.plan.work.join("tmp"));
         let mut lacking = false;
         while going() {
-            let now = sources::snapshot(&self.plan.root, &self.all);
-            if lacking || self.inner().tried.as_ref() != Some(&now) {
+            let now = self.sources();
+            if lacking || self.inner().is_stale(&now) {
                 lacking = self.wait_for_tools(&now);
                 if !lacking {
                     self.settle(now);
@@ -306,7 +345,7 @@ impl Builder {
         let until = Instant::now() + 20 * QUIET;
         while Instant::now() < until {
             thread::sleep(QUIET);
-            let now = sources::snapshot(&self.plan.root, &self.all);
+            let now = self.sources();
             if now == before {
                 return;
             }
@@ -334,10 +373,10 @@ impl Builder {
         // 鍵を待つあいだの変更も入るように、始める直前に見る。
         let (web, server) = {
             let mut inner = self.inner();
-            inner.tried = Some(sources::snapshot(&self.plan.root, &self.all));
+            inner.tried = Some(self.sources());
             (
-                sources::snapshot(&self.plan.root, &self.web),
-                sources::snapshot(&self.plan.root, &self.server),
+                sources::snapshot(&self.plan.root, &[WEB]),
+                sources::snapshot(&self.plan.root, &[SERVER]),
             )
         };
         let began = Instant::now();
@@ -365,7 +404,10 @@ impl Builder {
         let before = self.served();
         let work = &self.plan.work;
         fs::create_dir_all(work).map_err(|error| format!("{}: {error}", work.display()))?;
-        let mut dir = before.as_ref().map(|s| s.web.clone());
+        let mut dir = before
+            .as_ref()
+            .filter(|served| served.is_there())
+            .map(|served| served.web.clone());
         if dir.is_none() || parts.web.as_ref() != Some(&web) {
             // 開いている画面が読み終わるまで前の分を残すように、2つの場所を交互に使う。
             let next = work.join(if dir.as_ref().is_some_and(|dir| dir.ends_with("web-a")) {
@@ -374,15 +416,16 @@ impl Builder {
                 "web-a"
             });
             self.building("画面を組み立てている（初回は数分かかる）");
-            self.command((self.plan.web)(&next), "画面")?;
+            self.compile(WEB, &web, (self.plan.web)(&next), "画面の組み立て")?;
             shrink(&next);
             dir = Some(next);
         }
         let mut api = before.map(|s| s.api);
         if parts.child.is_none() || parts.server.as_ref() != Some(&server) {
             self.building("見本のサーバーを組み立てている（初回は数分かかる）");
-            self.command((self.plan.server)(), "見本のサーバー")?;
-            let (child, port) = self.start_server()?;
+            let command = (self.plan.server)();
+            self.compile(SERVER, &server, command, "見本のサーバーの組み立て")?;
+            let (child, port) = self.start_server(parts.count)?;
             // 前のものは、ここで手放して止める。
             parts.child = Some(child);
             parts.server = Some(server);
@@ -403,10 +446,35 @@ impl Builder {
         })
     }
 
+    /// `first` が使うソース `sources` を、`command` で組み立てる。
+    fn compile(
+        &self,
+        first: &str,
+        sources: &Snapshot,
+        command: Command,
+        what: &str,
+    ) -> Result<(), String> {
+        let record = Record {
+            file: self.plan.work.join(format!("{first}.sources")),
+        };
+        let fail = |error: io::Error| format!("{}: {error}", record.file.display());
+        let distrusted = record.distrusted(&self.plan.root, first, sources);
+        if !distrusted.is_empty() {
+            let clean = (self.plan.clean)(first, &distrusted);
+            self.command(clean, "前に組み立てた物の片付け")?;
+        }
+        // 途中で止まっても、次は変わったものを全部疑うように、先に書く。
+        record.write(sources, None).map_err(fail)?;
+        let built = self.command(command, what);
+        let until = Some(SystemTime::now());
+        record.write(sources, until).map_err(fail)?;
+        built
+    }
+
     /// コマンドを終わるまで待つ。失敗したら、出力の最後を返す。
     fn command(&self, mut command: Command, what: &str) -> Result<(), String> {
         let log = self.plan.work.join("build.log");
-        let fail = |error: io::Error| format!("{what}の組み立てを始められない: {error}");
+        let fail = |error: io::Error| format!("{what}を始められない: {error}");
         let out = File::create(&log).map_err(fail)?;
         let status = command
             .stdin(Stdio::null())
@@ -421,23 +489,28 @@ impl Builder {
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
-        Err(format!("{what}の組み立てに失敗した（{status}）\n\n{tail}"))
+        Err(format!("{what}に失敗した（{status}）\n\n{tail}"))
     }
 
     /// 見本のサーバーを空いたポートで起こし、待ち受けるまで待つ。
-    fn start_server(&self) -> Result<(Running, u16), String> {
+    fn start_server(&self, count: u64) -> Result<(Running, u16), String> {
         let fail = |error: io::Error| format!("見本のサーバーを起こせない: {error}");
         // 帯のほかのポートは作業のテストが使うので、OS が選ぶ空いたポートにする。
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .and_then(|listener| listener.local_addr())
             .map_err(fail)?
             .port();
+        // `dev_server` は、止められると一時フォルダを残す。
+        let tmp = self.plan.work.join(format!("tmp/{count}"));
+        fs::create_dir_all(&tmp).map_err(fail)?;
         let mut child = Running(
             (self.plan.start)(port)
+                .env("TMPDIR", &tmp)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .spawn()
                 .map_err(fail)?,
+            tmp,
         );
         let until = Instant::now() + SERVER_START;
         while Instant::now() < until {
@@ -473,6 +546,11 @@ mod tests {
 
     impl Fixture {
         fn new(name: &str) -> Self {
+            Self::with(name, |_, _| {})
+        }
+
+        /// `change` で、ファイルと組み立て方を替えてから作る。
+        fn with(name: &str, change: impl FnOnce(&Path, &mut Plan)) -> Self {
             let root = std::env::temp_dir()
                 .join(format!("deck-preview-test-{}-{name}", std::process::id()));
             for (file, text) in [
@@ -496,7 +574,7 @@ mod tests {
                 command
             };
             let (a, b, c, d) = (root.clone(), root.clone(), root.clone(), root.clone());
-            let builder = Arc::new(Builder::new(Plan {
+            let mut plan = Plan {
                 work: root.join("work"),
                 lock: root.join("lock"),
                 missing: Box::new(move || {
@@ -526,8 +604,11 @@ mod tests {
                         .stderr(Stdio::null());
                     command
                 }),
+                clean: Box::new(|_, _| Command::new("true")),
                 root: root.clone(),
-            }));
+            };
+            change(&root, &mut plan);
+            let builder = Arc::new(Builder::new(plan));
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
             let served = Arc::clone(&builder);
@@ -606,7 +687,9 @@ mod tests {
         let page = deck.get("/web/", "");
         assert!(page.starts_with("HTTP/1.1 503 "), "{page}");
         assert!(page.contains("組み立て中"), "{page}");
-        assert!(deck.get("/v2/state", "").starts_with("HTTP/1.1 503 "));
+        // 本文を読まずに断っても、返事は届く。
+        let sent = format!("Content-Length: 400000\r\n\r\n{}", "x".repeat(400_000));
+        assert!(deck.get("/v2/state", &sent).starts_with("HTTP/1.1 503 "));
         assert_eq!(deck.wait("building"), "");
         fs::remove_file(deck.root.join("hold")).unwrap();
         assert_ne!(deck.wait("ready"), "");
@@ -695,6 +778,88 @@ mod tests {
             let answer = deck.get(outside, "");
             assert!(answer.starts_with("HTTP/1.1 404 "), "{outside}: {answer}");
         }
+    }
+
+    /// 控えを `mv` で戻すと、中身は変わるのに更新時刻は古い。本物の cargo でも、戻した中身の画面になる。
+    #[test]
+    fn a_file_put_back_with_an_old_time_is_rebuilt() {
+        let main = "crates/deck-web/src/main.rs";
+        let deck = Fixture::with("restore", |root, plan| {
+            for (file, text) in [
+                (
+                    "Cargo.toml",
+                    "[workspace]\nmembers = [\"crates/deck-web\"]\nresolver = \"3\"\n",
+                ),
+                (
+                    "crates/deck-web/Cargo.toml",
+                    "[package]\nname = \"deck-web\"\nedition = \"2024\"\n",
+                ),
+                (main, "fn main() { println!(\"<p>one</p>\") }"),
+            ] {
+                let file = root.join(file);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, text).unwrap();
+            }
+            let root = root.to_owned();
+            let cargo = move |args: &str| {
+                let mut command = Command::new("sh");
+                command
+                    .current_dir(&root)
+                    .env("CARGO_TARGET_DIR", root.join("target"))
+                    .args(["-c", &format!("cargo {args}")]);
+                command
+            };
+            let clean = cargo.clone();
+            plan.web = Box::new(move |out| {
+                let mut command = cargo(
+                    "run -q --offline > page && mkdir -p \"$OUT\" && mv page \"$OUT/index.html\"",
+                );
+                command.env("OUT", out);
+                command
+            });
+            plan.clean = Box::new(move |first, crates| {
+                let args = if first == WEB {
+                    crates.join(" -p ")
+                } else {
+                    "deck-web".into()
+                };
+                clean(&format!("clean --offline -p {args}"))
+            });
+        })
+        .start();
+        deck.wait("ready");
+        fs::copy(deck.root.join(main), deck.root.join("saved")).unwrap();
+        // 続けて書くと、更新時刻が同じになることがある（時計の刻み）。
+        thread::sleep(Duration::from_millis(50));
+        deck.write(main, "fn main() { println!(\"<p>two</p>\") }");
+        deck.wait("ready");
+        assert!(deck.get("/web/", "").contains("<p>two</p>"));
+        fs::rename(deck.root.join("saved"), deck.root.join(main)).unwrap();
+        deck.wait("ready");
+        assert!(deck.get("/web/", "").contains("<p>one</p>"));
+    }
+
+    /// 動いているあいだに足した依存の crate の直しにも気づく。
+    #[test]
+    fn follows_a_crate_added_while_running() {
+        let deck = Fixture::new("added").start();
+        deck.wait("ready");
+        fs::create_dir_all(deck.root.join("crates/deck-ui")).unwrap();
+        deck.write("crates/deck-ui/Cargo.toml", "");
+        deck.write("crates/deck-web/Cargo.toml", "deck-ui.workspace = true\n");
+        let added = deck.wait("ready");
+        deck.write("crates/deck-ui/lib.rs", "");
+        assert_ne!(deck.wait("ready"), added);
+    }
+
+    /// 組み立てた物が消されたら、作り直す。
+    #[test]
+    fn rebuilds_what_was_deleted() {
+        let deck = Fixture::new("deleted").start();
+        let first = deck.wait("ready");
+        fs::remove_dir_all(deck.root.join("work")).unwrap();
+        assert_ne!(deck.wait("ready"), first);
+        assert!(deck.get("/web/", "").contains("<p>one</p>"));
     }
 
     /// Deck が読む `.deck/hooks.json` が、この example を起こす。
