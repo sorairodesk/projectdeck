@@ -275,6 +275,9 @@ pub enum AgentError {
     /// 子プロセスは終わったが、その子孫（同じプロセスグループ）の停止を確認できない。作業フォルダと実行枠は、
     /// 停止を確認できるまで再利用しない。
     DescendantsRunning,
+    /// 止める信号を送っても、子プロセスの終わりを上限の時間までに確かめられない（ディスク待ちなど）。終わったと
+    /// 確かめるまで、そのプロセスを手放さず、同じセッションも起こさない（[`AgentRuntime::unreaped`]）。
+    NotReaped,
     /// 子を起こしたあとに、入出力の準備などが失敗した。子は存在した（あるいはまだいるかもしれない）ので、
     /// 「起動しなかった」とは扱わない。`group` は子が頭のプロセスグループ、`reaped` は止めて回収し、子孫まで
     /// いなくなったと確かめられたか（確かめられないなら登録を外さない。#773）。
@@ -310,6 +313,9 @@ impl fmt::Display for AgentError {
             | AgentError::EditRefused(reason) => f.write_str(reason),
             AgentError::DescendantsRunning => f.write_str(
                 "子プロセスの子孫の停止を確認できない（作業フォルダと実行枠は再利用しない）",
+            ),
+            AgentError::NotReaped => f.write_str(
+                "前のプロセスがまだ残っている（終わりを確かめるまで実行枠は空けない）。少し待ってからやり直す",
             ),
             AgentError::ReviewSkipped(reason) => write!(f, "レビューを飛ばした（{reason}）"),
             AgentError::LaunchedThenFailed { reason, .. } => {
@@ -467,6 +473,12 @@ pub trait AgentRuntime: Send {
     fn park(&mut self, _session: &SessionId) -> bool {
         false
     }
+    /// 止めたか起動に失敗したが、プロセスが終わったと確かめられていないセッション（[`AgentError::NotReaped`]・
+    /// [`AgentError::DescendantsRunning`]）。終わりの出来事があるときは、[`AgentRuntime::drain_events`] で渡し終える
+    /// まで外さない。プロセスを持たない実装は空。
+    fn unreaped(&self) -> Vec<SessionId> {
+        Vec::new()
+    }
     /// セッションを動かす実行役の名前（[`crate::Executor::name`]）。起動の記録に残す。包む runtime は
     /// 中のものに任せる（既定を持たせないのは、包むときに任せ忘れて別の名前を残さないため）。
     fn executor_name(&self) -> &'static str;
@@ -554,15 +566,15 @@ pub trait CliInput: Send {
 /// 子プロセスそのもの（終わらせる・終わりを待つ）と、まだ渡していない標準入力。
 ///
 /// 本物の実装は `std::process::Child` をここに持つ。`Child` は drop しても終わりを待たないので、
-/// 終わったプロセスは必ず [`CliWriter::wait`] か [`CliWriter::try_wait`] で回収する（ゾンビを残さない）。
+/// 終わったプロセスは必ず [`CliWriter::try_wait`] で回収する（ゾンビを残さない）。
 pub trait CliWriter: Send {
     /// 標準入力を取り出す。1度だけ渡し、あとは `None`。監督（下の操作）と別のロックで持てるように分ける。
     fn take_input(&mut self) -> Option<Box<dyn CliInput>>;
-    /// プロセスをすぐ終わらせる。終わりの回収は `wait` で行う。
+    /// プロセスをすぐ終わらせる。終わりの回収は `try_wait` で行う。
     fn kill(&mut self) -> Result<(), AgentError>;
     /// 終わっていればその終わり方、まだ動いていれば `None`。待たない。
     fn try_wait(&mut self) -> Result<Option<ProcessExit>, AgentError>;
-    /// 終わるまで待つ。
+    /// 終わるまで、上限なく待つ。止める信号でも消えない子で止まるので、runtime は使わず `try_wait` を繰り返す。
     fn wait(&mut self) -> Result<ProcessExit, AgentError>;
     /// 子孫（子プロセスが始めたプロセス）が、この実行に1つも残っていないと確かめたか。確かめられなければ `false`
     /// （止まったと仮定しない）。まとまりを持たない実行（別の端末の ssh）は、手元で確かめる相手がいないので `true`。
@@ -596,6 +608,24 @@ pub trait CliWriter: Send {
     }
 }
 
+/// [`CliLauncher::launch_held`] の失敗。
+#[derive(Debug)]
+pub struct LaunchFailure<W> {
+    pub error: AgentError,
+    /// 起こしたが、止めて回収したと確かめられなかった子。呼ぶ側が持ち続けて確かめ直す（番号だけで見張ると、
+    /// 使い回された別のプロセスを見る）。
+    pub child: Option<Box<W>>,
+}
+
+/// [`CliLauncher::launch_held`] の結果。
+pub type HeldChild<W, R> = Result<CliChild<W, R>, LaunchFailure<W>>;
+
+impl<W> From<AgentError> for LaunchFailure<W> {
+    fn from(error: AgentError) -> Self {
+        Self { error, child: None }
+    }
+}
+
 /// 子プロセスの stdout。
 pub trait CliReader: Send {
     /// 次の1行。プロセスが stdout を閉じたら `Ok(None)`。
@@ -616,11 +646,8 @@ pub trait CliLauncher: Send + Sync {
     /// 実行役のプログラムを動かさずに、OS の監督下（プロセスグループの頭で、停止した状態）へ置いた子を返す。
     /// 呼ぶ側は、フェンスの確認など開始してよいかの確定をしてから [`CliWriter::release`] で動かす。止められない
     /// 起動役は、最初から動いている子を返す（既定は [`CliLauncher::launch`] と同じ）。
-    fn launch_held(
-        &self,
-        spec: &LaunchSpec,
-    ) -> Result<CliChild<Self::Writer, Self::Reader>, AgentError> {
-        self.launch(spec)
+    fn launch_held(&self, spec: &LaunchSpec) -> HeldChild<Self::Writer, Self::Reader> {
+        Ok(self.launch(spec)?)
     }
     /// `spec` の子を、開始を許可するまで動かさずに OS の監督下へ置けるか。置けない起動役（別の端末の ssh、
     /// unix でない環境）は `false`。その起動は、停止のフェンスが開いていると確かめる区間の中で行い、停止の証拠は

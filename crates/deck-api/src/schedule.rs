@@ -155,6 +155,9 @@ pub struct ScheduleList {
     /// サービスの PC の今の時刻（`YYYY-MM-DDTHH:MM`）と時間帯（`+09:00`）。
     pub now: String,
     pub zone: String,
+    /// マージキューが merge する先のブランチ。CI を見る予定の、ブランチの最初の値にする。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// この要求の相手が予定を書けない理由。書けるなら `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<String>,

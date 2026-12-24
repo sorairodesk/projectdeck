@@ -35,13 +35,19 @@ pub enum Every {
     Day,
     Week,
     Month,
+    /// PR が開いたとき。
+    Pr,
+    /// ブランチの CI が赤くなったとき。
+    Red,
 }
 
 impl Every {
-    pub const ALL: [(Self, &str, &str); 3] = [
+    pub const ALL: [(Self, &str, &str); 5] = [
         (Self::Day, "day", "毎日"),
         (Self::Week, "week", "毎週"),
         (Self::Month, "month", "毎月"),
+        (Self::Pr, "pr", "PR が開いたとき"),
+        (Self::Red, "red", "ブランチの CI が赤くなったとき"),
     ];
 
     pub fn parse(value: &str) -> Self {
@@ -56,6 +62,11 @@ impl Every {
             .into_iter()
             .find(|(every, _, _)| *every == self)
             .map_or("week", |(_, name, _)| name)
+    }
+
+    /// 時刻でなく、リポジトリの出来事で動く。
+    pub fn is_event(self) -> bool {
+        matches!(self, Self::Pr | Self::Red)
     }
 }
 
@@ -73,6 +84,9 @@ pub struct ScheduleForm {
     pub day: String,
     /// `HH:MM`。
     pub time: String,
+    /// CI を見るブランチと、落ちても赤と数えない job の名前（読点かコンマか改行で区切る）。
+    pub branch: String,
+    pub ignore: String,
     pub title: String,
     pub body: String,
     pub repo: Option<RepoRef>,
@@ -93,6 +107,8 @@ impl Default for ScheduleForm {
             days: vec![ScheduleDay::Mon],
             day: "1".into(),
             time: "09:00".into(),
+            branch: "main".into(),
+            ignore: String::new(),
             title: String::new(),
             body: String::new(),
             repo: None,
@@ -104,8 +120,8 @@ impl Default for ScheduleForm {
 }
 
 impl ScheduleForm {
-    /// 今ある予定を直す欄。時刻で動くものでなければ `None`（この画面では直せない）。
-    pub fn edit(schedule: &Schedule) -> Option<Self> {
+    /// 今ある予定を直す欄。
+    pub fn edit(schedule: &Schedule) -> Self {
         let mut form = Self {
             original: Some((schedule.id.clone(), schedule.generation)),
             name: schedule.name.clone(),
@@ -116,27 +132,32 @@ impl ScheduleForm {
             wake_bot: schedule.wake_bot,
             ..Self::default()
         };
-        form.time = match &schedule.trigger {
+        match &schedule.trigger {
             ScheduleTrigger::Daily { time } => {
                 form.every = Every::Day;
-                time.clone()
+                form.time.clone_from(time);
             }
             ScheduleTrigger::Weekly { days, time } => {
                 form.days.clone_from(days);
-                time.clone()
+                form.time.clone_from(time);
             }
             ScheduleTrigger::Monthly { day, time } => {
                 form.every = Every::Month;
                 form.day = day.to_string();
-                time.clone()
+                form.time.clone_from(time);
             }
-            ScheduleTrigger::PrOpened | ScheduleTrigger::BranchRed { .. } => return None,
-        };
+            ScheduleTrigger::PrOpened => form.every = Every::Pr,
+            ScheduleTrigger::BranchRed { branch, ignore } => {
+                form.every = Every::Red;
+                form.branch.clone_from(branch);
+                form.ignore = ignore.join("\n");
+            }
+        }
         if let Some(check) = &schedule.check {
             form.command.clone_from(&check.command);
             form.timeout = check.timeout_secs.to_string();
         }
-        Some(form)
+        form
     }
 
     /// 曜日を選ぶ・外す。
@@ -156,7 +177,10 @@ impl ScheduleForm {
         if self.title.trim().is_empty() {
             return Err("作る Track の題を書いてください".into());
         }
-        if self.time.is_empty() {
+        if self.every.is_event() && self.repo.is_none() {
+            return Err("見るリポジトリを選んでください".into());
+        }
+        if !self.every.is_event() && self.time.is_empty() {
             return Err("時刻を選んでください".into());
         }
         let time = self.time.clone();
@@ -177,6 +201,20 @@ impl ScheduleForm {
                     .filter(|day| (1..=31).contains(day))
                     .ok_or("日は 1〜31 で書いてください")?,
                 time,
+            },
+            Every::Pr => ScheduleTrigger::PrOpened,
+            Every::Red if self.branch.trim().is_empty() => {
+                return Err("CI を見るブランチを書いてください".into());
+            }
+            Every::Red => ScheduleTrigger::BranchRed {
+                branch: self.branch.trim().to_owned(),
+                ignore: self
+                    .ignore
+                    .split(['\n', ',', '、'])
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(Into::into)
+                    .collect(),
             },
         };
         let command = self.command.trim();
@@ -262,7 +300,9 @@ pub fn run_text(run: &ScheduleRun, ended: impl FnOnce() -> String) -> String {
     let mut text = format!("{slot}：{}", outcome_text(run.outcome));
     let mut extra = Vec::new();
     if run.merged > 1 {
-        extra.push(format!("{} 回分をまとめた", run.merged));
+        // 出来事で動いた回には、回の時刻がない。
+        let unit = if run.slot.is_some() { "回分" } else { "件" };
+        extra.push(format!("{} {unit}をまとめた", run.merged));
     }
     if run.asked_bot {
         extra.push("bot に下調べを頼んだ".into());
@@ -358,10 +398,15 @@ mod tests {
                 day: 31,
                 time: "00:00".into(),
             },
+            ScheduleTrigger::PrOpened,
+            ScheduleTrigger::BranchRed {
+                branch: "release/1.0".into(),
+                ignore: vec!["audit".into(), "unit tests".into()],
+            },
         ];
         for trigger in triggers {
             let now = schedule(trigger.clone());
-            let request = ScheduleForm::edit(&now).unwrap().request(&p()).unwrap();
+            let request = ScheduleForm::edit(&now).request(&p()).unwrap();
             assert_eq!(request.trigger, trigger);
             assert_eq!(request.id.as_deref(), Some("s1"));
             assert_eq!((request.generation, request.enabled), (Some(3), false));
@@ -369,11 +414,6 @@ mod tests {
             assert_eq!((request.title, request.body), (now.title, now.body));
             assert!(request.wake_bot);
         }
-        // 出来事で動く予定は、この画面では直せない。
-        assert_eq!(
-            ScheduleForm::edit(&schedule(ScheduleTrigger::PrOpened)),
-            None
-        );
     }
 
     #[test]
@@ -397,6 +437,26 @@ mod tests {
             (form.command, form.timeout) = ("true".into(), secs.into());
             assert!(form.request(&p()).unwrap_err().contains("5〜300"));
         }
+    }
+
+    #[test]
+    fn an_event_needs_a_repository_and_takes_job_names_however_they_are_split() {
+        let mut form = filled();
+        form.every = Every::Red;
+        assert!(form.request(&p()).unwrap_err().contains("リポジトリ"));
+        form.repo = schedule(ScheduleTrigger::PrOpened).repo;
+        // 使わない欄は見ない。
+        form.time = String::new();
+        form.ignore = " audit、unit tests\n\ncoverage, ".into();
+        let trigger = form.request(&p()).unwrap().trigger;
+        let ignore = ["audit", "unit tests", "coverage"].map(Into::into).to_vec();
+        let branch = "main".into();
+        assert_eq!(trigger, ScheduleTrigger::BranchRed { branch, ignore });
+        form.branch = " ".into();
+        assert!(form.request(&p()).unwrap_err().contains("ブランチ"));
+        form.every = Every::Pr;
+        let trigger = form.request(&p()).unwrap().trigger;
+        assert_eq!(trigger, ScheduleTrigger::PrOpened);
     }
 
     #[test]
@@ -445,7 +505,7 @@ mod tests {
         run.asked_bot = true;
         assert_eq!(
             text(&run),
-            "終わり：Track を作った（3 回分をまとめた、bot に下調べを頼んだ、確かめに 2 秒）"
+            "終わり：Track を作った（3 件をまとめた、bot に下調べを頼んだ、確かめに 2 秒）"
         );
     }
 }

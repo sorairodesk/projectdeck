@@ -119,6 +119,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         judge: Arc::new(judge),
         materials: Arc::new(materials),
     })?;
+    // 予定が見るブランチの CI は、実行が1つもない形にする。
+    service.enable_branch_ci(Arc::new(deck_sources::fake::FakeBranchCi::default()))?;
     if with_sample {
         sample::arrange(&service)?;
         sample::enable_releases(&service, root.path())?;

@@ -644,6 +644,8 @@ async fn dot_start(app: &Router, track: &TrackId, lanes: &[&str]) -> serde_json:
 #[tokio::test]
 async fn a_track_waits_for_its_lane_and_starts_once_the_holder_enters_done() {
     let h = harness_built(MemoryStore::default(), None, true, None);
+    // 試験を動かす機械が重いと、2つ目が空きを待って始まらない（#1493）。
+    crate::start_queue::monitor(&h, crate::start_queue::ROOMY);
     let app = lane_dot(&h).await;
     let state = h.state().await;
     let first = card_of(&state, 1).track.id;

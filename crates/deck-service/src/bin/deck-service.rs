@@ -39,9 +39,9 @@ use deck_service::{
     spawn_preview_proxy,
 };
 use deck_sources::{
-    ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubIssueWriter, GitHubMergeQueue,
-    GitHubRelease, GitHubSource, ProjectConfig, SlackReader, SlackWeb, SystemRunner,
-    TranscriptReader,
+    ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubBranchCi, GitHubIssueWriter,
+    GitHubMergeQueue, GitHubRelease, GitHubSource, ProjectConfig, SlackReader, SlackWeb,
+    SystemRunner, TranscriptReader,
 };
 use deck_store::{BoardRef, IconStore, IdeaStore, SUPPORTED_SCHEMA, SqliteStore, StoreLocation};
 use tokio::net::TcpListener;
@@ -594,6 +594,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Arc::new(GitHubRelease::default().with_accounts(gh_accounts.clone())),
             &settings.data_dir,
         ))?;
+    }
+    // 「ブランチの CI が赤くなったら」の予定が読む（#843）。見る予定がなければ、読みに行かない。
+    if !standby {
+        let ci = GitHubBranchCi::new(gh_accounts.clone());
+        service.enable_branch_ci(Arc::new(ci))?;
     }
     // Slack の読み取り。トークンはファイルの場所だけを curl に渡し、サービスは中身を読まない。
     if let Some(slack) = config.slack.as_ref().filter(|_| !standby) {
