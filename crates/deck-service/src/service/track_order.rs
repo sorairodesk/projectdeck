@@ -8,6 +8,8 @@
 //! - [`Track::auto_start`] がある Track は、前の Track がすべて終わったら、Track の Issue の worktree で
 //!   作業のセッションを1回だけ始める。Deck がもう同じ Track のセッションを持っていれば、新しく始めず、
 //!   そのセッションに指示を送る。結果は [`AutoStarted`] に残し、もう一度は始めない。
+//! - 始めるのは、始める直前に採用されている（[`adopted`]）Track だけ（#845）。待つ間に利用者が Idea に
+//!   戻したものは、待つ設定を残したまま始めず、Todo に戻した次の回に始める。
 //!
 //! 企画の開いている判断待ちが多いあいだ（`todo_notice.rs` の「判断待ちが多いときの止め」）は、その企画の
 //! Track を自動では始めない。条件がそろったまま待ち、判断待ちが上限を下回った次の定期の処理で始める。
@@ -23,9 +25,10 @@ use deck_store::{StoreError, StoredState};
 
 use super::bot_control::gate::BotTarget;
 use super::bot_send::BotSent;
+use super::dot_writes::adopted_work;
 use super::start_queue::{START_AT_ONCE, is_put_off};
 use super::tracks::{kept_open, linked_pr, stored_track};
-use super::{Chosen, Service, held_sessions, invalid, is_ended, lane_lock, lock};
+use super::{Chosen, Service, held_sessions, invalid, is_ended, lane_lock, lock, merge_queue};
 use crate::devices::placement::AskedBy;
 
 /// 前の Track の数の上限。
@@ -125,19 +128,51 @@ fn before_done(before: &Track, track: &Track, works: &[WorkSummary]) -> bool {
     }
 }
 
-/// 前の Track のうち、しまっていないもの（指定した順）。見つからない Track は除く。
+/// 前の Track のうち、しまっていないもの（指定した順）。見つからない Track と、待たなくてよい区画の予約
+/// （[`lane_lock::passes_reservation`]）は除く。
 fn open_after<'a>(track: &Track, state: &'a StoredState) -> Vec<&'a Track> {
     track
         .after
         .iter()
         .filter_map(|id| state.tracks.iter().find(|t| &t.id == id))
         .filter(|t| t.archived_at.is_none())
+        .filter(|before| !lane_lock::passes_reservation(track, before, state))
         .collect()
 }
 
-/// 自動で始める条件がそろった Track。まだ始めておらず、前の Track がすべて終わり（[`before_done`]）、
-/// 区画が空いているもの（`lane_lock.rs`）。同じ区画を待つ Track が2つ以上あれば、先に並ぶ1つだけを
-/// 返す（残りは、その Track が終わるまで待つ）。
+/// 作業を始める Issue（つないだ最初のもの）。
+fn issue_of(track: &Track) -> Option<&GitHubItem> {
+    track.links.iter().find_map(|link| match &link.item {
+        TrackItem::Issue(item) => Some(item),
+        TrackItem::Pr(_) | TrackItem::Doc(_) => None,
+    })
+}
+
+/// 始める Issue を、利用者が採用しているか（[`adopted_work`]）。Issue がないか、まだ取り込んでいなければ
+/// 採用していない。自動の開始と区画の予約（`lane_lock.rs`）は、どちらもこれで見る。
+pub(super) fn adopted(track: &Track, state: &StoredState) -> bool {
+    issue_of(track).is_some_and(|issue| {
+        let work = WorkRef {
+            project: track.project.clone(),
+            repo: issue.repo().clone(),
+            issue: issue.number(),
+        };
+        adopted_work(state, &work)
+    })
+}
+
+/// 自動の開始を待っているか（まだ始めていない）。
+pub(super) fn pending_auto(track: &Track) -> bool {
+    track
+        .auto_start
+        .as_ref()
+        .is_some_and(|auto| auto.started.is_none())
+}
+
+/// 自動で始める条件がそろった Track。まだ始めておらず、採用されていて（[`adopted`]）、前の Track がすべて
+/// 終わり（[`before_done`]）、区画が空いているもの（`lane_lock.rs`）。同じ区画を待つ Track が2つ以上あれば、
+/// 先に並ぶ1つだけを返す（残りは、その Track が終わるまで待つ）。Issue のない Track は、採用を見ずに返す
+/// （[`plan`] が失敗を残す）。始まらないので、区画は取らない。
 pub(super) fn ready_to_start(state: &StoredState) -> Vec<&Track> {
     let holders = lane_lock::holders(state);
     let mut taken: HashSet<(&ProjectId, &str)> = HashSet::new();
@@ -145,11 +180,10 @@ pub(super) fn ready_to_start(state: &StoredState) -> Vec<&Track> {
     for track in state.tracks.iter().filter(|track| {
         track.archived_at.is_none() && !(track.after.is_empty() && track.lanes.is_empty())
     }) {
-        let pending = track
-            .auto_start
-            .as_ref()
-            .is_some_and(|auto| auto.started.is_none());
-        if !pending {
+        let has_issue = issue_of(track).is_some();
+        // 採用は、下で区画を取る前に見る。あとで見ると、始まらない Track が区画を取り、同じ区画の採用した
+        // 作業が始まらない。
+        if !pending_auto(track) || (has_issue && !adopted(track, state)) {
             continue;
         }
         let after_done = open_after(track, state)
@@ -165,12 +199,10 @@ pub(super) fn ready_to_start(state: &StoredState) -> Vec<&Track> {
         if !free {
             continue;
         }
-        taken.extend(
-            track
-                .lanes
-                .iter()
-                .map(|lane| (&track.project, lane.as_str())),
-        );
+        if has_issue {
+            let lanes = track.lanes.iter();
+            taken.extend(lanes.map(|lane| (&track.project, lane.as_str())));
+        }
         ready.push(track);
     }
     ready
@@ -208,7 +240,12 @@ pub(super) fn card_order(
         true => Vec::new(),
         false => lane_lock::blockers(track, holders),
     };
-    let badge = order_badge(track, &after, &lane_waits);
+    let badge = order_badge(
+        track,
+        &after,
+        &lane_waits,
+        not_startable(track, state).as_ref(),
+    );
     if after.is_empty() && next.is_empty() && badge.is_none() {
         return None;
     }
@@ -230,19 +267,74 @@ fn started_auto(track: &Track) -> bool {
         .is_some_and(|auto| auto.started.is_some())
 }
 
-/// 前の Track か区画を待っているか、自動で始めたかのバッジ。
+/// 自動の開始を待っているのに、採用されていないので始めないわけ。
+enum NotAdopted {
+    /// Track が採用の列にない。Todo にすると始まる。
+    Column,
+    /// Track は採用の列にあるが、同じ Issue をつないだ、この題名の Track が採用の列にない。
+    Other(String),
+}
+
+impl NotAdopted {
+    /// 空きか前の Track も待っているときの、言葉のあとに足すかっこ。`when` は待つものが済んだとき。
+    fn after_wait(&self, when: &str) -> String {
+        match self {
+            Self::Column => format!("（Todo にすると、{when}自動で開始）"),
+            Self::Other(_) => format!("（{}）", self.alone()),
+        }
+    }
+
+    /// ほかに待つものがないときの言葉。
+    fn alone(&self) -> String {
+        match self {
+            Self::Column => "Todo にすると自動で開始".into(),
+            Self::Other(title) => {
+                format!("同じ Issue の「{title}」が採用されていないので、自動では始めない")
+            }
+        }
+    }
+}
+
+/// 採用されていないので自動では始めないか。Issue がないもの、まだ取り込んでいないもの、終わった Track は
+/// 別の話なので `None`。
+fn not_startable(track: &Track, state: &StoredState) -> Option<NotAdopted> {
+    let issue = issue_of(track)?;
+    if !pending_auto(track) || lane_lock::released(track) || adopted(track, state) {
+        return None;
+    }
+    if !merge_queue::adopted_column(track.column) {
+        return Some(NotAdopted::Column);
+    }
+    let links = |other: &Track| {
+        other.links.iter().any(|link| {
+            matches!(&link.item, TrackItem::Issue(item)
+                if same_repo(item.repo(), issue.repo()) && item.number() == issue.number())
+        })
+    };
+    let other = state.tracks.iter().find(|other| {
+        other.archived_at.is_none()
+            && other.project == track.project
+            && !merge_queue::adopted_column(other.column)
+            && links(other)
+    })?;
+    Some(NotAdopted::Other(other.title.clone()))
+}
+
+/// 前の Track か区画を待っているか、自動で始めたかのバッジ。`held` は、採用されていないので始めないわけ。
 fn order_badge(
     track: &Track,
     after: &[CardOrderTrack],
     lane_waits: &[LaneHolder],
+    held: Option<&NotAdopted>,
 ) -> Option<CardBadge> {
-    let auto = track.auto_start.as_ref();
-    if let Some(started) = auto.and_then(|auto| auto.started.as_ref()) {
+    if let Some(started) = track.auto_start.as_ref().and_then(|a| a.started.as_ref()) {
         return Some(match &started.error {
             Some(error) => badge(format!("自動の開始に失敗：{error}"), CardTone::Failed),
             None => badge("前の Track の merge 後に自動で開始", CardTone::Working),
         });
     }
+    // Done に入った Track は、待っていても始めない。
+    let auto = pending_auto(track) && !lane_lock::released(track);
     let pending: Vec<&CardOrderTrack> = after.iter().filter(|t| !t.done).collect();
     if let ([], [first, rest @ ..]) = (pending.as_slice(), lane_waits) {
         let mut label = format!(
@@ -252,15 +344,20 @@ fn order_badge(
         if !rest.is_empty() {
             label.push_str(&format!("ほか{}件", rest.len()));
         }
-        if auto.is_some() {
-            label.push_str("（空いたら自動で開始）");
+        match held {
+            Some(held) => label.push_str(&held.after_wait("空いたら")),
+            None if auto => label.push_str("（空いたら自動で開始）"),
+            None => {}
         }
         return Some(badge(label, CardTone::Idle));
+    }
+    if let (Some(held), []) = (held, pending.as_slice()) {
+        return Some(badge(held.alone(), CardTone::Idle));
     }
     if after.is_empty() {
         return None;
     }
-    Some(match (pending.as_slice(), auto.is_some()) {
+    Some(match (pending.as_slice(), auto) {
         ([], true) => badge(
             "前の Track が終わった・まもなく自動で開始",
             CardTone::Working,
@@ -271,8 +368,10 @@ fn order_badge(
             if !rest.is_empty() {
                 label.push_str(&format!("ほか{}件", rest.len()));
             }
-            if auto {
-                label.push_str("（merge 後に自動で開始）");
+            match held {
+                Some(held) => label.push_str(&held.after_wait("merge 後に")),
+                None if auto => label.push_str("（merge 後に自動で開始）"),
+                None => {}
             }
             badge(label, CardTone::Idle)
         }
@@ -331,10 +430,7 @@ enum Plan {
 }
 
 fn plan(track: &Track, state: &StoredState) -> Option<Plan> {
-    let Some(issue) = track.links.iter().find_map(|link| match &link.item {
-        TrackItem::Issue(item) => Some(item),
-        TrackItem::Pr(_) | TrackItem::Doc(_) => None,
-    }) else {
+    let Some(issue) = issue_of(track) else {
         return Some(Plan::Fail(
             "Track に Issue がないので、作業フォルダを用意できない".into(),
         ));
@@ -386,10 +482,19 @@ impl Service {
             eprintln!("deck-service: アカウントを使えない判断待ちを見直せない: {error}");
         }
         let mut started = 0;
-        for track in ready_to_start(&state) {
+        let ready: Vec<TrackId> = ready_to_start(&state)
+            .into_iter()
+            .map(|track| track.id.clone())
+            .collect();
+        for id in ready {
             if started >= START_AT_ONCE || self.draining() {
                 break;
             }
+            // 前の1件を始める間に、利用者が Idea に戻していることがある（#845）。
+            let state = lock(&self.inner).store.state()?;
+            let Some(track) = ready_to_start(&state).into_iter().find(|t| t.id == id) else {
+                continue;
+            };
             // 失敗が続いて止めている Track も始めない（#1052）。
             if held.contains_key(&track.project) || self.track_stopped(&track.id) {
                 continue;
@@ -727,6 +832,185 @@ mod tests {
         }
     }
 
+    fn ids(s: &StoredState) -> Vec<String> {
+        ready_to_start(s).iter().map(|t| t.id.0.clone()).collect()
+    }
+
+    /// 自動の開始を待つ設定。
+    fn waiting() -> Option<AutoStart> {
+        Some(AutoStart {
+            prompt: None,
+            started: None,
+        })
+    }
+
+    /// 自動で始めた結果。
+    fn begun() -> Option<AutoStart> {
+        Some(AutoStart {
+            prompt: None,
+            started: Some(AutoStarted {
+                at: at(),
+                session: Some(SessionId("s".into())),
+                error: None,
+            }),
+        })
+    }
+
+    /// 区画 `api` のリファクタの Issue から取り込んだ Track。
+    fn refactor(id: &str, issue: u32) -> Track {
+        let mut r = track(id, issue, None);
+        r.tags = vec![Tag("refactor".into()), Tag("lane:api".into())];
+        (r.lanes, r.auto_start) = lane_lock::from_labels(&r.tags);
+        r
+    }
+
+    fn badge_of(t: &Track, s: &StoredState) -> Option<String> {
+        let order = card_order(t, s, &lane_lock::holders(s))?;
+        order.badge.map(|b| b.label)
+    }
+
+    /// 採用していない Track は始めず、同じ区画の採用した Track を止めない（#845）。
+    #[test]
+    fn only_adopted_tracks_start_and_the_others_do_not_take_the_lane() {
+        let works = || vec![work(1, None), work(2, None)];
+        let mut a = track("a", 1, None);
+        let mut b = track("b", 2, None);
+        for t in [&mut a, &mut b] {
+            t.lanes = vec!["api".into()];
+            t.auto_start = waiting();
+        }
+        // どちらも採用していれば、先に並ぶ a だけ。
+        assert_eq!(ids(&state(vec![a.clone(), b.clone()], works())), ["a"]);
+        for column in [Column::Idea, Column::Done] {
+            a.column = column;
+            let s = state(vec![a.clone(), b.clone()], works());
+            assert_eq!(ids(&s), ["b"], "{column:?}");
+        }
+        // リファクタの Track も同じ。Idea の間は、区画も取っておかない。
+        let mut r = refactor("r", 1);
+        r.column = Column::Idea;
+        let s = state(vec![r.clone(), b.clone()], works());
+        assert!(lane_lock::holders(&s).is_empty());
+        assert_eq!(ids(&s), ["b"]);
+        r.column = Column::Todo;
+        let s = state(vec![r.clone(), b.clone()], works());
+        assert_eq!(ids(&s), ["r"]);
+        // まだ取り込んでいない Issue の Track も、区画を取らない。
+        a.column = Column::Todo;
+        assert_eq!(ids(&state(vec![a, b.clone()], vec![work(2, None)])), ["b"]);
+        // Issue のない Track は、採用を見ずに失敗を残し、区画は取らない。
+        let mut bare = track("n", 9, None);
+        (bare.links, bare.column) = (vec![], Column::Idea);
+        (bare.lanes, bare.auto_start) = (vec!["api".into()], waiting());
+        assert_eq!(ids(&state(vec![bare, b], works())), ["n", "b"]);
+    }
+
+    /// 前の Track にしたリファクタが Idea に戻ると、待たずに始める。採用している間は待つ（#845）。
+    #[test]
+    fn a_refactor_moved_back_to_idea_is_no_longer_waited_for() {
+        let mut r = refactor("r", 1);
+        let mut b = track("b", 2, None);
+        b.lanes = vec!["api".into()];
+        b.after = vec![r.id.clone()];
+        b.auto_start = waiting();
+        let works = || vec![work(1, None), work(2, None)];
+        assert_eq!(ids(&state(vec![r.clone(), b.clone()], works())), ["r"]);
+
+        r.column = Column::Idea;
+        let s = state(vec![r.clone(), b.clone()], works());
+        assert_eq!(ids(&s), ["b"]);
+        // 終わっていない Track を、終わったと出したり、作業に伝えたりしない。
+        let order = card_order(&b, &s, &lane_lock::holders(&s));
+        assert!(order.is_none_or(|o| o.after.is_empty()));
+        let issue = GitHubItem::new(repo(), IssueNumber(2));
+        let text = start_prompt(&b, &s, &issue, None);
+        assert!(!text.contains("Track r"), "{text}");
+
+        // 自動の開始を外したリファクタも、始まらないので待たない。
+        r.column = Column::Todo;
+        r.auto_start = None;
+        assert_eq!(ids(&state(vec![r.clone(), b.clone()], works())), ["b"]);
+        // もう始めたリファクタは、Idea に戻っても Done に入るまで待つ。
+        r.column = Column::Idea;
+        r.auto_start = begun();
+        let s = state(vec![r.clone(), b.clone()], works());
+        assert!(ids(&s).is_empty());
+        let label = badge_of(&b, &s).unwrap();
+        assert!(label.starts_with("待ち：「Track r」"), "{label}");
+        r.column = Column::Done;
+        assert_eq!(ids(&state(vec![r, b.clone()], works())), ["b"]);
+
+        // リファクタでない Track は、利用者が前に置いたものなので、Idea でも待つ。
+        let mut plain = track("r", 1, None);
+        plain.lanes = vec!["api".into()];
+        plain.column = Column::Idea;
+        assert!(ids(&state(vec![plain, b], works())).is_empty());
+    }
+
+    /// 一度始めた Track が、同じ区画の始めていないリファクタを前の Track に持っても、両方は止まらない（#845）。
+    #[test]
+    fn a_started_track_does_not_wait_for_a_reservation_of_its_own_lane() {
+        let r = refactor("r", 1);
+        let mut b = track("b", 2, None);
+        b.lanes = vec!["api".into()];
+        b.after = vec![r.id.clone()];
+        b.auto_start = waiting();
+        let mut s = state(vec![r, b], vec![work(1, None), work(2, None)]);
+        s.bindings = vec![WorkBinding {
+            target: BindingTarget::Track(TrackId("b".into())),
+            session: SessionId("s".into()),
+        }];
+        assert_eq!(ids(&s), ["b"]);
+    }
+
+    /// 採用していないので始めないことを、カードに出す（#845）。
+    #[test]
+    fn the_card_says_that_an_unadopted_track_does_not_start() {
+        let works = || vec![work(1, None), work(2, None)];
+        let mut a = track("a", 1, None);
+        a.lanes = vec!["api".into()];
+        a.auto_start = begun();
+        let mut b = track("b", 2, None);
+        b.lanes = vec!["api".into()];
+        b.auto_start = waiting();
+        b.column = Column::Idea;
+        let s = state(vec![a.clone(), b.clone()], works());
+        assert_eq!(
+            badge_of(&b, &s).unwrap(),
+            "区画 api の空き待ち：「Track a」が使用中（Todo にすると、空いたら自動で開始）"
+        );
+        b.after = vec![a.id.clone()];
+        let s = state(vec![a.clone(), b.clone()], works());
+        assert_eq!(
+            badge_of(&b, &s).unwrap(),
+            "待ち：「Track a」（Todo にすると、merge 後に自動で開始）"
+        );
+        a.column = Column::Done;
+        for after in [vec![a.id.clone()], vec![]] {
+            b.after = after;
+            let s = state(vec![a.clone(), b.clone()], works());
+            assert_eq!(badge_of(&b, &s).unwrap(), "Todo にすると自動で開始");
+        }
+
+        // 同じ Issue をつないだ別の Track が採用されていないとき。
+        b.column = Column::Todo;
+        let mut twin = track("twin", 2, None);
+        twin.column = Column::Idea;
+        let s = state(vec![b.clone(), twin], works());
+        assert!(ids(&s).is_empty());
+        assert_eq!(
+            badge_of(&b, &s).unwrap(),
+            "同じ Issue の「Track twin」が採用されていないので、自動では始めない"
+        );
+
+        // Done に入った Track には、始めるとも始めないとも出さない。
+        b.column = Column::Done;
+        assert_eq!(badge_of(&b, &state(vec![b.clone()], works())), None);
+        b.after = vec![a.id.clone()];
+        let s = state(vec![a, b.clone()], works());
+        assert_eq!(badge_of(&b, &s).unwrap(), "前の Track は終わった");
+    }
+
     #[test]
     fn after_rejects_self_cycles_and_archived_tracks() {
         let a = track("a", 1, None);
@@ -816,21 +1100,18 @@ mod tests {
 
         let merged = |n| work(n, Some((n * 10, PrState::Merged)));
         let open = |n| work(n, Some((n * 10, PrState::Open)));
-        let ids = |s: &StoredState| -> Vec<String> {
-            ready_to_start(s).iter().map(|t| t.id.0.clone()).collect()
-        };
         let tracks = vec![a.clone(), b.clone(), c.clone(), plain];
-        assert!(ids(&state(tracks.clone(), vec![merged(1), open(2)])).is_empty());
-        assert_eq!(
-            ids(&state(tracks.clone(), vec![merged(1), merged(2)])),
-            ["c"]
-        );
+        let c_work = || work(3, None);
+        let half = state(tracks.clone(), vec![merged(1), open(2), c_work()]);
+        assert!(ids(&half).is_empty());
+        let both = state(tracks.clone(), vec![merged(1), merged(2), c_work()]);
+        assert_eq!(ids(&both), ["c"]);
 
         // しまった前の Track は待たない。
         let mut archived_b = b.clone();
         archived_b.archived_at = Some(at());
         let tracks2 = vec![a.clone(), archived_b, c.clone()];
-        assert_eq!(ids(&state(tracks2, vec![merged(1)])), ["c"]);
+        assert_eq!(ids(&state(tracks2, vec![merged(1), c_work()])), ["c"]);
 
         // 始めたあとは、もう一度は始めない。
         let mut started = c.clone();
@@ -839,7 +1120,8 @@ mod tests {
             session: Some(SessionId("s".into())),
             error: None,
         });
-        assert!(ids(&state(vec![a, b, started], vec![merged(1), merged(2)])).is_empty());
+        let works = vec![merged(1), merged(2), c_work()];
+        assert!(ids(&state(vec![a, b, started], works)).is_empty());
     }
 
     /// 手で Done から戻した前の Track は、PR が merge 済みでも、また Done に入るまで終わりにしない（#808）。
@@ -853,7 +1135,7 @@ mod tests {
             prompt: None,
             started: None,
         });
-        let merged = || vec![work(1, Some((10, PrState::Merged)))];
+        let merged = || vec![work(1, Some((10, PrState::Merged))), work(2, None)];
         let ready = |a: &Track| ready_to_start(&state(vec![a.clone(), b.clone()], merged())).len();
         assert_eq!(ready(&a), 1);
 
@@ -984,11 +1266,9 @@ mod tests {
             prompt: Some("実装して".into()),
             started: None,
         });
-        let ids = |s: &StoredState| -> Vec<String> {
-            ready_to_start(s).iter().map(|t| t.id.0.clone()).collect()
-        };
         for pr in [PrState::Merged, PrState::Closed] {
-            let s = state(vec![a.clone(), b.clone()], vec![work(1, Some((10, pr)))]);
+            let works = vec![work(1, Some((10, pr))), work(2, None)];
+            let s = state(vec![a.clone(), b.clone()], works);
             assert!(ids(&s).is_empty(), "PR の {pr:?} では始めない");
             let order = card_order(&b, &s, &lane_lock::holders(&s)).unwrap();
             assert!(
@@ -996,7 +1276,7 @@ mod tests {
                 "区画を持つ前の Track はまだ終わっていない: {pr:?}"
             );
         }
-        let closed = vec![work(1, Some((10, PrState::Closed)))];
+        let closed = vec![work(1, Some((10, PrState::Closed))), work(2, None)];
 
         a.column = Column::Done;
         let s = state(vec![a, b.clone()], closed);
@@ -1023,12 +1303,9 @@ mod tests {
         (r.lanes, r.auto_start) = lane_lock::from_labels(&r.tags);
         assert_eq!(r.lanes, ["dot"]);
 
-        let ids = |s: &StoredState| -> Vec<String> {
-            ready_to_start(s).iter().map(|t| t.id.0.clone()).collect()
-        };
         let busy = state(
             vec![a.clone(), r.clone()],
-            vec![work(1, Some((10, PrState::Open)))],
+            vec![work(1, Some((10, PrState::Open))), work(2, None)],
         );
         assert!(ids(&busy).is_empty(), "a が区画を持っている");
         let badge = card_order(&r, &busy, &lane_lock::holders(&busy))
@@ -1044,13 +1321,13 @@ mod tests {
         // a の PR が merge されただけでは、区画はまだ a のもの。a が Done に入ると始める（#50）。
         let merged = state(
             vec![a.clone(), r.clone()],
-            vec![work(1, Some((10, PrState::Merged)))],
+            vec![work(1, Some((10, PrState::Merged))), work(2, None)],
         );
         assert!(ids(&merged).is_empty(), "Done に入るまで待つ");
         a.column = Column::Done;
         let free = state(
             vec![a, r.clone()],
-            vec![work(1, Some((10, PrState::Merged)))],
+            vec![work(1, Some((10, PrState::Merged))), work(2, None)],
         );
         assert_eq!(ids(&free), ["r"]);
         let issue = GitHubItem::new(repo(), IssueNumber(2));

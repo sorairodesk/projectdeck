@@ -662,7 +662,7 @@ pub(crate) fn review(
             .map(|number| format!("#{number}"))
             .collect();
         warnings.push(format!(
-            "refactor と lane: のラベルが付いた開いた Issue（{}）は、作業できるようになると自動で始まる",
+            "refactor と lane: のラベルが付いた開いた Issue（{}）は、Todo にすると自動で始まる",
             numbers.join("、")
         ));
     }
