@@ -490,6 +490,12 @@ impl Service {
         self.bot.gate.running()
     }
 
+    /// `by` が始める作業のことを、判断待ちで聞いてよいか。利用者が始めたものは、bot の停止中でも聞く。`inner` を
+    /// 取ったあとに見る（停止も `inner` の内側でフェンスを閉じるので、停止が先なら1件も開かない）。
+    pub(crate) fn may_ask_for(&self, by: StartedBy) -> bool {
+        by == StartedBy::Manual || self.bot_running()
+    }
+
     /// 今の稼働世代。旧世代の起点は新規確定できない。
     pub fn bot_generation(&self) -> u64 {
         self.bot.generation.load(Ordering::SeqCst)

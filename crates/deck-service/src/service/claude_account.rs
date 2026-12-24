@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use deck_agent::{
-    ClaudeAccount, LimitSeen, LimitSignal, LoginCheck, LoginState, RateLimit, RemoteHost,
+    ClaudeAccount, LimitSeen, LimitSignal, LoginCheck, LoginState, RateLimit, RemoteHost, StartedBy,
 };
 use deck_api::*;
 use deck_store::{StoreError, StoredState};
@@ -524,9 +524,10 @@ impl Service {
         targets: &[BindingTarget],
         remote: Option<&RemoteHost>,
         recorded: &RecordedAccount,
+        by: StartedBy,
     ) -> Result<Option<ClaudeAccount>, ApiError> {
         let name = match recorded {
-            RecordedAccount::Unknown => return self.project_account_for(role, targets, remote),
+            RecordedAccount::Unknown => return self.project_account_for(role, targets, remote, by),
             // 既定のログインで起こしたセッションは、企画のアカウントが後で変わっても既定のログインで。
             RecordedAccount::DefaultLogin => return Ok(None),
             RecordedAccount::Named(name) => name.as_str(),
@@ -552,7 +553,7 @@ impl Service {
             .as_ref()
             .is_some_and(|project| set.account_name(project).as_deref() == Some(name))
         {
-            return self.project_account_for(role, targets, remote);
+            return self.project_account_for(role, targets, remote, by);
         }
         let host = remote.map_or_else(|| self.devices.service_host().clone(), |r| r.host.clone());
         let account = match set.accounts.for_account(name, &host) {
@@ -579,21 +580,22 @@ impl Service {
     /// 新しく始める作業セッションのアカウント。作業用だけ。紐づけ先（最初のもの）の企画にアカウントを決めて
     /// いればそれで（[`Self::project_account_for`]）、決めていなければ順番（`order`）の中で今使える先頭で
     /// （[`Self::ordered_account`]、#683）。どちらもなければ `None`（今までどおり）。`model` は始めるモデルで、
-    /// 順番で見る枠（Opus だけ、など）を決める。
+    /// 順番で見る枠（Opus だけ、など）を決める。`by` は始める側（[`Self::ask_account`]）。
     pub(super) fn work_account(
         &self,
         role: SessionRole,
         targets: &[BindingTarget],
         remote: Option<&RemoteHost>,
         model: &str,
+        by: StartedBy,
     ) -> Result<Option<ClaudeAccount>, ApiError> {
         let Some((set, project)) = self.account_project(role, targets)? else {
             return Ok(None);
         };
         if set.order_for(&project).is_empty() {
-            self.fixed_account(set, &project, remote)
+            self.fixed_account(set, &project, remote, by)
         } else {
-            self.ordered_account(set, &project, remote, model)
+            self.ordered_account(set, &project, remote, model, by)
         }
     }
 
@@ -623,6 +625,7 @@ impl Service {
         project: &ProjectId,
         remote: Option<&RemoteHost>,
         model: &str,
+        by: StartedBy,
     ) -> Result<Option<ClaudeAccount>, ApiError> {
         let host = remote.map_or_else(|| self.devices.service_host().clone(), |r| r.host.clone());
         let now = self.clock.now();
@@ -665,7 +668,7 @@ impl Service {
             }
         }
         if let Some(refusal) = &asked
-            && let Err(error) = self.ask_account(project, refusal)
+            && let Err(error) = self.ask_account(project, refusal, by)
         {
             eprintln!(
                 "deck-service: 企画 {} のアカウントを使えない判断待ちを出せない: {error}",
@@ -868,9 +871,10 @@ impl Service {
         role: SessionRole,
         targets: &[BindingTarget],
         remote: Option<&RemoteHost>,
+        by: StartedBy,
     ) -> Result<Option<ClaudeAccount>, ApiError> {
         match self.account_project(role, targets)? {
-            Some((set, project)) => self.fixed_account(set, &project, remote),
+            Some((set, project)) => self.fixed_account(set, &project, remote, by),
             None => Ok(None),
         }
     }
@@ -881,6 +885,7 @@ impl Service {
         set: &AccountsUse,
         project: &ProjectId,
         remote: Option<&RemoteHost>,
+        by: StartedBy,
     ) -> Result<Option<ClaudeAccount>, ApiError> {
         let Some(name) = set.account_name(project) else {
             return Ok(None);
@@ -889,7 +894,7 @@ impl Service {
         match self.named_state(set, &name, &host, remote) {
             Ok(account) => Ok(Some(account)),
             Err(refusal) => {
-                if let Err(error) = self.ask_account(project, &refusal) {
+                if let Err(error) = self.ask_account(project, &refusal, by) {
                     eprintln!(
                         "deck-service: 企画 {} のアカウントを使えない判断待ちを出せない: {error}",
                         project.0
@@ -1017,8 +1022,14 @@ impl Service {
 
     /// 使えないアカウントの判断待ちを1つ出す。同じ企画・アカウント・端末・理由で開いていれば重ねない。
     /// 理由が変われば前のものを差し替える。同じ理由のものを利用者が閉じたあと、一度も使えると
-    /// 確かめていなければ出さない（開始はそのまま断る）。
-    fn ask_account(&self, project: &ProjectId, refusal: &Refusal) -> Result<(), StoreError> {
+    /// 確かめていなければ出さない（開始はそのまま断る）。bot が起こすとき（`by`）に bot が停止していれば出さず、
+    /// 再開したあとの回に任せる。
+    fn ask_account(
+        &self,
+        project: &ProjectId,
+        refusal: &Refusal,
+        by: StartedBy,
+    ) -> Result<(), StoreError> {
         let head = ask_head(project);
         let key = ask_key(project, refusal);
         let now = self.clock.now();
@@ -1026,6 +1037,9 @@ impl Service {
             return Ok(());
         }
         let mut inner = lock(&self.inner);
+        if !self.may_ask_for(by) {
+            return Ok(());
+        }
         let open: Vec<AttentionId> = inner
             .store
             .state()?
@@ -1234,5 +1248,43 @@ impl Service {
             self.record(&mut inner, now, attention_timeout::superseded(id, now))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::board_sync::tests::harness;
+    use super::*;
+
+    /// 起こそうとしている間に bot が停止したら、bot の分は判断待ちを開かない。利用者の分は開く（#877）。
+    #[test]
+    fn a_paused_bot_opens_no_account_ask_but_the_user_still_does() {
+        let h = harness();
+        let service = &h.service;
+        let host = service.devices.service_host().clone();
+        let refusal = Refusal {
+            account: "a".into(),
+            check: check_key(&host, ""),
+            host,
+            refused: Refused {
+                reason: "ない".into(),
+                how: CHOOSE_HOW.into(),
+                brief: "ない",
+            },
+            in_order: false,
+        };
+        let project = ProjectId("deck".into());
+        let asks = |by| {
+            service.ask_account(&project, &refusal, by).unwrap();
+            lock(&service.inner)
+                .store
+                .state()
+                .unwrap()
+                .open_attention
+                .len()
+        };
+        service.bot_test_pause_now();
+        assert_eq!(asks(StartedBy::Bot), 0);
+        assert_eq!(asks(StartedBy::Manual), 1);
     }
 }
