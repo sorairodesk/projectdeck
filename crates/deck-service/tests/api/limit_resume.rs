@@ -3,11 +3,13 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use axum::extract::ConnectInfo;
 use deck_agent::{
     BackgroundTask, LimitSeen, LimitSignal, LoginState, PauseKind, PauseStop, PauseView, RateLimit,
     RateLimitKind,
 };
-use deck_service::ClaudeAccounts;
+use deck_api::{LIMIT_RESUME_SCREEN, SCHEDULES_SCREEN, SCREEN_HEADER, TOKEN_COOKIE};
+use deck_service::{ApiToken, ClaudeAccounts, ClientAddr, TailscaleIdentity};
 use serde_json::{Value, json};
 
 use crate::common::*;
@@ -1190,4 +1192,69 @@ async fn a_broken_record_does_not_stop_the_deck() {
 fn stops_file(dir: &Path) -> Value {
     let path = dir.join("limit-stops.json");
     std::fs::read_to_string(path).map_or(Value::Null, |text| serde_json::from_str(&text).unwrap())
+}
+
+/// 全体の設定を変えられるのは、画面を開いている人だけ。会話ごとの「続けない」は減らす側なので、トークンでも
+/// できる（#1711）。トークンのない Deck は、ほかの試験の [`switch`] で見ている。
+#[tokio::test]
+async fn only_a_person_at_the_screen_switches_the_setting() {
+    const HOST: &str = "127.0.0.1:18767";
+    const ALICE: &str = "alice@example.com";
+    let (h, _app, id) = stopped().await;
+    let token = "0123456789abcdef".repeat(4);
+    h.service
+        .enable_api_token(ApiToken::new(&token).unwrap())
+        .unwrap();
+    h.service
+        .enable_tailscale_identity(TailscaleIdentity::new(&[ALICE.into()], false))
+        .unwrap();
+    let send = async |path: &str, headers: Vec<(&'static str, String)>, body: Value| {
+        let mut request = Request::post(path)
+            .header(header::HOST, HOST)
+            .header(header::CONTENT_TYPE, "application/json");
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let mut request = request.body(Body::from(body.to_string())).unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(ClientAddr::relayed(
+                "127.0.0.1:40000".parse().unwrap(),
+                "127.0.0.1:50000".parse().unwrap(),
+            )));
+        h.raw(request).await
+    };
+    let bearer = ("authorization", format!("Bearer {token}"));
+    let cookie = ("cookie", format!("{TOKEN_COOKIE}={token}"));
+    let tailscale = ("tailscale-user-login", ALICE.to_owned());
+    let mark = (SCREEN_HEADER, LIMIT_RESUME_SCREEN.to_owned());
+    let origin = ("origin", format!("http://{HOST}"));
+
+    for person in [&cookie, &tailscale] {
+        for enabled in [true, false] {
+            let headers = vec![person.clone(), mark.clone(), origin.clone()];
+            let body = json!({ "enabled": enabled });
+            let shown: LimitResumeList = read(send(LIMIT_RESUME_PATH, headers, body).await).await;
+            assert_eq!(shown.enabled, enabled);
+        }
+    }
+    let other = (SCREEN_HEADER, SCHEDULES_SCREEN.to_owned());
+    for headers in [
+        vec![bearer.clone()],
+        vec![bearer.clone(), mark.clone(), origin.clone()],
+        vec![cookie.clone()],
+        vec![tailscale.clone()],
+        vec![tailscale.clone(), mark.clone()],
+        vec![tailscale.clone(), origin.clone()],
+        vec![tailscale.clone(), other, origin.clone()],
+    ] {
+        let sent = send(LIMIT_RESUME_PATH, headers, json!({ "enabled": true })).await;
+        error(sent, ApiErrorKind::Forbidden).await;
+    }
+    assert!(!h.service.limit_resumes().unwrap().enabled);
+
+    let body = json!({ "session": id.0 });
+    let left: LimitResumeList =
+        read(send(LIMIT_RESUME_CANCEL_PATH, vec![bearer], body).await).await;
+    assert!(left.stops.is_empty());
 }

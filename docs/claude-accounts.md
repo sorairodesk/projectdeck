@@ -160,7 +160,7 @@ Deck が起こしたセッション（作業・会話用・bot）で Claude の�
 - **再起動しても**、忘れず、二重に送りません。送る前に「頼む」と書き、書けなければ送りません。書いてから送り終えるまでにサービスが落ちたら、届いたか分からないので、送り直さずに bot か全体の流れに知らせます。送り終えて返事を待つ間に落ちたときも、続いていないことがあるので知らせます。
 - **版の切り替えで止めた作業**（[release-switch.md](release-switch.md)）とは分けています。ターンの途中で一時停止したものは、更新のあとに続きを頼みます。枠切れで止まって待つ会話は、更新のあとも枠が戻るまで待ち、更新で失った裏の作業の知らせも、その1通に添えます。
 
-API は `GET /v2/limit-resume`（一覧と設定）、`POST /v2/limit-resume`（`{"enabled": false}`）、`POST /v2/limit-resume/cancel`（`{"session": "…"}`）です。どちらのファイルも、知らない前の版に戻すと、続けないだけになります。
+API は `GET /v2/limit-resume`（一覧と設定）、`POST /v2/limit-resume`（`{"enabled": false}`）、`POST /v2/limit-resume/cancel`（`{"session": "…"}`）です。全体の設定を変えられるのは、Deck の画面を開いている人だけです（印は `X-Deck-Screen: limit-resume`。[security.md](security.md#使用量に響く設定を変えられる相手)）。どちらのファイルも、知らない前の版に戻すと、続けないだけになります。
 
 ## Deck が読む場所
 
