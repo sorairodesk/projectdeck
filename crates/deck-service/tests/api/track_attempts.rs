@@ -420,6 +420,7 @@ async fn waiting_messages_and_automatic_starts_are_held_until_the_user_resumes()
     );
     h.service.start_ready_tracks().unwrap();
     assert_eq!(h.launched().len(), calls + 1);
+    assert_eq!(told(&h, "進むもの: 自動で始める作業。"), 1);
 }
 
 #[tokio::test]
@@ -597,4 +598,155 @@ async fn neither_the_gateway_nor_a_deadline_moves_a_stopped_track() {
     assert!(!failed, "{text}");
     h.advance(120);
     assert!(!still(h.state().await, "q-1"));
+}
+
+/// bot に届いた文のうち、`text` を含むもの。
+fn told(h: &Harness, text: &str) -> usize {
+    let dots = h.service.coordinators().unwrap().coordinators;
+    let dot = dots.into_iter().find(|d| d.id.0 == DOT).unwrap();
+    let dot = dot.session.unwrap();
+    h.owned_state(&dot, SessionState::Idle, SessionRole::Coordinator);
+    h.service.tick_coordinators();
+    let sent = h.sent_to(&dot);
+    sent.iter().filter(|sent| sent.contains(text)).count()
+}
+
+/// bot が作業中の会話に送ってためた発言を残して、3回の失敗で止めたところ。
+async fn stopped_with_a_waiting_message() -> (Harness, SessionId, AttentionId) {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let worker = start(&h, &app).await;
+    fail(&h, &worker);
+    fail(&h, &worker);
+    h.owned_state(&worker, SessionState::Working, SessionRole::Work);
+    let send = serde_json::json!({ "session": worker, "text": "bot の続き" });
+    assert_eq!(written(&app, "send_to_session", send).await["queued"], true);
+    fail(&h, &worker);
+    let ask = stops(&h).await.remove(0).id;
+    (h, worker, ask)
+}
+
+/// 再開すると頼まなくても進むものがあれば、bot には始め直すよう頼まない（同じ作業が2つ動かないように）。
+#[tokio::test]
+async fn the_bot_is_not_asked_to_start_what_deck_continues() {
+    let (h, worker, ask) = stopped_with_a_waiting_message().await;
+    let answered = answer(&h, &ask, choice(0), "resume").await;
+    assert_eq!(answered.status(), StatusCode::OK);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(
+        told(&h, &format!("進むもの: 作業のセッション（ID {worker}）。")),
+        1
+    );
+    assert_eq!(told(&h, "send_to_session で続けてください"), 0);
+    assert_eq!(h.sent_to(&worker).len(), 1, "{:?}", h.sent_to(&worker));
+
+    // 利用者が送って、もう動き出しているときも同じ。
+    let (h, _, worker, ask) = stopped().await;
+    h.owned_state(&worker, SessionState::Working, SessionRole::Work);
+    let answered = answer(&h, &ask, choice(0), "resume").await;
+    assert_eq!(answered.status(), StatusCode::OK);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(
+        told(&h, &format!("進むもの: 作業のセッション（ID {worker}）。")),
+        1
+    );
+
+    // どれもなければ、bot に頼む。作業でない会話は数えない。
+    let (h, _, _, ask) = stopped().await;
+    let request = StartSessionRequest {
+        target: BindingTarget::Work(work_ref(1)),
+        ..start_request(SessionRole::Chat, "chat")
+    };
+    let chat: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    h.owned_state(&chat.session.id, SessionState::Working, SessionRole::Chat);
+    let answered = answer(&h, &ask, choice(0), "resume").await;
+    assert_eq!(answered.status(), StatusCode::OK);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(told(&h, "send_to_session で続けてください"), 1);
+}
+
+/// 利用者が `target` の作業を画面から始める。
+async fn start_by_hand(h: &Harness, target: BindingTarget) {
+    let request = StartSessionRequest {
+        target,
+        ..start_request(SessionRole::Work, "by-hand")
+    };
+    let _: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+}
+
+/// 画面から新しく始めたら、前の会話に bot が送ってためた発言は渡さない。利用者の発言は渡す。同じ Track でも、別の
+/// Issue の作業なら取り消さない。
+#[tokio::test]
+async fn a_start_from_the_screen_cancels_what_the_bot_left_for_the_old_conversation() {
+    for issue in [0, 1, 3] {
+        let (h, worker, _) = stopped_with_a_waiting_message().await;
+        if issue == 3 {
+            let path = format!("/v2/tracks/{}/links", track_id(&h, 1).await);
+            let link = link_request(TrackItem::Issue(item(3)), "link");
+            let _: Track = read(h.post(&path, &link).await).await;
+            h.works
+                .lock()
+                .unwrap()
+                .works
+                .push(work_summary(3, Column::Todo));
+            h.service.poll_works().unwrap();
+        }
+        let target = match issue {
+            // Issue に紐づけずに、Track の作業として始める。
+            0 => BindingTarget::Track(TrackId(track_id(&h, 1).await)),
+            _ => BindingTarget::Work(work_ref(issue)),
+        };
+        start_by_hand(&h, target).await;
+        assert_eq!(count(&h), 0);
+        h.service.tick_coordinators();
+        let kept = usize::from(issue == 3);
+        assert_eq!(h.sent_to(&worker).len(), kept, "#{issue}");
+        assert_eq!(told(&h, "発言 1 件は"), 1 - kept, "#{issue}");
+    }
+}
+
+/// 再起動で途中のまま止まった会話の続きも、画面から新しく始めたら頼まず、そのことを会話に残す。再開を選んだら
+/// Deck が頼み、bot には重ねて頼まないよう知らせる。
+#[tokio::test]
+async fn a_start_from_the_screen_cancels_the_continuation_after_a_restart() {
+    for resume in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = {
+            let h = harness_in_data_dir(dir.path());
+            let app = set_up_dot(&h, "1").await;
+            let worker = start(&h, &app).await;
+            for _ in 0..3 {
+                fail(&h, &worker);
+            }
+            let sessions = h.service.snapshot().unwrap().sessions;
+            let mut session = sessions.into_iter().find(|s| s.id == worker).unwrap();
+            session.state = SessionState::Working;
+            session.role = Some(SessionRole::Work);
+            session.cwd = Some(dir.path().to_string_lossy().into_owned());
+            h.emit(vec![DeckEvent::SessionUpdated(session)]);
+            h.runtime.0.lock().unwrap().silent_start = true;
+            h.service.shutdown();
+            worker
+        };
+        let h = harness_in_data_dir(dir.path());
+        let _ = set_up_dot(&h, "2").await;
+        h.service.tick_coordinators();
+        assert!(h.sent_to(&worker).is_empty(), "止めている間");
+        if resume {
+            let ask = stops(&h).await.remove(0).id;
+            let answered = answer(&h, &ask, choice(0), "resume").await;
+            assert_eq!(answered.status(), StatusCode::OK);
+            h.service.start_ready_tracks().unwrap();
+            let going = format!("進むもの: 作業のセッション（ID {worker}）。");
+            assert_eq!(told(&h, &going), 1);
+            assert_eq!(h.sent_to(&worker).len(), 1, "{:?}", h.sent_to(&worker));
+            continue;
+        }
+        start_by_hand(&h, BindingTarget::Work(work_ref(1))).await;
+        h.service.tick_coordinators();
+        h.service.tick_coordinators();
+        assert!(h.sent_to(&worker).is_empty(), "{:?}", h.sent_to(&worker));
+        let sessions = h.state().await.sessions;
+        let old = sessions.into_iter().find(|s| s.id == worker).unwrap();
+        assert_eq!(old.restart_handling.unwrap().action, RestartAction::Left);
+    }
 }

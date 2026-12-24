@@ -37,7 +37,7 @@ fn conflicted_before_the_queue() -> Harness {
 }
 
 /// PR 1 を待たせる。`by_body` なら本文の `前: #2`、そうでなければ前の Track。
-fn wait_for_another(h: &Harness, by_body: bool) {
+pub(super) fn wait_for_another(h: &Harness, by_body: bool) {
     if by_body {
         h.open_pr(2);
         set_pr(h, 2, |pr| pr.state = PrState::Draft);
@@ -49,7 +49,7 @@ fn wait_for_another(h: &Harness, by_body: bool) {
     }
 }
 
-fn stop_waiting(h: &Harness, by_body: bool) {
+pub(super) fn stop_waiting(h: &Harness, by_body: bool) {
     if by_body {
         set_pr(h, 2, |pr| pr.state = PrState::Merged);
     } else {
@@ -360,7 +360,7 @@ fn a_pr_the_user_removed_and_reopened_stays_out() {
 }
 
 /// PR 1 を、利用者がカードから外す。
-fn remove(h: &Harness) {
+pub(super) fn remove(h: &Harness) {
     let request = MergeQueueEntryRequest {
         idempotency_key: h.key(),
     };
@@ -678,7 +678,7 @@ fn letting_a_held_pr_go_keeps_the_refusals() {
 
 /// 定期の処理と止まりの見張りを、5分おきに `minutes` 分回す。最後に開いている、独立レビューの止まりの判断待ちの文を
 /// 返す。
-fn watch(h: &Harness, minutes: i64) -> Option<String> {
+pub(super) fn watch(h: &Harness, minutes: i64) -> Option<String> {
     for _ in 0..minutes / 5 {
         // `tick` が30秒進める。
         h.wait(270);
@@ -794,7 +794,7 @@ fn other_ways_a_pr_stays_stopped_are_told_to_the_user() {
     h.body(1, "直した");
     let told = watch(&h, 70).unwrap();
     assert!(told.contains("順番を待っている"), "{told}");
-    // キューに入れたすぐあとに、merge 先を変えて戻した。利用者がカードから外したときは知らせない。
+    // キューに入れたすぐあとに、merge 先を変えて戻し、Deck が読まない PR に変わった。利用者がカードから外したときは知らせない。
     for by_user in [false, true] {
         let h = opened_with_auto_merge(Read::NotYet);
         h.tick();
@@ -802,16 +802,14 @@ fn other_ways_a_pr_stays_stopped_are_told_to_the_user() {
         h.tick();
         assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
         match by_user {
-            true => {
-                remove(&h);
-                h.external.lock().unwrap().insert(1);
-            }
+            true => remove(&h),
             false => {
                 set_pr(&h, 1, |pr| pr.base = "main".into());
                 h.tick();
                 set_pr(&h, 1, |pr| pr.base = "develop".into());
             }
         }
+        h.external.lock().unwrap().insert(1);
         let told = watch(&h, 70);
         assert_eq!(told.is_none(), by_user, "{told:?}");
     }

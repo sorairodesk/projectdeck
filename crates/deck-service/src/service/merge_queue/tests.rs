@@ -968,6 +968,7 @@ fn an_external_pr_is_neither_reviewed_nor_enqueued_automatically() {
         });
         h.open_pr(1);
         h.open_pr(2);
+        set_pr(&h, 1, |pr| pr.auto_merge = true);
         h.external.lock().unwrap().insert(2);
         h.tick();
         assert_eq!(h.writes(), ["label #1 queue"], "review: {review}");
@@ -1024,6 +1025,9 @@ fn reviews_in_parallel_before_ci_and_the_bot_enqueues_what_passed() {
     h.open_pr(1);
     h.open_pr(2);
     h.open_pr(3);
+    for number in [1, 3] {
+        set_pr(&h, number, |pr| pr.auto_merge = true);
+    }
     h.reviewer.reject(2, "テストを消している。戻せば通る。");
     h.tick();
     // CI を待たずに3件とも読む。
@@ -1404,7 +1408,7 @@ fn the_review_and_the_judgment_run_outside_the_queue_tick() {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert_eq!(h.writes(), ["label #1 queue"]);
+    assert_eq!(h.writes(), ["label #1 merge:held", "label #1 queue"]);
     assert_eq!(h.reviewer.requests().len(), 1);
 }
 
@@ -2364,7 +2368,7 @@ fn a_protected_repo_gets_no_review_writes_while_running() {
     h.service.bot_test_clear_exclusions();
     h.tick();
     assert_eq!(h.reviewer.requests().len(), 1);
-    assert_eq!(h.writes(), ["label #1 queue"]);
+    assert_eq!(h.writes(), ["label #1 merge:held", "label #1 queue"]);
 }
 
 #[test]
@@ -2512,6 +2516,7 @@ fn a_pause_right_after_ready_goes_no_further_than_the_ledgered_ready() {
 fn a_pause_just_before_auto_add_puts_no_label_and_makes_no_entry() {
     let h = reviewing(false);
     h.open_pr(1);
+    h.label(1, &["merge:held"]);
     h.service.bot_test_pause_at("before_auto_add");
     h.tick();
     assert_fenced_and_idle(&h, 1);
@@ -2525,6 +2530,8 @@ mod bot_send;
 mod close;
 /// 定期の処理の書き込みと外部発行台帳（#773）。
 mod ledger;
+/// 件と自動マージが食い違ったまま残る PR（#901）。
+mod left_behind;
 /// 引き戻しのあとの、まれな重なり（#901）。
 mod leftovers;
 /// 停止中と保護中の自動レビュー（#773）。

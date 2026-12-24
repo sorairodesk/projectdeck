@@ -2,8 +2,8 @@ use deck_api::ProjectId;
 use serde_json::json;
 
 use super::*;
-use crate::CommandOutput;
 use crate::testing::FakeRunner;
+use crate::{CommandOutput, ProjectConfig};
 
 fn board() -> GitHubBoard {
     GitHubBoard {
