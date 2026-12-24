@@ -388,6 +388,8 @@ store_readable_by() { # <版> <保存先>
 
 # 戻す先が保存先を読めないので切り替えなかったときの終わり方（deckctl auto が見分ける）。
 EXIT_UNREADABLE=3
+# 待っている間に、ほかの deckctl が版を替えていたので、切り替えなかったときの終了コード。
+EXIT_MOVED=4
 refuse_unreadable() { # <文>
     printf 'deckctl: %s\n' "$1" >&2
     printf 'deckctl: 読めない間の決まりと直し方は docs/release-switch.md の「前の版が保存先を読めないとき」\n' >&2
@@ -399,6 +401,9 @@ active_field() {
     [ -f "$file" ] || return 0
     python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2]) or "")' "$file" "$1"
 }
+
+# 今の版と、それに切り替えた時刻。待っている間に、ほかの deckctl（手の rollback など）が版を替えたかを見分ける。
+active_id() { printf '%s %s' "$(active_field version)" "$(active_field switched_at)"; }
 
 active_target() { # <名前>  今の版の中継先（host:port）。PROXY の行を送る中継先（proxy_targets）も見る
     python3 -I -c 'import json,sys; a=json.load(open(sys.argv[1])); n=sys.argv[2]; print((a.get("targets") or {}).get(n) or (a.get("proxy_targets") or {}).get(n) or "")' \
@@ -768,7 +773,9 @@ cmd_switch() {
     data="$(config_field "$source" data_dir)"
     db="$data/deck.sqlite3"
     [ "$running" = "$version" ] || check_store "$version" "$running" "$db"
-    local drained=0
+    local drained=0 from
+    # deckctl auto が呼ぶときは、auto が見た版から替わっていないかを見る。
+    from="${DECK_SWITCH_FROM:-$(active_id)}"
     if [ "$drain" = 1 ] && [ -n "$running" ] && [ "$running" != "$version" ] && auto_drain_supported; then
         local pause="" minutes status=0
         minutes="$(pause_minutes)" || exit 1
@@ -787,13 +794,23 @@ cmd_switch() {
         case "$status" in
             0) drain_record switch ;;
             1) die "今の版をドレインに入れられないので切り替えない（割り込んでよければ --no-drain）" ;;
+            3) ;; # 下で、ロックを取ってから断る
+            4)
+                if [ "$force" = 1 ]; then
+                    drain_record switch
+                    say "途中で bot が停止された。--force なので切り替える（止めた作業は、bot を再開すると次の版が続ける）"
+                else
+                    drain_record postpone
+                    drain_release
+                    die "途中で bot が停止されたので、切り替えをやめた（切り替えると、止めた手動の作業が、bot を再開するまで続かない）。もう1度打つと、ターンの終わりを待って切り替える"
+                fi
+                ;;
             *)
                 if [ "$force" = 1 ]; then
                     drain_record interrupt
-                    local unstarted
-                    unstarted="$(drain_number "$DRAIN_LAST" unstarted)"
-                    [ "$unstarted" = 0 ] ||
-                        say "まだ始まっていない会話が $unstarted 個ある。その最初の指示は消えるので、切り替えたあとに送り直す"
+                    local note
+                    note="$(drain_unstarted_note)"
+                    [ -z "$note" ] || say "$note"
                     say "上限の $minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。--force なので割り込んで切り替える（次の版が同じ会話を続ける）"
                 else
                     drain_record postpone
@@ -809,6 +826,11 @@ cmd_switch() {
         flock -w 900 9 || die "ほかの deckctl が切り替えかバックアップをしているので切り替えない"
     else
         take_lock
+    fi
+    # 待っている間に、手の rollback などで版が替わっていれば、上書きしない。
+    if [ "$(active_id)" != "$from" ]; then
+        say "待っている間に、ほかの deckctl が版を替えた（今は $(active_field version)）ので、切り替えない" >&2
+        exit "$EXIT_MOVED"
     fi
     current="$(active_field version)"
     [ "$current" = "$version" ] && { say "もう $version で動いている"; return 0; }
@@ -1166,17 +1188,41 @@ except Exception:
     print("unknown")' "$1"
 }
 
-# 上限に届いたとき、残った操作に割り込んでよいか。まだ始まっていない会話があるとき、途中で一時停止できなくなった
-# とき（bot を停止した）、様子を読めないときは、割り込まない。
-drain_interruptible() { # <様子>
+# 上限に届いたとき、残った操作に割り込めないわけ。割り込んでよければ、何も出さない。
+drain_hold_reason() { # <様子>
     python3 -I -c '
 import json, sys
 try:
     status = json.loads(sys.argv[1])
-    ok = status["can_pause"] is True and type(status["blocking"]) is int and int(status["unstarted"]) == 0
+    if status["can_pause"] is not True:
+        print("bot が停止されたか、一時停止できなくなった")
+    elif type(status["blocking"]) is not int:
+        raise ValueError
+    elif int(status["unstarted"]) != 0:
+        print("まだ始まっていない会話がある")
 except Exception:
-    ok = False
-sys.exit(not ok)' "$1"
+    print("ドレインの様子を読めない")' "$1"
+}
+
+# 割り込んで切り替えるときに、まだ始まっていない会話について知らせる文。なければ何も出さない。数を持たない古い版
+# では分からないので、何も言わない。枠のために止めた会話の発言は保存先に残るので、「消えた」とは言い切らない。
+drain_unstarted_note() {
+    local status="$DRAIN_LAST"
+    if [ -z "$DRAIN_PAUSE" ]; then status="$(drain_status)"; fi
+    python3 -I -c '
+import json, sys
+try:
+    status = json.loads(sys.argv[1])
+    if "blocking" not in status:
+        sys.exit()
+    count = int(status["unstarted"])
+except Exception:
+    if sys.argv[2] or sys.argv[1]:
+        print("まだ始まっていない会話があるかは読めなかった。切り替えたあと、始めたばかりの会話に最初の指示が届いているかを見る")
+    sys.exit()
+if count:
+    print(f"まだ始まっていない会話が {count} 個ある。切り替えたあと、最初の指示が届いているかを見て、届いていなければ送り直す")' \
+        "$status" "$DRAIN_PAUSE"
 }
 
 # ドレインの様子の、数の欄（読めなければ 0）。
@@ -1232,7 +1278,9 @@ PY
 # 作業を操作の切れ目で一時停止し、まだ止まっていない数が0になるのを待つ（切り替えたあとの版が続きを頼む。見送れば、
 # 今の版が頼む）。
 #   0: 作業中のターンがない（終わった）。1: ドレインに入れない。2: 上限を過ぎても作業中がある。
-# 入ったドレインは、このスクリプトを抜けるとき（EXIT）に解く。2 のときはドレインに入ったまま返すので、
+#   3: 待っている間に、ほかの deckctl が版を替えた（ドレインは前の版と一緒に終わっている）。
+#   4: 作業は止まったが、途中で bot が停止された。切り替えると、止めた手動の作業を次の版が起こせない。
+# 入ったドレインは、このスクリプトを抜けるとき（EXIT）に解く。2 と 4 のときはドレインに入ったまま返すので、
 # 呼んだ側が切り替える（前の版と一緒にドレインも終わる）か、drain_release で解く。
 # 最後に見た作業中の数を DRAIN_BUSY に、入る前の数を DRAIN_FIRST に、最後の様子（JSON）を DRAIN_LAST に残す。
 DRAIN_BUSY=""
@@ -1245,7 +1293,8 @@ DRAIN_PAUSED_SECS=0
 drain_until_quiet() { # <上限の分> [pause]
     local minutes="$1" poll="${DECK_AUTO_DRAIN_POLL:-10}" waited_from=$SECONDS until checked paused=0
     # 上限の1分の長さ。試験だけが短くする。
-    local minute="${DECK_DRAIN_MINUTE_SECS:-60}"
+    local minute="${DECK_DRAIN_MINUTE_SECS:-60}" from
+    from="$(active_id)"
     DRAIN_PAUSE="${2:-}"
     [[ "$poll" =~ ^[1-9][0-9]*$ ]] || die "DECK_AUTO_DRAIN_POLL は 1 以上の整数にする: $poll"
     DRAIN_BUSY="$(auto_busy_sessions)"
@@ -1267,6 +1316,11 @@ drain_until_quiet() { # <上限の分> [pause]
     checked=$SECONDS
     while ((SECONDS < until)); do
         sleep "$poll"
+        if [ "$(active_id)" != "$from" ]; then
+            DRAIN_STARTED=""
+            trap - EXIT
+            return 3
+        fi
         if [ -n "$DRAIN_PAUSE" ]; then
             DRAIN_LAST="$(drain_status)"
             DRAIN_BUSY="$(drain_blocking "$DRAIN_LAST")"
@@ -1278,6 +1332,9 @@ drain_until_quiet() { # <上限の分> [pause]
             DRAIN_BUSY="$(auto_busy_sessions)"
         fi
         DRAIN_WAITED=$((SECONDS - waited_from))
+        if [ "$DRAIN_BUSY" = 0 ] && [ "$paused" != 0 ] && [ -n "$(drain_hold_reason "$DRAIN_LAST")" ]; then
+            return 4
+        fi
         if [ "$DRAIN_BUSY" = 0 ]; then
             say "作業中のターンが終わったか、一時停止した（$DRAIN_WAITED 秒待った）"
             return 0
@@ -1374,6 +1431,8 @@ cmd_auto() {
 
     current="$(active_field version)"
     [ -n "$current" ] || die "今の版がない（$DECK_HOME/active.json）。最初の版は手で入れる"
+    local from
+    from="$(active_id)"
     current_commit="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("commit") or "")' \
         "$(release_dir "$current")/release.json" 2>/dev/null || true)"
 
@@ -1476,10 +1535,9 @@ cmd_auto() {
         [ -n "$since" ] || since="$started"
         # 同じ版のまま、一時停止の上限に続けて届いた回数。切り替わったあと（手で切り替えたときも）と、間のあいた
         # 古い記録は数えない。main が進んで切り替える先が替わっても、数え続ける。
-        local timeouts=0 at hold=0 running
-        running="$current $(active_field switched_at)"
+        local timeouts=0 at hold=""
         at="$(auto_state pause_at)"
-        if [ "$(auto_state pause_version)" = "$running" ] && [ -n "$at" ] &&
+        if [ "$(auto_state pause_version)" = "$from" ] && [ -n "$at" ] &&
             ((started - at <= (cooldown + drain_minutes) * 60 + 1800)); then
             timeouts="$(auto_state pause_timeouts)"
             timeouts="${timeouts:-0}"
@@ -1491,9 +1549,14 @@ cmd_auto() {
                 return 0
                 ;;
             1)
+                # 返事が遅いだけで、版はドレインに入っていたことがある。続けて試すと、作業を止めては解くのを繰り返す。
                 auto_record "$commit" busy "ドレインに入れない" "tries=$((tries - 1))" \
-                    "busy_since=$since" "postponed_at=${postponed:-}"
-                say "今の版をドレインに入れられないので、$short への切り替えを次の回に回す"
+                    "busy_since=$since" "postponed_at=$(date +%s)"
+                say "今の版をドレインに入れられないので、$short への切り替えを見送り、$cooldown 分あとにまた試す"
+                return 1
+                ;;
+            3)
+                auto_moved
                 return 1
                 ;;
         esac
@@ -1501,9 +1564,8 @@ cmd_auto() {
         if [ -n "$pause" ]; then
             # 始まっていない会話の最初の指示は、割り込むと消える。bot の停止中は、割り込んだ作業を次の版が起こせない。
             # どちらも割り込まず、回数にも数えない。
-            if ! drain_interruptible "$DRAIN_LAST"; then
-                hold=1
-            else
+            hold="$(drain_hold_reason "$DRAIN_LAST")"
+            if [ -z "$hold" ]; then
                 timeouts=$((timeouts + 1))
                 if [ "$on_timeout" != interrupt ] && ((pause_tries > 0 && timeouts >= pause_tries)); then
                     drain_record interrupt
@@ -1512,27 +1574,32 @@ cmd_auto() {
                 fi
             fi
         fi
-        if [ "$on_timeout" = interrupt ] && ((hold == 0)); then
+        local note
+        if [ "$on_timeout" = interrupt ] && [ -z "$hold" ]; then
             drain_record interrupt
-            say "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。割り込んで切り替える（次の版が同じ会話を続ける）"
+            note="$(drain_unstarted_note)"
+            say "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。割り込んで切り替える（次の版が同じ会話を続ける）${note:+。$note}"
             return 0
         fi
         if ((now - since >= hours * 3600)); then
             drain_record interrupt
+            note="$(drain_unstarted_note)"
             say "作業中のセッション（$DRAIN_BUSY）が $hours 時間を過ぎても終わらない。割り込んで切り替える（次の版が同じ会話を続ける）"
-            auto_notify "作業を割り込んで切り替えます" "main の $short へ、$hours 時間待っても作業中のセッションがあるので割り込んで切り替える。次の版が同じ会話を続ける。"
+            auto_notify "作業を割り込んで切り替えます" "main の $short へ、$hours 時間待っても作業中のセッションがあるので割り込んで切り替える。次の版が同じ会話を続ける。$note"
             return 0
         fi
         drain_record postpone
         drain_release
         # 数えていない見送りでは、前の回の時刻のまま残す（間があけば、古い回数として使われなくなる）。
         local counted=()
-        if [ -n "$pause" ] && ((hold == 0)); then
-            counted=("pause_timeouts=$timeouts" "pause_at=$now" "pause_version=$running")
+        if [ -n "$pause" ] && [ -z "$hold" ]; then
+            counted=("pause_timeouts=$timeouts" "pause_at=$now" "pause_version=$from")
         fi
-        auto_record "$commit" busy "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）" \
+        local what="上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）"
+        [ "$status" != 4 ] || what="作業を止めている間に bot が停止された"
+        auto_record "$commit" busy "$what${hold:+。割り込む回数には数えない（$hold）}" \
             "busy_since=$since" "postponed_at=$now" "tries=$((tries - 1))" ${counted[@]+"${counted[@]}"}
-        say "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。$short への切り替えを見送り、$cooldown 分あとにまたドレインする（待ち始めから $hours 時間を過ぎたら割り込む）"
+        say "$what${hold:+。割り込む回数には数えない（$hold）}。$short への切り替えを見送り、$cooldown 分あとにまたドレインする（待ち始めから $hours 時間を過ぎたら割り込む）"
         return 1
     }
 
@@ -1555,6 +1622,13 @@ cmd_auto() {
         auto_record "$commit" "$3" "$1: $2" "version=$version" "tries=$tries"
         auto_notify "自動の切り替えを止めました" "$current のまま。main の $short を「$1」で止めた: $2。記録: $log。直した commit が main に入れば、また自動で試す（同じ commit は deckctl auto --retry）。"
         exit 1
+    }
+    # 待っている間に、手の rollback などで版が替わった。人が選んだ版を上書きしないよう、この commit には続けない。
+    auto_moved() {
+        local now
+        now="$(active_field version)"
+        auto_record "$commit" blocked "待っている間に、手で $current から $now に替わった" "version=$version" "tries=$tries"
+        auto_notify "自動の切り替えをやめました" "待っている間に、手で $current から $now に替わったので、main の $short へは切り替えない。次の commit が main に入れば、また自動で試す（同じ commit は deckctl auto --retry）。"
     }
     say "main の $short を版 $version にする（今は $current）"
     if [ ! -e "$rel" ]; then
@@ -1589,7 +1663,14 @@ cmd_auto() {
         flock -w 900 "$DECK_HOME/.lock" true 9>&- 8>&- || { say "切り替えのロックが空かないので次に回す"; return 0; }
     fi
     # ドレインはここまでに済ませた（switch で二度待たない）。
-    if ! DECK_DETACHED=1 "$0" switch --no-drain "$version" >>"$log" 2>&1 9>&- 8>&-; then
+    local switched=0
+    DECK_DETACHED=1 DECK_SWITCH_FROM="$from" "$0" switch --no-drain "$version" >>"$log" 2>&1 9>&- 8>&- || switched=$?
+    if [ "$switched" = "$EXIT_MOVED" ]; then
+        trap - EXIT
+        auto_moved
+        return 0
+    fi
+    if [ "$switched" != 0 ]; then
         if ! auto_entry_answers "$(active_field version)" "$HEALTH_SECS" >>"$log" 2>&1; then
             auto_record "$commit" failed "切り替えに失敗し、本番が答えない" "version=$version" "tries=$tries"
             auto_notify "本番が答えていません" "$version への切り替えに失敗し、入口が答えない。手で見てください（deckctl status、記録: $log）"
