@@ -60,8 +60,6 @@ rustix = { version = "1", features = ["fs", "process", "termios"] }
 pty-process = { version = "0.5.4", features = ["async"] }
 
 [dev-dependencies]
-# 端末（#170）の WebSocket が、本物の入口を通してもつながることを確かめる。
-deck-entry = { path = "../deck-entry" }
 http-body-util = "0.1"
 # 判断の説明パック（#246）の試験で保存した行（パック・原因・登録）を直接数えるのと、保存の途中で失敗する形
 # （トリガー）を SQLite に仕込む試験に使う（deck-store の試験と同じ版・設定）。

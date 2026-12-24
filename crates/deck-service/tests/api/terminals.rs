@@ -9,6 +9,7 @@ use std::path::Path;
 use axum::extract::ConnectInfo;
 use deck_service::{ApiToken, ClientAddr, ClientAddressListener, TailscaleIdentity};
 use futures_util::{SinkExt, StreamExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
@@ -1008,20 +1009,30 @@ async fn a_screen_that_answers_stays_connected() {
     answering.abort();
 }
 
-/// 本物の入口（deck-entry）を通してもつながる。端末の出力に圧縮は掛けない。
+/// 入口（deck-entry）と同じ中継を通してもつながる：初めに PROXY の行を送り、あとは中を見ずに流す。端末の
+/// 出力に圧縮は掛けない。
+///
+/// deck-entry の crate は使わない。使うと、入口だけを変えたときにも、この crate の試験が全部動く
+/// （`.github/scripts/ci_scope.py`）。
 #[tokio::test]
-async fn it_works_through_the_entry_without_compression() {
+async fn it_works_behind_the_entry_without_compression() {
     let deck = deck().await;
     let api = deck.listen().await;
-    let active = deck.data.path().join("active.json");
-    std::fs::write(
-        &active,
-        format!(r#"{{"version":"v1","targets":{{}},"proxy_targets":{{"api":"{api}"}}}}"#),
-    )
-    .unwrap();
     let entry = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = entry.local_addr().unwrap();
-    tokio::spawn(deck_entry::serve(entry, "api".into(), active, LONG));
+    tokio::spawn(async move {
+        let (mut client, peer) = entry.accept().await.unwrap();
+        let mut upstream = TcpStream::connect(api).await.unwrap();
+        let line = format!(
+            "PROXY TCP4 {} {} {} {}\r\n",
+            peer.ip(),
+            addr.ip(),
+            peer.port(),
+            addr.port()
+        );
+        upstream.write_all(line.as_bytes()).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    });
 
     let id = deck.opened(By::Cookie).await.id;
     let origin = format!("http://{addr}");

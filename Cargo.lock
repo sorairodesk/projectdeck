@@ -825,7 +825,6 @@ dependencies = [
  "brotli",
  "deck-agent",
  "deck-api",
- "deck-entry",
  "deck-sources",
  "deck-store",
  "flate2",
