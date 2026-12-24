@@ -171,7 +171,7 @@ pub fn parse(hash: &str) -> Page {
             ))
         })(),
         ["threads", thread] => decode(thread).map(|id| Page::Thread(ThreadId(id))),
-        ["sessions", session] | ["sessions", session, APP_PART] => {
+        ["sessions", session] | ["sessions", session, APP_PART | TERMINAL_PART] => {
             decode(session).map(|id| Page::Session(SessionId(id)))
         }
         ["reading"] => Some(Page::Reading),
@@ -244,6 +244,19 @@ pub fn session_app_href(session: &SessionId) -> String {
 /// `location.hash` が、`session` の画面を「アプリを見る」で開くものか。
 pub fn opens_app(hash: &str, session: &SessionId) -> bool {
     hash == session_app_href(session)
+}
+
+/// セッションの画面を「ターミナル」（#170）で開く `href` の終わり。
+const TERMINAL_PART: &str = "terminal";
+
+/// セッションの画面を「ターミナル」で開く `href`（[`session_app_href`] と同じ形）。
+pub fn session_terminal_href(session: &SessionId) -> String {
+    format!("{}/{TERMINAL_PART}", session_href(session))
+}
+
+/// `location.hash` が、`session` の画面を「ターミナル」で開くものか。
+pub fn opens_terminal(hash: &str, session: &SessionId) -> bool {
+    hash == session_terminal_href(session)
 }
 
 /// `location.hash` が、`session` の画面のものか（初めに出すものは問わない）。
@@ -408,6 +421,10 @@ mod tests {
             &SessionId("s".into())
         ));
         assert!(!opens_app("#/projects/app", &session));
+        let terminal = session_terminal_href(&session);
+        assert!(opens_terminal(&terminal, &session) && is_session(&terminal, &session));
+        assert!(!opens_app(&terminal, &session));
+        assert!(!opens_terminal(&session_app_href(&session), &session));
         assert!(is_session(&session_app_href(&session), &session));
         assert!(!is_session("", &session));
     }

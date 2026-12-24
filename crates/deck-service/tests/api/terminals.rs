@@ -925,6 +925,10 @@ async fn is_cut(deck: &Deck, stuck: &mut Screen) {
         let resize = TerminalClientMessage::Resize { cols: 80, rows: 24 };
         let text = serde_json::to_string(&resize).unwrap();
         let _ = stuck.socket.send(Message::Text(text.into())).await;
+        // 同じ位置の返事は、受け取りが進んだことにならない。
+        let position = stuck.position;
+        let text = serde_json::to_string(&TerminalClientMessage::Ack { position }).unwrap();
+        let _ = stuck.socket.send(Message::Text(text.into())).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
