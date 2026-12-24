@@ -6,10 +6,15 @@
 //!
 //! 監督（終了の観測、強制終了、空の確認、回収）は、このスレッドを待たない。子が死ねば書き込みは `EPIPE` で戻り、
 //! スレッドは自分で終わる。
+//!
+//! 頼み方は2つある。Claude は書き終わるまで待つ（[`InputThread::new`]）。Codex は待たずに積む
+//! （[`InputThread::queued`]。#90 設計 v2.9l 2章）：セッションの状態を変えたロックの中で積むので、状態を変えた順と
+//! 書く順が同じになる。積めないか書けなければ、後ろの行を全部捨てて、持ち主に回収を頼む。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,6 +22,9 @@ use crate::{AgentError, CliInput};
 
 /// 1回の書き込み（続けて渡す発言は合計）を待つ上限。
 pub const WRITE_LIMIT: Duration = Duration::from_secs(5);
+
+/// 待たずに積む口で、書かずに溜めておける行の数。超えたら、相手はもう読んでいない。
+const QUEUE_LIMIT: usize = 256;
 
 const POLL: Duration = Duration::from_millis(5);
 
@@ -38,6 +46,8 @@ struct Job {
 pub(crate) struct InputThread {
     jobs: Mutex<Option<SyncSender<Job>>>,
     unknown: Arc<AtomicBool>,
+    /// 待たずに積む口。あるときは `jobs` は空。
+    queue: Option<Arc<Queue>>,
 }
 
 impl InputThread {
@@ -58,7 +68,82 @@ impl InputThread {
         Self {
             jobs: Mutex::new(Some(jobs)),
             unknown,
+            queue: None,
         }
+    }
+
+    /// 待たずに積む口。1行に `limit` より長くかかったら、相手はもう読んでいないとみなす。
+    pub(crate) fn queued(input: Box<dyn CliInput>, limit: Duration) -> Self {
+        let unknown = Arc::new(AtomicBool::new(false));
+        let queue = Arc::new(Queue {
+            state: Mutex::new(QueueState::default()),
+            changed: Condvar::new(),
+            unknown: Arc::clone(&unknown),
+        });
+        let (writer, watcher) = (Arc::clone(&queue), Arc::clone(&queue));
+        thread::spawn(move || writer.write_all(input));
+        thread::spawn(move || watcher.watch(limit));
+        Self {
+            jobs: Mutex::new(None),
+            unknown,
+            queue: Some(queue),
+        }
+    }
+
+    /// 待たずに積む口か。
+    pub(crate) fn is_queued(&self) -> bool {
+        self.queue.is_some()
+    }
+
+    /// 積めない・書けない・`limit` を過ぎた、のどれかが起きたら1回だけ呼ぶ。`act` は、積む側のロックの中から
+    /// 呼ばれることがあるので、待たない。
+    pub(crate) fn on_broken(&self, act: impl FnOnce() + Send + 'static) {
+        let Some(queue) = &self.queue else { return };
+        let mut state = queue.state();
+        match state.phase {
+            Phase::Open => state.on_broken = Some(Box::new(act)),
+            Phase::Broken => {
+                drop(state);
+                act();
+            }
+            Phase::Closing | Phase::Ended => {}
+        }
+    }
+
+    /// 待たずに積む口なら、行を続けて積んで空を返す。待つ口なら、そのまま返す（呼ぶ側が [`Self::write`] で書く）。
+    /// 閉じたあとの行は捨てる。
+    pub(crate) fn enqueue(&self, lines: Vec<String>) -> Vec<String> {
+        let Some(queue) = &self.queue else {
+            return lines;
+        };
+        queue.push(lines.into_iter().map(|line| Queued {
+            reports: false,
+            run: Box::new(move |input| input.write_line(&line).is_ok()),
+        }));
+        Vec::new()
+    }
+
+    /// 1行を書く仕事を、待たずに積む。`run` は、書けなかったら `false` を返す。結果は `run` が頼んだ側へ伝えるので、
+    /// これが書けなかったときは、[`Self::on_broken`] を呼ばない（回収は頼んだ側が始める）。
+    pub(crate) fn enqueue_reporting(
+        &self,
+        run: impl FnOnce(&mut dyn CliInput) -> bool + Send + 'static,
+    ) {
+        if let Some(queue) = &self.queue {
+            queue.push(std::iter::once(Queued {
+                reports: true,
+                run: Box::new(run),
+            }));
+        }
+    }
+
+    /// 書けない理由。書けるなら `None`。
+    pub(crate) fn refusal(&self) -> Option<AgentError> {
+        if self.unknown() {
+            return Some(AgentError::InputStuck);
+        }
+        let queue = self.queue.as_ref()?;
+        (queue.state().phase != Phase::Open).then(closed)
     }
 
     /// 前の書き込みが届いたか分からないままか。`true` になったら戻らない。
@@ -89,7 +174,7 @@ impl InputThread {
     /// `work` を書き込みのスレッドで行い、結果を受け取る。`work` の間に、ほかの書き込みは入らない。`limit` を
     /// 過ぎたら待つのをやめる：始まっていなければ行わず（[`AgentError::InputStuck`]）、始まっていれば届いたか
     /// 分からない（[`AgentError::DeliveryUnknown`]）。
-    pub(crate) fn submit<T: Send + 'static>(
+    fn submit<T: Send + 'static>(
         &self,
         limit: Duration,
         work: impl FnOnce(&mut dyn CliInput) -> T + Send + 'static,
@@ -100,7 +185,7 @@ impl InputThread {
         let deadline = Instant::now() + limit;
         let jobs = self.jobs().clone();
         let Some(jobs) = jobs else {
-            return Err(AgentError::Io("stdin は閉じている".into()));
+            return Err(closed());
         };
         let progress = Arc::new(AtomicU8::new(WAITING));
         let (done, result) = mpsc::sync_channel(1);
@@ -120,7 +205,7 @@ impl InputThread {
                 // 前の書き込みが終わらない。これはまだ渡していない。
                 TrySendError::Full(_) => return Err(AgentError::InputStuck),
                 TrySendError::Disconnected(_) => {
-                    return Err(AgentError::Io("stdin は閉じている".into()));
+                    return Err(closed());
                 }
             }
         }
@@ -142,10 +227,178 @@ impl InputThread {
     /// 書き終えたら標準入力を閉じるように頼む。待たない。
     pub(crate) fn close(&self) {
         self.jobs().take();
+        if let Some(queue) = &self.queue {
+            let mut state = queue.state();
+            state.released = true;
+            if state.phase == Phase::Open {
+                state.phase = Phase::Closing;
+            }
+            queue.changed.notify_all();
+        }
     }
 
-    fn jobs(&self) -> std::sync::MutexGuard<'_, Option<SyncSender<Job>>> {
+    /// 積んだ行を捨てて、標準入力を閉じるように頼む。待たない。待つ口では [`Self::close`] と同じ。
+    pub(crate) fn abandon(&self) {
+        self.close();
+        if let Some(queue) = &self.queue {
+            drop(queue.end(Phase::Ended));
+        }
+    }
+
+    fn jobs(&self) -> MutexGuard<'_, Option<SyncSender<Job>>> {
         self.jobs.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl Drop for InputThread {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn closed() -> AgentError {
+    AgentError::Io("stdin は閉じている".into())
+}
+
+/// 積んだ1行。
+struct Queued {
+    /// 結果を、頼んだ側へ自分で伝える。
+    reports: bool,
+    run: Write,
+}
+
+/// 1行を書く。書けなかったら `false`。
+type Write = Box<dyn FnOnce(&mut dyn CliInput) -> bool + Send>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Phase {
+    #[default]
+    Open,
+    /// 積んだ行を書き終えたら閉じる。
+    Closing,
+    /// もう書かない。捨てたか、書き終えて閉じた。
+    Ended,
+    /// 届いたか分からない行がある。もう書かない。
+    Broken,
+}
+
+#[derive(Default)]
+struct QueueState {
+    waiting: VecDeque<Queued>,
+    /// 書いている行：書き始めた時刻と、[`Queued::reports`]。
+    writing: Option<(Instant, bool)>,
+    phase: Phase,
+    /// 標準入力を閉じてよい。
+    released: bool,
+    on_broken: Option<Box<dyn FnOnce() + Send>>,
+}
+
+struct Queue {
+    state: Mutex<QueueState>,
+    changed: Condvar,
+    unknown: Arc<AtomicBool>,
+}
+
+impl Queue {
+    fn state(&self) -> MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn wait<'a>(&self, state: MutexGuard<'a, QueueState>) -> MutexGuard<'a, QueueState> {
+        self.changed.wait(state).unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn push(&self, lines: impl Iterator<Item = Queued>) {
+        let mut state = self.state();
+        if state.phase != Phase::Open {
+            return;
+        }
+        state.waiting.extend(lines);
+        let full = state.waiting.len() > QUEUE_LIMIT;
+        self.changed.notify_all();
+        drop(state);
+        if full {
+            self.break_off(false);
+        }
+    }
+
+    /// もう書かない。溜まった行と [`QueueState::on_broken`] を捨てる（返す）。先に終わっていれば何もしない。
+    fn end(&self, phase: Phase) -> Option<Box<dyn FnOnce() + Send>> {
+        let mut state = self.state();
+        if matches!(state.phase, Phase::Ended | Phase::Broken) {
+            return None;
+        }
+        state.phase = phase;
+        if phase == Phase::Broken {
+            self.unknown.store(true, Ordering::SeqCst);
+        }
+        let dropped = std::mem::take(&mut state.waiting);
+        let act = state.on_broken.take();
+        self.changed.notify_all();
+        // 行を捨てると、結果を待つ側が起きる。どちらもロックを放してから捨てる。
+        drop(state);
+        drop(dropped);
+        act
+    }
+
+    /// 書けなくなった。`reports`：書けなかった行の結果は、頼んだ側が受け取る。
+    fn break_off(&self, reports: bool) {
+        if let Some(act) = self.end(Phase::Broken)
+            && !reports
+        {
+            act();
+        }
+    }
+
+    /// 書き込みのスレッド。`input` を持つのはここだけで、終わると標準入力が閉じる。
+    fn write_all(&self, mut input: Box<dyn CliInput>) {
+        loop {
+            let mut state = self.state();
+            while state.waiting.is_empty() && state.phase == Phase::Open {
+                state = self.wait(state);
+            }
+            let Some(line) = state.waiting.pop_front() else {
+                // 書けなくなっても、回収する側が閉じるまでは閉じない（閉じると子が自分で終わり、回収を始めたのか、
+                // 先に終わっていたのかが分からなくなる）。
+                while !state.released {
+                    state = self.wait(state);
+                }
+                drop(state);
+                drop(self.end(Phase::Ended));
+                return;
+            };
+            state.writing = Some((Instant::now(), line.reports));
+            self.changed.notify_all();
+            drop(state);
+            let written = (line.run)(&mut *input);
+            self.state().writing = None;
+            if !written {
+                self.break_off(line.reports);
+            }
+        }
+    }
+
+    /// 見張りのスレッド。書き込みが戻らないのは、書き込みのスレッド自身には分からない。
+    fn watch(&self, limit: Duration) {
+        let mut state = self.state();
+        while matches!(state.phase, Phase::Open | Phase::Closing) {
+            let Some((started, reports)) = state.writing else {
+                state = self.wait(state);
+                continue;
+            };
+            let left = limit.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                drop(state);
+                self.break_off(reports);
+                return;
+            }
+            // 途中で起きても、次の行に移っていれば、その行の時刻で見直す。
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
     }
 }
 
@@ -227,7 +480,85 @@ mod tests {
         assert_eq!(written.iter().collect::<Vec<_>>(), ["a", "c"]);
         assert_eq!(
             input.write(lines(&["d"]), Duration::from_secs(1)),
-            Err(AgentError::Io("stdin は閉じている".into()))
+            Err(closed())
         );
+    }
+
+    /// 書けない行の後ろは1行も書かず、持ち主に1回だけ知らせる。標準入力は、持ち主が捨てるまで閉じない。
+    #[test]
+    fn a_queued_line_that_fails_drops_the_rest_and_reports_once() {
+        for reports in [false, true] {
+            let (go, gate) = channel::<()>();
+            let (written, lines) = channel();
+            let input = InputThread::queued(Box::new(Gated(gate, written)), WRITE_LIMIT);
+            let (broken, told) = channel();
+            input.on_broken(move || broken.send(()).unwrap());
+            input.enqueue(self::lines(&["a"]));
+            if reports {
+                input.enqueue_reporting(|_| false);
+            } else {
+                input.enqueue_reporting(|_| true);
+            }
+            input.enqueue(self::lines(&["b", "c", "d"]));
+            go.send(()).unwrap();
+            assert_eq!(lines.recv().unwrap(), "a");
+            drop(go); // 以後は書けない。
+            // 結果を自分で伝える行なら、知らせずに捨てる。
+            let calls = told.iter().count();
+            assert_eq!(calls, usize::from(!reports));
+            assert!(input.unknown());
+            assert_eq!(input.refusal(), Some(AgentError::InputStuck));
+            assert_eq!(
+                lines.recv_timeout(Duration::from_millis(30)),
+                Err(mpsc::RecvTimeoutError::Timeout),
+                "まだ閉じない"
+            );
+            input.abandon();
+            assert_eq!(lines.iter().count(), 0);
+        }
+    }
+
+    /// 戻らない書き込みは、上限で諦める。閉じる途中でも同じ。
+    #[test]
+    fn a_queued_line_that_never_returns_is_given_up() {
+        for closing in [false, true] {
+            let (_go, gate) = channel::<()>();
+            let (written, _lines) = channel();
+            let input =
+                InputThread::queued(Box::new(Gated(gate, written)), Duration::from_millis(30));
+            let (broken, told) = channel();
+            input.on_broken(move || broken.send(()).unwrap());
+            input.enqueue(self::lines(&["a"]));
+            if closing {
+                input.close();
+            }
+            told.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(input.unknown());
+        }
+    }
+
+    /// 閉じると、積んだ行を書き終えてから標準入力を閉じる。捨てると、書かずに閉じる。閉じたあとの行は捨てる。
+    #[test]
+    fn closing_writes_what_is_queued_and_abandoning_does_not() {
+        for (abandon, want) in [(false, vec!["a", "b"]), (true, vec!["a"])] {
+            let (go, gate) = channel::<()>();
+            let (written, lines) = channel();
+            let input = InputThread::queued(Box::new(Gated(gate, written)), WRITE_LIMIT);
+            input.enqueue(self::lines(&["a", "b"]));
+            // 1行目を書き始めるまで待つ。
+            thread::sleep(Duration::from_millis(50));
+            if abandon {
+                input.abandon();
+            } else {
+                input.close();
+            }
+            input.enqueue(self::lines(&["late"]));
+            assert_eq!(input.refusal(), Some(closed()));
+            for _ in 0..3 {
+                let _ = go.send(());
+            }
+            assert_eq!(lines.iter().collect::<Vec<_>>(), want);
+            assert!(!input.unknown());
+        }
     }
 }

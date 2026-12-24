@@ -49,6 +49,19 @@ fn interrupts(h: &Harness) -> usize {
     h.world().count_method("turn/interrupt")
 }
 
+/// 中断がちょうど1件出る（積むだけなので、書き終わるのを待つ）。
+fn one_interrupt(h: &Harness) {
+    h.world().settle("turn/interrupt");
+    assert_eq!(interrupts(h), 1);
+}
+
+/// 中断を出さずに回収した。標準入力が閉じたあとは、もう何も書かれない。
+fn no_interrupt(h: &Harness) {
+    let world = h.world();
+    wait("回収", || world.closes.load(Ordering::SeqCst) == 1);
+    assert_eq!(interrupts(h), 0, "破損し得る stdio に中断 RPC を足さない");
+}
+
 // ---- 結果表 A1〜A6（人回答側）--------------------------------------------------------------
 
 #[test]
@@ -85,7 +98,7 @@ fn a2_deadline_at_assembly_interrupts_the_original_turn_once() {
     );
     let world = h.world();
     assert!(world.decisions().is_empty(), "accept も decline も0件");
-    assert_eq!(interrupts(&h), 1);
+    one_interrupt(&h);
     // 人の許可は確定記録として残る（Expired ではない）。判断待ちは閉じる。
     h.wait_until("解決", |h| !h.resolved().is_empty());
     assert!(h.resolved()[0].resolution.is_none());
@@ -150,7 +163,7 @@ fn recovery_variants_for_not_sent_rows() {
         .answer_approval(h.answer(&id, &fp, ApprovalChoice::AllowOnce))
         .unwrap();
     assert_eq!(out.recovery, R::Reaping);
-    assert_eq!(interrupts(&h), 0);
+    no_interrupt(&h);
     let w = h.world();
     wait("回収", || w.closes.load(Ordering::SeqCst) == 1);
 
@@ -188,7 +201,7 @@ fn a3_deadline_at_writer() {
         answer_outcome(D::NotSent, C::DeadlineAtWriter, R::InterruptRequested)
     );
     assert!(h.world().decisions().is_empty(), "フレーム0");
-    assert_eq!(interrupts(&h), 1);
+    one_interrupt(&h);
 }
 
 #[test]
@@ -230,7 +243,7 @@ fn a4_writer_rejected_for_generation_scope_and_zero_byte_failure() {
         out,
         answer_outcome(D::NotSent, C::WriterRejected, R::Reaping)
     );
-    assert_eq!(interrupts(&h), 0);
+    no_interrupt(&h);
     let w = h.world();
     wait("回収", || w.closes.load(Ordering::SeqCst) == 1);
 }
@@ -249,7 +262,7 @@ fn a5_cancel_unrepresentable_interrupts_without_an_approval_frame() {
             "{choice:?}"
         );
         assert!(h.world().decisions().is_empty(), "返信の組立て・書込み0");
-        assert_eq!(interrupts(&h), 1);
+        one_interrupt(&h);
         // 取消が確定として保存され、巻戻し成功は表示しない（人の拒否として閉じる）。
         h.wait_until("解決", |h| !h.resolved().is_empty());
         assert!(matches!(
@@ -288,7 +301,7 @@ fn a6_delivery_uncertain_never_sends_an_interrupt_rpc() {
             answer_outcome(D::Unknown, C::DeliveryUncertain, R::Reaping),
             "{fault:?}"
         );
-        assert_eq!(interrupts(&h), 0, "破損し得る stdio に中断 RPC を足さない");
+        no_interrupt(&h);
         let w = h.world();
         wait("回収", || w.closes.load(Ordering::SeqCst) == 1);
         // 人のAllowは確定のまま。送達は不明。
@@ -373,7 +386,7 @@ fn expiry_rows_writer_rejected_zero_byte_uncertain_and_unrepresentable() {
             R::Reaping
         )
     );
-    assert_eq!(interrupts(&h), 0);
+    no_interrupt(&h);
 
     // delivery_uncertain
     let (mut h, id, fp) = card_with(Opts::default(), None);
@@ -383,7 +396,7 @@ fn expiry_rows_writer_rejected_zero_byte_uncertain_and_unrepresentable() {
         out,
         expiry_outcome(XP::Decline, D::Unknown, XC::DeliveryUncertain, R::Reaping)
     );
-    assert_eq!(interrupts(&h), 0);
+    no_interrupt(&h);
 
     // decline_unrepresentable は Ok の中断計画（Err ではない）。
     let (mut h, id, fp) = card_with(Opts::default(), Some(json!(["accept"])));
@@ -638,14 +651,15 @@ fn duplicate_after_assembly_deadline_consumed_the_id() {
         .unwrap();
     assert_eq!(first.cause, C::DeadlineAtAssembly);
     let w = h.world();
-    let interrupts_before = interrupts(&h);
+    one_interrupt(&h);
     assert_dup(
         h.runtime
             .answer_approval(h.answer(&id, &fp, ApprovalChoice::AllowOnce))
             .unwrap_err(),
     );
     assert_dup_expiry(h.runtime.expire_approval(h.expiry(&id, &fp)).unwrap_err());
-    assert_eq!(interrupts(&h), interrupts_before);
+    std::thread::sleep(Duration::from_millis(50));
+    one_interrupt(&h);
     assert!(w.decisions().is_empty());
 }
 
@@ -764,7 +778,7 @@ fn session_level_duplicates_before_the_writer_consume_exactly_once_in_every_dire
     // 人回答が先着（writer 待機中）：後着の人回答・期限処理は既消費。消費は1、後着の副作用は0。
     let (mut s, id, fp) = direct_session(CodexFaults::default());
     let plan = s.answer_approval(&ans(&id, &fp, 1), now).unwrap();
-    assert!(matches!(&plan, ApprovalAnswerPlan::Reply { output, .. } if output.replies.len() == 1));
+    assert!(matches!(&plan, ApprovalAnswerPlan::Reply { output, .. } if output.replies.is_empty()));
     assert_eq!(s.consumed_stamps(), 1);
     assert_eq!(
         s.answer_approval(&ans(&id, &fp, 1), now).unwrap_err(),
@@ -779,7 +793,7 @@ fn session_level_duplicates_before_the_writer_consume_exactly_once_in_every_dire
     // 期限処理が先着：後着の期限処理・人回答は既消費。
     let (mut s, id, fp) = direct_session(CodexFaults::default());
     let plan = s.expire_approval(&exp(&id, &fp, 1), now).unwrap();
-    assert!(matches!(&plan, ExpiryPlan::Decline { output, .. } if output.replies.len() == 1));
+    assert!(matches!(&plan, ExpiryPlan::Decline { output, .. } if output.replies.is_empty()));
     assert_eq!(s.consumed_stamps(), 1);
     assert_eq!(
         s.expire_approval(&exp(&id, &fp, 1), now).unwrap_err(),

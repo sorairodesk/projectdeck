@@ -115,11 +115,21 @@ pub struct World {
     pub kills: Arc<AtomicUsize>,
     pub closes: Arc<AtomicUsize>,
     pub fault: Arc<Mutex<Option<Fault>>>,
+    /// この文字列を含む行を、消すまで読まない（書き込みが戻らない）。
+    pub unread: Arc<Mutex<Option<&'static str>>>,
+    /// 読まないので止まっている書き込みがある。
+    pub blocked: Arc<AtomicBool>,
+    /// 反応（応答と通知）まで済ませた行の数。
+    pub reacted: Arc<AtomicUsize>,
+    /// 標準出力に流した行の数と、読む側が次の行を求めた回数。求めた回数のほうが多ければ、流した行は処理し終えている。
+    pushed: Arc<AtomicUsize>,
+    asked: Arc<AtomicUsize>,
 }
 
 impl World {
     pub fn push(&self, line: impl ToString) {
         if let Some(tx) = self.stdout.lock().unwrap().as_ref() {
+            self.pushed.fetch_add(1, Ordering::SeqCst);
             let _ = tx.send(line.to_string());
         }
     }
@@ -217,13 +227,25 @@ impl World {
         self.methods().iter().filter(|m| *m == method).count()
     }
 
+    /// `method` の行を受けて反応し、その反応を実行側が処理し終えるまで待つ。
+    pub fn settle(&self, method: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.count_method(method) == 0
+            || self.reacted.load(Ordering::SeqCst) < self.total_frames()
+            || self.asked.load(Ordering::SeqCst) <= self.pushed.load(Ordering::SeqCst)
+        {
+            assert!(Instant::now() < deadline, "待ちきれなかった: {method}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     pub fn total_frames(&self) -> usize {
         self.sent().len()
     }
 }
 
 pub struct Writer(World);
-pub struct Reader(Receiver<String>);
+pub struct Reader(Receiver<String>, World);
 /// 標準入力。捨てると閉じる。
 struct Input(World);
 
@@ -236,12 +258,22 @@ impl Drop for Input {
 
 impl CliInput for Input {
     fn write_line(&mut self, line: &str) -> Result<(), AgentError> {
+        let unread = || {
+            let unread = *self.0.unread.lock().unwrap();
+            unread.is_some_and(|text| line.contains(text)) && !self.0.gone.load(Ordering::SeqCst)
+        };
+        while unread() {
+            self.0.blocked.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.0.blocked.store(false, Ordering::SeqCst);
         if self.0.gone.load(Ordering::SeqCst) {
             return Err(AgentError::Exited { code: None });
         }
         let frame: Value = serde_json::from_str(line).unwrap();
         self.0.frames.lock().unwrap().push(frame.clone());
         self.0.react(&frame);
+        self.0.reacted.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -295,6 +327,7 @@ impl CliWriter for Writer {
 
 impl CliReader for Reader {
     fn read_line(&mut self) -> Result<Option<String>, AgentError> {
+        self.1.asked.fetch_add(1, Ordering::SeqCst);
         Ok(self.0.recv().ok())
     }
 }
@@ -354,12 +387,17 @@ impl CliLauncher for Launcher {
             kills: Arc::default(),
             closes: Arc::default(),
             fault: Arc::default(),
+            unread: Arc::default(),
+            blocked: Arc::default(),
+            reacted: Arc::default(),
+            pushed: Arc::default(),
+            asked: Arc::default(),
         };
         self.worlds.lock().unwrap().push(world.clone());
         Ok(CliChild {
             pid: 4242,
-            stdin: Writer(world),
-            stdout: Reader(rx),
+            stdin: Writer(world.clone()),
+            stdout: Reader(rx, world),
         })
     }
 }
@@ -501,6 +539,7 @@ pub struct Opts {
     pub faults: CodexFaults,
     pub prompt: Option<&'static str>,
     pub interrupt_timeout: Duration,
+    pub write_limit: Duration,
 }
 
 impl Default for Opts {
@@ -511,6 +550,7 @@ impl Default for Opts {
             faults: CodexFaults::default(),
             prompt: Some("go"),
             interrupt_timeout: Duration::from_millis(150),
+            write_limit: deck_agent::WRITE_LIMIT,
         }
     }
 }
@@ -552,6 +592,7 @@ pub fn runtime_for(
         .with_close_grace(Duration::from_millis(100))
         .with_init_timeouts(Duration::from_millis(400), Duration::from_millis(400))
         .with_interrupt_timeout(opts.interrupt_timeout)
+        .with_write_limit(opts.write_limit)
         .with_clock(move || ts(clock_for_runtime.load(Ordering::SeqCst)))
         .with_pre_writer_hook(
             move |generation: &Mutex<Option<LaunchGeneration>>,
@@ -563,7 +604,7 @@ pub fn runtime_for(
                     let mut generation = generation.lock().unwrap();
                     *generation = generation.map(|now| LaunchGeneration(now.0 + 1));
                 }
-                Hook::RevokeScope(id) => session.revoke_scope(&id),
+                Hook::RevokeScope(id) => session.revoke_send(&id),
                 Hook::Line(line) => {
                     let _ = session.line(&line, ts(T0));
                 }
@@ -579,6 +620,11 @@ impl Harness {
         let mut runtime = runtime_for(&launcher, &clock, &hook, &opts);
         let started = runtime.start(spec(opts.prompt))?;
         let generation = runtime.generation(&started.id).expect("起動世代");
+        if opts.prompt.is_some() {
+            // 最初の発言は積むだけなので、相手がターンを始めるまで待つ。試験が流す行が、その前に届かないようにする。
+            let world = launcher.worlds.lock().unwrap().last().unwrap().clone();
+            world.settle("turn/start");
+        }
         Ok(Self {
             runtime,
             launcher,

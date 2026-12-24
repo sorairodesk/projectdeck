@@ -1008,7 +1008,9 @@ fn corrupt_required_frame_stops_the_child_and_expires_pending() {
     let world = h.world();
     world.push("{ this is not json");
     h.wait_until("失敗", |h| h.last_state() == Some(SessionState::Failed));
-    assert_eq!(world.kills.load(Ordering::SeqCst), 1, "子を止める");
+    h.wait_until("子を止める", |_| {
+        world.kills.load(Ordering::SeqCst) == 1
+    });
     assert!(world.decisions().is_empty());
 }
 
