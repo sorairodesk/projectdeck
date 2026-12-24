@@ -45,6 +45,12 @@ const BATCH: usize = 15;
 /// AI に渡す本文・コメント1つの長さの上限（文字数）と、コメントの数の上限（新しい方から）。
 const BODY_CHARS: usize = 2000;
 const COMMENT_CHARS: usize = 600;
+/// 要相談への答えのコメントの頭と、AI に渡す長さの上限（文字数）。答えの後ろに書いた条件を落とさないよう、
+/// 問いと答えの全部が入る長さにする。
+const ANSWER_HEAD: &str = "要相談への答え（利用者が Deck で記入）";
+const ANSWER_CHARS: usize = IDEA_ANSWER_MAX_CHARS + 600;
+/// 新しい方から [`COMMENTS`] 件の外にあっても渡す、要相談への答えの数の上限。
+const ANSWERS: usize = 3;
 const COMMENTS: usize = 5;
 /// 重なりを見るために渡す、ほかの Idea と作業の題の数の上限。
 const OTHERS: usize = 300;
@@ -441,12 +447,16 @@ impl Service {
         others: &[String],
     ) -> Result<(), String> {
         let judging = self.idea_judging.get().ok_or("判定役がない")?;
-        let answered: HashSet<TrackId> = lock(&self.idea_judgments)
+        // もう付いている答え。Issue に書いたコメントと同じ文で持つ。
+        let answered: HashMap<TrackId, String> = lock(&self.idea_judgments)
             .kept
             .judgments
             .iter()
-            .filter(|r| r.answer.is_some())
-            .map(|r| r.track.clone())
+            .filter_map(|r| {
+                let answer = r.answer.as_ref()?;
+                let asked = r.judgment.asked().unwrap_or_default();
+                Some((r.track.clone(), answer_comment(asked, &answer.text)))
+            })
             .collect();
         let titles: Vec<(TrackId, String)> = targets
             .iter()
@@ -472,17 +482,19 @@ impl Service {
             let fingerprint = fingerprint(&target.title, &read, true);
             let base = self::fingerprint(&target.title, &read, false);
             // 前に読んだ利用者の答えが範囲の外に押し出されたかもしれないときは、コメントの違いだけでは読み
-            // 直さない（答えのない材料で、同じことを聞き直さない）。
+            // 直さない（答えのない材料で、同じことを聞き直さない）。まだ読んでいない答えがあれば、いつも読み直す。
+            let answer = answered.get(&target.track);
             let crowded = read.iter().any(|material| material.crowded);
-            let known = lock(&self.idea_judgments)
-                .record(&target.track)
-                .is_some_and(|r| r.fingerprint == fingerprint || (crowded && r.base == base));
+            let known = answer.is_none()
+                && lock(&self.idea_judgments)
+                    .record(&target.track)
+                    .is_some_and(|r| r.fingerprint == fingerprint || (crowded && r.base == base));
             if known {
                 same.push(target);
             } else {
-                let idea = to_judge(&target, &read);
+                let idea = to_judge(&target, &read, answer);
                 ready.push(Ready {
-                    answered: answered.contains(&target.track),
+                    answered: answer.is_some(),
                     target,
                     idea,
                     fingerprint,
@@ -759,18 +771,41 @@ fn fingerprint(title: &str, materials: &[&IdeaMaterial], comments: bool) -> Stri
         .collect()
 }
 
-fn to_judge(target: &Target, materials: &[&IdeaMaterial]) -> IdeaToJudge {
+/// 判定役に渡す形にする。コメントは元の順のまま新しい方から [`COMMENTS`] 件で、要相談への答えはその外に
+/// あっても新しい [`ANSWERS`] 件まで渡す（答えを忘れて、同じことを聞き直さない）。`answer` は、まだ読んで
+/// いない利用者の答え（[`answer_comment`] の文）で、材料に見えなければ（外の人のコメントに押し出された、
+/// GitHub からまだ返らない）最後に足す。
+fn to_judge(target: &Target, materials: &[&IdeaMaterial], answer: Option<&String>) -> IdeaToJudge {
     let bodies: Vec<&str> = materials.iter().map(|m| m.body.trim()).collect();
-    let comments: Vec<&String> = materials.iter().flat_map(|m| &m.comments).collect();
+    let mut comments: Vec<&String> = materials.iter().flat_map(|m| &m.comments).collect();
+    if let Some(answer) = answer {
+        // GitHub は改行を CRLF で返すことがある。
+        let same = |c: &&String| c.replace("\r\n", "\n").trim() == answer.trim();
+        if !comments.iter().any(same) {
+            comments.push(answer);
+        }
+    }
+    let is_answer = |comment: &str| comment.starts_with(ANSWER_HEAD);
+    let recent = comments.split_off(comments.len().saturating_sub(COMMENTS));
+    comments.retain(|c| is_answer(c));
+    comments.drain(..comments.len().saturating_sub(ANSWERS));
+    comments.extend(recent);
     IdeaToJudge {
         reference: String::new(),
         number: Some(target.issue.number().0),
         title: target.title.clone(),
         labels: target.labels.clone(),
         body: cut(&bodies.join("\n\n"), BODY_CHARS),
-        comments: comments[comments.len().saturating_sub(COMMENTS)..]
+        comments: comments
             .iter()
-            .map(|c| cut(c.trim(), COMMENT_CHARS))
+            .map(|c| {
+                let max = if is_answer(c) {
+                    ANSWER_CHARS
+                } else {
+                    COMMENT_CHARS
+                };
+                cut(c.trim(), max)
+            })
             .collect(),
         merged_prs: materials
             .iter()
@@ -792,7 +827,7 @@ fn plain(text: &str) -> String {
 
 /// 答えのコメント。問いは受けたときに [`plain`] を通してある。
 fn answer_comment(question: &str, answer: &str) -> String {
-    format!("要相談への答え（利用者が Deck で記入）\n\n> {question}\n\n{answer}")
+    format!("{ANSWER_HEAD}\n\n> {question}\n\n{answer}")
 }
 
 fn cut(text: &str, max: usize) -> String {
