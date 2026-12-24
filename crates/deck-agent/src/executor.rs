@@ -17,9 +17,10 @@ use deck_api::{AgentSession, DeckEvent, HostId, SessionId, Timestamp, TraceSpan,
 use crate::machine::Machine;
 use crate::otel::TraceExport;
 use crate::{
-    AgentError, ApprovalAnswer, ApprovalAnswerPlan, ApprovalAnswerSessionError, ApprovalExpiry,
-    ExecutorRoute, ExpireApprovalErrorKind, ExpiryPlan, ImageInput, LaunchGeneration, LaunchInputs,
-    LaunchSpec, LimitSeen, PauseStop, PauseView, PermissionDecision, RecoveryTarget, Supervision,
+    AgentError, ApprovalAnswer, ApprovalAnswerPlan, ApprovalAnswerSessionError, ApprovalChoice,
+    ApprovalExpiry, ApprovalValidationError, ExecutorRoute, ExpireApprovalErrorKind, ExpiryPlan,
+    ImageInput, LaunchGeneration, LaunchInputs, LaunchSpec, LimitSeen, PauseStop, PauseView,
+    PermissionDecision, RecoveryTarget, Supervision,
 };
 
 /// コーディングエージェントの CLI 1種類。
@@ -368,13 +369,35 @@ pub trait ExecutorSession: Send {
     fn finish_send(&mut self, _request_id: &str) {}
     /// まだ書き始めていない承認の返信を、書かないことにする。
     fn revoke_send(&mut self, _request_id: &str) {}
+    /// 答えを出さなかった要求の後始末が要らない：対象のターンが終わったか、提供元が要求を取り下げた。`stopping` は、
+    /// ターンを止めるために選ばれた答え（取り下げだけでは、ターンは止まっていない）。
+    fn nothing_to_recover(
+        &self,
+        _request_id: &str,
+        _target: &RecoveryTarget,
+        _stopping: bool,
+    ) -> bool {
+        false
+    }
+    /// 答えを保存する前の検査。状態を変えない（#90 設計 追補A）。
+    fn validate_approval(
+        &self,
+        _answer: &ApprovalAnswer,
+        _now: Timestamp,
+    ) -> Result<(), ApprovalValidationError> {
+        Err(ApprovalValidationError::WrongRoute)
+    }
+    /// いま選べる答え。答え終えたか、知らない要求なら空。
+    fn approval_choices(&self, _request_id: &str) -> Vec<ApprovalChoice> {
+        Vec::new()
+    }
     /// 世代をまたぐ回収の対象（元世代で確認できたターンを持つ）。
     fn recovery_target(&self) -> Option<RecoveryTarget> {
         None
     }
     /// 組立て時の期限（`DeadlineElapsed`）で返信を作らなかったとき、人の確定（許可／拒否・非 Expired）を
     /// 判断待ちの終端として出す。元の ID は消費済み。送らなかったことは送達の欄に別に残る。
-    fn close_after_deadline(&mut self, _answer: &ApprovalAnswer, _now: Timestamp) -> SessionOutput {
+    fn close_unsent(&mut self, _answer: &ApprovalAnswer, _now: Timestamp) -> SessionOutput {
         SessionOutput::default()
     }
     /// 保留中の承認要求の Deck 要求 ID。

@@ -594,6 +594,8 @@ fn dot_new_track(title: &str, issue: u32) -> serde_json::Value {
 #[tokio::test]
 async fn dot_writes_run_directly_by_default() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
+    // 試験を動かす機械のディスクの空きが少ないと、作業を始めるのを断られる（#1600）。
+    crate::start_queue::monitor(&h, crate::start_queue::ROOMY);
 
     // 取り込んだ作業は、もう Track になっている。
     let count = h.state().await.tracks.len();
@@ -1490,6 +1492,8 @@ async fn phone_flag_lets_the_dot_start_work_and_the_dot_can_ask_for_it() {
     assert!(is_error && text.contains("携帯"), "{text}");
 
     let h = harness_full(MemoryStore::default(), None, true, None, devices());
+    // 試験を動かす機械のディスクの空きが少ないと、作業を始めるのを断られる（#1600）。
+    crate::start_queue::monitor(&h, crate::start_queue::ROOMY);
     h.service.poll_works().unwrap();
     let create = CreateCoordinatorRequest {
         project: ProjectId("p".into()),

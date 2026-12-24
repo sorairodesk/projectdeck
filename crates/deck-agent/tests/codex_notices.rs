@@ -6,8 +6,8 @@ mod codex_support;
 use codex_support::*;
 
 use deck_agent::{
-    ApprovalAnswerSessionError, ApprovalChoice, BeginSend, CodexAppServerExecutor, Executor,
-    ExecutorSession, LaunchGeneration, LaunchSpec, SessionOutput,
+    ApprovalAnswerSessionError, ApprovalChoice, ApprovalValidationError, BeginSend,
+    CodexAppServerExecutor, Executor, ExecutorSession, LaunchGeneration, LaunchSpec, SessionOutput,
 };
 use deck_api::{AttentionStatus, DeckEvent, HostId, SessionId, SessionState, TurnFinished, TurnId};
 use serde_json::{Value, json};
@@ -471,22 +471,104 @@ fn what_happens_before_the_write_stops_an_allow() {
     assert_eq!(s.0.begin_send(&id, None, ts(T0)), BeginSend::Revoked);
 }
 
-/// 断りは、ターンが終わっても、取り下げられても、そのまま書く。
+/// 断りも、ターンが終わるか取り下げられたら書かない。差分が変わっただけなら書く。
 #[test]
-fn a_refusal_is_written_even_after_the_turn_or_the_request_is_over() {
-    for over in [true, false] {
+fn a_refusal_is_not_written_once_the_turn_or_the_request_is_over() {
+    type Case = (fn(&mut S), BeginSend);
+    let cases: [Case; 3] = [
+        (|s| drop(s.completed("th1", "tu1")), BeginSend::Revoked),
+        (
+            |s| drop(s.resolved(Some("th1"), json!(1))),
+            BeginSend::Revoked,
+        ),
+        (
+            |s| {
+                s.note(
+                    "item/fileChange/patchUpdated",
+                    json!({ "threadId": "th1", "itemId": "i", "changes": [] }),
+                );
+            },
+            BeginSend::Go,
+        ),
+    ];
+    for (happen, want) in cases {
         let mut s = working();
         let (id, fingerprint) = s.ask(json!(1));
         let mut deny = answer(&id, &fingerprint);
         deny.choice = ApprovalChoice::Deny;
         s.0.answer_approval(&deny, ts(T0)).unwrap();
-        if over {
-            s.completed("th1", "tu1");
-        } else {
-            s.resolved(Some("th1"), json!(1));
+        happen(&mut s);
+        assert_eq!(s.0.begin_send(&id, None, ts(T0)), want);
+    }
+}
+
+/// 保存する前の検査は、断る理由を分けて返し、何度呼んでも何も変えない。選べる答えと同じ判定を使う。
+#[test]
+fn checking_an_answer_before_saving_changes_nothing() {
+    use ApprovalChoice::{AllowOnce, Cancel, Deny};
+    use ApprovalValidationError as E;
+    let all = [AllowOnce, Deny, Cancel];
+    for (decisions, cwd, choices) in [
+        (json!(["accept", "decline", "cancel"]), "/work", &all[..]),
+        (json!(["accept"]), "/work", &[AllowOnce, Cancel]),
+        (json!(["decline"]), "/work", &[Deny, Cancel]),
+        (json!(["cancel"]), "/work", &[Deny, Cancel]),
+        (json!(["accept", "decline"]), "/else", &[Deny, Cancel]),
+        (json!([]), "/work", &[Cancel]),
+    ] {
+        let mut s = working();
+        s.feed(json!({
+            "id": 1, "method": "item/commandExecution/requestApproval",
+            "params": { "threadId": "th1", "turnId": "tu1", "itemId": "i", "command": "ls",
+                        "cwd": cwd, "availableDecisions": decisions },
+        }));
+        let id = s.0.open_approvals().pop().unwrap();
+        let fingerprint = s.0.approval_fingerprint(&id).unwrap();
+        assert_eq!(s.0.approval_choices(&id), choices, "{decisions}");
+        for choice in all {
+            let mut asked = answer(&id, &fingerprint);
+            asked.choice = choice;
+            let want = if choices.contains(&choice) {
+                Ok(())
+            } else {
+                Err(E::ResponseNotAllowed)
+            };
+            for _ in 0..2 {
+                assert_eq!(s.0.validate_approval(&asked, ts(T0)), want, "{decisions}");
+            }
+            // 期限ちょうどからは、選べない答えでも「期限切れ」。
+            let late = s.0.validate_approval(&asked, ts(DEADLINE));
+            assert_eq!(late, Err(E::DeadlineElapsed));
         }
-        assert_eq!(s.0.begin_send(&id, None, ts(T0)), BeginSend::Go);
-        s.0.finish_send(&id);
+        let ok = answer(&id, &fingerprint);
+        let wrong = |change: fn(&mut deck_agent::ApprovalAnswer)| {
+            let mut asked = ok.clone();
+            change(&mut asked);
+            s.0.validate_approval(&asked, ts(DEADLINE)).unwrap_err()
+        };
+        assert_eq!(
+            [
+                wrong(|a| a.route = deck_agent::ExecutorRoute::ClaudeCode),
+                wrong(|a| a.generation = LaunchGeneration(9)),
+                wrong(|a| a.fingerprint = "x".into()),
+                wrong(|a| a.request_id = "x".into()),
+            ],
+            [
+                E::WrongRoute,
+                E::StaleGeneration,
+                E::FingerprintMismatch,
+                E::RpcBindingMissing,
+            ]
+        );
+        assert_eq!(s.0.consumed_stamps(), 0);
+        assert_eq!(s.0.open_approvals(), std::slice::from_ref(&id));
+        // 取消は、返信で表せなくてもいつでも選べる。答え終えたら、もう選べない。
+        let mut cancel = ok;
+        cancel.choice = Cancel;
+        s.0.answer_approval(&cancel, ts(T0)).unwrap();
+        let again = s.0.validate_approval(&cancel, ts(T0));
+        assert_eq!(again, Err(E::AlreadyConsumed));
+        assert!(s.0.approval_choices(&id).is_empty());
     }
 }
 

@@ -62,6 +62,8 @@ pub struct MemoryStore {
     pub fail_attention_opens: Arc<AtomicBool>,
     /// 再送の鍵を含む書き込みだけを失敗させる（鍵を保存する前に落ちたのと同じ形を作る試験用、#804）。複製とも共有する。
     pub fail_keyed_writes: Arc<AtomicBool>,
+    /// 鍵のない順番待ちの行の書き込みを失敗させる（保存の失敗の試験用、#1566）。複製とも共有する。
+    pub fail_queue_writes: Arc<AtomicBool>,
     agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
     launch_stamps: Vec<(SessionId, deck_api::LaunchStamp)>,
     project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
@@ -656,6 +658,9 @@ impl SendQueueStore for MemoryStore {
     }
 
     fn put_queued_message(&mut self, record: &QueuedRecord) -> Result<(), StoreError> {
+        if self.fail_queue_writes.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("順番待ちの保存に失敗（試験）".into()));
+        }
         match self
             .send_queue
             .iter_mut()
