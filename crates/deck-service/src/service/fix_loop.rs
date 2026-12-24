@@ -232,6 +232,10 @@ pub(crate) struct PrLoop {
     pub compare_with: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<LoopStop>,
+    /// CI が通ったので数え直したが、失敗が続いて Track を止めている（#1052）ので、「CI が通りました」をまだ
+    /// 知らせていない。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passed: bool,
     /// 最後の head の検査を最後に読みに行った時刻（Unix 秒）。ファイルには残さない。
     #[serde(skip)]
     pub checks_read_at: Option<i64>,
@@ -702,7 +706,24 @@ impl Service {
         if let Some(attention) = record.stop.as_ref().and_then(|s| s.attention.as_ref()) {
             self.close_fix_stop(attention, now);
         }
-        record.rounds > 0
+        record.rounds > 0 || record.passed
+    }
+
+    /// CI が通ったが、失敗が続いて Track を止めているので、まだ知らせられない。数え直して、止めた判断待ちは今
+    /// 失効させ、知らせることだけを残す（#1593）。ロックを持たずに呼ぶ。
+    pub(super) fn fix_passed_unsaid(&self, pr: &GitHubItem, now: Timestamp) {
+        let stop = {
+            let mut memory = lock(&self.pr_notices);
+            let Some(record) = memory.loops_mut().get_mut(&repo_key(pr)) else {
+                return;
+            };
+            let old = std::mem::take(record);
+            record.passed = old.passed || old.rounds > 0;
+            old.stop
+        };
+        if let Some(attention) = stop.as_ref().and_then(|s| s.attention.as_ref()) {
+            self.close_fix_stop(attention, now);
+        }
     }
 
     /// 止めた記録（判断待ちをまだ開いていないもの）の判断待ちを開き、記録に書く。開けなければ記録は
