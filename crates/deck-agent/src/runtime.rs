@@ -1407,6 +1407,7 @@ fn try_reap<W: CliWriter>(
         return Err(AgentError::NotReaped);
     };
     if descendants && !locked.descendants_gone() {
+        let _ = locked.kill_group();
         return Err(AgentError::DescendantsRunning);
     }
     drop(locked);

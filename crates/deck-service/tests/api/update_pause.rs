@@ -1285,6 +1285,7 @@ async fn work_parked_for_another_conversation_right_after_the_pause_continues() 
     assert_eq!(h.shown(&next).await.state, SessionState::Queued);
     h.drain();
     h.halt(stop(&id), &[]);
+    h.clock.0.fetch_add(5, Ordering::SeqCst);
     h.service.pump_runtime();
     let closed = |h: &Harness| {
         let calls = h.runtime.calls();
@@ -1297,6 +1298,7 @@ async fn work_parked_for_another_conversation_right_after_the_pause_continues() 
     assert!(h.asked(&id).is_empty(), "枠がない");
     h.see(&next, idle_with(&[]));
     h.owned_state(&next, SessionState::Idle, SessionRole::Work);
+    h.clock.0.fetch_add(5, Ordering::SeqCst);
     h.round();
     h.round();
     assert_eq!(h.asked(&id).len(), 1);
@@ -1407,6 +1409,7 @@ async fn a_leftover_background_task_does_not_block_continuations_forever() {
     let server = h.start(SessionRole::Work, "s").await.session.id;
     h.drain();
     h.halt(stop(&id), &[]);
+    h.clock.0.fetch_add(5, Ordering::SeqCst);
     h.service.pump_runtime();
     // 枠を譲られた会話は、開発サーバーを残してターンを終える。
     h.runtime.0.lock().unwrap().background = vec![server.clone()];

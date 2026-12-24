@@ -32,6 +32,8 @@ struct Child {
     /// あと何回、OS の呼び出しが失敗するか。
     try_wait_fails: AtomicU32,
     kill_fails: AtomicU32,
+    /// 残っている子孫を消すまでに、あと何回、終了を送る必要があるか。
+    descendants: AtomicU32,
 }
 
 impl Child {
@@ -83,6 +85,8 @@ enum Fail {
 struct Plan {
     stuck: bool,
     fail: Option<Fail>,
+    /// 子孫まで待つ実行役にして、直接の子が消えても、この回数だけ終了を送るまで子孫を残す。
+    descendants: Option<u32>,
 }
 
 #[derive(Clone, Default)]
@@ -100,6 +104,7 @@ impl Launcher {
         self.plan(Plan {
             stuck: true,
             fail: Some(fail),
+            ..Plan::default()
         });
     }
 
@@ -135,6 +140,9 @@ impl Executor for Plans {
     }
     fn launch_env(&self) -> &'static [(&'static str, &'static str)] {
         ClaudeCodeExecutor.launch_env()
+    }
+    fn supervise_descendants(&self) -> bool {
+        self.0.lock().unwrap().descendants.is_some()
     }
     fn session(
         &self,
@@ -219,6 +227,7 @@ impl CliLauncher for Launcher {
             spec: Some(spec.clone()),
             stdout: Mutex::new(Some(sender)),
             stuck: AtomicBool::new(plan.stuck),
+            descendants: AtomicU32::new(plan.descendants.unwrap_or(0)),
             ..Default::default()
         });
         self.children.lock().unwrap().push(Arc::clone(&child));
@@ -262,6 +271,17 @@ impl CliWriter for Writer {
         fails(&self.0.kill_fails)?;
         self.0.end(None);
         Ok(())
+    }
+
+    fn kill_group(&mut self) -> Result<(), AgentError> {
+        if self.0.exit.lock().unwrap().is_some() {
+            let _ = fails(&self.0.descendants);
+        }
+        self.kill()
+    }
+
+    fn descendants_gone(&mut self) -> bool {
+        self.0.descendants.load(SeqCst) == 0
     }
 
     fn try_wait(&mut self) -> Result<Option<ProcessExit>, AgentError> {
@@ -313,6 +333,7 @@ impl CliReader for Reader {
 const STUCK: Plan = Plan {
     stuck: true,
     fail: None,
+    descendants: None,
 };
 
 fn runtime(launcher: &Launcher) -> ClaudeRuntime<Launcher> {
@@ -396,6 +417,22 @@ fn the_kill_is_sent_again_until_it_works() {
     child.kill_fails.store(0, SeqCst);
     let events = drain_until(&mut runtime, |runtime| runtime.unreaped().is_empty());
     assert_eq!(ends(&events, &id), 1);
+}
+
+/// 直接の子が消えて子孫だけが残ったときも、確かめ直すたびに送り直す。起動の途中で失敗した子には、読み取りの
+/// スレッドがないので、ほかに送るものがない。
+#[test]
+fn the_kill_is_sent_again_to_descendants_left_behind() {
+    let launcher = Launcher::default();
+    let mut runtime = runtime(&launcher);
+    launcher.plan(Plan {
+        fail: Some(Fail::Launch),
+        descendants: Some(2),
+        ..Plan::default()
+    });
+    assert!(runtime.start(LaunchSpec::work("/work")).is_err());
+    assert_eq!(runtime.unreaped().len(), 1);
+    drain_until(&mut runtime, |runtime| runtime.unreaped().is_empty());
 }
 
 /// まとめて閉じるとき、消えない子の数だけ待ち時間が延びない。消える子は、いつもどおり終わる。
@@ -709,6 +746,7 @@ fn an_idle_chat_that_would_not_die_goes_on_as_if_nothing_happened() {
     events.extend(drain_until(&mut pool, |_| launcher.launched() == 2));
     assert_eq!(launcher.said()[1], ["別"], "先に待っていた方から起こす");
     events.extend(finish_turn(&mut pool, &other.id, &launcher.child(1)));
+    clock.fetch_add(5, SeqCst);
     events.extend(drain_until(&mut pool, |_| launcher.launched() == 3));
     assert_eq!(launcher.said()[2], ["続き"]);
     let spec = launcher.child(2).spec.clone().unwrap();
@@ -851,6 +889,28 @@ fn one_round_does_not_stop_every_idle_chat_when_the_first_will_not_die() {
     parked.sort_by_key(|id| ids.iter().position(|known| known == id));
     assert_eq!(parked, ids[..2]);
     assert!(pool.live_sessions().contains(&ids[2]));
+}
+
+/// 止めた会話が消えなかった回は、送るもののない順番待ちの後ろのためにも、ほかの会話を止めない。
+#[test]
+fn a_silent_wait_does_not_stop_a_second_chat_in_the_same_round() {
+    let launcher = Launcher::default();
+    let (mut pool, clock) = pool(&launcher, 2, None);
+    launcher.plan(STUCK);
+    let stuck = pool.start(chat("a")).unwrap().id;
+    launcher.plan(Plan::default());
+    let other = pool.start(chat("b")).unwrap().id;
+    let mut empty = chat("");
+    empty.prompt = None;
+    pool.start(empty).unwrap();
+    pool.start(chat("待つ")).unwrap();
+    finish_turn(&mut pool, &stuck, &launcher.child(0));
+    clock.fetch_add(1, SeqCst);
+    finish_turn(&mut pool, &other, &launcher.child(1));
+    clock.fetch_add(5, SeqCst);
+    pool.drain_events();
+    assert_eq!(pool.parked_sessions(), [stuck]);
+    assert_eq!(launcher.launched(), 2);
 }
 
 /// 利用者が終わらせた会話は、消えるまで発言を断り、消えたら終わりを1回見せる。無操作で止めている途中のものを
