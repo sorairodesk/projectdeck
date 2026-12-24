@@ -184,7 +184,8 @@ pub(super) fn not_ours(state: &StoredState, config: &QueueRepo, pr: &QueuePr) ->
 }
 
 /// Deck が merge を止めている PR か：今の head がまだレビューを通っていない（順番待ち、レビュー中、読めなかった、
-/// 差し戻し、見送り）。キューにある件と、最後に利用者か dot が入れた PR は止めない。
+/// 差し戻し、見送り）か、通って入れたあと件だけが終わり（[`left_behind`]）、待つ決まりに当たる。キューにある件と、
+/// 最後に利用者か dot が入れた PR は止めない。
 ///
 /// 入れたことのない Ready の PR も、開いたときに `auto-merge.yml` が自動マージを有効にするので、ここで止めないと、
 /// 検査だけで入る。止めるのは、Deck が読んで入れる PR だけにする。印を外すのは入れたときなので、読まない PR
@@ -195,13 +196,17 @@ pub(super) fn withheld(
     state: &StoredState,
     config: &QueueRepo,
     pr: &QueuePr,
+    open: &[QueuePr],
 ) -> bool {
     if not_ours(state, config, pr) {
         return false;
     }
     let read = latest_review(state, config, pr).map(|review| entered_as_read(review, pr));
     match read {
-        Some(true) => false,
+        Some(true) => {
+            left_behind(queue, state, config, pr).is_some()
+                && super::rules::wait_reason(state, &config.repo, pr, open).is_some()
+        }
         Some(false) if held(pr) || last_entry(state, config, pr).is_some() => true,
         _ => config.auto_enqueue && (queue.pr_gate)(state, &config.repo, pr).is_ok(),
     }
@@ -222,7 +227,7 @@ pub(super) fn not_yet(
 ) -> bool {
     config.agent_review
         && !not_ours(state, config, pr)
-        && (withheld(queue, state, config, pr)
+        && (withheld(queue, state, config, pr, open)
             || super::rules::wait_reason(state, &config.repo, pr, open).is_some())
 }
 
@@ -242,6 +247,38 @@ pub(super) fn latest_review<'a>(
 /// 今の head がレビューを通り、キューに入れたか。
 fn entered_as_read(review: &PrReview, pr: &QueuePr) -> bool {
     review.state == PrReviewState::Enqueued && review.head_sha == pr.head_sha
+}
+
+/// 今の head がレビューを通って入ったのに、merge されないまま件だけが終わった PR なら、その head のレビューの記録：
+/// `queue` ラベルだけが外れた PR、merge 先を変えて戻した PR、そのあと別の head から前の head へ戻した PR。
+///
+/// 記録は「入れた」のままなので、件だけを見ると、有効なまま残った自動マージにも、残った [`HELD_LABEL`] にも気づけ
+/// ない。利用者がカードから外した PR と、Deck が入れ直せない PR（[`super::gate`] と設定）では `None`。
+fn left_behind<'a>(
+    queue: &MergeQueue,
+    state: &'a StoredState,
+    config: &QueueRepo,
+    pr: &QueuePr,
+) -> Option<&'a PrReview> {
+    if !config.agent_review || !config.auto_enqueue || not_ours(state, config, pr) {
+        return None;
+    }
+    let review = state.pr_reviews.iter().rev().find(|r| {
+        same_repo(r.pr.repo(), &config.repo)
+            && r.pr.number().0 == pr.number
+            && r.base == config.base
+            && entered_as_read(r, pr)
+    })?;
+    // Deck が引き戻したときは、件と一緒にレビューの記録も「入れた」でなくなる。
+    let removed_by_user = |entry: &MergeQueueEntry| {
+        entry.state == MergeQueueState::Removed
+            && entered_by(state, entry).is_some_and(|r| r.state == PrReviewState::Enqueued)
+    };
+    let last = last_entry(state, config, pr)?;
+    let entered =
+        in_repo(&state.merge_queue, config).find(|e| review.entry.as_ref() == Some(&e.id));
+    let kept_out = removed_by_user(last) || entered.is_some_and(removed_by_user);
+    (!kept_out && (queue.pr_gate)(state, &config.repo, pr).is_ok()).then_some(review)
 }
 
 /// 利用者がカードから外した PR を、merge されないようにする：[`HELD_LABEL`] を付け、自動マージとキューの
@@ -388,6 +425,34 @@ impl Service {
         Ok(unfinished)
     }
 
+    /// 件だけが終わった PR（[`left_behind`]）が、待つ決まりに当たるのに自動マージが有効か、[`HELD_LABEL`] が残って
+    /// いれば、レビューの記録を見送りに戻す。止めるのは [`Self::keep_withheld`] が、理由がなくなったあとに入れ直すのは
+    /// 見送りの見直しが行う。どちらでもなければ、GitHub の自動マージに任せたままにする。
+    pub(super) fn hold_left_behind(
+        &self,
+        queue: &MergeQueue,
+        config: &QueueRepo,
+        open: &[QueuePr],
+    ) -> Result<(), StoreError> {
+        let state = lock(&self.inner).store.state()?;
+        for pr in open.iter().filter(|pr| pr.auto_merge || held(pr)) {
+            let Some(review) = left_behind(queue, &state, config, pr) else {
+                continue;
+            };
+            let wait = super::rules::wait_reason(&state, &config.repo, pr, open);
+            if wait.is_none() && !held(pr) {
+                continue;
+            }
+            let mut review = review.clone();
+            review.state = PrReviewState::Held;
+            review.updated_at = self.clock.now();
+            review.judgment = Some(wait.unwrap_or_else(|| UNFINISHED_REASON.into()));
+            review.message = Some("キューの件が先に終わっていたので、止めて入れ直す".into());
+            self.save_review(&review)?;
+        }
+        Ok(())
+    }
+
     /// 閉じられた PR の件を入れたレビューの記録を閉じる。「入れた」のままだと、開き直しても、入れ直すことも
     /// 待たせることもできない。件より先に記録する（間で止まっても、次の回に件を終わらせられるように）。
     pub(super) fn close_entered_review(
@@ -482,7 +547,7 @@ impl Service {
             }
         }
         for pr in open {
-            if config.agent_review && pr.auto_merge && withheld(queue, &state, config, pr) {
+            if config.agent_review && pr.auto_merge && withheld(queue, &state, config, pr, open) {
                 self.stop_merge(queue, config, &mut pr.clone(), None);
             }
         }
@@ -831,7 +896,7 @@ impl Service {
         self.note_stuck(queue, config, &state, open);
         for pr in open
             .iter()
-            .filter(|pr| pr.auto_merge && withheld(queue, &state, config, pr))
+            .filter(|pr| pr.auto_merge && withheld(queue, &state, config, pr, open))
         {
             if self.stop_merge(queue, config, &mut pr.clone(), None) {
                 self.bot_follow_up_done(&config.repo, pr.number, FollowUp::Withdraw);
