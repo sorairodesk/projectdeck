@@ -7,8 +7,9 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, header};
 use axum::response::Response;
+use deck_agent::{RateLimit, RateLimitKind, RateLimitSource};
 use deck_api::schedule_paths::{ACCEPT, CHECK, REMOVE, SCHEDULES, STOP};
-use deck_service::{ApiToken, ClientAddr, TailscaleIdentity};
+use deck_service::{ApiToken, ClientAddr, Devices, TailscaleIdentity};
 use serde::Serialize;
 use serde_json::json;
 
@@ -348,6 +349,127 @@ async fn a_schedule_for_the_bot_waits_for_room_and_the_others_do_not() {
         assert_eq!(outcomes(&tick(&h).await), [ScheduleOutcome::Made]);
         assert!(bot_was_told(&h).is_empty());
     }
+}
+
+/// 1時間後に戻る枠切れを残す。`None` は既定のログイン。
+fn limit(h: &Harness, account: Option<&str>, kind: RateLimitKind, known: bool) {
+    limit_on(h, Devices::none().service_host(), account, kind, known);
+}
+
+fn limit_on(h: &Harness, host: &HostId, account: Option<&str>, kind: RateLimitKind, known: bool) {
+    let until = Timestamp::from_unix_secs(h.clock.now().unix_secs() + 3600).unwrap();
+    let limit = RateLimit {
+        kind,
+        until: known.then_some(until),
+        source: RateLimitSource::Event,
+        overage: false,
+    };
+    h.service.note_claude_account_limit(account, host, limit);
+}
+
+#[tokio::test]
+async fn a_schedule_for_the_bot_waits_until_its_limit_is_back() {
+    for known in [true, false] {
+        let h = guarded();
+        add_waking(&h, None).await;
+        h.advance(60);
+        limit(&h, None, RateLimitKind::Session, known);
+        let waiting = tick(&h).await;
+        let why = waiting.waiting.unwrap();
+        assert!(why.contains("利用枠が切れている"), "{why}");
+        assert_eq!(why.contains("Deck が決めた時刻"), !known, "{why}");
+        assert!(waiting.runs.is_empty() && made(&h).is_empty());
+        if known {
+            // 戻る時刻を1分過ぎるまでは、まだ起こさない。
+            h.advance(3659);
+            assert!(tick(&h).await.runs.is_empty());
+            h.advance(1);
+        } else {
+            h.advance(DAY / 2);
+        }
+        // 戻る時刻を過ぎたら、測り直しを待たずに動く。
+        let back = tick(&h).await;
+        assert_eq!(outcomes(&back), [ScheduleOutcome::Made]);
+        h.service.tick_coordinators();
+        assert_eq!(bot_was_told(&h).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_limit_on_the_models_of_the_bot_counts() {
+    let h = guarded();
+    add_waking(&h, None).await;
+    limit(&h, None, RateLimitKind::Opus, true);
+    let why = only(&h).await.waiting.unwrap();
+    assert!(why.contains("利用枠が切れている"), "{why}");
+}
+
+#[tokio::test]
+async fn a_limit_during_the_check_makes_nothing_until_it_is_back() {
+    let h = guarded();
+    let go = h.home.path().join("go");
+    let command = format!(
+        "while [ ! -e '{0}' ]; do sleep 0.01; done; echo x",
+        go.display()
+    );
+    add_waking(&h, Some(&command)).await;
+    h.advance(60);
+    h.service.tick_schedules().unwrap();
+    limit(&h, None, RateLimitKind::Session, true);
+    fs::write(&go, "").unwrap();
+    let waiting = tick(&h).await;
+    assert!(waiting.runs.is_empty() && made(&h).is_empty());
+    h.advance(DAY / 2);
+    assert_eq!(outcomes(&tick(&h).await), [ScheduleOutcome::Made]);
+    assert_eq!(made(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn a_limit_the_bot_does_not_use_stops_nothing() {
+    let h = guarded();
+    limit(&h, Some("team"), RateLimitKind::Session, true);
+    limit(&h, None, RateLimitKind::Haiku, true);
+    add_waking(&h, None).await;
+    h.advance(60);
+    assert_eq!(outcomes(&tick(&h).await), [ScheduleOutcome::Made]);
+
+    // 測ったあとに切れても、すぐ待つ。bot に頼まない予定は待たない。
+    limit(&h, None, RateLimitKind::Weekly, true);
+    let waking = only(&h).await;
+    assert!(waking.waiting.unwrap().contains("利用枠が切れている"));
+    let request = SetScheduleRequest {
+        wake_bot: false,
+        ..again(&only(&h).await)
+    };
+    set(&h, &request).await;
+    let why = only(&h).await.waiting.unwrap();
+    assert!(why.contains("前の回の Track"), "{why}");
+}
+
+#[tokio::test]
+async fn the_limit_of_the_pc_the_bot_runs_on_counts() {
+    let (service, mac) = (HostId("h".into()), HostId("macbook".into()));
+    let mut device = devices().find(&mac).unwrap().clone();
+    device.mounts = vec![service.clone()];
+    let devices = Devices::in_memory(vec![device]).serving(service.clone(), Vec::new());
+    let h = harness_full(MemoryStore::default(), None, true, Some(1_800), devices);
+    h.service.poll_works().unwrap();
+    let on = SetDeviceAvailableRequest { available: true };
+    read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+    let hosts = SetProjectHostsRequest {
+        work: Some(WorkHostChoice::Device(mac.clone())),
+        data: None,
+    };
+    read::<ProjectHosts>(h.post("/v2/projects/p/hosts", &hosts).await).await;
+    let token = ApiToken::new(&token()).unwrap();
+    h.service.enable_api_token(token).unwrap();
+    add_waking(&h, None).await;
+
+    limit_on(&h, &service, None, RateLimitKind::Session, true);
+    assert_eq!(only(&h).await.waiting, None);
+    limit_on(&h, &mac, None, RateLimitKind::Session, true);
+    let why = only(&h).await.waiting.unwrap();
+    assert!(why.contains("利用枠が切れている"), "{why}");
 }
 
 #[tokio::test]

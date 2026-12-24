@@ -44,8 +44,13 @@ pub(super) struct AccountLimit {
 }
 
 impl AccountLimit {
+    /// `until` は、Claude Code が知らせた時刻か。
+    pub(super) fn known(&self) -> bool {
+        self.known
+    }
+
     /// まだ待つ間か。
-    fn waiting(&self, now: Timestamp) -> bool {
+    pub(super) fn waiting(&self, now: Timestamp) -> bool {
         self.until.secs_until(now) < MARGIN_SECS
     }
 }

@@ -1268,6 +1268,20 @@ impl Service {
             return None;
         }
         let project = &entry.project;
+        // 切れたことも戻ったことも、すぐ分かる。測った結果のようには使い回さない。モデルを読めないときの
+        // 知らせは、下で測るときに出る。
+        if let Ok(Some((until, known))) = self.bot_limit(project) {
+            let at = clock::local(until).0.month_day_time();
+            return Some(if known {
+                format!(
+                    "bot の Claude の利用枠が切れているので、{at} に戻るまで bot を起こすのを待つ"
+                )
+            } else {
+                format!(
+                    "bot の Claude の利用枠が切れているので、{at} まで bot を起こすのを待つ（戻る時刻は分からないので、Deck が決めた時刻）"
+                )
+            });
+        }
         let now = Instant::now();
         let kept = lock(&self.schedules.state).room.get(project).cloned();
         if let Some((at, waits)) = kept
