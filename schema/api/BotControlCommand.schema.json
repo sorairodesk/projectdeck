@@ -1,0 +1,244 @@
+{
+  "$defs": {
+    "BotApprovalKind": {
+      "description": "別承認の種類（`bot_control_approvals`）。",
+      "enum": [
+        "force_interrupt",
+        "force_terminate",
+        "handoff_remove_label",
+        "handoff_cancel_run"
+      ],
+      "type": "string"
+    },
+    "BotHandoffMode": {
+      "description": "引き渡しの種類。省略や空の範囲を `Without` に解釈しない。",
+      "oneOf": [
+        {
+          "const": "registered",
+          "description": "1件以上の範囲を登録して外部へ引き渡す。",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "外部へ引き渡さない全体停止（`none`）。「外部作業開始可」は出さない。",
+          "type": "string"
+        }
+      ]
+    },
+    "BotOperation": {
+      "description": "操作の種類。",
+      "enum": [
+        "pause",
+        "resume",
+        "cancel_pause",
+        "release_handoff",
+        "force_interrupt",
+        "force_terminate",
+        "resolve_handoff",
+        "resolve_local_hold",
+        "retire_local_hold",
+        "issue_approval",
+        "revoke_approval",
+        "issue_read_delegation",
+        "revoke_read_delegation",
+        "issue_grant",
+        "revoke_grant"
+      ],
+      "type": "string"
+    },
+    "BotScope": {
+      "description": "作業範囲。`repo` は正規の repo ID（`owner/name`、小文字）。`InstanceAll` では持たない。\n`partition` は `Partition` だけが持つ。",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/BotScopeKind"
+        },
+        "partition": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "BotScopeKind": {
+      "description": "範囲の種類。`Partition` は管理者が登録した区画、`RepoAll` は同じ repo の全区画、`InstanceAll` は\nこの Deck インスタンスの全 repo。",
+      "enum": [
+        "partition",
+        "repo_all",
+        "instance_all"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`POST /v2/bot-control` の本文。どの操作も `request_id` と `expected_revision` を持つ。同じ\n`request_id` の再送は最初の結果を返すだけで、副作用を重ねない。操作ごとに使う欄は決まっていて、\n使わない欄を入れた要求は断る。",
+  "properties": {
+    "approval_id": {
+      "description": "別承認の ID（`force_*`・`resolve_handoff`）、または失効させる承認・委任・grant の ID。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "approval_kind": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BotApprovalKind"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "confirm": {
+      "default": false,
+      "description": "操作ごとの明示確認。`resume`＝外部作業・引き渡しがない確認（`none` の再開）、`cancel_pause`＝\n引き渡しは開始していない確認、`release_handoff`＝終了・今後書込みなしの確認、`resolve_handoff`＝見た状態のまま閉じる確認。",
+      "type": "boolean"
+    },
+    "evidence_ref": {
+      "description": "証跡の参照・理由（`resolve_local_hold`・`retire_local_hold`・`release_handoff`）。`resolve_handoff`＝何を確かめて閉じるか。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "execution_generation": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "execution_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "expected_revision": {
+      "format": "int64",
+      "type": "integer"
+    },
+    "grant_operation": {
+      "description": "`issue_grant`：許可する操作（`force_interrupt`／`force_terminate`／`pause`）と主体。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "handoff_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "handoff_mode": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BotHandoffMode"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`pause`：引き渡しの種類（必須）。"
+    },
+    "hold_id": {
+      "description": "`resolve_local_hold`・`retire_local_hold`：保留ID。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "link": {
+      "description": "成果物のリンク（`release_handoff`）。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "note": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "op": {
+      "$ref": "#/$defs/BotOperation"
+    },
+    "operation_id": {
+      "description": "`resolve_handoff`：元の台帳の `operation_id`。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reason": {
+      "description": "`pause`：理由の選択（既定 `external_agent_work`）。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "request_id": {
+      "type": "string"
+    },
+    "run_attempt": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "run_id": {
+      "description": "`issue_approval`（`handoff_cancel_run`）：取り消す Actions run とその attempt。",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "scopes": {
+      "description": "`pause`：引き渡す範囲。`release_handoff`：解放した範囲。",
+      "items": {
+        "$ref": "#/$defs/BotScope"
+      },
+      "type": "array"
+    },
+    "stop_generation": {
+      "description": "停止世代。`cancel_pause`・`release_handoff` と、停止世代に束縛する操作が使う。",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "subject": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "op",
+    "request_id",
+    "expected_revision"
+  ],
+  "title": "BotControlCommand",
+  "type": "object"
+}

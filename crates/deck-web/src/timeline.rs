@@ -3,6 +3,7 @@
 //!
 //! ブラウザにも通信にも依存しないので、native の試験で確かめる。
 
+use crate::sort::SmallSort;
 use deck_api::{Rev, StateRoute, TimelineEntry, TimelinePage};
 
 /// 1回に取る件数。
@@ -59,7 +60,7 @@ impl Timeline {
     /// 出来事の時刻と記録した順がずれたとき（取り込んだ出来事など）、時刻が上下して見える（#339）。
     pub fn by_time(&self) -> Vec<TimelineEntry> {
         let mut entries = self.entries.clone();
-        entries.sort_by(|a, b| b.at.cmp(&a.at).then(b.rev.cmp(&a.rev)));
+        entries.small_sort_by(|a, b| b.at.cmp(&a.at).then(b.rev.cmp(&a.rev)));
         entries
     }
 

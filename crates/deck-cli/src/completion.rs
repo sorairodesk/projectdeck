@@ -134,7 +134,11 @@ const COMMANDS: &[Command] = &[
             },
             Action {
                 name: "provenance",
-                options: &["--id", "--json", "--server"],
+                options: &["--id", "--repo", "--pr", "--json", "--server"],
+            },
+            Action {
+                name: "places",
+                options: &["--project", "--id", "--json", "--server"],
             },
             Action {
                 name: "model-suggestion",
@@ -404,6 +408,24 @@ const COMMANDS: &[Command] = &[
             Action {
                 name: "remove",
                 options: &["--track", "--idea", "--server"],
+            },
+            Action {
+                name: "record",
+                options: &[
+                    "--track",
+                    "--idea",
+                    "--candidate",
+                    "--value",
+                    "--by",
+                    "--measured-at",
+                    "--key",
+                    "--json",
+                    "--server",
+                ],
+            },
+            Action {
+                name: "results",
+                options: &["--track", "--idea", "--json", "--server"],
             },
         ],
         options: &[],

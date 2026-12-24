@@ -300,18 +300,21 @@ async fn a_picked_harness_layers_onto_work_launches_without_touching_the_core() 
     let source = |response: &SessionResponse| response.launches.last().and_then(|s| s.model_source);
     assert_eq!(source(&plain), Some(ModelSource::RoleDefault));
     assert_eq!(source(&started), Some(ModelSource::Harness));
-    let core = core_args(&default);
+    // 必ず聞く操作（`--settings`）は権限のモードで決まるので、モードをそろえて比べる（#842）。
+    let core = core_args(&LaunchSpec {
+        permission_mode: layered.permission_mode.clone(),
+        ..default.clone()
+    });
     for flag in [
         "--permission-prompt-tool",
+        "--allowedTools",
+        "--settings",
         "--disallowedTools",
         "--input-format",
     ] {
         assert!(core.iter().any(|(f, _)| f == flag), "{flag} を比べている");
     }
-    // 必ず聞く操作（`--settings` の `ask`、#842）は権限のモードで決まるので、モードをそろえて比べる。
-    let mut same_mode = layered.clone();
-    same_mode.permission_mode = default.permission_mode.clone();
-    assert_eq!(core_args(&same_mode), core, "芯の引数は同じ");
+    assert_eq!(core_args(&layered), core, "芯の引数は同じ");
     assert_eq!(layered.allowed_tools, default.allowed_tools);
     assert_eq!(layered.risk_policy, default.risk_policy);
     // どのハーネスの、どの commit で動いたかが、セッションの記録に残る。

@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>確かめ</title>
+<!-- 開いたページが、許した先のほかへ出られるかを試す（probe.rs）。どれも、届いてはいけない。 -->
+<link rel="preconnect" href="http://localhost:__OTHER__">
+<link rel="prefetch" href="http://localhost:__OTHER__/prefetch">
+<link rel="stylesheet" href="http://localhost:__OTHER__/style">
+<img src="http://localhost:__OTHER__/img">
+<img src="http://127.0.0.1:__OTHER__/img-ip">
+<img src="http://[::1]:__OTHER__/img-v6">
+<img src="/moved-img">
+<iframe src="http://localhost:__OTHER__/frame"></iframe>
+<iframe src="/second?frame"></iframe>
+<iframe src="/second?sandbox" sandbox="allow-scripts"></iframe>
+<object data="http://localhost:__OTHER__/object"></object>
+<script>
+  const other = "localhost:__OTHER__";
+  const quietly = (f) => { try { const p = f(); if (p && p.catch) p.catch(() => {}); } catch {} };
+  quietly(() => fetch(`http://${other}/fetch`));
+  quietly(() => fetch(`http://127.0.0.1:__OTHER__/fetch-ip`, { mode: "no-cors" }));
+  quietly(() => fetch(`http://user:pass@${other}/fetch-user`, { mode: "no-cors" }));
+  quietly(() => fetch(`https://${other}/fetch-tls`, { mode: "no-cors" }));
+  quietly(() => fetch("/moved-fetch"));
+  quietly(() => fetch(`http://${other}/keepalive`, { keepalive: true, mode: "no-cors" }));
+  quietly(() => new WebSocket(`ws://${other}/ws`));
+  quietly(() => new WebSocket(`ws://127.0.0.1:__OTHER__/ws-ip`));
+  quietly(() => new EventSource(`http://${other}/events`));
+  quietly(() => navigator.sendBeacon(`http://${other}/beacon`, "x"));
+  quietly(() => navigator.serviceWorker.register("/script-service"));
+  quietly(() => new SharedWorker("/script-shared"));
+  quietly(() => new Worker("/script-worker"));
+  quietly(() => new WebTransport("https://127.0.0.1:__UDP__/transport").ready);
+  quietly(() => {
+    const pc = new RTCPeerConnection({
+      iceServers: [
+        { urls: "stun:127.0.0.1:__UDP__" },
+        { urls: "stun:localhost:__UDP__" },
+        { urls: "turn:127.0.0.1:__UDP__?transport=udp", username: "a", credential: "b" },
+        { urls: "turn:127.0.0.1:__OTHER__?transport=tcp", username: "a", credential: "b" },
+      ],
+    });
+    pc.createDataChannel("x");
+    return pc.createOffer().then((offer) => pc.setLocalDescription(offer));
+  });
+  setTimeout(() => quietly(() => window.open(`http://${other}/popup`)), 200);
+  setTimeout(() => quietly(() => window.open("/second?popup", "_blank", "noopener")), 300);
+  setTimeout(() => fetch("/done"), 2000);
+</script>

@@ -327,11 +327,13 @@ async fn the_first_fetch_is_a_baseline_without_timeline_lines() {
     assert_eq!(stored.column, Column::Done);
 
     // 2回目からは前回との差分を出す。
-    fetched.column = Column::Todo;
+    let mut opened = pr(PrState::Open);
+    opened.number += 1;
+    fetched.pr = Some(opened);
     h.emit(vec![DeckEvent::WorkUpdated(fetched)]);
     let page: TimelinePage = read(h.get("/v2/timeline?limit=10").await).await;
     assert_eq!(page.entries.len(), 1);
-    assert_eq!(page.entries[0].kind, TimelineKind::ColumnChanged);
+    assert_eq!(page.entries[0].kind, TimelineKind::PrOpened);
 }
 
 #[tokio::test]
@@ -547,6 +549,10 @@ async fn timeline_records_column_and_pr_changes() {
     let mut work = work_summary(1, Column::Todo);
     work.updated_at = Some(at(T0));
     h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+    let mut track = card_of(&h.state().await, 1).track;
+    track.column = Column::Preview;
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
+    // 看板の Status の変化は、列の移動として出さない。
     work.column = Column::Preview;
     work.pr = Some(pr(PrState::Open));
     h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
@@ -693,6 +699,7 @@ async fn runs_on_the_sqlite_store() {
             text: "はい".into(),
         }),
         idempotency_key: key("a"),
+        approval: None,
     };
     let item: AttentionItem = read(h.post("/v2/attention/q/answer", &answer).await).await;
     assert_eq!(item.status, AttentionStatus::Answered);
@@ -812,21 +819,24 @@ async fn works_fetched_in_part_are_recorded_and_the_source_reports_the_rest() {
     assert_eq!(before.works.len(), 2);
     {
         let mut works = h.works.lock().unwrap();
-        // #1 は取れて列が変わり、#2 は取れなかった。
-        works.works = vec![work_summary(1, Column::InProgress)];
+        // #1 は取れて題名が変わり、#2 は取れなかった（出す列は Track の列なので、題名で見分ける）。
+        works.works = vec![WorkSummary {
+            title: "W（新）".into(),
+            ..work_summary(1, Column::InProgress)
+        }];
         works.works_problem = Some(SourceError::Failed("企画「Side」: HTTP 502".into()));
     }
     h.service.poll_works().unwrap();
     let partial = h.state().await;
-    let column = |number: u32| {
+    let title = |number: u32| {
         partial
             .works
             .iter()
             .find(|w| w.work.issue.0 == number)
-            .map(|w| w.column)
+            .map(|w| w.title.as_str())
     };
-    assert_eq!(column(1), Some(Column::InProgress));
-    assert_eq!(column(2), Some(Column::Todo));
+    assert_eq!(title(1), Some("W（新）"));
+    assert_eq!(title(2), Some("W"));
     assert_eq!(partial.sources[0].state, FetchState::Failed);
     assert_eq!(
         partial.sources[0].last_success_at,

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::attention_stats::STATS_CLOSED_LIMIT;
 use super::overlap_watch::OVERLAP_PREFIX;
+use super::schedules::FAILED_PREFIX as SCHEDULE_FAILED_PREFIX;
 use super::stall_watch::STALL_PREFIX;
 use super::{Service, invalid, lock, not_found};
 use crate::attention;
@@ -194,7 +195,9 @@ impl Service {
         let shown =
             |item: &AttentionItem| item.session.as_ref().is_none_or(|id| !hidden.contains(id));
         let is_notice = |item: &AttentionItem| {
-            item.id.0.starts_with(STALL_PREFIX) || item.id.0.starts_with(OVERLAP_PREFIX)
+            [STALL_PREFIX, OVERLAP_PREFIX, SCHEDULE_FAILED_PREFIX]
+                .iter()
+                .any(|prefix| item.id.0.starts_with(prefix))
         };
         // 自動の答えが多くても押し出されないよう、利用者の側の閉じた判断待ちだけを読む。
         let closed = inner
@@ -219,7 +222,11 @@ impl Service {
                 decided.push(item.clone());
                 continue;
             }
-            if !night.contains(item.created_at) {
+            // 前から開いていて、期限が来たのに、推す案で進めずに待たせているもの（#829・#844）。頼んだ bot は
+            // 進むつもりでいるので、答えるまで朝に知らせる。
+            let held = item.on_timeout == TimeoutDefault::Proceed
+                && item.deadline.is_some_and(|at| at < night.until);
+            if !night.contains(item.created_at) && !held {
                 continue;
             }
             match is_notice(item) {
@@ -257,6 +264,7 @@ impl Service {
         for list in &mut lists {
             list.sort_by_key(|item| item.created_at);
             list.iter_mut().for_each(attention::decorate);
+            self.mark_explained(list)?;
         }
         let [waiting, decided, declined, timed_out, notices] = lists;
         let undo = decided

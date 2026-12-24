@@ -19,9 +19,12 @@ async fn the_week_lists_answered_and_open_decisions_without_permission_checks() 
             edits: None,
         }),
         idempotency_key: key("w"),
+        approval: None,
     };
     let response = h.post("/v2/attention/d1/answer", &request).await;
     assert_eq!(response.status(), StatusCode::OK);
+    // 期間の終わり（今）は含まない。
+    h.advance(1);
 
     let review: WeeklyReview = read(h.get(weekly_review_paths::WEEKLY_REVIEW).await).await;
     assert_eq!(
@@ -32,6 +35,7 @@ async fn the_week_lists_answered_and_open_decisions_without_permission_checks() 
     assert_eq!(decided, ["d1"]);
     assert!(review.decisions[0].answer.is_some());
     assert!(!review.decisions[0].by_deck);
+    assert!(!review.pending[0].by_deck, "開いているものには付けない");
     let pending: Vec<&str> = review.pending.iter().map(|d| d.id.0.as_str()).collect();
     assert_eq!(pending, ["d2"]);
     assert!(review.incidents.is_empty());
@@ -147,6 +151,7 @@ async fn the_next_week_shows_what_happened_to_last_weeks_open_decisions() {
             text: "こうする".into(),
         }),
         idempotency_key: key("w"),
+        approval: None,
     };
     let response = h.post("/v2/attention/d2/answer", &request).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -268,4 +273,37 @@ async fn when_claude_cannot_pick_the_review_comes_back_with_the_reason_and_no_pi
     let empty = ask_picks(&other, false).await;
     assert!(empty.picks.unwrap().error.is_some());
     assert!(empty_picker.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_draining_deck_keeps_the_picks_it_has_but_starts_no_new_ones() {
+    let h = harness();
+    let picker = h.picker.clone();
+    h.emit(vec![DeckEvent::AttentionOpened(attention(
+        "d1",
+        AttentionKind::Decision,
+    ))]);
+    let drain = serde_json::json!({ "secs": 600 });
+    let ask = |redo| WeeklyPicksRequest {
+        redo,
+        ..WeeklyPicksRequest::default()
+    };
+    let path = weekly_review_paths::WEEKLY_PICKS;
+
+    // まだ選んでいない週は、選び始めずに断る。
+    read::<serde_json::Value>(h.post(deck_service::DRAIN_PATH, &drain).await).await;
+    error(h.post(path, &ask(false)).await, ApiErrorKind::Conflict).await;
+    assert!(picker.calls().is_empty());
+
+    // 解けたら選べる。
+    read::<serde_json::Value>(h.delete(deck_service::DRAIN_PATH).await).await;
+    picker.answer(vec![picked("材料", &["p1"])]);
+    let first = ask_picks(&h, false).await;
+    assert_eq!(first.picks.as_ref().unwrap().picks.len(), 1);
+
+    // 選んである週は、途中でも返す。選び直しは断る。
+    read::<serde_json::Value>(h.post(deck_service::DRAIN_PATH, &drain).await).await;
+    assert_eq!(ask_picks(&h, false).await.picks, first.picks);
+    error(h.post(path, &ask(true)).await, ApiErrorKind::Conflict).await;
+    assert_eq!(picker.calls().len(), 1);
 }

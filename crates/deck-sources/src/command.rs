@@ -126,7 +126,10 @@ impl SystemRunner {
     ) -> Result<CommandOutput, SourceError> {
         let stopped = || SourceError::Failed(format!("止めるので {program} を打ち切った"));
         if stop.load(Ordering::SeqCst) {
-            return Err(stopped());
+            // 起動していないので、何も届いていない。
+            return Err(SourceError::Unavailable(format!(
+                "止めるので {program} を起動しない"
+            )));
         }
         let mut child = command(program, args, env)
             .stdin(if input.is_some() {
@@ -193,8 +196,64 @@ impl SystemRunner {
 /// エラーの文に入れる stderr の長さ。
 const STDERR_CHARS: usize = 300;
 
+/// `stderr` の頭。`gh` は HTTP の番号を文の終わりに書くので、切り落としたら足す（利用制限の文は長く、番号が
+/// なくなると、受け取る側で見分けられない）。
 pub(crate) fn stderr_excerpt(output: &CommandOutput) -> String {
-    output.stderr.trim().chars().take(STDERR_CHARS).collect()
+    let text = output.stderr.trim();
+    let head: String = text.chars().take(STDERR_CHARS).collect();
+    match http_status(text) {
+        Some(status) if http_status(&head) != Some(status) => format!("{head}…（HTTP {status}）"),
+        _ => head,
+    }
+}
+
+/// 書き込みに使った `gh` の失敗を、反映されないと分かるものと、結果の分からないものに分ける。`what` は
+/// 何をしようとしたか。分からないもの（時間切れ、408、5xx、種類の分からない GraphQL のエラーなど）は
+/// [`SourceError::Failed`] にする。
+pub(crate) fn write_failure(output: &CommandOutput, what: &str) -> SourceError {
+    let message = format!("{what}: {}", stderr_excerpt(output));
+    if output.stderr.contains("HTTP 401") || output.stderr.contains("gh auth login") {
+        return SourceError::Unauthorized(message);
+    }
+    match http_status(&output.stderr) {
+        Some(408) => SourceError::Failed(message),
+        Some(400..=499) => SourceError::Refused(message),
+        Some(_) => SourceError::Failed(message),
+        None if NOT_CONNECTED.iter().any(|t| output.stderr.contains(t)) => {
+            SourceError::Unavailable(message)
+        }
+        None if graphql_refused(&output.stdout) => SourceError::Refused(message),
+        None => SourceError::Failed(message),
+    }
+}
+
+/// 接続の前に失敗したと分かる `gh` の文（要求は送られていない）。
+const NOT_CONNECTED: [&str; 3] = [
+    "error connecting to",
+    "dial tcp",
+    "net/http: TLS handshake timeout",
+];
+
+/// `gh` のエラーの文にある `HTTP 422` などの番号。
+pub(crate) fn http_status(stderr: &str) -> Option<u16> {
+    let at = stderr.find("HTTP ")?;
+    stderr[at + 5..].get(..3)?.parse().ok()
+}
+
+/// GraphQL の応答が、反映されないと分かる種類（権限・対象なし・条件の不成立）のエラーだけか。
+pub(crate) fn graphql_refused(body: &str) -> bool {
+    let Ok(reply) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let known = |error: &serde_json::Value| {
+        matches!(
+            error["type"].as_str(),
+            Some("FORBIDDEN" | "INSUFFICIENT_SCOPES" | "NOT_FOUND" | "UNPROCESSABLE")
+        )
+    };
+    reply["errors"]
+        .as_array()
+        .is_some_and(|errors| !errors.is_empty() && errors.iter().all(known))
 }
 
 #[cfg(test)]
@@ -265,7 +324,7 @@ mod tests {
         // 止めたあとは起動もしない。
         let refused = runner(30_000).run_until("sh", &["-c", "exit 0"], &[], None, &stop);
         assert!(
-            matches!(refused, Err(SourceError::Failed(_))),
+            matches!(refused, Err(SourceError::Unavailable(_))),
             "{refused:?}"
         );
     }
@@ -339,7 +398,7 @@ mod tests {
             &stop,
         );
         assert!(
-            matches!(refused, Err(SourceError::Failed(_))),
+            matches!(refused, Err(SourceError::Unavailable(_))),
             "{refused:?}"
         );
     }

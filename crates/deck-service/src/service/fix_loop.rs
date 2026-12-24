@@ -41,6 +41,7 @@ use std::time::Duration;
 
 use deck_sources::SystemRunner;
 
+use super::bot_control::Opening;
 use super::merge_queue::notices::{
     self, NoticeTarget, ci_passed_key, pick_writer, repo_key, works_of_pr, writers,
 };
@@ -57,6 +58,11 @@ pub const MAX_MINUTES_RANGE: std::ops::RangeInclusive<u32> = 5..=7 * 24 * 60;
 
 /// 判断待ちの ID の頭。
 const FIX_STOP_PREFIX: &str = "fix-loop:";
+
+/// CI の直しを止めたことを聞く判断待ちか。
+pub(crate) fn is_fix_stop(id: &AttentionId) -> bool {
+    id.0.starts_with(FIX_STOP_PREFIX)
+}
 
 /// 判断待ちの選択肢。先頭が「続けさせる」。
 const STOP_OPTIONS: [&str; 2] = [
@@ -717,7 +723,8 @@ impl Service {
         };
         let ask = stop_ask(pr, &head, failed.as_deref(), &reasons, &settings);
         match self.open_fix_stop(state, pr, &head, ask, now) {
-            Ok(id) => {
+            Ok(None) => {}
+            Ok(Some(id)) => {
                 if let Some(stop) = lock(&self.pr_notices)
                     .loops_mut()
                     .get_mut(&key)
@@ -734,7 +741,8 @@ impl Service {
         }
     }
 
-    /// 止めたことを、利用者の判断待ちとして開く。同じ ID の判断待ちが開いていれば、それを使う。
+    /// 止めたことを、利用者の判断待ちとして開く。同じ ID の判断待ちが開いていれば、それを使う。bot の停止中か
+    /// リポジトリが保護中なら、開かずに `None`（保留）。
     fn open_fix_stop(
         &self,
         state: &StoredState,
@@ -742,16 +750,16 @@ impl Service {
         head: &str,
         ask: String,
         now: Timestamp,
-    ) -> Result<AttentionId, StoreError> {
+    ) -> Result<Option<AttentionId>, StoreError> {
         let target = NoticeTarget::Pr(pr.clone());
         let writers = writers(state, &target);
         let session = pick_writer(&writers).map(|s| s.id.clone());
         let work = works_of_pr(state, pr).next().cloned();
         let base = fix_stop_id(pr, head);
-        let mut inner = lock(&self.inner);
-        let id = match inner.store.attention(&base) {
+        let known = lock(&self.inner).store.attention(&base);
+        let id = match known {
             // 前に開いて、記録に書く前に止まったもの。
-            Ok(item) if item.status == AttentionStatus::Open => return Ok(base),
+            Ok(item) if item.status == AttentionStatus::Open => return Ok(Some(base)),
             // 同じ head で前に閉じた判断待ちがある（ID は使い回せない）。時刻を足して別にする。
             Ok(_) => AttentionId(format!("{}:{:x}", base.0, now.unix_secs())),
             Err(_) => base,
@@ -777,12 +785,17 @@ impl Service {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
         };
-        self.record(&mut inner, now, DeckEvent::AttentionOpened(item))?;
-        Ok(id)
+        // 停止中と保護中は開かない。記録に ID を書かないので、再開後の回が開く。
+        match self.bot_open_attention(pr.repo(), item, |_| Ok(true))? {
+            Opening::Opened => Ok(Some(id)),
+            // 時刻を足した ID も使われていた。次の回に、別の時刻で開き直す。
+            Opening::Exists | Opening::Held | Opening::Moot => Ok(None),
+        }
     }
 
     /// 止めたときの判断待ちが開いていれば、失効させる（CI が通ったか PR が閉じたか、記録がない）。

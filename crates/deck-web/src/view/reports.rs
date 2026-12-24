@@ -5,17 +5,19 @@
 //! （GitHub の Issue・PR か、Deck のスレッド）を開く。
 
 use deck_api::{
-    HistoryContent, HistoryItem, HistoryLineKind, ProjectHistory, ProjectId, ReportMediaKind,
-    ThreadPost, ThreadRoute,
+    HistoryContent, HistoryLineKind, ProjectHistory, ProjectId, ReportMediaKind, ThreadPost,
+    ThreadRoute,
 };
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::markdown::safe_external;
-use crate::reports::{self, Target};
+use crate::outbox::Fetches;
+use crate::reports::{self, Row, Target};
 use crate::route;
 use crate::sync::Shared;
+use crate::view::load::paced;
+use crate::view::small::{For, Show, click_fn, effect, follow, memo, spawn_local};
 use crate::view::time::local_time;
 
 #[component]
@@ -27,16 +29,16 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let loading_first = RwSignal::new(false);
     let loading_older = RwSignal::new(false);
-    // 最初のページの取り直しの通し番号。重なったときは、最後に始めたものの結果だけを使う。
-    let latest = StoredValue::new(0_u64);
-    let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
+    // 最初のページの取り直しで、どの応答を当てるか。
+    let fetches = StoredValue::new(Fetches::default());
+    let saver = memo(move |_| shared.mode.get().mode.is_saver());
     // 出来事が届くたびに変わる値。
-    let pulse = Memo::new(move |_| {
+    let pulse = memo(move |_| {
         shared
             .timeline
             .with(|live| (live.generation, live.entries.len()))
     });
-    let name = Memo::new(move |_| {
+    let name = memo(move |_| {
         let project = project.get_value();
         shared
             .snapshot
@@ -49,13 +51,15 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
     });
 
     let load_first = move || {
-        let id = latest.get_value() + 1;
-        latest.set_value(id);
+        let Some(ticket) = fetches.try_update_value(Fetches::ask) else {
+            return;
+        };
         loading_first.set(true);
         let project = project.get_value();
         spawn_local(async move {
             let result = client::fetch_project_history(&project, None).await;
-            if history.is_disposed() || latest.get_value() != id {
+            // 画面を離れたか、もっと新しい応答を当てた。
+            if fetches.try_update_value(|f| f.accept(ticket)) != Some(true) {
                 return;
             }
             loading_first.set(false);
@@ -100,14 +104,21 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
         });
     };
 
+    // スレッドへの報告は全体の流れに載らないので、スレッドの出来事も追う。
+    let changed = paced(shared, move || {
+        follow(pulse);
+        shared.thread_events.track();
+    });
     // 出来事が届いたら最初のページを取り直す。省通信の間は、最初の1回のあとは操作を待つ。
-    Effect::new(move |_| {
-        pulse.track();
+    effect(move |_| {
+        changed.track();
         if saver.get() && history.with_untracked(Option::is_some) {
             return;
         }
         load_first();
     });
+
+    let rows = memo(move |_| history.with(|h| h.as_ref().map(reports::rows).unwrap_or_default()));
 
     view! {
         <div class="page-head">
@@ -121,7 +132,7 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
         {move || error.get().map(|error| view! { <p class="notice notice-error" role="alert">{error}</p> })}
         <Show when=move || saver.get() || error.with(Option::is_some)>
             <div class="actions">
-                <button type="button" on:click=move |_| load_first() disabled=move || loading_first.get()>
+                <button type="button" on:click=click_fn(move |_| load_first()) disabled=move || loading_first.get()>
                     "読み直す"
                 </button>
             </div>
@@ -134,28 +145,18 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
                 })
                 .map(|text| view! { <p class="weak">{text}</p> })
         }}
-        {move || {
-            history.with(|h| {
-                h.as_ref().filter(|h| !h.items.is_empty()).map(|h| {
-                    // 直前の行と同じスレッドへの報告なら、題をくり返さない。
-                    let mut previous: Option<deck_api::ThreadId> = None;
-                    let rows = h
-                        .items
-                        .iter()
-                        .map(|item| {
-                            let thread = reports::post_thread(item).cloned();
-                            let repeated = thread.is_some() && thread == previous;
-                            previous = thread;
-                            item_view(h, item.clone(), saver, repeated)
-                        })
-                        .collect_view();
-                    view! { <ol class="history" aria-label="進捗" data-ui="history">{rows}</ol> }
-                })
-            })
-        }}
+        <Show when=move || history.with(|h| h.as_ref().is_some_and(|h| !h.items.is_empty()))>
+            <ol class="history" aria-label="進捗" data-ui="history">
+                <For
+                    each=move || rows.get()
+                    key=|row| row.key.clone()
+                    children=move |row| item_view(row, rows, saver)
+                />
+            </ol>
+        </Show>
         <Show when=move || history.with(|h| h.as_ref().is_some_and(|h| h.has_more))>
             <div class="actions history-older">
-                <button type="button" on:click=move |_| load_older() disabled=move || loading_older.get()>
+                <button type="button" on:click=click_fn(move |_| load_older()) disabled=move || loading_older.get()>
                     {move || if loading_older.get() { "読み込み中…" } else { "↓ 古い履歴を読み込む" }}
                 </button>
             </div>
@@ -173,24 +174,28 @@ fn line_label(kind: HistoryLineKind) -> &'static str {
     }
 }
 
-/// `repeated` は、直前の行と同じスレッドへの報告。題をくり返さない。
-fn item_view(
-    history: &ProjectHistory,
-    item: HistoryItem,
-    saver: Memo<bool>,
-    repeated: bool,
-) -> AnyView {
+fn item_view(row: Row, rows: Memo<Vec<Row>>, saver: Memo<bool>) -> AnyView {
+    let Row {
+        key, item, title, ..
+    } = row;
+    // くり返しなので隠した題は、直前の行との間に別の行が入ったら出す。出した題は、上に同じスレッドの報告が
+    // 増えても残す（押そうとしたリンクや焦点が消えないように）。
+    let titled = memo(move |before: Option<&bool>| {
+        before == Some(&true)
+            || rows.with(|rows| rows.iter().any(|row| row.key == key && !row.repeated))
+    });
     let time = local_time(item.at);
     let target = reports::target(&item);
     match item.content {
         HistoryContent::Line(line) => {
             let label = line_label(line.kind);
-            let title = line
-                .thread
-                .as_ref()
-                .filter(|_| repeated)
-                .and_then(|thread| reports::thread_title(history, thread));
-            let text = reports::without_repeated_title(&line.text, title).to_owned();
+            let text = {
+                let text = line.text.clone();
+                move || {
+                    let title = title.as_deref().filter(|_| !titled.get());
+                    reports::without_repeated_title(&text, title).to_owned()
+                }
+            };
             // 報告の行には、書いた人（名乗り）を出す。名乗りのない投稿はそう書く（#373）。
             let author = (line.kind == HistoryLineKind::Post).then(|| {
                 let name = line.author.clone().unwrap_or_else(|| "名乗りなし".to_owned());
@@ -216,9 +221,7 @@ fn item_view(
             view! { <li class="history-item">{row}</li> }.into_any()
         }
         HistoryContent::Post(post) => {
-            let title = reports::thread_title(history, &post.thread)
-                .unwrap_or("報告")
-                .to_string();
+            let title = title.unwrap_or_else(|| "報告".to_owned());
             let href = route::thread_href(&post.thread);
             let meta = format!(
                 "{time}{}",
@@ -233,7 +236,7 @@ fn item_view(
                 <li class="history-item">
                     <article class="card history-post" data-ui="history-post" data-ui-key=post.id.0.clone()>
                         <p class="meta">
-                            {(!repeated).then(|| view! { <a href=href>{title}</a> " " })}
+                            {move || titled.get().then(|| view! { <a href=href.clone()>{title.clone()}</a> " " })}
                             <span class="weak">{meta}</span>
                         </p>
                         {media_view(&post, saver)}

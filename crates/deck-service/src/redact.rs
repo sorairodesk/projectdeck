@@ -22,7 +22,7 @@
 //!   Claude Code の会話の記録から読んだ発言もここを通る）の2か所で伏せる。
 //!
 //! 秘密鍵は、頭の行（ダッシュ5つ・BEGIN・… PRIVATE KEY・ダッシュ5つ）から終わりの行までを伏せる。
-//! 終わりの行がなければ、文の終わりまでを伏せる。
+//! 終わりの行がなければ、文の終わりまでを伏せる。説明の文だけは、あとの説明を残す（[`redacted_note`]）。
 //!
 //! 途中経過は届いた分ずつ来るので、2つの途中経過にまたがる値がある（#617）。[`DeltaTails`] が
 //! セッションごとに直前の途中経過の末尾を持ち、末尾が秘密の形の頭になりうるときだけ、その末尾を次の
@@ -44,6 +44,16 @@ struct Secret {
     /// 先頭の文字のあとに、少なくともこれだけ続けば秘密とみなす。
     min: usize,
     chars: fn(char) -> bool,
+}
+
+impl Secret {
+    /// `text` の頭がこの形なら、その長さ。
+    fn len_at(&self, text: &str) -> Option<usize> {
+        let rest = text.strip_prefix(self.prefix)?;
+        // 続く文字は ASCII だけなので、文字数とバイト数は同じ。
+        let run = rest.chars().take_while(|c| (self.chars)(*c)).count();
+        (run >= self.min).then_some(self.prefix.len() + run)
+    }
 }
 
 fn alnum(c: char) -> bool {
@@ -125,7 +135,7 @@ const KEY_DASHES: &str = "-----";
 const KEY_BEGIN: &str = "BEGIN";
 const KEY_END_WORD: &str = "END";
 const KEY_KIND: &str = "PRIVATE KEY";
-const PRIVATE_KEY: &str = "秘密鍵";
+pub(crate) const PRIVATE_KEY: &str = "秘密鍵";
 
 /// 伏せたものの種類ごとの件数。値は持たない。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -183,7 +193,8 @@ fn key_header(text: &str, from: usize) -> Option<usize> {
         if text[at..line_end].contains(&format!("{KEY_KIND}{KEY_DASHES}")) {
             return Some(at);
         }
-        search = at + begin.len();
+        // この行の後ろのほうにも、頭の行の終わりはない（1つずつ見直すと、長い行で時間がかかる）。
+        search = line_end;
     }
     None
 }
@@ -202,20 +213,33 @@ fn key_ranges(text: &str) -> Vec<Range<usize>> {
 
 /// `at` の頭の行から始まる秘密鍵の終わり。終わりの行がなければ文の終わり。
 fn key_end(text: &str, at: usize) -> usize {
-    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+    key_footer(text, header_end(text, at)).map_or(text.len(), |footer| footer.end)
+}
+
+/// `at` から始まる頭の行の、終わりのダッシュのあと。
+fn header_end(text: &str, at: usize) -> usize {
     let close = format!("{KEY_KIND}{KEY_DASHES}");
-    let after_header = text[at..]
+    text[at..]
         .find(&close)
-        .map_or(text.len(), |found| at + found + close.len());
-    text[after_header..]
-        .find(&end_mark)
-        .and_then(|found| {
-            let end_at = after_header + found;
-            text[end_at..]
-                .find(&close)
-                .map(|close_at| end_at + close_at + close.len())
-        })
-        .unwrap_or(text.len())
+        .map_or(text.len(), |found| at + found + close.len())
+}
+
+/// `from` 以降で最初の、秘密鍵の終わりの行（ダッシュ5つ・END・… PRIVATE KEY・ダッシュ5つ）。間にダッシュ5つが
+/// あるものは認めない。認めると、文の途中の `-----END` や証明書の終わりの行から、続く別の鍵の頭の行までを終わりの
+/// 行と読み、その鍵の中身が残る（#1542）。
+fn key_footer(text: &str, from: usize) -> Option<Range<usize>> {
+    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+    let mut search = from;
+    while let Some(found) = text[search..].find(&end_mark) {
+        let at = search + found;
+        let name = at + end_mark.len();
+        let name_end = name + text[name..].find(KEY_DASHES)?;
+        if text[name..name_end].ends_with(KEY_KIND) {
+            return Some(at..name_end + KEY_DASHES.len());
+        }
+        search = name;
+    }
+    None
 }
 
 /// 頭の行の1つずつから始めて読んだ秘密鍵の範囲（重なりは除かない）。前の鍵の続きとして読まれた頭の行も、
@@ -243,23 +267,126 @@ fn token_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
 fn token_ranges_by_index(text: &str) -> Vec<(Range<usize>, usize)> {
     let mut ranges = Vec::new();
     for (index, secret) in SECRETS.iter().enumerate() {
+        let mut done = 0;
         for (at, _) in text.match_indices(secret.prefix) {
-            let before = text[..at].chars().next_back();
-            if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            // 前に見つけた範囲の中から始まるものは、同じ所で終わる。1つずつ見直すと、同じ頭が並ぶ長い文で
+            // 時間がかかる。
+            if at < done || mid_word(&text[..at]) {
                 continue;
             }
-            let start = at + secret.prefix.len();
-            // 続く文字は ASCII だけなので、文字数とバイト数は同じ。
-            let run = text[start..]
-                .chars()
-                .take_while(|c| (secret.chars)(*c))
-                .count();
-            if run >= secret.min {
-                ranges.push((at..start + run, index));
+            if let Some(len) = secret.len_at(&text[at..]) {
+                done = at + len;
+                ranges.push((at..done, index));
             }
         }
     }
     ranges
+}
+
+/// `text` の頭がトークンなら、その長さ・これだけあればトークンとみなす長さ・種類（前の文字は見ない）。
+pub(crate) fn token_at_start(text: &str) -> Option<(usize, usize, &'static str)> {
+    SECRETS.iter().find_map(|secret| {
+        let len = secret.len_at(text)?;
+        Some((len, secret.prefix.len() + secret.min, secret.name))
+    })
+}
+
+/// `before` の続きが語の途中か（トークンの頭とはみなさない）。
+fn mid_word(before: &str) -> bool {
+    before.ends_with(|c: char| c.is_ascii_alphanumeric()) && !after_escape(before)
+}
+
+/// `before` の終わりが逃がしの書き方か。続く文字は、語の途中ではなく頭（#829・#920）。どれも終わりから決まった
+/// 長さだけを見る（数字の並ぶ長い文で、1文字ずつ呼ばれるため）。
+fn after_escape(before: &str) -> bool {
+    let before = before.as_bytes();
+    after_escaped_char(before) || after_percent(before) || after_terminal_code(before)
+}
+
+/// 文字で書いた改行など（`\n`・`\0`・`\u000a`・`\x0a`・`\012`）。JSON を文字にした値や、型の違う引数の失敗の文では、
+/// 改行や日本語がこの形になる。
+fn after_escaped_char(before: &[u8]) -> bool {
+    let hex = |mark: &[u8], digits: usize| {
+        before.len().checked_sub(digits).is_some_and(|at| {
+            before[..at].ends_with(mark) && before[at..].iter().all(u8::is_ascii_hexdigit)
+        })
+    };
+    matches!(before, [.., b'\\', b'n' | b'r' | b't' | b'b' | b'f' | b'0'])
+        || matches!(before, [.., b'\\', b'0'..=b'3', b'0'..=b'7', b'0'..=b'7'])
+        || hex(b"\\u", 4)
+        || hex(b"\\x", 2)
+}
+
+/// URL の逃がし（`%3D`）。重ねて逃がしたもの（`%253D`）も。
+fn after_percent(before: &[u8]) -> bool {
+    let Some(at) = before.len().checked_sub(2) else {
+        return false;
+    };
+    let (mut rest, code) = before.split_at(at);
+    if !code.iter().all(u8::is_ascii_hexdigit) {
+        return false;
+    }
+    for _ in 0..4 {
+        let Some(outer) = rest.strip_suffix(b"25") else {
+            break;
+        };
+        rest = outer;
+    }
+    rest.ends_with(b"%")
+}
+
+/// 端末の色などの逃がし：`ESC[` のあとに数字と `;` など、終わりに英字1文字（`ESC[1;32m`・`ESC[K`）。ESC は、そのままの
+/// 文字のほか、文字で書いた形（[`ends_with_esc`]）も見る。色（`[32m`）は、ESC が落ちていても見る。文字の集まりを選ぶ
+/// `ESC(B` など、ESC に続く短い形も見る。
+fn after_terminal_code(before: &[u8]) -> bool {
+    /// 数字と `;` などの長さの上限。
+    const PARAMS_MAX: usize = 48;
+    let Some((&last, head)) = before.split_last() else {
+        return false;
+    };
+    if !last.is_ascii_alphanumeric() {
+        return false;
+    }
+    // `ESC(B`・`ESC7`
+    let short = head.strip_suffix(b"(").or(head.strip_suffix(b")"));
+    if short.is_some_and(ends_with_esc) || head.ends_with(b"\x1b") {
+        return true;
+    }
+    if !last.is_ascii_alphabetic() {
+        return false;
+    }
+    let params = head
+        .iter()
+        .rev()
+        .take(PARAMS_MAX)
+        .take_while(|b| matches!(b, b'0'..=b'?'))
+        .count();
+    let (open, params) = head.split_at(head.len() - params);
+    // ESC と `[` を1文字にしたもの（U+009B）。
+    if open.ends_with("\u{9b}".as_bytes()) {
+        return true;
+    }
+    let Some(esc) = open
+        .strip_suffix(b"[")
+        .or(open.strip_suffix(b"%5B"))
+        .or(open.strip_suffix(b"%5b"))
+    else {
+        return false;
+    };
+    ends_with_esc(esc) || (last == b'm' && params.iter().any(u8::is_ascii_digit))
+}
+
+/// `text` の終わりが ESC か。文字で書いた形（`\x1b`・`\u001b`・`\u{1b}`・`\033`・`\e`・`^[`・`%1B`・`␛`）も。
+fn ends_with_esc(text: &[u8]) -> bool {
+    const WRITTEN: [&str; 8] = [
+        "\\x1b", "\\u001b", "\\u{1b}", "\\033", "\\e", "^[", "%1b", "␛",
+    ];
+    text.ends_with(b"\x1b")
+        || WRITTEN.iter().any(|esc| {
+            text.len()
+                .checked_sub(esc.len())
+                .is_some_and(|at| text[at..].eq_ignore_ascii_case(esc.as_bytes()))
+        })
 }
 
 // ---- 個人情報の形 ----
@@ -273,7 +400,7 @@ const MY_NUMBER: &str = "マイナンバー";
 const EMAIL: &str = "メールアドレス";
 
 /// 個人情報の形の種類（秘密の形と重なれば、秘密のほうを数える）。
-fn personal(kind: &str) -> bool {
+pub(crate) fn personal(kind: &str) -> bool {
     matches!(kind, PHONE | CARD | MY_NUMBER | EMAIL)
 }
 
@@ -293,7 +420,8 @@ fn joins_numbers(c: char, wide: bool) -> bool {
 fn number_before(text: &str, at: usize, wide: bool) -> bool {
     let mut back = text[..at].chars().rev();
     match back.next() {
-        Some(c) if c.is_ascii_alphanumeric() || c == '_' => true,
+        // `\n` や色の逃がしの終わりは、続きではない。
+        Some(c) if c.is_ascii_alphanumeric() || c == '_' => !after_escape(&text[..at]),
         Some(c) if joins_numbers(c, wide) => back.next().is_some_and(|c| c.is_ascii_digit()),
         _ => false,
     }
@@ -702,7 +830,8 @@ fn pii_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
     let mut ranges = email_ranges(text);
     let mut prev_digit = false;
     for (at, c) in text.char_indices() {
-        let digit_start = c.is_ascii_digit() && !prev_digit;
+        // 数字で終わる逃がし（`%20`・`\u53f7`）のあとの数字は、そこから始まる数としても見る。
+        let digit_start = c.is_ascii_digit() && (!prev_digit || after_escape(&text[..at]));
         prev_digit = c.is_ascii_digit();
         let found = if digit_start {
             if number_before(text, at, false) {
@@ -746,7 +875,7 @@ fn without_overlaps(
 
 /// 伏せる形の範囲と種類を、重なりを除いて頭の順に返す。秘密（秘密鍵とトークン）に重なる個人情報の形は
 /// 除く（URL の `user:token@host` をメールアドレスと数えず、トークンとして数えるため）。
-fn shape_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
+pub(crate) fn shape_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
     let mut secrets: Vec<(Range<usize>, &'static str)> = key_ranges(text)
         .into_iter()
         .map(|range| (range, PRIVATE_KEY))
@@ -814,6 +943,82 @@ pub(crate) fn redacted(text: &str) -> String {
     redact(text).map_or_else(|| text.to_string(), |(redacted, _)| redacted)
 }
 
+/// 説明の文（レビューの理由など）を伏字にした写し。[`redacted`] と違い、秘密鍵の終わりの行がなければ、頭の行と、
+/// そのあとの鍵の中身らしい所（[`without_key_body`]）だけを伏せる。頭の行の形に触れただけの文で、そのあとに書いた
+/// 説明まで消さないため。
+pub(crate) fn redacted_note(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    // 終わりの行のない頭の行のあとか。そのあとに終わりの行はない。
+    let mut open = false;
+    loop {
+        let header = key_header(rest, 0).map(|at| (at, header_end(rest, at)));
+        let plain = redacted(&rest[..header.map_or(rest.len(), |(at, _)| at)]);
+        out.push_str(&match open {
+            true => without_key_body(&plain),
+            false => plain,
+        });
+        let Some((at, after)) = header else {
+            return out;
+        };
+        out.push_str(&mask(PRIVATE_KEY));
+        open = open || key_footer(rest, after).is_none();
+        rest = match open {
+            true => &rest[after..],
+            false => &rest[key_end(rest, at)..],
+        };
+    }
+}
+
+/// 鍵の中身とみなす、続いた文字の最短。
+const KEY_BODY_MIN: usize = 16;
+/// 頭の行か鍵の中身のすぐ次の行なら、これだけ続けば中身とみなす。
+const KEY_BODY_NEXT_MIN: usize = 8;
+
+/// 頭の行のあとの文 `text` の、鍵の中身らしい所を伏せた写し。base64 の文字の並びで、大文字・小文字・数字がそろうものを中身とみなす。道のり・
+/// URL・コミットの SHA は、どれかがそろわないので残る。中身の最後の行が [`KEY_BODY_NEXT_MIN`] 文字より短いと、その切れ端は残る。
+fn without_key_body(text: &str) -> String {
+    let body = |c: char| c.is_ascii_alphanumeric() || "+/=-_%".contains(c);
+    let count = |run: &str, kind: fn(&char) -> bool| run.chars().filter(kind).count();
+    let looks_like_body = |run: &str, next: bool| {
+        let digits = count(run, char::is_ascii_digit);
+        let lower = count(run, char::is_ascii_lowercase);
+        // 文の頭の大文字は数えない。
+        let upper = count(run.get(1..).unwrap_or(""), char::is_ascii_uppercase);
+        if next && run.len() >= KEY_BODY_NEXT_MIN {
+            return upper > 0 || (digits > 0 && lower > 0);
+        }
+        // 鍵なら数字は6文字に1つほどある。長い道のりに数字が1つ混ざっただけのものは残す。
+        run.len() >= KEY_BODY_MIN && lower > 0 && upper > 0 && digits > run.len() / 24
+    };
+    let mut out = String::new();
+    let mut rest = text;
+    // 頭の行の次の行は、中身の続きと同じに見る（改行は、文字で書いた `\\n` のこともある）。
+    let mut next = rest.trim_start_matches(' ').starts_with(['\r', '\n', '\\']);
+    while let Some(start) = rest.find(body) {
+        let gap = &rest[..start];
+        let mut end = start;
+        // JSON の `\/` は、`/` と同じに読む。
+        while let Some(c) = rest[end..].chars().next() {
+            if !body(c) && !rest[end..].starts_with("\\/") {
+                break;
+            }
+            end += c.len_utf8();
+        }
+        let run = &rest[start..end];
+        next = next && !gap.chars().any(char::is_alphanumeric);
+        next = looks_like_body(run, next);
+        out.push_str(gap);
+        match next {
+            true => out.push_str(&mask(PRIVATE_KEY)),
+            false => out.push_str(run),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// 文の秘密だけを伏字にして、伏せたものを `found` に足す。
 fn redact_secrets_in_place(text: &mut String, found: &mut Found) {
     if let Some((redacted, hit)) = redact_secrets(text) {
@@ -841,14 +1046,14 @@ pub(crate) fn redact_diff(files: &mut [DiffFile]) -> Found {
         for hunk in &mut file.hunks {
             for line in &mut hunk.lines {
                 if inside.contains(&line.kind) {
-                    let closes = line.text.contains(&end_mark);
+                    let closes = line.text.contains(&end_mark) && !opens_key(&line.text);
                     line.text = mask(PRIVATE_KEY);
                     if closes {
                         inside.retain(|kind| *kind != line.kind);
                     }
                     continue;
                 }
-                let opens = key_header(&line.text, 0).is_some() && !line.text.contains(&end_mark);
+                let opens = opens_key(&line.text);
                 redact_in_place(&mut line.text, &mut found);
                 if opens {
                     inside.push(line.kind);
@@ -857,6 +1062,32 @@ pub(crate) fn redact_diff(files: &mut [DiffFile]) -> Found {
         }
     }
     found
+}
+
+/// ファイルの行を、頭から順に伏字にする。秘密鍵は、頭の行から終わりの行まで全部伏せる。行の数は変えない
+/// （行の番号がずれないように、つないだ文には掛けない）。一部だけを見せるときも、鍵の途中から始まらないよう、
+/// 切り出す前に全部の行に掛ける。
+pub(crate) fn redact_lines(lines: &mut [String]) {
+    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+    let mut inside = false;
+    let mut found = Found::default();
+    for line in lines {
+        let before = inside;
+        inside = opens_key(line) || (before && !line.contains(&end_mark));
+        if before {
+            *line = mask(PRIVATE_KEY);
+        } else {
+            redact_in_place(line, &mut found);
+        }
+    }
+}
+
+/// この行の終わりで、秘密鍵の中にいるか（頭の行があり、そのあとに終わりの行がない）。終わりの行と次の頭の
+/// 行が、1行につながっていることもある。
+fn opens_key(line: &str) -> bool {
+    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+    let from = line.rfind(&end_mark).map_or(0, |at| at + end_mark.len());
+    key_header(line, from).is_some()
 }
 
 /// 発言の本文（文・ツールの入力・ツールの結果）を伏字にする。添付と省いた区切りには文がない。
@@ -969,15 +1200,13 @@ impl Open {
                 .map_or((text.len(), false), |at| (at, true)),
             Open::Key => {
                 let joined = format!("{before}{text}");
-                let close = format!("{KEY_KIND}{KEY_DASHES}");
-                joined
-                    .match_indices(&format!("{KEY_DASHES}{KEY_END_WORD}"))
-                    .find_map(|(at, _)| {
-                        let end = at + joined[at..].find(&close)? + close.len();
-                        // 終わりの行がまるごと前にあれば、それはこの鍵のものではない（前の鍵の分）。
-                        (end > before.len()).then(|| (end - before.len(), true))
-                    })
-                    .unwrap_or((text.len(), false))
+                // 終わりの行がまるごと前にあれば、それはこの鍵のものではない（前の鍵の分）。
+                std::iter::successors(key_footer(&joined, 0), |footer| {
+                    key_footer(&joined, footer.end)
+                })
+                .find(|footer| footer.end > before.len())
+                .map(|footer| (footer.end - before.len(), true))
+                .unwrap_or((text.len(), false))
             }
         }
     }
@@ -1006,12 +1235,10 @@ fn secret_name(shape: Option<usize>) -> &'static str {
 /// （`-----END` だけ届いた）まだ閉じていないとみなす。トークンは、いちばん前から始まるもの（中に別の
 /// 先頭の文字があっても、外側の形の文字が続く）。
 fn open_at(text: &str, end: usize, secrets: &[(Range<usize>, Option<usize>)]) -> Option<Open> {
-    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
-    let close = format!("{KEY_KIND}{KEY_DASHES}");
     let reaching = || secrets.iter().filter(|(range, _)| range.end == end);
     let key_open = reaching().any(|(range, shape)| {
         let key = &text[range.clone()];
-        shape.is_none() && !(key.contains(&end_mark) && key.ends_with(&close))
+        shape.is_none() && key_footer(key, header_end(key, 0)).is_none()
     });
     if key_open {
         return Some(Open::Key);
@@ -1031,11 +1258,7 @@ fn could_start(text: &str, at: usize) -> bool {
     if rest.is_empty() {
         return false;
     }
-    let after_word = text[..at]
-        .chars()
-        .next_back()
-        .is_some_and(|c| c.is_ascii_alphanumeric());
-    let token = !after_word
+    let token = !mid_word(&text[..at])
         && SECRETS.iter().any(|secret| {
             if rest.len() < secret.prefix.len() {
                 secret.prefix.starts_with(rest)
@@ -1515,6 +1738,123 @@ mod tests {
         lines.join("\n")
     }
 
+    /// 文字で書いた改行の直後は語の頭とみなす。語の途中にある形は、今までどおり伏せない。
+    #[test]
+    fn a_token_after_an_escaped_newline_is_hidden() {
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        for before in [
+            "A\\n",
+            "A\\r\\n",
+            "\\t",
+            "\\u000a",
+            "あ\\u000A",
+            "\\b",
+            "\\f",
+            "\\0",
+        ] {
+            let hidden = redacted(&format!("{before}{token}"));
+            assert_eq!(hidden, format!("{before}[伏字: GitHub のトークン]"));
+        }
+        for before in ["n", "A", "u000a", "\\x"] {
+            let text = format!("{before}{token}");
+            assert_eq!(redacted(&text), text);
+        }
+    }
+
+    /// 鍵や番号の直前に来る、語の続きではない書き方：端末の色など、URL の逃がし、文字で書いた改行など。
+    const ESCAPES: [&str; 38] = [
+        "\u{1b}[32m",
+        "\u{1b}[1;38;2;255;100;0m",
+        "\u{1b}[m",
+        "\u{1b}[K",
+        "\u{1b}[0K",
+        "\u{1b}[?25h",
+        "\u{1b}(B",
+        "\u{1b}7",
+        "\u{9b}32m",
+        "[32m",
+        "語[0;1m",
+        "\\x1b[32m",
+        "\\x1B[m",
+        "\\u001b[1;32m",
+        "\\u001B[K",
+        "\\u{1b}[K",
+        "\\033[0K",
+        "\\e[K",
+        "^[[32m",
+        "^[[K",
+        "␛[K",
+        "%1B%5B32m",
+        "%1b[K",
+        "token%3D",
+        "a%3d",
+        "a%253D",
+        "a%25253D",
+        "q=%20",
+        "x%0A",
+        "A\\n",
+        "A\\r\\n",
+        "a\\t",
+        "\\0",
+        "\\u000a",
+        "番\\u53f7",
+        "\\x0a",
+        "\\x3D",
+        "\\012",
+    ];
+
+    /// 語の途中の書き方。逃がしに似ていても、形がそろわなければ語の続き。
+    const WORDS: [&str; 14] = [
+        "m", "32m", "ESC32m", "[m", "[K", "[32K", "[;m", "3D", "%3", "%G1", "a%x3D", "x1b", "\\x3",
+        "u000a",
+    ];
+
+    #[test]
+    fn a_token_after_an_escape_is_hidden() {
+        let token = github_token();
+        for before in ESCAPES {
+            let text = format!("{before}{token} 後");
+            let hidden = format!("{before}[伏字: GitHub のトークン] 後");
+            assert_eq!(redacted(&text), hidden, "{before:?}");
+            assert_eq!(kind_in(&text), Some("GitHub のトークン"), "{before:?}");
+            // 途中経過が短く分かれて届いても、逃がしの途中で割れても同じ。
+            for size in [1, 2, 3, 5, 7, 20] {
+                let (out, ..) = stream(&chunks(&text, size));
+                assert_eq!(out, hidden, "{before:?} {size}");
+            }
+        }
+        for before in WORDS {
+            let text = format!("{before}{token} 後");
+            assert_eq!(redacted(&text), text, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn a_number_after_an_escape_is_hidden() {
+        for (number, kind) in [
+            ("090-1234-5678", PHONE),
+            ("09012345678", PHONE),
+            ("+81 90-1234-5678", PHONE),
+            ("(03)1234-5678", PHONE),
+            ("4111 1111 1111 1111", CARD),
+            ("4111111111111111", CARD),
+        ] {
+            for before in ESCAPES {
+                let text = format!("{before}{number} 後");
+                assert_eq!(
+                    redacted(&text),
+                    format!("{before}[伏字: {kind}] 後"),
+                    "{before:?} {number}"
+                );
+            }
+            // かっこのあとの数字は、かっこの前が何でも番号の頭として見る（前から）。
+            for before in WORDS.iter().filter(|_| !number.starts_with('(')) {
+                let text = format!("{before}{number} 後");
+                assert_eq!(kinds(&text), "", "{before:?} {number}");
+            }
+        }
+    }
+
     #[test]
     fn attention_text_is_hidden_and_cannot_be_edited_from_the_hidden_copy() {
         let token = github_token();
@@ -1632,6 +1972,77 @@ mod tests {
             "[伏字: 秘密鍵]",
             "終わりがなければ最後まで"
         );
+    }
+
+    /// 説明の文では、終わりの行がなくても、あとの説明を残す。鍵の中身は残さない。
+    #[test]
+    fn a_note_about_a_key_header_keeps_what_follows() {
+        let header = format!("{KEY_DASHES}{KEY_BEGIN} {KEY_KIND}{KEY_DASHES}");
+        assert_eq!(
+            redacted_note(&format!(
+                "表に `{header}` がない。直すのは a.rs。\n再現: cargo test"
+            )),
+            "表に `[伏字: 秘密鍵]` がない。直すのは a.rs。\n再現: cargo test"
+        );
+        let body = "MIIEowIBAAKCAQEA/+x9".repeat(3);
+        let token = github_token();
+        for text in [
+            format!("{header}\n{body}\n{body}\nここで切れた。{token}"),
+            format!("+{header}\n+Proc-Type: 4,ENCRYPTED\n+\n+{body}\nここで切れた。{token}"),
+            format!("{header}\\n{body}\\n{header} ここで切れた。{token}"),
+        ] {
+            let note = redacted_note(&text);
+            assert!(!note.contains("MIIEow") && !note.contains(&token), "{note}");
+            assert!(
+                !note.contains(KEY_BEGIN) && note.contains("ここで切れた"),
+                "{note}"
+            );
+        }
+        // 狭い折り返し、`/` の別の書き方、base64url でも、中身は残さない。
+        let body = "MIIEowIBAAKCAQEAx9Yz7Qk/3Rv+Tn5bWc8LpJ2h/G6sDf4Ua0eXmN1oViZrHtCy";
+        let wrapped = |width: usize| {
+            let bytes = body.as_bytes().chunks(width);
+            let lines: Vec<&str> = bytes.map(|b| std::str::from_utf8(b).unwrap()).collect();
+            lines.join("\n")
+        };
+        for body in [
+            wrapped(16),
+            wrapped(20),
+            wrapped(23),
+            body.replace('/', "\\/"),
+            body.replace('/', "%2F"),
+            body.replace('/', "_").replace('+', "-"),
+        ] {
+            let note = redacted_note(&format!("{header}\n{body}\nここで切れた。"));
+            let left = note
+                .replace(&mask(PRIVATE_KEY), "")
+                .replace("ここで切れた。", "");
+            // 最後の行の、短い切れ端だけは残りうる。
+            assert!(left.trim().len() < KEY_BODY_NEXT_MIN, "{body}: {left}");
+        }
+        // 道のり・URL・SHA・ふつうの英文は残す。
+        for text in [
+            "crates/deck-service/src/service/merge_queue/review.rs:314 を直す",
+            "apps/apple/DeckKit/Sources/DeckKit/Networking/ApiV2Client.swift を直す",
+            "https://github.com/sorairodesk/projectdeck/pull/1532 と同じ",
+            "4431fcb4eb9b2931bb2bc12347dd34c10e5c6688 で入った",
+            "The header alone is masked. Something else follows: a_long_test_name_in_snake_case",
+        ] {
+            let note = redacted_note(&format!("`{header}` のあと。{text}"));
+            assert!(note.ends_with(text), "{note}");
+        }
+        let anthropic = format!("sk-ant-api03-{}", "abc-DEF_".repeat(4));
+        let note = redacted_note(&format!("{header} {anthropic} 終"));
+        assert_eq!(note, "[伏字: 秘密鍵] [伏字: Anthropic の API キー] 終");
+        // 頭の行がいくつあっても落ちない。
+        assert!(!redacted_note(&header.repeat(5000)).contains(KEY_BEGIN));
+        // 終わりの行があれば、間をすべて伏せる。
+        let whole = format!("前 {} 後 {header} 終", key(&["MIIE", "ab"]));
+        assert_eq!(
+            redacted_note(&whole),
+            "前 [伏字: 秘密鍵] 後 [伏字: 秘密鍵] 終"
+        );
+        assert_eq!(redacted_note("ふつうの文"), "ふつうの文");
     }
 
     fn line(kind: DiffLineKind, text: &str) -> DiffLine {
@@ -1821,7 +2232,14 @@ mod tests {
     fn a_secret_split_across_many_short_deltas_is_hidden_once() {
         let token = github_token();
         let text = format!("鍵は {token} おわり");
+        // 文字で書いた改行の直後（コードの `printf` など）も、語の頭として差し控える。
+        let escaped = format!("printf 'A\\n{token}' おわり");
         for size in [1, 3, 5, 7] {
+            let (out, _, _) = stream(&chunks(&escaped, size));
+            assert_eq!(
+                out, "printf 'A\\n[伏字: GitHub のトークン]' おわり",
+                "{size}"
+            );
             let (out, seam, found) = stream(&chunks(&text, size));
             assert_eq!(out, "鍵は [伏字: GitHub のトークン] おわり", "{size}");
             assert_eq!(seam.held.to_string(), "GitHub のトークン 1 件", "{size}");
@@ -1944,6 +2362,53 @@ mod tests {
         }
     }
 
+    /// 頭の行のあとに、終わりの行の頭だけや、証明書の終わりの行があっても、続く別の鍵の頭の行を「終わり」と
+    /// 読まない（#1542）。どこで割れて届いても同じ。
+    #[test]
+    fn the_header_of_the_next_key_is_not_a_footer() {
+        let header = format!("{KEY_DASHES}{KEY_BEGIN} {KEY_KIND}{KEY_DASHES}");
+        let mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+        let certificate = format!("{mark} CERTIFICATE{KEY_DASHES}");
+        let key = key(&["MIIEBODYSECRET"]);
+        for text in [
+            format!("{header} の形。`{mark}` で終わる。\n{key}\n後"),
+            format!("{header} の形。`{mark}` で終わる。{key}\n後"),
+            format!("{header}\n{mark}\n{key}\n後"),
+            format!("{header}\nMIIBCERT\n{certificate}\n{key}\n後"),
+            format!("{header}\\n{certificate}\\n{key}\n後"),
+        ] {
+            for out in [redacted(&text), redacted_note(&text)] {
+                assert!(!out.contains("SECRET"), "{text}\n→ {out}");
+                assert!(out.ends_with("\n後"), "{text}\n→ {out}");
+            }
+            for (at, _) in text.char_indices() {
+                let (out, _, _) = stream(&[&text[..at], &text[at..]]);
+                assert!(!out.contains("SECRET"), "{at}: {text}\n→ {out}");
+            }
+        }
+    }
+
+    /// 終わりの行の名前が変わっていても、終わりの行と読む。鍵を探す正規表現やひな形に触れた文で、あとの文まで
+    /// 消さず、数字の入った名前の鍵の、短い行も残さない。
+    #[test]
+    fn a_footer_may_have_any_name() {
+        for name in [
+            "",
+            "ED25519 ",
+            "ML-DSA-65 ",
+            "[A-Z ]*",
+            "{kind} ",
+            "\u{1b}[0m RSA ",
+        ] {
+            let text = format!(
+                "前 {KEY_DASHES}{KEY_BEGIN} {name}{KEY_KIND}{KEY_DASHES}\nMIIE\nab12\n\
+                 {KEY_DASHES}{KEY_END_WORD} {name}{KEY_KIND}{KEY_DASHES} 後"
+            );
+            assert_eq!(redacted(&text), "前 [伏字: 秘密鍵] 後", "{name}");
+            assert_eq!(redacted_note(&text), "前 [伏字: 秘密鍵] 後", "{name}");
+        }
+    }
+
     /// 乱数で選んだ形を区切りでつなぎ、乱数の位置で割っても、まとめて伏せたときに出ない値は出ない。
     #[test]
     fn random_splits_do_not_let_a_secret_out() {
@@ -1981,7 +2446,7 @@ mod tests {
             "abcdefXYZ",
             "xyzSECRET",
         ];
-        let separators = [" ", "\n", "。", ", "];
+        let separators = [" ", "\n", "。", ", ", "\u{1b}[32m", "%3D", "\\n"];
         let mut seed = 0x9876_5432_1abc_def0_u64;
         let mut next = |below: usize| {
             seed ^= seed << 13;

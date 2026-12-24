@@ -311,8 +311,9 @@ fn coordinator_session_cannot_be_given_writing_tools() {
         Some(
             "mcp__deck__deck_state,mcp__deck__deck_work,mcp__deck__read_session,\
              mcp__deck__read_slack,mcp__deck__create_track,\
-             mcp__deck__move_track,mcp__deck__start_track_session,mcp__deck__send_to_session,mcp__deck__create_issue,mcp__deck__review_idea,mcp__deck__ask_user,mcp__deck__supersede_asks,mcp__deck__request_go_ahead,\
-             mcp__deck__enqueue_pr,mcp__deck__post_to_gateway"
+             mcp__deck__move_track,mcp__deck__start_track_session,mcp__deck__send_to_session,mcp__deck__create_issue,mcp__deck__report_deck_issue,mcp__deck__review_idea,mcp__deck__ask_user,mcp__deck__supersede_asks,mcp__deck__request_go_ahead,\
+             mcp__deck__enqueue_pr,mcp__deck__post_to_gateway,\
+             mcp__deck__collect_release_material"
         )
     );
     assert_eq!(value_of(&args, "--add-dir"), Some("/repo"));
@@ -464,8 +465,29 @@ fn plugin_dirs_leave_the_core_work_args_alone() {
     assert_eq!(value_of(&with, "--permission-prompt-tool"), Some("stdio"));
     assert_eq!(
         value_of(&with, "--disallowedTools"),
-        Some("AskUserQuestion")
+        Some("AskUserQuestion,mcp__*__answer_attention,mcp__*__adopt_track")
     );
+}
+
+/// 利用者が Duet につないだ Deck の窓口が、claude.ai のコネクタとして bot のセッションにも見えることが
+/// ある。利用者の代わりに決めたことを届ける道具は、どの役割にも使わせない（#791）。作業のセッションは名前で
+/// 外し、会話用と統括 dot は許可した道具だけが動く（`dontAsk`）。
+#[test]
+fn no_role_can_answer_for_the_user_through_the_gateway() {
+    let tools = ["mcp__*__answer_attention", "mcp__*__adopt_track"];
+    let work = claude_args(&with_id(LaunchSpec::work("/work"))).unwrap();
+    let denied = value_of(&work, "--disallowedTools").unwrap();
+    for tool in tools {
+        assert!(denied.split(',').any(|name| name == tool), "{work:?}");
+    }
+    for spec in [LaunchSpec::chat("/chat"), LaunchSpec::coordinator("/dot")] {
+        let args = claude_args(&with_id(spec)).unwrap();
+        assert_eq!(value_of(&args, "--permission-mode"), Some("dontAsk"));
+        let allowed = value_of(&args, "--allowedTools").unwrap_or_default();
+        for tool in ["answer_attention", "adopt_track"] {
+            assert!(!allowed.contains(tool), "{args:?}");
+        }
+    }
 }
 
 /// 会話用と統括 dot は skill を読まないので、プラグインを渡されても足さない（`--disable-slash-commands`
@@ -510,4 +532,62 @@ fn system_prompt_texts_follow_the_files() {
         all_values(&args, "--append-system-prompt"),
         ["記憶\n\n案内"]
     );
+}
+
+/// 許可待ちで止めない決まり（#810）を渡した作業用のセッションは、すべてのコマンドと編集を Deck に聞く。
+#[test]
+fn an_autonomous_work_session_sends_every_command_to_deck() {
+    let mut spec = with_id(LaunchSpec::work("/work"));
+    spec.permission_mode = Some("bypassPermissions".into());
+    let before = claude_args(&spec).unwrap();
+    spec.autonomy = Some(deck_agent::WorkAutonomy::new(Some("develop")).unwrap());
+    let args = claude_args(&spec).unwrap();
+    assert_eq!(all_values(&args, "--permission-mode"), ["default"]);
+    assert_eq!(value_of(&args, "--permission-prompt-tool"), Some("stdio"));
+    assert_eq!(value_of(&args, "--allowedTools"), None);
+    let settings: serde_json::Value =
+        serde_json::from_str(all_values(&args, "--settings")[0]).unwrap();
+    let ask = settings["permissions"]["ask"].as_array().unwrap();
+    for tool in [
+        "Bash",
+        "Edit",
+        "Write",
+        "NotebookEdit",
+        "Agent",
+        "WebFetch",
+        "WebSearch",
+        "Read(**/*.pem)",
+        "Read(**/secrets/**)",
+    ] {
+        assert!(ask.iter().any(|rule| rule == tool), "{tool}");
+    }
+    // これが `true` だと、sandbox の中の Bash は聞く規則があっても Deck に届かない。
+    assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], false);
+    let deny = settings["permissions"]["deny"].as_array().unwrap();
+    assert!(deny.iter().any(|rule| rule == "Read(~/.aws/**)"));
+    let off = value_of(&args, "--disallowedTools").unwrap();
+    for tool in [
+        "AskUserQuestion",
+        "EnterWorktree",
+        "Monitor",
+        "ExitPlanMode",
+        "ScheduleWakeup",
+        "mcp__*__answer_attention",
+    ] {
+        assert!(off.split(',').any(|name| name == tool), "{tool}");
+    }
+
+    // 別の端末で動くセッションと、作業用でないセッションでは使わない。
+    let mut chat = with_id(LaunchSpec::chat("/work"));
+    let plain = claude_args(&chat).unwrap();
+    chat.autonomy = spec.autonomy.clone();
+    assert_eq!(claude_args(&chat).unwrap(), plain);
+    // 渡さなければ今までどおり。
+    spec.autonomy = None;
+    assert_eq!(claude_args(&spec).unwrap(), before);
+    assert_eq!(
+        value_of(&before, "--permission-mode"),
+        Some("bypassPermissions")
+    );
+    assert!(value_of(&before, "--allowedTools").is_some());
 }

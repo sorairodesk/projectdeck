@@ -4,12 +4,12 @@ use std::future::Future;
 
 use deck_api::{PostDraft, ThreadPage, ThreadPost, ThreadPostId};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::base::ClientError;
 use crate::client;
 use crate::threads::{self, DraftStatus};
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{Show, change_fn, click_fn, effect, memo, spawn_local};
 
 /// 返ってきた投稿で、手元のスレッドの同じ投稿を置き換える。
 fn replace_post(data: RwSignal<Option<ThreadPage>>, post: ThreadPost) {
@@ -62,7 +62,7 @@ pub fn DraftPanel(
     let error = RwSignal::new(None::<String>);
 
     // 別の端末などで下書きが変わったら、この欄を直していないときだけ追いかける。
-    Effect::new(move |previous: Option<String>| {
+    effect(move |previous: Option<String>| {
         let now = server.with(|d| d.as_ref().map(|d| d.text.clone()).unwrap_or_default());
         if let Some(previous) = previous
             && previous != now
@@ -73,7 +73,7 @@ pub fn DraftPanel(
         now
     });
 
-    let form = Memo::new(move |_| server.with(|d| threads::draft_form(d.as_ref(), &text.get())));
+    let form = memo(move |_| server.with(|d| threads::draft_form(d.as_ref(), &text.get())));
 
     let save = {
         let id = post_id.clone();
@@ -125,13 +125,13 @@ pub fn DraftPanel(
                 placeholder="Slack に貼る報告文"
                 prop:value=move || text.get()
                 prop:readOnly=move || form.get().status == DraftStatus::Confirmed
-                on:input=move |ev| text.set(event_target_value(&ev))
+                on:input=change_fn(move |ev| text.set(event_target_value(&ev)))
             ></textarea>
             <div class="actions">
                 <button
                     type="button"
                     disabled=move || busy.get() || !form.get().can_save
-                    on:click=save
+                    on:click=click_fn(save)
                 >
                     "保存"
                 </button>
@@ -139,12 +139,12 @@ pub fn DraftPanel(
                     type="button"
                     class="primary"
                     disabled=move || busy.get() || !form.get().can_confirm
-                    on:click=confirm
+                    on:click=click_fn(confirm)
                 >
                     "確認する"
                 </button>
                 <Show when=move || form.get().can_reopen>
-                    <button type="button" disabled=move || busy.get() on:click=reopen.clone()>
+                    <button type="button" disabled=move || busy.get() on:click=click_fn(reopen.clone())>
                         "編集に戻る"
                     </button>
                 </Show>

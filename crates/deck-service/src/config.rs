@@ -199,7 +199,8 @@ pub struct DeviceConfig {
     /// `ssh` がある端末だけ。
     #[serde(default)]
     pub known_hosts: Option<PathBuf>,
-    /// この端末で同時に動かす作業用のセッションの上限。省くと4。1以上。`ssh` がある端末だけ。
+    /// この端末で同時に動かす作業用のセッションの上限。省くと件数では止めず（メモリを読めなければ4件まで）、
+    /// 空きメモリと load average で待たせる。1以上。`ssh` がある端末だけ。
     #[serde(default)]
     pub max_work_sessions: Option<u32>,
     /// 新しい作業の置き方。省くと `auto`。`explicit` の端末には、`host` で選んだときと
@@ -513,6 +514,110 @@ pub struct CloudMcpConfig {
     pub board: Option<crate::CloudBoardConfig>,
 }
 
+/// 作っているアプリのプレビュー（dev server）を Deck を通して見る入口（#102、[`crate::preview_router`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewConfig {
+    /// 待ち受ける場所。画面の API と同じく、loopback か 100.64.0.0/10 だけ。ほかの待ち受けと別の固定のポート。
+    pub bind: SocketAddr,
+    /// ブラウザから見えるポート（deck-entry や Tailscale Serve の後ろで `bind` と違うとき）。省くと `bind` の
+    /// ポート。
+    #[serde(default)]
+    pub public_port: Option<u16>,
+    /// ブラウザから見えるオリジン（`https://preview.example.ts.net` のように、Deck と名前を分けるとき）。
+    /// `public_port` とは、どちらか1つだけ書く。
+    #[serde(default)]
+    pub public_origin: Option<String>,
+}
+
+impl PreviewConfig {
+    fn check(&self, taken: impl IntoIterator<Item = u16>) -> Result<(), String> {
+        check_bind(self.bind).map_err(|error| format!("preview の bind: {error}"))?;
+        let port = self.bind.port();
+        if port == 0 || taken.into_iter().any(|other| other == port) {
+            return Err(
+                "preview の bind は、画面の API・クラウドの MCP と別の固定のポートにする".into(),
+            );
+        }
+        if self.public_port == Some(0) {
+            return Err("preview の public_port は 1 以上にする".into());
+        }
+        if self.public_port.is_some() && self.public_origin.is_some() {
+            return Err("preview の public_port と public_origin は、どちらか1つだけ書く".into());
+        }
+        if let Some(origin) = &self.public_origin {
+            let authority = ["https://", "http://"]
+                .iter()
+                .find_map(|scheme| origin.strip_prefix(scheme));
+            // CSP の1語としてそのまま書けて、パスや利用者の名前が混ざらない形だけ。
+            let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':');
+            // ブラウザは既定のポートを省いて送るので、書いてあると `Host` と合わない。
+            let default = if origin.starts_with("https:") {
+                ":443"
+            } else {
+                ":80"
+            };
+            if !authority
+                .is_some_and(|a| !a.is_empty() && a.chars().all(plain) && !a.ends_with(default))
+            {
+                return Err(format!(
+                    "preview の public_origin は https://<名前> の形にする（パスと、既定のポートは付けない）: {origin:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `public_origin` の `名前:ポート` の部分。
+    pub(crate) fn public_authority(&self) -> Option<&str> {
+        self.public_origin
+            .as_deref()
+            .and_then(|origin| origin.split_once("://"))
+            .map(|(_, authority)| authority)
+    }
+
+    /// Deck を `deck_origin`（`<scheme>://<host>[:<ポート>]`）で開いているブラウザから見た、入口のオリジン。
+    pub(crate) fn origin_for(&self, deck_origin: &str) -> String {
+        if let Some(origin) = &self.public_origin {
+            return origin.clone();
+        }
+        let (scheme, authority) = deck_origin
+            .split_once("://")
+            .unwrap_or(("http", deck_origin));
+        let port = self.public_port.unwrap_or(self.bind.port());
+        format!("{scheme}://{}:{port}", host_of(authority))
+    }
+
+    /// `origin` が、この入口のものになりうるか（名前は問わず、ポートで見る）。外から見えるポートや名前を
+    /// 分けていても、待ち受けのポートを直接開いたものを含める。
+    pub(crate) fn may_be_origin(&self, origin: &str) -> bool {
+        if self
+            .public_origin
+            .as_ref()
+            .is_some_and(|own| origin.eq_ignore_ascii_case(own))
+        {
+            return true;
+        }
+        let Some((scheme, authority)) = origin.split_once("://") else {
+            return false;
+        };
+        let host = host_of(authority);
+        let port = authority[host.len()..]
+            .strip_prefix(':')
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(if scheme == "https" { 443 } else { 80 });
+        port == self.bind.port() || Some(port) == self.public_port
+    }
+}
+
+/// `host[:ポート]` の host（IPv6 は `[…]` のまま）。
+fn host_of(authority: &str) -> &str {
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => authority,
+    }
+}
+
 /// Tailscale Serve の利用者の見出しで認証する（#148）。
 ///
 /// 見出しを信じるのは、相手が loopback で、そのことを確かな出どころから知った要求だけ
@@ -559,6 +664,10 @@ impl TailscaleIdentityConfig {
 
 /// 報告のファイルの合計の上限の既定（GiB）。
 const DEFAULT_REPORTS_LIMIT_GIB: u32 = 20;
+
+/// `idle_stop_secs` を省いたときの秒数（15分）。作業の数を件数で絞らないので、待機中のプロセスに
+/// メモリを持たせ続けない（#807）。
+const DEFAULT_IDLE_STOP_SECS: u32 = 900;
 
 /// `work_pr_interval_secs` の下限（0 を除く）。PR ごとに `gh pr view`（GraphQL で約1点）を呼ぶので詰めすぎない。
 const MIN_WORK_PR_INTERVAL_SECS: u32 = 15;
@@ -644,8 +753,9 @@ pub struct FileConfig {
     /// 節目の報告とスレッドの投稿のファイルの合計の上限（GiB）。省くと20。超える投稿は 507 で断る。1以上。
     #[serde(default)]
     pub reports_limit_gib: Option<u32>,
-    /// サービスの PC で同時に動かす作業用のセッションの上限。省くと4。1以上。端末の上限は
-    /// devices の `max_work_sessions`。企画の作業の PC とデータの PC をどちらも決めていない作業は、
+    /// サービスの PC で同時に動かす作業用のセッションの上限。数えるのは枠を使っているもの（ターンの途中・
+    /// 権限の待ち・裏の作業）だけで、待機中は数えない。省くと件数では止めず（メモリを読めなければ4件まで）、空きメモリと load average で
+    /// 待たせる（`devices/placement.rs`、#807）。1以上。端末の上限は devices の `max_work_sessions`。企画の作業の PC とデータの PC をどちらも決めていない作業は、
     /// 上限に届いたホストを避けて起こす。
     #[serde(default)]
     pub max_work_sessions: Option<u32>,
@@ -653,6 +763,11 @@ pub struct FileConfig {
     /// 送っていない変更は残る。
     #[serde(default)]
     pub github_projects_write: bool,
+    /// Track を採用した印の「採用」ラベルを、つないだ Issue に書くか（#775）。省くと
+    /// `github_projects_write` と同じ。`github_projects_write` が `false` でこちらが `true` なら、看板には
+    /// 書かずラベルだけを書く。
+    #[serde(default)]
+    pub github_adopted_label_write: Option<bool>,
     /// GitHub の owner（利用者か組織の login。大文字と小文字は区別しない）ごとに、`gh` が使う設定の
     /// フォルダ（`GH_CONFIG_DIR` に渡す絶対パス）。その owner のリポジトリと GitHub Projects の読み書き、
     /// その owner の Issue の作業用のセッションで使う。ここにない owner と、省いたときは、サービスの
@@ -677,7 +792,12 @@ pub struct FileConfig {
     /// クラウド接続。省くと待ち受けず、トークンも Track の印も使えない。
     #[serde(default)]
     pub cloud_mcp: Option<CloudMcpConfig>,
-    /// 無操作の Claude Code のプロセスを止めるまでの秒数（dot も含む）。省くと止めない。1以上。
+    /// 作っているアプリのプレビューを、Deck を通して見る入口。省くと待ち受けず、見られない。
+    #[serde(default)]
+    pub preview: Option<PreviewConfig>,
+    /// 無操作の Claude Code のプロセスを止めるまでの秒数（dot も含む）。省くと
+    /// [`DEFAULT_IDLE_STOP_SECS`]。1以上。会話は残り、次の送信で続きから起こす。裏の作業（コマンド、
+    /// サブエージェント）が動いている間は止めない。
     #[serde(default)]
     pub idle_stop_secs: Option<u32>,
     /// 開発に使う端末。並びは画面の順で、作業用のセッションは印の立った最初の端末で動く。
@@ -974,12 +1094,28 @@ pub fn parse_second_review(text: &str) -> Result<Option<SecondReviewSettings>, S
     }))
 }
 
+/// サービスが、設定のファイルの隣から読むファイルの全部。`deploy/deckctl` は、版を切り替えるときにこれだけを版の
+/// 設定の隣へ写す（`SIDE_FILES`、#866）。足すときは両方に足す（ずれると `tests/deploy.rs` が落ちる）。
+pub const CONFIG_SIDE_FILES: [&str; 6] = [
+    CLAUDE_ACCOUNTS_FILE,
+    CLAUDE_PRICES_FILE,
+    SECOND_REVIEW_FILE,
+    crate::GH_IDENTITIES_FILE,
+    crate::WORK_AUTONOMY_FILE,
+    crate::AGENT_TRACES_OFF_FILE,
+];
+
 /// 企画ごとの Claude のアカウント（#646）を書くファイル。設定のファイルと同じフォルダに置く。
 ///
 /// [`CLAUDE_PRICES_FILE`] と同じく設定の欄にしないのは、前の版が設定の知らない欄を受け付けないため。
 /// 中身は `{"accounts": {"lab": {"config_dir": "~/.claude-lab", "devices": {"gpu": "/home/u/.claude-lab"}}},
 /// "projects": {"basketstar": "lab"}}`。書いていない企画は今までどおり、サービスの環境の Claude で動く。
+/// `"order": ["team", "default"]` を書くと、書いていない企画の作業を、その順で使えるアカウントから始める
+/// （#683）。
 pub const CLAUDE_ACCOUNTS_FILE: &str = "claude-accounts.json";
+
+/// `order` の中で、その端末の既定のログイン（サービスの環境の Claude）を指す決まった語（#683）。
+pub(crate) const DEFAULT_LOGIN: &str = "default";
 
 /// [`CLAUDE_ACCOUNTS_FILE`] の中身。
 #[derive(Debug, Default, Deserialize)]
@@ -989,6 +1125,9 @@ struct ClaudeAccountsFile {
     /// 企画の ID → アカウントの名前。
     #[serde(default)]
     projects: BTreeMap<String, String>,
+    /// 企画にアカウントを決めていない作業で使う順番（#683）。アカウントの名前か [`DEFAULT_LOGIN`]。
+    #[serde(default)]
+    order: Vec<String>,
     /// この版の知らない欄（読み飛ばす）。
     #[serde(flatten)]
     unknown: BTreeMap<String, serde_json::Value>,
@@ -1030,19 +1169,44 @@ struct AccountDirs {
     devices: BTreeMap<HostId, String>,
 }
 
+/// 順番（`order`）の1つ（#683）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AccountSlot {
+    /// その端末の既定のログイン（[`DEFAULT_LOGIN`]）。
+    DefaultLogin,
+    /// `accounts` に書いたアカウント。
+    Named(String),
+}
+
+impl AccountSlot {
+    /// 設定に書く名前。
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::DefaultLogin => DEFAULT_LOGIN,
+            Self::Named(name) => name,
+        }
+    }
+}
+
 /// 読んで確かめた、企画ごとの Claude のアカウント。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClaudeAccounts {
     accounts: BTreeMap<String, AccountDirs>,
     projects: BTreeMap<ProjectId, String>,
+    order: Vec<AccountSlot>,
     /// 読み飛ばした欄の名前（起動のときに知らせる）。
     pub ignored: Vec<String>,
 }
 
 impl ClaudeAccounts {
-    /// どの企画にもアカウントを書いていない（今までどおり）。
+    /// どの企画にもアカウントを書いておらず、順番もない（今までどおり）。
     pub fn is_empty(&self) -> bool {
-        self.projects.is_empty()
+        self.projects.is_empty() && self.order.is_empty()
+    }
+
+    /// 企画にアカウントを決めていない作業で、先頭から使う順番（#683）。書いていなければ空。
+    pub(crate) fn order(&self) -> &[AccountSlot] {
+        &self.order
     }
 
     /// 企画に書いたアカウントの名前。書いていなければ `None`（サービスの環境の Claude で動く）。
@@ -1129,7 +1293,7 @@ pub fn load_claude_accounts(
 }
 
 /// [`CLAUDE_ACCOUNTS_FILE`] の中身を読んで確かめる。知らないアカウントを指す企画、設定にない企画・
-/// 端末、使えないフォルダは誤りにする（黙って既定のアカウントで動かさない）。
+/// 端末、使えないフォルダ、読み違えうる順番は誤りにする（黙って既定のアカウントで動かさない）。
 pub fn parse_claude_accounts(text: &str, config: &FileConfig) -> Result<ClaudeAccounts, String> {
     let hosts: Vec<&str> = std::iter::once(config.host_id.as_str())
         .chain(config.devices.iter().map(|d| d.id.as_str()))
@@ -1203,11 +1367,42 @@ fn read_claude_accounts(
         }
         projects.insert(ProjectId(project), name);
     }
+    let order = read_account_order(file.order, &accounts)?;
     Ok(ClaudeAccounts {
         accounts,
         projects,
+        order,
         ignored,
     })
+}
+
+/// `order` を確かめる（#683）。書いていない（空の）ときは何も断らない：`default` という名前のアカウントも、
+/// 順番を使わなければ今までどおり使える。
+fn read_account_order(
+    names: Vec<String>,
+    accounts: &BTreeMap<String, AccountDirs>,
+) -> Result<Vec<AccountSlot>, String> {
+    if !names.is_empty() && accounts.contains_key(DEFAULT_LOGIN) {
+        return Err(format!(
+            "order を書くときは、accounts に {DEFAULT_LOGIN} という名前を使えない\
+             （order の {DEFAULT_LOGIN} は端末の既定のログインを指す）"
+        ));
+    }
+    let mut order: Vec<AccountSlot> = Vec::new();
+    for name in names {
+        let slot = if name == DEFAULT_LOGIN {
+            AccountSlot::DefaultLogin
+        } else if accounts.contains_key(&name) {
+            AccountSlot::Named(name)
+        } else {
+            return Err(format!("order のアカウント {name} は accounts にない"));
+        };
+        if order.contains(&slot) {
+            return Err(format!("order に {} を2回書いている", slot.name()));
+        }
+        order.push(slot);
+    }
+    Ok(order)
 }
 
 impl MergeQueueSettings {
@@ -1491,6 +1686,10 @@ impl FileConfig {
                 board.check()?;
             }
         }
+        if let Some(preview) = &config.preview {
+            let cloud = config.cloud_mcp.as_ref().map(|cloud| cloud.bind);
+            preview.check(config.bind.iter().chain(&cloud).map(SocketAddr::port))?;
+        }
         for name in config.repos.keys() {
             if name.split('/').count() != 2 {
                 return Err(format!("repos の {name} は owner/name の形にする"));
@@ -1726,11 +1925,15 @@ impl FileConfig {
         }
     }
 
+    fn idle_stop(&self) -> u32 {
+        self.idle_stop_secs.unwrap_or(DEFAULT_IDLE_STOP_SECS)
+    }
+
     /// Claude Code のプロセスの制限。
     pub fn pool_limits(&self) -> PoolLimits {
         PoolLimits {
             max_live_processes: self.max_live_processes,
-            idle_stop_secs: self.idle_stop_secs,
+            idle_stop_secs: Some(self.idle_stop()),
         }
     }
 
@@ -1748,7 +1951,7 @@ impl FileConfig {
                 .collect(),
             mcp_url,
             policy: self.dot_policy(),
-            idle_stop_secs: self.idle_stop_secs,
+            idle_stop_secs: Some(self.idle_stop()),
         }
     }
 
@@ -1934,6 +2137,27 @@ mod tests {
     }
 
     #[test]
+    fn the_adopted_label_follows_the_board_setting_unless_written() {
+        // 省いたことと `false` を分けて読む。省くと `github_projects_write` に従う（#775）。
+        assert_eq!(
+            FileConfig::parse(SAMPLE)
+                .unwrap()
+                .github_adopted_label_write,
+            None
+        );
+        for write in [true, false] {
+            let text = SAMPLE.replacen(
+                '{',
+                &format!("{{\"github_adopted_label_write\": {write},"),
+                1,
+            );
+            let config = FileConfig::parse(&text).unwrap();
+            assert_eq!(config.github_adopted_label_write, Some(write));
+            assert!(!config.github_projects_write);
+        }
+    }
+
+    #[test]
     fn a_project_priority_the_previous_version_cannot_read_is_refused() {
         let with = |priority: &str| {
             let text = SAMPLE.replace(
@@ -1965,6 +2189,7 @@ mod tests {
             "/cloud_mcp",
             "/cloud_mcp/board",
             "/cloud_mcp/board/review",
+            "/preview",
             "/devices/0",
             "/projects/0",
             "/projects/0/repos/0",
@@ -2210,19 +2435,25 @@ mod tests {
     }
 
     #[test]
-    fn process_limits_are_off_unless_configured() {
+    fn idle_processes_stop_by_default_and_the_count_is_free() {
         let config = FileConfig::parse(SAMPLE).unwrap();
-        assert_eq!(config.pool_limits(), PoolLimits::default());
+        assert_eq!(
+            config.pool_limits(),
+            PoolLimits {
+                max_live_processes: None,
+                idle_stop_secs: Some(DEFAULT_IDLE_STOP_SECS),
+            }
+        );
         let text = SAMPLE.replace(
             "\"host_id\"",
-            "\"max_live_processes\": 8, \"idle_stop_secs\": 900, \"host_id\"",
+            "\"max_live_processes\": 8, \"idle_stop_secs\": 60, \"host_id\"",
         );
         let config = FileConfig::parse(&text).unwrap();
         assert_eq!(
             config.pool_limits(),
             PoolLimits {
                 max_live_processes: Some(8),
-                idle_stop_secs: Some(900),
+                idle_stop_secs: Some(60),
             }
         );
         for broken in ["\"max_live_processes\": 0", "\"idle_stop_secs\": 0"] {
@@ -2587,6 +2818,51 @@ mod tests {
     }
 
     #[test]
+    fn preview_has_its_own_port_and_a_plain_origin() {
+        assert_eq!(FileConfig::parse(SAMPLE).unwrap().preview, None);
+        let with = |preview: &str| {
+            FileConfig::parse(&SAMPLE.replace(
+                "\"host_id\"",
+                &format!("\"cloud_mcp\": {{\"bind\": \"127.0.0.1:18766\"}}, \"preview\": {preview}, \"host_id\""),
+            ))
+            .map(|config| config.preview.unwrap())
+        };
+        let own = with(r#"{"bind": "127.0.0.1:28767"}"#).unwrap();
+        assert_eq!(own.origin_for("http://deck"), "http://deck:28767");
+        assert_eq!(own.origin_for("http://[::1]:18765"), "http://[::1]:28767");
+        assert_eq!(own.origin_for("https://a.b:8443"), "https://a.b:28767");
+        assert!(own.may_be_origin("http://other:28767"));
+        assert!(!own.may_be_origin("http://other:5173") && !own.may_be_origin("http://other"));
+        let moved = with(r#"{"bind": "127.0.0.1:28767", "public_port": 443}"#).unwrap();
+        assert_eq!(moved.origin_for("https://deck"), "https://deck:443");
+        assert!(moved.may_be_origin("https://deck") && !moved.may_be_origin("http://deck"));
+        assert!(moved.may_be_origin("http://deck:28767"));
+        let named =
+            with(r#"{"bind": "127.0.0.1:28767", "public_origin": "https://p.example.ts.net"}"#)
+                .unwrap();
+        assert_eq!(named.origin_for("https://deck"), "https://p.example.ts.net");
+        assert_eq!(named.public_authority(), Some("p.example.ts.net"));
+        assert!(named.may_be_origin("https://p.example.ts.net"));
+        assert!(named.may_be_origin("http://deck:28767") && !named.may_be_origin("https://deck"));
+        for bad in [
+            r#"{"bind": "0.0.0.0:28767"}"#,
+            r#"{"bind": "127.0.0.1:0"}"#,
+            r#"{"bind": "127.0.0.1:18767"}"#,
+            r#"{"bind": "127.0.0.1:18766"}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_port": 0}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_port": 1, "public_origin": "https://a"}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_origin": "a.example"}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_origin": "https://a/b"}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_origin": "https://a; script-src *"}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_origin": "https://"}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_origin": "https://a.example:443"}"#,
+            r#"{"bind": "127.0.0.1:28767", "public_origin": "http://a.example:80"}"#,
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn reads_slack_and_rejects_dms_and_unknown_fields() {
         assert_eq!(FileConfig::parse(SAMPLE).unwrap().slack, None);
         let with = |slack: &str| {
@@ -2872,6 +3148,47 @@ mod tests {
             "[]",
         ] {
             assert!(parse_claude_accounts(text, &config).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_account_order_is_read_and_checked() {
+        let config = config_with_device();
+        let read = |order: &str, accounts: &str| {
+            parse_claude_accounts(
+                &format!(r#"{{"accounts": {{{accounts}}}, "order": {order}}}"#),
+                &config,
+            )
+        };
+        let team = r#""team": {"config_dir": "~/.claude-team"}"#;
+
+        // 順番だけを書いた設定も「今までどおり」ではない。
+        let ordered = read(r#"["team", "default"]"#, team).unwrap();
+        assert!(!ordered.is_empty());
+        assert_eq!(
+            ordered.order(),
+            [AccountSlot::Named("team".into()), AccountSlot::DefaultLogin]
+        );
+        assert!(ordered.ignored.is_empty());
+        assert!(!read(r#"["default"]"#, "").unwrap().is_empty());
+
+        // 空の順番は、書いていないのと同じ。順番がなければ default という名前も今までどおり使える。
+        assert!(read("[]", team).unwrap().is_empty());
+        let named_default = r#""default": {"config_dir": "/a/b"}"#;
+        assert!(read("[]", named_default).unwrap().order().is_empty());
+
+        for (order, accounts, reason) in [
+            (r#"["other"]"#, team, "accounts にない"),
+            (r#"["Default"]"#, team, "accounts にない"),
+            (r#"["team", "team"]"#, team, "2回"),
+            (r#"["default", "team", "default"]"#, team, "2回"),
+            (r#"["default"]"#, named_default, "使えない"),
+        ] {
+            let error = read(order, accounts).unwrap_err();
+            assert!(error.contains(reason), "{order}: {error}");
+        }
+        for broken in [r#""team""#, "[null]", "null", r#"{"team": 1}"#] {
+            assert!(read(broken, team).is_err(), "{broken}");
         }
     }
 

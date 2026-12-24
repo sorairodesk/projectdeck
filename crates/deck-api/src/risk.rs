@@ -129,6 +129,11 @@ pub struct AttentionStats {
     /// 注意の予算（#272）：いま開いている数、いちばん古い待ち、今日答えた数。欄がない前の版は省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<AttentionBudget>,
+    /// 判断の材料の質（#226）：答えたあとに「材料が足りなかった」と付いた割合と、出し手ごとの数。欄がない
+    /// 前の版は省く。Swift には書き出さない。
+    #[typeshare(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<crate::MaterialStats>,
 }
 
 /// 判断パケットの機械チェックの集計（#226）。数えた範囲（開いているものと、数えた閉じたもの）のうち、

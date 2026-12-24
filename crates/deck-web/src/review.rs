@@ -7,6 +7,7 @@
 //! 行番号は変わるので、発言には行の内容も1行添える（エージェントが行がずれても探せるように）。
 //! 行番号は新しい側（今の作業フォルダのファイル）のものを使い、消した行だけは元の側の番号を書く。
 
+use crate::sort::SmallSort;
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -170,7 +171,8 @@ impl Review {
             line_text: new.line_text,
             body: cut_graphemes(body, MAX_BODY_CHARS).to_string(),
         });
-        self.comments.sort_by(|a, b| a.order().cmp(&b.order()));
+        self.comments
+            .small_sort_by(|a, b| a.order().cmp(&b.order()));
         true
     }
 
@@ -208,7 +210,9 @@ impl Review {
                     comments: stored.comments,
                 };
                 review.comments.truncate(MAX_COMMENTS);
-                review.comments.sort_by(|a, b| a.order().cmp(&b.order()));
+                review
+                    .comments
+                    .small_sort_by(|a, b| a.order().cmp(&b.order()));
                 review
             }
             _ => Self::default(),

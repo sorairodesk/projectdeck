@@ -10,6 +10,8 @@
 //! - 返却の中身は残さず、文字数だけを残す。
 //! - 引数の名前に [`SECRET_WORDS`] のどれかを含む値は伏せる（大文字と小文字を区別しない、部分一致）。
 //!   値の形にかかわらず伏せるので、`idempotency_key` なども伏せる（伏せすぎは安全な側）。
+//! - 文字の中の鍵らしい文字列と個人情報の形は、名前にかかわらず伏せる（`crate::redact`、#829）。切る前に
+//!   伏せるので、途中で切れて形が分からなくなった鍵は残らない。失敗の文も同じ。
 //! - 長い文字は先頭だけにして全体の文字数を添え、長い配列は先頭の何件かにする。全体も
 //!   [`MCP_CALL_ARGUMENTS_CHARS`] 文字で切る。失敗の文は [`MCP_CALL_ERROR_CHARS`] 文字で切る。
 //!
@@ -29,6 +31,8 @@ use std::time::Instant;
 use deck_api::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::redact::redacted;
 
 /// 履歴のファイル（`<data_dir>` の下）。
 pub(crate) const MCP_CALLS_FILE: &str = "mcp-calls.jsonl";
@@ -126,12 +130,12 @@ impl McpCalls {
             at: now,
             server: record.server,
             caller: record.caller.filter(|caller| !caller.is_empty()),
-            tool: clip(record.tool, 64),
+            tool: clip(&redacted(record.tool), 64),
             arguments: summarize_arguments(record.arguments),
             failed: record.error.is_some(),
             error: record
                 .error
-                .map(|error| clip(error, MCP_CALL_ERROR_CHARS as usize)),
+                .map(|error| clip(&redacted(error), MCP_CALL_ERROR_CHARS as usize)),
             result_chars: u32::try_from(record.result.chars().count()).unwrap_or(u32::MAX),
             duration_ms: u32::try_from(elapsed).unwrap_or(u32::MAX),
             out_of_scope: record.out_of_scope,
@@ -274,7 +278,7 @@ fn clip(text: &str, max: usize) -> String {
     out
 }
 
-/// 引数の要約。秘密らしい名前の値は伏せ、長い文字と配列は切り、全体も上限で切る。
+/// 引数の要約。秘密らしい名前の値と、文字の中の鍵らしい文字列は伏せ、長い文字と配列は切り、全体も上限で切る。
 pub(crate) fn summarize_arguments(arguments: &Value) -> String {
     match arguments {
         Value::Null => String::new(),
@@ -294,12 +298,13 @@ fn is_secret(name: &str) -> bool {
 fn shrink(value: &Value) -> Value {
     match value {
         Value::String(text) => {
+            let text = redacted(text);
             let count = text.chars().count();
             if count > VALUE_CHARS {
                 let head: String = text.chars().take(VALUE_CHARS).collect();
                 Value::String(format!("{head}…（全 {count} 文字）"))
             } else {
-                value.clone()
+                Value::String(text)
             }
         }
         Value::Array(items) => {
@@ -317,7 +322,7 @@ fn shrink(value: &Value) -> Value {
                     } else {
                         shrink(value)
                     };
-                    (name.clone(), value)
+                    (redacted(name), value)
                 })
                 .collect(),
         ),
@@ -378,6 +383,55 @@ mod tests {
         assert!(summary.contains("全 300 文字"), "{summary}");
         assert!(summary.contains("全 15 件"), "{summary}");
         assert!(summary.chars().count() <= MCP_CALL_ARGUMENTS_CHARS as usize + 1);
+    }
+
+    /// 名前では秘密と分からない欄の中の鍵も残さない（#829）。長くて切られる所にまたがる鍵も同じ。
+    #[test]
+    fn secrets_inside_ordinary_values_are_hidden() {
+        let secret = format!("ghp_{}", "a1B2".repeat(9));
+        let straddling = format!("{} {secret}", "あ".repeat(110));
+        let summary = summarize_arguments(&json!({
+            "text": format!("この鍵で入って：{secret}"),
+            "edits": straddling,
+            "approval": secret,
+            "choices": [secret],
+            "nested": { "note": secret },
+            "env": { secret.as_str(): "x" },
+            // JSON を文字にした値では、改行が `\\n` の2文字になる。
+            "json": json!({ "command": format!("export A=1\n{secret}") }).to_string(),
+        }));
+        assert!(!summary.contains("ghp_"), "{summary}");
+        assert!(summary.contains("[伏字: GitHub のトークン]"), "{summary}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let calls = McpCalls::open(dir.path().join(MCP_CALLS_FILE));
+        let error = format!("「{secret}」という選択肢はない");
+        record(
+            &calls,
+            McpCallServer::CloudAgent,
+            None,
+            "answer_attention",
+            Some(&error),
+        );
+        // 型の違う引数の失敗の文は、値を逃がして写す。
+        let error = format!(
+            "invalid type: string {:?}, expected",
+            format!("A\n{secret}")
+        );
+        record(
+            &calls,
+            McpCallServer::CloudAgent,
+            None,
+            "ask_user",
+            Some(&error),
+        );
+        // 道具の名前は呼ぶ側が書いた文字（#920）。
+        let tool = format!("tool {secret}");
+        record(&calls, McpCallServer::CloudAgent, None, &tool, None);
+        let text = std::fs::read_to_string(dir.path().join(MCP_CALLS_FILE)).unwrap();
+        assert!(!text.contains("ghp_"), "{text}");
+        assert!(text.contains("という選択肢はない"), "{text}");
+        assert!(text.contains("tool [伏字: GitHub のトークン]"), "{text}");
     }
 
     #[test]

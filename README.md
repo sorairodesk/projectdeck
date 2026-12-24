@@ -22,7 +22,7 @@
 ## 何ができるか
 
 - **企画で束ねる**：企画ごとに複数のリポジトリの Issue・PR・CI を集め、列（カンバン）で進み具合を見ます。GitHub Projects の看板とは同期し、採用（Idea から Todo）を決めるのは利用者だけです（[docs/github.md](docs/github.md)）。
-- **エージェントを動かす**：Claude Code の作業セッションを Issue ごとに起こし、送る・止める・再開する・分岐することができます。企画ごとに、エージェントの道具立て（[docs/agent-config.md](docs/agent-config.md)）と進め方（[docs/harness.md](docs/harness.md)）を選べます。
+- **エージェントを動かす**：Claude Code の作業セッションを Issue ごとに起こし、送る・止める・再開する・分岐することができます。企画ごとに、エージェントの道具立て（[docs/agent-config.md](docs/agent-config.md)）と進め方（[docs/harness.md](docs/harness.md)）を選べます。戻せる操作を許可待ちで止めずに進める設定（[docs/work-autonomy.md](docs/work-autonomy.md)）も企画ごとに入れられます。
 - **判断待ちに答える**：権限の確認とエージェントからの質問は、期限・既定・リスクの段階つきの「判断待ち」になり、Web とスマホで答えます。直してから承認することもできます（[docs/attention.md](docs/attention.md)）。
 - **統括 bot に任せる**：企画ごとの bot（dot）が状態を見回り、作業セッションを起こし、PR をマージキューに入れます。bot が指示として扱うものは決めてあります（[docs/security.md](docs/security.md#github-との境目と実装の許可)、[docs/bot-gateway.md](docs/bot-gateway.md)）。
 - **CI の失敗を早く直す**：作業セッションが書いている PR の CI が落ちると、そのセッションにすぐ知らせて直させ、直しが回り続けるときは止めて利用者に聞きます。
@@ -87,9 +87,9 @@ loopback の外で待ち受けるときは、API のトークンが要ります�
 ## 道案内
 
 - **使う：** [設定](docs/settings.md)、[判断待ち](docs/attention.md)（期限と失効、修正して承認、リスクの段階、答え方の集計）、[セキュリティと信頼の前提](docs/security.md)（API のトークン、Tailscale Serve、GitHub との境目と実装の許可）、[判断の記録の書き出し](docs/export.md)、[deck-cli のコマンド](docs/cli.md)
-- **GitHub とエージェント：** [GitHub との分担](docs/github.md)、[bot の窓口](docs/bot-gateway.md)、[AI の構成](docs/agent-config.md)、[ハーネスの層](docs/harness.md)、[おやすみモード](docs/overnight-mode.md)、[作業の前の確かめと企画の原則](docs/before-work.md)
-- **見る・比べる：** [見張りと記録](docs/observability.md)（MCP が文脈に入れる量の計測も）、[ハーネスの回帰の比べ](docs/evals.md)
-- **本番と開発：** [版の切り替え](docs/release-switch.md)、[データの形の互換](docs/data-compat.md)、[作業の区画](docs/lanes.md)、[worktree ごとのポートとフック](docs/worktree-hooks.md)、[crate の役割と確認済みの範囲](docs/crates.md)
+- **GitHub とエージェント：** [GitHub との分担](docs/github.md)、[bot の窓口](docs/bot-gateway.md)、[Deck の不具合の報告](docs/deck-reports.md)、[AI の構成](docs/agent-config.md)、[ハーネスの層](docs/harness.md)、[おやすみモード](docs/overnight-mode.md)、[作業の前の確かめと企画の原則](docs/before-work.md)、[決めた時刻に Track を作る予定](docs/schedules.md)
+- **見る・比べる：** [見張りと記録](docs/observability.md)（MCP が文脈に入れる量の計測も）、[作業の終わりの報告](docs/worker-report.md)、[ハーネスの回帰の比べ](docs/evals.md)
+- **本番と開発：** [版の切り替え](docs/release-switch.md)、[データの形の互換](docs/data-compat.md)、[作業の区画](docs/lanes.md)、[優先度の決まり](docs/priority.md)、[worktree ごとのポートとフック](docs/worktree-hooks.md)、[crate の役割と確認済みの範囲](docs/crates.md)
 
 ## 画面のスクリーンショット
 
@@ -105,7 +105,7 @@ loopback の外で待ち受けるときは、API のトークンが要ります�
 
 - ブランチは `main` / `develop` / 作業ブランチの3層です。作業ブランチは develop から切り、PR で develop へ入れます。develop で動作確認が取れたものを main へ上げます
 - フォーマットは rustfmt（設定はリポジトリ直下の `rustfmt.toml`）で統一し、CI でチェックします
-- CI（GitHub Actions）ではフォーマットチェック、ドキュメントのビルド確認、Clippy、テスト、依存の脆弱性チェック、カバレッジ計測、deck-api・deck-pick・deck-ui・deck-web の WASM ビルド確認と、deck-pick・deck-ui・deck-web の WASM 向けの試験込み Clippy、Swift の型の照合と iPhone・Mac のアプリのビルドが走ります。必須のチェックが通らないと develop / main へは入れません。develop 向けの PR は、必須のチェックが通ると自動で merge されます
+- CI（GitHub Actions）ではフォーマットチェック、ドキュメントのビルド確認、Clippy、テスト、依存の脆弱性チェック、カバレッジ計測（PR では省き、develop / main で回します）、deck-api の WASM ビルド確認と、deck-pick・deck-ui・deck-web の WASM 向けの試験込み Clippy（ビルド確認を含みます）、Swift の型の照合と iPhone・Mac のアプリのビルドが走ります。PR では、変えた所に関わるものだけを回します（[docs/github.md](docs/github.md)）。必須のチェックが通らないと develop / main へは入れません。develop 向けの PR は、必須のチェックが通ると自動で merge されます
 - release のビルドは毎日1回、定期の CI で確かめます。Actions は commit の SHA に固定し、版の更新は Dependabot が PR で出します
 
 ```bash
