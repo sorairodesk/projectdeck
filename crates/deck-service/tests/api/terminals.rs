@@ -979,8 +979,9 @@ async fn a_waiting_paste_does_not_hold_the_next_screen() {
         new.type_in("hello").await;
         // 前の画面は、切らずに、少しずつ受け取っているように見せる。
         let lingering = async {
-            for more in 1.. {
-                let position = old.position + more;
+            let mut position = old.position;
+            loop {
+                position += 1;
                 let ack = serde_json::to_string(&TerminalClientMessage::Ack { position }).unwrap();
                 let _ = old.socket.send(Message::Text(ack.into())).await;
                 tokio::time::sleep(Duration::from_millis(500)).await;

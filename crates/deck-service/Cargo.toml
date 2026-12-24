@@ -16,6 +16,8 @@ decision_explanation_ordinary_enrollment = ["deck-store/decision_explanation_ord
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "ws"] }
 # 会話の記録（JSONL）に base64 で入っている添付の画像を取り出して返す（deck-agent と同じ crate）。
 base64.workspace = true
+# 予定（#843）の時刻を、サービスの PC の時間帯で読む。
+chrono = { workspace = true, features = ["clock"] }
 deck-agent = { path = "../deck-agent" }
 deck-api.workspace = true
 deck-sources = { path = "../deck-sources" }

@@ -27,7 +27,7 @@ use crate::service::dot_writes::DotWrite;
 use crate::service::{
     budget_policy, calibration, claude_account, fix_loop, harness, integrity_watch, is_dot_ask,
     is_dot_go, is_dot_write, is_promote, is_release_ask, measurement, overlap_watch,
-    overnight_decide, restart_permission, stall_watch, worktree_hooks,
+    overnight_decide, restart_permission, schedules, stall_watch, worktree_hooks,
 };
 
 /// 利用者の画面の外で、だれが答えるか。
@@ -167,6 +167,7 @@ pub(super) fn is_notice(id: &AttentionId) -> bool {
     [
         stall_watch::STALL_PREFIX,
         overlap_watch::OVERLAP_PREFIX,
+        schedules::FAILED_PREFIX,
         integrity_watch::FIXED_PREFIX,
         budget_policy::NOTE_PREFIX,
     ]
@@ -238,6 +239,7 @@ mod tests {
             "calibration:1",
             "measurement:0a",
             "stall:pr:p:1",
+            "schedule-failed:sc1:1",
         ] {
             assert!(!refused(&item(id, AttentionKind::Decision)), "{id}");
         }

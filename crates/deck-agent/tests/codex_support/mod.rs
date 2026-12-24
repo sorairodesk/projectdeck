@@ -1,0 +1,548 @@
+//! Codex app-server の偽の子プロセス（外部通信なし）。`CliRuntime`・`ExecutorSession` を通して動かす。
+//! 試験用の時計・書込みの故障・writer 直前の仕掛けを持つ。
+
+#![allow(dead_code)]
+
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use deck_agent::{
+    AgentError, AgentRuntime, ApprovalAnswer, ApprovalChoice, ApprovalExpiry, CliChild, CliInput,
+    CliLauncher, CliReader, CliRuntime, CliWriter, CodexAppServerExecutor, CodexFaults,
+    CodexProfile, Executor, ExecutorRoute, ExecutorSession, FrameWrite, LaunchGeneration,
+    LaunchSpec, ProcessExit, REQUIRED_CAPABILITIES,
+};
+use deck_api::{AttentionKind, DeckEvent, HostId, SessionId, SessionState, Timestamp};
+use serde_json::{Value, json};
+
+pub const T0: i64 = 1_000_000;
+pub const DEADLINE: i64 = T0 + 600;
+
+/// 偽の app-server の応答の設定。
+#[derive(Clone)]
+pub struct Script {
+    pub user_agent: Option<String>,
+    pub no_init_reply: bool,
+    pub account: Value,
+    pub thread_id: String,
+    pub policy: Option<String>,
+    /// 応答の sandbox の `type`（実 Codex は型付きオブジェクト）。`Some("read-only")` のような文字列形は `sandbox_raw` で試す。
+    pub sandbox: Option<String>,
+    /// 指定すると、sandbox をこの JSON そのままで返す（形の違いの試験用）。
+    pub sandbox_raw: Option<Value>,
+    pub reviewer: Option<String>,
+    /// 応答の実効 cwd。`None` なら、要求の cwd をそのまま返す。`Some(Value::Null)` は欠落。
+    pub cwd: Option<Value>,
+    /// `turn/interrupt` を受けたら `turn/completed (interrupted)` を返す。
+    pub ack_interrupt: bool,
+    pub cli_version: Option<String>,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        Self {
+            user_agent: Some("codex/0.177.4".into()),
+            no_init_reply: false,
+            account: json!({ "type": "chatgpt" }),
+            thread_id: "th1".into(),
+            policy: Some("on-request".into()),
+            sandbox: Some("readOnly".into()),
+            sandbox_raw: None,
+            reviewer: Some("user".into()),
+            cwd: None,
+            ack_interrupt: false,
+            cli_version: Some("codex-cli 0.177.4".into()),
+        }
+    }
+}
+
+/// 書込みの故障（承認の返信フレームにだけ効く）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fault {
+    ZeroBytes,
+    Partial,
+    Unknown,
+}
+
+/// writer 直前の仕掛け。
+#[derive(Clone, Debug, Default)]
+pub enum Hook {
+    #[default]
+    None,
+    AdvanceClockTo(i64),
+    BumpGeneration,
+    RevokeScope(String),
+    /// 回答を組み立てて ID を消費した後、writer の検査の直前に、この通知の行を受信する（差分の更新の注入）。
+    Line(String),
+}
+
+/// 偽の子プロセスを外から操作する口。
+#[derive(Clone)]
+pub struct World {
+    pub script: Arc<Mutex<Script>>,
+    stdout: Arc<Mutex<Option<Sender<String>>>>,
+    pub frames: Arc<Mutex<Vec<Value>>>,
+    pub gone: Arc<AtomicBool>,
+    /// 親が終わっても残っている子孫（同じ監督単位）。立てている間は `descendants_gone` が偽。
+    pub descendants_alive: Arc<AtomicBool>,
+    pub kills: Arc<AtomicUsize>,
+    pub closes: Arc<AtomicUsize>,
+    pub fault: Arc<Mutex<Option<Fault>>>,
+}
+
+impl World {
+    pub fn push(&self, line: impl ToString) {
+        if let Some(tx) = self.stdout.lock().unwrap().as_ref() {
+            let _ = tx.send(line.to_string());
+        }
+    }
+
+    pub fn push_json(&self, value: Value) {
+        self.push(value.to_string());
+    }
+
+    /// EOF（クラッシュ）。
+    pub fn crash(&self) {
+        self.gone.store(true, Ordering::SeqCst);
+        self.stdout.lock().unwrap().take();
+    }
+
+    fn react(&self, frame: &Value) {
+        let id = frame.get("id").cloned();
+        let script = self.script.lock().unwrap().clone();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("initialize") if !script.no_init_reply => {
+                let result = match &script.user_agent {
+                    Some(agent) => json!({ "userAgent": agent }),
+                    None => json!({}),
+                };
+                self.push_json(json!({ "id": id, "result": result }));
+            }
+            Some("account/read") => {
+                self.push_json(json!({ "id": id, "result": { "account": script.account } }));
+            }
+            Some("thread/start" | "thread/resume") => {
+                let mut result = json!({ "thread": { "id": script.thread_id } });
+                match &script.cwd {
+                    None => {
+                        result["cwd"] = frame.pointer("/params/cwd").cloned().unwrap_or(Value::Null)
+                    }
+                    Some(Value::Null) => {}
+                    Some(cwd) => result["cwd"] = cwd.clone(),
+                }
+                if let Some(policy) = &script.policy {
+                    result["approvalPolicy"] = json!(policy);
+                }
+                if let Some(raw) = &script.sandbox_raw {
+                    result["sandbox"] = raw.clone();
+                } else if let Some(sandbox) = &script.sandbox {
+                    result["sandbox"] = if sandbox == "workspaceWrite" {
+                        json!({ "type": sandbox, "networkAccess": false, "writableRoots": [],
+                            "excludeSlashTmp": true, "excludeTmpdirEnvVar": true })
+                    } else {
+                        json!({ "type": sandbox, "networkAccess": false })
+                    };
+                }
+                if let Some(reviewer) = &script.reviewer {
+                    result["approvalsReviewer"] = json!(reviewer);
+                }
+                self.push_json(json!({ "id": id, "result": result }));
+            }
+            Some("turn/start") => {
+                self.push_json(json!({ "id": id, "result": { "turn": { "id": "tu1" } } }));
+                self.push_json(json!({ "method": "turn/started", "params": { "threadId": "th1", "turn": { "id": "tu1" } } }));
+            }
+            Some("turn/interrupt") if script.ack_interrupt => {
+                self.push_json(json!({ "method": "turn/completed", "params": { "threadId": "th1", "turn": { "id": "tu1", "status": "interrupted" } } }));
+            }
+            _ => {}
+        }
+    }
+
+    pub fn sent(&self) -> Vec<Value> {
+        self.frames.lock().unwrap().clone()
+    }
+
+    pub fn methods(&self) -> Vec<String> {
+        self.sent()
+            .iter()
+            .filter_map(|f| f.get("method").and_then(Value::as_str).map(String::from))
+            .collect()
+    }
+
+    /// 承認の返信（`result.decision` を持つフレーム）の (id, decision)。
+    pub fn decisions(&self) -> Vec<(Value, String)> {
+        self.sent()
+            .iter()
+            .filter_map(|f| {
+                let decision = f.pointer("/result/decision")?.as_str()?.to_string();
+                Some((f.get("id")?.clone(), decision))
+            })
+            .collect()
+    }
+
+    pub fn count_method(&self, method: &str) -> usize {
+        self.methods().iter().filter(|m| *m == method).count()
+    }
+
+    pub fn total_frames(&self) -> usize {
+        self.sent().len()
+    }
+}
+
+pub struct Writer(World);
+pub struct Reader(Receiver<String>);
+/// 標準入力。捨てると閉じる。
+struct Input(World);
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.0.closes.fetch_add(1, Ordering::SeqCst);
+        self.0.crash();
+    }
+}
+
+impl CliInput for Input {
+    fn write_line(&mut self, line: &str) -> Result<(), AgentError> {
+        if self.0.gone.load(Ordering::SeqCst) {
+            return Err(AgentError::Exited { code: None });
+        }
+        let frame: Value = serde_json::from_str(line).unwrap();
+        self.0.frames.lock().unwrap().push(frame.clone());
+        self.0.react(&frame);
+        Ok(())
+    }
+
+    fn write_frame(&mut self, line: &str) -> FrameWrite {
+        let fault = self.0.fault.lock().unwrap().take();
+        match fault {
+            Some(Fault::ZeroBytes) => FrameWrite::ZeroBytes,
+            Some(Fault::Partial) => FrameWrite::Partial,
+            Some(Fault::Unknown) => FrameWrite::Unknown,
+            None => match self.write_line(line) {
+                Ok(()) => FrameWrite::Complete,
+                Err(_) => FrameWrite::Unknown,
+            },
+        }
+    }
+}
+
+impl CliWriter for Writer {
+    fn take_input(&mut self) -> Option<Box<dyn CliInput>> {
+        Some(Box::new(Input(self.0.clone())))
+    }
+
+    fn kill(&mut self) -> Result<(), AgentError> {
+        self.0.kills.fetch_add(1, Ordering::SeqCst);
+        self.0.crash();
+        Ok(())
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ProcessExit>, AgentError> {
+        Ok(self
+            .0
+            .gone
+            .load(Ordering::SeqCst)
+            .then_some(ProcessExit { code: Some(0) }))
+    }
+
+    fn wait(&mut self) -> Result<ProcessExit, AgentError> {
+        Ok(ProcessExit { code: Some(0) })
+    }
+
+    fn descendants_gone(&mut self) -> bool {
+        !self.0.descendants_alive.load(Ordering::SeqCst)
+    }
+}
+
+impl CliReader for Reader {
+    fn read_line(&mut self) -> Result<Option<String>, AgentError> {
+        Ok(self.0.recv().ok())
+    }
+}
+
+#[derive(Clone)]
+pub struct Launcher {
+    pub executor: Arc<CodexAppServerExecutor>,
+    pub script: Arc<Mutex<Script>>,
+    pub worlds: Arc<Mutex<Vec<World>>>,
+    pub launches: Arc<AtomicUsize>,
+}
+
+impl CliLauncher for Launcher {
+    type Writer = Writer;
+    type Reader = Reader;
+
+    fn executor(&self) -> &dyn Executor {
+        self.executor.as_ref()
+    }
+
+    fn cli_version(&self, _spec: &LaunchSpec) -> Option<String> {
+        self.script.lock().unwrap().cli_version.clone()
+    }
+
+    fn launch(&self, _spec: &LaunchSpec) -> Result<CliChild<Writer, Reader>, AgentError> {
+        self.launches.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        let world = World {
+            script: Arc::clone(&self.script),
+            stdout: Arc::new(Mutex::new(Some(tx))),
+            frames: Arc::default(),
+            gone: Arc::default(),
+            descendants_alive: Arc::default(),
+            kills: Arc::default(),
+            closes: Arc::default(),
+            fault: Arc::default(),
+        };
+        self.worlds.lock().unwrap().push(world.clone());
+        Ok(CliChild {
+            pid: 4242,
+            stdin: Writer(world),
+            stdout: Reader(rx),
+        })
+    }
+}
+
+/// 試験用の隔離確認。`true` を返すものだけを「確認できたホスト」として使う。
+#[derive(Debug)]
+pub struct StubIsolation(pub bool);
+
+impl deck_agent::HostIsolationCheck for StubIsolation {
+    fn verified(&self, _cwd: &std::path::Path) -> bool {
+        self.0
+    }
+}
+
+pub fn test_profile() -> CodexProfile {
+    CodexProfile {
+        allowed_versions: vec!["0.177.4".into()],
+        verified_capabilities: REQUIRED_CAPABILITIES.map(String::from).to_vec(),
+        host_isolation: Some(std::sync::Arc::new(StubIsolation(true))),
+        ..CodexProfile::default()
+    }
+}
+
+pub fn ts(secs: i64) -> Timestamp {
+    Timestamp::from_unix_secs(secs).unwrap()
+}
+
+/// 1つのセッションを動かす試験の一式。
+pub struct Harness {
+    pub runtime: CliRuntime<Launcher>,
+    pub launcher: Launcher,
+    pub clock: Arc<AtomicI64>,
+    pub hook: Arc<Mutex<Hook>>,
+    pub events: Vec<DeckEvent>,
+    pub session: SessionId,
+    pub generation: LaunchGeneration,
+}
+
+pub struct Opts {
+    pub profile: CodexProfile,
+    pub script: Script,
+    pub faults: CodexFaults,
+    pub prompt: Option<&'static str>,
+    pub interrupt_timeout: Duration,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            profile: test_profile(),
+            script: Script::default(),
+            faults: CodexFaults::default(),
+            prompt: Some("go"),
+            interrupt_timeout: Duration::from_millis(150),
+        }
+    }
+}
+
+pub fn launcher(opts: &Opts) -> Launcher {
+    Launcher {
+        executor: Arc::new(
+            CodexAppServerExecutor::new(opts.profile.clone()).with_faults(opts.faults),
+        ),
+        script: Arc::new(Mutex::new(opts.script.clone())),
+        worlds: Arc::default(),
+        launches: Arc::default(),
+    }
+}
+
+pub fn spec(prompt: Option<&str>) -> LaunchSpec {
+    let mut spec = LaunchSpec::work("/work");
+    spec.prompt = prompt.map(String::from);
+    spec
+}
+
+pub fn runtime_for(
+    launcher: &Launcher,
+    clock: &Arc<AtomicI64>,
+    hook: &Arc<Mutex<Hook>>,
+    opts: &Opts,
+) -> CliRuntime<Launcher> {
+    let clock_for_runtime = Arc::clone(clock);
+    let clock_for_hook = Arc::clone(clock);
+    let hook = Arc::clone(hook);
+    CliRuntime::new(launcher.clone(), HostId("host".into()))
+        .with_close_grace(Duration::from_millis(100))
+        .with_init_timeouts(Duration::from_millis(400), Duration::from_millis(400))
+        .with_interrupt_timeout(opts.interrupt_timeout)
+        .with_clock(move || ts(clock_for_runtime.load(Ordering::SeqCst)))
+        .with_pre_writer_hook(
+            move |generation: &AtomicU64, session: &mut dyn ExecutorSession| match hook
+                .lock()
+                .unwrap()
+                .clone()
+            {
+                Hook::None => {}
+                Hook::AdvanceClockTo(secs) => clock_for_hook.store(secs, Ordering::SeqCst),
+                Hook::BumpGeneration => {
+                    generation.fetch_add(1, Ordering::SeqCst);
+                }
+                Hook::RevokeScope(id) => session.revoke_scope(&id),
+                Hook::Line(line) => {
+                    let _ = session.line(&line, ts(T0));
+                }
+            },
+        )
+}
+
+impl Harness {
+    pub fn try_new(opts: Opts) -> Result<Self, AgentError> {
+        let launcher = launcher(&opts);
+        let clock = Arc::new(AtomicI64::new(T0));
+        let hook = Arc::new(Mutex::new(Hook::None));
+        let mut runtime = runtime_for(&launcher, &clock, &hook, &opts);
+        let started = runtime.start(spec(opts.prompt))?;
+        let generation = runtime.generation(&started.id).expect("起動世代");
+        Ok(Self {
+            runtime,
+            launcher,
+            clock,
+            hook,
+            events: Vec::new(),
+            session: started.id,
+            generation,
+        })
+    }
+
+    pub fn new() -> Self {
+        Self::try_new(Opts::default()).expect("起動できる")
+    }
+
+    pub fn world(&self) -> World {
+        self.launcher.worlds.lock().unwrap().last().unwrap().clone()
+    }
+
+    pub fn drain(&mut self) -> &[DeckEvent] {
+        let new = self.runtime.drain_events();
+        self.events.extend(new);
+        &self.events
+    }
+
+    pub fn wait_until(&mut self, what: &str, cond: impl Fn(&Harness) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.drain();
+            if cond(self) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "待ちきれなかった: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 判断待ち（権限）の Deck 要求 ID のうち、n 件目。
+    pub fn card(&mut self, n: usize) -> (String, String) {
+        self.wait_until("判断待ち", |h| h.cards().len() > n);
+        let id = self.cards()[n].clone();
+        let fingerprint = self
+            .runtime
+            .approval_fingerprint(&self.session, &id)
+            .expect("指紋");
+        (id, fingerprint)
+    }
+
+    pub fn cards(&self) -> Vec<String> {
+        self.events
+            .iter()
+            .filter_map(|e| match e {
+                DeckEvent::AttentionOpened(item) if item.kind == AttentionKind::Permission => {
+                    item.permission.as_ref().map(|p| p.request_id.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn resolved(&self) -> Vec<&deck_api::AttentionResolved> {
+        self.events
+            .iter()
+            .filter_map(|e| match e {
+                DeckEvent::AttentionResolved(r) => Some(r),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn last_state(&self) -> Option<SessionState> {
+        self.events.iter().rev().find_map(|e| match e {
+            DeckEvent::SessionUpdated(s) => Some(s.state),
+            _ => None,
+        })
+    }
+
+    pub fn answer(
+        &self,
+        request_id: &str,
+        fingerprint: &str,
+        choice: ApprovalChoice,
+    ) -> ApprovalAnswer {
+        ApprovalAnswer {
+            route: ExecutorRoute::CodexAppServer,
+            session: self.session.clone(),
+            generation: self.generation,
+            request_id: request_id.into(),
+            fingerprint: fingerprint.into(),
+            decided_by: "user".into(),
+            decided_at: ts(T0 + 1),
+            choice,
+            deadline: ts(DEADLINE),
+        }
+    }
+
+    pub fn expiry(&self, request_id: &str, fingerprint: &str) -> ApprovalExpiry {
+        ApprovalExpiry {
+            route: ExecutorRoute::CodexAppServer,
+            session: self.session.clone(),
+            generation: self.generation,
+            request_id: request_id.into(),
+            fingerprint: fingerprint.into(),
+            deadline: ts(DEADLINE),
+            expired_at: ts(DEADLINE),
+        }
+    }
+
+    /// server 発の command 承認要求を流す。
+    pub fn command_request(&self, rpc: Value, command: &str, cwd: &str, decisions: Option<Value>) {
+        let mut params = json!({
+            "threadId": "th1", "turnId": "tu1", "itemId": "it1", "command": command, "cwd": cwd,
+        });
+        if let Some(decisions) = decisions {
+            params["availableDecisions"] = decisions;
+        }
+        self.world().push_json(json!({
+            "id": rpc, "method": "item/commandExecution/requestApproval", "params": params,
+        }));
+    }
+}
+
+/// 起動して、1件の command 承認が開くところまで進める。
+pub fn with_command_card(rpc: Value) -> (Harness, String, String) {
+    let mut h = Harness::new();
+    h.command_request(rpc, "ls", "/work", None);
+    let (id, fp) = h.card(0);
+    (h, id, fp)
+}
