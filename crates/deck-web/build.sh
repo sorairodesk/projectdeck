@@ -5,6 +5,8 @@
 # 要るもの: wasm32-unknown-unknown と、Cargo.lock と同じ版の wasm-bindgen-cli。
 # 書類のエディタ（Monaco Editor、MIT）は npm の配布物を版とハッシュを決めて取り、monaco/ に置く。
 # 取れなくても止めない（書類の画面は簡易の編集欄になる）。DECK_MONACO_TGZ に手元の .tgz を渡してもよい。
+# ターミナル（#170）の表示の部品（@wterm/dom・@wterm/core、Apache-2.0）も、同じく npm の配布物を版とハッシュを
+# 決めて取り、crates/deck-web/terminal/ の JS と一緒に terminal/ に置く。取れなければ、ターミナルだけ使えない。
 # 出力先をサービスの `<web_dir>/web/` に置くと、`/web/` で配られる。
 # crates/deck-web/build.sh --check-size は、WASM を本番と同じ設定で画面ごとに分けてビルドして大きさだけを測り、
 # 予算（下の wasm_budget_*）を超えたら失敗する（CI の wasm-size が使う。wasm-split-cli と wasm-bindgen-cli が要る）。
@@ -118,6 +120,65 @@ optimize_wasm() {
     done
 }
 
+# npm の配布物を1つ取る。引数は 名前・版・SHA-512（16進）。取れてハッシュが合えば、.tgz の場所を出す。
+# 1度取ったものは target/ に残して使い回す。
+npm_tgz() {
+    local name="$1" version="$2" want="$3" file="${1##*/}-$2.tgz"
+    local tgz="${CARGO_TARGET_DIR:-target}/npm/$file"
+    if [ ! -f "$tgz" ]; then
+        mkdir -p "$(dirname "$tgz")"
+        if ! curl -fsSL --retry 3 -o "$tgz.part" "https://registry.npmjs.org/$name/-/$file"; then
+            rm -f "$tgz.part"
+            echo "$name $version を取れない" >&2
+            return 1
+        fi
+        mv "$tgz.part" "$tgz"
+    fi
+    if [ "$(sha512sum "$tgz" | cut -d' ' -f1)" != "$want" ]; then
+        echo "$name $version のハッシュが違う" >&2
+        return 1
+    fi
+    echo "$tgz"
+}
+
+# ターミナル（#170）の JS と、表示の部品を引数のフォルダに置く。画面を開いたときにだけ読む。
+# 部品は配布物の JS をそのまま使い（まとめる道具を足さない）、次の2つだけを変える。
+# - @wterm/core の読み込み先を、置いた場所にする。
+# - Deck で使わない部品（ページの中の AI に端末を渡す WebMCP、WebGL、画像、調べる道具）を terminal/off.js に
+#   置き換える。渡さないことを、設定ではなく、中身がないことで守る。
+wterm_version="0.6.1"
+wterm_dom_sha512="3630448a5c17b7e5317459924696f14efb4366eee784c894592d37a4e941d1cfd3bad3d5ceca2cfde0c46298b39ac809ee9a91f432c391dbaf2e33d92f59628c"
+wterm_core_sha512="78c037c3a9a6925d6cdfb09d43ae87c3c43ceb06c1b6c3ac9e1fa07d20f99cf9146717a05cbff97b0459223cb2c84dc13e706cc426cf65f4d5652c4477b1f10f"
+place_terminal() {
+    local to="$1" dom core off
+    dom="$(npm_tgz @wterm/dom "$wterm_version" "$wterm_dom_sha512")" || return 1
+    core="$(npm_tgz @wterm/core "$wterm_version" "$wterm_core_sha512")" || return 1
+    rm -rf "$to"
+    mkdir -p "$to/wterm/dom" "$to/wterm/core"
+    cp crates/deck-web/terminal/{index,connection,keys,screen}.js "$to/"
+    tar -xzf "$dom" -C "$to/wterm/dom" --strip-components=2 --exclude='*.d.ts' --exclude='*.map' package/dist
+    tar -xzf "$core" -C "$to/wterm/core" --strip-components=2 --exclude='*.d.ts' --exclude='*.map' package/dist
+    # WASM は別に置いて渡す（JS に埋めたものは読まない）。ほかも、読まれないものは置かない。
+    rm -f "$to"/wterm/core/{wasm-inline,core-worker,worker-core,worker-protocol}.js
+    tar -xzf "$core" -O package/wasm/wterm.wasm >"$to/wterm/wterm.wasm"
+    tar -xzf "$dom" -O package/src/terminal.css >"$to/wterm/terminal.css"
+    tar -xzf "$dom" -O package/LICENSE >"$to/wterm/LICENSE"
+    sed -i 's|"@wterm/core"|"../core/index.js"|g' "$to"/wterm/dom/*.js
+    for off in webmcp gpu-renderer graphics-layer debug; do
+        cp crates/deck-web/terminal/off.js "$to/wterm/dom/$off.js"
+    done
+    # 版を上げて、名前や読み込み方が変わったら気づく。
+    if grep -rlE "(from|import\\() *['\"][^.'\"]" "$to" --include='*.js'; then
+        echo "ターミナルの部品に、置いていない読み込み先がある（上のファイル）" >&2
+        return 1
+    fi
+}
+
+# ターミナルを開いたときに読む分（gzip）の予算。WASM の予算とは別に見る（最初に読む分にも、画面の部品にも
+# 入らない）。決めたときは 104,779（うち端末を解くWASMが 24,000）。まとめて縮める道具（bundler）を足していない
+# ので、設計（#170）で見込んだ 90,000 より大きい。その道具を足すより、開いた人だけが読む 15KB を取る。
+terminal_budget=115000
+
 build_wasm() {
     # 引数は cargo build に足すもの（分ける時の --features split）。
     # profile は workspace の Cargo.toml にしか置けないので、ここだけ環境変数で小さくする。
@@ -218,6 +279,17 @@ if [ "${1:-}" = "--check-size" ]; then
         echo "全部の合計が予算を超えた。上の部品のうち、どれが増えたかを確かめる" >&2
         over=true
     fi
+    if place_terminal "$split_dir/terminal"; then
+        terminal="$(find "$split_dir/terminal" -type f \( -name '*.js' -o -name '*.css' -o -name '*.wasm' \) -exec sh -c 'gzip -9c "$1" | wc -c' _ {} \; | awk '{ sum += $1 } END { print sum }')"
+        printf 'ターミナルを開いたときに読む分: gzip %s バイト（予算 %s）\n' "$terminal" "$terminal_budget"
+        if [ "$terminal" -gt "$terminal_budget" ]; then
+            echo "ターミナルの部品が予算を超えた。@wterm/dom の版と、置き換える部品（terminal/off.js）を確かめる" >&2
+            over=true
+        fi
+    else
+        echo "ターミナルの部品を置けない（上のわけ）" >&2
+        over=true
+    fi
     if $over; then
         echo "（大きくした依存や総称型の使い方も見る。#149）" >&2
         exit 1
@@ -316,6 +388,10 @@ sed -e "s|\./deck_web\.js\"|./deck_web.js?v=$v\"|g" \
     -e "s|\./tokens\.css\"|./tokens.css?v=$v\"|g" \
     -e "s|\./style\.css\"|./style.css?v=$v\"|g" \
     crates/deck-web/index.html >"$out/index.html"
+if ! place_terminal "$out/terminal"; then
+    rm -rf "$out/terminal"
+    echo "ターミナルの表示の部品を置けない。ターミナルの画面は使えない" >&2
+fi
 if ! $dev; then
     # 書類のエディタ。1度取った .tgz は target/ に残して使い回す。
     monaco_version="0.58.0"

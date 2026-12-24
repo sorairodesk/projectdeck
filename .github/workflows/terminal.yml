@@ -1,0 +1,94 @@
+name: Terminal
+
+# 作業場所で開くターミナル（#170）を、本物のシェルにつないでブラウザから使ってみる。PC と iPhone の大きさを、
+# Chrome と WebKit（Safari に近いもの）の両方で見る。台本は crates/deck-web/a11y-browser/terminal.mjs。
+# 画面の debug のビルドを作るので6分ほどかかる。ターミナルに触った PR でだけ回す。触る PR は少ないので、
+# Draft でも回す。必須のチェックではない。撮った写真は terminal-shots に残す。
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - crates/deck-web/terminal/**
+      - crates/deck-web/src/terminal/**
+      - crates/deck-web/src/terminal.rs
+      - crates/deck-web/src/view/terminal.rs
+      - crates/deck-web/src/client/terminals.rs
+      - crates/deck-web/style/400-terminal.css
+      - crates/deck-web/build.sh
+      - crates/deck-web/a11y-browser/terminal.mjs
+      - crates/deck-web/a11y-browser/package-lock.json
+      - crates/deck-service/src/terminal/**
+      - crates/deck-service/src/service/terminals.rs
+      - crates/deck-service/src/http/terminals.rs
+      - crates/deck-service/examples/support/terminal.rs
+      - .github/workflows/terminal.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terminal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  terminal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SHOTS: ${{ github.workspace }}/target/terminal-shots
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: つなぐ部分と鍵の列（ブラウザなし）
+        run: node --test crates/deck-web/terminal/terminal.test.mjs
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - name: wasm-bindgen の版（Cargo.lock と同じもの）
+        id: wasm-bindgen
+        run: |
+          version="$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: wasm-bindgen-cli の導入
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
+      - name: 見本のサーバーのビルド
+        run: cargo build -p deck-service --example dev_server --locked
+      - name: 画面の debug のビルド
+        run: crates/deck-web/build.sh --dev target/terminal-web
+      - name: 検査の道具の導入
+        id: tools
+        working-directory: crates/deck-web/a11y-browser
+        run: |
+          npm ci --no-audit --no-fund
+          npx --no-install playwright-core install --with-deps webkit
+      - name: Chrome で使う
+        run: |
+          target/debug/examples/dev_server --terminal target/terminal-web 127.0.0.1:18772 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -s -o /dev/null http://127.0.0.1:18772/v2/state && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/terminal.mjs http://127.0.0.1:18772 chromium
+      - name: WebKit で使う
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          target/debug/examples/dev_server --terminal target/terminal-web 127.0.0.1:18773 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -s -o /dev/null http://127.0.0.1:18773/v2/state && break
+            sleep 1
+          done
+          node crates/deck-web/a11y-browser/terminal.mjs http://127.0.0.1:18773 webkit
+      - name: 写真を保存
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: terminal-shots
+          path: target/terminal-shots
+          if-no-files-found: ignore

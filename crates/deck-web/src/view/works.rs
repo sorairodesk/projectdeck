@@ -885,6 +885,7 @@ fn TrackCardView(
     let app_href = sessions.app.filter(|_| cards::shows_places(column));
     // bot が残した写真（#1225）は、見て決める列のカードだけに出す。
     let shows_photos = app_href.is_some() && column == Column::Preview;
+    let terminal_href = sessions.terminal.filter(|_| cards::shows_places(column));
     let agent_entry = session_entry(
         Entry::Agent,
         sessions.work,
@@ -936,6 +937,17 @@ fn TrackCardView(
                                 data-ui="work-app"
                             >
                                 "アプリ"
+                            </a>
+                        })}
+                        {terminal_href.map(|href| view! {
+                            <a
+                                class="entry-link entry-docs"
+                                href=href
+                                title="作業のフォルダのターミナルを開く"
+                                aria-label="作業のフォルダのターミナルを開く"
+                                data-ui="work-terminal"
+                            >
+                                "ターミナル"
                             </a>
                         })}
                         <a

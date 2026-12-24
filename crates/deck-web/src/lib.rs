@@ -77,6 +77,7 @@ pub mod snooze;
 pub mod sort;
 pub mod steps;
 pub mod subagents;
+pub mod terminal;
 pub mod theme;
 pub mod threads;
 pub mod timeline;

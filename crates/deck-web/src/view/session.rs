@@ -36,6 +36,7 @@ use crate::view::saver::saver_signal;
 use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use crate::view::start_thread::{StartThreadButton, ThreadLinks};
 use crate::view::steps::StepList;
+use crate::view::terminal::LazyTerminalPanel;
 use crate::view::time::{local_time, now, utc_offset_secs};
 use crate::view::trace::SessionTraceView;
 use crate::view::unread as reads;
@@ -197,6 +198,7 @@ enum SessionTab {
     Checkpoints = 2,
     Trace = 3,
     Preview = 4,
+    Terminal = 5,
 }
 
 /// 今の縦のスクロールの位置（`pane` があれば欄の中、なければページ）。
@@ -268,12 +270,11 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     let review = ReviewDraft::new(&session);
     // 看板の「アプリ」から来たときは、作っているアプリを先に出す。
     let hash = web_sys::window().and_then(|w| w.location().hash().ok());
-    let tab = RwSignal::new(
-        match hash.is_some_and(|hash| route::opens_app(&hash, &session)) {
-            true => SessionTab::Preview,
-            false => SessionTab::Chat,
-        },
-    );
+    let tab = RwSignal::new(match hash {
+        Some(hash) if route::opens_app(&hash, &session) => SessionTab::Preview,
+        Some(hash) if route::opens_terminal(&hash, &session) => SessionTab::Terminal,
+        _ => SessionTab::Chat,
+    });
     let id = StoredValue::new(session);
     let alive = Arc::new(AtomicBool::new(true));
     on_cleanup({
@@ -328,12 +329,14 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         memo(move |_| preview_track.get().is_some() && tab.get() == SessionTab::Preview);
     let showing_trace = memo(move |_| can_trace.get() && tab.get() == SessionTab::Trace);
     let showing_diff = memo(move |_| can_diff.get() && tab.get() == SessionTab::Diff);
+    let showing_terminal = memo(move |_| can_diff.get() && tab.get() == SessionTab::Terminal);
     let showing_checkpoints = memo(move |_| can_diff.get() && tab.get() == SessionTab::Checkpoints);
     let away_from_chat = memo(move |_| {
         showing_diff.get()
             || showing_checkpoints.get()
             || showing_preview.get()
             || showing_trace.get()
+            || showing_terminal.get()
     });
     // アプリの様子も、初めて開いたときに読む。開いたアプリは、タブを替えても残す（Memo にして、Track が
     // 替わったときだけ作り直す。作り直すと、枠の中のアプリが初めからになる）。
@@ -356,6 +359,13 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     effect(move |_| {
         if showing_diff.get() {
             diff_mounted.try_set(true);
+        }
+    });
+    // ターミナルも、初めて開いたときに読み、タブを替えてもつないだままにする。
+    let terminal_mounted = RwSignal::new(false);
+    effect(move |_| {
+        if showing_terminal.get() {
+            terminal_mounted.try_set(true);
         }
     });
     // チェックポイントも、初めて開いたときに読む。
@@ -394,7 +404,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         None => scroll_to_bottom(),
     };
     let jump_latest = move |_| to_latest();
-    let tab_tops = StoredValue::new([None::<f64>; 5]);
+    let tab_tops = StoredValue::new([None::<f64>; 6]);
     let switch_tab = move |to: SessionTab| {
         let Some(from) = tab.try_get_untracked() else {
             return;
@@ -676,6 +686,17 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                     "アプリを見る"
                 </button>
                 </Show>
+                <Show when=move || can_diff.get()>
+                <button
+                    type="button"
+                    class="tab"
+                    class:on=move || tab.get() == SessionTab::Terminal
+                    aria-pressed=move || (tab.get() == SessionTab::Terminal).to_string()
+                    on:click=click_fn(move |_| switch_tab(SessionTab::Terminal))
+                >
+                    "ターミナル"
+                </button>
+                </Show>
                 <button
                     type="button"
                     class="tab"
@@ -713,6 +734,15 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 <PreviewView track=track session=id.get_value() shown=Signal::derive(move || showing_preview.get()) />
             </div>
         })}
+        <Show when=move || terminal_mounted.get() && can_diff.get()>
+            <div class="session-pane" hidden=move || !showing_terminal.get()>
+                <LazyTerminalPanel
+                    session=id.get_value()
+                    shown=Signal::derive(move || showing_terminal.get())
+                    saver=Signal::derive(move || saver.get())
+                />
+            </div>
+        </Show>
         <Show when=move || trace_mounted.get() && can_trace.get()>
             <div class="session-pane" hidden=move || !showing_trace.get()>
                 <SessionTraceView

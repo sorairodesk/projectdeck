@@ -25,6 +25,7 @@ use crate::view::pins;
 use crate::view::saver::SaverSwitch;
 use crate::view::small::{For, Show, click_fn, effect, memo};
 use crate::view::snooze as snoozing;
+use crate::view::terminal::TerminalMenu;
 use crate::view::theme::ThemeSwitch;
 use crate::view::time::{now, utc_offset_secs};
 use crate::view::unread::{self, NewDot};
@@ -467,6 +468,7 @@ fn MoreMenu(
             <ThemeSwitch />
         </section>
         <DeviceMenu />
+        <TerminalMenu />
         <CloudMenu snapshot=shared.snapshot />
         <section>
             <h2>"通信と取得"</h2>

@@ -1,0 +1,50 @@
+/*
+ * 作業場所で開くターミナル（#170）。セッションの画面の「ターミナル」と、上のメニューの一覧。
+ * 表示の部品（@wterm/dom）の見た目は terminal/wterm/terminal.css にあり、これより前に読む（terminal/index.js）。
+ */
+.terminal-panel { display: grid; gap: var(--space-4); min-width: 0; }
+.terminal-panel > .hint, .terminal-panel > .notice { margin: 0; max-width: var(--width-read); }
+.terminal-panel > .actions { margin: 0; }
+.terminal-list { display: grid; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
+.terminal-list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-3); min-width: 0; }
+.terminal-list li > :first-child { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.terminal-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); }
+.terminal-state { margin: 0; }
+.terminal-host { display: grid; gap: var(--space-3); min-width: 0; }
+/* 閉じたあとも、最後の画面は読める。打てないことが分かるように薄くする */
+.terminal-host.closed .terminal-screen { opacity: 0.7; }
+.terminal-host.closed .terminal-keys { display: none; }
+.terminal-screen.wterm {
+  --term-fg: var(--ink);
+  --term-bg: var(--surface-panel);
+  --term-cursor: var(--accent);
+  --term-font-family: var(--font-mono);
+  --term-font-size: var(--text-note);
+  box-sizing: border-box;
+  height: 60vh;
+  height: 60dvh;
+  min-width: 0;
+  padding: var(--space-3);
+  border: var(--border-hair) solid var(--line);
+  border-radius: var(--radius-card);
+  box-shadow: none;
+}
+.terminal-screen.wterm.focused { border-color: var(--accent); }
+.terminal-keys { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.terminal-keys button { min-width: var(--size-touch); padding-inline: var(--space-3); font-family: var(--font-mono); touch-action: manipulation; }
+.terminal-keys button[aria-pressed="true"] { color: var(--accent-ink); background: linear-gradient(var(--accent-fill), var(--accent-fill)), var(--surface-control); border-color: var(--accent-line); }
+.terminal-ask { display: grid; gap: var(--space-3); padding: var(--space-4); border: var(--border-hair) solid var(--accent-line); border-radius: var(--radius-card); }
+.terminal-ask[hidden] { display: none; }
+.terminal-ask p, .terminal-ask .actions { margin: 0; }
+.terminal-ask pre { box-sizing: border-box; max-height: 30vh; margin: 0; padding: var(--space-3); overflow: auto; font-family: var(--font-mono); font-size: var(--text-note); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface-panel); border: var(--border-hair) solid var(--line); border-radius: var(--radius-card); }
+
+/* 指で触る画面。押す場所は --size-touch を取り、入力の文字は iOS が拡大しない大きさにする */
+@media (pointer: coarse), (max-width: 759px) {
+  .terminal-panel button, .terminal-list button, .terminal-ask .button { min-height: var(--size-touch); }
+  .terminal-screen.wterm { height: 50vh; height: 50dvh; }
+  .terminal-screen.wterm textarea { font-size: var(--text-input) !important; }
+}
+/* マウスとキーボードの画面では、鍵の列は要らない（そのまま打てる） */
+@media (pointer: fine) and (min-width: 760px) {
+  .terminal-keys { display: none; }
+}
