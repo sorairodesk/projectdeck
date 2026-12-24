@@ -607,6 +607,22 @@ async fn the_bot_is_told_about_work_dropped_without_a_word() {
     assert_eq!(sent_to(&h, &id, DECK), 0);
 }
 
+/// 続けないと知らせてあれば、そのあと同じ作業を新しい会話で始めても、前の会話のことは知らせ直さない。
+#[tokio::test]
+async fn work_told_to_be_left_is_not_told_again_after_a_new_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = open(dir.path(), None);
+    let id = limited(&h).await;
+    decline(&h, &id, "24時間より先").await;
+    by_user(&h, 1).await;
+    rounds(&h);
+    assert!(states(&h).await.is_empty());
+    let h = update(dir.path(), h);
+    let sent = h.sent().into_iter();
+    let again = sent.filter(|(_, text)| text.contains(CLOSED) && text.contains(&id.0));
+    assert_eq!(again.count(), 0);
+}
+
 /// 渡せないまま残る発言のある会話は、いつまでも「渡る」とはみなさず、閉じたことを bot に1回だけ知らせる。
 #[tokio::test]
 async fn the_bot_is_told_when_the_kept_message_cannot_be_handed() {

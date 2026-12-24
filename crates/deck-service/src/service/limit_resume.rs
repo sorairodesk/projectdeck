@@ -594,8 +594,8 @@ impl Service {
                     self.drop_limit_stop(id);
                 }
                 Ok(Verdict::Drop) => {
-                    // bot は、続くと聞いたままなので、更新で閉じたら知らせる。
-                    self.give_up_limit_stop(runtime, id, false);
+                    // まだ知らせていなければ、bot は続くと聞いたままなので、更新で閉じたら知らせる。
+                    self.give_up_limit_stop(runtime, id, stop.left.is_some());
                 }
                 Ok(Verdict::Tell(left, why)) => {
                     self.tell_limit_left(runtime, &stop, why, Some(left));
