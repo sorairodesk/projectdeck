@@ -611,6 +611,8 @@ pub(crate) fn agent_error(error: AgentError) -> ApiError {
         AgentError::NotOwned(_)
         | AgentError::Exited { .. }
         | AgentError::UnknownRequest(_)
+        // 子孫の停止を確認できるまで枠を渡さない：今の状態と食い違うので Conflict。
+        | AgentError::DescendantsRunning
         | AgentError::InputStuck
         | AgentError::Fenced => ApiErrorKind::Conflict,
         // 送ったかもしれないので、送り直してよい失敗にしない（#773）。

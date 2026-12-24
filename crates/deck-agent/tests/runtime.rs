@@ -45,6 +45,8 @@ struct Launcher {
     processes: Arc<Mutex<Vec<Process>>>,
     /// stdin を閉じても終わらない子プロセスにする。
     ignores_eof: bool,
+    /// 子孫が残っていて、止めても停止を確認できない（直接の子は終わる）。
+    stuck_descendants: Arc<std::sync::atomic::AtomicBool>,
     /// 子を起こす瞬間に呼ぶ（起こす前の登録の状態を見る・その間にフェンスを閉じる試験用）。
     during_launch: Option<Arc<dyn Fn() + Send + Sync>>,
     /// CLI の版を問い合わせる瞬間に呼ぶ。
@@ -62,6 +64,7 @@ struct Launcher {
 struct Writer {
     process: Process,
     ignores_eof: bool,
+    stuck_descendants: Arc<std::sync::atomic::AtomicBool>,
     during_release: Option<Arc<dyn Fn() + Send + Sync>>,
     release_fails: bool,
 }
@@ -116,6 +119,10 @@ impl CliWriter for Writer {
         *self.process.killed.lock().unwrap() = true;
         self.process.die(None);
         Ok(())
+    }
+
+    fn descendants_gone(&mut self) -> bool {
+        !self.stuck_descendants.load(Ordering::SeqCst)
     }
 
     fn try_wait(&mut self) -> Result<Option<ProcessExit>, AgentError> {
@@ -174,6 +181,7 @@ impl CliLauncher for Launcher {
             stdin: Writer {
                 process,
                 ignores_eof: self.ignores_eof,
+                stuck_descendants: self.stuck_descendants.clone(),
                 during_release: self.during_release.clone(),
                 release_fails: self.release_fails,
             },
@@ -418,6 +426,84 @@ fn close_kills_a_process_that_does_not_exit_and_drop_kills_the_rest() {
     assert!(*launcher.process(1).killed.lock().unwrap());
 }
 
+/// 子孫の停止を確認できない間は、終了の出来事を出さず、実行枠も空けない。確認できたら解放できる。
+#[test]
+fn unconfirmed_descendants_keep_the_session_and_the_execution_slot_until_confirmed() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let launcher = Launcher::default();
+    launcher.stuck_descendants.store(true, SeqCst);
+    let clock = Arc::new(AtomicI64::new(1_000_000));
+    let toy = Toy {
+        descendants: true,
+        ..Default::default()
+    };
+    let runtime = ClaudeRuntime::new(
+        ToyLauncher(launcher.clone(), Arc::new(toy)),
+        HostId("host".into()),
+    )
+    .with_close_grace(Duration::from_millis(100));
+    let limits = PoolLimits {
+        max_live_processes: Some(1),
+        idle_stop_secs: Some(10),
+    };
+    let mut pool = ProcessPool::new(runtime, limits, HostId("host".into())).with_clock({
+        let clock = Arc::clone(&clock);
+        move || Timestamp::from_unix_secs(clock.load(SeqCst)).unwrap()
+    });
+    let first = pool.start(chat("a")).unwrap();
+    finish_turn(&mut pool, &first.id, &launcher.process(0));
+    assert!(matches!(
+        pool.close(&first.id),
+        Err(AgentError::DescendantsRunning)
+    ));
+    // 終わりの出来事も、確認できるまで出ない。
+    let ended = |events: &[DeckEvent]| {
+        events.iter().any(|event| {
+            state_of(&first.id, SessionState::Done)(event)
+                || state_of(&first.id, SessionState::Failed)(event)
+        })
+    };
+    assert!(!ended(&pool.drain_events()));
+    // 実行枠（上限1）は空かない：次の起動は走らず待ちになる。
+    clock.fetch_add(100, SeqCst);
+    let second = pool.start(chat("b")).unwrap();
+    assert_eq!(
+        launcher.processes.lock().unwrap().len(),
+        1,
+        "2本目は起動しない"
+    );
+    let _ = second;
+    // 確認できたら、同じ close で手放せる。
+    launcher.stuck_descendants.store(false, SeqCst);
+    pool.close(&first.id).unwrap();
+    assert!(ended(&pool.drain_events()));
+}
+
+/// C4：子孫を監督しない実行役（Claude）では、子孫が残っていても `close` は成功し、枠が空く。
+#[test]
+fn unsupervised_descendants_never_hold_the_execution_slot() {
+    let launcher = Launcher::default();
+    launcher.stuck_descendants.store(true, Ordering::SeqCst);
+    let (mut pool, _clock) = pool(&launcher, Some(1), Some(10));
+    let first = pool.start(chat("a")).unwrap();
+    finish_turn(&mut pool, &first.id, &launcher.process(0));
+    pool.close(&first.id).unwrap();
+    pool.start(chat("b")).unwrap();
+    assert_eq!(launcher.processes.lock().unwrap().len(), 2);
+}
+
+/// C5：Claude は、最初の発言まで stdin に何も書かない。
+#[test]
+fn claude_writes_nothing_before_the_first_message() {
+    let launcher = Launcher::default();
+    let mut runtime = runtime(&launcher);
+    let started = runtime.start(LaunchSpec::work("/work")).unwrap();
+    let process = launcher.process(0);
+    assert!(process.written.lock().unwrap().is_empty());
+    runtime.send(&started.id, "x").unwrap();
+    assert_eq!(process.written.lock().unwrap()[0]["type"], "user");
+}
+
 type Pool = ProcessPool<ClaudeRuntime<Launcher>>;
 
 /// 偽の子プロセスと、手で進める時計を使う [`ProcessPool`]。
@@ -449,7 +535,7 @@ fn state_of(id: &SessionId, state: SessionState) -> impl Fn(&DeckEvent) -> bool 
 }
 
 /// 今のターンを終わらせ、待機になるまで待つ。
-fn finish_turn(pool: &mut Pool, id: &SessionId, process: &Process) {
+fn finish_turn(pool: &mut impl AgentRuntime, id: &SessionId, process: &Process) {
     pool.drain_events();
     process.print(json!({ "type": "result", "subtype": "success", "is_error": false }));
     process.print(json!({ "type": "system", "subtype": "session_state_changed", "state": "idle" }));
@@ -852,6 +938,10 @@ fn pool_keeps_images_of_a_queued_message() {
 #[derive(Debug, Default)]
 struct Toy {
     sessions: std::sync::atomic::AtomicUsize,
+    /// 子孫が消えるまで、終わりと枠の解放を待つ実行役として振る舞う。
+    descendants: bool,
+    /// 起動の前の検査で断る。
+    refuses: bool,
 }
 
 impl deck_agent::Executor for Toy {
@@ -869,6 +959,20 @@ impl deck_agent::Executor for Toy {
 
     fn launch_env(&self) -> &'static [(&'static str, &'static str)] {
         &[]
+    }
+
+    fn supervise_descendants(&self) -> bool {
+        self.descendants
+    }
+
+    fn prepare_launch(
+        &self,
+        request: &deck_agent::LaunchPreparationRequest<'_>,
+    ) -> Result<deck_agent::PreparedLaunch, deck_agent::LaunchPreparationError> {
+        if self.refuses {
+            return Err(deck_agent::LaunchPreparationError::BinaryUnverified);
+        }
+        deck_agent::Executor::prepare_launch(&deck_agent::ClaudeCodeExecutor, request)
     }
 
     fn session(
@@ -988,6 +1092,26 @@ mod stop_registration_first {
         let mut spec = LaunchSpec::work(std::env::temp_dir());
         spec.session_id = Some(SessionId("exec-reg".into()));
         spec
+    }
+
+    /// X6：起動の前の検査で断ったら、子も、停止ポートの席も登録も残らない。
+    #[test]
+    fn a_refused_preparation_leaves_no_child_and_no_registration() {
+        let launcher = Launcher::default();
+        let port = StopPort::new(1);
+        let toy = Toy {
+            refuses: true,
+            ..Default::default()
+        };
+        let mut runtime = ClaudeRuntime::new(
+            ToyLauncher(launcher.clone(), Arc::new(toy)),
+            HostId("host".into()),
+        )
+        .with_stop_port(port.clone());
+        assert!(runtime.start(spec()).is_err());
+        assert!(launcher.processes.lock().unwrap().is_empty());
+        assert!(port.pending().is_empty());
+        assert!(port.registered().is_empty());
     }
 
     #[test]
