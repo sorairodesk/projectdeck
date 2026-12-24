@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use deck_agent::{
     AgentError, AgentRuntime, ClaudeRuntime, CliChild, CliInput, CliLauncher, CliReader, CliWriter,
-    ImageInput, LaunchSpec, PauseKind, PermissionDecision, PoolLimits, ProcessExit, ProcessPool,
-    StartFrom,
+    ImageInput, LaunchSpec, LimitSignal, PauseKind, PermissionDecision, PoolLimits, ProcessExit,
+    ProcessPool, RateLimitKind, StartFrom,
 };
 use deck_api::{DeckEvent, HostId, SessionId, SessionState, Timestamp};
 use serde_json::{Value, json};
@@ -282,6 +282,65 @@ fn start_send_answer_interrupt_close() {
         runtime.send(&started.id, "閉じた"),
         Err(AgentError::NotOwned(started.id.clone()))
     );
+}
+
+/// 利用枠の知らせは、同じターンの終わりを取り出したときにはそろっていて、プロセスを終わらせても、取り出すまで残る。
+#[test]
+fn limits_are_kept_until_they_are_taken() {
+    let launcher = Launcher::default();
+    let mut pool = ProcessPool::new(
+        runtime(&launcher),
+        PoolLimits::default(),
+        HostId("host".into()),
+    );
+    let mut spec = LaunchSpec::work("/work");
+    spec.prompt = Some("お願い".into());
+    let started = pool.start(spec).unwrap();
+    let process = launcher.process(0);
+    let failed = json!({ "type": "result", "subtype": "success", "is_error": true,
+                         "result": "You've hit your weekly limit" });
+    process.print(json!({ "type": "rate_limit_event",
+                          "rate_limit_info": { "status": "rejected", "rateLimitType": "seven_day" } }));
+    process.print(failed.clone());
+    let finished = |e: &DeckEvent| matches!(e, DeckEvent::TurnFinished(_));
+    events_until(&mut pool, finished);
+    let limits = pool.drain_limits();
+    assert_eq!(limits.len(), 2);
+    assert!(limits.iter().all(|seen| seen.session == started.id
+        && matches!(seen.signal, LimitSignal::Hit(limit) if limit.kind == RateLimitKind::Weekly)));
+    assert!(pool.drain_limits().is_empty());
+
+    pool.send(&started.id, "続けて").unwrap();
+    process.print(failed);
+    events_until(&mut pool, finished);
+    pool.close(&started.id).unwrap();
+    assert_eq!(pool.drain_limits().len(), 1);
+}
+
+/// 知らせは、会話をまたいでも届いた順に渡す（枠切れのあとに、それより前の「通った」で記録を消さないため）。
+#[test]
+fn limits_from_several_sessions_keep_their_order() {
+    let launcher = Launcher::default();
+    let mut runtime = runtime(&launcher);
+    let mut started = Vec::new();
+    for _ in 0..8 {
+        let mut spec = LaunchSpec::work("/work");
+        spec.prompt = Some("お願い".into());
+        started.push(runtime.start(spec).unwrap().id);
+    }
+    // 1つずつ、読まれた（ターンが終わった）のを待ってから次を出す。知らせは最後にまとめて取り出す。
+    for index in 0..started.len() {
+        launcher.process(index).print(
+            json!({ "type": "result", "is_error": true, "result": "You've hit your limit" }),
+        );
+        events_until(&mut runtime, |e| matches!(e, DeckEvent::TurnFinished(_)));
+    }
+    let order: Vec<_> = runtime
+        .drain_limits()
+        .into_iter()
+        .map(|seen| seen.session)
+        .collect();
+    assert_eq!(order, started);
 }
 
 #[test]

@@ -944,6 +944,10 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         self.inner.drain_spans()
     }
 
+    fn drain_limits(&mut self) -> Vec<crate::LimitSeen> {
+        self.inner.drain_limits()
+    }
+
     /// 動いているセッションと、順番を待っているセッション。
     fn live_sessions(&self) -> Vec<SessionId> {
         let mut live = self.inner.live_sessions();
