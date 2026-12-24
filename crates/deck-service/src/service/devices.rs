@@ -29,11 +29,11 @@ pub(super) fn is_busy_refusal(message: &str) -> bool {
     message.starts_with(HOSTS_BUSY)
 }
 
-/// 「使っていいよ」が切れるまでの残り。1日前の知らせに使う。
+/// 「使っていいよ」がいつ切れるか（「OFF になります」の前に置く）。1日前の知らせに使う。
 fn left_text(secs: i64) -> String {
     match (secs + 1_800) / 3_600 {
         ..=0 => "まもなく".to_owned(),
-        hours => format!("あと約{hours}時間"),
+        hours => format!("あと約{hours}時間で"),
     }
 }
 
@@ -330,7 +330,7 @@ impl Service {
         }
         let mut body = ntfy.test_message();
         body["title"] = json!(format!(
-            "Deck: 「使っていいよ」が{}で OFF になります",
+            "Deck: 「使っていいよ」が{} OFF になります",
             left_text(now.secs_until(closing.off_at))
         ));
         body["message"] = json!(

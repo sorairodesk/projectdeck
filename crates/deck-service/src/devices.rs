@@ -98,9 +98,6 @@ struct SavedFlag {
 /// 「使っていいよ」を自動で切る時刻。切る・画面に出す・知らせるの、どれもこれを使う。`seen` は、この起動で印を
 /// 初めて見た時刻。
 fn off_at(flag: &SavedFlag, seen: Timestamp) -> Timestamp {
-    let later = |at: Timestamp, secs: i64| {
-        Timestamp::from_unix_secs(at.unix_secs().saturating_add(secs)).unwrap_or(at)
-    };
     flag.off_at.unwrap_or_else(|| {
         let week = later(flag.changed_at, GO_AHEAD_SECS);
         // 期限のない前の版の印。もう過ぎていても、知らせずに切らない。
@@ -110,6 +107,10 @@ fn off_at(flag: &SavedFlag, seen: Timestamp) -> Timestamp {
             week
         }
     })
+}
+
+fn later(at: Timestamp, secs: i64) -> Timestamp {
+    Timestamp::from_unix_secs(at.unix_secs().saturating_add(secs)).unwrap_or(at)
 }
 
 /// もうすぐ切れる「使っていいよ」。
@@ -703,7 +704,8 @@ impl Devices {
     }
 
     /// `now` の時点の端末の印。印を読む所は、どれもここを通す。立っている携帯の印には切る時刻を入れ、もう過ぎて
-    /// いれば、その時刻に下ろしたものとする。
+    /// いれば、その時刻に下ろしたものとする。時計が進んでいる間に立てたなどで [`GO_AHEAD_SECS`] 秒より先に
+    /// なっていれば、`now` から数え直す。
     fn flag_at(
         &self,
         saved: &Saved,
@@ -717,7 +719,7 @@ impl Devices {
                 ..flag
             });
         }
-        let off_at = off_at(&flag, self.seen);
+        let off_at = off_at(&flag, self.seen).min(later(now, GO_AHEAD_SECS));
         Some(if now < off_at {
             SavedFlag {
                 off_at: Some(off_at),
@@ -1072,6 +1074,39 @@ mod tests {
         devices.told_closing(&closing).unwrap();
         assert_eq!(devices.closing_go_ahead(), None);
         assert_eq!(load(&clock).closing_go_ahead(), None);
+    }
+
+    /// PC の時計が進んでいる間に立てた印は、時計が直ったら、そこから7日で切れる。
+    #[test]
+    fn a_flag_set_while_the_clock_ran_ahead_lasts_a_week_at_most() {
+        let (_, load) = phone_in("ahead");
+        let clock = Hand::at(300 * DAY);
+        let devices = load(&clock);
+        let phone = HostId("phone".into());
+        devices.set_available(&phone, true, clock.now()).unwrap();
+        clock.set(0);
+        assert_eq!(devices.settle_go_ahead(), Ok(vec![]));
+        clock.set(7 * DAY - 1);
+        assert!(load(&clock).go_ahead());
+        clock.set(7 * DAY);
+        assert!(!devices.go_ahead() && !load(&clock).go_ahead());
+    }
+
+    /// 携帯が2台立っていれば、合図が切れるのはあとの方なので、そちらの1日前にだけ知らせる。
+    #[test]
+    fn two_phones_are_told_only_for_the_later_one() {
+        let clock = Hand::at(0);
+        let all = ["first", "second"].map(|id| settings(id, DeviceKind::Phone, false));
+        let devices = Devices::in_memory(all.to_vec()).timed(clock.clone());
+        let id = |name: &str| HostId(name.into());
+        devices.set_available(&id("first"), true, at(0)).unwrap();
+        let start = at(3 * DAY);
+        devices.set_available(&id("second"), true, start).unwrap();
+        clock.set(7 * DAY - 1);
+        assert_eq!(devices.closing_go_ahead(), None);
+        clock.set(9 * DAY);
+        assert!(devices.go_ahead());
+        assert_eq!(devices.closing_go_ahead().unwrap().off_at, at(10 * DAY));
     }
 
     /// 1つ前の版は、足した欄を読み飛ばす。
