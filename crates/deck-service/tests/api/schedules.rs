@@ -8,7 +8,6 @@ use axum::extract::ConnectInfo;
 use axum::http::{Request, header};
 use axum::response::Response;
 use deck_api::schedule_paths::{ACCEPT, CHECK, REMOVE, SCHEDULES, STOP};
-use deck_api::*;
 use deck_service::{ApiToken, ClientAddr, TailscaleIdentity};
 use serde::Serialize;
 use serde_json::json;
@@ -630,6 +629,36 @@ async fn a_failed_save_at_the_end_starts_the_turn_over() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(outcomes(&settled(&h).await), [ScheduleOutcome::Made]);
+}
+
+#[tokio::test]
+async fn a_running_check_is_left_alone_by_later_ticks() {
+    let h = guarded();
+    let (go, began) = (h.home.path().join("go"), h.home.path().join("began"));
+    let command = format!(
+        "echo 1 >> {}; while [ ! -e {} ]; do sleep 0.05; done; echo ある",
+        began.display(),
+        go.display()
+    );
+    add(&h, Some(&command)).await;
+    h.advance(60);
+    h.service.tick_schedules().unwrap();
+    for _ in 0..500 {
+        if began.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // 10秒の回が何度来ても、動いているコマンドを捨てず、始め直さない。
+    for _ in 0..5 {
+        h.service.tick_schedules().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(only(&h).await.running);
+    }
+    fs::write(&go, "").unwrap();
+    assert_eq!(outcomes(&settled(&h).await), [ScheduleOutcome::Made]);
+    assert_eq!(fs::read_to_string(&began).unwrap(), "1\n");
+    assert_eq!(made(&h).len(), 1);
 }
 
 #[tokio::test]
