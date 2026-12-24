@@ -393,7 +393,8 @@ impl Service {
     /// 新しく始める作業セッションの前に、予算の決まりを見る（決まりはモジュールの説明）。`model` と
     /// `source` は決まったモデルと、それを決めた層、`by` は始める側。bot が始めるときに bot が停止していれば、
     /// 判断待ちを出さずに断る。`runtime` のロックを持ったまま、`inner` を持たずに呼ぶ。作業フォルダを用意する
-    /// 前に呼ぶ（止めるときに用意しない）。
+    /// 前に呼ぶ（止めるときに用意しない）。`limited` は、下げたあとのモデルで枠切れかを見て断るもの。断るなら、
+    /// 知らせと判断待ちを出さない（#484）。
     pub(super) fn budget_gate(
         &self,
         role: SessionRole,
@@ -401,22 +402,27 @@ impl Service {
         model: String,
         source: ModelSource,
         by: StartedBy,
+        limited: &dyn Fn(&str) -> Result<(), ApiError>,
     ) -> Result<Gate, ApiError> {
+        let as_asked = |model: String| {
+            limited(&model)?;
+            Ok(Gate::start(model))
+        };
         if role != SessionRole::Work {
-            return Ok(Gate::start(model));
+            return as_asked(model);
         }
         let Some(dir) = self.budget_dir() else {
-            return Ok(Gate::start(model));
+            return as_asked(model);
         };
         let rules = match read_policy(&dir) {
             Ok(Some(rules)) => rules,
-            Ok(None) => return Ok(Gate::start(model)),
+            Ok(None) => return as_asked(model),
             Err(reason) => {
                 eprintln!(
                     "deck-service: 予算の決まり {} を読めないので使わない: {reason}",
                     dir.join(POLICY_FILE).display()
                 );
-                return Ok(Gate::start(model));
+                return as_asked(model);
             }
         };
         let state = lock(&self.inner).store.state()?;
@@ -438,11 +444,15 @@ impl Service {
             now,
         };
         let Some(hit) = self.first_hit(&rules, &scope, &state) else {
-            return Ok(Gate::start(model));
+            return as_asked(model);
         };
         let rule = hit.rule;
         // 起動の要求（と fork の元）で決まったモデルは下げない。
         let fixed = matches!(source, ModelSource::Request | ModelSource::Parent);
+        let next = (matches!(rule.action, Action::Downgrade) && !fixed)
+            .then(|| next_model(&rule.order, &model))
+            .flatten();
+        limited(next.as_deref().unwrap_or(&model))?;
         match rule.action {
             Action::Warn => {
                 self.open_budget_note(&project_name, &hit, by, now)?;
@@ -450,7 +460,6 @@ impl Service {
             }
             Action::Downgrade => {
                 self.open_budget_note(&project_name, &hit, by, now)?;
-                let next = (!fixed).then(|| next_model(&rule.order, &model)).flatten();
                 match next {
                     Some(next) => {
                         eprintln!(

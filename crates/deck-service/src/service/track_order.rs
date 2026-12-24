@@ -575,6 +575,8 @@ impl Service {
         if let Err(error) = self.settle_account_asks(&state) {
             eprintln!("deck-service: アカウントを使えない判断待ちを見直せない: {error}");
         }
+        // 利用枠が戻ったかを1件ずつ試す間は、止まった会話の続きを、新しい作業より先に試す（#484）。
+        self.deliver_queued(runtime.as_mut());
         self.start_round(runtime.as_mut())
     }
 
