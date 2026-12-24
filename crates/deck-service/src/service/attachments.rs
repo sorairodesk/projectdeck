@@ -147,6 +147,21 @@ impl Service {
         }
     }
 
+    /// 渡した順番待ちの発言を消す前に、その文に添えた画像の印を置く。ためたときに置く前に落ちていれば、ここで付く
+    /// （#1566）。画像のない ID は、文に書かれているだけなので飛ばす。
+    pub(crate) fn mark_delivered_attachments(&self, text: &str) {
+        let Some((_, paths, _)) = split_suffix(text) else {
+            return;
+        };
+        let ids: Vec<AttachmentId> = ids_in(paths)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| self.attachments.locate(id).is_some())
+            .map(|id| AttachmentId(id.to_owned()))
+            .collect();
+        self.mark_attachment_ids(&ids);
+    }
+
     /// 渡さずに消す順番待ちの発言に添えていた画像の「添えた」印を外す（掃除の対象に戻す）。
     pub(crate) fn release_attachments(&self, text: &str) {
         let Some((_, paths, _)) = split_suffix(text) else {

@@ -750,3 +750,34 @@ async fn the_ask_closes_when_no_track_waits_for_it() {
     let listed: HarnessesResponse = read(h.get("/v2/harnesses").await).await;
     assert_eq!(listed.selected.len(), 1, "選択は変えない");
 }
+
+/// 止まっていた Track の採用を取り消したら、判断待ちを閉じる。Todo に戻すと、まだ読めなければ聞き直す（#1668）。
+#[tokio::test]
+async fn the_ask_closes_when_the_waiting_track_is_no_longer_adopted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let (h, _) = broken_loop(&dir).await;
+    h.service.start_ready_tracks().unwrap();
+    let id = harness_asks(&h).await[0].id.clone();
+
+    let second = card_of(&h.state().await, 2).track.id;
+    let idea = UpdateTrackRequest {
+        column: Some(Column::Idea),
+        ..track_change("idea")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{second}"), &idea).await).await;
+    h.advance(60);
+    h.service.start_ready_tracks().unwrap();
+    assert!(harness_asks(&h).await.is_empty());
+    assert_eq!(
+        closed(&h, &id).resolution,
+        Some(AttentionResolution::Superseded)
+    );
+
+    adopt(&h, &second.0, "todo-again").await;
+    h.advance(60);
+    h.service.start_ready_tracks().unwrap();
+    let again = harness_asks(&h).await;
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_ne!(again[0].id, id);
+}

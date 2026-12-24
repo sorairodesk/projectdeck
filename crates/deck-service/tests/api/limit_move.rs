@@ -490,6 +490,8 @@ async fn a_waiting_move_survives_a_restart() {
 #[tokio::test]
 async fn new_work_waits_for_the_earliest_reset() {
     let (h, app) = deck(TEAM_FIRST).await;
+    // 試験を動かす機械のディスクの空きが少ないと、作業を始めるのを断られる（#1600）。
+    crate::start_queue::monitor(&h, crate::start_queue::ROOMY);
     let here = HostId(HERE.into());
     for (account, secs) in [(Some("team"), 7_200), (None, 3_600)] {
         let limit = limit(&h, RateLimitKind::Session, secs);
