@@ -958,7 +958,8 @@ fn pool_shows_a_signal_only_after_the_events_before_it() {
     let opts = Opts::default();
     let launcher = launcher(&opts);
     let runtime = runtime_for(&launcher, &Arc::default(), &Arc::default(), &opts);
-    let mut pool = ProcessPool::new(runtime, PoolLimits::default(), HostId("host".into()));
+    let mut pool = ProcessPool::new(runtime, PoolLimits::default(), HostId("host".into()))
+        .with_codex_max_live(1);
     let id = pool.start(spec(Some("go"))).unwrap().id;
     launcher.worlds.lock().unwrap()[0].settle("turn/start");
     std::thread::sleep(Duration::from_millis(50));
@@ -985,11 +986,9 @@ fn pool_rejects_before_delegating_and_passes_results_through_unchanged() {
         inner: runtime,
         delegated: Arc::clone(&delegated),
     };
-    let limits = PoolLimits {
-        max_live_processes: Some(1),
-        idle_stop_secs: None,
-    };
-    let mut pool = ProcessPool::new(counting, limits, HostId("host".into()));
+    let limits = PoolLimits::default();
+    let host = HostId("host".into());
+    let mut pool = ProcessPool::new(counting, limits, host).with_codex_max_live(1);
     let (started, mut events) = start_ready(&mut pool, spec(Some("go"))).unwrap();
     let world = launcher.worlds.lock().unwrap()[0].clone();
     world.settle("turn/start");
@@ -1089,9 +1088,6 @@ fn pool_rejects_before_delegating_and_passes_results_through_unchanged() {
             recovery: R::NotNeeded
         }
     );
-    let queued = pool.start(spec(Some("later"))).unwrap().id;
-    let refused = pool.approval_sender(codex, &queued, generation).err();
-    assert_eq!(refused, Some(K::StaleGeneration), "順番待ち");
     assert_eq!(delegated.load(Ordering::SeqCst), 0, "委譲前に拒否");
     assert!(world.decisions().is_empty());
     // 委譲後は結果を変換せず伝搬する。取った送り口は、Pool を使っている間も送れる。
@@ -1116,7 +1112,7 @@ fn pool_rejects_before_delegating_and_passes_results_through_unchanged() {
     assert_eq!(delegated.load(Ordering::SeqCst), 2);
     pool.close(&started.id).unwrap();
     let refused = pool.approval_sender(codex, &started.id, generation).err();
-    assert_eq!(refused, Some(K::StaleGeneration), "止めたセッション");
+    assert_eq!(refused, Some(K::StaleGeneration), "終わらせている途中");
 }
 
 /// 承認の入口は、runtime の名前でなく、会話ごとの経路で見る。
@@ -1129,7 +1125,7 @@ fn a_mixed_pool_checks_the_route_of_each_session() {
     let host = || HostId("host".into());
     let claude = CliRuntime::new(FakeCliLauncher::with_scripts(vec![vec![]]), host());
     let routed = RoutedRuntime::new(Box::new(claude), Box::new(codex));
-    let mut pool = ProcessPool::new(routed, PoolLimits::default(), host());
+    let mut pool = ProcessPool::new(routed, PoolLimits::default(), host()).with_codex_max_live(1);
     let claude = pool.start(LaunchSpec::work("/work")).unwrap().id;
     let codex = start_ready(&mut pool, spec(Some("go"))).unwrap().0.id;
     let generation = pool.generation(&codex).unwrap();

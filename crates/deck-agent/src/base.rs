@@ -336,6 +336,13 @@ pub enum AgentError {
     DeliveryUnknown,
     /// 前の書き込みが届いたか分からないままなので、書かなかった。この発言は届いていない（#773）。
     InputStuck,
+    /// Codex の起動の枠が空いていない。順番待ちにはしない（#90）。
+    NoSlot,
+    /// Codex の枠を、手の空いているセッションか、本人の答えを待つセッションだけが持っている。Deck は止めないので、待っても空くとは
+    /// 限らない。
+    SlotHeldIdle(Vec<SessionId>),
+    /// Codex の枠が1つもない設定。待っても起こせない。
+    CodexDisabled,
 }
 
 impl fmt::Display for AgentError {
@@ -373,6 +380,18 @@ impl fmt::Display for AgentError {
             AgentError::InputStuck => f.write_str(
                 "前の入力が claude に届いたか分からないままなので、送らなかった。続けるなら、このセッションを止める",
             ),
+            AgentError::NoSlot => {
+                f.write_str("Codex の実行枠が空いていない。ほかの作業が終わってからやり直す")
+            }
+            AgentError::SlotHeldIdle(held) => {
+                let held: Vec<&str> = held.iter().map(|id| id.0.as_str()).collect();
+                write!(
+                    f,
+                    "Codex の実行枠を、発言か答えを待っているセッションが持っている（{}）。続けるか、終わらせてからやり直す",
+                    held.join("、")
+                )
+            }
+            AgentError::CodexDisabled => f.write_str("Codex の実行枠がない設定になっている"),
         }
     }
 }

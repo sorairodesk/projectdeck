@@ -1,6 +1,6 @@
 //! 同時に動かすプロセスの数を抑え、無操作のプロセスを止める [`AgentRuntime`]。
 //!
-//! [`ProcessPool`] は別の [`AgentRuntime`] を包む。呼ぶ側から見たセッションは、次の4つのどれかになる。
+//! [`ProcessPool`] は別の [`AgentRuntime`] を包む。呼ぶ側から見たセッションは、次の5つのどれかになる。
 //!
 //! - 動いている：中の runtime がプロセスを持つ。
 //! - 止めた：無操作か上限で、プロセスだけを終わらせた。状態は止める前のまま見せ、次の送信で
@@ -8,6 +8,11 @@
 //! - 順番待ち：上限に達していて止められるプロセスがない。発言をためておき、空いたら起こして送る。
 //! - 止めている途中：止めたか起動に失敗したが、プロセスが終わったと確かめられない（#90）。まだ動いているものとして
 //!   枠に数え、確かめられたら、止めたものにするか消す。
+//! - 終わらせている途中：Codex だけ。終わりを頼んだか自分で落ちたが、全部消えたという証明をまだ受け取っていない（#90）。
+//!   枠に数え、終わりの出来事（`Done`・`Failed`）で消す。起こし直さない。
+//!
+//! Codex は、枠が空いていなければ起動を断り、順番待ちにしない。枠を空けるために Deck が止めることも、無操作で止めることも
+//! ない（#90 設計 v2.9l 6.3）。
 //!
 //! 処理中と、権限の確認を待っているプロセスは止めない。ターンが終わっていても、裏の作業（コマンド、
 //! サブエージェント）が動いているプロセスは止めない（#807。止めると裏の作業が失われる。上限に届いて
@@ -31,9 +36,9 @@ use crate::permit::AlwaysPermit;
 use crate::runtime::{new_uuid, now};
 use crate::{
     AgentError, AgentRuntime, ApprovalAnswerErrorKind, ApprovalSender, ClaudeCodeExecutor,
-    Executor, ExecutorRoute, Fence, FencedWhy, ImageInput, LaunchGeneration, LaunchSpec, PauseStop,
-    PauseView, PermissionDecision, Permit, StartFrom, StartPermit, StartedBy, StartedSession,
-    WaitingMessages,
+    CodexAppServerExecutor, Executor, ExecutorRoute, Fence, FencedWhy, ImageInput,
+    LaunchGeneration, LaunchSpec, PauseStop, PauseView, PermissionDecision, Permit, StartFrom,
+    StartPermit, StartedBy, StartedSession, WaitingMessages,
 };
 
 /// まだ起こしていないプロセスの pid。
@@ -92,6 +97,18 @@ impl Tracked {
         self.background_seen
             .map_or(self.last_activity, |seen| seen.max(self.last_activity))
     }
+
+    fn is_codex(&self) -> bool {
+        self.spec.route == ExecutorRoute::CodexAppServer
+    }
+
+    /// 枠に数えるプロセス。止めている途中と、終わらせている途中のものも、まだ動いている。
+    fn runs(&self) -> bool {
+        match self.slot {
+            Slot::Running { .. } | Slot::Stopping { .. } | Slot::Ending => true,
+            Slot::Stopped | Slot::Queued { .. } => false,
+        }
+    }
 }
 
 enum Slot {
@@ -111,6 +128,8 @@ enum Slot {
         messages: Vec<Pending>,
         person: Person,
     },
+    /// Codex を終わらせている途中。中の runtime が終わりの出来事を出すまで続く。
+    Ending,
 }
 
 /// Deck の画面を開いている人が、この会話が起きるのを待っているか（#1455）。待っていれば、bot の停止中も順番が来たら
@@ -198,6 +217,8 @@ fn needs_of(messages: &[Pending]) -> Needs {
 pub struct ProcessPool<R> {
     inner: R,
     limits: PoolLimits,
+    /// 同時に動かす Codex の上限（[`Self::with_codex_max_live`]）。
+    codex_max_live: u32,
     host: HostId,
     clock: Box<dyn Fn() -> Timestamp + Send>,
     sessions: HashMap<SessionId, Tracked>,
@@ -216,6 +237,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
         Self {
             inner,
             limits,
+            codex_max_live: 0,
             host,
             clock: Box::new(now),
             sessions: HashMap::new(),
@@ -230,6 +252,13 @@ impl<R: AgentRuntime> ProcessPool<R> {
     /// 無操作の時間を測る時計を差し替える。
     pub fn with_clock(mut self, clock: impl Fn() -> Timestamp + Send + 'static) -> Self {
         self.clock = Box::new(clock);
+        self
+    }
+
+    /// 同時に動かす Codex の上限。既定は0で、Codex は起こせない。[`PoolLimits::max_live_processes`] があれば、Claude の枠を
+    /// 1つ残すように、それより1つ少ない数までにする。
+    pub fn with_codex_max_live(mut self, max: u32) -> Self {
+        self.codex_max_live = max;
         self
     }
 
@@ -296,6 +325,10 @@ impl<R: AgentRuntime> ProcessPool<R> {
                         tracked.spec.prior_usage = session.usage.clone();
                     }
                     tracked.record = session.clone();
+                    // Codex の「中断」は、もう続けられない。消えたと証明されるまで枠を持つ。
+                    if tracked.is_codex() && session.state == SessionState::Interrupted {
+                        tracked.slot = Slot::Ending;
+                    }
                     // 自分で終わったプロセスは、もう持たない。
                     if matches!(session.state, SessionState::Done | SessionState::Failed)
                         && let Some(ended) = self.sessions.remove(&session.id)
@@ -306,6 +339,13 @@ impl<R: AgentRuntime> ProcessPool<R> {
                             session.id,
                             ended.held.len()
                         );
+                    }
+                } else if let Some(tracked) = self.sessions.get_mut(&session.id)
+                    && matches!(tracked.slot, Slot::Ending)
+                {
+                    tracked.record = session.clone();
+                    if matches!(session.state, SessionState::Done | SessionState::Failed) {
+                        self.sessions.remove(&session.id);
                     }
                 }
             }
@@ -339,10 +379,9 @@ impl<R: AgentRuntime> ProcessPool<R> {
         }
     }
 
-    /// 枠に数えるプロセス。止めている途中のものも、まだ動いている。
+    /// 枠に数えるプロセスの数。
     fn running(&self) -> usize {
-        let runs = |slot: &Slot| matches!(slot, Slot::Running { .. } | Slot::Stopping { .. });
-        self.sessions.values().filter(|t| runs(&t.slot)).count()
+        self.sessions.values().filter(|t| t.runs()).count()
     }
 
     /// 止めている途中のセッション。
@@ -451,11 +490,13 @@ impl<R: AgentRuntime> ProcessPool<R> {
     }
 
     /// 止めてよいプロセス。ターンの途中でなく、裏の作業も動いていないもの。届いたか分からない書き込みが残る
-    /// 実行と、渡しきれずに残した発言を持つ実行も止めない（#773。残した発言は、動いている実行にだけ渡す）。
+    /// 実行と、渡しきれずに残した発言を持つ実行も止めない（#773。残した発言は、動いている実行にだけ渡す）。Codex は、手が
+    /// 空いていても止めない（#90）。
     fn stoppable(&self) -> impl Iterator<Item = (&SessionId, &Tracked)> {
         let background = self.inner.background_sessions();
         self.sessions.iter().filter(move |(id, tracked)| {
             matches!(tracked.slot, Slot::Running { busy: false })
+                && !tracked.is_codex()
                 && tracked.held.is_empty()
                 && !background.contains(id)
                 && !self.inner.write_unknown(id)
@@ -509,6 +550,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
             .iter()
             .filter(|(id, tracked)| {
                 matches!(tracked.slot, Slot::Running { busy: false })
+                    && !tracked.is_codex()
                     && tracked.last_activity.secs_until(now) >= LEFTOVER_SECS
                     && !self.inner.write_unknown(id)
             })
@@ -632,6 +674,63 @@ impl<R: AgentRuntime> ProcessPool<R> {
         Room::Free
     }
 
+    /// Codex をもう1つ起こせるか。空いていなければ断り、順番待ちにはしない（#90 設計 v2.9l 6.3）。
+    ///
+    /// Codex の枠を先に見る。どうせ断る Codex のために、Claude を止めない。
+    fn make_codex_room(&mut self) -> Result<(), AgentError> {
+        let spared = self
+            .limits
+            .max_live_processes
+            .map(|max| max.saturating_sub(1));
+        let max = spared.map_or(self.codex_max_live, |spared| {
+            spared.min(self.codex_max_live)
+        });
+        if max == 0 {
+            return Err(AgentError::CodexDisabled);
+        }
+        let codex = |t: &&Tracked| t.is_codex() && t.runs();
+        let live: Vec<&Tracked> = self.sessions.values().filter(codex).collect();
+        if live.len() >= max as usize {
+            // 次の発言か、本人の答えを待っている。準備の途中は作業中、終わらせている途中は中断なので、入らない。
+            let waits = |tracked: &&Tracked| {
+                matches!(
+                    tracked.record.state,
+                    SessionState::Idle
+                        | SessionState::WaitingPermission
+                        | SessionState::WaitingInput
+                )
+            };
+            if !live.iter().all(waits) {
+                return Err(AgentError::NoSlot);
+            }
+            let mut held: Vec<_> = live.iter().map(|t| t.record.id.clone()).collect();
+            held.sort_by(|a, b| a.0.cmp(&b.0));
+            return Err(AgentError::SlotHeldIdle(held));
+        }
+        // 先に待っている Claude を追い越さない。
+        if self.next_runnable().is_some() || self.make_room() != Room::Free {
+            return Err(AgentError::NoSlot);
+        }
+        Ok(())
+    }
+
+    /// 動いている Codex に終わりを頼む。消えるのは待たない。
+    fn begin_end(&mut self, id: &SessionId) -> Result<(), AgentError> {
+        self.inner.begin_close(id)?;
+        if let Some(tracked) = self.sessions.get_mut(id) {
+            tracked.slot = Slot::Ending;
+        }
+        self.sync();
+        Ok(())
+    }
+
+    /// 動いている Codex か。
+    fn runs_codex(&self, id: &SessionId) -> bool {
+        self.sessions
+            .get(id)
+            .is_some_and(|t| t.is_codex() && matches!(t.slot, Slot::Running { .. }))
+    }
+
     /// プロセスだけを終わらせる。セッションの状態は、止める前のまま見せる。実行枠が空いたら `true`。
     fn stop(&mut self, id: &SessionId) -> bool {
         let Some(tracked) = self.sessions.get_mut(id) else {
@@ -696,9 +795,16 @@ impl<R: AgentRuntime> ProcessPool<R> {
     fn track(&mut self, id: SessionId, pid: u32, mut spec: LaunchSpec, slot: Slot) {
         // 画面の人の要求は、この1回の起動だけのもの（#1455）。
         spec.by_person = false;
-        // 包む runtime の実行役は分からないので、今は Claude Code の記録の形で作る（実行役は Claude Code
-        // だけ、#90）。
-        let mut record = ClaudeCodeExecutor
+        // 記録の形は、実行役で違う。
+        let codex;
+        let executor: &dyn Executor = match spec.route {
+            ExecutorRoute::ClaudeCode => &ClaudeCodeExecutor,
+            ExecutorRoute::CodexAppServer => {
+                codex = CodexAppServerExecutor::default();
+                &codex
+            }
+        };
+        let mut record = executor
             .session(&spec, id.clone(), spec.host_or(&self.host), pid)
             .snapshot();
         let previous = self.sessions.get(&id);
@@ -1063,7 +1169,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
                 *waits = (*waits).max(person);
                 return Ok(waiting());
             }
-            Some(Slot::Stopping { .. }) => return Err(AgentError::NotReaped),
+            Some(Slot::Stopping { .. } | Slot::Ending) => return Err(AgentError::NotReaped),
             Some(Slot::Stopped) => {
                 if let Some(why) = refused {
                     return Err(AgentError::Fenced(why));
@@ -1102,7 +1208,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
     ) -> Result<SendOutcome, AgentError> {
         self.sync();
         match self.sessions.get(session).map(|tracked| &tracked.slot) {
-            Some(Slot::Queued { .. } | Slot::Stopping { .. } | Slot::Stopped) => {
+            Some(Slot::Queued { .. } | Slot::Stopping { .. } | Slot::Stopped | Slot::Ending) => {
                 self.send_from(session, text, images, WRITE_LIMIT, person)
             }
             Some(Slot::Running { .. }) | None => {
@@ -1125,10 +1231,14 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
     /// 順番待ちにしたときの `pid` は 0。
     fn start(&mut self, mut spec: LaunchSpec) -> Result<StartedSession, AgentError> {
         self.sync();
+        let codex = spec.route == ExecutorRoute::CodexAppServer;
         // 起こす前に記録と紐づけを作るのと、失敗したときに残った子を引けるように、ID を先に決める。呼び出し側が
         // 先に決めていれば（起動元を起動前に保存するため、#773）それを使う。
         let id = match (&spec.start, &spec.session_id) {
             (StartFrom::Resume(id), _) | (_, Some(id)) => id.clone(),
+            (_, None) if codex => {
+                return Err(AgentError::Spawn("Codex のセッションの ID がない".into()));
+            }
             (_, None) => SessionId(new_uuid()?),
         };
         if !matches!(spec.start, StartFrom::Resume(_)) {
@@ -1138,11 +1248,21 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         if let Some(why) = self.refusal(&id, &spec, person) {
             return Err(AgentError::Fenced(why));
         }
-        if self.stopping().contains(&id) {
-            return Err(AgentError::NotReaped);
+        match self.sessions.get(&id) {
+            Some(Tracked {
+                slot: Slot::Stopping { .. } | Slot::Ending,
+                ..
+            }) => return Err(AgentError::NotReaped),
+            // 枠を入れ替えると、動いている Codex が数から漏れる。
+            Some(held) if codex || held.is_codex() => {
+                return Err(AgentError::Spawn(format!("{id} はもう持っている")));
+            }
+            _ => {}
         }
-        // 先に待っているものがあれば、追い越さない。
-        if self.next_runnable().is_some() || self.make_room() != Room::Free {
+        if codex {
+            self.make_codex_room()?;
+        } else if self.next_runnable().is_some() || self.make_room() != Room::Free {
+            // 先に待っているものがあれば、追い越さない。
             return self.enqueue(id, spec);
         }
         let started = match self.start_inner(&id, spec.clone(), person) {
@@ -1235,6 +1355,10 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
     fn mark_bot_work(&mut self, session: &SessionId) -> Result<(), AgentError> {
         self.sync();
         match self.sessions.get_mut(session) {
+            // 次に起こす実行はない。
+            Some(Tracked {
+                slot: Slot::Ending, ..
+            }) => Err(AgentError::NotReaped),
             // プロセスがないので、次に起こす実行に先に付けておく。
             Some(tracked) if !matches!(tracked.slot, Slot::Running { .. }) => {
                 tracked.spec.bot_work = true;
@@ -1255,6 +1379,12 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             matches!(tracked.slot, Slot::Running { busy: false })
                 && tracked.last_activity.secs_until(now) >= i64::from(min_idle_secs)
         }) && !self.inner.write_unknown(session);
+        if self.runs_codex(session) {
+            if idle {
+                self.begin_end(session)?;
+            }
+            return Ok(false);
+        }
         Ok(idle && self.stop(session))
     }
 
@@ -1334,7 +1464,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
                 }
                 Ok(())
             }
-            Some(Slot::Stopped) => Ok(()),
+            Some(Slot::Stopped | Slot::Ending) => Ok(()),
             Some(Slot::Running { .. }) | None => {
                 if let Some(tracked) = self.sessions.get_mut(session) {
                     tracked.held.clear();
@@ -1344,14 +1474,19 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         }
     }
 
+    /// Codex では、`Ok` は「終わりを頼んだ」。終わったことは、出来事（`Done`・`Failed`）で知らせる。
     fn close(&mut self, session: &SessionId) -> Result<(), AgentError> {
         self.sync();
+        if self.runs_codex(session) {
+            return self.begin_end(session);
+        }
         match self.sessions.get(session).map(|tracked| &tracked.slot) {
             Some(Slot::Stopped | Slot::Queued { .. }) => {
                 self.announce(session, SessionState::Done);
                 self.sessions.remove(session);
                 Ok(())
             }
+            Some(Slot::Ending) => Ok(()),
             Some(Slot::Running { .. } | Slot::Stopping { .. }) | None => {
                 self.give_up_waiting(session);
                 if let Err(error) = self.inner.close(session) {
@@ -1387,7 +1522,15 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             .zip(self.inner.close_all(&running))
             .collect();
         for (id, _) in closed.iter().filter(|(_, result)| result.is_err()) {
-            self.close_failed(id);
+            match self.sessions.get_mut(id) {
+                // 消えていないので、終わったとは言わない。
+                Some(tracked)
+                    if tracked.is_codex() && !matches!(tracked.slot, Slot::Stopping { .. }) =>
+                {
+                    tracked.slot = Slot::Ending;
+                }
+                _ => self.close_failed(id),
+            }
         }
         self.sync();
         sessions
@@ -1406,7 +1549,9 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
 
     fn set_pausing(&mut self, session: &SessionId, pausing: bool) -> Result<(), AgentError> {
         match self.sessions.get(session).map(|tracked| &tracked.slot) {
-            Some(Slot::Stopped | Slot::Queued { .. } | Slot::Stopping { .. }) => Ok(()),
+            Some(Slot::Stopped | Slot::Queued { .. } | Slot::Stopping { .. } | Slot::Ending) => {
+                Ok(())
+            }
             Some(Slot::Running { .. }) | None => self.inner.set_pausing(session, pausing),
         }
     }
@@ -1431,6 +1576,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
                 Slot::Queued { messages, .. } => !messages.is_empty(),
                 Slot::Stopping { messages, .. } => !messages.is_empty() || !tracked.held.is_empty(),
                 Slot::Running { .. } | Slot::Stopped => !tracked.held.is_empty(),
+                Slot::Ending => false,
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -1569,7 +1715,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         let parked = |slot: &Slot| match slot {
             Slot::Stopped => true,
             Slot::Stopping { then, .. } => *then != After::Forget,
-            Slot::Running { .. } | Slot::Queued { .. } => false,
+            Slot::Running { .. } | Slot::Queued { .. } | Slot::Ending => false,
         };
         self.sessions
             .iter()
@@ -1595,10 +1741,13 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         match tracked.map(|tracked| &tracked.slot) {
             Some(Slot::Running { .. }) => {
                 !self.inner.write_unknown(session)
-                    && tracked.is_some_and(|t| t.held.is_empty())
+                    && tracked.is_some_and(|t| {
+                        t.held.is_empty()
+                            && (!t.is_codex() || self.inner.generation(session).is_some())
+                    })
                     && !self.gives_way(session)
             }
-            Some(Slot::Queued { .. } | Slot::Stopping { .. }) => false,
+            Some(Slot::Queued { .. } | Slot::Stopping { .. } | Slot::Ending) => false,
             Some(Slot::Stopped) | None => {
                 self.next_runnable().is_none()
                     && self.limits.max_live_processes.is_none_or(|max| {
