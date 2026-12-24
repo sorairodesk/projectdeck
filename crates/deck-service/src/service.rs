@@ -108,7 +108,7 @@ mod perf_watch;
 mod release_candidate;
 pub(crate) use merge_queue::is_promote;
 pub use release_candidate::ReleaseDesk;
-pub(crate) use release_candidate::is_release_ask;
+pub(crate) use release_candidate::{collect_release_tool, is_release_ask};
 
 pub use fix_loop::{
     CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks, MAX_MINUTES_RANGE,

@@ -1,12 +1,15 @@
 //! main へ入れる前の材料を集め、main への Draft の PR を作るかを判断待ちで聞く（#252、
 //! [`deck_api::release_paths`]）。
 //!
-//! - **集める：** 利用者が頼んだときだけ（[`Service::start_release`]）。裏のスレッドで集め、同じリポジトリでは
+//! - **集める：** 利用者が画面で頼んだとき（[`Service::start_release`]）と、bot が道具で頼んだとき
+//!   （[`Service::dot_collect_release`]）だけ。裏のスレッドで集め、同じリポジトリでは
 //!   同時に1つだけ。対象はマージキューを設定したリポジトリで、キューの merge 先（develop）を、GitHub の既定の
 //!   ブランチ（main）へ入れる。
 //! - **聞く：** 集めたら判断待ちを1つ開く。期限も推す答えもない。エージェントも判断待ちを読むので、PR の題と
 //!   本文は入れず、数だけを書く。全部は画面が別に読む（[`Service::release_material`]）。前の材料の判断待ちが
 //!   開いていれば、失効させて替える。
+//! - **bot が頼めること：** 集めて聞くことだけ。答えと、PR を作ることはできない。利用者がまだ答えていない材料を
+//!   失効させず、前の材料のあとに新しく入ったものがなければ断る。bot の停止中は、判断待ちも開かない（#773）。
 //! - **PR を作る：** 「作る」と答えたものを、見回り（[`Service::release_tick`]）が作る。答えを受けた所では作らない。
 //!   そこは `runtime` のロックを持っていて、GitHub を待つあいだ会話が全部止まるため。答えは保存先に残るので、
 //!   途中で Deck が落ちても、次の見回りが続きをする。
@@ -23,17 +26,20 @@ use std::sync::{Arc, Mutex};
 
 use deck_api::{
     ApiError, AttentionAnswer, AttentionId, AttentionItem, AttentionKind, AttentionStatus,
-    DeckEvent, ProjectId, ReleaseCandidate, ReleaseCheck, ReleaseCounts, ReleaseList,
-    ReleaseMaterialText, ReleasePrLink, ReleaseRepo, ReleaseRun, ReleaseState, RepoRef,
-    StartReleaseRequest, TimeoutDefault, Timestamp,
+    CoordinatorId, DeckEvent, ProjectId, ReleaseCandidate, ReleaseCheck, ReleaseCounts,
+    ReleaseList, ReleaseMaterialText, ReleasePrLink, ReleaseRepo, ReleaseRun, ReleaseState,
+    RepoRef, StartReleaseRequest, TimeoutDefault, Timestamp,
 };
 use deck_sources::{ReleaseDraft, ReleaseGitHub, ReleaseMaterial, SourceError};
 use deck_store::StoreError;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use super::attention_timeout::superseded;
 use super::cloud::invisible;
-use super::{Service, conflict, internal, invalid, lock, new_id, not_found};
+use super::dot_writes::{arguments, parse_repo};
+use super::{Service, bot_control, conflict, internal, invalid, lock, new_id, not_found};
+use crate::mcp::scopes;
 
 /// 保存するファイルの名前（データのフォルダの中）。
 const RELEASE_FILE: &str = "release-candidates.json";
@@ -68,6 +74,43 @@ pub(super) fn check_release_answer(
         return Err(invalid("PR を作るか作らないかを、選択肢で答える"));
     }
     Ok(())
+}
+
+/// 集めるのを頼んだのはだれか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asker {
+    User,
+    Bot,
+}
+
+/// bot の道具の引数。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CollectArgs {
+    #[serde(default)]
+    project: Option<ProjectId>,
+    /// `owner/name`。
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+const STILL_OPEN: &str =
+    "前の材料に、利用者がまだ答えていない。答えを待つ（新しく集め直すかは、利用者が画面で決める）";
+
+/// bot の道具の説明。
+pub(crate) fn collect_release_tool() -> Value {
+    json!({
+        "name": "collect_release_material",
+        "annotations": scopes::hints(false, false),
+        "description": "main へ入れる前の材料（main にまだない変更の一覧と、残っている確認）を集めるよう Deck に頼む。Deck が裏で集め、できたら「main への Draft の PR を作るか」を利用者の判断待ちに1つ出す。答えるのは利用者だけで、merge もしない。利用者に頼まれたときだけ使う（go_ahead が true の間も同じ）。使えるのは、マージキューを設定したリポジトリ。前の材料に利用者がまだ答えていないとき、もう集めているとき、前の材料のあとに新しく入ったものがないときは断る。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": { "type": "string", "description": "企画の ID。企画の bot は省ける（受け持ちの企画だけ）" },
+                "repo": { "type": "string", "description": "owner/name。企画のリポジトリが1つなら省ける" },
+            },
+        },
+    })
 }
 
 /// 判断待ちの答え。
@@ -431,6 +474,76 @@ impl Service {
             .map_err(|_| "main へ入れる前の材料はもう設定してある".to_string())
     }
 
+    /// bot に [`collect_release_tool`] を出すか。
+    pub(crate) fn releases_enabled(&self) -> bool {
+        self.release_desk.get().is_some()
+            && self.merge_queue.get().is_some_and(|q| !q.repos.is_empty())
+    }
+
+    /// dot の MCP の `collect_release_material`。
+    pub(crate) fn dot_collect_release(
+        self: &Arc<Self>,
+        coordinator: &CoordinatorId,
+        input: &Value,
+    ) -> Result<Value, ApiError> {
+        let args: CollectArgs = arguments(input)?;
+        let project = match (self.coordinator_scope(coordinator)?, args.project) {
+            (Some(own), Some(asked)) if own != asked => {
+                return Err(invalid("受け持ちの企画の材料だけを集められる"));
+            }
+            (Some(own), _) => own,
+            (None, Some(asked)) => asked,
+            (None, None) => return Err(invalid("project で企画を選ぶ")),
+        };
+        let repo = args.repo.as_deref().map(parse_repo).transpose()?;
+        if !self.bot_running() {
+            return Err(bot_control::fenced());
+        }
+        let request = StartReleaseRequest { project, repo };
+        let (repo, head) = self.start_release_for(&request, Asker::Bot)?;
+        Ok(json!({
+            "status": "collecting",
+            "project": request.project,
+            "repo": format!("{}/{}", repo.owner, repo.name),
+            "head": head,
+            "message": "材料を裏で集め始めた（数十秒かかる）。できたら、main への Draft の PR を作るかの判断待ちが1つ出る。答えるのは利用者だけなので、待たずにターンを終えてよい。集められなかったときの理由は、企画の看板の「main に入れる」の帯に出る。",
+        }))
+    }
+
+    /// bot の頼みを断るか。利用者がまだ答えていない材料があるか、前の材料のあとに `head` が進んでいなければ断る。
+    fn refuse_bot_release(
+        &self,
+        desk: &ReleaseDesk,
+        repo: &RepoRef,
+        head: &str,
+    ) -> Result<(), ApiError> {
+        let last = {
+            let releases = lock(&desk.kept);
+            let records = &releases.kept.records;
+            let mut last = None;
+            for record in records.iter().filter(|r| same_repo(&r.repo, repo)) {
+                if record.outcome.is_none() && self.release_reply(&record.id)? == Reply::Open {
+                    return Err(conflict(STILL_OPEN));
+                }
+                last = Some(record.head_sha.clone());
+            }
+            last
+        };
+        // GitHub を待つので、ロックは持たない。
+        if let Some(last) = last
+            && desk
+                .github
+                .branch_sha(repo, head)
+                .map_err(super::upstream)?
+                == last
+        {
+            return Err(conflict(format!(
+                "前の材料のあと、{head} に新しく入ったものはない。集め直すかは、利用者が画面で決める"
+            )));
+        }
+        Ok(())
+    }
+
     /// 企画の、マージキューを設定したリポジトリと、その merge 先。同じリポジトリの設定が並ぶときは、
     /// キューに入れるときと同じく先のものを使う。
     fn release_repos(&self, project: &ProjectId) -> Vec<(RepoRef, String)> {
@@ -496,6 +609,16 @@ impl Service {
         self: &Arc<Self>,
         request: &StartReleaseRequest,
     ) -> Result<ReleaseList, ApiError> {
+        self.start_release_for(request, Asker::User)?;
+        self.releases(&request.project)
+    }
+
+    /// 材料を裏で集め始める。返すのは、集めるリポジトリと、入れるブランチ。
+    fn start_release_for(
+        self: &Arc<Self>,
+        request: &StartReleaseRequest,
+        asker: Asker,
+    ) -> Result<(RepoRef, String), ApiError> {
         let project = &request.project;
         self.require_project(project)?;
         let Some(desk) = self.release_desk.get() else {
@@ -517,6 +640,9 @@ impl Service {
             }
             Err(_) => return Err(invalid("リポジトリが複数あるので、repo で選ぶ")),
         };
+        if asker == Asker::Bot {
+            self.refuse_bot_release(desk, &repo, &head)?;
+        }
         let key = run_key(&repo);
         let waiting = {
             let mut releases = lock(&desk.kept);
@@ -527,8 +653,13 @@ impl Service {
             let mut waiting = Vec::new();
             for record in &releases.kept.records {
                 if record.outcome.is_none() && same_repo(&record.repo, &repo) {
-                    if self.release_reply(&record.id)? == Reply::Make {
-                        return Err(conflict("前の材料の PR を作っている。終わるのを待つ"));
+                    match self.release_reply(&record.id)? {
+                        Reply::Make => {
+                            return Err(conflict("前の材料の PR を作っている。終わるのを待つ"));
+                        }
+                        // 確かめている間に、利用者が画面で集めたとき。
+                        Reply::Open if asker == Asker::Bot => return Err(conflict(STILL_OPEN)),
+                        Reply::Open | Reply::No | Reply::Missing => {}
                     }
                     waiting.push(record.id.clone());
                 }
@@ -541,6 +672,7 @@ impl Service {
             releases.runs.insert(key.clone(), run);
             waiting
         };
+        let started = (repo.clone(), head.clone());
         let (service, project) = (self.clone(), project.clone());
         std::thread::spawn(move || {
             let Some(desk) = service.release_desk.get() else {
@@ -553,11 +685,11 @@ impl Service {
                 error: None,
             };
             running.error = service
-                .collect_release(desk, project, repo, head, &waiting)
+                .collect_release(desk, project, (repo, head), &waiting, asker)
                 .err()
                 .map(|error| error.message);
         });
-        self.releases(&request.project)
+        Ok(started)
     }
 
     /// 材料を集めて残し、判断待ちを開く。`waiting` は、集め始めたときに答えを待っていた材料。
@@ -565,9 +697,9 @@ impl Service {
         &self,
         desk: &ReleaseDesk,
         project: ProjectId,
-        repo: RepoRef,
-        head: String,
+        (repo, head): (RepoRef, String),
         waiting: &[AttentionId],
+        asker: Asker,
     ) -> Result<(), ApiError> {
         let github = &desk.github;
         let base = github.default_branch(&repo).map_err(super::upstream)?;
@@ -602,7 +734,7 @@ impl Service {
             error: None,
             retry_at: None,
         };
-        self.ask_release(desk, record, waiting, now)
+        self.ask_release(desk, record, waiting, asker)
     }
 
     /// 材料を残してから、判断待ちを開く。開けなければ材料も消す。2つのロックは、いつも材料、本体の順に取る。
@@ -611,8 +743,9 @@ impl Service {
         desk: &ReleaseDesk,
         record: Record,
         waiting: &[AttentionId],
-        now: Timestamp,
+        asker: Asker,
     ) -> Result<(), ApiError> {
+        let now = record.made_at;
         let mut releases = lock(&desk.kept);
         let before = releases.kept.clone();
         let mut next = before.clone();
@@ -620,6 +753,10 @@ impl Service {
         releases.save(next)?;
         let opened = (|| {
             let mut inner = lock(&self.inner);
+            // 停止も `inner` の内側でフェンスを閉じるので、停止が先なら開かない。
+            if asker == Asker::Bot && !self.bot_running() {
+                return Err(bot_control::fenced());
+            }
             let mut events = Vec::new();
             let mut replaces = None;
             // 集めている間に見回りが PR を作り終えていることもあるので、結末の決まったものも見る。
