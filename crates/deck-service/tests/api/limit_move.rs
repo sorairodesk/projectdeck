@@ -1141,6 +1141,6 @@ async fn work_of_a_stopped_track_is_moved_only_after_the_user_resumes_it() {
         h.owned_state(&dot, SessionState::Idle, SessionRole::Coordinator);
     }
     h.service.tick_coordinators();
-    assert_eq!(told(&h, "Deck が自分で進めます"), 1);
+    assert_eq!(told(&h, "進むもの: 順番を待っている開始。"), 1);
     assert_eq!(told(&h, "send_to_session で続けてください"), 0);
 }

@@ -389,13 +389,6 @@ impl Service {
         inner.store.remove_bot_messages(&resumes)
     }
 
-    /// `session` に渡すのを待っている bot の発言の数。
-    pub(super) fn waiting_bot_messages(&self, session: &SessionId) -> Result<usize, StoreError> {
-        let target = QueueTarget::Session(session.clone());
-        let bots = lock(&self.inner).store.bot_messages_for(&target)?;
-        Ok(waiting(bots).count())
-    }
-
     /// `session` に渡すのを待っている bot の発言を消し、消した数を返す。利用者の発言は残す。
     pub(super) fn drop_waiting_bot_messages(
         &self,

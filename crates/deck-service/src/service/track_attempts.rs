@@ -35,6 +35,7 @@ use super::bot_control::Opening;
 use super::bot_send::track_repos;
 use super::dot_workers::{WORKER_NOTICE, tracks_of};
 use super::dot_writes::DotWrite;
+use super::limit_move::in_motion;
 use super::merge_queue::notices::repo_key;
 use super::restart_record::reason;
 use super::worker_report::Reading;
@@ -588,20 +589,30 @@ impl Service {
         }
     }
 
-    /// 止めている間に待たせていたものがあり、再開すると Deck が自分で作業を進めるか：自動の開始、ホストの空きか次の
-    /// アカウントを待つ開始、版の切り替えと再起動のあとの続き、bot がもう送った発言。読めなければ、進めるとみなす。
-    fn deck_goes_on(&self, state: &StoredState, track: &Track) -> bool {
+    /// 再開したあと、bot に頼まなくても進むもの：自動の開始、ホストの空きか次のアカウントを待つ開始と、動いているか、
+    /// 続きか発言を待たせている作業のセッション。
+    fn going_on(&self, state: &StoredState, track: &Track) -> Vec<String> {
+        let mut going = Vec::new();
         let auto = track.auto_start.as_ref();
-        auto.is_some_and(|auto| auto.started.is_none())
-            || lock(&self.start_queue).contains(&track.id)
-            || state.sessions.iter().any(|session| {
-                !is_ended(session.state)
-                    && tracks_of(state, &session.id).contains(&track.id)
-                    && (lock(&self.dot_workers).is_interrupted(&session.id)
-                        || self
-                            .waiting_bot_messages(&session.id)
-                            .map_or(true, |count| count > 0))
-            })
+        if auto.is_some_and(|auto| auto.started.is_none()) {
+            going.push("自動で始める作業".to_owned());
+        }
+        if lock(&self.start_queue).contains(&track.id) {
+            going.push("順番を待っている開始".to_owned());
+        }
+        for session in &state.sessions {
+            let id = &session.id;
+            let work = session.role == Some(SessionRole::Work) && !is_ended(session.state);
+            if work
+                && tracks_of(state, id).contains(&track.id)
+                && (in_motion(session)
+                    || lock(&self.dot_workers).is_interrupted(id)
+                    || self.limit_move_unsent(id))
+            {
+                going.push(format!("作業のセッション（ID {id}）"));
+            }
+        }
+        going
     }
 
     /// 記録を今の状態に合わせる：PR が merge された・終わった Track の記録を捨て、判断待ちの答えを読み、まだ
@@ -705,16 +716,18 @@ impl Service {
             return;
         };
         if resumes && let Some(dot) = self.project_dot_origin(&track.project) {
-            // Deck が自分で進めるのに bot にも頼むと、同じ作業が2つ動く（#1593）。
-            let next = match self.deck_goes_on(state, track) {
-                true => {
-                    "待たせていた作業（自動の開始か、続きか、送ってあった発言）を、これから Deck が自分で進めます。\
-                     重ねて start_track_session や send_to_session で頼まないでください。終わりは作業の知らせで届きます。"
-                }
-                false => {
-                    "前の失敗のわけを read_session で確かめ、同じことを繰り返さない頼み方にしてから、\
-                     start_track_session か send_to_session で続けてください。"
-                }
+            // もう進むものを bot にも頼むと、同じ作業が2つ動く（#1593）。
+            let going = self.going_on(state, track);
+            let next = match going.is_empty() {
+                false => format!(
+                    "bot が頼まなくても進むもの: {}。同じ作業を重ねて start_track_session や send_to_session で頼まないで\
+                     ください。この Track にほかの止まった作業があるときだけ、前の失敗のわけを read_session で確かめて、\
+                     それを続けてください。",
+                    going.join("、")
+                ),
+                true => "前の失敗のわけを read_session で確かめ、同じことを繰り返さない頼み方にしてから、\
+                         start_track_session か send_to_session で続けてください。"
+                    .to_owned(),
             };
             let text = format!(
                 "{WORKER_NOTICE}失敗が続いて止めていた Track「{}」（ID {}）について、利用者が再開を選びました。{next}",
