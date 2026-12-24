@@ -35,7 +35,7 @@ pub mod terminal_paths {
 }
 
 /// Deck の画面だけが付ける見出し。値は [`TERMINAL_SCREEN`]。
-pub const TERMINAL_SCREEN_HEADER: &str = "x-deck-screen";
+pub const TERMINAL_SCREEN_HEADER: &str = crate::SCREEN_HEADER;
 pub const TERMINAL_SCREEN: &str = "terminal";
 
 /// 1回に送れる、打った文字の量。

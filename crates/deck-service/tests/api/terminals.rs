@@ -1406,3 +1406,22 @@ async fn typing_a_secret() {
         assert_eq!(files_with_marker(dir), Vec::<PathBuf>::new());
     }
 }
+
+/// 正しくないトークンの付いた要求は、画面の印があっても人とみなさない。トークンの要求にもならない。
+/// 画面からの要求は、Cookie でも Tailscale の利用者でも今までどおり開ける（#1711）。
+#[tokio::test]
+async fn a_request_with_a_wrong_token_is_nobody() {
+    let deck = deck().await;
+    deck.h
+        .service
+        .enable_tailscale_identity(TailscaleIdentity::new(&[ALICE.into()], false))
+        .unwrap();
+    for by in [By::Cookie, By::Tailscale] {
+        let open = || from_screen(by, "POST", terminal_paths::TERMINALS, deck.open_body());
+        for wrong in ["Bearer wrong", "Basic d3Jvbmc6d3Jvbmc="] {
+            let sent = deck.h.raw(with(open(), "authorization", wrong)).await;
+            error(sent, ApiErrorKind::Forbidden).await;
+        }
+        assert_eq!(deck.h.raw(open()).await.status(), StatusCode::CREATED);
+    }
+}

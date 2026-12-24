@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use crate::{CoordinatorId, SessionId, Timestamp, TrackId};
 
 /// 一覧（`GET`）と、全体の入・切（`POST`、本文は [`SetLimitResumeRequest`]）。応答はどちらも [`LimitResumeList`]。
+/// 書き込みには [`crate::SCREEN_HEADER`] が要る。
 pub const LIMIT_RESUME_PATH: &str = "/v2/limit-resume";
+/// [`LIMIT_RESUME_PATH`] での [`crate::SCREEN_HEADER`] の値。
+pub const LIMIT_RESUME_SCREEN: &str = "limit-resume";
 /// 1つの会話の自動の続きをやめる（`POST`、本文は [`CancelLimitResumeRequest`]。応答は [`LimitResumeList`]）。
 pub const LIMIT_RESUME_CANCEL_PATH: &str = "/v2/limit-resume/cancel";
 

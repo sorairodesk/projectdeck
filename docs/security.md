@@ -187,10 +187,28 @@ Duet・Muse など利用者が許可したエージェントが bot と話す窓
 
 [予定](schedules.md)（#843）の確かめのコマンドは、サービスの PC で、サービスと同じ利用者の権限で繰り返し動きます。そのため、予定を変えられるのは Deck の画面を開いている人だけにしています。
 
-- **人とみなす要求：** Cookie か Tailscale の利用者の見出しで認証を通り、画面だけが付ける見出し（`X-Deck-Screen: schedules`）と、同じオリジンの `Origin` があるものです（読むだけなら `Origin` は要りません）。見分け方は端末（#170）と同じ `crates/deck-service/src/terminal/access.rs` です。
+- **人とみなす要求：** Cookie か Tailscale の利用者の見出しで認証を通り、画面だけが付ける見出し（`X-Deck-Screen: schedules`）と、同じオリジンの `Origin` があるものです（読むだけなら `Origin` は要りません）。見分け方は端末（#170）と同じです（事実を集めるのは `crates/deck-service/src/http/person.rs`、決まりは `src/terminal/access.rs`）。
 - **断る要求：** `Authorization` の付いたもの（トークンを持つエージェントと CLI）、画面の印のないもの（tailnet の別の PC から、本人の login で届いた `curl` など）、別のオリジンからのもの。`api_token_file` のない Deck では、だれも変えられず、予定も動きません。
 - **止められないもの：** 画面の印は偽れます。同じ PC で同じ利用者として動くプロセス（作業のセッションが動かす試験など）や、本人の login で tailnet にいる別の PC のエージェントが、わざと人を名乗れば、予定を置けます。同じ PC のプロセスなら、`schedules.json` も直に書けます。防いでいるのは、トークンでふつうに API を呼んだときと、bot や窓口、Issue の文からの変更です。
 - **コマンドの後始末：** 起こした子は、終わったときにまとめて止めます。`setsid` で抜けたものは止められず、残ることがあります（サービスを止めれば、systemd の本番では一緒に止まります）。
+
+### 使用量に響く設定を変えられる相手
+
+作業中のエージェントが、利用者の決めた使い方をうっかり変えないように、次の表の初めの3つは、Deck の画面を開いている人だけが変えられます。残りは、Mac と iPhone のアプリや `deck-cli` がトークンで使うものもあるので、ほかの API と同じ相手から受けます（#1711）。
+
+| 設定 | 変えられる相手 |
+|---|---|
+| 役割ごとの既定のモデル（`POST /v2/role-models`） | Deck の画面を開いている人（下の節） |
+| 枠が戻ったら自動で続けるか（`POST /v2/limit-resume`、[claude-accounts.md](claude-accounts.md#枠が戻ったら同じ会話で続ける)） | Deck の画面を開いている人。`api_token_file` のない Deck では、だれなのかを決められないので、届く相手ならだれでも |
+| [予定](schedules.md)（`POST /v2/schedules/*`） | Deck の画面を開いている人（上の節） |
+| 会話ごとの「この会話は続けない」（`POST /v2/limit-resume/cancel`） | ほかの API と同じ。使う量を減らすだけなので |
+| 企画・会話のモデルと推論の強さ（`POST /v2/agent-settings`） | ほかの API と同じ（トークンでも変えられる）。役割の既定より先に効く |
+| Track のモデル（`POST /v2/tracks`、`POST /v2/tracks/{track}`）と、始める会話のモデルと推論の強さ（`POST /v2/sessions`） | ほかの API と同じ（トークンでも選べる）。モデルは会話、Track（作業の会話だけ）、企画の順に、推論の強さは会話、企画の順に先に効く |
+| 企画のハーネス（`POST /v2/project-harness`、[harness.md](harness.md)） | ほかの API と同じ（トークンでも変えられる）。ハーネスが作業のモデルと推論の強さを決めていれば、企画の指定のあと、役割の既定より先に効く |
+| [おやすみモード](overnight-mode.md)の入・切（`POST /v2/overnight`） | ほかの API と同じ（トークンでも変えられる。`deck-cli overnight`）。入の間は、採用した作業の開始などを Deck が代わりに許可する |
+| 企画の Claude のアカウント（`POST /v2/project-claude-account`） | ほかの API と同じ（トークンでも変えられる） |
+
+表の口は、どれも bot・作業セッションに渡す道具にも、クラウドの窓口（`/mcp-cloud`）の道具にもしていません。ただし統括 bot は、作る Track のモデルと、始める作業のモデル・推論の強さを自分で選べます（`create_track`・`start_track_session`）。画面の人の見分け方は、停止と再開・予定・端末と同じ1か所（`crates/deck-service/src/http/person.rs`）です。印は偽れるので、わざと変えるものは止められません。
 
 ### 役割ごとの既定のモデルを変える口
 
