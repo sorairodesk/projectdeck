@@ -1122,6 +1122,37 @@ fn nothing_to_stop_and_nothing_asked_for() {
     assert!(early.0.fatal());
 }
 
+/// 検査に通っても、終わる途中の会話は始めない。検査の段でなくても始めない。
+#[test]
+fn a_session_that_is_ending_is_not_admitted() {
+    type Before = fn(&mut dyn ExecutorSession);
+    let ways: [Before; 4] = [
+        |s| make_ready_until_thread(s, "/work"),
+        |s| make_ready(s, "/work"),
+        |s| {
+            make_ready_until_inputs(s, "/work");
+            s.set_closing();
+        },
+        |s| {
+            make_ready_until_inputs(s, "/work");
+            s.exit(None, ts(T0));
+        },
+    ];
+    for before in ways {
+        let mut session = CodexAppServerExecutor::new(test_profile()).session(
+            &LaunchSpec::work("/work"),
+            SessionId("s".into()),
+            HostId("h".into()),
+            0,
+        );
+        before(session.as_mut());
+        for prompt in [None, Some("go")] {
+            let turn = prompt.map(|text| (deck_api::TurnId("t".into()), text));
+            assert!(session.admit(turn, ts(T0)).is_none());
+        }
+    }
+}
+
 /// 提供元が、頼んでいないターンを混ぜ、通知と応答をどの順で送っても：「止める」を受け付けた発言は、終わるまで許可
 /// できず、中断は1回まで。止めていない発言は中断しない。止めた発言のコマンドが残る間は、止まったとしない。全部終われば、次の
 /// 発言が進む。

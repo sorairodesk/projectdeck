@@ -269,8 +269,65 @@ async fn an_expired_question_does_not_wake_the_bot() {
     }
 }
 
+/// 許しのない自動の開始を待つ作業を、外した企画の分は「始めてよいですか」と聞かない。外す前に聞いていれば、わけを付けて
+/// 閉じる。
+#[tokio::test]
+async fn the_user_is_not_asked_to_start_its_work() {
+    for asked_before in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let deck = startable(dir.path());
+        deck.added("app", "me/app").await;
+        deck.refactor_in_todo().await;
+        let asks = async || {
+            deck.h.service.start_ready_tracks().unwrap();
+            deck.state().await.attention
+        };
+        let before = match asked_before {
+            true => asks().await,
+            false => Vec::new(),
+        };
+        assert_eq!(before.len(), usize::from(asked_before));
+        deck.removed("app").await;
+        assert_eq!(asks().await, []);
+        if let [ask] = &before[..] {
+            let closed = deck.h.service.resolved_attention().unwrap().items;
+            let closed = closed.iter().find(|item| item.id == ask.id).unwrap();
+            let closed = serde_json::to_string(closed).unwrap();
+            assert!(closed.contains("企画を外した"), "{closed}");
+        }
+        deck.h.advance(60);
+        deck.added("app", "me/app").await;
+        assert_eq!(asks().await.len(), 1);
+    }
+}
+
+/// 外したすぐあとに、開いていた「始めてよいですか」へ「待ちをやめる」と答えても、bot に届く。
+#[tokio::test]
+async fn giving_up_a_wait_still_reaches_the_bot() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = startable(dir.path());
+    deck.added("app", "me/app").await;
+    let create = json!({"project": "app"});
+    let _: Value = read(deck.post("/v2/coordinators", &create).await).await;
+    deck.refactor_in_todo().await;
+    deck.h.service.start_ready_tracks().unwrap();
+    let asks = deck.state().await.attention;
+    deck.removed("app").await;
+    let body = json!({
+        "answer": {"kind": "choice", "data": {"indexes": [1]}}, "idempotency_key": "no",
+    });
+    let path = format!("/v2/attention/{}/answer", asks[0].id);
+    let _: AttentionItem = read(deck.post(&path, &body).await).await;
+    deck.h.service.tick_coordinators();
+    let said = deck.said();
+    let told = said
+        .iter()
+        .any(|t| t.contains("作業を始めるのをやめました"));
+    assert!(told, "{said:#?}");
+}
+
 /// 企画をまたぐ bot とクラウドのエージェントの判断待ちにも、外した企画の話の分は（つないだ Issue がなくても）、夜の
-/// Deck が代わりに答えない。
+/// Deck が代わりに答えない。ほかの企画の分には、今までどおり答える。
 #[tokio::test]
 async fn deck_does_not_answer_others_about_the_project_at_night() {
     for remove in [false, true] {
@@ -296,10 +353,14 @@ async fn deck_does_not_answer_others_about_the_project_at_night() {
             ask.session = None;
             DeckEvent::AttentionOpened(ask)
         };
-        let about = work("app", "me/app", 1).work;
+        let about = |name: &str, target: &str| Some(work(name, target, 1).work);
         deck.h.emit(vec![
             ask("cloud-ask:bare:1", None),
-            ask("dot-ask:global:1", Some(about)),
+            ask("dot-ask:global:1", about("app", "me/app")),
+            // 別の企画の話と、企画によらない話には、どちらでも答える。
+            ask("dot-ask:global:2", about("p", "o/r")),
+            ask("dot-ask:global:3", None),
+            ask("dot-ask:project-p:1", None),
         ]);
         let manual = json!({
             "project": "app", "kind": "create_track", "mode": "manual",

@@ -316,7 +316,7 @@ fn a_stop_port_interrupt_is_not_acknowledged_when_it_cannot_arrive() {
         let port = StopPort::new(1);
         let mut runtime = runtime_for(&launcher, &Arc::default(), &Arc::default(), &opts)
             .with_stop_port(port.clone());
-        runtime.start(spec(Some("go"))).unwrap();
+        start_ready(&mut runtime, spec(Some("go"))).unwrap();
         let world = launcher.worlds.lock().unwrap()[0].clone();
         world.settle("turn/start");
         let mut before = 0;

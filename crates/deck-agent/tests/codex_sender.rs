@@ -69,7 +69,8 @@ fn a_stuck_answer_does_not_hold_up_other_sessions() {
         assert!(started.elapsed() < Duration::from_secs(1), "{what}");
     };
     quick("起動", &mut || {
-        let started = h.runtime.start(spec(Some("go"))).unwrap();
+        let (started, events) = start_ready(&mut h.runtime, spec(Some("go"))).unwrap();
+        h.events.extend(events);
         h.session = started.id;
         h.world().settle("turn/start");
     });
@@ -174,7 +175,9 @@ fn an_old_sender_never_reaches_the_next_generation() {
     spec.session_id = Some(SessionId("same".into()));
     let mut start = |h: &mut Harness| {
         spec.generation = Some(new_generation());
-        h.session = h.runtime.start(spec.clone()).unwrap().id;
+        let (started, events) = start_ready(&mut h.runtime, spec.clone()).unwrap();
+        h.events.extend(events);
+        h.session = started.id;
         h.generation = h.runtime.generation(&h.session).unwrap();
         h.world().settle("turn/start");
         h.command_request(json!(7), "ls", work(), None);

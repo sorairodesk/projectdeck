@@ -470,14 +470,14 @@ enum Plan {
     Fail(String),
 }
 
-/// `approved` は、利用者が1件ずつ許可した Issue。なければ、つないだ最初の Issue で始める。
-fn plan(track: &Track, state: &StoredState, approved: Option<WorkRef>) -> Option<Plan> {
+/// `asked` は、利用者が1件ずつ許可したか、bot が頼んだ Issue。なければ、つないだ最初の Issue で始める。
+fn plan(track: &Track, state: &StoredState, asked: Option<WorkRef>) -> Option<Plan> {
     let Some(first) = issue_of(track) else {
         return Some(Plan::Fail(
             "Track に Issue がないので、作業フォルダを用意できない".into(),
         ));
     };
-    let work = approved.or_else(|| work_of(track, state))?;
+    let work = asked.or_else(|| work_of(track, state))?;
     let issue = match work.issue == first.number() && same_repo(&work.repo, first.repo()) {
         true => first.clone(),
         false => GitHubItem::new(work.repo.clone(), work.issue),
@@ -598,11 +598,20 @@ impl Service {
             round.wait(id, &track.project, wait);
             return Ok(());
         }
-        let approved = lock(&self.start_waits).approved(track).cloned();
-        let Some(plan) = plan(track, &state, approved) else {
+        let held = self.held_auto(&state, track);
+        let asked = held.as_ref().map(|held| held.work.clone());
+        let Some(plan) = plan(track, &state, asked) else {
             round.wait(id, &track.project, StartWait::NotAdopted);
             return Ok(());
         };
+        // 待つ間に許しがなくなっていれば、始めずに聞く（`start_asks.rs`）。
+        if let Some(held) = &held {
+            if let Some(wait) = self.hold_unpermitted(held) {
+                round.wait(id, &track.project, wait);
+                return Ok(());
+            }
+            self.rebase_held(held);
+        }
         let gate = match &plan {
             // 保護中のリポジトリの Track は始めず、解けたあとの回に見直す（#773）。
             Plan::Start { work, .. } => self.gate_wait(&work.repo),
@@ -626,6 +635,9 @@ impl Service {
                     round.started += 1;
                     self.note_started(track, StartVia::Auto, &session);
                     self.note_unasked_auto(track, &session, ActState::Started);
+                    if let Some(held) = &held {
+                        self.note_started_overnight(held);
+                    }
                 }
             }
         }

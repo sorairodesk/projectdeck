@@ -72,6 +72,16 @@ impl Deck {
         }
     }
 
+    /// 自動の開始を待つ Track を、企画 `app` の #1 として Todo に置く。
+    async fn refactor_in_todo(&self) {
+        let mut refactor = work("app", "me/app", 1);
+        refactor.tags = vec![Tag("refactor".into()), Tag("lane:api".into())];
+        self.load(vec![refactor]);
+        let track = self.track("app", 1).await;
+        assert!(track.auto_start.is_some());
+        self.put_in(&track.id, Column::Todo, "todo").await;
+    }
+
     async fn start(&self, target: BindingTarget, key: &str) -> Response {
         let body = json!({"role": "work", "target": target, "idempotency_key": key});
         self.post("/v2/sessions", &body).await
@@ -684,12 +694,8 @@ async fn a_board_only_project_does_not_fail_automatic_starts() {
         };
         let deck = deck_with(dir.path(), setup);
         deck.added("app", "me/app").await;
-        let mut refactor = work("app", "me/app", 1);
-        refactor.tags = vec![Tag("refactor".into()), Tag("lane:api".into())];
-        deck.load(vec![refactor]);
-        let track = deck.track("app", 1).await;
-        assert!(track.auto_start.is_some());
-        deck.put_in(&track.id, Column::Todo, "todo").await;
+        deck.bot("app").await;
+        deck.refactor_in_todo().await;
         deck.h.service.start_ready_tracks().unwrap();
         let auto = deck.track("app", 1).await.auto_start.unwrap();
         assert_eq!(auto.started.is_some(), starts == 1);

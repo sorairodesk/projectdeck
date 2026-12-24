@@ -307,8 +307,11 @@ fn write_reason(state: &Look<'_>, item: &AttentionItem) -> Option<&'static str> 
     let write: DotWrite = serde_json::from_str(preview).ok()?;
     let column = |id: &TrackId| state.tracks.iter().find(|t| &t.id == id).map(|t| t.column);
     match &write {
-        DotWrite::StartSession { track, .. } => {
-            track_id_over(state, track, item.created_at).map(Over::reason)
+        DotWrite::StartSession { track, work, .. } => {
+            let over = track_id_over(state, track, item.created_at).map(Over::reason);
+            // 残すと、あとで許可したときに会話が2つになる（#236）。
+            let begun = || super::start_asks::begun_since(state, work, item.created_at);
+            over.or_else(|| begun().map(|_| "頼んだあとで、同じ作業がもう始まった"))
         }
         DotWrite::MoveTrack { track, from, .. } => match column(track) {
             None => Some(Over::Archived.reason()),

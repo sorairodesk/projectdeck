@@ -60,7 +60,8 @@ use serde::{Deserialize, Serialize};
 use super::dot_writes::{adopted_work, starts_without_approval};
 use super::track_leftover::merged_only;
 use super::{
-    Service, calibration, dot_questions, is_ended, lock, measurement, stall_watch, tracks,
+    Service, calibration, dot_questions, is_ended, lock, measurement, stall_watch, start_asks,
+    tracks,
 };
 use crate::activity::attention_of_project;
 use crate::coordinator::coordinator_id;
@@ -220,6 +221,9 @@ pub(super) fn open_attention_items_by_project(
         .filter(|item| !calibration::is_calibration(&item.id))
         // 計測の結果を採るか（#205）も、答えても何も動かず、候補の数だけ増えるので入れない。
         .filter(|item| !measurement::is_measurement_ask(&item.id))
+        // 待っていた作業を始めてよいか（#236）は、その作業がもう止まっている。数えると、夜の許しがあっても、答えるまで
+        // 企画が止まったままになる。
+        .filter(|item| !start_asks::is_start_wait_ask(&item.id))
     {
         let asker = dot_questions::asker(&item.id);
         let stall = stall_watch::parse_id(&item.id).map(|(_, project)| project);

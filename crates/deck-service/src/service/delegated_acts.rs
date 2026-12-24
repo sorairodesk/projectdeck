@@ -249,15 +249,15 @@ impl Service {
         if let DotWrite::StartSession { track, .. } = write
             && waits
         {
-            let unasked = Some(Unasked {
+            let unasked = Unasked {
                 act: id.clone(),
                 basis,
-            });
+            };
             // 区画の待ち（ふさいでいる Track が付く）なら自動の開始に、ほかは順番待ちに入っている。
             if value["holders"].is_array() {
                 self.set_unasked_auto(track, unasked);
             } else {
-                lock(&self.start_queue).set_unasked(track, unasked);
+                lock(&self.start_queue).set_unasked(track, Some(unasked));
             }
         }
         self.log_act(Line {
@@ -273,7 +273,7 @@ impl Service {
         });
     }
 
-    fn set_unasked_auto(&self, track: &TrackId, unasked: Option<Unasked>) {
+    fn set_unasked_auto(&self, track: &TrackId, unasked: Unasked) {
         let state = match lock(&self.inner).store.state() {
             Ok(state) => state,
             Err(error) => {
@@ -314,7 +314,7 @@ impl Service {
         let unasked = {
             let mut waits = lock(&self.start_waits);
             let unasked = waits.unasked(track).cloned();
-            waits.drop_unasked(&track.id);
+            waits.drop_asked(&track.id);
             unasked
         };
         if let Some(unasked) = unasked {
