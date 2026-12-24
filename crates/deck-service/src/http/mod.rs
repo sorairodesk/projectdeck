@@ -59,11 +59,13 @@ mod ideas;
 mod mcp_scopes;
 mod measurement;
 mod merge_queue;
+mod person;
 mod preview;
 mod projects;
 mod release_candidates;
 mod reports;
 mod run_tally;
+mod schedules;
 mod search_log;
 mod sessions;
 mod settings;
@@ -191,6 +193,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(measurement::routes())
         .merge(idea_judgments::routes())
         .merge(release_candidates::routes())
+        .merge(schedules::routes())
         .merge(export::routes())
         .merge(external_prs::routes())
         .merge(icon_suggest::routes())
@@ -383,6 +386,23 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             Ok(())
         }),
     ];
+    // 決めた時刻に Track を作る（#843）。確かめのコマンドを待つスレッドが `Arc` を持つので、`repeat` は使えない。
+    tasks.push(tokio::spawn({
+        let service = service.clone();
+        async move {
+            let mut ticks = interval(every.coordinators);
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let service = service.clone();
+                match spawn_blocking(move || service.tick_schedules()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => eprintln!("deck-service: 予定の処理に失敗した: {error}"),
+                    Err(error) => eprintln!("deck-service: 予定の処理が異常終了した: {error}"),
+                }
+            }
+        }
+    }));
     // 作業セッションが書いている PR の CI。全件の取得より短い間隔で、その PR だけを読む。
     if let Some(period) = every.work_prs {
         tasks.push(repeat(service, period, Service::poll_work_prs));

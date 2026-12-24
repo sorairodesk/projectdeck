@@ -69,6 +69,9 @@ pub const DATA_FILES: &[&str] = &[
     "gateway-answers.json",
     // MCP サーバーの一覧（#88）。画面で足したもので、ほかから作り直せない。
     "mcp-servers.json",
+    // 決めた時刻に Track を作る予定と、その記録（#843）。画面で書いたもので、ほかから作り直せない。別の場所へ
+    // 写した Deck では、画面で認めるまで動かない。
+    "schedules.json",
     // 判断待ちの通知（ntfy）の、画面で変えた設定（#355）。
     "notifications.json",
     // おやすみモードの状態（#412）。なくすと今のモードと、夜の間に Deck が答えた判断待ちの記録

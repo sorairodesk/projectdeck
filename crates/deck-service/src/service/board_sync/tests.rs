@@ -136,6 +136,11 @@ pub(in crate::service) fn harness() -> Harness {
 }
 
 impl Harness {
+    /// 別のスレッドからも使うサービスと、そのデータのフォルダ。
+    pub(in crate::service) fn shared(self) -> (Arc<Service>, tempfile::TempDir) {
+        (Arc::new(self.service), self._home)
+    }
+
     fn set_time(&self, unix_secs: i64) {
         self.clock.0.store(unix_secs, Ordering::SeqCst);
         self.board.state.lock().unwrap().now = unix_secs;

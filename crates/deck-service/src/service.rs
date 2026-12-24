@@ -149,6 +149,7 @@ mod restart_record;
 mod revive;
 mod run_outcomes;
 mod said;
+mod schedules;
 mod search_log;
 pub(crate) mod send_queue;
 mod sessions;
@@ -464,6 +465,8 @@ pub struct Service {
     pub(crate) mcp_calls: crate::mcp_calls::McpCalls,
     /// Deck の側が使う MCP サーバーの一覧（`crate::mcp_servers`、#88）。
     pub(crate) mcp_servers: crate::mcp_servers::McpServers,
+    /// 決めた時刻に Track を作る予定（`schedules.rs`、#843）。ほかのロックを持ったまま取ってよい。
+    schedules: schedules::Schedules,
     /// Deck 内 bot の一時停止（#773）の実行時の覚えと口。
     pub(crate) bot: bot_control::BotRuntime,
     /// このサービスが始めたプレビュー（`preview.rs`、#102）。
@@ -873,6 +876,10 @@ impl Service {
             });
         }
         let started = deps.clock.now();
+        let schedules = schedules::Schedules::open(
+            data_dir.join(schedules::SCHEDULES_FILE),
+            deps.devices.service_host().clone(),
+        );
         let service = Self {
             ideas: Mutex::new(deps.ideas),
             issues: deps.issues,
@@ -1028,6 +1035,7 @@ impl Service {
             mcp_servers: crate::mcp_servers::McpServers::open(
                 data_dir.join(crate::mcp_servers::MCP_SERVERS_FILE),
             ),
+            schedules,
             previews: Default::default(),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
             bot: Default::default(),
