@@ -48,7 +48,10 @@
 #   DECK_AUTO_DRAIN_MINUTES  auto が切り替えの前にドレインで待つ上限の分（既定 30、0 で使わない）
 #   DECK_AUTO_DRAIN_ON_TIMEOUT  その上限を過ぎても作業中のときにすること。postpone（既定）は切り替えを見送り、
 #                         DECK_AUTO_DRAIN_COOLDOWN_MINUTES（既定 30）分あとにまたドレインする。interrupt は割り込む
-#   DECK_SWITCH_DRAIN_MINUTES  手の switch がドレインで待つ上限の分（既定 30）。過ぎたら切り替えをやめる（--force で割り込む）
+#   DECK_AUTO_PAUSE_MINUTES  今の版が作業を一時停止できるとき、ドレインで待つ上限の分（既定 20、0 で一時停止を使わない）
+#   DECK_AUTO_PAUSE_TRIES    その上限に何回続けて届いたら、auto が残った操作に割り込むか（既定 2、0 で割り込まない）
+#   DECK_SWITCH_DRAIN_MINUTES  手の switch がドレインで待つ上限の分（既定は、一時停止できる版で 20、ほかは 30）。
+#                         過ぎたら切り替えをやめる（--force で割り込む）
 set -euo pipefail
 
 DECK_HOME="${DECK_HOME:-$HOME/.local/share/projectdeck-deploy}"
@@ -553,6 +556,7 @@ detach_if_inside_service() { # <コマンド> <引数…>
     systemd-run --user --collect --unit="$unit" --setenv=DECK_HOME="$DECK_HOME" \
         --setenv=DECK_DETACHED=1 ${DECK_TOKEN_FILE:+--setenv=DECK_TOKEN_FILE="$DECK_TOKEN_FILE"} \
         ${DECK_SWITCH_DRAIN_MINUTES:+--setenv=DECK_SWITCH_DRAIN_MINUTES="$DECK_SWITCH_DRAIN_MINUTES"} \
+        ${DECK_AUTO_PAUSE_MINUTES:+--setenv=DECK_AUTO_PAUSE_MINUTES="$DECK_AUTO_PAUSE_MINUTES"} \
         ${DECK_AUTO_DRAIN_POLL:+--setenv=DECK_AUTO_DRAIN_POLL="$DECK_AUTO_DRAIN_POLL"} \
         -- "$(readlink -f "$0")" "$@" >/dev/null
     say "Deck の中から呼ばれたので、別のユニット $unit で動かした。進み具合: journalctl --user -u $unit -f"
@@ -696,7 +700,10 @@ cmd_switch() {
     [ "$running" = "$version" ] || check_store "$version" "$running" "$db"
     local drained=0
     if [ "$drain" = 1 ] && [ -n "$running" ] && [ "$running" != "$version" ] && auto_drain_supported; then
-        local minutes="${DECK_SWITCH_DRAIN_MINUTES:-30}" status=0
+        local pause="" minutes status=0
+        minutes="$(pause_minutes)" || exit 1
+        if [ "$minutes" != 0 ] && drain_can_pause; then pause=pause; fi
+        minutes="${DECK_SWITCH_DRAIN_MINUTES:-$([ -n "$pause" ] && echo 20 || echo 30)}"
         [[ "$minutes" =~ ^[0-9]+$ ]] && ((minutes >= 1 && minutes <= 300)) ||
             die "DECK_SWITCH_DRAIN_MINUTES は 1 から 300 までの整数にする: $minutes"
         # deckctl auto と同じドレインを取り合わないよう、auto のロックを持つ（auto は次の回に回る）。
@@ -706,14 +713,16 @@ cmd_switch() {
         # 待ったあとで断らないよう、ほかの deckctl が切り替えかバックアップをしていないかを先に見る。
         flock -n "$DECK_HOME/.lock" true 9>&- 8>&- || die "ほかの deckctl が切り替えかバックアップをしている"
         drained=1
-        drain_until_quiet "$minutes" || status=$?
+        drain_until_quiet "$minutes" "$pause" || status=$?
         case "$status" in
-            0) ;;
+            0) drain_record switch ;;
             1) die "今の版をドレインに入れられないので切り替えない（割り込んでよければ --no-drain）" ;;
             *)
                 if [ "$force" = 1 ]; then
+                    drain_record interrupt
                     say "上限の $minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。--force なので割り込んで切り替える（次の版が同じ会話を続ける）"
                 else
+                    drain_record postpone
                     drain_release
                     die "上限の $minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）ので、切り替えをやめた。あとでやり直すか、割り込んでよければ --force"
                 fi
@@ -946,7 +955,8 @@ except Exception:
 print("" if v is None else v)' "$AUTO_STATE" "$1"
 }
 
-# auto.json を書き直す。<欄>=<値> を並べる（値が空の欄は書かない）。
+# auto.json を書き直す。<欄>=<値> を並べる（値が空の欄は書かない）。一時停止の上限に続けて届いた回数（pause_ で
+# 始まる欄）は、渡さなければ前の記録から引き継ぐ。
 auto_record() { # <commit> <結果: ok・failed・blocked・busy・retry> <説明> [<欄>=<値> …]
     python3 -I - "$AUTO_STATE" "$@" <<'PY'
 import datetime, json, os, sys
@@ -957,10 +967,17 @@ state = {
     "detail": detail,
     "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
 }
+try:
+    before = json.load(open(out))
+    state.update((k, v) for k, v in before.items() if k.startswith("pause_"))
+except Exception:
+    pass
 for pair in rest:
     key, _, value = pair.partition("=")
     if value:
         state[key] = int(value) if value.isdigit() else value
+    else:
+        state.pop(key, None)
 tmp = out + ".tmp"
 with open(tmp, "w") as f:
     json.dump(state, f, ensure_ascii=False, indent=2)
@@ -1015,14 +1032,14 @@ print(sum(1 for s in sessions
 
 # 版の切り替えの前のドレイン（docs/release-switch.md の「ターンの切れ目で切り替える」）。今の版の
 # /v2/drain を使う。この API を持たない古い版では使えない（使えるかは auto_drain_supported で見る）。
-auto_drain() { # start <秒> | stop
+auto_drain() { # start <秒> [pause] | stop
     local api
     api="$(active_target api)"
     [ -n "$api" ] || return 1
     case "$1" in
         start) curl_api -fsS -m 10 -o /dev/null -X POST -H 'Content-Type: application/json' \
-            -d "{\"secs\":$2}" "http://$api/v2/drain" ;;
-        stop) curl_api -fsS -m 10 -o /dev/null -X DELETE "http://$api/v2/drain" ;;
+            -d "{\"secs\":$2${3:+,\"pause\":true}}" "http://$api/v2/drain" ;;
+        stop) curl_api -fsS -m 30 -o /dev/null -X DELETE "http://$api/v2/drain" ;;
     esac
 }
 
@@ -1032,28 +1049,137 @@ auto_drain_supported() {
     [ -n "$api" ] && curl_api -fsS -m 10 -o /dev/null "http://$api/v2/drain" 2>/dev/null
 }
 
-# 今の版をドレインに入れ、作業中のターンが終わるのを待つ。作業中がなければ入らない。
+# 作業を操作の切れ目で一時停止するときの上限の分。0 なら一時停止を使わない。
+pause_minutes() {
+    local minutes="${DECK_AUTO_PAUSE_MINUTES:-20}"
+    [[ "$minutes" =~ ^[0-9]+$ ]] && ((minutes <= 300)) ||
+        die "DECK_AUTO_PAUSE_MINUTES は 0 から 300 までの整数にする: $minutes"
+    echo "$minutes"
+}
+
+# 今の版のドレインの様子。読めなければ何も出さない。
+drain_status() {
+    local api
+    api="$(active_target api)"
+    [ -n "$api" ] && curl_api -fsS -m 10 "http://$api/v2/drain" 2>/dev/null || true
+}
+
+# 今の版が、作業を一時停止できるか（この直しの前の版と、bot の停止中はできない）。
+drain_can_pause() {
+    drain_status | python3 -I -c '
+import json, sys
+try:
+    sys.exit(json.load(sys.stdin).get("can_pause") is not True)
+except Exception:
+    sys.exit(1)'
+}
+
+# ドレインの様子から、まだ待つ数を出す。読めないか数えられなければ unknown（0件と取り違えない）。
+drain_blocking() { # <様子>
+    python3 -I -c '
+import json, sys
+try:
+    blocking = json.loads(sys.argv[1])["blocking"]
+    print(blocking if type(blocking) is int else "unknown")
+except Exception:
+    print("unknown")' "$1"
+}
+
+# ドレインの様子の、数の欄（読めなければ 0）。
+drain_number() { # <様子> <欄>
+    python3 -I -c '
+import json, sys
+try:
+    print(int(json.loads(sys.argv[1])[sys.argv[2]]))
+except Exception:
+    print(0)' "$1" "$2"
+}
+
+# ドレインの終わりごとに、待った様子を1行残す（上限と、次の段に進むかを決めるため）。会話の中身・コマンド・
+# リポジトリの名前・会話の ID は書かない。新しいほうから1000行だけ残す。ドレインに入っていなければ書かない。
+drain_record() { # <switch・postpone・interrupt>
+    [ -n "$DRAIN_STARTED" ] || return 0
+    mkdir -p -m 700 "$DECK_HOME/auto"
+    python3 -I - "$DECK_HOME/auto/drain.jsonl" "$1" "$DRAIN_FIRST" "$DRAIN_WAITED" "$DRAIN_PAUSED_SECS" \
+        "$DRAIN_PAUSE" "${DRAIN_LAST:-null}" <<'PY' || say "ドレインの記録を残せなかった"
+import datetime, json, os, sys
+out, result, first, waited, paused_secs, pause, last = sys.argv[1:]
+try:
+    last = json.loads(last) or {}
+except Exception:
+    last = {}
+# 見送ったときに失ったのは、一時停止が止めたものだけ。切り替えると、残りも失う。
+lost = [b for b in last.get("background") or [] if result != "postpone" or b.get("stopped")]
+row = {
+    "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    "result": result,
+    "pause": bool(pause),
+    "sessions": int(first) if first.isdigit() else None,
+    "waited_secs": int(waited),
+    "still_running": [{"tool": w.get("tool"), "secs": w.get("secs")} for w in last.get("waiting_on") or []],
+    "paused": last.get("paused"),
+    "paused_secs": int(paused_secs),
+    "lost_background": [{"kind": b.get("kind"), "secs": b.get("secs")} for b in lost],
+}
+try:
+    rows = open(out).read().splitlines()[-999:]
+except FileNotFoundError:
+    rows = []
+tmp = out + ".tmp"
+with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    f.write("\n".join([*rows, json.dumps(row, ensure_ascii=False)]) + "\n")
+os.replace(tmp, out)
+PY
+}
+
+# 今の版をドレインに入れ、作業中のターンが終わるのを待つ。作業中がなければ入らない。pause を付けると、動いている
+# 作業を操作の切れ目で一時停止し、まだ止まっていない数が0になるのを待つ（切り替えたあとの版が続きを頼む。見送れば、
+# 今の版が頼む）。
 #   0: 作業中のターンがない（終わった）。1: ドレインに入れない。2: 上限を過ぎても作業中がある。
 # 入ったドレインは、このスクリプトを抜けるとき（EXIT）に解く。2 のときはドレインに入ったまま返すので、
 # 呼んだ側が切り替える（前の版と一緒にドレインも終わる）か、drain_release で解く。
-# 最後に見た作業中の数を DRAIN_BUSY に残す。
+# 最後に見た作業中の数を DRAIN_BUSY に、入る前の数を DRAIN_FIRST に、最後の様子（JSON）を DRAIN_LAST に残す。
 DRAIN_BUSY=""
 DRAIN_STARTED=""
-drain_until_quiet() { # <上限の分>
-    local minutes="$1" poll="${DECK_AUTO_DRAIN_POLL:-10}" waited_from=$SECONDS until
+DRAIN_FIRST=""
+DRAIN_LAST=""
+DRAIN_PAUSE=""
+DRAIN_WAITED=0
+DRAIN_PAUSED_SECS=0
+drain_until_quiet() { # <上限の分> [pause]
+    local minutes="$1" poll="${DECK_AUTO_DRAIN_POLL:-10}" waited_from=$SECONDS until checked paused=0
+    # 上限の1分の長さ。試験だけが短くする。
+    local minute="${DECK_DRAIN_MINUTE_SECS:-60}"
+    DRAIN_PAUSE="${2:-}"
     [[ "$poll" =~ ^[1-9][0-9]*$ ]] || die "DECK_AUTO_DRAIN_POLL は 1 以上の整数にする: $poll"
     DRAIN_BUSY="$(auto_busy_sessions)"
     [ "$DRAIN_BUSY" = 0 ] && return 0
-    auto_drain start $((minutes * 60 + 600)) || return 1
+    DRAIN_FIRST="$DRAIN_BUSY"
+    auto_drain start $((minutes * 60 + 600)) "$DRAIN_PAUSE" || return 1
     DRAIN_STARTED=1
     trap 'auto_drain stop || true' EXIT
-    say "ドレインに入った: 作業中のセッション $DRAIN_BUSY 個のターンが終わるのを待つ（上限 $minutes 分。新しいターンはためて、切り替えのあとに渡す）"
-    until=$((SECONDS + minutes * 60))
+    if [ -n "$DRAIN_PAUSE" ]; then
+        say "ドレインに入った: 作業中のセッション $DRAIN_BUSY 個を、今の操作が終わったところで一時停止する（上限 $minutes 分。切り替えのあとに続きを頼む）"
+    else
+        say "ドレインに入った: 作業中のセッション $DRAIN_BUSY 個のターンが終わるのを待つ（上限 $minutes 分。新しいターンはためて、切り替えのあとに渡す）"
+    fi
+    until=$((SECONDS + minutes * minute))
+    checked=$SECONDS
     while ((SECONDS < until)); do
         sleep "$poll"
-        DRAIN_BUSY="$(auto_busy_sessions)"
+        if [ -n "$DRAIN_PAUSE" ]; then
+            DRAIN_LAST="$(drain_status)"
+            DRAIN_BUSY="$(drain_blocking "$DRAIN_LAST")"
+            # 止まっていた時間の合計。見るたびに、前に見たときの数で足す。
+            DRAIN_PAUSED_SECS=$((DRAIN_PAUSED_SECS + paused * (SECONDS - checked)))
+            paused="$(drain_number "$DRAIN_LAST" paused)"
+            checked=$SECONDS
+        else
+            DRAIN_BUSY="$(auto_busy_sessions)"
+        fi
+        DRAIN_WAITED=$((SECONDS - waited_from))
         if [ "$DRAIN_BUSY" = 0 ]; then
-            say "作業中のターンが終わった（$((SECONDS - waited_from)) 秒待った）"
+            say "作業中のターンが終わったか、一時停止した（$DRAIN_WAITED 秒待った）"
             return 0
         fi
     done
@@ -1142,6 +1268,9 @@ cmd_auto() {
     local cooldown="${DECK_AUTO_DRAIN_COOLDOWN_MINUTES:-30}"
     [[ "$cooldown" =~ ^[0-9]+$ ]] ||
         die "DECK_AUTO_DRAIN_COOLDOWN_MINUTES は 0 以上の整数にする: $cooldown"
+    local pause_tries="${DECK_AUTO_PAUSE_TRIES:-2}" pause="" pause_limit
+    [[ "$pause_tries" =~ ^[0-9]+$ ]] || die "DECK_AUTO_PAUSE_TRIES は 0 以上の整数にする: $pause_tries"
+    pause_limit="$(pause_minutes)" || exit 1
 
     current="$(active_field version)"
     [ -n "$current" ] || die "今の版がない（$DECK_HOME/active.json）。最初の版は手で入れる"
@@ -1195,7 +1324,14 @@ cmd_auto() {
     # ドレインで新しいターンをためて、作業中のターンが終わるのを待つ（auto_drain_until_quiet）。
     # DECK_AUTO_DRAIN_MINUTES=0 なら使わない。
     local drain=0
-    if ((drain_minutes > 0)) && auto_drain_supported; then drain=1; fi
+    if ((drain_minutes > 0)) && auto_drain_supported; then
+        drain=1
+        # 作業を一時停止できる版なら、待つのは操作1つ分で済む。上限もそれに合わせる。
+        if ((pause_limit > 0)) && drain_can_pause; then
+            pause=pause
+            drain_minutes="$pause_limit"
+        fi
+    fi
 
     # ドレインを使えない版では、切り替えで止めないように、作業中のセッションがある間（と、状態を読めない
     # 間）は待つ。待っている間に main が進めば、新しい commit で作る。
@@ -1238,9 +1374,21 @@ cmd_auto() {
             since="$(auto_state busy_since)"
         fi
         [ -n "$since" ] || since="$started"
-        drain_until_quiet "$drain_minutes" || status=$?
+        # 同じ版のまま、一時停止の上限に続けて届いた回数。切り替わったあと（手で切り替えたときも）と、間のあいた
+        # 古い記録は数えない。main が進んで切り替える先が替わっても、数え続ける。
+        local timeouts=0 at hold=0
+        at="$(auto_state pause_at)"
+        if [ "$(auto_state pause_version)" = "$current" ] && [ -n "$at" ] &&
+            ((started - at <= (cooldown + drain_minutes) * 60 + 1800)); then
+            timeouts="$(auto_state pause_timeouts)"
+            timeouts="${timeouts:-0}"
+        fi
+        drain_until_quiet "$drain_minutes" "$pause" || status=$?
         case "$status" in
-            0) return 0 ;;
+            0)
+                drain_record switch
+                return 0
+                ;;
             1)
                 auto_record "$commit" busy "ドレインに入れない" "tries=$((tries - 1))" \
                     "busy_since=$since" "postponed_at=${postponed:-}"
@@ -1249,18 +1397,40 @@ cmd_auto() {
                 ;;
         esac
         now="$(date +%s)"
-        if [ "$on_timeout" = interrupt ]; then
+        if [ -n "$pause" ]; then
+            # 始まっていない会話の最初の指示は、割り込むと消える。残っている間（と、様子を読めないとき）は割り込まず、
+            # 回数にも数えない。
+            if [ "$DRAIN_BUSY" = unknown ] || (($(drain_number "$DRAIN_LAST" unstarted) > 0)); then
+                hold=1
+            else
+                timeouts=$((timeouts + 1))
+                if [ "$on_timeout" != interrupt ] && ((pause_tries > 0 && timeouts >= pause_tries)); then
+                    drain_record interrupt
+                    say "上限の $drain_minutes 分に $timeouts 回続けて届いた（まだ止まらない: $DRAIN_BUSY）。残った操作に割り込んで切り替える（次の版が続きを頼む）"
+                    return 0
+                fi
+            fi
+        fi
+        if [ "$on_timeout" = interrupt ] && ((hold == 0)); then
+            drain_record interrupt
             say "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。割り込んで切り替える（次の版が同じ会話を続ける）"
             return 0
         fi
         if ((now - since >= hours * 3600)); then
+            drain_record interrupt
             say "作業中のセッション（$DRAIN_BUSY）が $hours 時間を過ぎても終わらない。割り込んで切り替える（次の版が同じ会話を続ける）"
             auto_notify "作業を割り込んで切り替えます" "main の $short へ、$hours 時間待っても作業中のセッションがあるので割り込んで切り替える。次の版が同じ会話を続ける。"
             return 0
         fi
+        drain_record postpone
         drain_release
+        # 数えていない見送りでは、前の回の時刻のまま残す（間があけば、古い回数として使われなくなる）。
+        local counted=()
+        if [ -n "$pause" ] && ((hold == 0)); then
+            counted=("pause_timeouts=$timeouts" "pause_at=$now" "pause_version=$current")
+        fi
         auto_record "$commit" busy "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）" \
-            "busy_since=$since" "postponed_at=$now" "tries=$((tries - 1))"
+            "busy_since=$since" "postponed_at=$now" "tries=$((tries - 1))" ${counted[@]+"${counted[@]}"}
         say "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。$short への切り替えを見送り、$cooldown 分あとにまたドレインする（待ち始めから $hours 時間を過ぎたら割り込む）"
         return 1
     }
@@ -1354,7 +1524,7 @@ cmd_auto() {
     fi
     # 確かめが通ったことも記録に残す（通らなかったときだけ書くと、確かめたかが分からない）。
     say "切り替えたあとの確かめが通った（入口が答え、$version の環境で小さなエージェントが1ターンを終えた）" | tee -a "$log"
-    auto_record "$commit" ok "$version" "version=$version"
+    auto_record "$commit" ok "$version" "version=$version" "pause_timeouts=" "pause_at=" "pause_version="
     # deckctl 自身も新しい版にそろえる（読めない形なら置き換えない）。
     local self
     self="$(readlink -f "$0")"
