@@ -465,6 +465,13 @@ impl Service {
             }
         }
         let _release = Release(&self.delivering);
+        // 待つ間に採用を外した作業には、渡さない（#1709）。
+        if let Err(error) = self.drop_withdrawn_messages() {
+            eprintln!(
+                "deck-service: 採用を外した作業への発言を外せないので、今は渡さない: {error}"
+            );
+            return;
+        }
         // 版の切り替えで止めた作業の続きが先。ためた発言があれば、一緒に渡す（#1237）。
         self.continue_paused(runtime);
         if let Err(error) = self.drop_bot_messages_to_ended() {
@@ -563,6 +570,12 @@ impl Service {
                 .session_of(target)
                 .is_some_and(|session| runtime.write_unknown(&session));
         if !ready {
+            // プロセスが止まる前に画面の人がためた発言は、並んだときの印に入っていないことがある（#1455）。
+            if let QueueTarget::Session(id) = target
+                && person
+            {
+                runtime.note_person_waits(id, true);
+            }
             // 前の実行の会話は、発言なしで起こし直すので、プールからは送るものがないように見える。ここで場所を頼む。
             // プールの中に発言を持つ会話は、プールが自分で場所を空ける（保護中なら空けない）。
             if let QueueTarget::Session(id) = target
@@ -626,11 +639,15 @@ impl Service {
         let target = &QueueTarget::Session(id.clone());
         match next {
             Next::User(record) => {
-                let sent =
-                    self.send_noting_by(runtime, id, &record.text, |runtime, text| match person {
-                        true => runtime.send_by_person(id, text, false),
-                        false => runtime.send(id, text),
-                    });
+                let own = lock(&self.queue_retry).by_person.contains(&record.id);
+                let sent = self.send_noting_by(runtime, id, &record.text, |runtime, text| {
+                    match (own, person) {
+                        (true, _) => runtime.send_by_person(id, text, false),
+                        // 後ろの画面の人の発言が取り消されたら、この発言だけでは停止中に起こさない。
+                        (false, true) => runtime.send_before_person(id, text),
+                        (false, false) => runtime.send(id, text),
+                    }
+                });
                 let sent = sent.map(|_| ());
                 self.pump_locked(runtime);
                 self.finish_record(target, &record, Handed::of(sent), now);

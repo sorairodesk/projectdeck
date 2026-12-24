@@ -637,6 +637,45 @@ async fn a_cancelled_or_rewritten_row_no_longer_wakes_the_session() {
     }
 }
 
+/// 画面の人の発言の前に、画面の外の発言がたまっていれば、列の順に渡して起きる。画面の人が取り消したら、残りだけでは
+/// 起きない（#1455）。
+#[tokio::test]
+async fn an_earlier_message_from_elsewhere_wakes_the_session_only_with_the_persons() {
+    for cancelled in [false, true] {
+        let place = Place::new();
+        let d = place.open(Some(1));
+        let id = d.asleep("一").await;
+        d.started(person(), "二").await;
+        d.paused();
+        // 版の切り替えの準備の間は、どちらの発言も列に残る。
+        d.h.service.start_drain(60, false).unwrap();
+        assert!(d.say(bearer(), &id, "外").await.status().is_success());
+        assert!(d.say(person(), &id, "画面").await.status().is_success());
+        let queue = d.h.service.session_queue(&id).unwrap();
+        assert_eq!(queue.messages.len(), 2);
+        d.h.service.stop_drain().unwrap();
+        d.pump(5);
+        if cancelled {
+            let row = deck_api::queue_paths::message(&queue.messages[1].id);
+            let gone = d.request("DELETE", &row, person(), &()).await;
+            assert!(gone.status().is_success());
+        }
+        let before = d.launched();
+        d.finish(d.cli.last());
+        for _ in 0..3 {
+            d.pump(5);
+        }
+        assert_eq!(d.launched(), before + usize::from(!cancelled));
+        if !cancelled {
+            assert_eq!(d.said(before)[0], "外");
+            d.finish(before);
+            d.pump(5);
+            assert_eq!(d.said(before), ["外", "画面"]);
+        }
+        d.stays_paused();
+    }
+}
+
 /// 停止と、画面の人・トークン・bot の開始が同時に来ても、停止を受け付けたあとに bot の実行は1つも始まらない。画面の
 /// 人の作業は必ず始まる。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

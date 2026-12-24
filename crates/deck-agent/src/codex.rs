@@ -14,11 +14,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 use deck_api::{
-    AgentSession, AttentionAnswer, AttentionId, AttentionItem, AttentionKind, AttentionResolution,
-    AttentionResolved, AttentionStatus, ContentBlock, ConversationMessage, DeckEvent, DenyAnswer,
-    Freshness, HostId, MessageRole, ObservationSource, OwnedProcess, Ownership,
-    PERMISSION_WAIT_SECS, PermissionRequest, Provider, SessionId, SessionObservation, SessionState,
-    TextBlock, TimeoutDefault, Timestamp, TurnFinished, TurnId, Usage,
+    AgentSession, AttentionId, AttentionItem, AttentionKind, AttentionResolved, AttentionStatus,
+    ContentBlock, ConversationMessage, DeckEvent, Freshness, HostId, MessageRole,
+    ObservationSource, OwnedProcess, Ownership, PERMISSION_WAIT_SECS, PermissionRequest, Provider,
+    SessionId, SessionObservation, SessionState, TextBlock, TimeoutDefault, Timestamp,
+    TurnFinished, TurnId, Usage,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -546,6 +546,8 @@ struct CodexSession {
     stops: Vec<Stop>,
     left: Leftover,
     next_stop: u64,
+    /// 止めると頼まれた回数。もう止めている相手でも数える。
+    stop_count: u64,
     /// 今のターンの `turn/started` を反映した。応答の ID で今のターンにしただけでは立てない。
     turn_started: bool,
     /// 組み立てた承認の返信の送信券。無ければ、出してはいけない（失効したか、許可の範囲外）。
@@ -639,6 +641,7 @@ impl CodexSession {
             stops: Vec::new(),
             left: Leftover::default(),
             next_stop: 0,
+            stop_count: 0,
             turn_started: false,
             tickets: HashMap::new(),
             patch_versions: HashMap::new(),
@@ -1624,6 +1627,7 @@ impl CodexSession {
 
     /// 印を付ける。1回の操作で付ける印は、同じ番号にする（見張りは1つ）。
     fn mark_stop(&mut self, what: StopOf, user: bool, out: &mut SessionOutput) {
+        self.stop_count += 1;
         self.revoke_allows();
         if let Some(stop) = self.stops.iter_mut().find(|stop| stop.what == what) {
             stop.user |= user;
@@ -1719,28 +1723,6 @@ impl CodexSession {
             generation: self.bindings.generation(),
             turn_id: turn,
         }
-    }
-
-    fn resolved_event(
-        &mut self,
-        request_id: &str,
-        answer: Option<AttentionAnswer>,
-        resolution: Option<AttentionResolution>,
-        now: Timestamp,
-        out: &mut SessionOutput,
-    ) {
-        if let Some(card) = self.cards.remove(request_id) {
-            out.events
-                .push(DeckEvent::AttentionResolved(AttentionResolved {
-                    id: card.attention,
-                    status: AttentionStatus::Answered,
-                    answer,
-                    resolved_at: now,
-                    resolution,
-                }));
-        }
-        self.settle_state();
-        self.refresh(now, out);
     }
 }
 
@@ -2207,10 +2189,13 @@ impl ExecutorSession for CodexSession {
         }
         let reply = match answer.choice {
             ApprovalChoice::AllowOnce => {
-                if !self.choices(&binding).contains(&ApprovalChoice::AllowOnce) {
+                // 検査の後に止めたターンが、また今のターンに戻っていることもあるので、止めた回数でも見る。
+                let asked = answer.stamp.as_ref();
+                let stopped = asked.is_some_and(|stamp| stamp.0 != self.stop_count);
+                if stopped || !self.choices(&binding).contains(&ApprovalChoice::AllowOnce) {
                     // 保存する前の検査のあとに、範囲の外になった。人の確定は残し、返信は作らない（A7）。
                     self.bindings.consume(&answer.request_id);
-                    let output = self.close_unsent(answer, now);
+                    let output = self.close_request(&answer.request_id, now);
                     let target = self.target(binding.turn);
                     return Ok(ApprovalAnswerPlan::AbortBeforeReply { output, target });
                 }
@@ -2239,7 +2224,7 @@ impl ExecutorSession for CodexSession {
         if !matches!(reply, Reply::Unrepresentable) {
             self.arm(&answer.request_id, allow, &consumed.rpc_id);
         }
-        let output = self.close_unsent(answer, now);
+        let output = self.close_request(&answer.request_id, now);
         match reply {
             Reply::Decision(decision) => {
                 let frame = rpc_reply(&consumed.rpc_id, decision);
@@ -2282,15 +2267,7 @@ impl ExecutorSession for CodexSession {
             .bindings
             .consume(&expiry.request_id)
             .ok_or(ExpireApprovalErrorKind::RpcBindingMissing)?;
-        let mut output = SessionOutput::default();
-        // 人の answer なし・Expired。
-        self.resolved_event(
-            &expiry.request_id,
-            None,
-            Some(AttentionResolution::Expired),
-            now,
-            &mut output,
-        );
+        let output = self.close_request(&expiry.request_id, now);
         if binding.decline_representable {
             self.arm(&expiry.request_id, None, &consumed.rpc_id);
             let frame = rpc_reply(&consumed.rpc_id, "decline");
@@ -2309,20 +2286,19 @@ impl ExecutorSession for CodexSession {
         }
     }
 
-    fn close_unsent(&mut self, answer: &ApprovalAnswer, now: Timestamp) -> SessionOutput {
-        let human = match answer.choice {
-            ApprovalChoice::AllowOnce => AttentionAnswer::Allow(deck_api::AllowAnswer {
-                remember: false,
-                edited_input: None,
-                edited_risk: None,
-            }),
-            ApprovalChoice::Deny | ApprovalChoice::Cancel => AttentionAnswer::Deny(DenyAnswer {
-                message: "利用者が断った".into(),
-            }),
+    fn stop_count(&self) -> u64 {
+        self.stop_count
+    }
+
+    fn close_request(&mut self, request_id: &str, now: Timestamp) -> SessionOutput {
+        self.cards.remove(request_id);
+        let mut out = SessionOutput {
+            closed_requests: vec![request_id.to_string()],
+            ..SessionOutput::default()
         };
-        let mut output = SessionOutput::default();
-        self.resolved_event(&answer.request_id, Some(human), None, now, &mut output);
-        output
+        self.settle_state();
+        self.refresh(now, &mut out);
+        out
     }
 
     fn begin_send(

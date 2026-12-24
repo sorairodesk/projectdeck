@@ -787,7 +787,8 @@ fn an_idle_chat_that_would_not_die_goes_on_as_if_nothing_happened() {
 /// だけなら、再開を待つ（#1455）。
 #[test]
 fn a_persons_message_wakes_a_chat_being_stopped_even_while_paused() {
-    for person in [false, true] {
+    // `row` は、画面の人の発言を呼ぶ側が持っている形。
+    for (person, row) in [(false, false), (true, false), (true, true)] {
         let launcher = Launcher::default();
         let port = StopPort::new(1);
         let (mut pool, clock) =
@@ -801,12 +802,13 @@ fn a_persons_message_wakes_a_chat_being_stopped_even_while_paused() {
         clock.fetch_add(60, SeqCst);
         pool.drain_events();
         assert_eq!(pool.unreaped(), std::slice::from_ref(&id));
-        let sent = match person {
+        let sent = match person && !row {
             true => pool.send_by_person(&id, "続き", false),
             false => pool.send(&id, "続き"),
         };
         assert!(sent.unwrap().queued);
         port.set_fence(Fence::Paused);
+        pool.note_person_waits(&id, row);
         launcher.child(0).vanish();
         drain_until(&mut pool, |pool| pool.unreaped().is_empty());
         drain_for(&mut pool, Duration::from_millis(100));

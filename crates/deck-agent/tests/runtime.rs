@@ -1982,7 +1982,8 @@ mod stop_registration_first {
             if bots {
                 assert_eq!(processes(&launcher), before, "bot の会話を起こした");
                 assert!(port.pending().is_empty());
-                assert!(matches!(sent, None | Some(Err(AgentError::Fenced(_)))));
+                let why = sent.map(|sent| sent.unwrap_err());
+                assert_eq!(why, (!queued).then(|| refused(FencedWhy::BotSession)));
                 assert_eq!(pool.unstarted_sessions().contains(&id), queued);
             } else {
                 assert_eq!(processes(&launcher), before + 1);
@@ -2086,7 +2087,8 @@ mod stop_registration_first {
     /// プールも持っていれば、起こす（#1455）。
     #[test]
     fn a_cancelled_message_of_the_person_leaves_no_mark_for_the_others() {
-        for person_too in [false, true] {
+        // 画面の外の発言は、停止の前からプールにあるか、画面の人の発言の前にたまっていて、停止中に渡される。
+        for (person_too, before) in [(false, false), (true, false), (false, true)] {
             let launcher = Launcher::default();
             let (mut pool, clock, port, _) = paused_pool(&launcher, Some(1), Some(60));
             let slept = pool.start(users("眠る", false)).unwrap().id;
@@ -2094,9 +2096,15 @@ mod stop_registration_first {
             clock.fetch_add(60, Ordering::SeqCst);
             pool.drain_events();
             let busy = pool.start(users("一", false)).unwrap().id;
-            assert!(pool.send(&slept, "画面の外").unwrap().queued);
-            port.set_fence(Fence::Paused);
-            pool.note_person_waits(&slept, true);
+            if before {
+                port.set_fence(Fence::Paused);
+                let sent = pool.send_before_person(&slept, "画面の外");
+                assert!(sent.unwrap().queued);
+            } else {
+                assert!(pool.send(&slept, "画面の外").unwrap().queued);
+                port.set_fence(Fence::Paused);
+                pool.note_person_waits(&slept, true);
+            }
             if person_too {
                 pool.send_by_person(&slept, "画面", false).unwrap();
             }

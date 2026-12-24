@@ -812,6 +812,19 @@ impl Service {
             self.record_restart_handling(id, RestartAction::Left, reason::WORK_FINISHED);
             return Outcome::Done;
         }
+        // 止めたあとに採用を外した（#1709）。
+        match self.withdrawn_since(&state, id, entry.since) {
+            Ok(false) => {}
+            Ok(true) => {
+                self.drop_continuation(runtime, id);
+                self.record_restart_handling(id, RestartAction::Left, reason::WITHDRAWN);
+                return Outcome::Done;
+            }
+            Err(error) => {
+                eprintln!("deck-service: {id} の作業を今も採用しているか分からない: {error}");
+                return Outcome::Later(None);
+            }
+        }
         if self.drop_if_stopped(runtime, id) {
             return Outcome::Done;
         }

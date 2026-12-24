@@ -140,6 +140,7 @@ fn real_child_process_round_trip_answers_the_original_request_id_once() {
         decided_at: ts(T0),
         choice,
         deadline: ts(DEADLINE),
+        stamp: None,
     };
     let out = runtime
         .answer_approval(answer(ApprovalChoice::Deny))

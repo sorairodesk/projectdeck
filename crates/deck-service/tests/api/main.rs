@@ -85,6 +85,7 @@ mod update_pause;
 mod vault;
 mod waiting;
 mod weekly_review;
+mod withdrawn;
 mod work_autonomy;
 mod work_column;
 mod worker_report;

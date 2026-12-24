@@ -263,11 +263,29 @@ fn has_ended(pr: &PrRef) -> bool {
     matches!(pr.state, PrState::Merged | PrState::Closed)
 }
 
-/// `session` の作業の、merge か close で終わった PR（URL）。会話が利用枠切れで止まったときに残し、[`finished_since`]
-/// で比べる。
+/// `session` の Track と作業に見える PR のうち、merge か close で終わったもの（URL）。会話が利用枠切れで止まったときに
+/// 残し、[`finished_since`] で比べる。待つ間に Track のつなぎが変わっても、前から終わっていたと分かるよう、だれの作業の
+/// ものかでは絞らない。
 pub(super) fn ended_prs(state: &StoredState, session: &SessionId) -> BTreeSet<String> {
-    let prs = own_prs(state, session).into_iter();
-    prs.filter(|pr| has_ended(pr))
+    let tracks: Vec<&Track> = state
+        .bindings
+        .iter()
+        .filter(|b| &b.session == session)
+        .filter_map(|b| match &b.target {
+            BindingTarget::Track(id) => state.tracks.iter().find(|t| &t.id == id),
+            BindingTarget::Work(_) | BindingTarget::Project(_) => None,
+        })
+        .collect();
+    let linked = |work: &&WorkSummary| {
+        let pr = super::tracks::pr_of(work);
+        let mut links = tracks.iter().flat_map(|t| &t.links);
+        pr.is_some_and(|pr| links.any(|link| link.item == TrackItem::Pr(pr.clone())))
+    };
+    let linked = state.works.iter().filter(linked);
+    bound_prs(state, session)
+        .into_iter()
+        .chain(linked.filter_map(|work| work.pr.as_ref()))
+        .filter(|pr| has_ended(pr))
         .map(|pr| pr.url.clone())
         .collect()
 }

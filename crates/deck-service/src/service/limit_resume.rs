@@ -6,8 +6,9 @@
 //! - **いつ：** アカウントとモデルの枠の様子（[`LimitPhase`]）で決める。戻る時刻を過ぎて、戻ったかがまだ分から
 //!   ない間は、アカウントごとに5分に1件。戻ったと分かれば、10秒に1件（止まって5分は待つ）。bot、Track の優先度、止まった順に頼む。
 //! - **送らずに外す：** だれかが先に進めた・止めた・閉じた、止まったあとに作業が終わった（止まる前から終わっていた
-//!   PR は、前の段のものかもしれないので見ない）、Track の採用が外れた、同じ Track の新しい会話か頼みがある。bot にも
-//!   知らせない（知らせると、さらに始め直すため）。
+//!   PR は、前の段のものかもしれないので見ない）、Track の採用が外れた、同じ Issue の新しい会話か頼みがある
+//!   （同じ Track の別の Issue のものは、この作業の続きではないので見ない）。bot にも知らせない（知らせると、さらに
+//!   始め直すため）。
 //! - **送らずに待つ：** bot の停止・保護、失敗が続いて止めた Track（#1052）、自動の開始を待つ Track、前のプロセスが
 //!   残っている、ほかの会話が同じ Track で動いている、起動の枠がない。版の切り替えの準備の間は、そもそも呼ばれない。
 //! - **自動では続けず、一覧に残す：** 止まってから24時間を過ぎた、続きが3回続けて枠切れで止まった、全体の設定が
@@ -36,6 +37,7 @@ use deck_store::{QueueTarget, StoredState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::attention_stale::may_continue;
 use super::claude_account::limits::LimitPhase;
 use super::dot_workers::{Milestone, ended_prs, finished_since, tracks_of};
 use super::revive::previous_process_running;
@@ -317,6 +319,11 @@ fn open_tracks<'a>(state: &'a StoredState, session: &SessionId) -> Option<Vec<&'
 /// 利用者が採用した作業か。Track のない作業は、採用したか分からないので `false`。
 fn adopted(tracks: &[&Track]) -> bool {
     !tracks.is_empty() && tracks.iter().all(|t| merge_queue::adopted_column(t.column))
+}
+
+/// [`adopted`]。次のアカウントで続けるか（`limit_move.rs`）も、同じ見方で決める（#1709）。
+pub(super) fn still_adopted(state: &StoredState, session: &SessionId) -> bool {
+    open_tracks(state, session).is_some_and(|tracks| adopted(&tracks))
 }
 
 /// 会話が進んだとみなす発言か。裏のサブエージェントの発言と、CLI が返事として出す枠切れの文は数えない。
@@ -666,16 +673,17 @@ impl Service {
                 return Ok(Verdict::Wait);
             }
             // 次のアカウントの会話に回したか、dot が始め直しを頼んで待っている。
-            if queue.moved(id) || tracks.iter().any(|t| queue.restarts(&t.id, id)) {
+            if queue.moved(id) || tracks.iter().any(|t| queue.restarts(state, &t.id, id)) {
                 return Ok(Verdict::Drop);
             }
         }
-        // 止まったあとに、同じ Track の別の作業が始まった。
+        // 止まったあとに、同じ作業の別の会話が始まった。
         let newer = |t: &&Track| {
             work_sessions(state, t).into_iter().any(|other| {
                 &other.id != id
                     && other.started_at.is_some_and(|at| at >= stop.since)
                     && (!is_ended(other.state) || other.state == SessionState::Done)
+                    && may_continue(state, id, &other.id)
             })
         };
         if stop.dot.is_none()

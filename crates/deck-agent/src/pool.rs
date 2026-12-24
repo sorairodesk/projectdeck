@@ -30,11 +30,10 @@ use crate::input::WRITE_LIMIT;
 use crate::permit::AlwaysPermit;
 use crate::runtime::{new_uuid, now};
 use crate::{
-    AgentError, AgentRuntime, ApprovalAnswer, ApprovalAnswerError, ApprovalAnswerErrorKind,
-    ApprovalAnswerOutcome, ApprovalExpiry, ApprovalExpiryOutcome, ClaudeCodeExecutor, Executor,
-    ExecutorRoute, ExpireApprovalError, ExpireApprovalErrorKind, Fence, FencedWhy, ImageInput,
-    LaunchGeneration, LaunchSpec, PauseStop, PauseView, PermissionDecision, Permit, StartFrom,
-    StartPermit, StartedBy, StartedSession, WaitingMessages,
+    AgentError, AgentRuntime, ApprovalAnswerErrorKind, ApprovalSender, ClaudeCodeExecutor,
+    Executor, ExecutorRoute, Fence, FencedWhy, ImageInput, LaunchGeneration, LaunchSpec, PauseStop,
+    PauseView, PermissionDecision, Permit, StartFrom, StartPermit, StartedBy, StartedSession,
+    WaitingMessages,
 };
 
 /// まだ起こしていないプロセスの pid。
@@ -116,7 +115,7 @@ enum Slot {
 
 /// Deck の画面を開いている人が、この会話が起きるのを待っているか（#1455）。待っていれば、bot の停止中も順番が来たら
 /// 起こす。枠と一緒に消えるので、起こしたあとの起動には残らない。
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Person {
     No,
     /// 発言が待っている。発言は呼ぶ側が持っていて（[`AgentRuntime::note_person_waits`]）、取り消されることがある。
@@ -125,22 +124,6 @@ enum Person {
     Message,
     /// 始めた作業が待っている。
     Start,
-}
-
-impl Person {
-    fn message(person: bool) -> Self {
-        match person {
-            true => Self::Message,
-            false => Self::No,
-        }
-    }
-
-    /// 画面の人の発言が、プールの順番待ちに加わった。
-    fn add_message(&mut self, person: bool) {
-        if person && matches!(self, Self::No | Self::Row) {
-            *self = Self::Message;
-        }
-    }
 }
 
 /// 止めている途中のプロセスが消えたあと、どうするか。
@@ -1014,14 +997,14 @@ impl<R: AgentRuntime> ProcessPool<R> {
         }
     }
 
-    /// [`AgentRuntime::send_within`] の中身。`person` は、画面の人の発言か（#1455）。
+    /// [`AgentRuntime::send_within`] の中身。`person` は、画面の人が何を待っているか（#1455）。
     fn send_from(
         &mut self,
         session: &SessionId,
         text: &str,
         images: &[ImageInput],
         limit: Duration,
-        person: bool,
+        person: Person,
     ) -> Result<SendOutcome, AgentError> {
         self.sync();
         // 統括 dot のターンは、利用者の発言で始まるものも bot のターンなので、止まっている間は渡さない（#773）。
@@ -1039,7 +1022,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
             .sessions
             .get(session)
             .filter(|tracked| matches!(tracked.slot, Slot::Stopped))
-            .and_then(|tracked| self.refusal(session, &tracked.spec, person));
+            .and_then(|tracked| self.refusal(session, &tracked.spec, person != Person::No));
         match self
             .sessions
             .get_mut(session)
@@ -1051,7 +1034,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
                 ..
             }) => {
                 messages.push(pending());
-                waits.add_message(person);
+                *waits = (*waits).max(person);
                 return Ok(waiting());
             }
             Some(Slot::Stopping {
@@ -1060,7 +1043,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
                 person: waits,
             }) => {
                 messages.push(pending());
-                waits.add_message(person);
+                *waits = (*waits).max(person);
                 return Ok(waiting());
             }
             Some(Slot::Stopping { .. }) => return Err(AgentError::NotReaped),
@@ -1069,10 +1052,10 @@ impl<R: AgentRuntime> ProcessPool<R> {
                     return Err(AgentError::Fenced(why));
                 }
                 if others_waiting || self.make_room() != Room::Free {
-                    self.wait_in_line(session, vec![pending()], Person::message(person));
+                    self.wait_in_line(session, vec![pending()], person);
                     return Ok(waiting());
                 }
-                if let Err(error) = self.launch(session, person) {
+                if let Err(error) = self.launch(session, person != Person::No) {
                     if let Some(tracked) = self.sessions.get(session) {
                         let state = tracked.record.state;
                         self.keep_if_left(session, After::Stopped(state));
@@ -1098,7 +1081,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
         session: &SessionId,
         text: &str,
         images: &[ImageInput],
-        person: bool,
+        person: Person,
     ) -> Result<SendOutcome, AgentError> {
         self.sync();
         match self.sessions.get(session).map(|tracked| &tracked.slot) {
@@ -1187,7 +1170,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         images: &[ImageInput],
         limit: Duration,
     ) -> Result<SendOutcome, AgentError> {
-        self.send_from(session, text, images, limit, false)
+        self.send_from(session, text, images, limit, Person::No)
     }
 
     /// 動いているプロセスには、渡しきれずに残っている発言も追い越して渡す。プロセスがなければ、ふつうに送る。
@@ -1197,7 +1180,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         text: &str,
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError> {
-        self.send_now_from(session, text, images, false)
+        self.send_now_from(session, text, images, Person::No)
     }
 
     fn send_by_person(
@@ -1207,14 +1190,22 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         now: bool,
     ) -> Result<SendOutcome, AgentError> {
         match now {
-            true => self.send_now_from(session, text, &[], true),
-            false => self.send_from(session, text, &[], WRITE_LIMIT, true),
+            true => self.send_now_from(session, text, &[], Person::Message),
+            false => self.send_from(session, text, &[], WRITE_LIMIT, Person::Message),
         }
+    }
+
+    fn send_before_person(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+    ) -> Result<SendOutcome, AgentError> {
+        self.send_from(session, text, &[], WRITE_LIMIT, Person::Row)
     }
 
     fn note_person_waits(&mut self, session: &SessionId, waits: bool) {
         if let Some(tracked) = self.sessions.get_mut(session)
-            && let Slot::Queued { person, .. } = &mut tracked.slot
+            && let Slot::Queued { person, .. } | Slot::Stopping { person, .. } = &mut tracked.slot
         {
             match person {
                 Person::No if waits => *person = Person::Row,
@@ -1269,38 +1260,18 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         Ok(())
     }
 
-    fn answer_approval(
+    fn approval_sender(
         &mut self,
-        answer: ApprovalAnswer,
-    ) -> Result<ApprovalAnswerOutcome, ApprovalAnswerError> {
-        self.approval_gate(answer.route, &answer.session, answer.generation)
-            .map_err(ApprovalAnswerError::not_needed)?;
-        let session = answer.session.clone();
-        // 委譲後は、結果の型も意味も変えずに伝える。
-        let result = self.inner.answer_approval(answer);
-        if let Some(tracked) = self.sessions.get_mut(&session) {
+        route: ExecutorRoute,
+        session: &SessionId,
+        generation: LaunchGeneration,
+    ) -> Result<Box<dyn ApprovalSender>, ApprovalAnswerErrorKind> {
+        self.approval_gate(route, session, generation)?;
+        let sender = self.inner.approval_sender(route, session, generation)?;
+        if let Some(tracked) = self.sessions.get_mut(session) {
             tracked.last_activity = (self.clock)();
         }
-        result
-    }
-
-    fn expire_approval(
-        &mut self,
-        expiry: ApprovalExpiry,
-    ) -> Result<ApprovalExpiryOutcome, ExpireApprovalError> {
-        self.approval_gate(expiry.route, &expiry.session, expiry.generation)
-            .map_err(|kind| {
-                ExpireApprovalError::not_needed(match kind {
-                    ApprovalAnswerErrorKind::WrongRoute => ExpireApprovalErrorKind::WrongRoute,
-                    _ => ExpireApprovalErrorKind::StaleGeneration,
-                })
-            })?;
-        let session = expiry.session.clone();
-        let result = self.inner.expire_approval(expiry);
-        if let Some(tracked) = self.sessions.get_mut(&session) {
-            tracked.last_activity = (self.clock)();
-        }
-        result
+        Ok(sender)
     }
 
     fn generation(&self, session: &SessionId) -> Option<LaunchGeneration> {

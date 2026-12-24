@@ -8,6 +8,7 @@ use deck_agent::{
 use deck_store::BotControlStore;
 use serde_json::{Value, json};
 
+use crate::attention_stale::move_to;
 use crate::bot_boots::{Host, host, root};
 use crate::common::*;
 use crate::send_queue::{harness_failing_keys, image_marked_when_kept};
@@ -1861,6 +1862,72 @@ async fn by_hand(h: &Harness, k: &str) -> SessionId {
     };
     let started: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
     started.session.id
+}
+
+/// 止めている間に採用を外したら、切り替えのあとも、見送ったときも、続きを頼まない（#1709）。採用していないまま利用者が
+/// 進めていた作業と、止める前に採用を外した作業には、今までどおり頼む。
+#[tokio::test]
+async fn work_withdrawn_while_paused_is_not_continued() {
+    for (case, continued) in [
+        ("止めている間に Idea へ戻す", 0),
+        ("止めている間に見送る", 0),
+        ("切り替えてから Idea へ戻す", 0),
+        ("採用していない作業", 1),
+        ("止める前に Idea へ戻す", 1),
+        ("止める前に見送る", 1),
+    ] {
+        let house = House::new();
+        let mut h = house.open();
+        h.service.poll_works().unwrap();
+        let track = card_of(&h.state().await, 1).track.id;
+        if case != "採用していない作業" {
+            adopt(&h, &track.0, "adopt").await;
+        }
+        let id = by_hand(&h, "w").await;
+        h.see(&id, in_turn(&["Bash"]));
+        h.owned_state(&id, SessionState::Working, SessionRole::Work);
+        if case == "止める前に Idea へ戻す" || case == "止める前に見送る" {
+            move_to(&h, &track, Column::Idea, "back").await;
+        }
+        if case == "止める前に見送る" {
+            crate::withdrawn::decline(&h, &track).await;
+        }
+        if case != "切り替えてから Idea へ戻す" {
+            h.advance(5);
+        }
+        h.drain();
+        let stopped = PauseStop {
+            at: h.clock.now(),
+            ..stop(&id)
+        };
+        h.halt(stopped, &[]);
+        if case == "切り替えてから Idea へ戻す" {
+            h.service.shutdown();
+            drop(h);
+            // 開き直すと、試験の時計は始めに戻る。
+            h = house.open();
+        }
+        if continued == 0 {
+            move_to(&h, &track, Column::Idea, "back").await;
+        }
+        if case == "止めている間に見送る" {
+            crate::withdrawn::decline(&h, &track).await;
+        }
+        h.put_off();
+        h.round();
+        assert_eq!(h.asked(&id).len(), continued, "{case}: {:?}", h.asked(&id));
+        let waits = h.shown(&id).await.paused_for_update.is_some();
+        assert_eq!(waits, continued == 1, "{case}: 返事を待つ印");
+        // 利用者が送れば、ふつうに届く。
+        let path = format!("/v2/sessions/{id}/messages");
+        let _: SendOutcome = read(h.post(&path, &say("再開して", "m")).await).await;
+        assert!(
+            h.sent_to(&id)
+                .iter()
+                .any(|text| text.starts_with("再開して")),
+            "{case}"
+        );
+    }
 }
 
 /// 画面から始めた作業にも、止めている間は続きを頼まない。画面から新しく始めたら、待っていた会話の続きは頼まない

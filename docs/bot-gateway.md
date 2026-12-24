@@ -25,7 +25,7 @@ Deck の bot（統括 dot と、それが起こす作業のセッション）へ
 | `read_dot` | bot の会話を読む |
 | `send_to_dot` | bot に依頼を送る（企画を指定。bot がいなければ立てる） |
 | `read_session` | Deck が起こした作業のセッションの会話を読む（読むだけ。統括 bot と、PC で手で開いたセッションと、既定でない Claude のアカウントのセッションは読めない） |
-| `send_to_session` | 採用した Track（Todo・作業中・Preview）の Issue の作業のセッションに依頼を送る（ほかのセッションへの頼みは `send_to_dot` で bot に） |
+| `send_to_session` | 採用した Track（Todo・作業中・Preview）の Issue の作業のセッションに依頼を送る（ほかのセッションへの頼みは `send_to_dot` で bot に）。相手が作業中なら順番を待ち、その間に Track が採用から外れたら渡さない |
 | `adopt_track` | Track を Idea から Todo に上げる（採用する）だけ。利用者がチャットで自分で指示したときにだけ使う（下の「チャットでの採用」） |
 | `read_attention` | 開いている判断待ちの一覧か、1件の全部を読む（下の「判断待ちに答える」） |
 | `answer_attention` | 利用者がチャットで決めた答えを、判断待ちに届ける。利用者がその判断待ちに答えたときにだけ使う（下の「判断待ちに答える」） |

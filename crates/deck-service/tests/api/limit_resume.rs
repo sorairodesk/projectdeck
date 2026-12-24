@@ -14,8 +14,9 @@ use serde_json::{Value, json};
 
 use crate::common::*;
 use crate::limit_move::{
-    FULL, HERE, Login, ask_start, badge, deck, fail, finished, in_state, limit, look, said, say_to,
-    sent_to, signal, started, starts, starts_on_send, stop_by_limit, told, track_id,
+    FULL, HERE, Login, ask_start, badge, deck, fail, finished, in_state, limit, look,
+    own_turn_hits_the_limit, said, say_to, sent_to, signal, started, starts, starts_on_send,
+    stop_by_limit, told, track_id,
 };
 
 /// 続きを頼む文だけにある言葉。
@@ -234,6 +235,13 @@ pub(crate) async fn two_issues(h: &Harness) -> TrackId {
     track
 }
 
+/// #1 の Track に PR `number` をつなぐ。
+async fn link_pr(h: &Harness, number: u32) {
+    let path = format!("/v2/tracks/{}/links", track_id(h, 1).await);
+    let link = link_request(TrackItem::Pr(item(number)), &format!("pr-{number}"));
+    let _: Track = read(h.post(&path, &link).await).await;
+}
+
 /// `track` の `issue` の作業を、dot が始める。
 pub(crate) async fn start_issue(app: &Router, track: &TrackId, issue: u32, model: &str) -> Value {
     let arguments = json!({ "track": track, "repo": "o/r", "issue": issue, "model": model,
@@ -259,6 +267,15 @@ async fn only_a_pr_that_ended_after_the_stop_ends_the_wait() {
             false,
         ),
         ("待つ間に、Track につないだ PR が merge された", false),
+        (
+            "つないだ PR は merge されたが、この段の PR は開いたまま",
+            true,
+        ),
+        ("merge 済みの別の Issue を、待つ間に Track から外した", true),
+        (
+            "つないだ PR は前から終わっていて、待つ間に別の Issue の PR が終わった",
+            true,
+        ),
     ] {
         let (h, app) = alone().await;
         let id = if case.starts_with("前の段") {
@@ -270,8 +287,15 @@ async fn only_a_pr_that_ended_after_the_stop_ends_the_wait() {
             started(&h, &app, 1, "opus").await
         } else {
             let track = two_issues(&h).await;
-            if case == "別の Issue の PR が merge 済み" {
+            if case.contains("merge 済み") {
                 show_pr(&h, 1, 7, PrState::Merged);
+            }
+            if case.starts_with("つないだ PR は前から") {
+                for number in [12, 7] {
+                    link_pr(&h, number).await;
+                }
+                show_pr(&h, 5, 12, PrState::Merged);
+                show_pr(&h, 1, 7, PrState::Open);
             }
             let done = start_issue(&app, &track, 3, "opus").await;
             let id = SessionId(done["session"].as_str().unwrap().into());
@@ -288,7 +312,9 @@ async fn only_a_pr_that_ended_after_the_stop_ends_the_wait() {
                 assert_eq!(states(&h).await, [LimitStopState::Waiting], "{case}");
                 show_pr(&h, 1, 8, PrState::Merged);
             }
-            "待つ間に、別の Issue の PR が merge された" => {
+            "待つ間に、別の Issue の PR が merge された"
+            | "つないだ PR は前から終わっていて、待つ間に別の Issue の PR が終わった" =>
+            {
                 show_pr(&h, 1, 7, PrState::Merged);
             }
             "待つ間に、この Issue の PR が merge された" => {
@@ -298,11 +324,18 @@ async fn only_a_pr_that_ended_after_the_stop_ends_the_wait() {
                 show_pr(&h, 1, 7, PrState::Open);
                 show_pr(&h, 3, 8, PrState::Merged);
             }
-            "待つ間に、Track につないだ PR が merge された" => {
-                // PR は、この Track にない Issue の作業にだけ出る。
-                let path = format!("/v2/tracks/{}/links", track_id(&h, 1).await);
-                let link = link_request(TrackItem::Pr(item(12)), "pr");
+            "merge 済みの別の Issue を、待つ間に Track から外した" => {
+                let path = format!("/v2/tracks/{}/links/remove", track_id(&h, 1).await);
+                let link = link_request(TrackItem::Issue(item(1)), "unlink");
                 let _: Track = read(h.post(&path, &link).await).await;
+            }
+            "待つ間に、Track につないだ PR が merge された"
+            | "つないだ PR は merge されたが、この段の PR は開いたまま" => {
+                if goes_on {
+                    show_pr(&h, 3, 8, PrState::Open);
+                }
+                // PR は、この Track にない Issue の作業にだけ出る。
+                link_pr(&h, 12).await;
                 show_pr(&h, 5, 12, PrState::Merged);
             }
             _ => {}
@@ -1026,6 +1059,111 @@ async fn a_restart_neither_forgets_nor_repeats() {
     assert_eq!(sent(&h, &id), 0);
     assert!(states(&h).await.is_empty());
     assert_eq!(lines(&h, "サービスが止まりました").await, 0);
+}
+
+/// 同じ Track の別の Issue の作業を始めても、順番待ちに入れても、止まった作業は続ける（#1719）。同じ Issue の作業と、
+/// Issue を決めずに Track で始めた作業なら、それが続きなので外す。
+#[tokio::test]
+async fn work_on_another_issue_does_not_end_the_wait() {
+    for (how, issue) in [
+        ("画面", 3),
+        ("Track", 1),
+        ("bot", 3),
+        ("順番待ち", 3),
+        ("bot", 1),
+        ("順番待ち", 1),
+    ] {
+        let case = format!("{how} #{issue}");
+        let (h, app) = alone().await;
+        let track = two_issues(&h).await;
+        let done = start_issue(&app, &track, 1, "opus").await;
+        let id = SessionId(done["session"].as_str().unwrap().into());
+        let of_opus = |state| {
+            let DeckEvent::SessionUpdated(mut session) = in_state(&id, state) else {
+                unreachable!()
+            };
+            session.model = Some("claude-opus-x".into());
+            DeckEvent::SessionUpdated(session)
+        };
+        // Opus だけの枠が切れた。
+        h.emit(vec![of_opus(SessionState::Working)]);
+        let opus = limit(&h, RateLimitKind::Opus, 3_600);
+        signal(&h, &id, "t1", LimitSignal::Hit(opus));
+        h.emit(vec![finished(&id, "t1", true), of_opus(SessionState::Idle)]);
+        assert_eq!(states(&h).await, [LimitStopState::Waiting], "{case}");
+        h.advance(60);
+
+        let other = match how {
+            "画面" | "Track" => {
+                let request = StartSessionRequest {
+                    target: match how {
+                        "Track" => BindingTarget::Track(track.clone()),
+                        _ => BindingTarget::Work(work_ref(issue)),
+                    },
+                    model: Some("sonnet".into()),
+                    ..start_request(SessionRole::Work, "by-hand")
+                };
+                let other: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+                Some(other.session.id)
+            }
+            "bot" => {
+                let done = start_issue(&app, &track, issue, "sonnet").await;
+                Some(SessionId(done["session"].as_str().unwrap().into()))
+            }
+            _ => {
+                let done = start_issue(&app, &track, issue, "opus").await;
+                assert_eq!(done["status"], "waiting", "{done}");
+                None
+            }
+        };
+        h.advance(10);
+        look(&h);
+        let waits = usize::from(issue == 3);
+        assert_eq!(states(&h).await.len(), waits, "{case}");
+        if let Some(other) = other {
+            h.emit(vec![in_state(&other, SessionState::Working)]);
+            h.advance(BACK);
+            look(&h);
+            assert_eq!(asked(&h, &id), 0, "{case}: ほかの会話が動いている");
+            h.emit(vec![
+                finished(&other, "o1", false),
+                in_state(&other, SessionState::Idle),
+            ]);
+        }
+        for _ in 0..3 {
+            h.advance(BACK);
+            look(&h);
+        }
+        assert_eq!(asked(&h, &id), waits, "{case}");
+        assert_eq!(starts(&h).len(), 2, "{case}");
+    }
+}
+
+/// 枠の戻りを待つ会話を中断したら、残った裏のコマンドの知らせのターンが枠切れで終わっても、枠が戻ってから続けない
+/// （#1720）。利用者が続きを頼めば、そのあとの枠切れは今までどおり続ける。
+#[tokio::test]
+async fn an_interrupted_conversation_is_not_continued_after_its_own_turn() {
+    let (h, app) = alone().await;
+    let id = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &id, "t1");
+    assert_eq!(states(&h).await, [LimitStopState::Waiting]);
+    let path = format!("/v2/sessions/{id}/interrupt");
+    let _: SessionResponse = read(h.post(&path, &serde_json::json!({})).await).await;
+    own_turn_hits_the_limit(&h, &id);
+    assert!(states(&h).await.is_empty());
+    for _ in 0..3 {
+        h.advance(BACK);
+        look(&h);
+    }
+    assert_eq!(asked(&h, &id), 0);
+
+    say_to(&h, &id, "続けて", "m1").await;
+    h.emit(vec![
+        in_state(&id, SessionState::Working),
+        said(&id, 900, MessageRole::User, "続けて"),
+    ]);
+    stop_by_limit(&h, &id, "t2");
+    assert_eq!(states(&h).await, [LimitStopState::Waiting]);
 }
 
 /// 続きがまた枠切れで止まっても、初めに止まったときから見る。間にこの段の PR が終わっていれば、もう続けない。

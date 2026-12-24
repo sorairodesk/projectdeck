@@ -195,7 +195,7 @@ async fn the_bot_is_told_when_there_is_no_gateway() {
     assert!(is_error && text.contains("自分で決めて進める"), "{text}");
 }
 
-async fn bind_work(h: &Harness, session: &SessionId, issue: u32, k: &str) {
+pub(crate) async fn bind_work(h: &Harness, session: &SessionId, issue: u32, k: &str) {
     let request = BindingRequest {
         binding: WorkBinding {
             target: BindingTarget::Work(work_ref(issue)),

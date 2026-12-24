@@ -33,8 +33,8 @@ pub fn unconfirmed_delivery(
 
 use crate::{
     ApprovalAnswer, ApprovalAnswerError, ApprovalAnswerErrorKind, ApprovalAnswerOutcome,
-    ApprovalExpiry, ApprovalExpiryOutcome, ExpireApprovalError, ExpireApprovalErrorKind,
-    LaunchGeneration,
+    ApprovalChoice, ApprovalExpiry, ApprovalExpiryOutcome, ApprovalStamp, ApprovalValidationError,
+    ExecutorRoute, ExpireApprovalError, ExpireApprovalErrorKind, LaunchGeneration,
 };
 
 /// どこからセッションを始めるか。
@@ -437,9 +437,18 @@ pub trait AgentRuntime: Send {
             false => self.send(session, text),
         }
     }
-    /// 起きる順番を待っている会話に、呼ぶ側が画面の人の発言を持っている（`waits`）か、もう持っていないかを知らせる
-    /// （#1455）。持っている間は、bot の停止中も順番が来たら起こす。画面の人の発言か作業をプールが持って並んで
-    /// いる会話と、並んでいない会話では、何も変えない。
+    /// 画面の人のものではない利用者の発言を渡す。呼ぶ側が、その後ろに画面の人の発言を持っているので、bot の停止中も
+    /// 起こす（#1455）。すぐ起こせずに待つ間は、[`Self::note_person_waits`] で知らせたのと同じに扱う。
+    fn send_before_person(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+    ) -> Result<SendOutcome, AgentError> {
+        self.send_by_person(session, text, false)
+    }
+    /// 起きる順番か、前のプロセスが消えるのを待っている会話に、呼ぶ側が画面の人の発言を持っている（`waits`）か、もう
+    /// 持っていないかを知らせる（#1455）。持っている間は、bot の停止中も順番が来たら起こす。画面の人の発言か作業を
+    /// プールが持って並んでいる会話と、並んでいない会話では、何も変えない。
     fn note_person_waits(&mut self, _session: &SessionId, _waits: bool) {}
     /// 前の書き込みが届いたか分からないまま（[`AgentError::DeliveryUnknown`]）の実行か。その実行には書かず、待機に
     /// よる終了の対象にもしない（#773）。あとから出来事が届いても戻らない。
@@ -476,6 +485,7 @@ pub trait AgentRuntime: Send {
     ///
     /// 権限の確認の `AttentionResolved` は deck-agent が出す（答えたとき、中断やプロセスの終了で
     /// 取り下げたとき）。deck-service は自分で `AttentionResolved` を作らず、この出来事を記録する。
+    /// [`ApprovalSender`] で答えた分と期限にした分は出ない（答えを保存した側が記録する）。
     fn close(&mut self, session: &SessionId) -> Result<(), AgentError>;
     /// いくつかのセッションをまとめて終わらせる。穏やかな終わりを待つ時間を分け合うので、裏の作業があって自分で
     /// 終わらないプロセスが多くても、その時間は1つ分で済む（#1237）。返す値は、渡した順の結果。
@@ -571,24 +581,40 @@ pub trait AgentRuntime: Send {
     fn can_run_now(&self, _session: &SessionId) -> bool {
         true
     }
-    /// 人の承認の回答（Codex 用。v2.9 §3.1）。`answer_permission` は Claude 互換経路として変えない。
-    /// 既定は、この経路を持たない実行役への誤配線なので `wrong_route` で断る（委譲・回収なし）。
+    /// 承認の答えの送り口を取る（Codex 用。`answer_permission` は Claude 互換経路として変えない）。取った後は、
+    /// この runtime のロックを放してから送れる。既定は、この経路を持たない実行役への誤配線なので断る。
+    fn approval_sender(
+        &mut self,
+        _route: ExecutorRoute,
+        _session: &SessionId,
+        _generation: LaunchGeneration,
+    ) -> Result<Box<dyn ApprovalSender>, ApprovalAnswerErrorKind> {
+        Err(ApprovalAnswerErrorKind::WrongRoute)
+    }
+    /// 人の承認の回答（v2.9 §3.1）。返信を書き終えるまで待つので、runtime のロックを持つ呼び出しは
+    /// [`Self::approval_sender`] を使う。
     fn answer_approval(
         &mut self,
-        _answer: ApprovalAnswer,
+        answer: ApprovalAnswer,
     ) -> Result<ApprovalAnswerOutcome, ApprovalAnswerError> {
-        Err(ApprovalAnswerError::not_needed(
-            ApprovalAnswerErrorKind::WrongRoute,
-        ))
+        self.approval_sender(answer.route, &answer.session, answer.generation)
+            .map_err(ApprovalAnswerError::not_needed)?
+            .answer(answer)
     }
-    /// 承認の期限処理（Codex 用。v2.9 §3.3）。Claude の期限は既存の `answer_permission(Expire)`。
+    /// 承認の期限処理（v2.9 §3.3）。待ち方は [`Self::answer_approval`] と同じ。Claude の期限は既存の
+    /// `answer_permission(Expire)`。
     fn expire_approval(
         &mut self,
-        _expiry: ApprovalExpiry,
+        expiry: ApprovalExpiry,
     ) -> Result<ApprovalExpiryOutcome, ExpireApprovalError> {
-        Err(ExpireApprovalError::not_needed(
-            ExpireApprovalErrorKind::WrongRoute,
-        ))
+        self.approval_sender(expiry.route, &expiry.session, expiry.generation)
+            .map_err(|kind| {
+                ExpireApprovalError::not_needed(match kind {
+                    ApprovalAnswerErrorKind::WrongRoute => ExpireApprovalErrorKind::WrongRoute,
+                    _ => ExpireApprovalErrorKind::StaleGeneration,
+                })
+            })?
+            .expire(expiry)
     }
     /// 承認要求の操作指紋と、消費済み印の件数の観測。持たない実行役は `None`。
     fn approval_fingerprint(&self, _session: &SessionId, _request_id: &str) -> Option<String> {
@@ -598,6 +624,19 @@ pub trait AgentRuntime: Send {
     fn generation(&self, _session: &SessionId) -> Option<LaunchGeneration> {
         None
     }
+}
+
+/// 1つの起動世代の、承認の答えの送り口（#90 設計 v2.9l 4.1）。取った時の世代にだけ送る。後で同じセッションを起こし
+/// 直しても、新しい世代には届かない。
+pub trait ApprovalSender: Send {
+    /// 答えを保存する前の検査。状態を変えない。返す証票は [`ApprovalAnswer::stamp`] に入れる。
+    fn validate(&self, answer: &ApprovalAnswer) -> Result<ApprovalStamp, ApprovalValidationError>;
+    /// いま選べる答え。空は、答え終えたか、知らない要求。混んでいて見られなければ `Unavailable`。
+    fn choices(&self, request_id: &str) -> Result<Vec<ApprovalChoice>, ApprovalValidationError>;
+    /// 人の答えを送る。書き終えるか、待つ上限まで戻らない。
+    fn answer(&self, answer: ApprovalAnswer) -> Result<ApprovalAnswerOutcome, ApprovalAnswerError>;
+    /// 期限になった要求を断る。待ち方は [`Self::answer`] と同じ。
+    fn expire(&self, expiry: ApprovalExpiry) -> Result<ApprovalExpiryOutcome, ExpireApprovalError>;
 }
 
 /// 1フレームの書込み結果。承認の送達を `written` / `not_sent` / `unknown` に分けるための情報。

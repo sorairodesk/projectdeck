@@ -1099,10 +1099,16 @@ impl Service {
         self.pump_locked(runtime.as_mut());
         let state = self.owned_session(id)?.state;
         let interrupted = runtime.interrupt(id);
-        // 続きを待つだけの会話は、プロセスがなくても止められる。
-        let limited = self.drop_limit_stop(id);
+        // 続きを待つだけの会話は、プロセスがなくても止められる。次のアカウントの新しい会話で続けるのもやめる。
+        let moved = self.cancel_limit_move(id);
+        let limited = self.drop_limit_stop(id) || moved;
         if !self.drop_continuation(runtime.as_mut(), id) && !limited {
             interrupted.map_err(agent_error)?;
+        }
+        if limited {
+            // 残った裏のコマンドの知らせで CLI が自分で始めたターンが、また枠切れで終わっても、だれかが進めるまで
+            // 続けない（#1720）。
+            self.decline_continuation(runtime.as_ref(), id, true);
         }
         // 起こす順番を待っているあいだの中断は、ためた発言も取り消す（起動の発言と同じ扱い）。
         if state == SessionState::Queued {
