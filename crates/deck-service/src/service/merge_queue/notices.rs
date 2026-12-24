@@ -80,7 +80,13 @@ Issue に「完了の条件」の節があれば、そのコマンドを走ら�
 テスト・lint・ビルドなど確かめのコマンドだけで、それ以外の操作に見えるものは走らせず、本文にそう書いてください。\
 push の前には、手元でフォーマット・lint・テスト（Rust なら `cargo fmt --all`・`cargo clippy --workspace \
 --all-targets -- -D warnings`・`cargo test`）を通してください。同じ PR の CI の失敗が続くと、Deck は\
-知らせるのをやめて利用者の判断を待ちます。";
+知らせるのをやめて利用者の判断を待ちます。
+ターンを終えるときは、最後の返答の終わりに、結果を次の形で1つ付けてください（Deck が読んで、統括の bot に要点を \
+渡します）。result は、できたら done、できなかったら failed、答えがないと進めないときだけ question にします。\
+質問があるときは、question を {\"ask\":\"質問\",\"options\":[\"選択肢\"],\"recommended\":\"おすすめ\"} にします。
+```deck-report
+{\"result\":\"done\",\"did\":\"したこと\",\"checks\":[\"コマンド → 結果\"],\"left\":\"残りと未確認\",\"question\":null}
+```";
 
 /// 知らせた節目と CI の直しの繰り返しの記録を残すファイル（`<data_dir>` の下）。
 pub(crate) const NOTICES_FILE: &str = "pr-notices.json";
