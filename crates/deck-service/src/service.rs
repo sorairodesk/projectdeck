@@ -676,6 +676,9 @@ pub(crate) fn agent_error(error: AgentError) -> ApiError {
         | AgentError::DescendantsRunning
         | AgentError::NotReaped
         | AgentError::InputStuck
+        | AgentError::NoSlot
+        | AgentError::SlotHeldIdle(_)
+        | AgentError::CodexDisabled
         | AgentError::Fenced(_) => ApiErrorKind::Conflict,
         // 送ったかもしれないので、送り直してよい失敗にしない（#773）。
         AgentError::DeliveryUnknown | AgentError::BotWorkUnrecorded(_) => ApiErrorKind::Internal,
@@ -692,6 +695,10 @@ pub(crate) fn agent_error(error: AgentError) -> ApiError {
     match error {
         AgentError::DeliveryUnknown => {
             failed.with_approval_kind(deck_api::approval_kinds::DELIVERY_UNKNOWN)
+        }
+        AgentError::NoSlot => failed.with_approval_kind(deck_api::approval_kinds::NO_SLOT),
+        AgentError::SlotHeldIdle(_) => {
+            failed.with_approval_kind(deck_api::approval_kinds::SLOT_HELD_IDLE)
         }
         _ => failed,
     }
@@ -2296,6 +2303,23 @@ mod tests {
             api_error(ApiErrorKind::Upstream, "x (os error 13)").message,
             "x"
         );
+    }
+
+    /// Codex の枠が空いていないときは、画面が見分けられる名前を付ける。枠のない設定は、待っても直らないので付けない（#90）。
+    #[test]
+    fn a_missing_codex_slot_is_a_conflict_with_a_name() {
+        use deck_api::approval_kinds::{NO_SLOT, SLOT_HELD_IDLE};
+        let held = AgentError::SlotHeldIdle(vec![SessionId("s1".into()), SessionId("s2".into())]);
+        assert!(held.to_string().contains("（s1、s2）"));
+        for (error, name) in [
+            (AgentError::NoSlot, Some(NO_SLOT)),
+            (held, Some(SLOT_HELD_IDLE)),
+            (AgentError::CodexDisabled, None),
+        ] {
+            let failed = agent_error(error);
+            assert_eq!(failed.kind, ApiErrorKind::Conflict);
+            assert_eq!(failed.approval_kind.as_deref(), name);
+        }
     }
 
     /// 作業用のセッションは、新しく始めるときも再開・fork のときも、今 checkout されているブランチ
