@@ -6,7 +6,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{ProjectId, SessionId, Timestamp, TrackId};
+use crate::{AttentionId, ProjectId, SessionId, StartWait, Timestamp, TrackId};
 
 /// 見る口のパス。読み取りだけ。
 pub const DELEGATION_PATH: &str = "/v2/delegation";
@@ -79,6 +79,12 @@ pub enum ActBasis {
     DotEnqueue,
     /// 携帯の「使っていいよ」が ON。
     GoAhead,
+    /// おやすみモードの夜。待っている作業を始めるときだけ。
+    Overnight,
+    /// 利用者が、画面で自動の開始を付けた（待ちの一覧だけに出る）。
+    UserSet,
+    /// 利用者が、1件ずつ許可した（待ちの一覧だけに出る）。
+    UserApproved,
 }
 
 /// 行った結果。
@@ -113,11 +119,39 @@ pub struct Delegation {
     pub bot_paused: bool,
     /// 企画ごと（Deck の並び）。
     pub projects: Vec<ProjectDelegation>,
+    /// 始めるのを待っている作業。利用枠が切れて止まった作業の続きは含まない。
+    pub waits: Vec<WaitingStart>,
+    /// `waits` のうち、始めてよい許しがなくなったものの数。
+    pub waits_unpermitted: usize,
     /// 聞かずに行ったもの。新しい順に [`DELEGATED_ACTS_SHOWN`] 件まで。
     pub acts: Vec<DelegatedAct>,
     /// 記録を読めなかったわけ。読めれば省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acts_error: Option<String>,
+}
+
+/// 始めるのを待っている作業1件に、いまの決まりを当てたもの。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WaitingStart {
+    pub track: TrackId,
+    /// Track の題（秘密は伏せてある）。
+    pub title: String,
+    pub project: ProjectId,
+    /// 始める Issue（`owner/repo#番号`）。
+    pub issue: String,
+    /// 待ち始めた時刻と、待っているわけ。まだ見回りが見ていなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<StartWait>,
+    /// 番が来たら始めてよいとする決まり。始めないなら省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<ActBasis>,
+    /// 許しがなくなり、利用者の答えを待つか。`false` で `basis` もなければ、採用されるのを待っている。
+    pub unpermitted: bool,
+    /// 開いている、始めてよいかの判断待ち。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<AttentionId>,
 }
 
 /// 1つの企画の、いまの決まり。

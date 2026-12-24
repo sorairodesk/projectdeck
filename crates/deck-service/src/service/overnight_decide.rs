@@ -30,7 +30,7 @@ use deck_store::{CoordinatorRecord, StoredState};
 use super::cloud::answer_line::{By, refusal};
 use super::cloud::is_cloud_ask;
 use super::dot_writes::DotWrite;
-use super::{Service, is_dot_ask, is_dot_write, lock, restart_permission};
+use super::{Service, is_dot_ask, is_dot_write, lock, restart_permission, start_asks};
 
 /// おやすみモードで答えるときの再送の鍵の頭。判断待ちごとに1つ。
 const OVERNIGHT_KEY_PREFIX: &str = "deck-overnight:";
@@ -216,6 +216,11 @@ pub(super) fn undo_hint(item: &AttentionItem, state: &StoredState) -> Option<Str
             "再開したセッションは、いらなければ止めてください。止めても、それまでの作業はブランチに残ります。"
                 .into(),
         );
+    }
+    if start_asks::is_start_wait_ask(&item.id) {
+        let track = start_asks::track_of_ask(&item.id)?;
+        let mut tracks = state.tracks.iter();
+        return Some(undo_start(&tracks.find(|t| t.id == track)?.title));
     }
     if is_dot_ask(&item.id) {
         return Some(

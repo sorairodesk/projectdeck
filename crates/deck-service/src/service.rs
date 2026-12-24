@@ -169,6 +169,7 @@ mod sessions;
 mod settings;
 mod settle;
 mod stall_watch;
+mod start_asks;
 mod start_gate;
 mod start_log;
 mod start_queue;
@@ -2064,6 +2065,7 @@ fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), Ap
     measurement::check_measurement_answer(item, answer)?;
     release_candidate::check_release_answer(item, answer)?;
     track_attempts::check_attempt_answer(item, answer)?;
+    start_asks::check_start_wait_answer(item, answer)?;
     if matches!(answer, AttentionAnswer::Choice(_)) && attention_timeout::refuses_proceeding(item) {
         return Err(
             ApiError::new(ApiErrorKind::Invalid, ROLLBACK_NEEDED_MESSAGE)

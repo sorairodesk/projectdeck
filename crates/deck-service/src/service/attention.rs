@@ -126,6 +126,9 @@ impl Service {
         if !duplicate && super::harness::is_harness_unreadable_ask(id) {
             self.deliver_harness_answer(&item);
         }
+        if !duplicate && super::start_asks::is_start_wait_ask(id) {
+            self.deliver_start_wait_answer(runtime, &item)?;
+        }
         if !duplicate && super::overlap_watch::is_pair_ask(id) {
             self.deliver_overlap_answer(runtime, &item);
         }
