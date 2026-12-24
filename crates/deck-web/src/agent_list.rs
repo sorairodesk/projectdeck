@@ -243,7 +243,7 @@ fn is_asking(state: &StateSnapshot, session: &SessionId) -> bool {
 pub const FAILED_SHOWN_SECS: i64 = 86_400;
 
 /// 失敗して終わってから、まだ1日たっておらず、別のセッションも続けていないか。Deck が持つセッションだけ。
-fn just_failed(state: &StateSnapshot, session: &AgentSession, now: Timestamp) -> bool {
+pub(crate) fn just_failed(state: &StateSnapshot, session: &AgentSession, now: Timestamp) -> bool {
     session.state == SessionState::Failed
         && session.ownership.accepts_send()
         && session.observed.as_ref().is_some_and(|observed| {
@@ -1329,6 +1329,21 @@ mod tests {
         let row = row("p", SessionState::Unknown, Some(NOW - 60));
         let badge = |offline| row_view(&row, &side, offline, at(NOW), 0).badge;
         assert_eq!((badge(false), badge(true)), (PAUSED_LABEL, "未確認"));
+
+        // 判断待ちと失敗は、止めていても上に出す。
+        for side in [
+            Side {
+                asking: true,
+                ..side.clone()
+            },
+            Side {
+                failed: true,
+                ..side
+            },
+        ] {
+            let group = group_of(AgentSectionKind::NeedsAction, SessionState::Failed, &side);
+            assert_eq!(group, Group::Waiting);
+        }
 
         // 続きが動き出したら、返事が来るまで印が残っていても、動いているものとして出す。
         state.sessions[0].state = SessionState::Working;

@@ -1157,6 +1157,8 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
     };
     let mut work = None;
     let mut chat = None;
+    let mut paused = None;
+    let mut failed = false;
     for binding in &snapshot.bindings {
         let bound = match &binding.target {
             BindingTarget::Track(id) => *id == card.track.id,
@@ -1179,14 +1181,24 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
             Some(SessionRole::Coordinator) => continue,
         };
         let observed = session.observed.as_ref().map(|o| o.at);
+        if session.role != Some(SessionRole::Chat) {
+            if chat::paused_since(session).is_some() {
+                paused = Some((observed, &session.id, session));
+            }
+            failed |= crate::agent_list::just_failed(snapshot, session, now);
+        }
         if latest.is_none_or(|(at, _, _)| at < observed) {
             *latest = Some((observed, &session.id, session));
         }
     }
+    // 更新のために止めた作業は、Deck が続きを頼む相手なので、前に終わった作業より先に選ぶ（止めたあとは観測の時刻が
+    // なくなり、新しさでは選べない）。ほかの作業が動いているか、だれも続けていない失敗があれば、そちらを出す。
+    let paused = paused.filter(|_| !failed && !card.activity.is_some_and(SessionState::in_turn));
+    let work = paused.or(work);
+    let paused = paused.and_then(|(_, _, session)| chat::paused_since(session));
     let restart = work.and_then(|(_, _, session)| {
         crate::agent_list::shown_restart(session, &snapshot.said, now).cloned()
     });
-    let paused = work.and_then(|(_, _, session)| chat::paused_since(session));
     let steps = work
         .and_then(|(_, id, _)| crate::steps::of(snapshot, id))
         .filter(|steps| shows_steps(card.track.column, steps))
@@ -1282,14 +1294,9 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
     let as_of = if live { now } else { snapshot.generated_at };
     let agent = card.agent_badge(as_of, now);
     let sessions = card_sessions(snapshot, card, now);
-    // 作業のセッションを更新のために止めているなら、「中断」や「未確認」のかわりにそう出す。人を待っているものと、
-    // ほかのセッションが動いているものは、そちらを出す。
+    // 作業のセッションを更新のために止めているなら、「中断」や「未確認」のかわりにそう出す。人を待っていれば、そちらを出す。
     let paused = sessions.paused.filter(|_| {
-        card.open_attention == 0
-            && !card
-                .activity
-                .is_some_and(|a| a.in_turn() || a == SessionState::Failed)
-            && Freshness::Fresh.for_display(as_of, now).is_fresh()
+        card.open_attention == 0 && Freshness::Fresh.for_display(as_of, now).is_fresh()
     });
     BoardCard {
         id: card.track.id.0.clone(),
@@ -3295,20 +3302,53 @@ mod tests {
             target: BindingTarget::Track(TrackId("t".into())),
             session: SessionId("w".into()),
         }];
-        let shown = |state: &StateSnapshot| {
-            let card = board_cards(state, "p", Column::InProgress, at(), true).remove(0);
-            (
-                card.agent == chat::PAUSED_LABEL,
-                card.pulse.unwrap().paused_at,
-            )
+        let shown_at = |state: &StateSnapshot, now: Timestamp, live: bool| {
+            let card = board_cards(state, "p", Column::InProgress, now, live).remove(0);
+            let paused = card.pulse.unwrap().paused_at.is_some();
+            assert_eq!(paused, card.agent == chat::PAUSED_LABEL);
+            assert!(!paused || card.tone == "ses-idle");
+            (paused, card.sessions.work.unwrap())
         };
-        assert_eq!(shown(&state), (true, Some(at())));
+        let shown = |state: &StateSnapshot| shown_at(state, at(), true);
+        let href = |id: &str| route::session_href(&SessionId(id.into()));
+        assert_eq!(shown(&state), (true, href("w")));
+        // つながっていなければ、応答が古くなったところで未確認に戻す。
+        let later = Timestamp::from_unix_secs(at().unix_secs() + 3600).unwrap();
+        assert!(shown_at(&state, later, true).0);
+        assert!(!shown_at(&state, later, false).0);
         state.tracks[0].open_attention = 1;
-        assert_eq!(shown(&state), (false, None));
+        assert!(!shown(&state).0);
         state.tracks[0].open_attention = 0;
+
+        // 更新のあとは観測の時刻がない。前に終わった作業が同じ Track にあっても、止めた作業のほうを出す。
+        state.sessions[0].state = SessionState::Unknown;
+        state.sessions[0].observed = None;
+        let mut old = session("old", Some(SessionRole::Work));
+        old.state = SessionState::Done;
+        old.observed = Some(deck_api::SessionObservation {
+            at: at(),
+            source: deck_api::ObservationSource::StreamJson,
+        });
+        state.sessions.push(old);
+        let mut bound = state.bindings[0].clone();
+        bound.session = SessionId("old".into());
+        state.bindings.push(bound);
+        state.tracks[0].activity = Some(SessionState::Done);
+        assert_eq!(shown(&state), (true, href("w")));
+
+        // ほかの作業が動いているか、だれも続けていない失敗があれば、そちらを出す。
         state.tracks[0].activity = Some(SessionState::Working);
-        state.sessions[0].state = SessionState::Working;
-        assert_eq!(shown(&state), (false, None));
+        assert_eq!(shown(&state), (false, href("old")));
+        state.tracks[0].activity = Some(SessionState::Failed);
+        state.sessions[1].state = SessionState::Failed;
+        state.sessions[1].ownership =
+            serde_json::from_value(serde_json::json!({ "kind": "owned", "data": { "pid": 1 } }))
+                .unwrap();
+        assert_eq!(shown(&state), (false, href("old")));
+        // 失敗のあとに始めた作業なら、引き継いでいる。
+        state.sessions[0].started_at =
+            Some(Timestamp::from_unix_secs(at().unix_secs() + 60).unwrap());
+        assert_eq!(shown(&state), (true, href("w")));
     }
 
     /// 再起動のあとの扱い（#491）は、カードが開く作業のセッションの分を、1日以内で、そのあと

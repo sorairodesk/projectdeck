@@ -187,7 +187,7 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
             <Sections snapshot=snapshot sections=shown />
             <SlowCallsView snapshot=snapshot />
             <p class="weak">
-                "5分以上観測がなければ「未確認」です。未確認の行には、いつから観測がないかを出します。止まったのか、観測できていないだけなのかは、会話を開いて確かめてください。"
+                "5分以上観測がなければ「未確認」です（更新のため一時停止中のものを除く）。未確認の行には、いつから観測がないかを出します。止まったのか、観測できていないだけなのかは、会話を開いて確かめてください。"
             </p>
         </div>
     }

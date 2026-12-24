@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use deck_api::{
     AttentionId, BindingTarget, ContentBlock, ConversationMessage, MergeQueueEntryId,
-    MergeQueueState, MessageRole, SessionId, StateSnapshot, TrackId,
+    MergeQueueState, MessageRole, SessionId, SessionState, StateSnapshot, TrackId,
 };
 use serde_json::Value;
 
@@ -348,17 +348,23 @@ pub fn card(written: &Written, snapshot: &StateSnapshot) -> BotCard {
                     _ => None,
                 });
             let state = session.map(|s| s.state);
+            let paused = session.is_some_and(|s| chat::paused_since(s).is_some());
             BotCard {
                 kind: Kind::Session.label(),
                 title: linked
                     .or_else(|| session.and_then(|s| s.name.clone()))
                     .unwrap_or_else(|| "作業セッション".into()),
-                status: match session {
-                    Some(session) if chat::paused_since(session).is_some() => chat::PAUSED_LABEL,
-                    _ => state.map_or("状態を取れない", chat::state_label),
+                status: if paused {
+                    chat::PAUSED_LABEL
+                } else {
+                    state.map_or("状態を取れない", chat::state_label)
                 }
                 .to_owned(),
-                tone: session_class(state),
+                tone: session_class(if paused {
+                    Some(SessionState::Interrupted)
+                } else {
+                    state
+                }),
                 pending: false,
                 link: Some(Link {
                     href: route::session_href(id),
@@ -692,6 +698,26 @@ mod tests {
             &snapshot,
         );
         assert_eq!(session.status, "状態を取れない");
+        // 更新のために止めた作業は、観測がなくなってもそう出す。
+        let mut paused = snapshot.clone();
+        paused.sessions = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "s", "provider": "claude_code", "state": "unknown", "freshness": "stale",
+                "ownership": {"kind": "owned", "data": {"pid": 1}}, "host": "h",
+            }))
+            .unwrap(),
+        ];
+        paused.sessions[0].paused_for_update = Some(at());
+        let shown = card(
+            &Written::Session {
+                id: SessionId("s".into()),
+            },
+            &paused,
+        );
+        assert_eq!(
+            (shown.status.as_str(), shown.tone),
+            (chat::PAUSED_LABEL, "ses-idle")
+        );
         assert_eq!(
             session.link.map(|l| l.href),
             Some("#/sessions/s".to_owned())

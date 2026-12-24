@@ -6,15 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use deck_api::{
     AgentSession, AttentionItem, BindingRequest, BindingTarget, BlockId, ChannelRef, ContentBlock,
-    ConversationMessage, Detail, Freshness, IdempotencyKey, MessageRef, MessageRole, OmitReason,
-    ProjectId, SessionId, SessionRole, SessionState, StartSessionRequest, ThreadAnchor, Timestamp,
-    Truncation, WorkBinding, WorkRef,
+    ConversationMessage, Detail, IdempotencyKey, MessageRef, MessageRole, OmitReason, ProjectId,
+    SessionId, SessionRole, SessionState, StartSessionRequest, ThreadAnchor, Timestamp, Truncation,
+    WorkBinding, WorkRef,
 };
 use leptos::prelude::*;
 
 use crate::agent_list;
 use crate::attach;
-use crate::base::DataMode;
+use crate::base::{Connection, DataMode};
 use crate::chat::{self, PAGE_LIMIT};
 use crate::client;
 use crate::day_break::Dated;
@@ -228,6 +228,8 @@ fn scroll_top_to(pane: Option<PaneScroll>, top: f64) {
 struct Info {
     session: AgentSession,
     generated_at: Timestamp,
+    /// サービスとつながっているか。
+    online: bool,
 }
 
 impl Info {
@@ -247,15 +249,14 @@ impl Info {
         }
     }
 
-    /// Deck の更新のために一時停止した時刻。止めたことはサービスの記録で分かっているので、観測が古くなっても
-    /// 出す。応答そのものが古ければ出さない。
+    /// Deck の更新のために一時停止した時刻（[`chat::paused_shown`]）。
     fn paused_since(&self) -> Option<Timestamp> {
-        chat::paused_since(&self.session).filter(|_| {
-            Freshness::Fresh
-                .for_display(self.generated_at, now())
-                .is_fresh()
-        })
+        chat::paused_shown(&self.session, self.generated_at, now(), self.online)
     }
+}
+
+fn is_online(shared: Shared) -> bool {
+    shared.connection.with(|c| matches!(c, Connection::Online))
 }
 
 #[component]
@@ -285,6 +286,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     // 起動に使った AI の構成（一覧の状態には入らないので、1件を取ったときの値）。
     let agent_configs = RwSignal::new(None::<String>);
     let info = memo(move |_| {
+        let online = is_online(shared);
         let listed = shared.snapshot.with(|s| {
             let s = s.as_ref()?;
             let session = s
@@ -294,9 +296,10 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
             Some(Info {
                 session: session.clone(),
                 generated_at: s.generated_at,
+                online,
             })
         });
-        listed.or_else(|| fetched.get())
+        listed.or_else(|| fetched.get().map(|info| Info { online, ..info }))
     });
     // 変更を出せるのは、Deck が持つ作業用のセッション（worktree がある）だけ。
     let can_diff = memo(move |_| {
@@ -421,6 +424,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 fetched.try_set(Some(Info {
                     session: response.session,
                     generated_at: response.generated_at,
+                    online: true,
                 }));
             }
             Err(error) => {
@@ -1494,7 +1498,13 @@ fn SessionComposer(
             shared=shared
             owner=Signal::derive(move || Some(QueueOwner::Session(id.get_value())))
             reload=reload
-            stuck=Signal::derive(move || ended() || state.get() == Some(SessionState::Unknown))
+            stuck=Signal::derive(move || {
+                // 更新のために止めた会話へは、更新が済んだら続きと一緒に渡す。
+                let paused = info.with(|i| {
+                    i.as_ref().is_some_and(|i| chat::paused_since(&i.session).is_some())
+                });
+                !paused && (ended() || state.get() == Some(SessionState::Unknown))
+            })
         />
         <ReviewPending
             review=review
@@ -1557,6 +1567,7 @@ fn SessionComposer(
 pub fn WorkSessions(shared: Shared, work: WorkRef) -> impl IntoView {
     let work = StoredValue::new(work);
     let sessions = memo(move |_| {
+        let online = is_online(shared);
         shared.snapshot.with(|s| {
             s.as_ref().map_or_else(Vec::new, |s| {
                 work.with_value(|work| chat::work_sessions(s, work))
@@ -1564,6 +1575,7 @@ pub fn WorkSessions(shared: Shared, work: WorkRef) -> impl IntoView {
                     .map(|session| Info {
                         session: session.clone(),
                         generated_at: s.generated_at,
+                        online,
                     })
                     .collect::<Vec<_>>()
             })
