@@ -4983,7 +4983,9 @@ async fn the_check_of_an_issue_fetched_later_than_its_pr_is_still_sent_once() {
 
 /// 落ちた検査を読んでいる間に、1回だけ割り込む偽物。割り込みが終わるか、1秒たつまで待つ。
 #[derive(Clone, Default)]
-struct InterruptedChecks(Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>);
+struct InterruptedChecks(Arc<Mutex<Option<Interrupt>>>);
+
+type Interrupt = Box<dyn FnOnce() + Send>;
 
 impl deck_service::FailedChecks for InterruptedChecks {
     fn failed_checks(&self, _: &RepoRef, _: &str) -> Result<deck_service::CheckResults, String> {
