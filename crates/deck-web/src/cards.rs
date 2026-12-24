@@ -2015,6 +2015,7 @@ mod tests {
             entry: None,
             message: Some("説明".into()),
             text_print: None,
+            basis: None,
             started_at: at(),
             updated_at: Timestamp::from_unix_secs(secs).unwrap(),
         }

@@ -37,7 +37,7 @@ use deck_agent::{
     AgentError, KIND_NEEDS_REPRO, MAX_REVIEW_DIFF_CHARS, PrReviewRequest, PrReviewer, PrVerdict,
     escaped_review_len,
 };
-use deck_api::{PrReview, PrReviewId, PrReviewState};
+use deck_api::{PrReview, PrReviewId, PrReviewState, ReviewBasis, ReviewSource};
 use deck_sources::{MergeQueueGitHub, QueuePr};
 
 use super::super::bot_control::Tracked;
@@ -234,11 +234,12 @@ impl SecondReview {
     fn look(&self, request: &PrReviewRequest, first: PrVerdict, who: String) -> Looked {
         let name = self.reviewer.name();
         let mut findings = vec![(who.clone(), first.clone())];
+        let mut reviewers = vec![who.clone()];
         let noted = |text: String| PrVerdict {
             reason: format!("{}\n\n{text}", first.reason),
             ..first.clone()
         };
-        let verdict = match self.reviewer.review(request) {
+        let verdict = match self.reviewer.review(request).and_then(with_reason) {
             Ok(mut second) => {
                 // 2人目の理由はモデルが PR を読んで書くので、記録の文を切る印を含めない。
                 second.reason = unmark(&second.reason);
@@ -259,7 +260,7 @@ impl SecondReview {
                             test_ideas: first.test_ideas,
                             kind: second.kind,
                         },
-                        who: name,
+                        reviewers: vec![name, who],
                         findings,
                     };
                 }
@@ -268,6 +269,7 @@ impl SecondReview {
                     (false, Some(kind)) => format!("差し戻し相当（{kind}）。merge は止めない"),
                     (false, None) => "差し戻し相当。merge は止めない".to_string(),
                 };
+                reviewers.push(name.clone());
                 noted(format!(
                     "{SECOND_FINDINGS}{name}：{what}\n{}",
                     second.reason
@@ -285,7 +287,7 @@ impl SecondReview {
         };
         Looked {
             verdict,
-            who,
+            reviewers,
             findings,
         }
     }
@@ -302,10 +304,28 @@ fn unmark(text: &str) -> String {
         .replace(SECOND_FINDINGS, "[別の目の指摘]")
 }
 
+/// 理由が空の判断は、判断として扱わない（#302）。読めなかったのと同じく、読み直す。
+fn with_reason(verdict: PrVerdict) -> Result<PrVerdict, AgentError> {
+    match verdict.reason.trim().is_empty() {
+        true => Err(AgentError::Review("判断に理由がない".into())),
+        false => Ok(verdict),
+    }
+}
+
+/// 理由のない判断の記録か（前の版のもの）。理由がなければ次の一手を決められないので、読み直す。
+fn without_reason(review: &PrReview) -> bool {
+    let judged = matches!(
+        review.state,
+        PrReviewState::Declined | PrReviewState::Judging | PrReviewState::Held
+    );
+    judged && review.review.as_deref().is_none_or(|r| r.trim().is_empty())
+}
+
 /// 2人目と合わせた結果。
 struct Looked {
     verdict: PrVerdict,
-    who: String,
+    /// 読んだ担当。先頭が、判断を決めた担当。
+    reviewers: Vec<String>,
     /// 当たり外れの記録に残す（担当, 判断）。
     findings: Vec<(String, PrVerdict)>,
 }
@@ -321,8 +341,10 @@ struct Outcome {
     inherited: Option<String>,
     /// 変えたファイルとテストの対応表（[`super::test_map`]）。作らなかったときは `None`。
     tests: Option<String>,
-    /// レビュー担当（モデルと指示の版、足した AI の構成）。担当を呼んだときだけ（#249）。
-    reviewer: Option<String>,
+    /// 読んだ担当（モデルと指示の版、足した AI の構成）。先頭が、判断を決めた担当。担当を呼ばなければ空（#249）。
+    reviewers: Vec<String>,
+    /// 当たった決まった検査の名前。AI を呼ばずに差し戻したときだけ。
+    check: Option<&'static str>,
     /// 差分の変えた行だけの指紋（[`super::prechecks::diff_print`]）。差分を読めたときだけ（#249）。
     diff: Option<String>,
     /// 当たり外れの記録に残す判断（担当, 判断）の並び。`None` なら（`reviewer`, `verdict`）を残す。
@@ -405,42 +427,31 @@ fn run_review(
     (guide_files, who): (Vec<std::path::PathBuf>, String),
     issues: Vec<u32>,
 ) -> Result<Outcome, String> {
+    let fork = || Outcome {
+        verdict: PrVerdict {
+            pass: false,
+            reason: FORK_REASON.into(),
+            test_ideas: None,
+            kind: None,
+        },
+        print: None,
+        inherited: None,
+        tests: None,
+        reviewers: Vec::new(),
+        check: Some("fork からの PR"),
+        diff: None,
+        findings: None,
+    };
     if pr.from_fork {
         // 公開のリポジトリでは誰でも fork から PR を出せる。本文や差分に指示を書いて自動の merge まで
         // 進められないよう、GitHub も AI も読まずに止める（読み直した head でも下でもう一度確かめる）。
-        return Ok(Outcome {
-            verdict: PrVerdict {
-                pass: false,
-                reason: FORK_REASON.into(),
-                test_ideas: None,
-                kind: None,
-            },
-            print: None,
-            inherited: None,
-            tests: None,
-            reviewer: None,
-            diff: None,
-            findings: None,
-        });
+        return Ok(fork());
     }
     let material = github
         .review_material(repo, pr.number, &pr.head_sha)
         .map_err(|error| error.to_string())?;
     if material.from_fork {
-        return Ok(Outcome {
-            verdict: PrVerdict {
-                pass: false,
-                reason: FORK_REASON.into(),
-                test_ideas: None,
-                kind: None,
-            },
-            print: None,
-            inherited: None,
-            tests: None,
-            reviewer: None,
-            diff: None,
-            findings: None,
-        });
+        return Ok(fork());
     }
     // 差分を読めたら、変えたファイルとテストの対応表を作る（判断には使わず、記録に足すだけ。#251）。
     let tests = material
@@ -448,49 +459,46 @@ fn run_review(
         .as_deref()
         .and_then(|diff| super::test_map::table(github, repo, &pr.head_sha, diff));
     let diff_print = material.diff.as_deref().map(super::prechecks::diff_print);
-    let done = |pass: bool, reason: String, (print, inherited): (Option<u64>, Option<String>)| {
+    let outcome = |pass: bool, reason: String| Outcome {
+        verdict: PrVerdict {
+            pass,
+            reason,
+            test_ideas: None,
+            kind: None,
+        },
+        print: None,
+        inherited: None,
+        tests: tests.clone(),
+        reviewers: Vec::new(),
+        check: None,
+        diff: diff_print.clone(),
+        findings: None,
+    };
+    let declined = |check: &'static str, reason: String| {
         Ok(Outcome {
-            verdict: PrVerdict {
-                pass,
-                reason,
-                test_ideas: None,
-                kind: None,
-            },
-            print,
-            inherited,
-            tests: tests.clone(),
-            reviewer: None,
-            diff: diff_print.clone(),
-            findings: None,
+            check: Some(check),
+            ..outcome(false, reason)
         })
     };
-    let too_large =
-        |what: String| format!("{what}ので、読まずに止めた。人が見てキューに入れてください");
+    let too_large = |what: String| {
+        let reason = format!("{what}ので、読まずに止めた。人が見てキューに入れてください");
+        declined("差分の大きさ", reason)
+    };
     let diff = match material.diff {
-        None => {
-            return done(
-                false,
-                too_large("差分が GitHub の出せる大きさを超えている".into()),
-                (None, None),
-            );
-        }
+        None => return too_large("差分が GitHub の出せる大きさを超えている".into()),
         Some(diff) if escaped_review_len(&diff) > MAX_REVIEW_DIFF_CHARS => {
             let size = escaped_review_len(&diff);
-            return done(
-                false,
-                too_large(format!("差分が大きすぎる（{size} 文字）")),
-                (None, None),
-            );
+            return too_large(format!("差分が大きすぎる（{size} 文字）"));
         }
         Some(diff) => diff,
     };
     if let Some(reason) = super::prechecks::decline_reason(&pr.title, &material.body, &diff) {
-        return done(false, reason, (None, None));
+        return declined("書きかけの印と秘密の形", reason);
     }
     // 作業の Issue に書いた完了の条件の結果が本文にそろっていなければ、AI を呼ばずに差し戻す（#146）。
     let checks = super::done_checks::of_issues(github, repo, &issues);
     if let Some(reason) = super::done_checks::decline_reason(&checks, &material.body) {
-        return done(false, reason, (None, None));
+        return declined("Issue の完了の条件", reason);
     }
     let print = super::prechecks::change_print(&pr.title, &material.body, &diff);
     if let Some((_, read)) = passed.filter(|(before, _)| *before == print) {
@@ -499,7 +507,11 @@ fn run_review(
              読み直さずに前のレビューを引き継いだ（レビュー担当が読んだ head は {}）",
             read.get(..12).unwrap_or(&read)
         );
-        return done(true, reason, (Some(print), Some(read)));
+        return Ok(Outcome {
+            print: Some(print),
+            inherited: Some(read),
+            ..outcome(true, reason)
+        });
     }
     let request = PrReviewRequest {
         repo: format!("{}/{}", repo.owner, repo.name),
@@ -513,21 +525,29 @@ fn run_review(
     };
     let verdict = reviewer
         .review(&request)
+        .and_then(with_reason)
         .map_err(|error| error.to_string())?;
     // 1人目が通したら、決めた区画かファイルに触る PR だけを2人目にも読ませる（#685）。
-    let (verdict, who, findings) = match second {
+    let (mut verdict, reviewers, mut findings) = match second {
         Some(second) if verdict.pass && second.wanted(github, repo, base, &request.diff) => {
             let looked = second.look(&request, verdict, who);
-            (looked.verdict, looked.who, Some(looked.findings))
+            (looked.verdict, looked.reviewers, Some(looked.findings))
         }
-        _ => (verdict, who, None),
+        _ => (verdict, vec![who], None),
     };
+    // 理由は AI が PR を読んで書くので、記録と知らせに出す前に、秘密の形を伏せる。
+    let judged = findings.iter_mut().flatten().map(|(_, verdict)| verdict);
+    for verdict in judged.chain([&mut verdict]) {
+        verdict.reason = crate::redact::redacted(&verdict.reason);
+        verdict.test_ideas = verdict.test_ideas.as_deref().map(crate::redact::redacted);
+    }
     Ok(Outcome {
         verdict,
         print: Some(print),
         inherited: None,
         tests,
-        reviewer: Some(who),
+        reviewers,
+        check: None,
         diff: diff_print,
         findings,
     })
@@ -959,7 +979,7 @@ impl Service {
             // 差し戻したあとに題か本文だけを直した PR は、同じ head でも読み直す（#786）。
             let reread = current
                 .as_ref()
-                .is_some_and(|r| super::reread::wanted(r, pr));
+                .is_some_and(|r| super::reread::wanted(r, pr) || without_reason(r));
             match current.filter(|_| !reread) {
                 None if queued_before => {}
                 None => {
@@ -992,6 +1012,7 @@ impl Service {
                             entry: None,
                             message: Some("独立したレビュー担当が読んでいる".into()),
                             text_print: Some(super::reread::text_print(pr)),
+                            basis: None,
                             started_at: now,
                             updated_at: now,
                         };
@@ -1088,6 +1109,7 @@ impl Service {
                         pr.number
                     );
                     review.updated_at = now;
+                    let error = crate::redact::redacted(&error);
                     review.message = Some(format!(
                         "レビューできなかったので、少しして読み直す（{}）",
                         error.chars().take(200).collect::<String>()
@@ -1101,11 +1123,27 @@ impl Service {
                         print,
                         inherited,
                         tests,
-                        reviewer,
+                        reviewers,
+                        check,
                         diff,
                         findings,
                     } = *outcome;
+                    let reviewer = reviewers.first().cloned();
                     self.bot_boundary("result_taken");
+                    let basis = self.basis_of(&review, reviewers, check, inherited.as_deref())?;
+                    eprintln!(
+                        "deck-service: マージキュー {repo} の #{}（{}）のレビュー {}: {}。根拠: {}",
+                        pr.number,
+                        pr.head_sha.get(..12).unwrap_or(&pr.head_sha),
+                        review.id,
+                        if verdict.pass {
+                            "通した"
+                        } else {
+                            "差し戻し"
+                        },
+                        basis.evidence
+                    );
+                    review.basis = Some(basis);
                     review.updated_at = now;
                     // 指摘ごとの当たり外れを残す（#249）。2人目も読んだときは担当ごとに（#685）。
                     let judged: Vec<(Option<String>, PrVerdict)> = match findings {
@@ -1178,6 +1216,50 @@ impl Service {
         }
         let judging = matches!(review.state, PrReviewState::Judging | PrReviewState::Held);
         Ok(judging.then_some(review))
+    }
+
+    /// 判断の出どころ。引き継いだ判断は、前に読んだ記録を指す。
+    fn basis_of(
+        &self,
+        review: &PrReview,
+        reviewers: Vec<String>,
+        check: Option<&'static str>,
+        inherited: Option<&str>,
+    ) -> Result<ReviewBasis, StoreError> {
+        if let Some(name) = check {
+            return Ok(ReviewBasis {
+                source: ReviewSource::Check,
+                reviewers,
+                evidence: format!("決まった検査：{name}"),
+            });
+        }
+        let line = |id: &PrReviewId| {
+            let file = super::review_findings::REVIEW_FINDINGS_FILE;
+            format!("{file} の review {id}")
+        };
+        let Some(head) = inherited else {
+            return Ok(ReviewBasis {
+                source: ReviewSource::Ai,
+                reviewers,
+                evidence: line(&review.id),
+            });
+        };
+        let mut records = self.review_records()?.into_iter().rev();
+        let read = records.find(|r| {
+            let ai = |b: &ReviewBasis| b.source == ReviewSource::Ai;
+            let passed = r.state != PrReviewState::Declined && r.review.is_some();
+            r.pr == review.pr && r.head_sha == head && passed && r.basis.as_ref().is_none_or(ai)
+        });
+        Ok(ReviewBasis {
+            source: ReviewSource::Inherited,
+            evidence: match &read {
+                Some(read) => line(&read.id),
+                None => format!("head {head} のレビュー（記録は残っていない）"),
+            },
+            reviewers: read
+                .and_then(|r| r.basis)
+                .map_or(reviewers, |basis| basis.reviewers),
+        })
     }
 
     /// レビューを通した件を、決まりで判断してキューに入れる。停止中と保護中は何もしない（再開後に、その回に
@@ -1357,6 +1439,7 @@ mod tests {
             entry: None,
             message: None,
             text_print: None,
+            basis: None,
             started_at: time,
             updated_at: time,
         }

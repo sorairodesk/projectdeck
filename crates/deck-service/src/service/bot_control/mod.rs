@@ -5,6 +5,8 @@
 //! - [`ledger`]：外部発行台帳・別承認・grant・閲覧委任の型。
 //! - [`ports`]：GitHub・ホストへの口（配線がなければ失敗する既定つき）。
 //! - [`boots`]：Service の起動の記録と、前の Service の実行が残っていないかの判定。
+//! - [`close`]：結果の分からない書き込みを、所有者が確かめて閉じる口。
+//! - [`keep`]：終わった台帳の行を消す条件。
 //! - [`floor`]：この版の表を知らない版に、保存先を開かせてはいけない間の決まり。
 //! - [`ops`]：`Service` への組み込み（読み込み・フェンス・コマンド・停止の進行）。
 //! - [`gate`]：起動・送信の門と、ロックを取らずに読める局面・保護範囲の写し。
@@ -17,10 +19,12 @@
 //! deck-agent 全体・Deck サービス・登録済み実行役・外部エージェント・独立した読み取りは止めない。
 
 mod boots;
+mod close;
 mod floor;
 pub(crate) mod gate;
 pub(crate) mod ideas;
 mod issuance;
+mod keep;
 pub(crate) mod ledger;
 pub(crate) mod machine;
 mod ops;

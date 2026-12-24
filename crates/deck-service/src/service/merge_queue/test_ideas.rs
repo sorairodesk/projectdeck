@@ -39,7 +39,8 @@ pub(crate) const SECTION: &str = "［テストの案］";
 /// 判断待ちの ID の頭。
 const PREFIX: &str = "test-ideas:";
 
-/// 「もう1度作る／やめる」の判断待ちの ID の頭。後ろに、結果の分からない作成の操作の番号が付く。
+/// 「もう1度作る／やめる」の判断待ちの ID の頭。後ろに、結果の分からない作成の操作の番号と、所有者が閉じて
+/// 作り直していればその回数が付く（[`again_id`]）。
 const AGAIN_PREFIX: &str = "test-ideas-again:";
 
 /// 選択肢。0 番を選んだら Track にする。
@@ -445,11 +446,16 @@ impl Service {
         }
         let rows = IdeaRow::all(inner.store.as_ref())?;
         for id in open {
-            let operation = &id.0[AGAIN_PREFIX.len()..];
-            if still_unknown(inner.store.as_ref(), &rows, operation)? {
+            let asked = asked_about(&id.0);
+            if still_unknown(inner.store.as_ref(), &rows, asked)? {
                 continue;
             }
-            let why = "作った Issue が見つかったか、採用が終わったので、作り直さない";
+            // 所有者が「届いていない」と確かめて閉じたら、聞かずに作り直す（次の回）。
+            let again = answered_by_owner(inner.store.as_ref(), &rows, asked)?;
+            let why = match again {
+                true => "所有者が、前の作成は届いていないと確かめたので、聞かずに作り直す",
+                false => "作った Issue が見つかったか、採用が終わったので、作り直さない",
+            };
             self.record(&mut inner, now, unneeded(&id, why, now))?;
         }
         Ok(())
@@ -557,6 +563,11 @@ impl Service {
                     None => return Ok(None),
                 }
             }
+            // 所有者が「届いていない」と閉じた。その前に「やめる」と答えていたら、作り直さない。
+            Some(sent) if self.declined_to_create_again(sent).map_err(text)? => {
+                self.bot_idea_abandon(&row.id).map_err(text)?;
+                return Ok(None);
+            }
             // この要求ではまだ届いていない。前の版が作った Issue が PR ごとの目印で見つかれば、それを使う。
             _ if request == row.id => {
                 let since =
@@ -599,6 +610,19 @@ impl Service {
         }
     }
 
+    /// 所有者が閉じた送信について、前に「やめる」と答えているか。停止中の答えは、再開するまで処理していない。
+    fn declined_to_create_again(&self, sent: &IssuanceRow) -> Result<bool, StoreError> {
+        let inner = lock(&self.inner);
+        for closed in 0..sent.closed_by_owner() {
+            let id = again_id(&sent.operation_id, closed);
+            let asked = attention_of(inner.store.as_ref(), &id.0)?;
+            if asked.is_some_and(|a| a.status == AttentionStatus::Answered && !chose_first(&a)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// 結果の分からない作成（`sent`）を、もう1度作るかを聞く。「もう1度作る」と答えていれば、新しい要求の
     /// 番号（その判断待ちの ID）を返す。
     fn ask_to_create_again(
@@ -609,7 +633,7 @@ impl Service {
         number: u32,
     ) -> Result<Option<String>, String> {
         let text = |e: StoreError| e.to_string();
-        let id = AttentionId(format!("{AGAIN_PREFIX}{}", sent.operation_id));
+        let id = again_id(&sent.operation_id, sent.closed_by_owner());
         let now = self.clock.now();
         let answered = attention_of(lock(&self.inner).store.as_ref(), &id.0).map_err(text)?;
         if let Some(item) = answered {
@@ -641,21 +665,62 @@ impl Service {
         self.bot_open_attention(
             target,
             question(id, ask, AGAIN_OPTIONS, work, now),
-            |store| still_unknown(store, &IdeaRow::all(store)?, &sent.operation_id),
+            |store| {
+                let asked = (sent.operation_id.as_str(), sent.closed_by_owner());
+                still_unknown(store, &IdeaRow::all(store)?, asked)
+            },
         )
         .map_err(text)?;
         Ok(None)
     }
 }
 
-/// 作成の操作 `operation` の結果がまだ分からず、その採用の番号も決まっていないか。
+/// 「もう1度作る／やめる」の判断待ちの ID。所有者が閉じて作り直した分（`closed` 回目のあと）は、別の判断待ちに
+/// する。前の回の答えや、聞かずに閉じたことを、次の送信に当てはめない。
+fn again_id(operation: &str, closed: usize) -> AttentionId {
+    AttentionId(match closed {
+        0 => format!("{AGAIN_PREFIX}{operation}"),
+        n => format!("{AGAIN_PREFIX}{operation}:{n}"),
+    })
+}
+
+/// [`again_id`] の逆。
+fn asked_about(id: &str) -> (&str, usize) {
+    let asked = id.strip_prefix(AGAIN_PREFIX).unwrap_or(id);
+    let numbered = asked
+        .rsplit_once(':')
+        .and_then(|(operation, n)| Some((operation, n.parse().ok()?)));
+    numbered.unwrap_or((asked, 0))
+}
+
+/// 聞いた送信（操作と、所有者が閉じた回数）の結果がまだ分からず、その採用の番号も決まっていないか。
 fn still_unknown(
     store: &dyn DeckStore,
     rows: &[IdeaRow],
-    operation: &str,
+    (operation, closed): (&str, usize),
 ) -> Result<bool, StoreError> {
+    Ok(wanted(store, rows, operation)?.is_some_and(|sent| {
+        sent.state == IssuanceState::Unresolved && sent.closed_by_owner() == closed
+    }))
+}
+
+/// 聞いた送信を所有者が「届いていない」と閉じ、採用がまだ続いているか。
+fn answered_by_owner(
+    store: &dyn DeckStore,
+    rows: &[IdeaRow],
+    (operation, closed): (&str, usize),
+) -> Result<bool, StoreError> {
+    Ok(wanted(store, rows, operation)?.is_some_and(|sent| sent.closed_by_owner() > closed))
+}
+
+/// 作成の操作 `operation` の行。その採用がまだ続いていて、番号も決まっていないときだけ。
+fn wanted(
+    store: &dyn DeckStore,
+    rows: &[IdeaRow],
+    operation: &str,
+) -> Result<Option<IssuanceRow>, StoreError> {
     let Some(body) = store.bot_doc(BotTable::Issuance, operation)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let sent: IssuanceRow = serde_json::from_str(&body)
         .map_err(|e| StoreError::Io(format!("台帳の行を読めない: {e}")))?;
@@ -664,7 +729,7 @@ fn still_unknown(
             && row.issue.is_none()
             && sent.request.as_deref().is_some_and(|r| row.owns(r))
     });
-    Ok(adopting && sent.state == IssuanceState::Unresolved)
+    Ok(adopting.then_some(sent))
 }
 
 #[cfg(test)]

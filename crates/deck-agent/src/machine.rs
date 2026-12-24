@@ -58,6 +58,20 @@ enum Owner {
     Cli,
 }
 
+/// いちばん外側で受けている（最後に受けた）LLM の応答のトークン数（#825）。
+///
+/// `assistant` の行の `usage` は応答の始まりの値で、終わりの値は `stream_event` の `message_delta` にだけ
+/// 来る。サブエージェントの応答は `stream_event` が出ないので、ここには入らない。
+#[derive(Debug)]
+struct Streamed {
+    message_id: String,
+    model: Option<String>,
+    /// `message_start` の `usage`。`message_delta` にない欄はこの値を使う。
+    start: Value,
+    /// 終わりの値。`message_delta` が届くまでは `None`。
+    tokens: Option<SpanTokens>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Machine {
     session: AgentSession,
@@ -122,6 +136,8 @@ pub(crate) struct Machine {
     pub closing: bool,
     /// 実行の記録（#160）。
     tracer: Tracer,
+    /// いちばん外側で最後に受けた応答の、終わりのトークン数（#825）。
+    streamed: Option<Streamed>,
     /// スパンの時刻に使う UNIX 時刻のミリ秒。`None` なら渡された `now` の秒から作る（試験で時刻を決める）。
     ms_clock: Option<fn() -> i64>,
 }
@@ -212,6 +228,7 @@ impl Machine {
             follow_up: None,
             closing: false,
             tracer: Tracer::new(id_for_tracer),
+            streamed: None,
             ms_clock: None,
         }
     }
@@ -695,7 +712,7 @@ impl Machine {
                 if outer && value["event"]["type"] != "ping" {
                     self.note_owner(&value);
                 }
-                self.stream_event(&value, &mut out);
+                self.stream_event(&value, now, &mut out);
             }
             Some("assistant") => {
                 if outer {
@@ -862,10 +879,11 @@ impl Machine {
         ended
     }
 
-    fn stream_event(&mut self, value: &Value, out: &mut Output) {
+    fn stream_event(&mut self, value: &Value, now: Timestamp, out: &mut Output) {
         if str_of(value, "parent_tool_use_id").is_some() {
             return;
         }
+        self.trace_stream(&value["event"], now, out);
         let delta = &value["event"]["delta"];
         if str_of(delta, "type") == Some("text_delta")
             && let Some(text) = str_of(delta, "text")
@@ -1369,6 +1387,42 @@ impl Machine {
         self.tracer.line(turn.as_ref(), ms, &mut out.spans);
     }
 
+    /// いちばん外側の応答の `message_delta` から、LLM の呼び出しのトークン数を終わりの値にする（#825）。
+    fn trace_stream(&mut self, event: &Value, now: Timestamp, out: &mut Output) {
+        match str_of(event, "type") {
+            Some("message_start") => {
+                let message = &event["message"];
+                self.streamed = str_of(message, "id").map(|id| Streamed {
+                    message_id: id.to_string(),
+                    model: str_of(message, "model").map(String::from),
+                    start: message["usage"].clone(),
+                    tokens: None,
+                });
+            }
+            Some("message_delta") if event["usage"].is_object() => {
+                let Some(streamed) = &mut self.streamed else {
+                    return;
+                };
+                let usage = &event["usage"];
+                let tokens = span_tokens(|key| match count(usage, key) {
+                    0 => count(&streamed.start, key),
+                    ended => ended,
+                });
+                streamed.tokens = Some(tokens.clone());
+                let line = LlmLine {
+                    message_id: Some(streamed.message_id.clone()),
+                    model: streamed.model.clone(),
+                    tokens: Some(tokens),
+                    ..LlmLine::default()
+                };
+                self.start_queued_turn(now, out);
+                let ms = self.ms(now);
+                self.tracer.assistant(None, line, ms, &mut out.spans);
+            }
+            _ => {}
+        }
+    }
+
     /// `assistant` の行から、LLM の呼び出しとツールの実行のスパンを作る。
     fn trace_assistant(
         &mut self,
@@ -1378,16 +1432,18 @@ impl Machine {
         out: &mut Output,
     ) {
         let message = &value["message"];
-        let tokens = message
-            .get("usage")
-            .filter(|u| u.is_object())
-            .map(|usage| SpanTokens {
-                input: clamp_u32(
-                    count(usage, "input_tokens") + count(usage, "cache_creation_input_tokens"),
-                ),
-                output: clamp_u32(count(usage, "output_tokens")),
-                cache_read: clamp_u32(count(usage, "cache_read_input_tokens")),
-            });
+        // 終わりの値が先に届いていれば、あとから届いた行の始まりの値で戻さない。
+        let ended = self
+            .streamed
+            .as_ref()
+            .filter(|s| context.is_none() && str_of(message, "id") == Some(&s.message_id))
+            .and_then(|s| s.tokens.clone());
+        let tokens = ended.or_else(|| {
+            message
+                .get("usage")
+                .filter(|u| u.is_object())
+                .map(|usage| span_tokens(|key| count(usage, key)))
+        });
         let tool_calls = message["content"]
             .as_array()
             .into_iter()
@@ -1496,6 +1552,15 @@ fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 fn count(value: &Value, key: &str) -> i64 {
     value.get(key).and_then(Value::as_i64).unwrap_or(0).max(0)
+}
+
+/// CLI の `usage` の欄を引く `count` から、スパンのトークン数を作る。
+fn span_tokens(count: impl Fn(&str) -> i64) -> SpanTokens {
+    SpanTokens {
+        input: clamp_u32(count("input_tokens") + count("cache_creation_input_tokens")),
+        output: clamp_u32(count("output_tokens")),
+        cache_read: clamp_u32(count("cache_read_input_tokens")),
+    }
 }
 
 fn clamp_u32(value: i64) -> u32 {

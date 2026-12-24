@@ -1546,6 +1546,7 @@ mod tests {
                 entry: None,
                 message: None,
                 text_print: None,
+                basis: None,
                 started_at: now,
                 updated_at: now,
             }],
