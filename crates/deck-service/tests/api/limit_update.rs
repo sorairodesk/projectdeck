@@ -12,7 +12,7 @@ use deck_agent::{
 use serde_json::json;
 
 use crate::common::*;
-use crate::dot::written;
+use crate::dot::{declined_review, written};
 use crate::limit_move::{
     HERE, ask_start, deck, enable, fail, finished, in_state, limit, look, said, say_to, sent_to,
     signal, started, starts, stop_by_limit, told, track_id,
@@ -872,5 +872,82 @@ async fn a_pr_notice_not_delivered_before_the_end_is_told_again() {
         );
         // 直しの回数は、二重に数えない。
         assert_eq!(told(&h, "2回目です"), 0, "{case}");
+    }
+}
+
+/// マージキューで `state` の、PR #7 の件。
+fn queued_pr(id: &str, head: &str, state: MergeQueueState, enqueued: i64) -> DeckEvent {
+    DeckEvent::MergeQueueUpdated(MergeQueueEntry {
+        id: MergeQueueEntryId(id.into()),
+        project: ProjectId("p".into()),
+        pr: GitHubItem::new(work_summary(1, Column::Todo).work.repo, IssueNumber(7)),
+        title: "PR".into(),
+        url: String::new(),
+        base: "develop".into(),
+        head_sha: head.into(),
+        state,
+        position: 0,
+        enqueued_at: at(enqueued),
+        updated_at: at(enqueued),
+        requested_by: None,
+        updating_from: None,
+        merge_sha: None,
+        message: (state == MergeQueueState::Failed).then(|| "CI が落ちた".into()),
+    })
+}
+
+/// 差し戻しとキューの失敗は、直ったあとも記録に残る。渡す前に会話が終わったとき、最後の件だけを bot に知らせ直し、あとの
+/// レビューやキューの件があるときと、push し直したあとは知らせない。
+#[tokio::test]
+async fn only_the_last_unsettled_review_or_queue_failure_is_told_again() {
+    const OLD: &str = "aaaaaaa111";
+    const NEW: &str = "bbbbbbb222";
+    let failed = |id, at| queued_pr(id, OLD, MergeQueueState::Failed, at);
+    for (kind, first, second, later) in [
+        (
+            "は、独立レビューで差し戻されました",
+            declined_review(OLD, T0),
+            declined_review(NEW, T0 + 60),
+            None,
+        ),
+        (
+            "は、マージキューで止まりました",
+            failed("q1", T0),
+            failed("q2", T0 + 60),
+            Some(queued_pr("q3", OLD, MergeQueueState::Waiting, T0 + 120)),
+        ),
+    ] {
+        for case in ["残っている", "2件目", "push のあと", "入れ直した"] {
+            let dir = tempfile::tempdir().unwrap();
+            let h = open(dir.path(), None);
+            let id = bot_work(&h).await;
+            show_ci(&h, OLD, CiState::Pending);
+            h.emit(vec![first.clone()]);
+            h.service.advance_merge_queue().unwrap();
+            assert_eq!(told(&h, kind), 0, "作業中なのでためる");
+            match (case, &later) {
+                ("2件目", _) => {
+                    h.emit(vec![second.clone()]);
+                    if later.is_none() {
+                        show_ci(&h, NEW, CiState::Pending);
+                    }
+                    h.service.advance_merge_queue().unwrap();
+                }
+                ("push のあと", _) => show_ci(&h, NEW, CiState::Pending),
+                ("入れ直した", Some(later)) => h.emit(vec![later.clone()]),
+                ("入れ直した", None) => continue,
+                _ => {}
+            }
+            let path = format!("/v2/sessions/{id}/close");
+            assert!(h.post(&path, &json!({})).await.status().is_success());
+            for _ in 0..3 {
+                rounds(&h);
+                h.service.advance_merge_queue().unwrap();
+                h.service.tick_coordinators();
+            }
+            let count: usize = h.sent().iter().map(|(_, t)| t.matches(kind).count()).sum();
+            let kept = matches!(case, "残っている" | "2件目");
+            assert_eq!(count, usize::from(kept), "{kind} {case}");
+        }
     }
 }
