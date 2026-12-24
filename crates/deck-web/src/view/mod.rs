@@ -35,6 +35,7 @@ mod idea_triage;
 mod ideas;
 mod insert_menu;
 mod kind_panel;
+mod limit_resume;
 mod load;
 mod markdown;
 mod mcp_calls;

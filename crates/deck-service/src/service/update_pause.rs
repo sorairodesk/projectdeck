@@ -216,6 +216,10 @@ impl Service {
                         }
                         // すぐあとに、終わった記録が続く。
                         Some("process_exited") => {}
+                        // 利用枠が切れて止まった。枠が戻ったあとに続ける（`limit_resume.rs`、#1223）。
+                        _ if lock(&self.track_attempts).is_limited(&done.session) => {
+                            self.forget_paused(&done.session);
+                        }
                         // フックが断ったなど。頼み直しても同じになる。
                         _ => {
                             let why = "返事のないまま終わった";
@@ -425,7 +429,7 @@ impl Service {
     }
 
     /// 別の端末で動かす会話か。接続先に残ったものは、ここからは分からない。
-    fn is_remote(&self, id: &SessionId) -> bool {
+    pub(super) fn is_remote(&self, id: &SessionId) -> bool {
         self.owned_session(id)
             .is_ok_and(|session| self.devices.find(&session.host).is_some())
     }
@@ -513,7 +517,13 @@ impl Service {
     }
 
     /// 続きを頼むまでの作業を、見張りには動いているものとして見せる。相手がターンの途中なら、そのまま見せる。
+    /// 利用枠が戻るのを待つ作業（#1223）も同じ。
     pub(super) fn show_paused_as_moving(&self, state: &mut StoredState) {
+        for session in &mut state.sessions {
+            if self.limit_waits(&session.id) {
+                session.state = SessionState::Queued;
+            }
+        }
         let workers = lock(&self.dot_workers);
         for session in &mut state.sessions {
             let hidden = workers
@@ -540,7 +550,7 @@ impl Service {
     }
 
     /// 一時停止の出入りを画面に出すため、会話の今の版をもう一度配る。
-    fn show_again(&self, id: &SessionId) {
+    pub(super) fn show_again(&self, id: &SessionId) {
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
         let Ok(session) = self.find_session(&inner, id) else {
@@ -680,6 +690,10 @@ impl Service {
                 return Outcome::Later(None);
             }
         };
+        // 利用枠が切れて止まった会話には、枠が戻ってから、知らせを添えて1回だけ頼む（`limit_resume.rs`、#1223）。
+        if next.is_none() && self.limit_waits(id) {
+            return Outcome::Later(Some(Blocked::Held));
+        }
         let by_bot = match &next {
             Some(Next::User(_)) => false,
             Some(Next::Old(_) | Next::Bot(_)) => true,
@@ -815,7 +829,11 @@ impl Service {
     }
 
     /// bot が始めたか、担当の bot がいるか、Deck が自動で始めた作業か。
-    fn is_bot_work(&self, state: &StoredState, id: &SessionId) -> Result<bool, ApiError> {
+    pub(super) fn is_bot_work(
+        &self,
+        state: &StoredState,
+        id: &SessionId,
+    ) -> Result<bool, ApiError> {
         let has_dot = lock(&self.dot_workers).dot_of(id).is_some();
         Ok(has_dot || auto_started(state, id) || self.started_by_bot(id)?)
     }

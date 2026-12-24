@@ -291,6 +291,13 @@ impl StartQueue {
         self.moving(session) || self.file.moved.iter().any(|moved| &moved.from == session)
     }
 
+    /// `session` があることを知ったうえで、`track` の作業を新しい会話で始める頼みが待っているか。`session` より前からの
+    /// 頼みは、`session` が始まったことで外れるので数えない（[`begun`]）。
+    pub(super) fn restarts(&self, track: &TrackId, session: &SessionId) -> bool {
+        self.get(track)
+            .is_some_and(|waiting| waiting.known.contains(session))
+    }
+
     /// `session` の続きの待ちを消す。待っていれば `true`。dot が頼み直した分は、ふつうの頼みとして残す。
     pub(super) fn cancel_move(&mut self, session: &SessionId) -> bool {
         if !self.moving(session) {
@@ -543,6 +550,7 @@ impl Service {
             return;
         };
         self.mark_stopped_tracks(tracks);
+        self.mark_limited_tracks(tracks);
         for track in tracks {
             let Some(id) = track["id"].as_str().map(|id| TrackId(id.to_owned())) else {
                 continue;

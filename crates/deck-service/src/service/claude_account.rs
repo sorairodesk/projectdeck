@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::AccountSlot;
 
-use self::limits::{AccountLimits, blocking, first_usable};
+use self::limits::{AccountLimits, LimitPhase, blocking, first_usable};
 use super::{
     MAX_PAGE, Service, api_error, attention_timeout, check_target, conflict, invalid, lock,
     project_of,
@@ -226,7 +226,7 @@ fn save_choices(
 }
 
 /// 一時ファイルに書いて確かめてから名前を変え、フォルダも確かめる。
-fn write_durable(file: &Path, text: &str) -> Result<(), String> {
+pub(super) fn write_durable(file: &Path, text: &str) -> Result<(), String> {
     use std::io::Write as _;
     fn at(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
         move |error| format!("{}: {error}", path.display())
@@ -805,6 +805,32 @@ impl Service {
                 }
             }
         }
+    }
+
+    /// `session` を起こしたアカウントの、枠切れの記録での名前。
+    fn session_login(&self, session: &AgentSession) -> Result<String, ApiError> {
+        let account = match self.recorded_account(&session.id)? {
+            RecordedAccount::Named(name) => Some(name),
+            RecordedAccount::DefaultLogin | RecordedAccount::Unknown => None,
+        };
+        Ok(self.login_name(account.as_deref(), &self.session_host(session)))
+    }
+
+    /// `session` のアカウントとモデルから見た、枠の様子（#1223）。アカウントの名前も返す。
+    pub(super) fn limit_phase(
+        &self,
+        session: &AgentSession,
+    ) -> Result<(String, LimitPhase), ApiError> {
+        let name = self.session_login(session)?;
+        let model = session.model.as_deref();
+        let phase = self.account_limits().phase(&name, model, self.clock.now());
+        Ok((name, phase))
+    }
+
+    /// 戻る時刻を過ぎた `account` で、`session` の続きを試したことを残す（#1223）。
+    pub(super) fn note_let_through(&self, account: &str, session: &AgentSession) {
+        self.account_limits()
+            .let_through(account, session.model.as_deref(), self.clock.now());
     }
 
     /// `host` で動くアカウントの枠が切れたことを残す（#683）。`account` は起動の記録に残る名前で、`None` は

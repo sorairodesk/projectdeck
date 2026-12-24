@@ -266,7 +266,7 @@ impl TrackAttempts {
     }
 
     /// 枠切れの知らせのあったターンの終わりを、まだ見ていないセッションか。知らせは残す。
-    fn is_limited(&self, session: &SessionId) -> bool {
+    pub(super) fn is_limited(&self, session: &SessionId) -> bool {
         self.limited.iter().any(|(id, _)| id == session)
     }
 

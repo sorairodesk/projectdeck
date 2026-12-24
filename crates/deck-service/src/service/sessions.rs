@@ -993,7 +993,8 @@ impl Service {
         let state = self.owned_session(id)?.state;
         let interrupted = runtime.interrupt(id);
         // 続きを待つだけの会話は、プロセスがなくても止められる。
-        if !self.drop_continuation(runtime.as_mut(), id) {
+        let limited = self.drop_limit_stop(id);
+        if !self.drop_continuation(runtime.as_mut(), id) && !limited {
             interrupted.map_err(agent_error)?;
         }
         // 起こす順番を待っているあいだの中断は、ためた発言も取り消す（起動の発言と同じ扱い）。
@@ -1013,6 +1014,7 @@ impl Service {
         // 閉じて終わる会話を、続きを頼むために残さない（#1237）。
         self.forget_paused(id);
         self.cancel_limit_move(id);
+        self.drop_limit_stop(id);
         let closed = runtime.close(id);
         self.pump_locked(runtime.as_mut());
         match closed {
