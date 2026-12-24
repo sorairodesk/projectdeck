@@ -276,9 +276,12 @@ fn console_text(args: &[Value]) -> String {
     let args: Vec<String> = args
         .iter()
         .take(20)
-        .map(|arg| {
+        .enumerate()
+        .map(|(at, arg)| {
             let text = match &arg["value"] {
-                Value::String(text) => text.replace("%c", ""),
+                // 書式として読まれるのは、1つめだけ。
+                Value::String(text) if at == 0 => text.replace("%c", ""),
+                Value::String(text) => text.clone(),
                 Value::Null => arg["description"].as_str().unwrap_or("null").to_owned(),
                 other => other.to_string(),
             };
@@ -752,6 +755,9 @@ impl Page {
             Some("option") => {
                 format!("{at} は <select> の項目。do=select で、項目の文を渡して選ぶ")
             }
+            Some("inner") => format!(
+                "{at} は大きさがなく、<label> の見えている所は別のリンクやボタンなので、押せる所がない"
+            ),
             _ => format!("{at} は画面に見えていない"),
         })
     }
@@ -918,24 +924,40 @@ const HIT: &str = r"function (choosing) {
   };
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   let win = el.ownerDocument.defaultView;
-  let spot = null;
-  const labels = [...(el.labels || [])];
-  // 大きさのない入力（見た目を <label> で作る切り替えなど）は、その <label> を押す。
-  for (const r of [el, ...labels].flatMap((n) => [...n.getClientRects()])) {
+  const doc = el.ownerDocument;
+  const middle = (r, part) => {
     const left = Math.max(r.left, 0), right = Math.min(r.right, win.innerWidth);
     const top = Math.max(r.top, 0), bottom = Math.min(r.bottom, win.innerHeight);
-    if (right - left >= 1 && bottom - top >= 1) {
-      spot = { x: (left + right) / 2, y: (top + bottom) / 2 };
-      break;
+    if (right - left < 1 || bottom - top < 1) return null;
+    return { x: left + (right - left) * part, y: (top + bottom) / 2 };
+  };
+  const labels = [...(el.labels || [])];
+  let spot = [...el.getClientRects()].map((r) => middle(r, 0.5)).find((p) => p);
+  if (spot) {
+    const hit = topAt(doc, spot.x, spot.y);
+    const whole = hit === doc.documentElement || hit === doc.body;
+    if (!hit || !(up(hit, el) || labels.some((l) => up(hit, l)))) {
+      if (win.getComputedStyle(el).pointerEvents === 'none') return { why: 'dead' };
+      if (!hit || whole || !up(el, hit)) return { why: 'covered' };
     }
-  }
-  if (!spot) return { why: 'hidden' };
-  const doc = el.ownerDocument;
-  const hit = topAt(doc, spot.x, spot.y);
-  const whole = hit === doc.documentElement || hit === doc.body;
-  if (!hit || !(up(hit, el) || labels.some((l) => up(hit, l)))) {
-    if (win.getComputedStyle(el).pointerEvents === 'none') return { why: 'dead' };
-    if (!hit || whole || !up(el, hit)) return { why: 'covered' };
+  } else {
+    // 大きさのない入力（見た目を <label> で作る切り替えなど）は、その <label> を押す。中のリンクやボタンは避ける。
+    const other = 'a[href], button, input, select, textarea, summary, [role=button], [role=link]';
+    let why = 'hidden';
+    for (const label of labels) for (const r of label.getClientRects()) for (const part of [0.5, 0.03, 0.97, 0.25, 0.75]) {
+      const at = spot ? null : middle(r, part);
+      if (!at) continue;
+      const hit = topAt(doc, at.x, at.y);
+      if (!hit || !up(hit, label)) {
+        if (why === 'hidden') why = 'covered';
+        continue;
+      }
+      let n = hit;
+      while (n && n !== label && (n === el || !(n.matches && n.matches(other)))) n = n.assignedSlot || n.parentNode || n.host;
+      if (n === label) spot = at;
+      else why = 'inner';
+    }
+    if (!spot) return { why };
   }
   while (win !== win.top) {
     const frame = win.frameElement;

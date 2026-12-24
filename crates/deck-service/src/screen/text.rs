@@ -162,12 +162,14 @@ impl Read<'_> {
                     .iter()
                     .any(|(other, _)| other.start < range.end && range.start < other.end);
                 // 1〜2桁ずつ並んだ数は、時刻や日付のことが多い。
-                let bits = (first..=last).any(|at| {
+                let runs = (first..=last).flat_map(|at| {
                     let (start, text) = (self.starts[at].0, self.pieces[at].1);
                     let from = range.start.max(start) - start;
-                    let part = &text[from..text.len().min(range.end - start)];
-                    part.len() <= 2 && part.bytes().all(|b| b.is_ascii_digit())
+                    text[from..text.len().min(range.end - start)]
+                        .split(|c: char| !c.is_ascii_digit())
                 });
+                let bits =
+                    !self.plain[range.clone()].contains('@') && runs.map(str::len).all(|n| n <= 2);
                 if joined && !known && !bits {
                     found.push((range, kind));
                 }
@@ -280,28 +282,34 @@ const END: &str = concat!("-----", "END");
 /// 秘密鍵の中身の、最初の行の長さの下限。
 const BODY_MIN: usize = 16;
 
-/// `start` の頭の行のあとに、鍵の中身に見える行が続く所。中身は長い行から始まる（行の番号は飛ばす）。
+/// 頭の行のあと、中身の最初の行を探す行の数（行の番号や「Copy」が挟まることがある）。
+const BODY_WITHIN: usize = 5;
+
+/// `start` の頭の行のあとに、鍵の中身に見える行が続く所。
 fn open_key_end(text: &str, start: usize) -> usize {
     let line_end = |from: usize| text[from..].find('\n').map_or(text.len(), |end| from + end);
     let head = line_end(start);
-    let (mut end, mut body) = (head, false);
-    while end < text.len() {
-        let next = line_end(end + 1);
-        let line = text[end + 1..next].replace('\0', "");
+    let (mut end, mut at) = (head, head);
+    for number in 0.. {
+        if at >= text.len() || end == head && number >= BODY_WITHIN {
+            break;
+        }
+        let next = line_end(at + 1);
+        let line = text[at + 1..next].replace('\0', "");
         let inside = line
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
             || ["Proc-Type:", "DEK-Info:"]
                 .iter()
                 .any(|head| line.starts_with(head));
-        let number = line.len() <= 4 && line.bytes().all(|b| b.is_ascii_digit());
-        if !inside || !body && !number && line.len() < BODY_MIN {
+        at = next;
+        if inside && (end > head || line.len() >= BODY_MIN) {
+            end = next;
+        } else if end > head {
             break;
         }
-        body |= !number;
-        end = next;
     }
-    if body { end } else { head }
+    end
 }
 
 #[cfg(test)]
@@ -383,6 +391,17 @@ mod tests {
             (Joined, "13"),
         ];
         assert_eq!(shown(&days), ["09", "10", "11", "12", "13"]);
+        // 短い切れ端があっても、メールと、まとまった桁のある番号は伏せる。
+        let split_mail = [(Apart, "tanaka"), (Joined, "1"), (Joined, "@corp.jp")];
+        assert_eq!(shown(&split_mail), [&*mail, "", ""]);
+        let short = [
+            (Apart, "03"),
+            (Joined, "-"),
+            (Joined, "1234"),
+            (Joined, "-"),
+            (Joined, "5678"),
+        ];
+        assert_eq!(shown(&short).concat(), mask_text("電話番号"));
         let phone = [(Apart, "090"), (Joined, "-1234-"), (Joined, "5678")];
         assert_eq!(shown(&phone), [&*mask_text("電話番号"), "", ""]);
         for edge in [Line, Control, Apart] {
@@ -419,6 +438,14 @@ mod tests {
             (Apart, "Save"),
         ];
         assert_eq!(shown(&open), [&mask, "", "", "", "ここから 説明", "Save"]);
+        // 頭の行と中身のあいだに、短い文が挟まっていても伏せる。
+        let copied = [
+            (Apart, &*begin),
+            (Control, "Copy"),
+            (Apart, "MIIEvQIBADANBgkqhkiG"),
+            (Apart, "AbCd"),
+        ];
+        assert_eq!(shown(&copied), [&mask, "", "", ""]);
         let example = [(Apart, &*begin), (Apart, "Save"), (Apart, "Cancel")];
         assert_eq!(shown(&example), [&mask, "Save", "Cancel"]);
         // 終わりの行のない頭の行ばかりでも、手間取らない。

@@ -392,6 +392,8 @@ fn odd_pages_are_read_as_they_are() {
              <label>止めた種類 <select disabled><option>あ</option></select></label>\
              <label>音量 <input type=range min=0 max=9 value=4></label>\
              <label>切り替え <input type=checkbox style='opacity:0;width:0;height:0;margin:0' onchange=\"x.textContent = '切った'\"></label>\
+             <p><label><input type=checkbox aria-label=規約 style='opacity:0;width:0;height:0;margin:0' onchange=\"x.textContent = '同意した'\"><a href='#terms' style='display:inline-block;width:90%'>利用規約</a>に同意</label></p>\
+             <p><label style='display:inline-block'><input type=checkbox aria-label=隙間なし style='opacity:0;width:0;height:0;margin:0;position:absolute'><button onclick=\"x.textContent='消した'\">削除</button></label></p>\
              <iframe srcdoc=\"<body style='margin:0'><button style='display:block;height:30px' onclick=b.textContent='一を押した'>一</button><button style='display:block;height:30px' onclick=b.textContent='二を押した'>二</button><p id=b></p>\" style='padding:30px;transform:scale(.5)'></iframe>\
              <label>裏 <input oninput=\"document.title='裏'\"></label>\
              <label>裏の種類 <select onchange=\"document.title='裏'\"><option>a</option><option>b</option></select></label>\
@@ -430,8 +432,14 @@ fn odd_pages_are_read_as_they_are() {
     let at = number(&list, "\"止めた種類\"");
     let error = screen.page().act(&select(at, "あ")).unwrap_err();
     assert!(error.contains("disabled"), "{error}");
-    let toggled = click(&mut screen, &list, "checkbox").unwrap();
+    let toggled = click(&mut screen, &list, "\"切り替え\"").unwrap();
     assert!(toggled.contains("切った"), "{toggled}");
+    // <label> の中のリンクやボタンは押さない。
+    let agreed = click(&mut screen, &list, "\"規約\"").unwrap();
+    assert!(agreed.contains("同意した"), "{agreed}");
+    assert!(!agreed.contains("#terms"), "{agreed}");
+    let error = click(&mut screen, &list, "\"隙間なし\"").unwrap_err();
+    assert!(error.contains("押せる所がない"), "{error}");
     // 余白と縮尺の付いた枠の中でも、頼んだものを押す。
     let framed = click(&mut screen, &list, "\"二\"").unwrap();
     assert!(framed.contains("二を押した"), "{framed}");
