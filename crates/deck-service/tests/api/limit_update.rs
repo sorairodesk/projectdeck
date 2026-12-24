@@ -9,8 +9,8 @@ use deck_agent::{BackgroundTask, LoginState, PauseKind, PauseStop, PauseView, Ra
 
 use crate::common::*;
 use crate::limit_move::{
-    HERE, ask_start, enable, finished, limit, look, said, say_to, sent_to, starts, stop_by_limit,
-    told, track_id,
+    HERE, ask_start, deck, enable, finished, limit, look, said, say_to, sent_to, started, starts,
+    stop_by_limit, told, track_id,
 };
 use crate::limit_resume::{BACK, by_user, cancel, move_to, open, sent, states, stop_again, switch};
 
@@ -385,4 +385,23 @@ async fn the_continuation_waits_until_the_stops_are_reported() {
     rounds(&h);
     assert_eq!((sent(&h, &id), sent_to(&h, &id, "コマンド `b1`")), (1, 1));
     assert_eq!(told(&h, "プロセスを閉じました"), 0);
+}
+
+/// 続けないと決めた会話は、次のアカウントの枠が空いても、そちらで続けない。
+#[tokio::test]
+async fn a_declined_conversation_is_not_moved_to_the_next_account() {
+    let (h, app) = deck(r#"["team", "default"]"#).await;
+    let id = started(&h, &app, 1, "opus").await;
+    let here = HostId(HERE.into());
+    let next = limit(&h, RateLimitKind::Session, 600);
+    h.service.note_claude_account_limit(None, &here, next);
+    stop_by_limit(&h, &id, "t1");
+    look(&h);
+    assert_eq!(states(&h).await, [LimitStopState::Waiting]);
+    assert_eq!(cancel(&h, &id).await.status(), StatusCode::OK);
+    h.advance(1_200);
+    stop_by_limit(&h, &id, "own");
+    rounds(&h);
+    assert_eq!(starts(&h).len(), 1);
+    assert!(states(&h).await.is_empty());
 }
