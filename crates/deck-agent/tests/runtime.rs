@@ -456,6 +456,14 @@ fn unconfirmed_descendants_keep_the_session_and_the_execution_slot_until_confirm
         pool.close(&first.id),
         Err(AgentError::DescendantsRunning)
     ));
+    // 終わりの出来事も、確認できるまで出ない。
+    let ended = |events: &[DeckEvent]| {
+        events.iter().any(|event| {
+            state_of(&first.id, SessionState::Done)(event)
+                || state_of(&first.id, SessionState::Failed)(event)
+        })
+    };
+    assert!(!ended(&pool.drain_events()));
     // 実行枠（上限1）は空かない：次の起動は走らず待ちになる。
     clock.fetch_add(100, SeqCst);
     let second = pool.start(chat("b")).unwrap();
@@ -468,6 +476,7 @@ fn unconfirmed_descendants_keep_the_session_and_the_execution_slot_until_confirm
     // 確認できたら、同じ close で手放せる。
     launcher.stuck_descendants.store(false, SeqCst);
     pool.close(&first.id).unwrap();
+    assert!(ended(&pool.drain_events()));
 }
 
 /// C4：子孫を監督しない実行役（Claude）では、子孫が残っていても `close` は成功し、枠が空く。

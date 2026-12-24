@@ -1154,7 +1154,7 @@ fn allow_for_an_out_of_scope_request_never_accepts() {
     assert!(h.world().decisions().is_empty());
 }
 
-// ---- 回収は元の世代・ターンだけを対象にする（Astra P1-4） ---------------------------------------
+// ---- 回収は元の世代・ターンだけを対象にする ---------------------------------------
 
 fn target(turn: Option<&str>) -> deck_agent::RecoveryTarget {
     deck_agent::RecoveryTarget {
@@ -1261,7 +1261,7 @@ fn recovery_holds_new_input_and_queued_turn_until_the_original_turn_ends() {
     assert!(s.target_settled(&target(Some("tu1"))));
 }
 
-// ---- 親だけの終了は回収済みにしない／別スレッド・別ターンの完了では元ターンを終端にしない（Astra再レビュー P1-2,3） ----
+// ---- 親だけの終了は回収済みにしない／別スレッド・別ターンの完了では元ターンを終端にしない ----
 
 #[test]
 fn approval_recovery_is_already_gone_only_when_the_whole_supervision_unit_is_gone() {

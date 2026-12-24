@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use deck_api::{DeckEvent, Timestamp};
 
-use super::{CliRuntime, Supervised, emit, lock, new_uuid, now, reap_whole, write_lines};
+use super::{CliRuntime, Supervised, lock, new_uuid, now, reap_whole, write_lines};
 use crate::{
     AgentError, AnswerCause, AnswerDelivery, ApprovalAnswer, ApprovalAnswerError,
     ApprovalAnswerErrorKind, ApprovalAnswerOutcome, ApprovalAnswerPlan, ApprovalAnswerSessionError,
@@ -40,17 +40,18 @@ where
         // 状態と計画の確定（消費を含む）までを、セッションの排他の中で行う。
         let planned = {
             let mut machine = lock(&sup.machine);
-            match machine.answer_approval(&answer, now_ts) {
-                Ok(plan) => {
-                    let output = match &plan {
-                        ApprovalAnswerPlan::Reply { output, .. }
-                        | ApprovalAnswerPlan::Interrupt { output, .. } => output,
-                    };
-                    track_events(&sup.open, &output.events);
-                    Ok(plan)
-                }
-                Err(error) => Err(error),
-            }
+            // 出来事は、読むスレッドの出来事（子の終わりなど）と入れ替わらないよう、放す前に渡す。
+            machine
+                .answer_approval(&answer, now_ts)
+                .map(|plan| match plan {
+                    ApprovalAnswerPlan::Interrupt { output, target, .. } => {
+                        sup.emit(output);
+                        Planned::Interrupt(target)
+                    }
+                    ApprovalAnswerPlan::Reply { output, target } => {
+                        Planned::Reply(target, sup.emit(output))
+                    }
+                })
         };
         let plan = match planned {
             Ok(plan) => plan,
@@ -68,9 +69,10 @@ where
                     }
                     ApprovalAnswerSessionError::DeadlineElapsed { target } => {
                         // A2：返信は作らず、人の確定を判断待ちの終端として残し、元の世代を中断／回収する。
-                        let out = lock(&sup.machine).close_after_deadline(&answer, now_ts);
-                        track_events(&sup.open, &out.events);
-                        emit(&self.events, out);
+                        {
+                            let mut machine = lock(&sup.machine);
+                            sup.emit(machine.close_after_deadline(&answer, now_ts));
+                        }
                         let recovery = start_recovery(&sup, &target, true);
                         return Ok(outcome(
                             AnswerDelivery::NotSent,
@@ -87,8 +89,7 @@ where
             }
         };
         match plan {
-            ApprovalAnswerPlan::Interrupt { output, target, .. } => {
-                emit(&self.events, output);
+            Planned::Interrupt(target) => {
                 // A5：承認フレームを作らず、元のターンを中断する。
                 let recovery = start_recovery(&sup, &target, true);
                 Ok(outcome(
@@ -97,8 +98,7 @@ where
                     recovery,
                 ))
             }
-            ApprovalAnswerPlan::Reply { output, target } => {
-                let frames = emit(&self.events, output);
+            Planned::Reply(target, frames) => {
                 let allow = answer.choice == crate::ApprovalChoice::AllowOnce;
                 // writer 直前の期限検査は人回答の返信にだけ適用する。
                 let written = self.write_approval(
@@ -157,16 +157,17 @@ where
         let sup = handle.sup.clone();
         let planned = {
             let mut machine = lock(&sup.machine);
-            let result = machine.expire_approval(&expiry, now_ts);
-            if let Ok(plan) = &result {
-                let output = match plan {
-                    ExpiryPlan::Decline { output, .. } | ExpiryPlan::Interrupt { output, .. } => {
-                        output
+            machine
+                .expire_approval(&expiry, now_ts)
+                .map(|plan| match plan {
+                    ExpiryPlan::Interrupt { output, target, .. } => {
+                        sup.emit(output);
+                        Planned::Interrupt(target)
                     }
-                };
-                track_events(&sup.open, &output.events);
-            }
-            result
+                    ExpiryPlan::Decline { output, target } => {
+                        Planned::Reply(target, sup.emit(output))
+                    }
+                })
         };
         let plan = match planned {
             Ok(plan) => plan,
@@ -182,8 +183,7 @@ where
             }
         };
         match plan {
-            ExpiryPlan::Interrupt { output, target, .. } => {
-                emit(&self.events, output);
+            Planned::Interrupt(target) => {
                 let recovery = start_recovery(&sup, &target, true);
                 Ok(expiry_outcome(
                     ExpiryPlanKind::InterruptUnrepresentable,
@@ -192,8 +192,7 @@ where
                     recovery,
                 ))
             }
-            ExpiryPlan::Decline { output, target } => {
-                let frames = emit(&self.events, output);
+            Planned::Reply(target, frames) => {
                 // 期限側の拒否には、世代・束縛・範囲の検査だけ（期限の検査は適用しない）。
                 let written = self.write_approval(&sup, &expiry.request_id, false, None, frames);
                 // 回収先は承認の束縛が指す元のターン。書込み後に今のターンから取り直さない。
@@ -289,6 +288,14 @@ where
     }
 }
 
+/// 確定した計画のうち、出来事を渡したあとに残るもの。どちらも、承認の束縛が指す元のターンを持つ。
+enum Planned {
+    /// 返信を作れないので、元のターンを中断する。
+    Interrupt(RecoveryTarget),
+    /// この行を書く。
+    Reply(RecoveryTarget, Vec<String>),
+}
+
 /// 書込みの結果（承認の返信）。
 enum Written {
     Complete,
@@ -343,7 +350,7 @@ fn start_recovery<W: CliWriter + 'static>(
             lock(&sup.machine)
                 .interrupt_target(&request_id, target, now())
                 .ok()
-                .map(|out| emit(&sup.events, out))
+                .map(|out| sup.emit(out))
         });
         if let Some(frames) = interrupted
             && !frames.is_empty()
@@ -382,8 +389,9 @@ fn start_recovery<W: CliWriter + 'static>(
 
 /// 監督単位の全体が終わっている。子孫が消えるまで待つ実行役では、親だけの終了では `true` にしない。
 fn child_gone<W: CliWriter>(sup: &Supervised<W>) -> bool {
-    let parent_gone = lock(&sup.machine).exit_code().is_some()
-        || matches!(lock(&sup.child).try_wait(), Ok(Some(_)));
+    // 2つのロックを重ねて持たない（子のロックは、回収を待つ間、長く持たれることがある）。
+    let exited = lock(&sup.machine).exit_code().is_some();
+    let parent_gone = exited || matches!(lock(&sup.child).try_wait(), Ok(Some(_)));
     parent_gone && (!sup.descendants || lock(&sup.child).descendants_gone())
 }
 

@@ -70,8 +70,9 @@ pub trait Executor: Send + Sync + fmt::Debug {
         ExecutorRoute::ClaudeCode
     }
     /// 起動の前の検査（v2.9 §2.1）。同期・I/Oなしで、実行先・argv・環境・実効の承認方針と sandbox を決める。
-    /// 失敗したらプロセスを起動せず、他の実行役へ自動で代わらない。Claude の既定は、今の argv と環境を
-    /// そのまま使い、失敗しない（既存の起動の挙動を変えない）。`version_args`・`trace_env` は実行も上書きもしない。
+    /// 失敗したらプロセスを起動せず、他の実行役へ自動で代わらない。既定は、検査をしない実行役（Claude）のためのもので、
+    /// 失敗しない。argv は決めずに空で返し、起動役が [`Self::args`] で作る（指示のファイルを読むので、ここでは呼ばない）。
+    /// `version_args`・`trace_env` は実行も上書きもしない。
     fn prepare_launch(
         &self,
         request: &LaunchPreparationRequest<'_>,
@@ -80,7 +81,7 @@ pub trait Executor: Send + Sync + fmt::Debug {
             program: None,
             version: request.cli_version.clone(),
             cwd: request.spec.cwd.clone(),
-            argv: self.args(request.spec).unwrap_or_default(),
+            argv: Vec::new(),
             env: self
                 .launch_env()
                 .iter()

@@ -1,4 +1,4 @@
-//! #90 Astra P1-3：直接の子が終わっても、子孫（同じプロセスグループ）が残るあいだは終了を確認しない。
+//! #90：直接の子が終わっても、子孫（同じプロセスグループ）が残るあいだは終了を確認しない。
 //! 実プロセス（シェルスクリプト）で、背景に子孫を残して親だけが終わる状況を作る。外部通信なし。
 
 use std::os::unix::fs::PermissionsExt;
@@ -25,7 +25,7 @@ fn alive(pid: &str) -> bool {
         && !std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "))
 }
 
-/// 試験を1つずつ動かす。子孫の走査（#773）はこのプロセス全体を見るので、並べると互いの孫を数えてしまう。
+/// 試験を1つずつ動かす。実プロセスの起動と停止が重なって、待ち時間の余裕がなくなるのを避ける。
 fn one_at_a_time() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|p| p.into_inner())
@@ -229,7 +229,7 @@ fn claude_ends_with_its_direct_child_even_if_a_grandchild_remains() {
     let started = runtime.start(LaunchSpec::work(&dir)).unwrap();
     let grandchild = Grandchild::wait(&pidfile);
     let mut events = until_ended(&mut runtime);
-    // `close` の前に見る。`close` は、停止の証拠を取るために、どの実行役でもグループごと止める（#773）。
+    // `close` の前に見る。終わりを知らせるまでに孫へ触らないことが、この試験の主題。
     assert!(
         grandchild.alive(),
         "終わりを知らせる前に、Claude の孫を止めた"
