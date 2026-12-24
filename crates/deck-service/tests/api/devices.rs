@@ -935,3 +935,135 @@ async fn the_renotify_log_lists_each_resend_newest_first_with_the_ask() {
     assert_eq!(one.entries.len(), 1);
     assert_eq!(one.entries[0].attention.0, "a-2");
 }
+
+const DAY: i64 = 24 * 3600;
+
+async fn put_phone(h: &Harness, available: bool) -> Device {
+    let request = SetDeviceAvailableRequest { available };
+    read(h.post("/v2/devices/iphone/available", &request).await).await
+}
+
+/// 「使っていいよ」は7日で切れ、1日前に携帯へ1回だけ知らせる。ON にし直すと数え直す（#865）。
+#[tokio::test]
+async fn the_go_ahead_turns_off_after_a_week_and_is_told_once() {
+    let h = harness_full(MemoryStore::default(), None, true, None, devices());
+    let sent = crate::overnight::notify(&h);
+    let count = || sent.0.lock().unwrap().len();
+    let go_ahead = async || {
+        let list: DeviceList = read(h.get("/v2/devices").await).await;
+        list.go_ahead
+    };
+    let phone = put_phone(&h, true).await;
+    assert_eq!(phone.off_at, Some(at(T0 + 7 * DAY)));
+    let look = |to: i64| {
+        h.clock.0.store(T0 + to, Ordering::SeqCst);
+        h.service.go_ahead_tick();
+        count()
+    };
+    assert_eq!(look(6 * DAY - 1), 0);
+    // 送れなければ、10分あけて送り直す。
+    sent.1.store(true, Ordering::SeqCst);
+    assert_eq!(look(6 * DAY), 1);
+    sent.1.store(false, Ordering::SeqCst);
+    assert_eq!(look(6 * DAY + 60), 1);
+    assert_eq!(look(6 * DAY + 600), 2);
+    let body = sent.0.lock().unwrap()[1].clone();
+    assert!(body.contains("あと約24時間で OFF になります"), "{body}");
+    assert_eq!(look(6 * DAY + 7_200), 2, "1回だけ");
+    assert!(go_ahead().await);
+    assert_eq!(look(7 * DAY), 2);
+    assert!(!go_ahead().await);
+
+    put_phone(&h, true).await;
+    assert_eq!(look(13 * DAY - 1), 2);
+    assert_eq!(look(13 * DAY), 3, "ON にし直したら、また知らせる");
+    put_phone(&h, true).await;
+    assert_eq!(look(19 * DAY), 4);
+    assert!(go_ahead().await);
+    put_phone(&h, false).await;
+    assert_eq!(look(20 * DAY), 4);
+}
+
+/// 切れる知らせは、おやすみモードの夜には送らず、夜のあとに送る。夜のうちに切れるときは、夜に入る前に送れている。
+/// 夜を延ばしてどちらにも送れなければ、知らせずに切る。
+#[tokio::test]
+async fn the_closing_notice_waits_out_the_night() {
+    // （夜の始まり、夜の終わり、送る時刻）。時刻は ON からの秒。
+    let hour = 3_600;
+    for (nights, told_at) in [
+        // 1日前が夜の中。夜のあとに送る。
+        (
+            vec![(6 * DAY - hour, 6 * DAY + 7 * hour)],
+            Some(6 * DAY + 7 * hour),
+        ),
+        // 切れるのが夜の中。1日前は、夜より前。
+        (vec![(7 * DAY - hour, 7 * DAY + hour)], Some(6 * DAY)),
+        // 夜を延ばし続けて、1日前も切れるのも夜の中。
+        (
+            vec![
+                (6 * DAY - hour, 6 * DAY + 20 * hour),
+                (6 * DAY + 10 * hour, 7 * DAY + hour),
+            ],
+            None,
+        ),
+    ] {
+        let h = harness_full(MemoryStore::default(), None, true, None, devices());
+        let sent = crate::overnight::notify(&h);
+        put_phone(&h, true).await;
+        let mut told = Vec::new();
+        for now in (5 * DAY..=7 * DAY).step_by(1_800) {
+            h.clock.0.store(T0 + now, Ordering::SeqCst);
+            for (since, until) in &nights {
+                if *since == now {
+                    crate::overnight::night_until(&h, T0 + until);
+                }
+            }
+            h.service.go_ahead_tick();
+            while told.len() < sent.0.lock().unwrap().len() {
+                told.push(now);
+            }
+        }
+        assert_eq!(told, Vec::from_iter(told_at), "{nights:?}");
+        let list: DeviceList = read(h.get("/v2/devices").await).await;
+        assert!(!list.go_ahead);
+    }
+}
+
+/// 切れても、もう頼んだ作業は順番待ちのまま始まる。これから頼む作業だけが、また承認を待つ。
+#[tokio::test]
+async fn work_already_waiting_starts_after_the_go_ahead_ends() {
+    let limited = devices().limiting([(HostId("server".into()), 1)].into());
+    let h = harness_full(MemoryStore::default(), None, true, None, limited);
+    h.service.poll_works().unwrap();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    let app = mcp_router(h.service.clone());
+    let mut asks = Vec::new();
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id.0;
+        adopt(&h, &track, &format!("adopt-{issue}")).await;
+        asks.push(serde_json::json!({ "track": track, "prompt": "実装して" }));
+    }
+    let start = async |ask: &serde_json::Value| {
+        let (is_error, text) = tool(&app, "project-p", "start_track_session", ask.clone()).await;
+        assert!(!is_error, "{text}");
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+    };
+    put_phone(&h, true).await;
+    let first = start(&asks[0]).await;
+    let first = SessionId(first["session"].as_str().unwrap().into());
+    h.owned_state(&first, SessionState::Working, SessionRole::Work);
+    assert_eq!(start(&asks[1]).await["status"], "waiting");
+
+    h.clock.0.store(T0 + 7 * DAY, Ordering::SeqCst);
+    h.service.go_ahead_tick();
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(h.launched().len(), 1, "空くまで待つ");
+    h.owned_state(&first, SessionState::Idle, SessionRole::Work);
+    h.service.start_ready_tracks().unwrap();
+    let works = |spec: &LaunchSpec| spec.role == SessionRole::Work;
+    assert_eq!(h.launched().into_iter().filter(works).count(), 2);
+    assert_eq!(start(&asks[0]).await["status"], "awaiting_approval");
+}

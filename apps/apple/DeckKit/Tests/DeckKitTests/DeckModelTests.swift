@@ -183,7 +183,7 @@ final class DeckModelTests: XCTestCase {
     }
 
     func testDeviceFlagUpdatesTheWorkHost() async throws {
-        let off = Device(id: "macbook", name: "MacBook Air", kind: .mac, runs_sessions: true, available: false, changed_at: nil, mounts: [])
+        let off = Device(id: "macbook", name: "MacBook Air", kind: .mac, runs_sessions: true, available: false, changed_at: nil, off_at: nil, mounts: [])
         let transport = FakeTransport([
             .status(200, try fixture("device_list")),
             .status(200, try DeckJSON.encoder().encode(off)),
