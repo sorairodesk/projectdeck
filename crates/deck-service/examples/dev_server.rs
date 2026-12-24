@@ -3,10 +3,13 @@
 //! ファイルは起動ごとに作る新しい一時フォルダ（`project-deck-dev-*`）の下にだけ置く。Ctrl+C などの
 //! シグナルで止めると後片付けが走らないので、このフォルダは残る（OS の一時フォルダの掃除に任せる）。
 //!
-//! 使い方: `cargo run -p deck-service --example dev_server [-- [--sample] [待ち受けるアドレス]]`
+//! 使い方: `cargo run -p deck-service --example dev_server [-- [--sample] [--token トークン] [待ち受けるアドレス]]`
 //!
 //! `--sample` を付けると、作りものの企画と作業（`support/sample.rs`）を返す。README のスクリーンショットと、
 //! 画面の確かめに使う。付けなければ、空の見本の企画が1つだけ。
+//!
+//! `--token` を付けると、本番と同じく API のトークンで認証する。予定（#843）のように、トークンのある Deck でしか
+//! 書けない画面を確かめるときに使う。
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,9 +32,13 @@ mod sample;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bind = DEV_BIND;
     let mut with_sample = false;
-    for arg in std::env::args().skip(1) {
+    let mut token = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         if arg == "--sample" {
             with_sample = true;
+        } else if arg == "--token" {
+            token = Some(args.next().ok_or("--token のあとにトークンが要る")?);
         } else {
             bind = arg.parse()?;
         }
@@ -98,6 +105,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         gh_accounts: Default::default(),
         host: Arc::new(deck_service::UnwiredHostObserver),
     })?);
+    if let Some(token) = token {
+        service.enable_api_token(deck_service::ApiToken::new(&token)?)?;
+    }
     // Idea の判定（#163）は決まった勧めを返し、`claude` も GitHub も呼ばない。
     let judge = deck_agent::FakeIdeaJudge::default();
     judge.answer("お気に入り", IdeaVerdict::Adopt);
