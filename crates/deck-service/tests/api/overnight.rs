@@ -1,6 +1,7 @@
 //! おやすみモード（#412）の ON・OFF と終わる時刻。
 
 use crate::common::*;
+use crate::gateway::{agent_token, enable_cloud, gateway_tool};
 
 #[tokio::test]
 async fn the_overnight_mode_ends_at_its_time_and_is_kept_as_the_last_night() {
@@ -656,7 +657,14 @@ async fn at_night_each_answer_looks_again_just_before_it_is_given() {
             project: ProjectId("p".into()),
         };
         let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
-        let work = h.start(SessionRole::Work, "k").await.session;
+        let track = card_of(&h.state().await, 1).track.id;
+        adopt(&h, &track.0, "adopt").await;
+        let start = StartSessionRequest {
+            target: BindingTarget::Track(track),
+            ..start_request(SessionRole::Work, "k")
+        };
+        let started: SessionResponse = read(h.post("/v2/sessions", &start).await).await;
+        let work = started.session;
         if changes {
             let mut chat = work.clone();
             chat.role = Some(SessionRole::Chat);
@@ -687,5 +695,138 @@ async fn at_night_each_answer_looks_again_just_before_it_is_given() {
         assert!(answered, "1件目には答える");
         let waits = h.state().await.attention.iter().any(|a| a.id == send.id);
         assert_eq!(waits, changes, "送り先が変わった: {changes}");
+    }
+}
+
+/// 採用を取り消した作業には、夜に Deck が続きを頼まない（#852）。送り先のセッションは、採用していた間に
+/// 始めたもの。結んだ先の Track か作業が今も採用の列にあるかを、答える直前の状態で見る。どの作業かを
+/// 決められない企画だけの結びつきと、1つでも採用していない結びつきがあるものも、利用者を待つ。
+#[tokio::test]
+async fn at_night_messages_go_only_to_sessions_whose_work_is_still_adopted() {
+    /// 夜になる前に、利用者が Track をどうしたか。
+    enum Then {
+        Kept,
+        BackToIdea,
+        Archived,
+    }
+    // 始めるときの結び先（最初の1つ）、あとから足す結びつき、Track をどうしたか、夜に答えるか。
+    let project = || BindingTarget::Project(ProjectId("p".into()));
+    let work = || BindingTarget::Work(work_ref(1));
+    let track = |id: &TrackId| BindingTarget::Track(id.clone());
+    type Targets<'a> = &'a dyn Fn(&TrackId) -> Vec<BindingTarget>;
+    let cases: [(&str, Targets, Then, bool); 9] = [
+        ("採用した Track", &|t| vec![track(t)], Then::Kept, true),
+        ("採用した作業", &|_| vec![work()], Then::Kept, true),
+        (
+            "作業と Track の両方（bot が始めるときの形）",
+            &|t| vec![work(), track(t)],
+            Then::Kept,
+            true,
+        ),
+        (
+            "Idea に戻した Track",
+            &|t| vec![track(t)],
+            Then::BackToIdea,
+            false,
+        ),
+        (
+            "Idea に戻した作業",
+            &|_| vec![work()],
+            Then::BackToIdea,
+            false,
+        ),
+        ("しまった Track", &|t| vec![track(t)], Then::Archived, false),
+        (
+            "しまった Track の作業",
+            &|_| vec![work()],
+            Then::Archived,
+            false,
+        ),
+        ("企画だけ", &|_| vec![project()], Then::Kept, false),
+        (
+            "採用した Track と、企画だけ",
+            &|t| vec![track(t), project()],
+            Then::Kept,
+            false,
+        ),
+    ];
+    for (name, targets, then, decides) in cases {
+        // 作業に結んで始められるよう、作業のフォルダがある Deck にする。
+        let h = harness_built(MemoryStore::default(), None, true, None);
+        h.service.poll_works().unwrap();
+        let create = CreateCoordinatorRequest {
+            project: ProjectId("p".into()),
+        };
+        let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+        let mcp = mcp_router(h.service.clone());
+        set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Manual, "m").await;
+        let id = card_of(&h.state().await, 1).track.id;
+        adopt(&h, &id.0, "adopt").await;
+        let mut targets = targets(&id).into_iter();
+        let start = StartSessionRequest {
+            target: targets.next().unwrap(),
+            ..start_request(SessionRole::Work, "start")
+        };
+        let started: SessionResponse = read(h.post("/v2/sessions", &start).await).await;
+        let session = started.session.id;
+        for (n, target) in targets.enumerate() {
+            let request = BindingRequest {
+                binding: WorkBinding {
+                    target,
+                    session: session.clone(),
+                },
+                idempotency_key: key(&format!("bind-{n}")),
+            };
+            let _: WorkBinding = read(h.post("/v2/bindings", &request).await).await;
+        }
+        let send = serde_json::json!({ "session": session, "text": "続けて" });
+        let (is_error, text) = tool(&mcp, "project-p", "send_to_session", send).await;
+        assert!(!is_error, "{name}: {text}");
+        let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(reply["status"], "awaiting_approval", "{name}: {reply}");
+        let ask = AttentionId(reply["attention"].as_str().unwrap().into());
+        match then {
+            Then::Kept => {}
+            Then::BackToIdea => {
+                let back = UpdateTrackRequest {
+                    column: Some(Column::Idea),
+                    ..track_change("back")
+                };
+                let _: Track = read(h.post(&format!("/v2/tracks/{}", id.0), &back).await).await;
+            }
+            Then::Archived => {
+                let mut gone = card_of(&h.state().await, 1).track;
+                gone.archived_at = Some(at(T0 + 1));
+                h.emit(vec![DeckEvent::TrackUpdated(gone)]);
+            }
+        }
+
+        night_until(&h, T0 + 8 * 3600);
+        h.advance(20);
+        let reached = |h: &Harness| h.sent_to(&session).iter().any(|t| t.contains("続けて"));
+        let waits = h.state().await.attention.iter().any(|a| a.id == ask);
+        assert_eq!(reached(&h), decides, "{name}: 届いたか");
+        assert_eq!(waits, !decides, "{name}: 判断待ちが残るか");
+        if decides {
+            continue;
+        }
+        // 窓口からも答えられない。利用者本人の答えには、この確かめを足さない。
+        let _dir = enable_cloud(&h);
+        let app = cloud_router(h.service.clone());
+        let duet = agent_token(&h, "duet").await;
+        let read_ask = serde_json::json!({ "attention": ask });
+        let (is_error, seen) = gateway_tool(&app, &duet, "read_attention", read_ask).await;
+        assert!(!is_error, "{name}: {seen}");
+        assert_eq!(seen["can_answer"], false, "{name}: {seen}");
+        let allowed = serde_json::json!({
+            "attention": ask, "version": seen["version"], "action": "allow",
+            "approval": "Duet のチャット 2026-12-24 20:30 JST、利用者が許可した",
+        });
+        let (is_error, refused) = gateway_tool(&app, &duet, "answer_attention", allowed).await;
+        assert!(is_error, "{name}: {refused}");
+        assert!(!reached(&h), "{name}: 窓口から届いた");
+        let answered = answer(&h, &ask, allow(), "mine").await;
+        assert_eq!(answered.status(), StatusCode::OK, "{name}");
+        assert!(reached(&h), "{name}: 利用者の答えでは届く");
     }
 }
