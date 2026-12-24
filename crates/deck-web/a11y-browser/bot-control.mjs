@@ -123,6 +123,11 @@ async function main() {
     assert.ok(wide <= 1, `${what}：欄が横に ${wide}px はみ出す`);
     const body = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     assert.ok(body <= 1, `${what}：画面が横に ${body}px はみ出す`);
+    const covered = await page.evaluate((mark) => {
+      const [band, tools] = [document.querySelector(mark), document.querySelector(".top")].map((el) => el?.getBoundingClientRect());
+      return Boolean(band && tools && band.right > tools.left + 1 && band.left < tools.right && band.bottom > tools.top && band.top < tools.bottom);
+    }, ui("band"));
+    assert.equal(covered, false, `${what}：帯が右上の道具に重なる`);
     await page.addScriptTag({ content: axeSource });
     const violations = await page.evaluate(
       async ({ tags, marks }) => {

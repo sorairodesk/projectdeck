@@ -59,7 +59,8 @@ ul { list-style: none; margin: 0; padding: 0; }
   align-items: center;
 }
 main > .page-head, main > .works-head, main > .board-title { padding-right: var(--width-tools); }
-main > .notice { margin-right: var(--width-tools); }
+/* 知らせは帯に色があるので、名前の付いた取り直すの分（245-three-panes.css の --tools-room）も空ける */
+main > .notice { margin-right: var(--tools-room, var(--width-tools)); }
 
 /* 記号だけのボタン（更新、設定） */
 .icon-button { width: var(--size-control); padding: 0; color: var(--ink-muted); background: transparent; }
