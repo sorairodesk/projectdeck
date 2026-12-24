@@ -636,7 +636,9 @@ impl Service {
             // 失敗が続いて止めているものは、利用者が再開を選ぶまで知らせない（#1052）。
             list.retain(|t| !queue.contains(&t.id) && !self.track_stopped(&t.id));
         }
-        waiting.retain(|_, list| !list.is_empty());
+        // 看板だけの企画の作業は始められないので、知らせても bot が起きるだけになる（#419）。
+        let board_only = self.board_only_projects();
+        waiting.retain(|project, list| !list.is_empty() && !board_only.contains(project));
         waiting
     }
 

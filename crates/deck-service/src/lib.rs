@@ -50,14 +50,6 @@ mod otel;
 mod perf;
 mod preview_proxy;
 mod progress;
-// 画面から足した企画（#419）。読み書きと決まりだけで、まだ呼ばない。
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "企画を足す・外す API を入れるときに呼び始める（#419）"
-    )
-)]
 mod project_registry;
 mod redact;
 mod screen;
@@ -122,6 +114,8 @@ pub use service::{
     RunningRelease, SecondReview, Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
 };
 pub use service::{IconSuggest, RepoAbout};
+// 画面から足した企画（service/project_registry.rs、#419）。
+pub use service::{ProjectRegistry, RepoRules};
 pub use service_lock::{ServiceLock, hold_service_lock};
 // ハーネスの作業の追記・プラグイン・権限のモードを起動の設定に重ねる（deck-eval も使う）。
 pub use service::apply_work_harness;

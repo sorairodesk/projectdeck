@@ -1,5 +1,5 @@
 //! 画面から足した企画（#419）。`<data_dir>/projects.json` の形と読み書き、設定ファイルの企画との合わせ方、
-//! 足してよいかの決まりを持つ。GitHub も DB も触らず、要るものは呼ぶ側が渡す。
+//! 足してよいかの決まりを持つ。GitHub も DB も触らず、要るものは呼ぶ側（`service/project_registry.rs`）が渡す。
 //!
 //! - 設定のファイル（`config.json`）は書き換えない。同じ ID か同じリポジトリがあれば、設定のファイルが勝つ。
 //! - 1件ずつ読む。読めない件と知らない欄（新しい版が書いたもの）は、使わずに残し、書き戻すときも消さない。
@@ -282,6 +282,10 @@ impl Saved {
     }
 
     /// 企画を外す。もう外してあれば、前の時刻のまま。足した企画になければ `false`。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "外す API（#419 の1段目の残り）で使う")
+    )]
     pub(crate) fn remove(&mut self, id: &ProjectId, now: Timestamp) -> bool {
         let Some(entry) = self.entry_mut(id) else {
             return false;
@@ -387,6 +391,8 @@ pub(crate) enum RefusalKind {
 pub(crate) struct Refusal {
     pub(crate) kind: RefusalKind,
     pub(crate) message: String,
+    /// この ID なら、前の記録の続きとして足せる。
+    pub(crate) former: Option<ProjectId>,
 }
 
 impl Refusal {
@@ -394,6 +400,7 @@ impl Refusal {
         Self {
             kind: RefusalKind::Conflict,
             message: message.into(),
+            former: None,
         }
     }
 
@@ -401,6 +408,7 @@ impl Refusal {
         Self {
             kind: RefusalKind::Invalid,
             message: message.into(),
+            former: None,
         }
     }
 }
@@ -513,22 +521,28 @@ fn resume(
         )));
     }
     let removed = resolved.removed.iter().find(|p| same_id(&p.id, id));
+    // 大文字と小文字だけが違う ID が2つ残っていれば、丸ごと同じほうを見る。
+    let stored = around.stored.iter().find(|p| p.id == *id);
+    let stored = stored.or_else(|| around.stored.iter().find(|p| same_id(&p.id, id)));
+    let in_stored = stored.and_then(|p| p.repos.iter().find(|own| same_repo(own, repo)).cloned());
     // 使わずに残している件（リポジトリが重なる件）の ID で足すと、その件の陰に隠れて一覧に出ない。
     if let Some(first) = around.saved.first(id)
         && removed.is_none()
     {
+        let way = if in_stored.is_some() || first.has_repo(repo) {
+            "先にその企画を外す"
+        } else {
+            "別の ID にする"
+        };
         return Err(Refusal::conflict(format!(
-            "{PROJECTS_FILE} に、使っていない同じ ID「{}」の件がある。先にその企画を外す",
+            "{PROJECTS_FILE} に、使っていない同じ ID「{}」の件がある。{way}",
             first.id
         )));
     }
-    let stored = around.stored.iter().find(|p| same_id(&p.id, id));
     let Some(former) = removed.map(|p| &p.id).or(stored.map(|p| &p.id)) else {
         return Ok(None);
     };
-    let own = stored
-        .and_then(|p| p.repos.iter().find(|own| same_repo(own, repo)).cloned())
-        .or_else(|| removed?.repos().find(|own| same_repo(own, repo)));
+    let own = in_stored.or_else(|| removed?.repos().find(|own| same_repo(own, repo)));
     let Some(own) = own else {
         return Err(Refusal::conflict(format!(
             "ID「{former}」は、別のリポジトリの企画の記録に残っている。混ざらないよう、別の ID にする（前の\
@@ -553,16 +567,62 @@ fn former_id_refusal(shown: &str, repo: &RepoRef, around: &Around, resolved: &Re
     let continues =
         |id: &ProjectId| !in_use(id) && matches!(resume(id, repo, around, resolved), Ok(Some(_)));
     if let Some(former) = around.with_tracks.iter().find(|id| continues(id)) {
-        return Refusal::conflict(format!(
-            "{shown} の Track が企画「{former}」に残っている。ID を「{former}」にすると続きになる（名前は\
-             変えられる）"
-        ));
+        return Refusal {
+            former: Some(former.clone()),
+            ..Refusal::conflict(format!(
+                "{shown} の Track が企画「{former}」に残っている。ID を「{former}」にすると続きになる（名前は\
+                 変えられる）"
+            ))
+        };
     }
     let former = &around.with_tracks[0];
     Refusal::conflict(format!(
         "{shown} の Track が企画「{former}」に残っている。続けるには、設定のファイルに ID「{former}」で、使う\
          リポジトリを全部書く"
     ))
+}
+
+/// `repo` を足すときの、おすすめの ID と、前の記録の続きになるか。どの ID でも足せなければ、そのわけ。
+pub(crate) fn suggest(repo: &RepoRef, around: &Around) -> Result<(ProjectId, bool), Refusal> {
+    let own = slug(&repo.name);
+    let with_owner = slug(&format!("{}-{}", repo.owner, repo.name));
+    let head = &own.0[..own.0.len().min(MAX_NEW_ID_LEN - 2)];
+    let numbered = (2..=9).map(|n| slug(&format!("{head}-{n}")));
+    // 外した企画は、Track がなくても、前の ID で続ける（書類と会話が残っている）。
+    let resolved = around.saved.resolve(around.config);
+    let removed = resolved.removed.iter().filter(|p| p.has_repo(repo));
+    let mut first = None;
+    for id in removed
+        .map(|p| p.id.clone())
+        .chain([own.clone(), with_owner])
+        .chain(numbered)
+    {
+        // 名前は ID のあとで決めるので、いつも通る値で見る。
+        match place(&id, "-", repo, around) {
+            Ok(place) => return Ok((id, matches!(place, Place::Resume(_)))),
+            Err(Refusal {
+                former: Some(former),
+                ..
+            }) => return Ok((former, true)),
+            Err(refusal) => first.get_or_insert(refusal),
+        };
+    }
+    Err(first.expect("候補は1つ以上ある"))
+}
+
+/// 新しい ID に使える形にした名前。使える文字がなければ `project`。
+fn slug(name: &str) -> ProjectId {
+    let mut id = String::new();
+    for c in name.chars() {
+        match c.to_ascii_lowercase() {
+            c if c.is_ascii_alphanumeric() => id.push(c),
+            _ if id.is_empty() || id.ends_with('-') => {}
+            _ => id.push('-'),
+        }
+    }
+    id.truncate(MAX_NEW_ID_LEN);
+    let id = id.trim_end_matches('-');
+    ProjectId(if id.is_empty() { "project" } else { id }.into())
 }
 
 /// 画面で新しく決める ID の形。
