@@ -659,17 +659,13 @@ impl<R: AgentRuntime> ProcessPool<R> {
         session: &SessionId,
         generation: LaunchGeneration,
     ) -> Result<(), ApprovalAnswerErrorKind> {
-        let mine = match self.inner.executor_name() {
-            crate::CodexAppServerExecutor::NAME => ExecutorRoute::CodexAppServer,
-            _ => ExecutorRoute::ClaudeCode,
+        let Some(tracked) = self.sessions.get(session) else {
+            return Err(ApprovalAnswerErrorKind::StaleGeneration);
         };
-        if route != mine {
+        if route != tracked.spec.route {
             return Err(ApprovalAnswerErrorKind::WrongRoute);
         }
-        let running = matches!(
-            self.sessions.get(session).map(|t| &t.slot),
-            Some(Slot::Running { .. })
-        );
+        let running = matches!(tracked.slot, Slot::Running { .. });
         if !running || self.inner.generation(session) != Some(generation) {
             return Err(ApprovalAnswerErrorKind::StaleGeneration);
         }

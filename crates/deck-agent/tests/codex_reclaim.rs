@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use codex_support::*;
 use deck_agent::{
-    AgentError, AgentRuntime, ApprovalChoice, BotStopRequest, CliRuntime, StopOp, StopPort,
+    AgentError, AgentRuntime, ApprovalChoice, BotStopRequest, CliRuntime, ExecutorRoute, StopOp,
+    StopPort,
 };
 use deck_api::{DeckEvent, HostId, SessionId, SessionState};
 use serde_json::json;
@@ -408,6 +409,55 @@ fn a_close_waits_once_and_the_end_comes_when_the_rest_is_gone() {
     assert_eq!(b.h.runtime.close(&b.h.session), Err(gone));
 }
 
+/// `begin_close` は待たない。止まらない子でもすぐ戻り、消えたら `Done` が1回出て、持ち物を手放す。
+#[test]
+fn a_close_that_does_not_wait_ends_later() {
+    let mut b = Bench::asking(Opts::default());
+    let world = b.h.world();
+    world.descendants_alive.store(true, SeqCst);
+    let session = b.h.session.clone();
+    for _ in 0..3 {
+        let started = Instant::now();
+        assert_eq!(b.h.runtime.begin_close(&session), Ok(()));
+        assert!(started.elapsed() < 50 * MS, "{:?}", started.elapsed());
+    }
+    b.assert_ending("待たずに閉じた");
+    assert_eq!(world.count_method("turn/interrupt"), 1);
+    b.assert_ends(SessionState::Done, "待たずに閉じた");
+    let gone = Err(AgentError::NotOwned(session.clone()));
+    assert_eq!(b.h.runtime.begin_close(&session), gone);
+}
+
+/// 自分で落ちて、終わりも渡した会話は、`begin_close` でも手放す。
+#[test]
+fn closing_what_has_already_ended_lets_go_of_it() {
+    let mut b = Bench::new(Opts::default());
+    let session = b.h.session.clone();
+    b.h.world().crash();
+    b.assert_ends(SessionState::Failed, "落ちた");
+    assert_eq!(b.h.runtime.begin_close(&session), Ok(()));
+    let gone = Err(AgentError::NotOwned(session.clone()));
+    assert_eq!(b.h.runtime.close(&session), gone);
+    b.h.drain();
+    assert_eq!(ends(&b.h.events), [SessionState::Failed]);
+}
+
+/// 経路の違う起動は、何も起こさずに断る。
+#[test]
+fn a_launch_of_another_route_is_refused() {
+    let (opts, port) = (Opts::default(), StopPort::new(1));
+    let launcher = launcher(&opts);
+    let mut codex = runtime(&launcher, &opts, &port);
+    let mut other = spec(None);
+    other.route = ExecutorRoute::ClaudeCode;
+    codex.start(other).unwrap_err();
+    assert_eq!(launcher.launches.load(SeqCst), 0);
+    let claude = deck_agent::fake::FakeCliLauncher::default();
+    let mut runtime = CliRuntime::new(claude, HostId("h".into()));
+    let refused = runtime.start(spec(None)).unwrap_err();
+    assert!(refused.to_string().contains("経路"), "{refused}");
+}
+
 /// まとめて閉じるときも、待つのは1つ分で、全部の上限を超えない。
 #[test]
 fn closing_together_shares_the_limit() {
@@ -529,6 +579,7 @@ fn kept_without_a_session(fenced: bool) {
     world.descendants_alive.store(false, SeqCst);
     assert_eq!(start(), AgentError::DescendantsRunning);
     assert_eq!((runtime.unreaped().len(), port.registered().len()), (1, 1));
+    assert_eq!(runtime.begin_close(&session), Err(AgentError::NotReaped));
     world.group_unknown.store(false, SeqCst);
     let until = Instant::now() + 5000 * MS;
     while !runtime.unreaped().is_empty() {

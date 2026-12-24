@@ -592,6 +592,7 @@ mod tests {
 
     fn spec() -> LaunchSpec {
         LaunchSpec {
+            route: Default::default(),
             role: SessionRole::Chat,
             started_by: crate::StartedBy::Bot,
             bot_work: false,

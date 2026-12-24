@@ -73,6 +73,8 @@ impl fmt::Debug for ImageInput {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchSpec {
     pub role: SessionRole,
+    /// 動かす実行役の経路。違う実行役の runtime は、起動を断る。
+    pub route: ExecutorRoute,
     /// 起動元（#773）。既定は `Bot` で、利用者が画面・API から直接始める入口だけが `Manual` を入れる。
     pub started_by: crate::StartedBy,
     /// bot が仕事を送った実行として起こす（#773）。起動元とは別で、手動で始めたセッションにも付く。
@@ -380,15 +382,17 @@ impl std::error::Error for AgentError {}
 /// 起動を待たない実行役（Codex）が、起動のあとに知らせること。どれも、1つの世代のもの。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutorSignal {
-    /// 準備ができた。最初の発言は、もう渡してある（準備の途中の中断で取り消したものを除く）。
+    /// 準備ができた。
     Ready {
         session: SessionId,
         generation: LaunchGeneration,
         /// 提供元の会話の ID。再開に使う。
         thread_id: String,
+        /// 最初の発言を渡した。`false` は、なかったか、準備の途中の中断で取り消した。
+        prompted: bool,
     },
     /// 準備ができなかった。最初の発言は渡していない。このあと、消えたと確かめてから `Failed` になる。Deck が
-    /// 閉じ始めたあとの失敗は、知らせないことがある。
+    /// 閉じ始めたあとの失敗は、知らせない。
     Refused {
         session: SessionId,
         generation: LaunchGeneration,
@@ -507,6 +511,11 @@ pub trait AgentRuntime: Send {
     /// 取り下げたとき）。deck-service は自分で `AttentionResolved` を作らず、この出来事を記録する。
     /// [`ApprovalSender`] で答えた分と期限にした分は出ない（答えを保存した側が記録する）。
     fn close(&mut self, session: &SessionId) -> Result<(), AgentError>;
+    /// 終わりを頼むだけで、待たない。終わったことは、出来事（`Done`・`Failed`）で知らせる。待たない終わらせ方を持たない
+    /// 実装（Claude）は、[`Self::close`] と同じ。
+    fn begin_close(&mut self, session: &SessionId) -> Result<(), AgentError> {
+        self.close(session)
+    }
     /// いくつかのセッションをまとめて終わらせる。穏やかな終わりを待つ時間を分け合うので、裏の作業があって自分で
     /// 終わらないプロセスが多くても、その時間は1つ分で済む（#1237）。CLI の runtime は、いくつあっても約20秒までに戻る。
     /// それまでに終わりを確かめられなかったものは `Err` で、「回収待ち」（[`Self::unreaped`]）に残る。返す値は、渡した順の

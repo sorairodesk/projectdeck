@@ -466,7 +466,7 @@ where
     }
 
     /// Codex に終わりを頼む。待たない。もう終わらせているか、自分で終わっていれば、終わり方は変えない。
-    fn begin_close(&mut self, session: &SessionId) {
+    fn ask_to_end(&mut self, session: &SessionId) {
         let Some(handle) = self.sessions.get(session) else {
             return;
         };
@@ -682,6 +682,9 @@ where
     L::Reader: 'static,
 {
     fn start(&mut self, mut spec: LaunchSpec) -> Result<StartedSession, AgentError> {
+        if spec.route != self.launcher.executor().route() {
+            return Err(AgentError::Spawn("この実行役の経路ではない".into()));
+        }
         let id = match &spec.start {
             StartFrom::Resume(id) => id.clone(),
             StartFrom::New | StartFrom::Fork(_) => match spec.session_id.take() {
@@ -1161,7 +1164,7 @@ where
             return self.recheck(session);
         }
         if self.handle(session)?.sup.reclaim.is_some() {
-            self.begin_close(session);
+            self.ask_to_end(session);
             return self.wait_reclaimed(session, None);
         }
         let handle = self
@@ -1173,13 +1176,29 @@ where
         closed.remove(0)
     }
 
+    fn begin_close(&mut self, session: &SessionId) -> Result<(), AgentError> {
+        // 会話になる前に失敗した子は、もう止めている。
+        if self.unreaped.contains_key(session) {
+            return Err(AgentError::NotReaped);
+        }
+        let handle = self.handle(session)?;
+        if handle.sup.reclaim.is_none() {
+            return self.close(session);
+        }
+        let told = handle.reclaimed;
+        self.ask_to_end(session);
+        if told {
+            // 終わりはもう渡してある。
+            self.settle_reclaimed(session);
+        }
+        Ok(())
+    }
+
     /// 全部に先に終わりを頼み、待つ時間を分け合う。
     fn close_all(&mut self, sessions: &[SessionId]) -> Vec<Result<(), AgentError>> {
         let end = Instant::now() + self.close_all_limit;
         if self.launcher.executor().route() == ExecutorRoute::CodexAppServer {
-            sessions
-                .iter()
-                .for_each(|session| self.begin_close(session));
+            sessions.iter().for_each(|session| self.ask_to_end(session));
             let wait = |session| self.wait_reclaimed(session, Some(end));
             return sessions.iter().map(wait).collect();
         }
