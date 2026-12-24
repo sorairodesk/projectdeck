@@ -18,7 +18,7 @@ use deck_api::PrReviewState;
 use deck_sources::QueuePr;
 use deck_store::StoredState;
 
-use super::withdraw::{held, last_entry, latest_review, not_ours};
+use super::withdraw::{held, last_entry, not_ours};
 use super::*;
 
 /// 進まないかもしれない PR の1件。
@@ -53,8 +53,14 @@ fn why(
         return None;
     }
     // 利用者がカードから外した件は `Removed` で、レビューの記録は「入れた」のまま。自分で外したので知らせない。
-    let review = latest_review(state, config, pr)
-        .filter(|r| r.head_sha == pr.head_sha && r.state != PrReviewState::Closed);
+    // 前の head に戻した PR では、今の head の記録が一番新しいとは限らない。
+    let review = state.pr_reviews.iter().rev().find(|r| {
+        same_repo(r.pr.repo(), &config.repo)
+            && r.pr.number().0 == pr.number
+            && r.base == config.base
+            && r.head_sha == pr.head_sha
+            && r.state != PrReviewState::Closed
+    });
     let entered = review.is_some_and(|r| r.state == PrReviewState::Enqueued);
     let last = last_entry(state, config, pr).map(|entry| entry.state);
     if entered && last == Some(MergeQueueState::Removed) {

@@ -19,10 +19,6 @@ fn opened_with_a_conflict() -> Harness {
     h
 }
 
-fn writes(h: &Harness, write: &str) -> usize {
-    h.writes().iter().filter(|w| *w == write).count()
-}
-
 /// 衝突が解けてからレビューを通っても、通ってから解けても、自動マージが有効になって入る。
 #[test]
 fn a_pr_opened_with_a_conflict_goes_in_once_it_is_fixed() {
@@ -253,18 +249,62 @@ fn a_pr_that_lost_its_entry_is_left_alone_when_deck_has_no_say() {
     }
 }
 
-/// 利用者がカードから外した head は、別の head から戻しても、入れ直さない。
+/// PR 1 に `head` を push する。`h1` は、初めに通した head。
+fn push(h: &Harness, head: &str) {
+    let change = if head == "h1" { "+change" } else { head };
+    diff(h, change);
+    h.push(1, head);
+}
+
+/// 利用者がカードから外したら、別の head を push してから前に通した head に戻しても、入れ直さない。
 #[test]
-fn a_head_the_user_removed_stays_out_after_a_force_push() {
-    let h = queued();
-    remove(&h);
+fn a_pr_the_user_removed_stays_out_after_a_force_push_back() {
+    // Deck が入れた件を外した。
+    let first = queued();
+    remove(&first);
+    first.reviewer.reject(1, "直す");
+    push(&first, "h1b");
+    settle(&first);
+    // 件だけが終わったあと、利用者が入れて外した。そのあと別の head が通って入った。
+    let own = left_behind(Lost::Label);
+    own.enqueue(1);
+    settle(&own);
+    remove(&own);
+    settle(&own);
+    assert_eq!(live(&own), STOPPED);
+    push(&own, "h1b");
+    settle(&own);
+    assert_eq!(live(&own), (true, true));
+    // 件だけが終わったあと、別の head が通って入り、利用者がそれを外した。
+    let other = left_behind(Lost::Label);
+    push(&other, "h1b");
+    settle(&other);
+    assert_eq!(live(&other), (true, true));
+    remove(&other);
+    for (case, h) in [
+        ("初めの件", first),
+        ("利用者の件", own),
+        ("別の head", other),
+    ] {
+        push(&h, "h1");
+        settle(&h);
+        settle(&h);
+        assert_eq!(live(&h), STOPPED, "{case}");
+        assert_ne!(h.entry(1).state, MergeQueueState::Waiting, "{case}");
+    }
+}
+
+/// 前に通した head に戻して待たせた PR は、見送りとしてカードに出ているので、止まりには数えない。
+#[test]
+fn a_pr_told_to_wait_after_a_force_push_back_is_not_counted_as_stuck() {
+    let h = left_behind(Lost::Label);
     h.reviewer.reject(1, "直す");
-    diff(&h, "+another change");
-    h.push(1, "h1b");
-    tick_with_workflow(&h);
-    diff(&h, "+change");
-    h.push(1, "h1");
+    push(&h, "h1b");
+    settle(&h);
+    wait_for_another(&h, false);
+    push(&h, "h1");
     settle(&h);
     assert_eq!(live(&h), STOPPED);
-    assert_eq!(writes(&h, "label #1 queue"), 1);
+    let stuck = h.service.stuck_prs().prs;
+    assert!(stuck.is_empty(), "{stuck:?}");
 }

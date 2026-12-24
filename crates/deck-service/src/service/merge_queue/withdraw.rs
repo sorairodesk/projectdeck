@@ -275,9 +275,12 @@ fn left_behind<'a>(
             && entered_by(state, entry).is_some_and(|r| r.state == PrReviewState::Enqueued)
     };
     let last = last_entry(state, config, pr)?;
-    let entered =
-        in_repo(&state.merge_queue, config).find(|e| review.entry.as_ref() == Some(&e.id));
-    let kept_out = removed_by_user(last) || entered.is_some_and(removed_by_user);
+    // 利用者がこの head を入れるか外すかしていれば、そのあと別の head を入れていても、入れ直さない。
+    let here = in_repo(&state.merge_queue, config)
+        .filter(|e| e.pr.number().0 == pr.number && e.head_sha == pr.head_sha)
+        .max_by_key(|e| e.enqueued_at);
+    let kept_out = removed_by_user(last)
+        || here.is_some_and(|e| entered_by(state, e).is_none() || removed_by_user(e));
     (!kept_out && (queue.pr_gate)(state, &config.repo, pr).is_ok()).then_some(review)
 }
 
