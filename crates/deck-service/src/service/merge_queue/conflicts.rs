@@ -77,6 +77,16 @@ fn done(late: bool) -> String {
     }
 }
 
+impl MergeQueue {
+    /// 衝突のラベルの付いた PR を、間隔を待たずに読み直す。断られた回数は残す。
+    pub(super) fn check_conflict_now(&self, config: &QueueRepo, number: u32) {
+        let id = (repo_name(config), number);
+        if let Some((_, retry)) = lock(&self.conflicts).checked.get_mut(&id) {
+            *retry = retry.read_now();
+        }
+    }
+}
+
 impl Service {
     /// 衝突している `pr`（head は `head`）にラベルを付け、自動マージを外して、知らせる衝突に足す。どれかを
     /// 確かめられなければ `false` を返してやめ、次の回に足りない分だけを行う。
@@ -210,9 +220,13 @@ impl Service {
                 continue;
             }
             let id = (key.clone(), pr.number);
+            // Deck が止めている PR は、付け直すかを決めず、衝突しているかだけを見る。
+            let stopped;
             {
                 let memory = lock(&queue.conflicts);
-                if held(pr) && !memory.letting_go.contains(&id) {
+                stopped = held(pr) && !memory.letting_go.contains(&id);
+                // 入れ直した件は [`Service::release_returned`] が見る。利用者がカードから外した PR は知らせない。
+                if stopped && super::withdraw::not_ours(&state, config, pr) {
                     continue;
                 }
                 if let Some((head, retry)) = memory.checked.get(&id)
@@ -222,7 +236,7 @@ impl Service {
                     continue;
                 }
             }
-            let not_yet = super::withdraw::not_yet(&state, config, pr, open);
+            let not_yet = stopped || super::withdraw::not_yet(&state, config, pr, open);
             if let Err(error) = self.restore_one(queue, config, pr, &id, not_yet, now) {
                 eprintln!(
                     "deck-service: 衝突の解けた {}#{} の自動マージを戻せない: {error}",
