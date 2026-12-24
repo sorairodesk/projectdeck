@@ -7,13 +7,12 @@
 //! まとめて送り終えたら、組・答え・外したものを1件の記録としてサービスに残す。
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use deck_api::attention_groups::RecordGroupAnswerRequest;
 use deck_api::{AnswerRequest, AttentionId, AttentionItem};
 use leptos::prelude::*;
 
-use crate::attention_merge;
+use crate::attention_merge::{self, Forwards};
 use crate::view::small::{click_fn, spawn_local};
 use crate::view::time::now;
 use crate::{answer, client};
@@ -24,21 +23,10 @@ const ASK_CHARS: usize = 40;
 const SWITCH: &str = r#"[data-ui="merge-forward"]"#;
 
 thread_local! {
-    /// 切り替えを入れた判断待ちと、答えが届いたら同じ答えを送る組。
-    static FORWARDS: RefCell<HashMap<AttentionId, Plan>> = RefCell::new(HashMap::new());
+    /// 切り替えと、答えが届いたら同じ答えを送る組。
+    static FORWARDS: RefCell<Forwards> = RefCell::default();
     /// 最後にまとめて送った結果。
     static REPORT: ArcRwSignal<Option<ForwardReport>> = ArcRwSignal::new(None);
-}
-
-/// 答えが届いたら同じ答えを送る組。
-#[derive(Default)]
-pub(super) struct Plan {
-    /// 同じ答えを送る相手。
-    pub targets: Vec<AttentionItem>,
-    /// 似ているが、選択肢などが違うので送らないもの。
-    pub skipped: Vec<AttentionId>,
-    /// 似ているが、利用者が組から外したもの。
-    pub excluded: Vec<AttentionId>,
 }
 
 /// まとめて送った結果。
@@ -56,50 +44,41 @@ fn report() -> ArcRwSignal<Option<ForwardReport>> {
     REPORT.with(Clone::clone)
 }
 
-/// `id` の答えが届いたら、`plan` の相手にも同じ答えを送る。相手がなければ、覚えていたものを忘れる。
-///
-/// `answering`（もう答えて、送る待ちか送っている）なら、答えたときに見せた相手だけを残し、あとから来た
-/// 似た判断待ちは足さない。
-pub(super) fn set_plan(id: &AttentionId, mut plan: Plan, answering: bool) {
-    FORWARDS.with(|f| {
-        let mut f = f.borrow_mut();
-        let shown = f.get(id).filter(|_| answering);
-        if let Some(shown) = shown {
-            attention_merge::keep_shown(&mut plan.targets, &shown.targets);
-        } else if plan.targets.is_empty() {
-            f.remove(id);
-            return;
-        }
-        f.insert(id.clone(), plan);
-    });
+/// 切り替えと送り先の覚えを読み書きする。
+pub(super) fn with<R>(f: impl FnOnce(&mut Forwards) -> R) -> R {
+    FORWARDS.with(|forwards| f(&mut forwards.borrow_mut()))
 }
 
-/// `id` に切り替えが入っているか。
-pub(super) fn is_on(id: &AttentionId) -> bool {
-    FORWARDS.with(|f| f.borrow().contains_key(id))
-}
-
-/// `id` に答え始める。切り替えが画面に出ていなければ、残っている送り先を忘れる。
-///
-/// 送り先の覚えは、「あとで見る」に回したり、答えてから画面を移って取り消したりすると残る。切り替えの見えない所
-/// （「あとで見る」の中、右の欄など）で答えたときに、見ていない判断待ちへも送らないようにする（#1018）。
-pub(crate) fn answer_started(id: &AttentionId) {
-    let shown = document()
+/// `id` の切り替えが、いま画面に出ているか。
+fn seen(id: &AttentionId) -> bool {
+    document()
         .query_selector(SWITCH)
         .ok()
         .flatten()
-        .and_then(|switch| switch.get_attribute("data-ui-key"));
-    if shown.as_ref() != Some(&id.0) {
-        FORWARDS.with(|f| f.borrow_mut().remove(id));
-    }
+        .and_then(|switch| switch.get_attribute("data-ui-key"))
+        .as_ref()
+        == Some(&id.0)
+}
+
+/// `id` に答え始めた。どの道の答えも、送る前にここを通る。`again` は、送るのを待っている間の押し直し。
+/// 届かなかった答えの送り直しは通らず、答えたときの送り先を引き継ぐ。
+pub(crate) fn answer_started(id: &AttentionId, again: bool) {
+    let seen = seen(id);
+    with(|f| f.answer(id, seen, again));
+}
+
+/// 持っていた `id` の答えを取り消した。
+pub(crate) fn answer_undone(id: &AttentionId) {
+    let seen = seen(id);
+    with(|f| f.undo(id, seen));
 }
 
 /// 判断待ちに答えが届いた（サービスが返した閉じた判断待ち）。切り替えを入れていれば、組のほかへも送る。
 pub(crate) fn answered(item: &AttentionItem) {
-    let Some(plan) = FORWARDS.with(|f| f.borrow_mut().remove(&item.id)) else {
+    let Some(plan) = with(|f| f.take(&item.id)) else {
         return;
     };
-    let Some(given) = item.answer.clone().filter(|_| !plan.targets.is_empty()) else {
+    let Some(given) = item.answer.clone() else {
         return;
     };
     let item = item.clone();

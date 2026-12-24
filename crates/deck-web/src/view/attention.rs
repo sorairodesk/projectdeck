@@ -27,7 +27,7 @@ use wasm_bindgen::closure::Closure;
 use web_sys::ResizeObserver;
 
 use crate::attention_context::{Conversation, Links, conversation_of, project_of, related_threads};
-use crate::attention_merge::{self, MergeGroup};
+use crate::attention_merge::{self, MergeGroup, Plan};
 use crate::attention_seen::{DWELL_MS, SeenGate, SeenSent};
 use crate::sort::SmallSort;
 use crate::sync::Shared;
@@ -58,7 +58,7 @@ const MAX_CONTEXT_MEDIA: usize = 4;
 
 pub(super) use decision_band::{AttentionBudgetLine, DecisionBand};
 pub(super) use feedback::MaterialMarkButton;
-pub(super) use forward::{answer_started, answered};
+pub(super) use forward::{answer_started, answer_undone, answered};
 pub(super) use keys::{Keys, Move, focus_row, has_draft, press};
 
 /// カードの問い。権限の確認の題名はツール名を入れた1行なので平文のまま、ほかは Markdown で描く
@@ -408,7 +408,7 @@ pub fn AttentionPage(
                             Some(item) => view! {
                                 <forward::EarlierAnswers item=item.clone() resolved=resolved />
                                 <AttentionCard item=item.clone() />
-                                <MergeNote item=item.clone() groups=merge excluded=excluded entries=entries selected=selected shared=shared />
+                                <MergeNote item=item.clone() groups=merge excluded=excluded entries=entries selected=selected />
                                 <SnoozeControl item=item.clone() />
                                 <AttentionContext shared=shared item=item />
                                 <p class="weak">"会話の続きは iPhone か Mac のアプリで行います。"</p>
@@ -500,7 +500,7 @@ fn watch_keys(on: PageKeys) {
         let item = current.get_untracked();
         // 「似た N 件にも同じ答えを送る」を入れていて、送り先に戻せない判断があれば、A を効かせない。
         let forwards_heavy = item.as_ref().is_some_and(|item| {
-            forward::is_on(&item.id)
+            forward::with(|f| f.is_on(&item.id))
                 && entries
                     .with_untracked(|entries| {
                         let entries = entries.as_deref().unwrap_or_default();
@@ -861,7 +861,6 @@ fn MergeNote(
     excluded: RwSignal<HashSet<AttentionId>>,
     entries: Memo<Option<Vec<Entry>>>,
     selected: RwSignal<Option<AttentionId>>,
-    shared: Shared,
 ) -> impl IntoView {
     let id = item.id.clone();
     let split = {
@@ -872,94 +871,105 @@ fn MergeNote(
             })
         })
     };
-    let on = RwSignal::new(forward::is_on(&id));
-    // 切り替えと組の顔ぶれに合わせて、答えが届いたら送る相手を覚え直す。この1件が一覧から消えたら
-    // （答えた）、覚えた相手はそのままにする。答えが届くより先に一覧が更新されると組がほどけ、送る相手を
-    // 忘れてしまうため（#718 のキーボードの検査で見つけた）。答えずに「あとで見る」に回して消えたときは、切り替えも
-    // 見えなくなるので、切に戻す。
-    let unanswered = {
-        let id = id.clone();
+    let on = RwSignal::new(forward::with(|f| f.is_on(&id)));
+    // いま見せている送り先。
+    let plan = {
+        let item = item.clone();
         move || {
-            let open = shared
-                .snapshot
-                .try_with_untracked(|s| {
-                    s.as_ref()
-                        .is_some_and(|s| s.attention.iter().any(|a| a.id == id))
+            let mut plan = Plan::default();
+            split.with(|s| {
+                if let Some(MergeSplit { can, cannot, .. }) = s {
+                    plan.targets = can.clone();
+                    plan.skipped = cannot.iter().map(|(other, _)| other.id.clone()).collect();
+                }
+            });
+            // 記録に残すのは、外さなければこの組に入っていたものだけ。
+            plan.excluded = excluded.with(|excluded| {
+                entries.with(|e| {
+                    e.iter()
+                        .flatten()
+                        .map(|e| &e.item)
+                        .filter(|other| excluded.contains(&other.id))
+                        .filter(|other| attention_merge::similar(&item, other).is_some())
+                        .map(|other| other.id.clone())
+                        .collect()
                 })
-                .unwrap_or(false);
-            open && !crate::view::answer::is_pending(&id)
+            });
+            plan
         }
     };
+    // 切り替えと組の顔ぶれに合わせて、見せている送り先を覚え直す。この1件が一覧から消えたら（答えた、「あとで
+    // 見る」に回した）、切り替えも見えなくなるので切に戻す。答えたときの送り先は、答えが届くより先に一覧が
+    // 更新されて組がほどけても残る（#718 のキーボードの検査で見つけた）。
     {
-        let unanswered = unanswered.clone();
         let id = id.clone();
-        let item = item.clone();
+        let plan = plan.clone();
         effect(move |_| {
             let open = entries.with(|e| {
                 e.as_ref()
                     .is_some_and(|e| e.iter().any(|entry| entry.item.id == id))
             });
             if !open {
-                if unanswered() {
-                    on.set(false);
-                    forward::set_plan(&id, forward::Plan::default(), false);
-                }
+                on.maybe_update(|on| std::mem::replace(on, false));
+                forward::with(|f| f.put_away(&id));
                 return;
             }
-            let mut plan = forward::Plan::default();
-            let answering = on.get() && crate::view::answer::is_pending(&id);
-            if on.get() {
-                split.with(|s| {
-                    if let Some(MergeSplit { can, cannot, .. }) = s {
-                        plan.targets = can.clone();
-                        plan.skipped = cannot.iter().map(|(other, _)| other.id.clone()).collect();
-                    }
-                });
-                // 記録に残すのは、外さなければこの組に入っていたものだけ。
-                plan.excluded = excluded.with(|excluded| {
-                    entries.with(|e| {
-                        e.iter()
-                            .flatten()
-                            .map(|e| &e.item)
-                            .filter(|other| excluded.contains(&other.id))
-                            .filter(|other| attention_merge::similar(&item, other).is_some())
-                            .map(|other| other.id.clone())
-                            .collect()
-                    })
-                });
+            let shown = if on.get() { plan() } else { Plan::default() };
+            // 送り先がなくなると切り替えも消える。次に似たものが来たときは、切から始める。
+            if shown.targets.is_empty() {
+                on.maybe_update(|on| std::mem::replace(on, false));
             }
-            forward::set_plan(&id, plan, answering);
+            forward::with(|f| f.show(&id, shown));
         });
     }
-    // 答えずに画面を離れたら忘れる。答えて閉じた（または送る待ちの）ものは、届いたときに送るので残す。
+    // 画面を離れたら、答えていなければ切り替えを忘れる。取り消せる間は、戻ってきたときのために残す。
     {
         let id = id.clone();
         on_cleanup(move || {
-            if unanswered() {
-                forward::set_plan(&id, forward::Plan::default(), false);
+            if !crate::view::answer::is_pending(&id) {
+                forward::with(|f| f.put_away(&id));
             }
         });
     }
+    let id = StoredValue::new(id);
     move || {
         let MergeSplit {
             others,
             can,
             cannot,
         } = split.get()?;
-        let group_reason = groups
-            .with(|groups| attention_merge::group_of(groups, &id).map_or("", |group| group.reason));
+        let group_reason = groups.with(|groups| {
+            id.with_value(|id| {
+                attention_merge::group_of(groups, id).map_or("", |group| group.reason)
+            })
+        });
         let text = format!(
             "似た判断待ちがほかに {} 件あります（{group_reason}）。同じ答えでよいか、合わせて見てください。",
             others.len(),
         );
         let toggle = (!can.is_empty()).then(|| {
-            let label = format!("似た {} 件にも同じ答えを送る", can.len());
+            let count = can.len();
+            // 答えたあとに似たものが来ても、送るのは答えたときの分だけ。
+            let label = move || {
+                let going = (on.get() && id.with_value(crate::view::answer::is_pending))
+                    .then(|| id.with_value(|id| forward::with(|f| f.going(id))))
+                    .flatten();
+                format!("似た {} 件にも同じ答えを送る", going.unwrap_or(count))
+            };
+            let plan = plan.clone();
             view! {
-                <label class="merge-forward" data-ui="merge-forward" data-ui-key=id.0.clone()>
+                <label class="merge-forward" data-ui="merge-forward" data-ui-key=id.with_value(|id| id.0.clone())>
                     <input
                         type="checkbox"
                         prop:checked=move || on.get()
-                        on:change=change_fn(move |event| on.set(event_target_checked(&event)))
+                        on:change=change_fn(move |event| {
+                            let checked = event_target_checked(&event);
+                            on.set(checked);
+                            if checked {
+                                let plan = untrack(&plan);
+                                forward::with(|f| f.switch_on(&id.get_value(), plan));
+                            }
+                        })
                     />
                     <span>{label}</span>
                 </label>
