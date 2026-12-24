@@ -276,6 +276,30 @@ async fn the_morning_summary_lists_what_happened_during_the_last_night() {
     assert!(summary.waiting[0].display.is_some(), "画面に出す形に整える");
 }
 
+/// 夜より前に開いた、期限で進める質問は、期限が夜の終わりより前に来て待たせたものだけを入れる（#829・#920）。
+#[tokio::test]
+async fn the_morning_summary_leaves_out_proceeds_not_due_before_the_night_ends() {
+    let h = harness();
+    let hour = 3600;
+    let asked = |id: &str, deadline: i64| {
+        let mut item = attention(id, AttentionKind::Decision);
+        item.created_at = at(T0 - 60);
+        item.on_timeout = TimeoutDefault::Proceed;
+        item.deadline = Some(at(deadline));
+        DeckEvent::AttentionOpened(item)
+    };
+    h.emit(vec![
+        asked("due", T0 + 8 * hour - 1),
+        asked("at_the_end", T0 + 8 * hour),
+        asked("later", T0 + 9 * hour),
+    ]);
+    night_until(&h, T0 + 8 * hour);
+    h.advance(8 * hour);
+    let summary: OvernightSummary = read(h.get("/v2/overnight/summary").await).await;
+    let ids: Vec<_> = summary.waiting.iter().map(|a| a.id.0.as_str()).collect();
+    assert_eq!(ids, ["due"]);
+}
+
 #[tokio::test]
 async fn the_morning_summary_is_pushed_once_when_the_night_ends() {
     let dir = tempfile::tempdir().unwrap();
