@@ -1658,14 +1658,89 @@ fn commands_of_a_running_turn_are_not_left_behind() {
     assert_eq!(s.state(), SessionState::Working);
 }
 
-/// 追加の権限を求めるコマンドは、カードに出していないので許可できない。同じ ID で中身だけを変えた再送も断る。
+/// `list` で消すのは、出した時に知っていた、残ったコマンドだけ。動いているターンのものは、載っていなくても消さない。
 #[test]
-fn extra_permissions_cannot_be_allowed() {
-    let ask = |s: &mut S, extra: Value| {
+fn a_list_only_settles_what_it_was_asked_about() {
+    let mixed = || {
+        let mut s = working();
+        s.command("tu1", "a");
+        stop(&mut s);
+        s.started(Some("th1"), "tu2");
+        s
+    };
+    // `list` を待つ間に、頼んでいないターンがコマンドを残して終わった。
+    let mut s = mixed();
+    let out = s.completed("th1", "tu1");
+    let list = s.cleaned(&out);
+    s.command("tu2", "b");
+    s.completed("th1", "tu2");
+    s.listed(list, &[]);
+    assert!(s.0.busy() && s.0.background_tasks() == 1);
+    // 前から動いているコマンドは、ターンが終わってから数える。
+    let mut s = mixed();
+    s.command("tu2", "b");
+    let out = s.completed("th1", "tu1");
+    let list = s.cleaned(&out);
+    s.listed(list, &[]);
+    assert_eq!(s.0.background_tasks(), 0);
+    stop(&mut s);
+    let out = s.completed("th1", "tu2");
+    assert_eq!(s.0.background_tasks(), 1);
+    s.cleaned(&out);
+}
+
+/// 応答を待つ間のコマンドは、残ったものに数えない。応答より先に終われば、Deck が止めたときも片づける。
+#[test]
+fn commands_before_the_response_belong_to_the_message() {
+    let ask = json!({ "id": 9, "method": "unknown/ask", "params": {} });
+    let mut s = S::new();
+    let call = s.say("a").unwrap();
+    assert!(s.feed(ask).stop_started.is_some());
+    s.command("tu1", "a");
+    assert_eq!(s.0.background_tasks(), 0);
+    s.completed("th1", "tu1");
+    let out = s.accept(call, "tu1");
+    s.cleaned(&out);
+
+    // 終わらせる途中は、ターンが終わっても片づけを始めない。
+    let mut s = working();
+    s.command("tu1", "a");
+    s.0.set_closing();
+    assert_eq!(
+        interrupted(&s.0.interrupt_to_close("r", ts(T0)).unwrap()),
+        ["tu1"]
+    );
+    assert!(terminals(&s.completed("th1", "tu1")).is_empty());
+}
+
+/// Deck の `clean` が失敗した後に、利用者が止めた。もう1回だけ出す。期限は、最初に止めた時から数える。
+#[test]
+fn a_stop_by_the_user_retries_a_failed_clean_once() {
+    let mut s = S::with_leftover();
+    s.next_turn();
+    s.command("tu2", "b");
+    let ask = json!({ "id": 9, "method": "unknown/ask", "params": {} });
+    let serial = s.feed(ask).stop_started.unwrap();
+    let no = |out: &SessionOutput| {
+        let id = terminals(out)[0].1;
+        json!({ "id": id, "error": { "code": 1, "message": "no" } })
+    };
+    let out = s.completed("th1", "tu2");
+    s.feed(no(&out));
+    let out = s.0.interrupt("r", ts(T0)).unwrap();
+    assert!(out.stop_started.is_none() && s.0.stop_open(serial));
+    s.feed(no(&out));
+    assert!(s.0.interrupt("r", ts(T0)).unwrap().replies.is_empty());
+}
+
+/// 追加の権限を求めるコマンドと、端末への書き込みは、カードで見分けられないので許可できない。同じ ID で中身だけを変えた再送も断る。
+#[test]
+fn what_the_card_does_not_show_cannot_be_allowed() {
+    let ask = |s: &mut S, extra: Value, kind: Value| {
         s.feed(json!({
             "id": 5, "method": "item/commandExecution/requestApproval",
             "params": { "threadId": "th1", "turnId": "tu1", "itemId": "i", "command": "ls",
-                "cwd": "/work", "additionalPermissions": extra },
+                "cwd": "/work", "additionalPermissions": extra, "kind": kind },
         }))
     };
     let choices = |s: &S, out: &SessionOutput| {
@@ -1675,13 +1750,23 @@ fn extra_permissions_cannot_be_allowed() {
         });
         s.0.approval_choices(&card.unwrap().request_id)
     };
-    let mut s = working();
-    let out = ask(&mut s, Value::Null);
-    assert!(choices(&s, &out).contains(&ApprovalChoice::AllowOnce));
-    let out = ask(&mut s, json!({ "network": true }));
-    assert!(out.replies[0].contains("conflicting request id"));
-    let mut s = working();
-    let out = ask(&mut s, json!({ "network": true }));
-    let want = [ApprovalChoice::Deny, ApprovalChoice::Cancel];
-    assert_eq!(choices(&s, &out), want);
+    let odd = [
+        (json!({ "network": true }), Value::Null),
+        (Value::Null, json!("writeStdin")),
+    ];
+    for kind in [Value::Null, json!("command")] {
+        let mut s = working();
+        let out = ask(&mut s, Value::Null, kind);
+        assert!(choices(&s, &out).contains(&ApprovalChoice::AllowOnce));
+        for (extra, kind) in odd.clone() {
+            let out = ask(&mut s, extra, kind);
+            assert!(out.replies[0].contains("conflicting request id"));
+        }
+    }
+    for (extra, kind) in odd {
+        let mut s = working();
+        let out = ask(&mut s, extra, kind);
+        let want = [ApprovalChoice::Deny, ApprovalChoice::Cancel];
+        assert_eq!(choices(&s, &out), want);
+    }
 }

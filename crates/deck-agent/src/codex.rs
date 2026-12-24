@@ -1472,6 +1472,11 @@ impl CodexSession {
                     && extra.is_none()
                     && inside(&self.cwd, cwd);
                 let extra = extra.unwrap_or_default();
+                // 端末への書き込みなど、コマンドの実行でないもの。カードでは見分けられないので、許可できない。
+                let kind = params.get("kind").filter(|v| !v.is_null());
+                let kind = kind.filter(|v| **v != "command").map(Value::to_string);
+                let ok = ok && kind.is_none();
+                let kind = kind.unwrap_or_default();
                 (
                     fingerprint(&[
                         "command",
@@ -1479,6 +1484,7 @@ impl CodexSession {
                         cwd,
                         if network { "net" } else { "" },
                         &extra,
+                        &kind,
                     ]),
                     ok,
                     decisions,
@@ -2032,8 +2038,6 @@ impl ExecutorSession for CodexSession {
         if self.starting.as_ref().is_some_and(apart) {
             self.mark_stop(StopOf::Attempt, true, &mut out);
         }
-        // もう止めている途中のものも、利用者が頼んだことにする。
-        self.stops.iter_mut().for_each(|stop| stop.user = true);
         self.stop_commands(now, &mut out);
         self.refresh(now, &mut out);
         Ok(out)
