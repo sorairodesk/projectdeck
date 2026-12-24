@@ -136,6 +136,7 @@ pub struct Page {
 }
 
 /// ブラウザを、使っている途中でもすぐ止める。使っている側の呼び出しは、わけを返して終わる。
+#[derive(Clone)]
 pub struct Stopper(Weak<Browser>);
 
 impl Stopper {
@@ -519,7 +520,7 @@ impl Page {
             Act::Scroll { at, down } => self.scroll(at.as_deref(), *down)?,
         }
         let waiting = self.settle(ACT_QUIET, Instant::now() + ACT_MAX);
-        let now = self.lines()?;
+        let now = self.lines().map_err(unsure)?;
         // 同じ文の行が増えたことも分かるように、数で比べる。
         let mut before: HashMap<&str, usize> = HashMap::new();
         for line in &self.last {
@@ -534,7 +535,7 @@ impl Page {
         }
         let gone: usize = before.values().sum();
         self.last = now;
-        let place = self.place()?;
+        let place = self.place().map_err(unsure)?;
         let head = format!(
             "{place}\n{}増えた行 {}、消えた行 {gone}、新しいエラー {}",
             still(waiting),
@@ -805,11 +806,13 @@ impl Page {
             self.call(
                 "Input.dispatchTouchEvent",
                 json!({"type": "touchStart", "touchPoints": points}),
-            )?;
+            )
+            .map_err(unsure)?;
             self.call(
                 "Input.dispatchTouchEvent",
                 json!({"type": "touchEnd", "touchPoints": []}),
-            )?;
+            )
+            .map_err(unsure)?;
             return Ok(());
         }
         for (kind, button) in [
@@ -820,7 +823,8 @@ impl Page {
             self.call(
                 "Input.dispatchMouseEvent",
                 json!({"type": kind, "x": x, "y": y, "button": button, "clickCount": 1}),
-            )?;
+            )
+            .map_err(unsure)?;
         }
         Ok(())
     }
@@ -893,7 +897,8 @@ impl Page {
             self.call(
                 "Input.dispatchKeyEvent",
                 json!({"type": kind, "key": key, "code": key, "windowsVirtualKeyCode": code, "text": text}),
-            )?;
+            )
+            .map_err(unsure)?;
         }
         Ok(())
     }
@@ -922,6 +927,11 @@ impl Page {
             Err(format!("これより{end}へは送れない"))
         }
     }
+}
+
+/// 押したかどうかが分からない失敗。もう一度押すと、二重に送ることがある。
+fn unsure(error: String) -> String {
+    format!("操作は届いたかもしれない。やり直す前に screen_look で見る（{error}）")
 }
 
 /// 返事を待っている通信があるときに添える行。
@@ -980,9 +990,20 @@ const HIT: &str = r"function (choosing) {
     // 大きさのない入力（見た目を <label> で作る切り替えなど）は、その <label> を押す。中のリンクやボタンは避ける。
     const other = 'a[href], button, input, select, textarea, summary, [role=button], [role=link]';
     let why = 'hidden';
-    for (const label of labels) for (const r of label.getClientRects()) for (const part of [0.5, 0.03, 0.97, 0.25, 0.75]) {
-      const at = spot ? null : middle(r, part);
-      if (!at) continue;
+    const points = [];
+    for (const label of labels) {
+      for (const r of label.getClientRects()) points.push([label, middle(r, 0.5)]);
+      // リンクの横の短い文など、狭い所。
+      const texts = doc.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+      while (texts.nextNode()) {
+        const range = doc.createRange();
+        range.selectNodeContents(texts.currentNode);
+        for (const r of range.getClientRects()) points.push([label, middle(r, 0.5)]);
+      }
+      for (const r of label.getClientRects()) for (const part of [0.03, 0.97, 0.25, 0.75]) points.push([label, middle(r, part)]);
+    }
+    for (const [label, at] of points) {
+      if (spot || !at) continue;
       const hit = topAt(doc, at.x, at.y);
       if (!hit || !up(hit, label)) {
         if (why === 'hidden') why = 'covered';

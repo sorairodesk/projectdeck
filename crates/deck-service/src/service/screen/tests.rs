@@ -276,6 +276,18 @@ async fn the_endpoint_knows_only_living_sessions() {
     assert_eq!(files(), 0);
 }
 
+/// bot が起こしたセッションにする。
+fn by_bot(service: &Service, id: &SessionId) {
+    let origin = SessionOrigin {
+        session: id.0.clone(),
+        bot: Some("dot-1".into()),
+        provider: Value::Null,
+    };
+    service
+        .bot_write_session_origin(&id.0, serde_json::to_string(&origin).unwrap())
+        .unwrap();
+}
+
 /// セッションを終わった記録にする。
 fn end(service: &Service, id: &SessionId) {
     let mut inner = lock(&service.inner);
@@ -326,19 +338,63 @@ fn a_call_that_must_wait_says_why() {
     assert!(error.contains("いまは画面を開けない"), "{error}");
     assert_eq!(preview::status(&path), None);
 
+    // 渡した worktree と違う所で動くセッションに結んだ。
+    let other = deck.worktree("b");
+    let config = deck.launch(&path);
+    let elsewhere = work_session(&deck.service, &other);
+    deck.service
+        .bind_screen(config.mcp_config.as_deref().unwrap(), &elsewhere);
+    let error = deck.open(&token_of(&config)).unwrap_err();
+    assert!(error.contains("変わっている"), "{error}");
+
     // 停止を見るのは、bot が起こしたセッションだけ。
     let look = |token: &str| deck.call(token, "screen_look", json!({})).unwrap_err();
     deck.service.bot_test_pause_now();
     assert!(look(&token).contains("まだ画面を開いていない"));
-    let origin = SessionOrigin {
-        session: id.0.clone(),
-        bot: Some("dot-1".into()),
-        provider: Value::Null,
-    };
-    deck.service
-        .bot_write_session_origin(&id.0, serde_json::to_string(&origin).unwrap())
-        .unwrap();
+    by_bot(&deck.service, &id);
     assert_eq!(look(&token), BOT_STOPPED);
+}
+
+/// 記録より先に結んでも、はじめの挨拶を断らない。片付けもしない。
+#[test]
+fn a_session_not_yet_recorded_is_starting() {
+    let deck = Deck::without_chrome();
+    let path = deck.worktree("a");
+    let spec = deck.launch(&path);
+    deck.service.bind_screen(
+        spec.mcp_config.as_deref().unwrap(),
+        &SessionId("not-yet".into()),
+    );
+    assert!(deck.service.knows_screen(&token_of(&spec)));
+    deck.launch(&path);
+    assert!(deck.service.knows_screen(&token_of(&spec)));
+}
+
+/// 許可待ちで止めない企画（#810）では、渡した道具の名前を Deck の決まりにも入れる。
+#[test]
+fn the_tools_run_without_asking_under_work_autonomy() {
+    let deck = Deck::without_chrome();
+    let path = deck.worktree("a");
+    let bases = [("p".to_owned(), ["develop".to_owned()].into())].into();
+    let text = r#"{"projects": {"p": {"enabled": true}}}"#;
+    let settings = super::super::work_autonomy::WorkAutonomySettings::read(text, &bases).unwrap();
+    deck.service.enable_work_autonomy(settings).unwrap();
+    let mut spec = deck.launch(&path);
+    spec.push_branch = Some("feature/a".into());
+    let target = deck_api::BindingTarget::Project(deck_api::ProjectId("p".into()));
+    deck.service
+        .apply_work_autonomy(&mut spec, &[target])
+        .unwrap();
+    let tree = deck_agent::Worktree::local(&path);
+    let judge = |tool: &str| {
+        let autonomy = spec.autonomy.as_ref().unwrap();
+        autonomy.judge(tool, &json!({ "path": "/" }), None, Some(&tree))
+    };
+    for tool in deck.service.screen_tools_of(&spec) {
+        assert_eq!(judge(&tool), deck_agent::Verdict::Read, "{tool}");
+    }
+    let other = judge("mcp__deck_screen_zzzzzz__screen_open");
+    assert!(matches!(other, deck_agent::Verdict::Ask(_)));
 }
 
 /// 自分の worktree の dev server だけを始め、Deck を止めるときに止める。承認がまだなら始めない。
@@ -454,7 +510,9 @@ fn a_session_works_on_its_own_screen() {
     assert!(wait_until(|| deck.browsers() == 0));
     assert!(!deck.service.knows_screen(&token));
     assert_eq!(look(), Err(GONE.into()));
-    assert!(wait_until(|| !lock(&deck.service.screens.state).watching));
+    assert!(wait_until(
+        || !lock(&deck.service.screens.shared.state).watching
+    ));
     deck.service.stop_previews();
 }
 
@@ -496,6 +554,94 @@ fn the_longest_unused_browser_makes_room() {
     deck.service.stop_previews();
 }
 
+/// 2つまでのとき、3つめは、いちばん長く使っていないものを閉じる。閉じ終わるまで、次を起こさない。
+#[test]
+#[ignore = "Chrome が要る"]
+fn the_limit_holds_while_a_browser_is_closing() {
+    let deck = Deck::with_chrome(2);
+    let works = ["a", "b", "c"].map(|name| {
+        let path = deck.worktree(name);
+        page(&path, "<p>あ</p>");
+        deck.session(&path).0
+    });
+    let look = |token: &str| deck.call(token, "screen_look", json!({}));
+    deck.open(&works[0]).unwrap();
+    deck.open(&works[1]).unwrap();
+    // 先に開いたほうを、あとから使った。
+    look(&works[0]).unwrap();
+    deck.open(&works[2]).unwrap();
+    assert!(look(&works[0]).is_ok());
+    assert!(look(&works[1]).unwrap_err().contains("ほかの作業"));
+
+    // 使ったばかりのものと途中のものは、無操作としては閉じない。
+    let screens = &deck.service.screens;
+    screens.close(&works[0], "無操作", Some(IDLE));
+    assert!(look(&works[0]).is_ok());
+    let held = screens
+        .borrow(&works[0], false, Instant::now() + IDLE)
+        .unwrap();
+    screens.close(&works[0], "無操作", Some(Duration::ZERO));
+    drop(held);
+    assert!(look(&works[0]).is_ok());
+
+    let most = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                most.fetch_max(deck.browsers(), Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let closing = scope.spawn(|| screens.close(&works[0], BOT_STOPPED, None));
+        thread::sleep(Duration::from_millis(5));
+        let opened = deck.open(&works[1]);
+        closing.join().unwrap();
+        done.store(true, Ordering::SeqCst);
+        opened.unwrap();
+    });
+    assert_eq!(most.into_inner(), 2);
+
+    // 途中のものも、Deck を止めるときは閉じ終わるまで待つ。
+    let held = screens
+        .borrow(&works[1], false, Instant::now() + IDLE)
+        .unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        deck.service.stop_screens();
+        assert_eq!(deck.browsers(), 0);
+    });
+    assert_eq!(lock(&screens.shared.state).running, 0);
+    deck.service.stop_previews();
+}
+
+/// 開いたまま bot を止める・版の切り替えに入ると、見張りが閉じ、そのあとの呼び出しも断る。
+#[test]
+#[ignore = "Chrome が要る"]
+fn a_pause_and_a_switch_close_the_screen() {
+    let deck = Deck::with_chrome(2);
+    let (a, b) = (deck.worktree("a"), deck.worktree("b"));
+    let (by_hand, _) = deck.session(&a);
+    let (bots, id) = deck.session(&b);
+    by_bot(&deck.service, &id);
+    deck.open(&by_hand).unwrap();
+    deck.open(&bots).unwrap();
+    deck.service.bot_test_pause_now();
+    assert!(wait_until(|| deck.browsers() == 1));
+    assert_eq!(deck.open(&bots), Err(BOT_STOPPED.into()));
+    let look = || deck.call(&by_hand, "screen_look", json!({}));
+    look().unwrap();
+    deck.service.start_drain(60).unwrap();
+    assert!(wait_until(|| deck.browsers() == 0));
+    assert_eq!(look(), Err(SWITCHING.into()));
+    deck.service.stop_drain().unwrap();
+    assert!(look().unwrap_err().contains("screen_open で開く"));
+    deck.service.stop_previews();
+}
+
 /// 途中の呼び出しも、止めるとすぐ、わけを返して終わる。
 #[test]
 #[ignore = "Chrome が要る"]
@@ -512,7 +658,7 @@ fn a_running_call_ends_with_the_reason() {
         let call =
             scope.spawn(|| deck.call(&token, "screen_act", json!({ "do": "click", "ref": at })));
         thread::sleep(Duration::from_secs(2));
-        deck.service.screens.close(&token, BOT_STOPPED);
+        deck.service.screens.close(&token, BOT_STOPPED, None);
         assert_eq!(call.join().unwrap(), Err(BOT_STOPPED.into()));
     });
     assert!(began.elapsed() < Duration::from_secs(8));

@@ -233,6 +233,7 @@ fn a_page_that_never_answers_is_stopped() {
     let began = Instant::now();
     let error = click(&mut screen, &list, "止まる").unwrap_err();
     assert!(error.contains("無限ループ"), "{error}");
+    assert!(error.contains("届いたかもしれない"), "{error}");
     assert!(began.elapsed() < Duration::from_secs(30));
     assert!(!screen.page().is_alive());
     assert!(screen.page().look(None).is_err());
@@ -392,7 +393,7 @@ fn odd_pages_are_read_as_they_are() {
              <label>止めた種類 <select disabled><option>あ</option></select></label>\
              <label>音量 <input type=range min=0 max=9 value=4></label>\
              <label>切り替え <input type=checkbox style='opacity:0;width:0;height:0;margin:0' onchange=\"x.textContent = '切った'\"></label>\
-             <p><label><input type=checkbox aria-label=規約 style='opacity:0;width:0;height:0;margin:0' onchange=\"x.textContent = '同意した'\"><a href='#terms' style='display:inline-block;width:90%'>利用規約</a>に同意</label></p>\
+             <p><label><input type=checkbox aria-label=規約 style='opacity:0;width:0;height:0;margin:0' onchange=\"x.textContent = '同意した'\"><a href='#terms' style='display:inline-block;width:600px'>利用規約</a>OK</label></p>\
              <p><label style='display:inline-block'><input type=checkbox aria-label=隙間なし style='opacity:0;width:0;height:0;margin:0;position:absolute'><button onclick=\"x.textContent='消した'\">削除</button></label></p>\
              <iframe srcdoc=\"<body style='margin:0'><button style='display:block;height:30px' onclick=b.textContent='一を押した'>一</button><button style='display:block;height:30px' onclick=b.textContent='二を押した'>二</button><p id=b></p>\" style='padding:30px;transform:scale(.5)'></iframe>\
              <label>裏 <input oninput=\"document.title='裏'\"></label>\

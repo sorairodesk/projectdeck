@@ -282,18 +282,15 @@ const END: &str = concat!("-----", "END");
 /// 秘密鍵の中身の、最初の行の長さの下限。
 const BODY_MIN: usize = 16;
 
-/// 頭の行のあと、中身の最初の行を探す行の数（行の番号や「Copy」が挟まることがある）。
+/// 頭の行のあと、中身の最初の行を探す行の数（「Copy」などが挟まることがある）。行の番号は数えない。
 const BODY_WITHIN: usize = 5;
 
 /// `start` の頭の行のあとに、鍵の中身に見える行が続く所。
 fn open_key_end(text: &str, start: usize) -> usize {
     let line_end = |from: usize| text[from..].find('\n').map_or(text.len(), |end| from + end);
     let head = line_end(start);
-    let (mut end, mut at) = (head, head);
-    for number in 0.. {
-        if at >= text.len() || end == head && number >= BODY_WITHIN {
-            break;
-        }
+    let (mut end, mut at, mut others) = (head, head, 0);
+    while at < text.len() && (end > head || others < BODY_WITHIN) {
         let next = line_end(at + 1);
         let line = text[at + 1..next].replace('\0', "");
         let inside = line
@@ -303,6 +300,8 @@ fn open_key_end(text: &str, start: usize) -> usize {
                 .iter()
                 .any(|head| line.starts_with(head));
         at = next;
+        let number = line.len() <= 4 && line.bytes().all(|b| b.is_ascii_digit());
+        others += usize::from(!number);
         if inside && (end > head || line.len() >= BODY_MIN) {
             end = next;
         } else if end > head {
@@ -438,6 +437,11 @@ mod tests {
             (Apart, "Save"),
         ];
         assert_eq!(shown(&open), [&mask, "", "", "", "ここから 説明", "Save"]);
+        // 行の番号だけが先に並ぶ。
+        let mut numbered = vec![(Apart, &*begin)];
+        numbered.extend(["1", "2", "3", "4", "5", "6"].map(|n| (Line, n)));
+        numbered.extend([(Line, "MIIEvQIBADANBgkqhkiG"), (Line, "AbCd")]);
+        assert_eq!(shown(&numbered).concat(), mask);
         // 頭の行と中身のあいだに、短い文が挟まっていても伏せる。
         let copied = [
             (Apart, &*begin),
