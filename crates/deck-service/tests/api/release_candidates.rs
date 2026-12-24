@@ -751,9 +751,11 @@ async fn a_bot_is_refused_when_things_change_while_it_waits() {
         advance(&github, "newer999");
 
         let waiting = tokio::spawn(async move { ask_bot(&app, serde_json::json!({})).await });
-        tokio::task::spawn_blocking(move || was_asked.recv().unwrap())
-            .await
-            .unwrap();
+        tokio::task::spawn_blocking(move || {
+            was_asked.recv_timeout(Duration::from_secs(60)).unwrap()
+        })
+        .await
+        .unwrap();
         let expected = if draining {
             let drain = serde_json::json!({ "secs": 600 });
             assert_eq!(h.post(deck_service::DRAIN_PATH, &drain).await.status(), 200);
