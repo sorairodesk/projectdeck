@@ -59,6 +59,7 @@ async function routes(api) {
     ["定型の返信", "#/quick-replies"],
     ["速さの目標", "#/perf"],
     ["検索の質", "#/search-stats"],
+    ["企画を足す", "#/new-project"],
   ];
 }
 

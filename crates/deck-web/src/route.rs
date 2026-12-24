@@ -40,6 +40,8 @@ pub enum Page {
     NewIdea,
     /// 全体の流れ（企画をまたぐ出来事の時系列）。
     Timeline,
+    /// 企画を足す（#419）。ホームの見出しと、左の欄の「企画」の ＋ から開く。
+    NewProject,
     /// 企画の設定（アイコンの変更など）。上の帯の歯車から開く。
     ProjectSettings(ProjectId),
     /// 企画の dot との会話。
@@ -95,7 +97,8 @@ impl Page {
             | Page::Dot(_)
             | Page::Activity(_)
             | Page::History(_)
-            | Page::Docs(..) => Tab::Deck,
+            | Page::Docs(..)
+            | Page::NewProject => Tab::Deck,
             Page::Reading | Page::Work(_) => Tab::Reading,
             Page::Attention | Page::AttentionItem(_) => Tab::Attention,
             Page::Agents => Tab::Agents,
@@ -138,7 +141,8 @@ impl Page {
             | Page::NewIdea
             | Page::QuickReplies
             | Page::Perf
-            | Page::SearchStats => None,
+            | Page::SearchStats
+            | Page::NewProject => None,
         }
     }
 
@@ -199,6 +203,7 @@ pub fn parse(hash: &str) -> Page {
         ["notifications"] => Some(Page::Notifications),
         ["search"] => Some(Page::Search),
         ["quick-replies"] => Some(Page::QuickReplies),
+        ["new-project"] => Some(Page::NewProject),
         ["perf"] => Some(Page::Perf),
         ["search-stats"] => Some(Page::SearchStats),
         _ => None,
@@ -278,6 +283,7 @@ pub const LOAD_HREF: &str = "#/load";
 pub const NOTIFICATIONS_HREF: &str = "#/notifications";
 pub const SEARCH_HREF: &str = "#/search";
 pub const QUICK_REPLIES_HREF: &str = "#/quick-replies";
+pub const NEW_PROJECT_HREF: &str = "#/new-project";
 pub const PERF_HREF: &str = "#/perf";
 pub const SEARCH_STATS_HREF: &str = "#/search-stats";
 
@@ -403,6 +409,8 @@ mod tests {
         assert_eq!(Page::Perf.tab(), Tab::Perf);
         assert_eq!(Page::Perf.project(), None);
         assert_eq!(parse(SEARCH_STATS_HREF), Page::SearchStats);
+        assert_eq!(parse(NEW_PROJECT_HREF), Page::NewProject);
+        assert_eq!(Page::NewProject.tab(), Tab::Deck);
         assert_eq!(Page::SearchStats.tab(), Tab::SearchStats);
         assert_eq!(Page::SearchStats.project(), None);
         assert_eq!(Page::Search.project(), None);

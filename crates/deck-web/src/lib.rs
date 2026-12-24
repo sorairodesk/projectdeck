@@ -4,6 +4,7 @@
 //! ブラウザなしで試験できるようにする。書き込むのは deck-service だけで、ここは API を呼ぶだけ。
 
 pub mod activity;
+pub mod add_project;
 pub mod agent_list;
 pub mod annotate;
 pub mod answer;

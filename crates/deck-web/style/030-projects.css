@@ -123,7 +123,7 @@
 .waiting-small::before { width: var(--size-dot-sm); height: var(--size-dot-sm); }
 
 
-/* 企画の設定の「企画を増やすには」に出す、設定ファイルに足す1件の見本（#345） */
+/* 企画の設定に出す、設定ファイルに足す1件の見本（#345） */
 .add-project-sample { margin: 0; padding: var(--space-3); overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-control); font-size: var(--text-sm); }
 
 /* 通知の設定の画面（#355）。欄は名前・入力・案内を縦に並べる */

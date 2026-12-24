@@ -160,6 +160,11 @@ fn SectionHead(
                 <a class="nav-heading" href=href title="企画の一覧">{name}</a>
             })}
             {href.is_none().then(|| view! { <span class="nav-heading">{name}</span> })}
+            {(href == Some(route::HOME_HREF)).then(|| view! {
+                <a class="nav-fold nav-add" href=route::NEW_PROJECT_HREF title="企画を足す" aria-label="企画を足す" data-ui="nav-add-project">
+                    <span aria-hidden="true">"＋"</span>
+                </a>
+            })}
             <button
                 type="button"
                 class="nav-fold"

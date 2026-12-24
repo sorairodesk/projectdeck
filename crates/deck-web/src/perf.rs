@@ -47,7 +47,8 @@ pub fn ready(loading: u32, waited_ms: f64) -> Ready {
 }
 
 /// 開いた画面の操作。表示の速さの画面（[`Page::Perf`]）は、測る側を見る画面なので測らない（`None`）。
-/// 検索の質の画面（[`Page::SearchStats`]）も、記録を見る画面なので測らない（測る操作を足すと api が変わる）。
+/// 検索の質の画面（[`Page::SearchStats`]）と
+/// 企画を足す画面（[`Page::NewProject`]）も測らない（測る操作を足すと api が変わる）。
 pub fn op_of(page: &Page) -> Option<PerfOp> {
     let op = match page {
         Page::Home => PerfOp::Home,
@@ -72,7 +73,7 @@ pub fn op_of(page: &Page) -> Option<PerfOp> {
         Page::Docs(_, _) => PerfOp::Docs,
         Page::Search => PerfOp::Search,
         Page::QuickReplies => PerfOp::QuickReplies,
-        Page::Perf | Page::SearchStats => return None,
+        Page::Perf | Page::SearchStats | Page::NewProject => return None,
     };
     Some(op)
 }

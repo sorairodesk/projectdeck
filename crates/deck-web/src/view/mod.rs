@@ -1,6 +1,7 @@
 //! 画面の層。`sync::Shared` の信号を読んで描くだけで、通信は知らない。
 
 mod activity;
+mod add_project;
 mod agents;
 mod annotate;
 mod answer;
