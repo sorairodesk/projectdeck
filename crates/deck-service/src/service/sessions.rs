@@ -6,7 +6,7 @@ use deck_agent::{AgentError, AgentRuntime, LaunchSpec, StartFrom, StartedBy};
 use deck_api::*;
 
 use super::bot_control::gate::BotTarget;
-use super::bot_send::{queued, track_repos};
+use super::bot_send::queued;
 use super::dot_workers::{WORKER_NOTICE, tracks_of};
 use super::{
     Chosen, MAX_PAGE, Service, agent_error, api_error, check_target, conflict, internal, invalid,
@@ -1118,7 +1118,7 @@ impl Service {
         }
         self.pump_locked(runtime.as_mut());
         let response = self.session(id)?;
-        if state == SessionState::Queued && is_ended(response.session.state) {
+        if state == SessionState::Queued && response.session.state == SessionState::Done {
             self.tell_never_ran(id);
         }
         Ok(response)
@@ -1130,25 +1130,24 @@ impl Service {
         let Some(dot) = lock(&self.dot_workers).dot_of(id) else {
             return;
         };
-        let tracks: Vec<Track> = match lock(&self.inner).store.state() {
+        let titles: String = match lock(&self.inner).store.state() {
             Ok(state) => {
                 let own = tracks_of(&state, id);
-                let all = state.tracks.into_iter();
-                all.filter(|track| own.contains(&track.id)).collect()
+                let own = state.tracks.iter().filter(|track| own.contains(&track.id));
+                own.map(|track| format!("Track「{}」の", track.title))
+                    .collect()
             }
             Err(error) => {
                 eprintln!("deck-service: {id} の Track を読めない: {error}");
-                Vec::new()
+                String::new()
             }
         };
-        let titles: String = tracks.iter().map(|t| format!("「{}」", t.title)).collect();
         let text = format!(
-            "{WORKER_NOTICE}Track {titles} の作業のセッション {id} を、起こす順番を待っている間に、利用者が中断しました。\
+            "{WORKER_NOTICE}{titles}作業のセッション {id} を、起こす順番を待っている間に、利用者が中断しました。\
              一度も動いていないので、会話を終わらせました。最初の指示は渡っておらず、作業は進んでいません。\
              続けるかは、利用者に確かめてから決めてください。"
         );
-        let repos = tracks.iter().flat_map(track_repos).collect();
-        self.push_dot_result(&dot, repos, text);
+        self.push_dot_result(&dot, self.repos_of_session(id), text);
     }
 
     /// 持っているプロセスがないセッション（終わったもの、前の実行が持っていた未確認のもの）を

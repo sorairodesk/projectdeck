@@ -2044,3 +2044,29 @@ async fn a_late_pause_does_not_wake_a_closed_chat() {
     }
     assert!(h.asked(&id).is_empty());
 }
+
+/// 終わらせようとしてプロセスが消えなかった会話も、起こし直したあとに止まれば、次の版が続きを頼む。
+#[tokio::test]
+async fn a_chat_revived_after_a_failed_close_is_continued_again() {
+    let house = House::new();
+    let id = {
+        let h = house.open();
+        let id = h.start(SessionRole::Work, "w").await.session.id;
+        h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+        h.service.shutdown();
+        id
+    };
+    let h = house.open();
+    assert_eq!(h.shown(&id).await.state, SessionState::Unknown);
+    h.runtime.0.lock().unwrap().stuck = vec![id.clone()];
+    let path = format!("/v2/sessions/{id}/close");
+    let closing = h.post(&path, &json!({})).await;
+    error(closing, ApiErrorKind::Conflict).await;
+    h.runtime.0.lock().unwrap().stuck.clear();
+    let path = format!("/v2/sessions/{id}/messages");
+    let _: SendOutcome = read(h.post(&path, &say("続けて", "m1")).await).await;
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    h.drain();
+    h.halt(stop(&id), &[]);
+    assert_eq!(house.record()["paused"][0]["session"], json!(id));
+}

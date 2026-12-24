@@ -288,7 +288,7 @@ impl Service {
         lock(&self.update_pause).closing.insert(id.clone());
     }
 
-    /// 終わらせるのをやめたか、終わった。
+    /// 終わらせるのをやめたか、終わったか、起こし直した。
     pub(super) fn not_closing(&self, id: &SessionId) {
         lock(&self.update_pause).closing.remove(id);
     }
@@ -911,11 +911,8 @@ impl Service {
         if (by_bot && !self.bot.gate.allows(&gate)) || (!live && stopped) {
             return Outcome::Later(Some(self.held_by_bot()));
         }
-        // 枠のために止めた会話も、続けるにはプロセスを起こすので、停止中は待つ。枠を待った長さは数え続ける。
+        // 枠のために止めた会話も、続けるにはプロセスを起こすので、停止中は待つ。枠を待った長さには数えない（#1722）。
         if stopped && !runtime.live_sessions().contains(id) {
-            if !runtime.can_run_now(id) {
-                self.want_room();
-            }
             return Outcome::Later(Some(Blocked::BotStopped));
         }
         // 失敗が続いて止めている Track の作業には、だれが始めたものでも、利用者が再開するまで頼まない（#1052）。
