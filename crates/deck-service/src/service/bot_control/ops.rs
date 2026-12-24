@@ -77,7 +77,13 @@ pub(crate) struct BotRuntime {
     /// 試験用：この名前の境界で落ちる（panic）。
     #[cfg(test)]
     pub(super) test_crash_at: Mutex<Option<String>>,
+    /// 試験用：この名前の境界で1回だけ行うこと。
+    #[cfg(test)]
+    pub(super) test_run_at: Mutex<Option<(String, TestStep)>>,
 }
+
+#[cfg(test)]
+type TestStep = Box<dyn FnOnce(&Service) + Send>;
 
 impl Default for BotRuntime {
     fn default() -> Self {
@@ -99,6 +105,8 @@ impl Default for BotRuntime {
             test_pause_at: Mutex::new(None),
             #[cfg(test)]
             test_crash_at: Mutex::new(None),
+            #[cfg(test)]
+            test_run_at: Mutex::new(None),
         }
     }
 }
@@ -593,6 +601,10 @@ impl Service {
     pub(crate) fn bot_boundary(&self, point: &str) {
         let crash = lock(&self.bot.test_crash_at).take_if(|at| at == point);
         assert!(crash.is_none(), "{point} で落ちる（試験）");
+        let step = lock(&self.bot.test_run_at).take_if(|(at, _)| at == point);
+        if let Some((_, step)) = step {
+            step(self);
+        }
         let hit = {
             let mut at = lock(&self.bot.test_pause_at);
             if at.as_deref() == Some(point) {
@@ -616,6 +628,16 @@ impl Service {
     #[cfg(test)]
     pub(crate) fn bot_test_crash_at(&self, point: &str) {
         *lock(&self.bot.test_crash_at) = Some(point.to_string());
+    }
+
+    /// 試験用：次に通る境界 `point` で、`step` を差し込む。
+    #[cfg(test)]
+    pub(crate) fn bot_test_run_at(
+        &self,
+        point: &str,
+        step: impl FnOnce(&Service) + Send + 'static,
+    ) {
+        *lock(&self.bot.test_run_at) = Some((point.to_string(), Box::new(step)));
     }
 
     /// 試験用：所有者として `pause`（引き渡しなし）を今すぐ出す。

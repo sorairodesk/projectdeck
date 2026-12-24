@@ -9,7 +9,9 @@ use super::*;
 use crate::service::bot_control::ledger::{
     AttemptState, IssuanceKind, IssuanceRow, IssuanceState, RequestEnd,
 };
-use crate::service::bot_control::{BotActor, IssueResult, IssueTarget, Tracked, WriteOp};
+use crate::service::bot_control::{
+    BotActor, IssueResult, IssueTarget, Tracked, WriteOp, WriteTarget,
+};
 
 const DAY: i64 = 24 * 60 * 60;
 
@@ -75,6 +77,50 @@ fn lost_label(h: &Harness, number: u32) -> String {
     let rows = rows(h, "conflict-label:+");
     let row = rows.iter().find(|row| row.pr == Some(number));
     row.unwrap().operation_id.clone()
+}
+
+/// 同じラベルを送り直し、また時間切れにする。
+fn resend(service: &Service) {
+    let repo = repo();
+    let target = WriteTarget {
+        repo: &repo,
+        pr: 1,
+        head: "h1",
+        base: "develop",
+        permit: service.bot_generation(),
+        follow_up: false,
+    };
+    let op = WriteOp::ConflictLabel { add: true };
+    let sent = service.bot_tracked_write(op, &target, || Err::<(), _>(timeout()));
+    assert!(matches!(sent, Tracked::Indeterminate(_)));
+}
+
+/// 見てから閉じるまでに送り直したら、見直すまで閉じない。見ている間・閉じる前に読んでいる間でも同じ。
+#[test]
+fn a_write_sent_again_must_be_looked_at_again() {
+    for during in ["", "observed:look", "observed:close"] {
+        let h = harness();
+        h.open_pr(1);
+        let id = lost_label(&h, 1);
+        h.wait(300);
+        if during == "observed:look" {
+            h.service.bot_test_run_at(during, resend);
+        }
+        look(&h, &id);
+        match during {
+            "" => resend(&h.service),
+            "observed:look" => assert_eq!(by_id(&h, &id).seen, None),
+            _ => {
+                h.service.bot_test_run_at(during, resend);
+                assert!(refused(&h, &id).contains("変わった"));
+            }
+        }
+        assert_eq!(by_id(&h, &id).attempts.len(), 2, "{during}");
+        h.wait(300);
+        assert!(refused(&h, &id).contains("先に今の状態を見る"), "{during}");
+        look(&h, &id);
+        close(&h, &id).unwrap();
+    }
 }
 
 /// 結果の分からないラベルが残っても、所有者が今の状態を見て閉じれば、停止済みになる。
@@ -260,11 +306,7 @@ fn a_closed_issue_creation_is_made_again_with_a_new_mark() {
     h.wait(1800);
     // 1時間たつと「もう1度作る／やめる」も聞いている。
     h.tick();
-    let open = |h: &Harness| {
-        let mut open = lock(&h.service.inner).store.state().unwrap().open_attention;
-        open.retain(|item| item.id.0.starts_with("test-ideas-again:"));
-        open.len()
-    };
+    let open = |h: &Harness| questions(h).len();
     assert_eq!(open(&h), 1);
     let shown = look(&h, &id);
     assert!(shown.contains("見つからない"), "{shown}");
@@ -283,6 +325,76 @@ fn a_closed_issue_creation_is_made_again_with_a_new_mark() {
     pause(&h);
     assert_eq!(drive_later(&h), BotPhase::Pausing, "前の分では閉じない");
     assert_eq!(request_row(&h, request).issue, None);
+}
+
+/// 「もう1度作る／やめる」が開くまで進め、停止して、質問に答えてから（`answer`）閉じ、再開する。
+fn closed_while_asking(answer: Option<u32>) -> Harness {
+    let h = adopting();
+    fault(&h, Some(timeout()), true, true);
+    h.tick();
+    h.wait(3600);
+    h.tick();
+    let asked = questions(&h);
+    assert_eq!(asked.len(), 1);
+    pause(&h);
+    drive(&h);
+    if let Some(option) = answer {
+        choose(&h, &asked[0].id, option);
+    }
+    let id = request_row(&h, "test-ideas:example:project-deck:1").operation_id;
+    look(&h, &id);
+    close(&h, &id).unwrap();
+    assert_eq!(drive_later(&h), BotPhase::Paused);
+    resume(&h);
+    h
+}
+
+fn questions(h: &Harness) -> Vec<AttentionItem> {
+    let mut open = lock(&h.service.inner).store.state().unwrap().open_attention;
+    open.retain(|item| item.id.0.starts_with("test-ideas-again:"));
+    open
+}
+
+/// 「やめる」と答えてから閉じたら、作らずに終える。
+#[test]
+fn a_declined_issue_is_not_made_after_the_close() {
+    let h = closed_while_asking(Some(1));
+    for _ in 0..5 {
+        h.tick();
+    }
+    assert_eq!((sends(&h), idea_tracks(&h)), (1, 0));
+    let row = request_row(&h, "test-ideas:example:project-deck:1");
+    assert_eq!(row.end, Some(RequestEnd::Unneeded));
+}
+
+/// 作り直した結果もまた分からなければ、前の質問や答えを当てはめず、1時間後に改めて聞く。
+#[test]
+fn a_second_unknown_creation_is_asked_about_anew() {
+    for answer in [None, Some(0)] {
+        let h = closed_while_asking(answer);
+        for _ in 0..5 {
+            h.tick();
+        }
+        assert_eq!(sends(&h), 2, "{answer:?}");
+        assert!(questions(&h).is_empty(), "{answer:?}");
+        h.wait(3600);
+        h.tick();
+        let asked = questions(&h);
+        assert_eq!((sends(&h), asked.len()), (2, 1), "{answer:?}");
+        h.tick();
+        assert_eq!(questions(&h).len(), 1, "開いたまま残る");
+        let marks = |h: &Harness| request_row(h, "test-ideas:example:project-deck:1").evidence;
+        let first = marks(&h).unwrap();
+        // もう1度閉じても、前の目印は証拠に残る。
+        let id = request_row(&h, "test-ideas:example:project-deck:1").operation_id;
+        look(&h, &id);
+        close(&h, &id).unwrap();
+        let both = marks(&h).unwrap();
+        assert!(
+            both.starts_with(&first) && both.len() > first.len(),
+            "{both}"
+        );
+    }
 }
 
 /// 閉じたあと、作り直す前に前の Issue が現れたら、それを使う。
@@ -445,14 +557,21 @@ fn a_finished_row_is_forgotten_after_thirty_days_unless_something_needs_it() {
     let request =
         json!({ "kind": "issue_create", "pr": null, "request": "bot-idea:x", "issue": 9 });
     finished(&h, "j-issue", 0, request);
+    let still = json!([{ "generation": 1, "state": "indeterminate", "at": later }]);
+    finished(&h, "k-open-attempt", 9, json!({ "attempts": still }));
+    let unknown = json!({
+        "operation_id": "l-later", "kind": "later", "generation": 1, "fingerprint": "l",
+        "state": "settled", "created_at": at(0), "updated_at": at(0),
+    });
+    h.service.bot_test_put_row("l-later", unknown.to_string());
 
     h.wait(30 * DAY - 1);
     h.service.bot_hourly().unwrap();
-    assert_eq!(ids(&h).len(), 11, "30日たつまでは消さない");
+    assert_eq!(ids(&h).len(), 13, "30日たつまでは消さない");
     h.wait(1);
     pause(&h);
     h.service.bot_hourly().unwrap();
-    assert_eq!(ids(&h).len(), 11, "停止の途中は消さない");
+    assert_eq!(ids(&h).len(), 13, "停止の途中は消さない");
     cancel(&h);
     h.service.bot_hourly().unwrap();
     let mut left = vec![
@@ -463,6 +582,8 @@ fn a_finished_row_is_forgotten_after_thirty_days_unless_something_needs_it() {
         "g-open-child".into(),
         "h-inert".into(),
         "i-newer".into(),
+        "k-open-attempt".into(),
+        "l-later".into(),
         open,
     ];
     left.sort();
@@ -470,6 +591,25 @@ fn a_finished_row_is_forgotten_after_thirty_days_unless_something_needs_it() {
     h.wait(2 * DAY);
     h.service.bot_hourly().unwrap();
     assert!(!ids(&h).contains(&"i-newer".to_string()));
+}
+
+/// 解けていない項目（と、それによる保護）が指している行は、終わっていても残す。
+#[test]
+fn a_row_an_active_hold_points_to_is_kept() {
+    let h = harness();
+    h.open_pr(1);
+    let id = lost_label(&h, 1);
+    pause(&h);
+    drive(&h);
+    cancel(&h);
+    let mut row = by_id(&h, &id);
+    row.close_attempts("x");
+    row.state = IssuanceState::RecoveredLabelAbsent;
+    put(&h, &row);
+    h.wait(30 * DAY);
+    h.service.bot_hourly().unwrap();
+    assert!(!h.service.bot_repo_writable(&repo()));
+    assert_eq!(ids(&h), [id]);
 }
 
 /// 採用が続いている案の Issue の要求は、30日を過ぎても消さない（消すと作り直す）。

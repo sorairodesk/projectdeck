@@ -279,6 +279,12 @@ impl IssuanceRow {
             .all(|a| a.state == AttemptState::NotSent)
     }
 
+    /// 所有者が確かめて閉じた送信の数。
+    pub(crate) fn closed_by_owner(&self) -> usize {
+        let closed = |a: &&Attempt| a.note.as_deref() == Some(OWNER_CLOSED);
+        self.attempts.iter().filter(closed).count()
+    }
+
     /// 終わっていない試行のうち、一番新しいものの世代。
     pub(crate) fn newest_open_generation(&self) -> Option<u64> {
         self.attempts

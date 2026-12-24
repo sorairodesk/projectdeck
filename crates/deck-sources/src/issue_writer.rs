@@ -201,7 +201,7 @@ impl GitHubIssueWriter {
         })
     }
 
-    /// 設定の企画のリポジトリか。ほかのリポジトリには書かない。
+    /// 設定の企画のリポジトリか。ほかのリポジトリは読み書きしない。
     fn check_repo(&self, repo: &RepoRef) -> Result<(), SourceError> {
         let configured = self.projects.iter().flat_map(|p| &p.repos).any(|known| {
             known.owner.eq_ignore_ascii_case(&repo.owner)
@@ -211,7 +211,7 @@ impl GitHubIssueWriter {
             Ok(())
         } else {
             Err(SourceError::Refused(format!(
-                "{}/{} は設定の企画のリポジトリではないので書かない",
+                "{}/{} は設定の企画のリポジトリではないので、読み書きしない",
                 repo.owner, repo.name
             )))
         }

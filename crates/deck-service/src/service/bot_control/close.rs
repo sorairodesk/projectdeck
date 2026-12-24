@@ -71,15 +71,16 @@ impl Service {
         // 終わった行は照合しない（ラベルなどは終わっていても「分からない」が返り、項目ができてしまう）。
         let verdict = (row.state.open() || row.state == IssuanceState::RetainedInert)
             .then(|| self.bot_reconcile_row(&row));
-        let unknown = match &verdict {
-            Some(verdict) => row.state.open() && matches!(verdict, Verdict::Unresolved(_)),
-            None => !children.is_empty(),
+        let unknown = match row.state.open() {
+            true => matches!(verdict, Some(Verdict::Unresolved(_))),
+            false => !children.is_empty(),
         };
         let seen = (unknown && row.kind != IssuanceKind::Unknown && !row.withdraws()).then(|| {
             let (text, failed) = match self.bot_observe(&row) {
                 Ok(text) => (text, false),
                 Err(why) => (why, true),
             };
+            self.bot_boundary("observed:look");
             let at = self.clock.now();
             Seen { at, text, failed }
         });
@@ -200,6 +201,7 @@ impl Service {
         let text = self
             .bot_observe(&row)
             .map_err(|why| unresolved(format!("今の状態を読めないので閉じられない: {why}")))?;
+        self.bot_boundary("observed:close");
         if row.seen.as_ref().is_none_or(|seen| seen.text != text) {
             return Err(unresolved(format!(
                 "今の状態が、見せたときと違うので閉じない。もう1度見てから閉じる（今：{text}）"
@@ -279,7 +281,7 @@ impl Service {
             )));
         }
         match &row.seen {
-            Some(seen) if !seen.failed && seen.at >= sent && elapsed(seen.at, now) <= SEEN_SECS => {
+            Some(seen) if !seen.failed && seen.at > sent && elapsed(seen.at, now) <= SEEN_SECS => {
                 Ok(())
             }
             _ => Err(unresolved(format!(
@@ -392,7 +394,12 @@ fn close(row: &mut IssuanceRow, evidence: &str, now: Timestamp) {
     }
     let mut evidence = evidence.to_string();
     if let Some(before) = row.marker.take_if(|_| creates) {
-        evidence = format!("{evidence}。前の目印：{before}");
+        // 前にも閉じていれば、その目印も残す。
+        let earlier = row.evidence.take().map(|e| format!("{e}\n"));
+        evidence = format!(
+            "{}{evidence}。前の目印：{before}",
+            earlier.unwrap_or_default()
+        );
         row.marker = Some(request_marker(&sha256_hex(&before)));
     }
     row.evidence = Some(evidence);
