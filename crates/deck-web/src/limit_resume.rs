@@ -1,7 +1,9 @@
 //! 「稼働状況」の「利用枠が切れて止まった会話」（`GET /v2/limit-resume`、#1223）の、行の言葉。どうするかを決めるのは
 //! サービスで、ここは言葉にするだけ。ブラウザにも通信にも依存しないので、native の試験で確かめる。
 
-use deck_api::{LimitStopState, LimitStopped, Timestamp};
+use deck_api::{LimitStopState, LimitStopped, Timestamp, WaitHold};
+
+use crate::chat;
 
 /// 行の題。Track の題、なければ会話の名前。
 pub fn title(stop: &LimitStopped) -> String {
@@ -14,22 +16,36 @@ pub fn title(stop: &LimitStopped) -> String {
         .unwrap_or_else(|| "名前のない会話".into())
 }
 
-/// これからどうするか。`time` は時刻を画面の形にする。
-pub fn state_text(stop: &LimitStopped, time: impl Fn(Timestamp) -> String) -> String {
+/// これからどうするか。`hold` は、枠が戻っても続けられないわけ（`StateSnapshot::limit_waits`）。`time` は時刻を画面の
+/// 形にする。
+pub fn state_text(
+    stop: &LimitStopped,
+    hold: Option<WaitHold>,
+    time: impl Fn(Timestamp) -> String,
+) -> String {
     let left = |why: &str| format!("自動では続けません（{why}）");
     match stop.state {
-        LimitStopState::Waiting => match stop.back_at {
-            Some(at) => format!("{} ごろに枠が戻ったら、同じ会話で続けます", time(at)),
-            None => "枠が戻りしだい、同じ会話で続けます".into(),
+        LimitStopState::Waiting => match (hold, stop.back_at) {
+            (Some(hold), Some(at)) => {
+                format!(
+                    "枠は {} ごろに戻ります。{}",
+                    time(at),
+                    chat::limit_after(hold)
+                )
+            }
+            (Some(hold), None) => chat::limit_after(hold).into(),
+            (None, Some(at)) => format!("{} ごろに枠が戻ったら、同じ会話で続けます", time(at)),
+            (None, None) => "枠が戻りしだい、同じ会話で続けます".into(),
         },
         LimitStopState::Asked => "続きを頼み、返事を待っています".into(),
         LimitStopState::Expired => left("止まってから24時間を過ぎるため"),
         LimitStopState::GaveUp => left("続きが3回続けて枠切れで止まったため"),
         LimitStopState::Off => left("止まったとき、自動で続ける設定が切だったため"),
         LimitStopState::NotAdopted => left("採用した Track の作業ではないため"),
-        LimitStopState::TrackStopped => {
-            "Track の作業の失敗が続いて止めています。判断待ちで再開すると続けます".into()
-        }
+        LimitStopState::TrackStopped => match hold {
+            Some(hold @ WaitHold::TrackAndBotStopped) => chat::limit_after(hold).into(),
+            _ => chat::LIMIT_TRACK_STOPPED.into(),
+        },
     }
 }
 
@@ -68,7 +84,7 @@ mod tests {
     #[test]
     fn a_row_says_what_happens_next() {
         let time = |at: Timestamp| format!("{}時", at.unix_secs() / 3_600);
-        let text = |stop: &LimitStopped| state_text(stop, time);
+        let text = |stop: &LimitStopped| state_text(stop, None, time);
         let waiting = stop(LimitStopState::Waiting);
         assert_eq!(text(&waiting), "1時 ごろに枠が戻ったら、同じ会話で続けます");
         let unknown = LimitStopped {
@@ -76,6 +92,27 @@ mod tests {
             ..waiting
         };
         assert_eq!(text(&unknown), "枠が戻りしだい、同じ会話で続けます");
+        // 枠が戻っても続けられない間は、続けるとは言わない。
+        for (hold, why) in [
+            (WaitHold::BotStopped, "bot を再開したあと"),
+            (WaitHold::RepoProtected, "リポジトリの保護を解いたあと"),
+            (WaitHold::TrackStopped, "枠が戻っても続けません"),
+        ] {
+            let known = state_text(&stop(LimitStopState::Waiting), Some(hold), time);
+            assert!(known.starts_with("枠は 1時 ごろに戻ります。"), "{known}");
+            let gone = state_text(&unknown, Some(hold), time);
+            assert!(known.ends_with(&gone) && gone.contains(why), "{gone}");
+            assert!(!gone.contains("同じ会話で続けます"), "{gone}");
+        }
+        // 判断待ちは、もう閉じていることがある。
+        let stopped = text(&stop(LimitStopState::TrackStopped));
+        assert!(
+            stopped.contains("閉じていれば、この会話に話しかけるか"),
+            "{stopped}"
+        );
+        let hold = Some(WaitHold::TrackAndBotStopped);
+        let both = state_text(&stop(LimitStopState::TrackStopped), hold, time);
+        assert!(both.contains("先に bot を再開してください") && !both.contains("話しかける"));
         for state in [
             LimitStopState::Expired,
             LimitStopState::GaveUp,

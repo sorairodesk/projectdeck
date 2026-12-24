@@ -194,7 +194,7 @@ pub enum ApprovalValidationError {
     ResponseNotAllowed,
 }
 
-/// 送達の状態（人回答側 A1〜A6）。
+/// 送達の状態（人回答側 A1〜A7）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnswerDelivery {
     /// 対象フレーム全体の書込み完了。受理・適用は保証しない。

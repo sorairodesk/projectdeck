@@ -144,7 +144,7 @@ Delegate=yes
 Environment=DECK_EXEC_CGROUP=1
 ```
 
-この2行がないと、停止しても「停止済み」に進みません（停止の途中のまま、新しい着手だけが止まります）。ほかの動きは変わりません。
+この2行がないと、停止しても、画面は「bot を止めています」のまま「bot は停止中です」になりません（停止の途中のまま、新しい着手だけが止まります）。ほかの動きは変わりません。
 
 - **入れる**：`~/.config/systemd/user/deck-service@.service` に2行を足し、`systemctl --user daemon-reload` したあと、次の版へ切り替えます。動いている版には効きません。`KillMode=mixed` は変えません。
 - **入れる前に確かめる**：カーネルが 5.14 以上、cgroup が v2 だけの構成（`/sys/fs/cgroup/cgroup.controllers` がある）。

@@ -1,4 +1,4 @@
-// 作業中の会話の「今すぐ伝える」（#487）を、headless Chrome で通す。
+// 作業中の会話の「今すぐ伝える」（#487）と、待っている会話のわけ（#1699）を、headless Chrome で通す。
 //
 // 使い方: node tell-now.mjs <deck-web の出力先> <API のオリジン>
 // API は見本のサーバー（dev_server --sample）。見本のセッションは観測しているだけなので、応答を差し替えて
@@ -6,7 +6,7 @@
 //
 // 見ること：1回押しただけでは送らず確かめを出すこと、送る要求に割り込みの印が付くこと、ふつうの送信には
 // 付かないこと、割り込めなかったときと届いたか分からないときの見せ方、キーボードの焦点、狭い画面、axe の
-// 違反がないこと。画面の写真を tell-now/ に残す（見た目の確かめに使う）。
+// 違反がないこと。順番待ちと、枠切れ・bot の停止・失敗で止めた Track が重なったとき、画面が本当のわけを言うこと。画面の写真を tell-now/ に残す（見た目の確かめに使う）。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -37,7 +37,7 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ["--no-sandbox"] });
 
   /// 作業中の会話を開く。`answers` は送る要求への答えを順に並べたもの（省くと、割り込めたという答え）。
-  async function open({ mobile = false, theme = "dark", state = "working", answers = [] } = {}) {
+  async function open({ mobile = false, theme = "dark", state = "working", answers = [], waits = {}, at = null } = {}) {
     const context = await browser.newContext({
       viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
       isMobile: mobile,
@@ -50,30 +50,35 @@ async function main() {
     page.setDefaultTimeout(30_000);
     const errors = [];
     const sent = [];
-    // 途中で変えられる、セッションの今の状態。
-    const now = { state };
+    // 途中で変えられる、セッションの今の状態。`hold` は順番待ちを渡せないわけ、`limit` は枠が戻るのを待つ会話の印、
+    // `paused` は更新のために止めた時刻、`stops` は「稼働状況」の一覧。
+    const now = { state, hold: undefined, limit: undefined, paused: undefined, stops: [], ...waits };
     page.on("pageerror", (error) => errors.push(String(error)));
     const own = (session) => {
       session.ownership = { kind: "owned", data: { pid: 1 } };
       session.state = now.state;
+      if (now.paused) session.paused_for_update = now.paused;
       return session;
     };
     await page.route(/\/v2\/state(\?|$)/, async (route) => {
       const response = await route.fetch();
       const snapshot = await response.json();
       snapshot.sessions.filter(({ id }) => id === SESSION).forEach(own);
+      snapshot.limit_waits = now.limit ? [{ session: SESSION, ...now.limit }] : [];
       await route.fulfill({ response, json: snapshot });
     });
     await page.route(new RegExp(`/v2/sessions/${SESSION}/queue`), (route) =>
-      route.fulfill({ json: { messages: [{ id: "q1", text: WAITING, queued_at: "2026-12-24T00:00:00Z" }] } }),
+      route.fulfill({ json: { messages: [{ id: "q1", text: WAITING, queued_at: "2026-12-24T00:00:00Z" }], hold: now.hold } }),
     );
+    await page.route(/\/v2\/limit-resume$/, (route) => route.fulfill({ json: { enabled: true, stops: now.stops } }));
     await page.route(new RegExp(`/v2/sessions/${SESSION}/messages$`), (route) => {
       if (route.request().method() !== "POST") return route.fallback();
       sent.push(route.request().postDataJSON());
       const answer = answers.shift() ?? { json: { queued: false, duplicate: false } };
       return answer === "offline" ? route.abort("internetdisconnected") : route.fulfill(answer);
     });
-    await page.goto(`${base}/web/?theme=${theme}#/sessions/${SESSION}`);
+    await page.goto(`${base}/web/?theme=${theme}${at ?? `#/sessions/${SESSION}`}`);
+    if (at) return { page, errors, sent, now };
     const field = page.getByRole("textbox", { name: "Claude に送る文" });
     await field.waitFor();
     await page.getByText(WAITING).waitFor();
@@ -111,7 +116,82 @@ async function main() {
     await at.page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
   }
 
+  /// 出来事のストリームを1度だけ断り、つなぎ直しで今の状態を取り直させる。
+  async function refresh({ page }) {
+    await page.route(/\/v2\/events(\?|$)/, (route) => route.fulfill({ status: 503 }), { times: 1 });
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  }
+  const shows = (at, ui, text) => at.page.locator(`[data-ui="${ui}"]`).getByText(text).waitFor();
+  const photo = (at, name) => at.page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
+  const chip = (at, text) => at.page.locator(".reading-row .chip", { hasText: text }).waitFor();
+
   const checks = {
+    async "順番待ちは、待っていても進まないわけを言う"() {
+      // わけのない応答では、直す前（#1699）と同じ文になる。写真はその比べに使う。
+      const at = await open({ state: "idle" });
+      await shows(at, "queue-note", "相手のターンが終わったら、古い順に1つずつ渡します。");
+      await photo(at, "wait-queue-before");
+      for (const [hold, text] of [
+        ["bot_stopped", /^bot を再開したら/],
+        ["repo_protected", /^リポジトリの保護を解いたら/],
+        ["track_stopped", /作業の失敗が続いて止めている/],
+        ["track_and_bot_stopped", /先に bot を再開してください/],
+      ]) {
+        at.now.hold = hold;
+        // 状態の取り直しだけでは版が進まないので、開き直して取り直す。
+        await at.page.reload();
+        await shows(at, "queue-note", text);
+        await photo(at, `wait-queue-${hold}`);
+      }
+      assert.deepEqual(at.errors, []);
+    },
+    async "枠が戻るのを待つ会話は、そう言い、bot の停止中は続けるとは言わない"() {
+      const at = await open({ state: "idle" });
+      await chip(at, "次の送信待ち");
+      await photo(at, "wait-limit-before");
+      at.now.limit = {};
+      await refresh(at);
+      await chip(at, "利用枠の戻り待ち");
+      await shows(at, "session-limited", /枠が戻ったら、同じ会話で続けます/);
+      await photo(at, "wait-limit");
+      at.now.limit = { hold: "bot_stopped" };
+      await refresh(at);
+      await shows(at, "session-limited", /bot を再開したあと/);
+      await photo(at, "wait-limit-bot-stopped");
+      // 更新をはさんでも、枠のほうを言う。
+      Object.assign(at.now, { state: "unknown", paused: "2026-12-24T00:00:00Z" });
+      await refresh(at);
+      await shows(at, "queue-note", /^更新が済んだら/);
+      await shows(at, "session-limited", /bot を再開したあと/);
+      await chip(at, "利用枠の戻り待ち");
+      assert.equal(await at.page.locator('[data-ui="session-paused"]').count(), 0);
+      assert.deepEqual(at.errors, []);
+    },
+    async "「稼働状況」の一覧も、同じわけを言う"() {
+      const stopped = { session: SESSION, name: "検索の下書き", stopped_at: "2026-12-24T00:00:00Z", state: "waiting" };
+      const kept = { ...stopped, session: "5a3e1c20-0000-4000-8000-0000000000ff", name: "止めた作業", state: "track_stopped" };
+      const at = await open({ waits: { stops: [stopped, kept], limit: {} }, at: "#/load" });
+      await shows(at, "limit-resume", "枠が戻りしだい、同じ会話で続けます");
+      await shows(at, "limit-resume", /閉じていれば、この会話に話しかけるか/);
+      at.now.limit = { hold: "bot_stopped" };
+      await refresh(at);
+      await shows(at, "limit-resume", /bot を再開したあと/);
+      await at.page.locator('[data-ui="limit-resume"]').scrollIntoViewIfNeeded();
+      await photo(at, "wait-load-bot-stopped");
+      assert.deepEqual(at.errors, []);
+    },
+    async "割り込めないまま更新のために止まったら、渡るときを1つだけ言う"() {
+      const at = await open({ answers: [{ json: { queued: true, duplicate: false } }] });
+      await at.field.fill(TEXT);
+      await tell(at).click();
+      await button(confirm(at), "今の手を止めて伝える").click();
+      await at.page.getByText(/今は割り込めない状態/).waitFor();
+      Object.assign(at.now, { state: "interrupted", paused: "2026-12-24T00:00:00Z" });
+      await refresh(at);
+      await shows(at, "queue-note", "更新が済んだら、続きと一緒に渡します。");
+      assert.equal(await at.page.getByText(/今は割り込めない状態/).count(), 0);
+      assert.deepEqual(at.errors, []);
+    },
     async "確かめてから、割り込みの印を付けて1回だけ送る"() {
       const at = await open();
       const { page, field, sent } = at;
@@ -225,9 +305,7 @@ async function main() {
       await tell(at).click();
       await button(confirm(at), "今の手を止めて伝える").focus();
       at.now.state = "idle";
-      // 出来事のストリームを1度だけ断り、つなぎ直しで今の状態を取り直させる。
-      await at.page.route(/\/v2\/events(\?|$)/, (route) => route.fulfill({ status: 503 }), { times: 1 });
-      await at.page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await refresh(at);
       await confirm(at).waitFor({ state: "detached" });
       await settled(() => focused(at.field), "焦点が書く欄にある状態");
       assert.equal(await tell(at).count(), 0);

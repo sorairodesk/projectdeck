@@ -12,6 +12,7 @@
 //! 1. **Todo の Track が始まらない**（作業の始まっていない Todo の Track、`todo_notice.rs`）。
 //!    - dot が始められる企画：Todo の知らせから [`TODO_NUDGE_SECS`] 秒たっても始まらなければ、知らせを
 //!      1回だけ送り直す。送り直してから [`TODO_STALL_SECS`] 秒たっても始まらなければ、利用者に知らせる。
+//!      知らせのあとに dot が利用者に質問を開いていれば待ち、閉じたら知らせ直しから数え直す（#1705）。
 //!      dot の作業が多い（`todo_notice::BUSY_LIMIT` 件以上動いている）間は、待っているだけなので数えない。
 //!    - dot が始められない企画（dot がいない、作業の開始に承認が要り「使っていいよ」も OFF）：Track が
 //!      最後に変わってから [`UNSTARTABLE_SECS`] 秒たったら、利用者に知らせる。
@@ -91,6 +92,8 @@
 //! - Todo の知らせ直しは、実際に送られて（知らせた時刻が進んで）から数える。Todo の止まりで見ている
 //!   Track は、作業セッションの止まりでは見ない（2重に知らせない）。
 //! - dot に送り直す・知らせるのも、1つの Track・セッションに1回まで。
+//! - dot が利用枠の戻りを待っている間（`limit_resume.rs`）も、dot の作業が多い間と同じく数えない。知らせは届いて
+//!   いないかもしれないので、枠が戻ったら dot に知らせ直して、そこから数える（#1705）。
 //! - bot の一時停止とドレインの間、サービスを止める途中は何もしない。その間とサービスが止まっていた間は、
 //!   だれも進められないので、止まりの長さから除く（[`Idle`]。再開してすぐ、止めていた時間を「止まり」と
 //!   知らせないため。#1703）。前に数えた分は残る。
@@ -151,7 +154,7 @@ pub(crate) const LEFT_NOTICE_SECS: i64 = 30 * 60;
 pub(crate) const LEFT_STALL_SECS: i64 = 30 * 60;
 /// 取り残しを dot に知らせたあと動き出した Track の、知らせた印を消すまで（3時間）。
 pub(crate) const LEFT_FORGET_SECS: i64 = 3 * 60 * 60;
-/// 見張れなかった間を覚えておく長さ（3日）。どの止まりも、これより短い時間で決まる。
+/// 見張れなかった間を覚えておく、そのあと見張った長さ（3日）。どの止まりも、これより短い時間で決まる。
 const IDLE_KEEP_SECS: i64 = 3 * 24 * 60 * 60;
 /// 覚えのファイルの版。2 で、PR の鍵に企画を入れ、`listed` には行の止まりが全部分かったものだけを残す
 /// ようにした（[`StallWatch::upgrade`]）。
@@ -244,6 +247,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) startable: &'a dyn Fn(&ProjectId) -> bool,
     /// 企画の dot の作業が多く、新しく始めるのを待っているか。
     pub(crate) busy: &'a dyn Fn(&ProjectId) -> bool,
+    /// 企画の dot が、利用枠の戻りを待っているか（`limit_resume.rs`）。知らせても、戻るまで進められない。
+    pub(crate) limited: &'a dyn Fn(&ProjectId) -> bool,
     /// 企画の開いている判断待ちが多く、新しい作業の始まりを止めているか（`todo_notice.rs`、#272②）。
     pub(crate) held: &'a dyn Fn(&ProjectId) -> bool,
     /// セッションが最後に動いた（失敗で終わった）時刻。
@@ -290,6 +295,14 @@ struct Unread {
     since: Timestamp,
 }
 
+/// Todo の知らせのあとに、dot が利用者に聞いた質問。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Asked {
+    question: AttentionId,
+    /// 開いているのを最後に見た時刻。閉じたら、ここから数え直す。
+    seen: Timestamp,
+}
+
 /// 覚えのファイルの中身。サービスの再起動をまたいで「1回まで」を守るため、dot の記憶のフォルダの
 /// `stall_watch.json` に残す（Deck の保存の形は変えない）。
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,6 +311,9 @@ struct WatchFile {
     /// Todo の知らせを送り直した Track と、その時刻。
     #[serde(default)]
     nudged: BTreeMap<TrackId, Timestamp>,
+    /// Todo の Track を始める前に、dot が利用者に聞いた質問。
+    #[serde(default)]
+    asked: BTreeMap<TrackId, Asked>,
     /// 失敗で終わったことを dot に知らせたセッションと、その時刻。
     #[serde(default)]
     failed: BTreeMap<SessionId, Timestamp>,
@@ -346,6 +362,18 @@ impl Idle {
             (to.unix_secs().min(now.unix_secs()) - from).max(0)
         });
         at.secs_until(now) - idle.sum::<i64>()
+    }
+
+    /// 見張れなかった間を足す（[`EVERY_SECS`] 秒より短ければ足さない）。時計が戻っても、前の間と重ねない。古い間は、
+    /// そのあと見張った長さで捨てる（止めていた長さで捨てると、そのあとの長い停止で、前の停止がまた数えられる）。
+    fn add(&mut self, from: Timestamp, to: Timestamp) {
+        let from = self.0.last().map_or(from, |(_, last)| from.max(*last));
+        if from.secs_until(to) >= EVERY_SECS {
+            self.0.push((from, to));
+        }
+        let all = self.clone();
+        self.0
+            .retain(|(_, end)| all.waited(*end, to) < IDLE_KEEP_SECS);
     }
 }
 
@@ -483,7 +511,7 @@ impl StallWatch {
         }
         self.last_run = Some(now);
         self.file.seen_at = Some(now);
-        self.save();
+        self.save_clock();
         true
     }
 
@@ -491,7 +519,7 @@ impl StallWatch {
     fn stand_by(&mut self, now: Timestamp) {
         if self.file.idle_from.is_none() {
             self.file.idle_from = Some(self.unseen_from().unwrap_or(now));
-            self.save();
+            self.save_clock();
         }
     }
 
@@ -501,13 +529,17 @@ impl StallWatch {
         let Some(from) = from.or_else(|| self.unseen_from()) else {
             return;
         };
-        let idle = &mut self.file.idle.0;
-        idle.retain(|(_, to)| to.secs_until(now) < IDLE_KEEP_SECS);
-        if from.secs_until(now) >= EVERY_SECS {
-            idle.push((from, now));
-        }
+        self.file.idle.add(from, now);
         self.file.seen_at = Some(now);
-        self.save();
+        self.save_clock();
+    }
+
+    /// 見張れたかの時刻を残す。覚えを失ったか、前の版のファイルなら、最初の見張りで戻すか直すまで書かない（今の版の
+    /// 中身のないファイルを残すと、次の起動で戻せない）。
+    fn save_clock(&self) {
+        if !self.lost && self.file.version >= FILE_VERSION {
+            self.save();
+        }
     }
 
     /// 起動してからまだ見張っていなければ、前のサービスが最後に見張った時刻。
@@ -533,7 +565,7 @@ impl StallWatch {
             self.rename_reported(state);
         }
         let mut plan = Plan::default();
-        self.todo_stalls(now, inputs, &mut plan);
+        self.todo_stalls(state, now, inputs, &mut plan);
         let taken = self.session_stalls(state, now, inputs, &mut plan);
         self.review_stalls(now, inputs, &mut plan);
         self.pr_stalls(state, now, inputs, &mut plan);
@@ -772,11 +804,31 @@ impl StallWatch {
         }
     }
 
-    fn todo_stalls(&mut self, now: Timestamp, inputs: &Inputs<'_>, plan: &mut Plan) {
+    fn todo_stalls(
+        &mut self,
+        state: &StoredState,
+        now: Timestamp,
+        inputs: &Inputs<'_>,
+        plan: &mut Plan,
+    ) {
         let mut waiting: HashSet<&TrackId> = HashSet::new();
         for (project, list) in inputs.todo {
             waiting.extend(list.iter().map(|t| &t.id));
-            if (inputs.busy)(project) || (inputs.held)(project) {
+            let startable = (inputs.has_dot)(project) && (inputs.startable)(project);
+            // 待つ間に Todo の知らせが送り直されても質問を見落とさないよう、待つ企画でも先に見る。
+            let mut asking: HashSet<&TrackId> = HashSet::new();
+            if startable {
+                let asks = |t: &&Track| self.asks_before_start(t, state, now, inputs);
+                asking.extend(list.iter().copied().filter(asks).map(|t| &t.id));
+            }
+            let limited = (inputs.limited)(project);
+            if limited {
+                // 知らせ直しは届いていないかもしれないので、枠が戻ったら送り直して、そこから数える。
+                for track in list {
+                    self.file.nudged.remove(&track.id);
+                }
+            }
+            if limited || (inputs.busy)(project) || (inputs.held)(project) {
                 // 待っているだけなので数えないが、前の止まりは解けたことにしない。
                 plan.held.extend(
                     list.iter()
@@ -784,8 +836,11 @@ impl StallWatch {
                 );
                 continue;
             }
-            let startable = (inputs.has_dot)(project) && (inputs.startable)(project);
             for track in list {
+                if asking.contains(&track.id) {
+                    self.keep_reported(track, StallKind::Todo, todo_key(track), plan);
+                    continue;
+                }
                 let Some(reason) = self.todo_reason(track, startable, now, inputs, plan) else {
                     // 利用者に知らせた Track は、始まるまで解けたことにしない（Todo の知らせが6時間ごとに
                     // 送り直されて時刻が進むたびに、閉じて鳴らし直さないため）。
@@ -804,6 +859,35 @@ impl StallWatch {
         }
         // 始まったか Todo から出た Track は、また止まれば知らせ直す。
         self.file.nudged.retain(|id, _| waiting.contains(id));
+        self.file.asked.retain(|id, _| waiting.contains(id));
+    }
+
+    /// Todo の知らせのあとに、dot が利用者に聞いて、答えを待っているか（続きがあるか、始めてよいかなど。
+    /// 利用者には、もう聞いているので知らせない。#1705）。同じ質問が開いている間は、Todo の知らせが送り直されても
+    /// 待つ。閉じたら、dot への知らせ直しから数え直す。
+    fn asks_before_start(
+        &mut self,
+        track: &Track,
+        state: &StoredState,
+        now: Timestamp,
+        inputs: &Inputs<'_>,
+    ) -> bool {
+        let known = self.file.asked.get(&track.id).map(|a| &a.question);
+        let still = |id: &&AttentionId| state.open_attention.iter().any(|a| &a.id == *id);
+        // 知らせ直しを決めてから、送られるまでの間は、決めた時刻から見る。
+        let nudged = self.file.nudged.get(&track.id);
+        let noticed = inputs.noticed.get(&track.id).or(nudged);
+        let question = known.filter(still).cloned().or_else(|| {
+            dot_question_since(&track.project, *noticed?, state).map(|asked| asked.id.clone())
+        });
+        let Some(question) = question else {
+            return false;
+        };
+        self.file.nudged.remove(&track.id);
+        let seen = now;
+        let asked = Asked { question, seen };
+        self.file.asked.insert(track.id.clone(), asked);
+        true
     }
 
     /// 始まらない Todo の Track の、利用者に知らせる理由。まだ知らせる長さでなければ `None`（dot への知らせ
@@ -826,6 +910,7 @@ impl StallWatch {
                 }
             });
         }
+        let asked = self.file.asked.get(&track.id).map(|asked| asked.seen);
         let noticed = inputs.noticed.get(&track.id);
         if let Some(nudged) = self.file.nudged.get(&track.id) {
             // 知らせ直しが実際に送られて（知らせた時刻が進んで）から数える。
@@ -833,7 +918,9 @@ impl StallWatch {
                 .is_some_and(|at| at >= nudged && idle.waited(*at, now) >= TODO_STALL_SECS)
                 .then_some("dot に知らせ直しても始まらない");
         }
-        if noticed.is_some_and(|at| idle.waited(*at, now) >= TODO_NUDGE_SECS) {
+        // 利用者の答えを待っていたら、答えのあとから数える。
+        let from = noticed.map(|at| asked.map_or(*at, |seen| seen.max(*at)));
+        if from.is_some_and(|at| idle.waited(at, now) >= TODO_NUDGE_SECS) {
             self.file.nudged.insert(track.id.clone(), now);
             plan.renotice.push(track.id.clone());
         }
@@ -887,6 +974,7 @@ impl StallWatch {
             let Some((session, failed_at)) = failed
                 .iter()
                 .filter_map(|s| (inputs.moved_at)(&s.id).map(|at| (**s, at)))
+                // 昔の失敗かは、見張れなかった間も入れて数える（長く止めたあとに、古い失敗を掘り起こさない）。
                 .filter(|(_, at)| at.secs_until(now) < FAILED_LOOKBACK_SECS)
                 .max_by_key(|(s, at)| (*at, s.id.clone()))
             else {
@@ -924,6 +1012,13 @@ impl StallWatch {
                 continue;
             }
             let key = session_key(&session.id);
+            if (inputs.limited)(&track.project) {
+                // 枠が戻ったら知らせ直して、そこから数える。前の止まりは解けたことにしない。
+                self.file.failed.remove(&session.id);
+                plan.held
+                    .push((track.project.clone(), StallKind::Session, key));
+                continue;
+            }
             match self.file.failed.get(&session.id) {
                 Some(at) if idle.waited(*at, now) >= FAILED_STALL_SECS => {
                     plan.stalls.push(stall("dot に知らせても始め直されない"));
@@ -1153,7 +1248,12 @@ impl StallWatch {
             if dot_asks {
                 asking.insert(track.id.clone());
             }
-            if (inputs.busy)(&track.project) {
+            let limited = (inputs.limited)(&track.project);
+            if limited && !dot_asks {
+                // 枠が戻ったら知らせ直して、そこから数える（利用者に聞いてあれば、その答えを待つ）。
+                told.remove(&track.id);
+            }
+            if limited || (inputs.busy)(&track.project) {
                 // 待っているだけなので数えない（時計は戻さない）が、前の止まりは解けたことにしない。
                 plan.held
                     .push((track.project.clone(), StallKind::Left, left_key(track)));
@@ -1484,11 +1584,18 @@ fn asks_user(track: &Track, state: &StoredState) -> bool {
 
 /// 企画の dot が `since` 以後に開いた、利用者への質問が開いているか。
 fn dot_asks_since(project: &ProjectId, since: Timestamp, state: &StoredState) -> bool {
+    dot_question_since(project, since, state).is_some()
+}
+
+/// 企画の dot が `since` 以後に開いた、開いている利用者への質問。
+fn dot_question_since<'a>(
+    project: &ProjectId,
+    since: Timestamp,
+    state: &'a StoredState,
+) -> Option<&'a AttentionItem> {
     let head = dot_questions::ask_id_head(&coordinator_id(project));
-    state
-        .open_attention
-        .iter()
-        .any(|a| a.id.0.starts_with(&head) && a.created_at >= since)
+    let mut open = state.open_attention.iter();
+    open.find(|a| a.id.0.starts_with(&head) && a.created_at >= since)
 }
 
 /// 取り残された Track の PR の様子。
@@ -1714,8 +1821,8 @@ impl Service {
         let queued = lock(&self.start_queue).tracks();
         let mut state = lock(&self.inner).store.state()?;
         self.show_paused_as_moving(&mut state);
-        let todo = self.waiting_todo(&state);
         let busy = self.busy_workers(&state);
+        let todo = self.waiting_todo(&state);
         let go_ahead = self.devices.go_ahead();
         let dots: HashSet<_> = lock(&self.dots).keys().cloned().collect();
         let noticed = lock(&self.todo_notices).noticed().clone();
@@ -1751,6 +1858,15 @@ impl Service {
         let busy = |project: &ProjectId| {
             busy.get(&coordinator_id(project)).copied().unwrap_or(0) >= BUSY_LIMIT
         };
+        let sessions: Vec<_> = lock(&self.dots)
+            .iter()
+            .filter_map(|(id, dot)| Some((id.clone(), dot.session()?)))
+            .collect();
+        let limited: HashSet<_> = sessions
+            .into_iter()
+            .filter_map(|(id, session)| self.limit_waits(&session).then_some(id))
+            .collect();
+        let limited = |project: &ProjectId| limited.contains(&coordinator_id(project));
         let held = super::todo_notice::attention_held(&state);
         let held = |project: &ProjectId| held.contains_key(project);
         let moved_at = |id: &SessionId| moved.get(id).copied();
@@ -1772,6 +1888,7 @@ impl Service {
             has_dot: &has_dot,
             startable: &startable,
             busy: &busy,
+            limited: &limited,
             held: &held,
             moved_at: &moved_at,
             cloud: &cloud,
@@ -2294,6 +2411,8 @@ mod tests {
         has_dot: bool,
         startable: bool,
         busy: bool,
+        limited: bool,
+        fix_stopped: HashSet<GitHubItem>,
         held: bool,
         moved: HashMap<SessionId, Timestamp>,
         cloud: HashSet<TrackId>,
@@ -2310,6 +2429,8 @@ mod tests {
                 has_dot: true,
                 startable: true,
                 busy: false,
+                limited: false,
+                fix_stopped: HashSet::new(),
                 held: false,
                 moved: HashMap::new(),
                 cloud: HashSet::new(),
@@ -2327,6 +2448,7 @@ mod tests {
             let has_dot = |_: &ProjectId| self.has_dot;
             let startable = |_: &ProjectId| self.startable;
             let busy = |_: &ProjectId| self.busy;
+            let limited = |_: &ProjectId| self.limited;
             let held = |_: &ProjectId| self.held;
             let moved_at = |id: &SessionId| self.moved.get(id).copied();
             let cloud = |id: &TrackId| self.cloud.contains(id);
@@ -2340,12 +2462,13 @@ mod tests {
                     has_dot: &has_dot,
                     startable: &startable,
                     busy: &busy,
+                    limited: &limited,
                     held: &held,
                     moved_at: &moved_at,
                     cloud: &cloud,
                     queued: &queued,
                     stopped: &|_| false,
-                    fix_stopped: &|_| false,
+                    fix_stopped: &|pr| self.fix_stopped.contains(pr),
                     configured: None,
                     stuck: &self.stuck,
                 },
@@ -4255,6 +4378,256 @@ mod tests {
             let plan = watched(&mut watch, at(back + 10 * 60));
             assert_eq!(keys(&plan), ["session:s3"], "{plan:?}");
         }
+    }
+
+    /// 見張れなかった間は、そのあと見張った長さで捨てる。時計が戻っても重ねて引かない（#1703）。
+    #[test]
+    fn idle_time_is_kept_until_it_is_watched_past() {
+        const DAY: i64 = 24 * 3600;
+        let mut idle = Idle::default();
+        idle.add(at(0), at(DAY));
+        // 5分だけ見張って、また4日止めても、前の1日は数えない。
+        idle.add(at(DAY + 300), at(5 * DAY));
+        assert_eq!(idle.waited(at(-300), at(5 * DAY + 60)), 660);
+        // 時計が戻って始まりが前の間に重なっても、二重に引かない。
+        idle.add(at(4 * DAY), at(5 * DAY + 600));
+        assert_eq!(idle.waited(at(-300), at(5 * DAY + 600)), 600);
+        // 短い間は除かず、3日見張ったら捨てる。
+        idle.add(at(6 * DAY), at(6 * DAY + 60));
+        assert_eq!(idle.0.len(), 3);
+        idle.add(at(9 * DAY), at(9 * DAY));
+        assert!(idle.0.is_empty(), "{idle:?}");
+    }
+
+    /// 独立レビューの止まりからも、見張れなかった間を除く（#1703）。
+    #[test]
+    fn a_review_is_not_stuck_while_nobody_reads_it() {
+        let state = StoredState::default();
+        let mut world = World::new();
+        world.stuck.prs = vec![stuck("a", 1)];
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        watch.stand_by(at(300));
+        watch.wake(at(3 * 3600));
+        assert_eq!(
+            world.plan(&mut watch, &state, at(3 * 3600)),
+            Plan::default()
+        );
+        let plan = world.plan(&mut watch, &state, at(3 * 3600 + 55 * 60));
+        assert_eq!(plan.stalls.len(), 1, "{plan:?}");
+    }
+
+    /// 覚えのファイルを失って、bot を止めたまま起動しても、最初の見張りで戻すまで、中身のないファイルを残さない
+    /// （残すと、次の起動で戻せず、知らせた止まりを閉じてまた鳴らす。#1703）。
+    #[test]
+    fn a_lost_memory_is_not_written_before_it_is_recalled() {
+        let dir = tempfile::tempdir().unwrap();
+        for _ in 0..2 {
+            let mut watch = StallWatch::open(dir.path());
+            assert!(watch.lost);
+            watch.stand_by(at(0));
+            watch.wake(at(600));
+            assert!(watch.due(at(600)));
+        }
+        let mut watch = StallWatch::open(dir.path());
+        World::new().plan(&mut watch, &StoredState::default(), at(900));
+        assert!(!StallWatch::open(dir.path()).lost);
+    }
+
+    /// Todo の知らせのあとに dot が利用者に聞いていれば、知らせ直しも、利用者への知らせも出さない。同じ質問が
+    /// 開いている間は、Todo の知らせが送り直されても待つ。閉じたら、dot への知らせ直しから数え直す（#1705）。
+    #[test]
+    fn a_todo_track_whose_dot_asks_the_user_is_not_a_stall() {
+        let mut state = StoredState {
+            tracks: vec![track("a", Column::Todo, 1)],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        let noticed = |world: &mut World, minutes: i64| {
+            world.noticed.insert(TrackId("a".into()), at(minutes * 60));
+        };
+        // 知らせ直す前と後に開いた質問のどちらでも待つ。知らせより前の質問では待たない。
+        for nudged in [false, true] {
+            let mut watch = StallWatch::default();
+            noticed(&mut world, 0);
+            state.open_attention = vec![attention("dot-ask:project-p:0", at(-60))];
+            if nudged {
+                let plan = world.plan(&mut watch, &state, at(30 * 60));
+                assert_eq!(plan.renotice.len(), 1);
+                noticed(&mut world, 31);
+            }
+            let ask = attention("dot-ask:project-p:1", at(32 * 60));
+            state.open_attention.push(ask);
+            for minutes in [35, 65, 100, 360] {
+                let plan = world.plan(&mut watch, &state, at(minutes * 60));
+                assert_eq!(plan, Plan::default(), "{minutes}");
+            }
+            // 6時間ごとの知らせで時刻が進んでも、同じ質問が開いている。
+            noticed(&mut world, 361);
+            assert_eq!(
+                world.plan(&mut watch, &state, at(420 * 60)),
+                Plan::default()
+            );
+            state.open_attention.clear();
+            assert_eq!(
+                world.plan(&mut watch, &state, at(425 * 60)),
+                Plan::default()
+            );
+            let plan = world.plan(&mut watch, &state, at(450 * 60));
+            assert_eq!(plan.renotice.len(), 1, "{plan:?}");
+            noticed(&mut world, 451);
+            let plan = world.plan(&mut watch, &state, at(481 * 60));
+            assert_eq!(keys(&plan), ["todo:a"]);
+        }
+    }
+
+    /// dot が利用枠の戻りを待つ間は、知らせも利用者への問いも出さない。知らせてあった止まりは解けたことにせず、
+    /// 枠が戻ったら dot に知らせ直して、そこから数える（#1705）。
+    #[test]
+    fn nothing_is_a_stall_while_the_dot_waits_for_its_limit() {
+        let state = StoredState {
+            tracks: vec![
+                track("todo", Column::Todo, 1),
+                track("left", Column::InProgress, 2),
+                track("failed", Column::InProgress, 3),
+            ],
+            sessions: vec![session("s3", SessionState::Failed)],
+            bindings: vec![bind("s3", "failed")],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        let mut watch = StallWatch::default();
+        world.noticed.insert(TrackId("todo".into()), at(0));
+        world.moved.insert(SessionId("s3".into()), at(0));
+        world.plan(&mut watch, &state, at(0));
+        let plan = world.plan(&mut watch, &state, at(30 * 60));
+        assert_eq!((plan.renotice.len(), plan.dot_notices.len()), (1, 2));
+        world.noticed.insert(TrackId("todo".into()), at(31 * 60));
+        world.limited = true;
+        for hours in [1, 2, 5] {
+            let plan = world.plan(&mut watch, &state, at(hours * 3600));
+            assert!(plan.stalls.is_empty() && plan.renotice.is_empty());
+            assert!(plan.dot_notices.is_empty(), "{plan:?}");
+            assert_eq!(plan.held.len(), 3, "{plan:?}");
+        }
+        world.limited = false;
+        let plan = world.plan(&mut watch, &state, at(5 * 3600 + 300));
+        assert!(plan.stalls.is_empty(), "{plan:?}");
+        assert_eq!((plan.renotice.len(), plan.dot_notices.len()), (1, 2));
+        world
+            .noticed
+            .insert(TrackId("todo".into()), at(5 * 3600 + 360));
+        let plan = world.plan(&mut watch, &state, at(6 * 3600));
+        assert_eq!(plan.stalls.len(), 3, "{plan:?}");
+    }
+
+    /// 取り残しについて dot が利用者に聞いている間に枠が切れても、戻ったあと、その答えを待つ（#1705）。
+    #[test]
+    fn a_limit_does_not_forget_what_the_dot_asked() {
+        let mut state = StoredState {
+            tracks: vec![track("a", Column::InProgress, 1)],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        let plan = world.plan(&mut watch, &state, at(30 * 60));
+        assert_eq!(plan.dot_notices.len(), 1);
+        state.open_attention = vec![attention("dot-ask:project-p:1", at(40 * 60))];
+        for (minutes, limited) in [(45, true), (300, true), (305, false), (400, false)] {
+            world.limited = limited;
+            let plan = world.plan(&mut watch, &state, at(minutes * 60));
+            assert!(plan.dot_notices.is_empty(), "{minutes}: {plan:?}");
+            assert!(plan.stalls.is_empty(), "{minutes}: {plan:?}");
+        }
+    }
+
+    /// dot の作業が多くて待つ間に Todo の知らせが送り直されても、知らせ直しが送られる前に聞かれても、質問を
+    /// 見落とさない（#1705）。
+    #[test]
+    fn a_question_asked_between_todo_notices_is_seen() {
+        let mut state = StoredState {
+            tracks: vec![track("a", Column::Todo, 1)],
+            ..StoredState::default()
+        };
+        let todo = TrackId("a".into());
+        for busy in [true, false] {
+            let mut world = World::new();
+            let mut watch = StallWatch::default();
+            state.open_attention.clear();
+            world.noticed.insert(todo.clone(), at(0));
+            let ask = attention("dot-ask:project-p:1", at(32 * 60));
+            if busy {
+                world.busy = true;
+                state.open_attention = vec![ask];
+                world.plan(&mut watch, &state, at(35 * 60));
+            } else {
+                let plan = world.plan(&mut watch, &state, at(30 * 60));
+                assert_eq!(plan.renotice.len(), 1);
+                // 知らせ直すと決めると、送るまで知らせた時刻がない。
+                world.noticed.clear();
+                state.open_attention = vec![ask];
+                world.plan(&mut watch, &state, at(35 * 60));
+            }
+            world.busy = false;
+            world.noticed.insert(todo.clone(), at(361 * 60));
+            for minutes in [365, 400, 500] {
+                let plan = world.plan(&mut watch, &state, at(minutes * 60));
+                assert_eq!(plan, Plan::default(), "{busy} {minutes}");
+            }
+        }
+    }
+
+    /// 版の切り替えのあと、続きを待つ作業も、dot の動いている作業に数える（数えないと、切り替えのたびに、手いっぱいで
+    /// 待たせている Track を知らせ直す）。
+    #[test]
+    fn work_waiting_to_continue_after_an_update_counts_as_busy() {
+        use super::super::pause_record::{Paused, PausedKind};
+        let h = super::super::board_sync::tests::harness();
+        let dot = coordinator_id(&project());
+        let mut state = StoredState {
+            sessions: vec![session("s1", SessionState::Idle)],
+            ..StoredState::default()
+        };
+        {
+            let mut workers = lock(&h.service.dot_workers);
+            workers.assign(&SessionId("s1".into()), &dot);
+            let paused = Paused::new(SessionId("s1".into()), at(0), 0, PausedKind::Turn);
+            workers.add_paused(paused);
+        }
+        h.service.show_paused_as_moving(&mut state);
+        assert_eq!(h.service.busy_workers(&state).get(&dot), Some(&1));
+    }
+
+    /// CI の直しを止めた PR だけなら待つが、直しを止めていない、CI の落ちた PR がほかにあれば知らせる（#1704）。
+    #[test]
+    fn a_failed_pr_beside_a_stopped_one_is_still_a_stall() {
+        let failed = |issue, number| {
+            let pr = (number, PrState::Open, Some(CiState::Failed), "aaaaaaaa1");
+            work(issue, Some(pr))
+        };
+        let mut both = track("both", Column::InProgress, 1);
+        both.links
+            .extend(track("other", Column::InProgress, 2).links);
+        let state = StoredState {
+            tracks: vec![both, track("only", Column::InProgress, 3)],
+            works: vec![failed(1, 11), failed(2, 12), failed(3, 13)],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        for number in [11, 13] {
+            let pr = GitHubItem::new(repo(), IssueNumber(number));
+            world.fix_stopped.insert(pr);
+        }
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        let plan = world.plan(&mut watch, &state, at(30 * 60));
+        assert_eq!(plan.dot_notices.len(), 1, "{plan:?}");
+        let text = &plan.dot_notices[0].1;
+        assert!(
+            text.contains("Track both") && text.contains("o/r#12"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -39,6 +39,8 @@ pub struct Script {
     pub cwd: Option<Value>,
     /// `turn/interrupt` を受けたら `turn/completed (interrupted)` を返す。
     pub ack_interrupt: bool,
+    /// `turn/start` に、応答も開始も返さない。
+    pub silent_start: bool,
     /// 設定の読み返しの応答を書き換える（呼び方、何回目か（0から）、応答）。
     pub settings: SettingsHook,
 }
@@ -74,6 +76,7 @@ impl Default for Script {
             reviewer: Some("user".into()),
             cwd: None,
             ack_interrupt: false,
+            silent_start: false,
             settings: Arc::new(|_, _, _| {}),
         }
     }
@@ -190,8 +193,12 @@ impl World {
                 self.push_json(json!({ "id": id, "result": result }));
             }
             Some("turn/start") => {
-                self.push_json(json!({ "id": id, "result": { "turn": { "id": "tu1" } } }));
-                self.push_json(json!({ "method": "turn/started", "params": { "threadId": "th1", "turn": { "id": "tu1" } } }));
+                // 1つ目は tu1、次は tu2。
+                let turn = format!("tu{}", self.count_method("turn/start"));
+                if !script.silent_start {
+                    self.push_json(json!({ "id": id, "result": { "turn": { "id": turn } } }));
+                    self.push_json(json!({ "method": "turn/started", "params": { "threadId": "th1", "turn": { "id": turn } } }));
+                }
             }
             Some(method) if settings_result(method, "").is_some() => {
                 let mut result = settings_result(method, &self.cwd).unwrap();
@@ -199,7 +206,8 @@ impl World {
                 self.push_json(json!({ "id": id, "result": result }));
             }
             Some("turn/interrupt") if script.ack_interrupt => {
-                self.push_json(json!({ "method": "turn/completed", "params": { "threadId": "th1", "turn": { "id": "tu1", "status": "interrupted" } } }));
+                let turn = &frame["params"]["turnId"];
+                self.push_json(json!({ "method": "turn/completed", "params": { "threadId": "th1", "turn": { "id": turn, "status": "interrupted" } } }));
             }
             _ => {}
         }
@@ -229,6 +237,15 @@ impl World {
 
     pub fn count_method(&self, method: &str) -> usize {
         self.methods().iter().filter(|m| *m == method).count()
+    }
+
+    /// 流した行を、実行側が処理し終えるまで待つ。
+    pub fn read_all(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.asked.load(Ordering::SeqCst) <= self.pushed.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "読み終わらない");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// `method` の行を受けて反応し、その反応を実行側が処理し終えるまで待つ。
@@ -773,8 +790,18 @@ impl Harness {
     }
 }
 
+/// [`make_ready`] の途中：thread が決まり、2回目の読み返しの応答を待つ所まで。
+pub fn make_ready_until_thread(session: &mut dyn ExecutorSession, cwd: &str) {
+    drive(session, cwd, true);
+}
+
 /// セッションを直接動かして、準備ができた所まで進める。
 pub fn make_ready(session: &mut dyn ExecutorSession, cwd: &str) {
+    drive(session, cwd, false);
+    assert_eq!(session.readiness(), deck_agent::Readiness::Ready);
+}
+
+fn drive(session: &mut dyn ExecutorSession, cwd: &str, until_thread: bool) {
     let mut frames = session.started(ts(T0)).replies;
     while let Some(frame) = frames.pop() {
         let frame: Value = serde_json::from_str(&frame).unwrap();
@@ -791,8 +818,10 @@ pub fn make_ready(session: &mut dyn ExecutorSession, cwd: &str) {
         };
         let line = json!({ "id": frame["id"], "result": result }).to_string();
         frames.extend(session.line(&line, ts(T0)).replies);
+        if until_thread && frame["method"] == "thread/start" {
+            return;
+        }
     }
-    assert_eq!(session.readiness(), deck_agent::Readiness::Ready);
 }
 
 /// 起動して、1件の command 承認が開くところまで進める。

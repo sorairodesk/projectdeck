@@ -120,20 +120,20 @@ impl BotUnresolvedView {
             return match code {
                 MANUAL_HOLD => far,
                 _ => {
-                    far + "待っても停止済みになりません。停止を取り消し、残った保護を解くと片付きます。"
+                    far + "待っても停止中になりません。停止を取り消し、残った保護を解くと片付きます。"
                 }
             };
         }
         match code {
             "bot_pause_stop_evidence_timeout" | "bot_pause_prior_boot_alive" => {
-                "終わったと確かめられれば、自動で停止済みになります。".into()
+                "終わったと確かめられれば、自動で停止中になります。".into()
             }
             "bot_pause_stop_registration_missing" | "bot_pause_stop_registration_failed" => {
                 "Deck に、この作業を始めた記録がありません。しばらく待っても消えなければ、停止を取り消してください。"
                     .into()
             }
             UNSUPERVISED => {
-                "この PC には、作業の終わりを確かめる設定がないので、待っても停止済みになりません。PC を再起動すると\
+                "この PC には、作業の終わりを確かめる設定がないので、待っても停止中になりません。PC を再起動すると\
                  解けます（設定は docs/release-switch.md の「bot の停止を最後まで進める設定」）。"
                     .into()
             }
@@ -415,7 +415,9 @@ impl BotControlStatus {
                         &[
                             "自動レビュー、クラウドと窓口のエージェント",
                             "あなたが始めて動いている作業（bot が仕事を頼んだ会話は、手が空くと終わります）",
+                            "開いているターミナルと、その中で動いているコマンド（エージェントが開いた分も残ります。画面の「その他」にある「ターミナル」で閉じられます）",
                             "もう自動マージが有効な PR の merge",
+                            "利用枠切れで止まった会話の24時間の数え（過ぎると、再開しても自動では続けません）",
                         ],
                     ),
                     part(
@@ -440,7 +442,7 @@ impl BotControlStatus {
             BotOperation::CancelPause => {
                 let scopes = self.cancel_scopes();
                 let mut lines = vec![
-                    "急がなければ、停止済みになるのを待ってから再開するほうが安全です。新しい保護が残りません。"
+                    "急がなければ、停止中になるのを待ってから再開するほうが安全です。新しい保護が残りません。"
                         .to_owned(),
                 ];
                 if scopes.is_empty() {
@@ -709,6 +711,17 @@ mod tests {
         assert_eq!(now.remaining().count(), 3);
     }
 
+    /// ターミナルは bot の実行ではないので、停止では閉じない（docs/github.md の「停止済みが言えること」）。
+    #[test]
+    fn stopping_tells_that_terminals_stay_open() {
+        let confirm = status(BotPhase::Running)
+            .confirm(BotOperation::Pause)
+            .unwrap();
+        let goes_on = confirm.parts.iter().find(|p| p.title == Some("続くもの"));
+        let lines = goes_on.unwrap().lines.join("\n");
+        assert!(lines.contains("ターミナル") && lines.contains("エージェントが開いた分も"));
+    }
+
     #[test]
     fn cancel_names_the_scopes_that_stay_held() {
         let mut now = status(BotPhase::Pausing);
@@ -889,7 +902,7 @@ mod tests {
             let mut far = item(None, code, Some(true));
             far.outside = vec!["far".into()];
             let text = far.explain();
-            assert!(text.contains("待っても停止済みになりません"), "{code}");
+            assert!(text.contains("待っても停止中になりません"), "{code}");
             assert!(text.contains("停止を取り消し"), "{code}");
             assert!(!text.contains("再起動"), "{code}");
         }

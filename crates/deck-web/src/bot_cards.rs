@@ -348,19 +348,22 @@ pub fn card(written: &Written, snapshot: &StateSnapshot) -> BotCard {
                     _ => None,
                 });
             let state = session.map(|s| s.state);
+            let limited = session.is_some_and(|s| chat::limit_wait(snapshot, s).is_some());
             let paused = session.is_some_and(|s| chat::paused_since(s).is_some());
             BotCard {
                 kind: Kind::Session.label(),
                 title: linked
                     .or_else(|| session.and_then(|s| s.name.clone()))
                     .unwrap_or_else(|| "作業セッション".into()),
-                status: if paused {
+                status: if limited {
+                    chat::LIMIT_LABEL
+                } else if paused {
                     chat::PAUSED_LABEL
                 } else {
                     state.map_or("状態を取れない", chat::state_label)
                 }
                 .to_owned(),
-                tone: session_class(if paused {
+                tone: session_class(if paused || limited {
                     Some(SessionState::Interrupted)
                 } else {
                     state
@@ -677,6 +680,7 @@ mod tests {
             pr_reviews: Vec::new(),
             said: vec![],
             steps: vec![],
+            limit_waits: vec![],
         }
     }
 

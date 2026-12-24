@@ -359,7 +359,7 @@ enum Next {
     Reply(RecoveryTarget, Sent),
 }
 
-impl<W> Supervised<W> {
+impl<W: CliWriter + 'static> Supervised<W> {
     /// セッションの状態を変え、出来事と CLI に書く行を、排他を放す前に渡す。読むスレッドの出来事（子の終わりなど）と
     /// 入れ替わらないようにするため、承認で状態を変える所は、全部ここか [`Self::record`] を通す。
     fn change<T, E>(
@@ -397,7 +397,7 @@ fn outcome(
     cause: AnswerCause,
     recovery: ApprovalRecovery,
 ) -> ApprovalAnswerOutcome {
-    // 表にない組合せは作らない。ここへ来る組合せは全て §3.1 の A1〜A6 のどれか。
+    // 表にない組合せは作らない。ここへ来る組合せは全て §3.1 の A1〜A7 のどれか。
     ApprovalAnswerOutcome::new(delivery, cause, recovery)
         .expect("承認の結果は §3.1 の表にある組合せだけ")
 }
@@ -438,11 +438,15 @@ fn start_recovery<W: CliWriter + 'static>(
         // 後始末が要るかと、中断を積むのを、同じロックの中で決める（間にターンが終わると、回収へ落ちる）。
         let needed = new_uuid().ok().and_then(|id| {
             sup.change(|machine| {
-                if machine.nothing_to_recover(request_id, target, stopping) {
+                // もう止めている途中なら、二重には送らない。要求が取り下げられていても、終わりは待つ。
+                if sup.can_write() && machine.stopping(target) {
+                    return Ok((Some(true), SessionOutput::default()));
+                }
+                if sup.can_write() && machine.nothing_to_recover(request_id, target, stopping) {
                     return Ok((None, SessionOutput::default()));
                 }
                 let out = machine.interrupt_target(&id, target, now())?;
-                Ok::<_, AgentError>((Some(!out.replies.is_empty()), out))
+                Ok::<_, AgentError>((Some(machine.stopping(target)), out))
             })
             .ok()
         });
@@ -450,27 +454,7 @@ fn start_recovery<W: CliWriter + 'static>(
             return ApprovalRecovery::NotNeeded;
         }
         if needed == Some(Some(true)) && sup.input.refusal().is_none() {
-            let sup = sup.clone();
-            let target = target.clone();
-            thread::spawn(move || {
-                let deadline = Instant::now() + sup.interrupt_timeout;
-                while Instant::now() < deadline {
-                    // 終端の確認は、元の世代・ターンについて行う（別のターンの busy は見ない）。
-                    let (gone, settled) = {
-                        let machine = lock(&sup.machine);
-                        (
-                            machine.exit_code().is_some(),
-                            machine.target_settled(&target),
-                        )
-                    };
-                    if gone || settled {
-                        return; // 終端を確認した。
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                // 不達・終端未確認：元の世代を回収する。
-                begin_reap(&sup);
-            });
+            // 終わりを待つ見張りは、止め始めたときに起きている（[`watch_stop`]）。
             return ApprovalRecovery::InterruptRequested;
         }
         // 中断を送れなかった（不達）：待たずに世代回収へ切り替える。
@@ -487,6 +471,28 @@ fn child_gone<W: CliWriter>(sup: &Supervised<W>) -> bool {
     let exited = lock(&sup.machine).exit_code().is_some();
     let parent_gone = exited || matches!(lock(&sup.child).try_wait(), Ok(Some(_)));
     parent_gone && (!sup.descendants || lock(&sup.child).descendants_gone())
+}
+
+/// 「止める」の見張り。最初に頼んだときから `interrupt_timeout` のうちに、対象のターンの終わりを確かめられなければ、
+/// 世代を回収する。
+pub(super) fn watch_stop<W: CliWriter + 'static>(sup: Supervised<W>, serial: u64) {
+    let deadline = Instant::now() + sup.interrupt_timeout;
+    thread::spawn(move || {
+        loop {
+            let late = Instant::now() >= deadline;
+            // 見直しと回収の開始は、同じロックの中で行う（期限ちょうどに終わったターンを回収しない）。
+            let machine = lock(&sup.machine);
+            if machine.exit_code().is_some() || !machine.stop_open(serial) {
+                return;
+            }
+            if late {
+                begin_reap(&sup);
+                return;
+            }
+            drop(machine);
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
 }
 
 /// stdin を閉じ、猶予を過ぎたら kill して回収する（待つ間はロックを持たない）。一度だけ始める。
