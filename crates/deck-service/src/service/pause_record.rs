@@ -112,7 +112,11 @@ pub(super) enum Blocked {
     Busy,
     /// 前のプロセスが残っている。
     Process,
-    /// bot の停止・保護、チェックポイントへ戻している途中。
+    /// bot を停止している。
+    BotStopped,
+    /// 作業のリポジトリを保護している。
+    RepoProtected,
+    /// 利用枠か、止めた Track の再開を待っている。チェックポイントへ戻している途中。
     Held,
 }
 

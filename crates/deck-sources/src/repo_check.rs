@@ -9,7 +9,7 @@ use serde::Deserialize;
 use crate::github::{self, GraphQl, gh_output_json};
 use crate::{CommandRunner, GhAccounts, SourceError};
 
-/// 足すと自動で始まるかもしれない Issue（`refactor` のラベル）を読む数。多ければ、残りは見ない。
+/// 足したあと、Todo にすると自動で始まる Issue（`refactor` のラベル）を読む数。多ければ、残りは見ない。
 const REFACTOR_ISSUES: usize = 100;
 
 fn query() -> String {
@@ -108,7 +108,7 @@ pub struct RepoFacts {
     pub issues: usize,
     /// 閉じたものも含めた PR の数。
     pub pull_requests: usize,
-    /// `refactor` と `lane:` のラベルが両方付いた、開いた Issue。取り込むと自動で始まる。
+    /// `refactor` と `lane:` のラベルが両方付いた、開いた Issue。取り込んだあと、Todo にすると自動で始まる。
     pub starts_by_itself: Vec<u32>,
 }
 

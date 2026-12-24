@@ -4,20 +4,21 @@
 //! `answer_permission` のまま。
 
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use deck_api::{DeckEvent, Timestamp};
 
-use super::{CliRuntime, Supervised, lock, new_uuid, now, reap_whole, write_lines};
+use super::{CliRuntime, Supervised, lock, new_uuid, now, reap_whole};
 use crate::{
     AgentError, AnswerCause, AnswerDelivery, ApprovalAnswer, ApprovalAnswerError,
     ApprovalAnswerErrorKind, ApprovalAnswerOutcome, ApprovalAnswerPlan, ApprovalAnswerSessionError,
-    ApprovalExpiry, ApprovalExpiryOutcome, ApprovalRecovery, CliLauncher, CliWriter,
+    ApprovalExpiry, ApprovalExpiryOutcome, ApprovalRecovery, BeginSend, CliLauncher, CliWriter,
     ExecutorSession, ExpireApprovalError, ExpireApprovalErrorKind, ExpiryDeliveryCause, ExpiryPlan,
-    ExpiryPlanKind, FrameWrite, LaunchGeneration, RecoveryTarget, SessionOutput, WRITE_LIMIT,
+    ExpiryPlanKind, FrameWrite, LaunchGeneration, RecoveryTarget, SessionOutput,
 };
 
 impl<L: CliLauncher> CliRuntime<L>
@@ -45,7 +46,16 @@ where
                     ApprovalAnswerPlan::Interrupt { output, target, .. } => {
                         (Next::Interrupt(target), output)
                     }
-                    ApprovalAnswerPlan::Reply { output, target } => (Next::Reply(target), output),
+                    ApprovalAnswerPlan::Reply {
+                        output,
+                        frame,
+                        target,
+                    } => {
+                        // writer 直前の期限検査は人回答の返信にだけ適用する。
+                        let deadline = Some(answer.deadline);
+                        let sent = self.queue_approval(&sup, &answer.request_id, deadline, frame);
+                        (Next::Reply(target, sent), output)
+                    }
                 })
         });
         let plan = match planned {
@@ -81,7 +91,7 @@ where
             }
         };
         match plan {
-            (Next::Interrupt(target), _) => {
+            Next::Interrupt(target) => {
                 // A5：承認フレームを作らず、元のターンを中断する。
                 let recovery = start_recovery(&sup, &target, true);
                 Ok(outcome(
@@ -90,16 +100,8 @@ where
                     recovery,
                 ))
             }
-            (Next::Reply(target), frames) => {
-                let allow = answer.choice == crate::ApprovalChoice::AllowOnce;
-                // writer 直前の期限検査は人回答の返信にだけ適用する。
-                let written = self.write_approval(
-                    &sup,
-                    &answer.request_id,
-                    allow,
-                    Some(answer.deadline),
-                    frames,
-                );
+            Next::Reply(target, sent) => {
+                let written = self.await_approval(&sup, &answer.request_id, sent);
                 // 回収先は承認の束縛が指す元のターン。書込み後に今のターンから取り直さない。
                 let recover = |interrupt_ok: bool| start_recovery(&sup, &target, interrupt_ok);
                 Ok(match written {
@@ -154,7 +156,15 @@ where
                     ExpiryPlan::Interrupt { output, target, .. } => {
                         (Next::Interrupt(target), output)
                     }
-                    ExpiryPlan::Decline { output, target } => (Next::Reply(target), output),
+                    ExpiryPlan::Decline {
+                        output,
+                        frame,
+                        target,
+                    } => {
+                        // 期限側の拒否には、世代・束縛・範囲の検査だけ（期限の検査は適用しない）。
+                        let sent = self.queue_approval(&sup, &expiry.request_id, None, frame);
+                        (Next::Reply(target, sent), output)
+                    }
                 })
         });
         let plan = match planned {
@@ -171,7 +181,7 @@ where
             }
         };
         match plan {
-            (Next::Interrupt(target), _) => {
+            Next::Interrupt(target) => {
                 let recovery = start_recovery(&sup, &target, true);
                 Ok(expiry_outcome(
                     ExpiryPlanKind::InterruptUnrepresentable,
@@ -180,9 +190,8 @@ where
                     recovery,
                 ))
             }
-            (Next::Reply(target), frames) => {
-                // 期限側の拒否には、世代・束縛・範囲の検査だけ（期限の検査は適用しない）。
-                let written = self.write_approval(&sup, &expiry.request_id, false, None, frames);
+            Next::Reply(target, sent) => {
+                let written = self.await_approval(&sup, &expiry.request_id, sent);
                 // 回収先は承認の束縛が指す元のターン。書込み後に今のターンから取り直さない。
                 let recover = |interrupt_ok: bool| start_recovery(&sup, &target, interrupt_ok);
                 use ExpiryDeliveryCause as C;
@@ -216,58 +225,84 @@ where
         }
     }
 
-    /// 承認の返信を、書き込みのスレッドで書く。検査は、そのスレッドで書く直前に行う（検査と書込みの間に、ほかの
-    /// 行は入らない）。優先順は世代・束縛・許可範囲、期限、書込み。`deadline` は人回答の返信にだけ渡す。期限側の
-    /// 拒否には、世代・束縛・範囲の検査だけを行う（#90 設計 v2.9 §3.1・§3.3 手順4）。
-    fn write_approval(
+    /// 承認の返信を、書き込みのスレッドに積む。消費と同じロックの中で呼ぶ（後から積んだ行に追い越されない）。
+    /// 検査は、そのスレッドが書く直前に、状態のロックの中で行い、通ったら同じロックの中で「送信中」にする。優先順は
+    /// 世代・束縛・許可範囲、期限（`deadline` を渡したとき）、書込み（#90 設計 v2.9l 2.3）。
+    fn queue_approval(
         &self,
         sup: &Supervised<L::Writer>,
         request_id: &str,
-        allow: bool,
         deadline: Option<Timestamp>,
-        frames: Vec<String>,
-    ) -> Written {
-        // 通信路が壊れたか回収を始めたあとは、書き込みのスレッドにも頼まない。
-        if !sup.comm_ok.load(Ordering::SeqCst) {
-            return Written::Rejected;
+        frame: String,
+    ) -> Sent {
+        let (done, result) = mpsc::sync_channel(1);
+        let began = Arc::new(AtomicBool::new(false));
+        let sent = Sent {
+            result,
+            began: Arc::clone(&began),
+        };
+        if !sup.can_write() {
+            // 通信路が壊れたか回収を始めたあとは、書き込みのスレッドにも頼まない。
+            let _ = done.send(Written::Rejected);
+            return sent;
         }
         let (hook, clock) = (self.pre_writer_hook.clone(), Arc::clone(&self.clock));
         let (at_writer, request_id) = (sup.clone(), request_id.to_string());
-        let written = sup.input.submit(WRITE_LIMIT, move |input| {
+        sup.input.enqueue_reporting(move |input| {
             let sup = at_writer;
             if let Some(hook) = &hook {
                 let mut machine = lock(&sup.machine);
                 hook(&sup.generation, &mut **machine);
             }
-            let (original, scope_ok) = {
-                let machine = lock(&sup.machine);
-                (
-                    machine.recovery_target().map(|target| target.generation),
-                    machine.writer_scope_ok(&request_id, allow),
-                )
-            };
-            let generation_ok = original.is_some() && original == *lock(&sup.generation);
-            if !generation_ok || !scope_ok || !sup.comm_ok.load(Ordering::SeqCst) {
-                return Written::Rejected;
-            }
-            if deadline.is_some_and(|deadline| clock() >= deadline) {
-                return Written::DeadlineAtWriter;
-            }
-            for frame in &frames {
-                match input.write_frame(frame) {
-                    FrameWrite::Complete => {}
-                    FrameWrite::ZeroBytes => return Written::ZeroBytes,
-                    FrameWrite::Partial | FrameWrite::Unknown => return Written::Uncertain,
+            let begin = {
+                let mut machine = lock(&sup.machine);
+                let original = machine.recovery_target().map(|target| target.generation);
+                if original.is_none() || original != *lock(&sup.generation) || !sup.can_write() {
+                    machine.revoke_send(&request_id);
+                    BeginSend::Revoked
+                } else {
+                    let begin = machine.begin_send(&request_id, deadline, clock());
+                    began.store(begin == BeginSend::Go, Ordering::SeqCst);
+                    begin
                 }
+            };
+            let written = match begin {
+                BeginSend::Revoked => Written::Rejected,
+                BeginSend::Deadline => Written::DeadlineAtWriter,
+                BeginSend::Go => match input.write_frame(&frame) {
+                    FrameWrite::Complete => Written::Complete,
+                    FrameWrite::ZeroBytes => Written::ZeroBytes,
+                    FrameWrite::Partial | FrameWrite::Unknown => Written::Uncertain,
+                },
+            };
+            if begin == BeginSend::Go {
+                lock(&sup.machine).finish_send(&request_id);
             }
-            Written::Complete
+            let healthy = !matches!(written, Written::ZeroBytes | Written::Uncertain);
+            if !healthy {
+                sup.comm_ok.store(false, Ordering::SeqCst);
+            }
+            // 頼んだ側が時間切れで去っていても、それでよい。
+            let _ = done.send(written);
+            healthy
         });
-        let written = written.unwrap_or_else(|error| match error {
-            // 書き始めたが、上限までに終わらなかった。
-            AgentError::DeliveryUnknown => Written::Uncertain,
-            // 前の書き込みが止まったままか、もう閉じている。この返信は渡していない。
-            _ => Written::ZeroBytes,
-        });
+        sent
+    }
+
+    /// [`Self::queue_approval`] の結果を待つ。上限を過ぎるか、書かずに捨てられたら、書き始めていたかで分ける。
+    fn await_approval(&self, sup: &Supervised<L::Writer>, request_id: &str, sent: Sent) -> Written {
+        if let Ok(written) = sent.result.recv_timeout(self.write_limit) {
+            return written;
+        }
+        let mut machine = lock(&sup.machine);
+        let written = if !sent.began.load(Ordering::SeqCst) {
+            // 前の書き込みが止まったまま。まだ書いていないので、これから書かれないようにする。
+            machine.revoke_send(request_id);
+            // 書き始める前の検査で断られた結果が、いま届いていれば、それを使う。
+            sent.result.try_recv().unwrap_or(Written::ZeroBytes)
+        } else {
+            sent.result.try_recv().unwrap_or(Written::Uncertain)
+        };
         if matches!(written, Written::ZeroBytes | Written::Uncertain) {
             sup.comm_ok.store(false, Ordering::SeqCst);
         }
@@ -275,24 +310,32 @@ where
     }
 }
 
+/// 積んだ承認の返信。
+struct Sent {
+    result: Receiver<Written>,
+    /// 書き始めた。状態のロックの中で立てる。
+    began: Arc<AtomicBool>,
+}
+
 /// 計画が確定したあとに行うこと。どちらも、承認の束縛が指す元のターンを持つ。
 enum Next {
     /// 返信を作れないので、元のターンを中断する。
     Interrupt(RecoveryTarget),
-    /// 組み立てた返信を書く。
-    Reply(RecoveryTarget),
+    /// 組み立てた返信を積んだ。
+    Reply(RecoveryTarget, Sent),
 }
 
 impl<W> Supervised<W> {
-    /// セッションの状態を変え、出来事を、排他を放す前に渡す。読むスレッドの出来事（子の終わりなど）と入れ替わら
-    /// ないようにするため、承認で状態を変える所は、全部ここか [`Self::record`] を通す。CLI に書く行も返す。
+    /// セッションの状態を変え、出来事と CLI に書く行を、排他を放す前に渡す。読むスレッドの出来事（子の終わりなど）と
+    /// 入れ替わらないようにするため、承認で状態を変える所は、全部ここか [`Self::record`] を通す。
     fn change<T, E>(
         &self,
         change: impl FnOnce(&mut dyn ExecutorSession) -> Result<(T, SessionOutput), E>,
-    ) -> Result<(T, Vec<String>), E> {
+    ) -> Result<T, E> {
         let mut machine = lock(&self.machine);
         let (value, out) = change(&mut **machine)?;
-        Ok((value, self.emit(out)))
+        self.emit(out);
+        Ok(value)
     }
 
     /// [`Self::change`] のうち、失敗せず、CLI に何も書かないもの。
@@ -352,19 +395,17 @@ fn start_recovery<W: CliWriter + 'static>(
     if sup.reaping.load(Ordering::SeqCst) {
         return ApprovalRecovery::Reaping;
     }
-    if interrupt_ok && sup.comm_ok.load(Ordering::SeqCst) && target.turn_id.is_some() {
+    // 積むだけの口では、終わった子に積んでも分からないので、先に確かめる（子孫だけが残っているときに届く）。
+    let running = matches!(lock(&sup.child).try_wait(), Ok(None));
+    if interrupt_ok && running && sup.can_write() && target.turn_id.is_some() {
         let interrupted = new_uuid().ok().and_then(|request_id| {
             sup.change(|machine| {
                 let out = machine.interrupt_target(&request_id, target, now())?;
-                Ok::<_, AgentError>(((), out))
+                Ok::<_, AgentError>((!out.replies.is_empty(), out))
             })
             .ok()
-            .map(|((), frames)| frames)
         });
-        if let Some(frames) = interrupted
-            && !frames.is_empty()
-            && write_lines(&sup.child, &sup.input, frames, WRITE_LIMIT).is_ok()
-        {
+        if interrupted == Some(true) && sup.input.refusal().is_none() {
             let sup = sup.clone();
             let target = target.clone();
             thread::spawn(move || {
@@ -405,14 +446,15 @@ fn child_gone<W: CliWriter>(sup: &Supervised<W>) -> bool {
 }
 
 /// stdin を閉じ、猶予を過ぎたら kill して回収する（待つ間はロックを持たない）。一度だけ始める。
-fn begin_reap<W: CliWriter + 'static>(sup: &Supervised<W>) {
+pub(super) fn begin_reap<W: CliWriter + 'static>(sup: &Supervised<W>) {
     if sup.reaping.swap(true, Ordering::SeqCst) {
         return;
     }
     sup.comm_ok.store(false, Ordering::SeqCst);
+    // 積んだ行は捨てる。壊れた通信路や、もう信用しない世代に、続きを書かない。
+    sup.input.abandon();
     let sup = sup.clone();
     thread::spawn(move || {
-        sup.input.close();
         let _ = reap_whole(&sup, sup.close_grace);
     });
 }

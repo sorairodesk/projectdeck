@@ -16,12 +16,12 @@ use approvals::track_events;
 use crate::{
     AgentError, AgentRuntime, ApprovalAnswer, ApprovalAnswerError, ApprovalAnswerOutcome,
     ApprovalExpiry, ApprovalExpiryOutcome, CliChild, CliInput, CliLauncher, CliReader, CliWriter,
-    ExecutorSession, ExitProof, ExpireApprovalError, ImageInput, LaunchFailure, LaunchGeneration,
-    LaunchKind, LaunchPreparationError, LaunchPreparationRequest, LaunchSpec, LimitSeen,
-    Observation, OutsideNote, PauseStop, PauseView, PermissionDecision, ProcessCliLauncher,
-    ProcessExit, Readiness, ReadinessStage, Registration, ResumeBinding, SessionOutput, StartFrom,
-    StartedBy, StartedSession, StopError, StopPort, Supervision, Supervisor, WRITE_LIMIT,
-    input::InputThread, scope_digest, stop_port::NEVER_LAUNCHED,
+    ExecutorRoute, ExecutorSession, ExitProof, ExpireApprovalError, ImageInput, LaunchFailure,
+    LaunchGeneration, LaunchKind, LaunchPreparationError, LaunchPreparationRequest, LaunchSpec,
+    LimitSeen, Observation, OutsideNote, PauseStop, PauseView, PermissionDecision,
+    ProcessCliLauncher, ProcessExit, Readiness, ReadinessStage, Registration, ResumeBinding,
+    SessionOutput, StartFrom, StartedBy, StartedSession, StopError, StopPort, Supervision,
+    Supervisor, WRITE_LIMIT, input::InputThread, scope_digest, stop_port::NEVER_LAUNCHED,
 };
 
 mod approvals;
@@ -84,10 +84,20 @@ impl<W> Clone for Supervised<W> {
 }
 
 impl<W> Supervised<W> {
-    /// 出来事を渡し、開いた承認要求の記録も進める。CLI に書く行を返す。
+    /// 出来事を渡し、開いた承認要求の記録も進める。CLI に書く行を返す。待たずに積む口（[`InputThread::queued`]）では、
+    /// ここで積んで、空を返す。状態を変えた順に積むため、`machine` のロックの中で呼ぶ。
     fn emit(&self, out: SessionOutput) -> Vec<String> {
         track_events(&self.open, &out.events);
-        emit(&self.events, out)
+        let replies = emit(&self.events, out);
+        if self.input.is_queued() && !self.can_write() {
+            return Vec::new();
+        }
+        self.input.enqueue(replies)
+    }
+
+    /// 回収を始めておらず、通信路も壊れていない。
+    fn can_write(&self) -> bool {
+        self.comm_ok.load(Ordering::SeqCst) && !self.reaping.load(Ordering::SeqCst)
     }
 }
 
@@ -105,6 +115,21 @@ struct Handle<W> {
     outside: bool,
     /// 子孫の終わりを、実行ごとの cgroup で確かめられる。
     contained: bool,
+}
+
+impl<W: CliWriter> Handle<W> {
+    /// 書こうとしたら、直接の子が終わっていた。子プロセスの子が stdout を開いたままだと EOF が来ないので、ここでも
+    /// 終了にする。子孫が消えるまで待つ実行役では、子孫が残っている間は終了にせず、「回収待ち」を返す（#1550）。
+    fn note_exited(&self, code: Option<i32>) -> Option<Unreaped<W>> {
+        if self.sup.descendants && !lock(&self.child).descendants_gone() {
+            let child = Arc::clone(&self.child);
+            return Some(Unreaped::new(child, true, self.generation));
+        }
+        let mut machine = lock(&self.machine);
+        let out = machine.exit(code, now());
+        self.sup.emit(out);
+        None
+    }
 }
 
 /// 回収待ち：止めたか起動に失敗したが、終わりを確かめられていない子。[`Handle`] を作る前に失敗した子も入る。
@@ -163,6 +188,7 @@ pub struct CliRuntime<L: CliLauncher = ProcessCliLauncher> {
     init_timeout: Duration,
     rpc_timeout: Duration,
     interrupt_timeout: Duration,
+    write_limit: Duration,
     resume_binding: Option<ResumeBinding>,
     pre_writer_hook: Option<PreWriterHook>,
     /// 試験用：監督者を登録したあと、子を起こす前に呼ぶ（その間に停止が届く場合を作る）。
@@ -214,6 +240,7 @@ where
             init_timeout: DEFAULT_INIT_TIMEOUT,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
             interrupt_timeout: DEFAULT_INTERRUPT_TIMEOUT,
+            write_limit: WRITE_LIMIT,
             resume_binding: None,
             pre_writer_hook: None,
             #[cfg(test)]
@@ -247,6 +274,13 @@ where
         self
     }
 
+    /// 待たずに積む口で、1行の書き込みを待つ上限。試験専用。
+    #[doc(hidden)]
+    pub fn with_write_limit(mut self, limit: Duration) -> Self {
+        self.write_limit = limit;
+        self
+    }
+
     /// 再開のときの保存済みの束縛（Codex）。なければ Codex の再開は断る。
     pub fn with_resume_binding(mut self, binding: ResumeBinding) -> Self {
         self.resume_binding = Some(binding);
@@ -264,6 +298,13 @@ where
     ) -> Self {
         self.pre_writer_hook = Some(Arc::new(hook));
         self
+    }
+
+    /// 呼ぶと、その世代の回収を始める。試験専用（[`Self::with_pre_writer_hook`] の中から呼べる）。
+    #[doc(hidden)]
+    pub fn reap_trigger(&self, session: &SessionId) -> Option<impl Fn() + Send + Sync + use<L>> {
+        let sup = self.sessions.get(session)?.sup.clone();
+        Some(move || approvals::begin_reap(&sup))
     }
 
     pub fn with_close_grace(mut self, grace: Duration) -> Self {
@@ -338,11 +379,20 @@ where
         change: impl FnOnce(&mut dyn ExecutorSession) -> Result<(T, SessionOutput), AgentError>,
     ) -> Result<T, AgentError> {
         let handle = self.handle(session)?;
-        if handle.input.unknown() {
-            return Err(AgentError::InputStuck);
+        // 積むだけの口では、書けなかったことがここへ返らないので、状態を変える前に終わりを確かめる。
+        if handle.input.is_queued() {
+            let gone = lock(&handle.child).try_wait()?;
+            if let Some(exit) = gone {
+                if let Some(kept) = handle.note_exited(exit.code) {
+                    self.unreaped.entry(session.clone()).or_insert(kept);
+                }
+                return Err(AgentError::Exited { code: exit.code });
+            }
         }
-        // 終わったと分かっていて子孫を待っているだけなら、状態を変えずに断る。実行役が列に入れただけの発言が、
-        // 受け付けたように見えて失われないようにする。
+        if let Some(refused) = handle.input.refusal() {
+            return Err(refused);
+        }
+        // 終わったと分かっていて子孫を待っているだけなら、状態を変えずに断る。
         if self.unreaped.contains_key(session)
             && let Some(exit) = lock(&handle.child).try_wait()?
         {
@@ -354,18 +404,10 @@ where
             (value, handle.sup.emit(out))
         };
         if let Err(error) = write_lines(&handle.child, &handle.input, replies, limit) {
-            // 子プロセスの子が stdout を開いたままだと EOF が来ないので、ここでも終了にする。子孫が消えるまで待つ
-            // 実行役では、子孫が残っている間は終了にせず、「回収待ち」として確かめ直す（#1550）。
-            if let AgentError::Exited { code } = error {
-                let descendants = handle.sup.descendants;
-                if descendants && !lock(&handle.child).descendants_gone() {
-                    let child = Arc::clone(&handle.child);
-                    let kept = Unreaped::new(child, descendants, handle.generation);
-                    self.unreaped.entry(session.clone()).or_insert(kept);
-                } else {
-                    let out = lock(&handle.machine).exit(code, now());
-                    handle.sup.emit(out);
-                }
+            if let AgentError::Exited { code } = error
+                && let Some(kept) = handle.note_exited(code)
+            {
+                self.unreaped.entry(session.clone()).or_insert(kept);
             }
             return Err(error);
         }
@@ -394,9 +436,12 @@ where
         };
         if busy && !handle.input.unknown() {
             // stdin を閉じるだけだと今のターンの終わりを待つので、先に止める。
-            let out = new_uuid().map(|id| lock(&handle.machine).interrupt_to_close(&id, now()));
-            if let Ok(Ok(out)) = out {
-                let replies = handle.sup.emit(out);
+            let replies = new_uuid().and_then(|id| {
+                let mut machine = lock(&handle.machine);
+                let out = machine.interrupt_to_close(&id, now())?;
+                Ok(handle.sup.emit(out))
+            });
+            if let Ok(replies) = replies {
                 // 書けなくても、このあと閉じるか止める。
                 let _ = write_lines(&handle.child, &handle.input, replies, WRITE_LIMIT);
             }
@@ -656,9 +701,13 @@ where
                         writer.begin_stop();
                     }
                     // 取り出せなくても、書くときに「閉じている」になるだけで、監督は続ける。
-                    let input = Arc::new(InputThread::new(
-                        writer.take_input().unwrap_or_else(|| Box::new(NoInput)),
-                    ));
+                    let stdin = writer.take_input().unwrap_or_else(|| Box::new(NoInput));
+                    let input = Arc::new(match self.launcher.executor().route() {
+                        ExecutorRoute::ClaudeCode => InputThread::new(stdin),
+                        ExecutorRoute::CodexAppServer => {
+                            InputThread::queued(stdin, self.write_limit)
+                        }
+                    });
                     let child = Arc::new(Mutex::new(writer));
                     let mut machine = self.launcher.executor().session(
                         &spec,
@@ -803,7 +852,11 @@ where
             interrupt_timeout: self.interrupt_timeout,
             descendants,
         };
-        // 最初に書く行（Codex の initialize）。Claude は空。
+        input.on_broken({
+            let sup = sup.clone();
+            move || approvals::begin_reap(&sup)
+        });
+        // 最初に書く行（Codex の initialize）。Claude は空。読むスレッドはまだいないので、ほかの行と競わない。
         let first_lines = sup.emit(started);
         let write_failed = write_lines(&child, &input, first_lines, WRITE_LIMIT).err();
         let reader = {
@@ -1263,15 +1316,23 @@ impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
         if self.input.unknown() {
             return Err(AgentError::InputStuck.to_string());
         }
+        if self.input.is_queued() {
+            // 積むだけの口では、書けなかったことがここへ返らないので、先に確かめる。
+            let gone = lock(&self.child).try_wait().map_err(|e| e.to_string())?;
+            let gone = gone.map(|exit| AgentError::Exited { code: exit.code });
+            if let Some(refused) = gone.or_else(|| self.input.refusal()) {
+                return Err(refused.to_string());
+            }
+        }
         let request_id = new_uuid().map_err(|e| e.to_string())?;
-        let out = {
+        let replies = {
             let mut machine = lock(&self.machine);
-            machine
+            let out = machine
                 .interrupt(&request_id, now())
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            track_events(&self.open, &out.events);
+            self.input.enqueue(emit(&self.events, out))
         };
-        track_events(&self.open, &out.events);
-        let replies = emit(&self.events, out);
         write_lines(&self.child, &self.input, replies, WRITE_LIMIT).map_err(|e| e.to_string())
     }
 
@@ -1282,7 +1343,7 @@ impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
             // 失敗しても、終わったかは下の回収と空の確認で決める。
             let _ = child.kill_group();
         }
-        self.input.close();
+        self.input.abandon();
         reap(&self.child, self.grace, self.reap_limit).map_err(|e| e.to_string())?;
         // 直接の子の回収だけでは終わりにしない。子孫を含むグループが空になるまで確かめる。
         settle_group(&self.child, self.grace)
@@ -1540,12 +1601,6 @@ fn read_loop<R: CliReader, W: CliWriter>(
                     let out = machine.line(&line, now());
                     (sup.emit(out), machine.fatal())
                 };
-                // 回収中は何も送らない（キュー済みターンの起動も含む）。元のターンの終了確認までは入力を止める。
-                let replies = if sup.reaping.load(Ordering::SeqCst) {
-                    Vec::new()
-                } else {
-                    replies
-                };
                 // 書けないのはプロセスが終わったときで、このあと stdout も閉じる。
                 if let Err(error) = write_lines(&sup.child, &sup.input, replies, WRITE_LIMIT) {
                     sup.comm_ok.store(false, Ordering::SeqCst);
@@ -1563,6 +1618,10 @@ fn read_loop<R: CliReader, W: CliWriter>(
                 break;
             }
         }
+    }
+    if sup.input.is_queued() {
+        // 子が自分で終わったときは、だれも閉じない。書き込みのスレッドと見張りを終わらせる。
+        sup.input.abandon();
     }
     // 直接の子の終わり（と、待つ実行役では子孫の停止）を確認できるまで、終了（作業フォルダ・実行枠の解放の合図）を
     // 出さない。

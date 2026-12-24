@@ -196,6 +196,26 @@ pub struct AgentSession {
     /// セッションと、この欄を足す前の版の応答では省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_for_update: Option<Timestamp>,
+    /// 一時停止した作業の続きを、更新が済んでもまだ頼めないわけ。`paused_for_update` と同じく、保存せず、
+    /// サービスが返すときに埋める。更新が済めば頼めるときと、枠や前のプロセスを待つだけのとき、この欄を足す
+    /// 前の版の応答では省く。この版が知らないわけも、省いたものとして読む。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_paused_hold"
+    )]
+    pub paused_hold: Option<PausedHold>,
+}
+
+/// 更新のために一時停止した作業の続きを、まだ頼めないわけ（#1237）。どちらも、利用者が解けば Deck が続きを頼む。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PausedHold {
+    /// bot を停止している。
+    BotStopped,
+    /// 作業のリポジトリを保護している。
+    RepoProtected,
 }
 
 /// サービスの再起動のあと、Deck が作業セッションをどう扱ったか（#491）。
@@ -300,12 +320,28 @@ pub fn known_model_source<'de, D>(deserializer: D) -> Result<Option<ModelSource>
 where
     D: serde::Deserializer<'de>,
 {
+    known(deserializer)
+}
+
+/// [`PausedHold`] を読む。知らない値は `None` にする（[`known_model_source`] と同じ）。
+fn known_paused_hold<'de, D>(deserializer: D) -> Result<Option<PausedHold>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    known(deserializer)
+}
+
+fn known<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
     use serde::de::IntoDeserializer;
     let text = Option::<String>::deserialize(deserializer)?;
     Ok(text.and_then(|text| {
         let value: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
             text.as_str().into_deserializer();
-        ModelSource::deserialize(value).ok()
+        T::deserialize(value).ok()
     }))
 }
 
@@ -377,6 +413,23 @@ pub struct BindingRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 後の版が足したわけを、この版の画面が読んでも、応答ごと読めなくしない。
+    #[test]
+    fn an_unknown_paused_hold_reads_as_none() {
+        let read = |hold: serde_json::Value| -> Option<PausedHold> {
+            let session = serde_json::json!({
+                "id": "s", "provider": "claude_code", "ownership": { "kind": "owned", "data": { "pid": 1 } },
+                "state": "interrupted", "freshness": "fresh", "host": "h", "paused_hold": hold,
+            });
+            serde_json::from_value::<AgentSession>(session)
+                .unwrap()
+                .paused_hold
+        };
+        assert_eq!(read("bot_stopped".into()), Some(PausedHold::BotStopped));
+        assert_eq!(read("added_later".into()), None);
+        assert_eq!(read(serde_json::Value::Null), None);
+    }
 
     /// 後の版が足した、この版の知らない層は、応答ごと読めなくせず `None` にする（#613）。
     #[test]
