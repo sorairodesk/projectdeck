@@ -89,6 +89,14 @@ impl Retry {
         }
     }
 
+    /// 新しい head が push されたので、断られた回数を数え直す。
+    fn pushed(self) -> Self {
+        Self {
+            refused: None,
+            ..self
+        }
+    }
+
     /// PR を読み直してよいか。
     pub(super) fn due(self, now: Timestamp) -> bool {
         now.unix_secs() - self.read_at.unix_secs() >= RELEASE_WAIT_SECS
@@ -133,7 +141,7 @@ pub(super) fn returned_to_draft(
 }
 
 /// `pr` の、一番新しいキューの件。
-fn last_entry<'a>(
+pub(super) fn last_entry<'a>(
     state: &'a StoredState,
     config: &'a QueueRepo,
     pr: &QueuePr,
@@ -170,22 +178,55 @@ pub(super) fn withheld(
     if last.is_some_and(|e| e.state == MergeQueueState::Waiting || entered_by(state, e).is_none()) {
         return false;
     }
-    let mut reviews = state.pr_reviews.iter().rev();
-    let latest = reviews.find(|r| {
+    latest_review(state, config, pr).is_some_and(|review| match last.is_some() || held(pr) {
+        true => !entered_as_read(review, pr),
+        false => {
+            review.state == PrReviewState::Held
+                && super::rules::wait_reason(state, &config.repo, pr, open).is_some()
+        }
+    })
+}
+
+/// 衝突で自動マージを外した PR が、衝突が解けても、まだ入れてはいけないか（[`super::conflicts`]）。待つ決まりに
+/// 当たるときと、Deck が一度入れて、今の head がまだレビューを通っていないとき。
+///
+/// 入れたことのない PR では、レビューの記録が見送りになるのを待たずに、待つ決まりだけで決める。直した push を
+/// 読む前にここを通るので、記録を見ると、待たせた PR が入ってしまう。レビューを挟まないリポジトリでは、待つ
+/// 決まりを使わない。キューにある件は [`Service::withdraw_unfit`] が見る。最後に利用者か dot が入れた PR は、
+/// [`withheld`] と同じく止めない。
+pub(super) fn not_yet(
+    state: &StoredState,
+    config: &QueueRepo,
+    pr: &QueuePr,
+    open: &[QueuePr],
+) -> bool {
+    let last = last_entry(state, config, pr);
+    if !config.agent_review
+        || last
+            .is_some_and(|e| e.state == MergeQueueState::Waiting || entered_by(state, e).is_none())
+    {
+        return false;
+    }
+    let read = || latest_review(state, config, pr).is_some_and(|r| entered_as_read(r, pr));
+    super::rules::wait_reason(state, &config.repo, pr, open).is_some() || last.is_some() && !read()
+}
+
+/// `pr` の、一番新しいレビューの記録。
+fn latest_review<'a>(
+    state: &'a StoredState,
+    config: &QueueRepo,
+    pr: &QueuePr,
+) -> Option<&'a PrReview> {
+    state.pr_reviews.iter().rev().find(|r| {
         same_repo(r.pr.repo(), &config.repo)
             && r.pr.number().0 == pr.number
             && r.base == config.base
-    });
-    latest.is_some_and(|review| {
-        let passed = review.state == PrReviewState::Enqueued && review.head_sha == pr.head_sha;
-        match last.is_some() || held(pr) {
-            true => !passed,
-            false => {
-                review.state == PrReviewState::Held
-                    && super::rules::wait_reason(state, &config.repo, pr, open).is_some()
-            }
-        }
     })
+}
+
+/// 今の head がレビューを通り、キューに入れたか。
+fn entered_as_read(review: &PrReview, pr: &QueuePr) -> bool {
+    review.state == PrReviewState::Enqueued && review.head_sha == pr.head_sha
 }
 
 /// 利用者がカードから外した PR を、merge されないようにする：[`HELD_LABEL`] を付け、自動マージとキューの
@@ -330,6 +371,25 @@ impl Service {
             self.bot_follow_up_done(&config.repo, number, FollowUp::Withdraw);
         }
         Ok(unfinished)
+    }
+
+    /// 閉じられた PR の件を入れたレビューの記録を閉じる。「入れた」のままだと、開き直しても、入れ直すことも
+    /// 待たせることもできない。件より先に記録する（間で止まっても、次の回に件を終わらせられるように）。
+    pub(super) fn close_entered_review(
+        &self,
+        entry: &mut MergeQueueEntry,
+    ) -> Result<(), StoreError> {
+        let state = lock(&self.inner).store.state()?;
+        let entered = entered_by(&state, entry).filter(|r| r.state == PrReviewState::Enqueued);
+        if let Some(review) = entered {
+            entry.head_sha = review.head_sha.clone();
+            let mut review = review.clone();
+            review.state = PrReviewState::Closed;
+            review.updated_at = self.clock.now();
+            review.message = Some("PR が閉じられた。開き直したら、もう一度読む".into());
+            self.save_review(&review)?;
+        }
+        Ok(())
     }
 
     /// 引き戻しのために外したが、もう理由のない件を、キューに戻す：印とキューのラベルを付ける。印は、このあと
@@ -601,7 +661,14 @@ impl Service {
             let id = (super::conflicts::repo_name(config), pr.number);
             let waiting = in_repo(&entries, config)
                 .any(|e| e.state == MergeQueueState::Waiting && e.pr.number().0 == pr.number);
-            let released = lock(&queue.released).get(&id).copied();
+            let head = pr.head_sha.clone();
+            let released =
+                lock(&queue.released)
+                    .get(&id)
+                    .map(|(seen, retry)| match *seen == head {
+                        true => *retry,
+                        false => retry.pushed(),
+                    });
             if !waiting
                 || pr.state != PrState::Open
                 || !pr.labels.contains(&config.label)
@@ -615,7 +682,7 @@ impl Service {
             let now = self.clock.now();
             let released = released.or_else(|| {
                 let restarted = watched.contains(&pr.number).then(|| Retry::new(now))?;
-                lock(&queue.released).insert(id.clone(), restarted);
+                lock(&queue.released).insert(id.clone(), (head.clone(), restarted));
                 Some(restarted)
             });
             let due = held(pr) || released.is_some_and(|retry| retry.due(now));
@@ -624,7 +691,7 @@ impl Service {
             }
             match self.release_one(queue, config, pr, (released, now)) {
                 Ok(Some(retry)) => {
-                    lock(&queue.released).insert(id, retry);
+                    lock(&queue.released).insert(id, (head, retry));
                 }
                 Ok(None) => {
                     lock(&queue.released).remove(&id);
@@ -636,7 +703,7 @@ impl Service {
                         id.0, pr.number
                     );
                     // 失敗と返っても印は外れていて、その出来事ではワークフローが動かなかったかもしれない。
-                    lock(&queue.released).insert(id, Retry::read(released, now));
+                    lock(&queue.released).insert(id, (head, Retry::read(released, now)));
                 }
             }
         }

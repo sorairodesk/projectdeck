@@ -268,12 +268,14 @@ fn check_unknown() {
 /// 肢を押した。持ち始めたら、期限に送る待ちを始める。コマンドパレット（`view::palette`）からも
 /// 答えるので、同じ持ち方（取り消せる間）を使えるよう crate の中に開く。
 pub(crate) fn hold_choice(id: AttentionId, index: u32, label: String, ask: String) {
+    let again = is_pending(&id);
     let tapped = holds()
         .try_update(|h| h.tap(&id, index, label, ask, browser::now_ms()))
         .unwrap_or(false);
     if !tapped {
         return;
     }
+    super::attention::answer_started(&id, again);
     spawn_local(async move {
         // 押し直すと期限が延びるので、起きるたびに残りを読み直す。先に始めた待ちは、何もせずに終わる。
         loop {
@@ -290,9 +292,13 @@ pub(crate) fn hold_choice(id: AttentionId, index: u32, label: String, ask: Strin
     });
 }
 
-/// 持っている答えを取り消す（コマンドパレットから）。持っている間だけ取り消せ、取り消したら `true`。
+/// 持っている答えを取り消す。持っている間だけ取り消せ、取り消したら `true`。
 pub(crate) fn undo_choice(id: &AttentionId) -> bool {
-    holds().try_update(|h| h.undo(id)).unwrap_or(false)
+    let undone = holds().try_update(|h| h.undo(id)).unwrap_or(false);
+    if undone {
+        super::attention::answer_stopped(id);
+    }
+    undone
 }
 
 /// 持っている答えを送る。`now` なら期限を待たない。閉じていると分かっていれば送らずに閉じた扱いにする。
@@ -365,6 +371,10 @@ async fn send(id: AttentionId, now: bool) -> Option<Outcome> {
         receipt_for(item);
     }
     let outcome = Outcome::of(&result);
+    // つながるのを待って送り直すものは、答えたときのままにする。
+    if result.is_err() && outcome != Outcome::Offline {
+        super::attention::answer_stopped(&id);
+    }
     let open = open_ids();
     holds.update(|h| {
         h.finish(&id, outcome.clone());
@@ -529,13 +539,18 @@ impl Sending {
         };
         let id = self.id.get_value();
         let ask = self.ask.get_value();
+        super::attention::answer_started(&id, false);
         self.busy.set(true);
         self.error.set(None);
         ask_again().maybe_update(|ids| ids.remove(&id));
         explained::clear_error(&id);
         spawn_local(async move {
             // 送っている間に画面から消えることがある（出来事が先に届いた場合）。
-            match client::answer_attention(&id, &request).await {
+            let result = client::answer_attention(&id, &request).await;
+            if result.is_err() {
+                super::attention::answer_stopped(&id);
+            }
+            match result {
                 Ok(item) => {
                     // 文章・取り下げで答えたら、送れなかった1タップの答えは使われていないので忘れる。
                     holds().maybe_update(|h| h.forget(&id));
@@ -1226,9 +1241,7 @@ fn one_tap_choices(
                         type="button"
                         class="primary"
                         on:click=click_fn(move |_| {
-                            holds().update(|h| {
-                                h.undo(&id.get_value());
-                            });
+                            undo_choice(&id.get_value());
                         })
                     >
                         "取り消す"
@@ -1262,7 +1275,10 @@ fn one_tap_choices(
                 <button
                     type="button"
                     class="notice-action"
-                    on:click=click_fn(move |_| send_held(id.get_value(), true))
+                    on:click=click_fn(move |_| {
+                        super::attention::answer_started(&id.get_value(), false);
+                        send_held(id.get_value(), true);
+                    })
                 >
                     "もう一度送る"
                 </button>

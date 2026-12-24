@@ -378,7 +378,7 @@ impl MergeQueue {
 /// 反映されなかったか、結果の分からない書き込みをログに残す。
 pub(super) fn log_write(config: &QueueRepo, number: u32, what: &str, result: &Tracked) {
     let (kind, why) = match result {
-        Tracked::NotSent(why) => ("反映されなかった", why),
+        Tracked::NotSent(why) | Tracked::Unreached(why) => ("反映されなかった", why),
         Tracked::Indeterminate(why) => ("結果が分からない", why),
         Tracked::Applied | Tracked::Accepted | Tracked::Held => return,
     };

@@ -13,9 +13,12 @@
 //!
 //! 似ているかの見分け（[`groups`]）は、サービスも使うので [`deck_api::attention_groups`] にある。
 
+use std::collections::HashMap;
+
 use deck_api::attention_groups::{EARLIER_ANSWER_SECS, normalize};
 use deck_api::{
-    AllowAnswer, AttentionAnswer, AttentionItem, AttentionStatus, ChoiceAnswer, Timestamp,
+    AllowAnswer, AttentionAnswer, AttentionId, AttentionItem, AttentionStatus, ChoiceAnswer,
+    Timestamp,
 };
 
 use crate::answer;
@@ -75,6 +78,107 @@ pub fn forwarded(
         AttentionAnswer::Text(_) => Err("文章の答えは1件ずつ"),
         AttentionAnswer::Dismiss(_) => Err("取り下げは1件ずつ"),
     }
+}
+
+/// 答えが届いたら同じ答えを送る組。
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    /// 同じ答えを送る相手。
+    pub targets: Vec<AttentionItem>,
+    /// 似ているが、選択肢などが違うので送らないもの。
+    pub skipped: Vec<AttentionId>,
+    /// 似ているが、利用者が組から外したもの。
+    pub excluded: Vec<AttentionId>,
+}
+
+/// 「似た N 件にも同じ答えを送る」の切り替えと、送り先の覚え。
+///
+/// 切り替えに見せている送り先（`shown`）と、答えたときの送り先（`answered`）を分けて持ち、送るのは答えたときの分
+/// だけにする。切り替えの見えない所で答えたときや、答えてから届くまでの間に来た似た判断待ちには、送らない（#1018）。
+#[derive(Default)]
+pub struct Forwards {
+    shown: HashMap<AttentionId, Plan>,
+    /// 送る待ちか、送っている途中の答えの送り先。切り替えを入れずに答えたものも、空で持つ。
+    answered: HashMap<AttentionId, Plan>,
+}
+
+impl Forwards {
+    /// `id` の切り替えが入っているか。
+    pub fn is_on(&self, id: &AttentionId) -> bool {
+        self.shown.contains_key(id)
+    }
+
+    /// `id` の切り替えに見せている送り先を `plan` にする。送り先がなければ、切り替えは入っていない。もう答えたあと
+    /// なら、`plan` にない相手（ほかで閉じた、組から外した）へは送らない。足しはしない。
+    pub fn show(&mut self, id: &AttentionId, plan: Plan) {
+        if let Some(answered) = self.answered.get_mut(id) {
+            let before = std::mem::take(&mut answered.targets);
+            // 残す相手は、いまの中身にする（選択肢の並びが替わっていても、同じ案を選ぶため）。
+            answered.targets = in_both(&plan.targets, &before).cloned().collect();
+        }
+        if plan.targets.is_empty() {
+            self.shown.remove(id);
+        } else {
+            self.shown.insert(id.clone(), plan);
+        }
+    }
+
+    /// 利用者が `id` の切り替えを入れた。答えて届くのを待っている間なら、いま見せている送り先にも送る。
+    pub fn switch_on(&mut self, id: &AttentionId, plan: Plan) {
+        if let Some(answered) = self.answered.get_mut(id) {
+            *answered = plan.clone();
+        }
+        self.show(id, plan);
+    }
+
+    /// `id` の切り替えが画面から消えた。答えて届くのを待っている間は、戻ってきたときのために残す。
+    pub fn put_away(&mut self, id: &AttentionId) {
+        if !self.answered.contains_key(id) {
+            self.shown.remove(id);
+        }
+    }
+
+    /// `id` に答えた。切り替えが見えていれば（`seen`）送り先をいま見せているものに決め、見えていなければ送り先なし
+    /// にする。送るのを待っている間の押し直し（`again`）では、初めに決めた送り先のままにする。
+    pub fn answer(&mut self, id: &AttentionId, seen: bool, again: bool) {
+        if seen && again && self.answered.contains_key(id) {
+            return;
+        }
+        let plan = self.shown.get(id).filter(|_| seen).cloned();
+        self.answered.insert(id.clone(), plan.unwrap_or_default());
+    }
+
+    /// `id` の答えを取り消したか、送れなかった。切り替えが画面になければ（`placed` が偽）、切に戻す。
+    pub fn stop(&mut self, id: &AttentionId, placed: bool) {
+        self.answered.remove(id);
+        if !placed {
+            self.shown.remove(id);
+        }
+    }
+
+    /// `id` の答えが届いたら送る相手の、`shown` の中での数。届くのを待っている答えがなければ `None`。
+    pub fn going(&self, id: &AttentionId, shown: &[AttentionItem]) -> Option<usize> {
+        let plan = self.answered.get(id)?;
+        Some(in_both(shown, &plan.targets).count())
+    }
+
+    /// `id` の答えが届いた。同じ答えを送る組があれば取り出す。
+    pub fn take(&mut self, id: &AttentionId) -> Option<Plan> {
+        self.shown.remove(id);
+        self.answered
+            .remove(id)
+            .filter(|plan| !plan.targets.is_empty())
+    }
+}
+
+/// `items` のうち、`others` にもあるもの。
+fn in_both<'a>(
+    items: &'a [AttentionItem],
+    others: &'a [AttentionItem],
+) -> impl Iterator<Item = &'a AttentionItem> {
+    items
+        .iter()
+        .filter(|item| others.iter().any(|other| other.id == item.id))
 }
 
 /// 直近に閉じた似た問いへの、利用者の答え1つ。
@@ -238,6 +342,112 @@ mod tests {
             Err("選択肢のない問い")
         );
         assert_eq!(can_send_together(&a, &open), Err("種類が違う"));
+    }
+
+    fn plan(ids: &[&str]) -> Plan {
+        let of = |id: &&str| item(id, 1, AttentionKind::Decision, "マージする？", &["はい"]);
+        Plan {
+            targets: ids.iter().map(of).collect(),
+            ..Plan::default()
+        }
+    }
+
+    fn sent(forwards: &mut Forwards, id: &AttentionId) -> Vec<String> {
+        let plan = forwards.take(id).unwrap_or_default();
+        plan.targets.into_iter().map(|t| t.id.0).collect()
+    }
+
+    #[test]
+    fn only_the_ones_shown_when_answering_get_the_same_answer() {
+        let a = AttentionId("a".to_owned());
+        let mut f = Forwards::default();
+        f.switch_on(&a, plan(&["b"]));
+        f.show(&a, plan(&["b", "c"]));
+        f.answer(&a, true, false);
+        // 答えたあとに d が来て、b はほかで閉じた。押し直しても、送り先は増えない。
+        f.show(&a, plan(&["c", "d"]));
+        f.answer(&a, true, true);
+        assert_eq!(f.going(&a, &plan(&["c", "d"]).targets), Some(1));
+        assert_eq!(sent(&mut f, &a), ["c"]);
+        assert!(!f.is_on(&a) && sent(&mut f, &a).is_empty());
+    }
+
+    #[test]
+    fn answering_without_the_switch_in_sight_goes_to_that_one_only() {
+        let a = AttentionId("a".to_owned());
+        let mut f = Forwards::default();
+        // 送り先がなくなって切り替えが消えてから答え、そのあとに似たものが来た。
+        f.switch_on(&a, plan(&["b"]));
+        f.show(&a, plan(&[]));
+        f.answer(&a, false, false);
+        f.show(&a, plan(&["c"]));
+        assert!(sent(&mut f, &a).is_empty());
+        // 答えて画面を移り、切り替えの見えない所で取り消して、答え直した。
+        f.switch_on(&a, plan(&["b"]));
+        f.answer(&a, true, false);
+        f.stop(&a, false);
+        assert!(!f.is_on(&a));
+        f.answer(&a, false, false);
+        assert!(sent(&mut f, &a).is_empty());
+        // 取り消さずに、見えない所で答え直した。
+        f.switch_on(&a, plan(&["b"]));
+        f.answer(&a, true, false);
+        f.answer(&a, false, true);
+        assert!(sent(&mut f, &a).is_empty());
+    }
+
+    #[test]
+    fn the_switch_can_change_until_the_answer_arrives() {
+        let a = AttentionId("a".to_owned());
+        let mut f = Forwards::default();
+        // 切のまま答え、届く前に入れた。
+        f.show(&a, plan(&[]));
+        f.answer(&a, true, false);
+        f.switch_on(&a, plan(&["b"]));
+        assert_eq!(sent(&mut f, &a), ["b"]);
+        // 入れて答え、届く前に切った。
+        f.switch_on(&a, plan(&["b"]));
+        f.answer(&a, true, false);
+        f.show(&a, plan(&[]));
+        assert!(sent(&mut f, &a).is_empty());
+        // 入れて答え、画面を離れて戻った。
+        f.switch_on(&a, plan(&["b"]));
+        f.answer(&a, true, false);
+        f.put_away(&a);
+        assert!(f.is_on(&a));
+        f.show(&a, plan(&["b"]));
+        assert_eq!(sent(&mut f, &a), ["b"]);
+    }
+
+    #[test]
+    fn a_failed_answer_starts_over() {
+        let a = AttentionId("a".to_owned());
+        let mut f = Forwards::default();
+        // 切のまま答えて送れず、そのあとで入れて画面を離れ、見えない所で送り直した。
+        f.answer(&a, true, false);
+        f.stop(&a, true);
+        f.switch_on(&a, plan(&["b"]));
+        f.put_away(&a);
+        f.answer(&a, false, false);
+        assert!(sent(&mut f, &a).is_empty());
+        // 入れて答えて送れず、同じ画面で送り直した。
+        f.switch_on(&a, plan(&["b"]));
+        f.answer(&a, true, false);
+        f.stop(&a, true);
+        f.answer(&a, true, false);
+        assert_eq!(sent(&mut f, &a), ["b"]);
+    }
+
+    #[test]
+    fn targets_are_sent_as_they_are_now() {
+        let a = AttentionId("a".to_owned());
+        let mut f = Forwards::default();
+        f.switch_on(&a, plan(&["b"]));
+        f.answer(&a, true, false);
+        let mut now = plan(&["b"]);
+        now.targets[0].options = vec!["いいえ".to_owned(), "はい".to_owned()];
+        f.show(&a, now.clone());
+        assert_eq!(f.take(&a).map(|plan| plan.targets), Some(now.targets));
     }
 
     #[test]

@@ -9,6 +9,7 @@ use deck_sources::IdeaMaterial;
 use deck_sources::fake::FakeIdeaMaterials;
 
 use crate::common::*;
+use crate::gateway::{AlwaysReady, agent_token, enable_cloud, gateway_tool};
 
 struct Judged<J = FakeIdeaJudge> {
     h: Harness,
@@ -668,4 +669,216 @@ async fn the_same_question_asked_again_takes_a_new_answer_but_a_replay_does_not_
     read::<IdeaAnswer>(j.answer(&again, "まだ", "a2").await).await;
     assert_eq!(j.comments().len(), 2);
     assert_eq!(j.list().await.rows[0].answer, None);
+}
+
+#[tokio::test]
+async fn an_answer_pushed_out_by_outside_comments_is_still_read_once() {
+    let j = ideas(&["費用の案"]);
+    j.judge.answer("費用", IdeaVerdict::Ask);
+    let row = j.run().await.rows[0].clone();
+    read::<IdeaAnswer>(j.answer(&row, "月に1回まで使う", "a1").await).await;
+    let answer = j.comments().pop().unwrap();
+    // 次の判定の前に、外の人のコメントが答えを読める範囲の外へ押し出した。
+    let crowd = |crowded: bool, comments: &[&str]| {
+        let mut state = j.materials.0.lock().unwrap();
+        let material = state.materials.get_mut(&1).unwrap();
+        material.crowded = crowded;
+        material.comments = comments.iter().map(|c| (*c).to_string()).collect();
+    };
+    crowd(true, &[]);
+    let list = j.run().await;
+    // 答えは手元の控えから渡し、読んだあとは「答えた」の印を外す。
+    let (sent, _) = j.judge.calls().pop().unwrap();
+    assert_eq!(sent[0].comments, [answer.as_str()]);
+    assert_eq!(j.judge.calls().len(), 2);
+    assert_eq!((list.rows[0].answer.clone(), list.waiting), (None, 0));
+    // 読んだ答えでは、もう読み直さない。
+    let list = j.run().await;
+    assert_eq!((j.judge.calls().len(), list.waiting), (2, 0));
+
+    // 材料に見えている答えは、二重に渡さない（GitHub は改行を CRLF で返すことがある）。
+    read::<IdeaAnswer>(j.answer(&list.rows[0], "月に1回まで使う", "a2").await).await;
+    crowd(false, &[&answer.replace('\n', "\r\n")]);
+    j.run().await;
+    let (sent, _) = j.judge.calls().pop().unwrap();
+    assert_eq!((j.judge.calls().len(), sent[0].comments.len()), (3, 1));
+}
+
+#[tokio::test]
+async fn an_answer_is_read_even_if_another_linked_issue_is_crowded() {
+    let j = ideas(&[]);
+    j.judge.answer("二つ", IdeaVerdict::Ask);
+    let link = |n: u32| {
+        let repo = RepoRef {
+            owner: "o".into(),
+            name: "r".into(),
+        };
+        TrackItem::Issue(GitHubItem::new(repo, IssueNumber(n)))
+    };
+    {
+        let mut state = j.materials.0.lock().unwrap();
+        state.materials.insert(8, IdeaMaterial::default());
+        let crowded = IdeaMaterial {
+            crowded: true,
+            ..IdeaMaterial::default()
+        };
+        state.materials.insert(9, crowded);
+    }
+    let two = new_track("二つの案", vec![link(8), link(9)], "two");
+    read::<Track>(j.h.post("/v2/tracks", &two).await).await;
+    let row = j.run().await.rows[0].clone();
+    read::<IdeaAnswer>(j.answer(&row, "する", "a1").await).await;
+    let posted = j.comments();
+    {
+        let mut state = j.materials.0.lock().unwrap();
+        state.materials.get_mut(&8).unwrap().comments = posted;
+    }
+    let list = j.run().await;
+    assert_eq!((j.judge.calls().len(), list.waiting), (2, 0));
+}
+
+#[tokio::test]
+async fn the_gateway_reads_the_judgments_but_starts_and_answers_nothing() {
+    let j = ideas(&["直す案", "費用の案", "古い案", "いつかの案"]);
+    j.judge.answer("直す", IdeaVerdict::Adopt);
+    j.judge.answer("費用", IdeaVerdict::Ask);
+    j.judge.answer("古い", IdeaVerdict::Decline);
+    let _dir = enable_cloud(&j.h);
+    let app = cloud_router(j.h.service.clone());
+    let duet = agent_token(&j.h, "duet").await;
+    let tool = async |arguments: serde_json::Value| {
+        gateway_tool(&app, &duet, "read_idea_judgments", arguments).await
+    };
+    let project = || serde_json::json!({ "project": "p" });
+
+    // 読んでも判定は始まらない。
+    let (failed, before) = tool(project()).await;
+    assert!(!failed, "{before}");
+    assert_eq!(before["counts"]["not_judged"], 4);
+    assert_eq!(before["items"], serde_json::json!([]));
+    assert!(j.judge.calls().is_empty());
+
+    let list = j.run().await;
+    let (_, all) = tool(project()).await;
+    let titles = |page: &serde_json::Value| -> Vec<String> {
+        let items = page["items"].as_array().unwrap();
+        let title = |item: &serde_json::Value| item["title"].as_str().unwrap().to_owned();
+        items.iter().map(title).collect()
+    };
+    assert_eq!(titles(&all), ["直す案", "費用の案", "古い案", "いつかの案"]);
+    assert_eq!(all["judging"], false);
+    assert_eq!(all["next_offset"], serde_json::Value::Null);
+    let first = &all["items"][0];
+    assert_eq!(first["verdict"], "adopt");
+    assert_eq!(first["reason"], "直す案 の理由");
+    assert_eq!(first["issue"], "o/r#1");
+    assert_eq!(first["track"], row(&list, "直す案").track.0.as_str());
+    let ask = &all["items"][1];
+    assert_eq!(ask["question"], "費用の案 をどうする？");
+    assert_eq!(ask["options"], serde_json::json!(["する", "しない"]));
+    assert_eq!(ask["answer"], serde_json::Value::Null);
+
+    // 勧めで絞り、続きを読む。
+    let (_, asks) = tool(serde_json::json!({ "project": "p", "verdict": "ask" })).await;
+    assert_eq!(titles(&asks), ["費用の案"]);
+    let (_, page) = tool(serde_json::json!({ "project": "p", "limit": 3 })).await;
+    assert_eq!((titles(&page).len(), &page["next_offset"]), (3, &3.into()));
+    let (_, rest) = tool(serde_json::json!({ "project": "p", "offset": 3 })).await;
+    assert_eq!(titles(&rest), ["いつかの案"]);
+    assert_eq!(rest["next_offset"], serde_json::Value::Null);
+
+    // 知らない企画・知らない勧め・余分な引数は断る。
+    for bad in [
+        serde_json::json!({}),
+        serde_json::json!({ "project": "nope" }),
+        serde_json::json!({ "project": "p", "verdict": "merge" }),
+        serde_json::json!({ "project": "p", "start": true }),
+    ] {
+        assert!(tool(bad.clone()).await.0, "{bad}");
+    }
+    assert_eq!(j.judge.calls().len(), 1);
+    assert!(j.comments().is_empty());
+}
+
+/// 研究室のアカウントの企画は、利用者が「窓口から読んでよい」にするまで、数だけを返す（#646）。
+#[tokio::test]
+async fn judgments_of_a_withheld_project_stay_out_of_the_gateway() {
+    let j = ideas(&["秘密の案"]);
+    j.judge.answer("秘密", IdeaVerdict::Ask);
+    j.run().await;
+    let _dir = enable_cloud(&j.h);
+    let app = cloud_router(j.h.service.clone());
+    let duet = agent_token(&j.h, "duet").await;
+    let text =
+        r#"{"accounts": {"lab": {"config_dir": "~/.claude-lab"}}, "projects": {"p": "lab"}}"#;
+    let accounts = deck_service::ClaudeAccounts::read(text, &["server"], &["p"]).unwrap();
+    j.h.service
+        .enable_claude_accounts(accounts, Arc::new(AlwaysReady))
+        .unwrap();
+    let project = serde_json::json!({ "project": "p" });
+    let (failed, hidden) = gateway_tool(&app, &duet, "read_idea_judgments", project.clone()).await;
+    assert!(!failed, "{hidden}");
+    assert_eq!(hidden["content_withheld"], true);
+    assert_eq!(hidden["counts"]["ask"], 1);
+    assert!(!hidden.to_string().contains("秘密"), "{hidden}");
+
+    let path = "/v2/cloud/project-reads/p";
+    let open = serde_json::json!({ "readable": true });
+    read::<serde_json::Value>(j.h.put(path, &open).await).await;
+    let (_, shown) = gateway_tool(&app, &duet, "read_idea_judgments", project).await;
+    assert_eq!(shown["content_withheld"], false);
+    assert_eq!(shown["items"][0]["title"], "秘密の案");
+}
+
+#[tokio::test]
+async fn a_new_answer_reaches_the_judge_whole_behind_any_number_of_our_comments() {
+    let j = ideas(&["費用の案"]);
+    j.judge.answer("費用", IdeaVerdict::Ask);
+    let row = j.run().await.rows[0].clone();
+    let text = format!("{}。ただし月に1回まで", "使う".repeat(900));
+    read::<IdeaAnswer>(j.answer(&row, &text, "a1").await).await;
+    // 答えのあとに、Deck の名義のコメントがいくつも付いた。
+    let mut comments = j.comments();
+    comments.extend((1..=9).map(|n| format!("進み具合 {n}")));
+    {
+        let mut state = j.materials.0.lock().unwrap();
+        state.materials.get_mut(&1).unwrap().comments = comments;
+    }
+    j.run().await;
+    let (sent, _) = j.judge.calls().pop().unwrap();
+    let given = &sent[0].comments;
+    assert!(given[0].ends_with("ただし月に1回まで"), "{given:?}");
+    // 並びは元のまま。答えのあとに書いた直しが、答えより後ろに来る。
+    let later: Vec<String> = (5..=9).map(|n| format!("進み具合 {n}")).collect();
+    assert_eq!(given[1..], later);
+
+    // 読んだあとも、答えは次の読み直しで落とさない。
+    j.rewrite(1, "直した本文");
+    j.run().await;
+    let (again, _) = j.judge.calls().pop().unwrap();
+    assert_eq!(&again[0].comments, given);
+}
+
+#[tokio::test]
+async fn an_answer_that_github_returns_late_costs_one_more_read_and_a_failure_keeps_it() {
+    let j = ideas(&["費用の案"]);
+    j.judge.answer("費用", IdeaVerdict::Ask);
+    let row = j.run().await.rows[0].clone();
+    read::<IdeaAnswer>(j.answer(&row, "使う", "a1").await).await;
+    // 失敗した回では答えの印が残り、次に読み直す。
+    j.judge.fail(Some("枠切れ"));
+    assert!(j.run().await.rows[0].answer.is_some());
+    j.judge.fail(None);
+    assert!(j.run().await.rows[0].answer.is_none());
+    assert_eq!(j.judge.calls().len(), 3);
+    // 遅れて見えたコメントは中身の違いなので、1回だけ読む。
+    let posted = j.comments();
+    {
+        let mut state = j.materials.0.lock().unwrap();
+        state.materials.get_mut(&1).unwrap().comments = posted;
+    }
+    for _ in 0..3 {
+        j.run().await;
+    }
+    assert_eq!(j.judge.calls().len(), 4);
 }
