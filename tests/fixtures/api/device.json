@@ -1,9 +1,10 @@
 {
-  "available": false,
+  "available": true,
   "changed_at": "2026-12-05T18:00:00Z",
-  "id": "macbook",
-  "kind": "mac",
+  "id": "iphone",
+  "kind": "phone",
   "mounts": [],
-  "name": "MacBook Air",
-  "runs_sessions": true
+  "name": "iPhone",
+  "off_at": "2026-12-12T18:00:00Z",
+  "runs_sessions": false
 }

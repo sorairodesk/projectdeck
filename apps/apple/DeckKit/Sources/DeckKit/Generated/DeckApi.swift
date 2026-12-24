@@ -3921,16 +3921,19 @@ public struct Device: Codable, Sendable, Equatable, Hashable {
 	public let available: Bool
 	/// 印を最後に切り替えた時刻。一度も切り替えていなければ省く。
 	public let changed_at: Date?
+	/// 印が自動で下りる時刻。携帯の印（「使っていいよ」）が立っている間だけ入る。立て直すと数え直す。
+	public let off_at: Date?
 	/// この端末から同じパスで見える、ほかの PC（サービスの PC か端末）のデータ（設定の `mounts`）。
 	public let mounts: [HostId]
 
-	public init(id: HostId, name: String, kind: DeviceKind, runs_sessions: Bool, available: Bool, changed_at: Date?, mounts: [HostId]) {
+	public init(id: HostId, name: String, kind: DeviceKind, runs_sessions: Bool, available: Bool, changed_at: Date?, off_at: Date?, mounts: [HostId]) {
 		self.id = id
 		self.name = name
 		self.kind = kind
 		self.runs_sessions = runs_sessions
 		self.available = available
 		self.changed_at = changed_at
+		self.off_at = off_at
 		self.mounts = mounts
 	}
 }

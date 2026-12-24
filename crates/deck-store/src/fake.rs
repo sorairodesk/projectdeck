@@ -1126,6 +1126,7 @@ impl DeckStore for MemoryStore {
             }
             next.put_queued_message(record)?;
         }
+        next.put_bot_messages(&write.bot_queue)?;
         if let Some(IdempotentResponse { key, response }) = write.response {
             next.responses.insert(key, response);
         }

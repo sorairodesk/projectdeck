@@ -5014,13 +5014,25 @@ async fn the_check_of_an_issue_fetched_later_than_its_pr_is_still_sent_once() {
 
 /// 落ちた検査を読んでいる間に、1回だけ割り込む偽物。割り込みが終わるか、1秒たつまで待つ。
 #[derive(Clone, Default)]
-struct InterruptedChecks(Arc<Mutex<Option<Interrupt>>>);
+struct InterruptedChecks {
+    interrupt: Arc<Mutex<Option<Interrupt>>>,
+    /// 割り込む前に、ふつうに読む回数。
+    skip: Arc<std::sync::atomic::AtomicU32>,
+    /// 検査が出そろっているか。
+    finished: bool,
+}
 
 type Interrupt = Box<dyn FnOnce() + Send>;
 
 impl deck_service::FailedChecks for InterruptedChecks {
     fn failed_checks(&self, _: &RepoRef, _: &str) -> Result<deck_service::CheckResults, String> {
-        if let Some(interrupt) = self.0.lock().unwrap().take() {
+        let one_less = |left: u32| left.checked_sub(1);
+        let skipped = self
+            .skip
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+        if skipped.is_err()
+            && let Some(interrupt) = self.interrupt.lock().unwrap().take()
+        {
             let (done, wait) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 interrupt();
@@ -5030,7 +5042,7 @@ impl deck_service::FailedChecks for InterruptedChecks {
         }
         Ok(deck_service::CheckResults {
             failed: vec!["test".into()],
-            pending: true,
+            pending: !self.finished,
         })
     }
 }
@@ -5098,7 +5110,7 @@ async fn a_merge_found_while_another_round_reads_checks_is_told_once() {
         service.poll_work_prs().unwrap();
         finished.send(()).unwrap();
     };
-    *checks.0.lock().unwrap() = Some(Box::new(interrupt));
+    *checks.interrupt.lock().unwrap() = Some(Box::new(interrupt));
     h.service.advance_merge_queue().unwrap();
     wait.recv_timeout(std::time::Duration::from_secs(10))
         .expect("割り込みが起きて、終わる");
@@ -5154,7 +5166,7 @@ async fn a_merge_picked_up_by_two_overlapping_rounds_is_told_once() {
     h.works.lock().unwrap().works[1] = second(PrState::Merged);
     let service = h.service.clone();
     let (finished, wait) = std::sync::mpsc::channel();
-    *checks.0.lock().unwrap() = Some(Box::new(move || {
+    *checks.interrupt.lock().unwrap() = Some(Box::new(move || {
         service.advance_merge_queue().unwrap();
         finished.send(()).unwrap();
     }));
@@ -5169,6 +5181,108 @@ async fn a_merge_picked_up_by_two_overlapping_rounds_is_told_once() {
     assert_eq!(count, 1, "{:?}", worker_notices(&h));
 }
 
+/// 作業 #`issue` に、`state` の PR（番号は 6＋`issue`）が付いた GitHub の作業。`failed` なら CI が落ちている。
+fn issue_with_pr(issue: u32, state: PrState, failed: bool) -> WorkSummary {
+    let mut work = work_summary(issue, Column::InProgress);
+    let mut this = pr(state);
+    this.number = 6 + issue;
+    if failed {
+        this.head_sha = Some("aaaaaaa111".into());
+        this.ci = Some(CiState::Failed);
+    }
+    work.pr = Some(this);
+    work
+}
+
+/// Deck が回の途中で止まったあと、次の起動が読む `pr-notices.json`。
+#[derive(Clone, Copy)]
+enum StoppedRecord {
+    /// 回が終わるのを待たずにプロセスが終わった。
+    AtExit,
+    /// 回が終わってからプロセスが終わった。
+    AfterRound,
+}
+
+/// #1・#2 の作業を始めて、同じ回に `found` の PR を見つける。`checks_before` 回だけ検査を読んだあと、次に読んで
+/// いる間に Deck を止める。作業セッションは、`workers` があればその状態にしておく。作業セッションに渡した文を返す。
+async fn stop_while_reading_checks(
+    dir: &std::path::Path,
+    found: [WorkSummary; 2],
+    workers: Option<SessionState>,
+    checks_before: u32,
+    record: StoppedRecord,
+) -> Vec<String> {
+    let file = dir.join("pr-notices.json");
+    let at_exit = dir.join("at-exit.json");
+    let h = harness_in_data_dir(dir);
+    let checks = InterruptedChecks {
+        skip: Arc::new(checks_before.into()),
+        finished: true,
+        ..InterruptedChecks::default()
+    };
+    h.service
+        .enable_fix_loop(deck_service::FixLoop {
+            settings: Default::default(),
+            checks: Some(Arc::new(checks.clone())),
+        })
+        .unwrap();
+    h.service.poll_works().unwrap();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    let app = mcp_router(h.service.clone());
+    let mut sessions = Vec::new();
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id.0;
+        adopt(&h, &track, &format!("adopt-{issue}")).await;
+        let start = serde_json::json!({
+            "track": track, "prompt": "実装して",
+            "clarify": { "analyzed": { "found": [format!("Issue {issue} の食い違い")] } },
+        });
+        let started = written(&app, "start_track_session", start).await;
+        sessions.push(SessionId(started["session"].as_str().unwrap().into()));
+    }
+    h.works.lock().unwrap().works[1] = issue_with_pr(2, PrState::Open, false);
+    refetched(&h, issue_with_pr(1, PrState::Open, false)).await;
+    for session in sessions.iter().filter(|_| workers.is_some()) {
+        h.owned_state(session, workers.unwrap(), SessionRole::Work);
+    }
+
+    for (n, work) in found.into_iter().enumerate() {
+        h.works.lock().unwrap().works[n] = work;
+    }
+    h.advance(61);
+    h.service.poll_works().unwrap();
+    let service = h.service.clone();
+    let (finished, wait) = std::sync::mpsc::channel();
+    let (from, to) = (file.clone(), at_exit.clone());
+    *checks.interrupt.lock().unwrap() = Some(Box::new(move || {
+        service.shutdown();
+        std::fs::copy(from, to).unwrap();
+        finished.send(()).unwrap();
+    }));
+    h.service.advance_merge_queue().unwrap();
+    wait.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("回の途中で止まる");
+    if let StoppedRecord::AtExit = record {
+        std::fs::copy(&at_exit, &file).unwrap();
+    }
+    sessions.iter().flat_map(|id| h.sent_to(id)).collect()
+}
+
+/// 渡した文に `what` が出てくる回数（たまった知らせは1通にまとまるので、文の中を数える）。
+fn times_sent(h: &Harness, what: &str) -> usize {
+    let calls = h.runtime.calls().into_iter();
+    calls
+        .map(|call| match call {
+            RuntimeCall::Send { text, .. } => text.matches(what).count(),
+            _ => 0,
+        })
+        .sum()
+}
+
 /// #875：落ちた検査を読んでいる間に Deck が止まっても、同じ回の残りの節目は、次の起動の最初の回に1回ずつ
 /// 届く。止まる前に知らせた節目は、その回が終わる前にプロセスが終わっても、もう届かない。
 #[tokio::test]
@@ -5177,91 +5291,124 @@ async fn milestones_left_when_deck_stops_in_the_middle_of_a_round_are_told_once_
     // merge された作業が、検査を読む作業より後（まだ知らせていない）か、前（知らせた）か。
     for (merged, failing) in [(2, 1), (1, 2)] {
         let dir = tempfile::tempdir().unwrap();
-        let record = dir.path().join("pr-notices.json");
-        let at_exit = dir.path().join("at-exit.json");
-        let with_pr = |issue: u32, state, failed: bool| {
-            let mut work = work_summary(issue, Column::InProgress);
-            let mut this = pr(state);
-            this.number = 6 + issue;
-            if failed {
-                this.head_sha = Some("aaaaaaa111".into());
-                this.ci = Some(CiState::Failed);
-            }
-            work.pr = Some(this);
-            work
-        };
-        {
-            let h = harness_in_data_dir(dir.path());
-            let checks = InterruptedChecks::default();
-            h.service
-                .enable_fix_loop(deck_service::FixLoop {
-                    settings: Default::default(),
-                    checks: Some(Arc::new(checks.clone())),
-                })
-                .unwrap();
-            h.service.poll_works().unwrap();
-            let create = CreateCoordinatorRequest {
-                project: ProjectId("p".into()),
-            };
-            let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
-            set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
-            let app = mcp_router(h.service.clone());
-            for issue in [1, 2] {
-                let track = card_of(&h.state().await, issue).track.id.0;
-                adopt(&h, &track, &format!("adopt-{issue}")).await;
-                let start = serde_json::json!({
-                    "track": track, "prompt": "実装して",
-                    "clarify": { "analyzed": { "found": [format!("Issue {issue} の食い違い")] } },
-                });
-                written(&app, "start_track_session", start).await;
-            }
-            h.works.lock().unwrap().works[1] = with_pr(2, PrState::Open, false);
-            refetched(&h, with_pr(1, PrState::Open, false)).await;
-
-            {
-                let mut github = h.works.lock().unwrap();
-                github.works[merged as usize - 1] = with_pr(merged, PrState::Merged, false);
-                github.works[failing as usize - 1] = with_pr(failing, PrState::Open, true);
-            }
-            h.advance(61);
-            h.service.poll_works().unwrap();
-            let service = h.service.clone();
-            let (finished, wait) = std::sync::mpsc::channel();
-            let (from, to) = (record.clone(), at_exit.clone());
-            *checks.0.lock().unwrap() = Some(Box::new(move || {
-                service.shutdown();
-                std::fs::copy(from, to).unwrap();
-                finished.send(()).unwrap();
-            }));
-            h.service.advance_merge_queue().unwrap();
-            wait.recv_timeout(std::time::Duration::from_secs(10))
-                .expect("回の途中で止まる");
-        }
-        // 回が終わるのを待たずにプロセスが終わったときの記録から始める。
-        std::fs::copy(&at_exit, &record).unwrap();
+        let found = [1, 2].map(|issue| match issue == merged {
+            true => issue_with_pr(issue, PrState::Merged, false),
+            false => issue_with_pr(issue, PrState::Open, true),
+        });
+        stop_while_reading_checks(dir.path(), found, None, 0, StoppedRecord::AtExit).await;
 
         let h = harness_in_data_dir(dir.path());
         notice_rounds_with_idle_dots(&h);
-        // たまった知らせは1通にまとまるので、渡した文の中を数える。
-        let calls = h.runtime.calls();
-        let count = |what: &str| -> usize {
-            calls
-                .iter()
-                .map(|call| match call {
-                    RuntimeCall::Send { text, .. } => text.matches(what).count(),
-                    _ => 0,
-                })
-                .sum()
-        };
         let next = format!("PR #{} が merge されました。この作業で次に", 6 + merged);
         let told = (
-            count(&format!("- Issue {merged} の食い違い")),
-            count(&next),
-            count(&format!("- Issue {failing} の食い違い")),
-            count("の CI が落ちました"),
+            times_sent(&h, &format!("- Issue {merged} の食い違い")),
+            times_sent(&h, &next),
+            times_sent(&h, &format!("- Issue {failing} の食い違い")),
+            times_sent(&h, "の CI が落ちました"),
         );
-        assert_eq!(told, (1, 1, 0, 1), "merge は #{merged}：{calls:?}");
+        assert_eq!(
+            told,
+            (1, 1, 0, 1),
+            "merge は #{merged}：{:?}",
+            h.runtime.calls()
+        );
     }
+}
+
+/// #1490：書いているセッションが終わっている PR の CI の失敗も、検査を読んでいる間に Deck が止まったら、知らせた
+/// ことにせず、次の起動で1回ずつ dot に届く。
+#[tokio::test]
+async fn failures_without_a_writer_are_told_once_when_deck_stops_in_the_middle_of_a_round() {
+    for record in [StoppedRecord::AtExit, StoppedRecord::AfterRound] {
+        let dir = tempfile::tempdir().unwrap();
+        let found = [1, 2].map(|issue| issue_with_pr(issue, PrState::Open, true));
+        stop_while_reading_checks(dir.path(), found, Some(SessionState::Done), 1, record).await;
+
+        let h = harness_in_data_dir(dir.path());
+        notice_rounds_with_idle_dots(&h);
+        let told =
+            [7, 8].map(|n| times_sent(&h, &format!("PR #{n}（head aaaaaaa）の CI が落ちました")));
+        assert_eq!(told, [1, 1], "{:?}", h.runtime.calls());
+    }
+}
+
+/// #1490：作業セッションに渡した CI の失敗は、同じ回が終わる前にプロセスが終わり、次の起動で落ちた検査の名前が
+/// 違って読めても、もう届かない。
+#[tokio::test]
+async fn a_failure_told_to_its_session_is_not_told_again_when_the_round_is_cut_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let found = [1, 2].map(|issue| issue_with_pr(issue, PrState::Open, true));
+    let (idle, record) = (Some(SessionState::Idle), StoppedRecord::AtExit);
+    let sent = stop_while_reading_checks(dir.path(), found, idle, 1, record).await;
+    let failure = "PR #7（head aaaaaaa）の CI が落ちました";
+    let to_session = sent.iter().filter(|text| text.contains(failure)).count();
+    assert_eq!(to_session, 1, "{sent:?}");
+
+    // 検査を読まない Deck で開き直す（知らせの文から、落ちた検査の名前がなくなる）。
+    let h = harness_in_data_dir(dir.path());
+    notice_rounds_with_idle_dots(&h);
+    assert_eq!(times_sent(&h, failure), 0, "{:?}", h.runtime.calls());
+}
+
+/// #1490：「閉じられました」を知らせた回が終わる前にプロセスが終わり、止まっている間に開き直して merge されても、
+/// merge を1回知らせる。
+#[tokio::test]
+async fn a_merge_after_a_close_told_in_a_round_cut_short_is_told_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let found = [
+        issue_with_pr(1, PrState::Closed, false),
+        issue_with_pr(2, PrState::Open, true),
+    ];
+    stop_while_reading_checks(dir.path(), found, None, 0, StoppedRecord::AtExit).await;
+
+    let h = harness_in_data_dir(dir.path());
+    {
+        let mut github = h.works.lock().unwrap();
+        github.works[0] = issue_with_pr(1, PrState::Merged, false);
+        github.works[1] = issue_with_pr(2, PrState::Open, true);
+    }
+    h.service.poll_works().unwrap();
+    notice_rounds_with_idle_dots(&h);
+    let told = (
+        times_sent(&h, "- Issue 1 の食い違い"),
+        times_sent(&h, "PR #7 が merge されました。この作業で次に"),
+        times_sent(&h, "PR #7 が merge されずに閉じられました"),
+    );
+    assert_eq!(told, (1, 1, 1), "{:?}", h.runtime.calls());
+}
+
+/// #1565：作業中のセッションの順番待ちに足す知らせは、再送の鍵と一緒に残すか、どちらも残さない。残せなければ
+/// 次の回に送り直し、1行だけになる。
+#[tokio::test]
+async fn a_pr_notice_for_a_busy_session_is_queued_with_its_key_or_not_at_all() {
+    let store = MemoryStore::default();
+    let failing = store.fail_keyed_writes.clone();
+    let (h, app) = dot_harness(store).await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    let started = written(&app, "start_track_session", start).await;
+    let worker = SessionId(started["session"].as_str().unwrap().into());
+    refetched(&h, issue_with_pr(1, PrState::Open, false)).await;
+    h.owned_state(&worker, SessionState::Working, SessionRole::Work);
+    h.works.lock().unwrap().works[0] = issue_with_pr(1, PrState::Open, true);
+    h.advance(61);
+    h.service.poll_works().unwrap();
+
+    failing.store(true, Ordering::SeqCst);
+    notice_round(&h);
+    notice_round(&h);
+    failing.store(false, Ordering::SeqCst);
+    let left = h.session_queue(&worker).await;
+    assert!(left.is_empty(), "鍵を残せないのに行が残った: {left:?}");
+
+    notice_round(&h);
+    notice_round(&h);
+    let queued = h.session_queue(&worker).await;
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert!(queued[0].contains("PR #7（head aaaaaaa）の CI が落ちました"));
+    // 直しの回数は数え直さず、bot にも回さない。
+    assert!(queued[0].contains("5回中1回目"), "{}", queued[0]);
+    assert_eq!(times_sent(&h, "の CI が落ちました"), 0);
 }
 
 /// #875：1つの PR が閉じた2つの Issue のうち、片方が古い「閉じた」の値のままでも、merge は1回だけ知らせ、

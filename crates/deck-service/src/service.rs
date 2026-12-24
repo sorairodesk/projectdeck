@@ -22,8 +22,8 @@ use deck_sources::{
     SourceError, TranscriptReader, Visibility, WorkSource,
 };
 use deck_store::{
-    AttachmentStore, BoardRef, DeckStore, EventsSince, IconStore, IdeaStore, PickImageStore,
-    QueuedRecord, StoreError, StoreWrite, StoredState,
+    AttachmentStore, BoardRef, DeckStore, EventsSince, IconStore, IdeaStore, NewBotMessage,
+    PickImageStore, QueuedRecord, StoreError, StoreWrite, StoredState,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -523,6 +523,12 @@ struct HeldDetail {
     detail: WorkDetail,
 }
 
+/// 再送の鍵と一緒に、順番待ちへ足す行。
+enum QueuedRow {
+    User(QueuedRecord),
+    Bot(NewBotMessage),
+}
+
 /// 再送の鍵と一緒に保存する値。同じ鍵を別の要求に使ったら断るために、要求も持つ。
 #[derive(Serialize, Deserialize)]
 struct Remembered {
@@ -910,6 +916,7 @@ impl Service {
             });
         }
         let started = deps.clock.now();
+        let clock = deps.clock.clone();
         let schedules = schedules::Schedules::open(
             data_dir.join(schedules::SCHEDULES_FILE),
             deps.devices.service_host().clone(),
@@ -967,7 +974,7 @@ impl Service {
             transcripts: deps.transcripts,
             clock: deps.clock,
             workspaces: deps.workspaces,
-            devices: deps.devices,
+            devices: deps.devices.timed(clock),
             models: deps.models,
             host_names: deps.host_names,
             api_token: std::sync::OnceLock::new(),
@@ -1854,7 +1861,19 @@ impl Service {
         run: impl FnOnce() -> Result<(T, Option<QueuedRecord>), ApiError>,
     ) -> Result<(T, bool), ApiError> {
         self.once_writing(key, request, || {
-            run().map(|(response, row)| (response, Vec::new(), row))
+            run().map(|(response, row)| (response, Vec::new(), row.map(QueuedRow::User)))
+        })
+    }
+
+    /// [`Self::once_sending`] の、bot の発言の形。`run` が返した行は `bot_outbox` に足す（#1565）。
+    pub(crate) fn once_bot_sending<T: Serialize + DeserializeOwned>(
+        &self,
+        key: &IdempotencyKey,
+        request: String,
+        run: impl FnOnce() -> Result<(T, Option<NewBotMessage>), ApiError>,
+    ) -> Result<(T, bool), ApiError> {
+        self.once_writing(key, request, || {
+            run().map(|(response, row)| (response, Vec::new(), row.map(QueuedRow::Bot)))
         })
     }
 
@@ -1862,7 +1881,7 @@ impl Service {
         &self,
         key: &IdempotencyKey,
         request: String,
-        run: impl FnOnce() -> Result<(T, Vec<DeckEvent>, Option<QueuedRecord>), ApiError>,
+        run: impl FnOnce() -> Result<(T, Vec<DeckEvent>, Option<QueuedRow>), ApiError>,
     ) -> Result<(T, bool), ApiError> {
         if let Some(response) = Self::replay(&lock(&self.inner), key, &request)? {
             return Ok((response, true));
@@ -1884,8 +1903,12 @@ impl Service {
             }),
             &HashMap::new(),
         )?;
-        write.queue.extend(row);
-        let undone = count > 0 || !write.queue.is_empty();
+        let undone = count > 0 || row.is_some();
+        match row {
+            Some(QueuedRow::User(row)) => write.queue.push(row),
+            Some(QueuedRow::Bot(row)) => write.bot_queue.push(row),
+            None => {}
+        }
         match inner.store.write(now, write) {
             Ok(rev) => self.publish(&inner, rev, count)?,
             // 出来事と順番待ちの行は一緒に消えたので、断れば再送でやり直せる。
