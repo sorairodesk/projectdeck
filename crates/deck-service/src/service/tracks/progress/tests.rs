@@ -89,6 +89,7 @@ fn session(id: &str, role: SessionRole) -> AgentSession {
         started_at: None,
         restart_handling: None,
         paused_for_update: None,
+        paused_hold: None,
     }
 }
 

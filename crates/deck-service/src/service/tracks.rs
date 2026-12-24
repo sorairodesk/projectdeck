@@ -1366,6 +1366,7 @@ mod tests {
             started_at: None,
             restart_handling: None,
             paused_for_update: None,
+            paused_hold: None,
         }
     }
 
@@ -1522,6 +1523,7 @@ mod tests {
             started_at: None,
             restart_handling: None,
             paused_for_update: None,
+            paused_hold: None,
         };
         state.sessions = vec![
             session("working", SessionState::Working, 60),

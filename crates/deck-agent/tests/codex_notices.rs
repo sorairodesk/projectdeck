@@ -6,8 +6,8 @@ mod codex_support;
 use codex_support::*;
 
 use deck_agent::{
-    ApprovalAnswerSessionError, ApprovalChoice, CodexAppServerExecutor, Executor, ExecutorSession,
-    LaunchGeneration, LaunchSpec, SessionOutput,
+    ApprovalAnswerSessionError, ApprovalChoice, BeginSend, CodexAppServerExecutor, Executor,
+    ExecutorSession, LaunchGeneration, LaunchSpec, SessionOutput,
 };
 use deck_api::{AttentionStatus, DeckEvent, HostId, SessionId, SessionState, TurnFinished, TurnId};
 use serde_json::{Value, json};
@@ -424,15 +424,190 @@ fn a_withdrawal_before_the_write_stops_an_allow() {
     let (id, fingerprint) = s.ask(json!(1));
     s.0.answer_approval(&answer(&id, &fingerprint), ts(T0))
         .unwrap();
-    assert!(s.0.writer_scope_ok(&id, true));
     assert_eq!(dismissed(&s.resolved(Some("th1"), json!(1))), 0);
-    assert!(!s.0.writer_scope_ok(&id, true));
-    assert!(s.0.writer_scope_ok(&id, false));
+    assert_eq!(s.0.begin_send(&id, None, ts(T0)), BeginSend::Revoked);
     assert_eq!(
         s.0.answer_approval(&answer(&id, &fingerprint), ts(T0))
             .unwrap_err(),
         ApprovalAnswerSessionError::AlreadyConsumed
     );
+}
+
+/// 答えを組み立ててから書くまでに起きたことは、許可を止める。期限と契約違反も、同じ1回の検査で見る。
+#[test]
+fn what_happens_before_the_write_stops_an_allow() {
+    type Case = (&'static str, fn(&mut S, &str), BeginSend);
+    let cases: [Case; 4] = [
+        ("何もない", |_, _| {}, BeginSend::Go),
+        (
+            "ターンの終わり",
+            |s, _| drop(s.completed("th1", "tu1")),
+            BeginSend::Revoked,
+        ),
+        (
+            "壊れた行",
+            |s, _| drop(s.0.line("{", ts(T0))),
+            BeginSend::Revoked,
+        ),
+        ("取り消し", |s, id| s.0.revoke_send(id), BeginSend::Revoked),
+    ];
+    for (name, happen, want) in cases {
+        let mut s = working();
+        let (id, fingerprint) = s.ask(json!(1));
+        s.0.answer_approval(&answer(&id, &fingerprint), ts(T0))
+            .unwrap();
+        happen(&mut s, &id);
+        let before = Some(ts(DEADLINE));
+        assert_eq!(s.0.begin_send(&id, before, ts(T0)), want, "{name}");
+        // 1枚の券は1回だけ。
+        assert_eq!(s.0.begin_send(&id, before, ts(T0)), BeginSend::Revoked);
+    }
+    let mut s = working();
+    let (id, fingerprint) = s.ask(json!(1));
+    s.0.answer_approval(&answer(&id, &fingerprint), ts(T0))
+        .unwrap();
+    let begin = s.0.begin_send(&id, Some(ts(DEADLINE)), ts(DEADLINE));
+    assert_eq!(begin, BeginSend::Deadline);
+    assert_eq!(s.0.begin_send(&id, None, ts(T0)), BeginSend::Revoked);
+}
+
+/// 断りは、ターンが終わっても、取り下げられても、そのまま書く。
+#[test]
+fn a_refusal_is_written_even_after_the_turn_or_the_request_is_over() {
+    for over in [true, false] {
+        let mut s = working();
+        let (id, fingerprint) = s.ask(json!(1));
+        let mut deny = answer(&id, &fingerprint);
+        deny.choice = ApprovalChoice::Deny;
+        s.0.answer_approval(&deny, ts(T0)).unwrap();
+        if over {
+            s.completed("th1", "tu1");
+        } else {
+            s.resolved(Some("th1"), json!(1));
+        }
+        assert_eq!(s.0.begin_send(&id, None, ts(T0)), BeginSend::Go);
+        s.0.finish_send(&id);
+    }
+}
+
+/// 提供元は、片づいた要求の ID を使い回す。新しい要求には新しいカードを出す。返信がまだ使っている間だけは、前の要求の
+/// 出し直しとして扱う。
+#[test]
+fn a_reused_request_id_opens_a_new_card_once_the_reply_is_done() {
+    let cards = |out: &SessionOutput| {
+        let opened = |event: &&DeckEvent| matches!(event, DeckEvent::AttentionOpened(_));
+        out.events.iter().filter(opened).count()
+    };
+    let request = || {
+        json!({
+            "id": 1, "method": "item/commandExecution/requestApproval",
+            "params": { "threadId": "th1", "turnId": "tu1", "itemId": "i", "command": "ls", "cwd": "/work" },
+        })
+    };
+    // 片づいたのが、書いている途中か、書き終えたあとか。
+    for during in [true, false] {
+        let mut s = working();
+        let (id, fingerprint) = s.ask(json!(1));
+        s.0.answer_approval(&answer(&id, &fingerprint), ts(T0))
+            .unwrap();
+        assert_eq!(s.0.begin_send(&id, None, ts(T0)), BeginSend::Go);
+        if during {
+            s.resolved(Some("th1"), json!(1));
+            assert_eq!(cards(&s.feed(request())), 0, "まだ書いている");
+            s.0.finish_send(&id);
+        } else {
+            s.0.finish_send(&id);
+            assert_eq!(cards(&s.feed(request())), 0, "まだ片づいていない");
+            s.resolved(Some("th1"), json!(1));
+        }
+        assert_eq!(cards(&s.feed(request())), 1);
+    }
+    // 片づいた知らせがなくても、ターンが終われば忘れる。答えていないものも、断ったものも同じ。
+    for answered in [
+        None,
+        Some(ApprovalChoice::AllowOnce),
+        Some(ApprovalChoice::Deny),
+    ] {
+        let mut s = working();
+        let (id, fingerprint) = s.ask(json!(1));
+        if let Some(choice) = answered {
+            let mut answer = answer(&id, &fingerprint);
+            answer.choice = choice;
+            s.0.answer_approval(&answer, ts(T0)).unwrap();
+            assert_eq!(s.0.begin_send(&id, None, ts(T0)), BeginSend::Go);
+        }
+        s.completed("th1", "tu1");
+        s.0.finish_send(&id);
+        assert_eq!(cards(&s.feed(request())), 1, "{answered:?}");
+    }
+}
+
+/// 取り下げと送信を1万回競わせる。`split`：検査と「送り始めた」の記録を、別々のロックで行う。取り下げたときに
+/// まだ送り始めていなかったのに、許可が出た回数を返す。
+fn race_withdrawal_and_send(rounds: i64, split: bool) -> usize {
+    use std::sync::{Barrier, Mutex};
+    let s = Mutex::new((working(), false));
+    let (ready, middle) = (Barrier::new(2), Barrier::new(2));
+    let request = Mutex::new(String::new());
+    let mut wrong = 0;
+    std::thread::scope(|scope| {
+        let (s, ready, middle, request) = (&s, &ready, &middle, &request);
+        let writer = scope.spawn(move || {
+            for _ in 0..rounds {
+                ready.wait();
+                let id = request.lock().unwrap().clone();
+                let mut locked = s.lock().unwrap();
+                let begin = locked.0.0.begin_send(&id, None, ts(T0));
+                if split {
+                    drop(locked);
+                    middle.wait(); // ここで取り下げが届く。
+                    middle.wait();
+                    locked = s.lock().unwrap();
+                }
+                locked.1 = begin == BeginSend::Go;
+                drop(locked);
+                ready.wait();
+            }
+        });
+        for rpc in 0..rounds {
+            {
+                let mut locked = s.lock().unwrap();
+                locked.1 = false;
+                let (id, fingerprint) = locked.0.ask(json!(rpc));
+                let answer = answer(&id, &fingerprint);
+                locked.0.0.answer_approval(&answer, ts(T0)).unwrap();
+                *request.lock().unwrap() = id;
+            }
+            ready.wait();
+            if split {
+                middle.wait();
+            } else if rpc % 2 == 0 {
+                std::thread::yield_now();
+            }
+            let sent_before = {
+                let mut locked = s.lock().unwrap();
+                locked.0.resolved(Some("th1"), json!(rpc));
+                locked.1
+            };
+            if split {
+                middle.wait();
+            }
+            ready.wait();
+            let mut locked = s.lock().unwrap();
+            wrong += usize::from(!sent_before && locked.1);
+            let id = request.lock().unwrap().clone();
+            locked.0.0.finish_send(&id);
+        }
+        writer.join().unwrap();
+    });
+    wrong
+}
+
+#[test]
+fn a_withdrawal_and_a_write_never_both_win() {
+    assert_eq!(race_withdrawal_and_send(10_000, false), 0);
+    // 検査と記録を分けると、この数え方で必ず見つかる。
+    assert_eq!(race_withdrawal_and_send(10, true), 10);
 }
 
 fn answer(id: &str, fingerprint: &str) -> deck_agent::ApprovalAnswer {

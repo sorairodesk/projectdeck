@@ -22,6 +22,7 @@
       "kind": "owned"
     },
     "paused_for_update": "2026-12-01T09:29:50Z",
+    "paused_hold": "bot_stopped",
     "permission_mode": "default",
     "provider": "claude_code",
     "restart_handling": {

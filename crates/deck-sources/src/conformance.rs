@@ -86,6 +86,7 @@ mod tests {
             started_at: None,
             restart_handling: None,
             paused_for_update: None,
+            paused_hold: None,
         }
     }
 
@@ -160,6 +161,7 @@ mod fake_tests {
                 started_at: None,
                 restart_handling: None,
                 paused_for_update: None,
+                paused_hold: None,
             }],
             ..Default::default()
         };

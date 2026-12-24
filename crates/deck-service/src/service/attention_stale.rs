@@ -572,6 +572,7 @@ mod tests {
             started_at: Some(at(started)),
             restart_handling: None,
             paused_for_update: None,
+            paused_hold: None,
         }
     }
 
