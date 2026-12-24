@@ -13,7 +13,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use deck_agent::{AgentError, AgentRuntime, ImageInput, PauseKind, PauseView, StartedBy};
+use deck_agent::{
+    AgentError, AgentRuntime, ImageInput, PauseKind, PauseStop, PauseView, StartedBy,
+};
 use deck_api::*;
 use deck_store::{QueueTarget, StoredState};
 use serde_json::{Value, json};
@@ -56,6 +58,8 @@ pub(super) struct UpdatePause {
     /// 枠切れで止まったまま続けないと決めた会話（#1698）。止める時に、続きを頼まない
     /// ものとして残すためのもので、閉じれば裏の作業もなくなるので、メモリだけに持つ。
     declined: HashMap<SessionId, Declined>,
+    /// 終わらせると決めて、まだ終わった記録が出ていない会話。そこで止まった知らせは、続きにしない（#1722）。
+    closing: HashSet<SessionId>,
     /// 止まる前にためた発言を、起動のあとに渡せるのに渡せていない会話と、その始まり。
     unsent: HashMap<SessionId, Timestamp>,
 }
@@ -185,7 +189,8 @@ impl Service {
         events: &[DeckEvent],
     ) -> HashSet<SessionId> {
         let mut given_up = HashSet::new();
-        let stops = runtime.take_stops();
+        let mut stops = runtime.take_stops();
+        self.drop_stops_of_closing(&mut stops, events);
         if stops.is_empty() && lock(&self.dot_workers).all_paused().is_empty() {
             return given_up;
         }
@@ -276,6 +281,33 @@ impl Service {
             }
         }
         given_up
+    }
+
+    /// 会話を終わらせると決めた。`runtime` に閉じるよう頼む前に呼ぶ。
+    pub(super) fn closing(&self, id: &SessionId) {
+        lock(&self.update_pause).closing.insert(id.clone());
+    }
+
+    /// 終わらせるのをやめたか、終わったか、起こし直した。
+    pub(super) fn not_closing(&self, id: &SessionId) {
+        lock(&self.update_pause).closing.remove(id);
+    }
+
+    /// 終わらせると決めた会話の、止まった知らせを外す。続きにすると、終わったものが「不明」に戻り、次の版が起こす
+    /// （#1722）。プロセスがあとから消えたときは、終わった記録と一緒に来る。
+    fn drop_stops_of_closing(&self, stops: &mut Vec<PauseStop>, events: &[DeckEvent]) {
+        let mut pause = lock(&self.update_pause);
+        if pause.closing.is_empty() {
+            return;
+        }
+        stops.retain(|stop| !pause.closing.contains(&stop.session));
+        for event in events {
+            if let DeckEvent::SessionUpdated(session) = event
+                && is_ended(session.state)
+            {
+                pause.closing.remove(&session.id);
+            }
+        }
     }
 
     /// `turn` は、続きか知らせを渡したターンか。プールの順番待ちに入った発言は、ターンの ID が後で決まる。起こした
@@ -614,14 +646,16 @@ impl Service {
     /// 枠待ちが長く続いていれば、置き忘れの裏の作業を持つプロセスを1つ止める。渡す回の終わりに呼ぶ。
     pub(super) fn free_room(&self, runtime: &mut dyn AgentRuntime) {
         let now = self.clock.now();
+        // bot の停止中は止めないので、待った長さにも数えない。数えると、再開したとたんに止める（#1722）。
+        let running = self.bot_running();
         let since = {
             let mut pause = lock(&self.update_pause);
-            let wanted = std::mem::take(&mut pause.wants_room);
+            let wanted = std::mem::take(&mut pause.wants_room) && running;
             pause.no_room_since = wanted.then(|| pause.no_room_since.unwrap_or(now));
             pause.no_room_since
         };
         let long = since.is_some_and(|since| since.secs_until(now) >= ROOM_WAIT_SECS);
-        if long && self.bot_running() && runtime.stop_leftover() {
+        if long && runtime.stop_leftover() {
             self.pump_locked(runtime);
         }
     }
@@ -877,11 +911,8 @@ impl Service {
         if (by_bot && !self.bot.gate.allows(&gate)) || (!live && stopped) {
             return Outcome::Later(Some(self.held_by_bot()));
         }
-        // 枠のために止めた会話も、続けるにはプロセスを起こすので、停止中は待つ。枠を待った長さは数え続ける。
+        // 枠のために止めた会話も、続けるにはプロセスを起こすので、停止中は待つ。枠を待った長さには数えない（#1722）。
         if stopped && !runtime.live_sessions().contains(id) {
-            if !runtime.can_run_now(id) {
-                self.want_room();
-            }
             return Outcome::Later(Some(Blocked::BotStopped));
         }
         // 失敗が続いて止めている Track の作業には、だれが始めたものでも、利用者が再開するまで頼まない（#1052）。

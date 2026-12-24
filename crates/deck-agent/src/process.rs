@@ -2712,15 +2712,22 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             let received = received.iter().map(|(k, v)| (k.as_str(), v.as_str()));
             assert_eq!(received.collect::<Vec<_>>(), env, "cell={cells}");
 
+            // 起こしてしまった子は、止めてから落とす（残すと、出力を待つ外側の試験が終わらない）。
+            let refuses = |spec: &LaunchSpec, prepared: &PreparedLaunch| {
+                launcher
+                    .launch_prepared(spec, prepared)
+                    .map(|mut child| child.stdin.kill().and_then(|()| child.stdin.wait()))
+                    .is_err()
+            };
             // 名前だけの実行先（PATH から探すことになる）と、止めておけない起動先は断る。
             spec.remote = remote_spec(dir.path(), dir.path()).remote;
-            assert!(launcher.launch_prepared(&spec, &prepared).is_err());
+            assert!(refuses(&spec, &prepared));
             spec.remote = None;
             // 作業フォルダには本当にあるので、絶対パスの検査がなければ動いてしまう。
             spec.cwd = dir.path().into();
             for program in [None, Some("./recorder".into())] {
                 prepared.program = program;
-                assert!(launcher.launch_prepared(&spec, &prepared).is_err());
+                assert!(refuses(&spec, &prepared));
             }
         }
     }

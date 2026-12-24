@@ -189,6 +189,8 @@ impl Service {
         let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
         self.note_model_source(&mut stamp, role, source);
         stamp.cli_version = runtime.start(spec).map_err(agent_error)?.cli_version;
+        // 閉じるのを待っていた前のプロセスは、もうない。ここから止まったものは、続きにする（#1722）。
+        self.not_closing(id);
         // 再起動のあとにまとめて起こし直しているところへ、新しい作業を重ねないようにする（#807）。
         self.note_work_start(role, &resumed);
         self.note_agent_config(id, &used);
