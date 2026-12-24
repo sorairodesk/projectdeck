@@ -468,7 +468,7 @@ fn MoreMenu(
             <ThemeSwitch />
         </section>
         <DeviceMenu />
-        <TerminalMenu />
+        <TerminalMenu on_pick=on_pick />
         <CloudMenu snapshot=shared.snapshot />
         <section>
             <h2>"通信と取得"</h2>

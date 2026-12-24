@@ -147,6 +147,10 @@ async function main() {
     await at.page.screenshot({ path: `${shots}/${engine}-${where}-${name}.png` });
   }
 
+  // このブラウザでは見られないもの。○ の行に添える。
+  let missed = [];
+  const unseen = (what) => missed.push(what);
+
   const checks = [
     [
       "開くまで部品を読まず、スイッチを入れると使える",
@@ -296,9 +300,13 @@ async function main() {
         assert.equal(await ask.getByLabel("中身").innerText(), "https://example.com/shown");
         assert.equal(await ask.getByRole("link", { name: "開く" }).getAttribute("href"), "https://example.com/shown");
         await shot(at, "5-link");
-        await ask.getByRole("button", { name: "やめる" }).click();
-        await ask.waitFor({ state: "hidden" });
         assert.equal(at.context.pages().length, 1);
+        // 外へは出ずに、別のページで開くことだけを見る。
+        await at.context.route("https://example.com/**", (route) => route.fulfill({ body: "opened" }));
+        const opened = at.context.waitForEvent("page");
+        await ask.getByRole("link", { name: "開く" }).click();
+        await (await opened).waitForURL("https://example.com/shown");
+        await ask.waitFor({ state: "hidden" });
         // 色の問い合わせ（OSC）への返事は、シェルに届かない。
         await run(at, "printf '\\033]11;?\\007'; read -t 1 -n 1 got; echo \"got=[$got]\"");
         await shows(at, "got=[]");
@@ -309,7 +317,8 @@ async function main() {
       "キーボードだけで入って出る。Alt+] は届く",
       async (device) => {
         const at = await open(device);
-        if (chromium) {
+        if (!chromium) unseen("Alt+]");
+        else {
           await run(at, "cat -v");
           await at.page.keyboard.press("Alt+]");
           await at.page.keyboard.press("Enter");
@@ -323,6 +332,10 @@ async function main() {
         await at.page.keyboard.press("Escape");
         await at.page.keyboard.press("Tab");
         assert.ok(!(await inside()), "Esc のあとの Tab で出る");
+        await at.page.keyboard.press("Shift+Tab");
+        assert.ok(await inside(), "Shift+Tab で戻る");
+        await run(at, "echo ba''ck");
+        await shows(at, "back");
         return at;
       },
     ],
@@ -337,6 +350,11 @@ async function main() {
           assert.ok(!(await keys.isVisible()));
           return at;
         }
+        // 鍵は、下のタブに隠れない。
+        await at.page.waitForTimeout(500);
+        const last = await keys.getByRole("button").last().boundingBox();
+        const tabs = await at.page.locator(".tab-bar").boundingBox();
+        assert.ok(last.y + last.height <= tabs.y, `鍵の下 ${last.y + last.height}、タブの上 ${tabs.y}`);
         for (const button of await keys.getByRole("button").all()) {
           const box = await button.boundingBox();
           assert.ok(box.width >= 44 && box.height >= 44, `${await button.innerText()}: ${box.width}x${box.height}`);
@@ -368,7 +386,10 @@ async function main() {
       "日本語の変換の途中は送らない",
       async (device) => {
         const at = await open(device);
-        if (!chromium) return at;
+        if (!chromium) {
+          unseen("変換の途中（実機で見る）");
+          return at;
+        }
         const cdp = await at.context.newCDPSession(at.page);
         await type(at, "echo ");
         await cdp.send("Input.imeSetComposition", { text: "にほん", selectionStart: 3, selectionEnd: 3 });
@@ -397,6 +418,14 @@ async function main() {
         await menu.getByRole("list").getByRole("link").waitFor();
         await menu.scrollIntoViewIfNeeded();
         await shot(at, "6-menu");
+        // ほかのタブを見ていても、一覧の行からターミナルへ戻れる。
+        if (device === PHONE) await at.page.getByRole("button", { name: "その他を閉じる" }).click();
+        await at.page.getByRole("button", { name: "会話", exact: true }).click();
+        await at.panel.waitFor({ state: "hidden" });
+        if (device === PHONE) await at.page.getByRole("button", { name: "その他" }).last().click();
+        await menu.getByRole("list").getByRole("link").click();
+        await at.panel.waitFor();
+        if (device === PHONE) await at.page.getByRole("button", { name: "その他" }).last().click();
         await menu.getByRole("button", { name: "全部閉じる" }).click();
         await state(at, "全部閉じる操作で閉じました");
         return at;
@@ -413,10 +442,11 @@ async function main() {
       for (const [name, check] of checks) {
         await settings(true);
         await call("POST", "/v2/terminals/close-all");
+        missed = [];
         try {
           const at = await check(device);
           assert.deepEqual(at.errors, []);
-          console.log(`○ ${where}：${name}`);
+          console.log(`○ ${where}：${name}${missed.length ? `（見ていない：${missed.join("・")}）` : ""}`);
         } catch (error) {
           failed += 1;
           console.log(`× ${where}：${name}\n${String(error?.stack ?? error).split("\n").slice(0, 12).join("\n")}`);

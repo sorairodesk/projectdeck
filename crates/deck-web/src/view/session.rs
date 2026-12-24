@@ -36,7 +36,7 @@ use crate::view::saver::saver_signal;
 use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use crate::view::start_thread::{StartThreadButton, ThreadLinks};
 use crate::view::steps::StepList;
-use crate::view::terminal::LazyTerminalPanel;
+use crate::view::terminal::{self, LazyTerminalPanel};
 use crate::view::time::{local_time, now, utc_offset_secs};
 use crate::view::trace::SessionTraceView;
 use crate::view::unread as reads;
@@ -422,6 +422,11 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
             None => {}
         }
     };
+    effect(move |_| {
+        if id.with_value(terminal::wanted) {
+            switch_tab(SessionTab::Terminal);
+        }
+    });
     let missing = RwSignal::new(None::<String>);
     spawn_local(async move {
         match client::fetch_session(&id.get_value()).await {

@@ -59,7 +59,15 @@ export async function mount(host, { url, label, maxBytes, notify, notice, look }
     },
     onResize: () => connection?.resized(),
   });
-  connection = new Connection({ url, screen, notify, notice, look, maxBytes });
+  let seen = false;
+  const told = (state) => {
+    notify(state);
+    if (seen || state.kind !== "live") return;
+    seen = true;
+    // 狭い画面では、端末がページの下にはみ出している。上の一覧に行が足されてから送る。
+    setTimeout(() => host.scrollIntoView({ block: "nearest" }), 300);
+  };
+  connection = new Connection({ url, screen, notify: told, notice, look, maxBytes });
 
   const buttons = new Map();
   keys = new Keys({
@@ -95,15 +103,16 @@ export async function mount(host, { url, label, maxBytes, notify, notice, look }
       event.preventDefault();
       back();
     };
-    const inside = element("pre", { tabindex: "0", role: "region", "aria-label": "中身" }, shown);
+    const inside = element("pre", { tabindex: "0", role: "region", "aria-label": "中身", "aria-describedby": "terminal-ask" }, shown);
     ask.replaceChildren(
-      element("p", { role: "status" }, question),
+      element("p", { id: "terminal-ask" }, question),
       inside,
       element("div", { class: "actions" }, go, cancel),
     );
     ask.hidden = false;
     // 貼り付けてすぐ Enter を押す癖で通らないように、ボタンには焦点を置かない。
-    inside.focus();
+    inside.focus({ preventScroll: true });
+    ask.scrollIntoView({ block: "nearest" });
     return back;
   };
 
@@ -181,8 +190,6 @@ export async function mount(host, { url, label, maxBytes, notify, notice, look }
   ];
   for (const [target, name] of wakes) target.addEventListener(name, wake);
 
-  // 狭い画面では、端末がページの下にはみ出している。
-  host.scrollIntoView({ block: "nearest" });
   connection.connect();
   return {
     connect: () => connection.connect(),

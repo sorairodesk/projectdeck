@@ -140,6 +140,8 @@ npm_tgz() {
         mv "$tgz.part" "$tgz"
     fi
     if [ "$(sha512sum "$tgz" | cut -d' ' -f1)" != "$want" ]; then
+        # 残すと、次も同じものを使って失敗する。
+        rm -f "$tgz"
         echo "$name $version のハッシュが違う" >&2
         return 1
     fi

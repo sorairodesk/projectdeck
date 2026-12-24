@@ -1,6 +1,8 @@
 //! 外からは起こしにくいもの：時間が来たとき、ファイルを直に書き換えたとき、チェックポイントを戻している間、
 //! サービスを止めるとき。要求から始まるものは `tests/api/terminals.rs`。
 
+use futures_util::FutureExt;
+
 use super::super::checkpoints::tests::{service, work_session};
 use super::*;
 use crate::terminal::lifecycle::{DETACHED_IDLE, IDLE, NOTICE};
@@ -189,9 +191,8 @@ async fn a_cut_redraw_does_not_leave_the_window_smaller() {
     let deck = Deck::new();
     let open = deck.open(&person());
     let (_, _, first) = open.attach(person(), None, None).unwrap();
-    // 1つ小さくした所で捨てる。
-    let cut = tokio::time::timeout(REDRAW / 2, first.redraw()).await;
-    assert!(cut.is_err());
+    // 1つ小さくして待ち始めた所で捨てる。
+    assert!(first.redraw().now_or_never().is_none());
     let (_, mut view, second) = open.attach(person(), None, None).unwrap();
     second
         .type_in(b"unset HISTFILE; trap 'echo wi''nch' WINCH; echo \"size=$(stty size)\"\n")

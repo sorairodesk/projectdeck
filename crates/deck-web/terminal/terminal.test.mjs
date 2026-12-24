@@ -278,11 +278,13 @@ test("もう無い端末には、つなぎ直さない", async () => {
 });
 
 test("長く離れて戻ったら、使っている画面から取り返さない", async () => {
-  for (const [slept, connected, state] of [
+  for (const [slept, connected, state, alive] of [
     [600_000, true, "taken"],
     [600_000, false, "connecting"],
     // 短く切れただけなら、見えているのは自分の古いつながり。
     [5_000, true, "connecting"],
+    // 止まっていても、そのあと出力が届いたなら、つながりは生きていた。
+    [600_000, true, "connecting", "alive"],
   ]) {
     mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
     try {
@@ -294,13 +296,62 @@ test("長く離れて戻ったら、使っている画面から取り返さな�
       // 眠っている間は、タイマーも動かない。起きてから1度動き、そのあとで切れたと分かる。
       mock.timers.setTime(Date.now() + slept);
       mock.timers.tick(10_000);
+      if (alive) sockets[0].output(0, "one");
       sockets[0].lose();
       connection.wake();
       await settle();
-      assert.equal(kinds().at(-1), state, `${slept} ${connected}`);
+      assert.equal(kinds().at(-1), state, `${slept} ${connected} ${alive}`);
     } finally {
       mock.timers.reset();
     }
+  }
+});
+
+test("つなぐ途中で固まったら、つなぎ直す。流し直しが長いだけなら待つ", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  try {
+    const { connection, sockets, kinds } = setup();
+    connection.connect();
+    sockets[0].open();
+    sockets[0].say({ type: "ready", terminal: {} });
+    sockets[0].say({ type: "replay_start", position: 0, restart: true });
+    for (let n = 0; n < 5; n += 1) {
+      mock.timers.tick(10_000);
+      sockets[0].output(n * 3, "abc");
+    }
+    assert.deepEqual(kinds(), ["connecting"]);
+    mock.timers.tick(15_000);
+    assert.deepEqual(kinds(), ["connecting", "waiting"]);
+    mock.timers.tick(500);
+    await settle();
+    await sockets[1].replayed(15, false);
+    mock.timers.tick(3_600_000);
+    assert.equal(kinds().at(-1), "live");
+    assert.equal(sockets.length, 2);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("戻ったとき、つながって見えても長く離れていたら、続きからつなぎ直す", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  try {
+    const { connection, sockets, kinds } = setup();
+    connection.connect();
+    await sockets[0].replayed();
+    sockets[0].output(0, "one");
+    connection.wake();
+    await settle();
+    assert.equal(sockets.length, 1);
+    mock.timers.setTime(Date.now() + 600_000);
+    connection.wake();
+    await settle();
+    assert.ok(sockets[0].closed);
+    sockets[1].open();
+    assert.deepEqual(sockets[1].sent, [{ type: "attach", after: 3 }]);
+    assert.equal(kinds().at(-1), "connecting");
+  } finally {
+    mock.timers.reset();
   }
 });
 

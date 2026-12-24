@@ -8,8 +8,8 @@
 import { WTerm } from "./wterm/dom/index.js";
 
 const WASM = new URL("./wterm/wterm.wasm", import.meta.url).href;
-/// 全部消して、初めの状態に戻す。
-const RESET = "\x1bc";
+/// 上へ送った分も含めて全部消し、初めの状態に戻す。
+const RESET = "\x1bc\x1b[3J";
 
 export async function openScreen(host, { onData, onResize }) {
   const term = new WTerm(host, { wasmUrl: WASM, onData, onResize });

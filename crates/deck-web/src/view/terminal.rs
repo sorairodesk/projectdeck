@@ -4,6 +4,8 @@
 //! 端末そのもの（表示・鍵の列・貼り付けの確かめ）は、開いたときにだけ読む JS（`terminal/`）が持つ。ここは
 //! 開く・選ぶ・閉じると、様子の文を持つ。文は [`crate::terminal`]。
 
+use std::sync::Arc;
+
 use deck_api::{SessionId, TerminalOwner, TerminalSettings, TerminalSummary};
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
@@ -43,6 +45,23 @@ extern "C" {
 thread_local! {
     /// 一覧を取り直す合図。広い画面では、セッションの画面と上のメニューが一緒に出るので、1つを共有する。
     static AGAIN: ArcRwSignal<u32> = ArcRwSignal::new(0);
+}
+
+thread_local! {
+    /// メニューの一覧で選んだセッション。その画面を開いたままでも、ターミナルに切り替えるため（行き先が同じ
+    /// だと、ページは動かない）。
+    static WANTED: ArcRwSignal<Option<SessionId>> = ArcRwSignal::new(None);
+}
+
+/// メニューから `session` のターミナルを求められたか。1度答えたら忘れる。
+pub fn wanted(session: &SessionId) -> bool {
+    WANTED.with(|wanted| {
+        let mine = wanted.with(|wanted| wanted.as_ref() == Some(session));
+        if mine {
+            wanted.set(None);
+        }
+        mine
+    })
 }
 
 /// 焦点がどこにもなければ、`place` に置く。
@@ -232,13 +251,16 @@ fn row_text(terminal: &TerminalSummary) -> String {
 /// セッションの画面で、つないでいる端末。
 type Current = RwSignal<Option<TerminalSummary>>;
 
+/// 行の初めに出すもの。
+type Lead = Arc<dyn Fn(TerminalSummary, String, Current) -> AnyView + Send + Sync>;
+
 /// 開いている端末の一覧。行は `lead`（行き先か、つなぐボタン）と「閉じる」。
 #[component]
 fn Rows(
     terminals: Terminals,
     #[prop(into)] rows: Signal<Vec<TerminalSummary>>,
     label: &'static str,
-    lead: fn(TerminalSummary, String, Current) -> AnyView,
+    lead: Lead,
     current: Current,
 ) -> impl IntoView {
     view! {
@@ -271,7 +293,10 @@ fn Rows(
 
 /// 上のメニューの欄。スイッチと、どの作業のものも含めた一覧。
 #[component]
-pub fn TerminalMenu() -> impl IntoView {
+pub fn TerminalMenu(
+    /// 行き先を選んだとき。
+    on_pick: Callback<()>,
+) -> impl IntoView {
     let terminals = Terminals::new(Signal::derive(|| true));
     let open = memo(move |_| {
         terminals
@@ -299,9 +324,21 @@ pub fn TerminalMenu() -> impl IntoView {
                     terminals=terminals
                     rows=open
                     label="開いているターミナル"
-                    lead=|terminal, text, _| view! {
-                        <a href=route::session_terminal_href(&terminal.session)>{text}</a>
-                    }.into_any()
+                    lead=Arc::new(move |terminal, text, _| {
+                        let session = terminal.session;
+                        view! {
+                            <a
+                                href=route::session_terminal_href(&session)
+                                on:click=click_fn(move |_| {
+                                    WANTED.with(|wanted| wanted.set(Some(session.clone())));
+                                    on_pick.run(());
+                                })
+                            >
+                                {text}
+                            </a>
+                        }
+                        .into_any()
+                    })
                     current=RwSignal::new(None)
                 />
                 <button
@@ -431,7 +468,7 @@ fn TerminalPanel(
                     terminals=terminals
                     rows=Signal::derive(move || here.get().unwrap_or_default())
                     label="この作業で開いているターミナル"
-                    lead=connect_row
+                    lead=Arc::new(connect_row)
                     current=current
                 />
             </Show>

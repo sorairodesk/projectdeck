@@ -8,7 +8,7 @@
 .terminal-panel > .actions { margin: 0; }
 .terminal-list { display: grid; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
 .terminal-list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-3); min-width: 0; }
-.terminal-list li > :first-child { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.terminal-list li > :first-child { flex: 1 1 10em; min-width: 0; overflow-wrap: anywhere; }
 .terminal-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); }
 .terminal-state { margin: 0; }
 .terminal-host { display: grid; gap: var(--space-3); min-width: 0; scroll-margin-block: var(--space-4); }
@@ -44,7 +44,7 @@
   .terminal-panel button, .terminal-menu button, .terminal-ask .button { min-height: var(--size-touch); }
   .terminal-screen.wterm { height: 50vh; height: 50dvh; }
   /* 下のタブ（.shell-main の余白と同じ分）に隠れない所まで送る */
-  .terminal-host { scroll-margin-bottom: calc(var(--size-icon-lg) + var(--space-6) * 3 + env(safe-area-inset-bottom)); }
+  .terminal-host, .terminal-ask { scroll-margin-bottom: calc(var(--size-icon-lg) + var(--space-6) * 3 + env(safe-area-inset-bottom)); }
   .terminal-screen.wterm textarea { font-size: var(--text-input) !important; }
 }
 /* マウスとキーボードの画面では、鍵の列は要らない（そのまま打てる） */

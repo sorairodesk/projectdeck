@@ -18,8 +18,8 @@ const ACK_BYTES = 64 * 1024;
 const RESIZE_MS = 100;
 /// つなぎ直すまで。続けて失敗したら、間をあける。
 const RETRY_MS = [500, 1000, 2000, 4000, 8000];
-/// 届いた文がこの間なければ、切れたとみなす。サービスは20秒ごとに ping を送るが、ブラウザの JS からは
-/// 見えないので、これは「つなぐところで固まった」ときだけに使う。
+/// つなぎ終わる前に、届く文がこの間なければ、切れたとみなす。つないだあとは、サービスの ping がブラウザの JS
+/// からは見えないので、使わない。
 const CONNECT_MS = 15_000;
 /// これより長く離れていた（PC が眠っていた、通信がなかった）あとは、ほかの画面が使っていれば取り返さない。
 /// サービスは、返事のない画面を45秒で切るので、自分の古いつながりを見間違えることもない。
@@ -99,7 +99,7 @@ export class Connection {
     const ours = (act) => (event) => {
       if (this.socket === socket) act(event);
     };
-    this.connectTimer = setTimeout(() => socket.close(), CONNECT_MS);
+    this.waitToConnect(socket);
     socket.onopen = ours(() => {
       const attach = { type: "attach" };
       if (this.position !== null) attach.after = this.position;
@@ -107,10 +107,20 @@ export class Connection {
       this.say(attach);
     });
     socket.onmessage = ours(({ data }) => {
+      if (this.state === "connecting") this.waitToConnect(socket);
+      else if (this.state === "live") this.aliveAt = Date.now();
       if (typeof data === "string") this.hear(JSON.parse(data));
       else this.output(data);
     });
     socket.onclose = ours(() => this.lost());
+  }
+
+  /// 固まったら切る。閉じる手続きも届かないことがあるので、閉じ終わるのは待たない。
+  waitToConnect(socket) {
+    clearTimeout(this.connectTimer);
+    this.connectTimer = setTimeout(() => {
+      if (this.socket === socket) this.lost();
+    }, CONNECT_MS);
   }
 
   say(message) {
@@ -119,9 +129,6 @@ export class Connection {
 
   hear(message) {
     switch (message.type) {
-      case "ready":
-        clearTimeout(this.connectTimer);
-        break;
       case "replay_start":
         this.replaying = true;
         if (message.restart && this.position !== null) this.screen.reset();
@@ -130,6 +137,7 @@ export class Connection {
       case "replay_end": {
         const replay = ++this.replay;
         const socket = this.socket;
+        clearTimeout(this.connectTimer);
         this.failures = 0;
         this.ack();
         // 溜めてあった問い合わせへの返事は、描き終わるまで出てくることがある。
@@ -232,8 +240,10 @@ export class Connection {
     else this.connect();
   }
 
-  /// 画面が見えた・通信が戻った。待っていれば、すぐつなぐ。
+  /// 画面が見えた・通信が戻った。待っていれば、すぐつなぐ。長く離れていたら、つながって見えても切れている
+  /// ことがあるので、続きからつなぎ直す。
   wake() {
+    if (this.state === "live" && this.away()) this.lost();
     if (this.state !== "waiting" || this.retryTimer === null) return;
     this.failures = 0;
     this.retry();
