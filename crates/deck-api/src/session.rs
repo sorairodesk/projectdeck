@@ -409,7 +409,6 @@ pub struct BindingRequest {
 mod tests {
     use super::*;
 
-    /// 後の版が足した、この版の知らない層は、応答ごと読めなくせず `None` にする（#613）。
     /// 後の版が足したわけを、この版の画面が読んでも、応答ごと読めなくしない。
     #[test]
     fn an_unknown_paused_hold_reads_as_none() {
@@ -427,6 +426,7 @@ mod tests {
         assert_eq!(read(serde_json::Value::Null), None);
     }
 
+    /// 後の版が足した、この版の知らない層は、応答ごと読めなくせず `None` にする（#613）。
     #[test]
     fn an_unknown_model_source_reads_as_none() {
         let stamp = |source: &str| {

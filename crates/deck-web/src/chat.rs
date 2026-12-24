@@ -313,7 +313,7 @@ pub fn paused_note(since: Timestamp, hold: Option<PausedHold>, now: Timestamp) -
     )
 }
 
-/// 一時停止しているセッションの、順番待ちの文が渡し方。続きと一緒に渡るのは1つだけ（保護中は、bot の発言を飛ばすので、先頭とは限らない）。
+/// 一時停止しているセッションの、順番待ちの文の渡し方。続きと一緒に渡るのは1つだけ（保護中は、bot の発言を飛ばすので、先頭とは限らない）。
 pub fn paused_queue_note(hold: Option<PausedHold>, waiting: usize) -> String {
     let when = paused_until(hold);
     if waiting > 1 {
