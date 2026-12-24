@@ -89,6 +89,8 @@ struct World {
     saved: Saved,
     stored: Vec<ProjectSummary>,
     with_tracks: Vec<ProjectId>,
+    /// 前の名前と、その Track が残っている企画。
+    renamed: Option<(RepoRef, Vec<ProjectId>)>,
     accounts: GhAccounts,
     identities: GhIdentities,
     exclude_names: Vec<String>,
@@ -104,6 +106,10 @@ impl World {
             saved: &self.saved,
             stored: &self.stored,
             with_tracks: &self.with_tracks,
+            renamed: self
+                .renamed
+                .as_ref()
+                .map(|(from, with_tracks)| Renamed { from, with_tracks }),
             accounts: &self.accounts,
             identities: &self.identities,
             exclude_names: &self.exclude_names,
@@ -461,13 +467,210 @@ fn the_suggested_id_is_always_accepted() {
     let mut saved = widened.saved.clone();
     saved.put(&id("a"), "a", &repo("me/y"), now());
     assert_eq!(saved.catalog(&[]).projects()[0].repos, [repo("me/y")]);
+    // 書き方は、外した件より DB のものを先に見る。
+    let respelled = world(item("a", "me/x", removed()), &["Me/X"]);
+    assert_eq!(respelled.place("a", "me/x"), resumes("Me/X"));
+    // 起動した直後で DB がまだ前のリポジトリでも、設定のファイルが使っている ID は案内しない。
+    let reused = World {
+        config: vec![config("a", &["me/z"])],
+        saved: Saved::default(),
+        ..world(item("a", "me/x", removed()), &["me/x"])
+    };
+    assert!(!suggests(&reused, "me/x"));
     // 外していない件が設定のファイルに負けているときは、その ID を案内しない。
     let hidden = World {
         config: vec![config("c", &["me/x"])],
         ..world(item("a", "me/x", json!({})), &["me/x", "me/y"])
     };
     assert!(!suggests(&hidden, "me/y"));
-    assert!(hidden.refused("a", "me/y").1.contains("先にその企画を外す"));
+    let (_, message) = hidden.refused("a", "me/y");
+    assert!(message.contains("先にその企画を外す"), "{message}");
+    // 外しても続きにならないなら、外すようには案内しない。
+    let elsewhere = World {
+        with_tracks: vec![],
+        ..hidden
+    };
+    let (_, message) = elsewhere.refused("a", "me/q");
+    assert!(message.contains("別の ID にする"), "{message}");
+}
+
+/// 大文字と小文字だけが違う ID が2つ残っていれば、丸ごと同じほうの続きになる。
+#[test]
+fn the_exact_id_is_looked_up_first() {
+    let world = World {
+        stored: vec![stored("a", &["me/y"]), stored("A", &["Me/X"])],
+        ..World::default()
+    };
+    assert_eq!(world.place("A", "me/x"), resumes("Me/X"));
+    assert_eq!(world.place("a", "me/y"), resumes("me/y"));
+}
+
+/// GitHub で名前が変わったリポジトリは、前の名前で持つ企画があれば、別の企画として足せない。
+#[test]
+fn a_renamed_repository_is_still_held_under_its_old_name() {
+    // me/old は、今は me/new。
+    let renamed = |with_tracks: Vec<ProjectId>| Some((repo("me/old"), with_tracks));
+    let free = World {
+        renamed: renamed(vec![]),
+        ..World::default()
+    };
+    assert_eq!(free.place("new", "me/new"), Ok(Place::New));
+
+    let in_config = World {
+        config: vec![config("p", &["me/old"])],
+        ..free
+    };
+    let (_, message) = in_config.refused("new", "me/new");
+    assert!(
+        message.contains("設定のファイルの企画「p」にある"),
+        "{message}"
+    );
+    assert!(message.contains("me/new に名前が変わっている"), "{message}");
+    let added = World {
+        saved: saved(vec![item("app", "me/old", json!({}))]),
+        renamed: renamed(vec![]),
+        ..World::default()
+    };
+    let (_, message) = added.refused("new", "me/new");
+    assert!(message.contains("企画「app」にある"), "{message}");
+    assert_eq!(added.place("app", "me/new"), Ok(Place::Already));
+
+    // Track の残る企画は、前の名前のまま続ける。
+    let left = World {
+        stored: vec![stored("former", &["me/old"])],
+        renamed: renamed(vec![id("former")]),
+        ..World::default()
+    };
+    assert_eq!(left.place("former", "me/new"), resumes("me/old"));
+    let refusal = left.place("new", "me/new").unwrap_err();
+    assert_eq!(refusal.former, Some(id("former")));
+    let suggested = suggest(&repo("me/new"), &left.around()).unwrap();
+    assert_eq!(suggested, (id("former"), true));
+    // 今の名前を別の企画が持っていれば、前の名前でも続けられない。
+    let both = World {
+        config: vec![config("p", &["me/new"])],
+        ..left
+    };
+    assert!(
+        both.refused("former", "me/new")
+            .1
+            .contains("企画「p」にある")
+    );
+    // 続けられない ID は、案内もおすすめもしない。
+    let refusal = both.place("new", "me/new").unwrap_err();
+    assert!(refusal.message.contains("企画「p」にある"), "{refusal:?}");
+    let refusal = suggest(&repo("me/new"), &both.around()).unwrap_err();
+    assert!(refusal.message.contains("企画「p」にある"), "{refusal:?}");
+    // 今の名前で残っている記録があれば、そちらの続きにする。
+    let moved = World {
+        stored: vec![stored("former", &["me/old", "me/new"])],
+        config: vec![],
+        ..both
+    };
+    assert_eq!(moved.place("former", "me/new"), resumes("me/new"));
+    // 今の名前の Track がほかの企画に残っていれば、前の名前を持つだけの企画では続けない。
+    let elsewhere = World {
+        stored: vec![stored("a", &["me/old"]), stored("b", &["me/new"])],
+        renamed: renamed(vec![]),
+        with_tracks: vec![id("b")],
+        ..World::default()
+    };
+    let refusal = elsewhere.place("a", "me/new").unwrap_err();
+    assert_eq!(refusal.former, Some(id("b")));
+    // Track の残る ID を設定のファイルが使っていれば、ID でなく、直し方を返す。
+    let used = World {
+        config: vec![config("app", &["me/z"])],
+        with_tracks: vec![id("app")],
+        ..World::default()
+    };
+    let refusal = suggest(&repo("me/app"), &used.around()).unwrap_err();
+    assert!(
+        refusal.message.contains("設定のファイルに ID「app」で"),
+        "{refusal:?}"
+    );
+    // 2つの名前の Track が別々の企画に残っていれば、どちらの ID も案内しない。
+    let split = World {
+        stored: vec![stored("a", &["me/old"]), stored("b", &["me/new"])],
+        renamed: renamed(vec![id("a")]),
+        with_tracks: vec![id("b")],
+        ..World::default()
+    };
+    for name in ["a", "b", "c"] {
+        let refusal = split.place(name, "me/new").unwrap_err();
+        assert_eq!(refusal.former, None, "{name}");
+        assert!(
+            refusal.message.contains("別々の企画「a」「b」"),
+            "{refusal:?}"
+        );
+    }
+    assert!(suggest(&repo("me/new"), &split.around()).is_err());
+    // 両方を持つ企画があれば、それだけを案内する。
+    let shared = World {
+        stored: vec![stored("a", &["me/old"]), stored("b", &["me/new", "me/old"])],
+        renamed: renamed(vec![id("a"), id("b")]),
+        ..split
+    };
+    let refusal = shared.place("a", "me/new").unwrap_err();
+    assert_eq!(refusal.former, Some(id("b")));
+    assert_eq!(shared.place("b", "me/new"), resumes("me/new"));
+}
+
+#[test]
+fn the_suggestion_can_be_added_as_it_is() {
+    let suggested = |world: &World, target: &str| {
+        let (id, resumes) =
+            suggest(&repo(target), &world.around()).map_err(|refusal| refusal.message)?;
+        let placed = place(&id, "名前", &repo(target), &world.around()).unwrap();
+        assert_eq!(matches!(placed, Place::Resume(_)), resumes, "{id}");
+        assert_ne!(placed, Place::Already);
+        Ok::<_, String>((id.0, resumes))
+    };
+    let plain = |id: &str| Ok((id.to_string(), false));
+    let empty = World::default();
+    assert_eq!(suggested(&empty, "me/My_App.rs"), plain("my-app-rs"));
+    assert_eq!(suggested(&empty, "me/_._"), plain("project"));
+    let long = suggested(&empty, &format!("me/{}", "x".repeat(100)));
+    assert_eq!(long, plain(&"x".repeat(63)));
+
+    // 使われていれば、owner を付け、それでもだめなら番号を付ける。
+    let mut busy = World {
+        config: vec![config("app", &["me/z"])],
+        ..World::default()
+    };
+    assert_eq!(suggested(&busy, "you/app"), plain("you-app"));
+    busy.saved = saved(vec![item("you-app", "me/w", json!({}))]);
+    assert_eq!(suggested(&busy, "you/app"), plain("app-2"));
+
+    // 前の企画の続きは、前の ID にする。
+    let former = World {
+        stored: vec![stored("Old_App", &["me/app"])],
+        with_tracks: vec![id("Old_App")],
+        ..World::default()
+    };
+    let resumed = Ok(("Old_App".to_string(), true));
+    assert_eq!(suggested(&former, "me/app"), resumed);
+    let removed = World {
+        saved: saved(vec![item("Old_App", "me/app", removed())]),
+        ..World::default()
+    };
+    assert_eq!(suggested(&removed, "me/app"), resumed);
+
+    // Track がなくても、書類と会話の残る前の ID を使う。
+    let trackless = World {
+        with_tracks: vec![],
+        ..former
+    };
+    assert_eq!(suggested(&trackless, "me/app"), resumed);
+
+    let named = |name: &str| suggest_name(name, &id("app"));
+    assert_eq!(named(&"名".repeat(100)), "名".repeat(80));
+    assert_eq!(named(" My\nApp "), "MyApp");
+    assert_eq!(named("\n"), "app");
+
+    // ほかの企画が持つリポジトリは、どの ID でも足せない。
+    for target in ["me/z", "me/w"] {
+        assert!(suggested(&busy, target).unwrap_err().contains("にある"));
+    }
 }
 
 #[test]

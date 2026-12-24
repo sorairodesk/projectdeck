@@ -39,6 +39,8 @@ pub struct Script {
     pub cwd: Option<Value>,
     /// `turn/interrupt` を受けたら `turn/completed (interrupted)` を返す。
     pub ack_interrupt: bool,
+    /// `list` が返す、裏の端末の item の ID。
+    pub terminals: Vec<String>,
     /// `turn/start` に、応答も開始も返さない。
     pub silent_start: bool,
     /// 設定の読み返しの応答を書き換える（呼び方、何回目か（0から）、応答）。
@@ -76,6 +78,7 @@ impl Default for Script {
             reviewer: Some("user".into()),
             cwd: None,
             ack_interrupt: false,
+            terminals: Vec::new(),
             silent_start: false,
             settings: Arc::new(|_, _, _| {}),
         }
@@ -204,6 +207,14 @@ impl World {
                 let mut result = settings_result(method, &self.cwd).unwrap();
                 (script.settings)(method, self.count_method(method) - 1, &mut result);
                 self.push_json(json!({ "id": id, "result": result }));
+            }
+            Some("thread/backgroundTerminals/clean") => {
+                self.push_json(json!({ "id": id, "result": {} }));
+            }
+            Some("thread/backgroundTerminals/list") => {
+                let data = script.terminals.iter().map(|id| json!({ "itemId": id }));
+                let data: Vec<Value> = data.collect();
+                self.push_json(json!({ "id": id, "result": { "data": data, "nextCursor": null } }));
             }
             Some("turn/interrupt") if script.ack_interrupt => {
                 let turn = &frame["params"]["turnId"];

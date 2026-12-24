@@ -36,8 +36,10 @@ use crate::{
 
 mod binary;
 mod launch_inputs;
+mod leftover;
 mod readback;
 
+use leftover::Leftover;
 use readback::SettingsRead;
 
 pub use binary::{BinaryIdentity, BinaryRefusal, VerifiedBinary, inspect_binary};
@@ -456,6 +458,9 @@ enum Call {
     Thread,
     TurnStart,
     Interrupt,
+    /// 残ったコマンドを止める・確かめる（[`leftover`]）。
+    Clean,
+    Terminals,
 }
 
 /// 応答を待っている `turn/start`。いつも1つまで（応答が来るまで、次の発言を始めない）。
@@ -484,8 +489,12 @@ impl Attempt {
 struct Stop {
     serial: u64,
     what: StopOf,
-    /// `turn/interrupt` を出した。
+    /// `turn/interrupt`（コマンドなら `clean`）を出した。
     sent: bool,
+    /// 利用者が頼んだ。残ったコマンドを、前のターンのものも含めて全部止める。
+    user: bool,
+    /// Deck が止めて、もう終わったターン。このターンのコマンドだけを止める。
+    turns: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -493,6 +502,8 @@ enum StopOf {
     /// 応答を待っている `turn/start`。どのターンかは、まだ分からない。
     Attempt,
     Turn(ProviderTurnId),
+    /// ターンが終わった後に残ったコマンド。
+    Commands,
 }
 
 #[derive(Debug)]
@@ -533,6 +544,7 @@ struct CodexSession {
     turn_items: HashSet<String>,
     /// 止めている途中のターン。どれかが残る間は、新規入力もキュー済みターンも起動しない。
     stops: Vec<Stop>,
+    left: Leftover,
     next_stop: u64,
     /// 今のターンの `turn/started` を反映した。応答の ID で今のターンにしただけでは立てない。
     turn_started: bool,
@@ -625,6 +637,7 @@ impl CodexSession {
             completed_turns: Vec::new(),
             turn_items: HashSet::new(),
             stops: Vec::new(),
+            left: Leftover::default(),
             next_stop: 0,
             turn_started: false,
             tickets: HashMap::new(),
@@ -711,7 +724,7 @@ impl CodexSession {
         }
         self.session.state = if self.bindings.pending_len() > 0 {
             SessionState::WaitingPermission
-        } else if self.turn_open() {
+        } else if self.turn_open() || self.cleaning() {
             SessionState::Working
         } else {
             SessionState::Idle
@@ -873,7 +886,8 @@ impl CodexSession {
                         self.name_stop(&turn.0);
                         self.send_stops(out);
                     }
-                    self.stops.retain(|stop| stop.what != StopOf::Attempt);
+                    self.finish_stop(&StopOf::Attempt, None);
+                    self.clean_up(now, out);
                     // 開始できなかったターンは、失敗として閉じる（結果不明の再送はしない）。
                     if let Some(turn) = self.deck_turn.take() {
                         out.events.push(finished(
@@ -900,6 +914,8 @@ impl CodexSession {
                 }
             }
             Call::Interrupt => {}
+            Call::Clean => self.cleaned(!failed, now, out),
+            Call::Terminals => self.listed(result.filter(|_| !failed), now, out),
         }
     }
 
@@ -980,7 +996,8 @@ impl CodexSession {
                         self.completed_turns.remove(0);
                     }
                     let over = StopOf::Turn(ProviderTurnId(completed.to_string()));
-                    self.stops.retain(|stop| stop.what != over);
+                    self.finish_stop(&over, Some(completed));
+                    self.clean_up(now, out);
                     // どの発言のターンかは、応答の ID で分かる。
                     if let Some(attempt) = &mut self.starting {
                         attempt
@@ -1017,6 +1034,11 @@ impl CodexSession {
                 {
                     self.update_file_item(id, item.get("changes"), now, out);
                 }
+                if item.get("type").and_then(Value::as_str) == Some("commandExecution")
+                    && let Some(id) = item.get("id").and_then(Value::as_str)
+                {
+                    self.command_started(id, params);
+                }
             }
             // パッチの更新：旧承認を失効し、最新のパッチで出し直す。別スレッドの通知は読まない。
             "item/fileChange/patchUpdated" => {
@@ -1028,6 +1050,10 @@ impl CodexSession {
             }
             "item/completed" => {
                 let item = &params["item"];
+                // ターンの後に終わることもあるので、今のターンの item かは見ない。
+                if origin != Origin::Other && self.command_ended(item.get("id")) {
+                    return self.clean_up(now, out);
+                }
                 if !self.reads_item(origin, item.get("id")) {
                     return;
                 }
@@ -1103,7 +1129,8 @@ impl CodexSession {
         }
         if let Some((_, status)) = attempt.ended.iter().find(|(id, _)| id == turn) {
             // 応答より先に終わった。受け付けられたことだけが分かる。
-            self.stops.retain(|stop| stop.what != StopOf::Attempt);
+            self.finish_stop(&StopOf::Attempt, Some(turn));
+            self.clean_up(now, out);
             if self.deck_turn.is_some() && self.current_turn.is_none() {
                 return self.end_turn(status, now, out);
             }
@@ -1293,7 +1320,7 @@ impl CodexSession {
             // 持たないので、JSON-RPC のエラーで断り、許可の代わりに今のターンを止める。
             self.unsupported = self.unsupported.saturating_add(1);
             out.replies.push(rpc_error(&rpc, "unsupported request"));
-            self.request_interrupt(out);
+            self.request_interrupt(false, out);
             return;
         };
         if self.stage != Stage::Ready
@@ -1436,10 +1463,23 @@ impl CodexSession {
                 let network = params
                     .get("networkApprovalContext")
                     .is_some_and(|v| !v.is_null());
-                let ok =
-                    !command.is_empty() && !cwd.is_empty() && !network && inside(&self.cwd, cwd);
+                // sandbox の追加の権限。カードに出していないので、許可できない。
+                let extra = params.get("additionalPermissions");
+                let extra = extra.filter(|v| !v.is_null()).map(Value::to_string);
+                let ok = !command.is_empty()
+                    && !cwd.is_empty()
+                    && !network
+                    && extra.is_none()
+                    && inside(&self.cwd, cwd);
+                let extra = extra.unwrap_or_default();
                 (
-                    fingerprint(&["command", command, cwd, if network { "net" } else { "" }]),
+                    fingerprint(&[
+                        "command",
+                        command,
+                        cwd,
+                        if network { "net" } else { "" },
+                        &extra,
+                    ]),
                     ok,
                     decisions,
                     format!("{command}\n(cwd: {cwd})"),
@@ -1512,7 +1552,7 @@ impl CodexSession {
                 }
             }
             if written {
-                self.request_interrupt(out);
+                self.request_interrupt(false, out);
             }
         }
         for request_id in self.bindings.pending_for_item(item) {
@@ -1566,20 +1606,21 @@ impl CodexSession {
     /// 今のターンを止める。`turn/interrupt` を出すのは、ここから始まる道だけ。印を付けるのと、まだ書いていない許可の
     /// 失効を、同じロックの中で行うので、「止める」を受け付けた後に、そのターンの許可が書かれることはない（#90 設計
     /// v2.9l 2.6 の I13）。止めるものがないか、もう止めていれば、何もしない。
-    fn request_interrupt(&mut self, out: &mut SessionOutput) {
+    fn request_interrupt(&mut self, user: bool, out: &mut SessionOutput) {
         let what = match &self.current_turn {
             Some(turn) => StopOf::Turn(turn.clone()),
             None if self.starting.as_ref().is_some_and(|start| !start.over()) => StopOf::Attempt,
             None => return,
         };
-        self.mark_stop(what, out);
+        self.mark_stop(what, user, out);
         self.send_stops(out);
     }
 
     /// 印を付ける。1回の操作で付ける印は、同じ番号にする（見張りは1つ）。
-    fn mark_stop(&mut self, what: StopOf, out: &mut SessionOutput) {
+    fn mark_stop(&mut self, what: StopOf, user: bool, out: &mut SessionOutput) {
         self.revoke_allows();
-        if self.stops.iter().any(|stop| stop.what == what) {
+        if let Some(stop) = self.stops.iter_mut().find(|stop| stop.what == what) {
+            stop.user |= user;
             return;
         }
         let serial = *out.stop_started.get_or_insert_with(|| {
@@ -1590,6 +1631,8 @@ impl CodexSession {
             serial,
             what,
             sent: false,
+            user,
+            turns: Vec::new(),
         });
     }
 
@@ -1601,13 +1644,20 @@ impl CodexSession {
         };
         let mut stop = self.stops.remove(at);
         stop.what = StopOf::Turn(ProviderTurnId(turn.to_string()));
-        // そのターンをもう止めていれば、1つにまとめる。期限は、先に頼んだほうのまま。
-        if let Some(same) = self.stops.iter_mut().find(|same| same.what == stop.what) {
-            same.serial = same.serial.min(stop.serial);
-        } else {
-            self.stops.push(stop);
-        }
+        self.merge_stop(stop);
         self.revoke_allows();
+    }
+
+    /// 印を足す。同じ相手をもう止めていれば、1つにまとめる。期限は、先に頼んだほうのまま。
+    fn merge_stop(&mut self, stop: Stop) {
+        let Some(same) = self.stops.iter_mut().find(|same| same.what == stop.what) else {
+            return self.stops.push(stop);
+        };
+        same.serial = same.serial.min(stop.serial);
+        same.user |= stop.user;
+        same.turns.extend(stop.turns);
+        // 後から増えたコマンドのために、`clean` はもう1回出す。
+        same.sent &= stop.what != StopOf::Commands;
     }
 
     fn is_stopped(&self, turn: &ProviderTurnId) -> bool {
@@ -1910,7 +1960,11 @@ impl ExecutorSession for CodexSession {
         let frame = self.call(
             Call::Initialize,
             "initialize",
-            json!({ "clientInfo": { "name": "project-deck", "title": "ProjectDeck", "version": "1" } }),
+            json!({
+                "clientInfo": { "name": "project-deck", "title": "ProjectDeck", "version": "1" },
+                // 残ったコマンドを止める口に要る。
+                "capabilities": { "experimentalApi": true },
+            }),
         );
         out.replies.push(frame);
         self.refresh(now, &mut out);
@@ -1971,13 +2025,16 @@ impl ExecutorSession for CodexSession {
             return Err(AgentError::Exited { code });
         }
         let mut out = SessionOutput::default();
-        self.request_interrupt(&mut out);
+        self.request_interrupt(true, &mut out);
         // 今のターンが、応答待ちの発言のものとは限らない間は、その発言も止める。
         let now_running = self.current_turn.as_ref().map(|turn| &turn.0);
         let apart = |start: &Attempt| !start.over() && start.started.as_ref() != now_running;
         if self.starting.as_ref().is_some_and(apart) {
-            self.mark_stop(StopOf::Attempt, &mut out);
+            self.mark_stop(StopOf::Attempt, true, &mut out);
         }
+        // もう止めている途中のものも、利用者が頼んだことにする。
+        self.stops.iter_mut().for_each(|stop| stop.user = true);
+        self.stop_commands(now, &mut out);
         self.refresh(now, &mut out);
         Ok(out)
     }
@@ -1994,7 +2051,7 @@ impl ExecutorSession for CodexSession {
         }
         let mut out = SessionOutput::default();
         if self.is_current_target(target) || self.is_starting(target) {
-            self.request_interrupt(&mut out);
+            self.request_interrupt(false, &mut out);
             self.refresh(now, &mut out);
         }
         Ok(out)
@@ -2004,13 +2061,24 @@ impl ExecutorSession for CodexSession {
         let same =
             target.generation == self.bindings.generation() && target.session_id == self.session.id;
         let turn = target.turn_id.as_ref();
-        (same && turn.is_some_and(|turn| self.is_stopped(turn)))
+        let over = |turn: &ProviderTurnId| self.completed_turns.contains(&turn.0);
+        (same && turn.is_some_and(|turn| self.is_stopped(turn) || (self.cleaning() && over(turn))))
             || (self.is_starting(target)
                 && self.stops.iter().any(|stop| stop.what == StopOf::Attempt))
     }
 
     fn stop_open(&self, serial: u64) -> bool {
         self.stops.iter().any(|stop| stop.serial == serial)
+    }
+
+    fn recheck_stop(&mut self, serial: u64) -> SessionOutput {
+        let mut out = SessionOutput::default();
+        self.recheck_commands(serial, &mut out);
+        out
+    }
+
+    fn background_tasks(&self) -> usize {
+        self.left_commands()
     }
 
     fn line(&mut self, line: &str, now: Timestamp) -> SessionOutput {
@@ -2051,6 +2119,7 @@ impl ExecutorSession for CodexSession {
         }
         self.exited = Some(code);
         self.stops.clear();
+        self.forget_commands();
         // 終わっていないターンは、結果を未確認として閉じる。保留の承認は全て失効させる。
         self.starting = None;
         if let Some(turn) = self.deck_turn.take() {
