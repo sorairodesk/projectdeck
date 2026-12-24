@@ -18,10 +18,12 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::command::{SystemRunner, http_status, stderr_excerpt, write_failure};
-use crate::{AccountRunner, CommandRunner, Fetched, GhAccounts, SourceError, WorkSource};
+use crate::{
+    AccountRunner, CommandRunner, Fetched, GhAccounts, ProjectCatalog, SourceError, WorkSource,
+};
 
 /// 1回の一覧で取る件数の上限。届いたら一部しか取れていないので、失敗にする。
-const LIST_LIMIT: usize = 1000;
+pub(crate) const LIST_LIMIT: usize = 1000;
 
 /// `gh` が認証を求めるときの終了コード。
 const GH_EXIT_AUTH: i32 = 4;
@@ -691,7 +693,7 @@ pub(crate) fn gh_unauthorized(output: &crate::CommandOutput) -> bool {
 }
 
 /// `gh` の応答を読む。終わりのコードが失敗なら、アカウントの問題かどうかを見分けて失敗にする。
-fn gh_output_json<T: DeserializeOwned>(
+pub(crate) fn gh_output_json<T: DeserializeOwned>(
     output: crate::CommandOutput,
     args: &[&str],
 ) -> Result<T, SourceError> {
@@ -713,7 +715,7 @@ fn gh_output_json<T: DeserializeOwned>(
 /// `gh` を使う [`WorkSource`]。
 #[derive(Debug, Clone)]
 pub struct GitHubSource<R = SystemRunner> {
-    projects: Vec<ProjectConfig>,
+    catalog: ProjectCatalog,
     runner: R,
     /// owner ごとの `gh` のアカウント。
     accounts: GhAccounts,
@@ -724,15 +726,15 @@ pub struct GitHubSource<R = SystemRunner> {
 }
 
 impl GitHubSource {
-    pub fn new(projects: Vec<ProjectConfig>) -> Self {
-        Self::with_runner(projects, SystemRunner::reads())
+    pub fn new(catalog: impl Into<ProjectCatalog>) -> Self {
+        Self::with_runner(catalog, SystemRunner::reads())
     }
 }
 
 impl<R: CommandRunner> GitHubSource<R> {
-    pub fn with_runner(projects: Vec<ProjectConfig>, runner: R) -> Self {
+    pub fn with_runner(catalog: impl Into<ProjectCatalog>, runner: R) -> Self {
         Self {
-            projects,
+            catalog: catalog.into(),
             runner,
             accounts: GhAccounts::default(),
             boards: SharedBoards::default(),
@@ -1096,8 +1098,9 @@ fn complete(count: usize, args: &[&str]) -> Result<(), SourceError> {
 
 impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     fn fetch_projects(&self) -> Result<Fetched<ProjectSummary>, SourceError> {
-        let items = self
-            .projects
+        let catalog = self.catalog.snapshot();
+        let items = catalog
+            .projects()
             .iter()
             .map(|project| ProjectSummary {
                 id: project.id.clone(),
@@ -1132,7 +1135,9 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     /// - Issue の一覧か PR の一覧が取れないリポジトリは、取らない。
     /// - 列などが読めない Issue は、その Issue だけを除く。
     fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError> {
-        let checks = rate_limit_failures(&self.runner, &self.accounts, &self.projects, false);
+        let catalog = self.catalog.snapshot();
+        let projects = catalog.projects();
+        let checks = rate_limit_failures(&self.runner, &self.accounts, projects, false);
         let limited = checks.failures;
         let viewers = checks.viewers;
         if let Ok(mut known) = self.viewers.lock() {
@@ -1143,7 +1148,7 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
             problems.push(error.clone());
         }
         let mut items = Vec::new();
-        for project in &self.projects {
+        for project in projects {
             let skipped = project_owners(std::slice::from_ref(project)).any(|owner| {
                 limited
                     .iter()
@@ -1193,8 +1198,9 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     ///
     /// 差分は GitHub が返す全文を入れる。`detail=summary` で落とすのは呼ぶ側。
     fn fetch_work_detail(&self, work: &WorkRef) -> Result<WorkDetail, SourceError> {
-        let project = self
-            .projects
+        let catalog = self.catalog.snapshot();
+        let project = catalog
+            .projects()
             .iter()
             .find(|project| project.id == work.project && project.repos.contains(&work.repo))
             .ok_or_else(|| {
