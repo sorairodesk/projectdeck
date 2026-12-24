@@ -34,6 +34,8 @@ pub(super) mod reason {
         "利用枠が切れて止まり、次のアカウントの新しい会話で続けるので、そのままにした";
     pub(crate) const LIMIT_WAITS: &str =
         "利用枠が切れて止まり、枠が戻ったら同じ会話で続けるので、そのままにした";
+    pub(crate) const MESSAGE_HANDED: &str =
+        "手すきで止まったが、起動のあとに発言が渡って続いているので、知らせていない";
     pub(crate) const WORK_FINISHED: &str = "Track が Done かしまわれているので、そのままにした";
     pub(crate) const USER_MOVED: &str = "ターンの途中で止まったが、続きを頼む前に利用者が発言したか、閉じたか、同じ作業を新しく始めたので、頼んでいない";
     pub(crate) const ASKED: &str =

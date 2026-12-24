@@ -70,10 +70,12 @@ pub(crate) enum Quiet {
     LimitMoved,
     /// 利用枠が切れて止まり、枠が戻ったら Deck が同じ会話で続ける作業（`limit_resume.rs`）。
     LimitWaits,
+    /// 枠切れの続きをやめたあとで、CLI が自分で始めたターンがまた枠切れなどで失敗した作業。
+    LimitDeclined,
 }
 
 impl Quiet {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::TurnAwaitingPr,
         Self::Attention,
         Self::Resumed,
@@ -82,6 +84,7 @@ impl Quiet {
         Self::Stopped,
         Self::LimitMoved,
         Self::LimitWaits,
+        Self::LimitDeclined,
     ];
 
     fn label(self) -> &'static str {
@@ -97,6 +100,9 @@ impl Quiet {
             }
             Self::LimitWaits => {
                 "利用枠が切れて止まった作業（deck_state の waiting_for_usage_limit が付いている間は、枠が戻ったら Deck が同じ会話で続けるので、始め直さない）"
+            }
+            Self::LimitDeclined => {
+                "利用枠が切れて止まり、続けないと決めてある作業の、ターンの失敗（利用者に聞かずに続きを頼まない）"
             }
         }
     }
@@ -959,9 +965,13 @@ impl Service {
         });
         // 権限の確認を待っていた作業は、利用者が再開の判断待ちで決める（`restart_permission.rs`）。dot には
         // 止まったことだけ知らせ、続きは頼まない（利用者が「このままにする」を選んでも動かさないように）。
+        // 枠切れの続きをやめた作業は、利用者がやめたか、続けないことをもう bot に知らせてある。止まったと知らせ直すと、
+        // bot が始め直す（#1718）。
         let idle = pick(&|s| {
             s.role == Some(SessionRole::Work)
                 && !asks(&s.id)
+                && !self.is_known_declined(&s.id)
+                && !self.limit_left(&s.id)
                 && matches!(
                     s.state,
                     SessionState::Working
@@ -1020,6 +1030,23 @@ impl Service {
                     lock(&self.dot_workers).count_quiet(dot, Quiet::LimitWaits);
                 }
                 self.record_restart_handling(&session, RestartAction::Left, reason::LIMIT_WAITS);
+                continue;
+            }
+            // 発言が起動のあとに渡って続いている会話を、「続きは始まらない」と知らせない（#1718）。
+            let handed = || {
+                runtime.live_sessions().contains(&session)
+                    || runtime.parked_sessions().contains(&session)
+            };
+            if idle && handed() {
+                if let Some(dot) = &dot {
+                    lock(&self.dot_workers).count_quiet(dot, Quiet::Resumed);
+                }
+                self.record_restart_handling(&session, RestartAction::Left, reason::MESSAGE_HANDED);
+                continue;
+            }
+            // 止まる前にためた発言がまだ残っている。渡ったかを、次の回に見直す。
+            if idle && self.kept_message_waits(&session) {
+                lock(&self.dot_workers).record_interrupted(vec![], vec![session]);
                 continue;
             }
             let Some(dot) = dot else {
@@ -1224,6 +1251,8 @@ impl Service {
                 None
             } else if lock(&self.start_queue).moving(session) {
                 Some(Quiet::LimitMoved)
+            } else if self.is_known_declined(session) {
+                Some(Quiet::LimitDeclined)
             } else {
                 self.limit_waits(session).then_some(Quiet::LimitWaits)
             };
