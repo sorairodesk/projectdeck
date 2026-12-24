@@ -79,7 +79,8 @@ pub struct ScheduleForm {
     /// 空なら確かめずに、毎回 Track を作る。
     pub command: String,
     pub timeout: String,
-    wake_bot: bool,
+    /// 作ったあと、bot に下調べを頼む。
+    pub wake_bot: bool,
 }
 
 impl Default for ScheduleForm {
@@ -263,6 +264,9 @@ pub fn run_text(run: &ScheduleRun, ended: impl FnOnce() -> String) -> String {
     if run.merged > 1 {
         extra.push(format!("{} 回分をまとめた", run.merged));
     }
+    if run.asked_bot {
+        extra.push("bot に下調べを頼んだ".into());
+    }
     if let Some(secs) = run.check_secs {
         extra.push(format!("確かめに {secs} 秒"));
     }
@@ -314,7 +318,7 @@ mod tests {
             }),
             has_check: true,
             check_changed_at: None,
-            wake_bot: false,
+            wake_bot: true,
             next: None,
             waiting: None,
             running: false,
@@ -363,6 +367,7 @@ mod tests {
             assert_eq!((request.generation, request.enabled), (Some(3), false));
             assert_eq!((request.repo, request.check), (now.repo, now.check));
             assert_eq!((request.title, request.body), (now.title, now.body));
+            assert!(request.wake_bot);
         }
         // 出来事で動く予定は、この画面では直せない。
         assert_eq!(
@@ -432,13 +437,15 @@ mod tests {
             note: None,
             track: None,
             check_secs: None,
+            asked_bot: false,
         };
         let text = |run: &ScheduleRun| run_text(run, || "終わり".into());
         assert_eq!(text(&run), "12/28（月）09:00：Track を作った");
         (run.merged, run.check_secs, run.slot) = (3, Some(2), None);
+        run.asked_bot = true;
         assert_eq!(
             text(&run),
-            "終わり：Track を作った（3 回分をまとめた、確かめに 2 秒）"
+            "終わり：Track を作った（3 回分をまとめた、bot に下調べを頼んだ、確かめに 2 秒）"
         );
     }
 }

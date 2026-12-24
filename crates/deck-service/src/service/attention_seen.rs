@@ -9,7 +9,7 @@
 //!   までの秒数を数えて残し、見た時刻の覚えは消す。権限の確認・期限で閉じたもの・失効したもの・Deck が
 //!   設定かおやすみモードで答えたもの・答えのないまま閉じたもの・見る前に答えたものは数えない（[`decided_by_person`]。週の
 //!   振り返りの「決めた判断」のうち、利用者が答えたものと同じ）。数えたものは `GET /v2/time-use` の `decisions` に、
-//!   答えた時刻で期間に入るものを出す。見た記録のない判断は「分からない」として `decisions_unknown` に
+//!   答えた時刻で期間に入るものを出す（どちらも、閉じた判断待ちの新しい方から2000件までを見る）。見た記録のない判断は「分からない」として `decisions_unknown` に
 //!   数だけ出す。開いていた長さは測らない。
 //! - **置き場：** bot の記憶のフォルダの `attention_seen.json`（知らせ直しの記録と同じ置き方）。DB の形は
 //!   変えない。数えた分は [`KEPT_DAYS`] 日より古いものと、[`KEPT`] 件を超えた古いものから消す。
@@ -323,7 +323,8 @@ impl Service {
             })
             .collect();
         // 前の版は、権限の確認なども数え、企画も今より分からないまま残した。読むときに今の数え方に直す。読む
-        // 件数から押し出された古い判断は、「決めた判断」にも出ないので、こちらでも数えない（#1456）。
+        // 件数から押し出された古い判断は、「決めた判断」にも出ないので、こちらでも数えない。企画も、残した
+        // ときのものではなく今の紐づけで決める（#1456）。
         let counts = |row: &Counted| {
             closed
                 .get(&row.attention)
@@ -333,7 +334,6 @@ impl Service {
             closed
                 .get(&row.attention)
                 .and_then(|(_, project)| project.clone())
-                .or_else(|| row.project.clone())
         };
         let log = lock(&self.attention_seen);
         let decisions: Vec<DecisionTime> = log
@@ -480,6 +480,32 @@ mod tests {
             assert_eq!((ids, unknown), (vec!["decision"], 0));
             assert_eq!(decisions[0].project.as_ref(), Some(&p));
         }
+    }
+
+    /// 企画は、数えたときに残したものではなく、今の紐づけで決める（#1456）。
+    #[test]
+    fn a_decision_follows_the_current_project_of_its_session() {
+        let home = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let mut old = item("a", AttentionKind::Decision);
+        old.session = Some(SessionId("s".into()));
+        let p = ProjectId("p".into());
+        let row = Counted {
+            project: Some(p.clone()),
+            ..counted(&old)
+        };
+        lock(&service.attention_seen).file.counted.push(row);
+        let state = {
+            let mut inner = lock(&service.inner);
+            let opened = vec![DeckEvent::AttentionOpened(old)];
+            inner.store.commit(at(0), opened).unwrap();
+            inner.store.state().unwrap()
+        };
+        let count = |project| {
+            let times = service.decision_times(&state, at(0), at(200), project);
+            times.unwrap().0.len()
+        };
+        assert_eq!((count(None), count(Some(&p))), (1, 0));
     }
 
     /// 読む件数から押し出された判断は「決めた判断」に出ないので、見た時刻を数えてあっても出さない（#1456）。

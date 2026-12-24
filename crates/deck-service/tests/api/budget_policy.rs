@@ -31,7 +31,7 @@ fn usage_line(time: &str, id: &str, input: u64) -> String {
 
 /// Claude Code の記録を書き、稼働状況から5時間の枠を読めるようにする。終わったブロックは 100 トークン、
 /// いまのブロックは 30 分で 1,000 トークン（見込みは上限の目安を大きく超える）。
-fn busy_five_hours(h: &Harness) {
+pub(crate) fn busy_five_hours(h: &Harness) {
     let projects = h.home.path().join("claude/projects");
     let folder = projects.join("work");
     std::fs::create_dir_all(&folder).unwrap();
@@ -51,7 +51,7 @@ fn busy_five_hours(h: &Harness) {
         .unwrap();
 }
 
-fn policy(h: &Harness, json: &str) {
+pub(crate) fn policy(h: &Harness, json: &str) {
     std::fs::write(h.home.path().join("budget-policy.json"), json).unwrap();
 }
 
