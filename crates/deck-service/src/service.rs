@@ -186,6 +186,7 @@ mod work_column;
 pub(crate) use work_column::{HeldWorkColumns, WorkColumns};
 mod work_prs;
 mod work_slots;
+mod worker_report;
 mod worktree_hooks;
 
 pub use pressure::PressureReply;
@@ -421,6 +422,8 @@ pub struct Service {
     run_outcomes: Mutex<run_outcomes::RunOutcomes>,
     /// 判断の控え（`decision_packs.rs`、#246）。`inner` を持ったまま取る。
     decision_packs: Mutex<decision_packs::DecisionPacks>,
+    /// 作業の終わりの報告（`worker_report.rs`、#1224）。持ったままほかのロックは取らない。
+    worker_reports: Mutex<worker_report::WorkerReports>,
     /// 検索の質の記録（`search_log.rs`、#218）。
     search_log: Mutex<search_log::SearchLog>,
     /// Idea と Track に付けた計測の契約（`measurement.rs`、#205）。
@@ -1018,6 +1021,9 @@ impl Service {
                 data_dir.join(run_outcomes::RUN_OUTCOMES_FILE),
                 &at_start,
                 started,
+            )),
+            worker_reports: Mutex::new(worker_report::WorkerReports::open(
+                data_dir.join(worker_report::WORKER_REPORTS_FILE),
             )),
             search_log: Mutex::new(search_log::SearchLog::open(
                 data_dir.join(search_log::SEARCH_LOG_FILE),

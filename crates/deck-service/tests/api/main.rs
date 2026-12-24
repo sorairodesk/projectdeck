@@ -75,3 +75,4 @@ mod vault;
 mod weekly_review;
 mod work_autonomy;
 mod work_column;
+mod worker_report;
