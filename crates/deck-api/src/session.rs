@@ -263,8 +263,8 @@ pub struct LaunchStamp {
     pub settings_hash: String,
     /// この設定で起動した時刻。
     pub at: Timestamp,
-    /// モデルを決めた層（#613）。新しく始める・fork・その起こし直し以外の起動（統括 dot・スレッドの
-    /// 会話）と、層を残す前の版の記録は持たない。この版が知らない層も持たない扱いにする。
+    /// モデルを決めた層（#613）。層を残す前の版の記録（統括 dot・スレッドの会話は #407 より前）は持たない。
+    /// この版が知らない層も持たない扱いにする。
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

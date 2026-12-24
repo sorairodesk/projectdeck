@@ -122,6 +122,29 @@ async function main() {
       await row.getByText(/^今は モデル sonnet（組み込みの既定）/).waitFor();
       assert.deepEqual(at.errors, []);
     },
+    async "開いている間にほかの画面で変わっていたら、上書きせずに知らせ、もう一度押すと保存できる"() {
+      const at = await open();
+      const { row, model, effort, save } = at.role("会話用");
+      await model.selectOption("haiku");
+      const other = await open();
+      const there = other.role("会話用");
+      await there.effort.selectOption("high");
+      await there.save.click();
+      await there.row.getByText("保存しました").waitFor();
+
+      await save.click();
+      await row.getByText(/ほかの画面で変わっていたので、まだ保存していません/).waitFor();
+      await row.getByText("今は モデル sonnet（組み込みの既定）・推論の強さ high").waitFor();
+      assert.equal(await model.inputValue(), "haiku", "選んだ値は残る");
+      await effort.selectOption("high");
+      await save.click();
+      await row.getByText("今は モデル haiku（画面で保存した値）・推論の強さ high").waitFor();
+      await model.selectOption("");
+      await effort.selectOption("");
+      await save.click();
+      await row.getByText("今は モデル sonnet（組み込みの既定）・推論の強さ Claude Code の既定").waitFor();
+      assert.deepEqual([...at.errors, ...other.errors], []);
+    },
     async "保存できなかったら、わけを出して、選んだ値を残す"() {
       const at = await open();
       const { row, model, save } = at.role("作業用");

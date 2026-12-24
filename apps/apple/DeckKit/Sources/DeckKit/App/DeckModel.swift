@@ -32,7 +32,7 @@ public final class DeckModel {
     public private(set) var threadPages: [ThreadId: ThreadPage] = [:]
     @ObservationIgnored private var thumbnailCache: [ReportId: Data] = [:]
     @ObservationIgnored private var threadPostThumbnailCache: [ThreadPostId: Data] = [:]
-    /// 役割ごとの既定。サービスの起動中は変わらない。
+    /// 役割ごとの既定。画面で保存すると変わるので、設定の画面を開いたときに読む。
     public private(set) var agentDefaults: AgentDefaults?
     /// 開発に使う端末と、その「開発に使える」の印。設定画面を開いたときに読む。
     public private(set) var devices: DeviceList?

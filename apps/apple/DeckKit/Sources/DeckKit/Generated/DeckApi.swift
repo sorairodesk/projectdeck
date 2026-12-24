@@ -5406,8 +5406,8 @@ public struct LaunchStamp: Codable, Sendable, Equatable, Hashable {
 	public let settings_hash: String
 	/// この設定で起動した時刻。
 	public let at: Date
-	/// モデルを決めた層（#613）。新しく始める・fork・その起こし直し以外の起動（統括 dot・スレッドの
-	/// 会話）と、層を残す前の版の記録は持たない。この版が知らない層も持たない扱いにする。
+	/// モデルを決めた層（#613）。層を残す前の版の記録（統括 dot・スレッドの会話は #407 より前）は持たない。
+	/// この版が知らない層も持たない扱いにする。
 	public let model_source: ModelSource?
 	/// 起動した実行役の CLI の版（`claude --version` の版、#671）。起動の前に読めたときだけ持つ。別の
 	/// 端末で動かすセッションと、読めなかった起動と、この欄を足す前の版の記録は持たない（そのときの版は

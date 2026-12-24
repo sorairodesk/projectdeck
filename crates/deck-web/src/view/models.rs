@@ -62,7 +62,7 @@ pub fn ModelsPage(shared: Shared) -> impl IntoView {
                         <section class="card" aria-label="役割ごとの既定">
                             <SectionTitle>"役割ごとの既定"</SectionTitle>
                             <p class="hint">
-                                "会話・Track・企画・ハーネスで決めていないときに使う値です。保存しても、動いている会話は変わりません。このあと起動する会話から使います（bot は、次に起こしたときから）。"
+                                "会話・Track・企画・ハーネスで決めていないときに使う値です（モデルと推論の強さは、別々に見ます）。保存しても、動いている会話は変わりません。このあと起動する会話から使います（bot は、次に起こしたときから）。"
                             </p>
                             {move || {
                                 roles.error.get().map(|error| {
@@ -275,18 +275,31 @@ fn RoleRow(
     let saved_note = RwSignal::new(false);
     let save = move |_| {
         let sent = shown.get_untracked();
+        let seen = saved.get_untracked();
         busy.set(true);
         error.set(None);
         saved_note.set(false);
         spawn_local(async move {
             let Choice { model, effort } = sent.clone();
-            match client::set_role_model(SetRoleModelRequest {
-                role,
-                model,
-                effort,
-            })
-            .await
-            {
+            // 開いている間にほかの画面で変わっていたら、上書きせずに知らせる。
+            let result = match client::fetch_role_models().await {
+                Ok(now) if models::role_choice(&now, role) != seen => {
+                    roles.data.try_set(Some(now));
+                    error.try_set(Some(models::ROLE_MOVED.into()));
+                    busy.try_set(false);
+                    return;
+                }
+                Ok(_) => {
+                    let request = SetRoleModelRequest {
+                        role,
+                        model,
+                        effort,
+                    };
+                    client::set_role_model(request).await
+                }
+                Err(e) => Err(e),
+            };
+            match result {
                 Ok(response) => {
                     roles.data.try_set(Some(response));
                     // 保存している間に選び直した値は、消さずに残す。

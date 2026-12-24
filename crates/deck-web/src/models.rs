@@ -4,7 +4,7 @@
 
 use deck_api::{
     AgentDefaults, AgentSession, BindingTarget, Effort, HarnessRef, HarnessesResponse, ProjectId,
-    RoleModel, RoleModelSource, SettingsTarget, StateSnapshot,
+    RoleModel, RoleModelSource, RoleModels, SessionRole, SettingsTarget, StateSnapshot,
 };
 
 use crate::chat::role_label;
@@ -97,6 +97,15 @@ pub fn role_saved(role: &RoleModel) -> Choice {
         effort: role.effort,
     }
 }
+
+/// 応答の中の、`role` の保存してある値。
+pub fn role_choice(models: &RoleModels, role: SessionRole) -> Choice {
+    let found = models.roles.iter().find(|r| r.role == role);
+    found.map(role_saved).unwrap_or_default()
+}
+
+/// 開いている間に、ほかの画面でその役割の既定が変わっていたとき。
+pub const ROLE_MOVED: &str = "ほかの画面で変わっていたので、まだ保存していません。今の値を確かめて、もう一度保存してください";
 
 /// 役割の今の既定と、そのモデルがどこで決まったか。
 pub fn role_line(role: &RoleModel) -> String {
@@ -345,7 +354,7 @@ mod tests {
     #[test]
     fn a_role_default_says_where_it_was_decided() {
         let built_in = RoleModel {
-            role: deck_api::SessionRole::Work,
+            role: SessionRole::Work,
             model: "sonnet".into(),
             source: RoleModelSource::BuiltIn,
             effort: None,

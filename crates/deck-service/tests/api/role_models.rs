@@ -118,6 +118,81 @@ async fn project_and_session_choices_come_before_the_saved_default() {
     assert_eq!(launched(&h).0.as_deref(), Some("claude-resolved-1"));
 }
 
+/// 元の会話のモデルが分からない fork は、今の既定で始める。
+#[tokio::test]
+async fn a_fork_of_an_unknown_model_uses_the_saved_default() {
+    let h = harness();
+    save(&h, SessionRole::Work, Some("opus"), Some(Effort::High));
+    let mut external = session("ext", SessionState::Idle);
+    external.role = Some(SessionRole::Work);
+    h.observe_external(vec![external]);
+    let forked = h.fork(&SessionId("ext".into()), "f1").await;
+    assert_eq!(launched(&h), chosen("opus", Some(Effort::High)));
+    assert_eq!(source(&forked.launches), SAVED);
+}
+
+/// Track のモデルは、画面で保存した既定より先。推論の強さは別に決まる。
+#[tokio::test]
+async fn the_track_model_comes_before_the_saved_default() {
+    let h = harness();
+    h.service.poll_works().unwrap();
+    save(&h, SessionRole::Work, Some("opus"), Some(Effort::High));
+    let request = new_track("保存の直し", vec![], "t1");
+    let track: Track = read(h.post("/v2/tracks", &request).await).await;
+    let change = UpdateTrackRequest {
+        model: Some("haiku".into()),
+        ..track_change("m1")
+    };
+    read::<Track>(h.post(&format!("/v2/tracks/{}", track.id), &change).await).await;
+    let request = StartSessionRequest {
+        target: BindingTarget::Track(track.id),
+        ..start_request(SessionRole::Work, "w1")
+    };
+    let started: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    assert_eq!(launched(&h), chosen("haiku", Some(Effort::High)));
+    assert_eq!(source(&started.launches), (Some(ModelSource::Track), false));
+}
+
+/// 起こし直しは、前の実行のモデルを続ける。モデルを知らせずに終わっていたら、今の既定にする。
+#[tokio::test]
+async fn a_revived_session_keeps_its_model_and_its_record() {
+    let h = harness();
+    let folder = tempfile::tempdir().unwrap();
+    save(&h, SessionRole::Work, Some("opus"), Some(Effort::High));
+    let id = h.start(SessionRole::Work, "w1").await.session.id;
+    save(&h, SessionRole::Work, Some("haiku"), Some(Effort::Low));
+    let ended = |model: Option<&str>, state| {
+        let mut kept = session(&id.0, state);
+        kept.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+        kept.role = Some(SessionRole::Work);
+        kept.cwd = Some(folder.path().display().to_string());
+        kept.model = model.map(Into::into);
+        kept.effort = Some(Effort::High);
+        DeckEvent::SessionUpdated(kept)
+    };
+    h.emit(vec![ended(Some("claude-opus-x"), SessionState::Idle)]);
+    h.service.shutdown();
+    h.emit(vec![ended(Some("claude-opus-x"), SessionState::Unknown)]);
+    let path = format!("/v2/sessions/{id}/messages");
+    read::<SendOutcome>(h.post(&path, &say("続き", "r1")).await).await;
+    assert_eq!(
+        last_launch(&h),
+        chosen("claude-opus-x", Some(Effort::High)),
+        "既定を変えても、前からの会話は変わらない"
+    );
+    let launches = || async {
+        let shown: SessionResponse = read(h.get(&format!("/v2/sessions/{id}")).await).await;
+        shown.launches
+    };
+    assert_eq!(source(&launches().await), SAVED, "印を引き継ぐ");
+
+    h.service.shutdown();
+    h.emit(vec![ended(None, SessionState::Unknown)]);
+    read::<SendOutcome>(h.post(&path, &say("続き", "r2")).await).await;
+    assert_eq!(last_launch(&h), chosen("haiku", Some(Effort::High)));
+    assert_eq!(source(&launches().await), SAVED);
+}
+
 #[tokio::test]
 async fn the_bot_and_thread_chats_use_the_saved_default() {
     let h = harness();
@@ -152,6 +227,14 @@ async fn the_bot_and_thread_chats_use_the_saved_default() {
     let detail: SessionResponse =
         read(h.get(&format!("/v2/sessions/{}", first.session)).await).await;
     assert_eq!(source(&detail.launches), SAVED);
+
+    // モデルを知らせずに終わったスレッドの会話は、起こし直すと今の既定になる。
+    save(&h, SessionRole::Chat, Some("opus"), None);
+    let close = format!("/v2/sessions/{}/close", first.session);
+    let request = Request::post(close).body(Body::empty()).unwrap();
+    read::<SessionResponse>(h.raw(request).await).await;
+    read::<ThreadSendOutcome>(h.post(&messages, &say("続き", "m2")).await).await;
+    assert_eq!(last_launch(&h).0.as_deref(), Some("opus"));
 }
 
 #[tokio::test]
