@@ -18,7 +18,7 @@
 //! （[`next_in`]）、停止中・保護中で渡せないものを飛ばし、後ろの利用者の発言を先に渡す。前の版が足した行は、bot の
 //! ものかもしれないとして、bot の発言と同じ確認を通す。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -58,6 +58,9 @@ pub(crate) struct QueueRetry {
     next: HashMap<QueueTarget, Timestamp>,
     /// 発言を渡してから、保存先から消すまで持つ。
     delivery: Arc<Mutex<()>>,
+    /// Deck の画面を開いている人がためた行。残っている間は、bot の停止中も、その会話を起こして渡す（#1455）。
+    /// サービスを起動し直すと忘れる。
+    pub(super) by_person: HashSet<QueuedMessageId>,
 }
 
 fn view(record: QueuedRecord) -> QueuedMessage {
@@ -279,17 +282,18 @@ impl Service {
         Ok(QueuedMessageList { messages, hold })
     }
 
-    /// `PUT /v2/queued-messages/{queued}`。
+    /// `PUT /v2/queued-messages/{queued}`。`person` は、Deck の画面を開いている人の要求か（#1455）。
     pub fn update_queued_message(
         &self,
         id: &QueuedMessageId,
         request: UpdateQueuedMessageRequest,
+        person: bool,
     ) -> Result<QueuedMessage, ApiError> {
         if request.text.trim().is_empty() {
             return Err(invalid("本文が空。取り消すときは取り消しを使う"));
         }
         // 渡す処理と重ならないように、`runtime` のロックを持つ。
-        let _runtime = lock(&self.runtime);
+        let mut runtime = lock(&self.runtime);
         let mut inner = lock(&self.inner);
         let Some(mut record) = inner.store.queued_message(id)? else {
             let bot = waiting_bot(inner.store.as_ref(), id)?.ok_or_else(|| gone(id))?;
@@ -303,12 +307,16 @@ impl Service {
         };
         record.text = request.text;
         inner.store.put_queued_message(&record)?;
+        drop(inner);
+        if !person {
+            self.drop_person_row(runtime.as_mut(), &record.target, id);
+        }
         Ok(view(record))
     }
 
     /// `DELETE /v2/queued-messages/{queued}`。
     pub fn cancel_queued_message(&self, id: &QueuedMessageId) -> Result<QueuedMessage, ApiError> {
-        let _runtime = lock(&self.runtime);
+        let mut runtime = lock(&self.runtime);
         let mut inner = lock(&self.inner);
         let Some(record) = inner.store.queued_message(id)? else {
             let bot = waiting_bot(inner.store.as_ref(), id)?.ok_or_else(|| gone(id))?;
@@ -317,6 +325,8 @@ impl Service {
         };
         inner.store.remove_queued_message(id)?;
         self.release_attachments(&record.text);
+        drop(inner);
+        self.drop_person_row(runtime.as_mut(), &record.target, id);
         Ok(view(record))
     }
 
@@ -339,6 +349,7 @@ impl Service {
                 self.mark_delivered_attachments(&record.text);
             }
             inner.store.remove_queued_message(&record.id)?;
+            lock(&self.queue_retry).by_person.remove(&record.id);
             if !delivered {
                 self.release_attachments(&record.text);
             }
@@ -526,6 +537,8 @@ impl Service {
                 return;
             }
         };
+        // 画面の人の発言が列に残っていれば、停止中も起こして、列の順に渡す（#1455）。
+        let person = matches!(next, Next::User(_)) && self.person_row_waits(target);
         // 前の実行のものになったセッションにためた発言は、同じ会話を起こし直してから渡す。
         if let QueueTarget::Session(id) = target
             && self
@@ -538,7 +551,7 @@ impl Service {
                 Next::User(_) => StartedBy::Manual,
                 Next::Old(_) | Next::Bot(_) => StartedBy::Bot,
             };
-            if let Err(error) = self.revive_if_unknown(runtime, id, by) {
+            if let Err(error) = self.revive_if_unknown(runtime, id, by, person) {
                 self.retry_later(
                     target,
                     now,
@@ -563,6 +576,12 @@ impl Service {
                 .session_of(target)
                 .is_some_and(|session| runtime.write_unknown(&session));
         if !ready {
+            // プロセスが止まる前に画面の人がためた発言は、並んだときの印に入っていないことがある（#1455）。
+            if let QueueTarget::Session(id) = target
+                && person
+            {
+                runtime.note_person_waits(id, true);
+            }
             // 前の実行の会話は、発言なしで起こし直すので、プールからは送るものがないように見える。ここで場所を頼む。
             // プールの中に発言を持つ会話は、プールが自分で場所を空ける（保護中なら空けない）。
             if let QueueTarget::Session(id) = target
@@ -576,17 +595,18 @@ impl Service {
             return;
         }
         // 版の切り替えの知らせを添える発言は、枠が空くまで、プールの順番待ちに入れない（#1237）。
-        if let QueueTarget::Session(id) = target
-            && lock(&self.dot_workers).paused(id).is_some()
-            && !runtime.can_run_now(id)
-        {
-            self.want_room();
-            return;
+        if let QueueTarget::Session(id) = target {
+            // 空きを聞くと、会話の記録を読むことがある（`user_run.rs`）。ロックを放してから聞く。
+            let noted = lock(&self.dot_workers).paused(id).is_some();
+            if noted && !runtime.can_run_now(id) {
+                self.want_room();
+                return;
+            }
         }
         let delivery = self.delivery();
         let _delivery = lock(&delivery);
         match (target, next) {
-            (QueueTarget::Session(id), next) => self.hand_next(runtime, id, next, now),
+            (QueueTarget::Session(id), next) => self.hand_next(runtime, id, next, person, now),
             (QueueTarget::Coordinator(id), Next::User(record)) => {
                 let sent = self.send_to_dot(runtime, id, &record.text, &[]);
                 let handed = match sent {
@@ -612,18 +632,29 @@ impl Service {
         }
     }
 
-    /// ためた発言を、動ける会話に渡して、列から消す。[`QueueRetry::delivery`] を持ったまま呼ぶ。
+    /// ためた発言を、動ける会話に渡して、列から消す。[`QueueRetry::delivery`] を持ったまま呼ぶ。`person` は、画面の人の
+    /// 発言が列に残っているか。
     fn hand_next(
         &self,
         runtime: &mut dyn AgentRuntime,
         id: &SessionId,
         next: Next,
+        person: bool,
         now: Timestamp,
     ) {
         let target = &QueueTarget::Session(id.clone());
         match next {
             Next::User(record) => {
-                let sent = self.send_noting(runtime, id, &record.text, &[]).map(|_| ());
+                let own = lock(&self.queue_retry).by_person.contains(&record.id);
+                let sent = self.send_noting_by(runtime, id, &record.text, |runtime, text| {
+                    match (own, person) {
+                        (true, _) => runtime.send_by_person(id, text, false),
+                        // 後ろの画面の人の発言が取り消されたら、この発言だけでは停止中に起こさない。
+                        (false, true) => runtime.send_before_person(id, text),
+                        (false, false) => runtime.send(id, text),
+                    }
+                });
+                let sent = sent.map(|_| ());
                 self.pump_locked(runtime);
                 self.finish_record(target, &record, Handed::of(sent), now);
             }
@@ -646,10 +677,11 @@ impl Service {
         runtime: &mut dyn AgentRuntime,
         id: &SessionId,
         next: Next,
+        person: bool,
     ) {
         let delivery = self.delivery();
         let _delivery = lock(&delivery);
-        self.hand_next(runtime, id, next, self.clock.now());
+        self.hand_next(runtime, id, next, person, self.clock.now());
     }
 
     /// 許可を取り、動ける相手に bot のものかもしれない発言を渡す。`mark` は、渡す直前に「渡している」と書く行。
@@ -719,7 +751,11 @@ impl Service {
                 return;
             }
         }
-        lock(&self.queue_retry).next.remove(target);
+        {
+            let mut retry = lock(&self.queue_retry);
+            retry.next.remove(target);
+            retry.by_person.remove(&record.id);
+        }
         // 行を消すと、送り直しでも印を戻せない。消す前に置く（#1566）。
         self.mark_delivered_attachments(&record.text);
         if let Err(error) = lock(&self.inner).store.remove_queued_message(&record.id) {
@@ -828,7 +864,7 @@ impl Handed {
     pub(crate) fn of(sent: Result<(), AgentError>) -> Self {
         match sent {
             Ok(()) => Self::Yes,
-            Err(AgentError::Fenced) => Self::No,
+            Err(AgentError::Fenced(_)) => Self::No,
             Err(AgentError::DeliveryUnknown) => Self::Unknown,
             Err(error) => Self::Failed(error.to_string()),
         }

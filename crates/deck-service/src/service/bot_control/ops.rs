@@ -32,6 +32,7 @@ use super::scope::{self, PartitionRegistry};
 use super::state::{
     BotState, ExclusionSource, Item, ItemKind, ItemStatus, PriorBootsSeen, Release,
 };
+use crate::service::user_run::RunPermit;
 use crate::service::{Service, api_error, internal, lock};
 
 /// 停止の途中に、待機中の bot のプロセスを終えるまでの秒数。
@@ -240,10 +241,10 @@ impl Service {
     }
 
     /// 停止ポートのフェンスを、いまの局面（Running 以外で閉じる）に合わせる。ポートは、閉じている間、
-    /// 子を起こす前の予約を断る。
+    /// 子を起こす前の予約を断る（利用者が画面から始める起動だけは、停止中も通す。#1455）。
     fn bot_sync_fence(&self) {
         if let Some(port) = self.bot_port() {
-            port.set_fence(!self.bot_running());
+            port.set_fence(self.bot.gate.fence());
         }
     }
 
@@ -291,6 +292,19 @@ impl Service {
             .map_err(store_error)?;
         self.bot_remember(state);
         Ok(next)
+    }
+
+    /// `session` の停止の確認が、まだ終わっていないか。
+    pub(in crate::service) fn bot_confirming(
+        &self,
+        session: &SessionId,
+    ) -> Result<bool, StoreError> {
+        let (state, _) = self.bot_read()?;
+        Ok(state.items.iter().any(|item| {
+            item.kind == ItemKind::Execution
+                && item.status == ItemStatus::Open
+                && item.reference == session.0
+        }))
     }
 
     /// セッションの起動元（bot か手動か）を1行書く。制御状態は触らない。
@@ -458,6 +472,10 @@ impl Service {
             let service = service.upgrade().ok_or("サービスが終わっている")?;
             service.bot_record_outside(run, generation, note)
         });
+        lock(&self.runtime).set_start_permit(Arc::new(RunPermit {
+            gate: self.bot.gate.clone(),
+            service: Arc::downgrade(self),
+        }));
         *lock(&self.bot.stop_port) = Some(port);
         self.bot_sync_fence();
     }

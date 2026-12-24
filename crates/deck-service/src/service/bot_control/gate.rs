@@ -8,8 +8,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use deck_agent::{Permit, StartPermit};
-use deck_api::{BotPhase, BotScope, BotScopeKind, RepoRef};
+use deck_agent::{Fence, Permit, StartPermit};
+use deck_api::{BotPhase, BotScope, BotScopeKind, RepoRef, SessionId};
 
 use super::scope;
 use crate::service::lock;
@@ -86,6 +86,17 @@ impl BotGate {
         self.phase.load(Ordering::SeqCst) == phase_code(BotPhase::Running)
     }
 
+    /// 停止ポートに渡すフェンス。状態を復元するまでは、だれの起動も通さない。
+    pub(super) fn fence(&self) -> Fence {
+        if self.running() {
+            Fence::Open
+        } else if self.phase.load(Ordering::SeqCst) == PHASE_UNKNOWN {
+            Fence::Unknown
+        } else {
+            Fence::Paused
+        }
+    }
+
     /// 起動・送信の側で取る。
     pub(super) fn enter(&self) -> RwLockReadGuard<'_, ()> {
         self.gate
@@ -139,6 +150,11 @@ impl StartPermit for BotGate {
     fn acquire_open(&self) -> Option<Permit<'_>> {
         Some(Box::new(self.open()?))
     }
+
+    /// 会話のことは知らない。停止ポートをつなぐときに、知っているもの（`user_run.rs` の `RunPermit`）に替える。
+    fn user_may_run(&self, _: &SessionId) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -165,6 +181,12 @@ mod tests {
             phase_code(BotPhase::Resuming),
         ] {
             gate.phase.store(phase, Ordering::SeqCst);
+            // 利用者が画面から始める起動も、状態を復元するまでは通さない（#1455）。
+            let fence = match phase {
+                PHASE_UNKNOWN => Fence::Unknown,
+                _ => Fence::Paused,
+            };
+            assert_eq!(gate.fence(), fence);
             for target in [&a, &both, &BotTarget::NoRepo, &BotTarget::Unknown] {
                 assert!(!gate.allows(target) && gate.permit(target).is_none());
             }

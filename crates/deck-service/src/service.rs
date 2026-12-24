@@ -191,6 +191,7 @@ mod track_places;
 mod tracks;
 mod ui_pick;
 mod update_pause;
+mod user_run;
 mod vault;
 mod waiting;
 mod weekly_review;
@@ -670,9 +671,9 @@ pub(crate) fn agent_error(error: AgentError) -> ApiError {
         | AgentError::DescendantsRunning
         | AgentError::NotReaped
         | AgentError::InputStuck
-        | AgentError::Fenced => ApiErrorKind::Conflict,
+        | AgentError::Fenced(_) => ApiErrorKind::Conflict,
         // 送ったかもしれないので、送り直してよい失敗にしない（#773）。
-        AgentError::DeliveryUnknown => ApiErrorKind::Internal,
+        AgentError::DeliveryUnknown | AgentError::BotWorkUnrecorded(_) => ApiErrorKind::Internal,
         AgentError::Spawn(_)
         | AgentError::LaunchedThenFailed { .. }
         | AgentError::Io(_)

@@ -415,6 +415,7 @@ pub(super) mod tests {
                 interrupt: false,
                 idempotency_key: IdempotencyKey(key.into()),
             },
+            false,
         )
     }
 

@@ -809,6 +809,7 @@ fn send_queue_routes() -> Router<Arc<Service>> {
     async fn update(
         State(service): State<Arc<Service>>,
         UrlPath(id): UrlPath<String>,
+        principal: Option<Extension<auth::Authenticated>>,
         headers: HeaderMap,
         payload: Body,
     ) -> Response {
@@ -822,7 +823,9 @@ fn send_queue_routes() -> Router<Arc<Service>> {
         };
         blocking(service, move |s| {
             let request = body(&headers, &payload)?;
-            json(s.update_queued_message(&QueuedMessageId(id), request)?)
+            let principal = principal.as_ref().map(|Extension(principal)| principal);
+            let person = person::sessions_person(s, &headers, principal);
+            json(s.update_queued_message(&QueuedMessageId(id), request, person)?)
         })
         .await
     }
