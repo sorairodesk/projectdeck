@@ -67,7 +67,8 @@ struct Count {
 
 #[derive(Debug, Deserialize)]
 struct Nodes<T> {
-    nodes: Vec<T>,
+    /// 読めない要素は `null` で来る。
+    nodes: Vec<Option<T>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,9 +198,12 @@ fn facts(login: String, found: Repository) -> RepoFacts {
             .refactors
             .nodes
             .into_iter()
+            .flatten()
             .filter(|issue| {
-                let mut labels = issue.labels.nodes.iter();
-                labels.any(|label| label.name.starts_with("lane:"))
+                let labels = || issue.labels.nodes.iter().flatten().map(|l| l.name.as_str());
+                // GitHub の絞り込みは大文字と小文字を区別しないが、取り込みは区別する。
+                labels().any(|name| name == "refactor")
+                    && labels().any(|name| name.starts_with("lane:"))
             })
             .map(|issue| issue.number)
             .collect(),
@@ -237,7 +241,9 @@ mod tests {
             "issues": {"totalCount": 12}, "pullRequests": {"totalCount": 3},
             "refactors": {"nodes": [
                 {"number": 4, "labels": {"nodes": [{"name": "refactor"}, {"name": "lane:web"}]}},
-                {"number": 5, "labels": {"nodes": [{"name": "refactor"}]}},
+                {"number": 5, "labels": {"nodes": [{"name": "refactor"}, null]}},
+                {"number": 6, "labels": {"nodes": [{"name": "Refactor"}, {"name": "lane:web"}]}},
+                null,
             ]},
         });
         change(&mut repository);
@@ -294,6 +300,16 @@ mod tests {
             let facts = found(look_up_repo(&runner, &accounts, &repo("me", "app")));
             assert!(facts.empty && !facts.can_push);
             assert_eq!((facts.default_branch, facts.size_kib), (None, None));
+        }
+    }
+
+    #[test]
+    fn every_permission_that_can_push_counts() {
+        for permission in ["ADMIN", "MAINTAIN", "WRITE"] {
+            let text = answer("deck", "me", |r| r["viewerPermission"] = json!(permission));
+            let runner = FakeRunner::default().ok(&line("me", "app"), &text);
+            let accounts = GhAccounts::default();
+            assert!(found(look_up_repo(&runner, &accounts, &repo("me", "app"))).can_push);
         }
     }
 

@@ -36,6 +36,10 @@ fn config(name: &str, repos: &[&str]) -> ProjectConfig {
     }
 }
 
+fn resumes(target: &str) -> Result<Place, Refusal> {
+    Ok(Place::Resume(repo(target)))
+}
+
 fn stored(name: &str, repos: &[&str]) -> ProjectSummary {
     ProjectSummary {
         id: id(name),
@@ -162,6 +166,8 @@ fn unknown_fields_and_unreadable_items_survive_a_write() {
         ],
     });
     fs::write(&path, before.to_string()).unwrap();
+    // 前に落ちたときの書きかけがあっても書ける。
+    fs::write(path.with_extension("json.tmp"), "{").unwrap();
     let mut saved = read(&path).unwrap();
     assert_eq!(ids(&saved.resolve(&[]).active), ["a"]);
     saved.put(&id("d"), "D", &repo("me/d"), now());
@@ -204,6 +210,7 @@ fn resolve_sorts_items_and_the_config_file_wins() {
         item("conf", "me/x", json!({})),
         item("other", "me/conf", json!({})),
         item("gone", "me/gone", removed()),
+        item("gone", "me/gone", json!({})),
         // 設定のファイルに戻した企画は、外した企画と数えない。
         item("conf2", "me/conf2", removed()),
         // 形の合わない件。
@@ -229,6 +236,7 @@ fn resolve_sorts_items_and_the_config_file_wins() {
             ("a3", Repeated),
             ("conf", ConfigWins),
             ("other", ConfigWins),
+            ("gone", Repeated),
             ("conf2", ConfigWins),
             ("n", Broken),
             ("m", Broken),
@@ -239,7 +247,7 @@ fn resolve_sorts_items_and_the_config_file_wins() {
     // ID を変えて設定のファイルへ移すと Track が前の ID に残るので、そろえ方を案内する。
     assert!(resolved.unused[3].reason.contains("ID を「other」に"));
     // 何が読めないかを出す。
-    assert!(resolved.unused[8].reason.contains("name"));
+    assert!(resolved.unused[9].reason.contains("name"));
 
     let catalog = saved.catalog(&file);
     let names: Vec<_> = catalog.projects().iter().map(|p| p.id.0.as_str()).collect();
@@ -250,7 +258,10 @@ fn resolve_sorts_items_and_the_config_file_wins() {
 
 #[test]
 fn a_removed_project_comes_back_with_its_own_record() {
-    let mut saved = saved(vec![item("a", "me/a", json!({"color": "red"}))]);
+    let change = json!({"color": "red", "repos": [
+        {"owner": "me", "name": "b"}, {"owner": "me", "name": "a", "branch": "x"},
+    ]});
+    let mut saved = saved(vec![item("a", "me/a", change)]);
     let first = at("2026-12-23T00:00:00Z");
     assert!(saved.remove(&id("a"), first));
     // もう外してあれば、時刻は変えない。
@@ -259,14 +270,24 @@ fn a_removed_project_comes_back_with_its_own_record() {
     assert_eq!(saved.resolve(&[]).removed[0].removed_at, Some(first));
     assert!(saved.catalog(&[]).projects().is_empty());
 
-    saved.put(&id("a"), "新しい名前", &repo("Me/A"), now());
+    let world = World {
+        saved: saved.clone(),
+        ..World::default()
+    };
+    // GitHub の書き方が違っても、前の書き方のまま続ける。
+    let Ok(Place::Resume(former)) = world.place("a", "Me/A") else {
+        panic!("続きになる");
+    };
+    saved.put(&id("a"), "新しい名前", &former, now());
     let resolved = saved.resolve(&[]);
     let [entry] = resolved.active[..] else {
         panic!("{resolved:?}");
     };
     assert_eq!(entry.name, "新しい名前");
     assert_eq!(entry.added_at, at("2026-12-22T07:00:00Z"));
-    assert_eq!(entry.repos().collect::<Vec<_>>(), [repo("Me/A")]);
+    // 選んだリポジトリだけになる。
+    assert_eq!(entry.repos().collect::<Vec<_>>(), [repo("me/a")]);
+    assert_eq!(entry.repos[0].extra["branch"], "x");
     assert_eq!(entry.extra["color"], "red");
 }
 
@@ -313,12 +334,15 @@ fn a_new_project_needs_an_unused_id_and_repository() {
         saved: saved(vec![
             item("a", "me/a", json!({})),
             json!({"id": "Broken", "shape": "?"}),
+            // リポジトリが重なって使わない件。
+            item("twice", "me/a", json!({})),
+            item("lost", "me/conf", json!({})),
         ]),
         stored: vec![stored("Conf", &["me/conf"]), stored("a", &["me/a"])],
         ..World::default()
     };
     assert_eq!(world.place("new-1", "me/new"), Ok(Place::New));
-    // 同じ要求の再送。
+    // 同じ要求の再送。ID の大文字と小文字が違えば、同じ要求とみなさない（下の "A"）。
     assert_eq!(world.place("a", "ME/a"), Ok(Place::Already));
     let renamed = place(&id("a"), "別の名前", &repo("me/a"), &world.around());
     assert_eq!(renamed.unwrap_err().kind, RefusalKind::Conflict);
@@ -329,6 +353,9 @@ fn a_new_project_needs_an_unused_id_and_repository() {
         ("A", "me/a", "「a」は、名前かリポジトリの違う"),
         ("new", "me/a", "企画「a」にある"),
         ("broken", "me/new", "使えない件"),
+        ("twice", "me/new", "使っていない同じ ID「twice」"),
+        ("Twice", "me/new", "使っていない同じ ID「twice」"),
+        ("lost", "me/new", "使っていない同じ ID「lost」"),
     ] {
         let (kind, message) = world.refused(name, target);
         assert_eq!(kind, RefusalKind::Conflict, "{name} {target}");
@@ -360,10 +387,10 @@ fn a_former_project_continues_only_under_its_own_id() {
         ],
         ..World::default()
     };
-    assert_eq!(world.place("gone", "me/gone"), Ok(Place::Resume));
-    assert_eq!(world.place("Old_1", "me/old2"), Ok(Place::Resume));
+    assert_eq!(world.place("gone", "me/gone"), resumes("me/gone"));
+    assert_eq!(world.place("Old_1", "me/old2"), resumes("me/old2"));
     // DB にまだ記録がなくても、外した件があれば続きになる。
-    assert_eq!(world.place("back", "me/back"), Ok(Place::Resume));
+    assert_eq!(world.place("back", "me/back"), resumes("me/back"));
     // Track が1つもなければ、別の ID でも足せる。
     assert_eq!(world.place("fresh", "me/gone"), Ok(Place::New));
     for (name, target, part) in [
@@ -394,7 +421,7 @@ fn tracks_left_under_another_id_point_back_to_it() {
     let (kind, message) = left(&["gone"]).refused("new", "me/app");
     assert_eq!(kind, RefusalKind::Conflict);
     assert!(message.contains("ID を「gone」にすると続き"), "{message}");
-    assert_eq!(left(&["gone"]).place("gone", "me/app"), Ok(Place::Resume));
+    assert_eq!(left(&["gone"]).place("gone", "me/app"), resumes("me/app"));
     // 使っている企画の ID と、このリポジトリを今は持たない企画の ID では足せないので、設定のファイルを案内する。
     for former in ["used", "moved"] {
         let (_, message) = left(&[former]).refused("new", "me/app");
@@ -405,7 +432,7 @@ fn tracks_left_under_another_id_point_back_to_it() {
     assert!(message.contains("ID を「gone」にすると続き"), "{message}");
     // 2つの企画に Track が残っていても、そのどちらかの ID なら続けられる。
     let both = left(&["used", "gone"]);
-    assert_eq!(both.place("gone", "me/app"), Ok(Place::Resume));
+    assert_eq!(both.place("gone", "me/app"), resumes("me/app"));
 }
 
 #[test]
@@ -413,7 +440,7 @@ fn review_refuses_what_cannot_be_undone_or_never_works() {
     let world = World {
         identities: GhIdentities::read(r#"{"org": "bot"}"#, &["org"]).unwrap(),
         exclude_names: vec!["my-company".into()],
-        exclude_dirs: vec!["/home/u/secret_work".into()],
+        exclude_dirs: vec!["/home/u/app2".into(), "/home/u/Private".into()],
         ..World::default()
     };
     assert_eq!(world.review(|_| ()), (vec![], vec![]));
@@ -424,14 +451,22 @@ fn review_refuses_what_cannot_be_undone_or_never_works() {
     };
     let moved = refusal(|f| f.login = "someone".into());
     assert_eq!(moved.kind, RefusalKind::Conflict);
-    let cases: [(Change, &str); 7] = [
+    // フォルダの名前は、途中では当てない。
+    assert!(
+        world
+            .review(|f| f.repo.name = "my-app2".into())
+            .0
+            .is_empty()
+    );
+    let cases: [(Change, &str); 8] = [
         (|f| f.repo.owner = "Org".into(), "bot と決めて"),
         (|f| f.issues_enabled = false, "Issue を使わない"),
         (|f| f.issues = 1000, "1000 件未満"),
         (|f| f.pull_requests = 1000, "1000 件未満"),
         (|f| f.repo.owner = "MyCompany".into(), "exclude_names"),
         (|f| f.repo.name = "my_company-app".into(), "exclude_names"),
-        (|f| f.repo.name = "Secret-Work".into(), "exclude_names"),
+        (|f| f.repo.name = "App2".into(), "exclude_names"),
+        (|f| f.repo.owner = "private".into(), "exclude_names"),
     ];
     for (change, part) in cases {
         let refusal = refusal(change);
@@ -483,6 +518,16 @@ fn review_warns_about_what_depends_on_use() {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains(part), "{warnings:?}");
     }
+    // 画面から足した企画のせいで、もうサービスの環境のログインになっていれば、何も変わらない。
+    let mixed = World {
+        saved: saved(vec![item("b", "five/b", json!({}))]),
+        accounts: world.accounts.clone(),
+        config: world.config.clone(),
+        shared_bot: true,
+        ..World::default()
+    };
+    let four: Change = |f| f.repo.owner = "four".into();
+    assert_eq!(warning(&mixed, four), Vec::<String>::new());
     // 別のアカウントの企画と、企画をまたぐ bot のいない Deck では、変わるものがない。
     let quiet = World {
         default_claude: false,

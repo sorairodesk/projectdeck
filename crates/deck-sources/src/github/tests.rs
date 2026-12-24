@@ -1276,31 +1276,33 @@ fn a_catalog_replaced_during_a_fetch_takes_effect_from_the_next_one() {
     };
     let other = |line: &str| line.replace("o/r", "o/s");
     let one = json(vec![issue(1, "OPEN", &[])]);
-    let inner = runner()
-        .ok(ISSUES, &one)
-        .ok(PRS, "[]")
-        .ok(&other(ISSUES), &one)
-        .ok(&other(PRS), "[]");
-    // 最初の企画（o/r）を取っている途中で、それを外して別の企画（o/s）を足す。
-    let catalog = ProjectCatalog::from(vec![plain("deck", "r")]);
-    let swapping = Swapping {
-        inner,
-        on: ISSUES.into(),
-        catalog: catalog.clone(),
-        next: vec![plain("later", "s")],
-    };
-    let source = GitHubSource::with_runner(catalog, swapping);
-    let fetched = |source: &GitHubSource<Swapping>| -> Vec<String> {
-        let works = source.fetch_works().unwrap();
-        assert_eq!(works.problem, None);
-        let ids = works.items.into_iter().map(|work| work.work.project.0);
-        ids.collect()
-    };
-    assert_eq!(fetched(&source), ["deck"]);
-    assert_eq!(
-        *source.runner.inner.calls.lock().unwrap(),
-        [rate_line(), ISSUES.into(), PRS.into()]
-    );
-    assert_eq!(fetched(&source), ["later"]);
-    assert_eq!(source.fetch_projects().unwrap().items[0].id.0, "later");
+    // 最初の企画（o/r）の取得の、始め（利用枠の確かめ）と途中で、それを外して別の企画（o/s）を足す。
+    for on in [rate_line(), ISSUES.to_string()] {
+        let inner = runner()
+            .ok(ISSUES, &one)
+            .ok(PRS, "[]")
+            .ok(&other(ISSUES), &one)
+            .ok(&other(PRS), "[]");
+        let catalog = ProjectCatalog::from(vec![plain("deck", "r")]);
+        let swapping = Swapping {
+            inner,
+            on,
+            catalog: catalog.clone(),
+            next: vec![plain("later", "s")],
+        };
+        let source = GitHubSource::with_runner(catalog, swapping);
+        let fetched = || -> Vec<String> {
+            let works = source.fetch_works().unwrap();
+            assert_eq!(works.problem, None);
+            let ids = works.items.into_iter().map(|work| work.work.project.0);
+            ids.collect()
+        };
+        assert_eq!(fetched(), ["deck"]);
+        assert_eq!(
+            *source.runner.inner.calls.lock().unwrap(),
+            [rate_line(), ISSUES.into(), PRS.into()]
+        );
+        assert_eq!(fetched(), ["later"]);
+        assert_eq!(source.fetch_projects().unwrap().items[0].id.0, "later");
+    }
 }

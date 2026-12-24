@@ -250,18 +250,19 @@ impl Saved {
         CatalogSnapshot::new(config.iter().cloned().chain(added).collect(), [])
     }
 
-    /// 企画を足す。同じ ID の外した件があれば、それを新しい名前とリポジトリの書き方で使う件に戻す。
-    /// 先に [`place`] で確かめる。
+    /// 企画を足す。同じ ID の外した件があれば、それを新しい名前で使う件に戻し、リポジトリは `repo` だけにする。
+    /// 先に [`place`] で確かめ、続きなら [`Place::Resume`] のリポジトリを渡す。
     pub(crate) fn put(&mut self, id: &ProjectId, name: &str, repo: &RepoRef, now: Timestamp) {
+        let mut own = SavedRepo {
+            owner: repo.owner.clone(),
+            name: repo.name.clone(),
+            extra: Map::new(),
+        };
         let Some(entry) = self.entry_mut(id) else {
             self.projects.push(Item::Known(Box::new(Entry {
                 id: id.clone(),
                 name: name.into(),
-                repos: vec![SavedRepo {
-                    owner: repo.owner.clone(),
-                    name: repo.name.clone(),
-                    extra: Map::new(),
-                }],
+                repos: vec![own],
                 added_at: now,
                 removed_at: None,
                 extra: Map::new(),
@@ -270,14 +271,14 @@ impl Saved {
         };
         entry.name = name.into();
         entry.removed_at = None;
-        for own in &mut entry.repos {
-            if own.owner.eq_ignore_ascii_case(&repo.owner)
-                && own.name.eq_ignore_ascii_case(&repo.name)
-            {
-                own.owner.clone_from(&repo.owner);
-                own.name.clone_from(&repo.name);
-            }
+        let former = entry.repos.iter_mut().find(|former| {
+            former.owner.eq_ignore_ascii_case(&repo.owner)
+                && former.name.eq_ignore_ascii_case(&repo.name)
+        });
+        if let Some(former) = former {
+            own.extra = std::mem::take(&mut former.extra);
         }
+        entry.repos = vec![own];
     }
 
     /// 企画を外す。もう外してあれば、前の時刻のまま。足した企画になければ `false`。
@@ -287,6 +288,16 @@ impl Saved {
         };
         entry.removed_at.get_or_insert(now);
         true
+    }
+
+    /// `id` の、形の合う最初の件（大文字と小文字は区別しない）。[`Saved::resolve`] は、同じ ID ではこれだけを見る。
+    fn first(&self, id: &ProjectId) -> Option<&Entry> {
+        self.projects.iter().find_map(|item| match item {
+            Item::Known(entry) if same_id(&entry.id, id) && entry.fault().is_none() => {
+                Some(&**entry)
+            }
+            _ => None,
+        })
     }
 
     /// `id` の、形の合う最初の件。
@@ -413,11 +424,12 @@ pub(crate) struct Around<'a> {
 }
 
 /// 足すとどうなるか。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Place {
     New,
-    /// 外した企画か、設定のファイルから消した企画の続き。
-    Resume,
+    /// 外した企画か、設定のファイルから消した企画の続き。持つのは前の記録の書き方のリポジトリで、大文字と
+    /// 小文字もこのまま書く（保存した作業と作業フォルダは、書き方の違うものにつながらない）。
+    Resume(RepoRef),
     /// 同じ中身の企画がもうある（同じ要求の再送）。
     Already,
 }
@@ -478,15 +490,26 @@ pub(crate) fn place(
             broken.reason
         )));
     }
+    // 使わずに残している件（リポジトリが重なる件）の ID で足すと、その件の陰に隠れて一覧に出ない。
+    if let Some(first) = around.saved.first(id)
+        && !resolved.removed.iter().any(|p| p.id == first.id)
+    {
+        return Err(Refusal::conflict(format!(
+            "{PROJECTS_FILE} に、使っていない同じ ID「{}」の件がある",
+            first.id
+        )));
+    }
     // Track は前の ID に残るので、別の ID で足すと、もうある Issue の Track が新しい企画に出ない。
     if !around.with_tracks.is_empty() && !around.with_tracks.contains(id) {
         return Err(former_id_refusal(&shown, repo, around, &resolved));
     }
     if let Some(own) = resolved.removed.iter().find(|p| same_id(&p.id, id)) {
-        return resume(id, &own.id, own.has_repo(repo), &shown);
+        let former = own.repos().find(|r| same_repo(r, repo));
+        return resume(id, &own.id, former, &shown);
     }
     if let Some(own) = around.stored.iter().find(|p| same_id(&p.id, id)) {
-        return resume(id, &own.id, holds(&own.repos), &shown);
+        let former = own.repos.iter().find(|r| same_repo(r, repo));
+        return resume(id, &own.id, former.cloned(), &shown);
     }
     if !is_new_id(&id.0) {
         return Err(new_id_refusal());
@@ -498,21 +521,21 @@ pub(crate) fn place(
 fn resume(
     id: &ProjectId,
     former: &ProjectId,
-    has_repo: bool,
+    repo: Option<RepoRef>,
     shown: &str,
 ) -> Result<Place, Refusal> {
-    if !has_repo {
+    let Some(repo) = repo else {
         return Err(Refusal::conflict(format!(
             "ID「{former}」は、別のリポジトリの企画の記録に残っている。混ざらないよう、別の ID にする（前の\
              企画に {shown} を加えて続けるなら、設定のファイルに ID「{former}」で、使うリポジトリを全部書く）"
         )));
-    }
+    };
     if id != former {
         return Err(Refusal::conflict(format!(
             "前の記録の続きにするには、ID を「{former}」と、大文字と小文字もそろえて書く"
         )));
     }
-    Ok(Place::Resume)
+    Ok(Place::Resume(repo))
 }
 
 /// このリポジトリの Track が別の ID の企画に残っているときの断り方。その ID で足せるなら、そう案内する。
@@ -645,22 +668,21 @@ pub(crate) fn review(
     (refusals, warnings)
 }
 
-/// 見せないと決めた名前に当たるか。外のセッションを remote の URL で見分けるとき（deck-sources の
-/// `PathPolicy`）と同じく、区切りの記号を除いて、名前の途中でも当てる。
+/// 見せないと決めた名前に当たるか。`exclude_names` は、外のセッションを remote の URL で見分けるとき
+/// （deck-sources の `PathPolicy`）と同じく、区切りの記号を除いて、名前の途中でも当てる。`exclude_dirs` は
+/// フォルダの名前なので、owner かリポジトリの名前と丸ごと同じときだけ当てる。
 fn is_excluded(repo: &RepoRef, around: &Around) -> bool {
     let plain = |text: &str| text.to_ascii_lowercase().replace(['-', '_'], "");
     let shown = plain(&format!("{}/{}", repo.owner, repo.name));
-    let dirs = around
+    let mut names = around.exclude_names.iter().map(|name| plain(name));
+    let mut dirs = around
         .exclude_dirs
         .iter()
         .filter_map(|dir| dir.file_name()?.to_str());
-    around
-        .exclude_names
-        .iter()
-        .map(String::as_str)
-        .chain(dirs)
-        .map(plain)
-        .any(|name| !name.is_empty() && shown.contains(&name))
+    names.any(|name| !name.is_empty() && shown.contains(&name))
+        || dirs.any(|dir| {
+            dir.eq_ignore_ascii_case(&repo.owner) || dir.eq_ignore_ascii_case(&repo.name)
+        })
 }
 
 /// `owner` を足すと、企画をまたぐ bot に渡す `gh` のアカウントが変わるか（`coordinator.rs` の決め方）。
