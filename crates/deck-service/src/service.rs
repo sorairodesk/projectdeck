@@ -108,7 +108,7 @@ mod perf_watch;
 mod release_candidate;
 pub(crate) use merge_queue::is_promote;
 pub use release_candidate::ReleaseDesk;
-pub(crate) use release_candidate::is_release_ask;
+pub(crate) use release_candidate::{collect_release_tool, is_release_ask};
 
 pub use fix_loop::{
     CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks, MAX_MINUTES_RANGE,
@@ -155,6 +155,7 @@ mod sessions;
 mod settings;
 mod settle;
 mod stall_watch;
+mod start_queue;
 mod state;
 mod steps;
 mod subagent_watch;
@@ -173,6 +174,7 @@ mod work_autonomy;
 mod work_column;
 pub(crate) use work_column::{HeldWorkColumns, WorkColumns};
 mod work_prs;
+mod work_slots;
 mod worktree_hooks;
 
 pub use pressure::PressureReply;
@@ -285,6 +287,10 @@ pub struct Service {
     pub(crate) dot_workers: Mutex<dot_workers::DotWorkers>,
     /// Todo の Track を dot に知らせた印（`todo_notice.rs`）。ほかのロックを持ったまま取ってよい。
     todo_notices: Mutex<todo_notice::TodoNotices>,
+    /// ホストの空きを待つ作業（`start_queue.rs`、#807）。ほかのロックを持ったまま取ってよい。
+    start_queue: Mutex<start_queue::StartQueue>,
+    /// 裏の作業が動いているセッション（`work_slots.rs`、#807）。ほかのロックを持ったまま取ってよい。
+    background: Mutex<work_slots::BackgroundWork>,
     /// 開発の止まりの見張りの覚え（`stall_watch.rs`）。見張りだけが取る。持ったまま `inner` を取る。
     stall_watch: Mutex<stall_watch::StallWatch>,
     /// 費用の見張り（#229 の③、`cost_watch.rs`）の覚え。見張りだけが取る。持ったまま `inner` を取る。
@@ -880,6 +886,8 @@ impl Service {
             dots: Mutex::default(),
             dot_workers: Mutex::new(dot_workers::DotWorkers::open(&deps.dots.dir)),
             todo_notices: Mutex::new(todo_notice::TodoNotices::open(&deps.dots.dir)),
+            start_queue: Mutex::new(start_queue::StartQueue::open(&deps.dots.dir)),
+            background: Mutex::default(),
             stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
             cost_watch: Mutex::new(cost_watch::CostWatch::open(&deps.dots.dir)),
             perf_watch: Mutex::new(perf_watch::PerfWatch::open(&deps.dots.dir)),
@@ -1386,6 +1394,8 @@ impl Service {
         // 途中経過をまとめたあとで見るので、またがるのは別の回に届いた途中経過のあいだだけ（#617）。
         crate::redact::redact_events(&mut events, &mut lock(&self.delta_tails));
         self.record_events(&events);
+        // 起きた会話のホストと役割は、記録したものから読む。
+        self.note_background(runtime, &events);
         self.record_spans(&runtime.drain_spans());
         // 統括 dot は出来事を記録したあとで見る（紐づけの記録がセッションの後になる）。
         self.observe_coordinators(&events);

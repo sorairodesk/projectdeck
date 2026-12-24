@@ -31,6 +31,6 @@ mod writes;
 pub(crate) use issuance::{IssueResult, IssueTarget, IssueTicket};
 pub use ops::BotActor;
 pub(crate) use ops::{BotRuntime, Opening};
-pub(crate) use ops::{fenced, held};
+pub(crate) use ops::{fenced, held, is_pause_refusal};
 pub use scope::PartitionRegistry;
 pub(crate) use writes::{FollowUp, NewIssue, Tracked, Withdraw, WriteOp, WriteTarget};

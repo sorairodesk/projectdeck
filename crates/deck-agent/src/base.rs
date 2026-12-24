@@ -399,6 +399,17 @@ pub trait AgentRuntime: Send {
     fn parked_sessions(&self) -> Vec<SessionId> {
         Vec::new()
     }
+    /// ターンの外で裏の作業（コマンド、サブエージェント）が動いているセッション（#807）。プロセスを
+    /// 終わらせると裏の作業が失われる。数えない実装は空。
+    fn background_sessions(&self) -> Vec<SessionId> {
+        Vec::new()
+    }
+    /// 待機しているセッションのプロセスだけを、無操作の上限を待たずに止める（#807）。会話は残り、次の送信で続きから
+    /// 起こす。ターンの途中か裏の作業が動いているとき、プロセスを止めて再開できない実装では、何もせず
+    /// `false`。
+    fn park(&mut self, _session: &SessionId) -> bool {
+        false
+    }
     /// セッションを動かす実行役の名前（[`crate::Executor::name`]）。起動の記録に残す。包む runtime は
     /// 中のものに任せる（既定を持たせないのは、包むときに任せ忘れて別の名前を残さないため）。
     fn executor_name(&self) -> &'static str;

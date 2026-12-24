@@ -65,6 +65,8 @@ pub struct RuntimeState {
     pub on_permission: Vec<DeckEvent>,
     /// 次の取り出しで渡す実行の記録（#160）。
     pub spans: Vec<TraceSpan>,
+    /// 裏の作業が動いているセッション（#807）。
+    pub background: Vec<SessionId>,
     /// bot の仕事を受けたと記録された実行（#773）。
     pub bot_work: Vec<SessionId>,
     /// 今すぐ動かせないことにする実行（枠が空いていない、#773）。
@@ -97,6 +99,10 @@ impl AgentRuntime for TestRuntime {
 
     fn live_sessions(&self) -> Vec<SessionId> {
         self.0.lock().unwrap().fake.live_sessions()
+    }
+
+    fn background_sessions(&self) -> Vec<SessionId> {
+        self.0.lock().unwrap().background.clone()
     }
 
     fn write_unknown(&self, id: &SessionId) -> bool {
@@ -272,6 +278,7 @@ pub fn session(id: &str, state: SessionState) -> AgentSession {
         last_message_preview: None,
         started_at: None,
         restart_handling: None,
+        paused_for_update: None,
     }
 }
 

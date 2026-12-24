@@ -10,6 +10,7 @@ use super::{
     Chosen, MAX_PAGE, Service, agent_error, api_error, check_target, conflict, internal, invalid,
     is_ended, launch_spec, lock, not_found, page_limit, project_of, upstream,
 };
+use crate::devices::placement::AskedBy;
 use crate::{DeviceSettings, WorkHint, check_model, view};
 use deck_sources::TranscriptBlock;
 
@@ -127,15 +128,17 @@ fn from_transcript(session: &AgentSession) -> bool {
     session.provider == Provider::ClaudeCode && matches!(session.ownership, Ownership::External(_))
 }
 
-/// 新しく起こすセッションの任意の指定。
-#[derive(Default, Clone, Copy)]
+/// 端末に作業フォルダを用意できない断りの文の頭。
+pub(super) const DEVICE_FOLDER: &str = "端末に作業フォルダを用意できない";
+
+/// 新しく起こすセッションの指定。
+#[derive(Clone, Copy)]
 pub(super) struct StartOptions<'a> {
-    /// 作業用のセッションを起こすホスト（bot が選ぶ）。
-    pub host: Option<&'a WorkHostChoice>,
+    /// だれが始めるか（bot が選んだホストを含む）。重さの決まり（#807）と、停止で止める起動元（#773）の
+    /// 両方を、ここから決める。
+    pub asked: AskedBy<'a>,
     /// 起こす bot（dot）。あれば、最初に動く前に起動元として保存する（#773）。
     pub bot_origin: Option<&'a CoordinatorId>,
-    /// 起動元（#773）。利用者が直接始めるときだけ `Manual` にする。
-    pub started_by: StartedBy,
 }
 
 impl Service {
@@ -614,8 +617,8 @@ impl Service {
                 request.prompt,
                 own,
                 StartOptions {
-                    started_by: StartedBy::Manual,
-                    ..StartOptions::default()
+                    asked: AskedBy::User,
+                    bot_origin: None,
                 },
             )?;
             Ok((response, Vec::new()))
@@ -652,11 +655,7 @@ impl Service {
         own: Chosen,
         options: StartOptions<'_>,
     ) -> Result<SessionResponse, ApiError> {
-        let StartOptions {
-            host,
-            bot_origin,
-            started_by,
-        } = options;
+        let StartOptions { asked, bot_origin } = options;
         let primary = targets.first().ok_or_else(|| internal("紐づけ先がない"))?;
         {
             let inner = lock(&self.inner);
@@ -688,7 +687,7 @@ impl Service {
             SessionRole::Work => {
                 let state = lock(&self.inner).store.state()?;
                 let project = project_of(primary, &state.tracks).cloned();
-                let plan = self.place_work(&state, project.as_ref(), primary, host)?;
+                let plan = self.place_work(&state, project.as_ref(), primary, asked)?;
                 let find = |host: Option<HostId>| host.and_then(|host| self.devices.find(&host));
                 (find(plan.run), find(plan.data))
             }
@@ -761,17 +760,18 @@ impl Service {
         let cwd = match data.and_then(|device| device.remote.as_ref().zip(Some(device))) {
             Some((remote, device)) => {
                 (remote.workspaces)(role, primary, hint).map_err(|reason| {
-                    conflict(format!(
-                        "{} に作業フォルダを用意できない: {reason}",
-                        device.name
-                    ))
+                    conflict(format!("{DEVICE_FOLDER}（{}）: {reason}", device.name))
                 })?
             }
             None => (self.workspaces)(role, primary, hint)
                 .map_err(|reason| conflict(format!("作業フォルダを用意できない: {reason}")))?,
         };
         let mut spec = launch_spec(role, cwd, StartFrom::New, prompt);
-        spec.started_by = started_by;
+        // 起動の記録の `Manual` は、停止しても止めない起動。利用者が画面から始めたものだけ。
+        spec.started_by = match asked {
+            AskedBy::User => StartedBy::Manual,
+            AskedBy::Bot(_) => StartedBy::Bot,
+        };
         spec.permission_mode = self.permission_mode_for(role);
         spec.risk_policy = self.risk_policy_for(role);
         spec.remote = remote;
@@ -792,6 +792,7 @@ impl Service {
         if let Some(once) = once {
             self.use_budget_once(once);
         }
+        self.note_work_start(role, &response.session);
         Ok(response)
     }
 

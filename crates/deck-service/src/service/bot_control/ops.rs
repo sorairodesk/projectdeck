@@ -129,10 +129,13 @@ pub(super) fn reject(reject: Reject) -> ApiError {
     api_error(kind, reject.shown())
 }
 
+const FENCED: &str = "bot_pause_fenced";
+const HELD: &str = "bot_pause_handoff_scope_held";
+
 /// フェンスが閉じているときの標準の拒否（`bot_pause_fenced`）。
 pub(crate) fn fenced() -> ApiError {
     conflict(
-        "bot_pause_fenced",
+        FENCED,
         "bot は停止中（またはまだ状態を復元していない）ので、統括 bot の新規の起動・指示・判断・書き込みは受けない",
     )
 }
@@ -184,9 +187,14 @@ struct RequestRecord {
 /// 対象のリポジトリが保護中のときの標準の拒否。
 pub(crate) fn held() -> ApiError {
     conflict(
-        "bot_pause_handoff_scope_held",
+        HELD,
         "対象のリポジトリは保護中なので、bot の起動・指示は受けない",
     )
+}
+
+/// bot の停止か、リポジトリの保護で断られただけか。解ければ始められる。
+pub(crate) fn is_pause_refusal(message: &str) -> bool {
+    message.starts_with(FENCED) || message.starts_with(HELD)
 }
 
 impl Service {

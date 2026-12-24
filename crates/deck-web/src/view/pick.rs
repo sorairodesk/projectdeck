@@ -158,11 +158,12 @@ pub fn PickHost(shared: Shared, page: RwSignal<Page>, pick: Pick) -> impl IntoVi
     view! { <div class="up-host" node_ref=host></div> }
 }
 
-/// このページの CSS の URL。版の印（`?v=`）を含むので、ページの `<link>` から読む。
+/// このページの CSS の URL。版の印（`?v=`）を含むので、ページの `<link>` から読む。色や大きさの変数だけの
+/// `tokens.css` が先に並んでいるので、名前で選ぶ（変数は shadow DOM の中へ引き継がれる）。
 fn page_stylesheet() -> Option<String> {
     web_sys::window()?
         .document()?
-        .query_selector("link[rel=\"stylesheet\"]")
+        .query_selector(r#"link[rel="stylesheet"][href*="/style.css"]"#)
         .ok()??
         .get_attribute("href")
 }

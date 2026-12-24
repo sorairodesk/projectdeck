@@ -199,7 +199,8 @@ pub struct DeviceConfig {
     /// `ssh` がある端末だけ。
     #[serde(default)]
     pub known_hosts: Option<PathBuf>,
-    /// この端末で同時に動かす作業用のセッションの上限。省くと4。1以上。`ssh` がある端末だけ。
+    /// この端末で同時に動かす作業用のセッションの上限。省くと件数では止めず、
+    /// 空きメモリと load average で待たせる。1以上。`ssh` がある端末だけ。
     #[serde(default)]
     pub max_work_sessions: Option<u32>,
     /// 新しい作業の置き方。省くと `auto`。`explicit` の端末には、`host` で選んだときと
@@ -664,6 +665,10 @@ impl TailscaleIdentityConfig {
 /// 報告のファイルの合計の上限の既定（GiB）。
 const DEFAULT_REPORTS_LIMIT_GIB: u32 = 20;
 
+/// `idle_stop_secs` を省いたときの秒数（15分）。作業の数を件数で絞らないので、待機中のプロセスに
+/// メモリを持たせ続けない（#807）。
+const DEFAULT_IDLE_STOP_SECS: u32 = 900;
+
 /// `work_pr_interval_secs` の下限（0 を除く）。PR ごとに `gh pr view`（GraphQL で約1点）を呼ぶので詰めすぎない。
 const MIN_WORK_PR_INTERVAL_SECS: u32 = 15;
 
@@ -748,8 +753,9 @@ pub struct FileConfig {
     /// 節目の報告とスレッドの投稿のファイルの合計の上限（GiB）。省くと20。超える投稿は 507 で断る。1以上。
     #[serde(default)]
     pub reports_limit_gib: Option<u32>,
-    /// サービスの PC で同時に動かす作業用のセッションの上限。省くと4。1以上。端末の上限は
-    /// devices の `max_work_sessions`。企画の作業の PC とデータの PC をどちらも決めていない作業は、
+    /// サービスの PC で同時に動かす作業用のセッションの上限。数えるのは枠を使っているもの（ターンの途中・
+    /// 権限の待ち・裏の作業）だけで、待機中は数えない。省くと件数では止めず、空きメモリと load average で
+    /// 待たせる（`devices/placement.rs`、#807）。1以上。端末の上限は devices の `max_work_sessions`。企画の作業の PC とデータの PC をどちらも決めていない作業は、
     /// 上限に届いたホストを避けて起こす。
     #[serde(default)]
     pub max_work_sessions: Option<u32>,
@@ -784,7 +790,9 @@ pub struct FileConfig {
     /// 作っているアプリのプレビューを、Deck を通して見る入口。省くと待ち受けず、見られない。
     #[serde(default)]
     pub preview: Option<PreviewConfig>,
-    /// 無操作の Claude Code のプロセスを止めるまでの秒数（dot も含む）。省くと止めない。1以上。
+    /// 無操作の Claude Code のプロセスを止めるまでの秒数（dot も含む）。省くと
+    /// [`DEFAULT_IDLE_STOP_SECS`]。1以上。会話は残り、次の送信で続きから起こす。裏の作業（コマンド、
+    /// サブエージェント）が動いている間は止めない。
     #[serde(default)]
     pub idle_stop_secs: Option<u32>,
     /// 開発に使う端末。並びは画面の順で、作業用のセッションは印の立った最初の端末で動く。
@@ -1901,11 +1909,15 @@ impl FileConfig {
         }
     }
 
+    fn idle_stop(&self) -> u32 {
+        self.idle_stop_secs.unwrap_or(DEFAULT_IDLE_STOP_SECS)
+    }
+
     /// Claude Code のプロセスの制限。
     pub fn pool_limits(&self) -> PoolLimits {
         PoolLimits {
             max_live_processes: self.max_live_processes,
-            idle_stop_secs: self.idle_stop_secs,
+            idle_stop_secs: Some(self.idle_stop()),
         }
     }
 
@@ -1923,7 +1935,7 @@ impl FileConfig {
                 .collect(),
             mcp_url,
             policy: self.dot_policy(),
-            idle_stop_secs: self.idle_stop_secs,
+            idle_stop_secs: Some(self.idle_stop()),
         }
     }
 
@@ -2386,19 +2398,25 @@ mod tests {
     }
 
     #[test]
-    fn process_limits_are_off_unless_configured() {
+    fn idle_processes_stop_by_default_and_the_count_is_free() {
         let config = FileConfig::parse(SAMPLE).unwrap();
-        assert_eq!(config.pool_limits(), PoolLimits::default());
+        assert_eq!(
+            config.pool_limits(),
+            PoolLimits {
+                max_live_processes: None,
+                idle_stop_secs: Some(DEFAULT_IDLE_STOP_SECS),
+            }
+        );
         let text = SAMPLE.replace(
             "\"host_id\"",
-            "\"max_live_processes\": 8, \"idle_stop_secs\": 900, \"host_id\"",
+            "\"max_live_processes\": 8, \"idle_stop_secs\": 60, \"host_id\"",
         );
         let config = FileConfig::parse(&text).unwrap();
         assert_eq!(
             config.pool_limits(),
             PoolLimits {
                 max_live_processes: Some(8),
-                idle_stop_secs: Some(900),
+                idle_stop_secs: Some(60),
             }
         );
         for broken in ["\"max_live_processes\": 0", "\"idle_stop_secs\": 0"] {

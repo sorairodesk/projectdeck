@@ -8,7 +8,8 @@ use deck_store::EventsSince;
 
 use super::{
     HeldDetail, HeldWorkColumns, Inner, MAX_REPLAY, REPLAY_PAGE, Service, Subscription,
-    WorkColumns, api_error, lock, merge_queue, page_limit, session_of, tracks, upstream,
+    WorkColumns, api_error, lock, merge_queue, page_limit, session_of, start_queue, tracks,
+    upstream,
 };
 use crate::{attention, view};
 
@@ -46,7 +47,7 @@ impl Service {
         let round = RefCell::new(inner.moved.round());
         let left = lock(&self.left_tracks).clone();
         let from_body = self.planned_from_body();
-        let tracks = tracks::track_cards(
+        let mut tracks = tracks::track_cards(
             &state,
             now,
             &queueable,
@@ -55,6 +56,7 @@ impl Service {
             &|id| left.contains(id),
             &from_body,
         );
+        start_queue::fill_cards(&lock(&self.start_queue), &mut tracks);
         round.into_inner().finish(&mut inner.moved);
         let mut merge_queue = std::mem::take(&mut state.merge_queue);
         merge_queue.extend(finished);

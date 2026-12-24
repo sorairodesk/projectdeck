@@ -63,6 +63,7 @@ fn session(id: &str, ownership: Ownership) -> AgentSession {
         last_message_preview: None,
         started_at: None,
         restart_handling: None,
+        paused_for_update: None,
     }
 }
 
@@ -1970,6 +1971,32 @@ fn a_restart_handling_stays_until_a_newer_one_is_recorded() {
             resumed
         ]
     );
+}
+
+/// 更新のための一時停止はサービスが返すときに埋める。渡しても保存せず、状態と出来事のどちらでも省く。
+#[test]
+fn a_pause_for_update_is_not_stored() {
+    fn scenario(store: &mut dyn DeckStore) {
+        let mut a = session("a", Ownership::Owned(OwnedProcess { pid: 1 }));
+        a.paused_for_update = Some(at(10));
+        store
+            .commit(at(10), vec![DeckEvent::SessionUpdated(a)])
+            .unwrap();
+        assert_eq!(store.state().unwrap().sessions[0].paused_for_update, None);
+        let EventsSince::Events(events) = events(store, 0, 100) else {
+            panic!("続きを読めない");
+        };
+        let [event] = events.as_slice() else {
+            panic!("出来事が1つでない: {events:?}");
+        };
+        let DeckEvent::SessionUpdated(read) = &event.event else {
+            panic!("セッションの出来事でない: {event:?}");
+        };
+        assert_eq!(read.paused_for_update, None);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    scenario(&mut SqliteStore::open(location(dir.path())).unwrap());
+    scenario(&mut MemoryStore::default());
 }
 
 #[test]

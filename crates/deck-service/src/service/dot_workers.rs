@@ -178,7 +178,7 @@ pub(crate) fn has_open_pr(state: &StoredState, session: &SessionId) -> bool {
 
 /// セッションに紐づく作業の PR が、merge か close で終わっていて、開いたものがないか。
 /// 作業が済んでいるので、止まったことを知らせる必要がない。
-fn pr_finished(state: &StoredState, session: &SessionId) -> bool {
+pub(super) fn pr_finished(state: &StoredState, session: &SessionId) -> bool {
     let prs = bound_prs(state, session);
     !prs.is_empty()
         && prs

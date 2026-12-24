@@ -1179,3 +1179,25 @@ fn a_dot_write_that_waited_through_a_pause_records_nothing() {
     assert_eq!(tracks(), before);
     assert!(h.pending().is_empty(), "看板への書き込みも積まない");
 }
+
+/// `runtime` を待つ間に停止した書き込みは、頼みの中身を調べる前に断る。調べる途中で予算やアカウントの
+/// 判断待ちを開くことがあるため（#773）。
+#[test]
+fn a_dot_write_that_waited_through_a_pause_is_refused_before_it_is_read() {
+    let h = harness();
+    let dot = CoordinatorId(crate::coordinator::GLOBAL_COORDINATOR.into());
+    let held = lock(&h.service.runtime);
+    std::thread::scope(|scope| {
+        let service = &h.service;
+        let write = scope.spawn(move || {
+            let to =
+                serde_json::json!({ "track": "ない Track", "column": "done", "reason": "済んだ" });
+            service.dot_write(&dot, "move_track", &to)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        service.bot_test_pause_now();
+        drop(held);
+        let refused = write.join().unwrap().unwrap_err();
+        assert!(refused.message.contains("停止中"), "{refused:?}");
+    });
+}

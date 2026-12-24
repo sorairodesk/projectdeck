@@ -1,0 +1,631 @@
+//! ホストが混んでいて始められなかった作業の、待ち行列（#807）。
+//!
+//! dot の `start_track_session` が、枠か機械の重さ（`devices/placement.rs`）で断られたら、頼みをそのまま
+//! ここに残し、定期の処理（10秒ごと）で始め直す。前は断るだけで、枠が空いてもだれも始めず、次の Todo の
+//! 知らせか止まりの見張りまで待っていた。
+//!
+//! - 始める順は、Track の優先度の高い順、同じなら待ち始めた順。前の Track を待って自動で始める Track
+//!   （`track_order.rs`）は、先に始める。
+//! - 頼んだときの確かめ（承認、採用した Issue か）は済んでいるので、もう聞かない。待つ間に Track が
+//!   しまわれた・採用の列から出た・Done に入ったときと、別に作業が始まったときは、待ちをやめる。
+//! - 1回に始めるのは [`START_AT_ONCE`] 件まで。始めている間は `runtime` のロックを持つので、ほかの操作を
+//!   長く待たせない。
+//! - 判断待ちが上限に届いて止めている企画（#272②）の Track は、消さずに飛ばす。
+//! - bot の停止中（#773）は1件も始めず、並びを残して、再開したあとの回に同じ順で続ける。リポジトリの保護中は
+//!   その Track だけを飛ばす。ここから始める作業の起動元は、頼んだ dot（bot の起動）のまま。
+//! - 待つ間に区画がふさがったら、区画の待ち（`lane_lock.rs`）に移り、頼んだ dot に知らせる。予算と
+//!   アカウントの決まりで断られたとき、選んだ端末につながらないときは待ち続ける。ほかのわけで始められ
+//!   なければ、待ちをやめて、頼んだ dot にわけを知らせる。
+//! - `<data_dir>/coordinators/start_queue.json` に残し、サービスを再起動しても続ける。Track には何も
+//!   書かないので、このファイルを知らない前の版に戻すと、ふつうの Todo の Track に戻る。dot にまた知らせが
+//!   届くのは、前の知らせから `todo_notice` の間隔（6時間）が過ぎてから。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use deck_agent::AgentRuntime;
+use deck_api::{
+    AgentSession, ApiError, CardBadge, CardOrder, CardTone, Column, CoordinatorId, ProjectId,
+    SessionId, SessionRole, SessionState, Timestamp, Track, TrackCard, TrackId, WorkHostChoice,
+};
+use deck_store::{StoreError, StoredState};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::bot_control::gate::BotTarget;
+use super::bot_control::{fenced, held, is_pause_refusal};
+use super::dot_workers::WORKER_NOTICE;
+use super::dot_writes::DotWrite;
+use super::drain::is_drain_refusal;
+use super::sessions::DEVICE_FOLDER;
+use super::todo_notice::attention_held;
+use super::{Service, budget_policy, claude_account, devices, is_ended, lock, merge_queue, tracks};
+
+const FILE: &str = "start_queue.json";
+
+/// 1回に始める件数。前の Track を待つ自動の開始も合わせて数える。残りは次の回（10秒後）に見る。
+pub(super) const START_AT_ONCE: usize = 2;
+
+/// 端末に作業フォルダを用意できなかった作業を、やり直すまでの秒数。空きは約1分ごとに測るので、その間に
+/// つながらないことが分かり、つながるまで待つようになる。
+const FOLDER_RETRY_SECS: i64 = 120;
+
+/// 前の失敗からこれだけ過ぎた失敗は、続いていないと見て、また1回目から数える秒数（10分）。
+const FOLDER_FORGET_SECS: i64 = 10 * 60;
+
+/// 待っている作業1件。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Waiting {
+    track: TrackId,
+    /// 待ち始めた時刻。
+    at: Timestamp,
+    /// 頼んだ dot。始めた作業の節目を知らせる。
+    #[serde(default)]
+    dot: Option<CoordinatorId>,
+    /// 頼んだとき、Track が採用の列にあった。待つ間に出たら、待ちをやめる。
+    adopted: bool,
+    /// 頼んだとき、Track にもうあった作業のセッション。これ以外が始まっていれば、別に始まったと見る
+    /// （[`started_meanwhile`]）。bot の停止中は見回らないので、その間に終わったものも見る。
+    #[serde(default)]
+    known: Vec<SessionId>,
+    /// 端末に作業フォルダを用意できなかった時刻。測る前に SSH が切れたのかもしれないので、
+    /// [`FOLDER_RETRY_SECS`] 秒あとにやり直す。続けて2回なら待ちをやめる。
+    #[serde(default)]
+    folder_failed: Option<Timestamp>,
+    /// 頼みの中身（[`DotWrite::StartSession`]）。
+    write: DotWrite,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct QueueFile {
+    version: u32,
+    #[serde(default)]
+    waiting: Vec<Waiting>,
+}
+
+/// 待ち行列。ほかのロックを持ったまま取ってよい（中でほかのロックを取らない）。
+#[derive(Debug, Default)]
+pub(crate) struct StartQueue {
+    path: Option<PathBuf>,
+    file: QueueFile,
+}
+
+impl StartQueue {
+    /// `dir`（dot の記憶を置くフォルダ）の待ち行列を読む。空のパスなら保存しない。
+    pub(crate) fn open(dir: &Path) -> Self {
+        if dir.as_os_str().is_empty() {
+            return Self::default();
+        }
+        let path = dir.join(FILE);
+        let file = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                // 次の保存で上書きしないよう、別の名前で残す。
+                let kept = path.with_extension("json.broken");
+                eprintln!(
+                    "deck-service: {} を読めないので {} に移す: {error}",
+                    path.display(),
+                    kept.display()
+                );
+                if let Err(error) = fs::rename(&path, &kept) {
+                    eprintln!("deck-service: {} を移せない: {error}", path.display());
+                }
+                QueueFile::default()
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => QueueFile::default(),
+            Err(error) => {
+                eprintln!("deck-service: {} を読めない: {error}", path.display());
+                QueueFile::default()
+            }
+        };
+        Self {
+            path: Some(path),
+            file,
+        }
+    }
+
+    fn get(&self, track: &TrackId) -> Option<&Waiting> {
+        self.file.waiting.iter().find(|w| &w.track == track)
+    }
+
+    pub(super) fn contains(&self, track: &TrackId) -> bool {
+        self.get(track).is_some()
+    }
+
+    /// dot ごとの、待っている作業の数。
+    pub(super) fn count_by_dot(&self) -> BTreeMap<CoordinatorId, usize> {
+        let mut counts = BTreeMap::new();
+        for dot in self.file.waiting.iter().filter_map(|w| w.dot.clone()) {
+            *counts.entry(dot).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// 後ろに並べる。同じ Track がもう待っていれば、順番はそのままで、頼みを新しいものに替える。
+    fn push(&mut self, mut waiting: Waiting) {
+        match self
+            .file
+            .waiting
+            .iter_mut()
+            .find(|w| w.track == waiting.track)
+        {
+            Some(old) => {
+                waiting.at = old.at;
+                *old = waiting;
+            }
+            None => self.file.waiting.push(waiting),
+        }
+        self.save();
+    }
+
+    /// 作業フォルダを用意できなかったことを覚える。もう一度やり直してよければ `true`。
+    fn retry_folder(&mut self, track: &TrackId, now: Timestamp) -> bool {
+        let found = self.file.waiting.iter_mut().find(|w| &w.track == track);
+        let Some(waiting) = found.filter(|w| {
+            w.folder_failed
+                .is_none_or(|at| at.secs_until(now) >= FOLDER_FORGET_SECS)
+        }) else {
+            return false;
+        };
+        waiting.folder_failed = Some(now);
+        self.save();
+        true
+    }
+
+    fn remove(&mut self, track: &TrackId) {
+        let before = self.file.waiting.len();
+        self.file.waiting.retain(|w| &w.track != track);
+        if self.file.waiting.len() != before {
+            self.save();
+        }
+    }
+
+    /// 始める順の Track。優先度のない Track は後ろ。
+    fn order(&self, state: &StoredState) -> Vec<TrackId> {
+        let mut order: Vec<_> = self
+            .file
+            .waiting
+            .iter()
+            .map(|w| {
+                let priority = track_of(state, &w.track).and_then(|t| t.priority);
+                (priority.is_none(), priority, w.at, &w.track)
+            })
+            .collect();
+        order.sort();
+        order.into_iter().map(|(.., id)| id.clone()).collect()
+    }
+
+    fn save(&mut self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        self.file.version = 1;
+        let result = serde_json::to_string_pretty(&self.file)
+            .map_err(io::Error::other)
+            .and_then(|text| {
+                if let Some(dir) = path.parent() {
+                    fs::create_dir_all(dir)?;
+                }
+                let temp = path.with_extension("json.tmp");
+                fs::write(&temp, text)?;
+                fs::rename(&temp, path)
+            });
+        if let Err(error) = result {
+            eprintln!("deck-service: {} を保存できない: {error}", path.display());
+        }
+    }
+}
+
+fn track_of<'a>(state: &'a StoredState, id: &TrackId) -> Option<&'a Track> {
+    state.tracks.iter().find(|t| &t.id == id)
+}
+
+/// Track の作業のセッション（終わったものも含む）。
+fn work_sessions<'a>(state: &'a StoredState, track: &Track) -> Vec<&'a AgentSession> {
+    let bound = tracks::track_session_ids(track, &state.bindings);
+    state
+        .sessions
+        .iter()
+        .filter(|s| bound.contains(&s.id) && s.role == Some(SessionRole::Work))
+        .collect()
+}
+
+/// 待つ間に始まった作業か。もう終わったものは、待ち始めたあとに始まって最後まで進んだものだけを数える（前に
+/// 終わった作業のある Issue をつないだときと、始めてすぐ失敗したときに、待ちを消さない）。
+fn started_meanwhile(session: &AgentSession, since: Timestamp) -> bool {
+    !is_ended(session.state)
+        || (session.state == SessionState::Done && session.started_at.is_some_and(|at| at >= since))
+}
+
+/// もう始めなくてよいわけ。
+fn no_longer_wanted(state: &StoredState, waiting: &Waiting) -> Option<&'static str> {
+    let Some(track) = track_of(state, &waiting.track) else {
+        return Some("Track がなくなった");
+    };
+    if track.archived_at.is_some() {
+        return Some("Track がしまわれた");
+    }
+    if track.column == Column::Done {
+        return Some("Track が Done に入った");
+    }
+    if track
+        .auto_start
+        .as_ref()
+        .is_some_and(|auto| auto.started.is_none())
+    {
+        return Some("前の Track か区画を待って、自動で始める設定になった");
+    }
+    if waiting.adopted && !merge_queue::adopted_column(track.column) {
+        return Some("Track が採用の列（Todo・作業中・Preview）から外れた");
+    }
+    work_sessions(state, track)
+        .iter()
+        .any(|s| !waiting.known.contains(&s.id) && started_meanwhile(s, waiting.at))
+        .then_some("Track の作業がもう始まっている")
+}
+
+/// 作業そのものとは関係なく、いまは始めないだけの断りか（bot の停止・リポジトリの保護・版の切り替えの準備）。
+pub(super) fn is_put_off(message: &str) -> bool {
+    is_pause_refusal(message) || is_drain_refusal(message)
+}
+
+/// 待っていれば、そのうち始められる断りか。
+fn keeps_waiting(message: &str) -> bool {
+    devices::is_busy_refusal(message)
+        || budget_policy::is_budget_refusal(message)
+        || claude_account::is_account_refusal(message)
+        || devices::is_unreachable_refusal(message)
+}
+
+/// 空きを待っている Track のカードに、待っていることを出す。前の Track や区画を待つバッジがあれば残す。
+pub(super) fn fill_cards(queue: &StartQueue, cards: &mut [TrackCard]) {
+    for card in cards.iter_mut().filter(|c| queue.contains(&c.track.id)) {
+        let order = card.display.order.get_or_insert_with(|| CardOrder {
+            after: Vec::new(),
+            next: Vec::new(),
+            badge: None,
+        });
+        order.badge.get_or_insert_with(|| CardBadge {
+            label: "ホストの空き待ち（空いたら自動で開始）".into(),
+            tone: CardTone::Idle,
+        });
+    }
+}
+
+impl Service {
+    /// `deck_state` の Track のうち、ホストの空きを待っているものに `waiting_for_host` を添える。
+    pub(crate) fn mark_waiting_tracks(&self, summary: &mut Value) {
+        let queue = lock(&self.start_queue);
+        let Some(tracks) = summary.get_mut("tracks").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for track in tracks {
+            let waiting = track["id"]
+                .as_str()
+                .is_some_and(|id| queue.contains(&TrackId(id.to_owned())));
+            if waiting {
+                track["waiting_for_host"] = json!(true);
+            }
+        }
+    }
+
+    /// dot の書き込みを行う。作業を始める頼みが、ホストが混んでいて断られたら、待ち行列に入れて、待って
+    /// いる結果（`status` が `waiting`）を返す。`runtime` のロックを持ったまま呼ぶ。
+    pub(super) fn run_dot_write(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        write: &DotWrite,
+        requester: Option<&CoordinatorId>,
+    ) -> Result<Value, ApiError> {
+        let DotWrite::StartSession { track, work, .. } = write else {
+            return self.process_dot_write(runtime, write, requester);
+        };
+        // bot の停止中と保護中（#773）は、始めず、待ち行列にも足さない（停止中に利用者が承認した頼みは、
+        // 判断待ちが開いたまま残る）。前から待っている分は、そのまま残す。
+        if !self.bot_running() {
+            return Err(fenced());
+        }
+        if !self.bot.gate.allows(&BotTarget::repo(&work.repo)) {
+            return Err(held());
+        }
+        match self.process_dot_write(runtime, write, requester) {
+            // 始めようとしている間に止まったか、保護されたか、版の切り替えの準備に入った。前からの待ちは残す。
+            Err(error) if is_put_off(&error.message) => Err(error),
+            Err(error) if devices::is_busy_refusal(&error.message) => {
+                let state = lock(&self.inner).store.state()?;
+                let found = track_of(&state, track);
+                lock(&self.start_queue).push(Waiting {
+                    track: track.clone(),
+                    at: self.clock.now(),
+                    dot: requester.cloned(),
+                    adopted: found.is_some_and(|t| merge_queue::adopted_column(t.column)),
+                    known: found.map_or_else(Vec::new, |t| {
+                        let sessions = work_sessions(&state, t);
+                        sessions.into_iter().map(|s| s.id.clone()).collect()
+                    }),
+                    folder_failed: None,
+                    write: write.clone(),
+                });
+                Ok(json!({
+                    "status": "waiting",
+                    "track": track,
+                    "message": format!(
+                        "{}。順番待ちに入れたので、空きしだい Deck がこの指示で自動で始める。同じ Track を重ねて始めないこと",
+                        error.message
+                    ),
+                }))
+            }
+            // 前から待っていれば、待てば始められる断りでは消さない。端末に作業フォルダを用意できないときも、
+            // 待ち行列がやり直すので残す。
+            Err(mut error)
+                if (keeps_waiting(&error.message) || error.message.starts_with(DEVICE_FOLDER))
+                    && lock(&self.start_queue).contains(track) =>
+            {
+                error.message.push_str(
+                    "。前に頼んだ分は順番待ちに残っていて、始められるようになれば自動で始める",
+                );
+                Err(error)
+            }
+            result => {
+                // 始まったか、区画の待ちに移ったか、頼んだ dot にわけを返す。
+                lock(&self.start_queue).remove(track);
+                result
+            }
+        }
+    }
+
+    /// 待っている作業を、空いているだけ始める。`started` はこの回にもう始めた数。`runtime` のロックを持ったまま呼ぶ。
+    pub(super) fn start_waiting_tracks(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        mut started: usize,
+    ) -> Result<(), StoreError> {
+        if lock(&self.start_queue).file.waiting.is_empty() {
+            return Ok(());
+        }
+        let mut state = lock(&self.inner).store.state()?;
+        let order = lock(&self.start_queue).order(&state);
+        // 混んでいるかつながらなくて断られた、企画とホストの組。同じ組の残りは、この回はもう見ない。
+        let mut full: Vec<(ProjectId, Option<WorkHostChoice>)> = Vec::new();
+        for id in order {
+            // 1件ごとに時間がかかるので、途中で版の切り替えの準備に入ることがある。残りは次の版が始める。
+            if started >= START_AT_ONCE || self.draining() {
+                break;
+            }
+            let found = lock(&self.start_queue).get(&id).cloned();
+            let Some(waiting) = found else {
+                continue;
+            };
+            if let Some(reason) = no_longer_wanted(&state, &waiting) {
+                eprintln!("deck-service: {id} の空き待ちをやめる: {reason}");
+                lock(&self.start_queue).remove(&id);
+                continue;
+            }
+            if let Some(at) = waiting.folder_failed
+                && at.secs_until(self.clock.now()) < FOLDER_RETRY_SECS
+            {
+                continue;
+            }
+            let DotWrite::StartSession { work, host, .. } = &waiting.write else {
+                lock(&self.start_queue).remove(&id);
+                continue;
+            };
+            // bot が停止しているか（1件ごとに時間がかかるので、途中で停止し得る）、リポジトリが保護中なら、解ける
+            // まで飛ばす（#773）。
+            if !self.bot.gate.allows(&BotTarget::repo(&work.repo)) {
+                continue;
+            }
+            let repos = vec![work.repo.clone()];
+            let project = track_of(&state, &id).map(|t| t.project.clone());
+            let place = project.map(|project| (project, host.clone()));
+            if let Some((project, _)) = &place
+                && attention_held(&state).contains_key(project)
+            {
+                continue;
+            }
+            if place.as_ref().is_some_and(|place| full.contains(place)) {
+                continue;
+            }
+            let dot = waiting.dot.as_ref();
+            match self.process_dot_write(runtime, &waiting.write, dot) {
+                // 確かめたあとに、同じわけで断られた。並びは残す。
+                Err(error) if is_put_off(&error.message) => {}
+                Err(error) if keeps_waiting(&error.message) => {
+                    if devices::is_busy_refusal(&error.message)
+                        || devices::is_unreachable_refusal(&error.message)
+                    {
+                        full.extend(place);
+                    }
+                }
+                Err(error)
+                    if error.message.starts_with(DEVICE_FOLDER)
+                        && lock(&self.start_queue).retry_folder(&id, self.clock.now()) =>
+                {
+                    eprintln!(
+                        "deck-service: {id} はあとでもう一度始める: {}",
+                        error.message
+                    );
+                    // 1件ごとに SSH の時間切れを待たないよう、同じ端末の残りは次の回に見る。
+                    full.extend(place);
+                }
+                Ok(done) => {
+                    lock(&self.start_queue).remove(&id);
+                    if done["status"] == "waiting" {
+                        // 区画の待ちに移った。待ち方と、引き継がないもの（モデルなど）を dot に伝える。
+                        if let Some((dot, message)) = dot.zip(done["message"].as_str()) {
+                            self.queue_dot_result(
+                                runtime,
+                                dot,
+                                repos,
+                                format!("{WORKER_NOTICE}\nホストの空きを待っていた作業（{id}）は、区画の待ちに移りました。\n{message}"),
+                            );
+                        }
+                    } else {
+                        started += 1;
+                    }
+                    // 始めると枠と区画が変わるので、読み直す。
+                    state = lock(&self.inner).store.state()?;
+                }
+                Err(error) => {
+                    lock(&self.start_queue).remove(&id);
+                    eprintln!(
+                        "deck-service: 空きを待っていた {id} を始められない: {}",
+                        error.message
+                    );
+                    if let Some(dot) = dot {
+                        let title = track_of(&state, &id).map_or("", |t| t.title.as_str());
+                        self.queue_dot_result(
+                            runtime,
+                            dot,
+                            repos,
+                            format!(
+                                "{WORKER_NOTICE}\nホストの空きを待っていた Track「{title}」（{id}）を始められず、順番待ちをやめました。\n理由: {}\n直せるなら直して、もう一度始めてください。",
+                                error.message
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use deck_api::{IssueNumber, Priority, ProjectId, RepoRef, WorkRef};
+
+    use super::*;
+
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_unix_secs(1_796_117_400 + secs).unwrap()
+    }
+
+    fn waiting(track: &str, secs: i64, prompt: &str) -> Waiting {
+        Waiting {
+            track: TrackId(track.into()),
+            at: at(secs),
+            dot: Some(CoordinatorId("project-p".into())),
+            adopted: true,
+            known: Vec::new(),
+            folder_failed: None,
+            write: DotWrite::StartSession {
+                track: TrackId(track.into()),
+                work: WorkRef {
+                    project: ProjectId("p".into()),
+                    repo: RepoRef {
+                        owner: "o".into(),
+                        name: "r".into(),
+                    },
+                    issue: IssueNumber(1),
+                },
+                prompt: prompt.into(),
+                model: Some("opus".into()),
+                effort: None,
+                lanes: Some(vec!["tracks".into()]),
+                host: None,
+            },
+        }
+    }
+
+    fn track(id: &str, priority: Option<Priority>) -> Track {
+        Track {
+            id: TrackId(id.into()),
+            project: ProjectId("p".into()),
+            title: "T".into(),
+            column: Column::Todo,
+            priority,
+            tags: vec![],
+            links: vec![],
+            created_at: at(0),
+            updated_at: at(0),
+            archived_at: None,
+            after: vec![],
+            auto_start: None,
+            lanes: vec![],
+            model: None,
+        }
+    }
+
+    #[test]
+    fn the_queue_survives_a_restart_with_the_request_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = StartQueue::open(dir.path());
+        queue.push(waiting("a", 0, "始める"));
+        queue.push(waiting("b", 1, "始める"));
+        // 同じ Track をもう一度頼むと、順番はそのままで中身だけ替わる。
+        queue.push(waiting("a", 9, "直した指示"));
+        queue.remove(&TrackId("b".into()));
+
+        let again = StartQueue::open(dir.path());
+        assert_eq!(again.file.waiting.len(), 1);
+        let kept = again.get(&TrackId("a".into())).unwrap();
+        assert_eq!(kept.at, at(0));
+        assert!(matches!(
+            &kept.write,
+            DotWrite::StartSession { prompt, model, lanes, .. }
+                if prompt == "直した指示"
+                    && model.as_deref() == Some("opus")
+                    && lanes.as_deref() == Some(&["tracks".to_owned()][..])
+        ));
+        assert_eq!(again.count_by_dot()[&CoordinatorId("project-p".into())], 1);
+
+        // 壊れたファイルは、空として始める。
+        fs::write(dir.path().join(FILE), "{").unwrap();
+        assert!(StartQueue::open(dir.path()).file.waiting.is_empty());
+        let kept = fs::read_to_string(dir.path().join("start_queue.json.broken")).unwrap();
+        assert_eq!(kept, "{", "中身は残しておく");
+    }
+
+    /// 保護中のリポジトリの作業は、始めも消しもせずに飛ばす。dot が頼み直しても断るだけで、前の待ちは残る。
+    #[test]
+    fn work_in_a_protected_repository_is_skipped_until_it_is_released() {
+        let h = super::super::board_sync::tests::harness();
+        let service = &h.service;
+        let (item, id) = (waiting("t", 0, "始める"), TrackId("t".into()));
+        {
+            let mut inner = lock(&service.inner);
+            let event = deck_api::DeckEvent::TrackUpdated(track("t", None));
+            service.record(&mut inner, at(0), event).unwrap();
+        }
+        lock(&service.start_queue).push(item.clone());
+        let scope = deck_api::BotScope {
+            kind: deck_api::BotScopeKind::RepoAll,
+            repo: Some("o/r".into()),
+            partition: None,
+        };
+        service.bot_test_exclusion(scope, true);
+        let mut runtime = lock(&service.runtime);
+        service.start_waiting_tracks(runtime.as_mut(), 0).unwrap();
+        assert!(lock(&service.start_queue).contains(&id));
+        let refused = service
+            .run_dot_write(runtime.as_mut(), &item.write, None)
+            .unwrap_err();
+        assert!(refused.message.contains("保護中"), "{refused:?}");
+        assert!(lock(&service.start_queue).contains(&id));
+
+        service.bot_test_clear_exclusions();
+        service.start_waiting_tracks(runtime.as_mut(), 0).unwrap();
+        assert!(!lock(&service.start_queue).contains(&id), "解けたら見る");
+    }
+
+    #[test]
+    fn higher_priority_starts_first_then_the_longest_waiting() {
+        let mut queue = StartQueue::default();
+        for (id, secs) in [("none", 0), ("late", 9), ("early", 1), ("high", 5)] {
+            queue.push(waiting(id, secs, "x"));
+        }
+        let state = StoredState {
+            tracks: vec![
+                track("none", None),
+                track("late", Some(Priority::P2)),
+                track("early", Some(Priority::P2)),
+                track("high", Some(Priority::P1)),
+            ],
+            ..StoredState::default()
+        };
+        let order: Vec<String> = queue.order(&state).into_iter().map(|id| id.0).collect();
+        assert_eq!(order, ["high", "early", "late", "none"]);
+    }
+}

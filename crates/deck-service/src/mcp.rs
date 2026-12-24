@@ -25,6 +25,8 @@
 //! （`create_issue` は企画の「Idea から Issue を作るときの設定」を見る）。
 //! `report_deck_issue`（`service/deck_reports.rs`、#796）は、受け持ちの外の Deck のリポジトリに、Deck 自身の
 //! 不具合の Issue を作る。動いている版のリポジトリを持つ企画があるときだけ出す。
+//! `collect_release_material`（`service/release_candidate.rs`、#252）は、main へ入れる前の材料を集めて利用者に聞くよう
+//! 頼むだけで、答えることも PR を作ることもできない。マージキューを設定したリポジトリがあるときだけ出す。
 //! `enqueue_pr`（マージキューに入れる）は merge と本番投入の承認になるので、企画の設定は見ず、config.json の
 //! `merge_queue` の `dot_enqueue` が `auto` でなければ開く。承認の設定を
 //! 変えるツールと、判断待ちに答えるツールは出さない。
@@ -376,7 +378,7 @@ fn tools() -> Value {
         {
             "name": "start_track_session",
             "annotations": scopes::hints(false, true),
-            "description": format!("Track の Issue の worktree で、作業用のセッションを始める。作業で触る区画（lanes）がほかの Track に使われていれば始めず、status が waiting の結果を返す。そのときは、使っている Track が Done の列に入るかしまわれたら、Deck がこの指示で自動で始める。{APPROVAL_NOTE}"),
+            "description": format!("Track の Issue の worktree で、作業用のセッションを始める。作業で触る区画（lanes）がほかの Track に使われていれば始めず、status が waiting の結果を返す。そのときは、使っている Track が Done の列に入るかしまわれたら、Deck がこの指示で自動で始める。ホストの枠か機械の重さで始められないときも waiting で、順番待ちに入り、空きしだい Deck が自動で始める。{APPROVAL_NOTE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -387,7 +389,7 @@ fn tools() -> Value {
                     "model": { "type": "string", "description": "作業に使うモデル（sonnet、opus など）。省くと Track のモデル、企画の設定、既定の順" },
                     "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "推論の強さ。省くと企画の設定か既定" },
                     "lanes": LANES_SCHEMA.clone(),
-                    "host": { "type": "string", "description": "起こすホスト（deck_state の hosts にある host。サービスの PC は service でもよい）。省くと、企画で決めた PC か、決めていなければ空き（ディスクの空き、ホストごとの作業の上限、CPU）を見て Deck が選ぶ。空きのないホストは断る" },
+                    "host": { "type": "string", "description": "起こすホスト（deck_state の hosts にある host。サービスの PC は service でもよい）。省くと、企画で決めた PC か、決めていなければ空き（ディスクの空き、ホストごとの作業の上限、メモリ、CPU）を見て Deck が選ぶ" },
                     "clarify": {
                         "type": "object",
                         "description": "作業の前に曖昧な点と食い違いを確かめた結果。asked か none のどちらか1つと、analyzed を渡す（どれか1つは要る）。asked の問いと答えは「作業の前に決めたこと」、analyzed.found は「作業の前に確かめた食い違い」として、Deck が prompt の後ろに足す。企画の書類に constitution.md があれば、clarify を省いても「この企画の原則」として足す",
@@ -447,7 +449,7 @@ fn tools() -> Value {
     ])
 }
 
-/// dot のツール。Slack と Deck の不具合の報告は、使えるときだけ出す。
+/// dot のツール。Slack・Deck の不具合の報告・main へ入れる前の材料は、使えるときだけ出す。
 pub(crate) fn dot_tools(service: &Service) -> Value {
     let mut list = tools();
     if service.slack_enabled()
@@ -459,6 +461,11 @@ pub(crate) fn dot_tools(service: &Service) -> Value {
         && let Some(items) = list.as_array_mut()
     {
         items.push(crate::service::report_deck_issue_tool());
+    }
+    if service.releases_enabled()
+        && let Some(items) = list.as_array_mut()
+    {
+        items.push(crate::service::collect_release_tool());
     }
     list
 }
@@ -744,6 +751,7 @@ pub(crate) fn duet_call(
         "deck_state" => {
             let options = StateOptions::from_arguments(arguments)?;
             let mut summary = state_summary(service.snapshot()?, &all, &options);
+            service.mark_waiting_tracks(&mut summary);
             if options.wants("hosts") {
                 summary["hosts"] = hosts_summary(service, &options)?;
             }
@@ -897,6 +905,7 @@ fn call(
         "deck_state" => {
             let options = StateOptions::from_arguments(arguments)?;
             let mut summary = state_summary(service.snapshot()?, &in_scope, &options);
+            service.mark_waiting_tracks(&mut summary);
             if options.wants("ideas") {
                 let in_scope = |p: &ProjectId| in_scope(p) && options.project_matches(p);
                 summary["ideas"] = ideas_summary(service, &in_scope, scope.is_none());
@@ -940,6 +949,7 @@ fn call(
         "report_deck_issue" => service.dot_report_deck_issue(coordinator, arguments),
         "ask_user" => service.dot_ask(coordinator, arguments),
         "supersede_asks" => service.dot_supersede_asks(coordinator, arguments),
+        "collect_release_material" => service.dot_collect_release(coordinator, arguments),
         "request_go_ahead" => service.dot_request_go_ahead(coordinator, arguments),
         "post_to_gateway" => service.dot_post_to_gateway(coordinator, arguments),
         "create_track" => {

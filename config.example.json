@@ -29,7 +29,6 @@
     "works_interval_secs": 1800,
     "work_pr_interval_secs": 60,
     "reports_limit_gib": 20,
-    "max_work_sessions": 4,
     "github_projects_write": false,
     "github_accounts": {
         "example-org": "/path/to/gh-config/example-org"
@@ -74,7 +73,7 @@
     "preview": {
         "bind": "127.0.0.1:28767"
     },
-    "idle_stop_secs": 3600,
+    "idle_stop_secs": 900,
     "devices": [
         {
             "id": "my-laptop",
