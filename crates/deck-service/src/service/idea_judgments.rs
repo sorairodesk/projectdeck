@@ -45,6 +45,10 @@ const BATCH: usize = 15;
 /// AI に渡す本文・コメント1つの長さの上限（文字数）と、コメントの数の上限（新しい方から）。
 const BODY_CHARS: usize = 2000;
 const COMMENT_CHARS: usize = 600;
+/// 要相談への答えのコメントの頭と、AI に渡す長さの上限（文字数）。答えの後ろに書いた条件を落とさないよう、
+/// 問いと答えの全部が入る長さにする。
+const ANSWER_HEAD: &str = "要相談への答え（利用者が Deck で記入）";
+const ANSWER_CHARS: usize = IDEA_ANSWER_MAX_CHARS + 600;
 const COMMENTS: usize = 5;
 /// 重なりを見るために渡す、ほかの Idea と作業の題の数の上限。
 const OTHERS: usize = 300;
@@ -765,20 +769,21 @@ fn fingerprint(title: &str, materials: &[&IdeaMaterial], comments: bool) -> Stri
         .collect()
 }
 
-/// 判定役に渡す形にする。`answer` は、まだ読んでいない利用者の答え（[`answer_comment`] の文）。外の人の
-/// コメントに押し出されて材料に見えなければ、足して渡す。
+/// 判定役に渡す形にする。`answer` は、まだ読んでいない利用者の答え（[`answer_comment`] の文）で、
+/// 材料に見えなくても（外の人のコメントに押し出された、GitHub からまだ返らない）必ず渡す。
 fn to_judge(target: &Target, materials: &[&IdeaMaterial], answer: Option<&String>) -> IdeaToJudge {
     let bodies: Vec<&str> = materials.iter().map(|m| m.body.trim()).collect();
-    let mut comments: Vec<&String> = materials.iter().flat_map(|m| &m.comments).collect();
-    // GitHub は改行を CRLF で返すことがある。
-    let seen = |answer: &str| {
-        comments
-            .iter()
-            .any(|c| c.replace("\r\n", "\n").trim() == answer.trim())
+    // まだ読んでいない答えは、ほかのコメントの数に押し出されないよう、いつも最後に置く。
+    let same = |comment: &str| {
+        // GitHub は改行を CRLF で返すことがある。
+        answer.is_some_and(|answer| comment.replace("\r\n", "\n").trim() == answer.trim())
     };
-    if let Some(answer) = answer.filter(|answer| !seen(answer)) {
-        comments.push(answer);
-    }
+    let mut comments: Vec<&String> = materials
+        .iter()
+        .flat_map(|m| &m.comments)
+        .filter(|comment| !same(comment))
+        .collect();
+    comments.extend(answer);
     IdeaToJudge {
         reference: String::new(),
         number: Some(target.issue.number().0),
@@ -787,7 +792,10 @@ fn to_judge(target: &Target, materials: &[&IdeaMaterial], answer: Option<&String
         body: cut(&bodies.join("\n\n"), BODY_CHARS),
         comments: comments[comments.len().saturating_sub(COMMENTS)..]
             .iter()
-            .map(|c| cut(c.trim(), COMMENT_CHARS))
+            .map(|c| {
+                let answer = c.starts_with(ANSWER_HEAD);
+                cut(c.trim(), if answer { ANSWER_CHARS } else { COMMENT_CHARS })
+            })
             .collect(),
         merged_prs: materials
             .iter()
@@ -809,7 +817,7 @@ fn plain(text: &str) -> String {
 
 /// 答えのコメント。問いは受けたときに [`plain`] を通してある。
 fn answer_comment(question: &str, answer: &str) -> String {
-    format!("要相談への答え（利用者が Deck で記入）\n\n> {question}\n\n{answer}")
+    format!("{ANSWER_HEAD}\n\n> {question}\n\n{answer}")
 }
 
 fn cut(text: &str, max: usize) -> String {

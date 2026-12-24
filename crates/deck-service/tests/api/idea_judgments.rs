@@ -829,3 +829,49 @@ async fn judgments_of_a_withheld_project_stay_out_of_the_gateway() {
     assert_eq!(shown["content_withheld"], false);
     assert_eq!(shown["items"][0]["title"], "秘密の案");
 }
+
+#[tokio::test]
+async fn a_new_answer_reaches_the_judge_whole_behind_any_number_of_our_comments() {
+    let j = ideas(&["費用の案"]);
+    j.judge.answer("費用", IdeaVerdict::Ask);
+    let row = j.run().await.rows[0].clone();
+    let text = format!("{}。ただし月に1回まで", "使う".repeat(900));
+    read::<IdeaAnswer>(j.answer(&row, &text, "a1").await).await;
+    // 答えのあとに、Deck の名義のコメントがいくつも付いた。
+    let mut comments = j.comments();
+    comments.extend((1..=9).map(|n| format!("進み具合 {n}")));
+    {
+        let mut state = j.materials.0.lock().unwrap();
+        state.materials.get_mut(&1).unwrap().comments = comments;
+    }
+    j.run().await;
+    let (sent, _) = j.judge.calls().pop().unwrap();
+    let last = sent[0].comments.last().unwrap();
+    assert!(last.ends_with("ただし月に1回まで"), "{last}");
+    assert_eq!(sent[0].comments.len(), 5);
+    assert_eq!(sent[0].comments[3], "進み具合 9");
+}
+
+#[tokio::test]
+async fn an_answer_that_github_returns_late_costs_one_more_read_and_a_failure_keeps_it() {
+    let j = ideas(&["費用の案"]);
+    j.judge.answer("費用", IdeaVerdict::Ask);
+    let row = j.run().await.rows[0].clone();
+    read::<IdeaAnswer>(j.answer(&row, "使う", "a1").await).await;
+    // 失敗した回では答えの印が残り、次に読み直す。
+    j.judge.fail(Some("枠切れ"));
+    assert!(j.run().await.rows[0].answer.is_some());
+    j.judge.fail(None);
+    assert!(j.run().await.rows[0].answer.is_none());
+    assert_eq!(j.judge.calls().len(), 3);
+    // 遅れて見えたコメントは中身の違いなので、1回だけ読む。
+    let posted = j.comments();
+    {
+        let mut state = j.materials.0.lock().unwrap();
+        state.materials.get_mut(&1).unwrap().comments = posted;
+    }
+    for _ in 0..3 {
+        j.run().await;
+    }
+    assert_eq!(j.judge.calls().len(), 4);
+}
