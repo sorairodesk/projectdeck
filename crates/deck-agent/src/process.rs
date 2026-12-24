@@ -14,8 +14,8 @@ use serde_json::json;
 
 use crate::{
     AgentError, CHAT_TOOLS, COORDINATOR_MCP_TOOLS, ClaudeCodeExecutor, CliChild, CliInput,
-    CliLauncher, CliReader, CliWriter, Executor, HeldChild, LaunchFailure, LaunchSpec, ProcessExit,
-    RemoteHost, SshKeys, StartFrom, Supervision, WORK_ASK_RULES,
+    CliLauncher, CliReader, CliWriter, Executor, HeldChild, LaunchFailure, LaunchSpec,
+    PreparedLaunch, ProcessExit, RemoteHost, SshKeys, StartFrom, Supervision, WORK_ASK_RULES,
     exec_cgroup::{ExecCell, ExecCgroup, ExecRoot},
     launch_push_branch, own_push_rules,
 };
@@ -552,7 +552,7 @@ impl CliLauncher for ProcessCliLauncher {
     ) -> Result<CliChild<ProcessCliWriter, ProcessCliReader>, AgentError> {
         if self.cells.is_none() {
             return self
-                .spawn_child(spec, false)
+                .spawn_child(spec, None, false)
                 .map_err(|failure| failure.error);
         }
         // cgroup を使うときは、止めておいて入れてから動かす。
@@ -568,7 +568,19 @@ impl CliLauncher for ProcessCliLauncher {
     /// 決められる（[`CliWriter::release`] で動かす）。別の端末（ssh）や unix でない環境は、止められないので
     /// 最初から動かす。
     fn launch_held(&self, spec: &LaunchSpec) -> HeldChild<ProcessCliWriter, ProcessCliReader> {
-        self.spawn_child(spec, self.can_hold(spec))
+        self.spawn_child(spec, None, self.can_hold(spec))
+    }
+
+    fn launch_prepared(
+        &self,
+        spec: &LaunchSpec,
+        prepared: &PreparedLaunch,
+    ) -> HeldChild<ProcessCliWriter, ProcessCliReader> {
+        if !self.can_hold(spec) {
+            let error = "検査を通った内容からは、止めておける起動先でだけ起こす";
+            return Err(AgentError::Spawn(error.into()).into());
+        }
+        self.spawn_child(spec, Some(prepared), true)
     }
 
     fn can_hold(&self, spec: &LaunchSpec) -> bool {
@@ -584,11 +596,23 @@ impl CliLauncher for ProcessCliLauncher {
     }
 }
 
+/// 検査を通った実行先・引数・作業フォルダ。環境は [`ProcessCliLauncher::spawn_child`] が最後に決める。
+fn prepared_command(prepared: &PreparedLaunch) -> Result<Command, AgentError> {
+    // 名前だけだと PATH から探すので、検査したものと違うものが動き得る。
+    let program = prepared.program.as_deref();
+    let program = program
+        .filter(|program| program.is_absolute())
+        .ok_or_else(|| AgentError::Spawn("検査を通った実行ファイルがない".into()))?;
+    let mut command = Command::new(program);
+    command.args(&prepared.argv).current_dir(&prepared.cwd);
+    Ok(command)
+}
+
 /// 実行役のプログラムの前に、自分を止めるシェルを挟む。環境・作業フォルダ・引数はそのまま引き継ぐ。
 ///
 /// 写せるのは、環境変数の追加・削除と作業フォルダ・引数だけ。環境を丸ごと消す指定（`env_clear`）は
-/// [`Command`] から読み出せず、写せない。`env_clear` を使う起動を足すなら、止めるシェルの側（ここ）にも同じ
-/// 指定が要る（ないと、消したはずの環境が実行役に渡る）。
+/// [`Command`] から読み出せず、写せない。だから、親の環境を引き継がない起動では、シェルを挟んだ後で消す
+/// （`spawn_child` の最後）。
 ///
 /// `cell` があるときは、再開したあと、実行役に替わる前に、シェル自身が今の cgroup の道のりを確かめ、違えば
 /// 実行役を起こさずに終わる。親が cgroup に入れる前に落ち、孤児になったグループに kernel が SIGCONT を送った
@@ -635,9 +659,13 @@ impl ProcessCliLauncher {
     fn spawn_child(
         &self,
         spec: &LaunchSpec,
+        prepared: Option<&PreparedLaunch>,
         hold: bool,
     ) -> HeldChild<ProcessCliWriter, ProcessCliReader> {
-        let mut command = self.command(spec)?;
+        let mut command = match prepared {
+            Some(prepared) => prepared_command(prepared)?,
+            None => self.command(spec)?,
+        };
         drop_inherited_env(&mut command, inherited_session_env(std::env::vars_os()));
         // 接続先の実行は、手元の cgroup では終わりを確かめられないので、入れない。
         let cells = self.cells.as_ref().filter(|_| spec.remote.is_none());
@@ -686,6 +714,13 @@ impl ProcessCliLauncher {
                     .zip(proc_file.as_deref())
                     .map(|(cell, file)| (cell.path(), file)),
             );
+        }
+        if let Some(prepared) = prepared {
+            // 止めるシェルも、親の環境なしで動かす。ここより後で環境を足さない。
+            command
+                .env_clear()
+                .envs(prepared.env.iter().map(|(key, value)| (key, value)))
+                .env(group::UNIT_ENV, group::new_unit());
         }
         command
             .stdin(Stdio::piped())
@@ -2571,6 +2606,161 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
                 child.stdin.try_wait().unwrap().is_some()
             });
             wait_for("孫の終わり", || !alive(grandchild));
+        }
+    }
+
+    /// 親に決まった環境だけを渡して、試験 `name` を起こし直す（親の環境が子に届くかを見るため）。起こし直した側では
+    /// `true`。
+    fn in_a_known_environment(name: &str) -> bool {
+        const AGAIN: &str = "DECK_TEST_KNOWN_ENV";
+        if std::env::var_os(AGAIN).is_some() {
+            return true;
+        }
+        let output = Command::new("/proc/self/exe")
+            .args(["--exact", &format!("process::tests::{name}")])
+            .env_clear()
+            .envs([
+                (AGAIN, "1"),
+                ("PATH", "/usr/bin:/bin"),
+                ("HOME", "/home/parent"),
+                ("GH_TOKEN", "secret"),
+                ("OPENAI_API_KEY", "secret"),
+                ("ANTHROPIC_API_KEY", "secret"),
+                ("CLAUDECODE", "1"),
+                ("CLAUDE_CODE_ENTRYPOINT", "parent"),
+                ("ORCA_TASK", "1"),
+            ])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("1 passed"), "{output:?}");
+        false
+    }
+
+    /// 届いた引数・環境・作業フォルダを、自分の置き場所に書く実行役。
+    fn recorder(dir: &Path) -> PathBuf {
+        let at = dir.display();
+        let body = format!(
+            "cat /proc/$$/environ > '{at}/env'\npwd > '{at}/cwd'\n: > '{at}/args'\nfor arg in \"$@\"; do printf '%s\\0' \"$arg\" >> '{at}/args'; done"
+        );
+        script(dir, "recorder", &body)
+    }
+
+    /// 子が終わるのを待ち、[`recorder`] が書いたものを読む。シェルが足す名前は除く。
+    fn received(
+        dir: &Path,
+        mut child: ProcessCliWriter,
+    ) -> (
+        Vec<String>,
+        std::collections::BTreeMap<String, String>,
+        String,
+    ) {
+        assert_eq!(child.wait().unwrap().code, Some(0));
+        let list = |name: &str| -> Vec<String> {
+            let text = fs::read_to_string(dir.join(name)).unwrap();
+            text.split_terminator('\0').map(String::from).collect()
+        };
+        let env = list("env");
+        let env = env.iter().map(|item| item.split_once('=').unwrap());
+        let env = env.filter(|(key, _)| !["PWD", "SHLVL", "_", "OLDPWD"].contains(key));
+        let env = env.map(|(key, value)| (key.to_string(), value.to_string()));
+        let cwd = fs::read_to_string(dir.join("cwd")).unwrap();
+        (list("args"), env.collect(), cwd.trim_end().to_string())
+    }
+
+    /// 検査を通った内容からの起動では、親の環境も `spec` の引数・環境も届かない。止めるシェルにも効く。
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_prepared_launch_receives_only_what_was_prepared() {
+        if !in_a_known_environment("a_prepared_launch_receives_only_what_was_prepared") {
+            return;
+        }
+        for cells in [false, true] {
+            let dir = TempDir::new();
+            let fake = crate::testing::FakeCgroup::new();
+            let mut launcher = ProcessCliLauncher::default().with_program("/no/such/claude");
+            if cells {
+                launcher = launcher.with_exec_cgroup(&fake.ready());
+            }
+            let other = TempDir::new();
+            let mut spec = work(other.path());
+            spec.env = vec![("GH_CONFIG_DIR".into(), "/gh".into())];
+            let env = [("CODEX_HOME", "/ch"), ("HOME", "/h"), ("PATH", "/bin")];
+            let mut prepared = PreparedLaunch {
+                program: Some(recorder(dir.path())),
+                version: None,
+                cwd: dir.path().into(),
+                argv: vec!["app-server".into(), "a b".into()],
+                env: env.map(|(k, v)| (k.into(), v.into())).into(),
+                approval_policy: None,
+                sandbox: None,
+                required_capabilities: Vec::new(),
+                inputs: None,
+            };
+            let mut child = launcher.launch_prepared(&spec, &prepared).unwrap().stdin;
+            child.release().unwrap();
+            let (args, mut received, cwd) = received(dir.path(), child);
+            assert_eq!(args, prepared.argv);
+            assert_eq!(Path::new(&cwd), dir.path().canonicalize().unwrap());
+            assert!(received.remove(group::UNIT_ENV).is_some());
+            let received = received.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+            assert_eq!(received.collect::<Vec<_>>(), env, "cell={cells}");
+
+            // 名前だけの実行先（PATH から探すことになる）と、止めておけない起動先は断る。
+            spec.remote = remote_spec(dir.path(), dir.path()).remote;
+            assert!(launcher.launch_prepared(&spec, &prepared).is_err());
+            spec.remote = None;
+            for program in [None, Some("recorder".into())] {
+                prepared.program = program;
+                assert!(launcher.launch_prepared(&spec, &prepared).is_err());
+            }
+        }
+    }
+
+    /// Claude に届くものは、止めておいて起こしても、そのまま起こしても同じ。期待する一覧は、Codex の起動をつなぐ
+    /// 前のコードで確かめた。
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn claude_receives_the_parent_environment_and_what_deck_adds() {
+        if !in_a_known_environment("claude_receives_the_parent_environment_and_what_deck_adds") {
+            return;
+        }
+        for (held, cells) in [(false, false), (true, false), (true, true)] {
+            let dir = TempDir::new();
+            let fake = crate::testing::FakeCgroup::new();
+            let mut launcher = ProcessCliLauncher::default().with_program(recorder(dir.path()));
+            if cells {
+                launcher = launcher.with_exec_cgroup(&fake.ready());
+            }
+            let mut spec = work(dir.path());
+            spec.env = vec![("GH_CONFIG_DIR".into(), "/gh".into())];
+            let child = if held {
+                let mut child = launcher.launch_held(&spec).unwrap().stdin;
+                child.release().unwrap();
+                child
+            } else {
+                launcher.launch(&spec).unwrap().stdin
+            };
+            let (args, mut env, cwd) = received(dir.path(), child);
+            assert_eq!(args, claude_args(&spec).unwrap());
+            assert_eq!(Path::new(&cwd), dir.path().canonicalize().unwrap());
+            assert!(env.remove(group::UNIT_ENV).is_some());
+            let env: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            assert_eq!(
+                env,
+                [
+                    ("ANTHROPIC_API_KEY", "secret"),
+                    ("CLAUDE_CODE_BG_TASKS_REPORT_RUNNING", "0"),
+                    ("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1"),
+                    ("CLAUDE_CODE_ENTRYPOINT", "project-deck"),
+                    ("DECK_TEST_KNOWN_ENV", "1"),
+                    ("GH_CONFIG_DIR", "/gh"),
+                    ("HOME", "/home/parent"),
+                    ("OPENAI_API_KEY", "secret"),
+                    ("PATH", "/usr/bin:/bin"),
+                ],
+                "held={held} cell={cells}"
+            );
         }
     }
 }

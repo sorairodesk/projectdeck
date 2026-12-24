@@ -311,23 +311,6 @@ where
         }
     }
 
-    /// 起動の前に CLI の版が要る実行役のために、版を読む。停止の監督の外で実行ファイルを動かさないので、停止ポートが
-    /// あるときは読まない（版が要る実行役は、起動の前の検査で断られる）。要らない実行役では読まない。
-    fn version_before_launch(&self, spec: &LaunchSpec) -> Option<String> {
-        if self.stop_port.is_some() || !self.launcher.executor().requires_verified_version() {
-            return None;
-        }
-        // 版の読み取りは裏で進む。起動の期限の枠内で待つ。
-        let deadline = Instant::now() + self.init_timeout;
-        loop {
-            let version = self.launcher.cli_version(spec);
-            if version.is_some() || Instant::now() >= deadline {
-                return version;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     fn handle(&self, session: &SessionId) -> Result<&Handle<L::Writer>, AgentError> {
         self.sessions
             .get(session)
@@ -525,18 +508,19 @@ where
         spec.session_id = Some(id.clone());
         // 起動の前の検査（#90 設計 v2.9 §2.1）。Claude の既定は失敗しない。停止ポートの席を取る前に行い、断ったら
         // 何も起動せず、登録も残さず、他の実行役へ自動で代わらない。
-        let verified_version = self.version_before_launch(&spec);
         let kind = if matches!(spec.start, StartFrom::Resume(_)) {
             LaunchKind::Resume
         } else {
             LaunchKind::Start
         };
-        self.launcher
+        let prepared = self
+            .launcher
             .executor()
             .prepare_launch(&LaunchPreparationRequest {
                 spec: &spec,
                 kind,
-                cli_version: verified_version.clone(),
+                supervision: self.launcher.supervision(&spec),
+                inputs: self.launcher.executor().inspect_launch(&spec),
                 resume: self.resume_binding.clone(),
             })
             .map_err(refused)?;
@@ -624,13 +608,21 @@ where
             self.used_generations.extend(launch_generation);
             // 子は停止状態で起こす（実行役のプログラムはまだ動かない）。OS のハンドルとプロセスグループを
             // 持った状態で、監督者を結び付け、フェンスをもう一度確かめてから動かす。
+            let launch = || match &prepared.program {
+                None => self.launcher.launch_held(&spec),
+                Some(_) => {
+                    let executor = self.launcher.executor();
+                    executor.recheck_launch(&spec, &prepared).map_err(refused)?;
+                    self.launcher.launch_prepared(&spec, &prepared)
+                }
+            };
             let launched = match &self.stop_port {
                 // 起こした時点で動き出すので、フェンスの更新と直列にする。起こしたものは登録に残り、停止の証拠は
                 // 出せない（登録の監督の方式が `ProcessWide`）。
                 Some(port) if !holds => port
-                    .with_open_fence(|| self.launcher.launch_held(&spec))
+                    .with_open_fence(launch)
                     .unwrap_or_else(|error| Err(AgentError::from(Refusal::from(error)).into())),
-                _ => self.launcher.launch_held(&spec),
+                _ => launch(),
             };
             match launched {
                 Ok(CliChild {
@@ -766,10 +758,12 @@ where
         // 起動する CLI の版（#225 の③）。登録後に問い合わせる。読めなくても起動は止めない。
         // 別プロセスで `--version` を動かす問い合わせは、OS の監督（停止の登録）の外で実行役の実行ファイルを
         // 動かすことになるので、停止の監督下では行わない。版は CLI の最初の `init` が知らせる。
-        let version = if gate.is_some() {
+        let version = if prepared.program.is_some() {
+            prepared.version
+        } else if gate.is_some() {
             None
         } else {
-            verified_version.or_else(|| self.launcher.cli_version(&spec))
+            self.launcher.cli_version(&spec)
         };
         if let Some(version) = &version {
             lock(&machine).note_cli_version(version.clone());

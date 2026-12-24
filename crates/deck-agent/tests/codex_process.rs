@@ -7,11 +7,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use codex_support::{DEADLINE, T0, test_profile, ts};
+use codex_support::{DEADLINE, Place, T0, ts, verified};
 use deck_agent::{
-    AgentRuntime, AnswerCause as C, AnswerDelivery as D, ApprovalAnswer, ApprovalChoice,
-    ApprovalRecovery as R, CliRuntime, CodexAppServerExecutor, ExecutorRoute, LaunchSpec,
-    ProcessCliLauncher,
+    AgentError, AgentRuntime, AnswerCause as C, AnswerDelivery as D, ApprovalAnswer,
+    ApprovalChoice, ApprovalRecovery as R, CliChild, CliLauncher, CliRuntime,
+    CodexAppServerExecutor, Executor, ExecutorRoute, HeldChild, LaunchSpec, PreparedLaunch,
+    ProcessCliLauncher, ProcessCliReader, ProcessCliWriter, Supervision,
 };
 use deck_api::{DeckEvent, HostId, SessionState};
 use serde_json::Value;
@@ -21,29 +22,56 @@ fn fake_server() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_fake_app_server"))
 }
 
-/// 専用の一時ディレクトリ（`target/tmp`）に、作業フォルダとログを作る。
-fn scratch(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("codex-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// 本物の起動役に、実行ごとの cgroup で動くと名乗らせる（試験の機械にはない）。
+struct InUnit(ProcessCliLauncher);
+
+impl CliLauncher for InUnit {
+    type Writer = ProcessCliWriter;
+    type Reader = ProcessCliReader;
+
+    fn executor(&self) -> &dyn Executor {
+        self.0.executor()
+    }
+    fn launch(
+        &self,
+        spec: &LaunchSpec,
+    ) -> Result<CliChild<Self::Writer, Self::Reader>, AgentError> {
+        self.0.launch(spec)
+    }
+    fn launch_held(&self, spec: &LaunchSpec) -> HeldChild<Self::Writer, Self::Reader> {
+        self.0.launch_held(spec)
+    }
+    fn launch_prepared(
+        &self,
+        spec: &LaunchSpec,
+        prepared: &PreparedLaunch,
+    ) -> HeldChild<Self::Writer, Self::Reader> {
+        self.0.launch_prepared(spec, prepared)
+    }
+    fn can_hold(&self, spec: &LaunchSpec) -> bool {
+        self.0.can_hold(spec)
+    }
+    fn supervision(&self, _spec: &LaunchSpec) -> Supervision {
+        Supervision::ExecutionUnit
+    }
 }
 
-fn runtime(clock: i64) -> CliRuntime<ProcessCliLauncher> {
+/// `env` は、設定に書いて子に渡す環境変数。
+fn runtime(clock: i64, place: &Place, env: Vec<(String, String)>) -> CliRuntime<InUnit> {
+    let mut profile = place.profile();
+    profile.binary = Some(verified(&fake_server()));
+    profile.env = env;
     let launcher =
-        ProcessCliLauncher::with_executor(Arc::new(CodexAppServerExecutor::new(test_profile())))
-            .with_program(fake_server());
-    CliRuntime::new(launcher, HostId("host".into()))
+        ProcessCliLauncher::with_executor(Arc::new(CodexAppServerExecutor::new(profile)));
+    CliRuntime::new(InUnit(launcher), HostId("host".into()))
         .with_close_grace(Duration::from_secs(2))
         .with_init_timeouts(Duration::from_secs(10), Duration::from_secs(10))
         .with_clock(move || ts(clock))
 }
 
-fn spec(cwd: &PathBuf, env: Vec<(String, String)>) -> LaunchSpec {
-    let mut spec = LaunchSpec::work(cwd);
+fn spec(place: &Place) -> LaunchSpec {
+    let mut spec = place.spec();
     spec.prompt = Some("go".into());
-    spec.env = env;
-    spec.generation = Some(codex_support::new_generation());
     spec
 }
 
@@ -65,18 +93,14 @@ fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
 
 #[test]
 fn real_child_process_round_trip_answers_the_original_request_id_once() {
-    let dir = scratch("roundtrip");
-    let log = dir.join("frames.log");
-    let mut runtime = runtime(T0);
-    let started = runtime
-        .start(spec(
-            &dir,
-            vec![
-                ("FAKE_APP_SERVER_LOG".into(), log.display().to_string()),
-                ("FAKE_APP_SERVER_REQUEST_ID".into(), "\"req-1\"".into()),
-            ],
-        ))
-        .expect("起動できる");
+    let place = Place::new("roundtrip");
+    let log = place.0.join("frames.log");
+    let env = vec![
+        ("FAKE_APP_SERVER_LOG".into(), log.display().to_string()),
+        ("FAKE_APP_SERVER_REQUEST_ID".into(), "\"req-1\"".into()),
+    ];
+    let mut runtime = runtime(T0, &place, env);
+    let started = runtime.start(spec(&place)).expect("起動できる");
     assert_eq!(started.cli_version.as_deref(), Some("0.177.4"));
     let mut events = Vec::new();
     wait_for("判断待ち", || {
@@ -145,18 +169,14 @@ fn real_child_process_round_trip_answers_the_original_request_id_once() {
 
 #[test]
 fn real_child_crash_with_pending_approval_fails_the_session_and_sends_no_accept() {
-    let dir = scratch("crash");
-    let log = dir.join("frames.log");
-    let mut runtime = runtime(T0);
-    let started = runtime
-        .start(spec(
-            &dir,
-            vec![
-                ("FAKE_APP_SERVER_LOG".into(), log.display().to_string()),
-                ("FAKE_APP_SERVER_MODE".into(), "crash_after_request".into()),
-            ],
-        ))
-        .expect("起動できる");
+    let place = Place::new("crash");
+    let log = place.0.join("frames.log");
+    let env = vec![
+        ("FAKE_APP_SERVER_LOG".into(), log.display().to_string()),
+        ("FAKE_APP_SERVER_MODE".into(), "crash_after_request".into()),
+    ];
+    let mut runtime = runtime(T0, &place, env);
+    let started = runtime.start(spec(&place)).expect("起動できる");
     let mut events = Vec::new();
     wait_for("失敗", || {
         events.extend(runtime.drain_events());
@@ -184,18 +204,14 @@ fn real_child_crash_with_pending_approval_fails_the_session_and_sends_no_accept(
 
 #[test]
 fn real_child_with_missing_policy_in_the_thread_response_is_refused() {
-    let dir = scratch("badpolicy");
-    let log = dir.join("frames.log");
-    let mut runtime = runtime(T0);
-    let error = runtime
-        .start(spec(
-            &dir,
-            vec![
-                ("FAKE_APP_SERVER_LOG".into(), log.display().to_string()),
-                ("FAKE_APP_SERVER_MODE".into(), "bad_policy".into()),
-            ],
-        ))
-        .expect_err("起動を断る");
+    let place = Place::new("badpolicy");
+    let log = place.0.join("frames.log");
+    let env = vec![
+        ("FAKE_APP_SERVER_LOG".into(), log.display().to_string()),
+        ("FAKE_APP_SERVER_MODE".into(), "bad_policy".into()),
+    ];
+    let mut runtime = runtime(T0, &place, env);
+    let error = runtime.start(spec(&place)).expect_err("起動を断る");
     assert!(format!("{error}").contains("起動を断った"), "{error}");
     std::thread::sleep(Duration::from_millis(100));
     assert!(

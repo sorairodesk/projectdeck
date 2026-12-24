@@ -3,16 +3,18 @@
 
 #![allow(dead_code)]
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use deck_agent::{
-    AgentError, AgentRuntime, ApprovalAnswer, ApprovalChoice, ApprovalExpiry, CliChild, CliInput,
-    CliLauncher, CliReader, CliRuntime, CliWriter, CodexAppServerExecutor, CodexFaults,
-    CodexProfile, Executor, ExecutorRoute, ExecutorSession, FrameWrite, LaunchGeneration,
-    LaunchSpec, ProcessExit, REQUIRED_CAPABILITIES,
+    AgentError, AgentRuntime, ApprovalAnswer, ApprovalChoice, ApprovalExpiry, BinaryIdentity,
+    CliChild, CliInput, CliLauncher, CliReader, CliRuntime, CliWriter, CodexAppServerExecutor,
+    CodexFaults, CodexProfile, Executor, ExecutorRoute, ExecutorSession, FrameWrite, HeldChild,
+    HomeItem, InputDirs, KnownVersion, LaunchGeneration, LaunchSpec, PreparedLaunch, ProcessExit,
+    REQUIRED_CAPABILITIES, Setting, Supervision, VerifiedBinary, render_config,
 };
 use deck_api::{AttentionKind, DeckEvent, HostId, SessionId, SessionState, Timestamp};
 use serde_json::{Value, json};
@@ -37,7 +39,6 @@ pub struct Script {
     pub cwd: Option<Value>,
     /// `turn/interrupt` を受けたら `turn/completed (interrupted)` を返す。
     pub ack_interrupt: bool,
-    pub cli_version: Option<String>,
 }
 
 impl Default for Script {
@@ -53,7 +54,6 @@ impl Default for Script {
             reviewer: Some("user".into()),
             cwd: None,
             ack_interrupt: false,
-            cli_version: Some("codex-cli 0.177.4".into()),
         }
     }
 }
@@ -277,6 +277,9 @@ pub struct Launcher {
     pub script: Arc<Mutex<Script>>,
     pub worlds: Arc<Mutex<Vec<World>>>,
     pub launches: Arc<AtomicUsize>,
+    pub supervision: Supervision,
+    /// 登録のあと、子を起こす直前（2回目の検査の前）に呼ぶ。
+    pub before_launch: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl CliLauncher for Launcher {
@@ -287,11 +290,30 @@ impl CliLauncher for Launcher {
         self.executor.as_ref()
     }
 
+    fn supervision(&self, _spec: &LaunchSpec) -> Supervision {
+        self.supervision
+    }
+
+    fn can_hold(&self, _spec: &LaunchSpec) -> bool {
+        if let Some(hook) = &self.before_launch {
+            hook();
+        }
+        true
+    }
+
     fn cli_version(&self, _spec: &LaunchSpec) -> Option<String> {
-        self.script.lock().unwrap().cli_version.clone()
+        panic!("Codex では --version を動かさない");
     }
 
     fn launch(&self, _spec: &LaunchSpec) -> Result<CliChild<Writer, Reader>, AgentError> {
+        panic!("検査を通った内容からだけ起こす");
+    }
+
+    fn launch_prepared(
+        &self,
+        _spec: &LaunchSpec,
+        _prepared: &PreparedLaunch,
+    ) -> HeldChild<Writer, Reader> {
         self.launches.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
         let world = World {
@@ -323,9 +345,106 @@ impl deck_agent::HostIsolationCheck for StubIsolation {
     }
 }
 
+/// 仮の版。ハッシュ・名前・値は、固定した版で確かめたものではない。
+pub static KNOWN: [KnownVersion; 1] = [KnownVersion {
+    version: "0.177.4",
+    sha256: "test-binary",
+    codex_home: &[
+        ("config.toml", HomeItem::Settings),
+        ("auth.json", HomeItem::Record),
+        ("sessions", HomeItem::Record),
+    ],
+    settings: &[
+        ("approval_policy", Setting::Text("on-request")),
+        ("features.hooks", Setting::Bool(false)),
+        ("mcp_servers", Setting::EmptyTable),
+        ("notify", Setting::EmptyArray),
+    ],
+    ignored: &["features.unified_exec"],
+}];
+
+/// 検査を通る置き場所の一式。作業フォルダは `work`。
+#[derive(Clone, Debug)]
+pub struct Place(pub PathBuf);
+
+impl Place {
+    pub fn new(name: &str) -> Self {
+        let name = format!("place-{name}-{}", std::process::id());
+        let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        let place = Self(tmp.canonicalize().unwrap().join(name));
+        let _ = std::fs::remove_dir_all(&place.0);
+        for dir in ["work", "codex-home", "home", "etc"] {
+            std::fs::create_dir_all(place.0.join(dir)).unwrap();
+        }
+        let work = place.work();
+        let config = render_config(&KNOWN[0], &[work.to_str().unwrap()]);
+        place.put("codex-home/config.toml", &config);
+        place.put("codex", "binary");
+        // 企画の一番上をここにして、試験を動かすリポジトリの中身を見ないようにする。
+        place.put(".git/HEAD", "ref: refs/heads/main");
+        place
+    }
+
+    pub fn work(&self) -> PathBuf {
+        self.0.join("work")
+    }
+
+    /// 上のフォルダも作って書く。
+    pub fn put(&self, name: &str, text: &str) {
+        let path = self.0.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    pub fn profile(&self) -> CodexProfile {
+        CodexProfile {
+            binary: Some(verified(&self.0.join("codex"))),
+            dirs: Some(InputDirs {
+                codex_home: self.0.join("codex-home"),
+                home: self.0.join("home"),
+                etc_codex: self.0.join("etc/codex"),
+                etc_codex_sha256: None,
+            }),
+            ..base_profile()
+        }
+    }
+
+    pub fn spec(&self) -> LaunchSpec {
+        let mut spec = LaunchSpec::work(self.work());
+        spec.generation = Some(new_generation());
+        spec
+    }
+}
+
+/// 検査を通ったことにした実行ファイル（試験の置き場所は自分で書けるので、本物の検査は通らない）。
+pub fn verified(path: &Path) -> VerifiedBinary {
+    VerifiedBinary {
+        path: path.to_path_buf(),
+        version: KNOWN[0].version,
+        sha256: KNOWN[0].sha256.into(),
+        identity: BinaryIdentity::from(&std::fs::metadata(path).unwrap()),
+    }
+}
+
+/// 中身を変えない試験が、いっしょに使う置き場所。
+fn shared() -> &'static Place {
+    static SHARED: OnceLock<Place> = OnceLock::new();
+    SHARED.get_or_init(|| Place::new("shared"))
+}
+
+/// [`spec`] の作業フォルダ。
+pub fn work() -> &'static str {
+    static WORK: OnceLock<String> = OnceLock::new();
+    WORK.get_or_init(|| shared().work().to_str().unwrap().to_string())
+}
+
 pub fn test_profile() -> CodexProfile {
+    shared().profile()
+}
+
+fn base_profile() -> CodexProfile {
     CodexProfile {
-        allowed_versions: vec!["0.177.4".into()],
+        known_versions: &KNOWN,
         verified_capabilities: REQUIRED_CAPABILITIES.map(String::from).to_vec(),
         host_isolation: Some(std::sync::Arc::new(StubIsolation(true))),
         ..CodexProfile::default()
@@ -375,13 +494,14 @@ pub fn launcher(opts: &Opts) -> Launcher {
         script: Arc::new(Mutex::new(opts.script.clone())),
         worlds: Arc::default(),
         launches: Arc::default(),
+        supervision: Supervision::ExecutionUnit,
+        before_launch: None,
     }
 }
 
 pub fn spec(prompt: Option<&str>) -> LaunchSpec {
-    let mut spec = LaunchSpec::work("/work");
+    let mut spec = shared().spec();
     spec.prompt = prompt.map(String::from);
-    spec.generation = Some(new_generation());
     spec
 }
 
@@ -555,7 +675,7 @@ impl Harness {
 /// 起動して、1件の command 承認が開くところまで進める。
 pub fn with_command_card(rpc: Value) -> (Harness, String, String) {
     let mut h = Harness::new();
-    h.command_request(rpc, "ls", "/work", None);
+    h.command_request(rpc, "ls", work(), None);
     let (id, fp) = h.card(0);
     (h, id, fp)
 }

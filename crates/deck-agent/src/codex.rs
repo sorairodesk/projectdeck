@@ -2,8 +2,8 @@
 //!
 //! [`CodexAppServerExecutor`] は #550 の [`Executor`] の裏に置く。`exec --json` と ACP は使わない。
 //! ワイヤの形は固定スキーマ（契約テストの fixture）が正本で、このファイルの形は「検証済み版の許可リスト」
-//! に載った版でだけ有効になる。**許可リストは既定で空**（実バイナリの契約テストが通るまで、どの版も
-//! 起動できない＝fail closed）。
+//! （[`KNOWN_VERSIONS`]）に載った版でだけ有効になる。**許可リストは空**（実バイナリの契約テストが通るまで、
+//! どの版も起動できない＝fail closed）。
 //!
 //! 承認の扱いは §3：server 発の要求の元 RPC ID は [`ApprovalBindings`] にだけ持ち、人の回答と期限処理が
 //! 同じ表・同じ印で一つの終端だけを取る。許可（accept）は、表示でき、worktree の内側に収まる単発の操作に
@@ -30,13 +30,17 @@ use crate::{
     ExecutorRoute, ExecutorSession, ExpireApprovalErrorKind, ExpiryPlan, ImageInput,
     LaunchGeneration, LaunchKind, LaunchPreparationError, LaunchPreparationRequest, LaunchSpec,
     PermissionDecision, PreparedLaunch, ProviderTurnId, Readiness, ReadinessStage, RecoveryTarget,
-    ResumeBinding, SandboxMode, SessionOutput, StartFrom,
+    ResumeBinding, SandboxMode, SessionOutput, StartFrom, Supervision,
 };
 
-#[allow(dead_code)] // 起動へのつなぎ込みは次の段（#90 N6）。それまでは試験だけが呼ぶ。
 mod binary;
-#[allow(dead_code)] // 同上。
 mod launch_inputs;
+
+pub use binary::{BinaryIdentity, BinaryRefusal, VerifiedBinary, inspect_binary};
+pub use launch_inputs::{
+    HomeItem, InputContent, InputDirs, InputLayer, InputName, InputRefusal, InputRefusalReason,
+    KNOWN_VERSIONS, KnownVersion, LaunchInputs, Setting, inspect_launch_inputs, render_config,
+};
 
 /// 初版の最低の検証候補（これ未満は不可。新しい版も自動では可にしない）。
 pub const MIN_CODEX_VERSION: (u32, u32, u32) = (0, 177, 4);
@@ -63,8 +67,15 @@ pub trait HostIsolationCheck: Send + Sync + std::fmt::Debug {
 /// 検証済み版・方針・隔離の設定。管理側が明示有効化するまで Codex は起動しない。
 #[derive(Debug, Clone)]
 pub struct CodexProfile {
-    /// 検証済みの版の許可リスト（完全一致）。**既定は空**で、どの版も通さない。
-    pub allowed_versions: Vec<String>,
+    /// 固定して確かめた版の表。**既定は [`KNOWN_VERSIONS`]（空）**で、どの実行ファイルも通さない。差し替えるのは
+    /// 試験だけ。
+    pub known_versions: &'static [KnownVersion],
+    /// 調べ終えた実行ファイル（[`inspect_binary`]）。版は、その中身のハッシュで決める。
+    pub binary: Option<VerifiedBinary>,
+    /// Codex が従う設定の置き場所。`CODEX_HOME` と `HOME` はここで決める。
+    pub dirs: Option<InputDirs>,
+    /// `CODEX_HOME` と `HOME` のほかに渡す環境変数（`PATH` など）。親の環境は引き継がない。
+    pub env: Vec<(String, String)>,
     /// 許可リストの版で確かめた能力。[`REQUIRED_CAPABILITIES`] を全て含まなければ起動しない。
     pub verified_capabilities: Vec<String>,
     pub approval_policy: ApprovalPolicy,
@@ -82,7 +93,10 @@ impl Default for CodexProfile {
     /// 既定：on-request・read-only・レビュー先は利用者。許可リストと能力は空（起動不可）。
     fn default() -> Self {
         Self {
-            allowed_versions: Vec::new(),
+            known_versions: KNOWN_VERSIONS,
+            binary: None,
+            dirs: None,
+            env: Vec::new(),
             verified_capabilities: Vec::new(),
             approval_policy: ApprovalPolicy::OnRequest,
             sandbox: SandboxMode::ReadOnly,
@@ -91,6 +105,28 @@ impl Default for CodexProfile {
             host_isolation: None,
             profile_revision: 0,
         }
+    }
+}
+
+impl CodexProfile {
+    /// 実行ファイルの版の行。
+    fn known(&self) -> Option<&'static KnownVersion> {
+        let sha256 = &self.binary.as_ref()?.sha256;
+        self.known_versions.iter().find(|row| row.sha256 == sha256)
+    }
+
+    /// 子に渡す環境の全部。
+    fn child_env(&self, dirs: &InputDirs) -> Option<Vec<(String, String)>> {
+        let mut env = Vec::new();
+        for (key, dir) in [("CODEX_HOME", &dirs.codex_home), ("HOME", &dirs.home)] {
+            // 検査したフォルダと違う所を読ませない。
+            if self.env.iter().any(|(set, _)| set == key) {
+                return None;
+            }
+            env.push((key.to_string(), dir.to_str()?.to_string()));
+        }
+        env.extend(self.env.iter().cloned());
+        Some(env)
     }
 }
 
@@ -229,13 +265,13 @@ impl Executor for CodexAppServerExecutor {
         "codex"
     }
 
-    fn version_args(&self) -> Option<&'static [&'static str]> {
-        Some(&["--version"])
-    }
+    // `version_args` は既定の `None`：版は中身のハッシュで決め、検査していない実行ファイルを `--version` で動かさない。
 
+    /// 検査を通った内容（[`PreparedLaunch`]）からしか起こさない。`spec` から組み立てる道は、どれもここで断る。
     fn args(&self, _spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
-        // 承認方針と sandbox は argv でなく thread 要求で明示する（応答で照合する）。
-        Ok(vec!["app-server".to_string()])
+        Err(AgentError::Spawn(
+            "Codex は、検査を通った内容からだけ起こす".into(),
+        ))
     }
 
     fn launch_env(&self) -> &'static [(&'static str, &'static str)] {
@@ -246,10 +282,6 @@ impl Executor for CodexAppServerExecutor {
 
     fn route(&self) -> ExecutorRoute {
         ExecutorRoute::CodexAppServer
-    }
-
-    fn requires_verified_version(&self) -> bool {
-        true
     }
 
     fn supervise_descendants(&self) -> bool {
@@ -274,6 +306,32 @@ impl Executor for CodexAppServerExecutor {
         ))
     }
 
+    fn inspect_launch(&self, spec: &LaunchSpec) -> Option<LaunchInputs> {
+        let (known, dirs) = (self.profile.known()?, self.profile.dirs.as_ref()?);
+        Some(inspect_launch_inputs(known, dirs, &spec.cwd))
+    }
+
+    fn recheck_launch(
+        &self,
+        spec: &LaunchSpec,
+        prepared: &PreparedLaunch,
+    ) -> Result<(), LaunchPreparationError> {
+        let binary = self.profile.binary.as_ref();
+        if !binary.is_some_and(VerifiedBinary::is_unchanged) {
+            return Err(LaunchPreparationError::BinaryUnverified);
+        }
+        let (Some(before), Some(now)) = (&prepared.inputs, self.inspect_launch(spec)) else {
+            return Err(LaunchPreparationError::ApprovalPolicyRejected);
+        };
+        // 前の結果に断る理由はないので、増えた理由もここに出る。
+        let changed = now.changed_from(before);
+        if !changed.is_empty() {
+            eprintln!("deck-agent: Codex の起動の入力が、検査の後に変わった: {changed:?}");
+            return Err(LaunchPreparationError::ApprovalPolicyRejected);
+        }
+        Ok(())
+    }
+
     fn prepare_launch(
         &self,
         request: &LaunchPreparationRequest<'_>,
@@ -288,11 +346,14 @@ impl Executor for CodexAppServerExecutor {
         if generation.and_then(LaunchGeneration::parse).is_none() {
             return Err(E::InvalidLaunchSpec);
         }
-        let Some(version) = request.cli_version.as_deref().and_then(version_token) else {
+        // 子孫まで終わったと確かめられない所では、作業フォルダを放せない。
+        if request.supervision != Supervision::ExecutionUnit {
+            return Err(E::SupervisionUnavailable);
+        }
+        let (Some(binary), Some(known)) = (&self.profile.binary, self.profile.known()) else {
             return Err(E::BinaryUnverified);
         };
-        let parsed = parse_version(&version).ok_or(E::BinaryUnverified)?;
-        if parsed < MIN_CODEX_VERSION || !self.profile.allowed_versions.contains(&version) {
+        if parse_version(known.version).is_none_or(|version| version < MIN_CODEX_VERSION) {
             return Err(E::UnsupportedVersion);
         }
         // on-failure は旧互換で選べない。on-request 以外は初版の有効設定にしない（never・untrusted も）。
@@ -324,6 +385,21 @@ impl Executor for CodexAppServerExecutor {
         {
             return Err(E::CapabilityUnavailable);
         }
+        let dirs = self.profile.dirs.as_ref();
+        let dirs = dirs.ok_or(E::ApprovalPolicyRejected)?;
+        let env = self.profile.child_env(dirs).ok_or(E::InvalidLaunchSpec)?;
+        let cwd = spec.cwd.to_str().ok_or(E::InvalidLaunchSpec)?;
+        let inputs = request.inputs.as_ref();
+        let inputs = inputs.ok_or(E::ApprovalPolicyRejected)?;
+        // 書き直しは、保存先の予約と守りが入る段で足す。それまでは、違えば断るだけ。
+        let configured = inputs.has_config(&render_config(known, &[cwd]));
+        if !configured || !inputs.refusals.is_empty() {
+            let refusals = &inputs.refusals;
+            eprintln!(
+                "deck-agent: Codex の起動の入力を断った: config.toml が予定どおり={configured} {refusals:?}"
+            );
+            return Err(E::ApprovalPolicyRejected);
+        }
         if request.kind == LaunchKind::Resume {
             let ok = match (&request.resume, &self.resume) {
                 (Some(asked), Some(bound)) => {
@@ -339,15 +415,16 @@ impl Executor for CodexAppServerExecutor {
             }
         }
         Ok(PreparedLaunch {
-            program: None,
-            version: Some(version),
+            program: Some(binary.path.clone()),
+            version: Some(known.version.to_string()),
             cwd: spec.cwd.clone(),
+            // 承認方針と sandbox は argv でなく thread 要求で明示する（応答で照合する）。
             argv: vec!["app-server".to_string()],
-            env: Vec::new(),
-            env_remove: Vec::new(),
+            env,
             approval_policy: Some(self.profile.approval_policy),
             sandbox: Some(self.profile.sandbox),
             required_capabilities: REQUIRED_CAPABILITIES.map(String::from).to_vec(),
+            inputs: Some(inputs.clone()),
         })
     }
 }
@@ -628,13 +705,11 @@ impl CodexSession {
                 let Some(agent) = agent.filter(|_| !failed) else {
                     return self.reject(now, out);
                 };
-                // 起動前に読んだ版と、initialize の識別情報の版が食い違えば拒否する。
+                // 実行ファイルの版と、initialize の識別情報の版が食い違うか、版が読めなければ拒否する。
                 let seen = agent
                     .split(|c: char| c == '/' || c.is_whitespace())
                     .find_map(|part| parse_version(part).map(|_| part.to_string()));
-                if let (Some(known), Some(seen)) = (&self.cli_version, &seen)
-                    && known != seen
-                {
+                if self.cli_version.is_some() && self.cli_version != seen {
                     return self.reject(now, out);
                 }
                 self.stage = Stage::AwaitAuth;

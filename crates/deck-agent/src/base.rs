@@ -652,6 +652,16 @@ pub trait CliLauncher: Send + Sync {
     fn launch_held(&self, spec: &LaunchSpec) -> HeldChild<Self::Writer, Self::Reader> {
         Ok(self.launch(spec)?)
     }
+    /// 検査を通った内容（[`crate::PreparedLaunch`]）だけから、[`CliLauncher::launch_held`] と同じく止めたまま起こす。
+    /// 引数も環境も `spec` と親からは取らない。`spec` から組み立てる道に黙って戻らないよう、できない起動役は断る（既定）。
+    fn launch_prepared(
+        &self,
+        _spec: &LaunchSpec,
+        _prepared: &crate::PreparedLaunch,
+    ) -> HeldChild<Self::Writer, Self::Reader> {
+        let error = "この起動役は、検査を通った内容だけからは起こせない";
+        Err(AgentError::Spawn(error.into()).into())
+    }
     /// `spec` の子を、開始を許可するまで動かさずに OS の監督下へ置けるか。置けない起動役（別の端末の ssh、
     /// unix でない環境）は `false`。その起動は、停止のフェンスが開いていると確かめる区間の中で行い、停止の証拠は
     /// 出せない実行として登録する。既定は `true`（試験用の起動役）。

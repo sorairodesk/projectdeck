@@ -40,7 +40,7 @@ fn expiry_outcome(p: XP, d: D, c: XC, r: R) -> ApprovalExpiryOutcome {
 /// 要求を1件開く（availableDecisions を指定できる）。
 fn card_with(opts: Opts, decisions: Option<Value>) -> (Harness, String, String) {
     let mut h = Harness::try_new(opts).expect("起動できる");
-    h.command_request(json!(7), "ls", "/work", decisions);
+    h.command_request(json!(7), "ls", work(), decisions);
     let (id, fp) = h.card(0);
     (h, id, fp)
 }
@@ -984,7 +984,7 @@ fn pool_rejects_before_delegating_and_passes_results_through_unchanged() {
     let world = launcher.worlds.lock().unwrap()[0].clone();
     world.push_json(
         json!({"id": 7, "method": "item/commandExecution/requestApproval",
-        "params": {"threadId":"th1","turnId":"tu1","itemId":"i","command":"ls","cwd":"/work"}}),
+        "params": {"threadId":"th1","turnId":"tu1","itemId":"i","command":"ls","cwd":work()}}),
     );
     let mut events = Vec::new();
     wait("カード", || {
