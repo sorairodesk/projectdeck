@@ -51,6 +51,8 @@ pub const DATA_FILES: &[&str] = &[
     "track-attempts.json",
     // 利用枠が切れて止まった会話を、枠が戻ったら自動で続けるかの設定（#1223）。画面で変えたもの。
     "limit-resume.json",
+    // 画面で保存した、役割ごとの既定のモデルと推論の強さ（#407）。なくすと設定ファイルの値に戻る。
+    "role-models.json",
     // Idea・Track に付けた計測の契約（#205）。ほかから作り直せない。
     "measurement-contracts.json",
     // 候補ごとの計測の結果と判定（#205）。計ったときの契約の写しつきで、ほかから作り直せない。

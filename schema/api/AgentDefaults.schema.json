@@ -43,7 +43,7 @@
               "type": "null"
             }
           ],
-          "description": "省くと `--effort` を渡さず、Claude Code の既定になる。今はどの役割も省く。"
+          "description": "省くと `--effort` を渡さず、Claude Code の既定になる。"
         },
         "model": {
           "description": "`claude --model` に渡す別名か ID。",
@@ -57,7 +57,7 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "役割ごとの既定と、画面で選べる値（`GET /v2/agent-defaults`）。サービスの起動中は変わらない。",
+  "description": "役割ごとの既定と、画面で選べる値（`GET /v2/agent-defaults`）。役割ごとの既定は、画面で保存すると変わる\n（[`crate::RoleModels`]、#407）。",
   "properties": {
     "chat": {
       "$ref": "#/$defs/RoleDefault",

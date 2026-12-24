@@ -151,10 +151,12 @@ mod reports;
 mod restart_permission;
 mod restart_record;
 mod revive;
+mod role_models;
 mod run_outcomes;
 mod said;
 mod schedules;
 mod screen;
+pub(crate) use role_models::RoleNow;
 pub use screen::check_screen_settings;
 pub(crate) use screen::{SCREEN_MCP_PATH, ScreenReply};
 mod search_log;
@@ -312,6 +314,8 @@ pub struct Service {
     limit_stops: Mutex<limit_move::LimitStops>,
     /// 枠切れで止まり、枠が戻ったら続ける会話（`limit_resume.rs`、#1223）。ほかのロックを持ったまま取ってよい。
     limit_resumes: Mutex<limit_resume::LimitResumes>,
+    /// 画面で保存した、役割ごとの既定のモデル（`role_models.rs`、#407）。使うたびに読む。
+    role_models_file: PathBuf,
     /// 裏の作業が動いているセッション（`work_slots.rs`、#807）。ほかのロックを持ったまま取ってよい。
     background: Mutex<work_slots::BackgroundWork>,
     /// 開発の止まりの見張りの覚え（`stall_watch.rs`）。見張りだけが取る。持ったまま `inner` を取る。
@@ -951,6 +955,7 @@ impl Service {
                 data_dir.join(limit_resume::LIMIT_STOPS_FILE),
                 data_dir.join(limit_resume::LIMIT_RESUME_FILE),
             )),
+            role_models_file: data_dir.join(role_models::ROLE_MODELS_FILE),
             background: Mutex::default(),
             stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
             cost_watch: Mutex::new(cost_watch::CostWatch::open(&deps.dots.dir)),

@@ -1,6 +1,6 @@
 //! 作業セッションの起動に使った AI の構成の表と、起動の記録（#225）の表。
 
-use deck_api::{AgentConfigUse, LaunchStamp, SessionId};
+use deck_api::{AgentConfigUse, LaunchStamp, ModelSource, SessionId};
 use rusqlite::{Row, params};
 
 use super::SqliteStore;
@@ -16,7 +16,13 @@ fn used(row: &Row<'_>) -> Result<AgentConfigUse, StoreError> {
     })
 }
 
+/// 画面で保存した既定（[`LaunchStamp::role_model_saved`]、#407）の `model_source` の値。前の版は、知らない層として
+/// 層のない記録に読む。
+const ROLE_SAVED: &str = "role_saved";
+
 fn launched(row: &Row<'_>) -> Result<LaunchStamp, StoreError> {
+    let source: Option<String> = row.get("model_source")?;
+    let role_model_saved = source.as_deref() == Some(ROLE_SAVED);
     Ok(LaunchStamp {
         executor: row.get("executor")?,
         model: row.get("model")?,
@@ -25,7 +31,12 @@ fn launched(row: &Row<'_>) -> Result<LaunchStamp, StoreError> {
         settings_hash: row.get("settings_hash")?,
         at: time(row.get("at")?)?,
         // 後の版が足した層を前の版が読んでも、記録を読めなくしない。
-        model_source: parse_known(row.get("model_source")?),
+        model_source: if role_model_saved {
+            Some(ModelSource::RoleDefault)
+        } else {
+            parse_known(source)
+        },
+        role_model_saved,
         cli_version: row.get("cli_version")?,
         claude_account: row.get("claude_account")?,
         // 印のない行（名前を残す前の版の記録）は `false`。
@@ -92,7 +103,11 @@ impl AgentConfigStore for SqliteStore {
                 text_opt(stamp.effort.as_ref())?,
                 stamp.permission_mode,
                 stamp.settings_hash,
-                text_opt(stamp.model_source.as_ref())?,
+                if stamp.role_model_saved {
+                    Some(ROLE_SAVED.into())
+                } else {
+                    text_opt(stamp.model_source.as_ref())?
+                },
                 stamp.cli_version,
                 stamp.claude_account,
                 stamp.claude_default_login,
@@ -155,6 +170,7 @@ mod tests {
             settings_hash: hash.into(),
             at: Timestamp::from_unix_secs(secs).unwrap(),
             model_source: Some(deck_api::ModelSource::Track),
+            role_model_saved: false,
             cli_version: Some("2.1.33".into()),
             claude_account: Some("lab".into()),
             claude_default_login: false,
@@ -167,6 +183,7 @@ mod tests {
             settings_hash: "h0".into(),
             at: Timestamp::from_unix_secs(5).unwrap(),
             model_source: None,
+            role_model_saved: false,
             cli_version: None,
             claude_account: None,
             claude_default_login: true,
@@ -183,6 +200,15 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // 画面で保存した既定（#407）は、既定の層のまま印を付けて読む。
+        let c = SessionId("c".into());
+        let saved = LaunchStamp {
+            model_source: Some(ModelSource::RoleDefault),
+            role_model_saved: true,
+            ..stamp("h1", 30)
+        };
+        store.add_launch_stamp(&c, &saved).unwrap();
+        assert_eq!(store.launch_stamps(&c).unwrap(), [saved]);
         // 後の版が足した知らない層は、記録ごと捨てずに層なしで読む。
         store
             .connection

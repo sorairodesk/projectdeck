@@ -513,7 +513,12 @@ fn launch_line(launch: &LaunchStamp, offset_secs: i32) -> String {
         None => "モデルの指定なし".into(),
     });
     if let Some(source) = launch.model_source {
-        parts.push(format!("決めた層 {}", enum_name(source)));
+        let saved = if launch.role_model_saved {
+            "（画面で保存）"
+        } else {
+            ""
+        };
+        parts.push(format!("決めた層 {}{saved}", enum_name(source)));
     }
     if let Some(effort) = launch.effort {
         parts.push(format!("推論 {}", enum_name(effort)));
@@ -870,6 +875,7 @@ mod tests {
             settings_hash: "aaaa".into(),
             at: at(60),
             model_source: None,
+            role_model_saved: false,
             cli_version: None,
             claude_account: None,
             claude_default_login: true,
@@ -880,6 +886,7 @@ mod tests {
             permission_mode: Some("bypassPermissions".into()),
             settings_hash: "bbbb".into(),
             model_source: Some(deck_api::ModelSource::Track),
+            role_model_saved: false,
             at: at(120),
             cli_version: Some("2.1.354".into()),
             claude_account: Some("lab".into()),

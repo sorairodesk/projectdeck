@@ -351,6 +351,27 @@ async fn a_schedule_for_the_bot_waits_for_room_and_the_others_do_not() {
     }
 }
 
+/// 画面で保存した統括 bot の既定（#407）のモデルで、予算の決まりを見る。
+#[tokio::test]
+async fn the_saved_bot_model_decides_which_budget_rule_holds_a_schedule() {
+    let h = guarded();
+    crate::budget_policy::busy_five_hours(&h);
+    let rule =
+        r#"{"rules":[{"id":"five","five_hour_percent":80,"model":"haiku","action":"stop"}]}"#;
+    crate::budget_policy::policy(&h, rule);
+    h.service
+        .set_role_model(SetRoleModelRequest {
+            role: SessionRole::Coordinator,
+            model: Some("haiku".into()),
+            effort: None,
+        })
+        .unwrap();
+    add_waking(&h, None).await;
+    h.advance(60);
+    let why = tick(&h).await.waiting.unwrap();
+    assert!(why.contains("予算の決まり"), "{why}");
+}
+
 /// 1時間後に戻る枠切れを残す。`None` は既定のログイン。
 fn limit(h: &Harness, account: Option<&str>, kind: RateLimitKind, known: bool) {
     limit_on(h, Devices::none().service_host(), account, kind, known);

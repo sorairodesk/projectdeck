@@ -132,13 +132,22 @@ impl Service {
         // スレッドの会話は、利用者の発言で起こす。
         spec.started_by = StartedBy::Manual;
         spec.env = self.gh_env_of_session(id);
+        // 層の決め方は `revive.rs` と同じ。
+        let source = if saved.model.is_some() {
+            Some(ModelSource::Request)
+        } else if session.model.is_none() {
+            Some(ModelSource::RoleDefault)
+        } else {
+            None
+        };
         let model = saved.model.or(session.model);
-        spec.model = Some(model.unwrap_or_else(|| self.models.for_role(SessionRole::Chat).into()));
+        spec.model = Some(model.unwrap_or_else(|| self.role_now(SessionRole::Chat).model));
         spec.effort = saved.effort.or(session.effort);
         let info = resume_info(&self.inner, id);
         spec.first_seq = info.first_seq;
         spec.prior_usage = info.prior_usage;
         let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
+        self.note_model_source(&mut stamp, SessionRole::Chat, source);
         stamp.cli_version = runtime.start(spec).map_err(agent_error)?.cli_version;
         self.note_launch(id, stamp);
         self.pump_locked(runtime);
@@ -200,12 +209,20 @@ impl Service {
         };
         let mut spec = launch_spec(SessionRole::Chat, cwd, start, None);
         spec.started_by = StartedBy::Manual;
-        let model = own.model.clone().or(inherited).or(project.model);
-        spec.model = Some(model.unwrap_or_else(|| self.models.for_role(SessionRole::Chat).into()));
-        spec.effort = own.effort.or(project.effort);
+        let fallback = self.role_now(SessionRole::Chat);
+        let (model, source) = [
+            (own.model.clone(), ModelSource::Request),
+            (inherited, ModelSource::Parent),
+            (project.model, ModelSource::Project),
+        ]
+        .into_iter()
+        .find_map(|(model, source)| model.map(|model| (model, source)))
+        .unwrap_or((fallback.model, ModelSource::RoleDefault));
+        spec.model = Some(model);
+        spec.effort = own.effort.or(project.effort).or(fallback.effort);
         spec.prior_usage = prior_usage;
         let session = self
-            .launch(runtime, spec, vec![target], own, None, None)?
+            .launch(runtime, spec, vec![target], own, None, Some(source))?
             .session
             .id;
         let event = DeckEvent::ThreadSessionStarted(ThreadSession {

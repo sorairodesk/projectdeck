@@ -34,6 +34,8 @@ fn dot_at(dir: &TempDir, state: DotState) -> Dot {
         DotFiles::new(dir.path().join("global")),
         DotLaunch {
             model: "opus".into(),
+            model_source: None,
+            role_model_saved: false,
             effort: None,
             instructions: "指示".into(),
             append_files: Vec::new(),

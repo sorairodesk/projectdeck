@@ -93,6 +93,7 @@ fn stamp(model: &str, secs: i64) -> LaunchStamp {
         settings_hash: format!("hash-{model}"),
         at: at(secs),
         model_source: None,
+        role_model_saved: false,
         cli_version: Some("2.1.354".into()),
         claude_account: Some("lab".into()),
         claude_default_login: false,

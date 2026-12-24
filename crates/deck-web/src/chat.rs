@@ -569,6 +569,7 @@ mod tests {
             settings_hash: "0000000000000000".into(),
             at: Timestamp::from_unix_secs(1).unwrap(),
             model_source: None,
+            role_model_saved: false,
             cli_version: version.map(Into::into),
             claude_account: None,
             claude_default_login: false,

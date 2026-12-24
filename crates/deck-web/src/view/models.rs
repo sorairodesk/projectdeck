@@ -1,11 +1,15 @@
-//! 「モデルと推論」のタブ。役割ごとの既定を読み、企画ごとの指定を保存し、セッションが実際に使っている
+//! 「モデルと推論」のタブ。役割ごとの既定（#407）と企画ごとの指定を保存し、セッションが実際に使っている
 //! 値を出す。選択肢はサービスの応答（`GET /v2/agent-defaults`）から作る。企画ごとのハーネス（#296、
 //! `GET /v2/harnesses`）もここで選ぶ。
 
 use crate::view::load::Loaded;
-use deck_api::{AgentDefaults, HarnessesResponse, ProjectId, SettingsTarget};
+use deck_api::{
+    AgentDefaults, HarnessesResponse, ProjectId, RoleModels, SessionRole, SetRoleModelRequest,
+    SettingsTarget,
+};
 use leptos::prelude::*;
 
+use crate::chat::role_label;
 use crate::client;
 use crate::models::{self, Choice};
 use crate::sync::Shared;
@@ -17,6 +21,7 @@ use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_loc
 pub fn ModelsPage(shared: Shared) -> impl IntoView {
     let defaults = load(client::fetch_agent_defaults);
     let harnesses = load(client::fetch_harnesses);
+    let roles = load(client::fetch_role_models);
     let projects = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref().map_or_else(Vec::new, |s| {
@@ -45,7 +50,6 @@ pub fn ModelsPage(shared: Shared) -> impl IntoView {
         {move || match defaults.data.get() {
             None => view! { <Loading /> }.into_any(),
             Some(values) => {
-                let roles = models::role_rows(&values);
                 // 選べるモデルのうち、説明のあるもの（#359）。
                 let notes: Vec<(String, &'static str)> = values
                     .models
@@ -57,22 +61,31 @@ pub fn ModelsPage(shared: Shared) -> impl IntoView {
                     <div class="cards">
                         <section class="card" aria-label="役割ごとの既定">
                             <SectionTitle>"役割ごとの既定"</SectionTitle>
-                            {roles
-                                .into_iter()
-                                .map(|row| {
-                                    view! {
-                                        <p class="reading-row">
-                                            <span>{row.role}</span>
-                                            <span class="meta">
-                                                {format!("モデル {}・推論の強さ {}", row.model, row.effort)}
-                                            </span>
-                                        </p>
-                                    }
-                                })
-                                .collect_view()}
-                            // 役割の既定は設定ファイルで決まり、画面からは変えられない（#358）。
                             <p class="hint">
-                                "役割ごとの既定は、サービスの設定ファイル（config.json の chat_model・work_model・coordinator_model）で決まり、この画面からは変えられません。設定ファイルを直したら、サービスを起動し直すと効きます。企画ごとに変えたいときは、下の「企画の設定」で選びます。"
+                                "会話・Track・企画・ハーネスで決めていないときに使う値です（モデルと推論の強さは、別々に見ます）。保存しても、動いている会話は変わりません。このあと起動する会話から使います（bot は、次に起こしたときから）。"
+                            </p>
+                            {move || {
+                                roles.error.get().map(|error| {
+                                    view! { <Notice kind=NoticeKind::Error>{format!("今の既定を取得できません：{error}")}</Notice> }
+                                })
+                            }}
+                            {move || {
+                                roles.data.with(|r| r.as_ref().and_then(|r| r.read_only.clone())).map(|why| {
+                                    view! { <Notice kind=NoticeKind::Info>{why}</Notice> }
+                                })
+                            }}
+                            <Show when=move || roles.data.with(|r| r.as_ref().is_some_and(|r| r.unreadable))>
+                                <Notice kind=NoticeKind::Error>
+                                    "保存した既定（role-models.json）を読めないので、設定ファイルの値で動いています。ファイルを直すか消すまで、ここからは変えられません。"
+                                </Notice>
+                            </Show>
+                            <ul class="cards">
+                                {[SessionRole::Chat, SessionRole::Work, SessionRole::Coordinator]
+                                    .map(|role| view! { <RoleRow roles=roles values=values role=role /> })
+                                    .collect_view()}
+                            </ul>
+                            <p class="hint">
+                                "Idea の下書きと一括の判定、アイコンの提案、独立レビューは、ここの値ではなく、サービスの設定ファイル（config.json の chat_model・coordinator_model）の値で動きます。"
                             </p>
                         </section>
                         <section class="card" aria-label="選択肢の意味">
@@ -164,6 +177,187 @@ pub fn ModelsPage(shared: Shared) -> impl IntoView {
     }
 }
 
+/// モデルと推論の強さを選ぶ2つの欄。`unset` は「指定しない」の選択肢の文で、モデル、推論の強さの順。
+#[component]
+fn ChoiceFields(
+    name: String,
+    values: StoredValue<AgentDefaults>,
+    shown: Memo<Choice>,
+    unset: (String, &'static str),
+    pick: impl Fn(Choice) + Copy + 'static,
+) -> impl IntoView {
+    let (unset_model, unset_effort) = unset;
+    view! {
+        <label class="meta">
+            "モデル "
+            <select
+                aria-label=format!("{name} のモデル")
+                on:change=change_fn(move |ev| {
+                    let value = event_target_value(&ev);
+                    let model = (!value.is_empty()).then_some(value);
+                    pick(values.with_value(|v| models::with_model(v, &shown.get_untracked(), model)));
+                })
+            >
+                {move || {
+                    let current = shown.get().model;
+                    let options = values.with_value(|v| models::model_options(v, current.as_deref()));
+                    view! {
+                        <option value="" prop:selected=current.is_none()>{unset_model.clone()}</option>
+                        {options
+                            .into_iter()
+                            .map(|model| {
+                                let on = current.as_ref() == Some(&model);
+                                view! {
+                                    <option value=model.clone() prop:selected=on>{model.clone()}</option>
+                                }
+                            })
+                            .collect_view()}
+                    }
+                }}
+            </select>
+        </label>
+        <label class="meta">
+            "推論の強さ "
+            <select
+                aria-label=format!("{name} の推論の強さ")
+                on:change=change_fn(move |ev| {
+                    let effort = models::parse_effort(&event_target_value(&ev));
+                    pick(Choice { effort, ..shown.get_untracked() });
+                })
+            >
+                {move || {
+                    let current = shown.get();
+                    let options = values.with_value(|v| models::effort_options(v, &current));
+                    view! {
+                        <option value="" prop:selected=current.effort.is_none()>{unset_effort}</option>
+                        {options
+                            .into_iter()
+                            .map(|effort| {
+                                let on = current.effort == Some(effort);
+                                view! {
+                                    <option value=effort.as_str() prop:selected=on>{effort.as_str()}</option>
+                                }
+                            })
+                            .collect_view()}
+                    }
+                }}
+            </select>
+        </label>
+    }
+}
+
+/// 役割1つの既定（#407）。変えられない相手には、今の値だけを出す。
+#[component]
+fn RoleRow(
+    roles: Loaded<RoleModels>,
+    values: StoredValue<AgentDefaults>,
+    role: SessionRole,
+) -> impl IntoView {
+    let name = role_label(Some(role));
+    let found = memo(move |_| {
+        roles.data.with(|r| {
+            r.as_ref()
+                .and_then(|r| r.roles.iter().find(|r| r.role == role).cloned())
+        })
+    });
+    let fixed = memo(move |_| {
+        roles.data.with(|r| {
+            r.as_ref()
+                .is_none_or(|r| r.unreadable || r.read_only.is_some())
+        })
+    });
+    let saved =
+        memo(move |_| found.with(|r| r.as_ref().map(models::role_saved).unwrap_or_default()));
+    let edit = RwSignal::new(None::<Choice>);
+    let shown = memo(move |_| edit.get().unwrap_or_else(|| saved.get()));
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let saved_note = RwSignal::new(false);
+    let save = move |_| {
+        let sent = shown.get_untracked();
+        let seen = saved.get_untracked();
+        busy.set(true);
+        error.set(None);
+        saved_note.set(false);
+        spawn_local(async move {
+            let Choice { model, effort } = sent.clone();
+            // 開いている間にほかの画面で変わっていたら、上書きせずに知らせる。
+            let result = match client::fetch_role_models().await {
+                Ok(now) if models::role_choice(&now, role) != seen => {
+                    roles.data.try_set(Some(now));
+                    error.try_set(Some(models::ROLE_MOVED.into()));
+                    busy.try_set(false);
+                    return;
+                }
+                Ok(_) => {
+                    let request = SetRoleModelRequest {
+                        role,
+                        model,
+                        effort,
+                    };
+                    client::set_role_model(request).await
+                }
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(response) => {
+                    roles.data.try_set(Some(response));
+                    // 保存している間に選び直した値は、消さずに残す。
+                    if edit.try_with_untracked(|e| e.as_ref() == Some(&sent)) == Some(true) {
+                        edit.try_set(None);
+                        saved_note.try_set(true);
+                    }
+                }
+                Err(e) => {
+                    error.try_set(Some(e.to_string()));
+                }
+            }
+            busy.try_set(false);
+        });
+    };
+
+    view! {
+        <li>
+            <p>{name}</p>
+            <p class="meta">{move || found.with(|r| r.as_ref().map(models::role_line))}</p>
+            {move || {
+                if fixed.get() {
+                    return None;
+                }
+                let unset = found.with_untracked(|r| r.as_ref().map(models::role_unset))?;
+                Some(view! {
+                    <div class="reading-row">
+                        <ChoiceFields
+                            name=name.to_string()
+                            values=values
+                            shown=shown
+                            unset=(unset, models::EFFORT_UNSET)
+                            pick=move |next| {
+                                edit.set(Some(next));
+                                saved_note.set(false);
+                            }
+                        />
+                        <button
+                            type="button"
+                            aria-label=format!("{name} の既定を保存")
+                            disabled=move || busy.get() || shown.get() == saved.get()
+                            on:click=click_fn(save)
+                        >
+                            {move || if busy.get() { "保存中…" } else { "保存" }}
+                        </button>
+                        {move || saved_note.get().then(|| view! { <span class="hint" role="status">"保存しました"</span> })}
+                    </div>
+                })
+            }}
+            {move || {
+                error.get().map(|error| {
+                    view! { <Notice kind=NoticeKind::Error>{format!("保存できません：{error}")}</Notice> }
+                })
+            }}
+        </li>
+    }
+}
+
 /// 企画1件の指定。直していない間は、保存してある値を追いかける。
 #[component]
 fn ProjectRow(
@@ -215,66 +409,16 @@ fn ProjectRow(
         <li>
             <p>{name.clone()}</p>
             <div class="reading-row">
-                <label class="meta">
-                    "モデル "
-                    <select
-                        aria-label=format!("{name} のモデル")
-                        on:change=change_fn(move |ev| {
-                            let value = event_target_value(&ev);
-                            let model = (!value.is_empty()).then_some(value);
-                            let next = values
-                                .with_value(|v| models::with_model(v, &shown.get_untracked(), model));
-                            edit.set(Some(next));
-                            saved_note.set(false);
-                        })
-                    >
-                        {move || {
-                            let current = shown.get().model;
-                            let options = values
-                                .with_value(|v| models::model_options(v, current.as_deref()));
-                            view! {
-                                <option value="" prop:selected=current.is_none()>{models::INHERIT}</option>
-                                {options
-                                    .into_iter()
-                                    .map(|model| {
-                                        let on = current.as_ref() == Some(&model);
-                                        view! {
-                                            <option value=model.clone() prop:selected=on>{model.clone()}</option>
-                                        }
-                                    })
-                                    .collect_view()}
-                            }
-                        }}
-                    </select>
-                </label>
-                <label class="meta">
-                    "推論の強さ "
-                    <select
-                        aria-label=format!("{name} の推論の強さ")
-                        on:change=change_fn(move |ev| {
-                            let effort = models::parse_effort(&event_target_value(&ev));
-                            edit.set(Some(Choice { effort, ..shown.get_untracked() }));
-                            saved_note.set(false);
-                        })
-                    >
-                        {move || {
-                            let current = shown.get();
-                            let options = values.with_value(|v| models::effort_options(v, &current));
-                            view! {
-                                <option value="" prop:selected=current.effort.is_none()>{models::INHERIT}</option>
-                                {options
-                                    .into_iter()
-                                    .map(|effort| {
-                                        let on = current.effort == Some(effort);
-                                        view! {
-                                            <option value=effort.as_str() prop:selected=on>{effort.as_str()}</option>
-                                        }
-                                    })
-                                    .collect_view()}
-                            }
-                        }}
-                    </select>
-                </label>
+                <ChoiceFields
+                    name=name.clone()
+                    values=values
+                    shown=shown
+                    unset=(models::INHERIT.into(), models::INHERIT)
+                    pick=move |next| {
+                        edit.set(Some(next));
+                        saved_note.set(false);
+                    }
+                />
                 <button
                     type="button"
                     disabled=move || busy.get() || shown.get() == saved.get()

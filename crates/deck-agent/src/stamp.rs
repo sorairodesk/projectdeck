@@ -51,6 +51,7 @@ pub fn launch_stamp(executor: &str, spec: &LaunchSpec, at: Timestamp) -> LaunchS
         at,
         // 起動の仕様はモデルを決めた層を知らない。起こす側が決めたときに入れる（#613）。
         model_source: None,
+        role_model_saved: false,
         // CLI の版は起動するときに読む。起こす側が起動のあとで入れる（[`crate::StartedSession`]、#671）。
         cli_version: None,
         // 作業セッションを起こしたアカウントの名前（#646）。フォルダの道のりは残さない。
@@ -70,6 +71,7 @@ pub fn same_launch(a: &LaunchStamp, b: &LaunchStamp) -> bool {
         && a.executor == b.executor
         && a.model == b.model
         && a.model_source == b.model_source
+        && a.role_model_saved == b.role_model_saved
         && a.effort == b.effort
         && a.permission_mode == b.permission_mode
         && a.settings_hash == b.settings_hash
@@ -267,6 +269,11 @@ mod tests {
         let mut sourced = later.clone();
         sourced.model_source = Some(deck_api::ModelSource::Track);
         assert!(!same_launch(&base, &sourced));
+        // 役割の既定が、設定ファイルの値から画面で保存した値に変わったときも（#407）。
+        sourced.model_source = Some(deck_api::ModelSource::RoleDefault);
+        let mut saved = sourced.clone();
+        saved.role_model_saved = true;
+        assert!(!same_launch(&sourced, &saved));
     }
 
     #[test]

@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use deck_agent::{DotPolicy, PoolLimits, RiskPolicy, SshKeys, TierAction};
-use deck_api::{ApprovalMode, Column, DeviceKind, HostId, Priority, ProjectId, RepoRef, Tag};
+use deck_api::{
+    ApprovalMode, Column, DeviceKind, HostId, Priority, ProjectId, RepoRef, SessionRole, Tag,
+};
 use deck_sources::{Exclusions, GhAccounts, GitHubBoard, ProjectConfig};
 use serde::{Deserialize, Deserializer};
 
@@ -1980,6 +1982,14 @@ impl FileConfig {
                 .coordinator_model
                 .clone()
                 .unwrap_or(fallback.coordinator),
+            in_config: [
+                (&self.chat_model, SessionRole::Chat),
+                (&self.work_model, SessionRole::Work),
+                (&self.coordinator_model, SessionRole::Coordinator),
+            ]
+            .into_iter()
+            .filter_map(|(model, role)| model.is_some().then_some(role))
+            .collect(),
             work_permission_mode: Some(
                 self.work_permission_mode
                     .clone()
@@ -2375,6 +2385,7 @@ mod tests {
             (models.chat.as_str(), models.work.as_str()),
             ("haiku", "opus")
         );
+        assert_eq!(models.in_config, [SessionRole::Chat, SessionRole::Work]);
         assert_eq!(
             config.default_models().work_permission_mode.as_deref(),
             Some("auto")
