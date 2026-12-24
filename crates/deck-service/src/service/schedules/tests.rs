@@ -507,6 +507,42 @@ fn the_bot_is_not_asked_when_it_is_gone_or_the_schedule_was_stopped() {
 }
 
 #[test]
+fn only_one_thread_holds_the_mark_until_it_lets_go() {
+    let h = harness();
+    let schedules = &h.service.schedules;
+    let held = Waking::take(schedules, "sr1");
+    for _ in 0..2 {
+        assert!(Waking::take(schedules, "sr1").is_none());
+    }
+    drop(held);
+    assert!(Waking::take(schedules, "sr1").is_some());
+}
+
+#[test]
+fn a_late_look_does_not_end_a_turn_that_another_thread_moved() {
+    let h = harness();
+    let service = &h.service;
+    with_bot(service);
+    let id = add(service, "見回り");
+    let old = Current {
+        wake: wake(None),
+        ..half_done(Stage::Posting, None)
+    };
+    let moved = Current {
+        wake: wake(Some("qb1")),
+        ..half_done(Stage::Waking, None)
+    };
+    put(service, &id, Some(moved.clone()));
+    let stop = StopSchedulesRequest {
+        project: ProjectId(P.into()),
+        stopped: true,
+    };
+    service.stop_schedules(&stop).unwrap();
+    service.wake_bot(&entry(service, &id), &old, None);
+    assert_eq!(entry(service, &id).current, Some(moved));
+}
+
+#[test]
 fn two_threads_moving_one_turn_ask_the_bot_once() {
     let h = harness();
     let service = &h.service;
@@ -549,7 +585,7 @@ fn a_stop_after_the_look_still_keeps_the_bot_unasked() {
         stopped: true,
     };
     service.stop_schedules(&stop).unwrap();
-    service.wake_bot(&seen, seen.entry(&id).unwrap(), &current, None);
+    service.wake_bot(seen.entry(&id).unwrap(), &current, None);
     let run = entry(service, &id).runs.last().unwrap().clone();
     assert!(!run.asked_bot && run.note.unwrap().contains("止めた"));
     assert!(asked(service).is_empty());

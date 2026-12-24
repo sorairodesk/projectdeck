@@ -247,7 +247,8 @@ struct Waking<'a>(&'a Schedules, &'a str);
 impl<'a> Waking<'a> {
     fn take(schedules: &'a Schedules, run: &'a str) -> Option<Self> {
         let first = lock(&schedules.state).waking.insert(run.to_owned());
-        first.then_some(Self(schedules, run))
+        // `then_some` だと、取れなかったときも作って捨て、ほかのスレッドの印を消す。
+        first.then(|| Self(schedules, run))
     }
 }
 
@@ -983,7 +984,7 @@ impl Service {
                         }
                         Err(_) => return,
                     };
-                    self.wake_bot(&saved, entry, current, note);
+                    self.wake_bot(entry, current, note);
                     false
                 }
                 // 前の実行が、1通を入れる前か後に落ちた。
@@ -1052,7 +1053,7 @@ impl Service {
     ///
     /// 入れる ID を先に残してから入れる。順番待ちに入れれば、渡すのと、停止や保護の確かめは
     /// `send_queue.rs` が受け持つ。
-    fn wake_bot(&self, saved: &Saved, entry: &Entry, current: &Current, note: Option<String>) {
+    fn wake_bot(&self, entry: &Entry, current: &Current, note: Option<String>) {
         let (id, run) = (entry.id.as_str(), current.run.as_str());
         let end = |why: Option<&str>, asked_bot: bool| {
             let notes: Vec<&str> = note.as_deref().into_iter().chain(why).collect();
@@ -1069,10 +1070,6 @@ impl Service {
         let Some(_waking) = Waking::take(&self.schedules, run) else {
             return;
         };
-        let stopped = "予定を止めたので、bot には頼んでいない";
-        if !entry.enabled || saved.stopped(&entry.project) {
-            return end(Some(stopped), false);
-        }
         let dot = coordinator_id(&entry.project);
         if !lock(&self.dots).contains_key(&dot) {
             return end(Some("この企画に bot がいないので、頼んでいない"), false);
@@ -1080,17 +1077,18 @@ impl Service {
         let text = format!("{SCHEDULE_NOTICE}{}\n{}", wake_head(current), wake.text);
         let target = QueueTarget::Coordinator(dot);
         let message = self.new_bot_message(target, wake.repos.clone(), text);
-        // 上で見たあとに止めたのも拾うよう、段を進めるのと同じ書き込みの中でもう一度見る。
+        // 止めたのを取りこぼさないよう、段を進めるのと同じ書き込みの中で見る。
         let begun = self.schedules.update(|saved| {
             let stops = saved.stopped(&entry.project);
             let now = saved.entry_mut(id).filter(|entry| running(entry, run));
             let now = now.ok_or_else(|| not_found("動いている回"))?;
-            if stops || !now.enabled {
-                return Ok(false);
-            }
+            let stops = stops || !now.enabled;
             // ほかのスレッドが先に進めていたら、触らない。
             let current = now.current.as_mut().filter(|c| c.stage == Stage::Posting);
             let current = current.ok_or_else(|| conflict("ほかのスレッドが進めた"))?;
+            if stops {
+                return Ok(false);
+            }
             current.stage = Stage::Waking;
             if let Some(wake) = &mut current.wake {
                 wake.message = Some(message.id.0.clone());
@@ -1099,7 +1097,7 @@ impl Service {
         });
         match begun {
             Ok(true) => {}
-            Ok(false) => return end(Some(stopped), false),
+            Ok(false) => return end(Some("予定を止めたので、bot には頼んでいない"), false),
             Err(_) => return,
         }
         let put = lock(&self.inner).store.put_bot_messages(&[message]);
