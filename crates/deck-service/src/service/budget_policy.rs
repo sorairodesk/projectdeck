@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::bot_control::fenced;
 use super::*;
 
 /// 決まりのファイル（`<data_dir>` の下）。
@@ -390,14 +391,16 @@ impl Service {
     }
 
     /// 新しく始める作業セッションの前に、予算の決まりを見る（決まりはモジュールの説明）。`model` と
-    /// `source` は決まったモデルと、それを決めた層。`runtime` のロックを持ったまま、`inner` を持たずに
-    /// 呼ぶ。作業フォルダを用意する前に呼ぶ（止めるときに用意しない）。
+    /// `source` は決まったモデルと、それを決めた層、`by` は始める側。bot が始めるときに bot が停止していれば、
+    /// 判断待ちを出さずに断る。`runtime` のロックを持ったまま、`inner` を持たずに呼ぶ。作業フォルダを用意する
+    /// 前に呼ぶ（止めるときに用意しない）。
     pub(super) fn budget_gate(
         &self,
         role: SessionRole,
         targets: &[BindingTarget],
         model: String,
         source: ModelSource,
+        by: StartedBy,
     ) -> Result<Gate, ApiError> {
         if role != SessionRole::Work {
             return Ok(Gate::start(model));
@@ -442,11 +445,11 @@ impl Service {
         let fixed = matches!(source, ModelSource::Request | ModelSource::Parent);
         match rule.action {
             Action::Warn => {
-                self.open_budget_note(&project_name, &hit, now)?;
+                self.open_budget_note(&project_name, &hit, by, now)?;
                 Ok(Gate::start(model))
             }
             Action::Downgrade => {
-                self.open_budget_note(&project_name, &hit, now)?;
+                self.open_budget_note(&project_name, &hit, by, now)?;
                 let next = (!fixed).then(|| next_model(&rule.order, &model)).flatten();
                 match next {
                     Some(next) => {
@@ -486,7 +489,7 @@ impl Service {
             }
             Action::Stop => {
                 let id = ask_id(&project_name, &rule.id, hit.period);
-                self.open_budget_stop(&id, &project_name, &hit, now)?;
+                self.open_budget_stop(&id, &project_name, &hit, by, now)?;
                 Ok(Gate::Refuse(format!(
                     "{REFUSAL_HEAD}{}（{}）。判断待ちで「今回の1回だけ始める」か「24時間外す」を\
                      選ぶと始められる",
@@ -639,6 +642,7 @@ impl Service {
         &self,
         project: &str,
         hit: &Hit<'_>,
+        by: StartedBy,
         now: Timestamp,
     ) -> Result<(), ApiError> {
         let rule = hit.rule;
@@ -664,6 +668,9 @@ impl Service {
         );
         let head = note_head(project, &rule.id);
         let mut inner = lock(&self.inner);
+        if !self.may_ask_for(by) {
+            return Err(fenced());
+        }
         let open: Vec<AttentionId> = inner
             .store
             .state()?
@@ -689,6 +696,7 @@ impl Service {
         id: &AttentionId,
         project: &str,
         hit: &Hit<'_>,
+        by: StartedBy,
         now: Timestamp,
     ) -> Result<(), ApiError> {
         if self.budget_item_exists(id) {
@@ -711,6 +719,9 @@ impl Service {
             now,
         );
         let mut inner = lock(&self.inner);
+        if !self.may_ask_for(by) {
+            return Err(fenced());
+        }
         self.record(&mut inner, now, DeckEvent::AttentionOpened(item))?;
         eprintln!(
             "deck-service: 予算の決まり {} で作業セッションの開始を止めて聞いた（{}）",
@@ -977,5 +988,44 @@ mod tests {
         assert_eq!(read.skips.len(), 1);
         assert_eq!(read.skips[0].rule, "b");
         assert!(read.once.is_empty());
+    }
+
+    /// 始めようとしている間に bot が停止したら、bot の分は判断待ちを開かずに断る。利用者の分は開く（#877）。
+    #[test]
+    fn a_paused_bot_opens_no_budget_asks_but_the_user_still_does() {
+        let h = super::super::board_sync::tests::harness();
+        let service = &h.service;
+        let rule = |action| Rule {
+            id: "week".into(),
+            project: None,
+            model: None,
+            measure: Measure::WeekCost(1),
+            action,
+            order: vec!["opus".into(), "sonnet".into()],
+        };
+        let (stop, warn) = (rule(Action::Stop), rule(Action::Warn));
+        let hit = |rule| Hit {
+            rule,
+            period: at(0),
+            reading: "届いた".into(),
+        };
+        let ask = |by| {
+            let id = ask_id("p", "week", at(0));
+            [
+                service.open_budget_stop(&id, "p", &hit(&stop), by, at(1)),
+                service.open_budget_note("p", &hit(&warn), by, at(1)),
+            ]
+        };
+        let open = || lock(&service.inner).store.state().unwrap().open_attention;
+        service.bot_test_pause_now();
+        for refused in ask(StartedBy::Bot) {
+            let message = refused.unwrap_err().message;
+            assert!(message.starts_with("bot_pause_fenced"), "{message}");
+        }
+        assert!(open().is_empty());
+        for asked in ask(StartedBy::Manual) {
+            asked.unwrap();
+        }
+        assert_eq!(open().len(), 2);
     }
 }

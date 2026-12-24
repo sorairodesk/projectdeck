@@ -59,10 +59,28 @@ fn deckctl_switch_pauses_work() {
     run("switch-pause.sh");
 }
 
-/// 一時停止を使わないときと、止まらない作業に割り込まないとき（#1237）。
+/// 手で切り替えるときも、作業を一時停止する（#1237）。
+#[test]
+fn deckctl_switch_by_hand_pauses_work() {
+    run("switch-pause-by-hand.sh");
+}
+
+/// 止まらない作業に割り込まずに見送るとき（#1237）。
 #[test]
 fn deckctl_switch_holds_back() {
     run("switch-pause-held.sh");
+}
+
+/// 設定や版のために、一時停止を使わないとき（#1237）。
+#[test]
+fn deckctl_switch_without_a_pause() {
+    run("switch-pause-off.sh");
+}
+
+/// 待っている間に手で替えた版を、上書きしない（#1550）。
+#[test]
+fn deckctl_switch_keeps_the_version_chosen_by_hand() {
+    run("switch-pause-moved.sh");
 }
 
 /// 設定の隣のファイルを、切り替えた版でも読めるようにする（#866）。
