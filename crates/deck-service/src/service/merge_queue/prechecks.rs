@@ -169,6 +169,25 @@ pub(crate) fn change_print(title: &str, body: &str, diff: &str) -> u64 {
     hasher.finish()
 }
 
+/// 変更の指紋2つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Prints {
+    /// 位置と前後の行まで見る（[`change_print`]）。
+    pub(crate) exact: u64,
+    /// 題・本文と、変えた行だけを見る（[`diff_print`]）。これが同じというだけでは、同じ変更とみなさない。
+    pub(crate) lines: String,
+}
+
+impl Prints {
+    pub(crate) fn of(title: &str, body: &str, diff: &str) -> Self {
+        let text = change_print(title, body, "");
+        Self {
+            exact: change_print(title, body, diff),
+            lines: format!("{text:016x}-{}", diff_print(diff)),
+        }
+    }
+}
+
 /// 差分の変えた行（ファイルごとの足した行と消した行）だけの指紋（16進）。題と本文は入れないので、
 /// 次の head でこれが変わったかで、差し戻しのあとに差分を直したかが分かる（#249）。
 pub(crate) fn diff_print(diff: &str) -> String {

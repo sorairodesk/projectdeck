@@ -20,8 +20,12 @@
 //! 始まらないなど）、その PR は飛ばして次へ進む。追いつかせた PR（結果の分からない PR も）は、head が変わる
 //! まで押し直さない。GitHub が断ったなど、反映されないと分かっている PR だけは、断られるたびに倍に延ばす間隔
 //! （[`refused_wait`]）をあけて押し直す。断られた回数の少ない PR を先にするので、断られ続ける PR が何本あっても、
-//! まだ断られていない PR に順番が回る。利用制限かもしれない断り（403・429）のあとは、[`RESCAN_SECS`] のあいだ、その
+//! まだ断られていない PR に順番が回る。利用制限と、つながらない・認証切れで送れなかった分は、その PR のせいでは
+//! ないので数えない（#1186）。それらと、利用制限かもしれない断り（403）のあとは、[`RESCAN_SECS`] のあいだ、その
 //! リポジトリの PR を読みも押しもしない。
+//!
+//! 押した相手の head は [`CatchUp::asked`] に覚える。取り込みで差分の位置がずれても、その結果だと確かめられれば
+//! レビューを引き継ぐ（[`MergeQueue::caught_up_by_deck`]、#855）。
 //!
 //! GitHub に聞く回数を抑えるため、候補の PR とその head が前の回と同じなら、[`RESCAN_SECS`] たつまで
 //! 読み直さない（merge されれば候補が変わるので、すぐ読み直す）。覚えはメモリだけに持つので、再起動の
@@ -32,7 +36,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use deck_sources::{BranchState, QueuePr};
+use deck_sources::{BranchState, QueuePr, WEB_FLOW};
 
 use super::super::bot_control::{Tracked, WriteOp};
 use super::rules::{declared_hold, queue_order};
@@ -57,9 +61,11 @@ pub(super) struct CatchUp {
     last: HashMap<String, (u32, Timestamp)>,
     /// 追いつかせた（結果の分からないものも含む）head。head が変わるまで押し直さない。
     tried: HashSet<Head>,
-    /// 送っていないか断られた head と、最後の時刻、続けて断られた回数（1から）。間隔があくまで候補にせず、次の PR に進む。
+    /// PR ごとの、最後に「Update branch」を頼んだ head。送っていないと分かった分は消す。
+    asked: HashMap<(String, u32), String>,
+    /// 断られた head と、最後の時刻、続けて断られた回数（1から）。間隔があくまで候補にせず、次の PR に進む。
     refused: HashMap<Head, (Timestamp, u32)>,
-    /// リポジトリごとの、最後に 403 か 429 で断られた時刻。
+    /// リポジトリごとの、最後に 403 か 429 で断られたか、つながらなかった時刻。
     limited: HashMap<String, Timestamp>,
     /// merge されるのを待ち始めた時刻。
     waiting: HashMap<Head, Timestamp>,
@@ -73,6 +79,43 @@ enum Scan {
     Wait { fresh: bool },
     /// 追いつかせる PR（番号と head）。なければ `None`。
     Update(Option<(u32, String)>),
+}
+
+/// 断られた文 `why` が、GitHub の利用制限か。403 は権限の断りにも使われるので、文でも見分ける。
+fn rate_limited(why: &str) -> bool {
+    let text = why.to_ascii_lowercase();
+    let limit = text.contains("rate limit") || text.contains("abuse detection");
+    why.contains("HTTP 429") || (why.contains("HTTP 403") && limit)
+}
+
+impl MergeQueue {
+    /// `pr` の今の head が、Deck が `before` に頼んだ「Update branch」の結果のコミットか：親が `before` と
+    /// merge 先にあるコミットの2つで、GitHub が作っている。確かめられなければ `false`。
+    pub(super) fn caught_up_by_deck(&self, config: &QueueRepo, pr: &QueuePr, before: &str) -> bool {
+        let key = (super::conflicts::repo_name(config), pr.number);
+        if lock(&self.catch_up).asked.get(&key).map(String::as_str) != Some(before) {
+            return false;
+        }
+        let found = || -> Result<bool, SourceError> {
+            let commits = self.github.pr_commits(&config.repo, pr.number)?;
+            let Some(commit) = commits.iter().find(|c| c.sha == pr.head_sha) else {
+                return Ok(false);
+            };
+            let [first, second] = commit.parents.as_slice() else {
+                return Ok(false);
+            };
+            Ok(first == before
+                && commit.committer.as_deref() == Some(WEB_FLOW)
+                && self.github.contains(&config.repo, second, &config.base)?)
+        };
+        found().unwrap_or_else(|error| {
+            eprintln!(
+                "deck-service: {}#{} の追いつかせの結果を確かめられないので、読み直す: {error}",
+                key.0, key.1
+            );
+            false
+        })
+    }
 }
 
 impl Service {
@@ -120,6 +163,9 @@ impl Service {
             memory.tried.retain(current);
             memory.refused.retain(|head, _| current(head));
             memory.waiting.retain(|head, _| current(head));
+            memory
+                .asked
+                .retain(|(repo, n), _| repo != &key || open.iter().any(|pr| pr.number == *n));
             if memory
                 .limited
                 .get(&key)
@@ -154,6 +200,7 @@ impl Service {
             Scan::Update(Some((number, head))) => {
                 memory.scanned.remove(&key);
                 memory.tried.insert((key.clone(), number, head.clone()));
+                memory.asked.insert((key.clone(), number), head.clone());
                 drop(memory);
                 let target = queue.write_target(config, number, &head);
                 let result = self.bot_tracked_write(WriteOp::UpdateBranch, &target, || {
@@ -168,17 +215,26 @@ impl Service {
                     Tracked::Indeterminate(_) => {}
                     // 送っていないので、押した印を外してやり直す。
                     Tracked::Held => {
+                        memory.asked.remove(&(key.clone(), number));
                         memory.tried.remove(&(key, number, head));
                     }
-                    Tracked::NotSent(why) | Tracked::Unreached(why) => {
+                    Tracked::Unreached(_) => {
+                        memory.asked.remove(&(key.clone(), number));
+                        memory.limited.insert(key.clone(), now);
+                        memory.tried.remove(&(key, number, head));
+                    }
+                    Tracked::NotSent(why) => {
+                        memory.asked.remove(&(key.clone(), number));
                         if why.contains("HTTP 403") || why.contains("HTTP 429") {
                             memory.limited.insert(key.clone(), now);
                         }
                         let head = (key, number, head);
                         memory.tried.remove(&head);
-                        // 断られ続ける PR を毎回は押さず、その間はほかの PR を進める。
-                        let times = memory.refused.get(&head).map_or(0, |(_, times)| *times);
-                        memory.refused.insert(head, (now, times.saturating_add(1)));
+                        if !rate_limited(&why) {
+                            // 断られ続ける PR を毎回は押さず、その間はほかの PR を進める。
+                            let times = memory.refused.get(&head).map_or(0, |(_, times)| *times);
+                            memory.refused.insert(head, (now, times.saturating_add(1)));
+                        }
                     }
                 }
                 Ok(())

@@ -8,7 +8,8 @@
 //! 1. **待たせた**：前の Track か本文の `前: #123` がまだ終わっていない、`hold` ラベルか `WIP:` の題が
 //!    付いた。レビューは「見送り」に戻し、理由がなくなれば読み直さずに入れ直す。
 //! 2. **中身が変わる push**：レビューを通したものと違う（[`super::prechecks::change_print`]）。新しい head を
-//!    読み直し、通れば入れ直す。develop を取り込んだだけの push では外さない。
+//!    読み直し、通れば入れ直す。develop を取り込んだだけの push では外さない。位置だけが動いた取り込みは、Deck が
+//!    頼んだもの（[`super::catch_up`]）だけ外さない。
 //! 3. **Draft に戻した**：Ready に戻るまで見送る。そのあと push があっても、Deck は Ready にしない。
 //!
 //! 引き戻すときは [`HELD_LABEL`] を付け、自動マージとキューのラベルを外す。`auto-merge.yml` は、この
@@ -504,7 +505,7 @@ impl Service {
         };
         // 待たせるのと push が重なったときは、読み直すほうを先にする（読み直したあとに待たせる）。
         if review.head_sha != pr.head_sha {
-            if !queue.same_as_passed(&config.repo, pr) {
+            if !queue.same_as_passed(config, pr, &review.head_sha) {
                 return Ok(Some(Why::Changed));
             }
             let mut review = review.clone();
@@ -610,7 +611,35 @@ impl Service {
             }
         });
         log_write(config, pr.number, "引き戻しの印", &result);
+        if !add && result == Tracked::Applied && self.entered_as_reviewed(config, pr) {
+            self.hold_if_moved(queue, config, pr);
+        }
         result
+    }
+
+    /// `pr` の一番新しい件が、独立レビューを通して入れたものか。利用者か bot が入れた PR は、入れたあとの push も
+    /// 止めないので `false`。
+    fn entered_as_reviewed(&self, config: &QueueRepo, pr: &QueuePr) -> bool {
+        config.agent_review
+            && lock(&self.inner).store.state().is_ok_and(|state| {
+                last_entry(&state, config, pr).is_some_and(|e| entered_by(&state, e).is_some())
+            })
+    }
+
+    /// `pr` を進める書き込み（印を外す、キューのラベルを付ける）のすぐあとに head を読み直し、確かめた head から
+    /// 動いていれば [`HELD_LABEL`] を付け直す（#1186）。
+    ///
+    /// 書き込みの直前に push があると、`auto-merge.yml` は新しい head の自動マージを有効にする。次の回の見直し
+    /// でも引き戻すが、それまでに Deck が止まると、読んでいない head が入る。ワークフローは走り出してから今の様子を
+    /// 読むので、すぐ付け直せば有効にしない。読めなければ、次の回の見直しに任せる。
+    pub(super) fn hold_if_moved(&self, queue: &MergeQueue, config: &QueueRepo, pr: &QueuePr) {
+        let Ok(now) = queue.github.pr(&config.repo, pr.number) else {
+            return;
+        };
+        if now.head_sha == pr.head_sha || held(&now) || now.state != PrState::Open {
+            return;
+        }
+        self.write_held(queue, config, &now, true, false);
     }
 
     /// 自動マージを有効にする。もう merge できる PR には GitHub の自動マージを付けられない見込みなので、
