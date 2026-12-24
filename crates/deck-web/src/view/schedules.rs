@@ -4,8 +4,8 @@
 
 use deck_api::schedule_paths::{ACCEPT, REMOVE, SCHEDULES, STOP};
 use deck_api::{
-    ProjectId, RepoRef, Schedule, ScheduleList, ScheduleQuery, ScheduleRef, ScheduleTest,
-    StopSchedulesRequest, TrackId, UnknownSchedule,
+    ProjectId, RepoRef, Schedule, ScheduleCheck, ScheduleList, ScheduleQuery, ScheduleRef,
+    ScheduleTest, StopSchedulesRequest, TrackId, UnknownSchedule,
 };
 use leptos::ev::MouseEvent;
 use leptos::prelude::*;
@@ -26,8 +26,17 @@ use crate::view::time::local_time;
 /// 次の回や結果を取り直す間隔。
 const EVERY_SECS: u32 = 30;
 
-/// 試した結果か、試せなかったわけ。動いている間は `None`。
-type Tested = Option<Result<ScheduleTest, String>>;
+/// 「コマンドを試す」の1回。
+#[derive(Clone)]
+struct Trial {
+    id: String,
+    /// 試したもの。今の予定と違えば、前のコマンドの結果なので出さない。
+    of: Tried,
+    /// 試した結果か、試せなかったわけ。動いている間は `None`。
+    result: Option<Result<ScheduleTest, String>>,
+}
+
+type Tried = (Option<ScheduleCheck>, Option<RepoRef>);
 
 /// 欄の全体の状態。どの部品も同じものを持つ。
 #[derive(Clone, Copy)]
@@ -40,8 +49,8 @@ struct Panel {
     done: RwSignal<Option<&'static str>>,
     /// もう一度押すのを待っているもの（消す予定の ID か [`ACCEPT`]）。
     confirm: RwSignal<Option<String>>,
-    /// 最後に試した予定の ID と、その結果。
-    test: RwSignal<Option<(String, Tested)>>,
+    /// 最後に試したもの。
+    trial: RwSignal<Option<Trial>>,
 }
 
 impl Panel {
@@ -78,7 +87,6 @@ impl Panel {
             };
             match written {
                 Ok(list) => {
-                    self.forget_test(&list);
                     self.polled.loaded.data.try_set(Some(list));
                     if saved {
                         self.close();
@@ -100,23 +108,6 @@ impl Panel {
         });
     }
 
-    /// 試したコマンドが `fresh` で変わったか消えていれば、前のコマンドの結果を、直したものの結果に見せない。
-    fn forget_test(self, fresh: &ScheduleList) {
-        let changed = |list: &ScheduleList, id: &str| {
-            (list.schedules.iter().find(|s| s.id == id)).map(|s| s.check_changed_at)
-        };
-        let stale = self.test.try_with_untracked(|test| {
-            test.as_ref().is_some_and(|(id, _)| {
-                let shown = self.polled.loaded.data;
-                shown.with_untracked(|list| list.as_ref().and_then(|list| changed(list, id)))
-                    != changed(fresh, id)
-            })
-        });
-        if stale == Some(true) {
-            self.test.try_set(None);
-        }
-    }
-
     /// 欄を開いているか。書きかけを失わないように、その間は、欄の外で直す・消す・移ることをさせない。
     fn editing(self) -> bool {
         self.form.try_with(Option::is_some) == Some(true)
@@ -124,7 +115,8 @@ impl Panel {
 
     /// 確かめのコマンドを試している途中か。最長で5分かかるので、ほかの操作は止めない。
     fn testing(self) -> bool {
-        self.test.with(|test| matches!(test, Some((_, None))))
+        self.trial
+            .with(|trial| trial.as_ref().is_some_and(|trial| trial.result.is_none()))
     }
 
     fn open(self, form: ScheduleForm) {
@@ -173,24 +165,18 @@ impl Panel {
         self.confirm.with(|c| c.as_deref() == Some(what))
     }
 
-    fn try_command(self, id: String) {
-        if self
-            .test
-            .with_untracked(|test| matches!(test, Some((_, None))))
-        {
-            return;
-        }
-        self.test.set(Some((id.clone(), None)));
+    fn try_command(self, id: String, of: Tried) {
+        let target = self.target(&id);
+        let result = None;
+        self.trial.set(Some(Trial { id, of, result }));
         spawn_local(async move {
-            let result = client::check_schedule(&self.target(&id)).await;
-            // 待っている間に予定を直していたら、前のコマンドの結果なので出さない。
-            let waiting =
-                |test: &Option<(String, Tested)>| matches!(test, Some((of, None)) if *of == id);
-            if self.test.try_with_untracked(waiting) != Some(true) {
-                return;
-            }
+            let result = client::check_schedule(&target).await;
             let result = result.map_err(|failure| format!("試せませんでした：{failure}"));
-            self.test.try_set(Some((id, Some(result))));
+            self.trial.try_update(|trial| {
+                if let Some(trial) = trial {
+                    trial.result = Some(result);
+                }
+            });
         });
     }
 
@@ -256,7 +242,7 @@ pub fn SchedulesPanel(shared: Shared, project: ProjectId) -> impl IntoView {
         error: RwSignal::new(None),
         done: RwSignal::new(None),
         confirm: RwSignal::new(None),
-        test: RwSignal::new(None),
+        trial: RwSignal::new(None),
     };
     let data = panel.polled.loaded.data;
     // 今の時刻は取り直すたびに変わるので、変わらない所と分けて読む。
@@ -430,6 +416,7 @@ fn schedule_view(panel: Panel, writable: Memo<bool>, schedule: Schedule) -> impl
     });
     let form = ScheduleForm::edit(&schedule);
     let has_check = schedule.has_check;
+    let tried = StoredValue::new((schedule.check.clone(), schedule.repo.clone()));
     let enabled = schedule.enabled;
     let id = StoredValue::new(schedule.id.clone());
     let actions = move || {
@@ -448,7 +435,7 @@ fn schedule_view(panel: Panel, writable: Memo<bool>, schedule: Schedule) -> impl
                 }
             })}
             {has_check.then(|| view! {
-                <button type="button" disabled=move || panel.testing() on:click=click_fn(move |_| panel.try_command(id.get_value()))>
+                <button type="button" disabled=move || panel.testing() on:click=click_fn(move |_| panel.try_command(id.get_value(), tried.get_value()))>
                     "コマンドを試す"
                 </button>
             })}
@@ -474,7 +461,12 @@ fn schedule_view(panel: Panel, writable: Memo<bool>, schedule: Schedule) -> impl
                 </details>
             })}
             <div class="actions">{track}{actions}</div>
-            {move || panel.test.get().filter(|(of, _)| id.with_value(|id| of == id)).map(|(_, test)| test_view(test))}
+            {move || {
+                let shown = |trial: &Trial| {
+                    id.with_value(|id| trial.id == *id) && tried.with_value(|tried| trial.of == *tried)
+                };
+                panel.trial.get().filter(shown).map(|trial| test_view(trial.result))
+            }}
         </li>
     }
 }
@@ -512,7 +504,7 @@ fn remove_button(panel: Panel, id: StoredValue<String>) -> impl IntoView {
 }
 
 /// 「試す」の結果。
-fn test_view(test: Tested) -> AnyView {
+fn test_view(test: Option<Result<ScheduleTest, String>>) -> AnyView {
     let test = match test {
         None => {
             return view! { <p class="hint" role="status">"確かめのコマンドを動かしています…"</p> }
