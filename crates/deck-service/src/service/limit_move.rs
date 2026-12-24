@@ -263,8 +263,9 @@ impl Service {
         if !lock(&self.start_queue).may_move(id) {
             return Ok(());
         }
-        // 版の切り替えで止めた作業は、Deck が同じ会話に続きを頼む（`update_pause.rs`）。
-        if lock(&self.dot_workers).asks(id) {
+        // 版の切り替えで止めた作業は、Deck が同じ会話に続きを頼む（`update_pause.rs`）。続けないと決めた会話は、ほかの
+        // アカウントでも続けない（#1698）。
+        if lock(&self.dot_workers).asks(id) || self.is_declined(id) {
             return Ok(());
         }
         let state = lock(&self.inner).store.state()?;

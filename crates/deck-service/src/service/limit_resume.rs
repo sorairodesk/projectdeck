@@ -326,8 +326,9 @@ impl Service {
             self.drop_limit_stop(id);
             return;
         }
-        // 版の切り替えで止めた作業は、あちらが続きを頼む。
-        if lock(&self.dot_workers).asks(id) {
+        // 版の切り替えで止めた作業は、あちらが続きを頼む。続けないと決めたあとに、CLI が自分で始めたターンがまた枠切れに
+        // なっても、待つものに戻さない（#1698）。
+        if lock(&self.dot_workers).asks(id) || self.is_declined(id) {
             return;
         }
         match self.limit_stop_of(id) {

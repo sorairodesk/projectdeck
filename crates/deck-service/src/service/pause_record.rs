@@ -146,6 +146,9 @@ pub(super) struct Paused {
     /// 前のプロセスが残っているのを最初に見た時刻。
     #[serde(skip)]
     pub process_seen: Option<Timestamp>,
+    /// 枠切れで止まった会話なので、続けるかを枠切れの側に任せて `ask` を下げた（#1698）。
+    #[serde(skip)]
+    pub left_to_limit: bool,
 }
 
 impl Paused {
@@ -162,6 +165,7 @@ impl Paused {
             blocked: None,
             exits: 0,
             process_seen: None,
+            left_to_limit: false,
         }
     }
 
@@ -170,6 +174,7 @@ impl Paused {
         self.boot = self.boot.min(new.boot);
         self.kind = self.kind.min(new.kind);
         self.ask |= new.ask;
+        self.left_to_limit |= new.left_to_limit;
         self.open.extend(new.open);
         for task in new.background {
             self.add_task(task);
@@ -237,6 +242,7 @@ impl Paused {
     pub fn stopped_by_other(&mut self) {
         self.ask = false;
         self.asked = None;
+        self.left_to_limit = false;
     }
 
     /// 会話に伝えることか、まだ動いていて、あとで失うかもしれない裏の作業がある。

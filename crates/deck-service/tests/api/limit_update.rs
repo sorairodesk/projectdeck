@@ -10,7 +10,7 @@ use deck_agent::{BackgroundTask, LoginState, PauseKind, PauseStop, PauseView, Ra
 use crate::common::*;
 use crate::limit_move::{
     HERE, ask_start, enable, finished, limit, look, said, say_to, sent_to, starts, stop_by_limit,
-    track_id,
+    told, track_id,
 };
 use crate::limit_resume::{BACK, by_user, cancel, move_to, open, sent, states, stop_again, switch};
 
@@ -181,14 +181,35 @@ async fn a_record_of_an_older_version_is_not_asked_either() {
     h.service.shutdown();
     drop(h);
     let text = std::fs::read_to_string(&file).unwrap();
-    assert!(text.contains(r#""ask": false"#), "{text}");
-    std::fs::write(&file, text.replace(r#""ask": false"#, r#""ask": true"#)).unwrap();
+    let text = text.replace(r#""ask": false"#, r#""ask": true"#);
+    assert!(text.contains(r#""ask": true"#), "{text}");
+    std::fs::write(&file, text).unwrap();
     // 見回りが来る前に決める。
     let h = open(dir.path(), Some(3_600));
     assert_eq!(cancel(&h, &id).await.status(), StatusCode::OK);
     h.advance(BACK);
     h.advance(600);
     assert_eq!(sent_to(&h, &id, DECK), 0);
+}
+
+/// 更新の準備の間に、裏のサブエージェントだけが止まった。
+fn stop_agent(h: &Harness, id: &SessionId) {
+    let agent = BackgroundTask {
+        id: "a1".into(),
+        kind: "local_agent".into(),
+        ..command()
+    };
+    let stop = PauseStop {
+        session: id.clone(),
+        at: h.clock.now(),
+        kind: PauseKind::AgentsOnly,
+        tools: Vec::new(),
+        agents: vec![agent],
+        own_turn: false,
+        stopped_by_other: false,
+    };
+    h.runtime.0.lock().unwrap().fake.pending_stops.push(stop);
+    h.service.pump_runtime();
 }
 
 /// 更新を見送ったときも同じ。止めたサブエージェントの知らせは、枠が戻ったあとの1通に添えるか、続けないなら
@@ -203,21 +224,7 @@ async fn a_put_off_update_does_not_wake_a_limited_conversation() {
             decline(&h, &id, "この会話は続けない").await;
         }
         h.service.start_drain(600, true).unwrap();
-        let stop = PauseStop {
-            session: id.clone(),
-            at: h.clock.now(),
-            kind: PauseKind::AgentsOnly,
-            tools: Vec::new(),
-            agents: vec![BackgroundTask {
-                id: "a1".into(),
-                kind: "local_agent".into(),
-                ..command()
-            }],
-            own_turn: false,
-            stopped_by_other: false,
-        };
-        h.runtime.0.lock().unwrap().fake.pending_stops.push(stop);
-        h.service.pump_runtime();
+        stop_agent(&h, &id);
         h.service.stop_drain().unwrap();
         rounds(&h);
         assert_eq!(sent_to(&h, &id, DECK), 0, "{declined}");
@@ -298,4 +305,84 @@ async fn a_conversation_waiting_to_move_is_not_asked_after_an_update() {
     rounds(&h);
     assert_eq!(sent_to(&h, &id, DECK), 0);
     assert_eq!(starts(&h).len(), 1);
+}
+
+/// 続けないと決めたあとに、裏のコマンドの終わりを受けて CLI が自分で始めたターンが、また枠切れになっても、待つものに
+/// 戻さない。
+#[tokio::test]
+async fn a_declined_conversation_does_not_wait_again() {
+    for updated in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = open(dir.path(), None);
+        let id = limited(&h).await;
+        decline(&h, &id, "この会話は続けない").await;
+        stop_again(&h, &id, "own");
+        leave_command(&h, &id);
+        look(&h);
+        assert!(states(&h).await.is_empty(), "{updated}");
+        if updated {
+            h = update(dir.path(), h);
+        }
+        h.advance(BACK);
+        h.advance(600);
+        assert_eq!(sent_to(&h, &id, DECK), 0, "{updated}");
+
+        // 利用者が進めたあとの枠切れは、ふつうどおり待って続ける。
+        say_to(&h, &id, "再開して", "m1").await;
+        let turn = format!("fake-turn-{}", h.sent().len());
+        stop_again(&h, &id, &turn);
+        assert_eq!(states(&h).await, [LimitStopState::Waiting], "{updated}");
+        h.advance(BACK);
+        h.advance(600);
+        assert_eq!(sent(&h, &id), 1, "{updated}");
+    }
+}
+
+/// 枠切れの間に裏のサブエージェントが止まり、そのあと CLI が自分で始めたターンで進んだ会話は、ふつうの作業に戻る。
+/// 止まったことは、見送ったときはその場で、更新したときは次の版が、1回だけ知らせる。
+#[tokio::test]
+async fn a_conversation_that_went_on_by_itself_hears_about_the_lost_work() {
+    for put_off in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = open(dir.path(), None);
+        let id = limited(&h).await;
+        h.service.start_drain(600, true).unwrap();
+        stop_agent(&h, &id);
+        h.emit(vec![
+            said(&id, 700, MessageRole::Assistant, "次へ進みます"),
+            finished(&id, "own", false),
+        ]);
+        h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+        assert_eq!(sent_to(&h, &id, DECK), 0);
+        if put_off {
+            h.service.stop_drain().unwrap();
+            rounds(&h);
+        } else {
+            h = update(dir.path(), h);
+        }
+        assert_eq!(sent_to(&h, &id, "サブエージェント `a1`"), 1, "{put_off}");
+        assert_eq!(sent_to(&h, &id, DECK), 1, "{put_off}");
+    }
+}
+
+/// 切り替えの間に枠が戻る時刻を過ぎても、止まったことを見る回が済むまで続きを頼まない。先に頼むと、そのあとの回が
+/// bot に「閉じた。自動では始まらない」と知らせる（#1718）。
+#[tokio::test]
+async fn the_continuation_waits_until_the_stops_are_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = {
+        let h = open(dir.path(), None);
+        let id = limited(&h).await;
+        h.service.shutdown();
+        id
+    };
+    let h = open(dir.path(), None);
+    h.clock
+        .0
+        .fetch_add(BACK + 600, std::sync::atomic::Ordering::SeqCst);
+    h.service.pump_runtime();
+    assert_eq!(sent(&h, &id), 0);
+    rounds(&h);
+    assert_eq!((sent(&h, &id), sent_to(&h, &id, "コマンド `b1`")), (1, 1));
+    assert_eq!(told(&h, "プロセスを閉じました"), 0);
 }
