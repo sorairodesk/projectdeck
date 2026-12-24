@@ -6116,3 +6116,44 @@ async fn a_proceed_held_at_night_is_in_the_morning_summary() {
     assert!(waiting.iter().any(|a| a.id == held), "{waiting:?}");
     assert!(!waiting.iter().any(|a| a.id == hold), "{waiting:?}");
 }
+
+/// 失敗が続いて止めている Track の PR の CI が落ちても、渡せない知らせのために検査を読み直し続けない（#1052）。
+#[tokio::test]
+async fn failed_checks_are_not_read_while_the_track_is_stopped() {
+    let checks = ToggleChecks::default();
+    let (h, session, mut work) =
+        fix_loop_harness(Default::default(), Some(Arc::new(checks.clone()))).await;
+    for _ in 0..3 {
+        h.emit(vec![DeckEvent::TurnFinished(TurnFinished {
+            session: session.clone(),
+            turn_id: None,
+            is_error: true,
+            stop_reason: Some("error_during_execution".into()),
+            duration_ms: 1,
+            usage: Usage {
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_read_tokens: 0,
+                cost_usd: 0.0,
+            },
+        })]);
+    }
+    for _ in 0..3 {
+        ci_round(&h, &mut work, "aaaaaaa111", CiState::Failed);
+    }
+    assert_eq!(checks.reads.load(Ordering::SeqCst), 0);
+    assert!(ci_texts(&h, &session, "CI").is_empty());
+
+    // 再開したら、1回だけ知らせる。
+    h.service.start_ready_tracks().unwrap();
+    let asks = h.state().await.attention;
+    let ask = asks.iter().find(|a| a.id.0.starts_with("track-attempts:"));
+    let path = format!("/v2/attention/{}/answer", ask.unwrap().id.0);
+    let answered = h.post(&path, &choose(0, "resume")).await;
+    assert_eq!(answered.status(), StatusCode::OK);
+    h.service.start_ready_tracks().unwrap();
+    for _ in 0..2 {
+        ci_round(&h, &mut work, "aaaaaaa111", CiState::Failed);
+    }
+    assert_eq!(ci_texts(&h, &session, "CI が落ちました").len(), 1);
+}

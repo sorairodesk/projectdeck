@@ -36,7 +36,7 @@ use super::dot_workers::{WORKER_NOTICE, tracks_of};
 use super::dot_writes::DotWrite;
 use super::merge_queue::notices::repo_key;
 use super::worker_report::Reading;
-use super::{Service, conflict, lock, stall_watch};
+use super::{Service, conflict, invalid, lock, stall_watch};
 
 /// 記録のファイル（`<data_dir>` の下）。
 pub(crate) const TRACK_ATTEMPTS_FILE: &str = "track-attempts.json";
@@ -51,12 +51,29 @@ const STOP_PREFIX: &str = "track-attempts:";
 /// 判断待ちの選択肢。先頭が「再開する」。
 const STOP_OPTIONS: [&str; 2] = ["再開する（失敗の回数を0に戻す）", "止めたままにする"];
 
+/// 再開できなかったときのわけ。
+const FAILED_RESUME: &str = "再起動で止まったあと、再開できなかった";
+
 /// 止めている Track の作業の知らせに足す行。
 pub(super) const STOPPED_LINE: &str = "\nこの Track は作業の失敗が続いたので、Deck が自動のやり直しを止め、利用者の判断待ちに出しました。利用者が再開を選ぶまで start_track_session と send_to_session は断られるので、頼み直さず、ask_user でも聞かないでください。";
 
 /// 失敗が続いて止めたことを聞く判断待ちか。
 pub(crate) fn is_attempt_stop(id: &AttentionId) -> bool {
     id.0.starts_with(STOP_PREFIX)
+}
+
+/// この判断待ちへの答えの形を確かめる。文章の答えは断る。再開するかが読めず、止めたままにすると、書いた人には
+/// 再開したように見える。
+pub(super) fn check_attempt_answer(
+    item: &AttentionItem,
+    answer: &AttentionAnswer,
+) -> Result<(), ApiError> {
+    if is_attempt_stop(&item.id) && matches!(answer, AttentionAnswer::Text(_)) {
+        return Err(invalid(
+            "再開するかは選択肢で答える。伝えたいことは、再開したあとに bot か作業のセッションへ送る",
+        ));
+    }
+    Ok(())
 }
 
 /// 失敗1回。
@@ -189,6 +206,18 @@ impl TrackAttempts {
         });
     }
 
+    /// 止めた記録のどれかが開いた判断待ちか。開いたあと、記録に ID を書く前に止まったものも含む。
+    fn owns(&self, id: &AttentionId) -> bool {
+        self.file.tracks.iter().any(|(track, attempts)| {
+            attempts.stop.as_ref().is_some_and(|stop| {
+                stop.attention.as_ref().map_or_else(
+                    || id.0.starts_with(&format!("{STOP_PREFIX}{track}:")),
+                    |ask| ask == id,
+                )
+            })
+        })
+    }
+
     fn any_stopped(&self) -> bool {
         self.file.tracks.values().any(|a| a.stop.is_some())
     }
@@ -232,6 +261,11 @@ impl TrackAttempts {
                 LimitSignal::Allowed => self.limited.retain(|(id, _)| id != &seen.session),
             }
         }
+    }
+
+    /// 枠切れの知らせのあったターンの終わりを、まだ見ていないセッションか。知らせは残す。
+    fn is_limited(&self, session: &SessionId) -> bool {
+        self.limited.iter().any(|(id, _)| id == session)
     }
 
     /// 終わったターンが、枠切れの知らせのあったターンか。知らせは使い終える。
@@ -348,12 +382,22 @@ impl Service {
             return None;
         }
         let state = lock(&self.inner).store.state().ok()?;
-        let ids = tracks_of(&state, session);
+        self.stopped_in(&state, session).cloned()
+    }
+
+    /// 読んである `state` で見る、[`Self::stopped_track_of`]。`inner` は取らない。
+    pub(super) fn stopped_in<'a>(
+        &self,
+        state: &'a StoredState,
+        session: &SessionId,
+    ) -> Option<&'a Track> {
         let attempts = lock(&self.track_attempts);
-        state
-            .tracks
-            .into_iter()
-            .find(|t| ids.contains(&t.id) && attempts.stopped(&t.id))
+        if !attempts.any_stopped() {
+            return None;
+        }
+        let ids = tracks_of(state, session);
+        let mut tracks = state.tracks.iter();
+        tracks.find(|t| ids.contains(&t.id) && attempts.stopped(&t.id))
     }
 
     /// 止めている Track のセッションか。
@@ -393,27 +437,31 @@ impl Service {
         }
     }
 
-    /// 作業のターンが終わった。失敗なら、セッションの Track に数える。`died` は、この取り出しでもう数えた、
-    /// プロセスの終わりのセッション（待っていた発言の数だけターンの終わりが届くので、1回にまとめる）。
+    /// 作業のターンが終わった。失敗なら、セッションの Track に数える。`counted` は、この取り出しでもう失敗を見た
+    /// セッション。1回の落ち方で、待っていた発言の数だけターンの終わりが届いたり、版の切り替えのあとの続きを
+    /// あきらめたりする（`update_pause.rs`）ので、1つの取り出しでは1回だけ数える。
     pub(super) fn count_turn(
         &self,
         turn: &TurnFinished,
         reading: Option<&Reading>,
-        died: &mut HashSet<SessionId>,
+        counted: &mut HashSet<SessionId>,
     ) {
         let limited = lock(&self.track_attempts).take_limited(turn);
         let Some(reason) = turn_reason(turn, reading) else {
             return;
         };
-        if limited || lock(&self.dot_workers).asks(&turn.session) {
-            return;
-        }
-        if turn.stop_reason.as_deref() == Some("process_exited")
-            && !died.insert(turn.session.clone())
-        {
+        let first = counted.insert(turn.session.clone());
+        if limited || !first || lock(&self.dot_workers).asks(&turn.session) {
             return;
         }
         self.count_failure(&turn.session, reason);
+    }
+
+    /// 版の切り替えで止めた作業に頼んだ続きが、返事のないまま終わった。枠切れなら数えない。
+    pub(super) fn count_ended_continuation(&self, session: &SessionId) {
+        if !lock(&self.track_attempts).is_limited(session) {
+            self.count_failure(session, FAILED_RESUME.to_owned());
+        }
     }
 
     /// 再起動で止まったあと、再開できなかった。前のプロセスが残っているだけなら、まだ失敗と決めない。
@@ -422,7 +470,7 @@ impl Service {
             .owned_session(session)
             .is_ok_and(|s| super::revive::previous_process_running(&s));
         if !waits {
-            self.count_failure(session, "再起動で止まったあと、再開できなかった".to_owned());
+            self.count_failure(session, FAILED_RESUME.to_owned());
         }
     }
 
@@ -491,9 +539,12 @@ impl Service {
         let mut asked = Vec::new();
         {
             let mut attempts = lock(&self.track_attempts);
-            if attempts.file.tracks.is_empty() {
-                return;
-            }
+            // 記録が壊れるか失われて、どの記録からも指されなくなった判断待ち。答えても何も起きない。
+            close.extend(
+                (state.open_attention.iter().map(|item| &item.id))
+                    .filter(|id| is_attempt_stop(id) && !attempts.owns(id))
+                    .cloned(),
+            );
             let before = attempts.file.tracks.len();
             attempts.file.tracks.retain(|id, entry| {
                 let track = state.tracks.iter().find(|t| &t.id == id);

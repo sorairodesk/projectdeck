@@ -11,7 +11,7 @@
 //! - 続きは、プールや `bot_outbox` の順番待ちに入れず、すぐ渡せるときだけ渡す。待っている間に版を戻すと消えるため。
 //! - 利用者の発言が先にあれば、知らせと1つにまとめて渡す（[`Service::send_noting`]）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use deck_agent::{AgentError, AgentRuntime, ImageInput, PauseKind, PauseView, StartedBy};
 use deck_api::*;
@@ -154,11 +154,17 @@ impl Service {
         })
     }
 
-    /// 一時停止で止まった作業と、続きへの返事を記録する。`pump_locked` が、出来事を記録したあとに呼ぶ。
-    pub(super) fn note_pauses(&self, runtime: &mut dyn AgentRuntime, events: &[DeckEvent]) {
+    /// 一時停止で止まった作業と、続きへの返事を記録する。`pump_locked` が、出来事を記録したあとに呼ぶ。返すのは、
+    /// 続きをあきらめて、もう失敗を見た会話（`count_turn` が、同じ終わりをもう一度数えないため）。
+    pub(super) fn note_pauses(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        events: &[DeckEvent],
+    ) -> HashSet<SessionId> {
+        let mut given_up = HashSet::new();
         let stops = runtime.take_stops();
         if stops.is_empty() && lock(&self.dot_workers).all_paused().is_empty() {
-            return;
+            return given_up;
         }
         // 返事が来たものを先に外す。同じ回でまた止まっていれば、新しい記録になる。
         for event in events {
@@ -192,7 +198,7 @@ impl Service {
             self.keep_paused(runtime, entry, stop.stopped_by_other);
         }
         if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
+            return given_up;
         }
         for event in events {
             match event {
@@ -211,7 +217,12 @@ impl Service {
                         // すぐあとに、終わった記録が続く。
                         Some("process_exited") => {}
                         // フックが断ったなど。頼み直しても同じになる。
-                        _ => self.give_up(runtime, &done.session, "返事のないまま終わった"),
+                        _ => {
+                            let why = "返事のないまま終わった";
+                            if self.give_up(runtime, &done.session, why, true) {
+                                given_up.insert(done.session.clone());
+                            }
+                        }
                     }
                 }
                 DeckEvent::SessionUpdated(session)
@@ -226,13 +237,15 @@ impl Service {
                         over = entry.exited();
                         true
                     });
-                    if over {
-                        self.give_up(runtime, &session.id, "続きの返事の前に、続けて終わった");
+                    let why = "続きの返事の前に、続けて終わった";
+                    if over && self.give_up(runtime, &session.id, why, true) {
+                        given_up.insert(session.id.clone());
                     }
                 }
                 _ => {}
             }
         }
+        given_up
     }
 
     /// `turn` は、続きか知らせを渡したターンか。プールの順番待ちに入った発言は、ターンの ID が後で決まる。起こした
@@ -603,7 +616,9 @@ impl Service {
                         true
                     });
                 }
-                Outcome::Failed(why) => self.give_up(runtime, id, &why),
+                Outcome::Failed(why) => {
+                    self.give_up(runtime, id, &why, false);
+                }
                 Outcome::Unconfirmed => {
                     self.tell_unconfirmed_resume(id);
                     self.close_continuation(runtime, id, &Milestone::Unconfirmed);
@@ -679,6 +694,11 @@ impl Service {
             Err(error) => return Outcome::Failed(error.to_string()),
         };
         if (by_bot && !self.bot.gate.allows(&gate)) || (!live && !self.bot_running()) {
+            return Outcome::Later(Some(Blocked::Held));
+        }
+        // 失敗が続いて止めている Track の作業には、利用者が再開するまで頼まない（#1052）。最後に動かしたのが
+        // 利用者の発言でも同じ。利用者がまた発言すれば、その発言が続きの代わりになる。
+        if by_bot && self.session_stopped(id) {
             return Outcome::Later(Some(Blocked::Held));
         }
         if self.ensure_not_restoring(id).is_err() {
@@ -800,15 +820,28 @@ impl Service {
         Ok(has_dot || auto_started(state, id) || self.started_by_bot(id)?)
     }
 
-    /// 続きを頼めない作業を、一覧から外して知らせる。
-    fn give_up(&self, runtime: &mut dyn AgentRuntime, id: &SessionId, why: &str) {
+    /// 続きを頼めない作業を、失敗に数え（#1052）、一覧から外して知らせる。`ended` は、頼んだ続きの終わり方を見て
+    /// あきらめるとき。続きを待つ会話でなければ `false`。
+    fn give_up(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+        why: &str,
+        ended: bool,
+    ) -> bool {
         eprintln!("deck-service: 版の切り替えで止めた {id} に続きを頼めない: {why}");
         // 発言に添えただけの知らせなら、もう渡してある。
         if !lock(&self.dot_workers).asks(id) {
             self.forget_paused(id);
-            return;
+            return false;
+        }
+        // 止めたことを知らせに載せるので、先に数える。
+        match ended {
+            true => self.count_ended_continuation(id),
+            false => self.count_failed_resume(id),
         }
         self.close_continuation(runtime, id, &Milestone::Interrupted { resumed: false });
+        true
     }
 
     /// 続きを頼めなかった（届いたか分からない）作業の記録を外し、担当の dot に知らせる。いなければ、扱いに残す。
@@ -828,9 +861,6 @@ impl Service {
             (None, false) => (RestartAction::Left, reason::RESUME_FAILED_ALONE),
         };
         self.record_restart_handling(id, action, why);
-        if !unconfirmed {
-            self.count_failed_resume(id);
-        }
         if let Some(dot) = dot {
             let text = self.worker_notice(id, milestone);
             self.push_dot_result(&dot, self.repos_of_session(id), text);

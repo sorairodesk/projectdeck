@@ -1456,9 +1456,9 @@ impl Service {
         // 統括 dot は出来事を記録したあとで見る（紐づけの記録がセッションの後になる）。
         self.observe_coordinators(&events);
         // 一時停止で止まった作業を、dot に「中断した」と知らせる前に記録する（#1237）。
-        self.note_pauses(runtime, &events);
+        let counted = self.note_pauses(runtime, &events);
         // dot が始めた作業の節目を、その dot に知らせる。
-        self.notify_dot_workers(runtime, &events);
+        self.notify_dot_workers(runtime, &events, counted);
     }
 
     fn record_events(&self, events: &[DeckEvent]) {
@@ -1948,6 +1948,7 @@ fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), Ap
     integrity_watch::check_integrity_answer(item, answer)?;
     measurement::check_measurement_answer(item, answer)?;
     release_candidate::check_release_answer(item, answer)?;
+    track_attempts::check_attempt_answer(item, answer)?;
     if matches!(answer, AttentionAnswer::Choice(_)) && attention_timeout::refuses_proceeding(item) {
         return Err(
             ApiError::new(ApiErrorKind::Invalid, ROLLBACK_NEEDED_MESSAGE)

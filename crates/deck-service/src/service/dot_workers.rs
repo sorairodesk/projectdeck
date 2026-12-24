@@ -896,11 +896,14 @@ impl Service {
             return;
         }
         let state = lock(&self.inner).store.state().ok();
-        // 保護中のリポジトリの作業には続きを頼めない。取り出さずに残し、解けたあとの回に頼む（#773）。
+        // 保護中のリポジトリと、失敗が続いて止めている Track（#1052）の作業には続きを頼めない。取り出さずに残し、
+        // 解けたあとの回に頼む。`dots` などのロックを持って呼ばれるので、読んでおいた状態で見る（#773）。
         let held = |session: &SessionId| {
             let repos = state.as_ref().map(|state| session_repos(state, session));
             let target = repos_or_unknown(repos.unwrap_or_default());
+            let stopped = state.as_ref();
             !self.bot.gate.allows(&target)
+                || stopped.is_some_and(|state| self.stopped_in(state, session).is_some())
         };
         let taken = {
             let dots = lock(&self.dots);
@@ -1037,13 +1040,18 @@ impl Service {
     ///
     /// 届くのは runtime（作業セッションのプロセス）の出来事だけ。GitHub の取り直しで分かる PR の merge は
     /// ここには来ないので、保存した状態を見る `merge_queue/notices.rs` が知らせる（#847）。
-    pub(crate) fn notify_dot_workers(&self, runtime: &mut dyn AgentRuntime, events: &[DeckEvent]) {
+    ///
+    /// `counted` は、この取り出しで失敗をもう見たセッション（[`Service::count_turn`]）。
+    pub(crate) fn notify_dot_workers(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        events: &[DeckEvent],
+        mut counted: HashSet<SessionId>,
+    ) {
         if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         let mut notices: Vec<(CoordinatorId, Vec<RepoRef>, String)> = Vec::new();
-        // この取り出しで、プロセスの終わりを失敗に数えたセッション。
-        let mut died = HashSet::new();
         // PR があるかを見るための状態。ターンの終了があるときだけ読む。
         let mut state: Option<Option<StoredState>> = None;
         for event in events {
@@ -1061,7 +1069,7 @@ impl Service {
                 DeckEvent::TurnFinished(turn) => {
                     let reading = lock(&self.worker_reports).finish(turn);
                     // 止めたことを知らせに載せるので、先に数える（#1052）。
-                    self.count_turn(turn, reading.as_ref(), &mut died);
+                    self.count_turn(turn, reading.as_ref(), &mut counted);
                     ended = reading.clone().map(|reading| (turn, reading));
                     (
                         &turn.session,

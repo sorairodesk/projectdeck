@@ -2,6 +2,7 @@
 
 use crate::common::*;
 use crate::dot::{dot_harness, set_up_dot, written};
+use crate::gateway::{agent_token, enable_cloud, gateway_tool};
 
 use deck_agent::{LimitSeen, LimitSignal, RateLimit, RateLimitKind, RateLimitSource};
 
@@ -494,4 +495,106 @@ async fn a_stopped_track_is_not_offered_to_the_bot_again() {
     h.service.start_ready_tracks().unwrap();
     h.advance(16 * 60);
     assert!(round(), "再開したら、また知らせる");
+}
+
+/// 文章では答えられない。再開したつもりで、止まったままになるのを防ぐ。
+#[tokio::test]
+async fn the_ask_takes_only_its_choices() {
+    let (h, _, _, ask) = stopped().await;
+    let text = AttentionAnswer::Text(TextAnswer {
+        text: "再開して。まず cargo update を試して".into(),
+    });
+    error(answer(&h, &ask, text, "text").await, ApiErrorKind::Invalid).await;
+    assert_eq!(stops(&h).await[0].id, ask);
+}
+
+/// 記録が壊れて止まりが外れたら、残った判断待ちも閉じる。
+#[tokio::test]
+async fn an_ask_without_its_record_is_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let h = harness_in_data_dir(dir.path());
+        let app = set_up_dot(&h, "1").await;
+        let worker = start(&h, &app).await;
+        for _ in 0..3 {
+            fail(&h, &worker);
+        }
+        assert_eq!(stops(&h).await.len(), 1);
+        h.service.shutdown();
+    }
+    std::fs::write(dir.path().join("track-attempts.json"), "{").unwrap();
+    let h = harness_in_data_dir(dir.path());
+    assert!(stops(&h).await.is_empty());
+}
+
+/// Track が終わったか、しまわれたら、記録を捨てて判断待ちを閉じ、そのあとの失敗も数えない。
+#[tokio::test]
+async fn a_finished_or_archived_track_forgets_its_failures() {
+    for archive in [false, true] {
+        let (h, _, worker, _) = stopped().await;
+        if archive {
+            let mut track = card_of(&h.state().await, 1).track;
+            track.archived_at = Some(at(T0));
+            h.emit(vec![DeckEvent::TrackUpdated(track)]);
+        } else {
+            h.works.lock().unwrap().works[0] = work_summary(1, Column::Done);
+            h.service.poll_works().unwrap();
+            assert_eq!(card_of(&h.state().await, 1).track.column, Column::Done);
+        }
+        assert!(stops(&h).await.is_empty(), "archive: {archive}");
+        fail(&h, &worker);
+        assert_eq!(count(&h), 0, "archive: {archive}");
+    }
+}
+
+/// 画面からの fork も、利用者が作業を始めたことにする。
+#[tokio::test]
+async fn a_fork_from_the_screen_starts_the_count_over() {
+    let (h, _, worker, ask) = stopped().await;
+    let request = ForkSessionRequest {
+        prompt: None,
+        idempotency_key: key("fork"),
+    };
+    let path = format!("/v2/sessions/{worker}/fork");
+    let _: SessionResponse = read(h.post(&path, &request).await).await;
+    assert_eq!(count(&h), 0);
+    let open = h.state().await.attention;
+    assert!(open.iter().all(|a| a.id != ask));
+}
+
+/// 窓口からも送れず、期限の来た質問にも Deck は代わりに答えない。
+#[tokio::test]
+async fn neither_the_gateway_nor_a_deadline_moves_a_stopped_track() {
+    let (h, _, worker, ask) = stopped().await;
+    let _dir = enable_cloud(&h);
+    let app = cloud_router(h.service.clone());
+    let muse = agent_token(&h, "muse").await;
+    let send = serde_json::json!({ "session": worker.0, "text": "続けて" });
+    let (failed, text) = gateway_tool(&app, &muse, "send_to_session", send.clone()).await;
+    assert!(failed && text.to_string().contains("止めている"), "{text}");
+
+    let open = |id: &str| {
+        let mut item = attention(id, AttentionKind::Decision);
+        item.session = Some(worker.clone());
+        item.options = vec!["進める".into(), "待つ".into()];
+        item.recommended = Some(0);
+        item.risk = Some(RiskTier::ReversibleWrite);
+        item.high_impact = Some(false);
+        item.on_timeout = TimeoutDefault::Proceed;
+        item.deadline = Some(at(h.clock.now().unix_secs() + 60));
+        h.emit(vec![DeckEvent::AttentionOpened(item)]);
+    };
+    open("q-1");
+    h.advance(120);
+    let still = |state: StateSnapshot, id: &str| state.attention.iter().any(|a| a.id.0 == id);
+    assert!(still(h.state().await, "q-1"));
+
+    // 再開したら、どちらも通る。
+    let answered = answer(&h, &ask, choice(0), "resume").await;
+    assert_eq!(answered.status(), StatusCode::OK);
+    assert!(stops(&h).await.is_empty());
+    let (failed, text) = gateway_tool(&app, &muse, "send_to_session", send).await;
+    assert!(!failed, "{text}");
+    h.advance(120);
+    assert!(!still(h.state().await, "q-1"));
 }
