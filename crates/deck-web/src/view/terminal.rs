@@ -106,13 +106,17 @@ impl Terminals {
         });
         let working = RwSignal::new(false);
         let place = NodeRef::new();
-        // 「使う」や「閉じる」は、押すと消えることがある。焦点がページの先頭に戻らないように、欄に置く。
+        // 「使う」や「閉じる」は、押すと消えることがある。焦点がページの先頭に戻らないように、欄に置く。消える
+        // のは、終わったあとに取り直した一覧が届いたとき。
         let acted = StoredValue::new(false);
         effect(move |_| {
-            list.data.track();
             if working.get() {
                 acted.set_value(true);
-            } else if acted.get_value() {
+            }
+        });
+        effect(move |_| {
+            list.data.track();
+            if acted.get_value() && !working.get_untracked() {
                 acted.set_value(false);
                 request_animation_frame(move || keep_focus(place));
             }
