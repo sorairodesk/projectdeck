@@ -1053,6 +1053,8 @@ impl DeckStore for MemoryStore {
                         .insert(session.id.clone(), handling.clone());
                 }
                 session.restart_handling = next.restart_handlings.get(&session.id).cloned();
+                // 更新のための一時停止はサービスが返すときに埋めるので、本物と同じく保存しない。
+                session.paused_for_update = None;
             }
             next.apply(&event)?;
             // 紐づけの時刻は、本物と同じく最初に足したときのまま。外したら消す。
@@ -1835,6 +1837,7 @@ mod tests {
             last_message_preview: None,
             started_at: None,
             restart_handling: None,
+            paused_for_update: None,
         };
         store
             .commit(at(), vec![DeckEvent::SessionUpdated(session)])

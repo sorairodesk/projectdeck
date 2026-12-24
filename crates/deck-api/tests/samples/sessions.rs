@@ -223,6 +223,19 @@ pub fn cases() -> Vec<Case> {
             },
         ),
         case(
+            "session_response_paused_for_update",
+            SessionResponse {
+                generated_at: at(NOW),
+                session: AgentSession {
+                    state: SessionState::Interrupted,
+                    paused_for_update: Some(at("2026-12-01T09:29:50Z")),
+                    ..session_owned()
+                },
+                agent_configs: Vec::new(),
+                launches: Vec::new(),
+            },
+        ),
+        case(
             "message_page",
             MessagePage {
                 session: session_owned().id,

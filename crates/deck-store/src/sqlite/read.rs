@@ -357,6 +357,7 @@ fn session_version(c: &Connection, rev: Rev) -> Result<AgentSession, StoreError>
                 last_message_preview: row.get("last_message_preview")?,
                 started_at: None,
                 restart_handling: None,
+                paused_for_update: None,
             })
         },
     )

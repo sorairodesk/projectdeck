@@ -566,6 +566,7 @@ mod tests {
             last_message_preview: None,
             started_at: Some(at(started)),
             restart_handling: None,
+            paused_for_update: None,
         }
     }
 
