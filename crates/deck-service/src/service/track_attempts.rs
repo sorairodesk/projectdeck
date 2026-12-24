@@ -590,7 +590,7 @@ impl Service {
     }
 
     /// 再開したあと、bot に頼まなくても進むもの：自動の開始、ホストの空きか次のアカウントを待つ開始と、動いているか、
-    /// 続きか発言を待たせている作業のセッション。枠切れで止まり、枠が戻ったら続ける会話（#1223）も入る。
+    /// 続きか発言か PR の知らせを待たせている作業のセッション。枠切れで止まり、枠が戻ったら続ける会話（#1223）も入る。
     fn going_on(&self, state: &StoredState, track: &Track) -> Vec<String> {
         let mut going = Vec::new();
         let auto = track.auto_start.as_ref();
@@ -611,6 +611,13 @@ impl Service {
                     || self.limit_waits(id))
             {
                 going.push(format!("作業のセッション（ID {id}）"));
+            }
+        }
+        // 止めている間に待たせた PR の知らせ（CI の失敗や差し戻し）は、次の回に作業のセッションへ渡る（#1704）。
+        for id in self.notices_waiting_for(state, &track.id) {
+            let session = format!("作業のセッション（ID {id}）");
+            if !going.contains(&session) {
+                going.push(format!("止めている間の PR の知らせを渡す{session}"));
             }
         }
         going

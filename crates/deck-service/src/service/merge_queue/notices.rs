@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 
 use super::super::bot_control::gate::BotTarget;
 use super::super::bot_send::{BotSent, track_repos};
-use super::super::dot_workers::WORKER_NOTICE;
+use super::super::dot_workers::{WORKER_NOTICE, tracks_of};
 use super::super::fix_loop::{FixGo, PrLoop};
 use super::super::{Service, is_ended, lock};
 use crate::coordinator::coordinator_id;
@@ -936,6 +936,40 @@ impl Service {
     /// 停止中の回に、知らせの記録を新しく保つ（[`NoticeMemory::touch`]）。
     pub(super) fn keep_notices_fresh(&self) {
         lock(&self.pr_notices).touch(self.clock.now());
+    }
+
+    /// まだ渡していない PR の知らせを、これからの回で渡す、`track` の作業セッション。失敗が続いて止めている間に
+    /// 待たせた知らせを、再開のときに見る（`track_attempts.rs`）。ロックを持たずに呼ぶ。
+    pub(in crate::service) fn notices_waiting_for(
+        &self,
+        state: &StoredState,
+        track: &TrackId,
+    ) -> BTreeSet<SessionId> {
+        let mut current = pr_notices(state);
+        current.extend(self.merge_conflict_notices());
+        let memory = lock(&self.pr_notices);
+        // 最初の回は、今ある節目を覚えるだけで渡さない。
+        if !memory.seeded {
+            return BTreeSet::new();
+        }
+        // 知らせずに済ませるもの：直しを止めた PR の失敗と、前に失敗を知らせていない PR の成功（`fix_loop.rs`）。
+        let told = |fix: &FixMark| {
+            let record = memory.loops().get(&repo_key(fix.pr()));
+            match fix {
+                FixMark::Passed { .. } => record.is_some_and(|r| r.rounds > 0 || r.passed),
+                FixMark::Failed { .. } | FixMark::QueueFailed { .. } => {
+                    record.is_none_or(|r| r.stop.is_none())
+                }
+            }
+        };
+        current
+            .iter()
+            .filter(|n| !n.to_worker_dot && !memory.is_seen(&n.key))
+            .filter(|n| !matches!(&n.target, NoticeTarget::Pr(pr) if pr_over(state, pr)))
+            .filter(|n| n.fix.as_ref().is_none_or(told))
+            .filter_map(|n| pick_writer(&writers(state, &n.target)).map(|s| s.id.clone()))
+            .filter(|id| tracks_of(state, id).contains(track))
+            .collect()
     }
 
     /// 新しい PR の節目を、書いている作業セッションか企画の dot に知らせる。`runtime`・`inner`・
