@@ -27,8 +27,9 @@ use crate::input::WRITE_LIMIT;
 use crate::permit::AlwaysPermit;
 use crate::runtime::{new_uuid, now};
 use crate::{
-    AgentError, AgentRuntime, ClaudeCodeExecutor, Executor, ImageInput, LaunchSpec,
-    PermissionDecision, Permit, StartFrom, StartPermit, StartedBy, StartedSession,
+    AgentError, AgentRuntime, ClaudeCodeExecutor, Executor, ImageInput, LaunchSpec, PauseStop,
+    PauseView, PermissionDecision, Permit, StartFrom, StartPermit, StartedBy, StartedSession,
+    WaitingMessages,
 };
 
 /// まだ起こしていないプロセスの pid。
@@ -840,6 +841,94 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
                 Ok(())
             }
         }
+    }
+
+    fn close_all(&mut self, sessions: &[SessionId]) -> Vec<Result<(), AgentError>> {
+        self.sync();
+        // 中の runtime がプロセスを持つものだけを、まとめて頼む。
+        let running: Vec<SessionId> = sessions
+            .iter()
+            .filter(|id| {
+                !matches!(
+                    self.sessions.get(*id).map(|tracked| &tracked.slot),
+                    Some(Slot::Stopped | Slot::Queued { .. })
+                )
+            })
+            .cloned()
+            .collect();
+        let mut closed: HashMap<SessionId, Result<(), AgentError>> = running
+            .iter()
+            .cloned()
+            .zip(self.inner.close_all(&running))
+            .collect();
+        self.sync();
+        sessions
+            .iter()
+            .map(|id| match closed.remove(id) {
+                Some(result) => {
+                    if result.is_ok() {
+                        self.sessions.remove(id);
+                    }
+                    result
+                }
+                None => self.close(id),
+            })
+            .collect()
+    }
+
+    fn set_pausing(&mut self, session: &SessionId, pausing: bool) -> Result<(), AgentError> {
+        match self.sessions.get(session).map(|tracked| &tracked.slot) {
+            Some(Slot::Stopped | Slot::Queued { .. }) => Ok(()),
+            Some(Slot::Running { .. }) | None => self.inner.set_pausing(session, pausing),
+        }
+    }
+
+    fn pause_view(&self, session: &SessionId) -> Option<PauseView> {
+        self.inner.pause_view(session)
+    }
+
+    /// 枠を空けるために終わらせたプロセスの分も、中の runtime が持っている。
+    fn take_stops(&mut self) -> Vec<PauseStop> {
+        self.inner.take_stops()
+    }
+
+    fn unstarted_sessions(&self) -> Vec<SessionId> {
+        self.sessions
+            .iter()
+            .filter(|(_, tracked)| match &tracked.slot {
+                Slot::Queued { messages, .. } => !messages.is_empty(),
+                Slot::Running { .. } | Slot::Stopped => !tracked.held.is_empty(),
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn take_waiting(&mut self) -> Vec<WaitingMessages> {
+        let mut taken = Vec::new();
+        for id in self.queued() {
+            let Some(tracked) = self.sessions.get_mut(&id) else {
+                continue;
+            };
+            let Slot::Queued { messages, .. } = &mut tracked.slot else {
+                continue;
+            };
+            // 起こしたことのない会話は、`--resume` で続けられない。bot の最初の指示は、許可と一緒に持つ。
+            if !tracked.has_input
+                || messages.is_empty()
+                || matches!(needs_of(messages), Needs::Repos(_))
+            {
+                continue;
+            }
+            taken.push(WaitingMessages {
+                session: id,
+                messages: std::mem::take(messages)
+                    .into_iter()
+                    .map(|message| (message.text, message.images))
+                    .collect(),
+            });
+            tracked.slot = Slot::Stopped;
+        }
+        taken
     }
 
     /// 無操作のプロセスを止め、順番待ちを起こすのも、ここで行う。

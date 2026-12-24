@@ -122,6 +122,13 @@ pub(crate) const UPDATE_BRANCH: &str = "update-branch";
 /// 引き戻した PR の印（`merge:held`）の付け外し。
 pub(crate) const HELD_LABEL_ON: &str = "held-label:+";
 pub(crate) const HELD_LABEL_OFF: &str = "held-label:-";
+/// 統括 bot の道具の書き込み（[`super::tools`]）。`ISSUE_LABEL` のあとにラベルの名前が続く。行の `pr` は、書いた
+/// Issue の番号。
+pub(crate) const ISSUE_COMMENT: &str = "issue-comment";
+pub(crate) const ISSUE_LABEL: &str = "issue-label:+";
+pub(crate) const IDEA_COLUMN: &str = "idea-column";
+/// 統括 bot の道具が作る Issue の要求の番号の始まり。このあとに Idea の ID が続く。
+pub(crate) const TOOL_REQUEST: &str = "bot-idea:";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct IssuanceRow {
@@ -139,6 +146,7 @@ pub(crate) struct IssuanceRow {
     /// 正規の repo ID（`owner/name`）。確定できなければ `None`（範囲は `instance_all`）。
     #[serde(default)]
     pub repo: Option<String>,
+    /// PR の番号。統括 bot の道具の書き込みでは Issue の番号。
     #[serde(default)]
     pub pr: Option<u32>,
     #[serde(default)]
@@ -202,6 +210,20 @@ impl IssuanceRow {
 
     pub(crate) fn is_op(&self, operation: &str) -> bool {
         self.kind == IssuanceKind::Maintenance && self.operation.as_deref() == Some(operation)
+    }
+
+    /// 統括 bot の道具が頼んだ Issue の作成か。続きは Idea の側が持つので、行に終わり方（`end`）を書かない。
+    pub(crate) fn by_tool(&self) -> bool {
+        self.kind == IssuanceKind::IssueCreate
+            && self
+                .request
+                .as_deref()
+                .is_some_and(|r| r.starts_with(TOOL_REQUEST))
+    }
+
+    /// 届いたかを、GitHub の一覧から目印で探す行か。日がたつほど読むのが重い。
+    pub(crate) fn searched(&self) -> bool {
+        self.kind == IssuanceKind::IssueCreate || self.is_op(ISSUE_COMMENT)
     }
 
     /// 外す操作（決定5）の行か。遅れて反映されても PR が merge されにくくなるだけなので、停止済みを妨げず、

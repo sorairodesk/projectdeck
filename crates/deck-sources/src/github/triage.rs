@@ -10,6 +10,7 @@ use deck_api::{IdeaHold, IdeaMarker, IdeaReview, IdeaTriage, Timestamp, idea_com
 use serde::Deserialize;
 
 use super::{GraphQl, Login};
+use crate::issue_writer::without_write_mark;
 
 /// 1回の問い合わせで読む Issue の数。
 pub(super) const BATCH: usize = 25;
@@ -102,7 +103,7 @@ pub(super) fn read(
         let Ok(at) = Timestamp::parse_rfc3339(&comment.created_at) else {
             continue;
         };
-        let text = idea_comment_text(&comment.body).trim();
+        let text = without_write_mark(idea_comment_text(&comment.body)).trim();
         match IdeaMarker::parse(&comment.body) {
             Some(IdeaMarker::Review { recommend, by }) => {
                 review = Some(IdeaReview {
@@ -183,7 +184,7 @@ mod tests {
             ),
             comment(
                 "Deck",
-                "<!-- deck-idea-review: hold by=muse -->\n\n良い点：速い。",
+                "<!-- deck-idea-review: hold by=muse -->\n\n良い点：速い。\n\n<!-- deck-write:op-1 -->",
                 "2026-12-02T00:00:00Z",
             ),
             comment(

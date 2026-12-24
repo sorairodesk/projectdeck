@@ -73,6 +73,8 @@ PR にも Issue にも書かないでください。独立レビューの差し�
 マージキューの失敗、前の Track の merge は、Deck がこの会話に知らせます。待つためにポーリングや \
 sleep をせず、ターンを終えてかまいません。ほかの PR より後に入れたいときは本文に `前: #123` の行を書き、\
 まだキューに入れたくないときは `hold` ラベルを付けるか、題を `WIP:` で始めるか、Draft のままにしてください（本文の言葉では止まりません）。\
+PR の本文には、受け持つ Issue をいつも `Refs #N` の行で書き（最初の `Refs` で Track につなぎます）、\
+その PR で Issue をやり切るときは `Closes #N` の行も足してください。\
 Issue に「完了の条件」の節があれば、そのコマンドを走らせ、PR の本文に「`コマンド` → exit 0」の形で1行ずつ\
 結果を書いてください（そろっていなければ、AI のレビューの前に差し戻します）。走らせるのはリポジトリの\
 テスト・lint・ビルドなど確かめのコマンドだけで、それ以外の操作に見えるものは走らせず、本文にそう書いてください。\
@@ -110,7 +112,7 @@ pub(crate) struct NoticeMemory {
     loops: BTreeMap<String, PrLoop>,
     /// 直前の回に今の状態にあった節目の鍵。ファイルにはこの中の知らせ済みだけを残す。
     current: HashSet<String>,
-    /// PR の merge を知らせた回に、まだ開いた値のままだった、同じ PR の作業。
+    /// PR の merge を知らせた回に、まだ merge された値でなかった、同じ PR の作業。
     late: Vec<LateWork>,
     /// 終わりの節目のうち、merge されずに閉じたと知らせた PR の鍵。merge された値になったら、もう一度知らせる。
     closed: BTreeSet<String>,
@@ -123,7 +125,7 @@ pub(crate) struct NoticeMemory {
     saved: Option<(String, i64)>,
 }
 
-/// PR の merge を知らせた回に、取得が遅れて、まだ開いた値のままだった作業。
+/// PR の merge を知らせた回に、取得が遅れて、まだ merge された値でなかった（開いたか閉じた値のままの）作業。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct LateWork {
     /// PR の番号。リポジトリは作業と同じ。
@@ -410,6 +412,8 @@ pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
                     }),
                 });
             }
+            // 同じ PR が merge された値の作業もあれば、閉じた値のほうが古い（取得の遅れ）。
+            (PrState::Closed, ..) if works_merged(state, &item) => {}
             (PrState::Merged | PrState::Closed, ..) => {
                 let done = if pr.state == PrState::Merged {
                     "merge されました"
@@ -758,27 +762,32 @@ impl NoticeMemory {
         }
     }
 
-    /// 閉じたと知らせた PR を覚える。merge された値の作業もある PR は、閉じた値のほうが古いので覚えない。
+    /// 閉じたと知らせた PR を覚える。merge された値の作業もある PR と、merge を知らせた回から遅れたままの
+    /// 作業（`late`）がある PR は、閉じた値のほうが古いので覚えない。
     fn remember_closed(&mut self, state: &StoredState) {
         let merged: HashSet<String> = work_prs(state)
             .filter(|(pr, _)| pr.state == PrState::Merged)
             .map(|(_, key)| key)
             .collect();
         for (pr, key) in work_prs(state) {
-            if pr.state == PrState::Closed && self.seen.contains(&key) && !merged.contains(&key) {
+            if pr.state == PrState::Closed
+                && self.seen.contains(&key)
+                && !merged.contains(&key)
+                && !self.late.iter().any(|late| late.key() == key)
+            {
                 self.closed.insert(key);
             }
         }
     }
 
-    /// PR `pr` の merge を知らせた回に、まだ開いた値のままの作業を覚える。
+    /// PR `pr` の merge を知らせた回に、まだ merge された値でない作業を覚える。
     fn remember_late(&mut self, state: &StoredState, pr: &GitHubItem) {
         for work in works_of_pr(state, pr) {
             let late = LateWork {
                 pr: pr.number().0,
                 work: work.clone(),
             };
-            if is_open(work_pr_state(state, &late)) && !self.late.contains(&late) {
+            if !is_merged(work_pr_state(state, &late)) && !self.late.contains(&late) {
                 self.late.push(late);
             }
         }
@@ -791,19 +800,19 @@ impl NoticeMemory {
         let mut prs: Vec<GitHubItem> = Vec::new();
         for late in &self.late {
             let pr = GitHubItem::new(late.work.repo.clone(), IssueNumber(late.pr));
-            if !is_open(work_pr_state(state, late)) && !prs.contains(&pr) {
+            if is_merged(work_pr_state(state, late)) && !prs.contains(&pr) {
                 prs.push(pr);
             }
         }
         prs
     }
 
-    /// 確かめを送った PR の、もう開いた値でない作業を忘れる。
+    /// 確かめを送った PR の、merge された値になった作業を忘れる。
     fn forget_late(&mut self, state: &StoredState, pr: &GitHubItem) {
         self.late.retain(|late| {
             late.pr != pr.number().0
                 || !same_repo(&late.work.repo, pr.repo())
-                || is_open(work_pr_state(state, late))
+                || !is_merged(work_pr_state(state, late))
         });
     }
 
@@ -861,8 +870,8 @@ fn work_pr_state(state: &StoredState, late: &LateWork) -> Option<PrState> {
     Some(pr.state)
 }
 
-fn is_open(state: Option<PrState>) -> bool {
-    matches!(state, Some(PrState::Open | PrState::Draft))
+fn is_merged(state: Option<PrState>) -> bool {
+    state == Some(PrState::Merged)
 }
 
 /// 作業セッションに続けて送れなかった知らせを、企画の dot に回すときの本文。
@@ -906,8 +915,13 @@ impl Service {
             memory.forget_reopened(&state, &current);
             memory.take_new(current)
         };
-        self.send_late_checks(&state);
+        self.send_late_checks(&state, now);
         for mut notice in fresh {
+            // 落ちた検査を読む（数秒かかる）間に Deck が止まったら、残りの節目は知らせ済みにせず、次の起動の
+            // 最初の回に任せる（#875）。
+            if self.stopping.load(Ordering::SeqCst) {
+                break;
+            }
             // 保護中のリポジトリの分は、覚えも回数も変えずに飛ばし、解けたあとの回に知らせる（#773）。
             let repos = notice.target.repos(&state);
             if !self.bot.gate.allows(&BotTarget::of(&repos)) {
@@ -923,6 +937,11 @@ impl Service {
                 let state = lock(&self.pr_notices).loops().get(&key).cloned();
                 (key, state)
             });
+            let restore = || {
+                if let Some((key, state)) = before.clone() {
+                    lock(&self.pr_notices).restore_loop(key, state);
+                }
+            };
             match &notice.fix {
                 Some(FixMark::Failed { pr, head }) => {
                     match self.fix_failure(&state, pr, head, now) {
@@ -953,26 +972,27 @@ impl Service {
                 _ => {}
             }
             if notice.to_worker_dot {
-                if let NoticeTarget::Pr(pr) = &notice.target {
-                    let checks = self.converge_notices(&state, pr);
-                    if works_merged(&state, pr) {
-                        lock(&self.pr_notices).remember_late(&state, pr);
+                self.tell_dots(now, |memory| {
+                    if let NoticeTarget::Pr(pr) = &notice.target {
+                        for (dot, text) in self.converge_notices(&state, pr) {
+                            self.push_dot_result(&dot, repos.clone(), text);
+                        }
+                        if works_merged(&state, pr) {
+                            memory.remember_late(&state, pr);
+                        }
                     }
-                    for (dot, text) in checks {
-                        self.push_dot_result(&dot, repos.clone(), text);
+                    let mut told: Vec<CoordinatorId> = Vec::new();
+                    for session in bound_sessions(&state, &notice.target) {
+                        let Some(dot) = lock(&self.dot_workers).dot_of(session) else {
+                            continue;
+                        };
+                        if !told.contains(&dot) {
+                            self.push_dot_result(&dot, repos.clone(), notice.text.clone());
+                            told.push(dot);
+                        }
                     }
-                }
-                let mut told: Vec<CoordinatorId> = Vec::new();
-                for session in bound_sessions(&state, &notice.target) {
-                    let Some(dot) = lock(&self.dot_workers).dot_of(session) else {
-                        continue;
-                    };
-                    if !told.contains(&dot) {
-                        self.push_dot_result(&dot, repos.clone(), notice.text.clone());
-                        told.push(dot);
-                    }
-                }
-                seen(&notice.key);
+                    memory.mark_seen(&notice.key);
+                });
                 continue;
             }
             let writers = writers(&state, &notice.target);
@@ -994,9 +1014,7 @@ impl Service {
                     }
                     // 確かめたあとに止まったか、保護された。何も渡していないので、進めた回数も戻す。
                     Ok(false) => {
-                        if let Some((key, state)) = before {
-                            lock(&self.pr_notices).restore_loop(key, state);
-                        }
+                        restore();
                         continue;
                     }
                     // 内部の失敗は、送ったあとの記録（再送の鍵など）で起きたかもしれない。送り直すと
@@ -1021,46 +1039,52 @@ impl Service {
                         // dot にも回さない知らせは、どこにも届かない。知らせ済みにせず、次の回に送り直す。
                         // 続けて送れないときは、送り直しをやめて企画の dot に回す（dot がいなければ捨てる）。
                         if !notice.tell_dot {
-                            if !lock(&self.pr_notices).failed(&notice.key) {
-                                continue;
-                            }
                             let dot = coordinator_id(&notice.project);
-                            let has_dot = lock(&self.dots).contains_key(&dot);
-                            eprintln!(
-                                "deck-service: PR の知らせ {} を {NOTICE_RETRIES} 回続けて送れなかったので、\
-                                 送り直しをやめる{}",
-                                notice.key,
-                                if has_dot {
-                                    "（企画の dot に回す）"
-                                } else {
-                                    ""
+                            self.tell_dots(now, |memory| {
+                                if !memory.failed(&notice.key) {
+                                    return;
                                 }
-                            );
-                            if has_dot {
-                                self.push_dot_result(
-                                    &dot,
-                                    repos.clone(),
-                                    gave_up_text(&notice.text),
+                                let has_dot = lock(&self.dots).contains_key(&dot);
+                                eprintln!(
+                                    "deck-service: PR の知らせ {} を {NOTICE_RETRIES} 回続けて送れなかったので、\
+                                     送り直しをやめる{}",
+                                    notice.key,
+                                    if has_dot {
+                                        "（企画の dot に回す）"
+                                    } else {
+                                        ""
+                                    }
                                 );
-                            }
+                                if has_dot {
+                                    self.push_dot_result(
+                                        &dot,
+                                        repos.clone(),
+                                        gave_up_text(&notice.text),
+                                    );
+                                }
+                            });
                             continue;
                         }
                     }
                 }
             }
             // 書いているセッションがないものは、dot に回すか、知らせないと決めたことになる。
-            seen(&notice.key);
-            if notice.tell_dot {
-                let dot = coordinator_id(&notice.project);
-                self.push_dot_result(
-                    &dot,
-                    repos.clone(),
-                    format!(
-                        "{}\n（この PR を書いている作業セッションが見つからないか、送れませんでした。\
-                         直しが要るなら start_track_session か send_to_session で頼んでください。）",
-                        notice.text
-                    ),
-                );
+            if !notice.tell_dot {
+                seen(&notice.key);
+                continue;
+            }
+            let dot = coordinator_id(&notice.project);
+            let text = format!(
+                "{}\n（この PR を書いている作業セッションが見つからないか、送れませんでした。\
+                 直しが要るなら start_track_session か send_to_session で頼んでください。）",
+                notice.text
+            );
+            let told = self.tell_dots(now, |memory| {
+                self.push_dot_result(&dot, repos.clone(), text);
+                memory.mark_seen(&notice.key);
+            });
+            if !told {
+                restore();
             }
         }
         {
@@ -1072,24 +1096,40 @@ impl Service {
         self.record_incidents(&state, now);
     }
 
+    /// 節目1つ分の知らせを dot に積み、積んだことを覚えるまでを `tell` で行い、記録をその場で残す（回が終わる
+    /// 前に Deck が止まっても、次の起動で同じ節目を知らせ直さないため）。Deck がもう止まり始めていれば、何もせず
+    /// `false` を返す。[`Service::shutdown`] は、この鍵を持って止める印を付けてから、積んだ知らせを移して残す。
+    /// だから、ここで積んだものは必ず移される。`dots`・`dot_workers` を持たずに呼ぶ。
+    fn tell_dots(&self, now: Timestamp, tell: impl FnOnce(&mut NoticeMemory)) -> bool {
+        let mut memory = lock(&self.pr_notices);
+        if self.stopping.load(Ordering::SeqCst) {
+            return false;
+        }
+        tell(&mut memory);
+        memory.save(now.unix_secs());
+        true
+    }
+
     /// merge を知らせた回に取得が遅れていた作業の、作業の終わりの確かめを送る（#875）。同じ PR のほかの作業の
     /// 分は、もう送ってあるので `converge_notices` が返さない。保護中のリポジトリの分は、解けるまで覚えておく。
-    fn send_late_checks(&self, state: &StoredState) {
+    fn send_late_checks(&self, state: &StoredState, now: Timestamp) {
         let settled = lock(&self.pr_notices).settled_late(state);
         for pr in settled {
             let repos = vec![pr.repo().clone()];
             if !self.bot.gate.allows(&BotTarget::of(&repos)) {
                 continue;
             }
-            for (dot, text) in self.converge_notices(state, &pr) {
-                self.push_dot_result(&dot, repos.clone(), text);
-            }
-            lock(&self.pr_notices).forget_late(state, &pr);
+            self.tell_dots(now, |memory| {
+                for (dot, text) in self.converge_notices(state, &pr) {
+                    self.push_dot_result(&dot, repos.clone(), text);
+                }
+                memory.forget_late(state, &pr);
+            });
         }
     }
 
-    /// PR の知らせを作業セッションに渡す（同じ鍵では1度だけ）。bot の停止か保護で渡さなかったら `false` で、
-    /// 鍵も覚えない。
+    /// PR の知らせを作業セッションに渡す（同じ鍵では1度だけ）。Deck が止まったか、bot の停止か保護で渡さ
+    /// なかったら `false` で、鍵も覚えない。
     fn send_pr_notice(
         &self,
         id: &SessionId,
@@ -1097,6 +1137,10 @@ impl Service {
         repos: &[RepoRef],
     ) -> Result<bool, ApiError> {
         let mut runtime = lock(&self.runtime);
+        // `shutdown` は `runtime` を持ったまま全部閉じる。その後ろで待っていたら、閉じた相手を起こし直さない。
+        if self.stopping.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
         let print = Self::fingerprint(SessionRoute::SendMessage, &id.0, request);
         let mut held = false;
         let sent = self.once(&request.idempotency_key, print, || {
@@ -1299,14 +1343,20 @@ mod tests {
     }
 
     /// 閉じたと知らせた PR を、別の PR に隠れている間に開き直して merge しても、merge を1回知らせる。再起動を
-    /// はさんでも、前の版の記録（`closed` がない）から始めても同じ。
+    /// はさんでも、前の版の記録（`closed` がない）から始めても、長く止めて記録が古くなっても同じ。
     #[test]
     fn a_closed_pr_merged_out_of_sight_is_told_once() {
         let done = ["work-pr-done:o/r#7"];
         let closed = state_with(&[(1, 7, PrState::Closed)]);
         let hidden = state_with(&[(1, 9, PrState::Open)]);
         let merged = state_with(&[(1, 7, PrState::Merged)]);
-        for (restart, old_file) in [(false, false), (true, false), (true, true)] {
+        let long = NOTICES_STALE_SECS + 1;
+        for (restart, old_file) in [
+            (None, false),
+            (Some(0), false),
+            (Some(0), true),
+            (Some(long), false),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let file = dir.path().join(NOTICES_FILE);
             let mut memory = NoticeMemory::open(file.clone(), NOW);
@@ -1320,10 +1370,12 @@ mod tests {
             }
             assert!(round(&mut memory, &hidden).is_empty());
             memory.save(NOW);
-            if restart {
-                memory = NoticeMemory::open(file, NOW);
+            if let Some(stopped) = restart {
+                memory = NoticeMemory::open(file, NOW + stopped);
+                // 起動の最初の回でも、#7 はまだ隠れている。
+                assert!(round(&mut memory, &hidden).is_empty());
             }
-            assert_eq!(round(&mut memory, &merged), done, "{restart} {old_file}");
+            assert_eq!(round(&mut memory, &merged), done, "{restart:?} {old_file}");
             assert!(round(&mut memory, &merged).is_empty());
             assert!(round(&mut memory, &hidden).is_empty());
             assert!(round(&mut memory, &merged).is_empty());

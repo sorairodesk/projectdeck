@@ -164,6 +164,7 @@ mod threads;
 mod time_use;
 mod todo_notice;
 mod traces;
+mod track_leftover;
 mod track_order;
 mod track_places;
 mod tracks;
@@ -229,7 +230,8 @@ pub struct Deps {
     pub board_writer: Arc<dyn BoardWriter>,
     /// GitHub Projects の Status と、Issue・PR・CI の変化を読む。
     pub board_reader: Arc<dyn BoardReader>,
-    /// `false` なら `board_writer` を呼ばず、列を書く待ちを残す。
+    /// `false` なら看板に列を書かず、列を書く待ちを残す。「採用」ラベルだけを書くかは
+    /// `Service::set_adopted_label_write` で決める。
     pub github_projects_write: bool,
     /// Vault で扱わないフォルダの名前（設定の `exclude_names`）。この名前の要素を通るパスは出さない。
     pub vault_exclude_names: Vec<String>,
@@ -287,6 +289,8 @@ pub struct Service {
     pub(crate) dot_workers: Mutex<dot_workers::DotWorkers>,
     /// Todo の Track を dot に知らせた印（`todo_notice.rs`）。ほかのロックを持ったまま取ってよい。
     todo_notices: Mutex<todo_notice::TodoNotices>,
+    /// PR が merge されたまま残った Track の覚え（`track_leftover.rs`、#808）。中でほかのロックを取らない。
+    track_leftovers: Mutex<track_leftover::TrackLeftovers>,
     /// ホストの空きを待つ作業（`start_queue.rs`、#807）。ほかのロックを持ったまま取ってよい。
     start_queue: Mutex<start_queue::StartQueue>,
     /// 裏の作業が動いているセッション（`work_slots.rs`、#807）。ほかのロックを持ったまま取ってよい。
@@ -427,6 +431,8 @@ pub struct Service {
     track_progress: Mutex<tracks::ProgressMemory>,
     /// `false` なら GitHub Projects へ書かない。
     github_projects_write: bool,
+    /// 「採用」ラベルを書くか（`board_sync.rs`、#775）。設定しなければ `github_projects_write` と同じ。
+    adopted_label_write: std::sync::OnceLock<bool>,
     /// GitHub の owner ごとの `gh` のアカウントと、名義の関門（`gh_gate.rs`、#306）。
     pub(crate) gh_accounts: gh_gate::SessionGh,
     /// Issue・PR・CI の変化を見つけて、まだ取り直していない。
@@ -704,18 +710,32 @@ fn batch(
     events: Vec<DeckEvent>,
 ) -> Result<Vec<DeckEvent>, StoreError> {
     let mut batch = Vec::new();
+    // 列の移動の行を作るときだけ読む。記録する前なので、どの出来事から見ても同じ。
+    let mut before = None;
     for mut event in events {
         if let DeckEvent::SessionUpdated(session) = &mut event {
             session.freshness = Freshness::classify(session.observed.as_ref().map(|o| o.at), at);
         }
-        let timeline = timeline_of(inner, at, &event)?;
+        let mut timeline = Vec::new();
+        if matches!(
+            event,
+            DeckEvent::TrackUpdated(_) | DeckEvent::WorkUpdated(_)
+        ) {
+            let before = match &mut before {
+                Some(before) => before,
+                empty => empty.insert(inner.store.state()?),
+            };
+            timeline.extend(work_column::moved_line(before, at, &event));
+        }
+        timeline.extend(timeline_of(inner, at, &event)?);
         batch.push(event);
         batch.extend(timeline.into_iter().map(DeckEvent::TimelineAppended));
     }
     Ok(batch)
 }
 
-/// 出来事から、全体の流れに足す行を作る。当てはめる前の状態と比べる。
+/// 出来事から、全体の流れに足す行を作る。当てはめる前の状態と比べる。列の移動の行は
+/// [`work_column::moved_line`] が作る。
 fn timeline_of(
     inner: &Inner,
     at: Timestamp,
@@ -745,21 +765,6 @@ fn timeline_of(
                 return Ok(lines);
             };
             let target = Some(work.work.clone());
-            if before.column != work.column {
-                let column = match work.column {
-                    Column::Idea => "Idea",
-                    Column::Todo => "Todo",
-                    Column::InProgress => "WIP",
-                    Column::Preview => "Preview",
-                    Column::Done => "Done",
-                };
-                lines.push(line(
-                    TimelineKind::ColumnChanged,
-                    format!("「{}」が {column} に移った", work.title),
-                    target.clone(),
-                    None,
-                ));
-            }
             if let Some(pr) = &work.pr {
                 let before_state = before.pr.as_ref().map(|pr| pr.state);
                 if before.pr.as_ref().map(|pr| pr.number) != Some(pr.number)
@@ -886,6 +891,7 @@ impl Service {
             dots: Mutex::default(),
             dot_workers: Mutex::new(dot_workers::DotWorkers::open(&deps.dots.dir)),
             todo_notices: Mutex::new(todo_notice::TodoNotices::open(&deps.dots.dir)),
+            track_leftovers: Mutex::new(track_leftover::TrackLeftovers::open(&deps.dots.dir)),
             start_queue: Mutex::new(start_queue::StartQueue::open(&deps.dots.dir)),
             background: Mutex::default(),
             stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
@@ -1007,6 +1013,7 @@ impl Service {
             agent_plugins: std::sync::OnceLock::new(),
             track_progress: Mutex::default(),
             github_projects_write: deps.github_projects_write,
+            adopted_label_write: std::sync::OnceLock::new(),
             gh_accounts: gh_gate::SessionGh::new(deps.gh_accounts),
             works_changed: AtomicBool::new(false),
             delivering: AtomicBool::new(false),
@@ -1710,7 +1717,12 @@ impl Service {
         let mut runtime = lock(&self.runtime);
         // 直前までの出来事を先に記録して、終わったターンを途中と数えない。
         self.pump_locked(runtime.as_mut());
-        self.stopping.store(true, Ordering::SeqCst);
+        {
+            // PR の節目を dot に積んでいる途中なら、積み終わるのを待つ（下の `keep_dot_results` で移すため）。
+            // `gh` を読んでいる間は持たない鍵なので、待つのは短い（#875）。
+            let _telling = lock(&self.pr_notices);
+            self.stopping.store(true, Ordering::SeqCst);
+        }
         // 閉じると終わった記録になるので、ターンの途中だったものを先に残す（次の起動で dot に知らせる）。
         self.record_interrupted_workers(&held_sessions(runtime.as_ref()));
         let held = held_sessions(runtime.as_ref());

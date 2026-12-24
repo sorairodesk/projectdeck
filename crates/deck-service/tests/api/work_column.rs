@@ -177,3 +177,66 @@ async fn progress_shows_the_track_column_and_still_sorts_by_closed() {
         [(1, "pull", Column::Done), (2, "done", Column::Done)]
     );
 }
+
+/// 全体の流れの列の移動の行（古い順）。
+async fn moves(h: &Harness) -> Vec<(String, Option<WorkRef>)> {
+    let page: TimelinePage = read(h.get("/v2/timeline?limit=50").await).await;
+    let lines = page.entries.into_iter().rev();
+    lines
+        .filter(|e| e.kind == TimelineKind::ColumnChanged)
+        .map(|e| (e.summary, e.work))
+        .collect()
+}
+
+/// 一度取得した作業（`updated_at` あり）。
+fn fetched_work(issue: u32, column: Column) -> WorkSummary {
+    WorkSummary {
+        updated_at: Some(at(T0)),
+        ..work_summary(issue, column)
+    }
+}
+
+#[tokio::test]
+async fn a_moved_track_leaves_one_line_even_when_the_board_follows() {
+    let h = harness();
+    h.emit(vec![DeckEvent::WorkUpdated(fetched_work(1, Column::Idea))]);
+    move_track(&h, 1, Column::Todo, "todo").await;
+    let line = |column: &str| (format!("「W」が {column} に移った"), Some(work_ref(1)));
+    assert_eq!(moves(&h).await, [line("Todo")]);
+    // 看板の Status があとから追いついても、2行目は出さない。看板だけの変化でも出さない。
+    for column in [Column::Todo, Column::Preview] {
+        h.emit(vec![DeckEvent::WorkUpdated(fetched_work(1, column))]);
+    }
+    assert_eq!(moves(&h).await, [line("Todo")]);
+    // 題名だけの更新では出さない。
+    let id = card_of(&h.state().await, 1).track.id;
+    let change = UpdateTrackRequest {
+        title: Some("新しい題".into()),
+        ..track_change("title")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &change).await).await;
+    assert_eq!(moves(&h).await.len(), 1);
+
+    // Issue が閉じて Track も Done になる回は、Track の1行だけ。
+    let mut track = card_of(&h.state().await, 1).track;
+    track.column = Column::Done;
+    h.emit(vec![
+        DeckEvent::WorkUpdated(fetched_work(1, Column::Done)),
+        DeckEvent::TrackUpdated(track),
+    ]);
+    let last = ("「新しい題」が Done に移った".to_owned(), Some(work_ref(1)));
+    assert_eq!(moves(&h).await, [line("Todo"), last]);
+}
+
+#[tokio::test]
+async fn an_issue_without_a_track_leaves_a_line_when_it_closes() {
+    let h = harness();
+    let mut outside = fetched_work(3, Column::Idea);
+    outside.outside_author = Some("someone".into());
+    for column in [Column::Idea, Column::Todo, Column::Done] {
+        outside.column = column;
+        h.emit(vec![DeckEvent::WorkUpdated(outside.clone())]);
+    }
+    let line = ("「W」が Done に移った".to_owned(), Some(work_ref(3)));
+    assert_eq!(moves(&h).await, [line]);
+}

@@ -89,7 +89,13 @@ async fn promoting_creates_one_issue_in_the_idea_column() {
         let github = h.github.state();
         assert!(github.calls[0].contains(&"title=思いつき".to_string()));
         assert!(github.issues[0].starts_with("思いつき\n詳しく\n\n<!-- project-deck-idea: "));
-        assert!(github.calls.last().unwrap().contains(&"Idea".to_string()));
+        assert!(
+            github
+                .calls
+                .last()
+                .unwrap()
+                .contains(&"option=idea-option".to_string())
+        );
     }
     assert_eq!(h.ideas().await, vec![promoted]);
 }

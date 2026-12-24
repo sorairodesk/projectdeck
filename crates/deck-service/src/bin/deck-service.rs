@@ -442,6 +442,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         host: bot_host,
     })?);
     service.set_bot_stop_port(stop_port);
+    if let Some(write) = config.github_adopted_label_write {
+        service.set_adopted_label_write(write);
+    }
     // Idea の一括の判定（#163）。精査は統括 bot の仕事なので、統括のモデルで動かす。作業フォルダは下書きと
     // 同じ置き場の中なので、セッションの一覧に出ない。
     service.enable_idea_judge(deck_service::IdeaJudging {

@@ -4379,14 +4379,17 @@ async fn dot_reviews_an_idea_with_a_marked_comment_after_approval() {
     assert!(ask.contains("精査（勧め: 採用）"), "{ask}");
     let _: AttentionItem = read(answer(&h, &id, allow(), "a").await).await;
     let comments = h.github.state().comments.clone();
+    let [(path, body)] = comments.as_slice() else {
+        panic!("{comments:?}");
+    };
+    assert_eq!(path, "repos/o/r/issues/1/comments");
+    // 最後の行は、結果が分からないときに探すための目印（#1186）。
+    let (review, mark) = body.rsplit_once("\n\n").unwrap();
     assert_eq!(
-        comments,
-        [(
-            "repos/o/r/issues/1/comments".to_string(),
-            "<!-- deck-idea-review: adopt by=dot -->\n\n良い点: 早い\n勧めの理由: 小さい"
-                .to_string()
-        )]
+        review,
+        "<!-- deck-idea-review: adopt by=dot -->\n\n良い点: 早い\n勧めの理由: 小さい"
     );
+    assert!(mark.starts_with("<!-- deck-write:"), "{mark}");
 
     // 承認を待つ間に利用者が保留にしたら、承認しても書かない。保留中の Idea には頼めもしない。
     let second = card_of(&h.state().await, 2).track.id.0;
@@ -4771,6 +4774,18 @@ fn notice_round(h: &Harness) {
     h.service.tick_coordinators();
 }
 
+/// dot のターンを終わらせて、たまっている知らせを渡せるようにしながら、[`notice_round`] を3回まわす。
+fn notice_rounds_with_idle_dots(h: &Harness) {
+    for _ in 0..3 {
+        for dot in h.service.coordinators().unwrap().coordinators {
+            if let Some(session) = dot.session {
+                h.owned_state(&session, SessionState::Idle, SessionRole::Coordinator);
+            }
+        }
+        notice_round(h);
+    }
+}
+
 /// 作業 #1 の PR が `state` の、GitHub の作業。
 fn work_with_pr(number: u32, state: PrState) -> WorkSummary {
     let mut work = work_summary(1, Column::InProgress);
@@ -5137,6 +5152,156 @@ async fn a_merge_picked_up_by_two_overlapping_rounds_is_told_once() {
         .map(|text| text.matches("PR #8 が merge されました。").count())
         .sum();
     assert_eq!(count, 1, "{:?}", worker_notices(&h));
+}
+
+/// #875：落ちた検査を読んでいる間に Deck が止まっても、同じ回の残りの節目は、次の起動の最初の回に1回ずつ
+/// 届く。止まる前に知らせた節目は、その回が終わる前にプロセスが終わっても、もう届かない。
+#[tokio::test]
+async fn milestones_left_when_deck_stops_in_the_middle_of_a_round_are_told_once_after_the_restart()
+{
+    // merge された作業が、検査を読む作業より後（まだ知らせていない）か、前（知らせた）か。
+    for (merged, failing) in [(2, 1), (1, 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("pr-notices.json");
+        let at_exit = dir.path().join("at-exit.json");
+        let with_pr = |issue: u32, state, failed: bool| {
+            let mut work = work_summary(issue, Column::InProgress);
+            let mut this = pr(state);
+            this.number = 6 + issue;
+            if failed {
+                this.head_sha = Some("aaaaaaa111".into());
+                this.ci = Some(CiState::Failed);
+            }
+            work.pr = Some(this);
+            work
+        };
+        {
+            let h = harness_in_data_dir(dir.path());
+            let checks = InterruptedChecks::default();
+            h.service
+                .enable_fix_loop(deck_service::FixLoop {
+                    settings: Default::default(),
+                    checks: Some(Arc::new(checks.clone())),
+                })
+                .unwrap();
+            h.service.poll_works().unwrap();
+            let create = CreateCoordinatorRequest {
+                project: ProjectId("p".into()),
+            };
+            let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+            set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+            let app = mcp_router(h.service.clone());
+            for issue in [1, 2] {
+                let track = card_of(&h.state().await, issue).track.id.0;
+                adopt(&h, &track, &format!("adopt-{issue}")).await;
+                let start = serde_json::json!({
+                    "track": track, "prompt": "実装して",
+                    "clarify": { "analyzed": { "found": [format!("Issue {issue} の食い違い")] } },
+                });
+                written(&app, "start_track_session", start).await;
+            }
+            h.works.lock().unwrap().works[1] = with_pr(2, PrState::Open, false);
+            refetched(&h, with_pr(1, PrState::Open, false)).await;
+
+            {
+                let mut github = h.works.lock().unwrap();
+                github.works[merged as usize - 1] = with_pr(merged, PrState::Merged, false);
+                github.works[failing as usize - 1] = with_pr(failing, PrState::Open, true);
+            }
+            h.advance(61);
+            h.service.poll_works().unwrap();
+            let service = h.service.clone();
+            let (finished, wait) = std::sync::mpsc::channel();
+            let (from, to) = (record.clone(), at_exit.clone());
+            *checks.0.lock().unwrap() = Some(Box::new(move || {
+                service.shutdown();
+                std::fs::copy(from, to).unwrap();
+                finished.send(()).unwrap();
+            }));
+            h.service.advance_merge_queue().unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("回の途中で止まる");
+        }
+        // 回が終わるのを待たずにプロセスが終わったときの記録から始める。
+        std::fs::copy(&at_exit, &record).unwrap();
+
+        let h = harness_in_data_dir(dir.path());
+        notice_rounds_with_idle_dots(&h);
+        // たまった知らせは1通にまとまるので、渡した文の中を数える。
+        let calls = h.runtime.calls();
+        let count = |what: &str| -> usize {
+            calls
+                .iter()
+                .map(|call| match call {
+                    RuntimeCall::Send { text, .. } => text.matches(what).count(),
+                    _ => 0,
+                })
+                .sum()
+        };
+        let next = format!("PR #{} が merge されました。この作業で次に", 6 + merged);
+        let told = (
+            count(&format!("- Issue {merged} の食い違い")),
+            count(&next),
+            count(&format!("- Issue {failing} の食い違い")),
+            count("の CI が落ちました"),
+        );
+        assert_eq!(told, (1, 1, 0, 1), "merge は #{merged}：{calls:?}");
+    }
+}
+
+/// #875：1つの PR が閉じた2つの Issue のうち、片方が古い「閉じた」の値のままでも、merge は1回だけ知らせ、
+/// 「閉じられました」を足さない。古い値の側の確かめは、値が追いついた回に1回届く。
+#[tokio::test]
+async fn an_issue_left_with_an_old_closed_value_gets_its_check_once_and_no_extra_close() {
+    for hidden_meanwhile in [false, true] {
+        let (h, app) = dot_harness(MemoryStore::default()).await;
+        for issue in [1, 2] {
+            let track = card_of(&h.state().await, issue).track.id.0;
+            let start = serde_json::json!({
+                "track": track, "prompt": "実装して",
+                "clarify": { "analyzed": { "found": [format!("Issue {issue} の食い違い")] } },
+            });
+            written(&app, "start_track_session", start).await;
+        }
+        let second = |state| {
+            let mut work = work_summary(2, Column::InProgress);
+            work.pr = Some(pr(state));
+            work
+        };
+        let count = |what: &str| -> usize {
+            let texts = worker_notices(&h);
+            texts.iter().map(|text| text.matches(what).count()).sum()
+        };
+        // （#1 の確かめ、#2 の確かめ、merge の知らせ、閉じた知らせ）
+        let told = || {
+            notice_rounds_with_idle_dots(&h);
+            (
+                count("- Issue 1 の食い違い"),
+                count("- Issue 2 の食い違い"),
+                count("PR #7 が merge されました。この作業で次に"),
+                count("PR #7 が merge されずに閉じられました"),
+            )
+        };
+        h.works.lock().unwrap().works[1] = second(PrState::Open);
+        refetched(&h, work_with_pr(7, PrState::Open)).await;
+        h.works.lock().unwrap().works[1] = second(PrState::Closed);
+        refetched(&h, work_with_pr(7, PrState::Closed)).await;
+        assert_eq!(told(), (0, 0, 0, 1));
+
+        // 開き直して merge された。#2 の値だけが古い。
+        refetched(&h, work_with_pr(7, PrState::Merged)).await;
+        assert_eq!(told(), (1, 0, 1, 1), "{hidden_meanwhile}");
+        if hidden_meanwhile {
+            for _ in 0..2 {
+                refetched(&h, work_with_pr(9, PrState::Open)).await;
+                refetched(&h, work_with_pr(7, PrState::Merged)).await;
+            }
+            assert_eq!(told(), (1, 0, 1, 1), "続きの PR に隠れて戻っても足さない");
+        }
+        h.works.lock().unwrap().works[1] = second(PrState::Merged);
+        refetched(&h, work_with_pr(7, PrState::Merged)).await;
+        assert_eq!(told(), (1, 1, 1, 1), "{hidden_meanwhile}");
+    }
 }
 
 /// Deck を再起動したあとの最初の取り直しで、前からある merge は知らせ直さない（知らせたものも、確かめが

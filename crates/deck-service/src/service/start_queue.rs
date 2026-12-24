@@ -16,6 +16,7 @@
 //! - 待つ間に区画がふさがったら、区画の待ち（`lane_lock.rs`）に移り、頼んだ dot に知らせる。予算と
 //!   アカウントの決まりで断られたとき、選んだ端末につながらないときは待ち続ける。ほかのわけで始められ
 //!   なければ、待ちをやめて、頼んだ dot にわけを知らせる。
+//! - 待ちをやめたら、わけを企画の動きに1行出す。
 //! - `<data_dir>/coordinators/start_queue.json` に残し、サービスを再起動しても続ける。Track には何も
 //!   書かないので、このファイルを知らない前の版に戻すと、ふつうの Todo の Track に戻る。dot にまた知らせが
 //!   届くのは、前の知らせから `todo_notice` の間隔（6時間）が過ぎてから。
@@ -27,8 +28,9 @@ use std::path::{Path, PathBuf};
 
 use deck_agent::AgentRuntime;
 use deck_api::{
-    AgentSession, ApiError, CardBadge, CardOrder, CardTone, Column, CoordinatorId, ProjectId,
-    SessionId, SessionRole, SessionState, Timestamp, Track, TrackCard, TrackId, WorkHostChoice,
+    AgentSession, ApiError, CardBadge, CardOrder, CardTone, Column, CoordinatorId, DeckEvent,
+    ProjectId, Rev, SessionId, SessionRole, SessionState, TimelineEntry, TimelineKind, Timestamp,
+    Track, TrackCard, TrackId, WorkHostChoice,
 };
 use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
@@ -54,6 +56,9 @@ const FOLDER_RETRY_SECS: i64 = 120;
 
 /// 前の失敗からこれだけ過ぎた失敗は、続いていないと見て、また1回目から数える秒数（10分）。
 const FOLDER_FORGET_SECS: i64 = 10 * 60;
+
+/// 企画の動きに出す、待ちをやめたわけの文字数の上限。
+const REASON_CHARS: usize = 300;
 
 /// 待っている作業1件。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,12 +178,12 @@ impl StartQueue {
         true
     }
 
-    fn remove(&mut self, track: &TrackId) {
-        let before = self.file.waiting.len();
-        self.file.waiting.retain(|w| &w.track != track);
-        if self.file.waiting.len() != before {
-            self.save();
-        }
+    /// 待ちを消す。待っていれば、消したものを返す。
+    fn remove(&mut self, track: &TrackId) -> Option<Waiting> {
+        let index = self.file.waiting.iter().position(|w| &w.track == track)?;
+        let removed = self.file.waiting.remove(index);
+        self.save();
+        Some(removed)
     }
 
     /// 始める順の Track。優先度のない Track は後ろ。
@@ -263,6 +268,14 @@ fn no_longer_wanted(state: &StoredState, waiting: &Waiting) -> Option<&'static s
         .iter()
         .any(|s| !waiting.known.contains(&s.id) && started_meanwhile(s, waiting.at))
         .then_some("Track の作業がもう始まっている")
+}
+
+/// 企画の動きに出すわけ。`git` や SSH の出力が入り得るので、秘密を伏せて、1行にして切る。途中で切ると秘密の
+/// 形が分からなくなるので、伏せるのが先。
+fn one_line(reason: &str) -> String {
+    let redacted = crate::redact::redacted(reason);
+    let words: Vec<&str> = redacted.split_whitespace().collect();
+    words.join(" ").chars().take(REASON_CHARS).collect()
 }
 
 /// 作業そのものとは関係なく、いまは始めないだけの断りか（bot の停止・リポジトリの保護・版の切り替えの準備）。
@@ -367,10 +380,23 @@ impl Service {
                 );
                 Err(error)
             }
-            result => {
-                // 始まったか、区画の待ちに移ったか、頼んだ dot にわけを返す。
+            Ok(done) => {
+                // 始まったか、区画の待ちに移った。
                 lock(&self.start_queue).remove(track);
-                result
+                Ok(done)
+            }
+            Err(error) => {
+                // わけは頼んだ dot に返る。前から待っていれば、待ちをやめたことも残す。
+                let dropped = lock(&self.start_queue).remove(track);
+                if let Some(waiting) = dropped {
+                    let state = lock(&self.inner).store.state()?;
+                    eprintln!(
+                        "deck-service: {track} を頼み直して始められないので、空き待ちをやめる: {}",
+                        error.message
+                    );
+                    self.tell_dropped(&state, &waiting, &error.message);
+                }
+                Err(error)
             }
         }
     }
@@ -400,6 +426,7 @@ impl Service {
             if let Some(reason) = no_longer_wanted(&state, &waiting) {
                 eprintln!("deck-service: {id} の空き待ちをやめる: {reason}");
                 lock(&self.start_queue).remove(&id);
+                self.tell_dropped(&state, &waiting, reason);
                 continue;
             }
             if let Some(at) = waiting.folder_failed
@@ -473,6 +500,7 @@ impl Service {
                         "deck-service: 空きを待っていた {id} を始められない: {}",
                         error.message
                     );
+                    self.tell_dropped(&state, &waiting, &error.message);
                     if let Some(dot) = dot {
                         let title = track_of(&state, &id).map_or("", |t| t.title.as_str());
                         self.queue_dot_result(
@@ -489,6 +517,30 @@ impl Service {
             }
         }
         Ok(())
+    }
+
+    /// 待ちをやめたことを、企画の動き（全体の流れ）に1行出す。全文はログにある。`inner` を持たずに呼ぶ。
+    fn tell_dropped(&self, state: &StoredState, waiting: &Waiting, reason: &str) {
+        let DotWrite::StartSession { work, .. } = &waiting.write else {
+            return;
+        };
+        let title = track_of(state, &waiting.track).map_or(waiting.track.0.as_str(), |t| &t.title);
+        let reason = one_line(reason);
+        let now = self.clock.now();
+        let entry = DeckEvent::TimelineAppended(TimelineEntry {
+            rev: Rev(0),
+            at: now,
+            kind: TimelineKind::MessageSummary,
+            summary: format!("Track「{title}」のホストの空き待ちをやめた：{reason}"),
+            work: Some(work.clone()),
+            session: None,
+        });
+        if let Err(error) = self.record(&mut lock(&self.inner), now, entry) {
+            eprintln!(
+                "deck-service: {} の空き待ちをやめたことを記録できない: {error}",
+                waiting.track
+            );
+        }
     }
 }
 
@@ -608,6 +660,16 @@ mod tests {
         service.bot_test_clear_exclusions();
         service.start_waiting_tracks(runtime.as_mut(), 0).unwrap();
         assert!(!lock(&service.start_queue).contains(&id), "解けたら見る");
+    }
+
+    #[test]
+    fn the_told_reason_is_one_short_line_without_secrets() {
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let long = format!("fatal: 断られた\n  {token}\n{}", "行\n".repeat(3_000));
+        let line = one_line(&long);
+        assert!(line.starts_with("fatal: 断られた "), "{line}");
+        assert!(!line.contains(&token) && !line.contains('\n'), "{line}");
+        assert_eq!(line.chars().count(), REASON_CHARS);
     }
 
     #[test]
