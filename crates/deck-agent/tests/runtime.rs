@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use deck_agent::{
     AgentError, AgentRuntime, ClaudeRuntime, CliChild, CliInput, CliLauncher, CliReader, CliWriter,
-    ImageInput, LaunchSpec, PauseKind, PermissionDecision, PoolLimits, ProcessExit, ProcessPool,
-    StartFrom,
+    ImageInput, LaunchSpec, LimitSignal, PauseKind, PermissionDecision, PoolLimits, ProcessExit,
+    ProcessPool, RateLimitKind, StartFrom,
 };
 use deck_api::{DeckEvent, HostId, SessionId, SessionState, Timestamp};
 use serde_json::{Value, json};
@@ -282,6 +282,39 @@ fn start_send_answer_interrupt_close() {
         runtime.send(&started.id, "閉じた"),
         Err(AgentError::NotOwned(started.id.clone()))
     );
+}
+
+/// 利用枠の知らせは、同じターンの終わりを取り出したときにはそろっていて、プロセスを終わらせても、取り出すまで残る。
+#[test]
+fn limits_are_kept_until_they_are_taken() {
+    let launcher = Launcher::default();
+    let mut pool = ProcessPool::new(
+        runtime(&launcher),
+        PoolLimits::default(),
+        HostId("host".into()),
+    );
+    let mut spec = LaunchSpec::work("/work");
+    spec.prompt = Some("お願い".into());
+    let started = pool.start(spec).unwrap();
+    let process = launcher.process(0);
+    let failed = json!({ "type": "result", "subtype": "success", "is_error": true,
+                         "result": "You've hit your weekly limit" });
+    process.print(json!({ "type": "rate_limit_event",
+                          "rate_limit_info": { "status": "rejected", "rateLimitType": "seven_day" } }));
+    process.print(failed.clone());
+    let finished = |e: &DeckEvent| matches!(e, DeckEvent::TurnFinished(_));
+    events_until(&mut pool, finished);
+    let limits = pool.drain_limits();
+    assert_eq!(limits.len(), 2);
+    assert!(limits.iter().all(|seen| seen.session == started.id
+        && matches!(seen.signal, LimitSignal::Hit(limit) if limit.kind == RateLimitKind::Weekly)));
+    assert!(pool.drain_limits().is_empty());
+
+    pool.send(&started.id, "続けて").unwrap();
+    process.print(failed);
+    events_until(&mut pool, finished);
+    pool.close(&started.id).unwrap();
+    assert_eq!(pool.drain_limits().len(), 1);
 }
 
 #[test]

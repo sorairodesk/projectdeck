@@ -420,6 +420,12 @@ pub trait AgentRuntime: Send {
     fn drain_spans(&mut self) -> Vec<deck_api::TraceSpan> {
         Vec::new()
     }
+    /// 前に呼んでから届いた、Claude の利用枠の知らせ（#1223）。[`AgentRuntime::drain_events`] のあとに呼べば、
+    /// 取り出した出来事より前に届いた知らせがそろう。プロセスを終わらせたあとも、取り出すまで残る。知らせない
+    /// 実装は空。
+    fn drain_limits(&mut self) -> Vec<crate::LimitSeen> {
+        Vec::new()
+    }
     /// 子プロセスが動いているセッションと、起こす順番を待っているセッション（終わったものは含まない）。
     /// 待機中のセッションは出来事を出さないので、deck-service はこの一覧と
     /// [`AgentRuntime::parked_sessions`] を定期的に観測して `freshness` を保つ。

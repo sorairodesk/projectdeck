@@ -12,10 +12,10 @@ use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, 
 
 use crate::{
     AgentError, AgentRuntime, CliChild, CliInput, CliLauncher, CliReader, CliWriter,
-    ExecutorSession, ExitProof, ImageInput, LaunchSpec, Observation, OutsideNote, PauseStop,
-    PauseView, PermissionDecision, ProcessCliLauncher, ProcessExit, Registration, SessionOutput,
-    StartFrom, StartedBy, StartedSession, StopError, StopPort, Supervision, Supervisor,
-    WRITE_LIMIT, input::InputThread, scope_digest, stop_port::NEVER_LAUNCHED,
+    ExecutorSession, ExitProof, ImageInput, LaunchSpec, LimitSeen, Observation, OutsideNote,
+    PauseStop, PauseView, PermissionDecision, ProcessCliLauncher, ProcessExit, Registration,
+    SessionOutput, StartFrom, StartedBy, StartedSession, StopError, StopPort, Supervision,
+    Supervisor, WRITE_LIMIT, input::InputThread, scope_digest, stop_port::NEVER_LAUNCHED,
 };
 
 /// 終わらせるときに、stdin を閉じてから kill するまで待つ時間。
@@ -50,6 +50,8 @@ pub struct ClaudeRuntime<L: CliLauncher = ProcessCliLauncher> {
     spans_received: Receiver<TraceSpan>,
     /// 手放したプロセスの、まだ取り出されていない止まった知らせ（#1237）。
     stops: Vec<PauseStop>,
+    /// 手放したプロセスの、まだ取り出されていない利用枠の知らせ（#1223）。
+    limits: Vec<LimitSeen>,
     /// #773：すべての実行の開始時に監督者を登録する停止ポート。付けたときは、登録できない実行を起動しない。
     stop_port: Option<StopPort>,
     /// 試験用：監督者を登録したあと、子を起こす前に呼ぶ（その間に停止が届く場合を作る）。
@@ -82,6 +84,7 @@ where
             received,
             spans_received,
             stops: Vec::new(),
+            limits: Vec::new(),
             stop_port: None,
             #[cfg(test)]
             before_gate: None,
@@ -208,6 +211,7 @@ where
         let out = machine.exit(code, now());
         // 終わらせている間に止まったものも、ここまでで知らせになっている。
         self.stops.extend(machine.take_stops());
+        self.limits.extend(machine.take_limits());
         drop(machine);
         emit(&self.events, out.events, out.spans);
         (exit.map(|_| ()), proof)
@@ -253,6 +257,7 @@ where
                 return Err(AgentError::Spawn(format!("{id} はもう動いている")));
             }
             self.stops.extend(machine.take_stops());
+            self.limits.extend(machine.take_limits());
             drop(machine);
             self.sessions.remove(&id);
         }
@@ -614,6 +619,14 @@ where
 
     fn drain_spans(&mut self) -> Vec<TraceSpan> {
         self.spans_received.try_iter().collect()
+    }
+
+    fn drain_limits(&mut self) -> Vec<LimitSeen> {
+        let mut limits = std::mem::take(&mut self.limits);
+        for handle in self.sessions.values() {
+            limits.extend(lock(&handle.machine).take_limits());
+        }
+        limits
     }
 
     fn live_sessions(&self) -> Vec<SessionId> {

@@ -1,8 +1,11 @@
-//! アカウントごとの利用枠切れの記録と、順番の中で「今使える先頭」を選ぶところ（#683）。
+//! アカウントごとの利用枠切れの記録と、順番の中で「今使える先頭」を選ぶところ（#683・#1223）。
 //!
-//! 枠切れは、枠の種類・戻る時刻・見た時刻・出所と一緒に `<data_dir>/claude-account-limits.json` に残し、
-//! 戻る時刻を過ぎたら使えるとみなす（確かめるための空の起動はしない）。壊れたファイルは `.json.bad` へ寄せ、
-//! 全部使えるものとして始める。なくしても、次の枠切れで書き直す。
+//! 動いているセッションから届いた枠切れを、枠の種類・戻る時刻・見た時刻・出所と一緒に
+//! `<data_dir>/claude-account-limits.json` に残し、戻る時刻を過ぎたら使えるとみなす（確かめるための空の起動は
+//! しない）。要求が枠の中で通ったと分かれば、時刻の前でも消す。壊れたファイルは `.json.bad` へ寄せ、全部使える
+//! ものとして始める。なくしても、次の枠切れで書き直す。
+//!
+//! 戻る時刻が分からない枠切れは30分後に試し直すことにし、そのあともまた断られたら、1時間・2時間・4時間と延ばす。
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -15,13 +18,36 @@ use super::write_durable;
 use crate::config::AccountSlot;
 use crate::service::lock;
 
+/// 戻る時刻が分からないときに、初めに試し直すまでの秒数。断られるたびに倍にする。
+const FIRST_RETRY_SECS: i64 = 30 * 60;
+/// 試し直すまでの、いちばん長い秒数。
+const LONGEST_RETRY_SECS: i64 = 4 * 3600;
+/// 戻る時刻から、試し始めるまでの余裕（秒）。この間に届いた枠切れは、同じ枠切れの続きとみなす。
+const MARGIN_SECS: i64 = 60;
+/// 試し始めてからこの秒数、枠切れが届かなければ、終わったものとして忘れる（延ばした間隔も初めに戻す）。
+const FORGET_SECS: i64 = 3600;
+
 /// 1つのアカウントの、切れている枠。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AccountLimit {
-    /// 順番に書く名前（既定のログインは `default`）。
+    /// アカウントの名前（[`super::login_name`]）。
     pub(super) account: String,
-    pub(super) limit: RateLimit,
+    pub(super) kind: RateLimitKind,
+    /// この時刻を過ぎたら、また使えるとみなす。
+    pub(super) until: Timestamp,
+    /// `until` は Claude Code が知らせた時刻か。`false` は、分からないので Deck が決めた。
+    known: bool,
+    /// `until` を過ぎて試し、また断られた回数（時刻が分からないものだけ数える）。
+    tries: u32,
     seen_at: Timestamp,
+    source: RateLimitSource,
+}
+
+impl AccountLimit {
+    /// まだ待つ間か。
+    fn waiting(&self, now: Timestamp) -> bool {
+        self.until.secs_until(now) < MARGIN_SECS
+    }
 }
 
 /// ファイルの中身。知らない欄は読み飛ばす（後の版が足しても読める）。
@@ -32,6 +58,10 @@ struct SavedLimits {
     limits: Vec<serde_json::Value>,
 }
 
+fn known_by_default() -> bool {
+    true
+}
+
 /// ファイルの1件。
 #[derive(Debug, Serialize, Deserialize)]
 struct SavedLimit {
@@ -40,18 +70,22 @@ struct SavedLimit {
     until: Timestamp,
     seen_at: Timestamp,
     source: String,
+    #[serde(default = "known_by_default")]
+    known: bool,
+    #[serde(default)]
+    tries: u32,
 }
 
 impl SavedLimit {
     fn read(value: serde_json::Value) -> Option<AccountLimit> {
         let saved: Self = serde_json::from_value(value).ok()?;
         Some(AccountLimit {
-            limit: RateLimit {
-                kind: RateLimitKind::from_name(&saved.kind)?,
-                until: saved.until,
-                source: RateLimitSource::from_name(&saved.source)?,
-            },
+            kind: RateLimitKind::from_name(&saved.kind)?,
+            source: RateLimitSource::from_name(&saved.source)?,
             account: saved.account,
+            until: saved.until,
+            known: saved.known,
+            tries: saved.tries,
             seen_at: saved.seen_at,
         })
     }
@@ -59,16 +93,18 @@ impl SavedLimit {
     fn of(limit: &AccountLimit) -> Self {
         Self {
             account: limit.account.clone(),
-            kind: limit.limit.kind.name().into(),
-            until: limit.limit.until,
+            kind: limit.kind.name().into(),
+            until: limit.until,
             seen_at: limit.seen_at,
-            source: limit.limit.source.name().into(),
+            source: limit.source.name().into(),
+            known: limit.known,
+            tries: limit.tries,
         }
     }
 }
 
 /// 残してある枠切れ。
-pub(super) struct AccountLimits {
+pub(crate) struct AccountLimits {
     /// 残すファイル。`None` は残さない（試験）。
     file: Option<PathBuf>,
     limits: Mutex<Vec<AccountLimit>>,
@@ -89,28 +125,78 @@ impl AccountLimits {
         lock(&self.limits).clone()
     }
 
-    /// 枠切れを1つ残す。同じアカウントの同じ枠は置き換える（まだ切れている枠の読めた時刻は、当て推量の
-    /// 時刻では置き換えない）。戻った枠は、このときに消す。ファイルに残せなくても、動いている間は使う。
-    pub(super) fn note(&self, account: &AccountSlot, limit: RateLimit, now: Timestamp) {
+    /// 枠切れを1つ残し、記録が変わったら、残したものを返す。ファイルに残せなくても、動いている間は使う。
+    ///
+    /// 同じアカウントの同じ枠は置き換える。ただし `result` の文と、時刻の分からない枠切れは、次のときは記録を
+    /// 変えない（CLI は同じプロセスの2回目の枠切れを文だけで知らせるので、分かっている時刻を失わないため）。
+    /// - その枠を含む枠切れが、知らされた時刻まで続いている。
+    /// - 同じ枠切れの、まだ待つ間に届いた（4つの会話が同時に止まっても、間隔を延ばさない）。
+    pub(super) fn note(
+        &self,
+        account: &str,
+        limit: RateLimit,
+        now: Timestamp,
+    ) -> Option<AccountLimit> {
         let mut limits = lock(&self.limits);
-        limits.retain(|known| known.limit.until > now);
+        let told = limits.iter().any(|known| {
+            known.account == account
+                && known.known
+                && known.waiting(now)
+                && known.kind.covers(limit.kind)
+        });
+        if told && (limit.until.is_none() || limit.source == RateLimitSource::ResultText) {
+            return None;
+        }
         let same = limits
             .iter()
-            .position(|known| known.account == account.name() && known.limit.kind == limit.kind);
-        if let Some(index) = same {
-            let known = limits[index].limit.source != RateLimitSource::Guess;
-            if known && limit.source == RateLimitSource::Guess {
-                return;
+            .find(|known| known.account == account && known.kind == limit.kind);
+        let (until, tries) = match (limit.until, same) {
+            (Some(until), Some(same)) if same.known && same.until == until => return None,
+            (Some(until), _) => (until, 0),
+            (None, Some(same)) if same.waiting(now) => return None,
+            (None, same) => {
+                let tries = same
+                    .filter(|same| {
+                        !same.known && same.until.secs_until(now) < MARGIN_SECS + FORGET_SECS
+                    })
+                    .map_or(0, |same| same.tries.saturating_add(1));
+                let wait = (FIRST_RETRY_SECS << tries.min(8)).min(LONGEST_RETRY_SECS);
+                (Timestamp::from_unix_secs(now.unix_secs() + wait)?, tries)
             }
-            limits.remove(index);
-        }
-        limits.push(AccountLimit {
-            account: account.name().into(),
-            limit,
+        };
+        let noted = AccountLimit {
+            account: account.into(),
+            kind: limit.kind,
+            until,
+            known: limit.until.is_some(),
+            tries,
             seen_at: now,
+            source: limit.source,
+        };
+        limits.retain(|known| {
+            known.until.secs_until(now) < MARGIN_SECS + FORGET_SECS
+                && !(known.account == account && known.kind == limit.kind)
         });
+        limits.push(noted.clone());
+        self.keep(&limits);
+        Some(noted)
+    }
+
+    /// `model` の会話の要求が枠の中で通ったので、そのモデルに当たる枠切れを消す。消したものを返す。
+    pub(super) fn allowed(&self, account: &str, model: Option<&str>) -> Vec<AccountLimit> {
+        let mut limits = lock(&self.limits);
+        let over = |known: &AccountLimit| known.account == account && known.kind.applies_to(model);
+        let gone: Vec<_> = limits.iter().filter(|known| over(known)).cloned().collect();
+        if !gone.is_empty() {
+            limits.retain(|known| !over(known));
+            self.keep(&limits);
+        }
+        gone
+    }
+
+    fn keep(&self, limits: &[AccountLimit]) {
         if let Some(file) = &self.file
-            && let Err(error) = save(file, &limits)
+            && let Err(error) = save(file, limits)
         {
             eprintln!("deck-service: Claude のアカウントの枠切れを残せない: {error}");
         }
@@ -169,31 +255,33 @@ fn save(file: &Path, limits: &[AccountLimit]) -> Result<(), String> {
     write_durable(file, &text)
 }
 
-/// `slot` の、`model` で始める作業に当たる枠のうち、いちばん遅く戻るもの（5時間と週の両方が切れていれば、
+/// `account` の、`model` で始める作業に当たる枠のうち、いちばん遅く戻るもの（5時間と週の両方が切れていれば、
 /// 遅いほうまで使わない）。どれも切れていなければ `None`（使える）。
 pub(super) fn blocking<'a>(
-    slot: &AccountSlot,
+    account: &str,
     limits: &'a [AccountLimit],
     model: Option<&str>,
     now: Timestamp,
 ) -> Option<&'a AccountLimit> {
     limits
         .iter()
-        .filter(|known| known.account == slot.name())
-        .filter(|known| known.limit.until > now && known.limit.kind.applies_to(model))
-        .max_by_key(|known| known.limit.until)
+        .filter(|known| known.account == account)
+        .filter(|known| known.until > now && known.kind.applies_to(model))
+        .max_by_key(|known| known.until)
 }
 
-/// 順番の中で、今使える先頭の位置。どれも枠が切れていれば `None`。ログインできるかは見ない。
+/// 順番の中で、今使える先頭の位置。どれも枠が切れていれば `None`。ログインできるかは見ない。`name` は、順番の
+/// アカウントの、記録での名前。
 pub(super) fn first_usable(
     order: &[AccountSlot],
+    name: impl Fn(&AccountSlot) -> String,
     limits: &[AccountLimit],
     model: Option<&str>,
     now: Timestamp,
 ) -> Option<usize> {
     order
         .iter()
-        .position(|slot| blocking(slot, limits, model, now).is_none())
+        .position(|slot| blocking(&name(slot), limits, model, now).is_none())
 }
 
 #[cfg(test)]
@@ -201,99 +289,154 @@ mod tests {
     use super::*;
 
     const T0: i64 = 1_796_117_400;
+    const HOUR: i64 = 3600;
 
     fn at(secs: i64) -> Timestamp {
         Timestamp::from_unix_secs(T0 + secs).unwrap()
     }
 
-    fn team() -> AccountSlot {
-        AccountSlot::Named("team".into())
-    }
-
     fn order() -> Vec<AccountSlot> {
-        vec![team(), AccountSlot::DefaultLogin]
-    }
-
-    fn limit(kind: RateLimitKind, until: i64, source: RateLimitSource) -> RateLimit {
-        RateLimit {
-            kind,
-            until: at(until),
-            source,
-        }
+        vec![AccountSlot::Named("team".into()), AccountSlot::DefaultLogin]
     }
 
     fn event(kind: RateLimitKind, until: i64) -> RateLimit {
-        limit(kind, until, RateLimitSource::Event)
+        RateLimit {
+            kind,
+            until: Some(at(until)),
+            source: RateLimitSource::Event,
+            overage: false,
+        }
     }
 
-    fn noted(notes: &[(AccountSlot, RateLimit)]) -> Vec<AccountLimit> {
+    /// 2回目からの枠切れ：`result` の文だけで、時刻はない。
+    fn text(kind: RateLimitKind) -> RateLimit {
+        RateLimit {
+            until: None,
+            source: RateLimitSource::ResultText,
+            ..event(kind, 0)
+        }
+    }
+
+    fn noted(notes: &[(&str, RateLimit)]) -> Vec<AccountLimit> {
         let limits = AccountLimits::open(None);
-        for (slot, limit) in notes {
-            limits.note(slot, *limit, at(0));
+        for (account, limit) in notes {
+            limits.note(account, *limit, at(0));
         }
         limits.all()
     }
 
+    fn first(limits: &[AccountLimit], model: Option<&str>, now: i64) -> Option<usize> {
+        let name = |slot: &AccountSlot| slot.name().to_owned();
+        first_usable(&order(), name, limits, model, at(now))
+    }
+
     #[test]
-    fn the_first_account_with_room_is_used_and_comes_back_after_the_reset() {
-        let order = order();
-        assert_eq!(first_usable(&order, &[], None, at(0)), Some(0));
-
-        let limits = noted(&[(team(), event(RateLimitKind::Session, 100))]);
-        assert_eq!(first_usable(&order, &limits, None, at(99)), Some(1));
-        assert_eq!(first_usable(&order, &limits, None, at(100)), Some(0));
-
-        // 両方が切れていれば、使えるものはない。
+    fn the_first_account_with_room_is_used_and_comes_back_at_the_reset_time() {
+        use RateLimitKind::{Session, Weekly};
+        assert_eq!(first(&[], None, 0), Some(0));
+        let limits = noted(&[("team", event(Session, 100))]);
+        assert_eq!(first(&limits, None, 99), Some(1));
+        assert_eq!(first(&limits, None, 100), Some(0), "戻る時刻で先頭に戻る");
         let both = noted(&[
-            (team(), event(RateLimitKind::Session, 100)),
-            (AccountSlot::DefaultLogin, event(RateLimitKind::Weekly, 50)),
+            ("team", event(Session, 100)),
+            ("default", event(Weekly, 50)),
         ]);
-        assert_eq!(first_usable(&order, &both, None, at(49)), None);
-        assert_eq!(first_usable(&order, &both, None, at(50)), Some(1));
-        assert_eq!(first_usable(&[], &both, None, at(0)), None);
+        assert_eq!(first(&both, None, 49), None);
+        assert_eq!(first(&both, None, 50), Some(1));
     }
 
     #[test]
     fn the_later_of_two_windows_holds_the_account() {
         let limits = noted(&[
-            (team(), event(RateLimitKind::Weekly, 500)),
-            (team(), event(RateLimitKind::Session, 100)),
+            ("team", event(RateLimitKind::Weekly, 500)),
+            ("team", event(RateLimitKind::Session, 100)),
         ]);
-        let held = blocking(&team(), &limits, None, at(0)).unwrap();
-        assert_eq!(held.limit.kind, RateLimitKind::Weekly);
-        assert_eq!(first_usable(&order(), &limits, None, at(200)), Some(1));
-        assert_eq!(first_usable(&order(), &limits, None, at(500)), Some(0));
+        let held = blocking("team", &limits, None, at(0)).unwrap();
+        assert_eq!(held.kind, RateLimitKind::Weekly);
+        assert_eq!(first(&limits, None, 200), Some(1));
+        assert_eq!(first(&limits, None, 500), Some(0));
     }
 
     #[test]
     fn a_model_limit_only_moves_work_of_that_model() {
-        let limits = noted(&[(team(), event(RateLimitKind::Opus, 100))]);
-        let first = |model| first_usable(&order(), &limits, model, at(0));
-        assert_eq!(first(Some("opus")), Some(1));
-        assert_eq!(first(Some("sonnet")), Some(0));
-        assert_eq!(first(None), Some(0));
+        let limits = noted(&[("team", event(RateLimitKind::Opus, 100))]);
+        assert_eq!(first(&limits, Some("opus"), 0), Some(1));
+        assert_eq!(first(&limits, Some("sonnet"), 0), Some(0));
+        assert_eq!(first(&limits, None, 0), Some(0));
+    }
+
+    /// 分かっている時刻を、時刻のない枠切れで失わない。
+    #[test]
+    fn a_limit_without_a_time_does_not_replace_a_told_time() {
+        use RateLimitKind::*;
+        let limits = AccountLimits::open(None);
+        limits.note("team", event(Weekly, 500), at(0)).unwrap();
+        let told = limits.all();
+        // どの種類の文も、全モデルの枠切れに含まれる。時刻を過ぎてすぐの間も同じ。
+        for (kind, now) in [(Weekly, 1), (Session, 2), (Opus, 3), (Weekly, 559)] {
+            assert_eq!(limits.note("team", text(kind), at(now)), None, "{kind:?}");
+        }
+        assert_eq!(limits.all(), told);
+        // 時刻の読めた文も上書きしない。別のアカウントと、時刻を知らせる行は残す。
+        let read = RateLimit {
+            until: Some(at(300)),
+            ..text(Weekly)
+        };
+        assert_eq!(limits.note("team", read, at(4)), None);
+        assert!(limits.note("default", text(Weekly), at(4)).is_some());
+        assert!(limits.note("team", event(Weekly, 600), at(4)).is_some());
+        assert_eq!(limits.note("team", event(Weekly, 600), at(5)), None, "同じ");
+
+        // 1つの系統だけの枠切れは、全モデルの枠切れを含まない。
+        let limits = AccountLimits::open(None);
+        limits.note("team", event(Opus, 500), at(0)).unwrap();
+        assert_eq!(limits.note("team", text(Opus), at(1)), None);
+        assert!(limits.note("team", text(Session), at(1)).is_some());
+        assert_eq!(limits.all().len(), 2);
     }
 
     #[test]
-    fn a_new_note_replaces_the_same_window_but_a_guess_does_not_replace_a_known_time() {
+    fn unknown_times_are_retried_after_longer_and_longer_waits() {
         use RateLimitKind::Session;
-        let guess = |until| limit(Session, until, RateLimitSource::Guess);
-        let until = |notes: &[RateLimit]| {
-            let notes: Vec<_> = notes.iter().map(|limit| (team(), *limit)).collect();
-            let all = noted(&notes);
-            assert_eq!(all.len(), 1);
-            all[0].limit.until
-        };
-        assert_eq!(until(&[event(Session, 100), event(Session, 80)]), at(80));
-        assert_eq!(until(&[event(Session, 100), guess(300)]), at(100));
-        assert_eq!(until(&[guess(300), event(Session, 100)]), at(100));
-
-        // 戻った枠は次に残すときに消え、そのあとの当て推量は残る。
         let limits = AccountLimits::open(None);
-        limits.note(&team(), event(Session, 100), at(0));
-        limits.note(&team(), guess(400), at(100));
+        let mut now = 0;
+        for wait in [HOUR / 2, HOUR, 2 * HOUR, 4 * HOUR, 4 * HOUR] {
+            let noted = limits.note("team", text(Session), at(now)).unwrap();
+            assert_eq!(noted.until, at(now + wait));
+            // 待つ間に届いた分では延ばさない。
+            for early in [now, now + wait + 59] {
+                assert_eq!(limits.note("team", text(Session), at(early)), None);
+            }
+            now += wait + 60;
+        }
+        // 試し始めて1時間、枠切れがなければ、初めの間隔に戻る。
+        let last = limits.all()[0].until.unix_secs() - T0;
+        now = last + 60 + HOUR;
+        let noted = limits.note("team", text(Session), at(now)).unwrap();
+        assert_eq!(noted.until, at(now + HOUR / 2));
+        // 時刻が分かれば、それを使う。その時刻のあとにまた断られたら、初めの間隔から。
+        let told = event(Session, now + 100);
+        assert_eq!(
+            limits.note("team", told, at(now)).unwrap().until,
+            at(now + 100)
+        );
+        let noted = limits.note("team", text(Session), at(now + 160)).unwrap();
+        assert_eq!(noted.until, at(now + 160 + HOUR / 2));
         assert_eq!(limits.all().len(), 1);
-        assert_eq!(limits.all()[0].limit, guess(400));
+    }
+
+    #[test]
+    fn an_allowed_request_clears_the_limits_of_that_model() {
+        use RateLimitKind::*;
+        let limits = AccountLimits::open(None);
+        for (account, kind) in [("team", Weekly), ("team", Opus), ("default", Session)] {
+            limits.note(account, event(kind, 500), at(0)).unwrap();
+        }
+        let kinds = |gone: Vec<AccountLimit>| gone.iter().map(|l| l.kind).collect::<Vec<_>>();
+        assert_eq!(kinds(limits.allowed("team", Some("sonnet"))), [Weekly]);
+        assert_eq!(kinds(limits.allowed("team", Some("sonnet"))), []);
+        assert_eq!(kinds(limits.allowed("team", Some("opus"))), [Opus]);
+        assert_eq!(limits.all().len(), 1, "ほかのアカウントは変えない");
     }
 
     #[test]
@@ -302,14 +445,11 @@ mod tests {
         let file = dir.path().join("claude-account-limits.json");
         let limits = AccountLimits::open(Some(file.clone()));
         assert!(limits.all().is_empty());
-        limits.note(&team(), event(RateLimitKind::Weekly, 500), at(0));
-        limits.note(
-            &AccountSlot::DefaultLogin,
-            limit(RateLimitKind::Opus, 90, RateLimitSource::ResultText),
-            at(1),
-        );
+        limits.note("team", event(RateLimitKind::Weekly, 500), at(0));
+        limits.note("default", text(RateLimitKind::Opus), at(1));
+        limits.note("default", text(RateLimitKind::Opus), at(1 + 1860));
         let saved = limits.all();
-        assert_eq!(saved.len(), 2);
+        assert_eq!((saved.len(), saved[1].tries), (2, 1));
         assert_eq!(AccountLimits::open(Some(file.clone())).all(), saved);
 
         // 後の版が足した欄と種類は読み飛ばし、読める件は使う。
@@ -319,8 +459,13 @@ mod tests {
         assert_eq!(value["limits"][0]["kind"], "weekly");
         assert_eq!(value["limits"][0]["source"], "event");
         assert_eq!(value["limits"][1]["account"], "default");
+        assert_eq!(value["limits"][1]["known"], false);
         value["later"] = serde_json::json!(1);
         value["limits"][0]["later"] = serde_json::json!(1);
+        // 前の版が書いた件には、足した欄がない。
+        let first = value["limits"][0].as_object_mut().unwrap();
+        first.remove("known");
+        first.remove("tries");
         value["limits"][1]["kind"] = serde_json::json!("later");
         std::fs::write(&file, value.to_string()).unwrap();
         assert_eq!(AccountLimits::open(Some(file.clone())).all(), saved[..1]);
@@ -331,7 +476,10 @@ mod tests {
         assert!(!file.exists());
         let aside = file.with_extension("json.bad");
         assert_eq!(std::fs::read_to_string(aside).unwrap(), "{not json");
-        broken.note(&team(), event(RateLimitKind::Session, 100), at(0));
-        assert_eq!(AccountLimits::open(Some(file)).all(), broken.all());
+        broken.note("team", event(RateLimitKind::Session, 100), at(0));
+        assert_eq!(AccountLimits::open(Some(file.clone())).all(), broken.all());
+        // 枠が使えると分かれば、ファイルからも消える。
+        broken.allowed("team", None);
+        assert!(AccountLimits::open(Some(file)).all().is_empty());
     }
 }

@@ -3,6 +3,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::{LimitSignal, RateLimitKind};
 
 fn now() -> Timestamp {
     Timestamp::parse_rfc3339("2026-12-01T09:30:00Z").unwrap()
@@ -1100,4 +1101,77 @@ fn editing_an_autonomous_question_cannot_raise_the_tier() {
     )
     .unwrap_err();
     assert!(matches!(error, AgentError::EditRefused(_)), "{error:?}");
+}
+
+fn limit_event(info: Value) -> Value {
+    json!({ "type": "rate_limit_event", "rate_limit_info": info })
+}
+
+fn failed_result(turn: &str, text: &str) -> Value {
+    json!({
+        "type": "result", "subtype": "success", "is_error": true, "num_turns": 1,
+        "result": text, "user_message_uuids": [turn],
+    })
+}
+
+/// 枠切れの行が出るのは1回目だけで、同じプロセスの2回目は失敗の文だけになる。どちらも知らせにする。
+#[test]
+fn a_second_limit_in_the_same_process_is_seen_from_the_result_text() {
+    let mut machine = machine();
+    feed(
+        &mut machine,
+        json!({ "type": "system", "subtype": "init", "model": "claude-opus-x" }),
+    );
+    let reset = now().unix_secs() + 3600;
+    let text = "You've hit your session limit · resets 7pm (Asia/Tokyo)";
+    send(&mut machine, "1つ目", "t1");
+    feed(
+        &mut machine,
+        limit_event(json!({
+            "status": "rejected", "rateLimitType": "five_hour", "resetsAt": reset,
+        })),
+    );
+    let out = feed(&mut machine, failed_result("t1", text));
+    assert!(turn_finished(&out).is_error);
+    send(&mut machine, "2つ目", "t2");
+    feed(&mut machine, failed_result("t2", text));
+
+    let limits = machine.take_limits();
+    let found: Vec<_> = limits
+        .iter()
+        .map(|seen| {
+            let LimitSignal::Hit(limit) = seen.signal else {
+                panic!("{seen:?}");
+            };
+            assert_eq!(seen.session.0, "s1");
+            assert_eq!(seen.host.0, "host");
+            assert_eq!(seen.model.as_deref(), Some("claude-opus-x"));
+            assert_eq!(limit.kind, RateLimitKind::Session);
+            let turn = seen.turn.as_ref().map(|turn| turn.0.as_str());
+            (turn, limit.until.map(|at| at.unix_secs()))
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (Some("t1"), Some(reset)),
+            (Some("t1"), None),
+            (Some("t2"), None)
+        ]
+    );
+    assert!(machine.take_limits().is_empty(), "一度渡したものは残さない");
+}
+
+#[test]
+fn ordinary_lines_give_no_limit_and_allowed_ones_say_so() {
+    let mut machine = machine();
+    send(&mut machine, "お願い", "t1");
+    feed(&mut machine, result_line(0.1));
+    send(&mut machine, "お願い", "t2");
+    feed(&mut machine, failed_result("t2", "API Error: 500"));
+    assert!(machine.take_limits().is_empty());
+    feed(&mut machine, limit_event(json!({ "status": "allowed" })));
+    let limits = machine.take_limits();
+    assert_eq!(limits.len(), 1);
+    assert_eq!(limits[0].signal, LimitSignal::Allowed);
 }

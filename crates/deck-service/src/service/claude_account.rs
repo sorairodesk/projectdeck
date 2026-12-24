@@ -11,15 +11,19 @@
 //! （会話の記録はそのアカウントのフォルダにあるため）。
 //!
 //! ファイルに順番（`order`）を書くと、アカウントを決めていない企画の新しい作業セッションを、順番の中で
-//! 今使える先頭のアカウントで起こす（#683、枠切れの記録は `limits.rs`）。書かなければ今までどおり。
+//! 今使える先頭のアカウントで起こす（#683）。書かなければ今までどおり。
+//!
+//! 動いているセッションから届いた利用枠の知らせは、アカウントを書いていなくても残す（`limits.rs`、#1223）。
 
-mod limits;
+pub(super) mod limits;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use deck_agent::{ClaudeAccount, LoginCheck, LoginState, RateLimit, RemoteHost};
+use deck_agent::{
+    ClaudeAccount, LimitSeen, LimitSignal, LoginCheck, LoginState, RateLimit, RemoteHost,
+};
 use deck_api::*;
 use deck_store::{StoreError, StoredState};
 
@@ -80,8 +84,6 @@ pub(super) struct AccountsUse {
     broken: bool,
     /// ファイルの項目を読み飛ばした企画。何を選んだか分からないので、選び直すまで順番（#683）を使わない。
     skipped: Mutex<BTreeSet<ProjectId>>,
-    /// 順番の中で枠が切れているアカウント（#683）。
-    limits: AccountLimits,
 }
 
 impl AccountsUse {
@@ -351,15 +353,14 @@ impl Service {
         check: Arc<dyn LoginCheck>,
         file: Option<PathBuf>,
     ) -> Result<(), String> {
+        // 枠切れの記録（#683・#1223）は、選んだ対応のファイルの横に置く。アカウントを書いていなくても残す。
+        self.account_limits.get_or_init(|| {
+            let beside = |file: &Path| file.with_file_name("claude-account-limits.json");
+            AccountLimits::open(file.as_deref().map(beside))
+        });
         if accounts.account_names().next().is_none() && accounts.is_empty() {
             return Ok(());
         }
-        // 枠切れの記録（#683）は、選んだ対応のファイルの横に置く。順番がなければ読まない。
-        let limits = AccountLimits::open(
-            file.as_deref()
-                .filter(|_| !accounts.order().is_empty())
-                .map(|file| file.with_file_name("claude-account-limits.json")),
-        );
         let loaded = file.as_deref().map(load_choices).unwrap_or_default();
         self.claude_accounts
             .set(AccountsUse {
@@ -369,7 +370,6 @@ impl Service {
                 file,
                 broken: loaded.broken,
                 skipped: Mutex::new(loaded.skipped),
-                limits,
             })
             .map_err(|_| "企画ごとの Claude のアカウントはもう決めてある".to_string())
     }
@@ -602,7 +602,11 @@ impl Service {
     ) -> Result<Option<ClaudeAccount>, ApiError> {
         let host = remote.map_or_else(|| self.devices.service_host().clone(), |r| r.host.clone());
         let now = self.clock.now();
-        let limits = set.limits.all();
+        let limits = self.account_limits().all();
+        let named = |slot: &AccountSlot| match slot {
+            AccountSlot::DefaultLogin => self.login_name(None, &host),
+            AccountSlot::Named(name) => self.login_name(Some(name), &host),
+        };
         // モデルはまだ決まっていないので、モデルごとの枠は見ない（#683 の2段目）。
         let model = None;
         let mut skipped: Vec<String> = Vec::new();
@@ -610,10 +614,10 @@ impl Service {
         let mut found = None;
         let mut rest = set.order_for(project);
         while found.is_none() && !rest.is_empty() {
-            let next = first_usable(rest, &limits, model, now);
+            let next = first_usable(rest, named, &limits, model, now);
             let (limited, usable) = rest.split_at(next.unwrap_or(rest.len()));
             skipped.extend(limited.iter().filter_map(|slot| {
-                let until = blocking(slot, &limits, model, now)?.limit.until;
+                let until = blocking(&named(slot), &limits, model, now)?.until;
                 Some(format!(
                     "{}：利用枠が切れている（{until} まで）",
                     slot.name()
@@ -664,18 +668,87 @@ impl Service {
         Ok(account)
     }
 
-    /// アカウントの枠が切れたことを残す（#683）。`account` は起動の記録に残る名前で、`None` は既定の
-    /// ログイン。順番を書いていなければ何もしない。動いているセッションは変えない（次に始める作業から効く）。
-    pub fn note_claude_account_limit(&self, account: Option<&str>, limit: RateLimit) {
-        let Some(set) = self.claude_accounts.get() else {
-            return;
-        };
-        let slot = set.accounts.order().iter().find(|slot| match slot {
-            AccountSlot::DefaultLogin => account.is_none(),
-            AccountSlot::Named(name) => account == Some(name.as_str()),
-        });
-        if let Some(slot) = slot {
-            set.limits.note(slot, limit, self.clock.now());
+    /// 枠切れの記録。
+    fn account_limits(&self) -> &AccountLimits {
+        self.account_limits
+            .get_or_init(|| AccountLimits::open(None))
+    }
+
+    /// 枠切れの記録での、アカウントの名前。`account` は起動の記録に残る名前で、`None` は既定のログイン。別の
+    /// 端末の既定のログインは別のアカウントかもしれないので、端末の名前を付けて分ける（アカウントの名前に `@`
+    /// は使えないので、混ざらない）。
+    fn login_name(&self, account: Option<&str>, host: &HostId) -> String {
+        match account {
+            Some(name) => name.into(),
+            None if host == self.devices.service_host() => AccountSlot::DefaultLogin.name().into(),
+            None => format!("{}@{}", AccountSlot::DefaultLogin.name(), host.0),
+        }
+    }
+
+    /// 動いているセッションから届いた利用枠の知らせを、アカウントごとに残す（#1223）。動いているセッションは
+    /// 変えない（次に始める作業から効く）。
+    pub(super) fn note_limits(&self, seen: Vec<LimitSeen>) {
+        for LimitSeen {
+            session,
+            host,
+            model,
+            signal,
+            ..
+        } in seen
+        {
+            let account = match self.recorded_account(&session) {
+                Ok(RecordedAccount::Named(name)) => Some(name),
+                // 記録に名前が残らないのは、既定のログインで動く会話用と bot。
+                Ok(RecordedAccount::DefaultLogin | RecordedAccount::Unknown) => None,
+                Err(error) => {
+                    eprintln!(
+                        "deck-service: {session} のアカウントを読めないので、利用枠の知らせを残さない: {error:?}"
+                    );
+                    continue;
+                }
+            };
+            match signal {
+                LimitSignal::Hit(limit) => {
+                    self.note_claude_account_limit(account.as_deref(), &host, limit);
+                }
+                LimitSignal::Allowed => {
+                    let name = self.login_name(account.as_deref(), &host);
+                    for over in self.account_limits().allowed(&name, model.as_deref()) {
+                        eprintln!(
+                            "deck-service: Claude のアカウント {name} の利用枠が戻った（{}）",
+                            over.kind.name()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `host` で動くアカウントの枠が切れたことを残す（#683）。`account` は起動の記録に残る名前で、`None` は
+    /// 既定のログイン。
+    pub fn note_claude_account_limit(
+        &self,
+        account: Option<&str>,
+        host: &HostId,
+        limit: RateLimit,
+    ) {
+        let name = self.login_name(account, host);
+        if let Some(noted) = self.account_limits().note(&name, limit, self.clock.now()) {
+            eprintln!(
+                "deck-service: Claude のアカウント {name} の利用枠が切れた（{}、{} まで{}{}）",
+                noted.kind.name(),
+                noted.until,
+                if limit.until.is_some() {
+                    ""
+                } else {
+                    "。戻る時刻は不明なので、そのころ試し直す"
+                },
+                if limit.overage {
+                    "。追加の従量課金で動いている"
+                } else {
+                    ""
+                },
+            );
         }
     }
 

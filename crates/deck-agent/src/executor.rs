@@ -16,7 +16,9 @@ use deck_api::{AgentSession, DeckEvent, HostId, SessionId, Timestamp, TraceSpan,
 
 use crate::machine::Machine;
 use crate::otel::TraceExport;
-use crate::{AgentError, ImageInput, LaunchSpec, PauseStop, PauseView, PermissionDecision};
+use crate::{
+    AgentError, ImageInput, LaunchSpec, LimitSeen, PauseStop, PauseView, PermissionDecision,
+};
 
 /// コーディングエージェントの CLI 1種類。
 pub trait Executor: Send + Sync + fmt::Debug {
@@ -110,6 +112,10 @@ pub trait ExecutorSession: Send {
     }
     /// 前に呼んでから、一時停止で止まった知らせを取り出す。
     fn take_stops(&mut self) -> Vec<PauseStop> {
+        Vec::new()
+    }
+    /// 前に呼んでから届いた、利用枠の知らせを取り出す（#1223）。知らせない実行役は空。
+    fn take_limits(&mut self) -> Vec<LimitSeen> {
         Vec::new()
     }
     /// 時間で変わる状態を進める。[`crate::ClaudeRuntime`] が、出来事を取り出すたびに呼ぶ。
@@ -261,6 +267,10 @@ impl ExecutorSession for Machine {
 
     fn take_stops(&mut self) -> Vec<PauseStop> {
         Machine::take_stops(self)
+    }
+
+    fn take_limits(&mut self) -> Vec<LimitSeen> {
+        Machine::take_limits(self)
     }
 
     fn tick(&mut self, now: Timestamp) -> SessionOutput {
