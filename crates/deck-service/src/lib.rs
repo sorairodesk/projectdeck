@@ -30,6 +30,15 @@ mod attention;
 mod auth;
 mod base;
 mod client_addr;
+// 画面から足した企画の、手元の clone（#419）。まだ呼ばない。
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "足した企画で作業を始められるようにするときに呼び始める（#419）"
+    )
+)]
+mod clones;
 mod cloud;
 mod config;
 mod coordinator;
