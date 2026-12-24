@@ -168,4 +168,14 @@ impl BoardSyncStore for SqliteStore {
         )?;
         Ok(changed > 0)
     }
+
+    fn settle_outbox_label(&mut self, entry: &OutboxEntry) -> Result<bool, StoreError> {
+        let changed = self.connection.execute(
+            "UPDATE board_outbox SET adopted_label = NULL, attempts = 0, last_error = NULL,
+                 next_at = min(next_at, enqueued_at)
+             WHERE seq = ?1",
+            [entry.seq],
+        )?;
+        Ok(changed > 0)
+    }
 }

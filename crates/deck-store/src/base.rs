@@ -368,7 +368,8 @@ pub struct OutboxEntry {
 ///
 /// 列の変更は [`DeckStore::write`] の `moves` で、出来事と同じトランザクションで outbox に積む
 /// （transactional outbox）。送る処理は [`BoardSyncStore::outbox`] で待ちを読み、結果を
-/// [`BoardSyncStore::finish_outbox`] か [`BoardSyncStore::retry_outbox`] で書く。
+/// [`BoardSyncStore::finish_outbox`] か [`BoardSyncStore::retry_outbox`] で書く。ラベルだけを送る設定では
+/// [`BoardSyncStore::settle_outbox_label`] で列の待ちを残す。
 pub trait BoardSyncStore {
     fn board_items(&self) -> Result<Vec<BoardItem>, StoreError>;
     /// 足すか、同じ（Project、リポジトリ、番号）の行を書き換える。`rev` は進めない。
@@ -386,6 +387,9 @@ pub trait BoardSyncStore {
         next_at: Timestamp,
         error: &str,
     ) -> Result<bool, StoreError>;
+    /// 待ちの採用のラベルだけを書き終えたものにし、列の待ちは残す。ラベルの失敗で数えた回数と
+    /// `last_error` も消し、列はすぐ送れる。積み直していれば（`seq` が違えば）何もせず `false` を返す。
+    fn settle_outbox_label(&mut self, entry: &OutboxEntry) -> Result<bool, StoreError>;
 }
 
 /// 再送の鍵と、その要求に返した応答（JSON）。

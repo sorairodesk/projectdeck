@@ -229,7 +229,8 @@ pub struct Deps {
     pub board_writer: Arc<dyn BoardWriter>,
     /// GitHub Projects の Status と、Issue・PR・CI の変化を読む。
     pub board_reader: Arc<dyn BoardReader>,
-    /// `false` なら `board_writer` を呼ばず、列を書く待ちを残す。
+    /// `false` なら看板に列を書かず、列を書く待ちを残す。「採用」ラベルだけを書くかは
+    /// `Service::set_adopted_label_write` で決める。
     pub github_projects_write: bool,
     /// Vault で扱わないフォルダの名前（設定の `exclude_names`）。この名前の要素を通るパスは出さない。
     pub vault_exclude_names: Vec<String>,
@@ -427,6 +428,8 @@ pub struct Service {
     track_progress: Mutex<tracks::ProgressMemory>,
     /// `false` なら GitHub Projects へ書かない。
     github_projects_write: bool,
+    /// 「採用」ラベルを書くか（`board_sync.rs`、#775）。設定しなければ `github_projects_write` と同じ。
+    adopted_label_write: std::sync::OnceLock<bool>,
     /// GitHub の owner ごとの `gh` のアカウントと、名義の関門（`gh_gate.rs`、#306）。
     pub(crate) gh_accounts: gh_gate::SessionGh,
     /// Issue・PR・CI の変化を見つけて、まだ取り直していない。
@@ -704,18 +707,32 @@ fn batch(
     events: Vec<DeckEvent>,
 ) -> Result<Vec<DeckEvent>, StoreError> {
     let mut batch = Vec::new();
+    // 列の移動の行を作るときだけ読む。記録する前なので、どの出来事から見ても同じ。
+    let mut before = None;
     for mut event in events {
         if let DeckEvent::SessionUpdated(session) = &mut event {
             session.freshness = Freshness::classify(session.observed.as_ref().map(|o| o.at), at);
         }
-        let timeline = timeline_of(inner, at, &event)?;
+        let mut timeline = Vec::new();
+        if matches!(
+            event,
+            DeckEvent::TrackUpdated(_) | DeckEvent::WorkUpdated(_)
+        ) {
+            let before = match &mut before {
+                Some(before) => before,
+                empty => empty.insert(inner.store.state()?),
+            };
+            timeline.extend(work_column::moved_line(before, at, &event));
+        }
+        timeline.extend(timeline_of(inner, at, &event)?);
         batch.push(event);
         batch.extend(timeline.into_iter().map(DeckEvent::TimelineAppended));
     }
     Ok(batch)
 }
 
-/// 出来事から、全体の流れに足す行を作る。当てはめる前の状態と比べる。
+/// 出来事から、全体の流れに足す行を作る。当てはめる前の状態と比べる。列の移動の行は
+/// [`work_column::moved_line`] が作る。
 fn timeline_of(
     inner: &Inner,
     at: Timestamp,
@@ -745,21 +762,6 @@ fn timeline_of(
                 return Ok(lines);
             };
             let target = Some(work.work.clone());
-            if before.column != work.column {
-                let column = match work.column {
-                    Column::Idea => "Idea",
-                    Column::Todo => "Todo",
-                    Column::InProgress => "WIP",
-                    Column::Preview => "Preview",
-                    Column::Done => "Done",
-                };
-                lines.push(line(
-                    TimelineKind::ColumnChanged,
-                    format!("「{}」が {column} に移った", work.title),
-                    target.clone(),
-                    None,
-                ));
-            }
             if let Some(pr) = &work.pr {
                 let before_state = before.pr.as_ref().map(|pr| pr.state);
                 if before.pr.as_ref().map(|pr| pr.number) != Some(pr.number)
@@ -1007,6 +1009,7 @@ impl Service {
             agent_plugins: std::sync::OnceLock::new(),
             track_progress: Mutex::default(),
             github_projects_write: deps.github_projects_write,
+            adopted_label_write: std::sync::OnceLock::new(),
             gh_accounts: gh_gate::SessionGh::new(deps.gh_accounts),
             works_changed: AtomicBool::new(false),
             delivering: AtomicBool::new(false),
