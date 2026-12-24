@@ -7,6 +7,7 @@
 //! - 答えの根拠の参照が渡した項目にないものは捨て、根拠が1つも残らない材料も捨てる。
 //! - claude が使えない・利用の枠が切れた・答えが壊れていたときは、材料なしで理由を返す（写しには残さず、
 //!   次に頼んだときにもう一度選ぶ）。振り返り自体は今までどおり返す。
+//! - 版の切り替えの途中（ドレイン中）は、新しく選ばずに断る。もう選んである週は今までどおり返す。
 //! - 選ぶ役（[`deck_agent::WeeklyPicker`]）はサービスの依存（[`crate::Deps::picker`]）。本物は Sonnet の
 //!   使い捨ての `claude -p`（[`deck_agent::ClaudeWeeklyPicker`]。`bin/deck-service.rs` で組み、作業
 //!   フォルダはデータの置き場の `drafts/weekly-picks`）で、試験は偽物（[`deck_agent::FakeWeeklyPicker`]）。
@@ -39,6 +40,8 @@ impl Service {
         if review.picks.is_some() && !request.redo {
             return Ok(review);
         }
+        // 版の切り替えの途中では選び始めない（切り替えが、終わるまで待つか打ち切ることになる）。
+        self.refuse_while_draining()?;
         let file = self.weekly_reviews_file();
         let (items, evidence) = items_of(&review);
         let at = self.clock.now();

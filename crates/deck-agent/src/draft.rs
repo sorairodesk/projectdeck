@@ -2,6 +2,7 @@
 //! ツールは渡さず、会話の記録も残さないので、リポジトリは書き換わらず、Deck のセッションにもならない。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -89,6 +90,20 @@ where
     }
 }
 
+/// サービスを止めるところか。立てたら、使い捨ての `claude` は新しく起動せず、動いているものも止める。
+static STOPPING: AtomicBool = AtomicBool::new(false);
+/// 答えを待つ間に [`STOPPING`] を見る間隔。
+const STOP_POLL: Duration = Duration::from_millis(100);
+
+/// 使い捨ての `claude`（下書き・来週の材料・アイコンの提案・Idea の判定・PR のレビュー）を打ち切る。
+/// サービスを止めるときに呼ぶ。プロセス全体に効き、戻す手段はない。
+///
+/// 答えを `spawn_blocking` の中で待つものがあり、tokio は終わるときにそれを待つ。打ち切らないと、答えの
+/// 時間の上限（長いもので数分）まで終われない（#837）。打ち切った回は失敗として返り、頼み直せばよい。
+pub fn stop_disposable_runs() {
+    STOPPING.store(true, Ordering::SeqCst);
+}
+
 /// 使い捨ての `claude -p` の1回分の答え。失敗した回にも費用はかかるので、答えと使った量を分けて持つ。
 #[derive(Debug)]
 pub(crate) struct OnceReply {
@@ -140,6 +155,9 @@ where
     L: CliLauncher,
     L::Reader: 'static,
 {
+    if STOPPING.load(Ordering::SeqCst) {
+        return Err(error("サービスを止めるので、claude を起動しない".into()));
+    }
     std::fs::create_dir_all(cwd)
         .map_err(|e| AgentError::Spawn(format!("{}: {e}", cwd.display())))?;
     let mut spec = LaunchSpec::chat(cwd);
@@ -176,13 +194,17 @@ where
     };
     let outcome = sent.and_then(|()| {
         loop {
+            if STOPPING.load(Ordering::SeqCst) {
+                break Err(error("サービスを止めるので、claude を打ち切った".into()));
+            }
             let left = deadline.saturating_duration_since(Instant::now());
-            match received.recv_timeout(left) {
+            match received.recv_timeout(left.min(STOP_POLL)) {
                 Ok(line) => {
                     if let Some(reply) = result_line(&line, error) {
                         break Ok(reply);
                     }
                 }
+                Err(RecvTimeoutError::Timeout) if left > STOP_POLL => {}
                 Err(RecvTimeoutError::Timeout) => {
                     break Err(error(format!(
                         "{} 秒たっても結果が返らない",

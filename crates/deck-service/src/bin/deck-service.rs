@@ -689,6 +689,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // 取得中の `gh` などを打ち切る。待つと、応答しないときに実行の上限まで終われない（#37）。
     // 書き込みのコマンドは打ち切らず、終わるのを待つ（[`SystemRunner::stop_running`]）。
     deck_sources::stop_commands();
+    // 使い捨ての `claude` も同じく打ち切る。待つと、答えの時間の上限まで終われない（#837）。
+    deck_agent::stop_disposable_runs();
     if let Some(gateway) = gateway {
         tokio::task::spawn_blocking(move || gateway.stop()).await?;
     }
