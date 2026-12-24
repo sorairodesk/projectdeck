@@ -334,7 +334,7 @@ impl Service {
             left_text(now.secs_until(closing.off_at))
         ));
         body["message"] = json!(
-            "OFF になると、bot は作業を始める前に承認を待ちます（始めた作業は止まりません）。続けるなら、上のメニューの「開発に使う端末」で、いちど OFF にしてから ON にすると、そこからまた7日です。"
+            "OFF になると、bot は作業を始める前に承認を待ちます（始めた作業は止まりません）。続けるなら、「その他」の「開発に使う端末」（アプリでは「設定」の中）で、いちど OFF にしてから ON にすると、そこからまた7日です。"
         );
         body["tags"] = json!(["hourglass_flowing_sand"]);
         let result = ntfy.send(&body);

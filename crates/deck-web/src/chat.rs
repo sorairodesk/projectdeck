@@ -314,7 +314,7 @@ pub fn limit_after(hold: WaitHold) -> &'static str {
         }
         WaitHold::TrackStopped => LIMIT_TRACK_STOPPED,
         WaitHold::TrackAndBotStopped => {
-            "bot を止めていて、この Track も作業の失敗が続いて止めています。枠が戻っても、続けるのは、bot を再開し、判断待ちで再開を選んだあとです。"
+            "bot を止めていて、この Track も作業の失敗が続いて止めています。枠が戻っても続けません。先に bot を再開してください。判断待ちが開いていれば、そこで再開も選びます。"
         }
     }
 }
@@ -344,7 +344,7 @@ pub fn queue_note(
                 .into()
         }
         (Some(WaitHold::TrackAndBotStopped), _) => {
-            "bot を止めていて、この Track も作業の失敗が続いて止めています。bot からの文を渡すのは、bot を再開し、判断待ちで再開を選んだあとです。"
+            "bot を止めていて、この Track も作業の失敗が続いて止めています。このままでは、bot からの文は渡しません。先に bot を再開してください。判断待ちが開いていれば、そこで再開も選びます。"
                 .into()
         }
         // 一時停止した会話のわけは、続きを頼む回が来るまで付かない。先に分かっているほうで補う。
@@ -656,7 +656,7 @@ mod tests {
         assert!(!track.contains("更新") && !track.contains("ターンが終わったら"));
         // bot も止めていれば、画面から作業は始められない。先に要るのは bot の再開。
         let both = note(Some(WaitHold::TrackAndBotStopped), None, false);
-        assert!(both.contains("bot を再開し、判断待ちで") && !both.contains("画面から"));
+        assert!(both.contains("先に bot を再開してください") && !both.contains("画面から"));
         // 一時停止の側にわけがまだ付いていなければ、順番待ちのわけで補う。
         let paused = note(bot, Some(None), false);
         assert_eq!(paused, "bot を再開したら、続きと一緒に渡します。");

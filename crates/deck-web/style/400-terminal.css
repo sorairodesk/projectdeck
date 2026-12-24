@@ -1,5 +1,5 @@
 /*
- * 作業場所で開くターミナル（#170）。セッションの画面の「ターミナル」と、上のメニューの一覧。
+ * 作業場所で開くターミナル（#170）。セッションの画面の「ターミナル」と、「その他」の一覧。
  * 表示の部品（@wterm/dom）の見た目は terminal/wterm/terminal.css にあり、これより前に読む（terminal/index.js）。
  */
 .chat-foot.session-foot[hidden] { display: none; }

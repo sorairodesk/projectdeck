@@ -112,7 +112,7 @@ mod tests {
         );
         let hold = Some(WaitHold::TrackAndBotStopped);
         let both = state_text(&stop(LimitStopState::TrackStopped), hold, time);
-        assert!(both.contains("bot を再開し") && !both.contains("話しかける"));
+        assert!(both.contains("先に bot を再開してください") && !both.contains("話しかける"));
         for state in [
             LimitStopState::Expired,
             LimitStopState::GaveUp,

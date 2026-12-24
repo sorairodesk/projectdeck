@@ -135,7 +135,7 @@ async function main() {
         ["bot_stopped", /^bot を再開したら/],
         ["repo_protected", /^リポジトリの保護を解いたら/],
         ["track_stopped", /作業の失敗が続いて止めている/],
-        ["track_and_bot_stopped", /bot を再開し、判断待ちで再開を選んだあと/],
+        ["track_and_bot_stopped", /先に bot を再開してください/],
       ]) {
         at.now.hold = hold;
         // 状態の取り直しだけでは版が進まないので、開き直して取り直す。
@@ -161,6 +161,7 @@ async function main() {
       // 更新をはさんでも、枠のほうを言う。
       Object.assign(at.now, { state: "unknown", paused: "2026-12-24T00:00:00Z" });
       await refresh(at);
+      await shows(at, "queue-note", /^更新が済んだら/);
       await shows(at, "session-limited", /bot を再開したあと/);
       await chip(at, "利用枠の戻り待ち");
       assert.equal(await at.page.locator('[data-ui="session-paused"]').count(), 0);

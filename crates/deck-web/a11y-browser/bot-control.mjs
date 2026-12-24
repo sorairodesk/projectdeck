@@ -173,7 +173,7 @@ async function main() {
     await headline("bot を止めています");
     assert.equal(new URL(page.url()).hash, "#/projects/shop", "2回目が、欄の下の看板を押した");
     await band.getByText("bot を止めています", { exact: true }).waitFor();
-    await panel.getByText("停止済みになるのを妨げているもの（1 件）").waitFor();
+    await panel.getByText("停止中になるのを妨げているもの（1 件）").waitFor();
     await panel.getByText("メモ：PR を手で直す").waitFor();
     assert.equal(at.posts.length, 1, "二度押しで2つ送った");
     await sound(at, "止めている途中");
