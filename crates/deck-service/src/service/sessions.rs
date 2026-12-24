@@ -6,7 +6,8 @@ use deck_agent::{AgentError, AgentRuntime, LaunchSpec, StartFrom, StartedBy};
 use deck_api::*;
 
 use super::bot_control::gate::BotTarget;
-use super::bot_send::queued;
+use super::bot_send::{queued, track_repos};
+use super::dot_workers::{WORKER_NOTICE, tracks_of};
 use super::{
     Chosen, MAX_PAGE, Service, agent_error, api_error, check_target, conflict, internal, invalid,
     is_ended, launch_spec, lock, not_found, page_limit, project_of, upstream,
@@ -1116,7 +1117,38 @@ impl Service {
             self.drop_queue(&deck_store::QueueTarget::Session(id.clone()))?;
         }
         self.pump_locked(runtime.as_mut());
-        self.session(id)
+        let response = self.session(id)?;
+        if state == SessionState::Queued && is_ended(response.session.state) {
+            self.tell_never_ran(id);
+        }
+        Ok(response)
+    }
+
+    /// bot が始めた作業を、一度も動かないうちに利用者が中断した（会話は終わる）。だれも進めない Track が残らない
+    /// ように、受け持つ bot に知らせる（#1722）。
+    fn tell_never_ran(&self, id: &SessionId) {
+        let Some(dot) = lock(&self.dot_workers).dot_of(id) else {
+            return;
+        };
+        let tracks: Vec<Track> = match lock(&self.inner).store.state() {
+            Ok(state) => {
+                let own = tracks_of(&state, id);
+                let all = state.tracks.into_iter();
+                all.filter(|track| own.contains(&track.id)).collect()
+            }
+            Err(error) => {
+                eprintln!("deck-service: {id} の Track を読めない: {error}");
+                Vec::new()
+            }
+        };
+        let titles: String = tracks.iter().map(|t| format!("「{}」", t.title)).collect();
+        let text = format!(
+            "{WORKER_NOTICE}Track {titles} の作業のセッション {id} を、起こす順番を待っている間に、利用者が中断しました。\
+             一度も動いていないので、会話を終わらせました。最初の指示は渡っておらず、作業は進んでいません。\
+             続けるかは、利用者に確かめてから決めてください。"
+        );
+        let repos = tracks.iter().flat_map(track_repos).collect();
+        self.push_dot_result(&dot, repos, text);
     }
 
     /// 持っているプロセスがないセッション（終わったもの、前の実行が持っていた未確認のもの）を
@@ -1129,8 +1161,13 @@ impl Service {
         self.forget_paused(id);
         self.cancel_limit_move(id);
         self.drop_limit_stop(id);
+        self.closing(id);
         let closed = runtime.close(id);
         self.pump_locked(runtime.as_mut());
+        // 消えるのを待つものは、消えた記録が出るまで覚えておく。
+        if !matches!(closed, Err(AgentError::NotReaped)) {
+            self.not_closing(id);
+        }
         let left = match closed {
             Err(AgentError::NotOwned(_))
                 if is_ended(session.state) || session.state == SessionState::Unknown =>

@@ -892,19 +892,27 @@ async fn stopping_or_closing_while_waiting_cancels_the_continuation() {
     }
 }
 
-/// 閉じている間に止まった作業も、起こさない。
+/// 閉じる前か、閉じている間（中断の結果が、終わる前に届いた）に止まった作業も、起こさない。終わったものになる。
 #[tokio::test]
 async fn a_pause_that_arrives_with_a_close_is_dropped() {
-    let house = House::new();
-    let h = house.open();
-    let id = h.working("w").await;
-    h.drain();
-    h.runtime.0.lock().unwrap().fake.pending_stops = vec![stop(&id)];
-    let path = format!("/v2/sessions/{id}/close");
-    let done = h.post(&path, &json!({ "idempotency_key": "x" })).await;
-    assert_eq!(done.status(), StatusCode::OK);
-    assert_eq!(house.record(), Value::Null);
-    assert_eq!(h.shown(&id).await.state, SessionState::Done);
+    for while_closing in [false, true] {
+        let house = House::new();
+        let h = house.open();
+        let id = h.working("w").await;
+        h.drain();
+        {
+            let mut runtime = h.runtime.0.lock().unwrap();
+            match while_closing {
+                false => runtime.fake.pending_stops = vec![stop(&id)],
+                true => runtime.stops_on_close = vec![stop(&id)],
+            }
+        }
+        let path = format!("/v2/sessions/{id}/close");
+        let done = h.post(&path, &json!({ "idempotency_key": "x" })).await;
+        assert_eq!(done.status(), StatusCode::OK);
+        assert_eq!(house.record(), Value::Null);
+        assert_eq!(h.shown(&id).await.state, SessionState::Done);
+    }
 }
 
 // ---- 発言と重なる ----
@@ -1571,8 +1579,12 @@ async fn a_leftover_background_task_does_not_block_continuations_forever() {
     assert!(h.asked(&id).is_empty());
     let closed = RuntimeCall::Close(server.clone());
     assert!(!h.runtime.calls().contains(&closed));
+    // 停止していた時間は、枠を待った長さに数えない（#1722）。
     resume_bot(&h);
     h.advance(60);
+    h.round();
+    assert!(!h.runtime.calls().contains(&closed), "停止中も数えた");
+    h.advance(5 * 60);
     h.round();
     assert_eq!(h.asked(&id).len(), 1);
     assert!(h.runtime.calls().contains(&closed));
@@ -1994,4 +2006,41 @@ async fn a_closed_chat_whose_process_remains_is_not_continued_by_the_next_versio
         };
         assert_eq!(left, expected);
     }
+}
+
+/// 終わらせたのにプロセスが消えない会話が、あとで消えたときに止まった知らせを出しても、起きない。
+#[tokio::test]
+async fn a_late_pause_does_not_wake_a_closed_chat() {
+    let house = House::new();
+    let id = {
+        let h = house.open();
+        let id = h.working("w").await;
+        h.runtime.0.lock().unwrap().stuck = vec![id.clone()];
+        h.drain();
+        let path = format!("/v2/sessions/{id}/close");
+        let closing = h.post(&path, &json!({})).await;
+        error(closing, ApiErrorKind::Conflict).await;
+        // 消えた。`settle_kills` は、終わりと一緒に「サブエージェントだけ止めた」を出す。
+        {
+            let mut runtime = h.runtime.0.lock().unwrap();
+            runtime.stuck.clear();
+            runtime.fake.views.remove(&id);
+            runtime.fake.owned.clear();
+            runtime.fake.pending_stops.push(PauseStop {
+                kind: PauseKind::AgentsOnly,
+                agents: vec![agent("a1")],
+                ..stop(&id)
+            });
+        }
+        h.owned_state(&id, SessionState::Done, SessionRole::Work);
+        assert_eq!(h.shown(&id).await.state, SessionState::Done);
+        assert_eq!(house.record(), Value::Null);
+        h.service.shutdown();
+        id
+    };
+    let h = house.open();
+    for _ in 0..3 {
+        h.round();
+    }
+    assert!(h.asked(&id).is_empty());
 }

@@ -101,7 +101,7 @@ enum Slot {
     Stopped,
     Queued {
         order: u64,
-        /// 待ち始めた時刻。
+        /// 待ち始めた時刻。停止か保護で起こせない間は、待った長さに数えない（[`ProcessPool::run_queued`]）。
         since: Timestamp,
         messages: Vec<Pending>,
         person: Person,
@@ -862,6 +862,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
     /// bot の発言を持つ候補は、許可を取ってから起こし、ためた発言を渡し終えるまで持つ。取れなければ、枠を空けず、
     /// 起こさずに、次の候補へ進む（個別の保護は候補ごとに違うため）。
     fn run_queued(&mut self) {
+        self.restart_held_waits();
         let permits = Arc::clone(&self.permit);
         for id in self.queued() {
             if !self.passes_fence(&id) {
@@ -927,6 +928,20 @@ impl<R: AgentRuntime> ProcessPool<R> {
                 self.announce(&id, SessionState::Idle);
             }
             self.deliver_all(&id, messages);
+        }
+    }
+
+    /// 今の停止と保護で起こせないものは、枠を待った長さを数え直す。止めていた時間も数えると、解けたとたんに、ほかの
+    /// 会話の裏の作業を止める（[`Self::stop_leftover_for`]、#1722）。
+    fn restart_held_waits(&mut self) {
+        let now = (self.clock)();
+        for id in self.queued() {
+            if !self.runnable(&id)
+                && let Some(tracked) = self.sessions.get_mut(&id)
+                && let Slot::Queued { since, .. } = &mut tracked.slot
+            {
+                *since = now;
+            }
         }
     }
 
@@ -1283,7 +1298,18 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
     }
 
     /// 順番待ちでは、ためた発言を取り消す。止めたセッションには、止めるターンがない。
+    ///
+    /// bot が始めて一度も動いていない作業は、終わらせる。残すと、あとで指示のないまま起きて、だれも進めない（#1722）。
     fn interrupt(&mut self, session: &SessionId) -> Result<(), AgentError> {
+        let never_ran = self.sessions.get(session).is_some_and(|tracked| {
+            matches!(tracked.slot, Slot::Queued { .. })
+                && !tracked.has_input
+                && tracked.spec.role == SessionRole::Work
+                && tracked.spec.started_by == StartedBy::Bot
+        });
+        if never_ran {
+            return self.close(session);
+        }
         match self
             .sessions
             .get_mut(session)
@@ -1817,6 +1843,64 @@ mod tests {
         pool.drain_events();
         assert_eq!(launcher.said()[3], ["held"]);
         assert_eq!(launcher.said().len(), 4);
+    }
+
+    /// 起こせない間は、枠を待った長さに数えない（#1722）。
+    #[test]
+    fn the_time_a_run_is_held_does_not_count_as_waiting_for_a_slot() {
+        let (mut pool, deny) = one_slot(&Quiet::default(), 1);
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+        let read = clock.clone();
+        pool = pool.with_clock(move || {
+            Timestamp::from_unix_secs(read.load(std::sync::atomic::Ordering::SeqCst)).unwrap()
+        });
+        pool.start(chat("first")).unwrap();
+        let held = pool.start(about("a", "held")).unwrap().id;
+        let next = pool.start(about("b", "next")).unwrap().id;
+        let mut later = |hold: bool| {
+            *deny.held.lock().unwrap() = hold.then(|| "a".to_string()).into_iter().collect();
+            clock.fetch_add(100, std::sync::atomic::Ordering::SeqCst);
+            pool.drain_events();
+            [&held, &next].map(|id| match &pool.sessions[id].slot {
+                Slot::Queued { since, .. } => since.unix_secs(),
+                _ => panic!("順番待ちでない"),
+            })
+        };
+        assert_eq!(later(false), [1_000, 1_000]);
+        assert_eq!(later(true), [1_200, 1_000]);
+        assert_eq!(later(true), [1_300, 1_000]);
+        assert_eq!(later(false), [1_300, 1_000]);
+    }
+
+    /// bot が始めて一度も動いていない作業は、中断すると終わる。利用者が始めたものと、前の会話を起こし直すものは、
+    /// ためた発言だけを取り消して順番に残す（#1722）。
+    #[test]
+    fn an_interrupt_ends_only_a_bot_run_that_never_ran() {
+        let (mut pool, _) = one_slot(&Quiet::default(), 1);
+        pool.start(chat("first")).unwrap();
+        let mut work = about("a", "bot");
+        work.role = SessionRole::Work;
+        let mut again = work.clone();
+        let bot = pool.start(work.clone()).unwrap().id;
+        let mut by_user = work;
+        by_user.started_by = StartedBy::Manual;
+        let by_user = pool.start(by_user).unwrap().id;
+        again.start = StartFrom::Resume(SessionId("old".into()));
+        let again = pool.start(again).unwrap().id;
+        pool.drain_events();
+        for id in [&bot, &by_user, &again] {
+            pool.interrupt(id).unwrap();
+        }
+        let ended: Vec<SessionId> = pool
+            .drain_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                DeckEvent::SessionUpdated(s) if s.state == SessionState::Done => Some(s.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ended, [bot]);
+        assert_eq!(pool.queued(), [by_user, again]);
     }
 
     /// 枠が一杯で待った、利用者から統括 dot への発言は、全体の保護では待たせない（枠が空いていればすぐ渡るのと
