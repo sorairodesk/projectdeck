@@ -131,6 +131,101 @@ impl IdeaMaterialSource for FakeIdeaMaterials {
     }
 }
 
+/// 1つのリポジトリをまねる [`crate::ReleaseGitHub`]。既定のブランチは `main`。
+#[derive(Debug, Clone, Default)]
+pub struct FakeRelease(pub Arc<Mutex<FakeReleaseState>>);
+
+#[derive(Debug, Default)]
+pub struct FakeReleaseState {
+    /// ブランチの名前ごとの、今のコミット。
+    pub heads: HashMap<String, String>,
+    /// 集める材料。`None` なら集められなかったことにする。
+    pub material: Option<crate::ReleaseMaterial>,
+    /// 決めると、PR を作るのだけを失敗にする。
+    pub fail_open: Option<SourceError>,
+    /// 集めた材料の、入れる先と入れるもの（呼ばれた順）。
+    pub collected: Vec<(String, String)>,
+    /// PR を作ろうとした回数（失敗も数える）。
+    pub tries: u32,
+    /// 決めると、PR はできたのに返事を受け取れなかったことにする。
+    pub lose_reply: bool,
+    /// 作った PR（番号は 1 から）。
+    pub drafts: Vec<crate::ReleaseDraft>,
+}
+
+fn fake_release_pr(repo: &RepoRef, number: usize) -> crate::ReleasePr {
+    crate::ReleasePr {
+        number: u32::try_from(number).unwrap_or(u32::MAX),
+        url: format!(
+            "https://github.com/{}/{}/pull/{number}",
+            repo.owner, repo.name
+        ),
+    }
+}
+
+impl FakeRelease {
+    pub fn state(&self) -> std::sync::MutexGuard<'_, FakeReleaseState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl crate::ReleaseGitHub for FakeRelease {
+    fn default_branch(&self, _repo: &RepoRef) -> Result<String, SourceError> {
+        Ok("main".into())
+    }
+
+    fn branch_sha(&self, _repo: &RepoRef, branch: &str) -> Result<String, SourceError> {
+        self.state()
+            .heads
+            .get(branch)
+            .cloned()
+            .ok_or_else(|| SourceError::Failed(format!("{branch} を読めない")))
+    }
+
+    fn material(
+        &self,
+        _repo: &RepoRef,
+        base: &str,
+        head: &str,
+    ) -> Result<crate::ReleaseMaterial, SourceError> {
+        let mut state = self.state();
+        state.collected.push((base.into(), head.into()));
+        state
+            .material
+            .clone()
+            .ok_or_else(|| SourceError::Failed("材料を集められない".into()))
+    }
+
+    fn open_draft(
+        &self,
+        repo: &RepoRef,
+        draft: &crate::ReleaseDraft,
+    ) -> Result<crate::ReleasePr, SourceError> {
+        let mut state = self.state();
+        state.tries += 1;
+        if let Some(error) = &state.fail_open {
+            return Err(error.clone());
+        }
+        state.drafts.push(draft.clone());
+        if state.lose_reply {
+            return Err(SourceError::Failed("時間切れ".into()));
+        }
+        Ok(fake_release_pr(repo, state.drafts.len()))
+    }
+
+    fn find_draft(
+        &self,
+        repo: &RepoRef,
+        base: &str,
+        head_sha: &str,
+    ) -> Result<Option<crate::ReleasePr>, SourceError> {
+        let state = self.state();
+        let mut drafts = state.drafts.iter();
+        let at = drafts.position(|d| d.head_sha == head_sha && d.base == base);
+        Ok(at.map(|at| fake_release_pr(repo, at + 1)))
+    }
+}
+
 /// 決めたセッションを返す [`AgentSource`]。`freshness` は呼ばれた `now` で判定し直すので、
 /// 準拠テスト（[`crate::conformance::check_agent_source`]）を通る。
 #[derive(Debug, Default)]

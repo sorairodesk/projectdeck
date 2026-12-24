@@ -40,7 +40,8 @@ use deck_service::{
 };
 use deck_sources::{
     ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubIssueWriter, GitHubMergeQueue,
-    GitHubSource, ProjectConfig, SlackReader, SlackWeb, SystemRunner, TranscriptReader,
+    GitHubRelease, GitHubSource, ProjectConfig, SlackReader, SlackWeb, SystemRunner,
+    TranscriptReader,
 };
 use deck_store::{BoardRef, IconStore, IdeaStore, SUPPORTED_SCHEMA, SqliteStore, StoreLocation};
 use tokio::net::TcpListener;
@@ -580,6 +581,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
             });
         }
         service.enable_merge_queue(queue)?;
+        // main へ入れる前の材料と、main への Draft の PR（#252）。対象はキューのリポジトリだけ。
+        service.enable_releases(deck_service::ReleaseDesk::open(
+            Arc::new(GitHubRelease::default().with_accounts(gh_accounts.clone())),
+            &settings.data_dir,
+        ))?;
     }
     // Slack の読み取り。トークンはファイルの場所だけを curl に渡し、サービスは中身を読まない。
     if let Some(slack) = config.slack.as_ref().filter(|_| !standby) {
@@ -621,6 +627,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         background.push(deck_service::spawn_push(service.clone(), notifications));
         background.push(spawn_overnight_tick(service.clone()));
+        background.push(spawn_release_tick(service.clone()));
         if config.slack.is_some() {
             background.push(spawn_slack_tick(service.clone()));
         }
@@ -760,6 +767,23 @@ fn spawn_overnight_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
             .await
             {
                 eprintln!("deck-service: おやすみモードの見回りが止まった: {error}");
+            }
+        }
+    })
+}
+
+/// main への PR を作るかの答えを見る間隔。利用者が選んでから、これだけ待てば作り始める。
+const RELEASE_TICK: Duration = Duration::from_secs(10);
+
+/// 「作る」と答えた材料から、main への Draft の PR を作る（#252）。
+fn spawn_release_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(RELEASE_TICK);
+        loop {
+            tick.tick().await;
+            let service = service.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || service.release_tick()).await {
+                eprintln!("deck-service: main への PR の見回りが止まった: {error}");
             }
         }
     })
