@@ -285,6 +285,27 @@ async fn a_todo_track_the_bot_cannot_start_is_still_told_here() {
     assert!(marked_todo(&h).is_empty());
 }
 
+/// 作業の開始に承認が要る企画で、Deck のセッションが1つもない Track。作業中の列なら、人が外で次の段を進めて
+/// いるかもしれないので、止まりの見張りもここも知らせない。Preview まで進んでいれば、ここで知らせる（#1485）。
+#[tokio::test]
+async fn a_track_worked_outside_is_told_in_preview_but_not_in_wip() {
+    for (column, told) in [(Column::InProgress, 0), (Column::Preview, 1)] {
+        let h = served(MemoryStore::default(), None);
+        h.service.poll_works().unwrap();
+        add_dot(&h).await;
+        move_to(&h, 1, column, "outside").await;
+        fetch_pr(&h, 7, PrState::Merged);
+        for _ in 0..4 {
+            round(&h);
+            h.advance(30 * 60);
+        }
+        assert_eq!(sent(&h, HEAD).len(), told, "{column:?}");
+        assert!(sent(&h, "作業中の列にありますが").is_empty());
+        let state = h.state().await;
+        assert!(state.attention.is_empty(), "{:?}", state.attention);
+    }
+}
+
 /// 2段目の PR まで merge した作業中の Track は、前の段の PR の状態が取れず、止まりの見張りが見ないので、
 /// ここで知らせる。
 #[tokio::test]

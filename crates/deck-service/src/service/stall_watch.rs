@@ -47,7 +47,9 @@
 //!      待つ。
 //!    - dot がいないか、作業の開始に承認が要り「使っていいよ」も OFF の企画は、[`LEFT_NOTICE_SECS`] 秒で
 //!      利用者に知らせる。ただし Deck のセッションが1つも紐づいていない Track は、人が Deck の外で作業して
-//!      いるものとして見ない。
+//!      いるものとして見ない。PR が merge 済みでも同じ。PR のない次の段を外で進めている Track と、終わった
+//!      まま残った Track を、Deck の記録からは見分けられない。外の作業の途中で Done に動かすと、区画が空いて
+//!      ほかの作業とぶつかるので、知らせないほうを選ぶ（#1485）。
 //!    - dot の作業が多い間は知らせない（時計は戻さない）。サービスを起動した最初の回に、知らせてから
 //!      [`LEFT_STALL_SECS`] 秒より前の知らせは、dot に知らせ直す（止まっていた間に、dot が知らないまま
 //!      利用者へ知らせないため）。前に利用者へ知らせてあれば、その間も解けたことにしない。
@@ -1073,7 +1075,7 @@ impl StallWatch {
                 .any(|s| matches!(s.ownership, Ownership::Owned(_)));
             let starter = (inputs.has_dot)(&track.project) && (inputs.startable)(&track.project);
             // 続ける人のいない企画で、Deck のセッションが1つもない Track は、人が Deck の外で作業して
-            // いるものとして見ない。
+            // いるものとして見ない。PR が merge 済みでも、次の段を外で進めていることがある。
             if !starter && !owned {
                 continue;
             }
