@@ -12,7 +12,7 @@ use crate::cards::ago;
 
 /// 集めている間と、PR を作っている間に取り直す間隔（ミリ秒）。
 const POLL_MS: i32 = 3000;
-/// PR を作るのをサービスが間をあけて試し直している間と、まだ一度も一覧を取れていない間の間隔（ミリ秒）。
+/// PR を作るのをサービスが間をあけて試し直している間と、一覧の取得に失敗したあとの間隔（ミリ秒）。
 const SLOW_MS: i32 = 20_000;
 
 /// `GET /v2/release-candidates` のパスと問い合わせ文字列。
@@ -54,7 +54,7 @@ pub fn wait_ms(list: Option<&ReleaseList>, failed: bool) -> Option<i32> {
         true => Some(POLL_MS),
         false => None,
     });
-    waits.min()
+    waits.min().or(failed.then_some(SLOW_MS))
 }
 
 /// 開いている、main への PR を作るかの判断待ち。答えると変わるので、変わったら一覧を取り直す。
@@ -74,12 +74,12 @@ pub fn heading(list: &ReleaseList) -> String {
     };
     let now = if list.repos.iter().any(collecting) {
         "材料を集めています…".to_owned()
-    } else if list.repos.iter().any(|r| run_error(r).is_some()) {
-        "材料を作れませんでした".to_owned()
     } else if state(ReleaseState::Waiting).is_some() {
         "判断待ちで答えを待っています".to_owned()
     } else if state(ReleaseState::Creating).is_some() {
         "Draft の PR を作っています…".to_owned()
+    } else if list.repos.iter().any(|r| run_error(r).is_some()) {
+        "材料を作れませんでした".to_owned()
     } else if state(ReleaseState::Failed).is_some() {
         "PR を作れませんでした".to_owned()
     } else if let Some(pr) = state(ReleaseState::Created).and_then(|l| l.pr.as_ref()) {
@@ -279,7 +279,8 @@ mod tests {
             serde_json::json!({ "started_at": AT, "finished_at": AT }),
             latest("waiting"),
         );
-        assert_eq!(wait_ms(Some(&list), true), None);
+        assert_eq!(wait_ms(Some(&list), false), None);
+        assert_eq!(wait_ms(Some(&list), true), Some(SLOW_MS));
         let row = shown(&list);
         assert_eq!(row.ask, Some(AttentionId("release:1".into())));
         assert_eq!(row.material, row.ask);

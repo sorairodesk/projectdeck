@@ -116,7 +116,8 @@ fn LoadedBand(shared: Shared, project: ProjectId) -> impl IntoView {
     });
     let loaded = load::<ReleaseList, _>(move || {
         again.track();
-        asks.track();
+        // `track` だけでは、一度も読んでいない `memo` は計算されず、変わっても届かない。
+        asks.with(|_| ());
         project.with_value(|p| client::fetch_releases(p.clone()))
     });
     let band = Band {
@@ -127,7 +128,7 @@ fn LoadedBand(shared: Shared, project: ProjectId) -> impl IntoView {
         error: RwSignal::new(None),
         material: RwSignal::new(None),
     };
-    // 集めている間・PR を作っている間・まだ一度も取れていない間だけ、待って取り直す。待つのは1つだけにする。
+    // 集めている間・PR を作っている間・取得に失敗したあとだけ、待って取り直す。待つのは1つだけにする。
     let sleeping = StoredValue::new(false);
     effect(move |_| {
         let failed = loaded.error.with(Option::is_some);
