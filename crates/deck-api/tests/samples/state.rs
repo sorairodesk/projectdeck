@@ -107,6 +107,7 @@ pub fn cases() -> Vec<Case> {
                 }],
                 // Swift の型には書き出さないので、両方で読む見本には入れない（形は `src/steps.rs` の試験が見る）。
                 steps: Vec::new(),
+                limit_waits: Vec::new(),
             },
         ),
         case(

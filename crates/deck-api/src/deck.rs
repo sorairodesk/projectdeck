@@ -6,8 +6,9 @@ use typeshare::typeshare;
 
 use crate::{
     AgentSession, AgentSettings, AttentionItem, Column, Detail, DotApproval, IdeaIssueSetting,
-    IdeaTriage, MergeQueueEntry, PrReview, Priority, ProjectId, ProjectKind, ProjectTone, RepoRef,
-    Rev, SessionSaid, SessionSteps, Tag, Timestamp, TrackCard, Truncation, WorkBinding, WorkRef,
+    IdeaTriage, LimitWaiting, MergeQueueEntry, PrReview, Priority, ProjectId, ProjectKind,
+    ProjectTone, RepoRef, Rev, SessionSaid, SessionSteps, Tag, Timestamp, TrackCard, Truncation,
+    WorkBinding, WorkRef,
 };
 
 /// 企画（上の層のカード）。
@@ -238,6 +239,10 @@ pub struct StateSnapshot {
     #[typeshare(skip)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<SessionSteps>,
+    /// 利用枠が切れて止まり、枠が戻るのを待っている会話（#1223）。Swift の型には書き出さない。
+    #[typeshare(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limit_waits: Vec<LimitWaiting>,
 }
 
 /// [`StateSnapshot::merge_queue`] に入れる、終わった件の数。

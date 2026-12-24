@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use deck_api::{
     AgentConfigUse, AgentSession, AttentionItem, BindingTarget, ContentBlock, ConversationMessage,
-    DeckEvent, Freshness, LaunchStamp, MessagePage, PausedHold, SessionId, SessionRole,
-    SessionState, StateSnapshot, Timestamp, WorkBinding, WorkRef,
+    DeckEvent, Freshness, LaunchStamp, LimitWaiting, MessagePage, PausedHold, SessionId,
+    SessionRole, SessionState, StateSnapshot, Timestamp, WaitHold, WorkBinding, WorkRef,
 };
 
 /// 一度に取る発言の数。
@@ -291,6 +291,81 @@ pub fn paused_shown(
         .filter(|_| online || Freshness::Fresh.for_display(generated_at, now).is_fresh())
 }
 
+/// 利用枠が切れて止まり、枠が戻るのを待っている会話か（#1223）。続きがもう動いていれば `None`。
+pub fn limit_wait<'a>(
+    snapshot: &'a StateSnapshot,
+    session: &AgentSession,
+) -> Option<&'a LimitWaiting> {
+    let waits = &snapshot.limit_waits;
+    waits
+        .iter()
+        .find(|waiting| waiting.session == session.id && !session.state.in_turn())
+}
+
+/// 枠が戻るのを待っている間、「次の送信待ち」などのかわりに出す状態。
+pub const LIMIT_LABEL: &str = "利用枠の戻り待ち";
+
+/// 枠が戻っても、すぐには続けられない会話を、いつ・どうすれば続けられるか。
+pub fn limit_after(hold: WaitHold) -> &'static str {
+    match hold {
+        WaitHold::BotStopped => "枠が戻っても、続けるのは bot を再開したあとです。",
+        WaitHold::RepoProtected => {
+            "枠が戻っても、続けるのはリポジトリの保護を解いたあとです。保護は「bot の一時停止」の欄で解けます。"
+        }
+        WaitHold::TrackStopped => LIMIT_TRACK_STOPPED,
+        WaitHold::TrackAndBotStopped => {
+            "bot を止めていて、この Track も作業の失敗が続いて止めています。枠が戻っても、続けるのは、bot を再開し、判断待ちで再開を選んだあとです。"
+        }
+    }
+}
+
+/// 失敗が続いて止めている Track の会話。判断待ちは、答えるか閉じるともう出ないので、どちらのときも言う。
+pub const LIMIT_TRACK_STOPPED: &str = "Track の作業の失敗が続いて止めているので、枠が戻っても続けません。判断待ちが開いていれば、そこで再開を選びます。閉じていれば、この会話に話しかけるか、画面からこの Track の作業を始めます。";
+
+/// 枠が戻るのを待っている会話の画面に出す1行。
+pub fn limit_note(hold: Option<WaitHold>) -> String {
+    let after = hold.map_or("枠が戻ったら、同じ会話で続けます。", limit_after);
+    format!("Claude の利用枠が切れて、途中で止まっています。{after}")
+}
+
+/// 順番待ちの文が、いつ渡るか。
+///
+/// `hold` は、相手の手が空いても渡せないわけ。`paused` は、相手を Deck の更新のために止めているなら、続きをまだ頼めない
+/// わけ。`stuck` は、相手がもう受け取れないか。`waiting` は待っている数。
+pub fn queue_note(
+    hold: Option<WaitHold>,
+    paused: Option<Option<PausedHold>>,
+    stuck: bool,
+    waiting: usize,
+) -> String {
+    match (hold, paused) {
+        (Some(WaitHold::TrackStopped), _) => {
+            "この Track は作業の失敗が続いて止めているので、bot からの文は渡しません。判断待ちが開いていれば、そこで再開を選びます。閉じていれば、画面からこの Track の作業を始めます。"
+                .into()
+        }
+        (Some(WaitHold::TrackAndBotStopped), _) => {
+            "bot を止めていて、この Track も作業の失敗が続いて止めています。bot からの文を渡すのは、bot を再開し、判断待ちで再開を選んだあとです。"
+                .into()
+        }
+        // 一時停止した会話のわけは、続きを頼む回が来るまで付かない。先に分かっているほうで補う。
+        (Some(WaitHold::BotStopped), Some(None)) => {
+            paused_queue_note(Some(PausedHold::BotStopped), waiting)
+        }
+        (Some(WaitHold::RepoProtected), Some(None)) => {
+            paused_queue_note(Some(PausedHold::RepoProtected), waiting)
+        }
+        (_, Some(hold)) => paused_queue_note(hold, waiting),
+        (Some(WaitHold::BotStopped), None) => "bot を再開したら、古い順に1つずつ渡します。".into(),
+        (Some(WaitHold::RepoProtected), None) => {
+            "リポジトリの保護を解いたら、古い順に1つずつ渡します。保護は「bot の一時停止」の欄で解けます。".into()
+        }
+        (None, None) if stuck => {
+            "相手がもう受け取れないので、この文は渡せません。取り消してください。".into()
+        }
+        (None, None) => "相手のターンが終わったら、古い順に1つずつ渡します。".into(),
+    }
+}
+
 /// 一時停止しているセッションの続きを、いつ頼むか。
 pub fn paused_until(hold: Option<PausedHold>) -> &'static str {
     match hold {
@@ -559,6 +634,43 @@ pub fn empty_history_text(preview: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queue_says_what_it_really_waits_for() {
+        let note = |hold, paused, stuck| queue_note(hold, paused, stuck, 1);
+        assert!(note(None, None, false).starts_with("相手のターンが終わったら"));
+        assert!(note(None, None, true).starts_with("相手がもう受け取れない"));
+        let bot = Some(WaitHold::BotStopped);
+        assert!(note(bot, None, false).starts_with("bot を再開したら"));
+        // 前の実行の会話は「未確認」だが、再開すれば起こし直して渡す。
+        assert!(note(bot, None, true).starts_with("bot を再開したら"));
+        let kept = note(Some(WaitHold::RepoProtected), None, false);
+        assert!(kept.contains("保護を解いたら") && kept.contains("の欄で解けます"));
+        // 更新のために止めた会話には続きと一緒に渡すが、止めた Track の作業には、更新が済んでも渡さない。
+        assert_eq!(
+            note(None, Some(None), false),
+            "更新が済んだら、続きと一緒に渡します。"
+        );
+        let track = note(Some(WaitHold::TrackStopped), Some(None), true);
+        assert!(track.contains("失敗が続いて止めている"), "{track}");
+        assert!(!track.contains("更新") && !track.contains("ターンが終わったら"));
+        // bot も止めていれば、画面から作業は始められない。先に要るのは bot の再開。
+        let both = note(Some(WaitHold::TrackAndBotStopped), None, false);
+        assert!(both.contains("bot を再開し、判断待ちで") && !both.contains("画面から"));
+        // 一時停止の側にわけがまだ付いていなければ、順番待ちのわけで補う。
+        let paused = note(bot, Some(None), false);
+        assert_eq!(paused, "bot を再開したら、続きと一緒に渡します。");
+        for text in [track, both, limit_note(Some(WaitHold::TrackStopped))] {
+            assert!(!text.contains("  "), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_limited_session_says_when_it_goes_on() {
+        assert!(limit_note(None).ends_with("枠が戻ったら、同じ会話で続けます。"));
+        let held = limit_note(Some(WaitHold::BotStopped));
+        assert!(held.contains("bot を再開したあと") && !held.contains("同じ会話で続けます"));
+    }
 
     #[test]
     fn agent_config_label_names_the_last_commit_of_each_repo() {

@@ -13,7 +13,7 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{CoordinatorId, IdempotencyKey, SessionId, Timestamp};
+use crate::{CoordinatorId, IdempotencyKey, SessionId, Timestamp, WaitHold};
 
 /// 順番待ちにためた発言の ID。サービスが作る。
 #[derive(
@@ -56,6 +56,13 @@ pub mod queued_states {
 pub struct QueuedMessageList {
     /// 古い順（渡す順）。
     pub messages: Vec<QueuedMessage>,
+    /// 相手の手が空いても渡せない発言だけが残っていれば、そのわけ。利用者が解くと渡る。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::waiting::known_wait_hold"
+    )]
+    pub hold: Option<WaitHold>,
 }
 
 /// ためている発言の本文を置き換える。値の置き換えなので、同じ要求を何度送っても同じ結果になる
