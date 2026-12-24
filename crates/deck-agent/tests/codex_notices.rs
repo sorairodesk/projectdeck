@@ -7,7 +7,7 @@ use codex_support::*;
 
 use deck_agent::{
     ApprovalAnswerSessionError, ApprovalChoice, CodexAppServerExecutor, Executor, ExecutorSession,
-    LaunchGeneration, LaunchSpec, Readiness, SessionOutput,
+    LaunchGeneration, LaunchSpec, SessionOutput,
 };
 use deck_api::{AttentionStatus, DeckEvent, HostId, SessionId, SessionState, TurnFinished, TurnId};
 use serde_json::{Value, json};
@@ -23,16 +23,8 @@ impl S {
             0,
         );
         session.set_generation(LaunchGeneration(1));
-        session.started(ts(T0));
-        let mut s = Self(session);
-        s.feed(json!({ "id": 1, "result": { "userAgent": "codex/0.177.4" } }));
-        s.feed(json!({ "id": 2, "result": { "account": { "type": "chatgpt" } } }));
-        s.feed(json!({ "id": 3, "result": {
-            "thread": { "id": "th1" }, "cwd": "/work", "approvalPolicy": "on-request",
-            "sandbox": { "type": "readOnly", "networkAccess": false }, "approvalsReviewer": "user",
-        } }));
-        assert_eq!(s.0.readiness(), Readiness::Ready);
-        s
+        make_ready(session.as_mut(), "/work");
+        Self(session)
     }
 
     fn feed(&mut self, frame: Value) -> SessionOutput {

@@ -197,6 +197,7 @@ impl LaunchSpec {
             system_prompt_files: Vec::new(),
             system_prompt_texts: Vec::new(),
             session_id: None,
+            generation: None,
             first_seq: 1,
             add_dirs: Vec::new(),
             mcp_config: None,
