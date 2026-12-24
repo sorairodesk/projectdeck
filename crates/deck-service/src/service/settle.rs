@@ -51,23 +51,26 @@ pub(super) fn work_finished(state: &StoredState, session: &SessionId) -> bool {
     finished(&with_latest_prs(state), session)
 }
 
-/// 作業の PR を、いちばん新しい写しに替えた状態。替えるものがなければ、そのまま借りる。
+/// 作業の PR の状態を、いちばん新しい写しのものに替えた状態。替えるものがなければ、そのまま借りる。
 fn with_latest_prs(state: &StoredState) -> Cow<'_, StoredState> {
-    let newer: Vec<(usize, PrRef)> = state
+    // 作り直した PR は番号が違うことがある。Track が番号でつないでいるので、番号は元のまま、状態だけを替える。
+    let newer: Vec<(usize, PrState)> = state
         .works
         .iter()
         .enumerate()
         .filter_map(|(at, work)| {
-            let latest = latest_pr(state, work)?;
-            (work.pr.as_ref() != Some(latest)).then(|| (at, latest.clone()))
+            let latest = latest_pr(state, work)?.state;
+            (work.pr.as_ref()?.state != latest).then_some((at, latest))
         })
         .collect();
     if newer.is_empty() {
         return Cow::Borrowed(state);
     }
     let mut state = state.clone();
-    for (at, pr) in newer {
-        state.works[at].pr = Some(pr);
+    for (at, latest) in newer {
+        if let Some(pr) = &mut state.works[at].pr {
+            pr.state = latest;
+        }
     }
     Cow::Owned(state)
 }
@@ -347,6 +350,21 @@ mod tests {
             ..StoredState::default()
         };
         assert_eq!(settle(&state, &none), ids(&["on-track", "on-work"]));
+        // 止まった作業を bot に知らせるかの判断も同じ。
+        for id in ["on-track", "on-work"] {
+            assert!(work_finished(&state, &SessionId(id.into())), "{id}");
+        }
+        // 同じ Issue の PR が作り直されて開いていれば、番号が違っても続きがある。PR だけをつないだ Track でも同じ。
+        let mut remade = state.clone();
+        remade.works = copies(PrState::Merged, PrState::Open);
+        remade.works[1].pr.as_mut().unwrap().number = 12;
+        assert!(settle(&remade, &none).is_empty());
+        remade.works[0].pr.as_mut().unwrap().state = PrState::Open;
+        remade.tracks[0].links = vec![TrackLink {
+            item: TrackItem::Pr(GitHubItem::new(repo(), IssueNumber(10))),
+            origin: LinkOrigin::Manual,
+        }];
+        assert!(settle(&remade, &none).is_empty());
         // Track のない作業だけのセッションも同じ。
         state.tracks.clear();
         state.bindings.remove(0);
