@@ -37,6 +37,7 @@
 | マージキューの並びと PR の状態を見る・順を変える・外す | [`queue`](#マージキューqueue) |
 | bot やエージェントが MCP の道具をいつ・どう呼んだか | [`mcp-calls`](#mcp-の呼び出しmcp-calls) |
 | おやすみモードの ON・OFF と、夜のまとめ | [`overnight`](#おやすみモードovernight) |
+| bot の一時停止と再開 | [`bot`](#bot-の一時停止bot) |
 | つないでいる機械の空きと、サービスの PC の稼働状況 | [`hosts`](#機械の空きhosts) |
 | 判断待ちの通知（ntfy）の設定を見る・変える・テストの1通 | [`notify`](#通知の設定notify) |
 | Deck の側が使う MCP サーバーの一覧・試す・取り込む・消す | [`mcp-servers`](#mcp-サーバーmcp-servers) |
@@ -215,6 +216,18 @@ deck-cli overnight summary              # 最後に終わった夜のまとめ�
 
 [おやすみモード](overnight-mode.md)（#412）を、画面の上のバーの月のボタンと同じ口（`GET/POST /v2/overnight`、`GET /v2/overnight/summary`）で使います。切り替えは利用者の操作なので、bot の道具には出しません。終わる時刻は次に来る `--until` の時刻で、既定は画面と同じ 08:00、今から 24 時間までです。時刻は手元の時間帯で読みます（`--utc-offset +09:00` で変えられます）。`summary` は、答えを待っている判断、Deck が決めた判断（選んだ案と戻し方）、断った権限の確認、期限で閉じた判断、止まりとぶつかりの知らせを、中身のある区分だけ出します。まだ終わった夜がなければ、サービスが断った文をそのまま出します。
 
+## bot の一時停止（bot）
+
+```sh
+deck-cli bot                                       # 動いているか、だれがいつ止めたか、妨げているもの、残っている保護
+deck-cli bot pause [--note <文>] [--yes]            # 止める
+deck-cli bot resume [--yes]                        # 停止済みの bot を再開する
+deck-cli bot cancel [--yes]                        # 止めている途中の停止を取り消す
+deck-cli bot release <ID> --evidence <確かめたこと>  # 取り消したあとに残った保護を1つ解く
+```
+
+[bot を止める・再開する](github.md#画面と-cli-から止める再開する)（#773）を、画面の上のバーの「bot の一時停止」と同じ口（`GET/POST /v2/bot-control`）で行います。使えるのは API のトークンを持つ所有者だけなので、`PROJECT_DECK_TOKEN_FILE` が要ります。止める・再開する・取り消すは、画面と同じ確かめの文を出して `y` を待ちます（`--yes` で省く）。確かめている間に状態が変わっていれば、送らずにわけを出します。`release` の ID は `bot` の「残っている保護」に出ます。会話がまだ終わっていなければ断られます。
+
 ## 機械の空き（hosts）
 
 ```sh
@@ -354,6 +367,7 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 | `mcp-calls` | `McpCallPage`（`calls` は期間と企画で絞ったもの、`next_before` は持たない） | `calls`（`at`・`server`・`caller`・`tool`・`arguments`・`failed`・`error`・`duration_ms`）・`has_more`・`kept_since` |
 | `overnight`・`overnight on`・`overnight off` | `OvernightMode` | `active`・`last`（どちらも `since`・`until`） |
 | `overnight summary` | `OvernightSummary` | `night`・`waiting`・`decided`・`undo`・`declined`・`timed_out`・`notices` |
+| `bot` の全部 | `BotControlStatus`（書いたときは、そのあとの状態） | `phase`・`revision`・`generation`・`note`・`origin`・`actor`・`since`・`unresolved`・`exclusions`・`conditions`・`withdrawn`・`late_auto_merge`・`checked_at` |
 | `hosts` | `HostCapacityList` | `generated_at`・`hosts`（`host`・`name`・`service`・`reachable`・`cpu`・`disk`・`work_sessions`・`runner`・`error`）・`projects` |
 | `hosts status` | `HostStatus`（`--jobs` で切らない） | `cpu`・`memory`・`gpus`・`disks`・`jobs`・`live_processes`・`max_live_processes`・`claude_usage` |
 | `notify`・`notify on`/`off`/`set`/`reset` | `NotificationSettings` | `enabled`・`server`・`topic`・`uses_token`・`detail`・`click`・`delay_secs`・`renotify_after_minutes`・`renotify_max`・`changed_on_screen`・`last` |

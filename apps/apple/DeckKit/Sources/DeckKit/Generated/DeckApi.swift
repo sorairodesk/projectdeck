@@ -1799,14 +1799,18 @@ public struct BotUnresolvedView: Codable, Sendable, Equatable, Hashable {
 	public let item_id: String?
 	/// 項目が生まれた停止の世代。保留の操作の `stop_generation` に使う。
 	public let origin_generation: UInt64?
+	/// 停止済みになるのを妨げているか。停止の途中だけ付く（前の停止で残った保護に覆われた項目などは、解けて
+	/// いなくても妨げない）。付いていなければ、妨げるとみなす。
+	public let blocks_pause: Bool?
 
-	public init(code: String, target: String, scope: BotScope, detail: String, item_id: String?, origin_generation: UInt64?) {
+	public init(code: String, target: String, scope: BotScope, detail: String, item_id: String?, origin_generation: UInt64?, blocks_pause: Bool?) {
 		self.code = code
 		self.target = target
 		self.scope = scope
 		self.detail = detail
 		self.item_id = item_id
 		self.origin_generation = origin_generation
+		self.blocks_pause = blocks_pause
 	}
 }
 
@@ -1885,7 +1889,7 @@ public struct BotControlStatus: Codable, Sendable, Equatable, Hashable {
 	public let generation: UInt64
 	public let reason: String?
 	public let note: String?
-	/// 操作起点（`web`／`cli`）。
+	/// 操作起点（`web`＝Deck の画面、`cli`、`api`＝ほかの要求）。
 	public let origin: String?
 	public let actor: String?
 	public let since: Date?
@@ -1908,8 +1912,11 @@ public struct BotControlStatus: Codable, Sendable, Equatable, Hashable {
 	/// 停止が目安（24時間）を超えた。警告だけで、自動再開しない。
 	public let overlong: Bool
 	public let checked_at: Date
+	/// 画面からは操作できないわけ。画面の印（[`crate::SCREEN_HEADER`] が [`BOT_CONTROL_SCREEN`]）を付けて読んだのに、
+	/// 画面を開いている人の要求と認められないときだけ付く。
+	public let read_only: String?
 
-	public init(phase: BotPhase, revision: Int64, generation: UInt64, reason: String?, note: String?, origin: String?, actor: String?, since: Date?, handoff_mode: BotHandoffMode?, handoffs: [BotHandoffView]?, unresolved: [BotUnresolvedView]?, exclusions: [BotExclusionView]?, conditions: [String]?, prior_boots: BotPriorBootsView?, withdrawn: [BotWithdrawnView]?, late_auto_merge: [BotLateAutoMergeView]?, external_work_ready: Bool, cancelled_unconfirmed: Bool, overlong: Bool, checked_at: Date) {
+	public init(phase: BotPhase, revision: Int64, generation: UInt64, reason: String?, note: String?, origin: String?, actor: String?, since: Date?, handoff_mode: BotHandoffMode?, handoffs: [BotHandoffView]?, unresolved: [BotUnresolvedView]?, exclusions: [BotExclusionView]?, conditions: [String]?, prior_boots: BotPriorBootsView?, withdrawn: [BotWithdrawnView]?, late_auto_merge: [BotLateAutoMergeView]?, external_work_ready: Bool, cancelled_unconfirmed: Bool, overlong: Bool, checked_at: Date, read_only: String?) {
 		self.phase = phase
 		self.revision = revision
 		self.generation = generation
@@ -1930,6 +1937,7 @@ public struct BotControlStatus: Codable, Sendable, Equatable, Hashable {
 		self.cancelled_unconfirmed = cancelled_unconfirmed
 		self.overlong = overlong
 		self.checked_at = checked_at
+		self.read_only = read_only
 	}
 }
 

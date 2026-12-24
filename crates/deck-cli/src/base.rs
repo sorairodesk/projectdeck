@@ -38,7 +38,10 @@ impl fmt::Display for CliError {
         match self {
             CliError::Usage(message) => write!(f, "使い方: {message}"),
             CliError::Unreachable(message) => write!(f, "サービスに届かない: {message}"),
-            CliError::Api(error) => write!(f, "{:?}: {}", error.kind, error.text()),
+            CliError::Api(error) => {
+                let text = error.text();
+                write!(f, "{:?}: {}", error.kind, deck_api::without_code(&text))
+            }
             CliError::Rejected(message) => f.write_str(message),
         }
     }
@@ -57,6 +60,8 @@ mod tests {
             CliError::Api(error.clone()).to_string(),
             "Invalid: この答えは選べない"
         );
+        let stopped = ApiError::new(deck_api::ApiErrorKind::Conflict, "bot_pause_fenced: 停止中");
+        assert_eq!(CliError::Api(stopped).to_string(), "Conflict: 停止中");
         let error = error.with_approval_kind(deck_api::approval_kinds::RESPONSE_NOT_ALLOWED);
         assert_eq!(
             CliError::Api(error).to_string(),

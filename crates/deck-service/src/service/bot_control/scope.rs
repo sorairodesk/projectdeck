@@ -162,16 +162,7 @@ pub(crate) fn conflicts(a: &BotScope, b: &BotScope) -> bool {
 
 /// 排他の範囲 `exclusion` が、項目の範囲 `item` を**包含する**（`exclusion ⊇ item`）か。
 pub(crate) fn covers(exclusion: &BotScope, item: &BotScope) -> bool {
-    use BotScopeKind::*;
-    match (exclusion.kind, item.kind) {
-        (InstanceAll, _) => true,
-        (RepoAll, RepoAll) | (RepoAll, Partition) => exclusion.repo == item.repo,
-        (Partition, Partition) => {
-            exclusion.repo == item.repo && exclusion.partition == item.partition
-        }
-        // 区画の排他は repo_all を覆わず、repo_all は instance_all を覆わない。
-        (Partition, RepoAll | InstanceAll) | (RepoAll, InstanceAll) => false,
-    }
+    exclusion.covers(item)
 }
 
 /// 表示用の短い名前。
