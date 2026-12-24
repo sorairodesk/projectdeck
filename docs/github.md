@@ -51,7 +51,7 @@ Idea の列の「まとめて判定」を押すと、AI が Idea をまとめて
 - **モデル：** 設定の `coordinator_model`（省くと `opus`）。使い捨ての `claude -p` を、15 件に1回動かします（`deck-agent/src/idea_judge.rs`）。
 - **途中で止まったとき：** 1回ごとに `<data_dir>/idea-judgments.json` へ保存します。1回の失敗では次の回へ進み、続けて2回失敗したら止めます。もう一度押すと残りだけを読みます。版の切り替えの準備（ドレイン）に入っても止まります。
 - **費用：** 同じファイルに残し、費用の台帳の企画の行と「Idea の判定 / モデル」の行に入ります（[observability.md](observability.md#費用の台帳229)）。
-- **API：** `GET /v2/idea-judgments?project=<企画のID>` が一覧と進み具合、`POST /v2/idea-judgments` が始める操作です。窓口（MCP）からはまだ読めません。
+- **API：** `GET /v2/idea-judgments?project=<企画のID>` が一覧と進み具合、`POST /v2/idea-judgments` が始める操作です。Duet や Muse は、窓口（MCP）の `read_idea_judgments` で同じ勧めを読めます（読むだけ。[bot-gateway.md](bot-gateway.md#窓口の道具)）。
 
 ## GitHub Projects との同期（`service/board_sync.rs`）
 

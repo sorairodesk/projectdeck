@@ -52,6 +52,7 @@ pub(super) mod answer_line;
 mod answers;
 mod board;
 mod gateway;
+mod idea_judgments;
 mod mcp_scopes;
 mod oauth;
 mod reads;

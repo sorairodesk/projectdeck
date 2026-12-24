@@ -441,12 +441,16 @@ impl Service {
         others: &[String],
     ) -> Result<(), String> {
         let judging = self.idea_judging.get().ok_or("判定役がない")?;
-        let answered: HashSet<TrackId> = lock(&self.idea_judgments)
+        // もう付いている答え。Issue に書いたコメントと同じ文で持つ。
+        let answered: HashMap<TrackId, String> = lock(&self.idea_judgments)
             .kept
             .judgments
             .iter()
-            .filter(|r| r.answer.is_some())
-            .map(|r| r.track.clone())
+            .filter_map(|r| {
+                let answer = r.answer.as_ref()?;
+                let asked = r.judgment.asked().unwrap_or_default();
+                Some((r.track.clone(), answer_comment(asked, &answer.text)))
+            })
             .collect();
         let titles: Vec<(TrackId, String)> = targets
             .iter()
@@ -472,17 +476,19 @@ impl Service {
             let fingerprint = fingerprint(&target.title, &read, true);
             let base = self::fingerprint(&target.title, &read, false);
             // 前に読んだ利用者の答えが範囲の外に押し出されたかもしれないときは、コメントの違いだけでは読み
-            // 直さない（答えのない材料で、同じことを聞き直さない）。
+            // 直さない（答えのない材料で、同じことを聞き直さない）。まだ読んでいない答えがあれば、いつも読み直す。
+            let answer = answered.get(&target.track);
             let crowded = read.iter().any(|material| material.crowded);
-            let known = lock(&self.idea_judgments)
-                .record(&target.track)
-                .is_some_and(|r| r.fingerprint == fingerprint || (crowded && r.base == base));
+            let known = answer.is_none()
+                && lock(&self.idea_judgments)
+                    .record(&target.track)
+                    .is_some_and(|r| r.fingerprint == fingerprint || (crowded && r.base == base));
             if known {
                 same.push(target);
             } else {
-                let idea = to_judge(&target, &read);
+                let idea = to_judge(&target, &read, answer);
                 ready.push(Ready {
-                    answered: answered.contains(&target.track),
+                    answered: answer.is_some(),
                     target,
                     idea,
                     fingerprint,
@@ -759,9 +765,20 @@ fn fingerprint(title: &str, materials: &[&IdeaMaterial], comments: bool) -> Stri
         .collect()
 }
 
-fn to_judge(target: &Target, materials: &[&IdeaMaterial]) -> IdeaToJudge {
+/// 判定役に渡す形にする。`answer` は、まだ読んでいない利用者の答え（[`answer_comment`] の文）。外の人の
+/// コメントに押し出されて材料に見えなければ、足して渡す。
+fn to_judge(target: &Target, materials: &[&IdeaMaterial], answer: Option<&String>) -> IdeaToJudge {
     let bodies: Vec<&str> = materials.iter().map(|m| m.body.trim()).collect();
-    let comments: Vec<&String> = materials.iter().flat_map(|m| &m.comments).collect();
+    let mut comments: Vec<&String> = materials.iter().flat_map(|m| &m.comments).collect();
+    // GitHub は改行を CRLF で返すことがある。
+    let seen = |answer: &str| {
+        comments
+            .iter()
+            .any(|c| c.replace("\r\n", "\n").trim() == answer.trim())
+    };
+    if let Some(answer) = answer.filter(|answer| !seen(answer)) {
+        comments.push(answer);
+    }
     IdeaToJudge {
         reference: String::new(),
         number: Some(target.issue.number().0),
