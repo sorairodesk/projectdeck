@@ -16,7 +16,9 @@ use deck_api::{AgentSession, DeckEvent, HostId, SessionId, Timestamp, TraceSpan,
 
 use crate::machine::Machine;
 use crate::otel::TraceExport;
-use crate::{AgentError, ImageInput, LaunchSpec, PauseStop, PauseView, PermissionDecision};
+use crate::{
+    AgentError, ImageInput, LaunchSpec, LimitSeen, PauseStop, PauseView, PermissionDecision,
+};
 
 /// コーディングエージェントの CLI 1種類。
 pub trait Executor: Send + Sync + fmt::Debug {
@@ -122,13 +124,15 @@ pub trait ExecutorSession: Send {
     fn exit(&mut self, code: Option<i32>, now: Timestamp) -> SessionOutput;
 }
 
-/// 状態を変えた結果。`events` と `spans` は deck-service に渡し、`replies` は CLI の stdin に書く。
+/// 状態を変えた結果。`replies` のほかは deck-service に渡し、`replies` は CLI の stdin に書く。
 #[derive(Debug, Default)]
 pub struct SessionOutput {
     pub events: Vec<DeckEvent>,
     pub replies: Vec<String>,
     /// 実行の記録（#160）。出来事とは別に保存する。
     pub spans: Vec<TraceSpan>,
+    /// 利用枠の知らせ（#1223）。知らせない実行役は空。
+    pub limits: Vec<LimitSeen>,
 }
 
 /// Claude Code（`claude -p --input-format stream-json --output-format stream-json`）。

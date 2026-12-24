@@ -421,6 +421,7 @@ impl Service {
             }
             Err(error) => eprintln!("deck-service: 順番待ちを読めない: {error}"),
         }
+        self.free_room(runtime);
     }
 
     /// 渡していない発言のある送り先。
@@ -500,6 +501,14 @@ impl Service {
                 .session_of(target)
                 .is_some_and(|session| runtime.write_unknown(&session));
         if !ready {
+            return;
+        }
+        // 版の切り替えの知らせを添える発言は、枠が空くまで、プールの順番待ちに入れない（#1237）。
+        if let QueueTarget::Session(id) = target
+            && lock(&self.dot_workers).paused(id).is_some()
+            && !runtime.can_run_now(id)
+        {
+            self.want_room();
             return;
         }
         let delivery = self.delivery();

@@ -20,9 +20,9 @@ use crate::autonomy::{Decision, Rephrases};
 use crate::pause::{self, Interrupting, KillWatch, StoppedBy};
 use crate::trace::{LlmLine, ToolCall, Tracer, TurnEnd};
 use crate::{
-    AgentError, BackgroundTask, ImageInput, LaunchSpec, PauseKind, PauseStop, PauseView,
+    AgentError, BackgroundTask, ImageInput, LaunchSpec, LimitSeen, PauseKind, PauseStop, PauseView,
     PermissionDecision, RiskPolicy, RunningTool, StartFrom, TierAction, WorkAutonomy, Worktree,
-    classify_tool,
+    classify_tool, limit_signal,
 };
 
 /// 一覧に出す最後の発言の長さ（文字数）。
@@ -596,6 +596,19 @@ impl Machine {
         std::mem::take(&mut self.stops)
     }
 
+    /// 利用枠の知らせ（`rate_limit_event` か、失敗した `result` の文）なら渡す（#1223）。
+    fn note_limit(&self, value: &Value, turn: Option<TurnId>, now: Timestamp, out: &mut Output) {
+        if let Some(signal) = limit_signal(value, self.session.model.as_deref(), now) {
+            out.limits.push(LimitSeen {
+                session: self.session.id.clone(),
+                host: self.session.host.clone(),
+                model: self.session.model.clone(),
+                turn,
+                signal,
+            });
+        }
+    }
+
     /// 普通の終わりとすれ違った一時停止の中断が、裏のサブエージェントだけを止めていたら、知らせにする。
     /// ターンが終わってから決める。それより前だと、普通の一時停止と見分けられない。
     fn settle_kills(&mut self, now: Timestamp) {
@@ -709,6 +722,9 @@ impl Machine {
                 }
             }
             Some("result") => self.result(&value, now, &mut out),
+            Some("rate_limit_event") => {
+                self.note_limit(&value, self.current_turn(), now, &mut out);
+            }
             Some("control_response") => {
                 pause::received(&mut self.interrupting, &value);
                 if let Some(watch) = &mut self.kills {
@@ -1030,6 +1046,7 @@ impl Machine {
         let aborted = str_of(value, "subtype") == Some("error_during_execution")
             || str_of(value, "terminal_reason").is_some_and(|r| r.starts_with("aborted"));
         let (turn, told) = self.ended_turn(value);
+        self.note_limit(value, turn.clone(), now, out);
         let own_turn = turn.is_none();
         // 再開のすぐあとなどに来る、裏の作業の知らせだけの結果。ターンの終わりと数えない。
         let empty = match value["num_turns"].as_i64() {

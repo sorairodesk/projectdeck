@@ -280,7 +280,8 @@ impl Service {
         }
         let draining = self.draining();
         // 版の切り替えで止めた会話は、枠が空くまで起こさない。空いたら、続きの知らせと一緒に渡す（#1237）。
-        let later = draining || (lock(&self.dot_workers).asks(id) && !runtime.can_run_now(id));
+        let noted = lock(&self.dot_workers).paused(id).is_some();
+        let later = draining || (noted && !runtime.can_run_now(id));
         if !later && let Err(error) = self.revive_if_unknown(runtime, id, StartedBy::Bot) {
             // 起こし直しは停止ポートのフェンスを通る。止まったために断られたのなら、失敗ではない。
             return if self.bot_running() {

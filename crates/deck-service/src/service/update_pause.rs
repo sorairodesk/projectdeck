@@ -32,6 +32,10 @@ const WAKE_AT_ONCE: usize = 2;
 /// 渡してからこれだけ返事がなければ、届いたか分からないとする。前のプロセスが消えるのを待つ長さも同じ。
 const GIVE_UP_SECS: i64 = 10 * 60;
 
+/// 続きや発言がこれだけ続けて枠を待ったら、置き忘れの裏の作業を持つプロセスを止める。プールの順番待ち（#807）と
+/// 同じ長さ。続きはそこに入れない（上の説明）ので、ここで数える。
+const ROOM_WAIT_SECS: i64 = 5 * 60;
+
 /// ターンの外で裏の作業だけが動いていた会話を起こすのは、最後のターンからこれまで（2時間）。開発サーバーだけが
 /// 残る会話を、更新のたびに起こさないため。
 const BACKGROUND_ASK_SECS: i64 = 2 * 60 * 60;
@@ -45,6 +49,10 @@ pub(super) struct UpdatePause {
     marked: HashMap<SessionId, bool>,
     /// 起動のあと、止まった作業に続きを頼む回が、もう一度は回った。
     pub reported: bool,
+    /// 今の回に、枠がなくて渡せないものがあったか。
+    wants_room: bool,
+    /// 枠がなくて渡せないものが、続けて残っている始まり。
+    no_room_since: Option<Timestamp>,
 }
 
 /// 続きを頼もうとした結果。
@@ -171,7 +179,8 @@ impl Service {
             entry.ask = !stop.stopped_by_other;
             entry.open = stop.tools;
             let agents = &stop.agents;
-            entry.background = agents.iter().map(Task::stopped).collect();
+            let stopped = |task| Task::stopped(task, entry.boot);
+            entry.background = agents.iter().map(stopped).collect();
             self.keep_paused(runtime, entry, stop.stopped_by_other);
         }
         if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
@@ -189,6 +198,7 @@ impl Service {
                                 entry.asked = None;
                                 true
                             });
+                            self.drop_if_stopped(runtime, &done.session);
                         }
                         // すぐあとに、終わった記録が続く。
                         Some("process_exited") => {}
@@ -217,16 +227,24 @@ impl Service {
         }
     }
 
-    /// `turn` は、続きか知らせを渡したターンか。
+    /// `turn` は、続きか知らせを渡したターンか。プールの順番待ちに入った発言は、ターンの ID が後で決まる。起こした
+    /// プロセスの最初の発言になるので、最初に見えた Deck の発言のターンをそれとみなす。
     fn is_answer(&self, id: &SessionId, turn: Option<&TurnId>) -> bool {
         let workers = lock(&self.dot_workers);
         let asked = workers.paused(id).and_then(|entry| entry.asked.as_ref());
-        turn.is_some() && asked.is_some_and(|asked| asked.turn.as_ref() == turn)
+        turn.is_some()
+            && asked.is_some_and(|asked| asked.turn.is_none() || asked.turn.as_ref() == turn)
+    }
+
+    /// 利用者か bot が、この会話を止めていれば、続きを頼まない（停止の強制の中断は、画面の「止める」を通らない）。
+    fn drop_if_stopped(&self, runtime: &dyn AgentRuntime, id: &SessionId) -> bool {
+        runtime.pause_view(id).is_some_and(|v| v.stopped_by_other)
+            && self.drop_continuation(runtime, id)
     }
 
     /// 止まった記録を足す。裏の作業の一覧は、今の様子に合わせる。
     fn keep_paused(&self, runtime: &dyn AgentRuntime, entry: Paused, stopped_by_other: bool) {
-        let id = entry.session.clone();
+        let (id, boot) = (entry.session.clone(), self.bot_boot_generation());
         let view = runtime.pause_view(&id);
         let gone = runtime.left_nothing(&id);
         {
@@ -234,7 +252,7 @@ impl Service {
             workers.add_paused(entry);
             workers.change_paused(&id, |entry| {
                 match &view {
-                    Some(view) => entry.refresh(&view.background),
+                    Some(view) => entry.refresh(&view.background, boot),
                     None => entry.process_gone(gone),
                 }
                 if stopped_by_other {
@@ -294,7 +312,10 @@ impl Service {
                 _ if lock(&self.dot_workers).paused(id).is_some() => {
                     lock(&self.dot_workers).change_paused(id, |entry| {
                         if known {
-                            entry.refresh(&view.background);
+                            entry.refresh(&view.background, boot);
+                        }
+                        if view.stopped_by_other {
+                            entry.stopped_by_other();
                         }
                         entry.ask || entry.worth_keeping()
                     });
@@ -340,6 +361,12 @@ impl Service {
                 || QueueTarget::Session(id.clone()),
                 QueueTarget::Coordinator,
             );
+            // 知らせは、もうこの発言に付いている。残すと二重に付く。
+            let noted = |entry: &Paused| entry.asked.is_some();
+            let noted = lock(&self.dot_workers).paused(id).is_some_and(noted);
+            if noted {
+                self.forget_paused(id);
+            }
             for (text, images) in &waiting.messages {
                 if !images.is_empty() {
                     eprintln!("deck-service: {id} への発言の画像は、順番待ちに残せない");
@@ -360,21 +387,16 @@ impl Service {
         let Some(entry) = lock(&self.dot_workers).paused(id).cloned() else {
             return;
         };
-        let started =
-            runtime.live_sessions().contains(id) || runtime.parked_sessions().contains(id);
         let remote = self.is_remote(id);
-        // 今の起動で起こす前なら、残っているとしても前の起動のもの。
-        let earlier =
-            !started && !remote && entry.unconfirmed() && self.earlier_run_ended(id, entry.boot);
+        let ended = |boot: &u64| !remote && self.earlier_run_ended(id, *boot);
+        let ended: Vec<u64> = entry.unconfirmed().into_iter().filter(ended).collect();
         let alive = runtime.pause_view(id).is_some();
         let gone = !remote && runtime.left_nothing(id);
         lock(&self.dot_workers).change_paused(id, |entry| {
             if !alive {
                 entry.process_gone(gone);
             }
-            if earlier {
-                entry.confirm_stopped();
-            }
+            ended.iter().for_each(|boot| entry.confirm_stopped(*boot));
             true
         });
     }
@@ -410,27 +432,45 @@ impl Service {
             .paused(id)
             .map_or_else(|| text.to_string(), |entry| entry.attach(text));
         let sent = send(&text);
-        self.note_sent(id, &sent);
-        sent
-    }
-
-    /// 知らせを渡した結果を覚える。
-    fn note_sent(&self, id: &SessionId, sent: &Result<SendOutcome, AgentError>) {
-        match sent {
-            Ok(outcome) => {
-                let asked = Asked {
-                    turn: outcome.turn_id.clone(),
-                    at: self.clock.now(),
-                };
-                lock(&self.dot_workers).change_paused(id, |entry| {
-                    entry.asked = Some(asked);
-                    entry.blocked = None;
-                    true
-                });
-            }
+        match &sent {
+            Ok(outcome) => self.note_sent(id, outcome),
             // その実行には二度と書けないので、残すと永久に待つ。
             Err(AgentError::DeliveryUnknown) => self.forget_paused(id),
             Err(_) => {}
+        }
+        sent
+    }
+
+    /// 知らせを渡したことを覚える。
+    fn note_sent(&self, id: &SessionId, outcome: &SendOutcome) {
+        let asked = Asked {
+            turn: outcome.turn_id.clone(),
+            at: self.clock.now(),
+        };
+        lock(&self.dot_workers).change_paused(id, |entry| {
+            entry.asked = Some(asked);
+            entry.blocked = None;
+            true
+        });
+    }
+
+    /// 今の回に、枠がなくて渡せないものがあった。
+    pub(super) fn want_room(&self) {
+        lock(&self.update_pause).wants_room = true;
+    }
+
+    /// 枠待ちが長く続いていれば、置き忘れの裏の作業を持つプロセスを1つ止める。渡す回の終わりに呼ぶ。
+    pub(super) fn free_room(&self, runtime: &mut dyn AgentRuntime) {
+        let now = self.clock.now();
+        let since = {
+            let mut pause = lock(&self.update_pause);
+            let wanted = std::mem::take(&mut pause.wants_room);
+            pause.no_room_since = wanted.then(|| pause.no_room_since.unwrap_or(now));
+            pause.no_room_since
+        };
+        let long = since.is_some_and(|since| since.secs_until(now) >= ROOM_WAIT_SECS);
+        if long && runtime.stop_leftover() {
+            self.pump_locked(runtime);
         }
     }
 
@@ -589,6 +629,9 @@ impl Service {
             self.record_restart_handling(id, RestartAction::Left, reason::WORK_FINISHED);
             return Outcome::Done;
         }
+        if self.drop_if_stopped(runtime, id) {
+            return Outcome::Done;
+        }
         if runtime.write_unknown(id) {
             self.tell_resume(
                 id,
@@ -647,7 +690,11 @@ impl Service {
             return Outcome::Later(Some(Blocked::Busy));
         }
         let wakes = runtime.pause_view(id).is_none();
-        if !runtime.can_run_now(id) || (wakes && *woken >= WAKE_AT_ONCE) {
+        if !runtime.can_run_now(id) {
+            self.want_room();
+            return Outcome::Later(None);
+        }
+        if wakes && *woken >= WAKE_AT_ONCE {
             return Outcome::Later(None);
         }
         *woken += usize::from(wakes);
@@ -663,13 +710,21 @@ impl Service {
                 false => Outcome::Failed(error.message),
             };
         }
+        // 起こす間に枠が埋まった。プールの順番待ちには入れない。
+        if !runtime.can_run_now(id) {
+            return Outcome::Later(None);
+        }
         let outcome = match next {
             Some(next) => {
                 self.hand_with_continuation(runtime, id, next);
                 // 渡せなければ、発言は順番待ちに、続きは記録に残っている。
-                match self.awaits_continuation(id) {
-                    true => Outcome::Later(None),
-                    false => Outcome::Asked,
+                let asked = |entry: &Paused| entry.asked.is_some();
+                let asked = lock(&self.dot_workers).paused(id).map(asked);
+                match asked {
+                    Some(true) => Outcome::Asked,
+                    Some(false) => Outcome::Later(None),
+                    // 届いたか分からない。順番待ちの側が、そのことを残している。
+                    None => Outcome::Done,
                 }
             }
             None => self.ask_to_continue(runtime, id, by_bot, &gate),
@@ -710,20 +765,17 @@ impl Service {
         } else {
             runtime.send(id, &text)
         };
-        self.note_sent_only(id, &sent);
+        if let Ok(outcome) = &sent {
+            self.note_sent(id, outcome);
+        }
         self.pump_locked(runtime);
         match sent {
             Ok(_) => Outcome::Asked,
             Err(AgentError::Fenced) => Outcome::Later(Some(Blocked::Held)),
             Err(AgentError::DeliveryUnknown) => Outcome::Unconfirmed,
+            // 起こした直後に終わった。終わった記録が来て、回数を数える。
+            Err(AgentError::Exited { .. } | AgentError::NotOwned(_)) => Outcome::Later(None),
             Err(error) => Outcome::Failed(agent_error(error).message),
-        }
-    }
-
-    /// [`Self::note_sent`] の、届いたか分からないときの後始末を呼ぶ側に任せる形。
-    fn note_sent_only(&self, id: &SessionId, sent: &Result<SendOutcome, AgentError>) {
-        if sent.is_ok() {
-            self.note_sent(id, sent);
         }
     }
 

@@ -188,6 +188,8 @@ pub struct FakeAgentRuntime {
     pub pending_events: VecDeque<DeckEvent>,
     /// `drain_spans` で返す実行の記録。
     pub pending_spans: Vec<deck_api::TraceSpan>,
+    /// `drain_limits` で返す利用枠の知らせ。
+    pub pending_limits: Vec<crate::LimitSeen>,
     pub owned: Vec<SessionId>,
     started: u32,
     turns: u32,
@@ -367,6 +369,10 @@ impl AgentRuntime for FakeAgentRuntime {
 
     fn drain_spans(&mut self) -> Vec<deck_api::TraceSpan> {
         std::mem::take(&mut self.pending_spans)
+    }
+
+    fn drain_limits(&mut self) -> Vec<crate::LimitSeen> {
+        std::mem::take(&mut self.pending_limits)
     }
 
     fn live_sessions(&self) -> Vec<SessionId> {

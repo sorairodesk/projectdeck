@@ -289,14 +289,20 @@ impl<R: AgentRuntime> ProcessPool<R> {
     }
 
     /// `waiting` が [`LEFTOVER_WAIT_SECS`] 秒待っても場所が空かないとき、置き忘れの裏の作業を持つプロセスを
-    /// 1つ止める。最後のターンから [`LEFTOVER_SECS`] 秒を過ぎたものだけを、古い順に選ぶ。裏の作業が失われた
-    /// ことが分かるよう、その会話は「中断」にして見せる。止めたら `true`。
-    fn stop_leftover(&mut self, waiting: &SessionId) -> bool {
+    /// 1つ止める。止めたら `true`。
+    fn stop_leftover_for(&mut self, waiting: &SessionId) -> bool {
         let now = (self.clock)();
         let waited = self.sessions.get(waiting).is_some_and(|tracked| {
             matches!(tracked.slot, Slot::Queued { since, .. }
                 if since.secs_until(now) >= LEFTOVER_WAIT_SECS)
         });
+        waited && self.stop_oldest_leftover()
+    }
+
+    /// 置き忘れの裏の作業を持つプロセスのうち、最後のターンから [`LEFTOVER_SECS`] 秒を過ぎた、いちばん古いものを
+    /// 止める。裏の作業が失われたことが分かるよう、その会話は「中断」にして見せる。
+    fn stop_oldest_leftover(&mut self) -> bool {
+        let now = (self.clock)();
         let oldest = self
             .sessions
             .iter()
@@ -307,11 +313,11 @@ impl<R: AgentRuntime> ProcessPool<R> {
             })
             .min_by_key(|(id, tracked)| (tracked.last_activity.unix_secs(), &id.0))
             .map(|(id, _)| id.clone());
-        let Some(id) = oldest.filter(|_| waited) else {
+        let Some(id) = oldest else {
             return false;
         };
         eprintln!(
-            "deck-agent: 上限に届いて {waiting} が待っているので、裏の作業が残ったままの {id} を止める"
+            "deck-agent: 上限に届いて待っているものがあるので、裏の作業が残ったままの {id} を止める"
         );
         self.stop(&id);
         self.announce(&id, SessionState::Interrupted);
@@ -545,7 +551,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
             let Some(_permit) = needs.acquire(permits.as_ref()) else {
                 continue;
             };
-            if !self.make_room() && !(self.stop_leftover(&id) && self.make_room()) {
+            if !self.make_room() && !(self.stop_leftover_for(&id) && self.make_room()) {
                 break;
             }
             let messages = match self.sessions.get_mut(&id).map(|tracked| &mut tracked.slot) {
@@ -949,6 +955,10 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         self.inner.drain_spans()
     }
 
+    fn drain_limits(&mut self) -> Vec<crate::LimitSeen> {
+        self.inner.drain_limits()
+    }
+
     /// 動いているセッションと、順番を待っているセッション。
     fn live_sessions(&self) -> Vec<SessionId> {
         let mut live = self.inner.live_sessions();
@@ -997,6 +1007,14 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             .filter(|(_, tracked)| matches!(tracked.slot, Slot::Stopped))
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    fn stop_leftover(&mut self) -> bool {
+        self.limits
+            .max_live_processes
+            .is_some_and(|max| self.running() >= max as usize)
+            && self.longest_idle().is_none()
+            && self.stop_oldest_leftover()
     }
 
     fn can_run_now(&self, session: &SessionId) -> bool {
@@ -1420,7 +1438,7 @@ mod tests {
         time.fetch_add(LEFTOVER_SECS * 2, std::sync::atomic::Ordering::SeqCst);
         pool.drain_events();
         assert!(!pool.park(&id));
-        assert!(!pool.stop_leftover(&waiting));
+        assert!(!pool.stop_leftover_for(&waiting));
         assert_eq!(pool.inner.live_sessions(), [id]);
         assert_eq!(states(&pool, &waiting), SessionState::Queued);
         drop(stuck);

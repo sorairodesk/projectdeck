@@ -239,8 +239,23 @@ struct InterruptedFile {
     idle: Vec<SessionId>,
     /// 版の切り替えで止めた作業（#1237）。続きを頼むものは、この欄を知らない前の版でも読めるように、上の2つにも
     /// 書く（ターンの外だったものは `idle`、ほかは `sessions`）。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "readable"
+    )]
     paused: Vec<Paused>,
+}
+
+/// 読めるものだけを読む。後の版が足した値が1つあるだけで、`sessions` まで読めなくなるのを防ぐ。
+fn readable<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<Paused>, D::Error> {
+    let all = Vec::<serde_json::Value>::deserialize(from)?;
+    let read = |value| {
+        serde_json::from_value(value)
+            .inspect_err(|error| eprintln!("deck-service: 止めた作業の記録を1件読めない: {error}"))
+            .ok()
+    };
+    Ok(all.into_iter().filter_map(read).collect())
 }
 
 /// 止まった作業セッション。

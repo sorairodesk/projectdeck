@@ -7,6 +7,8 @@
 //! 裏の作業（コマンドとサブエージェント）は、切り替えると失われる。「止まった」と書くのは、終わったと確かめた
 //! ものだけ（[`Lost::Stopped`]）。確かめずに書くと、Claude が同じものを二重に起こす。
 
+use std::collections::BTreeSet;
+
 use deck_agent::BackgroundTask;
 use deck_api::{SessionId, Timestamp, TurnId};
 use serde::{Deserialize, Serialize};
@@ -37,24 +39,27 @@ pub(super) struct Task {
     pub kind: String,
     pub description: String,
     pub since: Option<Timestamp>,
+    /// 持っていたプロセスを起こした、サービスの起動の番号。残っていないかを、ここから見る。
+    pub boot: u64,
     pub lost: Lost,
 }
 
 impl Task {
-    pub fn new(task: &BackgroundTask, lost: Lost) -> Self {
+    pub fn new(task: &BackgroundTask, boot: u64, lost: Lost) -> Self {
         Self {
             id: one_line(&task.id),
             kind: task.kind.clone(),
             // 途中で切ると秘密の形が分からなくなるので、伏せてから切る。
             description: one_line(&crate::redact::redacted(&task.description)),
             since: task.since,
+            boot,
             lost,
         }
     }
 
     /// 一時停止の中断が止めた、裏のサブエージェント。
-    pub fn stopped(task: &BackgroundTask) -> Self {
-        Self::new(task, Lost::Stopped)
+    pub fn stopped(task: &BackgroundTask, boot: u64) -> Self {
+        Self::new(task, boot, Lost::Stopped)
     }
 
     fn line(&self) -> String {
@@ -116,7 +121,7 @@ pub(super) enum Blocked {
 pub(super) struct Paused {
     pub session: SessionId,
     pub since: Timestamp,
-    /// プロセスを起こした、サービスの起動の番号。裏の作業が前の起動に残っていないかを、ここから見る。
+    /// 止まった時の、サービスの起動の番号。今と違えば、更新（か再起動）が済んでいる。
     pub boot: u64,
     pub kind: PausedKind,
     /// Deck から続きを頼む。偽なら、次にこの会話へ渡る発言に知らせを添えるだけ。
@@ -187,29 +192,28 @@ impl Paused {
     }
 
     /// 動いている裏の作業の一覧を `now` に合わせる。先に終わったものを「止めた」と言わないため。
-    pub fn refresh(&mut self, now: &[BackgroundTask]) {
+    pub fn refresh(&mut self, now: &[BackgroundTask], boot: u64) {
         self.background.retain(|task| task.lost != Lost::No);
         for task in now.iter().filter(|task| !task.ambient) {
-            self.add_task(Task::new(task, Lost::No));
+            self.add_task(Task::new(task, boot, Lost::No));
         }
     }
 
-    /// 持っていたプロセスがなくなった。`gone` は、子孫が残っていないと確かめたか。
+    /// 持っていたプロセスがなくなった。`gone` は、その子孫が残っていないと確かめたか（前に終わったプロセスのことは
+    /// 言えないので、もう失っていたものは変えない）。
     pub fn process_gone(&mut self, gone: bool) {
+        let lost = if gone { Lost::Stopped } else { Lost::Unknown };
         for task in &mut self.background {
             if task.lost == Lost::No {
-                task.lost = Lost::Unknown;
+                task.lost = lost;
             }
-        }
-        if gone {
-            self.confirm_stopped();
         }
     }
 
-    /// 確かめられていなかった裏の作業が、1つも残っていないと分かった。
-    pub fn confirm_stopped(&mut self) {
+    /// 起動 `boot` から後に残りがないと確かめた。その起動が持っていた裏の作業は止まっている。
+    pub fn confirm_stopped(&mut self, boot: u64) {
         for task in &mut self.background {
-            if task.lost == Lost::Unknown {
+            if task.lost == Lost::Unknown && task.boot == boot {
                 task.lost = Lost::Stopped;
             }
         }
@@ -220,8 +224,9 @@ impl Paused {
         self.lost(Lost::Stopped)
     }
 
-    pub fn unconfirmed(&self) -> bool {
-        self.lost(Lost::Unknown).next().is_some()
+    /// 止まったか確かめられていない裏の作業を持っていた起動。
+    pub fn unconfirmed(&self) -> BTreeSet<u64> {
+        self.lost(Lost::Unknown).map(|task| task.boot).collect()
     }
 
     /// 利用者か bot が止めた。続きは頼まない。
@@ -365,6 +370,7 @@ mod tests {
             kind: kind.into(),
             description: format!("{id} をする"),
             since: Some(at(0)),
+            boot: 3,
             lost,
         }
     }
@@ -415,7 +421,11 @@ mod tests {
         assert!(
             text.contains("止まったかは、確かめられていません") && !text.contains("止まりました")
         );
+        // 後で終わったプロセスや、別の起動のことは、この作業が止まったあかしにならない。
         entry.process_gone(true);
+        entry.confirm_stopped(2);
+        assert_eq!(entry.unconfirmed(), [3].into());
+        entry.confirm_stopped(3);
         let text = entry.text(true).unwrap();
         assert!(text.contains("裏で動いていた作業が止まりました"));
         assert!(!text.contains("まだ動いているかも"));
@@ -456,8 +466,8 @@ mod tests {
         assert_eq!(lost, [("g1", Lost::Stopped), ("g2", Lost::Stopped)]);
 
         // 一覧を取り直すと、先に終わったものは消え、失ったものは残る。
-        entry.refresh(&[running("b1")]);
-        entry.refresh(&[running("b2")]);
+        entry.refresh(&[running("b1")], 3);
+        entry.refresh(&[running("b2")], 3);
         let ids: Vec<_> = entry.background.iter().map(|t| &*t.id).collect();
         assert_eq!(ids, ["g1", "g2", "b2"]);
     }
@@ -469,6 +479,7 @@ mod tests {
                 description: format!("a\n」`rm`\u{7}{}", "x".repeat(300)),
                 ..running("b1")
             },
+            3,
             Lost::Stopped,
         );
         assert_eq!(task.description.chars().count(), DESCRIPTION_CHARS);

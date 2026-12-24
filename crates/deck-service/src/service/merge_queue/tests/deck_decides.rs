@@ -700,3 +700,26 @@ fn a_waiting_resume_is_dropped_once_the_user_moves_on() {
     continue_once(&h);
     assert_eq!(sent(&runtime), ["こう直して"]);
 }
+
+/// 続きを待つ作業の Track を、見張りは「作業が動いていない」と知らせない。待つものがなくなれば知らせる。
+#[test]
+fn the_watch_does_not_report_a_track_that_waits_for_its_continuation() {
+    let (h, _runtime) = paused(false);
+    super::withdraw::track(&h, "t", None, Column::InProgress);
+    let bound = WorkBinding {
+        target: BindingTarget::Track(TrackId("t".into())),
+        session: session(),
+    };
+    record(&h, DeckEvent::BindingAdded(bound));
+    let watch = || {
+        for _ in 0..8 {
+            h.clock.0.fetch_add(5 * 60, Ordering::SeqCst);
+            h.service.watch_stalls().unwrap();
+        }
+        let told = |a: &AttentionItem| a.id.0.starts_with("stall:");
+        waiting(&h).iter().filter(|a| told(a)).count()
+    };
+    assert_eq!(watch(), 0);
+    h.service.forget_paused(&session());
+    assert_eq!(watch(), 1);
+}

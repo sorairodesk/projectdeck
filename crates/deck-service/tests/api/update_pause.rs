@@ -427,9 +427,9 @@ async fn work_continues_after_a_crash_right_after_the_pause() {
     }
 }
 
-/// 枠がなければ残し、空いたら頼む。頼み終えるまで、新しい作業を自動で始めない。
+/// 枠がなければ残し、空いたら頼む。
 #[tokio::test]
-async fn work_waits_for_room_before_new_tracks_start() {
+async fn work_waits_for_room() {
     let h = harness();
     let id = h.working("w").await;
     h.drain();
@@ -1257,4 +1257,170 @@ async fn work_parked_for_another_conversation_right_after_the_pause_continues() 
     h.round();
     h.round();
     assert_eq!(h.asked(&id).len(), 1);
+}
+
+/// 前の起動の裏の作業を確かめられないまま、今の起動のプロセスが空で終わっても、前の分まで「止まった」とは書かない。
+#[tokio::test]
+async fn an_empty_process_proves_nothing_about_an_earlier_boot() {
+    let house = House::new();
+    let id = {
+        let h = house.open_on(&host("boot-1", ExecMode::Ready, "deck-a.service", 10));
+        let id = h.working("w").await;
+        h.halt(stop(&id), &[command("b1")]);
+        id
+    };
+    {
+        let h = house.open_on(&host("boot-1", ExecMode::Ready, "deck-b.service", 20));
+        h.round();
+        assert_eq!(h.asked(&id).len(), 1);
+        h.see(&id, idle_with(&[command("b2")]));
+        h.halt(stop(&id), &[command("b2")]);
+        h.runtime.0.lock().unwrap().fake.emptied = vec![id.clone()];
+        h.service.shutdown();
+    }
+    let lost = |id: &str| {
+        let record = house.record();
+        let tasks = record["paused"][0]["background"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let task = tasks.iter().find(|t| t["id"] == id).unwrap().clone();
+        task["lost"].as_str().unwrap().to_string()
+    };
+    assert_eq!(
+        (lost("b1"), lost("b2")),
+        ("unknown".into(), "stopped".into())
+    );
+}
+
+/// 返事の前に、停止の強制の中断（画面の「止める」を通らない）で止められた続きは、もう頼まない。
+#[tokio::test]
+async fn a_continuation_cut_by_a_forced_stop_is_not_asked_again() {
+    let h = harness();
+    let id = h.working("w").await;
+    h.drain();
+    h.halt(stop(&id), &[]);
+    h.put_off();
+    let stopped = PauseView {
+        stopped_by_other: true,
+        ..idle_with(&[])
+    };
+    h.see(&id, stopped);
+    let turn = h.last_turn(&id);
+    h.emit(vec![finished(&id, Some(turn), Some("interrupted"))]);
+    h.owned_state(&id, SessionState::Interrupted, SessionRole::Work);
+    h.round();
+    h.round();
+    assert_eq!(h.asked(&id).len(), 1);
+    assert_eq!(h.shown(&id).await.paused_for_update, None);
+}
+
+/// 続きを頼まない記録だけの会話に、枠がないとき発言しても、知らせと1つになって届き、返事で記録が外れる。
+#[tokio::test]
+async fn a_note_waiting_for_room_is_delivered_once() {
+    let house = House::new();
+    let h = house.open();
+    let id = h.working("w").await;
+    h.drain();
+    let stopped = PauseStop {
+        stopped_by_other: true,
+        tools: vec!["Edit".into()],
+        ..stop(&id)
+    };
+    h.halt(stopped, &[]);
+    h.set_room(false);
+    h.put_off();
+    let path = format!("/v2/sessions/{id}/messages");
+    let sent: SendOutcome = read(h.post(&path, &say("再開して", "m")).await).await;
+    assert!(sent.queued);
+    h.round();
+    assert!(h.sent_to(&id).is_empty());
+    h.set_room(true);
+    h.round();
+    assert_eq!(h.sent_to(&id).len(), 1);
+    assert!(h.sent_to(&id)[0].contains("Edit 1件"));
+    h.reply(&id);
+    assert_eq!(house.record(), Value::Null);
+}
+
+/// 枠が置き忘れの裏の作業で埋まっていても、しばらく待ったら空けて、続きを頼む。
+#[tokio::test]
+async fn a_leftover_background_task_does_not_block_continuations_forever() {
+    let limits = PoolLimits {
+        max_live_processes: Some(1),
+        idle_stop_secs: None,
+    };
+    let h = harness_with_limits(
+        MemoryStore::default(),
+        None,
+        true,
+        Some(limits),
+        Devices::none(),
+        GhAccounts::default(),
+        DefaultModels::default(),
+    );
+    h.service.poll_works().unwrap();
+    let id = h.working("w").await;
+    let server = h.start(SessionRole::Work, "s").await.session.id;
+    h.drain();
+    h.halt(stop(&id), &[]);
+    h.service.pump_runtime();
+    // 枠を譲られた会話は、開発サーバーを残してターンを終える。
+    h.runtime.0.lock().unwrap().background = vec![server.clone()];
+    h.see(&server, idle_with(&[command("dev")]));
+    h.owned_state(&server, SessionState::Idle, SessionRole::Work);
+    h.put_off();
+    h.advance(29 * 60);
+    h.round();
+    assert!(h.asked(&id).is_empty(), "まだ使っているかもしれない");
+    h.advance(60);
+    h.round();
+    assert_eq!(h.asked(&id).len(), 1);
+    assert!(h.runtime.calls().contains(&RuntimeCall::Close(server)));
+}
+
+/// 裏のサブエージェントだけが動く会話（「作業中」に見える）は、続きを進める文でなく、失ったことの知らせを受ける。
+#[tokio::test]
+async fn work_with_only_background_agents_is_not_told_to_go_on() {
+    let house = House::new();
+    let id = {
+        let h = house.open();
+        let id = h.start(SessionRole::Work, "w").await.session.id;
+        h.see(&id, idle_with(&[agent("g1")]));
+        h.owned_state(&id, SessionState::Working, SessionRole::Work);
+        h.runtime.0.lock().unwrap().fake.emptied = vec![id.clone()];
+        h.service.shutdown();
+        id
+    };
+    let record = house.record();
+    assert_eq!(
+        (&record["idle"], &record["sessions"]),
+        (&json!([id]), &json!([]))
+    );
+    assert_eq!(record["paused"][0]["background"][0]["lost"], "stopped");
+    let h = house.open();
+    h.round();
+    assert!(h.asked(&id)[0].contains("裏で動いていた作業が止まりました"));
+}
+
+/// 後の版が足した値で1件読めなくても、ほかの記録は使う。
+#[tokio::test]
+async fn an_unreadable_entry_does_not_hide_the_others() {
+    let house = House::new();
+    let (lost, kept);
+    {
+        let h = house.open();
+        (lost, kept) = (h.working("a").await, h.working("b").await);
+        h.drain();
+        h.halt(stop(&lost), &[]);
+        h.halt(stop(&kept), &[]);
+        h.service.shutdown();
+    }
+    let mut record = house.record();
+    record["paused"][0]["kind"] = json!("later");
+    let path = house.0.path().join("coordinators/interrupted.json");
+    std::fs::write(path, record.to_string()).unwrap();
+    let h = house.open();
+    h.round();
+    assert_eq!(h.asked(&kept).len(), 1);
 }

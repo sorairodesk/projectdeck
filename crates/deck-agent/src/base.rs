@@ -413,6 +413,11 @@ pub trait AgentRuntime: Send {
     fn take_waiting(&mut self) -> Vec<crate::WaitingMessages> {
         Vec::new()
     }
+    /// 上限に届いて待っているものがあるとき、置き忘れの裏の作業を持つプロセスを1つ止める。止めたら `true`。上限を
+    /// 持たない実装は `false`。
+    fn stop_leftover(&mut self) -> bool {
+        false
+    }
     /// 最後に終わらせたプロセスの子孫が、裏の作業も含めて1つも残っていないと確かめたか（実行ごとの cgroup がある
     /// ときだけ言える。#1237）。動いているセッションでは `false`。
     fn left_nothing(&self, _session: &SessionId) -> bool {
@@ -423,6 +428,12 @@ pub trait AgentRuntime: Send {
     fn drain_events(&mut self) -> Vec<DeckEvent>;
     /// 前に呼んでから届いた実行の記録（スパン、#160）。出来事とは別に保存する。記録を作らない実装は空。
     fn drain_spans(&mut self) -> Vec<deck_api::TraceSpan> {
+        Vec::new()
+    }
+    /// 前に呼んでから届いた、Claude の利用枠の知らせ（#1223）。[`AgentRuntime::drain_events`] のあとに呼べば、
+    /// 取り出した出来事より前に届いた知らせがそろう。プロセスを終わらせたあとも、取り出すまで残る。知らせない
+    /// 実装は空。
+    fn drain_limits(&mut self) -> Vec<crate::LimitSeen> {
         Vec::new()
     }
     /// 子プロセスが動いているセッションと、起こす順番を待っているセッション（終わったものは含まない）。

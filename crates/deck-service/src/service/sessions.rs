@@ -930,7 +930,7 @@ impl Service {
             }
             // 版の切り替えで止めた会話に枠がなければ、プールの順番待ちに入れず、続きの知らせと一緒に渡せるまで
             // 保存先にためる（#1237）。
-            if lock(&self.dot_workers).asks(id) && !runtime.can_run_now(id) {
+            if lock(&self.dot_workers).paused(id).is_some() && !runtime.can_run_now(id) {
                 let target = deck_store::QueueTarget::Session(id.clone());
                 let outcome = self.enqueue_message(target, &text, &request.idempotency_key)?;
                 self.mark_attachments_sent(&prepared);
