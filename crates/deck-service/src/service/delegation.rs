@@ -117,6 +117,7 @@ impl Service {
                     .is_some_and(|settings| settings.of(id).is_some()),
             })
             .collect();
+        let waits = self.shown_waits(&state, only);
         // 記録を読めなくても、決まりは見せる。
         let (acts, acts_error) = match self.delegated_acts(&state, only) {
             Ok(acts) => (acts, None),
@@ -128,6 +129,8 @@ impl Service {
             overnight_until: self.overnight().active.map(|night| night.until),
             bot_paused: !self.bot_running(),
             projects,
+            waits_unpermitted: waits.iter().filter(|wait| wait.unpermitted).count(),
+            waits,
             acts,
             acts_error,
         })

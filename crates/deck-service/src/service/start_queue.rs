@@ -31,9 +31,10 @@ use std::path::{Path, PathBuf};
 
 use deck_agent::AgentRuntime;
 use deck_api::{
-    AgentSession, ApiError, AutoStarted, CardBadge, CardOrder, CardTone, Column, CoordinatorId,
-    DeckEvent, Effort, Rev, SessionId, SessionRole, SessionState, StartDrop, StartWait,
-    TimelineEntry, TimelineKind, Timestamp, Track, TrackCard, TrackId, WorkHostChoice, WorkRef,
+    ActBasis, AgentSession, ApiError, AutoStarted, CardBadge, CardOrder, CardTone, Column,
+    CoordinatorId, DeckEvent, Effort, Rev, SessionId, SessionRole, SessionState, StartDrop,
+    StartWait, TimelineEntry, TimelineKind, Timestamp, Track, TrackCard, TrackId, WorkHostChoice,
+    WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
@@ -80,7 +81,8 @@ const UNSENT_GAP_SECS: i64 = 120;
 /// 覚えておく、利用枠が切れて次のアカウントへ回した会話の数。
 const MOVED_KEPT: usize = 200;
 
-/// 頼みを、だれが許したか。待つ間に決まりが変わったときの当て直し（#236 の段2、#877 の6）に使う。
+/// 頼みを、だれが許したか。待つ間に決まりが変わったときの当て直し（`start_asks.rs`）で、[`Self::User`] のほかは今の決まりを
+/// 見る。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum AllowedBy {
@@ -340,6 +342,44 @@ impl StartQueue {
         let before = std::mem::replace(&mut waiting.unasked, unasked);
         self.save();
         before
+    }
+
+    /// 聞かずに受けた頼みを始める決まりが、`basis` に変わった。
+    pub(super) fn rebase_unasked(&mut self, track: &TrackId, basis: ActBasis) {
+        let unasked = self.get(track).and_then(|waiting| waiting.unasked.clone());
+        if let Some(unasked) = unasked {
+            self.set_unasked(track, Some(Unasked { basis, ..unasked }));
+        }
+    }
+
+    /// 待っている `track` の頼みの、Issue と指示と、利用者が1件ずつ許可したか。待っていないか、枠切れで止まった会話の
+    /// 続き（dot が頼み直していないもの）なら `None`。
+    pub(super) fn asked(&self, track: &TrackId) -> Option<(WorkRef, String, bool)> {
+        let waiting = self.get(track)?;
+        if waiting.moved_from.is_some() && !waiting.asked_again {
+            return None;
+        }
+        let DotWrite::StartSession { work, prompt, .. } = &waiting.write else {
+            return None;
+        };
+        let by_user = waiting.allowed == Some(AllowedBy::User);
+        Some((work.clone(), prompt.clone(), by_user))
+    }
+
+    /// 待っている `track` の頼みを、もう始めなくてよいか。
+    pub(super) fn is_over(&self, state: &StoredState, track: &TrackId) -> bool {
+        let waiting = self.get(track);
+        waiting.is_some_and(|waiting| no_longer_wanted(state, waiting).is_some())
+    }
+
+    /// 待っている `track` の頼みを、利用者が許可した。
+    pub(super) fn approve(&mut self, track: &TrackId) {
+        let mut waiting = self.file.waiting.iter_mut();
+        if let Some(waiting) = waiting.find(|w| &w.track == track) {
+            waiting.allowed = Some(AllowedBy::User);
+            waiting.unasked = None;
+            self.save();
+        }
     }
 
     /// 待っている、聞かずに受けた頼みの印。
@@ -644,7 +684,7 @@ fn continued(state: &StoredState, waiting: &Waiting) -> Option<SessionId> {
 
 /// 企画の動きに出すわけ。`git` や SSH の出力が入り得るので、秘密を伏せて、1行にして切る。途中で切ると秘密の
 /// 形が分からなくなるので、伏せるのが先。
-fn one_line(reason: &str) -> String {
+pub(super) fn one_line(reason: &str) -> String {
     let redacted = crate::redact::redacted(reason);
     let words: Vec<&str> = redacted.split_whitespace().collect();
     words.join(" ").chars().take(REASON_CHARS).collect()
@@ -677,7 +717,9 @@ fn wait_label(reason: StartWait, cap: Option<u32>) -> String {
         StartWait::Account => "企画の Claude アカウントを使えない（使えたら自動で開始）",
         StartWait::Usage => "Claude の利用枠の戻り待ち（戻ったら自動で開始）",
         StartWait::Budget => "予算の決まりで待っている（判断待ちで答えられる）",
-        StartWait::NotAdopted | StartWait::Before | StartWait::Lane | StartWait::Host => {
+        StartWait::Approval => "承認を待っています（判断待ちで答えられる）",
+        StartWait::NotAdopted => "Todo にすると自動で開始",
+        StartWait::Before | StartWait::Lane | StartWait::Host => {
             "ホストの空き待ち（空いたら自動で開始）"
         }
     };
@@ -701,6 +743,8 @@ pub(super) fn fill_cards(
         let wait = waits.wait(&card.track.id).filter(|_| queued || auto);
         let reason = match wait {
             Some(wait) if !wait.reason.preparing() => wait.reason,
+            Some(wait) if wait.reason == StartWait::Approval => wait.reason,
+            Some(wait) if queued && !auto && wait.reason == StartWait::NotAdopted => wait.reason,
             _ if queued => StartWait::Host,
             _ => continue,
         };
@@ -714,7 +758,8 @@ pub(super) fn fill_cards(
             .as_ref()
             .is_some_and(|b| b.tone == CardTone::Idle);
         // 自動の開始を待つ Track に「今始める」頼みが届いて並んでいれば、待っているのは前の Track ではない。
-        if !waits_now || reason == StartWait::Usage || (queued && auto) {
+        let over = matches!(reason, StartWait::Usage | StartWait::Approval);
+        if !waits_now || over || (queued && auto) {
             order.badge = Some(CardBadge {
                 label: wait_label(reason, wait.and_then(|wait| wait.cap)),
                 tone: CardTone::Idle,
@@ -973,6 +1018,15 @@ impl Service {
             self.tell_dropped(&state, &waiting, reason);
             return Ok(());
         }
+        // 待つ間に許しがなくなっていれば、始めずに聞く（`start_asks.rs`）。
+        let held = track_of(&state, id).and_then(|track| self.held_queued(&state, track));
+        if let Some(held) = &held {
+            if let Some(wait) = self.hold_unpermitted(held) {
+                round.wait(id, project, wait);
+                return Ok(());
+            }
+            self.rebase_held(held);
+        }
         // bot が停止しているか（1件ごとに時間がかかるので、途中で停止し得る）、リポジトリが保護中なら、解ける
         // まで飛ばす（#773）。
         if let Some(reason) = self.gate_wait(&work.repo) {
@@ -1067,6 +1121,9 @@ impl Service {
                     }
                 } else {
                     round.started += 1;
+                    if let Some(held) = &held {
+                        self.note_started_overnight(held);
+                    }
                 }
             }
             // 枠が戻ったら、Deck が止まった会話をそのまま続ける（`limit_resume.rs`）。
@@ -1259,7 +1316,7 @@ impl Service {
                     let wait = (track.id.clone(), track.project.clone(), StartWait::Lane);
                     self.note_waits(&state, vec![wait]);
                     // この頼みが、自動の開始の指示になった。
-                    lock(&self.start_waits).set_unasked(track, unasked);
+                    lock(&self.start_waits).set_asked(track, work, unasked);
                     // 採用していない作業でも、許可した指示のままなら、空いたら始める。
                     if allowed == Some(AllowedBy::User) {
                         self.mark_start(track, MarkedBy::UserApproved, Some(work));
@@ -1277,6 +1334,23 @@ impl Service {
             self.finish_limit_move(runtime, track, work, from, to);
         }
         Ok(())
+    }
+
+    /// 利用者が、`id` の順番待ちをやめると答えた。
+    pub(super) fn withdraw_waiting(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        state: &StoredState,
+        id: &TrackId,
+    ) {
+        let Some(waiting) = lock(&self.start_queue).remove(id) else {
+            return;
+        };
+        self.end_wait(state, id, StartDrop::Cancelled);
+        if let Some(from) = &waiting.moved_from {
+            self.give_up_limit_stop(runtime, from, true);
+        }
+        self.tell_dropped(state, &waiting, "利用者が待ちをやめた");
     }
 
     /// 待ちをやめたことを、企画の動き（全体の流れ）に1行出す。全文はログにある。`inner` を持たずに呼ぶ。
@@ -1326,7 +1400,7 @@ mod tests {
             moved_from: None,
             ended: None,
             asked_again: false,
-            allowed: None,
+            allowed: Some(AllowedBy::User),
             unasked: None,
             write: DotWrite::StartSession {
                 track: TrackId(track.into()),

@@ -1,0 +1,544 @@
+//! 待っている作業に今の決まりを当て直し、許しがなければ止めて1回だけ聞く（#236）。
+
+use serde_json::json;
+
+use crate::common::*;
+use crate::limit_resume::{start_issue, two_issues};
+use crate::start_queue::*;
+
+const PREFIX: &str = "start-wait:";
+
+fn pick(index: u32) -> AttentionAnswer {
+    AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![index],
+        edits: None,
+    })
+}
+
+/// 開いている「始めてよいですか」。
+async fn asks(h: &Harness) -> Vec<AttentionItem> {
+    let open = h.state().await.attention.into_iter();
+    open.filter(|item| item.id.0.starts_with(PREFIX)).collect()
+}
+
+async fn mode(h: &Harness, mode: ApprovalMode, k: &str) {
+    set_mode(h, DotWriteKind::StartSession, mode, k).await;
+}
+
+/// 10秒ごとの見回りを `times` 回。
+fn look(h: &Harness, times: usize) {
+    for _ in 0..times {
+        h.advance(10);
+        h.service.start_ready_tracks().unwrap();
+    }
+}
+
+async fn shown(h: &Harness) -> Delegation {
+    read(h.get(DELEGATION_PATH).await).await
+}
+
+async fn move_to(h: &Harness, issue: u32, column: Column, k: &str) {
+    let update = UpdateTrackRequest {
+        column: Some(column),
+        ..track_change(k)
+    };
+    let path = format!("/v2/tracks/{}", track_id(h, issue).await);
+    assert!(h.post(&path, &update).await.status().is_success());
+}
+
+/// 待つ所。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// ホストの空き。
+    Host,
+    /// 同じ区画の #1。
+    Lane,
+}
+
+/// #1 が動いていて、bot の頼んだ #2 が待っている Deck。
+struct Waits {
+    h: Harness,
+    app: Router,
+    first: String,
+    place: Place,
+}
+
+impl Waits {
+    async fn at(place: Place) -> Self {
+        let (h, app) = match place {
+            Place::Host => one_slot(None).await,
+            Place::Lane => {
+                let (h, app) = open_queue(devices()).await;
+                monitor(&h, ROOMY);
+                (h, app)
+            }
+        };
+        let waits = Self {
+            first: started_session(&Self::ask(&h, &app, place, 1).await),
+            h,
+            app,
+            place,
+        };
+        put_state(&waits.h, &waits.first, SessionState::Working);
+        let held = waits.ask_again().await;
+        assert_eq!(held["status"], "waiting", "{held}");
+        waits
+    }
+
+    async fn ask(h: &Harness, app: &Router, place: Place, issue: u32) -> serde_json::Value {
+        let mut args = json!({
+            "track": track_id(h, issue).await,
+            "prompt": format!("#{issue} を実装する"),
+        });
+        if place == Place::Lane {
+            args["lanes"] = json!(["tracks"]);
+        }
+        let (is_error, text) = tool(app, "project-p", "start_track_session", args).await;
+        assert!(!is_error, "{text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    async fn ask_again(&self) -> serde_json::Value {
+        Self::ask(&self.h, &self.app, self.place, 2).await
+    }
+
+    /// #1 が終わり、#2 の番が来る。
+    async fn free(&self) {
+        put_state(&self.h, &self.first, SessionState::Idle);
+        if self.place == Place::Lane {
+            move_to(&self.h, 1, Column::Done, "done-1").await;
+        }
+    }
+
+    fn started(&self) -> usize {
+        starts(&self.h, "#2 を実装する").len()
+    }
+
+    async fn only_ask(&self) -> AttentionItem {
+        let mut open = asks(&self.h).await;
+        assert_eq!(open.len(), 1, "{:?} {open:?}", self.place);
+        open.remove(0)
+    }
+
+    async fn answer(&self, given: AttentionAnswer, k: &str) -> Response {
+        let ask = self.only_ask().await;
+        answer(&self.h, &ask.id, given, k).await
+    }
+}
+
+/// 番が来る前でも1つだけ聞き、空いても始めない。「始めてよい」のあと、番が来た見回りで1回だけ始まる。
+#[tokio::test]
+async fn a_wait_without_permission_is_asked_once_and_starts_after_a_yes() {
+    for place in [Place::Host, Place::Lane] {
+        let waits = Waits::at(place).await;
+        let h = &waits.h;
+        look(h, 1);
+        assert!(asks(h).await.is_empty(), "許しがある間は聞かない");
+        let before = shown(h).await;
+        assert_eq!(before.waits_unpermitted, 0);
+        assert_eq!(before.waits[0].basis, Some(ActBasis::ProjectSetting));
+
+        mode(h, ApprovalMode::Manual, "manual").await;
+        look(h, 3);
+        let ask = waits.only_ask().await;
+        assert_eq!(ask.work, Some(work_ref(2)));
+        assert_eq!(ask.options.len(), 2);
+        assert!(ask.premise.unwrap().contains("#2 を実装する"));
+        let label = badge(h, 2).await.unwrap();
+        assert!(label.contains("承認を待っています"), "{place:?} {label}");
+        let now = shown(h).await;
+        assert_eq!(now.waits_unpermitted, 1);
+        let [wait] = now.waits.as_slice() else {
+            panic!("{now:?}");
+        };
+        assert_eq!((wait.basis, wait.reason), (None, Some(StartWait::Approval)));
+        assert_eq!(wait.ask.as_ref(), Some(&ask.id));
+        assert_eq!(wait.issue, "o/r#2");
+
+        for (given, k) in [
+            (
+                AttentionAnswer::Text(TextAnswer {
+                    text: "はい".into(),
+                }),
+                "text",
+            ),
+            (
+                AttentionAnswer::Dismiss(DismissAnswer { reason: None }),
+                "dismiss",
+            ),
+        ] {
+            assert!(waits.answer(given, k).await.status().is_client_error());
+        }
+        assert!(waits.answer(pick(0), "yes").await.status().is_success());
+        look(h, 2);
+        assert_eq!(waits.started(), 0, "空くまで始めない");
+        assert_eq!(shown(h).await.waits[0].basis, Some(ActBasis::UserApproved));
+        assert!(!badge(h, 2).await.unwrap().contains("承認"));
+        waits.free().await;
+        look(h, 3);
+        assert_eq!(waits.started(), 1, "{place:?}");
+        assert!(asks(h).await.is_empty());
+        assert!(shown(h).await.waits.is_empty());
+    }
+}
+
+/// 企画の判断待ちが多くて新しい作業を止めていても、聞くのは止めない。
+#[tokio::test]
+async fn a_project_held_by_its_questions_is_still_asked() {
+    let waits = Waits::at(Place::Host).await;
+    let h = &waits.h;
+    let many = (0..30).map(|n| {
+        let mut item = attention(&format!("q{n}"), AttentionKind::Decision);
+        item.work = Some(work_ref(1));
+        DeckEvent::AttentionOpened(item)
+    });
+    h.emit(many.collect());
+    look(h, 1);
+    let reason = shown(h).await.waits[0].reason;
+    assert_eq!(reason, Some(StartWait::Attention));
+    mode(h, ApprovalMode::Manual, "manual").await;
+    waits.free().await;
+    look(h, 3);
+    waits.only_ask().await;
+    assert_eq!(waits.started(), 0);
+}
+
+/// 答えがなければ、空いても始まらない。許しが戻れば Deck が閉じ、また切れたら聞き直す。
+#[tokio::test]
+async fn the_ask_follows_the_permission() {
+    for place in [Place::Host, Place::Lane] {
+        let waits = Waits::at(place).await;
+        let h = &waits.h;
+        mode(h, ApprovalMode::Manual, "manual").await;
+        waits.free().await;
+        look(h, 3);
+        assert_eq!(waits.started(), 0);
+        let first = waits.only_ask().await.id;
+
+        crate::bot_control::pause(&h.service);
+        mode(h, ApprovalMode::Auto, "auto-2").await;
+        look(h, 2);
+        assert_eq!(waits.started(), 0, "bot の停止中は始めない");
+        assert_eq!(waits.only_ask().await.id, first, "停止中は閉じない");
+        crate::bot_control::carry_on(&h.service);
+        mode(h, ApprovalMode::Manual, "manual-2").await;
+        look(h, 1);
+        assert_eq!(waits.only_ask().await.id, first);
+
+        if place == Place::Host {
+            put_state(h, &waits.first, SessionState::Working);
+        }
+        mode(h, ApprovalMode::Auto, "auto-3").await;
+        look(h, 1);
+        if place == Place::Host {
+            assert!(asks(h).await.is_empty());
+            mode(h, ApprovalMode::Manual, "manual-3").await;
+            look(h, 2);
+            assert_ne!(waits.only_ask().await.id, first, "もう一度1つだけ聞く");
+            mode(h, ApprovalMode::Auto, "auto-4").await;
+            put_state(h, &waits.first, SessionState::Idle);
+            look(h, 2);
+        }
+        assert_eq!(waits.started(), 1, "{place:?}");
+        assert!(asks(h).await.is_empty());
+    }
+}
+
+/// 「待ちをやめる」で、待ちと、Deck が足した前の Track が外れる。二度と聞かず、始まらず、bot に伝わる。
+#[tokio::test]
+async fn a_no_ends_the_wait() {
+    for place in [Place::Host, Place::Lane] {
+        let waits = Waits::at(place).await;
+        let h = &waits.h;
+        if place == Place::Lane {
+            assert_eq!(card_of(&h.state().await, 2).track.after.len(), 1);
+        }
+        mode(h, ApprovalMode::Manual, "manual").await;
+        look(h, 1);
+        assert!(waits.answer(pick(1), "no").await.status().is_success());
+        let track = card_of(&h.state().await, 2).track;
+        assert!(
+            track.after.is_empty() && track.auto_start.is_none(),
+            "{track:?}"
+        );
+        let label = badge(h, 2).await.unwrap_or_default();
+        assert!(!label.contains("承認"), "{label}");
+        waits.free().await;
+        look(h, 3);
+        assert_eq!(waits.started(), 0);
+        assert!(asks(h).await.is_empty());
+        assert!(shown(h).await.waits.is_empty());
+        let told = format!("{:?}", h.runtime.calls());
+        assert!(told.contains("始めるのをやめました"), "{place:?} {told}");
+
+        mode(h, ApprovalMode::Auto, "auto-2").await;
+        assert_eq!(waits.ask_again().await["status"], "done", "頼み直せる");
+    }
+}
+
+/// 利用者が決めた待ちは、企画の設定が「手動」でも聞かない。指示を bot が書き換えたら聞く。
+#[tokio::test]
+async fn what_the_user_decided_is_not_asked_again() {
+    // 1件ずつ許可したもの。
+    for place in [Place::Host, Place::Lane] {
+        let waits = Waits::at(place).await;
+        let h = &waits.h;
+        mode(h, ApprovalMode::Manual, "manual").await;
+        let asked = waits.ask_again().await;
+        assert_eq!(asked["status"], "awaiting_approval", "{asked}");
+        let id = AttentionId(asked["attention"].as_str().unwrap().into());
+        assert!(answer(h, &id, allow(), "allow").await.status().is_success());
+        look(h, 2);
+        assert!(asks(h).await.is_empty(), "{place:?}");
+        assert_eq!(waits.started(), 0);
+        waits.free().await;
+        look(h, 2);
+        assert_eq!(waits.started(), 1, "{place:?}");
+    }
+    // 画面で付けた自動の開始。
+    let (h, app) = one_slot(None).await;
+    mode(&h, ApprovalMode::Manual, "manual").await;
+    let after = SetTrackAfterRequest {
+        after: vec![TrackId(track_id(&h, 1).await)],
+        auto_start: true,
+        prompt: Some("利用者の指示".into()),
+        idempotency_key: key("by-user"),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(&h, 2).await);
+    let _: Track = read(h.post(&path, &after).await).await;
+    look(&h, 2);
+    assert!(asks(&h).await.is_empty());
+    assert_eq!(shown(&h).await.waits[0].basis, Some(ActBasis::UserSet));
+    let mut track = card_of(&h.state().await, 2).track;
+    track.auto_start.as_mut().unwrap().prompt = Some("別の指示".into());
+    h.emit(vec![DeckEvent::TrackUpdated(track.clone())]);
+    look(&h, 2);
+    assert_eq!(asks(&h).await.len(), 1);
+    track.auto_start.as_mut().unwrap().prompt = Some("利用者の指示".into());
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
+    move_to(&h, 1, Column::Done, "done-1").await;
+    look(&h, 2);
+    assert_eq!(starts(&h, "利用者の指示").len(), 1);
+    assert!(asks(&h).await.is_empty());
+    drop(app);
+}
+
+/// 利用者の自動の開始が待つ間に、bot の「今始める」が先に始まっても、残った自動の開始は利用者のもの。聞かずに届く。
+#[tokio::test]
+async fn the_users_wait_stays_the_users_after_the_bot_started_first() {
+    let (h, app) = open_queue(devices()).await;
+    monitor(&h, ROOMY);
+    let after = SetTrackAfterRequest {
+        after: vec![TrackId(track_id(&h, 1).await)],
+        auto_start: true,
+        prompt: Some("利用者の指示".into()),
+        idempotency_key: key("by-user"),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(&h, 2).await);
+    let _: Track = read(h.post(&path, &after).await).await;
+    let begun = started_session(&start(&h, &app, 2).await);
+    mode(&h, ApprovalMode::Manual, "manual").await;
+    look(&h, 2);
+    assert!(asks(&h).await.is_empty());
+    assert_eq!(shown(&h).await.waits[0].basis, Some(ActBasis::UserSet));
+    put_state(&h, &begun, SessionState::Idle);
+    move_to(&h, 1, Column::Done, "done-1").await;
+    look(&h, 2);
+    let begun = SessionId(begun);
+    assert_eq!(crate::limit_move::sent_to(&h, &begun, "利用者の指示"), 1);
+}
+
+/// 採用していない待ちは聞かず、始めない。Todo に戻すと聞く。
+#[tokio::test]
+async fn a_wait_out_of_the_adopted_columns_is_not_asked() {
+    let waits = Waits::at(Place::Lane).await;
+    let h = &waits.h;
+    mode(h, ApprovalMode::Manual, "manual").await;
+    look(h, 1);
+    let first = waits.only_ask().await.id;
+    move_to(h, 2, Column::Idea, "idea").await;
+    waits.free().await;
+    look(h, 2);
+    assert!(asks(h).await.is_empty());
+    assert_eq!(shown(h).await.waits_unpermitted, 0);
+    move_to(h, 2, Column::Todo, "todo").await;
+    look(h, 2);
+    assert_ne!(waits.only_ask().await.id, first);
+    assert_eq!(waits.started(), 0);
+}
+
+/// 昼に聞いて答えのないものは、夜の許しで始まり、朝のまとめに載る。夜の間は、新しく聞かない。
+#[tokio::test]
+async fn at_night_the_wait_goes_on_and_is_listed_in_the_morning() {
+    for (place, asked_before) in [
+        (Place::Host, true),
+        (Place::Host, false),
+        (Place::Lane, true),
+        (Place::Lane, false),
+    ] {
+        let waits = Waits::at(place).await;
+        let h = &waits.h;
+        mode(h, ApprovalMode::Manual, "manual").await;
+        if asked_before {
+            look(h, 1);
+        }
+        crate::overnight::night_until(h, T0 + 3_600);
+        look(h, 2);
+        assert_eq!(asks(h).await.len(), usize::from(asked_before));
+        assert_eq!(shown(h).await.waits[0].basis, Some(ActBasis::Overnight));
+        waits.free().await;
+        look(h, 2);
+        assert_eq!(waits.started(), 1, "{place:?} {asked_before}");
+        assert!(asks(h).await.is_empty());
+        let act = &shown(h).await.acts[0];
+        assert_eq!(
+            (act.state, act.basis),
+            (ActState::Started, ActBasis::Overnight)
+        );
+        h.advance(3_600);
+        let summary: OvernightSummary = read(h.get("/v2/overnight/summary").await).await;
+        let decided: Vec<_> = summary.decided.iter().map(|d| d.id.0.as_str()).collect();
+        assert_eq!(decided.len(), usize::from(asked_before), "{decided:?}");
+        assert!(decided.iter().all(|id| id.starts_with(PREFIX)));
+        assert!(summary.undo.len() == decided.len());
+    }
+    // 夜が先に終わったら、1つだけ聞く。
+    let waits = Waits::at(Place::Lane).await;
+    mode(&waits.h, ApprovalMode::Manual, "manual").await;
+    crate::overnight::night_until(&waits.h, T0 + 60);
+    look(&waits.h, 1);
+    waits.h.advance(120);
+    waits.h.service.overnight_tick();
+    look(&waits.h, 3);
+    waits.only_ask().await;
+}
+
+/// 聞いている間に、利用者が画面からその作業を始めたら、閉じて二度と聞かず、もう1つは始めない。
+#[tokio::test]
+async fn work_the_user_started_meanwhile_is_not_asked() {
+    for place in [Place::Host, Place::Lane] {
+        let waits = Waits::at(place).await;
+        let h = &waits.h;
+        mode(h, ApprovalMode::Manual, "manual").await;
+        look(h, 1);
+        waits.only_ask().await;
+        let request = StartSessionRequest {
+            target: BindingTarget::Work(work_ref(2)),
+            ..start_request(SessionRole::Work, "by-hand")
+        };
+        if place == Place::Host {
+            put_state(h, &waits.first, SessionState::Idle);
+        }
+        let begun = h.post("/v2/sessions", &request).await;
+        assert!(begun.status().is_success(), "{begun:?}");
+        look(h, 2);
+        assert!(asks(h).await.is_empty(), "{place:?}");
+        waits.free().await;
+        look(h, 2);
+        assert_eq!(waits.started(), 0, "{place:?}");
+        assert!(shown(h).await.waits.is_empty());
+    }
+}
+
+/// 区画を待った作業も、頼まれた Issue で始まる（Track の最初の Issue ではなく）。
+#[tokio::test]
+async fn the_issue_that_was_asked_for_is_the_one_that_starts() {
+    let (h, app) = open_queue(devices()).await;
+    monitor(&h, ROOMY);
+    let track = two_issues(&h).await;
+    let holder = Waits::ask(&h, &app, Place::Lane, 2).await;
+    put_state(&h, &started_session(&holder), SessionState::Working);
+    let mut own = card_of(&h.state().await, 1).track;
+    own.lanes = vec!["tracks".into()];
+    h.emit(vec![DeckEvent::TrackUpdated(own)]);
+    let held = start_issue(&app, &track, 3, "opus").await;
+    assert_eq!(held["status"], "waiting", "{held}");
+    assert_eq!(shown(&h).await.waits[0].issue, "o/r#3");
+    move_to(&h, 2, Column::Done, "done-2").await;
+    look(&h, 2);
+    let state = h.state().await;
+    let launched = starts(&h, "#3 を実装する");
+    assert_eq!(launched.len(), 1);
+    let bound = |b: &&WorkBinding| b.target == BindingTarget::Work(work_ref(3));
+    assert_eq!(state.bindings.iter().filter(bound).count(), 1);
+    assert_eq!(shown(&h).await.acts[0].target.issues, ["o/r#3"]);
+}
+
+/// 同じ作業が別に始まったら、開いたままの「作業を始める」の承認待ちは閉じる。別の Issue のものは残る。
+#[tokio::test]
+async fn an_open_approval_closes_when_the_same_work_starts() {
+    let (h, app) = open_queue(devices()).await;
+    monitor(&h, ROOMY);
+    mode(&h, ApprovalMode::Manual, "manual").await;
+    let track = two_issues(&h).await;
+    for issue in [1, 3] {
+        let asked = start_issue(&app, &track, issue, "opus").await;
+        assert_eq!(asked["status"], "awaiting_approval", "{asked}");
+    }
+    h.advance(1);
+    let request = StartSessionRequest {
+        target: BindingTarget::Work(work_ref(3)),
+        ..start_request(SessionRole::Work, "by-hand")
+    };
+    assert!(h.post("/v2/sessions", &request).await.status().is_success());
+    h.advance(60);
+    h.service.tick_coordinators();
+    let open = h.state().await.attention;
+    let texts: Vec<_> = open.iter().map(|item| format!("{item:?}")).collect();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("#1 を実装する"), "{texts:?}");
+}
+
+/// 起こし直しても、問いは1つのまま。控えをなくすか、壊れていたら、利用者が決めたものとは見なさずに聞く。
+#[tokio::test]
+async fn a_restart_keeps_the_ask_and_a_lost_record_is_asked_again() {
+    for (yes, record) in [
+        (false, Record::Kept),
+        (true, Record::Kept),
+        (true, Record::Lost),
+        (true, Record::Broken),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || harness_in_data_dir(dir.path());
+        let h = open();
+        monitor(&h, ROOMY);
+        let app = crate::dot::set_up_dot(&h, "").await;
+        for issue in [1, 2] {
+            Waits::ask(&h, &app, Place::Lane, issue).await;
+        }
+        mode(&h, ApprovalMode::Manual, "manual").await;
+        look(&h, 1);
+        let ask = asks(&h).await.remove(0);
+        if yes {
+            let given = answer(&h, &ask.id, pick(0), "yes").await;
+            assert!(given.status().is_success());
+        }
+        drop(app);
+        drop(h);
+        let file = dir.path().join("start-waits.json");
+        assert!(file.exists());
+        match record {
+            Record::Kept => {}
+            Record::Lost => std::fs::remove_file(&file).unwrap(),
+            Record::Broken => std::fs::write(&file, "{").unwrap(),
+        }
+        let h = open();
+        monitor(&h, ROOMY);
+        h.service.poll_works().unwrap();
+        h.advance(100);
+        look(&h, 2);
+        let ids: Vec<_> = asks(&h).await.into_iter().map(|item| item.id).collect();
+        match (yes, record) {
+            (false, _) => assert_eq!(ids, [ask.id]),
+            (true, Record::Kept) => assert!(ids.is_empty(), "{ids:?}"),
+            (true, _) => assert!(ids.len() == 1 && ids[0] != ask.id, "{record:?} {ids:?}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Record {
+    Kept,
+    Lost,
+    Broken,
+}

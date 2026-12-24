@@ -1029,9 +1029,9 @@ async fn the_closing_notice_waits_out_the_night() {
     }
 }
 
-/// 切れても、もう頼んだ作業は順番待ちのまま始まる。これから頼む作業だけが、また承認を待つ。
+/// 切れたら、もう頼んで待っている作業も、始めずに1回だけ聞く（#236）。これから頼む作業も、また承認を待つ。
 #[tokio::test]
-async fn work_already_waiting_starts_after_the_go_ahead_ends() {
+async fn work_already_waiting_is_asked_about_after_the_go_ahead_ends() {
     let limited = devices().limiting([(HostId("server".into()), 1)].into());
     let h = harness_full(MemoryStore::default(), None, true, None, limited);
     h.service.poll_works().unwrap();
@@ -1064,6 +1064,9 @@ async fn work_already_waiting_starts_after_the_go_ahead_ends() {
     h.owned_state(&first, SessionState::Idle, SessionRole::Work);
     h.service.start_ready_tracks().unwrap();
     let works = |spec: &LaunchSpec| spec.role == SessionRole::Work;
-    assert_eq!(h.launched().into_iter().filter(works).count(), 2);
+    assert_eq!(h.launched().into_iter().filter(works).count(), 1);
+    let open = h.state().await.attention.into_iter();
+    let asked = open.filter(|item| item.id.0.starts_with("start-wait:"));
+    assert_eq!(asked.count(), 1, "空いても始めずに、1回だけ聞く");
     assert_eq!(start(&asks[0]).await["status"], "awaiting_approval");
 }

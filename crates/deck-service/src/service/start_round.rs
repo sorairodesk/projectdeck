@@ -114,10 +114,13 @@ impl Service {
         self.drop_stale_lane_waits()?;
         let mut round = Round::default();
         let state = self.round_state(&mut round)?;
-        let mut turns = Vec::new();
-        let find = |id: &TrackId| state.tracks.iter().find(|track| &track.id == id);
         // 許可の取り消しを、書いた直後に落ちて伝え損ねていても、ここで拾う。
         self.note_columns(&state.tracks.iter().collect::<Vec<_>>());
+        // 許しのなくなった待ちを止めて聞く。区画がふさがっていても、判断待ちが多くて止めている企画でも見る（#236）。
+        let unpermitted = self.settle_start_asks(&state)?;
+        let state = self.round_state(&mut round)?;
+        let mut turns = Vec::new();
+        let find = |id: &TrackId| state.tracks.iter().find(|track| &track.id == id);
         // 同じ Track が両方にあれば、行列のほうを先に見る。自動の開始を待つところへあとから届いた頼みなら、並んでいる間は
         // 自動の開始を試さない（古い指示が先に始まると、新しい頼みが消える）。
         let asked = lock(&self.start_queue).asked_over_auto();
@@ -126,6 +129,12 @@ impl Service {
             turns.push(((order, false), Turn::Queued(id)));
         }
         for (track, reason) in self.pending_starts(&state) {
+            let held = unpermitted.contains(&track.id);
+            let reason = match reason {
+                Some(StartWait::NotAdopted) => reason,
+                _ if held => Some(StartWait::Approval),
+                _ => reason,
+            };
             match reason {
                 Some(reason) => round.wait(&track.id, &track.project, reason),
                 None if asked.contains(&track.id) => {}
@@ -232,10 +241,11 @@ impl Service {
         let changed = lock(&self.start_waits).together(|kept| {
             let mut changed = Vec::new();
             for (track, project, reason) in waits {
+                let asked = kept.wait(&track).map(|wait| wait.reason) == Some(StartWait::Approval);
                 let policy = policy.as_ref().filter(|_| reason == StartWait::ProjectCap);
                 let cap = policy.and_then(|policy| policy.cap(&project));
                 if kept.note(&track, &project, reason, cap, now) {
-                    changed.push((track, project, reason, cap));
+                    changed.push((track, project, reason, cap, asked));
                 }
             }
             changed
@@ -244,7 +254,7 @@ impl Service {
             return;
         }
         let running = self.running_works(state);
-        for (track, project, reason, cap) in &changed {
+        for (track, project, reason, cap, _) in &changed {
             let back = lock(&self.start_queue).back_at(track);
             let what = StartEvent::Waited {
                 reason: *reason,
@@ -254,8 +264,10 @@ impl Service {
             };
             self.log_start(project, track, what);
         }
-        // 前の Track と区画の待ちは、カードがその場で出している。
-        let shown = changed.iter().filter(|(.., reason, _)| !reason.preparing());
+        // 前の Track と区画の待ちは、カードがその場で出している。承認の待ちは、始まりと終わりを出し直す。
+        let shown = changed.iter().filter(|(_, _, reason, _, asked)| {
+            !reason.preparing() || *reason == StartWait::Approval || *asked
+        });
         self.show_tracks_again(&shown.map(|(track, ..)| track).collect());
     }
 
@@ -279,7 +291,13 @@ impl Service {
     /// `track` を始めた。待っていれば、わけごとの待った時間と一緒に記録する。
     pub(super) fn note_started(&self, track: &Track, via: StartVia, session: &SessionId) {
         self.settle_lane_waits();
-        let waited = lock(&self.start_waits).finish(&track.id, self.clock.now());
+        // 頼みが先に始まっても、自動の開始がまだ待っていれば、利用者が付けた印を残す。
+        let goes_on = via != StartVia::Auto && {
+            let tracks = lock(&self.inner).store.state().map(|state| state.tracks);
+            let mut tracks = tracks.unwrap_or_default().into_iter();
+            tracks.any(|other| other.id == track.id && waits_auto(&other))
+        };
+        let waited = lock(&self.start_waits).finish(&track.id, goes_on, self.clock.now());
         let what = StartEvent::Started {
             via: Some(via),
             session: session.clone(),
@@ -297,11 +315,11 @@ impl Service {
         let ended = {
             let mut waits = lock(&self.start_waits);
             let project = waits.wait(track).map(|wait| wait.project.clone());
-            let waited = waits.finish(track, self.clock.now());
+            let waited = waits.finish(track, false, self.clock.now());
             // Done に入れてから戻せば、同じ頼みで始まる。
             let kept = |t: &Track| t.archived_at.is_none() && track_order::pending_auto(t);
             if !found.is_some_and(kept) {
-                waits.drop_unasked(track);
+                waits.drop_asked(track);
             }
             project.map(|project| (project, waited))
         };

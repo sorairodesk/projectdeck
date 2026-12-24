@@ -31,6 +31,8 @@ pub struct StartStatsQuery {
 pub enum StartWait {
     /// 採用（Todo・作業中・Preview）されていない。
     NotAdopted,
+    /// 待つ間に始めてよい許しがなくなり、利用者の答えを待っている（#236）。
+    Approval,
     /// 前の Track が終わっていない。
     Before,
     /// 区画がふさがっている。
@@ -67,8 +69,9 @@ pub enum StartWait {
 
 impl StartWait {
     /// 見る順。
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::NotAdopted,
+        Self::Approval,
         Self::Before,
         Self::Lane,
         Self::Paused,
@@ -90,7 +93,10 @@ impl StartWait {
     /// まだ始める番でないか。`false` は、始めてよいのに待たせているもの。長く Idea に置いた時間を、待たせた時間に
     /// 混ぜないように分ける。
     pub fn preparing(self) -> bool {
-        matches!(self, Self::NotAdopted | Self::Before | Self::Lane)
+        matches!(
+            self,
+            Self::NotAdopted | Self::Approval | Self::Before | Self::Lane
+        )
     }
 }
 

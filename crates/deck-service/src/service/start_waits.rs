@@ -6,8 +6,8 @@
 //! - **わけと時刻**（[`Wait`]）：待ち始めた時刻、今のわけ、わけごとに待った秒数。わけが変わったときだけ書く。
 //! - **利用者の印**（[`Mark`]）：利用者が決めた待ちか。つなぐ Issue と指示に結び、どちらかが変われば効かない。
 //! - **足した前の Track**（`added`）：区画がふさがっていて Deck が足したもの。利用者が置いた順番と見分ける（#1668）。
-//! - **聞かずに受けた頼みの印**（[`Unasked`]）：自動の開始を待つ分。始めたときに、記録（`delegated_acts.rs`）の待ちの
-//!   行と結ぶ。順番待ちの分は `start_queue.rs` が持つ（同じ Track が両方で待つことがある）。
+//! - **bot の頼み**（[`Asked`]）：自動の開始を待つ分の、頼まれた Issue と、聞かずに受けたものなら記録（`delegated_acts.rs`）の
+//!   待ちの行と結ぶ印。順番待ちの分は `start_queue.rs` が持つ（同じ Track が両方で待つことがある）。
 //!
 //! このファイルを失っても待ちは続く。わけは次に見たときから数え直し、印は付いていないものとみなす。
 //!
@@ -18,7 +18,9 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use deck_api::{ActBasis, ProjectId, StartWait, Timestamp, Track, TrackId, TrackItem, WorkRef};
+use deck_api::{
+    ActBasis, GitHubItem, ProjectId, StartWait, Timestamp, Track, TrackId, TrackItem, WorkRef,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
@@ -93,12 +95,29 @@ pub(super) struct Unasked {
     pub(super) basis: ActBasis,
 }
 
-/// 自動の開始を待つ、聞かずに受けた頼み。指示が変われば、別の頼みになったので効かない。
+/// 自動の開始になった、bot の頼み。指示が変われば、別の頼みになったので効かない。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct UnaskedAuto {
+struct Asked {
+    /// 頼まれた Issue。Track に Issue が2つ以上あっても、頼まれたもので始める。
+    #[serde(
+        default,
+        deserialize_with = "known",
+        skip_serializing_if = "Option::is_none"
+    )]
+    work: Option<WorkRef>,
+    /// 利用者に聞かずに受けたもの。
     #[serde(flatten)]
-    unasked: Unasked,
+    unasked: Option<Unasked>,
     prompt: String,
+}
+
+/// `work` の Issue を、`track` に今もつないでいるか。
+fn linked(track: &Track, work: &WorkRef) -> bool {
+    let same =
+        |item: &GitHubItem| item.number() == work.issue && same_repo(item.repo(), &work.repo);
+    let mut links = track.links.iter();
+    work.project == track.project
+        && links.any(|link| matches!(&link.item, TrackItem::Issue(item) if same(item)))
 }
 
 /// 指示の指紋。指示がなければ空の指示と同じ。
@@ -145,7 +164,7 @@ struct Kept {
         deserialize_with = "known",
         skip_serializing_if = "Option::is_none"
     )]
-    unasked: Option<UnaskedAuto>,
+    asked: Option<Asked>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -308,32 +327,76 @@ impl StartWaits {
 
     /// `track` を始めたか、待つのをやめた。わけと印を消し、わけごとに待った秒数を返す。待っていなければ空。足した前の
     /// Track は、`after` に残っている間は残す（`lane_lock.rs` の `drop_stale_lane_waits` が外す）。
-    /// 聞かずに受けた頼みの印も残す（頼み直しが先に始まっても、自動の開始はまだ待っていることがある）。
-    pub(super) fn finish(&mut self, track: &TrackId, now: Timestamp) -> WaitedBy {
+    /// bot の頼みの控えも残す（頼み直しが先に始まっても、自動の開始はまだ待っていることがある）。`auto_goes_on` は、その
+    /// 自動の開始がまだ待っているか。待っていれば、利用者の印も残す。
+    pub(super) fn finish(
+        &mut self,
+        track: &TrackId,
+        auto_goes_on: bool,
+        now: Timestamp,
+    ) -> WaitedBy {
         let wait = self.tracks.get(track).and_then(|kept| kept.wait.as_ref());
         let waited = wait.map(|wait| wait.waited(now)).unwrap_or_default();
-        self.change(track, |kept| (kept.wait, kept.mark) = (None, None));
+        self.change(track, |kept| {
+            kept.wait = None;
+            kept.mark.take_if(|_| !auto_goes_on);
+        });
         waited
     }
 
-    /// `track` の今の自動の開始が、聞かずに受けた頼みかを残す（`None` なら印を外す）。
-    pub(super) fn set_unasked(&mut self, track: &Track, unasked: Option<Unasked>) {
+    /// `track` の今の自動の開始が、`work` を始める bot の頼みだと残す。
+    pub(super) fn set_asked(&mut self, track: &Track, work: &WorkRef, unasked: Option<Unasked>) {
         let auto = track.auto_start.as_ref();
         let prompt = fingerprint(auto.and_then(|auto| auto.prompt.as_deref()));
         self.change(&track.id, |kept| {
-            kept.unasked = unasked.map(|unasked| UnaskedAuto { unasked, prompt });
+            kept.asked = Some(Asked {
+                work: Some(work.clone()),
+                unasked,
+                prompt,
+            });
         });
     }
 
-    pub(super) fn drop_unasked(&mut self, track: &TrackId) {
-        self.change(track, |kept| kept.unasked = None);
+    /// `track` の今の自動の開始になった頼みに、聞かずに受けた印を付ける。
+    pub(super) fn set_unasked(&mut self, track: &Track, unasked: Unasked) {
+        if self.asked(track).is_some() {
+            self.change(&track.id, |kept| {
+                if let Some(asked) = &mut kept.asked {
+                    asked.unasked = Some(unasked);
+                }
+            });
+        }
+    }
+
+    /// 聞かずに受けた頼みを始める決まりが、`basis` に変わった。
+    pub(super) fn rebase_unasked(&mut self, track: &TrackId, basis: ActBasis) {
+        self.change(track, |kept| {
+            let unasked = kept.asked.as_mut().and_then(|asked| asked.unasked.as_mut());
+            if let Some(unasked) = unasked {
+                unasked.basis = basis;
+            }
+        });
+    }
+
+    pub(super) fn drop_asked(&mut self, track: &TrackId) {
+        self.change(track, |kept| kept.asked = None);
+    }
+
+    fn asked(&self, track: &Track) -> Option<&Asked> {
+        let kept = self.tracks.get(&track.id)?.asked.as_ref()?;
+        let auto = track.auto_start.as_ref()?;
+        (kept.prompt == fingerprint(auto.prompt.as_deref())).then_some(kept)
     }
 
     /// `track` の今の自動の開始が、聞かずに受けた頼みなら、その印。
     pub(super) fn unasked(&self, track: &Track) -> Option<&Unasked> {
-        let kept = self.tracks.get(&track.id)?.unasked.as_ref()?;
-        let auto = track.auto_start.as_ref()?;
-        (kept.prompt == fingerprint(auto.prompt.as_deref())).then_some(&kept.unasked)
+        self.asked(track)?.unasked.as_ref()
+    }
+
+    /// `track` の今の自動の開始が、bot の頼みなら、頼まれた Issue。Track から外れていれば `None`。
+    pub(super) fn asked_work(&self, track: &Track) -> Option<&WorkRef> {
+        let work = self.asked(track)?.work.as_ref()?;
+        linked(track, work).then_some(work)
     }
 
     /// 利用者が決めた待ちだと残す。`adopted` は、今、採用の列にあるか。
@@ -352,13 +415,13 @@ impl StartWaits {
                 prompt: fingerprint(prompt),
                 adopted,
             });
-            kept.unasked = None;
+            kept.asked = None;
         });
     }
 
     /// 利用者が自動の開始を書き直したので、前の印をどれも外す。
     pub(super) fn unmark(&mut self, track: &TrackId) {
-        self.change(track, |kept| (kept.mark, kept.unasked) = (None, None));
+        self.change(track, |kept| (kept.mark, kept.asked) = (None, None));
     }
 
     /// 利用者が「作業を始める」を1件ずつ許可した自動の開始なら、許可した Issue。許可してから指示が変わったか、
@@ -366,13 +429,8 @@ impl StartWaits {
     pub(super) fn approved(&self, track: &Track) -> Option<&WorkRef> {
         let mark = self.tracks.get(&track.id)?.mark.as_ref()?;
         let auto = track.auto_start.as_ref()?;
-        let linked = track.links.iter().any(|link| {
-            matches!(&link.item, TrackItem::Issue(item)
-                if item.number() == mark.work.issue && same_repo(item.repo(), &mark.work.repo))
-        });
         (mark.by == MarkedBy::UserApproved
-            && linked
-            && mark.work.project == track.project
+            && linked(track, &mark.work)
             && mark.prompt == fingerprint(auto.prompt.as_deref()))
         .then_some(&mark.work)
     }
@@ -498,14 +556,14 @@ mod tests {
         let mut waits = StartWaits::open(path.clone());
         let (id, wait) = waits.waits().next().unwrap();
         assert_eq!((id, wait.reason, wait.since), (&t, StartWait::Lane, at(0)));
-        let waited = waits.finish(&t, at(135));
+        let waited = waits.finish(&t, false, at(135));
         assert_eq!(
             waited,
             WaitedBy::from([(StartWait::Lane, 105), (StartWait::Host, 30)])
         );
         assert_eq!(waits.waits().count(), 0);
         assert_eq!(StartWaits::open(path).waits().count(), 0);
-        assert!(waits.finish(&t, at(200)).is_empty());
+        assert!(waits.finish(&t, false, at(200)).is_empty());
     }
 
     /// 時計が戻っても、待った時間は負にならない。
@@ -514,7 +572,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut waits = StartWaits::open(dir.path().join(START_WAITS_FILE));
         waits.note(&track("t"), &project(), StartWait::Host, None, at(100));
-        let waited = waits.finish(&track("t"), at(0));
+        let waited = waits.finish(&track("t"), false, at(0));
         assert_eq!(waited, WaitedBy::from([(StartWait::Host, 0)]));
     }
 
@@ -547,7 +605,7 @@ mod tests {
         waits.note(&t, &project(), StartWait::Host, None, at(0));
         waits.note(&t, &project(), StartWait::Lane, None, at(5));
         assert!(marked(&waits, 1, Some("進めて")).is_some());
-        waits.finish(&t, at(10));
+        waits.finish(&t, false, at(10));
         assert_eq!(marked(&waits, 1, Some("進めて")), None);
     }
 
@@ -684,7 +742,7 @@ mod tests {
         let mut waits = StartWaits::open(path.clone());
         assert_eq!(waits.added(&track("t")), [track("b")]);
         // 待ちが終わっても、`after` に残っている間は控えも残す。
-        waits.finish(&track("t"), at(0));
+        waits.finish(&track("t"), false, at(0));
         assert_eq!(waits.added(&track("t")), [track("b")]);
         for id in ["t", "u"] {
             assert!(waits.set_added(&track(id), Vec::new()));
