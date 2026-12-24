@@ -39,7 +39,8 @@ pub(crate) const SECTION: &str = "［テストの案］";
 /// 判断待ちの ID の頭。
 const PREFIX: &str = "test-ideas:";
 
-/// 「もう1度作る／やめる」の判断待ちの ID の頭。後ろに、結果の分からない作成の操作の番号が付く。
+/// 「もう1度作る／やめる」の判断待ちの ID の頭。後ろに、結果の分からない作成の操作の番号と、所有者が閉じて
+/// 作り直していればその回数が付く（[`again_id`]）。
 const AGAIN_PREFIX: &str = "test-ideas-again:";
 
 /// 選択肢。0 番を選んだら Track にする。

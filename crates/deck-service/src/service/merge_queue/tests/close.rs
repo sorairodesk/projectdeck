@@ -251,7 +251,12 @@ fn a_label_or_a_ready_sent_once_can_be_closed() {
         h.service.bot_issue_finish(&ticket, lost);
         pause(&h);
         assert_eq!(drive(&h), BotPhase::Pausing);
-        look(&h, &id);
+        let shown = look(&h, &id);
+        let risk = match kind {
+            IssuanceKind::LabelAdd => "merge され得る",
+            _ => "Ready になる",
+        };
+        assert!(shown.contains(risk), "{shown}");
         close(&h, &id).unwrap();
         let row = by_id(&h, &id);
         assert_eq!(row.state, IssuanceState::Settled, "{kind:?}");
@@ -386,14 +391,22 @@ fn a_second_unknown_creation_is_asked_about_anew() {
         let marks = |h: &Harness| request_row(h, "test-ideas:example:project-deck:1").evidence;
         let first = marks(&h).unwrap();
         // もう1度閉じても、前の目印は証拠に残る。
+        pause(&h);
+        drive(&h);
+        choose(&h, &asked[0].id, 1);
         let id = request_row(&h, "test-ideas:example:project-deck:1").operation_id;
         look(&h, &id);
         close(&h, &id).unwrap();
         let both = marks(&h).unwrap();
-        assert!(
-            both.starts_with(&first) && both.len() > first.len(),
-            "{both}"
-        );
+        let kept = both.starts_with(&first) && both.len() > first.len();
+        assert!(kept, "{both}");
+        // 2回目の質問への「やめる」も、閉じたあとに効く。
+        assert_eq!(drive_later(&h), BotPhase::Paused);
+        resume(&h);
+        for _ in 0..5 {
+            h.tick();
+        }
+        assert_eq!((sends(&h), idea_tracks(&h)), (2, 0), "{answer:?}");
     }
 }
 
@@ -447,7 +460,13 @@ fn a_close_that_finds_the_result_records_the_result() {
 /// 回収で送った子の行は、元の行と一緒に閉じる。元の行だけが終わっていても、元の ID で閉じられる。
 #[test]
 fn the_child_of_a_recovery_is_closed_with_its_parent() {
-    for parent_open in [true, false] {
+    // 元の行は、開いている・終わった・「ラベルは残るが無害」と回収した。
+    let parents = [
+        IssuanceState::Unresolved,
+        IssuanceState::Settled,
+        IssuanceState::RetainedInert,
+    ];
+    for parent_state in parents {
         let h = harness();
         h.open_pr(1);
         let id = lost_label(&h, 1);
@@ -461,10 +480,11 @@ fn the_child_of_a_recovery_is_closed_with_its_parent() {
             ..parent.clone()
         };
         put(&h, &child("child", IssuanceKind::LabelRemove));
-        if !parent_open {
+        if parent_state != IssuanceState::Unresolved {
             let mut done = parent.clone();
             done.close_attempts("x");
             done.refresh(h.service.clock.now());
+            done.state = parent_state;
             put(&h, &done);
         }
         h.wait(300);
@@ -481,7 +501,7 @@ fn the_child_of_a_recovery_is_closed_with_its_parent() {
         put(&h, &ended);
         close(&h, &id).unwrap();
         assert_eq!(by_id(&h, "child").state, IssuanceState::Settled);
-        assert_eq!(drive(&h), BotPhase::Paused, "{parent_open}");
+        assert_eq!(drive(&h), BotPhase::Paused, "{parent_state:?}");
     }
 }
 

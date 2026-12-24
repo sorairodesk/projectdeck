@@ -19,8 +19,8 @@ use serde_json::json;
 use super::ideas::end_request;
 use super::issuance::{Verdict, ledger_item};
 use super::ledger::{
-    AUTO_MERGE_ON, AttemptState, IDEA_COLUMN, ISSUE_COMMENT, ISSUE_LABEL, IssuanceKind,
-    IssuanceRow, IssuanceState, OWNER_CLOSED, RequestEnd, Seen, UPDATE_BRANCH,
+    AUTO_MERGE_ON, AttemptState, HELD_LABEL_OFF, IDEA_COLUMN, ISSUE_COMMENT, ISSUE_LABEL,
+    IssuanceKind, IssuanceRow, IssuanceState, OWNER_CLOSED, RequestEnd, Seen, UPDATE_BRANCH,
 };
 use super::machine::{self, Audit, Ctx};
 use super::ops::{conflict, sha256_hex};
@@ -431,6 +431,12 @@ fn risk(row: &IssuanceRow) -> &'static str {
             "閉じたあとに遅れて届くと、自動マージが有効になり得る。確実に止めるには、PR を Draft に戻す"
         }
         (_, UPDATE_BRANCH) => "閉じたあとに遅れて届くと、取り込みのコミットが増える",
+        (IssuanceKind::LabelAdd, _) => {
+            "閉じたあとに遅れて届くと、キューのラベルが付き、PR が merge され得る。確実に止めるには、PR を Draft に戻す"
+        }
+        (_, HELD_LABEL_OFF) => {
+            "閉じたあとに遅れて届くと、止めている印（merge:held）が外れ、PR が自動マージで入り得る。確実に止めるには、PR を Draft に戻す"
+        }
         _ => "閉じたあとに遅れて届くと、ラベルが変わる",
     }
 }
