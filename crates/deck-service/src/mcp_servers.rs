@@ -13,6 +13,8 @@
 //! - 作業用のセッションを起こすたびに、画面で扱える `stdio` と `http` のサーバーだけを
 //!   `<data_dir>/mcp-servers.launch.json`（0600）に書き出し、そのパスを `--mcp-config` に渡す（#88 の後半、
 //!   [`McpServers::launch_config`]）。値をコマンドラインに載せないので、ほかの利用者の `ps` に出ない。
+//! - 画面を開く道具（#1225）を渡すセッションでは、Deck のサーバーに起動ごとの合言葉が入るので、起動ごとの
+//!   ファイルに分けて書く（[`McpServers::launch_config_with`]）。
 
 mod import;
 mod probe;
@@ -192,7 +194,12 @@ impl McpServers {
             ),
             None => None,
         };
-        check_name(&request.name)?;
+        // 前に付けた名前のまま直すのは断らない。
+        if request.previous_name.as_ref() == Some(&request.name) {
+            check_name(&request.name)?;
+        } else {
+            check_new_name(&request.name)?;
+        }
         if saved.servers.contains_key(&request.name) {
             return Err(format!("{} という名前のサーバーがもうある", request.name));
         }
@@ -313,37 +320,41 @@ impl McpServers {
     /// 起動に失敗するおそれがあるので渡さない。Deck 自身の窓口の名前のサーバーも渡さない。
     pub(crate) fn launch_config(&self) -> Option<LaunchMcp> {
         let file = self.file.as_ref()?.with_file_name(MCP_LAUNCH_FILE);
-        let state = self.lock();
-        if state.broken.is_some() {
-            return None;
-        }
-        let mut servers = Map::new();
-        for (name, entry) in &state.saved.servers {
-            if name == MCP_SERVER_RESERVED_NAME {
-                continue;
-            }
-            let Some(server) = launch_entry(entry) else {
-                continue;
-            };
-            servers.insert(name.clone(), server);
-        }
-        drop(state);
+        let servers = self.launch_servers();
         if servers.is_empty() {
             return None;
         }
-        let names: Vec<String> = servers.keys().cloned().collect();
-        let text = serde_json::json!({ "mcpServers": servers }).to_string();
-        let tmp = file.with_extension("json.tmp");
-        if let Err(error) =
-            write_private(&tmp, text.as_bytes()).and_then(|()| fs::rename(&tmp, &file))
-        {
-            eprintln!(
-                "deck-service: 作業用のセッションに渡す MCP の設定を {} に書けない（渡さずに起こす）: {error}",
-                file.display()
-            );
-            return None;
+        write_launch(file, servers)
+    }
+
+    /// 利用者が足したサーバーに、Deck のサーバー `name`（`entry`）を足して、起動ごとの `file` に書き出す。
+    /// 一覧が空か読めなくても、Deck のサーバーは渡す。
+    pub(crate) fn launch_config_with(
+        &self,
+        file: PathBuf,
+        name: &str,
+        entry: Value,
+    ) -> Option<LaunchMcp> {
+        let mut servers = self.launch_servers();
+        // Deck のサーバーの道具は聞かずに使えるので、まぎらわしい名前のものは一緒に渡さない。
+        servers.retain(|known, _| !known.starts_with(deck_agent::SCREEN_MCP_SERVER));
+        servers.insert(name.to_owned(), entry);
+        write_launch(file, servers)
+    }
+
+    /// 作業用のセッションに渡せるサーバー。一覧が読めなければ空。
+    fn launch_servers(&self) -> Map<String, Value> {
+        let state = self.lock();
+        if state.broken.is_some() {
+            return Map::new();
         }
-        Some(LaunchMcp { file, names })
+        state
+            .saved
+            .servers
+            .iter()
+            .filter(|(name, _)| *name != MCP_SERVER_RESERVED_NAME)
+            .filter_map(|(name, entry)| Some((name.clone(), launch_entry(entry)?)))
+            .collect()
     }
 
     fn write(&self, saved: &Saved) -> Result<(), String> {
@@ -356,6 +367,22 @@ impl McpServers {
             .and_then(|()| fs::rename(&tmp, file))
             .map_err(|error| format!("{} に書けない: {error}", file.display()))
     }
+}
+
+/// `servers` を `file` に書き出す。書けなければ、知らせて `None`。
+fn write_launch(file: PathBuf, servers: Map<String, Value>) -> Option<LaunchMcp> {
+    let names: Vec<String> = servers.keys().cloned().collect();
+    let text = serde_json::json!({ "mcpServers": servers }).to_string();
+    let tmp = file.with_extension("json.tmp");
+    if let Err(error) = write_private(&tmp, text.as_bytes()).and_then(|()| fs::rename(&tmp, &file))
+    {
+        eprintln!(
+            "deck-service: 作業用のセッションに渡す MCP の設定を {} に書けない（渡さずに起こす）: {error}",
+            file.display()
+        );
+        return None;
+    }
+    Some(LaunchMcp { file, names })
 }
 
 /// 作業用のセッションに渡す1項目。画面で扱えない方式なら `None`。
@@ -439,6 +466,21 @@ fn check_name(name: &str) -> Result<(), String> {
     if name == MCP_SERVER_RESERVED_NAME {
         return Err(format!(
             "{MCP_SERVER_RESERVED_NAME} は Deck 自身の窓口の名前なので使えない"
+        ));
+    }
+    Ok(())
+}
+
+/// 新しく付ける名前。Deck は起動ごとの名前（[`deck_agent::SCREEN_MCP_SERVER`]）も作るので、`deck` で始まる
+/// ものは空けておく。
+fn check_new_name(name: &str) -> Result<(), String> {
+    check_name(name)?;
+    if name
+        .to_ascii_lowercase()
+        .starts_with(MCP_SERVER_RESERVED_NAME)
+    {
+        return Err(format!(
+            "{MCP_SERVER_RESERVED_NAME} で始まる名前は、Deck 自身が使うので付けられない"
         ));
     }
     Ok(())

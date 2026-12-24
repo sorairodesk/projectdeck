@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 use deck_api::{ApprovalMode, IssueText, ProjectId};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast as _;
-use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
 use crate::client;
 use crate::idea_draft::{self, DraftEdit};
 use crate::sync::Shared;
+use crate::view::small::{change_fn, memo, spawn_local};
 
 /// 下書きの題と本文の欄。直した内容は `edits` に Idea の ID で残し、画面を切り替えても消さない。
 #[component]
@@ -20,7 +20,7 @@ pub fn DraftEditor(
     edits: RwSignal<BTreeMap<String, DraftEdit>>,
     disabled: Memo<bool>,
 ) -> impl IntoView {
-    let shown = Memo::new({
+    let shown = memo({
         let (id, draft) = (id.clone(), draft.clone());
         move |_| edits.with(|all| idea_draft::shown_text(&draft, all.get(&id)))
     });
@@ -54,7 +54,7 @@ pub fn DraftEditor(
                 aria-label="Issue の題"
                 prop:value=move || shown.with(|text| text.title.clone())
                 prop:readOnly=move || disabled.get()
-                on:input=change_title
+                on:input=change_fn(change_title)
             />
             <textarea
                 class="draft-text"
@@ -62,7 +62,7 @@ pub fn DraftEditor(
                 aria-label="Issue の本文"
                 prop:value=move || shown.with(|text| text.body.clone())
                 prop:readOnly=move || disabled.get()
-                on:input=change_body
+                on:input=change_fn(change_body)
             ></textarea>
         </section>
     }
@@ -78,7 +78,7 @@ pub fn AutoSetting(shared: Shared, project: ProjectId) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     // 直前に保存できた値。保存の手応えとして出す。
     let saved = RwSignal::new(None::<ApprovalMode>);
-    let auto = Memo::new({
+    let auto = memo({
         let project = project.clone();
         move |_| {
             shared.snapshot.with(|snapshot| {
@@ -124,7 +124,7 @@ pub fn AutoSetting(shared: Shared, project: ProjectId) -> impl IntoView {
                     type="checkbox"
                     prop:checked=move || auto.get()
                     disabled=move || busy.get()
-                    on:change=change
+                    on:change=change_fn(change)
                 />
                 "この企画は、下書きができたら確認せずに Issue を作る"
             </label>

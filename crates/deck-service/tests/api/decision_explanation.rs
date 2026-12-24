@@ -289,6 +289,7 @@ async fn an_explained_answer_to_a_question_outside_the_scope_is_refused() {
         answer: AnswerRequest {
             answer: pick(1),
             idempotency_key: key("k-outside"),
+            approval: None,
         },
         presentation_id: "pr-unknown".into(),
         reason: None,
@@ -359,6 +360,7 @@ mod strict {
             answer: AnswerRequest {
                 answer,
                 idempotency_key: key(k),
+                approval: None,
             },
             presentation_id: presentation_id.into(),
             reason,
@@ -444,6 +446,52 @@ mod strict {
             Some(true),
             "閉じたときに対象だったものは残る"
         );
+    }
+
+    /// おやすみのまとめ・企画の進捗・統括 dot の報告に載る質問にも、一覧と同じ印が付く。まとめでは、答えを
+    /// 待つものにも、夜に期限で Deck が閉じたものにも付く。
+    #[tokio::test]
+    async fn the_summaries_and_reports_carry_the_same_explained_mark_as_the_list() {
+        let f = fixture().await;
+        // 進捗と報告に載るのは、企画に紐づいたセッションの質問なので、先に統括 dot の会話を始める。
+        f.h.say("/v2/coordinators/project-p/messages", "相談", "s1")
+            .await;
+        let night = SetOvernightRequest {
+            on: true,
+            until: Some(at(T0 + 8 * 3600)),
+        };
+        let _: OvernightMode = read(f.h.post("/v2/overnight", &night).await).await;
+        let before = f.ask("OFF のうちに出した問い").await;
+        enable(&f).await;
+        let enrolled = f.ask("ON にしてから出した問い").await;
+        let expiring = f
+            .ask_with(serde_json::json!({
+                "question": "期限で閉じる問い", "options": ["A 案", "B 案"], "recommended": 0,
+                "deadline_minutes": 30, "on_timeout": "cancel",
+            }))
+            .await;
+
+        let progress: ProgressPage = read(f.h.get("/v2/projects/p/progress").await).await;
+        let progress: Vec<AttentionItem> = progress
+            .items
+            .into_iter()
+            .filter_map(|item| match item.content {
+                ProgressContent::Attention(item) => Some(item),
+                _ => None,
+            })
+            .collect();
+        let report: DotReport = read(f.h.get("/v2/projects/p/dot-report").await).await;
+        for items in [&progress, &report.attention] {
+            assert_eq!(explained_in(items, &enrolled), Some(true));
+            assert_eq!(explained_in(items, &before), None, "ON の前からの質問");
+        }
+
+        f.h.advance(31 * 60);
+        f.h.advance(8 * 3600);
+        let summary: OvernightSummary = read(f.h.get("/v2/overnight/summary").await).await;
+        assert_eq!(explained_in(&summary.waiting, &enrolled), Some(true));
+        assert_eq!(explained_in(&summary.waiting, &before), None);
+        assert_eq!(explained_in(&summary.timed_out, &expiring), Some(true));
     }
 
     /// 区分を変えると状態の版が進み、前の ETag の条件つき取得が 200 になって古い印が消える。変化のない更新では
@@ -955,6 +1003,7 @@ mod strict {
                 &AnswerRequest {
                     answer: with_edits("   ".into()),
                     idempotency_key: key("plain-bad"),
+                    approval: None,
                 },
             )
             .await;
@@ -1026,6 +1075,7 @@ mod strict {
         let arguments = serde_json::json!({
             "question": "この PR を merge しますか", "options": ["はい", "いいえ"], "recommended": 0,
             "deadline_minutes": 30, "on_timeout": "proceed", "premise": "pr/1=aaa",
+            "high_impact": false, "reversibility": "instant",
         });
         let (is_error, text) = tool(&f.app, "project-p", "ask_user", arguments).await;
         assert!(!is_error, "{text}");

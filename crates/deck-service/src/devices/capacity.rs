@@ -24,6 +24,9 @@ use deck_sources::{CommandRunner, SystemRunner};
 /// 端末を読む SSH を待つ時間（つながらない端末で定期の処理を長く止めない）。
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// 作業を始めてから、測った値（1分ごと、load average は1分の平均）に重さが出るまでと見る秒数。
+const RECENT_SECS: i64 = 120;
+
 const KIB_PER_MIB: u64 = 1024;
 
 /// 端末で動かす、読むだけのスクリプト。`{root}` に作業フォルダの置き場所（シェルの引用つき）が入る。
@@ -43,6 +46,7 @@ if [ -r /proc/stat ]; then
 fi
 d={root}
 while [ ! -e "$d" ] && [ "$d" != / ]; do d=$(dirname "$d"); done
+if [ -r /proc/meminfo ]; then awk '/^MemAvailable:/{print "memory", $2}' /proc/meminfo; fi
 df -Pk "$d" 2>/dev/null | awk 'NR==2{m=$6;for(i=7;i<=NF;i++)m=m" "$i;print "disk", $2, $4, m}'
 if command -v pgrep >/dev/null 2>&1; then
   if pgrep -f 'Runner[.]Worker' >/dev/null 2>&1; then echo "runner busy"
@@ -56,6 +60,8 @@ fi
 pub struct Reading {
     pub cpu: Option<HostCpuLoad>,
     pub disk: Option<HostDiskFree>,
+    /// すぐ使えるメモリ（MiB）。macOS では読まない（`None`）。
+    pub free_memory_mib: Option<u32>,
     pub runner: Option<RunnerState>,
 }
 
@@ -87,6 +93,9 @@ pub struct HostCapacities {
     /// 端末ごとの作業フォルダの置き場所（設定の `worktree_root`）。ない端末はホームのディスクを読む。
     roots: BTreeMap<HostId, PathBuf>,
     held: Mutex<BTreeMap<HostId, Held>>,
+    /// ホストごとの、作業を始めた時刻（[`RECENT_SECS`] より前のものは捨てる）。測った値にまだ出ない
+    /// 重さを見込むのに使う。
+    starts: Mutex<BTreeMap<HostId, Vec<Timestamp>>>,
 }
 
 impl Default for HostCapacities {
@@ -98,6 +107,7 @@ impl Default for HostCapacities {
             service_root: None,
             roots: BTreeMap::new(),
             held: Mutex::new(BTreeMap::new()),
+            starts: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -119,6 +129,7 @@ impl HostCapacities {
             service_root,
             roots,
             held: Mutex::new(BTreeMap::new()),
+            starts: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -206,6 +217,28 @@ impl HostCapacities {
         Ok(reading)
     }
 
+    /// `host` で作業を始めたことを覚える。
+    pub fn note_start(&self, host: &HostId, now: Timestamp) {
+        let mut starts = self.starts.lock().unwrap_or_else(PoisonError::into_inner);
+        let starts = starts.entry(host.clone()).or_default();
+        starts.retain(|at| recent(*at, now));
+        starts.push(now);
+    }
+
+    /// 始めたばかりで、測った値にまだ重さが出ていない作業の数。
+    pub fn starting(&self, host: &HostId, now: Timestamp) -> u32 {
+        let starts = self.starts.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = starts
+            .get(host)
+            .map_or(0, |at| at.iter().filter(|at| recent(**at, now)).count());
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    /// 最後に測った、すぐ使えるメモリ（MiB）。測れていなければ `None`。
+    pub fn free_memory(&self, host: &HostId) -> Option<u32> {
+        self.lock().get(host)?.reading.free_memory_mib
+    }
+
     /// 持っている値から、ホスト1台の空きを作る。一度も測っていなければ、値なしで返す。
     pub fn capacity(
         &self,
@@ -235,6 +268,10 @@ impl HostCapacities {
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<HostId, Held>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn recent(at: Timestamp, now: Timestamp) -> bool {
+    (0..RECENT_SECS).contains(&at.secs_until(now))
 }
 
 /// サービスの PC の稼働状況から読む。ディスクは作業フォルダを含むもの（マウント先がいちばん長く
@@ -275,6 +312,13 @@ pub fn service_reading(status: &HostStatus, root: Option<&Path>) -> Reading {
             load_1m_centi: status.cpu.load_1m_centi,
         }),
         disk,
+        // Linux 以外では測れず、全体も 0 になる。
+        free_memory_mib: (status.memory.total_mib > 0).then(|| {
+            status
+                .memory
+                .total_mib
+                .saturating_sub(status.memory.used_mib)
+        }),
         runner: Some(runner),
     }
 }
@@ -285,6 +329,7 @@ pub fn parse_reading(stdout: &str) -> Reading {
     let mut load = None;
     let mut used = None;
     let mut disk = None;
+    let mut memory = None;
     let mut runner = None;
     for line in stdout.lines() {
         let mut words = line.split_whitespace();
@@ -310,6 +355,7 @@ pub fn parse_reading(stdout: &str) -> Reading {
                         .and_then(|n| u32::try_from(n).ok());
                 }
             }
+            "memory" => memory = words.next().and_then(|n| n.parse().ok()).map(mib),
             "disk" => {
                 let total = words.next().and_then(|n| n.parse::<u64>().ok());
                 let free = words.next().and_then(|n| n.parse::<u64>().ok());
@@ -340,7 +386,12 @@ pub fn parse_reading(stdout: &str) -> Reading {
         used_permille: used,
         load_1m_centi: load,
     });
-    Reading { cpu, disk, runner }
+    Reading {
+        cpu,
+        disk,
+        free_memory_mib: memory,
+        runner,
+    }
 }
 
 fn mib(kib: u64) -> u32 {
@@ -354,8 +405,7 @@ mod tests {
 
     use super::*;
 
-    const LINUX: &str =
-        "cores 8\nload 1.25\ncpu 1000 800 1200 900\ndisk 488386584 308428800 /home\nrunner idle\n";
+    const LINUX: &str = "cores 8\nload 1.25\ncpu 1000 800 1200 900\nmemory 8388608\ndisk 488386584 308428800 /home\nrunner idle\n";
 
     #[test]
     fn reads_a_linux_host() {
@@ -377,6 +427,7 @@ mod tests {
                 free_mib: 301_200,
             })
         );
+        assert_eq!(reading.free_memory_mib, Some(8 * 1024));
         assert_eq!(reading.runner, Some(RunnerState::Idle));
     }
 

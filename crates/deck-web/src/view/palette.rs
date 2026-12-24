@@ -25,6 +25,7 @@ use crate::search_log::SearchTracker;
 use crate::sync::Shared;
 use crate::view::answer::{hold_choice, is_pending, short_ask, undo_choice};
 use crate::view::quick_reply as quick_replies;
+use crate::view::small::{Show, change_fn, click_fn, effect, follow, memo};
 use crate::view::snooze as snoozing;
 use crate::view::time::now;
 use crate::{composer, quick_reply};
@@ -139,7 +140,7 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
     let close = Callback::new(move |()| close());
     view! {
         <Show when=move || open.get()>
-            <Suspense fallback=|| ()>
+            <Suspense fallback=move || view! { <PaletteLoading close=close /> }>
                 {Suspend::new(palette_body(
                     shared,
                     can_insert.get_untracked(),
@@ -149,6 +150,50 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
                 ))}
             </Suspense>
         </Show>
+    }
+}
+
+/// 中身の WASM を読んでいる間の枠。焦点をここへ移し、後ろの画面のキー（判断待ちの答えなど）を止める
+/// （後ろの画面は、出ている `role="dialog"` を見て止まる）。Esc と外の押下で閉じる。
+#[component]
+fn PaletteLoading(close: Callback<()>) -> impl IntoView {
+    let frame = NodeRef::<leptos::html::Div>::new();
+    effect(move |_| {
+        if let Some(frame) = frame.get() {
+            focus_when_shown(frame.into());
+        }
+    });
+    view! {
+        <div class="palette-backdrop" on:click=click_fn(move |_| close.run(()))></div>
+        <div
+            class="palette"
+            role="dialog"
+            aria-modal="true"
+            aria-label="コマンドパレット"
+            aria-busy="true"
+            tabindex="-1"
+            node_ref=frame
+            on:keydown=move |ev| {
+                if ev.key() == "Escape" {
+                    ev.prevent_default();
+                    close.run(());
+                }
+            }
+            data-ui="palette-loading"
+        >
+            <p class="weak palette-empty" role="status">"読み込み中…"</p>
+        </div>
+    }
+}
+
+/// 焦点を移す。読み込みをまたぐと、要素が画面に付く前に呼ばれることがあり、そのときは付いてから移す。
+fn focus_when_shown(element: web_sys::HtmlElement) {
+    if element.is_connected() {
+        let _ = element.focus();
+    } else {
+        request_animation_frame(move || {
+            let _ = element.focus();
+        });
     }
 }
 
@@ -194,13 +239,13 @@ fn PaletteBody(
     let close = move || close.run(());
 
     // 開いたら入力欄に焦点を置く。
-    Effect::new(move |_| {
+    effect(move |_| {
         if let Some(field) = input.get() {
-            let _ = field.focus();
+            focus_when_shown(field.into());
         }
     });
 
-    let groups = Memo::new(move |_| {
+    let groups = memo(move |_| {
         let text = query.get();
         let snippets = if can_insert {
             quick_replies::items()
@@ -213,18 +258,18 @@ fn PaletteBody(
                 .unwrap_or_default()
         })
     });
-    let shown = Memo::new(move |_| groups.with(|g| palette::ordered(g).count()));
-    let active = Memo::new(move |_| {
+    let shown = memo(move |_| groups.with(|g| palette::ordered(g).count()));
+    let active = memo(move |_| {
         let len = shown.get();
         (len > 0).then(|| entry_id(selected.get().min(len - 1)))
     });
     // 結果が変わったら、いちばん上を選び直す。
-    Effect::new(move |_| {
-        groups.track();
+    effect(move |_| {
+        follow(groups);
         selected.try_set(0);
     });
     // 語と出た数が変わったら、記録に見せる（探す段のときだけ）。
-    Effect::new(move |_| {
+    effect(move |_| {
         if mode.get() != Mode::Search {
             return;
         }
@@ -238,7 +283,7 @@ fn PaletteBody(
     });
 
     // さばく判断待ち：一覧に出すもの（スヌーズ中を除く）のうち、答えを持っていないもの。
-    let triage = Memo::new(move |_| {
+    let triage = memo(move |_| {
         if mode.get() != Mode::Triage {
             return Vec::<AttentionItem>::new();
         }
@@ -254,13 +299,13 @@ fn PaletteBody(
                 .unwrap_or_default()
         })
     });
-    let current = Memo::new(move |_| {
+    let current = memo(move |_| {
         triage.with(|list| {
             (!list.is_empty()).then(|| list[triage_at.get().min(list.len() - 1)].clone())
         })
     });
     // 選ぶ先：答える・移す段では選んだもの、さばく段では今の判断待ち。閉じた・消えたら `None`。
-    let choices = Memo::new(move |_| match mode.get() {
+    let choices = memo(move |_| match mode.get() {
         Mode::Search => None,
         Mode::Choose(act) => shared
             .snapshot
@@ -270,17 +315,17 @@ fn PaletteBody(
             .map(|item| palette::answer_choices(&item, now())),
     });
     // 答える・移す先が消えたら（判断待ちが閉じたなど）、探す段に戻す。
-    Effect::new(move |_| {
+    effect(move |_| {
         if matches!(mode.get(), Mode::Choose(_)) && choices.with(Option::is_none) {
             mode.try_set(Mode::Search);
         }
     });
     // さばく段で次の判断待ちに移ったら、選ぶ先をいちばん上に戻す。
-    Effect::new(move |_| {
-        current.track();
+    effect(move |_| {
+        follow(current);
         chosen.try_set(0);
     });
-    let chosen_id = Memo::new(move |_| {
+    let chosen_id = memo(move |_| {
         let len = choices.with(|c| c.as_ref().map_or(0, |c| c.items.len()));
         (len > 0).then(|| choice_id(chosen.get().min(len - 1)))
     });
@@ -541,7 +586,7 @@ fn PaletteBody(
                         type="button"
                         class="notice-action"
                         data-ui="palette-undo"
-                        on:click=move |_| undo(id.clone())
+                        on:click=click_fn(move |_| undo(id.clone()))
                     >
                         "取り消す"
                     </button>
@@ -596,7 +641,7 @@ fn PaletteBody(
     };
 
     view! {
-        <div class="palette-backdrop" on:click=move |_| close()></div>
+        <div class="palette-backdrop" on:click=click_fn(move |_| close())></div>
         <div
             class="palette"
             role="dialog"
@@ -630,7 +675,7 @@ fn PaletteBody(
                 prop:value=move || {
                     if mode.get() == Mode::Search { query.get() } else { String::new() }
                 }
-                on:input=move |event| query.set(event_target_value(&event))
+                on:input=change_fn(move |event| query.set(event_target_value(&event)))
                 on:keydown=on_key
                 data-ui="palette-input"
             />
@@ -717,12 +762,12 @@ fn entry_line(
                 role="option"
                 aria-selected=move || on().to_string()
                 data-ui="palette-entry"
-                on:click=move |ev| {
+                on:click=click_fn(move |ev| {
                     if stays {
                         ev.prevent_default();
                     }
                     on_pick.run((picked.clone(), false));
-                }
+                })
                 on:pointermove=move |_| {
                     if selected.get_untracked() != at {
                         selected.set(at);
@@ -740,11 +785,11 @@ fn entry_line(
                                 class="palette-more"
                                 aria-hidden="true"
                                 title="答える・移す（→）"
-                                on:click=move |ev| {
+                                on:click=click_fn(move |ev| {
                                     ev.prevent_default();
                                     ev.stop_propagation();
                                     on_pick.run((picked_more.clone(), true));
-                                }
+                                })
                             >
                                 "→"
                             </span>
@@ -781,7 +826,7 @@ fn ChoiceList(
                         role="option"
                         aria-selected=move || on().to_string()
                         data-ui="palette-choice"
-                        on:click=move |_| on_pick.run(choice.clone())
+                        on:click=click_fn(move |_| on_pick.run(choice.clone()))
                         on:pointermove=move |_| {
                             if chosen.get_untracked() != at {
                                 chosen.set(at);

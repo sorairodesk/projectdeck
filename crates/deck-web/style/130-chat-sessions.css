@@ -4,6 +4,16 @@
    固定されなくなるので、sticky は枠の方へ移す（.chat-foot の relative より強く書く）。 */
 .chat-foot.session-foot { position: sticky; bottom: 0; }
 .composer-preview, .composer-waiting { max-height: var(--size-scroll-max); overflow-y: auto; }
+/* エージェントが書いた手順の一覧（view/steps.rs）。畳んだときは進みの1行だけを出し、開いた一覧は中で送る */
+.steps { min-width: 0; font-size: var(--text-sm); }
+.steps:not([open]) summary { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.steps[open] summary { overflow-wrap: anywhere; }
+.steps-list { display: grid; gap: var(--space-2); max-height: var(--size-scroll-max); margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+.step { position: relative; display: flex; gap: var(--space-3); min-width: 0; color: var(--ink-muted); }
+.step-mark { flex: none; width: 1.2em; text-align: center; }
+.step-text { min-width: 0; overflow-wrap: anywhere; }
+.step-done { color: var(--ink-subtle); }
+.step-now { color: var(--ink); font-weight: var(--weight-strong); }
 /* 送る欄の順番待ち。まだ渡していない文は破線の枠で、送った発言と見分ける */
 .queued { display: grid; gap: var(--space-4); max-height: var(--size-scroll-max); overflow-y: auto; }
 .queued-post { border-style: dashed; }
@@ -62,6 +72,16 @@
 /* よそのページの上に浮くので、透ける --accent-fill は不透明な操作面に重ねる（.jump-latest と同じ） */
 .up-pick-btn.on { background: linear-gradient(var(--accent-fill), var(--accent-fill)), var(--surface-control); color: var(--accent-ink); border-color: var(--accent-line); }
 .up-with-panel main { margin-right: var(--width-list); }
+/* Deck の画面では、右上の道具（.top）も一緒に寄るよう、道具の置き場所の基準になる枠ごと寄せる（#895）。
+   これより狭いと道具の入る幅が残らないので、本文だけを寄せる */
+@media (min-width: 960px) {
+  .up-with-panel .shell-main { margin-right: var(--width-list); }
+  .up-with-panel .shell-main main { margin-right: 0; }
+}
+/* 道具を寄せない幅では、道具と下のタブが欄のボタンに重なるので、欄を出している間は隠す（#1462） */
+@media (max-width: 959px) {
+  .up-with-panel :is(.top, .tab-bar) { display: none; }
+}
 .up-picking, .up-picking * { cursor: crosshair !important; }
 .up-host { display: contents; }
 .up-band[hidden], .up-panel[hidden], .up-panel [hidden] { display: none !important; }

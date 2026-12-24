@@ -1,0 +1,149 @@
+//! 独立レビューが終わらないために止まっている PR（#901）。
+//!
+//! 今の head がレビューを通るまで merge させない（[`super::withdraw::withheld`]）ので、レビューの方が止まると、
+//! PR は黙って止まる。定期の処理のたびに、待っていても進まないかもしれない PR をここに書き出す。続いた長さは
+//! 止まりの見張り（`service/stall_watch.rs`）が数え、1時間続いたら利用者に知らせる。
+//!
+//! - 今の head をまだ読み終えていないか、通したあとキューに入れられずにいる：順番待ち（差し戻しのあと題か本文を
+//!   直したものも）、読んでいる途中、読めないので読み直している、判断中。
+//! - `merge:held` が付いたまま、Deck が読まない PR に変わった（[`super::gate`]。Track を Done にした、など）。
+//! - レビューは通ったのに、キューから外れて `merge:held` だけが残っている。
+//!
+//! 差し戻しは作業セッションに知らせ、決まりの見送りはカードに出ているので、入れない。ただし、前の head に戻した PR
+//! では、カードに別の head の記録が出るので、どちらも入れる。Draft はまだ merge する
+//! ものではないので、入れない。
+
+use std::collections::{HashMap, HashSet};
+
+use deck_api::PrReviewState;
+use deck_sources::QueuePr;
+use deck_store::StoredState;
+
+use super::withdraw::{entries_of_head, held, latest_review, not_ours};
+use super::*;
+
+/// 進まないかもしれない PR の1件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stuck {
+    pub(crate) project: ProjectId,
+    pub(crate) pr: GitHubItem,
+    pub(crate) title: String,
+    /// 進まない理由。
+    pub(crate) why: String,
+}
+
+/// 今の一覧（[`Service::stuck_prs`]）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StuckPrs {
+    pub(crate) prs: Vec<Stuck>,
+    /// 起動してからか停止・保護を解いてから、まだ見ていないリポジトリ（`owner/name`、小文字）。
+    pub(crate) unseen: HashSet<String>,
+}
+
+/// リポジトリごとの、最後の定期の処理で見た一覧。起動してからと、停止を解いてから、まだ見ていなければ入れない。
+pub(super) type StuckLists = HashMap<String, Vec<Stuck>>;
+
+/// `pr` が進まない理由。進むか、ほかで知らせていれば `None`。
+fn why(
+    queue: &MergeQueue,
+    state: &StoredState,
+    config: &QueueRepo,
+    pr: &QueuePr,
+) -> Option<String> {
+    if pr.state != PrState::Open || not_ours(state, config, pr) {
+        return None;
+    }
+    let of_head = |r: &&PrReview| {
+        same_repo(r.pr.repo(), &config.repo)
+            && r.pr.number().0 == pr.number
+            && r.base == config.base
+            && r.head_sha == pr.head_sha
+            && r.state != PrReviewState::Closed
+    };
+    let here = state.pr_reviews.iter().rev().find(of_head);
+    // 利用者がこの head をカードから外した件は `Removed` で、レビューの記録は「入れた」のまま。自分で外したので
+    // 知らせない。
+    if here.is_some_and(|r| {
+        r.state == PrReviewState::Enqueued
+            && entries_of_head(state, config, pr, r).any(|e| e.state == MergeQueueState::Removed)
+    }) {
+        return None;
+    }
+    if !config.auto_enqueue {
+        return held(pr)
+            .then(|| "自動でキューに入れない設定なのに、`merge:held` が残っている".into());
+    }
+    if let Err(why) = (queue.pr_gate)(state, &config.repo, pr) {
+        return held(pr).then(|| format!("Deck が読まない PR になった（{why}）"));
+    }
+    const WAITS: &str = "レビューの順番を待っている";
+    let Some(review) = here else {
+        return Some(WAITS.into());
+    };
+    let message = || review.message.clone().unwrap_or("レビュー中".into());
+    // 前の head に戻した PR のカードには、あとから読んだ別の head の記録が出る。差し戻しや見送りも、ここで知らせる。
+    let returned = latest_review(state, config, pr).is_some_and(|latest| latest.id != review.id);
+    match review.state {
+        PrReviewState::Reviewing | PrReviewState::Judging => Some(message()),
+        PrReviewState::Declined if super::reread::wanted(review, pr) => Some(WAITS.into()),
+        PrReviewState::Declined if returned => {
+            Some("前にレビューで差し戻した変更に戻っている".into())
+        }
+        PrReviewState::Held if returned => Some(review.judgment.clone().unwrap_or_else(message)),
+        PrReviewState::Enqueued if returned && !pr.auto_merge => {
+            Some("前にレビューを通した変更に戻ったが、キューに入れ直せていない".into())
+        }
+        PrReviewState::Enqueued if held(pr) => {
+            Some("レビューは通ったが、キューから外れて `merge:held` が残っている".into())
+        }
+        _ => None,
+    }
+}
+
+impl Service {
+    /// `open`（この回に読んだ開いている PR）から、進まないかもしれない PR を書き出す。
+    pub(super) fn note_stuck(
+        &self,
+        queue: &MergeQueue,
+        config: &QueueRepo,
+        state: &StoredState,
+        open: &[QueuePr],
+    ) {
+        let list = open
+            .iter()
+            .filter_map(|pr| {
+                Some(Stuck {
+                    project: config.project.clone(),
+                    pr: GitHubItem::new(config.repo.clone(), IssueNumber(pr.number)),
+                    title: pr.title.clone(),
+                    why: why(queue, state, config, pr)?,
+                })
+            })
+            .collect();
+        lock(&queue.stuck).insert(super::conflicts::repo_name(config), list);
+    }
+
+    /// 停止中と保護中は、レビューを通しても入れない。止まりには数えず、再開したあとに見直す。
+    pub(super) fn forget_stuck(&self, queue: &MergeQueue, config: &QueueRepo) {
+        lock(&queue.stuck).remove(&super::conflicts::repo_name(config));
+    }
+
+    /// 独立レビューを使うリポジトリの、進まないかもしれない PR。
+    pub(in crate::service) fn stuck_prs(&self) -> StuckPrs {
+        let mut found = StuckPrs::default();
+        let Some(queue) = self.merge_queue.get() else {
+            return found;
+        };
+        let lists = lock(&queue.stuck);
+        for config in queue.repos.iter().filter(|config| config.agent_review) {
+            let name = super::conflicts::repo_name(config);
+            match lists.get(&name) {
+                Some(list) => found.prs.extend_from_slice(list),
+                None => {
+                    found.unseen.insert(name);
+                }
+            }
+        }
+        found
+    }
+}

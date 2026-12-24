@@ -17,11 +17,13 @@ use deck_api::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::command::{SystemRunner, stderr_excerpt};
-use crate::{AccountRunner, CommandRunner, Fetched, GhAccounts, SourceError, WorkSource};
+use crate::command::{SystemRunner, http_status, stderr_excerpt, write_failure};
+use crate::{
+    AccountRunner, CommandRunner, Fetched, GhAccounts, ProjectCatalog, SourceError, WorkSource,
+};
 
 /// 1回の一覧で取る件数の上限。届いたら一部しか取れていないので、失敗にする。
-const LIST_LIMIT: usize = 1000;
+pub(crate) const LIST_LIMIT: usize = 1000;
 
 /// `gh` が認証を求めるときの終了コード。
 const GH_EXIT_AUTH: i32 = 4;
@@ -303,12 +305,14 @@ pub(crate) fn column_from_status(status: &str) -> Result<Column, SourceError> {
 }
 
 /// `priority:0/1/2/3/4` を優先度にし、残りのラベルをタグにする。複数あれば高いほうを採る。
-/// 範囲外（`priority:5` など）は優先度にせずタグのまま残す。
+/// 範囲外（`priority:5` など）と、この版ではまだ付けない値（[`Priority::WRITABLE`] にない
+/// `priority:0`・`priority:4`）は、優先度にせずタグのまま残す。
 fn priority_and_tags(labels: &[Label]) -> (Option<Priority>, Vec<Tag>) {
     let mut priority: Option<Priority> = None;
     let mut tags = Vec::new();
     for label in labels {
-        let Some(found) = Priority::from_github_label(&label.name) else {
+        let Some(found) = Priority::from_github_label(&label.name).filter(|p| p.is_writable())
+        else {
             tags.push(Tag(label.name.clone()));
             continue;
         };
@@ -655,8 +659,41 @@ pub(crate) fn gh_json<T: DeserializeOwned>(
     gh_output_json(output, args)
 }
 
+/// `gh` を使って書き、応答の JSON を読む。断られて反映されないと分かる失敗は [`SourceError::Failed`] 以外で返す。
+pub(crate) fn gh_write_json<T: DeserializeOwned>(
+    runner: &(impl CommandRunner + ?Sized),
+    args: &[&str],
+) -> Result<T, SourceError> {
+    let output = runner.run("gh", args)?;
+    if output.code == Some(0) {
+        return gh_output_json(output, args);
+    }
+    // 権限の不足は GraphQL の応答の本文にも入るので、断られたかより先に見る。
+    if gh_unauthorized(&output) {
+        return gh_output_json(output, args);
+    }
+    let operation = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    let error = write_failure(&output, &format!("gh {operation}"));
+    // GraphQL の利用制限は、HTTP の番号のない文で来る。
+    let no_status = http_status(&output.stderr).is_none();
+    let limited = output.stderr.to_ascii_lowercase().contains("rate limit");
+    Err(match error {
+        SourceError::Failed(why) if no_status && limited => SourceError::Refused(why),
+        error => error,
+    })
+}
+
+/// `gh` の失敗が、アカウントの問題か（認証切れ、権限の不足）。
+pub(crate) fn gh_unauthorized(output: &crate::CommandOutput) -> bool {
+    output.code == Some(GH_EXIT_AUTH)
+        || output.stderr.contains("HTTP 401")
+        || output.stderr.contains("gh auth login")
+        // GitHub Projects を読むには `read:project` の権限が要る。
+        || output.stderr.contains("required scopes")
+}
+
 /// `gh` の応答を読む。終わりのコードが失敗なら、アカウントの問題かどうかを見分けて失敗にする。
-fn gh_output_json<T: DeserializeOwned>(
+pub(crate) fn gh_output_json<T: DeserializeOwned>(
     output: crate::CommandOutput,
     args: &[&str],
 ) -> Result<T, SourceError> {
@@ -664,12 +701,7 @@ fn gh_output_json<T: DeserializeOwned>(
     let operation = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
     if output.code != Some(0) {
         let message = format!("gh {operation}: {}", stderr_excerpt(&output));
-        let unauthorized = output.code == Some(GH_EXIT_AUTH)
-            || output.stderr.contains("HTTP 401")
-            || output.stderr.contains("gh auth login")
-            // GitHub Projects を読むには `read:project` の権限が要る。
-            || output.stderr.contains("required scopes");
-        return Err(if unauthorized {
+        return Err(if gh_unauthorized(&output) {
             SourceError::Unauthorized(message)
         } else {
             SourceError::Failed(message)
@@ -683,7 +715,7 @@ fn gh_output_json<T: DeserializeOwned>(
 /// `gh` を使う [`WorkSource`]。
 #[derive(Debug, Clone)]
 pub struct GitHubSource<R = SystemRunner> {
-    projects: Vec<ProjectConfig>,
+    catalog: ProjectCatalog,
     runner: R,
     /// owner ごとの `gh` のアカウント。
     accounts: GhAccounts,
@@ -694,15 +726,15 @@ pub struct GitHubSource<R = SystemRunner> {
 }
 
 impl GitHubSource {
-    pub fn new(projects: Vec<ProjectConfig>) -> Self {
-        Self::with_runner(projects, SystemRunner::reads())
+    pub fn new(catalog: impl Into<ProjectCatalog>) -> Self {
+        Self::with_runner(catalog, SystemRunner::reads())
     }
 }
 
 impl<R: CommandRunner> GitHubSource<R> {
-    pub fn with_runner(projects: Vec<ProjectConfig>, runner: R) -> Self {
+    pub fn with_runner(catalog: impl Into<ProjectCatalog>, runner: R) -> Self {
         Self {
-            projects,
+            catalog: catalog.into(),
             runner,
             accounts: GhAccounts::default(),
             boards: SharedBoards::default(),
@@ -1066,8 +1098,9 @@ fn complete(count: usize, args: &[&str]) -> Result<(), SourceError> {
 
 impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     fn fetch_projects(&self) -> Result<Fetched<ProjectSummary>, SourceError> {
-        let items = self
-            .projects
+        let catalog = self.catalog.snapshot();
+        let items = catalog
+            .projects()
             .iter()
             .map(|project| ProjectSummary {
                 id: project.id.clone(),
@@ -1102,7 +1135,9 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     /// - Issue の一覧か PR の一覧が取れないリポジトリは、取らない。
     /// - 列などが読めない Issue は、その Issue だけを除く。
     fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError> {
-        let checks = rate_limit_failures(&self.runner, &self.accounts, &self.projects, false);
+        let catalog = self.catalog.snapshot();
+        let projects = catalog.projects();
+        let checks = rate_limit_failures(&self.runner, &self.accounts, projects, false);
         let limited = checks.failures;
         let viewers = checks.viewers;
         if let Ok(mut known) = self.viewers.lock() {
@@ -1113,7 +1148,7 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
             problems.push(error.clone());
         }
         let mut items = Vec::new();
-        for project in &self.projects {
+        for project in projects {
             let skipped = project_owners(std::slice::from_ref(project)).any(|owner| {
                 limited
                     .iter()
@@ -1163,8 +1198,9 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     ///
     /// 差分は GitHub が返す全文を入れる。`detail=summary` で落とすのは呼ぶ側。
     fn fetch_work_detail(&self, work: &WorkRef) -> Result<WorkDetail, SourceError> {
-        let project = self
-            .projects
+        let catalog = self.catalog.snapshot();
+        let project = catalog
+            .projects()
             .iter()
             .find(|project| project.id == work.project && project.repos.contains(&work.repo))
             .ok_or_else(|| {
@@ -1270,6 +1306,7 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     }
 }
 
+mod idea_materials;
 mod triage;
 
 #[cfg(test)]

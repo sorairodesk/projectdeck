@@ -67,8 +67,9 @@ fn github_board() -> GitHubBoard {
     }
 }
 
-struct Harness {
-    service: Service,
+/// 企画「deck」の看板があるサービス。看板のほかの試験（見張りなど）も使う。
+pub(in crate::service) struct Harness {
+    pub(in crate::service) service: Service,
     board: Arc<FakeBoard>,
     clock: Arc<TestClock>,
     work_fetches: Arc<AtomicUsize>,
@@ -118,6 +119,7 @@ fn build(works: Vec<WorkSummary>, github_projects_write: bool) -> Harness {
         vault_exclude_names: Vec::new(),
         devices: crate::Devices::none(),
         gh_accounts: Default::default(),
+        host: Arc::new(crate::UnwiredHostObserver),
     })
     .unwrap();
     Harness {
@@ -129,11 +131,16 @@ fn build(works: Vec<WorkSummary>, github_projects_write: bool) -> Harness {
     }
 }
 
-fn harness() -> Harness {
+pub(in crate::service) fn harness() -> Harness {
     harness_with(Vec::new())
 }
 
 impl Harness {
+    /// 別のスレッドからも使うサービスと、そのデータのフォルダ。
+    pub(in crate::service) fn shared(self) -> (Arc<Service>, tempfile::TempDir) {
+        (Arc::new(self.service), self._home)
+    }
+
     fn set_time(&self, unix_secs: i64) {
         self.clock.0.store(unix_secs, Ordering::SeqCst);
         self.board.state.lock().unwrap().now = unix_secs;
@@ -1150,4 +1157,176 @@ fn a_given_up_label_is_queued_again_even_when_the_column_matches() {
     h.service.send_board_moves().unwrap();
     assert_eq!(h.label_writes(), [(1, true)]);
     assert!(h.pending().is_empty());
+}
+
+/// 看板への書き込みを止め、「採用」ラベルだけを書く設定（#775）。
+fn labels_only(works: Vec<WorkSummary>) -> Harness {
+    let h = build(works, false);
+    h.service.set_adopted_label_write(true);
+    h
+}
+
+/// 看板を止めても、採用のラベルは付き外しする。看板には1回も書かず、列は残して、戻したときに送る。
+#[test]
+fn the_label_is_written_while_the_board_is_stopped() {
+    let mut h = labels_only(vec![issue_work(1, &[])]);
+    h.service.poll_works().unwrap();
+    // 看板を読めなくても、看板に項目がなくても書ける。
+    h.board.state.lock().unwrap().fail_fetch = Some(SourceError::Failed("看板がない".into()));
+    h.move_track(Column::Todo, "adopt");
+    h.sync();
+    assert_eq!(h.label_writes(), [(1, true)]);
+    assert!(h.written().is_empty());
+    assert_eq!(h.pending(), [(1, 0)]);
+    assert_eq!(h.source().held_writes, Some(1));
+    // 同じ待ちを、次の回にまた書かない（人が外したラベルを付け直さない）。
+    h.board.state.lock().unwrap().labels.clear();
+    h.sync();
+    assert_eq!(h.label_writes(), [(1, true)]);
+    // 書くものがない間は、利用枠も調べない（送る回ごとに `gh` を呼び続けない）。
+    h.board.state.lock().unwrap().fail_fetch = None;
+    h.sync();
+    h.board.state.lock().unwrap().fail_quota = Some(SourceError::Failed("利用枠".into()));
+    h.service.send_board_moves().unwrap();
+    assert_eq!(h.source().message, None);
+    h.board.state.lock().unwrap().fail_quota = None;
+    h.board.state.lock().unwrap().fail_fetch = Some(SourceError::Failed("看板がない".into()));
+    h.board
+        .state
+        .lock()
+        .unwrap()
+        .labels
+        .push((item(1), "採用".into()));
+
+    h.move_track(Column::Idea, "back");
+    h.sync();
+    assert_eq!(h.label_writes(), [(1, true), (1, false)]);
+    h.move_track(Column::Todo, "again");
+    h.move_track(Column::InProgress, "start");
+    h.sync();
+    assert_eq!(h.label_writes(), [(1, true), (1, false), (1, true)]);
+    assert!(h.written().is_empty());
+
+    // 看板への書き込みを戻すと、残していた列をすぐ送る。
+    h.board.state.lock().unwrap().fail_fetch = None;
+    h.service.github_projects_write = true;
+    h.service.send_board_moves().unwrap();
+    assert_eq!(h.written(), [(1, Column::InProgress)]);
+    assert_eq!(h.label_writes().len(), 3);
+    assert!(h.pending().is_empty());
+}
+
+/// `github_projects_write` だけを `false` にした設定（試しの Deck）では、GitHub に何も書かない。
+#[test]
+fn nothing_is_written_when_only_the_board_setting_is_off() {
+    let h = build(vec![issue_work(1, &[])], false);
+    h.service.poll_works().unwrap();
+    h.move_track(Column::Todo, "adopt");
+    h.sync();
+    h.sync();
+    assert!(h.label_writes().is_empty());
+    assert!(h.written().is_empty());
+    assert_eq!(h.pending(), [(1, 0)]);
+}
+
+/// ラベルだけを `false` にすると、列は写し、ラベルには触らない。
+#[test]
+fn the_label_can_be_stopped_alone() {
+    let h = harness_with(vec![issue_work(1, &[])]);
+    h.service.set_adopted_label_write(false);
+    h.service.poll_works().unwrap();
+    h.move_track(Column::Todo, "adopt");
+    h.sync();
+    assert_eq!(h.written(), [(1, Column::Todo)]);
+    assert!(h.label_writes().is_empty());
+    assert!(h.pending().is_empty());
+}
+
+/// 看板を止めている間にラベルを書けなければ、失敗を見せて再試行する。諦めても1日おいて送り直し、
+/// 看板の Status が Done のまま残っていても捨てない。つなぐ Track がなくなれば捨てる。
+#[test]
+fn a_failed_label_is_retried_while_the_board_is_stopped() {
+    for archived in [false, true] {
+        let h = labels_only(vec![issue_work(1, &[])]);
+        h.service.poll_works().unwrap();
+        h.move_on_github(1, Column::Done, T0);
+        h.move_track(Column::Todo, "adopt");
+        give_up(&h);
+        let message = h.source().message.unwrap();
+        assert!(message.contains("採用のラベルを書けない"), "{message}");
+        assert!(message.contains("再試行をやめた"), "{message}");
+        let last = T0 + i64::from(OUTBOX_MAX_ATTEMPTS) * 3_600;
+        h.set_time(last + 86_399);
+        h.sync();
+        assert!(h.label_writes().is_empty());
+        assert_eq!(h.pending(), [(1, OUTBOX_MAX_ATTEMPTS)]);
+
+        if archived {
+            let mut track = h.track();
+            track.archived_at = Some(at(last));
+            let mut inner = lock(&h.service.inner);
+            h.service
+                .record(&mut inner, at(last), DeckEvent::TrackUpdated(track))
+                .unwrap();
+        }
+        h.set_time(last + 86_400);
+        h.service.send_board_moves().unwrap();
+        if archived {
+            assert!(h.label_writes().is_empty());
+            assert!(h.pending().is_empty());
+        } else {
+            assert_eq!(h.label_writes(), [(1, true)]);
+            assert_eq!(h.pending(), [(1, 0)]);
+        }
+        assert_eq!(h.source().message, None);
+        assert!(h.written().is_empty());
+    }
+}
+
+/// 入口を通った dot の書き込みが `runtime` を待つ間に停止したら、待ったあとで何も記録しない（#773）。
+#[test]
+fn a_dot_write_that_waited_through_a_pause_records_nothing() {
+    let h = harness();
+    let dot = CoordinatorId(crate::coordinator::GLOBAL_COORDINATOR.into());
+    h.add_track(&[1]);
+    let tracks = || lock(&h.service.inner).store.state().unwrap().tracks;
+    let before = tracks();
+    let held = lock(&h.service.runtime);
+    std::thread::scope(|scope| {
+        let (service, id) = (&h.service, before[0].id.clone());
+        let write = scope.spawn(move || {
+            let to = serde_json::json!({ "track": id, "column": "done", "reason": "済んだ" });
+            service.dot_write(&dot, "move_track", &to)
+        });
+        // 書き込みが入口の確かめを過ぎて、ロックを待つまで置く。先に停止しても、断られることは同じ。
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        service.bot_test_pause_now();
+        drop(held);
+        let refused = write.join().unwrap().unwrap_err();
+        assert!(refused.message.contains("停止中"), "{refused:?}");
+    });
+    assert_eq!(tracks(), before);
+    assert!(h.pending().is_empty(), "看板への書き込みも積まない");
+}
+
+/// `runtime` を待つ間に停止した書き込みは、頼みの中身を調べる前に断る。調べる途中で予算やアカウントの
+/// 判断待ちを開くことがあるため（#773）。
+#[test]
+fn a_dot_write_that_waited_through_a_pause_is_refused_before_it_is_read() {
+    let h = harness();
+    let dot = CoordinatorId(crate::coordinator::GLOBAL_COORDINATOR.into());
+    let held = lock(&h.service.runtime);
+    std::thread::scope(|scope| {
+        let service = &h.service;
+        let write = scope.spawn(move || {
+            let to =
+                serde_json::json!({ "track": "ない Track", "column": "done", "reason": "済んだ" });
+            service.dot_write(&dot, "move_track", &to)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        service.bot_test_pause_now();
+        drop(held);
+        let refused = write.join().unwrap().unwrap_err();
+        assert!(refused.message.contains("停止中"), "{refused:?}");
+    });
 }

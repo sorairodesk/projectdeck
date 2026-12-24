@@ -4,6 +4,8 @@ mod agent_config;
 mod attention_limits;
 mod attention_pressure;
 mod board;
+mod bot_control;
+mod bot_outbox;
 mod coordinator;
 mod decision_explanation;
 mod harness;
@@ -50,6 +52,10 @@ impl From<std::io::Error> for StoreError {
     }
 }
 
+/// この版が読める保存先の版。`deck-service --features` が `store-v<番号>` として出し、deckctl が版と一緒に書いておく。
+/// 保存先の `min_reader` がこれより大きければ、この版では開けない（`docs/data-compat.md`）。
+pub const SUPPORTED_SCHEMA: u32 = SUPPORTED.0;
+
 /// SQLite のファイルに保存する [`DeckStore`]。
 pub struct SqliteStore {
     pub(crate) connection: Connection,
@@ -57,6 +63,8 @@ pub struct SqliteStore {
     /// セッションを初めて記録した時刻（[`AgentSession::started_at`]）の覚え。版は消さないので、一度
     /// 分かった時刻は変わらない。
     started: Mutex<Started>,
+    /// #773 の表を知らない版に開かせてはいけない間かの決まり。
+    bot_reader_rule: Option<crate::BotReaderRule>,
 }
 
 /// [`SqliteStore::started`] の中身。
@@ -84,7 +92,9 @@ impl SqliteStore {
         }
         let mut connection = Connection::open(&location.database)?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        if let Found::Deck(version) = inspect(&connection, migrations.len())?
+        let found = inspect(&connection, migrations.len())?;
+        schema::check_bot_control(&connection)?;
+        if let Found::Deck(version) = found
             && (version.0 as usize) < migrations.len()
         {
             backup_into_dir(
@@ -96,12 +106,14 @@ impl SqliteStore {
         }
         connection.pragma_update(None, "foreign_keys", false)?;
         schema::migrate(&mut connection, migrations)?;
+        schema::check_bot_control(&connection)?;
         schema::raise_min_reader(&mut connection, migrations.len())?;
         connection.pragma_update(None, "foreign_keys", true)?;
         Ok(Self {
             connection,
             location,
             started: Mutex::default(),
+            bot_reader_rule: None,
         })
     }
 
@@ -257,6 +269,7 @@ impl DeckStore for SqliteStore {
         let (rev, revs) = apply_events_revs(&tx, at, &write.events)?;
         decision_explanation::finish(&tx, at, &write, &plan, &revs)?;
         board::enqueue(&tx, at, &write.moves)?;
+        send_queue::append(&tx, &write.queue)?;
         if let Some(IdempotentResponse { key, response }) = &write.response {
             tx.execute(
                 "INSERT INTO idempotency(key, response) VALUES (?1, ?2)",
@@ -540,11 +553,29 @@ impl DeckStore for SqliteStore {
         )
     }
 
-    fn latest_message_seqs(
+    fn tool_calls(
+        &self,
+        session: &SessionId,
+        names: &[&str],
+        after: Option<u32>,
+    ) -> Result<Vec<crate::ToolCall>, StoreError> {
+        read::tool_calls(&self.connection, session, names, after)
+    }
+
+    fn tool_outputs(
+        &self,
+        session: &SessionId,
+        calls: &[String],
+        after: Option<u32>,
+    ) -> Result<Vec<crate::ToolOutput>, StoreError> {
+        read::tool_outputs(&self.connection, session, calls, after)
+    }
+
+    fn latest_messages(
         &self,
         sessions: &[SessionId],
-    ) -> Result<std::collections::HashMap<SessionId, u32>, StoreError> {
-        read::latest_message_seqs(&self.connection, sessions)
+    ) -> Result<std::collections::HashMap<SessionId, (u32, deck_api::Timestamp)>, StoreError> {
+        read::latest_messages(&self.connection, sessions)
     }
 
     fn finished_turns(
@@ -812,8 +843,9 @@ mod tests {
         ));
     }
 
+    /// 開くだけでは下げない（理由がなくなったときに下げるのは、理由ごとの計算だけ。`bot_control.rs`）。
     #[test]
-    fn min_reader_is_never_lowered() {
+    fn opening_never_lowers_min_reader() {
         let dir = tempfile::tempdir().unwrap();
         let location = location(dir.path());
         drop(SqliteStore::open(location.clone()).unwrap());

@@ -232,6 +232,7 @@ mod tests {
             hint: None,
             kind: ApiErrorKind::Invalid,
             message: "だめ".into(),
+            approval_kind: None,
         };
         let (endpoint, server) = serve(answer(
             "400 Bad Request",

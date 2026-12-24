@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use deck_api::{ContentBlock, ConversationMessage, SpanKind, SpanStatus, SpanTokens, TraceSpan};
 
 use crate::agent_list;
-use crate::trace::{duration_text, status_label};
+use crate::sort::SmallSort;
+use crate::trace::{CostSum, LlmCosts, duration_text, status_label};
 
 /// 字下げの深さの上限。
 const MAX_DEPTH: usize = 6;
@@ -32,7 +33,7 @@ pub struct AgentNode {
     pub label: String,
     /// 長さと状態（本体にはない）。
     pub state: Option<AgentState>,
-    /// 「LLM 3回・入力 1.2k / 出力 340」のような、このエージェント自身の呼び出しのまとめ。
+    /// 「LLM 3回・入力 1.2k / 出力 340・約$0.12」のような、このエージェント自身の呼び出しのまとめ。
     pub usage: String,
     /// 「Bash 4・Read 2・ほか 3回」のような、このエージェント自身の道具の内訳。
     pub tools: Option<String>,
@@ -49,8 +50,14 @@ pub struct AgentState {
 
 /// スパンからサブエージェントの木を組み、上から順の行にする。サブエージェントが1つもなければ空。
 /// `labels` は呼んだツールの ID からその説明（[`labels`] で作る）。`now_ms` は終わっていない
-/// サブエージェントの今までの長さを測るための今の時刻（UNIX 時刻のミリ秒）。
-pub fn tree(spans: &[TraceSpan], labels: &HashMap<String, String>, now_ms: i64) -> Vec<AgentNode> {
+/// サブエージェントの今までの長さを測るための今の時刻（UNIX 時刻のミリ秒）。`costs` があれば、それぞれの
+/// エージェント自身の LLM の呼び出しの金額の合計も出す。
+pub fn tree(
+    spans: &[TraceSpan],
+    costs: Option<&LlmCosts>,
+    labels: &HashMap<String, String>,
+    now_ms: i64,
+) -> Vec<AgentNode> {
     let ids: HashSet<&str> = spans.iter().map(|s| s.span_id.as_str()).collect();
     let mut children: HashMap<&str, Vec<&TraceSpan>> = HashMap::new();
     let mut roots = Vec::new();
@@ -63,9 +70,9 @@ pub fn tree(spans: &[TraceSpan], labels: &HashMap<String, String>, now_ms: i64) 
         }
     }
     for list in children.values_mut() {
-        list.sort_by_key(|s| s.started_ms);
+        list.small_sort_by_key(|s| s.started_ms);
     }
-    roots.sort_by_key(|s| s.started_ms);
+    roots.small_sort_by_key(|s| s.started_ms);
     let is_agent = |span: &TraceSpan| {
         span.kind == SpanKind::Tool && children.contains_key(span.span_id.as_str())
     };
@@ -76,7 +83,7 @@ pub fn tree(spans: &[TraceSpan], labels: &HashMap<String, String>, now_ms: i64) 
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
     // 本体：根から、サブエージェントの中には入らずにたどる。
-    let main = own_calls(&roots, &children, &is_agent, &mut seen);
+    let main = own_calls(&roots, &children, costs, &is_agent, &mut seen);
     let turns = roots.iter().filter(|s| s.kind == SpanKind::Turn).count();
     let mut usage = main.usage();
     if turns > 0 {
@@ -97,7 +104,7 @@ pub fn tree(spans: &[TraceSpan], labels: &HashMap<String, String>, now_ms: i64) 
             .get(agent.span_id.as_str())
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let calls = own_calls(inner, &children, &is_agent, &mut seen);
+        let calls = own_calls(inner, &children, costs, &is_agent, &mut seen);
         let (status, class) = status_label(agent.status);
         rows.push(AgentNode {
             key: agent.span_id.clone(),
@@ -126,6 +133,8 @@ pub fn tree(spans: &[TraceSpan], labels: &HashMap<String, String>, now_ms: i64) 
 struct Calls<'a> {
     llm: usize,
     tokens: SpanTokens,
+    /// 金額の目安。金額の届かない前の版のサービスでは、何も足さない。
+    cost: CostSum,
     tools: BTreeMap<String, usize>,
     /// この中で呼んだサブエージェント（始まった順）。
     agents: Vec<&'a TraceSpan>,
@@ -148,6 +157,10 @@ impl Calls<'_> {
                 agent_list::tokens(i64::from(self.tokens.cache_read))
             ));
         }
+        if let Some(cost) = self.cost.text() {
+            text.push('・');
+            text.push_str(&cost);
+        }
         text
     }
 
@@ -156,7 +169,7 @@ impl Calls<'_> {
             return None;
         }
         let mut counts: Vec<(&String, &usize)> = self.tools.iter().collect();
-        counts.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        counts.small_sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
         let mut parts: Vec<String> = counts
             .iter()
             .take(TOOLS_SHOWN)
@@ -179,6 +192,7 @@ impl Calls<'_> {
 fn own_calls<'a>(
     start: &[&'a TraceSpan],
     children: &HashMap<&str, Vec<&'a TraceSpan>>,
+    costs: Option<&LlmCosts>,
     is_agent: &dyn Fn(&TraceSpan) -> bool,
     seen: &mut HashSet<&'a str>,
 ) -> Calls<'a> {
@@ -192,6 +206,9 @@ fn own_calls<'a>(
             SpanKind::Turn => {}
             SpanKind::Llm => {
                 calls.llm += 1;
+                if let Some(costs) = costs {
+                    calls.cost.add(costs.get(&span.span_id).copied());
+                }
                 if let Some(tokens) = &span.tokens {
                     calls.tokens.input += tokens.input;
                     calls.tokens.output += tokens.output;
@@ -210,7 +227,7 @@ fn own_calls<'a>(
             stack.extend(list.iter().rev().copied());
         }
     }
-    calls.agents.sort_by_key(|s| s.started_ms);
+    calls.agents.small_sort_by_key(|s| s.started_ms);
     calls
 }
 
@@ -323,13 +340,13 @@ mod tests {
             span("llm:1", Some("turn"), SpanKind::Llm, "opus", 10),
             span("toolu_1", Some("turn"), SpanKind::Tool, "Bash", 20),
         ];
-        assert!(tree(&spans, &HashMap::new(), T0).is_empty());
+        assert!(tree(&spans, None, &HashMap::new(), T0).is_empty());
     }
 
     #[test]
     fn subagents_nest_under_the_agent_that_called_them() {
         let labels = HashMap::from([("toolu_a".to_string(), "Explore：設定を探す".to_string())]);
-        let rows = tree(&sample(), &labels, T0);
+        let rows = tree(&sample(), None, &labels, T0);
         let shape: Vec<(&str, usize)> = rows.iter().map(|r| (r.key.as_str(), r.depth)).collect();
         assert_eq!(
             shape,
@@ -344,7 +361,7 @@ mod tests {
 
     #[test]
     fn each_agent_counts_only_its_own_calls() {
-        let rows = tree(&sample(), &HashMap::new(), T0);
+        let rows = tree(&sample(), None, &HashMap::new(), T0);
         // 本体：LLM 1回、道具は Task 2回と Bash 1回（サブエージェントの中の Bash は数えない）。
         assert_eq!(rows[0].usage, "ターン 1・LLM 1回・入力 1.0k / 出力 200");
         assert_eq!(rows[0].tools.as_deref(), Some("Task 2・Bash 1"));
@@ -355,12 +372,37 @@ mod tests {
     }
 
     #[test]
+    fn each_agent_adds_up_its_own_costs_and_says_when_some_are_unknown() {
+        let mut spans = sample();
+        spans.push(span("llm:a2", Some("toolu_a"), SpanKind::Llm, "sonnet", 55));
+        spans.push(span("llm:c2", Some("toolu_c"), SpanKind::Llm, "new", 85));
+        // 本体 1、a は 2回とも、c は 2回のうち 1回だけ金額が分かる。b は分からない。
+        let costs = LlmCosts::from([
+            ("llm:1".into(), 500_000),
+            ("llm:a1".into(), 120_000),
+            ("llm:a2".into(), 30_000),
+            ("llm:c1".into(), 70_000),
+        ]);
+        let rows = tree(&spans, Some(&costs), &HashMap::new(), T0);
+        let usage: Vec<&str> = rows.iter().map(|r| r.usage.as_str()).collect();
+        assert_eq!(
+            usage,
+            [
+                "ターン 1・LLM 1回・入力 1.0k / 出力 200・約$0.50",
+                "LLM 2回・入力 2.0k / 出力 400・約$0.15",
+                "LLM 1回・入力 1.0k / 出力 200・金額は不明",
+                "LLM 2回・入力 2.0k / 出力 400・約$0.07（一部不明）",
+            ]
+        );
+    }
+
+    #[test]
     fn a_running_subagent_measures_until_now() {
         let mut spans = sample();
         let a = spans.iter_mut().find(|s| s.span_id == "toolu_c").unwrap();
         a.status = SpanStatus::Running;
         a.duration_ms = None;
-        let rows = tree(&spans, &HashMap::new(), T0 + 70 + 65_000);
+        let rows = tree(&spans, None, &HashMap::new(), T0 + 70 + 65_000);
         let state = rows[3].state.as_ref().unwrap();
         assert_eq!(state.duration, "1分05秒");
         assert_eq!(state.class, "trace-running");
@@ -381,7 +423,7 @@ mod tests {
                 2 + i as i64,
             ));
         }
-        let rows = tree(&spans, &HashMap::new(), T0);
+        let rows = tree(&spans, None, &HashMap::new(), T0);
         assert_eq!(
             rows[1].tools.as_deref(),
             Some("E 2・A 1・B 1・C 1・ほか 2回")

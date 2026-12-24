@@ -1,5 +1,9 @@
+use std::sync::atomic::AtomicBool;
+
+use crate::attachments::{upload, with_images};
 use crate::common::*;
-use crate::dot::MESSAGES;
+use crate::dot::{MESSAGES, dot_harness, written};
+use crate::duet::duet_tool;
 
 // ---- 送る欄の順番待ち ----
 
@@ -197,7 +201,7 @@ async fn sessions_from_the_previous_run_resume_the_same_conversation() {
     assert_eq!(spec.start, StartFrom::Resume(id.clone()));
     assert_eq!(spec.role, SessionRole::Work);
     assert_eq!(spec.model.as_deref(), Some("opus"));
-    assert!(spec.allowed_tools.iter().any(|t| t == "Bash(cargo:*)"));
+    assert!(spec.allowed_tools.iter().any(|t| t == "Bash(cargo test:*)"));
     assert_eq!(h.sent_to(&id), ["続きをお願い"]);
 }
 
@@ -313,4 +317,211 @@ async fn messages_to_a_working_dot_wait_for_the_turn_to_end() {
         ApiErrorKind::NotFound,
     )
     .await;
+}
+
+// ---- 発言の行・再送の鍵・応答を、一緒に保存する（#804） ----
+
+/// 再送の鍵の保存だけを失敗させられる Harness。
+pub(crate) fn harness_failing_keys() -> (Harness, Arc<AtomicBool>) {
+    let store = MemoryStore::default();
+    let failing = store.fail_keyed_writes.clone();
+    let h = harness_with(store);
+    h.service.poll_works().unwrap();
+    (h, failing)
+}
+
+async fn drain(h: &Harness) {
+    let body = serde_json::json!({ "secs": 600 });
+    read::<serde_json::Value>(h.post(deck_service::DRAIN_PATH, &body).await).await;
+}
+
+/// 鍵を保存できない間に送ると失敗を返して行を残さず、同じ鍵で送り直すと1行だけためる。さらに送り直しても増えない。
+async fn kept_once(h: &Harness, failing: &AtomicBool, path: &str, queue: &str) {
+    let request = say("一度だけ", "once");
+    let texts = async || -> Vec<String> {
+        let list = h.queue(queue).await;
+        list.messages.into_iter().map(|m| m.text).collect()
+    };
+    failing.store(true, Ordering::SeqCst);
+    let refused = h.post(path, &request).await;
+    failing.store(false, Ordering::SeqCst);
+    let status = refused.status();
+    let left = texts().await;
+    assert!(h.post(path, &request).await.status().is_success());
+    let resent = texts().await;
+    assert_eq!(
+        resent,
+        ["一度だけ"],
+        "送り直すと {} 行になった",
+        resent.len()
+    );
+    assert!(!status.is_success(), "鍵を保存できないのに受け付けた");
+    assert!(left.is_empty(), "失敗したのに行が残った: {left:?}");
+
+    let again: serde_json::Value = read(h.post(path, &request).await).await;
+    let outcome = again.get("outcome").unwrap_or(&again);
+    assert_eq!(outcome["duplicate"], true);
+    assert_eq!(texts().await, ["一度だけ"]);
+    image_marked_when_kept(h, failing, path).await;
+}
+
+/// 添えた画像は、保存に失敗したら「添えた」ことにせず、送り直しで使える。ためたあとは、別の発言に添えられない。
+pub(crate) async fn image_marked_when_kept(h: &Harness, failing: &AtomicBool, path: &str) {
+    let image: AttachmentRef = read(h.raw(upload("up", "image/png", small_png(1))).await).await;
+    let request = with_images("見て", &[&image], "image");
+    failing.store(true, Ordering::SeqCst);
+    assert!(!h.post(path, &request).await.status().is_success());
+    failing.store(false, Ordering::SeqCst);
+    let kept = h.post(path, &request).await;
+    assert!(kept.status().is_success(), "保存に失敗したのに印が付いた");
+    let other = with_images("また", &[&image], "other");
+    error(h.post(path, &other).await, ApiErrorKind::Invalid).await;
+}
+
+#[tokio::test]
+async fn a_message_to_a_working_session_is_kept_with_its_key_or_not_at_all() {
+    let (h, failing) = harness_failing_keys();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    let path = format!("/v2/sessions/{id}/messages");
+    kept_once(&h, &failing, &path, &queue_paths::session(&id)).await;
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    let sent = h.sent_to(&id);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[0] == "一度だけ" && sent[1].starts_with("見て"));
+}
+
+#[tokio::test]
+async fn a_message_while_draining_is_kept_with_its_key_or_not_at_all() {
+    let (h, failing) = harness_failing_keys();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    drain(&h).await;
+    let path = format!("/v2/sessions/{id}/messages");
+    kept_once(&h, &failing, &path, &queue_paths::session(&id)).await;
+}
+
+#[tokio::test]
+async fn a_message_to_a_working_dot_is_kept_with_its_key_or_not_at_all() {
+    let (h, failing) = harness_failing_keys();
+    let first = h.say(MESSAGES, "相談", "w1").await;
+    h.owned_state(
+        &first.session,
+        SessionState::Working,
+        SessionRole::Coordinator,
+    );
+    let queue = queue_paths::coordinator(&CoordinatorId("global".into()));
+    kept_once(&h, &failing, MESSAGES, &queue).await;
+}
+
+/// 空いている dot にも、版の切り替え中は渡さずにためる。
+#[tokio::test]
+async fn a_message_to_a_dot_while_draining_is_kept_with_its_key_or_not_at_all() {
+    let (h, failing) = harness_failing_keys();
+    let first = h.say(MESSAGES, "相談", "w1").await;
+    h.dot_turn(&first, 10, "はい", 100);
+    drain(&h).await;
+    let queue = queue_paths::coordinator(&CoordinatorId("global".into()));
+    kept_once(&h, &failing, MESSAGES, &queue).await;
+}
+
+/// 鍵のない窓口からの発言も、版の切り替え中は保存先にためる。
+#[tokio::test]
+async fn a_gateway_message_to_a_dot_while_draining_is_kept() {
+    let h = harness();
+    let first = h.say(MESSAGES, "相談", "w1").await;
+    h.dot_turn(&first, 10, "はい", 100);
+    drain(&h).await;
+    let app = mcp_router(h.service.clone());
+    let arguments = serde_json::json!({ "dot": "global", "text": "今の状況は？" });
+    let (is_error, text) = duet_tool(&app, "send_to_dot", arguments).await;
+    assert!(!is_error, "{text}");
+    let queued = h.coordinator_queue("global").await;
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert!(queued[0].ends_with("今の状況は？"));
+}
+
+/// dot への発言に添える「送らなかった知らせ」の数は、保存に失敗しても失わず、送り直したときに1回だけ添える。
+#[tokio::test]
+async fn a_failed_save_keeps_the_count_of_notices_not_sent_to_the_dot() {
+    let store = MemoryStore::default();
+    let failing = store.fail_keyed_writes.clone();
+    let (h, app) = dot_harness(store).await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    let started = written(&app, "start_track_session", start).await;
+    let worker = SessionId(started["session"].as_str().unwrap().into());
+    let path = "/v2/coordinators/project-p/messages";
+    let first = h.say(path, "相談", "w1").await;
+    h.dot_turn(&first, 10, "はい", 100);
+    let mut ask = attention("permission:w1", AttentionKind::Permission);
+    ask.session = Some(worker);
+    h.emit(vec![DeckEvent::AttentionOpened(ask)]);
+    drain(&h).await;
+
+    failing.store(true, Ordering::SeqCst);
+    let refused = h.post(path, &say("続き", "w2")).await;
+    assert!(!refused.status().is_success());
+    failing.store(false, Ordering::SeqCst);
+    assert!(h.say(path, "続き", "w2").await.outcome.queued);
+    let queued = h.coordinator_queue("project-p").await;
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert!(queued[0].starts_with("続き\n\n"), "{}", queued[0]);
+    assert!(
+        queued[0].contains("判断待ち（利用者が答える） 1 件"),
+        "{}",
+        queued[0]
+    );
+}
+
+/// 空いている相手へ直接渡した発言は、鍵を保存できなくても結果を返す（もう渡したので、断ると2回になる）。
+#[tokio::test]
+async fn a_message_already_handed_over_is_accepted_even_if_its_key_is_lost() {
+    let (h, failing) = harness_failing_keys();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    failing.store(true, Ordering::SeqCst);
+    let path = format!("/v2/sessions/{id}/messages");
+    let sent: SendOutcome = read(h.post(&path, &say("すぐ", "d1")).await).await;
+    assert!(!sent.queued);
+    assert_eq!(h.sent_to(&id), ["すぐ"]);
+}
+
+/// 受け付けたあと、応答を返す前に落ちて送り直しても1行のまま。画像に印を置く途中で落ちていれば、残りも置く。
+#[tokio::test]
+async fn a_message_resent_after_a_restart_stays_one_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let h = harness_in_data_dir(dir.path());
+        h.service.poll_works().unwrap();
+        h
+    };
+    let h = open();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    let path = format!("/v2/sessions/{id}/messages");
+    let one: AttachmentRef = read(h.raw(upload("a1", "image/png", small_png(1))).await).await;
+    let two: AttachmentRef = read(h.raw(upload("a2", "image/png", small_png(2))).await).await;
+    let request = with_images("一度だけ", &[&one, &two], "once");
+    let first: SendOutcome = read(h.post(&path, &request).await).await;
+    assert!(first.queued && !first.duplicate);
+    let kept = h.queue(&queue_paths::session(&id)).await;
+    drop(h);
+    let mark = dir.path().join(format!("attachments/{}.sent", two.id.0));
+    std::fs::remove_file(&mark).unwrap();
+
+    let h = open();
+    let again: SendOutcome = read(h.post(&path, &request).await).await;
+    assert!(again.queued && again.duplicate);
+    assert_eq!(h.queue(&queue_paths::session(&id)).await, kept);
+    assert!(mark.exists());
+
+    // 取り消した発言の画像には、再送でも印を戻さない。
+    let cancel = queue_paths::message(&kept.messages[0].id);
+    read::<QueuedMessage>(h.delete(&cancel).await).await;
+    assert!(!mark.exists());
+    let again: SendOutcome = read(h.post(&path, &request).await).await;
+    assert!(again.duplicate && !mark.exists());
 }

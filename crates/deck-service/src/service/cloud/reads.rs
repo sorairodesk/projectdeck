@@ -2,7 +2,7 @@
 //!
 //! 研究室など既定でない Claude のアカウントで動く企画は、窓口（Duet・Muse など）に会話と便りの本文を
 //! 出さない（[`super::sessions`]）。利用者が企画ごとに「窓口から読んでよい」にしたときだけ、
-//! `read_session`・`read_events`・`read_mailbox`・`list_sessions` が中身を返す。既定は読ませない。
+//! `read_session`・`read_events`・`read_mailbox`・`list_sessions`・`read_idea_judgments` が中身を返す。既定は読ませない。
 //!
 //! 変えられるのは利用者だけ：設定の API（`GET /v2/cloud/project-reads`、
 //! `PUT /v2/cloud/project-reads/{project}`。画面の API の待ち受けにだけあり、利用者のトークンで入る）と、
@@ -200,7 +200,7 @@ impl Service {
         json!({
             "projects": rows,
             "history": history,
-            "note": "既定でない Claude のアカウントの企画は、読んでよい（readable）にしたときだけ、窓口の read_session・read_events・read_mailbox・list_sessions が中身を返す。変えるのは PUT /v2/cloud/project-reads/{project}（readable）。",
+            "note": "既定でない Claude のアカウントの企画は、読んでよい（readable）にしたときだけ、窓口の read_session・read_events・read_mailbox・list_sessions・read_idea_judgments が中身を返す。変えるのは PUT /v2/cloud/project-reads/{project}（readable）。",
         })
     }
 

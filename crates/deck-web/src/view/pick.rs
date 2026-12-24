@@ -16,6 +16,7 @@ use wasm_bindgen::JsValue;
 
 use crate::route::{self, Page};
 use crate::sync::Shared;
+use crate::view::small::{Show, click_fn, effect};
 
 /// ボタンと取り付け先、bot の画面で共有する状態。
 #[derive(Clone, Copy)]
@@ -104,7 +105,7 @@ pub fn PickButton(pick: Pick) -> impl IntoView {
                 title="画面の要素を選んで、bot との会話に引用する"
                 data-pick-ignore=""
                 data-ui="quote-start"
-                on:click=on
+                on:click=click_fn(on)
             >
                 <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
                     <circle cx="10" cy="10" r="6.5" />
@@ -120,13 +121,13 @@ pub fn PickButton(pick: Pick) -> impl IntoView {
 #[component]
 pub fn PickHost(shared: Shared, page: RwSignal<Page>, pick: Pick) -> impl IntoView {
     // 照準のボタンを出すかを、いま見ている画面の企画で決める。
-    Effect::new(move |_| {
+    effect(move |_| {
         let project = page.with(|page| page.project().cloned());
         pick.project.set(project);
     });
     let host = NodeRef::<leptos::html::Div>::new();
     let mounting = StoredValue::new(false);
-    Effect::new(move |_| {
+    effect(move |_| {
         let Some(element) = host.get() else {
             return;
         };
@@ -157,11 +158,12 @@ pub fn PickHost(shared: Shared, page: RwSignal<Page>, pick: Pick) -> impl IntoVi
     view! { <div class="up-host" node_ref=host></div> }
 }
 
-/// このページの CSS の URL。版の印（`?v=`）を含むので、ページの `<link>` から読む。
+/// このページの CSS の URL。版の印（`?v=`）を含むので、ページの `<link>` から読む。色や大きさの変数だけの
+/// `tokens.css` が先に並んでいるので、名前で選ぶ（変数は shadow DOM の中へ引き継がれる）。
 fn page_stylesheet() -> Option<String> {
     web_sys::window()?
         .document()?
-        .query_selector("link[rel=\"stylesheet\"]")
+        .query_selector(r#"link[rel="stylesheet"][href*="/style.css"]"#)
         .ok()??
         .get_attribute("href")
 }

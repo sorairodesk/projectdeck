@@ -20,6 +20,8 @@ public enum AttentionMerge {
     static let askWithOptions = 0.4
     /// 比べる問いの文の長さの上限（文字）。
     static let askChars = 400
+    /// 似た質問への答えの食い違いを知らせる判断待ちの ID の頭。
+    static let answerConflictPrefix = "answer-conflict:"
     /// 食い違いを見る、閉じた判断待ちの古さの上限（秒）。
     public static let earlierSeconds: TimeInterval = 24 * 60 * 60
     /// 食い違いの注意に出す、前の答えの数の上限。
@@ -333,6 +335,10 @@ public enum AttentionMerge {
     /// 2件が似ているか。似ていれば、その理由。
     static func similar(_ a: Prepared, _ b: Prepared) -> String? {
         if a.kind != b.kind {
+            return nil
+        }
+        // 食い違いの判断待ち（#270）は1件ずつ別のことを聞いているので、文が似ていても組にしない。
+        if a.id.hasPrefix(answerConflictPrefix) || b.id.hasPrefix(answerConflictPrefix) {
             return nil
         }
         if a.kind == .permission {

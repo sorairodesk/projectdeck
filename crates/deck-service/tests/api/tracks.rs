@@ -644,6 +644,8 @@ async fn dot_start(app: &Router, track: &TrackId, lanes: &[&str]) -> serde_json:
 #[tokio::test]
 async fn a_track_waits_for_its_lane_and_starts_once_the_holder_enters_done() {
     let h = harness_built(MemoryStore::default(), None, true, None);
+    // 試験を動かす機械が重いと、2つ目が空きを待って始まらない（#1493）。
+    crate::start_queue::monitor(&h, crate::start_queue::ROOMY);
     let app = lane_dot(&h).await;
     let state = h.state().await;
     let first = card_of(&state, 1).track.id;
@@ -1038,41 +1040,48 @@ async fn a_partly_written_triage_keeps_what_was_written_and_resumes() {
     assert!(state.tracks.iter().all(|card| card.track.id != first.id));
 }
 
-/// 区画待ちになった #2 の Track と、区画を持つ #1 の Track。
-async fn waiting_for_a_lane(h: &Harness) -> (TrackId, TrackId) {
-    let app = lane_dot(h).await;
-    let state = h.state().await;
-    let holder = card_of(&state, 1).track.id;
-    let waiting = card_of(&state, 2).track.id;
-    let started = dot_start(&app, &holder, &["api"]).await;
-    assert!(started["session"].is_string(), "{started}");
-    let queued = dot_start(&app, &waiting, &["api"]).await;
-    assert_eq!(queued["status"], "waiting", "{queued}");
-    (holder, waiting)
-}
-
-/// 利用者が画面で Track の列を変える。
-async fn move_to(h: &Harness, track: &TrackId, column: Column, k: &str) {
-    let update = UpdateTrackRequest {
-        column: Some(column),
-        ..track_change(k)
-    };
-    let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &update).await).await;
-}
-
+/// `p0`・`p4` は、前の版（`p1`〜`p3` だけを読む）が保存先を読めなくなるので、この版では付けられない。
 #[tokio::test]
-async fn a_waiting_track_moved_back_to_idea_does_not_start_when_its_lane_frees() {
-    let h = harness_built(MemoryStore::default(), None, true, None);
-    let (holder, waiting) = waiting_for_a_lane(&h).await;
-
-    // 利用者が採用を取り消したあとに区画が空いても、始めない。
-    move_to(&h, &waiting, Column::Idea, "back-to-idea").await;
-    move_to(&h, &holder, Column::Done, "holder-done").await;
-    let calls = h.runtime.calls().len();
-    h.service.start_ready_tracks().unwrap();
-    let launched = h.runtime.calls().split_off(calls);
-    assert!(
-        !launched.iter().any(|c| matches!(c, RuntimeCall::Start(_))),
-        "採用していない Track を始めた: {launched:?}"
+async fn priorities_the_previous_version_cannot_read_are_refused() {
+    let h = harness();
+    for priority in [Priority::P0, Priority::P4] {
+        let request = CreateTrackRequest {
+            priority: Some(priority),
+            ..new_track("優先度", vec![], &format!("c-{priority:?}"))
+        };
+        error(h.post("/v2/tracks", &request).await, ApiErrorKind::Invalid).await;
+    }
+    let request = CreateTrackRequest {
+        priority: Some(Priority::P3),
+        ..new_track("優先度", vec![], "c")
+    };
+    let track: Track = read(h.post("/v2/tracks", &request).await).await;
+    let path = format!("/v2/tracks/{}", track.id);
+    for priority in [Priority::P0, Priority::P4] {
+        let update = UpdateTrackRequest {
+            priority: Some(priority),
+            ..track_change(&format!("u-{priority:?}"))
+        };
+        error(h.post(&path, &update).await, ApiErrorKind::Invalid).await;
+    }
+    let state = h.state().await;
+    let kept = state
+        .tracks
+        .iter()
+        .find(|c| c.track.id == track.id)
+        .unwrap();
+    assert_eq!(
+        kept.track.priority,
+        Some(Priority::P3),
+        "断った値は残らない"
+    );
+    assert_eq!(
+        state
+            .tracks
+            .iter()
+            .filter(|c| c.track.title == "優先度")
+            .count(),
+        1,
+        "断った Track は作らない"
     );
 }

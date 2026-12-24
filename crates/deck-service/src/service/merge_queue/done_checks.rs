@@ -14,6 +14,8 @@
 use deck_api::RepoRef;
 use deck_sources::MergeQueueGitHub;
 
+use super::reread::NO_AI;
+
 /// 1つの Issue から読む条件の数の上限。
 const MAX_CHECKS: usize = 20;
 /// コマンドの長さの上限（文字）。長いものは条件に数えない。
@@ -178,8 +180,10 @@ pub(crate) fn decline_reason(checks: &[(u32, Vec<DoneCheck>)], body: &str) -> Op
     let issues: Vec<String> = issues.iter().map(|n| format!("#{n}")).collect();
     Some(format!(
         "Issue {} の「完了の条件」のうち、PR の本文で確かめられないものがあるので差し戻した\
-         （AI のレビューは呼んでいない）:\n{}\n各コマンドを手元で走らせ、本文に「`コマンド` → exit 0」の形で\
-         1行ずつ結果を書いて push してください。期待と違う結果なら、直してから走らせ直してください",
+         {NO_AI}:\n{}\n各コマンドを手元で走らせ、本文に「`コマンド` → exit 0」の形で\
+         1行ずつ結果を書いてください（本文だけの直しなら push は要りません。\
+         Issue の条件の方を直したときも、PR の本文を1行変えると読み直します）。期待と違う結果なら、直して \
+         push してから走らせ直してください",
         issues.join("・"),
         lines.join("\n")
     ))

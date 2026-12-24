@@ -2,13 +2,15 @@
 //! 保存はしないので、応答と出来事を返すところで [`decorate`] を通す。鍵らしい文字列もここで伏せる。
 
 use deck_api::{
-    ActionImpact, AttentionAnswer, AttentionDisplay, AttentionItem, AttentionKind,
-    AttentionResolution, AttentionStatus, DiffPreview, PacketGap, PermissionRequest, RiskTier,
+    ActionImpact, AttentionAnswer, AttentionDisplay, AttentionId, AttentionItem, AttentionKind,
+    AttentionResolution, AttentionStatus, DiffPreview, DismissAnswer, PacketGap, PermissionRequest,
+    RiskTier,
 };
 use serde_json::{Map, Value};
 
 use crate::service::{
-    dot_write_editable, is_cloud_ask, is_dot_ask, is_dot_go, is_dot_write, is_promote,
+    SUPERSEDED_REASON, dot_write_editable, is_cloud_ask, is_dot_ask, is_dot_go, is_dot_write,
+    is_promote, is_release_ask,
 };
 
 /// 差分の見本の片側の上限（行）。
@@ -25,7 +27,10 @@ pub(crate) fn decorate(item: &mut AttentionItem) {
         kind_label: kind_label(item.kind).into(),
         title: title(item),
         recommendation: recommendation(item),
-        permission_input: item.permission.as_ref().map(permission_input),
+        permission_input: item
+            .permission
+            .as_ref()
+            .map(|p| permission_input(&item.id, p)),
         answer_summary: (item.status != AttentionStatus::Open).then(|| answer_summary(item)),
         // dot の書き込みの承認は、「以後も許可」を受け付けない。
         can_remember: item.kind == AttentionKind::Permission && !is_dot_write(&item.id),
@@ -398,6 +403,12 @@ fn dot_write_impact(input: &Map<String, Value>) -> ActionImpact {
                 .destinations
                 .push(format!("GitHub の {target} に Issue を作る"));
         }
+        Some("report_deck_issue") => {
+            let target = repo(input.get("repo")).unwrap_or_else(|| "Deck のリポジトリ".into());
+            impact.destinations.push(format!(
+                "GitHub の {target} に Issue を作る（だれでも読める場所。消しても通知や控えは残る）"
+            ));
+        }
         Some("review_idea") => {
             let count = input
                 .get("issues")
@@ -424,7 +435,7 @@ fn dot_write_impact(input: &Map<String, Value>) -> ActionImpact {
 /// 選択肢を1つ押すだけで答えてよいか（画面は数秒持ってから送り、そのあいだだけ取り消せる）。
 /// 1つ選択の決めてほしいこと・質問で、答えが権限や以後の許しにならないものだけ。権限の確認、
 /// dot の書き込みの承認、「使っていいよ」の頼み（印を立てると以後は承認を待たずに進める）、
-/// 前の版の main へ進めるかの問いは、画面で確かめてから送る。
+/// main への PR を作るかの問い（#252）、前の版の main へ進めるかの問いは、画面で確かめてから送る。
 fn one_tap(item: &AttentionItem) -> bool {
     matches!(item.kind, AttentionKind::Decision | AttentionKind::Question)
         && !item.multi_select
@@ -433,6 +444,7 @@ fn one_tap(item: &AttentionItem) -> bool {
         && !is_dot_write(&item.id)
         && !is_dot_go(&item.id)
         && !is_promote(&item.id)
+        && !is_release_ask(&item.id)
 }
 
 fn kind_label(kind: AttentionKind) -> &'static str {
@@ -464,12 +476,21 @@ fn recommendation(item: &AttentionItem) -> Option<String> {
 }
 
 /// 入力が文字列1つだけの JSON（Bash の `command` など）なら、その値を出す。ほかはそのまま。
-fn permission_input(permission: &PermissionRequest) -> String {
+fn permission_input(id: &AttentionId, permission: &PermissionRequest) -> String {
     let raw = &permission.input_preview;
     if permission.truncation.is_some() {
         return raw.clone();
     }
-    if let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(raw)
+    let fields = serde_json::from_str::<Map<String, Value>>(raw).ok();
+    // 公開の場所に出す文は、利用者が全文を読めるように、改行したままの文で出す。
+    if is_dot_write(id)
+        && let Some(fields) = &fields
+        && text(fields, "op") == Some("report_deck_issue")
+        && let (Some(title), Some(body)) = (text(fields, "title"), text(fields, "body"))
+    {
+        return format!("題：{title}\n\n{body}");
+    }
+    if let Some(fields) = fields
         && fields.len() == 1
         && let Some(serde_json::Value::String(only)) = fields.into_values().next()
     {
@@ -493,9 +514,19 @@ fn answer_summary(item: &AttentionItem) -> String {
         };
     }
     match item.resolution {
-        Some(AttentionResolution::Superseded) => "失効（前提が変わった）".into(),
+        Some(AttentionResolution::Superseded) => superseded_summary(item),
         Some(AttentionResolution::Expired) => format!("{}（期限切れで既定）", answered(item)),
         None => answered(item),
+    }
+}
+
+/// 失効させた判断待ちの要約。Deck が理由を残して閉じたもの（#798）は、その理由を出す。
+fn superseded_summary(item: &AttentionItem) -> String {
+    match &item.answer {
+        Some(AttentionAnswer::Dismiss(DismissAnswer {
+            reason: Some(reason),
+        })) if reason != SUPERSEDED_REASON => format!("失効（{reason}）"),
+        _ => "失効（前提が変わった）".into(),
     }
 }
 
@@ -570,6 +601,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -587,6 +619,7 @@ mod tests {
             input_preview: input.into(),
             truncation,
             blocked_path: None,
+            approval: None,
         });
         item
     }
@@ -927,9 +960,18 @@ mod tests {
         item.answer = Some(AttentionAnswer::Dismiss(DismissAnswer { reason: None }));
         item.resolution = Some(AttentionResolution::Superseded);
         assert_eq!(
-            display(item).answer_summary.as_deref(),
+            display(item.clone()).answer_summary.as_deref(),
             Some("失効（前提が変わった）")
         );
+        // Deck が理由を残して閉じたものは、その理由を出す（#798）。
+        let mut because = |reason: &str| {
+            item.answer = Some(AttentionAnswer::Dismiss(DismissAnswer {
+                reason: Some(reason.into()),
+            }));
+            display(item.clone()).answer_summary.unwrap()
+        };
+        assert_eq!(because(SUPERSEDED_REASON), "失効（前提が変わった）");
+        assert_eq!(because("止まりが解けた"), "失効（止まりが解けた）");
     }
 
     #[test]

@@ -258,6 +258,10 @@ impl Service {
     /// 区画の外を触り始めた Track を見つけて dot に知らせる。定期の処理から呼び、[`EVERY_SECS`] 秒より
     /// 詰めない。
     pub fn watch_lane_drift(&self) -> Result<(), StoreError> {
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         if self.draining() || self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
@@ -332,7 +336,13 @@ impl Service {
                 "deck-service: 区画の見張り: Track {} が区画の外を変えているので {} の dot に知らせる",
                 track.id.0, track.project.0
             );
-            self.queue_dot_result(runtime.as_mut(), &dot, dot_text(track, session, found));
+            let repos = super::bot_send::track_repos(track);
+            self.queue_dot_result(
+                runtime.as_mut(),
+                &dot,
+                repos,
+                dot_text(track, session, found),
+            );
             lock(&self.lane_drift).told(&id, found);
         }
         Ok(())

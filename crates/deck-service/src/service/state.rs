@@ -7,8 +7,9 @@ use deck_api::*;
 use deck_store::EventsSince;
 
 use super::{
-    HeldDetail, Inner, MAX_REPLAY, REPLAY_PAGE, Service, Subscription, api_error, lock,
-    merge_queue, page_limit, session_of, tracks, upstream,
+    HeldDetail, HeldWorkColumns, Inner, MAX_REPLAY, REPLAY_PAGE, Service, Subscription,
+    WorkColumns, api_error, lock, merge_queue, page_limit, session_of, start_queue, tracks,
+    upstream,
 };
 use crate::{attention, view};
 
@@ -19,6 +20,7 @@ const DETAIL_FRESH_SECS: i64 = 60;
 impl Service {
     pub fn snapshot(&self) -> Result<StateSnapshot, ApiError> {
         let now = self.clock.now();
+        self.read_steps(now)?;
         let mut inner = lock(&self.inner);
         self.refresh_locked(&mut inner, now)?;
         let mut state = inner.store.state()?;
@@ -35,6 +37,7 @@ impl Service {
             .open_attention
             .iter_mut()
             .for_each(attention::decorate);
+        state.sessions.iter_mut().for_each(|s| self.show_paused(s));
         self.mark_explained_in(&inner, &mut state.open_attention)?;
         // 看板のバッジは処理が続いている件だけから作る。
         let (active, finished) = self.visible_queue(std::mem::take(&mut state.merge_queue));
@@ -45,7 +48,7 @@ impl Service {
         let round = RefCell::new(inner.moved.round());
         let left = lock(&self.left_tracks).clone();
         let from_body = self.planned_from_body();
-        let tracks = tracks::track_cards(
+        let mut tracks = tracks::track_cards(
             &state,
             now,
             &queueable,
@@ -54,6 +57,8 @@ impl Service {
             &|id| left.contains(id),
             &from_body,
         );
+        start_queue::fill_cards(&lock(&self.start_queue), &mut tracks);
+        super::track_attempts::fill_cards(&lock(&self.track_attempts), &mut tracks);
         round.into_inner().finish(&mut inner.moved);
         let mut merge_queue = std::mem::take(&mut state.merge_queue);
         merge_queue.extend(finished);
@@ -63,8 +68,13 @@ impl Service {
                     .get()
                     .is_some_and(|queue| queue.is_open_pr(pr))
             });
-        let Inner { store, said, .. } = &mut *inner;
+        let Inner {
+            store, said, steps, ..
+        } = &mut *inner;
         let said = said.said(&**store, &state.sessions);
+        let steps = steps.steps(&**store, &state.sessions, now);
+        let columns = WorkColumns::of(&state.tracks);
+        state.works.iter_mut().for_each(|work| columns.show(work));
         Ok(StateSnapshot {
             rev: state.rev,
             generated_at: now,
@@ -81,6 +91,7 @@ impl Service {
             merge_queue,
             pr_reviews,
             said,
+            steps,
         })
     }
 
@@ -135,6 +146,8 @@ impl Service {
             }
             None => self.fetch_detail(work, stored)?,
         };
+        // 持っている詳細は看板の値のままにし、返す分だけ置き換える。
+        self.show_work_column(&mut HeldWorkColumns::default(), &mut fetched.summary)?;
         view::work_detail(&mut fetched, detail);
         Ok(fetched)
     }
@@ -221,6 +234,9 @@ impl Service {
         }
         let hidden = self.hidden_ids(&inner.store.state()?);
         backlog.retain(|envelope| !self.hidden_event(&envelope.event, &hidden));
+        for envelope in &mut backlog {
+            self.show_paused_in(&mut envelope.event);
+        }
         Ok(Subscription { backlog, live })
     }
 }

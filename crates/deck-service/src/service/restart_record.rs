@@ -13,11 +13,16 @@ use super::*;
 /// 扱いの理由。画面と dot にそのまま出す。
 pub(super) mod reason {
     pub(crate) const RESUMED: &str = "ターンの途中で止まったので、同じ会話の続きを頼んだ";
+    pub(crate) const RESUMED_PAUSED: &str =
+        "版の切り替えの準備で止めたので、同じ会話の続きを頼んだ";
+    pub(crate) const RESUME_STUCK: &str = "版の切り替えの準備で止めたが、前の書き込みが届いたか分からないプロセスなので、続きを頼めなかった。閉じてから送る";
     pub(crate) const RESUMED_AUTO: &str =
         "ターンの途中で止まった、Deck が自動で始めた作業なので、同じ会話の続きを頼んだ";
     pub(crate) const RESUME_FAILED_DOT: &str =
         "ターンの途中で止まり、続きを頼めなかったので、dot に知らせた";
     pub(crate) const RESUME_FAILED_ALONE: &str = "ターンの途中で止まり、続きを頼めなかった。知らせる dot がいないので、止まったままなら取り残しの見張りが知らせる";
+    pub(crate) const RESUME_UNCONFIRMED_DOT: &str = "ターンの途中で止まり、続きを頼んだが、届いたか分からない。送り直さずに、会話を見て確かめるよう dot に知らせた";
+    pub(crate) const RESUME_UNCONFIRMED_ALONE: &str = "ターンの途中で止まり、続きを頼んだが、届いたか分からない。送り直していないので、会話を見て確かめる";
     pub(crate) const BUSY_ALONE: &str = "ターンの途中で止まったが、知らせる dot がいない。止まったままなら取り残しの見張りが知らせる";
     pub(crate) const IDLE_DOT: &str = "手すきで止まったので、dot に知らせた";
     pub(crate) const IDLE_ALONE: &str =
@@ -25,7 +30,10 @@ pub(super) mod reason {
     pub(crate) const AWAITING_PR: &str =
         "手すきで止まった。開いた PR の結果を待っているので、PR の知らせで起き直す";
     pub(crate) const PR_FINISHED: &str = "PR が merge か close で済んでいるので、そのままにした";
+    pub(crate) const LIMIT_MOVED: &str =
+        "利用枠が切れて止まり、次のアカウントの新しい会話で続けるので、そのままにした";
     pub(crate) const WORK_FINISHED: &str = "Track が Done かしまわれているので、そのままにした";
+    pub(crate) const USER_MOVED: &str = "ターンの途中で止まったが、続きを頼む前に利用者が発言したか、閉じたか、同じ作業を新しく始めたので、頼んでいない";
     pub(crate) const ASKED: &str =
         "権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした";
     pub(crate) const ASKED_DOT: &str = "権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした。dot には止まったことだけ知らせた";
