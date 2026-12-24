@@ -699,3 +699,91 @@ async fn a_paused_bot_opens_no_ask() {
     collect(&h).await;
     assert_eq!(open_asks(&h).await.len(), 1);
 }
+
+/// develop の今のコミットを聞かれたら、合図を出して、続ける合図まで待つ相手。
+struct Held {
+    github: FakeRelease,
+    asked: mpsc::Sender<()>,
+    go: Mutex<mpsc::Receiver<()>>,
+}
+
+impl ReleaseGitHub for Held {
+    fn default_branch(&self, repo: &RepoRef) -> Result<String, SourceError> {
+        self.github.default_branch(repo)
+    }
+    fn branch_sha(&self, repo: &RepoRef, branch: &str) -> Result<String, SourceError> {
+        if branch == "develop" {
+            self.asked.send(()).unwrap();
+            self.go.lock().unwrap().recv().unwrap();
+        }
+        self.github.branch_sha(repo, branch)
+    }
+    fn material(&self, r: &RepoRef, b: &str, h: &str) -> Result<ReleaseMaterial, SourceError> {
+        self.github.material(r, b, h)
+    }
+    fn find_draft(&self, r: &RepoRef, b: &str, s: &str) -> Result<Option<ReleasePr>, SourceError> {
+        self.github.find_draft(r, b, s)
+    }
+    fn open_draft(&self, repo: &RepoRef, draft: &ReleaseDraft) -> Result<ReleasePr, SourceError> {
+        self.github.open_draft(repo, draft)
+    }
+}
+
+/// bot の頼みが GitHub を待つ間に、利用者が画面で集めたか、版の切り替えが始まったときも断る。利用者の
+/// 答え待ちは失効させない。
+#[tokio::test]
+async fn a_bot_is_refused_when_things_change_while_it_waits() {
+    for draining in [false, true] {
+        let github = FakeRelease::default();
+        github.state().material = Some(material());
+        advance(&github, HEAD);
+        let (asked, was_asked) = mpsc::channel();
+        let (go, wait_for) = mpsc::channel();
+        let held = Held {
+            github: github.clone(),
+            asked,
+            go: Mutex::new(wait_for),
+        };
+        let h = with_repos(vec![queue_repo("o", "develop")], Arc::new(held));
+        let app = with_bot(&h).await;
+        let first = collect(&h).await;
+        choose(&h, &first.id, 1).await;
+        advance(&github, "newer999");
+
+        let waiting = tokio::spawn(async move { ask_bot(&app, serde_json::json!({})).await });
+        tokio::task::spawn_blocking(move || was_asked.recv().unwrap())
+            .await
+            .unwrap();
+        let expected = if draining {
+            let drain = serde_json::json!({ "secs": 600 });
+            assert_eq!(h.post(deck_service::DRAIN_PATH, &drain).await.status(), 200);
+            Vec::new()
+        } else {
+            vec![collect(&h).await.id]
+        };
+        go.send(()).unwrap();
+        let (is_error, text) = waiting.await.unwrap();
+        assert!(is_error, "{draining}: {text}");
+        assert_eq!(text.contains("まだ答えていない"), !draining, "{text}");
+        let open: Vec<AttentionId> = open_asks(&h).await.into_iter().map(|a| a.id).collect();
+        assert_eq!(open, expected);
+    }
+}
+
+/// 「作る」と答えて PR を作るまでの間は、その理由で断る。
+#[tokio::test]
+async fn a_bot_is_told_that_the_pr_is_being_made() {
+    let (h, github) = deck();
+    advance(&github, HEAD);
+    let app = with_bot(&h).await;
+    let first = collect(&h).await;
+    choose(&h, &first.id, 0).await;
+    let (is_error, text) = ask_bot(&app, serde_json::json!({})).await;
+    assert!(is_error && text.contains("PR を作っている"), "{text}");
+    h.service.release_tick();
+    let (is_error, text) = ask_bot(&app, serde_json::json!({})).await;
+    assert!(
+        is_error && text.contains("新しく入ったものはない"),
+        "{text}"
+    );
+}

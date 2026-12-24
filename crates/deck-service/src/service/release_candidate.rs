@@ -94,6 +94,7 @@ struct CollectArgs {
     repo: Option<String>,
 }
 
+const MAKING: &str = "前の材料の PR を作っている。終わるのを待つ";
 const STILL_OPEN: &str =
     "前の材料に、利用者がまだ答えていない。答えを待つ（新しく集め直すかは、利用者が画面で決める）";
 
@@ -506,11 +507,11 @@ impl Service {
             "project": request.project,
             "repo": format!("{}/{}", repo.owner, repo.name),
             "head": head,
-            "message": "材料を裏で集め始めた（数十秒かかる）。できたら、main への Draft の PR を作るかの判断待ちが1つ出る。答えるのは利用者だけなので、待たずにターンを終えてよい。集められなかったときの理由は、企画の看板の「main に入れる」の帯に出る。",
+            "message": "材料を裏で集め始めた（数十秒かかる）。できたら、main への Draft の PR を作るかの判断待ちが1つ出る。答えるのは利用者だけで、答えはこの会話には届かないので、待たずにターンを終えてよい。集められなかったときは判断待ちが出ない。理由は、企画の看板を開き直すと「main に入れる」の帯に出るので、そう利用者に伝えておく。",
         }))
     }
 
-    /// bot の頼みを断るか。利用者がまだ答えていない材料があるか、前の材料のあとに `head` が進んでいなければ断る。
+    /// bot の頼みを断るか。利用者がまだ答えていないか、PR を作っている途中の材料があるか、前の材料のあとに `head` が進んでいなければ断る。
     fn refuse_bot_release(
         &self,
         desk: &ReleaseDesk,
@@ -522,8 +523,12 @@ impl Service {
             let records = &releases.kept.records;
             let mut last = None;
             for record in records.iter().filter(|r| same_repo(&r.repo, repo)) {
-                if record.outcome.is_none() && self.release_reply(&record.id)? == Reply::Open {
-                    return Err(conflict(STILL_OPEN));
+                if record.outcome.is_none() {
+                    match self.release_reply(&record.id)? {
+                        Reply::Open => return Err(conflict(STILL_OPEN)),
+                        Reply::Make => return Err(conflict(MAKING)),
+                        Reply::No | Reply::Missing => {}
+                    }
                 }
                 last = Some(record.head_sha.clone());
             }
@@ -642,6 +647,8 @@ impl Service {
         };
         if asker == Asker::Bot {
             self.refuse_bot_release(desk, &repo, &head)?;
+            // GitHub を待つ間に、版の切り替えが始まることがある。
+            self.refuse_while_draining()?;
         }
         let key = run_key(&repo);
         let waiting = {
@@ -654,9 +661,7 @@ impl Service {
             for record in &releases.kept.records {
                 if record.outcome.is_none() && same_repo(&record.repo, &repo) {
                     match self.release_reply(&record.id)? {
-                        Reply::Make => {
-                            return Err(conflict("前の材料の PR を作っている。終わるのを待つ"));
-                        }
+                        Reply::Make => return Err(conflict(MAKING)),
                         // 確かめている間に、利用者が画面で集めたとき。
                         Reply::Open if asker == Asker::Bot => return Err(conflict(STILL_OPEN)),
                         Reply::Open | Reply::No | Reply::Missing => {}
