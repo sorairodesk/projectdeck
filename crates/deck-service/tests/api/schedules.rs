@@ -383,7 +383,7 @@ async fn waits_while_the_bot_is_paused_at_night_and_while_draining() {
     assert!(tick(&h).await.waiting.unwrap().contains("bot を止めてある"));
     resume_bot(&h);
 
-    h.service.start_drain(600).unwrap();
+    h.service.start_drain(600, false).unwrap();
     assert!(
         tick(&h)
             .await

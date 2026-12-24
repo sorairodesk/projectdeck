@@ -710,8 +710,11 @@ async fn work_resumed_after_a_restart_counts_as_just_started() {
         },
     );
     h.service.measure_before_first_start();
-    h.service.tick_coordinators();
-    h.service.start_ready_tracks().unwrap();
+    // 待ち行列の回が先に回っても、止めた作業の続き（1回に2件まで）を先に頼む（#1237）。
+    for _ in 0..3 {
+        h.service.start_ready_tracks().unwrap();
+        h.service.tick_coordinators();
+    }
     h.service.start_ready_tracks().unwrap();
     let calls = h.runtime.calls();
     let resumed = calls
@@ -1463,7 +1466,7 @@ async fn a_drain_in_the_middle_of_a_round_keeps_everything_waiting() {
     let (h, _app, made) = two_waiting_for_the_mac(&hook).await;
     let service = h.service.clone();
     *hook.lock().unwrap() = Some(Box::new(move || {
-        service.start_drain(600).unwrap();
+        service.start_drain(600, false).unwrap();
     }));
     h.service.start_ready_tracks().unwrap();
     assert_eq!(starts(&h, "を実装する").len(), 1, "ドレインのあとに始めた");
@@ -1480,7 +1483,7 @@ async fn asking_again_while_draining_keeps_the_wait() {
     put_state(&h, &first, SessionState::Working);
     assert_eq!(start(&h, &app, 2).await["status"], "waiting");
     put_state(&h, &first, SessionState::Idle);
-    h.service.start_drain(600).unwrap();
+    h.service.start_drain(600, false).unwrap();
     let again = serde_json::json!({ "track": track_id(&h, 2).await, "prompt": "もう一度" });
     let (failed, text) = tool(&app, "project-p", "start_track_session", again).await;
     assert!(failed, "{text}");
@@ -1500,7 +1503,7 @@ async fn a_drain_in_the_middle_of_an_automatic_start_is_not_a_failure() {
     }
     let service = h.service.clone();
     *hook.lock().unwrap() = Some(Box::new(move || {
-        service.start_drain(600).unwrap();
+        service.start_drain(600, false).unwrap();
     }));
     h.service.start_ready_tracks().unwrap();
     assert_eq!(made.load(Ordering::SeqCst), 1, "2件目の用意は始めない");
@@ -1575,7 +1578,7 @@ async fn a_cancelled_drain_continues_the_round() {
     let (h, _app, made) = two_waiting_for_the_mac(&hook).await;
     let service = h.service.clone();
     *hook.lock().unwrap() = Some(Box::new(move || {
-        service.start_drain(600).unwrap();
+        service.start_drain(600, false).unwrap();
     }));
     h.service.start_ready_tracks().unwrap();
     assert_eq!(made.load(Ordering::SeqCst), 1);
@@ -1601,7 +1604,7 @@ async fn an_expired_drain_continues_the_automatic_start() {
     }
     let service = h.service.clone();
     *hook.lock().unwrap() = Some(Box::new(move || {
-        service.start_drain(600).unwrap();
+        service.start_drain(600, false).unwrap();
     }));
     h.service.start_ready_tracks().unwrap();
     assert!(starts(&h, "続きの作業").is_empty());
@@ -1651,7 +1654,7 @@ async fn the_wait_survives_a_drain_and_a_restart() {
     assert_eq!(start(&h, &app, 2).await["status"], "waiting");
     put_state(&h, &first, SessionState::Idle);
     h.advance(300);
-    h.service.start_drain(600).unwrap();
+    h.service.start_drain(600, false).unwrap();
     let again = serde_json::json!({ "track": track_id(&h, 2).await, "prompt": "もう一度" });
     let (failed, text) = tool(&app, "project-p", "start_track_session", again).await;
     assert!(failed, "{text}");

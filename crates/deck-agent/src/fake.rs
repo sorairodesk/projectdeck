@@ -5,7 +5,7 @@
 //! - [`FakeIdeaDrafter`]：`claude` を呼ばずに Idea の下書きを返す。
 //! - [`FakePrReviewer`]：`claude` を呼ばずに PR のレビューの判断を返す。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 
 use deck_api::{DeckEvent, IssueText, SendOutcome, SessionId, TurnId};
@@ -190,12 +190,26 @@ pub struct FakeAgentRuntime {
     pub pending_spans: Vec<deck_api::TraceSpan>,
     /// `drain_limits` で返す利用枠の知らせ。
     pub pending_limits: Vec<crate::LimitSeen>,
-    owned: Vec<SessionId>,
+    pub owned: Vec<SessionId>,
     started: u32,
     turns: u32,
     /// 次の呼び出しを失敗にする（起動できないときの試験用）。
     pub fail_start: bool,
     pub fail_close: bool,
+    /// 一時停止の様子（#1237）。入れたセッションだけが [`AgentRuntime::pause_view`] に出る。
+    pub views: HashMap<SessionId, crate::PauseView>,
+    /// `take_stops` で返す止まった知らせ。
+    pub pending_stops: Vec<crate::PauseStop>,
+    /// `set_pausing` の印が付いているセッション。
+    pub pausing: BTreeSet<SessionId>,
+    /// 順番待ちの、発言がメモリにしかないセッション。
+    pub unstarted: Vec<SessionId>,
+    /// `take_waiting` で返す発言。
+    pub waiting: Vec<crate::WaitingMessages>,
+    /// プロセスだけを止めたセッション。
+    pub parked: Vec<SessionId>,
+    /// 終わらせたあと、子孫が残っていないと確かめたセッション。
+    pub emptied: Vec<SessionId>,
     /// 起動のたびに読めたことにする CLI の版（[`StartedSession::cli_version`]、#671）。
     pub cli_version: Option<String>,
 }
@@ -250,7 +264,13 @@ impl AgentRuntime for FakeAgentRuntime {
         text: &str,
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError> {
-        self.check_owned(session)?;
+        if !self.parked.contains(session) {
+            self.check_owned(session)?;
+        }
+        self.parked.retain(|parked| parked != session);
+        if !self.owned.contains(session) {
+            self.owned.push(session.clone());
+        }
         let (session_id, text) = (session.clone(), text.to_string());
         self.calls.push(if images.is_empty() {
             RuntimeCall::Send {
@@ -288,6 +308,9 @@ impl AgentRuntime for FakeAgentRuntime {
     }
 
     fn interrupt(&mut self, session: &SessionId) -> Result<(), AgentError> {
+        if self.parked.contains(session) {
+            return Ok(());
+        }
         self.check_owned(session)?;
         self.calls.push(RuntimeCall::Interrupt(session.clone()));
         Ok(())
@@ -301,6 +324,43 @@ impl AgentRuntime for FakeAgentRuntime {
         self.calls.push(RuntimeCall::Close(session.clone()));
         self.owned.retain(|s| s != session);
         Ok(())
+    }
+
+    fn set_pausing(&mut self, session: &SessionId, pausing: bool) -> Result<(), AgentError> {
+        self.check_owned(session)?;
+        if pausing {
+            self.pausing.insert(session.clone());
+        } else {
+            self.pausing.remove(session);
+        }
+        Ok(())
+    }
+
+    fn pause_view(&self, session: &SessionId) -> Option<crate::PauseView> {
+        self.views
+            .get(session)
+            .filter(|_| self.owned.contains(session))
+            .cloned()
+    }
+
+    fn take_stops(&mut self) -> Vec<crate::PauseStop> {
+        std::mem::take(&mut self.pending_stops)
+    }
+
+    fn unstarted_sessions(&self) -> Vec<SessionId> {
+        self.unstarted.clone()
+    }
+
+    fn take_waiting(&mut self) -> Vec<crate::WaitingMessages> {
+        std::mem::take(&mut self.waiting)
+    }
+
+    fn left_nothing(&self, session: &SessionId) -> bool {
+        self.emptied.contains(session)
+    }
+
+    fn parked_sessions(&self) -> Vec<SessionId> {
+        self.parked.clone()
     }
 
     fn drain_events(&mut self) -> Vec<DeckEvent> {

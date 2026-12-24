@@ -416,7 +416,7 @@ async fn a_draining_deck_starts_no_preview() {
     let place = Place::new().await;
     place.declare(&place.dir, SERVER);
     place.approve(&place.dir);
-    place.h.service.start_drain(60).unwrap();
+    place.h.service.start_drain(60, false).unwrap();
     error(
         place.h.post(PREVIEW_START_PATH, &place.request()).await,
         ApiErrorKind::Conflict,

@@ -97,6 +97,8 @@ struct Handle<W> {
     generation: Option<u64>,
     /// 別の端末で動かしている。
     outside: bool,
+    /// 子孫の終わりを、実行ごとの cgroup で確かめられる。
+    contained: bool,
 }
 
 /// writer 直前の検査の前に呼ぶ試験用の仕掛け（検査後に世代や範囲が変わるケースの注入）。
@@ -119,6 +121,8 @@ pub struct CliRuntime<L: CliLauncher = ProcessCliLauncher> {
     limits_received: Receiver<LimitSeen>,
     /// 手放したプロセスの、まだ取り出されていない止まった知らせ（#1237）。
     stops: Vec<PauseStop>,
+    /// 終わらせたあと、子孫が残っていないと cgroup で確かめたセッション（#1237）。
+    emptied: HashSet<SessionId>,
     /// #773：すべての実行の開始時に監督者を登録する停止ポート。付けたときは、登録できない実行を起動しない。
     stop_port: Option<StopPort>,
     /// 次に起こすセッションの世代（承認の束縛に使う。停止ポートの実行世代とは別）。
@@ -170,6 +174,7 @@ where
             spans_received,
             limits_received,
             stops: Vec::new(),
+            emptied: HashSet::new(),
             stop_port: None,
             next_generation: 0,
             clock: Arc::new(now),
@@ -410,6 +415,9 @@ where
             self.sessions.insert(session.clone(), handle);
             return closed;
         }
+        if handle.contained && proof.is_some_and(|proof| proof.descendants_gone) {
+            self.emptied.insert(session.clone());
+        }
         // 回収し、プロセスグループの全員が消えたことまで確かめたセッションだけ登録から外す。直接の子が
         // 回収済みなだけでは外さない（未確認のまま残し、停止の確認が子孫まで見る）。
         if closed.is_ok()
@@ -462,6 +470,7 @@ where
                 resume: self.resume_binding.clone(),
             })
             .map_err(|error| AgentError::Spawn(format!("起動を断った: {}", error.as_str())))?;
+        self.emptied.remove(&id);
         // 開始前ゲート（#773）：実行役（CLI の版の問い合わせ・起動）を動かす前に、停止ポートで席を取り、
         // 子のいない監督者を登録する。フェンスが閉じている・ポートが閉じているときは、何も動かさずに断る。
         // 子の起動は、登録の中のゲート（`GatedSupervisor`）のロックの下で、フェンスを確かめてから行う。
@@ -708,6 +717,7 @@ where
                 sup,
                 generation,
                 outside: spec.remote.is_some(),
+                contained: self.launcher.supervision(&spec) == Supervision::ExecutionUnit,
             },
         );
         if let Some(error) = write_failed {
@@ -842,6 +852,10 @@ where
             stops.extend(lock(&handle.machine).take_stops());
         }
         stops
+    }
+
+    fn left_nothing(&self, session: &SessionId) -> bool {
+        self.emptied.contains(session)
     }
 
     fn drain_events(&mut self) -> Vec<DeckEvent> {

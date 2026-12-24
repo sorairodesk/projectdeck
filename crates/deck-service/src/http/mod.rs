@@ -975,6 +975,9 @@ fn drain_routes() -> Router<Arc<Service>> {
     #[serde(deny_unknown_fields)]
     struct DrainRequest {
         secs: u32,
+        /// 動いている作業を、操作の切れ目で一時停止する。返事の `can_pause` が真の版だけが受ける。
+        #[serde(default)]
+        pause: bool,
     }
     async fn status(State(service): State<Arc<Service>>) -> Response {
         blocking(service, |s| json(s.drain_status()?)).await
@@ -994,7 +997,7 @@ fn drain_routes() -> Router<Arc<Service>> {
         };
         blocking(service, move |s| {
             let request: DrainRequest = body(&headers, &payload)?;
-            json(s.start_drain(request.secs)?)
+            json(s.start_drain(request.secs, request.pause)?)
         })
         .await
     }

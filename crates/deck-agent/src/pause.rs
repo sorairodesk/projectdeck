@@ -71,6 +71,8 @@ pub struct PauseView {
     pub background: Vec<BackgroundTask>,
     /// 最後に Deck が発言を渡したあとに、利用者か bot が止めた。
     pub stopped_by_other: bool,
+    /// Deck の発言でなく、CLI が自分で始めたターン（裏の作業の知らせなど）の途中。
+    pub own_turn: bool,
     /// 最後にターンが終わった時刻。まだ終わっていなければ `None`。
     pub turn_ended: Option<Timestamp>,
 }
@@ -128,16 +130,20 @@ pub(crate) struct Interrupting {
     needs_result: bool,
     /// 今のターンで `idle` が来た。`idle` と `result` は、どちらが先に来るか決まっていない。
     got_idle: bool,
+    /// 前の中断が片付かないうちに送った。次に来る中断の `result` は、前の分かもしれない。
+    second: bool,
     /// 中断で途中になった操作の名前。
-    pub cut: Vec<String>,
+    cut: Vec<String>,
 }
 
 impl Interrupting {
-    /// `before` は、まだ片付いていない前の中断。途中になった操作は引き継ぐ。
+    /// `idle` は、送る前に `idle` まで来ていたか。`before` は、まだ片付いていない前の中断。途中になった操作は
+    /// 引き継ぐ。
     pub fn new(
         by: StoppedBy,
         request_id: String,
         needs_result: bool,
+        idle: bool,
         before: Option<Self>,
     ) -> Self {
         Self {
@@ -145,10 +151,30 @@ impl Interrupting {
             request_id,
             received: false,
             needs_result,
-            got_idle: false,
+            got_idle: idle,
+            second: before.is_some(),
             cut: before.map(|sent| sent.cut).unwrap_or_default(),
         }
     }
+
+    /// 中断で終わったあいだに途中になった操作を足す。
+    pub fn cut(&mut self, tool: String) {
+        self.cut.push(tool);
+    }
+}
+
+/// [`Interrupting`] を、中断の `result` で進める。止めた人と、途中になった操作を返す。続けて送った2つ目がまだ
+/// 受け取られていなければ、次のターンに当たるので残す（受け取りは、必ず中断の `result` より先に来る）。
+pub(crate) fn cut_turn(slot: &mut Option<Interrupting>) -> Option<(StoppedBy, Vec<String>)> {
+    let sent = slot.as_mut()?;
+    let ended = (sent.by, std::mem::take(&mut sent.cut));
+    if sent.second && !sent.received {
+        sent.second = false;
+        sent.needs_result = false;
+    } else {
+        *slot = None;
+    }
+    Some(ended)
 }
 
 /// [`Interrupting`] を、中断でない `result` で進める。片付いたら `None` になる。

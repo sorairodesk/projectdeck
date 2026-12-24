@@ -600,7 +600,7 @@ async fn a_crash_ends_the_run_and_a_second_run_or_a_drain_is_refused() {
     go.send(()).unwrap();
     let run = j.wait().await.run.unwrap();
     assert_eq!(run.error.as_deref(), Some("判定の途中で処理が落ちた"));
-    j.h.service.start_drain(60).unwrap();
+    j.h.service.start_drain(60, false).unwrap();
     error(j.start().await, ApiErrorKind::Conflict).await;
 }
 

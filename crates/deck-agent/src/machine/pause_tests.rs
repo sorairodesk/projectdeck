@@ -332,6 +332,7 @@ fn a_stop_by_the_user_is_never_a_pause() {
     feed(&mut machine, tool_result("a"));
     let out = machine.interrupt("user", at(1)).unwrap();
     assert_eq!(interrupt_of(&out).as_deref(), Some("user"));
+    feed(&mut machine, received("user"));
     feed(&mut machine, aborted());
     feed(&mut machine, state("idle"));
     assert!(machine.take_stops().is_empty());
@@ -402,6 +403,41 @@ fn an_interrupt_used_up_by_a_plain_end_does_not_block_the_next_turn() {
     machine.closing = true;
     let out = machine.interrupt_to_close("close", at(1)).unwrap();
     assert!(interrupt_of(&out).is_some());
+}
+
+/// `idle` と受け取りの間に発言を渡しても、使い終わった中断を次のターンに残さない。
+#[test]
+fn a_message_sent_before_the_interrupt_is_received_does_not_keep_it() {
+    let mut machine = with_a_tool();
+    machine.interrupt("user", at(1)).unwrap();
+    feed(&mut machine, result(&["t1"], 0.1));
+    feed(&mut machine, state("idle"));
+    send(&mut machine, "t2");
+    feed(&mut machine, received("user"));
+    feed(&mut machine, state("running"));
+    assert!(interrupt_of(&machine.set_pausing(true, at(1))).is_some());
+}
+
+/// 一時停止の中断の結果を読む前に利用者が止め、2つ目が順番待ちのターンに当たる。誤りの終わりにしない。
+#[test]
+fn a_second_interrupt_can_hit_the_next_turn() {
+    let mut machine = with_a_tool();
+    send(&mut machine, "t2");
+    machine.set_pausing(true, at(1));
+    let id = interrupt_of(&feed(&mut machine, tool_result("a"))).unwrap();
+    feed(&mut machine, received(&id));
+    machine.interrupt("user", at(1)).unwrap();
+    feed(&mut machine, aborted());
+    feed(&mut machine, received("user"));
+    let out = feed(&mut machine, aborted());
+    let ended = finished(&out);
+    assert_eq!(ended[0].turn_id, turn("t2"));
+    assert_eq!(
+        (ended[0].is_error, ended[0].stop_reason.as_deref()),
+        (false, Some("interrupted"))
+    );
+    assert!(machine.take_stops().is_empty(), "どちらも利用者が止めた");
+    assert!(machine.interrupting.is_none());
 }
 
 /// 受け取りの前に `idle` まで来たら、中断は次に始まったターンに当たる。
@@ -489,7 +525,8 @@ fn a_turn_the_cli_started_is_told_without_a_message() {
     feed(&mut machine, state("idle"));
 
     feed(&mut machine, state("running"));
-    assert!(machine.pause_view().in_turn, "返事の前から途中と数える");
+    let view = machine.pause_view();
+    assert!(view.in_turn && view.own_turn, "返事の前から途中と数える");
     send(&mut machine, "t2");
     let out = feed(&mut machine, says(None, text()));
     assert!(matches!(&out.events[0], DeckEvent::MessageAppended(m) if m.turn_id.is_none()));
@@ -561,7 +598,7 @@ fn background_agents_keep_the_session_working_outside_a_turn() {
     feed(&mut machine, result(&["t1"], 0.1));
     feed(&mut machine, state("idle"));
     let view = machine.pause_view();
-    assert!(!view.in_turn);
+    assert!(!view.in_turn && !view.own_turn);
     assert_eq!(view.turn_ended, Some(at(1)));
     assert_eq!(view.background[0].since, Some(at(0)));
     assert_eq!(machine.background_tasks(), 2);

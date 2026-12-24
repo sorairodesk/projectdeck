@@ -51,6 +51,16 @@ pub(super) fn work_finished(state: &StoredState, session: &SessionId) -> bool {
     finished(&with_latest_prs(state), session)
 }
 
+/// 紐づいた Track が全部 Done かしまわれていて、開いた PR もないか。Track のない作業は、前の段の PR が merge 済みで
+/// 次の PR がまだないだけかもしれないので、終わったと見なさない（`update_pause.rs`）。
+pub(super) fn tracks_finished(state: &StoredState, session: &SessionId) -> bool {
+    state
+        .tracks
+        .iter()
+        .any(|track| super::tracks::track_session_ids(track, &state.bindings).contains(session))
+        && work_finished(state, session)
+}
+
 /// 作業の PR の状態を、いちばん新しい写しのものに替えた状態。替えるものがなければ、そのまま借りる。
 fn with_latest_prs(state: &StoredState) -> Cow<'_, StoredState> {
     // 作り直した PR は番号が違うことがある。Track が番号でつないでいるので、番号は元のまま、状態だけを替える。

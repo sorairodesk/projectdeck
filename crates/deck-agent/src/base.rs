@@ -425,6 +425,16 @@ pub trait AgentRuntime: Send {
     fn take_waiting(&mut self) -> Vec<crate::WaitingMessages> {
         Vec::new()
     }
+    /// 上限に届いて待っているものがあるとき、置き忘れの裏の作業を持つプロセスを1つ止める。止めたら `true`。上限を
+    /// 持たない実装は `false`。
+    fn stop_leftover(&mut self) -> bool {
+        false
+    }
+    /// 最後に終わらせたプロセスの子孫が、裏の作業も含めて1つも残っていないと確かめたか（実行ごとの cgroup がある
+    /// ときだけ言える。#1237）。動いているセッションでは `false`。
+    fn left_nothing(&self, _session: &SessionId) -> bool {
+        false
+    }
     /// 前に呼んでから届いた出来事を、届いた順に取り出す。呼ぶ間隔は deck-service が決める
     /// （途中経過をまとめる間隔もこれで決まる）。記録の時刻は deck-service が `commit` に渡す時刻になる。
     fn drain_events(&mut self) -> Vec<DeckEvent>;

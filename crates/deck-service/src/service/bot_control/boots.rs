@@ -288,6 +288,16 @@ impl PriorBoots {
 }
 
 impl Service {
+    /// 前の起動 `from` から後に、セッション `run` の実行が残っていないと確かめる（#1237）。今の起動の実行のことは
+    /// 言えない。
+    pub(in crate::service) fn earlier_run_ended(&self, run: &SessionId, from: u64) -> bool {
+        let current = self.bot_boot_generation();
+        from < current
+            && self
+                .bot_judge_prior_boots()
+                .is_ok_and(|prior| prior.run_ended(&run.0, from, current))
+    }
+
     /// この起動の記録を足す。ほかの欄が最初の実行より前にそろうように、起動の途中で書く。Linux でホストの起動の番号を
     /// 読めなければ、次の起動が判定できないので起動しない。
     pub(super) fn bot_open_boot(&self) -> Result<u64, StoreError> {

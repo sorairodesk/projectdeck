@@ -104,6 +104,7 @@ mod notifications;
 mod overlap_watch;
 mod overnight;
 mod overnight_decide;
+mod pause_record;
 mod perf_watch;
 mod release_candidate;
 pub(crate) use merge_queue::is_promote;
@@ -176,6 +177,7 @@ mod track_order;
 mod track_places;
 mod tracks;
 mod ui_pick;
+mod update_pause;
 mod vault;
 mod weekly_review;
 mod work_autonomy;
@@ -469,6 +471,8 @@ pub struct Service {
     queue_retry: Mutex<send_queue::QueueRetry>,
     /// ドレインの期限（unix 秒）。0 はドレインしていない（`service/drain.rs`）。
     drain_until: std::sync::atomic::AtomicI64,
+    /// 版の切り替えの前の一時停止（`service/update_pause.rs`、#1237）。ほかのロックを持ったまま取ってよい。
+    update_pause: Mutex<update_pause::UpdatePause>,
     /// ドレインの間にためた発言の数（順番待ちの ID を分ける）。
     drain_held: std::sync::atomic::AtomicU64,
     /// `shutdown` の最中。止める途中の出来事は dot に知らせない（再起動後に失敗として知らせる）。
@@ -1048,6 +1052,7 @@ impl Service {
             account_checks: Mutex::default(),
             queue_retry: Mutex::default(),
             drain_until: std::sync::atomic::AtomicI64::new(0),
+            update_pause: Default::default(),
             drain_held: std::sync::atomic::AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             mcp_usage: crate::mcp_usage::McpUsage::new(started),
@@ -1385,10 +1390,11 @@ impl Service {
                 .collect();
             self.record_decision_packs(&state, closed);
             let hidden = self.hidden_ids(&state);
-            for envelope in events {
+            for mut envelope in events {
                 if self.hidden_event(&envelope.event, &hidden) {
                     continue;
                 }
+                self.show_paused_in(&mut envelope.event);
                 // 購読者がいなければ捨ててよい。
                 let _ = self.live.send(Arc::new(envelope));
             }
@@ -1410,6 +1416,8 @@ impl Service {
     }
 
     pub(crate) fn pump_locked(&self, runtime: &mut dyn AgentRuntime) {
+        // 一時停止の印は、発言や続きを渡すより先に合わせる（#1237）。
+        self.mark_pausing(runtime);
         let mut events: Vec<DeckEvent> = Vec::new();
         // 続けて届いた同じターンの途中経過は、1つにまとめる。
         for event in runtime.drain_events() {
@@ -1432,6 +1440,8 @@ impl Service {
         self.record_spans(&runtime.drain_spans());
         // 統括 dot は出来事を記録したあとで見る（紐づけの記録がセッションの後になる）。
         self.observe_coordinators(&events);
+        // 一時停止で止まった作業を、dot に「中断した」と知らせる前に記録する（#1237）。
+        self.note_pauses(runtime, &events);
         // dot が始めた作業の節目を、その dot に知らせる。
         self.notify_dot_workers(runtime, &events);
     }
@@ -1749,13 +1759,18 @@ impl Service {
             let _telling = lock(&self.pr_notices);
             self.stopping.store(true, Ordering::SeqCst);
         }
-        // 閉じると終わった記録になるので、ターンの途中だったものを先に残す（次の起動で dot に知らせる）。
-        self.record_interrupted_workers(&held_sessions(runtime.as_ref()));
+        // 閉じると終わった記録になるので、ターンの途中だったものを先に残す（次の起動で続きを頼むか、dot に知らせる）。
         let held = held_sessions(runtime.as_ref());
+        self.record_paused_on_stop(runtime.as_ref(), &held);
+        self.record_interrupted_workers(&held);
+        // 止めた会話を起こす順番を待っている発言は、メモリにしかないので、保存先へ移す（#1237）。
+        self.keep_waiting_messages(runtime.as_mut());
         // 閉じると権限の確認が理由なしで取り下がるので、その前に「再起動で答えられなくなった」として閉じ、
         // 再開の判断待ちを出す（#331）。
         self.supersede_permissions_on_stop(&held);
         // まだ起動していない順番待ち（`Queued`）のセッションは、再開する会話がまだないので、終わった記録のままにする。
+        // 止めた会話を起こし直す途中だったものは、上で順番待ちから外れている。
+        let parked = runtime.parked_sessions();
         let queued: Vec<SessionId> = lock(&self.inner)
             .store
             .state()
@@ -1763,17 +1778,19 @@ impl Service {
                 state
                     .sessions
                     .into_iter()
-                    .filter(|s| s.state == SessionState::Queued)
+                    .filter(|s| s.state == SessionState::Queued && !parked.contains(&s.id))
                     .map(|s| s.id)
                     .collect()
             })
             .unwrap_or_default();
-        for id in &held {
-            if let Err(error) = runtime.close(id) {
+        // 裏の作業があると自分では終わらないので、まとめて頼んでから待つ。
+        for (id, closed) in held.iter().zip(runtime.close_all(&held)) {
+            if let Err(error) = closed {
                 eprintln!("deck-service: {id} を終わらせられない: {error}");
             }
         }
         self.pump_locked(runtime.as_mut());
+        self.settle_closed_on_stop(runtime.as_ref(), &held);
         // 入れ替えで閉じただけのセッションは、終わりではなく、次の起動で再開できるものとして残す。
         let resumable: Vec<SessionId> =
             held.into_iter().filter(|id| !queued.contains(id)).collect();

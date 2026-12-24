@@ -361,7 +361,6 @@ impl Machine {
         self.interrupted = false;
         self.follow_up = None;
         self.stopped_by_other = false;
-        pause::next_turn(&mut self.interrupting);
         let message = self.message(
             MessageRole::User,
             blocks,
@@ -512,7 +511,11 @@ impl Machine {
         let mut out = Output::default();
         if self.busy() {
             // 一時停止で止めている途中でも、必ず送る。先の中断は、もう使い終わっているかもしれない。
-            let by = self.interrupting.as_ref().map(|sent| sent.by);
+            let by = self
+                .interrupting
+                .as_ref()
+                .map(|sent| sent.by)
+                .filter(|_| self.pausing);
             self.send_interrupt(by.unwrap_or(StoppedBy::Other), request_id, now, &mut out);
         }
         Ok(out)
@@ -530,6 +533,7 @@ impl Machine {
             by,
             request_id.to_string(),
             self.awaits_result(),
+            self.idle_seen,
             before,
         ));
         out.replies.push(
@@ -600,6 +604,7 @@ impl Machine {
             tools: self.tools.clone(),
             background: self.background.clone(),
             stopped_by_other: self.stopped_by_other,
+            own_turn: self.turns.is_empty() && self.cli_turn,
             turn_ended: self.turn_ended,
         }
     }
@@ -873,7 +878,7 @@ impl Machine {
             if block["is_error"] == true
                 && let Some(sent) = &mut self.interrupting
             {
-                sent.cut.push(tool.name);
+                sent.cut(tool.name);
             }
         }
         ended
@@ -1096,10 +1101,10 @@ impl Machine {
         // 中断を送る前に終わっていたターンの `result` は中断にしない。
         let interrupted = aborted && self.interrupting.is_some();
         if interrupted {
-            if let Some(sent) = self.interrupting.take()
-                && sent.by == StoppedBy::Pause
+            if let Some((by, cut)) = pause::cut_turn(&mut self.interrupting)
+                && by == StoppedBy::Pause
             {
-                self.paused(sent.cut, own_turn, now);
+                self.paused(cut, own_turn, now);
             }
         } else {
             pause::plain_result(&mut self.interrupting);

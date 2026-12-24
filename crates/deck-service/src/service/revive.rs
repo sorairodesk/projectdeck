@@ -85,6 +85,8 @@ impl Service {
         if session.state != SessionState::Unknown {
             return Ok(());
         }
+        // 起こすと、前の起動の裏の作業のことが分からなくなるので、先に見る（#1237）。
+        self.settle_lost(runtime, id);
         if session.provider != Provider::ClaudeCode {
             return Err(
                 conflict("このセッションは再開できない。続けるときは fork する")
@@ -193,7 +195,7 @@ impl Service {
     }
 
     /// 保存した起動元が bot のセッションか。読めなければ起こし直さない（手動の作業と取り違えない）。
-    fn started_by_bot(&self, id: &SessionId) -> Result<bool, ApiError> {
+    pub(super) fn started_by_bot(&self, id: &SessionId) -> Result<bool, ApiError> {
         let docs = super::lock(&self.inner)
             .store
             .bot_docs(deck_store::BotTable::SessionOrigins)?;

@@ -751,7 +751,7 @@ async fn it_opens_only_in_the_worktree_of_a_work_session() {
     let request = ask(By::Bearer, "POST", terminal_paths::TERMINALS, Some(body));
     error(h.raw(request).await, ApiErrorKind::Invalid).await;
     // 版の切り替えの準備中。
-    h.service.start_drain(60).unwrap();
+    h.service.start_drain(60, false).unwrap();
     error(deck.open(By::Cookie).await, ApiErrorKind::Conflict).await;
     h.service.stop_drain().unwrap();
 

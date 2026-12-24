@@ -648,7 +648,7 @@ fn a_pause_and_a_switch_close_the_screen() {
     assert_eq!(deck.open(&bots), Err(BOT_STOPPED.into()));
     let look = || deck.call(&by_hand, "screen_look", json!({}));
     look().unwrap();
-    deck.service.start_drain(60).unwrap();
+    deck.service.start_drain(60, false).unwrap();
     assert!(wait_until(|| deck.browsers() == 0));
     assert_eq!(look(), Err(SWITCHING.into()));
     deck.service.stop_drain().unwrap();
