@@ -136,20 +136,42 @@ mod tests {
         &at[start..]
     }
 
-    /// `memo` で作ったか、`Memo` の型で受けた名前。
-    fn memo_names(text: &str) -> Vec<&str> {
-        [" = memo(", " = Memo::new(", ": Memo<"]
+    /// 空白と改行を1つの空白にそろえ、`.track()` の前の改行は詰める。折り返しで見落とさないため。
+    fn one_line(text: &str) -> String {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        words.join(" ").replace(" .track()", ".track()")
+    }
+
+    /// `Memo` を返す関数の名前。
+    fn memo_functions(text: &str) -> Vec<&str> {
+        text.match_indices(") -> Memo<")
+            .filter_map(|(at, _)| {
+                let name = &text[text[..at].rfind("fn ")? + 3..at];
+                name.split(['(', '<']).next()
+            })
+            .collect()
+    }
+
+    /// `memo` で作ったか、`Memo` の型で受けたか、`Memo` を返す関数（`functions`）から受けた名前。
+    fn memo_names<'a>(text: &'a str, functions: &[String]) -> Vec<&'a str> {
+        let mut marks = vec![
+            " = memo(".to_owned(),
+            " = Memo::new(".to_owned(),
+            ": Memo<".to_owned(),
+        ];
+        marks.extend(functions.iter().map(|name| format!(" = {name}(")));
+        marks
             .iter()
-            .flat_map(|mark| text.match_indices(mark))
+            .flat_map(|mark| text.match_indices(mark.as_str()))
             .map(|(at, _)| name_before(&text[..at]))
             .collect()
     }
 
-    /// `memo` を `.track()` だけで追っている所の名前。
-    fn tracked_memos(text: &str) -> Vec<&str> {
-        let memos = memo_names(text);
+    /// `memo` を `.track()` だけで追っている所の名前。`text` は [`one_line`] でそろえたもの。
+    fn tracked_memos<'a>(text: &'a str, functions: &[String]) -> Vec<&'a str> {
+        let memos = memo_names(text, functions);
         text.match_indices(".track()")
-            .map(|(at, _)| name_before(text[..at].trim_end()))
+            .map(|(at, _)| name_before(&text[..at]))
             .filter(|name| memos.contains(name))
             .collect()
     }
@@ -176,26 +198,69 @@ mod tests {
             &mut files,
         );
         assert!(files.len() > 50, "画面のソースを読めていない");
+        let texts: Vec<(PathBuf, String)> = files
+            .into_iter()
+            .map(|path| {
+                let text = one_line(&std::fs::read_to_string(&path).unwrap());
+                (path, text)
+            })
+            .collect();
+        let functions: Vec<String> = texts
+            .iter()
+            .flat_map(|(_, text)| memo_functions(text))
+            .map(str::to_owned)
+            .collect();
+        assert!(!functions.is_empty(), "`Memo` を返す関数を読めていない");
         let mut found = Vec::new();
-        for path in files {
-            let text = std::fs::read_to_string(&path).unwrap();
-            for name in tracked_memos(&text) {
+        for (path, text) in &texts {
+            for name in tracked_memos(text, &functions) {
                 found.push(format!("{}：{name}", path.display()));
             }
         }
         assert!(
             found.is_empty(),
-            "`memo` は `.track()` でなく `follow` で追う：{found:#?}"
+            "`memo` は `.track()` でなく `follow` で追う（同じファイルの memo と同じ名前の信号なら、名前を替える）：{found:#?}"
         );
     }
 
     #[test]
     fn a_tracked_memo_is_found_and_a_signal_is_not() {
-        let made = "let turn = memo(move |_| 1);\nload(move || {\n    turn.track();\n    again.track();\n});";
-        assert_eq!(tracked_memos(made), ["turn"]);
-        let given = "fn body(night: Memo<Option<u32>>) {\n    night\n        .track();\n}";
-        assert_eq!(tracked_memos(given), ["night"]);
-        let fine = "let turn = memo(move |_| 1);\nlet again = RwSignal::new(0);\nfollow(turn);\nagain.track();";
-        assert!(tracked_memos(fine).is_empty());
+        let found = |text: &str| -> Vec<String> {
+            let text = one_line(text);
+            let functions: Vec<String> = memo_functions(&text)
+                .iter()
+                .map(|f| (*f).to_owned())
+                .collect();
+            tracked_memos(&text, &functions)
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect()
+        };
+        assert_eq!(
+            found(
+                "let turn = memo(move |_| 1);\nload(move || {\n    turn.track();\n    again.track();\n});"
+            ),
+            ["turn"]
+        );
+        // 折り返した形。
+        assert_eq!(
+            found("let turn =\n    memo(move |_| 1);\nturn\n    .track();"),
+            ["turn"]
+        );
+        // 引数で受けた形と、関数から受けた形。
+        assert_eq!(
+            found("fn body(night: Memo<Option<u32>>) { night.track(); }"),
+            ["night"]
+        );
+        assert_eq!(
+            found(
+                "fn waiting(shared: Shared) -> Memo<bool> { memo(f) }\nlet jump = waiting(shared);\njump.track();"
+            ),
+            ["jump"]
+        );
+        assert!(
+            found("let turn = memo(move |_| 1);\nlet again = RwSignal::new(0);\nfollow(turn);\nagain.track();")
+                .is_empty()
+        );
     }
 }

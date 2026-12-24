@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 
-use deck_api::{AttachmentId, IdempotencyKey};
+use deck_api::{AttachmentId, IdempotencyKey, QueuedMessage, QueuedMessageId};
 
 use crate::base::ClientError;
 
@@ -26,7 +26,7 @@ pub struct Pending {
     pub review: bool,
 }
 
-/// 順番待ちの一覧の取り直しで、どの応答を画面に当てるかを決める番号。
+/// 出来事のたびに取り直す一覧（順番待ち・進捗・動きのマップなど）で、どの応答を画面に当てるかを決める番号。
 ///
 /// 当てた応答より後に頼んだものは、さらに後の要求が出ていても当てる。最後の要求の応答だけを使うと、
 /// 出来事が応答より短い間隔で続くあいだは一度も当たらず、渡した発言が欄に残る。
@@ -56,6 +56,44 @@ impl Fetches {
     pub fn forget(&mut self) {
         self.applied = self.asked;
     }
+}
+
+/// 続けて届く変化を、間を空けてまとめる。最初の変化はすぐ知らせ、続く変化は間ごとに1回にする。
+/// 最後の変化は取りこぼさない。間を計るのは使う側（`view/load.rs` の `paced`）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Pace {
+    waiting: bool,
+    changed: bool,
+}
+
+impl Pace {
+    /// 変わったときに呼ぶ。今知らせるなら真（使う側は、知らせてから間を計り始める）。
+    pub fn change(&mut self) -> bool {
+        self.changed = self.waiting;
+        !std::mem::replace(&mut self.waiting, true)
+    }
+
+    /// 間が過ぎたときに呼ぶ。その間に変わっていれば真（知らせて、もう一度間を計る）。偽なら計り終える。
+    pub fn elapsed(&mut self) -> bool {
+        self.waiting = std::mem::take(&mut self.changed);
+        self.waiting
+    }
+}
+
+/// 取り直した順番待ちの一覧。書き直している文がもう渡されて一覧にないときは、その行を先頭に残す。
+/// 行ごと消すと、打っている文が黙って失われる。保存すればサービスが断り、理由が出る。
+pub fn keep_editing(
+    shown: &[QueuedMessage],
+    mut fresh: Vec<QueuedMessage>,
+    editing: Option<&QueuedMessageId>,
+) -> Vec<QueuedMessage> {
+    if let Some(id) = editing
+        && !fresh.iter().any(|m| m.id == *id)
+        && let Some(kept) = shown.iter().find(|m| m.id == *id)
+    {
+        fresh.insert(0, kept.clone());
+    }
+    fresh
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -268,6 +306,52 @@ mod tests {
         assert!(fetches.accept(third));
         // 追い越された古い応答は当てない。
         assert!(!fetches.accept(second));
+    }
+
+    #[test]
+    fn a_burst_of_changes_is_told_once_now_and_once_per_interval() {
+        let mut pace = Pace::default();
+        // 300件続けて届き、100件ごとに間が過ぎる。
+        let mut told = 0;
+        for n in 1..=300 {
+            told += u32::from(pace.change());
+            if n % 100 == 0 {
+                told += u32::from(pace.elapsed());
+            }
+        }
+        assert_eq!(told, 4);
+        // 止んだら計り終え、次の変化はまたすぐ知らせる。
+        assert!(!pace.elapsed());
+        assert!(pace.change());
+        // 間の最後の変化も知らせる。
+        assert!(!pace.change());
+        assert!(pace.elapsed());
+        assert!(!pace.elapsed());
+    }
+
+    #[test]
+    fn a_message_being_rewritten_stays_after_it_was_delivered() {
+        let message = |id: &str| QueuedMessage {
+            id: QueuedMessageId(id.into()),
+            text: format!("{id} の文"),
+            queued_at: deck_api::Timestamp::from_unix_secs(1_764_000_000).unwrap(),
+            state: None,
+        };
+        let ids = |list: Vec<QueuedMessage>| list.into_iter().map(|m| m.id.0).collect::<Vec<_>>();
+        let shown = [message("a"), message("b")];
+        let a = QueuedMessageId("a".into());
+        let fresh = vec![message("b")];
+        assert_eq!(
+            ids(keep_editing(&shown, fresh.clone(), Some(&a))),
+            ["a", "b"]
+        );
+        assert_eq!(ids(keep_editing(&shown, fresh.clone(), None)), ["b"]);
+        assert_eq!(
+            ids(keep_editing(&shown, shown.to_vec(), Some(&a))),
+            ["a", "b"]
+        );
+        // 持ち主が替わって、前の一覧を捨てたあと。
+        assert_eq!(ids(keep_editing(&[], fresh, Some(&a))), ["b"]);
     }
 
     #[test]

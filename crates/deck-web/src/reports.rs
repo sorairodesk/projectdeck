@@ -47,6 +47,18 @@ pub fn append_older(history: &mut ProjectHistory, older: ProjectHistory) {
     absorb_threads(history, older.threads);
 }
 
+/// 同じ出来事の項目か。行の URL は「作業の今の PR」から毎回作られて変わることがあるので、比べない。
+fn same_event(a: &HistoryItem, b: &HistoryItem) -> bool {
+    a.at == b.at
+        && match (&a.content, &b.content) {
+            (HistoryContent::Line(a), HistoryContent::Line(b)) => {
+                a.kind == b.kind && a.text == b.text && a.thread == b.thread
+            }
+            (HistoryContent::Post(a), HistoryContent::Post(b)) => a.id == b.id,
+            _ => false,
+        }
+}
+
 /// 最初のページを取り直した結果を、画面に出ている履歴と入れ替える。
 ///
 /// 画面に出ている履歴が、取り直したページのいちばん古い項目を含み、それより古い項目まで持つときは、
@@ -62,7 +74,7 @@ pub fn refresh(shown: Option<ProjectHistory>, fresh: ProjectHistory) -> ProjectH
     let Some(oldest) = fresh.items.last() else {
         return fresh;
     };
-    let Some(at) = shown.items.iter().position(|item| item == oldest) else {
+    let Some(at) = shown.items.iter().position(|item| same_event(item, oldest)) else {
         return fresh;
     };
     if at + 1 >= shown.items.len() {
@@ -341,6 +353,17 @@ mod tests {
         let merged = refresh(Some(shown.clone()), fresh);
         assert_eq!(texts(&merged), ["d", "c", "b", "a"]);
         assert_eq!(merged.next_before, Some(HistoryCursor("n2".into())));
+
+        // つなぎ目の行の URL（作業の今の PR）が替わっていても、つながる。
+        let mut moved = line(9, "c");
+        if let HistoryContent::Line(line) = &mut moved.content {
+            line.url = Some("https://example.invalid/other".into());
+        }
+        let fresh = page(vec![line(10, "d"), moved], Some("m1"));
+        assert_eq!(
+            texts(&refresh(Some(shown.clone()), fresh)),
+            ["d", "c", "b", "a"]
+        );
 
         // つながらない（間が抜ける）ときは、取り直したページだけにする。
         let gap = page(vec![line(20, "x"), line(19, "y")], Some("m2"));

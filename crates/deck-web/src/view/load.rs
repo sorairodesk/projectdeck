@@ -7,7 +7,42 @@ use std::rc::Rc;
 use leptos::prelude::*;
 
 use crate::base::ClientError;
+use crate::client;
+use crate::outbox::Pace;
+use crate::sync::Shared;
 use crate::view::small::{effect, spawn_local};
+
+/// 出来事のたびに取り直す所で、取り直しをまとめる間（ミリ秒）。後ろは「通信量を抑える」のとき。
+const PACE_MS: (i32, i32) = (3_000, 10_000);
+
+/// `inputs` が追う値（信号は `track`、`memo` は `follow`）が変わったことを知らせる。最初の変化はすぐ知らせ、
+/// 続く変化は `PACE_MS` ごとに1回にまとめる。出来事は、つなぎ直したときなどに何百件も続けて届くことがある。
+pub fn paced(shared: Shared, inputs: impl Fn() + 'static) -> RwSignal<u32> {
+    fn boxed(shared: Shared, inputs: Box<dyn Fn()>) -> RwSignal<u32> {
+        let tick = RwSignal::new(0_u32);
+        let pace = StoredValue::new(Pace::default());
+        effect(move |ran: Option<()>| {
+            inputs();
+            if ran.is_none() || pace.try_update_value(Pace::change) != Some(true) {
+                return;
+            }
+            tick.update(|n| *n = n.wrapping_add(1));
+            spawn_local(async move {
+                loop {
+                    let saver = shared.mode.get_untracked().mode.is_saver();
+                    client::sleep(if saver { PACE_MS.1 } else { PACE_MS.0 }).await;
+                    // 待っている間に画面を離れたら終わる。
+                    if pace.try_update_value(Pace::elapsed) != Some(true) {
+                        return;
+                    }
+                    tick.try_update(|n| *n = n.wrapping_add(1));
+                }
+            });
+        });
+        tick
+    }
+    boxed(shared, Box::new(inputs))
+}
 
 /// 取った値と、直近の失敗。失敗しても値は消さない。
 pub struct Loaded<T: Send + Sync + 'static> {

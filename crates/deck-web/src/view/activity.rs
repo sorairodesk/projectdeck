@@ -9,8 +9,10 @@ use leptos::prelude::*;
 
 use crate::activity::{self, ItemLayout};
 use crate::client;
+use crate::outbox::Fetches;
 use crate::route;
 use crate::sync::Shared;
+use crate::view::load::paced;
 use crate::view::small::{Show, click_fn, effect, follow, memo, spawn_local};
 use crate::view::time::local_time;
 
@@ -24,8 +26,8 @@ pub fn ActivityPage(shared: Shared, project: ProjectId) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let loading_first = RwSignal::new(false);
     let loading_older = RwSignal::new(false);
-    // 最初のページの取り直しの通し番号。重なったときは、最後に始めたものの結果だけを使う。
-    let latest = StoredValue::new(0_u64);
+    // 最初のページの取り直しで、どの応答を当てるか。
+    let fetches = StoredValue::new(Fetches::default());
     let saver = memo(move |_| shared.mode.get().mode.is_saver());
     // 出来事が届くたびに変わる値。全体を取り直すと世代が進む。
     let pulse = memo(move |_| {
@@ -47,13 +49,15 @@ pub fn ActivityPage(shared: Shared, project: ProjectId) -> impl IntoView {
     });
 
     let load_first = move || {
-        let id = latest.get_value() + 1;
-        latest.set_value(id);
+        let Some(ticket) = fetches.try_update_value(Fetches::ask) else {
+            return;
+        };
         loading_first.set(true);
         let project = project.get_value();
         spawn_local(async move {
             let result = client::fetch_project_activity(&project, None).await;
-            if tree.is_disposed() || latest.get_value() != id {
+            // 画面を離れたか、もっと新しい応答を当てた。
+            if fetches.try_update_value(|f| f.accept(ticket)) != Some(true) {
                 return;
             }
             loading_first.set(false);
@@ -96,9 +100,10 @@ pub fn ActivityPage(shared: Shared, project: ProjectId) -> impl IntoView {
         });
     };
 
+    let changed = paced(shared, move || follow(pulse));
     // 出来事が届いたら最初のページを取り直す。省通信の間は、最初の1回のあとは操作を待つ。
     effect(move |_| {
-        follow(pulse);
+        changed.track();
         if saver.get() && tree.with_untracked(Option::is_some) {
             return;
         }

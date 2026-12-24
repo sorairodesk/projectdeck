@@ -9,10 +9,10 @@ use crate::base::Connection;
 use crate::client;
 use crate::route;
 use crate::sync::Shared;
-use crate::view::load::load;
+use crate::view::load::{load, paced};
 use crate::view::minute;
 use crate::view::parts::ColumnHeading;
-use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
+use crate::view::small::{For, Show, click_fn, follow, memo};
 use crate::view::time::utc_offset_secs;
 use crate::view::trace::SlowCallsView;
 use crate::view::unread::{self as reads, NewMark};
@@ -21,53 +21,6 @@ use crate::view::unread::{self as reads, NewMark};
 struct Queue {
     sections: Memo<Option<Vec<SectionView>>>,
     error: RwSignal<Option<String>>,
-}
-
-/// 判断待ちの画面で、一覧を取り直す間（ミリ秒）。後ろは「通信量を抑える」のとき。
-const REST_REFETCH_MS: (i32, i32) = (3_000, 10_000);
-
-/// `inputs` が変わったことを知らせる。最初の変化はすぐ知らせ、続く変化は `REST_REFETCH_MS` ごとに1回にまとめる。
-fn paced<T: PartialEq + Send + Sync + 'static>(shared: Shared, inputs: Memo<T>) -> RwSignal<u32> {
-    let tick = RwSignal::new(0_u32);
-    // 待っている間か、その間に変わったか。
-    let waiting = StoredValue::new(false);
-    let changed = StoredValue::new(false);
-    effect(move |ran: Option<()>| {
-        // Memo は読むまで元の値を購読しない。
-        inputs.with(|_| ());
-        if ran.is_none() {
-            return;
-        }
-        if waiting.get_value() {
-            changed.set_value(true);
-            return;
-        }
-        waiting.set_value(true);
-        tick.update(|n| *n += 1);
-        spawn_local(async move {
-            loop {
-                let saver = shared.mode.get_untracked().mode.is_saver();
-                client::sleep(if saver {
-                    REST_REFETCH_MS.1
-                } else {
-                    REST_REFETCH_MS.0
-                })
-                .await;
-                // 待っている間に画面を離れたら終わる。
-                match changed.try_update_value(std::mem::take) {
-                    Some(true) => {
-                        tick.try_update(|n| *n += 1);
-                    }
-                    Some(false) => {
-                        waiting.try_set_value(false);
-                        return;
-                    }
-                    None => return,
-                }
-            }
-        });
-    });
-    tick
 }
 
 /// セッションを、自分を待っている順の組に分けたもの（[`agent_list::queue`]、#482）。`pace` なら、一覧の取り直しを
@@ -96,12 +49,11 @@ fn queue(shared: Shared, pace: bool) -> Queue {
             (online, values)
         })
     });
-    let paced = pace.then(|| paced(shared, inputs));
+    let paced = pace.then(|| paced(shared, move || follow(inputs)));
     let loaded = load(move || {
         match paced {
             Some(tick) => tick.track(),
-            // Memo は読むまで元の値を購読しない。`track` だけでは取り直しが起きない。
-            None => inputs.with(|_| ()),
+            None => follow(inputs),
         }
         client::fetch_agents()
     });

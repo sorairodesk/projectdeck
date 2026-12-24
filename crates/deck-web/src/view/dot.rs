@@ -14,7 +14,7 @@ use crate::client;
 use crate::route;
 use crate::sync::Shared;
 use crate::view::dot_channel::DotChannel;
-use crate::view::load::{Loaded, load};
+use crate::view::load::{Loaded, load, paced};
 use crate::view::parts::{BackLink, PageHead, PageTitle};
 use crate::view::pick::Pick;
 use crate::view::small::{Show, click_fn, effect, follow, memo};
@@ -71,13 +71,16 @@ pub fn DotPanel(shared: Shared, project: ProjectId) -> impl IntoView {
             .timeline
             .with(|live| (live.generation, live.entries.len()))
     });
+    let changed = paced(shared, move || {
+        follow(asks);
+        follow(pulse);
+    });
     // 省通信の間は、開いたときの1回だけ取る。
     let report: Loaded<DotReport> = load({
         let project = project.clone();
         move || {
             if !saver.get() {
-                follow(asks);
-                follow(pulse);
+                changed.track();
             }
             let project = project.clone();
             async move { client::fetch_dot_report(&project).await }
