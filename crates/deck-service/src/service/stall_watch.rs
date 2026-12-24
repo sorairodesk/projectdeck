@@ -243,6 +243,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) cloud: &'a dyn Fn(&TrackId) -> bool,
     /// 作業が順番待ちにあり、始められるようになれば Deck が始める Track か（`start_queue.rs`）。
     pub(crate) queued: &'a dyn Fn(&TrackId) -> bool,
+    /// 作業の失敗が続いて、利用者の判断を待っている Track（#1052）。
+    pub(crate) stopped: &'a dyn Fn(&TrackId) -> bool,
     /// 今の設定にある企画とリポジトリ。分からなければ `None`（保存の企画には、設定から外したものも残り、
     /// 設定を変えて起動した直後は、取得が終わるまで新しいものがない）。
     pub(crate) configured: Option<&'a [ProjectSummary]>,
@@ -733,7 +735,9 @@ impl StallWatch {
         let todo: HashSet<&TrackId> = inputs.todo.values().flatten().map(|t| &t.id).collect();
         let mut seen: HashSet<SessionId> = HashSet::new();
         let mut taken: HashSet<TrackId> = HashSet::new();
-        let watched = |t: &&Track| !todo.contains(&t.id) && !(inputs.queued)(&t.id);
+        let watched = |t: &&Track| {
+            !todo.contains(&t.id) && !(inputs.queued)(&t.id) && !(inputs.stopped)(&t.id)
+        };
         for track in stall_candidates(state).filter(watched) {
             let ids = tracks::track_session_ids(track, &state.bindings);
             let work: Vec<_> = state
@@ -981,6 +985,7 @@ impl StallWatch {
             if taken.contains(&track.id)
                 || (inputs.cloud)(&track.id)
                 || (inputs.queued)(&track.id)
+                || (inputs.stopped)(&track.id)
                 || waits_in_order(track, state)
                 || asks_user(track, state)
             {
@@ -1627,6 +1632,7 @@ impl Service {
             moved_at: &moved_at,
             cloud: &cloud,
             queued: &queued,
+            stopped: &|id| self.track_stopped(id),
             configured: configured.as_deref(),
             stuck: &stuck,
         };
@@ -2189,6 +2195,7 @@ mod tests {
                     moved_at: &moved_at,
                     cloud: &cloud,
                     queued: &queued,
+                    stopped: &|_| false,
                     configured: None,
                     stuck: &self.stuck,
                 },

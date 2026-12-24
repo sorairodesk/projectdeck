@@ -86,8 +86,10 @@ pub(crate) enum Reading {
     Missing,
     /// 印はあるが、どこかの欄を読めない。中身を落としたまま要点にしないよう、最後の返答を渡す。
     Broken {
-        /// 質問らしいものが書いてある。
-        asks: bool,
+        /// 質問か「できなかった」らしいものが書いてあるので、開いた PR があっても知らせる。
+        tells: bool,
+        /// 「できなかった」と書いてある。
+        failed: bool,
     },
     Report(WorkerReport),
 }
@@ -98,22 +100,50 @@ impl Reading {
         let Some(at) = text.rfind(&format!("```{REPORT_TAG}")) else {
             return Self::Missing;
         };
-        let value = deck_agent::fenced(&text[at..], REPORT_TAG)
+        let block = &text[at..];
+        let value = deck_agent::fenced(block, REPORT_TAG)
             .pop()
             .and_then(|block| serde_json::from_str::<Value>(block).ok());
         let Some(value) = value else {
-            return Self::Broken { asks: false };
+            // JSON として読めなくても（末尾のカンマなど）、質問と「できなかった」は字面で見つける。
+            let packed: String = block.chars().filter(|c| !c.is_whitespace()).collect();
+            let failed = packed.contains(r#""result":"failed""#);
+            let asks = [
+                r#""result":"question""#,
+                r#""question":{"#,
+                r#""question":["#,
+            ]
+            .iter()
+            .any(|mark| packed.contains(mark));
+            return Self::Broken {
+                tells: failed || asks,
+                failed,
+            };
         };
         WorkerReport::read(&value).map_or_else(
-            || Self::Broken {
-                asks: value["result"] == "question"
+            || {
+                let failed = value["result"] == "failed";
+                let asks = value["result"] == "question"
                     || value.as_object().is_some_and(|map| {
                         map.iter()
                             .any(|(key, value)| key.starts_with("question") && !is_blank(value))
-                    }),
+                    });
+                Self::Broken {
+                    tells: failed || asks,
+                    failed,
+                }
             },
             Self::Report,
         )
+    }
+
+    /// 「できなかった」と報告したか。
+    pub(crate) fn says_failed(&self) -> bool {
+        match self {
+            Self::Missing => false,
+            Self::Broken { failed, .. } => *failed,
+            Self::Report(report) => report.result == ReportResult::Failed,
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -135,7 +165,7 @@ impl Reading {
     pub(crate) fn needs_dot(&self) -> bool {
         match self {
             Self::Missing => false,
-            Self::Broken { asks } => *asks,
+            Self::Broken { tells, .. } => *tells,
             Self::Report(report) => {
                 report.result != ReportResult::Done || report.question.is_some()
             }
@@ -209,7 +239,12 @@ fn texts(value: &Value) -> Option<Vec<String>> {
             let command = map.get("command")?.as_str()?;
             match map.get("result") {
                 None | Some(Value::Null) => Some(command.to_string()),
-                Some(result) => Some(format!("{command} → {}", result.as_str()?)),
+                Some(Value::String(result)) => Some(format!("{command} → {result}")),
+                // 終わりの番号や真偽で書いたもの。
+                Some(result @ (Value::Number(_) | Value::Bool(_))) => {
+                    Some(format!("{command} → {result}"))
+                }
+                Some(_) => None,
             }
         }
         _ => None,
@@ -237,7 +272,8 @@ impl Question {
             _ => return None,
         };
         if says_none(ask) {
-            return Some(None);
+            // 問いがないのに、選択肢かおすすめだけがある。
+            return None;
         }
         Some(Some(Self {
             ask: field(&[ask.to_string()], ASK_CHARS),
@@ -448,6 +484,15 @@ fn append(file: &Path, line: &Line<'_>, max: u64) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    const QUIET: Reading = Reading::Broken {
+        tells: false,
+        failed: false,
+    };
+    const LOUD: Reading = Reading::Broken {
+        tells: true,
+        failed: false,
+    };
+
     fn read(json: &str) -> Reading {
         Reading::of(&format!("説明\n```{REPORT_TAG}\n{json}\n```"))
     }
@@ -489,13 +534,13 @@ mod tests {
             r#"["done"]"#,
             "done",
         ] {
-            assert_eq!(read(broken), Reading::Broken { asks: false }, "{broken}");
+            assert_eq!(read(broken), QUIET, "{broken}");
         }
         // 閉じていない囲み。前の囲みを、代わりに読まない。
         let open = format!(
             "```{REPORT_TAG}\n{{\"result\":\"done\"}}\n```\n```{REPORT_TAG}\n{{\"result\":\"done\"}}"
         );
-        assert_eq!(Reading::of(&open), Reading::Broken { asks: false });
+        assert_eq!(Reading::of(&open), QUIET);
     }
 
     /// 欄の形が違うときに、中身を落としたまま「形どおり」と扱わない。
@@ -503,12 +548,12 @@ mod tests {
     fn a_field_in_another_shape_breaks_the_report_instead_of_being_dropped() {
         for json in [
             r#"{"result":"done","did":"x","checks":[{"cmd":"cargo test"}]}"#,
-            r#"{"result":"done","did":"x","checks":[{"command":"cargo test","result":0}]}"#,
+            r#"{"result":"done","did":"x","checks":[{"command":"cargo test","result":{"exit":0}}]}"#,
             r#"{"result":"done","did":"x","left":{"next":"y"}}"#,
             r#"{"result":"done","did":3}"#,
             r#"{"result":"done","did":"x","todo":"残りがある"}"#,
         ] {
-            assert_eq!(read(json), Reading::Broken { asks: false }, "{json}");
+            assert_eq!(read(json), QUIET, "{json}");
         }
         for json in [
             r#"{"result":"done","did":"x","question":[{"ask":"どちら？"}]}"#,
@@ -517,10 +562,29 @@ mod tests {
             r#"{"result":"done","did":"x","question":{"ask":"どちら？","note":"急ぎ"}}"#,
             r#"{"result":"question","did":{"a":"b"}}"#,
             r#"{"result":"done","did":"x","questions":["どちら？"]}"#,
+            r#"{"result":"done","did":"x","question":{"ask":"なし","options":["A","B"]}}"#,
+            // JSON として読めない。
+            r#"{"result":"question","did":"x",}"#,
+            "{\"result\": \"done\", \"question\": {\"ask\": \"どち\nら？\"}}",
         ] {
-            assert_eq!(read(json), Reading::Broken { asks: true }, "{json}");
+            assert_eq!(read(json), LOUD, "{json}");
             assert!(told(json), "読めない質問でも、開いた PR があっても知らせる");
         }
+    }
+
+    #[test]
+    fn a_failure_in_another_shape_is_still_a_failure() {
+        for json in [
+            r#"{"result":"failed","left":"x"}"#,
+            r#"{"result":"failed","left":{"next":"x"}}"#,
+            r#"{"result":"failed","files":["a.rs"]}"#,
+            r#"{"result": "failed", "left": "x",}"#,
+        ] {
+            assert!(read(json).says_failed() && told(json), "{json}");
+        }
+        assert!(!read(r#"{"result":"done","did":"x"}"#).says_failed());
+        let coded = r#"{"result":"failed","checks":[{"command":"cargo test","result":101}]}"#;
+        assert_eq!(report(coded).checks, "cargo test → 101");
     }
 
     #[test]
