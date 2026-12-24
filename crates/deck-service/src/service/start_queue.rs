@@ -1196,9 +1196,15 @@ impl Service {
                 Some(session) => {
                     // 始める番の来ていた自動の開始は、この頼みで済んだ。残すと、次の見回りで古い指示も届く。採用だけを
                     // 待っていたものも、利用者が許可したこの頼みで済む。止まった会話の続きは頼みではないので、自動の開始の
-                    // 指示はそのあとに送る。自動の開始は、つないだ最初の Issue の作業なので、別の Issue の頼みでは済まない。
-                    let same =
-                        track_order::work_of(track, &state).is_none_or(|first| &first == work);
+                    // 指示はそのあとに送る。利用者が付けた自動の開始は、つないだ最初の
+                    // Issue の作業なので、別の Issue の頼みでは済まない（区画待ちで Deck が付けたものは、頼まれた Issue のもの）。
+                    let prompt = track.auto_start.as_ref().and_then(|a| a.prompt.as_deref());
+                    let users = |first: &WorkRef| {
+                        let by = lock(&self.start_waits).marked(&track.id, first, prompt);
+                        by == Some(MarkedBy::UserSet)
+                    };
+                    let first = track_order::work_of(track, &state);
+                    let same = first.is_none_or(|first| &first == work || !users(&first));
                     if asked && same && track_order::turn_has_come(track, &state) {
                         let outcome = AutoStarted {
                             at: now,

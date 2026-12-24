@@ -332,7 +332,6 @@ impl StartWaits {
     }
 
     /// `track` の `work` を `prompt` で始める待ちに、効いている印。
-    #[cfg_attr(not(test), expect(dead_code, reason = "#236 の段2 が使う"))]
     pub(super) fn marked(
         &self,
         track: &TrackId,
