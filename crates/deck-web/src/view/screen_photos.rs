@@ -146,8 +146,13 @@ pub fn ScreenPhotos(
 ) -> impl IntoView {
     let key = track.0.clone();
     let minute = minute::local();
+    // 隠していたタブに戻ったときは、次の分を待たない。
+    let returned = RwSignal::new(());
+    let seen = window_event_listener(leptos::ev::visibilitychange, move |_| returned.set(()));
+    on_cleanup(move || seen.remove());
     effect(move |_| {
         minute.track();
+        returned.track();
         if shown.get() && browser::is_visible() {
             index.refresh(&track);
         }

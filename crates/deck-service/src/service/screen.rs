@@ -1319,5 +1319,6 @@ impl Ask {
 }
 
 mod photos;
+mod remind;
 #[cfg(test)]
 mod tests;

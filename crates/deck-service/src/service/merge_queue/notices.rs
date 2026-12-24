@@ -1185,7 +1185,7 @@ impl Service {
 
     /// PR の知らせを作業セッションに渡す（同じ鍵では1度だけ）。順番待ちに足すときは、行と鍵を一緒に残す（#1565）。
     /// Deck が止まったか、bot の停止か保護で渡さなかったか、順番待ちに残せなかったら `false` で、鍵も覚えない。
-    fn send_pr_notice(
+    pub(in crate::service) fn send_pr_notice(
         &self,
         id: &SessionId,
         request: &SendRequest,
