@@ -1,6 +1,6 @@
 //! 企画の設定。上のバーの歯車から開く。Active の切り替え、アイコンの変更、種類のタグの付け外し、
 //! AI を動かす PC とデータの PC、Claude のアカウント（#646）、dot の書き込みの承認、判断待ちの上限
-//! （#272）、mod の設定を置く。
+//! （#272）、予定（#843）、mod の設定を置く。
 
 use deck_api::ProjectId;
 use leptos::prelude::*;
@@ -20,6 +20,7 @@ use crate::view::load::load;
 use crate::view::mod_settings::ModSettings;
 use crate::view::parts::{BackLink, Loading, Notice, NoticeKind, PageHead, PageTitle};
 use crate::view::pick::Pick;
+use crate::view::schedules::SchedulesPanel;
 use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
 
 #[component]
@@ -66,9 +67,9 @@ pub fn ProjectSettingsPage(shared: Shared, project: ProjectId, pick: Pick) -> im
                     <BackLink href=href label=name />
                     <PageTitle>"企画の設定"</PageTitle>
                 </PageHead>
-                // 保存の作法を先に書く（#360）。選ぶ欄はすぐ保存し、mod の設定だけはボタンで保存する。
+                // 保存の作法を先に書く（#360）。選ぶ欄はすぐ保存し、予定と mod の設定だけはボタンで保存する。
                 <p class="hint">
-                    "この画面の項目は、選ぶとすぐ保存され「保存しました」と出ます。mod の設定だけは、書き終えてから「mod の設定を保存」で保存します。"
+                    "この画面の項目は、選ぶとすぐ保存され「保存しました」と出ます。予定と mod の設定だけは、書き終えてから保存のボタンで保存します。"
                 </p>
                 <ActivePanel shared=shared project=project.get_value() />
                 <IconPanel project=project.get_value() has_icon=has_icon />
@@ -77,6 +78,7 @@ pub fn ProjectSettingsPage(shared: Shared, project: ProjectId, pick: Pick) -> im
                 <ClaudeAccountPanel project=project.get_value() />
                 <DotApprovalPanel shared=shared project=project.get_value() />
                 <AttentionLimitPanel project=project.get_value() />
+                <SchedulesPanel shared=shared project=project.get_value() />
                 <ModSettings project=project.get_value() pick=pick />
                 <AddProjectHint />
                 <p class="weak">

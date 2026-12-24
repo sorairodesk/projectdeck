@@ -1,0 +1,15 @@
+/* 企画の設定の「予定」（#843）。一覧の行と、作る・直す欄 */
+.schedules[open] { display: grid; gap: var(--space-4); min-width: 0; }
+.schedules > button, .schedules .fold > summary { justify-self: start; }
+.schedules .hint, .schedules .notice, .schedule-title, .schedule-form h3 { margin: 0; }
+.schedule-list, .schedule-runs { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-3); min-width: 0; }
+.schedule, .schedule-form { border-top: var(--border-hair) solid var(--line); padding-top: var(--space-3); display: grid; gap: var(--space-3); min-width: 0; }
+.schedule-head { display: flex; gap: var(--space-3); align-items: baseline; flex-wrap: wrap; }
+.schedule-title, .schedule-head strong { overflow-wrap: anywhere; }
+.schedule-command, .schedule-output, .schedule-code { font-family: var(--font-mono); font-size: var(--text-note); }
+.schedule-command, .schedule-output { white-space: pre-wrap; overflow-wrap: anywhere; }
+.schedule-output { margin: 0; padding: var(--space-3); max-height: 20em; overflow-y: auto; color: var(--ink-muted); background: var(--surface-sunken); border-radius: var(--radius-control); }
+.schedule button.danger { color: var(--danger); border-color: var(--danger); }
+.schedule-form .field { display: grid; gap: var(--space-2); }
+.schedule-form .field > select, .schedule-form input[type="time"], .schedule-form input[type="number"] { width: auto; justify-self: start; }
+.schedule-form [hidden] { display: none; }

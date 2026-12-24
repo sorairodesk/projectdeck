@@ -71,6 +71,7 @@ mod reports;
 mod root;
 mod run_tally;
 mod saver;
+mod schedules;
 mod search;
 mod search_stats;
 mod send_queue;

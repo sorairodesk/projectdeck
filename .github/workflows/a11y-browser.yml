@@ -140,6 +140,23 @@ jobs:
           done
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/preview.mjs target/a11y-web http://127.0.0.1:18770
+      # 企画の設定の「予定」（#843）を作って消すまでを、トークンのあるサービスにつないで通す（schedules.mjs）。
+      # 見た目の写真も残すので、日本語の字体を入れる。
+      - name: 予定を作って試して消す
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && steps.web.outcome == 'success' && steps.tools.outcome == 'success' }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends fonts-noto-cjk
+          token="$(openssl rand -hex 32)"
+          target/debug/examples/dev_server --sample --token "$token" 127.0.0.1:18771 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18771/login && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/schedules.mjs target/a11y-web http://127.0.0.1:18771 "$token"
       - name: 結果を保存
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -149,6 +166,7 @@ jobs:
             crates/deck-web/a11y-browser/report.txt
             crates/deck-web/a11y-browser/keyboard.txt
             crates/deck-web/a11y-browser/speech.txt
+            crates/deck-web/a11y-browser/schedules/
           if-no-files-found: ignore
 
   startup:
