@@ -126,9 +126,14 @@ pub(super) fn from_labels(tags: &[Tag]) -> (Vec<String>, Option<AutoStart>) {
 /// - 作業中か Preview の列にある間。Deck の外で進めているので、同じ区画の作業を重ねない。開いた PR では
 ///   見ない（公開のリポジトリでは、だれの PR でも Issue につながる）。
 fn reserving(track: &Track, state: &StoredState) -> bool {
-    let outside = matches!(track.column, Column::InProgress | Column::Preview);
     refactor(track)
-        && (outside || (track_order::pending_auto(track) && track_order::adopted(track, state)))
+        && (outside(track)
+            || (track_order::pending_auto(track) && track_order::adopted(track, state)))
+}
+
+/// Deck が始めていないリファクタの Track（[`reserving`]）を、外で進めているか。
+fn outside(track: &Track) -> bool {
+    matches!(track.column, Column::InProgress | Column::Preview)
 }
 
 /// `before` が `track` と同じ区画のまだ始めていないリファクタで、`track` の前の Track になっていても待たなくて
@@ -136,15 +141,14 @@ fn reserving(track: &Track, state: &StoredState) -> bool {
 ///
 /// - 予約していない（[`reserving`]）もの。予約している間に前の Track にされ、そのあと Idea に戻ったものを
 ///   待つと、始まらない Track を待ち続ける。
-/// - `track` がもう作業を始めていて、`before` が自動の開始を待っているとき。`before` は `track` が区画を
-///   手放すまで始まらないので、待つと両方が止まる。
+/// - `track` がもう作業を始めているとき。`before` は `track` が区画を手放すまで始まらないので、待つと両方が
+///   止まる。外で進めている `before`（[`outside`]）は `track` を待たずに終わるので、待つ。
 pub(super) fn passes_reservation(track: &Track, before: &Track, state: &StoredState) -> bool {
     refactor(before)
         && !released(before)
         && before.lanes.iter().any(|lane| track.lanes.contains(lane))
         && !started(before, state)
-        && (!reserving(before, state)
-            || (started(track, state) && track_order::pending_auto(before)))
+        && (!reserving(before, state) || (started(track, state) && !outside(before)))
 }
 
 /// Track が今、自分の区画を持っているか。作業を始めた Track と、予約しているリファクタの Track。

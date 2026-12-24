@@ -129,8 +129,10 @@ fn before_done(before: &Track, track: &Track, works: &[WorkSummary]) -> bool {
 }
 
 /// 前の Track のうち、しまっていないもの（指定した順）。見つからない Track と、待たなくてよい区画の予約
-/// （[`lane_lock::passes_reservation`]）は除く。
-fn open_after<'a>(track: &Track, state: &'a StoredState) -> Vec<&'a Track> {
+/// （[`lane_lock::passes_reservation`]）は除く。始めるときのほか、merge の順番（`merge_queue/rules.rs`）と
+/// 止まりの見張り（`stall_watch.rs`）もこれで見る。別々に見ると、待たずに始めた作業の PR が予約の Track を
+/// 待ち、予約の Track は区画を待って、両方が止まる（#845）。
+pub(super) fn open_after<'a>(track: &Track, state: &'a StoredState) -> Vec<&'a Track> {
     track
         .after
         .iter()
@@ -688,24 +690,14 @@ impl Service {
     fn record_auto_start(&self, id: &TrackId, outcome: AutoStarted) -> Result<(), StoreError> {
         let mut inner = lock(&self.inner);
         let state = inner.store.state()?;
-        let Some(mut track) = state.tracks.iter().find(|t| &t.id == id).cloned() else {
+        let Some(mut track) = state.tracks.into_iter().find(|t| &t.id == id) else {
             return Ok(());
         };
-        let asked = track.clone();
         let Some(auto) = track.auto_start.as_mut().filter(|a| a.started.is_none()) else {
             return Ok(());
         };
         if track.archived_at.is_some() {
             return Ok(());
-        }
-        // 待たずに始めた予約（`lane_lock.rs`）は、前の Track から外す。残すと、この作業の PR が merge の順番で
-        // 予約の Track を待ち、予約の Track は区画を待って、両方が止まる（#845）。
-        if outcome.session.is_some() {
-            let passed: HashSet<TrackId> = (state.tracks.iter())
-                .filter(|before| lane_lock::passes_reservation(&asked, before, &state))
-                .map(|before| before.id.clone())
-                .collect();
-            track.after.retain(|before| !passed.contains(before));
         }
         auto.started = Some(outcome);
         let now = self.clock.now();
@@ -966,6 +958,16 @@ mod tests {
         assert!(label.starts_with("待ち：「Track r」"), "{label}");
         r.column = Column::Done;
         assert_eq!(ids(&state(vec![r, b.clone()], works())), ["b"]);
+        // Done に入った（区画を手放した）リファクタは、終わった前の Track として出す。
+        let mut done = refactor("r", 1);
+        done.column = Column::Done;
+        let s = state(vec![done, b.clone()], works());
+        let order = card_order(&b, &s, &lane_lock::holders(&s)).unwrap();
+        assert!(order.after[0].done);
+        // 別の区画のリファクタは予約と関係なく、利用者が前に置いたものなので、Idea でも待つ。
+        let mut other = refactor("r", 1);
+        (other.lanes, other.column) = (vec!["web".into()], Column::Idea);
+        assert!(ids(&state(vec![other, b.clone()], works())).is_empty());
 
         // リファクタでない Track は、利用者が前に置いたものなので、Idea でも待つ。
         let mut plain = track("r", 1, None);
@@ -988,10 +990,15 @@ mod tests {
             session: SessionId("s".into()),
         }];
         assert_eq!(ids(&s), ["b"]);
-        // 外で進めているリファクタは、`b` を待たずに終わるので、待つ。
-        s.tracks[0].column = Column::InProgress;
-        s.tracks[0].auto_start = None;
-        assert!(ids(&s).is_empty());
+        // 外で進めているリファクタは、自動の開始が残っていても、`b` を待たずに終わるので、待つ。
+        for (column, auto) in [
+            (Column::InProgress, None),
+            (Column::InProgress, waiting()),
+            (Column::Preview, waiting()),
+        ] {
+            (s.tracks[0].column, s.tracks[0].auto_start) = (column, auto);
+            assert!(ids(&s).is_empty(), "{column:?}");
+        }
     }
 
     /// 採用していないので始めないことを、カードに出す（#845）。
