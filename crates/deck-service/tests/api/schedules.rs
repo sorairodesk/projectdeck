@@ -380,12 +380,14 @@ async fn a_schedule_for_the_bot_waits_until_its_limit_is_back() {
         assert_eq!(why.contains("Deck が決めた時刻"), !known, "{why}");
         assert!(waiting.runs.is_empty() && made(&h).is_empty());
         if known {
-            // 戻る時刻ちょうどには、まだ起こさない。
-            h.advance(3600);
+            // 戻る時刻を1分過ぎるまでは、まだ起こさない。
+            h.advance(3659);
             assert!(tick(&h).await.runs.is_empty());
+            h.advance(1);
+        } else {
+            h.advance(DAY / 2);
         }
         // 戻る時刻を過ぎたら、測り直しを待たずに動く。
-        h.advance(DAY);
         let back = tick(&h).await;
         assert_eq!(outcomes(&back), [ScheduleOutcome::Made]);
         h.service.tick_coordinators();
