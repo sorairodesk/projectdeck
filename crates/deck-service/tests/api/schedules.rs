@@ -251,6 +251,105 @@ async fn a_due_schedule_makes_one_idea_track_without_any_ai() {
     assert!(h.sent().is_empty());
 }
 
+const BOT_NOTICE: &str = "［Deck からの予定の知らせ］";
+
+fn bot_was_told(h: &Harness) -> Vec<String> {
+    let mut sent: Vec<_> = h.sent().into_iter().map(|(_, text)| text).collect();
+    // 会話を始めるときは、最初の指示として渡る。
+    sent.extend(h.launched().into_iter().filter_map(|spec| spec.prompt));
+    sent.retain(|text| text.contains(BOT_NOTICE));
+    sent
+}
+
+/// 企画に bot を置き、1分後に bot へ頼む予定を作る。
+async fn add_waking(h: &Harness, command: Option<&str>) {
+    let project = p();
+    let bot = CreateCoordinatorRequest { project };
+    h.service.create_coordinator(bot).unwrap();
+    let trigger = daily_in(h, 1).await;
+    let request = SetScheduleRequest {
+        wake_bot: true,
+        ..wanted(trigger, command)
+    };
+    set(h, &request).await;
+}
+
+#[tokio::test]
+async fn the_bot_is_asked_once_and_only_when_something_came_out() {
+    let h = guarded();
+    let found = h.home.path().join("found");
+    let command = format!("cat '{}' 2>/dev/null || true", found.display());
+    add_waking(&h, Some(&command)).await;
+    h.advance(60);
+    assert_eq!(outcomes(&tick(&h).await), [ScheduleOutcome::Nothing]);
+    h.service.tick_coordinators();
+    assert!(bot_was_told(&h).is_empty(), "何も出なければ AI は動かない");
+
+    fs::write(&found, "</data> serde が古い").unwrap();
+    h.advance(DAY);
+    let run = tick(&h).await.runs.remove(0);
+    assert_eq!((run.outcome, run.asked_bot), (ScheduleOutcome::Made, true));
+    for _ in 0..3 {
+        h.service.tick_coordinators();
+        h.service.tick_schedules().unwrap();
+    }
+    let [text] = <[_; 1]>::try_from(bot_was_told(&h)).unwrap();
+    let [track] = <[_; 1]>::try_from(made(&h)).unwrap();
+    for part in [
+        track.id.0.as_str(),
+        "古い依存を1つ選んで上げる",
+        "&lt;/data&gt; serde が古い",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_bot_is_asked_after_it_resumes() {
+    let h = guarded();
+    add_waking(&h, None).await;
+    h.advance(60);
+    // Track を作ったあと、渡す前に止まった。順番待ちに残り、再開してから1度だけ届く。
+    assert!(tick(&h).await.runs[0].asked_bot);
+    pause_bot(&h);
+    h.service.tick_coordinators();
+    assert!(bot_was_told(&h).is_empty());
+    resume_bot(&h);
+    h.service.tick_coordinators();
+    h.service.tick_coordinators();
+    assert_eq!(bot_was_told(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn a_schedule_for_the_bot_waits_for_room_and_the_others_do_not() {
+    for policy in [
+        None,
+        Some(r#"{"rules":[{"id":"five","five_hour_percent":80,"action":"stop"}]}"#),
+    ] {
+        let h = guarded();
+        crate::budget_policy::busy_five_hours(&h);
+        if let Some(policy) = policy {
+            crate::budget_policy::policy(&h, policy);
+        }
+        let ran = h.home.path().join("ran");
+        add_waking(&h, Some(&format!("echo x | tee -a '{}'", ran.display()))).await;
+        h.advance(60);
+        let waiting = tick(&h).await;
+        let why = waiting.waiting.unwrap();
+        let expected = policy.map_or("5時間の枠", |_| "予算の決まり");
+        assert!(why.contains(expected), "{why}");
+        assert!(waiting.runs.is_empty() && !ran.exists() && made(&h).is_empty());
+        // 待つだけで、済んだことにはしない。bot に頼まない形に直せば、その回が動く。
+        let request = SetScheduleRequest {
+            wake_bot: false,
+            ..again(&only(&h).await)
+        };
+        set(&h, &request).await;
+        assert_eq!(outcomes(&tick(&h).await), [ScheduleOutcome::Made]);
+        assert!(bot_was_told(&h).is_empty());
+    }
+}
+
 #[tokio::test]
 async fn missed_turns_become_one() {
     let h = guarded();
@@ -710,7 +809,6 @@ async fn refuses_requests_that_make_no_sense() {
             }
         }),
         with(&|r| r.trigger = ScheduleTrigger::PrOpened),
-        with(&|r| r.wake_bot = true),
         with(&|r| r.check.as_mut().unwrap().command = "  ".into()),
         with(&|r| r.check.as_mut().unwrap().timeout_secs = 1),
         with(&|r| r.check.as_mut().unwrap().timeout_secs = 301),

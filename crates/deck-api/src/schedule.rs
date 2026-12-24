@@ -243,6 +243,9 @@ pub struct ScheduleRun {
     /// 確かめのコマンドにかかった秒数。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_secs: Option<u32>,
+    /// bot に下調べを頼んだか。
+    #[serde(default)]
+    pub asked_bot: bool,
 }
 
 /// 確かめのコマンドを試した結果。

@@ -101,17 +101,21 @@ async function main() {
       await button(form, "保存").click();
       await panel.getByText("予定の名前を書いてください").waitFor();
       await form.getByLabel("名前").fill("依存の更新");
+      // 書き直したら、前のわけは消える。
+      await panel.getByText("予定の名前を書いてください").waitFor({ state: "detached" });
       await form.getByLabel("作る Track の題").fill("依存を上げる");
       await form.getByLabel("頼みの文").fill("上げられるものを調べて、まとめて上げる");
       await form.getByLabel("木", { exact: true }).check();
       await form.getByLabel("時刻").fill("07:30");
       await form.getByLabel("リポジトリ").selectOption({ index: 1 });
       await form.getByLabel("確かめのコマンド").fill('echo "$DECK_PROJECT に <b>古い依存</b> が2つ"; echo 途中の知らせ >&2');
+      await form.getByLabel("作ったあと、bot に下調べを頼む").check();
       await sound(at, "作る欄");
       await shot(at, "form-dark");
       await button(form, "保存").click();
       const made = row(at, "依存の更新");
       await made.getByText("毎週 月・木 07:30").waitFor();
+      await made.getByText("bot に頼む", { exact: true }).waitFor();
       await made.getByText(/^次は \d+\/\d+（[月木]）07:30$/).waitFor();
       await panel.getByText("保存しました").waitFor();
       assert.equal(await form.count(), 0);
@@ -128,11 +132,15 @@ async function main() {
       const edit = panel.getByRole("group", { name: "「依存の更新」を直す" });
       assert.equal(await edit.getByLabel("時刻").inputValue(), "07:30");
       assert.ok(await edit.getByLabel("木", { exact: true }).isChecked());
+      const bot = edit.getByLabel("作ったあと、bot に下調べを頼む");
+      assert.ok(await bot.isChecked());
+      await bot.uncheck();
       await edit.getByLabel("いつ").selectOption("month");
       await edit.getByLabel("毎月の日").fill("31");
       await edit.getByLabel("確かめのコマンド").fill("");
       await button(edit, "保存").click();
       await made.getByText("毎月 31日 07:30").waitFor();
+      assert.equal(await made.getByText("bot に頼む", { exact: true }).count(), 0);
       assert.equal(await button(made, "コマンドを試す").count(), 0);
 
       await button(made, "無効にする").click();
@@ -199,6 +207,7 @@ async function main() {
       await button(made, "直す").click();
       await edit.getByLabel("確かめのコマンド").fill(slow);
       await button(edit, "保存").click();
+      await edit.waitFor({ state: "detached" });
       const ended = page.waitForResponse((response) => response.url().endsWith("/v2/schedules/check"));
       await button(made, "コマンドを試す").click();
       await made.getByText("確かめのコマンドを動かしています…").waitFor();
@@ -206,6 +215,7 @@ async function main() {
       await edit.getByLabel("確かめのコマンド").fill("echo 後のコマンド");
       await button(edit, "保存").click();
       await edit.waitFor({ state: "detached" });
+      await made.getByText("直す前のコマンドがまだ動いています。終わると、また試せます。").waitFor();
       fs.writeFileSync(go, "");
       await (await ended).finished();
       await page.waitForTimeout(300);
