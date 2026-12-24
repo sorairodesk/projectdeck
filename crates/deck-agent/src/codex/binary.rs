@@ -11,7 +11,7 @@ use std::io::{self, ErrorKind, Read, Seek};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{Access, OFlags};
+use rustix::fs::{Access, AtFlags, OFlags};
 use sha2::{Digest, Sha256};
 
 use super::launch_inputs::KnownVersion;
@@ -188,7 +188,26 @@ fn may_write(me: &Me, owner: u32, group: u32, mode: u32) -> bool {
         || (mode & 0o020 != 0 && me.groups.contains(&group))
 }
 
+/// 権限の表を越えて、書けるか書けるようにできる特権（`CAP_CHOWN`・`CAP_DAC_OVERRIDE`・`CAP_FOWNER`・
+/// `CAP_SETUID`）。ほかの特権は、ふつうの構成でも付くことがあるので見ない。
+const OVERRIDES: u64 = 1 | 1 << 1 | 1 << 3 | 1 << 7;
+
+/// `/proc/<pid>/status` に、上の特権のどれかがあるか。効いていなくても、持っていれば効かせられる。
+fn has_override(status: &str) -> io::Result<bool> {
+    let held = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapPrm:"))
+        .and_then(|held| u64::from_str_radix(held.trim(), 16).ok())
+        .ok_or(ErrorKind::InvalidData)?;
+    Ok(held & OVERRIDES != 0)
+}
+
+/// 所属するグループは、プロセスに付いているものだけを見る（`sg` などで後から入れるものは見えない）。
 fn writable_by_me(path: &Path, meta: &Metadata) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    if has_override(&fs::read_to_string("/proc/thread-self/status")?)? {
+        return Ok(true);
+    }
     let mut groups: Vec<u32> = rustix::process::getgroups()?
         .into_iter()
         .map(|gid| gid.as_raw())
@@ -209,9 +228,9 @@ fn writable(me: &Me, path: &Path, meta: &Metadata) -> io::Result<bool> {
     if may_write(me, meta.uid(), meta.gid(), meta.mode()) || has_acl(path)? {
         return Ok(true);
     }
-    // 権限の表に出ないもの（capability など）は、カーネルに聞く。
+    // 権限の表に出ないものは、カーネルに聞く。`EACCESS` でないと、実際の利用者の権限で答えて、特権を数えない。
     use rustix::io::Errno;
-    match rustix::fs::access(path, Access::WRITE_OK) {
+    match rustix::fs::accessat(rustix::fs::CWD, path, Access::WRITE_OK, AtFlags::EACCESS) {
         Ok(()) => Ok(true),
         Err(Errno::ACCESS | Errno::PERM | Errno::ROFS) => Ok(false),
         Err(error) => Err(error.into()),
@@ -338,6 +357,41 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn privileges_that_override_the_permissions_count() {
+        let status =
+            |held: &str| has_override(&format!("Name:\tdeck\nCapPrm:\t{held}\nCapEff:\t0\n"));
+        for (held, expected) in [
+            ("0000000000000000", false),
+            // `CAP_NET_BIND_SERVICE`。
+            ("0000000000000400", false),
+            ("0000000000000001", true),
+            ("0000000000000002", true),
+            ("0000000000000008", true),
+            ("0000000000000080", true),
+        ] {
+            assert_eq!(status(held).unwrap(), expected, "{held}");
+        }
+        assert!(status("").is_err());
+        assert!(has_override("Name:\tdeck\n").is_err());
+    }
+
+    /// リンクの権限（いつも 777）では断らず、持ち主が自分なら断る。
+    #[test]
+    fn a_link_counts_only_by_its_owner() {
+        let dir = TempDir::new();
+        let link = dir.path().join("link");
+        symlink("/usr/bin/env", &link).unwrap();
+        let meta = fs::symlink_metadata(&link).unwrap();
+        for (uid, expected) in [(meta.uid(), true), (u32::MAX - 1, false)] {
+            let me = Me {
+                uid,
+                groups: Vec::new(),
+            };
+            assert_eq!(writable(&me, &link, &meta).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn every_step_of_the_path_is_checked_through_links() {
         let dir = TempDir::new();
         let (path, root) = linked(&dir);
@@ -416,6 +470,22 @@ pub(super) mod tests {
         fs::rename(root.join("new"), root.join("lib/v1/codex")).unwrap();
         assert!(!found.is_unchanged());
 
+        // 同じファイルに書いて、大きさと更新時刻を元に戻しても、ctime は戻せない。
+        let found = inspect();
+        let real = root.join("lib/v1/codex");
+        let before = fs::metadata(&real).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&real, b"\x7fELF FAKE binary").unwrap();
+        File::options()
+            .write(true)
+            .open(&real)
+            .unwrap()
+            .set_modified(before)
+            .unwrap();
+        assert_eq!(fs::metadata(&real).unwrap().modified().unwrap(), before);
+        assert!(!found.is_unchanged());
+
+        fs::write(&real, ELF).unwrap();
         let found = inspect();
         fs::remove_file(root.join("lib/v1/codex")).unwrap();
         assert!(!found.is_unchanged());

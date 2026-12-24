@@ -10,7 +10,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -310,7 +310,8 @@ impl Scan {
 
     fn project(&mut self, cwd: &Path) -> Result<(), Stop> {
         let unreadable = |_| (ROOT.to_string(), InputRefusalReason::Unreadable);
-        if !cwd.is_absolute() {
+        // `..` は、リンクを解いてから戻るか、文字の上で消すかで、別のフォルダを指す。
+        if !cwd.is_absolute() || cwd.components().any(|part| part == Component::ParentDir) {
             return Err((ROOT.into(), InputRefusalReason::WrongKind));
         }
         let real = fs::canonicalize(cwd).map_err(unreadable)?;
@@ -408,11 +409,16 @@ fn git_top(start: &Path) -> Result<(&Path, Option<PathBuf>), Stop> {
         fs::metadata(git_dir.join("HEAD")).map_err(unreadable)?;
         let pointer = git_dir.join("commondir");
         if is_absent(&fs::symlink_metadata(&pointer)) {
+            // リンクした worktree の印があるのに本体を指すものがなければ、壊れている。
+            if !is_absent(&fs::symlink_metadata(git_dir.join("gitdir"))) {
+                return Err(stop(InputRefusalReason::Unreadable));
+            }
             return Ok((dir, None));
         }
         let common = read_limited(&pointer, MAX_GIT_BYTES).map_err(stop)?;
         let common = fs::canonicalize(git_dir.join(line(&common))).map_err(unreadable)?;
-        // 本体が bare や submodule だと、作業フォルダの場所がここからは分からない。
+        // 本体が bare や submodule だと、作業フォルダの場所がここからは分からない。git のフォルダを離して置いた
+        // もの（`--separate-git-dir`）は、git と同じく、そのフォルダの親を本体とみなす。
         return match common.parent() {
             Some(main) if common.ends_with(".git") => Ok((dir, Some(main.to_path_buf()))),
             _ => Err(stop(InputRefusalReason::WrongKind)),
@@ -674,6 +680,12 @@ mod tests {
         setup.put("real/a", "");
         setup.refused(&[]);
 
+        // 本体を指すものがない。
+        let pointer = repo.join(".git/worktrees/linked/commondir");
+        fs::rename(&pointer, setup.root.join("commondir")).unwrap();
+        setup.refused(&[(L::Project, ".git", R::Unreadable)]);
+        fs::rename(setup.root.join("commondir"), &pointer).unwrap();
+
         // 本体の場所が分からない。
         fs::rename(repo.join(".git"), setup.root.join("bare")).unwrap();
         let admin = setup.root.join("bare/worktrees/linked");
@@ -726,6 +738,8 @@ mod tests {
             (setup.root.join("missing"), R::Unreadable),
             (setup.root.join("repo/a/b/main.rs"), R::WrongKind),
             (PathBuf::from("."), R::WrongKind),
+            // `other/link/..` は、リンクを解くと `repo/a`、文字の上で消すと `other`。
+            (setup.root.join("other/link/../b"), R::WrongKind),
         ] {
             setup.cwd = cwd;
             setup.refused(&[(L::Project, ".", reason)]);
