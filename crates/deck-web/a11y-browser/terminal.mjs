@@ -352,7 +352,12 @@ async function main() {
           return violations.map(({ id, nodes }) => `${id}: ${nodes.map((node) => node.html.slice(0, 120)).join(" / ")}`);
         });
         assert.deepEqual(found, []);
-        assert.equal((await call("POST", "/v2/terminals/close-all")).status, 204);
+        const menu = at.page.locator('[data-ui="terminal-menu"]:visible');
+        if ((await menu.count()) === 0) await at.page.getByRole("button", { name: "その他" }).last().click();
+        await menu.getByRole("list").getByRole("link").waitFor();
+        await menu.scrollIntoViewIfNeeded();
+        await shot(at, "6-menu");
+        await menu.getByRole("button", { name: "全部閉じる" }).click();
         await state(at, "全部閉じる操作で閉じました");
         return at;
       },

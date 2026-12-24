@@ -2,7 +2,7 @@
 
 /// 並べる鍵。`key` は KeyboardEvent.key の名前、`text` はそのまま打つ文字、`hold` は次の1文字に掛ける鍵。
 export const KEYS = [
-  { label: "Esc", name: "Escape", key: "Escape" },
+  { label: "Esc", name: "Esc", key: "Escape" },
   { label: "Tab", name: "Tab", key: "Tab" },
   { label: "Ctrl", name: "Ctrl（次の1文字に掛ける）", hold: "ctrlKey" },
   { label: "Alt", name: "Alt（次の1文字に掛ける）", hold: "altKey" },

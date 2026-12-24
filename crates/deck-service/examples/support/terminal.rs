@@ -13,6 +13,7 @@ use deck_api::{AgentSession, DeckEvent, OwnedProcess, Ownership, SessionState};
 use deck_service::{DiffPlaces, Service};
 use deck_sources::Exclusions;
 use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
 
 /// ブラウザの Cookie（`deck_token`）に入れる値（`--token` で替えられる）。
 pub const TOKEN: &str = "sample-terminal-token-0123456789abcdef0123456789abcdef0123456789";
@@ -61,6 +62,11 @@ pub async fn serve(
     let site = root.join("site");
     std::fs::create_dir_all(&site)?;
     std::os::unix::fs::symlink(std::path::absolute(web)?, site.join("web"))?;
-    axum::serve(listener, deck_service::router_with_web(service, Some(site))).await?;
-    Ok(())
+    // 裏で（`&` で）起動すると、SIGINT を無視する印が子まで届き、シェルの中で Ctrl+C が効かない。受け取り手を
+    // 置くと、子では既定に戻る（本物のサービスも置いている）。
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    tokio::select! {
+        served = axum::serve(listener, deck_service::router_with_web(service, Some(site))) => Ok(served?),
+        _ = interrupt.recv() => Ok(()),
+    }
 }

@@ -40,11 +40,20 @@ extern "C" {
     fn dispose(this: &Mounted);
 }
 
+thread_local! {
+    /// 一覧を取り直す合図。広い画面では、セッションの画面と上のメニューが一緒に出るので、1つを共有する。
+    static AGAIN: ArcRwSignal<u32> = ArcRwSignal::new(0);
+}
+
+/// 一覧を取り直す。
+fn look_again() {
+    AGAIN.with(|again| again.try_update(|n| *n += 1));
+}
+
 /// 一覧と、押した操作の途中・失敗。
 #[derive(Clone, Copy)]
 struct Terminals {
     list: Loaded<deck_api::TerminalList>,
-    again: RwSignal<u32>,
     working: RwSignal<bool>,
     error: RwSignal<Option<String>>,
 }
@@ -52,20 +61,18 @@ struct Terminals {
 impl Terminals {
     /// `shown` が真になるたびに取り直す。
     fn new(shown: Signal<bool>) -> Self {
-        let again = RwSignal::new(0_u32);
         let shown = memo(move |_| shown.get());
         effect(move |_| {
             if shown.get() {
-                again.try_update(|n| *n += 1);
+                look_again();
             }
         });
         let list = load(move || {
-            again.track();
+            AGAIN.with(|again| again.track());
             client::fetch_terminals()
         });
         Self {
             list,
-            again,
             working: RwSignal::new(false),
             error: RwSignal::new(None),
         }
@@ -91,7 +98,7 @@ impl Terminals {
                 }
             }
             self.working.try_set(false);
-            self.again.try_update(|n| *n += 1);
+            look_again();
         });
     }
 
@@ -246,7 +253,7 @@ pub fn TerminalMenu() -> impl IntoView {
         })
     };
     view! {
-        <section aria-label="ターミナル" data-ui="terminal-menu">
+        <section aria-label="ターミナルの設定と一覧" data-ui="terminal-menu">
             <h2>"ターミナル"</h2>
             <Switches terminals=terminals />
             {move || reason().map(|m| view! { <p class="hint">{m}</p> })}
@@ -396,7 +403,7 @@ fn TerminalPanel(
                 // 同じ端末なら作り直さない（一覧を取り直しても、つないだまま）。
                 follow(open_id);
                 current.get_untracked().map(|terminal| view! {
-                    <TerminalScreen terminal=terminal saver=saver again=terminals.again />
+                    <TerminalScreen terminal=terminal saver=saver />
                 })
             }}
         </section>
@@ -405,12 +412,7 @@ fn TerminalPanel(
 
 /// 端末1つ。部品を読み、つなぐ。
 #[component]
-fn TerminalScreen(
-    terminal: TerminalSummary,
-    saver: Signal<bool>,
-    /// 一覧を取り直す合図（つながり・終わりが変わったときに送る）。
-    again: RwSignal<u32>,
-) -> impl IntoView {
+fn TerminalScreen(terminal: TerminalSummary, saver: Signal<bool>) -> impl IntoView {
     let link = RwSignal::new(Link::Loading);
     let notice = RwSignal::new(None::<String>);
     let host = NodeRef::<leptos::html::Div>::new();
@@ -430,7 +432,7 @@ fn TerminalScreen(
                 let now = Link::read(&kind, &reason, code);
                 if matches!(now, Link::Live | Link::Closed(_)) {
                     notice.try_set(None);
-                    again.try_update(|n| *n += 1);
+                    look_again();
                 }
                 link.try_set(now);
             },
