@@ -220,6 +220,7 @@ pub struct CliRuntime<L: CliLauncher = ProcessCliLauncher> {
     resume_binding: Option<ResumeBinding>,
     pre_writer_hook: Option<PreWriterHook>,
     pre_recovery_hook: Option<PreWriterHook>,
+    after_collect_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 試験用：監督者を登録したあと、子を起こす前に呼ぶ（その間に停止が届く場合を作る）。
     #[cfg(test)]
     pub(crate) before_gate: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -274,6 +275,7 @@ where
             resume_binding: None,
             pre_writer_hook: None,
             pre_recovery_hook: None,
+            after_collect_hook: None,
             #[cfg(test)]
             before_gate: None,
         }
@@ -336,6 +338,13 @@ where
     pub fn reap_trigger(&self, session: &SessionId) -> Option<impl Fn() + Send + Sync + use<L>> {
         let sup = self.sessions.get(session)?.sup.clone();
         Some(move || approvals::begin_reap(&sup))
+    }
+
+    /// 出来事を集めた直後に呼ぶ（その間に終わりが証明される場合を作る）。試験専用。
+    #[doc(hidden)]
+    pub fn with_after_collect_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.after_collect_hook = Some(Arc::new(hook));
+        self
     }
 
     /// 答えを消費したあと、出さなかった要求の後始末を決める前に呼ぶ。試験専用。
@@ -1274,6 +1283,9 @@ where
         });
         let ended: Vec<SessionId> = ended.map(|(id, _)| id.clone()).collect();
         let events = self.received.try_iter().collect();
+        if let Some(hook) = &self.after_collect_hook {
+            hook();
+        }
         self.unreaped.retain(|_, kept| kept.next.is_some());
         for id in ended {
             self.settle_reclaimed(&id);

@@ -126,6 +126,12 @@ pub struct World {
     pub gone: Arc<AtomicBool>,
     /// 親が終わっても残っている子孫（同じ監督単位）。立てている間は `descendants_gone` が偽。
     pub descendants_alive: Arc<AtomicBool>,
+    /// 止める信号でも終わらない。
+    pub stuck: Arc<AtomicBool>,
+    /// 終わったかを確かめるのに失敗する。
+    pub unseen: Arc<AtomicBool>,
+    /// グループが空かが分からない。
+    pub group_unknown: Arc<AtomicBool>,
     pub kills: Arc<AtomicUsize>,
     pub closes: Arc<AtomicUsize>,
     pub fault: Arc<Mutex<Option<Fault>>>,
@@ -288,7 +294,9 @@ struct Input(World);
 impl Drop for Input {
     fn drop(&mut self) {
         self.0.closes.fetch_add(1, Ordering::SeqCst);
-        self.0.crash();
+        if !self.0.stuck.load(Ordering::SeqCst) {
+            self.0.crash();
+        }
     }
 }
 
@@ -340,11 +348,16 @@ impl CliWriter for Writer {
 
     fn kill(&mut self) -> Result<(), AgentError> {
         self.0.kills.fetch_add(1, Ordering::SeqCst);
-        self.0.crash();
+        if !self.0.stuck.load(Ordering::SeqCst) {
+            self.0.crash();
+        }
         Ok(())
     }
 
     fn try_wait(&mut self) -> Result<Option<ProcessExit>, AgentError> {
+        if self.0.unseen.load(Ordering::SeqCst) {
+            return Err(AgentError::Io("確かめられない".into()));
+        }
         Ok(self
             .0
             .gone
@@ -365,6 +378,9 @@ impl CliWriter for Writer {
     }
 
     fn group_empty(&self) -> Option<bool> {
+        if self.0.group_unknown.load(Ordering::SeqCst) {
+            return None;
+        }
         let gone = self.0.gone.load(Ordering::SeqCst);
         Some(gone && !self.0.descendants_alive.load(Ordering::SeqCst))
     }
@@ -388,6 +404,8 @@ pub struct Launcher {
     pub before_launch: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 起こした子の準備に失敗し、子を残したまま返す。
     pub fails_after_launch: bool,
+    /// 子を起こした直後に、このポートのフェンスを閉じる。
+    pub fences_after_launch: Option<StopPort>,
 }
 
 impl CliLauncher for Launcher {
@@ -431,6 +449,9 @@ impl CliLauncher for Launcher {
             frames: Arc::default(),
             gone: Arc::default(),
             descendants_alive: Arc::new(AtomicBool::new(self.script.lock().unwrap().leaves)),
+            stuck: Arc::default(),
+            unseen: Arc::default(),
+            group_unknown: Arc::default(),
             kills: Arc::default(),
             closes: Arc::default(),
             fault: Arc::default(),
@@ -441,6 +462,9 @@ impl CliLauncher for Launcher {
             asked: Arc::default(),
         };
         self.worlds.lock().unwrap().push(world.clone());
+        if let Some(port) = &self.fences_after_launch {
+            port.set_fence(deck_agent::Fence::Paused);
+        }
         if self.fails_after_launch {
             return Err(LaunchFailure {
                 error: AgentError::LaunchedThenFailed {
@@ -623,6 +647,7 @@ pub fn launcher(opts: &Opts) -> Launcher {
         supervision: Supervision::ExecutionUnit,
         before_launch: None,
         fails_after_launch: false,
+        fences_after_launch: None,
     }
 }
 

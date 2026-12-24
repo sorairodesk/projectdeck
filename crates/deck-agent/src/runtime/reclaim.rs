@@ -10,8 +10,7 @@
 use std::sync::Condvar;
 
 use super::*;
-use crate::Registered;
-use crate::stop_port::Reclaimed;
+use crate::{Reclaimed, Registered};
 
 /// 終わった子の、読み残した出力を待つ上限。子孫が標準出力を持ち続けることがある。
 const READ_WAIT: Duration = Duration::from_secs(1);
@@ -119,6 +118,8 @@ pub(super) fn run<W: CliWriter + 'static>(
             Ok(exit) => break exit,
             Err(_) => grace = Duration::ZERO,
         }
+        // 止めても終わらない。もう読まずに、答えられない判断待ちを閉じる。
+        end(&sup, None);
         thread::sleep(RECHECK);
     };
     exited.get_or_init(Instant::now);
@@ -156,7 +157,7 @@ fn finish<W: CliWriter + 'static>(
         return false;
     }
     let mut machine = lock(&sup.machine);
-    let out = machine.reclaimed(code, now());
+    let out = machine.reclaimed(proof, code, now());
     sup.emit(out);
     true
 }

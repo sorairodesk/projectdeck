@@ -217,6 +217,90 @@ fn nothing_is_released_before_the_end_is_drained() {
     assert_eq!(b.again(), Ok(()));
 }
 
+/// 続けて落ちても、終わりを渡す前に放す会話はない。
+#[test]
+fn many_ends_in_a_row_are_each_told_before_the_release() {
+    const N: usize = 60;
+    for _ in 0..5 {
+        let (opts, port) = (Opts::default(), StopPort::new(1));
+        let launcher = launcher(&opts);
+        let mut runtime = runtime(&launcher, &opts, &port);
+        for _ in 0..N {
+            runtime.start(spec(None)).unwrap();
+        }
+        runtime.drain_events();
+        let worlds = launcher.worlds.lock().unwrap().clone();
+        let crash = std::thread::spawn(move || {
+            for world in worlds {
+                world.crash();
+                std::thread::sleep(MS);
+            }
+        });
+        let (mut told, until) = (0, Instant::now() + 10_000 * MS);
+        while told < N {
+            assert!(Instant::now() < until, "{told}");
+            told += ends(&runtime.drain_events()).len();
+            let kept = runtime.live_sessions().len();
+            assert!(told + kept >= N, "終わりを渡す前に放した");
+        }
+        crash.join().unwrap();
+    }
+}
+
+/// 出来事を集めた直後に証明が済んでも、その回では放さない。
+#[test]
+fn a_proof_that_lands_after_the_collection_waits_for_the_next_one() {
+    let (opts, port) = (Opts::default(), StopPort::new(1));
+    let launcher = launcher(&opts);
+    let (worlds, seen) = (Arc::clone(&launcher.worlds), port.clone());
+    let mut runtime = runtime(&launcher, &opts, &port).with_after_collect_hook(move || {
+        worlds.lock().unwrap()[0].crash();
+        while !seen.registered().is_empty() {
+            std::thread::sleep(MS);
+        }
+        std::thread::sleep(20 * MS);
+    });
+    let id = runtime.start(spec(None)).unwrap().id;
+    assert_eq!(ends(&runtime.drain_events()), []);
+    assert_eq!(runtime.unreaped(), [id]);
+    assert_eq!(ends(&runtime.drain_events()), [SessionState::Failed]);
+    assert!(runtime.unreaped().is_empty());
+}
+
+/// 止まらない子を閉じても、判断待ちとターンは閉じ、「手が空いた」にはならない。確かめるのに失敗する間も、終わりは出ない。
+#[test]
+fn closing_a_child_that_never_dies_still_closes_its_turn() {
+    for blind in [false, true] {
+        let mut b = Bench::asking(Opts::default());
+        let (id, fingerprint) = b.h.card(0);
+        let world = b.h.world();
+        world.stuck.store(true, SeqCst);
+        world.unseen.store(blind, SeqCst);
+        let closed = b.h.runtime.close(&b.h.session);
+        assert_eq!(closed, Err(AgentError::NotReaped));
+        // 判断待ちは、待たずに閉じている。
+        b.h.drain();
+        assert_eq!(b.h.resolved().len(), 1);
+        let answer = b.h.answer(&id, &fingerprint, ApprovalChoice::Deny);
+        assert!(b.h.runtime.answer_approval(answer).is_err());
+        b.assert_ending("止まらない");
+        world.stuck.store(false, SeqCst);
+        world.unseen.store(false, SeqCst);
+        b.assert_ends(SessionState::Done, "止まらない");
+    }
+}
+
+/// グループが空かが分からない間は、親も子孫も見えなくても、終わりにしない。
+#[test]
+fn an_unknown_group_is_not_a_proof() {
+    let mut b = Bench::asking(Opts::default());
+    b.h.world().group_unknown.store(true, SeqCst);
+    b.h.world().crash();
+    b.assert_ending("分からない");
+    b.h.world().group_unknown.store(false, SeqCst);
+    b.assert_ends(SessionState::Failed, "分からない");
+}
+
 /// 落ちる直前の行は、終わりより前に出る。終わりに先に気づいても、読み残しを捨てない。
 #[test]
 fn the_last_words_come_before_the_end() {
@@ -321,6 +405,9 @@ fn how_it_ended_is_decided_once() {
 fn a_closing_session_is_read_but_asks_nothing_new() {
     let mut b = Bench::new(Opts::default());
     let world = b.h.world();
+    b.h.runtime.send(&b.h.session, "次の発言").unwrap();
+    b.h.drain();
+    b.h.events.clear();
     *world.unread.lock().unwrap() = Some("turn/interrupt");
     let pushed = std::thread::spawn(move || {
         while !world.blocked.load(SeqCst) {
@@ -339,6 +426,9 @@ fn a_closing_session_is_read_but_asks_nothing_new() {
     pushed.join().unwrap();
     b.h.drain();
     assert_eq!((b.h.cards().len(), b.turns()), (0, vec![false]));
+    // ためた発言は始めず、終わるのを待つ間を「手が空いた」とも言わない。
+    let idle = |event: &DeckEvent| matches!(event, DeckEvent::SessionUpdated(s) if s.state == SessionState::Idle);
+    assert!(!b.h.events.iter().any(idle));
     assert_eq!(ends(&b.h.events), [SessionState::Done]);
 }
 
@@ -379,10 +469,21 @@ fn an_abandoned_start_fails_only_when_the_child_is_gone() {
 /// 会話になる前に失敗した子も、消えたと証明できるまで残し、同じ ID では起こさない。
 #[test]
 fn a_child_without_a_session_is_kept_until_it_is_proven_gone() {
+    kept_without_a_session(false);
+}
+
+/// 開始を許可しなかった子（起こした直後に停止が来た）も同じ。
+#[test]
+fn a_child_that_was_never_released_is_kept_until_it_is_proven_gone() {
+    kept_without_a_session(true);
+}
+
+fn kept_without_a_session(fenced: bool) {
     let (mut opts, port) = (Opts::default(), StopPort::new(1));
     opts.script.leaves = true;
     let mut launcher = launcher(&opts);
-    launcher.fails_after_launch = true;
+    launcher.fails_after_launch = !fenced;
+    launcher.fences_after_launch = fenced.then(|| port.clone());
     let mut runtime = runtime(&launcher, &opts, &port);
     let session = SessionId("s1".into());
     let mut start = || {
@@ -390,17 +491,22 @@ fn a_child_without_a_session_is_kept_until_it_is_proven_gone() {
         spec.session_id = Some(session.clone());
         runtime.start(spec).unwrap_err()
     };
-    let error = start();
-    assert!(
-        matches!(error, AgentError::LaunchedThenFailed { .. }),
-        "{error}"
-    );
-    assert_eq!(start(), AgentError::NotReaped);
+    let launched = matches!(start(), AgentError::LaunchedThenFailed { .. });
+    assert_eq!(launched, !fenced);
+    let left = start();
+    assert!(matches!(
+        left,
+        AgentError::NotReaped | AgentError::DescendantsRunning
+    ));
     let world = launcher.worlds.lock().unwrap()[0].clone();
     world.crash();
     assert_eq!(start(), AgentError::DescendantsRunning);
-    assert_eq!((runtime.unreaped().len(), port.registered().len()), (1, 1));
+    // 子孫がいないように見えても、停止ポートの証明がなければ残す。
+    world.group_unknown.store(true, SeqCst);
     world.descendants_alive.store(false, SeqCst);
+    assert_eq!(start(), AgentError::DescendantsRunning);
+    assert_eq!((runtime.unreaped().len(), port.registered().len()), (1, 1));
+    world.group_unknown.store(false, SeqCst);
     let until = Instant::now() + 5000 * MS;
     while !runtime.unreaped().is_empty() {
         assert!(Instant::now() < until);

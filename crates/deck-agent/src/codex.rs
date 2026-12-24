@@ -30,8 +30,8 @@ use crate::{
     DeclineUnrepresentable, Executor, ExecutorRoute, ExecutorSession, ExpireApprovalErrorKind,
     ExpiryPlan, ImageInput, LaunchGeneration, LaunchKind, LaunchPreparationError,
     LaunchPreparationRequest, LaunchSpec, PermissionDecision, PreparedLaunch, ProviderTurnId,
-    Readiness, ReadinessStage, RecoveryTarget, ResumeBinding, SandboxMode, SessionOutput,
-    StartFrom, Supervision,
+    Readiness, ReadinessStage, Reclaimed, RecoveryTarget, ResumeBinding, SandboxMode,
+    SessionOutput, StartFrom, Supervision,
 };
 
 mod binary;
@@ -756,6 +756,9 @@ impl CodexSession {
             SessionState::WaitingPermission
         } else if self.turn_open() || self.cleaning() {
             SessionState::Working
+        } else if self.closing {
+            // 終わるのを待っているだけで、手が空いたのではない。
+            SessionState::Interrupted
         } else {
             SessionState::Idle
         };
@@ -1627,9 +1630,9 @@ impl CodexSession {
     }
 
     /// 手が空いていれば、キューの先頭の発言でターンを始める。前のターンが動いている間、`turn/start` の応答を
-    /// 待つ間、回収した元のターンの終わりを確かめるまでの間は、始めない。
+    /// 待つ間、回収した元のターンの終わりを確かめるまでの間、会話を終わらせている間は、始めない。
     fn start_next_queued(&mut self, out: &mut SessionOutput) {
-        if self.turn_open() || self.recovery_open() {
+        if self.closing || self.turn_open() || self.recovery_open() {
             return;
         }
         if let Some((turn, text)) = self.queued.pop_front() {
@@ -2056,6 +2059,19 @@ impl ExecutorSession for CodexSession {
         Ok(out)
     }
 
+    /// もう答えを書けないので、判断待ちはすぐ閉じる。ターンの終わりは、子が終わるまで待つ。
+    fn interrupt_to_close(
+        &mut self,
+        request_id: &str,
+        now: Timestamp,
+    ) -> Result<SessionOutput, AgentError> {
+        let mut out = self.interrupt(request_id, now)?;
+        self.fail_pending(now, &mut out);
+        self.settle_state();
+        self.refresh(now, &mut out);
+        Ok(out)
+    }
+
     /// 回収の対象（元の世代・ターン）だけを止める。今のターンが対象と違えば、何も送らない。
     fn interrupt_target(
         &mut self,
@@ -2135,7 +2151,12 @@ impl ExecutorSession for CodexSession {
         out
     }
 
-    fn reclaimed(&mut self, code: Option<i32>, now: Timestamp) -> SessionOutput {
+    fn reclaimed(
+        &mut self,
+        _proof: &Reclaimed,
+        code: Option<i32>,
+        now: Timestamp,
+    ) -> SessionOutput {
         let mut out = SessionOutput::default();
         self.end(code, now, &mut out);
         self.exited = Some(code);

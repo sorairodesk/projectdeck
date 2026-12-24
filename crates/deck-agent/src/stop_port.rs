@@ -244,9 +244,9 @@ impl Drop for Reservation {
     }
 }
 
-/// 1つの実行（世代）が、子孫も含めて消えたことの証明。[`StopPort::reclaimed`] だけが作る。
+/// 1つの実行（世代）が、子孫も含めて消えたことの証明。停止ポートだけが作る。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Reclaimed {
+pub struct Reclaimed {
     execution: Registered,
     proof: ExitProof,
 }
