@@ -255,4 +255,53 @@ fn a_key_header_in_the_reason_does_not_cut_the_rest() {
         text.contains("問題ない。") && text.contains("ほかも見た"),
         "{text}"
     );
+
+    // 理由に頭の行、再現に終わりの行があっても、2人目の再現つきの差し戻しは効く。
+    let footer = format!("{dashes}END {}{dashes}", "PRIVATE KEY");
+    let reason =
+        format!("`{header}` のあとを消す。\n\n再現:\nredacted(\"{header} abc {footer}\") が落ちる");
+    h.second.reject_as(1, KIND_NEEDS_REPRO, &reason);
+    pr_touching(&h, 1, "crates/s/src/q/other.rs");
+    h.push(1, "h1b");
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+    let text = h.review(1).review.unwrap();
+    assert!(
+        text.contains("のあとを消す。") && text.contains("が落ちる"),
+        "{text}"
+    );
+    assert!(!text.contains(&header) && !text.contains(&footer), "{text}");
+}
+
+/// 1人目の失敗、2人目を飛ばした理由、テストの案、当たった項目にも、秘密の形を残さない。
+#[test]
+fn a_secret_outside_the_reason_is_masked_too() {
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    let h = second_reviewing();
+    pr_touching(&h, 1, "crates/s/src/q/run.rs");
+    h.reviewer.fail(Some(&token));
+    h.tick();
+    let message = h.review(1).message.unwrap();
+    assert!(
+        message.contains("伏字") && !message.contains(&token),
+        "{message}"
+    );
+    h.reviewer.fail(None);
+    h.reviewer.suggest_tests(1, &format!("{token} を試す"));
+    h.second.skip(Some(&token));
+    h.wait(600);
+    h.tick();
+    let text = h.review(1).review.unwrap();
+    assert_eq!(text.matches("伏字").count(), 2, "{text}");
+    assert!(!text.contains(&token), "{text}");
+    h.second.skip(None);
+    h.second.reject_as(1, &token, "直す");
+    pr_touching(&h, 1, "crates/s/src/q/other.rs");
+    h.push(1, "h1b");
+    h.tick();
+    let text = h.review(1).review.unwrap();
+    assert!(
+        text.contains("差し戻し相当（[伏字") && !text.contains(&token),
+        "{text}"
+    );
 }
