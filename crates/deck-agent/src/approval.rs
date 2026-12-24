@@ -72,7 +72,14 @@ pub struct ApprovalAnswer {
     pub choice: ApprovalChoice,
     /// 保存済みの人の承認期限。組立て時とwriter直前の検査に使う。
     pub deadline: Timestamp,
+    /// 保存の前の検査の証票。検査の後に「止める」を受けていれば、許可を送らない。保存を挟む呼び出しでは必ず入れる
+    /// （`None` は、保存を挟まないときだけ）。
+    pub stamp: Option<ApprovalStamp>,
 }
+
+/// 保存の前の検査（[`crate::ApprovalSender::validate`]）を通った印。検査の時に、「止める」を何回受けていたか。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalStamp(pub(crate) u64);
 
 /// 期限処理の入力。deck-service 内部専用で、判断者や許可・拒否の選択は持たない。
 /// 原因は常に `deadline_elapsed`（呼出し原因であり、送達原因ではない）。
@@ -134,7 +141,8 @@ impl ApprovalAnswerError {
     }
 }
 
-/// `ExecutorSession::answer_approval` の内部エラー（列挙はこの7つのみ）。`CliRuntime` が上位へ写像する。
+/// `ExecutorSession::answer_approval` の内部エラー（列挙はこの7つのみ）。送り口（[`crate::ApprovalSender`]）が上位へ
+/// 写像する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalAnswerSessionError {
     WrongRoute,
@@ -192,6 +200,8 @@ pub enum ApprovalValidationError {
     DeadlineElapsed,
     /// いま選べる答えではない。ほかの答えは選べる。
     ResponseNotAllowed,
+    /// 混んでいて、決めた時間のうちに調べられなかった。答えは変わらず選べる。
+    Unavailable,
 }
 
 /// 送達の状態（人回答側 A1〜A7）。

@@ -16,8 +16,8 @@ pub(super) struct Leftover {
     /// 動いている `commandExecution` の item の ID と、始めたターン。
     running: HashMap<String, Option<String>>,
     rpc: Rpc,
-    /// 今の `list` を出した時に知っていたコマンド。
-    known: HashSet<String>,
+    /// 今の `list` を出した時に知っていたコマンドと、その時に残っていたか。
+    known: HashMap<String, bool>,
     /// `list` に、始まりを見ていない端末があった。
     unknown: bool,
 }
@@ -138,7 +138,9 @@ impl CodexSession {
     pub(super) fn recheck_commands(&mut self, serial: u64, out: &mut SessionOutput) {
         let sent = |stop: &Stop| stop.what == StopOf::Commands && stop.serial == serial;
         if !self.fatal && self.left.rpc == Rpc::Answered && self.stops.iter().any(sent) {
-            self.left.known = self.left.running.keys().cloned().collect();
+            let running = self.left.running.iter();
+            let known = running.map(|(id, turn)| (id.clone(), self.is_left(turn.as_deref())));
+            self.left.known = known.collect();
             self.ask_terminals(Call::Terminals, "thread/backgroundTerminals/list", out);
         }
     }
@@ -181,10 +183,13 @@ impl CodexSession {
             let mut running = std::mem::take(&mut self.left.running);
             self.left.unknown = ids
                 .iter()
-                .any(|id| !known.contains(*id) && !running.contains_key(*id));
-            // `list` を出した後に始まったものは、載っていなくても分からない。
+                .any(|id| !known.contains_key(*id) && !running.contains_key(*id));
+            // `list` を出した時に残っていなかったもの（後から始まったか、動いているターンのもの）は、載っていなくても
+            // 分からない。
             running.retain(|id, turn| {
-                ids.contains(id.as_str()) || !known.contains(id) || !self.is_left(turn.as_deref())
+                ids.contains(id.as_str())
+                    || known.get(id) != Some(&true)
+                    || !self.is_left(turn.as_deref())
             });
             self.left.running = running;
         }
