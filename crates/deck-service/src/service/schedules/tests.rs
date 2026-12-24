@@ -77,6 +77,7 @@ fn half_done(stage: Stage, track: Option<TrackId>) -> Current {
         tag: "定期：見回り".into(),
         post: "頼みの文".into(),
         track,
+        wake: None,
     }
 }
 
@@ -223,6 +224,7 @@ fn a_finished_turn_is_not_done_again_after_the_clock_was_wrong() {
             note: None,
             track: None,
             check_secs: None,
+            asked_bot: false,
         });
         Ok(())
     };
@@ -352,14 +354,10 @@ fn a_schedule_in_the_file_does_not_run_without_a_token() {
 }
 
 #[test]
-fn what_a_newer_version_made_is_left_alone_or_only_makes_a_track() {
+fn what_a_newer_version_made_is_left_alone_but_can_be_turned_off() {
     let h = harness();
     let service = &h.service;
-    let (opened, red, wakes) = (
-        add(service, "PR"),
-        add(service, "CI"),
-        add(service, "見回り"),
-    );
+    let (opened, red) = (add(service, "PR"), add(service, "CI"));
     overdue(service, &opened, |entry| {
         entry.trigger = ScheduleTrigger::PrOpened
     });
@@ -369,17 +367,33 @@ fn what_a_newer_version_made_is_left_alone_or_only_makes_a_track() {
             ignore: Vec::new(),
         };
     });
-    overdue(service, &wakes, |entry| entry.wake_bot = true);
     service.tick_schedules().unwrap();
-    assert_eq!(counts(service), (1, 1));
+    assert_eq!(counts(service), (0, 0));
     for id in [&opened, &red] {
         assert!(entry(service, id).runs.is_empty());
     }
-    let run = entry(service, &wakes).runs.remove(0);
-    assert_eq!(
-        (run.outcome, run.note.as_deref()),
-        (ScheduleOutcome::Made, Some(NO_WAKE))
-    );
+    // 直すことはできなくても、止めることはできる。
+    let now = entry(service, &opened);
+    let turn = |enabled| SetScheduleRequest {
+        project: now.project.clone(),
+        id: Some(opened.clone()),
+        generation: Some(now.generation),
+        name: now.name.clone(),
+        enabled,
+        trigger: now.trigger.clone(),
+        title: now.title.clone(),
+        body: now.body.clone(),
+        // 企画から外れたリポジトリ。
+        repo: Some(RepoRef {
+            owner: "o".into(),
+            name: "gone".into(),
+        }),
+        check: None,
+        wake_bot: false,
+    };
+    assert!(service.set_schedule(turn(true)).is_err());
+    service.set_schedule(turn(false)).unwrap();
+    assert!(!entry(service, &opened).enabled);
 }
 
 #[test]
@@ -410,4 +424,109 @@ fn accepting_twice_does_not_throw_away_a_turn() {
     let before = service.schedules.saved();
     service.accept_schedules().unwrap();
     assert_eq!(service.schedules.saved(), before);
+}
+
+/// 企画の bot を作る（会話はまだない）。
+fn with_bot(service: &Service) {
+    let project = ProjectId(P.into());
+    let made = service.create_coordinator(CreateCoordinatorRequest { project });
+    made.unwrap();
+}
+
+/// 順番待ちにある、bot への1通。
+fn asked(service: &Service) -> Vec<String> {
+    let waiting = lock(&service.inner).store.bot_messages().unwrap();
+    waiting.into_iter().map(|bot| bot.message.text).collect()
+}
+
+fn wake(message: Option<&str>) -> Option<Wake> {
+    Some(Wake {
+        text: "下調べの頼み".into(),
+        repos: Vec::new(),
+        message: message.map(Into::into),
+    })
+}
+
+/// `stage` で落ちた回を1つ進めて、最後の記録を返す。
+fn resumed(service: &Arc<Service>, id: &str, stage: Stage, message: Option<&str>) -> ScheduleRun {
+    let track = entry(service, id).last_track;
+    let current = Current {
+        wake: wake(message),
+        ..half_done(stage, track)
+    };
+    put(service, id, Some(current));
+    service.tick_schedules().unwrap();
+    let done = entry(service, id);
+    assert_eq!(done.current, None);
+    done.runs.last().unwrap().clone()
+}
+
+#[test]
+fn a_crash_never_asks_the_bot_twice() {
+    let h = harness();
+    let service = &h.service;
+    with_bot(service);
+    let id = add(service, "見回り");
+    // 頼む前に落ちた。Track も投稿も1つのまま、1通だけ頼む。
+    assert!(resumed(service, &id, Stage::Making, None).asked_bot);
+    let [text] = <[_; 1]>::try_from(asked(service)).unwrap();
+    let track = entry(service, &id).last_track.unwrap();
+    assert!(
+        text.starts_with(SCHEDULE_NOTICE)
+            && text.contains(&track.0)
+            && text.contains("下調べの頼み"),
+        "{text}"
+    );
+    // 順番待ちに入れたあとに落ちた。頼んであると分かる。
+    let kept = lock(&service.inner).store.bot_messages().unwrap();
+    let run = resumed(service, &id, Stage::Waking, Some(&kept[0].message.id.0));
+    assert_eq!((run.asked_bot, run.note), (true, None));
+    // 入れたか、もう渡したかが分からない。送り直さない。
+    let run = resumed(service, &id, Stage::Waking, Some("qb-gone"));
+    assert!(!run.asked_bot && run.note.unwrap().contains("分からない"));
+    assert_eq!((asked(service).len(), counts(service)), (1, (1, 1)));
+}
+
+#[test]
+fn the_bot_is_not_asked_when_it_is_gone_or_the_schedule_was_stopped() {
+    let h = harness();
+    let service = &h.service;
+    let id = add(service, "見回り");
+    let run = resumed(service, &id, Stage::Making, None);
+    assert!(!run.asked_bot && run.note.unwrap().contains("bot がいない"));
+    with_bot(service);
+    let stop = StopSchedulesRequest {
+        project: ProjectId(P.into()),
+        stopped: true,
+    };
+    service.stop_schedules(&stop).unwrap();
+    let run = resumed(service, &id, Stage::Posting, None);
+    assert_eq!(run.outcome, ScheduleOutcome::Made);
+    assert!(!run.asked_bot && run.note.unwrap().contains("止めた"));
+    assert!(asked(service).is_empty());
+}
+
+#[test]
+fn two_threads_moving_one_turn_ask_the_bot_once() {
+    let h = harness();
+    let service = &h.service;
+    with_bot(service);
+    let id = add(service, "見回り");
+    for turn in 1..=20 {
+        let current = Current {
+            run: format!("sr{turn}"),
+            wake: wake(None),
+            ..half_done(Stage::Making, None)
+        };
+        put(service, &id, Some(current));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| service.advance_schedule(&id));
+            }
+        });
+        let run = entry(service, &id).runs.last().unwrap().clone();
+        assert!(run.asked_bot, "{run:?}");
+        assert_eq!(asked(service).len(), turn);
+        assert_eq!(entry(service, &id).runs.len(), turn);
+    }
 }

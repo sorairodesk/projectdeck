@@ -43,6 +43,8 @@ pub(super) enum Stage {
     Making,
     /// Track のスレッドに頼みの文を書く。
     Posting,
+    /// bot への1通を順番待ちに入れる。AI を二度使わないよう、ここだけはやり直さない。
+    Waking,
 }
 
 /// 動いている回。`Making` から後は、作るものを丸ごと持ち、利用者が予定を直しても変えない。
@@ -64,6 +66,20 @@ pub(super) struct Current {
     pub(super) post: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) track: Option<TrackId>,
+    /// bot に頼むなら、その1通。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) wake: Option<Wake>,
+}
+
+/// bot への1通。Track の ID が決まる前に作るので、Track のことは送るときに頭に足す。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Wake {
+    pub(super) text: String,
+    /// 話の対象のリポジトリ。bot の一時停止のあとの保護（#773）を、渡すときに確かめるのに使う。
+    pub(super) repos: Vec<RepoRef>,
+    /// 順番待ちに入れるときの ID。[`Stage::Waking`] と一緒に、入れる前に残す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) message: Option<String>,
 }
 
 /// 予定1つ。`base` から下は Deck が書く欄で、`generation` を進めない。
