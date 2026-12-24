@@ -62,6 +62,7 @@ mod settings;
 mod start_queue;
 mod state;
 mod steps;
+mod terminals;
 mod threads;
 mod traces;
 mod track_leftover;

@@ -35,14 +35,18 @@ const CHUNK: usize = 16 * 1024;
 /// 送ったが、画面がまだ受け取ったと言っていない量の上限。超えたら読むのを止める。
 pub const MAX_LAG: u64 = 512 * 1024;
 /// シェルが終わったあと、[`MAX_LAG`] に足して読んでよい量。カーネルが持っている残りを読み切るための分。
+/// 画面が受け取り自体を止めているときに、古いものを捨てて読む量の上限も同じ。
 const LAST_LAG: u64 = 64 * 1024;
+/// 古いものを捨てて読むとき、続きがもう来ないとみなすまで。
+const LAST_READ: Duration = Duration::from_millis(20);
 /// HUP を送ってから KILL を送るまで。
 pub const GRACE: Duration = Duration::from_secs(5);
 /// KILL を送ってから、残っていてもあきらめるまで。
 const GIVE_UP: Duration = Duration::from_secs(2);
 /// 閉じる間に、残りを見直す間隔。
 const RECHECK: Duration = Duration::from_millis(100);
-/// シェルが終わったあと、最後の出力を読み切るのに待つ時間の合計。
+/// シェルが終わったあと、最後の出力を読み切るのに待つ時間。画面が受け取るのを待ちながら読む分と、古いものを
+/// 捨てて読む分の、それぞれの上限。
 const LAST_OUTPUT: Duration = Duration::from_millis(500);
 
 /// `setpriv`（util-linux）の置き場所。`PATH` は使わない（利用者の足したフォルダを先に見るため）。
@@ -145,8 +149,7 @@ impl State {
     /// もう1回読んでよいか。渡していない分は [`Ring`] に、渡した分は [`MAX_LAG`] に収める。
     ///
     /// シェルが終わったあとは、返事が遅れていても [`LAST_LAG`] だけ先へ読む。待っている間に閉じると、
-    /// いちばん見たい終わりの行が消えるため。画面が受け取り自体を止めていて、渡していない分が溜まり
-    /// きっているときは、終わりが欠けることがある。
+    /// いちばん見たい終わりの行が消えるため。
     fn has_room(&self) -> bool {
         let max_lag = MAX_LAG + if self.finishing { LAST_LAG } else { 0 };
         self.viewer.is_none_or(|viewer| {
@@ -303,10 +306,10 @@ impl Terminal {
             .expect("終わったあとに呼ばれる")
     }
 
-    /// 閉じて、片付くまで待つ。[`GRACE`] より少し長くかかることがある。何度呼んでもよい。
-    pub async fn close(&self) -> Ended {
+    /// 閉じ始める。片付くのは [`Self::ended`] で待つ（[`GRACE`] より少し長くかかることがある）。何度
+    /// 呼んでもよい。
+    pub fn close(&self) {
         self.closing.send_replace(true);
-        self.ended().await
     }
 }
 
@@ -319,7 +322,8 @@ impl Drop for Terminal {
 /// [`View::next`] が返すもの。
 #[derive(PartialEq, Eq)]
 pub enum Next {
-    /// 続きの出力と、その最初の位置。
+    /// 続きの出力と、その最初の位置。画面が受け取りを止めている間にシェルが終わったときだけ、前の続きより
+    /// 先へ飛ぶことがある。
     Output { start: u64, bytes: Vec<u8> },
     /// ほかの画面がつないだ。
     Taken,
@@ -483,6 +487,20 @@ async fn run(_unfinished: Unfinished, mut running: Running) {
                 read_when_room(&mut running.reader, &mut room, &mut buffer).await
             {
                 push(&running.state, &buffer[..count]);
+            }
+        })
+        .await;
+        // 画面が受け取り自体を止めていて、渡していない分が溜まりきっていても、終わりの行は残す。代わりに
+        // 途中が抜ける（渡す位置が飛ぶ）。残った仕事が少しずつ書き続けていても、決めた時間でやめる
+        // （やめるまで片付けに進まないので、閉じられなくなる）。
+        let _ = tokio::time::timeout(LAST_OUTPUT, async {
+            let mut left = LAST_LAG as usize;
+            while left > 0
+                && let Ok(Ok(count @ 1..)) =
+                    tokio::time::timeout(LAST_READ, running.reader.read(&mut buffer)).await
+            {
+                push(&running.state, &buffer[..count]);
+                left = left.saturating_sub(count);
             }
         })
         .await;

@@ -70,6 +70,7 @@ mod search_log;
 mod sessions;
 mod settings;
 mod state;
+mod terminals;
 mod threads;
 mod time_use;
 mod track_places;
@@ -207,6 +208,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(calibration_stats::routes())
         .merge(track_provenance::routes())
         .merge(preview::routes())
+        .merge(terminals::routes())
         .merge(track_places::routes())
         .merge(perf_routes())
         .merge(drain_routes())

@@ -27,7 +27,8 @@ const MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// 要求してきた相手。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Who<'a> {
-    pub actor: Actor,
+    /// 人かトークンか。どちらとも決まらずに断ったときは `None`。
+    pub actor: Option<Actor>,
     /// Tailscale の login（あれば）。
     pub login: Option<&'a str>,
     /// 相手のアドレス。`tailscale serve` を通ると、この PC のものになる。
@@ -187,7 +188,7 @@ fn line<'a>(at: Timestamp, who: Option<Who<'a>>, place: Place<'a>, event: Event)
         v: 1,
         at: at.unix_secs(),
         event: "",
-        actor: who.map(|who| match who.actor {
+        actor: who.and_then(|who| who.actor).map(|actor| match actor {
             Actor::Person => "person",
             Actor::Token => "token",
         }),
@@ -329,12 +330,12 @@ mod tests {
         let path = dir.path().join(TERMINAL_LOG_FILE);
         let log = TerminalLog::new(path.clone());
         let person = Who {
-            actor: Actor::Person,
+            actor: Some(Actor::Person),
             login: Some("me@example.com"),
             from: Some("127.0.0.1"),
         };
         let token = Who {
-            actor: Actor::Token,
+            actor: Some(Actor::Token),
             login: None,
             from: Some("100.64.0.2"),
         };
