@@ -57,10 +57,7 @@ pub(super) fn stamp(worktree: &Path, patterns: &[String], until: Instant) -> Res
     if patterns.is_empty() {
         return Ok(Stamp { head, files: None });
     }
-    let patterns: Vec<String> = patterns
-        .iter()
-        .map(|pattern| format!(":(top,glob){pattern}"))
-        .collect();
+    let patterns = pathspecs(patterns);
     let mut arguments = vec![
         "ls-files",
         "-z",
@@ -139,6 +136,53 @@ pub(super) fn stamp(worktree: &Path, patterns: &[String], until: Instant) -> Res
         head,
         files: Some(hex(&hash.finalize())),
     })
+}
+
+/// `worktree` の画面のファイルが、起点（`bases` のうち `HEAD` に一番近いもの）から変わっているか。起点が
+/// 分からなければ、変わっていないとみなす。
+pub(super) fn changed(
+    worktree: &Path,
+    bases: &[String],
+    patterns: &[String],
+    until: Instant,
+) -> Result<bool, String> {
+    let failed = |error: ReadError| format!("画面の変更を読めない: {}", error.shown);
+    let Prepared { git, .. } = worktree_diff::prepare(worktree, until).map_err(failed)?;
+    let Some(base) = worktree_diff::pick_base(&git, bases).map_err(failed)? else {
+        return Ok(false);
+    };
+    let patterns = pathspecs(patterns);
+    let since = [
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=dirty",
+        &base.merge_base,
+        "--",
+    ];
+    let new = ["ls-files", "--others", "--exclude-standard", "--"];
+    for command in [&since[..], &new[..]] {
+        let mut arguments = command.to_vec();
+        arguments.extend(patterns.iter().map(String::as_str));
+        let out = git.run(&arguments).map_err(failed)?;
+        if !out.ok() && !out.cut {
+            return Err(failed(ReadError::git(out.stderr.trim().to_owned())));
+        }
+        if !out.stdout.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 画面のファイルの形を、git に渡す形にする。
+fn pathspecs(patterns: &[String]) -> Vec<String> {
+    patterns
+        .iter()
+        .map(|pattern| format!(":(top,glob){pattern}"))
+        .collect()
 }
 
 fn hex(bytes: &[u8]) -> String {
