@@ -29,6 +29,11 @@ impl LocalMinute {
     pub(super) fn month_day(self) -> String {
         format!("{}/{}", self.0.month(), self.0.day())
     }
+
+    /// 人が読む文に入れる日付と時刻。
+    pub(super) fn month_day_time(self) -> String {
+        format!("{} {}", self.month_day(), self.0.format("%H:%M"))
+    }
 }
 
 impl std::fmt::Display for LocalMinute {
