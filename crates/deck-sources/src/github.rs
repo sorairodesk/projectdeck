@@ -666,13 +666,16 @@ pub(crate) fn gh_write_json<T: DeserializeOwned>(
     if output.code == Some(0) {
         return gh_output_json(output, args);
     }
+    // 権限の不足は GraphQL の応答の本文にも入るので、断られたかより先に見る。
+    if gh_unauthorized(&output) {
+        return gh_output_json(output, args);
+    }
     let operation = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
     let error = write_failure(&output, &format!("gh {operation}"));
-    // GraphQL の利用制限と権限の不足は、HTTP の番号のない文で来る。
+    // GraphQL の利用制限は、HTTP の番号のない文で来る。
     let no_status = http_status(&output.stderr).is_none();
     let limited = output.stderr.to_ascii_lowercase().contains("rate limit");
     Err(match error {
-        SourceError::Failed(why) if gh_unauthorized(&output) => SourceError::Unauthorized(why),
         SourceError::Failed(why) if no_status && limited => SourceError::Refused(why),
         error => error,
     })

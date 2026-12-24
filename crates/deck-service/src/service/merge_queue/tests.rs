@@ -2521,6 +2521,8 @@ fn a_pause_just_before_auto_add_puts_no_label_and_makes_no_entry() {
 
 /// bot が送る文の入口に、停止と保護を差し込む（#773）。
 mod bot_send;
+/// 所有者が確かめて閉じる口と、終わった記録を消す条件（#1186）。
+mod close;
 /// 定期の処理の書き込みと外部発行台帳（#773）。
 mod ledger;
 /// 引き戻しのあとの、まれな重なり（#901）。

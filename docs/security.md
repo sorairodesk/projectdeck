@@ -70,6 +70,16 @@ tailnet の中のブラウザからは、トークンを入れずに Tailscale �
 
 **deckctl の本番で使うとき**: 入口がどの版へ行を送るかは、`deckctl switch` が版ごとに `active.json` に書きます（見出しを使う版は、`api` の中継先を `targets` ではなく `proxy_targets` に書きます）。入口は接続ごとにこのファイルを読むので、見出しを使う版と使わない版の間で切り替えても戻しても、それぞれの版が読める形で届きます。`cloud` へは送りません。この欄を知らない古い入口は、見出しを使う版の `api` を見つけられずに接続を断ります（行を送らずに中継することはありません）。そのため、見出しを使う前に、新しい版の `bin/deck-entry` を `DECK_HOME/bin/` に置き直し、`systemctl --user restart deck-entry` で入口を起こし直してください。`deckctl preflight` と `deckctl switch` は、本番の設定で `tailscale_identity` を使うのに、`entry.json` がないとき、`DECK_HOME/bin/deck-entry` か版の `deck-service` が行を扱えないとき（`--features` に `proxy-v1` を出さない）に止めます。`rollback` は止めずに、見出しを使わない設定で戻します（トークンでは入れます）。`entry.json` の待ち受けは今までどおり loopback と tailnet のアドレスのどちらでもよく、行を送るかを待ち受けごとに書く欄はありません。
 
+### bot が送った書き込みを閉じる口（#1186）
+
+結果の分からない書き込みを確かめて閉じる操作（`POST /v2/bot-control` の `resolve_handoff`。手順は [github.md](github.md#結果の分からない書き込みを確かめて閉じる)）は、停止済みと保護の解除を進めるので、Deck の所有者だけが使えます。
+
+- 所有者とみなすのは、API のトークンで認証した要求だけです。トークンを設定していない Deck では使えません。Tailscale Serve の利用者（運用管理者）は、権限（grant）があっても断ります。bot の道具と[窓口](bot-gateway.md)には出しません。
+- Deck は GitHub を読むだけで、書きません。閉じる直前に読み直し、見せた状態と違えば閉じません。
+- 閉じたことは、だれが、どの書き込みを、どの状態を見て、何を確かめたとして閉じたかを監査に残します（`ledger_closed_by_owner`）。
+- 監査が示すのは「トークンの持ち主が閉じた」ことまでです。同じ PC で同じ利用者として動き、トークンのファイルを読める作業は、所有者と区別できません（再開や停止の取り消しと同じ境目です）。
+- 見せた状態（ラベル、head、看板の列）は停止の状態に入るので、所有者が15分だけ出す読み取りの委任でも読めます。
+
 ### 作っているアプリのプレビューの入口（任意。既定は使わない）
 
 作業の worktree で動かしている dev server（[worktree-hooks.md](worktree-hooks.md#プレビューdev-server)）を、Deck を通して見る入口です（#102）。`config.json` に書いたときだけ、画面の API とは別のポートで待ち受けます。

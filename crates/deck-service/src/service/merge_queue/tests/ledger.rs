@@ -1188,8 +1188,8 @@ fn a_tool_that_began_before_a_pause_writes_nothing_after_the_resume() {
     assert!(h.service.bot_test_rows().is_empty());
 }
 
-/// 送っている途中で落ちた道具の書き込みは、起こし直したあと「分からない」になり、停止済みを妨げる。Issue は、別の
-/// リポジトリを指しても作り直さない。
+/// 送っている途中で落ちた道具の書き込みは、起こし直したあと「分からない」になり、停止済みを妨げる。Issue は、
+/// できたか分からないと答える（ほかの Idea には関わらない）。
 #[test]
 fn a_tool_write_lost_in_a_crash_holds_the_pause_after_the_restart() {
     let h = harness();
