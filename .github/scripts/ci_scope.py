@@ -40,6 +40,8 @@ READERS: dict[str, tuple[str, ...]] = {
     # deck-service の tests/deploy.rs が deploy/tests/agent-sync.sh を動かし、その中で deploy/deckctl を使う。
     "deploy/": ("deck-service",),
     "evals/": ("deck-eval",),
+    # deck-sources が組み込んで動かす（src/release.rs）。
+    ".github/scripts/release_material.py": ("deck-sources",),
     # Deck 自身のプレビュー。deck-web の example がコマンドを確かめる。
     ".deck/hooks.json": ("deck-web",),
 }

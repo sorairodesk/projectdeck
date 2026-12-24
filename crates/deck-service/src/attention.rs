@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::service::{
     SUPERSEDED_REASON, dot_write_editable, is_cloud_ask, is_dot_ask, is_dot_go, is_dot_write,
-    is_promote,
+    is_promote, is_release_ask,
 };
 
 /// 差分の見本の片側の上限（行）。
@@ -435,7 +435,7 @@ fn dot_write_impact(input: &Map<String, Value>) -> ActionImpact {
 /// 選択肢を1つ押すだけで答えてよいか（画面は数秒持ってから送り、そのあいだだけ取り消せる）。
 /// 1つ選択の決めてほしいこと・質問で、答えが権限や以後の許しにならないものだけ。権限の確認、
 /// dot の書き込みの承認、「使っていいよ」の頼み（印を立てると以後は承認を待たずに進める）、
-/// 前の版の main へ進めるかの問いは、画面で確かめてから送る。
+/// main への PR を作るかの問い（#252）、前の版の main へ進めるかの問いは、画面で確かめてから送る。
 fn one_tap(item: &AttentionItem) -> bool {
     matches!(item.kind, AttentionKind::Decision | AttentionKind::Question)
         && !item.multi_select
@@ -444,6 +444,7 @@ fn one_tap(item: &AttentionItem) -> bool {
         && !is_dot_write(&item.id)
         && !is_dot_go(&item.id)
         && !is_promote(&item.id)
+        && !is_release_ask(&item.id)
 }
 
 fn kind_label(kind: AttentionKind) -> &'static str {

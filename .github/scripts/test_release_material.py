@@ -20,12 +20,14 @@ from release_material import (  # noqa: E402
     GitHubError,
     NotFound,
     areas_of,
+    calm,
     closing_issues,
     collect,
     judge_checks,
     kind_of,
     main,
     markdown,
+    pr_body,
     pr_number,
     todo_lines,
     unsure_lines,
@@ -339,6 +341,33 @@ class Output(WithFake):
         self.assertEqual((data["complete"], data["head_sha"], data["license"]), (True, HEAD, []))
         self.assertEqual(data["prs"][0]["todo"], ["main の前に見る"])
         self.assertEqual((data["prs"][0]["kind"], data["prs"][0]["areas"]), ("feat", ["deploy"]))
+        # deck-service が読む2つ（crates/deck-sources/src/release.rs）。
+        self.assertEqual(data["markdown"], self.run_main()[1])
+        self.assertIn("- #1 feat: 足す", data["pr_body"])
+
+    def test_pr_body_closes_nothing_and_calls_nobody(self):
+        for line, want in (
+            ("- #1 直す。Closes #12", "- #1 直す。Closes `#12`"),
+            ("fixes: o/r#3 と resolved https://github.com/o/r/issues/4", "fixes: `o/r#3` と resolved `https://github.com/o/r/issues/4`"),
+            ("closes GH-5", "closes `GH-5`"),
+            ("@someone と @org/team に聞く", "`@someone` と `@org/team` に聞く"),
+            ("`Closes #1` と ``a ` @b`` はそのまま", "`Closes #1` と ``a ` @b`` はそのまま"),
+            ("閉じ忘れた ` のあとの Closes #1", "閉じ忘れた ` のあとの Closes `#1`"),
+            ("a@example.com と #7", "a@example.com と #7"),
+            ("題 <!-- 隠す <details> 3 < 4", "題 &lt;!-- 隠す &lt;details> 3 < 4"),
+        ):
+            self.assertEqual(calm(line), want)
+
+    def test_pr_body_is_cut_at_a_line(self):
+        titles = [(f"fix: {'長' * 100} (#{n})", []) for n in range(1, 91)]
+        self.use(FakeGitHub(titles, {n: pr(f"fix: {'長' * 100}") for n in range(1, 91)}))
+        material = collect(REPO, "main", "develop")
+        with mock.patch.object(release_material, "PR_BODY_BYTES", 20_000):
+            body = pr_body(material)
+        self.assertLessEqual(len(body.encode()), 20_000)
+        self.assertTrue(body.endswith("で見る。**\n"))
+        self.assertIn(f"- #1 fix: {'長' * 100}\n", body)
+        self.assertEqual(pr_body(material), markdown(material))
 
     def test_json_says_when_it_is_incomplete(self):
         fake = self.use(FakeGitHub([]))

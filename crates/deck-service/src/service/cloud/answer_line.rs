@@ -26,8 +26,8 @@ use crate::service::attention_timeout::undoable_after;
 use crate::service::dot_writes::DotWrite;
 use crate::service::{
     budget_policy, calibration, claude_account, fix_loop, harness, integrity_watch, is_dot_ask,
-    is_dot_go, is_dot_write, is_promote, measurement, overlap_watch, overnight_decide,
-    restart_permission, stall_watch, worktree_hooks,
+    is_dot_go, is_dot_write, is_promote, is_release_ask, measurement, overlap_watch,
+    overnight_decide, restart_permission, stall_watch, worktree_hooks,
 };
 
 /// 利用者の画面の外で、だれが答えるか。
@@ -81,7 +81,7 @@ pub(in crate::service) fn refusal(
             "企画の設定（ハーネス・アカウント・予算）にかかわる判断は、Deck の画面でだけ答える",
         );
     }
-    if is_promote(id) {
+    if is_promote(id) || is_release_ask(id) {
         return Some("main へ進める判断なので、Deck の画面で答える");
     }
     if is_dot_write(id) {

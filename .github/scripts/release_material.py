@@ -16,6 +16,9 @@
   python3 .github/scripts/release_material.py --head <コミットか枝>          # main に入れる材料（Markdown）
   python3 .github/scripts/release_material.py --base main --head develop --json  # 同じ材料を JSON で
 
+deck-service も、この中身をそのまま組み込んで `--json` で動かす（crates/deck-sources/src/release.rs）。JSON の形と
+終わりの値を変えるときは、そちらも直す。
+
 終わりの値（スクリプトから使うとき）:
   0  全部読めた（検査が緑という意味ではない）
   1  材料は出したが、読めなかったものがある
@@ -50,6 +53,11 @@ PER_PAGE = 100
 MAX_FILES = 3000
 WORKERS = 8
 RETRY_WAIT_SECS = 2
+
+# PR の本文の長さの上限（文字と、UTF-8 のバイト）。GitHub は 65536 文字まで。Deck は本文を `gh` の引数で渡し、Linux の
+# 引数1つは 128 KiB まで。
+PR_BODY_CHARS = 60_000
+PR_BODY_BYTES = 120_000
 
 # 変更履歴の見出し（出す順）。
 KINDS = {
@@ -734,6 +742,46 @@ def markdown(m: Material) -> str:
     return "\n".join(out) + "\n"
 
 
+# 1行のコード。この中の番号と名前には GitHub は何もしない。
+CODE_SPAN = re.compile(r"((`+)(?!`).+?(?<!`)\2(?!`))")
+# 閉じる語と、閉じる Issue の書き方（番号、owner/repo#番号、URL）。
+CLOSING_REF = re.compile(
+    CLOSES + r"((?:[\w.-]+/[\w.-]+)?#\d+|GH-\d+|https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+)"
+)
+HTML_TAG = re.compile(r"<(?=[A-Za-z!/?])")
+MENTION = re.compile(r"(?<![\w`./@])@([A-Za-z0-9][\w/-]*)")
+
+
+def calm(line: str) -> str:
+    """PR の本文に入れても、GitHub が Issue を閉じず、人に知らせない1行。題や本文の写しにある `Closes #番号` と
+    `@名前` をコードの形にし、HTML のタグ（後ろを隠す `<!--` など）は文字として出す。もうコードの中にあるものは
+    そのまま。"""
+    out = []
+    for i, part in enumerate(CODE_SPAN.split(line)):
+        # split は、外・コード・コードの記号の順に返す。
+        if i % 3 == 0:
+            part = CLOSING_REF.sub(lambda m: m[0][: m.start(1) - m.start()] + f"`{m[1]}`", part)
+            part = MENTION.sub(r"`@\1`", part)
+            part = HTML_TAG.sub("&lt;", part)
+        if i % 3 != 2:
+            out.append(part)
+    return "".join(out)
+
+
+def pr_body(m: Material) -> str:
+    """main への PR の本文に入れる材料。長すぎれば行の切れ目で切り、切ったと書く。"""
+    note = "\n**長いので、ここまでにした。続きは Deck の画面か、このスクリプトで見る。**\n"
+    chars, size = PR_BODY_CHARS - len(note), PR_BODY_BYTES - len(note.encode())
+    out = []
+    for line in markdown(m).splitlines(keepends=True):
+        line = calm(line)
+        chars, size = chars - len(line), size - len(line.encode())
+        if chars < 0 or size < 0:
+            return "".join(out) + note
+        out.append(line)
+    return "".join(out)
+
+
 def ref_name(text: str) -> str:
     # 空の名前では、1つのコミットではなく一覧の API を読んでしまう。
     if not text.strip():
@@ -776,7 +824,13 @@ def main(argv: list[str]) -> int:
         print(f"GitHub の返事の形が思っていたものと違う: {e!r}", file=sys.stderr)
         return ERROR_GITHUB
     if args.json:
-        print(json.dumps({"complete": not material.unread, **asdict(material)}, ensure_ascii=False, indent=2))
+        data = {
+            "complete": not material.unread,
+            **asdict(material),
+            "markdown": markdown(material),
+            "pr_body": pr_body(material),
+        }
+        print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         print(markdown(material), end="")
     if material.unread:

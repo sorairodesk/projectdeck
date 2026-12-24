@@ -14,7 +14,7 @@ const STRAY: u32 = 71;
 const TITLE: &str = "外の人の題名";
 const AUTHOR: &str = "stranger";
 
-fn queue_repo(owner: &str, base: &str) -> QueueRepo {
+pub(crate) fn queue_repo(owner: &str, base: &str) -> QueueRepo {
     QueueRepo {
         project: ProjectId("p".into()),
         repo: RepoRef {

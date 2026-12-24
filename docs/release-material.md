@@ -7,7 +7,7 @@ python3 .github/scripts/release_material.py --head develop                   # �
 python3 .github/scripts/release_material.py --base main --head <コミット> --json  # 同じ材料を JSON で出す
 ```
 
-読むのは GitHub の REST API だけで（`gh api` の GET）、何も書き換えません。AI は使いません。手元の git の状態は見ないので、どの場所で動かしても同じ答えになります。始めに枝をコミットに直し、最後までそのコミットの材料を集めます。PR 120 件で API を250回ほど呼びます。
+読むのは GitHub の REST API だけで（`gh api` の GET）、何も書き換えません。AI は使いません。手元の git の状態は見ないので、どの場所で動かしても同じ答えになります。Deck も同じスクリプトを組み込んで動かします（下の「Deck から集めて、main への PR を作る」）。始めに枝をコミットに直し、最後までそのコミットの材料を集めます。PR 120 件で API を250回ほど呼びます。
 
 ## 出るもの
 
@@ -38,6 +38,26 @@ python3 .github/scripts/release_material.py --base main --head <コミット> --
 | 2 | 使い方の誤り |
 | 3 | 比べるコミットか、差の1ページ目を読めない。返事の形が違うときも。材料は出さない |
 
+JSON には、Markdown の材料（`markdown`）と、PR の本文に入れる形の材料（`pr_body`）も入ります。`pr_body` では、題や本文の写しにある `Closes #番号` と `@名前` をコードの形にし（GitHub が Issue を閉じたり、人に知らせたりしないように）、HTML のタグを文字にし、長すぎれば行の切れ目で切ります。
+
+## Deck から集めて、main への PR を作る
+
+deck-service は、頼まれたときに材料を集め、main への PR を作るかを判断待ちで聞きます（`crates/deck-service/src/service/release_candidate.rs`）。使えるのは、マージキュー（`config.json` の `merge_queue`）を設定したリポジトリです。キューの merge 先（develop）を、GitHub の既定のブランチ（main）へ入れます。API は次の3つで、画面はこれから足します。
+
+| API | すること |
+|---|---|
+| `POST /v2/release-candidates` | 材料を裏で集め始める。同じリポジトリでは同時に1つだけ |
+| `GET /v2/release-candidates?project=…` | リポジトリごとの、集めている様子・いちばん新しい材料の数・作った PR |
+| `GET /v2/release-candidates/material?id=…` | 材料の全部（Markdown） |
+
+- **判断待ち：** 集め終わると1つ開きます。推す答えも期限もなく、Deck の画面でだけ答えられます（窓口とおやすみモードは答えません）。エージェントも判断待ちを読むので、文には PR の題や本文を入れず、数と検査の結果だけを書きます。集め直すと、前の判断待ちは失効します。
+- **「作る」を選ぶと：** 10秒ほどのうちに、材料を集めたコミットを指す枝 `release/<コミット>` を作り、そこから main への **Draft** の PR を1つ作ります。この枝は動かさないので、あとから develop に入ったものは混ざりません。見て決めたものと PR の中身が同じになります。新しいものも入れたいときは、材料から集め直します。
+- **作らないとき：** 材料を集めたあとに main が動いていたら、差が変わっているので作りません。GitHub が断ったときも、理由を残して終わります。つながらないなどの失敗は、間をあけて6回まで試します。同じコミットの枝と開いている PR があれば、それを使います。
+- **しないこと：** merge、Ready、自動マージの有効化。main への merge は、これまでどおり利用者が GitHub で行います。済んだ `release/…` の枝も消しません。
+- bot を停止していても動きます。利用者が選んだことをするだけで、bot の書き込みではないためです。
+- 集めた材料は `<data_dir>/release-candidates.json` に、新しいものから10件ほど残します。Deck を起動し直しても、「作る」と答えたものの続きをします。集めている途中で止まったものは、集め直します。
+- 動かす機械に `python3` と `gh` が要ります。
+
 ## 直すとき
 
-必須の検査の名前（`REQUIRED_CHECKS`）は main の ruleset と、触った所の範囲（`AREAS`）は [区画の表](lanes.md) と合わせます。鍵らしい文字列を調べる検査を CI に足したら、名前に `secret` か `gitleaks` を入れると結果が出ます（`SECRET_CHECK`）。
+必須の検査の名前（`REQUIRED_CHECKS`）は main の ruleset と、触った所の範囲（`AREAS`）は [区画の表](lanes.md) と合わせます。JSON の形と終わりの値は `crates/deck-sources/src/release.rs` が読むので、変えるときは両方を直します。鍵らしい文字列を調べる検査を CI に足したら、名前に `secret` か `gitleaks` を入れると結果が出ます（`SECRET_CHECK`）。
