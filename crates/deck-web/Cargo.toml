@@ -48,6 +48,8 @@ web-sys = { version = "0.3", features = [
     "HtmlDocument",
     "HtmlElement",
     "HtmlTextAreaElement",
+    # 焦点を戻すとき、読んでいる位置を動かさない（動きのマップ）。
+    "FocusOptions",
     "History",
     "Node",
     # 変更の行を上下の矢印で移るときに、同じファイルの行を集める。

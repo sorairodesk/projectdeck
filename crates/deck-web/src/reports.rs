@@ -129,7 +129,7 @@ pub struct Row {
     pub item: HistoryItem,
     /// 項目が指すスレッドの題。
     pub title: Option<String>,
-    /// 直前の行と同じスレッドへの報告。題をくり返さない。
+    /// 直前の行と同じスレッドへの報告。題をくり返さない。上に行が増えると変わるので、`key` には入れない。
     pub repeated: bool,
 }
 
@@ -141,7 +141,6 @@ pub struct RowId {
     source: String,
     text: String,
     title: Option<String>,
-    repeated: bool,
     /// ほかがすべて同じ行の中で、何番目か。
     nth: usize,
 }
@@ -170,7 +169,6 @@ pub fn rows(history: &ProjectHistory) -> Vec<Row> {
                     .unwrap_or_default(),
                 text: line.text.clone(),
                 title: title.clone(),
-                repeated,
                 nth: 0,
             },
             // 上に同じスレッドの報告が増えても作り直さない（再生中の動画が止まる）。題が続けて出るだけで済む。
@@ -179,7 +177,6 @@ pub fn rows(history: &ProjectHistory) -> Vec<Row> {
                 source: post.id.0.clone(),
                 text: post.body.clone(),
                 title: title.clone(),
-                repeated: false,
                 nth: 0,
             },
         };
@@ -310,6 +307,26 @@ mod tests {
         assert!(!shown[0].repeated && fresh[1].repeated);
         assert_eq!(shown[0].key, fresh[1].key);
         assert_ne!(fresh[0].key, fresh[1].key);
+        // 間に別の行があとから入ると、同じ行のまま、題を隠さなくなる。
+        let between = rows(&page(
+            vec![post(2, "p2"), line(1, "a"), post(1, "p1")],
+            None,
+        ));
+        assert!(!between[2].repeated);
+        assert_eq!(between[2].key, fresh[1].key);
+        // 文字だけの報告も同じ。
+        let said = |secs: i64| {
+            let mut item = line(secs, "「段0」まとめた");
+            if let HistoryContent::Line(line) = &mut item.content {
+                line.kind = HistoryLineKind::Post;
+                line.thread = Some(ThreadId("t1".into()));
+            }
+            item
+        };
+        let fresh = rows(&page(vec![said(3), said(1)], None));
+        let between = rows(&page(vec![said(3), line(2, "a"), said(1)], None));
+        assert!(fresh[1].repeated && !between[2].repeated);
+        assert_eq!(between[2].key, fresh[1].key);
     }
 
     fn texts(history: &ProjectHistory) -> Vec<String> {
