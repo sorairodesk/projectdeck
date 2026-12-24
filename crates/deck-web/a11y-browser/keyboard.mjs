@@ -684,7 +684,7 @@ async function forwardTargets({ fresh }, base, gaps) {
       if (failNext) {
         [failNext, failed] = [false, true];
         await opened;
-        return route.fulfill({ status: 500, json: { error: { kind: "internal", message: "検査で断った" } } });
+        return route.fulfill({ status: 500, json: { kind: "internal", message: "検査で断った" } });
       }
       sent.push(id);
       await opened;
