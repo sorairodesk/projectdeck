@@ -2,8 +2,8 @@
 //!
 //! 呼ばれたときに、今の記録から1週間分を集める。書くのは、その週の写し（[`snapshots`]）だけ。
 //!
-//! - 判断：閉じた判断待ちのうち、期間の中で閉じたもの（権限の確認を除く）。閉じた判断待ちは新しい方から
-//!   [`super::MAX_PAGE`] 件までしか読まないので、多い週は古い方が欠ける。利用者の答えで閉じたのではないもの
+//! - 判断：閉じた判断待ちのうち、期間の中で閉じたもの（権限の確認を除く）。期間の終わりは含まない。読む範囲は
+//!   判断にかかった時間（[`super::attention_seen`]）と同じ [`STATS_CLOSED_LIMIT`] 件までで、数をそろえる。利用者の答えで閉じたのではないもの
 //!   （設定・期限・おやすみモードで答えた、失効させた、答えのないまま閉じた）には `by_deck` を付けて分ける。
 //! - 判断待ち：まだ開いているもの（権限の確認を除く）。
 //! - Track：期間の中で Done に入ったものと、作業中・Preview のまま止まっているもの。
@@ -22,7 +22,8 @@ use deck_store::StoredState;
 use serde::Deserialize;
 
 use super::attention_seen::decided_by_person;
-use super::{MAX_PAGE, Service, invalid, lock};
+use super::attention_stats::STATS_CLOSED_LIMIT;
+use super::{Service, invalid, lock};
 use crate::attention;
 
 mod picks;
@@ -50,7 +51,10 @@ impl Service {
         let (state, closed_all) = {
             let inner = lock(&self.inner);
             let state = inner.store.state()?;
-            let closed = inner.store.closed_attention(MAX_PAGE)?;
+            // 設定で Deck が答えたもの（権限の確認）は出さないので、数える範囲を押し出さないように除いて読む。
+            let closed = inner
+                .store
+                .closed_attention_by_policy(false, STATS_CLOSED_LIMIT)?;
             (state, closed)
         };
         let hidden = self.hidden_ids(&state);
@@ -65,10 +69,7 @@ impl Service {
         let mut decisions: Vec<WeeklyDecision> = closed_all
             .iter()
             .filter(|item| shown(item))
-            .filter(|item| {
-                item.resolved_at
-                    .is_some_and(|at| at >= since && at <= until)
-            })
+            .filter(|item| item.resolved_at.is_some_and(|at| at >= since && at < until))
             .map(|item| decision(item.clone(), &projects, &overnight))
             .filter(|d| in_project(&d.project))
             .collect();

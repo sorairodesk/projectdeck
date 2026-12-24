@@ -42,7 +42,7 @@ JSON には、Markdown の材料（`markdown`）と、PR の本文に入れる�
 
 ## Deck から集めて、main への PR を作る
 
-deck-service は、頼まれたときに材料を集め、main への PR を作るかを判断待ちで聞きます（`crates/deck-service/src/service/release_candidate.rs`）。使えるのは、マージキュー（`config.json` の `merge_queue`）を設定したリポジトリです。キューの merge 先（develop）を、GitHub の既定のブランチ（main）へ入れます。API は次の3つで、画面はこれから足します。
+deck-service は、頼まれたときに材料を集め、main への PR を作るかを判断待ちで聞きます（`crates/deck-service/src/service/release_candidate.rs`）。使えるのは、マージキュー（`config.json` の `merge_queue`）を設定したリポジトリです。キューの merge 先（develop）を、GitHub の既定のブランチ（main）へ入れます。画面では、企画の看板の「main に入れる」の帯で材料を作り、中身と、作った PR を見ます。API は次の3つです。
 
 | API | すること |
 |---|---|

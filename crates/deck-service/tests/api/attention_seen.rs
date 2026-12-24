@@ -290,6 +290,68 @@ async fn a_project_filter_and_night_answers_match_the_weekly_review() {
     }
 }
 
+/// 権限の確認が多い週でも、期間の終わりと同じ秒に答えても、出さないセッションのものや整合性の直しで
+/// 閉じたものがあっても、「決めた判断」と数がそろう（#1016）。
+#[tokio::test]
+async fn busy_weeks_edges_hidden_sessions_and_repairs_match_the_weekly_review() {
+    let h = harness();
+    let counts = async || {
+        let report: TimeUseReport = read(h.get(TIME_USE_PATH).await).await;
+        let review: WeeklyReview = read(h.get(weekly_review_paths::WEEKLY_REVIEW).await).await;
+        let of = |by_deck: bool| {
+            let rows = review.decisions.iter().filter(|d| d.by_deck == by_deck);
+            rows.count()
+        };
+        (report.decisions_unknown as usize, of(false), of(true))
+    };
+    let close = |id: &str, answer: AttentionAnswer, secs: i64| {
+        DeckEvent::AttentionResolved(AttentionResolved {
+            id: AttentionId(id.into()),
+            status: AttentionStatus::Dismissed,
+            answer: Some(answer),
+            resolved_at: at(secs),
+            resolution: None,
+        })
+    };
+    // 会話の記録も一覧もない外のセッションは、画面に出さない。
+    h.emit(vec![DeckEvent::SessionUpdated(session(
+        "hidden",
+        SessionState::Idle,
+    ))]);
+    let mut hidden = ask("hidden", "出さない");
+    hidden.session = Some(SessionId("hidden".into()));
+    h.emit(vec![
+        DeckEvent::AttentionOpened(ask("edge", "答えた")),
+        DeckEvent::AttentionOpened(ask("repaired", "直しで閉じた")),
+        DeckEvent::AttentionOpened(hidden),
+        close("edge", dismiss(), T0),
+        close(
+            "repaired",
+            AttentionAnswer::Dismiss(DismissAnswer {
+                reason: Some(deck_store::REPAIR_REASON.into()),
+            }),
+            T0,
+        ),
+        close("hidden", dismiss(), T0),
+    ]);
+    // 期間の終わり（今）は含まない。
+    assert_eq!(counts().await, (0, 0, 0));
+    h.advance(1);
+    assert_eq!(counts().await, (1, 1, 1));
+
+    for n in 0..210 {
+        let id = format!("p{n}");
+        let mut item = ask(&id, "許可しますか");
+        item.kind = AttentionKind::Permission;
+        h.emit(vec![
+            DeckEvent::AttentionOpened(item),
+            close(&id, allow(), T0 + 1),
+        ]);
+    }
+    h.advance(1);
+    assert_eq!(counts().await, (1, 1, 1));
+}
+
 #[tokio::test]
 async fn the_resend_tells_unseen_and_seen_asks_apart() {
     use deck_service::{Notifications, NtfySettings};

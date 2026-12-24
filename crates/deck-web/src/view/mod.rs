@@ -66,6 +66,7 @@ mod project_settings;
 mod quick_reply;
 mod quote_reply;
 mod reading;
+mod releases;
 mod reports;
 mod root;
 mod run_tally;

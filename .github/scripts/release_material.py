@@ -751,7 +751,7 @@ LIVE = (
     (re.compile(r"@"), "＠"),
     (re.compile(r"<"), "＜"),
     (re.compile(r"#(?=\d)"), "＃"),
-    (re.compile(r"(?i)GH-(?=\d)"), "GH－"),
+    (re.compile(r"(?i)(?<![a-z])(GH)-(?=\d)"), r"\1－"),
     (re.compile(r"://"), "：//"),
 )
 

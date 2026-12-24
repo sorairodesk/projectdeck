@@ -11,7 +11,7 @@ pub const CAPACITY: usize = 256 * 1024;
 const LINE_SEARCH: usize = 4 * 1024;
 
 /// つなぎ直した画面に送るもの。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Replay {
     /// `true` なら、画面を消してから流し直す。`false` なら、持っている分の続き。
     pub restart: bool,
@@ -20,13 +20,33 @@ pub struct Replay {
     pub bytes: Vec<u8>,
 }
 
+/// 出力の中身は出さない（ログに書いても漏れないように）。
+impl std::fmt::Debug for Replay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Replay")
+            .field("restart", &self.restart)
+            .field("start", &self.start)
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+
 /// 溜めた出力。
-#[derive(Debug)]
 pub struct Ring {
     capacity: usize,
     bytes: VecDeque<u8>,
     /// これまでに出た量（次の出力の位置）。
     end: u64,
+}
+
+/// 出力の中身は出さない（ログに書いても漏れないように）。
+impl std::fmt::Debug for Ring {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ring")
+            .field("end", &self.end)
+            .field("len", &self.bytes.len())
+            .finish()
+    }
 }
 
 impl Default for Ring {

@@ -23,6 +23,8 @@ async fn the_week_lists_answered_and_open_decisions_without_permission_checks() 
     };
     let response = h.post("/v2/attention/d1/answer", &request).await;
     assert_eq!(response.status(), StatusCode::OK);
+    // 期間の終わり（今）は含まない。
+    h.advance(1);
 
     let review: WeeklyReview = read(h.get(weekly_review_paths::WEEKLY_REVIEW).await).await;
     assert_eq!(

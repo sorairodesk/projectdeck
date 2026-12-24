@@ -111,6 +111,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     if with_sample {
         sample::arrange(&service)?;
+        sample::enable_releases(&service, root.path())?;
+        // 「作る」と答えた材料から、偽の PR を作る（本番では deck-service の本体が回す）。
+        let service = service.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let service = service.clone();
+                let _ = tokio::task::spawn_blocking(move || service.release_tick()).await;
+            }
+        });
     }
     spawn_background(service.clone(), Intervals::default());
     let listener = tokio::net::TcpListener::bind(bind).await?;
