@@ -21,7 +21,7 @@ use deck_api::{
     TurnId,
 };
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// 報告のコードブロックの言語名。
 pub(crate) const REPORT_TAG: &str = "deck-report";
@@ -80,33 +80,46 @@ pub(crate) struct WorkerReport {
 }
 
 /// 返答から報告を読んだ結果。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Reading {
     /// 印がない。
-    #[default]
     Missing,
-    /// 印はあるが、読めない。
-    Broken,
+    /// 印はあるが、どこかの欄を読めない。中身を落としたまま要点にしないよう、最後の返答を渡す。
+    Broken {
+        /// 質問らしいものが書いてある。
+        asks: bool,
+    },
     Report(WorkerReport),
 }
 
 impl Reading {
     /// `text` に付いた最後の報告を読む。
     pub(crate) fn of(text: &str) -> Self {
-        if !text.contains(&format!("```{REPORT_TAG}")) {
+        let Some(at) = text.rfind(&format!("```{REPORT_TAG}")) else {
             return Self::Missing;
-        }
-        deck_agent::fenced(text, REPORT_TAG)
+        };
+        let value = deck_agent::fenced(&text[at..], REPORT_TAG)
             .pop()
-            .and_then(|block| serde_json::from_str(block).ok())
-            .and_then(|value| WorkerReport::read(&value))
-            .map_or(Self::Broken, Self::Report)
+            .and_then(|block| serde_json::from_str::<Value>(block).ok());
+        let Some(value) = value else {
+            return Self::Broken { asks: false };
+        };
+        WorkerReport::read(&value).map_or_else(
+            || Self::Broken {
+                asks: value["result"] == "question"
+                    || value.as_object().is_some_and(|map| {
+                        map.iter()
+                            .any(|(key, value)| key.starts_with("question") && !is_blank(value))
+                    }),
+            },
+            Self::Report,
+        )
     }
 
     fn name(&self) -> &'static str {
         match self {
             Self::Missing => "missing",
-            Self::Broken => "broken",
+            Self::Broken { .. } => "broken",
             Self::Report(_) => "ok",
         }
     }
@@ -114,8 +127,60 @@ impl Reading {
     pub(crate) fn report(&self) -> Option<&WorkerReport> {
         match self {
             Self::Report(report) => Some(report),
-            Self::Missing | Self::Broken => None,
+            Self::Missing | Self::Broken { .. } => None,
         }
+    }
+
+    /// 開いた PR の結果を待っていても、bot に知らせるか。
+    pub(crate) fn needs_dot(&self) -> bool {
+        match self {
+            Self::Missing => false,
+            Self::Broken { asks } => *asks,
+            Self::Report(report) => {
+                report.result != ReportResult::Done || report.question.is_some()
+            }
+        }
+    }
+
+    /// bot への知らせに載せる要点。`None` なら最後の返答を渡す。
+    pub(crate) fn points(&self) -> Option<String> {
+        self.report().and_then(WorkerReport::points)
+    }
+}
+
+/// 「なし」と同じ意味の文か。
+fn says_none(text: &str) -> bool {
+    let text = text.trim().trim_end_matches(['。', '.']).to_lowercase();
+    [
+        "",
+        "-",
+        "なし",
+        "特になし",
+        "質問なし",
+        "ありません",
+        "特にありません",
+        "質問はありません",
+        "none",
+        "n/a",
+        "null",
+    ]
+    .contains(&text.as_str())
+}
+
+/// `known` にない欄に、中身が書いてあるか。黙って落とさないために見る。
+fn has_unknown(map: &Map<String, Value>, known: &[&str]) -> bool {
+    map.iter()
+        .any(|(key, value)| !known.contains(&key.as_str()) && !is_blank(value))
+}
+
+/// 何も書いていない値か。
+fn is_blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => says_none(text),
+        Value::Array(items) => items.iter().all(is_blank),
+        Value::Object(map) => map.values().all(is_blank),
+        Value::Bool(_) | Value::Number(_) => false,
     }
 }
 
@@ -135,63 +200,80 @@ fn field(items: &[String], max: usize) -> String {
     }
 }
 
-/// 文か、文の並び。`{"command": …, "result": …}` の並びも受け取る。ほかの形は空にする。
-fn texts(value: &Value) -> Vec<String> {
+/// 文か、文の並び。`{"command": …, "result": …}` の並びも受け取る。中身があるのに読めない形なら `None`。
+fn texts(value: &Value) -> Option<Vec<String>> {
     let one = |value: &Value| match value {
+        Value::Null => Some(String::new()),
         Value::String(text) => Some(text.clone()),
-        Value::Object(map) => {
+        Value::Object(map) if map.keys().all(|k| k == "command" || k == "result") => {
             let command = map.get("command")?.as_str()?;
-            let result = map.get("result").and_then(Value::as_str).unwrap_or("");
-            Some(format!("{command} → {result}"))
+            match map.get("result") {
+                None | Some(Value::Null) => Some(command.to_string()),
+                Some(result) => Some(format!("{command} → {}", result.as_str()?)),
+            }
         }
         _ => None,
     };
     match value {
-        Value::Array(items) => items.iter().filter_map(one).collect(),
-        other => one(other).into_iter().collect(),
+        Value::Array(items) => items.iter().map(one).collect(),
+        other => one(other).map(|text| vec![text]),
+    }
+}
+
+impl Question {
+    /// 質問。書いていなければ `Some(None)`、書いてあるのに読めなければ `None`。
+    fn read(value: &Value) -> Option<Option<Self>> {
+        if is_blank(value) {
+            return Some(None);
+        }
+        let (ask, rest) = match value {
+            Value::Object(map) => {
+                if has_unknown(map, &["ask", "options", "recommended"]) {
+                    return None;
+                }
+                (value["ask"].as_str()?, value)
+            }
+            Value::String(text) => (text.as_str(), &Value::Null),
+            _ => return None,
+        };
+        if says_none(ask) {
+            return Some(None);
+        }
+        Some(Some(Self {
+            ask: field(&[ask.to_string()], ASK_CHARS),
+            options: field(&texts(&rest["options"])?, OPTIONS_CHARS),
+            recommended: field(&texts(&rest["recommended"])?, RECOMMENDED_CHARS),
+        }))
     }
 }
 
 impl WorkerReport {
+    /// 読めない欄か、知らない欄が1つでもあれば `None`。
     fn read(value: &Value) -> Option<Self> {
+        if has_unknown(
+            value.as_object()?,
+            &["result", "did", "checks", "left", "question"],
+        ) {
+            return None;
+        }
         let result = match value["result"].as_str()?.trim() {
             "done" => ReportResult::Done,
             "failed" => ReportResult::Failed,
             "question" => ReportResult::Question,
             _ => return None,
         };
-        let asked = &value["question"];
-        let ask = field(
-            &texts(if asked.is_object() {
-                &asked["ask"]
-            } else {
-                asked
-            }),
-            ASK_CHARS,
-        );
-        let none = ["", "なし", "特になし", "none"].contains(&ask.as_str());
-        let question = (!none).then(|| Question {
-            ask,
-            options: field(&texts(&asked["options"]), OPTIONS_CHARS),
-            recommended: field(&texts(&asked["recommended"]), RECOMMENDED_CHARS),
-        });
         Some(Self {
             result,
-            did: field(&texts(&value["did"]), DID_CHARS),
-            checks: field(&texts(&value["checks"]), CHECKS_CHARS),
-            left: field(&texts(&value["left"]), LEFT_CHARS),
-            question,
+            did: field(&texts(&value["did"])?, DID_CHARS),
+            checks: field(&texts(&value["checks"])?, CHECKS_CHARS),
+            left: field(&texts(&value["left"])?, LEFT_CHARS),
+            question: Question::read(&value["question"])?,
         })
-    }
-
-    /// 開いた PR の結果を待っていても、bot に知らせるか。
-    pub(crate) fn needs_dot(&self) -> bool {
-        self.result != ReportResult::Done || self.question.is_some()
     }
 
     /// bot への知らせに載せる要点。結果のほかに何も書いていないか、質問の中身がなければ `None`
     /// （最後の返答を渡す）。
-    pub(crate) fn points(&self) -> Option<String> {
+    fn points(&self) -> Option<String> {
         let told = [&self.did, &self.checks, &self.left]
             .iter()
             .any(|text| !text.is_empty());
@@ -226,10 +308,12 @@ pub(crate) struct NoticeChars {
 
 /// 記録の1行。
 #[derive(Serialize)]
-struct Line<'a> {
+pub(crate) struct Line<'a> {
     /// ターンが終わった時刻（UNIX 時刻の秒）。
     at: i64,
     session: &'a SessionId,
+    /// Deck か bot が始めた、bot のいる作業で、最初の指示で形を頼んである。形を忘れた割合は、この行だけで数える。
+    asked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     turn: Option<&'a TurnId>,
     tracks: &'a [TrackId],
@@ -238,6 +322,28 @@ struct Line<'a> {
     report: Option<&'a WorkerReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     notice: Option<NoticeChars>,
+}
+
+impl<'a> Line<'a> {
+    pub(crate) fn new(
+        at: Timestamp,
+        asked: bool,
+        turn: &'a TurnFinished,
+        tracks: &'a [TrackId],
+        reading: &'a Reading,
+        notice: Option<NoticeChars>,
+    ) -> Self {
+        Self {
+            at: at.unix_secs(),
+            session: &turn.session,
+            asked,
+            turn: turn.turn_id.as_ref(),
+            tracks,
+            format: reading.name(),
+            report: reading.report(),
+            notice,
+        }
+    }
 }
 
 /// 動いているターンの報告と、記録のファイル。持ったままほかのロックは取らない。
@@ -279,7 +385,10 @@ impl WorkerReports {
     /// ターンが終わった。そのターンの報告を取り出す。中断・失敗・プロセスの終了で終わったターンには、
     /// 終わりの報告がないので `None`。
     pub(crate) fn finish(&mut self, turn: &TurnFinished) -> Option<Reading> {
-        let reading = self.current.remove(&turn.session).unwrap_or_default();
+        let reading = self
+            .current
+            .remove(&turn.session)
+            .unwrap_or(Reading::Missing);
         let cut = matches!(
             turn.stop_reason.as_deref(),
             Some("interrupted" | "process_exited")
@@ -287,25 +396,14 @@ impl WorkerReports {
         (!turn.is_error && !cut).then_some(reading)
     }
 
+    /// プロセスが終わった。終わっていないターンの分を忘れる。
+    pub(crate) fn forget(&mut self, session: &SessionId) {
+        self.current.remove(session);
+    }
+
     /// 1ターンの結果を残す。残せなくても、知らせは止めない。
-    pub(crate) fn record(
-        &self,
-        at: Timestamp,
-        turn: &TurnFinished,
-        tracks: &[TrackId],
-        reading: &Reading,
-        notice: Option<NoticeChars>,
-    ) {
-        let line = Line {
-            at: at.unix_secs(),
-            session: &turn.session,
-            turn: turn.turn_id.as_ref(),
-            tracks,
-            format: reading.name(),
-            report: reading.report(),
-            notice,
-        };
-        if let Err(error) = append(&self.file, &line, MAX_BYTES) {
+    pub(crate) fn record(&self, line: &Line<'_>) {
+        if let Err(error) = append(&self.file, line, MAX_BYTES) {
             eprintln!("deck-service: 作業の終わりの報告を残せない: {error}");
         }
     }
@@ -319,8 +417,13 @@ fn append(file: &Path, line: &Line<'_>, max: u64) -> io::Result<()> {
     text.push('\n');
     let mut out = fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(file)?;
+    // 書きかけで止まった行に、この行をつなげない。
+    if !super::run_outcomes::ends_with_newline(&mut out)? {
+        text.insert(0, '\n');
+    }
     out.write_all(text.as_bytes())?;
     if out.metadata()?.len() <= max {
         return Ok(());
@@ -353,6 +456,10 @@ mod tests {
         read(json).report().expect(json).clone()
     }
 
+    fn told(json: &str) -> bool {
+        read(json).needs_dot()
+    }
+
     #[test]
     fn a_report_is_read_from_the_last_block() {
         let text = format!(
@@ -364,7 +471,7 @@ mod tests {
             panic!("読めない");
         };
         assert_eq!(report.did, "A を直した／B を足した");
-        assert!(!report.needs_dot());
+        assert!(!Reading::of(&text).needs_dot());
         assert_eq!(
             report.points().unwrap(),
             "結果: できた\nしたこと: A を直した／B を足した\n確かめたこと: cargo test → exit 0\n残りと未確認: なし"
@@ -382,29 +489,64 @@ mod tests {
             r#"["done"]"#,
             "done",
         ] {
-            assert_eq!(read(broken), Reading::Broken, "{broken}");
+            assert_eq!(read(broken), Reading::Broken { asks: false }, "{broken}");
         }
-        // 閉じていない囲み。
-        let open = format!("```{REPORT_TAG}\n{{\"result\":\"done\"}}");
-        assert_eq!(Reading::of(&open), Reading::Broken);
+        // 閉じていない囲み。前の囲みを、代わりに読まない。
+        let open = format!(
+            "```{REPORT_TAG}\n{{\"result\":\"done\"}}\n```\n```{REPORT_TAG}\n{{\"result\":\"done\"}}"
+        );
+        assert_eq!(Reading::of(&open), Reading::Broken { asks: false });
+    }
+
+    /// 欄の形が違うときに、中身を落としたまま「形どおり」と扱わない。
+    #[test]
+    fn a_field_in_another_shape_breaks_the_report_instead_of_being_dropped() {
+        for json in [
+            r#"{"result":"done","did":"x","checks":[{"cmd":"cargo test"}]}"#,
+            r#"{"result":"done","did":"x","checks":[{"command":"cargo test","result":0}]}"#,
+            r#"{"result":"done","did":"x","left":{"next":"y"}}"#,
+            r#"{"result":"done","did":3}"#,
+            r#"{"result":"done","did":"x","todo":"残りがある"}"#,
+        ] {
+            assert_eq!(read(json), Reading::Broken { asks: false }, "{json}");
+        }
+        for json in [
+            r#"{"result":"done","did":"x","question":[{"ask":"どちら？"}]}"#,
+            r#"{"result":"done","did":"x","question":{"question":"どちら？"}}"#,
+            r#"{"result":"done","did":"x","question":{"ask":"どちら？","options":[{"label":"A"}]}}"#,
+            r#"{"result":"done","did":"x","question":{"ask":"どちら？","note":"急ぎ"}}"#,
+            r#"{"result":"question","did":{"a":"b"}}"#,
+            r#"{"result":"done","did":"x","questions":["どちら？"]}"#,
+        ] {
+            assert_eq!(read(json), Reading::Broken { asks: true }, "{json}");
+            assert!(told(json), "読めない質問でも、開いた PR があっても知らせる");
+        }
     }
 
     #[test]
     fn a_question_or_a_failure_needs_the_bot_and_an_empty_report_gives_no_points() {
-        // 「できた」でも、質問があれば知らせる。空の質問は質問に数えない。
-        assert!(report(r#"{"result":"done","did":"x","question":{"ask":"出す？"}}"#).needs_dot());
-        assert!(report(r#"{"result":"done","did":"x","question":"出す？"}"#).needs_dot());
-        for none in [" ", "なし", "none"] {
-            let json = format!(r#"{{"result":"done","did":"x","question":{{"ask":"{none}"}}}}"#);
-            assert!(!report(&json).needs_dot(), "{none}");
+        // 「できた」でも、質問があれば知らせる。「なし」は質問に数えない。
+        assert!(told(
+            r#"{"result":"done","did":"x","question":{"ask":"出す？"}}"#
+        ));
+        assert!(told(r#"{"result":"done","did":"x","question":"出す？"}"#));
+        for none in [" ", "なし。", "ありません", "None"] {
+            let json = format!(
+                r#"{{"result":"done","did":"x","question":{{"ask":"{none}","options":[]}}}}"#
+            );
+            assert!(read(&json).report().is_some() && !told(&json), "{none}");
         }
-        assert!(report(r#"{"result":"failed","left":"x"}"#).needs_dot());
+        assert!(told(r#"{"result":"failed","left":"x"}"#));
         // 中身がなければ、要点でなく最後の返答を渡す。
-        let bare = report(r#"{"result":"question","did":"x"}"#);
-        assert!(bare.needs_dot());
-        assert_eq!(bare.points(), None);
-        assert_eq!(report(r#"{"result":"done"}"#).points(), None);
-        assert_eq!(report(r#"{"result":"failed","did":""}"#).points(), None);
+        let bare = r#"{"result":"question","did":"x"}"#;
+        assert!(told(bare));
+        for bare in [
+            bare,
+            r#"{"result":"done"}"#,
+            r#"{"result":"failed","did":""}"#,
+        ] {
+            assert_eq!(report(bare).points(), None, "{bare}");
+        }
     }
 
     #[test]
@@ -432,10 +574,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("sub").join(WORKER_REPORTS_FILE);
         let session = SessionId("s".into());
+        // 書きかけで止まった行。次の行をつなげない。
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "{\"at\":").unwrap();
         for at in 0..100 {
             let line = Line {
                 at,
                 session: &session,
+                asked: true,
                 turn: None,
                 tracks: &[],
                 format: "missing",
@@ -443,6 +589,10 @@ mod tests {
                 notice: None,
             };
             append(&file, &line, 1_000).unwrap();
+            if at == 0 {
+                let text = fs::read_to_string(&file).unwrap();
+                assert!(text.starts_with("{\"at\":\n{\"at\":0,"), "{text}");
+            }
         }
         let text = fs::read_to_string(&file).unwrap();
         assert!(text.len() <= 1_000);

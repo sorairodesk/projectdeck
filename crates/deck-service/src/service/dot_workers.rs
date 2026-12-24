@@ -33,7 +33,7 @@ use super::merge_queue::notices::works_of_pr;
 use super::pause_record::{Paused, PausedKind};
 use super::restart_record::reason;
 use super::revive::Resumption;
-use super::worker_report::{NoticeChars, Reading, WorkerReport};
+use super::worker_report::{Line, NoticeChars, Reading};
 use super::{Service, lock, not_found, project_of};
 
 /// worker の知らせの先頭。承認の結果の知らせ（「Deck からの自動の知らせ」）とは分ける。
@@ -113,9 +113,9 @@ pub(crate) fn needs_dot(notice: &DotNotice<'_>) -> Result<(), Quiet> {
         DotNotice::Worker { milestone, open_pr } => match milestone {
             Milestone::Turn {
                 is_error: false,
-                report,
+                reading,
                 ..
-            } if *open_pr && !report.as_ref().is_some_and(WorkerReport::needs_dot) => {
+            } if *open_pr && !reading.as_ref().is_some_and(Reading::needs_dot) => {
                 Err(Quiet::TurnAwaitingPr)
             }
             Milestone::Turn { .. } => Ok(()),
@@ -708,8 +708,8 @@ pub(crate) enum Milestone {
     Turn {
         is_error: bool,
         stop_reason: Option<String>,
-        /// 決まった形の報告。なければ `None`。
-        report: Option<WorkerReport>,
+        /// 終わりの報告を読んだ結果。中断・失敗・プロセスの終了で終わったターンは `None`。
+        reading: Option<Reading>,
     },
     Attention {
         ask: String,
@@ -1047,16 +1047,20 @@ impl Service {
                     lock(&self.worker_reports).hear(message);
                     continue;
                 }
+                // 終わりの知らせなしにプロセスが終わったターンの返答を、次のターンのものにしない。
+                DeckEvent::SessionUpdated(session) if super::is_ended(session.state) => {
+                    lock(&self.worker_reports).forget(&session.id);
+                    continue;
+                }
                 DeckEvent::TurnFinished(turn) => {
                     let reading = lock(&self.worker_reports).finish(turn);
-                    let report = reading.as_ref().and_then(|r| r.report()).cloned();
-                    ended = reading.map(|reading| (turn, reading));
+                    ended = reading.clone().map(|reading| (turn, reading));
                     (
                         &turn.session,
                         Milestone::Turn {
                             is_error: turn.is_error,
                             stop_reason: turn.stop_reason.clone(),
-                            report,
+                            reading,
                         },
                     )
                 }
@@ -1148,7 +1152,9 @@ impl Service {
             .as_ref()
             .map(|state| tracks_of(state, &turn.session))
             .unwrap_or_default();
-        lock(&self.worker_reports).record(self.clock.now(), turn, &tracks, reading, chars);
+        let asked = self.started_by_bot(&turn.session).unwrap_or(false);
+        let line = Line::new(self.clock.now(), asked, turn, &tracks, reading, chars);
+        lock(&self.worker_reports).record(&line);
     }
 
     /// PR `pr` が merge されたときの、作業の終わりの確かめ（converge、#95）の知らせ。作業の前に決めたことか
@@ -1247,7 +1253,7 @@ impl Service {
         open_pr: bool,
     ) -> (String, NoticeChars) {
         let points = match milestone {
-            Milestone::Turn { report, .. } => report.as_ref().and_then(WorkerReport::points),
+            Milestone::Turn { reading, .. } => reading.as_ref().and_then(Reading::points),
             _ => None,
         };
         let reply = self.last_reply_part(session);
@@ -1690,7 +1696,7 @@ mod tests {
         let ok = |is_error| Milestone::Turn {
             is_error,
             stop_reason: None,
-            report: None,
+            reading: None,
         };
         let worker =
             |milestone: &Milestone, open_pr| needs_dot(&DotNotice::Worker { milestone, open_pr });

@@ -118,6 +118,7 @@ async fn a_question_reaches_the_bot_even_while_a_pr_is_open() {
         .collect();
     assert_eq!(turns, [("t1", "ok"), ("t2", "ok"), ("t3", "missing")]);
     assert_eq!(records[1]["session"], worker.0);
+    assert_eq!(records[1]["asked"], true);
     assert_eq!(records[1]["tracks"], serde_json::json!([track]));
     assert_eq!(records[1]["report"]["result"], "question");
     assert!(records[0].get("notice").is_none(), "知らせていない");
@@ -290,4 +291,33 @@ async fn work_without_a_bot_is_recorded_only_when_it_reports() {
     let records = records(&h);
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["turn"], "t2");
+    assert_eq!(records[0]["asked"], false);
+}
+
+#[tokio::test]
+async fn a_question_in_another_shape_still_reaches_the_bot_whole() {
+    let (h, worker, _) = worker(Some(PrState::Draft)).await;
+    let odd = reply(&serde_json::json!({
+        "result": "done", "did": "PR を出しました", "question": [{ "ask": "どちらにしますか？" }],
+    }));
+    h.emit(vec![
+        said(&worker, 100, &odd),
+        finished(&worker, "t1", None, false),
+    ]);
+    let sent = notices(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].contains("最後の返答（先頭の1500文字まで）")
+            && sent[0].contains("どちらにしますか？")
+    );
+    assert_eq!(records(&h)[0]["format"], "broken");
+}
+
+#[tokio::test]
+async fn a_reply_left_by_a_dead_process_is_not_the_next_turns_report() {
+    let (h, worker, _) = worker(Some(PrState::Draft)).await;
+    h.emit(vec![said(&worker, 100, &question())]);
+    h.owned_state(&worker, SessionState::Failed, SessionRole::Work);
+    h.emit(vec![finished(&worker, "t1", None, false)]);
+    assert!(notices(&h).is_empty());
 }
