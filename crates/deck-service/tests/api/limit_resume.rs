@@ -1060,12 +1060,13 @@ async fn a_restart_neither_forgets_nor_repeats() {
     assert_eq!(lines(&h, "サービスが止まりました").await, 0);
 }
 
-/// 同じ Track の別の Issue の作業を始めても、順番待ちに入れても、止まった作業は続ける（#1719）。同じ Issue の作業なら、
-/// それが続きなので外す。
+/// 同じ Track の別の Issue の作業を始めても、順番待ちに入れても、止まった作業は続ける（#1719）。同じ Issue の作業と、
+/// Issue を決めずに Track で始めた作業なら、それが続きなので外す。
 #[tokio::test]
 async fn work_on_another_issue_does_not_end_the_wait() {
     for (how, issue) in [
         ("画面", 3),
+        ("Track", 1),
         ("bot", 3),
         ("順番待ち", 3),
         ("bot", 1),
@@ -1092,9 +1093,12 @@ async fn work_on_another_issue_does_not_end_the_wait() {
         h.advance(60);
 
         let other = match how {
-            "画面" => {
+            "画面" | "Track" => {
                 let request = StartSessionRequest {
-                    target: BindingTarget::Work(work_ref(issue)),
+                    target: match how {
+                        "Track" => BindingTarget::Track(track.clone()),
+                        _ => BindingTarget::Work(work_ref(issue)),
+                    },
                     model: Some("sonnet".into()),
                     ..start_request(SessionRole::Work, "by-hand")
                 };

@@ -330,10 +330,10 @@ impl StartQueue {
         })
     }
 
-    /// `track` で、`work` とは別の作業の会話を次のアカウントへ回すのを待っていれば、その待ち。
-    fn moves_other(&self, track: &TrackId, work: &WorkRef) -> Option<&Waiting> {
+    /// `track` で、`work` とは別の作業の会話を次のアカウントへ回すのを待っているか。
+    fn moves_other(&self, track: &TrackId, work: &WorkRef) -> bool {
         self.get(track)
-            .filter(|waiting| waiting.moved_from.is_some() && waiting.work() != Some(work))
+            .is_some_and(|waiting| waiting.moved_from.is_some() && waiting.work() != Some(work))
     }
 
     /// `session` の続きの待ちを消す。待っていれば `true`。dot が頼み直した分は、ふつうの頼みとして残す。
@@ -629,10 +629,12 @@ impl Service {
         // 利用枠が切れて止まった会話が、続きを頼まれて動いているか、これから動く。始めると閉じることになるので、
         // 結果が出るまで重ねて始めない（`limit_move.rs`）。同じ Track の別の Issue の作業なら、続きではないので、そのまま
         // 始める。止まった会話の待ちは残す。
-        let beside = lock(&self.start_queue).moves_other(track, work).is_some();
+        // 始めている間にも、枠切れで止まった会話の待ちが足されることがあるので、そのつど見る。
+        let beside = || lock(&self.start_queue).moves_other(track, work);
+        let same_work = !beside();
         let moved_from = lock(&self.start_queue)
             .get(track)
-            .filter(|_| !beside)
+            .filter(|_| same_work)
             .and_then(|waiting| Some((waiting.moved_from.clone()?, waiting.at)));
         let mut unsent = None;
         let mut asked = write.clone();
@@ -661,7 +663,7 @@ impl Service {
                 let state = lock(&self.inner).store.state()?;
                 let found = track_of(&state, track);
                 let back = limit_refusal_until(&error.message);
-                if beside {
+                if beside() {
                     self.yield_move(runtime, &state, track);
                 }
                 let mut queue = lock(&self.start_queue);
@@ -688,7 +690,7 @@ impl Service {
                 }))
             }
             // 止まった会話の待ちとは別の作業なので、断られても、その待ちは消さない。
-            Err(error) if beside => Err(error),
+            Err(error) if beside() => Err(error),
             // 前から待っていれば、待てば始められる断りでは消さない。端末に作業フォルダを用意できないときも、
             // 待ち行列がやり直すので残す。
             Err(mut error)
@@ -705,8 +707,11 @@ impl Service {
                 if let Some(from) = &unsent {
                     self.drop_limit_unsent(from);
                 }
-                if !beside {
+                if !beside() {
                     self.end_waiting(runtime, track, &done)?;
+                } else if done["status"] == "waiting" {
+                    let state = lock(&self.inner).store.state()?;
+                    self.yield_move(runtime, &state, track);
                 }
                 Ok(done)
             }
@@ -914,21 +919,40 @@ impl Service {
         goes_on
     }
 
-    /// 同じ Track の別の Issue の作業が順番待ちに入る（待ちは Track に1つ）ので、止まった会話を次のアカウントへ回すのを
-    /// やめる。枠が戻ったら同じ会話で続ける。続けないものと、dot が頼み直していたものは、dot に知らせる。
+    /// 同じ Track の別の Issue の作業が、順番待ちか区画の待ちに入る（どちらも Track に1つ）ので、止まった会話を次の
+    /// アカウントへ回すのをやめる。続きを頼まれて進んでいるならその結果に任せ、そうでなければ枠が戻ったら同じ会話で
+    /// 続ける。続けないことと、dot が頼み直した指示を渡さないことは、dot に知らせる。
     fn yield_move(&self, runtime: &mut dyn AgentRuntime, state: &StoredState, track: &TrackId) {
         let found = lock(&self.start_queue).get(track).cloned();
         let Some(waiting) = found else {
             return;
         };
-        if !waiting.asked_again && self.leave_to_reset(state, &waiting) {
-            eprintln!(
-                "deck-service: {track} の別の Issue の作業が待つので、止まった会話は枠が戻るのを待つ"
-            );
+        let Some(from) = &waiting.moved_from else {
             return;
-        }
-        let reason = "同じ Track の別の Issue の作業が、順番待ちに入った";
-        self.drop_waiting(runtime, state, &waiting, reason);
+        };
+        let goes_on = if self.limit_move_held(state, from) {
+            lock(&self.start_queue).remove(track);
+            "続きを頼まれて進んでいます"
+        } else if self.leave_to_reset(state, &waiting) {
+            "枠が戻ったら、Deck が同じ会話で続けます"
+        } else {
+            let reason = "同じ Track の別の Issue の作業が、先に待ちに入った";
+            self.drop_waiting(runtime, state, &waiting, reason);
+            return;
+        };
+        eprintln!(
+            "deck-service: {track} の別の Issue の作業が待つので、{from} は次のアカウントへ回さない（{goes_on}）"
+        );
+        let (Some(dot), Some(work), true) = (&waiting.dot, waiting.work(), waiting.asked_again)
+        else {
+            return;
+        };
+        let title = track_of(state, track).map_or("", |t| t.title.as_str());
+        let text = format!(
+            "{WORKER_NOTICE}\nTrack「{title}」（{track}）で頼み直した Issue #{} の作業は、同じ Track の別の Issue の作業が先に待ちに入ったので、新しくは始めません。利用枠が切れて止まった会話（ID {from}）は、{goes_on}。\n頼み直した指示は渡していません。要るなら send_to_session で渡してください。",
+            work.issue.0
+        );
+        self.queue_dot_result(runtime, dot, vec![work.repo.clone()], text);
     }
 
     /// 始められないので待ちをやめ、頼んだ dot にわけを知らせる。

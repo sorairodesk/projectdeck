@@ -972,6 +972,141 @@ async fn another_issue_that_waits_sends_the_stopped_work_back_to_the_reset() {
     }
 }
 
+/// 別の Issue の作業を始めている間に、作業が枠切れで止まっても、始まった作業を続きとはみなさない（#1719）。
+#[tokio::test]
+async fn work_that_stops_while_another_issue_starts_is_still_moved() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let track = two_issues(&h).await;
+    let done = start_issue(&app, &track, 1, "opus").await;
+    let first = SessionId(done["session"].as_str().unwrap().into());
+    h.emit(vec![in_state(&first, SessionState::Working)]);
+    // Deck がまだ取り出していない枠切れ。
+    let session = limit(&h, RateLimitKind::Session, 3_600);
+    signal(&h, &first, "t1", LimitSignal::Hit(session));
+    h.runtime.push(finished(&first, "t1", true));
+    h.runtime.push(in_state(&first, SessionState::Idle));
+    let done = start_issue(&app, &track, 3, "sonnet").await;
+    let other = SessionId(done["session"].as_str().unwrap().into());
+    assert!(h.service.limit_moved(&first));
+    assert!(closes(&h).is_empty(), "続きは始まっていない");
+    assert!(badge(&h, 1).await.is_some());
+
+    h.emit(vec![
+        finished(&other, "o1", false),
+        in_state(&other, SessionState::Idle),
+    ]);
+    h.advance(180);
+    look(&h);
+    assert_eq!(starts(&h).len(), 3);
+    assert_eq!(closes(&h), [first]);
+}
+
+/// 別の Issue の作業を始められなくても、止まった作業は次のアカウントで続ける（#1719）。
+#[tokio::test]
+async fn another_issue_that_fails_to_start_leaves_the_move() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let track = two_issues(&h).await;
+    let done = start_issue(&app, &track, 1, "opus").await;
+    let first = SessionId(done["session"].as_str().unwrap().into());
+    stop_by_limit(&h, &first, "t1");
+    h.runtime.0.lock().unwrap().fake.fail_start = true;
+    let arguments = serde_json::json!({ "track": track, "repo": "o/r", "issue": 3, "prompt": "x" });
+    let (is_error, text) = tool(&app, "project-p", "start_track_session", arguments).await;
+    assert!(is_error, "{text}");
+    assert!(h.service.limit_moved(&first));
+    h.runtime.0.lock().unwrap().fake.fail_start = false;
+    h.advance(180);
+    look(&h);
+    assert!(
+        last_start(&h)
+            .prompt
+            .unwrap()
+            .contains("利用枠が切れて途中で止まりました")
+    );
+    assert_eq!(closes(&h), [first]);
+}
+
+/// 回すのを待つ間に、別の Issue の作業が区画の待ちに移っても、止まった作業は黙って消えない（#1719）。dot が頼み
+/// 直していた指示は渡さないので、そのことを知らせる。
+#[tokio::test]
+async fn another_issue_that_waits_for_its_lane_does_not_drop_the_stopped_work() {
+    for (goes_on, asked_again) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!("続ける {goes_on}、頼み直し {asked_again}");
+        let (h, app) = deck(TEAM_FIRST).await;
+        h.runtime.0.lock().unwrap().sends_as_user = true;
+        let track = two_issues(&h).await;
+        // 別の Track が区画を持っている。
+        let holder = track_id(&h, 2).await;
+        let arguments = serde_json::json!({ "track": holder, "prompt": "x", "lanes": ["tracks"] });
+        let (is_error, text) = tool(&app, "project-p", "start_track_session", arguments).await;
+        assert!(!is_error, "{text}");
+        let holder = last_session(&h);
+        h.emit(vec![in_state(&holder, SessionState::Working)]);
+
+        let done = start_issue(&app, &track, 1, "opus").await;
+        let first = SessionId(done["session"].as_str().unwrap().into());
+        let request = SetLimitResumeRequest { enabled: goes_on };
+        let _: LimitResumeList = read(h.post(LIMIT_RESUME_PATH, &request).await).await;
+        stop_by_limit(&h, &first, "t1");
+        if asked_again {
+            let session = limit(&h, RateLimitKind::Session, 3_600);
+            let here = HostId(HERE.into());
+            h.service.note_claude_account_limit(None, &here, session);
+            let done = start_issue(&app, &track, 1, "opus").await;
+            assert_eq!(done["status"], "waiting", "{case}: {done}");
+        }
+        assert!(h.service.limit_moved(&first), "{case}");
+
+        let arguments = serde_json::json!({ "track": track, "repo": "o/r", "issue": 3,
+                                            "prompt": "#3 を実装する", "lanes": ["tracks"] });
+        let (is_error, text) = tool(&app, "project-p", "start_track_session", arguments).await;
+        assert!(!is_error && text.contains("holders"), "{case}: {text}");
+        assert!(!h.service.limit_moved(&first), "{case}");
+        look(&h);
+        assert_eq!((starts(&h).len(), closes(&h).len()), (2, 0), "{case}");
+        let given_up =
+            told(&h, "次のアカウントでは続けられませんでした") + told(&h, "順番待ちをやめました");
+        assert_eq!(given_up, usize::from(!goes_on), "{case}");
+        let unasked = told(&h, "頼み直した指示は渡していません");
+        assert_eq!(unasked, usize::from(goes_on && asked_again), "{case}");
+
+        // 続けるものは、枠の戻りを待つ一覧に残る。
+        let list: LimitResumeList = read(h.get(LIMIT_RESUME_PATH).await).await;
+        assert_eq!(list.stops.len(), usize::from(goes_on), "{case}");
+    }
+}
+
+/// 止まった会話が、続きを頼まれて進んでいるときに、別の Issue の作業が順番待ちに入っても、続けられないとは
+/// 知らせない（#1719）。
+#[tokio::test]
+async fn another_issue_that_waits_does_not_report_work_that_goes_on() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let track = two_issues(&h).await;
+    let done = start_issue(&app, &track, 1, "opus").await;
+    let first = SessionId(done["session"].as_str().unwrap().into());
+    stop_by_limit(&h, &first, "t1");
+    for account in [Some("team"), None] {
+        let sonnet = limit(&h, RateLimitKind::Sonnet, 7_200);
+        h.service
+            .note_claude_account_limit(account, &HostId(HERE.into()), sonnet);
+    }
+    say_to(&h, &first, "続けて", "m1").await;
+    h.emit(vec![in_state(&first, SessionState::Working)]);
+    assert!(h.service.limit_moved(&first));
+    let done = start_issue(&app, &track, 3, "sonnet").await;
+    assert_eq!(done["status"], "waiting", "{done}");
+    look(&h);
+    assert_eq!(told(&h, "次のアカウントでは続けられませんでした"), 0);
+    assert_eq!((starts(&h).len(), closes(&h).len()), (1, 0));
+    assert_eq!(state_of(&h, &first).await, SessionState::Working);
+    // また枠切れで止まったら、枠が戻ってから続ける。
+    stop_by_limit(&h, &first, "t2");
+    look(&h);
+    assert_eq!(told(&h, "次のアカウントでは続けられませんでした"), 0);
+    let list: LimitResumeList = read(h.get(LIMIT_RESUME_PATH).await).await;
+    assert_eq!(list.stops.len(), 1);
+}
+
 /// 前の段の PR が merge 済みで、この段の PR がまだない Track でも回す（#1702）。待つ間にこの段の PR が終わったら、
 /// 続けずに知らせる。
 #[tokio::test]

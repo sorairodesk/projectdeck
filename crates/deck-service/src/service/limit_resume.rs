@@ -37,7 +37,7 @@ use deck_store::{QueueTarget, StoredState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::attention_stale::same_work;
+use super::attention_stale::may_continue;
 use super::claude_account::limits::LimitPhase;
 use super::dot_workers::{Milestone, ended_prs, finished_since, tracks_of};
 use super::revive::previous_process_running;
@@ -638,7 +638,7 @@ impl Service {
                 &other.id != id
                     && other.started_at.is_some_and(|at| at >= stop.since)
                     && (!is_ended(other.state) || other.state == SessionState::Done)
-                    && same_work(state, id, &other.id)
+                    && may_continue(state, id, &other.id)
             })
         };
         if stop.dot.is_none()
