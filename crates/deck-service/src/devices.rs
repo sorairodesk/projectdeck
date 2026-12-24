@@ -2,6 +2,8 @@
 //!
 //! 端末は設定（`devices`）で決める。印は利用者が画面で切り替え、`<data_dir>/devices.json` に残す
 //! （SQLite には入れない。出来事の記録に残すほどのものではなく、端末の一覧も設定にあるため）。
+//! 携帯の印（「使っていいよ」）だけは、立ててから [`GO_AHEAD_SECS`] 秒で自動で下りる（#865）。切る時刻を過ぎた
+//! 印は、ファイルに残せたかによらず、どこから見ても下りている（[`Devices::flag_at`]）。
 //! SSH の接続先がある端末の印が立っていると、新しい作業用のセッションはその端末で動く。
 //! 企画ごとの作業の PC とデータの PC（[`ProjectHosts`]）も同じファイルに残す。設定から端末が消えても決め方は
 //! 捨てず、その間はサービスの PC で動かす（端末を書き戻せば元に戻る）。
@@ -14,7 +16,7 @@ pub mod push;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use deck_agent::{RemoteHost, SshKeys};
 use deck_api::{
@@ -25,9 +27,22 @@ use deck_api::{
 use serde::{Deserialize, Serialize};
 
 use crate::WorkspaceResolver;
+use crate::base::{Clock, SystemClock};
 use crate::tunnel::Tunnels;
 use capacity::{HostCapacities, ProbeTarget};
 use placement::{AskedBy, Candidate, Refusal};
+
+/// 「使っていいよ」（携帯の印）を立ててから、自動で切るまでの秒数（7日、#865）。
+const GO_AHEAD_SECS: i64 = 7 * 24 * 3600;
+
+/// 期限のない前の版で立てた印が、もう [`GO_AHEAD_SECS`] を過ぎていたとき、初めて見てから切るまでの秒数。
+const OLD_GO_AHEAD_SECS: i64 = 24 * 3600;
+
+/// 切る前に知らせる秒数。
+const GO_AHEAD_NOTICE_SECS: i64 = 24 * 3600;
+
+/// 切る前の知らせを送れなかったとき、送り直すまでの秒数。
+const NOTICE_RETRY_SECS: i64 = 10 * 60;
 
 /// SSH で入って作業用のセッションを動かす端末の設定。
 #[derive(Clone)]
@@ -71,6 +86,37 @@ impl DeviceSettings {
 struct SavedFlag {
     available: bool,
     changed_at: Timestamp,
+    /// 自動で切る時刻。携帯の印が立っている間だけ入る。前の版は読み飛ばし、書き直すと消えるので、なければ
+    /// `changed_at` から決め直す（[`off_at`]）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    off_at: Option<Timestamp>,
+    /// もうすぐ切れることを知らせた。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    told: bool,
+}
+
+/// 「使っていいよ」を自動で切る時刻。切る・画面に出す・知らせるの、どれもこれを使う。`seen` は、この起動で印を
+/// 初めて見た時刻。
+fn off_at(flag: &SavedFlag, seen: Timestamp) -> Timestamp {
+    let later = |at: Timestamp, secs: i64| {
+        Timestamp::from_unix_secs(at.unix_secs().saturating_add(secs)).unwrap_or(at)
+    };
+    flag.off_at.unwrap_or_else(|| {
+        let week = later(flag.changed_at, GO_AHEAD_SECS);
+        // 期限のない前の版の印。もう過ぎていても、知らせずに切らない。
+        if week <= seen {
+            later(seen, OLD_GO_AHEAD_SECS)
+        } else {
+            week
+        }
+    })
+}
+
+/// もうすぐ切れる「使っていいよ」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingGoAhead {
+    device: HostId,
+    pub off_at: Timestamp,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -109,6 +155,8 @@ impl SavedHosts {
 struct Saved {
     flags: BTreeMap<HostId, SavedFlag>,
     projects: BTreeMap<ProjectId, SavedHosts>,
+    /// ファイルに書けていない変更がある（見回りで書き直す）。
+    unsaved: bool,
 }
 
 /// 企画の作業の端末を決められないわけ。
@@ -155,6 +203,12 @@ pub struct Devices {
     limits: BTreeMap<HostId, u32>,
     /// `host` を省いた作業を置かない端末（設定の `placement: "explicit"`）。
     explicit: BTreeSet<HostId>,
+    /// 携帯の印を切る時刻を見る時計。
+    clock: Arc<dyn Clock + Send + Sync>,
+    /// この起動で印を初めて見た時刻。
+    seen: Timestamp,
+    /// もうすぐ切れることを、最後に送ろうとした時刻。
+    noticed: Mutex<Option<Timestamp>>,
 }
 
 impl Devices {
@@ -175,6 +229,9 @@ impl Devices {
             capacity: HostCapacities::default(),
             limits: BTreeMap::new(),
             explicit: BTreeSet::new(),
+            clock: Arc::new(SystemClock),
+            seen: SystemClock.now(),
+            noticed: Mutex::new(None),
         }
     }
 
@@ -210,11 +267,18 @@ impl Devices {
             service: HostId(String::new()),
             service_mounts: Vec::new(),
             file: Some(file),
-            saved: Mutex::new(Saved { flags, projects }),
+            saved: Mutex::new(Saved {
+                flags,
+                projects,
+                unsaved: false,
+            }),
             tunnels: None,
             capacity: HostCapacities::default(),
             limits: BTreeMap::new(),
             explicit: BTreeSet::new(),
+            clock: Arc::new(SystemClock),
+            seen: SystemClock.now(),
+            noticed: Mutex::new(None),
         })
     }
 
@@ -245,6 +309,13 @@ impl Devices {
     /// `host` を省いた作業の候補に入れない端末。`host` で選んだときと企画で決めた PC には使える。
     pub fn keeping_explicit(mut self, explicit: BTreeSet<HostId>) -> Self {
         self.explicit = explicit;
+        self
+    }
+
+    /// 携帯の印を切る時刻を `clock` で見る（サービスと同じ時計にする）。
+    pub fn timed(mut self, clock: Arc<dyn Clock + Send + Sync>) -> Self {
+        self.seen = clock.now();
+        self.clock = clock;
         self
     }
 
@@ -350,11 +421,11 @@ impl Devices {
 
     pub fn list(&self, now: Timestamp) -> DeviceList {
         let saved = self.lock();
-        let devices = self.devices(&saved);
+        let devices = self.devices_at(&saved, now);
         DeviceList {
             generated_at: now,
             work_host: self.auto_work_host(&devices),
-            go_ahead: DeviceList::pick_go_ahead(&devices),
+            go_ahead: DeviceList::pick_go_ahead(&devices, now),
             devices,
             project_hosts: saved
                 .projects
@@ -366,7 +437,8 @@ impl Devices {
         }
     }
 
-    /// 印を切り替える。知らない端末なら `None`。同じ値でも時刻を更新して残す。
+    /// 印を切り替える。知らない端末なら `None`。同じ値でも時刻を更新して残すので、立っている携帯の印をもう一度
+    /// 立てると、切る時刻も数え直す。
     pub fn set_available(
         &self,
         id: &HostId,
@@ -378,14 +450,20 @@ impl Devices {
         };
         let mut saved = self.lock();
         let mut next = saved.clone();
-        let flag = SavedFlag {
+        let mut flag = SavedFlag {
             available,
             changed_at: now,
+            off_at: None,
+            told: false,
         };
+        if available && settings.kind == DeviceKind::Phone {
+            flag.off_at = Some(off_at(&flag, now));
+        }
         next.flags.insert(id.clone(), flag);
         if let Some(file) = &self.file {
             save(file, &next)?;
         }
+        next.unsaved = false;
         *saved = next;
         Ok(Some(device(settings, Some(&flag))))
     }
@@ -431,6 +509,7 @@ impl Devices {
         if let Some(file) = &self.file {
             save(file, &next).map_err(WorkHostError::Save)?;
         }
+        next.unsaved = false;
         *saved = next;
         Ok(updated)
     }
@@ -613,22 +692,134 @@ impl Devices {
     }
 
     fn devices(&self, saved: &Saved) -> Vec<Device> {
+        self.devices_at(saved, self.clock.now())
+    }
+
+    fn devices_at(&self, saved: &Saved, now: Timestamp) -> Vec<Device> {
         self.settings
             .iter()
-            .map(|settings| device(settings, saved.flags.get(&settings.id)))
+            .map(|settings| device(settings, self.flag_at(saved, settings, now).as_ref()))
             .collect()
+    }
+
+    /// `now` の時点の端末の印。印を読む所は、どれもここを通す。立っている携帯の印には切る時刻を入れ、もう過ぎて
+    /// いれば、その時刻に下ろしたものとする。
+    fn flag_at(
+        &self,
+        saved: &Saved,
+        settings: &DeviceSettings,
+        now: Timestamp,
+    ) -> Option<SavedFlag> {
+        let flag = *saved.flags.get(&settings.id)?;
+        if settings.kind != DeviceKind::Phone || !flag.available {
+            return Some(SavedFlag {
+                off_at: None,
+                ..flag
+            });
+        }
+        let off_at = off_at(&flag, self.seen);
+        Some(if now < off_at {
+            SavedFlag {
+                off_at: Some(off_at),
+                ..flag
+            }
+        } else {
+            SavedFlag {
+                available: false,
+                changed_at: off_at,
+                off_at: None,
+                told: false,
+            }
+        })
     }
 
     /// 「使っていいよ」：携帯のどれかの印が立っているか。
     pub fn go_ahead(&self) -> bool {
         let saved = self.lock();
+        let now = self.clock.now();
         self.settings.iter().any(|settings| {
             settings.kind == DeviceKind::Phone
-                && saved
-                    .flags
-                    .get(&settings.id)
+                && self
+                    .flag_at(&saved, settings, now)
                     .is_some_and(|flag| flag.available)
         })
+    }
+
+    /// 携帯の印を今の時刻に合わせてファイルに残す（切る時刻を入れ、過ぎたものを下ろす）。変わらなければ書かない。
+    /// 書けなくても印は今の時刻のとおりに見え、次の回でまた書く。下ろした端末の名前を返す。
+    pub fn settle_go_ahead(&self) -> Result<Vec<String>, String> {
+        let mut saved = self.lock();
+        let now = self.clock.now();
+        let mut off = Vec::new();
+        for settings in &self.settings {
+            let Some(flag) = self.flag_at(&saved, settings, now) else {
+                continue;
+            };
+            let before = saved.flags.insert(settings.id.clone(), flag);
+            if before != Some(flag) {
+                saved.unsaved = true;
+            }
+            if before.is_some_and(|before| before.available) && !flag.available {
+                off.push(settings.name.clone());
+            }
+        }
+        self.save_unsaved(&mut saved)?;
+        Ok(off)
+    }
+
+    /// もうすぐ切れて、まだ知らせていない「使っていいよ」。携帯が2台以上立っていれば、あとまで残る方だけを見る。
+    pub fn closing_go_ahead(&self) -> Option<ClosingGoAhead> {
+        let saved = self.lock();
+        let now = self.clock.now();
+        let phones = self
+            .settings
+            .iter()
+            .filter(|settings| settings.kind == DeviceKind::Phone);
+        let on = phones.filter_map(|settings| {
+            let flag = self.flag_at(&saved, settings, now)?;
+            Some((flag.off_at?, flag.told, settings))
+        });
+        let (off_at, told, settings) = on.max_by_key(|(off_at, _, _)| *off_at)?;
+        (!told && now.secs_until(off_at) <= GO_AHEAD_NOTICE_SECS).then(|| ClosingGoAhead {
+            device: settings.id.clone(),
+            off_at,
+        })
+    }
+
+    /// もうすぐ切れる知らせを、今送ってみてよいか。送れなかったら [`NOTICE_RETRY_SECS`] 秒あけて送り直す。
+    pub fn try_notice(&self, now: Timestamp) -> bool {
+        let mut noticed = self
+            .noticed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if noticed.is_some_and(|at| (0..NOTICE_RETRY_SECS).contains(&at.secs_until(now))) {
+            return false;
+        }
+        *noticed = Some(now);
+        true
+    }
+
+    /// もうすぐ切れることを知らせたと残す。知らせている間に立て直されていれば、何もしない。
+    pub fn told_closing(&self, closing: &ClosingGoAhead) -> Result<(), String> {
+        let mut saved = self.lock();
+        match saved.flags.get_mut(&closing.device) {
+            Some(flag) if flag.available && off_at(flag, self.seen) == closing.off_at => {
+                flag.told = true;
+            }
+            _ => return Ok(()),
+        }
+        saved.unsaved = true;
+        self.save_unsaved(&mut saved)
+    }
+
+    fn save_unsaved(&self, saved: &mut Saved) -> Result<(), String> {
+        if saved.unsaved
+            && let Some(file) = &self.file
+        {
+            save(file, saved)?;
+        }
+        saved.unsaved = false;
+        Ok(())
     }
 
     /// 「使っていいよ」の印を立てる携帯。設定で最初のもの。
@@ -643,7 +834,10 @@ impl Devices {
     }
 
     pub fn is_available(&self, id: &HostId) -> bool {
-        self.lock().flags.get(id).is_some_and(|flag| flag.available)
+        let saved = self.lock();
+        self.find(id)
+            .and_then(|settings| self.flag_at(&saved, settings, self.clock.now()))
+            .is_some_and(|flag| flag.available)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Saved> {
@@ -661,6 +855,7 @@ fn device(settings: &DeviceSettings, flag: Option<&SavedFlag>) -> Device {
         runs_sessions: settings.remote.is_some(),
         available: flag.is_some_and(|flag| flag.available),
         changed_at: flag.map(|flag| flag.changed_at),
+        off_at: flag.and_then(|flag| flag.off_at),
         mounts: settings.mounts.clone(),
     }
 }
@@ -690,8 +885,6 @@ fn save(file: &Path, saved: &Saved) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use deck_api::{FallbackReason, PlanNote};
 
     use super::*;
@@ -727,6 +920,188 @@ mod tests {
         Timestamp::from_unix_secs(secs).unwrap()
     }
 
+    struct Hand(std::sync::atomic::AtomicI64);
+
+    impl Clock for Hand {
+        fn now(&self) -> Timestamp {
+            at(self.0.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }
+
+    impl Hand {
+        fn at(secs: i64) -> Arc<Self> {
+            Arc::new(Self(secs.into()))
+        }
+
+        fn set(&self, secs: i64) {
+            self.0.store(secs, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    const DAY: i64 = 24 * 3600;
+
+    fn phone_in(name: &str) -> (PathBuf, impl Fn(&Arc<Hand>) -> Devices) {
+        let dir = std::env::temp_dir().join(format!("deck-go-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("devices.json");
+        let load = {
+            let file = file.clone();
+            move |clock: &Arc<Hand>| {
+                let all = vec![
+                    settings("phone", DeviceKind::Phone, false),
+                    settings("mac", DeviceKind::Mac, true),
+                ];
+                let clock: Arc<Hand> = clock.clone();
+                Devices::load(all, file.clone()).unwrap().timed(clock)
+            }
+        };
+        (file, load)
+    }
+
+    /// 7日ちょうどで切れ、起こし直しても、ON にし直しても、切る時刻は1つに決まる。Mac の印は切らない。
+    #[test]
+    fn the_phone_flag_turns_off_after_a_week() {
+        let (_, load) = phone_in("week");
+        let clock = Hand::at(100);
+        let devices = load(&clock);
+        let (phone, mac) = (HostId("phone".into()), HostId("mac".into()));
+        devices.set_available(&mac, true, at(100)).unwrap();
+        let on = devices.set_available(&phone, true, at(100)).unwrap();
+        assert_eq!(on.unwrap().off_at, Some(at(100 + 7 * DAY)));
+
+        clock.set(99 + 7 * DAY);
+        let again = load(&clock);
+        assert!(devices.go_ahead() && again.go_ahead());
+        assert_eq!(again.settle_go_ahead(), Ok(vec![]));
+        clock.set(100 + 7 * DAY);
+        for devices in [&devices, &again, &load(&clock)] {
+            assert!(!devices.go_ahead());
+            assert!(!devices.is_available(&phone) && devices.is_available(&mac));
+            let list = devices.list(clock.now());
+            assert!(!list.go_ahead);
+            let shown = &list.devices[0];
+            assert!(!shown.available && shown.off_at.is_none());
+            assert_eq!(shown.changed_at, Some(at(100 + 7 * DAY)));
+        }
+        assert_eq!(again.settle_go_ahead(), Ok(vec!["phone".into()]));
+        assert_eq!(again.settle_go_ahead(), Ok(vec![]), "下ろすのは1回だけ");
+
+        // ON にし直すと、立っている間でも、そこから数え直す。
+        let start = 100 + 8 * DAY;
+        again.set_available(&phone, true, at(start)).unwrap();
+        clock.set(start + 5 * DAY);
+        again.set_available(&phone, true, clock.now()).unwrap();
+        clock.set(start + 11 * DAY);
+        assert!(again.go_ahead());
+        clock.set(start + 12 * DAY);
+        assert!(!again.go_ahead());
+    }
+
+    /// 期限のない前の版で立てた印：7日を過ぎていれば、初めて見てから1日後に切る。間に何度起こし直しても延びない。
+    /// まだ過ぎていなければ、立ててから7日で切る。
+    #[test]
+    fn a_flag_from_an_older_version_gets_one_more_day_only_once() {
+        let (file, load) = phone_in("old");
+        let old = |days_ago: i64| {
+            let changed = at(100 * DAY - days_ago * DAY);
+            let text = format!(
+                r#"{{"devices": {{"phone": {{"available": true, "changed_at": {}}}}}}}"#,
+                serde_json::to_string(&changed).unwrap()
+            );
+            fs::write(&file, text).unwrap();
+        };
+        old(30);
+        let clock = Hand::at(100 * DAY);
+        for hours in [0, 10, 20] {
+            clock.set(100 * DAY + hours * 3600);
+            let devices = load(&clock);
+            assert_eq!(devices.settle_go_ahead(), Ok(vec![]));
+            let shown = devices.list(clock.now()).devices.remove(0);
+            assert_eq!(shown.off_at, Some(at(101 * DAY)), "{hours}");
+            assert!(devices.go_ahead());
+        }
+        clock.set(101 * DAY);
+        assert!(!load(&clock).go_ahead());
+
+        old(3);
+        clock.set(100 * DAY);
+        let shown = load(&clock).list(clock.now()).devices.remove(0);
+        assert_eq!(shown.off_at, Some(at(104 * DAY)));
+    }
+
+    /// 切る時刻を過ぎていれば、ファイルに書けなくても下りている。書けるようになったら残す。
+    #[test]
+    fn an_unwritable_file_does_not_keep_the_flag_on() {
+        let (file, load) = phone_in("unwritable");
+        let clock = Hand::at(0);
+        let devices = load(&clock);
+        let phone = HostId("phone".into());
+        devices.set_available(&phone, true, at(0)).unwrap();
+        // 書きかけのファイルの名前をフォルダでふさぐ。
+        let temp = file.with_extension("json.tmp");
+        fs::create_dir(&temp).unwrap();
+        clock.set(7 * DAY);
+        assert!(!devices.go_ahead());
+        assert!(devices.settle_go_ahead().is_err());
+        assert!(!devices.go_ahead() && !load(&clock).go_ahead());
+        assert!(fs::read_to_string(&file).unwrap().contains("off_at"));
+        fs::remove_dir(&temp).unwrap();
+        assert_eq!(devices.settle_go_ahead(), Ok(vec![]));
+        assert!(!fs::read_to_string(&file).unwrap().contains("off_at"));
+    }
+
+    /// 1日前になったら知らせ、知らせたことは起こし直しても残る。立て直せばまた知らせる。
+    #[test]
+    fn the_closing_notice_is_due_once_a_day_before() {
+        let (_, load) = phone_in("notice");
+        let clock = Hand::at(0);
+        let devices = load(&clock);
+        let phone = HostId("phone".into());
+        devices.set_available(&phone, true, at(0)).unwrap();
+        clock.set(6 * DAY - 1);
+        assert_eq!(devices.closing_go_ahead(), None);
+        clock.set(6 * DAY);
+        let closing = devices.closing_go_ahead().unwrap();
+        assert_eq!(closing.off_at, at(7 * DAY));
+        // 送っている間に立て直されたら、新しい期限の分は知らせたことにしない。
+        devices.set_available(&phone, true, clock.now()).unwrap();
+        devices.told_closing(&closing).unwrap();
+        clock.set(12 * DAY);
+        let closing = devices.closing_go_ahead().unwrap();
+        devices.told_closing(&closing).unwrap();
+        assert_eq!(devices.closing_go_ahead(), None);
+        assert_eq!(load(&clock).closing_go_ahead(), None);
+    }
+
+    /// 1つ前の版は、足した欄を読み飛ばす。
+    #[test]
+    fn the_previous_version_reads_the_new_fields() {
+        #[derive(Deserialize)]
+        struct OldFlag {
+            available: bool,
+            changed_at: Timestamp,
+        }
+        #[derive(Deserialize)]
+        struct OldFile {
+            devices: BTreeMap<String, OldFlag>,
+        }
+        let (file, load) = phone_in("previous");
+        let clock = Hand::at(0);
+        let devices = load(&clock);
+        devices
+            .set_available(&HostId("phone".into()), true, at(0))
+            .unwrap();
+        clock.set(6 * DAY);
+        let closing = devices.closing_go_ahead().unwrap();
+        devices.told_closing(&closing).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("off_at") && text.contains("told"), "{text}");
+        let old: OldFile = serde_json::from_str(&text).unwrap();
+        assert!(old.devices["phone"].available);
+        assert_eq!(old.devices["phone"].changed_at, at(0));
+    }
+
     #[test]
     fn flags_survive_a_restart_and_pick_the_work_device() {
         let dir = std::env::temp_dir().join(format!("deck-devices-{}", std::process::id()));
@@ -738,7 +1113,9 @@ mod tests {
                 settings("mac", DeviceKind::Mac, true),
             ]
         };
-        let devices = Devices::load(all(), file.clone()).unwrap();
+        let devices = Devices::load(all(), file.clone())
+            .unwrap()
+            .timed(Hand::at(2));
         assert!(run(&devices, None).is_none());
         assert_eq!(devices.list(at(1)).work_host, None);
 
@@ -761,7 +1138,9 @@ mod tests {
                 .is_none()
         );
 
-        let again = Devices::load(all(), file.clone()).unwrap();
+        let again = Devices::load(all(), file.clone())
+            .unwrap()
+            .timed(Hand::at(2));
         assert_eq!(run(&again, None), Some(mac.clone()));
         let list = again.list(at(5));
         assert_eq!(list.work_host, Some(mac.clone()));

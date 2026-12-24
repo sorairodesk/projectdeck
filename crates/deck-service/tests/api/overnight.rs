@@ -156,7 +156,10 @@ async fn a_broken_overnight_file_stops_the_start_and_a_failed_save_changes_nothi
 
 /// ntfy へ送った本文（標準入力）を覚える。`fail` なら送れなかったことにする。
 #[derive(Default)]
-struct Sent(std::sync::Mutex<Vec<String>>, std::sync::atomic::AtomicBool);
+pub(crate) struct Sent(
+    pub(crate) std::sync::Mutex<Vec<String>>,
+    pub(crate) std::sync::atomic::AtomicBool,
+);
 
 impl CommandRunner for Sent {
     fn run(&self, _: &str, _: &[&str]) -> Result<CommandOutput, SourceError> {
@@ -176,7 +179,7 @@ impl CommandRunner for Sent {
     }
 }
 
-fn notify(h: &Harness) -> Arc<Sent> {
+pub(crate) fn notify(h: &Harness) -> Arc<Sent> {
     use deck_service::{Notifications, NtfySettings};
     let sent = Arc::new(Sent::default());
     h.service
@@ -195,7 +198,7 @@ fn notify(h: &Harness) -> Arc<Sent> {
     sent
 }
 
-fn night_until(h: &Harness, until: i64) {
+pub(crate) fn night_until(h: &Harness, until: i64) {
     let on = SetOvernightRequest {
         on: true,
         until: Some(at(until)),

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use deck_agent::RemoteHost;
 use deck_api::*;
+use serde_json::json;
 
 use super::{Service, conflict, internal, lock, not_found, stored_project, work_slots};
 use crate::WorkHostError;
@@ -26,6 +27,14 @@ pub(super) fn is_unreachable_refusal(message: &str) -> bool {
 /// ホストが混んでいるだけの断りか（#807）。始める側は失敗にせず、空くのを待つ。
 pub(super) fn is_busy_refusal(message: &str) -> bool {
     message.starts_with(HOSTS_BUSY)
+}
+
+/// 「使っていいよ」が切れるまでの残り。1日前の知らせに使う。
+fn left_text(secs: i64) -> String {
+    match (secs + 1_800) / 3_600 {
+        ..=0 => "まもなく".to_owned(),
+        hours => format!("あと約{hours}時間"),
+    }
 }
 
 impl Service {
@@ -283,6 +292,65 @@ impl Service {
             self.close_go_ahead_requests(runtime.as_mut(), None)?;
         }
         Ok(device)
+    }
+
+    /// 7日たった「使っていいよ」（携帯の印）を下ろしてファイルに残し、切れる1日前に携帯の通知（ntfy）で1回だけ
+    /// 知らせる（#865）。見回りから1分ごとに呼ぶ。
+    ///
+    /// おやすみモードの夜は送らず、夜のあとに送る。夜は24時間までなので、切れるのが夜の中なら、ふつうは夜に入る
+    /// 前に送れている。夜を延ばしたときなど、どちらにも送れなければ、知らせずに切る。
+    pub fn go_ahead_tick(&self) {
+        match self.devices.settle_go_ahead() {
+            Ok(off) => {
+                for name in off {
+                    println!("deck-service: 7日たったので、{name} の「使っていいよ」を OFF にした");
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "deck-service: 「使っていいよ」の期限を残せない（次の回に書き直す）: {error}"
+                );
+            }
+        }
+        let Some(closing) = self.devices.closing_go_ahead() else {
+            return;
+        };
+        if self.is_overnight() {
+            return;
+        }
+        let Some(notifications) = self.notifications.get() else {
+            return;
+        };
+        let Some(ntfy) = notifications.sender() else {
+            return;
+        };
+        let now = self.clock.now();
+        if !self.devices.try_notice(now) {
+            return;
+        }
+        let mut body = ntfy.test_message();
+        body["title"] = json!(format!(
+            "Deck: 「使っていいよ」が{}で OFF になります",
+            left_text(now.secs_until(closing.off_at))
+        ));
+        body["message"] = json!(
+            "OFF になると、bot は作業を始める前に承認を待ちます（始めた作業は止まりません）。続けるなら、上のメニューの「開発に使う端末」で、いちど OFF にしてから ON にすると、そこからまた7日です。"
+        );
+        body["tags"] = json!(["hourglass_flowing_sand"]);
+        let result = ntfy.send(&body);
+        match &result {
+            Ok(()) => {
+                if let Err(error) = self.devices.told_closing(&closing) {
+                    eprintln!(
+                        "deck-service: 「使っていいよ」の期限を知らせたことを残せない: {error}"
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!("deck-service: 「使っていいよ」の期限を ntfy に送れなかった: {error}");
+            }
+        }
+        notifications.record(now, false, result);
     }
 
     /// 企画の端末（作業用のセッションを動かす端末）を決める。動いているセッションは動かさない。
