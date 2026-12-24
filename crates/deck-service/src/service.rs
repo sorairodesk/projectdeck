@@ -150,6 +150,8 @@ mod revive;
 mod run_outcomes;
 mod said;
 mod schedules;
+mod screen;
+pub(crate) use screen::{SCREEN_MCP_PATH, ScreenReply};
 mod search_log;
 pub(crate) mod send_queue;
 mod sessions;
@@ -479,6 +481,8 @@ pub struct Service {
     pub(crate) bot: bot_control::BotRuntime,
     /// このサービスが始めたプレビュー（`preview.rs`、#102）。
     previews: preview::Previews,
+    /// 作っているアプリの画面を開く道具（`screen.rs`、#1225）。
+    screens: screen::Screens,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
     block_reads: Arc<tokio::sync::Semaphore>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
@@ -1047,6 +1051,7 @@ impl Service {
             ),
             schedules,
             previews: Default::default(),
+            screens: Default::default(),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
             bot: Default::default(),
             block_reads: Arc::new(tokio::sync::Semaphore::new(

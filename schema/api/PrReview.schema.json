@@ -85,6 +85,50 @@
       ],
       "type": "object"
     },
+    "ReviewBasis": {
+      "description": "レビューの判断の出どころ（#302）。",
+      "properties": {
+        "evidence": {
+          "description": "根拠の場所：当たった検査の名前か、記録のファイルとレビューの ID。",
+          "type": "string"
+        },
+        "reviewers": {
+          "description": "読んだ担当（ハーネス・モデル・指示の版、足した AI の構成）。先頭が、判断を決めた担当。引き継いだときは、\n前に読んだ担当。決まった検査では空。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source": {
+          "$ref": "#/$defs/ReviewSource"
+        }
+      },
+      "required": [
+        "source",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "ReviewSource": {
+      "description": "レビューの判断を出したもの。",
+      "oneOf": [
+        {
+          "const": "ai",
+          "description": "レビュー担当（AI）が読んだ。",
+          "type": "string"
+        },
+        {
+          "const": "check",
+          "description": "決まった検査。AI は呼んでいない。",
+          "type": "string"
+        },
+        {
+          "const": "inherited",
+          "description": "変更が前に通した head と同じなので、その判断を引き継いだ。",
+          "type": "string"
+        }
+      ]
+    },
     "Timestamp": {
       "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
       "format": "date-time",
@@ -98,6 +142,17 @@
     "base": {
       "description": "merge する先のブランチ（マージキューの `base`）。",
       "type": "string"
+    },
+    "basis": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ReviewBasis"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "その判断の出どころ。判断の前と、この欄を足す前の版の記録では省く。Swift には書き出さない。"
     },
     "entry": {
       "anyOf": [

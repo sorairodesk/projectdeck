@@ -306,3 +306,134 @@ async fn the_users_own_issue_is_not_held_by_the_pause() {
     .await;
     assert_eq!(idea.state, IdeaState::Promoted);
 }
+
+/// 停止を妨げている書き込みを、所有者として見て、確かめて閉じる。見せた文を返す。
+pub(crate) fn closed_by_owner(h: &Harness) -> String {
+    let mut look = bot_command(&h.service, BotOperation::ResolveHandoff);
+    look.operation_id = Some(h.service.bot_status().unwrap().unresolved[0].target.clone());
+    let shown = try_bot_command(&h.service, look.clone()).unwrap().status;
+    let mut close = bot_command(&h.service, BotOperation::ResolveHandoff);
+    close.operation_id = look.operation_id;
+    close.confirm = true;
+    close.evidence_ref = Some("GitHub の画面で見た".into());
+    let closed = try_bot_command(&h.service, close).unwrap().status;
+    assert!(closed.unresolved.is_empty(), "{closed:?}");
+    shown.unresolved[0].detail.clone()
+}
+
+/// 道具の書き込みが届かないまま分からなくなっても、利用者が確かめて閉じれば停止済みになり、そのあとは頼み直せる。
+#[tokio::test]
+async fn the_owner_closes_tool_writes_that_never_arrived() {
+    for what in ["issue", "comment", "column"] {
+        let (h, app) = auto_harness().await;
+        let review = a_review(&h).await;
+        let sent = {
+            let mut github = h.github.state();
+            match what {
+                "issue" => github.fail_create = true,
+                "comment" => github.fail_comment = true,
+                _ => github.fail_column = true,
+            }
+            match what {
+                "comment" => ("review_idea", review),
+                _ => ("create_issue", an_issue()),
+            }
+        };
+        let (_, text) = tool(&app, "project-p", sent.0, sent.1.clone()).await;
+        assert!(text.contains("分からない"), "{what}: {text}");
+        assert_eq!(paused(&h), BotPhase::Pausing, "{what}");
+        h.clock.0.fetch_add(3600, Ordering::SeqCst);
+        let shown = closed_by_owner(&h);
+        let expected = match what {
+            "issue" => "目印のある Issue は見つからない",
+            "comment" => "目印のあるコメントは見つからない",
+            _ => "看板 o/3：入っていない",
+        };
+        assert!(shown.contains(expected), "{what}: {shown}");
+        assert_eq!(drive(&h), BotPhase::Paused, "{what}");
+
+        resume_bot(&h);
+        {
+            let mut github = h.github.state();
+            github.fail_create = false;
+            github.fail_comment = false;
+            github.fail_column = false;
+        }
+        let (is_error, text) = tool(&app, "project-p", sent.0, sent.1).await;
+        assert!(!is_error, "{what}: {text}");
+    }
+}
+
+/// bot の作成の結果が分からないうちに、利用者が別のリポジトリへ作ろうとしても、あとで見つかった Issue は、できた
+/// リポジトリのものとして扱う。
+#[tokio::test]
+async fn a_found_issue_belongs_to_the_repository_it_was_made_in() {
+    let h = harness_with_two_repos(MemoryStore::default());
+    h.service.poll_works().unwrap();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    let app = mcp_router(h.service.clone());
+    h.set_mode(ApprovalMode::Auto, "auto").await;
+    {
+        let mut github = h.github.state();
+        github.fail_create = true;
+        github.issues_in = Some("o/r".into());
+    }
+    let mut first = an_issue();
+    first["repo"] = "o/r".into();
+    refused(&app, "create_issue", first).await;
+    let idea = h.ideas().await[0].id.clone();
+    let elsewhere = PromoteIdeaRequest {
+        project: ProjectId("p".into()),
+        repo: Some(RepoRef {
+            owner: "o".into(),
+            name: "r2".into(),
+        }),
+        content: None,
+    };
+    h.github.state().refused = true;
+    let path = format!("/v2/ideas/{}/issue", idea.0);
+    assert!(!h.post(&path, &elsewhere).await.status().is_success());
+    {
+        let mut github = h.github.state();
+        github.fail_create = false;
+        github.refused = false;
+        let sent = github.calls.iter().find(|c| c[1] == "repos/o/r/issues");
+        let body = sent.unwrap().iter().find_map(|a| a.strip_prefix("body="));
+        let body = body.unwrap().to_string();
+        github.issues.push(body);
+    }
+    // 照合が、できた Issue を見つける。
+    assert_eq!(paused(&h), BotPhase::Paused);
+    resume_bot(&h);
+    let mut again = an_issue();
+    again["repo"] = "o/r2".into();
+    again["idea"] = idea.0.clone().into();
+    let reply = written(&app, "create_issue", again).await;
+    assert_eq!(reply["issue"]["number"], FIRST_NUMBER, "{reply}");
+    let target = h.ideas().await[0].target.clone().unwrap();
+    assert_eq!(target.repo.name, "r");
+}
+
+/// マージキューの設定がなくても、1時間ごとの処理が、あとから見つかった結果で保護を外す。
+#[tokio::test]
+async fn the_hourly_run_settles_the_ledger_without_a_merge_queue() {
+    let (h, app) = auto_harness().await;
+    {
+        let mut github = h.github.state();
+        github.fail_create = true;
+        github.created_anyway = true;
+        github.issues_in = Some("o/hidden".into());
+    }
+    refused(&app, "create_issue", an_issue()).await;
+    assert_eq!(paused(&h), BotPhase::Pausing);
+    cancel_bot_pause(&h);
+    assert!(!h.service.bot_status().unwrap().unresolved.is_empty());
+    h.github.state().issues_in = None;
+    h.clock.0.fetch_add(3600, Ordering::SeqCst);
+    h.service.bot_hourly().unwrap();
+    let status = h.service.bot_status().unwrap();
+    assert!(status.unresolved.is_empty(), "{status:?}");
+}

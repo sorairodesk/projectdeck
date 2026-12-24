@@ -127,7 +127,8 @@ fn ask_text(worktree: &Path, declared: &Declared) -> String {
         ""
     };
     let preview = if declared.hooks.preview.is_some() {
-        "preview は、プレビューを開いたときに動かし、だれも見なくなったら止めます。"
+        "preview は、プレビューを開いたときに動かし、だれも見なくなったら止めます。\
+         作業の bot も、自分でこれを始め、画面を開いて押します（ボタンの先が本物の外のサービスなら、本当に送られます）。"
     } else {
         ""
     };

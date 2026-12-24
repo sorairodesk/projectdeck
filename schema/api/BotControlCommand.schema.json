@@ -102,11 +102,11 @@
     },
     "confirm": {
       "default": false,
-      "description": "操作ごとの明示確認。`resume`＝外部作業・引き渡しがない確認（`none` の再開）、`cancel_pause`＝\n引き渡しは開始していない確認、`release_handoff`＝終了・今後書込みなしの確認。",
+      "description": "操作ごとの明示確認。`resume`＝外部作業・引き渡しがない確認（`none` の再開）、`cancel_pause`＝\n引き渡しは開始していない確認、`release_handoff`＝終了・今後書込みなしの確認、`resolve_handoff`＝見た状態のまま閉じる確認。",
       "type": "boolean"
     },
     "evidence_ref": {
-      "description": "証跡の参照・理由（`resolve_local_hold`・`retire_local_hold`・`release_handoff`）。",
+      "description": "証跡の参照・理由（`resolve_local_hold`・`retire_local_hold`・`release_handoff`）。`resolve_handoff`＝何を確かめて閉じるか。",
       "type": [
         "string",
         "null"

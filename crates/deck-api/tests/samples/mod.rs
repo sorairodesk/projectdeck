@@ -658,6 +658,8 @@ fn pr_review_held() -> PrReview {
         head_sha: "7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a".into(),
         state: PrReviewState::Held,
         review: Some("目的どおりの小さな変更で、テストもある。".into()),
+        // Swift には書き出さない欄なので、実機の試験と共有する例には入れない。
+        basis: None,
         judgment: Some("本文に #134 のあとで入れるとあり、#134 がまだ merge されていない。".into()),
         entry: None,
         message: Some("bot が今は入れないと判断した。少しして判断し直す".into()),
@@ -685,6 +687,7 @@ fn pr_review_enqueued() -> PrReview {
         head_sha: "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b".into(),
         state: PrReviewState::Enqueued,
         review: Some("問題は見当たらない。".into()),
+        basis: None,
         judgment: Some("今入れてよい。".into()),
         entry: Some(MergeQueueEntryId("mq6930f1a0-1f2e3d4c5b6a7980".into())),
         message: Some("キューに入れた".into()),

@@ -465,3 +465,162 @@ fn a_turn_without_a_result_closes_its_open_calls_when_the_next_turn_starts() {
         "{spans:?}"
     );
 }
+
+/// 応答の始まりと終わりの `stream_event`。`usage` は `message_delta` の値。
+fn message_start(id: &str) -> Value {
+    json!({
+        "type": "stream_event", "parent_tool_use_id": null,
+        "event": { "type": "message_start", "message": {
+            "id": id, "model": "claude-opus-5-5", "role": "assistant", "content": [],
+            "usage": {
+                "input_tokens": 10, "cache_creation_input_tokens": 5,
+                "cache_read_input_tokens": 100, "output_tokens": 3,
+            },
+        }},
+    })
+}
+
+fn message_delta(usage: Value) -> Value {
+    json!({
+        "type": "stream_event", "parent_tool_use_id": null,
+        "event": {
+            "type": "message_delta", "delta": { "stop_reason": "tool_use" }, "usage": usage,
+        },
+    })
+}
+
+fn llm_outputs(spans: &[TraceSpan]) -> Vec<(String, u32)> {
+    let mut ids: Vec<&str> = Vec::new();
+    for span in spans.iter().filter(|s| s.kind == SpanKind::Llm) {
+        if !ids.contains(&span.span_id.as_str()) {
+            ids.push(&span.span_id);
+        }
+    }
+    ids.into_iter()
+        .map(|id| {
+            (
+                id.to_string(),
+                last(spans, id).tokens.as_ref().unwrap().output,
+            )
+        })
+        .collect()
+}
+
+/// 行の順は、本物の CLI（2.1.358）が偽の API に対して出したもの（#825）。`assistant` の行の出力は始まりの
+/// 値（3）で、終わりの値は `message_delta` にだけ来る。ツールは `message_delta` より前に動き始める。
+#[test]
+fn main_calls_record_the_final_tokens_and_add_up_to_the_result() {
+    let mut machine = machine();
+    let mut spans = machine
+        .send("調べて", &[], TurnId("turn-1".into()), at(0))
+        .unwrap()
+        .1
+        .spans;
+    let mut result = result_line();
+    result["usage"]["output_tokens"] = json!(505);
+    for (ms, line) in [
+        (900, message_start("msg_1")),
+        (
+            1_000,
+            assistant("msg_1", None, tool_use("toolu_task", "Agent"), 3),
+        ),
+        (
+            1_100,
+            message_delta(json!({
+                "input_tokens": 10, "cache_creation_input_tokens": 5,
+                "cache_read_input_tokens": 100, "output_tokens": 101,
+            })),
+        ),
+        (
+            2_000,
+            assistant("msg_S", Some("toolu_task"), tool_use("toolu_b", "Bash"), 3),
+        ),
+        (2_500, tool_result("toolu_b", Some("toolu_task"), false)),
+        (3_000, tool_result("toolu_task", None, false)),
+        (3_100, message_start("msg_2")),
+        (
+            4_000,
+            assistant("msg_2", None, json!([{ "type": "text", "text": "済" }]), 3),
+        ),
+        // 出力だけの `message_delta` では、入力は始まりの値のまま。
+        (4_200, message_delta(json!({ "output_tokens": 404 }))),
+        (4_300, result),
+    ] {
+        spans.extend(feed(&mut machine, ms, line));
+    }
+    assert_eq!(
+        llm_outputs(&spans),
+        [
+            ("llm:msg_1".to_string(), 101),
+            // サブエージェントには `stream_event` が出ないので、始まりの値のまま。
+            ("llm:msg_S".to_string(), 3),
+            ("llm:msg_2".to_string(), 404),
+        ]
+    );
+    let main: u32 = spans
+        .iter()
+        .filter(|s| s.kind == SpanKind::Llm && s.status == SpanStatus::Ok)
+        .filter(|s| s.parent_id.as_deref() == Some("turn-1"))
+        .map(|s| s.tokens.as_ref().unwrap().output)
+        .sum();
+    let turn = last(&spans, "turn-1").tokens.clone().unwrap();
+    assert_eq!(main, turn.output, "本体の合計が `result` と合う");
+
+    let second = last(&spans, "llm:msg_2");
+    let tokens = second.tokens.as_ref().unwrap();
+    assert_eq!((tokens.input, tokens.cache_read), (15, 100));
+    assert_eq!(second.duration_ms, Some(1_200), "終わりは message_delta");
+    assert_eq!(second.name, "claude-opus-5-5");
+    // 途中の更新は出さない（始まりと終わりの2回だけ）。
+    assert_eq!(spans.iter().filter(|s| s.span_id == "llm:msg_2").count(), 2);
+}
+
+#[test]
+fn late_lines_and_early_tool_results_do_not_bring_back_the_first_tokens() {
+    let mut machine = machine();
+    machine
+        .send("並べて読んで", &[], TurnId("turn-1".into()), at(0))
+        .unwrap();
+    let mut spans = Vec::new();
+    for (ms, line) in [
+        (900, message_start("msg_1")),
+        (
+            1_000,
+            assistant("msg_1", None, tool_use("toolu_1", "Read"), 3),
+        ),
+        // ツールの結果が `message_delta` より先に届く。閉じた呼び出しを直す。
+        (1_050, tool_result("toolu_1", None, false)),
+        (1_100, message_delta(json!({ "output_tokens": 70 }))),
+        // 同じ応答の行があとから届いても、始まりの値に戻さない。
+        (
+            1_200,
+            assistant("msg_1", None, tool_use("toolu_2", "Read"), 3),
+        ),
+    ] {
+        spans.extend(feed(&mut machine, ms, line));
+    }
+    assert_eq!(llm_outputs(&spans), [("llm:msg_1".to_string(), 70)]);
+    assert_eq!(last(&spans, "llm:msg_1").status, SpanStatus::Ok);
+
+    // 前の応答の終わりの値を、次の応答や、終わりの届かなかった応答に付けない。
+    let mut spans = Vec::new();
+    for (ms, line) in [
+        (2_000, message_start("msg_2")),
+        (
+            2_100,
+            assistant("msg_2", None, tool_use("toolu_3", "Read"), 3),
+        ),
+        (2_200, tool_result("toolu_3", None, false)),
+        (
+            3_000,
+            assistant("msg_3", None, json!([{ "type": "text", "text": "済" }]), 9),
+        ),
+        (3_100, result_line()),
+    ] {
+        spans.extend(feed(&mut machine, ms, line));
+    }
+    assert_eq!(
+        llm_outputs(&spans),
+        [("llm:msg_2".to_string(), 3), ("llm:msg_3".to_string(), 9)]
+    );
+}

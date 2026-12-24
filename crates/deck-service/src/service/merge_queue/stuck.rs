@@ -52,26 +52,30 @@ fn why(
     if pr.state != PrState::Open || not_ours(state, config, pr) {
         return None;
     }
+    // 利用者がカードから外した件は `Removed` で、レビューの記録は「入れた」のまま。自分で外したので知らせない。
+    let review = latest_review(state, config, pr)
+        .filter(|r| r.head_sha == pr.head_sha && r.state != PrReviewState::Closed);
+    let entered = review.is_some_and(|r| r.state == PrReviewState::Enqueued);
+    let last = last_entry(state, config, pr).map(|entry| entry.state);
+    if entered && last == Some(MergeQueueState::Removed) {
+        return None;
+    }
     if !config.auto_enqueue {
-        return held(pr).then(|| "自動でキューに入れない設定に変わった".into());
+        return held(pr)
+            .then(|| "自動でキューに入れない設定なのに、`merge:held` が残っている".into());
     }
     if let Err(why) = (queue.pr_gate)(state, &config.repo, pr) {
         return held(pr).then(|| format!("Deck が読まない PR になった（{why}）"));
     }
-    let review = latest_review(state, config, pr)
-        .filter(|r| r.head_sha == pr.head_sha && r.state != PrReviewState::Closed);
     const WAITS: &str = "レビューの順番を待っている";
     let Some(review) = review else {
         return Some(WAITS.into());
     };
     let message = || review.message.clone().unwrap_or("レビュー中".into());
-    // 利用者がカードから外した件は `Removed` になる。自分で外したので知らせない。
-    let fell_out =
-        || last_entry(state, config, pr).is_some_and(|e| e.state == MergeQueueState::Failed);
     match review.state {
         PrReviewState::Reviewing | PrReviewState::Judging => Some(message()),
         PrReviewState::Declined if super::reread::wanted(review, pr) => Some(WAITS.into()),
-        PrReviewState::Enqueued if held(pr) && fell_out() => {
+        PrReviewState::Enqueued if held(pr) => {
             Some("レビューは通ったが、キューから外れて `merge:held` が残っている".into())
         }
         _ => None,

@@ -183,7 +183,8 @@ impl Service {
             .push(deck_agent::autonomy_guide(autonomy));
         let (name, value) = deck_agent::KEEP_CWD_ENV;
         spec.env.push((name.into(), value.into()));
-        spec.autonomy = Some(autonomy.clone());
+        let tools = self.screen_tools_of(spec);
+        spec.autonomy = Some(autonomy.clone().with_deck_tools(tools));
         Ok(())
     }
 }

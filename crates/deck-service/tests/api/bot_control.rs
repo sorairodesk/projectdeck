@@ -494,7 +494,24 @@ async fn http_passes_the_authenticated_principal_so_an_operator_is_not_the_owner
         ..command(BotOperation::IssueGrant, "g2", revision)
     };
     let issue_delegation = command(BotOperation::IssueReadDelegation, "d1", revision);
-    for denied in [cancel, issue_approval, issue_grant, issue_delegation] {
+    let look = BotControlCommand {
+        operation_id: Some("op".into()),
+        ..command(BotOperation::ResolveHandoff, "h1", revision)
+    };
+    let close = BotControlCommand {
+        confirm: true,
+        evidence_ref: Some("見た".into()),
+        request_id: "h2".into(),
+        ..look.clone()
+    };
+    for denied in [
+        cancel,
+        issue_approval,
+        issue_grant,
+        issue_delegation,
+        look,
+        close,
+    ] {
         error(post_as(&h, &denied, false).await, ApiErrorKind::Forbidden).await;
     }
     // 回収（強制終了）は、所有者が運用者へ force_terminate の grant を発行していない限り通らない。

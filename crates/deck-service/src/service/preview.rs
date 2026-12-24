@@ -155,15 +155,42 @@ impl Service {
     /// Track のプレビューを始める（[`PREVIEW_START_PATH`]）。ポートが開くのは待たない（前のものがまだ
     /// 止まりきっていなければ、それが止まるまでの数秒だけ待つ）。
     pub fn start_track_preview(&self, track: &TrackId) -> Result<TrackPreview, ApiError> {
-        let mut started = lock(&self.previews.started);
+        let mut started = self.preview_starts()?;
+        let dir = self.preview_dirs(track)?.start;
+        self.start_preview_in(&mut started, &dir)?;
+        lock(&self.previews.last).insert(track.clone(), dir);
+        Ok(self.shown(track, &self.preview_dirs(track)?))
+    }
+
+    /// `worktree`（実体のパス）のプレビューを始める。bot が自分の作業の画面を開くときに使う（#1225）。Track の
+    /// ほかの作業のものは選ばない。もう動いていれば今のものを返す。
+    pub(super) fn start_worktree_preview(
+        &self,
+        worktree: &Path,
+    ) -> Result<preview::Status, ApiError> {
+        let mut started = self.preview_starts()?;
+        self.start_preview_in(&mut started, worktree)
+    }
+
+    /// 始めてよいときの鍵。始め終わるまで持つ。
+    fn preview_starts(&self) -> Result<MutexGuard<'_, BTreeSet<PathBuf>>, ApiError> {
+        let started = lock(&self.previews.started);
         // 止めるほう（`stop_previews`）は印を立ててから鍵を取るので、ここを抜けたものは必ず止められる。
         if self.stopping.load(Ordering::SeqCst) || self.draining() {
             return Err(conflict(
                 "Deck の版の切り替えか停止の途中なので、プレビューは始めない。終わってからやり直す",
             ));
         }
-        let dir = self.preview_dirs(track)?.start;
-        match preview::readiness(&dir) {
+        Ok(started)
+    }
+
+    /// 承認を確かめて始め、Deck を止めるときに止めるものとして覚える。
+    fn start_preview_in(
+        &self,
+        started: &mut BTreeSet<PathBuf>,
+        dir: &Path,
+    ) -> Result<preview::Status, ApiError> {
+        match preview::readiness(dir) {
             Readiness::Approved => {}
             Readiness::Missing => {
                 return Err(conflict(
@@ -179,11 +206,11 @@ impl Service {
                 ));
             }
         }
-        self.start_preview(&dir)
+        let status = self
+            .start_preview(dir)
             .map_err(|error| conflict(crate::redact::redacted(&error)))?;
-        started.insert(dir.clone());
-        lock(&self.previews.last).insert(track.clone(), dir);
-        Ok(self.shown(track, &self.preview_dirs(track)?))
+        started.insert(dir.to_path_buf());
+        Ok(status)
     }
 
     /// Track のプレビューを止める（[`PREVIEW_STOP_PATH`]）。終わるまで待つ。
@@ -205,22 +232,33 @@ impl Service {
     /// Track のプレビューの出力の最後（[`PREVIEW_LOG_PATH`]）。
     pub fn track_preview_log(&self, track: &TrackId) -> Result<TrackPreviewLog, ApiError> {
         let dir = self.preview_dirs(track)?.view;
-        let tail = match preview::log_file(&dir, self.mcp_calls.data_dir()) {
-            Some(file) => read_tail(&file, LOG_READ_BYTES).map_err(|error| {
-                eprintln!("deck-service: {} を読めない: {error}", file.display());
-                internal("プレビューの出力を読めない")
-            })?,
-            None => None,
-        };
-        let (text, truncated) = tail.map_or_else(Default::default, |(text, cut)| {
-            let (text, dropped) = shown_log(&text, cut, PREVIEW_LOG_MAX_BYTES);
-            (text, cut || dropped)
-        });
+        let (text, truncated) =
+            self.preview_output(&dir, PREVIEW_LOG_MAX_BYTES)
+                .map_err(|error| {
+                    eprintln!("deck-service: プレビューの出力を読めない: {error}");
+                    internal("プレビューの出力を読めない")
+                })?;
         Ok(TrackPreviewLog {
             track: track.clone(),
             text,
             truncated,
         })
+    }
+
+    /// `worktree` のプレビューの出力の、伏せ終えた最後の `max` バイトまでと、前を省いたか。
+    pub(super) fn preview_output(
+        &self,
+        worktree: &Path,
+        max: usize,
+    ) -> std::io::Result<(String, bool)> {
+        let tail = match preview::log_file(worktree, self.mcp_calls.data_dir()) {
+            Some(file) => read_tail(&file, LOG_READ_BYTES)?,
+            None => None,
+        };
+        Ok(tail.map_or_else(Default::default, |(text, cut)| {
+            let (text, dropped) = shown_log(&text, cut, max);
+            (text, cut || dropped)
+        }))
     }
 
     /// このサービスが始めたプレビューをすべて止める（[`Service::shutdown`]）。1つずつ待つと長くなるので、

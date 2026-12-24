@@ -1216,6 +1216,29 @@ fn other_tools() {
     assert!(matches!(blocked("/etc"), Verdict::Ask(_)));
 }
 
+/// Deck が渡した道具は、名前がそっくり同じときだけ聞かない。
+#[test]
+fn only_the_given_deck_tools_run_without_asking() {
+    let own = "mcp__deck_screen_0a1b2c__screen_open";
+    let given = autonomy().with_deck_tools([own.to_owned()]);
+    let judge = |tool: &str| given.judge(tool, &json!({ "path": "/" }), None, Some(&tree()));
+    assert_eq!(judge(own), Verdict::Read);
+    for other in [
+        "mcp__deck_screen__screen_open",
+        "mcp__deck_screen_0a1b2c__screen_look",
+        "mcp__deck_screen_0a1b2d__screen_open",
+        "mcp__deck_screen_0a1b2c__screen_open2",
+        "screen_open",
+    ] {
+        assert!(matches!(judge(other), Verdict::Ask(_)), "{other}");
+    }
+    let verdict = given.judge(own, &json!({}), None, None);
+    assert!(
+        matches!(verdict, Verdict::Ask(_)),
+        "作業フォルダが分からない"
+    );
+}
+
 /// 作業フォルダを実際に置いて、リンク・今のブランチ・`.env`・別の git を確かめる。
 #[test]
 fn real_places_and_branches_are_checked() {
