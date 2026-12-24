@@ -623,13 +623,15 @@ fn leftovers_of_a_gone_deck_are_removed_at_the_start() {
     for file in [&gone, &living] {
         fs::write(file, "{}").unwrap();
     }
+    let folder = home.path().join(BROWSERS).join(gone.file_name().unwrap());
+    fs::create_dir_all(&folder).unwrap();
     fs::write(home.path().join(SCREEN_FILE), r#"{"chrome": "/c"}"#).unwrap();
     let service = plain_service(home.path());
     assert_eq!(
         service.enable_screen(home.path(), "http://127.0.0.1:1"),
         Ok(true)
     );
-    assert!(!gone.exists() && living.exists());
+    assert!(!gone.exists() && living.exists() && !folder.exists());
     assert!(
         service
             .enable_screen(home.path(), "http://127.0.0.1:1")
@@ -638,13 +640,14 @@ fn leftovers_of_a_gone_deck_are_removed_at_the_start() {
 
     // 設定を消して起こしたときも消す。
     fs::write(&gone, "{}").unwrap();
+    fs::create_dir(&folder).unwrap();
     fs::remove_file(home.path().join(SCREEN_FILE)).unwrap();
     let service = plain_service(home.path());
     assert_eq!(
         service.enable_screen(home.path(), "http://127.0.0.1:1"),
         Ok(false)
     );
-    assert!(!gone.exists() && living.exists());
+    assert!(!gone.exists() && living.exists() && !folder.exists());
 }
 
 /// 返事をしない Chrome を確かめている途中でも、Deck はすぐ止まる。
@@ -739,19 +742,26 @@ fn a_session_works_on_its_own_screen() {
 /// 組み立ての様子と画面のファイルが、開いたときと同じ写真だけを残す。
 #[test]
 fn a_photo_must_show_the_screen_of_now() {
-    let at = |build: Option<(&str, &str)>, files: &str| Opened {
-        build: build.map(|(id, state)| {
+    let at = |build: Option<(&str, &str)>, files: &str| Seen {
+        build: Ok(build.map(|(id, state)| {
             serde_json::from_value(json!({"deck_build": 1, "id": id, "state": state})).unwrap()
-        }),
+        })),
         stamp: Ok(Stamp {
             head: None,
             files: Some(files.into()),
         }),
     };
-    let same = |before: Opened, now: Opened| same_screen(Some(&before), now).map(|_| ());
+    let same = |before: Seen, now: Seen| {
+        same_screen(Some(&(before, 1)), (now, 1)).map(|stamp| stamp.files)
+    };
     let ready = |id| Some((id, "ready"));
-    assert_eq!(same(at(None, "f"), at(None, "f")), Ok(()));
-    assert_eq!(same(at(ready("1"), "f"), at(ready("1"), "f")), Ok(()));
+    let shown = Ok(Some("f".to_owned()));
+    assert_eq!(same(at(None, "f"), at(None, "f")), shown);
+    assert_eq!(same(at(ready("1"), "f"), at(ready("1"), "f")), shown);
+    let silent = || Seen {
+        build: Err(Silent),
+        ..at(None, "f")
+    };
     let refused = [
         // 開く → 変える（組み立ての前・途中・済んだあと）。
         (at(None, "f"), at(None, "g")),
@@ -764,7 +774,7 @@ fn a_photo_must_show_the_screen_of_now() {
         (at(Some(("1", "stale")), "g"), at(ready("2"), "g")),
         (at(Some(("1", "building")), "g"), at(ready("2"), "g")),
         (at(Some(("1", "building")), "g"), at(ready("1"), "g")),
-        // 失敗と、聞けなくなったとき。
+        // 失敗と、聞けなかったとき。名前を付けないアプリ。
         (
             at(Some(("1", "failed")), "g"),
             at(Some(("1", "failed")), "g"),
@@ -772,17 +782,23 @@ fn a_photo_must_show_the_screen_of_now() {
         (at(ready("1"), "f"), at(Some(("1", "failed")), "f")),
         (at(ready("1"), "f"), at(None, "f")),
         (at(None, "f"), at(ready("1"), "f")),
+        (silent(), silent()),
+        (silent(), at(None, "f")),
+        (at(None, "f"), silent()),
+        (at(ready(""), "f"), at(ready(""), "f")),
     ];
     for (n, (before, now)) in refused.into_iter().enumerate() {
         assert!(same(before, now).is_err(), "{n}");
     }
-    let unread = Opened {
-        build: None,
+    let unread = Seen {
         stamp: Err("読めない".into()),
+        ..at(None, "f")
     };
     let error = same(unread, at(None, "f")).unwrap_err();
     assert!(error.contains("読めない") && error.contains("開き直して"));
-    assert!(same_screen(None, at(None, "f")).is_err());
+    // 開けていない・自分で読み直された。
+    assert!(same_screen(None, (at(None, "f"), 1)).is_err());
+    assert!(same_screen(Some(&(at(None, "f"), 1)), (at(None, "f"), 2)).is_err());
 }
 
 /// 写真を Track に残す。開いたあとに画面のファイルを変えたら、開き直すまで残さない。
@@ -829,6 +845,37 @@ fn photos_are_kept_for_the_track() {
     deck.call(&token, "screen_open", phone).unwrap();
     assert!(keep().unwrap().contains("Deck に残した"));
     assert_eq!((kept("-phone.png"), kept("-pc.png")), (1, 1));
+
+    // 画面の中のリンクで別の文書へ移ったときは、押す直前の様子が新しい画面のもの。
+    let press = |list: &str| {
+        let line = list.lines().find(|line| line.contains("\"次\"")).unwrap();
+        let at = &line[line.rfind('[').unwrap() + 1..line.len() - 1];
+        let press = json!({ "do": "click", "ref": at });
+        deck.call(&token, "screen_act", press).unwrap()
+    };
+    page(&path, "<p>一</p><a href='/?2'>次</a>");
+    let list = deck.open(&token).unwrap();
+    page(&path, "<p>二</p>");
+    assert!(press(&list).contains("二"));
+    page(&path, "<p>一</p><a href='/?2'>次</a>");
+    let error = keep().unwrap_err();
+    assert!(error.contains("変わっている"), "{error}");
+    let list = deck.open(&token).unwrap();
+    press(&list);
+    keep().unwrap();
+    // ページが自分で読み直したあとと、開けなかったあとは、開き直すまで残さない。
+    page(
+        &path,
+        "<script>setTimeout(() => location.reload(), 1500)</script>",
+    );
+    deck.open(&token).unwrap();
+    thread::sleep(Duration::from_secs(2));
+    let error = keep().unwrap_err();
+    assert!(error.contains("読み直された"), "{error}");
+    let odd = json!({ "path": "//x" });
+    deck.call(&token, "screen_open", odd).unwrap_err();
+    let error = keep().unwrap_err();
+    assert!(error.contains("画面を開けていない"), "{error}");
     deck.service.shutdown();
 }
 

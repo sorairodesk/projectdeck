@@ -111,6 +111,8 @@ struct Heard {
     waiting: HashMap<String, (String, String)>,
     /// 最後に通信か読み込みがあった時刻。
     active: Instant,
+    /// いちばん上の枠の文書が替わった回数（読み直しも数える）。
+    documents: u64,
 }
 
 /// 覚えておく、要求の宛先と、返事を待っている要求の数。
@@ -220,6 +222,7 @@ impl Heard {
                 self.active = Instant::now();
                 let (frame, loader) = (&params["frame"]["id"], &params["frame"]["loaderId"]);
                 let top = params["frame"]["parentId"].is_null();
+                self.documents += u64::from(top);
                 self.waiting
                     .retain(|_, (of, by)| *loader == **by || !top && *frame != **of);
             }
@@ -315,6 +318,7 @@ impl Page {
             asked: BTreeSet::new(),
             waiting: HashMap::new(),
             active: Instant::now(),
+            documents: 0,
         }));
         let mark = crate::new_trace_secret().map_err(|error| format!("乱数を作れない: {error}"))?;
         let mark = mark.iter().take(8).map(|b| format!("{b:02x}")).collect();
@@ -371,6 +375,11 @@ impl Page {
         page.call("Network.setCacheDisabled", json!({"cacheDisabled": true}))?;
         page.call("Network.setBypassServiceWorker", json!({"bypass": true}))?;
         Ok(page)
+    }
+
+    /// 文書が替わった回数。ページの中の移動（`#` など）では増えない。
+    pub fn documents(&self) -> u64 {
+        lock(&self.heard).documents
     }
 
     /// 次からの操作を、`limit` までに終わらせる。

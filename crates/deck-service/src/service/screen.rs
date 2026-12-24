@@ -30,7 +30,7 @@ use super::restart_permission::bot_origin_ids;
 use super::tracks::track_session_ids;
 use super::{Ordering, Service, is_ended, lock};
 use crate::screen::browser::{Nest, owner_is_gone, remove_leftovers};
-use crate::screen::build::{self, Build, BuildState};
+use crate::screen::build::{self, Build, BuildState, Silent};
 use crate::screen::page::{Act, Photo, Stopper, Width};
 use crate::screen::{Checked, Screen, Settings};
 use crate::workspace::preview::{self, State as Server};
@@ -82,7 +82,7 @@ const TICK: Duration = Duration::from_secs(1);
 /// 起動に使われなかった合言葉を消すまでの時間。
 const UNUSED_MAX: Duration = Duration::from_secs(10 * 60);
 /// 写真を残すために、画面のファイルを読むのにかけてよい時間。
-const STAMP_MAX: Duration = Duration::from_secs(10);
+const STAMP_MAX: Duration = Duration::from_secs(5);
 /// 返事に添える、dev server の出力の長さ（バイト）。
 const OUTPUT_MAX: usize = 2_000;
 
@@ -177,15 +177,15 @@ struct Open {
     permit: Permit,
     watched: Watched,
     used: Instant,
-    /// 今の画面を開いたときの様子。
-    opened: Option<Opened>,
+    /// 今の画面を開く直前の様子と、そのあとの文書の番号（[`Page::documents`]）。
+    opened: Option<(Seen, u64)>,
 }
 
-/// 画面を開いたときの様子。写真を残すとき、今の画面のファイルのものかを見る。
-struct Opened {
-    /// 組み立てが要らないアプリでは `None`。
-    build: Option<Build>,
+/// 画面のファイルと組み立ての、ある時の様子。写真を残すとき、開いたときと同じかを見る。
+struct Seen {
     stamp: Result<Stamp, String>,
+    /// 組み立ての様子を返さないアプリでは `None`。
+    build: Result<Option<Build>, Silent>,
 }
 
 /// これから起こすセッションに渡すもの（[`Service::screen_offer`]）。
@@ -800,13 +800,23 @@ impl Service {
                 Ask::Open { path, width } => {
                     // 開く前に読む。あとで変わっていれば、開いた画面のものではない。
                     open.opened = None;
-                    let opened = self.screen_opened(&caller, open.watched.port, until);
+                    let seen = self.screen_seen(&caller, open.watched.port, until);
                     let text = screen.page().open(path, *width)?;
-                    open.opened = Some(opened);
+                    open.opened = Some((seen, screen.page().documents()));
                     Ok(ScreenReply::Text(text))
                 }
                 Ask::Look { under } => screen.page().look(under.as_deref()).map(ScreenReply::Text),
-                Ask::Act(act) => screen.page().act(act).map(ScreenReply::Text),
+                Ask::Act(act) => {
+                    // 押すと別の文書へ移ることがある。そのときは、押す直前の様子が、新しい画面のもの。
+                    let seen = self.screen_seen(&caller, open.watched.port, until);
+                    let before = screen.page().documents();
+                    let done = screen.page().act(act);
+                    let after = screen.page().documents();
+                    if after != before {
+                        open.opened = Some((seen, after));
+                    }
+                    done.map(ScreenReply::Text)
+                }
                 Ask::Photo { keep } => {
                     let photo = screen.page().photo()?;
                     let mut text = format!(
@@ -817,9 +827,17 @@ impl Service {
                         }
                     );
                     if *keep {
-                        let port = open.watched.port;
-                        self.keep_photo(&caller, port, open.opened.as_ref(), &photo, until)?;
+                        let documents = screen.page().documents();
+                        let now = self.screen_seen(&caller, open.watched.port, until);
+                        let known = self
+                            .keep_photo(&caller, &photo, open.opened.as_ref(), (now, documents))
+                            .map_err(|why| format!("写真を残さなかった。{why}"))?;
                         text.push_str("。この写真を Deck に残した");
+                        if !known {
+                            text.push_str(
+                                "（画面のファイルを決めていない企画なので、今のソースのものかは確かめていない）",
+                            );
+                        }
                     }
                     Ok(ScreenReply::Photo {
                         png: photo.png,
@@ -846,14 +864,14 @@ impl Service {
 
     /// 今の画面のファイルと、組み立ての様子。ファイルを先に読む（読んだあとで変わったら、組み立ての様子が
     /// 「古い」になる）。
-    fn screen_opened(&self, caller: &Caller, port: u16, until: Instant) -> Opened {
+    fn screen_seen(&self, caller: &Caller, port: u16, until: Instant) -> Seen {
         let until = until.min(Instant::now() + STAMP_MAX);
         let stamp = self
             .screen_track(&caller.session)
             .and_then(|(_, patterns)| photos::stamp(&caller.worktree, &patterns, until));
-        Opened {
-            build: build::ask(port),
+        Seen {
             stamp,
+            build: build::ask(port),
         }
     }
 
@@ -874,18 +892,18 @@ impl Service {
         Ok((track.id.clone(), patterns.cloned().unwrap_or_default()))
     }
 
-    /// 撮った写真を Track に残す。開いたあとに画面のファイルか組み立てが変わっていれば、残さない。
+    /// 撮った写真を Track に残す。`opened` は開いたとき、`now` は撮ったあとの様子で、画面のファイルか組み立てか
+    /// 文書が替わっていれば残さない。画面のファイルを決めてあって、確かめられたかを返す。
     fn keep_photo(
         &self,
         caller: &Caller,
-        port: u16,
-        opened: Option<&Opened>,
         photo: &Photo,
-        until: Instant,
-    ) -> Result<(), String> {
+        opened: Option<&(Seen, u64)>,
+        now: (Seen, u64),
+    ) -> Result<bool, String> {
         let (track, _) = self.screen_track(&caller.session)?;
-        let now = self.screen_opened(caller, port, until);
-        let stamp = same_screen(opened, now).map_err(|why| format!("写真を残さなかった。{why}"))?;
+        let stamp = same_screen(opened, now)?;
+        let known = stamp.files.is_some();
         let note = Note {
             track,
             session: caller.session.clone(),
@@ -897,8 +915,9 @@ impl Service {
         let _keeping = lock(&self.screens.keeping);
         photos::keep(&setup.photos, photo, &note).map_err(|error| {
             eprintln!("deck-service: 画面の写真を残せない: {error}");
-            "写真を Deck に残せない（書き込みに失敗した）".to_owned()
-        })
+            "Deck の置き場所に書けない".to_owned()
+        })?;
+        Ok(known)
     }
 
     /// 自分の worktree の dev server を始めて、ポートが開くのを待つ。返事の頭に付ける文を `head` に書く。
@@ -947,22 +966,22 @@ impl Service {
                     .saturating_sub(OPEN_NEEDS + OPEN_NEEDS),
             );
         let mut build = build::ask(status.port);
-        while let Some(now) = &build
+        while let Ok(Some(now)) = &build
             && matches!(now.state, BuildState::Stale | BuildState::Building)
             && Instant::now() < ready_by
         {
             std::thread::sleep(Duration::from_millis(500));
             build = build::ask(status.port);
         }
-        if let Some(build) = build {
-            head.push_str(match build.state {
-                BuildState::Ready => "組み立ては済んでいて、今のソースの画面。",
-                BuildState::Stale | BuildState::Building => {
-                    "まだ組み立て中で、これは直す前の画面。少しあとで screen_open で開き直す。"
-                }
-                BuildState::Failed => "組み立てに失敗していて、これは直す前の画面。",
-            });
-        }
+        head.push_str(match build.map(|build| build.map(|build| build.state)) {
+            Ok(None) => "",
+            Ok(Some(BuildState::Ready)) => "組み立ては済んでいて、今のソースの画面。",
+            Ok(Some(BuildState::Stale | BuildState::Building)) => {
+                "まだ組み立て中で、これは直す前の画面。少しあとで screen_open で開き直す。"
+            }
+            Ok(Some(BuildState::Failed)) => "組み立てに失敗していて、これは直す前の画面。",
+            Err(Silent) => "組み立ての様子を聞けなかったので、直す前の画面かもしれない。",
+        });
         head.push('\n');
         Ok(status.port)
     }
@@ -1100,26 +1119,36 @@ impl Service {
     }
 }
 
-/// 開いた画面が、`now` の画面のファイルを組み立てたものなら、その印を返す。
-fn same_screen(opened: Option<&Opened>, now: Opened) -> Result<Stamp, String> {
+/// 開いた画面が、`now` の画面のファイルを組み立てたものなら、その印を返す。数は文書の番号。
+fn same_screen(opened: Option<&(Seen, u64)>, now: (Seen, u64)) -> Result<Stamp, String> {
     const AGAIN: &str = "screen_open で開き直してから撮る";
-    let opened = opened.ok_or_else(|| format!("画面を開けていない。{AGAIN}"))?;
-    let changed = || format!("開いたあとに画面のファイルが変わっている。{AGAIN}");
+    let (now, documents) = now;
+    let (opened, shown) = opened.ok_or_else(|| format!("画面を開けていない。{AGAIN}"))?;
+    if *shown != documents {
+        return Err(format!("画面が自分で読み直された。{AGAIN}"));
+    }
     let before = opened.stamp.clone();
     let before = before.map_err(|why| format!("{why}。{AGAIN}"))?;
     let after = now.stamp?;
+    let changed = || format!("開いたあとに画面のファイルが変わっている。{AGAIN}");
     if before.files != after.files {
         return Err(changed());
     }
     match (&opened.build, &now.build) {
-        (None, None) => {}
-        (Some(build), _) if build.state != BuildState::Ready => {
+        (Ok(None), Ok(None)) => {}
+        (Err(Silent), _) | (_, Err(Silent)) => {
+            return Err(format!(
+                "組み立てが済んでいるかを dev server に聞けなかった。少し待って、{AGAIN}"
+            ));
+        }
+        (Ok(Some(build)), _) if build.state != BuildState::Ready => {
             return Err(format!("開いたのは、組み立てが済む前の画面だった。{AGAIN}"));
         }
-        (_, Some(build)) if build.state == BuildState::Failed => {
+        (_, Ok(Some(build))) if build.state == BuildState::Failed => {
             return Err(format!("組み立てに失敗している。直して、{AGAIN}"));
         }
-        (Some(before), Some(now)) if now.state == BuildState::Ready && before.id == now.id => {}
+        (Ok(Some(before)), Ok(Some(now)))
+            if now.state == BuildState::Ready && before.id == now.id && !now.id.is_empty() => {}
         _ => return Err(changed()),
     }
     Ok(after)

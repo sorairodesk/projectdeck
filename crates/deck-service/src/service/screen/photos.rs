@@ -4,11 +4,14 @@
 //!   （`<時刻>-<幅>.json`）の組。Track ごと・幅ごとに新しい [`KEPT`] 枚だけを残し、[`OLD`] より前から増えて
 //!   いない Track の分は消す。
 //! - 印は、画面のファイル（`screen.json` の `files`）の道のりと中身から作る。HEAD や差分では比べない（撮ったあとに
-//!   コミットするだけで変わってしまう）。
+//!   コミットするだけで変わってしまう）。symlink は先の名前だけを見る。submodule や入れ子のリポジトリの中身と、
+//!   git が無視しているファイルは見ない。
 //! - 写真の中の文字は伏せられない。外へは出さず、Deck の中だけで見せる。
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -17,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::screen::page::{Photo, Width};
-use crate::worktree_diff::{self, Prepared, ReadError};
+use crate::worktree_diff::{self, Opened, Prepared, ReadError};
 
 /// 幅ごとに残す枚数。
 const KEPT: usize = 5;
@@ -76,22 +79,33 @@ pub(super) fn stamp(worktree: &Path, patterns: &[String], until: Instant) -> Res
         return Err(failed(ReadError::git(why)));
     }
     // マージの衝突の途中では、同じファイルが段ごとに並ぶ。
-    let names: std::collections::BTreeSet<&[u8]> = out
+    let names: BTreeSet<&str> = out
         .stdout
         .split(|byte| *byte == 0)
+        .filter_map(|name| std::str::from_utf8(name).ok())
         .filter(|name| !name.is_empty())
         .collect();
+    let mut seen = false;
     let mut hash = Sha256::new();
     let mut left = READ_MAX;
     for name in names {
-        // 消したもの・symlink・UTF-8 でない名前は、開けないことだけを入れる。
-        let file = std::str::from_utf8(name)
-            .ok()
-            .and_then(|name| root.open_file(name));
+        const SLOW: &str =
+            "画面のファイルを読むのに時間がかかりすぎる（screen.json の files を絞る）";
+        if Instant::now() >= until {
+            return Err(SLOW.into());
+        }
+        let file = root.look(name);
+        // 消したものは、`git add` するまで一覧に残る。した後と同じになるように飛ばす。
+        if matches!(file, Opened::Missing) {
+            continue;
+        }
+        seen = true;
         hash.update((name.len() as u64).to_le_bytes());
         hash.update(name);
-        let Some((mut file, _)) = file else {
+        let Opened::File(mut file, _) = file else {
+            let link = fs::read_link(worktree.join(name)).unwrap_or_default();
             hash.update([0]);
+            hash.update(Sha256::digest(link.as_os_str().as_bytes()));
             continue;
         };
         let mut inner = Sha256::new();
@@ -103,14 +117,20 @@ pub(super) fn stamp(worktree: &Path, patterns: &[String], until: Instant) -> Res
             if read == 0 {
                 break;
             }
+            if Instant::now() >= until {
+                return Err(SLOW.into());
+            }
             left = left
                 .checked_sub(read as u64)
-                .filter(|_| Instant::now() < until)
                 .ok_or("画面のファイルが大きすぎる（screen.json の files を絞る）")?;
             inner.update(&piece[..read]);
         }
         hash.update([1]);
         hash.update(inner.finalize());
+    }
+    // 形の書き間違いを、いつも「変わっていない」にしない。
+    if !seen {
+        return Err("画面のファイルが1つもない（screen.json の files の形を見直す）".into());
     }
     Ok(Stamp {
         head,
@@ -156,7 +176,7 @@ pub(super) fn keep(photos: &Path, photo: &Photo, note: &Note) -> io::Result<()> 
     // 様子のほうを後に書く。写真だけのものは、書いている途中で落ちた残りとして扱う。
     write(&dir, &format!("{name}.png"), &photo.png)?;
     write(&dir, &format!("{name}.json"), &serde_json::to_vec(note)?)?;
-    tidy(&dir);
+    tidy(&dir, note.taken_at.unix_secs());
     remove_old(photos, SystemTime::now());
     Ok(())
 }
@@ -169,8 +189,8 @@ fn write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// 幅ごとに新しい [`KEPT`] 枚と、その様子だけを残す。
-fn tidy(dir: &Path) {
+/// 幅ごとに新しい [`KEPT`] 枚と、その様子だけを残す。`now` は今書いたもの（時計が戻っていても消さない）。
+fn tidy(dir: &Path, now: i64) {
     let names: Vec<String> = fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -184,7 +204,7 @@ fn tidy(dir: &Path) {
             .iter()
             .filter_map(|name| name.strip_suffix(&end)?.parse().ok())
             .collect();
-        taken.sort_unstable_by(|a, b| b.cmp(a));
+        taken.sort_unstable_by_key(|at| (*at != now, std::cmp::Reverse(*at)));
         for at in taken.into_iter().take(KEPT) {
             stay.push(format!("{at}{end}"));
             stay.push(format!("{at}-{}.png", suffix(width)));
@@ -254,8 +274,22 @@ mod tests {
         assert!(of(&[]).head.is_some_and(|head| head.len() == 40));
         assert_eq!(of(&[]).files, None);
 
-        // 中身・新しいファイル・消すこと・名前を替えることでは変わり、戻せば戻る。
+        // 消す・名前を替えるのも、`git` に伝える前と後で同じ。
         let (a, b) = (root.join("web/src/a.ts"), root.join("web/src/b.ts"));
+        fs::write(&b, "b").unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "2"]);
+        fs::remove_file(&b).unwrap();
+        fs::rename(&a, root.join("web/src/c.ts")).unwrap();
+        let moved = web();
+        assert_ne!(moved, first);
+        git(root, &["add", "-A"]);
+        assert_eq!(web(), moved);
+        git(root, &["commit", "-qm", "3"]);
+        assert_eq!(web(), moved);
+        fs::rename(root.join("web/src/c.ts"), &a).unwrap();
+
+        // 中身・新しいファイル・消すこと・symlink の付け替えでは変わり、戻せば戻る。
         let mut seen = vec![first.clone()];
         let mut changed = || {
             let now = web();
@@ -271,10 +305,24 @@ mod tests {
         fs::remove_file(&b).unwrap();
         fs::write(root.join("web/a.ts"), "1").unwrap();
         changed();
-        fs::remove_file(root.join("web/a.ts")).unwrap();
+        for to in ["one", "two"] {
+            let _ = fs::remove_file(&b);
+            std::os::unix::fs::symlink(to, &b).unwrap();
+            changed();
+        }
+        fs::remove_file(&b).unwrap();
         fs::write(&a, "1").unwrap();
+        assert_ne!(web(), first);
+        assert_ne!(of(&["web/*.ts"]).files, of(&["web/**"]).files);
+        fs::remove_file(root.join("web/a.ts")).unwrap();
         assert_eq!(web(), first);
-        assert_ne!(of(&["web/*.ts"]).files, Some(first));
+
+        // 何にも合わない形は、黙って「変わっていない」にしない。
+        let until = Instant::now() + Duration::from_secs(20);
+        let error = stamp(root, &["wbe/**".into()], until).unwrap_err();
+        assert!(error.contains("1つもない"), "{error}");
+        let error = stamp(root, &["web/**".into()], Instant::now()).unwrap_err();
+        assert!(error.contains("画面のファイルを読"), "{error}");
     }
 
     /// 幅ごとに新しいものだけが残り、書きかけの残りと、長く増えていない Track の分は消える。
@@ -308,7 +356,7 @@ mod tests {
         take("../t", 1, Width::Phone);
         let left = folder(&photos, &TrackId("../t".into())).join("5-pc.png");
         fs::write(&left, "").unwrap();
-        for at in [98, 99, 100, 101, 102, 103, 97] {
+        for at in [97, 98, 99, 100, 101, 102, 103] {
             take("../t", at, Width::Pc);
         }
         let mut want = vec!["1-phone.json".to_owned(), "1-phone.png".to_owned()];
@@ -319,11 +367,19 @@ mod tests {
         want.sort();
         assert_eq!(names("../t"), want);
 
+        // 時計が戻っていても、今残したものは消さない。
+        take("../t", 50, Width::Pc);
+        assert!(names("../t").contains(&"50-pc.png".to_owned()));
+        assert_eq!(names("../t").len(), want.len());
+
         take("other", 1, Width::Pc);
         assert_eq!(fs::read_dir(&photos).unwrap().count(), 2);
         remove_old(&photos, SystemTime::now() + OLD / 2);
         assert_eq!(fs::read_dir(&photos).unwrap().count(), 2);
-        remove_old(&photos, SystemTime::now() + OLD * 2);
-        assert_eq!(fs::read_dir(&photos).unwrap().count(), 0);
+        let old = fs::File::open(folder(&photos, &TrackId("../t".into()))).unwrap();
+        old.set_modified(SystemTime::now() - OLD * 2).unwrap();
+        take("other", 2, Width::Pc);
+        assert_eq!(fs::read_dir(&photos).unwrap().count(), 1);
+        assert_eq!(names("other").len(), 4);
     }
 }

@@ -34,8 +34,12 @@ pub enum BuildState {
     Failed,
 }
 
-/// `port` の dev server に聞く。返さないアプリでは `None`。
-pub fn ask(port: u16) -> Option<Build> {
+/// つながらないか、返事が終わらなかった。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Silent;
+
+/// `port` の dev server に聞く。この道のりを持たないアプリでは `None`。
+pub fn ask(port: u16) -> Result<Option<Build>, Silent> {
     let until = Instant::now() + ASK_WAIT;
     let mut stream = [
         IpAddr::from(Ipv4Addr::LOCALHOST),
@@ -44,32 +48,56 @@ pub fn ask(port: u16) -> Option<Build> {
     .into_iter()
     .find_map(|ip| {
         TcpStream::connect_timeout(&SocketAddr::new(ip, port), Duration::from_millis(500)).ok()
-    })?;
-    stream.set_write_timeout(Some(ASK_WAIT)).ok()?;
+    })
+    .ok_or(Silent)?;
+    stream
+        .set_write_timeout(Some(ASK_WAIT))
+        .map_err(|_| Silent)?;
     // 1.0 で聞くと、本文が区切り（chunked）なしで届き、終わるとつなぎが切れる。
     write!(
         stream,
         "GET /.deck-build HTTP/1.0\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
     )
-    .ok()?;
+    .map_err(|_| Silent)?;
     let mut answer = Vec::new();
     let mut piece = [0; 1024];
-    while (answer.len() as u64) < READ_MAX {
+    while (answer.len() as u64) < READ_MAX && !is_whole(&answer) {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
-            break;
+            return Err(Silent);
         }
         match stream.read(&mut piece) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => answer.extend_from_slice(&piece[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(Silent),
         }
     }
-    read(&answer)
+    if answer.is_empty() {
+        return Err(Silent);
+    }
+    Ok(read(&answer))
+}
+
+/// 終わりまで届いたか（返したあとも、つなぎを切らないサーバーがある）。
+fn is_whole(answer: &[u8]) -> bool {
+    let Some((head, body)) = split(answer) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok());
+    length.is_some_and(|length: usize| body.len() >= length)
+}
+
+fn split(answer: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = answer.windows(4).position(|at| at == b"\r\n\r\n")?;
+    Some((&answer[..end], &answer[end + 4..]))
 }
 
 fn read(answer: &[u8]) -> Option<Build> {
-    let end = answer.windows(4).position(|at| at == b"\r\n\r\n")?;
-    let (head, body) = (&answer[..end], &answer[end + 4..]);
+    let (head, body) = split(answer)?;
     let status = std::str::from_utf8(head).ok()?.split(' ').nth(1)?;
     if status != "200" || body.len() > BODY_MAX {
         return None;
@@ -104,11 +132,36 @@ mod tests {
         assert_eq!(read(b"HTTP/1.1 200 OK\r\n"), None);
     }
 
+    /// 返事の途中で待たせるサーバー・つながらないポートは、「この道のりを持たない」とは分ける。
     #[test]
     fn a_silent_server_does_not_hold_us() {
-        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let began = Instant::now();
-        assert_eq!(ask(silent.local_addr().unwrap().port()), None);
-        assert!(began.elapsed() < ASK_WAIT + Duration::from_secs(1));
+        let asked = |answer: &'static str| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = server.local_addr().unwrap().port();
+            let serving = std::thread::spawn(move || {
+                let (mut stream, _) = server.accept().unwrap();
+                stream.write_all(answer.as_bytes()).unwrap();
+                // 聞いた側が切るまで、つないだままにする。
+                let _ = stream.read_to_end(&mut Vec::new());
+            });
+            let began = Instant::now();
+            let got = ask(port);
+            assert!(began.elapsed() < ASK_WAIT + Duration::from_secs(1));
+            serving.join().unwrap();
+            got
+        };
+        assert_eq!(asked(""), Err(Silent));
+        assert_eq!(asked("HTTP/1.1 200 OK\r\n\r\n{"), Err(Silent));
+        assert_eq!(
+            asked("HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno"),
+            Ok(None)
+        );
+        let ready = "HTTP/1.1 200 OK\r\ncontent-length: 43\r\n\r\n\
+                     {\"deck_build\":1,\"id\":\"7-1\",\"state\":\"ready\"}";
+        assert_eq!(asked(ready).unwrap().unwrap().id, "7-1");
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        assert_eq!(ask(port), Err(Silent));
     }
 }
