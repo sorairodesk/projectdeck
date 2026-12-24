@@ -213,20 +213,35 @@ fn key_ranges(text: &str) -> Vec<Range<usize>> {
 
 /// `at` の頭の行から始まる秘密鍵の終わり。終わりの行がなければ文の終わり。
 fn key_end(text: &str, at: usize) -> usize {
-    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+    key_footer(text, header_end(text, at)).map_or(text.len(), |footer| footer.end)
+}
+
+/// `at` から始まる頭の行の、終わりのダッシュのあと。
+fn header_end(text: &str, at: usize) -> usize {
     let close = format!("{KEY_KIND}{KEY_DASHES}");
-    let after_header = text[at..]
+    text[at..]
         .find(&close)
-        .map_or(text.len(), |found| at + found + close.len());
-    text[after_header..]
-        .find(&end_mark)
-        .and_then(|found| {
-            let end_at = after_header + found;
-            text[end_at..]
-                .find(&close)
-                .map(|close_at| end_at + close_at + close.len())
-        })
-        .unwrap_or(text.len())
+        .map_or(text.len(), |found| at + found + close.len())
+}
+
+/// `from` 以降で最初の、秘密鍵の終わりの行（ダッシュ5つ・END・… PRIVATE KEY・ダッシュ5つ）。間は鍵の種類の名前
+/// （大文字・数字・空白）だけを認める。ほかの文字を認めると、文の途中の `-----END` や証明書の終わりの行から、
+/// 続く別の鍵の頭の行までを終わりの行と読み、その鍵の中身が残る（#1542）。
+fn key_footer(text: &str, from: usize) -> Option<Range<usize>> {
+    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+    let mut search = from;
+    while let Some(found) = text[search..].find(&end_mark) {
+        let at = search + found;
+        let name = at + end_mark.len();
+        let name_end = text[name..]
+            .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' '))
+            .map_or(text.len(), |len| name + len);
+        if text[name..name_end].ends_with(KEY_KIND) && text[name_end..].starts_with(KEY_DASHES) {
+            return Some(at..name_end + KEY_DASHES.len());
+        }
+        search = name;
+    }
+    None
 }
 
 /// 頭の行の1つずつから始めて読んだ秘密鍵の範囲（重なりは除かない）。前の鍵の続きとして読まれた頭の行も、
@@ -857,17 +872,12 @@ pub(crate) fn redacted(text: &str) -> String {
 /// そのあとの鍵の中身らしい所（[`without_key_body`]）だけを伏せる。頭の行の形に触れただけの文で、そのあとに書いた
 /// 説明まで消さないため。
 pub(crate) fn redacted_note(text: &str) -> String {
-    let close = format!("{KEY_KIND}{KEY_DASHES}");
-    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
     let mut out = String::new();
     let mut rest = text;
     // 終わりの行のない頭の行のあとか。そのあとに終わりの行はない。
     let mut open = false;
     loop {
-        let header = key_header(rest, 0).and_then(|at| {
-            let found = rest[at..].find(&close)?;
-            Some((at, at + found + close.len()))
-        });
+        let header = key_header(rest, 0).map(|at| (at, header_end(rest, at)));
         let plain = redacted(&rest[..header.map_or(rest.len(), |(at, _)| at)]);
         out.push_str(&match open {
             true => without_key_body(&plain),
@@ -877,10 +887,7 @@ pub(crate) fn redacted_note(text: &str) -> String {
             return out;
         };
         out.push_str(&mask(PRIVATE_KEY));
-        open = open
-            || !rest[after..]
-                .find(&end_mark)
-                .is_some_and(|found| rest[after + found..].contains(&close));
+        open = open || key_footer(rest, after).is_none();
         rest = match open {
             true => &rest[after..],
             false => &rest[key_end(rest, at)..],
@@ -1118,15 +1125,13 @@ impl Open {
                 .map_or((text.len(), false), |at| (at, true)),
             Open::Key => {
                 let joined = format!("{before}{text}");
-                let close = format!("{KEY_KIND}{KEY_DASHES}");
-                joined
-                    .match_indices(&format!("{KEY_DASHES}{KEY_END_WORD}"))
-                    .find_map(|(at, _)| {
-                        let end = at + joined[at..].find(&close)? + close.len();
-                        // 終わりの行がまるごと前にあれば、それはこの鍵のものではない（前の鍵の分）。
-                        (end > before.len()).then(|| (end - before.len(), true))
-                    })
-                    .unwrap_or((text.len(), false))
+                // 終わりの行がまるごと前にあれば、それはこの鍵のものではない（前の鍵の分）。
+                std::iter::successors(key_footer(&joined, 0), |footer| {
+                    key_footer(&joined, footer.end)
+                })
+                .find(|footer| footer.end > before.len())
+                .map(|footer| (footer.end - before.len(), true))
+                .unwrap_or((text.len(), false))
             }
         }
     }
@@ -1155,12 +1160,10 @@ fn secret_name(shape: Option<usize>) -> &'static str {
 /// （`-----END` だけ届いた）まだ閉じていないとみなす。トークンは、いちばん前から始まるもの（中に別の
 /// 先頭の文字があっても、外側の形の文字が続く）。
 fn open_at(text: &str, end: usize, secrets: &[(Range<usize>, Option<usize>)]) -> Option<Open> {
-    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
-    let close = format!("{KEY_KIND}{KEY_DASHES}");
     let reaching = || secrets.iter().filter(|(range, _)| range.end == end);
     let key_open = reaching().any(|(range, shape)| {
         let key = &text[range.clone()];
-        shape.is_none() && !(key.contains(&end_mark) && key.ends_with(&close))
+        shape.is_none() && key_footer(key, header_end(key, 0)).is_none()
     });
     if key_open {
         return Some(Open::Key);
@@ -2186,6 +2189,32 @@ mod tests {
             let (out, _, _) = stream(&pieces);
             for value in ["BODYSECRET", &body[..20], "SECRET", &github_token()[4..]] {
                 assert!(!out.contains(value), "{pieces:?}: {out}");
+            }
+        }
+    }
+
+    /// 頭の行のあとに、終わりの行の頭だけや、証明書の終わりの行があっても、続く別の鍵の頭の行を「終わり」と
+    /// 読まない（#1542）。どこで割れて届いても同じ。
+    #[test]
+    fn the_header_of_the_next_key_is_not_a_footer() {
+        let header = format!("{KEY_DASHES}{KEY_BEGIN} {KEY_KIND}{KEY_DASHES}");
+        let mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+        let certificate = format!("{mark} CERTIFICATE{KEY_DASHES}");
+        let key = key(&["MIIEBODYSECRET"]);
+        for text in [
+            format!("{header} の形。`{mark}` で終わる。\n{key}\n後"),
+            format!("{header} の形。`{mark}` で終わる。{key}\n後"),
+            format!("{header}\n{mark}\n{key}\n後"),
+            format!("{header}\nMIIBCERT\n{certificate}\n{key}\n後"),
+            format!("{header}\\n{certificate}\\n{key}\n後"),
+        ] {
+            for out in [redacted(&text), redacted_note(&text)] {
+                assert!(!out.contains("SECRET"), "{text}\n→ {out}");
+                assert!(out.ends_with("\n後"), "{text}\n→ {out}");
+            }
+            for (at, _) in text.char_indices() {
+                let (out, _, _) = stream(&[&text[..at], &text[at..]]);
+                assert!(!out.contains("SECRET"), "{at}: {text}\n→ {out}");
             }
         }
     }
