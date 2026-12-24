@@ -1,6 +1,7 @@
 /* bot の一時停止と再開（view/bot_control.rs、#773）：上のバーのボタンと欄、止まっている間の帯 */
 .bot-control-host { position: relative; display: inline-flex; }
 .bot-control-button.on { color: var(--warn); background: var(--warn-fill); }
+.bot-control-backdrop { position: fixed; inset: 0; z-index: 11; }
 .bot-control-panel {
   position: absolute;
   z-index: 12;

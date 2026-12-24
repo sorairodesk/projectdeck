@@ -167,6 +167,17 @@ impl BotControlStatus {
         )
     }
 
+    /// 前に取り消した停止で残った保護があれば、再開や取り消しのあとも止まったままになること。
+    fn held_text(&self) -> Option<String> {
+        let held = self.held_scopes();
+        (!held.is_empty()).then(|| {
+            format!(
+                "前に取り消した停止の保護が残っているので、このあとも {} では bot は止まったままです。",
+                scope_names(&held)
+            )
+        })
+    }
+
     /// いま停止を取り消すと、残る保護の範囲。
     pub fn cancel_scopes(&self) -> Vec<BotScope> {
         widest(self.blocking().map(|u| &u.scope))
@@ -290,24 +301,25 @@ impl BotControlStatus {
             },
             BotOperation::Resume => BotConfirm {
                 title: "bot を再開しますか",
-                parts: vec![part(
-                    None,
-                    &[
-                        "bot がすぐに動き出します。",
-                        "Deck の外で進めている作業（直接動かした Claude Code など）が、同じリポジトリに残っていないことを確かめてください。",
+                parts: vec![BotConfirmPart {
+                    title: None,
+                    lines: vec![
+                        self.held_text()
+                            .unwrap_or_else(|| "bot がすぐに動き出します。".into()),
+                        "Deck の外で進めている作業（直接動かした Claude Code など）が、同じリポジトリに残っていないことを確かめてください。".into(),
                     ],
-                )],
+                }],
                 button: "再開する",
             },
             BotOperation::CancelPause => {
                 let scopes = self.cancel_scopes();
                 let mut lines = vec![
-                    "急がなければ、停止済みになるのを待ってから再開するほうが安全です。保護が残りません。"
+                    "急がなければ、停止済みになるのを待ってから再開するほうが安全です。新しい保護が残りません。"
                         .to_owned(),
                 ];
                 if scopes.is_empty() {
                     lines.push(
-                        "いま残っている実行や書き込みは見つかっていません。確かめ終わる前なので、取り消したあとに見つかれば、その範囲で bot は止まったままになります。"
+                        "いま残っている実行や書き込みは見つかっていません。取り消すときに、結果の分からない書き込みが見つかれば、その範囲で bot は止まったままになります。"
                             .into(),
                     );
                 } else {
@@ -319,6 +331,7 @@ impl BotControlStatus {
                 if has_instance(&scopes) {
                     lines.push("Deck 全体が入るので、bot はほとんど動けません。".into());
                 }
+                lines.extend(self.held_text());
                 lines.push("Deck の外の作業を、まだ始めていないことを確かめてください。".into());
                 BotConfirm {
                     title: "停止を取り消しますか",
@@ -565,6 +578,20 @@ mod tests {
         assert!(text(&now).contains("取り消しても、Deck 全体 では"));
         assert!(text(&now).contains("ほとんど動けません"));
         assert!(text(&now).contains("まだ始めていないこと"));
+    }
+
+    #[test]
+    fn a_hold_left_by_an_earlier_stop_is_told_before_starting_again() {
+        let text = |now: &BotControlStatus, op| now.confirm(op).unwrap().parts[0].lines.join("\n");
+        let mut paused = status(BotPhase::Paused);
+        assert!(text(&paused, BotOperation::Resume).contains("すぐに動き出します"));
+        paused.exclusions = vec![held(None, "local_hold")];
+        let resume = text(&paused, BotOperation::Resume);
+        assert!(resume.contains("Deck 全体 では bot は止まったまま"));
+        assert!(!resume.contains("すぐに動き出します"));
+        let mut pausing = status(BotPhase::Pausing);
+        pausing.exclusions = vec![held(A, "ledger")];
+        assert!(text(&pausing, BotOperation::CancelPause).contains("このあとも example/a では"));
     }
 
     #[test]

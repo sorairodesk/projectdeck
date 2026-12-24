@@ -101,7 +101,8 @@ async function main() {
     const read = page.waitForResponse((response) => response.url().endsWith(PATH));
     await page.goto(`${base}/web/?theme=${theme}#/projects/shop`);
     await read;
-    await page.locator('[data-ui="work-card"]').first().waitFor();
+    // 狭い画面では、最初の列のカードが隠れていることがある。見えているものが1つ出るのを待つ。
+    await page.locator('[data-ui="work-card"]:visible').first().waitFor();
     await page.evaluate(() => document.fonts.ready);
     const at = { page, errors, posts, panel: page.locator(ui("panel")), band: page.locator(ui("band")) };
     at.press = (locator) => (mobile ? locator.tap() : locator.click());
@@ -159,6 +160,7 @@ async function main() {
     if (options.mobile) await stop.tap();
     else await stop.dblclick();
     await headline("bot を止めています");
+    assert.equal(new URL(page.url()).hash, "#/projects/shop", "2回目が、欄の下の看板を押した");
     await band.getByText("bot を止めています", { exact: true }).waitFor();
     await panel.getByText("停止済みになるのを妨げているもの（1 件）").waitFor();
     await panel.getByText("メモ：PR を手で直す").waitFor();
@@ -274,6 +276,22 @@ async function main() {
       await at.panel.getByText(/^ほかの操作が先に入ったので、行いませんでした。/).waitFor();
       await at.panel.locator(ui("ask")).getByText("停止を取り消す…").waitFor();
       assert.equal(at.posts.length, 1);
+      assert.deepEqual(at.errors, []);
+    },
+    async "欄の外を押すと、下にあるものを動かさずに閉じる"() {
+      const at = await open();
+      const { page, panel } = at;
+      await at.show();
+      await at.press(button(panel, "bot を止める…"));
+      const card = await page.locator('[data-ui="work-card"]:visible').first().boundingBox();
+      await page.mouse.click(card.x + 10, card.y + card.height / 2);
+      await panel.waitFor({ state: "detached" });
+      assert.equal(new URL(page.url()).hash, "#/projects/shop");
+      // 開き直すと、確かめは初めから。
+      await at.show();
+      await at.headline("bot は動いています");
+      assert.equal(await panel.locator(ui("send")).count(), 0);
+      assert.equal(at.posts.length, 0);
       assert.deepEqual(at.errors, []);
     },
     async "通信が切れたら成功と言わず、確かめられるまで押せない"() {

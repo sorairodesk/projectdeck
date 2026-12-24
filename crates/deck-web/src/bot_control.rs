@@ -68,6 +68,8 @@ pub struct Control {
     busy_from: Option<f64>,
 }
 
+const WIDENED: &str = "取り消すと残る範囲が増えました。もう一度確かめてください。";
+
 fn op_name(op: BotOperation) -> &'static str {
     match op {
         BotOperation::Resume => "bot を再開する操作",
@@ -160,12 +162,11 @@ impl Control {
                     "状態が変わったので、確かめを閉じました。".into(),
                 ));
                 self.step = Step::Idle;
+            } else if *op == BotOperation::CancelPause && seen.widens(now) {
+                // 読む前に押せないように、文を閉じる。
+                self.message = Some(Message::Warn(WIDENED.into()));
+                self.step = Step::Idle;
             } else {
-                if *op == BotOperation::CancelPause && seen.widens(now) {
-                    self.message = Some(Message::Warn(
-                        "取り消すと残る範囲が増えました。もう一度確かめてください。".into(),
-                    ));
-                }
                 self.step = Step::Asking(*op, Box::new(now.clone()));
             }
         }
@@ -194,10 +195,20 @@ impl Control {
         }
     }
 
+    /// 確かめをやめる、または欄を閉じる。読み終えた知らせも片付ける。
     pub fn decline(&mut self) {
-        if matches!(self.step, Step::Asking(..)) {
-            self.step = Step::Idle;
+        if matches!(self.step, Step::Sending(..)) {
+            return;
         }
+        self.step = Step::Idle;
+        if self.unsure.is_none() {
+            self.message = None;
+        }
+    }
+
+    /// 送った操作が、そのとおりにならなかった知らせがあるか（欄を閉じていたら、開いて見せる）。
+    pub fn needs_a_look(&self) -> bool {
+        matches!(self.message, Some(Message::Warn(_) | Message::Error(_)))
     }
 
     /// 送る要求を作り、送っている印を付ける。押せないとき（二度押しを含む）は `None`。
@@ -276,17 +287,21 @@ impl Control {
             BotAfterConflict::Resend if !resent => {
                 let command = now.command(op, new_id(), sent.note.clone());
                 self.step = Step::Sending(op, Box::new(now.clone()));
+                // 読み直しで付いた知らせは、送り直すので消す。
+                self.message = None;
                 return Some(command);
             }
             BotAfterConflict::Resend => {
                 warn("状態が続けて変わっています。もう一度押してください。".into())
             }
-            BotAfterConflict::Widened => {
-                self.step = Step::Asking(op, Box::new(now.clone()));
-                warn("取り消すと残る範囲が増えました。もう一度確かめてください。".into())
-            }
+            BotAfterConflict::Widened => warn(WIDENED.into()),
             // 届いたか分からなかった要求の押し直しは、自分の分が先に済んでいることがある（知らせは読み直しで付く）。
             BotAfterConflict::Moved if self.message.is_some() => return None,
+            BotAfterConflict::Moved
+                if op == BotOperation::CancelPause && now.phase == BotPhase::Paused =>
+            {
+                warn("先に停止済みになったので、取り消しませんでした。".into())
+            }
             BotAfterConflict::Moved => warn(format!(
                 "ほかの操作が先に入ったので、行いませんでした。{}。",
                 now.headline()
@@ -535,11 +550,12 @@ mod tests {
         let mut control = seeing(status(BotPhase::Pausing, 5));
         control.ask();
         control.see(with_item(status(BotPhase::Pausing, 6)));
-        let Step::Asking(BotOperation::CancelPause, seen) = &control.step else {
-            panic!("{:?}", control.step);
-        };
-        assert_eq!(seen.cancel_scopes(), [whole_deck()]);
+        // 増えた範囲は、読んでからでないと送れない。
+        assert_eq!(control.start("", || "a".into()), None);
         assert!(text(&control).contains("範囲が増えました"));
+        control.ask();
+        control.see(status(BotPhase::Pausing, 7));
+        assert!(matches!(control.step, Step::Asking(..)), "減ったなら続ける");
     }
 
     #[test]
@@ -564,7 +580,42 @@ mod tests {
         control.see(with_item(status(BotPhase::Pausing, 6)));
         assert_eq!(control.again(&sent, false, || "b".into()), None);
         control.finish();
-        assert!(matches!(control.step, Step::Asking(..)));
+        assert_eq!(control.step, Step::Idle);
+        assert!(text(&control).contains("範囲が増えました"));
+    }
+
+    #[test]
+    fn a_resend_that_succeeds_leaves_no_word_of_the_failure_before_it() {
+        let mut control = seeing(status(BotPhase::Pausing, 5));
+        let sent = press(&mut control, "a").unwrap();
+        control.failed(&sent, &offline());
+        control.see(status(BotPhase::Pausing, 5));
+        control.finish();
+        let resent = press(&mut control, "b").unwrap();
+        control.failed(&resent, &fenced());
+        control.see(status(BotPhase::Pausing, 6));
+        assert!(control.again(&resent, false, || "c".into()).is_some());
+        control.see(status(BotPhase::Running, 7));
+        control.finish();
+        assert_eq!(control.message, None);
+    }
+
+    #[test]
+    fn closing_the_panel_puts_read_words_away_but_not_an_open_question() {
+        let mut control = seeing(status(BotPhase::Running, 5));
+        control.ask();
+        control.see(status(BotPhase::Pausing, 6));
+        assert!(control.needs_a_look());
+        control.decline();
+        assert_eq!(control.message, None);
+        // 送っている間と、届いたか分からない間は残す。
+        let sent = press(&mut control, "a").unwrap();
+        control.decline();
+        assert!(matches!(control.step, Step::Sending(..)));
+        control.failed(&sent, &offline());
+        control.finish();
+        control.decline();
+        assert!(text(&control).contains("届いたか分かりません"));
     }
 
     #[test]

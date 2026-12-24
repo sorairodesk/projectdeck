@@ -110,26 +110,49 @@ async fn a_person_at_the_screen_stops_and_resumes_the_bot() {
         let resume = settled(&h).command(BotOperation::Resume, "r1".into(), None);
         let resumed: BotControlResponse = read(post(&h, as_person(), &resume).await).await;
         assert_eq!(resumed.status.phase, BotPhase::Running);
+    }
+}
 
-        // 停止の取り消し。先に確定していたら、もう1度止める。
-        let mut n = 0;
-        loop {
-            n += 1;
-            let now = h.service.bot_status().unwrap();
-            let pause = now.command(BotOperation::Pause, format!("p-{n}"), None);
-            let pausing: BotControlResponse = read(post(&h, as_person(), &pause).await).await;
-            let cancel = pausing
-                .status
-                .command(BotOperation::CancelPause, format!("c-{n}"), None);
-            let response = post(&h, as_person(), &cancel).await;
-            if response.status() == StatusCode::OK {
-                assert!(h.service.bot_running());
-                break;
+/// 終わらない bot の作業があって止まりきらないとき、画面の人は停止を取り消せる。
+#[tokio::test]
+async fn a_person_at_the_screen_cancels_a_stop_that_does_not_finish() {
+    use deck_agent::{
+        FakeSupervisor, Registration, StartedBy, StopPort, Supervision, scope_digest,
+    };
+    for who in [cookie(), tailscale()] {
+        let h = guarded();
+        let port = StopPort::new(0);
+        port.register(Registration {
+            execution_id: "run-1".into(),
+            role: "work".into(),
+            started_by: StartedBy::Bot,
+            bot_work: true,
+            scope_digest: scope_digest(&["run-1"]),
+            supervision: Supervision::ExecutionUnit,
+            supervisor: FakeSupervisor::alive(),
+        })
+        .unwrap();
+        h.service.set_bot_stop_port(port);
+        let as_person = || [who.clone(), screen()].concat();
+        let pause = status(&h, as_person())
+            .await
+            .command(BotOperation::Pause, "p1".into(), None);
+        let _: BotControlResponse = read(post(&h, as_person(), &pause).await).await;
+        // 妨げている作業が見つかるまで待つ（そのあとは状態が動かない）。
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let pausing = loop {
+            let now = status(&h, as_person()).await;
+            assert_eq!(now.phase, BotPhase::Pausing);
+            if now.blocking().next().is_some() {
+                break now;
             }
-            assert!(n < 20, "一度も取り消せない");
-            let resume = settled(&h).command(BotOperation::Resume, format!("r-{n}"), None);
-            let _: BotControlResponse = read(post(&h, as_person(), &resume).await).await;
-        }
+            assert!(std::time::Instant::now() < deadline, "項目ができない");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let cancel = pausing.command(BotOperation::CancelPause, "c1".into(), None);
+        let cancelled: BotControlResponse = read(post(&h, as_person(), &cancel).await).await;
+        assert_eq!(cancelled.status.phase, BotPhase::Running);
+        assert_eq!(cancelled.status.held_scopes(), pausing.cancel_scopes());
     }
 }
 
@@ -208,8 +231,19 @@ async fn a_tailscale_person_gets_only_what_the_screen_offers() {
         operation_id: Some("op-1".into()),
         ..with(BotOperation::ResolveHandoff)
     };
+    // 引き渡しを伴う停止は、画面からは解放も再開もできないので、始めさせない。
+    let hand_over = BotControlCommand {
+        handoff_mode: Some(BotHandoffMode::Registered),
+        scopes: vec![BotScope {
+            kind: BotScopeKind::InstanceAll,
+            repo: None,
+            partition: None,
+        }],
+        ..with(BotOperation::Pause)
+    };
     for refused in [
         grant,
+        hand_over,
         release,
         close,
         with(BotOperation::RetireLocalHold),

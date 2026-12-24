@@ -7,13 +7,15 @@ use super::*;
 use crate::BotActor;
 use crate::terminal::access::Ask;
 
-/// Tailscale の利用者が、画面から所有者としてできる操作。画面の印は偽れるので（docs/security.md）、画面が出す
-/// ものだけにする。
-const SCREEN_OPERATIONS: &[BotOperation] = &[
-    BotOperation::Pause,
-    BotOperation::Resume,
-    BotOperation::CancelPause,
-];
+/// Tailscale の利用者が、画面から所有者としてできる操作か。画面の印は偽れるので（docs/security.md）、画面が出す
+/// ものだけにする。引き渡しを伴う停止は、画面から解放も再開もできないので入れない。
+fn screen_offers(command: &BotControlCommand) -> bool {
+    match command.op {
+        BotOperation::Pause => command.handoff_mode == Some(BotHandoffMode::Without),
+        BotOperation::Resume | BotOperation::CancelPause => true,
+        _ => false,
+    }
+}
 
 fn read_only(why: NotPerson) -> String {
     match why {
@@ -69,9 +71,7 @@ pub(super) fn dispatch(
             // 回収・発行は所有者だけ、はサービスの認可が決める）。
             let actor = match principal {
                 auth::Authenticated::Token => BotActor::Owner("deck".into()),
-                auth::Authenticated::Tailscale(login)
-                    if screen && SCREEN_OPERATIONS.contains(&command.op) =>
-                {
+                auth::Authenticated::Tailscale(login) if screen && screen_offers(&command) => {
                     BotActor::Owner(login.clone())
                 }
                 auth::Authenticated::Tailscale(login) => BotActor::Operator(login.clone()),
