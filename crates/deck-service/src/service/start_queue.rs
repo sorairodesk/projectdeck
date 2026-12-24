@@ -669,7 +669,7 @@ impl Service {
                     );
                     self.tell_dropped(&state, &waiting, &error.message);
                     if let Some(from) = &waiting.moved_from {
-                        self.drop_limit_stop(from);
+                        self.give_up_limit_stop(runtime, from);
                     }
                 }
                 Err(error)
@@ -874,7 +874,7 @@ impl Service {
         lock(&self.start_queue).remove(id);
         // 続きは bot に任せるので、枠が戻っても Deck からは頼まない（#1223）。
         if let Some(from) = &waiting.moved_from {
-            self.drop_limit_stop(from);
+            self.give_up_limit_stop(runtime, from);
         }
         eprintln!("deck-service: 空きを待っていた {id} を始められない: {reason}");
         self.tell_dropped(state, waiting, reason);

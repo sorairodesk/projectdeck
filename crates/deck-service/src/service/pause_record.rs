@@ -116,7 +116,7 @@ pub(super) enum Blocked {
     BotStopped,
     /// 作業のリポジトリを保護している。
     RepoProtected,
-    /// 利用枠か、止めた Track の再開を待っている。チェックポイントへ戻している途中。
+    /// 止めた Track の再開を待っている。チェックポイントへ戻している途中。
     Held,
 }
 
