@@ -165,7 +165,10 @@ mod sessions;
 mod settings;
 mod settle;
 mod stall_watch;
+mod start_gate;
+mod start_log;
 mod start_queue;
+mod start_waits;
 mod state;
 mod steps;
 mod subagent_watch;
@@ -317,6 +320,12 @@ pub struct Service {
     limit_resumes: Mutex<limit_resume::LimitResumes>,
     /// 画面で保存した、役割ごとの既定のモデル（`role_models.rs`、#407）。使うたびに読む。
     role_models_file: PathBuf,
+    /// 企画ごとの、同時に動かす作業の上限（`start_gate.rs`、#484）。使うたびに読む。
+    start_policy_file: PathBuf,
+    /// 作業を始めた・待った記録（`start_log.rs`、#484）。
+    start_log_file: PathBuf,
+    /// 始めるのを待っている作業の控え（`start_waits.rs`、#484）。ほかのロックを持ったまま取ってよい。
+    start_waits: Mutex<start_waits::StartWaits>,
     /// 裏の作業が動いているセッション（`work_slots.rs`、#807）。ほかのロックを持ったまま取ってよい。
     background: Mutex<work_slots::BackgroundWork>,
     /// 開発の止まりの見張りの覚え（`stall_watch.rs`）。見張りだけが取る。持ったまま `inner` を取る。
@@ -959,6 +968,11 @@ impl Service {
                 data_dir.join(limit_resume::LIMIT_RESUME_FILE),
             )),
             role_models_file: data_dir.join(role_models::ROLE_MODELS_FILE),
+            start_policy_file: data_dir.join(start_gate::START_POLICY_FILE),
+            start_log_file: data_dir.join(start_log::START_LOG_FILE),
+            start_waits: Mutex::new(start_waits::StartWaits::open(
+                data_dir.join(start_waits::START_WAITS_FILE),
+            )),
             background: Mutex::default(),
             stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
             cost_watch: Mutex::new(cost_watch::CostWatch::open(&deps.dots.dir)),
