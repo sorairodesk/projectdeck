@@ -5381,6 +5381,81 @@ async fn a_merge_after_a_close_told_in_a_round_cut_short_is_told_once() {
     assert_eq!(told, (1, 1, 1), "{:?}", h.runtime.calls());
 }
 
+/// 開き直した Deck の時計（いつも初めの時刻）でも経った長さが同じになるよう、記録の時刻を戻して、`now` の Deck として
+/// 開き直す。GitHub の作業は `works` のまま。
+fn reopened(dir: &std::path::Path, now: i64, works: [WorkSummary; 2]) -> Harness {
+    let file = dir.join("pr-notices.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let age = now - saved["saved_at"].as_i64().unwrap();
+    let probe = tempfile::tempdir().unwrap();
+    let start = harness_in_data_dir(probe.path()).clock.now().unix_secs();
+    saved["saved_at"] = (start - age).into();
+    std::fs::write(&file, saved.to_string()).unwrap();
+    let h = harness_in_data_dir(dir);
+    h.clock.0.store(now, Ordering::SeqCst);
+    for (n, work) in works.into_iter().enumerate() {
+        h.works.lock().unwrap().works[n] = work;
+    }
+    h.service.poll_works().unwrap();
+    h
+}
+
+/// #1703：bot を1時間より長く止めている間に、merge があり、版を2回切り替えても、再開すると merge が1回届く。止める
+/// 前に知らせた CI の失敗は、もう届かない。
+#[tokio::test]
+async fn a_merge_while_paused_for_hours_is_told_once_after_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_in_data_dir(dir.path());
+    let app = set_up_dot(&h, "").await;
+    let mut sessions = Vec::new();
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id.0;
+        let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+        let started = written(&app, "start_track_session", start).await;
+        let id = SessionId(started["session"].as_str().unwrap().into());
+        h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+        sessions.push(id);
+    }
+    notice_round(&h);
+    // #2 の作業は終わっているので、CI の失敗は dot に届く（作業セッションへの知らせは、再送の鍵でも防げる）。
+    h.owned_state(&sessions[1], SessionState::Done, SessionRole::Work);
+    let failing = || issue_with_pr(2, PrState::Open, true);
+    h.works.lock().unwrap().works[1] = failing();
+    refetched(&h, issue_with_pr(1, PrState::Open, false)).await;
+    notice_rounds_with_idle_dots(&h);
+    let failure = "PR #8（head aaaaaaa）の CI が落ちました";
+    assert_eq!(times_sent(&h, failure), 1);
+
+    pause_bot(&h);
+    let paused = |h: &Harness| {
+        for _ in 0..18 {
+            h.advance(5 * 60);
+            notice_round(h);
+        }
+        h.clock.now().unix_secs()
+    };
+    let now = paused(&h);
+    h.service.shutdown();
+    drop((app, h));
+    let merged = || [issue_with_pr(1, PrState::Merged, false), failing()];
+    let h = reopened(dir.path(), now + 60, merged());
+    assert!(!h.service.bot_running());
+    let now = paused(&h);
+    h.service.shutdown();
+    drop(h);
+    let h = reopened(dir.path(), now + 60, merged());
+    resume_bot(&h);
+    notice_rounds_with_idle_dots(&h);
+    let told = [
+        "PR #7 が merge されました。この作業で次に",
+        failure,
+        "の CI が落ちました",
+    ];
+    let told = told.map(|text| times_sent(&h, text));
+    assert_eq!(told, [1, 0, 0], "{:?}", h.runtime.calls());
+}
+
 /// #1565：作業中のセッションの順番待ちに足す知らせは、再送の鍵と一緒に残すか、どちらも残さない。残せなければ
 /// 次の回に送り直し、1行だけになる。
 #[tokio::test]
