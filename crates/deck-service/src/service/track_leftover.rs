@@ -12,7 +12,12 @@
 //! - しまっていなくて、Todo・作業中・Preview の列にある。ただし作業中の列で、つないだ PR の状態がすべて分かる
 //!   ものは、止まりの見張り（`stall_watch.rs` の「作業中の Track の取り残し」）が同じ長さで同じことを頼むので、
 //!   重ねて知らせない。見張りは、状態の分からない PR（2段目より後の Track に残る、前の段の PR など）があると
-//!   待っているものとして飛ばすので、その Track はここで知らせる。
+//!   待っているものとして飛ばすので、その Track はここで知らせる。見張りは、作業の開始に承認が要る企画で Deck の
+//!   セッションが1つもない Track も、人が外で次の段を進めているかもしれないので飛ばす。つないだ PR の状態が
+//!   すべて分かるなら、ここでも知らせない（#1485）。Preview の列でも外で続けていることはあるが、続ける人は
+//!   作業中に戻せるので、1回だけ聞く。
+//! - Todo の列で作業の会話が残っていないものは、企画の bot が承認なしに始められるなら、Todo の知らせ
+//!   （`todo_notice.rs`）が受け持つ。両方送ると「始めて」と「Done にするか」が別々に届くため（#1485）。
 //! - つないだ Issue の作業の PR が1つ以上 merge 済みで、つないだ PR に開いたものがない。状態の分かる PR は
 //!   Issue ごとに1つで、同じつなぎ方（`Refs` か、GitHub が閉じる対応と読む `Closes`）なら開いた PR が先に選ばれる
 //!   ので、状態の分からない PR（前の段の PR など）は開いていないものとする。まれに外れるので、bot には PR も
@@ -32,7 +37,8 @@
 //!   Track の動きは見続ける。
 //! - 起動してから GitHub の取得が1回成功するまでも待つ。止まっていたあいだに Issue が閉じたり、次の PR が開いたり
 //!   していることがあるため。一部のリポジトリだけ読めないままのこともあるので、[`FETCH_WAIT_SECS`] 秒たったら
-//!   待つのをやめる。
+//!   待つのをやめる。全部を読めないままなら、止まる前の古い状態で知らせることがある（知らせは、Issue と PR を
+//!   読んでから決めるよう頼む）。
 //! - 1つの企画に1回に送るのは [`MAX_TRACKS`] 件まで。前の分を bot が受け取ってから、残りを送る。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -188,7 +194,8 @@ impl TrackLeftovers {
 
 /// 保存の外の条件。
 struct Outside<'a> {
-    /// ホストの空きを待って Deck がこれから始めるか、クラウドで作業する Track。
+    /// ほかが受け持つ Track：ホストの空きを待って Deck がこれから始める、クラウドで作業する、Todo の知らせが
+    /// 送る。
     elsewhere: &'a HashSet<TrackId>,
     /// 裏の作業が動いているセッション。
     background: &'a HashSet<SessionId>,
@@ -237,16 +244,23 @@ fn is_left(track: &Track, state: &StoredState, outside: &Outside<'_>) -> bool {
     {
         return false;
     }
+    !merged_only(track, state).is_empty() && !has_live_session(track, state, outside.background)
+}
+
+/// PR は merge されたのに、つないだ Issue が開いたままで、開いた PR もない Track の、merge 済みの PR の番号。
+/// そうでない Track なら空。
+pub(super) fn merged_only(track: &Track, state: &StoredState) -> BTreeSet<u32> {
     let works = issue_works(track, state);
-    let merged = works
-        .iter()
-        .any(|w| w.pr.as_ref().is_some_and(|pr| pr.state == PrState::Merged));
     // 閉じた Issue の作業だけが Done になる（`deck-sources`）。
-    let open_issue = works.iter().any(|w| w.column != Column::Done);
-    merged
-        && open_issue
-        && !has_open_pr(track, state)
-        && !has_live_session(track, state, outside.background)
+    if works.iter().all(|w| w.column == Column::Done) || has_open_pr(track, state) {
+        return BTreeSet::new();
+    }
+    works
+        .iter()
+        .filter_map(|w| w.pr.as_ref())
+        .filter(|pr| pr.state == PrState::Merged)
+        .map(|pr| pr.number)
+        .collect()
 }
 
 /// 作業中の列の取り残しとして、止まりの見張りが見る Track か。見張りは、状態の分からない PR が1つでもあれば
@@ -324,19 +338,11 @@ fn notice_head() -> String {
 
 fn notice_text(track: &Track, state: &StoredState) -> String {
     let works = issue_works(track, state);
-    let numbers = |list: Vec<u32>| {
-        let unique: BTreeSet<u32> = list.into_iter().collect();
-        let shown: Vec<String> = unique.iter().map(|n| format!("#{n}")).collect();
+    let numbers = |list: BTreeSet<u32>| {
+        let shown: Vec<String> = list.iter().map(|n| format!("#{n}")).collect();
         shown.join("・")
     };
-    let merged = numbers(
-        works
-            .iter()
-            .filter_map(|w| w.pr.as_ref())
-            .filter(|pr| pr.state == PrState::Merged)
-            .map(|pr| pr.number)
-            .collect(),
-    );
+    let merged = numbers(merged_only(track, state));
     let open = numbers(
         works
             .iter()
@@ -431,13 +437,14 @@ impl Service {
     /// 覚えを今の状態に合わせ、知らせる時が来た Track を返す。
     fn due_leftovers<'s>(&self, state: &'s StoredState) -> Vec<&'s Track> {
         // 覚えのロックを持ったまま、ほかのロックを取らないように、先に読む。
-        let elsewhere: HashSet<TrackId> = state
+        let mut elsewhere: HashSet<TrackId> = state
             .tracks
             .iter()
             .map(|track| &track.id)
             .filter(|id| self.cloud_thread(id).is_some() || lock(&self.start_queue).contains(id))
             .cloned()
             .collect();
+        elsewhere.extend(self.startable_todo(state));
         let background = self.background_in_slots();
         let outside = Outside {
             elsewhere: &elsewhere,

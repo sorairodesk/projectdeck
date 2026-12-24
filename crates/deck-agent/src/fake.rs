@@ -579,6 +579,7 @@ mod tests {
             system_prompt_files: vec![],
             system_prompt_texts: vec![],
             session_id: None,
+            generation: None,
             first_seq: 1,
             add_dirs: vec![],
             mcp_config: None,

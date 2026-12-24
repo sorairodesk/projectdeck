@@ -138,7 +138,10 @@ fn send(
     let body = serde_json::to_string(body)
         .map_err(|e| CliError::Unreachable(format!("リクエストを作れない: {e}")))?;
     let unreachable = |e: ureq::Error| CliError::Unreachable(format!("{e}"));
-    let mut request = request.header("Content-Type", "application/json");
+    // bot の停止（#773）が、どこから止めたかを残すのに使う。
+    let mut request = request
+        .header("Content-Type", "application/json")
+        .header("X-Deck-Client", "cli");
     if let Some(value) = bearer()? {
         request = request.header("Authorization", value);
     }

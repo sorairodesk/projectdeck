@@ -430,6 +430,7 @@ impl Service {
     pub(crate) fn deliver_queued(&self, runtime: &mut dyn AgentRuntime) {
         // ドレインの間は渡さない（渡すと新しいターンが始まる）。解けたら、切り替えたあとの版が渡す。
         if self.draining() {
+            self.forget_room_wait();
             return;
         }
         // 渡すと出来事を取り出すので、その中から入り直さない。
@@ -458,6 +459,8 @@ impl Service {
             }
             Err(error) => eprintln!("deck-service: 順番待ちを読めない: {error}"),
         }
+        // ためた発言が、続きの代わりになる。渡し終えてから見る（#1223）。
+        self.resume_limited(runtime);
         self.free_room(runtime);
     }
 
@@ -646,6 +649,11 @@ impl Service {
         };
         // `ProcessPool` の順番待ちには入れない。空くまで、この表で待つ。
         if !runtime.can_run_now(id) {
+            // 止めてある会話は、枠が空くまで起こせない。プールに並ばないので、ここで場所を頼む。前のプロセスが
+            // 消えるのを待っている会話は、場所を空けても起こせないので頼まない。
+            if runtime.parked_sessions().contains(id) && !runtime.unreaped().contains(id) {
+                self.want_room();
+            }
             return Handed::No;
         }
         if let Some(mark) = mark

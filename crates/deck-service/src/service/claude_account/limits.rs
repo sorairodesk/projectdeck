@@ -27,6 +27,17 @@ const MARGIN_SECS: i64 = 60;
 /// 試し始めてからこの秒数、枠切れが届かなければ、終わったものとして忘れる（延ばした間隔も初めに戻す）。
 const FORGET_SECS: i64 = 3600;
 
+/// アカウントの枠の様子。枠切れで止まった会話の続き（`limit_resume.rs`、#1223）が、いつ・どれだけ頼むかに使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::service) enum LimitPhase {
+    /// 切れている。`until` は戻る時刻で、`known` は Claude Code が知らせた時刻か。
+    Open { until: Timestamp, known: bool },
+    /// 戻る時刻を過ぎたが、戻ったかはまだ分からない。`let_at` は、最後に試しに1件通した時刻。
+    HalfOpen { let_at: Option<Timestamp> },
+    /// 切れていない。
+    Closed,
+}
+
 /// 1つのアカウントの、切れている枠。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AccountLimit {
@@ -39,6 +50,8 @@ pub(super) struct AccountLimit {
     known: bool,
     /// `until` を過ぎて試し、また断られた回数（時刻が分からないものだけ数える）。
     tries: u32,
+    /// 戻る時刻を過ぎてから、止まった会話の続きを最後に試した時刻（#1223）。
+    let_at: Option<Timestamp>,
     seen_at: Timestamp,
     source: RateLimitSource,
 }
@@ -52,6 +65,15 @@ impl AccountLimit {
     /// まだ待つ間か。
     pub(super) fn waiting(&self, now: Timestamp) -> bool {
         self.until.secs_until(now) < MARGIN_SECS
+    }
+
+    /// 戻る時刻を過ぎたが、枠切れが届かないまま [`FORGET_SECS`] 秒はたっていないか。
+    fn half_open(&self, now: Timestamp) -> bool {
+        !self.waiting(now) && self.until.secs_until(now) < MARGIN_SECS + FORGET_SECS
+    }
+
+    fn hits(&self, account: &str, model: Option<&str>) -> bool {
+        self.account == account && self.kind.applies_to(model)
     }
 }
 
@@ -79,6 +101,8 @@ struct SavedLimit {
     known: bool,
     #[serde(default)]
     tries: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    let_at: Option<Timestamp>,
 }
 
 impl SavedLimit {
@@ -91,6 +115,7 @@ impl SavedLimit {
             until: saved.until,
             known: saved.known,
             tries: saved.tries,
+            let_at: saved.let_at,
             seen_at: saved.seen_at,
         })
     }
@@ -104,6 +129,7 @@ impl SavedLimit {
             source: limit.source.name().into(),
             known: limit.known,
             tries: limit.tries,
+            let_at: limit.let_at,
         }
     }
 }
@@ -175,6 +201,7 @@ impl AccountLimits {
             until,
             known: limit.until.is_some(),
             tries,
+            let_at: None,
             seen_at: now,
             source: limit.source,
         };
@@ -209,6 +236,43 @@ impl AccountLimits {
             self.keep(&limits);
         }
         gone
+    }
+
+    /// `model` の会話から見た、`account` の枠の様子。
+    pub(super) fn phase(&self, account: &str, model: Option<&str>, now: Timestamp) -> LimitPhase {
+        let limits = lock(&self.limits);
+        let hits = || limits.iter().filter(|known| known.hits(account, model));
+        if let Some(last) = hits()
+            .filter(|known| known.waiting(now))
+            .max_by_key(|known| known.until)
+        {
+            return LimitPhase::Open {
+                until: last.until,
+                known: last.known,
+            };
+        }
+        let mut half = hits().filter(|known| known.half_open(now)).peekable();
+        match half.peek() {
+            Some(_) => LimitPhase::HalfOpen {
+                let_at: half.filter_map(|known| known.let_at).max(),
+            },
+            None => LimitPhase::Closed,
+        }
+    }
+
+    /// 戻る時刻を過ぎた枠で、続きを1件試したことを残す。
+    pub(super) fn let_through(&self, account: &str, model: Option<&str>, now: Timestamp) {
+        let mut limits = lock(&self.limits);
+        let mut changed = false;
+        for known in limits.iter_mut() {
+            if known.hits(account, model) && known.half_open(now) {
+                known.let_at = Some(now);
+                changed = true;
+            }
+        }
+        if changed {
+            self.keep(&limits);
+        }
     }
 
     fn keep(&self, limits: &[AccountLimit]) {
@@ -498,5 +562,40 @@ mod tests {
         // 枠が使えると分かれば、ファイルからも消える。
         broken.allowed("team", None, at(0));
         assert!(AccountLimits::open(Some(file)).all().is_empty());
+    }
+
+    /// 止まった会話の続き（#1223）から見た様子：戻る時刻と余裕までは開いていて、1時間は少しずつ試し、そのあとは閉じる。
+    /// 試した時刻は、起こし直しても残る。1つの系統だけの枠は、ほかの系統の会話を止めない。
+    #[test]
+    fn the_phase_follows_the_reset_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("claude-account-limits.json");
+        let limits = AccountLimits::open(Some(file.clone()));
+        assert_eq!(limits.phase("team", None, at(0)), LimitPhase::Closed);
+        limits.note("team", event(RateLimitKind::Session, HOUR), at(0));
+        limits.note("team", event(RateLimitKind::Opus, 5 * HOUR), at(0));
+        let open = |hours: i64| LimitPhase::Open {
+            until: at(hours * HOUR),
+            known: true,
+        };
+        let sonnet = Some("claude-sonnet-x");
+        assert_eq!(limits.phase("team", sonnet, at(HOUR + 59)), open(1));
+        assert_eq!(limits.phase("team", Some("opus"), at(HOUR + 60)), open(5));
+        assert_eq!(limits.phase("other", sonnet, at(0)), LimitPhase::Closed);
+        let half = |let_at| LimitPhase::HalfOpen { let_at };
+        assert_eq!(limits.phase("team", sonnet, at(HOUR + 60)), half(None));
+        limits.let_through("team", sonnet, at(HOUR + 70));
+        let again = AccountLimits::open(Some(file));
+        let now = at(HOUR + 100);
+        assert_eq!(again.phase("team", sonnet, now), half(Some(at(HOUR + 70))));
+        // 試した1件がまた断られたら、待ち直す。
+        again.note("team", text(RateLimitKind::Session), now);
+        let retry = LimitPhase::Open {
+            until: at(HOUR + 100 + FIRST_RETRY_SECS),
+            known: false,
+        };
+        assert_eq!(again.phase("team", sonnet, now), retry);
+        let over = at(HOUR + 60 + FORGET_SECS);
+        assert_eq!(limits.phase("team", sonnet, over), LimitPhase::Closed);
     }
 }

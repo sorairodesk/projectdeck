@@ -504,7 +504,7 @@ pub struct CardOrder {
 pub struct CardOrderTrack {
     pub track: TrackId,
     pub title: String,
-    /// 終わったか（PR が merge された、PR がなく Done の列にある）。
+    /// 終わったか（Done の列にある、または PR が merge された）。前の Track のうち、同じ区画を持つものは区画を手放したとき、利用者が Done から戻したものはまた Done に入ったとき。
     pub done: bool,
 }
 

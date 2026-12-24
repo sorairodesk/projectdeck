@@ -22,8 +22,8 @@ use deck_sources::{
     SourceError, TranscriptReader, Visibility, WorkSource,
 };
 use deck_store::{
-    AttachmentStore, BoardRef, DeckStore, EventsSince, IconStore, IdeaStore, PickImageStore,
-    QueuedRecord, StoreError, StoreWrite, StoredState,
+    AttachmentStore, BoardRef, DeckStore, EventsSince, IconStore, IdeaStore, NewBotMessage,
+    PickImageStore, QueuedRecord, StoreError, StoreWrite, StoredState,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,7 @@ mod attention_stale;
 mod attention_stats;
 mod attention_timeout;
 mod calibration;
+mod charter;
 pub(crate) use attention_digest::PushPlan;
 pub(crate) use attention_timeout::{SUPERSEDED_REASON, ask_timeout_properties};
 mod board_sync;
@@ -138,6 +139,7 @@ mod decision_packs;
 mod lane_lock;
 mod lane_plan;
 mod limit_move;
+mod limit_resume;
 mod measurement;
 mod pressure;
 mod pressure_access;
@@ -308,6 +310,8 @@ pub struct Service {
     start_queue: Mutex<start_queue::StartQueue>,
     /// 動いているターンに届いた利用枠切れ（`limit_move.rs`、#683）。ほかのロックを持ったまま取ってよい。
     limit_stops: Mutex<limit_move::LimitStops>,
+    /// 枠切れで止まり、枠が戻ったら続ける会話（`limit_resume.rs`、#1223）。ほかのロックを持ったまま取ってよい。
+    limit_resumes: Mutex<limit_resume::LimitResumes>,
     /// 裏の作業が動いているセッション（`work_slots.rs`、#807）。ほかのロックを持ったまま取ってよい。
     background: Mutex<work_slots::BackgroundWork>,
     /// 開発の止まりの見張りの覚え（`stall_watch.rs`）。見張りだけが取る。持ったまま `inner` を取る。
@@ -521,6 +525,12 @@ struct HeldDetail {
     /// 取得したときに保存していた作業。定期の取得で変わっていたら、詳細も取り直す。
     stored: WorkSummary,
     detail: WorkDetail,
+}
+
+/// 再送の鍵と一緒に、順番待ちへ足す行。
+enum QueuedRow {
+    User(QueuedRecord),
+    Bot(NewBotMessage),
 }
 
 /// 再送の鍵と一緒に保存する値。同じ鍵を別の要求に使ったら断るために、要求も持つ。
@@ -910,6 +920,7 @@ impl Service {
             });
         }
         let started = deps.clock.now();
+        let clock = deps.clock.clone();
         let schedules = schedules::Schedules::open(
             data_dir.join(schedules::SCHEDULES_FILE),
             deps.devices.service_host().clone(),
@@ -930,6 +941,10 @@ impl Service {
             track_leftovers: Mutex::new(track_leftover::TrackLeftovers::open(&deps.dots.dir)),
             start_queue: Mutex::new(start_queue::StartQueue::open(&deps.dots.dir)),
             limit_stops: Default::default(),
+            limit_resumes: Mutex::new(limit_resume::LimitResumes::open(
+                data_dir.join(limit_resume::LIMIT_STOPS_FILE),
+                data_dir.join(limit_resume::LIMIT_RESUME_FILE),
+            )),
             background: Mutex::default(),
             stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
             cost_watch: Mutex::new(cost_watch::CostWatch::open(&deps.dots.dir)),
@@ -967,7 +982,7 @@ impl Service {
             transcripts: deps.transcripts,
             clock: deps.clock,
             workspaces: deps.workspaces,
-            devices: deps.devices,
+            devices: deps.devices.timed(clock),
             models: deps.models,
             host_names: deps.host_names,
             api_token: std::sync::OnceLock::new(),
@@ -1854,7 +1869,19 @@ impl Service {
         run: impl FnOnce() -> Result<(T, Option<QueuedRecord>), ApiError>,
     ) -> Result<(T, bool), ApiError> {
         self.once_writing(key, request, || {
-            run().map(|(response, row)| (response, Vec::new(), row))
+            run().map(|(response, row)| (response, Vec::new(), row.map(QueuedRow::User)))
+        })
+    }
+
+    /// [`Self::once_sending`] の、bot の発言の形。`run` が返した行は `bot_outbox` に足す（#1565）。
+    pub(crate) fn once_bot_sending<T: Serialize + DeserializeOwned>(
+        &self,
+        key: &IdempotencyKey,
+        request: String,
+        run: impl FnOnce() -> Result<(T, Option<NewBotMessage>), ApiError>,
+    ) -> Result<(T, bool), ApiError> {
+        self.once_writing(key, request, || {
+            run().map(|(response, row)| (response, Vec::new(), row.map(QueuedRow::Bot)))
         })
     }
 
@@ -1862,7 +1889,7 @@ impl Service {
         &self,
         key: &IdempotencyKey,
         request: String,
-        run: impl FnOnce() -> Result<(T, Vec<DeckEvent>, Option<QueuedRecord>), ApiError>,
+        run: impl FnOnce() -> Result<(T, Vec<DeckEvent>, Option<QueuedRow>), ApiError>,
     ) -> Result<(T, bool), ApiError> {
         if let Some(response) = Self::replay(&lock(&self.inner), key, &request)? {
             return Ok((response, true));
@@ -1884,8 +1911,12 @@ impl Service {
             }),
             &HashMap::new(),
         )?;
-        write.queue.extend(row);
-        let undone = count > 0 || !write.queue.is_empty();
+        let undone = count > 0 || row.is_some();
+        match row {
+            Some(QueuedRow::User(row)) => write.queue.push(row),
+            Some(QueuedRow::Bot(row)) => write.bot_queue.push(row),
+            None => {}
+        }
         match inner.store.write(now, write) {
             Ok(rev) => self.publish(&inner, rev, count)?,
             // 出来事と順番待ちの行は一緒に消えたので、断れば再送でやり直せる。

@@ -1799,14 +1799,18 @@ public struct BotUnresolvedView: Codable, Sendable, Equatable, Hashable {
 	public let item_id: String?
 	/// 項目が生まれた停止の世代。保留の操作の `stop_generation` に使う。
 	public let origin_generation: UInt64?
+	/// 停止済みになるのを妨げているか。停止の途中だけ付く（前の停止で残った保護に覆われた項目などは、解けて
+	/// いなくても妨げない）。付いていなければ、妨げるとみなす。
+	public let blocks_pause: Bool?
 
-	public init(code: String, target: String, scope: BotScope, detail: String, item_id: String?, origin_generation: UInt64?) {
+	public init(code: String, target: String, scope: BotScope, detail: String, item_id: String?, origin_generation: UInt64?, blocks_pause: Bool?) {
 		self.code = code
 		self.target = target
 		self.scope = scope
 		self.detail = detail
 		self.item_id = item_id
 		self.origin_generation = origin_generation
+		self.blocks_pause = blocks_pause
 	}
 }
 
@@ -1885,7 +1889,7 @@ public struct BotControlStatus: Codable, Sendable, Equatable, Hashable {
 	public let generation: UInt64
 	public let reason: String?
 	public let note: String?
-	/// 操作起点（`web`／`cli`）。
+	/// 操作起点（`web`＝Deck の画面、`cli`、`api`＝ほかの要求）。
 	public let origin: String?
 	public let actor: String?
 	public let since: Date?
@@ -1908,8 +1912,11 @@ public struct BotControlStatus: Codable, Sendable, Equatable, Hashable {
 	/// 停止が目安（24時間）を超えた。警告だけで、自動再開しない。
 	public let overlong: Bool
 	public let checked_at: Date
+	/// 画面からは操作できないわけ。画面の印（[`crate::SCREEN_HEADER`] が [`BOT_CONTROL_SCREEN`]）を付けて読んだのに、
+	/// 画面を開いている人の要求と認められないときだけ付く。
+	public let read_only: String?
 
-	public init(phase: BotPhase, revision: Int64, generation: UInt64, reason: String?, note: String?, origin: String?, actor: String?, since: Date?, handoff_mode: BotHandoffMode?, handoffs: [BotHandoffView]?, unresolved: [BotUnresolvedView]?, exclusions: [BotExclusionView]?, conditions: [String]?, prior_boots: BotPriorBootsView?, withdrawn: [BotWithdrawnView]?, late_auto_merge: [BotLateAutoMergeView]?, external_work_ready: Bool, cancelled_unconfirmed: Bool, overlong: Bool, checked_at: Date) {
+	public init(phase: BotPhase, revision: Int64, generation: UInt64, reason: String?, note: String?, origin: String?, actor: String?, since: Date?, handoff_mode: BotHandoffMode?, handoffs: [BotHandoffView]?, unresolved: [BotUnresolvedView]?, exclusions: [BotExclusionView]?, conditions: [String]?, prior_boots: BotPriorBootsView?, withdrawn: [BotWithdrawnView]?, late_auto_merge: [BotLateAutoMergeView]?, external_work_ready: Bool, cancelled_unconfirmed: Bool, overlong: Bool, checked_at: Date, read_only: String?) {
 		self.phase = phase
 		self.revision = revision
 		self.generation = generation
@@ -1930,6 +1937,7 @@ public struct BotControlStatus: Codable, Sendable, Equatable, Hashable {
 		self.cancelled_unconfirmed = cancelled_unconfirmed
 		self.overlong = overlong
 		self.checked_at = checked_at
+		self.read_only = read_only
 	}
 }
 
@@ -2129,7 +2137,7 @@ public struct GitHubItem: Codable, Sendable, Equatable, Hashable {
 public struct CardOrderTrack: Codable, Sendable, Equatable, Hashable {
 	public let track: TrackId
 	public let title: String
-	/// 終わったか（PR が merge された、PR がなく Done の列にある）。
+	/// 終わったか（Done の列にある、または PR が merge された）。前の Track のうち、同じ区画を持つものは区画を手放したとき、利用者が Done から戻したものはまた Done に入ったとき。
 	public let done: Bool
 
 	public init(track: TrackId, title: String, done: Bool) {
@@ -3874,16 +3882,19 @@ public struct Device: Codable, Sendable, Equatable, Hashable {
 	public let available: Bool
 	/// 印を最後に切り替えた時刻。一度も切り替えていなければ省く。
 	public let changed_at: Date?
+	/// 印が自動で下りる時刻。携帯の印（「使っていいよ」）が立っている間だけ入る。立て直すと数え直す。
+	public let off_at: Date?
 	/// この端末から同じパスで見える、ほかの PC（サービスの PC か端末）のデータ（設定の `mounts`）。
 	public let mounts: [HostId]
 
-	public init(id: HostId, name: String, kind: DeviceKind, runs_sessions: Bool, available: Bool, changed_at: Date?, mounts: [HostId]) {
+	public init(id: HostId, name: String, kind: DeviceKind, runs_sessions: Bool, available: Bool, changed_at: Date?, off_at: Date?, mounts: [HostId]) {
 		self.id = id
 		self.name = name
 		self.kind = kind
 		self.runs_sessions = runs_sessions
 		self.available = available
 		self.changed_at = changed_at
+		self.off_at = off_at
 		self.mounts = mounts
 	}
 }

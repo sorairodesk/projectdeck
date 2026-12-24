@@ -270,6 +270,7 @@ impl DeckStore for SqliteStore {
         decision_explanation::finish(&tx, at, &write, &plan, &revs)?;
         board::enqueue(&tx, at, &write.moves)?;
         send_queue::append(&tx, &write.queue)?;
+        bot_outbox::append(&tx, &write.bot_queue)?;
         if let Some(IdempotentResponse { key, response }) = &write.response {
             tx.execute(
                 "INSERT INTO idempotency(key, response) VALUES (?1, ?2)",

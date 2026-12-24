@@ -955,6 +955,117 @@ fn a_photo_without_files_says_so_after_a_move() {
     deck.service.shutdown();
 }
 
+/// 画面のファイルを変えた bot の作業が Preview に進んだとき、今の画面の写真がそろっていなければ、1回だけ頼む。
+#[test]
+fn a_work_without_photos_is_asked_once() {
+    let deck = Deck::with_files(
+        Path::new("/nonexistent/chrome"),
+        1,
+        json!({ "p": ["index.html"] }),
+    );
+    let service = &deck.service;
+    let path = deck.worktree("a");
+    let git = |arguments: &[&str]| {
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&path)
+            .args(arguments)
+            .output();
+        assert!(git.unwrap().status.success(), "{arguments:?}");
+    };
+    git(&["update-ref", "refs/remotes/origin/develop", "HEAD"]);
+    let (_, id) = deck.session(&path);
+    let track = TrackId("t".into());
+    deck.link(&track, &id);
+    let wanted = || service.photos_wanted(&track).unwrap();
+    // 利用者が始めた作業と、画面を変えていない作業には頼まない。
+    page(&path, "<p>一</p>");
+    assert_eq!(wanted(), None);
+    by_bot(service, &id);
+    assert_eq!(wanted(), Some(id.clone()));
+    fs::rename(path.join("index.html"), path.join("other.html")).unwrap();
+    assert_eq!(wanted(), None);
+    page(&path, "<p>一</p>");
+    // コミットしても、起点とは違う。
+    let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    git(&["add", "index.html"]);
+    git(&[&who[..], &["commit", "-qm", "x"]].concat());
+    assert_eq!(wanted(), Some(id.clone()));
+
+    // 今の画面の写真が2枚そろっていれば、頼まない。
+    let keep = |width: Width| {
+        let patterns = vec!["index.html".to_owned()];
+        let until = Instant::now() + STAMP_MAX;
+        let stamp = photos::stamp(&path, &patterns, until).unwrap();
+        let note = Note {
+            track: track.clone(),
+            session: id.clone(),
+            taken_at: service.clock.now(),
+            head: None,
+            files: stamp.files,
+            patterns,
+        };
+        let photo = Photo {
+            width,
+            png: b"png".to_vec(),
+        };
+        photos::keep(&deck.dir.path().join(PHOTOS), &photo, &note).unwrap();
+    };
+    keep(Width::Pc);
+    assert_eq!(wanted(), Some(id.clone()));
+    keep(Width::Phone);
+    assert_eq!(wanted(), None);
+    page(&path, "<p>二</p>");
+    assert_eq!(wanted(), Some(id.clone()));
+
+    // 列が Preview に進んだときに頼む。動いている作業には、ターンのあとで渡す。
+    let record = |event: DeckEvent| {
+        let mut inner = lock(&service.inner);
+        let now = service.clock.now();
+        service.record(&mut inner, now, event).unwrap();
+    };
+    let session = {
+        let inner = lock(&service.inner);
+        let mut session = service.find_session(&inner, &id).unwrap();
+        session.state = SessionState::Working;
+        session
+    };
+    record(DeckEvent::SessionUpdated(session));
+    let asked = || {
+        let messages = lock(&service.inner).store.bot_messages().unwrap();
+        let messages = messages.into_iter().map(|one| one.message.text);
+        messages
+            .filter(|text| text.contains("screen_photo"))
+            .count()
+    };
+    let now = service.clock.now();
+    let item = json!({ "repo": { "owner": "o", "name": "r" }, "number": 1 });
+    let linked = json!({
+        "id": track, "project": "p", "title": "題", "column": "in_progress",
+        "links": [{ "item": { "kind": "issue", "data": item }, "origin": "auto" }],
+        "created_at": now, "updated_at": now,
+    });
+    record(DeckEvent::TrackUpdated(
+        serde_json::from_value(linked).unwrap(),
+    ));
+    service.advance_track_progress().unwrap();
+    assert_eq!(asked(), 0);
+    let work = json!({
+        "work": { "project": "p", "repo": { "owner": "o", "name": "r" }, "issue": 1 },
+        "title": "題", "column": "in_progress",
+        "pr": { "number": 2, "url": "https://example.com/2", "state": "open" },
+    });
+    record(DeckEvent::WorkUpdated(
+        serde_json::from_value(work).unwrap(),
+    ));
+    service.advance_track_progress().unwrap();
+    assert_eq!(asked(), 1);
+    service.ask_for_photos(&track);
+    assert_eq!(asked(), 1);
+    end(service, &id);
+    assert_eq!(wanted(), None);
+}
+
 /// いっぱいなら、途中でないものを閉じて空ける。途中のものは閉じない。
 #[test]
 #[ignore = "Chrome が要る"]

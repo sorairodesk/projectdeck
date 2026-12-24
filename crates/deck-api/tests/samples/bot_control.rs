@@ -36,6 +36,7 @@ fn status_paused() -> BotControlStatus {
             detail: "ラベル発行の結果が未確認".into(),
             item_id: Some("item-0001".into()),
             origin_generation: Some(1),
+            blocks_pause: Some(false),
         }],
         exclusions: vec![BotExclusionView {
             exclusion_id: "excl-0001".into(),
@@ -64,6 +65,7 @@ fn status_paused() -> BotControlStatus {
         cancelled_unconfirmed: false,
         overlong: false,
         checked_at: at("2026-12-18T01:05:00Z"),
+        read_only: Some("この Deck には API のトークンがない".into()),
     }
 }
 

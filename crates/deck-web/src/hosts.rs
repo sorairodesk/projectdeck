@@ -156,6 +156,7 @@ mod tests {
             runs_sessions: true,
             available,
             changed_at: None,
+            off_at: None,
             mounts: Vec::new(),
         };
         DeviceList {
