@@ -47,6 +47,10 @@ const STOP_AT_ONCE: usize = 1;
 /// ので、その間に渡した発言や、裏の作業の終わりで始まる続きのターンを、止めて失わないようにする。
 const PARK_GRACE_SECS: i64 = 30;
 
+/// 枠を空けるために止めるのを、手が空いてから待つ秒数。待機の知らせは `result` より 1〜2 ミリ秒遅れるので、
+/// その間に渡した発言を、止めて失わないようにする（#877）。
+const IDLE_SETTLE_SECS: i64 = 5;
+
 /// 裏の作業を置き忘れと見るまでの、最後のターンからの秒数（30分）。[`PoolLimits::max_live_processes`] に
 /// 届いて、順番待ちが [`LEFTOVER_WAIT_SECS`] 秒続いたときだけ使う。
 const LEFTOVER_SECS: i64 = 30 * 60;
@@ -72,6 +76,8 @@ struct Tracked {
     /// CLI に発言を渡したことがある。ないセッションは CLI に会話が残らず `--resume` できないので、
     /// 起こし直すときは最初と同じ始め方にする。
     has_input: bool,
+    /// 今のプロセスに、まだ何も渡していない（発言なしで起こし直した。渡すものはサービスが持っている）。
+    unused: bool,
     /// 最後のターンの終わりか、発言・答えを渡した時刻。裏の作業では進めない。
     last_activity: Timestamp,
     /// 裏の作業が動いているのを最後に見た時刻。
@@ -121,7 +127,7 @@ enum After {
 #[derive(PartialEq)]
 enum Room {
     Free,
-    /// 止めたが、まだ消えない。この回は、ほかを止めずに待つ。
+    /// 少し待てば空く。止めたがまだ消えないか、手が空いたばかりのものしかない。この回は、ほかを止めずに待つ。
     Soon,
     Full,
 }
@@ -431,6 +437,27 @@ impl<R: AgentRuntime> ProcessPool<R> {
             .map(|(id, _)| id.clone())
     }
 
+    /// 枠を空けるために止めてよいほど、手が空いてから時間がたったか。
+    fn settled(&self, id: &SessionId) -> bool {
+        let now = (self.clock)();
+        self.sessions
+            .get(id)
+            .is_some_and(|tracked| tracked.idle_from().secs_until(now) >= IDLE_SETTLE_SECS)
+    }
+
+    /// 手が空いて5秒たてば、先に並んでいる会話へ枠を譲るもの。その前に次の発言を渡すと、譲る時が来ない（#877）。
+    /// 停止中は譲る時が来ないので、渡してよい。順番が来て起きたばかりの会話は、待っていた発言を受け取ってから譲る。
+    fn gives_way(&self, id: &SessionId) -> bool {
+        !self.inner.is_fenced()
+            && self.sessions.get(id).is_some_and(|tracked| !tracked.unused)
+            && self.next_runnable().is_some()
+            && self
+                .limits
+                .max_live_processes
+                .is_some_and(|max| self.running() >= max as usize)
+            && self.longest_idle().as_ref() == Some(id)
+    }
+
     /// `waiting` が [`LEFTOVER_WAIT_SECS`] 秒待っても場所が空かないとき、置き忘れの裏の作業を持つプロセスを
     /// 1つ止める。止めたら `true`。
     fn stop_leftover_for(&mut self, waiting: &SessionId) -> bool {
@@ -488,6 +515,14 @@ impl<R: AgentRuntime> ProcessPool<R> {
         waiting.into_iter().map(|(_, id)| id.clone()).collect()
     }
 
+    /// 送るものがあって順番を待っているうち、今の停止と保護で起こせるものがあるか。
+    fn message_waits(&self) -> bool {
+        self.sessions.values().any(|tracked| {
+            matches!(&tracked.slot, Slot::Queued { messages, .. }
+                if !messages.is_empty() && needs_of(messages).allowed(self.permit.as_ref()))
+        })
+    }
+
     /// 順番待ちのうち、今の停止と保護で起こせる先頭。許可の取れない bot の実行は先客に数えない。保護が続く間、
     /// 関係のないリポジトリの起動まで後ろに並び続けるのを防ぐ（#773）。
     fn next_runnable(&self) -> Option<SessionId> {
@@ -509,7 +544,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
             let Some(id) = self.longest_idle() else {
                 return Room::Full;
             };
-            if !self.stop(&id) {
+            if !self.settled(&id) || !self.stop(&id) {
                 return Room::Soon;
             }
         }
@@ -591,6 +626,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
         }
         let has_input = spec.prompt.is_some() || matches!(spec.start, StartFrom::Resume(_));
         let tracked = Tracked {
+            unused: spec.prompt.is_none(),
             spec,
             record,
             has_input,
@@ -687,6 +723,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
         let now = (self.clock)();
         if let Some(tracked) = self.sessions.get_mut(id) {
             tracked.slot = Slot::Running { busy: false };
+            tracked.unused = true;
             tracked.last_activity = now;
             tracked.record.state = SessionState::Idle;
             tracked.record.ownership = Ownership::Owned(OwnedProcess { pid: started.pid });
@@ -715,6 +752,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
         let now = (self.clock)();
         if let Some(tracked) = self.sessions.get_mut(id) {
             tracked.has_input = true;
+            tracked.unused = false;
             tracked.last_activity = now;
             tracked.slot = Slot::Running { busy: true };
         }
@@ -733,8 +771,8 @@ impl<R: AgentRuntime> ProcessPool<R> {
             if self.inner.is_fenced() {
                 break;
             }
-            let needs = match self.sessions.get(&id).map(|tracked| &tracked.slot) {
-                Some(Slot::Queued { messages, .. }) => needs_of(messages),
+            let (needs, silent) = match self.sessions.get(&id).map(|tracked| &tracked.slot) {
+                Some(Slot::Queued { messages, .. }) => (needs_of(messages), messages.is_empty()),
                 _ => continue,
             };
             let Some(_permit) = needs.acquire(permits.as_ref()) else {
@@ -743,6 +781,8 @@ impl<R: AgentRuntime> ProcessPool<R> {
             let free = match self.make_room() {
                 Room::Free => true,
                 Room::Soon => false,
+                // 送るものがないのに、ほかの会話の裏の作業を失わせない。後ろの発言は待たせない（#877）。
+                Room::Full if silent => continue,
                 Room::Full => self.stop_leftover_for(&id) && self.make_room() == Room::Free,
             };
             if !free {
@@ -1307,9 +1347,10 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             .max_live_processes
             .is_some_and(|max| self.running() >= max as usize)
             && self.longest_idle().is_none()
-            // 止めても起こせない（#773）か、空いた枠を先に待つものが取るなら、止めない。
+            // 止めても起こせない（#773）か、先に待つ発言が枠を取るなら、止めない。送るもののない順番待ちは、
+            // 自分では場所を空けないので、数えると続きの頼みがずっと待つ。
             && !self.inner.is_fenced()
-            && self.next_runnable().is_none()
+            && !self.message_waits()
             && self.stop_oldest_leftover()
     }
 
@@ -1317,13 +1358,16 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         let tracked = self.sessions.get(session);
         match tracked.map(|tracked| &tracked.slot) {
             Some(Slot::Running { .. }) => {
-                !self.inner.write_unknown(session) && tracked.is_some_and(|t| t.held.is_empty())
+                !self.inner.write_unknown(session)
+                    && tracked.is_some_and(|t| t.held.is_empty())
+                    && !self.gives_way(session)
             }
             Some(Slot::Queued { .. } | Slot::Stopping { .. }) => false,
             Some(Slot::Stopped) | None => {
                 self.next_runnable().is_none()
                     && self.limits.max_live_processes.is_none_or(|max| {
-                        self.running() < max as usize || self.longest_idle().is_some()
+                        self.running() < max as usize
+                            || self.longest_idle().is_some_and(|id| self.settled(&id))
                     })
             }
         }
@@ -1641,13 +1685,31 @@ mod tests {
         assert_eq!(pool.inner.live_sessions(), [id]);
     }
 
+    /// 保護で起こせない bot の発言だけが待っている間は、続きの頼みのための場所空けを妨げない。
+    #[test]
+    fn a_message_that_may_not_run_does_not_count_as_waiting() {
+        let launcher = Quiet::default();
+        let (mut pool, deny) = one_slot(&launcher, 1);
+        pool.start(chat("first")).unwrap();
+        pool.start(about("a", "held")).unwrap();
+        assert!(pool.message_waits());
+        deny.held.lock().unwrap().push("a".into());
+        assert!(!pool.message_waits());
+    }
+
     /// 許可の取れない実行のために、待機中のプロセスを止めない。
     #[test]
     fn an_idle_process_is_not_stopped_for_a_run_that_may_not_start() {
         let launcher = Quiet::default();
-        let (mut pool, deny) = one_slot(&launcher, 1);
+        let (pool, deny) = one_slot(&launcher, 1);
+        let time = Arc::new(std::sync::atomic::AtomicI64::new(1_796_117_400));
+        let clock = Arc::clone(&time);
+        let mut pool = pool.with_clock(move || {
+            Timestamp::from_unix_secs(clock.load(std::sync::atomic::Ordering::SeqCst)).unwrap()
+        });
         let first = pool.start(chat("first")).unwrap().id;
         let held = pool.start(about("a", "held")).unwrap().id;
+        time.fetch_add(IDLE_SETTLE_SECS, std::sync::atomic::Ordering::SeqCst);
         deny.held.lock().unwrap().push("a".into());
         if let Some(tracked) = pool.sessions.get_mut(&first) {
             tracked.slot = Slot::Running { busy: false };
