@@ -461,6 +461,8 @@ async fn a_track_after_another_starts_its_work_once_the_pr_is_merged() {
     let back = set_after(vec![second.clone()], false, None, "a4");
     error(h.post(&path(&first), &back).await, ApiErrorKind::Invalid).await;
 
+    // 始めるのは、利用者が採用した Track だけ（#845）。
+    adopt(&h, &second.0, "adopt-2").await;
     // 前の Track の PR が merge されるまでは始めず、カードは待ちを出す。
     let calls = h.runtime.calls().len();
     h.service.start_ready_tracks().unwrap();
@@ -540,6 +542,7 @@ async fn many_open_asks_hold_an_automatic_start_until_they_drop_below_the_limit(
     work.updated_at = Some(at(T0));
     work.pr = Some(pr(PrState::Merged));
     h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    adopt(&h, &second.0, "h3").await;
     // 企画 p の開いている判断待ちが10件（上限）ある。
     let items: Vec<AttentionItem> = (0..10)
         .map(|i| {
@@ -1084,4 +1087,153 @@ async fn priorities_the_previous_version_cannot_read_are_refused() {
         1,
         "断った Track は作らない"
     );
+}
+
+/// 区画待ちになった #2 の Track と、区画を持つ #1 の Track。
+async fn waiting_for_a_lane(h: &Harness) -> (TrackId, TrackId) {
+    // 試験を動かす機械が重いと、空いても始まらない（#1493）。
+    crate::start_queue::monitor(h, crate::start_queue::ROOMY);
+    let app = lane_dot(h).await;
+    let state = h.state().await;
+    let holder = card_of(&state, 1).track.id;
+    let waiting = card_of(&state, 2).track.id;
+    let started = dot_start(&app, &holder, &["api"]).await;
+    assert!(started["session"].is_string(), "{started}");
+    let queued = dot_start(&app, &waiting, &["api"]).await;
+    assert_eq!(queued["status"], "waiting", "{queued}");
+    (holder, waiting)
+}
+
+/// 利用者が画面で Track の列を変える。
+async fn move_to(h: &Harness, track: &TrackId, column: Column, k: &str) {
+    let update = UpdateTrackRequest {
+        column: Some(column),
+        ..track_change(k)
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &update).await).await;
+}
+
+/// 採用を取り消した Track は、区画が空いても始めない。待つ設定は残り、Todo に戻すと始まる（#845）。
+#[tokio::test]
+async fn a_waiting_track_moved_back_to_idea_does_not_start_when_its_lane_frees() {
+    let h = harness_built(MemoryStore::default(), None, true, None);
+    let (holder, waiting) = waiting_for_a_lane(&h).await;
+
+    // 利用者が採用を取り消したあとに区画が空いても、始めない。
+    move_to(&h, &waiting, Column::Idea, "back-to-idea").await;
+    let badge = |state: &StateSnapshot| {
+        let order = card_of(state, 2).display.order.expect("前後のつながり");
+        order.badge.expect("バッジ").label
+    };
+    let label = badge(&h.state().await);
+    assert!(label.contains("Todo にすると"), "{label}");
+    move_to(&h, &holder, Column::Done, "holder-done").await;
+    let calls = h.runtime.calls().len();
+    h.service.start_ready_tracks().unwrap();
+    let launched = h.runtime.calls().split_off(calls);
+    assert!(
+        !launched.iter().any(|c| matches!(c, RuntimeCall::Start(_))),
+        "採用していない Track を始めた: {launched:?}"
+    );
+    let state = h.state().await;
+    assert_eq!(card_of(&state, 2).track.auto_start.unwrap().started, None);
+    assert_eq!(badge(&state), "Todo にすると自動で開始");
+
+    // Todo に戻すと、次の回に、前と同じ指示で始める。
+    move_to(&h, &waiting, Column::Todo, "todo-again").await;
+    let calls = h.runtime.calls().len();
+    h.service.start_ready_tracks().unwrap();
+    let launched = h.runtime.calls().split_off(calls);
+    let [RuntimeCall::Start(spec)] = launched.as_slice() else {
+        panic!("1回だけ始める: {launched:?}");
+    };
+    assert!(spec.prompt.as_deref().unwrap().contains("実装して"));
+}
+
+/// 採用していない作業の開始を利用者が承認したあとで区画待ちになったら、空いただけでは始めず、Todo にすると
+/// 始める（#845）。
+#[tokio::test]
+async fn an_approved_start_that_waits_for_a_lane_still_needs_the_track_in_todo() {
+    let h = harness_built(MemoryStore::default(), None, true, None);
+    crate::start_queue::monitor(&h, crate::start_queue::ROOMY);
+    let app = lane_dot(&h).await;
+    let state = h.state().await;
+    let holder = card_of(&state, 1).track.id;
+    let waiting = card_of(&state, 2).track.id;
+    let started = dot_start(&app, &holder, &["api"]).await;
+    assert!(started["session"].is_string(), "{started}");
+    move_to(&h, &waiting, Column::Idea, "idea").await;
+    let asked = dot_start(&app, &waiting, &["api"]).await;
+    assert_eq!(asked["status"], "awaiting_approval", "{asked}");
+    let ask = AttentionId(asked["attention"].as_str().unwrap().into());
+    let answered: AttentionItem = read(answer(&h, &ask, allow(), "yes").await).await;
+    assert_eq!(answered.status, AttentionStatus::Answered);
+    let track = card_of(&h.state().await, 2).track;
+    assert_eq!(track.after, std::slice::from_ref(&holder), "区画待ちになる");
+    // 結果を聞いた bot にも、空いただけでは始まらないことが伝わる。
+    let told = format!("{:?}", h.runtime.calls());
+    assert!(told.contains("空いただけでは始まらない"), "{told}");
+
+    move_to(&h, &holder, Column::Done, "done").await;
+    let calls = h.runtime.calls().len();
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(h.runtime.calls().len(), calls, "Idea のまま始めない");
+    move_to(&h, &waiting, Column::Todo, "todo").await;
+    h.service.start_ready_tracks().unwrap();
+    let launched = h.runtime.calls().split_off(calls);
+    assert!(
+        matches!(launched.as_slice(), [RuntimeCall::Start(_)]),
+        "{launched:?}"
+    );
+}
+
+/// リファクタの予約を待っていた作業は、リファクタを Idea に戻すと始まる。Todo に戻したリファクタは、その作業が
+/// Done に入るまで待つ（#845）。
+#[tokio::test]
+async fn work_waiting_for_a_reservation_starts_once_the_refactor_is_back_in_idea() {
+    let h = harness_built(MemoryStore::default(), None, true, None);
+    crate::start_queue::monitor(&h, crate::start_queue::ROOMY);
+    let app = lane_dot(&h).await;
+    let state = h.state().await;
+    let work = card_of(&state, 2).track.id;
+    // #1 は、採用したリファクタの Track。始める前から区画 api を取っておく。
+    let mut refactor = card_of(&state, 1).track;
+    refactor.tags.push(Tag("refactor".into()));
+    refactor.lanes = vec!["api".into()];
+    refactor.auto_start = Some(AutoStart {
+        prompt: None,
+        started: None,
+    });
+    let reserved = refactor.id.clone();
+    h.emit(vec![DeckEvent::TrackUpdated(refactor)]);
+    let queued = dot_start(&app, &work, &["api"]).await;
+    assert_eq!(queued["status"], "waiting", "{queued}");
+    let after = |state: &StateSnapshot| card_of(state, 2).track.after;
+    assert_eq!(after(&h.state().await), std::slice::from_ref(&reserved));
+
+    // リファクタを Idea に戻すと、待っていた作業が始まる。利用者が置いたものと見分けられないので、
+    // 前の Track の設定は残る（待たない）。
+    move_to(&h, &reserved, Column::Idea, "idea").await;
+    let calls = h.runtime.calls().len();
+    h.service.start_ready_tracks().unwrap();
+    assert!(matches!(
+        h.runtime.calls().split_off(calls).as_slice(),
+        [RuntimeCall::Start(_)]
+    ));
+    let card = card_of(&h.state().await, 2);
+    assert_eq!(card.track.after, std::slice::from_ref(&reserved));
+    let order = card.display.order.expect("自動で始めた札");
+    assert!(order.after.is_empty(), "待たないものは出さない: {order:?}");
+
+    // リファクタを Todo に戻しても、始まった作業が Done に入るまで待つ。
+    move_to(&h, &reserved, Column::Todo, "todo").await;
+    let calls = h.runtime.calls().len();
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(h.runtime.calls().len(), calls);
+    move_to(&h, &work, Column::Done, "done").await;
+    h.service.start_ready_tracks().unwrap();
+    assert!(matches!(
+        h.runtime.calls().split_off(calls).as_slice(),
+        [RuntimeCall::Start(_)]
+    ));
 }

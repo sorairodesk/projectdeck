@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use deck_api::{
     AgentConfigUse, AgentSession, AttentionItem, BindingTarget, ContentBlock, ConversationMessage,
-    DeckEvent, Freshness, LaunchStamp, MessagePage, SessionId, SessionRole, SessionState,
-    StateSnapshot, Timestamp, WorkBinding, WorkRef,
+    DeckEvent, Freshness, LaunchStamp, MessagePage, PausedHold, SessionId, SessionRole,
+    SessionState, StateSnapshot, Timestamp, WorkBinding, WorkRef,
 };
 
 /// 一度に取る発言の数。
@@ -291,12 +291,38 @@ pub fn paused_shown(
         .filter(|_| online || Freshness::Fresh.for_display(generated_at, now).is_fresh())
 }
 
+/// 一時停止しているセッションの続きを、いつ頼むか。
+pub fn paused_until(hold: Option<PausedHold>) -> &'static str {
+    match hold {
+        None => "更新が済んだら",
+        Some(PausedHold::BotStopped) => "bot を再開したら",
+        Some(PausedHold::RepoProtected) => "リポジトリの保護を解いたら",
+    }
+}
+
 /// 一時停止しているセッションの画面に出す1行。
-pub fn paused_note(since: Timestamp, now: Timestamp) -> String {
+pub fn paused_note(since: Timestamp, hold: Option<PausedHold>, now: Timestamp) -> String {
+    let how = match hold {
+        Some(PausedHold::RepoProtected) => "保護は「bot の一時停止」の欄で解けます。",
+        Some(PausedHold::BotStopped) | None => "",
+    };
     format!(
-        "Deck の更新のために一時停止しました（{}）。更新が済んだら Deck が続きを頼みます。bot を止めている間は、再開したあとになります。",
-        ago(since, now)
+        "Deck の更新のために一時停止しました（{}）。{}、Deck が続きを頼みます。{how}",
+        ago(since, now),
+        paused_until(hold)
     )
+}
+
+/// 一時停止しているセッションの、順番待ちの文の渡し方。続きと一緒に渡るのは1つだけ（保護中は、bot の発言を飛ばすので、先頭とは限らない）。
+pub fn paused_queue_note(hold: Option<PausedHold>, waiting: usize) -> String {
+    let when = paused_until(hold);
+    if waiting > 1 {
+        format!(
+            "{when}、まず1つを続きと一緒に渡します。残りは、相手のターンが終わるたびに1つずつ渡します。"
+        )
+    } else {
+        format!("{when}、続きと一緒に渡します。")
+    }
 }
 
 pub fn role_label(role: Option<SessionRole>) -> &'static str {
@@ -786,10 +812,28 @@ mod tests {
         paused.state = SessionState::Unknown;
         let shown = |now, online| paused_shown(&paused, at(1_000), at(now), online).is_some();
         assert!(shown(5_000, true) && shown(1_010, false) && !shown(5_000, false));
-        assert!(
-            paused_note(at(1_000), at(1_180))
-                .starts_with("Deck の更新のために一時停止しました（3分前）。更新が済んだら")
-        );
+        for (hold, when) in [
+            (None, "更新が済んだら"),
+            (Some(PausedHold::BotStopped), "bot を再開したら"),
+            (
+                Some(PausedHold::RepoProtected),
+                "リポジトリの保護を解いたら",
+            ),
+        ] {
+            let note = paused_note(at(1_000), hold, at(1_180));
+            let head = "Deck の更新のために一時停止しました（3分前）。";
+            let start = format!("{head}{when}、Deck が続きを頼みます。");
+            assert!(note.starts_with(&start), "{note}");
+            assert_eq!(
+                note.contains("の欄で解けます"),
+                hold == Some(PausedHold::RepoProtected)
+            );
+            // 続きと一緒に渡るのは1つだけ。
+            let one = format!("{when}、続きと一緒に渡します。");
+            assert_eq!(paused_queue_note(hold, 1), one);
+            let many = paused_queue_note(hold, 2);
+            assert!(many.starts_with(&format!("{when}、まず1つを")), "{many}");
+        }
     }
 
     #[test]

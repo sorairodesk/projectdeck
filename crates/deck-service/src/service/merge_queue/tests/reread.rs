@@ -71,6 +71,7 @@ pub(super) fn writer(h: &Harness, state: deck_api::SessionState) {
         started_at: None,
         restart_handling: None,
         paused_for_update: None,
+        paused_hold: None,
     };
     let now = h.service.clock.now();
     let mut inner = lock(&h.service.inner);

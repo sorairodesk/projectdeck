@@ -151,11 +151,9 @@ pub(crate) fn wait_reason(
     }
     // 1. 順番：Track の前の Track
     if let Some(track) = track_of(state, &item) {
-        let pending: Vec<&str> = track
-            .after
-            .iter()
-            .filter_map(|id| state.tracks.iter().find(|t| &t.id == id))
-            .filter(|t| t.archived_at.is_none() && !track_order::is_done(t, &state.works))
+        let pending: Vec<&str> = track_order::open_after(track, state)
+            .into_iter()
+            .filter(|t| !track_order::is_done(t, &state.works))
             .map(|t| t.title.as_str())
             .collect();
         if !pending.is_empty() {
@@ -334,6 +332,41 @@ mod tests {
             closing_refs("Closes #5. fixes #6, (Resolves: #7) close #x 関係 #8"),
             [5, 6, 7]
         );
+    }
+
+    /// 待たずに始めたリファクタの予約は、merge の順番でも待たない。待つと、予約は区画を待つので両方が
+    /// 止まる（#845）。外で進めているリファクタと、ふつうの前の Track は待つ。
+    #[test]
+    fn a_pr_does_not_wait_for_a_reservation_that_waits_for_it() {
+        let mut refactor = track("r", 1, &[], Column::Idea);
+        refactor.tags = vec![Tag("refactor".into())];
+        refactor.lanes = vec!["api".into()];
+        refactor.auto_start = Some(AutoStart {
+            prompt: None,
+            started: None,
+        });
+        let mut started = track("b", 2, &["r"], Column::InProgress);
+        started.lanes = vec!["api".into()];
+        let mut state = StoredState {
+            tracks: vec![refactor, started],
+            works: vec![work(1, None), work(2, Some((20, PrState::Open)))],
+            bindings: vec![WorkBinding {
+                target: BindingTarget::Track(TrackId("b".into())),
+                session: SessionId("s".into()),
+            }],
+            ..StoredState::default()
+        };
+        let own = pr(20, "", &[]);
+        let wait = |s: &StoredState| wait_reason(s, &repo(), &own, std::slice::from_ref(&own));
+        for column in [Column::Idea, Column::Todo] {
+            state.tracks[0].column = column;
+            assert_eq!(wait(&state), None, "{column:?}");
+        }
+        state.tracks[0].column = Column::InProgress;
+        assert!(wait(&state).unwrap().contains("Track r"));
+        state.tracks[0].column = Column::Todo;
+        state.tracks[0].tags.clear();
+        assert!(wait(&state).unwrap().contains("Track r"));
     }
 
     #[test]

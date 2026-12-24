@@ -1398,11 +1398,9 @@ fn waits_in_order(track: &Track, state: &StoredState) -> bool {
     {
         return true;
     }
-    track
-        .after
-        .iter()
-        .filter_map(|id| state.tracks.iter().find(|t| &t.id == id))
-        .any(|t| t.archived_at.is_none() && !track_order::is_done(t, &state.works))
+    track_order::open_after(track, state)
+        .into_iter()
+        .any(|t| !track_order::is_done(t, &state.works))
 }
 
 /// Track の作業かセッションについて、利用者の答えを待つ判断待ちが開いているか（止まりの知らせは除く）。
@@ -2196,6 +2194,7 @@ mod tests {
             started_at: None,
             restart_handling: None,
             paused_for_update: None,
+            paused_hold: None,
         }
     }
 
@@ -4010,6 +4009,24 @@ mod tests {
                 && merged.contains("move_track"),
             "{merged}"
         );
+    }
+
+    /// 待たなくてよいリファクタの予約を前の Track に持つ作業は、順番を待っていないので、止まりを見る（#845）。
+    #[test]
+    fn a_reservation_that_need_not_be_waited_for_does_not_hide_a_stall() {
+        let mut refactor = track("r", Column::Idea, 1);
+        refactor.tags = vec![deck_api::Tag("refactor".into())];
+        refactor.lanes = vec!["api".into()];
+        let mut waiting = track("b", Column::InProgress, 2);
+        waiting.lanes = vec!["api".into()];
+        waiting.after = vec![refactor.id.clone()];
+        let mut state = StoredState {
+            tracks: vec![refactor, waiting.clone()],
+            ..StoredState::default()
+        };
+        assert!(!waits_in_order(&waiting, &state));
+        state.tracks[0].column = Column::InProgress;
+        assert!(waits_in_order(&waiting, &state));
     }
 
     #[test]
