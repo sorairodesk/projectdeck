@@ -367,6 +367,8 @@ impl Service {
             return Ok(());
         }
         let state = lock(&self.inner).store.state()?;
+        // 失敗が続いて止めた Track の、判断待ちと答え（#1052）。
+        self.sweep_track_attempts(&state);
         // 作業の終わった会話のプロセスを止めて、メモリを空けてから始める（#807）。
         self.park_finished_sessions(runtime.as_mut(), &state);
         // 版の切り替えで止めた作業に続きを頼み終えるまで、新しい作業を始めない（#1237）。
@@ -388,7 +390,8 @@ impl Service {
             if started >= START_AT_ONCE || self.draining() {
                 break;
             }
-            if held.contains_key(&track.project) {
+            // 失敗が続いて止めている Track も始めない（#1052）。
+            if held.contains_key(&track.project) || self.track_stopped(&track.id) {
                 continue;
             }
             let Some(plan) = plan(track, &state) else {

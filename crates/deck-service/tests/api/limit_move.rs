@@ -1107,3 +1107,32 @@ async fn a_long_record_says_that_older_asks_may_be_missing() {
     assert!(prompt.contains("新しい頼み") && !prompt.contains("--- 頼み 2 ---"));
     assert!(prompt.contains("古い頼みは省きました"));
 }
+
+/// 失敗が続いて止めている Track の作業は、次のアカウントにも回さず、利用者が再開したら回す（#1052）。枠切れは失敗に
+/// 数えないが、サブエージェントの別のモデルの枠が切れたターンの失敗は数える。
+#[tokio::test]
+async fn work_of_a_stopped_track_is_moved_only_after_the_user_resumes_it() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let first = started(&h, &app, 1, "opus").await;
+    fail(&h, &first, "t1");
+    fail(&h, &first, "t2");
+    let other = limit(&h, RateLimitKind::Sonnet, 3_600);
+    signal(&h, &first, "t3", LimitSignal::Hit(other));
+    fail(&h, &first, "t3");
+    stop_by_limit(&h, &first, "t4");
+    look(&h);
+    assert_eq!(starts(&h).len(), 1);
+    let asks = h.state().await.attention;
+    let ask = asks.iter().find(|a| a.id.0.starts_with("track-attempts:"));
+    let ask = ask.expect("止めて聞く");
+    assert!(ask.ask.contains("3回続いた"), "{}", ask.ask);
+    let resume = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![0],
+        edits: None,
+    });
+    let answered = answer(&h, &ask.id, resume, "resume").await;
+    assert_eq!(answered.status(), StatusCode::OK);
+    look(&h);
+    assert_eq!(starts(&h).len(), 2);
+    assert_eq!(account_of(&last_start(&h)), "default");
+}

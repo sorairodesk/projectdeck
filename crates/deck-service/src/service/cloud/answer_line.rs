@@ -27,7 +27,7 @@ use crate::service::dot_writes::DotWrite;
 use crate::service::{
     budget_policy, calibration, claude_account, fix_loop, harness, integrity_watch, is_dot_ask,
     is_dot_go, is_dot_write, is_promote, is_release_ask, measurement, overlap_watch,
-    overnight_decide, restart_permission, schedules, stall_watch, worktree_hooks,
+    overnight_decide, restart_permission, schedules, stall_watch, track_attempts, worktree_hooks,
 };
 
 /// 利用者の画面の外で、だれが答えるか。
@@ -137,6 +137,7 @@ pub(in crate::service) fn refusal(
     }
     if restart_permission::is_restart_ask(id)
         || fix_loop::is_fix_stop(id)
+        || track_attempts::is_attempt_stop(id)
         || overlap_watch::is_pair_ask(id)
         || calibration::is_calibration(id)
         // 計測の結果を採るか（#205）。記録だけで、答えても何も動かない。
@@ -235,6 +236,7 @@ mod tests {
         }
         for id in [
             "fix-loop:o:r:1:abc",
+            "track-attempts:t:1",
             "restart-perm:x",
             "calibration:1",
             "measurement:0a",
