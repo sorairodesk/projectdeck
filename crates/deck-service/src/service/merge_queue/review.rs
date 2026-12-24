@@ -711,6 +711,16 @@ impl MergeQueue {
             .is_some_and(|open| open.contains(&pr.number().0))
     }
 
+    #[cfg(test)]
+    pub(super) fn occupy_review_slot(&self, repo: &RepoRef, taken: bool) {
+        let key = (repo_key(repo), u32::MAX, String::new());
+        let slots = &mut self.jobs().slots;
+        match taken {
+            true => slots.insert(key, Slot::Running),
+            false => slots.remove(&key),
+        };
+    }
+
     /// 開いている PR の今の head でなくなった結果と Draft の記録を捨てる（動いているものは残す）。
     fn forget_stale_jobs(&self, repo: &RepoRef, open: &[QueuePr]) {
         let name = repo_key(repo);

@@ -77,6 +77,14 @@ fn done(late: bool) -> String {
     }
 }
 
+impl MergeQueue {
+    /// 衝突のラベルの付いた PR を、間隔を待たずに読み直す。
+    pub(super) fn forget_checked(&self, config: &QueueRepo, number: u32) {
+        let id = (repo_name(config), number);
+        lock(&self.conflicts).checked.remove(&id);
+    }
+}
+
 impl Service {
     /// 衝突している `pr`（head は `head`）にラベルを付け、自動マージを外して、知らせる衝突に足す。どれかを
     /// 確かめられなければ `false` を返してやめ、次の回に足りない分だけを行う。
@@ -201,6 +209,10 @@ impl Service {
         }
         let now = self.clock.now();
         let state = lock(&self.inner).store.state()?;
+        let waiting = |number: u32| {
+            in_repo(&state.merge_queue, config)
+                .any(|e| e.state == MergeQueueState::Waiting && e.pr.number().0 == number)
+        };
         for pr in labelled {
             if pr.from_fork || pr.state != PrState::Open || declared_hold(pr).is_some() {
                 continue;
@@ -210,9 +222,13 @@ impl Service {
                 continue;
             }
             let id = (key.clone(), pr.number);
+            // Deck が止めている PR は、付け直すかを決めず、衝突しているかだけを見る。
+            let stopped;
             {
                 let memory = lock(&queue.conflicts);
-                if held(pr) && !memory.letting_go.contains(&id) {
+                stopped = held(pr) && !memory.letting_go.contains(&id);
+                // 入れ直した件の印と衝突は、[`Service::release_returned`] が見る。
+                if stopped && waiting(pr.number) {
                     continue;
                 }
                 if let Some((head, retry)) = memory.checked.get(&id)
@@ -222,7 +238,7 @@ impl Service {
                     continue;
                 }
             }
-            let not_yet = super::withdraw::not_yet(&state, config, pr, open);
+            let not_yet = stopped || super::withdraw::not_yet(&state, config, pr, open);
             if let Err(error) = self.restore_one(queue, config, pr, &id, not_yet, now) {
                 eprintln!(
                     "deck-service: 衝突の解けた {}#{} の自動マージを戻せない: {error}",

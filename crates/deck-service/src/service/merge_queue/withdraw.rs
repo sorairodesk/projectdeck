@@ -166,9 +166,14 @@ pub(super) fn withdrawn(review: &PrReview) -> bool {
 }
 
 /// Deck が merge を止めている PR か。Deck がキューに入れたか入れかけた（[`HELD_LABEL`] がある）PR では、今の
-/// head がまだレビューを通っていないとき。入れたことのない PR では、待つ決まりで見送っているときだけ
-/// （二重の見送りと差し戻しでは止めない）。キューにある件と、最後に利用者か dot が入れた PR は止めていない。
+/// head がまだレビューを通っていないとき。入れたことのない PR では、待つ決まりに当たるとき（二重の見送りと
+/// 差し戻しだけでは止めない）。キューにある件と、最後に利用者か dot が入れた PR は止めていない。
+///
+/// 入れたことのない PR も、開いたときに `auto-merge.yml` が自動マージを有効にするので、レビューの記録が見送りに
+/// なるのを待たずに決める。止めるのは、Deck が読んで入れる PR だけにする。印を外すのは入れたときなので、読まない
+/// PR（[`super::gate`]）に付けると、待つ理由がなくなっても入らない。
 pub(super) fn withheld(
+    queue: &MergeQueue,
     state: &StoredState,
     config: &QueueRepo,
     pr: &QueuePr,
@@ -178,13 +183,14 @@ pub(super) fn withheld(
     if last.is_some_and(|e| e.state == MergeQueueState::Waiting || entered_by(state, e).is_none()) {
         return false;
     }
-    latest_review(state, config, pr).is_some_and(|review| match last.is_some() || held(pr) {
-        true => !entered_as_read(review, pr),
-        false => {
-            review.state == PrReviewState::Held
-                && super::rules::wait_reason(state, &config.repo, pr, open).is_some()
-        }
-    })
+    if (last.is_some() || held(pr))
+        && let Some(review) = latest_review(state, config, pr)
+    {
+        return !entered_as_read(review, pr);
+    }
+    config.auto_enqueue
+        && super::rules::wait_reason(state, &config.repo, pr, open).is_some()
+        && (queue.pr_gate)(state, &config.repo, pr).is_ok()
 }
 
 /// 衝突で自動マージを外した PR が、衝突が解けても、まだ入れてはいけないか（[`super::conflicts`]）。待つ決まりに
@@ -467,7 +473,7 @@ impl Service {
             }
         }
         for pr in open {
-            if config.agent_review && pr.auto_merge && withheld(&state, config, pr, open) {
+            if config.agent_review && pr.auto_merge && withheld(queue, &state, config, pr, open) {
                 self.stop_merge(queue, config, &mut pr.clone(), None);
             }
         }
@@ -569,6 +575,8 @@ impl Service {
                 return false;
             }
             pr.labels.retain(|l| !l.eq_ignore_ascii_case(HELD_LABEL));
+            // 止めているあいだに衝突を読んだ間隔で、付け直すのを待たせない。
+            queue.forget_checked(config, pr.number);
         }
         true
     }
@@ -785,7 +793,7 @@ impl Service {
         let state = lock(&self.inner).store.state()?;
         for pr in open
             .iter()
-            .filter(|pr| pr.auto_merge && withheld(&state, config, pr, open))
+            .filter(|pr| pr.auto_merge && withheld(queue, &state, config, pr, open))
         {
             if self.stop_merge(queue, config, &mut pr.clone(), None) {
                 self.bot_follow_up_done(&config.repo, pr.number, FollowUp::Withdraw);
