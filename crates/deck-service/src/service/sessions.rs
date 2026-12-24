@@ -536,6 +536,7 @@ impl Service {
             (spec.remote.is_none() && spec.role == SessionRole::Work).then(|| spec.cwd.clone());
         let mut used = self.add_agent_plugins(&mut spec, || self.agent_plugins_for(&targets));
         self.add_mcp_servers(&mut spec);
+        let screen = self.screen_launch(&spec);
         if let Some(harness) = harness {
             super::harness::apply_harness(&mut spec, &harness);
             used.push(harness.used);
@@ -550,6 +551,7 @@ impl Service {
         self.note_agent_config(&started.id, &used);
         self.note_launch(&started.id, stamp);
         self.pump_locked(runtime);
+        screen.bind(&started.id);
         let response = self.bind_started(&started.id, targets, settings);
         if response.is_ok()
             && let Some(dir) = &setup_dir
@@ -888,6 +890,7 @@ impl Service {
             if let Some(once) = once {
                 self.use_budget_once(once);
             }
+            self.note_work_start(role, &response.session);
             Ok((response, Vec::new()))
         })?;
         Ok(response)

@@ -312,11 +312,15 @@ fn open_key_end(text: &str, start: usize) -> usize {
     end
 }
 
-/// 行の頭の番号（`12`・`12:`・`(12)`・`12 | …` など、4桁まで）を外す。外したかも返す。番号と中身が続くときは、
-/// あいだに記号か空白があるものだけを番号とみなす（中身も数字で始まることがある）。
+/// 行の頭の番号（`12`・`12:`・`(12)`・`12 | …` など、6桁まで）を外す。外したかも返す。番号と中身が続くときは、
+/// あいだに記号か空白があるものだけを番号とみなす（中身も数字で始まることがある）。区切りの記号だけの行
+/// （記号が別のマスにある表）も、番号と同じに扱う。
 fn without_line_number(line: &str) -> (bool, &str) {
     let mark = |c: char| c.is_whitespace() || "()[]#:.|（）［］＃：．｜".contains(c);
     let rest = line.trim_start_matches(mark);
+    if rest.is_empty() {
+        return (true, "");
+    }
     let digits: usize = rest
         .chars()
         .take_while(|c| c.is_numeric())
@@ -325,10 +329,10 @@ fn without_line_number(line: &str) -> (bool, &str) {
     let after = &rest[digits..];
     let body = after.trim_start_matches(mark);
     let split = body.is_empty() || body.len() < after.len();
-    if digits > 0 && rest[..digits].chars().count() <= 4 && split {
+    if digits > 0 && rest[..digits].chars().count() <= 6 && split {
         (true, body)
     } else {
-        (line.is_empty(), line)
+        (false, line)
     }
 }
 
@@ -481,6 +485,19 @@ mod tests {
             (Apart, "ここから 説明"),
         ];
         assert_eq!(shown(&beside).concat(), format!("{mask}ここから 説明"));
+        // 番号・区切りの記号・中身が別々のマスにある表。番号は6桁まで。
+        let table = [
+            (Apart, &*begin),
+            (Apart, "99998"),
+            (Apart, "|"),
+            (Apart, "MIIEvQIBADANBgkqhkiG"),
+            (Apart, "99999"),
+            (Apart, "|"),
+            (Apart, "AbCd"),
+            (Apart, "100000 | EfGh"),
+            (Apart, "ここから 説明"),
+        ];
+        assert_eq!(shown(&table).concat(), format!("{mask}ここから 説明"));
         // 頭の行と中身のあいだに、短い文が挟まっていても伏せる。
         let copied = [
             (Apart, &*begin),
