@@ -64,6 +64,8 @@ pub enum Fault {
     ZeroBytes,
     Partial,
     Unknown,
+    /// 相手が標準入力を読まず、子が終わるまで書き込みが戻らない。
+    Stuck,
 }
 
 /// writer 直前の仕掛け。
@@ -221,6 +223,12 @@ impl CliInput for Input {
             Some(Fault::ZeroBytes) => FrameWrite::ZeroBytes,
             Some(Fault::Partial) => FrameWrite::Partial,
             Some(Fault::Unknown) => FrameWrite::Unknown,
+            Some(Fault::Stuck) => {
+                while !self.0.gone.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                FrameWrite::Unknown
+            }
             None => match self.write_line(line) {
                 Ok(()) => FrameWrite::Complete,
                 Err(_) => FrameWrite::Unknown,
