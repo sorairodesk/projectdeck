@@ -1215,7 +1215,7 @@ async function pickPanel({ fresh }, base, gaps) {
         const response = await route.fetch();
         if (!response.ok()) return route.fulfill({ response });
         const body = await response.json();
-        const one = body.works.find((item) => item.project === BOARD_PROJECT) ?? body.works[0];
+        const one = body.works.find((item) => item.work.repo.name === BOARD_PROJECT);
         return route.fulfill({ response, json: { ...body, works: [one] } });
       });
     }
