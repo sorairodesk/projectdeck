@@ -10,14 +10,15 @@
 //! - 企画に順番を使っていないか、そのモデルの枠が残っているアカウントが順番にない。
 //! - 利用者が画面から始めた会話。
 //! - 前に枠切れで回して始めた会話。同じ作業のやり直しは1回だけにし、回り続けないようにする。
-//! - 同じ Track の作業がほかで動いている、PR か Track が終わっている。
+//! - 同じ Track の作業がほかで動いている、Track が終わっている、止まったあとに PR が終わった（止まる前から終わって
+//!   いた PR は、前の段のものかもしれないので見ない）。
 //!
 //! 待つ間に、止まった会話へ続きが頼まれたら（発言がたまっているときも）、その結果を見てから決める。枠切れで
 //! なく終わったら、回すのをやめる。また枠切れなら、届いた頼みも新しい会話に渡す。dot が同じ Track を頼み直した
 //! ら、その指示で始める。新しい会話が始まったら、前の会話は閉じる。同じ作業フォルダで2つ動くことと、PR の知らせが前の会話へ
 //! 届くことを防ぐため。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use deck_agent::{AgentError, AgentRuntime, LimitSeen, LimitSignal, escape_data, is_limit_text};
 use deck_api::{
@@ -108,11 +109,12 @@ fn bound_to<'a>(state: &'a StoredState, session: &SessionId) -> Option<(&'a Trac
 }
 
 /// `from` の続きを、いま始めてよいか。同じ Track の作業がほかで動いていれば `Ok(false)`。もう続けなくてよければ、
-/// そのわけを `Err` で返す。
+/// そのわけを `Err` で返す。`ended` は、止まったときに終わっていた PR（`dot_workers.rs` の `ended_prs`）。
 pub(super) fn still_stopped(
     state: &StoredState,
     track: &TrackId,
     from: &SessionId,
+    ended: Option<&BTreeSet<String>>,
 ) -> Result<bool, &'static str> {
     let Some(track) = state.tracks.iter().find(|t| &t.id == track) else {
         return Err("Track がなくなった");
@@ -120,13 +122,17 @@ pub(super) fn still_stopped(
     if track.archived_at.is_some() || track.column == Column::Done {
         return Err("Track が終わっている");
     }
-    if dot_workers::pr_finished(state, from) {
+    if dot_workers::finished_since(state, from, ended) {
         return Err("PR が merge か close で終わっている");
     }
-    let others = work_sessions(state, track)
+    Ok(!busy_elsewhere(state, track, from))
+}
+
+/// `track` の作業が、`from` のほかで動いているか。
+pub(super) fn busy_elsewhere(state: &StoredState, track: &Track, from: &SessionId) -> bool {
+    work_sessions(state, track)
         .into_iter()
-        .any(|other| &other.id != from && in_motion(other));
-    Ok(!others)
+        .any(|other| &other.id != from && in_motion(other))
 }
 
 /// ターンの途中か、これから始まるか。
@@ -280,7 +286,10 @@ impl Service {
         let Some((track, work)) = bound_to(&state, id) else {
             return Ok(());
         };
-        if still_stopped(&state, &track.id, id) != Ok(true) {
+        // 待つ間に頼まれて、また枠切れで止まったなら、初めに止まったときから見る。
+        let ended = self.limit_ended(id);
+        let ended = ended.unwrap_or_else(|| dot_workers::ended_prs(&state, id));
+        if still_stopped(&state, &track.id, id, Some(&ended)) != Ok(true) {
             return Ok(());
         }
         if !self.started_by_bot(id)? && !dot_workers::auto_started(&state, id) {
@@ -298,6 +307,7 @@ impl Service {
             work.clone(),
             Moving {
                 from: id.clone(),
+                ended,
                 at: self.clock.now(),
                 dot: dot.or_else(|| self.project_dot_origin(&track.project)),
                 prompt: prompt(&state, track, &work, &self.before_of(id, None)),

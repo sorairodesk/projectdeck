@@ -3,11 +3,13 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use axum::extract::ConnectInfo;
 use deck_agent::{
     BackgroundTask, LimitSeen, LimitSignal, LoginState, PauseKind, PauseStop, PauseView, RateLimit,
     RateLimitKind,
 };
-use deck_service::ClaudeAccounts;
+use deck_api::{LIMIT_RESUME_SCREEN, SCHEDULES_SCREEN, SCREEN_HEADER, TOKEN_COOKIE};
+use deck_service::{ApiToken, ClaudeAccounts, ClientAddr, TailscaleIdentity};
 use serde_json::{Value, json};
 
 use crate::common::*;
@@ -208,6 +210,111 @@ async fn nothing_is_sent_when_the_work_moved_on() {
             let again = cancel(&h, &id).await;
             assert_eq!(again.status(), StatusCode::NOT_FOUND);
         }
+    }
+}
+
+/// `issue` の作業の PR `number` が `state` になる。
+pub(crate) fn show_pr(h: &Harness, issue: u32, number: u32, state: PrState) {
+    let mut work = work_summary(issue, Column::InProgress);
+    work.pr = Some(PrRef {
+        number,
+        url: format!("https://example.invalid/{number}"),
+        ..pr(state)
+    });
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+}
+
+/// #1 の Track に #3 もつなぐ。
+pub(crate) async fn two_issues(h: &Harness) -> TrackId {
+    let track = TrackId(track_id(h, 1).await);
+    let link = link_request(TrackItem::Issue(item(3)), "link");
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}/links"), &link).await).await;
+    let more = work_summary(3, Column::InProgress);
+    h.emit(vec![DeckEvent::WorkUpdated(more)]);
+    track
+}
+
+/// `track` の `issue` の作業を、dot が始める。
+pub(crate) async fn start_issue(app: &Router, track: &TrackId, issue: u32, model: &str) -> Value {
+    let arguments = json!({ "track": track, "repo": "o/r", "issue": issue, "model": model,
+                            "prompt": format!("#{issue} を実装する") });
+    let (is_error, text) = tool(app, "project-p", "start_track_session", arguments).await;
+    assert!(!is_error, "{text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+/// 止まる前から終わっていた PR（前の段か、別の Issue のもの）は、この作業の終わりではないので、続ける。止まったあとに
+/// この作業の PR が終われば、続けない（#1702）。
+#[tokio::test]
+async fn only_a_pr_that_ended_after_the_stop_ends_the_wait() {
+    for (case, goes_on) in [
+        ("前の段の PR が merge 済み", true),
+        ("前の段の PR が閉じている", true),
+        ("前の段のあと、この段の PR も merge された", false),
+        ("別の Issue の PR が merge 済み", true),
+        ("待つ間に、別の Issue の PR が merge された", true),
+        ("待つ間に、この Issue の PR が merge された", false),
+        (
+            "別の Issue の PR が開いたまま、この Issue の PR が merge された",
+            false,
+        ),
+        ("待つ間に、Track につないだ PR が merge された", false),
+    ] {
+        let (h, app) = alone().await;
+        let id = if case.starts_with("前の段") {
+            let before = match case {
+                "前の段の PR が閉じている" => PrState::Closed,
+                _ => PrState::Merged,
+            };
+            show_pr(&h, 1, 7, before);
+            started(&h, &app, 1, "opus").await
+        } else {
+            let track = two_issues(&h).await;
+            if case == "別の Issue の PR が merge 済み" {
+                show_pr(&h, 1, 7, PrState::Merged);
+            }
+            let done = start_issue(&app, &track, 3, "opus").await;
+            let id = SessionId(done["session"].as_str().unwrap().into());
+            h.emit(vec![in_state(&id, SessionState::Working)]);
+            id
+        };
+        stop_by_limit(&h, &id, "t1");
+        look(&h);
+        assert_eq!(states(&h).await, [LimitStopState::Waiting], "{case}");
+        match case {
+            "前の段のあと、この段の PR も merge された" => {
+                show_pr(&h, 1, 8, PrState::Open);
+                look(&h);
+                assert_eq!(states(&h).await, [LimitStopState::Waiting], "{case}");
+                show_pr(&h, 1, 8, PrState::Merged);
+            }
+            "待つ間に、別の Issue の PR が merge された" => {
+                show_pr(&h, 1, 7, PrState::Merged);
+            }
+            "待つ間に、この Issue の PR が merge された" => {
+                show_pr(&h, 3, 8, PrState::Merged);
+            }
+            "別の Issue の PR が開いたまま、この Issue の PR が merge された" => {
+                show_pr(&h, 1, 7, PrState::Open);
+                show_pr(&h, 3, 8, PrState::Merged);
+            }
+            "待つ間に、Track につないだ PR が merge された" => {
+                // PR は、この Track にない Issue の作業にだけ出る。
+                let path = format!("/v2/tracks/{}/links", track_id(&h, 1).await);
+                let link = link_request(TrackItem::Pr(item(12)), "pr");
+                let _: Track = read(h.post(&path, &link).await).await;
+                show_pr(&h, 5, 12, PrState::Merged);
+            }
+            _ => {}
+        }
+        for _ in 0..3 {
+            h.advance(BACK);
+            look(&h);
+        }
+        assert_eq!(asked(&h, &id), usize::from(goes_on), "{case}");
+        assert_eq!(told(&h, "失敗しました"), 0, "{case}");
+        answered(&h, &id, "t2");
+        assert!(states(&h).await.is_empty(), "{case}");
     }
 }
 
@@ -921,6 +1028,74 @@ async fn a_restart_neither_forgets_nor_repeats() {
     assert_eq!(lines(&h, "サービスが止まりました").await, 0);
 }
 
+/// 続きがまた枠切れで止まっても、初めに止まったときから見る。間にこの段の PR が終わっていれば、もう続けない。
+#[tokio::test]
+async fn a_pr_that_ended_between_two_stops_ends_the_wait() {
+    for ends in [false, true] {
+        let (h, app) = alone().await;
+        show_pr(&h, 1, 7, PrState::Merged);
+        let id = started(&h, &app, 1, "opus").await;
+        stop_by_limit(&h, &id, "t1");
+        h.advance(BACK);
+        assert_eq!(asked(&h, &id), 1);
+        if ends {
+            show_pr(&h, 1, 8, PrState::Merged);
+        }
+        stop_by_limit(&h, &id, "t2");
+        h.advance(BACK);
+        h.advance(600);
+        assert_eq!(asked(&h, &id), if ends { 1 } else { 2 });
+    }
+}
+
+/// 前の段の PR が merge 済みでも、同じ Track のほかの会話が動いている間は待ち、手が空いてから1回だけ頼む。
+#[tokio::test]
+async fn the_wait_after_a_merged_step_lets_the_other_conversation_finish() {
+    let (h, app) = alone().await;
+    show_pr(&h, 1, 7, PrState::Merged);
+    let other = by_user(&h, 1).await;
+    h.advance(10);
+    let id = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &id, "t1");
+    for _ in 0..3 {
+        h.advance(BACK);
+        look(&h);
+    }
+    assert_eq!(asked(&h, &id), 0, "ほかの会話が動いている");
+    h.emit(vec![in_state(&other, SessionState::Idle)]);
+    h.advance(10);
+    look(&h);
+    assert_eq!(asked(&h, &id), 1);
+}
+
+/// 止まったときに終わっていた PR は、再起動しても覚えている。覚えていない前の版の記録は、今の様子だけで決める。
+#[tokio::test]
+async fn the_prs_that_had_ended_survive_a_restart() {
+    for old_file in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let id = {
+            let h = open(dir.path(), None);
+            show_pr(&h, 1, 7, PrState::Merged);
+            let id = stop_in(&h).await;
+            assert_eq!(states(&h).await, [LimitStopState::Waiting]);
+            h.service.shutdown();
+            id
+        };
+        let mut file = stops_file(dir.path());
+        let stop = file["stops"][0].as_object_mut().unwrap();
+        assert_eq!(stop["ended"], json!(["https://example.invalid/7"]));
+        if old_file {
+            stop.remove("ended");
+            std::fs::write(dir.path().join("limit-stops.json"), file.to_string()).unwrap();
+        }
+        let h = open(dir.path(), Some(3_600));
+        show_pr(&h, 1, 7, PrState::Merged);
+        h.advance(10);
+        h.advance(BACK);
+        assert_eq!(sent(&h, &id), usize::from(!old_file));
+    }
+}
+
 /// 前の版に戻している間に進んだ会話には、進め直しても送らない（前の版は、この記録を読まず、消しもしない）。
 #[tokio::test]
 async fn a_conversation_that_moved_on_in_an_older_version_is_left_alone() {
@@ -1190,4 +1365,69 @@ async fn a_broken_record_does_not_stop_the_deck() {
 fn stops_file(dir: &Path) -> Value {
     let path = dir.join("limit-stops.json");
     std::fs::read_to_string(path).map_or(Value::Null, |text| serde_json::from_str(&text).unwrap())
+}
+
+/// 全体の設定を変えられるのは、画面を開いている人だけ。会話ごとの「続けない」は減らす側なので、トークンでも
+/// できる（#1711）。トークンのない Deck は、ほかの試験の [`switch`] で見ている。
+#[tokio::test]
+async fn only_a_person_at_the_screen_switches_the_setting() {
+    const HOST: &str = "127.0.0.1:18767";
+    const ALICE: &str = "alice@example.com";
+    let (h, _app, id) = stopped().await;
+    let token = "0123456789abcdef".repeat(4);
+    h.service
+        .enable_api_token(ApiToken::new(&token).unwrap())
+        .unwrap();
+    h.service
+        .enable_tailscale_identity(TailscaleIdentity::new(&[ALICE.into()], false))
+        .unwrap();
+    let send = async |path: &str, headers: Vec<(&'static str, String)>, body: Value| {
+        let mut request = Request::post(path)
+            .header(header::HOST, HOST)
+            .header(header::CONTENT_TYPE, "application/json");
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let mut request = request.body(Body::from(body.to_string())).unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(ClientAddr::relayed(
+                "127.0.0.1:40000".parse().unwrap(),
+                "127.0.0.1:50000".parse().unwrap(),
+            )));
+        h.raw(request).await
+    };
+    let bearer = ("authorization", format!("Bearer {token}"));
+    let cookie = ("cookie", format!("{TOKEN_COOKIE}={token}"));
+    let tailscale = ("tailscale-user-login", ALICE.to_owned());
+    let mark = (SCREEN_HEADER, LIMIT_RESUME_SCREEN.to_owned());
+    let origin = ("origin", format!("http://{HOST}"));
+
+    for person in [&cookie, &tailscale] {
+        for enabled in [true, false] {
+            let headers = vec![person.clone(), mark.clone(), origin.clone()];
+            let body = json!({ "enabled": enabled });
+            let shown: LimitResumeList = read(send(LIMIT_RESUME_PATH, headers, body).await).await;
+            assert_eq!(shown.enabled, enabled);
+        }
+    }
+    let other = (SCREEN_HEADER, SCHEDULES_SCREEN.to_owned());
+    for headers in [
+        vec![bearer.clone()],
+        vec![bearer.clone(), mark.clone(), origin.clone()],
+        vec![cookie.clone()],
+        vec![tailscale.clone()],
+        vec![tailscale.clone(), mark.clone()],
+        vec![tailscale.clone(), origin.clone()],
+        vec![tailscale.clone(), other, origin.clone()],
+    ] {
+        let sent = send(LIMIT_RESUME_PATH, headers, json!({ "enabled": true })).await;
+        error(sent, ApiErrorKind::Forbidden).await;
+    }
+    assert!(!h.service.limit_resumes().unwrap().enabled);
+
+    let body = json!({ "session": id.0 });
+    let left: LimitResumeList =
+        read(send(LIMIT_RESUME_CANCEL_PATH, vec![bearer], body).await).await;
+    assert!(left.stops.is_empty());
 }

@@ -415,6 +415,7 @@ impl BotControlStatus {
                         &[
                             "自動レビュー、クラウドと窓口のエージェント",
                             "あなたが始めて動いている作業（bot が仕事を頼んだ会話は、手が空くと終わります）",
+                            "開いているターミナルと、その中で動いているコマンド（エージェントが開いた分も残ります。画面の「その他」にある「ターミナル」で閉じられます）",
                             "もう自動マージが有効な PR の merge",
                         ],
                     ),
@@ -707,6 +708,17 @@ mod tests {
         now.phase = BotPhase::Running;
         assert_eq!(now.blocking().count(), 0);
         assert_eq!(now.remaining().count(), 3);
+    }
+
+    /// ターミナルは bot の実行ではないので、停止では閉じない（docs/github.md の「停止済みが言えること」）。
+    #[test]
+    fn stopping_tells_that_terminals_stay_open() {
+        let confirm = status(BotPhase::Running)
+            .confirm(BotOperation::Pause)
+            .unwrap();
+        let goes_on = confirm.parts.iter().find(|p| p.title == Some("続くもの"));
+        let lines = goes_on.unwrap().lines.join("\n");
+        assert!(lines.contains("ターミナル") && lines.contains("エージェントが開いた分も"));
     }
 
     #[test]

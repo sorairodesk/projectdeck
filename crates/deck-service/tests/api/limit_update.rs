@@ -12,7 +12,9 @@ use crate::limit_move::{
     HERE, ask_start, deck, enable, finished, limit, look, said, say_to, sent_to, started, starts,
     stop_by_limit, told, track_id,
 };
-use crate::limit_resume::{BACK, by_user, cancel, move_to, open, sent, states, stop_again, switch};
+use crate::limit_resume::{
+    BACK, by_user, cancel, move_to, open, sent, show_pr, states, stop_again, switch,
+};
 
 /// Deck が送る文の全部にある言葉。
 const DECK: &str = "Deck";
@@ -192,8 +194,8 @@ async fn a_record_of_an_older_version_is_not_asked_either() {
     assert_eq!(sent_to(&h, &id, DECK), 0);
 }
 
-/// 更新の準備の間に、裏のサブエージェントだけが止まった。
-fn stop_agent(h: &Harness, id: &SessionId) {
+/// 更新の準備の間に、裏のサブエージェントが止まった。`own_turn` は、CLI が自分で始めたターンも一緒に止まったか。
+fn stop_agent(h: &Harness, id: &SessionId, own_turn: bool) {
     let agent = BackgroundTask {
         id: "a1".into(),
         kind: "local_agent".into(),
@@ -202,10 +204,13 @@ fn stop_agent(h: &Harness, id: &SessionId) {
     let stop = PauseStop {
         session: id.clone(),
         at: h.clock.now(),
-        kind: PauseKind::AgentsOnly,
+        kind: match own_turn {
+            true => PauseKind::Turn,
+            false => PauseKind::AgentsOnly,
+        },
         tools: Vec::new(),
         agents: vec![agent],
-        own_turn: false,
+        own_turn,
         stopped_by_other: false,
     };
     h.runtime.0.lock().unwrap().fake.pending_stops.push(stop);
@@ -224,7 +229,7 @@ async fn a_put_off_update_does_not_wake_a_limited_conversation() {
             decline(&h, &id, "この会話は続けない").await;
         }
         h.service.start_drain(600, true).unwrap();
-        stop_agent(&h, &id);
+        stop_agent(&h, &id, false);
         h.service.stop_drain().unwrap();
         rounds(&h);
         assert_eq!(sent_to(&h, &id, DECK), 0, "{declined}");
@@ -347,7 +352,7 @@ async fn a_conversation_that_went_on_by_itself_hears_about_the_lost_work() {
         let mut h = open(dir.path(), None);
         let id = limited(&h).await;
         h.service.start_drain(600, true).unwrap();
-        stop_agent(&h, &id);
+        stop_agent(&h, &id, false);
         h.emit(vec![
             said(&id, 700, MessageRole::Assistant, "次へ進みます"),
             finished(&id, "own", false),
@@ -404,4 +409,41 @@ async fn a_declined_conversation_is_not_moved_to_the_next_account() {
     rounds(&h);
     assert_eq!(starts(&h).len(), 1);
     assert!(states(&h).await.is_empty());
+}
+
+/// 枠切れの間に CLI が自分で始めたターンが止まり、更新を見送ったときも、枠が戻るまで待つ。そのあと CLI が自分で
+/// 進めば、止まったことを1回だけ知らせる。
+#[tokio::test]
+async fn a_turn_of_its_own_stopped_while_limited_is_not_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = open(dir.path(), None);
+    let id = limited(&h).await;
+    h.service.start_drain(600, true).unwrap();
+    stop_agent(&h, &id, true);
+    h.service.stop_drain().unwrap();
+    rounds(&h);
+    assert_eq!(sent_to(&h, &id, DECK), 0);
+    h.emit(vec![
+        said(&id, 700, MessageRole::Assistant, "次へ進みます"),
+        finished(&id, "own", false),
+    ]);
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    rounds(&h);
+    assert_eq!(sent_to(&h, &id, "サブエージェント `a1`"), 1);
+    assert_eq!(sent_to(&h, &id, DECK), 1);
+}
+
+/// 前の段の PR が merge 済みの作業は、更新をはさんでも、枠が戻ったあとに1回だけ続ける（#1702 との重なり）。
+#[tokio::test]
+async fn work_whose_earlier_step_was_merged_goes_on_after_an_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = open(dir.path(), None);
+    show_pr(&h, 1, 7, PrState::Merged);
+    let id = limited(&h).await;
+    let h = update(dir.path(), h);
+    assert_eq!(sent_to(&h, &id, DECK), 0);
+    h.advance(BACK);
+    h.advance(600);
+    assert_eq!((sent_to(&h, &id, DECK), sent(&h, &id)), (1, 1));
+    assert_eq!(sent_to(&h, &id, "コマンド `b1`"), 1);
 }

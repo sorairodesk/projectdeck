@@ -789,6 +789,10 @@ impl Service {
         // 頼む（`limit_resume.rs`、#1223）。続けないと決めたあとに、こちらから頼まない（#1698）。
         if next.is_none() && self.limit_decides(id) {
             self.drop_continuation(runtime, id);
+            lock(&self.dot_workers).change_paused(id, |entry| {
+                entry.left_to_limit = true;
+                true
+            });
             return Outcome::Done;
         }
         let by_bot = match &next {

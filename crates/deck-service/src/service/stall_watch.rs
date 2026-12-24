@@ -29,7 +29,8 @@
 //! 4. **作業中の Track の取り残し**（#49）：しまっていない作業中の列の Track で、次のどれにも当たらない
 //!    もの。紐づいたセッションが動いている（ターンの途中、起こす順番待ち、権限や入力の待ち）か、Deck の外で
 //!    使われていて終わっていない。開いた PR があり、CI・レビュー・キューのどれかを待っている（CI が落ちた
-//!    PR は待っていない。状態の読めない PR は待っているものとする）。前の Track か区画の順番を待っている
+//!    PR は待っていない。ただし CI の直しを止めた PR（`fix_loop.rs`）は、利用者の決めを待っている。状態の
+//!    読めない PR は待っているものとする）。前の Track か区画の順番を待っている
 //!    （`auto_start` を始める前、前の Track が終わっていない）。ホストの空きか Claude の利用枠の戻りを待って
 //!    いて、Deck が始める（`start_queue.rs`）。Track の作業かセッションについて、利用者の
 //!    答えを待つ判断待ちが開いている。クラウドで作業している。失敗で終わったセッションの止まり（上の 2）で
@@ -114,6 +115,7 @@ use serde::{Deserialize, Serialize};
 use super::attention_stale::{is_open, unneeded};
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
+use super::merge_queue::notices::repo_key;
 use super::merge_queue::stuck::StuckPrs;
 use super::moved::MovedMemo;
 use super::todo_notice::BUSY_LIMIT;
@@ -252,6 +254,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) queued: &'a dyn Fn(&TrackId) -> bool,
     /// 作業の失敗が続いて、利用者の判断を待っている Track（#1052）。
     pub(crate) stopped: &'a dyn Fn(&TrackId) -> bool,
+    /// CI の直しを止めて、続けるかを利用者に聞いたか、止めたままと決めた PR か（`fix_loop.rs`）。
+    pub(crate) fix_stopped: &'a dyn Fn(&GitHubItem) -> bool,
     /// 今の設定にある企画とリポジトリ。分からなければ `None`（保存の企画には、設定から外したものも残り、
     /// 設定を変えて起動した直後は、取得が終わるまで新しいものがない）。
     pub(crate) configured: Option<&'a [ProjectSummary]>,
@@ -1106,7 +1110,7 @@ impl StallWatch {
             {
                 continue;
             }
-            let Some(pr) = pr_look(track, state, &prs) else {
+            let Some(pr) = pr_look(track, state, &prs, inputs.fix_stopped) else {
                 continue;
             };
             let ids = tracks::track_session_ids(track, &state.bindings);
@@ -1503,6 +1507,7 @@ fn pr_look(
     track: &Track,
     state: &StoredState,
     prs: &HashMap<GitHubItem, (&PrRef, WorkRef)>,
+    fix_stopped: &dyn Fn(&GitHubItem) -> bool,
 ) -> Option<LeftPr> {
     let items = track_prs(track, state);
     if items.is_empty() {
@@ -1510,6 +1515,7 @@ fn pr_look(
     }
     let mut failed = None;
     let mut merged = false;
+    let mut kept = false;
     for item in &items {
         // 状態の読めない PR は、待っているものとする。
         let (pr, _) = prs.get(item)?;
@@ -1517,6 +1523,10 @@ fn pr_look(
             PrState::Open | PrState::Draft => {
                 if pr.ci != Some(CiState::Failed) {
                     return None;
+                }
+                if fix_stopped(item) {
+                    kept = true;
+                    continue;
                 }
                 failed.get_or_insert_with(|| {
                     format!(
@@ -1530,6 +1540,10 @@ fn pr_look(
             PrState::Merged => merged = true,
             PrState::Closed => {}
         }
+    }
+    // 直しを止めた PR しか開いていなければ、CI が通るか閉じるまで、利用者の決めを待っている（#1704）。
+    if failed.is_none() && kept {
+        return None;
     }
     Some(match failed {
         Some(name) => LeftPr::Failed(name),
@@ -1751,6 +1765,7 @@ impl Service {
         let queued = |id: &TrackId| queued.contains(id);
         let configured = self.configured_projects();
         let stuck = self.stuck_prs();
+        let fix_stopped = self.fix_stopped_prs();
         let inputs = Inputs {
             todo: &todo,
             noticed: &noticed,
@@ -1762,6 +1777,7 @@ impl Service {
             cloud: &cloud,
             queued: &queued,
             stopped: &|id| self.track_stopped(id),
+            fix_stopped: &|pr| fix_stopped.contains(&repo_key(pr)),
             configured: configured.as_deref(),
             stuck: &stuck,
         };
@@ -2329,6 +2345,7 @@ mod tests {
                     cloud: &cloud,
                     queued: &queued,
                     stopped: &|_| false,
+                    fix_stopped: &|_| false,
                     configured: None,
                     stuck: &self.stuck,
                 },

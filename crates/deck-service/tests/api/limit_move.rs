@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::common::*;
+use crate::limit_resume::show_pr;
 use deck_agent::{
     ClaudeAccount, LimitSeen, LimitSignal, LoginCheck, LoginState, RateLimit, RateLimitKind,
     RateLimitSource, StartedBy,
@@ -440,7 +441,8 @@ async fn the_move_is_dropped_when_the_next_account_is_gone() {
     assert_eq!(starts(&h).len(), 1);
 }
 
-/// 続きを待つ間にサービスを起こし直しても、1回だけ始まり、前の会話は終わった扱いになる。
+/// 続きを待つ間にサービスを起こし直しても、1回だけ始まり、前の会話は終わった扱いになる。前の段の PR が merge 済みでも
+/// 変わらない。
 #[tokio::test]
 async fn a_waiting_move_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -465,6 +467,7 @@ async fn a_waiting_move_survives_a_restart() {
     set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
     let track = track_id(&h, 1).await;
     adopt(&h, &track, "adopt-1").await;
+    show_pr(&h, 1, 7, PrState::Merged);
     let app = mcp_router(h.service.clone());
     let first = started(&h, &app, 1, "opus").await;
     stop_by_limit(&h, &first, "t1");
@@ -472,6 +475,7 @@ async fn a_waiting_move_survives_a_restart() {
     drop((h, app));
 
     let h = open();
+    show_pr(&h, 1, 7, PrState::Merged);
     // 枠切れの記録は、選んだ対応の隣に残す。この試験では残していないので入れ直す。
     let here = HostId(HERE.into());
     let session = limit(&h, RateLimitKind::Session, 3_600);
@@ -876,6 +880,25 @@ async fn the_track_is_looked_at_again_before_the_move() {
     assert_eq!(starts(&h).len(), 2);
     assert_eq!(badge(&h, 1).await, None);
     assert_eq!(told(&h, "次のアカウントでは続けられませんでした"), 1);
+}
+
+/// 前の段の PR が merge 済みで、この段の PR がまだない Track でも回す（#1702）。待つ間にこの段の PR が終わったら、
+/// 続けずに知らせる。
+#[tokio::test]
+async fn an_earlier_merged_step_does_not_stop_the_move() {
+    for ends in [false, true] {
+        let (h, app) = deck(TEAM_FIRST).await;
+        show_pr(&h, 1, 7, PrState::Merged);
+        let first = started(&h, &app, 1, "opus").await;
+        stop_by_limit(&h, &first, "t1");
+        if ends {
+            show_pr(&h, 1, 8, PrState::Merged);
+        }
+        look(&h);
+        assert_eq!(starts(&h).len(), if ends { 1 } else { 2 });
+        let told = told(&h, "次のアカウントでは続けられませんでした");
+        assert_eq!(told, usize::from(ends));
+    }
 }
 
 /// 枠切れで失敗したターンの頼みは、何件あっても、あとの発言がどれだけ多くても、古い順に渡す。
