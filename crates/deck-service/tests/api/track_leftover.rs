@@ -306,6 +306,67 @@ async fn a_track_worked_outside_is_told_in_preview_but_not_in_wip() {
     }
 }
 
+/// bot を長く止めるか、切り替えの準備（ドレイン）で待ったあとに再開しても、止めていた時間を「止まり」と数えて
+/// 利用者に知らせない（#1703）。再開してからの長さが足りれば、知らせる。
+#[tokio::test]
+async fn time_spent_paused_is_not_a_stall() {
+    for drained in [false, true] {
+        let h = served(MemoryStore::default(), None);
+        h.works.lock().unwrap().projects[0].repos = vec![work_ref(1).repo];
+        h.service.poll_works().unwrap();
+        add_dot(&h).await;
+        let app = mcp_router(h.service.clone());
+        set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+        move_to(&h, 1, Column::Todo, "adopt").await;
+        let started = begin(&h, &app, 1).await;
+        let session = started["session"].as_str().unwrap().to_owned();
+        put_state(&h, &session, SessionState::Idle);
+        move_to(&h, 1, Column::InProgress, "wip1").await;
+        let rounds = |n: u32| {
+            for _ in 0..n {
+                h.advance(5 * 60);
+                round(&h);
+            }
+        };
+        rounds(8);
+        assert_eq!(sent(&h, "作業中の列にありますが").len(), 1);
+        // もう1つの Track の PR は、いま CI が通った。
+        move_to(&h, 2, Column::InProgress, "wip2").await;
+        {
+            let mut found = pr(PrState::Open);
+            found.number = 9;
+            found.head_sha = Some("abcdef1234".into());
+            found.ci = Some(CiState::Passed);
+            h.works.lock().unwrap().works[1].pr = Some(found);
+        }
+        h.service.poll_works().unwrap();
+        rounds(1);
+        match drained {
+            true => drop(h.service.start_drain(4 * 3600, false).unwrap()),
+            false => pause_bot(&h),
+        }
+        rounds(36);
+        match drained {
+            true => drop(h.service.stop_drain().unwrap()),
+            false => resume_bot(&h),
+        }
+        let stalls = async || {
+            let open = h.state().await.attention;
+            open.iter()
+                .filter(|a| a.id.0.starts_with("stall:"))
+                .map(|a| a.ask.clone())
+                .collect::<Vec<_>>()
+        };
+        rounds(2);
+        assert!(stalls().await.is_empty(), "{:?}", stalls().await);
+        rounds(12);
+        let told = stalls().await;
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told.iter().any(|t| t.contains("o/r#9")), "{told:?}");
+        assert!(told.iter().any(|t| t.contains("動かない")), "{told:?}");
+    }
+}
+
 /// 2段目の PR まで merge した作業中の Track は、前の段の PR の状態が取れず、止まりの見張りが見ないので、
 /// ここで知らせる。
 #[tokio::test]
