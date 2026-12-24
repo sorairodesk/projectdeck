@@ -35,6 +35,7 @@ mod icon_suggest;
 mod idea_judgments;
 mod ideas;
 mod lane_drift;
+mod limit_move;
 mod limits;
 mod mcp_scopes;
 mod mcp_usage;

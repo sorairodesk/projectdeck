@@ -1,0 +1,702 @@
+//! 利用枠が切れて止まった作業を、次のアカウントの新しい会話で続ける（#683 の2段目）。
+
+use std::sync::Arc;
+
+use crate::common::*;
+use deck_agent::{
+    ClaudeAccount, LimitSeen, LimitSignal, LoginCheck, LoginState, RateLimit, RateLimitKind,
+    RateLimitSource, StartedBy,
+};
+use deck_service::ClaudeAccounts;
+
+/// 名前のあるアカウントは、フォルダがあってログイン済み（`team` だけは、答えを決められる）。
+struct Login(LoginState);
+
+impl LoginCheck for Login {
+    fn check(&self, _: Option<&RemoteHost>, account: &ClaudeAccount) -> LoginState {
+        match account.name.as_str() {
+            "team" => LoginState::Ready,
+            _ => self.0.clone(),
+        }
+    }
+}
+
+const HERE: &str = "server";
+const FULL: &str = "You've hit your session limit · resets 3:45pm";
+const TEAM_FIRST: &str = r#"["team", "default"]"#;
+
+fn enable(h: &Harness, order: &str, others: LoginState) {
+    let text = format!(
+        r#"{{"accounts": {{"team": {{"config_dir": "~/.claude-team"}},
+                          "personal": {{"config_dir": "~/.claude-personal"}}}},
+            "order": {order}}}"#
+    );
+    let accounts = ClaudeAccounts::read(&text, &[HERE], &["p"]).unwrap();
+    h.service
+        .enable_claude_accounts(accounts, Arc::new(Login(others)))
+        .unwrap();
+}
+
+/// 企画の dot と、順番（`order`）と、Todo の Track（#1・#2）がある Harness。
+async fn deck_with(order: &str, slots: u32, dots: Option<std::path::PathBuf>) -> (Harness, Router) {
+    let devices = Devices::in_memory(Vec::new())
+        .serving(HostId(HERE.into()), Vec::new())
+        .limiting([(HostId(HERE.into()), slots)].into());
+    let h = harness_full(MemoryStore::default(), dots, true, None, devices);
+    h.service.poll_works().unwrap();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    for issue in [1, 2] {
+        let id = track_id(&h, issue).await;
+        adopt(&h, &id, &format!("adopt-{issue}")).await;
+    }
+    enable(&h, order, LoginState::Ready);
+    let app = mcp_router(h.service.clone());
+    (h, app)
+}
+
+async fn deck(order: &str) -> (Harness, Router) {
+    deck_with(order, 4, None).await
+}
+
+async fn track_id(h: &Harness, issue: u32) -> String {
+    card_of(&h.state().await, issue).track.id.0
+}
+
+/// dot が、Issue の作業を `model` で始める。
+async fn ask_start(h: &Harness, app: &Router, issue: u32, model: &str) -> serde_json::Value {
+    let arguments = serde_json::json!({
+        "track": track_id(h, issue).await,
+        "prompt": format!("#{issue} を実装する"),
+        "model": model,
+    });
+    let (is_error, text) = tool(app, "project-p", "start_track_session", arguments).await;
+    assert!(!is_error, "{text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+/// dot が始めて、動き出した作業。会話には最初の指示が残る。
+async fn started(h: &Harness, app: &Router, issue: u32, model: &str) -> SessionId {
+    let done = ask_start(h, app, issue, model).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let id = SessionId(done["session"].as_str().unwrap().into());
+    let first = last_start(h).prompt.unwrap();
+    h.emit(vec![
+        in_state(&id, SessionState::Working),
+        said(&id, 1, MessageRole::User, &first),
+    ]);
+    id
+}
+
+fn starts(h: &Harness) -> Vec<LaunchSpec> {
+    let works = |spec: &LaunchSpec| spec.role == SessionRole::Work;
+    h.launched().into_iter().filter(works).collect()
+}
+
+fn last_start(h: &Harness) -> LaunchSpec {
+    starts(h).pop().expect("起動していない")
+}
+
+fn account_of(spec: &LaunchSpec) -> &str {
+    let name = |account: &ClaudeAccount| account.name.clone();
+    match spec.claude_account.as_ref().map(name).as_deref() {
+        Some("team") => "team",
+        Some("personal") => "personal",
+        Some(_) => "ほか",
+        None => "default",
+    }
+}
+
+fn last_session(h: &Harness) -> SessionId {
+    last_start(h).session_id.expect("bot の起動は ID を決める")
+}
+
+fn in_state(id: &SessionId, state: SessionState) -> DeckEvent {
+    let mut moved = session(&id.0, state);
+    moved.role = Some(SessionRole::Work);
+    moved.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    moved.host = HostId(HERE.into());
+    DeckEvent::SessionUpdated(moved)
+}
+
+fn said(id: &SessionId, seq: u32, role: MessageRole, text: &str) -> DeckEvent {
+    DeckEvent::MessageAppended(ConversationMessage {
+        role,
+        ..message(&id.0, seq, vec![text_block(text)])
+    })
+}
+
+fn finished(id: &SessionId, turn: &str, is_error: bool) -> DeckEvent {
+    DeckEvent::TurnFinished(TurnFinished {
+        session: id.clone(),
+        turn_id: Some(TurnId(turn.into())),
+        is_error,
+        stop_reason: is_error.then(|| "stop_sequence".into()),
+        duration_ms: 1,
+        usage: Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cost_usd: 0.0,
+        },
+    })
+}
+
+fn limit(h: &Harness, kind: RateLimitKind, secs: i64) -> RateLimit {
+    RateLimit {
+        kind,
+        until: Timestamp::from_unix_secs(h.clock.now().unix_secs() + secs),
+        source: RateLimitSource::Event,
+        overage: false,
+    }
+}
+
+/// `id` のターンに届いた利用枠の知らせ。
+fn signal(h: &Harness, id: &SessionId, turn: &str, signal: LimitSignal) {
+    let seen = LimitSeen {
+        session: id.clone(),
+        host: HostId(HERE.into()),
+        model: Some("claude-opus-x".into()),
+        turn: Some(TurnId(turn.into())),
+        signal,
+    };
+    h.runtime.0.lock().unwrap().fake.pending_limits.push(seen);
+}
+
+/// `id` のターンが、1時間後に戻る利用枠切れで失敗する。
+fn stop_by_limit(h: &Harness, id: &SessionId, turn: &str) {
+    let limit = limit(h, RateLimitKind::Session, 3_600);
+    signal(h, id, turn, LimitSignal::Hit(limit));
+    fail(h, id, turn);
+}
+
+fn fail(h: &Harness, id: &SessionId, turn: &str) {
+    h.emit(vec![
+        finished(id, turn, true),
+        in_state(id, SessionState::Idle),
+    ]);
+}
+
+/// 定期の見回り。回るかを見るために、続けて2回。
+fn look(h: &Harness) {
+    for _ in 0..2 {
+        h.service.start_ready_tracks().unwrap();
+        h.service.pump_runtime();
+    }
+}
+
+fn closes(h: &Harness) -> Vec<SessionId> {
+    let calls = h.runtime.calls().into_iter();
+    calls
+        .filter_map(|call| match call {
+            RuntimeCall::Close(id) => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// dot に送った知らせのうち、`text` を含むもの。
+fn told(h: &Harness, text: &str) -> usize {
+    let dots = |spec: &LaunchSpec| spec.role == SessionRole::Coordinator;
+    let first = h
+        .launched()
+        .into_iter()
+        .filter(dots)
+        .filter_map(|spec| spec.prompt);
+    let sent = h.sent().into_iter().map(|(_, text)| text);
+    first.chain(sent).filter(|sent| sent.contains(text)).count()
+}
+
+async fn badge(h: &Harness, issue: u32) -> Option<String> {
+    let order = card_of(&h.state().await, issue).display.order;
+    order.and_then(|order| order.badge).map(|badge| badge.label)
+}
+
+async fn state_of(h: &Harness, id: &SessionId) -> SessionState {
+    let sessions = h.state().await.sessions;
+    sessions.into_iter().find(|s| &s.id == id).unwrap().state
+}
+
+/// 枠切れで止まった作業は、次のアカウントの新しい会話で1回だけ続ける。前の会話は閉じ、dot には失敗として
+/// 知らせない。続きの会話がまた枠切れで止まったら、もう回さずに知らせる。枠が戻れば、先頭で始まる。
+#[tokio::test]
+async fn work_stopped_by_a_limit_continues_once_on_the_next_account() {
+    let (h, app) = deck(r#"["team", "default", "personal"]"#).await;
+    let first = started(&h, &app, 1, "opus").await;
+    assert_eq!(account_of(&last_start(&h)), "team");
+    h.emit(vec![
+        said(&first, 5, MessageRole::Assistant, "解析まで書きました"),
+        said(&first, 6, MessageRole::User, "CI も直してください"),
+        said(&first, 7, MessageRole::Assistant, FULL),
+    ]);
+
+    stop_by_limit(&h, &first, "t1");
+    assert_eq!(told(&h, "失敗しました"), 0);
+    look(&h);
+    assert_eq!(starts(&h).len(), 2, "1回だけ始める");
+    let spec = last_start(&h);
+    assert_eq!(account_of(&spec), "default");
+    assert_eq!(spec.model.as_deref(), Some("opus"), "頼まれたモデルのまま");
+    assert_eq!(spec.started_by, StartedBy::Bot);
+    let prompt = spec.prompt.as_deref().unwrap();
+    for part in [
+        "利用枠が切れて途中で止まりました",
+        "git status",
+        "Issue o/r#1",
+        "［前の会話が受けた最初の指示］\n#1 を実装する",
+        "CI も直してください",
+        "解析まで書きました",
+    ] {
+        assert!(prompt.contains(part), "{part} がない: {prompt}");
+    }
+    assert!(!prompt.contains(FULL), "{prompt}");
+    assert_eq!(
+        prompt.matches("［Deck での進め方］").count(),
+        1,
+        "進め方は1回だけ: {prompt}"
+    );
+    assert_eq!(closes(&h), std::slice::from_ref(&first), "前の会話は閉じる");
+    assert_eq!(state_of(&h, &first).await, SessionState::Done);
+    let second = last_session(&h);
+    let card = card_of(&h.state().await, 1);
+    assert!(card.sessions.iter().any(|s| s.session == second));
+
+    // 続きの会話の枠も切れた。3つ目のアカウントが空いていても、もう回さない。
+    h.emit(vec![in_state(&second, SessionState::Working)]);
+    stop_by_limit(&h, &second, "t2");
+    look(&h);
+    assert_eq!(starts(&h).len(), 2);
+    assert_eq!(told(&h, "失敗しました"), 1, "dot に知らせる");
+
+    // 枠が戻れば、次に始める作業は先頭から。
+    h.advance(3_600);
+    started(&h, &app, 2, "opus").await;
+    assert_eq!(account_of(&last_start(&h)), "team");
+}
+
+/// 回さない場面。どれも、今までどおり失敗を dot に知らせる。
+#[tokio::test]
+async fn work_is_not_moved_when_there_is_no_reason_or_no_room() {
+    let run = async |order: &str, stop: &dyn Fn(&Harness, &SessionId)| {
+        let (h, app) = deck(order).await;
+        let id = started(&h, &app, 1, "opus").await;
+        stop(&h, &id);
+        look(&h);
+        (starts(&h).len(), told(&h, "失敗しました"), closes(&h).len())
+    };
+    let kept = (1, 1, 0);
+    let hit = |h: &Harness, id: &SessionId, limit: RateLimit| {
+        signal(h, id, "t1", LimitSignal::Hit(limit));
+    };
+
+    let other_error = |h: &Harness, id: &SessionId| fail(h, id, "t1");
+    assert_eq!(
+        run(TEAM_FIRST, &other_error).await,
+        kept,
+        "枠切れでない失敗"
+    );
+    let no_next = |h: &Harness, id: &SessionId| {
+        let here = HostId(HERE.into());
+        let limit = limit(h, RateLimitKind::Weekly, 86_400);
+        h.service.note_claude_account_limit(None, &here, limit);
+        stop_by_limit(h, id, "t1");
+    };
+    assert_eq!(run(TEAM_FIRST, &no_next).await, kept, "次の枠も切れている");
+    let alone = |h: &Harness, id: &SessionId| stop_by_limit(h, id, "t1");
+    assert_eq!(run(r#"["team"]"#, &alone).await, kept, "次がない");
+    let paying = |h: &Harness, id: &SessionId| {
+        let overage = true;
+        let limit = limit(h, RateLimitKind::Session, 3_600);
+        hit(h, id, RateLimit { overage, ..limit });
+        fail(h, id, "t1");
+    };
+    assert_eq!(run(TEAM_FIRST, &paying).await, kept, "従量課金で通っている");
+    let subagent = |h: &Harness, id: &SessionId| {
+        hit(h, id, limit(h, RateLimitKind::Sonnet, 3_600));
+        fail(h, id, "t1");
+    };
+    assert_eq!(run(TEAM_FIRST, &subagent).await, kept, "別のモデルの枠");
+    let passed = |h: &Harness, id: &SessionId| {
+        hit(h, id, limit(h, RateLimitKind::Session, 3_600));
+        signal(h, id, "t1", LimitSignal::Allowed);
+        fail(h, id, "t1");
+    };
+    assert_eq!(run(TEAM_FIRST, &passed).await, kept, "そのあと通った");
+    // 枠切れの知らせが届いても、ターンがふつうに終われば続いている。次のターンの別の失敗とも結び付けない。
+    let went_on = |h: &Harness, id: &SessionId| {
+        hit(h, id, limit(h, RateLimitKind::Session, 3_600));
+        h.emit(vec![finished(id, "t1", false)]);
+        fail(h, id, "t2");
+    };
+    assert_eq!(run(TEAM_FIRST, &went_on).await, kept, "続いた");
+
+    // 比べるため、同じ形で回る場面。
+    let moved = |h: &Harness, id: &SessionId| {
+        hit(h, id, limit(h, RateLimitKind::Opus, 3_600));
+        fail(h, id, "t1");
+    };
+    assert_eq!(run(TEAM_FIRST, &moved).await, (2, 0, 1), "回る");
+}
+
+/// 利用者が画面から始めた会話は、本人が見ているので動かさない。
+#[tokio::test]
+async fn sessions_the_user_started_are_left_alone() {
+    let (h, _app) = deck(TEAM_FIRST).await;
+    let request = StartSessionRequest {
+        target: BindingTarget::Track(TrackId(track_id(&h, 1).await)),
+        ..start_request(SessionRole::Work, "by-user")
+    };
+    let id = read::<SessionResponse>(h.post("/v2/sessions", &request).await)
+        .await
+        .session
+        .id;
+    h.emit(vec![in_state(&id, SessionState::Working)]);
+    stop_by_limit(&h, &id, "t1");
+    look(&h);
+    assert_eq!(starts(&h).len(), 1);
+    assert!(closes(&h).is_empty());
+}
+
+/// ホストの空きを待つ間に止まった会話が先に進んだら、回さない。動いている間は、結果が出るまで決めない。
+#[tokio::test]
+async fn a_conversation_that_goes_on_while_waiting_is_not_moved() {
+    for outcome in ["終わった", "また枠切れ", "利用者が閉じた"] {
+        let (h, app) = deck_with(TEAM_FIRST, 2, None).await;
+        let first = started(&h, &app, 1, "opus").await;
+        let other = started(&h, &app, 2, "opus").await;
+        // 始めたばかりの作業で、枠が埋まって見えないようにする。
+        h.advance(300);
+        pause_bot(&h);
+        stop_by_limit(&h, &first, "t1");
+        look(&h);
+        assert_eq!(starts(&h).len(), 2, "bot の停止中は始めない");
+        assert!(badge(&h, 1).await.is_some(), "待っていることが見える");
+
+        h.emit(vec![in_state(&first, SessionState::Working)]);
+        resume_bot(&h);
+        look(&h);
+        assert_eq!(starts(&h).len(), 2, "続きの結果を待つ");
+        let expected = match outcome {
+            "終わった" => {
+                h.emit(vec![
+                    finished(&first, "t2", false),
+                    in_state(&first, SessionState::Idle),
+                ]);
+                2
+            }
+            "また枠切れ" => {
+                stop_by_limit(&h, &first, "t2");
+                3
+            }
+            _ => {
+                h.emit(vec![in_state(&first, SessionState::Idle)]);
+                let path = format!("/v2/sessions/{first}/close");
+                let closed = h.post(&path, &serde_json::json!({})).await;
+                assert!(closed.status().is_success());
+                2
+            }
+        };
+        look(&h);
+        assert_eq!(starts(&h).len(), expected, "{outcome}");
+        assert_eq!(badge(&h, 1).await, None, "{outcome}");
+        assert_eq!(state_of(&h, &other).await, SessionState::Working);
+    }
+}
+
+/// 待つ間に次のアカウントも使えなくなったら、待ち続けずに dot に知らせる。止まった会話は閉じない。
+#[tokio::test]
+async fn the_move_is_dropped_when_the_next_account_is_gone() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let first = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &first, "t1");
+    let here = HostId(HERE.into());
+    let weekly = limit(&h, RateLimitKind::Weekly, 86_400);
+    h.service.note_claude_account_limit(None, &here, weekly);
+    look(&h);
+    assert_eq!(starts(&h).len(), 1);
+    assert!(closes(&h).is_empty());
+    assert_eq!(told(&h, "次のアカウントでも続けられませんでした"), 1);
+    assert_eq!(badge(&h, 1).await, None);
+}
+
+/// 続きを待つ間にサービスを起こし直しても、1回だけ始まり、前の会話は終わった扱いになる。
+#[tokio::test]
+async fn a_waiting_move_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = deck_store::StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let dots = dir.path().join("dots");
+    let open = || {
+        let devices = Devices::in_memory(Vec::new()).serving(HostId(HERE.into()), Vec::new());
+        let store = deck_store::SqliteStore::open(location.clone()).unwrap();
+        let h = harness_full(store, Some(dots.clone()), true, None, devices);
+        h.service.poll_works().unwrap();
+        enable(&h, TEAM_FIRST, LoginState::Ready);
+        h
+    };
+    let h = open();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    let track = track_id(&h, 1).await;
+    adopt(&h, &track, "adopt-1").await;
+    let app = mcp_router(h.service.clone());
+    let first = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &first, "t1");
+    h.service.shutdown();
+    drop((h, app));
+
+    let h = open();
+    // 枠切れの記録は、選んだ対応の隣に残す。この試験では残していないので入れ直す。
+    let here = HostId(HERE.into());
+    let session = limit(&h, RateLimitKind::Session, 3_600);
+    h.service
+        .note_claude_account_limit(Some("team"), &here, session);
+    h.service.tick_coordinators();
+    look(&h);
+    assert_eq!(starts(&h).len(), 1);
+    assert_eq!(account_of(&last_start(&h)), "default");
+    assert_eq!(state_of(&h, &first).await, SessionState::Done);
+    assert_eq!(told(&h, "始め直さないで") + told(&h, "閉じました"), 0);
+}
+
+/// どのアカウントの枠も切れている間は、dot が頼んだ作業は順番待ちになり、いちばん早く戻った時刻のあとに始まる。
+/// 待っていることは、Track のカードと `deck_state` に出る。
+#[tokio::test]
+async fn new_work_waits_for_the_earliest_reset() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let here = HostId(HERE.into());
+    for (account, secs) in [(Some("team"), 7_200), (None, 3_600)] {
+        let limit = limit(&h, RateLimitKind::Session, secs);
+        h.service.note_claude_account_limit(account, &here, limit);
+    }
+    let held = ask_start(&h, &app, 1, "opus").await;
+    assert_eq!(held["status"], "waiting", "{held}");
+    let back = Timestamp::from_unix_secs(h.clock.now().unix_secs() + 3_600).unwrap();
+    assert!(
+        held["message"]
+            .as_str()
+            .unwrap()
+            .contains(&back.to_string()),
+        "{held}"
+    );
+    look(&h);
+    assert!(starts(&h).is_empty());
+    assert_eq!(
+        badge(&h, 1).await.as_deref(),
+        Some("Claude の利用枠の戻り待ち（戻ったら自動で開始）")
+    );
+    let (_, text) = tool(&app, "project-p", "deck_state", serde_json::json!({})).await;
+    assert!(text.contains("waiting_for_limit_until"), "{text}");
+
+    h.advance(3_600);
+    look(&h);
+    assert_eq!(starts(&h).len(), 1);
+    assert_eq!(account_of(&last_start(&h)), "default");
+    assert_eq!(badge(&h, 1).await, None);
+}
+
+/// Opus だけの枠が切れたら、Opus で始める作業だけを次のアカウントに回す。
+#[tokio::test]
+async fn a_limit_of_one_model_moves_only_work_on_that_model() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let here = HostId(HERE.into());
+    let opus = limit(&h, RateLimitKind::Opus, 3_600);
+    h.service
+        .note_claude_account_limit(Some("team"), &here, opus);
+    started(&h, &app, 1, "opus").await;
+    assert_eq!(account_of(&last_start(&h)), "default");
+    started(&h, &app, 2, "sonnet").await;
+    assert_eq!(account_of(&last_start(&h)), "team");
+}
+
+/// 予算の決まりでモデルを下げたら、下げたモデルの枠でアカウントを選び直す。
+#[tokio::test]
+async fn the_account_follows_the_model_lowered_by_the_budget() {
+    let (h, app) = deck(r#"["team", "default", "personal"]"#).await;
+    crate::budget_policy::downgrade_new_work(&h);
+    let here = HostId(HERE.into());
+    for (account, kind) in [
+        (Some("team"), RateLimitKind::Sonnet),
+        (None, RateLimitKind::Opus),
+    ] {
+        let limit = limit(&h, kind, 3_600);
+        h.service.note_claude_account_limit(account, &here, limit);
+    }
+    h.set(project_target(), Some("opus"), None, "s1").await;
+    let arguments = serde_json::json!({ "track": track_id(&h, 1).await, "prompt": "始める" });
+    let (is_error, text) = tool(&app, "project-p", "start_track_session", arguments).await;
+    assert!(!is_error, "{text}");
+    let spec = last_start(&h);
+    assert_eq!(spec.model.as_deref(), Some("sonnet"));
+    assert_eq!(account_of(&spec), "default");
+}
+
+/// 前の Track を待って自動で始める Track も、枠が戻るまで待ち、待っていることがカードに出る。自動で始めた
+/// 作業も、枠切れで止まれば次のアカウントで続ける。
+#[tokio::test]
+async fn an_automatic_start_waits_for_the_limit_and_moves_on() {
+    let (h, _app) = deck(TEAM_FIRST).await;
+    let create = CreateTrackRequest {
+        column: Column::Done,
+        ..new_track("先に終わるもの", vec![], "before")
+    };
+    let before: Track = read(h.post("/v2/tracks", &create).await).await;
+    let here = HostId(HERE.into());
+    for account in [Some("team"), None] {
+        let limit = limit(&h, RateLimitKind::Session, 3_600);
+        h.service.note_claude_account_limit(account, &here, limit);
+    }
+    let after = SetTrackAfterRequest {
+        after: vec![before.id.clone()],
+        auto_start: true,
+        prompt: Some("続きの作業".into()),
+        idempotency_key: key("after-1"),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(&h, 1).await);
+    let _: Track = read(h.post(&path, &after).await).await;
+    look(&h);
+    assert!(starts(&h).is_empty());
+    let waiting = Some("Claude の利用枠の戻り待ち（戻ったら自動で開始）");
+    assert_eq!(badge(&h, 1).await.as_deref(), waiting);
+
+    h.advance(3_600);
+    look(&h);
+    assert_eq!(starts(&h).len(), 1);
+    assert_ne!(badge(&h, 1).await.as_deref(), waiting);
+    let first = last_session(&h);
+    h.emit(vec![in_state(&first, SessionState::Working)]);
+    stop_by_limit(&h, &first, "t1");
+    look(&h);
+    assert_eq!(starts(&h).len(), 2);
+    assert_eq!(account_of(&last_start(&h)), "default");
+    assert_eq!(closes(&h), [first]);
+}
+
+/// 待つ間に dot が同じ Track を頼み直したら、dot の頼みで1回だけ始め、止まった会話は閉じる。
+#[tokio::test]
+async fn a_start_asked_while_waiting_replaces_the_move() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let first = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &first, "t1");
+    let done = ask_start(&h, &app, 1, "sonnet").await;
+    assert_eq!(done["status"], "done", "{done}");
+    look(&h);
+    assert_eq!(starts(&h).len(), 2);
+    let spec = last_start(&h);
+    assert_eq!(spec.model.as_deref(), Some("sonnet"));
+    assert_eq!(account_of(&spec), "default");
+    assert_eq!(closes(&h), [first]);
+}
+
+/// 本当に起こした偽の `claude` が `rate_limit_event` と枠切れの `result` を出すと、次のアカウントで1回だけ
+/// 始まる。戻る時刻を過ぎれば、次の作業は先頭で始まる。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_process_that_hits_the_limit_is_continued_on_the_next_account() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all("/tmp/ws").unwrap();
+    let log = dir.path().join("log");
+    let program = dir.path().join("claude");
+    let script = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"user"'*) ;;
+    *) continue ;;
+  esac
+  printf '%s %s\n' "${{CLAUDE_CONFIG_DIR:-default}}" "$line" >> '{log}'
+  printf '%s\n' '{{"type":"system","subtype":"init","model":"claude-opus-x"}}'
+  case "${{CLAUDE_CONFIG_DIR:-default}}" in
+    *team*)
+      printf '{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":%s}}}}\n' "$(($(date +%s) + 3600))"
+      printf '%s\n' '{{"type":"result","subtype":"success","is_error":true,"result":"{full}"}}'
+      ;;
+    *) printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}' ;;
+  esac
+  printf '%s\n' '{{"type":"system","subtype":"session_state_changed","state":"idle"}}'
+done
+"#,
+        log = log.display(),
+        // シェルの引用に入るように、`'` は別の字形で出す（どちらも読める）。
+        full = FULL.replace('\'', "’"),
+    );
+    std::fs::write(&program, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&program, mode).unwrap();
+    let host = || HostId("deck-server".into());
+    let launcher = deck_agent::ProcessCliLauncher::default().with_program(&program);
+    let runtime = deck_agent::ClaudeRuntime::new(launcher, host());
+    let pool = deck_agent::ProcessPool::new(runtime, Default::default(), host());
+    let h = harness_on_with_folders(Box::new(pool), true);
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    let home = dir.path().join("team");
+    std::fs::create_dir_all(&home).unwrap();
+    let accounts = format!(
+        r#"{{"accounts": {{"team": {{"config_dir": "{}"}}}}, "order": {TEAM_FIRST}}}"#,
+        home.display()
+    );
+    let accounts = ClaudeAccounts::read(&accounts, &[], &["p"]).unwrap();
+    h.service
+        .enable_claude_accounts(accounts, Arc::new(Login(LoginState::Ready)))
+        .unwrap();
+    let app = mcp_router(h.service.clone());
+    for issue in [1, 2] {
+        let id = track_id(&h, issue).await;
+        adopt(&h, &id, &format!("adopt-{issue}")).await;
+    }
+
+    let logged = || std::fs::read_to_string(&log).unwrap_or_default();
+    let team = home.display().to_string();
+    // `text` を頼まれた `claude` のアカウント。
+    let asked = |text: &str| -> Vec<String> {
+        let account = |line: &str| line.split(' ').next().unwrap().replace(&team, "team");
+        let lines = logged();
+        let lines = lines.lines().filter(|line| line.contains(text));
+        lines.map(account).collect()
+    };
+    let settle = async || {
+        for _ in 0..40 {
+            h.service.pump_runtime();
+            h.service.start_ready_tracks().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    };
+    let done = ask_start(&h, &app, 1, "opus").await;
+    let first = SessionId(done["session"].as_str().unwrap().into());
+    settle().await;
+    assert_eq!(asked("#1 を実装する"), ["team", "default"], "{}", logged());
+    assert_eq!(state_of(&h, &first).await, SessionState::Done);
+    let sessions = h.state().await.sessions;
+    let idle =
+        |s: &&AgentSession| s.role == Some(SessionRole::Work) && s.state == SessionState::Idle;
+    let left = sessions.iter().filter(idle).count();
+    assert_eq!(left, 1, "続きの会話だけが残る: {sessions:?}");
+    assert_eq!(asked("利用枠が切れて途中で止まりました"), ["default"]);
+
+    // `claude` の言った戻る時刻（本物の時計）まで、Deck の時計を進める。
+    let real = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    h.clock.0.store(real + 3_700, Ordering::SeqCst);
+    let done = ask_start(&h, &app, 2, "opus").await;
+    assert_eq!(done["status"], "done", "{done}");
+    for _ in 0..200 {
+        if !asked("#2 を実装する").is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(asked("#2 を実装する"), ["team"], "{}", logged());
+}

@@ -16,6 +16,8 @@
 //! - 待つ間に区画がふさがったら、区画の待ち（`lane_lock.rs`）に移り、頼んだ dot に知らせる。予算と
 //!   アカウントの決まりで断られたとき、選んだ端末につながらないときは待ち続ける。ほかのわけで始められ
 //!   なければ、待ちをやめて、頼んだ dot にわけを知らせる。
+//! - 順番（`order`）のアカウントがどれも利用枠切れで断られた頼みも、ここで待つ（#683）。利用枠が切れて止まった
+//!   作業の続き（`limit_move.rs`）も、ここから始める。
 //! - 待ちをやめたら、わけを企画の動きに1行出す。
 //! - `<data_dir>/coordinators/start_queue.json` に残し、サービスを再起動しても続ける。Track には何も
 //!   書かないので、このファイルを知らない前の版に戻すと、ふつうの Todo の Track に戻る。dot にまた知らせが
@@ -29,8 +31,8 @@ use std::path::{Path, PathBuf};
 use deck_agent::AgentRuntime;
 use deck_api::{
     AgentSession, ApiError, CardBadge, CardOrder, CardTone, Column, CoordinatorId, DeckEvent,
-    ProjectId, Rev, SessionId, SessionRole, SessionState, TimelineEntry, TimelineKind, Timestamp,
-    Track, TrackCard, TrackId, WorkHostChoice,
+    Effort, ProjectId, Rev, SessionId, SessionRole, SessionState, TimelineEntry, TimelineKind,
+    Timestamp, Track, TrackCard, TrackId, WorkHostChoice, WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
@@ -38,6 +40,7 @@ use serde_json::{Value, json};
 
 use super::bot_control::gate::BotTarget;
 use super::bot_control::{fenced, held, is_pause_refusal};
+use super::claude_account::limit_refusal_until;
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::DotWrite;
 use super::drain::is_drain_refusal;
@@ -60,9 +63,12 @@ const FOLDER_FORGET_SECS: i64 = 10 * 60;
 /// 企画の動きに出す、待ちをやめたわけの文字数の上限。
 const REASON_CHARS: usize = 300;
 
+/// 覚えておく、利用枠が切れて次のアカウントへ回した会話の数。
+const MOVED_KEPT: usize = 200;
+
 /// 待っている作業1件。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Waiting {
+pub(super) struct Waiting {
     track: TrackId,
     /// 待ち始めた時刻。
     at: Timestamp,
@@ -79,8 +85,62 @@ struct Waiting {
     /// [`FOLDER_RETRY_SECS`] 秒あとにやり直す。続けて2回なら待ちをやめる。
     #[serde(default)]
     folder_failed: Option<Timestamp>,
+    /// 利用枠が切れて止まり、次のアカウントで続ける会話（`limit_move.rs`）。始めたら閉じる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    moved_from: Option<SessionId>,
     /// 頼みの中身（[`DotWrite::StartSession`]）。
     write: DotWrite,
+}
+
+/// [`Waiting::to_move`] に渡すもの。
+pub(super) struct Moving {
+    /// 止まった会話。
+    pub(super) from: SessionId,
+    pub(super) at: Timestamp,
+    pub(super) dot: Option<CoordinatorId>,
+    pub(super) prompt: String,
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<Effort>,
+    pub(super) host: WorkHostChoice,
+}
+
+impl Waiting {
+    /// 利用枠が切れて止まった会話の続き。
+    pub(super) fn to_move(
+        state: &StoredState,
+        track: &Track,
+        work: WorkRef,
+        moving: Moving,
+    ) -> Self {
+        Self {
+            track: track.id.clone(),
+            at: moving.at,
+            dot: moving.dot,
+            adopted: merge_queue::adopted_column(track.column),
+            known: known_sessions(state, track),
+            folder_failed: None,
+            moved_from: Some(moving.from),
+            write: DotWrite::StartSession {
+                track: track.id.clone(),
+                work,
+                prompt: moving.prompt,
+                model: moving.model,
+                effort: moving.effort,
+                lanes: None,
+                host: Some(moving.host),
+            },
+        }
+    }
+}
+
+/// 利用枠が切れて、次のアカウントへ回した会話。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Moved {
+    from: SessionId,
+    /// 続きの会話。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to: Option<SessionId>,
+    at: Timestamp,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -88,6 +148,9 @@ struct QueueFile {
     version: u32,
     #[serde(default)]
     waiting: Vec<Waiting>,
+    /// 回した会話の新しいもの [`MOVED_KEPT`] 件。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    moved: Vec<Moved>,
 }
 
 /// 待ち行列。ほかのロックを持ったまま取ってよい（中でほかのロックを取らない）。
@@ -95,6 +158,9 @@ struct QueueFile {
 pub(crate) struct StartQueue {
     path: Option<PathBuf>,
     file: QueueFile,
+    /// 順番のアカウントがどれも利用枠切れで始められない Track と、いちばん早く戻る時刻（#683）。自動で始める
+    /// Track も入る。始めようとするたびに入れ直すので、残さない。
+    limited: BTreeMap<TrackId, Timestamp>,
 }
 
 impl StartQueue {
@@ -127,6 +193,7 @@ impl StartQueue {
         Self {
             path: Some(path),
             file,
+            limited: BTreeMap::new(),
         }
     }
 
@@ -156,12 +223,75 @@ impl StartQueue {
             .find(|w| w.track == waiting.track)
         {
             Some(old) => {
+                // 枠切れで止まった会話の続きを、dot の頼みに替える。止まった会話には、もう続きを頼まない。
+                if let Some(from) = old.moved_from.take() {
+                    let at = waiting.at;
+                    self.file.moved.push(Moved { from, to: None, at });
+                }
                 waiting.at = old.at;
                 *old = waiting;
             }
             None => self.file.waiting.push(waiting),
         }
         self.save();
+    }
+
+    /// 枠切れで止まった会話の続きを並べる。同じ Track に dot の頼みが待っていれば、そちらが始まるので並べない。
+    pub(super) fn push_move(&mut self, waiting: Waiting) -> bool {
+        let free = !self.contains(&waiting.track);
+        if free {
+            self.push(waiting);
+        }
+        free
+    }
+
+    /// 枠切れで止まった `session` を回してよいか。もう待っているものと、回して始めた会話は回さない。
+    pub(super) fn may_move(&self, session: &SessionId) -> bool {
+        let born = |moved: &Moved| moved.to.as_ref() == Some(session);
+        !self.moved(session) && !self.file.moved.iter().any(born)
+    }
+
+    /// `session` を次のアカウントへ回したか、回すのを待っているか。
+    pub(super) fn moved(&self, session: &SessionId) -> bool {
+        let waits = |waiting: &Waiting| waiting.moved_from.as_ref() == Some(session);
+        self.file.waiting.iter().any(waits)
+            || self.file.moved.iter().any(|moved| &moved.from == session)
+    }
+
+    /// `session` の続きの待ちを消す。待っていれば `true`。
+    pub(super) fn cancel_move(&mut self, session: &SessionId) -> bool {
+        let before = self.file.waiting.len();
+        self.file
+            .waiting
+            .retain(|w| w.moved_from.as_ref() != Some(session));
+        let gone = self.file.waiting.len() != before;
+        if gone {
+            self.save();
+        }
+        gone
+    }
+
+    /// 回したことを覚える。
+    pub(super) fn note_moved(&mut self, from: SessionId, to: Option<SessionId>, at: Timestamp) {
+        self.file.moved.push(Moved { from, to, at });
+        let extra = self.file.moved.len().saturating_sub(MOVED_KEPT);
+        self.file.moved.drain(..extra);
+        self.save();
+    }
+
+    /// 利用枠が戻るのを待っている時刻を入れ直す。待っていなければ `None` で消す。
+    pub(super) fn note_limit(&mut self, track: &TrackId, back: Option<Timestamp>) {
+        match back {
+            Some(back) => self.limited.insert(track.clone(), back),
+            None => self.limited.remove(track),
+        };
+    }
+
+    /// `track` が利用枠の戻りを待っていれば、その時刻。
+    fn limited(&self, track: &Track) -> Option<Timestamp> {
+        let auto = track.auto_start.as_ref();
+        let starts = auto.is_some_and(|auto| auto.started.is_none()) || self.contains(&track.id);
+        self.limited.get(&track.id).copied().filter(|_| starts)
     }
 
     /// 作業フォルダを用意できなかったことを覚える。もう一度やり直してよければ `true`。
@@ -182,6 +312,7 @@ impl StartQueue {
     fn remove(&mut self, track: &TrackId) -> Option<Waiting> {
         let index = self.file.waiting.iter().position(|w| &w.track == track)?;
         let removed = self.file.waiting.remove(index);
+        self.limited.remove(track);
         self.save();
         Some(removed)
     }
@@ -226,8 +357,14 @@ fn track_of<'a>(state: &'a StoredState, id: &TrackId) -> Option<&'a Track> {
     state.tracks.iter().find(|t| &t.id == id)
 }
 
+/// Track の作業のセッションの ID（[`Waiting::known`]）。
+fn known_sessions(state: &StoredState, track: &Track) -> Vec<SessionId> {
+    let sessions = work_sessions(state, track);
+    sessions.into_iter().map(|s| s.id.clone()).collect()
+}
+
 /// Track の作業のセッション（終わったものも含む）。
-fn work_sessions<'a>(state: &'a StoredState, track: &Track) -> Vec<&'a AgentSession> {
+pub(super) fn work_sessions<'a>(state: &'a StoredState, track: &Track) -> Vec<&'a AgentSession> {
     let bound = tracks::track_session_ids(track, &state.bindings);
     state
         .sessions
@@ -293,12 +430,22 @@ fn keeps_waiting(message: &str) -> bool {
 
 /// 空きを待っている Track のカードに、待っていることを出す。前の Track や区画を待つバッジがあれば残す。
 pub(super) fn fill_cards(queue: &StartQueue, cards: &mut [TrackCard]) {
-    for card in cards.iter_mut().filter(|c| queue.contains(&c.track.id)) {
+    for card in cards.iter_mut() {
+        let limited = queue.limited(&card.track).is_some();
+        if !limited && !queue.contains(&card.track.id) {
+            continue;
+        }
         let order = card.display.order.get_or_insert_with(|| CardOrder {
             after: Vec::new(),
             next: Vec::new(),
             badge: None,
         });
+        if limited {
+            order.badge = Some(CardBadge {
+                label: "Claude の利用枠の戻り待ち（戻ったら自動で開始）".into(),
+                tone: CardTone::Idle,
+            });
+        }
         order.badge.get_or_insert_with(|| CardBadge {
             label: "ホストの空き待ち（空いたら自動で開始）".into(),
             tone: CardTone::Idle,
@@ -314,11 +461,14 @@ impl Service {
             return;
         };
         for track in tracks {
-            let waiting = track["id"]
-                .as_str()
-                .is_some_and(|id| queue.contains(&TrackId(id.to_owned())));
-            if waiting {
+            let Some(id) = track["id"].as_str().map(|id| TrackId(id.to_owned())) else {
+                continue;
+            };
+            if queue.contains(&id) {
                 track["waiting_for_host"] = json!(true);
+                if let Some(back) = queue.limited.get(&id) {
+                    track["waiting_for_limit_until"] = json!(back);
+                }
             }
         }
     }
@@ -345,26 +495,30 @@ impl Service {
         match self.process_dot_write(runtime, write, requester) {
             // 始めようとしている間に止まったか、保護されたか、版の切り替えの準備に入った。前からの待ちは残す。
             Err(error) if is_put_off(&error.message) => Err(error),
-            Err(error) if devices::is_busy_refusal(&error.message) => {
+            Err(error)
+                if devices::is_busy_refusal(&error.message)
+                    || limit_refusal_until(&error.message).is_some() =>
+            {
                 let state = lock(&self.inner).store.state()?;
                 let found = track_of(&state, track);
-                lock(&self.start_queue).push(Waiting {
+                let back = limit_refusal_until(&error.message);
+                let mut queue = lock(&self.start_queue);
+                queue.note_limit(track, back);
+                queue.push(Waiting {
                     track: track.clone(),
                     at: self.clock.now(),
                     dot: requester.cloned(),
                     adopted: found.is_some_and(|t| merge_queue::adopted_column(t.column)),
-                    known: found.map_or_else(Vec::new, |t| {
-                        let sessions = work_sessions(&state, t);
-                        sessions.into_iter().map(|s| s.id.clone()).collect()
-                    }),
+                    known: found.map_or_else(Vec::new, |t| known_sessions(&state, t)),
                     folder_failed: None,
+                    moved_from: None,
                     write: write.clone(),
                 });
                 Ok(json!({
                     "status": "waiting",
                     "track": track,
                     "message": format!(
-                        "{}。順番待ちに入れたので、空きしだい Deck がこの指示で自動で始める。同じ Track を重ねて始めないこと",
+                        "{}。順番待ちに入れたので、始められるようになりしだい Deck がこの指示で自動で始める。同じ Track を重ねて始めないこと",
                         error.message
                     ),
                 }))
@@ -382,7 +536,10 @@ impl Service {
             }
             Ok(done) => {
                 // 始まったか、区画の待ちに移った。
-                lock(&self.start_queue).remove(track);
+                let waited = lock(&self.start_queue).remove(track);
+                if let Some(waiting) = waited {
+                    self.end_moved(runtime, &waiting, &done)?;
+                }
                 Ok(done)
             }
             Err(error) => {
@@ -429,6 +586,12 @@ impl Service {
                 self.tell_dropped(&state, &waiting, reason);
                 continue;
             }
+            // 止まった会話に続きを頼まれていれば、その結果を見てから決める（`limit_move.rs`）。
+            if let Some(from) = &waiting.moved_from
+                && self.limit_move_held(&state, from)
+            {
+                continue;
+            }
             if let Some(at) = waiting.folder_failed
                 && at.secs_until(self.clock.now()) < FOLDER_RETRY_SECS
             {
@@ -455,10 +618,17 @@ impl Service {
                 continue;
             }
             let dot = waiting.dot.as_ref();
-            match self.process_dot_write(runtime, &waiting.write, dot) {
+            let result = self.process_dot_write(runtime, &waiting.write, dot);
+            let refused = result.as_ref().err().map(|error| error.message.as_str());
+            let back = refused.and_then(limit_refusal_until);
+            lock(&self.start_queue).note_limit(&id, back);
+            // 次のアカウントも使えなくなったら、回すのをやめる。枠が戻れば、止まった会話をそのまま続けられる。
+            let no_next = waiting.moved_from.is_some()
+                && refused.is_some_and(claude_account::is_account_refusal);
+            match result {
                 // 確かめたあとに、同じわけで断られた。並びは残す。
                 Err(error) if is_put_off(&error.message) => {}
-                Err(error) if keeps_waiting(&error.message) => {
+                Err(error) if keeps_waiting(&error.message) && !no_next => {
                     if devices::is_busy_refusal(&error.message)
                         || devices::is_unreachable_refusal(&error.message)
                     {
@@ -478,6 +648,7 @@ impl Service {
                 }
                 Ok(done) => {
                     lock(&self.start_queue).remove(&id);
+                    self.end_moved(runtime, &waiting, &done)?;
                     if done["status"] == "waiting" {
                         // 区画の待ちに移った。待ち方と、引き継がないもの（モデルなど）を dot に伝える。
                         if let Some((dot, message)) = dot.zip(done["message"].as_str()) {
@@ -503,18 +674,40 @@ impl Service {
                     self.tell_dropped(&state, &waiting, &error.message);
                     if let Some(dot) = dot {
                         let title = track_of(&state, &id).map_or("", |t| t.title.as_str());
-                        self.queue_dot_result(
-                            runtime,
-                            dot,
-                            repos,
-                            format!(
+                        let text = match &waiting.moved_from {
+                            Some(from) => format!(
+                                "{WORKER_NOTICE}\nTrack「{title}」（{id}）の作業セッション（ID {from}）が Claude の利用枠切れで止まり、次のアカウントでも続けられませんでした。\n理由: {}\n止まった会話は残っています。枠が戻ってから send_to_session で続きを頼むか、直せるなら直して始め直してください。",
+                                error.message
+                            ),
+                            None => format!(
                                 "{WORKER_NOTICE}\nホストの空きを待っていた Track「{title}」（{id}）を始められず、順番待ちをやめました。\n理由: {}\n直せるなら直して、もう一度始めてください。",
                                 error.message
                             ),
-                        );
+                        };
+                        self.queue_dot_result(runtime, dot, repos, text);
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// 枠切れで止まった会話の続きが始まったら、前の会話を片付ける。
+    fn end_moved(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        waiting: &Waiting,
+        done: &Value,
+    ) -> Result<(), StoreError> {
+        let (Some(from), DotWrite::StartSession { work, .. }) =
+            (&waiting.moved_from, &waiting.write)
+        else {
+            return Ok(());
+        };
+        let state = lock(&self.inner).store.state()?;
+        if let Some(track) = track_of(&state, &waiting.track) {
+            let to = done["session"].as_str().map(|id| SessionId(id.to_owned()));
+            self.finish_limit_move(runtime, track, work, from, to);
         }
         Ok(())
     }
@@ -562,6 +755,7 @@ mod tests {
             adopted: true,
             known: Vec::new(),
             folder_failed: None,
+            moved_from: None,
             write: DotWrite::StartSession {
                 track: TrackId(track.into()),
                 work: WorkRef {
