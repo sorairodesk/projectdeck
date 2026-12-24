@@ -2196,8 +2196,8 @@ impl ExecutorSession for CodexSession {
     fn readiness(&self) -> Readiness {
         match self.stage {
             Stage::Ready => Readiness::Ready,
-            Stage::Rejected => Readiness::Rejected,
             _ if self.closing => Readiness::Closing,
+            Stage::Rejected => Readiness::Rejected,
             Stage::AwaitInitialize => Readiness::Initializing(ReadinessStage::Initialize),
             Stage::AwaitAuth => Readiness::Initializing(ReadinessStage::Auth),
             Stage::AwaitSettings if self.thread_id.is_some() => {
@@ -2213,13 +2213,15 @@ impl ExecutorSession for CodexSession {
         &mut self,
         prompt: Option<(TurnId, &str)>,
         now: Timestamp,
-    ) -> Option<(String, SessionOutput)> {
+    ) -> Option<(String, bool, SessionOutput)> {
         if self.stage != Stage::AwaitInputs || self.exited.is_some() || self.closing {
             return None;
         }
         let thread = self.thread_id.clone()?;
         self.stage = Stage::Ready;
-        let out = match prompt.filter(|_| !self.unwanted) {
+        let prompt = prompt.filter(|_| !self.unwanted);
+        let prompted = prompt.is_some();
+        let out = match prompt {
             Some((turn, text)) => self.send(text, &[], turn, now).ok()?.1,
             None => {
                 let mut out = SessionOutput::default();
@@ -2228,7 +2230,7 @@ impl ExecutorSession for CodexSession {
                 out
             }
         };
-        Some((thread, out))
+        Some((thread, prompted, out))
     }
 
     fn fatal(&self) -> bool {

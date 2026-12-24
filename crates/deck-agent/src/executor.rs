@@ -362,13 +362,12 @@ pub trait ExecutorSession: Send {
         Readiness::Ready
     }
     /// 起動の入力の最後の検査に通った（[`ReadinessStage::Inputs`]）。送受信を始め、最初の発言を渡す（途中で中断されて
-    /// いれば渡さない）。返す値は
-    /// (提供元の会話の ID, 出力)。その段でないか、終わる途中なら、何もせず `None`。
+    /// いれば渡さない）。返す値は (提供元の会話の ID, 発言を渡したか, 出力)。その段でないか、終わる途中なら、何もせず `None`。
     fn admit(
         &mut self,
         _prompt: Option<(TurnId, &str)>,
         _now: Timestamp,
-    ) -> Option<(String, SessionOutput)> {
+    ) -> Option<(String, bool, SessionOutput)> {
         None
     }
     /// この起動の世代（[`LaunchSpec::generation`]）。Claude は使わない。

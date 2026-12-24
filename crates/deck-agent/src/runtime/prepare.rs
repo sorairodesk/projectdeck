@@ -134,7 +134,7 @@ fn admit<W: CliWriter + 'static>(
     if !sup.can_write() {
         return Ok(false);
     }
-    let Some((thread_id, out)) = machine.admit(turn, now()) else {
+    let Some((thread_id, prompted, out)) = machine.admit(turn, now()) else {
         return Ok(false);
     };
     sup.emit(out);
@@ -143,6 +143,7 @@ fn admit<W: CliWriter + 'static>(
             session: session.clone(),
             generation,
             thread_id,
+            prompted,
         });
     }
     Ok(true)

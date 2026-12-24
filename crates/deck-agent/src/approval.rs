@@ -47,9 +47,10 @@ impl fmt::Display for LaunchGeneration {
 pub struct ProviderTurnId(pub String);
 
 /// セッションを動かす経路。保存済みの `executor_route` から deck-service が渡す（クライアント入力ではない）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ExecutorRoute {
     /// 既存の Claude（`answer_permission`）。
+    #[default]
     ClaudeCode,
     /// Codex app-server（`answer_approval` / `expire_approval`）。
     CodexAppServer,

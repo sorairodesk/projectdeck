@@ -21,7 +21,8 @@ const MS: Duration = Duration::from_millis(1);
 #[derive(Debug, Clone, PartialEq)]
 enum Seen {
     State(SessionState),
-    Ready(String),
+    /// 提供元の会話の ID と、最初の発言を渡したか。
+    Ready(String, bool),
     Refused(String),
 }
 
@@ -84,7 +85,8 @@ impl Bench {
                     session,
                     generation,
                     thread_id,
-                } => (session, generation, Seen::Ready(thread_id)),
+                    prompted,
+                } => (session, generation, Seen::Ready(thread_id, prompted)),
                 ExecutorSignal::Refused {
                     session,
                     generation,
@@ -315,7 +317,7 @@ fn the_first_prompt_is_sent_once_when_it_is_ready() {
         }
         std::thread::sleep(50 * MS);
         b.look();
-        assert_eq!(b.signals(), [&Seen::Ready("th1".into())]);
+        assert_eq!(b.signals(), [&Seen::Ready("th1".into(), prompt.is_some())]);
         assert_eq!(b.prompts(), first);
         assert_eq!(b.count(SessionState::Idle), 1 - first);
         let generation = Some(b.h.generation);
@@ -420,7 +422,7 @@ fn stopping_before_it_is_ready_sends_no_prompt() {
             assert_eq!(end(&b), 1, "{method} {close}");
             assert_eq!(b.count(SessionState::Done), usize::from(close), "{method}");
             assert_eq!(b.signals().len(), usize::from(!close), "{:?}", b.seen);
-            assert!(!b.signals().iter().any(|s| matches!(s, Seen::Ready(_))));
+            assert!(!b.signals().iter().any(|s| matches!(s, Seen::Ready(..))));
             assert_eq!(world.count_method("turn/start"), 0);
             assert!(b.port.registered().is_empty());
         }
@@ -449,12 +451,14 @@ fn a_violation_right_after_it_is_ready_is_not_a_refusal() {
         opts.script.silent_start = true;
         let mut b = Bench::start(&opts);
         let world = b.h.world();
+        let until = Instant::now() + 5000 * MS;
         while world.count_method("turn/start") == 0 {
+            assert!(Instant::now() < until, "{:?}", b.h.runtime.drain_signals());
             std::thread::yield_now();
         }
         world.push("{");
         b.wait("失敗", |b| b.count(SessionState::Failed) == 1);
-        assert_eq!(b.signals(), [&Seen::Ready("th1".into())]);
+        assert_eq!(b.signals(), [&Seen::Ready("th1".into(), true)]);
         assert_eq!(b.prompts(), 1);
     }
 }
@@ -476,7 +480,7 @@ fn an_interrupt_before_it_is_ready_cancels_the_first_prompt() {
         b.wait("準備", |b| !b.signals().is_empty());
         std::thread::sleep(50 * MS);
         b.look();
-        assert_eq!(b.signals(), [&Seen::Ready("th1".into())]);
+        assert_eq!(b.signals(), [&Seen::Ready("th1".into(), false)]);
         assert_eq!(b.prompts(), 0);
         assert_eq!(b.count(SessionState::Idle), 1);
         b.h.runtime.send(&b.h.session, "次").unwrap();
@@ -546,4 +550,24 @@ fn a_stray_turn_end_does_not_make_it_idle() {
     STRAY.store(false, SeqCst);
     b.wait("終わり", |b| b.count(SessionState::Done) == 1);
     assert!(b.signals().is_empty());
+}
+
+/// 準備の途中で閉じ始めた後は、契約違反が来ても、断ったとは言わない。終わりは失敗。
+#[test]
+fn a_violation_after_the_close_is_not_a_refusal() {
+    for _ in 0..10 {
+        let mut b = Bench::with(&silent(), |runtime| {
+            runtime.with_close_grace(Duration::from_secs(5))
+        });
+        let world = b.h.world();
+        world.stuck.store(true, SeqCst);
+        b.h.runtime.begin_close(&b.h.session.clone()).unwrap();
+        world.push("{");
+        world.read_all();
+        std::thread::sleep(20 * MS);
+        world.stuck.store(false, SeqCst);
+        world.crash();
+        b.wait("終わり", |b| b.count(SessionState::Failed) == 1);
+        assert!(b.signals().is_empty(), "{:?}", b.seen);
+    }
 }

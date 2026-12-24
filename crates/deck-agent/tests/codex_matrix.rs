@@ -13,10 +13,11 @@ use deck_agent::{
     AgentError, AgentRuntime, AnswerCause as C, AnswerDelivery as D, ApprovalAnswer,
     ApprovalAnswerError, ApprovalAnswerErrorKind as K, ApprovalAnswerOutcome, ApprovalAnswerPlan,
     ApprovalAnswerSessionError as SE, ApprovalChoice, ApprovalExpiry, ApprovalExpiryOutcome,
-    ApprovalRecovery as R, ApprovalSender, CodexAppServerExecutor, CodexFaults, ExecutorRoute,
-    ExecutorSession, ExpireApprovalError, ExpireApprovalErrorKind as XK, ExpiryDeliveryCause as XC,
-    ExpiryPlan, ExpiryPlanKind as XP, ImageInput, LaunchGeneration, LaunchSpec, PermissionDecision,
-    PoolLimits, ProcessPool, StartedSession,
+    ApprovalRecovery as R, ApprovalSender, CliRuntime, CodexAppServerExecutor, CodexFaults,
+    ExecutorRoute, ExecutorSession, ExpireApprovalError, ExpireApprovalErrorKind as XK,
+    ExpiryDeliveryCause as XC, ExpiryPlan, ExpiryPlanKind as XP, ImageInput, LaunchGeneration,
+    LaunchSpec, PermissionDecision, PoolLimits, ProcessPool, RoutedRuntime, StartedSession,
+    fake::FakeCliLauncher,
 };
 use deck_api::{DeckEvent, HostId, SendOutcome, SessionId};
 use serde_json::{Value, json};
@@ -1116,6 +1117,28 @@ fn pool_rejects_before_delegating_and_passes_results_through_unchanged() {
     pool.close(&started.id).unwrap();
     let refused = pool.approval_sender(codex, &started.id, generation).err();
     assert_eq!(refused, Some(K::StaleGeneration), "止めたセッション");
+}
+
+/// 承認の入口は、runtime の名前でなく、会話ごとの経路で見る。
+#[test]
+fn a_mixed_pool_checks_the_route_of_each_session() {
+    let opts = Opts::default();
+    let launcher = launcher(&opts);
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(T0));
+    let codex = runtime_for(&launcher, &clock, &Arc::default(), &opts);
+    let host = || HostId("host".into());
+    let claude = CliRuntime::new(FakeCliLauncher::with_scripts(vec![vec![]]), host());
+    let routed = RoutedRuntime::new(Box::new(claude), Box::new(codex));
+    let mut pool = ProcessPool::new(routed, PoolLimits::default(), host());
+    let claude = pool.start(LaunchSpec::work("/work")).unwrap().id;
+    let codex = start_ready(&mut pool, spec(Some("go"))).unwrap().0.id;
+    let generation = pool.generation(&codex).unwrap();
+    let mut ask = |route, id| pool.approval_sender(route, id, generation).err();
+    let (to_claude, to_codex) = (ExecutorRoute::ClaudeCode, ExecutorRoute::CodexAppServer);
+    assert_eq!(ask(to_codex, &codex), None);
+    assert_eq!(ask(to_claude, &codex), Some(K::WrongRoute));
+    assert_eq!(ask(to_codex, &claude), Some(K::WrongRoute));
+    assert_eq!(ask(to_claude, &claude), Some(K::StaleGeneration));
 }
 
 #[test]

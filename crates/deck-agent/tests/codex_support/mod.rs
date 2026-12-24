@@ -560,6 +560,7 @@ impl Place {
     pub fn spec(&self) -> LaunchSpec {
         let mut spec = LaunchSpec::work(self.work());
         spec.generation = Some(new_generation());
+        spec.route = ExecutorRoute::CodexAppServer;
         spec
     }
 }

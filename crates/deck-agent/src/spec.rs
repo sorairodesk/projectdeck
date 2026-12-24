@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use deck_api::{HostId, SessionRole};
 
-use crate::{LaunchSpec, StartFrom, StartedBy};
+use crate::{ExecutorRoute, LaunchSpec, StartFrom, StartedBy};
 
 /// 普通の会話用のセッションで使えるツール。読み取りだけ。
 ///
@@ -196,6 +196,7 @@ impl LaunchSpec {
     fn new(role: SessionRole, cwd: PathBuf) -> Self {
         Self {
             role,
+            route: ExecutorRoute::default(),
             started_by: crate::StartedBy::default(),
             bot_work: false,
             by_person: false,
