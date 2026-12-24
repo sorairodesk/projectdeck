@@ -56,10 +56,13 @@ impl Child {
 }
 
 fn fails(left: &AtomicU32) -> Result<(), AgentError> {
-    match left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)) {
-        Ok(_) => Err(AgentError::Io("OS の呼び出しの失敗".into())),
-        Err(_) => Ok(()),
+    let n = left.load(SeqCst);
+    if n == 0 {
+        return Ok(());
     }
+    // 途中で 0 に書き換えられたら、減らさない。
+    let _ = left.compare_exchange(n, n - 1, SeqCst, SeqCst);
+    Err(AgentError::Io("OS の呼び出しの失敗".into()))
 }
 
 /// 子を起こしたあとの、どこで起動を失敗させるか。
