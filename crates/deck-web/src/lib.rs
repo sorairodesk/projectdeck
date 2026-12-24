@@ -123,3 +123,144 @@ pub fn start() {
 async fn embed_start() -> Result<(), wasm_bindgen::JsValue> {
     deck_pick::embed::start()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    /// `at` で終わる名前（英数字と `_`）。
+    fn name_before(at: &str) -> &str {
+        let start = at
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(0, |i| i + 1);
+        &at[start..]
+    }
+
+    /// 空白と改行を1つの空白にそろえ、`.track()` の前の改行は詰める。折り返しで見落とさないため。
+    fn one_line(text: &str) -> String {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        words.join(" ").replace(" .track()", ".track()")
+    }
+
+    /// `Memo` を返す関数の名前。
+    fn memo_functions(text: &str) -> Vec<&str> {
+        text.match_indices(") -> Memo<")
+            .filter_map(|(at, _)| {
+                let name = &text[text[..at].rfind("fn ")? + 3..at];
+                name.split(['(', '<']).next()
+            })
+            .collect()
+    }
+
+    /// `memo` で作ったか、`Memo` の型で受けたか、`Memo` を返す関数（`functions`）から受けた名前。
+    fn memo_names<'a>(text: &'a str, functions: &[String]) -> Vec<&'a str> {
+        let mut marks = vec![
+            " = memo(".to_owned(),
+            " = Memo::new(".to_owned(),
+            ": Memo<".to_owned(),
+        ];
+        marks.extend(functions.iter().map(|name| format!(" = {name}(")));
+        marks
+            .iter()
+            .flat_map(|mark| text.match_indices(mark.as_str()))
+            .map(|(at, _)| name_before(&text[..at]))
+            .collect()
+    }
+
+    /// `memo` を `.track()` だけで追っている所の名前。`text` は [`one_line`] でそろえたもの。
+    fn tracked_memos<'a>(text: &'a str, functions: &[String]) -> Vec<&'a str> {
+        let memos = memo_names(text, functions);
+        text.match_indices(".track()")
+            .map(|(at, _)| name_before(&text[..at]))
+            .filter(|name| memos.contains(name))
+            .collect()
+    }
+
+    fn rust_files(folder: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                found.push(path);
+            }
+        }
+    }
+
+    /// `Memo` は値を読まれるまで計算されず、元の信号とつながらない。`.track()` だけで追うと、ほかに読む所が
+    /// ないときに変化が届かず、取り直しが起きない。画面のコードでは `view/small.rs` の `follow` で追う。
+    /// 描く部分は native では動かないので、書き方をソースで見る。
+    #[test]
+    fn memos_are_followed_by_reading_them() {
+        let mut files = Vec::new();
+        rust_files(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src/view"),
+            &mut files,
+        );
+        assert!(files.len() > 50, "画面のソースを読めていない");
+        let texts: Vec<(PathBuf, String)> = files
+            .into_iter()
+            .map(|path| {
+                let text = one_line(&std::fs::read_to_string(&path).unwrap());
+                (path, text)
+            })
+            .collect();
+        let functions: Vec<String> = texts
+            .iter()
+            .flat_map(|(_, text)| memo_functions(text))
+            .map(str::to_owned)
+            .collect();
+        assert!(!functions.is_empty(), "`Memo` を返す関数を読めていない");
+        let mut found = Vec::new();
+        for (path, text) in &texts {
+            for name in tracked_memos(text, &functions) {
+                found.push(format!("{}：{name}", path.display()));
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "`memo` は `.track()` でなく `follow` で追う（同じファイルの memo と同じ名前の信号なら、名前を替える）：{found:#?}"
+        );
+    }
+
+    #[test]
+    fn a_tracked_memo_is_found_and_a_signal_is_not() {
+        let found = |text: &str| -> Vec<String> {
+            let text = one_line(text);
+            let functions: Vec<String> = memo_functions(&text)
+                .iter()
+                .map(|f| (*f).to_owned())
+                .collect();
+            tracked_memos(&text, &functions)
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect()
+        };
+        assert_eq!(
+            found(
+                "let turn = memo(move |_| 1);\nload(move || {\n    turn.track();\n    again.track();\n});"
+            ),
+            ["turn"]
+        );
+        // 折り返した形。
+        assert_eq!(
+            found("let turn =\n    memo(move |_| 1);\nturn\n    .track();"),
+            ["turn"]
+        );
+        // 引数で受けた形と、関数から受けた形。
+        assert_eq!(
+            found("fn body(night: Memo<Option<u32>>) { night.track(); }"),
+            ["night"]
+        );
+        assert_eq!(
+            found(
+                "fn waiting(shared: Shared) -> Memo<bool> { memo(f) }\nlet jump = waiting(shared);\njump.track();"
+            ),
+            ["jump"]
+        );
+        assert!(
+            found("let turn = memo(move |_| 1);\nlet again = RwSignal::new(0);\nfollow(turn);\nagain.track();")
+                .is_empty()
+        );
+    }
+}

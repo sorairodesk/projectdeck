@@ -12,7 +12,7 @@ use crate::sync::Shared;
 use crate::view::load::load;
 use crate::view::markdown::markdown_view;
 use crate::view::minute;
-use crate::view::small::{click_fn, effect, memo, spawn_local};
+use crate::view::small::{click_fn, effect, follow, memo, spawn_local};
 
 /// 帯が持つもの。
 #[derive(Clone, Copy)]
@@ -116,8 +116,7 @@ fn LoadedBand(shared: Shared, project: ProjectId) -> impl IntoView {
     });
     let loaded = load::<ReleaseList, _>(move || {
         again.track();
-        // `track` だけでは、一度も読んでいない `memo` は計算されず、変わっても届かない。
-        asks.with(|_| ());
+        follow(asks);
         project.with_value(|p| client::fetch_releases(p.clone()))
     });
     let band = Band {

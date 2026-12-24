@@ -12,7 +12,7 @@ use crate::external_prs::{self as logic, Row};
 use crate::sync::Shared;
 use crate::view::load::load;
 use crate::view::minute;
-use crate::view::small::{click_fn, memo, spawn_local};
+use crate::view::small::{click_fn, follow, memo, spawn_local};
 
 /// 取り込む操作。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,7 +130,7 @@ pub fn ExternalPrBand(shared: Shared, project: ProjectId) -> impl IntoView {
         }
     });
     let loaded = load::<ExternalPrList, _>(move || {
-        turn.track();
+        follow(turn);
         band.again.track();
         band.project
             .with_value(|p| client::fetch_external_prs(p.clone()))

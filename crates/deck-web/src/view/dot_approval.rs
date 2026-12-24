@@ -8,7 +8,7 @@ use crate::client;
 use crate::sync::Shared;
 use crate::view::load::load;
 use crate::view::parts::{Notice, NoticeKind};
-use crate::view::small::{change_fn, memo, spawn_local};
+use crate::view::small::{change_fn, follow, memo, spawn_local};
 
 /// 「使っていいよ」が ON の間に、手動にしていても承認を待たずに行う操作（`dot_writes.rs` が承認を飛ばす）。
 const GO_AHEAD_SKIPS: DotWriteKind = DotWriteKind::StartSession;
@@ -36,7 +36,7 @@ pub fn DotApprovalPanel(shared: Shared, project: ProjectId) -> impl IntoView {
             .with(|s| s.as_ref().map_or(0, |s| s.attention.len()))
     });
     let devices = load(move || {
-        asks.track();
+        follow(asks);
         client::fetch_devices()
     });
     let go_ahead = move || {

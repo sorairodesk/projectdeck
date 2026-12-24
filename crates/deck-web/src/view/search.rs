@@ -16,7 +16,7 @@ use crate::search::{self, Hit, HitGroup, KeyAction, Results};
 use crate::search_log::SearchTracker;
 use crate::sync::Shared;
 use crate::view::parts::{Loading, PageHead, PageTitle};
-use crate::view::small::{change_fn, click_fn, effect, memo};
+use crate::view::small::{change_fn, click_fn, effect, follow, memo};
 
 /// 結果の一覧の `id`（入力欄の `aria-controls` が指す）。
 const RESULTS_ID: &str = "search-results";
@@ -82,7 +82,7 @@ pub fn SearchPage(shared: Shared, query: RwSignal<String>) -> impl IntoView {
 
     // 結果が変わったら、いちばん上を選び直す（語が変わっても結果が同じなら、選んだままにする）。
     effect(move |_| {
-        results.track();
+        follow(results);
         selected.try_set(0);
     });
     // 語が空のときだけ、開いたら入力欄に焦点を置く。語があるとき（開いた先から戻ったとき）は、

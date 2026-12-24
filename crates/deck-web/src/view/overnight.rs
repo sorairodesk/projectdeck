@@ -15,7 +15,7 @@ use crate::client;
 use crate::overnight::{self, DEFAULT_CLOCK, SummaryRow, SummarySection, SummaryView};
 use crate::view::load::load;
 use crate::view::minute;
-use crate::view::small::{Show, change_fn, click_fn, effect, memo};
+use crate::view::small::{Show, change_fn, click_fn, effect, follow, memo};
 use crate::view::time::{self, local_time, utc_offset_secs};
 
 /// サービスに聞き直す間隔。ほかの端末で切り替えたときにも追いつく。
@@ -323,7 +323,7 @@ fn SummaryBody(
 ) -> impl IntoView {
     let loaded = load(move || {
         state.mode.track();
-        night.track();
+        follow(night);
         client::fetch_overnight_summary()
     });
     // 取れたまとめが画面の思う夜と違えば、状態から聞き直す（聞き直すと、まとめも取り直す）。待つのは1本だけ。

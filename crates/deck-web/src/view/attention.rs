@@ -29,14 +29,17 @@ use web_sys::ResizeObserver;
 use crate::attention_context::{Conversation, Links, conversation_of, project_of, related_threads};
 use crate::attention_merge::{self, MergeGroup, Plan};
 use crate::attention_seen::{DWELL_MS, SeenGate, SeenSent};
+use crate::outbox::Fetches;
 use crate::sort::SmallSort;
 use crate::sync::Shared;
 use crate::view::agents::AttentionRest;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::explained::ExplainedGate;
+use crate::view::load::paced;
 use crate::view::markdown::markdown_view;
+use crate::view::minute;
 use crate::view::parts::{Chip, ColumnHeading, Loading};
-use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::small::{For, Show, change_fn, click_fn, effect, follow, memo, spawn_local};
 use crate::view::snooze::{self as snoozing, SnoozeControl, WakeButton};
 use crate::view::time::{now, utc_offset_secs};
 use crate::{answer, attention_keys, browser, cards, client, route, snooze};
@@ -622,7 +625,7 @@ pub(super) fn watch_seen(
     let watch = StoredValue::new_local(observer.map(|observer| (observer, on_resize)));
     effect(move |_| {
         // 開いた1件が替わると要素も替わることがある（右の欄）ので、見張り直す。描かれてから探す。
-        opened.track();
+        follow(opened);
         request_animation_frame(move || {
             let Some(root) = root() else {
                 return;
@@ -1183,55 +1186,71 @@ fn SnoozedRow(
 /// 閉じた判断待ち。開いたときと、未回答の顔ぶれが変わったときに取り直す。
 #[component]
 fn ResolvedList(shared: Shared) -> impl IntoView {
-    let fetched = RwSignal::new(None::<Result<Vec<AttentionItem>, String>>);
+    let fetched = RwSignal::new(None::<Vec<AttentionItem>>);
+    // 直近の取り直しの失敗。前に取れた一覧は残す。
+    let failed = RwSignal::new(None::<String>);
     let open_ids = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref()
                 .map(|s| s.attention.iter().map(|a| a.id.clone()).collect::<Vec<_>>())
         })
     });
+    // 一度に何件も片付くことがあるので、まとめる。
+    let changed = paced(shared, move || follow(open_ids));
+    let fetches = StoredValue::new(Fetches::default());
     effect(move |_| {
-        open_ids.track();
+        changed.track();
+        let Some(ticket) = fetches.try_update_value(Fetches::ask) else {
+            return;
+        };
         spawn_local(async move {
-            let result = client::fetch_resolved_attention()
-                .await
-                .map(|list| list.items)
-                .map_err(|failure| failure.to_string());
+            let result = client::fetch_resolved_attention().await;
             feedback::load().await;
-            // 取っている間に未回答へ切り替えることがある。
-            fetched.try_set(Some(result));
+            // 取っている間に未回答へ切り替えたか、もっと新しい応答を当てた。
+            if fetches.try_update_value(|f| f.accept(ticket)) == Some(true) {
+                failed.try_set(result.as_ref().err().map(ToString::to_string));
+                if let Ok(list) = result {
+                    fetched.try_set(Some(list.items));
+                }
+            }
         });
     });
 
     view! {
         <feedback::MaterialSummary />
-        {move || match fetched.get() {
-            None => view! { <p class="weak">"読み込み中…"</p> }.into_any(),
-            Some(Err(message)) => view! { <p class="notice notice-error" role="alert">{message}</p> }.into_any(),
-            Some(Ok(items)) if items.is_empty() => view! { <p>"回答済みはありません。"</p> }.into_any(),
-            Some(Ok(items)) => {
-                let rows = items
-                    .into_iter()
-                    .map(|item| {
-                        let entry = shared.snapshot.with_untracked(|s| Entry::new(s.as_ref(), item));
-                        view! { <ResolvedRow entry=entry /> }
-                    })
-                    .collect_view();
-                view! { <ul class="attention-items">{rows}</ul> }.into_any()
-            }
+        {move || {
+            fetched
+                .with(|fetched| match fetched {
+                    None => failed.with(Option::is_none).then_some("読み込み中…"),
+                    Some(items) => items.is_empty().then_some("回答済みはありません。"),
+                })
+                .map(|text| view! { <p class="weak">{text}</p> })
         }}
+        {move || failed.get().map(|message| view! { <p class="notice notice-error" role="alert">{message}</p> })}
+        <Show when=move || fetched.with(|f| f.as_ref().is_some_and(|items| !items.is_empty()))>
+            <ul class="attention-items">
+                // 上に1件増えても、ほかの行は作り直さない（ボタンに置いた焦点が別の行へ移らないように）。
+                <For
+                    each=move || fetched.get().unwrap_or_default()
+                    key=|item| (item.id.clone(), item.resolved_at)
+                    children=move |item| {
+                        let entry = shared.snapshot.with_untracked(|s| Entry::new(s.as_ref(), item));
+                        view! { <ResolvedRow shared=shared entry=entry /> }
+                    }
+                />
+            </ul>
+        </Show>
     }
 }
 
 #[component]
-fn ResolvedRow(entry: Entry) -> impl IntoView {
+fn ResolvedRow(shared: Shared, entry: Entry) -> impl IntoView {
     let Entry { item, origin } = entry;
     let shown = display(&item);
-    let meta = format!(
-        "{}{origin}・{}",
-        shown.kind_label,
-        cards::ago(item.resolved_at.unwrap_or(item.created_at), now())
-    );
+    let at = item.resolved_at.unwrap_or(item.created_at);
+    let who = format!("{}{origin}", shown.kind_label);
+    let minute = minute::current(shared.clock_skew);
+    let meta = move || format!("{who}・{}", cards::ago(at, minute.get()));
     // 済んだことは暗くせず、札で出す。文字は未回答と同じ濃さのまま読めるようにする。
     let (label, ok) = crate::answer::resolved_label(&item);
     let chip = if ok {

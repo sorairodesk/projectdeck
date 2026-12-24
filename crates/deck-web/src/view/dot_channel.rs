@@ -22,7 +22,7 @@ use crate::view::dot::ask::{ChoicePanel, body_view};
 use crate::view::load::load;
 use crate::view::markdown::markdown_view;
 use crate::view::session::{Message, PaneScroll, QuietGroup, follow_bottom, scroll_to_bottom_in};
-use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
+use crate::view::small::{For, Show, click_fn, effect, follow, memo, spawn_local};
 use crate::view::unread::{self as reads, EarlierNew, NewBreak};
 
 #[component]
@@ -72,7 +72,7 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
     // 最初に分かった dot の ID。2回目からは取るだけにする。
     let known = StoredValue::new(None::<CoordinatorId>);
     let detail = load(move || {
-        linked.track();
+        follow(linked);
         sent.track();
         let project = project.clone();
         async move {

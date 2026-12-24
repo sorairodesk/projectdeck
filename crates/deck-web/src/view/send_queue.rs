@@ -14,9 +14,10 @@ use leptos::prelude::*;
 
 use crate::base::{ClientError, Connection};
 use crate::client;
-use crate::outbox::{Fetches, Outbox, Settled};
+use crate::outbox::{Fetches, Outbox, Settled, keep_editing};
 use crate::sync::Shared;
-use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::load::paced;
+use crate::view::small::{For, Show, change_fn, click_fn, effect, follow, memo, spawn_local};
 use crate::view::time::local_time;
 
 /// 順番待ちの持ち主。
@@ -45,7 +46,12 @@ pub fn QueuedMessages(
     stuck: Signal<bool>,
 ) -> impl IntoView {
     let items = RwSignal::new(Vec::<QueuedMessage>::new());
+    // 書き直しと取り消しができなかった理由。一覧の取り直しでは消さない（読む前に消えるため）。
     let error = RwSignal::new(None::<String>);
+    // 一覧を取れなかった理由。
+    let unread = RwSignal::new(None::<String>);
+    // 書き直している発言と、その下書き。
+    let editing = RwSignal::new(None::<(QueuedMessageId, String)>);
     // 古い応答で新しい一覧を上書きしないようにする。
     let fetches = StoredValue::new(Fetches::default());
     let refetch = move || {
@@ -67,11 +73,16 @@ pub fn QueuedMessages(
             }
             match result {
                 Ok(list) => {
-                    items.try_set(list.messages);
-                    error.try_set(None);
+                    let editing = editing
+                        .try_with_untracked(|e| e.as_ref().map(|(id, _)| id.clone()))
+                        .flatten();
+                    items.try_update(|shown| {
+                        *shown = keep_editing(shown, list.messages, editing.as_ref());
+                    });
+                    unread.try_set(None);
                 }
                 Err(failure) => {
-                    error.try_set(Some(format!("順番待ちを取れません：{failure}")));
+                    unread.try_set(Some(format!("順番待ちを取れません：{failure}")));
                 }
             }
         });
@@ -83,16 +94,31 @@ pub fn QueuedMessages(
         if previous.is_some_and(|before| before != now) {
             fetches.update_value(Fetches::forget);
             items.set(Vec::new());
+            unread.set(None);
         }
+        // 前の文の「できませんでした」は、閉じるか、次の文を送るか、持ち主が替わるまで出す。
+        error.set(None);
         refetch();
         now
     });
     let rev = memo(move |_| shared.snapshot.with(|s| s.as_ref().map(|s| s.rev)));
+    // 版はどの企画の出来事でも進み、エージェントが並んで動く間は1秒に何度も変わるので、まとめる。
+    // 相手がもう受け取れなければ、版が進んでも渡らない。
+    let advanced = paced(shared, move || follow(rev));
     effect(move |seen: Option<()>| {
-        rev.track();
-        if seen.is_some() && !items.with_untracked(Vec::is_empty) {
+        advanced.track();
+        if seen.is_some() && !stuck.get_untracked() && !items.with_untracked(Vec::is_empty) {
             refetch();
         }
+    });
+
+    // 受け取れなくなったときに、サービスが順番待ちを消していることがある。
+    effect(move |was: Option<bool>| {
+        let now = stuck.get();
+        if now && was == Some(false) {
+            refetch();
+        }
+        now
     });
 
     // 順番待ちの文が渡されると、会話に新しい発言が増える。版（`rev`）が進まない渡し方でも欄から消えるよう、
@@ -103,14 +129,12 @@ pub fn QueuedMessages(
             .with(|c| c.messages().last().map(|m| (m.session.clone(), m.seq)))
     });
     effect(move |seen: Option<()>| {
-        last_seq.track();
+        follow(last_seq);
         if seen.is_some() && !items.with_untracked(Vec::is_empty) {
             refetch();
         }
     });
 
-    // 書き直している発言と、その下書き。
-    let editing = RwSignal::new(None::<(QueuedMessageId, String)>);
     let busy = RwSignal::new(false);
     let save = move || {
         let Some((id, text)) = editing.get_untracked() else {
@@ -140,9 +164,12 @@ pub fn QueuedMessages(
         }
         busy.set(true);
         spawn_local(async move {
-            if let Err(failure) = client::cancel_queued_message(&id).await {
-                error.try_set(Some(format!("取り消せませんでした：{failure}")));
-            }
+            error.try_set(
+                client::cancel_queued_message(&id)
+                    .await
+                    .err()
+                    .map(|failure| format!("取り消せませんでした：{failure}")),
+            );
             // 応答を待つ間に画面を移っていたら、片付いた信号は読まない。
             if editing.try_with_untracked(|e| e.as_ref().is_some_and(|(e, _)| *e == id))
                 == Some(true)
@@ -207,7 +234,12 @@ pub fn QueuedMessages(
                         >
                             "保存"
                         </button>
-                        <button type="button" on:click=click_fn(move |_| editing.set(None))>"やめる"</button>
+                        <button type="button" on:click=click_fn(move |_| {
+                            editing.set(None);
+                            error.set(None);
+                            // 書き直している間に渡されていれば、残していた行を外す。
+                            refetch();
+                        })>"やめる"</button>
                     </Show>
                     <button type="button" disabled=move || busy.get() on:click=click_fn(move |_| cancel(id.get_value()))>
                         "取り消す"
@@ -218,7 +250,7 @@ pub fn QueuedMessages(
     };
 
     view! {
-        <Show when=move || !items.with(Vec::is_empty) || error.with(Option::is_some)>
+        <Show when=move || !items.with(Vec::is_empty) || error.with(Option::is_some) || unread.with(Option::is_some)>
             <section class="queued" aria-label="順番待ちの文">
                 <ol class="posts">
                     <For each=move || items.get() key=|m| (m.id.clone(), m.text.clone()) children=item />
@@ -231,7 +263,14 @@ pub fn QueuedMessages(
                     };
                     (!items.with(Vec::is_empty)).then(|| view! { <p class="hint">{note}</p> })
                 }}
-                {move || error.get().map(|m| view! { <p class="notice notice-error" role="alert">{m}</p> })}
+                {[error, unread].map(|said| {
+                    move || said.get().map(|m| view! {
+                        <p class="notice notice-error" role="alert">
+                            {m}
+                            <button type="button" class="notice-action" on:click=click_fn(move |_| said.set(None))>"閉じる"</button>
+                        </p>
+                    })
+                })}
             </section>
         </Show>
     }
