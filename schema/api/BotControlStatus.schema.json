@@ -1,5 +1,39 @@
 {
   "$defs": {
+    "BotClosingView": {
+      "description": "結果の分からない書き込みを、所有者が確かめて閉じるときに見せるもの。",
+      "properties": {
+        "not_before": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "これより前は閉じられない（送った直後の「まだない」を見て閉じないように待つ）。"
+        },
+        "operation_id": {
+          "description": "`resolve_handoff` の `operation_id`。",
+          "type": "string"
+        },
+        "risk": {
+          "description": "閉じたあとに、前の送信が遅れて届いたら起きること。",
+          "type": "string"
+        },
+        "seen": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotSeenView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "最後に見た、GitHub の今の状態。まだ見ていなければ付かない。"
+        }
+      },
+      "required": [
+        "operation_id",
+        "risk",
+        "not_before"
+      ],
+      "type": "object"
+    },
     "BotExclusionView": {
       "description": "有効な個別排他。",
       "properties": {
@@ -158,6 +192,32 @@
       ],
       "type": "string"
     },
+    "BotSeenView": {
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "failed": {
+          "description": "読めなかった。",
+          "type": "boolean"
+        },
+        "text": {
+          "description": "見た状態。読めなかったときは、そのわけ。",
+          "type": "string"
+        },
+        "until": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "これより後は、見直さないと閉じられない。"
+        }
+      },
+      "required": [
+        "at",
+        "text",
+        "failed",
+        "until"
+      ],
+      "type": "object"
+    },
     "BotUnresolvedView": {
       "description": "未確定の項目（確認対象）。",
       "properties": {
@@ -167,6 +227,17 @@
             "boolean",
             "null"
           ]
+        },
+        "closing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotClosingView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "結果の分からない書き込みで、所有者が確かめて閉じられる（`resolve_handoff`）もの。"
         },
         "code": {
           "description": "理由コード（`bot_pause_handoff_unresolved`・`bot_pause_stop_registration_missing` など）。",

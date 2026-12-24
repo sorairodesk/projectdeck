@@ -9,8 +9,8 @@
 //! 閉じたあとに、前の送信が遅れて届くことはある。何が起きるかを、見せる文に書く（[`risk`]）。
 
 use deck_api::{
-    ApiError, ApiErrorKind, BotControlCommand, BotControlResponse, BotControlStatus, GitHubItem,
-    IssueNumber, PrState, RepoRef, Timestamp,
+    ApiError, ApiErrorKind, BotClosingView, BotControlCommand, BotControlResponse,
+    BotControlStatus, BotSeenView, GitHubItem, IssueNumber, PrState, RepoRef, Timestamp,
 };
 use deck_sources::QueuePr;
 use deck_store::BotTable;
@@ -469,7 +469,7 @@ fn pr_text(pr: QueuePr) -> String {
     )
 }
 
-/// 停止の状態の、確かめる項目の説明に、見せた状態と閉じ方を足す。
+/// 停止の状態の、所有者が確かめて閉じられる項目に、見た状態と、閉じられる間を足す。
 pub(super) fn show(status: &mut BotControlStatus, rows: &[IssuanceRow]) {
     let find = |id: &str| rows.iter().find(|row| row.operation_id == id);
     for view in &mut status.unresolved {
@@ -478,19 +478,29 @@ pub(super) fn show(status: &mut BotControlStatus, rows: &[IssuanceRow]) {
         };
         let row = item.parent_operation_id.as_deref().and_then(find);
         let row = row.unwrap_or(item);
-        let Some(seen) = &row.seen else { continue };
-        let more = match seen.failed {
-            true => format!("{} に今の状態を読めなかった：{}", seen.at, seen.text),
-            false => format!(
-                "{} に見た今の状態：{}。{}。確かめて閉じるなら、{}分以内に confirm と evidence_ref を付けて送る\
-                 （最後に送ってから{}分は閉じられない）",
-                seen.at,
-                seen.text,
-                risk(row),
-                SEEN_SECS / 60,
-                close_wait(row) / 60
-            ),
-        };
-        view.detail = format!("{}。{more}", view.detail);
+        if row.kind == IssuanceKind::Unknown || row.withdraws() {
+            continue;
+        }
+        // 元の行と子の行を一緒に閉じるので、最後に送ったほうから数える（[`Service::bot_closable`]）。
+        let sent = row.last_sent().max(item.last_sent());
+        view.closing = Some(BotClosingView {
+            operation_id: row.operation_id.clone(),
+            risk: risk(row).into(),
+            not_before: later(sent, close_wait(row)),
+            seen: row
+                .seen
+                .as_ref()
+                .filter(|seen| seen.at > sent)
+                .map(|seen| BotSeenView {
+                    at: seen.at,
+                    text: seen.text.clone(),
+                    failed: seen.failed,
+                    until: later(seen.at, SEEN_SECS),
+                }),
+        });
     }
+}
+
+fn later(at: Timestamp, secs: i64) -> Timestamp {
+    Timestamp::from_unix_secs(at.unix_secs() + secs).unwrap_or(at)
 }

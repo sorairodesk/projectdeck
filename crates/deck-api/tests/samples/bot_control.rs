@@ -37,6 +37,17 @@ fn status_paused() -> BotControlStatus {
             item_id: Some("item-0001".into()),
             origin_generation: Some(1),
             blocks_pause: Some(false),
+            closing: Some(BotClosingView {
+                operation_id: "op-0001".into(),
+                risk: "閉じたあとに遅れて届くと、ラベルが変わる".into(),
+                not_before: at("2026-12-18T01:05:00Z"),
+                seen: Some(BotSeenView {
+                    at: at("2026-12-18T01:06:00Z"),
+                    text: "PR #7（開いている、ラベル：queue）".into(),
+                    failed: false,
+                    until: at("2026-12-18T01:16:00Z"),
+                }),
+            }),
         }],
         exclusions: vec![BotExclusionView {
             exclusion_id: "excl-0001".into(),

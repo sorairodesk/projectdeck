@@ -191,6 +191,36 @@ pub struct BotUnresolvedView {
     /// いなくても妨げない）。付いていなければ、妨げるとみなす。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks_pause: Option<bool>,
+    /// 結果の分からない書き込みで、所有者が確かめて閉じられる（`resolve_handoff`）もの。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing: Option<BotClosingView>,
+}
+
+/// 結果の分からない書き込みを、所有者が確かめて閉じるときに見せるもの。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotClosingView {
+    /// `resolve_handoff` の `operation_id`。
+    pub operation_id: String,
+    /// 閉じたあとに、前の送信が遅れて届いたら起きること。
+    pub risk: String,
+    /// これより前は閉じられない（送った直後の「まだない」を見て閉じないように待つ）。
+    pub not_before: Timestamp,
+    /// 最後に見た、GitHub の今の状態。まだ見ていなければ付かない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<BotSeenView>,
+}
+
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotSeenView {
+    pub at: Timestamp,
+    /// 見た状態。読めなかったときは、そのわけ。
+    pub text: String,
+    /// 読めなかった。
+    pub failed: bool,
+    /// これより後は、見直さないと閉じられない。
+    pub until: Timestamp,
 }
 
 /// 有効な個別排他。

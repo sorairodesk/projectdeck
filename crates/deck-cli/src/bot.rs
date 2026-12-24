@@ -243,9 +243,18 @@ pub fn bot_release_command(
 
 fn item_lines(item: &BotUnresolvedView, with_remedy: bool, lines: &mut Vec<String>) {
     lines.push(format!("  - {}（{}）", item.title(), item.scope.label()));
-    lines.push(format!("    {}", item.detail));
+    lines.push(format!("    {}", item.explain()));
     if with_remedy && let Some(remedy) = item.remedy() {
         lines.push(format!("    解き方：{remedy}"));
+        if item.closing.is_some() {
+            lines.push("    閉じるのは、画面の「bot の一時停止」から".into());
+        } else if item.is_hold()
+            && let Some(id) = &item.item_id
+        {
+            lines.push(format!(
+                "    解くとき：deck-cli bot release {id} --evidence <確かめたこと>"
+            ));
+        }
     }
 }
 
@@ -363,6 +372,7 @@ mod tests {
             item_id: Some("item-1".into()),
             origin_generation: Some(1),
             blocks_pause: None,
+            closing: None,
         }
     }
 
@@ -566,8 +576,8 @@ mod tests {
                 "止めたのは 12/13 00:00、画面 から",
                 "メモ：PR を手で直す",
                 "停止済みになるのを妨げているもの（1 件）",
-                "  - 実行がまだ終わっていない（Deck 全体）",
-                "    まだ動いている",
+                "  - まだ動いている作業がある（Deck 全体）",
+                "    終わると、自動で停止済みになります。",
             ]
         );
         assert_eq!(

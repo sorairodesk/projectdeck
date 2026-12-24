@@ -53,6 +53,17 @@
   "unresolved": [
     {
       "blocks_pause": false,
+      "closing": {
+        "not_before": "2026-12-18T01:05:00Z",
+        "operation_id": "op-0001",
+        "risk": "閉じたあとに遅れて届くと、ラベルが変わる",
+        "seen": {
+          "at": "2026-12-18T01:06:00Z",
+          "failed": false,
+          "text": "PR #7（開いている、ラベル：queue）",
+          "until": "2026-12-18T01:16:00Z"
+        }
+      },
       "code": "bot_pause_handoff_unresolved",
       "detail": "ラベル発行の結果が未確認",
       "item_id": "item-0001",

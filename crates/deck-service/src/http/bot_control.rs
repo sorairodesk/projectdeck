@@ -12,7 +12,9 @@ use crate::terminal::access::Ask;
 fn screen_offers(command: &BotControlCommand) -> bool {
     match command.op {
         BotOperation::Pause => command.handoff_mode == Some(BotHandoffMode::Without),
-        BotOperation::Resume | BotOperation::CancelPause => true,
+        BotOperation::Resume | BotOperation::CancelPause | BotOperation::ResolveLocalHold => true,
+        // 確かめて閉じるだけ。承認を使ってラベルを外すのは、画面にない。
+        BotOperation::ResolveHandoff => command.approval_id.is_none(),
         _ => false,
     }
 }
