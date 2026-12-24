@@ -283,8 +283,11 @@ where
         let handle = self.handle(session)?;
         let mut stage_since = (ReadinessStage::Initialize, started_at, self.init_timeout);
         loop {
-            let readiness = lock(&handle.machine).readiness();
-            let exited = lock(&handle.machine).exit_code().is_some();
+            // 一度に読む。分けて読むと、断って終わった実行を「準備の前に終わった」と取り違えることがある。
+            let (readiness, exited) = {
+                let machine = lock(&handle.machine);
+                (machine.readiness(), machine.exit_code().is_some())
+            };
             match readiness {
                 Readiness::Ready => return Ok(()),
                 Readiness::Rejected => {
@@ -886,6 +889,35 @@ where
         let turn = TurnId(new_uuid()?);
         let queued = self.apply_within(session, limit, |machine| {
             machine.send(text, images, turn.clone(), now())
+        })?;
+        Ok(SendOutcome {
+            turn_id: Some(turn),
+            queued,
+            duplicate: false,
+        })
+    }
+
+    fn can_send_now(&self, session: &SessionId) -> bool {
+        self.sessions.get(session).is_some_and(|handle| {
+            !handle.sup.reaping.load(Ordering::SeqCst)
+                && !handle.input.unknown()
+                && lock(&handle.machine).can_send_now()
+        })
+    }
+
+    fn send_now(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+    ) -> Result<SendOutcome, AgentError> {
+        if self.handle(session)?.sup.reaping.load(Ordering::SeqCst) {
+            return Err(AgentError::Protocol("世代の回収中は入力を受けない".into()));
+        }
+        let turn = TurnId(new_uuid()?);
+        let request_id = new_uuid()?;
+        let queued = self.apply(session, |machine| {
+            machine.send_now(text, images, turn.clone(), &request_id, now())
         })?;
         Ok(SendOutcome {
             turn_id: Some(turn),

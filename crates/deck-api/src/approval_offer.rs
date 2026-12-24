@@ -128,6 +128,9 @@ pub mod approval_kinds {
     pub const RECLAIMING: &str = "reclaiming";
     /// 前の実行が止まったと確かめられていない。
     pub const UNRECLAIMED: &str = "unreclaimed";
+
+    /// 発言を相手へ書いたが、届いたか分からない。同じ文をもう一度送ると、2回届くことがある（#487）。
+    pub const DELIVERY_UNKNOWN: &str = "delivery_unknown";
 }
 
 #[cfg(test)]

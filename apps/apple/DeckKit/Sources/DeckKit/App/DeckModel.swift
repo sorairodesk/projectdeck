@@ -885,7 +885,8 @@ public final class DeckModel {
 
     /// 送り待ちの文1つを、送り先の道で送る。
     private func deliver(_ message: PendingMessage) async throws {
-        let request = SendRequest(text: message.text, attachments: nil, idempotency_key: message.key)
+        let request = SendRequest(
+            text: message.text, attachments: nil, interrupt: nil, idempotency_key: message.key)
         switch message.target {
         case .session(let session):
             _ = try await client.sendMessage(session, request)

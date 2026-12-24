@@ -400,6 +400,7 @@ pub(super) mod tests {
             SendRequest {
                 text: "続けて".into(),
                 attachments: Vec::new(),
+                interrupt: false,
                 idempotency_key: IdempotencyKey(key.into()),
             },
         )

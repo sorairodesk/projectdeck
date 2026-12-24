@@ -1456,6 +1456,7 @@ async fn only_the_users_own_entries_start_work_as_manual() {
     };
     let say = |k: &str| SendRequest {
         text: "続けて".into(),
+        interrupt: false,
         idempotency_key: key(k),
         attachments: Vec::new(),
     };

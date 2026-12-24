@@ -284,7 +284,7 @@ impl Draft {
     }
 
     /// 文か上げ済みの写真があり、写真を上げている途中でなく、止められていないか（追う）。
-    fn ready(self, blocked: bool) -> bool {
+    pub fn ready(self, blocked: bool) -> bool {
         let has_images = self.staged.has_ready();
         let uploading = self.staged.uploading();
         self.text
@@ -389,7 +389,7 @@ impl ComposerSlot {
 }
 
 /// 指で触る端末か（`(pointer: coarse)`。幅では決めない。350-touch.css と同じ見方）。
-fn is_touch() -> bool {
+pub fn is_touch() -> bool {
     let Some(window) = web_sys::window() else {
         return false;
     };

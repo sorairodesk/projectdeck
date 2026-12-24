@@ -296,6 +296,17 @@ async fn stop_refuses_new_work_with_one_ask() {
     h.start(SessionRole::Chat, "c1").await;
 }
 
+/// 利用者が画面から始める作業は、bot の停止中でも、断ったら判断待ちを出す（#877）。
+#[tokio::test]
+async fn the_user_is_asked_even_while_the_bot_is_paused() {
+    let h = harness();
+    over_week_budget(&h).await;
+    pause_bot(&h);
+    let refused = start_work(&h, None, "k1").await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(budget_items(&h).await.len(), 1);
+}
+
 #[tokio::test]
 async fn once_lets_exactly_one_start_through() {
     let h = harness();

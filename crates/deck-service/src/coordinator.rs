@@ -22,7 +22,7 @@ use crate::service::bot_control::gate::BotTarget;
 use crate::service::bot_send::queued;
 use crate::service::dot_workers::Quiet;
 use crate::service::send_queue::Handed;
-use crate::service::{Chosen, Inner, agent_error, api_error, internal, lock, not_found};
+use crate::service::{Chosen, Inner, agent_error, api_error, internal, invalid, lock, not_found};
 
 /// 全体の dot の ID。
 pub const GLOBAL_COORDINATOR: &str = "global";
@@ -818,6 +818,9 @@ impl Service {
         id: &CoordinatorId,
         request: SendRequest,
     ) -> Result<CoordinatorSendOutcome, ApiError> {
+        if request.interrupt {
+            return Err(invalid("「今すぐ伝える」は作業のセッションだけで使える"));
+        }
         let mut runtime = lock(&self.runtime);
         let print = Self::fingerprint(DotRoute::SendCoordinatorMessage, &id.0, &request);
         let target = QueueTarget::Coordinator(id.clone());

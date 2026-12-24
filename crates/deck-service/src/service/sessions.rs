@@ -142,6 +142,38 @@ pub(super) struct StartOptions<'a> {
     pub bot_origin: Option<&'a CoordinatorId>,
 }
 
+/// 発言を渡した結果。再送の鍵と一緒に残す。前の版は `unconfirmed` を読まず、渡したものとして返す。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Handed {
+    #[serde(flatten)]
+    outcome: SendOutcome,
+    /// 書いたが、届いたか分からない。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unconfirmed: bool,
+}
+
+impl Handed {
+    fn unconfirmed() -> Self {
+        Self {
+            outcome: SendOutcome {
+                turn_id: None,
+                queued: false,
+                duplicate: false,
+            },
+            unconfirmed: true,
+        }
+    }
+}
+
+impl From<SendOutcome> for Handed {
+    fn from(outcome: SendOutcome) -> Self {
+        Self {
+            outcome,
+            unconfirmed: false,
+        }
+    }
+}
+
 impl Service {
     pub fn session(&self, id: &SessionId) -> Result<SessionResponse, ApiError> {
         let now = self.clock.now();
@@ -664,6 +696,10 @@ impl Service {
         options: StartOptions<'_>,
     ) -> Result<SessionResponse, ApiError> {
         let StartOptions { asked, bot_origin } = options;
+        let by = match asked {
+            AskedBy::User => StartedBy::Manual,
+            AskedBy::Bot(_) => StartedBy::Bot,
+        };
         let primary = targets.first().ok_or_else(|| internal("紐づけ先がない"))?;
         {
             let inner = lock(&self.inner);
@@ -759,12 +795,12 @@ impl Service {
         .unwrap_or_else(|| (self.models.for_role(role).into(), ModelSource::RoleDefault));
         // 企画のアカウント（#646）。使えなければ作業フォルダを用意せずに断る（既定のアカウントには回さない）。
         // 使えない間は予算の判断待ちも出さないよう、予算より先に見る。
-        let account = |model: &str| self.work_account(role, &targets, remote.as_ref(), model);
+        let account = |model: &str| self.work_account(role, &targets, remote.as_ref(), model, by);
         let picked = account(&model)?;
         // 予算の決まり（#223）。新しく始める作業セッションだけを下げるか止める。
         // 止めるときは作業フォルダを用意しない。
         let asked_model = model.clone();
-        let (model, once) = match self.budget_gate(role, &targets, model, source)? {
+        let (model, once) = match self.budget_gate(role, &targets, model, source, by)? {
             super::budget_policy::Gate::Start { model, once } => (model, once),
             super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
         };
@@ -785,10 +821,7 @@ impl Service {
         };
         let mut spec = launch_spec(role, cwd, StartFrom::New, prompt);
         // 起動の記録の `Manual` は、停止しても止めない起動。利用者が画面から始めたものだけ。
-        spec.started_by = match asked {
-            AskedBy::User => StartedBy::Manual,
-            AskedBy::Bot(_) => StartedBy::Bot,
-        };
+        spec.started_by = by;
         spec.permission_mode = self.permission_mode_for(role);
         spec.risk_policy = self.risk_policy_for(role);
         spec.remote = remote;
@@ -871,8 +904,13 @@ impl Service {
             // fork 先は、元のセッションに残ったアカウントで起こす（元の会話の記録はそのアカウントの
             // フォルダにある）。名前が残っていなければ、今の企画のアカウントで起こす（#646）。
             let recorded = self.recorded_account(id)?;
-            spec.claude_account =
-                self.session_account(role, &targets, spec.remote.as_ref(), &recorded)?;
+            spec.claude_account = self.session_account(
+                role,
+                &targets,
+                spec.remote.as_ref(),
+                &recorded,
+                spec.started_by,
+            )?;
             let defaults = harness.as_ref().map(|h| &h.harness);
             let (model, source) = [
                 (own.model.clone(), ModelSource::Request),
@@ -887,10 +925,11 @@ impl Service {
             .find_map(|(model, source)| model.map(|model| (model, source)))
             .unwrap_or_else(|| (self.models.for_role(role).into(), ModelSource::RoleDefault));
             // 予算の決まり（#223）。fork の元から引き継いだモデルは下げずに知らせるだけ。
-            let (model, once) = match self.budget_gate(role, &targets, model, source)? {
-                super::budget_policy::Gate::Start { model, once } => (model, once),
-                super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
-            };
+            let (model, once) =
+                match self.budget_gate(role, &targets, model, source, spec.started_by)? {
+                    super::budget_policy::Gate::Start { model, once } => (model, once),
+                    super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
+                };
             spec.model = Some(model);
             spec.effort = own
                 .effort
@@ -910,6 +949,8 @@ impl Service {
         Ok(response)
     }
 
+    /// 会話へ発言を送る。同じ鍵の再送は、前と同じ結果を返す。届いたか分からないまま終わった鍵も、もう一度は
+    /// 書かずに「分からない」と返す（書いた分が遅れて届くと、2回になる。#487）。
     pub fn send_message(
         &self,
         id: &SessionId,
@@ -920,7 +961,7 @@ impl Service {
         let target = deck_store::QueueTarget::Session(id.clone());
         // 順番待ちに足した発言の画像。印は、鍵と一緒に保存できたあとに置く（#804）。
         let mut kept = None;
-        let (mut outcome, duplicate) = self.once_sending(&request.idempotency_key, print, || {
+        let (handed, duplicate) = self.once_sending(&request.idempotency_key, print, || {
             // dot は定期整理の途中に割り込まないように、dot の窓口で受ける。
             if self.owned_session(id)?.role == Some(SessionRole::Coordinator) {
                 return Err(api_error(
@@ -945,13 +986,13 @@ impl Service {
             // ドレインの間は起こさずにためる。切り替えたあとの版が、起こし直して渡す。
             if self.draining() {
                 kept = Some(prepared);
-                return Ok((queued(), Some(row())));
+                return Ok((queued().into(), Some(row())));
             }
             // 版の切り替えで止めた会話に枠がなければ、プールの順番待ちに入れず、続きの知らせと一緒に渡せるまで
             // 保存先にためる（#1237）。
             if lock(&self.dot_workers).paused(id).is_some() && !runtime.can_run_now(id) {
                 kept = Some(prepared);
-                return Ok((queued(), Some(row())));
+                return Ok((queued().into(), Some(row())));
             }
             // 前の実行が持っていたセッションは、同じ会話を `--resume` で起こし直してから送る。
             let state = match state {
@@ -961,22 +1002,42 @@ impl Service {
                 }
                 state => state,
             };
-            if super::send_queue::session_busy(state) || self.has_deliverable(&target)? {
-                kept = Some(prepared);
-                return Ok((queued(), Some(row())));
+            let busy = super::send_queue::session_busy(state);
+            // 前の発言が届いたか分からない実行には、もう書かない。並べると、急ぐ発言が渡らないまま待つので断る。
+            if request.interrupt && runtime.write_unknown(id) {
+                return Err(agent_error(AgentError::InputStuck));
             }
-            let sent = self.send_noting(runtime.as_mut(), id, &text, &[]);
+            // 「今すぐ伝える」（#487）は、順番待ちを残したまま追い越す。起きる順番や権限の確認・回答を待つ相手と、
+            // 割り込む渡し方のない相手には、ふつうに並べる。
+            let now = request.interrupt
+                && (!busy || (state == SessionState::Working && runtime.can_send_now(id)));
+            if !now && (busy || self.has_deliverable(&target)?) {
+                kept = Some(prepared);
+                return Ok((queued().into(), Some(row())));
+            }
+            let sent = self.send_noting_by(runtime.as_mut(), id, &text, |runtime, text| {
+                if now {
+                    runtime.send_now(id, text, &[])
+                } else {
+                    runtime.send(id, text)
+                }
+            });
             // 届いていれば利用者が進めたので、古い続きを頼まない（#1186）。
-            if matches!(sent, Err(AgentError::DeliveryUnknown))
-                && let Err(error) = self.user_moved(id)
-            {
-                eprintln!("deck-service: {id} の再開の判断待ちを閉じられない: {error}");
+            if matches!(sent, Err(AgentError::DeliveryUnknown)) {
+                if let Err(error) = self.user_moved(id) {
+                    eprintln!("deck-service: {id} の再開の判断待ちを閉じられない: {error}");
+                }
+                return Ok((Handed::unconfirmed(), None));
             }
             let outcome = sent.map_err(agent_error)?;
             self.mark_attachments_sent(&prepared);
             self.pump_locked(runtime.as_mut());
-            Ok((outcome, None))
+            Ok((outcome.into(), None))
         })?;
+        if handed.unconfirmed {
+            return Err(agent_error(AgentError::DeliveryUnknown));
+        }
+        let mut outcome = handed.outcome;
         self.mark_queued_attachments(&target, &request, kept, duplicate);
         // 発言はもう渡したので、ここの失敗では断らない（送り直すと2回届く）。
         if !duplicate && let Err(error) = self.user_moved(id) {

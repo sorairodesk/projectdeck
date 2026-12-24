@@ -1012,9 +1012,9 @@ fn corrupt_required_frame_stops_the_child_and_expires_pending() {
     assert!(world.decisions().is_empty());
 }
 
-#[test]
-fn file_change_fingerprint_binds_the_patch_content_not_only_the_path() {
-    let mut h = Harness::new();
+/// 同じパスへのパッチの要求を3件（変更の内容が違う2件と、内容のない1件）出した会話。
+fn with_patches_of_one_path() -> Harness {
+    let h = Harness::new();
     let world = h.world();
     let item = |id: &str, diff: Option<&str>| {
         let mut change =
@@ -1036,19 +1036,24 @@ fn file_change_fingerprint_binds_the_patch_content_not_only_the_path() {
             "params": { "threadId": "th1", "turnId": "tu1", "itemId": id },
         }));
     }
-    let cards: Vec<(String, String)> = (0..3).map(|n| h.card(n)).collect();
-    assert_ne!(
-        cards[0].1, cards[1].1,
-        "同じパスでも変更内容が違えば指紋が違う"
-    );
-    // パッチの Allow は出さない（内容を照合できるものも、できないものも）。
-    let allow = |h: &mut Harness, n: usize| {
-        h.runtime
-            .answer_approval(h.answer(&cards[n].0, &cards[n].1, ApprovalChoice::AllowOnce))
-    };
-    assert_eq!(allow(&mut h, 0).unwrap_err().kind, K::AdapterFailure);
-    assert_eq!(allow(&mut h, 2).unwrap_err().kind, K::AdapterFailure);
-    assert!(world.decisions().is_empty());
+    h
+}
+
+#[test]
+fn file_change_fingerprint_binds_the_patch_content_not_only_the_path() {
+    let mut h = with_patches_of_one_path();
+    let (first, second) = (h.card(0).1, h.card(1).1);
+    assert_ne!(first, second, "同じパスでも変更内容が違えば指紋が違う");
+    // パッチの Allow は出さない（内容を照合できるものも、できないものも）。断ると裏で回収が始まり、残りの要求の
+    // 結び付きも消えるので、1件ごとに起こし直す。
+    for n in [0, 2] {
+        let mut h = with_patches_of_one_path();
+        let (id, fp) = h.card(n);
+        let answer = h.answer(&id, &fp, ApprovalChoice::AllowOnce);
+        let refused = h.runtime.answer_approval(answer).unwrap_err();
+        assert_eq!(refused.kind, K::AdapterFailure, "{n}");
+        assert!(h.world().decisions().is_empty());
+    }
 }
 
 fn started_item(id: &str, changes: serde_json::Value) -> serde_json::Value {
@@ -1062,8 +1067,6 @@ fn patch_request(rpc: i64, item: &str) -> serde_json::Value {
 
 #[test]
 fn patch_allow_is_refused_for_every_change_shape_and_no_accept_is_written() {
-    let mut h = Harness::new();
-    let world = h.world();
     let ok = json!({ "path": "src/a.rs", "kind": { "type": "update", "move_path": null }, "diff": "-a\n+b" });
     let cases = [
         // 範囲内の1件だけ → 許可できる。
@@ -1093,19 +1096,19 @@ fn patch_allow_is_refused_for_every_change_shape_and_no_accept_is_written() {
         ("one_missing", json!([ok, { "diff": "-a" }])),
         ("one_not_object", json!([ok, 7])),
     ];
-    for (n, (name, changes)) in cases.iter().enumerate() {
-        world.push_json(started_item(name, changes.clone()));
-        world.push_json(patch_request(n as i64 + 1, name));
-    }
-    let ids: Vec<(String, String)> = (0..cases.len()).map(|n| h.card(n)).collect();
-    for (n, (name, _)) in cases.iter().enumerate() {
-        let result =
-            h.runtime
-                .answer_approval(h.answer(&ids[n].0, &ids[n].1, ApprovalChoice::AllowOnce));
+    for (name, changes) in cases {
+        // 断ると裏で回収が始まるので、1件ごとに起こし直す。
+        let mut h = Harness::new();
+        let world = h.world();
+        world.push_json(started_item(name, changes));
+        world.push_json(patch_request(1, name));
+        let (id, fp) = h.card(0);
+        let answer = h.answer(&id, &fp, ApprovalChoice::AllowOnce);
+        let result = h.runtime.answer_approval(answer);
         // 検査を通る "good" も含めて、パッチの Allow は出さない（検査そのものは codex.rs の単体試験）。
         assert_eq!(result.unwrap_err().kind, K::AdapterFailure, "{name}");
+        assert!(world.decisions().is_empty());
     }
-    assert!(world.decisions().is_empty());
 }
 
 #[test]

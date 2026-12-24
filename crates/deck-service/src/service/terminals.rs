@@ -250,6 +250,8 @@ impl Open {
             // 番号の順と、端末が見ている「今の画面」の順をそろえるため、同じ鍵の中でつなぐ。
             let mut link = lock(&self.link);
             let (replay, view) = self.terminal.attach(after, max);
+            // 前の画面が描き直しの途中（[`Self::redraw`]）で切れていると、行が1つ少ないまま残っている。
+            let _ = self.terminal.resize(link.size);
             link.connected = true;
             link.life.connect(Instant::now());
             let turn = *self.turn.borrow() + 1;

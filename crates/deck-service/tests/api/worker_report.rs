@@ -246,6 +246,22 @@ async fn stopped_and_failed_turns_do_not_use_a_report() {
     );
 }
 
+/// 利用者が「今すぐ伝える」で途中で止めたターン（#487）は、会話がすぐ続くので bot に知らせない。続きは知らせる。
+#[tokio::test]
+async fn a_turn_the_user_overtook_is_not_told_as_an_end() {
+    let (h, worker, _) = worker(None).await;
+    h.emit(vec![
+        said(&worker, 100, &question()),
+        finished(&worker, "t1", Some(deck_agent::OVERTAKEN), false),
+    ]);
+    assert!(notices(&h).is_empty() && records(&h).is_empty());
+    h.emit(vec![
+        said(&worker, 101, &question()),
+        finished(&worker, "t2", None, false),
+    ]);
+    assert_eq!((notices(&h).len(), records(&h).len()), (1, 1));
+}
+
 #[tokio::test]
 async fn a_subagents_words_are_not_the_workers_report() {
     let (h, worker, _) = worker(Some(PrState::Draft)).await;

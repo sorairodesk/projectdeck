@@ -1,7 +1,7 @@
 //! 作業場所で開くターミナル（#170）の土台。
 //!
 //! ここは部品だけ。開かせてよいかと、いつ閉じるかをまとめて決めるのは `service/terminals.rs`、口（API と
-//! WebSocket）は `http/terminals.rs`。画面はまだない。OS に触れるのは [`pty`] と、ファイルを
+//! WebSocket）は `http/terminals.rs`。画面は deck-web の `view/terminal.rs` と `terminal/`。OS に触れるのは [`pty`] と、ファイルを
 //! 読み書きする [`settings`]・[`log`] だけで、ほかは呼ぶ側が集めた事実と今の時刻を受け取って、決まりどおりの
 //! 答えを返す。
 //!

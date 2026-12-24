@@ -116,7 +116,13 @@ pub(crate) enum StoppedBy {
     Pause,
     /// 利用者・bot の停止と、プロセスを終わらせるための中断。
     Other,
+    /// 「今すぐ伝える」（#487）。会話は止まらず、すぐあとに渡した発言で続く。
+    Overtaken,
 }
+
+/// 「今すぐ伝える」で途中で止めたターンの `stop_reason`。止めた人のいる `interrupted` と違い、同じ会話が
+/// すぐ続くので、止まった・失敗した・続きを頼む、のどれにも数えない。
+pub const OVERTAKEN: &str = "overtaken";
 
 /// 送って、結果を待っている中断。
 #[derive(Debug)]
@@ -210,6 +216,22 @@ pub(crate) fn received(slot: &mut Option<Interrupting>, value: &Value) {
             *slot = None;
         }
     }
+}
+
+/// 「今すぐ伝える」で渡した発言への返事が来た。その中断が、相手のターンの普通の終わりとすれ違い、受け取りも済んで
+/// いれば、何も止めずに使い終わっている。残すと、返事のターンの失敗を割り込みと取り違える。
+pub(crate) fn replied(slot: &mut Option<Interrupting>) {
+    if slot
+        .as_ref()
+        .is_some_and(|sent| sent.by == StoppedBy::Overtaken && sent.received && !sent.needs_result)
+    {
+        *slot = None;
+    }
+}
+
+/// 「今すぐ伝える」の中断を、CLI がまだ受け取っていないか。続けて渡した発言も、まだ読まれていない。
+pub(crate) fn unread_overtake(slot: Option<&Interrupting>) -> bool {
+    slot.is_some_and(|sent| sent.by == StoppedBy::Overtaken && !sent.received)
 }
 
 /// 次のターンが始まった。`idle` まで来たのに `result` の来なかった中断は下ろす。まだ受け取っていない
