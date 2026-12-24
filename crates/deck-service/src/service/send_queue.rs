@@ -326,12 +326,13 @@ impl Service {
         Ok(())
     }
 
-    /// 送り先にためた発言を、すべて消す。添えたファイルは、ほかの会話に渡したものとして残す。消した利用者の発言を
-    /// 返す。`runtime` のロックを持ったまま呼ぶ。
+    /// 送り先にためた発言を、すべて消す。添えたファイルは、ほかの会話に渡したものとして印を付けて残す。消した利用者の
+    /// 発言を返す。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn clear_queue(&self, target: &QueueTarget) -> Result<Vec<QueuedRecord>, ApiError> {
         let mut inner = lock(&self.inner);
         let records = inner.store.queued_messages(target)?;
         for record in &records {
+            self.mark_delivered_attachments(&record.text);
             inner.store.remove_queued_message(&record.id)?;
         }
         let bots: Vec<QueuedMessageId> = waiting(inner.store.bot_messages_for(target)?)
@@ -698,6 +699,8 @@ impl Service {
             }
         }
         lock(&self.queue_retry).next.remove(target);
+        // 行を消すと、送り直しでも印を戻せない。消す前に置く（#1566）。
+        self.mark_delivered_attachments(&record.text);
         if let Err(error) = lock(&self.inner).store.remove_queued_message(&record.id) {
             // 消せなければ、次にもう一度渡してしまう。止める手段がないので記録だけ残す。
             eprintln!(

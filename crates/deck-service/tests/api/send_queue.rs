@@ -6,6 +6,7 @@ use crate::attachments::{upload, with_images};
 use crate::common::*;
 use crate::dot::{MESSAGES, dot_harness, written};
 use crate::duet::duet_tool;
+use crate::limit_move::{deck, in_state, last_start, look, sent_to, started, stop_by_limit};
 
 // ---- 送る欄の順番待ち ----
 
@@ -445,22 +446,29 @@ async fn a_gateway_message_to_a_dot_while_draining_is_kept() {
     assert!(queued[0].ends_with("今の状況は？"));
 }
 
+/// 空いた `project-p` の dot に、送らなかった知らせ（作業の判断待ち）を1件数えさせる。
+async fn count_a_quiet_notice(h: &Harness, app: &Router) {
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    let started = written(app, "start_track_session", start).await;
+    let worker = SessionId(started["session"].as_str().unwrap().into());
+    let first = h
+        .say("/v2/coordinators/project-p/messages", "相談", "w1")
+        .await;
+    h.dot_turn(&first, 10, "はい", 100);
+    let mut ask = attention("permission:w1", AttentionKind::Permission);
+    ask.session = Some(worker);
+    h.emit(vec![DeckEvent::AttentionOpened(ask)]);
+}
+
 /// dot への発言に添える「送らなかった知らせ」の数は、保存に失敗しても失わず、送り直したときに1回だけ添える。
 #[tokio::test]
 async fn a_failed_save_keeps_the_count_of_notices_not_sent_to_the_dot() {
     let store = MemoryStore::default();
     let failing = store.fail_keyed_writes.clone();
     let (h, app) = dot_harness(store).await;
-    let track = card_of(&h.state().await, 1).track.id.0;
-    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
-    let started = written(&app, "start_track_session", start).await;
-    let worker = SessionId(started["session"].as_str().unwrap().into());
+    count_a_quiet_notice(&h, &app).await;
     let path = "/v2/coordinators/project-p/messages";
-    let first = h.say(path, "相談", "w1").await;
-    h.dot_turn(&first, 10, "はい", 100);
-    let mut ask = attention("permission:w1", AttentionKind::Permission);
-    ask.session = Some(worker);
-    h.emit(vec![DeckEvent::AttentionOpened(ask)]);
     drain(&h).await;
 
     failing.store(true, Ordering::SeqCst);
@@ -471,6 +479,36 @@ async fn a_failed_save_keeps_the_count_of_notices_not_sent_to_the_dot() {
     let queued = h.coordinator_queue("project-p").await;
     assert_eq!(queued.len(), 1, "{queued:?}");
     assert!(queued[0].starts_with("続き\n\n"), "{}", queued[0]);
+    assert!(
+        queued[0].contains("判断待ち（利用者が答える） 1 件"),
+        "{}",
+        queued[0]
+    );
+}
+
+/// 鍵のない窓口からの発言も、順番待ちに保存できなければ、添えた数を戻す（#1566）。
+#[tokio::test]
+async fn a_failed_gateway_save_keeps_the_count_of_notices_not_sent_to_the_dot() {
+    let store = MemoryStore::default();
+    let failing = store.fail_queue_writes.clone();
+    let (h, app) = dot_harness(store).await;
+    count_a_quiet_notice(&h, &app).await;
+    drain(&h).await;
+
+    let gateway = mcp_router(h.service.clone());
+    let send = async || {
+        let arguments = serde_json::json!({ "dot": "project-p", "text": "今の状況は？" });
+        duet_tool(&gateway, "send_to_dot", arguments).await
+    };
+    failing.store(true, Ordering::SeqCst);
+    let (is_error, text) = send().await;
+    assert!(is_error, "{text}");
+    assert!(h.coordinator_queue("project-p").await.is_empty());
+    failing.store(false, Ordering::SeqCst);
+    let (is_error, text) = send().await;
+    assert!(!is_error, "{text}");
+    let queued = h.coordinator_queue("project-p").await;
+    assert_eq!(queued.len(), 1, "{queued:?}");
     assert!(
         queued[0].contains("判断待ち（利用者が答える） 1 件"),
         "{}",
@@ -526,6 +564,112 @@ async fn a_message_resent_after_a_restart_stays_one_row() {
     assert!(!mark.exists());
     let again: SendOutcome = read(h.post(&path, &request).await).await;
     assert!(again.duplicate && !mark.exists());
+}
+
+/// 順番待ちに足してから画像に印を置く前に落ち、送り直しもなかった形にする。
+fn forget_mark(h: &Harness, image: &AttachmentRef) -> std::path::PathBuf {
+    let mark = h
+        .home
+        .path()
+        .join(format!("attachments/{}.sent", image.id.0));
+    std::fs::remove_file(&mark).unwrap();
+    mark
+}
+
+/// 印を置く前に落ちていても、発言を渡し終えると画像に印が付く（#1566）。届いたか分からないときも付け、渡せずに
+/// 残した発言と、取り消した発言には付けない。
+#[tokio::test]
+async fn a_delivered_message_marks_its_images_even_if_the_mark_was_lost() {
+    let h = harness();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    let path = format!("/v2/sessions/{id}/messages");
+    let queue = queue_paths::session(&id);
+    let kept = async |shade: u8, k: &str| {
+        h.owned_state(&id, SessionState::Working, SessionRole::Work);
+        let up = upload(&format!("up-{k}"), "image/png", small_png(shade));
+        let image: AttachmentRef = read(h.raw(up).await).await;
+        let sent: SendOutcome = read(h.post(&path, &with_images("見て", &[&image], k)).await).await;
+        assert!(sent.queued);
+        (forget_mark(&h, &image), image)
+    };
+
+    let (mark, image) = kept(1, "sent").await;
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    assert_eq!(h.sent_to(&id).len(), 1);
+    assert!(mark.exists());
+    let other = with_images("また", &[&image], "other");
+    error(h.post(&path, &other).await, ApiErrorKind::Invalid).await;
+
+    let (mark, _) = kept(2, "failed").await;
+    h.runtime.0.lock().unwrap().fail_send = Some(AgentError::Io("試験".into()));
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    let waiting = h.queue(&queue).await.messages;
+    assert_eq!(waiting.len(), 1);
+    assert!(!mark.exists(), "渡していない");
+    read::<QueuedMessage>(h.delete(&queue_paths::message(&waiting[0].id)).await).await;
+    assert!(!mark.exists(), "取り消した");
+
+    h.advance(60);
+    let (mark, _) = kept(3, "unknown").await;
+    h.runtime.0.lock().unwrap().fail_send = Some(AgentError::DeliveryUnknown);
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    assert!(h.queue(&queue).await.messages.is_empty());
+    assert!(mark.exists(), "届いたかもしれない");
+}
+
+/// 統括 bot への発言も同じ。画像の置き場を書いただけの文は、ない画像の印を作らない。
+#[tokio::test]
+async fn a_message_delivered_to_a_dot_marks_its_images() {
+    let h = harness();
+    h.service.poll_works().unwrap();
+    let first = h.say(MESSAGES, "相談", "w1").await;
+    let state = |state| h.owned_state(&first.session, state, SessionRole::Coordinator);
+    state(SessionState::Working);
+    let image: AttachmentRef = read(h.raw(upload("up", "image/png", small_png(1))).await).await;
+    let request = with_images("見て", &[&image], "w2");
+    assert!(
+        read::<CoordinatorSendOutcome>(h.post(MESSAGES, &request).await)
+            .await
+            .outcome
+            .queued
+    );
+    let mark = forget_mark(&h, &image);
+    let quoted = "［添付した画像（Read で読める）］\n/old/at1-none.png";
+    assert!(h.say(MESSAGES, quoted, "w3").await.outcome.queued);
+    h.dot_turn(&first, 10, "はい", 100);
+    h.service.tick_coordinators();
+    assert!(mark.exists());
+    state(SessionState::Working);
+    h.dot_turn(&first, 10, "はい", 200);
+    h.service.tick_coordinators();
+    assert!(h.coordinator_queue("global").await.is_empty());
+    assert!(!mark.with_file_name("at1-none.sent").exists());
+}
+
+/// 枠切れで止まった会話に渡せず、新しい会話に回した発言の画像にも、印が付く。
+#[tokio::test]
+async fn a_message_moved_to_the_next_account_marks_its_images() {
+    let (h, app) = deck(r#"["team", "default"]"#).await;
+    let first = started(&h, &app, 1, "opus").await;
+    h.runtime.push(in_state(&first, SessionState::Working));
+    h.service.pump_runtime();
+    let image: AttachmentRef = read(h.raw(upload("up", "image/png", small_png(1))).await).await;
+    let path = format!("/v2/sessions/{first}/messages");
+    let request = with_images("これを見て", &[&image], "m1");
+    let sent: SendOutcome = read(h.post(&path, &request).await).await;
+    assert!(sent.queued);
+    let mark = forget_mark(&h, &image);
+    h.runtime.0.lock().unwrap().no_room = true;
+    h.runtime.0.lock().unwrap().fail_send = Some(AgentError::Io("試験".into()));
+    stop_by_limit(&h, &first, "t1");
+    h.emit(vec![in_state(&first, SessionState::Failed)]);
+    look(&h);
+    look(&h);
+    assert!(h.session_queue(&first).await.is_empty());
+    assert_eq!(sent_to(&h, &first, "これを見て"), 0);
+    let prompt = last_start(&h).prompt.unwrap();
+    assert!(prompt.contains("これを見て"), "{prompt}");
+    assert!(mark.exists());
 }
 
 // ---- 今すぐ伝える（#487） ----
