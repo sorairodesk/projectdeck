@@ -292,9 +292,13 @@ pub trait ExecutorSession: Send {
     ) -> Result<SessionOutput, AgentError> {
         self.interrupt(request_id, now)
     }
-    /// 回収の対象のターンが終わった（または別の世代・ターンに替わった）。既定はセッション全体の `busy` の否定。
-    fn target_settled(&self, _target: &crate::RecoveryTarget) -> bool {
-        !self.busy()
+    /// 対象のターンを止めている途中か（頼んでから、終わりを確かめるまで）。
+    fn stopping(&self, _target: &crate::RecoveryTarget) -> bool {
+        false
+    }
+    /// [`SessionOutput::stop_started`] で知らせた「止める」が、まだ終わっていないか。
+    fn stop_open(&self, _serial: u64) -> bool {
+        false
     }
     /// プロセスを終わらせる前に、今のターンを止める。利用者や bot が止めたことにはしない（#1237）。
     fn interrupt_to_close(
@@ -437,6 +441,8 @@ pub struct SessionOutput {
     pub spans: Vec<TraceSpan>,
     /// 利用枠の知らせ（#1223）。知らせない実行役は空。
     pub limits: Vec<LimitSeen>,
+    /// ターンを止め始めた（#90 設計 v2.9l 2.6）。ランタイムが期限を計り、終わらなければ回収する。Claude は `None`。
+    pub stop_started: Option<u64>,
 }
 
 /// Claude Code（`claude -p --input-format stream-json --output-format stream-json`）。

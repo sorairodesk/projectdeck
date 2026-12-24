@@ -172,39 +172,65 @@ fn an_answer_the_peer_does_not_read_is_unknown() {
 /// 溜まりすぎたら、待たずに諦めて回収する。溜めた行は1行も書かない。
 #[test]
 fn too_many_waiting_lines_break_the_channel_at_once() {
-    let mut h = Harness::try_new(Opts::default()).unwrap();
+    let h = Harness::try_new(Opts::default()).unwrap();
     let world = h.world();
-    *world.unread.lock().unwrap() = Some("turn/interrupt");
-    h.runtime.interrupt(&h.session).unwrap();
+    *world.unread.lock().unwrap() = Some("unsupported request");
+    let ask = |n: usize| {
+        for id in 0..n {
+            world.push_json(json!({ "id": id, "method": "unknown/ask", "params": {} }));
+        }
+        world.read_all();
+    };
+    // 1行目は書いている途中で止まる。後ろに、中断の1行と、エラーの返信を溜める。
+    ask(1);
     wait("止まる", || world.blocked.load(Ordering::SeqCst));
     let before = world.total_frames();
     let started = Instant::now();
-    let sent = (0..400).take_while(|_| h.runtime.interrupt(&h.session).is_ok());
-    assert_eq!(sent.count(), 257, "256行まで溜め、次の1行で諦める");
-    assert!(started.elapsed() < Duration::from_secs(2));
+    ask(255);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(world.kills.load(Ordering::SeqCst), 0, "256行まで溜める");
+    ask(1);
     wait("回収", || world.closes.load(Ordering::SeqCst) == 1);
+    assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(world.total_frames(), before);
 }
 
-/// 届いた行への返信と、利用者の操作が同時に走っても、状態を変えた順に書く。1行への返信の間に、ほかの行は入らない。
+/// 届いた行への返信と、利用者の発言が同時に走っても、状態を変えた順に書く。1行への返信の間に、ほかの行は入らない。
 #[test]
 fn lines_are_written_in_the_order_the_state_changed() {
     let mut h = Harness::try_new(Opts {
-        write_limit: Duration::from_secs(5),
+        interrupt_timeout: Duration::from_secs(30),
         ..Opts::default()
     })
     .unwrap();
     let world = h.world();
-    for round in 0..20 {
-        for n in 0..50 {
-            let id = 1000 + round * 50 + n;
-            world.push_json(json!({ "id": id, "method": "unknown/ask", "params": {} }));
-            h.runtime.interrupt(&h.session).unwrap();
+    for round in 0..300 {
+        let turns = world.count_method("turn/start");
+        h.runtime.send(&h.session, "next").unwrap();
+        // 断りと中断を返す行。
+        let ask = json!({ "id": 1000 + round, "method": "unknown/ask", "params": {} });
+        // ターンの終わり（次の発言が始まる）と、利用者の「止める」が、同時に届く。どちらが先でも、中断は1件出る。
+        let turn = json!({ "id": format!("tu{turns}"), "status": "completed" });
+        let params = json!({ "threadId": "th1", "turn": turn });
+        if round % 3 == 0 {
+            world.push_json(ask);
+            world.settle("turn/interrupt");
         }
-        let done = (round as usize + 1) * 100;
-        wait("書き終わり", || {
-            world.count_method("turn/interrupt") == done
+        let end = json!({ "method": "turn/completed", "params": params });
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_micros(round * 7 % 90));
+                world.push_json(end);
+            });
+            if round % 3 != 2 {
+                // 次は、まだ止めていないターンで断る。
+                h.runtime.interrupt(&h.session).unwrap();
+            }
         });
+        wait("次のターン", || {
+            world.count_method("turn/start") > turns
+        });
+        world.read_all();
     }
     let frames = world.sent();
     let calls: Vec<i64> = frames
@@ -213,12 +239,14 @@ fn lines_are_written_in_the_order_the_state_changed() {
         .filter_map(|frame| frame["id"].as_i64())
         .collect();
     assert!(calls.is_sorted_by(|a, b| a < b), "番号を付けた順に書く");
-    let errors = frames
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.get("error").is_some());
-    let follows = |at: usize| frames[at + 1]["method"] == "turn/interrupt";
-    assert_eq!(errors.filter(|(at, _)| follows(*at)).count(), 1000);
+    // 中断は、断りの返信と同じ1行への返信なので、必ずすぐ後ろに続く。
+    let interrupts = |at: &usize| frames[*at]["method"] == "turn/interrupt";
+    let interrupts: Vec<usize> = (0..frames.len()).filter(interrupts).collect();
+    assert!(interrupts.len() >= 100);
+    let errors = (0..frames.len()).filter(|at| frames[*at].get("error").is_some());
+    let errors: Vec<usize> = errors.collect();
+    assert_eq!(errors.len(), 100);
+    assert!(errors.iter().all(|at| interrupts.contains(&(at + 1))));
 }
 
 /// 子が終わっていれば、発言を積まずに断る。

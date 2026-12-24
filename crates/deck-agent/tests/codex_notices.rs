@@ -6,8 +6,9 @@ mod codex_support;
 use codex_support::*;
 
 use deck_agent::{
-    ApprovalAnswerSessionError, ApprovalChoice, ApprovalValidationError, BeginSend,
-    CodexAppServerExecutor, Executor, ExecutorSession, LaunchGeneration, LaunchSpec, SessionOutput,
+    ApprovalAnswerPlan, ApprovalAnswerSessionError, ApprovalChoice, ApprovalValidationError,
+    BeginSend, CodexAppServerExecutor, Executor, ExecutorSession, LaunchGeneration, LaunchSpec,
+    SessionOutput,
 };
 use deck_api::{AttentionStatus, DeckEvent, HostId, SessionId, SessionState, TurnFinished, TurnId};
 use serde_json::{Value, json};
@@ -71,9 +72,13 @@ impl S {
 
     /// コマンドの承認を1件求め、(要求 ID, 指紋) を返す。
     fn ask(&mut self, rpc: Value) -> (String, String) {
+        self.ask_in("tu1", rpc)
+    }
+
+    fn ask_in(&mut self, turn: &str, rpc: Value) -> (String, String) {
         let out = self.feed(json!({
             "id": rpc, "method": "item/commandExecution/requestApproval",
-            "params": { "threadId": "th1", "turnId": "tu1", "itemId": "i", "command": "ls", "cwd": "/work" },
+            "params": { "threadId": "th1", "turnId": turn, "itemId": "i", "command": "ls", "cwd": "/work" },
         }));
         let id = out
             .events
@@ -349,6 +354,7 @@ fn a_repeated_end_of_an_older_turn_does_not_close_the_new_one() {
     let call = s.say("b").unwrap();
     assert!(finished(&s.completed("th1", "tu1")).is_empty());
     assert!(finished(&s.accept(call, "tu2")).is_empty());
+    s.started(Some("th1"), "tu2");
     assert_eq!(s.interrupts().as_deref(), Some("tu2"));
     assert_eq!(finished(&s.completed("th1", "tu2")).len(), 1);
 }
@@ -704,4 +710,236 @@ fn answer(id: &str, fingerprint: &str) -> deck_agent::ApprovalAnswer {
         choice: ApprovalChoice::AllowOnce,
         deadline: ts(DEADLINE),
     }
+}
+
+// ---- 「止める」（#90 設計 v2.9l 2.6） ----------------------------------------------------------
+
+/// 「止める」を頼み、出した `turn/interrupt` のターンを返す。
+fn stop(s: &mut S) -> Vec<String> {
+    interrupted(&s.0.interrupt("r", ts(T0)).unwrap())
+}
+
+fn interrupted(out: &SessionOutput) -> Vec<String> {
+    out.replies
+        .iter()
+        .map(|reply| serde_json::from_str::<Value>(reply).unwrap())
+        .filter(|frame| frame["method"] == "turn/interrupt")
+        .map(|frame| frame["params"]["turnId"].as_str().unwrap().into())
+        .collect()
+}
+
+fn target(turn: &str) -> deck_agent::RecoveryTarget {
+    deck_agent::RecoveryTarget {
+        session_id: SessionId("s".into()),
+        generation: LaunchGeneration(1),
+        turn_id: Some(deck_agent::ProviderTurnId(turn.into())),
+    }
+}
+
+/// 「止める」と許可の、4つの順番。先に止めたら、許可は1件も出ない。
+#[test]
+fn a_stop_and_an_allow_are_ordered() {
+    use ApprovalAnswerPlan as P;
+    let asked = || {
+        let mut s = working();
+        let (id, fingerprint) = s.ask(json!(1));
+        let answer = answer(&id, &fingerprint);
+        (s, id, answer)
+    };
+    // 止める → 確定。
+    let (mut s, id, allow) = asked();
+    assert_eq!(stop(&mut s), ["tu1"]);
+    let refused = Err(ApprovalValidationError::ResponseNotAllowed);
+    assert_eq!(s.0.validate_approval(&allow, ts(T0)), refused);
+    assert!(
+        !s.0.approval_choices(&id)
+            .contains(&ApprovalChoice::AllowOnce)
+    );
+    // 確定 → 止める → 消費。
+    let (mut s, _, allow) = asked();
+    assert_eq!(s.0.validate_approval(&allow, ts(T0)), Ok(()));
+    stop(&mut s);
+    let plan = s.0.answer_approval(&allow, ts(T0)).unwrap();
+    assert!(matches!(plan, P::AbortBeforeReply { .. }));
+    // 消費 → 止める → 書き始め。
+    let (mut s, id, allow) = asked();
+    s.0.answer_approval(&allow, ts(T0)).unwrap();
+    stop(&mut s);
+    assert_eq!(s.0.begin_send(&id, None, ts(T0)), BeginSend::Revoked);
+    // 書き始め → 止める。
+    let (mut s, id, allow) = asked();
+    s.0.answer_approval(&allow, ts(T0)).unwrap();
+    assert_eq!(s.0.begin_send(&id, None, ts(T0)), BeginSend::Go);
+    assert_eq!(stop(&mut s), ["tu1"]);
+    s.0.finish_send(&id);
+    // 断りは、止めたあとでも書く。
+    let (mut s, id, mut deny) = asked();
+    deny.choice = ApprovalChoice::Deny;
+    s.0.answer_approval(&deny, ts(T0)).unwrap();
+    stop(&mut s);
+    assert_eq!(s.0.begin_send(&id, None, ts(T0)), BeginSend::Go);
+}
+
+/// 始まると分かる前の「止める」は、`turn/started` を待って1回だけ送る。応答だけでは送らない。
+#[test]
+fn a_stop_waits_for_the_turn_to_start() {
+    // 応答が先。応答の前と後に、2回ずつ止める。
+    let mut s = S::new();
+    let call = s.say("a").unwrap();
+    let out = s.0.interrupt("r", ts(T0)).unwrap();
+    let serial = out.stop_started.expect("期限を計り始める");
+    assert!(interrupted(&out).is_empty() && s.0.stopping(&target("tu1")));
+    assert!(s.0.interrupt("r", ts(T0)).unwrap().stop_started.is_none());
+    assert!(interrupted(&s.accept(call, "tu1")).is_empty());
+    assert!(stop(&mut s).is_empty());
+    assert_eq!(interrupted(&s.started(Some("th1"), "tu1")), ["tu1"]);
+    assert!(stop(&mut s).is_empty() && s.0.stop_open(serial));
+    s.completed("th1", "tu1");
+    assert!(!s.0.stop_open(serial) && !s.0.stopping(&target("tu1")));
+
+    // 開始が先。
+    let mut s = S::new();
+    let call = s.say("a").unwrap();
+    stop(&mut s);
+    assert_eq!(interrupted(&s.started(Some("th1"), "tu1")), ["tu1"]);
+    assert!(interrupted(&s.accept(call, "tu1")).is_empty());
+
+    // 応答のあとに止める。
+    let mut s = S::new();
+    let call = s.say("a").unwrap();
+    s.accept(call, "tu1");
+    assert!(stop(&mut s).is_empty() && stop(&mut s).is_empty());
+    assert_eq!(interrupted(&s.started(Some("th1"), "tu1")), ["tu1"]);
+
+    // `threadId` のない開始は、応答の ID で分かる。応答のあとなら、今のターンの ID で分かる。
+    let mut s = S::new();
+    let call = s.say("a").unwrap();
+    assert!(interrupted(&s.started(None, "tu1")).is_empty());
+    stop(&mut s);
+    assert_eq!(interrupted(&s.accept(call, "tu1")), ["tu1"]);
+    let mut s = S::new();
+    let call = s.say("a").unwrap();
+    s.accept(call, "tu1");
+    stop(&mut s);
+    assert!(interrupted(&s.started(None, "other")).is_empty());
+    assert_eq!(interrupted(&s.started(None, "tu1")), ["tu1"]);
+}
+
+/// 始まらなかったか、もう終わっている発言には、印を残さない。待っていた発言は進む。
+#[test]
+fn a_stop_does_not_outlive_its_turn() {
+    // 断られた。
+    let mut s = S::new();
+    let call = s.say("a").unwrap();
+    stop(&mut s);
+    assert!(s.say("b").is_none());
+    let out = s.feed(json!({ "id": call, "error": { "code": 1, "message": "no" } }));
+    assert!(interrupted(&out).is_empty());
+    let (next, _) = start_of(&out).expect("次の発言が始まる");
+    s.accept(next, "tu2");
+    s.started(Some("th1"), "tu2");
+    assert!(!s.0.stopping(&target("tu2")));
+    let (id, _) = s.ask_in("tu2", json!(2));
+    assert!(
+        s.0.approval_choices(&id)
+            .contains(&ApprovalChoice::AllowOnce)
+    );
+
+    // 開始に `threadId` がなく、応答より先に終わった。止めたのが、終わる前でも後でも。
+    for stop_first in [true, false] {
+        let mut s = S::new();
+        let call = s.say("a").unwrap();
+        s.started(None, "tu1");
+        if stop_first {
+            stop(&mut s);
+        }
+        s.completed("th1", "tu1");
+        if !stop_first {
+            assert!(stop(&mut s).is_empty());
+        }
+        s.say("b");
+        let out = s.accept(call, "tu1");
+        assert!(interrupted(&out).is_empty());
+        assert_eq!(start_of(&out).unwrap().1, "b", "{stop_first}");
+    }
+
+    // 始まって終わったあと、応答の前に止めた。後から始まる別のターンは止めない。
+    let mut s = S::new();
+    let call = s.say("a").unwrap();
+    s.started(Some("th1"), "tu1");
+    s.completed("th1", "tu1");
+    let out = s.0.interrupt("r", ts(T0)).unwrap();
+    assert!(out.replies.is_empty() && out.stop_started.is_none());
+    assert!(interrupted(&s.started(Some("th1"), "tu2")).is_empty());
+    // 正しい応答が遅れて来ても、受け付けられたことが分かるだけ。
+    s.accept(call, "tu1");
+    assert!(!s.0.fatal());
+    assert_eq!(stop(&mut s), ["tu2"]);
+
+    // 止めた発言が、開始の `threadId` がないまま終わった。印は、後から始まる別のターンに移らない。
+    let mut s = S::new();
+    s.say("a").unwrap();
+    s.started(None, "tu1");
+    stop(&mut s);
+    s.completed("th1", "tu1");
+    assert!(interrupted(&s.started(Some("th1"), "tu2")).is_empty());
+    assert!(!s.0.stopping(&target("tu2")));
+}
+
+/// 応答の前に開いたカードを、「止める」の後で取り消しても、止めている途中として扱う。応答が来れば、許可は選べない。
+#[test]
+fn a_card_opened_before_the_response_belongs_to_the_stopped_turn() {
+    let mut s = S::new();
+    let call = s.say("a").unwrap();
+    stop(&mut s);
+    let (id, _) = s.ask(json!(1));
+    assert!(s.0.stopping(&target("tu1")));
+    s.accept(call, "tu1");
+    assert!(s.0.stopping(&target("tu1")));
+    let choices = s.0.approval_choices(&id);
+    assert_eq!(choices, [ApprovalChoice::Deny, ApprovalChoice::Cancel]);
+    // 「止める」がまだなくても、回収の中断は、応答待ちの発言に向く。
+    let mut s = S::new();
+    let call = s.say("a").unwrap();
+    s.ask(json!(1));
+    let out = s.0.interrupt_target("r", &target("tu1"), ts(T0)).unwrap();
+    assert!(out.stop_started.is_some() && s.0.stopping(&target("tu1")));
+    s.accept(call, "tu1");
+    assert_eq!(interrupted(&s.started(Some("th1"), "tu1")), ["tu1"]);
+}
+
+/// 前のターンの終わりを見ないうちに、別のターンも止めた。両方が終わるまで、次の発言を始めない。
+#[test]
+fn two_stopped_turns_are_both_awaited() {
+    let mut s = working();
+    assert_eq!(stop(&mut s), ["tu1"]);
+    s.started(Some("th1"), "tu2");
+    assert!(s.0.stopping(&target("tu1")) && !s.0.stopping(&target("tu2")));
+    assert_eq!(stop(&mut s), ["tu2"]);
+    assert!(s.say("next").is_none());
+    assert!(start_of(&s.completed("th1", "tu2")).is_none());
+    assert_eq!(start_of(&s.completed("th1", "tu1")).unwrap().1, "next");
+}
+
+/// 動いているものがなければ、「止める」は何もせずに成功する。準備の前に始まったターンは、頼んでいないので断る。
+#[test]
+fn nothing_to_stop_and_nothing_asked_for() {
+    let mut s = S::new();
+    let out = s.0.interrupt("r", ts(T0)).unwrap();
+    assert!(out.replies.is_empty() && out.stop_started.is_none());
+    assert!(s.say("a").is_some());
+
+    let mut session = CodexAppServerExecutor::new(test_profile()).session(
+        &LaunchSpec::work("/work"),
+        SessionId("s".into()),
+        HostId("h".into()),
+        0,
+    );
+    session.set_generation(LaunchGeneration(1));
+    let mut early = S(session);
+    // thread は決まったが、2回目の読み返しが終わっていない。
+    make_ready_until_thread(early.0.as_mut(), "/work");
+    assert!(!early.0.fatal());
+    early.started(Some("th1"), "tu1");
+    assert!(early.0.fatal());
 }
