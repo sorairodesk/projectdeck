@@ -211,6 +211,10 @@ impl AgentRuntime for TestRuntime {
         Ok(())
     }
 
+    fn drain_limits(&mut self) -> Vec<deck_agent::LimitSeen> {
+        self.0.lock().unwrap().fake.drain_limits()
+    }
+
     fn drain_events(&mut self) -> Vec<DeckEvent> {
         self.0.lock().unwrap().pending.drain(..).collect()
     }

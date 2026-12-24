@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::common::*;
 use deck_agent::{
-    ClaudeAccount, LoginCheck, LoginState, RateLimit, RateLimitKind, RateLimitSource,
+    ClaudeAccount, LimitSeen, LimitSignal, LoginCheck, LoginState, RateLimit, RateLimitKind,
+    RateLimitSource,
 };
 use deck_service::ClaudeAccounts;
 use deck_store::AgentConfigStore;
@@ -67,7 +68,9 @@ fn lab(dir: &str) -> Option<ClaudeAccount> {
 
 /// 作業フォルダを用意できる Deck。
 fn work_harness() -> Harness {
-    let h = harness_built(MemoryStore::default(), None, true, None);
+    // サービスの PC は `server`（`limit_for` が枠切れを残す端末）。
+    let devices = Devices::none().serving(HostId("server".into()), Vec::new());
+    let h = harness_full(MemoryStore::default(), None, true, None, devices);
     h.service.poll_works().unwrap();
     h
 }
@@ -929,10 +932,12 @@ fn limit_for(h: &Harness, account: Option<&str>, kind: RateLimitKind, secs: i64)
     let until = Timestamp::from_unix_secs(h.clock.now().unix_secs() + secs).unwrap();
     h.service.note_claude_account_limit(
         account,
+        &HostId("server".into()),
         RateLimit {
             kind,
-            until,
+            until: Some(until),
             source: RateLimitSource::Event,
+            overage: false,
         },
     );
 }
@@ -1322,7 +1327,7 @@ async fn work_waits_when_no_account_in_the_order_is_usable() {
     assert!(second_started(&h).await.unwrap().session.is_some());
 }
 
-/// 枠切れは選んだ対応のファイルの横に残り、作り直した Deck でも使う。順番を書いていなければ残さない。
+/// 枠切れは選んだ対応のファイルの横に残り、作り直した Deck でも使う。順番にないアカウントの分も残す。
 #[tokio::test]
 async fn limits_are_kept_beside_the_choices() {
     let dir = tempfile::tempdir().unwrap();
@@ -1341,22 +1346,92 @@ async fn limits_are_kept_beside_the_choices() {
             .unwrap();
         h
     };
-    limit_for(&deck(TWO), Some("lab"), RateLimitKind::Session, 3_600);
-    assert!(!limits.exists());
-
+    // アカウントを1つも書いていない Deck でも、既定のログインの分を残す。
+    limit_for(&deck("{}"), None, RateLimitKind::Weekly, 1_800);
+    limit_for(&deck(TWO), Some("lab"), RateLimitKind::Session, 1_800);
     let h = deck(ORDER);
-    // 順番にないアカウントの枠切れは残さない。
-    limit_for(&h, Some("personal"), RateLimitKind::Session, 3_600);
-    assert!(!limits.exists());
     limit_for(&h, Some("team"), RateLimitKind::Session, 3_600);
     let text = std::fs::read_to_string(&limits).unwrap();
-    assert!(
-        text.contains("\"team\"") && !text.contains(".claude"),
-        "{text}"
-    );
+    for name in ["default", "lab", "team"] {
+        assert!(text.contains(&format!("\"{name}\"")), "{name}: {text}");
+    }
+    assert!(!text.contains(".claude"), "{text}");
 
     let h = deck(ORDER);
+    h.advance(1_800);
     assert_eq!(ran_on(&h, "w1").await, None);
-    h.advance(3_600);
+    h.advance(1_800);
     assert_eq!(ran_on(&h, "w2").await, team());
+}
+
+/// `session` から、`host` で届いた利用枠の知らせを Deck に渡す。
+fn seen(h: &Harness, session: &SessionId, host: &HostId, model: &str, signal: LimitSignal) {
+    let seen = LimitSeen {
+        session: session.clone(),
+        host: host.clone(),
+        model: Some(model.into()),
+        turn: None,
+        signal,
+    };
+    h.runtime.0.lock().unwrap().fake.pending_limits.push(seen);
+    h.service.pump_runtime();
+}
+
+/// 時刻の分からない枠切れ（`result` の文だけで届いたもの）。
+fn text_only(kind: RateLimitKind) -> LimitSignal {
+    LimitSignal::Hit(RateLimit {
+        kind,
+        until: None,
+        source: RateLimitSource::ResultText,
+        overage: false,
+    })
+}
+
+/// 動いているセッションの枠切れは、そのセッションのアカウントの分として残り、次に始める作業から効く。枠が使えると
+/// 分かれば、戻る時刻の前でも消える。
+#[tokio::test]
+async fn limits_seen_in_a_running_session_are_kept_for_its_account() {
+    let h = work_harness();
+    enable(&h, ORDER, &FakeLogin::new(LoginState::Ready));
+    let here = HostId("server".into());
+    let (on_team, account) = started_on(&h, "w1").await;
+    assert_eq!(account, team());
+
+    seen(
+        &h,
+        &on_team,
+        &here,
+        "opus",
+        text_only(RateLimitKind::Session),
+    );
+    let (on_default, account) = started_on(&h, "w2").await;
+    assert_eq!(account, None);
+    // 戻る時刻が分からないので、30分後に試す。
+    h.advance(1_799);
+    assert_eq!(ran_on(&h, "w3").await, None);
+
+    // 既定のログインで通っても、team の枠は戻らない。
+    seen(&h, &on_default, &here, "opus", LimitSignal::Allowed);
+    assert_eq!(ran_on(&h, "w4").await, None);
+    seen(&h, &on_team, &here, "opus", LimitSignal::Allowed);
+    assert_eq!(ran_on(&h, "w5").await, team());
+
+    // 会話用と bot のセッションの枠切れは、既定のログインの分になる。
+    limit_for(&h, Some("team"), RateLimitKind::Session, 3_600);
+    let chat = h.start(SessionRole::Chat, "chat").await.session.id;
+    // 別の端末の既定のログインは、別のアカウントかもしれない。
+    let other = HostId("macbook".into());
+    seen(&h, &chat, &other, "opus", text_only(RateLimitKind::Weekly));
+    assert_eq!(ran_on(&h, "w6").await, None);
+    seen(&h, &chat, &here, "opus", text_only(RateLimitKind::Weekly));
+    let refused = error(
+        h.post("/v2/sessions", &work_request("w7")).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert!(
+        refused.message.contains("default：利用枠が切れている"),
+        "{}",
+        refused.message
+    );
 }

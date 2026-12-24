@@ -260,9 +260,7 @@ impl Service {
                 self.unfit(queue, config, &state, review, pr, open)?
                     .is_some()
             }
-            None => {
-                config.agent_review && super::withdraw::withheld(queue, &state, config, pr, open)
-            }
+            None => config.agent_review && super::withdraw::withheld(queue, &state, config, pr),
         };
         if withdrawn {
             return Ok(Some(true));

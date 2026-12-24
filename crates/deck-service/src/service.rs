@@ -456,6 +456,8 @@ pub struct Service {
     harness_waited: Mutex<HashMap<String, Timestamp>>,
     /// 企画ごとの Claude のアカウント（`claude_account.rs`、#646）。設定しなければ今までどおり。
     claude_accounts: std::sync::OnceLock<claude_account::AccountsUse>,
+    /// アカウントごとの利用枠切れの記録（`claude_account/limits.rs`、#1223）。ほかのロックを持ったまま使ってよい。
+    account_limits: std::sync::OnceLock<claude_account::limits::AccountLimits>,
     /// 作業セッションを許可待ちで止めずに進める企画（`work_autonomy.rs`、#810）。なければ今までどおり。
     work_autonomy: std::sync::OnceLock<work_autonomy::WorkAutonomySettings>,
     /// 企画のアカウントのログインを確かめた覚え（`claude_account.rs`）。ほかのロックを持ったまま取ってよい。
@@ -1028,6 +1030,7 @@ impl Service {
             harness_readable: Mutex::default(),
             harness_waited: Mutex::default(),
             claude_accounts: Default::default(),
+            account_limits: Default::default(),
             work_autonomy: Default::default(),
             account_checks: Mutex::default(),
             queue_retry: Mutex::default(),
@@ -1408,6 +1411,7 @@ impl Service {
         // 途中経過をまとめたあとで見るので、またがるのは別の回に届いた途中経過のあいだだけ（#617）。
         crate::redact::redact_events(&mut events, &mut lock(&self.delta_tails));
         self.record_events(&events);
+        self.note_limits(runtime.drain_limits());
         // 起きた会話のホストと役割は、記録したものから読む。
         self.note_background(runtime, &events);
         self.record_spans(&runtime.drain_spans());
