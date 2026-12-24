@@ -9,21 +9,26 @@
 //!
 //! 処理中と、権限の確認を待っているプロセスは止めない。ターンが終わっていても、裏の作業（コマンド、
 //! サブエージェント）が動いているプロセスは止めない（#807。止めると裏の作業が失われる。上限に届いて
-//! 順番待ちが5分続いたときだけ、最後のターンから30分を過ぎたものを止める）。無操作の時間は、
+//! 順番待ちが5分続いたときだけ、最後のターンから30分を過ぎたものを止める。bot の停止だけは、裏の作業を待たずに
+//! 終える）。無操作の時間は、
 //! 裏の作業が終わってから数える。止めたセッションと順番待ちはメモリにだけ持つので、サービスを再起動すると、
 //! 順番待ちの発言は失われる。
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use deck_api::{
     AgentSession, DeckEvent, Freshness, HostId, ObservationSource, OwnedProcess, Ownership,
-    SendOutcome, SessionId, SessionObservation, SessionState, Timestamp,
+    RepoRef, SendOutcome, SessionId, SessionObservation, SessionRole, SessionState, Timestamp,
 };
 
+use crate::input::WRITE_LIMIT;
+use crate::permit::AlwaysPermit;
 use crate::runtime::{new_uuid, now};
 use crate::{
     AgentError, AgentRuntime, ClaudeCodeExecutor, Executor, ImageInput, LaunchSpec,
-    PermissionDecision, StartFrom, StartedSession,
+    PermissionDecision, Permit, StartFrom, StartPermit, StartedBy, StartedSession,
 };
 
 /// まだ起こしていないプロセスの pid。
@@ -61,11 +66,21 @@ struct Tracked {
     /// CLI に発言を渡したことがある。ないセッションは CLI に会話が残らず `--resume` できないので、
     /// 起こし直すときは最初と同じ始め方にする。
     has_input: bool,
-    /// 無操作の時間を数え始める時刻。裏の作業が動いている間は進める。
+    /// 最後のターンの終わりか、発言・答えを渡した時刻。裏の作業では進めない。
     last_activity: Timestamp,
-    /// 最後のターンが終わった時刻。裏の作業では進めない。
-    turn_ended: Timestamp,
+    /// 裏の作業が動いているのを最後に見た時刻。
+    background_seen: Option<Timestamp>,
     slot: Slot,
+    /// 順番待ちから起こしたときに、時間の上限で渡しきれなかった発言（元の順）。次の回に渡す（#773）。
+    held: Vec<Pending>,
+}
+
+impl Tracked {
+    /// 無操作の時間を数え始める時刻。裏の作業があったときは、終わってから数える。
+    fn idle_from(&self) -> Timestamp {
+        self.background_seen
+            .map_or(self.last_activity, |seen| seen.max(self.last_activity))
+    }
 }
 
 enum Slot {
@@ -85,6 +100,49 @@ enum Slot {
 struct Pending {
     text: String,
     images: Vec<ImageInput>,
+    needs: Needs,
+}
+
+/// 渡すのに要る許可（#773）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Needs {
+    /// 利用者の発言。いつでも渡す。
+    Nothing,
+    /// 利用者から統括 dot への発言。bot のターンが始まるので、止まっている間は渡さない。すぐに渡せるときと同じく、
+    /// リポジトリの保護は見ない。
+    Open,
+    /// bot の発言。止まっている間と、対象のリポジトリ（属さないものは空）の保護中は渡さない。
+    Repos(Vec<RepoRef>),
+}
+
+impl Needs {
+    /// 今の停止と保護の写しでは渡してよいか。止まっているかは、呼ぶ側がフェンスで見る。
+    fn allowed(&self, permits: &dyn StartPermit) -> bool {
+        match self {
+            Self::Nothing | Self::Open => true,
+            Self::Repos(repos) => permits.allowed(repos),
+        }
+    }
+
+    /// 渡し終えるまで持つ許可。取れなければ `None`、要らなければ `Some(None)`。
+    fn acquire<'a>(&self, permits: &'a dyn StartPermit) -> Option<Option<Permit<'a>>> {
+        match self {
+            Self::Nothing => Some(None),
+            Self::Open => permits.acquire_open().map(Some),
+            Self::Repos(repos) => permits.acquire(repos).map(Some),
+        }
+    }
+}
+
+/// ためた発言を続けて渡すのに要る許可。bot の発言があれば、その対象。bot の発言が順番待ちに入るのは、bot が起こした
+/// 実行の最初の発言だけなので、対象は1組に決まる。
+fn needs_of(messages: &[Pending]) -> Needs {
+    let bot = messages
+        .iter()
+        .find(|message| matches!(message.needs, Needs::Repos(_)));
+    let dot = messages.iter().find(|message| message.needs == Needs::Open);
+    bot.or(dot)
+        .map_or(Needs::Nothing, |message| message.needs.clone())
 }
 
 pub struct ProcessPool<R> {
@@ -96,6 +154,8 @@ pub struct ProcessPool<R> {
     /// 次の [`AgentRuntime::drain_events`] で渡す出来事。
     events: Vec<DeckEvent>,
     next_order: u64,
+    /// bot の発言を渡してよいかを聞く先（#773）。
+    permit: Arc<dyn StartPermit>,
 }
 
 impl<R: AgentRuntime> ProcessPool<R> {
@@ -108,6 +168,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
             sessions: HashMap::new(),
             events: Vec::new(),
             next_order: 0,
+            permit: Arc::new(AlwaysPermit),
         }
     }
 
@@ -127,7 +188,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
         let now = (self.clock)();
         for id in self.inner.background_sessions() {
             if let Some(tracked) = self.sessions.get_mut(&id) {
-                tracked.last_activity = now;
+                tracked.background_seen = Some(now);
             }
         }
     }
@@ -151,7 +212,6 @@ impl<R: AgentRuntime> ProcessPool<R> {
                     );
                     if *busy && !working {
                         tracked.last_activity = now;
-                        tracked.turn_ended = now;
                     }
                     *busy = working;
                     if session.usage.is_some() {
@@ -159,8 +219,15 @@ impl<R: AgentRuntime> ProcessPool<R> {
                     }
                     tracked.record = session.clone();
                     // 自分で終わったプロセスは、もう持たない。
-                    if matches!(session.state, SessionState::Done | SessionState::Failed) {
-                        self.sessions.remove(&session.id);
+                    if matches!(session.state, SessionState::Done | SessionState::Failed)
+                        && let Some(ended) = self.sessions.remove(&session.id)
+                        && !ended.held.is_empty()
+                    {
+                        eprintln!(
+                            "deck-agent: 終わった {} に渡しきれなかった発言が {} 件ある",
+                            session.id,
+                            ended.held.len()
+                        );
                     }
                 }
             }
@@ -201,18 +268,21 @@ impl<R: AgentRuntime> ProcessPool<R> {
             .count()
     }
 
-    /// 止めてよいプロセス。ターンの途中でなく、裏の作業も動いていないもの。
+    /// 止めてよいプロセス。ターンの途中でなく、裏の作業も動いていないもの。届いたか分からない書き込みが残る
+    /// 実行も止めない（#773）。
     fn stoppable(&self) -> impl Iterator<Item = (&SessionId, &Tracked)> {
         let background = self.inner.background_sessions();
         self.sessions.iter().filter(move |(id, tracked)| {
-            matches!(tracked.slot, Slot::Running { busy: false }) && !background.contains(id)
+            matches!(tracked.slot, Slot::Running { busy: false })
+                && !background.contains(id)
+                && !self.inner.write_unknown(id)
         })
     }
 
     /// 止めてよいプロセスのうち、無操作がいちばん長いもの。
     fn longest_idle(&self) -> Option<SessionId> {
         self.stoppable()
-            .min_by_key(|(id, tracked)| (tracked.last_activity.unix_secs(), &id.0))
+            .min_by_key(|(id, tracked)| (tracked.idle_from().unix_secs(), &id.0))
             .map(|(id, _)| id.clone())
     }
 
@@ -228,11 +298,12 @@ impl<R: AgentRuntime> ProcessPool<R> {
         let oldest = self
             .sessions
             .iter()
-            .filter(|(_, tracked)| {
+            .filter(|(id, tracked)| {
                 matches!(tracked.slot, Slot::Running { busy: false })
-                    && tracked.turn_ended.secs_until(now) >= LEFTOVER_SECS
+                    && tracked.last_activity.secs_until(now) >= LEFTOVER_SECS
+                    && !self.inner.write_unknown(id)
             })
-            .min_by_key(|(id, tracked)| (tracked.turn_ended.unix_secs(), &id.0))
+            .min_by_key(|(id, tracked)| (tracked.last_activity.unix_secs(), &id.0))
             .map(|(id, _)| id.clone());
         let Some(id) = oldest.filter(|_| waited) else {
             return false;
@@ -245,18 +316,33 @@ impl<R: AgentRuntime> ProcessPool<R> {
         true
     }
 
-    fn next_queued(&self) -> Option<SessionId> {
-        self.sessions
+    /// 順番を待っているセッションを、順番どおりに並べる。
+    fn queued(&self) -> Vec<SessionId> {
+        let mut waiting: Vec<(u64, &SessionId)> = self
+            .sessions
             .iter()
             .filter_map(|(id, tracked)| match tracked.slot {
                 Slot::Queued { order, .. } => Some((order, id)),
                 _ => None,
             })
-            .min_by_key(|(order, _)| *order)
-            .map(|(_, id)| id.clone())
+            .collect();
+        waiting.sort_by_key(|(order, _)| *order);
+        waiting.into_iter().map(|(_, id)| id.clone()).collect()
     }
 
-    /// もう1つ起こせるように、必要なら無操作のプロセスを止める。止められなければ `false`。
+    /// 順番待ちのうち、今の停止と保護で起こせる先頭。許可の取れない bot の実行は先客に数えない。保護が続く間、
+    /// 関係のないリポジトリの起動まで後ろに並び続けるのを防ぐ（#773）。
+    fn next_runnable(&self) -> Option<SessionId> {
+        self.queued().into_iter().find(|id| {
+            let Some(Slot::Queued { messages, .. }) = self.sessions.get(id).map(|t| &t.slot) else {
+                return false;
+            };
+            needs_of(messages).allowed(self.permit.as_ref())
+        })
+    }
+
+    /// もう1つ起こせるように、必要なら無操作のプロセスを止める。止められなければ `false`。起こせない実行の
+    /// ために待機中のプロセスを止めないよう、フェンスが開いていると確かめてから呼ぶ（#773）。
     fn make_room(&mut self) -> bool {
         let Some(max) = self.limits.max_live_processes else {
             return true;
@@ -305,7 +391,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
         let now = (self.clock)();
         let idle: Vec<SessionId> = self
             .stoppable()
-            .filter(|(_, tracked)| tracked.last_activity.secs_until(now) >= i64::from(limit))
+            .filter(|(_, tracked)| tracked.idle_from().secs_until(now) >= i64::from(limit))
             .map(|(id, _)| id.clone())
             .take(STOP_AT_ONCE)
             .collect();
@@ -331,8 +417,9 @@ impl<R: AgentRuntime> ProcessPool<R> {
             record,
             has_input,
             last_activity: (self.clock)(),
-            turn_ended: (self.clock)(),
+            background_seen: None,
             slot,
+            held: Vec::new(),
         };
         self.sessions.insert(id, tracked);
     }
@@ -341,11 +428,19 @@ impl<R: AgentRuntime> ProcessPool<R> {
         let id = match &spec.start {
             StartFrom::Resume(id) => id.clone(),
             StartFrom::New | StartFrom::Fork(_) => {
-                // 起こす前に記録と紐づけを作るので、ID を先に決める。
-                let id = SessionId(new_uuid()?);
+                // 起こす前に記録と紐づけを作るので、ID を先に決める。呼び出し側が先に決めていれば（起動元を
+                // 起動前に保存するため、#773）それを使う。
+                let id = match spec.session_id.take() {
+                    Some(id) => id,
+                    None => SessionId(new_uuid()?),
+                };
                 spec.session_id = Some(id.clone());
                 id
             }
+        };
+        let needs = match spec.started_by {
+            StartedBy::Bot => Needs::Repos(spec.bot_repos.clone()),
+            StartedBy::Manual => Needs::Nothing,
         };
         let messages = spec
             .prompt
@@ -353,6 +448,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
             .map(|text| Pending {
                 text,
                 images: Vec::new(),
+                needs,
             })
             .into_iter()
             .collect();
@@ -394,6 +490,8 @@ impl<R: AgentRuntime> ProcessPool<R> {
             tracked.last_activity = now;
             tracked.record.state = SessionState::Idle;
             tracked.record.ownership = Ownership::Owned(OwnedProcess { pid: started.pid });
+            // 起こした世代の登録に付いた。次に起こす実行には、また仕事を渡すときに付ける。
+            tracked.spec.bot_work = false;
         }
         self.sync();
         Ok(())
@@ -405,8 +503,15 @@ impl<R: AgentRuntime> ProcessPool<R> {
         id: &SessionId,
         text: &str,
         images: &[ImageInput],
+        limit: Duration,
     ) -> Result<SendOutcome, AgentError> {
-        let outcome = self.inner.send_with_images(id, text, images)?;
+        let sent = self.inner.send_within(id, text, images, limit);
+        // 届いたか分からないときも、届いていれば会話は残り、ターンが動いている。
+        let outcome = match sent {
+            Ok(outcome) => Ok(outcome),
+            Err(AgentError::DeliveryUnknown) => Err(AgentError::DeliveryUnknown),
+            Err(error) => return Err(error),
+        };
         let now = (self.clock)();
         if let Some(tracked) = self.sessions.get_mut(id) {
             tracked.has_input = true;
@@ -414,38 +519,127 @@ impl<R: AgentRuntime> ProcessPool<R> {
             tracked.slot = Slot::Running { busy: true };
         }
         self.sync();
-        Ok(outcome)
+        outcome
     }
 
-    /// 順番待ちを、起こせるだけ起こす。
+    /// 順番待ちを、起こせるだけ起こす。同じ候補は1回の処理で1度だけ試す。bot の一時停止中（#773）は何も
+    /// 起こさず、発言も順番もそのまま残して、再開したあとの回に任せる。
+    ///
+    /// bot の発言を持つ候補は、許可を取ってから起こし、ためた発言を渡し終えるまで持つ。取れなければ、枠を空けず、
+    /// 起こさずに、次の候補へ進む（個別の保護は候補ごとに違うため）。
     fn run_queued(&mut self) {
-        while let Some(id) = self.next_queued() {
-            if !self.make_room() {
-                if self.stop_leftover(&id) {
-                    continue;
-                }
+        let permits = Arc::clone(&self.permit);
+        for id in self.queued() {
+            if self.inner.is_fenced() {
+                break;
+            }
+            let needs = match self.sessions.get(&id).map(|tracked| &tracked.slot) {
+                Some(Slot::Queued { messages, .. }) => needs_of(messages),
+                _ => continue,
+            };
+            let Some(_permit) = needs.acquire(permits.as_ref()) else {
+                continue;
+            };
+            if !self.make_room() && !(self.stop_leftover(&id) && self.make_room()) {
                 break;
             }
             let messages = match self.sessions.get_mut(&id).map(|tracked| &mut tracked.slot) {
                 Some(Slot::Queued { messages, .. }) => std::mem::take(messages),
-                _ => Vec::new(),
+                _ => continue,
             };
-            if let Err(error) = self.launch(&id) {
-                eprintln!("deck-agent: 順番を待っていた {id} を起こせない: {error}");
-                self.announce(&id, SessionState::Failed);
-                self.sessions.remove(&id);
-                continue;
+            match self.launch(&id) {
+                Ok(()) => {}
+                // 確かめたあとにフェンスが閉じた。起こしていないので、発言を元の並びで戻して待たせておく
+                // （枠は順番待ちのままなので、順番の値は変わっていない）。
+                Err(AgentError::Fenced) => {
+                    if let Some(Tracked {
+                        slot: Slot::Queued { messages: held, .. },
+                        ..
+                    }) = self.sessions.get_mut(&id)
+                    {
+                        *held = messages;
+                    }
+                    break;
+                }
+                Err(error) => {
+                    eprintln!("deck-agent: 順番を待っていた {id} を起こせない: {error}");
+                    self.announce(&id, SessionState::Failed);
+                    self.sessions.remove(&id);
+                    continue;
+                }
             }
             // 起こしただけで発言がないときも、順番待ちでなくなったことを知らせる。
             if messages.is_empty() {
                 self.announce(&id, SessionState::Idle);
             }
-            for message in messages {
-                if let Err(error) = self.deliver(&id, &message.text, &message.images) {
+            self.deliver_all(&id, messages);
+        }
+    }
+
+    /// 前の回に時間の上限で渡しきれなかった発言を、元の順で渡す。
+    fn run_held(&mut self) {
+        let permits = Arc::clone(&self.permit);
+        let waiting: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(id, tracked)| {
+                !tracked.held.is_empty()
+                    && matches!(tracked.slot, Slot::Running { .. })
+                    && !self.inner.write_unknown(id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in waiting {
+            let Some(tracked) = self.sessions.get_mut(&id) else {
+                continue;
+            };
+            let Some(_permit) = needs_of(&tracked.held).acquire(permits.as_ref()) else {
+                continue;
+            };
+            let messages = std::mem::take(&mut tracked.held);
+            self.deliver_all(&id, messages);
+        }
+    }
+
+    /// ためた発言を続けて渡す。書き込みを待つのは合計で [`WRITE_LIMIT`] までにする（許可を持ったまま停止を
+    /// 待たせないため）。上限を過ぎた残りは、元の順で残す。
+    fn deliver_all(&mut self, id: &SessionId, messages: Vec<Pending>) {
+        let until = Instant::now() + WRITE_LIMIT;
+        let mut messages = messages.into_iter();
+        while let Some(message) = messages.next() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.hold(id, std::iter::once(message).chain(messages));
+                return;
+            }
+            match self.deliver(id, &message.text, &message.images, left) {
+                Ok(_) => {}
+                // 届いたか分からない発言は渡し直さない。後ろは、この実行にはもう書かないので残しておく。
+                Err(AgentError::DeliveryUnknown) => {
+                    eprintln!(
+                        "deck-agent: 順番を待っていた {id} への発言が届いたか分からない（渡し直さない）"
+                    );
+                    let at = (self.clock)();
+                    self.events
+                        .push(crate::unconfirmed_delivery(Some(id), None, at));
+                    self.hold(id, messages);
+                    return;
+                }
+                Err(AgentError::InputStuck) => {
+                    self.hold(id, std::iter::once(message).chain(messages));
+                    return;
+                }
+                Err(error) => {
                     eprintln!("deck-agent: 順番を待っていた {id} に送れない: {error}");
-                    break;
+                    return;
                 }
             }
+        }
+    }
+
+    fn hold(&mut self, id: &SessionId, messages: impl Iterator<Item = Pending>) {
+        if let Some(tracked) = self.sessions.get_mut(id) {
+            tracked.held.extend(messages);
         }
     }
 }
@@ -462,18 +656,23 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
     /// 順番待ちにしたときの `pid` は 0。
     fn start(&mut self, spec: LaunchSpec) -> Result<StartedSession, AgentError> {
         self.sync();
+        if self.inner.is_fenced() {
+            return Err(AgentError::Fenced);
+        }
         // 先に待っているものがあれば、追い越さない。
-        if self.next_queued().is_some() || !self.make_room() {
+        if self.next_runnable().is_some() || !self.make_room() {
             return self.enqueue(spec);
         }
         let started = self.inner.start(spec.clone())?;
+        let busy = spec.prompt.is_some();
         self.track(
             started.id.clone(),
             started.pid,
-            spec.clone(),
-            Slot::Running {
-                busy: spec.prompt.is_some(),
+            LaunchSpec {
+                bot_work: false,
+                ..spec
             },
+            Slot::Running { busy },
         );
         self.sync();
         Ok(started)
@@ -483,19 +682,36 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         self.send_with_images(session, text, &[])
     }
 
-    /// 順番待ちにしたときは、`turn_id` がなく `queued` になる。画像は発言と一緒にためる。
     fn send_with_images(
         &mut self,
         session: &SessionId,
         text: &str,
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError> {
+        self.send_within(session, text, images, WRITE_LIMIT)
+    }
+
+    /// 順番待ちにしたときは、`turn_id` がなく `queued` になる。画像は発言と一緒にためる。
+    fn send_within(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+        limit: Duration,
+    ) -> Result<SendOutcome, AgentError> {
         self.sync();
+        // 統括 dot のターンは、利用者の発言で始まるものも bot のターンなので、止まっている間は渡さない（#773）。
+        let dot = self
+            .sessions
+            .get(session)
+            .is_some_and(|tracked| tracked.spec.role == SessionRole::Coordinator);
         let pending = || Pending {
             text: text.to_string(),
             images: images.to_vec(),
+            needs: if dot { Needs::Open } else { Needs::Nothing },
         };
-        let others_waiting = self.next_queued().is_some();
+        let others_waiting = self.next_runnable().is_some();
+        let fenced = self.inner.is_fenced();
         match self
             .sessions
             .get_mut(session)
@@ -506,6 +722,9 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
                 return Ok(waiting());
             }
             Some(Slot::Stopped) => {
+                if fenced {
+                    return Err(AgentError::Fenced);
+                }
                 if others_waiting || !self.make_room() {
                     let order = self.order();
                     let since = (self.clock)();
@@ -523,7 +742,47 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             }
             Some(Slot::Running { .. }) | None => {}
         }
-        self.deliver(session, text, images)
+        // 前の発言が渡しきれずに残っていれば、追い越さない。
+        if let Some(tracked) = self.sessions.get_mut(session)
+            && !tracked.held.is_empty()
+        {
+            tracked.held.push(pending());
+            return Ok(waiting());
+        }
+        self.deliver(session, text, images, limit)
+    }
+
+    fn mark_bot_work(&mut self, session: &SessionId) -> Result<(), AgentError> {
+        self.sync();
+        match self.sessions.get_mut(session) {
+            // プロセスがないので、次に起こす実行に先に付けておく。
+            Some(tracked) if !matches!(tracked.slot, Slot::Running { .. }) => {
+                tracked.spec.bot_work = true;
+                Ok(())
+            }
+            _ => self.inner.mark_bot_work(session),
+        }
+    }
+
+    fn stop_if_idle(
+        &mut self,
+        session: &SessionId,
+        min_idle_secs: u32,
+    ) -> Result<bool, AgentError> {
+        self.sync();
+        let now = (self.clock)();
+        let idle = self.sessions.get(session).is_some_and(|tracked| {
+            matches!(tracked.slot, Slot::Running { busy: false })
+                && tracked.last_activity.secs_until(now) >= i64::from(min_idle_secs)
+        }) && !self.inner.write_unknown(session);
+        if idle {
+            self.stop(session);
+        }
+        Ok(idle)
+    }
+
+    fn set_start_permit(&mut self, permit: Arc<dyn StartPermit>) {
+        self.permit = permit;
     }
 
     fn answer_permission(
@@ -553,7 +812,12 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
                 Ok(())
             }
             Some(Slot::Stopped) => Ok(()),
-            Some(Slot::Running { .. }) | None => self.inner.interrupt(session),
+            Some(Slot::Running { .. }) | None => {
+                if let Some(tracked) = self.sessions.get_mut(session) {
+                    tracked.held.clear();
+                }
+                self.inner.interrupt(session)
+            }
         }
     }
 
@@ -578,6 +842,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
     fn drain_events(&mut self) -> Vec<DeckEvent> {
         self.sync();
         self.stop_idle();
+        self.run_held();
         self.run_queued();
         std::mem::take(&mut self.events)
     }
@@ -608,7 +873,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         self.sync();
         let now = (self.clock)();
         let stoppable = self.stoppable().any(|(id, tracked)| {
-            id == session && tracked.last_activity.secs_until(now) >= PARK_GRACE_SECS
+            id == session && tracked.idle_from().secs_until(now) >= PARK_GRACE_SECS
         });
         if stoppable {
             self.stop(session);
@@ -620,6 +885,14 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         self.inner.executor_name()
     }
 
+    fn write_unknown(&self, session: &SessionId) -> bool {
+        self.inner.write_unknown(session)
+    }
+
+    fn is_fenced(&self) -> bool {
+        self.inner.is_fenced()
+    }
+
     fn parked_sessions(&self) -> Vec<SessionId> {
         self.sessions
             .iter()
@@ -629,15 +902,392 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
     }
 
     fn can_run_now(&self, session: &SessionId) -> bool {
-        match self.sessions.get(session).map(|tracked| &tracked.slot) {
-            Some(Slot::Running { .. }) => true,
+        let tracked = self.sessions.get(session);
+        match tracked.map(|tracked| &tracked.slot) {
+            Some(Slot::Running { .. }) => {
+                !self.inner.write_unknown(session) && tracked.is_some_and(|t| t.held.is_empty())
+            }
             Some(Slot::Queued { .. }) => false,
             Some(Slot::Stopped) | None => {
-                self.next_queued().is_none()
+                self.next_runnable().is_none()
                     && self.limits.max_live_processes.is_none_or(|max| {
                         self.running() < max as usize || self.longest_idle().is_some()
                     })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::fake::{FakeCliLauncher, FakeCliWriter};
+    use crate::{
+        BotStopRequest, ClaudeRuntime, CliChild, CliLauncher, CliReader, StopOp, StopPort,
+    };
+
+    /// 起こした子が、手放すまで終わらず何も出さない起動役。
+    #[derive(Clone, Default)]
+    struct Quiet(Arc<(FakeCliLauncher, Mutex<Vec<Sender<()>>>)>);
+
+    struct Silent(Receiver<()>);
+
+    impl CliReader for Silent {
+        fn read_line(&mut self) -> Result<Option<String>, AgentError> {
+            let _ = self.0.recv();
+            Ok(None)
+        }
+    }
+
+    impl CliLauncher for Quiet {
+        type Writer = FakeCliWriter;
+        type Reader = Silent;
+
+        fn executor(&self) -> &dyn Executor {
+            &ClaudeCodeExecutor
+        }
+
+        fn launch(&self, spec: &LaunchSpec) -> Result<CliChild<FakeCliWriter, Silent>, AgentError> {
+            let (launcher, open) = &*self.0;
+            launcher.scripts.lock().unwrap().push_back(Vec::new());
+            let child = launcher.launch(spec)?;
+            let (sender, receiver) = channel();
+            open.lock().unwrap().push(sender);
+            Ok(CliChild {
+                pid: child.pid,
+                stdin: child.stdin,
+                stdout: Silent(receiver),
+            })
+        }
+    }
+
+    impl Quiet {
+        /// 起こした子ごとの、受け取った発言。
+        fn said(&self) -> Vec<Vec<String>> {
+            let written = self.0.0.written.lock().unwrap();
+            let lines = |w: &Arc<Mutex<Vec<String>>>| {
+                w.lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|line| {
+                        let line: serde_json::Value = serde_json::from_str(line).unwrap();
+                        line["message"]["content"].as_str().map(str::to_owned)
+                    })
+                    .collect()
+            };
+            written.iter().map(lines).collect()
+        }
+    }
+
+    fn chat(prompt: &str) -> LaunchSpec {
+        let mut spec = LaunchSpec::chat("/work");
+        spec.prompt = Some(prompt.into());
+        spec
+    }
+
+    fn states(pool: &ProcessPool<ClaudeRuntime<Quiet>>, id: &SessionId) -> SessionState {
+        pool.sessions[id].record.state
+    }
+
+    /// 監督者を登録してから子を起こすまでの間に停止が届いても（フェンスが閉じる、停止の要求が先に取り消す、の
+    /// どちらでも）、待たせていた発言は失われず、元の順番のまま待つ。再開したあとに、元の順で1回だけ届く。
+    #[test]
+    fn a_stop_between_the_registration_and_the_child_keeps_the_queued_messages_in_order() {
+        type Stop = fn(&StopPort);
+        let fence: Stop = |port| port.set_fence(true);
+        let cancel: Stop = |port| {
+            let (registered, _, digest) = port
+                .registered()
+                .into_iter()
+                .max_by_key(|(r, _, _)| r.execution_id == "b")
+                .unwrap();
+            assert_eq!(registered.execution_id, "b");
+            port.request(
+                BotStopRequest {
+                    request_id: "r1".into(),
+                    stop_generation: 1,
+                    execution_id: registered.execution_id,
+                    execution_generation: registered.execution_generation,
+                    service_boot: registered.service_boot,
+                    scope_digest: digest,
+                    op: StopOp::Terminate,
+                },
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap();
+        };
+        for stop in [fence, cancel] {
+            let launcher = Quiet::default();
+            let port = StopPort::new(1);
+            let runtime = ClaudeRuntime::new(launcher.clone(), HostId("host".into()))
+                .with_stop_port(port.clone())
+                .with_close_grace(Duration::from_millis(10));
+            let limits = PoolLimits {
+                max_live_processes: Some(1),
+                idle_stop_secs: None,
+            };
+            let mut pool = ProcessPool::new(runtime, limits, HostId("host".into()));
+            let first = pool.start(chat("a1")).unwrap().id;
+            let mut second = chat("b1");
+            second.session_id = Some(SessionId("b".into()));
+            let second = pool.start(second).unwrap().id;
+            let third = pool.start(chat("c1")).unwrap().id;
+            pool.send(&second, "b2").unwrap();
+            assert_eq!(launcher.said(), [["a1"]]);
+
+            // 枠が空いて、順番の先頭を起こす途中で停止が届く。
+            let hit = Arc::new(Mutex::new(0));
+            pool.inner.before_gate = Some({
+                let (port, hit) = (port.clone(), Arc::clone(&hit));
+                Arc::new(move || {
+                    *hit.lock().unwrap() += 1;
+                    stop(&port);
+                })
+            });
+            pool.close(&first).unwrap();
+            let events = pool.drain_events();
+            assert_eq!(*hit.lock().unwrap(), 1, "同じ回で何度も試した");
+            assert_eq!(launcher.said().len(), 1, "子を起こした");
+            for id in [&second, &third] {
+                assert_eq!(states(&pool, id), SessionState::Queued);
+            }
+            assert_eq!(pool.queued(), [second.clone(), third.clone()]);
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event,
+                    DeckEvent::SessionUpdated(s) if s.state == SessionState::Failed
+                )),
+                "{events:?}"
+            );
+
+            // 再開したあとの回で、元の順に1回だけ届く。
+            pool.inner.before_gate = None;
+            port.set_fence(false);
+            pool.drain_events();
+            pool.drain_events();
+            assert_eq!(launcher.said(), [vec!["a1"], vec!["b1", "b2"]]);
+            pool.close(&second).unwrap();
+            pool.drain_events();
+            assert_eq!(launcher.said(), [vec!["a1"], vec!["b1", "b2"], vec!["c1"]]);
+        }
+    }
+
+    /// 名前が一覧にあるリポジトリの bot の実行を断る許可。取った回数を数える。
+    #[derive(Default)]
+    struct Deny {
+        held: Mutex<Vec<String>>,
+        asked: Mutex<usize>,
+        /// 全体の保護。リポジトリに属さない bot の実行も断る。
+        all: Mutex<bool>,
+        stopped: Mutex<bool>,
+    }
+
+    impl StartPermit for Deny {
+        fn allowed(&self, repos: &[RepoRef]) -> bool {
+            let held = self.held.lock().unwrap();
+            !*self.all.lock().unwrap() && !repos.iter().any(|repo| held.contains(&repo.name))
+        }
+        fn acquire<'a>(&'a self, repos: &[RepoRef]) -> Option<crate::Permit<'a>> {
+            *self.asked.lock().unwrap() += 1;
+            self.allowed(repos).then(|| Box::new(()) as _)
+        }
+        fn acquire_open(&self) -> Option<crate::Permit<'_>> {
+            (!*self.stopped.lock().unwrap()).then(|| Box::new(()) as _)
+        }
+    }
+
+    fn about(repo: &str, prompt: &str) -> LaunchSpec {
+        let mut spec = chat(prompt);
+        spec.started_by = StartedBy::Bot;
+        spec.bot_repos = vec![RepoRef {
+            owner: "o".into(),
+            name: repo.into(),
+        }];
+        spec
+    }
+
+    fn one_slot(launcher: &Quiet, max: u32) -> (ProcessPool<ClaudeRuntime<Quiet>>, Arc<Deny>) {
+        let runtime = ClaudeRuntime::new(launcher.clone(), HostId("host".into()))
+            .with_close_grace(Duration::from_millis(10));
+        let limits = PoolLimits {
+            max_live_processes: Some(max),
+            idle_stop_secs: None,
+        };
+        let mut pool = ProcessPool::new(runtime, limits, HostId("host".into()));
+        let deny = Arc::new(Deny::default());
+        pool.set_start_permit(deny.clone());
+        (pool, deny)
+    }
+
+    /// 保護中のリポジトリの bot の実行は、順番が先でも起こさず、枠も空けない。後ろの実行と、新しい実行を妨げない。
+    /// 保護が解けたら、最初の発言が1回だけ届く。
+    #[test]
+    fn a_queued_bot_run_of_a_held_repository_neither_starts_nor_blocks_the_others() {
+        let launcher = Quiet::default();
+        let (mut pool, deny) = one_slot(&launcher, 1);
+        let first = pool.start(chat("first")).unwrap().id;
+        let held = pool.start(about("a", "held")).unwrap().id;
+        let next = pool.start(about("b", "next")).unwrap().id;
+        deny.held.lock().unwrap().push("a".into());
+        pool.close(&first).unwrap();
+        pool.drain_events();
+        assert_eq!(launcher.said(), [["first"], ["next"]]);
+        assert_eq!(states(&pool, &held), SessionState::Queued);
+
+        // 枠が空いていて、待っているのが保護中の実行だけなら、新しい実行は後ろに並ばない。
+        pool.close(&next).unwrap();
+        pool.drain_events();
+        assert_eq!(states(&pool, &held), SessionState::Queued);
+        assert!(!pool.can_run_now(&held));
+        assert!(pool.can_run_now(&SessionId("new".into())));
+        let mut by_user = chat("user");
+        by_user.started_by = StartedBy::Manual;
+        let by_user = pool.start(by_user).unwrap().id;
+        assert_eq!(launcher.said().len(), 3);
+
+        deny.held.lock().unwrap().clear();
+        pool.close(&by_user).unwrap();
+        pool.drain_events();
+        pool.drain_events();
+        assert_eq!(launcher.said()[3], ["held"]);
+        assert_eq!(launcher.said().len(), 4);
+    }
+
+    /// 枠が一杯で待った、利用者から統括 dot への発言は、全体の保護では待たせない（枠が空いていればすぐ渡るのと
+    /// 同じ）。止まっている間は渡さない。bot の発言は、保護が解けるまで待つ。
+    #[test]
+    fn what_the_user_says_to_the_dot_waits_for_a_slot_but_not_for_a_protection() {
+        let launcher = Quiet::default();
+        let (mut pool, deny) = one_slot(&launcher, 1);
+        let first = pool.start(chat("first")).unwrap().id;
+        let mut dot = LaunchSpec::coordinator("/tmp");
+        dot.started_by = StartedBy::Bot;
+        let dot = pool.start(dot).unwrap().id;
+        assert!(pool.send(&dot, "相談").unwrap().queued);
+        let mut bot = chat("bot");
+        bot.started_by = StartedBy::Bot;
+        pool.start(bot).unwrap();
+        *deny.all.lock().unwrap() = true;
+        *deny.stopped.lock().unwrap() = true;
+        pool.close(&first).unwrap();
+        pool.drain_events();
+        assert_eq!(launcher.said(), [["first"]], "止まっている間に渡した");
+        *deny.stopped.lock().unwrap() = false;
+        pool.drain_events();
+        assert_eq!(launcher.said(), [["first"], ["相談"]]);
+        pool.close(&dot).unwrap();
+        pool.drain_events();
+        assert_eq!(launcher.said().len(), 2, "保護中に bot の発言を渡した");
+        *deny.all.lock().unwrap() = false;
+        pool.drain_events();
+        assert_eq!(launcher.said()[2], ["bot"]);
+    }
+
+    /// 順番を待っていた発言が届いたか分からなければ、全体の流れの1行で知らせ、渡し直さない。後ろは残す。
+    #[test]
+    fn an_unconfirmed_queued_message_is_told_and_not_resent() {
+        let launcher = Quiet::default();
+        let (mut pool, _) = one_slot(&launcher, 1);
+        let id = pool.start(chat("first")).unwrap().id;
+        pool.drain_events();
+        let waiting = ["second", "third"].map(|text| Pending {
+            text: text.into(),
+            images: vec![],
+            needs: Needs::Nothing,
+        });
+        pool.hold(&id, waiting.into_iter());
+        // 子が標準入力を読まない間、書き込みは戻らない。
+        let stdin = launcher.0.0.written.lock().unwrap()[0].clone();
+        let stuck = stdin.lock().unwrap();
+        pool.run_held();
+        let told: Vec<_> = pool
+            .drain_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                DeckEvent::TimelineAppended(entry) => Some(entry),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].session.as_ref(), Some(&id));
+        assert!(told[0].summary.contains("届いたか分からない"));
+        drop(stuck);
+        pool.run_held();
+        assert!(pool.write_unknown(&id));
+        assert_eq!(pool.sessions[&id].held.len(), 1);
+        assert!(pool.drain_events().is_empty());
+        drop(stdin);
+        // 古い出来事で待機に見えても、停止中の「待機なら終える」の対象にしない。
+        if let Some(tracked) = pool.sessions.get_mut(&id) {
+            tracked.slot = Slot::Running { busy: false };
+        }
+        assert_eq!(pool.stop_if_idle(&id, 0), Ok(false));
+        assert_eq!(pool.inner.live_sessions(), [id]);
+    }
+
+    /// 許可の取れない実行のために、待機中のプロセスを止めない。
+    #[test]
+    fn an_idle_process_is_not_stopped_for_a_run_that_may_not_start() {
+        let launcher = Quiet::default();
+        let (mut pool, deny) = one_slot(&launcher, 1);
+        let first = pool.start(chat("first")).unwrap().id;
+        let held = pool.start(about("a", "held")).unwrap().id;
+        deny.held.lock().unwrap().push("a".into());
+        if let Some(tracked) = pool.sessions.get_mut(&first) {
+            tracked.slot = Slot::Running { busy: false };
+        }
+        pool.run_queued();
+        assert_eq!(pool.inner.live_sessions(), std::slice::from_ref(&first));
+        assert_eq!(states(&pool, &held), SessionState::Queued);
+        assert_eq!(*deny.asked.lock().unwrap(), 1);
+        deny.held.lock().unwrap().clear();
+        pool.run_queued();
+        assert_eq!(launcher.said()[1], ["held"]);
+    }
+
+    /// bot の仕事の印は、動いている実行にも、止まっていて次に起きる実行にも、起動元と別に付く。利用者の発言で
+    /// 起きた世代には付かない。
+    #[test]
+    fn bot_work_is_recorded_on_the_generation_that_receives_it() {
+        let launcher = Quiet::default();
+        let port = StopPort::new(1);
+        let runtime = ClaudeRuntime::new(launcher.clone(), HostId("host".into()))
+            .with_stop_port(port.clone())
+            .with_close_grace(Duration::from_millis(10));
+        let limits = PoolLimits {
+            max_live_processes: None,
+            idle_stop_secs: None,
+        };
+        let mut pool = ProcessPool::new(runtime, limits, HostId("host".into()));
+        let mut by_hand = chat("first");
+        by_hand.started_by = StartedBy::Manual;
+        let id = pool.start(by_hand).unwrap().id;
+        let marks = |port: &StopPort| -> Vec<(StartedBy, bool)> {
+            port.unproven()
+                .iter()
+                .map(|e| (e.started_by, e.bot_work))
+                .collect()
+        };
+        assert_eq!(marks(&port), [(StartedBy::Manual, false)]);
+        pool.mark_bot_work(&id).unwrap();
+        assert_eq!(marks(&port), [(StartedBy::Manual, true)]);
+
+        // 止めて、利用者の発言で起きた世代には付かない。
+        pool.stop(&id);
+        let live = |port: &StopPort| marks(port).pop().unwrap();
+        let ended = marks(&port).len();
+        pool.send(&id, "by hand").unwrap();
+        assert_eq!(marks(&port).len(), ended + 1);
+        assert_eq!(port.registered().len(), 1);
+        assert!(marks(&port).contains(&(StartedBy::Manual, false)));
+        // 止まっている間に bot が送ると、起きた世代に付いている。
+        pool.stop(&id);
+        pool.mark_bot_work(&id).unwrap();
+        pool.send(&id, "by bot").unwrap();
+        assert!(live(&port).1 || marks(&port).iter().filter(|(_, bot)| *bot).count() == 2);
     }
 }

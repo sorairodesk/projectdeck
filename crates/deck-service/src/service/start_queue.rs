@@ -11,6 +11,8 @@
 //! - 1回に始めるのは [`START_AT_ONCE`] 件まで。始めている間は `runtime` のロックを持つので、ほかの操作を
 //!   長く待たせない。
 //! - 判断待ちが上限に届いて止めている企画（#272②）の Track は、消さずに飛ばす。
+//! - bot の停止中（#773）は1件も始めず、並びを残して、再開したあとの回に同じ順で続ける。リポジトリの保護中は
+//!   その Track だけを飛ばす。ここから始める作業の起動元は、頼んだ dot（bot の起動）のまま。
 //! - 待つ間に区画がふさがったら、区画の待ち（`lane_lock.rs`）に移り、頼んだ dot に知らせる。予算と
 //!   アカウントの決まりで断られたとき、選んだ端末につながらないときは待ち続ける。ほかのわけで始められ
 //!   なければ、待ちをやめて、頼んだ dot にわけを知らせる。
@@ -32,6 +34,8 @@ use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::bot_control::gate::BotTarget;
+use super::bot_control::{fenced, held, is_pause_refusal};
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::DotWrite;
 use super::sessions::DEVICE_FOLDER;
@@ -303,11 +307,20 @@ impl Service {
         write: &DotWrite,
         requester: Option<&CoordinatorId>,
     ) -> Result<Value, ApiError> {
-        let result = self.process_dot_write(runtime, write, requester);
-        let DotWrite::StartSession { track, .. } = write else {
-            return result;
+        let DotWrite::StartSession { track, work, .. } = write else {
+            return self.process_dot_write(runtime, write, requester);
         };
-        match result {
+        // bot の停止中と保護中（#773）は、始めず、待ち行列にも足さない（停止中に利用者が承認した頼みは、
+        // 判断待ちが開いたまま残る）。前から待っている分は、そのまま残す。
+        if !self.bot_running() {
+            return Err(fenced());
+        }
+        if !self.bot.gate.allows(&BotTarget::repo(&work.repo)) {
+            return Err(held());
+        }
+        match self.process_dot_write(runtime, write, requester) {
+            // 始めようとしている間に止まったか、保護された。前からの待ちは残す。
+            Err(error) if is_pause_refusal(&error.message) => Err(error),
             Err(error) if devices::is_busy_refusal(&error.message) => {
                 let state = lock(&self.inner).store.state()?;
                 let found = track_of(&state, track);
@@ -379,11 +392,18 @@ impl Service {
             {
                 continue;
             }
+            let DotWrite::StartSession { work, host, .. } = &waiting.write else {
+                lock(&self.start_queue).remove(&id);
+                continue;
+            };
+            // bot が停止しているか（1件ごとに時間がかかるので、途中で停止し得る）、リポジトリが保護中なら、解ける
+            // まで飛ばす（#773）。
+            if !self.bot.gate.allows(&BotTarget::repo(&work.repo)) {
+                continue;
+            }
+            let repos = vec![work.repo.clone()];
             let project = track_of(&state, &id).map(|t| t.project.clone());
-            let place = project.zip(match &waiting.write {
-                DotWrite::StartSession { host, .. } => Some(host.clone()),
-                _ => None,
-            });
+            let place = project.map(|project| (project, host.clone()));
             if let Some((project, _)) = &place
                 && attention_held(&state).contains_key(project)
             {
@@ -394,6 +414,8 @@ impl Service {
             }
             let dot = waiting.dot.as_ref();
             match self.process_dot_write(runtime, &waiting.write, dot) {
+                // 確かめたあとに停止したか、保護された。並びは残す。
+                Err(error) if is_pause_refusal(&error.message) => {}
                 Err(error) if keeps_waiting(&error.message) => {
                     if devices::is_busy_refusal(&error.message)
                         || devices::is_unreachable_refusal(&error.message)
@@ -420,6 +442,7 @@ impl Service {
                             self.queue_dot_result(
                                 runtime,
                                 dot,
+                                repos,
                                 format!("{WORKER_NOTICE}\nホストの空きを待っていた作業（{id}）は、区画の待ちに移りました。\n{message}"),
                             );
                         }
@@ -440,6 +463,7 @@ impl Service {
                         self.queue_dot_result(
                             runtime,
                             dot,
+                            repos,
                             format!(
                                 "{WORKER_NOTICE}\nホストの空きを待っていた Track「{title}」（{id}）を始められず、順番待ちをやめました。\n理由: {}\n直せるなら直して、もう一度始めてください。",
                                 error.message
@@ -537,6 +561,38 @@ mod tests {
         assert!(StartQueue::open(dir.path()).file.waiting.is_empty());
         let kept = fs::read_to_string(dir.path().join("start_queue.json.broken")).unwrap();
         assert_eq!(kept, "{", "中身は残しておく");
+    }
+
+    /// 保護中のリポジトリの作業は、始めも消しもせずに飛ばす。dot が頼み直しても断るだけで、前の待ちは残る。
+    #[test]
+    fn work_in_a_protected_repository_is_skipped_until_it_is_released() {
+        let h = super::super::board_sync::tests::harness();
+        let service = &h.service;
+        let (item, id) = (waiting("t", 0, "始める"), TrackId("t".into()));
+        {
+            let mut inner = lock(&service.inner);
+            let event = deck_api::DeckEvent::TrackUpdated(track("t", None));
+            service.record(&mut inner, at(0), event).unwrap();
+        }
+        lock(&service.start_queue).push(item.clone());
+        let scope = deck_api::BotScope {
+            kind: deck_api::BotScopeKind::RepoAll,
+            repo: Some("o/r".into()),
+            partition: None,
+        };
+        service.bot_test_exclusion(scope, true);
+        let mut runtime = lock(&service.runtime);
+        service.start_waiting_tracks(runtime.as_mut(), 0).unwrap();
+        assert!(lock(&service.start_queue).contains(&id));
+        let refused = service
+            .run_dot_write(runtime.as_mut(), &item.write, None)
+            .unwrap_err();
+        assert!(refused.message.contains("保護中"), "{refused:?}");
+        assert!(lock(&service.start_queue).contains(&id));
+
+        service.bot_test_clear_exclusions();
+        service.start_waiting_tracks(runtime.as_mut(), 0).unwrap();
+        assert!(!lock(&service.start_queue).contains(&id), "解けたら見る");
     }
 
     #[test]

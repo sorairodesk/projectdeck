@@ -10,10 +10,12 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use deck_agent::{AgentError, AgentRuntime, IdeaDrafter, LaunchSpec, StartFrom, WeeklyPicker};
+use deck_agent::{
+    AgentError, AgentRuntime, IdeaDrafter, LaunchSpec, StartFrom, StartedBy, WeeklyPicker,
+};
 use deck_api::*;
 use deck_sources::{
     AgentSource, BoardReader, BoardWriter, CommandRunner, GhAccounts, GitHubIssueWriter,
@@ -36,6 +38,8 @@ mod activity;
 mod attachments;
 mod attention;
 mod attention_digest;
+mod attention_feedback;
+mod attention_groups;
 mod attention_seen;
 mod attention_stale;
 mod attention_stats;
@@ -44,6 +48,8 @@ mod calibration;
 pub(crate) use attention_digest::PushPlan;
 pub(crate) use attention_timeout::{SUPERSEDED_REASON, ask_timeout_properties};
 mod board_sync;
+pub(crate) mod bot_control;
+mod bot_send;
 mod budget_policy;
 mod clarify;
 mod claude_account;
@@ -57,6 +63,9 @@ pub use cloud::{
     CloudReads, CommandLauncher, TokenCheck,
 };
 mod checkpoints;
+mod deck_reports;
+pub use deck_reports::DeckReports;
+pub(crate) use deck_reports::report_deck_issue_tool;
 mod devices;
 mod diff;
 pub use diff::DiffPlaces;
@@ -70,13 +79,21 @@ pub use dot_slack::SlackAccess;
 mod dot_workers;
 mod dot_writes;
 mod drain;
+pub use bot_control::ports::{
+    HandoffPort, HostObserver, InertProof, LabelObservation, LocalLinuxHost, RunObservation,
+    RunSetup, UnwiredHandoffPort, UnwiredHostObserver,
+};
+pub use bot_control::{BotActor, PartitionRegistry};
 pub(crate) use dot_writes::{dot_write_editable, is_dot_write};
 pub(crate) use drain::draining_refusal;
 pub use drain::{DRAIN_MAX_SECS, DRAIN_PATH};
 pub(crate) use sessions::{BlockAttachment, BlockReply, append_launch, gh_env_for};
 mod export;
 mod fix_loop;
+mod gh_gate;
 mod icon_suggest;
+mod idea_judgments;
+pub use idea_judgments::IdeaJudging;
 mod ideas;
 mod integrity_watch;
 mod lane_drift;
@@ -100,6 +117,7 @@ pub use merge_queue::{
 };
 mod harness;
 pub use harness::apply_work_harness;
+pub use work_autonomy::{WORK_AUTONOMY_FILE, WorkAutonomySettings, load_work_autonomy};
 mod decision_explanation;
 /// このビルドが #246 の有効化ビルド機能を付けているか。deck-store の値と違うビルド（別の crate が
 /// deck-store の feature だけを有効にした構成）はコンパイルを断る。
@@ -120,6 +138,7 @@ mod pressure;
 mod pressure_access;
 mod pressure_policy;
 mod preview;
+mod preview_source;
 mod projects;
 mod reports;
 mod restart_permission;
@@ -128,13 +147,14 @@ mod revive;
 mod run_outcomes;
 mod said;
 mod search_log;
-mod send_queue;
+pub(crate) mod send_queue;
 mod sessions;
 mod settings;
 mod settle;
 mod stall_watch;
 mod start_queue;
 mod state;
+mod steps;
 mod subagent_watch;
 mod thread_chat;
 mod threads;
@@ -147,6 +167,7 @@ mod tracks;
 mod ui_pick;
 mod vault;
 mod weekly_review;
+mod work_autonomy;
 mod work_column;
 pub(crate) use work_column::{HeldWorkColumns, WorkColumns};
 mod work_prs;
@@ -156,6 +177,7 @@ mod worktree_hooks;
 pub use pressure::PressureReply;
 pub use pressure_access::Principal;
 pub use pressure_policy::{Admission, AdmissionBasis, AdmissionEffect, PriorityState};
+pub(crate) use preview::PreviewTarget;
 pub(crate) use ui_pick::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, url_origin};
 
 /// 会話と全体の流れの1ページと、閉じた判断待ちの一覧の上限。
@@ -213,6 +235,8 @@ pub struct Deps {
     /// GitHub の owner ごとの `gh` のアカウント（設定の `github_accounts`）。サービスの PC で起こす
     /// セッションに、紐づけ先の owner のアカウントを `GH_CONFIG_DIR` で渡す。
     pub gh_accounts: GhAccounts,
+    /// ホストの観測口（#773）。起動の記録に使うので、組み立てのときに渡す。
+    pub host: Arc<dyn HostObserver>,
 }
 
 pub(crate) struct Inner {
@@ -228,6 +252,8 @@ pub(crate) struct Inner {
     moved: moved::MovedMemo,
     /// スナップショットに出す、セッションごとの人に向けた最新の発言の覚え。
     said: said::SaidMemo,
+    /// スナップショットに出す、セッションごとの手順の一覧の覚え。
+    steps: steps::StepsMemo,
 }
 
 /// 出来事の購読。`backlog` を送ってから `live` を送る。重なりも抜けもない。
@@ -276,6 +302,10 @@ pub struct Service {
     pressure_enforcement_connected: AtomicBool,
     /// 判断待ちを見た時刻と、数えた人の時間（#237・#254、`attention_seen.rs`）。持ったままほかのロックは取らない。
     attention_seen: Mutex<attention_seen::AttentionSeenLog>,
+    /// 「材料が足りなかった」の印と差し戻しの記録（#226、`attention_feedback.rs`）。持ったままほかのロックは取らない。
+    attention_feedback: Mutex<attention_feedback::AttentionFeedback>,
+    /// まとめて送った答えと、答えの食い違いの記録（#270、`attention_groups.rs`）。持ったままほかのロックは取らない。
+    attention_groups: Mutex<attention_groups::AttentionGroups>,
     /// 期限の前の知らせを送った判断待ち（#268）。
     deadline_reminders: Mutex<attention_timeout::DeadlineReminders>,
     /// 取り残しの Track（作業中の列なのに作業が動いていない。`stall_watch.rs` が見張りのたびに置き、
@@ -349,6 +379,8 @@ pub struct Service {
     cloud: std::sync::OnceLock<cloud::CloudAccess>,
     /// Slack の読み取り。config.json の `slack` がなければ空のまま。
     slack: std::sync::OnceLock<SlackAccess>,
+    /// Deck 自身の不具合の出し先（`deck_reports.rs`、#796）。版のリポジトリが分からなければ空のまま。
+    deck_reports: std::sync::OnceLock<DeckReports>,
     /// 判断待ちの通知の設定（#355）。
     notifications: std::sync::OnceLock<Arc<crate::Notifications>>,
     /// おやすみモード（#412）の ON・OFF と終わる時刻。
@@ -359,7 +391,9 @@ pub struct Service {
     /// 処理は `runtime` を取らない）。
     queue_lock: Mutex<()>,
     /// キューの処理が dot へ送る知らせ。`queue_lock` を放してから送る。
-    queue_notes: Mutex<Vec<(CoordinatorId, String)>>,
+    queue_notes: Mutex<Vec<(CoordinatorId, RepoRef, String)>>,
+    /// dot への知らせに付ける次の番号。
+    pub(crate) next_dot_notice: AtomicU64,
     /// 作業セッションに知らせた PR の節目（`merge_queue/notices.rs`）。ほかのロックを持たずに取る。
     pr_notices: Mutex<merge_queue::NoticeMemory>,
     /// 失敗の記録（`merge_queue/incidents.rs`、#150）。
@@ -374,6 +408,10 @@ pub struct Service {
     search_log: Mutex<search_log::SearchLog>,
     /// Idea と Track に付けた計測の契約（`measurement.rs`、#205）。
     measurements: Mutex<measurement::Measurements>,
+    /// Idea の一括の判定（`idea_judgments.rs`、#163）。持ったままほかのロックは取らない。
+    idea_judgments: Mutex<idea_judgments::IdeaJudgments>,
+    /// 判定役と材料の取得元。設定しなければ、判定は使えない。
+    idea_judging: std::sync::OnceLock<IdeaJudging>,
     /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
@@ -384,8 +422,8 @@ pub struct Service {
     track_progress: Mutex<tracks::ProgressMemory>,
     /// `false` なら GitHub Projects へ書かない。
     github_projects_write: bool,
-    /// GitHub の owner ごとの `gh` のアカウント。
-    pub(crate) gh_accounts: GhAccounts,
+    /// GitHub の owner ごとの `gh` のアカウントと、名義の関門（`gh_gate.rs`、#306）。
+    pub(crate) gh_accounts: gh_gate::SessionGh,
     /// Issue・PR・CI の変化を見つけて、まだ取り直していない。
     works_changed: AtomicBool,
     /// 順番待ちの発言を渡している途中（渡す処理の中から入り直さない）。
@@ -403,6 +441,8 @@ pub struct Service {
     harness_waited: Mutex<HashMap<String, Timestamp>>,
     /// 企画ごとの Claude のアカウント（`claude_account.rs`、#646）。設定しなければ今までどおり。
     claude_accounts: std::sync::OnceLock<claude_account::AccountsUse>,
+    /// 作業セッションを許可待ちで止めずに進める企画（`work_autonomy.rs`、#810）。なければ今までどおり。
+    work_autonomy: std::sync::OnceLock<work_autonomy::WorkAutonomySettings>,
     /// 企画のアカウントのログインを確かめた覚え（`claude_account.rs`）。ほかのロックを持ったまま取ってよい。
     account_checks: Mutex<claude_account::LoginMemory>,
     /// 順番待ちの発言を渡せなかった相手。ほかのロックを持ったまま取ってよい。
@@ -419,6 +459,8 @@ pub struct Service {
     pub(crate) mcp_calls: crate::mcp_calls::McpCalls,
     /// Deck の側が使う MCP サーバーの一覧（`crate::mcp_servers`、#88）。
     pub(crate) mcp_servers: crate::mcp_servers::McpServers,
+    /// Deck 内 bot の一時停止（#773）の実行時の覚えと口。
+    pub(crate) bot: bot_control::BotRuntime,
     /// このサービスが始めたプレビュー（`preview.rs`、#102）。
     previews: preview::Previews,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
@@ -460,6 +502,7 @@ pub(crate) fn api_error(kind: ApiErrorKind, message: impl Into<String>) -> ApiEr
         hint: None,
         kind,
         message: shown,
+        approval_kind: None,
     }
 }
 
@@ -548,10 +591,15 @@ pub(crate) fn internal(error: impl std::fmt::Display) -> ApiError {
 /// 外部のセッションは呼ぶ前に断るので、ここの `NotOwned` はプロセスがもうない場合になる。
 pub(crate) fn agent_error(error: AgentError) -> ApiError {
     let kind = match error {
-        AgentError::NotOwned(_) | AgentError::Exited { .. } | AgentError::UnknownRequest(_) => {
-            ApiErrorKind::Conflict
-        }
+        AgentError::NotOwned(_)
+        | AgentError::Exited { .. }
+        | AgentError::UnknownRequest(_)
+        | AgentError::InputStuck
+        | AgentError::Fenced => ApiErrorKind::Conflict,
+        // 送ったかもしれないので、送り直してよい失敗にしない（#773）。
+        AgentError::DeliveryUnknown => ApiErrorKind::Internal,
         AgentError::Spawn(_)
+        | AgentError::LaunchedThenFailed { .. }
         | AgentError::Io(_)
         | AgentError::Protocol(_)
         | AgentError::Draft(_)
@@ -841,6 +889,7 @@ impl Service {
             attention_digest: Mutex::new(attention_digest::AttentionDigest::open(&deps.dots.dir)),
             pressure_enforcement_connected: AtomicBool::new(false),
             attention_seen: Mutex::new(attention_seen::AttentionSeenLog::open(&deps.dots.dir)),
+            attention_groups: Mutex::new(attention_groups::AttentionGroups::open(&deps.dots.dir)),
             deadline_reminders: Mutex::new(attention_timeout::DeadlineReminders::open(
                 &deps.dots.dir,
             )),
@@ -862,6 +911,7 @@ impl Service {
                 performed_dot_writes: HashSet::new(),
                 moved: moved::MovedMemo::default(),
                 said: said::SaidMemo::default(),
+                steps: steps::StepsMemo::default(),
             }),
             work_source: deps.work_source,
             works_fetched_at: Mutex::new(None),
@@ -902,11 +952,13 @@ impl Service {
             restoring: Mutex::default(),
             cloud: std::sync::OnceLock::new(),
             slack: std::sync::OnceLock::new(),
+            deck_reports: std::sync::OnceLock::new(),
             notifications: std::sync::OnceLock::new(),
             overnight: Mutex::default(),
             host_monitor: std::sync::OnceLock::new(),
             queue_lock: Mutex::default(),
             queue_notes: Mutex::default(),
+            next_dot_notice: AtomicU64::new(1),
             work_prs: Mutex::default(),
             pr_notices: Mutex::new(merge_queue::NoticeMemory::open(
                 data_dir.join(merge_queue::NOTICES_FILE),
@@ -937,11 +989,19 @@ impl Service {
             measurements: Mutex::new(measurement::Measurements::open(
                 data_dir.join(measurement::MEASUREMENT_FILE),
             )),
+            attention_feedback: Mutex::new(attention_feedback::AttentionFeedback::open(
+                data_dir.join(attention_feedback::ATTENTION_FEEDBACK_FILE),
+                started,
+            )),
+            idea_judgments: Mutex::new(idea_judgments::IdeaJudgments::open(
+                data_dir.join(idea_judgments::IDEA_JUDGMENTS_FILE),
+            )),
+            idea_judging: std::sync::OnceLock::new(),
             fix_loop: std::sync::OnceLock::new(),
             agent_plugins: std::sync::OnceLock::new(),
             track_progress: Mutex::default(),
             github_projects_write: deps.github_projects_write,
-            gh_accounts: deps.gh_accounts,
+            gh_accounts: gh_gate::SessionGh::new(deps.gh_accounts),
             works_changed: AtomicBool::new(false),
             delivering: AtomicBool::new(false),
             queue_dirty: AtomicBool::new(true),
@@ -949,6 +1009,7 @@ impl Service {
             harness_readable: Mutex::default(),
             harness_waited: Mutex::default(),
             claude_accounts: Default::default(),
+            work_autonomy: Default::default(),
             account_checks: Mutex::default(),
             queue_retry: Mutex::default(),
             drain_until: std::sync::atomic::AtomicI64::new(0),
@@ -963,11 +1024,17 @@ impl Service {
             ),
             previews: Default::default(),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
+            bot: Default::default(),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
                 sessions::CONCURRENT_BLOCK_READS,
             )),
         };
+        // 停止の状態を復元してから、プロセスの整理と統括 bot の起動に進む（復元できなければ起動しない）。
+        *lock(&service.bot.host) = deps.host;
+        service.bot_open()?;
+        lock(&service.runtime).set_start_permit(service.bot.gate.clone());
         service.forget_owned_processes()?;
+        service.open_bot_outbox()?;
         service.open_coordinators()?;
         service.fail_interrupted_drafts();
         Ok(service)
@@ -975,9 +1042,18 @@ impl Service {
 
     fn forget_owned_processes(&self) -> Result<(), StoreError> {
         let now = self.clock.now();
+        // bot 一時停止（#773 §5）：フェンスが閉じている間は、古い確認は失効で閉じるが、新しい「作業を再開するか」
+        // の判断待ちは出さない（復元した停止状態で見る。`bot_open` が先に済んでいる）。
+        let may_ask = self.bot_running();
         let mut inner = lock(&self.inner);
         let state = inner.store.state()?;
         let mut asked: Vec<SessionId> = Vec::new();
+        let bot_origins = restart_permission::bot_origin_ids(
+            inner
+                .store
+                .bot_docs(deck_store::BotTable::SessionOrigins)
+                .unwrap_or_default(),
+        );
         for item in state.open_attention {
             // 確認を出したプロセスがなくなり答えられないので、失効で閉じ、再開の判断待ちを出す
             // （`restart_permission.rs`）。ふつうの停止では `shutdown` が先に済ませているので、ここに
@@ -985,11 +1061,14 @@ impl Service {
             if !restart_permission::lost_on_restart(&item) {
                 continue;
             }
+            // 抑えるのは bot 所有のセッション（保存した役割が統括 bot）だけ。利用者の手動セッションは、停止中でも
+            // 再開の判断待ちを出す。
             let reissue = item.session.as_ref().is_some_and(|id| {
-                state
-                    .sessions
-                    .iter()
-                    .any(|s| &s.id == id && !is_ended(s.state))
+                state.sessions.iter().any(|s| {
+                    &s.id == id
+                        && !is_ended(s.state)
+                        && (may_ask || !restart_permission::is_bot_owned(s, &bot_origins))
+                })
             });
             self.supersede_lost_permission(&mut inner, now, &item, reissue)?;
             if reissue && let Some(session) = item.session {
@@ -1655,6 +1734,9 @@ impl Service {
         let resumable: Vec<SessionId> =
             held.into_iter().filter(|id| !queued.contains(id)).collect();
         self.keep_resumable(&resumable);
+        // メモリにためた dot への知らせを、保護中のリポジトリの分も含めて残す（#773）。次の版が、1通にまとめて
+        // 渡す。
+        self.keep_dot_results();
         self.stop_previews();
     }
 
@@ -1785,6 +1867,7 @@ fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), Ap
     check_edits(item, answer)?;
     calibration::check_calibration_answer(item, answer)?;
     integrity_watch::check_integrity_answer(item, answer)?;
+    measurement::check_measurement_answer(item, answer)?;
     if matches!(answer, AttentionAnswer::Choice(_)) && attention_timeout::refuses_proceeding(item) {
         return Err(
             ApiError::new(ApiErrorKind::Invalid, ROLLBACK_NEEDED_MESSAGE)

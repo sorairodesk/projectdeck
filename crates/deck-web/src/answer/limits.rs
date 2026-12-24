@@ -4,6 +4,7 @@
 //! 知らせと、前の Track を待つ Track の自動の開始）を止める。上限と1日に答える数の目安は、選ぶとすぐ
 //! 保存する（`POST /v2/attention-limits`）。目安は今は表示と記録だけで、何も止めない。
 
+use crate::sort::SmallSort;
 use deck_api::{AttentionLimits, HeldProject, ProjectAttentionLimit, ProjectId};
 
 /// 上限の選択肢（既定のほか）。今の値がここになければ、その値も並べる。
@@ -32,7 +33,7 @@ fn choices(list: &[u32], current: Option<u32>) -> Vec<u32> {
         && !values.contains(&current)
     {
         values.push(current);
-        values.sort_unstable();
+        values.small_sort();
     }
     values
 }

@@ -48,7 +48,8 @@ pub(crate) trait SaidSource {
 
 impl SaidSource for dyn DeckStore {
     fn latest_seqs(&self, sessions: &[SessionId]) -> Result<HashMap<SessionId, u32>, StoreError> {
-        self.latest_message_seqs(sessions)
+        let latest = self.latest_messages(sessions)?;
+        Ok(latest.into_iter().map(|(id, (seq, _))| (id, seq)).collect())
     }
 
     fn gists(

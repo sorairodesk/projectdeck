@@ -103,6 +103,8 @@ pub fn cases() -> Vec<Case> {
                     seq: 41,
                     at: at("2026-12-01T09:27:00Z"),
                 }],
+                // Swift の型には書き出さないので、両方で読む見本には入れない（形は `src/steps.rs` の試験が見る）。
+                steps: Vec::new(),
             },
         ),
         case(
@@ -181,6 +183,7 @@ pub fn cases() -> Vec<Case> {
                 hint: None,
                 kind: ApiErrorKind::Forbidden,
                 message: "観測しているだけのセッションには送れない。fork して送る".into(),
+                approval_kind: None,
             },
         ),
         case(
@@ -190,6 +193,15 @@ pub fn cases() -> Vec<Case> {
                 "前の実行のセッションの作業フォルダがもうないので再開できない。新しいセッションで始める",
             )
             .with_hint(ApiErrorHint::NewSession),
+        ),
+        case(
+            "api_error_approval_changed",
+            ApiError::new(
+                ApiErrorKind::NotFetched,
+                "確かめている間に、確認の中身が変わった。新しい内容を見て答え直す",
+            )
+            .with_hint(ApiErrorHint::RetryLater)
+            .with_approval_kind(approval_kinds::APPROVAL_VALIDATION_CONFLICT),
         ),
     ]
 }

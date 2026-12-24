@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deck_agent::fake::{FakeAgentRuntime, FakeIdeaDrafter};
-use deck_api::{Column, ProjectId, ProjectSummary, Timestamp};
+use deck_api::{Column, IdeaVerdict, ProjectId, ProjectSummary, Timestamp};
 use deck_service::{
     DEV_BIND, Deps, DotSettings, Intervals, Service, SystemClock, check_bind, serve,
     spawn_background,
@@ -96,7 +96,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         vault_exclude_names: Vec::new(),
         devices: deck_service::Devices::none(),
         gh_accounts: Default::default(),
+        host: Arc::new(deck_service::UnwiredHostObserver),
     })?);
+    // Idea の判定（#163）は決まった勧めを返し、`claude` も GitHub も呼ばない。
+    let judge = deck_agent::FakeIdeaJudge::default();
+    judge.answer("お気に入り", IdeaVerdict::Adopt);
+    judge.answer("在庫", IdeaVerdict::Ask);
+    judge.answer("片づける", IdeaVerdict::Decline);
+    let materials = deck_sources::fake::FakeIdeaMaterials::default();
+    materials.0.lock().unwrap().otherwise = Some(Default::default());
+    service.enable_idea_judge(deck_service::IdeaJudging {
+        judge: Arc::new(judge),
+        materials: Arc::new(materials),
+    })?;
     if with_sample {
         sample::arrange(&service)?;
     }

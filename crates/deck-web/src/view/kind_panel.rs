@@ -2,13 +2,13 @@
 
 use deck_api::{ProjectId, ProjectKind};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 use web_sys::{Event, HtmlInputElement};
 
 use crate::client;
 use crate::deck;
 use crate::kind::with_kind;
 use crate::sync::Shared;
+use crate::view::small::{change_fn, spawn_local};
 
 #[component]
 pub fn KindPanel(
@@ -66,7 +66,7 @@ pub fn KindPanel(
                         type="checkbox"
                         prop:checked=checked
                         disabled=move || busy.get() || fixed()
-                        on:change=change
+                        on:change=change_fn(change)
                     />
                     {kind.label()}
                 </label>

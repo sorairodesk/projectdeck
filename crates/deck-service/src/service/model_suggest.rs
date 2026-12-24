@@ -299,6 +299,7 @@ impl Service {
                 "kind は {} のどれか",
                 super::run_outcomes::TASK_KINDS.join("・")
             ),
+            approval_kind: None,
         })?;
         let table = self
             .run_outcome_tally(&RunTallyQuery {

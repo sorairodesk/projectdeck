@@ -21,6 +21,7 @@ pub(super) fn dispatch(
         headers,
         payload,
         mod_origin_only,
+        ..
     } = *req;
     // トークンなしで通した要求には、送れなかった理由を決まった文にして返す（#108）。
     let note = |note: UiNote| {

@@ -1,6 +1,7 @@
 //! 準拠テストの見本の値と、Schema を書き出す型の一覧。値はすべて架空（実データではない）。
 
 mod attention;
+mod bot_control;
 mod calibration;
 mod devices;
 mod dot;
@@ -40,6 +41,7 @@ pub fn root_schemas() -> Vec<(String, Value)> {
     schemas.extend(ui_pick::root_schemas());
     schemas.extend(vault::root_schemas());
     schemas.extend(calibration::root_schemas());
+    schemas.extend(bot_control::root_schemas());
     schemas
 }
 
@@ -291,6 +293,7 @@ fn permission_attention() -> AttentionItem {
                 total_bytes: 912,
             }),
             blocked_path: None,
+            approval: None,
         }),
         answer: None,
         created_at: at("2026-12-01T09:29:50Z"),
@@ -301,6 +304,7 @@ fn permission_attention() -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: Some(RiskTier::ReversibleWrite),
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: Some(AttentionDisplay {
@@ -345,6 +349,7 @@ fn decision_attention() -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: Some(false),
         by_policy: None,
         reversal: None,
         display: Some(AttentionDisplay {
@@ -728,5 +733,6 @@ pub fn cases() -> Vec<Case> {
     cases.extend(ui_pick::cases());
     cases.extend(vault::cases());
     cases.extend(calibration::cases());
+    cases.extend(bot_control::cases());
     cases
 }

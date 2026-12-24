@@ -2,9 +2,10 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use deck_agent::{AgentError, AgentRuntime, LaunchSpec, StartFrom};
+use deck_agent::{AgentError, AgentRuntime, LaunchSpec, StartFrom, StartedBy};
 use deck_api::*;
 
+use super::bot_control::gate::BotTarget;
 use super::{
     Chosen, MAX_PAGE, Service, agent_error, api_error, check_target, conflict, internal, invalid,
     is_ended, launch_spec, lock, not_found, page_limit, project_of, upstream,
@@ -14,15 +15,17 @@ use crate::{DeviceSettings, WorkHint, check_model, view};
 use deck_sources::TranscriptBlock;
 
 /// `owners` がすべて同じ設定のアカウントなら、そのフォルダを `GH_CONFIG_DIR` で渡す環境変数。
-/// そうでなければ空（サービスの環境の `gh` のまま）。アカウントが分かれて渡さないときは、設定した
-/// アカウントがあるのにサービスの環境の `gh` で動く owner をログに出す。
+/// そうでなければ渡さない（サービスの環境の `gh` のまま）。アカウントが分かれて渡さないときは、設定した
+/// アカウントがあるのにサービスの環境の `gh` で動く owner をログに出す。名義を決めた owner があれば、
+/// 名義の関門（`gh_gate.rs`、#306）も足す。
 pub(crate) fn gh_env_for<'a>(
-    accounts: &deck_sources::GhAccounts,
+    gh: &super::gh_gate::SessionGh,
     owners: impl IntoIterator<Item = &'a str>,
 ) -> Vec<(String, String)> {
+    let accounts = gh.accounts();
     let owners: Vec<&str> = owners.into_iter().collect();
     // 設定を読むときに UTF-8 のパスに限っている。
-    let env: Vec<(String, String)> = accounts
+    let mut env: Vec<(String, String)> = accounts
         .common_dir(owners.iter().copied())
         .and_then(|dir| dir.to_str())
         .map(|dir| vec![(deck_sources::GH_CONFIG_DIR.to_string(), dir.to_string())])
@@ -53,6 +56,7 @@ pub(crate) fn gh_env_for<'a>(
             );
         }
     }
+    env.extend(gh.gate_env(owners));
     env
 }
 
@@ -126,6 +130,16 @@ fn from_transcript(session: &AgentSession) -> bool {
 
 /// 端末に作業フォルダを用意できない断りの文の頭。
 pub(super) const DEVICE_FOLDER: &str = "端末に作業フォルダを用意できない";
+
+/// 新しく起こすセッションの指定。
+#[derive(Clone, Copy)]
+pub(super) struct StartOptions<'a> {
+    /// だれが始めるか（bot が選んだホストを含む）。重さの決まり（#807）と、停止で止める起動元（#773）の
+    /// 両方を、ここから決める。
+    pub asked: AskedBy<'a>,
+    /// 起こす bot（dot）。あれば、最初に動く前に起動元として保存する（#773）。
+    pub bot_origin: Option<&'a CoordinatorId>,
+}
 
 impl Service {
     pub fn session(&self, id: &SessionId) -> Result<SessionResponse, ApiError> {
@@ -287,20 +301,25 @@ impl Service {
             return Vec::new();
         };
         let mut owners = Vec::new();
+        let mut unknown = false;
         for target in targets {
             if let BindingTarget::Work(work) = target {
                 owners.push(work.repo.owner.as_str());
                 continue;
             }
             let project = project_of(target, &state.tracks);
+            // しまった Track の会話も続けられるので、名義は決める（アカウントは今までどおり渡さない）。
+            let archived = match (project, target) {
+                (None, BindingTarget::Track(id)) => self.project_of_archived(id),
+                _ => None,
+            };
+            unknown |= archived.is_some();
+            let project = project.or(archived.as_ref());
             let repos = project
                 .and_then(|id| state.projects.iter().find(|p| &p.id == id))
                 .map(|project| project.repos.as_slice())
                 .unwrap_or_default();
-            // リポジトリの分からない企画があれば、どのアカウントか決められない。
-            if repos.is_empty() {
-                return Vec::new();
-            }
+            unknown |= repos.is_empty();
             owners.extend(repos.iter().map(|r| r.owner.as_str()));
             // 企画の取得（`project_owners`）と同じく、GitHub Projects の owner も数える。
             // Issue の作業は数えない（Project の Status はサービスが同期するため、作業のセッションは
@@ -309,7 +328,22 @@ impl Service {
                 owners.push(board.owner());
             }
         }
+        // リポジトリの分からない企画があれば、どのアカウントか決められない。名義は分かった owner で決める。
+        if unknown {
+            return self.gh_accounts.gate_env(owners);
+        }
         gh_env_for(&self.gh_accounts, owners)
+    }
+
+    /// しまった Track の企画（今の一覧にはないので、版の記録から引く）。
+    fn project_of_archived(&self, id: &TrackId) -> Option<ProjectId> {
+        let now = self.clock.now();
+        let columns = lock(&self.inner).store.track_columns(now, now).ok()?;
+        columns
+            .into_iter()
+            .rev()
+            .find(|column| &column.track == id)
+            .map(|column| column.project)
     }
 
     /// 保存しているセッションの紐づけ先に合わせた環境変数（[`Service::gh_env`]）。`--resume` で
@@ -472,6 +506,20 @@ impl Service {
         if spec.role != SessionRole::Chat {
             self.refuse_while_draining()?;
         }
+        // bot 一時停止（#773）：bot の起動は、フェンスが開いていて、対象が保護中でない間だけ。起動と最初の発言を
+        // 渡し終えるまで取っているので、停止のフェンス切替は待ち、起動は「登録済みで排出対象」か「開始されない」かの
+        // どちらかになる。枠の順番待ちに入ったときは、起こす側が対象を確かめ直す（`bot_repos`）。
+        let bot_gate = if spec.started_by == StartedBy::Bot {
+            let repos = self.repos_of_targets(&targets)?;
+            let guard = self.bot_launch_guard()?;
+            if !self.bot.gate.allows(&BotTarget::of(&repos)) {
+                return Err(super::bot_control::held());
+            }
+            spec.bot_repos = repos;
+            Some(guard)
+        } else {
+            None
+        };
         // 別の端末で動かすセッションには渡さない（フォルダはサービスの PC のパス）。
         if spec.remote.is_none() && spec.env.is_empty() {
             spec.env = self.gh_env(&targets);
@@ -490,9 +538,12 @@ impl Service {
             super::harness::apply_harness(&mut spec, &harness);
             used.push(harness.used);
         }
+        self.apply_work_autonomy(&mut spec, &targets)?;
         let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
         stamp.model_source = model_source;
         let started = runtime.start(spec).map_err(agent_error)?;
+        // `pump_locked` は順番待ちを起こすときに門を取るので、呼ぶ前に放す。
+        drop(bot_gate);
         stamp.cli_version = started.cli_version.clone();
         self.note_agent_config(&started.id, &used);
         self.note_launch(&started.id, stamp);
@@ -565,15 +616,16 @@ impl Service {
                 vec![request.target],
                 request.prompt,
                 own,
-                AskedBy::User,
+                StartOptions {
+                    asked: AskedBy::User,
+                    bot_origin: None,
+                },
             )?;
             Ok((response, Vec::new()))
         })?;
         Ok(response)
     }
 
-    /// 新しいセッションを起動して `targets` に紐づける。作業フォルダと企画の設定は、最初の紐づけ先から
-    /// 決める。`runtime` のロックを持ったまま呼ぶ。
     /// 起動に渡す権限のモード。作業用だけ設定の `work_permission_mode` を使う（会話用と統括 dot は
     /// deck-agent が決める）。
     pub(super) fn permission_mode_for(&self, role: SessionRole) -> Option<String> {
@@ -592,18 +644,8 @@ impl Service {
         }
     }
 
-    pub(super) fn start_new(
-        &self,
-        runtime: &mut dyn AgentRuntime,
-        role: SessionRole,
-        targets: Vec<BindingTarget>,
-        prompt: Option<String>,
-        own: Chosen,
-    ) -> Result<SessionResponse, ApiError> {
-        self.start_new_on(runtime, role, targets, prompt, own, AskedBy::Bot(None))
-    }
-
-    /// [`Service::start_new`] の、だれが始めるか（`asked`、bot が選んだホストを含む）を渡すもの。
+    /// 新しいセッションを起動して `targets` に紐づける。作業フォルダと企画の設定は、最初の紐づけ先から
+    /// 決める。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn start_new_on(
         &self,
         runtime: &mut dyn AgentRuntime,
@@ -611,8 +653,9 @@ impl Service {
         targets: Vec<BindingTarget>,
         prompt: Option<String>,
         own: Chosen,
-        asked: AskedBy,
+        options: StartOptions<'_>,
     ) -> Result<SessionResponse, ApiError> {
+        let StartOptions { asked, bot_origin } = options;
         let primary = targets.first().ok_or_else(|| internal("紐づけ先がない"))?;
         {
             let inner = lock(&self.inner);
@@ -724,6 +767,11 @@ impl Service {
                 .map_err(|reason| conflict(format!("作業フォルダを用意できない: {reason}")))?,
         };
         let mut spec = launch_spec(role, cwd, StartFrom::New, prompt);
+        // 起動の記録の `Manual` は、停止しても止めない起動。利用者が画面から始めたものだけ。
+        spec.started_by = match asked {
+            AskedBy::User => StartedBy::Manual,
+            AskedBy::Bot(_) => StartedBy::Bot,
+        };
         spec.permission_mode = self.permission_mode_for(role);
         spec.risk_policy = self.risk_policy_for(role);
         spec.remote = remote;
@@ -733,6 +781,12 @@ impl Service {
             .effort
             .or(project.effort)
             .or_else(|| defaults.and_then(|h| h.work_effort));
+        // bot が起こすセッションは、最初に動く前に ID を決めて起動元を保存する（#773）。保存できなければ起動しない。
+        if let Some(dot) = bot_origin {
+            let id = deck_agent::new_session_id().map_err(agent_error)?;
+            self.persist_bot_origin(&id, dot)?;
+            spec.session_id = Some(id);
+        }
         let response = self.launch(runtime, spec, targets, own, harness, Some(source))?;
         // 「今回だけ」は、始められてから使い切る。
         if let Some(once) = once {
@@ -789,6 +843,8 @@ impl Service {
             let role = parent.role.unwrap_or(SessionRole::Chat);
             let start = StartFrom::Fork(id.clone());
             let mut spec = launch_spec(role, cwd.into(), start, request.prompt);
+            // fork は利用者が画面から始める。
+            spec.started_by = StartedBy::Manual;
             spec.permission_mode = self.permission_mode_for(role);
             spec.risk_policy = self.risk_policy_for(role);
             spec.remote = remote;
@@ -873,13 +929,13 @@ impl Service {
             // 前の実行が持っていたセッションは、同じ会話を `--resume` で起こし直してから送る。
             let state = match state {
                 SessionState::Unknown => {
-                    self.revive_if_unknown(runtime.as_mut(), id)?;
+                    self.revive_if_unknown(runtime.as_mut(), id, StartedBy::Manual)?;
                     self.owned_session(id)?.state
                 }
                 state => state,
             };
             let target = deck_store::QueueTarget::Session(id.clone());
-            if super::send_queue::session_busy(state) || self.has_queued(&target)? {
+            if super::send_queue::session_busy(state) || self.has_deliverable(&target)? {
                 let outcome = self.enqueue_message(target, &text, &request.idempotency_key)?;
                 self.mark_attachments_sent(&prepared);
                 return Ok((outcome, Vec::new()));
@@ -889,6 +945,10 @@ impl Service {
             self.pump_locked(runtime.as_mut());
             Ok((outcome, Vec::new()))
         })?;
+        // 発言はもう渡したので、ここの失敗では断らない（送り直すと2回届く）。
+        if !duplicate && let Err(error) = self.user_moved(id) {
+            eprintln!("deck-service: {id} の再開の判断待ちを閉じられない: {error}");
+        }
         outcome.duplicate |= duplicate;
         Ok(outcome)
     }
@@ -917,8 +977,8 @@ impl Service {
                 if is_ended(session.state) || session.state == SessionState::Unknown => {}
             closed => closed.map_err(agent_error)?,
         }
-        // 再起動で出し直した、再開の判断待ちはもう要らない。
-        self.close_restart_asks(id)?;
+        // 再起動で出し直した再開の判断待ちと、続きの頼みは、もう要らない。
+        self.user_moved(id)?;
         self.session(id)
     }
 

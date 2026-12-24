@@ -166,7 +166,7 @@ fn decision_row(d: &WeeklyDecision, offset: i32, filtered: bool) -> String {
         row.push_str(&format!(" → {answer}"));
     }
     if d.by_deck {
-        row.push_str("（Deck が決めた）");
+        row.push_str("（Deck が閉じた）");
     }
     row.push_str(&format!("（{}）", d.id.0));
     row

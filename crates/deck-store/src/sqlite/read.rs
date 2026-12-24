@@ -585,11 +585,75 @@ pub(super) fn said_gists(
     Ok(crate::SaidGistPage { gists, has_more })
 }
 
-/// [`crate::DeckStore::latest_message_seqs`]。セッションごとに索引（session, seq）の最後を引く。
-pub(super) fn latest_message_seqs(
+/// [`crate::DeckStore::tool_calls`]。セッションの発言から区切りへ引く（`CROSS JOIN` は、区切りの表を先に
+/// なめないように順を決める）。
+pub(super) fn tool_calls(
+    c: &Connection,
+    session: &SessionId,
+    names: &[&str],
+    after: Option<u32>,
+) -> Result<Vec<crate::ToolCall>, StoreError> {
+    many(
+        c,
+        "SELECT m.seq, m.turn_id, b.tool_use_id, b.name, b.text
+         FROM messages m CROSS JOIN message_blocks b
+         WHERE m.session = ?1 AND m.seq > ?2 AND m.parent_tool_use_id IS NULL
+             AND b.rev = m.rev AND b.kind = 'tool_use'
+             AND b.name IN (SELECT value FROM json_each(?3))
+         ORDER BY m.seq, b.pos",
+        rusqlite::params![
+            session.0,
+            after.map_or(-1, i64::from),
+            serde_json::json!(names).to_string()
+        ],
+        |row| {
+            Ok(crate::ToolCall {
+                seq: row.get(0)?,
+                turn_id: row.get::<_, Option<String>>(1)?.map(TurnId),
+                tool_use_id: row.get(2)?,
+                name: row.get(3)?,
+                input: row.get(4)?,
+            })
+        },
+    )
+}
+
+/// [`crate::DeckStore::tool_outputs`]。
+pub(super) fn tool_outputs(
+    c: &Connection,
+    session: &SessionId,
+    calls: &[String],
+    after: Option<u32>,
+) -> Result<Vec<crate::ToolOutput>, StoreError> {
+    many(
+        c,
+        "SELECT m.seq, b.tool_use_id, b.is_error, b.text
+         FROM messages m CROSS JOIN message_blocks b
+         WHERE m.session = ?1 AND m.seq > ?2
+             AND b.rev = m.rev AND b.kind = 'tool_result'
+             AND b.tool_use_id IN (SELECT value FROM json_each(?3))
+         ORDER BY m.seq, b.pos",
+        rusqlite::params![
+            session.0,
+            after.map_or(-1, i64::from),
+            serde_json::json!(calls).to_string()
+        ],
+        |row| {
+            Ok(crate::ToolOutput {
+                seq: row.get(0)?,
+                tool_use_id: row.get(1)?,
+                is_error: row.get(2)?,
+                text: row.get(3)?,
+            })
+        },
+    )
+}
+
+/// [`crate::DeckStore::latest_messages`]。セッションごとに索引（session, seq）の最後を引く。
+pub(super) fn latest_messages(
     c: &Connection,
     sessions: &[SessionId],
-) -> Result<std::collections::HashMap<SessionId, u32>, StoreError> {
+) -> Result<HashMap<SessionId, (u32, deck_api::Timestamp)>, StoreError> {
     // セッションの数は決まっていないので、JSON の配列で渡して json_each で開く。
     let list = serde_json::Value::from(
         sessions
@@ -600,15 +664,14 @@ pub(super) fn latest_message_seqs(
     .to_string();
     let rows = many(
         c,
-        "SELECT value, (SELECT MAX(seq) FROM messages WHERE session = value)
-         FROM json_each(?1)",
+        "SELECT m.session, m.seq, m.at
+         FROM json_each(?1) CROSS JOIN messages m
+         WHERE m.session = value
+             AND m.seq = (SELECT MAX(seq) FROM messages WHERE session = value)",
         [list],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<u32>>(1)?)),
+        |row| Ok((SessionId(row.get(0)?), (row.get(1)?, time(row.get(2)?)?))),
     )?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(session, seq)| Some((SessionId(session), seq?)))
-        .collect())
+    Ok(rows.into_iter().collect())
 }
 
 pub(super) fn message(c: &Connection, rev: Rev) -> Result<ConversationMessage, StoreError> {
@@ -907,6 +970,7 @@ fn opened_attention(c: &Connection, rev: Rev) -> Result<AttentionItem, StoreErro
                         "permission_total_bytes",
                     )?,
                     blocked_path: row.get("permission_blocked_path")?,
+                    approval: None,
                 }),
                 None => None,
             };
@@ -933,6 +997,11 @@ fn opened_attention(c: &Connection, rev: Rev) -> Result<AttentionItem, StoreErro
                 resolution: None,
                 // 知らない段階（後の版が足したもの）は、状態全体を読めなくせず、段階なしとして読む。
                 risk: parse_known(row.get("risk")?),
+                // 列のない旧い版の保存先は、どの質問も印なし（かかわるか分からない）として読む。
+                high_impact: match row.get("high_impact") {
+                    Err(rusqlite::Error::InvalidColumnName(_)) => None,
+                    read => read?,
+                },
                 by_policy: row.get("by_policy")?,
                 // 知らない値（後の版が足した段階）は、状態全体を読めなくせず、印なしとして読む。
                 reversal: match parse_known::<Reversibility>(row.get("reversibility")?) {

@@ -55,7 +55,8 @@ use serde::{Deserialize, Serialize};
 
 use super::dot_writes::{adopted_work, starts_without_approval};
 use super::{
-    Service, calibration, dot_questions, is_ended, lock, stall_watch, track_order, tracks,
+    Service, calibration, dot_questions, is_ended, lock, measurement, stall_watch, track_order,
+    tracks,
 };
 use crate::activity::attention_of_project;
 use crate::coordinator::coordinator_id;
@@ -213,6 +214,8 @@ pub(super) fn open_attention_items_by_project(
         .filter(|item| item.status == AttentionStatus::Open && !item.is_by_policy())
         // 判断の答え合わせ（#216）は答えなくても困らない問いなので、作業を止める数には入れない。
         .filter(|item| !calibration::is_calibration(&item.id))
+        // 計測の結果を採るか（#205）も、答えても何も動かず、候補の数だけ増えるので入れない。
+        .filter(|item| !measurement::is_measurement_ask(&item.id))
     {
         let asker = dot_questions::asker(&item.id);
         let stall = stall_watch::parse_id(&item.id).map(|(_, project)| project);
@@ -425,6 +428,10 @@ fn update_holds(
 impl Service {
     /// 作業の始まっていない Todo の Track を、企画の dot に知らせる。定期の処理から呼ぶ。
     pub fn notify_todo_tracks(&self) -> Result<(), StoreError> {
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         if self.draining() {
             return Ok(());
         }
@@ -489,7 +496,11 @@ impl Service {
                 }
                 hold.told = Some(now);
                 changed = true;
-                sent.push((dot, hold_text(*open, limit_of(project))));
+                sent.push((
+                    dot,
+                    self.repos_of_project(project),
+                    hold_text(*open, limit_of(project)),
+                ));
             }
             for (project, list) in &waiting {
                 let dot = coordinator_id(project);
@@ -539,14 +550,19 @@ impl Service {
                     .held
                     .remove(*project)
                     .map(|hold| (counts.get(*project).copied().unwrap_or(0), hold.limit));
-                sent.push((dot, notice_text(&listed, rest.len(), released)));
+                let repos = super::bot_send::distinct(
+                    now_tracks
+                        .iter()
+                        .flat_map(|t| super::bot_send::track_repos(t)),
+                );
+                sent.push((dot, repos, notice_text(&listed, rest.len(), released)));
             }
             if changed {
                 notices.save();
             }
         }
-        for (dot, text) in sent {
-            self.queue_dot_result(runtime.as_mut(), &dot, text);
+        for (dot, repos, text) in sent {
+            self.queue_dot_result(runtime.as_mut(), &dot, repos, text);
         }
         Ok(())
     }
@@ -778,6 +794,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,

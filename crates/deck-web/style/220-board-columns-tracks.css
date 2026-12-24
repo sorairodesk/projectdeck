@@ -37,6 +37,8 @@
 .work-chips .chip { font-size: var(--text-sm); padding: 0 var(--space-3); }
 .work-status { display: flex; align-items: center; gap: var(--space-3); min-width: 0; font-size: var(--text-sm); color: var(--ink-muted); }
 .work-status .dot { width: var(--size-dot-sm); height: var(--size-dot-sm); }
+/* エージェントが書いた手順の進み（#1226）。状態の右に、入る分だけを1行で出す */
+.work-steps { min-width: 0; margin-left: var(--space-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--ink); }
 /* bot の動きの様子：最後の動きからの経過をいつも出す。動きがない WIP のカードは、bot を止めて
    いるときは全部が止まるので、黄色の枠と文字では目立ちすぎる。文言で分かるようにし、枠と文字は
    ふつうの色のままにする（黄色は「判断待ち」の札など、本当に手が必要なものにだけ残す）。

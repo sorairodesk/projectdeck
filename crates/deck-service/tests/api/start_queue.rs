@@ -1096,3 +1096,206 @@ async fn messages_that_wake_parked_work_count_as_starts() {
         "{woken} 件を起こした直後に、新しい作業が始まった"
     );
 }
+
+/// 停止中は、枠が空いても待っている作業を始めず、頼み直しても増やさない。再開したら、同じ順で続ける。
+#[tokio::test]
+async fn waiting_work_stays_put_while_the_bot_is_paused_and_continues_in_order() {
+    let (h, app) = one_slot(None).await;
+    add_issue(&h, 3).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    for issue in [3, 2] {
+        assert_eq!(start(&h, &app, issue).await["status"], "waiting");
+        h.advance(1);
+    }
+    crate::bot_control::pause(&h.service);
+    put_state(&h, &first, SessionState::Idle);
+    for _ in 0..3 {
+        h.service.start_ready_tracks().unwrap();
+        h.advance(60);
+    }
+    let again =
+        serde_json::json!({ "track": track_id(&h, 2).await, "prompt": "#2 を直した指示で" });
+    let (failed, text) = tool(&app, "project-p", "start_track_session", again).await;
+    assert!(failed && text.contains("bot_pause_fenced"), "{text}");
+    assert!(starts(&h, "#2 ").is_empty() && starts(&h, "#3 ").is_empty());
+    assert!(badge(&h, 2).await.is_some() && badge(&h, 3).await.is_some());
+
+    crate::bot_control::carry_on(&h.service);
+    h.service.start_ready_tracks().unwrap();
+    let launched: Vec<_> = starts(&h, "を実装する").split_off(1);
+    let prompts: Vec<_> = launched.iter().filter_map(|s| s.prompt.clone()).collect();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[0].contains("#3 "), "先に待っていたほうから始める");
+    assert!(prompts[1].contains("#2 を実装する"), "前の指示のまま");
+    assert!(
+        launched
+            .iter()
+            .all(|s| s.started_by == deck_agent::StartedBy::Bot)
+    );
+    assert!(badge(&h, 2).await.is_none() && badge(&h, 3).await.is_none());
+}
+
+/// 停止中でも、利用者が画面から始める作業は始まる。停止で止める起動には数えない。
+#[tokio::test]
+async fn the_user_can_start_waiting_work_while_the_bot_is_paused() {
+    let (h, app) = one_slot(None).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    crate::bot_control::pause(&h.service);
+    put_state(&h, &first, SessionState::Idle);
+    let request = StartSessionRequest {
+        target: BindingTarget::Work(work_ref(2)),
+        prompt: Some("利用者の指示".into()),
+        ..start_request(SessionRole::Work, "by-user")
+    };
+    let response = h.post("/v2/sessions", &request).await;
+    assert!(response.status().is_success(), "{}", response.status());
+    let launched = starts(&h, "利用者の指示");
+    assert_eq!(launched.len(), 1);
+    assert_eq!(launched[0].started_by, deck_agent::StartedBy::Manual);
+    crate::bot_control::carry_on(&h.service);
+    h.service.start_ready_tracks().unwrap();
+    assert!(badge(&h, 2).await.is_none(), "待ちが残っている");
+    assert!(starts(&h, "#2 を実装する").is_empty(), "二重に始めた");
+}
+
+/// 停止中に、作業の開始の頼みを利用者が承認しても、始めも並べもしない。判断待ちは開いたまま残り、再開した
+/// あとに承認し直せる。
+#[tokio::test]
+async fn approving_a_start_while_the_bot_is_paused_does_not_queue_it() {
+    let (h, app) = one_slot(None).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Manual, "ask").await;
+    let asked = start(&h, &app, 2).await;
+    let ask = AttentionId(asked["attention"].as_str().expect("判断待ち").into());
+    crate::bot_control::pause(&h.service);
+    let refused = error(
+        answer(&h, &ask, allow(), "a1").await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert!(refused.message.contains("bot_pause_fenced"), "{refused:?}");
+    assert!(badge(&h, 2).await.is_none(), "停止中に並べた");
+    crate::bot_control::carry_on(&h.service);
+    let item: AttentionItem = read(answer(&h, &ask, allow(), "a2").await).await;
+    assert_eq!(item.status, AttentionStatus::Answered);
+    assert!(badge(&h, 2).await.is_some(), "枠が空くのを待つ");
+}
+
+/// 作業フォルダを用意するたびに、`hook` があれば1回だけ呼ぶ Mac。同時に動かす作業は1件まで。用意した回数も返す。
+fn hooked_mac(hook: PrReadHook) -> (Devices, Arc<AtomicUsize>) {
+    let made = Arc::new(AtomicUsize::new(0));
+    let count = made.clone();
+    let mac = DeviceSettings {
+        id: HostId("macbook".into()),
+        name: "MacBook".into(),
+        kind: DeviceKind::Mac,
+        remote: Some(RemoteDevice {
+            ssh: "user@macbook".into(),
+            keys: SshKeys::default(),
+            program: "/Users/user/.local/bin/claude".into(),
+            workspaces: Arc::new(move |_, _, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                let hook = hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+                Ok(PathBuf::from("/Users/user/wt"))
+            }),
+        }),
+        mounts: Vec::new(),
+    };
+    let devices = Devices::in_memory(vec![mac])
+        .serving(HostId("server".into()), Vec::new())
+        .limiting([(HostId("macbook".into()), 1)].into());
+    (devices, made)
+}
+
+/// #1 を Mac で終えて、#2・#3 が空きを待っている。
+async fn two_waiting_for_the_mac(hook: &PrReadHook) -> (Harness, Router, Arc<AtomicUsize>) {
+    let (devices, made) = hooked_mac(hook.clone());
+    let (h, app) = open_queue(devices).await;
+    choose_mac(&h).await;
+    add_issue(&h, 3).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_on_mac(&h, &first, SessionState::Working);
+    for issue in [2, 3] {
+        assert_eq!(start(&h, &app, issue).await["status"], "waiting");
+    }
+    put_on_mac(&h, &first, SessionState::Idle);
+    // 始めたばかりの作業の数（重さの決まり）で待たないようにする。
+    h.advance(300);
+    made.store(0, Ordering::SeqCst);
+    let service = h.service.clone();
+    *hook.lock().unwrap() = Some(Box::new(move || crate::bot_control::pause(&service)));
+    (h, app, made)
+}
+
+/// 1件目の作業フォルダを用意している間に停止したら、その作業も残りも始めず、待ったまま残す。
+#[tokio::test]
+async fn a_pause_in_the_middle_of_a_round_keeps_everything_waiting() {
+    let hook = PrReadHook::default();
+    let (h, _app, made) = two_waiting_for_the_mac(&hook).await;
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(made.load(Ordering::SeqCst), 1, "2件目の用意は始めない");
+    assert_eq!(starts(&h, "を実装する").len(), 1, "停止のあとに始めた");
+    assert!(badge(&h, 2).await.is_some() && badge(&h, 3).await.is_some());
+    crate::bot_control::carry_on(&h.service);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "を実装する").len(), 3, "再開した回に始める");
+}
+
+/// 待っている作業を dot が頼み直して、始めようとしている間に停止しても、前の待ちは消えない。
+#[tokio::test]
+async fn a_pause_while_asking_again_keeps_the_wait() {
+    let hook = PrReadHook::default();
+    let (h, app, made) = two_waiting_for_the_mac(&hook).await;
+    let again =
+        serde_json::json!({ "track": track_id(&h, 2).await, "prompt": "#2 を直した指示で" });
+    let (failed, text) = tool(&app, "project-p", "start_track_session", again).await;
+    assert!(failed && text.contains("bot_pause_fenced"), "{text}");
+    assert_eq!(made.load(Ordering::SeqCst), 1);
+    assert!(badge(&h, 2).await.is_some(), "前の待ちが消えた");
+}
+
+/// 前の Track を待つ自動の開始も、用意している間に停止したら、失敗と記録せずに待つ。
+#[tokio::test]
+async fn a_pause_in_the_middle_of_an_automatic_start_is_not_a_failure() {
+    let hook = PrReadHook::default();
+    let (h, _app) = open_queue(hooked_mac(hook.clone()).0).await;
+    choose_mac(&h).await;
+    let before = done_track(&h).await;
+    for issue in [1, 2] {
+        wait_after(&h, issue, &before).await;
+    }
+    let service = h.service.clone();
+    *hook.lock().unwrap() = Some(Box::new(move || crate::bot_control::pause(&service)));
+    h.service.start_ready_tracks().unwrap();
+    assert!(hook.lock().unwrap().is_none(), "用意まで進んでいない");
+    assert!(starts(&h, "続きの作業").is_empty(), "停止のあとに始めた");
+    let state = h.state().await;
+    for issue in [1, 2] {
+        let auto = card_of(&state, issue).track.auto_start.unwrap();
+        assert_eq!(auto.started, None, "#{issue}");
+    }
+    crate::bot_control::carry_on(&h.service);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "続きの作業").len(), 2, "再開した回に始める");
+}
+
+/// 採用した Todo の Track を1件足す。
+async fn add_issue(h: &Harness, issue: u32) {
+    {
+        let mut works = h.works.lock().unwrap();
+        let mut work = works.works[0].clone();
+        work.work.issue = IssueNumber(issue);
+        works.works.push(work);
+    }
+    h.advance(61);
+    h.service.poll_works().unwrap();
+    let id = track_id(h, issue).await;
+    adopt(h, &id, &format!("adopt-{issue}")).await;
+}

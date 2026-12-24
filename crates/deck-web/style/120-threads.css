@@ -60,3 +60,8 @@ h3 { font-size: var(--text-md); color: var(--ink-muted); }
 .post-threads > ul[hidden] { display: none; }
 .post-threads > ul a { display: inline-flex; align-items: center; min-height: var(--size-control); overflow-wrap: anywhere; }
 @media (pointer: coarse), (max-width: 759px) { .post-threads > ul a { min-height: var(--size-touch); } }
+
+/* 結論を bot に渡すボタンと、その説明（渡せない理由）（#42） */
+.thread-handoff { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); max-width: var(--width-read); }
+.thread-handoff > .hint { margin: 0; flex: 1 1 0; min-width: min(100%, var(--width-list) / 2); }
+.thread-handoff > .notice { flex-basis: 100%; }

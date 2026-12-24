@@ -1,11 +1,11 @@
 //! 差し戻したあとに題か本文だけを直したときの読み直しの試験（[`super::super::reread`]、#786）。
 
-use super::super::notices::{PrNotice, pr_notices};
+use super::super::notices::{DRAFT_IDLE_QUIET_SECS, PrNotice, pr_notices};
 use super::super::review::DRAFT_QUIET_SECS;
 use super::*;
 
-/// 「完了の条件」のある Issue #12 の作業の PR 1 を、結果を書かずに出して差し戻されたところ。
-fn declined_without_results(drafts: bool) -> Harness {
+/// 「完了の条件」のある Issue #12 の作業の PR 1 を、結果を書かずに出したところ。
+fn undeclared(drafts: bool) -> Harness {
     let h = reviewing(drafts);
     h.open_pr(1);
     h.service.poll_works().unwrap();
@@ -30,6 +30,12 @@ fn declined_without_results(drafts: bool) -> Harness {
         .unwrap()
         .issue_bodies
         .insert(12, "## 完了の条件\n- `cargo test`\n".into());
+    h
+}
+
+/// [`undeclared`] の PR が、差し戻されたところ。
+fn declined_without_results(drafts: bool) -> Harness {
+    let h = undeclared(drafts);
     if drafts {
         set_pr(&h, 1, |pr| pr.state = PrState::Draft);
         h.tick();
@@ -38,6 +44,46 @@ fn declined_without_results(drafts: bool) -> Harness {
     h.tick();
     assert_eq!(h.review(1).state, PrReviewState::Declined);
     h
+}
+
+/// PR 1 の Track に、作業セッションを1つつなぐ（もうあれば、状態だけ変える）。
+fn writer(h: &Harness, state: deck_api::SessionState) {
+    let id = deck_api::SessionId("w".into());
+    let session = deck_api::AgentSession {
+        id: id.clone(),
+        provider: deck_api::Provider::ClaudeCode,
+        role: Some(deck_api::SessionRole::Work),
+        ownership: deck_api::Ownership::Owned(deck_api::OwnedProcess { pid: 1 }),
+        state,
+        observed: None,
+        freshness: deck_api::Freshness::Fresh,
+        host: deck_api::HostId("ubuntu".into()),
+        cwd: None,
+        name: None,
+        model: None,
+        effort: None,
+        permission_mode: None,
+        cli_version: None,
+        parent: None,
+        usage: None,
+        context_tokens: None,
+        last_message_preview: None,
+        started_at: None,
+        restart_handling: None,
+    };
+    let now = h.service.clock.now();
+    let mut inner = lock(&h.service.inner);
+    let track = inner.store.state().unwrap().tracks[0].id.clone();
+    let bound = deck_api::WorkBinding {
+        target: deck_api::BindingTarget::Track(track),
+        session: id,
+    };
+    for event in [
+        DeckEvent::SessionUpdated(session),
+        DeckEvent::BindingAdded(bound),
+    ] {
+        h.service.record(&mut inner, now, event).unwrap();
+    }
 }
 
 fn declined_notices(h: &Harness) -> Vec<PrNotice> {
@@ -109,13 +155,9 @@ fn a_wip_title_and_a_reviewer_decline_are_also_read_again_after_a_text_fix() {
     h.tick();
     assert_eq!(h.review(1).state, PrReviewState::Enqueued);
     assert_eq!(h.review(2).state, PrReviewState::Enqueued);
-    // 差分を変えずに題か本文で押し返したので、指摘は採られなかったと残す（#249）。
-    let outcomes: Vec<_> = findings(&h)
-        .into_iter()
-        .filter(|line| line["type"] == "outcome")
-        .map(|line| (line["pr"].clone(), line["outcome"].clone()))
-        .collect();
-    assert_eq!(outcomes, [(2.into(), "rejected".into())]);
+    // 本文への指摘を本文で直したのかもしれないので、採った・採らなかったのどちらとも残さない（#249）。
+    let lines = findings(&h);
+    assert!(lines.iter().all(|l| l["type"] == "verdict"), "{lines:?}");
 }
 
 #[test]
@@ -155,4 +197,42 @@ fn records_of_the_previous_version_are_read_again_only_when_no_reviewer_was_call
     assert_eq!(h.reviewer.requests().len(), 1);
     h.tick();
     assert_eq!(h.reviews(1).len(), 2);
+}
+
+/// 手を止めて3分で差し戻した Draft で、次のターンの途中に本文だけ先に直しても、直しの push が
+/// これから来ることがある。ターンが終わるまで読まない。
+#[test]
+fn a_draft_is_not_read_again_while_its_writer_is_in_a_turn() {
+    use deck_api::SessionState::{Idle, Working};
+    let h = undeclared(true);
+    set_pr(&h, 1, |pr| pr.state = PrState::Draft);
+    writer(&h, Idle);
+    h.tick();
+    h.wait(DRAFT_IDLE_QUIET_SECS);
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+    writer(&h, Working);
+    h.body(1, "- `cargo test` → exit 0\n");
+    h.tick();
+    assert!(h.reviewer.requests().is_empty(), "{:?}", h.writes());
+    writer(&h, Idle);
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Enqueued);
+}
+
+#[test]
+fn a_retry_after_a_failure_remembers_the_text_it_really_read() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.reviewer.fail(Some("落ちた"));
+    h.tick();
+    h.body(1, "直した");
+    h.reviewer.fail(None);
+    h.reviewer.reject(1, "だめ");
+    h.wait(600);
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+    let read = h.reviewer.requests().len();
+    h.tick();
+    assert_eq!(h.reviewer.requests().len(), read, "同じ本文を2回読まない");
 }

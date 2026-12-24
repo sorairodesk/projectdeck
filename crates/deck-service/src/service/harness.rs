@@ -330,6 +330,7 @@ fn unreadable_item(
         replaces,
         resolution: None,
         risk: Some(RiskTier::ReversibleWrite),
+        high_impact: None,
         by_policy: None,
         reversal: Some(ReversalPlan {
             reversibility: Reversibility::Instant,
@@ -405,6 +406,11 @@ impl Service {
         let key = ask_key(project, &unreadable.pick, &unreadable.reason);
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
+        // bot 一時停止（#773）：聞くのは自動の開始だけ。停止も `inner` の内側でフェンスを閉じるので、停止が
+        // 先なら1件も開かない。再開したあとの回に聞く。
+        if !self.bot_running() {
+            return Ok(());
+        }
         let open: Vec<AttentionId> = inner
             .store
             .state()?

@@ -70,6 +70,9 @@
             }
         }
     },
+    "preview": {
+        "bind": "127.0.0.1:28767"
+    },
     "idle_stop_secs": 900,
     "devices": [
         {

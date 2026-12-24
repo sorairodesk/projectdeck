@@ -112,6 +112,7 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: None,
@@ -131,6 +132,7 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
         input_preview: "cargo run --bin migrate -- --dry-run".into(),
         truncation: None,
         blocked_path: None,
+        approval: None,
     });
     let mut decision = attention(
         "att-decision",
@@ -241,6 +243,7 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
             message: None,
         }],
         said: vec![],
+        steps: vec![],
     }
 }
 
@@ -302,6 +305,7 @@ impl DemoClient {
             hint: None,
             kind: ApiErrorKind::NotFound,
             message: "見本にありません".into(),
+            approval_kind: None,
         })
     }
 }

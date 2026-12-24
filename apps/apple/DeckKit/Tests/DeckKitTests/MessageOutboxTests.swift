@@ -46,7 +46,7 @@ final class MessageOutboxTests: XCTestCase {
     func testOnlyUnreachableServicesWait() {
         XCTAssertEqual(MessageSendOutcome.of(DeckClientError.offline("timeout")), .waiting)
         XCTAssertEqual(MessageSendOutcome.of(DeckClientError.http(status: 502)), .waiting)
-        let ended = ApiError(kind: .conflict, message: "セッションが終わっています", hint: nil)
+        let ended = ApiError(kind: .conflict, message: "セッションが終わっています", hint: nil, approval_kind: nil)
         XCTAssertEqual(MessageSendOutcome.of(DeckClientError.api(ended)), .refused(reason: "送れませんでした：セッションが終わっています"))
         XCTAssertEqual(MessageSendOutcome.of(DeckClientError.http(status: 404)), .refused(reason: "送れませんでした：サービスが失敗を返しました（HTTP 404）"))
     }
@@ -113,7 +113,7 @@ final class MessageOutboxModelTests: XCTestCase {
     }
 
     func testARefusedMessageStaysWithItsReasonAndCanBeWrittenBack() async throws {
-        let ended = ApiError(kind: .conflict, message: "セッションが終わっています", hint: nil)
+        let ended = ApiError(kind: .conflict, message: "セッションが終わっています", hint: nil, approval_kind: nil)
         let transport = FakeTransport([.status(409, try DeckJSON.encoder().encode(ended))])
         let model = model(transport)
 

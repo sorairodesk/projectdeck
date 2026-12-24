@@ -18,6 +18,8 @@ pub(super) mod reason {
     pub(crate) const RESUME_FAILED_DOT: &str =
         "ターンの途中で止まり、続きを頼めなかったので、dot に知らせた";
     pub(crate) const RESUME_FAILED_ALONE: &str = "ターンの途中で止まり、続きを頼めなかった。知らせる dot がいないので、止まったままなら取り残しの見張りが知らせる";
+    pub(crate) const RESUME_UNCONFIRMED_DOT: &str = "ターンの途中で止まり、続きを頼んだが、届いたか分からない。送り直さずに、会話を見て確かめるよう dot に知らせた";
+    pub(crate) const RESUME_UNCONFIRMED_ALONE: &str = "ターンの途中で止まり、続きを頼んだが、届いたか分からない。送り直していないので、会話を見て確かめる";
     pub(crate) const BUSY_ALONE: &str = "ターンの途中で止まったが、知らせる dot がいない。止まったままなら取り残しの見張りが知らせる";
     pub(crate) const IDLE_DOT: &str = "手すきで止まったので、dot に知らせた";
     pub(crate) const IDLE_ALONE: &str =
@@ -26,6 +28,8 @@ pub(super) mod reason {
         "手すきで止まった。開いた PR の結果を待っているので、PR の知らせで起き直す";
     pub(crate) const PR_FINISHED: &str = "PR が merge か close で済んでいるので、そのままにした";
     pub(crate) const WORK_FINISHED: &str = "Track が Done かしまわれているので、そのままにした";
+    pub(crate) const USER_MOVED: &str =
+        "ターンの途中で止まったが、続きを頼む前に利用者が発言したか閉じたので、頼んでいない";
     pub(crate) const ASKED: &str =
         "権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした";
     pub(crate) const ASKED_DOT: &str = "権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした。dot には止まったことだけ知らせた";

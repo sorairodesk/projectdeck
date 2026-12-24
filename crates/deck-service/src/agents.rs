@@ -261,6 +261,7 @@ mod tests {
             merge_queue: vec![],
             pr_reviews: vec![],
             said: vec![],
+            steps: vec![],
         }
     }
 
@@ -285,6 +286,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,

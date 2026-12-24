@@ -372,6 +372,7 @@ pub(crate) fn calibration_item(asked: &[(Asked, String)], now: Timestamp) -> Att
         replaces: None,
         resolution: None,
         risk: Some(RiskTier::Read),
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: None,
@@ -541,6 +542,10 @@ impl Service {
 impl Service {
     /// 週に1回、判断の答え合わせを開く（定期の処理）。
     pub fn ask_calibration(&self) -> Result<(), StoreError> {
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         if self.draining() {
             return Ok(());
         }
@@ -549,6 +554,10 @@ impl Service {
             return Ok(());
         };
         let mut inner = lock(&self.inner);
+        // 頭で確かめてからここまでの間に停止していれば、開かずに次の回へ残す（#773）。
+        if !self.bot_running() {
+            return Ok(());
+        }
         let state = inner.store.state()?;
         if state.open_attention.iter().any(|a| is_calibration(&a.id)) {
             // 前の答え合わせが閉じるまで待つ（期限で取り下げられる）。見た時刻は進めない。

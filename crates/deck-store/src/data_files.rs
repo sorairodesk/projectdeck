@@ -49,6 +49,10 @@ pub const DATA_FILES: &[&str] = &[
     "measurement-contracts.json",
     // 候補ごとの計測の結果と判定（#205）。計ったときの契約の写しつきで、ほかから作り直せない。
     "measurement-results.jsonl",
+    // 答えたあとの「材料が足りなかった」の印と、`ask_user` を差し戻した記録（#226）。
+    "attention-feedback.json",
+    // Idea の一括の判定（#163）と、その費用。費用の台帳が読み、ほかから作り直せない。
+    "idea-judgments.json",
     // 検索の質の記録（#218）。探した語と開いたかの記録で、ほかから作り直せない。
     "search-log.jsonl",
     // 窓口（Duet・Muse など）のトークンの指紋と便り（`service/cloud/gateway.rs`、cloud.json の横）。
@@ -117,6 +121,10 @@ pub const NOT_COPIED: &[&str] = &[
     // Claude のアカウントの枠切れの記録（#683）。なくしても、全部使えるものとして始め、次の枠切れで
     // 書き直す。
     "claude-account-limits.json",
+    // 保存先に書く Service を1つにする排他（#773）。中身はなく、起動のたびに取り直す。
+    "service.lock",
+    // 会話の中の `gh` の名義の関門（#306）。起動のたびに置き直す。止めた記録は1分ほどで判断待ちになる。
+    "gh-gate",
 ];
 
 /// 名前が SQLite の横のファイルか、書きかけの一時フォルダか。

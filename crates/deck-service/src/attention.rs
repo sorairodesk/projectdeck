@@ -2,7 +2,7 @@
 //! 保存はしないので、応答と出来事を返すところで [`decorate`] を通す。鍵らしい文字列もここで伏せる。
 
 use deck_api::{
-    ActionImpact, AttentionAnswer, AttentionDisplay, AttentionItem, AttentionKind,
+    ActionImpact, AttentionAnswer, AttentionDisplay, AttentionId, AttentionItem, AttentionKind,
     AttentionResolution, AttentionStatus, DiffPreview, DismissAnswer, PacketGap, PermissionRequest,
     RiskTier,
 };
@@ -27,7 +27,10 @@ pub(crate) fn decorate(item: &mut AttentionItem) {
         kind_label: kind_label(item.kind).into(),
         title: title(item),
         recommendation: recommendation(item),
-        permission_input: item.permission.as_ref().map(permission_input),
+        permission_input: item
+            .permission
+            .as_ref()
+            .map(|p| permission_input(&item.id, p)),
         answer_summary: (item.status != AttentionStatus::Open).then(|| answer_summary(item)),
         // dot の書き込みの承認は、「以後も許可」を受け付けない。
         can_remember: item.kind == AttentionKind::Permission && !is_dot_write(&item.id),
@@ -400,6 +403,12 @@ fn dot_write_impact(input: &Map<String, Value>) -> ActionImpact {
                 .destinations
                 .push(format!("GitHub の {target} に Issue を作る"));
         }
+        Some("report_deck_issue") => {
+            let target = repo(input.get("repo")).unwrap_or_else(|| "Deck のリポジトリ".into());
+            impact.destinations.push(format!(
+                "GitHub の {target} に Issue を作る（だれでも読める場所。消しても通知や控えは残る）"
+            ));
+        }
         Some("review_idea") => {
             let count = input
                 .get("issues")
@@ -466,12 +475,21 @@ fn recommendation(item: &AttentionItem) -> Option<String> {
 }
 
 /// 入力が文字列1つだけの JSON（Bash の `command` など）なら、その値を出す。ほかはそのまま。
-fn permission_input(permission: &PermissionRequest) -> String {
+fn permission_input(id: &AttentionId, permission: &PermissionRequest) -> String {
     let raw = &permission.input_preview;
     if permission.truncation.is_some() {
         return raw.clone();
     }
-    if let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(raw)
+    let fields = serde_json::from_str::<Map<String, Value>>(raw).ok();
+    // 公開の場所に出す文は、利用者が全文を読めるように、改行したままの文で出す。
+    if is_dot_write(id)
+        && let Some(fields) = &fields
+        && text(fields, "op") == Some("report_deck_issue")
+        && let (Some(title), Some(body)) = (text(fields, "title"), text(fields, "body"))
+    {
+        return format!("題：{title}\n\n{body}");
+    }
+    if let Some(fields) = fields
         && fields.len() == 1
         && let Some(serde_json::Value::String(only)) = fields.into_values().next()
     {
@@ -582,6 +600,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -599,6 +618,7 @@ mod tests {
             input_preview: input.into(),
             truncation,
             blocked_path: None,
+            approval: None,
         });
         item
     }

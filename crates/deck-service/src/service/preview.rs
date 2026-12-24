@@ -14,7 +14,10 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use crate::PreviewConfig;
+use crate::preview_proxy::{ENTER_PATH, Gate, Grant, TICKET_SECS};
 use crate::workspace::preview::{self, End, Readiness, State};
 
 use super::*;
@@ -31,6 +34,20 @@ pub(super) struct Previews {
     started: Mutex<BTreeSet<PathBuf>>,
     /// Track ごとの、最後に始めた worktree。持ったままほかのロックは取らない。
     last: Mutex<HashMap<TrackId, PathBuf>>,
+    /// Deck を通して見る入口の設定。なければ見られない。
+    proxy: OnceLock<PreviewConfig>,
+    /// 入口が待ち受けているか。
+    listening: AtomicBool,
+    /// 入口の切符と Cookie。
+    gate: Gate,
+}
+
+/// 入口が中継する先（[`Service::visit_preview`]）。
+pub(crate) enum PreviewTarget {
+    /// 動いている。dev server のポート。
+    Ready(u16),
+    Starting,
+    Stopped,
 }
 
 /// Track の作業の worktree（どれも実体のパス）。
@@ -40,12 +57,99 @@ struct Dirs {
     /// 様子と出力を見せる所：動いているもの、最後に始めたもの、なければ `start`。
     view: PathBuf,
     all: Vec<PathBuf>,
+    /// どのセッションがどこで動くか（セッションが言うままの作業フォルダと、実体のパス）。
+    owners: Vec<(SessionId, String, PathBuf)>,
+}
+
+/// ソースを読む worktree（[`Service::preview_source_place`]）。
+pub(super) struct SourcePlace {
+    /// 実体のパス。
+    pub dir: PathBuf,
+    /// 同じ場所の、セッションが言うままのパス。
+    pub names: Vec<String>,
+    pub sessions: Vec<SessionId>,
 }
 
 impl Service {
     /// Track のプレビューの様子（[`PREVIEW_PATH`]）。
     pub fn track_preview(&self, track: &TrackId) -> Result<TrackPreview, ApiError> {
-        Ok(shown(track, &self.preview_dirs(track)?))
+        Ok(self.shown(track, &self.preview_dirs(track)?))
+    }
+
+    /// Deck を通して見る入口（[`crate::preview_router`]）を使う。1回だけ呼べる。
+    pub fn enable_preview_proxy(&self, config: PreviewConfig) -> Result<(), String> {
+        self.previews
+            .proxy
+            .set(config)
+            .map_err(|_| "プレビューの入口はもう設定してある".to_string())
+    }
+
+    pub(crate) fn preview_proxy(&self) -> Option<&PreviewConfig> {
+        self.previews.proxy.get()
+    }
+
+    /// `origin` が、作っているアプリを中継する入口のものか。中のページは Deck の外の人が書いた部品も含む
+    /// ので、企画の mod に書いてあっても、UI pick の例外（トークンなし、別のオリジンからの書き込み）に
+    /// 入れない。
+    pub(crate) fn is_preview_origin(&self, origin: &str) -> bool {
+        self.preview_proxy()
+            .is_some_and(|config| config.may_be_origin(origin))
+    }
+
+    /// 入口が待ち受けを始めた・止まった。待ち受けていないあいだは切符を出さない（ほかのプロセスが持つ
+    /// ポートへ、切符と Cookie を送らせない）。
+    pub fn set_preview_listening(&self, listening: bool) {
+        self.previews.listening.store(listening, Ordering::SeqCst);
+    }
+
+    pub(crate) fn preview_gate(&self) -> &Gate {
+        &self.previews.gate
+    }
+
+    /// 入口の切符を作る（[`PREVIEW_OPEN_PATH`]）。`deck_origin` は、Deck を開いているオリジン。
+    pub fn open_track_preview(
+        &self,
+        track: &TrackId,
+        deck_origin: &str,
+    ) -> Result<PreviewOpening, ApiError> {
+        let dirs = self.preview_dirs(track)?;
+        let Some(config) = self.preview_proxy() else {
+            return Err(conflict(
+                "この Deck には、プレビューを見る入口の設定（config.json の preview）がない",
+            ));
+        };
+        if !self.shown(track, &dirs).viewable {
+            return Err(conflict(
+                "プレビューが動いていないか、入口がまだ待ち受けていない。始めてから開く",
+            ));
+        }
+        let origin = config.origin_for(deck_origin);
+        let ticket = self
+            .previews
+            .gate
+            .ticket(Grant {
+                worktree: dirs.view,
+                deck_origin: deck_origin.to_owned(),
+                https: origin.starts_with("https://"),
+            })
+            .map_err(|error| {
+                eprintln!("deck-service: プレビューの切符を作れない: {error}");
+                internal("プレビューの切符を作れない")
+            })?;
+        Ok(PreviewOpening {
+            url: format!("{origin}{ENTER_PATH}?ticket={ticket}"),
+            expires_secs: TICKET_SECS,
+        })
+    }
+
+    /// 入口に要求が来た。使っている印を付けて、中継する先を返す。
+    pub(crate) fn visit_preview(&self, worktree: &Path) -> PreviewTarget {
+        preview::touch(worktree);
+        match preview::status(worktree) {
+            Some(status) if status.state == State::Ready => PreviewTarget::Ready(status.port),
+            Some(status) if status.state == State::Starting => PreviewTarget::Starting,
+            _ => PreviewTarget::Stopped,
+        }
     }
 
     /// Track のプレビューを始める（[`PREVIEW_START_PATH`]）。ポートが開くのは待たない（前のものがまだ
@@ -66,7 +170,6 @@ impl Service {
                     "作業の worktree の .deck/hooks.json に preview（dev server のコマンド）が書いてない",
                 ));
             }
-            // 形が違うときの文には、書いてあった値がそのまま入る。
             Readiness::Unreadable(error) => return Err(conflict(crate::redact::redacted(&error))),
             Readiness::Unapproved => {
                 return Err(api_error(
@@ -80,7 +183,7 @@ impl Service {
             .map_err(|error| conflict(crate::redact::redacted(&error)))?;
         started.insert(dir.clone());
         lock(&self.previews.last).insert(track.clone(), dir);
-        Ok(shown(track, &self.preview_dirs(track)?))
+        Ok(self.shown(track, &self.preview_dirs(track)?))
     }
 
     /// Track のプレビューを止める（[`PREVIEW_STOP_PATH`]）。終わるまで待つ。
@@ -89,14 +192,14 @@ impl Service {
         for dir in &dirs.all {
             self.stop_preview(dir);
         }
-        Ok(shown(track, &dirs))
+        Ok(self.shown(track, &dirs))
     }
 
     /// Track のプレビューを使っている印（[`PREVIEW_TOUCH_PATH`]）。
     pub fn touch_track_preview(&self, track: &TrackId) -> Result<TrackPreview, ApiError> {
         let dirs = self.preview_dirs(track)?;
         preview::touch(&dirs.view);
-        Ok(shown(track, &dirs))
+        Ok(self.shown(track, &dirs))
     }
 
     /// Track のプレビューの出力の最後（[`PREVIEW_LOG_PATH`]）。
@@ -152,11 +255,17 @@ impl Service {
             (is_ended(s.state), Reverse(started), s.id.0.clone())
         });
         let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut owners = Vec::new();
         let mut refused = None;
         for session in &sessions {
             match self.work_dir(&session.id, "プレビューを動かせる") {
-                Ok((dir, _)) if dirs.contains(&dir) => {}
-                Ok((dir, _)) => dirs.push(dir),
+                Ok((dir, _)) => {
+                    let said = session.cwd.clone().unwrap_or_default();
+                    owners.push((session.id.clone(), said, dir.clone()));
+                    if !dirs.contains(&dir) {
+                        dirs.push(dir);
+                    }
+                }
                 Err(error) => {
                     refused.get_or_insert(error);
                 }
@@ -180,34 +289,52 @@ impl Service {
             start,
             view,
             all: dirs,
+            owners,
         })
+    }
+
+    /// 選んだ要素のソースを探す worktree。様子を見せているものと同じ。
+    pub(super) fn preview_source_place(&self, track: &TrackId) -> Result<SourcePlace, ApiError> {
+        let Dirs { view, owners, .. } = self.preview_dirs(track)?;
+        let (sessions, names) = owners
+            .into_iter()
+            .filter(|(_, _, dir)| *dir == view)
+            .map(|(session, said, _)| (session, said))
+            .unzip();
+        Ok(SourcePlace {
+            dir: view,
+            names,
+            sessions,
+        })
+    }
+
+    /// 今の様子を、画面に返す形にする。承認は、次に始める所のもの。
+    fn shown(&self, track: &TrackId, dirs: &Dirs) -> TrackPreview {
+        let (state, reason) = match preview::status(&dirs.view).map(|status| status.state) {
+            None | Some(State::Ended(End::Stopped)) => (PreviewState::Stopped, None),
+            Some(State::Starting) => (PreviewState::Starting, None),
+            Some(State::Ready) => (PreviewState::Running, None),
+            Some(State::Ended(why @ End::Idle)) => (PreviewState::Stopped, Some(why)),
+            Some(State::Ended(why)) => (PreviewState::Failed, Some(why)),
+        };
+        TrackPreview {
+            track: track.clone(),
+            state,
+            approval: match preview::readiness(&dirs.start) {
+                Readiness::Missing => PreviewApproval::Missing,
+                Readiness::Unreadable(_) => PreviewApproval::Unreadable,
+                Readiness::Unapproved => PreviewApproval::Needed,
+                Readiness::Approved => PreviewApproval::Approved,
+            },
+            reason: reason.map(|why| shown_message(&why.to_string())),
+            viewable: matches!(state, PreviewState::Starting | PreviewState::Running)
+                && self.previews.listening.load(Ordering::SeqCst),
+        }
     }
 }
 
 fn is_live(dir: &Path) -> bool {
     preview::status(dir).is_some_and(|status| !matches!(status.state, State::Ended(_)))
-}
-
-/// 今の様子を、画面に返す形にする。承認は、次に始める所のもの。
-fn shown(track: &TrackId, dirs: &Dirs) -> TrackPreview {
-    let (state, reason) = match preview::status(&dirs.view).map(|status| status.state) {
-        None | Some(State::Ended(End::Stopped)) => (PreviewState::Stopped, None),
-        Some(State::Starting) => (PreviewState::Starting, None),
-        Some(State::Ready) => (PreviewState::Running, None),
-        Some(State::Ended(why @ End::Idle)) => (PreviewState::Stopped, Some(why)),
-        Some(State::Ended(why)) => (PreviewState::Failed, Some(why)),
-    };
-    TrackPreview {
-        track: track.clone(),
-        state,
-        approval: match preview::readiness(&dirs.start) {
-            Readiness::Missing => PreviewApproval::Missing,
-            Readiness::Unreadable(_) => PreviewApproval::Unreadable,
-            Readiness::Unapproved => PreviewApproval::Needed,
-            Readiness::Approved => PreviewApproval::Approved,
-        },
-        reason: reason.map(|why| shown_message(&why.to_string())),
-    }
 }
 
 /// ファイルの終わりの `max` バイトと、その前を省いたか。ファイルがなければ `None`。

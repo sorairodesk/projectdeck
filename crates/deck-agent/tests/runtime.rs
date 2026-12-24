@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use deck_agent::{
-    AgentError, AgentRuntime, ClaudeRuntime, CliChild, CliLauncher, CliReader, CliWriter,
+    AgentError, AgentRuntime, ClaudeRuntime, CliChild, CliInput, CliLauncher, CliReader, CliWriter,
     ImageInput, LaunchSpec, PermissionDecision, PoolLimits, ProcessExit, ProcessPool, StartFrom,
 };
 use deck_api::{DeckEvent, HostId, SessionId, SessionState, Timestamp};
@@ -20,6 +20,8 @@ struct Process {
     written: Arc<Mutex<Vec<Value>>>,
     exit: Arc<Mutex<Option<ProcessExit>>>,
     killed: Arc<Mutex<bool>>,
+    /// 開始が許可された（`release` が呼ばれた）。
+    released: Arc<Mutex<bool>>,
 }
 
 impl Process {
@@ -42,16 +44,36 @@ struct Launcher {
     processes: Arc<Mutex<Vec<Process>>>,
     /// stdin を閉じても終わらない子プロセスにする。
     ignores_eof: bool,
+    /// 子を起こす瞬間に呼ぶ（起こす前の登録の状態を見る・その間にフェンスを閉じる試験用）。
+    during_launch: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// CLI の版を問い合わせる瞬間に呼ぶ。
+    during_version: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 子を起こしたあとの失敗として返す（#773）。
+    launch_error: Option<AgentError>,
+    /// 開始の許可（`release`）の最中に呼ぶ（フェンスの更新が割り込む試験用）。
+    during_release: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 開始の許可（SIGCONT）に失敗する。
+    release_fails: bool,
+    /// 停止状態で起こせない起動先（別の端末など）として振る舞う。
+    cannot_hold: bool,
 }
 
 struct Writer {
     process: Process,
     ignores_eof: bool,
+    during_release: Option<Arc<dyn Fn() + Send + Sync>>,
+    release_fails: bool,
 }
 
 struct Reader(Receiver<String>);
 
-impl CliWriter for Writer {
+/// 標準入力。閉じると、`ignores_eof` でなければ終わる。
+struct Input {
+    process: Process,
+    ignores_eof: bool,
+}
+
+impl CliInput for Input {
     fn write_line(&mut self, line: &str) -> Result<(), AgentError> {
         if let Some(exit) = *self.process.exit.lock().unwrap() {
             return Err(AgentError::Exited { code: exit.code });
@@ -60,11 +82,32 @@ impl CliWriter for Writer {
         self.process.written.lock().unwrap().push(value);
         Ok(())
     }
+}
 
-    fn close_stdin(&mut self) -> Result<(), AgentError> {
+impl Drop for Input {
+    fn drop(&mut self) {
         if !self.ignores_eof {
             self.process.die(Some(0));
         }
+    }
+}
+
+impl CliWriter for Writer {
+    fn take_input(&mut self) -> Option<Box<dyn CliInput>> {
+        Some(Box::new(Input {
+            process: self.process.clone(),
+            ignores_eof: self.ignores_eof,
+        }))
+    }
+
+    fn release(&mut self) -> Result<(), AgentError> {
+        if let Some(hook) = &self.during_release {
+            hook();
+        }
+        if self.release_fails {
+            return Err(AgentError::Io("止めた子を動かせない".into()));
+        }
+        *self.process.released.lock().unwrap() = true;
         Ok(())
     }
 
@@ -97,7 +140,24 @@ impl CliLauncher for Launcher {
         &deck_agent::ClaudeCodeExecutor
     }
 
+    fn can_hold(&self, _spec: &LaunchSpec) -> bool {
+        !self.cannot_hold
+    }
+
+    fn cli_version(&self, _spec: &LaunchSpec) -> Option<String> {
+        if let Some(hook) = &self.during_version {
+            hook();
+        }
+        None
+    }
+
     fn launch(&self, spec: &LaunchSpec) -> Result<CliChild<Writer, Reader>, AgentError> {
+        if let Some(hook) = &self.during_launch {
+            hook();
+        }
+        if let Some(error) = &self.launch_error {
+            return Err(error.clone());
+        }
         let (sender, receiver) = mpsc::channel();
         let process = Process {
             spec: spec.clone(),
@@ -105,6 +165,7 @@ impl CliLauncher for Launcher {
             written: Arc::default(),
             exit: Arc::default(),
             killed: Arc::default(),
+            released: Arc::default(),
         };
         self.processes.lock().unwrap().push(process.clone());
         Ok(CliChild {
@@ -112,6 +173,8 @@ impl CliLauncher for Launcher {
             stdin: Writer {
                 process,
                 ignores_eof: self.ignores_eof,
+                during_release: self.during_release.clone(),
+                release_fails: self.release_fails,
             },
             stdout: Reader(receiver),
         })
@@ -389,6 +452,31 @@ fn pool_stops_an_idle_process_and_the_next_send_resumes_it() {
     assert!(pool.parked_sessions().is_empty());
 }
 
+/// 停止中に当てる「待機なら終える」：ターン中と、待機が短いものは終えない。終えたあとは、次の発言で続きから起きる。
+#[test]
+fn stop_if_idle_ends_only_a_process_that_has_been_idle_long_enough() {
+    let launcher = Launcher::default();
+    let (mut pool, clock) = pool(&launcher, None, None);
+    let id = pool.start(chat("一つ目")).unwrap().id;
+    clock.fetch_add(600, Ordering::SeqCst);
+    assert_eq!(pool.stop_if_idle(&id, 60), Ok(false), "ターン中");
+    finish_turn(&mut pool, &id, &launcher.process(0));
+    clock.fetch_add(59, Ordering::SeqCst);
+    assert_eq!(pool.stop_if_idle(&id, 60), Ok(false), "60秒未満");
+    assert_eq!(pool.live_sessions(), std::slice::from_ref(&id));
+    clock.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(pool.stop_if_idle(&id, 60), Ok(true));
+    assert_eq!(pool.parked_sessions(), std::slice::from_ref(&id));
+    // もう止まっている・知らないセッションには何もしない。
+    assert_eq!(pool.stop_if_idle(&id, 0), Ok(false));
+    assert_eq!(pool.stop_if_idle(&SessionId("other".into()), 0), Ok(false));
+    pool.send(&id, "二つ目").unwrap();
+    assert_eq!(
+        launcher.process(1).spec.start,
+        StartFrom::Resume(id.clone())
+    );
+}
+
 #[test]
 fn pool_resumes_a_session_that_never_got_input_by_starting_it_again() {
     let launcher = Launcher::default();
@@ -441,6 +529,7 @@ fn pool_keeps_a_permission_wait_and_queues_until_a_slot_opens() {
         "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "ls" } } }),
     );
     events_until(&mut pool, state_of(&first, SessionState::WaitingPermission));
+    assert_eq!(pool.stop_if_idle(&first, 0), Ok(false), "権限の確認待ち");
 
     let second = pool.start(chat("待つ")).unwrap();
     assert_eq!(second.pid, 0);
@@ -585,6 +674,23 @@ fn pool_stops_leftover_background_work_only_after_others_waited() {
     assert!(pool.can_run_now(&second));
     assert!(events.iter().any(|event| matches!(event,
         DeckEvent::SessionUpdated(s) if s.id == first && s.state == SessionState::Interrupted)));
+}
+
+/// bot の停止は、ターンが終わって1分たてば、裏の作業が残っていても終える。待つと停止済みに進めないため（#773）。
+#[test]
+fn stop_if_idle_does_not_wait_for_background_work() {
+    let launcher = Launcher::default();
+    let (mut pool, clock) = pool(&launcher, None, Some(900));
+    let id = pool.start(chat("a")).unwrap().id;
+    background(
+        &launcher.process(0),
+        json!([{ "task_id": "b1", "task_type": "local_bash", "description": "dev server" }]),
+    );
+    finish_turn(&mut pool, &id, &launcher.process(0));
+    wait_background(&pool, &id, true);
+    clock.fetch_add(60, Ordering::SeqCst);
+    pool.drain_events();
+    assert_eq!(pool.stop_if_idle(&id, 60), Ok(true));
 }
 
 /// 長い裏の作業が終わった瞬間（CLI が続きのターンを始める前）には止めない。
@@ -810,4 +916,515 @@ fn the_launchers_executor_reads_the_sessions_output() {
     events_until(&mut runtime, state_is(SessionState::Working));
     runtime.close(&started.id).unwrap();
     events_until(&mut runtime, state_is(SessionState::Done));
+}
+
+// ---- #773：停止ポートへの登録は、子を起こす前に席を取り、開始の出来事より前に済む ----
+
+mod stop_registration_first {
+    use super::*;
+    use deck_agent::StopPort;
+
+    fn spec() -> LaunchSpec {
+        let mut spec = LaunchSpec::work(std::env::temp_dir());
+        spec.session_id = Some(SessionId("exec-reg".into()));
+        spec
+    }
+
+    #[test]
+    fn a_closed_fence_or_port_starts_no_child_at_all() {
+        // 再開すればやり直せる「停止中」だけを、ほかの失敗と分けて返す。
+        for (close, fenced) in [
+            (
+                (|port: &StopPort| port.set_fence(true)) as fn(&StopPort),
+                true,
+            ),
+            (|port: &StopPort| port.close(), false),
+        ] {
+            let launcher = Launcher::default();
+            let port = StopPort::new(1);
+            close(&port);
+            let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+            let error = runtime.start(spec()).unwrap_err();
+            assert_eq!(error == AgentError::Fenced, fenced, "{error:?}");
+            assert_eq!(
+                format!("{error:?}").contains("bot_pause_stop_registration_failed"),
+                !fenced,
+                "{error:?}"
+            );
+            // 実行ゼロ：子を起こしていない。席も残っていない。
+            assert!(launcher.processes.lock().unwrap().is_empty());
+            assert!(port.pending().is_empty());
+            assert!(port.registered().is_empty());
+        }
+    }
+
+    #[test]
+    fn the_supervisor_is_registered_before_the_child_runs_and_no_version_probe_runs() {
+        let port = StopPort::new(1);
+        type Seen = Arc<Mutex<Vec<(&'static str, usize, usize)>>>;
+        let seen: Seen = Arc::default();
+        let note = |what: &'static str| {
+            let port = port.clone();
+            let seen = Arc::clone(&seen);
+            Some(Arc::new(move || {
+                seen.lock()
+                    .unwrap()
+                    .push((what, port.pending().len(), port.registered().len()));
+            }) as Arc<dyn Fn() + Send + Sync>)
+        };
+        let launcher = Launcher {
+            during_launch: note("launch"),
+            during_version: note("version"),
+            ..Default::default()
+        };
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        runtime.start(spec()).unwrap();
+        // 子の起動は登録（席は解決済み、監督者は1件）のあとに走る。別プロセスで版を問い合わせる処理は、
+        // 停止の監督下では動かさない（版は CLI の init が知らせる）。
+        assert_eq!(*seen.lock().unwrap(), vec![("launch", 0, 1)]);
+        // 子は、フェンスの再確認のあとに開始を許可された。
+        assert!(*launcher.process(0).released.lock().unwrap());
+        assert!(port.pending().is_empty());
+        assert_eq!(port.registered().len(), 1);
+    }
+
+    #[test]
+    fn the_fence_cannot_change_between_the_final_check_and_the_release() {
+        let port = StopPort::new(1);
+        type Update = Option<(std::thread::JoinHandle<()>, Arc<Mutex<bool>>)>;
+        let update: Arc<Mutex<Update>> = Arc::default();
+        let launcher = Launcher {
+            during_release: Some({
+                let port = port.clone();
+                let update = Arc::clone(&update);
+                Arc::new(move || {
+                    // 開始の許可の最中に、フェンスを閉じる更新（停止）を割り込ませる。
+                    let done = Arc::new(Mutex::new(false));
+                    let handle = std::thread::spawn({
+                        let port = port.clone();
+                        let done = Arc::clone(&done);
+                        move || {
+                            port.set_fence(true);
+                            *done.lock().unwrap() = true;
+                        }
+                    });
+                    std::thread::sleep(Duration::from_millis(150));
+                    // 確認と解放が排他区間にあるので、解放が終わるまで更新は進めない。
+                    assert!(!*done.lock().unwrap(), "解放の最中にフェンスが更新された");
+                    *update.lock().unwrap() = Some((handle, done));
+                })
+            }),
+            ..Default::default()
+        };
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        runtime.start(spec()).unwrap();
+        let (handle, done) = update.lock().unwrap().take().unwrap();
+        handle.join().unwrap();
+        // 解放は閉じる更新より前に完了し、更新はそのあとに反映される。
+        assert!(*launcher.process(0).released.lock().unwrap());
+        assert!(*done.lock().unwrap());
+        assert!(port.is_fenced());
+        // 解放後に閉じたので、実行は登録に残り、停止が止めて回収する。
+        assert_eq!(port.registered().len(), 1);
+    }
+
+    /// 止めておけない起動先は、フェンスが開いていると確かめる区間の中で起こす。起こしている間に届いたフェンスの更新は
+    /// 起こし終えるまで待つので、起こしたものは必ず登録に残り、停止の証拠は出せない。
+    #[test]
+    fn a_launcher_that_cannot_hold_the_child_starts_it_inside_the_open_fence() {
+        let port = StopPort::new(1);
+        let update: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+        let early: Arc<Mutex<bool>> = Arc::default();
+        let launcher = Launcher {
+            cannot_hold: true,
+            during_launch: Some({
+                let (port, update, early) = (port.clone(), update.clone(), early.clone());
+                Arc::new(move || {
+                    let (port, closed) = (port.clone(), Arc::new(Mutex::new(false)));
+                    let done = Arc::clone(&closed);
+                    *update.lock().unwrap() = Some(std::thread::spawn(move || {
+                        port.set_fence(true);
+                        *done.lock().unwrap() = true;
+                    }));
+                    std::thread::sleep(Duration::from_millis(100));
+                    *early.lock().unwrap() = *closed.lock().unwrap();
+                })
+            }),
+            ..Default::default()
+        };
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        runtime.start(spec()).unwrap();
+        update.lock().unwrap().take().unwrap().join().unwrap();
+        assert!(!*early.lock().unwrap(), "起こしている間にフェンスが閉じた");
+        assert!(port.is_fenced());
+        assert_eq!(port.unproven().len(), 1);
+        // 閉じたあとは、何も起こさずに断る。
+        let mut next = spec();
+        next.session_id = Some(SessionId("next".into()));
+        assert_eq!(runtime.start(next), Err(AgentError::Fenced));
+        assert_eq!(launcher.processes.lock().unwrap().len(), 1);
+        assert!(port.pending().is_empty());
+        // 停止ポートのない利用も、これまでどおり起動できる。
+        let plain = Launcher {
+            cannot_hold: true,
+            ..Default::default()
+        };
+        assert!(super::runtime(&plain).start(spec()).is_ok());
+    }
+
+    #[test]
+    fn a_stop_arriving_while_the_child_is_being_launched_waits_and_then_reaps_it() {
+        use deck_agent::{BotStopRequest, StopOp};
+        let port = StopPort::new(1);
+        let outcome: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+        let launcher = Launcher {
+            during_launch: Some({
+                let port = port.clone();
+                let outcome = Arc::clone(&outcome);
+                Arc::new(move || {
+                    let port = port.clone();
+                    let registered = port.registered();
+                    let (reg, _, digest) = registered[0].clone();
+                    // 起動の最中に停止の要求を出す。ゲートのロックは起動が持っているので、起動が済むまで待つ。
+                    let handle = std::thread::spawn(move || {
+                        let _ = port.request(
+                            BotStopRequest {
+                                request_id: "r1".into(),
+                                stop_generation: 1,
+                                execution_id: reg.execution_id,
+                                execution_generation: reg.execution_generation,
+                                service_boot: reg.service_boot,
+                                scope_digest: digest,
+                                op: StopOp::Terminate,
+                            },
+                            Instant::now() + Duration::from_secs(10),
+                        );
+                    });
+                    *outcome.lock().unwrap() = Some(handle);
+                })
+            }),
+            ..Default::default()
+        };
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        runtime.start(spec()).unwrap();
+        outcome.lock().unwrap().take().unwrap().join().unwrap();
+        // 起動が済んでから停止が届き、子は回収された（起動しなかったことにはならない）。
+        assert!(*launcher.process(0).killed.lock().unwrap());
+    }
+
+    /// 止めた子を動かすのに失敗し、同時に停止の要求が来ても、止まらずに終わる。子は実行役を動かさないまま止められ、
+    /// 子孫の消滅まで確かめられない配備では、終わったとは答えずに未確認として残る。
+    #[test]
+    fn a_failed_release_racing_with_a_stop_ends_and_stays_unproven() {
+        use deck_agent::{BotStopRequest, StopOp};
+        let port = StopPort::new(1);
+        let stop: Arc<Mutex<Option<std::thread::JoinHandle<_>>>> = Arc::default();
+        let launcher = Launcher {
+            release_fails: true,
+            during_release: Some({
+                let port = port.clone();
+                let stop = Arc::clone(&stop);
+                Arc::new(move || {
+                    let port = port.clone();
+                    // 開始の許可はフェンスと同じ排他の中なので、登録の照会も停止の要求も、許可の失敗の直後に進む。
+                    *stop.lock().unwrap() = Some(std::thread::spawn(move || {
+                        let (reg, _, scope_digest) = port.known()[0].clone();
+                        port.request(
+                            BotStopRequest {
+                                request_id: "r1".into(),
+                                stop_generation: 1,
+                                execution_id: reg.execution_id,
+                                execution_generation: reg.execution_generation,
+                                service_boot: reg.service_boot,
+                                scope_digest,
+                                op: StopOp::Terminate,
+                            },
+                            Instant::now() + Duration::from_secs(5),
+                        )
+                    }));
+                })
+            }),
+            ..Default::default()
+        };
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        let started = Instant::now();
+        assert!(runtime.start(spec()).is_err());
+        let answer = stop.lock().unwrap().take().unwrap().join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(8));
+        assert!(
+            answer
+                .as_ref()
+                .map_or(true, |evidence| !evidence.proves_no_write()),
+            "{answer:?}"
+        );
+        assert_eq!(port.unproven().len(), 1);
+        let process = launcher.process(0);
+        assert!(*process.killed.lock().unwrap());
+        assert!(!*process.released.lock().unwrap());
+    }
+
+    #[test]
+    fn a_fence_closed_after_registration_starts_no_child() {
+        let port = StopPort::new(1);
+        // 登録の直後にフェンスを閉じる：版の問い合わせより前＝起動の前に確かめて断る。
+        // （起動の前にはフックがないので、起動の前のフェンスは set_fence を先に呼んだ場合と同じ道を通る。）
+        port.set_fence(true);
+        let launcher = Launcher::default();
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        assert!(runtime.start(spec()).is_err());
+        assert!(launcher.processes.lock().unwrap().is_empty());
+        assert!(port.pending().is_empty());
+        assert!(port.registered().is_empty());
+    }
+
+    #[test]
+    fn a_fence_closed_after_the_child_is_held_never_releases_it() {
+        let port = StopPort::new(1);
+        let launcher = Launcher {
+            // 停止状態で起こした直後（ハンドルを持ったあと）にフェンスが閉じる。
+            during_launch: Some({
+                let port = port.clone();
+                Arc::new(move || port.set_fence(true))
+            }),
+            ..Default::default()
+        };
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        let error = runtime.start(spec()).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("bot_pause_stop_registration_failed"),
+            "{error:?}"
+        );
+        let process = launcher.process(0);
+        // 実行役のプログラムは一度も動かされず、止めて回収したうえで登録を外した。
+        assert!(!*process.released.lock().unwrap());
+        assert!(*process.killed.lock().unwrap());
+        // 偽の子はプロセスグループを持たず、子孫の消滅を確かめられない。確かめられないので登録は残す
+        // （実プロセスで確かめられる場合に外れることは stop_real_process の試験にある）。
+        assert_eq!(port.registered().len(), 1);
+        assert!(port.pending().is_empty());
+    }
+
+    fn launched_then_failed(reaped: bool) -> AgentError {
+        AgentError::LaunchedThenFailed {
+            reason: "stdin と stdout を開けない".into(),
+            group: Some(4242),
+            reaped,
+        }
+    }
+
+    #[test]
+    fn a_failure_after_the_child_exists_is_removed_only_once_the_reap_is_confirmed() {
+        // 回収まで確かめられた：登録を外す。
+        let port = StopPort::new(1);
+        let launcher = Launcher {
+            launch_error: Some(launched_then_failed(true)),
+            ..Default::default()
+        };
+        let mut rt = runtime(&launcher).with_stop_port(port.clone());
+        assert!(rt.start(spec()).is_err());
+        assert!(port.registered().is_empty());
+
+        // 確かめられない：登録を残す（「起動しなかった」にはしない）。
+        let port = StopPort::new(1);
+        let launcher = Launcher {
+            launch_error: Some(launched_then_failed(false)),
+            ..Default::default()
+        };
+        let mut rt = runtime(&launcher).with_stop_port(port.clone());
+        assert!(rt.start(spec()).is_err());
+        assert_eq!(port.registered().len(), 1, "回収の確認まで残す");
+        assert!(port.pending().is_empty());
+    }
+
+    #[test]
+    fn only_a_launch_that_never_made_a_child_counts_as_never_launched() {
+        let port = StopPort::new(1);
+        let launcher = Launcher {
+            launch_error: Some(AgentError::Spawn("見つからない".into())),
+            ..Default::default()
+        };
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        assert!(runtime.start(spec()).is_err());
+        assert!(port.registered().is_empty());
+    }
+
+    fn resume_spec() -> LaunchSpec {
+        let mut spec = spec();
+        spec.start = StartFrom::Resume(SessionId("exec-reg".into()));
+        spec
+    }
+
+    fn generations(port: &StopPort) -> Vec<u64> {
+        port.known()
+            .iter()
+            .map(|(r, _, _)| r.execution_generation)
+            .collect()
+    }
+
+    /// 自然に終わったセッション（retire されない）を同じIDで再開する普通の流れは、今までどおり成功する。
+    /// 旧世代の登録は消さず、置き場に残る。
+    #[test]
+    fn an_ordinary_resume_after_a_natural_exit_succeeds_and_keeps_the_prior_generation() {
+        let launcher = Launcher::default();
+        let port = StopPort::new(1);
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        runtime.start(spec()).unwrap();
+        launcher.process(0).die(Some(0));
+        events_until(&mut runtime, state_is(SessionState::Done));
+        // 直接の子は回収済みだが、停止ポートの登録は外れていない。
+        assert_eq!(port.registered().len(), 1);
+        runtime.start(resume_spec()).unwrap();
+        assert_eq!(launcher.processes.lock().unwrap().len(), 2);
+        assert_eq!(port.registered().len(), 1);
+        assert_eq!(generations(&port), vec![1, 2]);
+        assert!(port.live_generation("exec-reg", 1).is_some());
+    }
+
+    /// 自然終了のあとの再開で、新世代が起動前に失敗（NeverStarted で登録解除）しても、旧世代が照会対象に残る。
+    #[test]
+    fn a_resume_that_fails_before_launch_keeps_the_naturally_ended_generation() {
+        use deck_agent::{BotStopRequest, StopOp};
+        let port = StopPort::new(1);
+        let first = Launcher::default();
+        let mut one = runtime(&first).with_stop_port(port.clone());
+        one.start(spec()).unwrap();
+        first.process(0).die(Some(0));
+        events_until(&mut one, state_is(SessionState::Done));
+        // 同じ停止ポートで、子を一度も起こせない起動先から再開する。
+        let second = Launcher {
+            launch_error: Some(AgentError::Spawn("見つからない".into())),
+            ..Default::default()
+        };
+        let mut two = runtime(&second).with_stop_port(port.clone());
+        assert!(two.start(resume_spec()).is_err());
+        assert!(port.registered().is_empty());
+        assert_eq!(generations(&port), vec![1, 2]);
+        assert_eq!(port.unverified_executions(), vec!["exec-reg".to_string()]);
+        let (old, role, digest) = port.live_generation("exec-reg", 1).unwrap();
+        assert_eq!(role, "work");
+        let evidence = port
+            .request(
+                BotStopRequest {
+                    request_id: "r1".into(),
+                    stop_generation: 1,
+                    execution_id: old.execution_id,
+                    execution_generation: old.execution_generation,
+                    service_boot: old.service_boot,
+                    scope_digest: digest,
+                    op: StopOp::CapabilityCheck,
+                },
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        assert!(!evidence.proves_no_write(), "{evidence:?}");
+    }
+
+    /// 子を起こしたあとの失敗で回収を確かめられなかった登録は、同じIDの再試行でも旧世代として残る。
+    #[test]
+    fn a_retry_after_an_unreaped_launch_failure_keeps_the_earlier_generation() {
+        let port = StopPort::new(1);
+        let launcher = Launcher {
+            launch_error: Some(launched_then_failed(false)),
+            ..Default::default()
+        };
+        let mut rt = runtime(&launcher).with_stop_port(port.clone());
+        assert!(rt.start(spec()).is_err());
+        assert!(rt.start(spec()).is_err());
+        // 世代1は旧世代の置き場、世代2は現行の登録。どちらも未確認のまま残る。
+        assert_eq!(generations(&port), vec![1, 2]);
+        assert_eq!(port.registered().len(), 1);
+        assert!(port.live_generation("exec-reg", 1).is_some());
+        assert!(port.live_generation("exec-reg", 2).is_some());
+    }
+
+    /// close で回収の証明が取れなかった（登録が残った）あとの再開でも、旧世代が残る。
+    #[test]
+    fn a_resume_after_a_close_without_reap_proof_keeps_the_prior_generation() {
+        let launcher = Launcher::default();
+        let port = StopPort::new(1);
+        let mut runtime = runtime(&launcher).with_stop_port(port.clone());
+        let started = runtime.start(spec()).unwrap();
+        runtime.close(&started.id).unwrap();
+        // 偽の子はプロセスグループを持たず、子孫の消滅を確かめられない。登録は残る。
+        assert_eq!(port.registered().len(), 1);
+        runtime.start(resume_spec()).unwrap();
+        assert_eq!(generations(&port), vec![1, 2]);
+        assert!(port.live_generation("exec-reg", 1).is_some());
+    }
+
+    fn fenced_pool(
+        launcher: &Launcher,
+        port: &StopPort,
+        max_live_processes: Option<u32>,
+        idle_stop_secs: Option<u32>,
+    ) -> (Pool, Arc<AtomicI64>) {
+        let clock = Arc::new(AtomicI64::new(1_000_000));
+        let time = Arc::clone(&clock);
+        let limits = PoolLimits {
+            max_live_processes,
+            idle_stop_secs,
+        };
+        let runtime = runtime(launcher).with_stop_port(port.clone());
+        let pool = ProcessPool::new(runtime, limits, HostId("host".into()))
+            .with_clock(move || Timestamp::from_unix_secs(time.load(Ordering::SeqCst)).unwrap());
+        (pool, clock)
+    }
+
+    /// 停止中は、待機中のプロセスで枠が埋まっていて待ちが複数あっても、1つも止めず、1つも起こさない。新しい
+    /// 起動も断る。再開したあとに、待っていた順に起きる。
+    #[test]
+    fn a_closed_fence_neither_makes_room_nor_runs_the_queue() {
+        let launcher = Launcher::default();
+        let port = StopPort::new(1);
+        let (mut pool, _clock) = fenced_pool(&launcher, &port, Some(1), None);
+        let idle = pool.start(chat("手動")).unwrap().id;
+        let second = pool.start(chat("二つ目")).unwrap().id;
+        let third = pool.start(chat("三つ目")).unwrap().id;
+        port.set_fence(true);
+        finish_turn(&mut pool, &idle, &launcher.process(0));
+        let events = pool.drain_events();
+        assert!(
+            !events.iter().any(state_is(SessionState::Failed)),
+            "{events:?}"
+        );
+        assert_eq!(pool.start(chat("四つ目")), Err(AgentError::Fenced));
+        assert_eq!(launcher.processes.lock().unwrap().len(), 1);
+        assert!(!*launcher.process(0).killed.lock().unwrap());
+        assert!(launcher.process(0).exit.lock().unwrap().is_none());
+        assert!(pool.parked_sessions().is_empty());
+        let mut live = pool.live_sessions();
+        live.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut expected = vec![idle.clone(), second.clone(), third];
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(live, expected);
+
+        // 再開したあとの回で、先に待っていたものから起きる。
+        port.set_fence(false);
+        pool.drain_events();
+        assert_eq!(pool.parked_sessions(), [idle]);
+        assert_eq!(launcher.processes.lock().unwrap().len(), 2);
+        assert_eq!(written(&launcher.process(1)), ["二つ目"]);
+    }
+
+    /// 止めてあるセッションへの発言も、停止中は起こさずに断る。順番待ちにも入れない。
+    #[test]
+    fn sending_to_a_stopped_session_while_fenced_is_refused_without_stopping_others() {
+        let launcher = Launcher::default();
+        let port = StopPort::new(1);
+        let (mut pool, clock) = fenced_pool(&launcher, &port, Some(1), Some(60));
+        let id = pool.start(chat("一つ目")).unwrap().id;
+        finish_turn(&mut pool, &id, &launcher.process(0));
+        clock.fetch_add(60, Ordering::SeqCst);
+        pool.drain_events();
+        assert_eq!(pool.parked_sessions(), std::slice::from_ref(&id));
+        let other = pool.start(chat("別の会話")).unwrap().id;
+        port.set_fence(true);
+        finish_turn(&mut pool, &other, &launcher.process(1));
+        assert_eq!(pool.send(&id, "続き"), Err(AgentError::Fenced));
+        assert_eq!(pool.parked_sessions(), std::slice::from_ref(&id));
+        assert_eq!(pool.live_sessions(), std::slice::from_ref(&other));
+        port.set_fence(false);
+        pool.send(&id, "続き").unwrap();
+        assert_eq!(written(&launcher.process(2)), ["続き"]);
+    }
 }

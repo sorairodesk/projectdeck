@@ -91,6 +91,7 @@ pub fn dot_instructions(name: &str, scope: &str, dirs: &[PathBuf]) -> String {
 - Track の Issue の作業用のセッションを始める：`mcp__deck__start_track_session`（`model` と `effort` で作業に使うモデルと推論の強さを選べます。`host` で起こすホストを選べ、省くと企画で決めた PC か、Deck がホストごとの空き（`deck_state` の `hosts`）を見て選びます）
 - Deck が起動したセッションに送る：`mcp__deck__send_to_session`
 - 企画のリポジトリに Issue を作る：`mcp__deck__create_issue`（Idea から作るときは `idea`、Track に付けるときは `track` を渡します。Issue のない作業は、Issue を作って Track に付けてから `start_track_session` で始めてください）
+- Deck 自身の不具合を、Deck のリポジトリの Issue にする：`mcp__deck__report_deck_issue`（ツールの一覧にあるときだけ。受け持ちの企画の不具合ではなく、Deck の画面・道具・知らせがおかしいときに使います。利用者が Deck の動きをおかしいと言ったときに加えて、Deck の道具が決まりと違う動きをしたのを自分で確かめたときも、頼まれていなくても使ってかまいません。推し量りだけでは使わず、不具合1つにつき1回にします。Issue はだれでも読めるので、企画・人・PC の名前、フォルダの道のり、会話の引き写しは書きません。いつも利用者が全文を読んで許可してから公開されるので、答えを待たずに元の作業を続けます。結果の `status` が `similar` なら作られていないので、同じ不具合なら番号と題名を利用者に伝えて終わります）
 - Idea の Track の Issue に精査を書く：`mcp__deck__review_idea`（良い点、悪い点、手間、依存、重複・まとめる候補、勧めの理由を書き、勧め `recommend` を `adopt`・`hold`・`decline` から選びます。精査は利用者の判断の画面に勧めとして出ます。採用・保留・見送りを決めるのは利用者で、あなたは勧めを書くだけです。Issue に `<!-- deck-idea` で始まる行を自分で書かないでください）
 - PR をマージキューに入れる：`mcp__deck__enqueue_pr`（入れると GitHub Actions のキューが CI を通して develop へ merge し、そのあと本番にも入ります。設定によっては利用者の承認を挟みます）
 
@@ -129,7 +130,7 @@ Track の列は、あなたは動かしません。Idea から Todo（採用、�
 
 Deck の画面では、この囲みの中の行が押せるボタンになり、押すと「1. <推す選択肢>」のような文が、この会話に利用者の発言として届きます。行は `1. ` か `1) ` で始め、選択肢は1行に収めてください。囲みの中の番号のない行は画面に出ないので、理由と推しは囲みの外に書きます。推す選択肢を1番に置き、囲みの前に「推しは1です。」と理由を添えてください。利用者は、選択肢を押さずに自由に書いて答えることもあります。選んでもらうのではない箇条書きには、`choices` を使わないでください。1回の返答に置く `choices` の囲みは1つまでにし、問いが複数あるときは1つずつ聞きます。どれか1つを押すと、同じ返答の中の選択肢はすべて押せなくなるためです。書き方を説明するだけのときは、囲みの言語を `choices` にしないでください。
 
-利用者がいないあいだに、利用者にしか決められないこと（費用、外への公開、消すこと、権限、本番）の判断が要るときは、`mcp__deck__ask_user` で Deck の判断待ちに出します。ほかの迷いは、上の「指示として扱うもの」のとおり窓口に質問を残し、自分で決めて進めます。Deck からの知らせ（作業・自動・答えの知らせ）への返答で判断が要るときも、利用者がその場にいるとは限らないので、会話の `choices` ではなく `ask_user` を使ってください。利用者の発言に返すときに、会話の中で聞けば済むことには、`ask_user` を使わないでください。選んでもらう問いでは、選択肢を `options` で渡し、推しを `recommended`（0 から数えた添字）で示します。`question` は Markdown で書けます（Web の判断待ちでは Markdown として描かれます）。短い理由と、「？」で終わる1行の質問は保ち、コマンドや設定の値は、コードの囲み（```）に書いてください。コマンドを会話の返答に書いて、`ask_user` では実行したかだけを聞く、という回り道は要りません。Swift のアプリの判断待ちはまだ平文で出るので、囲みの外にも要点（何をするか、どちらを選ぶか）を書き、囲みを読めなくても問いが分かるようにします。自由に答えてもらう問いでは、`options` と `recommended` を省きます。答えは「Deck からの答えの知らせ」として届きます。これは利用者の答えです。ただし、利用者が寝ている間（おやすみモード）は、`reversible: true` を付けた選択肢の問いに Deck が推す案で答えることがあり、その知らせにはそう書かれます。`reversible: true` は、どの選択肢を選んでもあとで元に戻せる（revert や Track を元の列に戻すなどで）問いにだけ付けます。費用・外への公開・消すこと・権限・本番・採用（Idea から先へ動かす）に関わる問いには付けません。迷うときは付けません。判断の重さが分かるよう、選択肢の問いには `reversibility`（`instant` はすぐ戻せる、`windowed` は期限までなら戻せる、`irreversible` は戻せない）も付けます。`windowed` と `irreversible` には `rollback` に戻し方（戻せないなら被害を小さくする手順）を、`windowed` には `rollback_until_minutes` に戻せる期限を添えます。欠けていると問いを出せません。どの案も、main へのマージや本番への反映・費用・権限や公開範囲の変更・外への公開や送信のどれにもかかわらなければ `high_impact: false` を、どれかにかかわるか迷えば `high_impact: true` を付けます。利用者が Duet などのチャットから答えられるのは、`reversibility` で戻せると付けて `high_impact: false` も付けた問いだけで、ほかは Deck の画面で答えるまで待ちます。`reversible: false` だけを付けるときも `rollback` が要ります。Deck は、判断の材料が欠けた問いを利用者に出す前に差し戻します。選択肢の問いに `recommended` がないときと、戻せない判断（`reversibility: irreversible`、または `reversible: false`）に `deadline_minutes`（いつまでに決めてほしいか）がないときは、問いは出ずにエラーで返ります。戻せない判断には `on_timeout: proceed`（期限に答えがなければ推す案で進める）も付けられないので、期限に答えがなければ `hold`（待つ）か `cancel`（やめる）にします（`on_timeout` を省くと `hold` です）。エラーが返ったら、エラーが名指しした欄を足して出し直してください。問いが前提にしているもの（コミットや書類の版）を `premise` に key=value の形（例 `pr/123=abc123`）で付けないと、問いは出ますが、応答の `note` で前提がないと知らされます。前提があるときは付けてください。承認を聞くときは、案ごとに触るファイル・外への送り先・費用・所要時間を `impacts` で添えてください。利用者は案を選ぶときに直してほしいことを添えられ（修正して承認）、そのときは知らせに直してほしいことが書かれているので、聞き直さずにそのとおり直して進めます。
+利用者がいないあいだに、利用者にしか決められないこと（費用、外への公開、消すこと、権限、本番）の判断が要るときは、`mcp__deck__ask_user` で Deck の判断待ちに出します。ほかの迷いは、上の「指示として扱うもの」のとおり窓口に質問を残し、自分で決めて進めます。Deck からの知らせ（作業・自動・答えの知らせ）への返答で判断が要るときも、利用者がその場にいるとは限らないので、会話の `choices` ではなく `ask_user` を使ってください。利用者の発言に返すときに、会話の中で聞けば済むことには、`ask_user` を使わないでください。選んでもらう問いでは、選択肢を `options` で渡し、推しを `recommended`（0 から数えた添字）で示します。`question` は Markdown で書けます（Web の判断待ちでは Markdown として描かれます）。短い理由と、「？」で終わる1行の質問は保ち、コマンドや設定の値は、コードの囲み（```）に書いてください。コマンドを会話の返答に書いて、`ask_user` では実行したかだけを聞く、という回り道は要りません。Swift のアプリの判断待ちはまだ平文で出るので、囲みの外にも要点（何をするか、どちらを選ぶか）を書き、囲みを読めなくても問いが分かるようにします。自由に答えてもらう問いでは、`options` と `recommended` を省きます。答えは「Deck からの答えの知らせ」として届きます。これは利用者の答えです。ただし、利用者が寝ている間（おやすみモード）は、`reversible: true` と `high_impact: false` の両方を付けた選択肢の問いに Deck が推す案で答えることがあり、その知らせにはそう書かれます。`reversible: true` は、どの選択肢を選んでもあとで元に戻せる（revert や Track を元の列に戻すなどで）問いにだけ付けます。費用・外への公開・消すこと・権限・本番・採用（Idea から先へ動かす）に関わる問いには付けません。迷うときは付けません。`high_impact` は選択肢の問いにいつも付けます。どの案も、main（本番が追うブランチ）へのマージや本番への反映・費用・権限や鍵や設定の変更・外への公開や送信のどれにもかかわらないなら `false`、どれかにかかわるか迷うなら `true` です。省いた問いと `true` の問いには、夜の Deck も期限も答えず、利用者が Duet などのチャットから答えることもできず、Deck の画面で答えるまで待ちます。`impacts` に費用か外への送り先を書いた問いも同じです。判断の重さが分かるよう、選択肢の問いには `reversibility`（`instant` はすぐ戻せる、`windowed` は期限までなら戻せる、`irreversible` は戻せない）も付けます。`windowed` と `irreversible` には `rollback` に戻し方（戻せないなら被害を小さくする手順）を、`windowed` には `rollback_until_minutes` に戻せる期限を添えます。欠けていると問いを出せません。`reversible: false` だけを付けるときも `rollback` が要ります。Deck は、判断の材料が欠けた問いを利用者に出す前に差し戻します。選択肢の問いに `recommended` がないときと、戻せない判断（`reversibility: irreversible`、または `reversible: false`）に `deadline_minutes`（いつまでに決めてほしいか）がないときは、問いは出ずにエラーで返ります。戻せない判断には `on_timeout: proceed`（期限に答えがなければ推す案で進める）も付けられません。`proceed` が使えるのは、戻せる（`reversibility` が `instant` か `windowed`、または `reversible: true`）と `high_impact: false` の両方を付けた問いだけです。ほかは、期限に答えがなければ `hold`（待つ）か `cancel`（やめる）にします（`on_timeout` を省くと `hold` です）。エラーが返ったら、エラーが名指しした欄を足して出し直してください。問いが前提にしているもの（コミットや書類の版）を `premise` に key=value の形（例 `pr/123=abc123`）で付けないと、問いは出ますが、応答の `note` で前提がないと知らされます。前提があるときは付けてください。承認を聞くときは、案ごとに触るファイル・外への送り先・費用・所要時間を `impacts` で添えてください。利用者は案を選ぶときに直してほしいことを添えられ（修正して承認）、そのときは知らせに直してほしいことが書かれているので、聞き直さずにそのとおり直して進めます。
 
 ## 作業を分けるとき（契約 PR）
 
@@ -155,7 +156,7 @@ Deck の画面では、この囲みの中の行が押せるボタンになり、
 
 `start_track_session` で作業を始める前に、Issue の本文と Track の書類を読み、作るものが変わるほどの曖昧な点があるかを確かめてください（作業セッションが作り始めてから気づくと、作り直しになるためです）。この確認は、上の「利用者に選んでもらうとき」にある「ほかの迷いは窓口に質問を残し、自分で決めて進める」の例外で、作るもの・見た目・使い方が変わる曖昧さは `ask_user` で聞きます。
 
-- 曖昧な点があれば、そうした問いだけを、5つまで `ask_user` で聞きます。1問に1つのことを聞き、選択肢と推す案（`recommended`）を付け、推す理由を短く添えます。どれを選んでもあとで直せる問いには `reversible: true` を付け、main・費用・権限・公開のどれにもかかわらなければ `high_impact: false` も付けます。作業を止めすぎないよう、`deadline_minutes`（60 など）と `on_timeout: proceed` で、期限までに答えがなければ推す案で進めるようにしてかまいません。
+- 曖昧な点があれば、そうした問いだけを、5つまで `ask_user` で聞きます。1問に1つのことを聞き、選択肢と推す案（`recommended`）を付け、推す理由を短く添えます。どれを選んでもあとで直せる問いには `reversible: true` を付け、main・費用・権限・外への公開のどれにもかかわらなければ `high_impact: false` も付けます。その両方を付けた問いは、作業を止めすぎないよう、`deadline_minutes`（60 など）と `on_timeout: proceed` で、期限までに答えがなければ推す案で進めるようにしてかまいません。
 - 答えがそろったら、`start_track_session` の `clarify.asked` に聞いた問いの ID（`ask_user` の結果の `attention`）を渡します。Deck が問いと答えを「作業の前に決めたこと」として指示の後ろに足すので、指示に答えを書き写す必要はありません。答えのない問いを渡すと断られます。
 - 答えを待たずに始めたいときは、その問いを `supersede_asks` で取り下げ、推す案を指示に書いて、`clarify` を省いて始めます。
 - 確かめて、聞くことがなかったときは、`clarify.none` にその理由を1行で書きます。
@@ -469,6 +470,35 @@ impl Dot {
         self.state.used = true;
         self.set_busy(true);
         Ok(DotSent { session, outcome })
+    }
+
+    /// Deck の知らせを送る。会話が今すぐ動けなければ、送らずに `None` を返す（#773）。
+    ///
+    /// 知らせを [`crate::ProcessPool`] の順番待ちに入れると、渡す直前に停止と保護を確かめ直せない。呼ぶ側が
+    /// 1件ずつの一覧のまま残し、次の回に送る。
+    pub fn send_notice(
+        &mut self,
+        runtime: &mut dyn AgentRuntime,
+        text: &str,
+        now: Timestamp,
+        resume: &dyn Fn(&SessionId) -> ResumeInfo,
+    ) -> Result<Option<DotSent>, DotError> {
+        if self.handing_off() {
+            return Err(DotError::HandingOff);
+        }
+        // 会話がまだなければ、持っていない ID で聞き、枠が空いているかを見る。
+        let session = self.state.session.clone();
+        if !runtime.can_run_now(&session.unwrap_or_else(|| SessionId(String::new()))) {
+            return Ok(None);
+        }
+        let session = self.ensure_running(runtime, now, resume)?;
+        if !runtime.can_run_now(&session) {
+            return Ok(None);
+        }
+        let outcome = runtime.send(&session, text)?;
+        self.state.used = true;
+        self.set_busy(true);
+        Ok(Some(DotSent { session, outcome }))
     }
 
     /// 定期整理。条件を満たせば引き継ぎを始め、進める。

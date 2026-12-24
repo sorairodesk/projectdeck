@@ -133,7 +133,7 @@ pub fn Root(shared: Shared) -> impl IntoView {
 }
 
 /// 会話の右の欄に開かれた画面か（`?embed=quote`）。欄の中では、ふだんの UI pick は出さない。
-fn embedded_frame() -> bool {
+pub(super) fn embedded_frame() -> bool {
     web_sys::window()
         .and_then(|w| w.location().search().ok())
         .is_some_and(|search| deck_pick::quote::is_embedded(&search))

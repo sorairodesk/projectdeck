@@ -14,6 +14,7 @@ use deck_api::{
 use crate::cards::column_label;
 use crate::claude_usage::{month_day, usd};
 use crate::cost_ledger::share;
+use crate::sort::SmallSort;
 
 /// 問い合わせのパス。企画を省くと全部の企画。
 pub fn api_path(project: Option<&ProjectId>, days: u32) -> String {
@@ -109,7 +110,7 @@ pub fn weekly_ledger(ledger: &CostLedger, project: Option<&ProjectId>) -> Weekly
         .filter(|row| row.tally.turns > 0)
         .filter(|row| project.is_none_or(|p| row.project.as_ref() == Some(p)))
         .collect();
-    tracks.sort_by_key(|row| std::cmp::Reverse(row.tally.cost_micro_usd));
+    tracks.small_sort_by_key(|row| std::cmp::Reverse(row.tally.cost_micro_usd));
     let more = tracks.len().saturating_sub(COST_TRACKS_SHOWN);
     let tracks = tracks
         .into_iter()
@@ -347,7 +348,7 @@ pub fn time_use_section(review: &WeeklyReview) -> Option<WeeklyTimeUseSection> {
         return None;
     }
     let mut rows: Vec<&WeeklyTimeUse> = review.time_use.iter().collect();
-    rows.sort_by(|a, b| {
+    rows.small_sort_by(|a, b| {
         waited_secs(b)
             .cmp(&waited_secs(a))
             .then_with(|| column_secs(b).cmp(&column_secs(a)))
@@ -462,12 +463,12 @@ pub struct DecisionTimeLine {
     pub answered_at: Timestamp,
 }
 
-/// 時間の使い方の応答から節を作る。見た記録のない判断待ちは、時間の行には入れず件数だけを出す。
-/// サービスは権限の確認や、答えずに取り下げたものも数えるので、「決めた判断」の数とは合わない。
+/// 時間の使い方の応答から節を作る。見た記録のない判断は、時間の行には入れず件数だけを出す。数えるのは
+/// 「決めた判断」のうち利用者が答えたもの（権限の確認と、Deck が閉じたものは入らない、#819）。
 pub fn decision_time_section(report: &TimeUseReport) -> DecisionTimeSection {
     let unknown = report.decisions_unknown;
     let mut rows: Vec<&DecisionTime> = report.decisions.iter().collect();
-    rows.sort_by(|a, b| {
+    rows.small_sort_by(|a, b| {
         b.human_secs
             .cmp(&a.human_secs)
             .then_with(|| b.answered_at.cmp(&a.answered_at))
@@ -475,19 +476,19 @@ pub fn decision_time_section(report: &TimeUseReport) -> DecisionTimeSection {
     });
     let known = rows.len();
     let summary = match (known, unknown) {
-        // 前の版のサービスはどちらも送らないので、「閉じた判断待ちがない」とは言い切らない。
-        (0, 0) => "この期間に数えた判断待ちはありません。".to_owned(),
+        // 前の版のサービスはどちらも送らないので、「答えた判断がない」とは言い切らない。
+        (0, 0) => "この期間に数えた判断はありません。".to_owned(),
         (0, unknown) => {
-            format!("閉じた判断待ち {unknown} 件は、どれも見た記録がないので、時間は分かりません。")
+            format!("答えた判断 {unknown} 件は、どれも見た記録がないので、時間は分かりません。")
         }
         (known, unknown) => {
-            let mut text = format!("時間の分かる判断待ち {known} 件");
+            let mut text = format!("時間の分かる判断 {known} 件");
             if known >= FEW {
                 text.push_str(&format!("（中央値 {}）", time_span(median_secs(&rows))));
             }
             if unknown > 0 {
                 text.push_str(&format!(
-                    "・見た記録がなく、時間の分からない判断待ち {unknown} 件"
+                    "・見た記録がなく、時間の分からない判断 {unknown} 件"
                 ));
             }
             text
@@ -1133,7 +1134,7 @@ mod tests {
     #[test]
     fn decision_times_without_any_data_say_so() {
         let section = decision_time_section(&time_report(&[], 0));
-        assert_eq!(section.summary, "この期間に数えた判断待ちはありません。");
+        assert_eq!(section.summary, "この期間に数えた判断はありません。");
         assert!(section.shown.is_empty() && section.folded.is_empty());
         // 前の版のサービスは decisions も decisions_unknown も送らない
         let old: TimeUseReport = serde_json::from_value(serde_json::json!({
@@ -1149,14 +1150,14 @@ mod tests {
         let section = decision_time_section(&time_report(&[], 4));
         assert_eq!(
             section.summary,
-            "閉じた判断待ち 4 件は、どれも見た記録がないので、時間は分かりません。"
+            "答えた判断 4 件は、どれも見た記録がないので、時間は分かりません。"
         );
         assert!(section.shown.is_empty());
         // 一部だけ分かる。少ないので中央値は出さず、長い順に1件ずつ並べる
         let section = decision_time_section(&time_report(&[600, 6_000], 3));
         assert_eq!(
             section.summary,
-            "時間の分かる判断待ち 2 件・見た記録がなく、時間の分からない判断待ち 3 件"
+            "時間の分かる判断 2 件・見た記録がなく、時間の分からない判断 3 件"
         );
         let shown: Vec<(&str, &str)> = section
             .shown
@@ -1169,16 +1170,16 @@ mod tests {
     #[test]
     fn many_decision_times_get_a_median_and_fold() {
         let section = decision_time_section(&time_report(&[60, 120, 180, 240, 86_400], 0));
-        assert_eq!(section.summary, "時間の分かる判断待ち 5 件（中央値 3分）");
+        assert_eq!(section.summary, "時間の分かる判断 5 件（中央値 3分）");
         assert!(section.folded.is_empty());
         // 1件でも少なければ中央値は出さない
         let section = decision_time_section(&time_report(&[60, 120, 180, 240], 0));
-        assert_eq!(section.summary, "時間の分かる判断待ち 4 件");
+        assert_eq!(section.summary, "時間の分かる判断 4 件");
         // 偶数なら真ん中の2つの平均
         let section = decision_time_section(&time_report(&[60, 120, 180, 300, 600, 900], 1));
         assert_eq!(
             section.summary,
-            "時間の分かる判断待ち 6 件（中央値 4分）・見た記録がなく、時間の分からない判断待ち 1 件"
+            "時間の分かる判断 6 件（中央値 4分）・見た記録がなく、時間の分からない判断 1 件"
         );
         assert_eq!(section.shown.len(), DECISION_TIMES_SHOWN);
         assert_eq!(section.folded.len(), 1);

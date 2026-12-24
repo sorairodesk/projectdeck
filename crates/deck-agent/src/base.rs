@@ -2,8 +2,34 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
-use deck_api::{DeckEvent, Effort, HostId, SendOutcome, SessionId, SessionRole, UsageTotal};
+use deck_api::{
+    DeckEvent, Effort, HostId, Rev, SendOutcome, SessionId, SessionRole, TimelineEntry,
+    TimelineKind, Timestamp, UsageTotal,
+};
+
+/// 順番待ちから渡した発言が届いたか分からない（[`AgentError::DeliveryUnknown`]）ことを、利用者に知らせる
+/// 出来事（全体の流れの1行、#773）。送り直すと同じ発言が2回届き得るので、順番待ちからは消し、送り直すかは
+/// 利用者が決める。`head` は発言の頭（伏字にしたもの）。
+pub fn unconfirmed_delivery(
+    session: Option<&SessionId>,
+    head: Option<&str>,
+    at: Timestamp,
+) -> DeckEvent {
+    let said = head.map_or(String::new(), |head| format!("「{head}」"));
+    DeckEvent::TimelineAppended(TimelineEntry {
+        rev: Rev(0),
+        at,
+        kind: TimelineKind::MessageSummary,
+        summary: format!(
+            "順番待ちの発言{said}が届いたか分からない。二重に届くのを避けるため、送り直していない\
+             （会話に出ていなければ、もう1度送る）"
+        ),
+        work: None,
+        session: session.cloned(),
+    })
+}
 
 /// どこからセッションを始めるか。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +67,13 @@ impl fmt::Debug for ImageInput {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchSpec {
     pub role: SessionRole,
+    /// 起動元（#773）。既定は `Bot` で、利用者が画面・API から直接始める入口だけが `Manual` を入れる。
+    pub started_by: crate::StartedBy,
+    /// bot が仕事を送った実行として起こす（#773）。起動元とは別で、手動で始めたセッションにも付く。
+    pub bot_work: bool,
+    /// bot が始めた実行の対象のリポジトリ。枠の順番待ちから起こすときに、保護中でないかを確かめるのに使う
+    /// （[`crate::StartPermit`]）。リポジトリに属さないものは `None`。
+    pub bot_repos: Vec<deck_api::RepoRef>,
     /// 作業フォルダ。作業用はその Issue の worktree。
     pub cwd: PathBuf,
     pub start: StartFrom,
@@ -107,6 +140,9 @@ pub struct LaunchSpec {
     /// （[`crate::CLAUDE_TOKEN_VARS`]）を外す。サービスの PC でも別の端末でも渡す（フォルダの道のりは、
     /// 呼ぶ側がその端末のものを入れる）。
     pub claude_account: Option<crate::ClaudeAccount>,
+    /// 戻せる操作を聞かずに進める決まり（#810）。作業用のセッションで、サービスの PC で動くときだけ使う。
+    /// `None` なら今までどおり（`permission_mode`・`allowed_tools`・`risk_policy` で決まる）。
+    pub autonomy: Option<crate::WorkAutonomy>,
 }
 
 /// セッションを動かす別の端末。[`crate::ProcessCliLauncher`] は
@@ -230,6 +266,22 @@ pub enum AgentError {
     ReviewSkipped(String),
     /// 修正して許可した入力を受けられない（断る段階か、見せた入力より上の段階）。権限の確認は開いたまま。
     EditRefused(String),
+    /// 子を起こしたあとに、入出力の準備などが失敗した。子は存在した（あるいはまだいるかもしれない）ので、
+    /// 「起動しなかった」とは扱わない。`group` は子が頭のプロセスグループ、`reaped` は止めて回収し、子孫まで
+    /// いなくなったと確かめられたか（確かめられないなら登録を外さない。#773）。
+    LaunchedThenFailed {
+        reason: String,
+        group: Option<u32>,
+        reaped: bool,
+    },
+    /// bot の一時停止のフェンスが閉じている（#773）。実行役は動かしていない（起こした子は回収を確かめた）。
+    /// 再開したあとなら、同じ起動をやり直せる。
+    Fenced,
+    /// 標準入力への書き込みが時間の上限（[`crate::WRITE_LIMIT`]）を過ぎた。遅れて届くことがあるので、同じ発言を
+    /// 自動では送り直さない（#773）。
+    DeliveryUnknown,
+    /// 前の書き込みが届いたか分からないままなので、書かなかった。この発言は届いていない（#773）。
+    InputStuck,
 }
 
 impl fmt::Display for AgentError {
@@ -248,6 +300,18 @@ impl fmt::Display for AgentError {
             | AgentError::Review(reason)
             | AgentError::EditRefused(reason) => f.write_str(reason),
             AgentError::ReviewSkipped(reason) => write!(f, "レビューを飛ばした（{reason}）"),
+            AgentError::LaunchedThenFailed { reason, .. } => {
+                write!(f, "claude を起こしたあとの準備に失敗した: {reason}")
+            }
+            AgentError::Fenced => {
+                f.write_str("bot_pause_fenced: bot の一時停止中なので、実行を起こさない")
+            }
+            AgentError::DeliveryUnknown => f.write_str(
+                "claude が入力を読まないまま時間の上限を過ぎた。届いたかは分からない（送り直していない）",
+            ),
+            AgentError::InputStuck => f.write_str(
+                "前の入力が claude に届いたか分からないままなので、送らなかった。続けるなら、このセッションを止める",
+            ),
         }
     }
 }
@@ -273,6 +337,40 @@ pub trait AgentRuntime: Send {
         text: &str,
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError>;
+    /// [`AgentRuntime::send_with_images`] を、標準入力への書き込みを待つ上限を決めて行う（続けて渡す発言を合計で
+    /// 抑えるため、#773）。上限を持たない実装は、同じに送る。
+    fn send_within(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+        _limit: Duration,
+    ) -> Result<SendOutcome, AgentError> {
+        self.send_with_images(session, text, images)
+    }
+    /// 前の書き込みが届いたか分からないまま（[`AgentError::DeliveryUnknown`]）の実行か。その実行には書かず、待機に
+    /// よる終了の対象にもしない（#773）。あとから出来事が届いても戻らない。
+    fn write_unknown(&self, _session: &SessionId) -> bool {
+        false
+    }
+    /// セッションの実行に「bot の仕事を受けた」と記録する（#773）。bot の文を渡す直前に呼ぶ。停止の確認対象に
+    /// 入り、その世代の実行が終わったと確かめるまで消えない。プロセスが止まっていれば、次に起こす実行に付く。
+    /// 停止ポートにつながない実装は何もしない。
+    fn mark_bot_work(&mut self, _session: &SessionId) -> Result<(), AgentError> {
+        Ok(())
+    }
+    /// 待機中で、最後の動きから `min_idle_secs` たっていれば、プロセスだけを終わらせる（#773）。終わらせたら
+    /// `true`。セッションは残り、次の送信で続きから起きる。処理中・確認待ち・答え待ち・届いたか分からない
+    /// 書き込みのある実行は終わらせない。結果は停止の証拠にしない（証拠は停止ポートから取る）。
+    fn stop_if_idle(
+        &mut self,
+        _session: &SessionId,
+        _min_idle_secs: u32,
+    ) -> Result<bool, AgentError> {
+        Ok(false)
+    }
+    /// 順番待ちから bot の実行を起こしてよいかを聞く先を決める（#773）。順番待ちを持たない実装は何もしない。
+    fn set_start_permit(&mut self, _permit: std::sync::Arc<dyn crate::StartPermit>) {}
     fn answer_permission(
         &mut self,
         session: &SessionId,
@@ -315,7 +413,13 @@ pub trait AgentRuntime: Send {
     /// セッションを動かす実行役の名前（[`crate::Executor::name`]）。起動の記録に残す。包む runtime は
     /// 中のものに任せる（既定を持たせないのは、包むときに任せ忘れて別の名前を残さないため）。
     fn executor_name(&self) -> &'static str;
-    /// このセッションに送ると、順番を待たずに処理が始まる。
+    /// bot の一時停止のフェンスが閉じていて、新しい実行を起こせない（#773）。包む runtime は中のものに
+    /// 任せる。停止ポートにつながない実装は `false`。
+    fn is_fenced(&self) -> bool {
+        false
+    }
+    /// このセッションに送ると、順番を待たずに処理が始まる。持っていないセッションなら、新しく起こしても
+    /// 順番を待たない。
     fn can_run_now(&self, _session: &SessionId) -> bool {
         true
     }
@@ -336,20 +440,47 @@ pub struct ProcessExit {
     pub code: Option<i32>,
 }
 
-/// 子プロセスの stdin と、プロセスそのもの（終わらせる・終わりを待つ）。1行が stream-json の1件。
+/// 子プロセスの標準入力。1行が stream-json の1件。捨てると閉じ、CLI は入力の終わりを受けて、今のターンのあとに
+/// 終わる（穏やかな終わらせ方）。子が読まないと書き込みは止まるので、書くのは専用のスレッドだけにする（#773）。
+pub trait CliInput: Send {
+    fn write_line(&mut self, line: &str) -> Result<(), AgentError>;
+}
+
+/// 子プロセスそのもの（終わらせる・終わりを待つ）と、まだ渡していない標準入力。
 ///
 /// 本物の実装は `std::process::Child` をここに持つ。`Child` は drop しても終わりを待たないので、
 /// 終わったプロセスは必ず [`CliWriter::wait`] か [`CliWriter::try_wait`] で回収する（ゾンビを残さない）。
 pub trait CliWriter: Send {
-    fn write_line(&mut self, line: &str) -> Result<(), AgentError>;
-    /// stdin を閉じる。CLI は入力の終わりを受けて、今のターンのあとに終わる（穏やかな終わらせ方）。
-    fn close_stdin(&mut self) -> Result<(), AgentError>;
+    /// 標準入力を取り出す。1度だけ渡し、あとは `None`。監督（下の操作）と別のロックで持てるように分ける。
+    fn take_input(&mut self) -> Option<Box<dyn CliInput>>;
     /// プロセスをすぐ終わらせる。終わりの回収は `wait` で行う。
     fn kill(&mut self) -> Result<(), AgentError>;
     /// 終わっていればその終わり方、まだ動いていれば `None`。待たない。
     fn try_wait(&mut self) -> Result<Option<ProcessExit>, AgentError>;
     /// 終わるまで待つ。
     fn wait(&mut self) -> Result<ProcessExit, AgentError>;
+    /// 子が頭のプロセスグループ（起動時に自分のグループにしたもの）。持たない実装は `None`
+    /// （子孫の終了を確かめられないので、停止の証拠は作れない。#773）。
+    fn process_group(&self) -> Option<u32> {
+        None
+    }
+    /// 実行の全員（子孫を含む）をすぐ終わらせる。まとまりを持たない実装は直接の子だけ。直接の子を回収した
+    /// あとで、残りに安全に送れない実装は `Err` を返す（番号の使い回しで、別の実行に届くため）。
+    fn kill_group(&mut self) -> Result<(), AgentError> {
+        self.kill()
+    }
+    /// これから終わらせる。このあとに直接の子を回収するときは、その前に残りの子孫も止める（直接の子が自分で
+    /// 終わるのは待つ）。まとまりを持たない実装は何もしない。
+    fn begin_stop(&mut self) {}
+    /// 実行に生きたプロセスが1つも残っていないか。`None` は確かめられない。
+    fn group_empty(&self) -> Option<bool> {
+        None
+    }
+    /// 停止状態で起こした子（[`CliLauncher::launch_held`]）の開始を許可する。実行役のプログラムはここから
+    /// 動き出す。最初から動いている子は何もしない。
+    fn release(&mut self) -> Result<(), AgentError> {
+        Ok(())
+    }
 }
 
 /// 子プロセスの stdout。
@@ -369,6 +500,26 @@ pub trait CliLauncher: Send + Sync {
     fn executor(&self) -> &dyn crate::Executor;
     fn launch(&self, spec: &LaunchSpec)
     -> Result<CliChild<Self::Writer, Self::Reader>, AgentError>;
+    /// 実行役のプログラムを動かさずに、OS の監督下（プロセスグループの頭で、停止した状態）へ置いた子を返す。
+    /// 呼ぶ側は、フェンスの確認など開始してよいかの確定をしてから [`CliWriter::release`] で動かす。止められない
+    /// 起動役は、最初から動いている子を返す（既定は [`CliLauncher::launch`] と同じ）。
+    fn launch_held(
+        &self,
+        spec: &LaunchSpec,
+    ) -> Result<CliChild<Self::Writer, Self::Reader>, AgentError> {
+        self.launch(spec)
+    }
+    /// `spec` の子を、開始を許可するまで動かさずに OS の監督下へ置けるか。置けない起動役（別の端末の ssh、
+    /// unix でない環境）は `false`。その起動は、停止のフェンスが開いていると確かめる区間の中で行い、停止の証拠は
+    /// 出せない実行として登録する。既定は `true`（試験用の起動役）。
+    fn can_hold(&self, _spec: &LaunchSpec) -> bool {
+        true
+    }
+    /// `spec` の子の終わりを、何を単位に確かめられるか。起動の前に決まり、変わらない。停止ポートへの登録に
+    /// 渡す（#773）。別の起動役を包むものは、中身の `supervision()` をそのまま返す。
+    fn supervision(&self, _spec: &LaunchSpec) -> crate::Supervision {
+        crate::Supervision::ProcessWide
+    }
     /// `spec` を起動する実行役の CLI の版（#225 の③）。分からなければ `None`（起動は止めない）。
     /// 別の起動役を包むものは、中身の `cli_version()` をそのまま返す。
     fn cli_version(&self, _spec: &LaunchSpec) -> Option<String> {

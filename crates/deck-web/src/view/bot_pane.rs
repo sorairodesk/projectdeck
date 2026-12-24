@@ -18,6 +18,7 @@ use crate::view::dot_channel::DotChannel;
 use crate::view::icons::{close_icon, expand_icon};
 use crate::view::load::{Loaded, load};
 use crate::view::session::PaneScroll;
+use crate::view::small::{click_fn, effect, memo};
 use crate::view::thread_list::ThreadList;
 use crate::view::unread::{self as reads, NewDot};
 
@@ -40,7 +41,7 @@ pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl
     provide_context(reads::PaneShown(Signal::derive(move || {
         open.try_get().unwrap_or(false)
     })));
-    let bot_new = Memo::new({
+    let bot_new = memo({
         let project = project.clone();
         move |_| {
             shared
@@ -48,7 +49,7 @@ pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl
                 .with(|s| s.as_ref().is_some_and(|s| reads::bot_has_new(s, &project)))
         }
     });
-    let name = Memo::new({
+    let name = memo({
         let project = project.clone();
         move |_| {
             shared.snapshot.with(|s| {
@@ -73,7 +74,7 @@ pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl
                 aria-selected=move || on().to_string()
                 data-ui="bot-tab"
                 data-ui-key=key
-                on:click=move |_| tab.set(target)
+                on:click=click_fn(move |_| tab.set(target))
             >
                 {label}
                 {mark}
@@ -109,7 +110,7 @@ pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl
                     class="icon-button bot-close"
                     title="閉じる"
                     aria-label="bot の欄を閉じる"
-                    on:click=move |_| open.set(false)
+                    on:click=click_fn(move |_| open.set(false))
                 >
                     {close_icon()}
                 </button>
@@ -149,7 +150,7 @@ fn fit_to_view(aside: NodeRef<Aside>) {
         last.try_set_value(Some(top));
         let _ = node.style().set_property("--pane-top", &format!("{top}px"));
     };
-    Effect::new(move |_| {
+    effect(move |_| {
         if aside.get().is_some() {
             request_animation_frame(measure);
         }
@@ -198,7 +199,7 @@ fn view_top(node: &HtmlElement) -> Option<f64> {
 fn BotChat(shared: Shared, project: ProjectId) -> impl IntoView {
     let coordinators: Loaded<CoordinatorList> = load(client::fetch_coordinators);
     let start = RwSignal::new(false);
-    let exists = Memo::new({
+    let exists = memo({
         let project = project.clone();
         move |_| {
             coordinators.data.with(|list| {
@@ -215,7 +216,7 @@ fn BotChat(shared: Shared, project: ProjectId) -> impl IntoView {
         (Some(false), false) => view! {
             <div class="bot-empty">
                 <p class="weak">"この企画の bot はまだいません。"</p>
-                <button type="button" class="primary" on:click=move |_| start.set(true)>
+                <button type="button" class="primary" on:click=click_fn(move |_| start.set(true))>
                     "bot と話し始める"
                 </button>
             </div>

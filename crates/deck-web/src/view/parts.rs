@@ -6,6 +6,7 @@ use leptos::prelude::*;
 use deck_api::Priority;
 
 use crate::cards::{priority_label, tag_class};
+use crate::view::small::Show;
 
 /// 列の見出し。色の丸と名前と件数、その下に色の線（deck-ui の `column_heading`）。
 /// 色は `class`（`col-todo` など）で選ぶ。

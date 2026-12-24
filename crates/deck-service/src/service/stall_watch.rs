@@ -98,7 +98,9 @@ use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
 use super::moved::MovedMemo;
 use super::todo_notice::BUSY_LIMIT;
-use super::{Service, dot_questions, is_ended, lock, subagent_watch, track_order, tracks};
+use super::{
+    Service, dot_questions, is_ended, lock, measurement, subagent_watch, track_order, tracks,
+};
 use crate::coordinator::coordinator_id;
 
 /// 見張りの間隔（5分）。定期の処理（10秒おき）から呼び、この間隔より詰めない。
@@ -890,11 +892,13 @@ fn waits_in_order(track: &Track, state: &StoredState) -> bool {
 }
 
 /// Track の作業かセッションについて、利用者の答えを待つ判断待ちが開いているか（止まりの知らせは除く）。
+/// 計測の結果を採るかの問い（#205）は、答えなくても作業が進むので除く。
 fn asks_user(track: &Track, state: &StoredState) -> bool {
     let sessions = tracks::track_session_ids(track, &state.bindings);
     let works: Vec<&WorkRef> = linked_works(track, state).iter().map(|w| &w.work).collect();
     state.open_attention.iter().any(|a| {
         !a.id.0.starts_with(STALL_PREFIX)
+            && !measurement::is_measurement_ask(&a.id)
             && (a.work.as_ref().is_some_and(|w| works.contains(&w))
                 || a.session.as_ref().is_some_and(|s| sessions.contains(s)))
     })
@@ -1071,6 +1075,10 @@ fn ask_text(kind: StallKind, stalls: &[&Stall]) -> String {
 impl Service {
     /// 開発の止まりを見張る。定期の処理から呼び、[`EVERY_SECS`] 秒より詰めない。
     pub fn watch_stalls(&self) -> Result<(), StoreError> {
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         if self.draining() || self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
@@ -1156,7 +1164,13 @@ impl Service {
             let mut runtime = lock(&self.runtime);
             for (project, text) in &plan.dot_notices {
                 eprintln!("deck-service: 止まりの見張り: {project} の dot に止まりを知らせる");
-                self.queue_dot_result(runtime.as_mut(), &coordinator_id(project), text.clone());
+                let repos = self.repos_of_project(project);
+                self.queue_dot_result(
+                    runtime.as_mut(),
+                    &coordinator_id(project),
+                    repos,
+                    text.clone(),
+                );
             }
         }
         self.report_stalls(&state, &plan, now);
@@ -1413,11 +1427,16 @@ impl Service {
                 replaces: None,
                 resolution: None,
                 risk: None,
+                high_impact: None,
                 by_policy: None,
                 reversal: None,
                 display: None,
             };
             let mut inner = lock(&self.inner);
+            // 頭で確かめてからここまでの間に停止していれば、開かずに次の回へ残す（#773）。
+            if !self.bot_running() {
+                break;
+            }
             match self.record(&mut inner, now, DeckEvent::AttentionOpened(item)) {
                 Ok(()) => {
                     eprintln!(
@@ -1650,10 +1669,39 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
         }
+    }
+
+    /// 並べた止まりが解けて前の判断待ちを閉じたところで停止しても、残りは再開後の回で知らせる（#773）。
+    #[test]
+    fn a_pause_while_looking_leaves_the_stall_for_the_next_round() {
+        let h = super::super::board_sync::tests::harness();
+        let stall = |key: &str| Stall {
+            key: key.into(),
+            project: ProjectId("deck".into()),
+            kind: StallKind::Pr,
+            line: key.into(),
+            work: None,
+            session: None,
+        };
+        let plan = |key: &str| Plan {
+            stalls: vec![stall(key)],
+            ..Plan::default()
+        };
+        let state = || lock(&h.service.inner).store.state().unwrap();
+        h.service.report_stalls(&state(), &plan("a"), at(0));
+        assert_eq!(state().open_attention.len(), 1);
+        h.service.bot_test_pause_now();
+        h.service.report_stalls(&state(), &plan("b"), at(60));
+        assert!(state().open_attention.is_empty());
+        assert_eq!(h.service.bot_drive().unwrap(), deck_api::BotPhase::Paused);
+        h.service.bot_test_command(deck_api::BotOperation::Resume);
+        h.service.report_stalls(&state(), &plan("b"), at(120));
+        assert_eq!(state().open_attention.len(), 1);
     }
 
     fn keys(plan: &Plan) -> Vec<&str> {
@@ -2311,6 +2359,29 @@ mod tests {
         state.open_attention.clear();
         world.plan(&mut watch, &state, at(4400));
         assert_eq!(watch.left_behind(at(4400)), left);
+    }
+
+    /// 計測の結果を採るかの問い（#205）は、作業を待たせないので、取り残しを隠さない。
+    #[test]
+    fn a_measurement_ask_does_not_hide_a_left_track() {
+        let left_with = |id: &str| {
+            let mut ask = attention(id, at(0));
+            ask.session = Some(SessionId("s1".into()));
+            let state = StoredState {
+                tracks: vec![track("a", Column::InProgress, 1)],
+                sessions: vec![session("s1", SessionState::Idle)],
+                bindings: vec![bind("s1", "a")],
+                open_attention: vec![ask],
+                ..StoredState::default()
+            };
+            let world = World::new();
+            let mut watch = StallWatch::default();
+            world.plan(&mut watch, &state, at(0));
+            world.plan(&mut watch, &state, at(3600));
+            watch.left_behind(at(3600)).len()
+        };
+        assert_eq!(left_with("measurement:track:0a:a"), 1);
+        assert_eq!(left_with("fix-loop:o:r:1:abc"), 0);
     }
 
     #[test]

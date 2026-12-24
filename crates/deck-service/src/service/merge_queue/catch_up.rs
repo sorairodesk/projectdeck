@@ -17,8 +17,11 @@
 //!
 //! 追いつかせた直後はチェックがまだ登録されていないことがあるので、[`GRACE_SECS`] のあいだはその PR を
 //! 待つ。待つ PR が [`STUCK_SECS`] たっても同じ head のまま動かなければ（自動マージが動かない、チェックが
-//! 始まらないなど）、その PR は飛ばして次へ進む。追いつかせた PR（失敗した PR も）は、head が変わるまで
-//! 押し直さない。
+//! 始まらないなど）、その PR は飛ばして次へ進む。追いつかせた PR（結果の分からない PR も）は、head が変わる
+//! まで押し直さない。GitHub が断ったなど、反映されないと分かっている PR だけは、断られるたびに倍に延ばす間隔
+//! （[`refused_wait`]）をあけて押し直す。断られた回数の少ない PR を先にするので、断られ続ける PR が何本あっても、
+//! まだ断られていない PR に順番が回る。利用制限かもしれない断り（403・429）のあとは、[`RESCAN_SECS`] のあいだ、その
+//! リポジトリの PR を読みも押しもしない。
 //!
 //! GitHub に聞く回数を抑えるため、候補の PR とその head が前の回と同じなら、[`RESCAN_SECS`] たつまで
 //! 読み直さない（merge されれば候補が変わるので、すぐ読み直す）。覚えはメモリだけに持つので、再起動の
@@ -31,7 +34,10 @@ use std::collections::{HashMap, HashSet};
 
 use deck_sources::{BranchState, QueuePr};
 
+use super::super::bot_control::{Tracked, WriteOp};
 use super::rules::{declared_hold, queue_order};
+use super::take_off::log_write;
+use super::withdraw::refused_wait;
 use super::*;
 
 /// 追いつかせた PR を、チェックが見えなくても待つ時間。
@@ -49,8 +55,12 @@ type Head = (String, u32, String);
 pub(super) struct CatchUp {
     /// リポジトリごとの、最後に追いつかせた PR と時刻。
     last: HashMap<String, (u32, Timestamp)>,
-    /// 追いつかせた（失敗も含む）head。head が変わるまで押し直さない。
+    /// 追いつかせた（結果の分からないものも含む）head。head が変わるまで押し直さない。
     tried: HashSet<Head>,
+    /// 送っていないか断られた head と、最後の時刻、続けて断られた回数（1から）。間隔があくまで候補にせず、次の PR に進む。
+    refused: HashMap<Head, (Timestamp, u32)>,
+    /// リポジトリごとの、最後に 403 か 429 で断られた時刻。
+    limited: HashMap<String, Timestamp>,
     /// merge されるのを待ち始めた時刻。
     waiting: HashMap<Head, Timestamp>,
     /// リポジトリごとの、最後に読んだ候補（番号と head）と時刻。
@@ -92,6 +102,7 @@ impl Service {
                     && !pr.from_fork
                     && pr.base == config.base
                     && declared_hold(pr).is_none()
+                    && !super::withdraw::held(pr)
             })
             .collect();
         candidates.sort_by_key(|pr| queue_order(pr));
@@ -107,7 +118,15 @@ impl Service {
                 repo != &key || heads.iter().any(|(n, h)| n == number && h == head)
             };
             memory.tried.retain(current);
+            memory.refused.retain(|head, _| current(head));
             memory.waiting.retain(|head, _| current(head));
+            if memory
+                .limited
+                .get(&key)
+                .is_some_and(|at| elapsed(at) < RESCAN_SECS)
+            {
+                return Ok(());
+            }
             if let Some((number, at)) = memory.last.get(&key)
                 && heads.iter().any(|(n, _)| n == number)
                 && elapsed(at) < GRACE_SECS
@@ -136,8 +155,32 @@ impl Service {
                 memory.scanned.remove(&key);
                 memory.tried.insert((key.clone(), number, head.clone()));
                 drop(memory);
-                queue.github.update_branch(&config.repo, number, &head)?;
-                lock(&queue.catch_up).last.insert(key, (number, now));
+                let target = queue.write_target(config, number, &head);
+                let result = self.bot_tracked_write(WriteOp::UpdateBranch, &target, || {
+                    queue.github.update_branch(&config.repo, number, &head)
+                });
+                log_write(config, number, "追いつかせ", &result);
+                let mut memory = lock(&queue.catch_up);
+                match result {
+                    Tracked::Applied | Tracked::Accepted => {
+                        memory.last.insert(key, (number, now));
+                    }
+                    Tracked::Indeterminate(_) => {}
+                    // 送っていないので、押した印を外してやり直す。
+                    Tracked::Held => {
+                        memory.tried.remove(&(key, number, head));
+                    }
+                    Tracked::NotSent(why) => {
+                        if why.contains("HTTP 403") || why.contains("HTTP 429") {
+                            memory.limited.insert(key.clone(), now);
+                        }
+                        let head = (key, number, head);
+                        memory.tried.remove(&head);
+                        // 断られ続ける PR を毎回は押さず、その間はほかの PR を進める。
+                        let times = memory.refused.get(&head).map_or(0, |(_, times)| *times);
+                        memory.refused.insert(head, (now, times.saturating_add(1)));
+                    }
+                }
                 Ok(())
             }
         }
@@ -162,6 +205,8 @@ impl Service {
             now.unix_secs() - since.unix_secs() < STUCK_SECS
         };
         let mut next = None;
+        // 前に断られ、また押してよい PR（断られた回数, 番号, head）。
+        let mut again = Vec::new();
         for pr in candidates {
             let branch = queue.github.branch(&config.repo, pr.number)?;
             let head = branch.head_sha;
@@ -181,19 +226,39 @@ impl Service {
                 }
                 // 衝突は直すまで追いつかせられない。自動マージを外して知らせる（#93）。
                 BranchState::Conflicted => {
-                    self.withdraw_conflicted(queue, config, pr, &head)?;
+                    self.withdraw_conflicted(queue, config, pr, &head);
                 }
                 BranchState::Behind if next.is_none() => {
-                    let tried = lock(&queue.catch_up).tried.contains(&(
-                        key.to_owned(),
-                        pr.number,
-                        head.clone(),
-                    ));
-                    if !tried && !queue.github.checks(&config.repo, &head)?.failed {
+                    // 覚えはメモリだけなので、再起動の前に送って結果の分からない head は台帳で見分ける。
+                    let (tried, refused) = {
+                        let memory = lock(&queue.catch_up);
+                        let head = (key.to_owned(), pr.number, head.clone());
+                        (
+                            memory.tried.contains(&head),
+                            memory.refused.get(&head).copied(),
+                        )
+                    };
+                    if tried || self.bot_update_pending(&config.repo, pr.number, &head) {
+                        continue;
+                    }
+                    if let Some((at, times)) = refused {
+                        if now.unix_secs() - at.unix_secs() >= refused_wait(times - 1) {
+                            again.push((times, pr.number, head));
+                        }
+                        continue;
+                    }
+                    if !queue.github.checks(&config.repo, &head)?.failed {
                         next = Some((pr.number, head));
                     }
                 }
                 _ => {}
+            }
+        }
+        // まだ断られていない PR がなければ、断られた回数の少ない順（同じなら候補の順）に押し直す。
+        again.sort_by_key(|(times, ..)| *times);
+        for (_, number, head) in again {
+            if next.is_none() && !queue.github.checks(&config.repo, &head)?.failed {
+                next = Some((number, head));
             }
         }
         Ok(Scan::Update(next))

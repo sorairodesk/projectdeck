@@ -1,5 +1,6 @@
 //! deck-sources の trait と値の型。
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 
@@ -24,12 +25,15 @@ pub struct Fetched<T> {
 /// 取得の失敗。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceError {
-    /// コマンド（`gh`、`claude`）が見つからない、または起動できない。
+    /// コマンド（`gh`、`claude`）が見つからない、起動できない、または相手に接続できない。何も届いていない。
     Unavailable(String),
     /// コマンドが失敗した、または応答が想定の形でない。
     Failed(String),
     /// 認証が切れている。
     Unauthorized(String),
+    /// 書き込みが断られ、反映されないと分かっている（GitHub の 408 以外の 4xx、GraphQL の権限・対象なし・条件の
+    /// 不成立、送る前の読み取りの失敗）。書き込みだけが返す。結果の分からない失敗は [`SourceError::Failed`]。
+    Refused(String),
 }
 
 impl fmt::Display for SourceError {
@@ -38,6 +42,7 @@ impl fmt::Display for SourceError {
             SourceError::Unavailable(message) => write!(f, "取得元を使えない: {message}"),
             SourceError::Failed(message) => write!(f, "取得に失敗した: {message}"),
             SourceError::Unauthorized(message) => write!(f, "認証が必要: {message}"),
+            SourceError::Refused(message) => write!(f, "断られた: {message}"),
         }
     }
 }
@@ -50,7 +55,8 @@ impl SourceError {
         match self {
             SourceError::Unavailable(message)
             | SourceError::Failed(message)
-            | SourceError::Unauthorized(message) => message,
+            | SourceError::Unauthorized(message)
+            | SourceError::Refused(message) => message,
         }
     }
 
@@ -60,6 +66,7 @@ impl SourceError {
             SourceError::Unavailable(message) => SourceError::Unavailable(f(message)),
             SourceError::Failed(message) => SourceError::Failed(f(message)),
             SourceError::Unauthorized(message) => SourceError::Unauthorized(f(message)),
+            SourceError::Refused(message) => SourceError::Refused(f(message)),
         }
     }
 }
@@ -81,6 +88,29 @@ pub trait WorkSource: Send + Sync {
             repo.owner, repo.name
         )))
     }
+}
+
+/// Idea の判定（#163）に渡す、Issue 1つの材料。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdeaMaterial {
+    pub body: String,
+    /// Deck の名義のコメント（古い順、新しい方から決まった数まで）。外の人のコメントは入れない。
+    pub comments: Vec<String>,
+    /// 読んだ範囲が外の人のコメントで埋まり、Deck の名義のコメントが1つも見えなかった。範囲の外に利用者の
+    /// 答えがあるかもしれないので、前の判定があれば読み直さない。
+    pub crowded: bool,
+    /// この Issue に触れた、同じリポジトリのマージ済みの PR（番号と題）。
+    pub merged_prs: Vec<(u32, String)>,
+}
+
+/// Idea の判定の材料の取得元（GitHub）。テストは [`crate::fake::FakeIdeaMaterials`]。
+pub trait IdeaMaterialSource: Send + Sync {
+    /// 番号ごとの材料。読めなかった Issue は入れない。1つも読めない失敗だけを `Err` にする。
+    fn idea_materials(
+        &self,
+        repo: &RepoRef,
+        numbers: &[u32],
+    ) -> Result<HashMap<u32, IdeaMaterial>, SourceError>;
 }
 
 /// Agent のセッションを観測する取得元。`claude agents --json`、hooks、会話の記録（JSONL）と

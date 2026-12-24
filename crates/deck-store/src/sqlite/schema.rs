@@ -16,7 +16,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43,
+    V41, V42, V43, V44, V45,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -33,6 +33,10 @@ pub(crate) const MIN_READER: u32 = 22;
 /// 判断の説明パックの移行（#246）の版。この移行は表を足すだけで [`MIN_READER`] を上げないが、区分を
 /// 初めて ON にした取引で、保存先の `min_reader` をこの版に上げる（`set_decision_scopes`）。
 pub(crate) const DECISION_EXPLANATION_VERSION: u32 = 43;
+
+/// bot の一時停止の移行（#773）の版。停止中など、この表を知らない版に開かせてはいけない間だけ、`min_reader` を
+/// この版にする（`bot_control::update_min_reader`）。
+pub(crate) const BOT_CONTROL_VERSION: u32 = 45;
 
 /// 読める最も古い版を書いておく表。移行（`user_version`）とは別に持ち、版を進めない。
 /// この表を知らない版は、この表を読まずに無視する。
@@ -1073,6 +1077,164 @@ CREATE TABLE decision_answer_deliveries (
 );
 ";
 
+/// #829: 判断待ちが main・費用・権限・公開にかかわるか（`AttentionItem::high_impact`）。NULL を許す列を
+/// 足すだけで、前の版は知らずに無視し、前の版が開いた判断待ちは印なし（かかわるか分からない）になる。
+const V44: &str = "
+ALTER TABLE attention ADD COLUMN high_impact INTEGER;
+";
+
+/// #773: Bot 一時停止の永続表。表と、空を許す欄を足すだけなので、前の版でも読める。
+/// `bot_outbox` は bot の発言の順番待ちで、前の版は読まない（渡したか分からない発言を渡し直さない）。`send_queue` の
+/// `origin` は、前の版が書かないので空になる（bot のものかもしれないとして扱う）。制御状態は1行（版つきの比較更新）、
+/// 監査は足すだけ、ほかの表は ID ごとの本文（JSON）。
+const V45: &str = "
+CREATE TABLE bot_control (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    revision INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE bot_control_audit (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE TABLE bot_external_issuance (
+    id TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE bot_control_grants (
+    id TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE bot_control_approvals (
+    id TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE bot_control_read_delegations (
+    id TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE bot_service_boots (
+    id TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE bot_control_requests (
+    id TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE bot_session_origins (
+    id TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE bot_test_ideas (
+    id TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE bot_outbox (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    target_kind TEXT NOT NULL,
+    target TEXT NOT NULL,
+    repos TEXT NOT NULL,
+    text TEXT NOT NULL,
+    queued_at INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    after_seq INTEGER NOT NULL
+);
+ALTER TABLE send_queue ADD COLUMN origin TEXT;
+";
+
+/// V45 が足す表と欄。V45 へ表や欄を足すときは、ここにも足す（[`check_bot_control`] が起動時に照らす）。
+const BOT_CONTROL_SCHEMA: &[(&str, &[&str])] = &[
+    ("bot_control", &["id", "revision", "body", "updated_at"]),
+    ("bot_control_audit", &["seq", "at", "body"]),
+    ("bot_external_issuance", &["id", "body", "updated_at"]),
+    ("bot_control_grants", &["id", "body", "updated_at"]),
+    ("bot_control_approvals", &["id", "body", "updated_at"]),
+    (
+        "bot_control_read_delegations",
+        &["id", "body", "updated_at"],
+    ),
+    ("bot_service_boots", &["id", "body", "updated_at"]),
+    ("bot_control_requests", &["id", "body", "updated_at"]),
+    ("bot_session_origins", &["id", "body", "updated_at"]),
+    ("bot_test_ideas", &["id", "body", "updated_at"]),
+    (
+        "bot_outbox",
+        &[
+            "seq",
+            "id",
+            "target_kind",
+            "target",
+            "repos",
+            "text",
+            "queued_at",
+            "state",
+            "after_seq",
+        ],
+    ),
+];
+
+/// V45 が前からある表に足す欄。
+const BOT_CONTROL_COLUMN: (&str, &str) = ("send_queue", "origin");
+
+/// V45 の表と欄が、保存先の版と合っているかを確かめる。
+///
+/// V45 の表は、開発中に別の版の番号（42 と 44）で作られたことがあり、中身もあとから増えた。移行は版の
+/// 番号だけを見るので、そのまま開くと表が重なるか、足した表がないまま動く。そこで、V45 より前の版
+/// なのに表がある保存先と、V45 以降なのに表か欄が欠けている保存先を、どちらも断る。
+/// 移行と写しの前と、移行のあとに呼ぶ。
+pub(crate) fn check_bot_control(connection: &Connection) -> Result<(), StoreError> {
+    let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let version = version as usize;
+    let refuse = |detail: String| {
+        Err(StoreError::Conflict(format!(
+            "開発中の版で作った保存先なので開かない。作り直す（{detail}）"
+        )))
+    };
+    for (table, columns) in BOT_CONTROL_SCHEMA {
+        let mut statement = connection.prepare("SELECT name FROM pragma_table_info(?1)")?;
+        let found = statement
+            .query_map([table], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if version < BOT_CONTROL_VERSION as usize {
+            if !found.is_empty() {
+                return refuse(format!("版 {version} なのに表 {table} がある"));
+            }
+            continue;
+        }
+        if found.is_empty() {
+            return refuse(format!("表 {table} がない"));
+        }
+        if let Some(column) = columns.iter().find(|c| !found.iter().any(|f| f == *c)) {
+            return refuse(format!("欄 {table}.{column} がない"));
+        }
+    }
+    let (table, column) = BOT_CONTROL_COLUMN;
+    let there: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        [table, column],
+        |row| row.get(0),
+    )?;
+    if there != (version >= BOT_CONTROL_VERSION as usize) {
+        return refuse(if there {
+            format!("版 {version} なのに欄 {table}.{column} がある")
+        } else {
+            format!("欄 {table}.{column} がない")
+        });
+    }
+    Ok(())
+}
+
 /// 保存先のファイルが何かを、書き込まずに調べた結果。
 pub(crate) enum Found {
     /// 表が1つもない。
@@ -1133,8 +1295,9 @@ pub(crate) fn min_reader(connection: &Connection) -> Result<Option<u32>, StoreEr
         .optional()?)
 }
 
-/// 移行を終えた保存先に、読める最も古い版を書く。前に書いた値より下げない（古い版が読めない移行を
-/// 一度でも当てたら、その先の版でも読めないままにする）。知っている版より新しい保存先には書かない。
+/// 移行を終えた保存先に、読める最も古い版を書く。開くだけでは、前に書いた値より下げない（古い版が読めない移行を
+/// 一度でも当てたら、その先の版でも読めないままにする。機能の側の理由がなくなったかは、ここでは分からない。
+/// 理由ごとの計算は `bot_control::update_min_reader`）。知っている版より新しい保存先には書かない。
 pub(crate) fn raise_min_reader(
     connection: &mut Connection,
     migrations: usize,
@@ -1181,5 +1344,45 @@ pub(crate) fn migrate(connection: &mut Connection, migrations: &[&str]) -> Resul
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
         tx.pragma_update(None, "user_version", version as i64 + 1)?;
         tx.commit()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 起動時に照らす一覧が、V45 の SQL が作る表と欄に一致する（足し忘れを見つける）。
+    #[test]
+    fn the_bot_control_list_matches_the_migration() {
+        let names = |c: &Connection, sql: &str| -> Vec<String> {
+            let mut statement = c.prepare(sql).unwrap();
+            let rows = statement.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let c = Connection::open_in_memory().unwrap();
+        // 欄を足す先の表は、前の版が作る。
+        c.execute_batch(V21).unwrap();
+        let (table, column) = BOT_CONTROL_COLUMN;
+        let columns = format!("SELECT name FROM pragma_table_info('{table}')");
+        let before = names(&c, &columns);
+        c.execute_batch(V45).unwrap();
+        assert_eq!(
+            names(&c, &columns),
+            [before, vec![column.to_owned()]].concat()
+        );
+        let mut made = names(
+            &c,
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        );
+        made.retain(|name| name != table);
+        let listed: Vec<&str> = BOT_CONTROL_SCHEMA.iter().map(|(table, _)| *table).collect();
+        assert_eq!(made, listed);
+        for (table, columns) in BOT_CONTROL_SCHEMA {
+            let made = names(
+                &c,
+                &format!("SELECT name FROM pragma_table_info('{table}')"),
+            );
+            assert_eq!(made, *columns, "{table}");
+        }
     }
 }

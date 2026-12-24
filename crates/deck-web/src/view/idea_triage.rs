@@ -9,12 +9,12 @@ use deck_api::{
 };
 use js_sys::Date;
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::base::RetryKey;
 use crate::cards;
 use crate::client;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{Show, change_fn, click_fn, spawn_local};
 use crate::view::time::{local_date, now};
 
 /// 保留の期限の初めの値（今日から何日後か）。
@@ -44,6 +44,9 @@ pub fn IdeaTriagePanel(
     track: String,
     /// 続いている保留の期限。あれば、日付の初めの値をその日にする。
     held_until: Option<Timestamp>,
+    /// 理由の欄に初めから入れておく文（一括の判定の理由）。
+    #[prop(optional)]
+    first_reason: String,
 ) -> impl IntoView {
     let first_day = move || match held_until {
         Some(until) => {
@@ -56,7 +59,7 @@ pub fn IdeaTriagePanel(
     // 選べる日付の範囲。開くたびに今日から作り直す（看板は開いたまま日をまたぐ）。
     let min = RwSignal::new(day_after(1));
     let max = RwSignal::new(day_after(MAX_HOLD_DAYS));
-    let reason = RwSignal::new(String::new());
+    let reason = RwSignal::new(first_reason);
     let busy = RwSignal::new(false);
     // 見送りは取り消しにくいので、別のボタンで確かめる。確かめのボタンは「見送る…」と同じ場所に
     // 置かないので、2回押しでは送らない。
@@ -149,7 +152,7 @@ pub fn IdeaTriagePanel(
                 aria-label="保留か見送りの理由"
                 data-ui="idea-triage-reason"
                 prop:value=move || reason.get()
-                on:input=move |ev| reason.set(event_target_value(&ev))
+                on:input=change_fn(move |ev| reason.set(event_target_value(&ev)))
                 disabled=move || busy.get()
             ></textarea>
             <div class="actions">
@@ -160,14 +163,14 @@ pub fn IdeaTriagePanel(
                     aria-label="Idea に戻す日"
                     data-ui="idea-triage-date"
                     prop:value=move || date.get()
-                    on:input=move |ev| date.set(event_target_value(&ev))
+                    on:input=change_fn(move |ev| date.set(event_target_value(&ev)))
                     disabled=move || busy.get()
                 />
                 <button
                     type="button"
                     data-ui="idea-hold"
                     disabled=move || busy.get()
-                    on:click=hold
+                    on:click=click_fn(hold)
                 >
                     "この日まで保留"
                 </button>
@@ -180,7 +183,7 @@ pub fn IdeaTriagePanel(
                             type="button"
                             data-ui="idea-decline"
                             disabled=move || busy.get()
-                            on:click=move |_| confirming.set(true)
+                            on:click=click_fn(move |_| confirming.set(true))
                         >
                             "見送る…"
                         </button>
@@ -190,7 +193,7 @@ pub fn IdeaTriagePanel(
                         type="button"
                         data-ui="idea-decline-cancel"
                         disabled=move || busy.get()
-                        on:click=move |_| confirming.set(false)
+                        on:click=click_fn(move |_| confirming.set(false))
                     >
                         "やめる"
                     </button>
@@ -199,7 +202,7 @@ pub fn IdeaTriagePanel(
                         class="idea-decline-confirm"
                         data-ui="idea-decline-confirm"
                         disabled=move || busy.get()
-                        on:click=decline
+                        on:click=click_fn(decline)
                     >
                         "見送る"
                     </button>

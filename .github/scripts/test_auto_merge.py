@@ -40,7 +40,7 @@ class Decide(unittest.TestCase):
         self.table(pr(auto=True, message="本文\r\n"), {})
 
     def test_held_is_never_enabled_and_is_turned_off(self):
-        for how in ({"labels": [{"name": "Hold"}]}, {"title": "WIP: a"}, {"title": "【WIP】a"}, {"title": "wip"}):
+        for how in ({"labels": [{"name": "Hold"}]}, {"labels": [{"name": "merge:held"}]}, {"title": "WIP: a"}, {"title": "【WIP】a"}, {"title": "wip"}):
             self.table(pr(**how), {})
             self.table(pr(auto=True, message="本文", **how), {a: DISABLE for a in ACTIONS})
 
@@ -52,7 +52,7 @@ class Decide(unittest.TestCase):
 
 class Run(unittest.TestCase):
     def setUp(self):
-        self.calls, self.fail = [], 0
+        self.calls, self.fail, self.heads = [], 0, []
         self.state = pr()
         self._read, self._message_read, self._sleep = auto_merge.read, squash_message.read, auto_merge.time.sleep
 
@@ -64,6 +64,8 @@ class Run(unittest.TestCase):
             if "--auto" in command:
                 with open(command[command.index("--body-file") + 1], encoding="utf-8") as f:
                     self.calls.append(("auto", f.read()))
+                only = "--match-head-commit"
+                self.heads.append(command[command.index(only) + 1] if only in command else None)
                 if self.fail:
                     self.fail -= 1
                     raise RuntimeError("一時の失敗")
@@ -83,6 +85,16 @@ class Run(unittest.TestCase):
     def test_enables_with_a_clean_text(self):
         self.assertEqual(self.go("ready_for_review"), OK)
         self.assertEqual(self.calls, [("auto", "説明")])
+        self.assertEqual(self.heads, [None])
+
+    def test_enables_only_the_given_head(self):
+        self.state = pr(head={"sha": "h2"})
+        self.assertEqual(main(["7", "--repo", "o/r", "--action", "unlabeled", "--head", "h1"]), OK)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(main(["7", "--repo", "o/r", "--action", "unlabeled", "--head", "h2"]), OK)
+        self.assertEqual(self.calls, [("auto", "説明")])
+        # 読んだあとに push されても、GitHub が断る。
+        self.assertEqual(self.heads, ["h2"])
 
     def test_rewrite_turns_off_first_and_retries(self):
         self.state, self.fail = pr(auto=True), 2

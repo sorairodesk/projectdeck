@@ -19,6 +19,7 @@ use crate::devices::placement::AskedBy;
 use deck_store::{BoardMove, IdempotentResponse, StoreWrite, TrackRecord};
 use serde_json::{Map, Value, json};
 
+use super::bot_send::BotSent;
 use super::*;
 
 /// dot の書き込みの承認待ちの、判断待ちの ID の先頭。CLI の権限の確認（`permission:`）と区別する。
@@ -103,6 +104,15 @@ pub(super) enum DotWrite {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         adopted_track: bool,
     },
+    /// Deck 自身の不具合の報告（`report_deck_issue`、`deck_reports.rs`）。`CreateIssue` に印を付けず別の
+    /// 種類にするのは、前の版に戻したとき、ふつうの Issue と読んで検査も利用者の目も通さずに作らせない
+    /// ため（前の版は知らない種類を読めず、承認待ちを開いたままにする）。
+    ReportDeckIssue {
+        project: ProjectId,
+        repo: RepoRef,
+        title: String,
+        body: String,
+    },
     /// Idea の Track のつないだ Issue に、精査のコメントを書く（#163）。勧めを書くだけで、採用・保留・
     /// 見送りは利用者が決める。
     ReviewIdea {
@@ -127,6 +137,7 @@ impl DotWrite {
             DotWrite::SendMessage { .. } => DotWriteKind::SendMessage.risk(),
             DotWrite::EnqueuePr { .. }
             | DotWrite::CreateIssue { .. }
+            | DotWrite::ReportDeckIssue { .. }
             | DotWrite::ReviewIdea { .. } => RiskTier::Irreversible,
         }
     }
@@ -142,7 +153,7 @@ impl DotWrite {
 
 /// 承認の設定のどれを見るか。
 #[derive(Debug, Clone, Copy)]
-enum Gate {
+pub(super) enum Gate {
     Kind(DotWriteKind),
     /// Issue を作るのは、企画の「Idea から Issue を作るときの設定」を見る（保存していなければ手動）。
     /// 画面で Idea から Issue を作るときと同じ設定にそろえる。
@@ -158,7 +169,7 @@ enum Gate {
 }
 
 /// ツールの入力を確かめた結果。
-enum Resolved {
+pub(super) enum Resolved {
     /// 行うことがない（もうその状態）。
     Unchanged(Value),
     Write {
@@ -290,7 +301,7 @@ struct SendArgs {
     text: String,
 }
 
-fn arguments<T: DeserializeOwned>(value: &Value) -> Result<T, ApiError> {
+pub(super) fn arguments<T: DeserializeOwned>(value: &Value) -> Result<T, ApiError> {
     T::deserialize(value).map_err(|error| invalid(format!("引数が正しくない: {error}")))
 }
 
@@ -501,6 +512,10 @@ pub(super) fn dot_requester(
         .map(|r| r.id))
 }
 
+/// 送ったが、届いたか分からないときの状態と、確かめ方。
+const UNCONFIRMED: &str = "unconfirmed";
+const UNCONFIRMED_SEND: &str = "ただし、届いたか分かりません。同じ指示を送り直さず、read_session で相手の会話を見て、届いたかを確かめてください。";
+
 /// 答えの結果を dot に知らせる文。
 fn dot_write_report(
     item: &AttentionItem,
@@ -511,6 +526,10 @@ fn dot_write_report(
 ) -> String {
     let edited = matches!(answer, AttentionAnswer::Allow(allow) if allow.edited_input.is_some());
     let outcome = match (answer, closed) {
+        // 断りの理由には、利用者が直した文の言葉（ほかの企画の名前など）が入るので、bot には渡さない。
+        (_, Err(_)) if edited && matches!(write, Some(DotWrite::ReportDeckIssue { .. })) => {
+            "行えませんでした。利用者が直した内容では作れなかったためで、利用者には理由を示してあります。\n承認待ちは開いたままです。同じ操作を呼び直さないでください。".into()
+        }
         (_, Err(error)) => format!(
             "行えませんでした。理由: {}\n承認待ちは開いたままです。同じ操作を呼び直さないでください。",
             error.message
@@ -525,6 +544,9 @@ fn dot_write_report(
                 reason => reason,
             };
             format!("断られました。何も行っていません。理由: {reason}")
+        }
+        (_, Ok((_, Some(result)))) if result["status"] == UNCONFIRMED => {
+            format!("許可され、送りました。{UNCONFIRMED_SEND}")
         }
         (_, Ok((_, result))) => {
             let verb = match edited {
@@ -665,7 +687,7 @@ fn editable_fields(op: &str) -> &'static [&'static str] {
         "move_track" => &["reason"],
         "start_session" => &["prompt"],
         "send_message" => &["text"],
-        "create_issue" => &["title", "body"],
+        "create_issue" | "report_deck_issue" => &["title", "body"],
         "review_idea" => &["text"],
         _ => &[],
     }
@@ -747,7 +769,15 @@ impl Service {
         tool: &str,
         input: &Value,
     ) -> Result<Value, ApiError> {
+        // bot 一時停止（#773）：統括 bot の書き込み（承認の起票を含む）は、停止中は受けない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let mut runtime = lock(&self.runtime);
+        // `runtime` を待つ間に停止していれば、作業を始める前の判断待ち（予算やアカウント）も出さない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let scope = self.coordinator_scope(coordinator)?;
         let resolved = self.resolve_dot_write(coordinator, scope.as_ref(), tool, input)?;
         let (write, gate, projects, ask, work) = match resolved {
@@ -782,6 +812,10 @@ impl Service {
             // 取得も Track を書くので、読んでから記録するまで `inner` を持つ。
             let now = self.clock.now();
             let mut inner = lock(&self.inner);
+            // 承認の要らない書き込みかを調べる間に、停止していることがある。
+            if !self.bot_running() {
+                return Err(super::bot_control::fenced());
+            }
             let (value, events, moves, records) =
                 self.track_dot_write(&inner, &write, Some(coordinator), now)?;
             let events = batch(&inner, now, events)?;
@@ -800,15 +834,18 @@ impl Service {
             )?;
             self.publish(&inner, rev, count)?;
             drop(inner);
-            self.post_move_reason(&write, now);
+            // 理由の投稿は、番号を決めるために `runtime` のロックを自分で取る。持ったまま呼ぶと、
+            // 自分を待って止まり、あとの書き込みも全部止まる。
+            drop(runtime);
+            self.post_move_reason(&write, rev);
             return Ok(value);
         }
         self.run_dot_write(runtime.as_mut(), &write, Some(coordinator))
     }
 
     /// bot が理由を添えて Track を動かしたら、理由を Track のスレッドに1行書く。書けなくても、
-    /// 動かしたことは取り消さない。
-    fn post_move_reason(&self, write: &DotWrite, now: Timestamp) {
+    /// 動かしたことは取り消さない。`runtime` と `inner` のロックを持たずに呼ぶ。
+    fn post_move_reason(&self, write: &DotWrite, rev: Rev) {
         let DotWrite::MoveTrack {
             track,
             from,
@@ -834,7 +871,8 @@ impl Service {
             tracks::column_name(*from),
             tracks::column_name(*to)
         );
-        let key = format!("move:{}", now.unix_secs());
+        // 時刻だと、同じ秒に2度動かしたときに鍵が重なり、2度目の理由が書けない。
+        let key = format!("move:{}", rev.0);
         if let Err(error) = self.post_milestone(&state, found, &text, &key) {
             eprintln!(
                 "deck-service: Track {track} の理由を書けない: {}",
@@ -880,12 +918,12 @@ impl Service {
                 })?;
             match pr.origin {
                 Some(origin) if !origin.cross_repository => {}
-                Some(origin) => {
+                Some(_) => {
                     return Err(api_error(
                         ApiErrorKind::Forbidden,
+                        // 出した人の名前は外の人が決めた文字なので、bot に返さない。
                         format!(
-                            "{item} は fork から出た PR（{}）なので、Track に付けるのは利用者が決める",
-                            origin.author
+                            "{item} は fork から出た PR なので、Track に付けるのは利用者が決める"
                         ),
                     ));
                 }
@@ -1267,6 +1305,7 @@ impl Service {
                     }),
                 })
             }
+            "report_deck_issue" => self.resolve_deck_report(coordinator, &state, input),
             "review_idea" => {
                 let args: ReviewIdeaArgs = arguments(input)?;
                 let text = args.text.trim().to_string();
@@ -1343,6 +1382,10 @@ impl Service {
 
     /// dot が送れるセッション。Deck が持つ、統括 dot でないもの。
     pub(super) fn dot_send_target(&self, id: &SessionId) -> Result<AgentSession, ApiError> {
+        // bot 一時停止（#773）：統括 bot から作業セッションへの新規の指示は、停止中は送らない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let session = self.owned_session(id)?;
         if session.role == Some(SessionRole::Coordinator) {
             return Err(api_error(
@@ -1364,6 +1407,10 @@ impl Service {
         let now = self.clock.now();
         let preview = serde_json::to_string_pretty(write).map_err(internal)?;
         let mut inner = lock(&self.inner);
+        // bot 一時停止（#773）：停止も `inner` の内側でフェンスを閉じるので、停止が先なら1件も開かない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let session = inner
             .store
             .coordinators()?
@@ -1403,6 +1450,7 @@ impl Service {
                         input_preview: preview,
                         truncation: None,
                         blocked_path: None,
+                        approval: None,
                     }),
                     answer: None,
                     created_at: now,
@@ -1414,6 +1462,7 @@ impl Service {
                     replaces: None,
                     resolution: None,
                     risk: Some(write.risk()),
+                    high_impact: None,
                     by_policy: None,
                     reversal: None,
                     display: None,
@@ -1473,7 +1522,19 @@ impl Service {
         };
         let requester = dot_requester(&mut inner, &item)?;
         drop(inner);
-        let closed = self.close_dot_write(runtime, item.clone(), write.as_ref(), request, print);
+        let edited = match (&request.answer, &write, &item.permission) {
+            (
+                AttentionAnswer::Allow(allow),
+                Some(DotWrite::ReportDeckIssue { title, body, .. }),
+                Some(shown),
+            ) if allow.edited_input.is_some() => {
+                self.check_edited_report(&shown.input_preview, title, body)
+            }
+            _ => Ok(()),
+        };
+        let closed = edited.and_then(|()| {
+            self.close_dot_write(runtime, item.clone(), write.as_ref(), request, print)
+        });
         if let Some(coordinator) = requester {
             let report = dot_write_report(
                 &item,
@@ -1482,7 +1543,8 @@ impl Service {
                 &closed,
                 &self.via_note(&item.id),
             );
-            self.queue_dot_result(runtime, &coordinator, report);
+            let repos = self.repos_of_attention(&item);
+            self.queue_dot_result(runtime, &coordinator, repos, report);
         }
         closed.map(|(item, _)| item)
     }
@@ -1662,6 +1724,7 @@ impl Service {
             DotWrite::StartSession { .. }
             | DotWrite::SendMessage { .. }
             | DotWrite::CreateIssue { .. }
+            | DotWrite::ReportDeckIssue { .. }
             | DotWrite::ReviewIdea { .. }
             | DotWrite::EnqueuePr { .. } => {
                 return Err(internal("Track を変える書き込みではない"));
@@ -1721,7 +1784,11 @@ impl Service {
                         model: model.clone(),
                         effort: *effort,
                     },
-                    AskedBy::Bot(host.as_ref()),
+                    super::sessions::StartOptions {
+                        asked: AskedBy::Bot(host.as_ref()),
+                        // 起動元（bot）は、最初に動く前に保存する。
+                        bot_origin: requester,
+                    },
                 )?;
                 if let Some(dot) = requester {
                     self.assign_worker(&response.session.id, dot);
@@ -1732,22 +1799,31 @@ impl Service {
             DotWrite::SendMessage { session, text } => {
                 self.dot_send_target(session)?;
                 // 送ったあとの出来事で知らせられるように、先に覚える。
+                let before = lock(&self.dot_workers).dot_of(session);
                 if let Some(dot) = requester {
                     self.assign_worker(session, dot);
                 }
-                // 作業フォルダの worktree をチェックポイントへ戻している間は送らない。
-                self.ensure_not_restoring(session)?;
-                // ドレインの間は渡さずにためる（切り替えたあとの版が渡す）。
-                if self.draining() {
-                    let target = deck_store::QueueTarget::Session(session.clone());
-                    self.hold_while_draining(target, text)?;
-                    return Ok(done(json!({ "session": session, "queued": true })));
+                // 相手が作業中か、ドレインの間は、ためておいてあとで渡す。
+                let sent = self.bot_send_to_session(runtime, session, text, &[])?;
+                // 停止か保護で渡していないので、節目の知らせ先も変えない。
+                if sent == BotSent::Held {
+                    self.restore_worker(session, before.as_ref());
                 }
-                // サービスの再起動で前の実行のものになったセッションは、同じ会話を起こし直して送る。
-                self.revive_if_unknown(runtime, session)?;
-                runtime.send(session, text).map_err(agent_error)?;
-                self.pump_locked(runtime);
-                Ok(done(json!({ "session": session })))
+                // 届いたか分からない送信は、もう送り直さない。失敗にすると判断待ちが開いたまま残り、もう一度の
+                // 許可で二重に送るので、行ったものとして閉じ、確かめ方を返す。
+                if matches!(sent, BotSent::Unconfirmed) {
+                    return Ok(json!({
+                        "status": UNCONFIRMED,
+                        "session": session,
+                        "message": UNCONFIRMED_SEND,
+                    }));
+                }
+                let sent = sent.accepted(self.bot_running())?;
+                Ok(done(if sent.queued {
+                    json!({ "session": session, "queued": true })
+                } else {
+                    json!({ "session": session })
+                }))
             }
             DotWrite::EnqueuePr {
                 project,
@@ -1898,6 +1974,12 @@ impl Service {
                 }
                 Ok(done(value))
             }
+            DotWrite::ReportDeckIssue {
+                project,
+                repo,
+                title,
+                body,
+            } => Ok(done(self.make_deck_report(project, repo, title, body)?)),
             DotWrite::CreateTrack { .. } | DotWrite::MoveTrack { .. } => {
                 Err(internal("子プロセスを操作する書き込みではない"))
             }

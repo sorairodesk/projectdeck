@@ -68,7 +68,7 @@ fn kind_of(tool: &str) -> Option<Kind> {
     Some(match tool {
         // Idea の精査（#163）は、精査を書いた Track のカードで出す。
         "create_track" | "move_track" | "review_idea" => Kind::Track,
-        "create_issue" => Kind::Issue,
+        "create_issue" | "report_deck_issue" => Kind::Issue,
         "start_track_session" | "send_to_session" => Kind::Session,
         "enqueue_pr" => Kind::Queue,
         _ => return None,
@@ -203,7 +203,7 @@ fn done(name: &str, input: &Value, result: &Value, ask: Option<&str>) -> Option<
                 title: text(track, "title").or_else(input_title),
             })
         }
-        "create_issue" => {
+        "create_issue" | "report_deck_issue" => {
             let issue = result.get("issue")?;
             Some(Written::Issue {
                 repo: text(result, "repo"),
@@ -514,6 +514,8 @@ mod tests {
                 call("3", "mcp__deck__enqueue_pr", r#"{"repo":"a/b","number":7}"#),
                 call("4", "mcp__deck__create_issue", r#"{"title":"題"}"#),
                 call("5", "mcp__deck__deck_state", "{}"),
+                call("6", "mcp__deck__report_deck_issue", r#"{"title":"題"}"#),
+                call("7", "mcp__deck__report_deck_issue", r#"{"title":"題"}"#),
             ],
             vec![
                 result(
@@ -533,9 +535,21 @@ mod tests {
                     false,
                 ),
                 result("5", r#"{"tracks":[]}"#, false),
+                result(
+                    "6",
+                    r#"{"status":"done","issue":{"number":13,"url":"https://github.com/a/b/issues/13"},"repo":"a/b"}"#,
+                    false,
+                ),
+                // 似た Issue があって作らなかったものは、カードにしない。
+                result(
+                    "7",
+                    r#"{"status":"similar","similar":[{"number":12}]}"#,
+                    false,
+                ),
             ],
         );
-        assert_eq!(found.len(), 4);
+        assert_eq!(found.len(), 5);
+        assert!(matches!(found[4], Written::Issue { number: 13, .. }));
         assert_eq!(
             found[0],
             Written::Track {
@@ -652,6 +666,7 @@ mod tests {
             merge_queue: Vec::new(),
             pr_reviews: Vec::new(),
             said: vec![],
+            steps: vec![],
         }
     }
 
@@ -710,6 +725,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,

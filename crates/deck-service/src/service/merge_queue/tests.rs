@@ -20,6 +20,11 @@ use deck_store::{IconStore, IdeaStore};
 use super::*;
 use crate::{Clock, DefaultModels, Deps, DotSettings};
 
+mod deck_decides;
+mod unknown;
+mod withdraw;
+mod withdraw_paused;
+
 const T0: i64 = 1_796_117_400;
 
 fn at(unix_secs: i64) -> Timestamp {
@@ -77,7 +82,24 @@ fn item(number: u32) -> GitHubItem {
 
 /// 偽の `gh`：Issue の作成と一覧だけ（テストの案の Track にする流れ、[`super::test_ideas`]）。
 #[derive(Clone, Default)]
-struct TestIssues(Arc<Mutex<Vec<(String, String)>>>);
+struct TestIssues(Arc<Mutex<Vec<(String, String)>>>, Arc<Mutex<IssueFault>>);
+
+/// 偽の `gh` の Issue の失敗。
+#[derive(Default)]
+struct IssueFault {
+    /// `Some` なら、作成がこの失敗を返す。
+    create: Option<SourceError>,
+    /// `create` の失敗を返しても、GitHub の側では作られている（時間切れのまね）。
+    applied: bool,
+    /// 一覧に出さない（まだ反映されていない、目印を消された）。
+    hidden: bool,
+    /// 一覧に出さない番号。
+    hide: Vec<usize>,
+    /// 作成を送った回数。
+    sends: usize,
+    /// 目印を探すために一覧を読んだ回数。
+    lists: usize,
+}
 
 /// 偽の `gh` が最初に付ける Issue の番号。
 const FIRST_ISSUE: usize = 900;
@@ -106,6 +128,7 @@ impl CommandRunner for TestIssues {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
         assert_eq!((program, args[0]), ("gh", "api"));
         let mut issues = self.0.lock().unwrap();
+        let mut fault = self.1.lock().unwrap();
         let json = |number: usize, body: &str| {
             serde_json::json!({
                 "number": number,
@@ -115,8 +138,10 @@ impl CommandRunner for TestIssues {
         };
         let value = match args.contains(&"--paginate") {
             true => {
+                fault.lists += 1;
                 let page: Vec<_> = (FIRST_ISSUE..)
                     .zip(issues.iter())
+                    .filter(|(number, _)| !fault.hidden && !fault.hide.contains(number))
                     .map(|(number, (_, body))| json(number, body))
                     .collect();
                 serde_json::json!([page])
@@ -128,6 +153,13 @@ impl CommandRunner for TestIssues {
                         .unwrap()
                         .to_string()
                 };
+                fault.sends += 1;
+                if let Some(error) = &fault.create {
+                    if fault.applied {
+                        issues.push((field("title="), field("body=")));
+                    }
+                    return Err(error.clone());
+                }
                 issues.push((field("title="), field("body=")));
                 json(FIRST_ISSUE + issues.len() - 1, &issues.last().unwrap().1)
             }
@@ -153,6 +185,8 @@ struct Harness {
     /// 外部 PR（[`super::gate`] が通さない PR）とみなす番号。ほかの PR は通す（fork でも。fork の守りは
     /// レビューとキューの手前でも確かめる）。
     external: Arc<Mutex<HashSet<u32>>>,
+    /// 判断待ちを開く保存を失敗させる。
+    fail_attention: Arc<std::sync::atomic::AtomicBool>,
     _home: tempfile::TempDir,
 }
 
@@ -180,8 +214,10 @@ fn harness_full(
     let clock = Arc::new(TestClock(AtomicI64::new(T0)));
     let board = Arc::new(FakeBoard::default());
     let issues = TestIssues::default();
+    let store = MemoryStore::default();
+    let fail_attention = store.fail_attention_opens.clone();
     let service = Service::new(Deps {
-        store: Box::new(MemoryStore::default()),
+        store: Box::new(store),
         runtime: Box::new(FakeAgentRuntime::default()),
         drafter: Arc::new(FakeIdeaDrafter::default()),
         picker: Arc::new(deck_agent::FakeWeeklyPicker::default()),
@@ -226,6 +262,7 @@ fn harness_full(
         github_projects_write: false,
         vault_exclude_names: Vec::new(),
         gh_accounts: Default::default(),
+        host: Arc::new(crate::UnwiredHostObserver),
     })
     .unwrap();
     let github = Arc::new(FakeMergeQueueGitHub::default());
@@ -280,6 +317,7 @@ fn harness_full(
         clock,
         keys: Mutex::new(0),
         external,
+        fail_attention,
         _home: home,
     }
 }
@@ -591,7 +629,12 @@ fn removing_takes_the_label_off_and_moving_is_refused() {
     assert_eq!(h.entry(1).state, MergeQueueState::Removed);
     assert_eq!(
         h.writes(),
-        ["label #1 queue", "label #2 queue", "unlabel #1 queue"]
+        [
+            "label #1 queue",
+            "label #2 queue",
+            "label #1 merge:held",
+            "unlabel #1 queue"
+        ]
     );
 }
 
@@ -675,6 +718,7 @@ fn an_old_promote_question_is_closed_without_moving_main() {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: None,
@@ -695,6 +739,7 @@ fn an_old_promote_question_is_closed_without_moving_main() {
                     edits: None,
                 }),
                 idempotency_key: h.key(),
+                approval: None,
             },
         )
         .unwrap();
@@ -1133,7 +1178,7 @@ fn a_new_head_with_the_same_change_keeps_the_earlier_review() {
     assert_eq!(h.review(1).state, PrReviewState::Held);
     assert_eq!(h.reviewer.requests().len(), 1);
 
-    // develop を取り込んだだけの push（変えた行が同じ）は読み直さない。
+    // develop を取り込んだだけの push（差分が同じ）は読み直さない。
     h.push(1, "h1b");
     h.tick();
     assert_eq!(h.reviewer.requests().len(), 1);
@@ -1144,7 +1189,7 @@ fn a_new_head_with_the_same_change_keeps_the_earlier_review() {
         "{kept:?}"
     );
 
-    // 変えた行が違えば読み直す。
+    // 差分が違えば読み直す。
     h.github
         .repo
         .lock()
@@ -1216,7 +1261,11 @@ fn reads_a_quiet_draft_and_marks_it_ready_when_enqueued() {
     h.wait(review::DRAFT_QUIET_SECS);
     h.tick();
     assert!(h.reviewer.requests()[0].draft);
-    assert_eq!(h.writes(), ["ready #1", "label #1 queue"]);
+    // 件を記録するまで、`auto-merge.yml` が自動マージを有効にしないようにする。
+    assert_eq!(
+        h.writes(),
+        ["label #1 merge:held", "ready #1", "label #1 queue"]
+    );
 }
 
 #[test]
@@ -1508,12 +1557,12 @@ fn a_conflicted_pr_loses_auto_merge_until_the_conflict_is_fixed() {
     let h = catching_up(&[1, 2]);
     set_pr(&h, 1, |pr| pr.branch_state = BranchState::Conflicted);
     h.tick();
-    // 衝突した #1 は自動マージを外してラベルを付け、#2 を追いつかせる。
+    // 衝突した #1 はラベルを付けてから自動マージを外し、#2 を追いつかせる。
     assert_eq!(
         h.writes(),
         [
-            "auto-merge #1 off",
             "label #1 merge:conflict",
+            "auto-merge #1 off",
             "update #2 h2"
         ]
     );
@@ -1745,6 +1794,7 @@ fn choose(h: &Harness, id: &AttentionId, index: u32) {
                     edits: None,
                 }),
                 idempotency_key: h.key(),
+                approval: None,
             },
         )
         .unwrap();
@@ -2191,5 +2241,284 @@ fn the_second_reviewers_text_cannot_cut_the_record_short() {
     );
 }
 
+// ---- #773：Running に戻ったあとの個別排他（保護範囲）が、merge／review 系の書込みを止める ----
+
+fn other_repo_scope() -> deck_api::BotScope {
+    deck_api::BotScope {
+        kind: deck_api::BotScopeKind::RepoAll,
+        repo: Some("example/other".into()),
+        partition: None,
+    }
+}
+
+fn this_repo_scope() -> deck_api::BotScope {
+    deck_api::BotScope {
+        kind: deck_api::BotScopeKind::RepoAll,
+        repo: Some("example/project-deck".into()),
+        partition: None,
+    }
+}
+
+/// 書込み門の単位試験：重なる保護範囲は断り、重ならない範囲・失効した排他は通す。停止中は理由が違う。
+#[test]
+fn the_scope_gate_refuses_only_overlapping_protected_scopes() {
+    let h = harness();
+    let here = this_repo_scope();
+    assert!(h.service.bot_scope_gate(&here).is_ok());
+    h.service.bot_test_exclusion(other_repo_scope(), true);
+    assert!(
+        h.service.bot_scope_gate(&here).is_ok(),
+        "別 repo の排他は無関係"
+    );
+    h.service.bot_test_exclusion(here.clone(), true);
+    let refused = h.service.bot_scope_gate(&here).unwrap_err();
+    assert_eq!(refused.kind, ApiErrorKind::Conflict);
+    assert!(
+        refused.message.contains("bot_pause_handoff_scope_held"),
+        "{refused:?}"
+    );
+    // 同じ repo の区画も、repo 全体の排他に重なる。instance 全体を要る書込みも断る。
+    let partition = deck_api::BotScope {
+        kind: deck_api::BotScopeKind::Partition,
+        repo: here.repo.clone(),
+        partition: Some("lane-a".into()),
+    };
+    assert!(h.service.bot_scope_gate(&partition).is_err());
+    assert!(h.service.bot_exclusion_gate(&here).is_err());
+    assert!(!h.service.bot_repo_writable(&repo()));
+    h.service.bot_test_clear_exclusions();
+    assert!(h.service.bot_scope_gate(&here).is_ok());
+    assert!(h.service.bot_repo_writable(&repo()));
+}
+
+/// 保護範囲の repo では、定期の処理（自動の投入・件の更新）も、利用者の投入・取り外しも書込みをしない。
+#[test]
+fn a_protected_repo_gets_no_queue_writes_while_running() {
+    let h = harness_with(|c| c.auto_enqueue = true);
+    h.open_pr(1);
+    h.open_pr(2);
+    let first = h.enqueue(1);
+    assert_eq!(h.writes(), ["label #1 queue"]);
+
+    h.service.bot_test_exclusion(this_repo_scope(), true);
+    // 利用者の投入・取り外しは 409 で、ラベルも件も変わらない。
+    let refused = h
+        .service
+        .enqueue_pr(EnqueuePrRequest {
+            project: project(),
+            pr: item(2),
+            idempotency_key: h.key(),
+        })
+        .unwrap_err();
+    assert_eq!(refused.kind, ApiErrorKind::Conflict);
+    let refused = h
+        .service
+        .remove_merge_queue_entry(
+            &first.id,
+            MergeQueueEntryRequest {
+                idempotency_key: h.key(),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(refused.kind, ApiErrorKind::Conflict);
+    // 定期の処理は、auto_enqueue があっても #2 にラベルを付けない。
+    h.tick();
+    h.tick();
+    assert_eq!(h.writes(), ["label #1 queue"]);
+    assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
+    assert!(
+        h.service
+            .queue_entries()
+            .unwrap()
+            .iter()
+            .all(|e| e.pr.number().0 != 2)
+    );
+
+    // 別 repo の排他だけなら、書込みは止まらない。
+    h.service.bot_test_clear_exclusions();
+    h.service.bot_test_exclusion(other_repo_scope(), true);
+    h.tick();
+    assert_eq!(h.writes(), ["label #1 queue", "label #2 queue"]);
+}
+
+/// 保護範囲の repo では、レビューと結果の保存だけを行い、キューには入れない。排他が外れたら、読み直さずに進める。
+#[test]
+fn a_protected_repo_gets_no_review_writes_while_running() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.service.bot_test_exclusion(this_repo_scope(), true);
+    h.tick();
+    h.tick();
+    assert_eq!(h.reviewer.requests().len(), 1);
+    assert_eq!(h.review(1).state, PrReviewState::Judging);
+    assert!(h.service.queue_entries().unwrap().is_empty());
+    assert!(h.writes().is_empty());
+
+    h.service.bot_test_clear_exclusions();
+    h.tick();
+    assert_eq!(h.reviewer.requests().len(), 1);
+    assert_eq!(h.writes(), ["label #1 queue"]);
+}
+
+#[test]
+fn mark_ready_is_tracked_in_the_issuance_ledger_and_unknown_results_stay_open() {
+    use super::bot_control::ledger::{IssuanceKind, IssuanceState};
+    // 成功：送信の前に記録され、結果を残して確定する。
+    let h = reviewing(true);
+    h.open_pr(1);
+    h.github.repo.lock().unwrap().prs.get_mut(&1).unwrap().state = PrState::Draft;
+    h.tick();
+    h.wait(review::DRAFT_QUIET_SECS);
+    h.tick();
+    assert_eq!(
+        h.writes(),
+        ["label #1 merge:held", "ready #1", "label #1 queue"]
+    );
+    assert!(
+        h.service
+            .bot_test_issuance()
+            .contains(&(IssuanceKind::MarkReady, IssuanceState::Settled))
+    );
+
+    // 結果不明：記録は Unresolved のまま開いて残り、同じ対象を再送しない（停止側の確定も止める）。
+    let h = reviewing(true);
+    h.open_pr(1);
+    {
+        let mut repo = h.github.repo.lock().unwrap();
+        repo.prs.get_mut(&1).unwrap().state = PrState::Draft;
+        repo.ready_error = Some(SourceError::Failed("timeout".into()));
+    }
+    h.tick();
+    h.wait(review::DRAFT_QUIET_SECS);
+    h.tick();
+    h.tick();
+    assert_eq!(h.writes().iter().filter(|w| *w == "ready #1").count(), 1);
+    assert!(
+        h.service
+            .bot_test_issuance()
+            .contains(&(IssuanceKind::MarkReady, IssuanceState::Unresolved))
+    );
+}
+
+#[test]
+fn mark_ready_is_not_sent_to_a_protected_repo() {
+    let h = reviewing(true);
+    h.open_pr(1);
+    h.github.repo.lock().unwrap().prs.get_mut(&1).unwrap().state = PrState::Draft;
+    h.service.bot_test_exclusion(this_repo_scope(), true);
+    h.tick();
+    h.wait(review::DRAFT_QUIET_SECS);
+    h.tick();
+    assert!(h.writes().is_empty());
+    assert!(h.service.bot_test_issuance().is_empty());
+}
+
+// ---- #773：Auto_review の保存・起票・Ready 化・auto_add の各境界に、本物の停止を差し込む ----
+
+/// 停止（`pause`）を差し込んだあとの共通の確認：Pausing に入り、新規の外部発行・キューの件・判断待ちがない。
+/// 以後の定期の処理を何回回しても増えない。
+fn assert_fenced_and_idle(h: &Harness, number: u32) {
+    assert_eq!(
+        h.service.bot_status().unwrap().phase,
+        deck_api::BotPhase::Pausing
+    );
+    assert!(!h.service.bot_running());
+    for _ in 0..3 {
+        h.tick();
+    }
+    assert!(h.service.queue_entries().unwrap().is_empty(), "件を作った");
+    assert!(
+        test_ideas_attention(h, number).is_none(),
+        "判断待ちを起票した"
+    );
+    assert!(h.issues.0.lock().unwrap().is_empty(), "Issue を起票した");
+}
+
+#[test]
+fn a_pause_between_taking_the_review_result_and_saving_it_saves_the_result_and_writes_nothing() {
+    let h = reviewing(false);
+    pr_with_test_ideas(&h, 1);
+    h.service.bot_test_pause_at("result_taken");
+    h.tick();
+    assert_fenced_and_idle(&h, 1);
+    assert!(h.writes().is_empty(), "{:?}", h.writes());
+    // 結果は保存され、キューに入れるかの判断は再開後に残る。
+    let review = h.review(1);
+    assert_eq!(review.state, PrReviewState::Judging);
+    assert!(review.review.is_some());
+    assert!(review.message.unwrap().contains("停止中"));
+    assert!(h.service.bot_test_issuance().is_empty());
+}
+
+#[test]
+fn a_pause_right_after_the_result_is_saved_files_nothing() {
+    let h = reviewing(false);
+    pr_with_test_ideas(&h, 1);
+    h.service.bot_test_pause_at("judging_saved");
+    h.tick();
+    assert_fenced_and_idle(&h, 1);
+    // 結果は保存済み（Judging）で、起票・外部発行は行っていない。
+    assert_eq!(h.review(1).state, PrReviewState::Judging);
+    assert!(h.writes().is_empty(), "{:?}", h.writes());
+    assert!(h.service.bot_test_issuance().is_empty());
+}
+
+#[test]
+fn a_pause_just_before_ready_sends_no_ready() {
+    let h = reviewing(true);
+    h.open_pr(1);
+    h.github.repo.lock().unwrap().prs.get_mut(&1).unwrap().state = PrState::Draft;
+    h.tick();
+    h.wait(review::DRAFT_QUIET_SECS);
+    h.service.bot_test_pause_at("before_ready");
+    h.tick();
+    assert_fenced_and_idle(&h, 1);
+    assert!(h.writes().is_empty(), "{:?}", h.writes());
+    assert!(h.service.bot_test_issuance().is_empty());
+}
+
+#[test]
+fn a_pause_right_after_ready_goes_no_further_than_the_ledgered_ready() {
+    use super::bot_control::ledger::{IssuanceKind, IssuanceState};
+    let h = reviewing(true);
+    h.open_pr(1);
+    h.github.repo.lock().unwrap().prs.get_mut(&1).unwrap().state = PrState::Draft;
+    h.tick();
+    h.wait(review::DRAFT_QUIET_SECS);
+    h.service.bot_test_pause_at("ready_sent");
+    h.tick();
+    assert_fenced_and_idle(&h, 1);
+    // 送った印と Ready 化は台帳に1件ずつ（結果つき）。ラベル（auto_add）は付けない。
+    assert_eq!(h.writes(), ["label #1 merge:held", "ready #1"]);
+    let mut sent = h.service.bot_test_issuance();
+    sent.sort_by_key(|(kind, _)| *kind == IssuanceKind::MarkReady);
+    assert_eq!(
+        sent,
+        vec![
+            (IssuanceKind::Maintenance, IssuanceState::Settled),
+            (IssuanceKind::MarkReady, IssuanceState::Settled)
+        ]
+    );
+}
+
+#[test]
+fn a_pause_just_before_auto_add_puts_no_label_and_makes_no_entry() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.service.bot_test_pause_at("before_auto_add");
+    h.tick();
+    assert_fenced_and_idle(&h, 1);
+    assert!(h.writes().is_empty(), "{:?}", h.writes());
+    assert!(h.service.bot_test_issuance().is_empty());
+}
+
+/// bot が送る文の入口に、停止と保護を差し込む（#773）。
+mod bot_send;
+/// 定期の処理の書き込みと外部発行台帳（#773）。
+mod ledger;
+/// 停止中と保護中の自動レビュー（#773）。
+mod paused_review;
 /// 題か本文だけを直した差し戻しの読み直し（#786）。
 mod reread;
+/// テストの案の行と、Issue の作り直し（#773）。
+mod test_ideas;

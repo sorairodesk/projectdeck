@@ -3,7 +3,6 @@
 
 use deck_api::{IdempotencyKey, MessageRef, ProjectId, ThreadAnchor};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::base::ClientError;
 use crate::client;
@@ -11,6 +10,7 @@ use crate::route;
 use crate::sync::Shared;
 use crate::threads::{OriginThread, OriginThreads};
 use crate::view::load::load;
+use crate::view::small::{click_fn, memo, spawn_local};
 
 /// 会話の発言から作ったスレッドの表。会話の画面が [`ThreadLinks::provide`] で渡し、発言ごとの
 /// [`StartThreadButton`] が引く。
@@ -27,8 +27,8 @@ impl ThreadLinks {
         shared: Shared,
         project: impl Fn() -> Option<ProjectId> + Send + Sync + 'static,
     ) -> Self {
-        let project = Memo::new(move |_| project());
-        let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
+        let project = memo(move |_| project());
+        let saver = memo(move |_| shared.mode.get().mode.is_saver());
         let listed = load(move || {
             let project = if saver.get() {
                 None
@@ -43,7 +43,7 @@ impl ThreadLinks {
                 }
             }
         });
-        let links = Self(Memo::new(move |last: Option<&OriginThreads>| {
+        let links = Self(memo(move |last: Option<&OriginThreads>| {
             listed.data.with(|page| match page {
                 Some(Some(page)) => OriginThreads::new(&page.threads),
                 _ => last.cloned().unwrap_or_default(),
@@ -115,7 +115,7 @@ pub fn StartThreadButton(
             title="この発言を起点に新しいスレッドを作り、別の画面で腰を据えて相談を続ける"
             aria-label=label
             disabled=move || busy.get()
-            on:click=start
+            on:click=click_fn(start)
         >
             "スレッドを作る"
         </button>
@@ -135,7 +135,7 @@ fn MadeThreads(
     /// どの発言か（[`StartThreadButton`] の `of`）。
     of: String,
 ) -> impl IntoView {
-    let threads = Memo::new(move |_| links.0.with(|table| table.of(&message).to_vec()));
+    let threads = memo(move |_| links.0.with(|table| table.of(&message).to_vec()));
     let of = StoredValue::new(of);
     // 一覧を読み直しても、開いたままにする。
     let open = RwSignal::new(false);
@@ -168,7 +168,7 @@ fn MadeThreads(
                         aria-expanded=move || open.get().to_string()
                         aria-label=label
                         data-ui="post-threads"
-                        on:click=move |_| open.update(|open| *open = !*open)
+                        on:click=click_fn(move |_| open.update(|open| *open = !*open))
                     >
                         {text}
                     </button>

@@ -73,3 +73,24 @@ jobs:
         run: cargo install --locked wasm-opt@0.116.1
       - name: deck-web の WASM の大きさ
         run: crates/deck-web/build.sh --check-size
+
+  # develop で落ちたら、最後に緑だったあとに入った PR にコメントで知らせる（develop_ci.py の report）。
+  develop-red:
+    needs: [size]
+    # 時間切れの job は、失敗でなく cancelled になる（実行ごと止めたときは cancelled() が真なので知らせない）。
+    if: ${{ !cancelled() && (failure() || contains(needs.*.result, 'cancelled')) && github.ref == 'refs/heads/develop' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 緑のあとに入った PR に知らせる
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.run_id }}
+        run: python3 .github/scripts/develop_ci.py report --workflow wasm-size.yml --run-id "$RUN"
