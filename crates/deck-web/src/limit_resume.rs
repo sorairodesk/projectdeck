@@ -42,7 +42,10 @@ pub fn state_text(
         LimitStopState::GaveUp => left("続きが3回続けて枠切れで止まったため"),
         LimitStopState::Off => left("止まったとき、自動で続ける設定が切だったため"),
         LimitStopState::NotAdopted => left("採用した Track の作業ではないため"),
-        LimitStopState::TrackStopped => chat::LIMIT_TRACK_STOPPED.into(),
+        LimitStopState::TrackStopped => match hold {
+            Some(hold @ WaitHold::TrackAndBotStopped) => chat::limit_after(hold).into(),
+            _ => chat::LIMIT_TRACK_STOPPED.into(),
+        },
     }
 }
 
@@ -107,6 +110,9 @@ mod tests {
             stopped.contains("閉じていれば、この会話に話しかけるか"),
             "{stopped}"
         );
+        let hold = Some(WaitHold::TrackAndBotStopped);
+        let both = state_text(&stop(LimitStopState::TrackStopped), hold, time);
+        assert!(both.contains("bot を再開し") && !both.contains("話しかける"));
         for state in [
             LimitStopState::Expired,
             LimitStopState::GaveUp,

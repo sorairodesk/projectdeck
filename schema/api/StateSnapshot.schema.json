@@ -3246,6 +3246,11 @@
           "type": "string"
         },
         {
+          "const": "track_and_bot_stopped",
+          "description": "上の2つが重なっている。判断待ちの答えも、bot を再開するまで読まない。",
+          "type": "string"
+        },
+        {
           "const": "repo_protected",
           "description": "リポジトリの保護中（#773）。",
           "type": "string"

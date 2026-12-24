@@ -1,5 +1,6 @@
 //! 待っている会話が、待っていても進まないわけを画面に渡す（#1699）。
 
+use deck_agent::{LimitSignal, RateLimitKind};
 use serde_json::json;
 
 use crate::common::*;
@@ -27,6 +28,13 @@ async fn from_bot(app: &Router, id: &SessionId) {
     assert!(!is_error && text.contains("queued"), "{text}");
 }
 
+/// `session` が動いているまま停止して取り消し、そのリポジトリを保護する。
+fn protect(h: &Harness, session: &SessionId) {
+    register_sessions(h, Some(session));
+    pause_bot(h);
+    cancel_bot_pause(h);
+}
+
 fn waits_again(h: &Harness) {
     h.service.show_waits_again().unwrap();
 }
@@ -43,13 +51,102 @@ async fn a_queue_held_by_a_stopped_track_says_so() {
     let list = queue(&h, &id).await;
     assert_eq!((list.messages.len(), list.hold), (1, None));
     waits_again(&h);
-    let rev = h.state().await.rev;
     fail(&h, &id, "f3");
     look(&h);
     let list = queue(&h, &id).await;
     assert_eq!(list.messages.len(), 1);
     assert_eq!(list.hold, Some(WaitHold::TrackStopped));
+    let rev = h.state().await.rev;
+    waits_again(&h);
     assert!(h.state().await.rev > rev);
+    // bot も止めると、判断待ちで再開を選んでも、bot を再開するまで渡らない。
+    pause_bot(&h);
+    let both = Some(WaitHold::TrackAndBotStopped);
+    assert_eq!(queue(&h, &id).await.hold, both);
+    let open = h.state().await.attention;
+    let ask = open.iter().find(|a| a.id.0.starts_with("track-attempts:"));
+    let ask = ask.expect("失敗が続いたときの判断待ち").id.clone();
+    let resume = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![0],
+        edits: None,
+    });
+    let answered = answer(&h, &ask, resume, "resume").await;
+    assert!(answered.status().is_success());
+    look(&h);
+    assert_eq!(queue(&h, &id).await.hold, both);
+    resume_bot(&h);
+    look(&h);
+    let list = queue(&h, &id).await;
+    assert!(list.messages.is_empty() || list.hold.is_none(), "{list:?}");
+}
+
+/// リポジトリの保護中は、保護を解くまで渡らない。枠を待つ会話も同じ。
+#[tokio::test]
+async fn a_protected_repository_is_named_as_the_reason() {
+    let (h, app, id) = working().await;
+    from_bot(&app, &id).await;
+    protect(&h, &id);
+    assert_eq!(queue(&h, &id).await.hold, Some(WaitHold::RepoProtected));
+    let (h, _app, id) = working().await;
+    stop_by_limit(&h, &id, "t1");
+    look(&h);
+    protect(&h, &id);
+    let waits = h.state().await.limit_waits;
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].hold, Some(WaitHold::RepoProtected));
+}
+
+/// 「枠が戻ったら自動で続ける」を切にしたら、続けるとは言わない。入に戻せば、また言う。
+#[tokio::test]
+async fn a_limited_session_does_not_wait_while_the_setting_is_off() {
+    let (h, _app, id) = working().await;
+    stop_by_limit(&h, &id, "t1");
+    look(&h);
+    waits_again(&h);
+    assert_eq!(h.state().await.limit_waits.len(), 1);
+    for (enabled, waits) in [(false, 0), (true, 1)] {
+        let request = SetLimitResumeRequest { enabled };
+        h.service.set_limit_resume(request).unwrap();
+        let rev = h.state().await.rev;
+        waits_again(&h);
+        let state = h.state().await;
+        assert_eq!(state.limit_waits.len(), waits);
+        assert!(state.rev > rev);
+    }
+}
+
+/// bot 自身の会話は、どのリポジトリの保護でも止まらない。順番待ちが空なら、わけは付けない。
+#[tokio::test]
+async fn the_bots_own_session_is_not_held_by_a_protected_repository() {
+    let (h, _app, work) = working().await;
+    let sent = h
+        .say("/v2/coordinators/project-p/messages", "進めて", "s1")
+        .await;
+    let id = sent.session.clone();
+    let mut own = session(&id.0, SessionState::Working);
+    own.role = Some(SessionRole::Coordinator);
+    own.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    own.host = HostId(crate::limit_move::HERE.into());
+    let mut idle = own.clone();
+    idle.state = SessionState::Idle;
+    let turn = sent.outcome.turn_id.clone().unwrap().0;
+    let hit = LimitSignal::Hit(crate::limit_move::limit(&h, RateLimitKind::Session, 3_600));
+    crate::limit_move::signal(&h, &id, &turn, hit);
+    h.emit(vec![
+        DeckEvent::SessionUpdated(own),
+        finished(&id, &turn, true),
+        DeckEvent::SessionUpdated(idle),
+    ]);
+    protect(&h, &work);
+    let waits = h.state().await.limit_waits;
+    assert_eq!(
+        waits,
+        [LimitWaiting {
+            session: id,
+            hold: None
+        }]
+    );
+    assert_eq!(queue(&h, &work).await.hold, None);
 }
 
 /// bot を止めている間の順番待ちも同じ。止めた・再開したことは会話の状態を変えないが、版が進むので、画面が取り直せる。
@@ -90,6 +187,10 @@ async fn a_user_message_in_the_queue_is_not_held() {
     pause_bot(&h);
     let list = queue(&h, &id).await;
     assert_eq!((list.messages.len(), list.hold), (2, None));
+    // 前の実行の会話は、起こし直せるのが bot を再開してからなので、利用者の発言も待つ。
+    h.emit(vec![in_state(&id, SessionState::Unknown)]);
+    let hold = queue(&h, &id).await.hold;
+    assert_eq!(hold, Some(WaitHold::BotStopped));
 }
 
 /// 枠が戻るのを待つ会話は、状態の一覧で分かる。bot を止めている間は、カードも「戻ったら続ける」と言わない。

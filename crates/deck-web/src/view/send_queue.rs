@@ -138,11 +138,11 @@ pub fn QueuedMessages(
     });
     let rev = memo(move |_| shared.snapshot.with(|s| s.as_ref().map(|s| s.rev)));
     // 版はどの企画の出来事でも進み、エージェントが並んで動く間は1秒に何度も変わるので、まとめる。
-    // 相手がもう受け取れなければ、版が進んでも渡らない。
+    // 前の実行の会話も、渡せないわけが変わるので取り直す。
     let advanced = paced(shared, move || follow(rev));
     effect(move |seen: Option<()>| {
         advanced.track();
-        if seen.is_some() && !stuck.get_untracked() {
+        if seen.is_some() {
             maybe_passed();
         }
     });

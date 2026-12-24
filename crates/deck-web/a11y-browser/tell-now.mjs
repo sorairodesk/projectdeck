@@ -135,10 +135,10 @@ async function main() {
         ["bot_stopped", /^bot を再開したら/],
         ["repo_protected", /^リポジトリの保護を解いたら/],
         ["track_stopped", /作業の失敗が続いて止めている/],
+        ["track_and_bot_stopped", /bot を再開し、判断待ちで再開を選んだあと/],
       ]) {
         at.now.hold = hold;
-        await refresh(at);
-        // 状態の取り直しだけでは版が進まないので、順番待ちは開き直して取り直す。
+        // 状態の取り直しだけでは版が進まないので、開き直して取り直す。
         await at.page.reload();
         await shows(at, "queue-note", text);
         await photo(at, `wait-queue-${hold}`);

@@ -15,6 +15,8 @@ pub enum WaitHold {
     TrackStopped,
     /// bot を止めている（#773）。
     BotStopped,
+    /// 上の2つが重なっている。判断待ちの答えも、bot を再開するまで読まない。
+    TrackAndBotStopped,
     /// リポジトリの保護中（#773）。
     RepoProtected,
 }
