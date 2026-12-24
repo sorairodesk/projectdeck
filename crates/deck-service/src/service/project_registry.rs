@@ -24,8 +24,8 @@ use deck_sources::{
 use super::*;
 use crate::GhIdentities;
 use crate::project_registry::{
-    Around, PROJECTS_FILE, Place, Refusal, RefusalKind, Saved, UnusedKind, clean_name,
-    missing_repo, parse_repo, place, read, review, suggest, write,
+    Around, PROJECTS_FILE, Place, Refusal, RefusalKind, Renamed, Saved, UnusedKind, clean_name,
+    missing_repo, parse_repo, place, read, review, same_repo, suggest, suggest_name, write,
 };
 
 /// 足す前の確かめに使う、設定の値。
@@ -91,7 +91,14 @@ impl ProjectRegistry {
 
     /// 確かめる `gh` を呼ぶ。ロックを持って呼ばない。
     fn look_up(&self, repo: &RepoRef) -> Result<RepoLookup, ApiError> {
-        look_up_repo(self.rules.runner.as_ref(), &self.rules.accounts, repo).map_err(upstream)
+        look_up_repo(self.rules.runner.as_ref(), &self.rules.accounts, repo).map_err(|error| {
+            // アカウントのフォルダの道のりは、画面に出さない。
+            let dir = self.rules.accounts.config_dir(&repo.owner);
+            upstream(match dir.and_then(Path::to_str) {
+                Some(dir) => error.map_message(|text| text.replace(dir, "（gh の設定のフォルダ）")),
+                None => error,
+            })
+        })
     }
 
     fn has_clone(&self, repos: impl IntoIterator<Item = RepoRef>) -> bool {
@@ -159,7 +166,10 @@ type ProjectRegistryView = deck_api::ProjectRegistry;
 /// 足してよいかを決めるのに読む、DB の値。
 struct InDb {
     projects: Vec<ProjectSummary>,
+    /// 足すリポジトリの Track が残っている企画。
     with_tracks: Vec<ProjectId>,
+    /// GitHub で名前が変わっていれば、利用者が入れた前の名前と、その Track が残っている企画。
+    renamed: Option<(RepoRef, Vec<ProjectId>)>,
 }
 
 impl InDb {
@@ -169,6 +179,10 @@ impl InDb {
             saved,
             stored: &self.projects,
             with_tracks: &self.with_tracks,
+            renamed: self
+                .renamed
+                .as_ref()
+                .map(|(from, with_tracks)| Renamed { from, with_tracks }),
             accounts: &registry.rules.accounts,
             identities: &registry.rules.identities,
             exclude_names: &registry.rules.exclude_names,
@@ -232,7 +246,7 @@ impl Service {
                 });
             }
         };
-        let in_db = self.projects_in_db(&facts.repo)?;
+        let in_db = self.projects_in_db(&repo, &facts.repo)?;
         let mut around = in_db.around(registry, &saved);
         let (suggested, taken) = match suggest(&facts.repo, &around) {
             Ok(found) => (Some(found), None),
@@ -243,10 +257,10 @@ impl Service {
         }
         let (refusals, warnings) = review(&facts, None, &around);
         let suggested = suggested.map(|(id, resumes)| SuggestedProject {
-            name: resumes
-                .then(|| in_db.projects.iter().find(|p| p.id == id))
-                .flatten()
-                .map_or_else(|| facts.repo.name.clone(), |p| p.name.clone()),
+            name: {
+                let former = in_db.projects.iter().find(|p| resumes && p.id == id);
+                suggest_name(former.map_or(&facts.repo.name, |p| &p.name), &id)
+            },
             id,
             resumes,
         });
@@ -277,7 +291,7 @@ impl Service {
             // 同じ要求の再送なら、`gh` を呼ばずに残りだけを進める。
             let _adding = lock(&registry.adding);
             let saved = read(&registry.path).map_err(conflict)?;
-            let in_db = self.projects_in_db(&asked)?;
+            let in_db = self.projects_in_db(&asked, &asked)?;
             let around = in_db.around(registry, &saved);
             if place(&request.id, &name, &asked, &around) == Ok(Place::Already) {
                 return self.finish_adding(registry, saved);
@@ -290,7 +304,7 @@ impl Service {
         // 確かめている間に、ほかの要求が足しているかもしれない。
         let _adding = lock(&registry.adding);
         let mut saved = read(&registry.path).map_err(conflict)?;
-        let in_db = self.projects_in_db(&facts.repo)?;
+        let in_db = self.projects_in_db(&asked, &facts.repo)?;
         let around = in_db.around(registry, &saved);
         let repo = match place(&request.id, &name, &facts.repo, &around)? {
             Place::Already => return self.finish_adding(registry, saved),
@@ -360,31 +374,15 @@ impl Service {
             .map_err(|error| error.to_string())
     }
 
-    fn projects_in_db(&self, repo: &RepoRef) -> Result<InDb, ApiError> {
+    /// `asked` は利用者が入れた名前、`now` は GitHub が返した今の名前。
+    fn projects_in_db(&self, asked: &RepoRef, now: &RepoRef) -> Result<InDb, ApiError> {
         let state = lock(&self.inner).store.state()?;
-        let same = |own: &RepoRef| {
-            own.owner.eq_ignore_ascii_case(&repo.owner) && own.name.eq_ignore_ascii_case(&repo.name)
-        };
-        let works = state.works.iter().map(|work| &work.work);
-        let works = works
-            .filter(|work| same(&work.repo))
-            .map(|work| &work.project);
-        // 利用者が手でつないだだけの、ほかの企画の Track は数えない。
-        let tracks = state.tracks.iter().filter(|track| {
-            track.links.iter().any(|link| {
-                link.origin == LinkOrigin::Auto
-                    && link.item.github().is_some_and(|item| same(item.repo()))
-            })
-        });
-        let mut with_tracks: Vec<ProjectId> = works
-            .chain(tracks.map(|track| &track.project))
-            .cloned()
-            .collect();
-        with_tracks.sort();
-        with_tracks.dedup();
+        let renamed =
+            (!same_repo(asked, now)).then(|| (asked.clone(), projects_with_tracks(&state, asked)));
         Ok(InDb {
+            with_tracks: projects_with_tracks(&state, now),
+            renamed,
             projects: state.projects,
-            with_tracks,
         })
     }
 
@@ -403,4 +401,28 @@ impl Service {
             .map(ProjectRegistry::board_only)
             .unwrap_or_default()
     }
+}
+
+/// `repo` の作業か Track が残っている企画。
+fn projects_with_tracks(state: &StoredState, repo: &RepoRef) -> Vec<ProjectId> {
+    let works = state.works.iter().map(|work| &work.work);
+    let works = works.filter(|work| same_repo(&work.repo, repo));
+    // 利用者が手でつないだだけの、ほかの企画の Track は数えない。
+    let tracks = state.tracks.iter().filter(|track| {
+        track.links.iter().any(|link| {
+            link.origin == LinkOrigin::Auto
+                && link
+                    .item
+                    .github()
+                    .is_some_and(|item| same_repo(item.repo(), repo))
+        })
+    });
+    let mut projects: Vec<ProjectId> = works
+        .map(|work| &work.project)
+        .chain(tracks.map(|track| &track.project))
+        .cloned()
+        .collect();
+    projects.sort();
+    projects.dedup();
+    projects
 }

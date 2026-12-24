@@ -89,6 +89,8 @@ struct World {
     saved: Saved,
     stored: Vec<ProjectSummary>,
     with_tracks: Vec<ProjectId>,
+    /// 前の名前と、その Track が残っている企画。
+    renamed: Option<(RepoRef, Vec<ProjectId>)>,
     accounts: GhAccounts,
     identities: GhIdentities,
     exclude_names: Vec<String>,
@@ -104,6 +106,10 @@ impl World {
             saved: &self.saved,
             stored: &self.stored,
             with_tracks: &self.with_tracks,
+            renamed: self
+                .renamed
+                .as_ref()
+                .map(|(from, with_tracks)| Renamed { from, with_tracks }),
             accounts: &self.accounts,
             identities: &self.identities,
             exclude_names: &self.exclude_names,
@@ -499,6 +505,66 @@ fn the_exact_id_is_looked_up_first() {
     assert_eq!(world.place("a", "me/y"), resumes("me/y"));
 }
 
+/// GitHub で名前が変わったリポジトリは、前の名前で持つ企画があれば、別の企画として足せない。
+#[test]
+fn a_renamed_repository_is_still_held_under_its_old_name() {
+    // me/old は、今は me/new。
+    let renamed = |with_tracks: Vec<ProjectId>| Some((repo("me/old"), with_tracks));
+    let free = World {
+        renamed: renamed(vec![]),
+        ..World::default()
+    };
+    assert_eq!(free.place("new", "me/new"), Ok(Place::New));
+
+    let in_config = World {
+        config: vec![config("p", &["me/old"])],
+        ..free
+    };
+    let (_, message) = in_config.refused("new", "me/new");
+    assert!(
+        message.contains("設定のファイルの企画「p」にある"),
+        "{message}"
+    );
+    assert!(message.contains("me/new に名前が変わっている"), "{message}");
+    let added = World {
+        saved: saved(vec![item("app", "me/old", json!({}))]),
+        renamed: renamed(vec![]),
+        ..World::default()
+    };
+    let (_, message) = added.refused("new", "me/new");
+    assert!(message.contains("企画「app」にある"), "{message}");
+    assert_eq!(added.place("app", "me/new"), Ok(Place::Already));
+
+    // Track の残る企画は、前の名前のまま続ける。
+    let left = World {
+        stored: vec![stored("former", &["me/old"])],
+        renamed: renamed(vec![id("former")]),
+        ..World::default()
+    };
+    assert_eq!(left.place("former", "me/new"), resumes("me/old"));
+    let refusal = left.place("new", "me/new").unwrap_err();
+    assert_eq!(refusal.former, Some(id("former")));
+    let suggested = suggest(&repo("me/new"), &left.around()).unwrap();
+    assert_eq!(suggested, (id("former"), true));
+    // 今の名前を別の企画が持っていれば、前の名前でも続けられない。
+    let both = World {
+        config: vec![config("p", &["me/new"])],
+        ..left
+    };
+    assert!(
+        both.refused("former", "me/new")
+            .1
+            .contains("企画「p」にある")
+    );
+    // 今の名前で残っている記録があれば、そちらの続きにする。
+    let moved = World {
+        stored: vec![stored("former", &["me/old", "me/new"])],
+        config: vec![],
+        ..both
+    };
+    assert_eq!(moved.place("former", "me/new"), resumes("me/new"));
+}
+
 #[test]
 fn the_suggestion_can_be_added_as_it_is() {
     let suggested = |world: &World, target: &str| {
@@ -538,6 +604,18 @@ fn the_suggestion_can_be_added_as_it_is() {
         ..World::default()
     };
     assert_eq!(suggested(&removed, "me/app"), resumed);
+
+    // Track がなくても、書類と会話の残る前の ID を使う。
+    let trackless = World {
+        with_tracks: vec![],
+        ..former
+    };
+    assert_eq!(suggested(&trackless, "me/app"), resumed);
+
+    let named = |name: &str| suggest_name(name, &id("app"));
+    assert_eq!(named(&"名".repeat(100)), "名".repeat(80));
+    assert_eq!(named(" My\nApp "), "MyApp");
+    assert_eq!(named("\n"), "app");
 
     // ほかの企画が持つリポジトリは、どの ID でも足せない。
     assert!(

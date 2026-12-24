@@ -614,6 +614,67 @@ fn card_in(state: &StateSnapshot, project: &str) -> TrackId {
     track.id.clone()
 }
 
+/// GitHub で名前が変わったリポジトリを、設定に書いてある前の名前で入れても、二重には足せない。
+#[tokio::test]
+async fn a_renamed_repository_is_not_added_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let former = Setup {
+        config: vec![("p", "o/r"), ("former", "me/left")],
+        ..Setup::default()
+    };
+    drop(deck_with(dir.path(), former));
+    let deck = deck(dir.path());
+    deck.added("app", "me/app").await;
+    deck.gh.change(|found| {
+        let old = found["name"].as_str().unwrap().to_string();
+        found["name"] = format!("new-{old}").into();
+    });
+    for (old, holder) in [
+        ("o/r", "「p」"),
+        ("me/app", "「app」"),
+        ("me/left", "「former」"),
+    ] {
+        let other = wanted("other", old);
+        let refusal = deck.refused(&other, ApiErrorKind::Conflict).await;
+        assert!(refusal.contains(holder), "{refusal}");
+    }
+    assert_eq!(deck.check("o/r").await.suggested, None);
+    let check = deck.check("me/left").await;
+    assert_eq!(check.suggested.unwrap().id, id("former"));
+    // 続きは前の名前のまま。
+    let list = deck.added("former", "me/left").await;
+    assert_eq!(list.projects[1].repos, [repo("me/left")]);
+}
+
+/// 手でつないだだけの、ほかの企画の Track があっても足せる。
+#[tokio::test]
+async fn a_track_linked_by_hand_does_not_hold_the_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = deck(dir.path());
+    let track = card_in(&deck.state().await, "p");
+    let issue = TrackItem::Issue(GitHubItem::new(repo("me/app"), IssueNumber(9)));
+    let link = serde_json::to_value(link_request(issue, "link")).unwrap();
+    let path = format!("/v2/tracks/{track}/links");
+    let _: Value = read(deck.post(&path, &link).await).await;
+    assert_eq!(deck.added("app", "me/app").await.projects.len(), 1);
+}
+
+/// 別々の企画を本当に並べて足しても、1つも消えない。
+#[tokio::test]
+async fn projects_added_in_parallel_are_all_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = deck(dir.path());
+    std::thread::scope(|scope| {
+        for i in 0..24 {
+            let add = deck.adds(&format!("app-{}", i % 12), &format!("me/app-{}", i % 12));
+            scope.spawn(add);
+        }
+    });
+    assert_eq!(deck.list().await.projects.len(), 12);
+    deck.fetch();
+    assert_eq!(deck.repos_with_works().await.len(), 13);
+}
+
 /// 確かめるだけでは、何も書かない。
 #[tokio::test]
 async fn a_check_shows_what_would_be_added_and_writes_nothing() {
@@ -678,6 +739,17 @@ async fn only_a_person_at_the_screen_can_change_the_list() {
         .await;
         assert!(list.read_only.is_some());
     }
+    // `Origin` のない要求と、別のオリジンのページからの要求。
+    for origin in [None, Some("http://evil.example"), Some("null")] {
+        let body = Body::from(body.to_string());
+        let mut request = request(Who::Screen, "POST", PROJECT_REGISTRY, body);
+        request.headers_mut().remove(header::ORIGIN);
+        if let Some(origin) = origin {
+            let origin = origin.parse().unwrap();
+            request.headers_mut().insert(header::ORIGIN, origin);
+        }
+        error(deck.h.raw(request).await, ApiErrorKind::Forbidden).await;
+    }
     assert_eq!(deck.gh.calls(), asked);
     assert_eq!(deck.file(), None);
     let added = deck.send(Who::TailscaleScreen, PROJECT_REGISTRY, &body);
@@ -707,11 +779,17 @@ async fn removing_is_not_available_yet() {
     assert_eq!(deck.file(), before);
 }
 
-/// 看板だけの企画の Todo では、「承認なしで始める」にしていても bot は起きない。
+/// 看板だけの企画の Todo では、「承認なしで始める」にしていても bot は起きない。設定のファイルの企画は、
+/// clone がなくても今までどおり起きる。
 #[tokio::test]
 async fn todo_of_a_board_only_project_does_not_wake_the_bot() {
-    for (cloned, woken) in [(vec!["o/r"], 0), (vec!["o/r", "ME/app"], 1)] {
+    for (cloned, project, woken) in [
+        (vec!["o/r"], "app", 0),
+        (vec!["o/r", "ME/app"], "app", 1),
+        (vec![], "p", 1),
+    ] {
         let dir = tempfile::tempdir().unwrap();
+        let has_clone = cloned.contains(&"ME/app");
         let deck = deck_with(
             dir.path(),
             Setup {
@@ -720,13 +798,13 @@ async fn todo_of_a_board_only_project_does_not_wake_the_bot() {
             },
         );
         let list = deck.added("app", "me/app").await;
-        assert_eq!(list.projects[0].startable, woken == 1);
+        assert_eq!(list.projects[0].startable, has_clone);
         deck.fetch();
         let auto = json!({
-            "project": "app", "kind": "start_session", "mode": "auto", "idempotency_key": "auto",
+            "project": project, "kind": "start_session", "mode": "auto", "idempotency_key": "auto",
         });
-        let bot = json!({"project": "app"});
-        let track = card_in(&deck.state().await, "app");
+        let bot = json!({"project": project});
+        let track = card_in(&deck.state().await, project);
         let todo = json!({"column": "todo", "idempotency_key": "todo"});
         for (path, body) in [
             ("/v2/coordinators".to_string(), &bot),
@@ -737,7 +815,7 @@ async fn todo_of_a_board_only_project_does_not_wake_the_bot() {
         }
         deck.h.service.notify_todo_tracks().unwrap();
         deck.h.service.tick_coordinators();
-        assert_eq!(deck.h.launched().len(), woken);
+        assert_eq!(deck.h.launched().len(), woken, "{project}");
     }
 }
 
