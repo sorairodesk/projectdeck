@@ -39,6 +39,8 @@ pub(super) mod reason {
     pub(crate) const WORK_FINISHED: &str = "Track が Done かしまわれているので、そのままにした";
     pub(crate) const WITHDRAWN: &str =
         "続きを頼む前に、Track が採用（Todo・作業中・Preview）から外れたので、頼んでいない";
+    pub(crate) const PROJECT_REMOVED: &str =
+        "ターンの途中で止まったが、続きを頼む前に企画を外したので、頼んでいない";
     pub(crate) const USER_MOVED: &str = "ターンの途中で止まったが、続きを頼む前に利用者が発言したか、閉じたか、同じ作業を新しく始めたので、頼んでいない";
     pub(crate) const ASKED: &str =
         "権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした";

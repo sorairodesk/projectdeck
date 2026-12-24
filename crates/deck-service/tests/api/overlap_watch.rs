@@ -134,6 +134,19 @@ fn work_session(id: &SessionId, dir: &Path, state: SessionState) -> AgentSession
 }
 
 /// 開いている組ごとの判断待ち。
+/// ぶつかりを bot に知らせ、続いたので利用者に聞いたところ。
+pub(crate) async fn pair_asked(places: &Path) -> (Harness, AttentionItem) {
+    let store = MemoryStore::default();
+    let pair = conflicting_pair(store, None, places, true, SessionState::Idle).await;
+    let h = pair.h;
+    h.service.watch_overlaps().unwrap();
+    h.service.tick_coordinators();
+    h.advance(60 * 60);
+    h.service.watch_overlaps().unwrap();
+    let ask = pair_asks(&h).await.remove(0);
+    (h, ask)
+}
+
 async fn pair_asks(h: &Harness) -> Vec<AttentionItem> {
     h.state()
         .await

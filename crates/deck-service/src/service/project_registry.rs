@@ -29,7 +29,9 @@ use deck_sources::{
     look_up_repo,
 };
 
+use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{DotWrite, dot_requester, is_dot_write};
+use super::restart_record::reason::PROJECT_REMOVED;
 use super::*;
 use crate::GhIdentities;
 use crate::coordinator::coordinator_id;
@@ -446,7 +448,8 @@ impl Service {
     }
 
     /// 外した企画の、待っていた開始・続き・承認待ちをやめ、DB の企画を「使わない」にする。外したばかり（`fresh`）で
-    /// なければ、「使わない」になっているのは前に終えたしるしなので、何もしない。`runtime` のロックを持って呼ぶ。
+    /// なく「使わない」なら、前に終えているか、外す前から「使わない」だったので、外したあとに利用者が送った発言の
+    /// 続きは残す。`runtime` のロックを持って呼ぶ。
     fn stop_removed_project(
         &self,
         runtime: &mut dyn AgentRuntime,
@@ -457,46 +460,87 @@ impl Service {
         let Some(stored) = state.projects.iter().find(|p| &p.id == id) else {
             return Ok(());
         };
-        if !stored.active && !fresh {
-            return Ok(());
-        }
         self.drop_project_waits(runtime, &state, id);
-        // 枠が戻るのや更新が済むのを待つ会話も、Deck からは続けない。
-        for session in &state.sessions {
-            let mut targets = state.bindings.iter().filter(|b| b.session == session.id);
-            let own = targets.any(|b| project_of(&b.target, &state.tracks) == Some(id));
-            if own && session.role == Some(SessionRole::Work) && !is_ended(session.state) {
-                self.give_up_limit_stop(runtime, &session.id, true);
+        if stored.active || fresh {
+            for session in &state.sessions {
+                let mut targets = state.bindings.iter().filter(|b| b.session == session.id);
+                let own = targets.any(|b| project_of(&b.target, &state.tracks) == Some(id));
+                if own && session.role == Some(SessionRole::Work) && !is_ended(session.state) {
+                    self.drop_going_on(runtime, &session.id)?;
+                }
+            }
+            let dot = lock(&self.dots)
+                .get(&coordinator_id(id))
+                .and_then(|dot| dot.session());
+            if let Some(session) = dot {
+                self.give_up_limit_stop(runtime, &session, true);
             }
         }
-        self.withdraw_project_asks(&state, id)?;
+        self.withdraw_project_asks(runtime, &state, id)?;
         self.record_project_active(id, false)?;
         Ok(())
     }
 
+    /// 外した企画の作業の会話 `id` に、Deck から続きを頼まない：枠が戻るのや更新が済むのを待つ続き、再起動で止まった
+    /// 続き、まだ渡していない bot の発言。利用者の発言と、再開するかの判断待ちは残す。
+    fn drop_going_on(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+    ) -> Result<(), StoreError> {
+        self.give_up_limit_stop(runtime, id, true);
+        let paused = self.drop_continuation(runtime, id);
+        if lock(&self.dot_workers).drop_interrupted(id) || paused {
+            self.record_restart_handling(id, RestartAction::Left, PROJECT_REMOVED);
+        }
+        self.drop_waiting_bot_messages(id).map(|_| ())
+    }
+
     /// 企画 `id` の bot が開いた開始と送信の承認待ちと、ほかの bot が開いた、この企画の作業の開始の承認待ちを取り下げる。
-    /// 残すと、許可しても断られて閉じられない。
-    fn withdraw_project_asks(&self, state: &StoredState, id: &ProjectId) -> Result<(), ApiError> {
+    /// 残すと、許可しても断られて閉じられない。ほかの bot には、取り下げたことを知らせる。
+    fn withdraw_project_asks(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        state: &StoredState,
+        id: &ProjectId,
+    ) -> Result<(), ApiError> {
         let own = coordinator_id(id);
-        let mut inner = lock(&self.inner);
         let mut asks = Vec::new();
+        let mut others = Vec::new();
+        let mut inner = lock(&self.inner);
         for item in state.open_attention.iter().filter(|a| is_dot_write(&a.id)) {
             let Some(permission) = &item.permission else {
                 continue;
             };
-            let starts_here = match serde_json::from_str(&permission.input_preview) {
+            let starts = match serde_json::from_str(&permission.input_preview) {
                 Ok(DotWrite::StartSession { track, work, .. }) => {
-                    &work.project == id
-                        || project_of(&BindingTarget::Track(track), &state.tracks) == Some(id)
+                    let track = state.tracks.iter().find(|t| t.id == track);
+                    let here = &work.project == id || track.is_some_and(|t| &t.project == id);
+                    here.then_some((track, work.repo))
                 }
-                Ok(DotWrite::SendMessage { .. }) => false,
+                Ok(DotWrite::SendMessage { .. }) => None,
                 _ => continue,
             };
-            if starts_here || dot_requester(&mut inner, item)?.as_ref() == Some(&own) {
-                asks.push(item.id.clone());
+            let asker = dot_requester(&mut inner, item)?;
+            let by_own = asker.as_ref() == Some(&own);
+            if starts.is_none() && !by_own {
+                continue;
+            }
+            asks.push(item.id.clone());
+            if let (Some((track, repo)), Some(dot), false) = (starts, asker, by_own) {
+                let title = track.map_or("", |t| t.title.as_str());
+                let text = format!(
+                    "{WORKER_NOTICE}\n利用者が企画「{id}」を外したので、Track「{title}」の作業を始める承認待ちを取り下げました。\
+                     この企画の作業は始められません。"
+                );
+                others.push((dot, repo, text));
             }
         }
         self.supersede_owned(&mut inner, |_| true, None, &asks)?;
+        drop(inner);
+        for (dot, repo, text) in others {
+            self.queue_dot_result(runtime, &dot, vec![repo], text);
+        }
         Ok(())
     }
 

@@ -24,10 +24,11 @@ use super::attention_stale::cloud_asker;
 use super::bot_control::gate::{BotPermit, BotTarget};
 use super::cloud::is_cloud_ask;
 use super::dot_questions;
-use super::dot_writes::{DotWrite, is_dot_write};
+use super::dot_writes::{DotWrite, dot_requester, is_dot_write};
 use super::revive::ended_session;
 use super::send_queue::session_busy;
-use super::{Service, agent_error, bot_control, is_ended, lock, new_id};
+use super::{Service, agent_error, bot_control, conflict, is_ended, lock, new_id, project_of};
+use crate::coordinator::coordinator_id;
 
 /// [`Service::bot_send_to_session`] の結果。
 #[derive(Debug, Clone, PartialEq)]
@@ -166,7 +167,8 @@ impl Service {
     }
 
     /// Deck が利用者の代わりに `item` へ答えてよいか（おやすみモードと、期限が来たときの推す案）。答えると bot の仕事が
-    /// 先へ進むので、停止中と、その話のリポジトリの保護中は答えない。門は取らない。
+    /// 先へ進むので、停止中と、その話のリポジトリの保護中は答えない。外した企画の話も、利用者が答えるまで待つ
+    /// （#419）。門は取らない。
     pub(super) fn deck_may_answer(&self, item: &AttentionItem) -> bool {
         // 失敗が続いて止めている Track の作業も、先へ進めない（#1052）。
         if item
@@ -176,8 +178,11 @@ impl Service {
         {
             return false;
         }
-        match self.deck_answer_target(item) {
-            Ok(target) => self.bot.gate.allows(&target),
+        let found = self
+            .deck_answer_target(item)
+            .and_then(|target| Ok((self.concerns_removed(item, &target)?, target)));
+        match found {
+            Ok((removed, target)) => !removed && self.bot.gate.allows(&target),
             Err(error) => {
                 eprintln!(
                     "deck-service: 判断待ち {} の対象を読めないので、Deck からは答えない: {error}",
@@ -194,10 +199,53 @@ impl Service {
         item: &AttentionItem,
     ) -> Result<BotPermit<'_>, ApiError> {
         let target = self.deck_answer_target(item)?;
+        if self.concerns_removed(item, &target)? {
+            return Err(conflict("外した企画の判断待ちには、Deck からは答えない"));
+        }
         self.bot
             .gate
             .permit(&target)
             .ok_or_else(|| self.bot_refusal())
+    }
+
+    /// 判断待ちが、外した企画のものか：外した企画の bot が聞いたか、答えると進む仕事（`target`）がその企画だけの
+    /// リポジトリか、会話がその企画のもの。
+    fn concerns_removed(
+        &self,
+        item: &AttentionItem,
+        target: &BotTarget,
+    ) -> Result<bool, StoreError> {
+        let removed = self.removed_projects();
+        if removed.is_empty() {
+            return Ok(false);
+        }
+        let mut inner = lock(&self.inner);
+        let asker = match is_dot_write(&item.id) {
+            true => dot_requester(&mut inner, item)?,
+            false => dot_questions::asker(&item.id),
+        };
+        if asker.is_some_and(|dot| removed.iter().any(|id| coordinator_id(id) == dot)) {
+            return Ok(true);
+        }
+        let state = inner.store.state()?;
+        let mut bound = state
+            .bindings
+            .iter()
+            .filter(|b| item.session.as_ref() == Some(&b.session));
+        if bound.any(|b| project_of(&b.target, &state.tracks).is_some_and(|p| removed.contains(p)))
+        {
+            return Ok(true);
+        }
+        let BotTarget::Repos(repos) = target else {
+            return Ok(false);
+        };
+        let (gone, live): (Vec<_>, Vec<_>) =
+            state.projects.iter().partition(|p| removed.contains(&p.id));
+        let has =
+            |projects: &[&ProjectSummary], repo| projects.iter().any(|p| p.repos.contains(repo));
+        Ok(repos
+            .iter()
+            .any(|repo| has(&gone, repo) && !has(&live, repo)))
     }
 
     /// 停止中か保護中で断るときのエラー。

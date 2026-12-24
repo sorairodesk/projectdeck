@@ -8,6 +8,8 @@ use crate::limit_resume::{BACK, asked, stopped};
 use crate::overlap_watch::worktrees;
 use crate::start_queue::{badge, one_slot, put_state, start, started_session};
 
+mod leftovers;
+
 impl Deck {
     async fn remove(&self, name: &str) -> Response {
         self.post(REMOVE, &json!({"id": name})).await
@@ -597,6 +599,13 @@ async fn waiting_starts_and_approvals_are_withdrawn() {
     deck.removed("app").await;
     let left = deck.state().await.attention;
     assert_eq!(left.len(), 1, "{left:?}");
+    // 企画をまたぐ bot には、取り下げたことを知らせる。
+    deck.h.service.tick_coordinators();
+    let said = deck.said();
+    let told = said
+        .iter()
+        .filter(|t| t.contains("承認待ちを取り下げました"));
+    assert_eq!(told.count(), 1, "{said:#?}");
     // 外したあとは、承認を聞かずに断る。
     let (failed, text) = tool(&app, "global", "start_track_session", ask).await;
     assert!(failed && text.contains("外してある"), "{text}");
@@ -690,10 +699,18 @@ async fn a_board_only_project_does_not_fail_automatic_starts() {
 
 /// 企画 `p` を、画面から足した企画（手元の clone あり）として扱う Deck にする。
 fn register_p(h: &Harness, dir: &Path) {
-    let entry = json!({"projects": [{
+    register_p_as(h, dir, None);
+}
+
+/// [`register_p`] の、`removed_at` に外してあるもの。
+fn register_p_as(h: &Harness, dir: &Path, removed_at: Option<&str>) {
+    let mut entry = json!({"projects": [{
         "id": "p", "name": "P", "added_at": "2026-12-22T07:00:00Z",
         "repos": [{"owner": "o", "name": "r"}],
     }]});
+    if let Some(at) = removed_at {
+        entry["projects"][0]["removed_at"] = json!(at);
+    }
     fs::write(dir.join(FILE), entry.to_string()).unwrap();
     let rules = RepoRules {
         runner: Arc::new(Gh::default()),

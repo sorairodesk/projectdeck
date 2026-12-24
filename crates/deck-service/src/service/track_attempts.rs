@@ -656,7 +656,10 @@ impl Service {
                 attempts.save();
             }
             for (id, entry) in &attempts.file.tracks {
-                let Some(stop) = &entry.stop else {
+                // 外した企画の分は、聞くのも答えを読むのも、足し直すまで待つ（#419）。
+                let paused = (state.tracks.iter())
+                    .any(|t| &t.id == id && self.is_project_removed(&t.project));
+                let Some(stop) = entry.stop.as_ref().filter(|_| !paused) else {
                     continue;
                 };
                 match &stop.attention {
