@@ -1023,6 +1023,7 @@ impl Service {
                 let request = SendRequest {
                     text: format!("{}\n\n{WORK_GUIDE}", notice.text),
                     attachments: Vec::new(),
+                    interrupt: false,
                     idempotency_key: IdempotencyKey(match round {
                         Some(round) => format!("pr-notice:{}:r{round}", notice.key),
                         None => format!("pr-notice:{}", notice.key),

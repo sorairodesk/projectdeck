@@ -429,6 +429,7 @@ fn a_reopened_ask_is_closed_once_the_user_moves_the_conversation() {
 fn user_says(h: &Harness, text: &str) {
     let request = deck_api::SendRequest {
         text: text.into(),
+        interrupt: false,
         idempotency_key: IdempotencyKey(format!("say-{text}")),
         attachments: vec![],
     };

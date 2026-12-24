@@ -44,6 +44,13 @@ impl ClientError {
     pub fn needs_new_session(&self) -> bool {
         matches!(self, ClientError::Api(error) if error.hint == Some(ApiErrorHint::NewSession))
     }
+
+    /// サービスが発言を相手へ書いたが、届いたか分からないか。同じ鍵で送り直しても渡さないので、もう一度送るかは、
+    /// 会話を見た利用者が決める（#487）。
+    pub fn delivery_unknown(&self) -> bool {
+        matches!(self, ClientError::Api(error)
+            if error.approval_kind.as_deref() == Some(deck_api::approval_kinds::DELIVERY_UNKNOWN))
+    }
 }
 
 /// 通信量のモード。省通信では、サービスに途中経過の文字・長いツール出力・添付を送らせない。
@@ -158,7 +165,8 @@ mod tests {
             !ClientError::Api(conflict.clone().with_hint(ApiErrorHint::RetryLater))
                 .needs_new_session()
         );
-        assert!(!ClientError::Api(conflict).needs_new_session());
+        assert!(!ClientError::Api(conflict.clone()).needs_new_session());
+        assert!(!ClientError::Api(conflict).delivery_unknown());
         assert!(!ClientError::Offline("切れた".into()).needs_new_session());
     }
 

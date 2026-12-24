@@ -1109,6 +1109,10 @@ impl Service {
                     let reading = lock(&self.worker_reports).finish(turn);
                     // 止めたことを知らせに載せるので、先に数える（#1052）。
                     self.count_turn(turn, reading.as_ref(), &mut counted);
+                    // 「今すぐ伝える」で途中で止めたターン（#487）。会話はすぐ続くので、終わったとは知らせない。
+                    if turn.stop_reason.as_deref() == Some(deck_agent::OVERTAKEN) {
+                        continue;
+                    }
                     ended = reading.clone().map(|reading| (turn, reading));
                     (
                         &turn.session,

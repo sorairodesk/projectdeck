@@ -1300,8 +1300,8 @@ fn SessionComposer(
     tab: RwSignal<SessionTab>,
 ) -> impl IntoView {
     use crate::composer::DraftKey;
-    use crate::outbox::Outbox;
-    use crate::view::composer::{Composer, Draft};
+    use crate::outbox::{Outbox, Pending};
+    use crate::view::composer::{Composer, Draft, is_touch};
     use crate::view::send_queue::{
         OutboxView, QueueOwner, QueuedMessages, drain_outbox, resume_on_connect,
     };
@@ -1324,6 +1324,22 @@ fn SessionComposer(
     let busy = move || state.get().is_some_and(chat::is_busy);
     let ended = move || state.get().is_some_and(chat::is_ended);
 
+    // 「今すぐ伝える」（#487）。押すと確かめを出し、もう一度押すと送る。
+    let telling = RwSignal::new(false);
+    // 「今すぐ伝える」で送ったが、割り込めずに順番待ちに入った。次に送るまで知らせる。
+    let told_late = RwSignal::new(false);
+    let tell_button = NodeRef::<leptos::html::Button>::new();
+    let tell_panel = NodeRef::<leptos::html::Div>::new();
+    // 順番待ちの文が全部渡るか取り消されたら、「順番待ちに入れました」はもう要らない。
+    let any_queued = RwSignal::new(false);
+    effect(move |had: Option<bool>| {
+        let any = any_queued.get();
+        if had == Some(true) && !any {
+            told_late.set(false);
+        }
+        any
+    });
+
     // 順番待ちに入れたレビューの発言の鍵と、そこに入れたコメント。送れたら、そのコメントを外す
     // （送っている間に足したコメントは残す）。
     let review_sent = StoredValue::new(None::<(IdempotencyKey, Vec<u32>)>);
@@ -1336,8 +1352,15 @@ fn SessionComposer(
         drain_outbox(
             outbox,
             running,
-            move |body: String, attachments, key: IdempotencyKey| {
+            move |next: Pending| {
                 let session = session.clone();
+                let Pending {
+                    text: body,
+                    attachments,
+                    key,
+                    interrupt: now,
+                    ..
+                } = next;
                 let sent = review_sent
                     .try_with_value(|sent| match sent {
                         Some((sent_key, ids)) if *sent_key == key => Some(ids.clone()),
@@ -1346,7 +1369,10 @@ fn SessionComposer(
                     .flatten();
                 async move {
                     let result =
-                        client::send_message(&session, &body, attachments, key.clone()).await;
+                        client::send_message(&session, &body, attachments, now, key.clone()).await;
+                    if now && result.as_ref().is_ok_and(|sent| sent.queued) {
+                        told_late.try_set(true);
+                    }
                     if result.is_ok()
                         && let Some(ids) = sent
                     {
@@ -1375,7 +1401,48 @@ fn SessionComposer(
         outbox.update(|o| o.push_with(draft.text(), draft.staged().take(), client::new_key()));
         draft.clear();
         preview.set(false);
+        telling.set(false);
+        told_late.set(false);
         drain();
+    });
+    let can_tell_now = move || state.get().is_some_and(chat::can_tell_now);
+    // 前の文をまだ送り終えていなければ、その後ろに並んで「今すぐ」にならないので、押せなくする。
+    let tell_ready = move || draft.ready(!outbox.with(Outbox::is_empty));
+    let tell_now = move || {
+        if !untrack(tell_ready) {
+            return;
+        }
+        outbox.update(|o| o.push_now(draft.text(), draft.staged().take(), client::new_key()));
+        draft.clear();
+        preview.set(false);
+        telling.set(false);
+        told_late.set(false);
+        drain();
+        // 押したボタンは消えるので、焦点を書く欄へ戻す（指で触る端末では、キーボードを勝手に出さない）。
+        if !is_touch() {
+            draft.refocus();
+        }
+    };
+    // 確かめの間に作業が終わったら、割り込むものがないので閉じる（ふつうに送れる）。中のボタンにあった焦点は、
+    // 失わないよう書く欄へ移す。
+    effect(move |_| {
+        if can_tell_now() || !telling.get_untracked() {
+            return;
+        }
+        let inside = tell_panel.get_untracked().is_some_and(|panel| {
+            let active = document().active_element();
+            panel.contains(active.as_ref().map(AsRef::as_ref))
+        });
+        telling.set(false);
+        if inside {
+            draft.refocus();
+        }
+    });
+    // 指で触る端末では、下のタブに確かめのボタンが隠れるので、下まで送る。
+    effect(move |_| {
+        if telling.get() && is_touch() {
+            scroll_to_bottom();
+        }
     });
     // 溜めたレビューを1つの発言にして、入力欄と同じ道（順番待ち）で送る。終わったセッションと、
     // 送っている途中（前の文の結果を待っている）には送らない。
@@ -1510,6 +1577,7 @@ fn SessionComposer(
                 !paused.get() && (ended() || state.get() == Some(SessionState::Unknown))
             })
             paused=paused
+            any=any_queued
         />
         <ReviewPending
             review=review
@@ -1553,7 +1621,46 @@ fn SessionComposer(
                     "中断"
                 </button>
             </Show>
+            <Show when=can_tell_now>
+                <button
+                    type="button"
+                    node_ref=tell_button
+                    data-ui="tell-now"
+                    aria-expanded=move || telling.get().to_string()
+                    title="順番待ちを追い越して、作業中の Claude に今すぐ伝える"
+                    disabled=move || !tell_ready()
+                    // 続けて押した2つ目（ダブルクリック）は、確かめの文を読んでいないので数えない。
+                    on:click=click_fn(move |ev: leptos::ev::MouseEvent| {
+                        if ev.detail() <= 1 {
+                            telling.update(|t| *t = !*t);
+                        }
+                    })
+                >
+                    "今すぐ伝える"
+                </button>
+            </Show>
         </Composer>
+        <Show when=move || telling.get()>
+            <div class="tell-now" node_ref=tell_panel role="group" aria-label="今すぐ伝えるの確かめ" data-ui="tell-now-confirm">
+                <p role="status">{chat::TELL_NOW_NOTE}</p>
+                <div class="actions">
+                    <button type="button" class="primary" disabled=move || !tell_ready() on:click=click_fn(move |ev: leptos::ev::MouseEvent| {
+                        if ev.detail() <= 1 {
+                            tell_now();
+                        }
+                    })>
+                        "今の手を止めて伝える"
+                    </button>
+                    <button type="button" on:click=click_fn(move |_| {
+                        telling.set(false);
+                        if let Some(button) = tell_button.get_untracked() {
+                            let _ = button.focus();
+                        }
+                    })>"やめる"</button>
+                </div>
+            </div>
+        </Show>
+        {move || told_late.get().then(|| view! { <p class="hint" role="status">{chat::TELL_NOW_QUEUED}</p> })}
         {move || ended().then(|| view! { <p class="hint">"このセッションは終わっているので、送れません。続けるときは fork してください。"</p> })}
         {move || {
             let when = if state.get() == Some(SessionState::Queued) {
