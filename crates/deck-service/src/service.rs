@@ -159,6 +159,8 @@ mod start_queue;
 mod state;
 mod steps;
 mod subagent_watch;
+mod terminals;
+pub(crate) use terminals::{Caller, Open as OpenTerminal, no_terminals};
 mod thread_chat;
 mod threads;
 mod time_use;
@@ -468,6 +470,8 @@ pub struct Service {
     pub(crate) bot: bot_control::BotRuntime,
     /// このサービスが始めたプレビュー（`preview.rs`、#102）。
     previews: preview::Previews,
+    /// 作業場所で開くターミナル（`terminals.rs`、#170）。設定しなければ使えない。
+    terminals: std::sync::OnceLock<Arc<terminals::Terminals>>,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
     block_reads: Arc<tokio::sync::Semaphore>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
@@ -1029,6 +1033,7 @@ impl Service {
                 data_dir.join(crate::mcp_servers::MCP_SERVERS_FILE),
             ),
             previews: Default::default(),
+            terminals: Default::default(),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
             bot: Default::default(),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
@@ -1744,6 +1749,7 @@ impl Service {
         // 渡す。
         self.keep_dot_results();
         self.stop_previews();
+        self.stop_terminals();
     }
 
     // ---- 書き込み ----

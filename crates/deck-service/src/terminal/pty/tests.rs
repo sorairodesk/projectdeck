@@ -92,7 +92,8 @@ fn alive(pid: i32) -> bool {
 }
 
 async fn closed(terminal: &Terminal) -> Ended {
-    tokio::time::timeout(LONG, terminal.close()).await.unwrap()
+    terminal.close();
+    tokio::time::timeout(LONG, terminal.ended()).await.unwrap()
 }
 
 #[tokio::test]
@@ -395,7 +396,29 @@ async fn a_job_that_writes_on_after_exit_does_not_flood_the_screen() {
     while let Next::Output { bytes, .. } = tokio::time::timeout(LONG, view.next()).await.unwrap() {
         got += bytes.len() as u64;
     }
-    assert!(got <= MAX_LAG + LAST_LAG + CHUNK as u64, "{got}");
+    // 返事を待ちながら読む分と、最後に古いものを捨てて読む分。
+    assert!(got <= MAX_LAG + 2 * (LAST_LAG + CHUNK as u64), "{got}");
+}
+
+/// 画面が受け取り自体を止めていて、溜める所が埋まっていても、終わりの行は残る。
+#[tokio::test]
+async fn the_last_line_stays_even_when_the_screen_takes_nothing() {
+    let shell = Shell::open();
+    shell.read_until("ready> ").await;
+    let (_, mut view) = shell.terminal.attach(None, 0);
+    // 溜める量を少し超え、残りがカーネルに溜まったままシェルが終わる。
+    shell
+        .send("head -c 250000 /dev/zero | tr '\\0' z; echo la''st; exit 3\n")
+        .await;
+    let ended = tokio::time::timeout(LONG, shell.terminal.ended())
+        .await
+        .unwrap();
+    assert_eq!(ended.code, Some(3));
+    let mut seen = Vec::new();
+    while let Next::Output { bytes, .. } = tokio::time::timeout(LONG, view.next()).await.unwrap() {
+        seen.extend(bytes);
+    }
+    assert!(seen.ends_with(b"last\r\n"), "{} バイト", seen.len());
 }
 
 /// 行の編集を自分でしないものでも、Backspace は1文字を消す。

@@ -65,7 +65,17 @@ impl ApiToken {
 
     /// 要求のヘッダーにあるトークン（`Authorization: Bearer` か Cookie）のどれかが合うか。
     pub fn allows(&self, headers: &HeaderMap) -> bool {
-        presented_tokens(headers).any(|token| self.matches(token))
+        self.allows_bearer(headers) || self.allows_cookie(headers)
+    }
+
+    /// `Authorization: Bearer` のトークンが合うか。画面でないもの（エージェントなど）が使う。
+    pub(crate) fn allows_bearer(&self, headers: &HeaderMap) -> bool {
+        bearer_tokens(headers).any(|token| self.matches(token))
+    }
+
+    /// Cookie のトークンが合うか。ブラウザが勝手に付けるので、これだけでは画面からの要求とは分からない。
+    pub(crate) fn allows_cookie(&self, headers: &HeaderMap) -> bool {
+        cookie_tokens(headers).any(|token| self.matches(token))
     }
 }
 
@@ -153,19 +163,24 @@ fn split_login(login: &str) -> Option<(String, String)> {
         .then(|| (user.to_string(), domain.to_ascii_lowercase()))
 }
 
-/// 要求が出しているトークン。`Authorization: Bearer <トークン>` と、Cookie の [`TOKEN_COOKIE`]。
-fn presented_tokens(headers: &HeaderMap) -> impl Iterator<Item = &str> {
-    let bearer = headers
+/// 要求が出している `Authorization: Bearer <トークン>`。
+fn bearer_tokens(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
         .get_all(header::AUTHORIZATION)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .filter_map(|value| {
             let (scheme, token) = value.trim().split_once(' ')?;
             scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
-        });
-    let cookies =
-        cookies(headers, TOKEN_COOKIE).filter_map(|value| std::str::from_utf8(value).ok());
-    bearer.chain(cookies).filter(|token| !token.is_empty())
+        })
+        .filter(|token| !token.is_empty())
+}
+
+/// 要求が出している Cookie の [`TOKEN_COOKIE`]。
+fn cookie_tokens(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    cookies(headers, TOKEN_COOKIE)
+        .filter_map(|value| std::str::from_utf8(value).ok())
+        .filter(|token| !token.is_empty())
 }
 
 /// Cookie の `name=value` の1つを分ける。`=` がなければ、名前のない値として扱う（ブラウザもそう読む）。

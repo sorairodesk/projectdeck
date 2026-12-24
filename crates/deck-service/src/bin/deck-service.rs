@@ -618,6 +618,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     service.enable_notifications(notifications.clone())?;
     // おやすみモード（#412）。ON・OFF と終わる時刻を overnight.json に残す。
     service.load_overnight(settings.data_dir.join("overnight.json"))?;
+    // 作業場所で開くターミナル（#170）。使うかは画面のスイッチで決め、既定は切れている。
+    if !standby {
+        service.enable_terminals(&settings.data_dir, config.exclusions(Path::new(&home)))?;
+    }
     let mut background = Vec::new();
     if !standby {
         background = spawn_background(service.clone(), config.intervals());
@@ -824,7 +828,8 @@ fn spawn_cleanup(service: Arc<Service>, workspaces: Workspaces) -> tokio::task::
                 let sessions = || {
                     service
                         .snapshot()
-                        .map(|state| state.sessions)
+                        // 端末を開いている worktree には触らない。
+                        .map(|state| service.hold_for_terminals(state.sessions))
                         .map_err(|error| error.message)
                 };
                 Ok::<_, String>(workspaces.clean_merged(&state.works, sessions))

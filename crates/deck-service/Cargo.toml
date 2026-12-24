@@ -12,7 +12,8 @@ decision_explanation_ordinary_enrollment = ["deck-store/decision_explanation_ord
 
 [dependencies]
 # HTTP サーバー、ルーティング、SSE（keep-alive のコメント行まで持つ）。
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
+# `ws` は端末（#170）の WebSocket。
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "ws"] }
 # 会話の記録（JSONL）に base64 で入っている添付の画像を取り出して返す（deck-agent と同じ crate）。
 base64.workspace = true
 deck-agent = { path = "../deck-agent" }
@@ -21,6 +22,8 @@ deck-sources = { path = "../deck-sources" }
 deck-store = { path = "../deck-store" }
 # Web の配信物（WASM は数 MB）を1回だけ gzip にして使い回す。tower-http の圧縮は要求のたびに走る。
 flate2 = "1"
+# 端末の WebSocket（#170）を、受ける側と送る側に分けて同時に動かす（axum が使っている crate）。
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 # 同じく brotli も1回だけ作って使い回す（WASM は gzip より3割ほど小さくなる）。重いので裏で作る。
 brotli = "9"
 # プレビューの入口（#102）：dev server の応答の頭を読む。
@@ -57,6 +60,8 @@ rustix = { version = "1", features = ["fs", "process", "termios"] }
 pty-process = { version = "0.5.4", features = ["async"] }
 
 [dev-dependencies]
+# 端末（#170）の WebSocket が、本物の入口を通してもつながることを確かめる。
+deck-entry = { path = "../deck-entry" }
 http-body-util = "0.1"
 # 判断の説明パック（#246）の試験で保存した行（パック・原因・登録）を直接数えるのと、保存の途中で失敗する形
 # （トリガー）を SQLite に仕込む試験に使う（deck-store の試験と同じ版・設定）。
@@ -65,6 +70,8 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 # 30秒ごとのコメント行を、時計を進めて確かめる。
 tokio = { version = "1", features = ["test-util"] }
+# 端末（#170）の WebSocket につなぐ側（axum が使っているのと同じ版）。
+tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }
 
 [lints]
