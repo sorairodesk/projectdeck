@@ -338,6 +338,13 @@ where
         if handle.input.unknown() {
             return Err(AgentError::InputStuck);
         }
+        // 終わったと分かっていて子孫を待っているだけなら、状態を変えずに断る。実行役が列に入れただけの発言が、
+        // 受け付けたように見えて失われないようにする。
+        if self.unreaped.contains_key(session)
+            && let Some(exit) = lock(&handle.child).try_wait()?
+        {
+            return Err(AgentError::Exited { code: exit.code });
+        }
         let (value, replies) = {
             let mut machine = lock(&handle.machine);
             let (value, out) = change(&mut **machine)?;

@@ -647,8 +647,9 @@ impl Service {
         };
         // `ProcessPool` の順番待ちには入れない。空くまで、この表で待つ。
         if !runtime.can_run_now(id) {
-            // 止めてある会話は、枠が空くまで起こせない。プールに並ばないので、ここで場所を頼む。
-            if runtime.parked_sessions().contains(id) {
+            // 止めてある会話は、枠が空くまで起こせない。プールに並ばないので、ここで場所を頼む。前のプロセスが
+            // 消えるのを待っている会話は、場所を空けても起こせないので頼まない。
+            if runtime.parked_sessions().contains(id) && !runtime.unreaped().contains(id) {
                 self.want_room();
             }
             return Handed::No;

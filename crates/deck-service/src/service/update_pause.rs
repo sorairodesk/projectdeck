@@ -56,9 +56,10 @@ pub(super) struct UpdatePause {
 }
 
 impl UpdatePause {
-    /// ドレインに入る。
+    /// ドレインに入る。その間は渡さないので、枠を待った長さは数え直す。
     pub fn begin(&mut self, pause: bool) {
         self.wanted = pause;
+        self.no_room_since = None;
     }
 }
 
@@ -481,8 +482,8 @@ impl Service {
         lock(&self.update_pause).wants_room = true;
     }
 
-    /// ドレインの間は渡さないので、枠を待った長さは数え直す。ドレインに入るのと入れ違いで終わった回が書いた始まりも
-    /// 消えるように、ドレインの間の回ごとに呼ぶ（#1550）。
+    /// 枠を待った長さを数え直す。ドレインに入る（[`UpdatePause::begin`]）のと入れ違いで終わった回が、始まりを
+    /// 書き直すことがあるので、ドレインの間の回ごとに呼ぶ（#1550）。
     pub(super) fn forget_room_wait(&self) {
         lock(&self.update_pause).no_room_since = None;
     }
