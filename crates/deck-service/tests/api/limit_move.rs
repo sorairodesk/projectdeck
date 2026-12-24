@@ -418,7 +418,7 @@ async fn a_conversation_that_goes_on_while_waiting_is_not_moved() {
     }
 }
 
-/// 待つ間に次のアカウントも使えなくなったら、待ち続けずに dot に知らせる。止まった会話は閉じない。
+/// 待つ間に次のアカウントも使えなくなったら、回すのをやめ、枠が戻ったあとに止まった会話を続ける。
 #[tokio::test]
 async fn the_move_is_dropped_when_the_next_account_is_gone() {
     let (h, app) = deck(TEAM_FIRST).await;
@@ -430,8 +430,14 @@ async fn the_move_is_dropped_when_the_next_account_is_gone() {
     look(&h);
     assert_eq!(starts(&h).len(), 1);
     assert!(closes(&h).is_empty());
-    assert_eq!(told(&h, "次のアカウントでは続けられませんでした"), 1);
-    assert_eq!(badge(&h, 1).await, None);
+    // 枠が戻ったら Deck が続けるので、bot に頼み直させない（二重に続きが届く）。
+    assert_eq!(told(&h, "次のアカウントでは続けられませんでした"), 0);
+    let label = badge(&h, 1).await.unwrap();
+    assert!(label.contains("戻ったら同じ会話で続ける"), "{label}");
+    h.advance(3_600 + 60);
+    h.advance(600);
+    assert_eq!(sent_to(&h, &first, "Deck からの自動の知らせ"), 1);
+    assert_eq!(starts(&h).len(), 1);
 }
 
 /// 続きを待つ間にサービスを起こし直しても、1回だけ始まり、前の会話は終わった扱いになる。

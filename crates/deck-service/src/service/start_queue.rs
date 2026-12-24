@@ -550,7 +550,7 @@ impl Service {
             return;
         };
         self.mark_stopped_tracks(tracks);
-        self.mark_limited_tracks(tracks);
+        self.mark_limited_tracks(&queue, tracks);
         for track in tracks {
             let Some(id) = track["id"].as_str().map(|id| TrackId(id.to_owned())) else {
                 continue;
@@ -668,6 +668,9 @@ impl Service {
                         error.message
                     );
                     self.tell_dropped(&state, &waiting, &error.message);
+                    if let Some(from) = &waiting.moved_from {
+                        self.drop_limit_stop(from);
+                    }
                 }
                 Err(error)
             }
@@ -832,10 +835,31 @@ impl Service {
                     // 始めると枠と区画が変わるので、読み直す。
                     state = lock(&self.inner).store.state()?;
                 }
+                // 枠が戻ったら、Deck が止まった会話をそのまま続ける（`limit_resume.rs`）。
+                Err(error) if no_next && self.leave_to_reset(&state, &waiting) => {
+                    eprintln!(
+                        "deck-service: {id} は次のアカウントでも続けられないので、枠が戻るのを待つ: {}",
+                        error.message
+                    );
+                }
                 Err(error) => self.drop_waiting(runtime, &state, &waiting, &error.message),
             }
         }
         Ok(())
+    }
+
+    /// 次のアカウントへ回すのをやめ、止まった会話を、枠が戻ったあとに続けるほうへ渡す。続けるつもりのない会話か、
+    /// もう終わった会話なら、何もせずに `false`。
+    fn leave_to_reset(&self, state: &StoredState, waiting: &Waiting) -> bool {
+        let Some(from) = &waiting.moved_from else {
+            return false;
+        };
+        let live = |s: &AgentSession| &s.id == from && !is_ended(s.state);
+        let goes_on = state.sessions.iter().any(live) && self.limit_goes_on(from);
+        if goes_on {
+            lock(&self.start_queue).remove(&waiting.track);
+        }
+        goes_on
     }
 
     /// 始められないので待ちをやめ、頼んだ dot にわけを知らせる。
@@ -848,6 +872,10 @@ impl Service {
     ) {
         let id = &waiting.track;
         lock(&self.start_queue).remove(id);
+        // 続きは bot に任せるので、枠が戻っても Deck からは頼まない（#1223）。
+        if let Some(from) = &waiting.moved_from {
+            self.drop_limit_stop(from);
+        }
         eprintln!("deck-service: 空きを待っていた {id} を始められない: {reason}");
         self.tell_dropped(state, waiting, reason);
         let (Some(dot), DotWrite::StartSession { work, .. }) = (&waiting.dot, &waiting.write)

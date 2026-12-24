@@ -22,7 +22,7 @@ async fn write<T: DeserializeOwned + Send + 'static>(
             });
         }
     };
-    blocking(service, move |s| json(run(&s, body(&headers, &payload)?)?)).await
+    blocking(service, move |s| json(run(s, body(&headers, &payload)?)?)).await
 }
 
 async fn set(State(service): State<Arc<Service>>, headers: HeaderMap, payload: Body) -> Response {

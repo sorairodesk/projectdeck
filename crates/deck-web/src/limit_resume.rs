@@ -33,12 +33,17 @@ pub fn state_text(stop: &LimitStopped, time: impl Fn(Timestamp) -> String) -> St
     }
 }
 
-/// 自動の続きをやめられるか。
-pub fn can_cancel(state: LimitStopState) -> bool {
-    matches!(
-        state,
-        LimitStopState::Waiting | LimitStopState::TrackStopped
-    )
+/// 一覧から外すボタンの言葉。続きを頼んだあとは外せない。
+pub fn remove_label(state: LimitStopState) -> Option<&'static str> {
+    match state {
+        LimitStopState::Asked => None,
+        LimitStopState::Waiting | LimitStopState::TrackStopped | LimitStopState::Off => {
+            Some("この会話は続けない")
+        }
+        LimitStopState::Expired | LimitStopState::GaveUp | LimitStopState::NotAdopted => {
+            Some("一覧から外す")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -78,9 +83,12 @@ mod tests {
             LimitStopState::NotAdopted,
         ] {
             assert!(text(&stop(state)).starts_with("自動では続けません"));
-            assert!(!can_cancel(state));
         }
-        assert!(can_cancel(LimitStopState::Waiting));
+        assert_eq!(remove_label(LimitStopState::Asked), None);
+        let label = remove_label(LimitStopState::Waiting);
+        assert_eq!(label, Some("この会話は続けない"));
+        let label = remove_label(LimitStopState::Expired);
+        assert_eq!(label, Some("一覧から外す"));
     }
 
     #[test]

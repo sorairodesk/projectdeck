@@ -95,14 +95,14 @@ fn row(panel: Panel, stop: LimitStopped) -> impl IntoView {
                 <span class="hint">{format!("{} に停止", local_time(stop.stopped_at))}</span>
             </div>
             <span>{limit_resume::state_text(&stop, local_time)}</span>
-            {limit_resume::can_cancel(stop.state).then(|| view! {
+            {limit_resume::remove_label(stop.state).map(|label| view! {
                 <div class="actions">
                     <button
                         type="button"
                         disabled=move || panel.busy.get()
                         on:click=click_fn(move |_| panel.run(client::cancel_limit_resume(session.clone())))
                     >
-                        "この会話は続けない"
+                        {label}
                     </button>
                 </div>
             })}
