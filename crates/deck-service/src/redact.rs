@@ -224,19 +224,17 @@ fn header_end(text: &str, at: usize) -> usize {
         .map_or(text.len(), |found| at + found + close.len())
 }
 
-/// `from` 以降で最初の、秘密鍵の終わりの行（ダッシュ5つ・END・… PRIVATE KEY・ダッシュ5つ）。間は鍵の種類の名前
-/// （大文字・数字・空白）だけを認める。ほかの文字を認めると、文の途中の `-----END` や証明書の終わりの行から、
-/// 続く別の鍵の頭の行までを終わりの行と読み、その鍵の中身が残る（#1542）。
+/// `from` 以降で最初の、秘密鍵の終わりの行（ダッシュ5つ・END・… PRIVATE KEY・ダッシュ5つ）。間にダッシュ5つが
+/// あるものは認めない。認めると、文の途中の `-----END` や証明書の終わりの行から、続く別の鍵の頭の行までを終わりの
+/// 行と読み、その鍵の中身が残る（#1542）。
 fn key_footer(text: &str, from: usize) -> Option<Range<usize>> {
     let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
     let mut search = from;
     while let Some(found) = text[search..].find(&end_mark) {
         let at = search + found;
         let name = at + end_mark.len();
-        let name_end = text[name..]
-            .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' '))
-            .map_or(text.len(), |len| name + len);
-        if text[name..name_end].ends_with(KEY_KIND) && text[name_end..].starts_with(KEY_DASHES) {
+        let name_end = name + text[name..].find(KEY_DASHES)?;
+        if text[name..name_end].ends_with(KEY_KIND) {
             return Some(at..name_end + KEY_DASHES.len());
         }
         search = name;
@@ -2216,6 +2214,27 @@ mod tests {
                 let (out, _, _) = stream(&[&text[..at], &text[at..]]);
                 assert!(!out.contains("SECRET"), "{at}: {text}\n→ {out}");
             }
+        }
+    }
+
+    /// 終わりの行の名前が変わっていても、終わりの行と読む。鍵を探す正規表現やひな形に触れた文で、あとの文まで
+    /// 消さず、数字の入った名前の鍵の、短い行も残さない。
+    #[test]
+    fn a_footer_may_have_any_name() {
+        for name in [
+            "",
+            "ED25519 ",
+            "ML-DSA-65 ",
+            "[A-Z ]*",
+            "{kind} ",
+            "\u{1b}[0m RSA ",
+        ] {
+            let text = format!(
+                "前 {KEY_DASHES}{KEY_BEGIN} {name}{KEY_KIND}{KEY_DASHES}\nMIIE\nab12\n\
+                 {KEY_DASHES}{KEY_END_WORD} {name}{KEY_KIND}{KEY_DASHES} 後"
+            );
+            assert_eq!(redacted(&text), "前 [伏字: 秘密鍵] 後", "{name}");
+            assert_eq!(redacted_note(&text), "前 [伏字: 秘密鍵] 後", "{name}");
         }
     }
 
