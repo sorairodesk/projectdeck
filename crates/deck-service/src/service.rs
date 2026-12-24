@@ -164,6 +164,7 @@ mod threads;
 mod time_use;
 mod todo_notice;
 mod traces;
+mod track_leftover;
 mod track_order;
 mod track_places;
 mod tracks;
@@ -287,6 +288,8 @@ pub struct Service {
     pub(crate) dot_workers: Mutex<dot_workers::DotWorkers>,
     /// Todo の Track を dot に知らせた印（`todo_notice.rs`）。ほかのロックを持ったまま取ってよい。
     todo_notices: Mutex<todo_notice::TodoNotices>,
+    /// PR が merge されたまま残った Track の覚え（`track_leftover.rs`、#808）。中でほかのロックを取らない。
+    track_leftovers: Mutex<track_leftover::TrackLeftovers>,
     /// ホストの空きを待つ作業（`start_queue.rs`、#807）。ほかのロックを持ったまま取ってよい。
     start_queue: Mutex<start_queue::StartQueue>,
     /// 裏の作業が動いているセッション（`work_slots.rs`、#807）。ほかのロックを持ったまま取ってよい。
@@ -886,6 +889,7 @@ impl Service {
             dots: Mutex::default(),
             dot_workers: Mutex::new(dot_workers::DotWorkers::open(&deps.dots.dir)),
             todo_notices: Mutex::new(todo_notice::TodoNotices::open(&deps.dots.dir)),
+            track_leftovers: Mutex::new(track_leftover::TrackLeftovers::open(&deps.dots.dir)),
             start_queue: Mutex::new(start_queue::StartQueue::open(&deps.dots.dir)),
             background: Mutex::default(),
             stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
