@@ -290,7 +290,7 @@ fn a_missing_program_is_still_a_plain_spawn_failure_when_held() {
     use deck_agent::CliLauncher;
     let dir = work_dir("held-missing");
     let launcher = ProcessCliLauncher::default().with_program(dir.join("no-such-claude"));
-    let error = launcher.launch_held(&spec_for(&dir)).err().unwrap();
+    let error = launcher.launch_held(&spec_for(&dir)).err().unwrap().error;
     assert!(
         matches!(&error, deck_agent::AgentError::Spawn(m) if m.contains("見つからない")),
         "{error:?}"
