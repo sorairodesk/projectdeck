@@ -241,14 +241,11 @@ impl Service {
         if !duplicate || request.attachments.is_empty() {
             return;
         }
-        // もう印があれば、ここで断られる。
-        let Ok(prepared) = self.prepare_attachments(request) else {
-            return;
-        };
-        let images = prepared.text("");
+        let ids = &request.attachments;
+        let carries = |row: &QueuedRecord| ids.iter().all(|id| row.text.contains(&id.0));
         let waiting = lock(&self.inner).store.queued_messages(target);
-        if waiting.is_ok_and(|rows| rows.iter().any(|row| row.text.contains(&images))) {
-            self.mark_attachments_sent(&prepared);
+        if waiting.is_ok_and(|rows| rows.iter().any(carries)) {
+            self.mark_attachment_ids(ids);
         }
     }
 

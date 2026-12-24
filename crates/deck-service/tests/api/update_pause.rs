@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::bot_boots::{Host, host, root};
 use crate::common::*;
-use crate::send_queue::harness_failing_keys;
+use crate::send_queue::{harness_failing_keys, image_marked_when_kept};
 
 /// Deck が続きを頼む文の頭。
 const NOTICE: &str = "［Deck からの自動の知らせ］";
@@ -831,6 +831,20 @@ async fn a_message_sent_while_waiting_for_room_is_stored() {
     h.round();
     // 伝えることがなければ、発言だけを渡す。
     assert_eq!(h.sent_to(&id), ["こう直して"]);
+}
+
+/// 枠を待つ間の発言に添えた画像の印も、保存できたときだけ付く（#804）。
+#[tokio::test]
+async fn an_image_sent_while_waiting_for_room_is_marked_when_kept() {
+    let (h, failing) = harness_failing_keys();
+    let id = h.working("w").await;
+    h.drain();
+    h.halt(stop(&id), &[]);
+    h.set_room(false);
+    h.put_off();
+    let path = format!("/v2/sessions/{id}/messages");
+    image_marked_when_kept(&h, &failing, &path).await;
+    assert_eq!(h.session_queue(&id).await.len(), 1);
 }
 
 /// 知らせの付いた発言の返事を待つ間は、続きを別に頼まない。

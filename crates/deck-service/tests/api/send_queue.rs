@@ -3,6 +3,7 @@ use std::sync::atomic::AtomicBool;
 use crate::attachments::{upload, with_images};
 use crate::common::*;
 use crate::dot::{MESSAGES, dot_harness, written};
+use crate::duet::duet_tool;
 
 // ---- 送る欄の順番待ち ----
 
@@ -361,6 +362,20 @@ async fn kept_once(h: &Harness, failing: &AtomicBool, path: &str, queue: &str) {
     let outcome = again.get("outcome").unwrap_or(&again);
     assert_eq!(outcome["duplicate"], true);
     assert_eq!(texts().await, ["一度だけ"]);
+    image_marked_when_kept(h, failing, path).await;
+}
+
+/// 添えた画像は、保存に失敗したら「添えた」ことにせず、送り直しで使える。ためたあとは、別の発言に添えられない。
+pub(crate) async fn image_marked_when_kept(h: &Harness, failing: &AtomicBool, path: &str) {
+    let image: AttachmentRef = read(h.raw(upload("up", "image/png", small_png(1))).await).await;
+    let request = with_images("見て", &[&image], "image");
+    failing.store(true, Ordering::SeqCst);
+    assert!(!h.post(path, &request).await.status().is_success());
+    failing.store(false, Ordering::SeqCst);
+    let kept = h.post(path, &request).await;
+    assert!(kept.status().is_success(), "保存に失敗したのに印が付いた");
+    let other = with_images("また", &[&image], "other");
+    error(h.post(path, &other).await, ApiErrorKind::Invalid).await;
 }
 
 #[tokio::test]
@@ -373,7 +388,9 @@ async fn a_message_to_a_working_session_is_kept_with_its_key_or_not_at_all() {
     h.owned_state(&id, SessionState::Idle, SessionRole::Work);
     h.owned_state(&id, SessionState::Working, SessionRole::Work);
     h.owned_state(&id, SessionState::Idle, SessionRole::Work);
-    assert_eq!(h.sent_to(&id), ["一度だけ"]);
+    let sent = h.sent_to(&id);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[0] == "一度だけ" && sent[1].starts_with("見て"));
 }
 
 #[tokio::test]
@@ -410,6 +427,22 @@ async fn a_message_to_a_dot_while_draining_is_kept_with_its_key_or_not_at_all() 
     kept_once(&h, &failing, MESSAGES, &queue).await;
 }
 
+/// 鍵のない窓口からの発言も、版の切り替え中は保存先にためる。
+#[tokio::test]
+async fn a_gateway_message_to_a_dot_while_draining_is_kept() {
+    let h = harness();
+    let first = h.say(MESSAGES, "相談", "w1").await;
+    h.dot_turn(&first, 10, "はい", 100);
+    drain(&h).await;
+    let app = mcp_router(h.service.clone());
+    let arguments = serde_json::json!({ "dot": "global", "text": "今の状況は？" });
+    let (is_error, text) = duet_tool(&app, "send_to_dot", arguments).await;
+    assert!(!is_error, "{text}");
+    let queued = h.coordinator_queue("global").await;
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert!(queued[0].ends_with("今の状況は？"));
+}
+
 /// dot への発言に添える「送らなかった知らせ」の数は、保存に失敗しても失わず、送り直したときに1回だけ添える。
 #[tokio::test]
 async fn a_failed_save_keeps_the_count_of_notices_not_sent_to_the_dot() {
@@ -443,28 +476,6 @@ async fn a_failed_save_keeps_the_count_of_notices_not_sent_to_the_dot() {
     );
 }
 
-/// 添えた画像は、保存に失敗したら「添えた」ことにせず、送り直しで使える。
-#[tokio::test]
-async fn an_image_stays_free_until_its_message_is_kept() {
-    let (h, failing) = harness_failing_keys();
-    let id = h.start(SessionRole::Work, "k").await.session.id;
-    h.owned_state(&id, SessionState::Working, SessionRole::Work);
-    let path = format!("/v2/sessions/{id}/messages");
-    let image: AttachmentRef = read(h.raw(upload("a1", "image/png", small_png(1))).await).await;
-    let request = with_images("見て", &[&image], "i1");
-
-    failing.store(true, Ordering::SeqCst);
-    assert!(!h.post(&path, &request).await.status().is_success());
-    failing.store(false, Ordering::SeqCst);
-    assert!(h.session_queue(&id).await.is_empty());
-    let kept: SendOutcome = read(h.post(&path, &request).await).await;
-    assert!(kept.queued && !kept.duplicate);
-    assert_eq!(h.session_queue(&id).await.len(), 1);
-    // ためたあとは、別の発言に添えられない。
-    let other = with_images("また", &[&image], "i2");
-    error(h.post(&path, &other).await, ApiErrorKind::Invalid).await;
-}
-
 /// 空いている相手へ直接渡した発言は、鍵を保存できなくても結果を返す（もう渡したので、断ると2回になる）。
 #[tokio::test]
 async fn a_message_already_handed_over_is_accepted_even_if_its_key_is_lost() {
@@ -478,7 +489,7 @@ async fn a_message_already_handed_over_is_accepted_even_if_its_key_is_lost() {
     assert_eq!(h.sent_to(&id), ["すぐ"]);
 }
 
-/// 受け付けたあと、応答を返す前に落ちて送り直しても1行のまま。画像に印を置く前に落ちていれば、置き直す。
+/// 受け付けたあと、応答を返す前に落ちて送り直しても1行のまま。画像に印を置く途中で落ちていれば、残りも置く。
 #[tokio::test]
 async fn a_message_resent_after_a_restart_stays_one_row() {
     let dir = tempfile::tempdir().unwrap();
@@ -491,18 +502,26 @@ async fn a_message_resent_after_a_restart_stays_one_row() {
     let id = h.start(SessionRole::Work, "k").await.session.id;
     h.owned_state(&id, SessionState::Working, SessionRole::Work);
     let path = format!("/v2/sessions/{id}/messages");
-    let image: AttachmentRef = read(h.raw(upload("a1", "image/png", small_png(1))).await).await;
-    let request = with_images("一度だけ", &[&image], "once");
+    let one: AttachmentRef = read(h.raw(upload("a1", "image/png", small_png(1))).await).await;
+    let two: AttachmentRef = read(h.raw(upload("a2", "image/png", small_png(2))).await).await;
+    let request = with_images("一度だけ", &[&one, &two], "once");
     let first: SendOutcome = read(h.post(&path, &request).await).await;
     assert!(first.queued && !first.duplicate);
-    let kept = h.session_queue(&id).await;
+    let kept = h.queue(&queue_paths::session(&id)).await;
     drop(h);
-    let mark = dir.path().join(format!("attachments/{}.sent", image.id.0));
+    let mark = dir.path().join(format!("attachments/{}.sent", two.id.0));
     std::fs::remove_file(&mark).unwrap();
 
     let h = open();
     let again: SendOutcome = read(h.post(&path, &request).await).await;
     assert!(again.queued && again.duplicate);
-    assert_eq!(h.session_queue(&id).await, kept);
+    assert_eq!(h.queue(&queue_paths::session(&id)).await, kept);
     assert!(mark.exists());
+
+    // 取り消した発言の画像には、再送でも印を戻さない。
+    let cancel = queue_paths::message(&kept.messages[0].id);
+    read::<QueuedMessage>(h.delete(&cancel).await).await;
+    assert!(!mark.exists());
+    let again: SendOutcome = read(h.post(&path, &request).await).await;
+    assert!(again.duplicate && !mark.exists());
 }
