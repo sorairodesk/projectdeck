@@ -1735,6 +1735,20 @@ mod stop_registration_first {
         assert_eq!(written(&launcher.process(1)), ["二つ目"]);
     }
 
+    /// 停止中は枠を譲る時が来ないので、並んでいる会話があっても、動いている会話へは渡せる。
+    #[test]
+    fn an_idle_chat_does_not_wait_to_give_way_while_fenced() {
+        let launcher = Launcher::default();
+        let port = StopPort::new(1);
+        let (mut pool, _clock) = fenced_pool(&launcher, &port, Some(1), None);
+        let first = pool.start(chat("一つ目")).unwrap().id;
+        pool.start(chat("二つ目")).unwrap();
+        finish_turn(&mut pool, &first, &launcher.process(0));
+        assert!(!pool.can_run_now(&first));
+        port.set_fence(true);
+        assert!(pool.can_run_now(&first));
+    }
+
     /// 止めてあるセッションへの発言も、停止中は起こさずに断る。順番待ちにも入れない。
     #[test]
     fn sending_to_a_stopped_session_while_fenced_is_refused_without_stopping_others() {

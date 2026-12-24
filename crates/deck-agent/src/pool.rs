@@ -76,6 +76,8 @@ struct Tracked {
     /// CLI に発言を渡したことがある。ないセッションは CLI に会話が残らず `--resume` できないので、
     /// 起こし直すときは最初と同じ始め方にする。
     has_input: bool,
+    /// 今のプロセスに、まだ何も渡していない（発言なしで起こし直した。渡すものはサービスが持っている）。
+    unused: bool,
     /// 最後のターンの終わりか、発言・答えを渡した時刻。裏の作業では進めない。
     last_activity: Timestamp,
     /// 裏の作業が動いているのを最後に見た時刻。
@@ -444,8 +446,11 @@ impl<R: AgentRuntime> ProcessPool<R> {
     }
 
     /// 手が空いて5秒たてば、先に並んでいる会話へ枠を譲るもの。その前に次の発言を渡すと、譲る時が来ない（#877）。
+    /// 停止中は譲る時が来ないので、渡してよい。順番が来て起きたばかりの会話は、待っていた発言を受け取ってから譲る。
     fn gives_way(&self, id: &SessionId) -> bool {
-        self.next_runnable().is_some()
+        !self.inner.is_fenced()
+            && self.sessions.get(id).is_some_and(|tracked| !tracked.unused)
+            && self.next_runnable().is_some()
             && self
                 .limits
                 .max_live_processes
@@ -621,6 +626,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
         }
         let has_input = spec.prompt.is_some() || matches!(spec.start, StartFrom::Resume(_));
         let tracked = Tracked {
+            unused: spec.prompt.is_none(),
             spec,
             record,
             has_input,
@@ -717,6 +723,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
         let now = (self.clock)();
         if let Some(tracked) = self.sessions.get_mut(id) {
             tracked.slot = Slot::Running { busy: false };
+            tracked.unused = true;
             tracked.last_activity = now;
             tracked.record.state = SessionState::Idle;
             tracked.record.ownership = Ownership::Owned(OwnedProcess { pid: started.pid });
@@ -745,6 +752,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
         let now = (self.clock)();
         if let Some(tracked) = self.sessions.get_mut(id) {
             tracked.has_input = true;
+            tracked.unused = false;
             tracked.last_activity = now;
             tracked.slot = Slot::Running { busy: true };
         }
@@ -1677,7 +1685,6 @@ mod tests {
         assert_eq!(pool.inner.live_sessions(), [id]);
     }
 
-    /// 許可の取れない実行のために、待機中のプロセスを止めない。
     /// 保護で起こせない bot の発言だけが待っている間は、続きの頼みのための場所空けを妨げない。
     #[test]
     fn a_message_that_may_not_run_does_not_count_as_waiting() {
@@ -1690,6 +1697,7 @@ mod tests {
         assert!(!pool.message_waits());
     }
 
+    /// 許可の取れない実行のために、待機中のプロセスを止めない。
     #[test]
     fn an_idle_process_is_not_stopped_for_a_run_that_may_not_start() {
         let launcher = Quiet::default();

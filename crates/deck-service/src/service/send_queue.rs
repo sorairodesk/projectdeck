@@ -539,10 +539,12 @@ impl Service {
                 .is_some_and(|session| runtime.write_unknown(&session));
         if !ready {
             // 前の実行の会話は、発言なしで起こし直すので、プールからは送るものがないように見える。ここで場所を頼む。
+            // プールの中に発言を持つ会話は、プールが自分で場所を空ける（保護中なら空けない）。
             if let QueueTarget::Session(id) = target
                 && self
                     .find_session(&lock(&self.inner), id)
                     .is_ok_and(|s| s.state == SessionState::Queued)
+                && !runtime.unstarted_sessions().contains(id)
             {
                 self.want_room();
             }
