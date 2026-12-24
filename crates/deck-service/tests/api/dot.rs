@@ -472,15 +472,30 @@ async fn dot_reads_deck_through_read_only_mcp_tools() {
 /// bot が承認なしに始めるのは、採用した Track の Issue だけ（#299）。
 pub(crate) async fn dot_harness(store: impl DeckStore + 'static) -> (Harness, Router) {
     let (h, app) = new_project_dot_harness(store).await;
+    approve_and_adopt(&h, "").await;
+    (h, app)
+}
+
+/// 置き場所を引き継いで開き直した Deck（[`harness_in_data_dir`]）に、[`dot_harness`] と同じ dot を用意する。
+pub(crate) async fn set_up_dot(h: &Harness, run: &str) -> Router {
+    h.service.poll_works().unwrap();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    approve_and_adopt(h, run).await;
+    mcp_router(h.service.clone())
+}
+
+async fn approve_and_adopt(h: &Harness, run: &str) {
     for kind in [DotWriteKind::StartSession, DotWriteKind::SendMessage] {
-        let k = format!("auto-{kind:?}");
-        set_mode(&h, kind, ApprovalMode::Auto, &k).await;
+        let k = format!("auto-{kind:?}{run}");
+        set_mode(h, kind, ApprovalMode::Auto, &k).await;
     }
     for issue in [1, 2] {
         let track = card_of(&h.state().await, issue).track.id.0;
-        adopt(&h, &track, &format!("adopt-{issue}")).await;
+        adopt(h, &track, &format!("adopt-{issue}{run}")).await;
     }
-    (h, app)
 }
 
 /// 取り込んだばかりの企画の dot。

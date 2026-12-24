@@ -166,6 +166,14 @@ impl Service {
     /// Deck が利用者の代わりに `item` へ答えてよいか（おやすみモードと、期限が来たときの推す案）。答えると bot の仕事が
     /// 先へ進むので、停止中と、その話のリポジトリの保護中は答えない。門は取らない。
     pub(super) fn deck_may_answer(&self, item: &AttentionItem) -> bool {
+        // 失敗が続いて止めている Track の作業も、先へ進めない（#1052）。
+        if item
+            .session
+            .as_ref()
+            .is_some_and(|id| self.session_stopped(id))
+        {
+            return false;
+        }
         match self.deck_answer_target(item) {
             Ok(target) => self.bot.gate.allows(&target),
             Err(error) => {
@@ -276,6 +284,10 @@ impl Service {
         let target = self.bot_target_of(id, repos)?;
         // 渡せない相手のプロセスを、わざわざ起こし直さない。渡してよいかは、下の許可で決める。
         if !self.bot.gate.allows(&target) {
+            return Ok(BotSent::Held);
+        }
+        // 失敗が続いて止めている Track の作業は、利用者が再開を選ぶまで進めない（#1052）。
+        if self.session_stopped(id) {
             return Ok(BotSent::Held);
         }
         let draining = self.draining();

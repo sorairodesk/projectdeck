@@ -828,6 +828,9 @@ impl Service {
             (None, false) => (RestartAction::Left, reason::RESUME_FAILED_ALONE),
         };
         self.record_restart_handling(id, action, why);
+        if !unconfirmed {
+            self.count_failed_resume(id);
+        }
         if let Some(dot) = dot {
             let text = self.worker_notice(id, milestone);
             self.push_dot_result(&dot, self.repos_of_session(id), text);

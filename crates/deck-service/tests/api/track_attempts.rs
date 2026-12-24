@@ -1,0 +1,497 @@
+//! 作業の失敗が続いた Track を止める（`service/track_attempts.rs`、#1052）。
+
+use crate::common::*;
+use crate::dot::{dot_harness, set_up_dot, written};
+
+use deck_agent::{LimitSeen, LimitSignal, RateLimit, RateLimitKind, RateLimitSource};
+
+const DOT: &str = "project-p";
+
+/// 作業のターンが終わった。
+fn finished(session: &SessionId, turn: &str, stop: Option<&str>, is_error: bool) -> DeckEvent {
+    DeckEvent::TurnFinished(TurnFinished {
+        session: session.clone(),
+        turn_id: Some(TurnId(turn.into())),
+        is_error,
+        stop_reason: stop.map(String::from),
+        duration_ms: 1,
+        usage: Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cost_usd: 0.0,
+        },
+    })
+}
+
+fn fail(h: &Harness, session: &SessionId) {
+    h.owned_state(session, SessionState::Working, SessionRole::Work);
+    h.emit(vec![finished(
+        session,
+        "t",
+        Some("error_during_execution"),
+        true,
+    )]);
+    h.owned_state(session, SessionState::Idle, SessionRole::Work);
+}
+
+/// ターンの最後の返答と、その終わり。
+fn reported(h: &Harness, session: &SessionId, seq: u32, json: &str) {
+    let text = format!("```deck-report\n{json}\n```");
+    h.emit(vec![
+        DeckEvent::MessageAppended(message(&session.0, seq, vec![text_block(&text)])),
+        finished(session, "t", None, false),
+    ]);
+}
+
+async fn track_id(h: &Harness, issue: u32) -> String {
+    card_of(&h.state().await, issue).track.id.0
+}
+
+async fn start(h: &Harness, app: &Router) -> SessionId {
+    let args = serde_json::json!({ "track": track_id(h, 1).await, "prompt": "実装して" });
+    let started = written(app, "start_track_session", args).await;
+    SessionId(started["session"].as_str().unwrap().into())
+}
+
+/// bot の書き込みが断られたときの文。
+async fn refused(app: &Router, name: &str, args: serde_json::Value) -> String {
+    let (failed, text) = tool(app, DOT, name, args).await;
+    assert!(failed, "{name}: {text}");
+    text
+}
+
+/// 止めたことを聞く、開いている判断待ち。
+async fn stops(h: &Harness) -> Vec<AttentionItem> {
+    h.service.start_ready_tracks().unwrap();
+    let mut open = h.state().await.attention;
+    open.retain(|a| a.id.0.starts_with("track-attempts:"));
+    open
+}
+
+fn choice(index: u32) -> AttentionAnswer {
+    AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![index],
+        edits: None,
+    })
+}
+
+fn count(h: &Harness) -> u64 {
+    let Ok(text) = std::fs::read_to_string(h.home.path().join("track-attempts.json")) else {
+        return 0;
+    };
+    let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let tracks = file["tracks"].as_object().unwrap();
+    tracks.values().map(|t| t["count"].as_u64().unwrap()).sum()
+}
+
+#[tokio::test]
+async fn three_failures_stop_every_automatic_start_and_ask_the_user() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let track = track_id(&h, 1).await;
+    // セッションを作り直しても続けて数える。
+    let first = start(&h, &app).await;
+    fail(&h, &first);
+    h.owned_state(&first, SessionState::Failed, SessionRole::Work);
+    let second = start(&h, &app).await;
+    fail(&h, &second);
+    // 成功したターンでは 0 に戻さない。
+    h.emit(vec![finished(&second, "ok", None, false)]);
+    assert!(stops(&h).await.is_empty(), "2回では止めない");
+    reported(
+        &h,
+        &second,
+        100,
+        r#"{"result":"failed","left":"直し方が分からない"}"#,
+    );
+
+    let asks = stops(&h).await;
+    assert_eq!(asks.len(), 1);
+    let ask = &asks[0];
+    assert_eq!(ask.kind, AttentionKind::Decision);
+    assert_eq!((ask.recommended, ask.deadline), (None, None));
+    assert_eq!(ask.on_timeout, TimeoutDefault::Hold);
+    assert_eq!(ask.work, Some(work_ref(1)));
+    for part in [
+        "3回続いた",
+        "1回目: ターンが失敗した",
+        "2回目",
+        "3回目: 「できなかった」",
+        "直し方が分からない",
+    ] {
+        assert!(ask.ask.contains(part), "{part}: {}", ask.ask);
+    }
+    assert_eq!(stops(&h).await.len(), 1, "聞くのは1回だけ");
+    let card = card_of(&h.state().await, 1);
+    let badge = card.display.order.unwrap().badge.unwrap();
+    assert!(badge.label.contains("停止中"), "{badge:?}");
+    let (_, seen) = tool(
+        &app,
+        DOT,
+        "deck_state",
+        serde_json::json!({ "sections": ["tracks"] }),
+    )
+    .await;
+    assert!(seen.contains("stopped_after_failures"), "{seen}");
+
+    // bot からは、始めることも送ることもできない。承認待ちにも並ばない。
+    let calls = h.launched().len();
+    let args = serde_json::json!({ "track": track, "prompt": "もう一度" });
+    assert!(
+        refused(&app, "start_track_session", args.clone())
+            .await
+            .contains("止めている")
+    );
+    let send = serde_json::json!({ "session": second, "text": "続けて" });
+    assert!(
+        refused(&app, "send_to_session", send)
+            .await
+            .contains("止めている")
+    );
+    set_mode(
+        &h,
+        DotWriteKind::StartSession,
+        ApprovalMode::Manual,
+        "manual",
+    )
+    .await;
+    refused(&app, "start_track_session", args).await;
+    assert_eq!(h.launched().len(), calls);
+    assert!(h.sent_to(&second).is_empty());
+
+    // ほかの Track は止めない。
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    let other = serde_json::json!({ "track": track_id(&h, 2).await, "prompt": "実装して" });
+    written(&app, "start_track_session", other).await;
+}
+
+#[tokio::test]
+async fn failures_are_counted_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("track-attempts.json");
+    let count = || -> u64 {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let tracks = file["tracks"].as_object().unwrap();
+        tracks.values().next().unwrap()["count"].as_u64().unwrap()
+    };
+    for n in 1..=3 {
+        let h = harness_in_data_dir(dir.path());
+        let app = set_up_dot(&h, &format!("run-{n}")).await;
+        let worker = start(&h, &app).await;
+        fail(&h, &worker);
+        h.owned_state(&worker, SessionState::Failed, SessionRole::Work);
+        assert_eq!(count(), n);
+        h.service.shutdown();
+        assert_eq!(count(), n, "止めるだけでは数えない");
+    }
+    // 止めたことも残る。
+    let h = harness_in_data_dir(dir.path());
+    let app = set_up_dot(&h, "run-4").await;
+    assert_eq!(stops(&h).await.len(), 1);
+    let args = serde_json::json!({ "track": track_id(&h, 1).await, "prompt": "x" });
+    refused(&app, "start_track_session", args).await;
+}
+
+#[tokio::test]
+async fn what_is_not_the_works_failure_is_not_counted() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let worker = start(&h, &app).await;
+    fail(&h, &worker);
+    assert_eq!(count(&h), 1);
+
+    // 利用枠切れ。知らせはターンの終わりより前の回に届くこともある。
+    let limit = |overage| {
+        LimitSignal::Hit(RateLimit {
+            kind: RateLimitKind::Session,
+            until: None,
+            source: RateLimitSource::Event,
+            overage,
+        })
+    };
+    let hear = |signal| {
+        h.runtime
+            .0
+            .lock()
+            .unwrap()
+            .fake
+            .pending_limits
+            .push(LimitSeen {
+                session: worker.clone(),
+                host: HostId("h".into()),
+                model: None,
+                turn: Some(TurnId("t".into())),
+                signal,
+            });
+        h.emit(vec![]);
+    };
+    hear(limit(false));
+    fail(&h, &worker);
+    assert_eq!(count(&h), 1, "枠切れ");
+    // 利用者が止めた、セッションを閉じた。
+    h.emit(vec![
+        finished(&worker, "t", Some("interrupted"), false),
+        finished(&worker, "t", Some("process_exited"), false),
+    ]);
+    // 判断待ち。
+    let mut ask = attention("permission:1", AttentionKind::Permission);
+    ask.session = Some(worker.clone());
+    h.emit(vec![DeckEvent::AttentionOpened(ask)]);
+    // 「質問がある」。
+    reported(
+        &h,
+        &worker,
+        100,
+        r#"{"result":"question","question":{"ask":"どちら？"}}"#,
+    );
+    assert_eq!(count(&h), 1);
+    // bot の停止で終わったプロセス。
+    pause_bot(&h);
+    h.emit(vec![finished(&worker, "t", Some("process_exited"), true)]);
+    assert_eq!(count(&h), 1, "bot の停止");
+    resume_bot(&h);
+
+    // 枠切れのあとの、ほかのわけの失敗は数える。従量課金で通っているものも数える。
+    hear(limit(false));
+    hear(LimitSignal::Allowed);
+    fail(&h, &worker);
+    assert_eq!(count(&h), 2);
+    hear(limit(true));
+    // プロセスが終わると、待っていた発言の数だけ終わりが届く。1回と数える。
+    h.emit(vec![
+        finished(&worker, "a", Some("process_exited"), true),
+        finished(&worker, "b", Some("process_exited"), true),
+    ]);
+    assert_eq!(count(&h), 3);
+}
+
+/// 3回失敗させて止めたところ。
+async fn stopped() -> (Harness, Router, SessionId, AttentionId) {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let worker = start(&h, &app).await;
+    for _ in 0..3 {
+        fail(&h, &worker);
+    }
+    let ask = stops(&h).await.remove(0).id;
+    (h, app, worker, ask)
+}
+
+#[tokio::test]
+async fn the_user_resumes_and_the_count_starts_over() {
+    let (h, app, worker, ask) = stopped().await;
+    let answered = answer(&h, &ask, choice(0), "resume").await;
+    assert_eq!(answered.status(), StatusCode::OK);
+    assert!(stops(&h).await.is_empty());
+    assert_eq!(count(&h), 0);
+    let send = serde_json::json!({ "session": worker, "text": "続けて" });
+    written(&app, "send_to_session", send).await;
+    // 前の失敗の一覧は残り、次の1回では止まらない。
+    fail(&h, &worker);
+    fail(&h, &worker);
+    assert!(stops(&h).await.is_empty());
+    fail(&h, &worker);
+    let asks = stops(&h).await;
+    assert_ne!(asks[0].id, ask);
+    assert!(asks[0].ask.contains("ほかに3回"), "{}", asks[0].ask);
+    // 再開を選んだことは、bot に知らせる。
+    let told = h.service.coordinators().unwrap().coordinators;
+    let dot = told
+        .into_iter()
+        .find(|d| d.id.0 == DOT)
+        .unwrap()
+        .session
+        .unwrap();
+    h.owned_state(&dot, SessionState::Idle, SessionRole::Coordinator);
+    h.service.tick_coordinators();
+    assert!(
+        h.sent_to(&dot)
+            .iter()
+            .any(|text| text.contains("再開を選びました"))
+    );
+}
+
+#[tokio::test]
+async fn kept_stopped_until_the_user_starts_it_from_the_screen() {
+    for reply in [
+        choice(1),
+        AttentionAnswer::Dismiss(DismissAnswer { reason: None }),
+    ] {
+        let (h, app, worker, ask) = stopped().await;
+        assert_eq!(
+            answer(&h, &ask, reply, "keep").await.status(),
+            StatusCode::OK
+        );
+        assert!(stops(&h).await.is_empty(), "もう一度は聞かない");
+        let send = serde_json::json!({ "session": worker, "text": "続けて" });
+        refused(&app, "send_to_session", send.clone()).await;
+
+        // 利用者の発言と開始は止めない。開始したら 0 に戻す。
+        let path = format!("/v2/sessions/{worker}/messages");
+        let _: SendOutcome = read(h.post(&path, &say("見せて", "u")).await).await;
+        assert!(h.sent_to(&worker).contains(&"見せて".to_owned()));
+        refused(&app, "send_to_session", send.clone()).await;
+        let request = StartSessionRequest {
+            target: BindingTarget::Work(work_ref(1)),
+            ..start_request(SessionRole::Work, "by-hand")
+        };
+        let _: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+        assert_eq!(count(&h), 0);
+        written(&app, "send_to_session", send).await;
+    }
+}
+
+#[tokio::test]
+async fn starting_from_the_screen_closes_the_open_ask() {
+    let (h, _, _, ask) = stopped().await;
+    let request = StartSessionRequest {
+        target: BindingTarget::Work(work_ref(1)),
+        ..start_request(SessionRole::Work, "by-hand")
+    };
+    let _: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    let open = h.state().await.attention;
+    assert!(open.iter().all(|a| a.id != ask));
+}
+
+#[tokio::test]
+async fn a_new_merge_resets_but_an_earlier_one_does_not() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let merged = |number: u32| {
+        let mut work = work_summary(1, Column::InProgress);
+        let mut this = pr(PrState::Merged);
+        this.number = number;
+        work.pr = Some(this);
+        h.works.lock().unwrap().works[0] = work;
+        h.service.poll_works().unwrap();
+    };
+    // 前の段の PR が merge 済み。
+    merged(7);
+    let worker = start(&h, &app).await;
+    for _ in 0..3 {
+        fail(&h, &worker);
+    }
+    assert_eq!(stops(&h).await.len(), 1, "前の merge では戻さない");
+    merged(8);
+    assert!(stops(&h).await.is_empty());
+    assert_eq!(count(&h), 0);
+}
+
+#[tokio::test]
+async fn waiting_messages_and_automatic_starts_are_held_until_the_user_resumes() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let worker = start(&h, &app).await;
+    fail(&h, &worker);
+    fail(&h, &worker);
+    h.owned_state(&worker, SessionState::Working, SessionRole::Work);
+    let send = serde_json::json!({ "session": worker, "text": "bot の続き" });
+    assert_eq!(written(&app, "send_to_session", send).await["queued"], true);
+    let path = format!("/v2/sessions/{worker}/messages");
+    let _: SendOutcome = read(h.post(&path, &say("利用者の続き", "u")).await).await;
+    // 3回目の失敗のあと、ためた bot の発言は渡さず、利用者の発言は渡す。
+    fail(&h, &worker);
+    h.service.tick_coordinators();
+    assert_eq!(h.sent_to(&worker), ["利用者の続き"]);
+    let ask = stops(&h).await.remove(0).id;
+
+    // 自動の開始の設定をしても、始めない。
+    h.owned_state(&worker, SessionState::Failed, SessionRole::Work);
+    let request = SetTrackAfterRequest {
+        after: vec![TrackId(track_id(&h, 2).await)],
+        auto_start: true,
+        prompt: None,
+        idempotency_key: key("after"),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(&h, 1).await);
+    let response = h.post(&path, &request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut done = work_summary(2, Column::Done);
+    done.pr = Some(pr(PrState::Merged));
+    h.works.lock().unwrap().works[1] = done;
+    h.service.poll_works().unwrap();
+    let calls = h.launched().len();
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(h.launched().len(), calls);
+    let auto = card_of(&h.state().await, 1).track.auto_start.unwrap();
+    assert_eq!(auto.started, None, "並びは残す");
+
+    assert_eq!(
+        answer(&h, &ask, choice(0), "go").await.status(),
+        StatusCode::OK
+    );
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(h.launched().len(), calls + 1);
+}
+
+#[tokio::test]
+async fn a_stop_in_the_middle_of_a_turn_counts_only_when_it_cannot_be_resumed() {
+    for lost in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = match lost {
+            false => dir.path().to_path_buf(),
+            true => dir.path().join("なくなった作業フォルダ"),
+        };
+        {
+            let h = harness_in_data_dir(dir.path());
+            let app = set_up_dot(&h, "1").await;
+            let worker = start(&h, &app).await;
+            let state = h.service.snapshot().unwrap();
+            let mut session = state.sessions.into_iter().find(|s| s.id == worker).unwrap();
+            session.state = SessionState::Working;
+            session.role = Some(SessionRole::Work);
+            session.cwd = Some(folder.to_string_lossy().into_owned());
+            h.emit(vec![DeckEvent::SessionUpdated(session)]);
+            // 本物と同じく、止めるときにプロセスを閉じても、終わった記録にはしない。
+            h.runtime.0.lock().unwrap().silent_start = true;
+            h.service.shutdown();
+        }
+        let h = harness_in_data_dir(dir.path());
+        let _ = set_up_dot(&h, "2").await;
+        h.service.tick_coordinators();
+        let resumed = h
+            .sent()
+            .iter()
+            .any(|(_, text)| text.contains("続きを進めてください"));
+        assert_eq!(resumed, !lost, "{:?}", h.sent());
+        let file = std::fs::read_to_string(dir.path().join("track-attempts.json"));
+        assert_eq!(
+            file.is_ok_and(|text| text.contains("再開できなかった")),
+            lost
+        );
+    }
+}
+
+/// 止めている間は、Todo の知らせにも、失敗で終わったセッションの止まりの知らせにも載せない。
+#[tokio::test]
+async fn a_stopped_track_is_not_offered_to_the_bot_again() {
+    let (h, _, worker, ask) = stopped().await;
+    h.owned_state(&worker, SessionState::Failed, SessionRole::Work);
+    let round = || {
+        let dots = h.service.coordinators().unwrap().coordinators;
+        if let Some(dot) = dots.into_iter().find(|d| d.id.0 == DOT).unwrap().session {
+            h.owned_state(&dot, SessionState::Idle, SessionRole::Coordinator);
+        }
+        let before = h.sent().len();
+        h.service.notify_todo_tracks().unwrap();
+        h.service.watch_stalls().unwrap();
+        h.service.tick_coordinators();
+        let sent = h.sent().split_off(before);
+        let offered = |text: &str| {
+            (text.contains("Todo の知らせ") || text.contains("止まり"))
+                && (text.contains("（#1）") || text.contains(&worker.0))
+        };
+        // 何件かの知らせは1通にまとまって届く。
+        sent.iter()
+            .flat_map(|(_, text)| text.split("――――――――"))
+            .any(offered)
+    };
+    for _ in 0..3 {
+        h.advance(16 * 60);
+        assert!(!round(), "止めている間");
+    }
+    assert_eq!(
+        answer(&h, &ask, choice(0), "go").await.status(),
+        StatusCode::OK
+    );
+    h.service.start_ready_tracks().unwrap();
+    h.advance(16 * 60);
+    assert!(round(), "再開したら、また知らせる");
+}

@@ -173,6 +173,7 @@ mod threads;
 mod time_use;
 mod todo_notice;
 mod traces;
+mod track_attempts;
 mod track_leftover;
 mod track_order;
 mod track_places;
@@ -422,6 +423,8 @@ pub struct Service {
     run_outcomes: Mutex<run_outcomes::RunOutcomes>,
     /// 判断の控え（`decision_packs.rs`、#246）。`inner` を持ったまま取る。
     decision_packs: Mutex<decision_packs::DecisionPacks>,
+    /// 作業の失敗が続いた Track（`track_attempts.rs`、#1052）。ほかのロックを持ったまま取ってよい。
+    track_attempts: Mutex<track_attempts::TrackAttempts>,
     /// 作業の終わりの報告（`worker_report.rs`、#1224）。持ったままほかのロックは取らない。
     worker_reports: Mutex<worker_report::WorkerReports>,
     /// 検索の質の記録（`search_log.rs`、#218）。
@@ -1022,6 +1025,9 @@ impl Service {
                 &at_start,
                 started,
             )),
+            track_attempts: Mutex::new(track_attempts::TrackAttempts::open(
+                data_dir.join(track_attempts::TRACK_ATTEMPTS_FILE),
+            )),
             worker_reports: Mutex::new(worker_report::WorkerReports::open(
                 data_dir.join(worker_report::WORKER_REPORTS_FILE),
             )),
@@ -1441,7 +1447,9 @@ impl Service {
         // 途中経過をまとめたあとで見るので、またがるのは別の回に届いた途中経過のあいだだけ（#617）。
         crate::redact::redact_events(&mut events, &mut lock(&self.delta_tails));
         self.record_events(&events);
-        self.note_limits(runtime.drain_limits());
+        let limits = runtime.drain_limits();
+        lock(&self.track_attempts).hear_limits(&limits);
+        self.note_limits(limits);
         // 起きた会話のホストと役割は、記録したものから読む。
         self.note_background(runtime, &events);
         self.record_spans(&runtime.drain_spans());

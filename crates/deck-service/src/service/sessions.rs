@@ -625,6 +625,7 @@ impl Service {
                     bot_origin: None,
                 },
             )?;
+            self.user_started(&response.session);
             Ok((response, Vec::new()))
         })?;
         Ok(response)
@@ -891,6 +892,7 @@ impl Service {
                 self.use_budget_once(once);
             }
             self.note_work_start(role, &response.session);
+            self.user_started(&response.session);
             Ok((response, Vec::new()))
         })?;
         Ok(response)

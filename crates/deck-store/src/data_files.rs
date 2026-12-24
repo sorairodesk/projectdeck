@@ -47,6 +47,8 @@ pub const DATA_FILES: &[&str] = &[
     "run-outcomes.jsonl",
     // 作業の終わりの報告と、bot への知らせの文字数（#1224）。ほかから作り直せない。
     "worker-reports.jsonl",
+    // 作業の失敗が続いた Track の、回数とわけと止めた印（#1052）。ほかから作り直せない。
+    "track-attempts.json",
     // Idea・Track に付けた計測の契約（#205）。ほかから作り直せない。
     "measurement-contracts.json",
     // 候補ごとの計測の結果と判定（#205）。計ったときの契約の写しつきで、ほかから作り直せない。

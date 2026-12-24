@@ -236,6 +236,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) moved_at: &'a dyn Fn(&SessionId) -> Option<Timestamp>,
     /// クラウドで作業する印のある Track か（Deck のセッションでは動かない）。
     pub(crate) cloud: &'a dyn Fn(&TrackId) -> bool,
+    /// 作業の失敗が続いて、利用者の判断を待っている Track（#1052）。
+    pub(crate) stopped: &'a dyn Fn(&TrackId) -> bool,
     /// 今の設定にある企画とリポジトリ。分からなければ `None`（保存の企画には、設定から外したものも残り、
     /// 設定を変えて起動した直後は、取得が終わるまで新しいものがない）。
     pub(crate) configured: Option<&'a [ProjectSummary]>,
@@ -608,7 +610,8 @@ impl StallWatch {
         let todo: HashSet<&TrackId> = inputs.todo.values().flatten().map(|t| &t.id).collect();
         let mut seen: HashSet<SessionId> = HashSet::new();
         let mut taken: HashSet<TrackId> = HashSet::new();
-        for track in stall_candidates(state).filter(|t| !todo.contains(&t.id)) {
+        let watched = |t: &&Track| !todo.contains(&t.id) && !(inputs.stopped)(&t.id);
+        for track in stall_candidates(state).filter(watched) {
             let ids = tracks::track_session_ids(track, &state.bindings);
             let work: Vec<_> = state
                 .sessions
@@ -848,6 +851,7 @@ impl StallWatch {
         {
             if taken.contains(&track.id)
                 || (inputs.cloud)(&track.id)
+                || (inputs.stopped)(&track.id)
                 || waits_in_order(track, state)
                 || asks_user(track, state)
             {
@@ -1473,6 +1477,7 @@ impl Service {
             held: &held,
             moved_at: &moved_at,
             cloud: &cloud,
+            stopped: &|id| self.track_stopped(id),
             configured: configured.as_deref(),
             stuck: &stuck,
         };
@@ -2027,6 +2032,7 @@ mod tests {
                     held: &held,
                     moved_at: &moved_at,
                     cloud: &cloud,
+                    stopped: &|_| false,
                     configured: None,
                     stuck: &self.stuck,
                 },
