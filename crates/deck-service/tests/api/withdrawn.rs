@@ -1,0 +1,248 @@
+//! 採用を外したか終えた作業に、その前に頼んでいたことを渡さない（`service/withdrawn.rs`、#1709）。
+
+use crate::attention_stale::move_to;
+use crate::common::*;
+use crate::dot::{dot_harness, written};
+use crate::gateway::{agent_token, bind_work, enable_cloud, gateway_tool};
+use crate::limit_move::told;
+use crate::limit_resume::show_pr;
+
+async fn first_track(h: &Harness) -> TrackId {
+    card_of(&h.state().await, 1).track.id
+}
+
+/// bot が始めて、作業中の会話。
+async fn working(h: &Harness, app: &Router) -> SessionId {
+    let args = serde_json::json!({ "track": first_track(h).await, "prompt": "実装して" });
+    let started = written(app, "start_track_session", args).await;
+    let id = SessionId(started["session"].as_str().unwrap().into());
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    id
+}
+
+async fn bot_says(app: &Router, id: &SessionId, text: &str) {
+    let send = serde_json::json!({ "session": id, "text": text });
+    let sent = written(app, "send_to_session", send).await;
+    assert_eq!(sent["queued"], true, "{sent}");
+}
+
+/// ターンが終わり、定期の処理が何回か回る。
+fn rest(h: &Harness, id: &SessionId) {
+    h.owned_state(id, SessionState::Idle, SessionRole::Work);
+    for _ in 0..3 {
+        h.advance(10);
+        h.service.start_ready_tracks().unwrap();
+        h.service.tick_coordinators();
+    }
+}
+
+/// 順番を待つ間に Track を採用の列から外したら、bot の発言は渡さず、bot に知らせる。利用者の発言は渡す。
+#[tokio::test]
+async fn a_bot_message_waiting_when_the_track_is_withdrawn_is_dropped() {
+    for column in [Column::Idea, Column::Done, Column::Preview] {
+        let (h, app) = dot_harness(MemoryStore::default()).await;
+        let id = working(&h, &app).await;
+        bot_says(&app, &id, "bot の続き").await;
+        let path = format!("/v2/sessions/{id}/messages");
+        let _: SendOutcome = read(h.post(&path, &say("利用者の頼み", "m1")).await).await;
+        h.advance(5);
+        move_to(&h, &first_track(&h).await, column, "move").await;
+        rest(&h, &id);
+        rest(&h, &id);
+        let sent = h.sent_to(&id);
+        let handed = |text: &str| sent.iter().any(|sent| sent.contains(text));
+        assert_eq!(
+            handed("bot の続き"),
+            column == Column::Preview,
+            "{column:?}"
+        );
+        assert!(handed("利用者の頼み"), "{column:?}: {sent:?}");
+        let notices = told(&h, "渡さずに取り消しました");
+        assert_eq!(
+            notices,
+            usize::from(column != Column::Preview),
+            "{column:?}"
+        );
+        assert!(h.session_queue(&id).await.is_empty(), "{column:?}");
+    }
+}
+
+/// Idea の Track を見送る。Track はしまわれる。
+pub(crate) async fn decline(h: &Harness, track: &TrackId) {
+    let request = TriageTrackRequest {
+        decision: TriageDecision::Decline(TriageDecline { reason: None }),
+        idempotency_key: key("decline"),
+    };
+    let path = format!("/v2/tracks/{track}/triage");
+    let kept: Track = read(h.post(&path, &request).await).await;
+    assert!(kept.archived_at.is_some());
+}
+
+/// 見回りが止まっているドレインの間に、Idea に戻して見送ったときも渡さない。知らせには、取り消した発言の頭が載る。
+#[tokio::test]
+async fn a_message_to_work_that_was_declined_is_dropped() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let id = working(&h, &app).await;
+    bot_says(&app, &id, "bot の続き").await;
+    h.service.start_drain(600, false).unwrap();
+    let track = first_track(&h).await;
+    move_to(&h, &track, Column::Idea, "back").await;
+    decline(&h, &track).await;
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    h.service.stop_drain().unwrap();
+    rest(&h, &id);
+    rest(&h, &id);
+    assert!(h.sent_to(&id).is_empty(), "{:?}", h.sent_to(&id));
+    assert_eq!(told(&h, "見送られた"), 1);
+    assert_eq!(told(&h, "- bot の続き"), 1);
+}
+
+/// 見送ったあとに頼んだものは、採用していない作業へあとから送ったものなので、渡す。Track だけに紐づく会話でも、待つ間に
+/// 見送れば渡さない。
+#[tokio::test]
+async fn a_message_asked_after_the_work_was_declined_is_handed() {
+    for (case, handed) in [
+        ("bot が始めた会話", 1),
+        ("Issue だけに紐づく会話", 1),
+        ("Track だけに紐づき、待つ間に見送る", 0),
+    ] {
+        let (h, app) = dot_harness(MemoryStore::default()).await;
+        let track = first_track(&h).await;
+        let id = if case == "bot が始めた会話" {
+            working(&h, &app).await
+        } else {
+            let target = match handed {
+                1 => BindingTarget::Work(work_ref(1)),
+                _ => BindingTarget::Track(track.clone()),
+            };
+            let request = StartSessionRequest {
+                target,
+                ..start_request(SessionRole::Work, "by-hand")
+            };
+            let started: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+            started.session.id
+        };
+        h.owned_state(&id, SessionState::Working, SessionRole::Work);
+        let mut ask = None;
+        if handed == 0 {
+            bot_says(&app, &id, "片付けて").await;
+        } else if case == "bot が始めた会話" {
+            // 許可を頼んでおき、利用者が見送ったあとに許可する。
+            set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Manual, "ask").await;
+            let send = serde_json::json!({ "session": id, "text": "片付けて" });
+            let asked = written(&app, "send_to_session", send).await;
+            ask = Some(AttentionId(asked["attention"].as_str().unwrap().into()));
+        }
+        h.advance(5);
+        h.service.start_drain(600, false).unwrap();
+        move_to(&h, &track, Column::Idea, "back").await;
+        decline(&h, &track).await;
+        h.service.stop_drain().unwrap();
+        h.advance(5);
+        if let Some(ask) = &ask {
+            let answered = answer(&h, ask, allow(), "allow").await;
+            assert_eq!(answered.status(), StatusCode::OK);
+        } else if handed == 1 {
+            bot_says(&app, &id, "片付けて").await;
+        }
+        rest(&h, &id);
+        assert_eq!(h.sent_to(&id).len(), handed, "{case}: {:?}", h.sent_to(&id));
+    }
+}
+
+/// Done に動かしても PR が開いたままの作業と、前の段の Track だけが終わった作業には、渡す。
+#[tokio::test]
+async fn a_message_to_work_that_goes_on_is_handed() {
+    for case in ["PR が開いたまま", "前の段だけ Done"] {
+        let (h, app) = dot_harness(MemoryStore::default()).await;
+        let track = first_track(&h).await;
+        if case == "前の段だけ Done" {
+            let earlier = CreateTrackRequest {
+                column: Column::Preview,
+                ..new_track("前の段", vec![], "earlier")
+            };
+            let earlier: Track = read(h.post("/v2/tracks", &earlier).await).await;
+            let id = working(&h, &app).await;
+            let request = BindingRequest {
+                binding: WorkBinding {
+                    target: BindingTarget::Track(earlier.id.clone()),
+                    session: id.clone(),
+                },
+                idempotency_key: key("earlier-bind"),
+            };
+            let _: WorkBinding = read(h.post("/v2/bindings", &request).await).await;
+            bot_says(&app, &id, "bot の続き").await;
+            move_to(&h, &earlier.id, Column::Done, "done").await;
+            rest(&h, &id);
+            assert_eq!(h.sent_to(&id).len(), 1, "{case}: {:?}", h.sent_to(&id));
+        } else {
+            let id = working(&h, &app).await;
+            show_pr(&h, 1, 7, PrState::Open);
+            bot_says(&app, &id, "bot の続き").await;
+            move_to(&h, &track, Column::Done, "done").await;
+            rest(&h, &id);
+            assert_eq!(h.sent_to(&id).len(), 1, "{case}: {:?}", h.sent_to(&id));
+        }
+    }
+}
+
+/// 窓口からの頼みも同じ。採用し直しても、取り消した頼みは渡らない。
+#[tokio::test]
+async fn a_message_from_the_gateway_is_dropped_too() {
+    let h = harness();
+    let _dir = enable_cloud(&h);
+    let app = cloud_router(h.service.clone());
+    let muse = agent_token(&h, "muse").await;
+    let id = h.start(SessionRole::Work, "w1").await.session.id;
+    bind_work(&h, &id, 1, "b1").await;
+    h.service.poll_works().unwrap();
+    let track = first_track(&h).await;
+    adopt(&h, &track.0, "adopt").await;
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    let send = serde_json::json!({ "session": id.0, "text": "表も足して" });
+    let (is_error, sent) = gateway_tool(&app, &muse, "send_to_session", send).await;
+    assert!(!is_error && sent.to_string().contains("queued"), "{sent}");
+    h.advance(5);
+    move_to(&h, &track, Column::Idea, "back").await;
+    rest(&h, &id);
+    move_to(&h, &track, Column::Todo, "again").await;
+    rest(&h, &id);
+    assert!(h.sent_to(&id).is_empty(), "{:?}", h.sent_to(&id));
+}
+
+/// 採用していない作業へ、あとから送ったものは、今までどおり渡す（承認が「自動」の企画の送信の決まりは変えない）。
+#[tokio::test]
+async fn a_message_asked_after_the_withdrawal_is_still_handed() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let id = working(&h, &app).await;
+    move_to(&h, &first_track(&h).await, Column::Idea, "back").await;
+    h.advance(5);
+    bot_says(&app, &id, "片付けて終わって").await;
+    rest(&h, &id);
+    assert_eq!(h.sent_to(&id).len(), 1, "{:?}", h.sent_to(&id));
+}
+
+/// 保護で待たせている間に採用を外したら、保護を解いても渡さない。
+#[tokio::test]
+async fn a_message_held_by_a_protection_is_dropped() {
+    for column in [Column::Idea, Column::Done] {
+        let (h, app) = dot_harness(MemoryStore::default()).await;
+        let id = working(&h, &app).await;
+        bot_says(&app, &id, "bot の続き").await;
+        // 停止して取り消すと、動いている作業のリポジトリが保護される。
+        register_sessions(&h, Some(&id));
+        pause_bot(&h);
+        cancel_bot_pause(&h);
+        rest(&h, &id);
+        assert!(h.sent_to(&id).is_empty(), "保護中");
+        move_to(&h, &first_track(&h).await, column, "move").await;
+        register_sessions(&h, None);
+        resolve_bot_holds(&h).unwrap();
+        rest(&h, &id);
+        assert!(
+            h.sent_to(&id).is_empty(),
+            "{column:?}: {:?}",
+            h.sent_to(&id)
+        );
+    }
+}

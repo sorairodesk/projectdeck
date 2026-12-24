@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::common::*;
-use crate::limit_resume::{show_pr, start_issue, two_issues};
+use crate::limit_resume::{move_to, show_pr, start_issue, two_issues};
 use deck_agent::{
     ClaudeAccount, LimitSeen, LimitSignal, LoginCheck, LoginState, RateLimit, RateLimitKind,
     RateLimitSource, StartedBy,
@@ -995,6 +995,40 @@ pub(crate) fn own_turn_hits_the_limit(h: &Harness, id: &SessionId) {
         in_state(id, SessionState::Idle),
     ]);
     look(h);
+}
+
+/// 採用を外した作業は、枠切れで止まっても次のアカウントへ回さない（#1709）。`order` がない企画と同じく、枠が戻っても
+/// 続けず、失敗として bot に知らせる。待つ間に外したときも続けない。
+#[tokio::test]
+async fn unadopted_work_is_not_moved() {
+    for waits in [false, true] {
+        let (h, app) = deck(TEAM_FIRST).await;
+        h.runtime.0.lock().unwrap().sends_as_user = true;
+        let first = started(&h, &app, 1, "opus").await;
+        let track = TrackId(track_id(&h, 1).await);
+        if waits {
+            stop_by_limit(&h, &first, "t1");
+            assert!(h.service.limit_moved(&first));
+            move_to(&h, &track, Column::Idea).await;
+        } else {
+            move_to(&h, &track, Column::Idea).await;
+            stop_by_limit(&h, &first, "t1");
+            let list: LimitResumeList = read(h.get(LIMIT_RESUME_PATH).await).await;
+            let states: Vec<_> = list.stops.iter().map(|stop| stop.state).collect();
+            assert_eq!(states, [LimitStopState::NotAdopted]);
+        }
+        look(&h);
+        assert!(!h.service.limit_moved(&first), "{waits}");
+        for _ in 0..3 {
+            h.advance(3_660);
+            look(&h);
+        }
+        assert_eq!(starts(&h).len(), 1, "{waits}");
+        assert!(h.sent_to(&first).is_empty(), "{waits}");
+        if !waits {
+            assert_eq!(told(&h, "失敗しました"), 1);
+        }
+    }
 }
 
 /// 回すのを待つ会話を利用者が中断したら、次のアカウントでも、枠が戻っても続けない（#1720）。プロセスがもうない

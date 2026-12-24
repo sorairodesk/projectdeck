@@ -356,7 +356,8 @@ impl Service {
         text: &str,
     ) -> Result<SendOutcome, AgentError> {
         runtime.mark_bot_work(id)?;
-        self.send_noting(runtime, id, text, &[])
+        let text = self.with_limit_note(id, false, text);
+        self.send_noting(runtime, id, &text, &[])
     }
 
     /// bot の文を `bot_outbox` に足す。保存だけで、渡すときに停止と保護を確かめる。

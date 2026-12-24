@@ -6,43 +6,56 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use deck_api::{DeckEvent, Timestamp};
 
-use super::{CliRuntime, Supervised, lock, new_uuid, now, reap_whole};
+use super::{PreWriterHook, Supervised, lock, new_uuid, now, reap_whole};
 use crate::{
     AgentError, AnswerCause, AnswerDelivery, ApprovalAnswer, ApprovalAnswerError,
     ApprovalAnswerErrorKind, ApprovalAnswerOutcome, ApprovalAnswerPlan, ApprovalAnswerSessionError,
-    ApprovalChoice, ApprovalExpiry, ApprovalExpiryOutcome, ApprovalRecovery, BeginSend,
-    CliLauncher, CliWriter, ExecutorSession, ExpireApprovalError, ExpireApprovalErrorKind,
-    ExpiryDeliveryCause, ExpiryPlan, ExpiryPlanKind, FrameWrite, LaunchGeneration, RecoveryTarget,
-    SessionOutput,
+    ApprovalChoice, ApprovalExpiry, ApprovalExpiryOutcome, ApprovalRecovery, ApprovalSender,
+    ApprovalStamp, ApprovalValidationError, BeginSend, CliWriter, ExecutorSession,
+    ExpireApprovalError, ExpireApprovalErrorKind, ExpiryDeliveryCause, ExpiryPlan, ExpiryPlanKind,
+    FrameWrite, LaunchGeneration, RecoveryTarget, SessionOutput,
 };
 
-impl<L: CliLauncher> CliRuntime<L>
-where
-    L::Writer: 'static,
-    L::Reader: 'static,
-{
+/// 1つの世代の送り口。取った時の世代だけを持ち、今の runtime を引き直さないので、後で起きた世代には送らない。
+pub(super) struct Sender<W> {
+    pub(super) sup: Supervised<W>,
+    pub(super) clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+    pub(super) write_limit: Duration,
+    pub(super) pre_writer_hook: Option<PreWriterHook>,
+    pub(super) pre_recovery_hook: Option<PreWriterHook>,
+}
+
+/// 保存の前の検査が、セッションの状態のロックを待つ上限。
+const PEEK_LIMIT: Duration = Duration::from_millis(100);
+
+impl<W: CliWriter + 'static> ApprovalSender for Sender<W> {
+    fn validate(&self, answer: &ApprovalAnswer) -> Result<ApprovalStamp, ApprovalValidationError> {
+        self.peek(|machine| {
+            machine.validate_approval(answer, (self.clock)())?;
+            Ok(ApprovalStamp(machine.stop_count()))
+        })?
+    }
+
+    fn choices(&self, request_id: &str) -> Result<Vec<ApprovalChoice>, ApprovalValidationError> {
+        self.peek(|machine| machine.approval_choices(request_id))
+    }
+
     /// 人の承認の回答（Codex。v2.9 §3.1）。
-    pub(super) fn answer_approval_impl(
-        &mut self,
-        answer: ApprovalAnswer,
-    ) -> Result<ApprovalAnswerOutcome, ApprovalAnswerError> {
+    fn answer(&self, answer: ApprovalAnswer) -> Result<ApprovalAnswerOutcome, ApprovalAnswerError> {
         use ApprovalAnswerErrorKind as K;
         let wrong = |kind| ApprovalAnswerError::not_needed(kind);
-        let Some(handle) = self.sessions.get(&answer.session) else {
-            return Err(wrong(K::StaleGeneration));
-        };
         let now_ts = (self.clock)();
-        let sup = handle.sup.clone();
+        let sup = &self.sup;
         // 取消は、元のターンを止めるために選ばれる。取り下げだけでは、済んだことにしない。
         let cancel = answer.choice == ApprovalChoice::Cancel;
         let recover = |target: &RecoveryTarget, stopping, interrupt_ok| {
-            self.recover(&sup, &answer.request_id, target, stopping, interrupt_ok)
+            self.recover(&answer.request_id, target, stopping, interrupt_ok)
         };
         // 状態と計画の確定（消費を含む）までを、セッションの排他の中で行う。
         let planned = sup.change(|machine| {
@@ -62,7 +75,7 @@ where
                     } => {
                         // writer 直前の期限検査は人回答の返信にだけ適用する。
                         let deadline = Some(answer.deadline);
-                        let sent = self.queue_approval(&sup, &answer.request_id, deadline, frame);
+                        let sent = self.queue_approval(&answer.request_id, deadline, frame);
                         (Next::Reply(target, sent), output)
                     }
                 })
@@ -82,8 +95,8 @@ where
                         return Err(wrong(K::AlreadyConsumed));
                     }
                     ApprovalAnswerSessionError::DeadlineElapsed { target } => {
-                        // A2：返信は作らず、人の確定を判断待ちの終端として残し、元の世代を中断／回収する。
-                        sup.record(|machine| machine.close_unsent(&answer, now_ts));
+                        // A2：返信は作らず、要求を閉じて、元の世代を中断／回収する。
+                        sup.record(|machine| machine.close_request(&answer.request_id, now_ts));
                         let recovery = recover(&target, cancel, true);
                         return Ok(outcome(
                             AnswerDelivery::NotSent,
@@ -95,7 +108,7 @@ where
                     ApprovalAnswerSessionError::AdapterFailure => K::AdapterFailure,
                 };
                 // 元の未解決要求を独立した監督記録で確認できる場合だけ、一度だけ回収する。
-                let recovery = recover_if_unresolved(&sup, &answer.request_id, answer.generation);
+                let recovery = recover_if_unresolved(sup, &answer.request_id, answer.generation);
                 return Err(ApprovalAnswerError { kind, recovery });
             }
         };
@@ -114,7 +127,7 @@ where
                 recover(&target, cancel, true),
             )),
             Next::Reply(target, sent) => {
-                let written = self.await_approval(&sup, &answer.request_id, sent);
+                let written = self.await_approval(&answer.request_id, sent);
                 // 回収先は承認の束縛が指す元のターン。書込み後に今のターンから取り直さない。
                 let recover = |interrupt_ok: bool| recover(&target, cancel, interrupt_ok);
                 Ok(match written {
@@ -151,19 +164,12 @@ where
     }
 
     /// 承認の期限処理（Codex。v2.9 §3.3）。
-    pub(super) fn expire_approval_impl(
-        &mut self,
-        expiry: ApprovalExpiry,
-    ) -> Result<ApprovalExpiryOutcome, ExpireApprovalError> {
+    fn expire(&self, expiry: ApprovalExpiry) -> Result<ApprovalExpiryOutcome, ExpireApprovalError> {
         use ExpireApprovalErrorKind as K;
-        let wrong = |kind| ExpireApprovalError::not_needed(kind);
-        let Some(handle) = self.sessions.get(&expiry.session) else {
-            return Err(wrong(K::StaleGeneration));
-        };
         let now_ts = (self.clock)();
-        let sup = handle.sup.clone();
+        let sup = &self.sup;
         let recover = |target: &RecoveryTarget, interrupt_ok| {
-            self.recover(&sup, &expiry.request_id, target, false, interrupt_ok)
+            self.recover(&expiry.request_id, target, false, interrupt_ok)
         };
         let planned = sup.change(|machine| {
             machine
@@ -178,7 +184,7 @@ where
                         target,
                     } => {
                         // 期限側の拒否には、世代・束縛・範囲の検査だけ（期限の検査は適用しない）。
-                        let sent = self.queue_approval(&sup, &expiry.request_id, None, frame);
+                        let sent = self.queue_approval(&expiry.request_id, None, frame);
                         (Next::Reply(target, sent), output)
                     }
                 })
@@ -188,7 +194,7 @@ where
             Err(kind) => {
                 let recovery = match kind {
                     K::RpcBindingMissing | K::AdapterFailure => {
-                        recover_if_unresolved(&sup, &expiry.request_id, expiry.generation)
+                        recover_if_unresolved(sup, &expiry.request_id, expiry.generation)
                     }
                     // 経路・世代・指紋・既消費は、他の世代にも元の世代にも触れない。
                     _ => ApprovalRecovery::NotNeeded,
@@ -207,7 +213,7 @@ where
                 ))
             }
             Next::Reply(target, sent) => {
-                let written = self.await_approval(&sup, &expiry.request_id, sent);
+                let written = self.await_approval(&expiry.request_id, sent);
                 // 回収先は承認の束縛が指す元のターン。書込み後に今のターンから取り直さない。
                 let recover = |interrupt_ok: bool| recover(&target, interrupt_ok);
                 use ExpiryDeliveryCause as C;
@@ -240,17 +246,32 @@ where
             }
         }
     }
+}
+
+impl<W: CliWriter + 'static> Sender<W> {
+    /// 状態を読む。長く待たない（呼ぶ側は `runtime` のロックを持っている）。
+    fn peek<T>(
+        &self,
+        read: impl FnOnce(&dyn ExecutorSession) -> T,
+    ) -> Result<T, ApprovalValidationError> {
+        let until = Instant::now() + PEEK_LIMIT;
+        loop {
+            match self.sup.machine.try_lock() {
+                Ok(machine) => return Ok(read(&**machine)),
+                Err(TryLockError::Poisoned(machine)) => return Ok(read(&**machine.into_inner())),
+                Err(TryLockError::WouldBlock) if Instant::now() >= until => {
+                    return Err(ApprovalValidationError::Unavailable);
+                }
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
 
     /// 承認の返信を、書き込みのスレッドに積む。消費と同じロックの中で呼ぶ（後から積んだ行に追い越されない）。
     /// 検査は、そのスレッドが書く直前に、状態のロックの中で行い、通ったら同じロックの中で「送信中」にする。優先順は
     /// 世代・束縛・許可範囲、期限（`deadline` を渡したとき）、書込み（#90 設計 v2.9l 2.3）。
-    fn queue_approval(
-        &self,
-        sup: &Supervised<L::Writer>,
-        request_id: &str,
-        deadline: Option<Timestamp>,
-        frame: String,
-    ) -> Sent {
+    fn queue_approval(&self, request_id: &str, deadline: Option<Timestamp>, frame: String) -> Sent {
+        let sup = &self.sup;
         let (done, result) = mpsc::sync_channel(1);
         let began = Arc::new(AtomicBool::new(false));
         let sent = Sent {
@@ -306,7 +327,8 @@ where
     }
 
     /// [`Self::queue_approval`] の結果を待つ。上限を過ぎるか、書かずに捨てられたら、書き始めていたかで分ける。
-    fn await_approval(&self, sup: &Supervised<L::Writer>, request_id: &str, sent: Sent) -> Written {
+    fn await_approval(&self, request_id: &str, sent: Sent) -> Written {
+        let sup = &self.sup;
         if let Ok(written) = sent.result.recv_timeout(self.write_limit) {
             return written;
         }
@@ -328,12 +350,12 @@ where
     /// 出さなかった要求の後始末（[`start_recovery`]）。
     fn recover(
         &self,
-        sup: &Supervised<L::Writer>,
         request_id: &str,
         target: &RecoveryTarget,
         stopping: bool,
         interrupt_ok: bool,
     ) -> ApprovalRecovery {
+        let sup = &self.sup;
         if let Some(hook) = &self.pre_recovery_hook {
             let mut machine = lock(&sup.machine);
             hook(&sup.generation, &mut **machine);
@@ -538,10 +560,10 @@ fn recover_if_unresolved<W: CliWriter + 'static>(
     ApprovalRecovery::Reaping
 }
 
-/// 独立した監督記録：開いた承認要求の ID を、出来事から数える（呼出し入力は使わない）。
-pub(super) fn track_events(open: &Mutex<HashSet<String>>, events: &[DeckEvent]) {
+/// 独立した監督記録：開いた承認要求の ID を、セッションの出力から数える（呼出し入力は使わない）。
+pub(super) fn track_events(open: &Mutex<HashSet<String>>, out: &SessionOutput) {
     let mut open = lock(open);
-    for event in events {
+    for event in &out.events {
         match event {
             DeckEvent::AttentionOpened(item) => {
                 if let Some(permission) = &item.permission {
@@ -555,5 +577,25 @@ pub(super) fn track_events(open: &Mutex<HashSet<String>>, events: &[DeckEvent]) 
             }
             _ => {}
         }
+    }
+    for request_id in &out.closed_requests {
+        open.remove(request_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 答えた要求は、出来事がなくても記録から外れる。
+    #[test]
+    fn an_answered_request_leaves_the_record_without_an_event() {
+        let open = Mutex::new(HashSet::from(["a".to_string(), "b".to_string()]));
+        let out = SessionOutput {
+            closed_requests: vec!["a".into()],
+            ..SessionOutput::default()
+        };
+        track_events(&open, &out);
+        assert_eq!(*lock(&open), HashSet::from(["b".to_string()]));
     }
 }

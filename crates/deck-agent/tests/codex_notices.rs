@@ -709,6 +709,7 @@ fn answer(id: &str, fingerprint: &str) -> deck_agent::ApprovalAnswer {
         decided_at: ts(T0),
         choice: ApprovalChoice::AllowOnce,
         deadline: ts(DEADLINE),
+        stamp: None,
     }
 }
 
@@ -1687,6 +1688,14 @@ fn a_list_only_settles_what_it_was_asked_about() {
     let out = s.completed("th1", "tu2");
     assert_eq!(s.0.background_tasks(), 1);
     s.cleaned(&out);
+    // `list` を出した時に動いていたターンが、応答の前に、そのコマンドを残して終わった。
+    let mut s = mixed();
+    s.command("tu2", "b");
+    let out = s.completed("th1", "tu1");
+    let list = s.cleaned(&out);
+    s.completed("th1", "tu2");
+    s.listed(list, &[]);
+    assert_eq!(s.0.background_tasks(), 1);
 }
 
 /// 応答を待つ間のコマンドは、残ったものに数えない。応答より先に終われば、Deck が止めたときも片づける。
