@@ -343,7 +343,7 @@ fn checked_kind(kind: Option<&str>, tags: &[Tag]) -> Result<Option<&'static str>
     Ok(found)
 }
 
-fn parse_repo(repo: &str) -> Result<RepoRef, ApiError> {
+pub(super) fn parse_repo(repo: &str) -> Result<RepoRef, ApiError> {
     match repo.split_once('/') {
         Some((owner, name)) if !owner.is_empty() && !name.is_empty() && !name.contains('/') => {
             Ok(RepoRef {

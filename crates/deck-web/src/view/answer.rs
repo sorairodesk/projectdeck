@@ -189,6 +189,10 @@ pub fn install(snapshot: RwSignal<Option<StateSnapshot>>) {
     if let Some(text) = browser::session_item(answer::PENDING_KEY) {
         let pending = answer::decode_pending(&text);
         let ids = all.try_update(|h| h.restore(pending)).unwrap_or_default();
+        // 送り先の覚えは、開き直すと消える。送り先なしで答えたことにして、届くまでに切り替えを入れれば送る。
+        for id in &ids {
+            super::attention::answer_started(id, false);
+        }
         // 保存した順（つながるのを待っていた答えは待った順）に、1つずつ送る。
         spawn_local(async move {
             for id in ids {
