@@ -938,7 +938,7 @@ async fn the_renotify_log_lists_each_resend_newest_first_with_the_ask() {
 
 const DAY: i64 = 24 * 3600;
 
-async fn put_phone(h: &Harness, available: bool) -> Device {
+pub(crate) async fn put_phone(h: &Harness, available: bool) -> Device {
     let request = SetDeviceAvailableRequest { available };
     read(h.post("/v2/devices/iphone/available", &request).await).await
 }

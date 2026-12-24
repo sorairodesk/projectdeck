@@ -875,7 +875,7 @@ async fn done_track(h: &Harness) -> Track {
     read(h.post("/v2/tracks", &create).await).await
 }
 
-async fn choose_mac(h: &Harness) {
+pub(crate) async fn choose_mac(h: &Harness) {
     let on = SetDeviceAvailableRequest { available: true };
     read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
     let set = SetProjectHostsRequest {

@@ -48,7 +48,7 @@ use super::drain::is_drain_refusal;
 use super::start_gate::wait_of_refusal;
 use super::start_log::StartVia;
 use super::start_round::{Round, waits_auto};
-use super::start_waits::{MarkedBy, StartWaits, known as known_or_none};
+use super::start_waits::{MarkedBy, StartWaits, Unasked, known as known_or_none};
 use super::todo_notice::attention_held;
 use super::{
     Service, claude_account, conflict, is_ended, lane_lock, limit_move, lock, merge_queue,
@@ -130,6 +130,13 @@ pub(super) struct Waiting {
         skip_serializing_if = "Option::is_none"
     )]
     allowed: Option<AllowedBy>,
+    /// 利用者に聞かずに受けた頼みなら、記録（`delegated_acts.rs`）と結ぶ印。
+    #[serde(
+        default,
+        deserialize_with = "known_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    unasked: Option<Unasked>,
     /// 頼みの中身（[`DotWrite::StartSession`]）。
     write: DotWrite,
 }
@@ -185,6 +192,7 @@ impl Waiting {
             ended: Some(moving.ended),
             asked_again: false,
             allowed: None,
+            unasked: None,
             write: DotWrite::StartSession {
                 track: track.id.clone(),
                 work,
@@ -319,6 +327,24 @@ impl StartQueue {
             waiting.over_auto = false;
             self.save();
         }
+    }
+
+    /// 待っている `track` の、聞かずに受けた頼みの印を代え、前の印を返す。待っていなければ何もしない。
+    pub(super) fn set_unasked(
+        &mut self,
+        track: &TrackId,
+        unasked: Option<Unasked>,
+    ) -> Option<Unasked> {
+        let mut waiting = self.file.waiting.iter_mut();
+        let waiting = waiting.find(|w| &w.track == track && w.unasked != unasked)?;
+        let before = std::mem::replace(&mut waiting.unasked, unasked);
+        self.save();
+        before
+    }
+
+    /// 待っている、聞かずに受けた頼みの印。
+    pub(super) fn unasked(&self) -> impl Iterator<Item = &Unasked> {
+        self.file.waiting.iter().filter_map(|w| w.unasked.as_ref())
     }
 
     /// 自動の開始を待つところへ、あとから「今始める」と頼まれて並んでいる Track。
@@ -831,6 +857,7 @@ impl Service {
                     ended: None,
                     asked_again: false,
                     allowed,
+                    unasked: None,
                     write: write.clone(),
                 };
                 {
@@ -919,6 +946,10 @@ impl Service {
             && let Some(to) = continued(&state, &waiting)
         {
             eprintln!("deck-service: {from} の続きは、もう {to} で始まっている");
+            // 利用者が始めた会話を、聞かずに受けた頼みが始まったものと取り違えない（#236）。
+            if !self.started_by_bot(&to).unwrap_or(false) {
+                lock(&self.start_queue).set_unasked(id, None);
+            }
             let done = json!({ "session": to });
             return self.end_waiting(
                 runtime,
@@ -1188,6 +1219,7 @@ impl Service {
                 .then(|| queue.started(track, to.clone(), now))
                 .flatten()
         };
+        let unasked = waited.as_ref().and_then(|w| w.unasked.clone());
         let state = lock(&self.inner).store.state()?;
         if let Some(track) = track_of(&state, track) {
             let moved = waited.as_ref().is_some_and(|w| w.moved_from.is_some());
@@ -1214,10 +1246,20 @@ impl Service {
                         self.record_auto_start(&track.id, outcome)?;
                     }
                     self.note_started(track, via, session);
+                    if let Some(unasked) = unasked {
+                        self.note_unasked_started(
+                            track,
+                            unasked,
+                            session,
+                            deck_api::ActState::Started,
+                        );
+                    }
                 }
                 None => {
                     let wait = (track.id.clone(), track.project.clone(), StartWait::Lane);
                     self.note_waits(&state, vec![wait]);
+                    // この頼みが、自動の開始の指示になった。
+                    lock(&self.start_waits).set_unasked(track, unasked);
                     // 採用していない作業でも、許可した指示のままなら、空いたら始める。
                     if allowed == Some(AllowedBy::User) {
                         self.mark_start(track, MarkedBy::UserApproved, Some(work));
@@ -1285,6 +1327,7 @@ mod tests {
             ended: None,
             asked_again: false,
             allowed: None,
+            unasked: None,
             write: DotWrite::StartSession {
                 track: TrackId(track.into()),
                 work: WorkRef {

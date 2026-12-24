@@ -154,15 +154,63 @@ impl Service {
     }
 }
 
+/// Track「`title`」の作業を始めたあとの戻し方。
+pub(super) fn undo_start(title: &str) -> String {
+    format!(
+        "Track「{title}」の作業を始めました。いらなければ作業のセッションを止め、できた PR があれば閉じてください。"
+    )
+}
+
+/// 行った bot の書き込みの戻し方。戻せないか、戻せるか分からなければ `None`。
+pub(super) fn undo_write(write: &DotWrite, state: &StoredState) -> Option<String> {
+    let track_title = |id: &TrackId| {
+        let mut tracks = state.tracks.iter();
+        tracks.find(|t| &t.id == id).map(|t| t.title.clone())
+    };
+    Some(match write {
+        DotWrite::CreateTrack {
+            title,
+            column: Column::Idea,
+            ..
+        } => format!(
+            "Track「{title}」は Idea の列に作っただけで、bot は拾いません。いらなければ、つないだ Issue を見送りにしてください（Issue がなければ Done に動かします。Done は終わった扱いになり、この Track を待っている Track が動き出すことがあります）。"
+        ),
+        DotWrite::CreateTrack { title, column, .. } => format!(
+            "Track「{title}」を{}に作りました。いらなければ、しまってください。",
+            column_name(*column)
+        ),
+        // 作業のセッションが終わりになり、列を戻しても戻らない（`charter.rs`）。
+        DotWrite::MoveTrack {
+            to: Column::Done, ..
+        } => return None,
+        DotWrite::MoveTrack {
+            title, from, to, ..
+        } => format!(
+            "Track「{title}」を{}から{}に動かしました。戻すなら{}に動かしてください。",
+            column_name(*from),
+            column_name(*to),
+            column_name(*from)
+        ),
+        DotWrite::StartSession { track, .. } => {
+            undo_start(&track_title(track).unwrap_or_else(|| track.0.clone()))
+        }
+        DotWrite::SendMessage { session, .. } => format!(
+            "作業のセッション{}に dot の指示を送りました。取り消すなら、そのセッションに前の指示に戻るよう伝えてください。",
+            session_label(session, state)
+        ),
+        DotWrite::CreateIssue { title, .. } => format!(
+            "Issue「{title}」を立てました。いらなければ GitHub で閉じてください（立てたときの通知はもう届いています。Track につないだ Issue を閉じると、Track が Done に動くことがあります）。"
+        ),
+        DotWrite::ReviewIdea { issues, .. } => format!(
+            "Idea の精査のコメントを {} 件の Issue に書きました。勧めに従う必要はなく、いらなければ GitHub でコメントを消してください。",
+            issues.len()
+        ),
+        DotWrite::EnqueuePr { .. } | DotWrite::ReportDeckIssue { .. } => return None,
+    })
+}
+
 /// おやすみモードで Deck が決めた判断 `item` の戻し方（朝のまとめの `undo`）。書けなければ `None`。
 pub(super) fn undo_hint(item: &AttentionItem, state: &StoredState) -> Option<String> {
-    let track_title = |id: &TrackId| {
-        state
-            .tracks
-            .iter()
-            .find(|t| &t.id == id)
-            .map(|t| t.title.clone())
-    };
     if restart_permission::is_restart_ask(&item.id) {
         return Some(
             "再開したセッションは、いらなければ止めてください。止めても、それまでの作業はブランチに残ります。"
@@ -184,35 +232,7 @@ pub(super) fn undo_hint(item: &AttentionItem, state: &StoredState) -> Option<Str
     if is_dot_write(&item.id) {
         let preview = &item.permission.as_ref()?.input_preview;
         let write: DotWrite = serde_json::from_str(preview).ok()?;
-        return Some(match write {
-            DotWrite::CreateTrack { title, .. } => format!(
-                "Track「{title}」は Idea の列に作っただけで、bot は拾いません。いらなければ、つないだ Issue を見送りにしてください（Issue がなければ Done に動かします。Done は終わった扱いになり、この Track を待っている Track が動き出すことがあります）。"
-            ),
-            DotWrite::MoveTrack {
-                title, from, to, ..
-            } => format!(
-                "Track「{title}」を{}から{}に動かしました。戻すなら{}に動かしてください。",
-                column_name(from),
-                column_name(to),
-                column_name(from)
-            ),
-            DotWrite::StartSession { track, .. } => format!(
-                "Track「{}」の作業を始めました。いらなければ作業のセッションを止め、できた PR があれば閉じてください。",
-                track_title(&track).unwrap_or_else(|| track.0.clone())
-            ),
-            DotWrite::SendMessage { session, .. } => format!(
-                "作業のセッション{}に dot の指示を送りました。取り消すなら、そのセッションに前の指示に戻るよう伝えてください。",
-                session_label(&session, state)
-            ),
-            DotWrite::CreateIssue { title, .. } => format!(
-                "Issue「{title}」を立てました。いらなければ GitHub で閉じてください（立てたときの通知はもう届いています。Track につないだ Issue を閉じると、Track が Done に動くことがあります）。"
-            ),
-            DotWrite::ReviewIdea { issues, .. } => format!(
-                "Idea の精査のコメントを {} 件の Issue に書きました。勧めに従う必要はなく、いらなければ GitHub でコメントを消してください。",
-                issues.len()
-            ),
-            DotWrite::EnqueuePr { .. } | DotWrite::ReportDeckIssue { .. } => return None,
-        });
+        return undo_write(&write, state);
     }
     if item.id.0.starts_with(PERMISSION_PREFIX) {
         let tool = item

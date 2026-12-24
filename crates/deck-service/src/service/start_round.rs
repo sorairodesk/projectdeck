@@ -298,6 +298,11 @@ impl Service {
             let mut waits = lock(&self.start_waits);
             let project = waits.wait(track).map(|wait| wait.project.clone());
             let waited = waits.finish(track, self.clock.now());
+            // Done に入れてから戻せば、同じ頼みで始まる。
+            let kept = |t: &Track| t.archived_at.is_none() && track_order::pending_auto(t);
+            if !found.is_some_and(kept) {
+                waits.drop_unasked(track);
+            }
             project.map(|project| (project, waited))
         };
         if let Some((project, waited)) = ended {

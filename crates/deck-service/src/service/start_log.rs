@@ -117,7 +117,7 @@ fn known_reasons<'de, D: Deserializer<'de>>(input: D) -> Result<WaitedBy, D::Err
 }
 
 /// 1行足す。`max` を超えたら、新しいほうの半分を残す。
-fn append(file: &Path, line: &Line, max: u64) -> io::Result<()> {
+pub(super) fn append(file: &Path, line: &impl Serialize, max: u64) -> io::Result<()> {
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir)?;
     }

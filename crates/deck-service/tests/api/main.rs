@@ -22,6 +22,7 @@ mod common;
 mod decision_explanation;
 mod decision_packs;
 mod deck_reports;
+mod delegation;
 mod devices;
 mod dot;
 mod drain;

@@ -500,7 +500,7 @@ pub(super) fn dot_requester(
 }
 
 /// 送ったが、届いたか分からないときの状態と、確かめ方。
-const UNCONFIRMED: &str = "unconfirmed";
+pub(super) const UNCONFIRMED: &str = "unconfirmed";
 const UNCONFIRMED_SEND: &str = "ただし、届いたか分かりません。同じ指示を送り直さず、read_session で相手の会話を見て、届いたかを確かめてください。";
 
 /// 答えの結果を dot に知らせる文。
@@ -758,14 +758,15 @@ impl Service {
         self.refuse_stopped_write(&write)?;
         let state = lock(&self.inner).store.state()?;
         let go_ahead = || self.devices.go_ahead();
-        match charter::judge(&write, gate, projects.as_deref(), &state, go_ahead) {
-            Verdict::Pass => {}
+        let basis = match charter::judge(&write, gate, projects.as_deref(), &state, go_ahead) {
+            Verdict::Pass(basis) => basis,
             Verdict::Ask => return self.ask_dot_write(coordinator, tool, &write, ask, work),
             Verdict::AskToAdopt => {
                 let ask = format!("{ask}（{NOT_ADOPTED}ので、承認を待ちます）");
                 return self.ask_dot_write(coordinator, tool, &write, ask, work);
             }
-        }
+        };
+        let projects = projects.unwrap_or_default();
         if write.changes_track() {
             // 取得も Track を書くので、読んでから記録するまで `inner` を持つ。
             let now = self.clock.now();
@@ -792,14 +793,20 @@ impl Service {
             )?;
             self.publish(&inner, rev, count)?;
             drop(inner);
+            self.record_unasked(&write, basis, projects, &state, &value);
             // 理由の投稿は、番号を決めるために `runtime` のロックを自分で取る。持ったまま呼ぶと、
             // 自分を待って止まり、あとの書き込みも全部止まる。
             drop(runtime);
             self.post_move_reason(&write, rev);
             return Ok(value);
         }
-        let allowed = Some(AllowedBy::Settings);
-        self.run_dot_write(runtime.as_mut(), &write, Some(coordinator), allowed)
+        let allowed = AllowedBy::Settings;
+        self.replacing_unasked(&write, || {
+            let value =
+                self.run_dot_write(runtime.as_mut(), &write, Some(coordinator), Some(allowed))?;
+            self.record_unasked(&write, basis, projects, &state, &value);
+            Ok(value)
+        })
     }
 
     /// bot が理由を添えて Track を動かしたら、理由を Track のスレッドに1行書く。書けなくても、
@@ -1532,7 +1539,9 @@ impl Service {
                 Some(DecidedBy::User) => AllowedBy::User,
                 _ => AllowedBy::Deck,
             };
-            result = Some(self.run_dot_write(runtime, write, requester.as_ref(), Some(allowed))?);
+            let dot = requester.as_ref();
+            let run = || self.run_dot_write(runtime, write, dot, Some(allowed));
+            result = Some(self.replacing_unasked(write, run)?);
             lock(&self.inner).performed_dot_writes.insert(id.clone());
         }
         let mut inner = lock(&self.inner);

@@ -25,7 +25,7 @@ impl LoginCheck for Login {
 
 pub(crate) const HERE: &str = "server";
 pub(crate) const FULL: &str = "You've hit your session limit · resets 3:45pm";
-const TEAM_FIRST: &str = r#"["team", "default"]"#;
+pub(crate) const TEAM_FIRST: &str = r#"["team", "default"]"#;
 
 pub(crate) fn enable(h: &Harness, order: &str, others: LoginState) {
     let text = format!(
