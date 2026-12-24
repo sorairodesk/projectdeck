@@ -41,6 +41,7 @@ pub mod idea_judgments;
 pub mod ideas;
 pub mod insert_menu;
 pub mod kind;
+pub mod limit_resume;
 pub mod markdown;
 pub mod mcp_calls;
 pub mod mcp_scopes;

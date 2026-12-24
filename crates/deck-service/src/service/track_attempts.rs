@@ -269,7 +269,7 @@ impl TrackAttempts {
     }
 
     /// 枠切れの知らせのあったターンの終わりを、まだ見ていないセッションか。知らせは残す。
-    fn is_limited(&self, session: &SessionId) -> bool {
+    pub(super) fn is_limited(&self, session: &SessionId) -> bool {
         self.limited.iter().any(|(id, _)| id == session)
     }
 
@@ -590,7 +590,7 @@ impl Service {
     }
 
     /// 再開したあと、bot に頼まなくても進むもの：自動の開始、ホストの空きか次のアカウントを待つ開始と、動いているか、
-    /// 続きか発言を待たせている作業のセッション。
+    /// 続きか発言を待たせている作業のセッション。枠切れで止まり、枠が戻ったら続ける会話（#1223）も入る。
     fn going_on(&self, state: &StoredState, track: &Track) -> Vec<String> {
         let mut going = Vec::new();
         let auto = track.auto_start.as_ref();
@@ -607,7 +607,8 @@ impl Service {
                 && tracks_of(state, id).contains(&track.id)
                 && (in_motion(session)
                     || lock(&self.dot_workers).is_interrupted(id)
-                    || self.limit_move_unsent(id))
+                    || self.limit_move_unsent(id)
+                    || self.limit_waits(id))
             {
                 going.push(format!("作業のセッション（ID {id}）"));
             }

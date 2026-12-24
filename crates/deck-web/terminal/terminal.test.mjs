@@ -72,7 +72,8 @@ function setup({ look = async () => LEFT, maxBytes = null } = {}) {
       screen.resets += 1;
       screen.shown = "";
     },
-    settled: () => Promise.resolve(),
+    settled: () => screen.drawn,
+    drawn: Promise.resolve(),
     size: () => ({ cols: screen.cols, rows: screen.rows }),
   };
   const states = [];
@@ -333,6 +334,25 @@ test("つなぐ途中で固まったら、つなぎ直す。流し直しが長�
   }
 });
 
+test("描き終わりを待つ間に出力が届いても、使っている途中で切らない", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  try {
+    const { connection, screen, sockets, kinds } = setup();
+    let drawn;
+    screen.drawn = new Promise((done) => (drawn = done));
+    connection.connect();
+    await sockets[0].replayed();
+    sockets[0].output(0, "one");
+    assert.deepEqual(kinds(), ["connecting"]);
+    drawn();
+    await settle();
+    for (let n = 0; n < 60; n += 1) mock.timers.tick(1_000);
+    assert.deepEqual(kinds(), ["connecting", "live"]);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
 test("戻ったとき、つながって見えても長く離れていたら、続きからつなぎ直す", async () => {
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
   try {
@@ -345,8 +365,10 @@ test("戻ったとき、つながって見えても長く離れていたら、�
     assert.equal(sockets.length, 1);
     mock.timers.setTime(Date.now() + 600_000);
     connection.wake();
-    await settle();
     assert.ok(sockets[0].closed);
+    assert.equal(kinds().at(-1), "waiting");
+    mock.timers.tick(500);
+    await settle();
     sockets[1].open();
     assert.deepEqual(sockets[1].sent, [{ type: "attach", after: 3 }]);
     assert.equal(kinds().at(-1), "connecting");

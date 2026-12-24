@@ -459,6 +459,8 @@ impl Service {
             }
             Err(error) => eprintln!("deck-service: 順番待ちを読めない: {error}"),
         }
+        // ためた発言が、続きの代わりになる。渡し終えてから見る（#1223）。
+        self.resume_limited(runtime);
         self.free_room(runtime);
     }
 

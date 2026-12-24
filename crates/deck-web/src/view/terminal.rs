@@ -329,7 +329,11 @@ pub fn TerminalMenu(
                         view! {
                             <a
                                 href=route::session_terminal_href(&session)
-                                on:click=click_fn(move |_| {
+                                on:click=click_fn(move |event| {
+                                    // 新しいタブなどで開くときは、今の画面を動かさない。
+                                    if event.ctrl_key() || event.meta_key() || event.shift_key() || event.alt_key() {
+                                        return;
+                                    }
                                     WANTED.with(|wanted| wanted.set(Some(session.clone())));
                                     on_pick.run(());
                                 })

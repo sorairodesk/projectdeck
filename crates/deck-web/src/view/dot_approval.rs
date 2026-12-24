@@ -1,11 +1,12 @@
 //! 企画の dot の書き込みの、承認の設定。種類ごとに「手動」にするかを選ぶ（新しい企画では、作業を始める操作と
 //! セッションに送る操作が、サービスの既定で「手動」になる）。
 
-use deck_api::{ApprovalMode, DotWriteKind, ProjectId, SetDotApprovalRequest};
+use deck_api::{ApprovalMode, DeviceList, DotWriteKind, ProjectId, SetDotApprovalRequest};
 use leptos::prelude::*;
 
 use crate::sync::Shared;
 use crate::view::load::load;
+use crate::view::minute;
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::small::{change_fn, follow, memo, spawn_local};
 use crate::{browser, client};
@@ -49,11 +50,15 @@ pub fn DotApprovalPanel(shared: Shared, project: ProjectId) -> impl IntoView {
         returned.track();
         client::fetch_devices()
     });
-    let go_ahead = move || {
-        devices
-            .data
-            .with(|list| list.as_ref().is_some_and(|l| l.go_ahead))
-    };
+    // 開いたままの間に、7日たって切れることもある（#865）。
+    let minute = minute::current(shared.clock_skew);
+    let go_ahead = memo(move |_| {
+        let now = minute.get();
+        devices.data.with(|list| {
+            list.as_ref()
+                .is_some_and(|l| DeviceList::pick_go_ahead(&l.devices, now))
+        })
+    });
     // チェックのない操作は、bot が判断待ちなしで行う。未チェックが最も強い権限なので、今それが何かを
     // 文で出す（#361）。
     let start_manual = memo({
@@ -71,7 +76,7 @@ pub fn DotApprovalPanel(shared: Shared, project: ProjectId) -> impl IntoView {
     let unguarded = memo({
         let project = project.clone();
         move |_| {
-            let on = go_ahead();
+            let on = go_ahead.get();
             shared.snapshot.with(|s| {
                 let approvals = s
                     .as_ref()
@@ -99,7 +104,7 @@ pub fn DotApprovalPanel(shared: Shared, project: ProjectId) -> impl IntoView {
                     .into_any()
                 }
             })}
-            {move || (go_ahead() && start_manual.get()).then(|| view! {
+            {move || (go_ahead.get() && start_manual.get()).then(|| view! {
                 <p class="notice notice-amber" role="note" data-ui="go-ahead-overrides">
                     "「使っていいよ」が ON の間は、「作業を始める」にチェックがあっても、bot は採用した（Todo に上げた）Track の Issue の作業を判断待ちなしで始めます。承認を待たせたいときは、上のメニューの「開発に使う端末」で携帯の印を OFF にしてください。"
                 </p>

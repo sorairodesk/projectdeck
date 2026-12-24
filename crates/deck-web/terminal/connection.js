@@ -107,8 +107,9 @@ export class Connection {
       this.say(attach);
     });
     socket.onmessage = ours(({ data }) => {
-      if (this.state === "connecting") this.waitToConnect(socket);
-      else if (this.state === "live") this.aliveAt = Date.now();
+      if (this.connectTimer !== null) this.waitToConnect(socket);
+      // 眠る前の分があとから届いても、生きていたとみなす（取り返しても、相手は押せば戻せる）。
+      if (this.state === "live") this.aliveAt = Date.now();
       if (typeof data === "string") this.hear(JSON.parse(data));
       else this.output(data);
     });
@@ -138,6 +139,7 @@ export class Connection {
         const replay = ++this.replay;
         const socket = this.socket;
         clearTimeout(this.connectTimer);
+        this.connectTimer = null;
         this.failures = 0;
         this.ack();
         // 溜めてあった問い合わせへの返事は、描き終わるまで出てくることがある。
@@ -243,7 +245,11 @@ export class Connection {
   /// 画面が見えた・通信が戻った。待っていれば、すぐつなぐ。長く離れていたら、つながって見えても切れている
   /// ことがあるので、続きからつなぎ直す。
   wake() {
-    if (this.state === "live" && this.away()) this.lost();
+    if (this.state === "live" && this.away()) {
+      // 切ったことがサービスに届くのを待ってから確かめる（自分のつながりを、ほかの画面と見間違えない）。
+      this.lost();
+      return;
+    }
     if (this.state !== "waiting" || this.retryTimer === null) return;
     this.failures = 0;
     this.retry();

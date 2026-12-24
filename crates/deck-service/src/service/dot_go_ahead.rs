@@ -4,7 +4,8 @@
 //! セッションは承認を待たずに始めてよい（`dot_writes.rs` が承認を飛ばす）。印は利用者が画面のトグルで立てるほか、dot が
 //! MCP の `request_go_ahead` で頼める。頼みは選択肢つきの判断待ちとして開き、「使っていいよ」を
 //! 選ぶと携帯の印が立つ。利用者がトグルで印を立てたときも、開いている頼みは「使っていいよ」で閉じる。
-//! どちらも、頼んだ dot の会話へ「Deck からの答えの知らせ」として結果を送る。
+//! どちらも、頼んだ dot の会話へ「Deck からの答えの知らせ」として結果を送る。印は立ててから7日で自動で下りる
+//! （`devices.rs`、#865）。
 //!
 //! 判断待ちの ID は `dot-go:<dot の ID>:...` にして、結果を返す先の dot を持つ。
 
@@ -109,7 +110,7 @@ impl Service {
                     kind: AttentionKind::Decision,
                     status: AttentionStatus::Open,
                     ask: format!(
-                        "bot が自分で作業を進めてよいか聞いています。\n理由: {reason}\n「使っていいよ」にすると {} の印を ON にします。OFF にするまで、bot は承認を待たずに作業を始めます。",
+                        "bot が自分で作業を進めてよいか聞いています。\n理由: {reason}\n「使っていいよ」にすると {} の印を ON にします。OFF にするか7日たって切れるまで、bot は承認を待たずに作業を始めます。",
                         phone.name
                     ),
                     options: GO_AHEAD_OPTIONS.iter().map(|o| (*o).to_owned()).collect(),

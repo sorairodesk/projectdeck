@@ -467,7 +467,7 @@ fn MoreMenu(
             {menu_link(Tab::QuickReplies, "quick-replies", route::QUICK_REPLIES_HREF, "定型文")}
             <ThemeSwitch />
         </section>
-        <DeviceMenu />
+        <DeviceMenu shared=shared />
         <TerminalMenu on_pick=on_pick />
         <CloudMenu snapshot=shared.snapshot />
         <section>

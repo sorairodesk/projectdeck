@@ -45,6 +45,7 @@ mod attention_stale;
 mod attention_stats;
 mod attention_timeout;
 mod calibration;
+mod charter;
 pub(crate) use attention_digest::PushPlan;
 pub(crate) use attention_timeout::{SUPERSEDED_REASON, ask_timeout_properties};
 mod board_sync;
@@ -138,6 +139,7 @@ mod decision_packs;
 mod lane_lock;
 mod lane_plan;
 mod limit_move;
+mod limit_resume;
 mod measurement;
 mod pressure;
 mod pressure_access;
@@ -308,6 +310,8 @@ pub struct Service {
     start_queue: Mutex<start_queue::StartQueue>,
     /// 動いているターンに届いた利用枠切れ（`limit_move.rs`、#683）。ほかのロックを持ったまま取ってよい。
     limit_stops: Mutex<limit_move::LimitStops>,
+    /// 枠切れで止まり、枠が戻ったら続ける会話（`limit_resume.rs`、#1223）。ほかのロックを持ったまま取ってよい。
+    limit_resumes: Mutex<limit_resume::LimitResumes>,
     /// 裏の作業が動いているセッション（`work_slots.rs`、#807）。ほかのロックを持ったまま取ってよい。
     background: Mutex<work_slots::BackgroundWork>,
     /// 開発の止まりの見張りの覚え（`stall_watch.rs`）。見張りだけが取る。持ったまま `inner` を取る。
@@ -916,6 +920,7 @@ impl Service {
             });
         }
         let started = deps.clock.now();
+        let clock = deps.clock.clone();
         let schedules = schedules::Schedules::open(
             data_dir.join(schedules::SCHEDULES_FILE),
             deps.devices.service_host().clone(),
@@ -936,6 +941,10 @@ impl Service {
             track_leftovers: Mutex::new(track_leftover::TrackLeftovers::open(&deps.dots.dir)),
             start_queue: Mutex::new(start_queue::StartQueue::open(&deps.dots.dir)),
             limit_stops: Default::default(),
+            limit_resumes: Mutex::new(limit_resume::LimitResumes::open(
+                data_dir.join(limit_resume::LIMIT_STOPS_FILE),
+                data_dir.join(limit_resume::LIMIT_RESUME_FILE),
+            )),
             background: Mutex::default(),
             stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
             cost_watch: Mutex::new(cost_watch::CostWatch::open(&deps.dots.dir)),
@@ -973,7 +982,7 @@ impl Service {
             transcripts: deps.transcripts,
             clock: deps.clock,
             workspaces: deps.workspaces,
-            devices: deps.devices,
+            devices: deps.devices.timed(clock),
             models: deps.models,
             host_names: deps.host_names,
             api_token: std::sync::OnceLock::new(),
