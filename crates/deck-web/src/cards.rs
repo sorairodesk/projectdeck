@@ -5,17 +5,19 @@
 //! 並べ方と文言は egui の deck-ui（`crates/deck-ui/src/ui/`）の `/` の画面に合わせる。
 
 use deck_api::{
-    AttentionItem, BindingTarget, CardTone, Column, Coordinator, FetchState, GitHubItem,
-    IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview, PrReviewId,
-    PrReviewState, PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef,
+    AttentionItem, BindingTarget, BranchPush, CardTone, Column, Coordinator, FetchState,
+    GitHubItem, IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview,
+    PrReviewId, PrReviewState, PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef,
     RestartHandling, SessionId, SessionRole, SessionState, SourceKind, StateSnapshot, Tag,
-    Timestamp, TrackActor, TrackCard, TrackItem, TrackProvenance, WeeklyTimeUse, WorkRef,
-    percent_encode, project_hue,
+    Timestamp, TrackActor, TrackCard, TrackItem, TrackPlaces, TrackProvenance, TrackWorktree,
+    WeeklyTimeUse, WorkRef, WorktreeState, percent_encode, project_hue,
 };
 
 use crate::kind::kind_labels;
+use crate::markdown::safe_href;
 use crate::pulse::Pulse;
 use crate::route;
+use crate::sort::SmallSort;
 
 /// 企画1つ分のプレート（Deck の上の層）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -208,7 +210,7 @@ pub fn idea_slides(snapshot: &StateSnapshot, project: &str) -> Vec<IdeaSlide> {
                 .is_some_and(|i| i.held_until.is_some())
         })
         .collect();
-    cards.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+    cards.small_sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
     cards
         .into_iter()
         .filter_map(|card| {
@@ -428,10 +430,25 @@ pub struct CardSessions {
     pub work: Option<String>,
     /// 相談・壁打ち用の会話のセッション。
     pub chat: Option<String>,
+    /// `work` の画面を「アプリを見る」（作っているアプリ、#102）で開く。その画面にアプリの欄が出るとき
+    /// （Deck が持つ作業用のセッションで、この Track のもの）だけ。
+    pub app: Option<String>,
     /// 作業のセッションを、再起動のあと Deck がどう扱ったか（#491）。扱いの記録がないとき、扱いが
     /// 1日より前のとき、扱いのあとそのセッションが発言したときは `None`
     /// （[`crate::agent_list::shown_restart`]）。
     pub restart: Option<RestartHandling>,
+    /// 作業のセッションが書いた手順の、進みの1行（「3/7 試験を直す」、#1226）。一覧がないとき、進みを見せる列に
+    /// ないとき（[`shows_steps`]）は `None`。
+    pub steps: Option<String>,
+}
+
+/// カードに手順の進みを出すか。候補と済みの列には出さない。作業中の列のほかでは、残りがあるときだけ出す。
+fn shows_steps(column: Column, steps: &deck_api::SessionSteps) -> bool {
+    match column {
+        Column::InProgress => true,
+        Column::Todo | Column::Preview => steps.done < steps.total,
+        Column::Idea | Column::Done => false,
+    }
 }
 
 /// 列の表示名。In progress は「WIP」と出す（API の値は変えない）。
@@ -614,21 +631,18 @@ pub fn with_track_kind(tags: &[Tag], kind: Option<&str>) -> Vec<Tag> {
     next
 }
 
-/// 狭い画面の列の切り替え（タブ）で、キーを押したとき焦点を移す先のタブの位置（#706）。
-/// WAI-ARIA のタブの型（<https://www.w3.org/WAI/ARIA/apg/patterns/tabs/>）のとおり、→・← で隣へ
-/// （端では反対の端へ）、Home・End で最初・最後へ。ほかのキーとタブのない組は `None`。
-pub fn tab_key_target(key: &str, at: usize, len: usize) -> Option<usize> {
-    if len == 0 {
-        return None;
-    }
-    let at = at.min(len - 1);
-    match key {
-        "ArrowRight" => Some((at + 1) % len),
-        "ArrowLeft" => Some((at + len - 1) % len),
-        "Home" => Some(0),
-        "End" => Some(len - 1),
-        _ => None,
-    }
+/// 狭い画面の看板を左右にスワイプしたとき、次に開く列（`delta` は右の列へ 1、左の列へ -1）。
+/// 端では動かない。全部畳んでいるときは、画面を開いたときと同じ WIP から開く。
+pub fn swipe_column(columns: &[Column], open: Option<Column>, delta: isize) -> Option<Column> {
+    let Some(open) = open else {
+        return Some(Column::InProgress);
+    };
+    let at = columns.iter().position(|c| *c == open).unwrap_or(0);
+    let last = columns.len().saturating_sub(1);
+    columns
+        .get(at.saturating_add_signed(delta).min(last))
+        .copied()
+        .or(Some(open))
 }
 
 /// Track の出所（#319）を取る口のパス（`GET /v2/track-provenance?track=…`）。
@@ -714,6 +728,182 @@ pub fn track_time_use_line(row: &WeeklyTimeUse) -> Option<String> {
         parts.push(format!("開いた判断待ち {} 件", row.attention_opened));
     }
     (!parts.is_empty()).then(|| parts.join("・"))
+}
+
+/// 企画の Track の場所を取る口のパス（`GET /v2/track-places?project=…`、#488）。
+pub fn track_places_path(project: &str) -> String {
+    format!(
+        "{}?project={}",
+        deck_api::TRACK_PLACES_PATH,
+        percent_encode(project)
+    )
+}
+
+/// 作業の詳細に「場所」の欄を出す列（#488）。まだ始めていない列では、行き先がないので出さない。
+pub fn shows_places(column: Column) -> bool {
+    matches!(column, Column::InProgress | Column::Preview | Column::Done)
+}
+
+/// 「場所」の欄を開いたときに、一覧を読み直すか（時刻は秒）。`found` は、最後の読み取りが通っていて、その
+/// Track の場所が一覧にあるか。作業中に worktree や PR は増えるので、見つかっていても1分で読み直す。
+/// 見つかっていないときと失敗したあとは、続けて開け閉めした分だけを省く。
+pub fn places_due(now: i64, tried_at: Option<i64>, found: bool) -> bool {
+    let fresh = if found { 60 } else { 5 };
+    // 端末の時計が戻ったとき（負になる）も読み直す。
+    tried_at.is_none_or(|at| !(0..fresh).contains(&(now - at)))
+}
+
+/// 作業の詳細の「場所」の欄（#488）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceRows {
+    pub worktrees: Vec<WorktreeRow>,
+    /// ブランチ、PR の順。
+    pub links: Vec<PlaceLink>,
+}
+
+/// worktree 1つの行。ブラウザからは開けないので、写して使う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeRow {
+    pub host: String,
+    pub path: String,
+    /// 端末に貼る行（[`cd_line`]）。片付いた worktree と、1行で書けないパスでは `None` で、パスも写させない。
+    pub cd: Option<String>,
+    /// 今の様子と、写せない理由。
+    pub notes: Vec<String>,
+}
+
+/// GitHub への行き先1つ。`href` がなければ押せない文字で出し、`note` に理由がある。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceLink {
+    pub label: String,
+    pub href: Option<String>,
+    pub note: Option<&'static str>,
+}
+
+/// 企画の Track の場所から、その Track の欄を作る。worktree も PR もない Track は一覧にないので `None`。
+pub fn track_place_rows(items: &[TrackPlaces], track: &str) -> Option<PlaceRows> {
+    let places = items.iter().find(|places| places.track.0 == track)?;
+    // ふつうは1つのリポジトリなので、2つ以上にまたがるときだけリポジトリの名前を添える。
+    let mut repos = places
+        .branches
+        .iter()
+        .filter_map(|branch| branch.repo.as_ref())
+        .chain(places.prs.iter().map(|pr| &pr.repo));
+    let first = repos.next();
+    let named = repos.any(|repo| Some(repo) != first);
+    let prefix = |repo: Option<&RepoRef>| match repo {
+        Some(repo) if named => format!("{}/{} ", repo.owner, repo.name),
+        _ => String::new(),
+    };
+    let branches = places.branches.iter().map(|branch| {
+        let label = format!("ブランチ {}{}", prefix(branch.repo.as_ref()), branch.name);
+        match branch.push {
+            BranchPush::Pushed => place_link(
+                label,
+                branch.url.as_deref(),
+                None,
+                "リポジトリが分からないので、リンクにできない",
+            ),
+            BranchPush::NotPushed => PlaceLink {
+                label,
+                href: None,
+                note: Some("まだ push していないので、GitHub にない"),
+            },
+            BranchPush::Unknown => PlaceLink {
+                label,
+                href: None,
+                note: Some("GitHub に今もあるか分からないので、リンクにしない"),
+            },
+        }
+    });
+    let prs = places.prs.iter().map(|pr| {
+        let mut label = format!("PR {}#{}", prefix(Some(&pr.repo)), pr.number.0);
+        if let Some(state) = pr.state {
+            label.push_str(&format!("（{}）", pr_state_label(state)));
+        }
+        let fork = pr.from_fork.then_some("ブランチは fork にある");
+        place_link(label, Some(&pr.url), fork, "URL を開けない")
+    });
+    Some(PlaceRows {
+        worktrees: places.worktrees.iter().map(worktree_row).collect(),
+        links: branches.chain(prs).collect(),
+    })
+}
+
+/// 開いてよい URL ならリンクに、そうでなければ押せない文字と `missing` の理由にする。
+fn place_link(
+    label: String,
+    url: Option<&str>,
+    note: Option<&'static str>,
+    missing: &'static str,
+) -> PlaceLink {
+    let href = url.filter(|url| safe_href(url)).map(str::to_owned);
+    let note = if href.is_some() { note } else { Some(missing) };
+    PlaceLink { label, href, note }
+}
+
+fn worktree_row(worktree: &TrackWorktree) -> WorktreeRow {
+    let host = worktree
+        .host_name
+        .clone()
+        .unwrap_or_else(|| worktree.host.0.clone());
+    let mut notes = Vec::new();
+    match worktree.state {
+        WorktreeState::Present if worktree.branch.is_none() => {
+            notes.push("ブランチを選んでいない（detached HEAD）".to_owned());
+        }
+        WorktreeState::Present => {}
+        WorktreeState::Removed => {
+            notes.push("もう片付いていて、フォルダがない".to_owned());
+        }
+        WorktreeState::Remote => {
+            notes.push("別の端末にある。今もあるかは確かめていない".to_owned());
+        }
+        WorktreeState::Unread => {
+            notes.push("フォルダはあるが、worktree として読めない".to_owned());
+        }
+    }
+    if worktree.main {
+        // clone の本体のブランチは、この Track のものとは限らないのでブランチの行に出ない。
+        notes.push(match &worktree.branch {
+            Some(branch) => format!("clone の本体（今のブランチは {branch}）"),
+            None => "clone の本体".to_owned(),
+        });
+    }
+    let mut cd = None;
+    if worktree.state != WorktreeState::Removed {
+        cd = cd_line(&host, &worktree.path);
+        if cd.is_none() {
+            notes.push("パスに改行などの特別な文字があるので、コピーできない".to_owned());
+        }
+    }
+    WorktreeRow {
+        cd,
+        host,
+        path: worktree.path.clone(),
+        notes,
+    }
+}
+
+/// 端末に貼る、端末の名前を付けた `cd` の行（`: deck-server; cd /w/issue-1`）。
+///
+/// 名前は、何もしない命令 `:` の引数にする。`#` のコメントは、zsh の対話の画面では既定でコメントに
+/// ならず `cd` が失敗するため使わない。改行などの制御文字があるパスは、貼ると途中で実行されるので作らない。
+pub fn cd_line(host: &str, path: &str) -> Option<String> {
+    if [host, path].iter().any(|s| s.contains(char::is_control)) {
+        return None;
+    }
+    Some(format!(": {}; cd {}", shell_word(host), shell_word(path)))
+}
+
+/// シェルの1語にする。そのままで安全な文字だけならそのまま、ほかは単引用符で囲む。
+fn shell_word(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@".contains(c);
+    if !text.is_empty() && text.chars().all(plain) {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
 }
 
 /// 振り分けの提案（#247 の④）に使う、Track の仕事の種類。Track のタグ `kind:` が先で、なければつないだ
@@ -915,13 +1105,15 @@ pub fn board_except(snapshot: &StateSnapshot, hidden: Hidden, pinned: Pinned) ->
 /// 企画の並び（#172）。ピン留めした企画を最上部に置き、そのあと（ピン留めした企画どうしも）色相環の順
 /// （色相の小さい順）に並べる。スマホの縦の並びで、上から下へ色相が滑らかに移る。色相が同じなら名前、ID の順。
 pub fn sort_projects(cards: &mut [ProjectCard]) {
-    cards.sort_by(|a, b| {
+    cards.small_sort_by(|a, b| {
         (!a.pinned, a.hue, &a.name, &a.id).cmp(&(!b.pinned, b.hue, &b.name, &b.id))
     });
 }
 
-/// 企画の画面の dot の欄に出す、注意が要るもの（開いている判断待ちの問い）。新しい順に `limit` 件まで。
-/// `hidden`（この端末でスヌーズ中のもの）は除く。
+/// 企画の開いている判断待ちの1行ずつ。新しい順に `limit` 件まで。企画の画面の dot の欄が、変わったら報告を
+/// 取り直すきっかけに使う（欄に出すのは、サービスが返す報告の中身）。
+/// `hidden`（この端末でスヌーズ中のもの）は除く。正式パックの対象（`display.explained`、#246）は、問いの
+/// 代わりに種類と作業を出す（[`crate::answer::ask_or_label`]）。
 pub fn project_attention(
     snapshot: &StateSnapshot,
     project: &ProjectId,
@@ -931,11 +1123,11 @@ pub fn project_attention(
     let mut items: Vec<&AttentionItem> = open_attention(snapshot, |w| &w.project == project)
         .filter(|a| !hidden(a))
         .collect();
-    items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    items.small_sort_by_key(|a| std::cmp::Reverse(a.created_at));
     items
         .into_iter()
         .take(limit)
-        .map(|a| a.ask.clone())
+        .map(|a| crate::answer::ask_or_label(a, &attention_origin(snapshot, a)))
         .collect()
 }
 
@@ -991,11 +1183,25 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
     let restart = work.and_then(|(_, _, session)| {
         crate::agent_list::shown_restart(session, &snapshot.said, now).cloned()
     });
+    let steps = work
+        .and_then(|(_, id, _)| crate::steps::of(snapshot, id))
+        .filter(|steps| shows_steps(card.track.column, steps))
+        .map(crate::steps::line);
+    let app = work
+        .filter(|(_, id, session)| {
+            session.role == Some(SessionRole::Work)
+                && session.ownership.accepts_send()
+                && crate::preview::track_of(&snapshot.bindings, &snapshot.tracks, id).as_ref()
+                    == Some(&card.track.id)
+        })
+        .map(|(_, id, _)| route::session_app_href(id));
     let href = |found: Option<(_, &SessionId, _)>| found.map(|(_, id, _)| route::session_href(id));
     CardSessions {
         work: href(work),
         chat: href(chat),
+        app,
         restart,
+        steps,
     }
 }
 
@@ -1049,7 +1255,7 @@ pub fn adjacent_columns(column: Column) -> (Option<Column>, Option<Column>) {
 }
 
 /// バッジの色の種類に対応する CSS のクラス。
-fn card_tone_class(tone: CardTone) -> &'static str {
+pub(crate) fn card_tone_class(tone: CardTone) -> &'static str {
     match tone {
         CardTone::Working => "ses-working",
         CardTone::Waiting => "ses-waiting",
@@ -1194,7 +1400,7 @@ pub fn outside_issues(snapshot: &StateSnapshot, project: &str) -> Vec<OutsideIss
             })
         })
         .collect();
-    list.sort_by(|a, b| b.number.cmp(&a.number).then_with(|| a.key.cmp(&b.key)));
+    list.small_sort_by(|a, b| b.number.cmp(&a.number).then_with(|| a.key.cmp(&b.key)));
     list
 }
 
@@ -1206,7 +1412,7 @@ pub fn order_choices(snapshot: &StateSnapshot, project: &str, track: &str) -> Ve
         .filter(|c| c.track.project.0 == project && c.track.id.0 != track)
         .collect();
     let place = |column: Column| ALL_COLUMNS.iter().position(|c| *c == column);
-    cards.sort_by(|a, b| {
+    cards.small_sort_by(|a, b| {
         (place(a.track.column), &a.sort_key).cmp(&(place(b.track.column), &b.sort_key))
     });
     cards
@@ -1233,7 +1439,7 @@ pub fn board_cards(
         .iter()
         .filter(|c| c.track.project.0 == project && c.track.column == column)
         .collect();
-    cards.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+    cards.small_sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
     cards
         .into_iter()
         .map(|c| board_card(snapshot, c, now, live))
@@ -1283,7 +1489,7 @@ pub fn review_lines(snapshot: &StateSnapshot, project: &str) -> Vec<ReviewLine> 
         .collect();
     let finished =
         |r: &PrReview| matches!(r.state, PrReviewState::Enqueued | PrReviewState::Closed);
-    reviews.sort_by_key(|r| (finished(r), std::cmp::Reverse(r.updated_at)));
+    reviews.small_sort_by_key(|r| (finished(r), std::cmp::Reverse(r.updated_at)));
     reviews
         .into_iter()
         .map(|r| {
@@ -1345,7 +1551,7 @@ pub fn queue_lines(snapshot: &StateSnapshot, project: &str) -> Vec<QueueLine> {
         .copied()
         .filter(|e| e.state == MergeQueueState::Waiting)
         .collect();
-    waiting.sort_by_key(|e| (e.pr.repo().clone(), e.position));
+    waiting.small_sort_by_key(|e| (e.pr.repo().clone(), e.position));
     let mut going: Vec<&MergeQueueEntry> = entries
         .iter()
         .copied()
@@ -1356,7 +1562,7 @@ pub fn queue_lines(snapshot: &StateSnapshot, project: &str) -> Vec<QueueLine> {
             )
         })
         .collect();
-    going.sort_by_key(|e| std::cmp::Reverse(e.updated_at));
+    going.small_sort_by_key(|e| std::cmp::Reverse(e.updated_at));
     let mut finished: Vec<&MergeQueueEntry> = entries
         .iter()
         .copied()
@@ -1367,7 +1573,7 @@ pub fn queue_lines(snapshot: &StateSnapshot, project: &str) -> Vec<QueueLine> {
             )
         })
         .collect();
-    finished.sort_by_key(|e| std::cmp::Reverse(e.updated_at));
+    finished.small_sort_by_key(|e| std::cmp::Reverse(e.updated_at));
     finished.truncate(QUEUE_FINISHED_LINES);
     let line = |entry: &MergeQueueEntry, index: u32| QueueLine {
         id: entry.id.clone(),
@@ -1537,15 +1743,77 @@ pub fn held_writes(snapshot: &StateSnapshot) -> Option<String> {
     ))
 }
 
-/// GitHub の最終取得の表示（上のバーの右）。
-pub fn github_fetched(snapshot: &StateSnapshot, now: Timestamp, offset: i64) -> String {
-    let github = snapshot
+/// 取得元1つの様子と、全部をまとめた「接続」の印。正常と失敗のほかに、どちらとも言えないときを分ける。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceHealth {
+    Ok,
+    /// まだ取得していない、取得している途中、またはサービスにつながっておらず今の様子が分からない。
+    Unknown,
+    Failed,
+}
+
+/// 「その他」の「通信と取得」に並べる、取得元1つの行（#315）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceRow {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub health: SourceHealth,
+    /// 名前の横の文。色が見えなくても分かるよう、失敗は言葉でも書く。
+    pub text: String,
+}
+
+/// 取得元の行。帯（[`source_failures`]）を閉じていても、失敗している間は失敗のまま並べる。
+/// `online` はサービスにつながっているか。切れている間は、正常だった取得元を正常と言い切らない。
+pub fn source_rows(
+    snapshot: &StateSnapshot,
+    online: bool,
+    now: Timestamp,
+    offset: i64,
+) -> Vec<SourceRow> {
+    snapshot
         .sources
         .iter()
-        .find(|source| source.source == SourceKind::GitHub);
-    match github.and_then(|s| s.last_success_at) {
-        Some(at) => format!("GitHub {} 取得", clock(at, now, offset)),
-        None => "GitHub 未取得".to_owned(),
+        .map(|source| {
+            let (key, name) = match source.source {
+                SourceKind::GitHub => ("github", "GitHub"),
+                SourceKind::ClaudeCode => ("claude-code", "Claude Code"),
+                SourceKind::GitHubProjects => ("github-projects", "GitHub Projects"),
+            };
+            let fetched = source.last_success_at.map(|at| clock(at, now, offset));
+            let health = match source.state {
+                FetchState::Failed => SourceHealth::Failed,
+                FetchState::Ok if online => SourceHealth::Ok,
+                FetchState::Ok | FetchState::NotFetched | FetchState::Fetching => {
+                    SourceHealth::Unknown
+                }
+            };
+            let text = match (source.state, fetched) {
+                (FetchState::Failed, Some(at)) => format!("失敗（{at} の内容を表示）"),
+                (FetchState::Failed, None) => "失敗（まだ取得できていない）".to_owned(),
+                (FetchState::Fetching, _) => "取得中".to_owned(),
+                (_, Some(at)) => format!("{at} 取得"),
+                (_, None) => "未取得".to_owned(),
+            };
+            SourceRow {
+                key,
+                name,
+                health,
+                text,
+            }
+        })
+        .collect()
+}
+
+/// サービスにつながっているときの「接続」の印。取得元が全部正常なときだけ `Ok` にし、1つでも失敗して
+/// いれば `Failed` にする。取得元の様子がまだ1つも届いていなければ、正常とは言わない。
+pub fn sources_health(rows: &[SourceRow]) -> SourceHealth {
+    let any = |health| rows.iter().any(|row| row.health == health);
+    if any(SourceHealth::Failed) {
+        SourceHealth::Failed
+    } else if rows.is_empty() || any(SourceHealth::Unknown) {
+        SourceHealth::Unknown
+    } else {
+        SourceHealth::Ok
     }
 }
 
@@ -1671,6 +1939,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -1727,6 +1996,7 @@ mod tests {
             merge_queue: vec![],
             pr_reviews: vec![],
             said: vec![],
+            steps: vec![],
         }
     }
 
@@ -1744,6 +2014,7 @@ mod tests {
             judgment: Some("CI 待ちの PR と同じファイルを触る".into()),
             entry: None,
             message: Some("説明".into()),
+            text_print: None,
             started_at: at(),
             updated_at: Timestamp::from_unix_secs(secs).unwrap(),
         }
@@ -2158,16 +2429,20 @@ mod tests {
     }
 
     #[test]
-    fn tab_keys_move_round_the_column_switch() {
-        assert_eq!(tab_key_target("ArrowRight", 0, 3), Some(1));
-        // 端では反対の端へ。
-        assert_eq!(tab_key_target("ArrowRight", 2, 3), Some(0));
-        assert_eq!(tab_key_target("ArrowLeft", 0, 3), Some(2));
-        assert_eq!(tab_key_target("Home", 2, 5), Some(0));
-        assert_eq!(tab_key_target("End", 0, 5), Some(4));
-        // ほかのキーは焦点を動かさない（Enter・Space は押した列を出す）。
-        assert_eq!(tab_key_target("Enter", 1, 3), None);
-        assert_eq!(tab_key_target("ArrowRight", 0, 0), None);
+    fn swipe_moves_the_open_column_and_stops_at_the_ends() {
+        let columns = [Column::Todo, Column::InProgress, Column::Preview];
+        let swipe = |open, delta| swipe_column(&columns, open, delta);
+        assert_eq!(swipe(Some(Column::InProgress), 1), Some(Column::Preview));
+        assert_eq!(swipe(Some(Column::InProgress), -1), Some(Column::Todo));
+        // 端では動かない。
+        assert_eq!(swipe(Some(Column::Preview), 1), Some(Column::Preview));
+        assert_eq!(swipe(Some(Column::Todo), -1), Some(Column::Todo));
+        // 全部畳んでいるときは WIP から開く。
+        assert_eq!(swipe(None, 1), Some(Column::InProgress));
+        assert_eq!(swipe(None, -1), Some(Column::InProgress));
+        // 並びにない列・空の並びでも壊れない。
+        assert_eq!(swipe(Some(Column::Done), 1), Some(Column::InProgress));
+        assert_eq!(swipe_column(&[], Some(Column::Todo), 1), Some(Column::Todo));
     }
 
     #[test]
@@ -2256,6 +2531,184 @@ mod tests {
             Some("Preview 2日1時間・止まり 30秒")
         );
         assert_eq!(time_use_path("a b"), "/v2/time-use?project=a%20b");
+    }
+
+    /// 場所の応答の見本。`parts` は `worktrees`・`branches`・`prs`。
+    fn places(track: &str, mut parts: serde_json::Value) -> TrackPlaces {
+        parts["track"] = track.into();
+        parts["project"] = "p".into();
+        parts["title"] = "題".into();
+        serde_json::from_value(parts).unwrap()
+    }
+
+    fn worktree(state: &str) -> serde_json::Value {
+        serde_json::json!({
+            "host": "deck-server", "path": "/w/issue-1", "state": state,
+            "branch": "issue-1", "sessions": ["s1"],
+        })
+    }
+
+    #[test]
+    fn a_running_card_reaches_its_worktree_branch_and_pr() {
+        let items = vec![
+            places("other", serde_json::json!({})),
+            places(
+                "t",
+                serde_json::json!({
+                    "worktrees": [worktree("present")],
+                    "branches": [{
+                        "repo": { "owner": "o", "name": "r" }, "name": "issue-1", "push": "pushed",
+                        "url": "https://github.com/o/r/tree/issue-1",
+                    }],
+                    "prs": [{
+                        "repo": { "owner": "o", "name": "r" }, "number": 12, "state": "open",
+                        "url": "https://github.com/o/r/pull/12", "branch": "issue-1",
+                    }],
+                }),
+            ),
+        ];
+        let rows = track_place_rows(&items, "t").unwrap();
+        assert_eq!(
+            rows.worktrees,
+            [WorktreeRow {
+                host: "deck-server".into(),
+                path: "/w/issue-1".into(),
+                cd: Some(": deck-server; cd /w/issue-1".into()),
+                notes: vec![],
+            }]
+        );
+        assert_eq!(
+            rows.links,
+            [
+                PlaceLink {
+                    label: "ブランチ issue-1".into(),
+                    href: Some("https://github.com/o/r/tree/issue-1".into()),
+                    note: None,
+                },
+                PlaceLink {
+                    label: "PR #12（Open）".into(),
+                    href: Some("https://github.com/o/r/pull/12".into()),
+                    note: None,
+                },
+            ]
+        );
+        // まだ worktree も PR もない Track は、一覧にない。
+        assert_eq!(track_place_rows(&items, "none"), None);
+        assert_eq!(track_places_path("a b"), "/v2/track-places?project=a%20b");
+    }
+
+    #[test]
+    fn a_place_that_cannot_be_opened_is_not_a_link_and_says_why() {
+        let items = [places(
+            "t",
+            serde_json::json!({
+                "worktrees": [worktree("removed")],
+                "branches": [
+                    { "repo": { "owner": "o", "name": "r" }, "name": "local", "push": "not_pushed" },
+                    { "repo": { "owner": "o", "name": "r" }, "name": "old", "push": "unknown" },
+                    { "name": "lost", "push": "pushed" },
+                ],
+                "prs": [{ "repo": { "owner": "o", "name": "r" }, "number": 3, "url": "javascript:alert(1)" }],
+            }),
+        )];
+        let rows = track_place_rows(&items, "t").unwrap();
+        let gone = &rows.worktrees[0];
+        assert_eq!(gone.cd, None);
+        assert_eq!(gone.notes, ["もう片付いていて、フォルダがない"]);
+        assert_eq!(rows.links.len(), 4);
+        for link in &rows.links {
+            assert_eq!(link.href, None, "{}", link.label);
+            assert!(link.note.is_some(), "{}", link.label);
+        }
+    }
+
+    #[test]
+    fn worktrees_elsewhere_can_be_copied_with_a_note() {
+        let mut remote = worktree("remote");
+        remote["host_name"] = "自宅の PC".into();
+        let mut main = worktree("present");
+        main["main"] = true.into();
+        let mut detached = worktree("present");
+        detached["branch"] = serde_json::Value::Null;
+        let items = [places(
+            "t",
+            serde_json::json!({ "worktrees": [remote, worktree("unread"), main, detached] }),
+        )];
+        let rows = track_place_rows(&items, "t").unwrap().worktrees;
+        assert!(rows.iter().all(|row| row.cd.is_some()));
+        assert_eq!(rows[0].host, "自宅の PC");
+        assert_eq!(rows[0].cd.as_deref(), Some(": '自宅の PC'; cd /w/issue-1"));
+        assert_eq!(
+            rows[0].notes,
+            ["別の端末にある。今もあるかは確かめていない"]
+        );
+        assert_eq!(rows[1].notes, ["フォルダはあるが、worktree として読めない"]);
+        assert_eq!(rows[2].notes, ["clone の本体（今のブランチは issue-1）"]);
+        assert_eq!(rows[3].notes, ["ブランチを選んでいない（detached HEAD）"]);
+    }
+
+    #[test]
+    fn places_name_the_repo_only_when_there_are_two() {
+        let items = [places(
+            "t",
+            serde_json::json!({
+                "branches": [{ "repo": { "owner": "o", "name": "a" }, "name": "x", "push": "not_pushed" }],
+                "prs": [{
+                    "repo": { "owner": "o", "name": "b" }, "number": 3, "state": "merged", "from_fork": true,
+                    "url": "https://github.com/o/b/pull/3",
+                }],
+            }),
+        )];
+        let rows = track_place_rows(&items, "t").unwrap();
+        assert_eq!(rows.links[0].label, "ブランチ o/a x");
+        assert_eq!(rows.links[1].label, "PR o/b #3（Merged）");
+        assert_eq!(rows.links[1].note, Some("ブランチは fork にある"));
+    }
+
+    #[test]
+    fn the_cd_line_is_one_safe_shell_line() {
+        assert_eq!(
+            cd_line("mac", "/w/it's $HOME; rm").as_deref(),
+            Some(r": mac; cd '/w/it'\''s $HOME; rm'")
+        );
+        assert_eq!(cd_line("mac", "/w/a\nrm"), None);
+        assert_eq!(cd_line("", "/w").as_deref(), Some(": ''; cd /w"));
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_one_line_is_not_copied_and_says_why() {
+        let mut broken = worktree("present");
+        broken["path"] = "/w/a\nrm".into();
+        let items = [places("t", serde_json::json!({ "worktrees": [broken] }))];
+        let row = &track_place_rows(&items, "t").unwrap().worktrees[0];
+        assert_eq!(row.cd, None);
+        assert_eq!(
+            row.notes,
+            ["パスに改行などの特別な文字があるので、コピーできない"]
+        );
+    }
+
+    #[test]
+    fn places_are_read_again_when_old_missing_or_failed() {
+        assert!(places_due(1000, None, false));
+        // 見つかっていれば1分は使い回す。
+        assert!(!places_due(1000, Some(1000), true));
+        assert!(!places_due(1059, Some(1000), true));
+        assert!(places_due(1060, Some(1000), true));
+        // まだ見つからない・失敗したあとは、すぐの開け閉めだけを省く。
+        assert!(!places_due(1004, Some(1000), false));
+        assert!(places_due(1005, Some(1000), false));
+        // 端末の時計が戻った。
+        assert!(places_due(900, Some(1000), true));
+    }
+
+    #[test]
+    fn places_are_shown_only_after_the_work_started() {
+        assert!(!shows_places(Column::Idea));
+        assert!(!shows_places(Column::Todo));
+        assert!(shows_places(Column::InProgress));
+        assert!(shows_places(Column::Preview));
+        assert!(shows_places(Column::Done));
     }
 
     #[test]
@@ -2658,7 +3111,9 @@ mod tests {
             CardSessions {
                 work: None,
                 chat: Some(route::session_href(&SessionId("chat".into()))),
+                app: None,
                 restart: None,
+                steps: None,
             }
         );
 
@@ -2672,7 +3127,9 @@ mod tests {
             CardSessions {
                 work: Some(route::session_href(&SessionId("imported".into()))),
                 chat: None,
+                app: None,
                 restart: None,
+                steps: None,
             }
         );
 
@@ -2691,6 +3148,109 @@ mod tests {
             sessions(&state).work,
             Some(route::session_href(&SessionId("newer".into())))
         );
+    }
+
+    /// アプリの入口（#102）は、開いた画面にアプリの欄が出るときだけ出す。
+    #[test]
+    fn a_card_links_to_the_app_only_when_its_session_can_show_it() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.tracks = vec![
+            track(
+                "t",
+                "p",
+                Column::InProgress,
+                vec![TrackItem::Issue(item(1))],
+            ),
+            track("other", "p", Column::InProgress, vec![]),
+        ];
+        let app = |state: &StateSnapshot| {
+            board_cards(state, "p", Column::InProgress, at(), true)
+                .iter()
+                .find(|card| card.id == "t")
+                .unwrap()
+                .sessions
+                .app
+                .clone()
+        };
+        let mut work = session("w", Some(SessionRole::Work));
+        work.ownership =
+            serde_json::from_value(serde_json::json!({ "kind": "owned", "data": { "pid": 1 } }))
+                .unwrap();
+        state.sessions = vec![work];
+        let bind = |target| WorkBinding {
+            target,
+            session: SessionId("w".into()),
+        };
+        state.bindings = vec![bind(BindingTarget::Work(work_ref("p", 1)))];
+        let href = Some(route::session_app_href(&SessionId("w".into())));
+        assert_eq!(app(&state), href);
+
+        // 別の Track に直接つないだセッションは、開くとその Track のアプリになる。
+        state
+            .bindings
+            .push(bind(BindingTarget::Track(TrackId("other".into()))));
+        assert_eq!(app(&state), None);
+        state.bindings.pop();
+
+        // 観測しているだけのセッションと、役割の分からないセッションの画面には、アプリの欄がない。
+        state.sessions[0].role = None;
+        assert_eq!(app(&state), None);
+        state.sessions = vec![session("w", Some(SessionRole::Work))];
+        assert_eq!(app(&state), None);
+    }
+
+    /// 手順の進み（#1226）は、カードが開く作業のセッションの分だけを、進みを見せる列に出す。
+    #[test]
+    fn a_card_shows_the_steps_of_its_work_session() {
+        use deck_api::StepState::{self, Completed, InProgress};
+        use deck_api::{SessionSteps, Step};
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.sessions = vec![
+            session("w", Some(SessionRole::Work)),
+            session("c", Some(SessionRole::Chat)),
+        ];
+        state.bindings = ["w", "c"]
+            .into_iter()
+            .map(|id| WorkBinding {
+                target: BindingTarget::Track(TrackId("t".into())),
+                session: SessionId(id.into()),
+            })
+            .collect();
+        let steps = |id: &str, states: &[StepState]| SessionSteps {
+            session: SessionId(id.into()),
+            done: states.iter().filter(|s| **s == Completed).count() as u32,
+            total: states.len() as u32,
+            steps: states
+                .iter()
+                .map(|state| Step {
+                    text: format!("{id} の手順"),
+                    state: *state,
+                })
+                .collect(),
+        };
+        let mut line = |column: Column, steps: Vec<SessionSteps>| {
+            state.tracks = vec![track("t", "p", column, vec![])];
+            state.steps = steps;
+            board_cards(&state, "p", column, at(), true)[0]
+                .sessions
+                .steps
+                .clone()
+        };
+        assert_eq!(line(Column::InProgress, vec![]), None);
+        let chat = steps("c", &[InProgress]);
+        assert_eq!(line(Column::InProgress, vec![chat.clone()]), None);
+        let running = vec![chat, steps("w", &[Completed, InProgress])];
+        let shown = Some("1/2 w の手順".to_owned());
+        assert_eq!(line(Column::InProgress, running.clone()), shown);
+        assert_eq!(line(Column::Preview, running.clone()), shown);
+        assert_eq!(line(Column::Done, running.clone()), None);
+        assert_eq!(line(Column::Idea, running), None);
+        let finished = vec![steps("w", &[Completed])];
+        assert_eq!(
+            line(Column::InProgress, finished.clone()),
+            Some("1/1 すべて済み".into())
+        );
+        assert_eq!(line(Column::Preview, finished), None);
     }
 
     /// 再起動のあとの扱い（#491）は、カードが開く作業のセッションの分を、1日以内で、そのあと
@@ -2792,9 +3352,8 @@ mod tests {
     }
 
     #[test]
-    fn github_and_failure_texts_match_deck_ui() {
+    fn a_failure_says_what_is_shown_and_keeps_the_reason_apart() {
         let mut state = snapshot(vec![], vec![], vec![]);
-        assert_eq!(github_fetched(&state, at(), 0), "GitHub 未取得");
         state.sources = vec![SourceStatus {
             source: SourceKind::GitHub,
             state: FetchState::Failed,
@@ -2802,7 +3361,6 @@ mod tests {
             message: Some("gh が見つからない".into()),
             held_writes: None,
         }];
-        assert_eq!(github_fetched(&state, at(), 0), "GitHub 0:16 取得");
         let failures = source_failures(&state, at(), 0);
         assert_eq!(failures.len(), 1);
         assert_eq!(
@@ -2811,6 +3369,115 @@ mod tests {
         );
         assert_eq!(failures[0].detail.as_deref(), Some("gh が見つからない"));
         assert_eq!(held_writes(&state), None);
+    }
+
+    fn source(source: SourceKind, state: FetchState, last: Option<Timestamp>) -> SourceStatus {
+        SourceStatus {
+            source,
+            state,
+            last_success_at: last,
+            message: None,
+            held_writes: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_source_shows_in_the_list_and_takes_the_ok_mark_off_the_connection() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        // #315 の状態。GitHub は取れていて、Claude Code だけが失敗している。
+        state.sources = vec![
+            source(SourceKind::GitHub, FetchState::Ok, Some(at())),
+            source(SourceKind::ClaudeCode, FetchState::Failed, Some(at())),
+            source(SourceKind::GitHubProjects, FetchState::Failed, None),
+        ];
+        let rows = source_rows(&state, true, at(), 0);
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|row| (row.name, row.health, row.text.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("GitHub", SourceHealth::Ok, "0:16 取得"),
+                (
+                    "Claude Code",
+                    SourceHealth::Failed,
+                    "失敗（0:16 の内容を表示）"
+                ),
+                (
+                    "GitHub Projects",
+                    SourceHealth::Failed,
+                    "失敗（まだ取得できていない）"
+                ),
+            ]
+        );
+        assert_eq!(sources_health(&rows), SourceHealth::Failed);
+    }
+
+    #[test]
+    fn the_connection_is_ok_only_when_every_source_is_ok() {
+        use FetchState::{Failed, Fetching, NotFetched, Ok};
+        let states = [Ok, NotFetched, Fetching, Failed];
+        let mut state = snapshot(vec![], vec![], vec![]);
+        for github in states {
+            for claude in states {
+                for board in states {
+                    let all = [github, claude, board];
+                    state.sources = vec![
+                        source(SourceKind::GitHub, github, Some(at())),
+                        source(SourceKind::ClaudeCode, claude, Some(at())),
+                        source(SourceKind::GitHubProjects, board, Some(at())),
+                    ];
+                    let expected = if all.contains(&Failed) {
+                        SourceHealth::Failed
+                    } else if all == [Ok, Ok, Ok] {
+                        SourceHealth::Ok
+                    } else {
+                        SourceHealth::Unknown
+                    };
+                    let rows = source_rows(&state, true, at(), 0);
+                    assert_eq!(sources_health(&rows), expected, "{all:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sources_are_not_called_ok_before_they_are_known() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        assert_eq!(
+            sources_health(&source_rows(&state, true, at(), 0)),
+            SourceHealth::Unknown
+        );
+        state.sources = vec![
+            source(SourceKind::GitHub, FetchState::NotFetched, None),
+            source(SourceKind::ClaudeCode, FetchState::Fetching, Some(at())),
+        ];
+        let rows = source_rows(&state, true, at(), 0);
+        assert_eq!(rows[0].text, "未取得");
+        assert_eq!(rows[1].text, "取得中");
+        // サービスにつながっていない間は、正常だったものは分からないにし、失敗は失敗のまま出す。
+        state.sources = vec![
+            source(SourceKind::GitHub, FetchState::Ok, Some(at())),
+            source(SourceKind::ClaudeCode, FetchState::Failed, Some(at())),
+        ];
+        let rows = source_rows(&state, false, at(), 0);
+        assert_eq!(rows[0].health, SourceHealth::Unknown);
+        assert_eq!(rows[0].text, "0:16 取得");
+        assert_eq!(rows[1].health, SourceHealth::Failed);
+    }
+
+    #[test]
+    fn stopped_board_writes_leave_the_connection_ok() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.sources = vec![SourceStatus {
+            held_writes: Some(3),
+            ..source(SourceKind::GitHubProjects, FetchState::Ok, Some(at()))
+        }];
+        assert_eq!(
+            sources_health(&source_rows(&state, true, at(), 0)),
+            SourceHealth::Ok
+        );
     }
 
     #[test]
@@ -3037,6 +3704,41 @@ mod tests {
         let hidden = |a: &AttentionItem| a.id.0 == "a2";
         assert_eq!(project_attention(&snap, &p1, 3, &hidden), vec!["古い"]);
         assert!(project_attention(&snap, &ProjectId("p9".into()), 3, &|_| false).is_empty());
+    }
+
+    #[test]
+    fn project_attention_names_an_explained_question_without_its_live_text() {
+        let p1 = ProjectId("p1".into());
+        let shown = |item: AttentionItem| {
+            let snap = snapshot(vec![], vec![], vec![item]);
+            project_attention(&snap, &p1, 3, &|_| false)
+        };
+        let marked = |explained: Option<bool>| {
+            let mut item = attention("p1", "a1");
+            item.ask = "今の問い".into();
+            item.display = Some(deck_api::AttentionDisplay {
+                kind_label: "質問".into(),
+                title: item.ask.clone(),
+                recommendation: None,
+                permission_input: None,
+                answer_summary: None,
+                can_remember: false,
+                one_tap: true,
+                can_edit: false,
+                impact: None,
+                missing: vec![],
+                explained,
+            });
+            item
+        };
+        let line = shown(marked(Some(true)));
+        assert_eq!(line.len(), 1);
+        assert!(line[0].starts_with("質問・p1 #"), "{line:?}");
+        assert_eq!(shown(marked(Some(false))), ["今の問い"]);
+        assert_eq!(shown(marked(None)), ["今の問い"]);
+        let mut old = marked(None);
+        old.display = None;
+        assert_eq!(shown(old), ["今の問い"]);
     }
 
     #[test]

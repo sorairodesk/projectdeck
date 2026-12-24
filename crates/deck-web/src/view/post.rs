@@ -7,6 +7,7 @@ use crate::route;
 use crate::threads;
 use crate::view::draft::DraftPanel;
 use crate::view::share_panel::SharePanel;
+use crate::view::small::{Show, memo};
 use crate::view::time::local_time;
 
 #[component]
@@ -18,7 +19,7 @@ pub fn PostView(
 ) -> impl IntoView {
     let id = post.id.clone();
     // 動画・画像・説明は投稿のあとで変わらない。下書きだけ、最新の値を読み直す。
-    let current = Memo::new({
+    let current = memo({
         let id = id.clone();
         move |_| {
             data.with(|page| {
@@ -27,8 +28,8 @@ pub fn PostView(
             })
         }
     });
-    let draft = Memo::new(move |_| current.with(|p| p.as_ref().and_then(|p| p.draft.clone())));
-    let plan = Memo::new(move |_| current.with(|p| p.as_ref().and_then(threads::share_plan)));
+    let draft = memo(move |_| current.with(|p| p.as_ref().and_then(|p| p.draft.clone())));
+    let plan = memo(move |_| current.with(|p| p.as_ref().and_then(threads::share_plan)));
 
     let media = post.media.as_ref().map(|media| {
         let src = route::api_path(ThreadRoute::GetThreadPostMedia, &[&post.id.0]);

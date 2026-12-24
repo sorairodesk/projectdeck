@@ -97,6 +97,30 @@ pub async fn create_plain_thread(
     .await
 }
 
+/// 起点の発言なしで、`anchor` のチャンネルに題名と最初の投稿のスレッドを作る
+/// （`POST /v2/projects/{project}/threads`）。Claude は動かさない。
+pub async fn create_channel_thread(
+    project: &ProjectId,
+    anchor: ThreadAnchor,
+    title: &str,
+    body: &str,
+    key: IdempotencyKey,
+) -> Result<NewThread, ClientError> {
+    let body = json_text(&CreateTextThreadRequest {
+        idempotency_key: key,
+        title: title.into(),
+        body: body.into(),
+        author: None,
+        anchor: Some(anchor),
+    })?;
+    json_call(
+        "POST",
+        &route::api_path(ThreadRoute::CreateThread, &[&project.0]),
+        Some(body),
+    )
+    .await
+}
+
 /// スレッドに文だけの投稿を足す。Claude は動かさない（`POST /v2/threads/{thread}/posts`）。
 pub async fn add_text_post(
     thread: &ThreadId,

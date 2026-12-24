@@ -18,15 +18,16 @@ use deck_api::{AttentionId, AttentionItem, AttentionKind, HeldProject};
 use leptos::prelude::*;
 
 use crate::answer::renotified::{Renotified, pin_first, renotified, renotified_text};
-use crate::answer::{budget_line, held_line};
+use crate::answer::{band_fields, budget_line, held_line, row_key};
 use crate::cards;
 use crate::client;
 use crate::route;
+use crate::sort::SmallSort;
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
+use crate::view::small::{For, Show, effect, follow, memo, spawn_local};
 use crate::view::snooze::{self as snoozing, SnoozeControl};
 use crate::view::time::{now, utc_offset_secs};
-use wasm_bindgen_futures::spawn_local;
 
 use super::display;
 
@@ -46,7 +47,7 @@ struct Row {
 pub fn DecisionBand(shared: Shared) -> impl IntoView {
     // 知らせ直しの履歴のまとめ。読めないあいだは空（今の並びのまま）。
     let renotify = RwSignal::new(HashMap::<AttentionId, Renotified>::new());
-    let rows = Memo::new(move |_| {
+    let rows = memo(move |_| {
         let rows = shared.snapshot.with(|s| {
             let Some(s) = s else {
                 return Vec::new();
@@ -65,13 +66,13 @@ pub fn DecisionBand(shared: Shared) -> impl IntoView {
         pin_first(rows, |row| row.pinned)
     });
     // 帯に出る判断待ちの顔ぶれ。変わったら（出来事が届いて開いた・閉じた）履歴を読み直す。
-    let ids = Memo::new(move |_| {
+    let ids = memo(move |_| {
         let mut ids: Vec<AttentionId> =
             rows.with(|rows| rows.iter().map(|r| r.item.id.clone()).collect());
-        ids.sort();
+        ids.small_sort();
         ids
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         if ids.with(Vec::is_empty) {
             return;
         }
@@ -81,9 +82,9 @@ pub fn DecisionBand(shared: Shared) -> impl IntoView {
             }
         });
     });
-    let total = Memo::new(move |_| rows.with(Vec::len));
+    let total = memo(move |_| rows.with(Vec::len));
     let shown =
-        Memo::new(move |_| rows.with(|rows| rows.iter().take(SHOWN).cloned().collect::<Vec<_>>()));
+        memo(move |_| rows.with(|rows| rows.iter().take(SHOWN).cloned().collect::<Vec<_>>()));
     view! {
         // 帯が消えても（最後の判断待ちが閉じても）、送らなかった答えの知らせは出す。
         <HeldNotices snapshot=shared.snapshot />
@@ -96,7 +97,7 @@ pub fn DecisionBand(shared: Shared) -> impl IntoView {
                 <ul class="decision-items">
                     <For
                         each=move || shown.get()
-                        key=|row| row.item.id.clone()
+                        key=|row| row_key(&row.item)
                         children=move |row| view! { <DecisionRow row=row renotify=renotify /> }
                     />
                 </ul>
@@ -116,11 +117,11 @@ pub fn DecisionBand(shared: Shared) -> impl IntoView {
 /// ときは、今日答えた数だけ省く。
 #[component]
 pub fn AttentionBudgetLine(shared: Shared) -> impl IntoView {
-    let open = Memo::new(move |_| {
+    let open = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref().map(|s| {
                 let mut ids: Vec<AttentionId> = s.attention.iter().map(|a| a.id.clone()).collect();
-                ids.sort();
+                ids.small_sort();
                 let oldest = s.attention.iter().map(|a| a.created_at).min();
                 (ids, oldest)
             })
@@ -129,12 +130,12 @@ pub fn AttentionBudgetLine(shared: Shared) -> impl IntoView {
     let answered = RwSignal::new(None::<u32>);
     // 判断待ちが多いので新しい作業の始まりを止めている企画（#272）。読めなければ出さない。
     let held = RwSignal::new(Vec::<HeldProject>::new());
-    Effect::new(move |_| {
+    effect(move |_| {
         // 顔ぶれが変わったときだけ取り直す（`open` は値が同じなら知らせない）。
         if open.with(Option::is_none) {
             return;
         }
-        open.track();
+        follow(open);
         spawn_local(async move {
             if let Ok(stats) = client::fetch_attention_stats(utc_offset_secs()).await {
                 answered.set(stats.budget.map(|budget| budget.answered_today));
@@ -205,7 +206,10 @@ fn DecisionRow(row: Row, renotify: RwSignal<HashMap<AttentionId, Renotified>>) -
         shown.kind_label,
         cards::ago(item.created_at, now())
     );
-    let missing = super::missing_chip(&shown);
+    // 正式パックの対象（`display.explained`）では、すぐ下の回答の欄が見せた版の問いを描くので、ここには出さない。
+    let fields = band_fields(&item);
+    let missing = fields.missing.map(super::missing_chip_text);
+    let kind = item.kind;
     let id: AttentionId = item.id.clone();
     let class = if item.kind == AttentionKind::Permission {
         "card attention-card attention-permission decision-card"
@@ -218,7 +222,7 @@ fn DecisionRow(row: Row, renotify: RwSignal<HashMap<AttentionId, Renotified>>) -
                 <span class="weak">{meta}</span>
                 {renotified}
                 {missing}
-                {super::ask_view(item.kind, shown.title, "attention-ask decision-ask")}
+                {fields.ask.map(|ask| super::ask_view(kind, ask, "attention-ask decision-ask"))}
                 <AnswerPanel item=item.clone() />
                 <SnoozeControl item=item />
             </article>

@@ -68,17 +68,45 @@ fn state_response(service: &Service, headers: &HeaderMap) -> Result<Response, Ap
     Ok(response)
 }
 
-/// SSE の1件。送らない出来事は `None`。
-fn sse_event(service: &Service, envelope: &EventEnvelope, detail: Detail) -> Option<Event> {
+/// SSE の1件。送らない出来事は `None`。`columns` は、同じ接続で続けて送る間に使い回す。
+fn sse_event(
+    service: &Service,
+    envelope: &EventEnvelope,
+    detail: Detail,
+    columns: &mut HeldWorkColumns,
+) -> Option<Event> {
     let mut event = envelope.event.clone();
     // 写真つきの発言は、本文に添えたパスを外して `attachments` に直してから送る。
     if let DeckEvent::MessageAppended(appended) = &mut event {
         service.restore_attachments(appended);
     }
+    let mut event = view::event(event, detail)?;
+    // 新しく開いた判断待ちにも、一覧と同じ正式対象の印を付ける（`view::event` は保存先を見ない）。
+    // 印の照会に失敗したら、普通の質問として送らず、代わりに Gap を送って画面に状態を取り直させる
+    // （一覧の道で印が付く）。
+    if let DeckEvent::AttentionOpened(item) = &mut event
+        && let Err(error) = service.mark_explained(std::slice::from_mut(item))
+    {
+        eprintln!("deck-service: 判断待ちの正式対象の印を付けられない: {error}");
+        event = DeckEvent::Gap(Gap {
+            since: Rev((envelope.rev.0 - 1).max(0)),
+            reason: "判断待ちの印を確かめられなかったので、状態を取り直してください".into(),
+        });
+    }
+    // 作業の列は、状態の全体と同じく Track の列で送る。読めなければ、看板の古い列を送らずに取り直させる。
+    if let DeckEvent::WorkUpdated(work) = &mut event
+        && let Err(error) = service.show_work_column(columns, work)
+    {
+        eprintln!("deck-service: 作業の列を Track の列にそろえられない: {error}");
+        event = DeckEvent::Gap(Gap {
+            since: Rev((envelope.rev.0 - 1).max(0)),
+            reason: "作業の列を確かめられなかったので、状態を取り直してください".into(),
+        });
+    }
     let envelope = EventEnvelope {
         rev: envelope.rev,
         at: envelope.at,
-        event: view::event(event, detail)?,
+        event,
     };
     // 記録しない出来事には id を付けない（Last-Event-ID を進めないため）。
     let recorded = !matches!(
@@ -140,8 +168,9 @@ pub(super) fn stream_events(
             Ok(Err(error)) => return eprintln!("deck-service: 購読できない: {}", error.message),
             Err(error) => return eprintln!("deck-service: 購読できない: {error}"),
         };
+        let mut columns = HeldWorkColumns::default();
         for envelope in &backlog {
-            if let Some(event) = sse_event(&service, envelope, detail)
+            if let Some(event) = sse_event(&service, envelope, detail, &mut columns)
                 && sender.send(Ok(event)).await.is_err()
             {
                 return;
@@ -154,7 +183,7 @@ pub(super) fn stream_events(
             };
             match received {
                 Ok(envelope) => {
-                    if let Some(event) = sse_event(&service, &envelope, detail)
+                    if let Some(event) = sse_event(&service, &envelope, detail, &mut columns)
                         && sender.send(Ok(event)).await.is_err()
                     {
                         return;

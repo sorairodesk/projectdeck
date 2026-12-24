@@ -151,6 +151,9 @@ final class ConformanceTests: XCTestCase {
         case "vault_tags": try roundTrip(VaultTags.self, name)
         case "work_summary_idea_triage": try roundTrip(WorkSummary.self, name)
         case "card_idea": try roundTrip(CardIdea.self, name)
+        case "bot_control_status": try roundTrip(BotControlStatus.self, name)
+        case "bot_control_command_pause": try roundTrip(BotControlCommand.self, name)
+        case "bot_control_response": try roundTrip(BotControlResponse.self, name)
         case _ where name.hasPrefix("merge_queue_entry"): try roundTrip(MergeQueueEntry.self, name)
         case _ where name.hasPrefix("pr_review_"): try roundTrip(PrReview.self, name)
         case _ where name.hasPrefix("answer_request_"): try roundTrip(AnswerRequest.self, name)
@@ -173,7 +176,19 @@ final class ConformanceTests: XCTestCase {
     func testEveryFixtureRoundTrips() throws {
         let files = try FileManager.default.contentsOfDirectory(atPath: fixtureDirectory.path)
         // 一つの式にまとめると、macOS の型の確かめが時間切れになる。型を書いて分ける。
-        let skipped: Set<String> = ["routes", "constants"]
+        // 注意予算の5件と、似た判断待ちの組の記録の3件（#270）は、deck-api の型に `#[typeshare]` を付けておらず、Swift の型がないので外す。
+        // Swift で使うときは、型を生成して `check` に case を足し、ここから外す。
+        let skipped: Set<String> = [
+            "routes", "constants",
+            "attention_pressure_policy_snapshot",
+            "attention_pressure_query",
+            "attention_pressure_response",
+            "pressure_error_body",
+            "set_pressure_policy_request",
+            "attention_group_log",
+            "group_answer",
+            "record_group_answer_request",
+        ]
         var names: [String] = []
         for file in files where file.hasSuffix(".json") {
             let name = String(file.dropLast(5))

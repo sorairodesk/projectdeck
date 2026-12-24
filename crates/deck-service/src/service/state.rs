@@ -7,8 +7,9 @@ use deck_api::*;
 use deck_store::EventsSince;
 
 use super::{
-    HeldDetail, Inner, MAX_REPLAY, REPLAY_PAGE, Service, Subscription, api_error, lock,
-    merge_queue, page_limit, session_of, tracks, upstream,
+    HeldDetail, HeldWorkColumns, Inner, MAX_REPLAY, REPLAY_PAGE, Service, Subscription,
+    WorkColumns, api_error, lock, merge_queue, page_limit, session_of, start_queue, tracks,
+    upstream,
 };
 use crate::{attention, view};
 
@@ -19,6 +20,7 @@ const DETAIL_FRESH_SECS: i64 = 60;
 impl Service {
     pub fn snapshot(&self) -> Result<StateSnapshot, ApiError> {
         let now = self.clock.now();
+        self.read_steps(now)?;
         let mut inner = lock(&self.inner);
         self.refresh_locked(&mut inner, now)?;
         let mut state = inner.store.state()?;
@@ -35,6 +37,7 @@ impl Service {
             .open_attention
             .iter_mut()
             .for_each(attention::decorate);
+        self.mark_explained_in(&inner, &mut state.open_attention)?;
         // 看板のバッジは処理が続いている件だけから作る。
         let (active, finished) = self.visible_queue(std::mem::take(&mut state.merge_queue));
         state.merge_queue = active;
@@ -44,7 +47,7 @@ impl Service {
         let round = RefCell::new(inner.moved.round());
         let left = lock(&self.left_tracks).clone();
         let from_body = self.planned_from_body();
-        let tracks = tracks::track_cards(
+        let mut tracks = tracks::track_cards(
             &state,
             now,
             &queueable,
@@ -53,6 +56,7 @@ impl Service {
             &|id| left.contains(id),
             &from_body,
         );
+        start_queue::fill_cards(&lock(&self.start_queue), &mut tracks);
         round.into_inner().finish(&mut inner.moved);
         let mut merge_queue = std::mem::take(&mut state.merge_queue);
         merge_queue.extend(finished);
@@ -62,8 +66,13 @@ impl Service {
                     .get()
                     .is_some_and(|queue| queue.is_open_pr(pr))
             });
-        let Inner { store, said, .. } = &mut *inner;
+        let Inner {
+            store, said, steps, ..
+        } = &mut *inner;
         let said = said.said(&**store, &state.sessions);
+        let steps = steps.steps(&**store, &state.sessions, now);
+        let columns = WorkColumns::of(&state.tracks);
+        state.works.iter_mut().for_each(|work| columns.show(work));
         Ok(StateSnapshot {
             rev: state.rev,
             generated_at: now,
@@ -80,6 +89,7 @@ impl Service {
             merge_queue,
             pr_reviews,
             said,
+            steps,
         })
     }
 
@@ -134,6 +144,8 @@ impl Service {
             }
             None => self.fetch_detail(work, stored)?,
         };
+        // 持っている詳細は看板の値のままにし、返す分だけ置き換える。
+        self.show_work_column(&mut HeldWorkColumns::default(), &mut fetched.summary)?;
         view::work_detail(&mut fetched, detail);
         Ok(fetched)
     }
@@ -175,7 +187,8 @@ impl Service {
         });
     }
 
-    /// `since` より後の出来事と、以後の出来事を受け取る。`since` がなければ以後の分だけ。
+    /// `since` より後の出来事と、以後の出来事を受け取る。`since` がなければ以後の分だけ。`since` のあとに
+    /// 判断の説明パックの区分が変わっていれば、続きの代わりに `Gap` を1件だけ返す。
     pub fn subscribe(&self, since: Option<Rev>) -> Result<Subscription, ApiError> {
         let inner = lock(&self.inner);
         // 記録は inner を持って行うので、ここで購読すると backlog と重ならない。
@@ -189,6 +202,16 @@ impl Service {
             at: self.clock.now(),
             event: DeckEvent::Gap(Gap { since, reason }),
         };
+        // 区分の変更で変わる印（`explained`）は、記録した出来事（企画の更新）を当てても直らない。続きを
+        // 送ると画面の版だけが進んで古い印が残るので、変更より前の版からの再購読には状態を取り直させる。
+        if inner
+            .store
+            .decision_scopes_changed_rev()?
+            .is_some_and(|changed| since < changed)
+        {
+            backlog.push(gap("判断の説明パックの区分が変わった".into()));
+            return Ok(Subscription { backlog, live });
+        }
         let mut cursor = since;
         loop {
             match inner.store.events_since(cursor, REPLAY_PAGE)? {

@@ -415,6 +415,7 @@ pub(crate) fn integrity_item(
         replaces: None,
         resolution: None,
         risk: Some(RiskTier::ReversibleWrite),
+        high_impact: None,
         by_policy: None,
         reversal: Some(ReversalPlan {
             reversibility: Reversibility::Instant,
@@ -463,6 +464,10 @@ fn audit_live(database: &Path) -> Result<AuditReport, StoreError> {
 impl Service {
     /// 週に1回、今の保存先の整合性を調べ、見つけたものがあれば直す案を判断待ちで聞く（定期の処理）。
     pub fn watch_integrity(&self) -> Result<(), StoreError> {
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         if self.draining() {
             return Ok(());
         }
@@ -494,6 +499,10 @@ impl Service {
     fn after_audit(&self, report: &AuditReport, now: Timestamp) -> Result<(), StoreError> {
         let found = signature(report);
         let mut inner = lock(&self.inner);
+        // 頭で確かめてからここまでの間に停止していれば、開かずに次の回へ残す（#773）。
+        if !self.bot_running() {
+            return Ok(());
+        }
         let open: Vec<AttentionId> = inner
             .store
             .state()?
@@ -567,6 +576,7 @@ fn fixed_note(ask: String, now: Timestamp) -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: None,
@@ -686,7 +696,7 @@ impl Service {
         let mut inner = lock(&self.inner);
         let state = inner.store.state()?;
         let plan = deck_store::plan_repair(&state, ids, now);
-        self.record_all(&mut inner, now, plan.events)?;
+        self.record_all_repairing(&mut inner, now, plan.events)?;
         Ok((plan.fixed, copy))
     }
 }
@@ -719,6 +729,25 @@ mod tests {
             skipped_references: false,
             checks,
         }
+    }
+
+    /// 監査のあいだに停止したら、判断待ちを開かずに次の回へ残す（#773）。再開すれば開く。
+    #[test]
+    fn a_pause_during_the_audit_leaves_the_ask_for_the_next_round() {
+        let h = super::super::board_sync::tests::harness();
+        let found = report(vec![check("binding_without_target", 3)]);
+        let asks = || {
+            let state = lock(&h.service.inner).store.state().unwrap();
+            let open = state.open_attention.into_iter();
+            open.filter(|a| is_integrity_ask(&a.id)).count()
+        };
+        h.service.bot_test_pause_now();
+        h.service.after_audit(&found, at(100)).unwrap();
+        assert_eq!(asks(), 0);
+        assert_eq!(h.service.bot_drive().unwrap(), BotPhase::Paused);
+        h.service.bot_test_command(BotOperation::Resume);
+        h.service.after_audit(&found, at(200)).unwrap();
+        assert_eq!(asks(), 1);
     }
 
     #[test]
@@ -951,6 +980,7 @@ mod tests {
                             edits: None,
                         }),
                         idempotency_key: IdempotencyKey(format!("k-{}", id.0)),
+                        approval: None,
                     },
                 )
                 .unwrap();
@@ -1011,6 +1041,105 @@ mod tests {
         assert!(note.contains("セッションがない紐づけ 1 件"), "{note}");
         assert!(note.contains(BACKUP_DIR), "{note}");
         assert!(lock(&rig.service.integrity_watch).file.asks.is_empty());
+    }
+
+    /// ON の正式対象でセッションが欠けた判断と、壊れた紐づけを一緒に修復しても、両方直り、閉鎖の原因が
+    /// `repair` になる（前は、タグのない正式対象の閉鎖で修復の全体が失敗した）。
+    #[cfg(feature = "decision_explanation_ordinary_enrollment")]
+    #[test]
+    fn repairing_a_strict_enrolled_question_and_a_broken_binding_together_records_the_repair_cause()
+    {
+        use deck_store::{ClosureCause, DecisionScopeUpdate};
+
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let database = data.path().join("deck.sqlite3");
+        let store = SqliteStore::open(StoreLocation {
+            database: database.clone(),
+            backup_dir: data.path().join("backups"),
+        })
+        .unwrap();
+        let service = super::super::checkpoints::tests::service_over(home.path(), Box::new(store));
+        lock(&service.integrity_watch).database = database;
+        let now = service.clock.now();
+        let project = ProjectId("p".into());
+        let mut inner = lock(&service.inner);
+        service
+            .record_all(
+                &mut inner,
+                now,
+                vec![DeckEvent::ProjectUpdated(ProjectSummary {
+                    active: true,
+                    icon_version: None,
+                    id: project.clone(),
+                    name: "企画".into(),
+                    column: Column::InProgress,
+                    priority: None,
+                    tags: vec![],
+                    kinds: vec![],
+                    tone: None,
+                    hue: None,
+                    repos: vec![],
+                    updated_at: None,
+                })],
+            )
+            .unwrap();
+        inner
+            .store
+            .set_decision_scopes(
+                &project,
+                &[DecisionScopeUpdate {
+                    scope: DecisionScope::OrdinaryAnswerAttention,
+                    enabled: true,
+                    expected_revision: 0,
+                }],
+                now,
+            )
+            .unwrap();
+        let orphan = AttentionItem {
+            id: AttentionId("orphan".into()),
+            kind: AttentionKind::Decision,
+            options: vec!["A".into(), "B".into()],
+            session: Some(SessionId(GHOST.into())),
+            ..fixed_note("?".into(), at(1))
+        };
+        service
+            .record_all_enrolling(
+                &mut inner,
+                now,
+                vec![
+                    DeckEvent::BindingAdded(ghost_binding()),
+                    DeckEvent::AttentionOpened(orphan),
+                ],
+                Some(&super::super::decision_explanation::EnrollRequest {
+                    id: AttentionId("orphan".into()),
+                    project,
+                }),
+            )
+            .unwrap();
+        assert!(
+            inner
+                .store
+                .decision_enrollment(&AttentionId("orphan".into()))
+                .unwrap()
+                .is_some_and(|e| e.strict),
+            "orphan は正式対象として登録されている"
+        );
+        drop(inner);
+        let rig = Rig {
+            _home: home,
+            data,
+            service,
+        };
+        let id = rig.ask(found());
+        rig.answer(&id, vec![0, 1]);
+        assert!(!rig.has_binding(), "壊れた紐づけが直る");
+        assert!(!rig.orphan_open(), "セッションが欠けた判断も直る");
+        let cause = lock(&rig.service.inner)
+            .store
+            .decision_closure_cause_of(&AttentionId("orphan".into()))
+            .unwrap();
+        assert_eq!(cause, Some(ClosureCause::Repair));
     }
 
     #[test]

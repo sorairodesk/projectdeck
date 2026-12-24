@@ -247,6 +247,10 @@ impl Executor for CodexAppServerExecutor {
         true
     }
 
+    fn supervise_descendants(&self) -> bool {
+        true
+    }
+
     fn session(
         &self,
         spec: &LaunchSpec,
@@ -443,6 +447,7 @@ impl CodexSession {
                 last_message_preview: None,
                 started_at: None,
                 restart_handling: None,
+                paused_for_update: None,
             },
             cwd: spec.cwd.clone(),
             policy: profile.approval_policy,
@@ -917,6 +922,7 @@ impl CodexSession {
                 input_preview: summary,
                 truncation: None,
                 blocked_path: None,
+                approval: None,
             }),
             answer: None,
             created_at: now,
@@ -927,6 +933,7 @@ impl CodexSession {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,

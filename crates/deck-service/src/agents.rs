@@ -221,6 +221,7 @@ mod tests {
             last_message_preview: None,
             started_at: None,
             restart_handling: None,
+            paused_for_update: None,
         }
     }
 
@@ -261,6 +262,7 @@ mod tests {
             merge_queue: vec![],
             pr_reviews: vec![],
             said: vec![],
+            steps: vec![],
         }
     }
 
@@ -285,6 +287,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,

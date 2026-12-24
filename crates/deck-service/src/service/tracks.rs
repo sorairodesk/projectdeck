@@ -8,11 +8,11 @@ use std::hash::{BuildHasher, RandomState};
 
 use crate::check_model;
 use deck_api::*;
-use deck_store::{BoardMove, IdempotentResponse, StoreWrite, StoredState, TrackRecord};
+use deck_store::{BoardMove, DeckStore, IdempotentResponse, StoreWrite, StoredState, TrackRecord};
 
 use super::{
     Inner, Service, batch, board_sync, check_doc_path, internal, invalid, lane_lock, lane_plan,
-    lock, not_found, stall_watch::LEFT_NOTICE_SECS, stored_project, track_order,
+    lock, measurement, not_found, stall_watch::LEFT_NOTICE_SECS, stored_project, track_order,
 };
 
 mod done;
@@ -20,7 +20,7 @@ mod progress;
 mod triage;
 
 pub(super) use done::finish_tracks;
-pub(in crate::service) use done::mark_manual_move;
+pub(in crate::service) use done::{kept_open, mark_manual_move};
 pub(super) use progress::ProgressMemory;
 pub(in crate::service) use progress::column_name;
 
@@ -97,12 +97,30 @@ impl Service {
         })
     }
 
-    /// Track の出所（#319、`GET /v2/track-provenance`）：作った人と採用の記録。しまった Track も読める。
-    pub fn track_provenance(&self, id: &TrackId) -> Result<TrackProvenance, ApiError> {
+    /// Track の出所（`GET /v2/track-provenance`）：作った人と採用の記録（#319）と、作業セッションの起動の
+    /// 記録（#225）。しまった Track は、ない Track と同じ扱い。
+    pub fn track_provenance(&self, id: &TrackId) -> Result<TrackProvenanceDetail, ApiError> {
         let inner = lock(&self.inner);
-        let state = inner.store.state()?;
-        stored_track(&state, id)?;
-        Ok(inner.store.track_provenance(id)?)
+        let state = self.provenance_state(&inner)?;
+        provenance_detail(&*inner.store, &state, stored_track(&state, id)?)
+    }
+
+    /// PR につながる Track の出所（#225、`GET /v2/pr-provenance`）。
+    pub fn pr_provenance(&self, pr: GitHubItem) -> Result<PrProvenance, ApiError> {
+        let inner = lock(&self.inner);
+        let state = self.provenance_state(&inner)?;
+        let tracks = tracks_with_pr(&state, &pr)
+            .map(|track| provenance_detail(&*inner.store, &state, track))
+            .collect::<Result<_, _>>()?;
+        Ok(PrProvenance { pr, tracks })
+    }
+
+    /// 出さないセッションを除いた状態。
+    fn provenance_state(&self, inner: &Inner) -> Result<StoredState, ApiError> {
+        let mut state = inner.store.state()?;
+        let hidden = self.hidden_ids(&state);
+        state.sessions.retain(|s| !hidden.contains(&s.id));
+        Ok(state)
     }
 
     pub fn update_track(
@@ -306,8 +324,11 @@ impl Service {
                 events,
                 moves,
                 response,
+
+                ..StoreWrite::default()
             },
             &records,
+            None,
         )?;
         self.publish(&inner, rev, count)?;
         Ok(track)
@@ -402,10 +423,24 @@ impl Service {
                 events,
                 moves,
                 response: None,
+
+                ..StoreWrite::default()
             },
         )?;
         self.publish(inner, rev, count)?;
         Ok(())
+    }
+}
+
+/// 新しく付ける優先度を確かめる。前の版が保存先を読めなくなる値（[`Priority::WRITABLE`] にない）は断る。
+pub(super) fn check_priority(priority: Option<Priority>) -> Result<(), ApiError> {
+    match priority.filter(|p| !p.is_writable()) {
+        Some(refused) => Err(invalid(format!(
+            "優先度 p{}（{}）はこの版ではまだ付けられない（p1〜p3 を使う）",
+            refused.value(),
+            refused.label()
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -416,6 +451,7 @@ pub(super) fn new_track(
 ) -> Result<Change, ApiError> {
     let title = track_title(&request.title)?;
     stored_project(inner, &request.project)?;
+    check_priority(request.priority)?;
     if let Some(model) = &request.model {
         check_model(model).map_err(invalid)?;
     }
@@ -478,6 +514,10 @@ pub(super) fn updated_track(
     if let Some(column) = request.column {
         track.column = column;
     }
+    // 今の値と同じなら、付け直しではないので通す。
+    if request.priority != before.priority {
+        check_priority(request.priority)?;
+    }
     if request.priority.is_some() || request.clear_priority {
         track.priority = request.priority;
     }
@@ -522,6 +562,65 @@ pub(super) fn stored_track<'a>(
         .iter()
         .find(|track| &track.id == id)
         .ok_or_else(|| not_found(format!("Track {id}")))
+}
+
+/// PR につながる Track：PR をつないだものと、PR が今対応している作業の Issue をつないだもの。PR の link は
+/// 1つの Track にしか付かないので、1つの PR が2つの Issue を閉じるときや、PR を手で別の Track に
+/// つないだときは、Issue の側から見つかるものと合わせて2つ以上になる。
+fn tracks_with_pr<'a>(
+    state: &'a StoredState,
+    pr: &'a GitHubItem,
+) -> impl Iterator<Item = &'a Track> {
+    let issues: HashSet<GitHubItem> = state
+        .works
+        .iter()
+        .filter(|work| pr_of(work).as_ref() == Some(pr))
+        .map(issue_of)
+        .collect();
+    state.tracks.iter().filter(move |track| {
+        track.links.iter().any(|link| match &link.item {
+            TrackItem::Pr(item) => item == pr,
+            TrackItem::Issue(item) => issues.contains(item),
+            TrackItem::Doc(_) => false,
+        })
+    })
+}
+
+/// Track の出所に、カードに出る作業セッションの起動の記録を足す（#225）。起動の記録を読めないときは、
+/// 「記録なし」と取り違えないよう失敗にする。
+fn provenance_detail(
+    store: &dyn DeckStore,
+    state: &StoredState,
+    track: &Track,
+) -> Result<TrackProvenanceDetail, ApiError> {
+    let mut cards = card_sessions(track, state);
+    cards.sort_by(|a, b| {
+        (a.started_at.is_none(), a.started_at, &a.session.0).cmp(&(
+            b.started_at.is_none(),
+            b.started_at,
+            &b.session.0,
+        ))
+    });
+    let sessions = cards
+        .into_iter()
+        .map(|card| {
+            let last_model = state
+                .sessions
+                .iter()
+                .find(|session| session.id == card.session)
+                .and_then(|session| session.model.clone());
+            Ok(SessionProvenance {
+                launches: store.launch_stamps(&card.session)?,
+                session: card.session,
+                started_at: card.started_at,
+                last_model,
+            })
+        })
+        .collect::<Result<_, ApiError>>()?;
+    Ok(TrackProvenanceDetail {
+        provenance: store.track_provenance(&track.id)?,
+        sessions,
+    })
 }
 
 fn new_track_id(now: Timestamp) -> TrackId {
@@ -793,7 +892,7 @@ fn track_card(
     // 観測できていても、状態や発言が長く変わらなければ「動きがない」として出す。
     let moved_at = picked().filter_map(|session| moved(&session.id)).max();
 
-    let open_attention = state
+    let mine: Vec<&AttentionItem> = state
         .open_attention
         .iter()
         .filter(|item| {
@@ -803,7 +902,8 @@ fn track_card(
                     .as_ref()
                     .is_some_and(|id| session_ids.contains(id))
         })
-        .count() as u32;
+        .collect();
+    let open_attention = mine.len() as u32;
 
     let pr = linked_pr(track, &state.works).cloned();
 
@@ -815,7 +915,11 @@ fn track_card(
         .fold(track.updated_at, Timestamp::max);
 
     let freshness = Freshness::classify(observed_at, now);
-    let waiting = open_attention > 0;
+    // 計測の結果を採るかの問い（#205）は、答えなくても作業が進むので、作業が待っているとは言わない
+    // （止まりの見張りと同じ）。待ちの色にすると、取り残しの赤い札が隠れる。件数と並びには入れたままにする。
+    let waiting = mine
+        .iter()
+        .any(|item| !measurement::is_measurement_ask(&item.id));
     // 作業中の列なのに、動いているセッションがない（紐づくセッションがない、またはすべて終わった・失敗した）。
     // クラウドで動かす Track（Deck のセッションを持たない）と、PR が merge・close で済んだ Track は除く。
     let work_done = pr
@@ -961,7 +1065,7 @@ pub(super) fn keep_known_triage(known: &[WorkSummary], works: &mut [WorkSummary]
 
 /// Idea の Track のカードに出す精査と保留（#163）。つないだ Issue のうち、いちばん新しい精査と、
 /// `now` の時点で続いている、いちばん新しい保留。Idea の列でない Track と、どちらもない Track では `None`。
-fn card_idea(track: &Track, works: &[WorkSummary], now: Timestamp) -> Option<CardIdea> {
+pub(super) fn card_idea(track: &Track, works: &[WorkSummary], now: Timestamp) -> Option<CardIdea> {
     if track.column != Column::Idea {
         return None;
     }
@@ -1183,7 +1287,7 @@ fn agent_badge(
 
 /// 列の中の並び。判断待ちがあるもの、優先度の高い順、更新の新しい順。
 /// 優先度は 0 が最も高く、4 保留が最後。優先度のない Track は 保留のあと。
-fn sort_key(track: &Track, waiting: bool, updated: Timestamp) -> String {
+pub(super) fn sort_key(track: &Track, waiting: bool, updated: Timestamp) -> String {
     let priority = track.priority.map_or(5, |p| p.value());
     let age = SORT_TIME_MAX - updated.unix_secs().clamp(0, SORT_TIME_MAX);
     format!("{}{priority}{age:012}{}", u8::from(!waiting), track.id)
@@ -1258,6 +1362,7 @@ mod tests {
             last_message_preview: None,
             started_at: None,
             restart_handling: None,
+            paused_for_update: None,
         }
     }
 
@@ -1413,6 +1518,7 @@ mod tests {
             last_message_preview: None,
             started_at: None,
             restart_handling: None,
+            paused_for_update: None,
         };
         state.sessions = vec![
             session("working", SessionState::Working, 60),
@@ -1822,6 +1928,70 @@ mod tests {
         assert_eq!(mark_left(shown.clone(), &track, false).display.agent, idle);
         track.column = Column::Preview;
         assert_eq!(mark_left(shown, &track, true).display.agent, idle);
+    }
+
+    /// 計測の結果を採るかの問いは、答えなくても作業が進むので、取り残しの赤い札を隠さない（#971）。
+    #[test]
+    fn a_measurement_ask_does_not_hide_that_the_track_is_left_behind() {
+        let mut state = fetched(vec![work(1, None)]);
+        state.tracks[0].column = Column::InProgress;
+        let mut stopped = agent("s", SessionState::Idle, Some(SessionRole::Work));
+        stopped.observed = Some(SessionObservation {
+            at: at(),
+            source: ObservationSource::StreamJson,
+        });
+        state.sessions = vec![stopped];
+        state.bindings = vec![WorkBinding {
+            target: BindingTarget::Track(state.tracks[0].id.clone()),
+            session: SessionId("s".into()),
+        }];
+        let agent_of = |id: &str| {
+            let mut state = state.clone();
+            state.open_attention = vec![AttentionItem {
+                id: AttentionId(id.into()),
+                kind: AttentionKind::Decision,
+                status: AttentionStatus::Open,
+                ask: "採りますか".into(),
+                options: vec![],
+                multi_select: false,
+                recommended: None,
+                work: Some(work(1, None).work),
+                session: None,
+                permission: None,
+                answer: None,
+                created_at: at(),
+                resolved_at: None,
+                deadline: None,
+                on_timeout: TimeoutDefault::Hold,
+                premise: None,
+                replaces: None,
+                resolution: None,
+                risk: None,
+                high_impact: None,
+                by_policy: None,
+                reversal: None,
+                display: None,
+            }];
+            let card = track_cards(
+                &state,
+                at(),
+                &|_, _| false,
+                &|_| false,
+                &|_| None,
+                &|_| true,
+                &HashMap::new(),
+            )
+            .remove(0);
+            // 件数と並びは変わらない。
+            assert_eq!(card.open_attention, 1);
+            assert!(card.sort_key.starts_with('0'));
+            card.display.agent
+        };
+        assert_eq!(
+            agent_of("measurement:track:0a:t"),
+            badge(LEFT_BADGE, CardTone::Failed)
+        );
+        assert_eq!(agent_of("dot-ask:project-p:1").tone, CardTone::Waiting);
     }
 
     #[test]

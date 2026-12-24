@@ -5,6 +5,7 @@
   "display": {
     "can_edit": false,
     "can_remember": false,
+    "explained": true,
     "kind_label": "決めてほしいこと",
     "missing": [
       "recommendation",
@@ -13,6 +14,7 @@
     "one_tap": true,
     "title": "SessionId を提供元の ID のままにするか"
   },
+  "high_impact": false,
   "id": "dot-ask:project-deck:20261201T092000Z",
   "kind": "decision",
   "multi_select": false,

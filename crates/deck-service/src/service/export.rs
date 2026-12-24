@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use deck_api::{
     ApiError, AttentionItem, AttentionKind, ConversationMessage, DeckExport, Detail,
     EXPORT_DECISIONS_MAX, EXPORT_FORMAT, EXPORT_MESSAGES_MAX, EXPORT_SESSION_MESSAGES_MAX,
-    ExportConversation, ExportQuery, ExportTrack, Idea, MeasurementTarget, MessagePageQuery,
-    ProjectId, REVIEW_SCORES_MAX_DAYS, ReviewScoresQuery, SessionId,
+    ExportConversation, ExportQuery, ExportTrack, Idea, MeasurementResultsQuery, MeasurementTarget,
+    MessagePageQuery, ProjectId, REVIEW_SCORES_MAX_DAYS, ReviewScoresQuery, SessionId,
 };
 use deck_store::StoredState;
 
@@ -20,7 +20,7 @@ use super::{MAX_PAGE, Service, lock, not_found, project_of};
 use crate::redact;
 
 /// 閉じた判断待ちを読む数の上限。権限の確認も混ざって読まれるので、書き出す上限より多めに読む。
-const DECISIONS_SCAN: u32 = EXPORT_DECISIONS_MAX * 4;
+pub(super) const DECISIONS_SCAN: u32 = EXPORT_DECISIONS_MAX * 4;
 
 impl Service {
     pub fn export(&self, query: &ExportQuery) -> Result<DeckExport, ApiError> {
@@ -59,19 +59,21 @@ impl Service {
                 pr: card.pr,
             })
             .collect();
-        // 企画を絞ったときは、書き出す Idea と Track に付いた契約だけ。
-        let measurements = self
-            .measurement_contracts()
+        // 企画を絞ったときは、書き出す Idea と Track に付いた契約と結果だけ。
+        let measured = |target: &MeasurementTarget| {
+            project.is_none()
+                || match target {
+                    MeasurementTarget::Idea(id) => ideas.iter().any(|i| &i.id == id),
+                    MeasurementTarget::Track(id) => tracks.iter().any(|t| &t.track.id == id),
+                }
+        };
+        let mut measurements = self.measurement_contracts().items;
+        measurements.retain(|m| measured(&m.target));
+        let mut measurement_results =
+            self.measurement_results(&MeasurementResultsQuery::default())?;
+        measurement_results
             .items
-            .into_iter()
-            .filter(|m| {
-                project.is_none()
-                    || match &m.target {
-                        MeasurementTarget::Idea(id) => ideas.iter().any(|i| &i.id == id),
-                        MeasurementTarget::Track(id) => tracks.iter().any(|t| &t.track.id == id),
-                    }
-            })
-            .collect();
+            .retain(|result| measured(&result.target));
         let (conversations, conversations_truncated) = match query.conversations {
             true => self.export_conversations(project)?,
             false => (Vec::new(), false),
@@ -80,7 +82,12 @@ impl Service {
             project: query.project.clone(),
             days: Some(REVIEW_SCORES_MAX_DAYS),
         })?;
+        let decision_explanation_packs = match query.decision_packs {
+            true => self.export_decision_packs(project)?,
+            false => Vec::new(),
+        };
         Ok(DeckExport {
+            decision_explanation_packs,
             format: EXPORT_FORMAT,
             exported_at: self.clock.now(),
             project: query.project.clone(),
@@ -90,6 +97,7 @@ impl Service {
             tracks,
             review_scores,
             measurements,
+            measurement_results: Some(measurement_results),
             conversations,
             conversations_truncated,
         })

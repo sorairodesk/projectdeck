@@ -63,6 +63,7 @@ fn session(id: &str, ownership: Ownership) -> AgentSession {
         last_message_preview: None,
         started_at: None,
         restart_handling: None,
+        paused_for_update: None,
     }
 }
 
@@ -144,6 +145,7 @@ fn attention(id: &str) -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: None,
@@ -348,6 +350,7 @@ fn batches() -> Vec<Vec<DeckEvent>> {
     timed.replaces = Some(AttentionId("answer-0".into()));
     timed.risk = Some(deck_api::RiskTier::ReversibleWrite);
     timed.by_policy = Some(true);
+    timed.high_impact = Some(false);
     timed.reversal = Some(deck_api::ReversalPlan {
         reversibility: deck_api::Reversibility::Windowed,
         how: Some("git revert で戻す".into()),
@@ -668,6 +671,7 @@ fn assert_timed(store: &dyn DeckStore) {
     );
     assert_eq!(timed.risk, Some(deck_api::RiskTier::ReversibleWrite));
     assert_eq!(timed.by_policy, Some(true));
+    assert_eq!(timed.high_impact, Some(false));
     let reversal = timed.reversal.expect("戻し方が残らない");
     assert_eq!(reversal.reversibility, deck_api::Reversibility::Windowed);
     assert_eq!(reversal.how.as_deref(), Some("git revert で戻す"));
@@ -954,11 +958,102 @@ fn said_gists_match_the_kinds_of_the_full_messages() {
             ]
         );
         let latest = store
-            .latest_message_seqs(&[s.clone(), SessionId("none".into())])
+            .latest_messages(&[s.clone(), SessionId("none".into())])
             .unwrap();
         assert_eq!(latest.len(), 1);
-        assert_eq!(latest.get(&s), Some(&11));
-        assert!(store.latest_message_seqs(&[]).unwrap().is_empty());
+        assert_eq!(latest.get(&s), Some(&(11, at(0))));
+        assert!(store.latest_messages(&[]).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn tool_calls_and_outputs_are_read_by_name_and_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let tool = |id: &str, name: &str| {
+        ContentBlock::ToolUse(ToolUseBlock {
+            block_id: BlockId(id.into()),
+            tool_use_id: id.into(),
+            name: name.into(),
+            input_preview: format!("{{\"n\":\"{id}\"}}"),
+            truncation: None,
+        })
+    };
+    let output = |id: &str, is_error: bool| {
+        ContentBlock::ToolResult(ToolResultBlock {
+            block_id: BlockId(format!("{id}:result")),
+            tool_use_id: id.into(),
+            is_error,
+            preview: format!("結果 {id}"),
+            truncation: None,
+        })
+    };
+    let mut turned = message(1, vec![tool("a", "Make"), tool("b", "Bash")]);
+    turned.turn_id = Some(TurnId("t1".into()));
+    let mut inner = message(4, vec![tool("inner", "Make")]);
+    inner.parent_tool_use_id = Some("b".into());
+    let mut other = message(9, vec![tool("other", "Make")]);
+    other.session = SessionId("other".into());
+    let events: Vec<DeckEvent> = [
+        turned,
+        message(2, vec![output("b", false), output("a", true)]),
+        message(3, every_block()),
+        inner,
+        message(5, vec![tool("c", "Change"), tool("d", "Make")]),
+        message(6, vec![output("c", false)]),
+        other,
+    ]
+    .into_iter()
+    .map(DeckEvent::MessageAppended)
+    .collect();
+    memory.commit(at(0), events.clone()).unwrap();
+    sqlite.commit(at(0), events).unwrap();
+    let s = SessionId("s".into());
+    for store in [&sqlite as &dyn DeckStore, &memory] {
+        let calls = |after| store.tool_calls(&s, &["Make", "Change"], after).unwrap();
+        let found: Vec<_> = calls(None)
+            .into_iter()
+            .map(|c| {
+                (
+                    c.seq,
+                    c.turn_id.map(|t| t.0),
+                    c.tool_use_id,
+                    c.name,
+                    c.input,
+                )
+            })
+            .collect();
+        let row = |seq: u32, turn: Option<&str>, id: &str, name: &str| {
+            let input = format!("{{\"n\":\"{id}\"}}");
+            (seq, turn.map(String::from), id.into(), name.into(), input)
+        };
+        assert_eq!(
+            found,
+            [
+                row(1, Some("t1"), "a", "Make"),
+                row(5, None, "c", "Change"),
+                row(5, None, "d", "Make"),
+            ]
+        );
+        assert_eq!(calls(Some(1)).len(), 2);
+        assert!(calls(Some(5)).is_empty());
+        assert!(store.tool_calls(&s, &[], None).unwrap().is_empty());
+
+        let ids = ["a".to_owned(), "c".to_owned(), "d".to_owned()];
+        let outputs = |after| store.tool_outputs(&s, &ids, after).unwrap();
+        let found: Vec<_> = outputs(None)
+            .into_iter()
+            .map(|o| (o.seq, o.tool_use_id, o.is_error, o.text))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (2, "a".into(), true, "結果 a".into()),
+                (6, "c".into(), false, "結果 c".to_owned()),
+            ]
+        );
+        assert_eq!(outputs(Some(2)).len(), 1);
     }
 }
 
@@ -1636,6 +1731,8 @@ fn board_outbox_matches_and_drops_stale_results() {
                         mv(&three, &pr, Column::InProgress),
                     ],
                     response: None,
+
+                    ..StoreWrite::default()
                 },
             )
             .unwrap();
@@ -1685,6 +1782,8 @@ fn board_outbox_matches_and_drops_stale_results() {
                 events: vec![track_with("tr-other", &[127])],
                 moves: vec![mv(&two, &issue, Column::Idea)],
                 response: None,
+
+                ..StoreWrite::default()
             },
         );
         log.push(format!("{failed:?}"));
@@ -1809,6 +1908,46 @@ fn board_outbox_keeps_the_label_until_a_move_says_otherwise() {
     assert_eq!(reopened.outbox().unwrap(), memory.outbox().unwrap());
 }
 
+/// ラベルだけを済みにすると、列の待ちは残り、失敗の数え直しですぐ送れる。積み直した待ちには触らない。
+#[test]
+fn board_outbox_settles_only_the_label() {
+    fn scenario(store: &mut dyn DeckStore) -> Vec<String> {
+        let write = |store: &mut dyn DeckStore, offset: i64, column: Column| {
+            let write = StoreWrite {
+                moves: vec![BoardMove {
+                    board: BoardRef::new("example", 2),
+                    item: github(127),
+                    column,
+                    label: Some(true),
+                }],
+                ..StoreWrite::default()
+            };
+            store.write(at(offset), write).unwrap();
+            store.outbox().unwrap()[0].clone()
+        };
+        let mut log = Vec::new();
+        let old = write(store, 1, Column::Todo);
+        let entry = write(store, 2, Column::InProgress);
+        store.retry_outbox(&entry, at(500), "boom").unwrap();
+        for entry in [&old, &entry] {
+            log.push(format!("{}", store.settle_outbox_label(entry).unwrap()));
+            log.push(format!("{:?}", store.outbox().unwrap()));
+        }
+        log
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let log = scenario(&mut sqlite);
+    assert_eq!(log, scenario(&mut memory));
+    assert_eq!((log[0].as_str(), log[2].as_str()), ("false", "true"));
+    let left = &sqlite.outbox().unwrap()[0];
+    assert_eq!(left.column, Column::InProgress);
+    assert_eq!((left.label, left.attempts), (None, 0));
+    assert_eq!((left.next_at, &left.last_error), (at(2), &None));
+}
+
 fn handling(action: deck_api::RestartAction, reason: &str, time: i64) -> deck_api::RestartHandling {
     deck_api::RestartHandling {
         at: at(time),
@@ -1872,6 +2011,32 @@ fn a_restart_handling_stays_until_a_newer_one_is_recorded() {
             resumed
         ]
     );
+}
+
+/// 更新のための一時停止はサービスが返すときに埋める。渡しても保存せず、状態と出来事のどちらでも省く。
+#[test]
+fn a_pause_for_update_is_not_stored() {
+    fn scenario(store: &mut dyn DeckStore) {
+        let mut a = session("a", Ownership::Owned(OwnedProcess { pid: 1 }));
+        a.paused_for_update = Some(at(10));
+        store
+            .commit(at(10), vec![DeckEvent::SessionUpdated(a)])
+            .unwrap();
+        assert_eq!(store.state().unwrap().sessions[0].paused_for_update, None);
+        let EventsSince::Events(events) = events(store, 0, 100) else {
+            panic!("続きを読めない");
+        };
+        let [event] = events.as_slice() else {
+            panic!("出来事が1つでない: {events:?}");
+        };
+        let DeckEvent::SessionUpdated(read) = &event.event else {
+            panic!("セッションの出来事でない: {event:?}");
+        };
+        assert_eq!(read.paused_for_update, None);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    scenario(&mut SqliteStore::open(location(dir.path())).unwrap());
+    scenario(&mut MemoryStore::default());
 }
 
 #[test]
@@ -2032,4 +2197,147 @@ fn track_columns_start_with_the_column_before_the_period() {
             (at(20), "b".into(), Column::Todo),
         ]
     );
+}
+
+/// 設定 API の応答の控え（#272）：同じ主体・経路・企画・キーの控えがすでにあれば、2回目の確定は全体が
+/// 失敗し、設定・旧設定・監査・控えのどれも変わらない。本物と MemoryStore で同じであること。
+#[test]
+fn a_second_commit_with_the_same_settings_reply_key_fails_whole_in_both_stores() {
+    use deck_store::{IdempotentResponse, PressureAudit, PressureCommit, SettingsIdempotency};
+
+    fn scenario(store: &mut dyn DeckStore) -> Vec<String> {
+        let project = ProjectId("p".into());
+        let commit = |generation: u64, hold: u32, operation: &str| PressureCommit {
+            project: project.clone(),
+            record: PressureRecord {
+                generation,
+                ..Default::default()
+            },
+            legacy: Some(Some((hold, None))),
+            idempotency: Some(SettingsIdempotency {
+                principal: "u".into(),
+                route: "PUT".into(),
+                project: project.clone(),
+                key: IdempotencyKey("k".into()),
+                fingerprint: format!("fp{generation}"),
+                status: 200,
+                headers: "{}".into(),
+                body: format!("body{generation}"),
+            }),
+            older_version_reply: Some(IdempotentResponse {
+                key: IdempotencyKey(format!("older{generation}")),
+                response: "{}".into(),
+            }),
+            audit: vec![PressureAudit {
+                at: at(1),
+                project: project.clone(),
+                operation: operation.into(),
+                principal: "u".into(),
+                generation,
+                detail: String::new(),
+            }],
+            at: at(1),
+            expect: None,
+        };
+        let mut log = Vec::new();
+        store.commit_pressure(commit(1, 6, "first")).unwrap();
+        // 2回目：同じキー。Io（主キー違反）で全体が失敗する。
+        let second = store.commit_pressure(commit(2, 7, "second"));
+        log.push(format!(
+            "second is Io: {}",
+            matches!(second, Err(StoreError::Io(_)))
+        ));
+        log.push(format!(
+            "{:?}",
+            store
+                .pressure_record(&project)
+                .unwrap()
+                .map(|r| r.generation)
+        ));
+        log.push(format!(
+            "{:?}",
+            store
+                .state()
+                .unwrap()
+                .attention_limits
+                .iter()
+                .map(|l| l.hold_limit)
+                .collect::<Vec<_>>()
+        ));
+        log.push(format!(
+            "{:?}",
+            store
+                .pressure_audit(&project)
+                .unwrap()
+                .iter()
+                .map(|a| a.operation.clone())
+                .collect::<Vec<_>>()
+        ));
+        let saved = store
+            .settings_idempotency("u", "PUT", &project, &IdempotencyKey("k".into()))
+            .unwrap()
+            .map(|r| r.body);
+        log.push(format!("{saved:?}"));
+        for key in ["older1", "older2"] {
+            let row = store.idempotent_response(&IdempotencyKey(key.into()));
+            log.push(format!("{:?}", row.unwrap()));
+        }
+        log
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let from_sqlite = scenario(&mut SqliteStore::open(location(dir.path())).unwrap());
+    let from_memory = scenario(&mut MemoryStore::default());
+    assert_eq!(from_sqlite, from_memory);
+    assert_eq!(
+        from_memory[5..],
+        [r#"Some("{}")"#, "None"],
+        "失敗した確定は、前の版が読む従来の表にも残らない"
+    );
+    assert_eq!(from_memory[0], "second is Io: true");
+    assert_eq!(from_memory[1], "Some(1)");
+    assert_eq!(from_memory[2], "[6]");
+    assert_eq!(from_memory[3], r#"["first"]"#);
+    assert_eq!(from_memory[4], r#"Some("body1")"#);
+}
+
+/// 前の版が読む従来の表の行（#272）：同じ鍵の行がもうあれば、上書きせず、確定も失敗させない。
+#[test]
+fn an_older_version_reply_never_replaces_a_row_with_the_same_key_in_both_stores() {
+    use deck_store::{IdempotentResponse, PressureCommit};
+
+    fn scenario(store: &mut dyn DeckStore) {
+        let project = ProjectId("p".into());
+        let key = IdempotencyKey("k".into());
+        for (generation, response) in [(1, "first"), (2, "second")] {
+            store
+                .commit_pressure(PressureCommit {
+                    project: project.clone(),
+                    record: PressureRecord {
+                        generation,
+                        ..Default::default()
+                    },
+                    legacy: None,
+                    idempotency: None,
+                    older_version_reply: Some(IdempotentResponse {
+                        key: key.clone(),
+                        response: response.into(),
+                    }),
+                    audit: Vec::new(),
+                    at: at(1),
+                    expect: None,
+                })
+                .unwrap();
+        }
+        let record = store.pressure_record(&project).unwrap().unwrap();
+        assert_eq!(record.generation, 2, "2回目の確定も成功する");
+        assert_eq!(
+            store.idempotent_response(&key).unwrap().as_deref(),
+            Some("first")
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    scenario(&mut SqliteStore::open(location(dir.path())).unwrap());
+    scenario(&mut MemoryStore::default());
 }

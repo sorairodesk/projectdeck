@@ -69,7 +69,8 @@ async fn work_sessions_get_the_plugins_of_their_project_at_launch() {
     // Issue の作業も、その企画のもの。
     let mut work = start_request(SessionRole::Work, "w2");
     work.target = BindingTarget::Work(work_ref(1));
-    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    let started = read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    crate::devices::working(&h, &started.session);
     assert_eq!(last_start(&h).plugin_dirs, [plugin_a]);
 
     // 更新が来たら、次の起動から新しい commit。

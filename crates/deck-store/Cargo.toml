@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# 判断の説明パック（#246）の「通常の判断待ち」の区分を有効化できるビルド。既定OFF。正式候補ビルドだけが付け、
+# deck-service の同名の feature だけを配布ビルドの入口にする（deck-service が値の一致をコンパイル時に確かめる）。
+decision_explanation_ordinary_enrollment = []
+
 [dependencies]
 deck-api.workspace = true
 # bundled: SQLite を同梱して、環境の版に頼らない。backup: Online Backup API を使う。

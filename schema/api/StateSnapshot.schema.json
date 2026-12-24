@@ -133,6 +133,17 @@
           ],
           "description": "fork・引き継ぎの元のセッション。"
         },
+        "paused_for_update": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Deck の更新のために一時停止していて、更新のあと続きを頼む予定の作業なら、一時停止した時刻。更新が\n済んで続きに返事が来るまで入る。画面は「中断」のかわりに「更新のため一時停止中」と出すために使う。\n保存せず、サービスが返すときに埋めるので、記録するときに渡した値は使わない。一時停止していない\nセッションと、この欄を足す前の版の応答では省く。"
+        },
         "permission_mode": {
           "type": [
             "string",
@@ -259,12 +270,69 @@
       ],
       "type": "object"
     },
+    "ApprovalDelivery": {
+      "description": "確定した答えを、エージェントに渡せたか。",
+      "properties": {
+        "reason": {
+          "description": "渡していない・分からない理由の名前。画面の文ではない。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "description": "段階（[`delivery_states`]）。知らない値は `unknown` と同じに扱う。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
     "ApprovalMode": {
       "enum": [
         "auto",
         "manual"
       ],
       "type": "string"
+    },
+    "ApprovalOffer": {
+      "description": "権限の確認に添える、今の版と選べる答え（[`crate::PermissionRequest::approval`]）。",
+      "properties": {
+        "choices": {
+          "description": "選べる答え（[`ApprovalChoice::name`]）。ここにないものは出さず、送っても断られる。知らない名前は\n出さない。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "答えをエージェントに渡せたか。答える前は省く。"
+        },
+        "fingerprint": {
+          "description": "見せている内容の指紋。",
+          "type": "string"
+        },
+        "generation": {
+          "description": "確認を出した実行の世代。起動し直すと変わる。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "generation",
+        "fingerprint",
+        "choices"
+      ],
+      "type": "object"
     },
     "AttentionAnswer": {
       "description": "判断待ちへの答え。`allow`・`deny` は `permission` の判断待ちにだけ使える。",
@@ -369,6 +437,13 @@
         "can_remember": {
           "description": "許可するときに「以後も許可」を選べる。",
           "type": "boolean"
+        },
+        "explained": {
+          "description": "正式パック（#246）の対象（今も有効な登録がある。閉じた判断は、閉じたときに対象だったもの）なら\n`true`。ほかは省く。画面は `true` の行だけ、問い・答えをライブの値でなく固定の提示版から描く。\n欄がない前の版は対象外として読む。保存はせず、画面に返す道でサービスが付ける。",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "impact": {
           "anyOf": [
@@ -475,6 +550,13 @@
             }
           ],
           "description": "画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。"
+        },
+        "high_impact": {
+          "description": "main（本番が追うブランチ）への反映・費用・権限・外への公開や送信のどれかにかかわるか（#829）。dot と\nクラウドのエージェントの質問に、頼んだ側が `ask_user` の `high_impact` で付けたものを入れる。\n`false` と明示された質問にだけ、利用者の代わり（おやすみモード、期限の `proceed`）や窓口から\n答えられる。印のない質問は、かかわるか分からないものとして利用者を待つ。ほかの判断待ちと、欄がない\n前の版の判断待ちは省く。",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "id": {
           "$ref": "#/$defs/AttentionId"
@@ -1805,6 +1887,17 @@
     "PermissionRequest": {
       "description": "権限の確認の中身。",
       "properties": {
+        "approval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalOffer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "版を確かめて答える確認の、今の版と選べる答え（#90）。ある確認には [`AnswerRequest::approval`] を\n添えて答える。Claude の確認と、前の版のサービスにはない。"
+        },
         "block_id": {
           "anyOf": [
             {
@@ -1988,6 +2081,13 @@
         "state": {
           "$ref": "#/$defs/PrReviewState"
         },
+        "text_print": {
+          "description": "読んだ題と本文の指紋。差し戻しのあと、題か本文だけを直した PR を読み直すのに使う（#786）。\nこの欄を足す前の版の記録では省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "title": {
           "description": "PR の題（読み始めたときの値）。",
           "type": "string"
@@ -2028,7 +2128,7 @@
         },
         {
           "const": "declined",
-          "description": "レビュー担当が通さなかった。直す点は `review` にある。新しい push で読み直す。",
+          "description": "レビュー担当が通さなかった。直す点は `review` にある。新しい push か、題・本文の直しで読み直す。",
           "type": "string"
         },
         {
@@ -2489,6 +2589,40 @@
         }
       ]
     },
+    "SessionSteps": {
+      "description": "セッションごとの手順の一覧（[`crate::StateSnapshot::steps`]）。",
+      "properties": {
+        "done": {
+          "description": "済んだ数。`steps` から省いた分も数える。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "steps": {
+          "description": "手順。エージェントが書いた順。[`MAX_STEPS`] 件より多ければ、先に済んだものから省く。",
+          "items": {
+            "$ref": "#/$defs/Step"
+          },
+          "type": "array"
+        },
+        "total": {
+          "description": "全部の数。`steps` から省いた分も数える。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "session",
+        "done",
+        "total",
+        "steps"
+      ],
+      "type": "object"
+    },
     "SettingsTarget": {
       "description": "設定を持つ先。",
       "oneOf": [
@@ -2583,6 +2717,43 @@
         "state"
       ],
       "type": "object"
+    },
+    "Step": {
+      "description": "手順1つ。",
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/StepState"
+        },
+        "text": {
+          "description": "手順の文（1行。長ければサービスが先頭だけにして「…」を付ける）。鍵らしい文字列は伏字にしてある。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "state"
+      ],
+      "type": "object"
+    },
+    "StepState": {
+      "description": "手順1つの進み。",
+      "oneOf": [
+        {
+          "const": "pending",
+          "description": "まだ。",
+          "type": "string"
+        },
+        {
+          "const": "in_progress",
+          "description": "今やっている。",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "済み。",
+          "type": "string"
+        }
+      ]
     },
     "Tag": {
       "description": "企画と作業に付けるタグ。",
@@ -3147,6 +3318,13 @@
     "sources": {
       "items": {
         "$ref": "#/$defs/SourceStatus"
+      },
+      "type": "array"
+    },
+    "steps": {
+      "description": "セッションごとの、エージェントが書いた手順の一覧（#1226）。一覧を書いた、Deck が持つセッションの\nうち、動いているものと最近動いたものだけを入れる。出来事では届かないので、`said` と同じく全体を\n取り直したときに変わる。Swift の型には書き出さない（アプリはまだ使わない）。",
+      "items": {
+        "$ref": "#/$defs/SessionSteps"
       },
       "type": "array"
     },

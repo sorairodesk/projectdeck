@@ -13,6 +13,7 @@ use deck_api::{
 use serde::{Deserialize, Serialize};
 
 use crate::base::{ClientError, RetryKey};
+use crate::sort::SmallSort;
 
 pub mod limits;
 pub mod renotified;
@@ -103,6 +104,12 @@ pub fn reversal_badge(plan: &ReversalPlan, now: Timestamp, offset_secs: i64) -> 
     }
 }
 
+/// main・費用・権限・公開にかかわる質問（`high_impact`、#829）に出す札の文言。おやすみモードの夜も、期限が
+/// 来ても、Deck が代わりに答えないもの。ほかは出さない。
+pub fn high_impact_badge(item: &AttentionItem) -> Option<&'static str> {
+    (item.high_impact == Some(true)).then_some("main・費用・権限・公開にかかわる")
+}
+
 /// 戻し方の欄の名前。戻せない判断の `how` は、通したあとに傷を小さくする手。
 pub fn reversal_how_label(plan: &ReversalPlan) -> &'static str {
     if plan.reversibility == Reversibility::Irreversible {
@@ -131,7 +138,7 @@ pub fn toggle(selected: &mut Vec<u32>, index: u32, multi: bool) {
         selected.remove(at);
     } else {
         selected.push(index);
-        selected.sort_unstable();
+        selected.small_sort();
     }
 }
 
@@ -281,6 +288,18 @@ pub fn refuses_choice(item: &AttentionItem) -> bool {
 pub fn needs_rollback(error: &ClientError) -> bool {
     matches!(error, ClientError::Api(error) if error.hint == Some(ApiErrorHint::RollbackNeeded))
 }
+
+/// 確認の中身が変わったので、答え直してもらう断りか（`approval_validation_conflict`、#90）。自動では
+/// 送り直さず、同じ答えをもう一度押しても新しい要求にする。
+pub fn asks_fresh_answer(error: &ClientError) -> bool {
+    matches!(error, ClientError::Api(error) if error.asks_fresh_answer())
+}
+
+/// [`asks_fresh_answer`] のときに出す文。新しい中身は出来事のストリームで届き、行も作り直す（[`row_key`]）。
+pub const FRESH_ANSWER_TEXT: &str =
+    "確認の中身が変わったので、この答えは使っていません。新しい内容を見て、答え直してください。";
+/// [`asks_fresh_answer`] で断られ、判断待ちがもう閉じていたときの文。
+pub const CHANGED_THEN_CLOSED_TEXT: &str = "確認の中身が変わり、そのあと閉じました";
 
 /// 差分の見本の見出し。長くて切ったもの、一致をすべて置き換えるものはそう添える。
 pub fn diff_head(diff: &deck_api::DiffPreview) -> String {
@@ -683,6 +702,7 @@ impl Holds {
         Some(AnswerRequest {
             answer: Hold::answer(index),
             idempotency_key,
+            approval: None,
         })
     }
 
@@ -813,7 +833,7 @@ impl Holds {
                 ))
             })
             .collect();
-        notices.sort_by_key(|(seq, _)| *seq);
+        notices.small_sort_by_key(|(seq, _)| *seq);
         notices.into_iter().map(|(_, notice)| notice).collect()
     }
 
@@ -855,7 +875,7 @@ impl Holds {
             .filter(|(_, held)| matches!(held.hold, Hold::Held { .. }))
             .map(|(id, _)| id.clone())
             .collect();
-        ids.sort();
+        ids.small_sort();
         ids
     }
 
@@ -884,7 +904,8 @@ impl Holds {
             })
             .collect();
         // つながるのを待っている答えを待った順に先に並べる（開き直したページはこの順に送る）。
-        pending.sort_by(|(a_order, a), (b_order, b)| a_order.cmp(b_order).then(a.id.cmp(&b.id)));
+        pending
+            .small_sort_by(|(a_order, a), (b_order, b)| a_order.cmp(b_order).then(a.id.cmp(&b.id)));
         pending.into_iter().map(|(_, pending)| pending).collect()
     }
 
@@ -927,8 +948,179 @@ impl Holds {
             .filter(|(_, held)| matches!(held.hold, Hold::Queued { .. }))
             .map(|(id, held)| (held.queued_seq, id.clone()))
             .collect();
-        queued.sort();
+        queued.small_sort();
         queued.into_iter().map(|(_, id)| id).collect()
+    }
+}
+
+/// 一覧・合流・読み上げの行に、判断待ちのライブの問い・答えを出してよいか。正式パックの対象
+/// （`display.explained` が `Some(true)`）でないものだけ。印がない行と、`display` がない行（前の版の
+/// サービス）は対象外とみなし、従来どおり出す。対象の行は、開いたときのカードが提示版から描く。
+///
+/// 一覧の1タップの権限の操作（`kind == Permission`）は、これとは別に「権限の確認で要求つき」だけに出す。
+pub fn shows_live_question(item: &AttentionItem) -> bool {
+    !item
+        .display
+        .as_ref()
+        .is_some_and(|display| display.explained == Some(true))
+}
+
+/// 判断待ちの行を並べるときのキー。`<For>` は同じキーの行を作り直さず、行は作ったときの判断待ちを持ち続ける
+/// ので、ID だけでは正式パックの印や、版を確かめて答える確認（#90）の中身が変わっても前の表示が残る。古い中身を
+/// 見て答えさせないよう、その2つでだけ作り直す。書きかけの答えを消さないよう、行が変わる項目はほかに足さない。
+pub fn row_key(item: &AttentionItem) -> (AttentionId, bool, Option<(String, String)>) {
+    let version = item
+        .permission
+        .as_ref()
+        .and_then(|request| request.approval.as_ref())
+        .map(|offer| (offer.generation.clone(), offer.fingerprint.clone()));
+    (item.id.clone(), shows_live_question(item), version)
+}
+
+/// 一覧・合流・読み上げの1行の名前。ライブの問いを出してよい行は問い（`display.title`、なければ `ask`）、
+/// 正式対象の行は種類と出所・経過だけの識別用。`detail` は出所（`・企画 #番号`）か経過の文字で、空でもよい。
+pub fn row_label(item: &AttentionItem, detail: &str, max: usize) -> String {
+    let shown = item.display.as_ref();
+    if shows_live_question(item) {
+        let title = shown.map_or(item.ask.as_str(), |d| d.title.as_str());
+        return plain_line(title, max);
+    }
+    let kind = shown
+        .map(|d| d.kind_label.as_str())
+        .filter(|k| !k.is_empty())
+        .unwrap_or("判断待ち");
+    format!("{kind}{detail}")
+}
+
+/// 問いをそのままの形で使う所（検索のパレット、bot の報告、[`crate::cards::project_attention`]）の1行。
+/// ライブの問いを出してよい行は問い（`ask`）を縮めずに、正式対象の行は [`row_label`] と同じ識別用の名前を返す。
+pub fn ask_or_label(item: &AttentionItem, detail: &str) -> String {
+    if shows_live_question(item) {
+        item.ask.clone()
+    } else {
+        row_label(item, detail, 0)
+    }
+}
+
+/// 一覧の開いた行（`OpenRow`）に出す項目。ライブの問いを出してよい行（[`shows_live_question`]）だけが持つ。
+/// 正式パックの対象の行は、どれも空で、種類・出所・経過の識別用だけを描く。view はこの結果だけを描く。
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenRowFields {
+    /// 問い（1行に縮めたもの）。
+    pub ask: Option<String>,
+    /// 推奨の案。
+    pub recommendation: Option<String>,
+    /// 期限の札（文字と近さ）。
+    pub deadline: Option<(String, crate::snooze::Urgency)>,
+    /// 戻しやすさ。
+    pub reversal: Option<ReversalPlan>,
+    /// main・費用・権限・公開にかかわることの札の文字。
+    pub high_impact: Option<&'static str>,
+    /// 材料不足の札の文字。
+    pub missing: Option<String>,
+}
+
+/// [`OpenRowFields`] を選ぶ。`now`・`offset_secs` は期限の札の文字に使う。
+pub fn open_row_fields(
+    item: &AttentionItem,
+    now: Timestamp,
+    offset_secs: i64,
+    ask_max: usize,
+) -> OpenRowFields {
+    if !shows_live_question(item) {
+        return OpenRowFields {
+            ask: None,
+            recommendation: None,
+            deadline: None,
+            reversal: None,
+            high_impact: None,
+            missing: None,
+        };
+    }
+    let shown = item.display.as_ref();
+    OpenRowFields {
+        ask: Some(plain_line(
+            shown.map_or(item.ask.as_str(), |d| d.title.as_str()),
+            ask_max,
+        )),
+        recommendation: shown.and_then(|d| d.recommendation.clone()),
+        deadline: crate::snooze::deadline_badge(item, now, offset_secs),
+        reversal: reversal_of(item),
+        high_impact: high_impact_badge(item),
+        missing: shown.and_then(|d| missing_label(&d.missing)),
+    }
+}
+
+/// 一番上の帯の1件で、回答の欄の上に出す項目。正式パックの対象は、どちらも空（すぐ下の回答の欄が、見せた版の
+/// 問いと足りない材料を描くので、重ねて出さない）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BandFields {
+    /// 問い（`display.title`、なければ `ask`）。
+    pub ask: Option<String>,
+    /// 材料不足の札の文字。
+    pub missing: Option<String>,
+}
+
+/// [`BandFields`] を選ぶ。
+pub fn band_fields(item: &AttentionItem) -> BandFields {
+    if !shows_live_question(item) {
+        return BandFields {
+            ask: None,
+            missing: None,
+        };
+    }
+    let shown = item.display.as_ref();
+    BandFields {
+        ask: Some(shown.map_or(item.ask.clone(), |d| d.title.clone())),
+        missing: shown.and_then(|d| missing_label(&d.missing)),
+    }
+}
+
+/// セッションの画面の「答えを待っているもの」に出す項目。正式パックの対象は、どれも空（種類の札と判断待ちの
+/// 画面への案内だけにし、問いと選択肢は開いたカードが見せた版から描く）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingFields {
+    /// 問い。
+    pub ask: Option<String>,
+    /// 選択肢の1行。
+    pub options: Option<String>,
+}
+
+/// [`WaitingFields`] を選ぶ。
+pub fn waiting_fields(item: &AttentionItem) -> WaitingFields {
+    if !shows_live_question(item) {
+        return WaitingFields {
+            ask: None,
+            options: None,
+        };
+    }
+    WaitingFields {
+        ask: Some(item.ask.clone()),
+        options: (!item.options.is_empty()).then(|| format!("選択肢：{}", item.options.join("／"))),
+    }
+}
+
+/// 一覧の片付いた行（`ResolvedRow`）に出す項目。正式パックの対象だった行は、どちらも空。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRowFields {
+    /// 問い。
+    pub ask: Option<String>,
+    /// 答えの要約。
+    pub answer: Option<String>,
+}
+
+/// [`ResolvedRowFields`] を選ぶ。
+pub fn resolved_row_fields(item: &AttentionItem) -> ResolvedRowFields {
+    if !shows_live_question(item) {
+        return ResolvedRowFields {
+            ask: None,
+            answer: None,
+        };
+    }
+    let shown = item.display.as_ref();
+    ResolvedRowFields {
+        ask: Some(shown.map_or(item.ask.clone(), |d| d.title.clone())),
+        answer: shown.and_then(|d| d.answer_summary.clone()),
     }
 }
 
@@ -1210,6 +1402,7 @@ mod tests {
             hint: None,
             kind,
             message: "失敗".into(),
+            approval_kind: None,
         })
     }
 
@@ -1327,8 +1520,258 @@ mod tests {
             input_preview: "ls".into(),
             truncation: None,
             blocked_path: None,
+            approval: None,
         });
         assert!(!answers_in_one_tap(&with_permission));
+    }
+
+    /// 正式対象の印（`display.explained`）を付けた判断待ち。
+    fn explained(mut item: AttentionItem) -> AttentionItem {
+        item.display.as_mut().unwrap().explained = Some(true);
+        item
+    }
+
+    #[test]
+    fn an_ordinary_row_shows_its_live_question_as_before() {
+        let decision = item(&["A", "B"], false, Some(0));
+        // 印のない普通の質問は、従来どおりライブの問いを出す。
+        assert!(shows_live_question(&decision));
+        assert_eq!(row_label(&decision, "・企画 #3", 40), "どれにしますか");
+        // 印のない前の版のサービス（`display` がない）も、対象外として問い（`ask`）を出す。
+        let mut old = decision.clone();
+        old.display = None;
+        assert!(shows_live_question(&old));
+        assert_eq!(row_label(&old, "", 40), "どれにしますか");
+        // 印が `false` でも対象外。
+        let mut off = decision.clone();
+        off.display.as_mut().unwrap().explained = Some(false);
+        assert!(shows_live_question(&off));
+    }
+
+    #[test]
+    fn a_row_key_changes_with_the_version_of_an_approval() {
+        let versioned = |generation: &str, fingerprint: &str, choices: &[&str]| {
+            let mut item = item(&[], false, None);
+            item.permission = Some(PermissionRequest {
+                request_id: "r".into(),
+                tool_name: "Bash".into(),
+                tool_use_id: None,
+                block_id: None,
+                input_preview: "ls".into(),
+                truncation: None,
+                blocked_path: None,
+                approval: Some(deck_api::ApprovalOffer {
+                    generation: generation.into(),
+                    fingerprint: fingerprint.into(),
+                    choices: choices.iter().map(|c| (*c).into()).collect(),
+                    delivery: None,
+                }),
+            });
+            row_key(&item)
+        };
+        let first = versioned("g1", "f1", &["allow_once", "deny"]);
+        assert_eq!(first, versioned("g1", "f1", &["allow_once", "deny"]));
+        assert_ne!(first, versioned("g1", "f2", &["allow_once", "deny"]));
+        assert_ne!(first, versioned("g2", "f1", &["allow_once", "deny"]));
+    }
+
+    #[test]
+    fn a_row_key_changes_with_the_explained_mark_and_with_nothing_else() {
+        let on = explained(item(&["A", "B"], false, Some(0)));
+        let mut off = on.clone();
+        off.display.as_mut().unwrap().explained = None;
+        assert_ne!(row_key(&on), row_key(&off), "印が消えたら行を作り直す");
+        for original in [on, off] {
+            let mut changed = original.clone();
+            changed.ask = "問いを直した".into();
+            changed.display.as_mut().unwrap().title = "問いを直した".into();
+            changed.deadline = Some(at(1_796_117_400));
+            changed.display.as_mut().unwrap().recommendation = Some("B を推す".into());
+            assert_eq!(row_key(&original), row_key(&changed), "書きかけを消さない");
+        }
+    }
+
+    #[test]
+    fn a_row_label_never_carries_the_live_question_of_an_explained_row() {
+        let decision = explained(item(&["A", "B"], false, Some(0)));
+        assert!(!shows_live_question(&decision));
+        assert_eq!(
+            row_label(&decision, "・企画 #3", 40),
+            "決めてほしいこと・企画 #3"
+        );
+        assert!(!row_label(&decision, "", 40).contains("どれにしますか"));
+        // 閉じた行も同じ（答えの要約は出さない側の判定が同じ）。
+        let mut closed = decision.clone();
+        closed.status = AttentionStatus::Answered;
+        assert!(!shows_live_question(&closed));
+        // 種類の名前がなければ「判断待ち」だけ。
+        let mut bare = decision.clone();
+        bare.display.as_mut().unwrap().kind_label = String::new();
+        assert_eq!(row_label(&bare, "", 40), "判断待ち");
+    }
+
+    #[test]
+    fn a_plain_ask_line_is_the_live_question_unless_the_row_is_explained() {
+        let decision = item(&["A", "B"], false, Some(0));
+        assert_eq!(ask_or_label(&decision, "・企画 #3"), decision.ask);
+        let mut off = decision.clone();
+        off.display.as_mut().unwrap().explained = Some(false);
+        assert_eq!(ask_or_label(&off, "・企画 #3"), decision.ask);
+        let mut old = decision.clone();
+        old.display = None;
+        assert_eq!(ask_or_label(&old, "・企画 #3"), decision.ask);
+        assert_eq!(
+            ask_or_label(&explained(decision), "・企画 #3"),
+            "決めてほしいこと・企画 #3"
+        );
+    }
+
+    /// 一覧の開いた行に出す項目の元になる、推奨・期限・戻しやすさ・材料不足を持つ判断待ち。
+    fn rich(explained_mark: bool) -> AttentionItem {
+        let mut decision = item(&["A", "B"], false, Some(0));
+        decision.high_impact = Some(true);
+        decision.deadline = Some(at(1_796_117_400 + 3600));
+        decision.reversal = Some(ReversalPlan {
+            reversibility: Reversibility::Irreversible,
+            how: Some("訂正を送る".into()),
+            until: None,
+        });
+        let display = decision.display.as_mut().unwrap();
+        display.recommendation = Some("A を推す".into());
+        display.missing = vec![deck_api::PacketGap::Premise];
+        if explained_mark {
+            display.explained = Some(true);
+        }
+        decision
+    }
+
+    #[test]
+    fn only_a_question_marked_as_high_impact_gets_the_badge() {
+        let mut decision = item(&["A", "B"], false, Some(0));
+        for (mark, shown) in [(Some(true), true), (Some(false), false), (None, false)] {
+            decision.high_impact = mark;
+            assert_eq!(high_impact_badge(&decision).is_some(), shown, "{mark:?}");
+        }
+    }
+
+    const ROW_NOW: i64 = 1_796_117_400;
+
+    #[test]
+    fn an_ordinary_open_row_has_the_question_the_recommendation_the_deadline_and_the_reversal() {
+        let fields = open_row_fields(&rich(false), at(ROW_NOW), 0, 120);
+        assert_eq!(fields.ask.as_deref(), Some("どれにしますか"));
+        assert_eq!(fields.recommendation.as_deref(), Some("A を推す"));
+        assert!(fields.deadline.is_some(), "期限の札");
+        assert!(fields.reversal.is_some(), "戻しやすさ");
+        assert_eq!(fields.high_impact, Some("main・費用・権限・公開にかかわる"));
+        assert!(fields.missing.is_some(), "材料不足の札");
+        // 印のない前の版のサービス（`display` がない）も、問いだけは出す。
+        let mut old = rich(false);
+        old.display = None;
+        let fields = open_row_fields(&old, at(ROW_NOW), 0, 120);
+        assert_eq!(fields.ask.as_deref(), Some("どれにしますか"));
+        assert!(fields.recommendation.is_none() && fields.missing.is_none());
+    }
+
+    #[test]
+    fn an_explained_open_row_has_none_of_the_live_fields() {
+        let fields = open_row_fields(&rich(true), at(ROW_NOW), 0, 120);
+        assert_eq!(
+            fields,
+            OpenRowFields {
+                ask: None,
+                recommendation: None,
+                deadline: None,
+                reversal: None,
+                high_impact: None,
+                missing: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_band_card_leaves_the_question_to_the_answer_panel_when_explained() {
+        let mut decision = item(&["A", "B"], false, Some(0));
+        decision.display.as_mut().unwrap().missing = vec![deck_api::PacketGap::Premise];
+        let live = band_fields(&decision);
+        assert_eq!(live.ask.as_deref(), Some("どれにしますか"));
+        assert!(live.missing.is_some());
+        let mut off = decision.clone();
+        off.display.as_mut().unwrap().explained = Some(false);
+        assert_eq!(band_fields(&off), live);
+        let mut old = decision.clone();
+        old.display = None;
+        assert_eq!(band_fields(&old).ask.as_deref(), Some("どれにしますか"));
+        assert_eq!(band_fields(&old).missing, None);
+        assert_eq!(
+            band_fields(&explained(decision)),
+            BandFields {
+                ask: None,
+                missing: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_waiting_card_in_a_session_hides_the_live_question_and_options_when_explained() {
+        let decision = item(&["A", "B"], false, Some(0));
+        let live = WaitingFields {
+            ask: Some(decision.ask.clone()),
+            options: Some("選択肢：A／B".into()),
+        };
+        assert_eq!(waiting_fields(&decision), live);
+        let mut off = decision.clone();
+        off.display.as_mut().unwrap().explained = Some(false);
+        assert_eq!(waiting_fields(&off), live);
+        let mut old = decision.clone();
+        old.display = None;
+        assert_eq!(waiting_fields(&old), live);
+        assert_eq!(waiting_fields(&item(&[], false, None)).options, None);
+        assert_eq!(
+            waiting_fields(&explained(decision)),
+            WaitingFields {
+                ask: None,
+                options: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_closed_ordinary_row_shows_its_question_and_answer_but_an_explained_one_does_not() {
+        let mut closed = item(&["A", "B"], false, None);
+        closed.status = AttentionStatus::Answered;
+        closed.display.as_mut().unwrap().answer_summary = Some("A".into());
+        let fields = resolved_row_fields(&closed);
+        assert_eq!(fields.ask.as_deref(), Some("どれにしますか"));
+        assert_eq!(fields.answer.as_deref(), Some("A"));
+        // 印つきの片付いた行は、問いも答えも出さない。
+        let fields = resolved_row_fields(&explained(closed));
+        assert_eq!(
+            fields,
+            ResolvedRowFields {
+                ask: None,
+                answer: None
+            }
+        );
+    }
+
+    #[test]
+    fn permission_requests_keep_their_live_row() {
+        // 権限の確認（要求つき）は正式対象にならないので、印がなく、問いを出す。
+        let mut permission = item(&["A", "B"], false, None);
+        permission.kind = AttentionKind::Permission;
+        permission.permission = Some(PermissionRequest {
+            request_id: "r".into(),
+            tool_name: "Bash".into(),
+            tool_use_id: None,
+            block_id: None,
+            input_preview: "ls".into(),
+            truncation: None,
+            blocked_path: None,
+            approval: None,
+        });
+        assert!(shows_live_question(&permission));
+        assert_eq!(row_label(&permission, "・x", 40), "どれにしますか");
     }
 
     #[test]
@@ -1558,6 +2001,7 @@ mod tests {
             input_preview: "ls".into(),
             truncation: None,
             blocked_path: None,
+            approval: None,
         };
         assert!(can_allow(&request, None));
         request.truncation = Some(Truncation {
@@ -1800,12 +2244,41 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_approval_asks_for_a_fresh_answer_unless_it_is_closed() {
+        let refused = |kind| {
+            ClientError::Api(
+                deck_api::ApiError::new(kind, "確かめている間に変わった")
+                    .with_hint(ApiErrorHint::RetryLater)
+                    .with_approval_kind(deck_api::approval_kinds::APPROVAL_VALIDATION_CONFLICT),
+            )
+        };
+        let open = refused(ApiErrorKind::NotFetched);
+        assert!(asks_fresh_answer(&open));
+        // 自動で送り直す待ち行列には入れず、閉じた扱いにもしない
+        assert!(matches!(
+            Outcome::of(&Err::<(), _>(open)),
+            Outcome::Failed(_)
+        ));
+        // 閉じていれば（409）今までどおり閉じた扱い
+        let closed = refused(ApiErrorKind::Conflict);
+        assert!(!asks_fresh_answer(&closed));
+        assert_eq!(Outcome::of(&Err::<(), _>(closed)), Outcome::Closed);
+        // 理由の名前がない・知らない応答は今までどおり
+        assert!(!asks_fresh_answer(&api_error(ApiErrorKind::NotFetched)));
+        let unknown = deck_api::ApiError::new(ApiErrorKind::NotFetched, "x")
+            .with_approval_kind("something_new");
+        assert!(!asks_fresh_answer(&ClientError::Api(unknown)));
+        assert!(!asks_fresh_answer(&ClientError::Offline("x".into())));
+    }
+
+    #[test]
     fn a_rollback_needed_reply_turns_the_choice_into_the_same_blocked_state() {
         let rollback = || {
             ClientError::Api(deck_api::ApiError {
                 hint: Some(ApiErrorHint::RollbackNeeded),
                 kind: ApiErrorKind::Invalid,
                 message: "戻し方のない戻せない判断".into(),
+                approval_kind: None,
             })
         };
         assert!(needs_rollback(&rollback()));

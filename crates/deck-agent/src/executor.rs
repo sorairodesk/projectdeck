@@ -19,7 +19,7 @@ use crate::otel::TraceExport;
 use crate::{
     AgentError, ApprovalAnswer, ApprovalAnswerPlan, ApprovalAnswerSessionError, ApprovalExpiry,
     ExecutorRoute, ExpireApprovalErrorKind, ExpiryPlan, ImageInput, LaunchGeneration, LaunchSpec,
-    PermissionDecision, RecoveryTarget,
+    LimitSeen, PauseStop, PauseView, PermissionDecision, RecoveryTarget,
 };
 
 /// コーディングエージェントの CLI 1種類。
@@ -55,6 +55,14 @@ pub trait Executor: Send + Sync + fmt::Debug {
     /// 起動の前に CLI の版が確定している必要があるか。`true` の実行役（Codex）は、版が読めるまで（起動の
     /// 期限の枠内で）待ち、読めなければ起動しない。Claude は読めなくても起動する（今までどおり）。
     fn requires_verified_version(&self) -> bool {
+        false
+    }
+    /// 子孫（子プロセスが始めたプロセス）が消えるまで、終了も実行枠の解放も待つか。
+    ///
+    /// `true` なら、直接の子が終わっても、子孫の停止を確認するまで、終わりの出来事を出さず、実行枠を空けない。
+    /// 既定は `false`：直接の子の終わりだけを待つ（Claude の動き。#90 設計 v2.9 §2.2「孤児隔離の新規要件を既存
+    /// Claude に暗黙適用しない」）。グループの作成・登録・停止の証拠（#773）は、この値で変わらない。
+    fn supervise_descendants(&self) -> bool {
         false
     }
     /// この実行役のセッションが使う経路（保存済み `executor_route` と照合する）。
@@ -205,6 +213,11 @@ pub trait ExecutorSession: Send {
     fn exit_code(&self) -> Option<Option<i32>>;
     /// ターンを処理している。
     fn busy(&self) -> bool;
+    /// ターンの外で動き続けている裏の作業（コマンド、サブエージェント）の数。プロセスを終わらせると
+    /// 失われる。知らせない実行役は 0（#807）。
+    fn background_tasks(&self) -> usize {
+        0
+    }
     /// Deck が終わらせようとしている。このあとシグナルで終わっても失敗にしない。
     fn set_closing(&mut self);
     /// 起動する前に読んだ CLI の版（#225 の③）。[`ExecutorSession::started`] より先に呼ぶ。CLI が
@@ -242,6 +255,34 @@ pub trait ExecutorSession: Send {
     /// 回収の対象のターンが終わった（または別の世代・ターンに替わった）。既定はセッション全体の `busy` の否定。
     fn target_settled(&self, _target: &crate::RecoveryTarget) -> bool {
         !self.busy()
+    }
+    /// プロセスを終わらせる前に、今のターンを止める。利用者や bot が止めたことにはしない（#1237）。
+    fn interrupt_to_close(
+        &mut self,
+        request_id: &str,
+        now: Timestamp,
+    ) -> Result<SessionOutput, AgentError> {
+        self.interrupt(request_id, now)
+    }
+    /// 版を切り替える前に、操作の切れ目で一時停止するように頼む・やめる（#1237）。何度付けても同じ。
+    /// 切れ目で止められない実行役は何もしない（ターンの終わりまで待つ）。
+    fn set_pausing(&mut self, _pausing: bool, _now: Timestamp) -> SessionOutput {
+        SessionOutput::default()
+    }
+    /// 今の様子。
+    fn pause_view(&self) -> PauseView {
+        PauseView {
+            in_turn: self.busy(),
+            ..PauseView::default()
+        }
+    }
+    /// 前に呼んでから、一時停止で止まった知らせを取り出す。
+    fn take_stops(&mut self) -> Vec<PauseStop> {
+        Vec::new()
+    }
+    /// 時間で変わる状態を進める。[`crate::ClaudeRuntime`] が、出来事を取り出すたびに呼ぶ。
+    fn tick(&mut self, _now: Timestamp) -> SessionOutput {
+        SessionOutput::default()
     }
     /// CLI の stdout の1行。
     fn line(&mut self, line: &str, now: Timestamp) -> SessionOutput;
@@ -308,13 +349,15 @@ pub trait ExecutorSession: Send {
     fn revoke_scope(&mut self, _request_id: &str) {}
 }
 
-/// 状態を変えた結果。`events` と `spans` は deck-service に渡し、`replies` は CLI の stdin に書く。
+/// 状態を変えた結果。`replies` のほかは deck-service に渡し、`replies` は CLI の stdin に書く。
 #[derive(Debug, Default)]
 pub struct SessionOutput {
     pub events: Vec<DeckEvent>,
     pub replies: Vec<String>,
     /// 実行の記録（#160）。出来事とは別に保存する。
     pub spans: Vec<TraceSpan>,
+    /// 利用枠の知らせ（#1223）。知らせない実行役は空。
+    pub limits: Vec<LimitSeen>,
 }
 
 /// Claude Code（`claude -p --input-format stream-json --output-format stream-json`）。
@@ -322,10 +365,13 @@ pub struct SessionOutput {
 pub struct ClaudeCodeExecutor;
 
 /// Deck が起動する `claude` に渡す環境変数。
-const CLAUDE_LAUNCH_ENV: [(&str, &str); 2] = [
+const CLAUDE_LAUNCH_ENV: [(&str, &str); 3] = [
     ("CLAUDE_CODE_ENTRYPOINT", "project-deck"),
     // `running`・`requires_action`・`idle` の出来事を出させる。
     ("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1"),
+    // 裏のサブエージェントが動いていても、ターンの終わりで `idle` を出させる（#1237）。裏だけ動く会話を
+    // 「作業中」と見せるのは、`background_tasks_changed` を見て Deck が決める。
+    ("CLAUDE_CODE_BG_TASKS_REPORT_RUNNING", "0"),
 ];
 
 impl ClaudeCodeExecutor {
@@ -391,6 +437,10 @@ impl ExecutorSession for Machine {
         Machine::busy(self)
     }
 
+    fn background_tasks(&self) -> usize {
+        Machine::background_tasks(self)
+    }
+
     fn set_closing(&mut self) {
         self.closing = true;
     }
@@ -420,6 +470,30 @@ impl ExecutorSession for Machine {
 
     fn interrupt(&mut self, request_id: &str, now: Timestamp) -> Result<SessionOutput, AgentError> {
         Machine::interrupt(self, request_id, now)
+    }
+
+    fn interrupt_to_close(
+        &mut self,
+        request_id: &str,
+        now: Timestamp,
+    ) -> Result<SessionOutput, AgentError> {
+        Machine::interrupt_to_close(self, request_id, now)
+    }
+
+    fn set_pausing(&mut self, pausing: bool, now: Timestamp) -> SessionOutput {
+        Machine::set_pausing(self, pausing, now)
+    }
+
+    fn pause_view(&self) -> PauseView {
+        Machine::pause_view(self)
+    }
+
+    fn take_stops(&mut self) -> Vec<PauseStop> {
+        Machine::take_stops(self)
+    }
+
+    fn tick(&mut self, now: Timestamp) -> SessionOutput {
+        Machine::tick(self, now)
     }
 
     fn line(&mut self, line: &str, now: Timestamp) -> SessionOutput {

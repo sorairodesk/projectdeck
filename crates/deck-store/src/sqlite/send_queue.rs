@@ -6,16 +6,19 @@ use rusqlite::{Row, params};
 use super::SqliteStore;
 use super::read::many;
 use super::value::time;
-use crate::{QueueTarget, QueuedRecord, SendQueueStore, StoreError};
+use crate::{QueueRow, QueueTarget, QueuedRecord, SendQueueStore, StoreError};
 
-fn columns(target: &QueueTarget) -> (&'static str, &str) {
+/// `origin` の値。足した側が利用者の発言と知っている（#773）。前の版は欄を書かないので空になる。
+pub(super) const USER: &str = "user";
+
+pub(super) fn columns(target: &QueueTarget) -> (&'static str, &str) {
     match target {
         QueueTarget::Session(id) => ("session", &id.0),
         QueueTarget::Coordinator(id) => ("coordinator", &id.0),
     }
 }
 
-fn target_of(kind: &str, id: String) -> Result<QueueTarget, StoreError> {
+pub(super) fn target_of(kind: &str, id: String) -> Result<QueueTarget, StoreError> {
     match kind {
         "session" => Ok(QueueTarget::Session(SessionId(id))),
         "coordinator" => Ok(QueueTarget::Coordinator(CoordinatorId(id))),
@@ -34,6 +37,23 @@ fn record(row: &Row<'_>) -> Result<QueuedRecord, StoreError> {
 }
 
 impl SendQueueStore for SqliteStore {
+    fn queue_rows(&self, target: &QueueTarget) -> Result<Vec<QueueRow>, StoreError> {
+        let (kind, id) = columns(target);
+        many(
+            &self.connection,
+            "SELECT * FROM send_queue WHERE target_kind = ?1 AND target = ?2 ORDER BY seq",
+            params![kind, id],
+            |row| {
+                let origin: Option<String> = row.get("origin")?;
+                Ok(QueueRow {
+                    seq: row.get("seq")?,
+                    user: origin.as_deref() == Some(USER),
+                    record: record(row)?,
+                })
+            },
+        )
+    }
+
     fn queued_messages(&self, target: &QueueTarget) -> Result<Vec<QueuedRecord>, StoreError> {
         let (kind, id) = columns(target);
         many(
@@ -67,15 +87,16 @@ impl SendQueueStore for SqliteStore {
     fn put_queued_message(&mut self, record: &QueuedRecord) -> Result<(), StoreError> {
         let (kind, target) = columns(&record.target);
         self.connection.execute(
-            "INSERT INTO send_queue(id, target_kind, target, text, queued_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO send_queue(id, target_kind, target, text, queued_at, origin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET text = excluded.text",
             params![
                 record.id.0,
                 kind,
                 target,
                 record.text,
-                record.queued_at.unix_secs()
+                record.queued_at.unix_secs(),
+                USER
             ],
         )?;
         Ok(())
@@ -156,6 +177,7 @@ mod tests {
             store.queued_messages(&dot).unwrap(),
             vec![queued("q2", dot.clone(), "dot へ", 10)]
         );
+        let last = store.queue_rows(&s1).unwrap()[0].seq;
         // 送り先の並びは、残っているいちばん古い発言の順。
         assert_eq!(
             store.queue_targets().unwrap(),
@@ -172,6 +194,17 @@ mod tests {
                 .unwrap()
         );
         assert!(store.queue_targets().unwrap().is_empty());
+
+        // 並びの番号は、消えても使い回さない。
+        store
+            .put_queued_message(&queued("q4", s1.clone(), "三つ目", 11))
+            .unwrap();
+        let rows = store.queue_rows(&s1).unwrap();
+        assert!(rows.len() == 1 && rows[0].user);
+        assert!(rows[0].seq > last, "番号を使い回した: {last}");
+        store
+            .remove_queued_message(&QueuedMessageId("q4".into()))
+            .unwrap();
     }
 
     #[test]

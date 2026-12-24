@@ -15,7 +15,12 @@
 //! 既定はどれも、利用者の代わりに何かを決めない側に寄せる。権限の確認は期限で許可しない。作業セッションの
 //! 権限の確認は、何時間も CLI を止めないように前から10分で断っていたので、入っている期限と既定に
 //! かかわらず、開いてから10分（それより早い期限があればその期限）でいつも断る（[`due`]）。
-//! `proceed`（推す選択肢で進める）は、エージェントが `ask_user` で明示したときだけ使う。
+//! `proceed`（推す選択肢で進める）は、エージェントが `ask_user` で明示し、戻せる
+//! （`reversibility`）と、main・費用・権限・公開にかかわらない（`high_impact: false`）の両方を付けたときだけ
+//! 使う（#829）。前の版で開いた、印のない `proceed` は
+//! 進めずに待つ。戻せる期限（`reversal.until`）が、利用者が次に見る時刻の3時間後（[`UNDO_MARGIN_SECS`]）までに
+//! 切れるものも進めない（#844）。`ask_user` を開くときは答えの期限から数えて断り、期限で進める直前には、今の
+//! 時刻と夜の終わりも合わせて見る。
 //!
 //! 定期整理（[`Service::expire_attention`]）が期限を過ぎた判断待ちに `on_timeout` を当てる。
 //!
@@ -110,6 +115,7 @@ use std::path::{Path, PathBuf};
 
 use deck_agent::{AgentRuntime, PermissionDecision};
 use deck_api::*;
+use deck_store::ClosureCause;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -134,7 +140,7 @@ pub(crate) const PERMISSION_TIMEOUT_MESSAGE: &str = "Deck: 10分たっても利�
 pub(super) const TIMEOUT_CANCEL_REASON: &str = "期限までに利用者の答えがなかったので、Deck が取り下げました。この判断が要る手順はやめてください。";
 
 /// 前提が変わって失効させた判断待ちの取り下げの理由。
-pub(super) const SUPERSEDED_REASON: &str = "前提が変わったので失効させました。";
+pub(crate) const SUPERSEDED_REASON: &str = "前提が変わったので失効させました。";
 
 /// 期限の何秒前に知らせるか（2時間）。
 pub(super) const REMIND_BEFORE_SECS: i64 = 2 * 60 * 60;
@@ -145,14 +151,26 @@ const REMIND_TRIES: u32 = 3;
 /// 期限つきで戻せる判断を通したあと、戻せる期限の何秒前に知らせるか（1時間、#268④）。
 pub(super) const ROLLBACK_REMIND_BEFORE_SECS: i64 = 60 * 60;
 
+/// Deck が利用者の代わりに決めてよいのは、利用者が次に見る時刻から、この秒数（3時間）より先まで戻せるもの
+/// だけ（#844）。
+pub(super) const UNDO_MARGIN_SECS: i64 = 3 * 60 * 60;
+
+/// 利用者が `sees_at` に気づいてからでも、余裕（[`UNDO_MARGIN_SECS`]）をもって戻せるか。夜の答え
+/// （`cloud/answer_line.rs`）・答えの期限・`ask_user` を開くときの3か所が使う。すぐ戻せるものは、いつでも
+/// 戻せる。戻せる期限のない `windowed` は戻せないとする。
+pub(super) fn undoable_after(plan: &ReversalPlan, sees_at: Timestamp) -> bool {
+    !plan.is_irreversible()
+        && after(sees_at, UNDO_MARGIN_SECS).is_some_and(|at| plan.gaps(at).is_empty())
+}
+
 /// `ask_user` の期限と前提の引数の説明。dot とクラウドの MCP のツールの説明に足す。
 pub(crate) fn ask_timeout_properties() -> Map<String, Value> {
     let properties = json!({
         "deadline_minutes": { "type": "integer", "minimum": DEADLINE_MINUTES_MIN, "maximum": DEADLINE_MINUTES_MAX, "description": "答えの期限（今から何分後か、1〜43200）。省くと 1440（24時間）" },
-        "on_timeout": { "type": "string", "enum": ["hold", "proceed", "cancel"], "description": "期限までに答えがなかったときにすること。hold は待ち続ける（期限切れの印だけ付く）、proceed は recommended の選択肢で答えたことにして進める（options と recommended を渡すときだけ使える。戻せない判断には使えない）、cancel は取り下げて、その判断が要る手順をやめるよう伝える。省くと hold" },
+        "on_timeout": { "type": "string", "enum": ["hold", "proceed", "cancel"], "description": "期限までに答えがなかったときにすること。hold は待ち続ける（期限切れの印だけ付く）、proceed は recommended の選択肢で答えたことにして進める（options と recommended を渡し、reversibility（instant か windowed。reversible: true でもよい）と high_impact: false を付けたときだけ使える。戻せない判断と、答えの期限から3時間以内に戻せなくなる判断には使えない）、cancel は取り下げて、その判断が要る手順をやめるよう伝える。省くと hold" },
         "premise": { "type": "string", "description": "問いの前提の印（200 文字まで）。key=value の形（例 pr/123=abc123、doc/plan.md=v3）にすると、dot は supersede_asks で同じ key の古い value の問いをまとめて失効させられる。同じ問いでも premise が違えば別の問いとして開く（前の問いは自動では失効しない）" },
         "replaces": { "type": "string", "description": "前提が変わって出し直すときの、前の問いの attention の ID（自分が出した ask_user の問いだけ）。前の問いが開いていれば失効させ、応答の superseded に返す" },
-        "reversible": { "type": "boolean", "description": "どの選択肢を選んでも、あとで元に戻せるか（Git の revert、Track を元の列に戻す、などで）。true にすると、利用者が寝ている間（おやすみモード）は Deck が recommended の選択肢で答えて進める。外の人に届く、お金、本番、データの削除、採用（Idea から先へ動かす）に関わる問いは true にしない。迷うなら省く（省くと、夜は朝まで待つ）" },
+        "reversible": { "type": "boolean", "description": "どの選択肢を選んでも、あとで元に戻せるか（Git の revert、Track を元の列に戻す、などで）。true にして high_impact: false も付けると、利用者が寝ている間（おやすみモード）は Deck が recommended の選択肢で答えて進める。外の人に届く、お金、本番、データの削除、採用（Idea から先へ動かす）に関わる問いは true にしない。迷うなら省く（省くと、夜は朝まで待つ）" },
     });
     match properties {
         Value::Object(map) => map,
@@ -763,8 +781,16 @@ impl Service {
                         AttentionAnswer::Dismiss(DismissAnswer { reason }),
                     );
                 }
+                // 利用者が気づいたときに戻せなくなっているものは、進めずに待つ（#844）。
+                TimeoutDefault::Proceed if !self.undoable_when_seen(&item, deadline) => {}
                 TimeoutDefault::Proceed => {
-                    // `timeout_action` が推す選択肢のあるものだけを `proceed` にする。
+                    // bot 一時停止（#773）：期限経由の proceed は bot の仕事や書き込みを起こすので、停止中は
+                    // 実行しない。その話のリポジトリの保護中も同じ。カードは閉じずに待つ。
+                    if !self.deck_may_answer(&item) {
+                        continue;
+                    }
+                    // `timeout_action` が、推す選択肢があって、main・費用・権限・公開にかかわらないと
+                    // 明示されたものだけを `proceed` にする。
                     let Some(index) = item.recommended else {
                         continue;
                     };
@@ -785,6 +811,24 @@ impl Service {
         }
     }
 
+    /// 答えの期限が来た質問を推す案で進めても、利用者が気づいてから戻せるか（#844）。
+    ///
+    /// 利用者が次に見るのは、答えの期限・今・夜の終わり（夜のとき）のいちばん遅いものとする。夜の設定は質問を
+    /// 開いたあとに変わり、一時停止やサービスの停止のあとに期限を過ぎてから進むこともあるので、開いたときに
+    /// 確かめていても、進める直前にもう一度見る。戻し方の欄がない質問は、段階が「元に戻せる」のもの（前の版）
+    /// だけを進め、戻せるかの印がないものは待つ（夜の線の `cloud/answer_line.rs` と同じ）。
+    fn undoable_when_seen(&self, item: &AttentionItem, deadline: Timestamp) -> bool {
+        let Some(plan) = &item.reversal else {
+            return matches!(item.risk, Some(RiskTier::Read | RiskTier::ReversibleWrite));
+        };
+        let seen = deadline.max(self.clock.now());
+        let seen = match self.overnight().active {
+            Some(night) => seen.max(night.until),
+            None => seen,
+        };
+        undoable_after(plan, seen)
+    }
+
     /// 期限の答えを、利用者の答えと同じ道で返す。利用者が先に答えていれば何もしない。
     fn answer_on_timeout(
         &self,
@@ -795,6 +839,7 @@ impl Service {
         let request = AnswerRequest {
             answer,
             idempotency_key: IdempotencyKey(format!("{EXPIRE_KEY_PREFIX}{}", item.id.0)),
+            approval: None,
         };
         match self.answer_attention_locked(
             runtime,
@@ -883,7 +928,20 @@ impl Service {
             .collect();
         if !stale.is_empty() {
             let events = stale.iter().map(|a| superseded(&a.id, now)).collect();
-            self.record_all(inner, now, events)?;
+            // 閉鎖の原因は、失効させた経路で決める（理由の文からは推さない）。ID を直接指定したものは
+            // `superseded`、前提の印の value が変わったことで失効させたものは `stale_premise`。
+            let causes: HashMap<AttentionId, ClosureCause> = stale
+                .iter()
+                .map(|a| {
+                    let cause = if ids.contains(&a.id) {
+                        ClosureCause::Superseded
+                    } else {
+                        ClosureCause::StalePremise
+                    };
+                    (a.id.clone(), cause)
+                })
+                .collect();
+            self.record_all_closing(inner, now, events, &causes)?;
         }
         Ok(stale)
     }
@@ -971,6 +1029,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -979,10 +1038,12 @@ mod tests {
 
     #[test]
     fn due_never_allows_a_permission_and_keeps_dot_writes() {
-        assert_eq!(
-            due(&item("d", AttentionKind::Decision)),
-            Some((at(50), TimeoutDefault::Proceed))
-        );
+        let mut decision = item("d", AttentionKind::Decision);
+        decision.high_impact = Some(false);
+        assert_eq!(due(&decision), Some((at(50), TimeoutDefault::Proceed)));
+        // main・費用・権限・公開にかかわるか分からないもの（前の版で開いたものなど）は進めない（#829）。
+        decision.high_impact = None;
+        assert_eq!(due(&decision), Some((at(50), TimeoutDefault::Hold)));
         // 権限の確認は、入っている既定が proceed でも hold でも、いつも断る。
         assert_eq!(
             due(&item("p", AttentionKind::Permission)),

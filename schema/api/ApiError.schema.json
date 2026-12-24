@@ -66,6 +66,13 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "失敗の応答。",
   "properties": {
+    "approval_kind": {
+      "description": "許可の答えや起動を断った理由の名前（[`crate::approval_kinds`]、#90）。`kind` と `hint` より細かい。\nない応答と、知らない名前は、今までどおり `kind` と `hint` で扱う。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "hint": {
       "anyOf": [
         {

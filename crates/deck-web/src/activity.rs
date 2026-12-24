@@ -5,10 +5,12 @@
 //! ブラウザにも通信にも依存しないので、native の試験で確かめる。
 
 use deck_api::{
-    ActivityBranch, ActivityBranchKind, ActivityItem, ProjectActivity, ProjectId, ReportRoute, Rev,
+    ActivityBranch, ActivityBranchKind, ActivityItem, ActivityItemKind, ProjectActivity, ProjectId,
+    ReportRoute, Rev, SessionId, TrackId, WorkRef,
 };
 
 use crate::route;
+use crate::sort::SmallSort;
 
 /// 1回に取る出来事の件数。
 pub const PAGE_SIZE: u32 = 50;
@@ -30,12 +32,17 @@ fn revs(tree: &ProjectActivity) -> impl Iterator<Item = Rev> + '_ {
         .map(|entry| entry.rev)
 }
 
-fn same_branch(a: &ActivityBranch, b: &ActivityBranch) -> bool {
-    a.kind == b.kind && a.track == b.track
+/// 取り直しても同じ枝かを見分ける値。
+pub type BranchKey = (ActivityBranchKind, Option<TrackId>);
+/// 1つの枝の中で、取り直しても同じ項目かを見分ける値。
+pub type ItemKey = (ActivityItemKind, Option<WorkRef>, Option<SessionId>);
+
+pub fn branch_key(branch: &ActivityBranch) -> BranchKey {
+    (branch.kind, branch.track.clone())
 }
 
-fn same_item(a: &ActivityItem, b: &ActivityItem) -> bool {
-    a.kind == b.kind && a.work == b.work && a.session == b.session
+pub fn item_key(item: &ActivityItem) -> ItemKey {
+    (item.kind, item.work.clone(), item.session.clone())
 }
 
 /// `extra` の出来事のうち、`tree` にまだないものを、同じ枝の同じ項目へ足す。`tree` にない枝と項目は
@@ -50,17 +57,25 @@ fn absorb(tree: &mut ProjectActivity, extra: ProjectActivity) {
         if branch.items.is_empty() {
             continue;
         }
-        let Some(into) = tree.branches.iter_mut().find(|b| same_branch(b, &branch)) else {
+        let Some(into) = tree
+            .branches
+            .iter_mut()
+            .find(|b| branch_key(b) == branch_key(&branch))
+        else {
             tree.branches.push(branch);
             continue;
         };
         for item in branch.items {
-            match into.items.iter_mut().find(|i| same_item(i, &item)) {
+            match into
+                .items
+                .iter_mut()
+                .find(|i| item_key(i) == item_key(&item))
+            {
                 Some(found) => {
                     found.entries.extend(item.entries);
                     found
                         .entries
-                        .sort_by_key(|entry| std::cmp::Reverse(entry.rev));
+                        .small_sort_by_key(|entry| std::cmp::Reverse(entry.rev));
                 }
                 None => into.items.push(item),
             }

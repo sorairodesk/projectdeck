@@ -17,7 +17,7 @@ use deck_api::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::command::{SystemRunner, stderr_excerpt};
+use crate::command::{SystemRunner, http_status, stderr_excerpt, write_failure};
 use crate::{AccountRunner, CommandRunner, Fetched, GhAccounts, SourceError, WorkSource};
 
 /// 1回の一覧で取る件数の上限。届いたら一部しか取れていないので、失敗にする。
@@ -303,12 +303,14 @@ pub(crate) fn column_from_status(status: &str) -> Result<Column, SourceError> {
 }
 
 /// `priority:0/1/2/3/4` を優先度にし、残りのラベルをタグにする。複数あれば高いほうを採る。
-/// 範囲外（`priority:5` など）は優先度にせずタグのまま残す。
+/// 範囲外（`priority:5` など）と、この版ではまだ付けない値（[`Priority::WRITABLE`] にない
+/// `priority:0`・`priority:4`）は、優先度にせずタグのまま残す。
 fn priority_and_tags(labels: &[Label]) -> (Option<Priority>, Vec<Tag>) {
     let mut priority: Option<Priority> = None;
     let mut tags = Vec::new();
     for label in labels {
-        let Some(found) = Priority::from_github_label(&label.name) else {
+        let Some(found) = Priority::from_github_label(&label.name).filter(|p| p.is_writable())
+        else {
             tags.push(Tag(label.name.clone()));
             continue;
         };
@@ -655,6 +657,36 @@ pub(crate) fn gh_json<T: DeserializeOwned>(
     gh_output_json(output, args)
 }
 
+/// `gh` を使って書き、応答の JSON を読む。断られて反映されないと分かる失敗は [`SourceError::Failed`] 以外で返す。
+pub(crate) fn gh_write_json<T: DeserializeOwned>(
+    runner: &(impl CommandRunner + ?Sized),
+    args: &[&str],
+) -> Result<T, SourceError> {
+    let output = runner.run("gh", args)?;
+    if output.code == Some(0) {
+        return gh_output_json(output, args);
+    }
+    let operation = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    let error = write_failure(&output, &format!("gh {operation}"));
+    // GraphQL の利用制限と権限の不足は、HTTP の番号のない文で来る。
+    let no_status = http_status(&output.stderr).is_none();
+    let limited = output.stderr.to_ascii_lowercase().contains("rate limit");
+    Err(match error {
+        SourceError::Failed(why) if gh_unauthorized(&output) => SourceError::Unauthorized(why),
+        SourceError::Failed(why) if no_status && limited => SourceError::Refused(why),
+        error => error,
+    })
+}
+
+/// `gh` の失敗が、アカウントの問題か（認証切れ、権限の不足）。
+pub(crate) fn gh_unauthorized(output: &crate::CommandOutput) -> bool {
+    output.code == Some(GH_EXIT_AUTH)
+        || output.stderr.contains("HTTP 401")
+        || output.stderr.contains("gh auth login")
+        // GitHub Projects を読むには `read:project` の権限が要る。
+        || output.stderr.contains("required scopes")
+}
+
 /// `gh` の応答を読む。終わりのコードが失敗なら、アカウントの問題かどうかを見分けて失敗にする。
 fn gh_output_json<T: DeserializeOwned>(
     output: crate::CommandOutput,
@@ -664,12 +696,7 @@ fn gh_output_json<T: DeserializeOwned>(
     let operation = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
     if output.code != Some(0) {
         let message = format!("gh {operation}: {}", stderr_excerpt(&output));
-        let unauthorized = output.code == Some(GH_EXIT_AUTH)
-            || output.stderr.contains("HTTP 401")
-            || output.stderr.contains("gh auth login")
-            // GitHub Projects を読むには `read:project` の権限が要る。
-            || output.stderr.contains("required scopes");
-        return Err(if unauthorized {
+        return Err(if gh_unauthorized(&output) {
             SourceError::Unauthorized(message)
         } else {
             SourceError::Failed(message)
@@ -1270,6 +1297,7 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     }
 }
 
+mod idea_materials;
 mod triage;
 
 #[cfg(test)]

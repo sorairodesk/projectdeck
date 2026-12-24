@@ -17,5 +17,8 @@ name = "fake_app_server"
 path = "src/bin/fake_app_server.rs"
 doc = false
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
 [lints]
 workspace = true

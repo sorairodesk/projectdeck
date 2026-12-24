@@ -30,6 +30,28 @@ pub struct SaidGistPage {
     pub has_more: bool,
 }
 
+/// ツールの呼び出し1つ（[`DeckStore::tool_calls`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    /// 呼び出しのある発言の `seq`。
+    pub seq: u32,
+    pub turn_id: Option<TurnId>,
+    pub tool_use_id: String,
+    pub name: String,
+    /// 入力（JSON の文字列）。
+    pub input: String,
+}
+
+/// ツールの結果1つ（[`DeckStore::tool_outputs`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutput {
+    /// 結果のある発言の `seq`。
+    pub seq: u32,
+    pub tool_use_id: String,
+    pub is_error: bool,
+    pub text: String,
+}
+
 /// [`DeckStore::session_moved_at`] がさかのぼる版の数。動きに数えない版（観測の時刻と新しさだけ、
 /// 名前などの設定だけが変わった版、再起動で状態を `unknown` にした版）がこれより続けば、調べたうち
 /// いちばん古い版の時刻にする。そのとき実際に動いた時刻はそれより前かもしれない（動きがない時間は
@@ -215,6 +237,7 @@ impl From<StoreError> for deck_api::ApiError {
             hint: None,
             kind,
             message: error.to_string(),
+            approval_kind: None,
         }
     }
 }
@@ -345,7 +368,8 @@ pub struct OutboxEntry {
 ///
 /// 列の変更は [`DeckStore::write`] の `moves` で、出来事と同じトランザクションで outbox に積む
 /// （transactional outbox）。送る処理は [`BoardSyncStore::outbox`] で待ちを読み、結果を
-/// [`BoardSyncStore::finish_outbox`] か [`BoardSyncStore::retry_outbox`] で書く。
+/// [`BoardSyncStore::finish_outbox`] か [`BoardSyncStore::retry_outbox`] で書く。ラベルだけを送る設定では
+/// [`BoardSyncStore::settle_outbox_label`] で列の待ちを残す。
 pub trait BoardSyncStore {
     fn board_items(&self) -> Result<Vec<BoardItem>, StoreError>;
     /// 足すか、同じ（Project、リポジトリ、番号）の行を書き換える。`rev` は進めない。
@@ -363,6 +387,9 @@ pub trait BoardSyncStore {
         next_at: Timestamp,
         error: &str,
     ) -> Result<bool, StoreError>;
+    /// 待ちの採用のラベルだけを書き終えたものにし、列の待ちは残す。ラベルの失敗で数えた回数と
+    /// `last_error` も消し、列はすぐ送れる。積み直していれば（`seq` が違えば）何もせず `false` を返す。
+    fn settle_outbox_label(&mut self, entry: &OutboxEntry) -> Result<bool, StoreError>;
 }
 
 /// 再送の鍵と、その要求に返した応答（JSON）。
@@ -499,9 +526,21 @@ pub struct QueuedRecord {
     pub queued_at: Timestamp,
 }
 
-/// 送る欄の順番待ち（すぐには渡せなかった発言）。渡したら消す。どの書き込みも出来事を記録せず、
-/// `rev` を進めない。
+/// 順番待ちの発言と、並びを決める値（#773）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueRow {
+    /// 足した順の番号。行が消えても使い回さない。
+    pub seq: i64,
+    /// 利用者の発言と分かっている。前の版が足した行は、bot のものかもしれないので `false`。
+    pub user: bool,
+    pub record: QueuedRecord,
+}
+
+/// 送る欄の順番待ち（すぐには渡せなかった利用者の発言）。渡したら消す。どの書き込みも出来事を記録せず、
+/// `rev` を進めない。bot の発言は [`BotOutboxStore`] に入れる（#773）。
 pub trait SendQueueStore {
+    /// [`Self::queued_messages`] に、並びの番号と、利用者の発言と分かっているかを添えたもの。
+    fn queue_rows(&self, target: &QueueTarget) -> Result<Vec<QueueRow>, StoreError>;
     /// 送り先の発言。足した順（渡す順）。
     fn queued_messages(&self, target: &QueueTarget) -> Result<Vec<QueuedRecord>, StoreError>;
     /// 発言が残っている送り先。いちばん古い発言を足した順。
@@ -511,6 +550,202 @@ pub trait SendQueueStore {
     fn put_queued_message(&mut self, record: &QueuedRecord) -> Result<(), StoreError>;
     /// 消す。なければ `false`。
     fn remove_queued_message(&mut self, id: &QueuedMessageId) -> Result<bool, StoreError>;
+}
+
+/// bot の発言の状態（[`BotOutboxStore`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotMessageState {
+    /// 渡すのを待っている。
+    Waiting,
+    /// 渡す直前に書く。渡し終えたら行を消すので、残っていれば、渡したか分からない。
+    Sending,
+    /// 渡したか分からない。自動では渡さず、記録だけを残す。
+    Unknown,
+}
+
+/// 足す bot の発言。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewBotMessage {
+    pub id: QueuedMessageId,
+    pub target: QueueTarget,
+    /// 対象のリポジトリ。分からないか、リポジトリに属さなければ空。
+    pub repos: Vec<deck_api::RepoRef>,
+    pub text: String,
+    pub queued_at: Timestamp,
+}
+
+/// ためた bot の発言1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotMessage {
+    /// 足した順の番号。
+    pub seq: i64,
+    /// 足した時点で、利用者の発言（[`SendQueueStore`]）に最後に割り当てられていた番号。この番号までの利用者の
+    /// 発言が先に渡る。
+    pub after_seq: i64,
+    pub state: BotMessageState,
+    pub message: NewBotMessage,
+}
+
+/// すぐには渡せなかった bot の発言（#773）。利用者の発言と別の表にして、前の版が渡したか分からない発言を渡し直す
+/// ことも、bot の発言を利用者の発言として渡すこともないようにする。どの書き込みも出来事を記録しない。
+pub trait BotOutboxStore {
+    /// 足した順にすべて。
+    fn bot_messages(&self) -> Result<Vec<BotMessage>, StoreError>;
+    /// 送り先の発言。足した順。
+    fn bot_messages_for(&self, target: &QueueTarget) -> Result<Vec<BotMessage>, StoreError>;
+    /// 順に足す。どれかが書けなければ何も足さない。利用者の発言の番号は、同じトランザクションで読む。
+    fn put_bot_messages(&mut self, messages: &[NewBotMessage]) -> Result<(), StoreError>;
+    /// 状態を書き換える。どれかが書けなければ何も変えない。
+    fn mark_bot_messages(
+        &mut self,
+        ids: &[QueuedMessageId],
+        state: BotMessageState,
+    ) -> Result<(), StoreError>;
+    /// 待っている発言の本文を書き直す。待っていなければ `false`。
+    fn edit_bot_message(&mut self, id: &QueuedMessageId, text: &str) -> Result<bool, StoreError>;
+    /// 消す。
+    fn remove_bot_messages(&mut self, ids: &[QueuedMessageId]) -> Result<(), StoreError>;
+    /// 起動時に、渡している途中で終わったものを「分からない」にし、`before` より前の「分からない」を消す。
+    fn settle_bot_messages(&mut self, before: Timestamp) -> Result<(), StoreError>;
+}
+
+/// Bot 一時停止（#773）の永続表。名前は設計書 v3.2 の表名と同じ。本文は deck-service が決めた JSON で、
+/// 保存は中身を読まない。制御状態（[`BotControlRow`]）は版の比較更新（CAS）で書き、監査・要求・各表の
+/// 行は同じトランザクションで一緒に書く（[`BotControlCommit`]）。どの書き込みも出来事を記録せず、
+/// `rev` を進めない。
+pub trait BotControlStore {
+    /// 制御状態。まだ一度も書いていなければ `None`（deck-service は Running・版0として扱う）。
+    fn bot_control_load(&self) -> Result<Option<BotControlRow>, StoreError>;
+    /// 1つのトランザクションで、制御状態の比較更新・監査・要求・各表の行を書く。新しい制御の版を返す
+    /// （`control` がなければ今の版）。版が合わない・要求IDが記録済みなら [`StoreError::Conflict`] で
+    /// 何も書かない。
+    ///
+    /// [`Self::set_bot_reader_rule`] で決まりを渡してあれば、`min_reader` も同じトランザクションで計算し直す。
+    fn bot_control_commit(&mut self, commit: &BotControlCommit) -> Result<i64, StoreError>;
+    /// Service の起動の記録を1件足し、その番号を返す。番号の採番（最大の次）と追加は1つのトランザクションで、
+    /// 既にある行には書かない。`body` は、決まった番号から本文を作る。
+    fn bot_boot_open(
+        &mut self,
+        at: Timestamp,
+        body: &dyn Fn(u64) -> String,
+    ) -> Result<u64, StoreError>;
+    /// #773 の表を知らない版に開かせてはいけない間かを決める決まりを渡す。渡すまでは `min_reader` を計算し直さない
+    /// （控えと検査の道具は渡さない）。
+    fn set_bot_reader_rule(&mut self, rule: BotReaderRule);
+    /// 読める最も古い版（`min_reader`）を理由ごとに計算し直し、その値を返す。時間がたつとなくなる理由があるので、
+    /// 書き込みがなくても、起動時と定期に呼ぶ。
+    fn refresh_min_reader(&mut self, at: Timestamp) -> Result<u32, StoreError>;
+    /// 表の1行の本文。
+    fn bot_doc(&self, table: BotTable, id: &str) -> Result<Option<String>, StoreError>;
+    /// 表の全行（ID の順）。
+    fn bot_docs(&self, table: BotTable) -> Result<Vec<(String, String)>, StoreError>;
+    /// 監査の本文。新しい順に `limit` 件。
+    fn bot_audit(&self, limit: usize) -> Result<Vec<String>, StoreError>;
+}
+
+/// [`BotControlStore`] の制御状態の行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotControlRow {
+    pub revision: i64,
+    pub body: String,
+}
+
+/// [`BotReaderRule`] が見る、書き込みを当てたあとの行。
+#[derive(Debug, Clone, Default)]
+pub struct BotReaderRows {
+    /// 制御状態の本文。
+    pub control: Option<String>,
+    /// [`BotTable::Issuance`] の本文。
+    pub issuance: Vec<String>,
+    /// [`BotTable::TestIdeas`] の本文。
+    pub test_ideas: Vec<String>,
+}
+
+/// 真なら、この版の表を知らない版に保存先を開かせない。保存は本文を読まないので、決まりは deck-service が持つ。
+pub type BotReaderRule = fn(&BotReaderRows, Timestamp) -> bool;
+
+/// [`BotControlStore`] の表。`Requests` は足すだけ（同じ ID の2回目は Conflict）、
+/// `ServiceBoots` は [`BotControlStore::bot_boot_open`] と [`BootRewrite`] だけで書き、ほかは置き換える。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BotTable {
+    /// `bot_external_issuance`：外部発行台帳。
+    Issuance,
+    /// `bot_control_grants`：追加権限。
+    Grants,
+    /// `bot_control_approvals`：操作ごとの別承認。
+    Approvals,
+    /// `bot_control_read_delegations`：Duet 向けの状態閲覧の委任。
+    ReadDelegations,
+    /// `bot_service_boots`：Service の起動世代。
+    ServiceBoots,
+    /// `bot_control_requests`：受理した要求IDと結果。
+    Requests,
+    /// `bot_session_origins`：セッションの起動元（bot が起こしたか、利用者の手動か）。
+    SessionOrigins,
+    /// `bot_test_ideas`：足すとよいテストの案（鍵は判断待ちの ID）。
+    TestIdeas,
+}
+
+impl BotTable {
+    pub const ALL: [BotTable; 8] = [
+        BotTable::Issuance,
+        BotTable::Grants,
+        BotTable::Approvals,
+        BotTable::ReadDelegations,
+        BotTable::ServiceBoots,
+        BotTable::Requests,
+        BotTable::SessionOrigins,
+        BotTable::TestIdeas,
+    ];
+
+    /// SQLite の表の名前。
+    pub fn table_name(self) -> &'static str {
+        match self {
+            BotTable::Issuance => "bot_external_issuance",
+            BotTable::Grants => "bot_control_grants",
+            BotTable::Approvals => "bot_control_approvals",
+            BotTable::ReadDelegations => "bot_control_read_delegations",
+            BotTable::ServiceBoots => "bot_service_boots",
+            BotTable::Requests => "bot_control_requests",
+            BotTable::SessionOrigins => "bot_session_origins",
+            BotTable::TestIdeas => "bot_test_ideas",
+        }
+    }
+}
+
+/// [`BotControlStore::bot_control_commit`] で一緒に書くもの。
+#[derive(Debug, Clone)]
+pub struct BotControlCommit {
+    pub at: Timestamp,
+    /// 制御状態を書くとき、いまの版（まだ書いていなければ 0）。
+    pub expected_revision: i64,
+    /// 新しい制御状態の本文。`None` なら制御状態は触らない。
+    pub control: Option<String>,
+    /// 監査の本文。足した順に書く。
+    pub audit: Vec<String>,
+    /// 置き換える（`Requests` は足すだけ）行：（表、ID、本文）。
+    pub docs: Vec<(BotTable, String, String)>,
+    /// 消す行：（表、ID）。なければ何もしない。`docs` のあとに消す。
+    pub remove: Vec<(BotTable, String)>,
+    /// 起動の記録の書き直し。`docs` では書けない。
+    pub boots: Vec<BootRewrite>,
+}
+
+/// 起動の記録（[`BotTable::ServiceBoots`]）の書き直し。読んだときの本文のままのときだけ書く。本文には起動ごとの乱数が
+/// 入っているので、番号が同じ別の起動の記録や、ほかの Service が書き直した記録には書かない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootRewrite {
+    pub boot: u64,
+    /// 読んだときの本文。
+    pub seen: String,
+    pub body: String,
+    /// 自分より新しい起動の記録があれば断る（実行を起こすことの記録）。
+    pub newest_only: bool,
+}
+
+/// 起動の記録の ID。
+pub fn boot_id(boot: u64) -> String {
+    format!("{boot:012}")
 }
 
 /// 作業セッションの起動に使った AI の構成（[`deck_api::AgentConfigUse`]）の記録。画面に出る一覧
@@ -564,6 +799,95 @@ pub trait AttentionLimitStore {
     ) -> Result<(), StoreError>;
 }
 
+/// 設定 API が成功したときに残す応答の控え（`attention_settings_idempotency`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsIdempotency {
+    /// 認証済みの主体。
+    pub principal: String,
+    /// HTTP の route と method（例: `PUT attention_pressure_policy`）。
+    pub route: String,
+    pub project: deck_api::ProjectId,
+    pub key: IdempotencyKey,
+    /// 正規化した本文（省略と null を区別し、既定補完の前）と、PUT の `If-Match` から作る指紋。
+    pub fingerprint: String,
+    pub status: u16,
+    /// 再送で返すヘッダー（JSON のオブジェクト）。
+    pub headers: String,
+    pub body: String,
+}
+
+/// 保存済みの応答の控え。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSettingsResponse {
+    pub fingerprint: String,
+    pub status: u16,
+    pub headers: String,
+    pub body: String,
+}
+
+/// 新ポリシーの監査の1行（`attention_pressure_audit`）。主体・世代・理由と必要な値だけで、本文は複製しない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PressureAudit {
+    pub at: Timestamp,
+    pub project: deck_api::ProjectId,
+    pub operation: String,
+    pub principal: String,
+    pub generation: u64,
+    pub detail: String,
+}
+
+/// 新ポリシーの1回の確定。ここに入れたものは同じトランザクションで保存し、途中で失敗したら全部戻す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PressureCommit {
+    pub project: deck_api::ProjectId,
+    pub record: deck_api::PressureRecord,
+    /// 旧設定（`project_attention_limits`）の変更。`None` は触らない、`Some(None)` は行を消す。
+    /// 旧設定の正本はこの1つの表で、複製しない。
+    pub legacy: Option<Option<(u32, Option<u32>)>>,
+    pub idempotency: Option<SettingsIdempotency>,
+    /// 前の版が再送の検索に使う、従来の `idempotency` 表に残す行。同じ鍵の行がもうあれば、上書きせず、
+    /// 失敗にもしない（前の版では、その鍵の再送は別の要求として断られる）。
+    pub older_version_reply: Option<IdempotentResponse>,
+    pub audit: Vec<PressureAudit>,
+    pub at: Timestamp,
+    /// 呼ぶ側が読んだ時点の基準。あれば、同じトランザクションの中で今の保存状態と照合し、食い違えば
+    /// [`StoreError::Conflict`] で何も書かない（読んだあとに設定・旧上限が変わった更新を拒む）。
+    pub expect: Option<PressureBase>,
+}
+
+/// 新ポリシーの更新が前提にした保存状態（トランザクション内の照合用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PressureBase {
+    /// 設定世代（行がなければ 0）。
+    pub generation: u64,
+    /// 実効旧上限（`project_attention_limits` の行があれば `max(1, hold_limit)`、なければ既定 10）。
+    pub effective_hold_limit: u32,
+}
+
+/// 企画ごとの新ポリシー（注意予算と生成側の背圧、#272）。画面に出る一覧（`StateSnapshot`）には入らないので、
+/// `rev` を進めない。行のない企画は [`deck_api::PressureRecord::default`]（世代0の未設定 observe）。
+pub trait AttentionPressureStore {
+    fn pressure_record(
+        &self,
+        project: &deck_api::ProjectId,
+    ) -> Result<Option<deck_api::PressureRecord>, StoreError>;
+    /// 設定 API の成功済みの応答の控え。検索キーは主体・route・企画・`idempotency_key`。
+    fn settings_idempotency(
+        &self,
+        principal: &str,
+        route: &str,
+        project: &deck_api::ProjectId,
+        key: &IdempotencyKey,
+    ) -> Result<Option<StoredSettingsResponse>, StoreError>;
+    /// 新ポリシー・旧設定の変更・応答の控え・監査を、1つのトランザクションで確定する。
+    fn commit_pressure(&mut self, commit: PressureCommit) -> Result<(), StoreError>;
+    /// 企画の監査（時刻順）。
+    fn pressure_audit(
+        &self,
+        project: &deck_api::ProjectId,
+    ) -> Result<Vec<PressureAudit>, StoreError>;
+}
+
 /// 1つのトランザクションで書くもの（[`DeckStore::write`]）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StoreWrite {
@@ -574,6 +898,11 @@ pub struct StoreWrite {
     pub moves: Vec<BoardMove>,
     /// 再送の鍵を持つ要求なら、鍵と応答。
     pub response: Option<IdempotentResponse>,
+    /// 判断の説明パック（#246）の厳格範囲の閉鎖のタグ。サーバー側の発行元だけが付ける。区分外の
+    /// 閉鎖には付けない（付いていれば除外して警告し、閉鎖は続ける）。
+    pub attention_closures: Vec<crate::AttentionClosureTag>,
+    /// 判断の説明パックの新規 Open の登録（`dot_ask` の新規質問だけ）。
+    pub attention_enrollments: Vec<crate::AttentionEnrollment>,
 }
 
 /// Track の出所の記録1つ（[`DeckStore::write_with_records`]、#319）。
@@ -617,9 +946,13 @@ pub trait DeckStore:
     + UiPickStore
     + TraceStore
     + SendQueueStore
+    + BotOutboxStore
     + AgentConfigStore
     + HarnessStore
     + AttentionLimitStore
+    + BotControlStore
+    + AttentionPressureStore
+    + crate::DecisionExplanationStore
     + Send
 {
     /// 出来事を順に当てはめて記録し、同じトランザクションで列の変更を outbox に積み、再送の鍵と
@@ -636,11 +969,16 @@ pub trait DeckStore:
     fn write(&mut self, at: Timestamp, write: StoreWrite) -> Result<Rev, StoreError>;
     /// [`DeckStore::write`] と同じトランザクションで、Track の出所の記録（[`TrackRecord`]）も書く。
     /// どちらかが失敗したら何も記録しない。
+    ///
+    /// `decision_pack` は、厳格範囲（明示有効化した区分に登録された通常の Open）の人の回答・見送りだけが
+    /// `Some`（#246）。閉鎖・パック・応答の対応・原因を同じトランザクションで確定する。`Some` の不正な
+    /// 添付と、対応しない保存先での正式確定は拒否する。
     fn write_with_records(
         &mut self,
         at: Timestamp,
         write: StoreWrite,
         records: &[TrackRecord],
+        decision_pack: Option<crate::DecisionPackCommit>,
     ) -> Result<Rev, StoreError>;
     /// Track の出所（#319）。作った人の記録がなければ [`TrackActor::Imported`]（GitHub から取り込んだ
     /// Track と、記録を残す前の版で作った Track）。Track があるかは見ない（呼ぶ側が確かめる）。
@@ -687,11 +1025,26 @@ pub trait DeckStore:
         session: &SessionId,
         query: &MessagePageQuery,
     ) -> Result<SaidGistPage, StoreError>;
-    /// `sessions` のそれぞれの、最新の発言の `seq`。発言のないセッションは入れない。
-    fn latest_message_seqs(
+    /// セッションの本体（サブエージェントの中を除く）が呼んだツールのうち、名前が `names` のもの。発言の
+    /// 順。`after` があれば、その `seq` より後の発言だけを見る。
+    fn tool_calls(
+        &self,
+        session: &SessionId,
+        names: &[&str],
+        after: Option<u32>,
+    ) -> Result<Vec<ToolCall>, StoreError>;
+    /// 呼び出し `calls`（`tool_use_id`）の結果。発言の順。`after` は [`DeckStore::tool_calls`] と同じ。
+    fn tool_outputs(
+        &self,
+        session: &SessionId,
+        calls: &[String],
+        after: Option<u32>,
+    ) -> Result<Vec<ToolOutput>, StoreError>;
+    /// `sessions` のそれぞれの、最新の発言の `seq` と時刻。発言のないセッションは入れない。
+    fn latest_messages(
         &self,
         sessions: &[SessionId],
-    ) -> Result<HashMap<SessionId, u32>, StoreError>;
+    ) -> Result<HashMap<SessionId, (u32, Timestamp)>, StoreError>;
     /// `[since, until)` の間に終わったターンを、終わった時刻と組にして古い順に読む。費用の台帳（#229）
     /// が使う。ターンの記録は消さないので、昔の期間も同じ答えになる。
     fn finished_turns(
@@ -747,6 +1100,7 @@ pub trait DeckStore:
                 events,
                 moves: Vec::new(),
                 response: Some(IdempotentResponse { key, response }),
+                ..StoreWrite::default()
             },
         )
     }

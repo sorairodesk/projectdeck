@@ -1,8 +1,10 @@
 //! Track の前後のつながり（依存）と、前の Track が終わったら作業のセッションを自動で始める処理。
 //!
 //! - Track は前の Track（[`Track::after`]）を持つ。前の Track が終わるまで、カードは「待ち」を出す。
-//! - 終わったとは、選んだ PR（[`linked_pr`]）が merge されたこと。PR のない Track は Done の列に
-//!   あること。しまった Track と見つからない Track は待たない。
+//! - 終わったとは、Track が Done の列にあるか、選んだ PR（[`linked_pr`]）が merge されたこと。Done に動かした
+//!   のが利用者でも Deck でも同じ（#808）。しまった Track と見つからない Track は待たない。
+//! - 手で Done から戻した Track は、PR が merge 済みでも、また Done に入るまで待つ。もう始めた後ろの作業は
+//!   止めない（[`before_done`]）。
 //! - [`Track::auto_start`] がある Track は、前の Track がすべて終わったら、Track の Issue の worktree で
 //!   作業のセッションを1回だけ始める。Deck がもう同じ Track のセッションを持っていれば、新しく始めず、
 //!   そのセッションに指示を送る。結果は [`AutoStarted`] に残し、もう一度は始めない。
@@ -19,8 +21,12 @@ use deck_agent::AgentRuntime;
 use deck_api::*;
 use deck_store::{StoreError, StoredState};
 
-use super::tracks::{linked_pr, stored_track};
+use super::bot_control::gate::BotTarget;
+use super::bot_send::BotSent;
+use super::start_queue::{START_AT_ONCE, is_put_off};
+use super::tracks::{kept_open, linked_pr, stored_track};
 use super::{Chosen, Service, held_sessions, invalid, is_ended, lane_lock, lock};
+use crate::devices::placement::AskedBy;
 
 /// 前の Track の数の上限。
 const MAX_AFTER: usize = 20;
@@ -101,21 +107,21 @@ pub(super) fn reaches(state: &StoredState, from: &TrackId, target: &TrackId) -> 
     false
 }
 
-/// Track が終わったか。選んだ PR が merge されていれば終わり。PR の状態を知らなければ Done の列で決める。
+/// Track が終わったか。Done の列にあるか、選んだ PR が merge されていれば終わり。
 pub(super) fn is_done(track: &Track, works: &[WorkSummary]) -> bool {
-    match linked_pr(track, works) {
-        Some(pr) => pr.state == PrState::Merged,
-        None => track.column == Column::Done,
-    }
+    track.column == Column::Done
+        || linked_pr(track, works).is_some_and(|pr| pr.state == PrState::Merged)
 }
 
 /// `track` から見て、前の Track `before` が終わったか。同じ区画を持つ前の Track は、区画を手放した
 /// とき（Done の列に入るかしまったとき）に終わる。契約 PR のように途中で PR を merge しても、区画を
-/// 持っているあいだは終わっていない（#50）。ほかの前の Track は [`is_done`]。
+/// 持っているあいだは終わっていない（#50）。ほかの前の Track は [`is_done`]。ただし利用者が手で Done から
+/// 戻したものは、また Done に入るまで終わりにしない。後ろの作業を始めるかだけに使い、もう始めた作業の
+/// PR の順番（`merge_queue/rules.rs`）は変えない（#808）。
 fn before_done(before: &Track, track: &Track, works: &[WorkSummary]) -> bool {
     match before.lanes.iter().any(|lane| track.lanes.contains(lane)) {
         true => lane_lock::frees(before, track),
-        false => is_done(before, works),
+        false => is_done(before, works) && !kept_open(before),
     }
 }
 
@@ -347,12 +353,22 @@ fn plan(track: &Track, state: &StoredState) -> Option<Plan> {
 impl Service {
     /// 前の Track がすべて終わった Track の作業のセッションを、自動で始める。定期の処理から呼ぶ。
     pub fn start_ready_tracks(&self) -> Result<(), StoreError> {
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         // ドレインの間は始めない（切り替えたあとの版が始める）。
         if self.draining() {
             return Ok(());
         }
         let mut runtime = lock(&self.runtime);
+        // `runtime` を待つ間に停止していれば、始める前の判断待ち（ハーネスを読めないなど）も出さない（#773）。
+        if !self.bot_running() {
+            return Ok(());
+        }
         let state = lock(&self.inner).store.state()?;
+        // 作業の終わった会話のプロセスを止めて、メモリを空けてから始める（#807）。
+        self.park_finished_sessions(runtime.as_mut(), &state);
         // 判断待ちが多い企画は、始めずに待つ（下回ったら次の回に始める）。
         let held = super::todo_notice::attention_held(&state);
         // ハーネスを読めない判断待ちのうち、もう当てはまらないものを閉じる（#296）。
@@ -363,7 +379,11 @@ impl Service {
         if let Err(error) = self.settle_account_asks(&state) {
             eprintln!("deck-service: アカウントを使えない判断待ちを見直せない: {error}");
         }
+        let mut started = 0;
         for track in ready_to_start(&state) {
+            if started >= START_AT_ONCE || self.draining() {
+                break;
+            }
             if held.contains_key(&track.project) {
                 continue;
             }
@@ -372,10 +392,12 @@ impl Service {
             };
             // 始めないまま待つ（ハーネスを読めない）ときは結果を残さず、次の回にもう一度見る。
             if let Some(outcome) = self.auto_start(runtime.as_mut(), &state, track, plan)? {
+                started += usize::from(outcome.session.is_some());
                 self.record_auto_start(&track.id, outcome)?;
             }
         }
-        Ok(())
+        // 続けて、ホストの空きを待っている作業（#807）。
+        self.start_waiting_tracks(runtime.as_mut(), started)
     }
 
     /// `runtime` のロックを持ったまま呼ぶ。企画が選んだハーネスを読めないときは始めず、判断待ちを出して
@@ -403,13 +425,19 @@ impl Service {
             }
             Err(unreadable) => return self.hold_for_harness(&track.project, &unreadable),
         };
-        let outcome = self.start_track_work(runtime, state, track, work, issue, harness_start);
+        let started = self.start_track_work(runtime, state, track, work, issue, harness_start);
+        let Some(outcome) = started else {
+            return Ok(None);
+        };
         // 予算の決まりで止めたときは、結果を残さずに待つ（答えか期間の切り替わりのあと、次の回に始める。#223）。
         if outcome.error.as_deref().is_some_and(|error| {
             super::budget_policy::is_budget_refusal(error)
                 || super::claude_account::is_account_refusal(error)
+                || super::devices::is_busy_refusal(error)
+                || super::devices::is_unreachable_refusal(error)
         }) {
-            // 企画のアカウントを使えないときも同じく待つ（直ったら次の回に始める。#646）。
+            // 企画のアカウントを使えないとき（#646）と、ホストが混んでいるか端末につながらないとき（#807）も
+            // 同じく待つ。
             return Ok(None);
         }
         // 起動のときに読み直したハーネスが、読んだあとに読めなくなっていたら、同じく待つ。
@@ -437,7 +465,8 @@ impl Service {
         Ok(None)
     }
 
-    /// 自動で始める作業のセッションを始める（もう持っていれば、そこへ送る）。
+    /// 自動で始める作業のセッションを始める（もう持っていれば、そこへ送る）。bot の停止か保護で始めなかったら
+    /// `None`。
     fn start_track_work(
         &self,
         runtime: &mut dyn AgentRuntime,
@@ -446,13 +475,20 @@ impl Service {
         work: WorkRef,
         issue: GitHubItem,
         harness_start: Option<String>,
-    ) -> AutoStarted {
+    ) -> Option<AutoStarted> {
         let at = self.clock.now();
-        let failed = |error: String| AutoStarted {
-            at,
-            session: None,
-            error: Some(error),
+        let failed = |error: String| {
+            Some(AutoStarted {
+                at,
+                session: None,
+                error: Some(error),
+            })
         };
+        // 保護中のリポジトリの Track は始めず、解けたあとの回に見直す（#773）。
+        let target = BotTarget::repo(&work.repo);
+        if !self.bot.gate.allows(&target) {
+            return None;
+        }
         let prompt = start_prompt(track, state, &issue, harness_start);
         // Deck がもう持っている、この Track の作業のセッションがあれば、そこへ送る。
         let bound: HashSet<&SessionId> = state
@@ -473,43 +509,57 @@ impl Service {
                 && !is_ended(s.state)
         });
         if let Some(session) = running {
-            if let Err(error) = self.ensure_not_restoring(&session.id) {
-                return failed(error.message);
-            }
-            return match runtime.send(&session.id, &prompt) {
-                Ok(_) => {
+            return match self.bot_send_to_session(
+                runtime,
+                &session.id,
+                &prompt,
+                std::slice::from_ref(&work.repo),
+            ) {
+                Ok(BotSent::Sent(_) | BotSent::Queued(_)) => {
                     self.assign_project_dot(&session.id, &track.project);
                     self.remember_decided(&session.id, &prompt, state, &work);
-                    self.pump_locked(runtime);
-                    AutoStarted {
+                    Some(AutoStarted {
                         at,
                         session: Some(session.id.clone()),
                         error: None,
-                    }
+                    })
                 }
-                Err(error) => failed(format!("セッションに送れない: {error}")),
+                // bot の停止中か、リポジトリの保護中。始めていないので、解けたあとの回に見直す。
+                Ok(BotSent::Held) => None,
+                // 届いていれば2回になるので、始め直さずに見てもらう。
+                Ok(BotSent::Unconfirmed) => failed(
+                    "作業のセッションに頼んだが、届いたか分からない。会話を見て確かめる".into(),
+                ),
+                Err(error) => failed(format!("セッションに送れない: {}", error.message)),
             };
         }
         let targets = vec![
             BindingTarget::Work(work.clone()),
             BindingTarget::Track(track.id.clone()),
         ];
-        match self.start_new(
+        let origin = self.project_dot_origin(&track.project);
+        match self.start_new_on(
             runtime,
             SessionRole::Work,
             targets,
             Some(prompt.clone()),
             Chosen::default(),
+            super::sessions::StartOptions {
+                asked: AskedBy::Bot(None),
+                bot_origin: origin.as_ref(),
+            },
         ) {
             Ok(response) => {
                 self.assign_project_dot(&response.session.id, &track.project);
                 self.remember_decided(&response.session.id, &prompt, state, &work);
-                AutoStarted {
+                Some(AutoStarted {
                     at,
                     session: Some(response.session.id),
                     error: None,
-                }
+                })
             }
+            // 始めようとしている間に止まったか、保護されたか、版の切り替えの準備に入った。
+            Err(error) if is_put_off(&error.message) || !self.bot.gate.allows(&target) => None,
             Err(error) => failed(error.message),
         }
     }
@@ -537,6 +587,51 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `runtime` を待つ間に停止した回は、判断待ちを閉じも開きもせず、再開したあとの回に残す（#773）。
+    #[test]
+    fn a_round_that_waited_through_a_pause_leaves_the_asks_alone() {
+        use super::super::harness::Unreadable;
+        let h = super::super::board_sync::tests::harness();
+        let service = &h.service;
+        let project = ProjectId("deck".into());
+        let unreadable = |name: &str| Unreadable {
+            pick: HarnessRef {
+                repo: "skills".into(),
+                name: name.into(),
+            },
+            reason: "読めない".into(),
+        };
+        let open = || {
+            let asks = lock(&service.inner).store.state().unwrap().open_attention;
+            asks.into_iter().map(|a| a.id.0).collect::<Vec<_>>()
+        };
+        // 企画はもうこのハーネスを選んでいないので、次の回に閉じる判断待ち。
+        service
+            .ask_harness_unreadable(&project, &unreadable("loop"))
+            .unwrap();
+        let before = open();
+        assert_eq!(before.len(), 1);
+        let held = lock(&service.runtime);
+        std::thread::scope(|scope| {
+            let round = scope.spawn(|| service.start_ready_tracks().unwrap());
+            // 入口の確かめを過ぎて、ロックを待つまで置く。先に停止しても、何もしないことは同じ。
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            service.bot_test_pause_now();
+            drop(held);
+            round.join().unwrap();
+        });
+        assert_eq!(open(), before);
+        service
+            .ask_harness_unreadable(&project, &unreadable("other"))
+            .unwrap();
+        assert_eq!(open(), before, "停止中は新しく聞かない");
+
+        service.bot_drive().unwrap();
+        service.bot_test_command(BotOperation::Resume);
+        service.start_ready_tracks().unwrap();
+        assert!(open().is_empty(), "再開した回に閉じる");
+    }
 
     fn at() -> Timestamp {
         Timestamp::from_unix_secs(1_796_117_400).unwrap()
@@ -677,11 +772,17 @@ mod tests {
     }
 
     #[test]
-    fn a_track_is_done_when_its_pr_is_merged_or_it_is_in_done_without_a_pr() {
+    fn a_track_is_done_when_its_pr_is_merged_or_it_is_in_done() {
         let with_pr = track("a", 1, Some(10));
         assert!(!is_done(&with_pr, &[work(1, Some((10, PrState::Open)))]));
         assert!(!is_done(&with_pr, &[work(1, Some((10, PrState::Closed)))]));
         assert!(is_done(&with_pr, &[work(1, Some((10, PrState::Merged)))]));
+        // Done の列にあれば、つないだ PR の状態によらず終わり（#808）。
+        let mut in_done = with_pr;
+        in_done.column = Column::Done;
+        for pr in [PrState::Open, PrState::Draft, PrState::Closed] {
+            assert!(is_done(&in_done, &[work(1, Some((10, pr)))]), "{pr:?}");
+        }
 
         let mut no_pr = track("b", 2, None);
         assert!(!is_done(&no_pr, &[]));
@@ -728,6 +829,35 @@ mod tests {
             error: None,
         });
         assert!(ids(&state(vec![a, b, started], vec![merged(1), merged(2)])).is_empty());
+    }
+
+    /// 手で Done から戻した前の Track は、PR が merge 済みでも、また Done に入るまで終わりにしない（#808）。
+    #[test]
+    fn a_track_taken_out_of_done_by_hand_is_waited_for_again() {
+        let mut a = track("a", 1, Some(10));
+        a.column = Column::Done;
+        let mut b = track("b", 2, None);
+        b.after = vec![a.id.clone()];
+        b.auto_start = Some(AutoStart {
+            prompt: None,
+            started: None,
+        });
+        let merged = || vec![work(1, Some((10, PrState::Merged)))];
+        let ready = |a: &Track| ready_to_start(&state(vec![a.clone(), b.clone()], merged())).len();
+        assert_eq!(ready(&a), 1);
+
+        let before = a.column;
+        a.column = Column::InProgress;
+        super::super::tracks::mark_manual_move(before, &mut a);
+        assert_eq!(ready(&a), 0);
+        let s = state(vec![a.clone(), b.clone()], merged());
+        let order = card_order(&b, &s, &lane_lock::holders(&s)).unwrap();
+        assert!(!order.after[0].done);
+
+        let before = a.column;
+        a.column = Column::Done;
+        super::super::tracks::mark_manual_move(before, &mut a);
+        assert_eq!(ready(&a), 1);
     }
 
     #[test]

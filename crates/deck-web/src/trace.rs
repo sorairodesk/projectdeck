@@ -4,7 +4,7 @@
 //! 呼び出しは呼んだツールの下）を組み、長さをターンの中の横棒の位置と幅で出す。Agent の画面では、
 //! 遅い・失敗した・止まったままの呼び出しを長い順に並べる。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use deck_api::{
     ProjectId, SessionId, SpanKind, SpanQuery, SpanStatus, SpanTokens, Timestamp, TraceSpan,
@@ -13,6 +13,7 @@ use deck_api::{
 
 use crate::cards::clock;
 use crate::route;
+use crate::sort::SmallSort;
 
 /// 木の深さの上限。これより深い呼び出しは、この深さで字下げをやめる（表示が横に流れないように）。
 const MAX_DEPTH: usize = 6;
@@ -58,9 +59,51 @@ pub struct TurnView {
     pub rows: Vec<TraceRow>,
 }
 
+/// LLM の呼び出しの金額の目安（[`deck_api::TraceList::llm_cost_micro_usd`]）。前の版のサービスでは `None`。
+pub type LlmCosts = BTreeMap<String, i64>;
+
+/// 金額の目安の合計（#98）。分からない金額は足さず、数だけ覚える。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CostSum {
+    micro_usd: i64,
+    known: usize,
+    unknown: usize,
+}
+
+impl CostSum {
+    /// LLM の呼び出し1つを足す。`cost` が `None` なら、金額の分からない呼び出し。
+    pub fn add(&mut self, cost: Option<i64>) {
+        match cost {
+            Some(cost) => {
+                self.micro_usd = self.micro_usd.saturating_add(cost);
+                self.known += 1;
+            }
+            None => self.unknown += 1,
+        }
+    }
+
+    /// 「約$0.12」「約$0.12（一部不明）」「金額は不明」。呼び出しがなければ `None`。
+    pub fn text(&self) -> Option<String> {
+        let sum = || format!("約{}", crate::claude_usage::usd(self.micro_usd));
+        match (self.known, self.unknown) {
+            (0, 0) => None,
+            (0, _) => Some("金額は不明".into()),
+            (_, 0) => Some(sum()),
+            _ => Some(format!("{}（一部不明）", sum())),
+        }
+    }
+}
+
 /// スパンを、新しいターンが上になるように、ターンごとの木にする。`now_ms` は終わっていない呼び出しの
-/// 今までの長さを測るための今の時刻（UNIX 時刻のミリ秒）。
-pub fn turns(spans: &[TraceSpan], now_ms: i64, now: Timestamp, offset: i64) -> Vec<TurnView> {
+/// 今までの長さを測るための今の時刻（UNIX 時刻のミリ秒）。`costs` があれば、ターンの中の LLM の呼び出し
+/// （サブエージェントの分を含む）の金額の合計を見出しに出す。
+pub fn turns(
+    spans: &[TraceSpan],
+    costs: Option<&LlmCosts>,
+    now_ms: i64,
+    now: Timestamp,
+    offset: i64,
+) -> Vec<TurnView> {
     let ids: HashSet<&str> = spans.iter().map(|s| s.span_id.as_str()).collect();
     let mut children: HashMap<&str, Vec<&TraceSpan>> = HashMap::new();
     let mut roots = Vec::new();
@@ -73,19 +116,20 @@ pub fn turns(spans: &[TraceSpan], now_ms: i64, now: Timestamp, offset: i64) -> V
         }
     }
     for list in children.values_mut() {
-        list.sort_by_key(|s| s.started_ms);
+        list.small_sort_by_key(|s| s.started_ms);
     }
-    roots.sort_by_key(|s| s.started_ms);
+    roots.small_sort_by_key(|s| s.started_ms);
     roots
         .into_iter()
         .rev()
-        .map(|root| turn_view(root, &children, now_ms, now, offset))
+        .map(|root| turn_view(root, &children, costs, now_ms, now, offset))
         .collect()
 }
 
 fn turn_view(
     root: &TraceSpan,
     children: &HashMap<&str, Vec<&TraceSpan>>,
+    costs: Option<&LlmCosts>,
     now_ms: i64,
     now: Timestamp,
     offset: i64,
@@ -103,6 +147,12 @@ fn turn_view(
             for child in list.iter().rev() {
                 stack.push((child, depth + 1));
             }
+        }
+    }
+    let mut cost = CostSum::default();
+    if let Some(costs) = costs {
+        for (span, _) in ordered.iter().filter(|(s, _)| s.kind == SpanKind::Llm) {
+            cost.add(costs.get(&span.span_id).copied());
         }
     }
     let start = root.started_ms;
@@ -159,6 +209,10 @@ fn turn_view(
     if let Some(tokens) = &root.tokens {
         title.push('・');
         title.push_str(&tokens_text(tokens));
+    }
+    if let Some(cost) = cost.text() {
+        title.push('・');
+        title.push_str(&cost);
     }
     TurnView {
         key: root.span_id.clone(),
@@ -481,7 +535,7 @@ mod tests {
             span("llm:b", Some("turn-1"), SpanKind::Llm, 8_000, Some(2_000)),
             span("turn-2", None, SpanKind::Turn, 20_000, Some(1_000)),
         ];
-        let shown = turns(&spans, T0 + 60_000, now(), 0);
+        let shown = turns(&spans, None, T0 + 60_000, now(), 0);
         assert_eq!(
             shown.iter().map(|t| t.key.as_str()).collect::<Vec<_>>(),
             ["turn-2", "turn-1"]
@@ -522,7 +576,7 @@ mod tests {
             failed,
             span("tool", Some("turn"), SpanKind::Tool, 2_000, None),
         ];
-        let shown = turns(&spans, T0 + 10_000, now(), 0);
+        let shown = turns(&spans, None, T0 + 10_000, now(), 0);
         let rows = &shown[0].rows;
         assert_eq!(rows[0].status, "実行中");
         assert_eq!(rows[0].duration, "10.0秒");
@@ -549,10 +603,10 @@ mod tests {
             ),
             span("self", Some("self"), SpanKind::Llm, 5_000, Some(1_000)),
         ];
-        let shown = turns(&spans, T0 + 10_000, now(), 0);
+        let shown = turns(&spans, None, T0 + 10_000, now(), 0);
         assert_eq!(shown.len(), 2);
         assert!(shown[1].title.contains("のツール（ターンの外）"));
-        assert!(turns(&[], T0, now(), 0).is_empty());
+        assert!(turns(&[], None, T0, now(), 0).is_empty());
     }
 
     #[test]
@@ -694,9 +748,52 @@ mod tests {
             ttft_ms: Some(800),
             ..SpanDetail::default()
         });
-        let turns = turns(&[turn, llm], T0 + 10_000, now(), 0);
+        let turns = turns(&[turn, llm], None, T0 + 10_000, now(), 0);
         let rows = &turns[0].rows;
         assert!(rows[0].more.is_empty());
         assert_eq!(rows[1].more, ["最初の応答まで 800ms"]);
+    }
+
+    #[test]
+    fn a_turn_adds_up_the_costs_of_its_calls_and_subagents() {
+        let spans = vec![
+            span("turn-1", None, SpanKind::Turn, 0, Some(9_000)),
+            span("llm:a", Some("turn-1"), SpanKind::Llm, 0, Some(1_000)),
+            span("tool", Some("turn-1"), SpanKind::Tool, 1_000, Some(5_000)),
+            span("llm:sub", Some("tool"), SpanKind::Llm, 2_000, Some(1_000)),
+            // 次のターンは、金額の分かる呼び出しと分からない呼び出しが混ざる。
+            span("turn-2", None, SpanKind::Turn, 10_000, Some(9_000)),
+            span("llm:b", Some("turn-2"), SpanKind::Llm, 10_000, Some(1_000)),
+            span("llm:c", Some("turn-2"), SpanKind::Llm, 12_000, Some(1_000)),
+            // 金額の分からない呼び出しだけのターンと、呼び出しのないターン。
+            span("turn-3", None, SpanKind::Turn, 20_000, Some(9_000)),
+            span("llm:d", Some("turn-3"), SpanKind::Llm, 20_000, Some(1_000)),
+            span("turn-4", None, SpanKind::Turn, 30_000, Some(9_000)),
+        ];
+        let costs = LlmCosts::from([
+            ("llm:a".into(), 1_000_000),
+            ("llm:sub".into(), 250_000),
+            ("llm:b".into(), 30_000),
+        ]);
+        let titles = |costs| -> Vec<String> {
+            turns(&spans, costs, T0 + 60_000, now(), 0)
+                .into_iter()
+                .rev()
+                .map(|turn| turn.title)
+                .collect()
+        };
+        let shown = titles(Some(&costs));
+        assert!(shown[0].ends_with("・済・約$1.25"), "{}", shown[0]);
+        assert!(
+            shown[1].ends_with("・済・約$0.03（一部不明）"),
+            "{}",
+            shown[1]
+        );
+        assert!(shown[2].ends_with("・済・金額は不明"), "{}", shown[2]);
+        assert!(shown[3].ends_with("・済"), "{}", shown[3]);
+        // 金額の欄のない前の版の応答では、金額について何も書かない。
+        for title in titles(None) {
+            assert!(title.ends_with("・済"), "{title}");
+        }
     }
 }

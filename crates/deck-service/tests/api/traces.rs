@@ -69,6 +69,36 @@ async fn spans_from_the_agent_are_kept_and_listed_per_session_and_longest_first(
     assert_eq!(kept.spans.len(), 3);
 }
 
+/// LLM の呼び出しの金額の目安は、セッションの記録だけに、単価の分かるものだけ付く（#98）。
+#[tokio::test]
+async fn session_traces_carry_cost_estimates_for_known_models_only() {
+    let h = harness();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    let turn = span(&id, "turn-1", SpanKind::Turn, 0);
+    let mut known = span(&id, "llm:known", SpanKind::Llm, 100);
+    known.name = "claude-opus-5-5".into();
+    known.tokens = Some(SpanTokens {
+        input: 10_000,
+        output: 1_000,
+        cache_read: 100_000,
+    });
+    let mut unknown = known.clone();
+    unknown.span_id = "llm:unknown".into();
+    unknown.name = "claude-unknown-9".into();
+    h.emit_spans(vec![turn, known, unknown]);
+
+    let list: TraceList = read(h.get(&trace_paths::session(&id)).await).await;
+    assert_eq!(list.spans.len(), 3);
+    let costs = list.llm_cost_micro_usd.unwrap();
+    assert_eq!(
+        costs.into_iter().collect::<Vec<_>>(),
+        [("llm:known".to_string(), 90_000)]
+    );
+
+    let across: TraceList = read(h.get(trace_paths::SPANS).await).await;
+    assert_eq!(across.llm_cost_micro_usd, None);
+}
+
 #[tokio::test]
 async fn trace_queries_reject_unknown_sessions_and_bad_values() {
     let h = harness();
@@ -394,6 +424,7 @@ async fn a_subagent_waiting_on_permission_is_not_idle_and_a_closed_notice_stays_
     let dismiss = AnswerRequest {
         answer: AttentionAnswer::Dismiss(DismissAnswer { reason: None }),
         idempotency_key: key("d"),
+        approval: None,
     };
     read::<AttentionItem>(
         h.post(&format!("/v2/attention/{}/answer", open[0].id.0), &dismiss)

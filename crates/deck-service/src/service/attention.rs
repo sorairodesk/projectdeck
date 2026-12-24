@@ -15,15 +15,21 @@ impl Service {
         id: &AttentionId,
         request: AnswerRequest,
     ) -> Result<AttentionItem, ApiError> {
-        // この答えで閉じたら、利用者が決めた判断として控えを残す（#246）。
-        let _deciding = self.deciding(id, super::decision_packs::DecidedBy::User);
+        // 正式パックの対象（#246）の判断待ちは、共有の `deciding` や専用経路に入る前に断る。
+        self.guard_strict_route(id)?;
+        let user = super::decision_packs::DecidedBy::User;
         let print = Self::fingerprint(AttentionRoute::AnswerAttention, &id.0, &request);
         if merge_queue::is_promote(id) {
+            let _deciding = self.deciding(id, user);
             let mut item = self.answer_promote(id, &request, print)?;
             attention::decorate(&mut item);
+            self.mark_explained(std::slice::from_mut(&mut item))?;
             return Ok(item);
         }
         let mut runtime = lock(&self.runtime);
+        // この答えで閉じたら、利用者が決めた判断として控えを残す（#246）。印は判断待ちごとに1つなので、
+        // `runtime` を取ってから入れる（画面・窓口・おやすみモードの答えが重なっても、互いの印を消さない）。
+        let _deciding = self.deciding(id, user);
         self.answer_attention_locked(runtime.as_mut(), id, request, None)
     }
 
@@ -41,6 +47,7 @@ impl Service {
         if is_dot_write(id) {
             let mut item = self.answer_dot_write(runtime, id, &request, print)?;
             attention::decorate(&mut item);
+            self.mark_explained(std::slice::from_mut(&mut item))?;
             return Ok(item);
         }
         let (item, duplicate) = self.once(&request.idempotency_key, print, || {
@@ -70,9 +77,17 @@ impl Service {
                     },
                     _ => return Err(invalid("権限の確認には allow か deny で答える")),
                 };
-                runtime
+                // Deck が許可するときは、渡し終えるまで停止と保護を待たせる（#773）。利用者の答えは妨げない。
+                let permit = match super::overnight_decide::answers_overnight(&request) {
+                    true => Some(self.deck_answer_permit(&item)?),
+                    false => None,
+                };
+                let answered = runtime
                     .answer_permission(session, &permission.request_id, decision)
-                    .map_err(agent_error)?;
+                    .map_err(agent_error);
+                // `pump_locked` は順番待ちを起こすときに門を取るので、呼ぶ前に放す。
+                drop(permit);
+                answered?;
                 // 閉じる出来事は deck-agent が出す。
                 self.pump_locked(runtime);
                 let closed = lock(&self.inner).store.attention(id)?;
@@ -123,8 +138,12 @@ impl Service {
         if !duplicate && super::integrity_watch::is_integrity_ask(id) {
             self.deliver_integrity_answer(&item);
         }
+        if !duplicate {
+            self.follow_answer_groups(runtime, &item);
+        }
         let mut item = item;
         attention::decorate(&mut item);
+        self.mark_explained(std::slice::from_mut(&mut item))?;
         Ok(item)
     }
 
@@ -135,6 +154,11 @@ impl Service {
         let mut items = inner.store.closed_attention(MAX_PAGE)?;
         items.retain(|a| a.session.as_ref().is_none_or(|id| !hidden.contains(id)));
         items.iter_mut().for_each(attention::decorate);
+        // 窓口のエージェントが届けた答えは、利用者が画面から直接答えたものと見分けられるようにする（#791）。
+        items
+            .iter_mut()
+            .for_each(|item| self.show_answered_via(item));
+        self.mark_explained_in(&inner, &mut items)?;
         Ok(ResolvedAttentionList { items })
     }
 }

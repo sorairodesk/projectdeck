@@ -20,6 +20,7 @@ use crate::snooze::{self, Later, Snoozes};
 use crate::sync::Shared;
 use crate::view::answer;
 use crate::view::attention::display;
+use crate::view::small::{click_fn, effect, memo};
 use crate::view::time::{now, utc_offset_secs};
 
 /// 時計を進める間（ミリ秒）。
@@ -168,7 +169,7 @@ pub fn install(shared: Shared) {
         reload();
         tick();
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         let Some(now) = CLOCK.with(|clock| clock.try_get()) else {
             return;
         };
@@ -183,8 +184,12 @@ pub fn install(shared: Shared) {
     });
 }
 
-/// ボタンの読み上げに入れる、判断待ちの題（1行目を短くしたもの）。
+/// ボタンの読み上げに入れる、判断待ちの題（1行目を短くしたもの）。正式パックの対象（`display.explained`）は、
+/// ライブの問いを入れず種類だけの識別名にする（`answer::row_label`）。
 fn short_title(item: &AttentionItem) -> String {
+    if !crate::answer::shows_live_question(item) {
+        return crate::answer::row_label(item, "", TITLE_CHARS);
+    }
     let title = display(item).title;
     let line = title
         .lines()
@@ -202,7 +207,7 @@ fn short_title(item: &AttentionItem) -> String {
 #[component]
 pub fn SnoozeControl(item: AttentionItem) -> impl IntoView {
     let id = item.id.clone();
-    let until = Memo::new(move |_| with(|snoozes, now| snoozes.until(&id, now)));
+    let until = memo(move |_| with(|snoozes, now| snoozes.until(&id, now)));
     move || match until.get() {
         Some(until) => view! { <SnoozedNote item=item.clone() until=until /> }.into_any(),
         None => view! { <SnoozePicker item=item.clone() /> }.into_any(),
@@ -237,7 +242,7 @@ pub fn WakeButton(item: AttentionItem) -> impl IntoView {
             class="snooze-button"
             data-ui="snooze-wake"
             aria-label=label
-            on:click=move |_| wake(&id)
+            on:click=click_fn(move |_| wake(&id))
         >
             "今すぐ戻す"
         </button>
@@ -258,10 +263,10 @@ fn SnoozePicker(item: AttentionItem) -> impl IntoView {
     );
     let busy = {
         let id = item.id.clone();
-        Memo::new(move |_| answer::is_pending(&id))
+        memo(move |_| answer::is_pending(&id))
     };
     // 答えを持ち始めたら、開いていた選び方を閉じる（送れなかったときに、急に開き直さない）。
-    Effect::new(move |_| {
+    effect(move |_| {
         if busy.try_get() == Some(true) {
             open.try_set(false);
         }
@@ -299,7 +304,7 @@ fn SnoozePicker(item: AttentionItem) -> impl IntoView {
                             type="button"
                             class="snooze-button"
                             data-ui="snooze-choice"
-                            on:click=move |_| {
+                            on:click=click_fn(move |_| {
                                 let done = stored
                                     .try_with_value(|item| fresh_until(item, later))
                                     .flatten()
@@ -310,7 +315,7 @@ fn SnoozePicker(item: AttentionItem) -> impl IntoView {
                                 } else {
                                     expired.try_set(true);
                                 }
-                            }
+                            })
                         >
                             {choice.label}
                         </button>
@@ -324,7 +329,7 @@ fn SnoozePicker(item: AttentionItem) -> impl IntoView {
                     <p class="snooze-hint weak">{hint}</p>
                     <div class="snooze-choices">
                         {buttons}
-                        <button type="button" class="snooze-button" on:click=move |_| { open.try_set(false); }>
+                        <button type="button" class="snooze-button" on:click=click_fn(move |_| { open.try_set(false); })>
                             "やめる"
                         </button>
                     </div>
@@ -343,10 +348,10 @@ fn SnoozePicker(item: AttentionItem) -> impl IntoView {
                 title=move || busy.get().then_some("答えを送るまでは、あとで見るにはできません")
                 disabled=move || busy.get()
                 data-ui="snooze-open"
-                on:click=move |_| {
+                on:click=click_fn(move |_| {
                     expired.try_set(false);
                     open.try_update(|open| *open = !*open);
-                }
+                })
             >
                 "あとで見る"
             </button>

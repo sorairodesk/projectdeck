@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deck_agent::fake::{FakeAgentRuntime, FakeIdeaDrafter};
-use deck_api::{Column, ProjectId, ProjectSummary, Timestamp};
+use deck_api::{Column, IdeaVerdict, ProjectId, ProjectSummary, Timestamp};
 use deck_service::{
     DEV_BIND, Deps, DotSettings, Intervals, Service, SystemClock, check_bind, serve,
     spawn_background,
@@ -96,9 +96,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         vault_exclude_names: Vec::new(),
         devices: deck_service::Devices::none(),
         gh_accounts: Default::default(),
+        host: Arc::new(deck_service::UnwiredHostObserver),
     })?);
+    // Idea の判定（#163）は決まった勧めを返し、`claude` も GitHub も呼ばない。
+    let judge = deck_agent::FakeIdeaJudge::default();
+    judge.answer("お気に入り", IdeaVerdict::Adopt);
+    judge.answer("在庫", IdeaVerdict::Ask);
+    judge.answer("片づける", IdeaVerdict::Decline);
+    let materials = deck_sources::fake::FakeIdeaMaterials::default();
+    materials.0.lock().unwrap().otherwise = Some(Default::default());
+    service.enable_idea_judge(deck_service::IdeaJudging {
+        judge: Arc::new(judge),
+        materials: Arc::new(materials),
+    })?;
     if with_sample {
         sample::arrange(&service)?;
+        sample::enable_releases(&service, root.path())?;
+        // 「作る」と答えた材料から、偽の PR を作る（本番では deck-service の本体が回す）。
+        let service = service.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let service = service.clone();
+                let _ = tokio::task::spawn_blocking(move || service.release_tick()).await;
+            }
+        });
     }
     spawn_background(service.clone(), Intervals::default());
     let listener = tokio::net::TcpListener::bind(bind).await?;

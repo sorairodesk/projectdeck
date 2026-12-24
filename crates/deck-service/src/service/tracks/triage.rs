@@ -137,6 +137,8 @@ impl Service {
                 events,
                 moves: Vec::new(),
                 response,
+
+                ..StoreWrite::default()
             },
         )?;
         self.publish(&inner, rev, count)?;
@@ -158,6 +160,8 @@ impl Service {
                 events,
                 moves: Vec::new(),
                 response: None,
+
+                ..StoreWrite::default()
             },
         )?;
         self.publish(inner, rev, count)?;

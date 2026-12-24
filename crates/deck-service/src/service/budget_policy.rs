@@ -36,7 +36,7 @@ pub(crate) const OVERRIDES_FILE: &str = "budget-overrides.json";
 /// 止めたときの判断待ちの ID の頭。
 pub(crate) const BUDGET_PREFIX: &str = "budget:";
 /// 知らせるだけの判断待ちの ID の頭（止めたときのものと重ならないように分ける）。
-const NOTE_PREFIX: &str = "budget-note:";
+pub(crate) const NOTE_PREFIX: &str = "budget-note:";
 
 /// 企画のない作業の、判断待ちと「外す」の企画の名前（企画の ID には使えない形にする）。
 const ALL_PROJECTS: &str = "-all";
@@ -794,6 +794,7 @@ fn budget_item(
         replaces: None,
         resolution: None,
         risk: stop.then_some(RiskTier::ReversibleWrite),
+        high_impact: None,
         by_policy: None,
         reversal: stop.then(|| ReversalPlan {
             reversibility: Reversibility::Instant,

@@ -43,7 +43,7 @@ Deck は Issue の作業ごとに worktree を作ります（`<worktree の置�
 
 ### プレビュー（dev server）
 
-`preview` のコマンドは、作業の worktree の中で動かす dev server です（#102）。この段では、起動・停止の仕組みだけが入っています。画面から開く・止めるのと、Deck を通して見るための入口（api・proxy）は次の段で足します。
+`preview` のコマンドは、作業の worktree の中で動かす dev server です（#102）。Track ごとに、始める・止める・様子と出力の最後を見る API（`/v2/track-preview`、`crates/deck-api/src/preview.rs`）があります。画面では、Track に紐づいた作業のセッションの「アプリを見る」で、始める・止める・出力を見る・枠の中（スマホ・タブレット・PC の大きさ）か新しいタブで見る、ができます。看板の作業中・Preview・完了のカードの「アプリ」からも、同じ所を開けます。
 
 - `.deck/hooks.json` のほかのフックと同じく、承認した中身だけを動かします。作業用のセッションを起こしたとき、`preview` が書いてあれば承認を聞きます。
 - ポートは、worktree の帯の先頭（`DECK_PORT` と同じ値）を `PORT` で渡します。dev server はそのポートで待ち受けるように書きます。帯のほかのポート（`DECK_PORT + 1` から）は、セッションがテストなどに使えます。始める前にそのポートがもう開いていたら、始めません。
@@ -54,8 +54,33 @@ Deck は Issue の作業ごとに worktree を作ります（`<worktree の置�
 - 止めるときは、子と孫をまとめて（プロセスのまとまりごと）TERM で止め、5 秒たっても終わらなければ KILL します。
 - PR がマージされたか閉じられて Deck が worktree を片付けるときは、外す前に必ず止めます（動いているセッションがあるうちは止めません）。
 - 出力は Deck のデータのフォルダの `previews/<DB 名>.log` に残ります。前の回の出力は `.log.old` に回します。
-- 動かしているプロセスのまとまりの番号を、worktree の git フォルダの `deck-preview.pid` に書きます。Deck を再起動しても、次に開くときと片付けるときに、そのプロセスが worktree の中で動いていると確かめてから止めます。
+- 動かしているプロセスのまとまりの番号を、worktree の git フォルダの `deck-preview.pid` に書きます。Deck をふつうに止めたときは、動いている dev server も一緒に止めます（自動では始め直しません）。Deck が異常終了して残ったものは、次に開くときと片付けるときに、そのプロセスが worktree の中で動いていると確かめてから止めます。
+- 見るときは、Deck を通す入口を使います（config.json の `preview`。[security.md](security.md#作っているアプリのプレビューの入口任意既定は使わない)）。dev server は `127.0.0.1` で待ち受けるように書いてください（例：`npx vite --port $PORT --strictPort --host 127.0.0.1`）。`0.0.0.0` にすると、入口を通さずに tailnet の相手から直接届き、`http://<機械の名前>:<ポート>` で開いたブラウザは Deck の Cookie もそのまま送ります。
+- 入口からの要求の `Host` は `localhost:<ポート>` になります（Vite などの host の確かめを通すため）。アプリが `Host` から作る絶対 URL（OAuth の戻り先など）は、ほかの端末からは開けません。https だけで待ち受ける dev server は通せません。
+- 自動の更新（HMR の WebSocket）は、ページと同じポートへつなぐ形なら通ります（Vite・Next・webpack-dev-server のふつうの設定）。HMR だけ別のポートにする設定（Vite の `server.hmr.port` など）では、ページは出ても自動で更新されません。
 - `setsid` などで自分でまとまりから抜ける（デーモンになる）dev server は止められません。そのプロセスが worktree の中で動いていると、片付けはその worktree を外しません（`target/` だけを消します）。
+
+#### 組み立てが要るアプリ：`/.deck-build`
+
+ソースを直しても、組み立て直すまで画面に出ないアプリがあります。画面を開いて確かめる側（bot が画面を開く道具、#1225）が「開いた画面は今のソースのものか」を見分けられるように、dev server は `/.deck-build` で次の JSON（1 KB まで）を返せます。返さなくてもかまいません。
+
+```json
+{"deck_build":1,"id":"1798018376995-1","state":"ready"}
+```
+
+- `id`：**いま配っている画面**の組み立ての名前。組み立てごとに変えます。組み立て中と失敗のあとは前のもののままにし、まだ1度も済んでいなければ空にします。
+- `state`：`ready`（今のソースの画面）・`stale`（ソースが変わったのに、まだ組み立てが始まっていない）・`building`・`failed`。聞かれたその場でソースを見て決めます。
+
+#### Deck 自身のプレビュー
+
+このリポジトリの `.deck/hooks.json` の `preview` は、`crates/deck-web/examples/preview/` を動かします。
+
+- すぐに待ち受け、最初の組み立てが済むまでは「組み立て中」の画面を返します。そのあとは、画面（deck-web）か見本のサーバー（deck-service の `dev_server`）が使う crate のソースが変わるたびに、変わった方を debug のビルドで組み立て直して差し替えます。失敗したら、画面にエラーを出します。開いている画面は読み直しません。
+- `/web/` は組み立てた物、ほかは `dev_server --sample` です。データは作りもので、GitHub にも本物の保存先にも触りません。
+- `wasm32-unknown-unknown` と、`Cargo.lock` と同じ版の `wasm-bindgen` が要ります。なければ、何が足りないかを画面に出します（勝手には入れません）。
+- 組み立ては、この PC で同時に1つだけです（`~/.cache/project-deck/preview-build.lock`）。ほかの worktree の組み立てが終わるのを待ちます。組み立てた物は worktree の `target/deck-preview/` に、作業の `cargo test` などとは分けて置きます（合わせて 4 GB ほど。worktree を片付けると消えます）。
+- 控えを `mv` や `cp -p` で戻すと、中身が変わっても更新時刻は古いままで、cargo は組み立て直しません。そのときは、その crate の組み立てた物を消してから組み立てます（1分ほどかかります）。
+- この道具そのものを直したときは、プレビューを止めて始め直します。
 
 ### コミットの前後のフックの仕組み
 

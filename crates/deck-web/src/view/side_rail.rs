@@ -6,14 +6,17 @@
 
 use deck_api::{AttentionId, AttentionItem};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
+use wasm_bindgen::JsCast as _;
 
 use crate::sync::Shared;
 use crate::timeline::Timeline;
 use crate::view::answer::{AnswerPanel, HeldNotices};
-use crate::view::attention::display;
+use crate::view::attention::{
+    Keys, Move, conversation_href, display, focus_row, has_draft, last_place, press, watch_seen,
+};
 use crate::view::icons::sidebar_icon;
 use crate::view::parts::ColumnHeading;
+use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use crate::view::snooze::{self as snoozing, SnoozeControl};
 use crate::view::time::now;
 use crate::view::timeline_page::TimelineRow;
@@ -21,6 +24,8 @@ use crate::{browser, cards, client, route};
 
 /// 欄に出す判断待ちの件数。残りは「判断待ち」のタブで読む。
 const RAIL_ASKS: usize = 5;
+/// 行に出す識別名の最大文字数。
+const RAIL_ASK_CHARS: usize = 120;
 /// 欄に出す出来事の件数。
 const RAIL_EVENTS: usize = 12;
 
@@ -93,7 +98,7 @@ fn RailToggle(state: RailState) -> impl IntoView {
             aria-label=label
             aria-expanded=move || (!hidden.get()).to_string()
             data-ui=move || if hidden.get() { "side-rail-open" } else { "side-rail-close" }
-            on:click=move |_| state.set_hidden(!hidden.get_untracked())
+            on:click=click_fn(move |_| state.set_hidden(!hidden.get_untracked()))
         >
             {sidebar_icon()}
         </button>
@@ -101,9 +106,10 @@ fn RailToggle(state: RailState) -> impl IntoView {
 }
 
 /// 判断待ち。判断待ちの画面と同じ並びで数件を出し、行を押すと下で答えられる。スヌーズ中のものは出さない。
+/// 開いて回答の欄が出たら「見た」と知らせ、この欄に焦点があれば判断待ちの画面と同じキーで答えられる。
 #[component]
-fn RailAttention(shared: Shared) -> impl IntoView {
-    let items = Memo::new(move |_| {
+pub fn RailAttention(shared: Shared) -> impl IntoView {
+    let items = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref().map(|s| {
                 snoozing::shown(s)
@@ -123,9 +129,139 @@ fn RailAttention(shared: Shared) -> impl IntoView {
                 .unwrap_or_default()
         })
     };
+    let ids = memo(move |_| {
+        shown()
+            .into_iter()
+            .map(|(item, _)| item.id)
+            .collect::<Vec<_>>()
+    });
+    let section = NodeRef::<leptos::html::Section>::new();
+    // 開いている1件。欄の外へ押し出されたもの（後から急ぐものが来た）は、開いていないものとして扱う。
+    let opened = memo(move |_| open.get().filter(|id| ids.with(|ids| ids.contains(id))));
+    // 中身（回答の欄）は開いたときだけ出る。正式パックの提示版を取っている間は、どれもまだない。
+    watch_seen(
+        opened,
+        StoredValue::new(None),
+        move || section.try_get_untracked().flatten().map(Into::into),
+        ".answer .choices, .answer .preview, .answer textarea",
+    );
+    let last = last_place(ids, open.read_only());
+    // 焦点のある行（その下の回答の欄を含む）と、その位置。答えて消えたら、同じ位置に詰まってきた行（なければ
+    // 前の行）へ焦点を移し、続けてキーで回せるようにする。開きはしない。
+    let focused = StoredValue::new(None::<(AttentionId, usize)>);
+    let on_focus = move |event: web_sys::FocusEvent| {
+        let id = event
+            .target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .and_then(|target| target.closest(".attention-items > li").ok().flatten())
+            .and_then(|li| li.query_selector(".attention-item").ok().flatten())
+            .and_then(|row| row.get_attribute("data-ui-key"))
+            .map(AttentionId);
+        focused.set_value(id.and_then(|id| {
+            let index = ids.with_untracked(|ids| ids.iter().position(|x| x == &id))?;
+            Some((id, index))
+        }));
+    };
+    // 利用者が欄の外へ移ったら忘れる。押したボタンが消えて焦点が落ちただけなら覚えておく。
+    let on_blur = move |event: web_sys::FocusEvent| {
+        let Some(left) = event
+            .target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+        else {
+            return;
+        };
+        request_animation_frame(move || {
+            let inside = section
+                .try_get_untracked()
+                .flatten()
+                .is_some_and(|section| section.contains(document().active_element().as_deref()));
+            if left.is_connected() && !inside {
+                focused.try_set_value(None);
+            }
+        });
+    };
+    effect(move |_| {
+        let list = ids.get();
+        let Some((_, index)) = focused
+            .try_update_value(|focused| focused.take_if(|(id, _)| !list.contains(id)))
+            .flatten()
+        else {
+            return;
+        };
+        let next = list.get(index).or(list.last()).cloned();
+        request_animation_frame(move || {
+            if let (true, Some(next), Some(section)) =
+                (focus_is_lost(), next, section.try_get_untracked().flatten())
+            {
+                focus_row(&section, Some(&next));
+            }
+        });
+    });
+    // 判断待ちの画面と同じキー（#383）。どの画面にも出る欄なので、焦点がこの欄の中にあるときだけ受ける。
+    let on_key = move |event: web_sys::KeyboardEvent| {
+        let Some(root) = section.get_untracked() else {
+            return;
+        };
+        let list = ids.get_untracked();
+        let now_open = open.get_untracked();
+        let item = items.with_untracked(|items| {
+            items
+                .as_ref()?
+                .iter()
+                .map(|(item, _)| item)
+                .find(|item| opened.with_untracked(|open| open.as_ref() == Some(&item.id)))
+                .cloned()
+        });
+        let moved = press(
+            &event,
+            Keys {
+                root: &root,
+                ids: &list,
+                open: now_open.as_ref(),
+                item: item.as_ref(),
+                last: last.get_value(),
+                answer: Some(root.clone().into()),
+                conversation: item
+                    .as_ref()
+                    .and_then(|item| conversation_href(shared, item)),
+            },
+        );
+        match moved {
+            Some(Move::Open(id)) => {
+                focus_row(&root, Some(&id));
+                open.set(Some(id));
+                // 開いた回答の欄が下に隠れたら、見える所まで動かす。
+                request_animation_frame(move || {
+                    if let Some(row) = document()
+                        .active_element()
+                        .and_then(|active| active.closest("li").ok().flatten())
+                    {
+                        let options = web_sys::ScrollIntoViewOptions::new();
+                        options.set_block(web_sys::ScrollLogicalPosition::Nearest);
+                        row.scroll_into_view_with_scroll_into_view_options(&options);
+                    }
+                });
+            }
+            // 開いている欄を閉じて、その行へ戻る。書きかけの答えがあれば、消さないよう閉じない。
+            Some(Move::List) => {
+                focus_row(&root, now_open.as_ref());
+                if !has_draft(&root) {
+                    open.set(None);
+                }
+            }
+            None => {}
+        }
+    };
     let rest = move || count.get().saturating_sub(RAIL_ASKS);
     view! {
-        <section class="rail-section" aria-label="判断待ち">
+        <section
+            class="rail-section"
+            aria-label="判断待ち"
+            node_ref=section
+            on:keydown=on_key
+            on:focusin=on_focus
+            on:focusout=on_blur
+        >
             <ColumnHeading name="判断待ち" class="ses-waiting" count=count />
             <HeldNotices snapshot=shared.snapshot />
             {move || {
@@ -139,7 +275,7 @@ fn RailAttention(shared: Shared) -> impl IntoView {
             <ul class="attention-items">
                 <For
                     each=shown
-                    key=|(item, _)| item.id.clone()
+                    key=|(item, _)| crate::answer::row_key(item)
                     children=move |(item, origin)| view! { <RailAsk item=item origin=origin open=open /> }
                 />
             </ul>
@@ -151,6 +287,13 @@ fn RailAttention(shared: Shared) -> impl IntoView {
     }
 }
 
+/// 焦点がどこにもないか（文書の頭へ落ちている）。
+fn focus_is_lost() -> bool {
+    document()
+        .active_element()
+        .is_none_or(|active| active.tag_name() == "BODY" || !active.is_connected())
+}
+
 /// 判断待ち1件。押すと回答の欄を開き、もう一度押すと閉じる。
 #[component]
 fn RailAsk(
@@ -158,12 +301,21 @@ fn RailAsk(
     origin: String,
     open: RwSignal<Option<AttentionId>>,
 ) -> impl IntoView {
+    // 正式パックの対象（`display.explained`）の行は、問い・推奨をライブの値で出さず識別表示に留める。問い・推奨は
+    // 開いた後のカード（提示版）だけから描く。対象外の行は従来の表示のまま。
     let shown = display(&item);
-    let meta = format!(
-        "{}{origin}・{}",
-        shown.kind_label,
-        cards::ago(item.created_at, now())
-    );
+    let live = crate::answer::shows_live_question(&item);
+    let ago = cards::ago(item.created_at, now());
+    let meta = if live {
+        format!("{}{origin}・{ago}", shown.kind_label)
+    } else {
+        ago
+    };
+    let label = if live {
+        shown.title.clone()
+    } else {
+        crate::answer::row_label(&item, &origin, RAIL_ASK_CHARS)
+    };
     let id = item.id.clone();
     let key = id.0.clone();
     let on = {
@@ -204,11 +356,11 @@ fn RailAsk(
                 aria-expanded=move || on().to_string()
                 data-ui="side-rail-ask"
                 data-ui-key=key
-                on:click=toggle
+                on:click=click_fn(toggle)
             >
                 <span class="weak">{meta}</span>
-                <span class="attention-ask">{shown.title}</span>
-                {shown.recommendation.map(|text| view! { <span class="weak">{text}</span> })}
+                <span class="attention-ask">{label}</span>
+                {shown.recommendation.filter(|_| live).map(|text| view! { <span class="weak">{text}</span> })}
             </button>
             {answer}
         </li>
@@ -222,8 +374,8 @@ fn RailTimeline(shared: Shared) -> impl IntoView {
     let list = RwSignal::new(None::<Timeline>);
     let error = RwSignal::new(None::<String>);
     let loaded = RwSignal::new(0_u32);
-    let generation = Memo::new(move |_| live.with(|live| live.generation));
-    let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
+    let generation = memo(move |_| live.with(|live| live.generation));
+    let saver = memo(move |_| shared.mode.get().mode.is_saver());
 
     let load_first = move || {
         let wanted = live.with_untracked(|live| live.generation);
@@ -244,7 +396,7 @@ fn RailTimeline(shared: Shared) -> impl IntoView {
             }
         });
     };
-    Effect::new(move |_| {
+    effect(move |_| {
         let current = generation.get();
         if current == 0 || current == loaded.get_untracked() {
             return;
@@ -255,7 +407,7 @@ fn RailTimeline(shared: Shared) -> impl IntoView {
         }
         load_first();
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         live.with(|live| {
             list.update(|list| {
                 if let Some(list) = list {

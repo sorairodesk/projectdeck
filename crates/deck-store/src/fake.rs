@@ -2,26 +2,32 @@
 //! 本物と同じ取り決め（出来事ごとに rev を進める、保存しない出来事を断る）を守る。
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use deck_api::{
-    ApprovalMode, AttentionId, AttentionItem, AttentionStatus, CoordinatorId, DeckEvent,
-    EventEnvelope, GitHubItem, IdempotencyKey, MessagePage, MessagePageQuery, ProgressReport,
-    ProjectId, ProjectMod, QueuedMessageId, ReportId, Rev, SessionId, SessionObservation, ThreadId,
-    ThreadListItem, ThreadPage, ThreadPost, ThreadPostId, TimelineEntry, TimelinePage,
-    TimelineQuery, Timestamp, UiNote, UiNoteId,
+    ApprovalMode, AttentionId, AttentionItem, AttentionStatus, ContentBlock, CoordinatorId,
+    DeckEvent, EventEnvelope, GitHubItem, IdempotencyKey, MessagePage, MessagePageQuery,
+    ProgressReport, ProjectId, ProjectMod, QueuedMessageId, ReportId, Rev, SessionId,
+    SessionObservation, ThreadId, ThreadListItem, ThreadPage, ThreadPost, ThreadPostId,
+    TimelineEntry, TimelinePage, TimelineQuery, Timestamp, UiNote, UiNoteId,
 };
 
 use crate::{
-    AgentConfigStore, AttentionLimitStore, BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord,
-    CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, HarnessStore,
-    IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, QueueTarget, QueuedRecord,
-    SendQueueStore, SpanDetailRecord, SpanFilter, StoreError, StoreWrite, StoredState,
-    TimelineScope, TraceStore, TrackRecord, UiPickStore, attach_span_detail, merge_span_detail,
-    span_elapsed_ms, span_replaces,
+    AgentConfigStore, AttentionLimitStore, AttentionPressureStore, BoardItem, BoardMove,
+    BoardSyncStore, BotControlCommit, BotControlRow, BotControlStore, BotMessage, BotMessageState,
+    BotOutboxStore, BotTable, CoordinatorRecord, CoordinatorSessionRecord, CoordinatorStore,
+    DeckStore, EventsSince, HarnessStore, IdempotentResponse, NewBotMessage, OUTBOX_MAX_ATTEMPTS,
+    OutboxEntry, PressureAudit, PressureCommit, QueueRow, QueueTarget, QueuedRecord,
+    SendQueueStore, SpanDetailRecord, SpanFilter, StoreError, StoreWrite, StoredSettingsResponse,
+    StoredState, TimelineScope, TraceStore, TrackRecord, UiPickStore, attach_span_detail,
+    merge_span_detail, span_elapsed_ms, span_replaces,
 };
 
 #[derive(Debug, Default, Clone)]
 pub struct MemoryStore {
+    /// セッションの起動元（`BotTable::SessionOrigins`）の書き込みを失敗させる（保存失敗の試験用、#773）。
+    pub fail_session_origin_writes: bool,
     state: StoredState,
     attention: Vec<AttentionItem>,
     messages: Vec<deck_api::ConversationMessage>,
@@ -42,11 +48,36 @@ pub struct MemoryStore {
     /// 足した順。
     ui_notes: Vec<UiNote>,
     /// 足した順。
-    send_queue: Vec<QueuedRecord>,
+    send_queue: Vec<QueueRow>,
+    /// 最後に割り当てた、利用者の発言と bot の発言の番号。本物と同じく使い回さない。
+    queue_seq: i64,
+    bot_outbox: Vec<BotMessage>,
+    bot_outbox_seq: i64,
+    /// 前の版と同じく、利用者のものかを書かずに発言を足す（#773）。複製とも共有する。
+    pub queue_without_origin: Arc<AtomicBool>,
+    /// bot の発言の、渡す直前の印を書けない・渡したあとに消せない（保存の失敗の試験用、#773）。複製とも共有する。
+    pub fail_bot_outbox_marks: Arc<AtomicBool>,
+    pub fail_bot_outbox_removes: Arc<AtomicBool>,
+    /// 判断待ちを開く書き込みを失敗させる（保存の失敗の試験用、#773）。複製とも共有する。
+    pub fail_attention_opens: Arc<AtomicBool>,
     agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
     launch_stamps: Vec<(SessionId, deck_api::LaunchStamp)>,
     project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
     attention_limits: BTreeMap<ProjectId, deck_api::ProjectAttentionLimit>,
+    bot_control: Option<BotControlRow>,
+    bot_audit: Vec<String>,
+    bot_docs: BTreeMap<(u8, String), String>,
+    bot_reader_rule: Option<crate::BotReaderRule>,
+    pressure: BTreeMap<ProjectId, deck_api::PressureRecord>,
+    settings_responses:
+        BTreeMap<(String, String, ProjectId, IdempotencyKey), StoredSettingsResponse>,
+    pressure_audit: Vec<PressureAudit>,
+    /// 立てると、新ポリシーの確定（[`AttentionPressureStore::commit_pressure`]）が何も書かずに失敗する
+    /// （確定の障害のテスト用。複製とも共有する）。
+    pressure_fault: Arc<AtomicBool>,
+    /// 0 でない間、`commit_pressure` の前に別の書き手が世代を1つ進めたことにして、数を1つ減らす
+    /// （読んだあとの競合のテスト用。複製とも共有する）。
+    pressure_race: Arc<std::sync::atomic::AtomicUsize>,
     /// セッションを初めて記録した時刻。本物と同じく、記録するときに渡した値は使わない。
     started: HashMap<SessionId, Timestamp>,
     /// セッションごとのいちばん新しい再起動のあとの扱い（本物は版ごとに読むが、ここでは最新だけ）。
@@ -61,6 +92,16 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
+    /// 新ポリシーの確定を失敗させる印。立てている間、`commit_pressure` は何も書かずに失敗する。
+    pub fn pressure_fault(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.pressure_fault)
+    }
+
+    /// 次の `n` 回の新ポリシーの確定の直前に、別の書き手が世代を進めたことにする（読んだあとの競合）。
+    pub fn pressure_race(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.pressure_race)
+    }
+
     fn apply(&mut self, event: &DeckEvent) -> Result<(), StoreError> {
         let state = &mut self.state;
         match event {
@@ -374,6 +415,17 @@ impl BoardSyncStore for MemoryStore {
         entry.last_error = Some(error.to_owned());
         Ok(true)
     }
+
+    fn settle_outbox_label(&mut self, entry: &OutboxEntry) -> Result<bool, StoreError> {
+        let Some(entry) = self.outbox.iter_mut().find(|e| e.seq == entry.seq) else {
+            return Ok(false);
+        };
+        entry.label = None;
+        entry.attempts = 0;
+        entry.last_error = None;
+        entry.next_at = entry.next_at.min(entry.enqueued_at);
+        Ok(true)
+    }
 }
 
 impl MemoryStore {
@@ -565,18 +617,27 @@ impl UiPickStore for MemoryStore {
 }
 
 impl SendQueueStore for MemoryStore {
+    fn queue_rows(&self, target: &QueueTarget) -> Result<Vec<QueueRow>, StoreError> {
+        Ok(self
+            .send_queue
+            .iter()
+            .filter(|r| &r.record.target == target)
+            .cloned()
+            .collect())
+    }
+
     fn queued_messages(&self, target: &QueueTarget) -> Result<Vec<QueuedRecord>, StoreError> {
         Ok(self
             .send_queue
             .iter()
-            .filter(|r| &r.target == target)
-            .cloned()
+            .filter(|r| &r.record.target == target)
+            .map(|r| r.record.clone())
             .collect())
     }
 
     fn queue_targets(&self) -> Result<Vec<QueueTarget>, StoreError> {
         let mut targets: Vec<QueueTarget> = Vec::new();
-        for record in &self.send_queue {
+        for QueueRow { record, .. } in &self.send_queue {
             if !targets.contains(&record.target) {
                 targets.push(record.target.clone());
             }
@@ -585,21 +646,123 @@ impl SendQueueStore for MemoryStore {
     }
 
     fn queued_message(&self, id: &QueuedMessageId) -> Result<Option<QueuedRecord>, StoreError> {
-        Ok(self.send_queue.iter().find(|r| &r.id == id).cloned())
+        Ok(self
+            .send_queue
+            .iter()
+            .find(|r| &r.record.id == id)
+            .map(|r| r.record.clone()))
     }
 
     fn put_queued_message(&mut self, record: &QueuedRecord) -> Result<(), StoreError> {
-        match self.send_queue.iter_mut().find(|r| r.id == record.id) {
-            Some(stored) => stored.text = record.text.clone(),
-            None => self.send_queue.push(record.clone()),
+        match self
+            .send_queue
+            .iter_mut()
+            .find(|r| r.record.id == record.id)
+        {
+            Some(stored) => stored.record.text = record.text.clone(),
+            None => {
+                self.queue_seq += 1;
+                self.send_queue.push(QueueRow {
+                    seq: self.queue_seq,
+                    user: !self.queue_without_origin.load(Ordering::SeqCst),
+                    record: record.clone(),
+                });
+            }
         }
         Ok(())
     }
 
     fn remove_queued_message(&mut self, id: &QueuedMessageId) -> Result<bool, StoreError> {
         let before = self.send_queue.len();
-        self.send_queue.retain(|r| &r.id != id);
+        self.send_queue.retain(|r| &r.record.id != id);
         Ok(self.send_queue.len() != before)
+    }
+}
+
+impl BotOutboxStore for MemoryStore {
+    fn bot_messages(&self) -> Result<Vec<BotMessage>, StoreError> {
+        Ok(self.bot_outbox.clone())
+    }
+
+    fn bot_messages_for(&self, target: &QueueTarget) -> Result<Vec<BotMessage>, StoreError> {
+        Ok(self
+            .bot_outbox
+            .iter()
+            .filter(|m| &m.message.target == target)
+            .cloned()
+            .collect())
+    }
+
+    fn put_bot_messages(&mut self, messages: &[NewBotMessage]) -> Result<(), StoreError> {
+        if messages
+            .iter()
+            .any(|new| self.bot_outbox.iter().any(|m| m.message.id == new.id))
+        {
+            return Err(StoreError::Conflict("同じ ID の発言がある".into()));
+        }
+        for new in messages {
+            self.bot_outbox_seq += 1;
+            self.bot_outbox.push(BotMessage {
+                seq: self.bot_outbox_seq,
+                after_seq: self.queue_seq,
+                state: BotMessageState::Waiting,
+                message: new.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn mark_bot_messages(
+        &mut self,
+        ids: &[QueuedMessageId],
+        state: BotMessageState,
+    ) -> Result<(), StoreError> {
+        if state == BotMessageState::Sending && self.fail_bot_outbox_marks.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("台本の失敗".into()));
+        }
+        if !ids
+            .iter()
+            .all(|id| self.bot_outbox.iter().any(|m| &m.message.id == id))
+        {
+            return Err(StoreError::NotFound);
+        }
+        for m in &mut self.bot_outbox {
+            if ids.contains(&m.message.id) {
+                m.state = state;
+            }
+        }
+        Ok(())
+    }
+
+    fn edit_bot_message(&mut self, id: &QueuedMessageId, text: &str) -> Result<bool, StoreError> {
+        let found = self
+            .bot_outbox
+            .iter_mut()
+            .find(|m| &m.message.id == id && m.state == BotMessageState::Waiting);
+        let edited = found.is_some();
+        if let Some(m) = found {
+            m.message.text = text.into();
+        }
+        Ok(edited)
+    }
+
+    fn remove_bot_messages(&mut self, ids: &[QueuedMessageId]) -> Result<(), StoreError> {
+        if self.fail_bot_outbox_removes.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("台本の失敗".into()));
+        }
+        self.bot_outbox.retain(|m| !ids.contains(&m.message.id));
+        Ok(())
+    }
+
+    fn settle_bot_messages(&mut self, before: Timestamp) -> Result<(), StoreError> {
+        for m in &mut self.bot_outbox {
+            if m.state == BotMessageState::Sending {
+                m.state = BotMessageState::Unknown;
+            }
+        }
+        self.bot_outbox
+            .retain(|m| m.state != BotMessageState::Unknown || m.message.queued_at >= before);
+        Ok(())
     }
 }
 
@@ -672,6 +835,126 @@ impl AttentionLimitStore for MemoryStore {
     }
 }
 
+impl AttentionPressureStore for MemoryStore {
+    fn pressure_record(
+        &self,
+        project: &ProjectId,
+    ) -> Result<Option<deck_api::PressureRecord>, StoreError> {
+        Ok(self.pressure.get(project).cloned())
+    }
+
+    fn settings_idempotency(
+        &self,
+        principal: &str,
+        route: &str,
+        project: &ProjectId,
+        key: &IdempotencyKey,
+    ) -> Result<Option<StoredSettingsResponse>, StoreError> {
+        Ok(self
+            .settings_responses
+            .get(&(
+                principal.to_owned(),
+                route.to_owned(),
+                project.clone(),
+                key.clone(),
+            ))
+            .cloned())
+    }
+
+    fn commit_pressure(&mut self, commit: PressureCommit) -> Result<(), StoreError> {
+        if self.pressure_fault.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("新ポリシーの確定の障害（テスト）".into()));
+        }
+        let rival = self
+            .pressure_race
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if rival {
+            self.pressure
+                .entry(commit.project.clone())
+                .or_default()
+                .generation += 1;
+        }
+        if let Some(expect) = commit.expect {
+            let now = crate::PressureBase {
+                generation: self
+                    .pressure
+                    .get(&commit.project)
+                    .map_or(0, |r| r.generation),
+                effective_hold_limit: self
+                    .attention_limits
+                    .get(&commit.project)
+                    .map_or(deck_api::DEFAULT_ATTENTION_HOLD_LIMIT, |limit| {
+                        limit.hold_limit.max(1)
+                    }),
+            };
+            if now != expect {
+                return Err(StoreError::Conflict(format!(
+                    "設定が読んだあとに変わった（世代 {}→{}）",
+                    expect.generation, now.generation
+                )));
+            }
+        }
+        // 同じ主体・経路・企画・キーの控えがすでにあれば、SQLite の主キー違反と同じく、全体を何も変えずに失敗させる。
+        if let Some(saved) = &commit.idempotency
+            && self.settings_responses.contains_key(&(
+                saved.principal.clone(),
+                saved.route.clone(),
+                saved.project.clone(),
+                saved.key.clone(),
+            ))
+        {
+            return Err(StoreError::Io(
+                "UNIQUE constraint failed: attention_settings_idempotency.principal, attention_settings_idempotency.route, attention_settings_idempotency.project, attention_settings_idempotency.key"
+                    .into(),
+            ));
+        }
+        self.pressure.insert(commit.project.clone(), commit.record);
+        match commit.legacy {
+            Some(Some((hold_limit, daily_target))) => {
+                self.attention_limits.insert(
+                    commit.project.clone(),
+                    deck_api::ProjectAttentionLimit {
+                        project: commit.project.clone(),
+                        hold_limit,
+                        daily_target,
+                        updated_at: commit.at,
+                    },
+                );
+            }
+            Some(None) => {
+                self.attention_limits.remove(&commit.project);
+            }
+            None => {}
+        }
+        if let Some(saved) = commit.idempotency {
+            self.settings_responses.insert(
+                (saved.principal, saved.route, saved.project, saved.key),
+                StoredSettingsResponse {
+                    fingerprint: saved.fingerprint,
+                    status: saved.status,
+                    headers: saved.headers,
+                    body: saved.body,
+                },
+            );
+        }
+        if let Some(IdempotentResponse { key, response }) = commit.older_version_reply {
+            self.responses.entry(key).or_insert(response);
+        }
+        self.pressure_audit.extend(commit.audit);
+        Ok(())
+    }
+
+    fn pressure_audit(&self, project: &ProjectId) -> Result<Vec<PressureAudit>, StoreError> {
+        Ok(self
+            .pressure_audit
+            .iter()
+            .filter(|a| &a.project == project)
+            .cloned()
+            .collect())
+    }
+}
+
 impl HarnessStore for MemoryStore {
     fn project_harnesses(&self) -> Result<Vec<deck_api::ProjectHarness>, StoreError> {
         Ok(self.project_harnesses.values().cloned().collect())
@@ -702,9 +985,28 @@ impl HarnessStore for MemoryStore {
     }
 }
 
+impl crate::DecisionExplanationStore for MemoryStore {}
+
+impl MemoryStore {
+    /// セッションの `after` より後の発言。`seq` の昇順。
+    fn messages_after(
+        &self,
+        session: &SessionId,
+        after: Option<u32>,
+    ) -> Vec<&deck_api::ConversationMessage> {
+        let mut found: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| &m.session == session && after.is_none_or(|after| m.seq > after))
+            .collect();
+        found.sort_by_key(|m| m.seq);
+        found
+    }
+}
+
 impl DeckStore for MemoryStore {
     fn write(&mut self, at: Timestamp, write: StoreWrite) -> Result<Rev, StoreError> {
-        self.write_with_records(at, write, &[])
+        self.write_with_records(at, write, &[], None)
     }
 
     fn write_with_records(
@@ -712,11 +1014,29 @@ impl DeckStore for MemoryStore {
         at: Timestamp,
         write: StoreWrite,
         records: &[TrackRecord],
+        decision_pack: Option<crate::DecisionPackCommit>,
     ) -> Result<Rev, StoreError> {
+        // 判断の説明パック（#246）は SQLite だけが対応する。未対応の保存先での正式確定・タグ・登録は断る。
+        if decision_pack.is_some()
+            || !write.attention_closures.is_empty()
+            || !write.attention_enrollments.is_empty()
+        {
+            return Err(StoreError::Conflict(
+                "この保存先は判断の説明パックに対応していない".into(),
+            ));
+        }
         if let Some(IdempotentResponse { key, .. }) = &write.response
             && self.responses.contains_key(key)
         {
             return Err(StoreError::idempotency_known(key));
+        }
+        if self.fail_attention_opens.load(Ordering::SeqCst)
+            && write
+                .events
+                .iter()
+                .any(|event| matches!(event, DeckEvent::AttentionOpened(_)))
+        {
+            return Err(StoreError::Io("判断待ちの保存に失敗（試験）".into()));
         }
         // 途中で失敗したら何も記録しないように、写しに当てはめてから入れ替える。
         let mut next = self.clone();
@@ -744,6 +1064,8 @@ impl DeckStore for MemoryStore {
                         .insert(session.id.clone(), handling.clone());
                 }
                 session.restart_handling = next.restart_handlings.get(&session.id).cloned();
+                // 更新のための一時停止はサービスが返すときに埋めるので、本物と同じく保存しない。
+                session.paused_for_update = None;
             }
             next.apply(&event)?;
             // 紐づけの時刻は、本物と同じく最初に足したときのまま。外したら消す。
@@ -952,15 +1274,67 @@ impl DeckStore for MemoryStore {
         })
     }
 
-    fn latest_message_seqs(
+    fn tool_calls(
+        &self,
+        session: &SessionId,
+        names: &[&str],
+        after: Option<u32>,
+    ) -> Result<Vec<crate::ToolCall>, StoreError> {
+        let main = self
+            .messages_after(session, after)
+            .into_iter()
+            .filter(|m| m.parent_tool_use_id.is_none());
+        let calls = main.flat_map(|m| {
+            m.blocks.iter().filter_map(move |block| match block {
+                ContentBlock::ToolUse(tool) => Some(crate::ToolCall {
+                    seq: m.seq,
+                    turn_id: m.turn_id.clone(),
+                    tool_use_id: tool.tool_use_id.clone(),
+                    name: tool.name.clone(),
+                    input: tool.input_preview.clone(),
+                }),
+                _ => None,
+            })
+        });
+        Ok(calls
+            .filter(|call| names.contains(&call.name.as_str()))
+            .collect())
+    }
+
+    fn tool_outputs(
+        &self,
+        session: &SessionId,
+        calls: &[String],
+        after: Option<u32>,
+    ) -> Result<Vec<crate::ToolOutput>, StoreError> {
+        let outputs = self
+            .messages_after(session, after)
+            .into_iter()
+            .flat_map(|m| {
+                m.blocks.iter().filter_map(move |block| match block {
+                    ContentBlock::ToolResult(result) => Some(crate::ToolOutput {
+                        seq: m.seq,
+                        tool_use_id: result.tool_use_id.clone(),
+                        is_error: result.is_error,
+                        text: result.preview.clone(),
+                    }),
+                    _ => None,
+                })
+            });
+        Ok(outputs
+            .filter(|output| calls.contains(&output.tool_use_id))
+            .collect())
+    }
+
+    fn latest_messages(
         &self,
         sessions: &[SessionId],
-    ) -> Result<HashMap<SessionId, u32>, StoreError> {
+    ) -> Result<HashMap<SessionId, (u32, Timestamp)>, StoreError> {
         let mut out = HashMap::new();
         for m in &self.messages {
             if sessions.contains(&m.session) {
-                let seq = out.entry(m.session.clone()).or_insert(m.seq);
-                *seq = (*seq).max(m.seq);
+                let latest = out.entry(m.session.clone()).or_insert((m.seq, m.at));
+                *latest = (*latest).max((m.seq, m.at));
             }
         }
         Ok(out)
@@ -1133,6 +1507,146 @@ impl DeckStore for MemoryStore {
     }
 }
 
+fn bot_table_key(table: BotTable) -> u8 {
+    BotTable::ALL.iter().position(|t| *t == table).unwrap_or(0) as u8
+}
+
+impl MemoryStore {
+    fn newest_boot(&self) -> u64 {
+        let key = bot_table_key(BotTable::ServiceBoots);
+        self.bot_docs
+            .keys()
+            .filter(|(table, _)| *table == key)
+            .filter_map(|(_, id)| id.parse().ok())
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+impl BotControlStore for MemoryStore {
+    fn bot_control_load(&self) -> Result<Option<BotControlRow>, StoreError> {
+        Ok(self.bot_control.clone())
+    }
+
+    fn bot_control_commit(&mut self, commit: &BotControlCommit) -> Result<i64, StoreError> {
+        let revision = self.bot_control.as_ref().map_or(0, |row| row.revision);
+        // 本物と同じく、検査をすべて終えてから書く（途中で失敗したら何も書かない）。
+        if commit.control.is_some() && revision != commit.expected_revision {
+            return Err(StoreError::Conflict(format!(
+                "bot 制御の版が違う（今は {revision}、要求は {}）",
+                commit.expected_revision
+            )));
+        }
+        if self.fail_session_origin_writes
+            && commit
+                .docs
+                .iter()
+                .any(|(table, _, _)| *table == BotTable::SessionOrigins)
+        {
+            return Err(StoreError::Io("起動元の保存に失敗（試験）".into()));
+        }
+        let boots = bot_table_key(BotTable::ServiceBoots);
+        for rewrite in &commit.boots {
+            if rewrite.newest_only && self.newest_boot() != rewrite.boot {
+                return Err(StoreError::Conflict(format!(
+                    "起動 {} より新しい起動の記録がある",
+                    rewrite.boot
+                )));
+            }
+            if self.bot_docs.get(&(boots, crate::boot_id(rewrite.boot))) != Some(&rewrite.seen) {
+                return Err(StoreError::Conflict(format!(
+                    "起動 {} の記録が、読んだときと違う",
+                    rewrite.boot
+                )));
+            }
+        }
+        for (table, id, _) in &commit.docs {
+            if *table == BotTable::ServiceBoots {
+                return Err(StoreError::Conflict("起動の記録は上書きしない".into()));
+            }
+            if *table == BotTable::Requests
+                && self
+                    .bot_docs
+                    .contains_key(&(bot_table_key(*table), id.clone()))
+            {
+                return Err(StoreError::Conflict(format!("要求 {id} はもう記録した")));
+            }
+        }
+        let mut next = revision;
+        if let Some(body) = &commit.control {
+            next = revision + 1;
+            self.bot_control = Some(BotControlRow {
+                revision: next,
+                body: body.clone(),
+            });
+        }
+        for rewrite in &commit.boots {
+            self.bot_docs
+                .insert((boots, crate::boot_id(rewrite.boot)), rewrite.body.clone());
+        }
+        self.bot_audit.extend(commit.audit.iter().cloned());
+        for (table, id, body) in &commit.docs {
+            self.bot_docs
+                .insert((bot_table_key(*table), id.clone()), body.clone());
+        }
+        for (table, id) in &commit.remove {
+            self.bot_docs.remove(&(bot_table_key(*table), id.clone()));
+        }
+        Ok(next)
+    }
+
+    fn bot_boot_open(
+        &mut self,
+        _at: Timestamp,
+        body: &dyn Fn(u64) -> String,
+    ) -> Result<u64, StoreError> {
+        let boot = self.newest_boot() + 1;
+        self.bot_docs.insert(
+            (bot_table_key(BotTable::ServiceBoots), crate::boot_id(boot)),
+            body(boot),
+        );
+        Ok(boot)
+    }
+
+    fn set_bot_reader_rule(&mut self, rule: crate::BotReaderRule) {
+        self.bot_reader_rule = Some(rule);
+    }
+
+    /// `min_reader` を持たないので、決まりの答えだけを版にして返す。
+    fn refresh_min_reader(&mut self, at: Timestamp) -> Result<u32, StoreError> {
+        let bodies = |table| -> Result<Vec<String>, StoreError> {
+            Ok(self.bot_docs(table)?.into_iter().map(|(_, b)| b).collect())
+        };
+        let rows = crate::BotReaderRows {
+            control: self.bot_control.as_ref().map(|row| row.body.clone()),
+            issuance: bodies(BotTable::Issuance)?,
+            test_ideas: bodies(BotTable::TestIdeas)?,
+        };
+        let needed = self.bot_reader_rule.is_some_and(|rule| rule(&rows, at));
+        Ok(if needed { 45 } else { 22 })
+    }
+
+    fn bot_doc(&self, table: BotTable, id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .bot_docs
+            .get(&(bot_table_key(table), id.to_string()))
+            .cloned())
+    }
+
+    fn bot_docs(&self, table: BotTable) -> Result<Vec<(String, String)>, StoreError> {
+        let key = bot_table_key(table);
+        Ok(self
+            .bot_docs
+            .iter()
+            .filter(|((k, _), _)| *k == key)
+            .map(|((_, id), body)| (id.clone(), body.clone()))
+            .collect())
+    }
+
+    fn bot_audit(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+        Ok(self.bot_audit.iter().rev().take(limit).cloned().collect())
+    }
+}
 #[cfg(test)]
 mod tests {
     use deck_api::{
@@ -1183,6 +1697,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -1333,6 +1848,7 @@ mod tests {
             last_message_preview: None,
             started_at: None,
             restart_handling: None,
+            paused_for_update: None,
         };
         store
             .commit(at(), vec![DeckEvent::SessionUpdated(session)])

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use deck_agent::{
-    AgentError, AgentRuntime, ApprovalAnswer, ApprovalChoice, ApprovalExpiry, CliChild,
+    AgentError, AgentRuntime, ApprovalAnswer, ApprovalChoice, ApprovalExpiry, CliChild, CliInput,
     CliLauncher, CliReader, CliRuntime, CliWriter, CodexAppServerExecutor, CodexFaults,
     CodexProfile, Executor, ExecutorRoute, ExecutorSession, FrameWrite, LaunchGeneration,
     LaunchSpec, ProcessExit, REQUIRED_CAPABILITIES,
@@ -194,8 +194,17 @@ impl World {
 
 pub struct Writer(World);
 pub struct Reader(Receiver<String>);
+/// 標準入力。捨てると閉じる。
+struct Input(World);
 
-impl CliWriter for Writer {
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.0.closes.fetch_add(1, Ordering::SeqCst);
+        self.0.crash();
+    }
+}
+
+impl CliInput for Input {
     fn write_line(&mut self, line: &str) -> Result<(), AgentError> {
         if self.0.gone.load(Ordering::SeqCst) {
             return Err(AgentError::Exited { code: None });
@@ -218,11 +227,11 @@ impl CliWriter for Writer {
             },
         }
     }
+}
 
-    fn close_stdin(&mut self) -> Result<(), AgentError> {
-        self.0.closes.fetch_add(1, Ordering::SeqCst);
-        self.0.crash();
-        Ok(())
+impl CliWriter for Writer {
+    fn take_input(&mut self) -> Option<Box<dyn CliInput>> {
+        Some(Box::new(Input(self.0.clone())))
     }
 
     fn kill(&mut self) -> Result<(), AgentError> {

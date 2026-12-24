@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# #246 の有効化ビルド。配布ビルドの入口はこの feature だけで、deck-store の同名 feature へ転送する。
+# 別の crate が deck-store の feature だけを有効にした構成は、コンパイルを断る（`service.rs` の確かめ）。
+decision_explanation_ordinary_enrollment = ["deck-store/decision_explanation_ordinary_enrollment"]
+
 [dependencies]
 # HTTP サーバー、ルーティング、SSE（keep-alive のコメント行まで持つ）。
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
@@ -18,6 +23,11 @@ deck-store = { path = "../deck-store" }
 flate2 = "1"
 # 同じく brotli も1回だけ作って使い回す（WASM は gzip より3割ほど小さくなる）。重いので裏で作る。
 brotli = "9"
+# プレビューの入口（#102）：dev server の応答の頭を読む。
+httparse = "1"
+# 同じく、WebSocket に替わった接続（axum が使っている hyper から受け取る）を双方向に流す。
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 serde.workspace = true
 # クラウド接続のトークンと書類の版を、ハッシュで持つ。
 sha2 = "0.10"
@@ -27,7 +37,7 @@ schemars.workspace = true
 # Linux の /proc と /sys を自分で読むより、Mac で開発用に動かしたときも同じ値が取れるため。
 sysinfo = { version = "0.40", default-features = false, features = ["component", "disk", "system"] }
 # axum の実行環境。保存と子プロセスの操作は同期の処理なので spawn_blocking に出す。
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 # SSE に流すストリームを、tokio のチャネルから作る。
 tokio-stream = "0.1"
 # Accept-Encoding: gzip への圧縮（SSE は圧縮しない）。
@@ -40,14 +50,21 @@ tempfile = "3"
 # 掲示板の review.command を打ち切るとき、包みのスクリプトが起こした孫までプロセスグループごと止める
 # （unsafe_code を禁じているので libc::kill は使えない）。
 # tempfile が同じ版で使っているので、新しく取ってくるものはない。
-rustix = { version = "1", features = ["fs", "process"] }
+# 端末（#170）の窓の大きさと、前面で動いているものも、これで読む。
+rustix = { version = "1", features = ["fs", "process", "termios"] }
+# 作業場所で開くターミナル（#170）：シェルを擬似端末につないで起こす。制御端末を付けるところが unsafe に
+# なるので、自分で書かずに任せる。中身は rustix と tokio だけ。
+pty-process = { version = "0.5.4", features = ["async"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
+# 判断の説明パック（#246）の試験で保存した行（パック・原因・登録）を直接数えるのと、保存の途中で失敗する形
+# （トリガー）を SQLite に仕込む試験に使う（deck-store の試験と同じ版・設定）。
+rusqlite = { version = "0.41", features = ["bundled"] }
 # アイコンの登録の試験で送る PNG を作る（deck-store が使うのと同じ crate）。
 image = { version = "0.25", default-features = false, features = ["png"] }
 # 30秒ごとのコメント行を、時計を進めて確かめる。
-tokio = { version = "1", features = ["io-util", "test-util"] }
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

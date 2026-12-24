@@ -5,19 +5,19 @@
 use crate::view::load::Loaded;
 use deck_api::{AgentDefaults, HarnessesResponse, ProjectId, SettingsTarget};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::models::{self, Choice};
 use crate::sync::Shared;
 use crate::view::load::load;
 use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle};
+use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 
 #[component]
 pub fn ModelsPage(shared: Shared) -> impl IntoView {
     let defaults = load(client::fetch_agent_defaults);
     let harnesses = load(client::fetch_harnesses);
-    let projects = Memo::new(move |_| {
+    let projects = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref().map_or_else(Vec::new, |s| {
                 s.projects
@@ -27,7 +27,7 @@ pub fn ModelsPage(shared: Shared) -> impl IntoView {
             })
         })
     });
-    let sessions = Memo::new(move |_| {
+    let sessions = memo(move |_| {
         shared
             .snapshot
             .with(|s| s.as_ref().map_or_else(Vec::new, models::session_rows))
@@ -172,7 +172,7 @@ fn ProjectRow(
     id: ProjectId,
     name: String,
 ) -> impl IntoView {
-    let saved = Memo::new({
+    let saved = memo({
         let id = id.clone();
         move |_| {
             shared.snapshot.with(|s| {
@@ -184,13 +184,13 @@ fn ProjectRow(
     });
     let edit = RwSignal::new(None::<Choice>);
     // 保存が反映されて手元と同じになったら、保存してある値を追いかけるのに戻る。
-    Effect::new(move |_| {
+    effect(move |_| {
         let saved = saved.get();
         if edit.with_untracked(|e| e.as_ref() == Some(&saved)) {
             edit.set(None);
         }
     });
-    let shown = Memo::new(move |_| edit.get().unwrap_or_else(|| saved.get()));
+    let shown = memo(move |_| edit.get().unwrap_or_else(|| saved.get()));
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     // 保存できたら手応えを出す。もう一度選び直すまで出しておく（#357）。
@@ -219,14 +219,14 @@ fn ProjectRow(
                     "モデル "
                     <select
                         aria-label=format!("{name} のモデル")
-                        on:change=move |ev| {
+                        on:change=change_fn(move |ev| {
                             let value = event_target_value(&ev);
                             let model = (!value.is_empty()).then_some(value);
                             let next = values
                                 .with_value(|v| models::with_model(v, &shown.get_untracked(), model));
                             edit.set(Some(next));
                             saved_note.set(false);
-                        }
+                        })
                     >
                         {move || {
                             let current = shown.get().model;
@@ -251,11 +251,11 @@ fn ProjectRow(
                     "推論の強さ "
                     <select
                         aria-label=format!("{name} の推論の強さ")
-                        on:change=move |ev| {
+                        on:change=change_fn(move |ev| {
                             let effort = models::parse_effort(&event_target_value(&ev));
                             edit.set(Some(Choice { effort, ..shown.get_untracked() }));
                             saved_note.set(false);
-                        }
+                        })
                     >
                         {move || {
                             let current = shown.get();
@@ -278,7 +278,7 @@ fn ProjectRow(
                 <button
                     type="button"
                     disabled=move || busy.get() || shown.get() == saved.get()
-                    on:click=save
+                    on:click=click_fn(save)
                 >
                     {move || if busy.get() { "保存中…" } else { "保存" }}
                 </button>
@@ -296,7 +296,7 @@ fn ProjectRow(
 /// 企画1件のハーネス。直していない間は、保存してある値を追いかける。
 #[component]
 fn HarnessRow(harnesses: Loaded<HarnessesResponse>, id: ProjectId, name: String) -> impl IntoView {
-    let saved = Memo::new({
+    let saved = memo({
         let id = id.clone();
         move |_| {
             harnesses
@@ -305,8 +305,8 @@ fn HarnessRow(harnesses: Loaded<HarnessesResponse>, id: ProjectId, name: String)
         }
     });
     let edit = RwSignal::new(None::<Option<deck_api::HarnessRef>>);
-    let shown = Memo::new(move |_| edit.get().unwrap_or_else(|| saved.get()));
-    let options = Memo::new(move |_| {
+    let shown = memo(move |_| edit.get().unwrap_or_else(|| saved.get()));
+    let options = memo(move |_| {
         let current = shown.get();
         harnesses.data.with(|h| {
             h.as_ref()
@@ -347,12 +347,12 @@ fn HarnessRow(harnesses: Loaded<HarnessesResponse>, id: ProjectId, name: String)
                     "ハーネス "
                     <select
                         aria-label=format!("{name} のハーネス")
-                        on:change=move |ev| {
+                        on:change=change_fn(move |ev| {
                             let value = event_target_value(&ev);
                             let next = options.with_untracked(|o| models::parse_harness(o, &value));
                             edit.set(Some(next));
                             saved_note.set(false);
-                        }
+                        })
                     >
                         {move || {
                             let current = shown.get();
@@ -375,7 +375,7 @@ fn HarnessRow(harnesses: Loaded<HarnessesResponse>, id: ProjectId, name: String)
                 <button
                     type="button"
                     disabled=move || busy.get() || shown.get() == saved.get()
-                    on:click=save
+                    on:click=click_fn(save)
                 >
                     {move || if busy.get() { "保存中…" } else { "保存" }}
                 </button>

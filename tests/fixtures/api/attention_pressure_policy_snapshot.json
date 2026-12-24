@@ -1,0 +1,25 @@
+{
+  "blocked_stages": [
+    "L2"
+  ],
+  "config_generation": 3,
+  "needs_hold_limit_confirmation": true,
+  "policy": {
+    "daily_target": 20,
+    "effective_hold_limit": 10,
+    "l1": {
+      "release_below_or_at": 3,
+      "release_source": "default",
+      "trigger": 5
+    },
+    "l2": null,
+    "l3": {
+      "release_below_or_at": null,
+      "release_source": null,
+      "trigger": 10
+    },
+    "max_concurrent_auto_generations": null,
+    "mode": "observe"
+  },
+  "project": "project-deck"
+}

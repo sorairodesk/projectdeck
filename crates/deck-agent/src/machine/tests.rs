@@ -3,6 +3,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::{LimitSignal, RateLimitKind};
 
 fn now() -> Timestamp {
     Timestamp::parse_rfc3339("2026-12-01T09:30:00Z").unwrap()
@@ -964,4 +965,207 @@ fn edits_that_lower_the_tier_record_it_and_denied_tiers_are_refused() {
         "{error:?}"
     );
     assert!(machine.permissions.contains_key("req-1"));
+}
+
+/// 許可待ちで止めない決まり（#810）を渡した作業用のセッション。
+fn autonomous_machine(dir: &crate::testing::TempDir, policy: crate::RiskPolicy) -> Machine {
+    let mut spec = LaunchSpec::work(dir.path());
+    spec.risk_policy = policy;
+    // CLI に渡すモードは `default` になるので、利用者の設定のモードは効かない。
+    spec.permission_mode = Some("bypassPermissions".into());
+    spec.autonomy = Some(crate::WorkAutonomy::new(Some("develop")).unwrap());
+    machine_for(spec)
+}
+
+fn bash(request_id: &str, command: &str) -> Value {
+    can_use(request_id, "Bash", json!({ "command": command }))
+}
+
+fn behavior(out: &Output) -> String {
+    reply(out)["response"]["response"]["behavior"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn an_autonomous_session_goes_on_and_asks_only_what_it_cannot_undo() {
+    let dir = crate::testing::TempDir::new();
+    let mut machine = autonomous_machine(&dir, crate::RiskPolicy::default());
+    send(&mut machine, "work", "t1");
+
+    // 読むだけのものは、記録も残さずに許す。
+    let out = feed(&mut machine, bash("r1", "git status && ls"));
+    assert_eq!(behavior(&out), "allow");
+    assert!(out.events.is_empty(), "{:?}", out.events);
+
+    // 書くものは許して、記録を残す。利用者は待たせない。
+    let out = feed(&mut machine, bash("r2", "mkdir -p docs"));
+    assert_eq!(behavior(&out), "allow");
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert_eq!(item.by_policy, Some(true));
+    assert_eq!(item.risk, Some(deck_api::RiskTier::ReversibleWrite));
+    assert!(matches!(out.events[1], DeckEvent::AttentionResolved(_)));
+
+    // 読めない書き方は、実行せずに書き直し方を返す。
+    let out = feed(&mut machine, bash("r3", "cargo test"));
+    assert_eq!(behavior(&out), "deny");
+    let message = reply(&out)["response"]["response"]["message"].to_string();
+    assert!(message.contains("--locked"), "{message}");
+
+    // 戻せないものは、理由を添えて聞く。「以後も許可」は出さない。
+    let mut line = bash("r4", "ls && git push origin main");
+    line["request"]["permission_suggestions"] = json!([{
+        "type": "addRules", "behavior": "allow", "destination": "session",
+        "rules": [{ "toolName": "Bash", "ruleContent": "git push:*" }],
+    }]);
+    let out = feed(&mut machine, line);
+    assert!(out.replies.is_empty());
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert_eq!(item.by_policy, None);
+    assert_eq!(item.risk, Some(deck_api::RiskTier::Irreversible));
+    assert!(
+        item.ask.starts_with("Bash を使ってよいですか（"),
+        "{}",
+        item.ask
+    );
+    assert_eq!(session_of(&out).state, SessionState::WaitingPermission);
+    let out = machine
+        .answer_permission(
+            "r4",
+            PermissionDecision::Allow {
+                remember: true,
+                updated_input: None,
+            },
+            now(),
+        )
+        .unwrap();
+    let response = &reply(&out)["response"]["response"];
+    assert_eq!(response["behavior"], "allow");
+    assert!(response.get("updatedPermissions").is_none(), "{response}");
+}
+
+#[test]
+fn an_autonomous_session_that_changed_its_mode_asks_again() {
+    let dir = crate::testing::TempDir::new();
+    let mut machine = autonomous_machine(&dir, crate::RiskPolicy::default());
+    feed(
+        &mut machine,
+        json!({ "type": "system", "subtype": "init", "permissionMode": "auto" }),
+    );
+    send(&mut machine, "work", "t1");
+    let out = feed(&mut machine, bash("r1", "ls"));
+    assert!(out.replies.is_empty(), "毎回聞くモードでなければ許さない");
+}
+
+#[test]
+fn the_risk_policy_still_refuses_in_an_autonomous_session() {
+    let dir = crate::testing::TempDir::new();
+    let policy = crate::RiskPolicy {
+        irreversible: crate::TierAction::Deny,
+        ..crate::RiskPolicy::default()
+    };
+    let mut machine = autonomous_machine(&dir, policy);
+    send(&mut machine, "work", "t1");
+    assert_eq!(behavior(&feed(&mut machine, bash("r1", "ls"))), "allow");
+    assert_eq!(
+        behavior(&feed(&mut machine, bash("r2", "cargo install x"))),
+        "deny"
+    );
+}
+
+/// 答えを直して許すときも、同じ決まりで段階を見る。
+#[test]
+fn editing_an_autonomous_question_cannot_raise_the_tier() {
+    let dir = crate::testing::TempDir::new();
+    let policy = crate::RiskPolicy {
+        irreversible: crate::TierAction::Deny,
+        ..crate::RiskPolicy::default()
+    };
+    let mut machine = autonomous_machine(&dir, policy);
+    // 毎回聞くモードでなくして、読むだけの操作を開いたままにする。
+    feed(
+        &mut machine,
+        json!({ "type": "system", "subtype": "init", "permissionMode": "auto" }),
+    );
+    send(&mut machine, "work", "t1");
+    feed(&mut machine, bash("r1", "ls"));
+    let error = allow_edited(
+        &mut machine,
+        "r1",
+        json!({ "command": "ls && cargo install x" }),
+    )
+    .unwrap_err();
+    assert!(matches!(error, AgentError::EditRefused(_)), "{error:?}");
+}
+
+fn limit_event(info: Value) -> Value {
+    json!({ "type": "rate_limit_event", "rate_limit_info": info })
+}
+
+fn failed_result(turn: &str, text: &str) -> Value {
+    json!({
+        "type": "result", "subtype": "success", "is_error": true, "num_turns": 1,
+        "result": text, "user_message_uuids": [turn],
+    })
+}
+
+/// 枠切れの行が出るのは1回目だけで、同じプロセスの2回目は失敗の文だけになる。どちらも知らせにする。
+#[test]
+fn a_second_limit_in_the_same_process_is_seen_from_the_result_text() {
+    let mut machine = machine();
+    feed(
+        &mut machine,
+        json!({ "type": "system", "subtype": "init", "model": "claude-opus-x" }),
+    );
+    let reset = now().unix_secs() + 3600;
+    let text = "You've hit your session limit · resets 7pm (Asia/Tokyo)";
+    send(&mut machine, "1つ目", "t1");
+    let event = json!({ "status": "rejected", "rateLimitType": "five_hour", "resetsAt": reset });
+    let mut limits = feed(&mut machine, limit_event(event)).limits;
+    let out = feed(&mut machine, failed_result("t1", text));
+    assert!(turn_finished(&out).is_error);
+    limits.extend(out.limits);
+    send(&mut machine, "2つ目", "t2");
+    limits.extend(feed(&mut machine, failed_result("t2", text)).limits);
+
+    let found: Vec<_> = limits
+        .iter()
+        .map(|seen| {
+            let LimitSignal::Hit(limit) = seen.signal else {
+                panic!("{seen:?}");
+            };
+            assert_eq!(seen.session.0, "s1");
+            assert_eq!(seen.host.0, "host");
+            assert_eq!(seen.model.as_deref(), Some("claude-opus-x"));
+            assert_eq!(limit.kind, RateLimitKind::Session);
+            let turn = seen.turn.as_ref().map(|turn| turn.0.as_str());
+            (turn, limit.until.map(|at| at.unix_secs()))
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (Some("t1"), Some(reset)),
+            (Some("t1"), None),
+            (Some("t2"), None)
+        ]
+    );
+}
+
+#[test]
+fn ordinary_lines_give_no_limit_and_allowed_ones_say_so() {
+    let mut machine = machine();
+    send(&mut machine, "お願い", "t1");
+    assert!(feed(&mut machine, result_line(0.1)).limits.is_empty());
+    send(&mut machine, "お願い", "t2");
+    let out = feed(&mut machine, failed_result("t2", "API Error: 500"));
+    assert!(out.limits.is_empty());
+    let limits = feed(&mut machine, limit_event(json!({ "status": "allowed" }))).limits;
+    assert_eq!(limits.len(), 1);
+    assert_eq!(limits[0].signal, LimitSignal::Allowed);
 }

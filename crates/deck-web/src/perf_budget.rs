@@ -4,6 +4,7 @@
 //! 判定に要る回数は deck-api の [`PerfOp::budget_ms`]・[`PerfOp::label`]・[`PERF_MIN_COUNT`] を読む
 //! （サービスの週に1回の見張りと同じ表、#689）。決めた理由は deck-api の `perf.rs` の説明。
 
+use crate::sort::SmallSort;
 use deck_api::{PERF_MIN_COUNT, PERF_PATH, PerfOp, PerfOpStats, PerfReport};
 
 /// 数える日数の選択肢。サービスの既定は 7、上限は 30。
@@ -95,7 +96,7 @@ pub fn rows(report: &PerfReport) -> Vec<PerfRow> {
             }
         })
         .collect();
-    rows.sort_by_key(|row| row.verdict != Verdict::Over);
+    rows.small_sort_by_key(|row| row.verdict != Verdict::Over);
     rows
 }
 
@@ -133,6 +134,32 @@ pub fn duration(ms: u32) -> String {
     } else {
         format!("{ms} ms")
     }
+}
+
+/// 画面の説明に出す目標の一文。値は判定と同じ [`budget_ms`] から作る。
+pub fn budget_hint() -> String {
+    hint(
+        budget_ms(PerfOp::Startup),
+        budget_ms(PerfOp::SearchResults),
+        budget_ms(PerfOp::Home),
+    )
+}
+
+fn hint(startup: u32, search: u32, page: u32) -> String {
+    // ちょうどの秒は、文の中では小数を付けない。
+    let text = |ms: u32| {
+        if ms >= 1_000 && ms.is_multiple_of(1_000) {
+            format!("{} 秒", ms / 1_000)
+        } else {
+            duration(ms)
+        }
+    };
+    format!(
+        "目標は、起動 {}・探す {}・画面を開く {}です。",
+        text(startup),
+        text(search),
+        text(page)
+    )
 }
 
 /// 読み出しのパス。
@@ -218,6 +245,18 @@ mod tests {
         assert!(summary(&fine).contains("すべて目標の中"));
         let over = rows(&report(vec![stats(PerfOp::Home, 30, 3_000)]));
         assert_eq!(summary(&over), "1 個の操作が目標を超えています。");
+    }
+
+    #[test]
+    fn hint_shows_the_budgets() {
+        assert_eq!(
+            budget_hint(),
+            "目標は、起動 2 秒・探す 200 ms・画面を開く 1 秒です。"
+        );
+        assert_eq!(
+            hint(1_500, 300, 3_000),
+            "目標は、起動 1.5 秒・探す 300 ms・画面を開く 3 秒です。"
+        );
     }
 
     #[test]

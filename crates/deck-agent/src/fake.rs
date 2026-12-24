@@ -11,9 +11,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use deck_api::{DeckEvent, IssueText, SendOutcome, SessionId, TurnId};
 
 use crate::{
-    AgentError, AgentRuntime, CliChild, CliLauncher, CliReader, CliWriter, IdeaDrafter, ImageInput,
-    LaunchSpec, PermissionDecision, PrReviewRequest, PrReviewer, PrVerdict, ProcessExit, StartFrom,
-    StartedSession,
+    AgentError, AgentRuntime, CliChild, CliInput, CliLauncher, CliReader, CliWriter, IdeaDrafter,
+    ImageInput, LaunchSpec, PermissionDecision, PrReviewRequest, PrReviewer, PrVerdict,
+    ProcessExit, StartFrom, StartedSession,
 };
 
 /// 起動ごとに、決めた行を stdout に返す子プロセスを作る。起動の設定と、stdin に書かれた行を記録する。
@@ -64,7 +64,7 @@ impl CliLauncher for FakeCliLauncher {
             pid: 10_000 + launched.len() as u32,
             stdin: FakeCliWriter {
                 written,
-                stdin_closed: false,
+                input_taken: false,
                 exit: Arc::clone(&exit),
             },
             stdout: FakeCliReader {
@@ -79,29 +79,44 @@ impl CliLauncher for FakeCliLauncher {
 #[derive(Debug)]
 pub struct FakeCliWriter {
     written: Arc<Mutex<Vec<String>>>,
-    stdin_closed: bool,
+    input_taken: bool,
     exit: Arc<Mutex<Option<ProcessExit>>>,
 }
 
-impl CliWriter for FakeCliWriter {
+/// [`FakeCliWriter`] の標準入力。
+struct FakeCliInput {
+    written: Arc<Mutex<Vec<String>>>,
+    exit: Arc<Mutex<Option<ProcessExit>>>,
+}
+
+impl CliInput for FakeCliInput {
     fn write_line(&mut self, line: &str) -> Result<(), AgentError> {
         if let Some(exit) = *self.exit.lock().unwrap() {
             return Err(AgentError::Exited { code: exit.code });
         }
-        if self.stdin_closed {
-            return Err(AgentError::Io("stdin は閉じている".into()));
-        }
         self.written.lock().unwrap().push(line.to_string());
         Ok(())
     }
+}
 
-    fn close_stdin(&mut self) -> Result<(), AgentError> {
-        self.stdin_closed = true;
+impl Drop for FakeCliInput {
+    fn drop(&mut self) {
         self.exit
             .lock()
             .unwrap()
             .get_or_insert(ProcessExit { code: Some(0) });
-        Ok(())
+    }
+}
+
+impl CliWriter for FakeCliWriter {
+    fn take_input(&mut self) -> Option<Box<dyn CliInput>> {
+        if std::mem::replace(&mut self.input_taken, true) {
+            return None;
+        }
+        Some(Box::new(FakeCliInput {
+            written: Arc::clone(&self.written),
+            exit: Arc::clone(&self.exit),
+        }))
     }
 
     fn kill(&mut self) -> Result<(), AgentError> {
@@ -119,7 +134,7 @@ impl CliWriter for FakeCliWriter {
     fn wait(&mut self) -> Result<ProcessExit, AgentError> {
         // 偽物は自分では終わらないので、終わらせずに待つとテストが止まる。その使い方は誤りとして断る。
         self.try_wait()?.ok_or_else(|| {
-            AgentError::Io("FakeCliWriter は close_stdin か kill のあとで待つ".into())
+            AgentError::Io("FakeCliWriter は標準入力を閉じるか kill のあとで待つ".into())
         })
     }
 }
@@ -173,6 +188,8 @@ pub struct FakeAgentRuntime {
     pub pending_events: VecDeque<DeckEvent>,
     /// `drain_spans` で返す実行の記録。
     pub pending_spans: Vec<deck_api::TraceSpan>,
+    /// `drain_limits` で返す利用枠の知らせ。
+    pub pending_limits: Vec<crate::LimitSeen>,
     owned: Vec<SessionId>,
     started: u32,
     turns: u32,
@@ -292,6 +309,10 @@ impl AgentRuntime for FakeAgentRuntime {
 
     fn drain_spans(&mut self) -> Vec<deck_api::TraceSpan> {
         std::mem::take(&mut self.pending_spans)
+    }
+
+    fn drain_limits(&mut self) -> Vec<crate::LimitSeen> {
+        std::mem::take(&mut self.pending_limits)
     }
 
     fn live_sessions(&self) -> Vec<SessionId> {
@@ -475,6 +496,9 @@ mod tests {
     fn spec() -> LaunchSpec {
         LaunchSpec {
             role: SessionRole::Chat,
+            started_by: crate::StartedBy::Bot,
+            bot_work: false,
+            bot_repos: Vec::new(),
             cwd: PathBuf::from("/tmp"),
             start: StartFrom::New,
             prompt: None,
@@ -498,6 +522,7 @@ mod tests {
             push_branch: None,
             plugin_dirs: vec![],
             claude_account: None,
+            autonomy: None,
         }
     }
 
@@ -512,7 +537,8 @@ mod tests {
             ..
         } = launcher.launch(&spec()).unwrap();
         let reader = thread::spawn(move || stdout.read_line().unwrap());
-        stdin.write_line(r#"{"type":"control_request"}"#).unwrap();
+        let mut input = stdin.take_input().unwrap();
+        input.write_line(r#"{"type":"control_request"}"#).unwrap();
         assert_eq!(
             reader.join().unwrap().as_deref(),
             Some(r#"{"type":"system","subtype":"init"}"#)
@@ -527,7 +553,7 @@ mod tests {
         stdin.kill().unwrap();
         assert_eq!(stdin.wait().unwrap(), ProcessExit { code: None });
         assert_eq!(
-            stdin.write_line("x"),
+            input.write_line("x"),
             Err(AgentError::Exited { code: None })
         );
         assert!(
@@ -544,7 +570,7 @@ mod tests {
             mut stdout,
             ..
         } = launcher.launch(&spec()).unwrap();
-        stdin.close_stdin().unwrap();
+        drop(stdin.take_input());
         assert_eq!(stdin.wait().unwrap(), ProcessExit { code: Some(0) });
         assert_eq!(stdout.read_line().unwrap(), None);
     }

@@ -1,0 +1,397 @@
+//! bot が送る文の入口（#773）の試験のうち、本物の停止・保護を境界に差し込むもの。動きの全体は
+//! `tests/api/bot_outbox.rs`。
+
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use deck_agent::{
+    AgentError, AgentRuntime, ImageInput, LaunchSpec, PermissionDecision, StartedSession,
+};
+use deck_store::QueueTarget;
+
+use super::*;
+use crate::coordinator::GLOBAL_COORDINATOR;
+use crate::service::bot_control::scope;
+use crate::service::bot_send::BotSent;
+use deck_agent::fake::RuntimeCall;
+
+/// 外から呼び出しを見られる runtime。bot の仕事の印は [`Shared::marks`] に残す。
+#[derive(Clone, Default)]
+pub(super) struct Shared {
+    pub(super) fake: Arc<Mutex<FakeAgentRuntime>>,
+    marks: Arc<Mutex<Vec<SessionId>>>,
+    /// 次の送信を、この失敗にする。
+    pub(super) fail_send: Arc<Mutex<Option<AgentError>>>,
+}
+
+impl AgentRuntime for Shared {
+    fn executor_name(&self) -> &'static str {
+        lock(&self.fake).executor_name()
+    }
+    fn live_sessions(&self) -> Vec<SessionId> {
+        lock(&self.fake).live_sessions()
+    }
+    fn start(&mut self, spec: LaunchSpec) -> Result<StartedSession, AgentError> {
+        lock(&self.fake).start(spec)
+    }
+    fn send(&mut self, id: &SessionId, text: &str) -> Result<SendOutcome, AgentError> {
+        if let Some(error) = lock(&self.fail_send).take() {
+            return Err(error);
+        }
+        lock(&self.fake).send(id, text)
+    }
+    fn send_with_images(
+        &mut self,
+        id: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+    ) -> Result<SendOutcome, AgentError> {
+        lock(&self.fake).send_with_images(id, text, images)
+    }
+    fn mark_bot_work(&mut self, id: &SessionId) -> Result<(), AgentError> {
+        lock(&self.marks).push(id.clone());
+        Ok(())
+    }
+    fn answer_permission(
+        &mut self,
+        id: &SessionId,
+        request: &str,
+        decision: PermissionDecision,
+    ) -> Result<(), AgentError> {
+        lock(&self.fake).answer_permission(id, request, decision)
+    }
+    fn interrupt(&mut self, id: &SessionId) -> Result<(), AgentError> {
+        lock(&self.fake).interrupt(id)
+    }
+    fn close(&mut self, id: &SessionId) -> Result<(), AgentError> {
+        lock(&self.fake).close(id)
+    }
+    fn drain_events(&mut self) -> Vec<DeckEvent> {
+        lock(&self.fake).drain_events()
+    }
+}
+
+pub(super) fn session() -> SessionId {
+    SessionId("worker".into())
+}
+
+fn global() -> CoordinatorId {
+    CoordinatorId(GLOBAL_COORDINATOR.into())
+}
+
+pub(super) fn record(h: &Harness, event: DeckEvent) {
+    let mut inner = lock(&h.service.inner);
+    let now = h.service.clock.now();
+    h.service.record(&mut inner, now, event).unwrap();
+}
+
+pub(super) fn state(h: &Harness, state: SessionState) {
+    record(
+        h,
+        DeckEvent::SessionUpdated(AgentSession {
+            id: session(),
+            provider: Provider::ClaudeCode,
+            role: Some(SessionRole::Work),
+            ownership: Ownership::Owned(OwnedProcess { pid: 1 }),
+            state,
+            observed: None,
+            freshness: Freshness::Fresh,
+            host: HostId("h".into()),
+            cwd: Some("/tmp".into()),
+            name: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            cli_version: None,
+            parent: None,
+            usage: None,
+            context_tokens: None,
+            last_message_preview: None,
+            started_at: None,
+            restart_handling: None,
+            paused_for_update: None,
+        }),
+    );
+}
+
+/// 手動で始めた作業のセッションが1つ、待機しているサービス。
+pub(super) fn sending() -> (Harness, Shared) {
+    let h = harness();
+    let runtime = Shared::default();
+    let mut spec = LaunchSpec::work("/tmp");
+    spec.session_id = Some(session());
+    lock(&runtime.fake).start(spec).unwrap();
+    *lock(&h.service.runtime) = Box::new(runtime.clone());
+    h.service.poll_works().unwrap();
+    state(&h, SessionState::Idle);
+    record(
+        &h,
+        DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Work(WorkRef {
+                project: project(),
+                repo: repo(),
+                issue: IssueNumber(1),
+            }),
+            session: session(),
+        }),
+    );
+    (h, runtime)
+}
+
+pub(super) fn sent(runtime: &Shared) -> Vec<String> {
+    lock(&runtime.fake)
+        .calls
+        .iter()
+        .filter_map(|call| match call {
+            RuntimeCall::Send { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn launches(runtime: &Shared) -> usize {
+    let fake = lock(&runtime.fake);
+    fake.calls
+        .iter()
+        .filter(|call| matches!(call, RuntimeCall::Start(_)))
+        .count()
+}
+
+pub(super) fn bot_send(h: &Harness, text: &str) -> BotSent {
+    let mut runtime = lock(&h.service.runtime);
+    h.service
+        .bot_send_to_session(runtime.as_mut(), &session(), text, &[])
+        .unwrap()
+}
+
+fn deliver(h: &Harness) {
+    let mut runtime = lock(&h.service.runtime);
+    h.service.deliver_queued(runtime.as_mut());
+}
+
+pub(super) fn resume(h: &Harness) {
+    h.service.bot_drive().unwrap();
+    h.service.bot_test_command(BotOperation::Resume);
+    assert!(h.service.bot_running());
+}
+
+pub(super) fn outbox(h: &Harness, target: &QueueTarget) -> usize {
+    lock(&h.service.inner)
+        .store
+        .bot_messages_for(target)
+        .unwrap()
+        .len()
+}
+
+/// 確かめたあと、渡す直前に止まったら、渡さず、順番待ちにも入れない。
+#[test]
+fn a_pause_right_before_a_bot_message_is_sent_sends_and_queues_nothing() {
+    let (h, runtime) = sending();
+    h.service.bot_test_pause_at("bot_send");
+    assert_eq!(bot_send(&h, "直して"), BotSent::Held);
+    assert!(sent(&runtime).is_empty() && lock(&runtime.marks).is_empty());
+    assert_eq!(outbox(&h, &QueueTarget::Session(session())), 0);
+    resume(&h);
+    assert!(matches!(bot_send(&h, "直して"), BotSent::Sent(_)));
+    assert_eq!(sent(&runtime), ["直して"]);
+    assert_eq!(*lock(&runtime.marks), [session()]);
+}
+
+/// ためた発言を渡す直前に止まっても渡らず、再開後に1回だけ渡る。
+#[test]
+fn a_pause_right_before_a_queued_bot_message_is_delivered_keeps_it() {
+    let (h, runtime) = sending();
+    state(&h, SessionState::Working);
+    assert!(matches!(bot_send(&h, "直して"), BotSent::Queued(_)));
+    state(&h, SessionState::Idle);
+    h.service.bot_test_pause_at("bot_deliver");
+    deliver(&h);
+    assert!(!h.service.bot_running(), "境界に当たっていない");
+    assert!(sent(&runtime).is_empty() && lock(&runtime.marks).is_empty());
+    resume(&h);
+    deliver(&h);
+    deliver(&h);
+    assert_eq!(sent(&runtime), ["直して"]);
+    assert_eq!(*lock(&runtime.marks), [session()]);
+}
+
+/// リポジトリの保護中は、新しい発言は断り、ためた発言は残す。全体の保護でも同じ。
+#[test]
+fn a_protected_scope_holds_bot_messages_until_it_is_lifted() {
+    for held in [
+        scope::repo_all("Example/Project-Deck"),
+        scope::instance_all(),
+    ] {
+        let (h, runtime) = sending();
+        state(&h, SessionState::Working);
+        assert!(matches!(bot_send(&h, "1"), BotSent::Queued(_)));
+        h.service.bot_test_exclusion(held, true);
+        state(&h, SessionState::Idle);
+        deliver(&h);
+        assert_eq!(bot_send(&h, "2"), BotSent::Held);
+        assert!(sent(&runtime).is_empty());
+        h.service.bot_test_clear_exclusions();
+        deliver(&h);
+        assert_eq!(sent(&runtime), ["1"]);
+    }
+}
+
+fn notify(h: &Harness, repos: Vec<RepoRef>, text: &str) {
+    let mut runtime = lock(&h.service.runtime);
+    h.service
+        .queue_dot_result(runtime.as_mut(), &global(), repos, text.into());
+}
+
+/// dot への知らせを送る直前に止まったら、dot を起こさず、知らせは残って再開後に1回届く。
+#[test]
+fn a_pause_right_before_a_notice_goes_to_the_dot_keeps_the_notice() {
+    let (h, runtime) = sending();
+    h.service.bot_test_pause_at("dot_results");
+    notify(&h, vec![], "n1");
+    assert!(!h.service.bot_running(), "境界に当たっていない");
+    assert_eq!((launches(&runtime), sent(&runtime).len()), (1, 0));
+    // メモリの分は、停止中の定期整理で移る。二重に残らない。
+    h.service.tick_coordinators();
+    h.service.tick_coordinators();
+    assert_eq!(outbox(&h, &QueueTarget::Coordinator(global())), 1);
+    resume(&h);
+    h.service.tick_coordinators();
+    h.service.tick_coordinators();
+    assert_eq!(sent(&runtime), ["n1"]);
+    assert_eq!(outbox(&h, &QueueTarget::Coordinator(global())), 0);
+}
+
+/// 全体の保護だけがあるとき、対象のない知らせは待つ。リポジトリの保護では、対象のない知らせは届く。
+#[test]
+fn a_notice_about_no_repository_waits_only_for_the_whole_instance() {
+    let (h, runtime) = sending();
+    h.service.bot_test_exclusion(scope::instance_all(), true);
+    notify(&h, vec![], "n1");
+    assert!(sent(&runtime).is_empty());
+    h.service.bot_test_clear_exclusions();
+    h.service
+        .bot_test_exclusion(scope::repo_all("example/project-deck"), true);
+    notify(&h, vec![repo()], "n2");
+    assert_eq!(sent(&runtime), ["n1"]);
+}
+
+/// 利用者の相談でも、送る直前に止まったら dot を起こさない。
+#[test]
+fn a_pause_right_before_the_user_speaks_to_the_dot_refuses_the_message() {
+    let (h, runtime) = sending();
+    h.service.bot_test_pause_at("dot_send");
+    let request = SendRequest {
+        text: "相談".into(),
+        attachments: Vec::new(),
+        idempotency_key: IdempotencyKey("k".into()),
+    };
+    let refused = h
+        .service
+        .send_coordinator_message(&global(), request)
+        .unwrap_err();
+    assert!(refused.message.contains("bot_pause_fenced"), "{refused:?}");
+    assert_eq!((launches(&runtime), sent(&runtime).len()), (1, 0));
+}
+
+fn failing_pr(h: &Harness, head: &str) {
+    record(
+        h,
+        DeckEvent::WorkUpdated(WorkSummary {
+            outside_author: None,
+            triage: None,
+            work: WorkRef {
+                project: project(),
+                repo: repo(),
+                issue: IssueNumber(1),
+            },
+            title: "W".into(),
+            column: Column::InProgress,
+            priority: None,
+            tags: vec![],
+            pr: Some(PrRef {
+                number: 7,
+                url: "https://example.invalid/7".into(),
+                state: PrState::Open,
+                head_sha: Some(head.into()),
+                ci: Some(CiState::Failed),
+                origin: None,
+            }),
+            updated_at: None,
+        }),
+    );
+}
+
+/// PR の知らせを渡す直前に止まったとき・保護中のとき、知らせ済みにも、CI の直しの回数にも数えない。あとで1回
+/// だけ届く。
+#[test]
+fn a_held_pr_notice_changes_neither_the_memory_nor_the_fix_count() {
+    let (h, runtime) = sending();
+    h.service.send_pr_notices();
+    let rounds = |h: &Harness| {
+        let memory = lock(&h.service.pr_notices);
+        memory.loops().values().map(|r| r.rounds).sum::<u32>()
+    };
+    failing_pr(&h, "h1");
+    h.service.bot_test_pause_at("bot_send");
+    h.service.send_pr_notices();
+    assert!(!h.service.bot_running(), "境界に当たっていない");
+    assert_eq!((sent(&runtime).len(), rounds(&h)), (0, 0));
+    resume(&h);
+
+    h.service
+        .bot_test_exclusion(scope::repo_all("example/project-deck"), true);
+    for _ in 0..5 {
+        h.service.send_pr_notices();
+    }
+    assert_eq!((sent(&runtime).len(), rounds(&h)), (0, 0));
+    h.service.bot_test_clear_exclusions();
+
+    h.service.send_pr_notices();
+    h.service.send_pr_notices();
+    let sent = sent(&runtime);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("CI が落ちました"));
+    assert_eq!(rounds(&h), 1);
+}
+
+/// 送信と停止を同時に繰り返しても止まらず、停止が返ったあとに渡る発言は0件。
+#[test]
+fn nothing_is_sent_after_a_pause_has_returned_however_they_race() {
+    let (h, runtime) = sending();
+    let done = AtomicBool::new(false);
+    let started = Instant::now();
+    // 確認に落ちても、送る側のスレッドを終わらせる（待ち続けないように）。
+    struct Finish<'a>(&'a AtomicBool);
+    impl Drop for Finish<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    std::thread::scope(|threads| {
+        let _finish = Finish(&done);
+        for _ in 0..2 {
+            threads.spawn(|| {
+                let mut round = 0;
+                while !done.load(Ordering::SeqCst) {
+                    round += 1;
+                    let _ = bot_send(&h, &format!("m{round}"));
+                    notify(&h, vec![], &format!("n{round}"));
+                }
+            });
+        }
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(2));
+            h.service.bot_test_pause_now();
+            let at_pause = (launches(&runtime), sent(&runtime).len());
+            std::thread::sleep(Duration::from_millis(5));
+            assert_eq!((launches(&runtime), sent(&runtime).len()), at_pause);
+            assert!(started.elapsed() < Duration::from_secs(120));
+            // 停止は、ほかの処理がロックを放したときに進む。
+            while h.service.bot_drive().unwrap() != BotPhase::Paused {
+                assert!(started.elapsed() < Duration::from_secs(120));
+            }
+            h.service.bot_test_command(BotOperation::Resume);
+        }
+    });
+    assert!(!sent(&runtime).is_empty());
+}

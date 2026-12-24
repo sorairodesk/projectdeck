@@ -56,6 +56,17 @@ pub(crate) enum DecidedBy {
     Timeout,
 }
 
+/// 利用者の答えを、窓口のエージェント（Duet・Muse など）が代わりに届けたときの記録（#791）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AnswerVia {
+    /// 送り手の名前（窓口のトークンごと）。
+    pub agent: String,
+    /// Deck が受けた時刻。
+    pub at: Timestamp,
+    /// 利用者がどこで・いつ答えたかの1行。送り手の申告で、Deck は確かめられない。
+    pub approval: String,
+}
+
 /// 控えの1件（ファイルの1行）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DecisionPack {
@@ -67,6 +78,9 @@ pub(crate) struct DecisionPack {
     /// 閉じた出来事の版。
     pub rev: i64,
     pub decided_by: DecidedBy,
+    /// 窓口のエージェントが届けた利用者の答えなら、その送り手と根拠。画面などから直接答えたものは持たない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<AnswerVia>,
     /// 閉じた判断待ち（画面の文言つき、伏字を当てたもの）。
     pub item: AttentionItem,
     /// 関係するセッション（判断待ちのセッション）。
@@ -89,21 +103,42 @@ pub(crate) struct DecisionPacks {
     /// `None` なら残さない。
     file: Option<PathBuf>,
     written: HashSet<AttentionId>,
+    /// `written` のうち、おやすみモードの夜に Deck が答えたもの。人の判断と分けて数えるのに使う（#226）。
+    overnight: HashSet<AttentionId>,
     /// 利用者・おやすみモードが答えている最中の判断待ち（閉じた出来事が、その答えのあいだに届く）。
     deciding: HashMap<AttentionId, DecidedBy>,
+    /// `deciding` のうち、窓口のエージェントが届けているもの（#791）。
+    vias: HashMap<AttentionId, AnswerVia>,
 }
 
 impl DecisionPacks {
     /// 残したファイルを読み、書いた判断待ちを覚える。読めない行は飛ばす。
     pub(crate) fn open(file: PathBuf) -> Self {
-        let written = std::fs::read_to_string(&file)
+        let (written, overnight) = std::fs::read_to_string(&file)
             .map(|text| ids_of(&text))
             .unwrap_or_default();
         Self {
             file: Some(file),
             written,
+            overnight,
             deciding: HashMap::new(),
+            vias: HashMap::new(),
         }
+    }
+
+    /// 利用者・おやすみモードが答えている最中の判断待ちの、決めた人（閉鎖のタグの原因を決めるのに使う）。
+    pub(crate) fn deciding_by(&self, id: &AttentionId) -> Option<DecidedBy> {
+        self.deciding.get(id).copied()
+    }
+
+    /// 旧控え（JSONL）に書いた判断待ちか。
+    pub(crate) fn has_receipt(&self, id: &AttentionId) -> bool {
+        self.written.contains(id)
+    }
+
+    /// おやすみモードの夜に Deck が答えた判断待ち。
+    pub(crate) fn overnight(&self) -> &HashSet<AttentionId> {
+        &self.overnight
     }
 
     /// 書いた控えの数（試験用）。
@@ -123,6 +158,9 @@ impl DecisionPacks {
             let line = serde_json::to_string(&pack).map_err(std::io::Error::other)?;
             lines.push_str(&line);
             lines.push('\n');
+            if pack.decided_by == DecidedBy::Overnight {
+                self.overnight.insert(pack.id.clone());
+            }
             self.written.insert(pack.id);
             count += 1;
         }
@@ -175,15 +213,25 @@ impl DecisionPacks {
     }
 }
 
-fn ids_of(text: &str) -> HashSet<AttentionId> {
+/// 書いた判断待ちと、そのうちおやすみモードの夜に Deck が答えたもの。
+fn ids_of(text: &str) -> (HashSet<AttentionId>, HashSet<AttentionId>) {
     #[derive(Deserialize)]
-    struct Id {
+    struct Line {
         id: AttentionId,
+        /// 知らない値の行も、書いた判断待ちには数える。
+        #[serde(default)]
+        decided_by: serde_json::Value,
     }
-    text.lines()
-        .filter_map(|line| serde_json::from_str::<Id>(line).ok())
-        .map(|line| line.id)
-        .collect()
+    let lines: Vec<Line> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let overnight = lines
+        .iter()
+        .filter(|line| line.decided_by == "overnight")
+        .map(|line| line.id.clone())
+        .collect();
+    (lines.into_iter().map(|line| line.id).collect(), overnight)
 }
 
 /// 閉じた判断待ちを、だれが決めたか。控えを残さないものは `None`。
@@ -256,6 +304,7 @@ fn pack(
         at: item.resolved_at.unwrap_or(item.created_at),
         rev,
         decided_by,
+        via: None,
         sessions: item.session.iter().cloned().collect(),
         tracks,
         gaps,
@@ -272,7 +321,9 @@ pub(crate) struct Deciding<'a> {
 
 impl Drop for Deciding<'_> {
     fn drop(&mut self) {
-        lock(&self.service.decision_packs).deciding.remove(&self.id);
+        let mut packs = lock(&self.service.decision_packs);
+        packs.deciding.remove(&self.id);
+        packs.vias.remove(&self.id);
     }
 }
 
@@ -284,6 +335,17 @@ impl Service {
             service: self,
             id: id.clone(),
         }
+    }
+
+    /// [`Self::deciding`] と同じ印。利用者の答えを、窓口のエージェントが届けている間に使う（#791）。
+    pub(super) fn deciding_via(&self, id: &AttentionId, via: AnswerVia) -> Deciding<'_> {
+        lock(&self.decision_packs).vias.insert(id.clone(), via);
+        self.deciding(id, DecidedBy::User)
+    }
+
+    /// いま窓口のエージェントが届けている答えなら、その送り手と根拠。
+    pub(super) fn delivering_via(&self, id: &AttentionId) -> Option<AnswerVia> {
+        lock(&self.decision_packs).vias.get(id).cloned()
     }
 
     /// 記録した出来事のうち、判断待ちが閉じたものの控えを残す（[`Service::publish`] から、`inner` を
@@ -301,7 +363,11 @@ impl Service {
             .into_iter()
             .filter_map(|(item, rev)| {
                 let by = decided_by(&item, packs.deciding.get(&item.id).copied())?;
-                Some(pack(state, item, rev, by))
+                let via = packs.vias.get(&item.id).cloned();
+                Some(DecisionPack {
+                    via,
+                    ..pack(state, item, rev, by)
+                })
             })
             .collect();
         if let Err(error) = packs.write(found) {
@@ -342,6 +408,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: Some(RiskTier::Irreversible),
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -431,5 +498,28 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], first, "前の行はそのまま");
         assert_eq!(lines[1].decided_by, DecidedBy::Timeout);
+    }
+
+    #[test]
+    fn what_was_decided_at_night_is_known_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(DECISION_PACKS_FILE);
+        let state = StoredState::default();
+        let mut packs = DecisionPacks::open(file.clone());
+        packs
+            .write(vec![
+                pack(&state, closed("day"), 1, DecidedBy::User),
+                pack(&state, closed("night"), 2, DecidedBy::Overnight),
+            ])
+            .unwrap();
+        let night = HashSet::from([AttentionId("night".into())]);
+        assert_eq!(packs.overnight(), &night);
+        // 決めた人の分からない行も、書いた判断待ちには数える。
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str("{\"id\":\"old\"}\n");
+        std::fs::write(&file, text).unwrap();
+        let reopened = DecisionPacks::open(file);
+        assert_eq!(reopened.overnight(), &night);
+        assert_eq!(reopened.written(), 3);
     }
 }

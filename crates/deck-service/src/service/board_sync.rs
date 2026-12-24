@@ -13,8 +13,11 @@
 //!   `last_error` を持ったまま残り、[`GIVEN_UP_RETRY_SECS`] たったら積み直す。もう書くことがなければ
 //!   （GitHub が同じ列か Done、書き直す先の Track がない）消す。
 //! - 送り終えていない（諦めていない）待ちがある項目には触らない。その間は `board_items` も書き換えない。
-//! - `github_projects_write` が `false` なら送らず、書き直しも積まない。送っていない件数は取得元の
+//! - `github_projects_write` が `false` なら列は送らず、書き直しも積まない。送っていない件数は取得元の
 //!   `held_writes` に出す。
+//! - 「採用」ラベルは、`github_adopted_label_write` が `true` なら看板を止めていても書く（#775）。
+//!   看板は読み書きしないので、項目が見つからなくても書ける。書けた待ちはラベルだけ済みにし、列は
+//!   残す。看板への書き込みを戻せば、残った列を送る。
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -104,21 +107,72 @@ pub(super) fn retry_given_up(entry: &OutboxEntry, now: Timestamp) -> bool {
 }
 
 impl Service {
-    /// 期限の来た列の変更を GitHub Projects へ送る。書き込みを止めていれば、件数を配るだけにする。
+    /// 「採用」ラベルを書くか（設定の `github_adopted_label_write`）を、看板への書き込みと別に決める。
+    /// 起動のときに1回だけ呼ぶ。
+    pub fn set_adopted_label_write(&self, write: bool) {
+        let _ = self.adopted_label_write.set(write);
+    }
+
+    fn writes_labels(&self) -> bool {
+        self.adopted_label_write
+            .get()
+            .copied()
+            .unwrap_or(self.github_projects_write)
+    }
+
+    /// 看板には書かず、「採用」ラベルだけを書く。
+    fn only_labels(&self) -> bool {
+        self.writes_labels() && !self.github_projects_write
+    }
+
+    /// 今送る待ち。看板への書き込みを止めていれば、ラベルを書く待ちだけ。
+    fn due_moves(&self, inner: &mut Inner, now: Timestamp) -> Result<Vec<OutboxEntry>, StoreError> {
+        let entries = inner.store.outbox()?;
+        let on_time = |e: &OutboxEntry| live(e) && e.next_at.unix_secs() <= now.unix_secs();
+        if !self.only_labels() {
+            return Ok(entries.into_iter().filter(on_time).collect());
+        }
+        // 諦めた待ちは、看板の取得（`import_board`）が積み直すのを待たず、時期が来たらここで送る。
+        // 看板を読めなくてもラベルを書けるようにするため。
+        let (due, given_up): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .filter(|e| e.label.is_some() && (on_time(e) || retry_given_up(e, now)))
+            .partition(live);
+        if given_up.is_empty() {
+            return Ok(due);
+        }
+        let tracks = inner.store.state()?.tracks;
+        let linked = |item: &GitHubItem| {
+            let mut open = tracks.iter().filter(|t| t.archived_at.is_none());
+            open.any(|t| t.links.iter().any(|l| l.item.github() == Some(item)))
+        };
+        let mut due = due;
+        for entry in given_up {
+            if linked(&entry.item) {
+                due.push(entry);
+            } else {
+                // つなぐ Track がもうない。列もラベルも書く先がない。
+                inner.store.finish_outbox(&entry)?;
+            }
+        }
+        Ok(due)
+    }
+
+    /// 期限の来た列の変更を GitHub Projects へ、「採用」ラベルを Issue へ送る。どちらも止めていれば、
+    /// 件数を配るだけにする。
     pub fn send_board_moves(&self) -> Result<(), StoreError> {
         let _sync = lock(&self.board_sync);
-        if !self.github_projects_write {
+        let (columns, labels) = (self.github_projects_write, self.writes_labels());
+        if !columns && !labels {
             return self.report_boards(&mut lock(&self.inner));
         }
-        let now = self.clock.now();
-        let due: Vec<OutboxEntry> = lock(&self.inner)
-            .store
-            .outbox()?
-            .into_iter()
-            .filter(|entry| live(entry) && entry.next_at.unix_secs() <= now.unix_secs())
-            .collect();
+        let due = self.due_moves(&mut lock(&self.inner), self.clock.now())?;
         if due.is_empty() {
-            return Ok(());
+            // 書く先のない待ちを消していれば、失敗の知らせと件数を直す。
+            return match self.only_labels() {
+                true => self.report_boards(&mut lock(&self.inner)),
+                false => Ok(()),
+            };
         }
         // 利用枠がない間は送らず、失敗の回数にも数えない。
         if let Err(error) = self.board_reader.check_quota() {
@@ -128,14 +182,15 @@ impl Service {
         }
         let label = self.pickup_label();
         for entry in due {
-            let sent = self.board_writer.set_column(
-                &github_board(&entry.board),
-                &entry.item,
-                entry.column,
-            );
+            // 看板を止めていれば `None`。
+            let sent = columns.then(|| {
+                let board = github_board(&entry.board);
+                self.board_writer
+                    .set_column(&board, &entry.item, entry.column)
+            });
             // ラベルは列を書けたあとに書く。ラベルを書けなくても列は写し、ラベルだけを再試行する。
-            let labeled = match (&sent, entry.label) {
-                (Ok(_), Some(present)) => self
+            let labeled = match (&sent, entry.label.filter(|_| labels)) {
+                (None | Some(Ok(_)), Some(present)) => self
                     .board_writer
                     .set_label(&entry.item, &label, present)
                     .map_err(|error| format!("採用のラベルを書けない: {error}")),
@@ -146,7 +201,13 @@ impl Service {
             let next = Timestamp::from_unix_secs(next).unwrap_or(now);
             let mut inner = lock(&self.inner);
             match (sent, labeled) {
-                (Ok(written), labeled) => {
+                (None, Ok(())) => {
+                    inner.store.settle_outbox_label(&entry)?;
+                }
+                (None, Err(error)) => {
+                    inner.store.retry_outbox(&entry, next, &error)?;
+                }
+                (Some(Ok(written)), labeled) => {
                     inner
                         .store
                         .put_board_item(&board_item(entry.board.clone(), written))?;
@@ -155,7 +216,7 @@ impl Service {
                         Err(error) => inner.store.retry_outbox(&entry, next, &error)?,
                     };
                 }
-                (Err(error), _) => {
+                (Some(Err(error)), _) => {
                     inner.store.retry_outbox(&entry, next, &error.to_string())?;
                 }
             }
@@ -259,6 +320,8 @@ impl Service {
             };
             // 諦めた待ちがラベルを書くなら、列が同じでも積み直す（ラベルは積み直しで引き継ぐ）。
             let label = entry.is_some_and(|entry| entry.label.is_some());
+            // 看板を止めている間は、看板の Status を見て待ちを消さない。ラベルは `due_moves` が送り直す。
+            let kept = label && self.only_labels();
             match (target, entry) {
                 (Some(column), _)
                     if self.github_projects_write && (differs || label) && !done && due =>
@@ -271,7 +334,7 @@ impl Service {
                     });
                 }
                 // 諦めた待ちで、もう書くことがない（同じ列でラベルもない、Done、書き直す先がない）なら消す。
-                (_, Some(entry)) if done || target.is_none() || (!differs && !label) => {
+                (_, Some(entry)) if target.is_none() || (done && !kept) || (!differs && !label) => {
                     inner.store.finish_outbox(entry)?;
                 }
                 _ => {}
@@ -284,6 +347,8 @@ impl Service {
                     events: Vec::new(),
                     moves,
                     response: None,
+
+                    ..StoreWrite::default()
                 },
             )?;
             self.publish(inner, rev, 0)?;
@@ -308,10 +373,13 @@ impl Service {
         }
         let outbox = inner.store.outbox()?;
         let held_writes = (!self.github_projects_write).then(|| count(outbox.len()));
-        // 書き込みを止めている間は、前に残った書き込みの失敗を出さない。件数に含まれる。
-        let mut failed = outbox
-            .iter()
-            .filter(|entry| self.github_projects_write && entry.last_error.is_some());
+        // 書き込みを止めている間は、前に残った書き込みの失敗を出さない。件数に含まれる。ラベルだけを書く
+        // ときは、ラベルを書く待ちの失敗を出す。
+        let only_labels = self.only_labels();
+        let mut failed = outbox.iter().filter(|entry| {
+            entry.last_error.is_some()
+                && (self.github_projects_write || (only_labels && entry.label.is_some()))
+        });
         let write = failed.next().map(|entry| {
             let end = if live(entry) {
                 ""
@@ -388,4 +456,4 @@ mod drift;
 mod triage;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

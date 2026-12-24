@@ -11,15 +11,29 @@
 
 use std::path::Path;
 
-use deck_agent::{AgentRuntime, StartFrom};
+use deck_agent::{AgentRuntime, StartFrom, StartedBy};
 use deck_api::*;
 
+use super::bot_send::BotSent;
 use super::{Chosen, Service, agent_error, api_error, conflict, is_ended, launch_spec};
 use crate::coordinator::resume_info;
 
 /// 再起動でターンの途中に止まったセッションに、続きを頼む文。
 pub(crate) const RESUME_TEXT: &str = "［Deck からの自動の知らせ］Deck のサービスの再起動で、前のターンが途中で止まりました。\
 同じ会話を再開しています。途中までの作業（作業フォルダの変更、コミット、PR）を確かめてから、続きを進めてください。";
+
+/// 再起動でターンの途中に止まった作業に、続きを頼んだ結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resumption {
+    /// 頼んだ。
+    Asked,
+    /// bot の停止中か、リポジトリの保護中。頼んでいないので、解けたあとに頼み直す（#773）。
+    Held,
+    /// 書いたが、届いたか分からない。頼み直すと2回届き得るので、会話を見て確かめる。
+    Unconfirmed,
+    /// 頼めなかった。
+    Failed,
+}
 
 /// 前の実行が持っていたプロセスが、まだこのセッションの会話を持って動いているか。
 pub(super) fn previous_process_running(session: &AgentSession) -> bool {
@@ -39,13 +53,25 @@ fn previous_process_alive(pid: u32, id: &SessionId) -> bool {
         .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(id.0.as_str()))
 }
 
+/// 終わったセッションへの送信を断る誤り。
+pub(super) fn ended_session() -> ApiError {
+    conflict(
+        "このセッションは終わっていて再開できない。Track の作業なら start_track_session で新しい\
+         セッションを始める",
+    )
+    .with_hint(ApiErrorHint::NewSession)
+}
+
 impl Service {
     /// `id` が前の実行のもの（`Unknown`）で、この実行のプロセスが持っていなければ、`--resume` で
     /// 起こし直す。それ以外のときは何もしない。`runtime` のロックを持ったまま呼ぶ。
+    ///
+    /// `by` は起こし直す側（#773）。bot が起こした会話は、利用者の発言で起こし直しても bot の実行のままにする。
     pub(crate) fn revive_if_unknown(
         &self,
         runtime: &mut dyn AgentRuntime,
         id: &SessionId,
+        by: StartedBy,
     ) -> Result<(), ApiError> {
         if runtime.live_sessions().contains(id) || runtime.parked_sessions().contains(id) {
             return Ok(());
@@ -54,11 +80,7 @@ impl Service {
         // 終わったセッションは起こせない。送っても「Deck が持つセッションでない」と断られるだけなので、
         // 次にすることが分かる文で断る。
         if is_ended(session.state) {
-            return Err(conflict(
-                "このセッションは終わっていて再開できない。Track の作業なら start_track_session で新しい\
-                 セッションを始める",
-            )
-            .with_hint(ApiErrorHint::NewSession));
+            return Err(ended_session());
         }
         if session.state != SessionState::Unknown {
             return Ok(());
@@ -107,6 +129,11 @@ impl Service {
             Chosen::saved(&state.agent_settings, &SettingsTarget::Session(id.clone()))
         };
         let mut spec = launch_spec(role, cwd.into(), StartFrom::Resume(id.clone()), None);
+        spec.started_by = if self.started_by_bot(id)? {
+            StartedBy::Bot
+        } else {
+            by
+        };
         spec.permission_mode = self.permission_mode_for(role);
         spec.risk_policy = self.risk_policy_for(role);
         spec.remote = remote;
@@ -126,6 +153,8 @@ impl Service {
             super::harness::apply_harness(&mut spec, &harness);
             used.push(harness.used);
         }
+        // 許可の決まりも、その時点の設定で重ねる（#810）。
+        self.apply_work_autonomy(&mut spec, &targets)?;
         // 企画のアカウントは、このセッションに残った名前で渡す（会話の記録はそのアカウントのフォルダに
         // ある）。名前が残っていなければ、その時点の企画の対応で渡す（#646）。使えなければ起こし直さない。
         let recorded = self.recorded_account(id)?;
@@ -141,6 +170,7 @@ impl Service {
         } else {
             None
         };
+        let resumed = session.clone();
         let model = saved.model.or(session.model);
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
         spec.effort = saved.effort.or(session.effort);
@@ -150,6 +180,8 @@ impl Service {
         let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
         stamp.model_source = source;
         stamp.cli_version = runtime.start(spec).map_err(agent_error)?.cli_version;
+        // 再起動のあとにまとめて起こし直しているところへ、新しい作業を重ねないようにする（#807）。
+        self.note_work_start(role, &resumed);
         self.note_agent_config(id, &used);
         self.note_launch(id, stamp);
         self.pump_locked(runtime);
@@ -158,6 +190,14 @@ impl Service {
             eprintln!("deck-service: {id} の再開の判断待ちを閉じられない: {error}");
         }
         Ok(())
+    }
+
+    /// 保存した起動元が bot のセッションか。読めなければ起こし直さない（手動の作業と取り違えない）。
+    fn started_by_bot(&self, id: &SessionId) -> Result<bool, ApiError> {
+        let docs = super::lock(&self.inner)
+            .store
+            .bot_docs(deck_store::BotTable::SessionOrigins)?;
+        Ok(super::restart_permission::bot_origin_ids(docs).contains(&id.0))
     }
 
     /// サービスを止める前に閉じたセッションを、前の実行のもの（`Unknown`）として残す。閉じると終わった
@@ -184,32 +224,38 @@ impl Service {
         }
     }
 
-    /// 再起動でターンの途中に止まった作業セッションを起こし直し、続きを頼む。頼めたら `true`。
+    /// 再起動でターンの途中に止まった作業セッションを起こし直し、続きを頼む。
     /// `runtime` のロックを持ったまま呼ぶ。
     pub(crate) fn resume_interrupted_worker(
         &self,
         runtime: &mut dyn AgentRuntime,
         id: &SessionId,
-    ) -> bool {
+    ) -> Resumption {
         let work = self
             .owned_session(id)
             .is_ok_and(|s| s.role == Some(SessionRole::Work));
         if !work {
-            return false;
+            return Resumption::Failed;
         }
-        let sent = self
-            .revive_if_unknown(runtime, id)
-            .and_then(|()| self.ensure_not_restoring(id))
-            .and_then(|()| runtime.send(id, RESUME_TEXT).map_err(agent_error));
-        self.pump_locked(runtime);
+        let sent = self.bot_send_to_session(runtime, id, RESUME_TEXT, &[]);
         match sent {
-            Ok(_) => true,
+            Ok(BotSent::Sent(_) | BotSent::Queued(_)) => Resumption::Asked,
+            Ok(BotSent::Held) => {
+                eprintln!(
+                    "deck-service: bot が停止中か、リポジトリが保護中なので、再起動で止まった {id} に続きを頼むのを待つ"
+                );
+                Resumption::Held
+            }
+            Ok(BotSent::Unconfirmed) => {
+                self.tell_unconfirmed_resume(id);
+                Resumption::Unconfirmed
+            }
             Err(error) => {
                 eprintln!(
                     "deck-service: 再起動で止まった {id} に続きを頼めない: {}",
                     error.message
                 );
-                false
+                Resumption::Failed
             }
         }
     }

@@ -16,8 +16,9 @@
 //!   知らせ直さない。
 //! - 1つの dot に送るのは [`EVERY_SECS`] 秒に1通までで、1通に載せる Track は [`MAX_TRACKS`] 件まで。
 //!   残りは次の回に送る。
-//! - dot の作業セッションのうち、動いているもの（ターンの途中か起こす順番待ち）が [`BUSY_LIMIT`] 件
-//!   以上あれば、その回は知らせない（始められないので、空回りさせない）。
+//! - 動いている作業の数では絞らない（#807）。始められないほど混んでいれば、Deck が待ち行列に入れて、空き
+//!   しだい始める（`start_queue.rs`）。dot の頼みがもう [`MAX_TRACKS`] 件以上そこで待っていれば、その回は
+//!   知らせない（増やしても待つだけなので、空回りさせない）。待っている Track は知らせない。
 //! - ドレインの間は知らせない（切り替えたあとの版が知らせる）。
 //!
 //! # 判断待ちが多いときの止め（#272②）
@@ -32,8 +33,8 @@
 //!   （`track_order.rs`）。止まりの見張りも、その企画の Todo を「始まらない」とは数えない。
 //! - 止めないもの：動いている作業セッション、すでに開いている判断待ち、dot が利用者に頼まれて始める作業。
 //! - 数えるのは、作業かセッションがその企画のもの（`activity::attention_of_project`）、その企画の dot の
-//!   質問、その企画の止まりの知らせ。リスクの段階の設定で Deck が答えたものと、判断の答え合わせ（#216）は
-//!   数えない。
+//!   質問、その企画の止まりの知らせ。リスクの段階の設定で Deck が答えたもの、判断の答え合わせ（#216）、
+//!   計測の結果を採るか（#205）は数えない。
 //! - 止めたら、その企画の dot に1回だけ、止めた理由（開いている数と上限）と戻る条件を知らせる。止めている
 //!   企画は `todo_notices.json` の `held` に、止めた時刻・数・知らせた時刻を残す。
 //! - 上限を下回ったら戻す（上限を上げて下回ったときも同じ）。dot に止めたことを知らせていれば、次の
@@ -45,15 +46,17 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use deck_api::{
-    AttentionStatus, Column, CoordinatorId, DEFAULT_ATTENTION_HOLD_LIMIT, HeldProject, ProjectId,
-    SessionRole, SessionState, Timestamp, Track, TrackId, TrackItem, WorkRef,
+    AttentionItem, AttentionStatus, Column, CoordinatorId, DEFAULT_ATTENTION_HOLD_LIMIT,
+    HeldProject, ProjectId, SessionRole, SessionState, Timestamp, Track, TrackId, TrackItem,
+    WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
 
 use super::dot_writes::{adopted_work, starts_without_approval};
 use super::{
-    Service, calibration, dot_questions, is_ended, lock, stall_watch, track_order, tracks,
+    Service, calibration, dot_questions, is_ended, lock, measurement, stall_watch, track_order,
+    tracks,
 };
 use crate::activity::attention_of_project;
 use crate::coordinator::coordinator_id;
@@ -64,7 +67,8 @@ pub(crate) const REMIND_SECS: i64 = 6 * 60 * 60;
 pub(crate) const EVERY_SECS: i64 = 10 * 60;
 /// 1通に載せる Track の数の上限。
 pub(crate) const MAX_TRACKS: usize = 5;
-/// dot の作業セッションのうち、動いているものがこの数以上なら知らせない（ビルドを伴う作業は2〜3まで）。
+/// dot の作業セッションのうち、動いているものがこの数以上なら、始まらない Todo を止まりと数えない
+/// （`stall_watch.rs`）。始める数の上限ではない。
 pub(crate) const BUSY_LIMIT: usize = 3;
 
 /// 企画の開いている判断待ちがこの数以上なら、新しい作業の始まりを止める（#272②）。企画の設定
@@ -191,14 +195,27 @@ pub(super) fn hold_limit(state: &StoredState, project: &ProjectId) -> usize {
 /// 企画ごとの、開いている判断待ちの数（[`hold_limit`] と比べる）。Track のある企画だけを
 /// 数える。リスクの段階の設定で Deck が答えたものは数えない。
 pub(super) fn open_attention_by_project(state: &StoredState) -> BTreeMap<ProjectId, usize> {
+    open_attention_items_by_project(state)
+        .into_iter()
+        .map(|(project, items)| (project, items.len()))
+        .collect()
+}
+
+/// [`open_attention_by_project`] の数える判断待ちそのもの（#272 の新しい段階制御が、既存の開始ゲートと
+/// 同じ企画帰属・除外規則で、重複なく集計し、最古の作成時刻を読むために使う）。
+pub(super) fn open_attention_items_by_project(
+    state: &StoredState,
+) -> BTreeMap<ProjectId, Vec<&AttentionItem>> {
     let projects: BTreeSet<&ProjectId> = state.tracks.iter().map(|t| &t.project).collect();
-    let mut counts = BTreeMap::new();
+    let mut found: BTreeMap<ProjectId, Vec<&AttentionItem>> = BTreeMap::new();
     for item in state
         .open_attention
         .iter()
         .filter(|item| item.status == AttentionStatus::Open && !item.is_by_policy())
         // 判断の答え合わせ（#216）は答えなくても困らない問いなので、作業を止める数には入れない。
         .filter(|item| !calibration::is_calibration(&item.id))
+        // 計測の結果を採るか（#205）も、答えても何も動かず、候補の数だけ増えるので入れない。
+        .filter(|item| !measurement::is_measurement_ask(&item.id))
     {
         let asker = dot_questions::asker(&item.id);
         let stall = stall_watch::parse_id(&item.id).map(|(_, project)| project);
@@ -207,11 +224,11 @@ pub(super) fn open_attention_by_project(state: &StoredState) -> BTreeMap<Project
                 || asker.as_ref() == Some(&coordinator_id(project))
                 || stall.as_ref() == Some(*project);
             if of_project {
-                *counts.entry((*project).clone()).or_insert(0) += 1;
+                found.entry((*project).clone()).or_default().push(item);
             }
         }
     }
-    counts
+    found
 }
 
 /// 判断待ちが多いので、新しい作業の始まりを止める企画と、その開いている判断待ちの数。上限は企画ごと
@@ -411,6 +428,10 @@ fn update_holds(
 impl Service {
     /// 作業の始まっていない Todo の Track を、企画の dot に知らせる。定期の処理から呼ぶ。
     pub fn notify_todo_tracks(&self) -> Result<(), StoreError> {
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         if self.draining() {
             return Ok(());
         }
@@ -418,7 +439,10 @@ impl Service {
         let state = lock(&self.inner).store.state()?;
         let now = self.clock.now();
         let waiting = self.waiting_todo(&state);
+        // 未解決の件数は1回だけ数え、新ポリシーの段の更新と、旧い開始ゲートの両方で使う。
         let counts = open_attention_by_project(&state);
+        // 新ポリシー（#272）の段の入った時刻を、最新の実測に合わせる。ここでの旧い開始ゲートの判定は変えない。
+        self.tick_pressure_locked(&state, &counts, now);
         let limit_of = |project: &ProjectId| hold_limit(&state, project);
         let held: BTreeMap<&ProjectId, usize> = counts
             .iter()
@@ -432,7 +456,7 @@ impl Service {
                 .iter()
                 .map(|t| &t.project),
         );
-        let busy = self.busy_workers(&state);
+        let queued = lock(&self.start_queue).count_by_dot();
         let go_ahead = self.devices.go_ahead();
         let dots: HashSet<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
         // 前の知らせがまだたまっている dot（`todo_notices` を持つ前に読む）。
@@ -472,13 +496,17 @@ impl Service {
                 }
                 hold.told = Some(now);
                 changed = true;
-                sent.push((dot, hold_text(*open, limit_of(project))));
+                sent.push((
+                    dot,
+                    self.repos_of_project(project),
+                    hold_text(*open, limit_of(project)),
+                ));
             }
             for (project, list) in &waiting {
                 let dot = coordinator_id(project);
                 if held.contains_key(project)
                     || !dots.contains(&dot)
-                    || busy.get(&dot).copied().unwrap_or(0) >= BUSY_LIMIT
+                    || queued.get(&dot).copied().unwrap_or(0) >= MAX_TRACKS
                     || !(go_ahead || starts_without_approval(&state, project))
                     || pending.contains(&dot)
                 {
@@ -522,14 +550,19 @@ impl Service {
                     .held
                     .remove(*project)
                     .map(|hold| (counts.get(*project).copied().unwrap_or(0), hold.limit));
-                sent.push((dot, notice_text(&listed, rest.len(), released)));
+                let repos = super::bot_send::distinct(
+                    now_tracks
+                        .iter()
+                        .flat_map(|t| super::bot_send::track_repos(t)),
+                );
+                sent.push((dot, repos, notice_text(&listed, rest.len(), released)));
             }
             if changed {
                 notices.save();
             }
         }
-        for (dot, text) in sent {
-            self.queue_dot_result(runtime.as_mut(), &dot, text);
+        for (dot, repos, text) in sent {
+            self.queue_dot_result(runtime.as_mut(), &dot, repos, text);
         }
         Ok(())
     }
@@ -541,7 +574,14 @@ impl Service {
     ) -> BTreeMap<&'s ProjectId, Vec<&'s Track>> {
         let cloud = |id: &TrackId| self.cloud_thread(id).is_some();
         let outside = Outside { cloud: &cloud };
-        waiting_tracks(state, &outside)
+        let mut waiting = waiting_tracks(state, &outside);
+        // ホストの空きを待っているものは、Deck が始める（`start_queue.rs`）。
+        let queue = lock(&self.start_queue);
+        for list in waiting.values_mut() {
+            list.retain(|t| !queue.contains(&t.id));
+        }
+        waiting.retain(|_, list| !list.is_empty());
+        waiting
     }
 
     /// dot ごとの、動いている（ターンの途中か起こす順番待ちの）作業セッションの数。
@@ -754,6 +794,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,

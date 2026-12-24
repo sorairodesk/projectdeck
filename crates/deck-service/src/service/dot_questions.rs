@@ -19,15 +19,16 @@
 //!
 //! 人に出す前に、判断の材料の欠けを確かめる（#226）。選択肢があるのに推す選択肢（`recommended`）が
 //! ない問いと、戻せない判断なのに期限（`deadline_minutes`）を決めていない問いは、足す欄を名指しした
-//! エラーで差し戻し、journal に出し手と欠けた欄の名前を1行出す（値は出さない）。前提（`premise`）の
-//! ない問いは差し戻さずに開き、応答の `note` で前提がないと伝える。
+//! エラーで差し戻し、journal と `attention-feedback.json`（`attention_feedback.rs`）に出し手と欠けた欄の
+//! 名前を残す（値は残さない）。前提（`premise`）のない問いは差し戻さずに開き、応答の `note` で前提がないと伝える。
 
 use std::hash::{BuildHasher, RandomState};
 
 use serde_json::{Map, Value, json};
 
+use super::attention_feedback::Asker;
 use super::attention_timeout::{
-    ask_timeout, parse_premise, premise_key_value, same_timeout, superseded,
+    ask_timeout, parse_premise, premise_key_value, same_timeout, superseded, undoable_after,
 };
 use super::*;
 
@@ -85,6 +86,10 @@ struct AskArgs {
     rollback: Option<String>,
     /// 戻せる期限（今から何分後か）。期限つきで戻せる判断でだけ使い、そのときは要る。
     rollback_until_minutes: Option<u32>,
+    /// main・費用・権限・外への公開や送信のどれかにかかわるか。`false` と明示した質問にだけ、窓口
+    /// （Duet・Muse）から答えられ、おやすみモードと期限（`on_timeout: proceed`）が推す案で答える
+    /// （`cloud/answer_line.rs`、#791 #829）。
+    high_impact: Option<bool>,
     /// 選択肢ごとの影響。`options` と同じ順で、影響を書かない案は `null`。
     #[serde(default)]
     impacts: Option<Vec<Option<OptionImpact>>>,
@@ -130,7 +135,14 @@ pub(crate) fn ask_impact_properties() -> Map<String, Value> {
         json!({
             "type": "string",
             "enum": ["instant", "windowed", "irreversible"],
-            "description": "選んだ案をやったあとに戻せるか。instant はいつでもすぐ戻せる（Git の revert、Track を元の列に戻す、など）、windowed は期限までなら戻せる（rollback と rollback_until_minutes が要る）、irreversible は戻せない（外の人に届く、お金、本番、データの削除など。rollback に被害を小さくする手順を書く）。付けると判断の重さが一覧とカードに出る。reversible と一緒に渡すなら食い違わせない（instant・windowed は reversible: true、irreversible は false）",
+            "description": "選んだ案をやったあとに戻せるか。instant はいつでもすぐ戻せる（Git の revert、Track を元の列に戻す、など）、windowed は期限までなら戻せる（rollback と rollback_until_minutes が要る）、irreversible は戻せない（外の人に届く、お金、本番、データの削除など。rollback に被害を小さくする手順を書く）。付けると判断の重さが一覧とカードに出る。main・費用・権限・公開にかかわるかは、ここでなく high_impact に書く。reversible と一緒に渡すなら食い違わせない（instant・windowed は reversible: true、irreversible は false）",
+        }),
+    );
+    properties.insert(
+        "high_impact".into(),
+        json!({
+            "type": "boolean",
+            "description": "どれかの案が次のどれかにかかわるなら true、どの案もかかわらないなら false と、はっきり書く：main（本番が追うブランチ）へのマージや本番への反映、費用（API・契約・購入）、権限・鍵・設定や公開範囲の変更、外への公開・送信。revert できるものや、迷うものも true。データや作業を消すなど、あとで戻せないことは、ここでなく reversibility: irreversible に書く。impacts に費用（「なし」のほか）か destinations を書いた質問は、false でも true と同じに扱う。戻せる（reversibility が instant・windowed）うえに false の質問だけ、利用者は Duet や Muse のチャットからも答えられ、利用者が寝ている間（おやすみモード）は Deck が recommended で答える。on_timeout: proceed も false のときだけ使える。true か省いた質問は、利用者が Deck の画面で答えるまで待つ",
         }),
     );
     properties.insert(
@@ -226,6 +238,17 @@ fn parse_reversal(
         )));
     }
     Ok(Some(plan))
+}
+
+/// 選択肢の影響に、費用（「なし」のほか）か外への送り先があるか。
+fn costs_or_sends(impacts: &[Option<OptionImpact>]) -> bool {
+    impacts.iter().flatten().any(|impact| {
+        !impact.destinations.is_empty()
+            || impact
+                .cost
+                .as_deref()
+                .is_some_and(|cost| cost.trim() != "なし")
+    })
 }
 
 /// 影響の値を確かめて、前後の空白を落とす。
@@ -364,11 +387,14 @@ pub(super) struct Ask {
     pub risk: Option<RiskTier>,
     /// 戻せるか・戻し方・戻せる期限（#268）。判断待ちの `reversal` に入れる。
     pub reversal: Option<ReversalPlan>,
+    /// main・費用・権限・公開にかかわるか（`high_impact`）。省けば `None`（分からない）。選択肢の影響に
+    /// 費用か外への送り先があれば、`false` と付けていても `Some(true)`。判断待ちの `high_impact` に入れる。
+    pub high_impact: Option<bool>,
 }
 
 /// `ask_user` の引数を読んで確かめる。dot とクラウドのエージェント（`super::cloud`）で使う。
-/// `asker` は差し戻しを journal に出すときの出し手（`dot <ID>`・`クラウド <Track の ID>`）。
-pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &str) -> Result<Ask, ApiError> {
+/// `asker` は出し手。材料の欠けで差し戻したことを残すのに使う。
+pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &Asker<'_>) -> Result<Ask, ApiError> {
     let args: AskArgs = AskArgs::deserialize(input)
         .map_err(|error| invalid(format!("引数が正しくない: {error}")))?;
     let question = args.question.trim().to_string();
@@ -439,10 +465,7 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &str) -> Result<As
     );
     if !missing.is_empty() {
         let fields: Vec<&str> = missing.iter().map(|(field, _)| *field).collect();
-        eprintln!(
-            "deck-service: ask_user を差し戻した（{asker}）: 欠けた欄 {}",
-            fields.join(",")
-        );
+        asker.sent_back(&fields, now);
         let asks: Vec<&str> = missing.iter().map(|(_, ask)| *ask).collect();
         return Err(invalid(format!(
             "判断の材料が足りないので出さなかった（{}）: {}。足して出し直す",
@@ -469,6 +492,31 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &str) -> Result<As
             "戻せない判断（reversibility: irreversible、reversible: false）に on_timeout: proceed は付けられない。期限に答えがなければ hold（待つ）か cancel（やめる）にする",
         ));
     }
+    let high_impact = match costs_or_sends(impacts) {
+        true => Some(true),
+        false => args.high_impact,
+    };
+    // main・費用・権限・公開にかかわるか、かかわるか分からない判断も、期限で推す案に進めない（#829）。
+    if on_timeout == TimeoutDefault::Proceed && high_impact != Some(false) {
+        return Err(invalid(
+            "on_timeout: proceed は high_impact: false（どの案も、main へのマージや本番への反映・費用・権限・外への公開や送信にかかわらない）と付けた問いにだけ使える。かかわるか迷うなら hold（待つ）か cancel（やめる）にする",
+        ));
+    }
+    // 戻せるか分からない判断（データの削除など）も、期限で推す案に進めない。夜の線と同じ（#829）。
+    if on_timeout == TimeoutDefault::Proceed && reversal.is_none() {
+        return Err(invalid(
+            "on_timeout: proceed は、戻せると付けた問い（reversibility: instant か windowed、または reversible: true）にだけ使える。戻せるか分からないなら hold（待つ）か cancel（やめる）にする",
+        ));
+    }
+    // 期限で進めたあと、利用者が気づく前に戻せなくなる判断も、推す案に進めない（#844）。
+    if on_timeout == TimeoutDefault::Proceed
+        && let (Some(plan), Some(deadline)) = (&reversal, deadline)
+        && !undoable_after(plan, deadline)
+    {
+        return Err(invalid(
+            "on_timeout: proceed は、答えの期限（deadline_minutes、省くと 1440）の3時間後より先まで戻せる問いにだけ使える。rollback_until_minutes を deadline_minutes ＋ 180 より大きくする（本当に戻せるときだけ）か、deadline_minutes を短くするか、on_timeout を hold（待つ）にする",
+        ));
+    }
     Ok(Ask {
         question,
         options,
@@ -481,6 +529,7 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &str) -> Result<As
         replaces,
         risk: reversal.as_ref().map(|plan| plan.reversibility.risk_tier()),
         reversal,
+        high_impact,
     })
 }
 
@@ -513,8 +562,9 @@ pub(super) struct Prepared {
 ///   違えば別の質問なので、前の質問はそのまま残して新しく開く。
 /// - 同じ質問でも、期限の長さか `on_timeout` が違えば（[`same_timeout`]）、前の質問を失効させて今の設定で
 ///   出し直す。前の質問のままだと、頼んだものと違う既定で閉じるため。推す案（`recommended`）と
-///   「やり直せる」の印（`risk`）も同じで、違えば出し直す。前の質問のままだと、夜におやすみモードが
-///   前の印と推す案で答えるため。
+///   「やり直せる」の印（`risk`）、main などにかかわるかの印（`high_impact`）も同じで、違えば出し直す。
+///   前の質問のままだと、夜におやすみモードが前の印と推す案で答えるため。開いた質問の印は、あとから
+///   変わらない。
 pub(super) fn prepare_ask(
     store: &dyn DeckStore,
     ask: &Ask,
@@ -552,6 +602,7 @@ pub(super) fn prepare_ask(
             if !same_timeout(&item, ask.deadline, ask.on_timeout, now)
                 || item.recommended != ask.recommended
                 || item.risk != ask.risk
+                || item.high_impact != ask.high_impact
                 || !same_reversal(item.reversal.as_ref(), ask.reversal.as_ref()) =>
         {
             replaces = replaces.or(Some(item.id.clone()));
@@ -600,9 +651,13 @@ impl Service {
         input: &Value,
     ) -> Result<Value, ApiError> {
         let now = self.clock.now();
-        let ask = parse_ask(input, now, &format!("dot {}", coordinator.0))?;
+        let ask = parse_ask(input, now, &self.dot_asker(coordinator))?;
         let note = ask_note(&ask);
         let mut inner = lock(&self.inner);
+        // bot 一時停止（#773）：停止も `inner` の内側でフェンスを閉じるので、停止が先なら1件も開かない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let mine = |id: &AttentionId| asker(id).as_ref() == Some(coordinator);
         let Prepared {
             waiting,
@@ -616,12 +671,14 @@ impl Service {
             |a| a.ask == ask.question,
             now,
         )?;
-        let session = inner
+        let record = inner
             .store
             .coordinators()?
             .into_iter()
-            .find(|r| &r.id == coordinator)
-            .and_then(|r| r.session);
+            .find(|r| &r.id == coordinator);
+        // 判断の説明パック（#246）の登録の企画：サービスの永続的な関連付けで一意に決まるときだけ。
+        let enroll_project = record.as_ref().and_then(|r| r.project.clone());
+        let session = record.and_then(|r| r.session);
         let Ask {
             question,
             options,
@@ -634,7 +691,9 @@ impl Service {
             replaces: _,
             risk,
             reversal,
+            high_impact,
         } = ask;
+        let mut enroll = None;
         let id = match waiting {
             Some(id) => id,
             None => {
@@ -664,16 +723,26 @@ impl Service {
                     replaces,
                     resolution: None,
                     risk,
+                    high_impact,
                     by_policy: None,
                     reversal,
                     display: None,
                 };
+                // 登録するのは、この新規の Open だけ（既存の Open を再利用するときは登録しない）。
+                if matches!(item.kind, AttentionKind::Decision | AttentionKind::Question)
+                    && let Some(project) = enroll_project
+                {
+                    enroll = Some(super::decision_explanation::EnrollRequest {
+                        id: id.clone(),
+                        project,
+                    });
+                }
                 events.push(DeckEvent::AttentionOpened(item));
                 id
             }
         };
         // 前の質問の失効と新しい質問は、1つのトランザクションで記録する。
-        self.record_all(&mut inner, now, events)?;
+        self.record_all_enrolling(&mut inner, now, events, enroll.as_ref())?;
         Ok(asked_reply(
             &id,
             &superseded,
@@ -729,9 +798,44 @@ impl Service {
 
     /// 閉じた dot の質問の答えを、頼んだ dot に送る。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn deliver_dot_answer(&self, runtime: &mut dyn AgentRuntime, item: &AttentionItem) {
-        let Some(coordinator) = asker(&item.id) else {
-            return;
+        if let Some((coordinator, text)) = self.dot_answer_notice(item) {
+            let repos = self.repos_of_attention(item);
+            self.queue_dot_result(runtime, &coordinator, repos, text);
+        }
+    }
+
+    /// 答えの知らせを、宛先の統括 dot の永続の順番待ちに受け付けさせる（判断ID・閉鎖 rev で冪等）。
+    /// 受付と「配信済み」の印は1つのトランザクションなので、再起動をまたいでも欠落も重複もない。
+    /// 知らせが要らない答えは、そのまま配信済みにする。宛先が保存先にいなければ、印を付けずに false
+    /// （未配信のまま残り、定期整理が次の回にやり直す）。受け付けたか、すでに済んでいれば true。
+    pub(super) fn accept_dot_answer(&self, id: &AttentionId, item: &AttentionItem) -> bool {
+        let now = self.clock.now();
+        let Some((coordinator, text)) = self.dot_answer_notice(item) else {
+            return self.mark_delivered(id);
         };
+        if self.coordinator_scope(&coordinator).is_err() {
+            return false;
+        }
+        match lock(&self.inner)
+            .store
+            .accept_answer_delivery(id, &coordinator, &text, now)
+        {
+            Ok(_) => {
+                // 順番待ちから dot へ渡すのは、いつもの取り出し（ターンの終わり・定期整理）が受け持つ。
+                self.queue_dirty
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            }
+            Err(error) => {
+                eprintln!("deck-service: 答えの知らせを受け付けさせられない {id}: {error}");
+                false
+            }
+        }
+    }
+
+    /// 答えの知らせの宛先と本文。知らせが要らない答えは None。
+    fn dot_answer_notice(&self, item: &AttentionItem) -> Option<(CoordinatorId, String)> {
+        let coordinator = asker(&item.id)?;
         let answer = match &item.answer {
             Some(AttentionAnswer::Choice(choice)) => {
                 let picked: Vec<&str> = choice
@@ -766,11 +870,11 @@ impl Service {
                 }
                 _ => "利用者は答えずに閉じました。必要なら、会話で改めて聞いてください。".into(),
             },
-            Some(AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_)) => return,
+            Some(AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_)) => return None,
         };
         let text = match item.resolution {
             // 失効させたのは dot 自身なので、知らせない。
-            Some(AttentionResolution::Superseded) => return,
+            Some(AttentionResolution::Superseded) => return None,
             Some(AttentionResolution::Expired) => format!(
                 "［Deck からの答えの知らせ］あなたが判断待ちに出した質問に、期限までに利用者の答えがありませんでした。\
                  on_timeout に従って Deck が閉じました（利用者が選んだものではありません）。\n質問: {}\n{answer}",
@@ -783,11 +887,12 @@ impl Service {
                 item.ask
             ),
             None => format!(
-                "［Deck からの答えの知らせ］あなたが判断待ちに出した質問に、利用者が答えました。\n質問: {}\n{answer}",
+                "［Deck からの答えの知らせ］あなたが判断待ちに出した質問に、利用者が答えました{}。\n質問: {}\n{answer}",
+                self.via_note(&item.id),
                 item.ask
             ),
         };
-        self.queue_dot_result(runtime, &coordinator, text);
+        Some((coordinator, text))
     }
 }
 
@@ -799,8 +904,18 @@ mod tests {
         Timestamp::from_unix_secs(1_796_000_000).unwrap()
     }
 
+    /// 差し戻しの記録を使い捨てのフォルダに残して読む。
+    fn parse_ask(input: &Value, now: Timestamp, dot: &str) -> Result<Ask, ApiError> {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Mutex::new(attention_feedback::AttentionFeedback::open(
+            dir.path().join("feedback.json"),
+            now,
+        ));
+        super::parse_ask(input, now, &attention_feedback::bot_asker(&log, dot))
+    }
+
     fn refused(input: Value) -> String {
-        match parse_ask(&input, now(), "dot d1") {
+        match parse_ask(&input, now(), "d1") {
             Ok(_) => panic!("差し戻すはず: {input}"),
             Err(error) => error.message,
         }
@@ -814,7 +929,7 @@ mod tests {
         let ask = parse_ask(
             &json!({ "question": "どちら？", "options": ["A", "B"], "recommended": 1 }),
             now(),
-            "dot d1",
+            "d1",
         )
         .unwrap();
         assert_eq!(ask.kind, AttentionKind::Decision);
@@ -838,7 +953,7 @@ mod tests {
             assert!(message.contains("deadline_minutes"), "{message}");
             assert!(!message.contains("recommended"), "{message}");
             input["deadline_minutes"] = 60.into();
-            let ask = parse_ask(&input, now(), "dot d1").unwrap();
+            let ask = parse_ask(&input, now(), "d1").unwrap();
             assert_eq!(ask.risk, Some(RiskTier::Irreversible));
         }
         // 推しも期限もなければ、2つをまとめて名指しする。
@@ -862,7 +977,7 @@ mod tests {
                 "reversibility": "instant", "rollback": "書き直す",
             }),
             now(),
-            "dot d1",
+            "d1",
         )
         .unwrap();
         assert!(ask.deadline.is_some());
@@ -874,7 +989,7 @@ mod tests {
         let ask = parse_ask(
             &json!({ "question": "どちら？", "options": ["A", "B"], "recommended": 0 }),
             now(),
-            "dot d1",
+            "d1",
         )
         .unwrap();
         let note = ask_note(&ask).unwrap();
@@ -889,7 +1004,7 @@ mod tests {
         let ask = parse_ask(
             &json!({ "question": "どちら？", "options": ["A", "B"], "recommended": 0, "premise": "pr/1=abc" }),
             now(),
-            "dot d1",
+            "d1",
         )
         .unwrap();
         assert!(ask_note(&ask).is_none());
@@ -900,7 +1015,7 @@ mod tests {
     /// 選択肢のない自由に答える問いは、推しも期限もなしで今までどおり開く。
     #[test]
     fn a_free_question_opens_as_before() {
-        let ask = parse_ask(&json!({ "question": "名前は？" }), now(), "dot d1").unwrap();
+        let ask = parse_ask(&json!({ "question": "名前は？" }), now(), "d1").unwrap();
         assert_eq!(ask.kind, AttentionKind::Question);
         assert!(ask.options.is_empty() && ask.recommended.is_none());
     }

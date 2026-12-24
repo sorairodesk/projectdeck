@@ -7,13 +7,16 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use deck_api::SessionRole;
 use serde_json::json;
 
 use crate::{
-    AgentError, CHAT_TOOLS, COORDINATOR_MCP_TOOLS, ClaudeCodeExecutor, CliChild, CliLauncher,
-    CliReader, CliWriter, Executor, LaunchSpec, ProcessExit, RemoteHost, SshKeys, StartFrom,
+    AgentError, CHAT_TOOLS, COORDINATOR_MCP_TOOLS, ClaudeCodeExecutor, CliChild, CliInput,
+    CliLauncher, CliReader, CliWriter, Executor, LaunchSpec, ProcessExit, RemoteHost, SshKeys,
+    StartFrom, Supervision, WORK_ASK_RULES,
+    exec_cgroup::{ExecCell, ExecCgroup, ExecRoot},
     launch_push_branch, own_push_rules,
 };
 
@@ -31,9 +34,22 @@ const CHAT_DENY_RULES: [&str; 9] = [
     "Read(~/.orca/**)",
 ];
 
+/// 作業のセッションに使わせない道具（会話用と統括 dot は `dontAsk` なので、許可した道具だけが動く）。
+///
+/// - `AskUserQuestion`：選択式の質問は PermissionDecision で答えを返せないので、本文で質問させる。
+/// - Deck の窓口（`/mcp-cloud`）の、利用者の代わりに決めたことを届ける道具。Claude Code は claude.ai の
+///   ログインで動くとき claude.ai のコネクタを自動で使えるようにするので、利用者が Duet につないだ窓口が
+///   ここにも見えうる。bot が自分の判断待ちに自分で答えたり、採用を自分で進めたりできないように外す
+///   （#791）。コネクタの名前は利用者が決めるので、サーバーの名前は glob で受ける。
+const DISALLOWED_TOOLS: [&str; 3] = [
+    "AskUserQuestion",
+    "mcp__*__answer_attention",
+    "mcp__*__adopt_track",
+];
+
 /// Deck のサービスが別の Claude Code や Orca の中から起動されたときに、親のセッションの情報として
 /// 引き継いではいけない環境変数。`ORCA_` で始まるものも落とす。
-const SESSION_ENV: [&str; 13] = [
+const SESSION_ENV: [&str; 14] = [
     "CLAUDECODE",
     "CLAUDE_AGENT_SDK_VERSION",
     "CLAUDE_CODE_ARTIFACT",
@@ -47,6 +63,8 @@ const SESSION_ENV: [&str; 13] = [
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_EFFORT",
     "CLAUDE_PID",
+    // サービスのユニットだけに当てた指定（#773）。
+    crate::exec_cgroup::ENABLE_ENV,
 ];
 
 /// `claude -p` の引数。プロンプトは引数でなく stdin に書く。
@@ -144,7 +162,14 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         {
             push("--mcp-config", config);
         }
-        if let Some(mode) = &spec.permission_mode {
+        // 戻せる操作を聞かずに進める決まり（#810）では、許可の規則を渡さず、すべて Deck が決める。
+        let autonomous = crate::autonomy::applies(spec);
+        if autonomous {
+            for (flag, value) in crate::autonomy::launch_args(&CHAT_DENY_RULES, &DISALLOWED_TOOLS) {
+                push(flag, &value);
+            }
+        }
+        if let Some(mode) = spec.permission_mode.as_ref().filter(|_| !autonomous) {
             push("--permission-mode", mode);
         }
         let mut allowed = spec.allowed_tools.clone();
@@ -158,11 +183,20 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         {
             allowed.extend(own_push_rules(&branch));
         }
-        if !allowed.is_empty() {
-            push("--allowedTools", &allowed.join(","));
+        if !autonomous {
+            // 戻せない操作は、`auto` の分類器に任せず必ず聞く（#842）。`ask` は確認をすべて省くモードでも
+            // 効いてしまうので、利用者がそのモードを選んだときは渡さない。
+            if spec.role == SessionRole::Work
+                && spec.permission_mode.as_deref() != Some("bypassPermissions")
+            {
+                let settings = json!({ "permissions": { "ask": WORK_ASK_RULES.as_slice() } });
+                push("--settings", &settings.to_string());
+            }
+            if !allowed.is_empty() {
+                push("--allowedTools", &allowed.join(","));
+            }
+            push("--disallowedTools", &DISALLOWED_TOOLS.join(","));
         }
-        // 選択式の質問は PermissionDecision で答えを返せないので、本文で質問させる。
-        push("--disallowedTools", "AskUserQuestion");
         // AI の構成のプラグイン（skill など）は作業用のセッションにだけ渡す。パスはサービスの PC のものなので、
         // 別の端末で動くセッションには渡さない。
         if spec.role == SessionRole::Work && spec.remote.is_none() {
@@ -343,6 +377,8 @@ pub struct ProcessCliLauncher {
     executor: Arc<dyn Executor>,
     /// `program` の版を覚えておく（#225 の③。実行ファイルが変わったときだけ読み直す）。
     version: Arc<crate::CliVersion>,
+    /// 実行ごとの cgroup の親（#773）。あるときは、必ず入れてから動かし、入れられなければ起動を断る。
+    cells: Option<Arc<ExecRoot>>,
 }
 
 impl Default for ProcessCliLauncher {
@@ -360,7 +396,14 @@ impl ProcessCliLauncher {
             trace_export: None,
             executor,
             version: Arc::default(),
+            cells: None,
         }
+    }
+
+    /// 使えると確かめた cgroup（[`ExecCgroup`]）の下で動かす。`Off`・`Broken` なら今までどおり動かす。
+    pub fn with_exec_cgroup(mut self, exec: &ExecCgroup) -> Self {
+        self.cells = exec.root().cloned();
+        self
     }
 
     /// 実行役のプログラムのパスを変える（既定は実行役の名前を PATH から探す）。
@@ -373,6 +416,11 @@ impl ProcessCliLauncher {
     pub fn with_trace_export(mut self, export: crate::otel::TraceExport) -> Self {
         self.trace_export = Some(export);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cells_root(&self) -> Option<&str> {
+        self.cells.as_ref().map(|root| root.self_path())
     }
 
     fn command(&self, spec: &LaunchSpec) -> Result<Command, AgentError> {
@@ -502,15 +550,157 @@ impl CliLauncher for ProcessCliLauncher {
         &self,
         spec: &LaunchSpec,
     ) -> Result<CliChild<ProcessCliWriter, ProcessCliReader>, AgentError> {
+        if self.cells.is_none() {
+            return self.spawn_child(spec, false);
+        }
+        // cgroup を使うときは、止めておいて入れてから動かす。
+        let mut child = self.launch_held(spec)?;
+        match child.stdin.release() {
+            Ok(()) => Ok(child),
+            Err(_) => Err(child.stdin.fail_after_spawn("止めた子を動かせない")),
+        }
+    }
+
+    /// サービスの PC（unix）では、実行役のプログラムを動かす前に自分を停止するシェルの下で起こす。親は子が
+    /// 停止したのを確かめてから返すので、呼ぶ側は OS のハンドルとプロセスグループを持った状態で開始の可否を
+    /// 決められる（[`CliWriter::release`] で動かす）。別の端末（ssh）や unix でない環境は、止められないので
+    /// 最初から動かす。
+    fn launch_held(
+        &self,
+        spec: &LaunchSpec,
+    ) -> Result<CliChild<ProcessCliWriter, ProcessCliReader>, AgentError> {
+        self.spawn_child(spec, self.can_hold(spec))
+    }
+
+    fn can_hold(&self, spec: &LaunchSpec) -> bool {
+        cfg!(unix) && spec.remote.is_none()
+    }
+
+    fn supervision(&self, spec: &LaunchSpec) -> Supervision {
+        if self.cells.is_some() && self.can_hold(spec) {
+            Supervision::ExecutionUnit
+        } else {
+            Supervision::ProcessWide
+        }
+    }
+}
+
+/// 実行役のプログラムの前に、自分を止めるシェルを挟む。環境・作業フォルダ・引数はそのまま引き継ぐ。
+///
+/// 写せるのは、環境変数の追加・削除と作業フォルダ・引数だけ。環境を丸ごと消す指定（`env_clear`）は
+/// [`Command`] から読み出せず、写せない。`env_clear` を使う起動を足すなら、止めるシェルの側（ここ）にも同じ
+/// 指定が要る（ないと、消したはずの環境が実行役に渡る）。
+///
+/// `cell` があるときは、再開したあと、実行役に替わる前に、シェル自身が今の cgroup の道のりを確かめ、違えば
+/// 実行役を起こさずに終わる。親が cgroup に入れる前に落ち、孤児になったグループに kernel が SIGCONT を送った
+/// 場合でも、実行役を cgroup の外で動かさないため。`read` の `-r` は、systemd の道のりにある `\x2d` の逆斜線を
+/// 残すのに要る。
+fn hold_command(command: &Command, cell: Option<(&str, &Path)>) -> Command {
+    let mut held = Command::new("/bin/sh");
+    held.arg("-c");
+    match cell {
+        None => {
+            held.arg("kill -STOP $$; exec \"$@\"").arg("deck-hold");
+        }
+        Some((path, proc_file)) => {
+            held.arg(HOLD_IN_CELL)
+                .arg("deck-hold")
+                .arg(proc_file)
+                .arg(format!("0::{path}"));
+        }
+    }
+    held.arg(command.get_program()).args(command.get_args());
+    if let Some(dir) = command.get_current_dir() {
+        held.current_dir(dir);
+    }
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => held.env(key, value),
+            None => held.env_remove(key),
+        };
+    }
+    held
+}
+
+/// 自分を止め、再開したら自分の cgroup を確かめてから実行役に替わる。`$1` は読むファイル、`$2` は期待する行。
+const HOLD_IN_CELL: &str = r#"kill -STOP $$
+file=$1 want=$2 in=
+shift 2
+while IFS= read -r line; do
+  [ "$line" = "$want" ] && in=1
+done < "$file"
+[ -n "$in" ] || exit 113
+exec "$@""#;
+
+impl ProcessCliLauncher {
+    fn spawn_child(
+        &self,
+        spec: &LaunchSpec,
+        hold: bool,
+    ) -> Result<CliChild<ProcessCliWriter, ProcessCliReader>, AgentError> {
         let mut command = self.command(spec)?;
+        drop_inherited_env(&mut command, inherited_session_env(std::env::vars_os()));
+        // 接続先の実行は、手元の cgroup では終わりを確かめられないので、入れない。
+        let cells = self.cells.as_ref().filter(|_| spec.remote.is_none());
+        if cells.is_some() && !hold {
+            // 止めておけない子は、動き出す前に cgroup へ入れられない。
+            return Err(AgentError::Spawn(
+                "この起動先は、実行ごとの cgroup に入れてから動かせない".into(),
+            ));
+        }
+        // 実行ごとの監督単位の目印。診断用で、帰属の判断には使わない。
+        if spec.remote.is_none() {
+            command.env(group::UNIT_ENV, group::new_unit());
+        }
+        if hold {
+            // 実行役が見つからないのは、これまでどおり起動の失敗として言う（シェルの下だと見えなくなる）。
+            let probe = crate::cli_version::Probe {
+                program: command.get_program().as_ref(),
+                path_var: command
+                    .get_envs()
+                    .find(|(key, _)| *key == "PATH")
+                    .and_then(|(_, value)| value),
+                cwd: &spec.cwd,
+                args: &[],
+            };
+            if crate::cli_version::resolve(probe).is_none() {
+                let error = std::io::Error::from(ErrorKind::NotFound);
+                return Err(AgentError::Spawn(spawn_failure(
+                    spec,
+                    &self.program,
+                    self.executor.default_program(),
+                    &error,
+                )));
+            }
+        }
+        let mut cell = match cells {
+            Some(root) => Some(root.cell().map_err(AgentError::Spawn)?),
+            None => None,
+        };
+        if hold {
+            let proc_file = cells.map(|root| root.self_cgroup());
+            command = hold_command(
+                &command,
+                cell.as_ref()
+                    .zip(proc_file.as_deref())
+                    .map(|(cell, file)| (cell.path(), file)),
+            );
+        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        drop_inherited_env(&mut command, inherited_session_env(std::env::vars_os()));
-        // 子を専用のプロセスグループの先頭にする。直接の子が終わったあとも、子孫をグループ単位で止めて確認できる。
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        // サービスの PC の子は自分のプロセスグループの頭にする。停止（#773）が子孫まで終わりを確かめ、止められる
+        // ように（pgid は子の pid）。別の端末の ssh は、先の子孫を見られないので起こさない。
+        #[cfg(unix)]
+        if spec.remote.is_none() {
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        }
         let mut child = command.spawn().map_err(|error| {
+            if let Some(cell) = &cell {
+                // 誰も入れていない。
+                cell.finish();
+            }
             let program = match &spec.remote {
                 Some(remote) => format!("{} の {}", remote.host, remote.program),
                 None => self.program.display().to_string(),
@@ -527,25 +717,54 @@ impl CliLauncher for ProcessCliLauncher {
                 &error,
             ))
         })?;
+        // ここから先は子が存在する。失敗しても「起動しなかった」とは言わず、止めて回収を確かめる。
         let pid = child.id();
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(AgentError::Spawn("stdin と stdout を開けない".into()));
+        let group = (cfg!(unix) && spec.remote.is_none()).then_some(pid);
+        if group.is_some() {
+            group::register(pid);
+        }
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let mut writer = ProcessCliWriter {
+            child,
+            stdin,
+            group,
+            held: false,
+            stopping: false,
+            exit: None,
+            cell: cell.take(),
         };
+        let Some(stdout) = stdout else {
+            return Err(writer.fail_after_spawn("stdin と stdout を開けない"));
+        };
+        if writer.stdin.is_none() {
+            return Err(writer.fail_after_spawn("stdin と stdout を開けない"));
+        }
+        if hold {
+            if !group::wait_stopped(pid, HOLD_WAIT) {
+                return Err(writer.fail_after_spawn("子を停止状態にできない"));
+            }
+            writer.held = true;
+        }
+        // 止まっている間に入れるので、cgroup の外で子孫が生まれることはない。
+        if let Some(cell) = &mut writer.cell
+            && let Err(reason) = cell.place(pid)
+        {
+            eprintln!("deck-agent: {reason}");
+            return Err(writer.fail_after_spawn("子を実行ごとの cgroup に入れられない"));
+        }
         Ok(CliChild {
             pid,
-            stdin: ProcessCliWriter {
-                child,
-                stdin: Some(stdin),
-                group: pid,
-            },
+            stdin: writer,
             stdout: ProcessCliReader {
                 stdout: BufReader::new(stdout),
             },
         })
     }
 }
+
+/// 停止状態で起こした子が止まるのを待つ長さ。
+const HOLD_WAIT: Duration = Duration::from_secs(5);
 
 /// 起動できなかった理由を、パスを出さずに言う。
 fn spawn_failure(
@@ -588,76 +807,103 @@ fn process_exit(status: ExitStatus) -> ProcessExit {
     }
 }
 
-/// 子プロセスと、その stdin。
+/// 子プロセスと、取り出す前の stdin。
 #[derive(Debug)]
 pub struct ProcessCliWriter {
     child: Child,
     stdin: Option<ChildStdin>,
-    /// 子が先頭のプロセスグループ（pgid は子の pid）。
-    group: u32,
+    /// 子が頭のプロセスグループ（サービスの PC で起こしたときだけ。別の端末の ssh は、先の子孫を見られない）。
+    group: Option<u32>,
+    /// 停止状態で起こして、まだ開始を許可していない。
+    held: bool,
+    /// 止めると決めた。直接の子を回収する前に、グループの残りへ SIGKILL を送る。
+    stopping: bool,
+    /// 直接の子を回収した。このあと、グループの番号は使い回され得る。
+    exit: Option<ProcessExit>,
+    /// 実行ごとの cgroup。あるときは、子孫の有無をここだけで決める。
+    cell: Option<ExecCell>,
 }
 
 impl ProcessCliWriter {
-    /// グループへ信号を送る。`kill` コマンド経由（unsafe の `killpg` を使わない）。送れて、グループに
-    /// 1つでもプロセスがあれば `true`。
-    fn signal_group(&self, signal: &str) -> bool {
-        std::process::Command::new("kill")
-            .args([signal, "--", &format!("-{}", self.group)])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+    /// 子を起こしたあとの失敗：グループごと止めて回収し、子孫までいなくなったかを確かめて返す。
+    ///
+    /// cgroup に入れられなかった子は、cgroup の空を証拠に使わない（`group_empty` が、止めたままの子のグループで
+    /// 決める）。
+    fn fail_after_spawn(&mut self, reason: &str) -> AgentError {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut reaped = false;
+        loop {
+            let _ = self.kill_group();
+            // 回収は OS が子の終了を返したときだけ確かめられたとする。`try_wait` のエラーは確認できなかった
+            // ことであり、回収済みとは扱わない（未確定のまま残す）。
+            let waited = matches!(self.try_wait(), Ok(Some(_)));
+            if waited && self.group_empty() == Some(true) {
+                reaped = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        AgentError::LaunchedThenFailed {
+            reason: reason.to_string(),
+            group: self.group,
+            reaped,
+        }
+    }
+}
+
+impl ProcessCliWriter {
+    /// グループの番号へ信号を送ってよいか。直接の子を回収する前なら、番号は使い回されない。cgroup があるときは
+    /// 使わない。
+    fn may_signal_group(&self) -> Option<u32> {
+        if self.cell.is_some() || self.exit.is_some() {
+            return None;
+        }
+        self.group
+    }
+
+    fn reaped(&mut self, status: ExitStatus) -> ProcessExit {
+        let exit = process_exit(status);
+        self.exit = Some(exit);
+        exit
+    }
+
+    /// 引き取ったゾンビを除いたあとの、グループの空。
+    fn group_alone_empty(&self) -> Option<bool> {
+        let group = self.group?;
+        group::reap_group_zombies(group);
+        group::is_empty(group)
+    }
+}
+
+impl Drop for ProcessCliWriter {
+    fn drop(&mut self) {
+        group::unregister(self.child.id());
+    }
+}
+
+/// 子の標準入力のパイプ。
+struct ProcessCliInput(ChildStdin);
+
+impl CliInput for ProcessCliInput {
+    fn write_line(&mut self, line: &str) -> Result<(), AgentError> {
+        self.0
+            .write_all(line.as_bytes())
+            .and_then(|()| self.0.write_all(b"\n"))
+            .and_then(|()| self.0.flush())
+            .map_err(io_error)
     }
 }
 
 impl CliWriter for ProcessCliWriter {
-    fn write_line(&mut self, line: &str) -> Result<(), AgentError> {
-        if let Some(exit) = self.try_wait()? {
-            return Err(AgentError::Exited { code: exit.code });
-        }
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err(AgentError::Io("stdin は閉じている".into()));
-        };
-        stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| stdin.write_all(b"\n"))
-            .and_then(|()| stdin.flush())
-            .map_err(io_error)
-    }
-
-    fn close_stdin(&mut self) -> Result<(), AgentError> {
-        self.stdin = None;
-        Ok(())
-    }
-
-    fn kill_descendants(&mut self) -> Result<(), AgentError> {
-        self.signal_group("-KILL");
-        Ok(())
-    }
-
-    /// `kill -0` が失敗する（グループにプロセスがない）ことで確認する。送れなかった場合も「いる」と見なさない
-    /// 理由はないので、`kill` コマンドが使えないホストでは確認できず `false`（止まったと仮定しない）。
-    fn descendants_gone(&mut self) -> bool {
-        match std::process::Command::new("kill")
-            .args(["-0", "--", &format!("-{}", self.group)])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-        {
-            Ok(output) => {
-                !output.status.success()
-                    && String::from_utf8_lossy(&output.stderr).contains("No such process")
-            }
-            Err(_) => false,
-        }
+    fn take_input(&mut self) -> Option<Box<dyn CliInput>> {
+        let stdin = self.stdin.take()?;
+        Some(Box::new(ProcessCliInput(stdin)))
     }
 
     fn kill(&mut self) -> Result<(), AgentError> {
-        // 子孫を先に（グループごと）止める。
-        self.signal_group("-KILL");
         match self.child.kill() {
             // 終わっているプロセスを止めるのは失敗にしない。
             Err(error) if error.kind() != ErrorKind::InvalidInput => Err(io_error(error)),
@@ -666,11 +912,437 @@ impl CliWriter for ProcessCliWriter {
     }
 
     fn try_wait(&mut self) -> Result<Option<ProcessExit>, AgentError> {
-        Ok(self.child.try_wait().map_err(io_error)?.map(process_exit))
+        if self.exit.is_some() {
+            return Ok(self.exit);
+        }
+        // 止めると決めた実行では、回収（番号を手放す）の前に、グループの残りを止める。
+        if self.stopping
+            && let Some(group) = self.may_signal_group()
+        {
+            match group::exited(group, false) {
+                Some(false) => return Ok(None),
+                Some(true) => group::kill(group),
+                None => {}
+            }
+        }
+        let status = self.child.try_wait().map_err(io_error)?;
+        Ok(status.map(|status| self.reaped(status)))
     }
 
     fn wait(&mut self) -> Result<ProcessExit, AgentError> {
-        self.child.wait().map(process_exit).map_err(io_error)
+        if let Some(exit) = self.exit {
+            return Ok(exit);
+        }
+        if self.stopping
+            && let Some(group) = self.may_signal_group()
+            && group::exited(group, true) == Some(true)
+        {
+            group::kill(group);
+        }
+        let status = self.child.wait().map_err(io_error)?;
+        Ok(self.reaped(status))
+    }
+
+    fn process_group(&self) -> Option<u32> {
+        self.group
+    }
+
+    fn kill_group(&mut self) -> Result<(), AgentError> {
+        self.stopping = true;
+        if let Some(cell) = &self.cell {
+            // 番号の使い回しで別の実行に届くので、グループの番号には送らない。失敗は `group_empty` に出る。
+            if let Err(error) = cell.kill() {
+                eprintln!("deck-agent: 実行の cgroup に終了を送れない: {error}");
+            }
+            return self.kill();
+        }
+        if self.exit.is_some() {
+            // 残った子孫は数えて見せるだけにする。確かめてから送るまでの間にも、番号の持ち主は替わり得る。
+            return Err(AgentError::Io(
+                "直接の子を回収したあとなので、グループの残りには終了を送れない".into(),
+            ));
+        }
+        if let Some(group) = self.group {
+            group::kill(group);
+        }
+        self.kill()
+    }
+
+    fn begin_stop(&mut self) {
+        self.stopping = true;
+    }
+
+    fn release(&mut self) -> Result<(), AgentError> {
+        if self.held {
+            let group = self
+                .group
+                .ok_or_else(|| AgentError::Io("止めた子のグループがない".into()))?;
+            if !group::resume(group) {
+                return Err(AgentError::Io("止めた子を動かせない".into()));
+            }
+            self.held = false;
+        }
+        Ok(())
+    }
+
+    /// cgroup があるときは、`cgroup.events` の `populated` だけで決める。ないときはグループの空だけを言う。グループ
+    /// から抜けた子孫は分からないので、そのときの監督の方式は停止の証拠にならない `ProcessWide`。
+    fn group_empty(&self) -> Option<bool> {
+        if let Some(cell) = &self.cell {
+            let empty = if cell.placed() {
+                cell.is_empty()?
+            } else {
+                // 入れられなかった。cgroup の空は証拠にならないが、止めたままの `/bin/sh` に子孫はいないので、
+                // そのグループが空なら誰も残っていない。
+                self.group_alone_empty()?
+            };
+            if empty && self.exit.is_some() {
+                cell.finish();
+            }
+            return Some(empty);
+        }
+        self.group_alone_empty()
+    }
+}
+
+/// `cgroup`（とその配下）にいたゾンビを、登録済みの直接の子を除いて回収し、回収できずに残った数を返す。
+pub(crate) fn reap_zombies_in(proc: &Path, cgroup: &str) -> usize {
+    group::reap_zombies_in(proc, cgroup)
+}
+
+/// プロセスグループの操作（unix だけ）。
+mod group {
+    /// 子が停止（SIGSTOP）するのを `wait` まで待つ。止まったら `true`。止まらずに終わった・待ちきれない
+    /// ときは `false`。
+    #[cfg(unix)]
+    pub(super) fn wait_stopped(pid: u32, wait: std::time::Duration) -> bool {
+        use rustix::process::{Pid, WaitOptions, waitpid};
+        let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+            return false;
+        };
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match waitpid(Some(pid), WaitOptions::UNTRACED | WaitOptions::NOHANG) {
+                Ok(Some((_, status))) => return status.stopped(),
+                Ok(None) => {}
+                Err(_) => return false,
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// 直接の子が終わったかを、回収せずに見る（`wait` なら終わるまで待つ）。見られなければ `None`。
+    #[cfg(unix)]
+    pub(super) fn exited(pid: u32, wait: bool) -> Option<bool> {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+        let pid = i32::try_from(pid).ok().and_then(Pid::from_raw)?;
+        let mut options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+        if !wait {
+            options |= WaitIdOptions::NOHANG;
+        }
+        waitid(WaitId::Pid(pid), options)
+            .ok()
+            .map(|status| status.is_some())
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn exited(_: u32, _: bool) -> Option<bool> {
+        None
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn wait_stopped(_: u32, _: std::time::Duration) -> bool {
+        false
+    }
+
+    /// 停止した子のグループを動かす（SIGCONT）。
+    #[cfg(unix)]
+    pub(super) fn resume(group: u32) -> bool {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        i32::try_from(group)
+            .ok()
+            .and_then(Pid::from_raw)
+            .is_some_and(|pid| kill_process_group(pid, Signal::CONT).is_ok())
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn resume(_: u32) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    pub(super) fn kill(group: u32) {
+        use rustix::process::{Pid, Signal, getpgrp, kill_process_group};
+        // 0 や 1、サービス自身のグループには送らない。
+        let Some(pid) = i32::try_from(group).ok().and_then(Pid::from_raw) else {
+            return;
+        };
+        if group <= 1 || pid == getpgrp() {
+            return;
+        }
+        let _ = kill_process_group(pid, Signal::KILL);
+    }
+
+    /// グループに1つでもプロセス（ゾンビを含む）が残っているか。送り先がない（ESRCH）ときだけ空と言う。
+    #[cfg(unix)]
+    pub(super) fn is_empty(group: u32) -> Option<bool> {
+        use rustix::io::Errno;
+        use rustix::process::{Pid, getpgrp, test_kill_process_group};
+        let pid = i32::try_from(group).ok().and_then(Pid::from_raw)?;
+        if group <= 1 || pid == getpgrp() {
+            return None;
+        }
+        match test_kill_process_group(pid) {
+            Ok(()) => Some(false),
+            Err(Errno::SRCH) => Some(true),
+            // 送る権限がない＝別の持ち主のプロセスがいる。空とは言えない。
+            Err(_) => Some(false),
+        }
+    }
+
+    /// 直接の子として起こした者の pid（サービスの PC で起こしたもの）。引き取ったゾンビの回収から除く（終わりの状態は
+    /// `std::process::Child` が読む）。
+    fn registry() -> &'static std::sync::Mutex<std::collections::HashSet<u32>> {
+        static REGISTRY: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
+            std::sync::OnceLock::new();
+        REGISTRY.get_or_init(Default::default)
+    }
+
+    pub(super) fn register(pid: u32) {
+        registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(pid);
+    }
+
+    pub(super) fn unregister(pid: u32) {
+        registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&pid);
+    }
+
+    /// 監督単位の目印を入れる環境変数の名前。
+    pub(super) const UNIT_ENV: &str = "DECK_SUPERVISION_UNIT";
+
+    /// 起動ごとに違う、監督単位の目印。
+    pub(super) fn new_unit() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        format!(
+            "{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// /proc の1項目の読み取り結果。消えたこと（もういない）と、読めなかったこと（観測不能）を分ける。
+    #[cfg(target_os = "linux")]
+    enum Read<T> {
+        Gone,
+        Unknown,
+        Got(T),
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_proc(root: &std::path::Path, pid: u32, file: &str) -> Read<Vec<u8>> {
+        match std::fs::read(root.join(pid.to_string()).join(file)) {
+            Ok(bytes) => Read::Got(bytes),
+            // 読む間に消えた者は、もういない。
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Read::Gone,
+            // 許可がない・その他の失敗は、消えたのではなく、観測できなかった。
+            Err(_) => Read::Unknown,
+        }
+    }
+
+    /// `/proc/<pid>/stat` から (状態, 親, グループ) を読む。
+    #[cfg(target_os = "linux")]
+    fn stat(root: &std::path::Path, pid: u32) -> Read<(char, u32, u32)> {
+        let bytes = match read_proc(root, pid, "stat") {
+            Read::Got(bytes) => bytes,
+            Read::Gone => return Read::Gone,
+            Read::Unknown => return Read::Unknown,
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        // 「pid (comm) S ppid pgrp ...」。comm に空白や括弧が入りうるので、最後の ')' の後ろを読む。
+        let parsed = (|| {
+            let rest = text.rsplit_once(')')?.1;
+            let mut fields = rest.split_whitespace();
+            let state = fields.next()?.chars().next()?;
+            let ppid = fields.next()?.parse().ok()?;
+            let pgrp = fields.next()?.parse().ok()?;
+            Some((state, ppid, pgrp))
+        })();
+        // 解析できないものは、観測不能。
+        parsed.map_or(Read::Unknown, Read::Got)
+    }
+
+    /// このプロセスの直接の子（pid、状態、グループ）。/proc の一覧や1項目の読み取り・解析に1つでも失敗したら
+    /// `None`（消滅と区別できないので、全体を観測不能にする）。
+    #[cfg(target_os = "linux")]
+    fn my_children() -> Option<Vec<(u32, char, u32)>> {
+        let me = rustix::process::getpid().as_raw_nonzero().get() as u32;
+        my_children_in(std::path::Path::new("/proc"), me)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn my_children_in(root: &std::path::Path, me: u32) -> Option<Vec<(u32, char, u32)>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(root).ok()? {
+            let entry = entry.ok()?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            match stat(root, pid) {
+                Read::Got((state, ppid, pgrp)) if ppid == me => out.push((pid, state, pgrp)),
+                Read::Got(_) | Read::Gone => {}
+                Read::Unknown => return None,
+            }
+        }
+        Some(out)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    mod tests {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        const ME: u32 = 100;
+
+        fn root(name: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!("deck-proc-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        /// 偽の /proc に1つの項目を書く。
+        fn entry(root: &std::path::Path, pid: u32, stat: Option<&str>, env: Option<&str>) {
+            let dir = root.join(pid.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(stat) = stat {
+                std::fs::write(dir.join("stat"), stat).unwrap();
+            }
+            if let Some(env) = env {
+                std::fs::write(dir.join("environ"), env).unwrap();
+            }
+        }
+
+        fn count(root: &std::path::Path) -> Option<usize> {
+            my_children_in(root, ME).map(|found| found.len())
+        }
+
+        #[test]
+        fn a_stat_that_cannot_be_read_or_parsed_is_unknown_not_gone() {
+            // 解析できない。
+            let a = root("garbage");
+            entry(&a, 200, Some("garbage"), None);
+            assert_eq!(count(&a), None);
+            // 読めない（許可がない）。
+            let b = root("stat-perm");
+            entry(&b, 200, Some("200 (sh) S 100 200 200 0"), None);
+            std::fs::set_permissions(b.join("200/stat"), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            if std::fs::read(b.join("200/stat")).is_err() {
+                assert_eq!(count(&b), None);
+            }
+            // 一覧に出たあと消えた（stat がない）のは、もういない。
+            let c = root("vanished");
+            entry(&c, 200, None, None);
+            assert_eq!(count(&c), Some(0));
+        }
+    }
+
+    /// 孤児はふつう利用者の systemd か init が引き取って回収する（このプロセスは引き取り先にならない）。このプロセスが
+    /// コンテナの pid 1 のときだけは、子孫が終わったあとゾンビで残り、グループの空の確認を妨げる。グループのゾンビだけを、
+    /// 登録済みの直接の子（どの実行のものでも）を除いて pid ごとに回収する。
+    #[cfg(target_os = "linux")]
+    pub(super) fn reap_group_zombies(group: u32) {
+        use rustix::process::{Pid, WaitOptions, waitpid};
+        let Some(children) = my_children() else {
+            return;
+        };
+        let known = registry().lock().unwrap_or_else(|p| p.into_inner()).clone();
+        for (pid, state, pgrp) in children {
+            if state == 'Z'
+                && pgrp == group
+                && pid != group
+                && !known.contains(&pid)
+                && let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw)
+            {
+                let _ = waitpid(Some(pid), WaitOptions::NOHANG);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn reap_group_zombies(_: u32) {}
+
+    /// `cgroup` かその配下で終わったゾンビを pid ごとに回収し、残った数を返す。直接の子は、cgroup に入れる前に
+    /// 登録してあるので、ここで先に回収することはない。
+    #[cfg(target_os = "linux")]
+    pub(super) fn reap_zombies_in(root: &std::path::Path, cgroup: &str) -> usize {
+        use rustix::process::{Pid, WaitOptions, waitpid};
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return 0;
+        };
+        let known = registry().lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let mut left = 0;
+        for pid in entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| !known.contains(pid))
+        {
+            if !matches!(stat(root, pid), Read::Got(('Z', _, _))) {
+                continue;
+            }
+            let Read::Got(bytes) = read_proc(root, pid, "cgroup") else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let inside = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("0::"))
+                .map(|path| path.strip_suffix(" (deleted)").unwrap_or(path))
+                .any(|path| {
+                    path.strip_prefix(cgroup)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                });
+            if !inside {
+                continue;
+            }
+            let reaped = i32::try_from(pid)
+                .ok()
+                .and_then(Pid::from_raw)
+                .is_some_and(|pid| matches!(waitpid(Some(pid), WaitOptions::NOHANG), Ok(Some(_))));
+            if !reaped {
+                left += 1;
+            }
+        }
+        left
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn reap_zombies_in(_: &std::path::Path, _: &str) -> usize {
+        0
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn kill(_: u32) {}
+
+    #[cfg(not(unix))]
+    pub(super) fn is_empty(_: u32) -> Option<bool> {
+        None
     }
 }
 
@@ -1264,7 +1936,7 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         let claude = remote_command(&remote_spec, remote_spec.remote.as_ref().unwrap()).unwrap();
         assert!(
             claude.contains(
-                "exec env CLAUDE_CODE_ENTRYPOINT=project-deck CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1 '/opt/other-agent' '-p'"
+                "exec env CLAUDE_CODE_ENTRYPOINT=project-deck CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1 CLAUDE_CODE_BG_TASKS_REPORT_RUNNING=0 '/opt/other-agent' '-p'"
             ),
             "{claude}"
         );
@@ -1612,5 +2284,247 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         );
         // BatchMode などの既定は残る。
         assert!(args.iter().any(|arg| arg == "BatchMode=yes"));
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// 生きた（ゾンビでない）プロセスか。
+    fn alive(pid: u32) -> bool {
+        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            !stat
+                .rsplit(')')
+                .next()
+                .unwrap()
+                .trim_start()
+                .starts_with('Z')
+        })
+    }
+
+    fn in_cells(
+        dir: &Path,
+        fake: &Arc<crate::testing::FakeCgroup>,
+        body: &str,
+    ) -> ProcessCliLauncher {
+        ProcessCliLauncher::default()
+            .with_program(script(dir, "claude", body))
+            .with_exec_cgroup(&fake.ready())
+    }
+
+    fn work(dir: &Path) -> LaunchSpec {
+        LaunchSpec {
+            session_id: Some(SessionId("new-id".into())),
+            ..LaunchSpec::work(dir)
+        }
+    }
+
+    /// 入れて確かめた子だけが、実行役を動かす。道のりにある `\x2d` の逆斜線も一致する。使う指定は子に渡らない。
+    #[test]
+    fn a_placed_child_runs_after_checking_its_own_cgroup() {
+        let dir = TempDir::new();
+        let fake = crate::testing::FakeCgroup::new();
+        let ran = dir.path().join("ran");
+        let body = format!("echo \"[$DECK_EXEC_CGROUP]\" > {}", ran.display());
+        let launcher = in_cells(dir.path(), &fake, &body);
+        assert_eq!(
+            launcher.supervision(&work(dir.path())),
+            Supervision::ExecutionUnit
+        );
+        let mut child = launcher.launch_held(&work(dir.path())).unwrap();
+        let cell = child.stdin.cell.as_ref().unwrap().path().to_string();
+        assert!(cell.contains(r"\x2d"), "{cell}");
+        assert_eq!(
+            fs::read_to_string(fake.at(&cell).join("cgroup.procs")).unwrap(),
+            child.pid.to_string()
+        );
+        assert!(!ran.exists());
+        child.stdin.release().unwrap();
+        assert_eq!(child.stdin.wait().unwrap().code, Some(0));
+        assert_eq!(fs::read_to_string(&ran).unwrap(), "[]\n");
+        // 直接の子を回収しても、中に残っていれば空と言わない。
+        assert_eq!(child.stdin.group_empty(), Some(false));
+        fake.set_events(&cell, "populated 0\n");
+        assert_eq!(child.stdin.group_empty(), Some(true));
+        assert!(!fake.at(&cell).exists(), "片付いていない");
+        assert_eq!(child.stdin.group_empty(), Some(true));
+    }
+
+    /// cgroup があるときは `populated` だけで決まる。ないときはグループの空までしか言えず、停止の証拠にはならない。
+    #[test]
+    fn only_the_cgroup_can_be_evidence_of_an_empty_run() {
+        for cells in [true, false] {
+            let dir = TempDir::new();
+            let fake = crate::testing::FakeCgroup::new();
+            let launcher = if cells {
+                in_cells(dir.path(), &fake, "exit 0")
+            } else {
+                ProcessCliLauncher::default().with_program(script(dir.path(), "claude", "exit 0"))
+            };
+            let mut child = launcher.launch_held(&work(dir.path())).unwrap().stdin;
+            child.release().unwrap();
+            child.wait().unwrap();
+            if let Some(cell) = child.cell.as_ref().map(|cell| cell.path().to_string()) {
+                assert_eq!(child.group_empty(), Some(false));
+                fake.set_events(&cell, "populated 0\n");
+                assert_eq!(child.group_empty(), Some(true));
+            } else {
+                assert_eq!(child.group_empty(), Some(true));
+                assert_eq!(
+                    launcher.supervision(&work(dir.path())),
+                    Supervision::ProcessWide
+                );
+            }
+        }
+    }
+
+    /// 実行を起こしても、サービスは孤児の引き取り先（サブリーパー）にならない。なると、離れた子孫が終わったあと、
+    /// 回収されないゾンビとしてサービスにたまる。
+    #[test]
+    fn starting_a_run_does_not_make_the_service_adopt_orphans() {
+        for cells in [false, true] {
+            let dir = TempDir::new();
+            let fake = crate::testing::FakeCgroup::new();
+            let mut launcher =
+                ProcessCliLauncher::default().with_program(script(dir.path(), "claude", "exit 0"));
+            if cells {
+                launcher = launcher.with_exec_cgroup(&fake.ready());
+            }
+            let mut child = launcher.launch_held(&work(dir.path())).unwrap().stdin;
+            child.release().unwrap();
+            child.wait().unwrap();
+            assert_eq!(
+                rustix::process::child_subreaper().unwrap(),
+                None,
+                "cell={cells}"
+            );
+        }
+    }
+
+    /// 移したあとの道のりが違えば、起動を断って子を回収し、cgroup を消す。実行役は動かない。
+    #[test]
+    fn a_child_that_did_not_enter_its_cgroup_is_refused_and_reaped() {
+        let dir = TempDir::new();
+        let fake = crate::testing::FakeCgroup::new();
+        fake.stray.store(true, std::sync::atomic::Ordering::SeqCst);
+        let ran = dir.path().join("ran");
+        let launcher = in_cells(dir.path(), &fake, &format!("touch {}", ran.display()));
+        let error = launcher.launch_held(&work(dir.path())).err().unwrap();
+        let AgentError::LaunchedThenFailed {
+            group: Some(pid),
+            reaped: true,
+            ..
+        } = error
+        else {
+            panic!("{error:?}");
+        };
+        assert!(!alive(pid) && !ran.exists());
+        let root = fake.at(launcher.cells.as_ref().unwrap().self_path());
+        assert_eq!(
+            fs::read_dir(root)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .count(),
+            0
+        );
+    }
+
+    /// 親が cgroup に入れる前に落ち、kernel の SIGCONT で動き出した子は、実行役を起こさずに終わる。
+    #[test]
+    fn a_child_woken_outside_its_cgroup_ends_without_running_the_program() {
+        let dir = TempDir::new();
+        let ran = dir.path().join("ran");
+        let mut command = Command::new(script(
+            dir.path(),
+            "claude",
+            &format!("touch {}", ran.display()),
+        ));
+        command.current_dir(dir.path());
+        for (path, code) in [("/somewhere/else.service/deck-exec-1/e-1", 113), ("", 113)] {
+            let mut child = hold_command(&command, Some((path, Path::new("/proc/self/cgroup"))))
+                .spawn()
+                .unwrap();
+            assert!(group::wait_stopped(child.id(), HOLD_WAIT));
+            let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+            rustix::process::kill_process(pid, rustix::process::Signal::CONT).unwrap();
+            assert_eq!(child.wait().unwrap().code(), Some(code));
+        }
+        assert!(!ran.exists());
+    }
+
+    /// 直接の子を回収したあとの強制終了は、保存したグループの番号に何も送らない。その番号を別の実行が使って
+    /// いても生き残る（cgroup があってもなくても）。
+    #[test]
+    fn a_late_kill_never_reaches_whoever_holds_the_group_number_now() {
+        for cells in [false, true] {
+            let dir = TempDir::new();
+            let fake = crate::testing::FakeCgroup::new();
+            let quick =
+                ProcessCliLauncher::default().with_program(script(dir.path(), "quick", "exit 0"));
+            let quick = if cells {
+                quick.with_exec_cgroup(&fake.ready())
+            } else {
+                quick
+            };
+            let other = ProcessCliLauncher::default().with_program(script(
+                dir.path(),
+                "other",
+                "while :; do sleep 1; done",
+            ));
+            let mut old = quick.launch_held(&work(dir.path())).unwrap().stdin;
+            old.release().unwrap();
+            old.wait().unwrap();
+            let mut other = other.launch(&work(dir.path())).unwrap();
+            old.group = Some(other.pid);
+            let sent = old.kill_group();
+            assert_eq!(sent.is_ok(), cells, "{sent:?}");
+            if let Some(cell) = &old.cell {
+                let kill = fake.at(cell.path()).join("cgroup.kill");
+                assert_eq!(fs::read_to_string(kill).unwrap(), "1");
+            }
+            assert_eq!(
+                old.group_empty(),
+                Some(false),
+                "番号に持ち主がいる間は空と言わない"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(alive(other.pid));
+            other.stdin.kill_group().unwrap();
+            other.stdin.wait().unwrap();
+        }
+    }
+
+    /// cgroup がなくても、止めると決めた実行では、だれが回収しても、その前に孫が止まる。
+    #[test]
+    fn descendants_are_stopped_before_the_direct_child_is_reaped() {
+        for ask in [false, true] {
+            let dir = TempDir::new();
+            let pid = dir.path().join("pid");
+            let body = format!("sleep 300 & echo $! > {}; read line", pid.display());
+            let launcher =
+                ProcessCliLauncher::default().with_program(script(dir.path(), "claude", &body));
+            let mut child = launcher.launch(&work(dir.path())).unwrap();
+            wait_for("孫の pid", || {
+                fs::read_to_string(&pid).is_ok_and(|t| t.ends_with('\n'))
+            });
+            let grandchild: u32 = fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+            assert!(alive(grandchild));
+            if ask {
+                // 入力を閉じて、自分で終わるのを待つ。
+                child.stdin.begin_stop();
+                drop(child.stdin.take_input());
+            } else {
+                child.stdin.kill_group().unwrap();
+            }
+            wait_for("直接の子の終わり", || {
+                child.stdin.try_wait().unwrap().is_some()
+            });
+            wait_for("孫の終わり", || !alive(grandchild));
+        }
     }
 }

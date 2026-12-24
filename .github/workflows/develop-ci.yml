@@ -1,0 +1,54 @@
+name: develop-ci
+
+# develop の先頭に検査が付いているかを見て、抜けていれば起動する。決め方は .github/scripts/develop_ci.py。
+#
+# develop は「merge の前に最新を取り込む」を求めない（2026-12-22 から）。別々には通る PR が合わさって壊れた
+# ときに見つけるのは、develop に入ったあとの検査だけになる。ところが、自動マージ（GITHUB_TOKEN が有効に
+# したもの）で入った push ではワークフローが起動しない（#682）。#780 は、入ってから検査が付くまで4日かかった。
+#
+# 起動する所は3つ。どれも同じスクリプトで、先頭に実行があれば何もしない。
+# - auto-merge.yml：自動マージを有効にした直後（検査がもう緑なら、その場で入る）
+# - ci.yml の after-merge：PR の必須の検査が通った直後（自動マージ待ちなら、ここで入る）
+# - このワークフロー：上の2つで拾えなかったときの控え。PR の動きと、10分おき（既定のブランチの main に
+#   入ってから動く）と、手動。
+#
+# 前の名前は auto-update（自動マージ待ちの PR を1本ずつ develop に追いつかせる）。追いつかせが要らなくなり、
+# そのスクリプト（merge_turn.py）と一緒に消した。
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop]
+    # ready_for_review は入れない。検査の通った Draft を外すと、その場で入って auto-merge.yml も同じ時に見るので、
+    # どちらも「実行がない」と見て二重に起動する（#914 のとき）。
+    types: [opened, reopened]
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # 検査の起動
+  actions: write
+
+# 1度に1つだけにする。待っている実行は1つだけ残る（それより古いものは消える）。
+concurrency:
+  group: develop-ci
+  cancel-in-progress: false
+
+jobs:
+  ensure:
+    # fork の PR では動かさない（起動する権限がない）。
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: develop の先頭に検査を付ける
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/develop_ci.py ensure

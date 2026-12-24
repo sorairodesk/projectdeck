@@ -5,8 +5,9 @@
 use std::borrow::Cow;
 
 use deck_api::{
-    ApprovalMode, AttentionItem, AttentionStatus, DeckEvent, EventEnvelope, ProjectSummary, Rev,
-    SaidKind, SourceStatus, StateSnapshot, Timestamp, TrackCard,
+    ApprovalMode, AttentionItem, AttentionStatus, Column, ContentBlock, DeckEvent, EventEnvelope,
+    GitHubItem, ProjectSummary, Rev, STEP_TOOLS, SaidKind, SourceStatus, StateSnapshot, Timestamp,
+    Track, TrackCard,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -50,6 +51,45 @@ pub fn changes_said(event: &DeckEvent) -> bool {
     )
 }
 
+/// 結果を待つ手順の道具の呼び出し（#1226）。手順の一覧（[`StateSnapshot::steps`]）はサービスが計算する欄で、
+/// 呼び出しの結果が届いたときに変わる。結果にはツールの名前がないので、呼び出しの ID を覚えておいて見分ける。
+#[derive(Debug, Default)]
+pub struct StepCalls(Vec<String>);
+
+/// 覚えておく呼び出しの数。結果が届かないまま止まったものが増え続けないようにする。
+const MAX_STEP_CALLS: usize = 100;
+
+impl StepCalls {
+    /// 届いた出来事で、手順の一覧が変わりうるか。変わりうるなら、当てたあとに全体を取り直す。
+    pub fn changes_steps(&mut self, event: &DeckEvent) -> bool {
+        let DeckEvent::MessageAppended(message) = event else {
+            return false;
+        };
+        let mut changes = false;
+        for block in &message.blocks {
+            match block {
+                ContentBlock::ToolUse(tool)
+                    if message.parent_tool_use_id.is_none()
+                        && STEP_TOOLS.contains(&tool.name.as_str()) =>
+                {
+                    if self.0.len() == MAX_STEP_CALLS {
+                        self.0.remove(0);
+                    }
+                    self.0.push(tool.tool_use_id.clone());
+                }
+                ContentBlock::ToolResult(result) => {
+                    if let Some(at) = self.0.iter().position(|id| *id == result.tool_use_id) {
+                        self.0.remove(at);
+                        changes = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        changes
+    }
+}
+
 /// 同じ識別のものがあれば置き換え、なければ末尾に足す。
 fn upsert<T>(items: &mut Vec<T>, item: T, same: impl Fn(&T, &T) -> bool) {
     match items.iter_mut().find(|existing| same(existing, &item)) {
@@ -67,6 +107,42 @@ pub fn put_project(snapshot: &mut StateSnapshot, project: ProjectSummary) {
 /// 更新の操作の応答も当てる。
 pub fn put_source(snapshot: &mut StateSnapshot, status: SourceStatus) {
     upsert(&mut snapshot.sources, status, |a, b| a.source == b.source);
+}
+
+/// Track を置き換え、つないでいる（いた）Issue の作業の列もそろえる。作業の列はつないだ Track の列
+/// （なければ Idea）で、Track だけが動いたときに `WorkUpdated` は流れない（deck-service の
+/// `service/work_column.rs`、#775）。
+///
+/// Done の作業は変えない。閉じた Issue は Track がどの列でも Done で、開いた Issue が Done の Track に
+/// いるだけなのかは手元では見分けられない。Track の出来事のあとは全体を取り直す（[`changes_cards`]）ので、
+/// 開いていればそこで直る。
+fn put_track(snapshot: &mut StateSnapshot, track: Track) {
+    let linked = |track: &Track| -> Vec<GitHubItem> {
+        let items = track.links.iter().filter_map(|link| link.item.github());
+        items.cloned().collect()
+    };
+    let mut touched = linked(&track);
+    if let Some(before) = snapshot.tracks.iter().find(|c| c.track.id == track.id) {
+        touched.extend(linked(&before.track));
+    }
+    TrackCard::apply_update(&mut snapshot.tracks, track);
+    if touched.is_empty() {
+        return;
+    }
+    let StateSnapshot { works, tracks, .. } = snapshot;
+    for work in works.iter_mut().filter(|w| w.column != Column::Done) {
+        let item = GitHubItem::new(work.work.repo.clone(), work.work.issue);
+        if !touched.contains(&item) {
+            continue;
+        }
+        work.column = tracks
+            .iter()
+            .find(|card| {
+                let mut items = card.track.links.iter().filter_map(|l| l.item.github());
+                items.any(|linked| *linked == item)
+            })
+            .map_or(Column::Idea, |card| card.track.column);
+    }
 }
 
 /// 開いている判断待ちだけを一覧に残す。
@@ -98,7 +174,7 @@ pub fn apply(snapshot: &mut StateSnapshot, envelope: EventEnvelope) -> Applied {
         DeckEvent::WorkUpdated(work) => {
             upsert(&mut snapshot.works, work, |a, b| a.work == b.work);
         }
-        DeckEvent::TrackUpdated(track) => TrackCard::apply_update(&mut snapshot.tracks, track),
+        DeckEvent::TrackUpdated(track) => put_track(snapshot, track),
         // snapshot には自動の企画だけを置く（手動は既定）。
         DeckEvent::IdeaIssueSettingUpdated(setting) => {
             let settings = &mut snapshot.idea_issue_settings;
@@ -249,8 +325,9 @@ fn event_of(kind: &str, data: &str) -> Option<DeckEvent> {
 #[cfg(test)]
 mod tests {
     use deck_api::{
-        AgentSettings, AttentionId, AttentionKind, Column, Gap, IssueNumber, ProjectId,
-        ProjectSummary, RepoRef, Rev, SettingsTarget, Timestamp, WorkRef, WorkSummary,
+        AgentSettings, AttentionId, AttentionKind, Column, Gap, IssueNumber, LinkOrigin, ProjectId,
+        ProjectSummary, RepoRef, Rev, SettingsTarget, Timestamp, TrackId, TrackItem, TrackLink,
+        WorkRef, WorkSummary,
     };
 
     use super::*;
@@ -276,6 +353,7 @@ mod tests {
             merge_queue: vec![],
             pr_reviews: vec![],
             said: vec![],
+            steps: vec![],
         }
     }
 
@@ -346,6 +424,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -374,6 +453,78 @@ mod tests {
         assert_eq!(apply(&mut state, moved), Applied::Changed);
         assert_eq!(state.works.len(), 1);
         assert_eq!(state.works[0].column, Column::Preview);
+    }
+
+    fn track(id: &str, column: Column, issues: &[u32]) -> Track {
+        let link = |issue: &u32| TrackLink {
+            item: TrackItem::Issue(GitHubItem::new(
+                work("p1", *issue, column).work.repo,
+                IssueNumber(*issue),
+            )),
+            origin: LinkOrigin::Auto,
+        };
+        Track {
+            id: TrackId(id.into()),
+            project: ProjectId("p1".into()),
+            title: id.into(),
+            column,
+            priority: None,
+            tags: vec![],
+            links: issues.iter().map(link).collect(),
+            created_at: at(0),
+            updated_at: at(0),
+            archived_at: None,
+            after: vec![],
+            auto_start: None,
+            lanes: vec![],
+            model: None,
+        }
+    }
+
+    fn columns(state: &StateSnapshot) -> Vec<Column> {
+        state.works.iter().map(|w| w.column).collect()
+    }
+
+    /// Track だけが動いても `WorkUpdated` は来ないので、検索などに出す作業の列をここでそろえる。
+    #[test]
+    fn a_moved_track_moves_its_works_without_a_refetch() {
+        let mut state = snapshot();
+        state.works = (1..=3).map(|n| work("p1", n, Column::Idea)).collect();
+        for (rev, track) in [
+            (11, track("a", Column::Idea, &[1])),
+            (12, track("b", Column::Idea, &[2])),
+            (13, track("a", Column::Todo, &[1])),
+        ] {
+            let moved = envelope(rev, DeckEvent::TrackUpdated(track));
+            assert_eq!(apply(&mut state, moved), Applied::Changed);
+        }
+        assert_eq!(columns(&state), [Column::Todo, Column::Idea, Column::Idea]);
+        let found = crate::search::search(&state, "作業 1", 10);
+        let issue = found.ordered().find(|hit| hit.title == "作業 1").unwrap();
+        assert_eq!(issue.column, Some(Column::Todo));
+
+        // つなぎ替えたら、外れた Issue は Idea に戻り、足した Issue は Track の列になる。
+        let relinked = track("a", Column::Preview, &[3]);
+        apply(&mut state, envelope(14, DeckEvent::TrackUpdated(relinked)));
+        assert_eq!(
+            columns(&state),
+            [Column::Idea, Column::Idea, Column::Preview]
+        );
+        let mut archived = track("a", Column::Preview, &[3]);
+        archived.archived_at = Some(at(1));
+        apply(&mut state, envelope(15, DeckEvent::TrackUpdated(archived)));
+        assert_eq!(columns(&state), [Column::Idea; 3]);
+    }
+
+    #[test]
+    fn a_moved_track_leaves_closed_works_done() {
+        let mut state = snapshot();
+        state.works.push(work("p1", 1, Column::Done));
+        for (rev, column) in [(11, Column::Done), (12, Column::Todo)] {
+            let moved = track("a", column, &[1]);
+            apply(&mut state, envelope(rev, DeckEvent::TrackUpdated(moved)));
+            assert_eq!(columns(&state), [Column::Done]);
+        }
     }
 
     #[test]
@@ -415,6 +566,61 @@ mod tests {
         assert!(!changes_said(&DeckEvent::ProjectUpdated(project(
             "p1", "企画"
         ))));
+    }
+
+    #[test]
+    fn refetches_steps_when_the_result_of_a_step_tool_comes() {
+        let message = |parent: Option<&str>, block: ContentBlock| {
+            DeckEvent::MessageAppended(deck_api::ConversationMessage {
+                session: deck_api::SessionId("s".into()),
+                seq: 1,
+                role: deck_api::MessageRole::Assistant,
+                blocks: vec![block],
+                at: at(0),
+                turn_id: None,
+                uuid: None,
+                parent_uuid: None,
+                parent_tool_use_id: parent.map(Into::into),
+                attachments: Vec::new(),
+            })
+        };
+        let call = |id: &str, name: &str| {
+            ContentBlock::ToolUse(deck_api::ToolUseBlock {
+                block_id: deck_api::BlockId(id.into()),
+                tool_use_id: id.into(),
+                name: name.into(),
+                input_preview: "{}".into(),
+                truncation: None,
+            })
+        };
+        let result = |id: &str| {
+            message(
+                None,
+                ContentBlock::ToolResult(deck_api::ToolResultBlock {
+                    block_id: deck_api::BlockId(format!("{id}:result")),
+                    tool_use_id: id.into(),
+                    is_error: false,
+                    preview: String::new(),
+                    truncation: None,
+                }),
+            )
+        };
+        let mut calls = StepCalls::default();
+        for name in STEP_TOOLS {
+            assert!(!calls.changes_steps(&message(None, call("a", name))));
+            assert!(calls.changes_steps(&result("a")), "{name}");
+            assert!(!calls.changes_steps(&result("a")), "{name}");
+        }
+        // サブエージェントの中の呼び出しと、ほかのツールでは取り直さない。
+        assert!(!calls.changes_steps(&message(Some("agent"), call("b", "TaskCreate"))));
+        assert!(!calls.changes_steps(&message(None, call("c", "Bash"))));
+        assert!(!calls.changes_steps(&result("b")) && !calls.changes_steps(&result("c")));
+        // 結果の届かない呼び出しは、古いものから忘れる。
+        for i in 0..=MAX_STEP_CALLS {
+            calls.changes_steps(&message(None, call(&i.to_string(), "TaskUpdate")));
+        }
+        assert!(!calls.changes_steps(&result("0")));
+        assert!(calls.changes_steps(&result("1")));
     }
 
     #[test]

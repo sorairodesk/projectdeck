@@ -312,9 +312,17 @@ pub(super) mod tests {
     use crate::{DefaultModels, Deps, DotSettings, SystemClock};
 
     pub(in crate::service) fn service(home: &Path) -> Service {
+        service_over(home, Box::new(MemoryStore::default()))
+    }
+
+    /// 保存先を指定する版（本物の SQLite で確かめるときに使う）。
+    pub(in crate::service) fn service_over(
+        home: &Path,
+        store: Box<dyn deck_store::DeckStore>,
+    ) -> Service {
         let board = Arc::new(FakeBoard::default());
         Service::new(Deps {
-            store: Box::new(MemoryStore::default()),
+            store,
             runtime: Box::new(FakeAgentRuntime::default()),
             drafter: Arc::new(FakeIdeaDrafter::default()),
             picker: Arc::new(deck_agent::FakeWeeklyPicker::default()),
@@ -342,6 +350,7 @@ pub(super) mod tests {
             github_projects_write: false,
             vault_exclude_names: Vec::new(),
             gh_accounts: Default::default(),
+            host: Arc::new(crate::UnwiredHostObserver),
         })
         .unwrap()
     }
@@ -372,6 +381,7 @@ pub(super) mod tests {
             last_message_preview: None,
             started_at: None,
             restart_handling: None,
+            paused_for_update: None,
         };
         let mut inner = lock(&service.inner);
         service

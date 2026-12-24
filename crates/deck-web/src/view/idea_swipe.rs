@@ -5,6 +5,8 @@
 //! - 左（←、指で左へスワイプ）：見送り。Issue に書くと取り消しにくいので、数秒待ってから書き、その間は
 //!   「取り消す」で止められる。待っている間に画面を閉じたり移ったりしたら、その場で書く。
 //! - 上下（↑↓、指で上下へスワイプ）：前・次のカードへ。
+//! - 指の操作は、この端末の設定で1つずつ切れる。採用と見送りの左右を入れ替えると、キーとボタンの並びも
+//!   入れ替わる（#264、[`crate::gestures`]）。
 //! - Enter：作業の画面（Issue）を開く。H：2週間の保留。Esc：閉じる。
 //!
 //! Mac のトラックパッドの2本指の横スワイプは、横の wheel として受ける。マウスのドラッグは文を選ぶ
@@ -16,20 +18,21 @@ use deck_api::{Column, TrackId, TriageDecision, TriageDecline, TriageHold};
 use leptos::prelude::*;
 use leptos::wasm_bindgen::JsCast;
 use leptos::web_sys;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::cards::{self, IdeaSlide};
 use crate::client;
+use crate::gestures::{self, Gesture, Place};
 use crate::markdown::safe_external;
 use crate::sync::Shared;
+use crate::view::gestures::current as current_gestures;
+use crate::view::idea_consult::IdeaConsultButton;
 use crate::view::idea_triage::{day_after, day_start};
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{Show, click_fn, effect, memo, spawn_local};
 
 /// 見送りを Issue に書くまで待つ時間（ミリ秒）。この間は取り消せる。
 const DECLINE_DELAY_MS: i32 = 5000;
-/// スワイプと見なす指の動き（px）。
-const SWIPE_PX: f64 = 60.0;
 /// トラックパッドの横の動きを1回の操作と見なす量。
 const WHEEL_PX: f64 = 80.0;
 /// 横の wheel がこの間（ミリ秒）途切れたら、次の動きを新しい1回として受ける。慣性で続く出来事は
@@ -82,7 +85,7 @@ pub fn IdeaSwipeEntry(shared: Shared, project: String) -> impl IntoView {
             data-ui="idea-swipe-open"
             node_ref=entry
             title="精査の要約を見ながら、Idea を1枚ずつ採用・見送り・保留する"
-            on:click=move |_| open.set(true)
+            on:click=click_fn(move |_| open.set(true))
         >
             "1枚ずつ見る"
         </button>
@@ -99,7 +102,7 @@ pub fn IdeaSwipeEntry(shared: Shared, project: String) -> impl IntoView {
 fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoView {
     // 決めたカード（採用・保留が書けた、見送りを待っている）。出来事が届いて列から消えるまで隠す。
     let acted = RwSignal::new(Vec::<String>::new());
-    let slides = Memo::new(move |_| {
+    let slides = memo(move |_| {
         let all = shared.snapshot.with(|s| {
             s.as_ref()
                 .map(|s| cards::idea_slides(s, &project))
@@ -115,7 +118,7 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
     // 今のカードが並びから消えたら（決めた、ほかで動いた）、同じ位置の次のカードにする。
     let index = RwSignal::new(0usize);
     let shown = RwSignal::new(None::<String>);
-    let current = Memo::new(move |_| {
+    let current = memo(move |_| {
         slides.with(|list| {
             let at = shown
                 .with(|id| {
@@ -126,7 +129,7 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
             list.get(at).cloned().map(|slide| (at, slide))
         })
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         let now = current.with(|c| c.as_ref().map(|(at, s)| (*at, s.id.clone())));
         if let Some((at, id)) = now {
             index.set(at);
@@ -141,11 +144,16 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
     let note = RwSignal::new(None::<String>);
     let error = RwSignal::new(None::<String>);
     let next_token = StoredValue::new(0u64);
+    // 開いている間は、出したボタンの並びと指の向きが食い違わないよう、開いたときの設定のままにする。
+    let setting = current_gestures();
+    let swapped = setting.idea_swapped;
+    // 上下を切ったら、カードの上でも縦に動かして画面を送れるようにする（送ると pointercancel が来る）。
+    let pan = (!setting.is_on(Gesture::IdeaStep)).then_some("touch-action: pan-y");
     let open_link = NodeRef::<leptos::html::A>::new();
     let dialog = NodeRef::<leptos::html::Div>::new();
 
     // 開いたら、画面にフォーカスを移す。
-    Effect::new(move |_| {
+    effect(move |_| {
         if let Some(el) = dialog.get() {
             let _ = el.focus();
         }
@@ -318,8 +326,17 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
                     close.run(());
                     return;
                 }
-                "ArrowRight" => Act::Adopt,
-                "ArrowLeft" => Act::Decline,
+                "ArrowRight" | "ArrowLeft" => {
+                    let side = if ev.key() == "ArrowRight" {
+                        cards::Swipe::Right
+                    } else {
+                        cards::Swipe::Left
+                    };
+                    match setting.assigned(Place::Idea, side).and_then(idea_act) {
+                        Some(what) => what,
+                        None => return,
+                    }
+                }
                 "ArrowDown" => Act::Next,
                 "ArrowUp" => Act::Prev,
                 "Enter" if matches!(tag.as_deref(), Some("BUTTON" | "A")) => return,
@@ -366,7 +383,7 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
             start.set_value(None);
             let dx = f64::from(ev.client_x()) - x0;
             let dy = f64::from(ev.client_y()) - y0;
-            if let Some(what) = swipe(dx, dy, SWIPE_PX) {
+            if let Some(what) = setting.swiped(Place::Idea, dx, dy).and_then(idea_act) {
                 act(what);
             }
         }
@@ -397,8 +414,9 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
             if sum.abs() >= WHEEL_PX {
                 wheel_sum.set_value(0.0);
                 wheel_armed.set_value(false);
-                // 指を左へ動かすと deltaX は正。画面のスワイプの向き（左で見送り）に合わせる。
-                act(if sum > 0.0 { Act::Decline } else { Act::Adopt });
+                if let Some(what) = setting.trackpad(sum).and_then(idea_act) {
+                    act(what);
+                }
             } else {
                 wheel_sum.set_value(sum);
             }
@@ -422,6 +440,29 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
     let none = move || current.with(Option::is_none);
     let (act_d, act_p, act_h, act_n, act_a) =
         (act.clone(), act.clone(), act.clone(), act.clone(), act);
+    // 採用と見送りのボタンは、指で払う向きと矢印のキーと同じ側に置く。
+    let decline = view! {
+        <button type="button" data-ui="idea-swipe-decline" disabled=move || busy.get() || none() on:click=click_fn(move |_| act_d(Act::Decline))>
+            {if swapped { "見送る →" } else { "← 見送る" }}
+        </button>
+    }
+    .into_any();
+    let adopt = view! {
+        <button type="button" class="primary" data-ui="idea-swipe-adopt" disabled=move || busy.get() || none() on:click=click_fn(move |_| act_a(Act::Adopt))>
+            {if swapped { "← 採用" } else { "採用 →" }}
+        </button>
+    }
+    .into_any();
+    let (left, right) = if swapped {
+        (adopt, decline)
+    } else {
+        (decline, adopt)
+    };
+    let (adopt_key, decline_key) = if swapped {
+        ("←", "→")
+    } else {
+        ("→", "←")
+    };
 
     view! {
         <div
@@ -436,10 +477,10 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
             <div class="idea-swipe-head">
                 <strong>"Idea を1枚ずつ見る"</strong>
                 <span class="weak">{count}</span>
-                <button type="button" data-ui="idea-swipe-close" on:click=move |_| close.run(())>"閉じる"</button>
+                <button type="button" data-ui="idea-swipe-close" on:click=click_fn(move |_| close.run(()))>"閉じる"</button>
             </div>
             <p class="hint">
-                "→ 採用、← 見送り（5 秒のうちは取り消せる）、↑↓ 前と次、Enter 詳しく、H 2週間の保留。保留中と Issue のない Idea は出さない"
+                {adopt_key}" 採用、"{decline_key}" 見送り（5 秒のうちは取り消せる）、↑↓ 前と次、Enter 詳しく、H 2週間の保留。保留中と Issue のない Idea は出さない"
             </p>
             {move || match current.get() {
                 None => view! {
@@ -451,6 +492,7 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
                     view! {
                         <div
                             class="plate idea-swipe-card"
+                            style=pan
                             data-ui="idea-swipe-card"
                             data-ui-key=key
                             on:pointerdown=down
@@ -458,24 +500,24 @@ fn IdeaSwipe(shared: Shared, project: String, close: Callback<()>) -> impl IntoV
                             on:pointercancel=cancel
                             on:wheel=wheel.clone()
                         >
-                            {slide_body(slide, open_link)}
+                            {slide_body(shared, slide, open_link)}
                         </div>
                     }
                     .into_any()
                 }
             }}
             <div class="actions idea-swipe-actions">
-                <button type="button" data-ui="idea-swipe-decline" disabled=move || busy.get() || none() on:click=move |_| act_d(Act::Decline)>"← 見送る"</button>
-                <button type="button" data-ui="idea-swipe-prev" disabled=at_first on:click=move |_| act_p(Act::Prev)>"↑ 前"</button>
-                <button type="button" data-ui="idea-swipe-hold" disabled=move || busy.get() || none() on:click=move |_| act_h(Act::Hold)>"2週間保留"</button>
-                <button type="button" data-ui="idea-swipe-next" disabled=at_last on:click=move |_| act_n(Act::Next)>"↓ 次"</button>
-                <button type="button" class="primary" data-ui="idea-swipe-adopt" disabled=move || busy.get() || none() on:click=move |_| act_a(Act::Adopt)>"採用 →"</button>
+                {left}
+                <button type="button" data-ui="idea-swipe-prev" disabled=at_first on:click=click_fn(move |_| act_p(Act::Prev))>"↑ 前"</button>
+                <button type="button" data-ui="idea-swipe-hold" disabled=move || busy.get() || none() on:click=click_fn(move |_| act_h(Act::Hold))>"2週間保留"</button>
+                <button type="button" data-ui="idea-swipe-next" disabled=at_last on:click=click_fn(move |_| act_n(Act::Next))>"↓ 次"</button>
+                {right}
             </div>
             <div aria-live="polite">
                 {move || pending.get().map(|wait| view! {
                     <div class="idea-swipe-pending" data-ui="idea-swipe-pending">
                         <span>{format!("見送ります：{}", wait.label)}</span>
-                        <button type="button" data-ui="idea-swipe-undo" on:click=undo.clone()>"取り消す"</button>
+                        <button type="button" data-ui="idea-swipe-undo" on:click=click_fn(undo.clone())>"取り消す"</button>
                     </div>
                 })}
                 {move || note.get().map(|text| view! { <p class="hint">{text}</p> })}
@@ -527,19 +569,24 @@ fn send_decline(
     });
 }
 
-/// 指の動きを操作にする。小さい動きはタップなので何もしない。
-fn swipe(dx: f64, dy: f64, threshold: f64) -> Option<Act> {
-    Some(match cards::swipe_direction(dx, dy, threshold)? {
-        cards::Swipe::Right => Act::Adopt,
-        cards::Swipe::Left => Act::Decline,
-        // 上へ払うと次のカード（下から次が来る）。
-        cards::Swipe::Up => Act::Next,
-        cards::Swipe::Down => Act::Prev,
+/// 指の操作の表の操作を、この画面の操作にする。
+fn idea_act(act: gestures::Act) -> Option<Act> {
+    Some(match act {
+        gestures::Act::Adopt => Act::Adopt,
+        gestures::Act::Decline => Act::Decline,
+        gestures::Act::Next => Act::Next,
+        gestures::Act::Prev => Act::Prev,
+        gestures::Act::ColumnForward | gestures::Act::ColumnBack => return None,
     })
 }
 
-fn slide_body(slide: IdeaSlide, open_link: NodeRef<leptos::html::A>) -> impl IntoView {
+fn slide_body(
+    shared: Shared,
+    slide: IdeaSlide,
+    open_link: NodeRef<leptos::html::A>,
+) -> impl IntoView {
     let IdeaSlide {
+        id,
         title,
         number,
         href,
@@ -582,5 +629,6 @@ fn slide_body(slide: IdeaSlide, open_link: NodeRef<leptos::html::A>) -> impl Int
         >
             "詳しく見る（Enter）"
         </a>
+        <IdeaConsultButton shared=shared track=id />
     }
 }

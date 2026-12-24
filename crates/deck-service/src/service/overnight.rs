@@ -219,7 +219,11 @@ impl Service {
                 decided.push(item.clone());
                 continue;
             }
-            if !night.contains(item.created_at) {
+            // 前から開いていて、期限が来たのに、推す案で進めずに待たせているもの（#829・#844）。頼んだ bot は
+            // 進むつもりでいるので、答えるまで朝に知らせる。
+            let held = item.on_timeout == TimeoutDefault::Proceed
+                && item.deadline.is_some_and(|at| at < night.until);
+            if !night.contains(item.created_at) && !held {
                 continue;
             }
             match is_notice(item) {
@@ -257,6 +261,7 @@ impl Service {
         for list in &mut lists {
             list.sort_by_key(|item| item.created_at);
             list.iter_mut().for_each(attention::decorate);
+            self.mark_explained(list)?;
         }
         let [waiting, decided, declined, timed_out, notices] = lists;
         let undo = decided
