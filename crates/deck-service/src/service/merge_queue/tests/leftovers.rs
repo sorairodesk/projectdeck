@@ -119,22 +119,42 @@ fn a_held_label_left_halfway_stays_while_the_pr_waits() {
         assert_eq!(live(&h), STOPPED);
         assert!(has(&h, "merge:held"));
     }
-    // 待つ理由がなくなれば、前と同じく外す（差し戻しでは、利用者が有効にした自動マージを止めない）。
+    // 待つ理由がなくなっても、差し戻しのうちは外さない。直して通れば入れ、ラベルも片付ける。
     stop_waiting(&h, false);
     h.wait(120);
     tick_with_workflow(&h);
+    assert_eq!(live(&h), STOPPED);
+    h.reviewer.accept(1);
+    diff(&h, "+fixed again");
+    h.push(1, "h1c");
+    for _ in 0..3 {
+        h.wait(120);
+        tick_with_workflow(&h);
+    }
+    assert_eq!(live(&h), (true, true));
     assert!(!has(&h, "merge:held") && !has(&h, "merge:conflict"));
-    assert!(live(&h).1);
 }
 
+/// 差し戻しのうちに衝突だけが直っても、自動マージを付け直さない。
 #[test]
-fn a_declined_pr_that_does_not_wait_gets_its_auto_merge_back() {
+fn a_declined_pr_stays_out_when_its_conflict_is_fixed() {
     for state in RESOLVED {
         let h = conflicted_before_the_queue();
         h.reviewer.reject(1, "まだ違う");
         fix_the_conflict(&h, state);
-        tick_with_workflow(&h);
-        assert_eq!(live(&h), (false, true), "{state:?}");
+        for _ in 0..3 {
+            h.wait(120);
+            tick_with_workflow(&h);
+            assert_eq!(live(&h), STOPPED, "{state:?}");
+        }
+        h.reviewer.accept(1);
+        diff(&h, "+fixed again");
+        h.push(1, "h1c");
+        for _ in 0..3 {
+            h.wait(120);
+            tick_with_workflow(&h);
+        }
+        assert_eq!(live(&h), (true, true), "{state:?}");
         assert!(!has(&h, "merge:conflict"));
     }
 }
@@ -481,12 +501,15 @@ enum Read {
     /// 読む順番が来ていない（同時に読む数が埋まっている）。
     NotYet,
     Reading,
+    /// 読めなかった（時間切れ、利用の上限など）。
+    Failed,
     Declined,
 }
 
-const READS: [Read; 3] = [Read::NotYet, Read::Reading, Read::Declined];
+const READS: [Read; 4] = [Read::NotYet, Read::Reading, Read::Failed, Read::Declined];
 
-/// `auto-merge.yml` が開いたときに自動マージを有効にした、入れたことのない PR 1。検査を待っている。
+/// `auto-merge.yml` が開いたときに自動マージを有効にした、入れたことのない PR 1。検査を待っている。レビューは、次の
+/// 回に `read` の様子になる。
 fn opened_with_auto_merge(read: Read) -> Harness {
     let h = harness_opts(read != Read::Reading, |c| {
         c.auto_enqueue = true;
@@ -501,52 +524,62 @@ fn opened_with_auto_merge(read: Read) -> Harness {
     match read {
         Read::NotYet => h.review_slot_taken(true),
         Read::Reading => {}
-        Read::Declined => {
-            h.reviewer.reject(1, "直す");
-            h.tick();
-            assert_eq!(h.review(1).state, PrReviewState::Declined);
-            assert_eq!(live(&h), (false, true), "待たせていなければ手を出さない");
-        }
+        Read::Failed => h.reviewer.fail(Some("時間切れ")),
+        Read::Declined => h.reviewer.reject(1, "直す"),
     }
     h
 }
 
-/// レビューの記録が「見送り」になる前でも、待たせた PR の自動マージは外す。待つ理由がなくなれば、レビューを
-/// 通ったときに入れる。
+/// [`opened_with_auto_merge`] の PR が、レビューを通るようにする。
+fn let_the_review_pass(h: &Harness, read: Read) {
+    match read {
+        Read::NotYet => h.review_slot_taken(false),
+        Read::Reading => {}
+        Read::Failed => {
+            h.reviewer.fail(None);
+            h.wait(600);
+        }
+        Read::Declined => {
+            h.reviewer.accept(1);
+            diff(h, "+fixed");
+            h.push(1, "h1b");
+        }
+    }
+}
+
+/// 入れたことのない PR も、今の head がレビューを通るまで、検査だけで入ることがない。待たせていても同じ。
 #[test]
-fn a_pr_never_queued_waits_whatever_its_review_says() {
-    for by_body in [false, true] {
+fn a_ready_pr_does_not_merge_before_its_review_passes() {
+    for wait in [None, Some(false), Some(true)] {
         for read in READS {
-            let case = format!("by_body={by_body} {read:?}");
+            let case = format!("by_body={wait:?} {read:?}");
             let h = opened_with_auto_merge(read);
-            wait_for_another(&h, by_body);
+            if let Some(by_body) = wait {
+                wait_for_another(&h, by_body);
+            }
             tick_with_workflow(&h);
             assert_eq!(live(&h), STOPPED, "{case}");
             assert!(has(&h, "merge:held"), "{case}");
             match read {
-                // 別のスレッドの結果は待たない。このあとは「見送り」になり、前からある試験の道を通る。
-                Read::Reading => {
-                    assert_eq!(h.review(1).state, PrReviewState::Reviewing, "{case}");
-                    continue;
-                }
                 Read::NotYet => assert!(h.reviews(1).is_empty(), "{case}"),
                 Read::Declined => assert_eq!(h.review(1).state, PrReviewState::Declined, "{case}"),
+                Read::Reading | Read::Failed => {
+                    assert_eq!(h.review(1).state, PrReviewState::Reviewing, "{case}");
+                }
             }
-            stop_waiting(&h, by_body);
+            // 別のスレッドの結果は、いつ届くか決まらない。
+            if read == Read::Reading {
+                continue;
+            }
+            if let Some(by_body) = wait {
+                stop_waiting(&h, by_body);
+            }
             for _ in 0..3 {
                 h.wait(120);
                 tick_with_workflow(&h);
-                // 印を付けた PR は、レビューを通るまで入れない（差し戻しのままでも）。
                 assert_eq!(live(&h), STOPPED, "{case}");
             }
-            match read {
-                Read::NotYet => h.review_slot_taken(false),
-                _ => {
-                    h.reviewer.accept(1);
-                    diff(&h, "+fixed");
-                    h.push(1, "h1b");
-                }
-            }
+            let_the_review_pass(&h, read);
             settle(&h);
             assert_eq!(live(&h), (true, true), "{case}");
             assert!(!has(&h, "merge:held"), "{case}");
@@ -554,34 +587,47 @@ fn a_pr_never_queued_waits_whatever_its_review_says() {
     }
 }
 
-/// 停止中も外す。再開したあとは、待つ理由がなくなり、レビューを通れば入れる。
+/// 停止中も外す。再開したあとも、レビューを通るまで入れない。
 #[test]
-fn a_pr_never_queued_that_waits_loses_auto_merge_while_paused() {
-    for read in [Read::NotYet, Read::Declined] {
+fn a_ready_pr_not_read_yet_loses_auto_merge_while_paused() {
+    for read in [Read::NotYet, Read::Failed, Read::Declined] {
         let h = opened_with_auto_merge(read);
-        h.tick();
         pause(&h);
-        wait_for_another(&h, false);
         h.tick();
         assert_eq!(live(&h), STOPPED, "{read:?}");
         assert!(!has(&h, "merge:held"), "{read:?}");
-        restart(&h);
+        if read == Read::NotYet {
+            restart(&h);
+            h.review_slot_taken(true);
+        }
         resume(&h);
         settle(&h);
         assert_eq!(live(&h), STOPPED, "{read:?}");
-        stop_waiting(&h, false);
-        h.reviewer.accept(1);
-        diff(&h, "+fixed");
-        h.push(1, "h1b");
+        let_the_review_pass(&h, read);
         settle(&h);
         assert_eq!(live(&h), (true, true), "{read:?}");
     }
 }
 
-/// Deck が読まない PR に印を付けると、だれも外さない。外部 PR と、自動で入れないリポジトリの
-/// PR には、待つ決まりがあっても手を出さない。
+/// 停止中に読み終えて通った PR は、停止中は入れず、再開したら入れる。
 #[test]
-fn a_waiting_pr_deck_never_reads_keeps_its_auto_merge() {
+fn a_ready_pr_that_passed_while_paused_goes_in_after_the_resume() {
+    let h = opened_with_auto_merge(Read::Failed);
+    h.reviewer.fail(None);
+    pause(&h);
+    h.tick();
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Judging);
+    assert_eq!(live(&h), STOPPED);
+    resume(&h);
+    settle(&h);
+    assert_eq!(live(&h), (true, true));
+}
+
+/// Deck が読まない PR に印を付けると、だれも外さない。外部 PR と、自動で入れないリポジトリの
+/// PR には、待つ決まりがあっても、読んでいなくても、手を出さない。
+#[test]
+fn a_pr_deck_never_reads_keeps_its_auto_merge() {
     for external in [true, false] {
         let h = harness_with(|c| {
             c.auto_enqueue = external;
@@ -592,6 +638,7 @@ fn a_waiting_pr_deck_never_reads_keeps_its_auto_merge() {
             h.external.lock().unwrap().insert(1);
         }
         set_pr(&h, 1, |pr| pr.auto_merge = true);
+        h.tick();
         wait_for_another(&h, false);
         h.tick();
         assert_eq!(live(&h), (false, true), "external={external}");
@@ -599,7 +646,7 @@ fn a_waiting_pr_deck_never_reads_keeps_its_auto_merge() {
     }
 }
 
-/// 利用者がカードから外した PR は、Deck が付け直さないので、そのあとの衝突を知らせない。
+/// 利用者が入れて外した PR は、レビューを通ってまた入るまで、そのあとの衝突を知らせない。
 #[test]
 fn a_pr_the_user_removed_is_not_told_about_a_new_conflict() {
     let h = conflicted_before_the_queue();

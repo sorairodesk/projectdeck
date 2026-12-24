@@ -225,7 +225,7 @@ impl Service {
             {
                 let memory = lock(&queue.conflicts);
                 stopped = held(pr) && !memory.letting_go.contains(&id);
-                // 入れ直した件は [`Service::release_returned`] が見る。利用者がカードから外した PR は知らせない。
+                // 入れ直した件は [`Service::release_returned`] が見る。利用者が入れて外した PR は知らせない。
                 if stopped && super::withdraw::not_ours(&state, config, pr) {
                     continue;
                 }
@@ -236,7 +236,7 @@ impl Service {
                     continue;
                 }
             }
-            let not_yet = stopped || super::withdraw::not_yet(&state, config, pr, open);
+            let not_yet = stopped || super::withdraw::not_yet(queue, &state, config, pr, open);
             if let Err(error) = self.restore_one(queue, config, pr, &id, not_yet, now) {
                 eprintln!(
                     "deck-service: 衝突の解けた {}#{} の自動マージを戻せない: {error}",

@@ -90,8 +90,8 @@ use std::path::{Path, PathBuf};
 use deck_api::{
     AgentSession, AttentionId, AttentionItem, AttentionKind, AttentionResolution,
     AttentionResolved, AttentionStatus, BindingTarget, CiState, Column, DeckEvent, GitHubItem,
-    IssueNumber, Ownership, PrRef, PrState, ProjectId, ProjectSummary, SessionId, SessionRole,
-    SessionState, TimeoutDefault, Timestamp, Track, TrackId, TrackItem, WorkRef,
+    IssueNumber, Ownership, PrRef, PrReviewState, PrState, ProjectId, ProjectSummary, SessionId,
+    SessionRole, SessionState, TimeoutDefault, Timestamp, Track, TrackId, TrackItem, WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 
@@ -732,9 +732,10 @@ impl StallWatch {
                     project: track.project.clone(),
                     kind: StallKind::Pr,
                     line: format!(
-                        "{}: CI が通ってから{}分、{what}",
+                        "{}: CI が通ってから{}分、{what}{}",
                         pr_what(&item, head, track),
                         first.secs_until(now) / 60,
+                        review_what(state, &item, head),
                     ),
                     work: Some(work.clone()),
                     session: None,
@@ -945,6 +946,28 @@ fn session_what(track: &Track, session: &AgentSession) -> String {
 fn pr_what(item: &GitHubItem, head: &str, track: &Track) -> String {
     let (name, short) = (pr_name(item), short_head(head));
     format!("PR {name}（「{}」、head {short}）", track.title)
+}
+
+/// PR の止まりの行に添える、独立レビューの様子。レビューを通るまで merge されないので、読めないままの PR は
+/// ここで利用者に見える。読んでいない head では空。
+fn review_what(state: &StoredState, item: &GitHubItem, head: &str) -> String {
+    let Some(review) = state.pr_reviews.iter().rev().find(|r| {
+        same_repo(r.pr.repo(), item.repo())
+            && r.pr.number() == item.number()
+            && r.head_sha == head
+            && r.state != PrReviewState::Closed
+    }) else {
+        return String::new();
+    };
+    let why = match review.state {
+        PrReviewState::Reviewing => review.message.as_deref(),
+        PrReviewState::Held => review.judgment.as_deref(),
+        _ => None,
+    };
+    // 判断待ちの文は行で数えるので、1行にする。
+    let why = why.map(|why| why.split_whitespace().collect::<Vec<_>>().join(" "));
+    let why = why.map(|why| format!("：{why}")).unwrap_or_default();
+    format!("（{}{why}）", review.state_label())
 }
 
 /// セッションの止まりを見る Track（しまっていない、Todo か作業中の列）。
@@ -1744,6 +1767,8 @@ impl Service {
 
 #[cfg(test)]
 mod tests {
+    use deck_api::PrReview;
+
     use super::*;
     use deck_api::{
         AgentSession, BindingTarget, Freshness, HostId, LinkOrigin, OwnedProcess, Ownership,
@@ -2635,6 +2660,53 @@ mod tests {
         let plan = world.plan(&mut watch, &state, at(3 * 3600 + 60));
         assert_eq!(keys(&plan), ["pr:o/r#12:bbbbbbb"]);
         assert_eq!(watch.file.green.len(), 2);
+    }
+
+    /// レビューを通るまで merge されないので、読めないままの PR は、その理由を添えて知らせる。
+    #[test]
+    fn a_green_pr_whose_review_keeps_failing_is_reported_with_the_reason() {
+        let mut state = StoredState {
+            tracks: vec![track("open", Column::InProgress, 1)],
+            works: vec![work(
+                1,
+                Some((11, PrState::Open, Some(CiState::Passed), "aaaaaaaa1")),
+            )],
+            pr_reviews: vec![PrReview {
+                id: deck_api::PrReviewId("rv1".into()),
+                project: project(),
+                pr: GitHubItem::new(repo(), IssueNumber(11)),
+                title: "t".into(),
+                url: "u".into(),
+                base: "develop".into(),
+                head_sha: "aaaaaaaa1".into(),
+                state: PrReviewState::Reviewing,
+                review: None,
+                judgment: None,
+                entry: None,
+                message: Some("レビューできなかったので、少しして読み直す（時間\n切れ）".into()),
+                text_print: None,
+                started_at: at(0),
+                updated_at: at(0),
+            }],
+            ..StoredState::default()
+        };
+        let line = |state: &StoredState| {
+            let mut watch = StallWatch::default();
+            let world = World::new();
+            world.plan(&mut watch, state, at(0));
+            let plan = world.plan(&mut watch, state, at(60 * 60));
+            plan.stalls[0].line.clone()
+        };
+        let told = line(&state);
+        assert!(
+            told.ends_with(
+                "merge されないまま（独立レビュー中：レビューできなかったので、少しして読み直す（時間 切れ））"
+            ),
+            "{told}"
+        );
+        // 前の head の記録は添えない。
+        state.pr_reviews[0].head_sha = "old".into();
+        assert!(line(&state).ends_with("merge されないまま"));
     }
 
     #[test]

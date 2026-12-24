@@ -251,14 +251,13 @@ fn auto_merge_turned_on_later_is_turned_off_while_the_pr_is_withheld() {
     set_pr(&h, 1, |pr| pr.auto_merge = true);
     h.tick();
     assert_eq!(live(&h), STOPPED);
-    // Deck が入れたことのない PR には、差し戻しても手を出さない（今までどおり）。
+    // Deck が入れたことのない PR も同じ。
     let h = reviewing(false);
     h.open_pr(1);
     set_pr(&h, 1, |pr| pr.auto_merge = true);
     h.reviewer.reject(1, "直す");
     h.tick();
-    h.tick();
-    assert!(h.writes().is_empty(), "{:?}", h.writes());
+    assert_eq!(live(&h), STOPPED);
 }
 
 #[test]
@@ -750,27 +749,36 @@ fn a_return_that_failed_once_is_tried_again() {
     }
 }
 
+/// 決まりで見送った、入れたことのない PR も止める。見送る理由がなくなれば入れる。
 #[test]
-fn only_waiting_takes_auto_merge_off_a_pr_that_was_never_queued() {
-    // 待つ決まりで見送った PR からは外す。
+fn a_pr_held_by_the_rules_before_the_queue_does_not_merge() {
     let h = reviewing(false);
     h.open_pr(1);
     h.label(1, &["hold"]);
     set_pr(&h, 1, |pr| pr.auto_merge = true);
     h.tick();
     assert_eq!(live(&h), STOPPED);
-    // 二重で見送った PR には手を出さない。
+    // 二重（同じ Issue を閉じる、番号の小さい PR が開いている）。
     let h = reviewing(false);
     h.external.lock().unwrap().insert(1);
     h.open_pr(1);
     h.open_pr(2);
     h.body(1, "Closes #9");
     h.body(2, "Closes #9");
-    set_pr(&h, 2, |pr| pr.auto_merge = true);
-    h.tick();
+    set_pr(&h, 2, |pr| {
+        pr.auto_merge = true;
+        pr.branch_state = BranchState::Blocked;
+    });
+    let on = |h: &Harness| h.github.repo.lock().unwrap().prs[&2].auto_merge;
     h.tick();
     assert_eq!(h.review(2).state, PrReviewState::Held);
-    assert!(h.writes().is_empty(), "{:?}", h.writes());
+    assert!(!on(&h));
+    set_pr(&h, 1, |pr| pr.state = PrState::Closed);
+    for _ in 0..3 {
+        h.tick();
+    }
+    assert_eq!(h.entry(2).state, MergeQueueState::Waiting);
+    assert_eq!(h.writes().last().unwrap(), "unlabel #2 merge:held");
 }
 
 #[test]

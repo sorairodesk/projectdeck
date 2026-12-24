@@ -181,52 +181,47 @@ pub(super) fn not_ours(state: &StoredState, config: &QueueRepo, pr: &QueuePr) ->
         .is_some_and(|e| e.state == MergeQueueState::Waiting || entered_by(state, e).is_none())
 }
 
-/// Deck が merge を止めている PR か。Deck がキューに入れたか入れかけた（[`HELD_LABEL`] がある）PR では、今の
-/// head がまだレビューを通っていないとき。入れたことのない PR では、待つ決まりに当たるとき（二重の見送りと
-/// 差し戻しだけでは止めない）。キューにある件と、最後に利用者か dot が入れた PR は止めていない。
+/// Deck が merge を止めている PR か：今の head がまだレビューを通っていない（順番待ち、レビュー中、読めなかった、
+/// 差し戻し、見送り）。キューにある件と、最後に利用者か dot が入れた PR は止めない。
 ///
-/// 入れたことのない PR も、開いたときに `auto-merge.yml` が自動マージを有効にするので、レビューの記録が見送りに
-/// なるのを待たずに決める。止めるのは、Deck が読んで入れる PR だけにする。印を外すのは入れたときなので、読まない
-/// PR（[`super::gate`]）に付けると、待つ理由がなくなっても入らない。
+/// 入れたことのない Ready の PR も、開いたときに `auto-merge.yml` が自動マージを有効にするので、ここで止めないと、
+/// 検査だけで入る。止めるのは、Deck が読んで入れる PR だけにする。印を外すのは入れたときなので、読まない PR
+/// （[`super::gate`]）に付けると入らなくなる。もう入れたか入れかけた（[`HELD_LABEL`] がある）PR は、あとから読まない
+/// PR に変わっても止めておく。
 pub(super) fn withheld(
+    queue: &MergeQueue,
+    state: &StoredState,
+    config: &QueueRepo,
+    pr: &QueuePr,
+) -> bool {
+    if not_ours(state, config, pr) {
+        return false;
+    }
+    let read = latest_review(state, config, pr).map(|review| entered_as_read(review, pr));
+    match read {
+        Some(true) => false,
+        Some(false) if held(pr) || last_entry(state, config, pr).is_some() => true,
+        _ => config.auto_enqueue && (queue.pr_gate)(state, &config.repo, pr).is_ok(),
+    }
+}
+
+/// 衝突で自動マージを外した PR が、衝突が解けても、まだ入れてはいけないか（[`super::conflicts`]）。Deck が止めて
+/// いる PR（[`withheld`]）と、待つ決まりに当たる PR。
+///
+/// 直した push を読む前にここを通るので、レビューの記録が見送りになるのは待たない。レビューを挟まないリポジトリ
+/// では、待つ決まりを使わない。キューにある件は [`Service::withdraw_unfit`] が見る。最後に利用者か dot が入れた
+/// PR は止めない。
+pub(super) fn not_yet(
     queue: &MergeQueue,
     state: &StoredState,
     config: &QueueRepo,
     pr: &QueuePr,
     open: &[QueuePr],
 ) -> bool {
-    if not_ours(state, config, pr) {
-        return false;
-    }
-    if (last_entry(state, config, pr).is_some() || held(pr))
-        && let Some(review) = latest_review(state, config, pr)
-    {
-        return !entered_as_read(review, pr);
-    }
-    config.auto_enqueue
-        && super::rules::wait_reason(state, &config.repo, pr, open).is_some()
-        && (queue.pr_gate)(state, &config.repo, pr).is_ok()
-}
-
-/// 衝突で自動マージを外した PR が、衝突が解けても、まだ入れてはいけないか（[`super::conflicts`]）。待つ決まりに
-/// 当たるときと、Deck が一度入れて、今の head がまだレビューを通っていないとき。
-///
-/// 入れたことのない PR では、レビューの記録が見送りになるのを待たずに、待つ決まりだけで決める。直した push を
-/// 読む前にここを通るので、記録を見ると、待たせた PR が入ってしまう。レビューを挟まないリポジトリでは、待つ
-/// 決まりを使わない。キューにある件は [`Service::withdraw_unfit`] が見る。最後に利用者か dot が入れた PR は、
-/// [`withheld`] と同じく止めない。
-pub(super) fn not_yet(
-    state: &StoredState,
-    config: &QueueRepo,
-    pr: &QueuePr,
-    open: &[QueuePr],
-) -> bool {
-    if !config.agent_review || not_ours(state, config, pr) {
-        return false;
-    }
-    let read = || latest_review(state, config, pr).is_some_and(|r| entered_as_read(r, pr));
-    super::rules::wait_reason(state, &config.repo, pr, open).is_some()
-        || last_entry(state, config, pr).is_some() && !read()
+    config.agent_review
+        && !not_ours(state, config, pr)
+        && (withheld(queue, state, config, pr)
+            || super::rules::wait_reason(state, &config.repo, pr, open).is_some())
 }
 
 /// `pr` の、一番新しいレビューの記録。
@@ -485,7 +480,7 @@ impl Service {
             }
         }
         for pr in open {
-            if config.agent_review && pr.auto_merge && withheld(queue, &state, config, pr, open) {
+            if config.agent_review && pr.auto_merge && withheld(queue, &state, config, pr) {
                 self.stop_merge(queue, config, &mut pr.clone(), None);
             }
         }
@@ -805,7 +800,7 @@ impl Service {
         let state = lock(&self.inner).store.state()?;
         for pr in open
             .iter()
-            .filter(|pr| pr.auto_merge && withheld(queue, &state, config, pr, open))
+            .filter(|pr| pr.auto_merge && withheld(queue, &state, config, pr))
         {
             if self.stop_merge(queue, config, &mut pr.clone(), None) {
                 self.bot_follow_up_done(&config.repo, pr.number, FollowUp::Withdraw);
