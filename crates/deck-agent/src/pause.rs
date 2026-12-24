@@ -116,7 +116,13 @@ pub(crate) enum StoppedBy {
     Pause,
     /// 利用者・bot の停止と、プロセスを終わらせるための中断。
     Other,
+    /// 「今すぐ伝える」（#487）。会話は止まらず、すぐあとに渡した発言で続く。
+    Overtaken,
 }
+
+/// 「今すぐ伝える」で途中で止めたターンの `stop_reason`。止めた人のいる `interrupted` と違い、同じ会話が
+/// すぐ続くので、止まった・失敗した・続きを頼む、のどれにも数えない。
+pub const OVERTAKEN: &str = "overtaken";
 
 /// 送って、結果を待っている中断。
 #[derive(Debug)]

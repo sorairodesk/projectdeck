@@ -1001,7 +1001,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
     ) -> Result<SendOutcome, AgentError> {
         self.sync();
         match self.sessions.get(session).map(|tracked| &tracked.slot) {
-            Some(Slot::Queued { .. } | Slot::Stopped) => {
+            Some(Slot::Queued { .. } | Slot::Stopping { .. } | Slot::Stopped) => {
                 self.send_with_images(session, text, images)
             }
             Some(Slot::Running { .. }) | None => {

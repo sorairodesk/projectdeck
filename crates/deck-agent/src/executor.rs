@@ -237,6 +237,22 @@ pub trait ExecutorSession: Send {
         turn: TurnId,
         now: Timestamp,
     ) -> Result<(bool, SessionOutput), AgentError>;
+    /// 今 [`ExecutorSession::send_now`] で割り込めるか。割り込む渡し方のない実行役は `false`。
+    fn can_send_now(&self) -> bool {
+        false
+    }
+    /// 「今すぐ伝える」（#487）。今のターンを終わらせて、この発言に答えさせる。割り込めなければ、ふつうに送る。
+    /// `request_id` は CLI への要求に付ける ID。返す値は [`ExecutorSession::send`] と同じ。
+    fn send_now(
+        &mut self,
+        text: &str,
+        images: &[ImageInput],
+        turn: TurnId,
+        _request_id: &str,
+        now: Timestamp,
+    ) -> Result<(bool, SessionOutput), AgentError> {
+        self.send(text, images, turn, now)
+    }
     /// 権限の確認（`request_id`）に答える。
     fn answer_permission(
         &mut self,
@@ -461,6 +477,21 @@ impl ExecutorSession for Machine {
         now: Timestamp,
     ) -> Result<(bool, SessionOutput), AgentError> {
         Machine::send(self, text, images, turn, now)
+    }
+
+    fn can_send_now(&self) -> bool {
+        Machine::can_send_now(self)
+    }
+
+    fn send_now(
+        &mut self,
+        text: &str,
+        images: &[ImageInput],
+        turn: TurnId,
+        request_id: &str,
+        now: Timestamp,
+    ) -> Result<(bool, SessionOutput), AgentError> {
+        Machine::send_now(self, text, images, turn, request_id, now)
     }
 
     fn answer_permission(

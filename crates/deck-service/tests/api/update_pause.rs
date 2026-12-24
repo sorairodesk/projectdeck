@@ -462,6 +462,25 @@ async fn an_answerless_continuation_that_is_paused_again_is_asked_again() {
     assert_eq!(h.asked(&id).len(), 2);
 }
 
+/// 続きの返事の途中で利用者が「今すぐ伝える」を使ったら（#487）、続きは頼み直さない。前の作業へ引き戻してしまう。
+#[tokio::test]
+async fn a_continuation_overtaken_by_the_user_is_not_asked_again() {
+    let house = House::new();
+    let h = house.open();
+    let id = h.working("w").await;
+    h.drain();
+    h.halt(stop(&id), &[]);
+    h.put_off();
+    assert_eq!(h.asked(&id).len(), 1);
+    let turn = h.last_turn(&id);
+    let over = finished(&id, Some(turn), Some(deck_agent::OVERTAKEN));
+    h.emit(vec![over]);
+    h.round();
+    assert_eq!(h.asked(&id).len(), 1);
+    assert_eq!(house.record(), Value::Null);
+    assert_eq!(h.shown(&id).await.paused_for_update, None);
+}
+
 /// 知らせだけのターン（Deck の発言の ID が付かない）の返事と終わりは、続きへの返事に数えない。
 #[tokio::test]
 async fn a_turn_the_cli_started_itself_is_not_the_answer() {

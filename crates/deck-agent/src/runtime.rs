@@ -863,6 +863,35 @@ where
         })
     }
 
+    fn can_send_now(&self, session: &SessionId) -> bool {
+        self.sessions.get(session).is_some_and(|handle| {
+            !handle.sup.reaping.load(Ordering::SeqCst)
+                && !handle.input.unknown()
+                && lock(&handle.machine).can_send_now()
+        })
+    }
+
+    fn send_now(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+    ) -> Result<SendOutcome, AgentError> {
+        if self.handle(session)?.sup.reaping.load(Ordering::SeqCst) {
+            return Err(AgentError::Protocol("世代の回収中は入力を受けない".into()));
+        }
+        let turn = TurnId(new_uuid()?);
+        let request_id = new_uuid()?;
+        let queued = self.apply(session, |machine| {
+            machine.send_now(text, images, turn.clone(), &request_id, now())
+        })?;
+        Ok(SendOutcome {
+            turn_id: Some(turn),
+            queued,
+            duplicate: false,
+        })
+    }
+
     fn answer_permission(
         &mut self,
         session: &SessionId,

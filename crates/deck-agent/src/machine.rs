@@ -95,6 +95,10 @@ pub(crate) struct Machine {
     next_seq: u32,
     /// 中断を送って、結果を待っている。
     interrupting: Option<Interrupting>,
+    /// 「今すぐ伝える」で中断を送った時に動いていた、裏のサブエージェント。
+    overtaken_agents: Vec<BackgroundTask>,
+    /// CLI が文脈をまとめている。
+    compacting: bool,
     /// 最後の `running` か発言の送信より後に、`idle` が来た。
     idle_seen: bool,
     /// 最後のターンが中断で終わった。
@@ -203,6 +207,8 @@ impl Machine {
             },
             next_seq: spec.first_seq,
             interrupting: None,
+            overtaken_agents: Vec::new(),
+            compacting: false,
             idle_seen: true,
             interrupted: false,
             cli_turn: false,
@@ -373,6 +379,86 @@ impl Machine {
         self.session.last_message_preview = Some(preview(text, LAST_MESSAGE_CHARS).0);
         self.refresh(now, &mut out);
         Ok((queued, out))
+    }
+
+    /// 今 [`Self::send_now`] で割り込めるか。
+    pub fn can_send_now(&self) -> bool {
+        if self.exited.is_some() || self.closing || !self.permissions.is_empty() {
+            return false;
+        }
+        if !self.in_turn() {
+            return true;
+        }
+        // CLI がまだ扱っていないターンは、中断が当たらないか、渡した発言に返事が付かないまま終わる。前の中断が
+        // 片付く前にもう1つ送ると、先に割り込んだ発言を止めてしまう。
+        self.turn_live
+            && self.replied
+            && self.awaits_result()
+            && self.interrupting.is_none()
+            && !self.pausing
+            // まとめている途中で止めると、次のターンでまとめ直しになる。
+            && !self.compacting
+    }
+
+    /// 「今すぐ伝える」（#487）。ターンの途中なら中断を送り、続けて発言を渡す。CLI は今の操作を終わらせて、
+    /// この発言に答える。中断は裏のサブエージェントも止めるので、ターンの途中でなければ送らない（空いていれば、
+    /// すぐ答える）。
+    ///
+    /// 割り込めなければ（[`Self::can_send_now`]）、ふつうに送る。返す値は [`Self::send`] と同じ。
+    ///
+    /// 発言に `priority: "now"` を付けるだけでは、動いている操作が終わるまで待たされる（2.1.357 で確かめた）。
+    pub fn send_now(
+        &mut self,
+        text: &str,
+        images: &[ImageInput],
+        turn: TurnId,
+        request_id: &str,
+        now: Timestamp,
+    ) -> Result<(bool, Output), AgentError> {
+        if !self.can_send_now() {
+            return self.send(text, images, turn, now);
+        }
+        let mut out = Output::default();
+        if self.in_turn() {
+            let agents = self.background.iter().filter(|task| task.is_agent());
+            self.overtaken_agents = agents.cloned().collect();
+            self.send_interrupt(StoppedBy::Overtaken, request_id, now, &mut out);
+        }
+        let (_, sent) = self.send(text, images, turn, now)?;
+        out.events.extend(sent.events);
+        out.replies.extend(sent.replies);
+        out.spans.extend(sent.spans);
+        out.limits.extend(sent.limits);
+        Ok((false, out))
+    }
+
+    /// 「今すぐ伝える」で何を途中で止めたかを、会話に残す。
+    fn note_overtaken(
+        &mut self,
+        mut tools: Vec<String>,
+        turn: Option<TurnId>,
+        now: Timestamp,
+        out: &mut Output,
+    ) {
+        tools.extend(self.tools.iter().map(|tool| tool.name.clone()));
+        let mut agents = std::mem::take(&mut self.overtaken_agents);
+        agents.retain(|agent| !self.background.contains(agent));
+        let mut text = match tools.is_empty() {
+            true => "「今すぐ伝える」で、返事の途中で止めました。".to_string(),
+            false => format!(
+                "「今すぐ伝える」で、途中の操作を止めました：{}。一部だけ済んでいることがあります。",
+                tools.join("、")
+            ),
+        };
+        if !agents.is_empty() {
+            text.push_str(&format!(
+                "背後のサブエージェント {} 件も止まりました。",
+                agents.len()
+            ));
+        }
+        let blocks = vec![ContentBlock::Text(TextBlock { text })];
+        let message = self.message(MessageRole::System, blocks, None, None, turn, now);
+        out.events.push(DeckEvent::MessageAppended(message));
     }
 
     pub fn answer_permission(
@@ -800,11 +886,13 @@ impl Machine {
                     self.idle_seen = true;
                     self.follow_up = None;
                     self.turn_live = false;
+                    self.compacting = false;
                     self.cli_turn = false;
                     self.drop_absorbed();
                 }
                 _ => {}
             },
+            Some("status") => self.compacting = value["status"] == "compacting",
             // 動いている裏の作業の、変わったあとの全部。始まりと終わりの対は数えず、届いた一覧で
             // 置き換える。`ambient` は見張りなどで、作業ではない。
             Some("background_tasks_changed") => {
@@ -1100,17 +1188,23 @@ impl Machine {
 
         // 中断を送る前に終わっていたターンの `result` は中断にしない。
         let interrupted = aborted && self.interrupting.is_some();
+        let mut overtaken = false;
         if interrupted {
-            if let Some((by, cut)) = pause::cut_turn(&mut self.interrupting)
-                && by == StoppedBy::Pause
-            {
-                self.paused(cut, own_turn, now);
+            match pause::cut_turn(&mut self.interrupting) {
+                Some((StoppedBy::Pause, cut)) => self.paused(cut, own_turn, now),
+                Some((StoppedBy::Overtaken, cut)) => {
+                    overtaken = true;
+                    self.note_overtaken(cut, turn.clone(), now, out);
+                }
+                Some((StoppedBy::Other, _)) | None => {}
             }
         } else {
             pause::plain_result(&mut self.interrupting);
         }
         let is_error = !interrupted && value["is_error"].as_bool().unwrap_or(false);
-        let stop_reason = if interrupted {
+        let stop_reason = if overtaken {
+            Some(crate::pause::OVERTAKEN.to_string())
+        } else if interrupted {
             Some("interrupted".to_string())
         } else {
             str_of(value, "stop_reason")

@@ -10,7 +10,7 @@ use deck_agent::{
     ImageInput, LaunchSpec, LimitSignal, PauseKind, PermissionDecision, PoolLimits, ProcessExit,
     ProcessPool, RateLimitKind, StartFrom,
 };
-use deck_api::{DeckEvent, HostId, SessionId, SessionState, Timestamp};
+use deck_api::{DeckEvent, HostId, MessageRole, SessionId, SessionState, Timestamp};
 use serde_json::{Value, json};
 
 /// 偽の子プロセスを外から操作する口。
@@ -220,6 +220,36 @@ fn events_until(
 
 fn state_is(state: SessionState) -> impl Fn(&DeckEvent) -> bool {
     move |event| matches!(event, DeckEvent::SessionUpdated(s) if s.state == state)
+}
+
+/// 「今すぐ伝える」（#487）は、動いているターンへ中断と発言を続けて書く。割り込めない間は、中断を書かない。
+#[test]
+fn telling_now_writes_the_interrupt_then_the_message() {
+    let launcher = Launcher::default();
+    let mut runtime = runtime(&launcher);
+    let mut spec = LaunchSpec::work("/work");
+    spec.prompt = Some("最初の発言".into());
+    let id = runtime.start(spec).unwrap().id;
+    let process = launcher.process(0);
+    // CLI がまだ扱い始めていない。
+    assert!(!runtime.can_send_now(&id));
+    assert!(runtime.send_now(&id, "早すぎた", &[]).unwrap().queued);
+
+    process.print(json!({ "type": "assistant", "message": { "content": [
+        { "type": "tool_use", "id": "a", "name": "Bash", "input": {} }] } }));
+    events_until(
+        &mut runtime,
+        |e| matches!(e, DeckEvent::MessageAppended(m) if m.role == MessageRole::Assistant),
+    );
+    assert!(runtime.can_send_now(&id));
+    let sent = runtime.send_now(&id, "今すぐ", &[]).unwrap();
+    assert!(!sent.queued);
+    let lines = process.written.lock().unwrap().clone();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[2]["request"]["subtype"], "interrupt");
+    assert_eq!(lines[3]["message"]["content"], "今すぐ");
+    assert_eq!(lines[3]["uuid"], sent.turn_id.unwrap().0);
+    assert!(!runtime.can_send_now(&id), "前の中断の結果を待つ");
 }
 
 #[test]

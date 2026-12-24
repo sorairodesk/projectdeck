@@ -216,6 +216,9 @@ impl Service {
                         }
                         // すぐあとに、終わった記録が続く。
                         Some("process_exited") => {}
+                        // 利用者が「今すぐ伝える」で先へ進めた（#487）。続きの知らせはもう会話に入っているので、
+                        // 頼み直して前の作業へ引き戻さない。
+                        Some(deck_agent::OVERTAKEN) => self.forget_paused(&done.session),
                         // フックが断ったなど。頼み直しても同じになる。
                         _ => {
                             let why = "返事のないまま終わった";
