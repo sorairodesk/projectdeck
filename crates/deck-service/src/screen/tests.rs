@@ -69,7 +69,7 @@ fn app(pages: &'static [(&'static str, &'static str)]) -> u16 {
 }
 
 fn screen(dirs: &Path, port: u16) -> Screen {
-    Screen::start(&chrome(), dirs, port, || true).unwrap()
+    Screen::start(&chrome(), &Nest::new(dirs), port, || true).unwrap()
 }
 
 /// 一覧の中の、`part` を含む行の番号。
@@ -126,7 +126,7 @@ fn nothing_gets_out_of_the_app() {
         });
         let flags = flags.map(String::from);
         Ok((
-            Browser::launch_with(&chrome(), dirs.path(), flags, on_event)?,
+            Browser::launch_with(&chrome(), &Nest::new(dirs.path()), flags, on_event)?,
             None,
         ))
     })
@@ -151,10 +151,10 @@ fn nothing_gets_out_of_the_app() {
         assert!(open.contains(way), "絞りを外しても {way} が届かない");
     }
     let checked = Checked::default();
-    checked.check(&chrome(), dirs.path()).unwrap();
+    checked.check(&chrome(), &Nest::new(dirs.path())).unwrap();
     // 2回目は、起こさずに前の答えを返す。
     let began = Instant::now();
-    checked.check(&chrome(), dirs.path()).unwrap();
+    checked.check(&chrome(), &Nest::new(dirs.path())).unwrap();
     assert!(began.elapsed() < Duration::from_millis(100));
     assert_eq!(fs::read_dir(dirs.path()).unwrap().count(), 0);
 }
@@ -807,12 +807,50 @@ fn secrets_on_the_page_are_hidden() {
 #[test]
 fn a_missing_chrome_is_told() {
     let dirs = tempfile::tempdir().unwrap();
-    let Err(error) = Screen::start(Path::new("/nonexistent/chrome"), dirs.path(), 1, || true)
-    else {
+    let Err(error) = Screen::start(
+        Path::new("/nonexistent/chrome"),
+        &Nest::new(dirs.path()),
+        1,
+        || true,
+    ) else {
         panic!("起きた");
     };
     assert!(error.contains("起こせない"), "{error}");
     assert_eq!(fs::read_dir(dirs.path()).unwrap().count(), 0);
+}
+
+/// 返事をしない Chrome の代わり。
+pub fn silent_chrome(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let file = dir.join("silent-chrome");
+    fs::write(&file, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    file
+}
+
+/// 起こしている途中で返事をしない Chrome も、Deck を止めるときはすぐ止まる。そのあとは起こさない。
+#[test]
+fn a_silent_chrome_is_stopped_while_it_starts() {
+    let home = tempfile::tempdir().unwrap();
+    let dirs = home.path().join("dirs");
+    let chrome = silent_chrome(home.path());
+    let nest = Nest::new(&dirs);
+    let began = Instant::now();
+    thread::scope(|scope| {
+        let starting = scope.spawn(|| Screen::start(&chrome, &nest, 1, || true).is_err());
+        let checking = scope.spawn(|| Checked::default().check(&chrome, &nest).is_err());
+        assert!(wait_until(|| {
+            fs::read_dir(&dirs).is_ok_and(|dirs| dirs.count() == 2)
+        }));
+        thread::sleep(Duration::from_millis(200));
+        nest.close();
+        assert!(starting.join().unwrap() && checking.join().unwrap());
+    });
+    assert!(began.elapsed() < Duration::from_secs(10));
+    assert_eq!(fs::read_dir(&dirs).unwrap().count(), 0);
+    let error = Screen::start(&chrome, &nest, 1, || true).err().unwrap();
+    assert!(error.contains("止めている途中"), "{error}");
+    assert_eq!(fs::read_dir(&dirs).unwrap().count(), 0);
 }
 
 #[test]
@@ -826,10 +864,17 @@ fn settings_are_read() {
     };
     let settings = read(r#"{"chrome": "/opt/google/chrome/chrome", "later": 1}"#);
     assert_eq!(settings.unwrap().unwrap().max, 2);
+    let settings = read(r#"{"chrome": "/c", "files": {"p": ["web/**", "index.html"]}}"#);
+    let files = settings.unwrap().unwrap().files;
+    assert_eq!(files["p"], ["web/**", "index.html"]);
     for bad in [
         r#"{"chrome": "chrome"}"#,
         r#"{"chrome": "/c", "max": 0}"#,
         r#"{"chrome": "/c", "max": 9}"#,
+        r#"{"chrome": "/c", "files": {"p": ["web/**", "/etc/*"]}}"#,
+        r#"{"chrome": "/c", "files": {"p": ["../x"]}}"#,
+        r#"{"chrome": "/c", "files": {"p": [":(attr:x)"]}}"#,
+        r#"{"chrome": "/c", "files": {"p": [""]}}"#,
         "{}",
     ] {
         assert!(read(bad).is_err(), "{bad}");
@@ -844,7 +889,7 @@ fn a_stopped_app_is_not_opened() {
     let running = Arc::new(AtomicBool::new(true));
     let seen = Arc::clone(&running);
     let port = app(&[("/", "<p>生きている</p>")]);
-    let mut screen = Screen::start(&chrome(), dirs.path(), port, move || {
+    let mut screen = Screen::start(&chrome(), &Nest::new(dirs.path()), port, move || {
         seen.load(Ordering::SeqCst)
     })
     .unwrap();

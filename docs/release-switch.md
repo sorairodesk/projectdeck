@@ -166,6 +166,7 @@ Environment=DECK_EXEC_CGROUP=1
 | `vault-index.sqlite3` | 写さない | Vault の検索の索引。`docs/` から作り直す |
 | `ssh/` | 写さない | 端末に入る SSH の鍵。鍵は写しに入れない。なくしたら作り直して端末に登録し直す |
 | `backups/` | 写さない | 移行の前の写しの置き場所 |
+| `screen.json`・`mcp-launch/`・`screen-browsers/`・`screen-photos/` | 写さない | [bot が作っているアプリの画面を開く道具](security.md#bot-が作っているアプリの画面を開く道具任意既定は使わない)の設定、起動ごとの MCP の設定、ブラウザの使い捨てのフォルダ、残した写真。写しから作った Deck で、知らないうちにブラウザを動かさない。写真は撮り直せて、秘密が写ることがある |
 | `agent-check/` | 写さない | `deck-service --agent-check` の使い捨ての作業フォルダ |
 | `claude-account-limits.json` | 写さない | Claude のアカウントの枠切れの記録。なくしても次の枠切れで書き直す |
 | `service.lock` | 写さない | 同じ保存先で動く deck-service を1つにする排他。中身はない |

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,51 @@ pub type OnEvent = Box<dyn Fn(&Value) -> Vec<Order> + Send>;
 /// 返事を待たずに送る命令：タブ（なければブラウザ）・名前・引数。
 pub type Order = (Option<String>, &'static str, Value);
 
+/// 使い捨てのフォルダの置き場所と、そこで動いているブラウザ（起こしている途中のものも）。
+pub struct Nest {
+    dir: PathBuf,
+    held: Mutex<Held>,
+}
+
+#[derive(Default)]
+struct Held {
+    /// もう起こさない。
+    closed: bool,
+    browsers: Vec<Weak<Browser>>,
+}
+
+impl Nest {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            held: Mutex::default(),
+        }
+    }
+
+    /// 動いているものを全部すぐ止め、これからは起こさない（Deck を止めるとき）。Chrome の返事を待っている
+    /// 呼び出しは、すぐ失敗して終わる。
+    pub fn close(&self) {
+        let browsers = {
+            let mut held = lock(&self.held);
+            held.closed = true;
+            std::mem::take(&mut held.browsers)
+        };
+        for browser in browsers.iter().filter_map(Weak::upgrade) {
+            browser.kill();
+        }
+    }
+
+    fn add(&self, browser: &Arc<Browser>) -> Result<(), String> {
+        let mut held = lock(&self.held);
+        if held.closed {
+            return Err("Deck を止めている途中なので、ブラウザは起こさない".into());
+        }
+        held.browsers.retain(|one| one.strong_count() > 0);
+        held.browsers.push(Arc::downgrade(browser));
+        Ok(())
+    }
+}
+
 /// 動いているブラウザ。手放すと止めて、使い捨てのフォルダを消す。
 pub struct Browser {
     child: Mutex<Child>,
@@ -115,17 +160,17 @@ impl Pipe {
 }
 
 impl Browser {
-    /// `chrome` を起こす。通信は `127.0.0.1:<proxy>` だけを通す。使い捨てのフォルダは `dirs` の下に作る。
+    /// `chrome` を起こす。通信は `127.0.0.1:<proxy>` だけを通す。使い捨てのフォルダは `nest` に作る。
     pub fn launch(
         chrome: &Path,
-        dirs: &Path,
+        nest: &Nest,
         proxy: u16,
         on_event: OnEvent,
-    ) -> Result<Self, String> {
+    ) -> Result<Arc<Self>, String> {
         let flags = FLAGS.map(String::from).into_iter();
         Self::launch_with(
             chrome,
-            dirs,
+            nest,
             flags.chain([format!("--proxy-server=http://127.0.0.1:{proxy}")]),
             on_event,
         )
@@ -134,11 +179,11 @@ impl Browser {
     /// 旗を渡して起こす（試験で、絞りを外したときと比べるため）。
     pub(super) fn launch_with(
         chrome: &Path,
-        dirs: &Path,
+        nest: &Nest,
         flags: impl Iterator<Item = String>,
         on_event: OnEvent,
-    ) -> Result<Self, String> {
-        let dir = new_dir(dirs).map_err(|error| format!("{}: {error}", dirs.display()))?;
+    ) -> Result<Arc<Self>, String> {
+        let dir = new_dir(&nest.dir).map_err(|error| format!("{}: {error}", nest.dir.display()))?;
         let started = spawn(chrome, &dir, flags);
         let (mut child, input, output) = match started {
             Ok(started) => started,
@@ -163,12 +208,14 @@ impl Browser {
             let _ = fs::remove_dir_all(&dir);
             return Err(format!("Chrome を読むスレッドを起こせない: {error}"));
         }
-        let browser = Self {
+        let browser = Arc::new(Self {
             child: Mutex::new(child),
             group,
             pipe,
             dir,
-        };
+        });
+        // 返事を待つ前に加える（返事をしない Chrome も、[`Nest::close`] ですぐ止まるように）。
+        nest.add(&browser).inspect_err(|_| browser.kill())?;
         match browser.call(None, "Browser.getVersion", json!({})) {
             Ok(_) => Ok(browser),
             Err(_) => Err(browser.complaint()),
