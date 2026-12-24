@@ -119,7 +119,12 @@ impl Panel {
             .with(|trial| trial.as_ref().is_some_and(|trial| trial.result.is_none()))
     }
 
-    fn open(self, form: ScheduleForm) {
+    fn open(self, mut form: ScheduleForm) {
+        if form.every != Every::Red {
+            let list = self.polled.loaded.data;
+            let known = list.with_untracked(|list| list.as_ref()?.branch.clone());
+            form.branch = known.unwrap_or(form.branch);
+        }
         self.error.set(None);
         self.done.set(None);
         self.form.set(Some(form));
@@ -337,12 +342,7 @@ pub fn SchedulesPanel(shared: Shared, project: ProjectId) -> impl IntoView {
                                 type="button"
                                 disabled=busy
                                 data-ui="schedule-add"
-                                on:click=click_fn(move |_| {
-                                    let mut form = ScheduleForm::default();
-                                    let known = data.with_untracked(|list| list.as_ref()?.branch.clone());
-                                    form.branch = known.unwrap_or(form.branch);
-                                    panel.open(form);
-                                })
+                                on:click=click_fn(move |_| panel.open(ScheduleForm::default()))
                             >
                                 "予定を足す"
                             </button>
@@ -643,7 +643,7 @@ fn form_view(panel: Panel, repos: Vec<RepoRef>) -> impl IntoView {
                 <p class="hint">{clock}</p>
             </div>
             <p class="hint" hidden=move || every.get() != Every::Pr>
-                "Issue につないだ PR だけを見ます。fork から出た PR では動きません。いま開いている PR は見たことにします。"
+                "Issue につないだ PR だけを見ます。fork から出た PR と、いま開いている PR では動きません。"
             </p>
             <div hidden=move || every.get() != Every::Red>
                 {text_field(form, "CI を見るブランチ", "GitHub Actions を5分ごとに読み、ワークフローが緑から赤に変わったら動きます。いま赤いものは、一度緑に戻るまで動きません。", "text", |f| f.branch.clone(), |f, v| f.branch = v)}
@@ -666,7 +666,7 @@ fn form_view(panel: Panel, repos: Vec<RepoRef>) -> impl IntoView {
                 </select>
                 <span class="hint">"出来事で動く予定では、ここで選んだリポジトリを見ます。選ぶと、コマンドの環境変数 DECK_REPO に入り、gh はその持ち主のアカウントで動きます。"</span>
             </label>
-            {text_field(form, "確かめのコマンド", "サービスの PC で、あなたと同じ権限で、空のフォルダの中で動きます。何も出さなければ、Track を作りません。空にすると、いつも作ります。見つからないと 1 で終わる grep には、終わりに || true を付けます。保存したあと「コマンドを試す」で確かめられます。", "code", |f| f.command.clone(), |f, v| f.command = v)}
+            {text_field(form, "確かめのコマンド", "サービスの PC で、あなたと同じ権限で、空のフォルダの中で動きます。何も出さなければ、Track を作りません。空にすると、いつも作ります。PR が開いたときは、番号が DECK_EVENT_PRS に入ります。見つからないと 1 で終わる grep には、終わりに || true を付けます。保存したあと「コマンドを試す」で確かめられます。", "code", |f| f.command.clone(), |f, v| f.command = v)}
             <div hidden=move || no_command.get()>
                 {text_field(form, "コマンドの上限の時間（秒）", "5〜300。過ぎると止めて「失敗」にします。", "number", |f| f.timeout.clone(), |f, v| f.timeout = v)}
             </div>

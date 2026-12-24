@@ -13,7 +13,7 @@ use crate::{CommandRunner, GhAccounts, SourceError};
 
 /// 使う欄だけにする。元の応答は1件が大きく、100件で1 MB を超える。
 const RUNS: &str = "[.workflow_runs[]|{id,workflow_id,name,run_number,run_attempt,event,status,conclusion,head_sha}]";
-const JOBS: &str = "[.jobs[]|{name,conclusion}]";
+const JOBS: &str = "{total_count,jobs:[.jobs[]|{name,conclusion}]}";
 
 /// ワークフローの実行1つ。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,18 +41,20 @@ pub enum RunEnd {
     Unknown,
 }
 
-/// 実行の job のうち、落ちたものと止められたもの。
+/// 実行の job のうち、落ちたもの。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunJobs {
     pub failed: Vec<String>,
-    pub cancelled: bool,
+    /// 止められた job か、読み切れなかった job がある。ほかに落ちたものがないとは言えない。
+    pub unclear: bool,
 }
 
 /// ブランチの CI を読む相手。
 pub trait BranchCi: Send + Sync {
     /// `branch` の上で動いた、新しい100件までの実行。そのブランチから出た PR の実行は入れない。
     fn runs(&self, repo: &RepoRef, branch: &str) -> Result<Vec<BranchRun>, SourceError>;
-    fn jobs(&self, repo: &RepoRef, run: u64) -> Result<RunJobs, SourceError>;
+    /// `run` の `attempt` 回目の job。
+    fn jobs(&self, repo: &RepoRef, run: u64, attempt: u32) -> Result<RunJobs, SourceError>;
 }
 
 /// `gh` を使う [`BranchCi`]。
@@ -131,6 +133,12 @@ impl From<ApiRun> for BranchRun {
 }
 
 #[derive(Deserialize)]
+struct ApiJobs {
+    total_count: usize,
+    jobs: Vec<ApiJob>,
+}
+
+#[derive(Deserialize)]
 struct ApiJob {
     name: String,
     conclusion: Option<String>,
@@ -153,14 +161,17 @@ impl BranchCi for GitHubBranchCi {
             .collect())
     }
 
-    fn jobs(&self, repo: &RepoRef, run: u64) -> Result<RunJobs, SourceError> {
-        let path = format!("runs/{run}/jobs?per_page=100");
-        let jobs: Vec<ApiJob> = self.read(repo, &path, JOBS)?;
-        let mut found = RunJobs::default();
-        for job in jobs {
+    fn jobs(&self, repo: &RepoRef, run: u64, attempt: u32) -> Result<RunJobs, SourceError> {
+        let path = format!("runs/{run}/attempts/{attempt}/jobs?per_page=100");
+        let read: ApiJobs = self.read(repo, &path, JOBS)?;
+        let mut found = RunJobs {
+            unclear: read.total_count > read.jobs.len(),
+            ..Default::default()
+        };
+        for job in read.jobs {
             match job.conclusion.as_deref() {
                 Some("failure" | "timed_out" | "startup_failure") => found.failed.push(job.name),
-                Some("cancelled") => found.cancelled = true,
+                Some("cancelled") => found.unclear = true,
                 _ => {}
             }
         }
@@ -229,14 +240,28 @@ mod tests {
     }
 
     #[test]
-    fn tells_the_jobs_that_failed_from_the_ones_that_were_cancelled() {
-        let line = format!("gh api repos/o/r/actions/runs/104/jobs?per_page=100 --jq {JOBS}");
-        let reply = r#"[{"name":"test","conclusion":"failure"},{"name":"wasm","conclusion":"cancelled"},
-            {"name":"clippy","conclusion":"success"},{"name":"late","conclusion":null}]"#;
-        let fake = Arc::new(FakeRunner::default().ok(&line, reply));
-        let jobs = github(&fake).jobs(&repo(), 104).unwrap();
-        assert_eq!(jobs.failed, ["test"]);
-        assert!(jobs.cancelled);
+    fn tells_the_jobs_that_failed_and_whether_that_is_all() {
+        let line =
+            format!("gh api repos/o/r/actions/runs/104/attempts/2/jobs?per_page=100 --jq {JOBS}");
+        let (test, cancelled) = (("test", Some("failure")), ("wasm", Some("cancelled")));
+        let (clippy, late) = (("clippy", Some("success")), ("late", None));
+        for (total, jobs, unclear) in [
+            (3, vec![test, clippy, late], false),
+            (3, vec![test, clippy, cancelled], true),
+            // 100件に入りきらなかった。
+            (4, vec![test, clippy, late], true),
+        ] {
+            let jobs: Vec<_> = (jobs.iter())
+                .map(|(name, end)| serde_json::json!({"name": name, "conclusion": end}))
+                .collect();
+            let reply = serde_json::json!({"total_count": total, "jobs": jobs});
+            let fake = Arc::new(FakeRunner::default().ok(&line, &reply.to_string()));
+            let jobs = github(&fake).jobs(&repo(), 104, 2).unwrap();
+            assert_eq!(
+                (jobs.failed, jobs.unclear),
+                (vec!["test".to_owned()], unclear)
+            );
+        }
     }
 
     #[test]

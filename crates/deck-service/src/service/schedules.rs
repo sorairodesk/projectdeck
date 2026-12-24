@@ -500,7 +500,7 @@ impl Service {
                 cancel(entry, now);
                 if !request.stopped {
                     entry.base = local;
-                    entry.watch = None;
+                    events::start_over(entry);
                 }
             }
             Ok(())
@@ -545,7 +545,9 @@ impl Service {
         }
         let _slot = CheckSlot::take(self)
             .ok_or_else(|| conflict("ほかの確かめのコマンドが動いている。終わってから試す"))?;
-        let checked = self.run_check(entry, check, &|| self.schedules_halted());
+        let waiting = entry.watch.as_ref().map(|watch| watch.pending.clone());
+        let events = waiting.unwrap_or_default();
+        let checked = self.run_check(entry, check, &events, &|| self.schedules_halted());
         let (result, note) = match checked.end {
             End::Found => (ScheduleTestResult::Found, None),
             End::Nothing => (ScheduleTestResult::Nothing, None),
@@ -677,10 +679,10 @@ fn change_entry(
     // 自分で止めていた間と、前の時刻の回は動かさない。
     if entry.trigger != request.trigger || (request.enabled && !entry.enabled) {
         entry.base = local;
-        entry.watch = None;
+        events::start_over(entry);
     }
     if entry.repo != request.repo {
-        entry.watch = None;
+        events::start_over(entry);
     }
     if let Some(watch) = &mut entry.watch {
         watch.retry_at = None;
@@ -761,9 +763,9 @@ impl Service {
                 None => {}
             }
         }
-        // 途中の回を進めたので、Track と予定を読み直す。
-        let state = lock(&self.inner).store.state()?;
+        // 途中の回を進めたので読み直す。予定が先（あとだと、覚えている Track が、読んだ Track の中にないことがある）。
         let saved = self.schedules.saved();
+        let state = lock(&self.inner).store.state()?;
         let (now, _) = clock::local(self.clock.now());
         let mut due: Vec<(Option<LocalMinute>, &Entry)> = Vec::new();
         for entry in saved.entries().filter(|entry| entry.current.is_none()) {
@@ -902,7 +904,7 @@ impl Service {
             tag: String::new(),
             post: String::new(),
             track: None,
-            events,
+            events: events.clone(),
             wake: None,
         };
         let begin = || {
@@ -940,7 +942,7 @@ impl Service {
                     || !service.bot_running()
                     || !service.schedules.is_running(&entry.id, &run)
             };
-            let checked = service.run_check(&entry, &check, &stop);
+            let checked = service.run_check(&entry, &check, &events, &stop);
             drop(held);
             service.finish_check(&entry.id, &run, checked);
         });
@@ -949,12 +951,19 @@ impl Service {
         }
     }
 
-    fn run_check(&self, entry: &Entry, check: &ScheduleCheck, stop: &dyn Fn() -> bool) -> Checked {
+    fn run_check(
+        &self,
+        entry: &Entry,
+        check: &ScheduleCheck,
+        events: &[Event],
+        stop: &dyn Fn() -> bool,
+    ) -> Checked {
         let mut env: Vec<(&str, OsString)> = vec![
             ("GH_PROMPT_DISABLED", "1".into()),
             ("GIT_TERMINAL_PROMPT", "0".into()),
             ("DECK_PROJECT", entry.project.0.clone().into()),
         ];
+        env.extend(events::env(&entry.trigger, events));
         let accounts = self.gh_accounts.accounts();
         let repos = self.repos_of_project(&entry.project);
         let dir = match &entry.repo {
@@ -1016,7 +1025,19 @@ impl Service {
             None => self.repos_of_project(&entry.project),
         };
         let (now, _) = clock::local(self.clock.now());
+        let mut gone = false;
         let made = self.schedules.update_run(id, run, |entry| {
+            // 確かめの間に閉じた PR と、緑に戻った CI は外す。
+            if let (Some(watch), Some(current)) = (&entry.watch, &mut entry.current)
+                && !current.events.is_empty()
+            {
+                current.events = watch.still(&current.events);
+                current.merged = u32::try_from(current.events.len()).unwrap_or(u32::MAX);
+                gone = current.events.is_empty();
+            }
+            if gone {
+                return;
+            }
             let post = first_post(entry, output);
             let wake = entry.wake_bot.then(|| Wake {
                 text: wake_text(entry, output),
@@ -1039,7 +1060,10 @@ impl Service {
             current.post = post;
             current.wake = wake;
         });
-        if made {
+        if gone {
+            let why = "作る前に、PR が閉じたか、CI が緑に戻った".to_owned();
+            self.end_schedule(id, run, Ended::new(ScheduleOutcome::Nothing, Some(why)));
+        } else if made {
             self.advance_schedule(id);
         }
     }

@@ -7,6 +7,7 @@
 //! - PR は保存してある作業から見る。CI は `gh` で読む（[`BranchCi`]）。どちらも AI は使わない。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
 use deck_api::*;
@@ -15,7 +16,7 @@ use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
 
 use super::file::{Entry, Saved};
-use super::{Service, clip, data_block, left_out};
+use super::{Service, clip, data_block, left_out, shown_message};
 use crate::service::dot_writes::same_repo;
 use crate::service::lock;
 
@@ -95,15 +96,22 @@ pub(super) struct Watch {
 }
 
 impl Watch {
-    /// 今の PR（番号と、開いているか）を見る。初めてなら、開いているものを見たことにする。
-    fn see_prs(watch: &mut Option<Self>, prs: &[(u32, bool)]) {
-        let first = watch.is_none();
-        let watch = watch.get_or_insert_default();
+    /// 今の PR（番号と、開いているか）を見る。`latest` は、リポジトリで知っているいちばん大きい番号（Issue も
+    /// 含む）。初めてなら、そこまでを見たことにする。Deck が見せる PR は Issue ごとに1つなので、今の一覧に
+    /// ない PR も開いているかもしれない。まだ何も読んでいなければ（`latest` が 0）、読めてから決める。
+    fn see_prs(watch: &mut Option<Self>, latest: u32, prs: &[(u32, bool)]) {
+        if watch.is_none() && latest == 0 {
+            return;
+        }
+        let watch = watch.get_or_insert_with(|| Self {
+            seen_to: latest,
+            ..Self::default()
+        });
         for (number, open) in prs {
             let event = Event::PrOpened { number: *number };
             if !open {
                 watch.pending.retain(|had| *had != event);
-            } else if *number > watch.seen_to && watch.seen.insert(*number) && !first {
+            } else if *number > watch.seen_to && watch.seen.insert(*number) {
                 watch.pending.push(event);
             }
         }
@@ -143,8 +151,17 @@ impl Watch {
         self.retry_at = None;
     }
 
+    /// 回が渡すはずの出来事のうち、まだ当てはまるもの。同じワークフローがまた赤くなっていれば、新しい方にする。
+    pub(super) fn still(&self, events: &[Event]) -> Vec<Event> {
+        let still = |had: &&Event| events.iter().any(|event| event.same(had));
+        self.pending.iter().filter(still).cloned().collect()
+    }
+
     /// 失敗した回の出来事を戻し、あとでやり直す。`failures` は続けて失敗した数。
     pub(super) fn failed(&mut self, events: Vec<Event>, failures: u32, now: Timestamp) {
+        if events.is_empty() {
+            return;
+        }
         let mut pending: Vec<Event> = events
             .into_iter()
             .filter(|event| !self.pending.iter().any(|had| had.same(event)))
@@ -164,6 +181,35 @@ impl Watch {
         });
         !self.pending.is_empty() && !waits
     }
+}
+
+/// 見たものとためた出来事を捨て、次に見たものを「見たこと」にする。作り始めた回が失敗しても、捨てた出来事を
+/// 戻さない。
+pub(super) fn start_over(entry: &mut Entry) {
+    entry.watch = None;
+    if let Some(current) = &mut entry.current {
+        current.events.clear();
+    }
+}
+
+/// 確かめのコマンドに渡す環境変数。外の人が書ける文（題やブランチの名前）は渡さない。
+pub(super) fn env(trigger: &ScheduleTrigger, events: &[Event]) -> Vec<(&'static str, OsString)> {
+    let name = match trigger {
+        ScheduleTrigger::PrOpened => "pr_opened",
+        ScheduleTrigger::BranchRed { .. } => "branch_red",
+        _ => return Vec::new(),
+    };
+    let prs: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::PrOpened { number } => Some(number.to_string()),
+            Event::WorkflowRed { .. } => None,
+        })
+        .collect();
+    vec![
+        ("DECK_EVENT", name.into()),
+        ("DECK_EVENT_PRS", prs.join(" ").into()),
+    ]
 }
 
 /// 出来事の予定として使えるか。だめなら理由。時刻の予定はここでは見ない。
@@ -201,21 +247,21 @@ pub(super) fn check(trigger: &ScheduleTrigger, repo: Option<&RepoRef>) -> Result
 fn color_of(
     run: &BranchRun,
     ignore: &[String],
-    jobs: &mut dyn FnMut(u64) -> Result<RunJobs, SourceError>,
+    jobs: &mut dyn FnMut(&BranchRun) -> Result<RunJobs, SourceError>,
 ) -> Result<Option<(bool, Vec<String>)>, SourceError> {
     match run.end {
         RunEnd::Green => Ok(Some((false, Vec::new()))),
         RunEnd::Broken => Ok(Some((true, Vec::new()))),
         RunEnd::Unknown => Ok(None),
         RunEnd::Failed => {
-            let RunJobs { failed, cancelled } = jobs(run.id)?;
+            let RunJobs { failed, unclear } = jobs(run)?;
             let count = failed.len();
             let red: Vec<String> = failed
                 .into_iter()
                 .filter(|name| !ignore.contains(name))
                 .collect();
-            Ok(match (count, red.is_empty(), cancelled) {
-                // 落ちたものは、どれも赤と数えない job。止められた job があれば、緑とも言えない。
+            Ok(match (count, red.is_empty(), unclear) {
+                // 落ちたものは、どれも赤と数えない job。ほかは分からない job があれば、緑とも言えない。
                 (1.., true, true) => None,
                 (1.., true, false) => Some((false, red)),
                 _ => Some((true, red)),
@@ -233,7 +279,7 @@ fn repaint(
     before: &[Color],
     runs: &[BranchRun],
     ignore: &[String],
-    jobs: &mut dyn FnMut(u64) -> Result<RunJobs, SourceError>,
+    jobs: &mut dyn FnMut(&BranchRun) -> Result<RunJobs, SourceError>,
 ) -> (Vec<Color>, Vec<Event>, Option<SourceError>) {
     let mut colors = before.to_vec();
     let (mut reds, mut problem) = (Vec::new(), None);
@@ -357,7 +403,7 @@ fn branch_key(repo: &RepoRef, branch: &str) -> Branch {
 
 /// 最後にブランチの CI を読んだ結果。
 pub(super) struct Read {
-    at: Instant,
+    pub(super) at: Instant,
     problem: Option<String>,
 }
 
@@ -392,12 +438,18 @@ impl Service {
                 let Some(repo) = &entry.repo else {
                     continue;
                 };
-                let prs: Vec<(u32, bool)> = state
-                    .works
-                    .iter()
-                    .filter(|work| {
+                let works = || {
+                    (state.works.iter()).filter(|work| {
                         work.work.project == entry.project && same_repo(&work.work.repo, repo)
                     })
+                };
+                let latest = works()
+                    .map(|work| {
+                        let pr = work.pr.as_ref().map_or(0, |pr| pr.number);
+                        pr.max(work.work.issue.0)
+                    })
+                    .max();
+                let prs: Vec<(u32, bool)> = works()
                     .filter_map(|work| work.pr.as_ref())
                     .filter_map(|pr| match pr.state {
                         PrState::Merged | PrState::Closed => Some((pr.number, false)),
@@ -406,7 +458,7 @@ impl Service {
                             .then_some((pr.number, true)),
                     })
                     .collect();
-                Watch::see_prs(&mut entry.watch, &prs);
+                Watch::see_prs(&mut entry.watch, latest.unwrap_or(0), &prs);
             }
             Ok(())
         });
@@ -462,7 +514,7 @@ impl Service {
     }
 
     /// 前に読んでから間があいたか。まだ色を知らない予定があれば、前に読めたならすぐに読む。
-    fn branch_is_due(&self, key: &Branch, entries: &[&Entry]) -> bool {
+    pub(super) fn branch_is_due(&self, key: &Branch, entries: &[&Entry]) -> bool {
         let state = lock(&self.schedules.state);
         state.branches.get(key).is_none_or(|read| {
             let new = entries.iter().any(|entry| entry.watch.is_none());
@@ -478,12 +530,12 @@ impl Service {
             Err(error) => return Some(error.to_string()),
         };
         let mut read: HashMap<u64, RunJobs> = HashMap::new();
-        let mut jobs = |run: u64| {
-            if let Some(jobs) = read.get(&run) {
+        let mut jobs = |run: &BranchRun| {
+            if let Some(jobs) = read.get(&run.id) {
                 return Ok(jobs.clone());
             }
-            let jobs = ci.jobs(repo, run)?;
-            read.insert(run, jobs.clone());
+            let jobs = ci.jobs(repo, run.id, run.attempt)?;
+            read.insert(run.id, jobs.clone());
             Ok(jobs)
         };
         let mut why = None;
@@ -500,7 +552,7 @@ impl Service {
                 &mut jobs,
             );
             why = why.or(problem.map(|error| error.to_string()));
-            let _ = self.schedules.update(|saved| {
+            let kept = self.schedules.update(|saved| {
                 let stopped = saved.stopped(&entry.project);
                 let now = saved.entry_mut(&entry.id).filter(|now| {
                     // 読んでいる間に、利用者が予定を変えたかもしれない。
@@ -511,6 +563,8 @@ impl Service {
                 }
                 Ok(())
             });
+            // 残せなければ、読めなかったときと同じに間をあける。
+            why = why.or(kept.err().map(|error| error.message));
         }
         why
     }
@@ -534,7 +588,7 @@ impl Service {
         }
         let state = lock(&self.schedules.state);
         let read = state.branches.get(&branch_key(repo, branch))?;
-        let why = read.problem.as_ref()?;
+        let why = shown_message(read.problem.as_ref()?);
         Some(format!(
             "{branch} の CI を読めないので、赤くなっても動かない: {why}"
         ))
@@ -571,7 +625,7 @@ mod tests {
         paint_with(before, runs, &mut |_| {
             Ok(RunJobs {
                 failed: vec!["test".into()],
-                cancelled: false,
+                unclear: false,
             })
         })
     }
@@ -579,7 +633,7 @@ mod tests {
     fn paint_with(
         before: &[Color],
         runs: &[BranchRun],
-        jobs: &mut dyn FnMut(u64) -> Result<RunJobs, SourceError>,
+        jobs: &mut dyn FnMut(&BranchRun) -> Result<RunJobs, SourceError>,
     ) -> (Vec<(u64, bool)>, Vec<u64>) {
         let ignore = ["audit".to_owned(), "coverage".to_owned()];
         let (colors, reds, _) = repaint(before, runs, &ignore, jobs);
@@ -664,10 +718,10 @@ mod tests {
     fn jobs_that_do_not_matter_do_not_make_it_red() {
         let runs = [run(5, RunEnd::Failed)];
         let green = color(4, false);
-        let with = |failed: &[&str], cancelled| {
+        let with = |failed: &[&str], unclear| {
             let jobs = RunJobs {
                 failed: failed.iter().map(|name| (*name).into()).collect(),
-                cancelled,
+                unclear,
             };
             paint_with(&green, &runs, &mut |_| Ok(jobs.clone()))
         };
@@ -678,7 +732,7 @@ mod tests {
         // job の一覧に落ちたものがなくても、実行は落ちている。
         assert_eq!(with(&[], false), (vec![(5, true)], vec![5]));
         // 読めなければ、次に読むときにやり直す。
-        let failed = &mut |_| Err(SourceError::Failed("x".into()));
+        let failed = &mut |_: &BranchRun| Err(SourceError::Failed("x".into()));
         assert_eq!(
             paint_with(&green, &runs, failed),
             (vec![(4, false)], vec![])
@@ -690,8 +744,10 @@ mod tests {
         let mut watch = None;
         let last = SEEN_KEPT as u32 + 10;
         let prs: Vec<_> = (1..=last).map(|number| (number, true)).collect();
-        Watch::see_prs(&mut watch, &prs);
-        Watch::see_prs(&mut watch, &[(1, true), (last, true), (last + 1, true)]);
+        Watch::see_prs(&mut watch, 1, &prs);
+        watch.as_mut().unwrap().pending.clear();
+        let now = [(1, true), (2, true), (last, true), (last + 1, true)];
+        Watch::see_prs(&mut watch, last + 1, &now);
         let watch = watch.unwrap();
         assert_eq!(watch.seen.len(), SEEN_KEPT);
         assert_eq!(watch.pending, [Event::PrOpened { number: last + 1 }]);

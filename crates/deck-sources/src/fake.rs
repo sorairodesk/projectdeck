@@ -155,7 +155,12 @@ impl crate::BranchCi for FakeBranchCi {
         }
     }
 
-    fn jobs(&self, _repo: &RepoRef, run: u64) -> Result<crate::RunJobs, SourceError> {
+    fn jobs(
+        &self,
+        _repo: &RepoRef,
+        run: u64,
+        _attempt: u32,
+    ) -> Result<crate::RunJobs, SourceError> {
         let state = self.0.lock().unwrap();
         let jobs = state.jobs.get(&run).cloned();
         jobs.ok_or_else(|| SourceError::Failed(format!("実行 {run} の job を読めない")))
