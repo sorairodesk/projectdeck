@@ -450,6 +450,10 @@ pub trait AgentRuntime: Send {
     fn take_waiting(&mut self) -> Vec<crate::WaitingMessages> {
         Vec::new()
     }
+    /// 利用者が終わらせたが、プロセスが消えるのを待っている会話を、待たずに終わったものとして出す（次の
+    /// [`AgentRuntime::drain_events`] で出る）。もう持っている会話に数えない。プロセスは止め続ける。サービスを
+    /// 止める直前にだけ使う（次の版が、続きのある会話と取り違えないように）。
+    fn finish_closing(&mut self) {}
     /// 上限に届いて待っているものがあるとき、置き忘れの裏の作業を持つプロセスを1つ止める。止めたら `true`。上限を
     /// 持たない実装は `false`。
     fn stop_leftover(&mut self) -> bool {
