@@ -1,4 +1,4 @@
-# switch.sh・switch-pause.sh・switch-pause-held.sh・switch-side-files.sh が読み込む、偽の deck-service・systemctl と場面の用意。
+# switch.sh・switch-pause.sh・switch-pause-by-hand.sh・switch-pause-held.sh・switch-pause-moved.sh・switch-pause-off.sh・switch-side-files.sh が読み込む、偽の deck-service・systemctl と場面の用意。
 # 本物の deck-service と systemctl は使わず、偽物を渡す。待ち受けはこのPCの中の空いたポートだけ。
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -147,7 +147,7 @@ cat >"$FAKE/bin/deck-store-admin" <<'SH'
 case "$1" in
     backup) mkdir -p "$3"; cp "$2" "$3/deck-copy.sqlite3"; echo "バックアップした: $3/deck-copy.sqlite3" ;;
     restore) cp "$2" "$3" ;;
-    drill) ;;
+    drill) if [ -f "$FAKE/drill-hook" ]; then . "$FAKE/drill-hook"; fi ;;
     *) exit 64 ;;
 esac
 SH
@@ -298,8 +298,28 @@ pause_scene() { # <名前>
     export DECK_AUTO_DRAIN_COOLDOWN_MINUTES=0
     unset DECK_AUTO_PAUSE_TRIES DECK_AUTO_DRAIN_ON_TIMEOUT DECK_AUTO_DRAIN_MINUTES
 }
+next_commit() { # main が進み、next がその commit の版になる
+    git -C "$DECK_AUTO_REMOTE" commit -q --allow-empty -m two
+    printf '{"version": "next", "commit": "%s", "reads_store": 46}\n' "$(git -C "$DECK_AUTO_REMOTE" rev-parse HEAD)" \
+        >"$DECK_HOME/releases/next/release.json"
+}
+waited_since() { # <秒>  待ち始めを、その秒だけ前にする
+    python3 -I - "$DECK_HOME/auto/auto.json" "$1" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+state["busy_since"] -= int(sys.argv[2])
+json.dump(state, open(sys.argv[1], "w"))
+PY
+}
+begins() { # <行> <待つ文>  裏で動かした auto・switch の出力か、偽物の記録に文が出るまで待つ
+    until grep -q "$2" "$FAKE/log" "$work/later"; do
+        kill -0 "$1" 2>/dev/null || fail "「$2」の前に終わった: $(cat "$work/later")"
+        sleep 0.1
+    done
+}
 row() { # <式>  記録の最後の行を見る
     tail -1 "$DECK_HOME/auto/drain.jsonl" | python3 -I -c "import json,sys; r=json.load(sys.stdin); assert $1, r" ||
         fail "記録が違う（$1）"
 }
+field() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))' "$DECK_HOME/auto/auto.json" "$1"; }
 timeouts() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pause_timeouts", 0))' "$DECK_HOME/auto/auto.json"; }

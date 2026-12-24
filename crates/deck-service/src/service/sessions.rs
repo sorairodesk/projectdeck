@@ -696,6 +696,10 @@ impl Service {
         options: StartOptions<'_>,
     ) -> Result<SessionResponse, ApiError> {
         let StartOptions { asked, bot_origin } = options;
+        let by = match asked {
+            AskedBy::User => StartedBy::Manual,
+            AskedBy::Bot(_) => StartedBy::Bot,
+        };
         let primary = targets.first().ok_or_else(|| internal("紐づけ先がない"))?;
         {
             let inner = lock(&self.inner);
@@ -791,12 +795,12 @@ impl Service {
         .unwrap_or_else(|| (self.models.for_role(role).into(), ModelSource::RoleDefault));
         // 企画のアカウント（#646）。使えなければ作業フォルダを用意せずに断る（既定のアカウントには回さない）。
         // 使えない間は予算の判断待ちも出さないよう、予算より先に見る。
-        let account = |model: &str| self.work_account(role, &targets, remote.as_ref(), model);
+        let account = |model: &str| self.work_account(role, &targets, remote.as_ref(), model, by);
         let picked = account(&model)?;
         // 予算の決まり（#223）。新しく始める作業セッションだけを下げるか止める。
         // 止めるときは作業フォルダを用意しない。
         let asked_model = model.clone();
-        let (model, once) = match self.budget_gate(role, &targets, model, source)? {
+        let (model, once) = match self.budget_gate(role, &targets, model, source, by)? {
             super::budget_policy::Gate::Start { model, once } => (model, once),
             super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
         };
@@ -817,10 +821,7 @@ impl Service {
         };
         let mut spec = launch_spec(role, cwd, StartFrom::New, prompt);
         // 起動の記録の `Manual` は、停止しても止めない起動。利用者が画面から始めたものだけ。
-        spec.started_by = match asked {
-            AskedBy::User => StartedBy::Manual,
-            AskedBy::Bot(_) => StartedBy::Bot,
-        };
+        spec.started_by = by;
         spec.permission_mode = self.permission_mode_for(role);
         spec.risk_policy = self.risk_policy_for(role);
         spec.remote = remote;
@@ -903,8 +904,13 @@ impl Service {
             // fork 先は、元のセッションに残ったアカウントで起こす（元の会話の記録はそのアカウントの
             // フォルダにある）。名前が残っていなければ、今の企画のアカウントで起こす（#646）。
             let recorded = self.recorded_account(id)?;
-            spec.claude_account =
-                self.session_account(role, &targets, spec.remote.as_ref(), &recorded)?;
+            spec.claude_account = self.session_account(
+                role,
+                &targets,
+                spec.remote.as_ref(),
+                &recorded,
+                spec.started_by,
+            )?;
             let defaults = harness.as_ref().map(|h| &h.harness);
             let (model, source) = [
                 (own.model.clone(), ModelSource::Request),
@@ -919,10 +925,11 @@ impl Service {
             .find_map(|(model, source)| model.map(|model| (model, source)))
             .unwrap_or_else(|| (self.models.for_role(role).into(), ModelSource::RoleDefault));
             // 予算の決まり（#223）。fork の元から引き継いだモデルは下げずに知らせるだけ。
-            let (model, once) = match self.budget_gate(role, &targets, model, source)? {
-                super::budget_policy::Gate::Start { model, once } => (model, once),
-                super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
-            };
+            let (model, once) =
+                match self.budget_gate(role, &targets, model, source, spec.started_by)? {
+                    super::budget_policy::Gate::Start { model, once } => (model, once),
+                    super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
+                };
             spec.model = Some(model);
             spec.effort = own
                 .effort

@@ -2753,6 +2753,8 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             assert_eq!(args, claude_args(&spec).unwrap());
             assert_eq!(Path::new(&cwd), dir.path().canonicalize().unwrap());
             assert!(env.remove(group::UNIT_ENV).is_some());
+            // カバレッジを測るビルドでは、試験のプログラム自身の環境に、計測の道具がこれを足す。
+            env.remove("__LLVM_PROFILE_RT_INIT_ONCE");
             let env: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             assert_eq!(
                 env,

@@ -10,3 +10,6 @@ data/
 *-wal
 *-shm
 __pycache__/
+
+# カバレッジを測るビルドの出力
+*.profraw

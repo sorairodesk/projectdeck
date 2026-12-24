@@ -283,8 +283,11 @@ where
         let handle = self.handle(session)?;
         let mut stage_since = (ReadinessStage::Initialize, started_at, self.init_timeout);
         loop {
-            let readiness = lock(&handle.machine).readiness();
-            let exited = lock(&handle.machine).exit_code().is_some();
+            // 一度に読む。分けて読むと、断って終わった実行を「準備の前に終わった」と取り違えることがある。
+            let (readiness, exited) = {
+                let machine = lock(&handle.machine);
+                (machine.readiness(), machine.exit_code().is_some())
+            };
             match readiness {
                 Readiness::Ready => return Ok(()),
                 Readiness::Rejected => {
