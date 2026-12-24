@@ -183,7 +183,7 @@ pub(super) fn card_lock(track: &Track, holders: &Holders<'_>) -> Option<LaneLock
 impl Service {
     /// dot が作業を始める前に、区画を決める。`lanes` があれば Track の区画を書き換える。区画がほかの
     /// Track に持たれていれば、持ち主を前の Track にし、`prompt` で自動で始める設定にして、待たせた結果を
-    /// 返す（作業は始めない）。区画が空いていれば `None` を返す。`runtime` のロックを持ったまま呼ぶ。
+    /// 返す（作業は始めない）。区画が空いていれば `None` を返す。bot の停止中は断る。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn claim_lanes(
         &self,
         id: &TrackId,
@@ -191,6 +191,10 @@ impl Service {
         prompt: &str,
     ) -> Result<Option<Value>, ApiError> {
         let mut inner = lock(&self.inner);
+        // 停止も `inner` の内側でフェンスを閉じるので、停止が先なら区画も待ちの設定も書かない（#877）。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let state = inner.store.state()?;
         let mut track = state
             .tracks
@@ -524,5 +528,32 @@ mod tests {
             vec![bound("a", "s1")],
         );
         assert!(holders(&s).is_empty());
+    }
+
+    /// 停止のあとに届いた開始は、区画も待ちの設定も書かずに断る（#877）。
+    #[test]
+    fn a_paused_bot_claims_no_lanes() {
+        let h = super::super::board_sync::tests::harness();
+        let service = &h.service;
+        let mine = track("t1", 1, &[], 0);
+        {
+            let mut inner = lock(&service.inner);
+            let event = DeckEvent::TrackUpdated(mine.clone());
+            service.record(&mut inner, at(0), event).unwrap();
+        }
+        let lanes = ["store".to_string()];
+        let claim = || service.claim_lanes(&mine.id, Some(&lanes), "始める");
+        let saved = || {
+            let tracks = lock(&service.inner).store.state().unwrap().tracks;
+            tracks.into_iter().find(|t| t.id == mine.id).unwrap().lanes
+        };
+        service.bot_test_pause_now();
+        let refused = claim().unwrap_err().message;
+        assert!(refused.starts_with("bot_pause_fenced"), "{refused}");
+        assert!(saved().is_empty());
+        service.bot_drive().unwrap();
+        service.bot_test_command(BotOperation::Resume);
+        assert_eq!(claim().unwrap(), None);
+        assert_eq!(saved(), lanes);
     }
 }
