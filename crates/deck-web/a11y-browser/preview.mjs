@@ -234,8 +234,10 @@ async function main() {
       await page.goto(`${base}/web/#/sessions/${SESSION}/app`);
       const within = page.locator(".app-preview");
       await seesPhotos(within);
+      // 隠していたタブに戻ったら、すぐ読み直す。
       kept.photos = retaken(kept.photos);
-      await page.clock.fastForward(61_000);
+      await page.clock.fastForward(11_000);
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange", { bubbles: true })));
       await seesNew(within);
       // 読み直せなければ、前の写真を残して、そう言う。
       kept.fail = true;
