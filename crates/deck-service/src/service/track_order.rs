@@ -29,6 +29,7 @@ use super::start_gate::{start_order, wait_of_refusal};
 use super::start_log::StartVia;
 use super::start_queue::is_put_off;
 use super::start_round::{Round, waits_auto};
+use super::start_waits::Added;
 use super::todo_notice::attention_held;
 use super::tracks::{kept_open, linked_pr, stored_track};
 use super::{Chosen, Service, held_sessions, invalid, is_ended, lane_lock, lock, merge_queue};
@@ -40,11 +41,13 @@ const MAX_AFTER: usize = 20;
 /// 自動で始める指示の長さの上限（文字）。
 const MAX_PROMPT_CHARS: usize = 4000;
 
-/// 依存の設定を当てた Track を作る。`updated_at` は変えない。
+/// 依存の設定を当てた Track を作る。`updated_at` は変えない。区画がふさがっていて Deck が足した前の Track（`added`）は、
+/// 輪の確かめではたどらない（Deck が足した分で、利用者の順番を断らない。輪になった分は `lane_lock.rs` が外す）。
 pub(super) fn with_after(
     state: &StoredState,
     before: &Track,
     request: &SetTrackAfterRequest,
+    added: &Added,
 ) -> Result<Track, ApiError> {
     if before.archived_at.is_some() {
         return Err(invalid("しまった Track の依存は変えられない"));
@@ -66,7 +69,10 @@ pub(super) fn with_after(
     if after.len() > MAX_AFTER {
         return Err(invalid(format!("前の Track は {MAX_AFTER} 個まで")));
     }
-    if let Some(id) = after.iter().find(|id| reaches(state, id, &before.id)) {
+    if let Some(id) = after
+        .iter()
+        .find(|id| reaches(state, id, &before.id, added))
+    {
         return Err(invalid(format!(
             "Track {id} はこの Track の後にあるので、前に置くと輪になる"
         )));
@@ -95,8 +101,9 @@ pub(super) fn with_after(
     Ok(track)
 }
 
-/// `from` から前の Track を辿って `target` に着くか。保存の値を辿るので、`target` の今の依存も含む。
-pub(super) fn reaches(state: &StoredState, from: &TrackId, target: &TrackId) -> bool {
+/// `from` から前の Track を辿って `target` に着くか。保存の値を辿るので、`target` の今の依存も含む。`skip` にあるつながりは
+/// 辿らない。
+pub(super) fn reaches(state: &StoredState, from: &TrackId, target: &TrackId, skip: &Added) -> bool {
     let mut seen: HashSet<&TrackId> = HashSet::new();
     let mut stack = vec![from];
     while let Some(id) = stack.pop() {
@@ -107,7 +114,9 @@ pub(super) fn reaches(state: &StoredState, from: &TrackId, target: &TrackId) -> 
             continue;
         }
         if let Some(track) = state.tracks.iter().find(|t| &t.id == id) {
-            stack.extend(track.after.iter());
+            let skipped = skip.get(id);
+            let follow = |next: &&TrackId| !skipped.is_some_and(|skipped| skipped.contains(next));
+            stack.extend(track.after.iter().filter(follow));
         }
     }
     false
@@ -129,6 +138,13 @@ fn before_done(before: &Track, track: &Track, works: &[WorkSummary]) -> bool {
         true => lane_lock::frees(before, track),
         false => is_done(before, works) && !kept_open(before),
     }
+}
+
+/// `track` が今待っている前の Track（[`open_after`] のうち、終わっていないもの）。
+pub(super) fn waited_tracks<'a>(track: &Track, state: &'a StoredState) -> Vec<&'a Track> {
+    let open = open_after(track, state).into_iter();
+    open.filter(|before| !before_done(before, track, &state.works))
+        .collect()
 }
 
 /// 前の Track のうち、しまっていないもの（指定した順）。見つからない Track と、待たなくてよい区画の予約
@@ -186,10 +202,7 @@ fn not_yet(
     if issue_of(track).is_some() && !approved && !adopted(track, state) {
         return Some(StartWait::NotAdopted);
     }
-    let open: Vec<&Track> = open_after(track, state)
-        .into_iter()
-        .filter(|before| !before_done(before, track, &state.works))
-        .collect();
+    let open = waited_tracks(track, state);
     let same_lane = |before: &&Track| before.lanes.iter().any(|lane| track.lanes.contains(lane));
     if !open.iter().all(same_lane) {
         return Some(StartWait::Before);
@@ -198,8 +211,12 @@ fn not_yet(
     lane.then_some(StartWait::Lane)
 }
 
-/// 自動の開始を待つ Track と、まだ始める番でないわけ（[`not_yet`]）。始める順に並べる。前の Track も区画もない
-/// ものは、自動では始めない。同じ区画を待つものが2つ以上あれば、どれも返す（先に始まったものが区画を取り、残りは待つ）。
+/// 自動の開始を待つ `track` の、前の Track と区画が片付いて、始める番が来ているか。採用は見ない。
+pub(super) fn turn_has_come(track: &Track, state: &StoredState) -> bool {
+    pending_auto(track) && not_yet(track, state, &lane_lock::holders(state), true).is_none()
+}
+
+/// 自動の開始を待つ Track と、まだ始める番でないわけ（[`not_yet`]）。始める順に並べる。同じ区画を待つものが2つ以上あれば、どれも返す（先に始まったものが区画を取り、残りは待つ）。
 pub(super) fn pending_starts<'a>(
     state: &'a StoredState,
     approved: &dyn Fn(&Track) -> bool,
@@ -980,6 +997,14 @@ mod tests {
         r
     }
 
+    fn with_after_plain(
+        state: &StoredState,
+        before: &Track,
+        request: &SetTrackAfterRequest,
+    ) -> Result<Track, ApiError> {
+        with_after(state, before, request, &Added::new())
+    }
+
     fn badge_of(t: &Track, s: &StoredState) -> Option<String> {
         let order = card_order(t, s, &lane_lock::holders(s))?;
         order.badge.map(|b| b.label)
@@ -1014,7 +1039,7 @@ mod tests {
         let mut r = refactor("r", 1);
         r.column = Column::Idea;
         let s = state(vec![r.clone(), b.clone()], works());
-        assert!(lane_lock::holders(&s).is_empty());
+        assert!(lane_lock::holders(&s).first(&b.project, "api").is_none());
         assert_eq!(ids(&s), ["b"]);
         r.column = Column::Todo;
         let s = state(vec![r.clone(), b.clone()], works());
@@ -1029,9 +1054,10 @@ mod tests {
         assert_eq!(ids(&state(vec![bare, b], works())), ["b", "n"]);
     }
 
-    /// 前の Track にしたリファクタが Idea に戻ると、待たずに始める。採用している間は待つ（#845）。
+    /// 前の Track に置いたリファクタは、Idea にあっても待つ。利用者が置いた順番だから（Deck が足した分は、`lane_lock.rs` が
+    /// `after` から外す。#1668）。
     #[test]
-    fn a_refactor_moved_back_to_idea_is_no_longer_waited_for() {
+    fn a_refactor_placed_before_a_track_is_waited_for_even_in_idea() {
         let mut r = refactor("r", 1);
         let mut b = track("b", 2, None);
         b.lanes = vec!["api".into()];
@@ -1042,13 +1068,13 @@ mod tests {
 
         r.column = Column::Idea;
         let s = state(vec![r.clone(), b.clone()], works());
-        assert_eq!(ids(&s), ["b"]);
-        // 終わっていない Track を、終わったと出したり、作業に伝えたりしない。
-        let order = card_order(&b, &s, &lane_lock::holders(&s));
-        assert!(order.is_none_or(|o| o.after.is_empty()));
-        let issue = GitHubItem::new(repo(), IssueNumber(2));
-        let text = start_prompt(&b, &s, &issue, None);
-        assert!(!text.contains("Track r"), "{text}");
+        assert!(ids(&s).is_empty());
+        let label = badge_of(&b, &s).unwrap();
+        assert!(label.starts_with("待ち：「Track r」"), "{label}");
+        // 順番に置いていなければ、Idea のリファクタは区画を取らないので、始める。
+        let mut free = b.clone();
+        free.after = vec![];
+        assert_eq!(ids(&state(vec![r.clone(), free], works())), ["b"]);
 
         // 作業中か Preview のものは、Deck が始めていなくても、外で進めているので待つ。
         for (column, auto) in [
@@ -1063,10 +1089,10 @@ mod tests {
             let label = badge_of(&b, &s).unwrap();
             assert!(label.starts_with("待ち：「Track r」"), "{label}");
         }
-        // 自動の開始を外したリファクタも、始まらないので待たない。
+        // 自動の開始を外したリファクタも同じ。
         r.column = Column::Todo;
         r.auto_start = None;
-        assert_eq!(ids(&state(vec![r.clone(), b.clone()], works())), ["b"]);
+        assert!(ids(&state(vec![r.clone(), b.clone()], works())).is_empty());
         // もう始めたリファクタは、Idea に戻っても Done に入るまで待つ。
         r.column = Column::Idea;
         r.auto_start = begun();
@@ -1183,20 +1209,20 @@ mod tests {
         archived.archived_at = Some(at());
         let s = state(vec![a.clone(), b.clone(), archived], vec![]);
 
-        assert!(with_after(&s, &a, &request(&["a"], false)).is_err());
+        assert!(with_after_plain(&s, &a, &request(&["a"], false)).is_err());
         // b は a の後なので、a を b の後に置くと輪になる。
-        let cycle = with_after(&s, &a, &request(&["b"], false)).unwrap_err();
+        let cycle = with_after_plain(&s, &a, &request(&["b"], false)).unwrap_err();
         assert!(cycle.message.contains("輪"), "{}", cycle.message);
-        assert!(with_after(&s, &a, &request(&["x"], false)).is_err());
+        assert!(with_after_plain(&s, &a, &request(&["x"], false)).is_err());
         assert_eq!(
-            with_after(&s, &a, &request(&["nope"], false))
+            with_after_plain(&s, &a, &request(&["nope"], false))
                 .unwrap_err()
                 .kind,
             ApiErrorKind::NotFound
         );
-        assert!(with_after(&s, &a, &request(&[], true)).is_err());
+        assert!(with_after_plain(&s, &a, &request(&[], true)).is_err());
 
-        let set = with_after(&s, &b, &request(&["a", "a"], true)).unwrap();
+        let set = with_after_plain(&s, &b, &request(&["a", "a"], true)).unwrap();
         assert_eq!(set.after, vec![a.id.clone()]);
         assert_eq!(
             set.auto_start,
@@ -1223,7 +1249,7 @@ mod tests {
         let s = state(vec![a, b.clone()], vec![]);
         let mut again = request(&["a"], true);
         again.prompt = Some("  続きを実装する  ".into());
-        let set = with_after(&s, &b, &again).unwrap();
+        let set = with_after_plain(&s, &b, &again).unwrap();
         let auto = set.auto_start.unwrap();
         assert_eq!(auto.started, None);
         assert_eq!(auto.prompt.as_deref(), Some("続きを実装する"));

@@ -868,7 +868,7 @@ impl Service {
                     let state = lock(&self.inner).store.state()?;
                     self.yield_move(runtime, &state, track);
                 }
-                self.end_waiting(runtime, track, work, &done, allowed)?;
+                self.end_waiting(runtime, track, work, &done, allowed, true)?;
                 Ok(done)
             }
             Err(error) => {
@@ -920,7 +920,14 @@ impl Service {
         {
             eprintln!("deck-service: {from} の続きは、もう {to} で始まっている");
             let done = json!({ "session": to });
-            return self.end_waiting(runtime, id, work, &done, waiting.allowed);
+            return self.end_waiting(
+                runtime,
+                id,
+                work,
+                &done,
+                waiting.allowed,
+                waiting.asked_again,
+            );
         }
         // 前からある会話が Track につながった。続きを進めているとは限らないので、頼んだ dot に知らせる。
         if from.is_some() && begun(&state, &waiting).is_some() {
@@ -1009,7 +1016,14 @@ impl Service {
                 if let Some(from) = unsent {
                     self.drop_limit_unsent(from);
                 }
-                self.end_waiting(runtime, id, work, &done, waiting.allowed)?;
+                self.end_waiting(
+                    runtime,
+                    id,
+                    work,
+                    &done,
+                    waiting.allowed,
+                    pure_move.is_none(),
+                )?;
                 if done["status"] == "waiting" {
                     // 区画の待ちに移った。待ち方と、引き継がないもの（モデルなど）を dot に伝える。
                     if let Some((dot, message)) = dot.zip(done["message"].as_str()) {
@@ -1154,7 +1168,7 @@ impl Service {
     }
 
     /// 始まったか、区画の待ちに移った（`done` に会話がない）ので待ちを消し、枠切れで止まった会話の続きなら、前の会話を
-    /// 片付ける。待たずに始まったものも、記録に残す。
+    /// 片付ける。待たずに始まったものも、記録に残す。`asked` は、bot の頼みか（止まった会話の続きだけなら `false`）。
     fn end_waiting(
         &self,
         runtime: &mut dyn AgentRuntime,
@@ -1162,6 +1176,7 @@ impl Service {
         work: &WorkRef,
         done: &Value,
         allowed: Option<AllowedBy>,
+        asked: bool,
     ) -> Result<(), StoreError> {
         let to = done["session"].as_str().map(|id| SessionId(id.to_owned()));
         let now = self.clock.now();
@@ -1179,13 +1194,18 @@ impl Service {
             let via = if moved { StartVia::Move } else { StartVia::Bot };
             match &to {
                 Some(session) => {
-                    // 始める番の来ていた自動の開始は、この頼みで済んだ。残すと、次の見回りで古い指示も届く。止まった会話の
-                    // 続きは頼みではないので、自動の開始の指示はそのあとに送る。
-                    let goes_on = |w: &Waiting| w.moved_from.is_some() && !w.asked_again;
-                    let asked = !waited.as_ref().is_some_and(goes_on);
-                    let due =
-                        |(t, why): &(&Track, Option<StartWait>)| t.id == track.id && why.is_none();
-                    if asked && self.pending_starts(&state).iter().any(due) {
+                    // 始める番の来ていた自動の開始は、この頼みで済んだ。残すと、次の見回りで古い指示も届く。採用だけを
+                    // 待っていたものも、利用者が許可したこの頼みで済む。止まった会話の続きは頼みではないので、自動の開始の
+                    // 指示はそのあとに送る。利用者が付けた自動の開始は、つないだ最初の
+                    // Issue の作業なので、別の Issue の頼みでは済まない（区画待ちで Deck が付けたものは、頼まれた Issue のもの）。
+                    let prompt = track.auto_start.as_ref().and_then(|a| a.prompt.as_deref());
+                    let users = |first: &WorkRef| {
+                        let by = lock(&self.start_waits).marked(&track.id, first, prompt);
+                        by == Some(MarkedBy::UserSet)
+                    };
+                    let first = track_order::work_of(track, &state);
+                    let same = first.is_none_or(|first| &first == work || !users(&first));
+                    if asked && same && track_order::turn_has_come(track, &state) {
                         let outcome = AutoStarted {
                             at: now,
                             session: Some(session.clone()),

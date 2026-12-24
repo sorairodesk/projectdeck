@@ -64,11 +64,9 @@ enum Turn {
     Queued(TrackId),
 }
 
-/// 自動の開始を待っているか（始める候補か）。前の Track も区画もなくなったものは、自動では始めない。
+/// 自動の開始を待っているか（始める候補か）。待っていた前の Track も区画もなくなっていれば、待つものがないので始める。
 pub(super) fn waits_auto(track: &Track) -> bool {
-    track_order::pending_auto(track)
-        && !lane_lock::released(track)
-        && !(track.after.is_empty() && track.lanes.is_empty())
+    track_order::pending_auto(track) && !lane_lock::released(track)
 }
 
 /// Track ごとに1つのわけに絞る。順番待ちと自動の開始の両方で待っていれば、始める番なのに待っているほうを先に、あとは
@@ -113,6 +111,7 @@ impl Service {
         if lock(&self.start_queue).has_moves() {
             self.pump_locked(runtime);
         }
+        self.drop_stale_lane_waits()?;
         let mut round = Round::default();
         let state = self.round_state(&mut round)?;
         let mut turns = Vec::new();
@@ -279,6 +278,7 @@ impl Service {
 
     /// `track` を始めた。待っていれば、わけごとの待った時間と一緒に記録する。
     pub(super) fn note_started(&self, track: &Track, via: StartVia, session: &SessionId) {
+        self.settle_lane_waits();
         let waited = lock(&self.start_waits).finish(&track.id, self.clock.now());
         let what = StartEvent::Started {
             via: Some(via),
@@ -303,6 +303,13 @@ impl Service {
         if let Some((project, waited)) = ended {
             let reason = Some(reason);
             self.log_start(&project, track, StartEvent::Dropped { reason, waited });
+        }
+    }
+
+    /// 作業が始まったので、待たなくてよくなった区画の待ちを外す。外せなくても、次の見回りで外す。
+    pub(super) fn settle_lane_waits(&self) {
+        if let Err(error) = self.drop_stale_lane_waits() {
+            eprintln!("deck-service: 区画を待つ前の Track を外せない: {error}");
         }
     }
 

@@ -1147,6 +1147,7 @@ impl Service {
         *lock(&service.bot.host) = deps.host;
         service.bot_open()?;
         lock(&service.runtime).set_start_permit(service.bot.gate.clone());
+        service.settle_old_lane_waits()?;
         service.forget_owned_processes()?;
         service.open_bot_outbox()?;
         service.open_coordinators()?;

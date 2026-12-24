@@ -661,6 +661,7 @@ impl Service {
                 },
             )?;
             self.user_started(runtime.as_ref(), &response.session);
+            self.settle_lane_waits();
             Ok((response, Vec::new()))
         })?;
         Ok(response)
