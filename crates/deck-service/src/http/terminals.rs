@@ -262,8 +262,15 @@ async fn serve_io(mut socket: WebSocket, open: Arc<OpenTerminal>, caller: Caller
         return;
     };
     let notices = open.notices();
-    let (replay, view, connection) = open.attach(caller, after, max_bytes);
     let (mut tx, mut rx) = futures_util::StreamExt::split(socket);
+    let (replay, view, connection) = match open.attach(caller, after, max_bytes) {
+        Ok(attached) => attached,
+        Err(reason) => {
+            let closed = TerminalServerMessage::Closed { reason, code: None };
+            let _ = timeout(GOODBYE, say(&mut tx, &closed)).await;
+            return goodbye(tx, rx).await;
+        }
+    };
     {
         let (typed, mut waiting) = mpsc::unbounded_channel::<Bytes>();
         let (acked, acks) = watch::channel(0);
@@ -295,10 +302,19 @@ async fn serve_io(mut socket: WebSocket, open: Arc<OpenTerminal>, caller: Caller
                     let _ = timeout(GOODBYE, &mut sending).await;
                     break;
                 }
+                () = open.gone() => {
+                    let _ = timeout(GOODBYE, &mut sending).await;
+                    break;
+                }
             }
         }
     }
     drop(connection);
+    goodbye(tx, rx).await;
+}
+
+/// 切ることを伝え、相手が切るのを少しだけ待つ。
+async fn goodbye(mut tx: Sink, mut rx: SplitStream<WebSocket>) {
     let _ = timeout(GOODBYE, async {
         if tx.send(Message::Close(None)).await.is_ok() {
             while let Some(Ok(_)) = rx.next().await {}

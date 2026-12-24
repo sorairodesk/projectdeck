@@ -223,13 +223,21 @@ impl Open {
         }
     }
 
-    /// 画面をつなぐ。前の画面は `Taken` を受け取る。
+    /// 画面をつなぐ。前の画面は `Taken` を受け取る。もう閉じる所なら、溜めた出力も渡さずに、わけを返す。
     pub(crate) fn attach(
         self: &Arc<Self>,
         caller: Caller,
         after: Option<u64>,
         max_bytes: Option<u32>,
-    ) -> (Replay, View, Connection) {
+    ) -> Result<(Replay, View, Connection), TerminalCloseReason> {
+        // 探してから、ここへ来るまでに変わっていることがある。
+        self.keep_allowed();
+        if let Some((reason, _)) = self.asked.get() {
+            return Err(shown(*reason));
+        }
+        if *self.gone.borrow() {
+            return Err(TerminalCloseReason::Shell);
+        }
         let max = max_bytes.map_or(CAPACITY, |max| max as usize);
         let (replay, view, turn) = {
             // 番号の順と、端末が見ている「今の画面」の順をそろえるため、同じ鍵の中でつなぐ。
@@ -247,7 +255,7 @@ impl Open {
             turn,
             caller,
         };
-        (replay, view, connection)
+        Ok((replay, view, connection))
     }
 
     /// 全画面のプログラムに描き直させる。流し直しが途中から始まったときに使う。

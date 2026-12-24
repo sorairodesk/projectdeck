@@ -101,7 +101,7 @@ async fn a_connected_terminal_is_told_before_it_is_closed_for_idling() {
     let deck = Deck::new();
     let open = deck.open(&person());
     let mut notices = open.notices();
-    let (_, _, connection) = open.attach(person(), None, None);
+    let (_, _, connection) = open.attach(person(), None, None).unwrap();
     let connected = Instant::now();
     open.tick(connected + IDLE - NOTICE - Duration::from_secs(5));
     assert!(!notices.has_changed().unwrap());
@@ -122,8 +122,8 @@ async fn a_connected_terminal_is_told_before_it_is_closed_for_idling() {
 async fn a_terminal_nobody_comes_back_to_is_closed() {
     let deck = Deck::new();
     let open = deck.open(&person());
-    let (_, first_view, first) = open.attach(person(), None, None);
-    let (_, _view, second) = open.attach(person(), None, None);
+    let (_, first_view, first) = open.attach(person(), None, None).unwrap();
+    let (_, _view, second) = open.attach(person(), None, None).unwrap();
     // 取られた画面が切れても、つながったまま。
     drop((first_view, first));
     assert!(open.summary().connected);
@@ -149,11 +149,14 @@ async fn the_switch_is_read_again_every_time() {
         std::fs::write(&ready, text).unwrap();
         std::fs::rename(ready, deck.data.path().join(TERMINAL_SETTINGS_FILE)).unwrap();
     };
-    let (_, _, my_connection) = mine.attach(person(), None, None);
-    let (_, _, their_connection) = theirs.attach(token(), None, None);
+    let (_, _, my_connection) = mine.attach(person(), None, None).unwrap();
+    let (_, _, their_connection) = theirs.attach(token(), None, None).unwrap();
     write(r#"{"version":1,"enabled":true,"agents":false}"#);
     assert!(their_connection.type_in(b"touch typed\n").await.is_err());
     assert_eq!(gone(&theirs).await, TerminalCloseReason::SwitchedOff);
+    // 閉じたあとには、つなげない。溜めた出力も渡さない。
+    let late = theirs.attach(token(), None, None).err();
+    assert_eq!(late, Some(TerminalCloseReason::SwitchedOff));
     assert!(my_connection.type_in(b"\n").await.is_ok());
     // 壊れたファイルは、切れているのと同じ。見張りが閉じる。
     write("{");
@@ -169,10 +172,10 @@ async fn the_switch_is_read_again_every_time() {
 async fn only_the_newest_screen_can_type() {
     let deck = Deck::new();
     let open = deck.open(&person());
-    let (_, _, older) = open.attach(person(), None, None);
+    let (_, _, older) = open.attach(person(), None, None).unwrap();
     let untaken = tokio::time::timeout(Duration::from_millis(50), older.taken()).await;
     assert!(untaken.is_err());
-    let (_, _, newer) = open.attach(person(), None, None);
+    let (_, _, newer) = open.attach(person(), None, None).unwrap();
     tokio::time::timeout(LONG, older.taken()).await.unwrap();
     assert!(older.type_in(b"touch older\n").await.is_err());
     older.resize(10, 10);

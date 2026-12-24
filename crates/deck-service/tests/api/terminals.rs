@@ -306,6 +306,10 @@ impl Screen {
         let (socket, _) = connect_async(socket_request(addr, id, by, origins))
             .await
             .unwrap();
+        Self::over(socket)
+    }
+
+    fn over(socket: Socket) -> Self {
         Self {
             socket,
             seen: Vec::new(),
@@ -883,34 +887,76 @@ async fn a_cut_replay_makes_full_screen_programs_draw_again() {
     screen.until("drawn 24 80").await;
 }
 
-/// 出力を受け取らずに詰まっている画面も、取られたら打てなくなり、切れる。
+/// 出力を受け取らずに返事だけをして、サービスを送る途中で止める。
+async fn stuck_screen(addr: SocketAddr, id: &str) -> Screen {
+    // 受け取る口を小さくして、早く詰まらせる。
+    let tcp = tokio::net::TcpSocket::new_v4().unwrap();
+    tcp.set_recv_buffer_size(4096).unwrap();
+    let tcp = MaybeTlsStream::Plain(tcp.connect(addr).await.unwrap());
+    let origin = format!("http://{addr}");
+    let request = socket_request(addr, id, By::Cookie, &[&origin]);
+    let (socket, _) = tokio_tungstenite::client_async(request, tcp).await.unwrap();
+    let mut stuck = Screen::over(socket);
+    stuck
+        .tell(&TerminalClientMessage::Attach {
+            after: None,
+            max_bytes: None,
+        })
+        .await;
+    stuck.no_history().await;
+    stuck.type_in("yes\n").await;
+    // 実際に送られた量より先の位置は、返事として数えられない。どこまで送られたかはこちらから見えないので、
+    // 少しずつ進めるのをくり返す。
+    for _ in 0..10 {
+        for step in 1..=60 {
+            let position = stuck.position + step * 100_000;
+            stuck.tell(&TerminalClientMessage::Ack { position }).await;
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    }
+    stuck
+}
+
+/// `stuck` が返事を続けている間に、切れたと記録される。
+async fn is_cut(deck: &Deck, stuck: &mut Screen) {
+    let started = std::time::Instant::now();
+    while !deck.log().contains(r#""event":"disconnected""#) {
+        assert!(started.elapsed() < LONG, "詰まった画面が切れない");
+        let resize = TerminalClientMessage::Resize { cols: 80, rows: 24 };
+        let text = serde_json::to_string(&resize).unwrap();
+        let _ = stuck.socket.send(Message::Text(text.into())).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// 詰まっている画面も、取られたら打てなくなり、切れる。
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stuck_screen_loses_the_terminal_too() {
     let deck = deck().await;
     let addr = deck.listen().await;
     let id = deck.opened(By::Cookie).await.id;
-    let mut stuck = Screen::fresh(addr, &id, By::Cookie).await;
-    stuck.type_in("yes\n").await;
-    // 受け取らずに返事だけをして、サービスを送る途中で止める。
-    for step in 1..=200 {
-        let position = stuck.position + step * 100_000;
-        stuck.tell(&TerminalClientMessage::Ack { position }).await;
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let mut stuck = stuck_screen(addr, &id).await;
     let mut screen = Screen::attach(addr, &id, By::Cookie, None, Some(0)).await;
     screen.until_replayed().await;
     screen.type_in("\u{3}").await;
     stuck.type_in("\ntouch stuck\n").await;
     screen.type_in("\necho no''w\n").await;
     screen.until("now").await;
-    let count = |log: String| log.matches(r#""event":"disconnected""#).count();
-    let started = std::time::Instant::now();
-    while count(deck.log()) < 1 {
-        assert!(started.elapsed() < LONG, "前の画面が切れない");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    is_cut(&deck, &mut stuck).await;
     assert!(!deck.worktree.path().join("stuck").exists());
     assert!(deck.list(By::Cookie).await.terminals[0].connected);
+}
+
+/// 詰まっている画面のつながりは、端末が閉じたら残らない。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stuck_screen_is_cut_when_the_terminal_closes() {
+    let deck = deck().await;
+    let addr = deck.listen().await;
+    let id = deck.opened(By::Cookie).await.id;
+    let mut stuck = stuck_screen(addr, &id).await;
+    let closed = deck.close(By::Cookie, &id).await;
+    assert_eq!(closed.0, StatusCode::NO_CONTENT);
+    is_cut(&deck, &mut stuck).await;
 }
 
 /// 決まりに合わない相手は切る。
@@ -1047,12 +1093,7 @@ async fn it_works_behind_the_entry_without_compression() {
     for name in ["sec-websocket-extensions", "content-encoding"] {
         assert!(!response.headers().contains_key(name), "{name}");
     }
-    let mut screen = Screen {
-        socket,
-        seen: Vec::new(),
-        position: 0,
-        said: Vec::new(),
-    };
+    let mut screen = Screen::over(socket);
     screen
         .tell(&TerminalClientMessage::Attach {
             after: None,
