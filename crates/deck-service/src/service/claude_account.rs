@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::AccountSlot;
 
 use self::limits::{AccountLimits, LimitPhase, blocking, first_usable};
+use super::bot_control::fenced;
 use super::{
     MAX_PAGE, Service, api_error, attention_timeout, check_target, conflict, invalid, lock,
     project_of,
@@ -677,6 +678,7 @@ impl Service {
         }
         let skipped = skipped.join("、");
         let Some((slot, account)) = found else {
+            self.refuse_if_paused(by)?;
             let head = back.map_or_else(
                 || REFUSAL_HEAD.to_owned(),
                 |back| format!("{LIMIT_HEAD}{back}）："),
@@ -900,6 +902,7 @@ impl Service {
                         project.0
                     );
                 }
+                self.refuse_if_paused(by)?;
                 Err(conflict(format!(
                     "{REFUSAL_HEAD}企画 {} のアカウント {} を{}で使えない（{}）。判断待ちを見て直す",
                     project.0,
@@ -909,6 +912,12 @@ impl Service {
                 )))
             }
         }
+    }
+
+    /// bot が起こそうとしている間に bot が停止したら、判断待ちを出していないので、アカウントの断りでなく停止の断り
+    /// にする（受ける側が、並びを残して再開を待つ）。
+    fn refuse_if_paused(&self, by: StartedBy) -> Result<(), ApiError> {
+        self.may_ask_for(by).then_some(()).ok_or_else(fenced)
     }
 
     /// アカウント `name` を `host` で解いて、使えるかを確かめる。
@@ -1256,35 +1265,42 @@ mod tests {
     use super::super::board_sync::tests::harness;
     use super::*;
 
-    /// 起こそうとしている間に bot が停止したら、bot の分は判断待ちを開かない。利用者の分は開く（#877）。
+    /// どのフォルダもない。
+    struct NoFolder;
+
+    impl LoginCheck for NoFolder {
+        fn check(&self, _: Option<&RemoteHost>, _: &ClaudeAccount) -> LoginState {
+            LoginState::NoFolder
+        }
+    }
+
+    /// 起こそうとしている間に bot が停止したら、bot の分は判断待ちを開かず、停止の断りにする。利用者の分は開く
+    /// （#877）。
     #[test]
     fn a_paused_bot_opens_no_account_ask_but_the_user_still_does() {
-        let h = harness();
-        let service = &h.service;
-        let host = service.devices.service_host().clone();
-        let refusal = Refusal {
-            account: "a".into(),
-            check: check_key(&host, ""),
-            host,
-            refused: Refused {
-                reason: "ない".into(),
-                how: CHOOSE_HOW.into(),
-                brief: "ない",
-            },
-            in_order: false,
-        };
-        let project = ProjectId("deck".into());
-        let asks = |by| {
-            service.ask_account(&project, &refusal, by).unwrap();
-            lock(&service.inner)
-                .store
-                .state()
-                .unwrap()
-                .open_attention
-                .len()
-        };
-        service.bot_test_pause_now();
-        assert_eq!(asks(StartedBy::Bot), 0);
-        assert_eq!(asks(StartedBy::Manual), 1);
+        for text in [
+            r#"{"accounts":{"lab":{"config_dir":"/lab"}},"projects":{"deck":"lab"}}"#,
+            r#"{"accounts":{"lab":{"config_dir":"/lab"}},"order":["lab"]}"#,
+        ] {
+            let h = harness();
+            let service = &h.service;
+            let accounts = crate::ClaudeAccounts::read(text, &[], &["deck"]).unwrap();
+            service
+                .set_claude_accounts(accounts, Arc::new(NoFolder), None)
+                .unwrap();
+            let targets = [BindingTarget::Project(ProjectId("deck".into()))];
+            let start = |by| {
+                let refused = service.work_account(SessionRole::Work, &targets, None, "opus", by);
+                let open = lock(&service.inner).store.state().unwrap().open_attention;
+                (refused.unwrap_err().message, open.len())
+            };
+            service.bot_test_pause_now();
+            let (message, open) = start(StartedBy::Bot);
+            assert!(message.starts_with("bot_pause_fenced"), "{message}");
+            assert_eq!(open, 0);
+            let (message, open) = start(StartedBy::Manual);
+            assert!(is_account_refusal(&message), "{message}");
+            assert_eq!(open, 1);
+        }
     }
 }
