@@ -120,6 +120,7 @@ pub use icon_suggest::{IconSuggest, RepoAbout};
 pub use merge_queue::{
     Deployer, MergeQueue, QueueRepo, RunningRelease, SecondReview, SystemDeployer,
 };
+pub use project_registry::{ProjectRegistry, RepoRules};
 mod harness;
 pub use harness::apply_work_harness;
 pub use work_autonomy::{WORK_AUTONOMY_FILE, WorkAutonomySettings, load_work_autonomy};
@@ -146,6 +147,7 @@ mod pressure_access;
 mod pressure_policy;
 mod preview;
 mod preview_source;
+mod project_registry;
 mod projects;
 mod reports;
 mod restart_permission;
@@ -382,6 +384,8 @@ pub struct Service {
     icons: IconStore,
     /// アイコンの提案（`icon_suggest.rs`、#169）。設定しなければ、提案は断る。
     icon_suggest: std::sync::OnceLock<icon_suggest::IconSuggest>,
+    /// 画面から足した企画（`project_registry.rs`、#419）。設定しなければ、足すのは断る。
+    project_registry: std::sync::OnceLock<project_registry::ProjectRegistry>,
     /// 企画の GitHub Projects。dot の `gh` のアカウントを決めるのにも使う。
     pub(crate) boards: HashMap<ProjectId, BoardRef>,
     live: broadcast::Sender<Arc<EventEnvelope>>,
@@ -1017,6 +1021,7 @@ impl Service {
             tailscale_identity: std::sync::OnceLock::new(),
             icons: deps.icons,
             icon_suggest: std::sync::OnceLock::new(),
+            project_registry: std::sync::OnceLock::new(),
             boards: deps.boards,
             live: broadcast::channel(LIVE_BUFFER).0,
             rev: AtomicI64::new(rev.0),
