@@ -67,6 +67,7 @@ pub(crate) const LIMIT_RESUME_DOT_TEXT: &str = "［Deck からの自動の知ら
 済んでいることは、やり直さないでください。";
 
 const WHY_EXPIRED: &str = "止まってから24時間を過ぎたので、自動では続けません";
+const WHY_TOO_FAR: &str = "枠が戻るのが、止まってから24時間より先になるので、自動では続けません";
 const WHY_OFF: &str = "枠が戻ったあとに自動で続ける設定が切なので、続けません";
 const WHY_ENDED: &str = "会話が終わっているので、続けられません";
 const WHY_STUCK: &str = "この会話のプロセスは、前の書き込みが届いたか分からないので、続きを送れません。閉じてから、\
@@ -309,6 +310,12 @@ fn adopted(tracks: &[&Track]) -> bool {
     !tracks.is_empty() && tracks.iter().all(|t| merge_queue::adopted_column(t.column))
 }
 
+/// 会話が進んだとみなす発言か。裏のサブエージェントの発言と、CLI が返事として出す枠切れの文は数えない。
+fn moves_on(message: &ConversationMessage) -> bool {
+    message.parent_tool_use_id.is_none()
+        && !(message.role == MessageRole::Assistant && is_limit_text(&message.text()))
+}
+
 impl Service {
     /// ターンが終わった。`stopped` は、利用枠切れで失敗したか。`note_limit_stops` が、次のアカウントへ回すかを決めた
     /// あとに呼ぶ。
@@ -364,14 +371,16 @@ impl Service {
         // 発言がまだなければ0（記録に番号のない `None` と分ける）。
         let seq = Some(self.last_seq(id)?.unwrap_or(0));
         let resumes = lock(&self.limit_resumes);
-        // 頼んだ続きが、進まないまま、また止まった。
-        let again = resumes.get(id).filter(|stop| stop.asked.is_some());
+        // 記録が残っていれば、だれも進めないまま、また止まった。頼んだ続きか、裏の作業のあとに CLI が始めたターン。
+        let again = resumes.get(id);
         let mut stop = Stop {
             session: id.clone(),
             tracks: tracks.iter().map(|t| t.id.clone()).collect(),
             since: again.map_or(now, |stop| stop.since),
             again: again.map(|_| now),
-            tries: again.map_or(0, |stop| stop.tries + u32::from(known)),
+            tries: again.map_or(0, |stop| {
+                stop.tries + u32::from(known && stop.asked.is_some())
+            }),
             seq,
             left: None,
             asked: None,
@@ -379,7 +388,10 @@ impl Service {
             dot,
         };
         // 続けないと分かっているものは、今までどおり失敗として知らせる。
-        stop.left = if stop.tries >= MAX_TRIES {
+        stop.left = if let Some(left) = again.and_then(|stop| stop.left) {
+            // もう知らせて、bot に任せた。
+            Some(left)
+        } else if stop.tries >= MAX_TRIES {
             Some(LimitStopState::GaveUp)
         } else if stop.expires(phase, now) {
             Some(LimitStopState::Expired)
@@ -401,6 +413,27 @@ impl Service {
         Ok(latest.into_values().next().map(|(seq, _)| seq))
     }
 
+    /// 会話の `seq` 番よりあとに、だれかが進めた発言があるか。
+    fn moved_on_after(&self, id: &SessionId, seq: u32) -> Result<bool, ApiError> {
+        let mut after = seq;
+        loop {
+            let query = MessagePageQuery {
+                before: None,
+                after: Some(after),
+                limit: 200,
+                detail: Detail::Summary,
+            };
+            let page = lock(&self.inner).store.messages(id, &query)?;
+            if page.messages.iter().any(moves_on) {
+                return Ok(true);
+            }
+            match page.messages.last() {
+                Some(last) if page.has_more => after = last.seq,
+                _ => return Ok(false),
+            }
+        }
+    }
+
     /// `session` で動いている bot。
     fn dot_with(&self, session: &SessionId) -> Option<CoordinatorId> {
         let dots = lock(&self.dots);
@@ -411,17 +444,16 @@ impl Service {
     }
 
     /// 止まった会話に、発言か返事が増えた。頼む前なら、だれかが先に進めている。頼んだあとの返事なら、続きが
-    /// 進み出した（CLI は、枠切れの文も返事として出す）。
+    /// 進み出した。
     pub(super) fn note_limit_message(&self, message: &ConversationMessage) {
-        if message.parent_tool_use_id.is_some() {
+        if !moves_on(message) {
             return;
         }
         let asked = match lock(&self.limit_resumes).get(&message.session) {
             None => return,
             Some(stop) => stop.asked.is_some(),
         };
-        let answered = message.role == MessageRole::Assistant && !is_limit_text(&message.text());
-        if !asked || answered {
+        if !asked || message.role == MessageRole::Assistant {
             self.drop_limit_stop(&message.session);
         }
     }
@@ -583,7 +615,11 @@ impl Service {
         }
         let (account, phase) = self.limit_phase(session)?;
         if stop.expires(phase, now) {
-            return Ok(Verdict::Tell(LimitStopState::Expired, WHY_EXPIRED));
+            let why = match stop.too_late(now) {
+                true => WHY_EXPIRED,
+                false => WHY_TOO_FAR,
+            };
+            return Ok(Verdict::Tell(LimitStopState::Expired, why));
         }
         if matches!(phase, LimitPhase::Open { .. }) {
             return Ok(Verdict::Wait);
@@ -689,9 +725,12 @@ impl Service {
         if lock(&self.limit_resumes).get(id) != Some(stop) {
             return false;
         }
-        match self.last_seq(id) {
-            Ok(last) if stop.seq.is_none() || last <= stop.seq => {}
-            Ok(_) => {
+        match stop
+            .seq
+            .map_or(Ok(false), |seq| self.moved_on_after(id, seq))
+        {
+            Ok(false) => {}
+            Ok(true) => {
                 self.drop_limit_stop(id);
                 return false;
             }
@@ -736,7 +775,8 @@ impl Service {
             Err(AgentError::DeliveryUnknown) => {
                 self.tell_limit_left(runtime, stop, WHY_UNKNOWN, None);
             }
-            // 送る前に bot が止まったか、起こした直後に終わった。次の回に見直す。
+            // 送る前に bot が止まったなら、次の回に見直す。起こした直後に終わったなら、取り出すターンの終わりが失敗として
+            // 記録を外し、bot へのふつうの失敗の知らせになる。
             Err(AgentError::Fenced | AgentError::Exited { .. } | AgentError::NotOwned(_)) => {
                 // 送りかけた発言の出来事を、だれかが進めたと取り違えないよう、印を戻す前に取り出す。
                 self.pump_locked(runtime);
@@ -792,7 +832,11 @@ impl Service {
     fn mark_limit_asked(&self, id: &SessionId) -> bool {
         let at = self.clock.now();
         let mut resumes = lock(&self.limit_resumes);
-        let kept = resumes.change(id, |stop| stop.asked = Some(Asked { at, sent: false }));
+        let kept = resumes.change(id, |stop| {
+            stop.asked = Some(Asked { at, sent: false });
+            // 頼んだのは、今の実行。
+            stop.reopened = false;
+        });
         if !kept && let Some(stop) = resumes.stops.iter_mut().find(|s| &s.session == id) {
             stop.asked = None;
         }

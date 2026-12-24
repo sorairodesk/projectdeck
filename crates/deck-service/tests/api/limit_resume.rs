@@ -306,13 +306,109 @@ async fn work_still_stopped_after_a_day_is_told_once() {
     h.service
         .note_claude_account_limit(Some("team"), &here, late);
     h.advance(60);
-    assert_eq!(told(&h, "24時間を過ぎた"), 1);
+    // まだ24時間はたっていないので、「過ぎた」とは言わない。
+    assert_eq!(told(&h, "24時間より先になる"), 1);
     h.advance(3_600);
     assert_eq!(asked(&h, &id), sent);
-    assert_eq!(told(&h, "24時間を過ぎた"), 1);
+    assert_eq!(told(&h, "24時間より先になる"), 1);
+    assert_eq!(told(&h, "24時間を過ぎた"), 0);
     assert_eq!(told(&h, "失敗しました"), 0);
     assert_eq!(states(&h).await, [LimitStopState::Expired]);
     assert_eq!(badge(&h, 1).await, None);
+}
+
+/// 記録では24時間のうちに戻るはずでも、止めている間に24時間を過ぎたら、過ぎたと知らせる。
+#[tokio::test]
+async fn work_held_past_a_day_is_told() {
+    let (h, app) = alone().await;
+    let older = by_user(&h, 1).await;
+    h.emit(vec![in_state(&older, SessionState::Idle)]);
+    h.advance(60);
+    let id = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &id, "t1");
+    h.emit(vec![in_state(&older, SessionState::Working)]);
+    h.advance(23 * 3_600);
+    assert_eq!(told(&h, "24時間を過ぎた"), 0);
+    h.advance(3_600);
+    h.advance(3_600);
+    assert_eq!((asked(&h, &id), told(&h, "24時間を過ぎた")), (0, 1));
+}
+
+/// 止まったあとの、裏のサブエージェントの発言と、枠切れの文だけの返事は、だれかが進めたとはみなさない。
+#[tokio::test]
+async fn words_from_the_background_do_not_count_as_progress() {
+    let (h, _app, id) = stopped().await;
+    let mut events = Vec::new();
+    for seq in 800..1_100 {
+        let mut event = said(&id, seq, MessageRole::Assistant, "裏で調べています");
+        let DeckEvent::MessageAppended(message) = &mut event else {
+            unreachable!()
+        };
+        message.parent_tool_use_id = Some("toolu_1".into());
+        events.push(event);
+    }
+    events.push(said(&id, 1_100, MessageRole::Assistant, FULL));
+    h.emit(events);
+    h.advance(BACK);
+    assert_eq!(asked(&h, &id), 1);
+}
+
+/// 続けないと知らせたあとで、CLI が自分で始めたターンがまた枠切れになっても、続けない。待つ間なら、24時間の数え
+/// 始めも、試した回数も変えない。
+#[tokio::test]
+async fn a_turn_the_cli_began_does_not_start_over() {
+    let (h, _app, id) = stopped().await;
+    for turn in 1..=3 {
+        h.advance(BACK);
+        // 枠切れの文は返事としても残る。
+        h.emit(vec![said(&id, 700 + turn, MessageRole::Assistant, FULL)]);
+        stop_by_limit(&h, &id, &format!("r{turn}"));
+    }
+    assert_eq!(states(&h).await, [LimitStopState::GaveUp]);
+    h.emit(vec![said(&id, 800, MessageRole::Assistant, FULL)]);
+    stop_by_limit(&h, &id, "own");
+    assert_eq!(states(&h).await, [LimitStopState::GaveUp]);
+    h.advance(BACK);
+    h.advance(BACK);
+    assert_eq!(asked(&h, &id), 3);
+
+    let (h, _app, id) = stopped().await;
+    let since = |list: LimitResumeList| list.stops[0].stopped_at;
+    let first = since(h.service.limit_resumes().unwrap());
+    for turn in 1..=4 {
+        h.advance(600);
+        stop_by_limit(&h, &id, &format!("own{turn}"));
+    }
+    assert_eq!(since(h.service.limit_resumes().unwrap()), first);
+    assert_eq!(states(&h).await, [LimitStopState::Waiting]);
+}
+
+/// 次のアカウントへ回すのをやめて bot に任せたら、枠が戻っても Deck からは頼まない。
+#[tokio::test]
+async fn work_left_to_the_bot_is_not_asked_too() {
+    for again in [false, true] {
+        let (h, app) = deck(r#"["team", "default"]"#).await;
+        let id = started(&h, &app, 1, "opus").await;
+        stop_by_limit(&h, &id, "t1");
+        h.runtime.0.lock().unwrap().fake.fail_start = true;
+        if again {
+            // bot の頼み直しが始められず、待ちをやめた。
+            let arguments = json!({ "track": track_id(&h, 1).await, "prompt": "続ける" });
+            let (is_error, text) = tool(&app, "project-p", "start_track_session", arguments).await;
+            assert!(is_error, "{text}");
+        }
+        look(&h);
+        h.runtime.0.lock().unwrap().fake.fail_start = false;
+        h.advance(600);
+        look(&h);
+        // 頼み直したものは、わけがその返事で bot に返っている。
+        let notices = told(&h, "次のアカウントでは続けられませんでした");
+        assert_eq!(notices, usize::from(!again));
+        assert!(states(&h).await.is_empty());
+        h.advance(BACK);
+        h.advance(600);
+        assert_eq!(asked(&h, &id), 0);
+    }
 }
 
 /// 同じ Track のほかの会話が動いている間、ターンの途中の間、自動の開始を待つ間は、送らずに待つ。
@@ -676,6 +772,7 @@ while IFS= read -r line; do
     printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
   fi
   printf '%s\n' '{{"type":"system","subtype":"session_state_changed","state":"idle"}}'
+  printf '%s\n' '{{"type":"assistant","parent_tool_use_id":"toolu_1","message":{{"role":"assistant","content":[{{"type":"text","text":"裏の作業"}}]}}}}'
 done
 "#,
         log = log.display(),
@@ -808,7 +905,11 @@ async fn a_restart_neither_forgets_nor_repeats() {
         assert_eq!(sent(&h, &id), 1);
         h.advance(600);
         assert_eq!(sent(&h, &id), 1);
+        // 待つ間に起こし直していても、頼んだのは今の実行なので、返事を待つ。
+        assert_eq!(states(&h).await, [LimitStopState::Asked]);
+        assert_eq!(lines(&h, "サービスが止まりました").await, 0);
         // 答えの前に、ふつうに止める。
+        h.owned_state(&id, SessionState::Working, SessionRole::Work);
         h.service.shutdown();
     }
     let h = open(dir.path(), None);
@@ -817,6 +918,7 @@ async fn a_restart_neither_forgets_nor_repeats() {
     }
     assert_eq!(sent(&h, &id), 0);
     assert!(states(&h).await.is_empty());
+    assert_eq!(lines(&h, "サービスが止まりました").await, 0);
 }
 
 /// 前の版に戻している間に進んだ会話には、進め直しても送らない（前の版は、この記録を読まず、消しもしない）。
@@ -857,7 +959,8 @@ async fn a_process_left_from_before_is_waited_for() {
         let id = stop_in(&h).await;
         h.service.shutdown();
         left = std::process::Command::new("sh")
-            .args(["-c", "sleep 60; true", &id.0])
+            .args(["-c", "read _; true", &id.0])
+            .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let cmdline = format!("/proc/{}/cmdline", left.id());

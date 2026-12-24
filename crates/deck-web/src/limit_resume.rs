@@ -25,7 +25,7 @@ pub fn state_text(stop: &LimitStopped, time: impl Fn(Timestamp) -> String) -> St
         LimitStopState::Asked => "続きを頼み、返事を待っています".into(),
         LimitStopState::Expired => left("止まってから24時間を過ぎるため"),
         LimitStopState::GaveUp => left("続きが3回続けて枠切れで止まったため"),
-        LimitStopState::Off => left("自動で続ける設定が切のため"),
+        LimitStopState::Off => left("止まったとき、自動で続ける設定が切だったため"),
         LimitStopState::NotAdopted => left("採用した Track の作業ではないため"),
         LimitStopState::TrackStopped => {
             "Track の作業の失敗が続いて止めています。判断待ちで再開すると続けます".into()
