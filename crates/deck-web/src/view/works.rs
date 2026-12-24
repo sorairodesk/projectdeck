@@ -33,6 +33,7 @@ use crate::view::parts::{
     priority_chip, tag_row,
 };
 use crate::view::releases::ReleaseBand;
+use crate::view::screen_photos::{PhotosIndex, TrackPhotosPanel};
 use crate::view::side_rail::RailAttention;
 use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::snooze as snoozing;
@@ -49,6 +50,8 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     TimeUseIndex::provide(project.clone());
     // 作業の詳細の「場所」が使う、企画の Track の worktree・ブランチ・PR（#488）。欄を開いたときに読む。
     PlacesIndex::provide(project.clone());
+    // 作業の詳細の「画面の写真」が使う、読んだ写真の一覧（#1225）。欄を開いたときに読む。
+    provide_context(PhotosIndex::new());
     let show_icon = memo(move |_| !mode.get().mode.is_saver());
     let show_more = RwSignal::new(false);
     // スマホ幅で開いている列（1つまで）。はじめは WIP を開き、見出しを押して畳むと `None`。
@@ -880,6 +883,8 @@ fn TrackCardView(
     };
     // 始める前の列では、動かすアプリがまだない。
     let app_href = sessions.app.filter(|_| cards::shows_places(column));
+    // bot が残した写真（#1225）は、見て決める列のカードだけに出す。
+    let shows_photos = app_href.is_some() && column == Column::Preview;
     let agent_entry = session_entry(
         Entry::Agent,
         sessions.work,
@@ -946,6 +951,7 @@ fn TrackCardView(
                     </span>
                     {enqueue.map(|pr| view! { <EnqueueButton project=ProjectId(project.clone()) pr=pr /> })}
                     <div class="work-tools">
+                        {shows_photos.then(|| view! { <TrackPhotosPanel track=id.clone() /> })}
                         {cards::shows_places(column).then(|| view! { <TrackPlacesPanel track=id.clone() /> })}
                         {relations_panel(&id, lanes.map(|l| l.overlaps).unwrap_or_default(), order)}
                         <OrderPanel shared=shared project=project.clone() track=id.clone() setting=order_setting />

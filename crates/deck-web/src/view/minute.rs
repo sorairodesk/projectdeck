@@ -36,14 +36,19 @@ pub fn install() {
     });
 }
 
+/// 1分ごとに進む、この端末の今の時刻。1分ごとに取り直す所にも使う。
+pub fn local() -> Signal<Timestamp> {
+    match use_context::<Minute>() {
+        Some(Minute(minute)) => minute.into(),
+        None => Signal::stored(now()),
+    }
+}
+
 /// 1分ごとに進む今の時刻を、サービスの時計に寄せたもの（`skew` は [`crate::sync::Shared::clock_skew`]）。
 /// サービスが記録した時刻（最後の動きなど）と比べる所は、これを使う。[`install`] の前（ないはず）なら、
 /// 読んだ時点の時刻で止まった値に寄せる。
 pub fn current(skew: RwSignal<i64>) -> Signal<Timestamp> {
-    let minute = match use_context::<Minute>() {
-        Some(Minute(minute)) => minute.into(),
-        None => Signal::stored(now()),
-    };
+    let minute = local();
     Signal::derive(move || pulse::shift(minute.get(), skew.get()))
 }
 

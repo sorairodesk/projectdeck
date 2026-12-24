@@ -878,6 +878,39 @@ fn photos_are_kept_for_the_track() {
     press(&list, "前");
     let error = keep().unwrap_err();
     assert!(error.contains("変わってから"), "{error}");
+    // 直してから別の道のりを開いたときは、その前に開いた画面へは戻らない。
+    page(&path, "<p>一</p>");
+    deck.open(&token).unwrap();
+    page(
+        &path,
+        "<p>二</p><button onclick='history.go(-2)'>前の前</button>",
+    );
+    let second = json!({ "path": "/?2" });
+    let list = deck.call(&token, "screen_open", second).unwrap();
+    assert!(!press(&list, "前の前").contains("一"));
+    // 直す前に先読みしたものを、リンクの先に出さない。更新の時刻が古いファイルは、ブラウザが使い回す。
+    let ahead = |text: &str| {
+        let rules = r#"{"prefetch": [{"urls": ["/?3"], "eagerness": "immediate"}]}"#;
+        page(
+            &path,
+            &format!(
+                "<script type=speculationrules>{rules}</script><p>{text}</p><a href='/?3'>先</a>"
+            ),
+        );
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+        let file = fs::File::options()
+            .append(true)
+            .open(path.join("index.html"));
+        file.unwrap().set_modified(old).unwrap();
+    };
+    ahead("一");
+    deck.open(&token).unwrap();
+    thread::sleep(Duration::from_millis(500));
+    ahead("二");
+    let list = deck.open(&token).unwrap();
+    press(&list, "先");
+    let list = deck.call(&token, "screen_look", json!({})).unwrap();
+    assert!(list.contains("二") && !list.contains("一"), "{list}");
     // 直す → 移る → 元に戻す。
     page(&path, first);
     let list = deck.open(&token).unwrap();
@@ -889,7 +922,7 @@ fn photos_are_kept_for_the_track() {
     // ページが自分で読み直したあとと、開けなかったあとは、開き直すまで残さない。
     page(
         &path,
-        "<script>setTimeout(() => location.reload(), 1500)</script>",
+        "<p>三</p><script>if (!location.hash) setTimeout(() => { location.hash = 'x'; location.reload() }, 1500)</script>",
     );
     deck.open(&token).unwrap();
     thread::sleep(Duration::from_secs(2));
@@ -899,6 +932,26 @@ fn photos_are_kept_for_the_track() {
     deck.call(&token, "screen_open", odd).unwrap_err();
     let error = keep().unwrap_err();
     assert!(error.contains("画面を開けていない"), "{error}");
+    deck.service.shutdown();
+}
+
+/// 画面のファイルを読めないときは、別の画面へ移っても、読めないわけを返す。
+#[test]
+#[ignore = "Chrome が要る"]
+fn a_photo_without_files_says_so_after_a_move() {
+    let deck = Deck::with_chrome_and(1, json!({ "p": ["nothing/**"] }));
+    let path = deck.worktree("a");
+    page(&path, "<a href='/?2'>次</a>");
+    let (token, id) = deck.session(&path);
+    deck.link(&TrackId("t".into()), &id);
+    let list = deck.open(&token).unwrap();
+    let at = &list[list.rfind("[e").unwrap() + 1..];
+    let press = json!({ "do": "click", "ref": &at[..at.find(']').unwrap()] });
+    deck.call(&token, "screen_act", press).unwrap();
+    let kept = json!({ "keep": true });
+    let error = deck.service.screen_call(&token, "screen_photo", &kept);
+    let error = error.unwrap_err();
+    assert!(error.contains("画面のファイルが1つもない"), "{error}");
     deck.service.shutdown();
 }
 

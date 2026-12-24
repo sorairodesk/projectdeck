@@ -467,6 +467,8 @@ impl Page {
         self.last.clear();
         // 同じ文書の `#` 違いは、そのままだとページの中の移動になり、読み直されない。
         self.call("Page.navigate", json!({"url": "about:blank"}))?;
+        // 直す前に先読みした画面を、リンクの先に出さない。
+        self.call("Network.clearBrowserCache", json!({}))?;
         lock(&self.heard).waiting.clear();
         let url = format!("http://localhost:{}{path}", self.port);
         let first = self
@@ -506,6 +508,8 @@ impl Page {
             }
             thread::sleep(Duration::from_millis(200));
         }
+        // 前に開いた画面へ「戻る」と、直す前のものが出る。移っている途中は断られるので、落ち着いてから消す。
+        self.call("Page.resetNavigationHistory", json!({}))?;
         self.shown(None, waiting)
     }
 
