@@ -59,6 +59,12 @@ fn deckctl_switch_pauses_work() {
     run("switch-pause.sh");
 }
 
+/// 手で切り替えるときも、作業を一時停止する（#1237）。
+#[test]
+fn deckctl_switch_by_hand_pauses_work() {
+    run("switch-pause-by-hand.sh");
+}
+
 /// 止まらない作業に割り込まずに見送るとき（#1237）。
 #[test]
 fn deckctl_switch_holds_back() {
