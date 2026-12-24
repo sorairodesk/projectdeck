@@ -11,7 +11,9 @@ use deck_api::{
 use crate::cards::ago;
 
 /// 集めている間と、PR を作っている間に取り直す間隔（ミリ秒）。
-pub const POLL_MS: i32 = 3000;
+const POLL_MS: i32 = 3000;
+/// PR を作るのをサービスが間をあけて試し直している間と、まだ一度も一覧を取れていない間の間隔（ミリ秒）。
+const SLOW_MS: i32 = 20_000;
 
 /// `GET /v2/release-candidates` のパスと問い合わせ文字列。
 pub fn api_path(project: &ProjectId) -> String {
@@ -29,14 +31,30 @@ fn collecting(repo: &ReleaseRepo) -> bool {
     repo.run.as_ref().is_some_and(ReleaseRun::running)
 }
 
+/// 最後に集めようとして失敗した理由。
+fn run_error(repo: &ReleaseRepo) -> Option<&String> {
+    repo.run.as_ref().and_then(|run| run.error.as_ref())
+}
+
 fn creating(repo: &ReleaseRepo) -> bool {
     let state = repo.latest.as_ref().map(|latest| latest.state);
     state == Some(ReleaseState::Creating)
 }
 
-/// 少し待って取り直すか。
-pub fn moving(list: &ReleaseList) -> bool {
-    list.repos.iter().any(|r| collecting(r) || creating(r))
+/// 次に取り直すまでの長さ。取り直さなくてよければ `None`。`list` は最後に取れた一覧、`failed` はそのあとの
+/// 取得に失敗したか。
+pub fn wait_ms(list: Option<&ReleaseList>, failed: bool) -> Option<i32> {
+    let Some(list) = list else {
+        return failed.then_some(SLOW_MS);
+    };
+    let retrying = |r: &ReleaseRepo| r.latest.as_ref().is_some_and(|l| l.error.is_some());
+    let waits = list.repos.iter().filter_map(|r| match creating(r) {
+        _ if collecting(r) => Some(POLL_MS),
+        true if retrying(r) => Some(SLOW_MS),
+        true => Some(POLL_MS),
+        false => None,
+    });
+    waits.min()
 }
 
 /// 開いている、main への PR を作るかの判断待ち。答えると変わるので、変わったら一覧を取り直す。
@@ -56,6 +74,8 @@ pub fn heading(list: &ReleaseList) -> String {
     };
     let now = if list.repos.iter().any(collecting) {
         "材料を集めています…".to_owned()
+    } else if list.repos.iter().any(|r| run_error(r).is_some()) {
+        "材料を作れませんでした".to_owned()
     } else if state(ReleaseState::Waiting).is_some() {
         "判断待ちで答えを待っています".to_owned()
     } else if state(ReleaseState::Creating).is_some() {
@@ -75,7 +95,9 @@ pub fn heading(list: &ReleaseList) -> String {
 pub struct Row {
     /// `owner/repo`。
     pub name: String,
-    /// 前の材料の様子。順に出す。
+    /// 今の段階と、うまくいかなかった理由。変わったら読み上げる。
+    pub status: Vec<String>,
+    /// いちばん新しい材料の様子。順に出す。
     pub facts: Vec<String>,
     /// 答えを待っている判断待ち。
     pub ask: Option<AttentionId>,
@@ -83,8 +105,8 @@ pub struct Row {
     pub pr: Option<(u32, String)>,
     /// 材料を見られるもの。
     pub material: Option<AttentionId>,
-    /// 作るボタンの名前。押せないときは `None`。
-    pub start: Option<&'static str>,
+    /// 作るボタンの名前と、押せるか。押せない間も消さない（焦点が外れないように）。
+    pub start: (&'static str, bool),
 }
 
 fn checks(latest: &ReleaseCandidate) -> String {
@@ -103,18 +125,18 @@ fn checks(latest: &ReleaseCandidate) -> String {
 
 pub fn row(repo: &ReleaseRepo, now: Timestamp) -> Row {
     let name = format!("{}/{}", repo.repo.owner, repo.repo.name);
-    let busy = collecting(repo);
-    let mut facts = Vec::new();
-    if busy {
-        facts.push(format!("{} の材料を集めています（数十秒）", repo.head));
-    } else if let Some(error) = repo.run.as_ref().and_then(|run| run.error.as_ref()) {
-        facts.push(format!("材料を作れませんでした：{error}"));
+    let mut status = Vec::new();
+    if collecting(repo) {
+        status.push(format!("{} の材料を集めています（数十秒）", repo.head));
+    } else if let Some(error) = run_error(repo) {
+        status.push(format!("材料を作れませんでした：{error}"));
     }
+    let mut facts = Vec::new();
     if let Some(latest) = &repo.latest {
         let c = &latest.counts;
         let sha = latest.head_sha.get(..7).unwrap_or(&latest.head_sha);
         facts.push(format!(
-            "{} の {sha} まで：PR {} 件（{}に集めた）",
+            "{} の {sha} まで：PR {} 件（集めたのは{}）",
             repo.head,
             c.prs,
             ago(latest.made_at, now)
@@ -130,22 +152,30 @@ pub fn row(repo: &ReleaseRepo, now: Timestamp) -> Row {
                 c.unread
             ));
         }
-        match latest.state {
-            ReleaseState::Waiting | ReleaseState::Created => {}
-            ReleaseState::Creating => facts.push("Draft の PR を作っています…".to_owned()),
-            ReleaseState::Declined => facts.push("PR は作らないと決めた材料です".to_owned()),
-            ReleaseState::Failed => {}
-        }
-        if let Some(error) = &latest.error {
-            facts.push(format!("PR を作れませんでした：{error}"));
-        }
+        let error = latest.error.as_deref().unwrap_or_default();
+        let told = match latest.state {
+            ReleaseState::Waiting => {
+                "PR を作るかは判断待ちで決めます。作り直すと、今の判断待ちは新しいものに替わります"
+                    .to_owned()
+            }
+            ReleaseState::Creating if error.is_empty() => "Draft の PR を作っています…".to_owned(),
+            ReleaseState::Creating => {
+                format!("Draft の PR をまだ作れていません。間をあけて試し直しています：{error}")
+            }
+            ReleaseState::Created => "Draft の PR を作りました".to_owned(),
+            ReleaseState::Declined => "PR は作らないと決めた材料です".to_owned(),
+            ReleaseState::Failed => format!("PR を作れませんでした：{error}"),
+        };
+        status.push(told);
     }
     let latest = repo.latest.as_ref();
     let start = match latest {
-        None => "材料を作る",
-        Some(_) => "新しく作り直す",
+        _ if collecting(repo) => ("集めています…", false),
+        None => ("材料を作る", true),
+        Some(_) => ("新しく作り直す", !creating(repo)),
     };
     Row {
+        status,
         facts,
         ask: latest
             .filter(|l| l.state == ReleaseState::Waiting)
@@ -157,7 +187,7 @@ pub fn row(repo: &ReleaseRepo, now: Timestamp) -> Row {
             )
         }),
         material: latest.map(|l| l.id.clone()),
-        start: (!busy && !creating(repo)).then_some(start),
+        start,
         name,
     }
 }
@@ -201,9 +231,9 @@ mod tests {
         let list = list(serde_json::Value::Null, serde_json::Value::Null);
         assert_eq!(heading(&list), "main に入れる前の材料");
         let row = shown(&list);
-        assert_eq!(row.start, Some("材料を作る"));
-        assert!(row.facts.is_empty() && row.material.is_none());
-        assert!(!moving(&list));
+        assert_eq!(row.start, ("材料を作る", true));
+        assert!(row.status.is_empty() && row.facts.is_empty() && row.material.is_none());
+        assert_eq!(wait_ms(Some(&list), false), None);
     }
 
     #[test]
@@ -212,12 +242,35 @@ mod tests {
             serde_json::json!({ "started_at": AT }),
             serde_json::Value::Null,
         );
-        assert!(moving(&running));
-        assert_eq!(shown(&running).start, None);
+        // 取り直しに失敗しても、続ける。
+        for failed in [false, true] {
+            assert_eq!(wait_ms(Some(&running), failed), Some(POLL_MS));
+        }
+        assert_eq!(shown(&running).start, ("集めています…", false));
         assert_eq!(heading(&running), "main に入れる：材料を集めています…");
         let creating = list(serde_json::Value::Null, latest("creating"));
-        assert!(moving(&creating));
-        assert_eq!(shown(&creating).start, None);
+        assert_eq!(wait_ms(Some(&creating), false), Some(POLL_MS));
+        assert!(!shown(&creating).start.1);
+    }
+
+    #[test]
+    fn a_retry_is_not_told_as_the_end() {
+        let mut retry = latest("creating");
+        retry["error"] = "つながらない".into();
+        let list = list(serde_json::Value::Null, retry);
+        assert_eq!(wait_ms(Some(&list), false), Some(SLOW_MS));
+        let status = shown(&list).status.join("\n");
+        assert!(
+            status.contains("試し直しています：つながらない"),
+            "{status}"
+        );
+        assert!(!status.contains("作れませんでした"), "{status}");
+    }
+
+    #[test]
+    fn the_first_fetch_is_tried_again() {
+        assert_eq!(wait_ms(None, false), None);
+        assert_eq!(wait_ms(None, true), Some(SLOW_MS));
     }
 
     #[test]
@@ -226,15 +279,16 @@ mod tests {
             serde_json::json!({ "started_at": AT, "finished_at": AT }),
             latest("waiting"),
         );
-        assert!(!moving(&list));
+        assert_eq!(wait_ms(Some(&list), true), None);
         let row = shown(&list);
         assert_eq!(row.ask, Some(AttentionId("release:1".into())));
         assert_eq!(row.material, row.ask);
-        assert_eq!(row.start, Some("新しく作り直す"));
+        assert_eq!(row.start, ("新しく作り直す", true));
+        assert!(row.status[0].contains("判断待ちで決めます"));
         assert_eq!(
             row.facts,
             [
-                "develop の abcdef0 まで：PR 8 件（5分前に集めた）",
+                "develop の abcdef0 まで：PR 8 件（集めたのは5分前）",
                 "必須の検査は成功",
                 "main の前に確かめることを書いた PR 3 件、要るか読み取れないもの 1 件",
             ]
@@ -259,7 +313,13 @@ mod tests {
         failed["counts"]["unread"] = 2.into();
         failed["counts"]["checks"][0]["result"] = "failure".into();
         let run = serde_json::json!({ "started_at": AT, "finished_at": AT, "error": "だめ" });
-        let facts = shown(&list(run, failed)).facts.join("\n");
+        let list_failed = list(run, failed);
+        assert_eq!(
+            heading(&list_failed),
+            "main に入れる：材料を作れませんでした"
+        );
+        let row = shown(&list_failed);
+        let facts = [row.status, row.facts].concat().join("\n");
         for part in [
             "材料を作れませんでした：だめ",
             "成功していないもの：test",

@@ -18,6 +18,8 @@ use crate::view::small::{click_fn, effect, memo, spawn_local};
 #[derive(Clone, Copy)]
 struct Band {
     project: StoredValue<ProjectId>,
+    /// 最後に取れた一覧。
+    list: RwSignal<Option<ReleaseList>>,
     /// 増やすと一覧を取り直す。
     again: RwSignal<u32>,
     busy: RwSignal<bool>,
@@ -28,14 +30,23 @@ struct Band {
 
 impl Band {
     fn start(self, repo: RepoRef) {
+        if self.busy.get_untracked() {
+            return;
+        }
         self.busy.set(true);
         self.error.set(None);
         self.material.set(None);
         let project = self.project.get_value();
         spawn_local(async move {
-            if let Err(error) = client::start_release(project, repo).await {
-                let text = format!("材料を作り始められません：{error}");
-                self.error.try_set(Some(text));
+            match client::start_release(project, repo).await {
+                // 始めた時点の一覧。これで取り直しの輪が始まるので、次の取得に失敗しても止まらない。
+                Ok(list) => {
+                    self.list.try_set(Some(list));
+                }
+                Err(error) => {
+                    let text = format!("材料を作り始められません：{error}");
+                    self.error.try_set(Some(text));
+                }
             }
             self.busy.try_set(false);
             self.again.try_update(|n| *n += 1);
@@ -81,37 +92,54 @@ impl Band {
 /// 出さない。
 #[component]
 pub fn ReleaseBand(shared: Shared, project: ProjectId) -> impl IntoView {
-    let band = Band {
-        project: StoredValue::new(project),
-        again: RwSignal::new(0),
-        busy: RwSignal::new(false),
-        error: RwSignal::new(None),
-        material: RwSignal::new(None),
-    };
+    view! {
+        <Suspense fallback=|| ()>
+            {Suspend::new(release_band(shared, project))}
+        </Suspense>
+    }
+}
+
+/// たまにしか使わないので、WASM を分けるビルドでは別の WASM から読む（#520）。看板の WASM を大きくしない。
+#[cfg_attr(feature = "split", lazy)]
+async fn release_band(shared: Shared, project: ProjectId) -> AnyView {
+    view! { <LoadedBand shared=shared project=project /> }.into_any()
+}
+
+#[component]
+fn LoadedBand(shared: Shared, project: ProjectId) -> impl IntoView {
+    let project = StoredValue::new(project);
+    let again = RwSignal::new(0);
     let minute = minute::current(shared.clock_skew);
     let asks = memo(move |_| {
         let state = |s: &Option<_>| s.as_ref().map(logic::open_asks).unwrap_or_default();
         shared.snapshot.with(state)
     });
     let loaded = load::<ReleaseList, _>(move || {
-        band.again.track();
+        again.track();
         asks.track();
-        band.project
-            .with_value(|p| client::fetch_releases(p.clone()))
+        project.with_value(|p| client::fetch_releases(p.clone()))
     });
-    // 集めている間と PR を作っている間だけ、待って取り直す。待つのは1つだけにする。
+    let band = Band {
+        project,
+        list: loaded.data,
+        again,
+        busy: RwSignal::new(false),
+        error: RwSignal::new(None),
+        material: RwSignal::new(None),
+    };
+    // 集めている間・PR を作っている間・まだ一度も取れていない間だけ、待って取り直す。待つのは1つだけにする。
     let sleeping = StoredValue::new(false);
     effect(move |_| {
-        loaded.error.track();
-        let moving = loaded
+        let failed = loaded.error.with(Option::is_some);
+        let wait = loaded
             .data
-            .with(|list| list.as_ref().is_some_and(logic::moving));
-        if !moving || sleeping.get_value() {
+            .with(|list| logic::wait_ms(list.as_ref(), failed));
+        let Some(wait) = wait.filter(|_| !sleeping.get_value()) else {
             return;
-        }
+        };
         sleeping.set_value(true);
         spawn_local(async move {
-            client::sleep(logic::POLL_MS).await;
+            client::sleep(wait).await;
             if sleeping.try_set_value(false).is_none() {
                 band.again.try_update(|n| *n += 1);
             }
@@ -184,27 +212,42 @@ fn release_row(band: Band, row: Row, repo: RepoRef) -> impl IntoView {
             </a>
         }
     });
-    let start = row.start.map(|label| {
+    // 押せない間も `disabled` にしない。押した人の焦点が外れるため。
+    let (label, ready) = row.start;
+    let start = view! {
+        <button
+            type="button"
+            aria-label=format!("{name}：{label}")
+            aria-disabled=(!ready || band.busy.get()).to_string()
+            on:click=click_fn(move |_| {
+                if ready {
+                    band.start(repo.clone());
+                }
+            })
+        >
+            {label}
+        </button>
+    };
+    let status: Vec<_> = row
+        .status
+        .into_iter()
+        .map(|line| view! { <p>{line}</p> })
+        .collect();
+    let shown = row.material.as_ref().is_some_and(|id| band.shows(id));
+    let toggle = row.material.map(|id| {
+        let label = if shown {
+            "材料を閉じる"
+        } else {
+            "材料を見る"
+        };
         view! {
             <button
                 type="button"
                 aria-label=format!("{name}：{label}")
-                disabled=band.busy.get()
-                on:click=click_fn(move |_| band.start(repo.clone()))
-            >
-                {label}
-            </button>
-        }
-    });
-    let shown = row.material.as_ref().is_some_and(|id| band.shows(id));
-    let toggle = row.material.map(|id| {
-        view! {
-            <button
-                type="button"
                 aria-expanded=shown.to_string()
                 on:click=click_fn(move |_| band.toggle(id.clone()))
             >
-                {if shown { "材料を閉じる" } else { "材料を見る" }}
+                {label}
             </button>
         }
     });
@@ -225,6 +268,7 @@ fn release_row(band: Band, row: Row, repo: RepoRef) -> impl IntoView {
             {ask}
             {pr}
             <span class="actions">{toggle}{start}</span>
+            <div class="release-status" role="status">{status}</div>
             <ul class="release-facts">{facts}</ul>
             {text}
         </li>
