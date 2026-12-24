@@ -1186,7 +1186,9 @@ fn SnoozedRow(
 /// 閉じた判断待ち。開いたときと、未回答の顔ぶれが変わったときに取り直す。
 #[component]
 fn ResolvedList(shared: Shared) -> impl IntoView {
-    let fetched = RwSignal::new(None::<Result<Vec<AttentionItem>, String>>);
+    let fetched = RwSignal::new(None::<Vec<AttentionItem>>);
+    // 直近の取り直しの失敗。前に取れた一覧は残す。
+    let failed = RwSignal::new(None::<String>);
     let open_ids = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref()
@@ -1202,14 +1204,14 @@ fn ResolvedList(shared: Shared) -> impl IntoView {
             return;
         };
         spawn_local(async move {
-            let result = client::fetch_resolved_attention()
-                .await
-                .map(|list| list.items)
-                .map_err(|failure| failure.to_string());
+            let result = client::fetch_resolved_attention().await;
             feedback::load().await;
             // 取っている間に未回答へ切り替えたか、もっと新しい応答を当てた。
             if fetches.try_update_value(|f| f.accept(ticket)) == Some(true) {
-                fetched.try_set(Some(result));
+                failed.try_set(result.as_ref().err().map(ToString::to_string));
+                if let Ok(list) = result {
+                    fetched.try_set(Some(list.items));
+                }
             }
         });
     });
@@ -1217,21 +1219,19 @@ fn ResolvedList(shared: Shared) -> impl IntoView {
     view! {
         <feedback::MaterialSummary />
         {move || {
-            fetched.with(|fetched| match fetched {
-                None => Some(view! { <p class="weak">"読み込み中…"</p> }.into_any()),
-                Some(Err(message)) => Some(
-                    view! { <p class="notice notice-error" role="alert">{message.clone()}</p> }.into_any(),
-                ),
-                Some(Ok(items)) => {
-                    items.is_empty().then(|| view! { <p>"回答済みはありません。"</p> }.into_any())
-                }
-            })
+            fetched
+                .with(|fetched| match fetched {
+                    None => failed.with(Option::is_none).then_some("読み込み中…"),
+                    Some(items) => items.is_empty().then_some("回答済みはありません。"),
+                })
+                .map(|text| view! { <p class="weak">{text}</p> })
         }}
-        <Show when=move || fetched.with(|f| matches!(f, Some(Ok(items)) if !items.is_empty()))>
+        {move || failed.get().map(|message| view! { <p class="notice notice-error" role="alert">{message}</p> })}
+        <Show when=move || fetched.with(|f| f.as_ref().is_some_and(|items| !items.is_empty()))>
             <ul class="attention-items">
                 // 上に1件増えても、ほかの行は作り直さない（ボタンに置いた焦点が別の行へ移らないように）。
                 <For
-                    each=move || fetched.with(|f| f.as_ref().and_then(|f| f.clone().ok()).unwrap_or_default())
+                    each=move || fetched.get().unwrap_or_default()
                     key=|item| (item.id.clone(), item.resolved_at)
                     children=move |item| {
                         let entry = shared.snapshot.with_untracked(|s| Entry::new(s.as_ref(), item));

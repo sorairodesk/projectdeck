@@ -52,7 +52,11 @@ fn same_event(a: &HistoryItem, b: &HistoryItem) -> bool {
     a.at == b.at
         && match (&a.content, &b.content) {
             (HistoryContent::Line(a), HistoryContent::Line(b)) => {
-                a.kind == b.kind && a.text == b.text && a.thread == b.thread
+                a.kind == b.kind
+                    && a.text == b.text
+                    && a.work == b.work
+                    && a.thread == b.thread
+                    && a.author == b.author
             }
             (HistoryContent::Post(a), HistoryContent::Post(b)) => a.id == b.id,
             _ => false,
@@ -239,7 +243,7 @@ mod tests {
             "「段0」まとめた"
         );
     }
-    use deck_api::{HistoryLine, HistoryLineKind, ThreadPost};
+    use deck_api::{HistoryLine, HistoryLineKind, IssueNumber, RepoRef, ThreadPost, WorkRef};
 
     fn line(secs: i64, text: &str) -> HistoryItem {
         HistoryItem {
@@ -364,6 +368,26 @@ mod tests {
             texts(&refresh(Some(shown.clone()), fresh)),
             ["d", "c", "b", "a"]
         );
+
+        // 同じ題の別の Issue が同じ秒に動いて、つなぎ目に並んでも、行は増えない。
+        let twin = |number: u32| {
+            let mut item = line(9, "c");
+            if let HistoryContent::Line(line) = &mut item.content {
+                line.work = Some(WorkRef {
+                    project: ProjectId("p".into()),
+                    repo: RepoRef {
+                        owner: "owner".into(),
+                        name: "repo".into(),
+                    },
+                    issue: IssueNumber(number),
+                });
+            }
+            item
+        };
+        let mut twins = page(vec![line(10, "d"), twin(1), twin(2)], Some("n1"));
+        append_older(&mut twins, page(vec![line(7, "a")], Some("n2")));
+        let fresh = page(vec![line(10, "d"), twin(1), twin(2)], Some("m1"));
+        assert_eq!(refresh(Some(twins.clone()), fresh).items, twins.items);
 
         // つながらない（間が抜ける）ときは、取り直したページだけにする。
         let gap = page(vec![line(20, "x"), line(19, "y")], Some("m2"));

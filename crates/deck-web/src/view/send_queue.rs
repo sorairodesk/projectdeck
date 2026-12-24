@@ -96,7 +96,7 @@ pub fn QueuedMessages(
             items.set(Vec::new());
             unread.set(None);
         }
-        // 前の文の「できませんでした」は、次の文を送るか持ち主が替わるまで出す。
+        // 前の文の「できませんでした」は、閉じるか、次の文を送るか、持ち主が替わるまで出す。
         error.set(None);
         refetch();
         now
@@ -110,6 +110,15 @@ pub fn QueuedMessages(
         if seen.is_some() && !stuck.get_untracked() && !items.with_untracked(Vec::is_empty) {
             refetch();
         }
+    });
+
+    // 受け取れなくなったときに、サービスが順番待ちを消していることがある。
+    effect(move |was: Option<bool>| {
+        let now = stuck.get();
+        if now && was == Some(false) {
+            refetch();
+        }
+        now
     });
 
     // 順番待ちの文が渡されると、会話に新しい発言が増える。版（`rev`）が進まない渡し方でも欄から消えるよう、
@@ -255,7 +264,12 @@ pub fn QueuedMessages(
                     (!items.with(Vec::is_empty)).then(|| view! { <p class="hint">{note}</p> })
                 }}
                 {[error, unread].map(|said| {
-                    move || said.get().map(|m| view! { <p class="notice notice-error" role="alert">{m}</p> })
+                    move || said.get().map(|m| view! {
+                        <p class="notice notice-error" role="alert">
+                            {m}
+                            <button type="button" class="notice-action" on:click=click_fn(move |_| said.set(None))>"閉じる"</button>
+                        </p>
+                    })
                 })}
             </section>
         </Show>
