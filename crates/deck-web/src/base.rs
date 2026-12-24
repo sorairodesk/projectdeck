@@ -32,17 +32,9 @@ impl fmt::Display for ClientError {
             ClientError::Offline(reason) => write!(f, "サービスに届かない（{reason}）"),
             // サービスは `message` を画面に出せる文で返す（パスや OS の生のエラーは入れない。#375）。
             // 前置きを付けると、読む文が長くなるだけなので、そのまま出す（#342、#324）。
-            ClientError::Api(error) => f.write_str(without_code(&error.message)),
+            ClientError::Api(error) => f.write_str(deck_api::without_code(&error.message)),
             ClientError::Decode(reason) => write!(f, "応答を読めない（{reason}）"),
         }
-    }
-}
-
-/// bot の停止の断り（#773）は、文の先頭に理由コード（`bot_pause_fenced: `）が付くので、落として見せる。
-fn without_code(message: &str) -> &str {
-    match message.split_once(": ") {
-        Some((code, text)) if code.starts_with("bot_pause_") => text,
-        _ => message,
     }
 }
 

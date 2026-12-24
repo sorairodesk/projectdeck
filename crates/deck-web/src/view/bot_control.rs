@@ -26,20 +26,25 @@ pub(super) struct BotControl {
     title: RwSignal<String>,
     /// 次に聞く予定の番号。すぐ聞いたら進め、前の予定を捨てる。
     turn: RwSignal<u32>,
-    /// 送るボタンを最後に押した時刻（ミリ秒）。
+    /// 確かめの文を出すボタンか、送るボタンを最後に押した時刻（ミリ秒）。
     pressed_at: RwSignal<f64>,
+    /// 状態を聞き始めたか。
+    watching: RwSignal<bool>,
+    /// `Root` の Owner。状態を聞く所を、画面を移っても続ける。
+    root: StoredValue<Owner>,
 }
 
 /// 分けた WASM に頼むもの。
 enum Part {
-    /// 状態を聞き始める。中は `Root` の Owner（画面を移っても続ける）。
-    Watch(Owner),
+    /// 状態を聞き始めるだけ。
+    Watch,
     Panel,
     Band,
 }
 
 /// 状態を作り、聞き始める。画面ごとの Owner の外（`Root`）で一度だけ呼ぶ。
 pub fn install(shared: Shared) {
+    let Some(root) = Owner::current() else { return };
     let state = BotControl {
         control: RwSignal::new(Control::default()),
         shared,
@@ -49,13 +54,13 @@ pub fn install(shared: Shared) {
         title: RwSignal::new("bot の一時停止".to_owned()),
         turn: RwSignal::new(0),
         pressed_at: RwSignal::new(0.0),
+        watching: RwSignal::new(false),
+        root: StoredValue::new(root),
     };
     provide_context(state);
-    if let Some(owner) = Owner::current() {
-        spawn_local(async move {
-            parts::load(state, Part::Watch(owner)).await;
-        });
-    }
+    spawn_local(async move {
+        parts::load(state, Part::Watch).await;
+    });
 }
 
 /// 上のバーの一時停止のボタンと、押すと開く欄。

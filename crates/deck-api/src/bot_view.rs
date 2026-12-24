@@ -16,6 +16,14 @@ const RETIRED: &str = "bot_pause_retired_read_only";
 /// 版か世代が古いという断りの理由コード。`ApiError::message` の先頭に付く。
 pub const BOT_PAUSE_FENCED: &str = "bot_pause_fenced";
 
+/// bot の停止の断り（#773）は、文の先頭に理由コード（`bot_pause_fenced: `）が付くので、落として見せる。
+pub fn without_code(message: &str) -> &str {
+    match message.split_once(": ") {
+        Some((code, text)) if code.starts_with("bot_pause_") => text,
+        _ => message,
+    }
+}
+
 impl BotPhase {
     pub fn label(self) -> &'static str {
         match self {

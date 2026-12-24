@@ -27,11 +27,13 @@ const TWICE_MS: f64 = 700.0;
 /// 分けた WASM の入口。読み込みの表は入口ごとに要るので、1つにまとめる。
 #[cfg_attr(feature = "split", lazy)]
 pub(super) async fn load(state: BotControl, part: Part) -> AnyView {
+    // 起動のときに読めなかったら、欄を開いたときに始める。
+    if !state.watching.get_untracked() {
+        state.watching.set(true);
+        state.root.with_value(|root| root.with(|| watch(state)));
+    }
     match part {
-        Part::Watch(owner) => {
-            owner.with(|| watch(state));
-            ().into_any()
-        }
+        Part::Watch => ().into_any(),
         Part::Panel => view! { <Panel state=state /> }.into_any(),
         Part::Band => view! { <BandBody state=state /> }.into_any(),
     }
@@ -116,6 +118,9 @@ impl BotControl {
 
     /// 確かめの文で、送るボタンを押した。
     fn press(self, note: String) {
+        if self.just_pressed() {
+            return;
+        }
         let new_id = || client::new_key().0;
         let Some(Some(mut command)) = self.control.try_update(|c| c.start(&note, new_id)) else {
             return;
@@ -134,6 +139,9 @@ impl BotControl {
                 };
                 // 応答の状態は使わない。同じ要求の送り直しには、最初の結果が返るため。
                 self.read().await;
+                if answer.is_ok() {
+                    self.control.try_update(|c| c.landed(command.op));
+                }
                 if !fenced {
                     break;
                 }
@@ -154,7 +162,8 @@ impl BotControl {
         });
     }
 
-    /// 送るボタンを押した直後か。二度押しの2回目が、描き直したあとの別のボタンに当たっても、何もしないために見る。
+    /// 確かめの文を出すボタンか、送るボタンを押した直後か。二度押しの2回目が、描き直したあとの別のボタンに当たっても、
+    /// 何もしないために見る。
     fn just_pressed(self) -> bool {
         browser::now_ms() - self.pressed_at.get_untracked() < TWICE_MS
     }
@@ -318,6 +327,7 @@ fn Panel(state: BotControl) -> impl IntoView {
                                 class=class
                                 on:click=click_fn(move |_| {
                                     if !state.just_pressed() {
+                                        state.pressed_at.set(browser::now_ms());
                                         control.update(Control::ask);
                                     }
                                 })
@@ -392,7 +402,11 @@ fn Confirm(state: BotControl, op: BotOperation, confirm: BotConfirm) -> impl Int
                 <button
                     type="button"
                     disabled=move || sending.get()
-                    on:click=click_fn(move |_| control.update(Control::decline))
+                    on:click=click_fn(move |_| {
+                        if !state.just_pressed() {
+                            control.update(Control::decline);
+                        }
+                    })
                     data-ui="bot-control-decline"
                 >
                     "やめる"

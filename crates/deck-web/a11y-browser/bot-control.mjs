@@ -117,6 +117,9 @@ async function main() {
   const button = (at, name) => at.getByRole("button", { name, exact: true });
   const shot = ({ page }, name) => page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
 
+  /// 確かめの文を出してすぐの押し（二度押しの2回目）は送られないので、人が読む間だけ待つ。
+  const reading = () => sleep(800);
+
   /// 欄と帯の中の axe の違反と、横のはみ出しがないことを見る。
   async function sound({ page, panel }, what) {
     const wide = await panel.evaluate((el) => el.scrollWidth - el.clientWidth);
@@ -162,6 +165,7 @@ async function main() {
     await shot(at, `1-before-${suffix}`);
 
     const stop = button(panel, "止める");
+    await reading();
     if (options.mobile) await stop.tap();
     else await stop.dblclick();
     await headline("bot を止めています");
@@ -189,6 +193,7 @@ async function main() {
     await panel.getByText(/^Deck の外で進めている作業/).waitFor();
     await sound(at, "再開の確かめ");
     await shot(at, `5-resume-${suffix}`);
+    await reading();
     await press(button(panel, "再開する"));
     await headline("bot は動いています");
     await band.waitFor({ state: "detached" });
@@ -231,6 +236,7 @@ async function main() {
       await page.keyboard.press("Enter");
       await focusOn(CONFIRM);
       // 「やめる」と Esc で戻れて、焦点は迷子にならない。
+      await reading();
       await tabTo("bot-control-decline");
       await page.keyboard.press("Enter");
       await focusOn(TITLE);
@@ -242,6 +248,7 @@ async function main() {
       await tabTo("bot-control-ask");
       await page.keyboard.press("Enter");
       await focusOn(CONFIRM);
+      await reading();
       await tabTo("bot-control-send");
       await page.keyboard.press("Enter");
       await at.headline("bot を止めています");
@@ -261,6 +268,7 @@ async function main() {
       await tabTo("bot-control-ask");
       await page.keyboard.press("Enter");
       await focusOn(CONFIRM);
+      await reading();
       await tabTo("bot-control-send");
       await page.keyboard.press("Enter");
       await at.headline("bot は動いています");
@@ -277,6 +285,7 @@ async function main() {
       await at.press(button(at.panel, "bot を止める…"));
       await at.panel.getByText("止まるもの", { exact: true }).waitFor();
       assert.equal((await pause()).status, 200);
+      await reading();
       await at.press(button(at.panel, "止める"));
       await at.panel.getByText(/^ほかの操作が先に入ったので、行いませんでした。/).waitFor();
       await at.panel.locator(ui("ask")).getByText("停止を取り消す…").waitFor();
@@ -307,6 +316,7 @@ async function main() {
       await at.show();
       await at.press(button(panel, "bot を止める…"));
       await page.route(`**${PATH}`, (route) => route.abort());
+      await reading();
       await at.press(button(panel, "止める"));
       await panel.getByText(/^bot を止める操作が届いたか分かりません。/).waitFor();
       await panel.getByText(/^bot の状態は未確認です。最後に確かめたのは /).waitFor();
@@ -317,6 +327,7 @@ async function main() {
       // つながったら、同じ要求をもう1度送れる。サービスには1度しか入らない。
       await page.unroute(`**${PATH}`);
       await at.press(button(panel, "bot を止める…"));
+      await reading();
       await at.press(button(panel, "止める"));
       await at.headline("bot を止めています");
       assert.equal(at.posts.length, 2);
@@ -339,10 +350,14 @@ async function main() {
       assert.equal((await pause()).status, 200);
       await until("妨げている項目がある状態", async () => ((await status()).unresolved ?? []).length > 0);
       await at.show();
-      await at.press(button(panel, "停止を取り消す…"));
+      // 二度押しの2回目が、同じ場所に来た送るボタンに当たっても、読む前に送らない。
+      await button(panel, "停止を取り消す…").dblclick();
       await panel.getByText(/^取り消しても、Deck 全体 では bot は止まったまま/).waitFor();
       await panel.getByText(/^Deck の外の作業を、まだ始めていないこと/).waitFor();
       await shot(at, "9-cancel-dark");
+      await reading();
+      assert.equal(at.posts.length, 0, "確かめの文を出した二度押しで送った");
+      await button(panel, "取り消す").waitFor();
       await at.press(button(panel, "取り消す"));
       await band.getByText("bot は、止めたのを取り消したあとも、Deck 全体で止まったままです", { exact: true }).waitFor();
       await panel.getByText("残っている保護（1 件）").waitFor();
