@@ -64,6 +64,8 @@ export class Connection {
     this.retryTimer = null;
     this.connectTimer = null;
     this.failures = 0;
+    /// 長く離れていて、こちらから切ったところ。
+    this.leaving = false;
     /// 流し直しの間は、画面から何も送らない。
     this.replaying = false;
     /// 流し直しの番号。描き終わりを待つ間に、次の流し直しが始まったかを見る。
@@ -91,6 +93,7 @@ export class Connection {
     if (this.disposed || this.state === "closed" || this.socket) return;
     clearTimeout(this.retryTimer);
     this.retryTimer = null;
+    this.leaving = false;
     this.set("connecting");
     this.replaying = true;
     const socket = new this.WebSocket(this.url);
@@ -109,7 +112,7 @@ export class Connection {
     socket.onmessage = ours(({ data }) => {
       if (this.connectTimer !== null) this.waitToConnect(socket);
       // 眠る前の分があとから届いても、生きていたとみなす（取り返しても、相手は押せば戻せる）。
-      if (this.state === "live") this.aliveAt = Date.now();
+      this.aliveAt = Date.now();
       if (typeof data === "string") this.hear(JSON.parse(data));
       else this.output(data);
     });
@@ -230,6 +233,7 @@ export class Connection {
   async retry() {
     clearTimeout(this.retryTimer);
     this.retryTimer = null;
+    this.leaving = false;
     let found = { gone: false, connected: false };
     try {
       found = await this.look();
@@ -247,10 +251,12 @@ export class Connection {
   wake() {
     if (this.state === "live" && this.away()) {
       // 切ったことがサービスに届くのを待ってから確かめる（自分のつながりを、ほかの画面と見間違えない）。
+      // 戻った知らせは続けて来るので、この待ちは縮めない。
       this.lost();
+      this.leaving = true;
       return;
     }
-    if (this.state !== "waiting" || this.retryTimer === null) return;
+    if (this.state !== "waiting" || this.retryTimer === null || this.leaving) return;
     this.failures = 0;
     this.retry();
   }

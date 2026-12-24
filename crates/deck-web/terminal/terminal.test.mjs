@@ -353,10 +353,38 @@ test("描き終わりを待つ間に出力が届いても、使っている途�
   }
 });
 
+test("つなぎ直しの途中でまた切れても、自分のつながりを見間違えない", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  try {
+    const { connection, sockets, kinds } = setup({ look: async () => ({ gone: false, connected: true }) });
+    connection.connect();
+    sockets[0].open();
+    sockets[0].say({ type: "ready", terminal: {} });
+    sockets[0].say({ type: "replay_start", position: 0, restart: true });
+    for (let n = 0; n < 10; n += 1) {
+      mock.timers.tick(10_000);
+      sockets[0].output(n * 3, "abc");
+    }
+    sockets[0].lose();
+    mock.timers.tick(500);
+    await settle();
+    assert.equal(kinds().at(-1), "connecting");
+    assert.equal(sockets.length, 2);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
 test("戻ったとき、つながって見えても長く離れていたら、続きからつなぎ直す", async () => {
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
   try {
-    const { connection, sockets, kinds } = setup();
+    let looks = 0;
+    const { connection, sockets, kinds } = setup({
+      look: async () => {
+        looks += 1;
+        return LEFT;
+      },
+    });
     connection.connect();
     await sockets[0].replayed();
     sockets[0].output(0, "one");
@@ -364,9 +392,13 @@ test("戻ったとき、つながって見えても長く離れていたら、�
     await settle();
     assert.equal(sockets.length, 1);
     mock.timers.setTime(Date.now() + 600_000);
+    // 戻った知らせ（見えた・通信が戻った）が続いても、切ったことが届くのを待つ。
     connection.wake();
+    connection.wake();
+    await settle();
     assert.ok(sockets[0].closed);
     assert.equal(kinds().at(-1), "waiting");
+    assert.equal(looks, 0);
     mock.timers.tick(500);
     await settle();
     sockets[1].open();

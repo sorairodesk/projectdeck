@@ -334,8 +334,9 @@ async function main() {
         assert.ok(!(await inside()), "Esc のあとの Tab で出る");
         await at.page.keyboard.press("Shift+Tab");
         assert.ok(await inside(), "Shift+Tab で戻る");
-        // 出るときの Esc もシェルに届いているので、行を捨ててから打つ。
-        await at.page.keyboard.press("Control+c");
+        // 出るときの Esc はシェルにも届き、次の1文字と組になる。その1文字に Enter を使い、もう1度で行を改める。
+        await at.page.keyboard.press("Enter");
+        await at.page.keyboard.press("Enter");
         await run(at, "echo ba''ck");
         await shows(at, "back");
         return at;
