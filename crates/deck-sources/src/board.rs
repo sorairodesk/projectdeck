@@ -11,7 +11,7 @@ use deck_api::{Column, GitHubItem, IssueNumber, RepoRef, Timestamp};
 use serde::Deserialize;
 
 use crate::command::{SystemRunner, stderr_excerpt};
-use crate::github::{GraphQl, check_rate_limits, column_from_status, gh_json};
+use crate::github::{GraphQl, check_rate_limits, column_from_status, gh_json, gh_write_json};
 use crate::{
     BoardReader, BoardWriter, CommandRunner, GhAccounts, GitHubBoard, ProjectConfig, ProjectItem,
     SourceError,
@@ -26,7 +26,7 @@ content { ... on Issue { url } ... on PullRequest { url } } } \
 pageInfo { hasNextPage endCursor } } } } } }";
 
 /// 書き込みに要る ID（Project、Status の欄と選択肢、Issue・PR）をまとめて引く。
-const LOOKUP_QUERY: &str = "query=query($owner: String!, $number: Int!, $repoOwner: String!, \
+pub(crate) const LOOKUP_QUERY: &str = "query=query($owner: String!, $number: Int!, $repoOwner: String!, \
 $repo: String!, $item: Int!) { \
 repositoryOwner(login: $owner) { ... on ProjectV2Owner { projectV2(number: $number) { id \
 field(name: \"Status\") { ... on ProjectV2SingleSelectField { id options { id name } } } } } } \
@@ -34,10 +34,10 @@ repository(owner: $repoOwner, name: $repo) { issueOrPullRequest(number: $item) {
 ... on Issue { id } ... on PullRequest { id } } } }";
 
 /// もう入っている項目を足すと、今ある項目が返る。
-const ADD_QUERY: &str = "query=mutation($project: ID!, $content: ID!) { \
+pub(crate) const ADD_QUERY: &str = "query=mutation($project: ID!, $content: ID!) { \
 addProjectV2ItemById(input: {projectId: $project, contentId: $content}) { item { id } } }";
 
-const SET_QUERY: &str = "query=mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) { \
+pub(crate) const SET_QUERY: &str = "query=mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) { \
 updateProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item, fieldId: $field, \
 value: {singleSelectOptionId: $option}}) { projectV2Item { updatedAt \
 fieldValueByName(name: \"Status\") { ... on ProjectV2ItemFieldSingleSelectValue { name updatedAt } } \
@@ -312,6 +312,117 @@ fn path_segment(value: &str) -> String {
     out
 }
 
+/// `item` を `board` に加えて `column` の列にする。`runner` は、Project の持ち主のアカウントの `gh`（Project の ID で
+/// 書く変更の権限も、そこにある）。送る前の読み取りの失敗と、反映されないと分かる失敗は、[`SourceError::Failed`]
+/// 以外で返す。
+pub(crate) fn put_in_column(
+    runner: &impl CommandRunner,
+    board: &GitHubBoard,
+    item: &GitHubItem,
+    column: Column,
+) -> Result<ProjectItem, SourceError> {
+    let before_sending = |error| match error {
+        SourceError::Failed(why) => {
+            SourceError::Refused(format!("送る前にボードを読めない: {why}"))
+        }
+        error => error,
+    };
+    let missing = |what: &str| {
+        SourceError::Refused(format!(
+            "GitHub Projects {} の {} 番へ {item} を書けない: {what}",
+            board.owner, board.number
+        ))
+    };
+    let owner = format!("owner={}", board.owner);
+    let number = format!("number={}", board.number);
+    let repo_owner = format!("repoOwner={}", item.repo().owner);
+    let repo = format!("repo={}", item.repo().name);
+    let issue = format!("item={}", item.number().0);
+    // Project の ID で書く変更も、Project の持ち主のアカウントで行う（読み書きの権限はそこにある）。
+    let found: GraphQl<LookupData> = gh_json(
+        runner,
+        &[
+            "api",
+            "graphql",
+            "-f",
+            LOOKUP_QUERY,
+            "-f",
+            &owner,
+            "-F",
+            &number,
+            "-f",
+            &repo_owner,
+            "-f",
+            &repo,
+            "-F",
+            &issue,
+        ],
+    )
+    .map_err(before_sending)?;
+    let project = found
+        .data
+        .repository_owner
+        .and_then(|owner| owner.project_v2)
+        .ok_or_else(|| missing("Project が読めない"))?;
+    let content = found
+        .data
+        .repository
+        .and_then(|repository| repository.issue_or_pull_request)
+        .ok_or_else(|| missing("Issue か PR が読めない"))?;
+    let field = project.field.ok_or_else(|| missing("Status の欄がない"))?;
+    let field_id = field.id.ok_or_else(|| missing("Status が選択式でない"))?;
+    let option = option_for(&field.options, column)
+        .ok_or_else(|| missing(&format!("Status に {column:?} に当たる選択肢がない")))?;
+
+    let project_id = format!("project={}", project.id);
+    let content_id = format!("content={}", content.id);
+    let added: GraphQl<AddData> = gh_write_json(
+        runner,
+        &[
+            "api",
+            "graphql",
+            "-f",
+            ADD_QUERY,
+            "-f",
+            &project_id,
+            "-f",
+            &content_id,
+        ],
+    )?;
+    let item_id = added.data.added.item.id;
+    let item_arg = format!("item={item_id}");
+    let field_arg = format!("field={field_id}");
+    let option_arg = format!("option={}", option.id);
+    let written: GraphQl<SetData> = gh_write_json(
+        runner,
+        &[
+            "api",
+            "graphql",
+            "-f",
+            SET_QUERY,
+            "-f",
+            &project_id,
+            "-f",
+            &item_arg,
+            "-f",
+            &field_arg,
+            "-f",
+            &option_arg,
+        ],
+    )?;
+    let written = written.data.set.item;
+    let updated = written
+        .field_value_by_name
+        .and_then(|value| value.updated_at)
+        .unwrap_or(written.updated_at);
+    Ok(ProjectItem {
+        item: item.clone(),
+        project_item_id: item_id,
+        status: Some(column),
+        updated_at: time(&updated)?,
+    })
+}
+
 impl<R: CommandRunner> BoardWriter for GitHubBoards<R> {
     fn set_column(
         &self,
@@ -319,99 +430,8 @@ impl<R: CommandRunner> BoardWriter for GitHubBoards<R> {
         item: &GitHubItem,
         column: Column,
     ) -> Result<ProjectItem, SourceError> {
-        let missing = |what: &str| {
-            SourceError::Failed(format!(
-                "GitHub Projects {} の {} 番へ {item} を書けない: {what}",
-                board.owner, board.number
-            ))
-        };
-        let owner = format!("owner={}", board.owner);
-        let number = format!("number={}", board.number);
-        let repo_owner = format!("repoOwner={}", item.repo().owner);
-        let repo = format!("repo={}", item.repo().name);
-        let issue = format!("item={}", item.number().0);
-        // Project の ID で書く変更も、Project の持ち主のアカウントで行う（読み書きの権限はそこにある）。
-        let found: GraphQl<LookupData> = self.gh(
-            &board.owner,
-            &[
-                "api",
-                "graphql",
-                "-f",
-                LOOKUP_QUERY,
-                "-f",
-                &owner,
-                "-F",
-                &number,
-                "-f",
-                &repo_owner,
-                "-f",
-                &repo,
-                "-F",
-                &issue,
-            ],
-        )?;
-        let project = found
-            .data
-            .repository_owner
-            .and_then(|owner| owner.project_v2)
-            .ok_or_else(|| missing("Project が読めない"))?;
-        let content = found
-            .data
-            .repository
-            .and_then(|repository| repository.issue_or_pull_request)
-            .ok_or_else(|| missing("Issue か PR が読めない"))?;
-        let field = project.field.ok_or_else(|| missing("Status の欄がない"))?;
-        let field_id = field.id.ok_or_else(|| missing("Status が選択式でない"))?;
-        let option = option_for(&field.options, column)
-            .ok_or_else(|| missing(&format!("Status に {column:?} に当たる選択肢がない")))?;
-
-        let project_id = format!("project={}", project.id);
-        let content_id = format!("content={}", content.id);
-        let added: GraphQl<AddData> = self.gh(
-            &board.owner,
-            &[
-                "api",
-                "graphql",
-                "-f",
-                ADD_QUERY,
-                "-f",
-                &project_id,
-                "-f",
-                &content_id,
-            ],
-        )?;
-        let item_id = added.data.added.item.id;
-        let item_arg = format!("item={item_id}");
-        let field_arg = format!("field={field_id}");
-        let option_arg = format!("option={}", option.id);
-        let written: GraphQl<SetData> = self.gh(
-            &board.owner,
-            &[
-                "api",
-                "graphql",
-                "-f",
-                SET_QUERY,
-                "-f",
-                &project_id,
-                "-f",
-                &item_arg,
-                "-f",
-                &field_arg,
-                "-f",
-                &option_arg,
-            ],
-        )?;
-        let written = written.data.set.item;
-        let updated = written
-            .field_value_by_name
-            .and_then(|value| value.updated_at)
-            .unwrap_or(written.updated_at);
-        Ok(ProjectItem {
-            item: item.clone(),
-            project_item_id: item_id,
-            status: Some(column),
-            updated_at: time(&updated)?,
-        })
+        let runner = self.accounts.runner(&self.runner, &board.owner);
+        put_in_column(&runner, board, item, column)
     }
 
     fn set_label(&self, item: &GitHubItem, label: &str, present: bool) -> Result<(), SourceError> {

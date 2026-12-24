@@ -73,10 +73,12 @@ async fn an_issue_whose_result_is_unknown_holds_the_pause_and_is_never_made_twic
         let text = refused(&app, "create_issue", an_issue()).await;
         assert!(text.contains("できたか分からない"), "{text}");
         if arrives_late {
-            // まだ見つからない間は、もう1度頼まれても、別のリポジトリの指定が変わっても作らない。
+            // まだ見つからない間は、もう1度頼まれても作らない。
             h.github.state().fail_create = false;
             let text = refused(&app, "create_issue", an_issue()).await;
             assert!(text.contains("できたか分からない"), "{text}");
+            let shown = h.ideas().await[0].error.clone().unwrap();
+            assert!(shown.contains("見つからなければ作り直す"), "{shown}");
             assert_eq!(paused(&h), BotPhase::Pausing);
             assert!(
                 held_by(&h)[0].contains("目印のある Issue"),
@@ -179,7 +181,7 @@ async fn a_pause_while_the_issue_is_being_made_waits_for_it_and_stops_the_rest()
         reply["warning"].as_str().unwrap().contains("停止中"),
         "{reply}"
     );
-    assert_eq!(sends(&h, "project"), 0);
+    assert_eq!(sends(&h, "graphql"), 0);
     assert_eq!(drive(&h), BotPhase::Paused);
     assert_eq!(h.ideas().await[0].state, IdeaState::ColumnPending);
 }
@@ -200,6 +202,61 @@ async fn a_column_whose_result_is_unknown_holds_the_pause() {
     assert!(text.contains("保護"), "{text}");
     assert_eq!(sends(&h, "/issues"), 1);
     assert_eq!(h.ideas().await.len(), 1, "送れない頼みの Idea を残さない");
+}
+
+/// コメントは届いたのに応答だけが失われたとき、頼み直すと、届いたコメントを使う。
+#[tokio::test]
+async fn a_comment_that_arrived_without_a_reply_is_used_when_asked_again() {
+    let (h, app) = auto_harness().await;
+    let review = a_review(&h).await;
+    {
+        let mut github = h.github.state();
+        github.fail_comment = true;
+        github.commented_anyway = true;
+    }
+    refused(&app, "review_idea", review.clone()).await;
+    let reply = written(&app, "review_idea", review).await;
+    assert!(reply["written"][0]["url"].is_string(), "{reply}");
+    assert_eq!(sends(&h, "/comments"), 1);
+    assert_eq!(paused(&h), BotPhase::Paused);
+}
+
+/// 看板を読めなかっただけなら、何も送っていないので、停止を妨げない。
+#[tokio::test]
+async fn an_unreadable_board_holds_nothing() {
+    let (h, app) = auto_harness().await;
+    h.github.state().unreadable_board = true;
+    let reply = written(&app, "create_issue", an_issue()).await;
+    let warning = reply["warning"].as_str().unwrap();
+    assert!(warning.contains("送る前に"), "{reply}");
+    assert_eq!(paused(&h), BotPhase::Paused);
+}
+
+/// 列だけが残った Idea の頼みも、停止中に許可されたら、行ったことにせず、判断待ちを開いたままにする。
+#[tokio::test]
+async fn an_approval_for_the_column_alone_also_waits_for_the_resume() {
+    let (h, app) = new_project_dot_harness(MemoryStore::default()).await;
+    let idea: Idea = read(h.create_idea("思いつき", "k").await).await;
+    let request = PromoteIdeaRequest {
+        project: ProjectId("p".into()),
+        repo: None,
+        content: None,
+    };
+    h.github.state().unreadable_board = true;
+    let path = format!("/v2/ideas/{}/issue", idea.id.0);
+    let left: Idea = read(h.post(&path, &request).await).await;
+    assert_eq!(left.state, IdeaState::ColumnPending);
+    h.github.state().unreadable_board = false;
+    let mut asked = an_issue();
+    asked["idea"] = idea.id.0.clone().into();
+    let reply = written(&app, "create_issue", asked).await;
+    let id = AttentionId(reply["attention"].as_str().unwrap().into());
+    assert_eq!(paused(&h), BotPhase::Paused);
+    let failed = answer(&h, &id, allow(), "paused").await;
+    error(failed, ApiErrorKind::Conflict).await;
+    resume_bot(&h);
+    let _: AttentionItem = read(answer(&h, &id, allow(), "resumed").await).await;
+    assert_eq!(h.ideas().await[0].state, IdeaState::Promoted);
 }
 
 /// 停止中に利用者が許可しても、Issue も精査も書かず、判断待ちは開いたまま残る。再開したあとに行える。

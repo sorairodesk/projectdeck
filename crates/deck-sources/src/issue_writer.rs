@@ -5,16 +5,15 @@
 //! 値は引数として渡し、シェルを通さない。利用者の本文は `-f`（そのままの文字列）で渡す。`-F` は
 //! `@` で始まる値をファイル名として読むので使わない。
 
-use deck_api::{IdeaIssue, IdeaTarget, IssueNumber, ProjectId, RepoRef, Timestamp};
+use deck_api::{
+    Column, GitHubItem, IdeaIssue, IdeaTarget, IssueNumber, ProjectId, RepoRef, Timestamp,
+};
 use serde::Deserialize;
 
-use crate::command::{SystemRunner, stderr_excerpt, write_failure};
-use crate::github::{gh_json, gh_unauthorized};
+use crate::board::put_in_column;
+use crate::command::SystemRunner;
+use crate::github::{gh_json, gh_write_json};
 use crate::{CommandRunner, GhAccounts, ProjectConfig, SourceError};
-
-/// ボードの Status で Idea の列にあたる値。
-const STATUS_FIELD: &str = "Status";
-const IDEA_OPTION: &str = "Idea";
 
 #[derive(Debug, Deserialize)]
 struct ApiIssue {
@@ -113,24 +112,7 @@ impl GitHubIssueWriter {
         owner: &str,
         args: &[&str],
     ) -> Result<T, SourceError> {
-        let output = self.accounts.runner(&*self.runner, owner).run("gh", args)?;
-        let operation = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
-        if output.code != Some(0) {
-            let what = format!("gh {operation}");
-            let message = || format!("{what}: {}", stderr_excerpt(&output));
-            // `gh project` は GraphQL の応答を出さず、文だけを出す。
-            let limited = output.stderr.to_ascii_lowercase().contains("rate limit");
-            return Err(match write_failure(&output, &what) {
-                SourceError::Failed(_) if gh_unauthorized(&output) => {
-                    SourceError::Unauthorized(message())
-                }
-                SourceError::Failed(_) if limited => SourceError::Refused(message()),
-                error => error,
-            });
-        }
-        serde_json::from_str(&output.stdout).map_err(|error| {
-            SourceError::Failed(format!("gh {operation} の応答の形が想定と違う: {error}"))
-        })
+        gh_write_json(&self.accounts.runner(&*self.runner, owner), args)
     }
 
     /// Issue を作る先を、設定の企画とリポジトリから決める。設定にないものは理由を返して断る。
@@ -291,7 +273,7 @@ impl GitHubIssueWriter {
     pub fn put_in_idea_column(
         &self,
         project: &ProjectId,
-        issue_url: &str,
+        issue: &GitHubItem,
     ) -> Result<(), SourceError> {
         let board = self
             .projects
@@ -303,41 +285,14 @@ impl GitHubIssueWriter {
         let Some(board) = board else {
             return Ok(());
         };
-        let number = board.number.to_string();
-        let owner = board.owner.as_str();
-        let _: serde::de::IgnoredAny = self.gh_write(
-            owner,
-            &[
-                "project", "item-add", &number, "--owner", owner, "--url", issue_url, "--format",
-                "json",
-            ],
-        )?;
-        let _: serde::de::IgnoredAny = self.gh_write(
-            owner,
-            &[
-                "project",
-                "item-edit",
-                &number,
-                "--owner",
-                owner,
-                "--url",
-                issue_url,
-                "--field",
-                STATUS_FIELD,
-                "--value",
-                IDEA_OPTION,
-                "--format",
-                "json",
-            ],
-        )?;
+        let runner = self.accounts.runner(&*self.runner, &board.owner);
+        put_in_column(&runner, board, issue, Column::Idea)?;
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod comment_tests {
-    use deck_api::Column;
-
     use super::*;
     use crate::CommandOutput;
     use crate::testing::FakeRunner;
@@ -449,8 +404,6 @@ mod comment_tests {
 mod tests {
     use std::sync::Arc;
 
-    use deck_api::Column;
-
     use super::*;
     use crate::testing::FakeRunner;
     use crate::{CommandOutput, GitHubBoard};
@@ -493,6 +446,76 @@ mod tests {
         ];
         let writer = GitHubIssueWriter::with_runner(projects, Box::new(Shared(runner.clone())));
         (writer, runner)
+    }
+
+    fn issue() -> GitHubItem {
+        GitHubItem::new(repo("a"), IssueNumber(9))
+    }
+
+    /// Issue を Idea の列に入れる3回の `gh`：ID を引く読み取り、足す変更、欄を書く変更。
+    fn column_lines() -> [String; 3] {
+        use crate::board::{ADD_QUERY, LOOKUP_QUERY, SET_QUERY};
+        [
+            format!(
+                "gh api graphql -f {LOOKUP_QUERY} -f owner=Owner -F number=3 -f repoOwner=owner \
+                 -f repo=a -F item=9"
+            ),
+            format!("gh api graphql -f {ADD_QUERY} -f project=P -f content=C"),
+            format!("gh api graphql -f {SET_QUERY} -f project=P -f item=I -f field=F -f option=O"),
+        ]
+    }
+
+    fn column_replies(runner: FakeRunner) -> FakeRunner {
+        let [lookup, add, set] = column_lines();
+        runner
+            .ok(
+                &lookup,
+                r#"{"data": {"repositoryOwner": {"projectV2": {"id": "P", "field":
+                    {"id": "F", "options": [{"id": "O", "name": "Idea"}]}}},
+                    "repository": {"issueOrPullRequest": {"id": "C"}}}}"#,
+            )
+            .ok(
+                &add,
+                r#"{"data": {"addProjectV2ItemById": {"item": {"id": "I"}}}}"#,
+            )
+            .ok(
+                &set,
+                r#"{"data": {"updateProjectV2ItemFieldValue": {"projectV2Item":
+                    {"updatedAt": "2026-12-01T00:00:00Z"}}}}"#,
+            )
+    }
+
+    /// 送る前の読み取りの失敗は、何も届いていない。変更の失敗は、GitHub が断ったと分かるものだけを分ける。
+    #[test]
+    fn a_failed_column_tells_whether_it_may_still_arrive() {
+        let result = |line: &str, stdout: &str, stderr: &str| {
+            let failed = CommandOutput {
+                code: Some(1),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+            };
+            let runner = column_replies(FakeRunner::default()).respond(line, Ok(failed));
+            writer(runner)
+                .0
+                .put_in_idea_column(&id("one"), &issue())
+                .unwrap_err()
+        };
+        let refused = |error: SourceError| matches!(error, SourceError::Refused(_));
+        let [lookup, add, set] = column_lines();
+        assert!(refused(result(&lookup, "", "timeout")));
+        let missing = r#"{"errors": [{"type": "NOT_FOUND", "message": "x"}]}"#;
+        for line in [&add, &set] {
+            assert!(refused(result(line, missing, "gh: x")));
+            assert!(refused(result(
+                line,
+                "",
+                "gh: API rate limit already exceeded"
+            )));
+            for unknown in ["timeout", "gh: rate limit (HTTP 502)"] {
+                let error = result(line, "", unknown);
+                assert!(matches!(error, SourceError::Failed(_)), "{error:?}");
+            }
+        }
     }
 
     fn id(text: &str) -> ProjectId {
@@ -550,26 +573,17 @@ mod tests {
     #[test]
     fn writes_with_the_account_of_the_owner() {
         let create = "gh api repos/Owner/a/issues -f title=t -f body=b";
-        let add = "gh project item-add 3 --owner Owner --url u --format json";
-        let edit = "gh project item-edit 3 --owner Owner --url u --field Status --value Idea \
-                    --format json";
-        let runner = Arc::new(
-            FakeRunner::default()
-                .ok(create, r#"{"number": 9, "html_url": "u9", "body": "b"}"#)
-                .ok(add, "{}")
-                .ok(edit, "{}"),
-        );
+        let runner = Arc::new(column_replies(
+            FakeRunner::default().ok(create, r#"{"number": 9, "html_url": "u9", "body": "b"}"#),
+        ));
         let projects = vec![config("one", &["a"], true)];
         let accounts = GhAccounts::new([("owner".to_string(), "/owner-gh".into())]);
         let writer = GitHubIssueWriter::with_runner(projects.clone(), Box::new(runner.clone()))
             .with_accounts(accounts);
         writer.create_issue(&repo("a"), "t", "b").unwrap();
-        writer.put_in_idea_column(&id("one"), "u").unwrap();
+        writer.put_in_idea_column(&id("one"), &issue()).unwrap();
         let dir = Some("/owner-gh".to_string());
-        assert_eq!(
-            *runner.dirs.lock().unwrap(),
-            [dir.clone(), dir.clone(), dir]
-        );
+        assert_eq!(*runner.dirs.lock().unwrap(), [(); 4].map(|()| dir.clone()));
 
         // 設定にない owner は、サービスの環境の gh のまま。
         let runner =
@@ -582,13 +596,10 @@ mod tests {
 
     #[test]
     fn idea_column_is_set_only_with_a_board() {
-        let add = "gh project item-add 3 --owner Owner --url u --format json";
-        let edit = "gh project item-edit 3 --owner Owner --url u --field Status --value Idea \
-                    --format json";
-        let (writer, runner) = writer(FakeRunner::default().ok(add, "{}").ok(edit, "{}"));
-        writer.put_in_idea_column(&id("two"), "u").unwrap();
+        let (writer, runner) = writer(column_replies(FakeRunner::default()));
+        writer.put_in_idea_column(&id("two"), &issue()).unwrap();
         assert!(runner.calls.lock().unwrap().is_empty());
-        writer.put_in_idea_column(&id("one"), "u").unwrap();
-        assert_eq!(*runner.calls.lock().unwrap(), [add, edit]);
+        writer.put_in_idea_column(&id("one"), &issue()).unwrap();
+        assert_eq!(*runner.calls.lock().unwrap(), column_lines());
     }
 }

@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use deck_agent::AgentError;
 use deck_api::*;
+use deck_sources::SourceError;
 use deck_store::{IdeaRecord, StoreError};
 
 use super::bot_control::{NotCreated, ToolSet, ToolTarget};
@@ -288,7 +289,17 @@ impl Service {
         let content = check_issue_text(content)?;
         let _one_at_a_time = lock(&self.promotion);
         let id = match idea {
-            Some(id) => id.clone(),
+            Some(id) => {
+                let idea = self.idea_record(id)?.idea;
+                if idea.state != IdeaState::Promoted {
+                    let target = match idea.target {
+                        Some(target) => target,
+                        None => self.issues.target(project, repo).map_err(invalid)?,
+                    };
+                    self.bot_tool_ready(&target.repo)?;
+                }
+                id.clone()
+            }
             None => {
                 let target = self.issues.target(project, repo).map_err(invalid)?;
                 // 書けないうちは、Idea も残さない。
@@ -399,7 +410,7 @@ impl Service {
                 })
             }
         };
-        let error = match created {
+        let (shown, error) = match created {
             Ok(issue) => return self.save_issue(record, issue),
             // 停止や保護で送っていないので、作成を始めなかったことにする。
             Err(NotCreated::Held(error)) => {
@@ -407,12 +418,18 @@ impl Service {
                 self.save_idea(record)?;
                 return Err(error);
             }
-            Err(NotCreated::Failed(error)) => match bot {
-                None => upstream(error),
-                Some(_) => super::bot_control::issue_failed(error),
+            // 画面からの続きは、見つからなければ作り直すので、bot に返す文とは分ける。
+            Err(NotCreated::Failed(error)) => match (bot, &error) {
+                (Some(_), SourceError::Failed(why)) => (
+                    format!(
+                        "bot が頼んだ Issue ができたか分からない。GitHub で確かめてから続ける（続けると、できた Issue を探し、見つからなければ作り直す）: {why}"
+                    ),
+                    super::bot_control::issue_failed(error),
+                ),
+                _ => (error.to_string(), upstream(error)),
             },
         };
-        record.idea.error = Some(error.message.clone());
+        record.idea.error = Some(shown);
         self.save_idea(record)?;
         Err(error)
     }
@@ -437,7 +454,8 @@ impl Service {
                 "Idea のファイルに作成先か Issue がない",
             ));
         };
-        let put = || self.issues.put_in_idea_column(&target.project, &issue.url);
+        let item = GitHubItem::new(target.repo.clone(), issue.number);
+        let put = || self.issues.put_in_idea_column(&target.project, &item);
         let put = match bot {
             None => put().map_err(upstream),
             Some(bot) => {

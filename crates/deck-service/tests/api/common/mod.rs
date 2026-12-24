@@ -467,7 +467,10 @@ pub struct GitHubState {
     /// 作成の応答を失敗にする。`created_anyway` なら Issue はできている（応答だけが失われた）。
     pub fail_create: bool,
     pub created_anyway: bool,
+    /// 看板の列の書き込みを失敗にする。
     pub fail_column: bool,
+    /// 看板の列を書く前の読み取りを失敗にする。
+    pub unreadable_board: bool,
     /// 書いたコメント（Issue の API のパスと本文）と、足したラベル（パスとラベル）（#163）。
     pub comments: Vec<(String, String)>,
     pub labels: Vec<(String, String)>,
@@ -546,12 +549,30 @@ impl CommandRunner for TestGitHub {
                 stderr: String::new(),
             })
         };
-        if args[0] == "project" {
-            return if state.fail_column {
-                failed()
-            } else {
-                ok(serde_json::json!({}))
-            };
+        if args[..2] == ["api", "graphql"] {
+            // ボードの列：ID を引く読み取り、項目を足す変更、欄を書く変更。
+            let sends = |what: &str| args.iter().any(|arg| arg.contains(what));
+            if sends("query=query") {
+                return match state.unreadable_board {
+                    true => failed(),
+                    false => ok(serde_json::json!({ "data": {
+                        "repositoryOwner": { "projectV2": { "id": "P", "field": {
+                            "id": "F", "options": [{ "id": "idea-option", "name": "Idea" }],
+                        } } },
+                        "repository": { "issueOrPullRequest": { "id": "I" } },
+                    } })),
+                };
+            }
+            if state.fail_column {
+                return failed();
+            }
+            let item = serde_json::json!({ "id": "T", "updatedAt": "2026-12-13T05:00:00Z" });
+            return ok(match sends("addProjectV2ItemById") {
+                true => serde_json::json!({ "data": { "addProjectV2ItemById": { "item": item } } }),
+                false => serde_json::json!({ "data": {
+                    "updateProjectV2ItemFieldValue": { "projectV2Item": item },
+                } }),
+            });
         }
         if args[0] == "api" && args[1].ends_with("/comments") {
             let issue = format!("/issues/{}/", state.fail_comment_on.unwrap_or(0));

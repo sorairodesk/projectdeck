@@ -9,7 +9,9 @@ use super::*;
 use crate::service::bot_control::ledger::{
     AttemptState, IssuanceKind, IssuanceRow, IssuanceState, RequestEnd,
 };
-use crate::service::bot_control::{NewIssue, Tracked, Withdraw, WriteOp, WriteTarget};
+use crate::service::bot_control::{
+    NewIssue, NotCreated, ToolSet, ToolTarget, Tracked, Withdraw, WriteOp, WriteTarget,
+};
 
 // ---- 道具 ----
 
@@ -1155,4 +1157,63 @@ fn a_refused_creation_backs_off() {
         h.wait(1);
     }
     assert_eq!(sends(&h), 3);
+}
+
+// ---- 統括 bot の道具の書き込み（#1186） ----
+
+/// 停止と再開をまたいだ許可では、道具も書かない。
+#[test]
+fn a_tool_that_began_before_a_pause_writes_nothing_after_the_resume() {
+    let h = harness();
+    let repo = repo();
+    let permit = h.service.bot_generation();
+    pause(&h);
+    assert_eq!(drive(&h), BotPhase::Paused);
+    resume(&h);
+    let idea = deck_api::IdeaId("i1".into());
+    let made = h
+        .service
+        .bot_tool_create_issue(&idea, &repo, permit, |_| panic!("送った"));
+    assert!(matches!(made, Err(NotCreated::Held(_))));
+    let to = ToolTarget {
+        repo: &repo,
+        issue: IssueNumber(1),
+        permit,
+    };
+    let set = h
+        .service
+        .bot_tool_set(&to, ToolSet::IdeaColumn, || panic!("送った"));
+    assert!(set.is_err());
+    assert!(h.service.bot_test_rows().is_empty());
+}
+
+/// 送っている途中で落ちた道具の書き込みは、起こし直したあと「分からない」になり、停止済みを妨げる。Issue は、別の
+/// リポジトリを指しても作り直さない。
+#[test]
+fn a_tool_write_lost_in_a_crash_holds_the_pause_after_the_restart() {
+    let h = harness();
+    let repo = repo();
+    let permit = h.service.bot_generation();
+    let idea = deck_api::IdeaId("i1".into());
+    h.service.bot_test_crash_at("answered:issue-create");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        h.service
+            .bot_tool_create_issue(&idea, &repo, permit, |_| Err(timeout()))
+            .is_ok()
+    }));
+    assert!(crashed.is_err());
+    restart(&h);
+    pause(&h);
+    assert_eq!(drive_later(&h), BotPhase::Pausing);
+    let rows = h.service.bot_test_rows();
+    assert_eq!(states(&rows[0]), [AttemptState::Indeterminate]);
+    cancel(&h);
+    let again = h.service.bot_tool_issue_sent(&idea).unwrap_err();
+    assert!(again.message.contains("できたか分からない"), "{again:?}");
+    assert!(
+        h.service
+            .bot_tool_issue_sent(&deck_api::IdeaId("i2".into()))
+            .unwrap()
+            .is_none()
+    );
 }

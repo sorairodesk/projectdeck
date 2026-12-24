@@ -17,7 +17,7 @@ use deck_api::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::command::{SystemRunner, stderr_excerpt};
+use crate::command::{SystemRunner, http_status, stderr_excerpt, write_failure};
 use crate::{AccountRunner, CommandRunner, Fetched, GhAccounts, SourceError, WorkSource};
 
 /// 1回の一覧で取る件数の上限。届いたら一部しか取れていないので、失敗にする。
@@ -655,6 +655,27 @@ pub(crate) fn gh_json<T: DeserializeOwned>(
 ) -> Result<T, SourceError> {
     let output = runner.run("gh", args)?;
     gh_output_json(output, args)
+}
+
+/// `gh` を使って書き、応答の JSON を読む。断られて反映されないと分かる失敗は [`SourceError::Failed`] 以外で返す。
+pub(crate) fn gh_write_json<T: DeserializeOwned>(
+    runner: &(impl CommandRunner + ?Sized),
+    args: &[&str],
+) -> Result<T, SourceError> {
+    let output = runner.run("gh", args)?;
+    if output.code == Some(0) {
+        return gh_output_json(output, args);
+    }
+    let operation = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    let error = write_failure(&output, &format!("gh {operation}"));
+    // GraphQL の利用制限と権限の不足は、HTTP の番号のない文で来る。
+    let no_status = http_status(&output.stderr).is_none();
+    let limited = output.stderr.to_ascii_lowercase().contains("rate limit");
+    Err(match error {
+        SourceError::Failed(why) if gh_unauthorized(&output) => SourceError::Unauthorized(why),
+        SourceError::Failed(why) if no_status && limited => SourceError::Refused(why),
+        error => error,
+    })
 }
 
 /// `gh` の失敗が、アカウントの問題か（認証切れ、権限の不足）。
