@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::clock::LocalMinute;
+use super::events::{Event, Watch};
 
 /// ファイルの名前（データのフォルダの中）。
 pub(in crate::service) const SCHEDULES_FILE: &str = "schedules.json";
@@ -66,6 +67,9 @@ pub(super) struct Current {
     pub(super) post: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) track: Option<TrackId>,
+    /// 出来事で動いた回なら、この回で渡す出来事。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) events: Vec<Event>,
     /// bot に頼むなら、その1通。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) wake: Option<Wake>,
@@ -110,6 +114,9 @@ pub(super) struct Entry {
     pub(super) current: Option<Current>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) last_track: Option<TrackId>,
+    /// 出来事で動く予定が、見たものとためた出来事。`None` なら、次に見たものを「見たこと」にする。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) watch: Option<Watch>,
     /// 続けて失敗した回の数。
     #[serde(default)]
     pub(super) failures: u32,

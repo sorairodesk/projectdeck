@@ -1108,6 +1108,41 @@ async fn a_long_record_says_that_older_asks_may_be_missing() {
     assert!(prompt.contains("古い頼みは省きました"));
 }
 
+/// 枠が埋まって続きを始められない間、止まりの見張りは「作業が動いていない」と知らせない（#1581）。空けば始まる。
+#[tokio::test]
+async fn a_move_that_waits_is_not_told_as_a_stall() {
+    let (h, app) = deck_with(TEAM_FIRST, 1, None).await;
+    let first = started(&h, &app, 1, "opus").await;
+    let track = TrackId(track_id(&h, 1).await);
+    crate::attention_stale::move_to(&h, &track, Column::InProgress, "wip").await;
+    h.advance(300);
+    let request = StartSessionRequest {
+        target: BindingTarget::Track(TrackId(track_id(&h, 2).await)),
+        ..start_request(SessionRole::Work, "by-user")
+    };
+    pause_bot(&h);
+    stop_by_limit(&h, &first, "t1");
+    let other = read::<SessionResponse>(h.post("/v2/sessions", &request).await).await;
+    let other = other.session.id;
+    h.emit(vec![in_state(&other, SessionState::Working)]);
+    resume_bot(&h);
+    for _ in 0..30 {
+        h.advance(300);
+        h.service.watch_stalls().unwrap();
+        look(&h);
+    }
+    assert_eq!(starts(&h).len(), 2, "空くまで待つ");
+    assert!(badge(&h, 1).await.is_some(), "待っていることは見える");
+    assert_eq!(told(&h, "作業が動いていません"), 0);
+    let open = h.state().await.attention;
+    assert!(open.is_empty(), "{open:?}");
+
+    h.emit(vec![in_state(&other, SessionState::Done)]);
+    look(&h);
+    assert_eq!(starts(&h).len(), 3);
+    assert_eq!(closes(&h), [first]);
+}
+
 /// 失敗が続いて止めている Track の作業は、次のアカウントにも回さず、利用者が再開したら回す（#1052）。枠切れは失敗に
 /// 数えないが、サブエージェントの別のモデルの枠が切れたターンの失敗は数える。
 #[tokio::test]

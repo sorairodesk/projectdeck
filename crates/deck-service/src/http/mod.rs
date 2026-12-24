@@ -411,6 +411,12 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             }
         }
     }));
+    // 予定のために読むブランチの CI。`gh` を待つので、上の予定の処理とは分ける。中で間隔をあける。
+    tasks.push(repeat(
+        service.clone(),
+        every.coordinators,
+        Service::read_branch_ci,
+    ));
     // 作業セッションが書いている PR の CI。全件の取得より短い間隔で、その PR だけを読む。
     if let Some(period) = every.work_prs {
         tasks.push(repeat(service, period, Service::poll_work_prs));

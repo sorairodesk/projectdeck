@@ -156,6 +156,37 @@ async function main() {
       await panel.getByText("保存しました").waitFor();
       assert.deepEqual(at.errors, []);
     },
+    async "出来事で動く予定も、作って直せる"() {
+      const at = await open();
+      const { panel } = at;
+      await button(panel, "予定を足す").click();
+      const form = panel.getByRole("group", { name: "予定を足す" });
+      await form.getByLabel("名前").fill("赤い CI");
+      await form.getByLabel("作る Track の題").fill("CI を直す");
+      assert.equal(await form.getByLabel("CI を見るブランチ").isVisible(), false);
+      await form.getByLabel("いつ").selectOption("red");
+      assert.equal(await form.getByLabel("時刻").isVisible(), false);
+      await form.getByLabel("CI を見るブランチ").fill("develop");
+      await form.getByLabel("赤と数えない job").fill("audit\ncoverage");
+      await button(form, "保存").click();
+      await panel.getByText("見るリポジトリを選んでください").waitFor();
+      await form.getByLabel("リポジトリ").selectOption({ index: 1 });
+      await sound(at, "出来事の作る欄");
+      await shot(at, "form-event-dark");
+      await button(form, "保存").click();
+      const made = row(at, "赤い CI");
+      await made.getByText("develop の CI が赤くなったとき").waitFor();
+
+      await button(made, "直す").click();
+      const edit = panel.getByRole("group", { name: "「赤い CI」を直す" });
+      assert.equal(await edit.getByLabel("赤と数えない job").inputValue(), "audit\ncoverage");
+      await edit.getByLabel("いつ").selectOption("pr");
+      assert.equal(await edit.getByLabel("CI を見るブランチ").isVisible(), false);
+      await button(edit, "保存").click();
+      await made.getByText("PR が開いたとき", { exact: true }).waitFor();
+      await remove(at, made);
+      assert.deepEqual(at.errors, []);
+    },
     async "狭い画面でも、はみ出さずに作れる"() {
       const at = await open({ mobile: true, theme: "light" });
       const { panel } = at;
