@@ -25,6 +25,8 @@
 //! （`create_issue` は企画の「Idea から Issue を作るときの設定」を見る）。
 //! `report_deck_issue`（`service/deck_reports.rs`、#796）は、受け持ちの外の Deck のリポジトリに、Deck 自身の
 //! 不具合の Issue を作る。動いている版のリポジトリを持つ企画があるときだけ出す。
+//! `collect_release_material`（`service/release_candidate.rs`、#252）は、main へ入れる前の材料を集めて利用者に聞くよう
+//! 頼むだけで、答えることも PR を作ることもできない。マージキューを設定したリポジトリがあるときだけ出す。
 //! `enqueue_pr`（マージキューに入れる）は merge と本番投入の承認になるので、企画の設定は見ず、config.json の
 //! `merge_queue` の `dot_enqueue` が `auto` でなければ開く。承認の設定を
 //! 変えるツールと、判断待ちに答えるツールは出さない。
@@ -447,7 +449,7 @@ fn tools() -> Value {
     ])
 }
 
-/// dot のツール。Slack と Deck の不具合の報告は、使えるときだけ出す。
+/// dot のツール。Slack・Deck の不具合の報告・main へ入れる前の材料は、使えるときだけ出す。
 pub(crate) fn dot_tools(service: &Service) -> Value {
     let mut list = tools();
     if service.slack_enabled()
@@ -459,6 +461,11 @@ pub(crate) fn dot_tools(service: &Service) -> Value {
         && let Some(items) = list.as_array_mut()
     {
         items.push(crate::service::report_deck_issue_tool());
+    }
+    if service.releases_enabled()
+        && let Some(items) = list.as_array_mut()
+    {
+        items.push(crate::service::collect_release_tool());
     }
     list
 }
@@ -942,6 +949,7 @@ fn call(
         "report_deck_issue" => service.dot_report_deck_issue(coordinator, arguments),
         "ask_user" => service.dot_ask(coordinator, arguments),
         "supersede_asks" => service.dot_supersede_asks(coordinator, arguments),
+        "collect_release_material" => service.dot_collect_release(coordinator, arguments),
         "request_go_ahead" => service.dot_request_go_ahead(coordinator, arguments),
         "post_to_gateway" => service.dot_post_to_gateway(coordinator, arguments),
         "create_track" => {
