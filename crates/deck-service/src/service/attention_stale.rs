@@ -250,6 +250,28 @@ pub(super) fn same_work(state: &StoredState, session: &SessionId, other: &Sessio
         .any(|target| mine.contains(target))
 }
 
+/// `session` に紐づく Issue の作業。
+fn works_of<'a>(state: &'a StoredState, session: &SessionId) -> impl Iterator<Item = &'a WorkRef> {
+    let bound = state.bindings.iter().filter(move |b| &b.session == session);
+    bound.filter_map(|b| match &b.target {
+        BindingTarget::Work(work) => Some(work),
+        BindingTarget::Track(_) | BindingTarget::Project(_) => None,
+    })
+}
+
+/// 同じ Track の `session` が、`work` の作業か。[`same_work`] と違い、Issue に紐づかない会話は、どの Issue も進め得る
+/// ので `true`。
+pub(super) fn works_on(state: &StoredState, session: &SessionId, work: &WorkRef) -> bool {
+    let mut works = works_of(state, session).peekable();
+    works.peek().is_none() || works.any(|bound| bound == work)
+}
+
+/// 同じ Track の `other` が、`session` と同じ作業を進め得るか。見方は [`works_on`] と同じ。
+pub(super) fn may_continue(state: &StoredState, session: &SessionId, other: &SessionId) -> bool {
+    let mut works = works_of(state, session).peekable();
+    works.peek().is_none() || works.any(|work| works_on(state, other, work))
+}
+
 /// セッションに紐づく Track に、`since` かあとに作業中の列にいたもの（今いるものを含む）があるか。更新が
 /// `since` より前なら、列もそのときから変わっていないので、記録を読まない。
 fn worked_since(state: &Look<'_>, session: &SessionId, since: Timestamp) -> bool {
