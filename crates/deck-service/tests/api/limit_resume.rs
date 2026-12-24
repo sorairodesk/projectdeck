@@ -396,9 +396,10 @@ async fn a_new_conversation_for_the_track_wins() {
 #[tokio::test]
 async fn a_conversation_that_cannot_go_on_is_told_once() {
     let (h, _app, id) = stopped().await;
-    let mut unknown = h.runtime.0.lock().unwrap();
-    unknown.write_unknown.insert(id.clone());
-    drop(unknown);
+    {
+        let mut runtime = h.runtime.0.lock().unwrap();
+        runtime.write_unknown.insert(id.clone());
+    }
     h.advance(BACK);
     h.advance(600);
     assert_eq!(asked(&h, &id), 0);
@@ -569,6 +570,10 @@ async fn a_track_stopped_after_failures_waits_for_the_user() {
     look(&h);
     h.advance(600);
     assert_eq!(asked(&h, &id), 1);
+    // bot には、重ねて始めるよう頼まない（#1593）。
+    look(&h);
+    assert_eq!(told(&h, "進むもの: 作業のセッション"), 1);
+    assert_eq!(told(&h, "send_to_session で続けてください"), 0);
 }
 
 /// 利用枠切れでない失敗と、利用者が止めたターンには、続きを頼まない。
@@ -1033,7 +1038,7 @@ fn pause_and_put_off(h: &Harness, id: &SessionId) {
         stopped_by_other: false,
     };
     h.runtime.0.lock().unwrap().fake.pending_stops.push(stop);
-    h.owned_state(&id, SessionState::Interrupted, SessionRole::Work);
+    h.owned_state(id, SessionState::Interrupted, SessionRole::Work);
     h.service.stop_drain().unwrap();
     h.advance(10);
 }
