@@ -86,6 +86,8 @@ pub struct RuntimeState {
     pub write_unknown: HashSet<SessionId>,
     /// 作業中に割り込めないセッション（[`AgentRuntime::can_send_now`]）。
     pub no_interrupt: HashSet<SessionId>,
+    /// 閉じても消えないプロセス。
+    pub stuck: Vec<SessionId>,
 }
 
 /// [`FakeAgentRuntime`] に、本物の deck-agent が出す出来事を足した差し替え。
@@ -133,6 +135,10 @@ impl AgentRuntime for TestRuntime {
 
     fn take_waiting(&mut self) -> Vec<WaitingMessages> {
         self.0.lock().unwrap().fake.take_waiting()
+    }
+
+    fn unreaped(&self) -> Vec<SessionId> {
+        self.0.lock().unwrap().stuck.clone()
     }
 
     fn left_nothing(&self, id: &SessionId) -> bool {
@@ -261,6 +267,9 @@ impl AgentRuntime for TestRuntime {
 
     fn close(&mut self, id: &SessionId) -> Result<(), AgentError> {
         let mut state = self.0.lock().unwrap();
+        if state.stuck.contains(id) {
+            return Err(AgentError::NotReaped);
+        }
         state.fake.close(id)?;
         let closing = state.on_close.remove(id).unwrap_or_default();
         state.pending.extend(closing);
