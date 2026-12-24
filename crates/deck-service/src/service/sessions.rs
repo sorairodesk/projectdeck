@@ -552,8 +552,10 @@ impl Service {
         self.note_agent_config(&started.id, &used);
         self.note_launch(&started.id, stamp);
         self.pump_locked(runtime);
-        screen.bind(&started.id);
         let response = self.bind_started(&started.id, targets, settings);
+        if response.is_ok() {
+            screen.bind(&started.id);
+        }
         if response.is_ok()
             && let Some(dir) = &setup_dir
         {

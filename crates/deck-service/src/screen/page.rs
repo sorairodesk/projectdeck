@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use serde_json::{Value, json};
 
-use super::browser::{Browser, CALL_WAIT, Order};
+use super::browser::{Browser, CALL_WAIT, Nest, Order};
 use super::exit::{Denied, told};
 use super::list::{LINE_MAX, Line, NAME_MAX, READ_MAX, Tree, lines};
 use super::text::{clip, cut, hide_words, tidy};
@@ -111,6 +111,8 @@ struct Heard {
     waiting: HashMap<String, (String, String)>,
     /// 最後に通信か読み込みがあった時刻。
     active: Instant,
+    /// いちばん上の枠の文書が替わった回数（読み直しも数える）。
+    documents: u64,
 }
 
 /// 覚えておく、要求の宛先と、返事を待っている要求の数。
@@ -220,6 +222,7 @@ impl Heard {
                 self.active = Instant::now();
                 let (frame, loader) = (&params["frame"]["id"], &params["frame"]["loaderId"]);
                 let top = params["frame"]["parentId"].is_null();
+                self.documents += u64::from(top);
                 self.waiting
                     .retain(|_, (of, by)| *loader == **by || !top && *frame != **of);
             }
@@ -307,7 +310,7 @@ fn console_text(args: &[Value]) -> String {
 
 impl Page {
     /// ブラウザを起こし、タブを1つ用意する。`proxy` は出口、`port` は dev server。
-    pub fn new(chrome: &Path, dirs: &Path, proxy: u16, port: u16) -> Result<Self, String> {
+    pub fn new(chrome: &Path, nest: &Nest, proxy: u16, port: u16) -> Result<Self, String> {
         let heard = Arc::new(Mutex::new(Heard {
             target: String::new(),
             errors: VecDeque::new(),
@@ -315,16 +318,17 @@ impl Page {
             asked: BTreeSet::new(),
             waiting: HashMap::new(),
             active: Instant::now(),
+            documents: 0,
         }));
         let mark = crate::new_trace_secret().map_err(|error| format!("乱数を作れない: {error}"))?;
         let mark = mark.iter().take(8).map(|b| format!("{b:02x}")).collect();
         let hearing = Arc::clone(&heard);
-        let browser = Arc::new(Browser::launch(
+        let browser = Browser::launch(
             chrome,
-            dirs,
+            nest,
             proxy,
             Box::new(move |event| lock(&hearing).hear(event)),
-        )?);
+        )?;
         let made = browser.call(None, "Target.createTarget", json!({"url": "about:blank"}))?;
         let target = made["targetId"].as_str().unwrap_or("").to_owned();
         lock(&heard).target.clone_from(&target);
@@ -371,6 +375,11 @@ impl Page {
         page.call("Network.setCacheDisabled", json!({"cacheDisabled": true}))?;
         page.call("Network.setBypassServiceWorker", json!({"bypass": true}))?;
         Ok(page)
+    }
+
+    /// 文書が替わった回数。ページの中の移動（`#` など）では増えない。
+    pub fn documents(&self) -> u64 {
+        lock(&self.heard).documents
     }
 
     /// 次からの操作を、`limit` までに終わらせる。
