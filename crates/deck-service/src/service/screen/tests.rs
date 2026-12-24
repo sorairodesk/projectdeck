@@ -412,7 +412,7 @@ fn a_revived_session_gets_new_tools() {
     runtime.fail_start = true;
     let revive = |runtime: &mut FakeAgentRuntime| {
         deck.service
-            .revive_if_unknown(runtime, &id, StartedBy::Manual)
+            .revive_if_unknown(runtime, &id, StartedBy::Manual, false)
     };
     revive(&mut runtime).unwrap_err();
     assert_eq!(only_grant(&deck).0, before);
@@ -449,7 +449,7 @@ fn a_forked_work_counts_as_just_started() {
         prompt: None,
         idempotency_key: IdempotencyKey("f1".into()),
     };
-    let forked = deck.service.fork_session(&parent, request).unwrap();
+    let forked = deck.service.fork_session(&parent, request, false).unwrap();
     assert_eq!(forked.session.id.0, "fake-session-3");
     assert_eq!(starting(), 1);
 }
@@ -460,6 +460,7 @@ fn by_bot(service: &Service, id: &SessionId) {
         session: id.0.clone(),
         bot: Some("dot-1".into()),
         provider: Value::Null,
+        bot_work: false,
     };
     service
         .bot_write_session_origin(&id.0, serde_json::to_string(&origin).unwrap())

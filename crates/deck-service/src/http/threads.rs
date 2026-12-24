@@ -21,6 +21,7 @@ pub(super) fn dispatch(
         params,
         headers,
         payload,
+        authenticated,
         ..
     } = *req;
     // ひな形の `{…}` の数だけ値がある。
@@ -36,7 +37,8 @@ pub(super) fn dispatch(
         }
         ThreadRoute::SendThreadMessage => {
             let thread = ThreadId(param(0));
-            json(service.send_thread_message(&thread, body(headers, payload)?)?)
+            let person = super::person::sessions_person(service, headers, authenticated);
+            json(service.send_thread_message(&thread, body(headers, payload)?, person)?)
         }
         ThreadRoute::GetThreadPostMedia => {
             let (path, content_type) = service.thread_post_media(&ThreadPostId(param(0)))?;

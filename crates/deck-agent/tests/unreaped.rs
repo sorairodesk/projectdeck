@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use deck_agent::{
     AgentError, AgentRuntime, ClaudeCodeExecutor, ClaudeRuntime, CliChild, CliInput, CliLauncher,
-    CliReader, CliWriter, Executor, ExecutorSession, HeldChild, ImageInput, LaunchFailure,
+    CliReader, CliWriter, Executor, ExecutorSession, Fence, HeldChild, ImageInput, LaunchFailure,
     LaunchSpec, PermissionDecision, PoolLimits, ProcessExit, ProcessPool, Readiness, SessionOutput,
-    StartFrom, StopPort,
+    StartFrom, StartedBy, StopPort,
 };
 use deck_api::{AgentSession, DeckEvent, HostId, SessionId, SessionState, Timestamp, TurnId};
 use serde_json::{Value, json};
@@ -477,6 +477,35 @@ fn closing_together_shares_the_limit_too() {
     assert_eq!(ends(&runtime.drain_events(), &ids[2]), 1);
 }
 
+/// 子孫が残るセッションが何個あっても、まとめて終わらせる時間は1つ分。全部の上限も超えない。後で消えれば、終わりが1回出る。
+#[test]
+fn closing_together_shares_the_wait_for_descendants() {
+    let ms = Duration::from_millis;
+    for (grace, all) in [(ms(300), ms(10_000)), (ms(5000), ms(400))] {
+        let launcher = Launcher::default();
+        let mut runtime = ClaudeRuntime::new(launcher.clone(), HostId("host".into()))
+            .with_close_grace(grace)
+            .with_close_all_limit(all);
+        launcher.plan(Plan {
+            descendants: Some(u32::MAX),
+            ..Plan::default()
+        });
+        let ids: Vec<_> = (0..8)
+            .map(|_| runtime.start(LaunchSpec::work("/work")).unwrap().id)
+            .collect();
+        let started = Instant::now();
+        let closed = runtime.close_all(&ids);
+        assert!(started.elapsed() < ms(1000), "{:?}", started.elapsed());
+        assert_eq!(closed, vec![Err(AgentError::DescendantsRunning); 8]);
+        assert_eq!(runtime.unreaped().len(), 8);
+        for at in 0..8 {
+            launcher.child(at).descendants.store(0, SeqCst);
+        }
+        let events = drain_until(&mut runtime, |r| r.live_sessions().is_empty());
+        assert!(ids.iter().all(|id| ends(&events, id) == 1), "{events:?}");
+    }
+}
+
 /// 標準出力だけを閉じた子は、`close` を呼ばなくても、消えるまで終わりにしない。
 #[test]
 fn an_end_is_told_only_after_the_child_is_gone_even_without_a_close() {
@@ -592,13 +621,21 @@ fn ended_by(port: &StopPort) -> bool {
 type Pool = ProcessPool<ClaudeRuntime<Launcher>>;
 
 fn pool(launcher: &Launcher, max: u32, idle_stop_secs: Option<u32>) -> (Pool, Arc<AtomicI64>) {
+    pool_on(runtime(launcher), max, idle_stop_secs)
+}
+
+fn pool_on(
+    runtime: ClaudeRuntime<Launcher>,
+    max: u32,
+    idle_stop_secs: Option<u32>,
+) -> (Pool, Arc<AtomicI64>) {
     let clock = Arc::new(AtomicI64::new(1_000_000));
     let time = Arc::clone(&clock);
     let limits = PoolLimits {
         max_live_processes: Some(max),
         idle_stop_secs,
     };
-    let runtime = runtime(launcher).with_reap_limit(Duration::from_millis(100));
+    let runtime = runtime.with_reap_limit(Duration::from_millis(100));
     let pool = ProcessPool::new(runtime, limits, HostId("host".into()))
         .with_clock(move || Timestamp::from_unix_secs(time.load(SeqCst)).unwrap());
     (pool, clock)
@@ -773,6 +810,42 @@ fn an_idle_chat_that_would_not_die_goes_on_as_if_nothing_happened() {
     assert_eq!(spec.start, StartFrom::Resume(id.clone()));
     assert_eq!(ends(&events, &id), 0, "{events:?}");
     assert_eq!(state(&events, &id), Some(SessionState::Working));
+}
+
+/// 止めた子が消えるのを待っている会話に、Deck の画面の人が話しかけたら、消えたあと、bot の停止中も起きる。ほかの発言
+/// だけなら、再開を待つ（#1455）。
+#[test]
+fn a_persons_message_wakes_a_chat_being_stopped_even_while_paused() {
+    // `row` は、画面の人の発言を呼ぶ側が持っている形。
+    for (person, row) in [(false, false), (true, false), (true, true)] {
+        let launcher = Launcher::default();
+        let port = StopPort::new(1);
+        let (mut pool, clock) =
+            pool_on(runtime(&launcher).with_stop_port(port.clone()), 1, Some(60));
+        launcher.plan(STUCK);
+        let mut users = chat("最初");
+        users.started_by = StartedBy::Manual;
+        let id = pool.start(users).unwrap().id;
+        finish_turn(&mut pool, &id, &launcher.child(0));
+        launcher.plan(Plan::default());
+        clock.fetch_add(60, SeqCst);
+        pool.drain_events();
+        assert_eq!(pool.unreaped(), std::slice::from_ref(&id));
+        let sent = match person && !row {
+            true => pool.send_by_person(&id, "続き", false),
+            false => pool.send(&id, "続き"),
+        };
+        assert!(sent.unwrap().queued);
+        port.set_fence(Fence::Paused);
+        pool.note_person_waits(&id, row);
+        launcher.child(0).vanish();
+        drain_until(&mut pool, |pool| pool.unreaped().is_empty());
+        drain_for(&mut pool, Duration::from_millis(100));
+        assert_eq!(launcher.launched(), 1 + usize::from(person));
+        if person {
+            assert_eq!(launcher.said()[1], ["続き"]);
+        }
+    }
 }
 
 /// 続きから起こすのに失敗して子が残っている間は、同じ会話を、中の runtime に頼まずに断る。

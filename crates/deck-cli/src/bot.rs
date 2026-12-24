@@ -278,6 +278,7 @@ pub fn bot_lines(status: &BotControlStatus, offset_secs: i32) -> Vec<String> {
             (None, None) => String::new(),
         };
         lines.extend(Some(told).filter(|t| !t.is_empty()));
+        lines.extend(status.still_yours().map(Into::into));
         if let Some(note) = &status.note {
             lines.push(format!("メモ：{note}"));
         }
@@ -585,6 +586,7 @@ mod tests {
             [
                 "bot を止めています",
                 "止めたのは 12/13 00:00、画面 から",
+                "止まるのは bot だけです。あなたは、画面から作業を始めたり、自分の会話を続けたりできます。",
                 "メモ：PR を手で直す",
                 "停止中になるのを妨げているもの（1 件）",
                 "  - まだ動いている作業がある（Deck 全体）",

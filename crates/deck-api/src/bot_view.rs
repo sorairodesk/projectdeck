@@ -319,6 +319,13 @@ impl BotControlStatus {
             .collect()
     }
 
+    /// 止めている間も、画面からできること（#1455）。画面から操作できない Deck（`read_only`）では言わない。
+    pub fn still_yours(&self) -> Option<&'static str> {
+        (self.phase != BotPhase::Running && self.read_only.is_none()).then_some(
+            "止まるのは bot だけです。あなたは、画面から作業を始めたり、自分の会話を続けたりできます。",
+        )
+    }
+
     /// 確かめていない、再起動の前の実行についての注意（停止済みだけ。停止済みを妨げないので、別に出す）。
     pub fn unknown_boots_text(&self) -> Option<String> {
         let unknown = self.prior_boots.as_ref()?.unknown;
@@ -414,15 +421,11 @@ impl BotControlStatus {
                         Some("続くもの"),
                         &[
                             "自動レビュー、クラウドと窓口のエージェント",
-                            "あなたが始めて動いている作業（bot が仕事を頼んだ会話は、手が空くと終わります）",
+                            "あなたが画面から始める作業と、あなたの会話（bot が仕事を頼んだ会話は、手が空くと終わり、再開するまで起こせません）",
                             "開いているターミナルと、その中で動いているコマンド（エージェントが開いた分も残ります。画面の「その他」にある「ターミナル」で閉じられます）",
                             "もう自動マージが有効な PR の merge",
                             "利用枠切れで止まった会話の24時間の数え（過ぎると、再開しても自動では続けません）",
                         ],
-                    ),
-                    part(
-                        Some("止めている間、あなたもできないこと"),
-                        &["新しい作業を始める、止まっている会話や bot に話しかける"],
                     ),
                 ],
                 button: "止める",
@@ -802,6 +805,21 @@ mod tests {
         assert_eq!(shown.len(), 2, "{shown:?}");
         assert_eq!(shown[0], "example/a は Deck 全体 と重なる");
         assert!(shown[1].contains("記録を読めない"));
+    }
+
+    #[test]
+    fn what_stays_yours_is_told_while_stopped_unless_the_screen_cannot_act() {
+        for (phase, told) in [
+            (BotPhase::Running, false),
+            (BotPhase::Pausing, true),
+            (BotPhase::Paused, true),
+            (BotPhase::Resuming, true),
+        ] {
+            let mut now = status(phase);
+            assert_eq!(now.still_yours().is_some(), told, "{phase:?}");
+            now.read_only = Some("トークンがない".into());
+            assert_eq!(now.still_yours(), None);
+        }
     }
 
     #[test]

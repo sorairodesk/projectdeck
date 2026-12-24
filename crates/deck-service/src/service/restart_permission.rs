@@ -281,7 +281,7 @@ impl Service {
             return self.bot_send_to_session(runtime, session, &text, &[]);
         }
         // 利用者が再開を選んだときだけ、手動の作業のままにする。
-        self.revive_if_unknown(runtime, session, StartedBy::Manual)?;
+        self.revive_if_unknown(runtime, session, StartedBy::Manual, false)?;
         self.ensure_not_restoring(session)?;
         match self.send_noting(runtime, session, &text, &[]) {
             Ok(outcome) => Ok(BotSent::Sent(outcome)),
@@ -376,6 +376,27 @@ pub(crate) struct SessionOrigin {
     pub bot: Option<String>,
     /// 起動したときのプロバイダー（診断用。判別には使わない）。
     pub provider: serde_json::Value,
+    /// bot が仕事を頼んだ（`user_run.rs`、#1455）。手動で始めた会話と、担当の bot なしで Deck が始めた会話に付く。
+    /// 前の版は読み飛ばす。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bot_work: bool,
+}
+
+impl SessionOrigin {
+    pub(super) fn new(session: &SessionId, bot: Option<String>) -> Result<Self, ApiError> {
+        Ok(Self {
+            session: session.0.clone(),
+            bot,
+            provider: serde_json::to_value(deck_api::Provider::ClaudeCode)
+                .map_err(super::internal)?,
+            bot_work: false,
+        })
+    }
+
+    /// bot が始めたか、bot が仕事を頼んだ会話か。
+    pub(super) fn is_bots(&self) -> bool {
+        self.bot.is_some() || self.bot_work
+    }
 }
 
 /// 保存した起動元のうち、bot が起こしたセッションの ID。読めなければ空（抑制の対象を増やさない）。
@@ -400,6 +421,28 @@ pub(super) fn is_bot_owned(
 mod tests {
     use super::*;
 
+    /// 仕事を頼んだ印の付いた行も、前の版（この欄を知らない）が読める。利用者の会話には、欄を足さない。
+    #[test]
+    fn a_row_marked_with_bot_work_is_still_read_by_the_previous_version() {
+        #[derive(serde::Deserialize)]
+        struct Before {
+            session: String,
+            bot: Option<String>,
+            #[allow(dead_code)]
+            provider: serde_json::Value,
+        }
+        let mut origin = SessionOrigin::new(&SessionId("a".into()), None).unwrap();
+        let plain = serde_json::to_string(&origin).unwrap();
+        assert!(!plain.contains("bot_work"), "{plain}");
+        assert!(!origin.is_bots());
+        origin.bot_work = true;
+        assert!(origin.is_bots());
+        let body = serde_json::to_string(&origin).unwrap();
+        let before: Before = serde_json::from_str(&body).unwrap();
+        assert_eq!((before.session.as_str(), before.bot), ("a", None));
+        assert!(bot_origin_ids(vec![("a".into(), body)]).is_empty());
+    }
+
     #[test]
     fn only_origins_launched_by_a_bot_count_as_bot_owned() {
         let doc = |id: &str, bot: Option<&str>| {
@@ -409,6 +452,7 @@ mod tests {
                     session: id.into(),
                     bot: bot.map(Into::into),
                     provider: serde_json::json!("claude_code"),
+                    bot_work: false,
                 })
                 .unwrap(),
             )

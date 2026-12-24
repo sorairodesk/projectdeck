@@ -1,11 +1,11 @@
 //! 送る欄の順番待ち（`deck_api::Route` の外。`deck_api::queue_paths`）。
 
 use deck_api::{
-    CoordinatorId, QueuedMessage, QueuedMessageId, QueuedMessageList, SessionId,
+    CoordinatorId, QueuedMessage, QueuedMessageId, QueuedMessageList, SESSIONS_SCREEN, SessionId,
     UpdateQueuedMessageRequest, queue_paths,
 };
 
-use super::{ClientError, json_call, json_text};
+use super::{ClientError, REQUEST_TIMEOUT_MS, json_call, json_text, screen_send};
 
 /// 作業のセッションへ送って、まだ渡していない発言（`GET /v2/sessions/{session}/queue`）。
 pub async fn fetch_session_queue(session: &SessionId) -> Result<QueuedMessageList, ClientError> {
@@ -23,7 +23,16 @@ pub async fn update_queued_message(
     text: &str,
 ) -> Result<QueuedMessage, ClientError> {
     let body = json_text(&UpdateQueuedMessageRequest { text: text.into() })?;
-    json_call("PUT", &queue_paths::message(id), Some(body)).await
+    // 画面の印がないと、サービスは、画面の外から書き直したものとして扱う（#1455）。
+    let path = queue_paths::message(id);
+    screen_send(
+        "PUT",
+        &path,
+        SESSIONS_SCREEN,
+        Some(body),
+        REQUEST_TIMEOUT_MS,
+    )
+    .await
 }
 
 /// まだ渡していない発言を取り消す（`DELETE /v2/queued-messages/{queued}`）。

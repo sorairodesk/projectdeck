@@ -438,3 +438,57 @@ fn nothing_is_sent_after_a_pause_has_returned_however_they_race() {
     });
     assert!(!sent(&runtime).is_empty());
 }
+
+fn origin(h: &Harness) -> Option<String> {
+    let inner = lock(&h.service.inner);
+    let table = deck_store::BotTable::SessionOrigins;
+    inner.store.bot_doc(table, &session().0).unwrap()
+}
+
+/// 利用者が始めた会話も、bot の文を1度受けたら、停止中に利用者の会話として起こさない（#1455）。担当の bot を決めずに
+/// 送った文でも、起動元の行に残る。
+#[test]
+fn a_session_that_took_a_bot_message_is_no_longer_the_users_alone() {
+    let (h, runtime) = sending();
+    assert!(h.service.user_may_run(&session()));
+    assert!(origin(&h).is_none());
+    assert!(matches!(bot_send(&h, "直して"), BotSent::Sent(_)));
+    assert!(!h.service.user_may_run(&session()));
+    let row = origin(&h).unwrap();
+    assert!(row.contains(r#""bot":null"#) && row.contains(r#""bot_work":true"#));
+    // 起動した bot が残っている行は、書き換えない。
+    let by_dot = r#"{"session":"worker","bot":"dot-1","provider":null}"#;
+    let write = |body: &str| {
+        h.service
+            .bot_write_session_origin(&session().0, body.into())
+            .unwrap();
+    };
+    write(by_dot);
+    state(&h, SessionState::Idle);
+    assert!(matches!(bot_send(&h, "続けて"), BotSent::Sent(_)));
+    assert_eq!(origin(&h).unwrap(), by_dot);
+    // 残せなければ、渡さない。読めない行は書き換えない。
+    write("{");
+    state(&h, SessionState::Idle);
+    let mut runtime_lock = lock(&h.service.runtime);
+    let refused = h
+        .service
+        .bot_send_to_session(runtime_lock.as_mut(), &session(), "もう一度", &[]);
+    drop(runtime_lock);
+    assert!(refused.unwrap_err().message.contains("記録できない"));
+    assert_eq!(sent(&runtime), ["直して", "続けて"]);
+    assert_eq!(lock(&runtime.marks).len(), 2);
+    assert_eq!(origin(&h).unwrap(), "{");
+    assert!(!h.service.user_may_run(&session()));
+}
+
+/// 担当の bot がいる会話は、起動元の行がなくても、停止中に利用者の会話として起こさない（#1455）。
+#[test]
+fn a_session_assigned_to_a_bot_is_not_the_users_alone() {
+    let (h, _) = sending();
+    assert!(h.service.user_may_run(&session()));
+    h.service
+        .assign_worker(&session(), &CoordinatorId("dot-1".into()));
+    assert!(origin(&h).is_none());
+    assert!(!h.service.user_may_run(&session()));
+}

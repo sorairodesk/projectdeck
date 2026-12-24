@@ -358,7 +358,7 @@ fn notice_text(track: &Track, state: &StoredState) -> String {
         .iter()
         .map(String::as_str)
         .filter(|lane| {
-            let holder = holders.get(&(&track.project, *lane));
+            let holder = holders.first(&track.project, lane);
             holder.is_some_and(|holder| holder.id == track.id)
         })
         .collect();

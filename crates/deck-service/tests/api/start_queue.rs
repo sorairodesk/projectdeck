@@ -861,6 +861,12 @@ async fn wait_after(h: &Harness, issue: u32, before: &Track) {
     let _: Track = read(h.post(&path, &after).await).await;
 }
 
+/// Issue の Track を、もう終わっている Track の後ろに並べ、自動で始めることにする。
+pub(crate) async fn wait_after_done(h: &Harness, issue: u32) {
+    let before = done_track(h).await;
+    wait_after(h, issue, &before).await;
+}
+
 async fn done_track(h: &Harness) -> Track {
     let create = CreateTrackRequest {
         column: Column::Done,
@@ -1293,14 +1299,14 @@ async fn add_issue(h: &Harness, issue: u32) {
 
 /// stdout に出す行を試験が送る、自分では終わらない偽の `claude`。
 #[derive(Clone, Default)]
-struct OpenCli {
-    script: Arc<deck_agent::fake::FakeCliLauncher>,
+pub(crate) struct OpenCli {
+    pub(crate) script: Arc<deck_agent::fake::FakeCliLauncher>,
     /// 起こした順の `claude`。
-    opened: Arc<Mutex<Vec<Opened>>>,
+    pub(crate) opened: Arc<Mutex<Vec<Opened>>>,
 }
 
 /// 起こした `claude` 1つの、stdout の送り口。
-struct Opened {
+pub(crate) struct Opened {
     sender: std::sync::mpsc::Sender<String>,
     sent: usize,
     /// 読む側が、行を読みに来た回数。`sent + 1` になれば、送った行はすべて読み終えている。
@@ -1309,13 +1315,13 @@ struct Opened {
 
 impl OpenCli {
     /// 最後に起こした `claude` の番号。
-    fn last(&self) -> usize {
+    pub(crate) fn last(&self) -> usize {
         self.opened.lock().unwrap().len() - 1
     }
 
     /// `index` の `claude` のターンを終える。読む側が行を受け取り終えるまで待つので、あとで時計を進めても
     /// 遅れて届く行はない。
-    fn finish_turn(&self, index: usize) {
+    pub(crate) fn finish_turn(&self, index: usize) {
         let mut opened = self.opened.lock().unwrap();
         let cli = &mut opened[index];
         for line in [
@@ -1335,7 +1341,7 @@ impl OpenCli {
     }
 }
 
-struct OpenLines(std::sync::mpsc::Receiver<String>, Arc<AtomicUsize>);
+pub(crate) struct OpenLines(std::sync::mpsc::Receiver<String>, Arc<AtomicUsize>);
 
 impl deck_agent::CliReader for OpenLines {
     fn read_line(&mut self) -> Result<Option<String>, deck_agent::AgentError> {
@@ -1394,9 +1400,10 @@ fn wired() -> (Harness, OpenCli, Arc<std::sync::atomic::AtomicI64>) {
     (h, cli, time)
 }
 
-/// 停止中は、新しいプロセスを1つも起こさない。利用者が画面から始める作業も断り、再開すれば始まる。
+/// 停止中は、画面の人と分からない要求では、新しいプロセスを1つも起こさない。再開すれば始まる。画面の人の要求は
+/// `start_while_paused.rs` で見る。
 #[tokio::test]
-async fn nothing_new_starts_while_paused_not_even_by_the_user() {
+async fn nothing_new_starts_while_paused_without_a_person_at_the_screen() {
     let (h, _cli, _) = wired();
     crate::bot_control::pause(&h.service);
     let request = start_request(SessionRole::Work, "paused");

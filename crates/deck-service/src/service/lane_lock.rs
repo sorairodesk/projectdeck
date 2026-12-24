@@ -13,19 +13,23 @@
 //! - リファクタの Track（`refactor` のラベル）は、始める前から区画を取っておく（予約）。取っておくのは、
 //!   採用されていて自動の開始を待っている間と、作業中・Preview の列にある間（Deck の外で進めている）だけ
 //!   （#845）。始めた Track があれば、予約より先に持ち主になる。
+//! - 持ち主は、区画ごとではなく、企画の全部を1本の列に並べて決める（[`Holders`]）。予約どうしと、予約が前の Track に
+//!   待つ Track との順番が食い違って、両方が止まらないようにする（#1668）。
 //! - dot が作業を始めるとき、区画がほかの Track に持たれていれば始めない。持ち主の Track を前の Track
-//!   （[`Track::after`]）にして、自動で始める設定（[`Track::auto_start`]）にする（[`Service::claim_lanes`]）。
+//!   （[`Track::after`]）にして、自動で始める設定（[`Track::auto_start`]）にする（[`Service::claim_lanes`]）。足した
+//!   前の Track は控え（`start_waits.rs`）に残し、待たなくてよくなれば外す（[`Service::drop_stale_lane_waits`]）。
 //! - 自動で始めるときも、区画が空いているかを確かめる（`track_order.rs` の `pending_starts`）。区画を
 //!   待っている前の Track は、Done の列に入れば終わったものとする（PR が merge されていなくても）。
 //! - ロックは保存しない。読むたびに Track・紐づけ・作業から計算する。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use deck_api::*;
-use deck_store::StoredState;
+use deck_store::{StoreError, StoredState};
 use serde_json::{Value, json};
 
-use super::{Service, invalid, lock, track_order};
+use super::start_waits::Added;
+use super::{Service, invalid, lock, merge_queue, track_order};
 
 /// 1つの Track に書ける区画の数の上限。
 pub(super) const MAX_LANES: usize = 8;
@@ -136,19 +140,59 @@ fn outside(track: &Track) -> bool {
     matches!(track.column, Column::InProgress | Column::Preview)
 }
 
+fn share_lane(a: &Track, b: &Track) -> bool {
+    a.project == b.project && a.lanes.iter().any(|lane| b.lanes.contains(lane))
+}
+
 /// `before` が `track` と同じ区画のまだ始めていないリファクタで、`track` の前の Track になっていても待たなくて
-/// よいか（#845）。
+/// よいか（#845）。`track` がもう作業を始めているとき、`before` は `track` が区画を手放すまで始まらないので、待つと
+/// 両方が止まる。外で進めている `before`（[`outside`]）は `track` を待たずに終わるので、待つ。
 ///
-/// - 予約していない（[`reserving`]）もの。予約している間に前の Track にされ、そのあと Idea に戻ったものを
-///   待つと、始まらない Track を待ち続ける。
-/// - `track` がもう作業を始めているとき。`before` は `track` が区画を手放すまで始まらないので、待つと両方が
-///   止まる。外で進めている `before`（[`outside`]）は `track` を待たずに終わるので、待つ。
+/// 区画がふさがっていて Deck が足した前の Track は、待たなくてよくなれば `after` から外れる
+/// （[`Service::drop_stale_lane_waits`]）。残っているものは利用者が置いた順番なので、Idea のリファクタでも待つ（#1668）。
 pub(super) fn passes_reservation(track: &Track, before: &Track, state: &StoredState) -> bool {
     refactor(before)
         && !released(before)
-        && before.lanes.iter().any(|lane| track.lanes.contains(lane))
+        && share_lane(before, track)
         && !started(before, state)
-        && (!reserving(before, state) || (started(track, state) && !outside(before)))
+        && started(track, state)
+        && !outside(before)
+}
+
+/// Deck が足した前の Track `added` のうち、`track` がもう待たなくてよいもの（#1668）。
+///
+/// - 重なる区画を、今は持っていない（なくなった、手放した、Idea に戻った、区画かラベルが変わった）。
+/// - `track` が作業を始めた。まだ始まっていない予約は、`track` のあとになる。
+/// - 前の Track の順番が輪になっている（あとから利用者が置いた順番のほうを残す）。
+fn stale_waits(state: &StoredState, track: &Track, added: &[TrackId]) -> Vec<TrackId> {
+    let begun = started(track, state);
+    let needed = |id: &TrackId| {
+        state.tracks.iter().any(|other| {
+            &other.id == id
+                && holding(other, state)
+                && share_lane(other, track)
+                && (!begun || first_group(other, state))
+        }) && !track_order::reaches(state, id, &track.id, &Added::new())
+    };
+    added.iter().filter(|id| !needed(id)).cloned().collect()
+}
+
+/// 利用者が前の Track を書き直した `track` の、Deck が足した分として残すもの。画面は保存のたびに全部を送り直すので、
+/// `before`（書き直す前）との差で見る。新しく足したものと、名指しした `named` は、利用者が置いた順番になる。自動の開始を
+/// 外したときは、足した分を `after` からも外す。
+pub(super) fn still_added(
+    added: &Added,
+    before: &Track,
+    track: &mut Track,
+    named: Option<&TrackId>,
+) -> Vec<TrackId> {
+    let mut added = added.get(&track.id).cloned().unwrap_or_default();
+    added.retain(|id| before.after.contains(id) && named != Some(id));
+    if track.auto_start.is_none() {
+        track.after.retain(|id| !added.contains(id));
+    }
+    added.retain(|id| track.after.contains(id));
+    added
 }
 
 /// Track が今、自分の区画を持っているか。作業を始めた Track と、予約しているリファクタの Track。
@@ -158,30 +202,87 @@ fn holding(track: &Track, state: &StoredState) -> bool {
         && (started(track, state) || reserving(track, state))
 }
 
-/// 企画と区画ごとの、今の持ち主。
-pub(super) type Holders<'a> = HashMap<(&'a ProjectId, &'a str), &'a Track>;
-
-/// 今の持ち主を求める。同じ区画を2つの Track が持っていれば、作業を始めた Track、先に作った Track の順に
-/// 持ち主とする。古いリファクタをあとから採用しても、もう動いている作業から区画を取らない（#845）。
-pub(super) fn holders(state: &StoredState) -> Holders<'_> {
-    let mut holding: Vec<&Track> = state.tracks.iter().filter(|t| holding(t, state)).collect();
-    holding.sort_by_cached_key(|t| (!started(t, state), t.created_at, t.id.0.clone()));
-    let mut map: Holders<'_> = HashMap::new();
-    for track in holding {
-        for lane in &track.lanes {
-            map.entry((&track.project, lane.as_str())).or_insert(track);
-        }
-    }
-    map
+/// もう進んでいるか。始めたものと、外で進めているもの。まだ始めていない予約より先に区画を使う。
+fn first_group(track: &Track, state: &StoredState) -> bool {
+    started(track, state) || outside(track)
 }
 
-/// `track` の区画のうち、ほかの Track が持っているもの（区画の順）。
+/// 区画を持つ Track の列。前にあるものほど先に区画を使う。
+///
+/// 並びは、始めたもの、外で進めているもの（[`outside`]）、まだ始めていない予約の順で、組の中は作った順。古いリファクタを
+/// あとから採用しても「作業中」に動かしても、もう動いている作業から区画を取らない（#845）。始めたあとで区画を足して待って
+/// いるもの（自動の開始を待つもの）は、組の後ろに並べ、足した区画で動いている作業を追い越さない。
+#[derive(Debug)]
+pub(super) struct Holders<'a> {
+    line: Vec<&'a Track>,
+    /// 列の前のほうにある、もう進んでいるもの（[`first_group`]）の数。
+    going: usize,
+    /// Track の順番（列の何番目か）。どの区画でも、これより前の持ち主だけを待つ。予約が前の Track に（いくつか先まで
+    /// たどって）待っている Track は、その予約と同じ番になる。そうしないと、予約はその Track を、その Track は予約した
+    /// 区画を待って、両方が止まる（#1668）。もう進んでいるものが待っている Track は、どの予約よりも先になる。
+    ranks: HashMap<&'a TrackId, usize>,
+}
+
+impl<'a> Holders<'a> {
+    /// 企画の区画の、いちばん前の持ち主。
+    pub(super) fn first(&self, project: &ProjectId, lane: &str) -> Option<&'a Track> {
+        self.ahead(project, lane, self.line.len())
+    }
+
+    /// 列の `rank` 番目より前にいる、区画の持ち主。
+    fn ahead(&self, project: &ProjectId, lane: &str, rank: usize) -> Option<&'a Track> {
+        let ahead = self.line.iter().take(rank);
+        let holds = |t: &&&Track| &t.project == project && t.lanes.iter().any(|l| l == lane);
+        ahead.copied().find(|t| holds(&t))
+    }
+}
+
+/// 今の持ち主の列を求める。
+pub(super) fn holders(state: &StoredState) -> Holders<'_> {
+    let mut line: Vec<&Track> = state.tracks.iter().filter(|t| holding(t, state)).collect();
+    line.sort_by_cached_key(|t| {
+        let group = (
+            !started(t, state),
+            !outside(t),
+            track_order::pending_auto(t),
+        );
+        (group, t.created_at, t.id.0.clone())
+    });
+    let going = line.iter().take_while(|t| first_group(t, state)).count();
+    let own = line.iter().take(going).enumerate();
+    let mut ranks: HashMap<&TrackId, usize> = own.map(|(rank, t)| (&t.id, rank)).collect();
+    for (place, holder) in line.iter().enumerate() {
+        // 進んでいるものは飛ばさせないので、それが待つ Track も、進んでいるもののすぐ後ろまで。
+        let rank = place.max(going);
+        ranks.entry(&holder.id).or_insert(rank);
+        // 前のものから順にたどるので、先に付いた番のほうが前。
+        let mut seen: HashSet<&TrackId> = HashSet::new();
+        let mut stack = vec![*holder];
+        while let Some(track) = stack.pop() {
+            for before in track_order::waited_tracks(track, state) {
+                if seen.insert(&before.id) {
+                    ranks.entry(&before.id).or_insert(rank);
+                    stack.push(before);
+                }
+            }
+        }
+    }
+    Holders { line, going, ranks }
+}
+
+/// `track` の区画のうち、先に使うほかの Track が持っているもの（区画の順）。番で決めるのは、もう持っている区画だけ。
+/// 頼みで新しく足す区画は、そこで進んでいる作業があれば、番が前でも待つ。
 pub(super) fn blockers(track: &Track, holders: &Holders<'_>) -> Vec<LaneHolder> {
+    let rank = holders.ranks.get(&track.id).copied();
+    let rank = rank.unwrap_or(holders.line.len());
+    let own = holders.line.iter().find(|holder| holder.id == track.id);
     track
         .lanes
         .iter()
         .filter_map(|lane| {
-            let holder = holders.get(&(&track.project, lane.as_str()))?;
+            let new = own.is_some_and(|own| !own.lanes.contains(lane));
+            let rank = if new { rank.max(holders.going) } else { rank };
+            let holder = holders.ahead(&track.project, lane, rank)?;
             (holder.id != track.id).then(|| LaneHolder {
                 lane: lane.clone(),
                 track: holder.id.clone(),
@@ -215,9 +316,8 @@ pub(super) fn card_lock(track: &Track, holders: &Holders<'_>) -> Option<LaneLock
         .lanes
         .iter()
         .filter(|lane| {
-            holders
-                .get(&(&track.project, lane.as_str()))
-                .is_some_and(|holder| holder.id == track.id)
+            let first = holders.first(&track.project, lane);
+            first.is_some_and(|holder| holder.id == track.id)
         })
         .cloned()
         .collect();
@@ -229,6 +329,117 @@ pub(super) fn card_lock(track: &Track, holders: &Holders<'_>) -> Option<LaneLock
 }
 
 impl Service {
+    /// 区画がふさがっていて Deck が足した前の Track のうち、もう待たなくてよいもの（[`stale_waits`]）を `after` から
+    /// 外す。中身の変更ではないので、`updated_at` は変えない。`inner` を持たずに、`runtime` を持って呼ぶ。
+    pub(super) fn drop_stale_lane_waits(&self) -> Result<(), StoreError> {
+        let added = lock(&self.start_waits).all_added();
+        if added.is_empty() {
+            return Ok(());
+        }
+        let mut kept: Vec<(TrackId, Vec<TrackId>)> = Vec::new();
+        let mut events = Vec::new();
+        let mut inner = lock(&self.inner);
+        let state = inner.store.state()?;
+        for (id, added) in added {
+            let found = state.tracks.iter().find(|track| track.id == id);
+            let Some(track) = found.filter(|track| !released(track)) else {
+                kept.push((id, Vec::new()));
+                continue;
+            };
+            let stale = stale_waits(&state, track, &added);
+            let left = |other: &TrackId| !stale.contains(other) && track.after.contains(other);
+            let after = track.after.iter().filter(|other| !stale.contains(other));
+            let after: Vec<TrackId> = after.cloned().collect();
+            if after != track.after {
+                let mut track = track.clone();
+                track.after = after;
+                events.push(DeckEvent::TrackUpdated(track));
+            }
+            kept.push((id, added.into_iter().filter(left).collect()));
+        }
+        // Track を先に、控えをあとに書く（逆だと、間で落ちたときに、外せない順番が残る）。
+        let now = self.clock.now();
+        self.record_all(&mut inner, now, events)?;
+        drop(inner);
+        lock(&self.start_waits).together(|waits| {
+            for (id, added) in kept {
+                waits.set_added(&id, added);
+            }
+        });
+        Ok(())
+    }
+
+    /// この版より前に Deck が足した前の Track は、利用者が置いた順番と見分けられない。起動のときに1回だけ、前の版が「予約して
+    /// いる間だけ待つ」と決めていたもの（同じ区画の、まだ始めていないリファクタ）を、Deck が足した分として控えに移し、何を
+    /// 移したかを残す。もう待たなくてよいものは、次の見回りが外す（#1668）。自動の開始を付けた採用済みの Track だけを見て、
+    /// ほかの Track の順番は触らない（利用者が1件だけ許可した Idea の Track の分は残る。カードに出るので、画面で外せる）。
+    ///
+    /// 待つものが何もないまま残っていた、もう始めた Track の自動の開始も外す。前の版では始まらなかったので、残すと、更新の
+    /// 直後に古い指示が届く。
+    pub(super) fn settle_old_lane_waits(&self) -> Result<(), StoreError> {
+        {
+            let mut waits = lock(&self.start_waits);
+            if waits.lost() {
+                waits.settle();
+            }
+            if waits.settled() {
+                return Ok(());
+            }
+        }
+        let mut inner = lock(&self.inner);
+        let state = inner.store.state()?;
+        let waiting = state.tracks.iter().filter(|track| {
+            track_order::pending_auto(track)
+                && track.archived_at.is_none()
+                && merge_queue::adopted_column(track.column)
+        });
+        let mut old = Added::new();
+        let mut events = Vec::new();
+        for track in waiting {
+            if track.after.is_empty() && track.lanes.is_empty() && started(track, &state) {
+                eprintln!(
+                    "deck-service: 待つものがなく、もう始めた {} の自動の開始を外した",
+                    track.id
+                );
+                let mut track = track.clone();
+                track.auto_start = None;
+                events.push(DeckEvent::TrackUpdated(track));
+                continue;
+            }
+            let reserved = |id: &&TrackId| {
+                let found = state.tracks.iter().find(|before| &before.id == *id);
+                found.is_some_and(|before| {
+                    refactor(before)
+                        && share_lane(before, track)
+                        && !released(before)
+                        && !started(before, &state)
+                })
+            };
+            let moved: Vec<TrackId> = track.after.iter().filter(reserved).cloned().collect();
+            if !moved.is_empty() {
+                let names: Vec<&str> = moved.iter().map(|id| id.0.as_str()).collect();
+                eprintln!(
+                    "deck-service: {} の前の Track のうち、まだ始めていないリファクタは、区画を持つ間だけ待つ: {}",
+                    track.id,
+                    names.join("、")
+                );
+                old.insert(track.id.clone(), moved);
+            }
+        }
+        let now = self.clock.now();
+        self.record_all(&mut inner, now, events)?;
+        drop(inner);
+        lock(&self.start_waits).together(|waits| {
+            for (id, moved) in old {
+                let mut added = waits.added(&id).to_vec();
+                added.extend(moved);
+                waits.set_added(&id, added);
+            }
+            waits.settle();
+        });
+        Ok(())
+    }
+
     /// dot が作業を始める前に、区画を決める。`lanes` があれば Track の区画を書き換える。区画がほかの
     /// Track に持たれていれば、持ち主を前の Track にし、`prompt` で自動で始める設定にして、待たせた結果を
     /// 返す（作業は始めない）。`approved` は、利用者が1件ずつ許可した頼みか。区画が空いていれば `None` を返す。bot の停止中は断る。`runtime` のロックを持ったまま呼ぶ。
@@ -260,13 +471,21 @@ impl Service {
         }
         let blockers = blockers(&track, &holders(&state));
         if !blockers.is_empty() {
-            for blocker in &blockers {
-                if !track.after.contains(&blocker.track)
-                    && !track_order::reaches(&state, &blocker.track, &track.id)
-                {
-                    track.after.push(blocker.track.clone());
-                }
+            let new: Vec<TrackId> = blockers
+                .iter()
+                .map(|blocker| &blocker.track)
+                .filter(|id| !track.after.contains(id))
+                .filter(|id| !track_order::reaches(&state, id, &track.id, &Added::new()))
+                .cloned()
+                .collect();
+            // 控えを先に書く。書けなければ前の Track には足さず、区画が空くのを待つだけにする（足すと、利用者が置いた順番と
+            // 見分けられない）。
+            let mut waits = lock(&self.start_waits);
+            let added = [waits.added(id), &new].concat();
+            if new.is_empty() || waits.set_added(id, added) {
+                track.after.extend(new);
             }
+            drop(waits);
             track.auto_start = Some(AutoStart {
                 prompt: Some(prompt.to_string()),
                 started: None,
@@ -411,7 +630,7 @@ mod tests {
         let b = track("b", 2, &["api"], 1);
         // 始めていない Track は持たない。
         let s = state(vec![a.clone(), b.clone()], vec![work(1, None)], vec![]);
-        assert!(holders(&s).is_empty());
+        assert!(holders(&s).line.is_empty());
 
         // a を始めると、a が tracks と api を持ち、b は api を待つ。
         let s = state(
@@ -420,7 +639,7 @@ mod tests {
             vec![bound("a", "s1")],
         );
         let h = holders(&s);
-        assert_eq!(h.len(), 2);
+        assert_eq!(h.line.len(), 1);
         let waits = blockers(&b, &h);
         assert_eq!(waits.len(), 1);
         assert_eq!(waits[0].lane, "api");
@@ -441,7 +660,7 @@ mod tests {
                 vec![work(1, Some(pr))],
                 vec![bound("a", "s1")],
             );
-            assert_eq!(holders(&s).len(), 2, "{pr:?}");
+            assert_eq!(holders(&s).line.len(), 1, "{pr:?}");
             assert!(!frees(&a, &b), "{pr:?}");
         }
 
@@ -460,7 +679,7 @@ mod tests {
                 vec![work(1, pr)],
                 vec![bound("a", "s1")],
             );
-            assert!(holders(&s).is_empty());
+            assert!(holders(&s).line.is_empty());
             assert!(frees(ended, &b));
             assert_eq!(card_lock(ended, &holders(&s)), None);
         }
@@ -488,7 +707,7 @@ mod tests {
             vec![bound("a", "s1"), bound("b", "s2")],
         );
         let h = holders(&s);
-        assert_eq!(h[&(&b.project, "api")].id, b.id);
+        assert_eq!(h.first(&b.project, "api").unwrap().id, b.id);
         assert_eq!(blockers(&a, &h)[0].track, b.id);
 
         // 会話のセッションの紐づけは、作業を始めたことにしない。
@@ -517,7 +736,7 @@ mod tests {
             paused_for_update: None,
             paused_hold: None,
         });
-        assert!(holders(&chat).is_empty());
+        assert!(holders(&chat).line.is_empty());
     }
 
     #[test]
@@ -587,7 +806,7 @@ mod tests {
             ],
             vec![bound("a", "s1")],
         );
-        assert!(holders(&s).is_empty());
+        assert!(holders(&s).line.is_empty());
     }
 
     /// 古いリファクタをあとから採用しても、もう動いている作業が Done に入るまで、区画の持ち主は変わらない（#845）。
@@ -601,7 +820,7 @@ mod tests {
         let owner = |r: &Track, a: &Track, bindings: Vec<WorkBinding>| {
             let works = vec![work(1, None), work(2, None)];
             let s = state(vec![r.clone(), a.clone()], works, bindings);
-            holders(&s).values().next().map(|t| t.id.0.clone())
+            holders(&s).line.first().map(|t| t.id.0.clone())
         };
         let begun = || vec![bound("a", "s1")];
         assert_eq!(owner(&r, &a, vec![]), None, "Idea の間は取っておかない");
@@ -610,6 +829,421 @@ mod tests {
         assert_eq!(owner(&r, &a, begun()).as_deref(), Some("a"));
         a.column = Column::Done;
         assert_eq!(owner(&r, &a, begun()).as_deref(), Some("r"));
+    }
+
+    fn reservation(id: &str, issue: u32, lanes: &[&str], created: i64) -> Track {
+        let mut r = track(id, issue, lanes, created);
+        r.column = Column::Todo;
+        r.tags = vec![Tag(REFACTOR_TAG.into())];
+        r.auto_start = Some(AutoStart {
+            prompt: None,
+            started: None,
+        });
+        r
+    }
+
+    fn after(mut track: Track, before: &[&str]) -> Track {
+        track.after = before.iter().map(|id| TrackId((*id).into())).collect();
+        track
+    }
+
+    /// 今始めてよいものを1つずつ始めて Done にしていき、始まった順を返す。どれも始められなければそこで止まる。
+    fn play(mut s: StoredState) -> Vec<String> {
+        let mut order = Vec::new();
+        loop {
+            let ready = track_order::pending_starts(&s, &|_| false);
+            let ready = ready.into_iter().find(|(_, wait)| wait.is_none());
+            let id = match ready {
+                Some((track, _)) => track.id.clone(),
+                // もう始めた作業は、待つものがなければ終わる。
+                None => {
+                    let begun = |t: &&Track| {
+                        !released(t)
+                            && started(t, &s)
+                            && track_order::waited_tracks(t, &s).is_empty()
+                    };
+                    match s.tracks.iter().find(begun) {
+                        Some(track) => track.id.clone(),
+                        None => return order,
+                    }
+                }
+            };
+            order.push(id.0.clone());
+            let track = s.tracks.iter_mut().find(|t| t.id == id).unwrap();
+            track.column = Column::Done;
+        }
+    }
+
+    /// 予約が前の Track に待つ Track は、その予約より先に区画を使う。両方が待ち合って止まらない（#1668）。
+    #[test]
+    fn a_reservation_and_the_track_it_waits_for_do_not_block_each_other() {
+        let waiting = |id: &str, issue: u32, lanes: &[&str], created: i64| {
+            let mut t = reservation(id, issue, lanes, created);
+            t.tags = vec![];
+            t
+        };
+        let works = || (1..6).map(|issue| work(issue, None)).collect::<Vec<_>>();
+        // 同じ区画の、まだ始めていない y のうしろに、予約 r を置く。
+        let r = after(reservation("r", 1, &["api"], 0), &["y"]);
+        let y = waiting("y", 2, &["api"], 1);
+        assert_eq!(play(state(vec![r, y], works(), vec![])), ["y", "r"]);
+
+        // 始めている a → x → 予約 r（2つの区画）。x は r の予約した web を待たない。
+        let a = track("a", 1, &["api"], 0);
+        let x = after(waiting("x", 2, &["web"], 2), &["a"]);
+        let r = after(reservation("r", 3, &["api", "web"], 1), &["x"]);
+        let s = state(vec![a, x, r], works(), vec![bound("a", "s1")]);
+        assert_eq!(play(s), ["a", "x", "r"]);
+
+        // 予約が2つ。w は r の前なので、r より後ろの予約 q より先に、前の予約 q より後に始まる。
+        for (created, first) in [(9, "w"), (-1, "q")] {
+            let r = after(reservation("r", 1, &["a"], 0), &["w"]);
+            let w = waiting("w", 2, &["b"], 1);
+            let q = reservation("q", 3, &["b"], created);
+            let y = waiting("y", 4, &["a"], 3);
+            let played = play(state(vec![r, w, q, y], works(), vec![]));
+            assert_eq!(played.len(), 4, "{created}: {played:?}");
+            assert_eq!(played[0], first, "{created}: {played:?}");
+            let place = |id: &str| played.iter().position(|p| p == id);
+            assert!(
+                place("w") < place("r") && place("r") < place("y"),
+                "{played:?}"
+            );
+        }
+
+        // 2つの区画を持つ予約を、いくつか先の Track が待つ。
+        let t0 = reservation("t0", 1, &["a", "b"], 0);
+        let t1 = after(waiting("t1", 2, &["a"], 1), &["t0"]);
+        let t2 = after(reservation("t2", 3, &["b"], 2), &["t1"]);
+        let played = play(state(vec![t0, t1, t2], works(), vec![]));
+        assert_eq!(played, ["t0", "t1", "t2"]);
+    }
+
+    /// 外で進めているリファクタは、それより古い予約よりも先に区画を持つ。
+    #[test]
+    fn work_done_outside_comes_before_an_older_reservation() {
+        let r = reservation("r", 1, &["api"], 0);
+        let mut out = reservation("out", 2, &["api"], 5);
+        (out.column, out.auto_start) = (Column::InProgress, None);
+        let works = vec![work(1, None), work(2, None)];
+        let s = state(vec![r.clone(), out.clone()], works, vec![]);
+        assert_eq!(blockers(&r, &holders(&s))[0].track, out.id);
+        assert!(blockers(&out, &holders(&s)).is_empty());
+    }
+
+    fn put(service: &Service, tracks: &[&Track]) {
+        let events = tracks.iter().map(|t| DeckEvent::TrackUpdated((*t).clone()));
+        let mut inner = lock(&service.inner);
+        service
+            .record_all(&mut inner, at(0), events.collect())
+            .unwrap();
+    }
+
+    fn saved(service: &Service, id: &str) -> Track {
+        let tracks = lock(&service.inner).store.state().unwrap().tracks;
+        tracks.into_iter().find(|t| t.id.0 == id).unwrap()
+    }
+
+    /// 作業中のリファクタ `r`（外で進めている）と、その区画を待つ `b`。`x` は、利用者が前に置いたもの。
+    fn waiting_for_a_lane(service: &Service) -> (Track, Track) {
+        let mut r = reservation("r", 1, &["api"], 0);
+        (r.column, r.auto_start) = (Column::InProgress, None);
+        let x = track("x", 3, &["api"], 9);
+        let b = after(track("b", 2, &["api"], 1), &["x"]);
+        put(service, &[&r, &x, &b]);
+        let claimed = service.claim_lanes(&b.id, None, "始める", false).unwrap();
+        assert_eq!(claimed.unwrap()["status"], "waiting");
+        let b = saved(service, "b");
+        assert_eq!(b.after, [x.id, r.id.clone()]);
+        let added = lock(&service.start_waits).added(&b.id).to_vec();
+        assert_eq!(added, std::slice::from_ref(&r.id));
+        (r, b)
+    }
+
+    /// Deck が足した前の Track は、相手がその区画を持たなくなれば外れる。利用者が置いたものは残る（#1668）。
+    #[test]
+    fn a_wait_deck_added_goes_away_when_the_other_no_longer_holds_the_lane() {
+        type Change = fn(&mut Track);
+        let changes: [(&str, Change); 4] = [
+            ("Idea に戻した", |r| r.column = Column::Idea),
+            ("ラベルを外した", |r| r.tags = vec![]),
+            ("区画を変えた", |r| r.lanes = vec!["web".into()]),
+            ("しまった", |r| r.archived_at = Some(at(5))),
+        ];
+        for (what, change) in changes {
+            let h = super::super::board_sync::tests::harness();
+            let service = &h.service;
+            let (mut r, b) = waiting_for_a_lane(service);
+            service.drop_stale_lane_waits().unwrap();
+            assert_eq!(saved(service, "b").after, b.after, "まだ持っている");
+            change(&mut r);
+            put(service, &[&r]);
+            service.drop_stale_lane_waits().unwrap();
+            let now = saved(service, "b");
+            assert_eq!(now.after, [TrackId("x".into())], "{what}");
+            assert_eq!(now.updated_at, b.updated_at, "{what}");
+            assert!(lock(&service.start_waits).all_added().is_empty(), "{what}");
+        }
+    }
+
+    /// 利用者が書き直した順番は、足した分と見分ける。
+    #[test]
+    fn the_order_the_user_sets_is_told_from_what_deck_added() {
+        let ids =
+            |ids: &[&str]| -> Vec<TrackId> { ids.iter().map(|id| TrackId((*id).into())).collect() };
+        let set = |service: &Service, after: &[&str], auto_start: bool, k: &str| {
+            let request = SetTrackAfterRequest {
+                after: ids(after),
+                auto_start,
+                prompt: Some("続ける".into()),
+                idempotency_key: IdempotencyKey(k.into()),
+            };
+            service
+                .set_track_after(&TrackId("b".into()), request)
+                .unwrap()
+        };
+        let added = |service: &Service| {
+            lock(&service.start_waits)
+                .added(&TrackId("b".into()))
+                .to_vec()
+        };
+
+        // 画面が全部を送り直しても、足した分は足した分のまま。
+        let h = super::super::board_sync::tests::harness();
+        let (r, _) = waiting_for_a_lane(&h.service);
+        set(&h.service, &["x", "r"], true, "k1");
+        assert_eq!(added(&h.service), ids(&["r"]));
+        // 一度外して置き直せば、利用者の順番になり、相手が Idea に戻っても残る。
+        set(&h.service, &["x"], true, "k2");
+        assert_eq!(added(&h.service), ids(&[]));
+        set(&h.service, &["x", "r"], true, "k3");
+        assert_eq!(added(&h.service), ids(&[]));
+        let mut idle = r.clone();
+        idle.column = Column::Idea;
+        put(&h.service, &[&idle]);
+        h.service.drop_stale_lane_waits().unwrap();
+        let b = saved(&h.service, "b");
+        assert_eq!(b.after, ids(&["x", "r"]));
+        let state = lock(&h.service.inner).store.state().unwrap();
+        let waited = track_order::waited_tracks(&b, &state);
+        assert!(
+            waited.iter().any(|t| t.id == r.id),
+            "Idea のリファクタでも待つ"
+        );
+
+        // 自動の開始を外すと、足した分も外れる。
+        let h = super::super::board_sync::tests::harness();
+        waiting_for_a_lane(&h.service);
+        assert_eq!(set(&h.service, &["x", "r"], false, "k1").after, ids(&["x"]));
+        assert_eq!(added(&h.service), ids(&[]));
+
+        // 「待たせる」で名指しした相手は、足した分だったものも、利用者の順番になる。
+        let h = super::super::board_sync::tests::harness();
+        waiting_for_a_lane(&h.service);
+        let (b, r) = (TrackId("b".into()), TrackId("r".into()));
+        let k = IdempotencyKey("hold".into());
+        h.service.hold_track_after(&b, &r, "続ける", &k).unwrap();
+        assert_eq!(added(&h.service), ids(&[]));
+        assert_eq!(saved(&h.service, "b").after, ids(&["x", "r"]));
+    }
+
+    /// Deck が足した分で、利用者の順番を「輪になる」と断らない。輪になった足した分は外す。
+    #[test]
+    fn what_deck_added_does_not_refuse_the_order_the_user_sets() {
+        let h = super::super::board_sync::tests::harness();
+        let service = &h.service;
+        waiting_for_a_lane(service);
+        let request = SetTrackAfterRequest {
+            after: vec![TrackId("b".into())],
+            auto_start: false,
+            prompt: None,
+            idempotency_key: IdempotencyKey("k".into()),
+        };
+        service
+            .set_track_after(&TrackId("r".into()), request)
+            .unwrap();
+        service.drop_stale_lane_waits().unwrap();
+        assert_eq!(saved(service, "b").after, [TrackId("x".into())]);
+    }
+
+    /// 控えを書けなければ、前の Track には足さずに待つ。
+    #[test]
+    fn a_wait_that_cannot_be_noted_is_not_added_to_the_order() {
+        let h = super::super::board_sync::tests::harness();
+        let service = &h.service;
+        let mut r = reservation("r", 1, &["api"], 0);
+        r.column = Column::InProgress;
+        let b = track("b", 2, &["api"], 1);
+        put(service, &[&r, &b]);
+        *lock(&service.start_waits) =
+            super::super::start_waits::StartWaits::open("/dev/null/x".into());
+        let claimed = service.claim_lanes(&b.id, None, "始める", false).unwrap();
+        assert_eq!(claimed.unwrap()["status"], "waiting");
+        let b = saved(service, "b");
+        assert!(b.after.is_empty() && b.auto_start.is_some());
+    }
+
+    /// 前の版が足したかもしれない、まだ始めていないリファクタへの待ちは、起動のときに1回だけ、Deck が足した分に移す。控えが
+    /// 壊れていれば移さない。
+    #[test]
+    fn what_the_last_version_added_is_settled_once() {
+        for (what, column, auto, kept) in [
+            ("Idea に戻っている", Column::Todo, true, false),
+            ("壊れた控え", Column::Todo, true, true),
+            ("待つ側が Idea", Column::Idea, true, true),
+            ("自動の開始がない", Column::Todo, false, true),
+        ] {
+            let h = super::super::board_sync::tests::harness();
+            let service = &h.service;
+            let mut r = reservation("r", 1, &["api"], 0);
+            r.column = Column::Idea;
+            let x = track("x", 3, &["api"], 9);
+            let mut b = after(track("b", 2, &["api"], 1), &["x", "r"]);
+            b.column = column;
+            b.auto_start = auto.then_some(AutoStart {
+                prompt: None,
+                started: None,
+            });
+            put(service, &[&r, &x, &b]);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("start-waits.json");
+            if what == "壊れた控え" {
+                std::fs::write(&path, "{").unwrap();
+            }
+            let open = || super::super::start_waits::StartWaits::open(path.clone());
+            let settle = || {
+                *lock(&service.start_waits) = open();
+                service.settle_old_lane_waits().unwrap();
+                service.drop_stale_lane_waits().unwrap();
+                saved(service, "b").after
+            };
+            let expected = if kept {
+                b.after.clone()
+            } else {
+                vec![x.id.clone()]
+            };
+            assert_eq!(settle(), expected, "{what}");
+            // 2回目からは、利用者が置いた順番として残す。
+            put(service, &[&b]);
+            assert_eq!(settle(), b.after, "{what}");
+        }
+    }
+
+    /// 前の版で足した分も、相手が区画を取っている間は待ち、あとで Idea に戻れば外れる。
+    #[test]
+    fn an_old_wait_for_a_reservation_ends_when_it_goes_back_to_idea() {
+        let h = super::super::board_sync::tests::harness();
+        let service = &h.service;
+        let mut r = reservation("r", 1, &["api"], 0);
+        r.column = Column::InProgress;
+        let mut b = after(reservation("b", 2, &["api"], 1), &["r"]);
+        b.tags = vec![];
+        // 待つものがないまま残っていた、もう始めた Track の自動の開始は外れる。
+        let mut idle = reservation("idle", 3, &[], 2);
+        idle.tags = vec![];
+        put(service, &[&r, &b, &idle]);
+        let event = DeckEvent::BindingAdded(bound("idle", "s1"));
+        service
+            .record(&mut lock(&service.inner), at(0), event)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("start-waits.json");
+        *lock(&service.start_waits) = super::super::start_waits::StartWaits::open(path);
+        service.settle_old_lane_waits().unwrap();
+        service.drop_stale_lane_waits().unwrap();
+        assert_eq!(saved(service, "b").after, b.after);
+        assert_eq!(saved(service, "idle").auto_start, None);
+        r.column = Column::Idea;
+        put(service, &[&r]);
+        service.drop_stale_lane_waits().unwrap();
+        assert!(saved(service, "b").after.is_empty());
+    }
+
+    /// 作業中の Track に区画を足して頼むと、その区画で動いている作業があれば、先に作った Track でも待つ。
+    #[test]
+    fn a_running_track_waits_for_a_lane_it_did_not_have() {
+        let s = track("s", 1, &["api"], 0);
+        let h = track("h", 2, &["web"], 1);
+        // まだ始めていない予約は、足した区画でも待たない。
+        let r = reservation("r", 3, &["docs"], -5);
+        let begun = vec![bound("s", "s1"), bound("h", "s2")];
+        let works = vec![work(1, None), work(2, None), work(3, None)];
+        let state = state(vec![s.clone(), h.clone(), r], works, begun);
+        let lanes = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert!(!busy(&state, &s, None));
+        assert!(!busy(&state, &s, Some(&lanes(&["api", "docs"]))));
+        assert!(busy(&state, &s, Some(&lanes(&["api", "web"]))));
+        let mut asked = s;
+        asked.lanes = lanes(&["api", "web"]);
+        assert_eq!(blockers(&asked, &holders(&state))[0].track, h.id);
+    }
+
+    /// 足した区画を待っている間に、どちらを頼み直しても、動いている作業と重ならず、両方が止まることもない。
+    #[test]
+    fn a_running_track_that_waits_for_another_lane_does_not_overtake_or_block() {
+        for ordered in [false, true] {
+            let h = super::super::board_sync::tests::harness();
+            let service = &h.service;
+            let s = track("s", 1, &["api"], 0);
+            let mut held = track("h", 2, &["web"], 1);
+            if ordered {
+                held = after(held, &["s"]);
+            }
+            put(service, &[&s, &held]);
+            for (id, session) in [("s", "s1"), ("h", "s2")] {
+                let event = DeckEvent::BindingAdded(bound(id, session));
+                let mut inner = lock(&service.inner);
+                service.record(&mut inner, at(0), event).unwrap();
+            }
+            let lanes = ["api".to_owned(), "web".to_owned()];
+            let ask = |id: &TrackId, lanes: Option<&[String]>| {
+                let claimed = service.claim_lanes(id, lanes, "続ける", false).unwrap();
+                claimed.is_some()
+            };
+            assert!(ask(&s.id, Some(&lanes)), "{ordered}");
+            assert!(ask(&s.id, Some(&lanes)), "頼み直しても待つ: {ordered}");
+            assert!(ask(&s.id, None), "{ordered}");
+            assert!(!ask(&held.id, None), "動いているほうは待たない: {ordered}");
+            let state = lock(&service.inner).store.state().unwrap();
+            let waits = track_order::pending_starts(&state, &|_| true);
+            assert!(waits.iter().all(|(_, wait)| wait.is_some()), "{ordered}");
+        }
+    }
+
+    /// 始めた作業が待つ Track も、同じ区画で動いている別の作業は待つ。
+    #[test]
+    fn a_track_a_running_work_waits_for_still_waits_for_running_work() {
+        let s = after(track("s", 1, &["a"], 0), &["x"]);
+        let h = track("h", 2, &["b"], 1);
+        let x = track("x", 3, &["b"], 2);
+        let begun = vec![bound("s", "s1"), bound("h", "s2")];
+        let works = (1..4).map(|issue| work(issue, None)).collect();
+        let state = state(vec![s, h.clone(), x.clone()], works, begun);
+        assert_eq!(blockers(&x, &holders(&state))[0].track, h.id);
+    }
+
+    /// 古いリファクタを「作業中」に動かしても、同じ区画でもう動いている作業より先にはならない。
+    #[test]
+    fn an_older_refactor_moved_to_in_progress_waits_for_the_running_work() {
+        let mut r = reservation("r", 1, &["api"], 0);
+        r.column = Column::InProgress;
+        let a = track("a", 2, &["api"], 1);
+        let works = vec![work(1, None), work(2, None)];
+        let s = state(vec![r.clone(), a.clone()], works, vec![bound("a", "s1")]);
+        assert_eq!(blockers(&r, &holders(&s))[0].track, a.id);
+        assert!(blockers(&a, &holders(&s)).is_empty());
+    }
+
+    /// もう始めた作業が待つ Track は、どの予約よりも先に始まる。3つで待ち合って止まらない。
+    #[test]
+    fn a_track_a_running_work_waits_for_comes_before_the_reservations() {
+        let s0 = after(track("s", 1, &["a"], 5), &["x"]);
+        let mut x = reservation("x", 2, &["b", "c"], 6);
+        x.tags = vec![];
+        let r = reservation("r", 3, &["a", "c"], 0);
+        let works = (1..4).map(|issue| work(issue, None)).collect();
+        let s = state(vec![s0, x, r], works, vec![bound("s", "s1")]);
+        assert_eq!(play(s), ["x", "s", "r"]);
     }
 
     /// 停止のあとに届いた開始は、区画も待ちの設定も書かずに断る（#877）。

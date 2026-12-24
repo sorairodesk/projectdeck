@@ -159,7 +159,7 @@ pub struct DelegatedAct {
     pub basis: ActBasis,
     pub state: ActState,
     pub target: ActTarget,
-    /// 待ったあとに始めた時刻。
+    /// 待ったあとに始めた時刻（届いたか分からないなら、頼んだ時刻）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<Timestamp>,
     /// 戻し方。戻せないか、まだ始めていなければ省く。

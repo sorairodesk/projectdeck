@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use deck_api::{HostId, SessionRole};
 
-use crate::{LaunchSpec, StartFrom};
+use crate::{LaunchSpec, StartFrom, StartedBy};
 
 /// 普通の会話用のセッションで使えるツール。読み取りだけ。
 ///
@@ -180,11 +180,25 @@ pub const WORK_ASK_RULES: [&str; 34] = [
 pub const DECK_MCP_SERVER: &str = "deck";
 
 impl LaunchSpec {
+    /// bot の停止中も起こす起動か（[`crate::Fence::refuses`]）。画面の人の要求で、bot の仕事を受けておらず、統括
+    /// dot でもないもの。
+    pub fn passes_pause(&self) -> bool {
+        self.by_person && self.is_users()
+    }
+
+    /// 利用者の実行として起こすか。
+    pub(crate) fn is_users(&self) -> bool {
+        self.started_by == StartedBy::Manual
+            && !self.bot_work
+            && self.role != SessionRole::Coordinator
+    }
+
     fn new(role: SessionRole, cwd: PathBuf) -> Self {
         Self {
             role,
             started_by: crate::StartedBy::default(),
             bot_work: false,
+            by_person: false,
             bot_repos: Vec::new(),
             cwd,
             start: StartFrom::New,

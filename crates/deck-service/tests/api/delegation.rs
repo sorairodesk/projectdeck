@@ -491,7 +491,7 @@ async fn a_start_under_the_go_ahead_names_it() {
 /// ものは、同じ頼みのまま始まる。
 #[tokio::test]
 async fn a_lane_wait_belongs_to_whoever_set_it_last() {
-    for by_user in [false, true] {
+    for (by_user, while_done) in [(false, false), (true, false), (true, true)] {
         let h = harness_full(MemoryStore::default(), None, true, None, devices());
         monitor(&h, ROOMY);
         let app = crate::dot::set_up_dot(&h, "").await;
@@ -501,15 +501,23 @@ async fn a_lane_wait_belongs_to_whoever_set_it_last() {
             call(&app, "start_track_session", args).await;
         }
         assert_eq!(states(&view(&h).await)[0], ActState::Waiting);
+        if while_done {
+            move_to(&h, 2, Column::Done, "done-2").await;
+        }
         if by_user {
-            let again = SetTrackAfterRequest {
-                after: vec![TrackId(track_id(&h, 1).await)],
-                auto_start: true,
-                prompt: Some("同じ指示".into()),
-                idempotency_key: key("by-user"),
-            };
             let path = format!("/v2/tracks/{}/after", track_id(&h, 2).await);
-            let _: Track = read(h.post(&path, &again).await).await;
+            for auto_start in [false, true] {
+                let again = SetTrackAfterRequest {
+                    after: vec![TrackId(track_id(&h, 1).await)],
+                    auto_start,
+                    prompt: auto_start.then(|| "同じ指示".into()),
+                    idempotency_key: key(&format!("by-user-{auto_start}")),
+                };
+                let _: Track = read(h.post(&path, &again).await).await;
+            }
+            if while_done {
+                move_to(&h, 2, Column::Todo, "todo-2").await;
+            }
         } else {
             move_to(&h, 2, Column::Done, "done-2").await;
             h.service.start_ready_tracks().unwrap();

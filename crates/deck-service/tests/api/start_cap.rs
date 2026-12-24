@@ -510,6 +510,49 @@ async fn an_ask_replaces_an_automatic_start_whose_turn_has_come() {
     }
 }
 
+/// Idea の作業を1件許可して始めたら、採用だけを待っていた自動の開始も済む。Todo に動かしても、古い指示は届かない。
+#[tokio::test]
+async fn an_approved_start_replaces_an_automatic_start_that_waited_only_for_adoption() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    auto(&h, 11, "古い指示").await;
+    move_to(&h, 11, Column::Idea, "idea").await;
+    approved(&h, &app, 11).await;
+    assert_eq!(starts(&h, "#11 を実装する").len(), 1);
+    move_to(&h, 11, Column::Todo, "todo").await;
+    for _ in 0..2 {
+        h.service.start_ready_tracks().unwrap();
+        h.service.pump_runtime();
+    }
+    let calls = format!("{:?}", h.runtime.calls());
+    assert!(!calls.contains("古い指示"), "{calls}");
+}
+
+/// 利用者が画面から始めた作業は、Deck が足した、まだ始まっていない予約への待ちを残さない（PR の merge も待たない）。
+#[tokio::test]
+async fn a_start_by_the_user_drops_the_reservation_deck_added() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    let mut refactor = card_of(&h.state().await, 10).track;
+    refactor.tags.push(Tag("refactor".into()));
+    refactor.lanes = vec!["tracks".into()];
+    refactor.auto_start = Some(AutoStart {
+        prompt: None,
+        started: None,
+    });
+    let mut work = card_of(&h.state().await, 11).track;
+    work.lanes = vec!["tracks".into()];
+    let (reserved, id) = (refactor.id.clone(), work.id.clone());
+    let events = [refactor, work].map(DeckEvent::TrackUpdated);
+    h.emit(events.into());
+    assert_eq!(start(&h, &app, 11).await["status"], "waiting");
+    assert_eq!(card_of(&h.state().await, 11).track.after, [reserved]);
+    let request = StartSessionRequest {
+        target: BindingTarget::Track(id),
+        ..start_request(SessionRole::Work, "by-user")
+    };
+    assert!(h.post("/v2/sessions", &request).await.status().is_success());
+    assert_eq!(card_of(&h.state().await, 11).track.after, []);
+}
+
 /// 頼みの端末だけが使えなくても、並んだ頼みを差し置いて、古い指示を別の端末で始めない。
 #[tokio::test]
 async fn an_automatic_start_does_not_overtake_a_newer_ask_for_another_device() {
@@ -584,7 +627,7 @@ async fn an_automatic_start_set_after_the_ask_takes_over() {
     assert!(starts(&h, "#11 を実装する").is_empty());
     assert_eq!(starts(&h, "新しい指示").len(), 1);
 
-    // 前の Track も区画もなくなった自動の開始は、始まらないので、待っているとも出さない。
+    // 前の Track も区画もなくなった自動の開始は、待つものがないので、空けば始まる。
     cap(&h, 1);
     auto(&h, 12, "12 の続き").await;
     h.service.start_ready_tracks().unwrap();
@@ -592,9 +635,9 @@ async fn an_automatic_start_set_after_the_ask_takes_over() {
     let mut track = card_of(&h.state().await, 12).track;
     track.after = Vec::new();
     h.emit(vec![DeckEvent::TrackUpdated(track)]);
-    assert!(stats(&h).await.waiting.is_empty(), "見回りの前でも出さない");
+    cap(&h, 5);
     h.service.start_ready_tracks().unwrap();
-    assert_eq!(log(&h).last().unwrap()["kind"], "dropped");
+    assert_eq!(starts(&h, "12 の続き").len(), 1);
 }
 
 /// 上限が 0 でも、Track にもうある会話へは、自動の開始の指示を送る。
@@ -622,6 +665,65 @@ async fn work_stopped_by_a_limit_moves_on_whatever_the_cap_is() {
     moves::stop_by_limit(&h, &first, "t1");
     moves::look(&h);
     assert_eq!(moves::starts(&h).len(), 2);
+}
+
+/// 同じ Track の別の Issue の頼みは、区画待ちで残したその頼み自身の指示は済ませ、利用者が最初の Issue に付けた自動の開始は
+/// 済ませない。
+#[tokio::test]
+async fn an_ask_for_another_issue_leaves_only_the_start_the_user_set() {
+    use crate::limit_resume::{start_issue, two_issues};
+    for by_user in [false, true] {
+        let (h, app) = crate::limit_move::deck(r#"["team", "default"]"#).await;
+        let id = two_issues(&h).await;
+        let mut holder = card_of(&h.state().await, 2).track;
+        if by_user {
+            move_to(&h, 2, Column::Done, "before-done").await;
+            let set = SetTrackAfterRequest {
+                after: vec![holder.id],
+                auto_start: true,
+                prompt: Some("利用者の指示".into()),
+                idempotency_key: key("set"),
+            };
+            let path = format!("/v2/tracks/{id}/after");
+            let _: Track = read(h.post(&path, &set).await).await;
+        } else {
+            holder.lanes = vec!["tracks".into()];
+            holder.tags.push(Tag("refactor".into()));
+            holder.column = Column::InProgress;
+            let mut track = card_of(&h.state().await, 1).track;
+            track.lanes = vec!["tracks".into()];
+            h.emit([holder, track].map(DeckEvent::TrackUpdated).into());
+            let held = start_issue(&app, &id, 3, "opus").await;
+            assert_eq!(held["status"], "waiting", "{held}");
+            move_to(&h, 2, Column::Done, "free").await;
+        }
+        let asked = start_issue(&app, &id, 3, "opus").await;
+        assert_eq!(asked["status"], "done", "{asked}");
+        let track = card_of(&h.state().await, 1).track;
+        let left = track.auto_start.unwrap().started.is_none();
+        assert_eq!(left, by_user);
+    }
+}
+
+/// 枠切れで止まった会話の続きを待つ作業を、bot が頼み直してすぐ始まれば、番の来ていた自動の開始も済む。
+#[tokio::test]
+async fn an_ask_that_replaces_the_continuation_also_replaces_the_automatic_start() {
+    use crate::limit_move as moves;
+    let (h, app) = moves::deck(r#"["team", "default"]"#).await;
+    let first = moves::started(&h, &app, 1, "opus").await;
+    let mut track = card_of(&h.state().await, 1).track;
+    track.lanes = vec!["tracks".into()];
+    track.auto_start = Some(AutoStart {
+        prompt: Some("古い指示".into()),
+        started: None,
+    });
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
+    moves::stop_by_limit(&h, &first, "t1");
+    let done = moves::ask_start(&h, &app, 1, "sonnet").await;
+    assert_eq!(done["status"], "done", "{done}");
+    moves::look(&h);
+    let calls = format!("{:?}", h.runtime.calls());
+    assert!(!calls.contains("古い指示"), "{calls}");
 }
 
 /// 止まった作業が次のアカウントを待つ間に、同じ Track の別の Issue の作業を頼んだら、上限を見て、始めたことも記録に
