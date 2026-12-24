@@ -31,6 +31,8 @@
 //! - `cancel`：権限の確認なら断る（CLI に deny を返す）。ほかは答えずに閉じ、頼んだエージェントに
 //!   その手順をやめるよう伝える。
 //!
+//! 外した企画の話（#419）は、権限の確認のほかは、期限が過ぎても答えも閉じもせずに待つ。
+//!
 //! どちらも閉じた記録に `resolution: expired` を残す。利用者の答えとは `runtime` のロックで順に処理し、
 //! 先に閉じたほうが勝つ（後から来たほうは「もう閉じている」）。再送の鍵は判断待ちごとに1つなので、
 //! 何度整理しても二重には答えない。
@@ -773,6 +775,8 @@ impl Service {
                 TimeoutDefault::Cancel if item.kind == AttentionKind::Permission => {
                     answered |= self.expire_permission(runtime, &item, now);
                 }
+                // 閉じると、答えを待つ bot が起きる（#419）。
+                TimeoutDefault::Cancel if self.waits_with_removed_project(&item) => {}
                 TimeoutDefault::Cancel => {
                     let reason = Some(TIMEOUT_CANCEL_REASON.into());
                     self.answer_on_timeout(

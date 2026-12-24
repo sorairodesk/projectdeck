@@ -227,10 +227,12 @@ impl Service {
         })
     }
 
-    /// まだ始めていない待ちの全部。
+    /// まだ始めていない待ちの全部。Deck からは始められない企画（外したものなど）の分は除く。
     pub(super) fn held_starts(&self, state: &StoredState) -> Vec<Held> {
+        let unstartable = self.unstartable_projects();
         let tracks = state.tracks.iter().filter(|t| t.archived_at.is_none());
         tracks
+            .filter(|track| !unstartable.contains(&track.project))
             .flat_map(|track| {
                 let auto = waits_auto(track).then(|| self.held_auto(state, track));
                 [auto.flatten(), self.held_queued(state, track)]
@@ -345,11 +347,15 @@ impl Service {
                 .map(|(head, _)| format!("{head}:"));
             match head.and_then(|head| asks.get_mut(&head)) {
                 Some(ask) => *ask = None,
-                None => events.push(unneeded(
-                    &item.id,
-                    "聞かずに始めてよくなったか、もう待っていない",
-                    now,
-                )),
+                None => {
+                    let id = track_of_ask(&item.id);
+                    let track = state.tracks.iter().find(|t| Some(&t.id) == id.as_ref());
+                    let reason = match track.is_some_and(|t| self.is_project_removed(&t.project)) {
+                        true => "企画を外した",
+                        false => "聞かずに始めてよくなったか、もう待っていない",
+                    };
+                    events.push(unneeded(&item.id, reason, now));
+                }
             }
         }
         for held in asks.into_values().flatten() {
@@ -462,7 +468,7 @@ impl Service {
                 track.id,
                 first.work.issue.0
             );
-            self.queue_dot_result(runtime, &dot, vec![first.work.repo.clone()], text);
+            self.queue_dot_answer(runtime, &dot, vec![first.work.repo.clone()], text);
         }
         Ok(())
     }

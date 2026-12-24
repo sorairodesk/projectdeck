@@ -27,7 +27,7 @@ use super::dot_questions;
 use super::dot_writes::{DotWrite, is_dot_write};
 use super::revive::ended_session;
 use super::send_queue::session_busy;
-use super::{Service, agent_error, bot_control, is_ended, lock, new_id};
+use super::{Service, agent_error, bot_control, conflict, is_ended, lock, new_id};
 
 /// [`Service::bot_send_to_session`] の結果。
 #[derive(Debug, Clone, PartialEq)]
@@ -166,8 +166,12 @@ impl Service {
     }
 
     /// Deck が利用者の代わりに `item` へ答えてよいか（おやすみモードと、期限が来たときの推す案）。答えると bot の仕事が
-    /// 先へ進むので、停止中と、その話のリポジトリの保護中は答えない。門は取らない。
+    /// 先へ進むので、停止中と、その話のリポジトリの保護中は答えない。外した企画の話も、利用者が答えるまで待つ
+    /// （#419）。門は取らない。
     pub(super) fn deck_may_answer(&self, item: &AttentionItem) -> bool {
+        if self.waits_with_removed_project(item) {
+            return false;
+        }
         // 失敗が続いて止めている Track の作業も、先へ進めない（#1052）。
         if item
             .session
@@ -193,6 +197,9 @@ impl Service {
         &self,
         item: &AttentionItem,
     ) -> Result<BotPermit<'_>, ApiError> {
+        if self.waits_with_removed_project(item) {
+            return Err(conflict("外した企画の判断待ちには、Deck からは答えない"));
+        }
         let target = self.deck_answer_target(item)?;
         self.bot
             .gate

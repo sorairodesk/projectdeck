@@ -197,7 +197,7 @@ impl TrackLeftovers {
 /// 保存の外の条件。
 struct Outside<'a> {
     /// ほかが受け持つ Track：ホストの空きを待って Deck がこれから始める、クラウドで作業する、Todo の知らせが
-    /// 送る、失敗が続いて止め、再開するかを利用者が決める。
+    /// 送る、失敗が続いて止め、再開するかを利用者が決める、企画を外した。
     elsewhere: &'a HashSet<TrackId>,
     /// 裏の作業が動いているセッション。
     background: &'a HashSet<SessionId>,
@@ -439,16 +439,18 @@ impl Service {
     /// 覚えを今の状態に合わせ、知らせる時が来た Track を返す。
     fn due_leftovers<'s>(&self, state: &'s StoredState) -> Vec<&'s Track> {
         // 覚えのロックを持ったまま、ほかのロックを取らないように、先に読む。
+        let removed = self.removed_projects();
         let mut elsewhere: HashSet<TrackId> = state
             .tracks
             .iter()
-            .map(|track| &track.id)
-            .filter(|id| {
-                self.cloud_thread(id).is_some()
+            .filter(|track| {
+                let id = &track.id;
+                removed.contains(&track.project)
+                    || self.cloud_thread(id).is_some()
                     || self.track_stopped(id)
                     || lock(&self.start_queue).contains(id)
             })
-            .cloned()
+            .map(|track| track.id.clone())
             .collect();
         elsewhere.extend(self.startable_todo(state));
         let background = self.background_in_slots();

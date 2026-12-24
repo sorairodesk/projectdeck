@@ -30,7 +30,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 /// `places` の下に、`shared.rs` を両方で変えた2つの worktree を作る（`one` と `two`）。
-fn worktrees(places: &Path) -> (PathBuf, PathBuf) {
+pub(crate) fn worktrees(places: &Path) -> (PathBuf, PathBuf) {
     let one = places.join("one");
     let two = places.join("two");
     std::fs::create_dir(&one).unwrap();
@@ -131,6 +131,19 @@ fn work_session(id: &SessionId, dir: &Path, state: SessionState) -> AgentSession
     seen.role = Some(SessionRole::Work);
     seen.cwd = Some(dir.display().to_string());
     seen
+}
+
+/// ぶつかりを bot に知らせ、続いたので利用者に聞いたところ。
+pub(crate) async fn pair_asked(places: &Path) -> (Harness, AttentionItem) {
+    let store = MemoryStore::default();
+    let pair = conflicting_pair(store, None, places, true, SessionState::Idle).await;
+    let h = pair.h;
+    h.service.watch_overlaps().unwrap();
+    h.service.tick_coordinators();
+    h.advance(60 * 60);
+    h.service.watch_overlaps().unwrap();
+    let ask = pair_asks(&h).await.remove(0);
+    (h, ask)
 }
 
 /// 開いている組ごとの判断待ち。

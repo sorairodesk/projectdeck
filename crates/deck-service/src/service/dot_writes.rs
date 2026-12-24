@@ -129,6 +129,20 @@ pub(super) enum DotWrite {
 }
 
 impl DotWrite {
+    /// 書き込む先の企画。会話への送信は、会話から決まるので `None`。
+    pub(super) fn project(&self) -> Option<&ProjectId> {
+        match self {
+            DotWrite::CreateTrack { project, .. }
+            | DotWrite::MoveTrack { project, .. }
+            | DotWrite::EnqueuePr { project, .. }
+            | DotWrite::CreateIssue { project, .. }
+            | DotWrite::ReportDeckIssue { project, .. }
+            | DotWrite::ReviewIdea { project, .. } => Some(project),
+            DotWrite::StartSession { work, .. } => Some(&work.project),
+            DotWrite::SendMessage { .. } => None,
+        }
+    }
+
     /// Deck の保存だけを変える。残りは子プロセスを操作する。
     fn changes_track(&self) -> bool {
         matches!(
@@ -1044,6 +1058,8 @@ impl Service {
                 let args: StartSessionArgs = arguments(input)?;
                 let track = open_track(&state, &args.track)?;
                 check_scope(scope, &track.project)?;
+                // 利用者に承認を聞く前に断る。
+                self.check_not_removed(&[BindingTarget::Track(track.id.clone())], &state.tracks)?;
                 if args.prompt.trim().is_empty() {
                     return Err(invalid("prompt が空"));
                 }
@@ -1508,7 +1524,7 @@ impl Service {
                 &self.via_note(&item.id),
             );
             let repos = self.repos_of_attention(&item);
-            self.queue_dot_result(runtime, &coordinator, repos, report);
+            self.queue_dot_answer(runtime, &coordinator, repos, report);
         }
         closed.map(|(item, _)| item)
     }

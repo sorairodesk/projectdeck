@@ -10,7 +10,7 @@
 //!
 //! 書くのは `start_round.rs`。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::Path;
@@ -19,7 +19,7 @@ use deck_api::*;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::pause_record::Blocked;
-use super::start_gate::{running_by_project, start_order};
+use super::start_gate::{count_by_project, running, start_order};
 use super::start_round::waits_auto;
 use super::start_waits::{WaitedBy, known};
 use super::{Service, internal, invalid, lock};
@@ -295,6 +295,14 @@ impl Service {
         &self,
         state: &deck_store::StoredState,
     ) -> BTreeMap<ProjectId, u32> {
+        count_by_project(&self.running_sessions(state))
+    }
+
+    /// 動いている作業の会話と、その企画。`inner` を持たずに呼ぶ。
+    pub(super) fn running_sessions<'a>(
+        &self,
+        state: &'a deck_store::StoredState,
+    ) -> Vec<(&'a AgentSession, HashSet<&'a ProjectId>)> {
         let background = self.background_in_slots();
         // 続きを頼めないわけのあるもの（リポジトリの保護、枠の戻り待ちなど）は、長く残るので数えない。起動の直後だけは、
         // 頼めるかをまだ見ていないので、全部数える。
@@ -314,7 +322,7 @@ impl Service {
                 .cloned()
                 .collect()
         };
-        running_by_project(state, &background, &to_continue, self.clock.now())
+        running(state, &background, &to_continue, self.clock.now())
     }
 
     /// 今待っている作業。始める番のものを始める順に、準備中のものを後ろに並べる。

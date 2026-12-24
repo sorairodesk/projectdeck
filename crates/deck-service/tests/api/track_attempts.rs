@@ -268,7 +268,7 @@ async fn what_is_not_the_works_failure_is_not_counted() {
 }
 
 /// 3回失敗させて止めたところ。
-async fn stopped() -> (Harness, Router, SessionId, AttentionId) {
+pub(crate) async fn stopped() -> (Harness, Router, SessionId, AttentionId) {
     let (h, app) = dot_harness(MemoryStore::default()).await;
     let worker = start(&h, &app).await;
     for _ in 0..3 {

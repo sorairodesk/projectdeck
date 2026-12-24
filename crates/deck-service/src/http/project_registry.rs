@@ -1,4 +1,4 @@
-//! 画面から企画を足す（[`project_registry_paths`]、#419）。今は Web 版だけが使うので、[`Route`] に入れずに
+//! 画面から企画を足す・外す（[`project_registry_paths`]、#419）。今は Web 版だけが使うので、[`Route`] に入れずに
 //! ここで足す。
 //!
 //! 確かめる・足す・外すのは、Deck の画面を開いている人だけ（[`super::person`]）。企画を足すと、Deck の `gh` で
@@ -11,10 +11,10 @@ use crate::terminal::access::Ask;
 fn refusal(why: NotPerson) -> String {
     match why {
         NotPerson::NoToken => {
-            "この Deck には API のトークンがないので、画面からは企画を足せない（設定の api_token_file）"
+            "この Deck には API のトークンがないので、画面からは企画を足すのも外すのもできない（設定の api_token_file）"
         }
-        NotPerson::OtherOrigin => "別のオリジンからは企画を足せない",
-        NotPerson::NotFromScreen => "企画を足せるのは、Deck の画面を開いている人だけ",
+        NotPerson::OtherOrigin => "別のオリジンからは、企画を足すのも外すのもできない",
+        NotPerson::NotFromScreen => "企画を足す・外すのは、Deck の画面を開いている人だけ",
     }
     .into()
 }
@@ -98,9 +98,8 @@ async fn remove(
     headers: HeaderMap,
     payload: Body,
 ) -> Response {
-    // 本文の形は、使えるようにするときに決める。
-    match person_body::<serde_json::Value>(&service, principal, &headers, payload).await {
-        Ok(_) => blocking(service, |s| json(s.remove_project()?)).await,
+    match person_body(&service, principal, &headers, payload).await {
+        Ok(request) => blocking(service, move |s| json(s.remove_project(request)?)).await,
         Err(response) => response,
     }
 }

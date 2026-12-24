@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 
 use crate::common::*;
 
+mod removal;
+
 const HOST: &str = "deck-server";
 const ALICE: &str = "alice@example.com";
 const FILE: &str = "projects.json";
@@ -787,18 +789,6 @@ async fn a_deck_without_a_token_refuses() {
     request.headers_mut().remove(header::COOKIE);
     let refusal = error(h.raw(request).await, ApiErrorKind::Forbidden).await;
     assert!(refusal.message.contains("api_token_file"), "{refusal:?}");
-}
-
-#[tokio::test]
-async fn removing_is_not_available_yet() {
-    let dir = tempfile::tempdir().unwrap();
-    let deck = deck(dir.path());
-    deck.added("app", "me/app").await;
-    let before = deck.file();
-    let refusal = deck.post(REMOVE, &json!({"id": "app"})).await;
-    let refusal = error(refusal, ApiErrorKind::Conflict).await;
-    assert!(refusal.message.contains("まだ使えない"), "{refusal:?}");
-    assert_eq!(deck.file(), before);
 }
 
 /// 看板だけの企画の Todo では、「承認なしで始める」にしていても bot は起きない。設定のファイルの企画は、

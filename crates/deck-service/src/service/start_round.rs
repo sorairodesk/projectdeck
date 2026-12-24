@@ -192,13 +192,20 @@ impl Service {
         tracks.iter().for_each(|track| queue.note_column(track));
     }
 
-    /// 自動の開始を待つ Track と、まだ始める番でないわけ（始めてよければ `None`）。
+    /// 自動の開始を待つ Track と、まだ始める番でないわけ（始めてよければ `None`）。外した企画と、clone のない看板だけの
+    /// 企画の Track は返さない（#419。失敗を記録に残さず、足し直すか clone ができた次の回に始める）。
     pub(super) fn pending_starts<'a>(
         &self,
         state: &'a StoredState,
     ) -> Vec<(&'a Track, Option<StartWait>)> {
         let waits = lock(&self.start_waits);
-        track_order::pending_starts(state, &|track| waits.approved(track).is_some())
+        let mut pending =
+            track_order::pending_starts(state, &|track| waits.approved(track).is_some());
+        drop(waits);
+        // 除くのは、始める番かを元の状態で決めたあと。先に除くと、その Track を待つ別の企画の Track が始まる。
+        let unstartable = self.unstartable_projects();
+        pending.retain(|(track, _)| !unstartable.contains(&track.project));
+        pending
     }
 
     /// `repo` の作業を、bot の停止か保護で始められないわけ（#773）。

@@ -261,6 +261,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) stopped: &'a dyn Fn(&TrackId) -> bool,
     /// CI の直しを止めて、続けるかを利用者に聞いたか、止めたままと決めた PR か（`fix_loop.rs`）。
     pub(crate) fix_stopped: &'a dyn Fn(&GitHubItem) -> bool,
+    /// 外した企画か（#419）。その Track は見ない。
+    pub(crate) removed: &'a dyn Fn(&ProjectId) -> bool,
     /// 今の設定にある企画とリポジトリ。分からなければ `None`（保存の企画には、設定から外したものも残り、
     /// 設定を変えて起動した直後は、取得が終わるまで新しいものがない）。
     pub(crate) configured: Option<&'a [ProjectSummary]>,
@@ -565,6 +567,7 @@ impl StallWatch {
             self.rename_reported(state);
         }
         let mut plan = Plan::default();
+        self.uncount_removed(state, inputs, &mut plan);
         self.todo_stalls(state, now, inputs, &mut plan);
         let taken = self.session_stalls(state, now, inputs, &mut plan);
         self.review_stalls(now, inputs, &mut plan);
@@ -804,6 +807,30 @@ impl StallWatch {
         }
     }
 
+    /// 外した企画の、知らせてあった止まりを数えなくする。解けたとは言わない。
+    fn uncount_removed(&self, state: &StoredState, inputs: &Inputs<'_>, plan: &mut Plan) {
+        let prs = pr_refs(state);
+        for track in &state.tracks {
+            if !(inputs.removed)(&track.project) {
+                continue;
+            }
+            let mut uncount = |kind, key| {
+                self.uncount(plan, &track.project, kind, key, "外した企画の作業");
+            };
+            uncount(StallKind::Todo, todo_key(track));
+            uncount(StallKind::Left, left_key(track));
+            for id in tracks::track_session_ids(track, &state.bindings) {
+                uncount(StallKind::Session, session_key(id));
+            }
+            for item in track_prs(track, state) {
+                let head = prs.get(&item).and_then(|(pr, _)| pr.head_sha.as_ref());
+                if let Some(head) = head {
+                    uncount(StallKind::Pr, pr_key(&track.project, &item, head));
+                }
+            }
+        }
+    }
+
     fn todo_stalls(
         &mut self,
         state: &StoredState,
@@ -941,7 +968,10 @@ impl StallWatch {
         let mut seen: HashSet<SessionId> = HashSet::new();
         let mut taken: HashSet<TrackId> = HashSet::new();
         let watched = |t: &&Track| {
-            !todo.contains(&t.id) && !(inputs.queued)(&t.id) && !(inputs.stopped)(&t.id)
+            !todo.contains(&t.id)
+                && !(inputs.queued)(&t.id)
+                && !(inputs.stopped)(&t.id)
+                && !(inputs.removed)(&t.project)
         };
         for track in stall_candidates(state).filter(watched) {
             let ids = tracks::track_session_ids(track, &state.bindings);
@@ -1105,6 +1135,7 @@ impl StallWatch {
             .tracks
             .iter()
             .filter(|t| t.archived_at.is_none() && t.column != Column::Done)
+            .filter(|t| !(inputs.removed)(&t.project))
         {
             for item in track_prs(track, state) {
                 let Some((pr, work)) = prs.get(&item) else {
@@ -1197,6 +1228,7 @@ impl StallWatch {
             .filter(|t| t.archived_at.is_none() && t.column == Column::InProgress)
         {
             if taken.contains(&track.id)
+                || (inputs.removed)(&track.project)
                 || (inputs.cloud)(&track.id)
                 || (inputs.queued)(&track.id)
                 || (inputs.stopped)(&track.id)
@@ -1880,6 +1912,7 @@ impl Service {
         let cloud = |id: &TrackId| cloud.contains(id);
         let queued = |id: &TrackId| queued.contains(id);
         let configured = self.configured_projects();
+        let removed = self.removed_projects();
         let stuck = self.stuck_prs();
         let fix_stopped = self.fix_stopped_prs();
         let inputs = Inputs {
@@ -1894,6 +1927,7 @@ impl Service {
             cloud: &cloud,
             queued: &queued,
             stopped: &|id| self.track_stopped(id),
+            removed: &|id| removed.contains(id),
             fix_stopped: &|pr| fix_stopped.contains(&repo_key(pr)),
             configured: configured.as_deref(),
             stuck: &stuck,
@@ -2062,6 +2096,9 @@ impl Service {
             .into_iter()
             .filter_map(|finding| {
                 let project = projects.get(&finding.session)?.clone();
+                if self.is_project_removed(&project) {
+                    return None;
+                }
                 let key = finding.key(&project);
                 if !seen.insert(key.clone()) {
                     return None;
@@ -2417,6 +2454,7 @@ mod tests {
         moved: HashMap<SessionId, Timestamp>,
         cloud: HashSet<TrackId>,
         queued: HashSet<TrackId>,
+        removed: bool,
         stuck: StuckPrs,
         /// 開いている知らせを、行の文でしか見分けられないものにする（2件以上を並べた知らせと同じ）。
         by_text: bool,
@@ -2435,6 +2473,7 @@ mod tests {
                 moved: HashMap::new(),
                 cloud: HashSet::new(),
                 queued: HashSet::new(),
+                removed: false,
                 stuck: StuckPrs::default(),
                 by_text: false,
             }
@@ -2467,6 +2506,7 @@ mod tests {
                     moved_at: &moved_at,
                     cloud: &cloud,
                     queued: &queued,
+                    removed: &|_| self.removed,
                     stopped: &|_| false,
                     fix_stopped: &|pr| self.fix_stopped.contains(pr),
                     configured: None,
@@ -4003,6 +4043,41 @@ mod tests {
         let plan = world.plan(&mut watch, &state, at(3 * 3600 + 60));
         assert_eq!(keys(&plan), ["pr:o/r#12:bbbbbbb@p"]);
         assert_eq!(watch.file.green.len(), 2);
+    }
+
+    /// 外した企画の Track は、PR・会話・作業中のどれでも止まりに数えない（#419）。
+    #[test]
+    fn a_removed_project_has_no_stalls() {
+        let now = at(0);
+        let open = work(
+            1,
+            Some((7, PrState::Open, Some(CiState::Passed), "abc1234")),
+        );
+        let state = StoredState {
+            tracks: vec![
+                track("review", Column::Preview, 1),
+                track("failed", Column::InProgress, 2),
+                track("left", Column::InProgress, 3),
+            ],
+            works: vec![open],
+            sessions: vec![session("s", SessionState::Failed)],
+            bindings: vec![bind("s", "failed")],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        world.has_dot = false;
+        world.moved.insert(SessionId("s".into()), now);
+        for removed in [false, true] {
+            world.removed = removed;
+            let mut watch = StallWatch::default();
+            let mut told = BTreeSet::new();
+            for minutes in 0..200 {
+                let plan = world.plan(&mut watch, &state, at(minutes * 60));
+                told.extend(plan.stalls.into_iter().map(|stall| stall.kind));
+            }
+            let all = [StallKind::Session, StallKind::Pr].into();
+            assert_eq!(told, if removed { BTreeSet::new() } else { all });
+        }
     }
 
     fn stuck(repo: &str, number: u32) -> super::super::merge_queue::stuck::Stuck {

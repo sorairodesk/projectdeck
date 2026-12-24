@@ -888,9 +888,9 @@ impl Service {
                 if !self.mark_limit_asked(id) {
                     return false;
                 }
-                // 渡せなければ、ほかの知らせと同じ列に残り、あとで1回だけ渡る。
-                self.push_dot_result(dot, Vec::new(), LIMIT_RESUME_DOT_TEXT.into());
-                self.send_dot_results(runtime, dot);
+                // 渡せなければ、ほかの知らせと同じ列に残り、あとで1回だけ渡る。外した企画の bot でも、
+                // 外したときに待っていた分は取り消してあり、残るのは話している途中の返事なので、続ける（#419）。
+                self.queue_dot_answer(runtime, dot, Vec::new(), LIMIT_RESUME_DOT_TEXT.into());
                 Ok(())
             }
             None => match self.send_limited_work(runtime, stop) {

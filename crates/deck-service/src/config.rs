@@ -1359,7 +1359,7 @@ fn read_claude_accounts(
     for (project, name) in file.projects {
         if !known_projects.contains(&project.as_str()) {
             return Err(format!(
-                "projects の企画 {project} は設定の projects にない"
+                "projects の企画 {project} は設定の projects にない（画面から足した企画のアカウントは、企画の設定で選ぶ）"
             ));
         }
         if !accounts.contains_key(&name) {

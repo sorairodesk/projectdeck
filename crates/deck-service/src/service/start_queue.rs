@@ -32,9 +32,9 @@ use std::path::{Path, PathBuf};
 use deck_agent::AgentRuntime;
 use deck_api::{
     ActBasis, AgentSession, ApiError, AutoStarted, CardBadge, CardOrder, CardTone, Column,
-    CoordinatorId, DeckEvent, Effort, Rev, SessionId, SessionRole, SessionState, StartDrop,
-    StartWait, TimelineEntry, TimelineKind, Timestamp, Track, TrackCard, TrackId, WorkHostChoice,
-    WorkRef,
+    CoordinatorId, DeckEvent, Effort, ProjectId, Rev, SessionId, SessionRole, SessionState,
+    StartDrop, StartWait, TimelineEntry, TimelineKind, Timestamp, Track, TrackCard, TrackId,
+    WorkHostChoice, WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
@@ -1209,6 +1209,26 @@ impl Service {
         );
         // 送ると出来事を取り出し、止まった会話の待ちが入り直すことがあるので、送るのは次の定期の処理に任せる。
         self.push_dot_result(dot, vec![work.repo.clone()], text);
+    }
+
+    /// 外した企画の順番待ちを、すべてやめる（#419）。
+    pub(super) fn drop_project_waits(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        state: &StoredState,
+        project: &ProjectId,
+    ) {
+        let waiting = lock(&self.start_queue).tracks();
+        for id in waiting {
+            if track_of(state, &id).is_none_or(|track| &track.project != project) {
+                continue;
+            }
+            let found = lock(&self.start_queue).get(&id).cloned();
+            if let Some(waiting) = found {
+                let reason = "企画を外した";
+                self.drop_waiting(runtime, state, &waiting, StartDrop::Cancelled, reason);
+            }
+        }
     }
 
     /// 始められないので待ちをやめ、頼んだ dot にわけを知らせる。

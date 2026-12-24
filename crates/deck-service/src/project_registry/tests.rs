@@ -177,7 +177,7 @@ fn unknown_fields_and_unreadable_items_survive_a_write() {
     let mut saved = read(&path).unwrap();
     assert_eq!(ids(&saved.resolve(&[]).active), ["a"]);
     saved.put(&id("d"), "D", &repo("me/d"), now());
-    assert!(saved.remove(&id("a"), now()));
+    saved.remove(&id("a"), &[], now()).unwrap();
     write(&path, &saved).unwrap();
 
     let after: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -269,10 +269,10 @@ fn a_removed_project_comes_back_with_its_own_record() {
     ]});
     let mut saved = saved(vec![item("a", "me/a", change)]);
     let first = at("2026-12-23T00:00:00Z");
-    assert!(saved.remove(&id("a"), first));
+    saved.remove(&id("a"), &[], first).unwrap();
     // もう外してあれば、時刻は変えない。
-    assert!(saved.remove(&id("a"), now()));
-    assert!(!saved.remove(&id("b"), now()));
+    saved.remove(&id("a"), &[], now()).unwrap();
+    saved.remove(&id("b"), &[], now()).unwrap_err();
     assert_eq!(saved.resolve(&[]).removed[0].removed_at, Some(first));
     assert!(saved.catalog(&[]).projects().is_empty());
 

@@ -892,7 +892,7 @@ impl Service {
     /// 比べる作業と、比べなかった作業の Track（チェックポイントを戻している、数の上限を超えた）。
     /// 変更を読む場所が設定されていなければ、ない。
     /// 見張る Track（作業中と Preview の列の、クラウドで動かさないもの）も返す。比べる作業のない Track
-    /// （作業のセッションを閉じた、終わったなど）も、ぶつかりがなくなったとは見なさず、比べなかった
+    /// （作業のセッションを閉じた、終わった、企画を外したなど）も、ぶつかりがなくなったとは見なさず、比べなかった
     /// Track に入れる。
     fn overlap_workers(
         &self,
@@ -907,11 +907,17 @@ impl Service {
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let sessions: HashMap<&SessionId, &AgentSession> =
             state.sessions.iter().map(|s| (&s.id, s)).collect();
+        let removed = self.removed_projects();
         for track in state.tracks.iter().filter(|t| watched(t)) {
             if self.cloud_thread(&track.id).is_some() {
                 continue;
             }
             watching.insert(track.id.clone());
+            // 外した企画の作業は比べず、知らせたことと答えを、足し直すときまで覚えておく（#419）。
+            if removed.contains(&track.project) {
+                skipped.insert(track.id.clone());
+                continue;
+            }
             let before = workers.len();
             let mut mine: Vec<&AgentSession> = tracks::track_session_ids(track, &state.bindings)
                 .into_iter()
@@ -1079,10 +1085,15 @@ impl Service {
             "deck-service: ぶつかりの見張り: 「{}」を「{}」が終わるまで待たせる",
             asked.later.title, asked.earlier.title
         );
+        // 外した企画の作業は、もう Deck からは進めないので、順番だけを変える（#419）。
+        let later = state.tracks.iter().find(|t| t.id == asked.later.track);
+        if later.is_some_and(|track| self.is_project_removed(&track.project)) {
+            return Ok(());
+        }
         // 後の Track の、今動いている作業のセッションすべてに知らせる（見つけたときのセッションが
         // 閉じて、別のセッションで続けていることもある）。
         let mut sessions: BTreeSet<SessionId> = BTreeSet::new();
-        if let Some(track) = state.tracks.iter().find(|t| t.id == asked.later.track) {
+        if let Some(track) = later {
             sessions.extend(
                 tracks::track_session_ids(track, &state.bindings)
                     .into_iter()
@@ -1157,7 +1168,7 @@ impl Service {
             return Err("知らせる dot がいない".into());
         }
         let repos = self.repos_of_project(project);
-        self.queue_dot_result(runtime, &id, repos, split_text(asked));
+        self.queue_dot_answer(runtime, &id, repos, split_text(asked));
         Ok(())
     }
 }

@@ -3,16 +3,41 @@
 use deck_api::*;
 use deck_store::{IconFormat, IconImage};
 
-use super::{Inner, Service, internal, invalid, lock, not_found, stored_project};
+use super::{Inner, Service, conflict, internal, invalid, lock, not_found, stored_project};
 
 impl Service {
+    /// 外した企画は「使う」にできない（#419）。
     pub fn set_project_active(
         &self,
         id: &ProjectId,
         active: bool,
     ) -> Result<ProjectSummary, ApiError> {
+        self.write_project_active(id, active, false)
+    }
+
+    /// 画面から足した企画を外す・戻すときの、「使う」の切り替え。
+    pub(super) fn record_project_active(
+        &self,
+        id: &ProjectId,
+        active: bool,
+    ) -> Result<ProjectSummary, ApiError> {
+        self.write_project_active(id, active, true)
+    }
+
+    fn write_project_active(
+        &self,
+        id: &ProjectId,
+        active: bool,
+        registry: bool,
+    ) -> Result<ProjectSummary, ApiError> {
         let mut inner = lock(&self.inner);
         let mut project = stored_project(&inner, id)?;
+        // `inner` の中で見る。外す側は印を付けてから `inner` を取るので、「使わない」のあとに「使う」が残らない。
+        if active && !registry && self.is_project_removed(id) {
+            return Err(conflict(format!(
+                "企画「{id}」は外してある。使うには、同じ ID とリポジトリで足し直す"
+            )));
+        }
         if project.active != active {
             project.active = active;
             self.record_project(&mut inner, &project)?;

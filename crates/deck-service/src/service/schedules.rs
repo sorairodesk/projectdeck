@@ -729,7 +729,14 @@ impl Service {
     fn schedule_projects(&self, state: &StoredState) -> Vec<ProjectSummary> {
         match self.work_source.fetch_projects() {
             Ok(fetched) if fetched.problem.is_none() && !fetched.items.is_empty() => fetched.items,
-            _ => state.projects.clone(),
+            _ => {
+                let removed = self.removed_projects();
+                let known = state.projects.iter();
+                known
+                    .filter(|p| !removed.contains(&p.id))
+                    .cloned()
+                    .collect()
+            }
         }
     }
 

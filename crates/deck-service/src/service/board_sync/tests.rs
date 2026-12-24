@@ -541,6 +541,10 @@ fn a_changed_pull_request_refetches_works_at_most_once_a_minute() {
     h.service.poll_github_changes().unwrap();
     h.service.poll_github_changes().unwrap();
     assert_eq!(h.work_fetches.load(Ordering::SeqCst), 2);
+    // 外した企画の PR は見ない（#419）。
+    crate::service::project_registry::tests::remove(&h.service, "deck");
+    h.service.poll_github_changes().unwrap();
+    assert_eq!(h.board.state.lock().unwrap().heads, []);
 }
 
 #[test]
