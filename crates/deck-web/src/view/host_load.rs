@@ -14,6 +14,7 @@ use crate::client;
 use crate::cost_ledger::{self, LedgerTables};
 use crate::host_load::{self, Bar, CapacityRow, JobRow, ResourceRow, Segment};
 use crate::sync::Shared;
+use crate::view::limit_resume::LimitResumePanel;
 use crate::view::mcp_calls::McpCallsPanel;
 use crate::view::mcp_scopes::McpScopesPanel;
 use crate::view::mcp_servers::McpServersPanel;
@@ -120,6 +121,7 @@ pub fn LoadPage(shared: Shared) -> impl IntoView {
                     .into_any()
                 }
             }}
+            <LimitResumePanel saver />
             // 費用の台帳は5秒ごとに描き直す欄の外に置き、開いたときと「取り直す」でだけ取る（#229）。
             <CostLedgerPanel again names />
             <RunTallyPanel again names />

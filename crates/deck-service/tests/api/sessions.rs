@@ -141,6 +141,7 @@ async fn send_only_to_owned_sessions_and_never_twice() {
     let request = SendRequest {
         text: "やって".into(),
         attachments: Vec::new(),
+        interrupt: false,
         idempotency_key: key("s1"),
     };
     let first: SendOutcome = read(h.post(&path, &request).await).await;
@@ -158,6 +159,7 @@ async fn send_only_to_owned_sessions_and_never_twice() {
     let to = |k: &str, text: &str| SendRequest {
         text: text.into(),
         attachments: Vec::new(),
+        interrupt: false,
         idempotency_key: key(k),
     };
     error(
@@ -809,6 +811,7 @@ async fn external_sessions_serve_messages_from_the_transcript() {
     let send = SendRequest {
         text: "送る".into(),
         attachments: Vec::new(),
+        interrupt: false,
         idempotency_key: key("k-ext"),
     };
     error(

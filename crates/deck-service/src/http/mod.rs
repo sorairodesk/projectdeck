@@ -56,6 +56,7 @@ mod external_prs;
 mod icon_suggest;
 mod idea_judgments;
 mod ideas;
+mod limit_resume;
 mod mcp_scopes;
 mod measurement;
 mod merge_queue;
@@ -212,6 +213,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(screen_photos::routes())
         .merge(terminals::routes())
         .merge(track_places::routes())
+        .merge(limit_resume::routes())
         .merge(perf_routes())
         .merge(drain_routes())
         .merge(auth::routes())

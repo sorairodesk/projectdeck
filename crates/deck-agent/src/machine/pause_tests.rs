@@ -750,3 +750,303 @@ fn an_unfinished_task_told_at_resume_is_not_proof_of_a_stop() {
     feed(&mut machine, aborted());
     assert!(machine.take_stops()[0].agents.is_empty());
 }
+
+// ---- 今すぐ伝える（#487） ----
+
+fn send_now(machine: &mut Machine, turn: &str) -> (bool, Output) {
+    let turn = TurnId(turn.into());
+    machine
+        .send_now("方針を変えて", &[], turn, "now", at(1))
+        .unwrap()
+}
+
+/// 中断した操作の結果。文は 2.1.357 が返したもの。
+fn rejected(id: &str) -> Value {
+    let mut line = tool_result(id);
+    line["message"]["content"][0]["is_error"] = json!(true);
+    line["message"]["content"][0]["content"] =
+        json!("The user doesn't want to proceed with this tool use.");
+    line
+}
+
+fn aborted_for(turn: &str) -> Value {
+    let mut line = aborted();
+    line["user_message_uuid"] = json!(turn);
+    line["user_message_uuids"] = json!([turn]);
+    line
+}
+
+/// Deck が会話に足した文。
+fn notes(out: &Output) -> Vec<String> {
+    out.events
+        .iter()
+        .filter_map(|event| match event {
+            DeckEvent::MessageAppended(message) if message.role == MessageRole::System => {
+                Some(message.text())
+            }
+            _ => None,
+        })
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+/// 操作の途中：中断と発言を続けて書き、会話は止まらずに、渡した発言のターンへ進む。何を止めたかが会話に残る。
+#[test]
+fn telling_now_cuts_the_tool_and_goes_on_with_the_message() {
+    let mut machine = with_a_tool();
+    assert!(machine.can_send_now());
+    let (queued, out) = send_now(&mut machine, "t2");
+    assert!(!queued);
+    assert_eq!(out.replies.len(), 2);
+    assert_eq!(interrupt_of(&out).as_deref(), Some("now"));
+    let message: Value = serde_json::from_str(&out.replies[1]).unwrap();
+    assert_eq!(
+        (&message["type"], &message["uuid"]),
+        (&json!("user"), &json!("t2"))
+    );
+    // 結果が来る前の、次の「今すぐ」は、渡したばかりの発言を止めてしまう。
+    assert!(!machine.can_send_now());
+
+    feed(&mut machine, received("now"));
+    feed(&mut machine, rejected("a"));
+    let out = feed(&mut machine, aborted_for("t1"));
+    let ended = finished(&out);
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].turn_id, turn("t1"));
+    assert_eq!(
+        (ended[0].is_error, ended[0].stop_reason.as_deref()),
+        (false, Some(crate::OVERTAKEN))
+    );
+    let said = notes(&out);
+    assert!(said.len() == 1 && said[0].contains("Bash"), "{said:?}");
+    assert_eq!(machine.snapshot().state, SessionState::Working);
+    assert!(!machine.can_send_now(), "まだ扱われていない発言は止めない");
+
+    feed(&mut machine, says(Some("t2"), text()));
+    assert!(machine.can_send_now());
+    let out = feed(&mut machine, result(&["t2"], 0.1));
+    assert_eq!(finished(&out)[0].stop_reason.as_deref(), Some("end_turn"));
+    assert!(notes(&out).is_empty());
+    feed(&mut machine, state("idle"));
+    assert_eq!(machine.snapshot().state, SessionState::Idle);
+}
+
+/// 更新のための一時停止とも、利用者の停止とも数えない。
+#[test]
+fn telling_now_is_neither_a_pause_nor_a_stop() {
+    let mut machine = with_a_tool();
+    send_now(&mut machine, "t2");
+    feed(&mut machine, received("now"));
+    feed(&mut machine, aborted_for("t1"));
+    assert!(machine.take_stops().is_empty());
+    assert!(!machine.pause_view().stopped_by_other);
+
+    // そのあとの一時停止は、割り込んだ発言のターンを切れ目で止める。
+    machine.set_pausing(true, at(1));
+    assert!(!machine.can_send_now());
+    let out = feed(&mut machine, says(Some("t2"), text()));
+    assert!(interrupt_of(&out).is_some());
+    let out = feed(&mut machine, aborted_for("t2"));
+    assert_eq!(
+        finished(&out)[0].stop_reason.as_deref(),
+        Some("interrupted")
+    );
+    assert_eq!(machine.take_stops().len(), 1);
+
+    // 割り込んだあとの「止める」は、止めたことになる。
+    let mut machine = with_a_tool();
+    send_now(&mut machine, "t2");
+    machine.interrupt("user", at(1)).unwrap();
+    feed(&mut machine, received("now"));
+    feed(&mut machine, aborted_for("t1"));
+    feed(&mut machine, received("user"));
+    let out = feed(&mut machine, aborted_for("t2"));
+    assert_eq!(
+        finished(&out)[0].stop_reason.as_deref(),
+        Some("interrupted")
+    );
+    assert!(machine.pause_view().stopped_by_other);
+    assert_eq!(machine.snapshot().state, SessionState::Interrupted);
+}
+
+/// 中断は裏のサブエージェントも止める。止まったものだけを数え、ターンの途中でなければ中断を送らない。
+#[test]
+fn telling_now_says_which_background_agents_stopped() {
+    let mut machine = with_a_tool();
+    feed(
+        &mut machine,
+        background(json!([agent("x"), agent("y"), bash_task()])),
+    );
+    send_now(&mut machine, "t2");
+    feed(&mut machine, background(json!([agent("y"), bash_task()])));
+    let said = notes(&feed(&mut machine, aborted_for("t1")));
+    assert!(said[0].contains("サブエージェント 1 件"), "{said:?}");
+
+    feed(&mut machine, says(Some("t2"), text()));
+    feed(&mut machine, result(&["t2"], 0.1));
+    feed(&mut machine, state("idle"));
+    assert_eq!(machine.snapshot().state, SessionState::Working);
+    let (queued, out) = send_now(&mut machine, "t3");
+    assert!(!queued && interrupt_of(&out).is_none());
+}
+
+/// 途中のターンが先に普通に終わっていれば、途中で止めたとは言わない。
+#[test]
+fn telling_now_after_the_turn_ended_is_an_ordinary_message() {
+    let mut machine = with_a_tool();
+    send_now(&mut machine, "t2");
+    let out = feed(&mut machine, result(&["t1"], 0.1));
+    assert!(notes(&out).is_empty());
+    assert_eq!(finished(&out)[0].stop_reason.as_deref(), Some("end_turn"));
+    feed(&mut machine, received("now"));
+    let out = feed(&mut machine, says(Some("t2"), text()));
+    assert!(notes(&out).is_empty());
+    let out = feed(&mut machine, result(&["t2"], 0.2));
+    assert_eq!(finished(&out)[0].turn_id, turn("t2"));
+    feed(&mut machine, state("idle"));
+    assert_eq!(machine.snapshot().state, SessionState::Idle);
+    assert!(machine.can_send_now());
+}
+
+/// CLI がまだ扱っていないターンと、文脈をまとめている間は、割り込まない。
+#[test]
+fn telling_now_waits_while_the_cli_is_not_ready_for_it() {
+    let mut machine = machine();
+    send(&mut machine, "t1");
+    assert!(!machine.can_send_now());
+    let (queued, out) = send_now(&mut machine, "t2");
+    assert!(queued && interrupt_of(&out).is_none());
+
+    let mut machine = with_a_tool();
+    let status = |status: Value| json!({ "type": "system", "subtype": "status", "status": status });
+    feed(&mut machine, status(json!("compacting")));
+    assert!(!machine.can_send_now());
+    feed(&mut machine, status(json!(null)));
+    assert!(machine.can_send_now());
+    machine.set_pausing(true, at(1));
+    assert!(!machine.can_send_now());
+    machine.set_pausing(false, at(1));
+    assert!(machine.can_send_now());
+    let ask = json!({ "type": "control_request", "request_id": "r", "request": {
+        "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "rm -rf x" } } });
+    feed(&mut machine, ask);
+    assert_eq!(machine.snapshot().state, SessionState::WaitingPermission);
+    assert!(!machine.can_send_now());
+    machine.exit(Some(0), at(2));
+    assert!(!machine.can_send_now());
+}
+
+/// 前のターンの普通の終わりとすれ違っても、渡した発言を捨てない。使い終わった印は、返事が来たら下ろす。
+#[test]
+fn telling_now_as_the_turn_ends_keeps_the_message() {
+    for idle_first in [false, true] {
+        let mut machine = with_a_tool();
+        send_now(&mut machine, "t2");
+        let mut lines = [result(&["t1"], 0.1), state("idle")];
+        if idle_first {
+            lines.reverse();
+        }
+        for line in lines {
+            feed(&mut machine, line);
+            assert_eq!(machine.snapshot().state, SessionState::Working);
+        }
+        feed(&mut machine, received("now"));
+        feed(&mut machine, state("running"));
+        feed(&mut machine, says(Some("t2"), tool("b")));
+        assert!(machine.can_send_now());
+        // 返事のターンが本当に失敗したら、割り込みと取り違えない。
+        let out = feed(&mut machine, aborted_for("t2"));
+        let ended = finished(&out);
+        assert_eq!(ended[0].turn_id, turn("t2"));
+        assert!(ended[0].is_error && notes(&out).is_empty());
+    }
+}
+
+/// `idle` が来ないすれ違い。
+#[test]
+fn telling_now_does_not_mark_the_next_turn_without_an_idle() {
+    let mut machine = with_a_tool();
+    send_now(&mut machine, "t2");
+    feed(&mut machine, result(&["t1"], 0.1));
+    feed(&mut machine, received("now"));
+    feed(&mut machine, says(Some("t2"), tool("b")));
+    assert!(machine.can_send_now());
+    let out = feed(&mut machine, aborted_for("t2"));
+    assert!(finished(&out)[0].is_error && notes(&out).is_empty());
+}
+
+/// CLI が自分で始めたターンに割り込み、結果に出所がなくても、渡した発言を終わったことにしない。
+#[test]
+fn telling_now_into_a_turn_of_the_cli_keeps_the_message() {
+    let mut machine = with_a_tool();
+    feed(&mut machine, result(&["t1"], 0.1));
+    feed(&mut machine, state("idle"));
+    feed(&mut machine, state("running"));
+    feed(&mut machine, says(None, tool("b")));
+    let (_, out) = send_now(&mut machine, "t2");
+    assert!(interrupt_of(&out).is_some());
+    feed(&mut machine, received("now"));
+    let out = feed(&mut machine, aborted());
+    assert_eq!(finished(&out)[0].turn_id, None);
+    assert_eq!(machine.snapshot().state, SessionState::Working);
+    feed(&mut machine, says(Some("t2"), text()));
+    let out = feed(&mut machine, result(&["t2"], 0.2));
+    assert_eq!(finished(&out)[0].turn_id, turn("t2"));
+}
+
+/// 割り込みの結果を待つ間に閉じても、割り込んだ発言のターンまで「今すぐ伝える」で止めたとは残さない。
+#[test]
+fn closing_after_telling_now_leaves_one_note() {
+    let mut machine = with_a_tool();
+    send_now(&mut machine, "t2");
+    machine.set_pausing(true, at(1));
+    machine.closing = true;
+    machine.interrupt_to_close("close", at(1)).unwrap();
+    let mut said = Vec::new();
+    for line in [
+        received("now"),
+        aborted_for("t1"),
+        received("close"),
+        aborted_for("t2"),
+    ] {
+        said.extend(notes(&feed(&mut machine, line)));
+    }
+    assert!(said.len() <= 1, "{said:?}");
+}
+
+/// 本物の CLI は、受け取りのあとに、止めたターンの書きかけの返事を ID 付きで出す。そこで印を下ろさない。
+#[test]
+fn telling_now_in_the_middle_of_a_reply_still_cuts_that_turn() {
+    let mut machine = with_a_tool();
+    feed(&mut machine, tool_result("a"));
+    send_now(&mut machine, "t2");
+    feed(&mut machine, received("now"));
+    feed(&mut machine, says(Some("t1"), text()));
+    let out = feed(&mut machine, aborted_for("t1"));
+    assert_eq!(
+        finished(&out)[0].stop_reason.as_deref(),
+        Some(crate::OVERTAKEN)
+    );
+    let said = notes(&out);
+    assert!(
+        said.len() == 1 && said[0].contains("返事の途中"),
+        "{said:?}"
+    );
+}
+
+/// 前の発言が CLI の中で待っていて、中断がそちらに当たっても、失敗と数えない。
+#[test]
+fn telling_now_may_cut_a_message_that_waited_in_the_cli() {
+    let mut machine = with_a_tool();
+    send(&mut machine, "x");
+    send_now(&mut machine, "t2");
+    feed(&mut machine, result(&["t1"], 0.1));
+    feed(&mut machine, received("now"));
+    feed(&mut machine, says(Some("x"), text()));
+    let out = feed(&mut machine, aborted_for("x"));
+    assert!(!finished(&out)[0].is_error);
+    assert_eq!(
+        finished(&out)[0].stop_reason.as_deref(),
+        Some(crate::OVERTAKEN)
+    );
+}

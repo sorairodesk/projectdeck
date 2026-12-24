@@ -1,8 +1,8 @@
 //! 利用者がその場にいないときに、どの判断待ちへ答えてよいかの線。窓口（Duet・Muse など、#791）と、
 //! おやすみモードの夜に Deck が答える道（`overnight_decide.rs`、#829）が、同じ [`refusal`] を通る。
 //!
-//! 線を引くのはここだけ。答えられるのは**戻せるもの**だけで、ほかは Deck の画面で利用者が答えるまで待つ
-//! （2026-12-22 に利用者が決めた）。
+//! 線を引くのはここだけ（bot の書き込み1つずつの線は `charter.rs` に聞く）。答えられるのは**戻せるもの**
+//! だけで、ほかは Deck の画面で利用者が答えるまで待つ（2026-12-22 に利用者が決めた）。
 //!
 //! - 答えられる：段階が「読み取り」「元に戻せる」の権限の確認、おやすみモードの表
 //!   （`docs/overnight-mode.md`）で「決める」もののうち段階が「元に戻せる」bot の書き込み、戻せて、
@@ -23,11 +23,11 @@ use super::is_cloud_ask;
 use super::mcp_scopes::is_mcp_scope_ask;
 use super::oauth::is_connect_ask;
 use crate::service::attention_timeout::undoable_after;
-use crate::service::dot_writes::DotWrite;
+use crate::service::charter::{self, Limit};
 use crate::service::{
     budget_policy, calibration, claude_account, fix_loop, harness, integrity_watch, is_dot_ask,
     is_dot_go, is_dot_write, is_promote, is_release_ask, measurement, overlap_watch,
-    overnight_decide, restart_permission, schedules, stall_watch, track_attempts, worktree_hooks,
+    restart_permission, schedules, stall_watch, track_attempts, worktree_hooks,
 };
 
 /// 利用者の画面の外で、だれが答えるか。
@@ -85,14 +85,14 @@ pub(in crate::service) fn refusal(
         return Some("main へ進める判断なので、Deck の画面で答える");
     }
     if is_dot_write(id) {
-        // Done に動かすと、定期の整理が作業のセッションを終わりにし（`settle.rs`）、列を戻しても戻らない。
-        if moves_to_done(item) {
+        let limit = charter::limit_of(item, state, dots);
+        if limit == Some(Limit::ToDone) {
             return Some(
                 "Track を Done に動かすと作業のセッションが終わり、戻せないので、Deck の画面で答える",
             );
         }
         // おやすみモードの表は「夜に Deck が決めてよいか」の線で、公開の GitHub に書く・作業を始めるなど、
-        // Deck が「元に戻せない」と付けた書き込み（`DotWrite::risk`）も入る（利用者が 2026-12-13 に
+        // Deck が「元に戻せない」と付けた書き込み（`charter::risk`）も入る（利用者が 2026-12-13 に
         // 決めた）。窓口は段階も見る。夜の方が広く答えるのは、ここだけ。
         if by == By::Gateway
             && !matches!(item.risk, Some(RiskTier::Read | RiskTier::ReversibleWrite))
@@ -101,12 +101,9 @@ pub(in crate::service) fn refusal(
                 "公開の GitHub に書く・作業を始める・作業に送るなど、元に戻せない bot の書き込みなので、Deck の画面で答える",
             );
         }
-        return match overnight_decide::undoable_dot_write(item, state, dots) {
-            true => None,
-            false => {
-                Some("採用の範囲が広がるなど、戻しにくい bot の書き込みなので、Deck の画面で答える")
-            }
-        };
+        return limit.map(
+            |_| "採用の範囲が広がるなど、戻しにくい bot の書き込みなので、Deck の画面で答える",
+        );
     }
     if item.kind == AttentionKind::Permission {
         return match (&item.session, item.risk) {
@@ -147,20 +144,6 @@ pub(in crate::service) fn refusal(
         return None;
     }
     Some("窓口から答えてよいと決めていない種類なので、Deck の画面で答える")
-}
-
-/// Track を Done に動かす bot の書き込みか。中身を読めないものは [`overnight_decide::undoable_dot_write`]
-/// が断る。
-fn moves_to_done(item: &AttentionItem) -> bool {
-    item.permission.as_ref().is_some_and(|permission| {
-        matches!(
-            serde_json::from_str(&permission.input_preview),
-            Ok(DotWrite::MoveTrack {
-                to: Column::Done,
-                ..
-            })
-        )
-    })
 }
 
 /// 知らせるだけの判断待ち（閉じても何も起きない）か。

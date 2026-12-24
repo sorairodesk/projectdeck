@@ -68,10 +68,12 @@ pub(crate) enum Quiet {
     Stopped,
     /// 利用枠が切れて止まり、Deck が次のアカウントの新しい会話で続ける作業（`limit_move.rs`）。
     LimitMoved,
+    /// 利用枠が切れて止まり、枠が戻ったら Deck が同じ会話で続ける作業（`limit_resume.rs`）。
+    LimitWaits,
 }
 
 impl Quiet {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::TurnAwaitingPr,
         Self::Attention,
         Self::Resumed,
@@ -79,6 +81,7 @@ impl Quiet {
         Self::Deployed,
         Self::Stopped,
         Self::LimitMoved,
+        Self::LimitWaits,
     ];
 
     fn label(self) -> &'static str {
@@ -91,6 +94,9 @@ impl Quiet {
             Self::Stopped => "再起動で閉じた待機中の作業（PR の結果待ち）",
             Self::LimitMoved => {
                 "利用枠が切れて止まった作業（Deck が次のアカウントの新しい会話で続ける）"
+            }
+            Self::LimitWaits => {
+                "利用枠が切れて止まった作業（deck_state の waiting_for_usage_limit が付いている間は、枠が戻ったら Deck が同じ会話で続けるので、始め直さない）"
             }
         }
     }
@@ -127,7 +133,9 @@ pub(crate) fn needs_dot(notice: &DotNotice<'_>) -> Result<(), Quiet> {
             Milestone::Turn { .. } => Ok(()),
             Milestone::Attention { .. } => Err(Quiet::Attention),
             Milestone::Interrupted { resumed: true } => Err(Quiet::Resumed),
-            Milestone::Interrupted { resumed: false } | Milestone::Unconfirmed => Ok(()),
+            Milestone::Interrupted { resumed: false }
+            | Milestone::Unconfirmed
+            | Milestone::LimitLeft { .. } => Ok(()),
             // 待機中に止まった。PR の結果を待っているなら Deck が節目で続きを送るので、送らない。
             Milestone::Stopped if *open_pr => Err(Quiet::Stopped),
             Milestone::Stopped => Ok(()),
@@ -732,6 +740,10 @@ pub(crate) enum Milestone {
     },
     /// ターンの途中で止まったので続きを頼んだが、届いたか分からない。
     Unconfirmed,
+    /// 利用枠が切れて止まり、枠が戻っても Deck が続けないと決めた（`limit_resume.rs`）。
+    LimitLeft {
+        why: String,
+    },
     /// サービスを止めたとき（本番の入れ替えなど）に待機中だった。プロセスを閉じたので、続けるには
     /// `send_to_session` で頼む（同じ会話を再開する）。
     Stopped,
@@ -940,6 +952,14 @@ impl Service {
                 self.record_restart_handling(&session, RestartAction::Left, reason::LIMIT_MOVED);
                 continue;
             }
+            // 利用枠が切れて止まっていたので、枠が戻ったら同じ会話で続ける（#1223）。
+            if idle && self.limit_waits(&session) {
+                if let Some(dot) = &dot {
+                    lock(&self.dot_workers).count_quiet(dot, Quiet::LimitWaits);
+                }
+                self.record_restart_handling(&session, RestartAction::Left, reason::LIMIT_WAITS);
+                continue;
+            }
             let Some(dot) = dot else {
                 // 知らせる先のない、Deck が自動で始めた作業は、ターンの途中だったときだけ黙って続きを頼む。
                 let (action, why) = if !idle && auto_started(&session) {
@@ -1089,6 +1109,10 @@ impl Service {
                     let reading = lock(&self.worker_reports).finish(turn);
                     // 止めたことを知らせに載せるので、先に数える（#1052）。
                     self.count_turn(turn, reading.as_ref(), &mut counted);
+                    // 「今すぐ伝える」で途中で止めたターン（#487）。会話はすぐ続くので、終わったとは知らせない。
+                    if turn.stop_reason.as_deref() == Some(deck_agent::OVERTAKEN) {
+                        continue;
+                    }
                     ended = reading.clone().map(|reading| (turn, reading));
                     (
                         &turn.session,
@@ -1133,11 +1157,16 @@ impl Service {
             {
                 continue;
             }
-            // 利用枠が切れて止まり、次のアカウントで続けるもの。報告は残し、失敗とは知らせない。
-            if matches!(milestone, Milestone::Turn { is_error: true, .. })
-                && lock(&self.start_queue).moving(session)
-            {
-                lock(&self.dot_workers).count_quiet(&dot, Quiet::LimitMoved);
+            // 利用枠が切れて止まり、次のアカウントか、枠が戻ったあとに続けるもの。報告は残し、失敗とは知らせない。
+            let later = if !matches!(milestone, Milestone::Turn { is_error: true, .. }) {
+                None
+            } else if lock(&self.start_queue).moving(session) {
+                Some(Quiet::LimitMoved)
+            } else {
+                self.limit_waits(session).then_some(Quiet::LimitWaits)
+            };
+            if let Some(kind) = later {
+                lock(&self.dot_workers).count_quiet(&dot, kind);
                 if let Some((turn, reading)) = &ended {
                     self.record_report(&mut state, turn, reading, None);
                 }
@@ -1384,6 +1413,10 @@ impl Service {
                  Deck が同じ会話に続きを頼みましたが、届いたか分かりません。二重に届くのを避けるため、送り直していません。\
                  続きを頼み直す前に read_session で会話を見て、続いているかを確かめてください"
                 .to_string(),
+            Milestone::LimitLeft { why } => format!(
+                "は、Claude の利用枠が切れてターンの途中で止まっています。{why}。続きが要るなら、同じ Track の\
+                 作業がほかで進んでいないかを確かめてから、send_to_session で頼むか、始め直してください"
+            ),
             Milestone::Stopped => "は、Deck のサービスの再起動でプロセスを閉じました（待機中で、ターンの途中ではありませんでした）。\
                  作業の続きは自動では始まりません。続きが要るなら send_to_session で頼むと、作業フォルダが残っていれば\
                  同じ会話を再開します"
