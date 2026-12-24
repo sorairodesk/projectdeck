@@ -6,6 +6,7 @@ use deck_store::{StoreError, StoredState};
 
 use super::{
     MAX_PAGE, Service, attention_timeout, check_target, conflict, invalid, lock, project_of,
+    track_order,
 };
 
 impl Service {
@@ -341,15 +342,14 @@ fn unreadable_item(
     }
 }
 
-/// 企画に、自動で始めるのを待っている Track があるか。
+/// 企画に、自動で始めるのを待っている Track があるか。採用していない Track は始まらないので数えない。採用の
+/// 判定は、始めるとき（`track_order.rs` の `ready_to_start`）と同じ（#845）。
 fn waiting_tracks(state: &StoredState, project: &ProjectId) -> bool {
     state.tracks.iter().any(|track| {
         &track.project == project
             && track.archived_at.is_none()
-            && track
-                .auto_start
-                .as_ref()
-                .is_some_and(|auto| auto.started.is_none())
+            && track_order::pending_auto(track)
+            && track_order::adopted(track, state)
     })
 }
 
@@ -461,7 +461,8 @@ impl Service {
             let settled = match current {
                 // 選び直した（組み込みに戻したものを含む）。
                 None => true,
-                // その企画で自動で始めるのを待っている Track がもうない（しまった・自動の開始を外した）。
+                // その企画で自動で始めるのを待っている Track がもうない（しまった・自動の開始を外した・
+                // 採用を取り消した）。
                 Some(selected) if !waiting_tracks(state, &selected.project) => true,
                 Some(selected) => self.read_project_harness(&selected.project)?.is_ok(),
             };
