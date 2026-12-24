@@ -480,5 +480,5 @@ bot の停止中と、リポジトリの保護中は、Deck が利用者の代�
 
 ## 今の例外と残り
 
-- **リファクタの Issue：** `refactor` と `lane:<区画>` のラベルが付いた Issue は、区画が空きしだい自動で始めます（`service/lane_lock.rs`）。GitHub のラベルを Deck の判断に使う、決めて残した例外です（#309）。
-- **bot が自分で拾う条件：** 利用者が採用した Track（Todo・作業中・Preview）につないだ Issue です（#299、`service/dot_writes.rs` の `adopted_work`）。ラベルは見ません。Todo の知らせ（#376、`service/todo_notice.rs`）も、この Issue だけを載せます。GitHub でラベルだけを付けても、Track が Idea のままなら拾いません。
+- **リファクタの Issue：** `refactor` と `lane:<区画>` のラベルが付いた Issue は、取り込むときに区画と自動の開始を付けます（`service/lane_lock.rs`）。始めるのは、ほかの作業と同じく、利用者が Todo にして採用したあとです。区画を取っておくのは、採用してから始めるまでの間と、Deck の外で進めている間（作業中・Preview の列）だけです（#845）。ラベルだけで始める例外（#309）はなくしました。
+- **bot が自分で拾う条件：** 利用者が採用した Track（Todo・作業中・Preview）につないだ Issue です（#299、`service/dot_writes.rs` の `adopted_work`）。ラベルは見ません。Todo の知らせ（#376、`service/todo_notice.rs`）も、この Issue だけを載せます。前の Track か区画を待ってから自動で始めるとき（`service/track_order.rs`）も、始める直前に同じ条件を見ます。待つ間に Idea に戻した Track は始めず、Todo に戻すと次の回に始めます（#845）。GitHub でラベルだけを付けても、Track が Idea のままなら拾いません。

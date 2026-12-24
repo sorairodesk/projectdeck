@@ -129,6 +129,8 @@ async fn waiting_track(h: &Harness) {
         idempotency_key: key("after"),
     };
     let _: Track = read(h.post(&format!("/v2/tracks/{second}/after"), &after).await).await;
+    // 始めるのは、利用者が採用した Track だけ（#845）。
+    adopt(h, &second.0, "adopt-2").await;
     let link = link_request(TrackItem::Pr(item(7)), "link");
     let _: Track = read(h.post(&format!("/v2/tracks/{first}/links"), &link).await).await;
     let mut work = work_summary(1, Column::Todo);
