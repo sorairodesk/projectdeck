@@ -10,6 +10,7 @@
 //! - [`gate`]：起動・送信の門と、ロックを取らずに読める局面・保護範囲の写し。
 //! - [`issuance`]：外部発行の前後に挟む台帳の記録と、照合・回収。
 //! - [`ideas`]：足すとよいテストの案の行と、台帳とのつなぎ。
+//! - [`tools`]：統括 bot の道具（Issue の作成・コメント・ラベル・看板の列）の書き込みの入口。
 //! - [`writes`]：マージキューの定期の処理の書き込み（外す操作と Issue の作成を含む）の入口と、その照合。
 //!
 //! 停止対象は Deck 内の統括 bot と、統括 bot が所有する開発の起動・再開・指示・新規判断・書き込みだけ。
@@ -26,6 +27,7 @@ mod ops;
 pub mod ports;
 pub mod scope;
 pub(crate) mod state;
+mod tools;
 mod writes;
 
 pub(crate) use issuance::{IssueResult, IssueTarget, IssueTicket};
@@ -33,4 +35,5 @@ pub use ops::BotActor;
 pub(crate) use ops::{BotRuntime, Opening};
 pub(crate) use ops::{fenced, held, is_pause_refusal};
 pub use scope::PartitionRegistry;
-pub(crate) use writes::{FollowUp, NewIssue, Tracked, Withdraw, WriteOp, WriteTarget};
+pub(crate) use tools::{ToolSet, ToolTarget, issue_failed};
+pub(crate) use writes::{FollowUp, NewIssue, NotCreated, Tracked, Withdraw, WriteOp, WriteTarget};

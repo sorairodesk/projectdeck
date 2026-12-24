@@ -25,6 +25,7 @@ use screen::{PrivateWords, Screen};
 
 use serde_json::{Value, json};
 
+use super::bot_control::{ToolSet, ToolTarget};
 use super::dot_writes::{DotWrite, Gate, Resolved, arguments, same_repo};
 use super::*;
 
@@ -438,6 +439,7 @@ impl Service {
         title: &str,
         body: &str,
     ) -> Result<Value, ApiError> {
+        let permit = self.bot_generation();
         let reports = self.deck_reports()?;
         if project != &reports.project || !same_repo(repo, &reports.repo) {
             return Err(conflict(
@@ -456,7 +458,7 @@ impl Service {
             .issue
             .clone()
             .ok_or_else(|| internal("Issue を作ったが、Idea に Issue が記録されていない"))?;
-        self.label_deck_report(repo, issue.number);
+        self.label_deck_report(repo, issue.number, permit);
         let mut value = json!({
             "idea": created.id,
             "issue": issue,
@@ -474,8 +476,15 @@ impl Service {
     }
 
     /// できた Issue にラベルを付ける。付けられなくても、Issue はできているので失敗にしない。
-    fn label_deck_report(&self, repo: &RepoRef, issue: IssueNumber) {
-        if let Err(error) = self.issues.add_label(repo, issue, LABEL) {
+    fn label_deck_report(&self, repo: &RepoRef, issue: IssueNumber, permit: u64) {
+        let to = ToolTarget {
+            repo,
+            issue,
+            permit,
+        };
+        let add = || self.issues.add_label(repo, issue, LABEL);
+        if let Err(error) = self.bot_tool_set(&to, ToolSet::Label(LABEL), add) {
+            let error = error.message;
             eprintln!("deck-service: Deck の不具合の Issue にラベルを付けられない: {error}");
         }
     }

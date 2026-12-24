@@ -19,6 +19,7 @@ use crate::devices::placement::AskedBy;
 use deck_store::{BoardMove, IdempotentResponse, StoreWrite, TrackRecord};
 use serde_json::{Map, Value, json};
 
+use super::bot_control::ToolTarget;
 use super::bot_send::BotSent;
 use super::*;
 
@@ -1861,21 +1862,27 @@ impl Service {
                 }
                 // 精査は目印つきのコメント。読むのは次の取得（Issue の更新時刻が進むので読み直す）。
                 let body = deck_api::idea_review_comment(*recommend, "dot", text);
+                let permit = self.bot_generation();
                 let mut written = Vec::new();
                 for item in targets {
-                    match self.issues.comment(item.repo(), item.number(), &body) {
+                    let to = ToolTarget {
+                        repo: item.repo(),
+                        issue: item.number(),
+                        permit,
+                    };
+                    match self.bot_tool_comment(&to, &body) {
                         Ok(comment) => {
                             written.push(json!({ "issue": item.to_string(), "url": comment.url }))
                         }
                         // 1つも書けなければ失敗。途中までなら、書けたものと書けなかったものを返す
                         // （同じ精査を送り直すと、書けた Issue に二重に書くため）。
-                        Err(error) if written.is_empty() => return Err(upstream(error)),
+                        Err(error) if written.is_empty() => return Err(error),
                         Err(error) => {
                             return Ok(json!({
                                 "status": "partial",
                                 "track": track.0,
                                 "written": written,
-                                "failed": { "issue": item.to_string(), "error": error.to_string() },
+                                "failed": { "issue": item.to_string(), "error": error.message },
                                 "message": "途中まで書いた。書けなかった Issue だけに、あとで書き直す",
                             }));
                         }

@@ -657,6 +657,15 @@ pub(crate) fn gh_json<T: DeserializeOwned>(
     gh_output_json(output, args)
 }
 
+/// `gh` の失敗が、アカウントの問題か（認証切れ、権限の不足）。
+pub(crate) fn gh_unauthorized(output: &crate::CommandOutput) -> bool {
+    output.code == Some(GH_EXIT_AUTH)
+        || output.stderr.contains("HTTP 401")
+        || output.stderr.contains("gh auth login")
+        // GitHub Projects を読むには `read:project` の権限が要る。
+        || output.stderr.contains("required scopes")
+}
+
 /// `gh` の応答を読む。終わりのコードが失敗なら、アカウントの問題かどうかを見分けて失敗にする。
 fn gh_output_json<T: DeserializeOwned>(
     output: crate::CommandOutput,
@@ -666,12 +675,7 @@ fn gh_output_json<T: DeserializeOwned>(
     let operation = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
     if output.code != Some(0) {
         let message = format!("gh {operation}: {}", stderr_excerpt(&output));
-        let unauthorized = output.code == Some(GH_EXIT_AUTH)
-            || output.stderr.contains("HTTP 401")
-            || output.stderr.contains("gh auth login")
-            // GitHub Projects を読むには `read:project` の権限が要る。
-            || output.stderr.contains("required scopes");
-        return Err(if unauthorized {
+        return Err(if gh_unauthorized(&output) {
             SourceError::Unauthorized(message)
         } else {
             SourceError::Failed(message)

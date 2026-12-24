@@ -4379,14 +4379,17 @@ async fn dot_reviews_an_idea_with_a_marked_comment_after_approval() {
     assert!(ask.contains("精査（勧め: 採用）"), "{ask}");
     let _: AttentionItem = read(answer(&h, &id, allow(), "a").await).await;
     let comments = h.github.state().comments.clone();
+    let [(path, body)] = comments.as_slice() else {
+        panic!("{comments:?}");
+    };
+    assert_eq!(path, "repos/o/r/issues/1/comments");
+    // 最後の行は、結果が分からないときに探すための目印（#1186）。
+    let (review, mark) = body.rsplit_once("\n\n").unwrap();
     assert_eq!(
-        comments,
-        [(
-            "repos/o/r/issues/1/comments".to_string(),
-            "<!-- deck-idea-review: adopt by=dot -->\n\n良い点: 早い\n勧めの理由: 小さい"
-                .to_string()
-        )]
+        review,
+        "<!-- deck-idea-review: adopt by=dot -->\n\n良い点: 早い\n勧めの理由: 小さい"
     );
+    assert!(mark.starts_with("<!-- deck-write:"), "{mark}");
 
     // 承認を待つ間に利用者が保留にしたら、承認しても書かない。保留中の Idea には頼めもしない。
     let second = card_of(&h.state().await, 2).track.id.0;

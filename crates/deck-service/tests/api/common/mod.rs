@@ -472,6 +472,14 @@ pub struct GitHubState {
     pub labels: Vec<(String, String)>,
     /// コメントの書き込みを失敗にする。
     pub fail_comment: bool,
+    /// コメントの失敗を返しても、GitHub の側では書けている（応答だけが失われた）。
+    pub commented_anyway: bool,
+    /// 失敗を、GitHub が断ったことにする（結果が分からないのではなく、反映されない）。
+    pub refused: bool,
+    /// ラベルを足すのを失敗にする。
+    pub fail_label: bool,
+    /// 次の書き込みを `gh` が送っている間に、1回だけ呼ぶ。
+    pub during_write: Option<Box<dyn FnOnce() + Send>>,
     /// この番号の Issue へのコメントだけを失敗にする。
     pub fail_comment_on: Option<u32>,
 }
@@ -512,7 +520,14 @@ pub fn issue_json(number: usize, body: &str) -> serde_json::Value {
 impl CommandRunner for TestGitHub {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
         assert_eq!(program, "gh");
+        if !args.contains(&"--paginate") {
+            let hook = self.state().during_write.take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let mut state = self.state();
+        let refused = state.refused;
         state
             .calls
             .push(args.iter().map(|a| a.to_string()).collect());
@@ -520,7 +535,7 @@ impl CommandRunner for TestGitHub {
             Ok(CommandOutput {
                 code: Some(1),
                 stdout: String::new(),
-                stderr: "boom".into(),
+                stderr: if refused { "gh: no (HTTP 422)" } else { "boom" }.into(),
             })
         };
         let ok = |value: serde_json::Value| {
@@ -539,7 +554,8 @@ impl CommandRunner for TestGitHub {
         }
         if args[0] == "api" && args[1].ends_with("/comments") {
             let issue = format!("/issues/{}/", state.fail_comment_on.unwrap_or(0));
-            if state.fail_comment || args[1].contains(&issue) {
+            let fail = state.fail_comment || args[1].contains(&issue);
+            if fail && !state.commented_anyway {
                 return failed();
             }
             let body = args
@@ -547,6 +563,9 @@ impl CommandRunner for TestGitHub {
                 .find_map(|arg| arg.strip_prefix("body="))
                 .expect("コメントには本文がある");
             state.comments.push((args[1].to_string(), body.to_string()));
+            if fail {
+                return failed();
+            }
             let id = state.comments.len();
             let issue = args[1].trim_end_matches("/comments").replace("repos/", "");
             return ok(serde_json::json!({
@@ -554,7 +573,27 @@ impl CommandRunner for TestGitHub {
                 "created_at": "2026-12-13T05:00:00Z",
             }));
         }
+        if args[0] == "api" && args[1].contains("/comments?") {
+            let path = args[1].split('?').next().unwrap();
+            let comments: Vec<_> = state
+                .comments
+                .iter()
+                .enumerate()
+                .filter(|(_, (at, _))| at == path)
+                .map(|(id, (_, body))| {
+                    serde_json::json!({
+                        "html_url": format!("https://github.com/#issuecomment-{}", id + 1),
+                        "created_at": "2026-12-13T05:00:00Z",
+                        "body": body,
+                    })
+                })
+                .collect();
+            return ok(serde_json::json!([comments]));
+        }
         if args[0] == "api" && args[1].ends_with("/labels") {
+            if state.fail_label {
+                return failed();
+            }
             let label = args
                 .iter()
                 .find_map(|arg| arg.strip_prefix("labels[]="))

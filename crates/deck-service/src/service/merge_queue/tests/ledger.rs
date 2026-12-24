@@ -927,6 +927,7 @@ fn create(h: &Harness, request: &str, permit: u64) -> Result<u32, Tracked> {
         request,
         idea: None,
         permit,
+        paced: true,
     };
     h.service.bot_create_issue(&new, |mark| {
         h.service

@@ -8,8 +8,8 @@
 use deck_api::{IdeaIssue, IdeaTarget, IssueNumber, ProjectId, RepoRef, Timestamp};
 use serde::Deserialize;
 
-use crate::command::{SystemRunner, write_failure};
-use crate::github::gh_json;
+use crate::command::{SystemRunner, stderr_excerpt, write_failure};
+use crate::github::{gh_json, gh_unauthorized};
 use crate::{CommandRunner, GhAccounts, ProjectConfig, SourceError};
 
 /// ボードの Status で Idea の列にあたる値。
@@ -30,6 +30,38 @@ struct ApiIssue {
 struct ApiComment {
     html_url: String,
     created_at: String,
+    /// 書いた応答では使わない。
+    #[serde(default)]
+    body: Option<String>,
+}
+
+impl ApiComment {
+    fn posted(self) -> Result<PostedComment, SourceError> {
+        let at = Timestamp::parse_rfc3339(&self.created_at)
+            .map_err(|error| SourceError::Failed(format!("コメントの時刻を読めない: {error}")))?;
+        Ok(PostedComment {
+            url: self.html_url,
+            at,
+        })
+    }
+}
+
+/// bot の書き込み1つだけの目印（コメントの最後の行）の始まり。結果が分からないときに、届いたかを探すのに使う。
+const WRITE_MARK_OPEN: &str = "<!-- deck-write:";
+
+/// bot の書き込み1つだけの目印。`id` は英数字とハイフン。
+pub fn write_mark(id: &str) -> String {
+    format!("{WRITE_MARK_OPEN}{id} -->")
+}
+
+/// コメントの文から、最後の行の [`write_mark`] を除く。
+pub(crate) fn without_write_mark(text: &str) -> &str {
+    let text = text.trim_end();
+    let last = text.rfind('\n').map_or(0, |at| at + 1);
+    match text[last..].starts_with(WRITE_MARK_OPEN) && text.ends_with("-->") {
+        true => text[..last].trim_end(),
+        false => text,
+    }
 }
 
 /// 書いたコメント。
@@ -72,6 +104,33 @@ impl GitHubIssueWriter {
         args: &[&str],
     ) -> Result<T, SourceError> {
         gh_json(&self.accounts.runner(&*self.runner, owner), args)
+    }
+
+    /// `owner` のアカウントで `gh` を使って書く。断られて反映されないと分かる失敗は [`SourceError::Failed`]
+    /// 以外で返す。
+    fn gh_write<T: serde::de::DeserializeOwned>(
+        &self,
+        owner: &str,
+        args: &[&str],
+    ) -> Result<T, SourceError> {
+        let output = self.accounts.runner(&*self.runner, owner).run("gh", args)?;
+        let operation = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+        if output.code != Some(0) {
+            let what = format!("gh {operation}");
+            let message = || format!("{what}: {}", stderr_excerpt(&output));
+            // `gh project` は GraphQL の応答を出さず、文だけを出す。
+            let limited = output.stderr.to_ascii_lowercase().contains("rate limit");
+            return Err(match write_failure(&output, &what) {
+                SourceError::Failed(_) if gh_unauthorized(&output) => {
+                    SourceError::Unauthorized(message())
+                }
+                SourceError::Failed(_) if limited => SourceError::Refused(message()),
+                error => error,
+            });
+        }
+        serde_json::from_str(&output.stdout).map_err(|error| {
+            SourceError::Failed(format!("gh {operation} の応答の形が想定と違う: {error}"))
+        })
     }
 
     /// Issue を作る先を、設定の企画とリポジトリから決める。設定にないものは理由を返して断る。
@@ -147,16 +206,8 @@ impl GitHubIssueWriter {
         let path = format!("repos/{}/{}/issues", repo.owner, repo.name);
         let title = format!("title={title}");
         let body = format!("body={body}");
-        let output = self
-            .accounts
-            .runner(&*self.runner, &repo.owner)
-            .run("gh", &["api", &path, "-f", &title, "-f", &body])?;
-        if output.code != Some(0) {
-            return Err(write_failure(&output, &format!("gh api {path}")));
-        }
-        let issue: ApiIssue = serde_json::from_str(&output.stdout).map_err(|error| {
-            SourceError::Failed(format!("gh api {path} の応答の形が想定と違う: {error}"))
-        })?;
+        let issue: ApiIssue =
+            self.gh_write(&repo.owner, &["api", &path, "-f", &title, "-f", &body])?;
         Ok(IdeaIssue {
             number: IssueNumber(issue.number),
             url: issue.html_url,
@@ -172,7 +223,7 @@ impl GitHubIssueWriter {
         if configured {
             Ok(())
         } else {
-            Err(SourceError::Failed(format!(
+            Err(SourceError::Refused(format!(
                 "{}/{} は設定の企画のリポジトリではないので書かない",
                 repo.owner, repo.name
             )))
@@ -192,14 +243,31 @@ impl GitHubIssueWriter {
             repo.owner, repo.name, number.0
         );
         let body = format!("body={body}");
-        let posted: ApiComment = self.gh(&repo.owner, &["api", &path, "-f", &body])?;
-        let at = Timestamp::parse_rfc3339(&posted.created_at).map_err(|error| {
-            SourceError::Failed(format!("書いたコメントの時刻を読めない: {error}"))
-        })?;
-        Ok(PostedComment {
-            url: posted.html_url,
-            at,
-        })
+        self.gh_write::<ApiComment>(&repo.owner, &["api", &path, "-f", &body])?
+            .posted()
+    }
+
+    /// `since` 以降に更新された Issue のコメントから、本文に `marker` を持つものを探す。
+    pub fn find_comment(
+        &self,
+        repo: &RepoRef,
+        number: IssueNumber,
+        marker: &str,
+        since: Timestamp,
+    ) -> Result<Option<PostedComment>, SourceError> {
+        self.check_repo(repo)?;
+        let path = format!(
+            "repos/{}/{}/issues/{}/comments?per_page=100&since={since}",
+            repo.owner, repo.name, number.0
+        );
+        let pages: Vec<Vec<ApiComment>> =
+            self.gh(&repo.owner, &["api", &path, "--paginate", "--slurp"])?;
+        pages
+            .into_iter()
+            .flatten()
+            .find(|comment| comment.body.as_deref().is_some_and(|b| b.contains(marker)))
+            .map(ApiComment::posted)
+            .transpose()
     }
 
     /// Issue にラベルを足す。付いていても失敗しない。ラベルがリポジトリになければ GitHub が作る。
@@ -215,7 +283,7 @@ impl GitHubIssueWriter {
             repo.owner, repo.name, number.0
         );
         let label = format!("labels[]={label}");
-        let _: serde::de::IgnoredAny = self.gh(&repo.owner, &["api", &path, "-f", &label])?;
+        let _: serde::de::IgnoredAny = self.gh_write(&repo.owner, &["api", &path, "-f", &label])?;
         Ok(())
     }
 
@@ -229,7 +297,7 @@ impl GitHubIssueWriter {
             .projects
             .iter()
             .find(|config| &config.id == project)
-            .ok_or_else(|| SourceError::Failed(format!("企画 {project} は設定にない")))?
+            .ok_or_else(|| SourceError::Refused(format!("企画 {project} は設定にない")))?
             .board
             .as_ref();
         let Some(board) = board else {
@@ -237,14 +305,14 @@ impl GitHubIssueWriter {
         };
         let number = board.number.to_string();
         let owner = board.owner.as_str();
-        let _: serde::de::IgnoredAny = self.gh(
+        let _: serde::de::IgnoredAny = self.gh_write(
             owner,
             &[
                 "project", "item-add", &number, "--owner", owner, "--url", issue_url, "--format",
                 "json",
             ],
         )?;
-        let _: serde::de::IgnoredAny = self.gh(
+        let _: serde::de::IgnoredAny = self.gh_write(
             owner,
             &[
                 "project",
@@ -271,6 +339,7 @@ mod comment_tests {
     use deck_api::Column;
 
     use super::*;
+    use crate::CommandOutput;
     use crate::testing::FakeRunner;
 
     fn writer(runner: FakeRunner) -> GitHubIssueWriter {
@@ -294,6 +363,52 @@ mod comment_tests {
             owner: "O".into(),
             name: name.into(),
         }
+    }
+
+    /// 反映されないと分かる失敗と、結果の分からない失敗を分ける。
+    #[test]
+    fn a_failed_write_tells_whether_it_may_still_arrive() {
+        let label = "gh api repos/O/r/issues/3/labels -f labels[]=x";
+        let result = |stderr: &str| {
+            let failed = CommandOutput {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: stderr.into(),
+            };
+            let runner = FakeRunner::default().respond(label, Ok(failed));
+            writer(runner).add_label(&repo("r"), IssueNumber(3), "x")
+        };
+        for refused in ["gh: no (HTTP 422)", "GraphQL: API rate limit exceeded"] {
+            assert!(matches!(result(refused), Err(SourceError::Refused(_))));
+        }
+        for login in ["gh: Bad credentials (HTTP 401)", "missing required scopes"] {
+            assert!(matches!(result(login), Err(SourceError::Unauthorized(_))));
+        }
+        for unknown in ["gh: bad gateway (HTTP 502)", "timeout"] {
+            assert!(matches!(result(unknown), Err(SourceError::Failed(_))));
+        }
+    }
+
+    #[test]
+    fn a_comment_is_found_by_the_mark_of_its_own_write() {
+        let mark = write_mark("a1");
+        let list = "gh api repos/O/r/issues/3/comments?per_page=100&since=1970-01-01T00:00:00Z \
+                    --paginate --slurp";
+        let page = serde_json::json!([[
+            {"html_url": "u1", "created_at": "2026-12-13T05:00:00Z", "body": "精査"},
+            {"html_url": "u2", "created_at": "2026-12-13T05:00:00Z", "body": format!("精査\n\n{mark}")},
+        ]]);
+        let writer = writer(FakeRunner::default().ok(list, &page.to_string()));
+        let since = Timestamp::from_unix_secs(0).unwrap();
+        let find = |mark: &str| {
+            writer
+                .find_comment(&repo("r"), IssueNumber(3), mark, since)
+                .unwrap()
+        };
+        assert_eq!(find(&mark).unwrap().url, "u2");
+        assert_eq!(find(&write_mark("b")), None);
+        assert_eq!(without_write_mark(&format!("精査\n\n{mark}\n")), "精査");
+        assert_eq!(without_write_mark("精査\n<!-- x -->"), "精査\n<!-- x -->");
     }
 
     #[test]
