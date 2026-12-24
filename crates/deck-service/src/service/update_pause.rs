@@ -568,7 +568,11 @@ impl Service {
         let workers = lock(&self.dot_workers);
         let entry = workers.paused(&session.id).filter(|entry| entry.ask);
         session.paused_for_update = entry.map(|entry| entry.since);
-        session.paused_hold = entry.and_then(hold_of);
+        // 再開したあと、次に頼むまで（ドレインの間は、頼まない）は、前の「bot を停止している」が残っている。
+        let running = self.bot_running();
+        session.paused_hold = entry
+            .and_then(hold_of)
+            .filter(|hold| *hold != PausedHold::BotStopped || !running);
     }
 
     pub(super) fn show_paused_in(&self, event: &mut DeckEvent) {
@@ -743,6 +747,13 @@ impl Service {
         if (by_bot && !self.bot.gate.allows(&gate)) || (!live && !self.bot_running()) {
             return Outcome::Later(Some(self.held_by_bot()));
         }
+        // 枠のために止めた会話も、続けるにはプロセスを起こすので、停止中は待つ。枠を待った長さは数え続ける。
+        if !self.bot_running() && !runtime.live_sessions().contains(id) {
+            if !runtime.can_run_now(id) {
+                self.want_room();
+            }
+            return Outcome::Later(Some(Blocked::BotStopped));
+        }
         // 失敗が続いて止めている Track の作業には、だれが始めたものでも、利用者が再開するまで頼まない（#1052）。
         // 利用者の発言が待っていれば渡す。その発言が続きの代わりになる。
         if !matches!(next, Some(Next::User(_))) && self.session_stopped(id) {
@@ -853,6 +864,9 @@ impl Service {
         self.pump_locked(runtime);
         match sent {
             Ok(_) => Outcome::Asked,
+            Err(AgentError::Fenced) if !self.bot_running() => {
+                Outcome::Later(Some(Blocked::BotStopped))
+            }
             Err(AgentError::Fenced) => Outcome::Later(Some(Blocked::Held)),
             Err(AgentError::DeliveryUnknown) => Outcome::Unconfirmed,
             // 起こした直後に終わった。終わった記録が来て、回数を数える。

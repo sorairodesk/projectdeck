@@ -159,7 +159,7 @@ impl Pulse {
                         "Deck の更新のために止めました。bot を再開したら Deck が続きを頼みます"
                     }
                     Some(PausedHold::RepoProtected) => {
-                        "Deck の更新のために止めました。リポジトリの保護を解いたら Deck が続きを頼みます"
+                        "Deck の更新のために止めました。リポジトリの保護を解いたら Deck が続きを頼みます。保護は「bot の一時停止」の欄で解けます"
                     }
                 },
             ),

@@ -3338,6 +3338,14 @@ mod tests {
         let shown = |state: &StateSnapshot| shown_at(state, at(), true);
         let href = |id: &str| route::session_href(&SessionId(id.into()));
         assert_eq!(shown(&state), (true, href("w")));
+        // 続きをまだ頼めないわけは、カードの説明にも出す。
+        let mut held = state.clone();
+        held.sessions[0].paused_hold = Some(PausedHold::BotStopped);
+        let card = board_cards(&held, "p", Column::InProgress, at(), true).remove(0);
+        assert_eq!(
+            card.pulse.unwrap().paused_hold,
+            Some(PausedHold::BotStopped)
+        );
         // つながっていなければ、応答が古くなったところで未確認に戻す。
         let later = Timestamp::from_unix_secs(at().unix_secs() + 3600).unwrap();
         assert!(shown_at(&state, later, true).0);

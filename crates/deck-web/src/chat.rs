@@ -302,19 +302,23 @@ pub fn paused_until(hold: Option<PausedHold>) -> &'static str {
 
 /// 一時停止しているセッションの画面に出す1行。
 pub fn paused_note(since: Timestamp, hold: Option<PausedHold>, now: Timestamp) -> String {
+    let how = match hold {
+        Some(PausedHold::RepoProtected) => "保護は「bot の一時停止」の欄で解けます。",
+        Some(PausedHold::BotStopped) | None => "",
+    };
     format!(
-        "Deck の更新のために一時停止しました（{}）。{}、Deck が続きを頼みます。",
+        "Deck の更新のために一時停止しました（{}）。{}、Deck が続きを頼みます。{how}",
         ago(since, now),
         paused_until(hold)
     )
 }
 
-/// 一時停止しているセッションの、順番待ちの文が渡る順。続きと一緒に渡るのは先頭の1つだけ。
+/// 一時停止しているセッションの、順番待ちの文が渡し方。続きと一緒に渡るのは1つだけ（保護中は、bot の発言を飛ばすので、先頭とは限らない）。
 pub fn paused_queue_note(hold: Option<PausedHold>, waiting: usize) -> String {
     let when = paused_until(hold);
     if waiting > 1 {
         format!(
-            "{when}、先頭の1つを続きと一緒に渡します。残りは、相手のターンが終わるたびに、古い順に1つずつ渡します。"
+            "{when}、まず1つを続きと一緒に渡します。残りは、相手のターンが終わるたびに1つずつ渡します。"
         )
     } else {
         format!("{when}、続きと一緒に渡します。")
@@ -815,17 +819,19 @@ mod tests {
                 "リポジトリの保護を解いたら",
             ),
         ] {
+            let note = paused_note(at(1_000), hold, at(1_180));
+            let head = "Deck の更新のために一時停止しました（3分前）。";
+            let start = format!("{head}{when}、Deck が続きを頼みます。");
+            assert!(note.starts_with(&start), "{note}");
             assert_eq!(
-                paused_note(at(1_000), hold, at(1_180)),
-                format!(
-                    "Deck の更新のために一時停止しました（3分前）。{when}、Deck が続きを頼みます。"
-                )
+                note.contains("の欄で解けます"),
+                hold == Some(PausedHold::RepoProtected)
             );
-            // 続きと一緒に渡るのは先頭の1つだけ。
+            // 続きと一緒に渡るのは1つだけ。
             let one = format!("{when}、続きと一緒に渡します。");
             assert_eq!(paused_queue_note(hold, 1), one);
             let many = paused_queue_note(hold, 2);
-            assert!(many.starts_with(&format!("{when}、先頭の1つを")), "{many}");
+            assert!(many.starts_with(&format!("{when}、まず1つを")), "{many}");
         }
     }
 

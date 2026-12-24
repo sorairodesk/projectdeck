@@ -410,6 +410,23 @@ mod tests {
     use super::*;
 
     /// 後の版が足した、この版の知らない層は、応答ごと読めなくせず `None` にする（#613）。
+    /// 後の版が足したわけを、この版の画面が読んでも、応答ごと読めなくしない。
+    #[test]
+    fn an_unknown_paused_hold_reads_as_none() {
+        let read = |hold: serde_json::Value| -> Option<PausedHold> {
+            let session = serde_json::json!({
+                "id": "s", "provider": "claude_code", "ownership": { "kind": "owned", "data": { "pid": 1 } },
+                "state": "interrupted", "freshness": "fresh", "host": "h", "paused_hold": hold,
+            });
+            serde_json::from_value::<AgentSession>(session)
+                .unwrap()
+                .paused_hold
+        };
+        assert_eq!(read("bot_stopped".into()), Some(PausedHold::BotStopped));
+        assert_eq!(read("added_later".into()), None);
+        assert_eq!(read(serde_json::Value::Null), None);
+    }
+
     #[test]
     fn an_unknown_model_source_reads_as_none() {
         let stamp = |source: &str| {

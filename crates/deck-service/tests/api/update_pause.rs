@@ -318,6 +318,34 @@ async fn nothing_is_paused_while_the_bot_is_stopped() {
     assert_eq!(h.shown(&stopped).await.paused_hold, None);
 }
 
+/// 枠のために止めた手動の作業も、bot の停止中は起こせない。そのわけを出し、再開したら次のドレインの間でも出さない。
+#[tokio::test]
+async fn parked_work_says_that_the_bot_is_stopped() {
+    let h = harness();
+    let id = h.working("w").await;
+    h.drain();
+    h.halt(stop(&id), &[]);
+    {
+        let mut runtime = h.runtime.0.lock().unwrap();
+        runtime.fake.owned.clear();
+        runtime.fake.parked = vec![id.clone()];
+    }
+    pause_bot(&h);
+    h.put_off();
+    assert!(h.asked(&id).is_empty());
+    let hold = h.shown(&id).await.paused_hold;
+    assert_eq!(hold, Some(PausedHold::BotStopped));
+
+    h.drain();
+    assert_eq!(h.shown(&id).await.paused_hold, hold);
+    resume_bot(&h);
+    let shown = h.shown(&id).await;
+    assert_eq!(shown.paused_for_update, Some(at(T0)));
+    assert_eq!(shown.paused_hold, None);
+    h.put_off();
+    assert_eq!(h.asked(&id).len(), 1);
+}
+
 /// リポジトリの保護中は、bot の作業に続きを頼まず、そのわけを画面に出す。手動の作業には頼む。
 #[tokio::test]
 async fn bot_work_in_a_protected_repository_waits_and_says_why() {
