@@ -31,16 +31,39 @@ pause_scene pause_bot_stopped
 drains_later can_pause=false blocking=0
 run auto || fail "失敗にした"
 [ "$(active)" = new ] || fail "切り替えた"
-has "作業を止めている間に bot が停止された"
+has "作業を止めている間に、切り替えられなくなった。割り込む回数には数えない（bot が停止されたか、"
 grep -q "ドレインを解く" "$FAKE/log" || fail "解いていない"
 row 'r["result"] == "postpone"'
 [ "$(timeouts)" = 0 ] || fail "数えた"
 run switch next && fail "手の switch が切り替えた"
-has "途中で bot が停止されたので、切り替えをやめた"
+has "bot が停止されたか、一時停止できなくなったので、切り替えをやめた"
 [ "$(active)" = new ] || fail "切り替えた"
 drains_later can_pause=false blocking=0 paused=0
 run auto || fail "失敗にした"
 [ "$(active)" = next ] || fail "止めた作業がないのに見送った"
+# 残りが止まるのを待たずに見送る（待っても結果は同じで、止めた手動の作業が無駄に止まる）。6時間を過ぎていても見送る。
+pause_scene pause_bot_stopped_early
+drains_later can_pause=false
+export DECK_DRAIN_MINUTE_SECS=60
+SECONDS=0
+run auto || fail "失敗にした"
+((SECONDS < 40)) || fail "上限まで待った"
+waited_since $((7 * 3600))
+SECONDS=0
+run auto || fail "失敗にした"
+[ "$(active)" = new ] && ((SECONDS < 40)) || fail "6時間を過ぎた回に切り替えた"
+run switch --force next || fail "--force でも切り替えない"
+has "止めた作業は、bot を再開すると次の版が続ける"
+row 'r["result"] == "interrupt"'
+# bot が動いていて、まだ始まっていない会話だけが残ったときは、そう言う。
+pause_scene pause_only_unstarted
+drains_later blocking=0 unstarted=1
+run auto || fail "失敗にした"
+[ "$(active)" = new ] || fail "切り替えた"
+has "割り込む回数には数えない（まだ始まっていない会話がある）"
+hasnt "bot が停止"
+run switch next && fail "手の switch が切り替えた"
+has "まだ始まっていない会話があるので、切り替えをやめた"
 
 # 返事が空か壊れているときも、0件とは扱わない。
 for broken in "" "{" "[]"; do
@@ -62,12 +85,7 @@ since="$(field busy_since)"
 sleep 1
 run auto || fail "失敗にした"
 [ "$(field busy_since)" = "$since" ] || fail "待ち始めの時刻が進んだ"
-python3 -I - "$DECK_HOME/auto/auto.json" <<'PY'
-import json, sys
-state = json.load(open(sys.argv[1]))
-state["busy_since"] -= 6 * 3600
-json.dump(state, open(sys.argv[1], "w"))
-PY
+waited_since $((6 * 3600))
 run auto || fail "失敗にした"
 [ "$(active)" = next ] || fail "6時間を過ぎても割り込まない"
 has "6 時間を過ぎても終わらない"
@@ -84,6 +102,16 @@ export DECK_AUTO_DRAIN_COOLDOWN_MINUTES=30
 : >"$FAKE/log"
 run auto || fail "失敗にした"
 ! grep -q "ドレイン" "$FAKE/log" || fail "間を置かずに入った"
+# 6時間を過ぎても割り込まないが、1度だけ知らせる。
+export DECK_AUTO_DRAIN_COOLDOWN_MINUTES=0
+hasnt "切り替えを待っています"
+waited_since $((6 * 3600))
+run auto || fail "失敗にした"
+[ "$(active)" = new ] || fail "切り替えた"
+has "切り替えを待っています: "
+has "ドレインに入れられないので 6 時間以上待っている"
+run auto || fail "失敗にした"
+hasnt "切り替えを待っています"
 
 # 設定で、割り込まない・一時停止を使わない・ドレインしない、を選べる。
 pause_scene pause_never

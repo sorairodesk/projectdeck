@@ -31,9 +31,7 @@ run auto || fail "失敗にした"
 [ "$(field result)" = busy ] && [ "$(timeouts)" = 1 ] || fail "回数が消えた"
 unset DECK_AUTO_DRAIN_MINUTES
 # main が進んでも数え続ける。
-git -C "$DECK_AUTO_REMOTE" commit -q --allow-empty -m two
-printf '{"version": "next", "commit": "%s", "reads_store": 46}\n' "$(git -C "$DECK_AUTO_REMOTE" rev-parse HEAD)" \
-    >"$DECK_HOME/releases/next/release.json"
+next_commit
 run auto || fail "失敗にした"
 [ "$(active)" = next ] || fail "2回目に割り込まない"
 has "2 回続けて届いた"
@@ -65,6 +63,7 @@ pause_scene pause_there_and_back
 run auto || fail "失敗にした"
 run switch --no-drain next || fail "切り替えない"
 run rollback || fail "戻せない"
+next_commit
 run auto || fail "失敗にした"
 [ "$(active)" = new ] || fail "切り替える前の回数で割り込んだ"
 [ "$(timeouts)" = 1 ] || fail "回数が $(timeouts)"
@@ -72,28 +71,9 @@ run auto || fail "失敗にした"
 # 止まっていた時間は、止まった数だけ足す。
 pause_scene pause_secs
 export DECK_DRAIN_MINUTE_SECS=3
+drains paused=50
 run auto || fail "失敗にした"
-row 'r["paused_secs"] >= 2 and r["paused_secs"] % 2 == 0'
-
-# 待っている間に手で rollback したら、その版を上書きしない。同じ commit は、--retry まで試さない。
-pause_scene pause_moved
-export DECK_DRAIN_MINUTE_SECS=10
-"$deckctl" auto >"$work/moved" 2>&1 &
-waiting=$!
-until grep -q "ドレイン {" "$FAKE/log"; do kill -0 "$waiting" 2>/dev/null || fail "待たずに終わった: $(cat "$work/moved")"; sleep 0.1; done
-run rollback || fail "戻せない"
-wait "$waiting" || fail "失敗にした: $(cat "$work/moved")"
-runs old
-[ "$(active)" = old ] || fail "戻した版を上書きした"
-grep -q "待っている間に、手で new から old に替わった" "$work/moved" || fail "知らせていない: $(cat "$work/moved")"
-[ "$(field result)" = blocked ] || fail "記録が違う"
-never_started next
-run auto || fail "失敗にした"
-[ "$(active)" = old ] || fail "同じ commit をまた試した"
-# ロックを取ったあとにも見る。
-DECK_SWITCH_FROM="new 前の時刻" run switch --no-drain next && fail "替わった版を上書きした"
-[ "$code" = 4 ] || fail "終わり方が $code"
-[ "$(active)" = old ] || fail "上書きした"
+row 'r["paused_secs"] >= 50 and r["paused_secs"] % 50 == 0'
 
 # 手の switch も同じ。上限を過ぎたらやめ、--force なら割り込む。
 pause_scene pause_by_hand
@@ -117,6 +97,23 @@ has "まだ始まっていない会話が 2 個ある"
 pause_scene pause_force_unreadable
 export DECK_SWITCH_DRAIN_MINUTES=1
 drains blocking=null unstarted=null
+run switch --force next || fail "切り替えない"
+has "まだ始まっていない会話があるかは読めなかった"
+# 一時停止を使わないドレインでも、会話の数を見て知らせる。
+pause_scene pause_force_plain
+export DECK_AUTO_PAUSE_MINUTES=0 DECK_SWITCH_DRAIN_MINUTES=1 DECK_AUTO_DRAIN_MINUTES=1
+drains unstarted=2
+run switch --force next || fail "切り替えない"
+has "まだ始まっていない会話が 2 個ある"
+pause_scene pause_plain_interrupt
+export DECK_AUTO_PAUSE_MINUTES=0 DECK_AUTO_DRAIN_MINUTES=1 DECK_AUTO_DRAIN_ON_TIMEOUT=interrupt
+drains unstarted=2
+run auto || fail "失敗にした"
+[ "$(active)" = next ] || fail "割り込まない"
+has "まだ始まっていない会話が 2 個ある"
+pause_scene pause_plain_unreadable
+export DECK_AUTO_PAUSE_MINUTES=0 DECK_SWITCH_DRAIN_MINUTES=1
+printf '' >"$FAKE/how/new/drain-later"
 run switch --force next || fail "切り替えない"
 has "まだ始まっていない会話があるかは読めなかった"
 

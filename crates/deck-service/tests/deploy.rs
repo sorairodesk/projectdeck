@@ -65,6 +65,12 @@ fn deckctl_switch_holds_back() {
     run("switch-pause-held.sh");
 }
 
+/// 待っている間に手で替えた版を、上書きしない（#1550）。
+#[test]
+fn deckctl_switch_keeps_the_version_chosen_by_hand() {
+    run("switch-pause-moved.sh");
+}
+
 /// 設定の隣のファイルを、切り替えた版でも読めるようにする（#866）。
 #[test]
 fn deckctl_copies_the_files_beside_the_config() {
