@@ -493,9 +493,10 @@ impl Machine {
     ) -> Result<Output, AgentError> {
         self.check_running()?;
         let mut out = Output::default();
-        // もう止めているなら、その結果を待つ。
-        if self.busy() && self.interrupting.is_none() {
-            self.send_interrupt(StoppedBy::Other, request_id, now, &mut out);
+        if self.busy() {
+            // 一時停止で止めている途中でも、必ず送る。先の中断は、もう使い終わっているかもしれない。
+            let by = self.interrupting.as_ref().map(|sent| sent.by);
+            self.send_interrupt(by.unwrap_or(StoppedBy::Other), request_id, now, &mut out);
         }
         Ok(out)
     }
@@ -507,10 +508,13 @@ impl Machine {
         now: Timestamp,
         out: &mut Output,
     ) {
-        match &mut self.interrupting {
-            Some(sent) => sent.by = by,
-            None => self.interrupting = Some(Interrupting::new(by, self.awaits_result())),
-        }
+        let before = self.interrupting.take();
+        self.interrupting = Some(Interrupting::new(
+            by,
+            request_id.to_string(),
+            self.awaits_result(),
+            before,
+        ));
         out.replies.push(
             json!({
                 "type": "control_request",
@@ -701,6 +705,7 @@ impl Machine {
             }
             Some("result") => self.result(&value, now, &mut out),
             Some("control_response") => {
+                pause::received(&mut self.interrupting, &value);
                 if let Some(watch) = &mut self.kills {
                     watch.control_response(&value);
                 }
@@ -738,6 +743,10 @@ impl Machine {
                 set(&mut self.session.model, "model");
                 set(&mut self.session.permission_mode, "permissionMode");
                 set(&mut self.session.cli_version, "claude_code_version");
+                // `/context` などの組み込みのコマンドは、返事の行に ID が付かない。
+                if let Some(turn) = self.answered_turn(value) {
+                    self.owner = Some(Owner::Deck(turn));
+                }
             }
             Some("session_state_changed") => match str_of(value, "state") {
                 Some("running") => {
@@ -785,11 +794,9 @@ impl Machine {
     /// 返事の行（いちばん外側だけ）から、今のターンの持ち主を決める。CLI は、ターンの最初の返事と、答える
     /// 発言が替わったあとの最初の返事にだけ ID を付けるので、付いていない行は前の持ち主を引き継ぐ。
     fn note_owner(&mut self, value: &Value) {
-        let ids = pause::answered(value);
-        if let Some(id) = ids.back() {
+        if !pause::answered(value).is_empty() {
             self.echoes_ids = true;
-            let turn = self.turns.iter().find(|turn| turn.0 == *id).cloned();
-            self.owner = Some(turn.map_or(Owner::Cli, Owner::Deck));
+            self.owner = Some(self.answered_turn(value).map_or(Owner::Cli, Owner::Deck));
         } else if self.owner.is_none() {
             self.owner = Some(match self.turns.front() {
                 Some(turn) if !self.echoes_ids => Owner::Deck(turn.clone()),
@@ -799,6 +806,13 @@ impl Machine {
         self.replied = true;
         self.turn_live = true;
         self.cli_turn |= self.owner == Some(Owner::Cli);
+    }
+
+    /// 行が答えている Deck の発言。いくつかにまとめて答えていれば、先頭の1つ（終わりを伝える発言と同じ）。
+    fn answered_turn(&self, value: &Value) -> Option<TurnId> {
+        let ids = pause::answered(value);
+        let turn = |turn: &&TurnId| ids.contains(&turn.0.as_str());
+        self.turns.iter().find(turn).cloned()
     }
 
     /// 今の行が属する、Deck の発言のターン。

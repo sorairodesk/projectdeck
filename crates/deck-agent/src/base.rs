@@ -385,7 +385,7 @@ pub trait AgentRuntime: Send {
     /// 取り下げたとき）。deck-service は自分で `AttentionResolved` を作らず、この出来事を記録する。
     fn close(&mut self, session: &SessionId) -> Result<(), AgentError>;
     /// いくつかのセッションをまとめて終わらせる。穏やかな終わりを待つ時間を分け合うので、裏の作業があって自分で
-    /// 終わらないプロセスが多くても、待つのは1つ分で済む（#1237）。返す値は、渡した順の結果。
+    /// 終わらないプロセスが多くても、その時間は1つ分で済む（#1237）。返す値は、渡した順の結果。
     fn close_all(&mut self, sessions: &[SessionId]) -> Vec<Result<(), AgentError>> {
         sessions.iter().map(|session| self.close(session)).collect()
     }
@@ -408,7 +408,8 @@ pub trait AgentRuntime: Send {
         Vec::new()
     }
     /// 止めた会話に渡そうとして、順番を待っている発言を取り出す。会話は止めたままに戻る。続きから起こせない
-    /// 新しい会話の最初の指示は、取り出さない。
+    /// 新しい会話の最初の指示、許可と一緒に持つ bot の発言、起こしたが渡しきれていない発言は、取り出さない。
+    /// 会話の記録の状態は変えないので、サービスを止める直前にだけ使う。
     fn take_waiting(&mut self) -> Vec<crate::WaitingMessages> {
         Vec::new()
     }

@@ -245,7 +245,8 @@ fn taking_the_mark_off_lets_the_turn_go_on() {
 fn a_turn_that_ends_before_the_interrupt_is_not_paused_and_the_next_one_can_be() {
     let mut machine = with_a_tool();
     machine.set_pausing(true, at(1));
-    feed(&mut machine, tool_result("a"));
+    let id = interrupt_of(&feed(&mut machine, tool_result("a"))).unwrap();
+    feed(&mut machine, received(&id));
     // 普通の終わりとすれ違った。
     let out = feed(&mut machine, result(&["t1"], 0.1));
     assert_eq!(finished(&out)[0].stop_reason.as_deref(), Some("end_turn"));
@@ -361,15 +362,82 @@ fn closing_does_not_count_as_a_stop_by_the_user() {
     let out = machine.interrupt_to_close("close", at(1)).unwrap();
     assert!(interrupt_of(&out).is_some());
     assert!(!machine.pause_view().stopped_by_other);
-    // もう一時停止で止めている途中なら、重ねて送らず、一時停止として終わる。
+    // もう一時停止で止めている途中でも送り、一時停止として終わる。
     let mut machine = with_a_tool();
     machine.set_pausing(true, at(1));
     feed(&mut machine, tool_result("a"));
     machine.closing = true;
     let out = machine.interrupt_to_close("close", at(1)).unwrap();
-    assert!(out.replies.is_empty());
+    assert!(interrupt_of(&out).is_some());
     feed(&mut machine, aborted());
+    let stops = machine.take_stops();
+    assert_eq!((stops.len(), stops[0].stopped_by_other), (1, false));
+}
+
+/// 順番待ちの発言があると、CLI は `idle` も `running` も出さずに次のターンを始める。普通の終わりとすれ違った
+/// 中断を、そこへ持ち越さない。
+#[test]
+fn an_interrupt_used_up_by_a_plain_end_does_not_block_the_next_turn() {
+    // 一時停止：次のターンも切れ目で止まる。
+    let mut machine = with_a_tool();
+    send(&mut machine, "t2");
+    machine.set_pausing(true, at(1));
+    let id = interrupt_of(&feed(&mut machine, tool_result("a"))).unwrap();
+    feed(&mut machine, received(&id));
+    feed(&mut machine, result(&["t1"], 0.1));
+    let out = feed(&mut machine, says(Some("t2"), text()));
+    assert!(interrupt_of(&out).is_some());
+    let out = feed(&mut machine, aborted());
+    assert_eq!(finished(&out)[0].turn_id, turn("t2"));
     assert_eq!(machine.take_stops().len(), 1);
+
+    // 利用者の「止める」のあとに閉じる：動いているターンを止める。
+    let mut machine = with_a_tool();
+    send(&mut machine, "t2");
+    machine.interrupt("user", at(1)).unwrap();
+    feed(&mut machine, received("user"));
+    feed(&mut machine, result(&["t1"], 0.1));
+    feed(&mut machine, says(Some("t2"), text()));
+    assert!(machine.interrupting.is_none());
+    machine.closing = true;
+    let out = machine.interrupt_to_close("close", at(1)).unwrap();
+    assert!(interrupt_of(&out).is_some());
+}
+
+/// 受け取りの前に `idle` まで来たら、中断は次に始まったターンに当たる。
+#[test]
+fn an_interrupt_not_yet_received_waits_for_the_turn_it_hits() {
+    let crossed = || {
+        let mut machine = with_a_tool();
+        machine.set_pausing(true, at(1));
+        let id = interrupt_of(&feed(&mut machine, tool_result("a"))).unwrap();
+        feed(&mut machine, result(&["t1"], 0.1));
+        feed(&mut machine, state("idle"));
+        (machine, id)
+    };
+    let (mut machine, id) = crossed();
+    feed(&mut machine, state("running"));
+    feed(&mut machine, received(&id));
+    let mut line = aborted();
+    line["origin"] = json!({ "kind": "task-notification" });
+    let out = feed(&mut machine, line);
+    assert_eq!(
+        finished(&out)[0].stop_reason.as_deref(),
+        Some("interrupted")
+    );
+    assert_eq!(machine.take_stops().len(), 1);
+
+    // 受け取りを言わない CLI でも、2つ目のターンが普通に終われば待つのをやめる。
+    let (mut machine, _) = crossed();
+    feed(&mut machine, state("running"));
+    feed(&mut machine, own_result(1, 0.2));
+    assert!(machine.interrupting.is_none());
+
+    // 何にも当たらなければ、受け取りで片付く。
+    let (mut machine, id) = crossed();
+    feed(&mut machine, received(&id));
+    assert!(machine.interrupting.is_none());
+    assert!(machine.take_stops().is_empty());
 }
 
 #[test]
@@ -454,11 +522,34 @@ fn a_message_can_end_without_a_reply_and_several_can_end_together() {
     send(&mut machine, "t2");
     send(&mut machine, "t3");
     feed(&mut machine, state("running"));
-    feed(&mut machine, says(Some("t2"), text()));
+    // まとめて答えるときの行。今の発言（後ろ）と、答える発言の一覧が付く。
+    let mut line = says(Some("t3"), text());
+    line["user_message_uuids"] = json!(["t2", "t3"]);
+    let out = feed(&mut machine, line);
+    assert!(matches!(&out.events[0], DeckEvent::MessageAppended(m) if m.turn_id == turn("t2")));
     let out = feed(&mut machine, result(&["t2", "t3"], 0.2));
     let ended = finished(&out);
     assert_eq!((ended.len(), &ended[0].turn_id), (1, &turn("t2")));
     assert!(machine.turns.is_empty());
+}
+
+/// 組み込みのコマンドの返事の行には、発言の ID が付かない。その前の `init` で決める。
+#[test]
+fn the_reply_of_a_built_in_command_belongs_to_its_message() {
+    let mut machine = with_a_tool();
+    feed(&mut machine, tool_result("a"));
+    feed(&mut machine, result(&["t1"], 0.1));
+    feed(&mut machine, state("idle"));
+    send(&mut machine, "t2");
+    feed(&mut machine, state("running"));
+    feed(
+        &mut machine,
+        json!({ "type": "system", "subtype": "init", "user_message_uuids": ["t2"] }),
+    );
+    let out = feed(&mut machine, says(None, text()));
+    assert!(matches!(&out.events[0], DeckEvent::MessageAppended(m) if m.turn_id == turn("t2")));
+    let out = feed(&mut machine, result(&["t2"], 0.1));
+    assert_eq!(finished(&out)[0].turn_id, turn("t2"));
 }
 
 /// 裏のサブエージェントだけが動く間は、今までと同じく「作業中」に見せるが、ターンの途中とは数えない。

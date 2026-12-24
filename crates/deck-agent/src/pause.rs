@@ -7,8 +7,6 @@
 //! Claude Code の中断は、裏のサブエージェントも一緒に止める（裏の Bash は続く）。止めたものは
 //! [`PauseStop::agents`] に入れる。
 
-use std::collections::VecDeque;
-
 use deck_api::{SessionId, Timestamp};
 use serde_json::Value;
 
@@ -122,22 +120,33 @@ pub(crate) enum StoppedBy {
 #[derive(Debug)]
 pub(crate) struct Interrupting {
     pub by: StoppedBy,
+    request_id: String,
+    /// CLI が受け取った（`control_response`）。まだなら、このあとのターンに当たるかもしれない。
+    received: bool,
     /// 止める相手のターンの `result` がまだ来ていない。`false` なら、`idle` だけで片付く（ターンの外で
     /// 送った中断には `result` が返らない）。
     needs_result: bool,
-    /// 送ったあとに `idle` が来た。`idle` と `result` は、どちらが先に来るか決まっていない。
+    /// 今のターンで `idle` が来た。`idle` と `result` は、どちらが先に来るか決まっていない。
     got_idle: bool,
     /// 中断で途中になった操作の名前。
     pub cut: Vec<String>,
 }
 
 impl Interrupting {
-    pub fn new(by: StoppedBy, needs_result: bool) -> Self {
+    /// `before` は、まだ片付いていない前の中断。途中になった操作は引き継ぐ。
+    pub fn new(
+        by: StoppedBy,
+        request_id: String,
+        needs_result: bool,
+        before: Option<Self>,
+    ) -> Self {
         Self {
             by,
+            request_id,
+            received: false,
             needs_result,
             got_idle: false,
-            cut: Vec::new(),
+            cut: before.map(|sent| sent.cut).unwrap_or_default(),
         }
     }
 }
@@ -145,8 +154,11 @@ impl Interrupting {
 /// [`Interrupting`] を、中断でない `result` で進める。片付いたら `None` になる。
 pub(crate) fn plain_result(slot: &mut Option<Interrupting>) {
     if let Some(sent) = slot {
-        sent.needs_result = false;
-        if sent.got_idle {
+        // 受け取ったあとに普通に終わったなら、何も止めずに使い終わっている。順番待ちの発言があると、
+        // CLI は `idle` を出さずに次のターンを始めるので、`idle` を待たない。受け取りが来ないまま2つ目の
+        // ターンまで普通に終わったときも、もう待たない。
+        let another = !std::mem::take(&mut sent.needs_result);
+        if sent.received || another {
             *slot = None;
         }
     }
@@ -156,15 +168,31 @@ pub(crate) fn plain_result(slot: &mut Option<Interrupting>) {
 pub(crate) fn idle(slot: &mut Option<Interrupting>) {
     if let Some(sent) = slot {
         sent.got_idle = true;
-        if !sent.needs_result {
+        if sent.received && !sent.needs_result {
             *slot = None;
         }
     }
 }
 
-/// 次のターンに持ち越さない。`idle` まで来たのに `result` の来なかった中断を下ろす。
+/// [`Interrupting`] を、CLI の受け取りで進める。
+pub(crate) fn received(slot: &mut Option<Interrupting>, value: &Value) {
+    if let Some(sent) = slot
+        && value["response"]["request_id"] == sent.request_id.as_str()
+    {
+        sent.received = true;
+        if sent.got_idle && !sent.needs_result {
+            *slot = None;
+        }
+    }
+}
+
+/// 次のターンが始まった。`idle` まで来たのに `result` の来なかった中断は下ろす。まだ受け取っていない
+/// 中断は、このターンに当たる。
 pub(crate) fn next_turn(slot: &mut Option<Interrupting>) {
-    if slot.as_ref().is_some_and(|sent| sent.got_idle) {
+    if let Some(sent) = slot
+        && std::mem::take(&mut sent.got_idle)
+        && sent.received
+    {
         *slot = None;
     }
 }
@@ -227,8 +255,8 @@ impl KillWatch {
     }
 }
 
-/// CLI の行が答えている発言の ID（`user_message_uuids`、古い版は `user_message_uuid`）。後ろが今の発言。
-pub(crate) fn answered(value: &Value) -> VecDeque<&str> {
+/// CLI の行が答えている発言の ID（`user_message_uuids`、古い版は `user_message_uuid`）。
+pub(crate) fn answered(value: &Value) -> Vec<&str> {
     match value["user_message_uuids"].as_array() {
         Some(ids) => ids.iter().filter_map(Value::as_str).collect(),
         None => value["user_message_uuid"].as_str().into_iter().collect(),

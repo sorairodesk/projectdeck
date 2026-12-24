@@ -604,7 +604,9 @@ where
 
     fn drain_events(&mut self) -> Vec<DeckEvent> {
         for handle in self.sessions.values() {
-            let out = lock(&handle.machine).tick(now());
+            // 読むスレッドの出来事と入れ替わらないよう、放す前に渡す。
+            let mut machine = lock(&handle.machine);
+            let out = machine.tick(now());
             emit(&self.events, out.events, out.spans);
         }
         self.received.try_iter().collect()
