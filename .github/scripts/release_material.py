@@ -745,11 +745,13 @@ def markdown(m: Material) -> str:
 
 # 写した文のうち、GitHub が人・Issue・HTML として読む文字と、その全角。`&` は文字の番号（`&#64;` など）の頭だけ。
 LIVE = (
+    # Markdown の打ち消し。残すと、`GH\-12` が GitHub の上では GH-12 に戻る。
+    (re.compile(r"\\"), "＼"),
     (re.compile(r"&(?=#?\w+;)"), "＆"),
     (re.compile(r"@"), "＠"),
     (re.compile(r"<"), "＜"),
     (re.compile(r"#(?=\d)"), "＃"),
-    (re.compile(r"(?i)\bGH-(?=\d)"), "GH－"),
+    (re.compile(r"(?i)GH-(?=\d)"), "GH－"),
     (re.compile(r"://"), "：//"),
 )
 

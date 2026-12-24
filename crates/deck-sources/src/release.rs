@@ -155,6 +155,20 @@ struct ApiObject {
     sha: String,
 }
 
+#[derive(Deserialize)]
+struct ApiPull {
+    head: ApiObject,
+    #[serde(flatten)]
+    pr: ReleasePr,
+}
+
+fn moved(head_sha: &str) -> SourceError {
+    SourceError::Refused(format!(
+        "枝 {} が、材料と違うコミットを指している",
+        release_branch(head_sha)
+    ))
+}
+
 fn count<T>(items: impl IntoIterator<Item = T>) -> u32 {
     u32::try_from(items.into_iter().count()).unwrap_or(u32::MAX)
 }
@@ -312,8 +326,11 @@ impl ReleaseGitHub for GitHubRelease {
             repo.owner,
             release_branch(head_sha)
         );
-        self.read::<Vec<ReleasePr>>(repo, &path)
-            .map(|found| found.into_iter().next())
+        let found: Vec<ApiPull> = self.read(repo, &path)?;
+        match found.into_iter().next() {
+            Some(pull) if pull.head.sha != head_sha => Err(moved(head_sha)),
+            pull => Ok(pull.map(|pull| pull.pr)),
+        }
     }
 
     fn open_draft(&self, repo: &RepoRef, draft: &ReleaseDraft) -> Result<ReleasePr, SourceError> {
@@ -323,9 +340,7 @@ impl ReleaseGitHub for GitHubRelease {
         match made {
             // 枝の名前はコミットなので、違うものを指していたら、だれかが動かしている。
             Some(found) if found.object.sha != draft.head_sha => {
-                return Err(SourceError::Refused(format!(
-                    "枝 {branch} が、材料と違うコミットを指している"
-                )));
+                return Err(moved(&draft.head_sha));
             }
             Some(_) => {}
             None => {
@@ -422,11 +437,16 @@ mod tests {
 
     #[test]
     fn finds_the_open_pr_of_the_same_commit() {
-        for (list, want) in [(format!("[{PR}]"), Some(nine())), ("[]".into(), None)] {
-            let fake = Arc::new(FakeRunner::default().ok(LIST, &list));
-            let found = github(&fake).find_draft(&repo(), "main", SHA);
-            assert_eq!(found, Ok(want));
-        }
+        let find = |list: &str| {
+            let fake = Arc::new(FakeRunner::default().ok(LIST, list));
+            github(&fake).find_draft(&repo(), "main", SHA)
+        };
+        let pull =
+            |sha: &str| PR.replacen('{', &format!(r#"[{{"head":{{"sha":"{sha}"}},"#), 1) + "]";
+        assert_eq!(find("[]"), Ok(None));
+        assert_eq!(find(&pull(SHA)), Ok(Some(nine())));
+        // 枝が動いていたら、見て決めたものと PR の中身が違う。
+        assert!(matches!(find(&pull("other")), Err(SourceError::Refused(_))));
     }
 
     #[test]

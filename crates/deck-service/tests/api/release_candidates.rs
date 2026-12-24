@@ -299,6 +299,26 @@ async fn it_gives_up_after_a_few_tries() {
     assert!(failed.error.unwrap().contains("つながらない"));
 }
 
+/// 最後の試しで返事だけ受け取れなかったときも、できた PR を見つける。
+#[tokio::test]
+async fn a_pr_made_on_the_last_try_is_found() {
+    let (h, github) = deck();
+    let made = collect(&h).await;
+    choose(&h, &made.id, 0).await;
+    github.state().fail_open = Some(SourceError::Unavailable("つながらない".into()));
+    for _ in 0..5 {
+        h.service.release_tick();
+        h.advance(600);
+    }
+    {
+        let mut state = github.state();
+        state.fail_open = None;
+        state.lose_reply = true;
+    }
+    h.service.release_tick();
+    assert_eq!(latest(&h).await.state, ReleaseState::Created);
+}
+
 #[tokio::test]
 async fn a_new_material_replaces_the_open_ask() {
     let (h, github) = deck();
@@ -432,30 +452,42 @@ async fn only_one_runs_at_a_time() {
     assert_eq!(github.state().collected.len(), 1);
 }
 
-/// 集めている間に前の材料で「作る」と答えたら、新しい方は聞かない（PR を2つ作らせない）。
+/// 集めている間に前の材料で「作る」と答えたら、新しい方は聞かない（PR を2つ作らせない）。見回りが集め終わる
+/// 前に PR を作り終えていても同じ。作れなかったのなら、新しい方を聞く。
 #[tokio::test]
 async fn an_answer_given_while_collecting_wins() {
-    let github = FakeRelease::default();
-    {
-        let mut state = github.state();
-        state.material = Some(material());
-        state.heads.insert("main".into(), "base1234".into());
+    for (tick_first, fails) in [(false, false), (true, false), (true, true)] {
+        let github = FakeRelease::default();
+        {
+            let mut state = github.state();
+            state.material = Some(material());
+            state.heads.insert("main".into(), "base1234".into());
+            state.fail_open = fails.then(|| SourceError::Refused("権限がない".into()));
+        }
+        let (go, wait_for) = mpsc::channel();
+        let slow = Slow(github.clone(), Mutex::new(wait_for));
+        let h = with_repos(vec![queue_repo("o", "develop")], Arc::new(slow));
+        go.send(()).unwrap();
+        let first = collect(&h).await;
+        read::<ReleaseList>(start(&h, None).await).await;
+        choose(&h, &first.id, 0).await;
+        if tick_first {
+            h.service.release_tick();
+        }
+        go.send(()).unwrap();
+        let repo = wait(&h).await;
+        if fails {
+            assert_eq!(repo.run.unwrap().error, None);
+            assert_eq!(open_asks(&h).await.len(), 1);
+            continue;
+        }
+        assert!(repo.run.unwrap().error.unwrap().contains("前の材料"));
+        assert_eq!(repo.latest.unwrap().id, first.id);
+        assert!(open_asks(&h).await.is_empty());
+        h.service.release_tick();
+        assert_eq!(latest(&h).await.state, ReleaseState::Created);
+        assert_eq!(github.state().drafts.len(), 1);
     }
-    let (go, wait_for) = mpsc::channel();
-    let slow = Slow(github.clone(), Mutex::new(wait_for));
-    let h = with_repos(vec![queue_repo("o", "develop")], Arc::new(slow));
-    go.send(()).unwrap();
-    let first = collect(&h).await;
-    read::<ReleaseList>(start(&h, None).await).await;
-    choose(&h, &first.id, 0).await;
-    go.send(()).unwrap();
-    let repo = wait(&h).await;
-    assert!(repo.run.unwrap().error.unwrap().contains("前の材料"));
-    assert_eq!(repo.latest.unwrap().id, first.id);
-    assert!(open_asks(&h).await.is_empty());
-    h.service.release_tick();
-    assert_eq!(latest(&h).await.state, ReleaseState::Created);
-    assert_eq!(github.state().drafts.len(), 1);
 }
 
 /// PR はできたのに返事を受け取れなかったときは、そのあと main が動いても、できた PR を見つける。

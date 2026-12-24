@@ -157,7 +157,8 @@ impl Record {
     }
 }
 
-const MAKING: &str = "前の材料で「作る」と答えたので、その PR を作っている。終わるのを待つ";
+const ANSWERED: &str =
+    "集めている間に、前の材料で「作る」と答えた。PR を2つ作らないよう、新しい判断待ちは出さない";
 const NO_ASK: &str = "判断待ちを出せなかった。もう一度、材料から集める";
 
 /// ファイルの形。項目を足すだけなら、前の版が読めるよう版は上げない。
@@ -240,12 +241,6 @@ impl Releases {
             ))),
             None => Ok(()),
         }
-    }
-
-    /// `repo` の、まだ結末の決まっていない材料。
-    fn unsettled<'a>(&'a self, repo: &'a RepoRef) -> impl Iterator<Item = &'a Record> {
-        let records = self.kept.records.iter();
-        records.filter(move |r| r.outcome.is_none() && same_repo(&r.repo, repo))
     }
 
     /// 一時ファイルに書いてから置き換える。書けたら覚えも替える。
@@ -523,15 +518,19 @@ impl Service {
             Err(_) => return Err(invalid("リポジトリが複数あるので、repo で選ぶ")),
         };
         let key = run_key(&repo);
-        {
+        let waiting = {
             let mut releases = lock(&desk.kept);
             releases.writable()?;
             if releases.runs.get(&key).is_some_and(ReleaseRun::running) {
                 return Err(conflict("材料はもう集めている。終わるのを待つ"));
             }
-            for record in releases.unsettled(&repo) {
-                if self.release_reply(&record.id)? == Reply::Make {
-                    return Err(conflict(MAKING));
+            let mut waiting = Vec::new();
+            for record in &releases.kept.records {
+                if record.outcome.is_none() && same_repo(&record.repo, &repo) {
+                    if self.release_reply(&record.id)? == Reply::Make {
+                        return Err(conflict("前の材料の PR を作っている。終わるのを待つ"));
+                    }
+                    waiting.push(record.id.clone());
                 }
             }
             let run = ReleaseRun {
@@ -540,7 +539,8 @@ impl Service {
                 error: None,
             };
             releases.runs.insert(key.clone(), run);
-        }
+            waiting
+        };
         let (service, project) = (self.clone(), project.clone());
         std::thread::spawn(move || {
             let Some(desk) = service.release_desk.get() else {
@@ -553,20 +553,21 @@ impl Service {
                 error: None,
             };
             running.error = service
-                .collect_release(desk, project, repo, head)
+                .collect_release(desk, project, repo, head, &waiting)
                 .err()
                 .map(|error| error.message);
         });
         self.releases(&request.project)
     }
 
-    /// 材料を集めて残し、判断待ちを開く。
+    /// 材料を集めて残し、判断待ちを開く。`waiting` は、集め始めたときに答えを待っていた材料。
     fn collect_release(
         &self,
         desk: &ReleaseDesk,
         project: ProjectId,
         repo: RepoRef,
         head: String,
+        waiting: &[AttentionId],
     ) -> Result<(), ApiError> {
         let github = &desk.github;
         let base = github.default_branch(&repo).map_err(super::upstream)?;
@@ -601,7 +602,7 @@ impl Service {
             error: None,
             retry_at: None,
         };
-        self.ask_release(desk, record, now)
+        self.ask_release(desk, record, waiting, now)
     }
 
     /// 材料を残してから、判断待ちを開く。開けなければ材料も消す。2つのロックは、いつも材料、本体の順に取る。
@@ -609,14 +610,11 @@ impl Service {
         &self,
         desk: &ReleaseDesk,
         record: Record,
+        waiting: &[AttentionId],
         now: Timestamp,
     ) -> Result<(), ApiError> {
         let mut releases = lock(&desk.kept);
         let before = releases.kept.clone();
-        let old: Vec<AttentionId> = releases
-            .unsettled(&record.repo)
-            .map(|r| r.id.clone())
-            .collect();
         let mut next = before.clone();
         next.records.push(record.clone());
         releases.save(next)?;
@@ -624,19 +622,22 @@ impl Service {
             let mut inner = lock(&self.inner);
             let mut events = Vec::new();
             let mut replaces = None;
-            for id in old {
-                let item = match inner.store.attention(&id) {
+            // 集めている間に見回りが PR を作り終えていることもあるので、結末の決まったものも見る。
+            let old = before.records.iter().filter(|r| waiting.contains(&r.id));
+            for Record { id, outcome, .. } in old {
+                let item = match inner.store.attention(id) {
                     Ok(item) => item,
                     Err(StoreError::NotFound) => continue,
                     Err(error) => return Err(cannot_ask(error)),
                 };
                 match Reply::of(&item) {
                     Reply::Open => {
-                        events.push(superseded(&id, now));
-                        replaces = Some(id);
+                        events.push(superseded(id, now));
+                        replaces = Some(id.clone());
                     }
-                    // 集めている間に、前の材料で「作る」と答えた。両方を作らせない。
-                    Reply::Make => return Err(conflict(MAKING)),
+                    // 作れなかったのなら、新しい方で聞き直してよい。
+                    Reply::Make if matches!(outcome, Some(Outcome::Failed(_))) => {}
+                    Reply::Make => return Err(conflict(ANSWERED)),
                     Reply::No | Reply::Missing => {}
                 }
             }
@@ -723,9 +724,10 @@ impl Service {
 
     fn open_release_pr(&self, desk: &ReleaseDesk, record: &Record, now: Timestamp) {
         let (github, repo) = (&desk.github, &record.repo);
+        let find = || github.find_draft(repo, &record.base, &record.head_sha);
         let made = || {
             // 前に作れていたら、そのあと main が動いていても、それが答え。
-            if let Some(pr) = github.find_draft(repo, &record.base, &record.head_sha)? {
+            if let Some(pr) = find()? {
                 return Ok(pr);
             }
             if github.branch_sha(repo, &record.base)? != record.base_sha {
@@ -736,7 +738,12 @@ impl Service {
             }
             github.open_draft(repo, &draft_of(record))
         };
-        let opened = made();
+        let last = record.tries + 1 >= MAX_TRIES;
+        let opened = made().or_else(|error| match last.then(find) {
+            // もう試さないので、作れたのに返事だけ受け取れなかったのでないかを見ておく。
+            Some(Ok(Some(pr))) => Ok(pr),
+            _ => Err(error),
+        });
         let mut releases = lock(&desk.kept);
         match opened {
             Ok(pr) => releases.settle(
@@ -747,7 +754,7 @@ impl Service {
                 }),
             ),
             Err(SourceError::Refused(why)) => releases.settle(&record.id, Outcome::Failed(why)),
-            Err(error) if record.tries + 1 >= MAX_TRIES => {
+            Err(error) if last => {
                 releases.settle(&record.id, Outcome::Failed(error.to_string()));
             }
             Err(error) => releases.update(&record.id, |record| {
