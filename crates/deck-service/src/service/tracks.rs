@@ -653,7 +653,7 @@ fn issue_of(work: &WorkSummary) -> GitHubItem {
     GitHubItem::new(work.work.repo.clone(), work.work.issue)
 }
 
-fn pr_of(work: &WorkSummary) -> Option<GitHubItem> {
+pub(super) fn pr_of(work: &WorkSummary) -> Option<GitHubItem> {
     let pr = work.pr.as_ref()?;
     Some(GitHubItem::new(
         work.work.repo.clone(),

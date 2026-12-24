@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::common::*;
-use crate::limit_resume::show_pr;
+use crate::limit_resume::{show_pr, start_issue, two_issues};
 use deck_agent::{
     ClaudeAccount, LimitSeen, LimitSignal, LoginCheck, LoginState, RateLimit, RateLimitKind,
     RateLimitSource, StartedBy,
@@ -880,6 +880,96 @@ async fn the_track_is_looked_at_again_before_the_move() {
     assert_eq!(starts(&h).len(), 2);
     assert_eq!(badge(&h, 1).await, None);
     assert_eq!(told(&h, "次のアカウントでは続けられませんでした"), 1);
+}
+
+/// 同じ Track の別の Issue の作業を始めても、止まった作業の続きが始まったとはみなさない（#1719）。その作業の手が
+/// 空いたら、止まった作業を次のアカウントで続ける。
+#[tokio::test]
+async fn work_on_another_issue_is_not_taken_for_the_continuation() {
+    for by_bot in [false, true] {
+        let (h, app) = deck(TEAM_FIRST).await;
+        let track = two_issues(&h).await;
+        let done = start_issue(&app, &track, 1, "opus").await;
+        let first = SessionId(done["session"].as_str().unwrap().into());
+        stop_by_limit(&h, &first, "t1");
+        h.advance(1);
+        let other = if by_bot {
+            let done = start_issue(&app, &track, 3, "sonnet").await;
+            SessionId(done["session"].as_str().unwrap().into())
+        } else {
+            let request = StartSessionRequest {
+                target: BindingTarget::Work(work_ref(3)),
+                ..start_request(SessionRole::Work, "by-hand")
+            };
+            let other: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+            other.session.id
+        };
+        let prompt = last_start(&h).prompt.unwrap_or_default();
+        assert!(!prompt.contains("前の会話"), "{prompt}");
+        h.emit(vec![in_state(&other, SessionState::Working)]);
+        look(&h);
+        assert_eq!(
+            (starts(&h).len(), closes(&h).len()),
+            (2, 0),
+            "手が空くまで待つ"
+        );
+        assert!(badge(&h, 1).await.is_some());
+
+        h.emit(vec![
+            finished(&other, "o1", false),
+            in_state(&other, SessionState::Idle),
+        ]);
+        // 続けて始めたところでは、機械の重さが測れるまで待つ。
+        h.advance(180);
+        look(&h);
+        assert_eq!(starts(&h).len(), 3);
+        let prompt = last_start(&h).prompt.unwrap();
+        assert!(
+            prompt.contains("利用枠が切れて途中で止まりました"),
+            "{prompt}"
+        );
+        assert_eq!(closes(&h), [first]);
+    }
+}
+
+/// 回すのを待つ間に、別の Issue の作業が順番待ちに入ったら、止まった会話は、枠が戻ってから続ける。続けない設定なら
+/// dot に知らせる（#1719）。
+#[tokio::test]
+async fn another_issue_that_waits_sends_the_stopped_work_back_to_the_reset() {
+    for goes_on in [true, false] {
+        let (h, app) = deck(TEAM_FIRST).await;
+        h.runtime.0.lock().unwrap().sends_as_user = true;
+        let track = two_issues(&h).await;
+        let done = start_issue(&app, &track, 1, "opus").await;
+        let first = SessionId(done["session"].as_str().unwrap().into());
+        let request = SetLimitResumeRequest { enabled: goes_on };
+        let _: LimitResumeList = read(h.post(LIMIT_RESUME_PATH, &request).await).await;
+        // Sonnet の枠は、どのアカウントも切れている。
+        for account in [Some("team"), None] {
+            let sonnet = limit(&h, RateLimitKind::Sonnet, 7_200);
+            h.service
+                .note_claude_account_limit(account, &HostId(HERE.into()), sonnet);
+        }
+        stop_by_limit(&h, &first, "t1");
+        assert!(h.service.limit_moved(&first));
+        let done = start_issue(&app, &track, 3, "sonnet").await;
+        assert_eq!(done["status"], "waiting", "{done}");
+        assert!(!h.service.limit_moved(&first));
+        look(&h);
+        assert_eq!((starts(&h).len(), closes(&h).len()), (1, 0));
+        let told = told(&h, "次のアカウントでは続けられませんでした");
+        assert_eq!(told, usize::from(!goes_on));
+
+        h.advance(3_660);
+        look(&h);
+        let asked = sent_to(&h, &first, "枠が戻る時刻を過ぎたので、同じ会話で続けます");
+        assert_eq!(asked, usize::from(goes_on));
+        h.emit(vec![in_state(&first, SessionState::Idle)]);
+        h.advance(3_600);
+        look(&h);
+        assert_eq!(starts(&h).len(), 2, "待っていた別の作業も始まる");
+        assert_eq!(state_of(&h, &first).await, SessionState::Idle);
+    }
 }
 
 /// 前の段の PR が merge 済みで、この段の PR がまだない Track でも回す（#1702）。待つ間にこの段の PR が終わったら、

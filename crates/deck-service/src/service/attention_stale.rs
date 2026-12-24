@@ -250,6 +250,20 @@ pub(super) fn same_work(state: &StoredState, session: &SessionId, other: &Sessio
         .any(|target| mine.contains(target))
 }
 
+/// `session` が `work` の作業か。Issue に紐づかなければ、Track で見るものとして `true`。[`same_work`] と同じ見方。
+pub(super) fn works_on(state: &StoredState, session: &SessionId, work: &WorkRef) -> bool {
+    let mut works = state
+        .bindings
+        .iter()
+        .filter(|b| &b.session == session)
+        .filter_map(|b| match &b.target {
+            BindingTarget::Work(work) => Some(work),
+            BindingTarget::Track(_) | BindingTarget::Project(_) => None,
+        })
+        .peekable();
+    works.peek().is_none() || works.any(|bound| bound == work)
+}
+
 /// セッションに紐づく Track に、`since` かあとに作業中の列にいたもの（今いるものを含む）があるか。更新が
 /// `since` より前なら、列もそのときから変わっていないので、記録を読まない。
 fn worked_since(state: &Look<'_>, session: &SessionId, since: Timestamp) -> bool {
