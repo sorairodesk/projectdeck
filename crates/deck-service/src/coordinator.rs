@@ -14,11 +14,13 @@ use deck_agent::{
 use deck_api::*;
 use deck_store::{
     BotMessage, BotMessageState, CoordinatorRecord, CoordinatorSessionRecord, QueueTarget,
-    StoreError,
+    QueuedRecord, StoreError,
 };
 
 use crate::Service;
 use crate::service::bot_control::gate::BotTarget;
+use crate::service::bot_send::queued;
+use crate::service::dot_workers::Quiet;
 use crate::service::send_queue::Handed;
 use crate::service::{Chosen, Inner, agent_error, api_error, internal, lock, not_found};
 
@@ -83,6 +85,13 @@ impl DotEntry {
     pub(crate) fn session(&self) -> Option<SessionId> {
         self.dot.state().session.clone()
     }
+}
+
+/// ドレインの間に dot へ渡さず、順番待ちにためる発言。まだ保存していない（#804）。
+struct HeldForDot {
+    row: QueuedRecord,
+    /// 発言に添えた「送らなかった知らせ」の数。保存できなければ戻す。
+    quiet: Option<BTreeMap<Quiet, u32>>,
 }
 
 pub(crate) type Dots = BTreeMap<CoordinatorId, DotEntry>;
@@ -784,7 +793,11 @@ impl Service {
     ) -> Result<CoordinatorSendOutcome, ApiError> {
         let mut runtime = lock(&self.runtime);
         let print = Self::fingerprint(DotRoute::SendCoordinatorMessage, &id.0, &request);
-        let (mut sent, duplicate) = self.once(&request.idempotency_key, print, || {
+        let target = QueueTarget::Coordinator(id.clone());
+        // 順番待ちに足した発言の画像と、添えた「送らなかった知らせ」の数（#804）。
+        let mut kept = None;
+        let mut quiet = None;
+        let accepted = self.once_sending(&request.idempotency_key, print, || {
             let prepared = self.prepare_attachments(&request)?;
             let text = prepared.text(&request.text);
             // 停止中は、待ちがあるかを見る前に断る（#773）。
@@ -799,22 +812,37 @@ impl Service {
                 let entry = dots.get(id).ok_or_else(|| not_found(id))?;
                 (entry.dot.state().session.clone(), entry.ready_for_queue())
             };
-            let target = QueueTarget::Coordinator(id.clone());
             if let Some(session) = session
                 && (!ready || self.has_deliverable(&target)?)
             {
-                let outcome = self.enqueue_message(target, &text, &request.idempotency_key)?;
-                self.mark_attachments_sent(&prepared);
-                return Ok((CoordinatorSendOutcome { session, outcome }, Vec::new()));
+                let row = self.queue_row(target.clone(), &text, &request.idempotency_key);
+                kept = Some(prepared);
+                let outcome = queued();
+                return Ok((CoordinatorSendOutcome { session, outcome }, Some(row)));
             }
-            let sent = self.send_to_dot(runtime.as_mut(), id, &text, &[])?;
-            self.mark_attachments_sent(&prepared);
+            let (sent, held) = self.post_to_dot(runtime.as_mut(), id, &text, &[])?;
+            let row = match held {
+                Some(held) => {
+                    kept = Some(prepared);
+                    quiet = held.quiet;
+                    Some(held.row)
+                }
+                None => {
+                    self.mark_attachments_sent(&prepared);
+                    None
+                }
+            };
             let response = CoordinatorSendOutcome {
                 session: sent.session,
                 outcome: sent.outcome,
             };
-            Ok((response, Vec::new()))
-        })?;
+            Ok((response, row))
+        });
+        if accepted.is_err() {
+            self.restore_quiet(id, quiet);
+        }
+        let (mut sent, duplicate) = accepted?;
+        self.mark_queued_attachments(&target, &request, kept, duplicate);
         sent.outcome.duplicate |= duplicate;
         Ok(sent)
     }
@@ -855,6 +883,33 @@ impl Service {
         text: &str,
         images: &[ImageInput],
     ) -> Result<DotSent, ApiError> {
+        let (sent, held) = self.post_to_dot(runtime, id, text, images)?;
+        if let Some(held) = held {
+            let saved = lock(&self.inner).store.put_queued_message(&held.row);
+            if let Err(error) = saved {
+                self.restore_quiet(id, held.quiet);
+                return Err(error.into());
+            }
+        }
+        Ok(sent)
+    }
+
+    /// 渡せなかった発言に添えていた「送らなかった知らせ」の数を戻す。
+    fn restore_quiet(&self, id: &CoordinatorId, quiet: Option<BTreeMap<Quiet, u32>>) {
+        if let Some(counts) = quiet {
+            lock(&self.dot_workers).restore_quiet(id, counts);
+        }
+    }
+
+    /// [`Self::send_to_dot`] の、ドレインの間にためる行を保存せずに返す形。呼ぶ側が保存し、保存できなければ
+    /// 添えた知らせの数を戻す。
+    fn post_to_dot(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &CoordinatorId,
+        text: &str,
+        images: &[ImageInput],
+    ) -> Result<(DotSent, Option<HeldForDot>), ApiError> {
         let quiet = lock(&self.dot_workers).take_quiet_line(id);
         let with_quiet;
         let text = match &quiet {
@@ -865,12 +920,15 @@ impl Service {
             None => text,
         };
         let sent = self.send_to_dot_now(runtime, id, text, images);
-        if sent.is_err()
-            && let Some((_, counts)) = quiet
-        {
-            lock(&self.dot_workers).restore_quiet(id, counts);
+        let quiet = quiet.map(|(_, counts)| counts);
+        match sent {
+            Ok((sent, Some(row))) => Ok((sent, Some(HeldForDot { row, quiet }))),
+            Ok((sent, None)) => Ok((sent, None)),
+            Err(error) => {
+                self.restore_quiet(id, quiet);
+                Err(error)
+            }
         }
-        sent
     }
 
     fn send_to_dot_now(
@@ -879,7 +937,7 @@ impl Service {
         id: &CoordinatorId,
         text: &str,
         images: &[ImageInput],
-    ) -> Result<DotSent, ApiError> {
+    ) -> Result<(DotSent, Option<QueuedRecord>), ApiError> {
         // bot 一時停止（#773）：停止中は、利用者の発言でも統括 bot のプロセスを新しく起こさない
         // （別経路で bot の仕事を新規に起こさない。§3）。
         if !self.bot_running() {
@@ -896,9 +954,9 @@ impl Service {
                 .clone();
             return match session {
                 Some(session) if images.is_empty() => {
-                    let target = deck_store::QueueTarget::Coordinator(id.clone());
-                    let outcome = self.hold_while_draining(target, text)?;
-                    Ok(DotSent { session, outcome })
+                    let row = self.draining_row(QueueTarget::Coordinator(id.clone()), text);
+                    let outcome = queued();
+                    Ok((DotSent { session, outcome }, Some(row)))
                 }
                 _ => Err(crate::service::draining_refusal()),
             };
@@ -925,7 +983,7 @@ impl Service {
         drop(permit);
         // 失敗しても、起動した分の出来事と状態を保存する。
         self.pump_locked(runtime);
-        sent.map_err(dot_error)
+        sent.map(|sent| (sent, None)).map_err(dot_error)
     }
 
     /// 企画の dot がなければ作る。`runtime` のロックを持ったまま呼ぶ。

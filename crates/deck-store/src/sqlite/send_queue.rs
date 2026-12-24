@@ -1,7 +1,7 @@
 //! 送る欄の順番待ちの表。
 
 use deck_api::{CoordinatorId, QueuedMessageId, SessionId};
-use rusqlite::{Row, params};
+use rusqlite::{Row, Transaction, params};
 
 use super::SqliteStore;
 use super::read::many;
@@ -34,6 +34,26 @@ fn record(row: &Row<'_>) -> Result<QueuedRecord, StoreError> {
         text: row.get("text")?,
         queued_at: time(row.get("queued_at")?)?,
     })
+}
+
+/// 発言を順番待ちの最後に足す。[`crate::DeckStore::write`] が、再送の鍵と同じトランザクションで呼ぶ。
+pub(super) fn append(tx: &Transaction<'_>, records: &[QueuedRecord]) -> Result<(), StoreError> {
+    for record in records {
+        let (kind, target) = columns(&record.target);
+        tx.execute(
+            "INSERT INTO send_queue(id, target_kind, target, text, queued_at, origin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                record.id.0,
+                kind,
+                target,
+                record.text,
+                record.queued_at.unix_secs(),
+                USER
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 impl SendQueueStore for SqliteStore {
@@ -112,11 +132,11 @@ impl SendQueueStore for SqliteStore {
 
 #[cfg(test)]
 mod tests {
-    use deck_api::Timestamp;
+    use deck_api::{IdempotencyKey, Timestamp};
 
     use super::*;
     use crate::fake::MemoryStore;
-    use crate::{DeckStore, StoreLocation};
+    use crate::{DeckStore, IdempotentResponse, StoreLocation, StoreWrite};
 
     fn queued(id: &str, target: QueueTarget, text: &str, secs: i64) -> QueuedRecord {
         QueuedRecord {
@@ -205,6 +225,79 @@ mod tests {
         store
             .remove_queued_message(&QueuedMessageId("q4".into()))
             .unwrap();
+    }
+
+    fn with_key(rows: &[QueuedRecord], key: &str) -> StoreWrite {
+        StoreWrite {
+            queue: rows.to_vec(),
+            response: Some(IdempotentResponse {
+                key: IdempotencyKey(key.into()),
+                response: "ok".into(),
+            }),
+            ..StoreWrite::default()
+        }
+    }
+
+    /// 発言は、再送の鍵と一緒に足すか、どちらも残さない（#804）。
+    fn check_with_key(store: &mut dyn DeckStore) {
+        let at = Timestamp::from_unix_secs(10).unwrap();
+        let target = QueueTarget::Session(SessionId("s1".into()));
+        let (first, second) = (
+            queued("k1", target.clone(), "一つ目", 10),
+            queued("k2", target.clone(), "二つ目", 10),
+        );
+        let before = store.state().unwrap().rev;
+        let one = std::slice::from_ref(&first);
+        assert_eq!(store.write(at, with_key(one, "a")).unwrap(), before);
+        assert!(store.queue_rows(&target).unwrap()[0].user);
+        let kept = store.idempotent_response(&IdempotencyKey("a".into()));
+        assert_eq!(kept.unwrap().as_deref(), Some("ok"));
+
+        // もう記録した鍵では足さない。
+        let two = std::slice::from_ref(&second);
+        assert!(store.write(at, with_key(two, "a")).is_err());
+        // 途中の1行を足せなければ、前の行も鍵も残さない。
+        let both = [second.clone(), first.clone()];
+        assert!(store.write(at, with_key(&both, "b")).is_err());
+        let lost = store.idempotent_response(&IdempotencyKey("b".into()));
+        assert_eq!(lost.unwrap(), None);
+        assert_eq!(
+            store.queued_messages(&target).unwrap(),
+            std::slice::from_ref(&first)
+        );
+
+        store.write(at, with_key(two, "b")).unwrap();
+        assert_eq!(store.queued_messages(&target).unwrap(), [first, second]);
+    }
+
+    #[test]
+    fn memory_adds_a_message_with_its_key_or_not_at_all() {
+        check_with_key(&mut MemoryStore::default());
+    }
+
+    #[test]
+    fn sqlite_adds_a_message_with_its_key_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SqliteStore::open(StoreLocation {
+            database: dir.path().join("deck.sqlite3"),
+            backup_dir: dir.path().join("backups"),
+        })
+        .unwrap();
+        check_with_key(&mut store);
+
+        // 行を足したあとで鍵を書けなければ、足した行も残らない。
+        store
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER no_key BEFORE INSERT ON idempotency
+                 BEGIN SELECT RAISE(ABORT, 'no key'); END;",
+            )
+            .unwrap();
+        let target = QueueTarget::Session(SessionId("s2".into()));
+        let row = queued("k3", target.clone(), "残さない", 11);
+        let at = Timestamp::from_unix_secs(11).unwrap();
+        assert!(store.write(at, with_key(&[row], "c")).is_err());
+        assert!(store.queued_messages(&target).unwrap().is_empty());
     }
 
     #[test]
