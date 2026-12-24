@@ -25,6 +25,11 @@ struct Deck {
 impl Deck {
     /// `chrome` の設定を書いた Deck。
     fn new(chrome: &Path, max: usize) -> Self {
+        Self::with_files(chrome, max, json!({}))
+    }
+
+    /// 画面のファイルの形も決めた Deck。
+    fn with_files(chrome: &Path, max: usize, files: Value) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let service = Arc::new(plain_service(dir.path()));
         service
@@ -35,7 +40,7 @@ impl Deck {
             .unwrap();
         fs::write(
             dir.path().join(SCREEN_FILE),
-            json!({ "chrome": chrome, "max": max }).to_string(),
+            json!({ "chrome": chrome, "max": max, "files": files }).to_string(),
         )
         .unwrap();
         assert_eq!(
@@ -52,9 +57,34 @@ impl Deck {
 
     /// 本物の Chrome を使う試験用。
     fn with_chrome(max: usize) -> Self {
+        Self::with_chrome_and(max, json!({}))
+    }
+
+    fn with_chrome_and(max: usize, files: Value) -> Self {
         let chrome = std::env::var_os("DECK_SCREEN_CHROME")
             .expect("DECK_SCREEN_CHROME に Chrome の実行ファイルを渡す");
-        Self::new(Path::new(&chrome), max)
+        Self::with_files(Path::new(&chrome), max, files)
+    }
+
+    /// `session` を、企画 `p` の `track` につなぐ。
+    fn link(&self, track: &TrackId, session: &SessionId) {
+        let now = self.service.clock.now();
+        let mut inner = lock(&self.service.inner);
+        let binding = deck_api::WorkBinding {
+            target: deck_api::BindingTarget::Track(track.clone()),
+            session: session.clone(),
+        };
+        let stored = json!({
+            "id": track, "project": "p", "title": "題", "column": "in_progress",
+            "created_at": now, "updated_at": now,
+        });
+        let stored = serde_json::from_value(stored).unwrap();
+        for event in [
+            DeckEvent::TrackUpdated(stored),
+            DeckEvent::BindingAdded(binding),
+        ] {
+            self.service.record(&mut inner, now, event).unwrap();
+        }
     }
 
     /// 承認した `preview` のある worktree。
@@ -327,6 +357,33 @@ fn a_started_session_holds_its_own_tools() {
     assert!(error.contains("まだ画面を開いていない"), "{error}");
 }
 
+/// 紐づけられなかった起動の合言葉は残らない。
+#[test]
+fn a_session_that_could_not_be_bound_leaves_nothing() {
+    let deck = Deck::without_chrome();
+    let path = deck.worktree("a");
+    let spec = launch_spec(SessionRole::Work, path, StartFrom::New, None);
+    let mut runtime = FakeAgentRuntime::default();
+    let settings = Default::default();
+    // 起動は済むが、記録が出ない。
+    deck.service
+        .launch(&mut runtime, spec, Vec::new(), settings, None, None)
+        .unwrap_err();
+    assert_eq!(deck.launches(), 0);
+}
+
+/// プロセスが終わり、続きを頼めるように残した会話の合言葉は使えない。
+#[test]
+fn a_session_kept_for_later_has_no_tools() {
+    let deck = Deck::without_chrome();
+    let path = deck.worktree("a");
+    let (token, id) = deck.session(&path);
+    end(&deck.service, &id);
+    deck.service.keep_resumable(&[id]);
+    assert!(!deck.service.knows_screen(&token));
+    assert_eq!(deck.launches(), 0);
+}
+
 fn only_grant(deck: &Deck) -> (String, Option<SessionId>) {
     let state = lock(&deck.service.screens.shared.state);
     assert_eq!(state.grants.len(), 1);
@@ -384,6 +441,7 @@ fn a_forked_work_counts_as_just_started() {
         .unwrap();
     let starting = || {
         let host = deck.service.devices.service_host();
+        let now = deck.service.clock.now();
         deck.service.devices.capacity().starting(host, now)
     };
     assert_eq!(starting(), 0);
@@ -461,6 +519,7 @@ fn a_call_that_must_wait_says_why() {
 
     // 残りの時間が少なければ、起こし始めない。
     let caller = Caller {
+        session: SessionId("s".into()),
         worktree: path.clone(),
         bot: None,
     };
@@ -576,6 +635,35 @@ fn leftovers_of_a_gone_deck_are_removed_at_the_start() {
             .enable_screen(home.path(), "http://127.0.0.1:1")
             .is_err()
     );
+
+    // 設定を消して起こしたときも消す。
+    fs::write(&gone, "{}").unwrap();
+    fs::remove_file(home.path().join(SCREEN_FILE)).unwrap();
+    let service = plain_service(home.path());
+    assert_eq!(
+        service.enable_screen(home.path(), "http://127.0.0.1:1"),
+        Ok(false)
+    );
+    assert!(!gone.exists() && living.exists());
+}
+
+/// 返事をしない Chrome を確かめている途中でも、Deck はすぐ止まる。
+#[test]
+fn a_silent_chrome_does_not_hold_the_stop() {
+    let home = tempfile::tempdir().unwrap();
+    let deck = Deck::new(&crate::screen::tests::silent_chrome(home.path()), 1);
+    let path = deck.worktree("a");
+    let (token, _) = deck.session(&path);
+    thread::scope(|scope| {
+        let calling = scope.spawn(|| deck.open(&token));
+        assert!(wait_until(|| deck.browsers() == 1));
+        thread::sleep(Duration::from_millis(200));
+        let began = Instant::now();
+        deck.service.shutdown();
+        calling.join().unwrap().unwrap_err();
+        assert!(began.elapsed() < Duration::from_secs(8));
+    });
+    assert_eq!(deck.browsers(), 0);
 }
 
 /// `text` を書いた `index.html` を置く。
@@ -646,6 +734,102 @@ fn a_session_works_on_its_own_screen() {
         || !lock(&deck.service.screens.shared.state).watching
     ));
     deck.service.stop_previews();
+}
+
+/// 組み立ての様子と画面のファイルが、開いたときと同じ写真だけを残す。
+#[test]
+fn a_photo_must_show_the_screen_of_now() {
+    let at = |build: Option<(&str, &str)>, files: &str| Opened {
+        build: build.map(|(id, state)| {
+            serde_json::from_value(json!({"deck_build": 1, "id": id, "state": state})).unwrap()
+        }),
+        stamp: Ok(Stamp {
+            head: None,
+            files: Some(files.into()),
+        }),
+    };
+    let same = |before: Opened, now: Opened| same_screen(Some(&before), now).map(|_| ());
+    let ready = |id| Some((id, "ready"));
+    assert_eq!(same(at(None, "f"), at(None, "f")), Ok(()));
+    assert_eq!(same(at(ready("1"), "f"), at(ready("1"), "f")), Ok(()));
+    let refused = [
+        // 開く → 変える（組み立ての前・途中・済んだあと）。
+        (at(None, "f"), at(None, "g")),
+        (at(ready("1"), "f"), at(Some(("1", "stale")), "g")),
+        (at(ready("1"), "f"), at(Some(("1", "building")), "g")),
+        (at(ready("1"), "f"), at(ready("2"), "g")),
+        // 変えて戻した。
+        (at(ready("1"), "f"), at(ready("2"), "f")),
+        // 変える → 組み立ての前か途中に開く → 済む。
+        (at(Some(("1", "stale")), "g"), at(ready("2"), "g")),
+        (at(Some(("1", "building")), "g"), at(ready("2"), "g")),
+        (at(Some(("1", "building")), "g"), at(ready("1"), "g")),
+        // 失敗と、聞けなくなったとき。
+        (
+            at(Some(("1", "failed")), "g"),
+            at(Some(("1", "failed")), "g"),
+        ),
+        (at(ready("1"), "f"), at(Some(("1", "failed")), "f")),
+        (at(ready("1"), "f"), at(None, "f")),
+        (at(None, "f"), at(ready("1"), "f")),
+    ];
+    for (n, (before, now)) in refused.into_iter().enumerate() {
+        assert!(same(before, now).is_err(), "{n}");
+    }
+    let unread = Opened {
+        build: None,
+        stamp: Err("読めない".into()),
+    };
+    let error = same(unread, at(None, "f")).unwrap_err();
+    assert!(error.contains("読めない") && error.contains("開き直して"));
+    assert!(same_screen(None, at(None, "f")).is_err());
+}
+
+/// 写真を Track に残す。開いたあとに画面のファイルを変えたら、開き直すまで残さない。
+#[test]
+#[ignore = "Chrome が要る"]
+fn photos_are_kept_for_the_track() {
+    let deck = Deck::with_chrome_and(1, json!({ "p": ["index.html"] }));
+    let path = deck.worktree("a");
+    page(&path, "<p>一</p>");
+    let (token, id) = deck.session(&path);
+    let keep = || {
+        let kept = json!({ "keep": true });
+        deck.service
+            .screen_call(&token, "screen_photo", &kept)
+            .map(|reply| match reply {
+                ScreenReply::Photo { text, .. } => text,
+                ScreenReply::Text(text) => text,
+            })
+    };
+    deck.open(&token).unwrap();
+    let error = keep().unwrap_err();
+    assert!(error.contains("Track につながっていない"), "{error}");
+
+    let track = TrackId("t".into());
+    deck.link(&track, &id);
+    let kept = |end: &str| {
+        let photos = deck.dir.path().join(PHOTOS);
+        let files = fs::read_dir(photos::folder(&photos, &track));
+        let names = files.into_iter().flatten().flatten();
+        names
+            .filter(|file| file.file_name().to_string_lossy().ends_with(end))
+            .count()
+    };
+    let error = keep().unwrap_err();
+    assert!(error.contains("開き直して"), "{error}");
+    deck.open(&token).unwrap();
+    assert!(keep().unwrap().contains("Deck に残した"));
+    assert_eq!((kept("-pc.png"), kept("-pc.json")), (1, 1));
+
+    page(&path, "<p>二</p>");
+    let error = keep().unwrap_err();
+    assert!(error.contains("変わっている"), "{error}");
+    let phone = json!({ "path": "/", "width": "phone" });
+    deck.call(&token, "screen_open", phone).unwrap();
+    assert!(keep().unwrap().contains("Deck に残した"));
+    assert_eq!((kept("-phone.png"), kept("-pc.png")), (1, 1));
+    deck.service.shutdown();
 }
 
 /// いっぱいなら、途中でないものを閉じて空ける。途中のものは閉じない。

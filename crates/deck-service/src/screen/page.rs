@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use serde_json::{Value, json};
 
-use super::browser::{Browser, CALL_WAIT, Order};
+use super::browser::{Browser, CALL_WAIT, Nest, Order};
 use super::exit::{Denied, told};
 use super::list::{LINE_MAX, Line, NAME_MAX, READ_MAX, Tree, lines};
 use super::text::{clip, cut, hide_words, tidy};
@@ -307,7 +307,7 @@ fn console_text(args: &[Value]) -> String {
 
 impl Page {
     /// ブラウザを起こし、タブを1つ用意する。`proxy` は出口、`port` は dev server。
-    pub fn new(chrome: &Path, dirs: &Path, proxy: u16, port: u16) -> Result<Self, String> {
+    pub fn new(chrome: &Path, nest: &Nest, proxy: u16, port: u16) -> Result<Self, String> {
         let heard = Arc::new(Mutex::new(Heard {
             target: String::new(),
             errors: VecDeque::new(),
@@ -319,12 +319,12 @@ impl Page {
         let mark = crate::new_trace_secret().map_err(|error| format!("乱数を作れない: {error}"))?;
         let mark = mark.iter().take(8).map(|b| format!("{b:02x}")).collect();
         let hearing = Arc::clone(&heard);
-        let browser = Arc::new(Browser::launch(
+        let browser = Browser::launch(
             chrome,
-            dirs,
+            nest,
             proxy,
             Box::new(move |event| lock(&hearing).hear(event)),
-        )?);
+        )?;
         let made = browser.call(None, "Target.createTarget", json!({"url": "about:blank"}))?;
         let target = made["targetId"].as_str().unwrap_or("").to_owned();
         lock(&heard).target.clone_from(&target);

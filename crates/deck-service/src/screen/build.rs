@@ -17,6 +17,9 @@ const ASK_WAIT: Duration = Duration::from_secs(2);
 pub struct Build {
     /// 約束の版。今は 1 だけ。
     deck_build: u32,
+    /// いま配っている画面の組み立ての名前。
+    #[serde(default)]
+    pub id: String,
     pub state: BuildState,
 }
 

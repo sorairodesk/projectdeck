@@ -21,6 +21,7 @@ pub mod page;
 mod probe;
 mod text;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -28,6 +29,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 
+use browser::Nest;
 use exit::Exit;
 use page::{Page, Stopper};
 
@@ -41,6 +43,10 @@ pub struct Settings {
     /// 同時に動かすブラウザの数の上限。
     #[serde(default = "default_max")]
     pub max: usize,
+    /// 企画の ID から、画面のファイルの形（リポジトリの一番上からの道のり。`*` と `**` が使える）。残した写真が
+    /// 今の画面のものかを見分ける。書いていない企画の写真も残せるが、見分けられない。
+    #[serde(default)]
+    pub files: BTreeMap<String, Vec<String>>,
 }
 
 fn default_max() -> usize {
@@ -69,8 +75,26 @@ impl Settings {
                 file.display()
             ));
         }
+        for pattern in settings.files.values().flatten() {
+            check_pattern(pattern).map_err(|why| format!("{}: {why}", file.display()))?;
+        }
         Ok(Some(settings))
     }
+}
+
+/// `files` に書ける形か。
+fn check_pattern(pattern: &str) -> Result<(), String> {
+    let odd = pattern.starts_with(':')
+        || pattern.contains(['\0', '\\'])
+        || pattern
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."));
+    if odd {
+        return Err(format!(
+            "files の「{pattern}」は、リポジトリの一番上からの道のりの形（例: web/src/**）にする"
+        ));
+    }
+    Ok(())
 }
 
 /// 1つの作業のためのブラウザと出口。手放すと、ブラウザを止めて使い捨てのフォルダを消す。
@@ -81,17 +105,17 @@ pub struct Screen {
 }
 
 impl Screen {
-    /// `port` の dev server だけを開けるブラウザを起こす。使い捨てのフォルダは `dirs` の下に作る。
+    /// `port` の dev server だけを開けるブラウザを起こす。使い捨てのフォルダは `nest` に作る。
     /// `running` は、その dev server が今も動いているか（要求のたびに聞く）。
     pub fn start(
         chrome: &Path,
-        dirs: &Path,
+        nest: &Nest,
         port: u16,
         running: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let exit = Exit::start(port, running)
             .map_err(|error| format!("ブラウザの出口を作れない: {error}"))?;
-        let page = Page::new(chrome, dirs, exit.port(), port)?;
+        let page = Page::new(chrome, nest, exit.port(), port)?;
         Ok(Self { page, exit })
     }
 
@@ -131,8 +155,8 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 
 impl Checked {
     /// 使ってよければ `Ok`。前に確かめた実行ファイルなら、そのときの答えを返す。
-    pub fn check(&self, chrome: &Path, dirs: &Path) -> Result<(), String> {
-        self.check_with(chrome, || probe::run(chrome, dirs))
+    pub fn check(&self, chrome: &Path, nest: &Nest) -> Result<(), String> {
+        self.check_with(chrome, || probe::run(chrome, nest))
     }
 
     fn check_with(
@@ -170,4 +194,4 @@ impl Checked {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
