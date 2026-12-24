@@ -665,7 +665,8 @@ async function askRefetch(page) {
 }
 
 /// 動きのマップと進捗（#1462）：開いている間に取り直しても、マップの焦点が同じ項目に残るか。進捗で、題を隠した
-/// 報告の上に別の行が入ったら、題が出るか。
+/// 報告の上に別の行が入ったら、題が出るか。看板の「main に入れる」の帯で、画面の外で頼んだ材料集めの失敗が、
+/// 開いたときと開いている間に出るか。
 async function refetched({ fresh }, base, gaps) {
   const context = await fresh();
   await hookStream(context);
@@ -729,6 +730,32 @@ async function refetched({ fresh }, base, gaps) {
   const came = await until(8_000, async () => (await page.$$('[data-ui="history-post"]')).length === 4);
   say("間に別の行が入ると、隠した題が出る", came && (await titled("report-1")) !== null);
   say("文字だけの報告でも、外した題が戻る", (await texts()).join("／") === "「thread-c」続き／「thread-c」はじめ", (await texts()).join("／"));
+
+  let run;
+  await context.route("**/v2/release-candidates?**", (route) =>
+    route.fulfill({ json: { project: BOARD_PROJECT, repos: [{ repo: { owner: "example", name: BOARD_PROJECT }, head: "develop", run }] } }),
+  );
+  const fails = (error) => (run = { started_at: at(1), finished_at: at(2), error });
+  await page.evaluate((project) => (location.hash = `#/projects/${project}`), BOARD_PROJECT);
+  const band = '[data-ui="releases"]';
+  await page.waitForSelector(band);
+  const shows = (text, ms) => until(ms, async () => (await page.innerText(band)).includes(text));
+  fails("1回目の理由");
+  await page.click(`${band} .queue-band-head`);
+  say("帯を開くと、集められなかった理由が出る", await shows("1回目の理由", 8_000));
+  fails("2回目の理由");
+  say("帯を開いたままでも、新しい理由に替わる", await shows("2回目の理由", 30_000));
+  // 20秒の待ちの途中で集め始めても、集めている間の短い間隔で取り直す。
+  await context.route("**/v2/release-candidates", async (route) => {
+    run = { started_at: at(3) };
+    await route.fulfill({ json: { project: BOARD_PROJECT, repos: [{ repo: { owner: "example", name: BOARD_PROJECT }, head: "develop", run }] } });
+  });
+  await page.click(`${band} button:has-text("材料を作る")`);
+  const started = await shows("集めています", 8_000);
+  // 集め始めた直後の取り直しが済むのを待つ。
+  await page.waitForTimeout(1_000);
+  fails("3回目の理由");
+  say("開いたまま集め始めると、終わったことがすぐ出る", started && (await shows("3回目の理由", 8_000)));
   if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
   await context.close();
   return flow;

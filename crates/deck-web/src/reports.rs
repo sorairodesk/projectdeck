@@ -308,17 +308,24 @@ mod tests {
         assert_eq!(shown[0].key, fresh[1].key);
         assert_ne!(fresh[0].key, fresh[1].key);
         // 間に別の行があとから入ると、同じ行のまま、題を隠さなくなる。
-        let line = HistoryItem {
-            at: shown[0].item.at,
-            content: HistoryContent::Line(
-                serde_json::from_value(
-                    serde_json::json!({ "kind": "column", "text": "#1 を動かした" }),
-                )
-                .unwrap(),
-            ),
-        };
-        let between = rows(&page(vec![post(2, "p2"), line, post(1, "p1")], None));
+        let between = rows(&page(
+            vec![post(2, "p2"), line(1, "a"), post(1, "p1")],
+            None,
+        ));
         assert!(!between[2].repeated);
+        assert_eq!(between[2].key, fresh[1].key);
+        // 文字だけの報告も同じ。
+        let said = |secs: i64| {
+            let mut item = line(secs, "「段0」まとめた");
+            if let HistoryContent::Line(line) = &mut item.content {
+                line.kind = HistoryLineKind::Post;
+                line.thread = Some(ThreadId("t1".into()));
+            }
+            item
+        };
+        let fresh = rows(&page(vec![said(3), said(1)], None));
+        let between = rows(&page(vec![said(3), line(2, "a"), said(1)], None));
+        assert!(fresh[1].repeated && !between[2].repeated);
         assert_eq!(between[2].key, fresh[1].key);
     }
 
