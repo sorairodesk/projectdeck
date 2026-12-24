@@ -1813,3 +1813,43 @@ async fn starting_from_the_screen_replaces_a_held_continuation() {
     assert!(h.asked(&id).is_empty(), "{:?}", h.asked(&id));
     assert_eq!(h.shown(&id).await.paused_for_update, None);
 }
+
+/// 利用者が終わらせた会話は、プロセスが消えないまま版を切り替えても、次の版が続きを頼まない。終わらせていない
+/// 会話は、今までどおり再開できる形で残る。
+#[tokio::test]
+async fn a_closed_chat_whose_process_remains_is_not_continued_by_the_next_version() {
+    for closed in [true, false] {
+        let limits = PoolLimits {
+            max_live_processes: Some(2),
+            idle_stop_secs: None,
+        };
+        let h = harness_with_limits(
+            MemoryStore::default(),
+            None,
+            true,
+            Some(limits),
+            Devices::none(),
+            GhAccounts::default(),
+            DefaultModels::default(),
+        );
+        h.service.poll_works().unwrap();
+        let id = h.working("w").await;
+        h.runtime.0.lock().unwrap().stuck = vec![id.clone()];
+        h.drain();
+        if closed {
+            // 閉じている間に、切り替えの準備の一時停止で止まる。
+            h.runtime.0.lock().unwrap().stops_on_close = vec![stop(&id)];
+            let path = format!("/v2/sessions/{id}/close");
+            let closing = h.post(&path, &serde_json::json!({})).await;
+            error(closing, ApiErrorKind::Conflict).await;
+        }
+        h.service.shutdown();
+        let sessions = h.state().await.sessions;
+        let left = sessions.iter().find(|s| s.id == id).unwrap().state;
+        let expected = match closed {
+            true => SessionState::Done,
+            false => SessionState::Unknown,
+        };
+        assert_eq!(left, expected);
+    }
+}

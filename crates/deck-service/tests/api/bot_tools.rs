@@ -318,7 +318,8 @@ pub(crate) fn closed_by_owner(h: &Harness) -> String {
     close.evidence_ref = Some("GitHub の画面で見た".into());
     let closed = try_bot_command(&h.service, close).unwrap().status;
     assert!(closed.unresolved.is_empty(), "{closed:?}");
-    shown.unresolved[0].detail.clone()
+    let closing = shown.unresolved[0].closing.as_ref().unwrap();
+    closing.seen.as_ref().unwrap().text.clone()
 }
 
 /// 道具の書き込みが届かないまま分からなくなっても、利用者が確かめて閉じれば停止済みになり、そのあとは頼み直せる。

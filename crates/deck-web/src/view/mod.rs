@@ -85,6 +85,7 @@ mod small;
 mod snooze;
 mod start_thread;
 mod steps;
+mod terminal;
 mod theme;
 mod thread_chat;
 mod thread_handoff;

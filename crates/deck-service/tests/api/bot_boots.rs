@@ -727,6 +727,68 @@ async fn the_owner_clears_a_remote_run_after_the_conversation_was_started_again(
     }
 }
 
+/// 起動し直したあとの、別の端末の実行。PC を再起動しても解けないので、そうは言わず、確かめる会話を全部出す。
+#[tokio::test]
+async fn the_remote_runs_of_an_earlier_boot_are_named_whatever_was_left_here() {
+    let explain = |h: &Harness| {
+        h.service.bot_drive().unwrap();
+        let shown = h.service.bot_status().unwrap().unresolved;
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].outside, ["far", "far2"]);
+        let text = shown[0].explain();
+        assert!(text.contains("（会話 far、far2）"), "{text}");
+        assert!(!text.contains("PC を再起動"), "{text}");
+        assert!(text.contains("停止を取り消し"), "{text}");
+        shown[0].item_id.clone().unwrap()
+    };
+    let release = |h: &Harness, item: &str| {
+        cancel_bot_pause(h);
+        let confirm = h.service.bot_status().unwrap().confirm_release(item);
+        let lines = confirm.unwrap().parts[0].lines.join("\n");
+        assert!(lines.contains("（会話 far、far2）"), "{lines}");
+        resolve_bot_holds(h).unwrap();
+        pause_bot(h);
+        assert_eq!(left(h), []);
+    };
+
+    // 前の cgroup に残っていたものが、あとから消える。
+    let place = Place::new();
+    {
+        let (_h, port) = place.start(&host("b1", ExecMode::Ready, "/a.service", 10));
+        run_outside(&port, "far", StartedBy::Bot);
+        run_outside(&port, "far2", StartedBy::Bot);
+    }
+    let now = host("b1", ExecMode::Ready, "/a.service", 20);
+    let tree = root("/a.service", 10);
+    now.show(ProcessState::Ended, &tree, TreeState::Populated);
+    let (h, _port) = place.start(&now);
+    pause_bot(&h);
+    assert_eq!(left(&h), [alive(1)]);
+    explain(&h);
+    now.show(ProcessState::Ended, &tree, TreeState::Gone);
+    let item = explain(&h);
+    assert_eq!(left(&h), [unverified(1)]);
+    release(&h, &item);
+
+    // cgroup を使わない PC で、残りを区別できない。PC を再起動すると、別の端末の分だけになる。
+    let place = Place::new();
+    {
+        let (_h, port) = place.start(&host("b1", ExecMode::Off, "/a.service", 10));
+        run_outside(&port, "far", StartedBy::Bot);
+        run_outside(&port, "far2", StartedBy::Bot);
+    }
+    {
+        let now = host("b1", ExecMode::Off, "/a.service", 20);
+        now.show(ProcessState::Ended, "/a.service", TreeState::Populated);
+        let (h, _port) = place.start(&now);
+        pause_bot(&h);
+        explain(&h);
+    }
+    let (h, _port) = place.start(&host("b2", ExecMode::Off, "/a.service", 30));
+    let item = explain(&h);
+    release(&h, &item);
+}
+
 /// 手元の ssh がまだ動いている世代があれば、所有者の確認でも解除しない。
 #[tokio::test]
 async fn a_remote_run_is_not_cleared_while_its_ssh_is_running() {
@@ -737,6 +799,10 @@ async fn a_remote_run_is_not_cleared_while_its_ssh_is_running() {
     pause_bot(&h);
     assert_eq!(left(&h), [far()]);
     cancel_bot_pause(&h);
+    // 別の端末の作業だと分かり、Deck が確かめるとは言わない。
+    let hold = &h.service.bot_status().unwrap().unresolved[0];
+    assert_eq!(hold.outside, ["far"]);
+    assert!(hold.explain().contains("別の端末"), "{}", hold.explain());
     let refused = resolve_bot_holds(&h).unwrap_err();
     assert!(
         refused.message.contains("手元の ssh"),

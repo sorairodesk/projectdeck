@@ -1,9 +1,12 @@
 //! 外からは起こしにくいもの：時間が来たとき、ファイルを直に書き換えたとき、チェックポイントを戻している間、
 //! サービスを止めるとき。要求から始まるものは `tests/api/terminals.rs`。
 
+use futures_util::FutureExt;
+
 use super::super::checkpoints::tests::{service, work_session};
 use super::*;
 use crate::terminal::lifecycle::{DETACHED_IDLE, IDLE, NOTICE};
+use crate::terminal::pty::Next as Output;
 
 const LONG: Duration = Duration::from_secs(20);
 
@@ -165,6 +168,51 @@ async fn the_switch_is_read_again_every_time() {
     let list = deck.service.terminal_list(Actor::Person);
     assert!(!list.available);
     assert!(list.reason.unwrap().contains("形が違う"));
+}
+
+/// 出力に `shown` が出るまで待つ。
+async fn until(open: &Open, view: &mut View, shown: &str) {
+    let mut seen = String::new();
+    while !seen.contains(shown) {
+        let next = tokio::time::timeout(LONG, view.next()).await;
+        match next.unwrap_or_else(|_| panic!("{shown} が出ない: {seen}")) {
+            Output::Output { start, bytes } => {
+                view.ack(start + bytes.len() as u64);
+                seen.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            other => panic!("{shown} の前に終わった: {other:?}、{}", open.about.id),
+        }
+    }
+}
+
+/// 描き直しの途中で切れても、窓の大きさは元に戻る。取られた画面は、描き直させない。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_redraw_does_not_leave_the_window_smaller() {
+    let deck = Deck::new();
+    let open = deck.open(&person());
+    let (_, _, first) = open.attach(person(), None, None).unwrap();
+    // 1つ小さくして待ち始めた所で捨てる。
+    assert!(first.redraw().now_or_never().is_none());
+    let (_, mut view, second) = open.attach(person(), None, None).unwrap();
+    second
+        .type_in(b"unset HISTFILE; trap 'echo wi''nch' WINCH; echo \"size=$(stty size)\"\n")
+        .await
+        .unwrap();
+    until(&open, &mut view, "size=24 80").await;
+    first.redraw().await;
+    second.type_in(b"echo qui''et\n").await.unwrap();
+    let mut seen = String::new();
+    while !seen.contains("quiet") {
+        let next = tokio::time::timeout(LONG, view.next()).await.unwrap();
+        let Output::Output { bytes, .. } = next else {
+            panic!("終わった")
+        };
+        seen.push_str(&String::from_utf8_lossy(&bytes));
+    }
+    assert!(!seen.contains("winch"), "{seen}");
+    second.redraw().await;
+    second.type_in(b"\n").await.unwrap();
+    until(&open, &mut view, "winch").await;
 }
 
 /// 取られた画面からは、つながりが残っていても、打つことも大きさを変えることもできない。

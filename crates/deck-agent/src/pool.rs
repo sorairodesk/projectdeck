@@ -1291,6 +1291,22 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         taken
     }
 
+    fn finish_closing(&mut self) {
+        // 最後のターンの終わりなどを先に取り込む。
+        self.sync();
+        for id in self.stopping() {
+            let Some(tracked) = self.sessions.get_mut(&id) else {
+                continue;
+            };
+            if let Slot::Stopping { then, .. } = &mut tracked.slot
+                && *then == After::Closed
+            {
+                *then = After::Forget;
+                self.announce(&id, SessionState::Done);
+            }
+        }
+    }
+
     /// 無操作のプロセスを止め、順番待ちを起こすのも、ここで行う。
     fn drain_events(&mut self) -> Vec<DeckEvent> {
         self.sync();

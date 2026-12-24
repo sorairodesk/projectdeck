@@ -1316,6 +1316,22 @@ async fn work_session_checkpoints_keep_list_and_restore_files() {
     assert!(repo.join("later.rs").exists());
     sibling.state = SessionState::Idle;
     h.emit(vec![DeckEvent::SessionUpdated(sibling)]);
+    // 止めたプロセスが消えていないか、起こす順番を待つ発言があるときも戻さない。
+    h.runtime.0.lock().unwrap().stuck = vec![id.clone()];
+    error(
+        h.post(&restore_path, &restore("r-1c", true)).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    h.runtime.0.lock().unwrap().stuck.clear();
+    h.runtime.0.lock().unwrap().fake.unstarted = vec![id.clone()];
+    error(
+        h.post(&restore_path, &restore("r-1d", true)).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    h.runtime.0.lock().unwrap().fake.unstarted.clear();
+    assert!(repo.join("later.rs").exists());
     // 無い番号、番号でないもの。
     error(
         h.post(

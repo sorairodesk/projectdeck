@@ -65,8 +65,20 @@ jobs:
           done
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/shots.mjs target/a11y-web http://127.0.0.1:18767 target/screenshots
+      # ターミナル（#170）は、本物のシェルを開く別の見本のサーバーで撮る（terminal.mjs の試験の途中の写真）。
+      - name: ターミナルの画面を撮る
+        run: |
+          target/debug/examples/dev_server --terminal target/a11y-web 127.0.0.1:18772 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -s -o /dev/null http://127.0.0.1:18772/v2/state && break
+            sleep 1
+          done
+          SHOTS=target/screenshots CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/terminal.mjs http://127.0.0.1:18772 chromium
       - name: 画像を記録に書き出す
-        if: ${{ inputs.print }}
+        if: ${{ !cancelled() && inputs.print }}
         run: |
           for file in target/screenshots/*.png; do
             echo "::group::$(basename "$file")"
@@ -77,6 +89,7 @@ jobs:
             echo "::endgroup::"
           done
       - name: 画像を保存
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: screenshots

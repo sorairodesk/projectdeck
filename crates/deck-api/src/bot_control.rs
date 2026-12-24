@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::Timestamp;
+use crate::{SessionId, Timestamp};
 
 /// 停止の4状態。`Pausing` は新規を遮断して排出している途中で、外部作業はまだ始められない。
 #[typeshare]
@@ -191,6 +191,42 @@ pub struct BotUnresolvedView {
     /// いなくても妨げない）。付いていなければ、妨げるとみなす。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks_pause: Option<bool>,
+    /// 実行の項目で、その会話。会話の一覧にあるものだけ。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<SessionId>,
+    /// 別の端末（ssh）で動かして残っている実行（会話の ID）。接続先で終わったかを、Deck からは確かめられない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outside: Vec<String>,
+    /// 結果の分からない書き込みで、所有者が確かめて閉じられる（`resolve_handoff`）もの。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing: Option<BotClosingView>,
+}
+
+/// 結果の分からない書き込みを、所有者が確かめて閉じるときに見せるもの。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotClosingView {
+    /// `resolve_handoff` の `operation_id`。
+    pub operation_id: String,
+    /// 閉じたあとに、前の送信が遅れて届いたら起きること。
+    pub risk: String,
+    /// これより前は閉じられない（送った直後の「まだない」を見て閉じないように待つ）。
+    pub not_before: Timestamp,
+    /// 最後に見た、GitHub の今の状態。まだ見ていなければ付かない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<BotSeenView>,
+}
+
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotSeenView {
+    pub at: Timestamp,
+    /// 見た状態。読めなかったときは、そのわけ。
+    pub text: String,
+    /// 読めなかった。
+    pub failed: bool,
+    /// これより後は、見直さないと閉じられない。
+    pub until: Timestamp,
 }
 
 /// 有効な個別排他。

@@ -43,6 +43,9 @@ const WHAT: &str = "チェックポイントを使える";
 
 /// 戻している worktree のセッションに、ターンを始めさせないときの文。
 const RESTORING: &str = "この worktree のファイルをチェックポイントへ戻している途中なので、今は始められない。戻し終わってからもう一度送る";
+/// 止めたプロセスが消えていないときの断り。
+const STILL_STOPPING: &str =
+    "この worktree を使っていたプロセスがまだ消えていないので戻せない。少し待ってからもう一度戻す";
 
 /// ファイルを戻している worktree の印（[`Service::restoring`]）。戻し終わったら（失敗しても）外し、
 /// 待たせた発言を渡し直させる。
@@ -225,6 +228,9 @@ impl Service {
         self.pump_locked(runtime.as_mut());
         self.owned_session(id)?;
         let live = runtime.live_sessions();
+        // 止めている途中の会話は `Idle` に見えるが、プロセスがまだ書けるし、消えたら待っている発言で起き直す。
+        let unreaped = runtime.unreaped();
+        let unstarted = runtime.unstarted_sessions();
         let sessions = lock(&self.inner).store.state()?.sessions;
         for session in sessions.iter().filter(|session| {
             &session.id == id || session.cwd.as_deref().is_some_and(|cwd| uses_dir(cwd, dir))
@@ -242,7 +248,12 @@ impl Service {
                     "作業中は戻せない。ターンが終わるのを待つか、止めてから戻す".to_string()
                 }));
             }
-            if self.has_queued(&deck_store::QueueTarget::Session(session.id.clone()))? {
+            if unreaped.contains(&session.id) {
+                return Err(conflict(STILL_STOPPING).with_hint(ApiErrorHint::RetryLater));
+            }
+            if unstarted.contains(&session.id)
+                || self.has_queued(&deck_store::QueueTarget::Session(session.id.clone()))?
+            {
                 return Err(conflict(if other {
                     format!(
                         "同じ worktree を使う別のセッション（{}）に送る順番を待っている発言があるので戻せない。送り終わるか取りやめてから戻す",

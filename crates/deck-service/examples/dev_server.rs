@@ -3,7 +3,10 @@
 //! ファイルは起動ごとに作る新しい一時フォルダ（`project-deck-dev-*`）の下にだけ置く。Ctrl+C などの
 //! シグナルで止めると後片付けが走らないので、このフォルダは残る（OS の一時フォルダの掃除に任せる）。
 //!
-//! 使い方: `cargo run -p deck-service --example dev_server [-- [--sample] [--token トークン] [待ち受けるアドレス]]`
+//! 使い方: `cargo run -p deck-service --example dev_server [-- [--sample | --terminal 出力先] [--token トークン] [待ち受けるアドレス]]`
+//!
+//! `--terminal <deck-web の出力先>` は `--sample` に、作業場所で開くターミナル（#170）を足す。このときだけは、
+//! 開くと本物のシェルが一時フォルダの中で動く。画面（`/web/`）も自分で配る（`support/terminal.rs`）。
 //!
 //! `--sample` を付けると、作りものの企画と作業（`support/sample.rs`）を返す。README のスクリーンショットと、
 //! 画面の確かめに使う。付けなければ、空の見本の企画が1つだけ。
@@ -27,18 +30,27 @@ use deck_store::{DeckStore, IconStore, IdeaStore};
 
 #[path = "support/sample.rs"]
 mod sample;
+#[path = "support/terminal.rs"]
+mod terminal;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bind = DEV_BIND;
     let mut with_sample = false;
     let mut token = None;
+    let mut web = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--sample" {
             with_sample = true;
         } else if arg == "--token" {
             token = Some(args.next().ok_or("--token のあとにトークンが要る")?);
+        } else if arg == "--terminal" {
+            with_sample = true;
+            web = Some(
+                args.next()
+                    .ok_or("--terminal には deck-web の出力先が要る")?,
+            );
         } else {
             bind = arg.parse()?;
         }
@@ -58,6 +70,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (projects, works) = sample::sample(now);
         agent_source.sessions = sample::sessions(now)?;
         store.commit(now, sample::seed_events(now)?)?;
+        if web.is_some() {
+            store.commit(now, terminal::own(&mut agent_source.sessions, root.path())?)?;
+        }
         FakeWorkSource {
             projects,
             works,
@@ -105,6 +120,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         gh_accounts: Default::default(),
         host: Arc::new(deck_service::UnwiredHostObserver),
     })?);
+    // ターミナルは、トークンのある Deck でしか開けない。
+    let token = token.or(web.is_some().then(|| terminal::TOKEN.into()));
     if let Some(token) = token {
         service.enable_api_token(deck_service::ApiToken::new(&token)?)?;
     }
@@ -138,7 +155,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     spawn_background(service.clone(), Intervals::default());
     let listener = tokio::net::TcpListener::bind(bind).await?;
     println!("http://{bind}/v2/state");
-    serve(service, listener).await?;
+    match web {
+        Some(web) => terminal::serve(service, listener, root.path(), web.as_ref()).await?,
+        None => serve(service, listener).await?,
+    }
     drop(root);
     Ok(())
 }
