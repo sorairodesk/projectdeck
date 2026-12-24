@@ -26,6 +26,7 @@
 //! 記録は `<data_dir>/limit-stops.json`、全体の入・切は `<data_dir>/limit-resume.json` に置く。どちらも、知らない
 //! 前の版に戻すと、続けないだけになる。
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
@@ -40,7 +41,9 @@ use serde_json::{Value, json};
 use super::attention_stale::may_continue;
 use super::claude_account::limits::LimitPhase;
 use super::dot_workers::{Milestone, ended_prs, finished_since, tracks_of};
+use super::merge_queue::notices::PR_NOTICE;
 use super::revive::previous_process_running;
+use super::screen::ASK_FOR_PHOTOS;
 use super::send_queue::session_busy;
 use super::start_queue::{StartQueue, work_sessions};
 use super::{Service, agent_error, is_ended, limit_move, lock, merge_queue, not_found};
@@ -69,6 +72,17 @@ pub(crate) const LIMIT_RESUME_TEXT: &str = "［Deck からの自動の知らせ�
 pub(crate) const LIMIT_RESUME_DOT_TEXT: &str = "［Deck からの自動の知らせ］Claude の利用枠が切れて、前のターンが途中で\
 止まっていました。枠が戻る時刻を過ぎたので、deck_state で今の様子を見直してから、途中だったことの続きを進めてください。\
 済んでいることは、やり直さないでください。";
+
+/// 待つ間に渡る Deck の知らせに添える文（作業）。
+const LIMIT_NOTE: &str = "（この会話は、Claude の利用枠が切れて、前のターンが途中で止まっていました。利用者が止めたのではありません。\
+上の知らせのことだけで終わらせず、途中までの作業を確かめて、続きも進めてください。）";
+/// 待つ間に写真の頼みが渡るときの文。頼みの中の「コードは直さないで」を、途中だった作業にも当てはめないようにする。
+const LIMIT_PHOTO_NOTE: &str = "（この会話は、Claude の利用枠が切れて、前のターンが途中で止まっていました。利用者が止めたのでは\
+ありません。写真のことだけで終わらせず、途中までの作業を確かめて、続きも進めてください。「コードは直さないで」は写真のための\
+断りで、途中だった作業には当たりません。）";
+/// 待つ間に渡る Deck の知らせに添える文（bot）。
+const LIMIT_DOT_NOTE: &str = "（この会話は、Claude の利用枠が切れて、前のターンが途中で止まっていました。上の知らせを見たあと、\
+deck_state で今の様子を見直して、途中だったことの続きも進めてください。済んでいることは、やり直さないでください。）";
 
 const WHY_EXPIRED: &str = "止まってから24時間を過ぎたので、自動では続けません";
 const WHY_TOO_FAR: &str = "枠が戻るのが、止まってから24時間より先になるので、自動では続けません";
@@ -518,6 +532,50 @@ impl Service {
                 .is_some_and(|stop| stop.asked.is_none())
     }
 
+    /// 枠が戻るのを待つ会話に Deck の知らせ `text` を渡すとき、途中だった作業の続きも頼む文を添える。知らせが先に渡ると、
+    /// だれかが先に進めたとみなして、続きを頼まないため（#1706）。作業には、PR の知らせと写真の頼みにだけ添える（止まるよう
+    /// 頼む知らせもあるため）。続きを頼まない会話にも添えない。`dot` は、bot 自身の会話か。
+    pub(crate) fn with_limit_note<'a>(
+        &self,
+        session: &SessionId,
+        dot: bool,
+        text: &'a str,
+    ) -> Cow<'a, str> {
+        let note = match text {
+            _ if dot => LIMIT_DOT_NOTE,
+            ASK_FOR_PHOTOS => LIMIT_PHOTO_NOTE,
+            _ if text.starts_with(PR_NOTICE) => LIMIT_NOTE,
+            _ => return Cow::Borrowed(text),
+        };
+        let goes_on = self.limit_waits(session)
+            && lock(&self.limit_resumes).enabled
+            && (dot || self.limited_work_wanted(session));
+        match goes_on {
+            true => Cow::Owned(format!("{text}\n\n{note}")),
+            false => Cow::Borrowed(text),
+        }
+    }
+
+    /// 枠切れで止まった作業の会話に、続きを頼む気があるか（採用した Track で、続きを別の形で頼まないもの）。`inner` を
+    /// 持たずに呼ぶ。
+    fn limited_work_wanted(&self, session: &SessionId) -> bool {
+        let Ok(state) = lock(&self.inner).store.state() else {
+            return false;
+        };
+        open_tracks(&state, session).is_some_and(|tracks| {
+            adopted(&tracks) && !self.limited_elsewhere(&state, &tracks, session)
+        })
+    }
+
+    /// 続きを、この会話には頼まないか：順が来れば自動の開始が送るか、同じ Track のほかの会話が動いているか、失敗が続いて
+    /// 止めている。
+    fn limited_elsewhere(&self, state: &StoredState, tracks: &[&Track], id: &SessionId) -> bool {
+        // 順が来れば、自動の開始がこの会話へ送る（`track_order.rs`）。
+        let auto = |t: &&Track| t.auto_start.as_ref().is_some_and(|a| a.started.is_none());
+        let elsewhere = |t: &&Track| limit_move::busy_elsewhere(state, t, id);
+        tracks.iter().any(auto) || tracks.iter().any(elsewhere) || self.session_stopped(id)
+    }
+
     /// 枠が戻ったので続きを頼み、返事を待っている会話か。
     pub(super) fn limit_asked(&self, session: &SessionId) -> bool {
         let resumes = lock(&self.limit_resumes);
@@ -762,10 +820,7 @@ impl Service {
         tracks: &[&Track],
     ) -> Result<bool, ApiError> {
         let id = &session.id;
-        // 順が来れば、自動の開始がこの会話へ送る（`track_order.rs`）。
-        let auto = |t: &&Track| t.auto_start.as_ref().is_some_and(|a| a.started.is_none());
-        let elsewhere = |t: &&Track| limit_move::busy_elsewhere(state, t, id);
-        if tracks.iter().any(auto) || tracks.iter().any(elsewhere) || self.session_stopped(id) {
+        if self.limited_elsewhere(state, tracks, id) {
             return Ok(false);
         }
         // 版の切り替えの続きを、もう頼んであるか、止まったことを見る回がまだ来ていない。

@@ -6450,7 +6450,7 @@ async fn a_pr_of_a_stopped_track_without_a_writer_waits_for_the_user() {
 }
 
 /// 差し戻したレビュー。
-fn declined_review(head: &str, started: i64) -> DeckEvent {
+pub(crate) fn declined_review(head: &str, started: i64) -> DeckEvent {
     DeckEvent::PrReviewUpdated(PrReview {
         id: PrReviewId(format!("review-{head}")),
         project: ProjectId("p".into()),

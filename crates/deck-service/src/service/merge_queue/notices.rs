@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex};
 
 use deck_agent::escape_data;
 use deck_api::*;
-use deck_store::{QueueTarget, StoredState};
+use deck_store::{NewBotMessage, QueueTarget, StoredState};
 use serde::{Deserialize, Serialize};
 
 use super::super::bot_control::gate::BotTarget;
@@ -312,6 +312,11 @@ pub(super) fn declined_reviews(state: &StoredState) -> Vec<(String, &PrReview)> 
         .collect()
 }
 
+/// マージキューで止まった節目の鍵。
+fn queue_failed_key(entry: &MergeQueueEntry) -> String {
+    format!("queue-failed:{}:{}", entry.id.0, entry.head_sha)
+}
+
 /// 今の状態にある節目を、まだ知らせたかを問わずに全部挙げる。
 pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
     let mut notices = Vec::new();
@@ -352,7 +357,7 @@ pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
         let reason = entry.message.as_deref().unwrap_or("（理由の記録なし）");
         let base = &entry.base;
         notices.push(PrNotice {
-            key: format!("queue-failed:{}:{}", entry.id.0, entry.head_sha),
+            key: queue_failed_key(entry),
             project: entry.project.clone(),
             target: NoticeTarget::Pr(entry.pr.clone()),
             text: format!(
@@ -554,6 +559,36 @@ fn past_review(state: &StoredState, notice: &PrNotice) -> bool {
             && new.head_sha != old.head_sha
             && new.started_at > old.started_at
     })
+}
+
+/// 差し戻しとキューの失敗は、直ったあとも節目として残る（[`pr_notices`]）。同じ PR のあとのレビューかキューの件が
+/// あるか、作業の PR の head がもう替わっているか。ほかの節目は、残っていれば今のものなので `false`。
+fn superseded(state: &StoredState, notice: &PrNotice) -> bool {
+    let reviews = declined_reviews(state);
+    let review = reviews.iter().find(|(key, _)| key == &notice.key);
+    let mut queue = state.merge_queue.iter();
+    let entry = queue.find(|entry| queue_failed_key(entry) == notice.key);
+    let (pr, head, newer) = match (review, entry) {
+        (Some((_, old)), _) => {
+            let newer = |new: &PrReview| new.pr == old.pr && new.started_at > old.started_at;
+            (&old.pr, &old.head_sha, state.pr_reviews.iter().any(newer))
+        }
+        (_, Some(old)) => {
+            let newer =
+                |new: &MergeQueueEntry| new.pr == old.pr && new.enqueued_at > old.enqueued_at;
+            (&old.pr, &old.head_sha, state.merge_queue.iter().any(newer))
+        }
+        _ => return false,
+    };
+    let mut heads = state
+        .works
+        .iter()
+        .filter(|work| same_repo(&work.work.repo, pr.repo()))
+        .filter_map(|work| work.pr.as_ref())
+        .filter(|work| work.number == pr.number().0)
+        .filter_map(|work| work.head_sha.as_ref())
+        .peekable();
+    newer || (heads.peek().is_some() && heads.all(|now| now != head))
 }
 
 /// 知らせる先を書いている、Deck が持つ作業セッション（終わったものを除く）。保存の順。
@@ -1114,9 +1149,10 @@ impl Service {
                     text: format!("{}\n\n{WORK_GUIDE}", notice.text),
                     attachments: Vec::new(),
                     interrupt: false,
+                    // 渡す前に終わった会話の分を、引き継いだ会話へ送り直せるように、宛先も入れる（#1706）。
                     idempotency_key: IdempotencyKey(match round {
-                        Some(round) => format!("pr-notice:{}:r{round}", notice.key),
-                        None => format!("pr-notice:{}", notice.key),
+                        Some(round) => format!("pr-notice:{}:r{round}:{}", notice.key, session.id),
+                        None => format!("pr-notice:{}:{}", notice.key, session.id),
                     }),
                 };
                 match self.send_pr_notice(&session.id, &request, &repos) {
@@ -1222,6 +1258,36 @@ impl Service {
         lock(&self.pr_notices).keep(&state, now);
         // 失敗の節目は、知らせたかにかかわらず失敗の記録に残す（#150）。
         self.record_incidents(&state, now);
+    }
+
+    /// 作業へ渡す前に相手が終わった `messages` のうち、今も節目が残っている PR の知らせを、知らせ済みから外す。次の回が、
+    /// 引き継いだ会話か企画の bot に、今の状態を確かめてから知らせ直す（#1706）。今ある節目をまだ1回も覚えていなければ
+    /// 何もしない（[`NoticeMemory::touch`] と同じわけ）。`inner` を持たずに呼ぶ。
+    pub(in crate::service) fn forget_undelivered_notices<'a>(
+        &self,
+        state: &StoredState,
+        messages: impl Iterator<Item = &'a NewBotMessage>,
+    ) {
+        let lost: Vec<_> = messages.filter(|m| m.text.starts_with(PR_NOTICE)).collect();
+        if lost.is_empty() {
+            return;
+        }
+        let mut current = pr_notices(state);
+        current.extend(self.merge_conflict_notices());
+        let undelivered = |notice: &PrNotice| {
+            let repos = notice.target.repos(state);
+            lost.iter()
+                .any(|m| m.repos == repos && m.text.starts_with(&notice.text))
+                && !superseded(state, notice)
+        };
+        let mut memory = lock(&self.pr_notices);
+        if !memory.seeded {
+            return;
+        }
+        for notice in current.iter().filter(|notice| undelivered(notice)) {
+            memory.seen.remove(&notice.key);
+        }
+        memory.keep(state, self.clock.now());
     }
 
     /// 知らせる作業の Track を、失敗が続いたので止めているか。書いているセッションがいなければ dot に「直しが

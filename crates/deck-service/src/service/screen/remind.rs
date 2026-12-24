@@ -13,7 +13,7 @@ use super::{STAMP_MAX, photos};
 use crate::workspace::preview::{Readiness, readiness};
 
 /// 頼む文。同じ鍵で送るので、いつも同じにする。
-const ASK: &str = "［Deck からの知らせ］この作業は画面のファイルを変えて Preview に進みましたが、PC とスマホの\
+pub(in crate::service) const ASK_FOR_PHOTOS: &str = "［Deck からの知らせ］この作業は画面のファイルを変えて Preview に進みましたが、PC とスマホの\
                    幅の、今の画面の写真が Deck にそろっていません。直した画面を screen_open で開き、screen_photo の \
                    keep で残してください（PR や Issue には貼らない）。もう残したあとのとき、画面を開く道具がないとき、\
                    開けないとき、まだ直している途中のときは、撮らずにそのままターンを終えてかまいません\
@@ -28,7 +28,7 @@ impl Service {
                 return Ok(());
             };
             let request = SendRequest {
-                text: ASK.into(),
+                text: ASK_FOR_PHOTOS.into(),
                 attachments: Vec::new(),
                 interrupt: false,
                 idempotency_key: IdempotencyKey(format!("screen-photos:{track}:{session}")),
