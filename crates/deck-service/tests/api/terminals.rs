@@ -959,6 +959,43 @@ async fn a_stuck_screen_is_cut_when_the_terminal_closes() {
     is_cut(&deck, &mut stuck).await;
 }
 
+/// 前の画面の打ち込みがシェルに読まれずに待っていても、次の画面はすぐ打てる。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_paste_does_not_hold_the_next_screen() {
+    let deck = deck().await;
+    let addr = deck.listen().await;
+    let round = async || {
+        let id = deck.opened(By::Cookie).await.id;
+        let mut old = Screen::fresh(addr, &id, By::Cookie).await;
+        old.type_in("stty raw -echo; echo rea''dy; sleep 2; cat\n")
+            .await;
+        old.until("ready").await;
+        for _ in 0..3 {
+            old.type_in(&"x".repeat(60_000)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut new = Screen::attach(addr, &id, By::Cookie, None, Some(0)).await;
+        new.until_replayed().await;
+        new.type_in("hello").await;
+        // 前の画面は、切らずに、少しずつ受け取っているように見せる。
+        let lingering = async {
+            for more in 1.. {
+                let position = old.position + more;
+                let ack = serde_json::to_string(&TerminalClientMessage::Ack { position }).unwrap();
+                let _ = old.socket.send(Message::Text(ack.into())).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        };
+        let typed = tokio::time::timeout(LONG, new.until("hello"));
+        tokio::select! {
+            typed = typed => typed.expect("次の画面が打てない"),
+            () = lingering => {}
+        }
+    };
+    // 起きるかどうかは順番の偶然で決まるので、いくつか並べる。
+    tokio::join!(round(), round(), round(), round());
+}
+
 /// 下りだけを遅くする中継。
 async fn slow_line(api: SocketAddr, bytes_per_second: usize) -> SocketAddr {
     let line = TcpListener::bind("127.0.0.1:0").await.unwrap();

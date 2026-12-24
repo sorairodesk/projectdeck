@@ -192,6 +192,13 @@ impl Connection {
         }
     }
 
+    /// 全画面のプログラムに描き直させる。取られたあとは何もしない（次の画面の大きさを揺らさない）。
+    pub(crate) async fn redraw(&self) {
+        if self.is_current() {
+            self.open.redraw().await;
+        }
+    }
+
     /// 窓の大きさを変える。取られたあとは変えられない。
     pub(crate) fn resize(&self, cols: u16, rows: u16) {
         let mut link = lock(&self.open.link);
@@ -259,7 +266,7 @@ impl Open {
     }
 
     /// 全画面のプログラムに描き直させる。流し直しが途中から始まったときに使う。
-    pub(crate) async fn redraw(&self) {
+    async fn redraw(&self) {
         let Size { cols, rows } = lock(&self.link).size;
         let other = if rows > 1 { rows - 1 } else { rows + 1 };
         let _ = self.terminal.resize(Size { cols, rows: other });

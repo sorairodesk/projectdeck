@@ -10,7 +10,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use futures_util::SinkExt;
 use futures_util::stream::{SplitSink, SplitStream};
 use tokio::sync::watch;
-use tokio::time::interval_at;
+use tokio::time::{interval_at, timeout_at};
 
 use super::*;
 use crate::ClientAddr;
@@ -280,7 +280,7 @@ async fn serve_io(mut socket: WebSocket, open: Arc<OpenTerminal>, caller: Caller
         let (acked, acks) = watch::channel(0);
         let heard = acks.clone();
         let held = AtomicUsize::new(0);
-        let sending = send(&mut tx, &open, replay, view, acks, notices);
+        let sending = send(&mut tx, &open, &connection, replay, view, acks, notices);
         let reading = read(&mut rx, &connection, typed, &held, acked);
         let writing = async {
             while let Some(typed) = waiting.recv().await {
@@ -315,8 +315,17 @@ async fn serve_io(mut socket: WebSocket, open: Arc<OpenTerminal>, caller: Caller
                 }
                 std::future::pending::<()>().await;
             };
+            // 取られても、待っている打ち込みを進めて終わらせる。止めたままだと、端末に打つ口を持ち続け、
+            // 次の画面が打てない。
+            let let_go = async {
+                if !wrote {
+                    (&mut writing).await;
+                }
+                std::future::pending::<()>().await;
+            };
             tokio::select! {
                 () = leaving => {}
+                () = let_go => {}
                 () = &mut reading => {}
                 () = stalled(heard) => {}
             }
@@ -328,11 +337,16 @@ async fn serve_io(mut socket: WebSocket, open: Arc<OpenTerminal>, caller: Caller
 
 /// 相手が受け取るのをやめたと分かるまで待つ。受け取り続けていても、[`FAREWELL`] で終わる。
 async fn stalled(mut heard: watch::Receiver<u64>) {
-    heard.mark_unchanged();
-    let _ = timeout(FAREWELL, async {
-        while let Ok(Ok(())) = timeout(STALLED, heard.changed()).await {}
-    })
-    .await;
+    let end = Instant::now() + FAREWELL;
+    let mut farthest = *heard.borrow_and_update();
+    let mut patience = Instant::now() + STALLED;
+    while let Ok(Ok(())) = timeout_at(patience.min(end), heard.changed()).await {
+        let position = *heard.borrow_and_update();
+        if position > farthest {
+            farthest = position;
+            patience = Instant::now() + STALLED;
+        }
+    }
 }
 
 /// 切ることを伝え、相手が切るのを少しだけ待つ。
@@ -353,6 +367,7 @@ type Sink = SplitSink<WebSocket, Message>;
 async fn send(
     tx: &mut Sink,
     open: &OpenTerminal,
+    connection: &TerminalConnection,
     replay: Replay,
     mut view: View,
     mut acks: watch::Receiver<u64>,
@@ -377,7 +392,7 @@ async fn send(
     output(tx, replay.start, &replay.bytes).await?;
     say(tx, &TerminalServerMessage::ReplayEnd).await?;
     if cut {
-        open.redraw().await;
+        connection.redraw().await;
     }
     let mut pings = interval_at(Instant::now() + PING, PING);
     pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -447,11 +462,7 @@ async fn read(
             Message::Text(text) => match serde_json::from_str(&text) {
                 Ok(TerminalClientMessage::Resize { cols, rows }) => connection.resize(cols, rows),
                 Ok(TerminalClientMessage::Ack { position }) => {
-                    acked.send_if_modified(|last| {
-                        let more = position > *last;
-                        *last = position.max(*last);
-                        more
-                    });
+                    acked.send_replace(position);
                 }
                 Ok(TerminalClientMessage::Attach { .. }) | Err(_) => return,
             },
