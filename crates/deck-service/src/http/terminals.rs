@@ -31,8 +31,12 @@ const INPUT_WAITING: usize = 1024 * 1024;
 const INPUT_EACH: usize = 64;
 /// 切れる直前に届いた文字を、シェルに渡し終えるのを待つ時間。
 const LAST_INPUT: Duration = Duration::from_secs(1);
-/// 終わりの文を送ってから、相手が切るのを待つ時間。待たずに閉じると、最後の文が届かないことがある。
+/// 切ると伝えてから、相手が切るのを待つ時間。
 const GOODBYE: Duration = Duration::from_secs(2);
+/// 終わるとき、相手からの返事（`ack`）がこれだけ進まなければ、受け取っていないとみなす。
+const STALLED: Duration = Duration::from_secs(5);
+/// 終わるとき、残りの出力と最後の文が届くのを待つ時間の上限。
+const FAREWELL: Duration = Duration::from_secs(30);
 /// 出力を1回に送る量。
 const FRAME: usize = 64 * 1024;
 
@@ -274,6 +278,7 @@ async fn serve_io(mut socket: WebSocket, open: Arc<OpenTerminal>, caller: Caller
     {
         let (typed, mut waiting) = mpsc::unbounded_channel::<Bytes>();
         let (acked, acks) = watch::channel(0);
+        let heard = acks.clone();
         let held = AtomicUsize::new(0);
         let sending = send(&mut tx, &open, replay, view, acks, notices);
         let reading = read(&mut rx, &connection, typed, &held, acked);
@@ -287,30 +292,47 @@ async fn serve_io(mut socket: WebSocket, open: Arc<OpenTerminal>, caller: Caller
         };
         tokio::pin!(sending, reading, writing);
         let mut wrote = false;
-        loop {
+        // 相手はまだつながっているが、これで終わり。`Some(true)` なら、最後の文まで送った。
+        let last = loop {
             tokio::select! {
-                _ = &mut sending => break,
+                said = &mut sending => break said.is_ok().then_some(true),
                 () = &mut reading => {
                     if !wrote {
                         let _ = timeout(LAST_INPUT, &mut writing).await;
                     }
-                    break;
+                    break None;
                 }
                 () = &mut writing, if !wrote => wrote = true,
-                // 相手が受け取らず、送る途中で止まっているかもしれないので、待つのは少しだけ。
-                () = connection.taken() => {
-                    let _ = timeout(GOODBYE, &mut sending).await;
-                    break;
+                () = connection.taken() => break Some(false),
+                () = open.gone() => break Some(false),
+            }
+        };
+        if let Some(said) = last {
+            // 残りの出力と最後の文を送り、相手が切るのを待つ。回線が遅いだけなら、受け取っている間は待つ。
+            let leaving = async {
+                if !said {
+                    let _ = (&mut sending).await;
                 }
-                () = open.gone() => {
-                    let _ = timeout(GOODBYE, &mut sending).await;
-                    break;
-                }
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                () = leaving => {}
+                () = &mut reading => {}
+                () = stalled(heard) => {}
             }
         }
     }
     drop(connection);
     goodbye(tx, rx).await;
+}
+
+/// 相手が受け取るのをやめたと分かるまで待つ。受け取り続けていても、[`FAREWELL`] で終わる。
+async fn stalled(mut heard: watch::Receiver<u64>) {
+    heard.mark_unchanged();
+    let _ = timeout(FAREWELL, async {
+        while let Ok(Ok(())) = timeout(STALLED, heard.changed()).await {}
+    })
+    .await;
 }
 
 /// 切ることを伝え、相手が切るのを少しだけ待つ。
@@ -326,6 +348,8 @@ async fn goodbye(mut tx: Sink, mut rx: SplitStream<WebSocket>) {
 type Sink = SplitSink<WebSocket, Message>;
 
 /// 溜めた分を流し直し、続きを送る。端末が閉じたか、ほかの画面が取ったか、相手が切れたら終わる。
+///
+/// 終わりのわけを送ったあとに、切ることも伝える。
 async fn send(
     tx: &mut Sink,
     open: &OpenTerminal,
@@ -357,17 +381,16 @@ async fn send(
     }
     let mut pings = interval_at(Instant::now() + PING, PING);
     pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    loop {
+    let last = loop {
         tokio::select! {
             next = view.next() => match next {
                 Output::Output { start, bytes } => output(tx, start, &bytes).await?,
-                Output::Taken => return say(tx, &TerminalServerMessage::Taken).await,
+                Output::Taken => break TerminalServerMessage::Taken,
                 Output::Ended(ended) => {
-                    let closed = TerminalServerMessage::Closed {
+                    break TerminalServerMessage::Closed {
                         reason: open.why_closed(ended),
                         code: ended.code,
                     };
-                    return say(tx, &closed).await;
                 }
             },
             Ok(()) = acks.changed() => {
@@ -382,7 +405,9 @@ async fn send(
             }
             _ = pings.tick() => tx.send(Message::Ping(Bytes::new())).await?,
         }
-    }
+    };
+    say(tx, &last).await?;
+    tx.send(Message::Close(None)).await
 }
 
 async fn say(tx: &mut Sink, message: &TerminalServerMessage) -> Result<(), axum::Error> {
@@ -422,7 +447,11 @@ async fn read(
             Message::Text(text) => match serde_json::from_str(&text) {
                 Ok(TerminalClientMessage::Resize { cols, rows }) => connection.resize(cols, rows),
                 Ok(TerminalClientMessage::Ack { position }) => {
-                    acked.send_replace(position);
+                    acked.send_if_modified(|last| {
+                        let more = position > *last;
+                        *last = position.max(*last);
+                        more
+                    });
                 }
                 Ok(TerminalClientMessage::Attach { .. }) | Err(_) => return,
             },

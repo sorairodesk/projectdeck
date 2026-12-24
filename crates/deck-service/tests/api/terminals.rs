@@ -9,7 +9,7 @@ use std::path::Path;
 use axum::extract::ConnectInfo;
 use deck_service::{ApiToken, ClientAddr, ClientAddressListener, TailscaleIdentity};
 use futures_util::{SinkExt, StreamExt};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
@@ -957,6 +957,84 @@ async fn a_stuck_screen_is_cut_when_the_terminal_closes() {
     let closed = deck.close(By::Cookie, &id).await;
     assert_eq!(closed.0, StatusCode::NO_CONTENT);
     is_cut(&deck, &mut stuck).await;
+}
+
+/// 下りだけを遅くする中継。
+async fn slow_line(api: SocketAddr, bytes_per_second: usize) -> SocketAddr {
+    let line = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = line.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = line.accept().await {
+            let upstream = TcpStream::connect(api).await.unwrap();
+            let (mut from_api, mut to_api) = upstream.into_split();
+            let (mut from_client, mut to_client) = client.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_api).await });
+            tokio::spawn(async move {
+                let mut piece = vec![0; bytes_per_second / 50];
+                while let Ok(read @ 1..) = from_api.read(&mut piece).await {
+                    if to_client.write_all(&piece[..read]).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// 回線が遅いだけの画面には、残りの出力も、終わったわけも届く。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_screen_hears_everything_to_the_end() {
+    let deck = deck().await;
+    let api = deck.listen().await;
+    let line = slow_line(api, 125_000).await;
+
+    let closing = async {
+        let id = deck.opened(By::Cookie).await.id;
+        let mut screen = Screen::fresh(line, &id, By::Cookie).await;
+        screen
+            .type_in("head -c 700000 /dev/zero | tr '\\0' a; echo; echo la''st; exit 3\n")
+            .await;
+        let last = screen.last_words().await;
+        assert!(screen.text().contains("last"), "最後の行が届かない");
+        let closed = TerminalServerMessage::Closed {
+            reason: TerminalCloseReason::Shell,
+            code: Some(3),
+        };
+        assert_eq!(last, closed);
+    };
+    let taking = async {
+        let id = deck.opened(By::Cookie).await.id;
+        let mut screen = Screen::fresh(line, &id, By::Cookie).await;
+        screen.type_in("yes\n").await;
+        while screen.seen.len() < 200_000 {
+            assert!(screen.step().await);
+        }
+        let mut other = Screen::attach(api, &id, By::Cookie, None, Some(0)).await;
+        other.until_replayed().await;
+        assert_eq!(screen.last_words().await, TerminalServerMessage::Taken);
+    };
+    tokio::join!(closing, taking);
+}
+
+/// つなぐ前に閉じた端末は、出力を渡さずに、わけだけを返す。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_closed_before_attach_only_says_why() {
+    let deck = deck().await;
+    let addr = deck.listen().await;
+    let id = deck.opened(By::Cookie).await.id;
+    let mut screen = Screen::connect(addr, &id, By::Cookie).await;
+    deck.close(By::Cookie, &id).await;
+    let attach = TerminalClientMessage::Attach {
+        after: None,
+        max_bytes: None,
+    };
+    screen.tell(&attach).await;
+    let last = screen.last_words().await;
+    assert!(closed_by(TerminalCloseReason::Asked)(&last), "{last:?}");
+    assert_eq!(screen.said.len(), 1);
+    assert!(screen.seen.is_empty());
 }
 
 /// 決まりに合わない相手は切る。
