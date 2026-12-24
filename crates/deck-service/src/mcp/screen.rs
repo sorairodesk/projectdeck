@@ -102,7 +102,7 @@ fn tools() -> Value {
         {
             "name": "screen_act",
             "annotations": scopes::hints(false, false),
-            "description": "部品を押す・文を入れる・項目を選ぶ・鍵を押す・送る。変わった所だけを返す。",
+            "description": "部品を押す・文を入れる・項目を選ぶ・鍵を押す・送る。変わった所だけを返す。指でなぞる操作はできない。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

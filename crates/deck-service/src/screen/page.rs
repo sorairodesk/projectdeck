@@ -52,7 +52,7 @@ const ACT_MAX: Duration = Duration::from_secs(4);
 pub enum Width {
     /// 1280×800、マウス。
     Pc,
-    /// 390×844、指。
+    /// 390×844。アプリからは指の画面に見えるが、押すのはマウス（[`Page::act`]）。
     Phone,
 }
 
@@ -1024,7 +1024,9 @@ const HIT: &str = r"function (choosing) {
     };
     if (topAt(frame.ownerDocument, spot.x, spot.y) !== frame) return { why: 'covered' };
   }
-  return spot;
+  // 押す位置は、いま見えている所の左上から数える。横にはみ出したページのスマホの幅では、窓の左上とずれる。
+  const seen = win.visualViewport;
+  return { x: spot.x - seen.offsetLeft, y: spot.y - seen.offsetTop };
 }";
 
 /// 欄に焦点を当て、入っている文を全部選ぶ（続けて打つと置き換わる）。打てない種類は、ここで値を入れる。

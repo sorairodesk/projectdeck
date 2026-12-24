@@ -293,6 +293,8 @@ fn open_key_end(text: &str, start: usize) -> usize {
     while at < text.len() && (end > head || others < BODY_WITHIN) {
         let next = line_end(at + 1);
         let line = text[at + 1..next].replace('\0', "");
+        let (numbered, line) = without_line_number(&line);
+        let number = numbered && line.is_empty();
         let inside = line
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
@@ -300,11 +302,6 @@ fn open_key_end(text: &str, start: usize) -> usize {
                 .iter()
                 .any(|head| line.starts_with(head));
         at = next;
-        let number = line
-            .trim_end_matches([':', '.', '|', ')', '：', '．', '）', ' '])
-            .chars()
-            .all(char::is_numeric)
-            && line.chars().count() <= 6;
         others += usize::from(!number);
         if inside && (end > head || line.len() >= BODY_MIN) {
             end = next;
@@ -313,6 +310,26 @@ fn open_key_end(text: &str, start: usize) -> usize {
         }
     }
     end
+}
+
+/// 行の頭の番号（`12`・`12:`・`(12)`・`12 | …` など、4桁まで）を外す。外したかも返す。番号と中身が続くときは、
+/// あいだに記号か空白があるものだけを番号とみなす（中身も数字で始まることがある）。
+fn without_line_number(line: &str) -> (bool, &str) {
+    let mark = |c: char| c.is_whitespace() || "()[]#:.|（）［］＃：．｜".contains(c);
+    let rest = line.trim_start_matches(mark);
+    let digits: usize = rest
+        .chars()
+        .take_while(|c| c.is_numeric())
+        .map(char::len_utf8)
+        .sum();
+    let after = &rest[digits..];
+    let body = after.trim_start_matches(mark);
+    let split = body.is_empty() || body.len() < after.len();
+    if digits > 0 && rest[..digits].chars().count() <= 4 && split {
+        (true, body)
+    } else {
+        (line.is_empty(), line)
+    }
 }
 
 #[cfg(test)]
@@ -446,6 +463,7 @@ mod tests {
             ["1", "2", "3", "4", "5", "6"],
             ["1:", "2:", "3:", "4:", "5:", "6:"],
             ["1.", "2)", "3 |", "４", "５：", "６"],
+            ["(1)", "[2]", "#3", "4｜", "（5）", "6"],
         ] {
             let mut lines = vec![(Apart, &*begin)];
             lines.extend(numbers.map(|n| (Apart, n)));
@@ -456,6 +474,13 @@ mod tests {
             ]);
             assert_eq!(shown(&lines).concat(), mask, "{numbers:?}");
         }
+        let beside = [
+            (Apart, &*begin),
+            (Apart, "1: MIIEvQIBADANBgkqhkiG"),
+            (Apart, "2: AbCd"),
+            (Apart, "ここから 説明"),
+        ];
+        assert_eq!(shown(&beside).concat(), format!("{mask}ここから 説明"));
         // 頭の行と中身のあいだに、短い文が挟まっていても伏せる。
         let copied = [
             (Apart, &*begin),

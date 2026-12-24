@@ -484,6 +484,26 @@ fn a_phone_presses_what_was_asked() {
     assert!(now.contains("足した") && !now.contains("#away"), "{now}");
 }
 
+/// 横にはみ出したページのスマホの幅でも、頼んだ行を押す（見えている所が、窓の中でずれる）。
+#[test]
+#[ignore = "Chrome が要る"]
+fn a_wide_page_on_a_phone_presses_the_asked_row() {
+    let dirs = tempfile::tempdir().unwrap();
+    let port = app(&[(
+        "/",
+        "<meta name=viewport content='width=device-width, initial-scale=1'><p id=x></p>\
+         <div id=l style='width:420px'></div>\
+         <script>for (let i = 1; i <= 40; i++) l.innerHTML += `<p><button onclick=\"x.textContent='押した${i}番'\">編集${i}</button></p>`</script>",
+    )]);
+    let mut screen = screen(dirs.path(), port);
+    let list = screen.page().open("/", Width::Phone).unwrap();
+    for row in [3, 40, 21, 30, 9, 33, 1] {
+        click(&mut screen, &list, &format!("\"編集{row}\"")).unwrap();
+        let now = screen.page().look(None).unwrap();
+        assert!(now.contains(&format!("押した{row}番")), "{row}: {now}");
+    }
+}
+
 /// 押したあと・入れたあとに時間が切れたら、もう届いたかもしれないと言う。
 #[test]
 #[ignore = "Chrome が要る"]
@@ -736,7 +756,7 @@ fn a_form_can_be_operated() {
     let photo = screen.page().photo().unwrap();
     assert_eq!(image::load_from_memory(&photo.png).unwrap().width(), 1280);
 
-    // スマホの幅では、指で押す。
+    // スマホの幅。
     let list = screen.page().open("/form", Width::Phone).unwrap();
     assert!(
         click(&mut screen, &list, "\"たずねる\"")
