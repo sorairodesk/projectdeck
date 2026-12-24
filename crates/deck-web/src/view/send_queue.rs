@@ -6,10 +6,13 @@
 
 use std::future::Future;
 
-use deck_api::{CoordinatorId, QueuedMessage, QueuedMessageId, QueuedMessageList, SessionId};
+use deck_api::{
+    CoordinatorId, PausedHold, QueuedMessage, QueuedMessageId, QueuedMessageList, SessionId,
+};
 use leptos::prelude::*;
 
 use crate::base::{ClientError, Connection};
+use crate::chat;
 use crate::client;
 use crate::outbox::{Fetches, Outbox, Pending, Settled, keep_editing};
 use crate::sync::Shared;
@@ -44,9 +47,9 @@ pub fn QueuedMessages(
     /// 相手がもう受け取れない（終わったセッション、前の実行のセッション）。
     #[prop(into, default = Signal::stored(false))]
     stuck: Signal<bool>,
-    /// 相手を Deck の更新のために止めているか。
+    /// 相手を Deck の更新のために止めているなら、続きをまだ頼めないわけ（なければ中は `None`）。
     #[prop(optional)]
-    paused: Option<Signal<bool>>,
+    paused: Option<Signal<Option<Option<PausedHold>>>>,
     /// 順番待ちの文が1つ以上あるかを、ここへ書く。
     #[prop(optional)]
     any: Option<RwSignal<bool>>,
@@ -293,11 +296,11 @@ pub fn QueuedMessages(
                 </ol>
                 {move || {
                     let note = if stuck.get() {
-                        "相手がもう受け取れないので、この文は渡せません。取り消してください。"
-                    } else if paused.is_some_and(|paused| paused.get()) {
-                        "更新が済んだら、続きと一緒に渡します。"
+                        "相手がもう受け取れないので、この文は渡せません。取り消してください。".to_owned()
+                    } else if let Some(hold) = paused.and_then(|paused| paused.get()) {
+                        chat::paused_queue_note(hold, items.with(Vec::len))
                     } else {
-                        "相手のターンが終わったら、古い順に1つずつ渡します。"
+                        "相手のターンが終わったら、古い順に1つずつ渡します。".to_owned()
                     };
                     (!items.with(Vec::is_empty)).then(|| view! { <p class="hint">{note}</p> })
                 }}

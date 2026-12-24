@@ -90,7 +90,7 @@ impl Stats {
 
     /// 解決あたりの費用。1つも通っていなければ `None`。
     pub fn cost_per_solved(&self) -> Option<f64> {
-        (self.passed_trials > 0).then(|| self.cost_usd / self.passed_trials as f64)
+        (self.passed_trials > 0).then_some(self.cost_usd / self.passed_trials as f64)
     }
 
     /// 失敗した試行のうち、出来事の記録が残っている割合。失敗がなければ 1。
