@@ -22,6 +22,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::claude_account::write_durable;
+use super::dot_writes::same_repo;
 
 /// 控えのファイル（`<data_dir>` の下）。
 pub(crate) const START_WAITS_FILE: &str = "start-waits.json";
@@ -108,8 +109,12 @@ struct Kept {
         skip_serializing_if = "Option::is_none"
     )]
     mark: Option<Mark>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    added: Vec<TrackId>,
+    #[serde(
+        default,
+        deserialize_with = "known",
+        skip_serializing_if = "Option::is_none"
+    )]
+    added: Option<Vec<TrackId>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -124,6 +129,8 @@ struct WaitsFile {
 pub(crate) struct StartWaits {
     path: PathBuf,
     tracks: BTreeMap<TrackId, Kept>,
+    /// 前に書けなかった。次に触ったときに書き直す。
+    unsaved: bool,
 }
 
 impl StartWaits {
@@ -152,7 +159,11 @@ impl StartWaits {
                 BTreeMap::new()
             }
         };
-        Self { path, tracks }
+        Self {
+            path,
+            tracks,
+            unsaved: false,
+        }
     }
 
     /// 今待っている Track と、そのわけ。
@@ -164,7 +175,7 @@ impl StartWaits {
 
 #[cfg_attr(not(test), expect(dead_code, reason = "始める処理につなぐのは次の PR"))]
 impl StartWaits {
-    fn save(&self) {
+    fn save(&mut self) {
         let file = WaitsFile {
             version: 1,
             tracks: self.tracks.clone(),
@@ -172,6 +183,7 @@ impl StartWaits {
         let written = serde_json::to_string_pretty(&file)
             .map_err(|error| error.to_string())
             .and_then(|text| write_durable(&self.path, &text));
+        self.unsaved = written.is_err();
         if let Err(error) = written {
             eprintln!("deck-service: 始めるのを待つ作業の控えを書けない: {error}");
         }
@@ -183,6 +195,9 @@ impl StartWaits {
         let mut after = before.clone();
         change(&mut after);
         if after == before {
+            if self.unsaved {
+                self.save();
+            }
             return false;
         }
         match after == Kept::default() {
@@ -220,7 +235,8 @@ impl StartWaits {
         })
     }
 
-    /// `track` を始めたか、待つのをやめた。控えを全部消し、わけごとに待った秒数を返す。待っていなければ空。
+    /// `track` を始めたか、待つのをやめた。控えを全部消し（足した前の Track も。始めるのは、どれも終わったか、もう
+    /// 待たない分を `after` から外したあとなので、要らない）、わけごとに待った秒数を返す。待っていなければ空。
     pub(super) fn finish(&mut self, track: &TrackId, now: Timestamp) -> WaitedBy {
         let wait = self.tracks.get(track).and_then(|kept| kept.wait.as_ref());
         let waited = wait.map(|wait| wait.waited(now)).unwrap_or_default();
@@ -228,20 +244,21 @@ impl StartWaits {
         waited
     }
 
-    /// 利用者が決めた待ちだと残す。
+    /// 利用者が決めた待ちだと残す。`adopted` は、今、採用の列にあるか。
     pub(super) fn mark(
         &mut self,
         track: &TrackId,
         by: MarkedBy,
         work: &WorkRef,
         prompt: Option<&str>,
+        adopted: bool,
     ) {
         self.change(track, |kept| {
             kept.mark = Some(Mark {
                 by,
                 work: work.clone(),
                 prompt: fingerprint(prompt),
-                adopted: false,
+                adopted,
             });
         });
     }
@@ -254,7 +271,10 @@ impl StartWaits {
         prompt: Option<&str>,
     ) -> Option<MarkedBy> {
         let mark = self.tracks.get(track)?.mark.as_ref()?;
-        (&mark.work == work && mark.prompt == fingerprint(prompt)).then_some(mark.by)
+        let same_issue = mark.work.project == work.project
+            && mark.work.issue == work.issue
+            && same_repo(&mark.work.repo, &work.repo);
+        (same_issue && mark.prompt == fingerprint(prompt)).then_some(mark.by)
     }
 
     /// `track` が今、採用の列にあるかを伝える。1件ずつの許可は、一度採用の列に入ったあとで出たら効かなくなる。
@@ -273,11 +293,14 @@ impl StartWaits {
 
     /// 区画がふさがっていて Deck が足した、前の Track。前に残したものに代える。
     pub(super) fn set_added(&mut self, track: &TrackId, added: Vec<TrackId>) {
-        self.change(track, |kept| kept.added = added);
+        self.change(track, |kept| {
+            kept.added = (!added.is_empty()).then_some(added);
+        });
     }
 
     pub(super) fn added(&self, track: &TrackId) -> &[TrackId] {
-        self.tracks.get(track).map_or(&[], |kept| &kept.added)
+        let kept = self.tracks.get(track);
+        kept.and_then(|kept| kept.added.as_deref()).unwrap_or(&[])
     }
 
     /// `keep` が `false` を返した Track の控えを消す（なくなったか、しまわれた）。
@@ -367,7 +390,7 @@ mod tests {
         let path = dir.path().join(START_WAITS_FILE);
         let t = track("t");
         let mut waits = StartWaits::open(path.clone());
-        waits.mark(&t, MarkedBy::UserApproved, &work(1), Some("進めて"));
+        waits.mark(&t, MarkedBy::UserApproved, &work(1), Some("進めて"), false);
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("進めて"), "指示の中身は残さない: {text}");
         let mut waits = StartWaits::open(path);
@@ -380,6 +403,11 @@ mod tests {
         assert_eq!(marked(&waits, 1, Some("やめて")), None);
         assert_eq!(marked(&waits, 1, None), None);
         assert_eq!(waits.marked(&track("u"), &work(1), Some("進めて")), None);
+
+        // リポジトリの名前は、大文字と小文字を分けない。
+        let mut upper = work(1);
+        upper.repo.owner = "O".into();
+        assert!(waits.marked(&t, &upper, Some("進めて")).is_some());
 
         // 待ちのわけが変わっても残り、始めたら消える。
         waits.note(&t, &project(), StartWait::Host, at(0));
@@ -400,7 +428,7 @@ mod tests {
             (MarkedBy::UserSet, Some(MarkedBy::UserSet)),
         ] {
             let t = track("t");
-            waits.mark(&t, by, &work(1), None);
+            waits.mark(&t, by, &work(1), None, false);
             waits.note_adopted(&t, false);
             assert_eq!(waits.marked(&t, &work(1), None), Some(by));
             waits.note_adopted(&t, true);
@@ -408,6 +436,30 @@ mod tests {
             waits.note_adopted(&t, false);
             assert_eq!(waits.marked(&t, &work(1), None), left);
         }
+    }
+
+    /// 採用の列にあるときに許可したものは、その列を出たときに効かなくなる（見回りの前に出ても）。
+    #[test]
+    fn an_approval_given_in_an_adopted_column_ends_when_it_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut waits = StartWaits::open(dir.path().join(START_WAITS_FILE));
+        let t = track("t");
+        waits.mark(&t, MarkedBy::UserApproved, &work(1), None, true);
+        waits.note_adopted(&t, false);
+        assert_eq!(waits.marked(&t, &work(1), None), None);
+    }
+
+    /// 書けなかった控えは、次に触ったときに、中身が変わらなくても書き直す。
+    #[test]
+    fn a_failed_write_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(START_WAITS_FILE);
+        let mut waits = StartWaits::open(path.clone());
+        fs::create_dir(&path).unwrap();
+        waits.note(&track("t"), &project(), StartWait::Host, at(0));
+        fs::remove_dir(&path).unwrap();
+        assert!(!waits.note(&track("t"), &project(), StartWait::Host, at(1)));
+        assert_eq!(StartWaits::open(path).waits().count(), 1);
     }
 
     #[test]
@@ -435,15 +487,22 @@ mod tests {
         let mut waits = StartWaits::open(path.clone());
         for id in ["t", "u"] {
             waits.note(&track(id), &project(), StartWait::Host, at(0));
-            waits.mark(&track(id), MarkedBy::UserSet, &work(1), None);
+            waits.mark(&track(id), MarkedBy::UserSet, &work(1), None, true);
+            waits.set_added(&track(id), vec![track("a")]);
         }
         let text = fs::read_to_string(&path).unwrap();
-        fs::write(&path, text.replacen("\"host\"", "\"later\"", 1)).unwrap();
+        let text = text.replacen("\"host\"", "\"later\"", 1);
+        // 前の Track の一覧の形が変わる。
+        let mut file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        file["tracks"]["t"]["added"] = serde_json::json!({ "a": true });
+        fs::write(&path, file.to_string()).unwrap();
         let waits = StartWaits::open(path.clone());
         let left: Vec<&TrackId> = waits.waits().map(|(id, _)| id).collect();
         assert_eq!(left, [&track("u")]);
         let marked = waits.marked(&track("t"), &work(1), None);
         assert_eq!(marked, Some(MarkedBy::UserSet));
+        assert!(waits.added(&track("t")).is_empty());
+        assert_eq!(waits.added(&track("u")), [track("a")]);
         assert!(!path.with_extension("json.broken").exists());
     }
 

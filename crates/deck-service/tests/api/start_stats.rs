@@ -41,13 +41,19 @@ async fn it_shows_the_caps_and_what_runs_now() {
     std::fs::write(&policy, text).unwrap();
     let first = start(&h, 1).await;
     let shown = stats(&h).await;
-    let [project] = shown.projects.as_slice() else {
+    let [project, other] = shown.projects.as_slice() else {
         panic!("{shown:?}");
     };
     assert_eq!(project.project, ProjectId("p".into()));
     assert_eq!((project.max_running, project.running), (Some(1), 1));
     assert_eq!((project.started, project.waited), (0, 0));
-    assert_eq!(shown.policy_problems.len(), 1, "{shown:?}");
+    // 登録のない企画の上限は、書き間違いかもしれないので知らせる。
+    assert_eq!((&*other.project.0, other.max_running), ("x", Some(0)));
+    let problems = &shown.policy_problems;
+    assert!(
+        problems.len() == 1 && problems[0].contains("企画 x"),
+        "{problems:?}"
+    );
 
     // 手が空けば、数えない。
     h.owned_state(&first, SessionState::Idle, SessionRole::Work);

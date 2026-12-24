@@ -27,13 +27,17 @@ use super::{budget_policy, devices, is_ended, project_of, work_slots};
 /// 上限の設定のファイル（`<data_dir>` の下）。
 pub(crate) const START_POLICY_FILE: &str = "start-policy.json";
 
-/// 企画の上限に書ける数の上限。
+/// 企画の上限に書ける、いちばん大きい数。いちばん小さいのは 0（自動では始めない）。
 const MAX_CAP: u64 = 100;
 
-/// 始めた作業を、状態が届いていなくても動いているものと数える秒数。
+/// 会話を作業に紐づけてから、状態が届いていなくても動いているものと数える秒数。
 const STARTING_SECS: i64 = 60;
 
-/// 断りの文が、待てば始められるものなら、そのわけ。待っても始められない断りは `None`。
+/// 作業を始めようとして返った断り（`start_new_on`）が、待てば始められるものなら、そのわけ。待っても始められない
+/// 断りは `None`。
+///
+/// 始めようとする前に見て止めるものは、ここを通さない。失敗が続いて止めた Track（[`StartWait::Failures`]）と、
+/// 止まった会話に頼んだ続きを待つもの（[`StartWait::SessionBusy`]）がそう。
 #[cfg_attr(not(test), expect(dead_code, reason = "始める処理につなぐのは次の PR"))]
 pub(super) fn wait_of_refusal(message: &str) -> Option<StartWait> {
     if is_pause_refusal(message) {
@@ -152,10 +156,10 @@ impl StartPolicy {
     }
 
     fn cap_of(&mut self, name: &str, value: &Value) -> Option<u32> {
-        let cap = value.as_u64().filter(|n| (1..=MAX_CAP).contains(n));
+        let cap = value.as_u64().filter(|n| *n <= MAX_CAP);
         if cap.is_none() {
             self.problems
-                .push(format!("{name} が 1〜{MAX_CAP} の整数でないので使わない"));
+                .push(format!("{name} が 0〜{MAX_CAP} の整数でないので使わない"));
         }
         cap.and_then(|n| u32::try_from(n).ok())
     }
@@ -174,6 +178,16 @@ impl StartPolicy {
         self.projects.get(project).copied().or(self.default_max)
     }
 
+    /// `known` にない企画の上限を、使わなかった所に足す（ID の書き間違いに気づけるように）。
+    pub(super) fn note_unregistered(&mut self, known: impl Fn(&ProjectId) -> bool) {
+        for project in self.projects.keys().filter(|project| !known(project)) {
+            self.problems.push(format!(
+                "企画 {} は登録されていないので、この上限はどこにも効かない",
+                project.0
+            ));
+        }
+    }
+
     /// 上限を書いてある企画。
     pub(super) fn named(&self) -> impl Iterator<Item = &ProjectId> {
         self.projects.keys()
@@ -182,8 +196,8 @@ impl StartPolicy {
 
 /// 企画ごとの、動いている作業の会話の数。だれが始めたかは問わない。
 ///
-/// 数えるのは、枠を使っているもの（[`work_slots::takes_slot`]）、始めてから [`STARTING_SECS`] 秒の間で終わって
-/// いないもの（状態がまだ届いていないことがある）、版の切り替えで止まって続きを待つもの（`to_continue`）。
+/// 数えるのは、枠を使っているもの（[`work_slots::takes_slot`]）、紐づけてから [`STARTING_SECS`] 秒の間で
+/// 終わっていないもの（状態がまだ届いていないことがある）、版の切り替えで止まって、すぐ続きを頼むもの（`to_continue`）。
 pub(super) fn running_by_project(
     state: &StoredState,
     background: &HashSet<SessionId>,
@@ -297,11 +311,12 @@ mod tests {
     #[test]
     fn a_project_without_its_own_cap_uses_the_default() {
         let policy = StartPolicy::parse(
-            r#"{"default_max_running": 4, "projects": [{"project": "deck", "max_running": 1}, {"project": "big", "max_running": 100}]}"#,
+            r#"{"default_max_running": 4, "projects": [{"project": "deck", "max_running": 1}, {"project": "big", "max_running": 100}, {"project": "hand", "max_running": 0}]}"#,
         );
         assert_eq!(policy.problems, [""; 0]);
         assert_eq!(policy.cap(&project("deck")), Some(1));
         assert_eq!(policy.cap(&project("big")), Some(100));
+        assert_eq!(policy.cap(&project("hand")), Some(0), "自動では始めない");
         assert_eq!(policy.cap(&project("p")), Some(4));
         let only = r#"{"projects": [{"project": "deck", "max_running": 2}]}"#;
         assert_eq!(StartPolicy::parse(only).cap(&project("p")), None);
@@ -330,7 +345,7 @@ mod tests {
                 "default_max_running": 3,
                 "defalt_max_running": 2,
                 "projects": [
-                    {"project": "zero", "max_running": 0},
+                    {"project": "minus", "max_running": -1},
                     {"project": "many", "max_running": 101},
                     {"project": "half", "max_running": 1.5},
                     {"project": "text", "max_running": "2"},
@@ -344,14 +359,14 @@ mod tests {
             }"#,
         );
         assert_eq!(policy.cap(&project("ok")), Some(2), "先に書いたほう");
-        for id in ["zero", "many", "half", "text", "typo"] {
+        for id in ["minus", "many", "half", "text", "typo"] {
             assert_eq!(policy.cap(&project(id)), Some(3), "{id} は既定になる");
         }
         assert_eq!(policy.named().count(), 1);
         let has = |text: &str| policy.problems.iter().any(|p| p.contains(text));
         for text in [
             "defalt_max_running",
-            "1 番目（zero）",
+            "1 番目（minus）",
             "2 番目（many）",
             "3 番目（half）",
             "4 番目（text）",

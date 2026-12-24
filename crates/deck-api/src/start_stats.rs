@@ -127,7 +127,7 @@ pub struct StartStats {
     pub oldest: Option<Timestamp>,
     /// 今待っている作業。始める番のものを始める順に並べ、準備中のものを後ろに置く。
     pub waiting: Vec<StartWaiting>,
-    /// 企画ごと（ID の順）。上限があるか、動いているか、期間の中に始めたか待ったもののある企画だけ。
+    /// 企画ごと（ID の順）。上限を書いてあるか、動いているか、期間の中に始めたかやめたもののある企画だけ。
     pub projects: Vec<StartProject>,
     /// 上限の設定（`start-policy.json`）のうち、使わなかった所とわけ。なければ空。
     pub policy_problems: Vec<String>,
@@ -151,7 +151,7 @@ pub struct StartWaiting {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StartProject {
     pub project: ProjectId,
-    /// 同時に動かす作業の上限。なければ省く。
+    /// 同時に動かす作業の上限（0 なら自動では始めない）。なければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_running: Option<u32>,
     /// 今動いている作業の数（待機中は数えない。利用者が始めたものも入る）。

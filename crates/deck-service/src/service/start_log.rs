@@ -16,8 +16,9 @@ use std::io::{self, Write as _};
 use std::path::Path;
 
 use deck_api::*;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
+use super::pause_record::Blocked;
 use super::start_gate::{StartPolicy, running_by_project, start_order};
 use super::start_waits::WaitedBy;
 use super::{Service, internal, invalid, lock};
@@ -76,14 +77,32 @@ pub(super) enum StartEvent {
         via: StartVia,
         session: SessionId,
         /// わけごとの、待った秒数。待たなければ空。
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(
+            default,
+            deserialize_with = "known_reasons",
+            skip_serializing_if = "BTreeMap::is_empty"
+        )]
         waited: WaitedBy,
     },
     Dropped {
         reason: StartDrop,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(
+            default,
+            deserialize_with = "known_reasons",
+            skip_serializing_if = "BTreeMap::is_empty"
+        )]
         waited: WaitedBy,
     },
+}
+
+/// あとの版が足したわけは、その分だけ落とす。行ごと落とすと、始めた数が減る。
+fn known_reasons<'de, D: Deserializer<'de>>(input: D) -> Result<WaitedBy, D::Error> {
+    let raw = BTreeMap::<String, u64>::deserialize(input)?;
+    let known = |(name, secs)| {
+        let reason = serde_json::from_value(serde_json::Value::String(name)).ok()?;
+        Some((reason, secs))
+    };
+    Ok(raw.into_iter().filter_map(known).collect())
 }
 
 /// 1行足す。`max` を超えたら、新しいほうの半分を残す。
@@ -179,7 +198,8 @@ fn tally(text: &str, since: Timestamp, until: Timestamp) -> Tally {
 }
 
 impl Service {
-    /// 変わり目を1行残す。書けなくても、始める処理は止めない。
+    /// 変わり目を1行残す。書けなくても、始める処理は止めない。切り詰めと追記が重なると行を失うので、`runtime` を
+    /// 持って呼ぶ。
     #[expect(dead_code, reason = "始める処理につなぐのは次の PR")]
     pub(super) fn log_start(&self, project: &ProjectId, track: &TrackId, what: StartEvent) {
         let line = Line {
@@ -216,8 +236,9 @@ impl Service {
             oldest,
             projects: mut counted,
         } = tally(&text, since, until);
-        let policy = StartPolicy::read(&self.start_policy_file);
+        let mut policy = StartPolicy::read(&self.start_policy_file);
         let state = lock(&self.inner).store.state()?;
+        policy.note_unregistered(|id| state.projects.iter().any(|project| &project.id == id));
         let running = self.running_works(&state);
 
         let ids = counted
@@ -266,11 +287,20 @@ impl Service {
         state: &deck_store::StoredState,
     ) -> BTreeMap<ProjectId, u32> {
         let background = self.background_in_slots();
+        // 続きを頼めないわけのあるもの（リポジトリの保護、枠の戻り待ちなど）は、長く残るので数えない。起動の直後だけは、
+        // 頼めるかをまだ見ていないので、全部数える。
+        let looked = lock(&self.update_pause).reported;
         let to_continue = {
             let workers = lock(&self.dot_workers);
+            let soon = |id: &SessionId| {
+                workers.paused(id).is_some_and(|entry| {
+                    let short = |why| matches!(why, Blocked::Busy | Blocked::Process);
+                    entry.ask && entry.blocked.is_none_or(short)
+                })
+            };
             let sessions = state.sessions.iter().map(|session| &session.id);
             sessions
-                .filter(|id| workers.is_interrupted(id))
+                .filter(|id| soon(id) || (!looked && workers.is_interrupted(id)))
                 .cloned()
                 .collect()
         };
@@ -374,14 +404,21 @@ mod tests {
                     waited: WaitedBy::from([(StartWait::ProjectCap, 2)]),
                 },
             ),
-            line(5, "q", started(&[(StartWait::Usage, 7)])),
             line(11, "q", started(&[])),
+            line(5, "q", started(&[(StartWait::Usage, 7)])),
+            line(6, "r", started(&[])),
         ];
         let mut text = String::new();
         for line in &lines {
             text.push_str(&serde_json::to_string(line).unwrap());
             text.push('\n');
         }
+        // あとの版が足したわけは、その分だけ飛ばす。
+        text.push_str(&text.lines().last().unwrap().replace(
+            "\"kind\":\"started\"",
+            "\"kind\":\"started\",\"waited\":{\"later\":3}",
+        ));
+        text.push('\n');
         // 知らない形の行と、書きかけの行は飛ばす。
         text.push_str("{\"v\":9,\"kind\":\"later\"}\n\n{\"v\":1,\"at\":");
         let found = tally(&text, at(0), at(10));
@@ -398,6 +435,8 @@ mod tests {
         );
         let q = &found.projects[&ProjectId("q".into())];
         assert_eq!((q.started, q.waited), (1, 1));
+        let r = &found.projects[&ProjectId("r".into())];
+        assert_eq!((r.started, r.waited), (2, 0));
         assert_eq!(tally("", at(0), at(10)), Tally::default());
     }
 
