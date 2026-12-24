@@ -1141,25 +1141,24 @@ fn claude_runtimes_refuse_the_codex_paths_without_touching_anything() {
     assert!(fake.calls.is_empty(), "どの層でも呼出しは記録されない");
 }
 
-/// 設計の曖昧点（報告に記載）：許可境界外の操作への「許可」は、現状は照合後・消費前の返信構築の失敗
-/// （`adapter_failure`）として扱い、accept は一件も出さない。独立した監督記録で未解決と確認できるので、
-/// 元の世代は一度だけ回収される。
+/// 許可の範囲の外の要求に、保存の前の検査を通らずに「許可」が来た（A7）。返信は作らず、人の確定を残し、ID は消費する。
 #[test]
-fn allow_for_an_out_of_scope_request_never_accepts() {
+fn a7_allow_outside_the_scope_is_never_written() {
     let mut h = Harness::new();
     h.command_request(json!(7), "rm -rf /", "/elsewhere", None);
     let (id, fp) = h.card(0);
-    let err = h
-        .runtime
-        .answer_approval(h.answer(&id, &fp, ApprovalChoice::AllowOnce))
-        .unwrap_err();
+    let answer = h.answer(&id, &fp, ApprovalChoice::AllowOnce);
     assert_eq!(
-        err,
-        ApprovalAnswerError {
-            kind: K::AdapterFailure,
-            recovery: R::Reaping
-        }
+        h.runtime.answer_approval(answer.clone()).unwrap(),
+        answer_outcome(D::NotSent, C::ScopeRevokedAtAssembly, R::InterruptRequested)
     );
+    one_interrupt(&h);
+    assert_dup(h.runtime.answer_approval(answer).unwrap_err());
+    h.wait_until("解決", |h| !h.resolved().is_empty());
+    assert!(matches!(
+        h.resolved()[0].answer,
+        Some(deck_api::AttentionAnswer::Allow(_))
+    ));
     assert!(h.world().decisions().is_empty());
 }
 

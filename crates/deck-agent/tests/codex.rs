@@ -799,6 +799,17 @@ fn with_file_changes() -> Harness {
     h
 }
 
+/// 確定したあとの許可が範囲の外なら、返信を作らず、元のターンを止める（A7）。
+#[track_caller]
+fn assert_out_of_scope(
+    result: Result<ApprovalAnswerOutcome, deck_agent::ApprovalAnswerError>,
+    shown: &str,
+) {
+    let want =
+        ApprovalAnswerOutcome::new(D::NotSent, C::ScopeRevokedAtAssembly, R::InterruptRequested);
+    assert_eq!(result.ok(), want, "{shown}");
+}
+
 #[test]
 fn file_change_approval_joins_the_item_paths_and_checks_the_scope() {
     // 0.177.4 ではパッチの Allow は出さない：範囲内でも、範囲外・結合不可・grantRoot が境界外でも、許可の返信を作れない。
@@ -807,8 +818,7 @@ fn file_change_approval_joins_the_item_paths_and_checks_the_scope() {
         let mut h = with_file_changes();
         let (id, fp) = h.card(n);
         let answer = h.answer(&id, &fp, ApprovalChoice::AllowOnce);
-        let refused = h.runtime.answer_approval(answer).unwrap_err();
-        assert_eq!(refused.kind, K::AdapterFailure, "{n}");
+        assert_out_of_scope(h.runtime.answer_approval(answer), &n.to_string());
         assert!(h.world().decisions().is_empty(), "accept は書かれない");
     }
 }
@@ -847,7 +857,8 @@ fn command_scope_rejects_outside_cwd_network_and_missing_accept() {
     assert_eq!(decisions, vec![(json!(1), "accept".to_string())]);
     for n in 1..5 {
         let (refused, decisions) = answer(n, ApprovalChoice::AllowOnce);
-        assert_eq!(refused.unwrap_err(), K::AdapterFailure, "{n}");
+        let refused = refused.unwrap();
+        assert_eq!(refused.cause, C::ScopeRevokedAtAssembly, "{n}");
         assert!(decisions.iter().all(|(_, d)| d != "accept"), "{n}");
     }
     // 許可できなくても、拒否は返せる（acceptForSession・amendment は割り当てない）。
@@ -1053,8 +1064,7 @@ fn file_change_fingerprint_binds_the_patch_content_not_only_the_path() {
         let mut h = with_patches_of_one_path();
         let (id, fp) = h.card(n);
         let answer = h.answer(&id, &fp, ApprovalChoice::AllowOnce);
-        let refused = h.runtime.answer_approval(answer).unwrap_err();
-        assert_eq!(refused.kind, K::AdapterFailure, "{n}");
+        assert_out_of_scope(h.runtime.answer_approval(answer), &n.to_string());
         assert!(h.world().decisions().is_empty());
     }
 }
@@ -1109,7 +1119,7 @@ fn patch_allow_is_refused_for_every_change_shape_and_no_accept_is_written() {
         let answer = h.answer(&id, &fp, ApprovalChoice::AllowOnce);
         let result = h.runtime.answer_approval(answer);
         // 検査を通る "good" も含めて、パッチの Allow は出さない（検査そのものは codex.rs の単体試験）。
-        assert_eq!(result.unwrap_err().kind, K::AdapterFailure, "{name}");
+        assert_out_of_scope(result, name);
         assert!(world.decisions().is_empty());
     }
 }
@@ -1143,13 +1153,8 @@ fn patch_update_revokes_the_old_approval_and_represents_the_latest_patch() {
     );
     assert!(world.decisions().is_empty());
     // 最新のパッチにも Allow は出さない（拒否が通ることは patch_decline_is_still_written_… で確かめる）。
-    assert_eq!(
-        h.runtime
-            .answer_approval(h.answer(&new_id, &new_fp, ApprovalChoice::AllowOnce))
-            .unwrap_err()
-            .kind,
-        K::AdapterFailure
-    );
+    let answer = h.answer(&new_id, &new_fp, ApprovalChoice::AllowOnce);
+    assert_out_of_scope(h.runtime.answer_approval(answer), "最新");
     assert!(world.decisions().is_empty());
 }
 
@@ -1166,7 +1171,7 @@ fn patch_updated_line(diff: &str) -> String {
 }
 
 /// 回答を組み立てた後、writer の検査の直前に `line` を受信させて、`choice` で答える。
-/// Allow は消費の前に拒まれるので、writer の検査には届かない（フックは使われない）。
+/// Allow は返信を組み立てる前に止まるので、writer の検査には届かない（フックは使われない）。
 fn answer_with_line_before_writer(
     line: &str,
     choice: ApprovalChoice,
@@ -1199,27 +1204,26 @@ fn patch_allow_is_refused_when_the_update_arrives_before_the_check() {
     let result = h
         .runtime
         .answer_approval(h.answer(&id, &fp, ApprovalChoice::AllowOnce));
-    assert_eq!(result.unwrap_err().kind, K::AdapterFailure);
+    assert_out_of_scope(result, "更新");
     assert!(world.decisions().is_empty());
 }
 
 #[test]
 fn patch_allow_is_refused_when_the_update_arrives_just_after_the_check() {
-    // 検査の直後（writer の直前）に更新：Allow は消費の前に拒まれ、accept は書かれず、中断も要らない。
+    // 検査の直後（writer の直前）に更新：Allow は返信を組み立てる前に止まり、accept は書かれない。
     let (world, result) = answer_with_line_before_writer(
         &patch_updated_line("-a\n+CHANGED"),
         ApprovalChoice::AllowOnce,
     );
-    assert_eq!(result.unwrap_err().kind, K::AdapterFailure);
+    assert_out_of_scope(result, "更新");
     assert!(world.decisions().is_empty(), "旧版への許可は書かれない");
-    assert_eq!(world.count_method("turn/interrupt"), 0);
 }
 
 #[test]
 fn patch_allow_is_refused_even_when_the_update_changes_nothing() {
     let (world, result) =
         answer_with_line_before_writer(&patch_updated_line("-a\n+b"), ApprovalChoice::AllowOnce);
-    assert_eq!(result.unwrap_err().kind, K::AdapterFailure);
+    assert_out_of_scope(result, "更新");
     assert!(world.decisions().is_empty());
 }
 

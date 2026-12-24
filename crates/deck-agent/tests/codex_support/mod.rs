@@ -100,6 +100,9 @@ pub enum Hook {
     /// 回答を組み立てて ID を消費した後、writer の検査の直前に、この通知の行を受信する（差分の更新の注入）。
     Line(String),
     Call(Arc<dyn Fn() + Send + Sync>),
+    /// writer の検査の前ではなく、出さなかった要求の後始末を決める前に行う。
+    AtRecovery(Box<Hook>),
+    Many(Vec<Hook>),
 }
 
 /// 偽の子プロセスを外から操作する口。
@@ -587,31 +590,52 @@ pub fn runtime_for(
     opts: &Opts,
 ) -> CliRuntime<Launcher> {
     let clock_for_runtime = Arc::clone(clock);
-    let clock_for_hook = Arc::clone(clock);
-    let hook = Arc::clone(hook);
+    let run = |at_recovery: bool| {
+        let (clock, hook) = (Arc::clone(clock), Arc::clone(hook));
+        move |generation: &Mutex<Option<LaunchGeneration>>, session: &mut dyn ExecutorSession| {
+            let hook = hook.lock().unwrap().clone();
+            hook.run(at_recovery, &clock, generation, session);
+        }
+    };
     CliRuntime::new(launcher.clone(), HostId("host".into()))
         .with_close_grace(Duration::from_millis(100))
         .with_init_timeouts(Duration::from_millis(400), Duration::from_millis(400))
         .with_interrupt_timeout(opts.interrupt_timeout)
         .with_write_limit(opts.write_limit)
         .with_clock(move || ts(clock_for_runtime.load(Ordering::SeqCst)))
-        .with_pre_writer_hook(
-            move |generation: &Mutex<Option<LaunchGeneration>>,
-                  session: &mut dyn ExecutorSession| match hook.lock().unwrap().clone()
-            {
-                Hook::None => {}
-                Hook::AdvanceClockTo(secs) => clock_for_hook.store(secs, Ordering::SeqCst),
-                Hook::BumpGeneration => {
-                    let mut generation = generation.lock().unwrap();
-                    *generation = generation.map(|now| LaunchGeneration(now.0 + 1));
+        .with_pre_writer_hook(run(false))
+        .with_pre_recovery_hook(run(true))
+}
+
+impl Hook {
+    fn run(
+        &self,
+        at_recovery: bool,
+        clock: &AtomicI64,
+        generation: &Mutex<Option<LaunchGeneration>>,
+        session: &mut dyn ExecutorSession,
+    ) {
+        match self {
+            Hook::Many(hooks) => {
+                for hook in hooks {
+                    hook.run(at_recovery, clock, generation, session);
                 }
-                Hook::RevokeScope(id) => session.revoke_send(&id),
-                Hook::Call(act) => act(),
-                Hook::Line(line) => {
-                    let _ = session.line(&line, ts(T0));
-                }
-            },
-        )
+            }
+            Hook::AtRecovery(hook) if at_recovery => hook.run(false, clock, generation, session),
+            _ if at_recovery => {}
+            Hook::None | Hook::AtRecovery(_) => {}
+            Hook::AdvanceClockTo(secs) => clock.store(*secs, Ordering::SeqCst),
+            Hook::BumpGeneration => {
+                let mut generation = generation.lock().unwrap();
+                *generation = generation.map(|now| LaunchGeneration(now.0 + 1));
+            }
+            Hook::RevokeScope(id) => session.revoke_send(id),
+            Hook::Call(act) => act(),
+            Hook::Line(line) => {
+                let _ = session.line(line, ts(T0));
+            }
+        }
+    }
 }
 
 impl Harness {
