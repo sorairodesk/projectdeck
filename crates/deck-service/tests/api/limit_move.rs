@@ -746,7 +746,8 @@ async fn messages_waiting_for_the_stopped_conversation_go_first() {
     look(&h);
     assert_eq!(starts(&h).len(), 2, "1回だけ始める");
     let prompt = last_start(&h).prompt.unwrap();
-    assert!(prompt.contains("表も直して"), "{prompt}");
+    assert!(prompt.contains("--- 頼み 1 ---\n表も直して"), "{prompt}");
+    assert!(!prompt.contains("--- 頼み 2 ---"), "{prompt}");
     assert_eq!(told(&h, "失敗しました"), 0);
     assert_eq!(closes(&h), [first]);
 }
@@ -856,4 +857,113 @@ async fn the_track_is_looked_at_again_before_the_move() {
     assert_eq!(starts(&h).len(), 2);
     assert_eq!(badge(&h, 1).await, None);
     assert_eq!(told(&h, "次のアカウントでは続けられませんでした"), 1);
+}
+
+/// 枠切れで失敗したターンの頼みは、何件あっても、あとの発言がどれだけ多くても、古い順に渡す。
+#[tokio::test]
+async fn every_ask_that_was_cut_off_is_handed_over() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let first = started(&h, &app, 1, "opus").await;
+    let mut seq = 100;
+    let mut say = |role, text: &str| {
+        seq += 1;
+        said(&first, seq, role, text)
+    };
+    let mut events = vec![finished(&first, "t1", false)];
+    events.push(say(MessageRole::User, "指摘Xを直して"));
+    events.extend((0..450).map(|n| say(MessageRole::Assistant, &format!("作業 {n}"))));
+    events.push(say(MessageRole::User, "CI が落ちました"));
+    events.push(say(MessageRole::Assistant, FULL));
+    events.push(say(MessageRole::User, "表も直して"));
+    h.emit(events);
+    stop_by_limit(&h, &first, "t2");
+    look(&h);
+    let prompt = last_start(&h).prompt.unwrap();
+    let at = |text: &str| {
+        prompt
+            .find(text)
+            .unwrap_or_else(|| panic!("{text}: {prompt}"))
+    };
+    assert!(at("#1 を実装する") < at("指摘Xを直して"));
+    assert!(at("指摘Xを直して") < at("CI が落ちました"));
+    assert!(at("CI が落ちました") < at("表も直して"));
+    assert!(prompt.contains("作業 449"), "最後の返答");
+    assert!(!prompt.contains("省きました"));
+}
+
+/// 頼みが長すぎるときは、新しいものを残し、省いたことを書く。
+#[tokio::test]
+async fn long_asks_keep_the_newest_and_say_what_was_left_out() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let first = started(&h, &app, 1, "opus").await;
+    let long = |head: &str| format!("{head}{}", "長".repeat(15_000));
+    h.emit(vec![
+        said(&first, 101, MessageRole::User, &long("古い頼み")),
+        said(&first, 102, MessageRole::User, &long("新しい頼み")),
+    ]);
+    stop_by_limit(&h, &first, "t1");
+    look(&h);
+    let prompt = last_start(&h).prompt.unwrap();
+    assert!(prompt.contains("新しい頼み長") && !prompt.contains("古い頼み長"));
+    assert!(prompt.contains("古い頼みは省きました"));
+}
+
+/// 止まった会話に渡せない発言が残り続けるか、その会話が終わったら、いつまでも待たず、残った発言も新しい会話に
+/// 渡して始める。
+#[tokio::test]
+async fn messages_that_cannot_be_delivered_go_to_the_new_conversation() {
+    for (ended, again) in [(false, false), (true, false), (true, true)] {
+        let (h, app) = deck(TEAM_FIRST).await;
+        set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Auto, "send").await;
+        let first = started(&h, &app, 1, "opus").await;
+        stop_by_limit(&h, &first, "t1");
+        h.runtime.0.lock().unwrap().no_room = true;
+        let arguments = serde_json::json!({ "session": first.0, "text": "表も直して" });
+        let (is_error, text) = tool(&app, "project-p", "send_to_session", arguments).await;
+        assert!(!is_error && text.contains("queued"), "{text}");
+        look(&h);
+        assert_eq!(starts(&h).len(), 1);
+        if ended {
+            h.emit(vec![in_state(&first, SessionState::Failed)]);
+            if again {
+                let done = ask_start(&h, &app, 1, "opus").await;
+                assert_eq!(done["status"], "done", "{done}");
+            }
+        } else {
+            // 見回りが空いた時間（bot の停止中など）は数えない。
+            h.advance(700);
+            for _ in 0..6 {
+                look(&h);
+                assert_eq!(starts(&h).len(), 1);
+                h.advance(100);
+            }
+        }
+        look(&h);
+        assert_eq!(starts(&h).len(), 2, "{ended} {again}");
+        let prompt = last_start(&h).prompt.unwrap();
+        assert!(prompt.contains("表も直して"), "{prompt}");
+        assert_eq!(sent_to(&h, &first, "表も直して"), 0, "二重に渡さない");
+        let path = format!("/v2/sessions/{first}/queue");
+        let left: QueuedMessageList = read(h.get(&path).await).await;
+        assert!(left.messages.is_empty(), "{left:?}");
+    }
+}
+
+/// 待ちが残ったまま続きがもう始まっていれば（始めたことを残す前に落ちたか、利用者が始めた）、重ねて始めず、
+/// 前の会話を閉じる。
+#[tokio::test]
+async fn a_move_already_begun_only_closes_the_old_conversation() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let first = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &first, "t1");
+    let request = StartSessionRequest {
+        target: BindingTarget::Track(TrackId(track_id(&h, 1).await)),
+        ..start_request(SessionRole::Work, "by-user")
+    };
+    read::<SessionResponse>(h.post("/v2/sessions", &request).await).await;
+    look(&h);
+    assert_eq!(starts(&h).len(), 2);
+    assert_eq!(closes(&h), std::slice::from_ref(&first));
+    assert!(h.service.limit_moved(&first));
+    assert_eq!(badge(&h, 1).await, None);
 }

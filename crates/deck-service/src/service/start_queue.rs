@@ -66,6 +66,9 @@ const FOLDER_FORGET_SECS: i64 = 10 * 60;
 /// 企画の動きに出す、待ちをやめたわけの文字数の上限。
 const REASON_CHARS: usize = 300;
 
+/// 渡せない発言を続けて見ているとみなす、見回りの間の秒数（見回りは10秒ごと）。
+const UNSENT_GAP_SECS: i64 = 120;
+
 /// 覚えておく、利用枠が切れて次のアカウントへ回した会話の数。
 const MOVED_KEPT: usize = 200;
 
@@ -168,6 +171,8 @@ pub(crate) struct StartQueue {
     /// 順番のアカウントがどれも利用枠切れで始められない Track と、いちばん早く戻る時刻（#683）。自動で始める
     /// Track も入る。始めようとするたびに入れ直すので、残さない。
     limited: BTreeMap<TrackId, Timestamp>,
+    /// 枠切れで止まった会話に渡せない発言が残っているのを、初めて見た時刻と、最後に見た時刻。
+    unsent: BTreeMap<SessionId, (Timestamp, Timestamp)>,
 }
 
 impl StartQueue {
@@ -201,6 +206,7 @@ impl StartQueue {
             path: Some(path),
             file,
             limited: BTreeMap::new(),
+            unsent: BTreeMap::new(),
         }
     }
 
@@ -304,12 +310,28 @@ impl StartQueue {
         let done = self.file.waiting.remove(index);
         self.limited.remove(track);
         if let Some(from) = done.moved_from.clone() {
+            self.unsent.remove(&from);
             self.file.moved.push(Moved { from, to, at });
             let extra = self.file.moved.len().saturating_sub(MOVED_KEPT);
             self.file.moved.drain(..extra);
         }
         self.save();
         Some(done)
+    }
+
+    /// `session` に渡せない発言が残っているかを覚え、続けて見ている秒数を返す。見回りが [`UNSENT_GAP_SECS`] 秒より
+    /// 空いた（bot の停止中など）ら、数え直す。
+    pub(super) fn note_unsent(&mut self, session: &SessionId, unsent: bool, now: Timestamp) -> i64 {
+        if !unsent {
+            self.unsent.remove(session);
+            return 0;
+        }
+        let seen = self.unsent.entry(session.clone()).or_insert((now, now));
+        if seen.1.secs_until(now) > UNSENT_GAP_SECS {
+            seen.0 = now;
+        }
+        seen.1 = now;
+        seen.0.secs_until(now)
     }
 
     /// 利用枠が戻るのを待っている時刻を入れ直す。待っていなければ `None` で消す。
@@ -434,10 +456,16 @@ fn no_longer_wanted(state: &StoredState, waiting: &Waiting) -> Option<&'static s
     if waiting.adopted && !merge_queue::adopted_column(track.column) {
         return Some("Track が採用の列（Todo・作業中・Preview）から外れた");
     }
+    begun(state, waiting).map(|_| "Track の作業がもう始まっている")
+}
+
+/// 待つ間に、別に始まった作業。
+fn begun(state: &StoredState, waiting: &Waiting) -> Option<SessionId> {
+    let track = track_of(state, &waiting.track)?;
     work_sessions(state, track)
-        .iter()
-        .any(|s| !waiting.known.contains(&s.id) && started_meanwhile(s, waiting.at))
-        .then_some("Track の作業がもう始まっている")
+        .into_iter()
+        .find(|s| !waiting.known.contains(&s.id) && started_meanwhile(s, waiting.at))
+        .map(|s| s.id.clone())
 }
 
 /// 企画の動きに出すわけ。`git` や SSH の出力が入り得るので、秘密を伏せて、1行にして切る。途中で切ると秘密の
@@ -530,6 +558,8 @@ impl Service {
         let moved_from = lock(&self.start_queue)
             .get(track)
             .and_then(|waiting| waiting.moved_from.clone());
+        let mut unsent = None;
+        let mut asked = write.clone();
         if let Some(from) = moved_from {
             // 送ったばかりの続きで動き出したことも見る。
             self.pump_locked(runtime);
@@ -540,8 +570,14 @@ impl Service {
                      その結果が出るまで、この Track の作業を重ねて始めない"
                 )));
             }
+            if self.limit_move_unsent(&from)
+                && let DotWrite::StartSession { prompt, .. } = &mut asked
+            {
+                *prompt = self.with_limit_unsent(prompt, &from);
+                unsent = Some(from);
+            }
         }
-        match self.process_dot_write(runtime, write, requester) {
+        match self.process_dot_write(runtime, &asked, requester) {
             // 始めようとしている間に止まったか、保護されたか、版の切り替えの準備に入った。前からの待ちは残す。
             Err(error) if is_put_off(&error.message) => Err(error),
             Err(error)
@@ -586,6 +622,9 @@ impl Service {
             }
             Ok(done) => {
                 // 始まったか、区画の待ちに移った。
+                if let Some(from) = &unsent {
+                    self.drop_limit_unsent(from);
+                }
                 self.end_waiting(runtime, track, &done)?;
                 Ok(done)
             }
@@ -636,19 +675,28 @@ impl Service {
             let Some(waiting) = found else {
                 continue;
             };
+            // 止まった会話に続きを頼まれていれば、その結果を見てから決める（`limit_move.rs`）。
+            let from = waiting.moved_from.as_ref();
+            if from.is_some_and(|from| self.limit_move_held(&state, from)) {
+                continue;
+            }
+            // 続きがもう始まっている（始めたことを残す前にサービスが落ちたか、利用者が始めた）。
+            if let Some(from) = from
+                && let Some(to) = begun(&state, &waiting)
+            {
+                eprintln!("deck-service: {from} の続きは、もう {to} で始まっている");
+                self.end_waiting(runtime, &id, &json!({ "session": to }))?;
+                continue;
+            }
             if let Some(reason) = no_longer_wanted(&state, &waiting) {
                 eprintln!("deck-service: {id} の空き待ちをやめる: {reason}");
                 lock(&self.start_queue).remove(&id);
                 self.tell_dropped(&state, &waiting, reason);
                 continue;
             }
-            // 止まった会話に続きを頼まれていれば、その結果を見てから決める（`limit_move.rs`）。
-            if let Some(from) = &waiting.moved_from {
-                if self.limit_move_held(&state, from) {
-                    continue;
-                }
+            let pure_move = from.filter(|_| !waiting.asked_again);
+            if let Some(from) = pure_move {
                 match limit_move::still_stopped(&state, &id, from) {
-                    _ if waiting.asked_again => {}
                     Ok(true) => {}
                     // 同じ Track の作業がほかで動いている。手が空くまで待つ。
                     Ok(false) => continue,
@@ -684,14 +732,29 @@ impl Service {
                 continue;
             }
             let dot = waiting.dot.as_ref();
-            let result = self.process_dot_write(runtime, &waiting.write, dot);
+            // 止まった会話が終わったか、渡せない発言が残っているなら、並べたときの指示にない頼みがある。
+            let mut write = waiting.write.clone();
+            let unsent = from.filter(|from| self.limit_move_unsent(from));
+            let ended = |from: &SessionId| {
+                let found = state.sessions.iter().find(|s| &s.id == from);
+                found.is_none_or(|session| is_ended(session.state))
+            };
+            if let DotWrite::StartSession { prompt, .. } = &mut write {
+                if let Some(from) = pure_move.filter(|from| unsent.is_some() || ended(from)) {
+                    if let Some(new) = self.limit_move_prompt(&state, from) {
+                        *prompt = new;
+                    }
+                } else if let Some(from) = unsent {
+                    *prompt = self.with_limit_unsent(prompt, from);
+                }
+            }
+            let result = self.process_dot_write(runtime, &write, dot);
             let refused = result.as_ref().err().map(|error| error.message.as_str());
             let back = refused.and_then(limit_refusal_until);
             lock(&self.start_queue).note_limit(&id, back);
             // 次のアカウントも使えなくなったら、回すのをやめる。枠が戻れば、止まった会話をそのまま続けられる。
-            let no_next = waiting.moved_from.is_some()
-                && !waiting.asked_again
-                && refused.is_some_and(claude_account::is_account_refusal);
+            let no_next =
+                pure_move.is_some() && refused.is_some_and(claude_account::is_account_refusal);
             match result {
                 // 確かめたあとに、同じわけで断られた。並びは残す。
                 Err(error) if is_put_off(&error.message) => {}
@@ -714,6 +777,9 @@ impl Service {
                     full.extend(place);
                 }
                 Ok(done) => {
+                    if let Some(from) = unsent {
+                        self.drop_limit_unsent(from);
+                    }
                     self.end_waiting(runtime, &id, &done)?;
                     if done["status"] == "waiting" {
                         // 区画の待ちに移った。待ち方と、引き継がないもの（モデルなど）を dot に伝える。
