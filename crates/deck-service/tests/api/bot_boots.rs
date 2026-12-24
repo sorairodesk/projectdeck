@@ -16,7 +16,7 @@ use crate::common::*;
 const BOT_TABLES: u32 = 45;
 
 /// 起動ごとに作る偽のホスト。前の Service のプロセスと cgroup の見え方を、試験の途中で変えられる。
-struct Host {
+pub(crate) struct Host {
     boot: &'static str,
     mode: ExecMode,
     unit: &'static str,
@@ -67,19 +67,19 @@ impl HostObserver for Host {
 }
 
 impl Host {
-    fn show(&self, process: ProcessState, path: &str, tree: TreeState) {
+    pub(crate) fn show(&self, process: ProcessState, path: &str, tree: TreeState) {
         let mut seen = self.seen.lock().unwrap();
         seen.0 = process;
         seen.1.insert(path.into(), tree);
     }
 }
 
-fn root(unit: &str, pid: u32) -> String {
+pub(crate) fn root(unit: &str, pid: u32) -> String {
     format!("{unit}/deck-exec-{pid}")
 }
 
 /// ホストの起動 `boot` の、ユニット `unit` の Service。初めは、前の Service のことは何も読めない。
-fn host(boot: &'static str, mode: ExecMode, unit: &'static str, pid: u32) -> Arc<Host> {
+pub(crate) fn host(boot: &'static str, mode: ExecMode, unit: &'static str, pid: u32) -> Arc<Host> {
     Arc::new(Host {
         boot,
         mode,

@@ -354,6 +354,20 @@ impl Service {
         Ok(())
     }
 
+    /// 中断した作業の続きを頼む文が、まだ順番を待っていれば消す。利用者が進めたあとに届かないように（#1186）。
+    pub(super) fn drop_waiting_resume(&self, session: &SessionId) -> Result<(), StoreError> {
+        let mut inner = lock(&self.inner);
+        let target = QueueTarget::Session(session.clone());
+        let resumes: Vec<QueuedMessageId> = waiting(inner.store.bot_messages_for(&target)?)
+            .filter(|bot| bot.message.text == super::revive::RESUME_TEXT)
+            .map(|bot| bot.message.id)
+            .collect();
+        if resumes.is_empty() {
+            return Ok(());
+        }
+        inner.store.remove_bot_messages(&resumes)
+    }
+
     /// 起動時に、前の実行が渡している途中だった bot の発言を「渡したか分からない」にし、古い記録と、終わった
     /// セッション宛てのものを消す。
     pub(super) fn open_bot_outbox(&self) -> Result<(), StoreError> {
@@ -393,6 +407,8 @@ impl Service {
             }
         }
         let _release = Release(&self.delivering);
+        // 版の切り替えで止めた作業の続きが先。ためた発言があれば、一緒に渡す（#1237）。
+        self.continue_paused(runtime);
         if let Err(error) = self.drop_bot_messages_to_ended() {
             eprintln!("deck-service: bot の順番待ちを片付けられない: {error}");
         }
@@ -433,8 +449,9 @@ impl Service {
             return;
         }
         // 作業フォルダの worktree をチェックポイントへ戻している間は渡さない（戻し終わったら渡し直す）。
+        // 版の切り替えで止めた会話には、続きの知らせと一緒に渡す（`update_pause.rs`）。
         if let QueueTarget::Session(id) = target
-            && self.ensure_not_restoring(id).is_err()
+            && (self.ensure_not_restoring(id).is_err() || self.awaits_continuation(id))
         {
             return;
         }
@@ -488,21 +505,7 @@ impl Service {
         let delivery = self.delivery();
         let _delivery = lock(&delivery);
         match (target, next) {
-            (QueueTarget::Session(id), Next::User(record)) => {
-                let sent = runtime.send(id, &record.text).map(|_| ());
-                self.pump_locked(runtime);
-                self.finish_record(target, &record, Handed::of(sent), now);
-            }
-            (QueueTarget::Session(id), Next::Old(record)) => {
-                let handed = self.hand_to_session(runtime, id, &[], &record.text, None);
-                self.finish_record(target, &record, handed, now);
-            }
-            (QueueTarget::Session(id), Next::Bot(bot)) => {
-                let own = &bot.message;
-                let handed =
-                    self.hand_to_session(runtime, id, &own.repos, &own.text, Some(&own.id));
-                self.finish_bot_messages(target, std::slice::from_ref(&own.id), handed, now);
-            }
+            (QueueTarget::Session(id), next) => self.hand_next(runtime, id, next, now),
             (QueueTarget::Coordinator(id), Next::User(record)) => {
                 let sent = self.send_to_dot(runtime, id, &record.text, &[]);
                 let handed = match sent {
@@ -526,6 +529,46 @@ impl Service {
             // ためた知らせは、メモリの知らせと一緒に1通にまとめて渡す。
             (QueueTarget::Coordinator(id), Next::Bot(_)) => self.send_dot_results(runtime, id),
         }
+    }
+
+    /// ためた発言を、動ける会話に渡して、列から消す。[`QueueRetry::delivery`] を持ったまま呼ぶ。
+    fn hand_next(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+        next: Next,
+        now: Timestamp,
+    ) {
+        let target = &QueueTarget::Session(id.clone());
+        match next {
+            Next::User(record) => {
+                let sent = self.send_noting(runtime, id, &record.text, &[]).map(|_| ());
+                self.pump_locked(runtime);
+                self.finish_record(target, &record, Handed::of(sent), now);
+            }
+            Next::Old(record) => {
+                let handed = self.hand_to_session(runtime, id, &[], &record.text, None);
+                self.finish_record(target, &record, handed, now);
+            }
+            Next::Bot(bot) => {
+                let own = &bot.message;
+                let handed =
+                    self.hand_to_session(runtime, id, &own.repos, &own.text, Some(&own.id));
+                self.finish_bot_messages(target, std::slice::from_ref(&own.id), handed, now);
+            }
+        }
+    }
+
+    /// 続きを頼む会話の先頭の発言を、知らせと一緒に渡す（#1237）。
+    pub(super) fn hand_with_continuation(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+        next: Next,
+    ) {
+        let delivery = self.delivery();
+        let _delivery = lock(&delivery);
+        self.hand_next(runtime, id, next, self.clock.now());
     }
 
     /// 許可を取り、動ける相手に bot のものかもしれない発言を渡す。`mark` は、渡す直前に「渡している」と書く行。

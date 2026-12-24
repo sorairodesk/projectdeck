@@ -7,6 +7,7 @@ use super::bot_send::*;
 use super::*;
 use crate::coordinator::GLOBAL_COORDINATOR;
 use crate::service::bot_control::scope;
+use crate::service::pause_record::{Blocked, Paused, PausedKind};
 
 const NIGHT: i64 = 8 * 3600;
 
@@ -552,4 +553,150 @@ fn a_pause_right_before_a_permission_is_allowed_leaves_it_open() {
     resume(&h);
     decide(&h);
     assert_eq!(answered(&runtime), 1, "再開後に選べない");
+}
+
+/// 版の切り替えで一時停止した作業（#1237）。
+fn paused(dot: bool) -> (Harness, Shared) {
+    let (h, runtime) = stopped_by_restart();
+    if dot {
+        h.service
+            .assign_worker(&session(), &CoordinatorId(GLOBAL_COORDINATOR.into()));
+    }
+    lock(&h.service.dot_workers).add_paused(Paused::new(
+        session(),
+        h.service.clock.now(),
+        h.service.bot_boot_generation(),
+        PausedKind::Turn,
+    ));
+    (h, runtime)
+}
+
+fn asks(h: &Harness) -> bool {
+    lock(&h.service.dot_workers).asks(&session())
+}
+
+fn continue_once(h: &Harness) {
+    let mut runtime = lock(&h.service.runtime);
+    h.service.deliver_queued(runtime.as_mut());
+}
+
+/// リポジトリの保護が止めるのは bot なので、bot の作業は解けるまで残し、手動の作業には続きを頼む。待つ間も、ほかの
+/// Track の自動の開始は止めない。
+#[test]
+fn protection_holds_the_continuation_of_bot_work_only() {
+    for dot in [true, false] {
+        let (h, runtime) = paused(dot);
+        h.service
+            .bot_test_exclusion(scope::repo_all("example/project-deck"), true);
+        assert!(h.service.continuations_wait());
+        continue_once(&h);
+        assert_eq!(sent(&runtime).len(), usize::from(!dot), "dot={dot}");
+        assert!(!h.service.continuations_wait());
+        assert!(asks(&h), "返事が来るまで残す");
+        h.service.bot_test_clear_exclusions();
+        continue_once(&h);
+        continue_once(&h);
+        let sent = sent(&runtime);
+        assert_eq!(sent.len(), 1, "dot={dot}: {sent:?}");
+        assert!(sent[0].contains("続きを進めてください"));
+        let marked = !lock(&runtime.marks).is_empty();
+        assert_eq!(marked, dot, "手動の作業は bot の停止の対象に入れない");
+    }
+}
+
+/// チェックポイントへ戻している間は待つ。
+#[test]
+fn a_continuation_waits_while_the_folder_is_being_restored() {
+    let (h, runtime) = paused(false);
+    let dir = std::path::PathBuf::from("/tmp");
+    lock(&h.service.restoring).insert(dir.clone());
+    continue_once(&h);
+    assert_eq!(sent(&runtime), Vec::<String>::new());
+    assert!(asks(&h));
+    lock(&h.service.restoring).remove(&dir);
+    continue_once(&h);
+    assert_eq!(sent(&runtime).len(), 1);
+}
+
+/// 頼む前に Track が終わっていれば、頼まない。Track のない作業と、まだ終わっていない Track の作業は、PR が merge
+/// 済みでも、次の段があるかもしれないので頼む。
+#[test]
+fn a_continuation_is_dropped_only_when_every_track_is_done() {
+    for (column, asked) in [
+        (None, true),
+        (Some(Column::InProgress), true),
+        (Some(Column::Done), false),
+    ] {
+        let (h, runtime) = paused(false);
+        if let Some(column) = column {
+            super::withdraw::track(&h, "t", None, column);
+            let bound = WorkBinding {
+                target: BindingTarget::Track(TrackId("t".into())),
+                session: session(),
+            };
+            record(&h, DeckEvent::BindingAdded(bound));
+        }
+        continue_once(&h);
+        assert_eq!(sent(&runtime).len(), usize::from(asked), "{column:?}");
+        assert_eq!(asks(&h), asked, "{column:?}");
+        continue_once(&h);
+        assert_eq!(asks(&h), asked, "{column:?}: また記録した");
+    }
+}
+
+/// 続きを待つ間は、見張りには動いているものとして見せる。相手がターンの途中なら、固まったときに見つけられるように
+/// そのまま見せる。知らせを添えるだけの記録は、終わった扱いも妨げない。
+#[test]
+fn a_waiting_continuation_is_not_a_stall() {
+    let (h, _runtime) = paused(false);
+    let shown = |h: &Harness| {
+        let mut state = lock(&h.service.inner).store.state().unwrap();
+        h.service.show_paused_as_moving(&mut state);
+        state
+            .sessions
+            .iter()
+            .find(|s| s.id == session())
+            .unwrap()
+            .state
+    };
+    let change = |edit: fn(&mut Paused)| {
+        lock(&h.service.dot_workers).change_paused(&session(), |entry| {
+            edit(entry);
+            true
+        });
+    };
+    assert_eq!(shown(&h), SessionState::Queued);
+    assert!(lock(&h.service.dot_workers).is_recorded(&session()));
+    change(|entry| entry.blocked = Some(Blocked::Busy));
+    assert_eq!(shown(&h), SessionState::Unknown);
+    change(|entry| {
+        entry.blocked = None;
+        entry.stopped_by_other();
+    });
+    assert_eq!(shown(&h), SessionState::Unknown);
+    assert!(!lock(&h.service.dot_workers).is_recorded(&session()));
+}
+
+/// #1186：続きを頼む文が順番を待っている間に利用者が進めたら、その文は渡さない。
+#[test]
+fn a_waiting_resume_is_dropped_once_the_user_moves_on() {
+    let (h, runtime) = sending();
+    state(&h, SessionState::Working);
+    {
+        let mut runtime = lock(&h.service.runtime);
+        h.service
+            .bot_send_to_session(
+                runtime.as_mut(),
+                &session(),
+                crate::service::revive::RESUME_TEXT,
+                &[],
+            )
+            .unwrap();
+    }
+    user_says(&h, "こう直して");
+    state(&h, SessionState::Idle);
+    continue_once(&h);
+    state(&h, SessionState::Idle);
+    continue_once(&h);
+    assert_eq!(sent(&runtime), ["こう直して"]);
 }

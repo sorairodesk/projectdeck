@@ -7,8 +7,8 @@ pub use axum::response::Response;
 pub use deck_agent::DotPolicy;
 pub use deck_agent::fake::{FakeAgentRuntime, FakeIdeaDrafter, RuntimeCall};
 pub use deck_agent::{
-    AgentError, AgentRuntime, ImageInput, LaunchSpec, PermissionDecision, PoolLimits, ProcessPool,
-    RemoteHost, SshKeys, StartFrom, StartedSession,
+    AgentError, AgentRuntime, ImageInput, LaunchSpec, PauseStop, PauseView, PermissionDecision,
+    PoolLimits, ProcessPool, RemoteHost, SshKeys, StartFrom, StartedSession, WaitingMessages,
 };
 pub use deck_api::*;
 pub use deck_service::{
@@ -59,6 +59,10 @@ pub struct RuntimeState {
     pub seq: u32,
     /// 別の端末で起動したセッションの端末。終えたときの出来事にも付ける。
     pub hosts: HashMap<SessionId, HostId>,
+    /// 起動したセッションの役割。終えたときの出来事にも付ける。
+    pub roles: HashMap<SessionId, SessionRole>,
+    /// 発言を渡したときに続けて出す出来事（本物はターンの途中になる）。
+    pub on_send: HashMap<SessionId, Vec<DeckEvent>>,
     /// 閉じたときに出す出来事（本物の CLI が閉じるときに権限の確認を取り下げるのを真似る）。
     pub on_close: HashMap<SessionId, Vec<DeckEvent>>,
     /// 権限の確認に答えたときに、続けて出す出来事（答えの途中でほかの状態が変わる場合の代わり）。
@@ -101,6 +105,34 @@ impl AgentRuntime for TestRuntime {
         self.0.lock().unwrap().fake.live_sessions()
     }
 
+    fn parked_sessions(&self) -> Vec<SessionId> {
+        self.0.lock().unwrap().fake.parked_sessions()
+    }
+
+    fn set_pausing(&mut self, id: &SessionId, pausing: bool) -> Result<(), AgentError> {
+        self.0.lock().unwrap().fake.set_pausing(id, pausing)
+    }
+
+    fn pause_view(&self, id: &SessionId) -> Option<PauseView> {
+        self.0.lock().unwrap().fake.pause_view(id)
+    }
+
+    fn take_stops(&mut self) -> Vec<PauseStop> {
+        self.0.lock().unwrap().fake.take_stops()
+    }
+
+    fn unstarted_sessions(&self) -> Vec<SessionId> {
+        self.0.lock().unwrap().fake.unstarted_sessions()
+    }
+
+    fn take_waiting(&mut self) -> Vec<WaitingMessages> {
+        self.0.lock().unwrap().fake.take_waiting()
+    }
+
+    fn left_nothing(&self, id: &SessionId) -> bool {
+        self.0.lock().unwrap().fake.left_nothing(id)
+    }
+
     fn background_sessions(&self) -> Vec<SessionId> {
         self.0.lock().unwrap().background.clone()
     }
@@ -122,6 +154,7 @@ impl AgentRuntime for TestRuntime {
         let mut session = session(&started.id.0, SessionState::Idle);
         session.ownership = Ownership::Owned(OwnedProcess { pid: started.pid });
         session.role = Some(role);
+        state.roles.insert(started.id.clone(), role);
         session.cwd = Some(cwd);
         session.effort = effort;
         if let Some(host) = remote {
@@ -153,6 +186,8 @@ impl AgentRuntime for TestRuntime {
         state.seq += 1;
         let message = message(&id.0, state.seq, vec![text_block(text)]);
         state.pending.push_back(DeckEvent::MessageAppended(message));
+        let after = state.on_send.remove(id).unwrap_or_default();
+        state.pending.extend(after);
         Ok(outcome)
     }
 
@@ -204,6 +239,7 @@ impl AgentRuntime for TestRuntime {
         }
         let mut session = session(&id.0, SessionState::Done);
         session.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+        session.role = state.roles.get(id).copied();
         if let Some(host) = state.hosts.get(id) {
             session.host = host.clone();
         }
@@ -784,6 +820,14 @@ pub fn harness_on_host(
 
 /// `data_dir` のデータベース・bot の記憶・知らせの記録で組み立てる（同じ場所で開き直すと、Deck の再起動になる）。
 pub fn harness_in_data_dir(data_dir: &std::path::Path) -> Harness {
+    harness_in_data_dir_on(data_dir, Arc::new(deck_service::UnwiredHostObserver))
+}
+
+/// [`harness_in_data_dir`] を、`host` の上で動かす。
+pub fn harness_in_data_dir_on(
+    data_dir: &std::path::Path,
+    host: Arc<dyn deck_service::HostObserver>,
+) -> Harness {
     let location = StoreLocation {
         database: data_dir.join("deck.sqlite3"),
         backup_dir: data_dir.join("backups"),
@@ -801,7 +845,7 @@ pub fn harness_in_data_dir(data_dir: &std::path::Path) -> Harness {
                 work_permission_mode: Some("bypassPermissions".into()),
                 ..DefaultModels::default()
             },
-            host: Arc::new(deck_service::UnwiredHostObserver),
+            host,
             process: None,
         },
     )

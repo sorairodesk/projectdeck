@@ -6,8 +6,9 @@
 //! - 停止と保護の確認は、起動の門（[`super::bot_control::gate`]）の読み取りロックの中で行い、渡し終えるまで持つ。
 //!   停止は門の書き込みロックの中でフェンスを閉じるので、送信は「閉じる前に済んだ」か「行われない」のどちらかに
 //!   なる。
-//! - `runtime.send` を bot の文で呼ぶのは [`Service::bot_deliver`] だけ。渡す前に、その実行を「bot の仕事を受けた」と
-//!   停止ポートに記録するので、閉じる前に始まったターンは停止の確認対象に入る。
+//! - bot の文を CLI に渡すのは [`Service::bot_deliver`] と、版の切り替えで止めた作業の続き（`update_pause.rs`）だけ。
+//!   渡す前に、その実行を「bot の仕事を受けた」と停止ポートに記録するので、閉じる前に始まったターンは停止の確認対象に
+//!   入る。
 //! - すぐに渡せない文は `ProcessPool` にためず、`bot_outbox`（[`deck_store::BotOutboxStore`]）に入れる。渡すのは
 //!   `send_queue.rs` の配送で、確認をやり直してから、同じ [`Service::bot_deliver`] で渡す。
 
@@ -278,7 +279,9 @@ impl Service {
             return Ok(BotSent::Held);
         }
         let draining = self.draining();
-        if !draining && let Err(error) = self.revive_if_unknown(runtime, id, StartedBy::Bot) {
+        // 版の切り替えで止めた会話は、枠が空くまで起こさない。空いたら、続きの知らせと一緒に渡す（#1237）。
+        let later = draining || (lock(&self.dot_workers).asks(id) && !runtime.can_run_now(id));
+        if !later && let Err(error) = self.revive_if_unknown(runtime, id, StartedBy::Bot) {
             // 起こし直しは停止ポートのフェンスを通る。止まったために断られたのなら、失敗ではない。
             return if self.bot_running() {
                 Err(error)
@@ -291,7 +294,7 @@ impl Service {
             return Ok(BotSent::Held);
         };
         let queue = QueueTarget::Session(id.clone());
-        let ready = !draining
+        let ready = !later
             && !session_busy(self.owned_session(id)?.state)
             && !self.has_deliverable(&queue)?
             && runtime.can_run_now(id);
@@ -321,7 +324,7 @@ impl Service {
         text: &str,
     ) -> Result<SendOutcome, AgentError> {
         runtime.mark_bot_work(id)?;
-        runtime.send(id, text)
+        self.send_noting(runtime, id, text, &[])
     }
 
     /// bot の文を `bot_outbox` に足す。保存だけで、渡すときに停止と保護を確かめる。

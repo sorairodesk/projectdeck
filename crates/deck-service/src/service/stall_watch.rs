@@ -1305,7 +1305,8 @@ impl Service {
         if !lock(&self.stall_watch).due(now) {
             return Ok(());
         }
-        let state = lock(&self.inner).store.state()?;
+        let mut state = lock(&self.inner).store.state()?;
+        self.show_paused_as_moving(&mut state);
         let todo = self.waiting_todo(&state);
         let busy = self.busy_workers(&state);
         let go_ahead = self.devices.go_ahead();

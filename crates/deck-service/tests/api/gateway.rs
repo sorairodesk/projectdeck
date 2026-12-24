@@ -241,7 +241,7 @@ async fn agents_reach_only_the_work_sessions_of_adopted_issues() {
     let (_, said) = h.sent().pop().unwrap();
     assert!(said.starts_with("［Deck の窓口から：muse］"), "{said}");
     // 版の切り替えの前のドレインの間は、渡さずに順番待ちにためる。
-    h.service.start_drain(600).unwrap();
+    h.service.start_drain(600, false).unwrap();
     let before = h.sent().len();
     let (is_error, held) =
         gateway_tool(&app, &muse, "send_to_session", send(&adopted, "あとで")).await;

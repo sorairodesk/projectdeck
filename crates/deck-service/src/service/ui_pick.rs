@@ -708,7 +708,7 @@ impl Service {
                         queued: outcome.queued,
                     });
                 }
-                let sent = runtime.send_with_images(&session, &message(note), &images);
+                let sent = self.send_noting(runtime, &session, &message(note), &images);
                 // 失敗しても、起こした分の出来事と状態を保存する。
                 self.pump_locked(runtime);
                 let outcome = sent.map_err(agent_error)?;

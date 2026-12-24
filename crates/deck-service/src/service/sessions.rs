@@ -146,9 +146,11 @@ impl Service {
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
         self.refresh_locked(&mut inner, now)?;
+        let mut session = self.find_session(&inner, id)?;
+        self.show_paused(&mut session);
         Ok(SessionResponse {
             generated_at: now,
-            session: self.find_session(&inner, id)?,
+            session,
             agent_configs: self.agent_configs_of(&inner, id)?,
             launches: self.launches_of(&inner, id),
         })
@@ -926,6 +928,14 @@ impl Service {
                 self.mark_attachments_sent(&prepared);
                 return Ok((outcome, Vec::new()));
             }
+            // 版の切り替えで止めた会話に枠がなければ、プールの順番待ちに入れず、続きの知らせと一緒に渡せるまで
+            // 保存先にためる（#1237）。
+            if lock(&self.dot_workers).asks(id) && !runtime.can_run_now(id) {
+                let target = deck_store::QueueTarget::Session(id.clone());
+                let outcome = self.enqueue_message(target, &text, &request.idempotency_key)?;
+                self.mark_attachments_sent(&prepared);
+                return Ok((outcome, Vec::new()));
+            }
             // 前の実行が持っていたセッションは、同じ会話を `--resume` で起こし直してから送る。
             let state = match state {
                 SessionState::Unknown => {
@@ -940,7 +950,14 @@ impl Service {
                 self.mark_attachments_sent(&prepared);
                 return Ok((outcome, Vec::new()));
             }
-            let outcome = runtime.send(id, &text).map_err(agent_error)?;
+            let sent = self.send_noting(runtime.as_mut(), id, &text, &[]);
+            // 届いていれば利用者が進めたので、古い続きを頼まない（#1186）。
+            if matches!(sent, Err(AgentError::DeliveryUnknown))
+                && let Err(error) = self.user_moved(id)
+            {
+                eprintln!("deck-service: {id} の再開の判断待ちを閉じられない: {error}");
+            }
+            let outcome = sent.map_err(agent_error)?;
             self.mark_attachments_sent(&prepared);
             self.pump_locked(runtime.as_mut());
             Ok((outcome, Vec::new()))
@@ -955,8 +972,14 @@ impl Service {
 
     pub fn interrupt_session(&self, id: &SessionId) -> Result<SessionResponse, ApiError> {
         let mut runtime = lock(&self.runtime);
+        // 版の切り替えの準備で止まったばかりなら、先に記録してから取り消す（#1237）。
+        self.pump_locked(runtime.as_mut());
         let state = self.owned_session(id)?.state;
-        runtime.interrupt(id).map_err(agent_error)?;
+        let interrupted = runtime.interrupt(id);
+        // 続きを待つだけの会話は、プロセスがなくても止められる。
+        if !self.drop_continuation(runtime.as_mut(), id) {
+            interrupted.map_err(agent_error)?;
+        }
         // 起こす順番を待っているあいだの中断は、ためた発言も取り消す（起動の発言と同じ扱い）。
         if state == SessionState::Queued {
             self.drop_queue(&deck_store::QueueTarget::Session(id.clone()))?;
@@ -969,7 +992,10 @@ impl Service {
     /// 閉じる要求は、成功として今の状態を返す。
     pub fn close_session(&self, id: &SessionId) -> Result<SessionResponse, ApiError> {
         let mut runtime = lock(&self.runtime);
+        self.pump_locked(runtime.as_mut());
         let session = self.owned_session(id)?;
+        // 閉じて終わる会話を、続きを頼むために残さない（#1237）。
+        self.forget_paused(id);
         let closed = runtime.close(id);
         self.pump_locked(runtime.as_mut());
         match closed {
@@ -977,7 +1003,8 @@ impl Service {
                 if is_ended(session.state) || session.state == SessionState::Unknown => {}
             closed => closed.map_err(agent_error)?,
         }
-        // 再起動で出し直した再開の判断待ちと、続きの頼みは、もう要らない。
+        // 再起動で出し直した再開の判断待ちと、続きの頼みは、もう要らない。閉じている間に止まったものも外す。
+        self.forget_paused(id);
         self.user_moved(id)?;
         self.session(id)
     }

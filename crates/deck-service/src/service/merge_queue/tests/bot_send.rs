@@ -19,7 +19,7 @@ use deck_agent::fake::RuntimeCall;
 #[derive(Clone, Default)]
 pub(super) struct Shared {
     pub(super) fake: Arc<Mutex<FakeAgentRuntime>>,
-    marks: Arc<Mutex<Vec<SessionId>>>,
+    pub(super) marks: Arc<Mutex<Vec<SessionId>>>,
     /// 次の送信を、この失敗にする。
     pub(super) fail_send: Arc<Mutex<Option<AgentError>>>,
 }

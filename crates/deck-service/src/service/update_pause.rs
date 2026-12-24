@@ -1,0 +1,780 @@
+//! 版を切り替える前に作業を一時停止し、切り替えたあとに続きを頼む（#1237、docs/release-switch.md）。
+//!
+//! 一時停止のドレイン（`POST /v2/drain` の `pause`）の間、動いている作業の全部に印を付ける。印の付いた作業は、
+//! いま動いている操作が終わったところで自分から止まる（`deck-agent` の `pause.rs`）。止まったものは
+//! `interrupted.json` に記録し（`pause_record.rs`）、ドレインが終わったら続きを頼む。切り替えたあとの版でも、
+//! 見送ったときでも、途中でサービスが落ちたあとでも、頼む道は同じ（[`Service::continue_paused`]）。
+//!
+//! - 記録は、渡した時でなく、Claude の最初の返事が来た時に外す。渡した直後に版を戻したり落ちたりしても、続きと
+//!   失った裏の作業の一覧が消えないようにするため。返事が一度も来ていなければ、頼み直しても仕事は重ならない。
+//! - bot の作業は起動の門（#773）を通す。手動の作業は、利用者の発言と同じ道で渡す。
+//! - 続きは、プールや `bot_outbox` の順番待ちに入れず、すぐ渡せるときだけ渡す。待っている間に版を戻すと消えるため。
+//! - 利用者の発言が先にあれば、知らせと1つにまとめて渡す（[`Service::send_noting`]）。
+
+use std::collections::HashMap;
+
+use deck_agent::{AgentError, AgentRuntime, ImageInput, PauseKind, PauseView, StartedBy};
+use deck_api::*;
+use deck_store::{QueueTarget, StoredState};
+use serde_json::{Value, json};
+
+use super::dot_workers::{Milestone, auto_started};
+use super::pause_record::{Asked, Blocked, Paused, PausedKind, Task};
+use super::restart_record::reason;
+use super::revive::previous_process_running;
+use super::send_queue::{Next, session_busy};
+use super::settle::tracks_finished;
+use super::{Service, agent_error, is_ended, lock};
+
+/// 1回に起こし直す数。起こす間は `runtime` のロックを持つので、ほかの操作を長く待たせない。
+const WAKE_AT_ONCE: usize = 2;
+
+/// 渡してからこれだけ返事がなければ、届いたか分からないとする。前のプロセスが消えるのを待つ長さも同じ。
+const GIVE_UP_SECS: i64 = 10 * 60;
+
+/// ターンの外で裏の作業だけが動いていた会話を起こすのは、最後のターンからこれまで（2時間）。開発サーバーだけが
+/// 残る会話を、更新のたびに起こさないため。
+const BACKGROUND_ASK_SECS: i64 = 2 * 60 * 60;
+
+/// 一時停止のドレインの様子。
+#[derive(Debug, Default)]
+pub(super) struct UpdatePause {
+    /// 今のドレインは、一時停止もする。
+    pub wanted: bool,
+    /// 印を合わせたセッションと、作業用か（作業用だけに印を付ける）。
+    marked: HashMap<SessionId, bool>,
+    /// 起動のあと、止まった作業に続きを頼む回が、もう一度は回った。
+    pub reported: bool,
+}
+
+/// 続きを頼もうとした結果。
+enum Outcome {
+    /// 渡した。
+    Asked,
+    /// 今は渡せない。次の回にもう一度見る。
+    Later(Option<Blocked>),
+    /// やり直しても直らない。
+    Failed(String),
+    /// 届いたか分からない。
+    Unconfirmed,
+    /// もう頼まなくてよい。
+    Done,
+}
+
+impl Service {
+    /// 一時停止のドレインの間か。bot の停止中は、止めた作業を起こし直せない（#773）ので、一時停止しない。
+    pub(super) fn pausing(&self) -> bool {
+        lock(&self.update_pause).wanted && self.draining() && self.bot_running()
+    }
+
+    /// 動いている作業に一時停止の印を付ける。ドレインの間でなければ、付けた印を外す。
+    pub(super) fn mark_pausing(&self, runtime: &mut dyn AgentRuntime) {
+        if !self.pausing() {
+            let marked = std::mem::take(&mut lock(&self.update_pause).marked);
+            for (id, _) in marked.into_iter().filter(|(_, work)| *work) {
+                // 止まったか終わった会話なら、印ごと消えている。
+                let _ = runtime.set_pausing(&id, false);
+            }
+            return;
+        }
+        let live = runtime.live_sessions();
+        let mut marked = lock(&self.update_pause).marked.clone();
+        if live.iter().any(|id| !marked.contains_key(id)) {
+            let Ok(state) = lock(&self.inner).store.state() else {
+                return;
+            };
+            for session in &state.sessions {
+                if live.contains(&session.id) {
+                    let work = session.role == Some(SessionRole::Work);
+                    marked.insert(session.id.clone(), work);
+                }
+            }
+            lock(&self.update_pause).marked = marked.clone();
+        }
+        // 途中で起きたプロセスにも付くように、毎回付け直す。
+        for id in live.iter().filter(|id| marked.get(*id) == Some(&true)) {
+            let _ = runtime.set_pausing(id, true);
+        }
+    }
+
+    /// ドレインの様子に、一時停止のことを足す。
+    pub(super) fn pause_status(&self, runtime: &dyn AgentRuntime, state: &StoredState) -> Value {
+        let now = self.clock.now();
+        let secs = |since: Option<Timestamp>| since.map(|at| at.secs_until(now).max(0));
+        let live = runtime.live_sessions();
+        let mut waiting_on = Vec::new();
+        let mut background = Vec::new();
+        for session in state.sessions.iter().filter(|s| live.contains(&s.id)) {
+            let view = runtime.pause_view(&session.id);
+            if blocks(session.state, view.as_ref()) {
+                let tool = view.as_ref().and_then(|view| view.tools.first());
+                waiting_on.push(json!({
+                    "session": session.id,
+                    "tool": tool.map(|tool| &tool.name),
+                    "secs": secs(tool.map(|tool| tool.since)),
+                }));
+            }
+            for task in view.iter().flat_map(|view| &view.background) {
+                if !task.ambient {
+                    background.push(json!({
+                        "kind": task.kind, "secs": secs(task.since), "stopped": false,
+                    }));
+                }
+            }
+        }
+        let workers = lock(&self.dot_workers);
+        let paused = workers.all_paused();
+        for task in paused.iter().flat_map(|p| p.stopped_tasks()) {
+            background.push(json!({
+                "kind": task.kind, "secs": secs(task.since), "stopped": true,
+            }));
+        }
+        json!({
+            "blocking": waiting_on.len(),
+            "waiting_on": waiting_on,
+            "paused": paused.iter().filter(|p| p.ask).count(),
+            "background": background,
+            "unstarted": runtime.unstarted_sessions().len(),
+        })
+    }
+
+    /// 一時停止で止まった作業と、続きへの返事を記録する。`pump_locked` が、出来事を記録したあとに呼ぶ。
+    pub(super) fn note_pauses(&self, runtime: &mut dyn AgentRuntime, events: &[DeckEvent]) {
+        let stops = runtime.take_stops();
+        if stops.is_empty() && lock(&self.dot_workers).all_paused().is_empty() {
+            return;
+        }
+        // 返事が来たものを先に外す。同じ回でまた止まっていれば、新しい記録になる。
+        for event in events {
+            if let DeckEvent::MessageAppended(message) = event
+                && message.role == MessageRole::Assistant
+                && message.parent_tool_use_id.is_none()
+                && self.is_answer(&message.session, message.turn_id.as_ref())
+            {
+                self.forget_paused(&message.session);
+            }
+        }
+        for stop in stops {
+            let id = &stop.session;
+            let work = self
+                .owned_session(id)
+                .is_ok_and(|s| s.role == Some(SessionRole::Work));
+            if !work {
+                continue;
+            }
+            let kind = match (stop.kind, stop.own_turn) {
+                (PauseKind::AgentsOnly, _) => PausedKind::Background,
+                (PauseKind::Turn, true) => PausedKind::OwnTurn,
+                (PauseKind::Turn, false) => PausedKind::Turn,
+            };
+            let mut entry = Paused::new(id.clone(), stop.at, self.bot_boot_generation(), kind);
+            entry.ask = !stop.stopped_by_other;
+            entry.open = stop.tools;
+            let agents = &stop.agents;
+            entry.background = agents.iter().map(Task::stopped).collect();
+            self.keep_paused(runtime, entry, stop.stopped_by_other);
+        }
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        for event in events {
+            match event {
+                DeckEvent::TurnFinished(done)
+                    if self.is_answer(&done.session, done.turn_id.as_ref()) =>
+                {
+                    match done.stop_reason.as_deref() {
+                        // ドレインで止まったか、だれかが止めた。残っていれば、また頼む。
+                        Some("interrupted") => {
+                            lock(&self.dot_workers).change_paused(&done.session, |entry| {
+                                entry.asked = None;
+                                true
+                            });
+                        }
+                        // すぐあとに、終わった記録が続く。
+                        Some("process_exited") => {}
+                        // フックが断ったなど。頼み直しても同じになる。
+                        _ => self.give_up(runtime, &done.session, "返事のないまま終わった"),
+                    }
+                }
+                DeckEvent::SessionUpdated(session)
+                    if is_ended(session.state) && lock(&self.dot_workers).asks(&session.id) =>
+                {
+                    // 自分で終わったプロセス。終わった記録のままだと、二度と起こせない。
+                    self.keep_resumable(std::slice::from_ref(&session.id));
+                    let gone = runtime.left_nothing(&session.id);
+                    let mut over = false;
+                    lock(&self.dot_workers).change_paused(&session.id, |entry| {
+                        entry.process_gone(gone);
+                        over = entry.exited();
+                        true
+                    });
+                    if over {
+                        self.give_up(runtime, &session.id, "続きの返事の前に、続けて終わった");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `turn` は、続きか知らせを渡したターンか。
+    fn is_answer(&self, id: &SessionId, turn: Option<&TurnId>) -> bool {
+        let workers = lock(&self.dot_workers);
+        let asked = workers.paused(id).and_then(|entry| entry.asked.as_ref());
+        turn.is_some() && asked.is_some_and(|asked| asked.turn.as_ref() == turn)
+    }
+
+    /// 止まった記録を足す。裏の作業の一覧は、今の様子に合わせる。
+    fn keep_paused(&self, runtime: &dyn AgentRuntime, entry: Paused, stopped_by_other: bool) {
+        let id = entry.session.clone();
+        let view = runtime.pause_view(&id);
+        let gone = runtime.left_nothing(&id);
+        {
+            let mut workers = lock(&self.dot_workers);
+            workers.add_paused(entry);
+            workers.change_paused(&id, |entry| {
+                match &view {
+                    Some(view) => entry.refresh(&view.background),
+                    None => entry.process_gone(gone),
+                }
+                if stopped_by_other {
+                    entry.stopped_by_other();
+                }
+                entry.ask || entry.worth_keeping()
+            });
+        }
+        self.show_again(&id);
+    }
+
+    /// サービスを止める直前に、止めると失われるものを記録する。閉じたあとの版が、続きを頼むか、次の発言に知らせを
+    /// 添える。ドレインの途中で記録すると、見送ったときに事実と違う文が届く。
+    pub(super) fn record_paused_on_stop(&self, runtime: &dyn AgentRuntime, held: &[SessionId]) {
+        let Ok(state) = lock(&self.inner).store.state() else {
+            return;
+        };
+        let now = self.clock.now();
+        let boot = self.bot_boot_generation();
+        for session in &state.sessions {
+            let id = &session.id;
+            if session.role != Some(SessionRole::Work) || !held.contains(id) {
+                continue;
+            }
+            let view = runtime.pause_view(id);
+            let known = view.is_some();
+            let view = view.unwrap_or_default();
+            let running: Vec<_> = view.background.iter().filter(|t| !t.ambient).collect();
+            let new = |kind| Paused::new(id.clone(), now, boot, kind);
+            let tools = || view.tools.iter().map(|tool| tool.name.clone()).collect();
+            let entry = match session.state {
+                SessionState::WaitingPermission | SessionState::WaitingInput => {
+                    // 答えを待っている操作そのものは、再開の判断待ちが知らせる（#331）。
+                    let mut open: Vec<String> = tools();
+                    let asked = state.open_attention.iter().find_map(|a| {
+                        let permission = a.permission.as_ref()?;
+                        (a.session.as_ref() == Some(id)).then_some(&permission.tool_name)
+                    });
+                    let asked = asked.and_then(|name| open.iter().position(|tool| tool == name));
+                    if let Some(at) = asked.or((!open.is_empty()).then_some(0)) {
+                        open.remove(at);
+                    }
+                    let mut entry = new(PausedKind::Waiting);
+                    entry.ask = false;
+                    entry.open = open;
+                    Some(entry).filter(|e| !e.open.is_empty() || !running.is_empty())
+                }
+                _ if view.in_turn || (!known && session.state == SessionState::Working) => {
+                    let mut entry = new(match view.own_turn {
+                        true => PausedKind::OwnTurn,
+                        false => PausedKind::Turn,
+                    });
+                    entry.ask = !view.stopped_by_other;
+                    entry.open = tools();
+                    Some(entry)
+                }
+                _ if lock(&self.dot_workers).paused(id).is_some() => {
+                    lock(&self.dot_workers).change_paused(id, |entry| {
+                        if known {
+                            entry.refresh(&view.background);
+                        }
+                        entry.ask || entry.worth_keeping()
+                    });
+                    None
+                }
+                _ if !running.is_empty() && !tracks_finished(&state, id) => {
+                    let mut entry = new(PausedKind::Background);
+                    let recent = view
+                        .turn_ended
+                        .is_none_or(|at| at.secs_until(now) < BACKGROUND_ASK_SECS);
+                    entry.ask = recent && !view.stopped_by_other;
+                    Some(entry)
+                }
+                _ => None,
+            };
+            if let Some(entry) = entry {
+                let stopped = view.stopped_by_other;
+                self.keep_paused(runtime, entry, stopped);
+            }
+        }
+    }
+
+    /// 閉じ終えた会話の裏の作業を、確かめた分だけ「止まった」にする。残りは次の版が確かめる。
+    pub(super) fn settle_closed_on_stop(&self, runtime: &dyn AgentRuntime, held: &[SessionId]) {
+        for id in held {
+            let gone = !self.is_remote(id) && runtime.left_nothing(id);
+            lock(&self.dot_workers).change_paused(id, |entry| {
+                entry.process_gone(gone);
+                true
+            });
+        }
+    }
+
+    /// 止めた会話に渡そうとして、メモリで順番を待っている発言を、保存先の順番待ちに移す。
+    pub(super) fn keep_waiting_messages(&self, runtime: &mut dyn AgentRuntime) {
+        for waiting in runtime.take_waiting() {
+            let id = &waiting.session;
+            let dot = lock(&self.dots)
+                .iter()
+                .find(|(_, entry)| entry.session().as_ref() == Some(id))
+                .map(|(dot, _)| dot.clone());
+            let target = dot.map_or_else(
+                || QueueTarget::Session(id.clone()),
+                QueueTarget::Coordinator,
+            );
+            for (text, images) in &waiting.messages {
+                if !images.is_empty() {
+                    eprintln!("deck-service: {id} への発言の画像は、順番待ちに残せない");
+                }
+                if let Err(error) = self.hold_while_draining(target.clone(), text) {
+                    eprintln!(
+                        "deck-service: {id} への発言を順番待ちに残せない: {}",
+                        error.message
+                    );
+                }
+            }
+        }
+    }
+
+    /// 裏の作業が止まったかを、確かめられるところまで確かめる。会話を起こす前と、知らせを渡す前に呼ぶ。`runtime` の
+    /// ほかのロックを持たずに呼ぶ。
+    pub(super) fn settle_lost(&self, runtime: &dyn AgentRuntime, id: &SessionId) {
+        let Some(entry) = lock(&self.dot_workers).paused(id).cloned() else {
+            return;
+        };
+        let started =
+            runtime.live_sessions().contains(id) || runtime.parked_sessions().contains(id);
+        let remote = self.is_remote(id);
+        // 今の起動で起こす前なら、残っているとしても前の起動のもの。
+        let earlier =
+            !started && !remote && entry.unconfirmed() && self.earlier_run_ended(id, entry.boot);
+        let alive = runtime.pause_view(id).is_some();
+        let gone = !remote && runtime.left_nothing(id);
+        lock(&self.dot_workers).change_paused(id, |entry| {
+            if !alive {
+                entry.process_gone(gone);
+            }
+            if earlier {
+                entry.confirm_stopped();
+            }
+            true
+        });
+    }
+
+    /// 別の端末で動かす会話か。接続先に残ったものは、ここからは分からない。
+    fn is_remote(&self, id: &SessionId) -> bool {
+        self.owned_session(id)
+            .is_ok_and(|session| self.devices.find(&session.host).is_some())
+    }
+
+    /// 会話に発言を渡す。版の切り替えで止めた記録があれば、知らせを1つにまとめて渡し、返事を待つ。
+    pub(super) fn send_noting(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+    ) -> Result<SendOutcome, AgentError> {
+        // コマンドに知らせを足すと、コマンドの引数になる。
+        let noted = !text.starts_with('/') && {
+            self.settle_lost(runtime, id);
+            let workers = lock(&self.dot_workers);
+            workers.paused(id).is_some_and(|e| e.asked.is_none())
+        };
+        let mut send = |text: &str| match images {
+            [] => runtime.send(id, text),
+            images => runtime.send_with_images(id, text, images),
+        };
+        if !noted {
+            return send(text);
+        }
+        let text = lock(&self.dot_workers)
+            .paused(id)
+            .map_or_else(|| text.to_string(), |entry| entry.attach(text));
+        let sent = send(&text);
+        self.note_sent(id, &sent);
+        sent
+    }
+
+    /// 知らせを渡した結果を覚える。
+    fn note_sent(&self, id: &SessionId, sent: &Result<SendOutcome, AgentError>) {
+        match sent {
+            Ok(outcome) => {
+                let asked = Asked {
+                    turn: outcome.turn_id.clone(),
+                    at: self.clock.now(),
+                };
+                lock(&self.dot_workers).change_paused(id, |entry| {
+                    entry.asked = Some(asked);
+                    entry.blocked = None;
+                    true
+                });
+            }
+            // その実行には二度と書けないので、残すと永久に待つ。
+            Err(AgentError::DeliveryUnknown) => self.forget_paused(id),
+            Err(_) => {}
+        }
+    }
+
+    /// 続きをまだ頼んでいない会話か。ためた発言は、続きと一緒に渡す。
+    pub(super) fn awaits_continuation(&self, id: &SessionId) -> bool {
+        lock(&self.dot_workers)
+            .paused(id)
+            .is_some_and(|entry| entry.ask && entry.asked.is_none())
+    }
+
+    /// 続きを頼む相手が残っていて、新しい作業を待たせるか。返事を待つだけのものと、わけがあって頼めないものは、
+    /// 1件のためにほかを止めないよう数えない。起動の直後は、止まった作業を見る回が先に回るまで待たせる（#877）。
+    pub(super) fn continuations_wait(&self) -> bool {
+        let reported = lock(&self.update_pause).reported;
+        let workers = lock(&self.dot_workers);
+        (!reported && workers.has_interrupted()) || workers.all_paused().iter().any(Paused::waits)
+    }
+
+    /// 続きを頼むまでの作業を、見張りには動いているものとして見せる。相手がターンの途中なら、そのまま見せる。
+    pub(super) fn show_paused_as_moving(&self, state: &mut StoredState) {
+        let workers = lock(&self.dot_workers);
+        for session in &mut state.sessions {
+            let hidden = workers
+                .paused(&session.id)
+                .is_some_and(|entry| entry.ask && entry.blocked != Some(Blocked::Busy));
+            if hidden {
+                session.state = SessionState::Queued;
+            }
+        }
+    }
+
+    /// 返すセッションに、更新のため一時停止した時刻を入れる。
+    pub(super) fn show_paused(&self, session: &mut AgentSession) {
+        session.paused_for_update = lock(&self.dot_workers)
+            .paused(&session.id)
+            .filter(|entry| entry.ask)
+            .map(|entry| entry.since);
+    }
+
+    pub(super) fn show_paused_in(&self, event: &mut DeckEvent) {
+        if let DeckEvent::SessionUpdated(session) = event {
+            self.show_paused(session);
+        }
+    }
+
+    /// 一時停止の出入りを画面に出すため、会話の今の版をもう一度配る。
+    fn show_again(&self, id: &SessionId) {
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        let Ok(session) = self.find_session(&inner, id) else {
+            return;
+        };
+        if let Err(error) = self.record(&mut inner, now, DeckEvent::SessionUpdated(session)) {
+            eprintln!("deck-service: {id} の一時停止を配れない: {error}");
+        }
+    }
+
+    /// 記録を外す。
+    pub(super) fn forget_paused(&self, id: &SessionId) {
+        let mut shown = false;
+        lock(&self.dot_workers).change_paused(id, |entry| {
+            shown = entry.ask;
+            false
+        });
+        if shown {
+            self.show_again(id);
+        }
+    }
+
+    /// 利用者か bot が会話を止めたので、続きを頼まない。伝えることがあれば、次の発言に添えるために残す。続きを待って
+    /// いた会話なら `true`。
+    pub(super) fn drop_continuation(&self, runtime: &dyn AgentRuntime, id: &SessionId) -> bool {
+        if !lock(&self.dot_workers).asks(id) {
+            return false;
+        }
+        self.settle_lost(runtime, id);
+        lock(&self.dot_workers).change_paused(id, |entry| {
+            entry.stopped_by_other();
+            entry.worth_keeping()
+        });
+        self.show_again(id);
+        true
+    }
+
+    /// 版の切り替えで止めた作業に、続きを頼む。`runtime` のロックを持ったまま、`deliver_queued` から呼ぶ
+    /// （ドレインの間は呼ばれない）。bot の停止中も、手動の作業には頼む。
+    pub(super) fn continue_paused(&self, runtime: &mut dyn AgentRuntime) {
+        if lock(&self.dot_workers).all_paused().is_empty()
+            || self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let entries = lock(&self.dot_workers).all_paused().to_vec();
+        let mut woken = 0;
+        for entry in entries {
+            let id = &entry.session;
+            if !entry.ask {
+                // 知らせを添える相手がもういない。
+                if self.owned_session(id).map_or(true, |s| is_ended(s.state)) {
+                    self.forget_paused(id);
+                }
+                continue;
+            }
+            let outcome = self.continue_one(runtime, &entry, &mut woken);
+            match outcome {
+                Outcome::Asked | Outcome::Done => {}
+                Outcome::Later(blocked) => {
+                    let now = self.clock.now();
+                    lock(&self.dot_workers).change_paused(id, |entry| {
+                        entry.blocked = blocked;
+                        match blocked {
+                            Some(Blocked::Process) => entry.process_seen.get_or_insert(now),
+                            _ => return true,
+                        };
+                        true
+                    });
+                }
+                Outcome::Failed(why) => self.give_up(runtime, id, &why),
+                Outcome::Unconfirmed => {
+                    self.tell_unconfirmed_resume(id);
+                    self.close_continuation(runtime, id, &Milestone::Unconfirmed);
+                }
+            }
+        }
+    }
+
+    /// 止めた会話1つに、続きを頼む。
+    fn continue_one(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        entry: &Paused,
+        woken: &mut usize,
+    ) -> Outcome {
+        let id = &entry.session;
+        let now = self.clock.now();
+        if let Some(asked) = &entry.asked {
+            return match asked.at.secs_until(now) >= GIVE_UP_SECS {
+                true => Outcome::Unconfirmed,
+                false => Outcome::Asked,
+            };
+        }
+        let state = match lock(&self.inner).store.state() {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("deck-service: 続きを頼む作業の状態を読めない: {error}");
+                return Outcome::Later(None);
+            }
+        };
+        let session = state.sessions.iter().find(|s| &s.id == id);
+        let Some(session) = session.filter(|s| !is_ended(s.state)) else {
+            self.forget_paused(id);
+            return Outcome::Done;
+        };
+        if tracks_finished(&state, id) {
+            self.forget_paused(id);
+            self.record_restart_handling(id, RestartAction::Left, reason::WORK_FINISHED);
+            return Outcome::Done;
+        }
+        if runtime.write_unknown(id) {
+            self.tell_resume(
+                id,
+                "続きを頼めていない。この会話のプロセスは、前の書き込みが届いたか分からないので、閉じてから送る",
+            );
+            self.forget_paused(id);
+            self.record_restart_handling(id, RestartAction::Left, reason::RESUME_STUCK);
+            return Outcome::Done;
+        }
+        // ためた発言があれば、先頭の1つと一緒に渡す。だれの発言かで、渡す道が決まる。
+        let target = QueueTarget::Session(id.clone());
+        let next = match self.next_waiting(&target) {
+            Ok(next) => next,
+            Err(error) => {
+                eprintln!("deck-service: 順番待ちを読めない: {error}");
+                return Outcome::Later(None);
+            }
+        };
+        let by_bot = match &next {
+            Some(Next::User(_)) => false,
+            Some(Next::Old(_) | Next::Bot(_)) => true,
+            None => match self.is_bot_work(&state, id) {
+                Ok(bot) => bot,
+                Err(error) => return Outcome::Failed(error.message),
+            },
+        };
+        let live = runtime.live_sessions().contains(id) || runtime.parked_sessions().contains(id);
+        let gate = match self.bot_target_of(id, &[]) {
+            Ok(gate) => gate,
+            Err(error) => return Outcome::Failed(error.to_string()),
+        };
+        if (by_bot && !self.bot.gate.allows(&gate)) || (!live && !self.bot_running()) {
+            return Outcome::Later(Some(Blocked::Held));
+        }
+        if self.ensure_not_restoring(id).is_err() {
+            return Outcome::Later(Some(Blocked::Held));
+        }
+        if !live && !self.is_remote(id) && previous_process_running(session) {
+            let waited = entry
+                .process_seen
+                .is_some_and(|at| at.secs_until(now) >= GIVE_UP_SECS);
+            return match waited {
+                true => Outcome::Failed("前のプロセスが終わらない".into()),
+                false => Outcome::Later(Some(Blocked::Process)),
+            };
+        }
+        // 裏のサブエージェントだけが動く会話は「作業中」に見えるが、渡せる。
+        let busy = match runtime.pause_view(id) {
+            Some(view) => {
+                view.in_turn
+                    || (session_busy(session.state) && session.state != SessionState::Working)
+            }
+            None => session_busy(session.state),
+        };
+        if busy {
+            return Outcome::Later(Some(Blocked::Busy));
+        }
+        let wakes = runtime.pause_view(id).is_none();
+        if !runtime.can_run_now(id) || (wakes && *woken >= WAKE_AT_ONCE) {
+            return Outcome::Later(None);
+        }
+        *woken += usize::from(wakes);
+        let by = if by_bot {
+            StartedBy::Bot
+        } else {
+            StartedBy::Manual
+        };
+        if let Err(error) = self.revive_if_unknown(runtime, id, by) {
+            let later = !self.bot_running() || error.hint == Some(ApiErrorHint::RetryLater);
+            return match later {
+                true => Outcome::Later(Some(Blocked::Held)),
+                false => Outcome::Failed(error.message),
+            };
+        }
+        let outcome = match next {
+            Some(next) => {
+                self.hand_with_continuation(runtime, id, next);
+                // 渡せなければ、発言は順番待ちに、続きは記録に残っている。
+                match self.awaits_continuation(id) {
+                    true => Outcome::Later(None),
+                    false => Outcome::Asked,
+                }
+            }
+            None => self.ask_to_continue(runtime, id, by_bot, &gate),
+        };
+        if matches!(outcome, Outcome::Asked) {
+            self.record_restart_handling(id, RestartAction::Resumed, reason::RESUMED_PAUSED);
+        }
+        outcome
+    }
+
+    /// 起きている会話に、続きを頼む文だけを渡す。
+    fn ask_to_continue(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+        by_bot: bool,
+        gate: &super::bot_control::gate::BotTarget,
+    ) -> Outcome {
+        self.settle_lost(runtime, id);
+        let current = self.bot_boot_generation();
+        let text = lock(&self.dot_workers)
+            .paused(id)
+            .map(|entry| entry.text(entry.boot < current));
+        let Some(Some(text)) = text else {
+            // 裏の作業は、止める前に終わっていた。
+            self.forget_paused(id);
+            return Outcome::Done;
+        };
+        let sent = if by_bot {
+            self.bot_boundary("continue_paused");
+            let Some(permit) = self.bot.gate.permit(gate) else {
+                return Outcome::Later(Some(Blocked::Held));
+            };
+            let marked = runtime.mark_bot_work(id);
+            let sent = marked.and_then(|()| runtime.send(id, &text));
+            drop(permit);
+            sent
+        } else {
+            runtime.send(id, &text)
+        };
+        self.note_sent_only(id, &sent);
+        self.pump_locked(runtime);
+        match sent {
+            Ok(_) => Outcome::Asked,
+            Err(AgentError::Fenced) => Outcome::Later(Some(Blocked::Held)),
+            Err(AgentError::DeliveryUnknown) => Outcome::Unconfirmed,
+            Err(error) => Outcome::Failed(agent_error(error).message),
+        }
+    }
+
+    /// [`Self::note_sent`] の、届いたか分からないときの後始末を呼ぶ側に任せる形。
+    fn note_sent_only(&self, id: &SessionId, sent: &Result<SendOutcome, AgentError>) {
+        if sent.is_ok() {
+            self.note_sent(id, sent);
+        }
+    }
+
+    /// bot が始めたか、担当の bot がいるか、Deck が自動で始めた作業か。
+    fn is_bot_work(&self, state: &StoredState, id: &SessionId) -> Result<bool, ApiError> {
+        let has_dot = lock(&self.dot_workers).dot_of(id).is_some();
+        Ok(has_dot || auto_started(state, id) || self.started_by_bot(id)?)
+    }
+
+    /// 続きを頼めない作業を、一覧から外して知らせる。
+    fn give_up(&self, runtime: &mut dyn AgentRuntime, id: &SessionId, why: &str) {
+        eprintln!("deck-service: 版の切り替えで止めた {id} に続きを頼めない: {why}");
+        // 発言に添えただけの知らせなら、もう渡してある。
+        if !lock(&self.dot_workers).asks(id) {
+            self.forget_paused(id);
+            return;
+        }
+        self.close_continuation(runtime, id, &Milestone::Interrupted { resumed: false });
+    }
+
+    /// 続きを頼めなかった（届いたか分からない）作業の記録を外し、担当の dot に知らせる。いなければ、扱いに残す。
+    fn close_continuation(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+        milestone: &Milestone,
+    ) {
+        self.forget_paused(id);
+        let unconfirmed = matches!(milestone, Milestone::Unconfirmed);
+        let dot = lock(&self.dot_workers).dot_of(id);
+        let (action, why) = match (&dot, unconfirmed) {
+            (Some(_), true) => (RestartAction::DotNotified, reason::RESUME_UNCONFIRMED_DOT),
+            (Some(_), false) => (RestartAction::DotNotified, reason::RESUME_FAILED_DOT),
+            (None, true) => (RestartAction::Left, reason::RESUME_UNCONFIRMED_ALONE),
+            (None, false) => (RestartAction::Left, reason::RESUME_FAILED_ALONE),
+        };
+        self.record_restart_handling(id, action, why);
+        if let Some(dot) = dot {
+            let text = self.worker_notice(id, milestone);
+            self.push_dot_result(&dot, self.repos_of_session(id), text);
+            self.send_dot_results(runtime, &dot);
+        }
+    }
+}
+
+/// 切り替えるとターンの途中で止まる会話か。質問の答え待ちは、いつ答えが来るか分からないので待たない。
+fn blocks(state: SessionState, view: Option<&PauseView>) -> bool {
+    match state {
+        SessionState::WaitingPermission | SessionState::Queued => true,
+        SessionState::WaitingInput => false,
+        SessionState::Working => view.is_none_or(|view| view.in_turn),
+        _ => view.is_some_and(|view| view.in_turn),
+    }
+}

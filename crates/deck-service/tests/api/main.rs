@@ -68,6 +68,7 @@ mod track_places;
 mod track_provenance;
 mod tracks;
 mod ui_pick;
+mod update_pause;
 mod vault;
 mod weekly_review;
 mod work_autonomy;

@@ -238,22 +238,27 @@ impl Service {
 
     /// 再起動で止まったセッションに再開の文を書いたが、届いたか分からないことを、全体の流れに1行出す。
     pub(super) fn tell_unconfirmed_resume(&self, session: &SessionId) {
+        self.tell_resume(
+            session,
+            "再起動で止まった作業に続きを頼んだが、届いたか分からない。二重に届くのを避けるため、送り直して\
+             いない。会話を見て確かめ、続いていなければ、もう1度送る",
+        );
+    }
+
+    /// 止まった作業に続きを頼めなかったことを、全体の流れに1行出す。
+    pub(super) fn tell_resume(&self, session: &SessionId, summary: &str) {
         let now = self.clock.now();
         let entry = DeckEvent::TimelineAppended(TimelineEntry {
             rev: Rev(0),
             at: now,
             kind: TimelineKind::MessageSummary,
-            summary: "再起動で止まった作業に続きを頼んだが、届いたか分からない。二重に届くのを避けるため、送り直して\
-                      いない。会話を見て確かめ、続いていなければ、もう1度送る"
-                .into(),
+            summary: summary.into(),
             work: None,
             session: Some(session.clone()),
         });
         let mut inner = lock(&self.inner);
         if let Err(error) = self.record(&mut inner, now, entry) {
-            eprintln!(
-                "deck-service: {session} の再開が届いたか分からないことを記録できない: {error}"
-            );
+            eprintln!("deck-service: {session} に続きを頼めなかったことを記録できない: {error}");
         }
     }
 
@@ -278,7 +283,7 @@ impl Service {
         // 利用者が再開を選んだときだけ、手動の作業のままにする。
         self.revive_if_unknown(runtime, session, StartedBy::Manual)?;
         self.ensure_not_restoring(session)?;
-        match runtime.send(session, &text) {
+        match self.send_noting(runtime, session, &text, &[]) {
             Ok(outcome) => Ok(BotSent::Sent(outcome)),
             Err(AgentError::DeliveryUnknown) => Ok(BotSent::Unconfirmed),
             Err(error) => Err(agent_error(error)),
@@ -329,6 +334,7 @@ impl Service {
                 super::restart_record::reason::USER_MOVED,
             );
         }
+        self.drop_waiting_resume(session)?;
         self.close_restart_asks(session)
     }
 

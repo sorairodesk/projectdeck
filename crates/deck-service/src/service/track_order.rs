@@ -369,6 +369,10 @@ impl Service {
         let state = lock(&self.inner).store.state()?;
         // 作業の終わった会話のプロセスを止めて、メモリを空けてから始める（#807）。
         self.park_finished_sessions(runtime.as_mut(), &state);
+        // 版の切り替えで止めた作業に続きを頼み終えるまで、新しい作業を始めない（#1237）。
+        if self.continuations_wait() {
+            return Ok(());
+        }
         // 判断待ちが多い企画は、始めずに待つ（下回ったら次の回に始める）。
         let held = super::todo_notice::attention_held(&state);
         // ハーネスを読めない判断待ちのうち、もう当てはまらないものを閉じる（#296）。

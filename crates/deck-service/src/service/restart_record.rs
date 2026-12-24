@@ -13,6 +13,9 @@ use super::*;
 /// 扱いの理由。画面と dot にそのまま出す。
 pub(super) mod reason {
     pub(crate) const RESUMED: &str = "ターンの途中で止まったので、同じ会話の続きを頼んだ";
+    pub(crate) const RESUMED_PAUSED: &str =
+        "版の切り替えの準備で止めたので、同じ会話の続きを頼んだ";
+    pub(crate) const RESUME_STUCK: &str = "版の切り替えの準備で止めたが、前の書き込みが届いたか分からないプロセスなので、続きを頼めなかった。閉じてから送る";
     pub(crate) const RESUMED_AUTO: &str =
         "ターンの途中で止まった、Deck が自動で始めた作業なので、同じ会話の続きを頼んだ";
     pub(crate) const RESUME_FAILED_DOT: &str =

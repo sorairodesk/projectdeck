@@ -343,7 +343,7 @@ async fn nothing_is_queued_while_draining_or_while_the_repository_is_protected()
     h.service.watch_leftover_tracks().unwrap();
     h.advance(30 * 60);
 
-    h.service.start_drain(600).unwrap();
+    h.service.start_drain(600, false).unwrap();
     h.service.watch_leftover_tracks().unwrap();
     assert!(h.coordinator_queue(DOT).await.is_empty(), "ドレイン");
     h.service.stop_drain().unwrap();

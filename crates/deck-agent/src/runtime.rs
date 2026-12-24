@@ -1,6 +1,6 @@
 //! [`AgentRuntime`] の実装。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -35,6 +35,8 @@ struct Handle<W> {
     generation: Option<u64>,
     /// 別の端末で動かしている。
     outside: bool,
+    /// 子孫の終わりを、実行ごとの cgroup で確かめられる。
+    contained: bool,
 }
 
 /// 実行役の CLI（既定は `claude`）の子プロセスを持つ [`AgentRuntime`]。drop すると、持っているプロセスを
@@ -50,6 +52,8 @@ pub struct ClaudeRuntime<L: CliLauncher = ProcessCliLauncher> {
     spans_received: Receiver<TraceSpan>,
     /// 手放したプロセスの、まだ取り出されていない止まった知らせ（#1237）。
     stops: Vec<PauseStop>,
+    /// 終わらせたあと、子孫が残っていないと cgroup で確かめたセッション（#1237）。
+    emptied: HashSet<SessionId>,
     /// #773：すべての実行の開始時に監督者を登録する停止ポート。付けたときは、登録できない実行を起動しない。
     stop_port: Option<StopPort>,
     /// 試験用：監督者を登録したあと、子を起こす前に呼ぶ（その間に停止が届く場合を作る）。
@@ -82,6 +86,7 @@ where
             received,
             spans_received,
             stops: Vec::new(),
+            emptied: HashSet::new(),
             stop_port: None,
             #[cfg(test)]
             before_gate: None,
@@ -221,7 +226,11 @@ where
         until: Instant,
     ) -> Result<(), AgentError> {
         let generation = handle.generation;
+        let contained = handle.contained;
         let (closed, proof) = self.finish_shutdown(handle, until);
+        if contained && proof.is_some_and(|proof| proof.descendants_gone) {
+            self.emptied.insert(session.clone());
+        }
         // 回収し、プロセスグループの全員が消えたことまで確かめたセッションだけ登録から外す。直接の子が
         // 回収済みなだけでは外さない（未確認のまま残し、停止の確認が子孫まで見る）。
         if closed.is_ok()
@@ -257,6 +266,7 @@ where
             self.sessions.remove(&id);
         }
         spec.session_id = Some(id.clone());
+        self.emptied.remove(&id);
         // 開始前ゲート（#773）：実行役（CLI の版の問い合わせ・起動）を動かす前に、停止ポートで席を取り、
         // 子のいない監督者を登録する。フェンスが閉じている・ポートが閉じているときは、何も動かさずに断る。
         // 子の起動は、登録の中のゲート（`GatedSupervisor`）のロックの下で、フェンスを確かめてから行う。
@@ -479,6 +489,7 @@ where
                 reader,
                 generation,
                 outside: spec.remote.is_some(),
+                contained: self.launcher.supervision(&spec) == Supervision::ExecutionUnit,
             },
         );
         if let Some(prompt) = &spec.prompt
@@ -600,6 +611,10 @@ where
             stops.extend(lock(&handle.machine).take_stops());
         }
         stops
+    }
+
+    fn left_nothing(&self, session: &SessionId) -> bool {
+        self.emptied.contains(session)
     }
 
     fn drain_events(&mut self) -> Vec<DeckEvent> {

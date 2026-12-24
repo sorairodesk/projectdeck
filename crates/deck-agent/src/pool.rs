@@ -892,6 +892,10 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         self.inner.take_stops()
     }
 
+    fn left_nothing(&self, session: &SessionId) -> bool {
+        self.inner.left_nothing(session)
+    }
+
     fn unstarted_sessions(&self) -> Vec<SessionId> {
         self.sessions
             .iter()
@@ -913,20 +917,21 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
                 continue;
             };
             // 起こしたことのない会話は、`--resume` で続けられない。bot の最初の指示は、許可と一緒に持つ。
-            if !tracked.has_input
-                || messages.is_empty()
-                || matches!(needs_of(messages), Needs::Repos(_))
-            {
+            if !tracked.has_input || matches!(needs_of(messages), Needs::Repos(_)) {
                 continue;
             }
-            taken.push(WaitingMessages {
-                session: id,
-                messages: std::mem::take(messages)
-                    .into_iter()
-                    .map(|message| (message.text, message.images))
-                    .collect(),
-            });
+            let messages = std::mem::take(messages);
             tracked.slot = Slot::Stopped;
+            // 起こし直す順番だけを待っていて、発言はないものもある。
+            if !messages.is_empty() {
+                taken.push(WaitingMessages {
+                    session: id,
+                    messages: messages
+                        .into_iter()
+                        .map(|message| (message.text, message.images))
+                        .collect(),
+                });
+            }
         }
         taken
     }

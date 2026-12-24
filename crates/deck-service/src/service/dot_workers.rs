@@ -28,6 +28,7 @@ use super::bot_send::{repos_or_unknown, session_repos};
 use super::clarify::BeforeWork;
 use super::dot_writes::is_dot_write;
 use super::merge_queue::notices::works_of_pr;
+use super::pause_record::{Paused, PausedKind};
 use super::restart_record::reason;
 use super::revive::Resumption;
 use super::{Service, lock, not_found, project_of};
@@ -169,6 +170,17 @@ fn bound_prs<'a>(state: &'a StoredState, session: &SessionId) -> Vec<&'a PrRef> 
     prs
 }
 
+/// Deck が自動で始めた作業のセッションか。
+pub(super) fn auto_started(state: &StoredState, session: &SessionId) -> bool {
+    state.tracks.iter().any(|track| {
+        track
+            .auto_start
+            .as_ref()
+            .and_then(|auto| auto.started.as_ref())
+            .is_some_and(|started| started.session.as_ref() == Some(session))
+    })
+}
+
 /// セッションに紐づく作業に、開いた PR（Draft を含む）があるか。
 pub(crate) fn has_open_pr(state: &StoredState, session: &SessionId) -> bool {
     bound_prs(state, session)
@@ -225,6 +237,10 @@ struct InterruptedFile {
     /// 待機中に閉じたセッション。続きを頼まず、止まったことだけ知らせる。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     idle: Vec<SessionId>,
+    /// 版の切り替えで止めた作業（#1237）。続きを頼むものは、この欄を知らない前の版でも読めるように、上の2つにも
+    /// 書く（ターンの外だったものは `idle`、ほかは `sessions`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    paused: Vec<Paused>,
 }
 
 /// 止まった作業セッション。
@@ -275,6 +291,8 @@ pub(crate) struct DotWorkers {
     interrupted: Vec<SessionId>,
     /// 止める前に待機中だった作業セッションで、まだ dot に知らせていないもの。
     stopped_idle: Vec<SessionId>,
+    /// 版の切り替えで止めた作業（`update_pause.rs`）。続きを頼むものは、上の2つに入れない。
+    paused: Vec<Paused>,
     /// bot に送らなかった知らせの、dot と種類ごとの数。メモリだけに持つ。
     quiet: BTreeMap<CoordinatorId, BTreeMap<Quiet, u32>>,
 }
@@ -300,12 +318,13 @@ impl DotWorkers {
                 Vec::new()
             }
         };
-        let (interrupted, stopped_idle) = read_interrupted(&dir.join("interrupted.json"));
+        let file = read_interrupted(&dir.join("interrupted.json"));
         Self {
             path: Some(path),
             workers,
-            interrupted,
-            stopped_idle,
+            interrupted: file.sessions,
+            stopped_idle: file.idle,
+            paused: file.paused,
             quiet: BTreeMap::new(),
         }
     }
@@ -414,7 +433,50 @@ impl DotWorkers {
 
     /// 止まったことを、まだ dot に知らせていないセッションか。
     pub(crate) fn is_recorded(&self, session: &SessionId) -> bool {
-        self.interrupted.contains(session) || self.stopped_idle.contains(session)
+        self.interrupted.contains(session)
+            || self.stopped_idle.contains(session)
+            || self.asks(session)
+    }
+
+    /// 版の切り替えで止めた会話の記録。
+    pub(super) fn paused(&self, session: &SessionId) -> Option<&Paused> {
+        self.paused.iter().find(|paused| &paused.session == session)
+    }
+
+    pub(super) fn all_paused(&self) -> &[Paused] {
+        &self.paused
+    }
+
+    /// 版の切り替えで止めて、続きを頼むまでの間か。
+    pub(crate) fn asks(&self, session: &SessionId) -> bool {
+        self.paused(session).is_some_and(|paused| paused.ask)
+    }
+
+    /// 止めた会話の記録を足す。もうあれば足し合わせる。
+    pub(super) fn add_paused(&mut self, new: Paused) {
+        match self.paused.iter_mut().find(|p| p.session == new.session) {
+            Some(old) => old.absorb(new),
+            None => self.paused.push(new),
+        }
+        self.save_interrupted();
+    }
+
+    /// 記録を書き換える。`change` が `false` を返したら外す。
+    pub(super) fn change_paused(
+        &mut self,
+        session: &SessionId,
+        change: impl FnOnce(&mut Paused) -> bool,
+    ) {
+        let Some(at) = self.paused.iter().position(|p| &p.session == session) else {
+            return;
+        };
+        let before = self.paused[at].clone();
+        if !change(&mut self.paused[at]) {
+            self.paused.remove(at);
+        }
+        if self.paused.get(at) != Some(&before) {
+            self.save_interrupted();
+        }
     }
 
     pub(crate) fn has_interrupted(&self) -> bool {
@@ -426,20 +488,43 @@ impl DotWorkers {
             return;
         };
         let path = path.with_file_name("interrupted.json");
-        let result = if self.interrupted.is_empty() && self.stopped_idle.is_empty() {
+        let empty =
+            self.interrupted.is_empty() && self.stopped_idle.is_empty() && self.paused.is_empty();
+        let result = if empty {
             match fs::remove_file(&path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
                 _ => Ok(()),
             }
         } else {
+            let asks = |idle: bool| {
+                self.paused
+                    .iter()
+                    .filter(move |p| p.ask && (p.kind == PausedKind::Background) == idle)
+                    .map(|p| p.session.clone())
+            };
             let file = InterruptedFile {
                 version: 1,
-                sessions: self.interrupted.clone(),
-                idle: self.stopped_idle.clone(),
+                sessions: self
+                    .interrupted
+                    .iter()
+                    .cloned()
+                    .chain(asks(false))
+                    .collect(),
+                idle: self
+                    .stopped_idle
+                    .iter()
+                    .cloned()
+                    .chain(asks(true))
+                    .collect(),
+                paused: self.paused.clone(),
             };
             serde_json::to_string_pretty(&file)
                 .map_err(io::Error::other)
                 .and_then(|text| {
+                    // bot を一度も使っていなければ、まだフォルダがない。
+                    if let Some(dir) = path.parent() {
+                        fs::create_dir_all(dir)?;
+                    }
                     let temp = path.with_extension("json.tmp");
                     fs::write(&temp, text)?;
                     fs::rename(&temp, &path)
@@ -564,10 +649,25 @@ impl DotWorkers {
     }
 }
 
-fn read_interrupted(path: &Path) -> (Vec<SessionId>, Vec<SessionId>) {
+fn read_interrupted(path: &Path) -> InterruptedFile {
     match fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<InterruptedFile>(&text) {
-            Ok(file) => (file.sessions, file.idle),
+            Ok(mut file) => {
+                // 続きを頼むものは、前の版のために書いた分を除く。
+                let asked: Vec<SessionId> = file
+                    .paused
+                    .iter()
+                    .filter(|p| p.ask)
+                    .map(|p| p.session.clone())
+                    .collect();
+                file.sessions.retain(|id| !asked.contains(id));
+                file.idle.retain(|id| !asked.contains(id));
+                // 止めるときの処理を通らずに落ちると、「動いている」のまま残る。
+                for paused in &mut file.paused {
+                    paused.process_gone(false);
+                }
+                file
+            }
             Err(error) => {
                 eprintln!("deck-service: {} を読めない: {error}", path.display());
                 Default::default()
@@ -729,8 +829,12 @@ impl Service {
         };
         // dot のいない作業は、判断を待っていたものを黙って先へ進めない（Working のものだけ残す）。
         let has_dot = |id: &SessionId| lock(&self.dot_workers).dot_of(id).is_some();
+        // 動いていた作業に続きを頼むかは、先に `update_pause.rs` が決めている。頼まないもの（利用者か bot が
+        // 止めている途中など）は、手すきと同じに扱う。
+        let asks = |id: &SessionId| lock(&self.dot_workers).asks(id);
         let busy = pick(&|s| match s.state {
-            SessionState::Working => true,
+            _ if asks(&s.id) => false,
+            SessionState::Working => s.role != Some(SessionRole::Work),
             SessionState::WaitingInput => has_dot(&s.id),
             _ => false,
         });
@@ -738,9 +842,11 @@ impl Service {
         // 止まったことだけ知らせ、続きは頼まない（利用者が「このままにする」を選んでも動かさないように）。
         let idle = pick(&|s| {
             s.role == Some(SessionRole::Work)
+                && !asks(&s.id)
                 && matches!(
                     s.state,
-                    SessionState::Idle
+                    SessionState::Working
+                        | SessionState::Idle
                         | SessionState::Interrupted
                         | SessionState::WaitingPermission
                 )
@@ -751,6 +857,7 @@ impl Service {
     /// 前のサービスが止まったときにターンの途中だった作業セッションを、その dot に失敗として知らせる。
     /// 定期整理から、`runtime` のロックを持ったまま呼ぶ。dot が起きていなければ次の整理まで残す。
     pub(crate) fn report_interrupted_workers(&self, runtime: &mut dyn AgentRuntime) {
+        lock(&self.update_pause).reported = true;
         if !lock(&self.dot_workers).has_interrupted() {
             return;
         }
@@ -767,15 +874,9 @@ impl Service {
         };
         let mut dots: Vec<CoordinatorId> = Vec::new();
         let auto_started = |session: &SessionId| {
-            state.as_ref().is_some_and(|state| {
-                state.tracks.iter().any(|track| {
-                    track
-                        .auto_start
-                        .as_ref()
-                        .and_then(|auto| auto.started.as_ref())
-                        .is_some_and(|started| started.session.as_ref() == Some(session))
-                })
-            })
+            state
+                .as_ref()
+                .is_some_and(|state| auto_started(state, session))
         };
         let asked = |session: &SessionId| {
             state
@@ -937,6 +1038,11 @@ impl Service {
             let Some(dot) = lock(&self.dot_workers).dot_of(session) else {
                 continue;
             };
+            // 版の切り替えで止めた作業は、Deck が続きを頼む（`update_pause.rs`）。
+            if matches!(milestone, Milestone::Turn { .. }) && lock(&self.dot_workers).asks(session)
+            {
+                continue;
+            }
             let open_pr = match &milestone {
                 Milestone::Turn {
                     is_error: false, ..
@@ -1052,7 +1158,7 @@ impl Service {
             .collect()
     }
 
-    fn worker_notice(&self, session: &SessionId, milestone: &Milestone) -> String {
+    pub(super) fn worker_notice(&self, session: &SessionId, milestone: &Milestone) -> String {
         let state = lock(&self.inner).store.state().ok();
         let name = state
             .as_ref()
