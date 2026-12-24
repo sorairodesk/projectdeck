@@ -2717,6 +2717,7 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             assert!(launcher.launch_prepared(&spec, &prepared).is_err());
             spec.remote = None;
             // 作業フォルダには本当にあるので、絶対パスの検査がなければ動いてしまう。
+            spec.cwd = dir.path().into();
             for program in [None, Some("./recorder".into())] {
                 prepared.program = program;
                 assert!(launcher.launch_prepared(&spec, &prepared).is_err());
