@@ -717,7 +717,7 @@ async fn asks_hold_nothing_back_and_close_with_their_work() {
 }
 
 /// Idea を消した直後に Deck が落ちたときや、計測の記録と重なったときに残った判断待ちは、定期整理が閉じる
-/// （#971）。Idea の置き場ごと見えないときは、消されたことにしない。
+/// （#971）。Idea のファイルが見えないだけ（置き場が外れた、空に見える）では、消されたことにしない（#1016）。
 #[tokio::test]
 async fn an_ask_left_behind_by_a_deleted_idea_closes_on_the_next_round() {
     let h = harness();
@@ -742,8 +742,18 @@ async fn an_ask_left_behind_by_a_deleted_idea_closes_on_the_next_round() {
     assert_eq!(open_asks(&h).await.len(), 2, "置き場が見えないだけ");
     std::fs::rename(&away, &ideas).unwrap();
 
-    // 判断待ちを閉じる前に落ちたときと同じく、Idea のファイルだけがなくなった状態にする。
-    std::fs::remove_file(ideas.join(format!("{}.md", idea.id.0))).unwrap();
+    let file = format!("{}.md", idea.id.0);
+    std::fs::rename(ideas.join(&file), h.home.path().join(&file)).unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(open_asks(&h).await.len(), 2, "ファイルが見えないだけ");
+
+    // 判断待ちを閉じる前に落ちたときと同じく、Idea を消した印だけがある状態にする。
+    std::fs::create_dir_all(ideas.join(".deleted")).unwrap();
+    std::fs::rename(
+        h.home.path().join(&file),
+        ideas.join(".deleted").join(&file),
+    )
+    .unwrap();
     h.service.tick_coordinators();
     let left = open_asks(&h).await;
     assert_eq!(left.len(), 1);

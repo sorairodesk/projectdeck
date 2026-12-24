@@ -414,4 +414,37 @@ async fn a_pr_of_a_repository_the_project_dropped_is_not_a_stall() {
     let state = h.state().await;
     assert_eq!(card_of(&state, 1).open_attention, 0);
     assert!(state.attention.is_empty(), "{:?}", state.attention);
+    let list: ResolvedAttentionList = read(h.get("/v2/attention/resolved").await).await;
+    assert_eq!(
+        summary(&list.items[0]),
+        "失効（企画の設定から外したリポジトリの PR なので、止まりに数えなくなった）"
+    );
+}
+
+/// 企画ごと設定から外しても同じ。保存の企画には古い `repos` が残るが、今の設定で見る（#894）。
+#[tokio::test]
+async fn a_pr_of_a_project_removed_from_the_settings_is_not_a_stall() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    h.works.lock().unwrap().works[0].pr = Some(PrRef {
+        head_sha: Some("aaaaaaaaa".into()),
+        ci: Some(CiState::Passed),
+        ..pr(PrState::Open)
+    });
+    h.service.poll_works().unwrap();
+    h.service.watch_stalls().unwrap();
+    h.advance(60 * 60);
+    h.service.watch_stalls().unwrap();
+    assert_eq!(h.state().await.attention.len(), 1);
+    {
+        let mut works = h.works.lock().unwrap();
+        works.works.clear();
+        works.projects[0].id = ProjectId("other".into());
+        works.projects[0].repos.clear();
+    }
+    h.advance(5 * 60);
+    h.service.poll_works().unwrap();
+    h.service.watch_stalls().unwrap();
+    let state = h.state().await;
+    assert!(state.projects.iter().any(|p| p.id.0 == "p"), "保存には残る");
+    assert!(state.attention.is_empty(), "{:?}", state.attention);
 }
