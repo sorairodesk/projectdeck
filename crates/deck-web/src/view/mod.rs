@@ -73,6 +73,7 @@ mod root;
 mod run_tally;
 mod saver;
 mod schedules;
+mod screen_photos;
 mod search;
 mod search_stats;
 mod send_queue;
