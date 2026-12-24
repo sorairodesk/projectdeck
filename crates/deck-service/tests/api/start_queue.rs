@@ -8,7 +8,10 @@ async fn one_slot(idle_stop_secs: Option<u32>) -> (Harness, Router) {
     let devices = Devices::in_memory(Vec::new())
         .serving(HostId("server".into()), Vec::new())
         .limiting([(HostId("server".into()), 1)].into());
-    open_queue_with(devices, idle_stop_secs).await
+    let (h, app) = open_queue_with(devices, idle_stop_secs).await;
+    // `deck_state` が空きを測るとき、試験を動かしている機械の本物の重さを読まないようにする。
+    monitor(&h, ROOMY);
+    (h, app)
 }
 
 async fn open_queue(devices: Devices) -> (Harness, Router) {
