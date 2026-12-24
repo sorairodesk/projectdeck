@@ -106,8 +106,6 @@ pub(crate) struct Machine {
     kills: Option<KillWatch>,
     /// まだ取り出されていない、止まった知らせ。
     stops: Vec<PauseStop>,
-    /// まだ取り出されていない、利用枠の知らせ（#1223）。
-    limits: Vec<LimitSeen>,
     turn_ended: Option<Timestamp>,
     /// `result` の `total_cost_usd` は累計（再開先と fork 先には元の分も入る）なので、差分を取る。
     /// 元の累計が分からないあいだは `None`。
@@ -202,7 +200,6 @@ impl Machine {
             stopped_by_other: false,
             kills: None,
             stops: Vec::new(),
-            limits: Vec::new(),
             turn_ended: None,
             cost_seen: match (&spec.start, &spec.prior_usage) {
                 (_, Some(prior)) => Some(prior.cost_usd),
@@ -594,15 +591,10 @@ impl Machine {
         std::mem::take(&mut self.stops)
     }
 
-    pub fn take_limits(&mut self) -> Vec<LimitSeen> {
-        std::mem::take(&mut self.limits)
-    }
-
-    /// 利用枠の知らせ（`rate_limit_event` か、失敗した `result` の文）なら残す。文の時刻は時間帯がはっきり
-    /// しないので、UTC と書いてあるものだけを読む。
-    fn note_limit(&mut self, value: &Value, turn: Option<TurnId>, now: Timestamp) {
-        if let Some(signal) = limit_signal(value, self.session.model.as_deref(), now, None) {
-            self.limits.push(LimitSeen {
+    /// 利用枠の知らせ（`rate_limit_event` か、失敗した `result` の文）なら渡す（#1223）。
+    fn note_limit(&self, value: &Value, turn: Option<TurnId>, now: Timestamp, out: &mut Output) {
+        if let Some(signal) = limit_signal(value, self.session.model.as_deref(), now) {
+            out.limits.push(LimitSeen {
                 session: self.session.id.clone(),
                 host: self.session.host.clone(),
                 model: self.session.model.clone(),
@@ -725,7 +717,9 @@ impl Machine {
                 }
             }
             Some("result") => self.result(&value, now, &mut out),
-            Some("rate_limit_event") => self.note_limit(&value, self.current_turn(), now),
+            Some("rate_limit_event") => {
+                self.note_limit(&value, self.current_turn(), now, &mut out);
+            }
             Some("control_response") => {
                 pause::received(&mut self.interrupting, &value);
                 if let Some(watch) = &mut self.kills {
@@ -1047,7 +1041,7 @@ impl Machine {
         let aborted = str_of(value, "subtype") == Some("error_during_execution")
             || str_of(value, "terminal_reason").is_some_and(|r| r.starts_with("aborted"));
         let (turn, told) = self.ended_turn(value);
-        self.note_limit(value, turn.clone(), now);
+        self.note_limit(value, turn.clone(), now, out);
         let own_turn = turn.is_none();
         // 再開のすぐあとなどに来る、裏の作業の知らせだけの結果。ターンの終わりと数えない。
         let empty = match value["num_turns"].as_i64() {

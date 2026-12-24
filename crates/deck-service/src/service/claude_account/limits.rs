@@ -127,8 +127,8 @@ impl AccountLimits {
 
     /// 枠切れを1つ残し、記録が変わったら、残したものを返す。ファイルに残せなくても、動いている間は使う。
     ///
-    /// 同じアカウントの同じ枠は置き換える。ただし `result` の文と、時刻の分からない枠切れは、次のときは記録を
-    /// 変えない（CLI は同じプロセスの2回目の枠切れを文だけで知らせるので、分かっている時刻を失わないため）。
+    /// 同じアカウントの同じ枠は置き換える。ただし時刻の分からない枠切れは、次のときは記録を変えない
+    /// （CLI は同じプロセスの2回目の枠切れを文だけで知らせるので、分かっている時刻を失わないため）。
     /// - その枠を含む枠切れが、知らされた時刻まで続いている。
     /// - 同じ枠切れの、まだ待つ間に届いた（4つの会話が同時に止まっても、間隔を延ばさない）。
     pub(super) fn note(
@@ -138,13 +138,13 @@ impl AccountLimits {
         now: Timestamp,
     ) -> Option<AccountLimit> {
         let mut limits = lock(&self.limits);
-        let told = limits.iter().any(|known| {
+        let told = |known: &AccountLimit| {
             known.account == account
                 && known.known
                 && known.waiting(now)
                 && known.kind.covers(limit.kind)
-        });
-        if told && (limit.until.is_none() || limit.source == RateLimitSource::ResultText) {
+        };
+        if limit.until.is_none() && limits.iter().any(told) {
             return None;
         }
         let same = limits
@@ -377,12 +377,7 @@ mod tests {
             assert_eq!(limits.note("team", text(kind), at(now)), None, "{kind:?}");
         }
         assert_eq!(limits.all(), told);
-        // 時刻の読めた文も上書きしない。別のアカウントと、時刻を知らせる行は残す。
-        let read = RateLimit {
-            until: Some(at(300)),
-            ..text(Weekly)
-        };
-        assert_eq!(limits.note("team", read, at(4)), None);
+        // 別のアカウントと、時刻を知らせる行は残す。
         assert!(limits.note("default", text(Weekly), at(4)).is_some());
         assert!(limits.note("team", event(Weekly, 600), at(4)).is_some());
         assert_eq!(limits.note("team", event(Weekly, 600), at(5)), None, "同じ");

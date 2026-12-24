@@ -114,10 +114,6 @@ pub trait ExecutorSession: Send {
     fn take_stops(&mut self) -> Vec<PauseStop> {
         Vec::new()
     }
-    /// 前に呼んでから届いた、利用枠の知らせを取り出す（#1223）。知らせない実行役は空。
-    fn take_limits(&mut self) -> Vec<LimitSeen> {
-        Vec::new()
-    }
     /// 時間で変わる状態を進める。[`crate::ClaudeRuntime`] が、出来事を取り出すたびに呼ぶ。
     fn tick(&mut self, _now: Timestamp) -> SessionOutput {
         SessionOutput::default()
@@ -128,13 +124,15 @@ pub trait ExecutorSession: Send {
     fn exit(&mut self, code: Option<i32>, now: Timestamp) -> SessionOutput;
 }
 
-/// 状態を変えた結果。`events` と `spans` は deck-service に渡し、`replies` は CLI の stdin に書く。
+/// 状態を変えた結果。`replies` のほかは deck-service に渡し、`replies` は CLI の stdin に書く。
 #[derive(Debug, Default)]
 pub struct SessionOutput {
     pub events: Vec<DeckEvent>,
     pub replies: Vec<String>,
     /// 実行の記録（#160）。出来事とは別に保存する。
     pub spans: Vec<TraceSpan>,
+    /// 利用枠の知らせ（#1223）。知らせない実行役は空。
+    pub limits: Vec<LimitSeen>,
 }
 
 /// Claude Code（`claude -p --input-format stream-json --output-format stream-json`）。
@@ -267,10 +265,6 @@ impl ExecutorSession for Machine {
 
     fn take_stops(&mut self) -> Vec<PauseStop> {
         Machine::take_stops(self)
-    }
-
-    fn take_limits(&mut self) -> Vec<LimitSeen> {
-        Machine::take_limits(self)
     }
 
     fn tick(&mut self, now: Timestamp) -> SessionOutput {

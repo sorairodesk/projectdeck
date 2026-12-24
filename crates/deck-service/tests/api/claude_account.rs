@@ -68,7 +68,9 @@ fn lab(dir: &str) -> Option<ClaudeAccount> {
 
 /// 作業フォルダを用意できる Deck。
 fn work_harness() -> Harness {
-    let h = harness_built(MemoryStore::default(), None, true, None);
+    // サービスの PC は `server`（`limit_for` が枠切れを残す端末）。
+    let devices = Devices::none().serving(HostId("server".into()), Vec::new());
+    let h = harness_full(MemoryStore::default(), None, true, None, devices);
     h.service.poll_works().unwrap();
     h
 }

@@ -48,10 +48,9 @@ pub struct ClaudeRuntime<L: CliLauncher = ProcessCliLauncher> {
     events: Sinks,
     received: Receiver<DeckEvent>,
     spans_received: Receiver<TraceSpan>,
+    limits_received: Receiver<LimitSeen>,
     /// 手放したプロセスの、まだ取り出されていない止まった知らせ（#1237）。
     stops: Vec<PauseStop>,
-    /// 手放したプロセスの、まだ取り出されていない利用枠の知らせ（#1223）。
-    limits: Vec<LimitSeen>,
     /// #773：すべての実行の開始時に監督者を登録する停止ポート。付けたときは、登録できない実行を起動しない。
     stop_port: Option<StopPort>,
     /// 試験用：監督者を登録したあと、子を起こす前に呼ぶ（その間に停止が届く場合を作る）。
@@ -59,11 +58,12 @@ pub struct ClaudeRuntime<L: CliLauncher = ProcessCliLauncher> {
     pub(crate) before_gate: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// 子プロセスを読むスレッドから、出来事と実行の記録を渡す先。
+/// 子プロセスを読むスレッドから、出来事・実行の記録・利用枠の知らせを渡す先。
 #[derive(Clone)]
 struct Sinks {
     events: Sender<DeckEvent>,
     spans: Sender<TraceSpan>,
+    limits: Sender<LimitSeen>,
 }
 
 impl<L: CliLauncher> ClaudeRuntime<L>
@@ -74,7 +74,12 @@ where
     pub fn new(launcher: L, host: HostId) -> Self {
         let (events, received) = mpsc::channel();
         let (spans, spans_received) = mpsc::channel();
-        let events = Sinks { events, spans };
+        let (limits, limits_received) = mpsc::channel();
+        let events = Sinks {
+            events,
+            spans,
+            limits,
+        };
         Self {
             launcher,
             host,
@@ -83,8 +88,8 @@ where
             events,
             received,
             spans_received,
+            limits_received,
             stops: Vec::new(),
-            limits: Vec::new(),
             stop_port: None,
             #[cfg(test)]
             before_gate: None,
@@ -133,14 +138,13 @@ where
         let (value, replies) = {
             let mut machine = lock(&handle.machine);
             let (value, out) = change(&mut **machine)?;
-            emit(&self.events, out.events, out.spans);
-            (value, out.replies)
+            (value, emit(&self.events, out))
         };
         if let Err(error) = write_lines(&handle.child, &handle.input, replies, limit) {
             // 子プロセスの子が stdout を開いたままだと EOF が来ないので、ここでも終了にする。
             if let AgentError::Exited { code } = error {
                 let out = lock(&handle.machine).exit(code, now());
-                emit(&self.events, out.events, out.spans);
+                emit(&self.events, out);
             }
             return Err(error);
         }
@@ -171,9 +175,9 @@ where
             // stdin を閉じるだけだと今のターンの終わりを待つので、先に止める。
             let out = new_uuid().map(|id| lock(&handle.machine).interrupt_to_close(&id, now()));
             if let Ok(Ok(out)) = out {
-                emit(&self.events, out.events, out.spans);
+                let replies = emit(&self.events, out);
                 // 書けなくても、このあと閉じるか止める。
-                let _ = write_lines(&handle.child, &handle.input, out.replies, WRITE_LIMIT);
+                let _ = write_lines(&handle.child, &handle.input, replies, WRITE_LIMIT);
             }
         }
         // ここから先は、だれが直接の子を回収しても、その前に残りの子孫が止まる。
@@ -211,9 +215,8 @@ where
         let out = machine.exit(code, now());
         // 終わらせている間に止まったものも、ここまでで知らせになっている。
         self.stops.extend(machine.take_stops());
-        self.limits.extend(machine.take_limits());
         drop(machine);
-        emit(&self.events, out.events, out.spans);
+        emit(&self.events, out);
         (exit.map(|_| ()), proof)
     }
 
@@ -257,7 +260,6 @@ where
                 return Err(AgentError::Spawn(format!("{id} はもう動いている")));
             }
             self.stops.extend(machine.take_stops());
-            self.limits.extend(machine.take_limits());
             drop(machine);
             self.sessions.remove(&id);
         }
@@ -466,7 +468,7 @@ where
             lock(&machine).note_cli_version(version.clone());
         }
         let started = lock(&machine).started(now());
-        emit(&self.events, started.events, started.spans);
+        emit(&self.events, started);
         let reader = {
             let child = Arc::clone(&child);
             let input = Arc::clone(&input);
@@ -612,7 +614,7 @@ where
             // 読むスレッドの出来事と入れ替わらないよう、放す前に渡す。
             let mut machine = lock(&handle.machine);
             let out = machine.tick(now());
-            emit(&self.events, out.events, out.spans);
+            emit(&self.events, out);
         }
         self.received.try_iter().collect()
     }
@@ -622,11 +624,7 @@ where
     }
 
     fn drain_limits(&mut self) -> Vec<LimitSeen> {
-        let mut limits = std::mem::take(&mut self.limits);
-        for handle in self.sessions.values() {
-            limits.extend(lock(&handle.machine).take_limits());
-        }
-        limits
+        self.limits_received.try_iter().collect()
     }
 
     fn live_sessions(&self) -> Vec<SessionId> {
@@ -821,8 +819,8 @@ impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
                 .interrupt(&request_id, now())
                 .map_err(|e| e.to_string())?
         };
-        emit(&self.events, out.events, out.spans);
-        write_lines(&self.child, &self.input, out.replies, WRITE_LIMIT).map_err(|e| e.to_string())
+        let replies = emit(&self.events, out);
+        write_lines(&self.child, &self.input, replies, WRITE_LIMIT).map_err(|e| e.to_string())
     }
 
     fn terminate_and_reap(&self) -> Result<(), String> {
@@ -889,14 +887,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn emit(sinks: &Sinks, new: Vec<DeckEvent>, spans: Vec<TraceSpan>) {
-    // 受け手は ClaudeRuntime が持つ。drop したあとの出来事と記録は捨ててよい。
-    for event in new {
+/// 出来事・記録・知らせを渡し、CLI に書く行を返す。
+fn emit(sinks: &Sinks, out: SessionOutput) -> Vec<String> {
+    // 受け手は ClaudeRuntime が持つ。drop したあとのものは捨ててよい。
+    // 枠の知らせは、同じ行の出来事（ターンの終わり）を取り出したときにそろっているように、先に渡す。
+    for limit in out.limits {
+        let _ = sinks.limits.send(limit);
+    }
+    for event in out.events {
         let _ = sinks.events.send(event);
     }
-    for span in spans {
+    for span in out.spans {
         let _ = sinks.spans.send(span);
     }
+    out.replies
 }
 
 /// 行を書き込みのスレッドに頼む。終わっている子には書かず、その終わり方を返す。
@@ -983,8 +987,7 @@ fn read_loop<R: CliReader, W: CliWriter>(
                 let replies = {
                     let mut machine = lock(machine);
                     let out = machine.line(&line, now());
-                    emit(events, out.events, out.spans);
-                    out.replies
+                    emit(events, out)
                 };
                 // 書けないのはプロセスが終わったときで、このあと stdout も閉じる。
                 if let Err(error) = write_lines(child, input, replies, WRITE_LIMIT) {
@@ -1004,7 +1007,7 @@ fn read_loop<R: CliReader, W: CliWriter>(
     }
     let code = exit.ok().and_then(|exit| exit.code);
     let out = lock(machine).exit(code, now());
-    emit(events, out.events, out.spans);
+    emit(events, out);
 }
 
 /// スパンの時刻に使う UNIX 時刻のミリ秒。
@@ -1072,7 +1075,11 @@ mod gate_tests {
         let (spans, _rx) = mpsc::channel();
         GatedSupervisor {
             slot: Mutex::new(Slot::Waiting),
-            events: Sinks { events, spans },
+            events: Sinks {
+                events,
+                spans,
+                limits: mpsc::channel().0,
+            },
             grace: Duration::from_millis(10),
             outside: false,
         }

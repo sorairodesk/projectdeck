@@ -317,6 +317,32 @@ fn limits_are_kept_until_they_are_taken() {
     assert_eq!(pool.drain_limits().len(), 1);
 }
 
+/// 知らせは、会話をまたいでも届いた順に渡す（枠切れのあとに、それより前の「通った」で記録を消さないため）。
+#[test]
+fn limits_from_several_sessions_keep_their_order() {
+    let launcher = Launcher::default();
+    let mut runtime = runtime(&launcher);
+    let mut started = Vec::new();
+    for _ in 0..8 {
+        let mut spec = LaunchSpec::work("/work");
+        spec.prompt = Some("お願い".into());
+        started.push(runtime.start(spec).unwrap().id);
+    }
+    // 1つずつ、読まれた（ターンが終わった）のを待ってから次を出す。知らせは最後にまとめて取り出す。
+    for index in 0..started.len() {
+        launcher.process(index).print(
+            json!({ "type": "result", "is_error": true, "result": "You've hit your limit" }),
+        );
+        events_until(&mut runtime, |e| matches!(e, DeckEvent::TurnFinished(_)));
+    }
+    let order: Vec<_> = runtime
+        .drain_limits()
+        .into_iter()
+        .map(|seen| seen.session)
+        .collect();
+    assert_eq!(order, started);
+}
+
 #[test]
 fn external_session_is_rejected_and_fork_starts_a_new_one() {
     let launcher = Launcher::default();

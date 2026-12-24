@@ -10,7 +10,8 @@
 //!   - `status` が `rejected` なら枠切れ。
 //!   - `allowed`・`allowed_warning` は、枠が使える印。ただし `overageInUse` が `true` なら、何の印にもしない。
 //! - 失敗した `result` の文：`You've hit your session limit · resets 3:45pm` の形（公式の Error reference）と、
-//!   従量課金を使い切ったときの `You're out of usage credits`・`You're out of extra usage`。
+//!   従量課金を使い切ったときの `You're out of usage credits`・`You're out of extra usage`。文の時刻は、時間帯が
+//!   はっきりしないので読まない。
 //!
 //! 戻る時刻が読めないか、その枠ではありえない時刻（もう過ぎた、先すぎる）なら、時刻は `None` にする。読み違えた
 //! 時刻で、ずっと使わないままにしないため。いつ試し直すかは、残す側が決める。
@@ -169,19 +170,12 @@ pub struct LimitSeen {
 
 /// stream-json の1行（`line`）から、枠の知らせを読む。関係のない行は `None`。
 ///
-/// `model` は、その会話のモデル。`utc_offset_secs` は、その claude が動いている PC の時間帯（UTC との差、秒）。
-/// `result` の文の時刻はその PC の時間帯で書かれるので、読むのに要る。分からなければ `None` にする
-/// （UTC と書いてある時刻だけを読む）。
-pub fn limit_signal(
-    line: &Value,
-    model: Option<&str>,
-    now: Timestamp,
-    utc_offset_secs: Option<i32>,
-) -> Option<LimitSignal> {
+/// `model` は、その会話のモデル。
+pub fn limit_signal(line: &Value, model: Option<&str>, now: Timestamp) -> Option<LimitSignal> {
     match line["type"].as_str()? {
         "rate_limit_event" => event_signal(&line["rate_limit_info"], model, now),
         "result" if line["is_error"].as_bool() == Some(true) => {
-            result_limit(line["result"].as_str()?, now, utc_offset_secs).map(LimitSignal::Hit)
+            result_limit(line["result"].as_str()?).map(LimitSignal::Hit)
         }
         _ => None,
     }
@@ -228,26 +222,24 @@ fn event_signal(info: &Value, model: Option<&str>, now: Timestamp) -> Option<Lim
 }
 
 /// `result` の文から読む。
-fn result_limit(text: &str, now: Timestamp, utc_offset_secs: Option<i32>) -> Option<RateLimit> {
+fn result_limit(text: &str) -> Option<RateLimit> {
     // `You've` の `'` は別の字形のことがある。
     let text = text.trim_start().to_ascii_lowercase().replace('’', "'");
     let line = text.lines().next()?;
-    let (kind, rest) = if let Some(rest) = line.strip_prefix("you've hit your ") {
+    let kind = if let Some(rest) = line.strip_prefix("you've hit your ") {
         // 枠の名前は `limit` の前にある（`limit` だけで、名前のないこともある）。
-        let (name, rest) = rest.split_once("limit")?;
-        (named_limit(name), rest)
+        named_limit(rest.split_once("limit")?.0)
+    } else if ["you're out of usage credits", "you're out of extra usage"]
+        .iter()
+        .any(|head| line.starts_with(head))
+    {
+        RateLimitKind::Overage
     } else {
-        let rest = ["you're out of usage credits", "you're out of extra usage"]
-            .into_iter()
-            .find_map(|head| line.strip_prefix(head))?;
-        (RateLimitKind::Overage, rest)
+        return None;
     };
-    let until = rest
-        .split_once("resets ")
-        .and_then(|(_, when)| reset_time(when, now, utc_offset_secs));
     Some(RateLimit {
         kind,
-        until: possible(kind, until, now),
+        until: None,
         source: RateLimitSource::ResultText,
         overage: false,
     })
@@ -273,82 +265,10 @@ fn possible(kind: RateLimitKind, until: Option<Timestamp>, now: Timestamp) -> Op
     until.filter(|at| at.unix_secs() > now && at.unix_secs() <= now + kind.longest_secs())
 }
 
-/// `resets ` のあとの文（小文字）を、`now` のあとで最初に来る時刻として読む。読めるのは
-/// `3:45pm`・`mon 12:00am`・`dec 25, 3pm`（`dec 25 at 3pm`）と、そのうしろの `(asia/tokyo)`。
-/// かっこの中の時間帯は claude の動く PC のものなので、`utc` のほかは `utc_offset_secs` で読む。
-fn reset_time(when: &str, now: Timestamp, utc_offset_secs: Option<i32>) -> Option<Timestamp> {
-    let (when, zone) = match when.split_once('(') {
-        Some((when, rest)) => (when, Some(rest.split_once(')')?.0.trim())),
-        None => (when, None),
-    };
-    let offset = match zone {
-        Some("utc") => 0,
-        _ => i64::from(utc_offset_secs?),
-    };
-    let when = when.split('·').next().unwrap_or("").replace(',', " ");
-    let words: Vec<&str> = when.split_whitespace().filter(|w| *w != "at").collect();
-    // その PC の時計で数えた秒（UTC の暦として読む）。
-    let local = now.unix_secs() + offset;
-    let today = local.div_euclid(DAY);
-    let found = match words.as_slice() {
-        [clock] => {
-            let at = today * DAY + clock_secs(clock)?;
-            if at > local { at } else { at + DAY }
-        }
-        [day, clock] => {
-            let clock = clock_secs(clock)?;
-            let day = i64::try_from(WEEKDAYS.iter().position(|d| day.starts_with(d))?).ok()?;
-            let at = (today + (day - today).rem_euclid(7)) * DAY + clock;
-            if at > local { at } else { at + 7 * DAY }
-        }
-        [month, day, clock] => {
-            let clock = clock_secs(clock)?;
-            let month = MONTHS.iter().position(|m| month.starts_with(m))? + 1;
-            let day: u32 = day.parse().ok()?;
-            let year: i32 = Timestamp::from_unix_secs(local)?
-                .to_string()
-                .get(..4)?
-                .parse()
-                .ok()?;
-            // 年は書かれないので、今年と来年のうち、あとに来るほう。
-            [year, year + 1].into_iter().find_map(|year| {
-                let midnight = format!("{year:04}-{month:02}-{day:02}T00:00:00Z");
-                let at = Timestamp::parse_rfc3339(&midnight).ok()?.unix_secs() + clock;
-                (at > local).then_some(at)
-            })?
-        }
-        _ => return None,
-    };
-    Timestamp::from_unix_secs(found - offset)
-}
-
-/// UNIX 時刻の0日目（1970-01-01、木曜）から並べた曜日。
-const WEEKDAYS: [&str; 7] = ["thu", "fri", "sat", "sun", "mon", "tue", "wed"];
-const MONTHS: [&str; 12] = [
-    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-];
-
-/// `3:45pm`・`11pm` を、0時からの秒に直す。
-fn clock_secs(text: &str) -> Option<i64> {
-    let (time, afternoon) = match text.strip_suffix("am") {
-        Some(time) => (time, false),
-        None => (text.strip_suffix("pm")?, true),
-    };
-    let (hour, minute) = time.split_once(':').unwrap_or((time, "0"));
-    let hour: i64 = hour.parse().ok()?;
-    let minute: i64 = minute.parse().ok()?;
-    if !(1..=12).contains(&hour) || !(0..60).contains(&minute) {
-        return None;
-    }
-    Some(((hour % 12) + if afternoon { 12 } else { 0 }) * HOUR + minute * 60)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    const JST: Option<i32> = Some(9 * 3600);
 
     fn at(text: &str) -> Timestamp {
         Timestamp::parse_rfc3339(text).unwrap()
@@ -361,7 +281,7 @@ mod tests {
 
     fn signal(info: Value) -> Option<LimitSignal> {
         let line = json!({"type": "rate_limit_event", "rate_limit_info": info});
-        limit_signal(&line, Some("claude-opus-x"), now(), None)
+        limit_signal(&line, Some("claude-opus-x"), now())
     }
 
     fn hit(signal: Option<LimitSignal>) -> Option<RateLimit> {
@@ -375,10 +295,10 @@ mod tests {
         hit(signal(info))
     }
 
-    fn result(text: &str, offset: Option<i32>) -> Option<RateLimit> {
+    fn result(text: &str) -> Option<RateLimit> {
         let line =
             json!({"type": "result", "subtype": "success", "is_error": true, "result": text});
-        hit(limit_signal(&line, None, now(), offset))
+        hit(limit_signal(&line, None, now()))
     }
 
     /// 戻る時刻（`until`）は RFC 3339。空なら分からない。
@@ -434,7 +354,7 @@ mod tests {
             (None, Weekly),
         ] {
             assert_eq!(
-                hit(limit_signal(&line, model, now(), None)),
+                hit(limit_signal(&line, model, now())),
                 found(kind, "", RateLimitSource::Event),
                 "{model:?}"
             );
@@ -458,7 +378,7 @@ mod tests {
             assert_eq!(signal(info), None);
         }
         let line = json!({"type": "rate_limit_event"});
-        assert_eq!(limit_signal(&line, None, now(), JST), None);
+        assert_eq!(limit_signal(&line, None, now()), None);
 
         // 従量課金で通っている間は、`status` が何でも枠切れとし、そのしるしを付ける。
         for status in ["allowed", "rejected"] {
@@ -496,117 +416,37 @@ mod tests {
     }
 
     #[test]
-    fn the_result_text_gives_the_kind_and_the_local_reset_time() {
+    fn the_result_text_gives_the_kind() {
         use RateLimitKind::*;
-        for (text, kind, until) in [
-            // 13:00 のあとの 15:45（JST）。
+        for (text, kind) in [
+            ("You've hit your session limit", Session),
+            // 時刻は読まない。
             (
-                "You've hit your session limit · resets 3:45pm",
-                Session,
-                "2026-12-22T06:45:00Z",
-            ),
-            (
-                "You’ve hit your session limit · resets 5pm (Asia/Tokyo)",
-                Session,
-                "2026-12-22T08:00:00Z",
-            ),
-            (
-                "You've hit your session limit · resets 8am (UTC)",
-                Session,
-                "2026-12-22T08:00:00Z",
-            ),
-            // 週の枠は、曜日か日付か、近ければ時刻だけ。
-            (
-                "You've hit your weekly limit · resets Mon 12:00am",
-                Weekly,
-                "2026-12-27T15:00:00Z",
-            ),
-            // 火曜の昼に見た「火曜の10時」は、来週。
-            (
-                "You've hit your weekly limit · resets Tue 10am",
-                Weekly,
-                "2026-12-29T01:00:00Z",
-            ),
-            (
-                "You've hit your weekly limit · resets Tue 2pm",
-                Weekly,
-                "2026-12-22T05:00:00Z",
-            ),
-            (
-                "You've hit your weekly limit · resets 10am (Asia/Tokyo) · /upgrade",
-                Weekly,
-                "2026-12-23T01:00:00Z",
-            ),
-            (
-                "You've hit your Opus limit · resets Dec 25, 3pm (Asia/Tokyo)",
-                Opus,
-                "2026-12-25T06:00:00Z",
-            ),
-            (
-                "You've hit your Sonnet limit · resets Dec 25 at 12:30pm\nmore",
-                Sonnet,
-                "2026-12-25T03:30:00Z",
-            ),
-        ] {
-            assert_eq!(
-                result(text, JST),
-                found(kind, until, RateLimitSource::ResultText),
-                "{text}"
-            );
-        }
-        // 年をまたぐ日付。
-        let line = json!({"type": "result", "is_error": true,
-                          "result": "You've hit your weekly limit · resets Jan 2, 9am"});
-        let limit = hit(limit_signal(&line, None, at("2026-12-30T00:00:00Z"), JST)).unwrap();
-        assert_eq!(limit.until, Some(at("2027-01-02T00:00:00Z")));
-    }
-
-    #[test]
-    fn a_result_without_a_readable_time_still_gives_the_kind() {
-        use RateLimitKind::*;
-        for (text, offset, kind) in [
-            ("You've hit your session limit", JST, Session),
-            ("You've hit your session limit · resets later", JST, Session),
-            ("You've hit your session limit · resets 25pm", JST, Session),
-            // その PC の時間帯が分からない。
-            (
-                "You've hit your session limit · resets 3:45pm (Asia/Tokyo)",
-                None,
+                "You’ve hit your session limit · resets 3:45pm (Asia/Tokyo)",
                 Session,
             ),
-            // 過ぎた時刻は翌日になり、5時間の枠ではありえない。
-            (
-                "You've hit your session limit · resets 12:59pm",
-                JST,
-                Session,
-            ),
-            (
-                "You've hit your weekly limit · resets Feb 30, 3pm",
-                JST,
-                Weekly,
-            ),
-            ("You've hit your Opus limit", JST, Opus),
-            ("You've hit your weekly Fable limit", JST, Fable),
+            ("You've hit your weekly limit · resets Mon 12:00am", Weekly),
+            ("You've hit your Opus limit\nmore", Opus),
+            ("You've hit your Sonnet limit", Sonnet),
+            ("You've hit your weekly Fable limit", Fable),
             // 種類の語がないか、知らない語。
-            ("You've hit your limit", JST, Session),
-            ("You've hit your usage limit · resets 3:45", JST, Session),
-            ("You've hit your 5-hour limit", JST, Session),
+            ("You've hit your limit", Session),
+            ("You've hit your usage limit", Session),
+            ("You've hit your 5-hour limit", Session),
             // 従量課金を使い切った、支出の上限に当たった。
             (
                 "You've hit your monthly spend limit · /usage-credits to raise it",
-                JST,
                 Overage,
             ),
-            ("You've hit your org's monthly usage limit", JST, Overage),
+            ("You've hit your org's monthly usage limit", Overage),
             (
                 "You’re out of usage credits. Run /usage-credits to keep using Opus",
-                JST,
                 Overage,
             ),
-            ("You're out of extra usage · resets 3pm", None, Overage),
+            ("You're out of extra usage · resets 3pm", Overage),
         ] {
             assert_eq!(
-                result(text, offset),
+                result(text),
                 found(kind, "", RateLimitSource::ResultText),
                 "{text}"
             );
@@ -624,7 +464,7 @@ mod tests {
             "API Error: You've hit your session limit",
             "You've hit your\nsession limit",
         ] {
-            assert_eq!(result(text, JST), None, "{text}");
+            assert_eq!(result(text), None, "{text}");
         }
         // 成功した返事の中の引用と、ほかの行。
         let text = "You've hit your session limit · resets 3:45pm";
@@ -636,7 +476,7 @@ mod tests {
             json!({}),
             json!([1]),
         ] {
-            assert_eq!(limit_signal(&line, None, now(), JST), None, "{line}");
+            assert_eq!(limit_signal(&line, None, now()), None, "{line}");
         }
     }
 

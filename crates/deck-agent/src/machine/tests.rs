@@ -1125,18 +1125,14 @@ fn a_second_limit_in_the_same_process_is_seen_from_the_result_text() {
     let reset = now().unix_secs() + 3600;
     let text = "You've hit your session limit · resets 7pm (Asia/Tokyo)";
     send(&mut machine, "1つ目", "t1");
-    feed(
-        &mut machine,
-        limit_event(json!({
-            "status": "rejected", "rateLimitType": "five_hour", "resetsAt": reset,
-        })),
-    );
+    let event = json!({ "status": "rejected", "rateLimitType": "five_hour", "resetsAt": reset });
+    let mut limits = feed(&mut machine, limit_event(event)).limits;
     let out = feed(&mut machine, failed_result("t1", text));
     assert!(turn_finished(&out).is_error);
+    limits.extend(out.limits);
     send(&mut machine, "2つ目", "t2");
-    feed(&mut machine, failed_result("t2", text));
+    limits.extend(feed(&mut machine, failed_result("t2", text)).limits);
 
-    let limits = machine.take_limits();
     let found: Vec<_> = limits
         .iter()
         .map(|seen| {
@@ -1159,19 +1155,17 @@ fn a_second_limit_in_the_same_process_is_seen_from_the_result_text() {
             (Some("t2"), None)
         ]
     );
-    assert!(machine.take_limits().is_empty(), "一度渡したものは残さない");
 }
 
 #[test]
 fn ordinary_lines_give_no_limit_and_allowed_ones_say_so() {
     let mut machine = machine();
     send(&mut machine, "お願い", "t1");
-    feed(&mut machine, result_line(0.1));
+    assert!(feed(&mut machine, result_line(0.1)).limits.is_empty());
     send(&mut machine, "お願い", "t2");
-    feed(&mut machine, failed_result("t2", "API Error: 500"));
-    assert!(machine.take_limits().is_empty());
-    feed(&mut machine, limit_event(json!({ "status": "allowed" })));
-    let limits = machine.take_limits();
+    let out = feed(&mut machine, failed_result("t2", "API Error: 500"));
+    assert!(out.limits.is_empty());
+    let limits = feed(&mut machine, limit_event(json!({ "status": "allowed" }))).limits;
     assert_eq!(limits.len(), 1);
     assert_eq!(limits[0].signal, LimitSignal::Allowed);
 }
