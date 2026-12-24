@@ -1,9 +1,10 @@
 // 作業場所で開くターミナル（#170）の画面。開いたときにだけ読む（src/terminal/loader.js）。
 //
-//   mount(host, { url, label, maxBytes, notify, notice, gone }) → { connect(), focus(), dispose() }
+//   mount(host, { url, label, maxBytes, notify, notice, look }) → { connect(), focus(), dispose() }
 //
 // `host` の中に、端末・鍵の列・確かめの欄を作る。文と一覧とスイッチは view/terminal.rs が持つ。
-import { Connection } from "./connection.js";
+import { Connection, INPUT_WAITING } from "./connection.js";
+import { cleanPaste, needsConfirm, openable } from "./guard.js";
 import { KEYS, Keys } from "./keys.js";
 import { openScreen } from "./screen.js";
 
@@ -33,26 +34,7 @@ function element(tag, attributes = {}, ...children) {
   return node;
 }
 
-/// 貼り付ける前に、中身を見せて確かめるか。最後の改行も、押したとたんに動くので数える。
-export function needsConfirm(text) {
-  return /[\r\n]/.test(text);
-}
-
-/// 貼り付ける文から、端末を操作する記号を除く。改行とタブは残す。
-export function cleanPaste(text) {
-  return text.replace(/\r\n/g, "\n").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "");
-}
-
-/// 開いてよいリンクか。
-export function openable(href) {
-  try {
-    return ["http:", "https:"].includes(new URL(href).protocol);
-  } catch {
-    return false;
-  }
-}
-
-export async function mount(host, { url, label, maxBytes, notify, notice, gone }) {
+export async function mount(host, { url, label, maxBytes, notify, notice, look }) {
   await loadStyle();
   const box = element("div", { class: "terminal-screen", role: "group", "aria-label": label });
   const ask = element("div", { class: "terminal-ask", role: "group", "aria-label": "確かめ", hidden: "" });
@@ -67,15 +49,17 @@ export async function mount(host, { url, label, maxBytes, notify, notice, gone }
 
   let connection = null;
   let keys = null;
+  // 部品が最後に出した文字を、送れたか。
+  let accepted = false;
   const screen = await openScreen(box, {
     // 自動の返事には、押したままの鍵を掛けない。
     onData: (text) => {
       const typed = keys?.holding() && !text.startsWith("\x1b") ? keys.apply(text) : text;
-      connection?.fromScreen(typed);
+      accepted = connection?.fromScreen(typed) ?? false;
     },
     onResize: () => connection?.resized(),
   });
-  connection = new Connection({ url, screen, notify, notice, gone, maxBytes });
+  connection = new Connection({ url, screen, notify, notice, look, maxBytes });
 
   const buttons = new Map();
   keys = new Keys({
@@ -97,14 +81,13 @@ export async function mount(host, { url, label, maxBytes, notify, notice, gone }
     row.append(button);
   }
 
-  /// 中身を見せて確かめる。`act` は「送る」「開く」で動かす。
+  /// 中身を見せて確かめる。`go` は「送る」か「開く」。
   const confirm = (question, shown, go) => {
     const back = () => {
       ask.hidden = true;
       ask.replaceChildren();
       screen.focus();
     };
-    go.addEventListener("click", back);
     const cancel = element("button", { type: "button" }, "やめる");
     cancel.addEventListener("click", back);
     ask.onkeydown = (event) => {
@@ -112,29 +95,49 @@ export async function mount(host, { url, label, maxBytes, notify, notice, gone }
       event.preventDefault();
       back();
     };
+    const inside = element("pre", { tabindex: "0", role: "region", "aria-label": "中身" }, shown);
     ask.replaceChildren(
-      element("p", {}, question),
-      element("pre", { tabindex: "0", "aria-label": "中身" }, shown),
+      element("p", { role: "status" }, question),
+      inside,
       element("div", { class: "actions" }, go, cancel),
     );
     ask.hidden = false;
-    go.focus();
+    // 貼り付けてすぐ Enter を押す癖で通らないように、ボタンには焦点を置かない。
+    inside.focus();
+    return back;
   };
 
   const paste = (raw) => {
     const text = cleanPaste(raw);
     if (text === "") return;
-    if (!needsConfirm(text)) {
+    const send = () => {
+      accepted = false;
       screen.paste(text);
-      return;
+      return accepted;
+    };
+    const again = (question) => {
+      const go = element("button", { type: "button", class: "primary" }, "送る");
+      const back = confirm(question, text, go);
+      go.addEventListener("click", () => {
+        if (send()) back();
+        else again(refused());
+      });
+    };
+    // 切れている間に貼り付けたものが、黙って消えないようにする。
+    const refused = () =>
+      new Blob([text]).size > INPUT_WAITING
+        ? `長すぎて送れません。1度に貼り付けられるのは ${INPUT_WAITING / 1024}KB までです。`
+        : "まだ送っていません。つながってから、もう一度「送る」を押してください。";
+    if (needsConfirm(text)) {
+      const lines = text.replace(/\n$/, "").split("\n").length;
+      again(`改行のある文を貼り付けます（${lines} 行）。改行のところでコマンドが動くことがあります。`);
+    } else if (!send()) {
+      again(refused());
     }
-    const lines = text.replace(/\n$/, "").split("\n").length;
-    const go = element("button", { type: "button", class: "primary" }, "送る");
-    go.addEventListener("click", () => screen.paste(text));
-    confirm(`改行のある文を貼り付けます（${lines} 行）。改行のところでコマンドが動くことがあります。`, text, go);
   };
-  // 端末の部品より先に受ける。
+  // 端末の部品より先に受ける。中身の分からない貼り付けは通し、あとの beforeinput で受ける。
   const take = (event, text) => {
+    if (!text && event.type === "paste") return;
     event.preventDefault();
     event.stopImmediatePropagation();
     if (text) paste(text);
@@ -150,10 +153,11 @@ export async function mount(host, { url, label, maxBytes, notify, notice, gone }
     },
     true,
   );
-  // リンクは、行き先を見せてから開く。ふつうに押したときは、端末の部品に任せる（開かない）。
+  // リンクは、行き先を見せてから開く。マウスでふつうに押したときは、端末の部品に任せる（開かない）。
+  const finger = matchMedia("(pointer: coarse)");
   const link = (event) => {
     const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null;
-    if (!anchor || !(event.ctrlKey || event.metaKey || event.detail === 0 || event.button === 1)) return;
+    if (!anchor || !(finger.matches || event.ctrlKey || event.metaKey || event.detail === 0 || event.button === 1)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     if (!openable(anchor.href)) return;
@@ -162,7 +166,7 @@ export async function mount(host, { url, label, maxBytes, notify, notice, gone }
       { class: "button primary", href: anchor.href, target: "_blank", rel: "noopener noreferrer" },
       "開く",
     );
-    confirm("ターミナルに出たリンクを開きます。", anchor.href, go);
+    go.addEventListener("click", confirm("ターミナルに出たリンクを開きます。", anchor.href, go));
   };
   box.addEventListener("click", link, true);
   box.addEventListener("auxclick", link, true);
@@ -177,6 +181,8 @@ export async function mount(host, { url, label, maxBytes, notify, notice, gone }
   ];
   for (const [target, name] of wakes) target.addEventListener(name, wake);
 
+  // 狭い画面では、端末がページの下にはみ出している。
+  host.scrollIntoView({ block: "nearest" });
   connection.connect();
   return {
     connect: () => connection.connect(),

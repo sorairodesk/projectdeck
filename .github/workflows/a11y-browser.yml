@@ -21,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       print:
-        description: 予定の写真を base64 で記録にも書き出す（成果物を取り出せない所から画像を受け取るため）
+        description: 予定と bot の一時停止の写真を base64 で記録にも書き出す（成果物を取り出せない所から画像を受け取るため）
         type: boolean
         default: false
   pull_request:
@@ -162,10 +162,24 @@ jobs:
           done
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/schedules.mjs target/a11y-web http://127.0.0.1:18771 "$token"
-      - name: 予定の写真を記録に書き出す
+      # bot の一時停止と再開（#773）を画面だけで通す（bot-control.mjs）。字体は上の段で入れたものを使う。
+      - name: bot を止めて再開する
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && steps.web.outcome == 'success' && steps.tools.outcome == 'success' }}
+        run: |
+          token="$(openssl rand -hex 32)"
+          target/debug/examples/dev_server --sample --token "$token" 127.0.0.1:18772 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18772/login && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/bot-control.mjs target/a11y-web http://127.0.0.1:18772 "$token"
+      - name: 画面の写真を記録に書き出す
         if: ${{ !cancelled() && inputs.print }}
         run: |
-          for file in crates/deck-web/a11y-browser/schedules/*.png; do
+          for file in crates/deck-web/a11y-browser/{schedules,bot-control}/*.png; do
             echo "BEGIN $(basename "$file")"
             base64 -w 0 "$file"
             echo
@@ -180,6 +194,7 @@ jobs:
             crates/deck-web/a11y-browser/keyboard.txt
             crates/deck-web/a11y-browser/speech.txt
             crates/deck-web/a11y-browser/schedules/
+            crates/deck-web/a11y-browser/bot-control/
           if-no-files-found: ignore
 
   startup:

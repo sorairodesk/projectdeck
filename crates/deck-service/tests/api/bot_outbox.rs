@@ -834,6 +834,60 @@ async fn a_message_to_a_chat_of_the_last_run_is_not_held_back_by_leftover_work()
     assert!((4..7).contains(&minutes), "{minutes}");
 }
 
+/// 止めてある会話への bot の発言も、置き忘れの裏の作業が枠を使い続けていれば、5分ほどで場所を空けて渡る。
+#[tokio::test]
+async fn a_bot_message_to_a_parked_chat_is_not_held_back_by_leftover_work() {
+    let h = one_slot();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Auto, "auto").await;
+    let app = mcp_router(h.service.clone());
+    let id = by_hand(&h, work_ref(1), "first").await;
+    turn(&h, &id);
+    h.clock.0.fetch_add(60, Ordering::SeqCst);
+    let server = by_hand(&h, work_ref(2), "server").await;
+    turn(&h, &server);
+    h.runtime.0.lock().unwrap().background = vec![server];
+    h.clock.0.fetch_add(3600, Ordering::SeqCst);
+    assert!(bot_says(&app, &id, "b1").await);
+    let minutes = (0..10)
+        .position(|_| {
+            h.clock.0.fetch_add(60, Ordering::SeqCst);
+            h.service.tick_coordinators();
+            h.service.pump_runtime();
+            h.sent_to(&id) == ["b1"]
+        })
+        .expect("届かない");
+    assert!((4..7).contains(&minutes), "{minutes}");
+}
+
+/// 保護中の bot の指示を持って待つ会話に利用者が発言を足しても、起こせないので、ほかの会話の裏の作業を止めない。
+#[tokio::test]
+async fn a_chat_that_may_not_start_does_not_cost_another_its_background_work() {
+    let h = one_slot();
+    let first = by_hand(&h, work_ref(1), "first").await;
+    second_track_may_start(&h).await;
+    h.service.start_ready_tracks().unwrap();
+    let queued = card_of(&h.state().await, 2).track.auto_start.unwrap();
+    let queued = queued.started.unwrap().session.unwrap();
+    turn(&h, &first);
+    h.runtime.0.lock().unwrap().background = vec![first.clone()];
+    protect(&h, &queued);
+    let path = format!("/v2/sessions/{queued}/messages");
+    let _: SendOutcome = read(h.post(&path, &say("足す", "u1")).await).await;
+    h.clock.0.fetch_add(3600, Ordering::SeqCst);
+    for _ in 0..10 {
+        h.clock.0.fetch_add(60, Ordering::SeqCst);
+        h.service.tick_coordinators();
+        h.service.pump_runtime();
+    }
+    let closed = RuntimeCall::Close(first);
+    assert!(!h.runtime.calls().contains(&closed));
+    assert_eq!(h.launched().len(), 1);
+}
+
 /// 起動した直後の利用者の相談は、止められた知らせに妨げられない（dot 宛ての待ちは、渡せるものだけを数える）。
 #[tokio::test]
 async fn a_user_message_to_the_dot_is_not_queued_behind_notices_that_cannot_go() {

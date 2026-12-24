@@ -46,11 +46,13 @@
     "ended": 2,
     "unknown": 1
   },
+  "read_only": "この Deck には API のトークンがない",
   "reason": "external_agent_work",
   "revision": 4,
   "since": "2026-12-18T01:00:00Z",
   "unresolved": [
     {
+      "blocks_pause": false,
       "code": "bot_pause_handoff_unresolved",
       "detail": "ラベル発行の結果が未確認",
       "item_id": "item-0001",

@@ -14,6 +14,7 @@ pub mod attention_merge;
 pub mod attention_seen;
 pub mod base;
 pub mod bot_cards;
+pub mod bot_control;
 pub mod cache;
 pub mod cards;
 pub mod chat;

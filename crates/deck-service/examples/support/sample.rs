@@ -2,8 +2,13 @@
 //! 画面の確かめに使う。名前・リポジトリ・番号はすべて作りもので、実在の企画とは関係ない。
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use deck_agent::fake::FakePrReviewer;
+use deck_agent::{
+    FAKE_PROOF, FakeSupervisor, Observation, Registration, StartedBy, StopPort, Supervision,
+    scope_digest,
+};
 use deck_api::{
     AgentSession, CiState, Column, DeckEvent, IdempotencyKey, IssueNumber, PrRef, PrState,
     Priority, ProjectId, ProjectSummary, RepoRef, Tag, Timestamp, UpdateTrackRequest, WorkRef,
@@ -415,6 +420,49 @@ pub fn enable_releases(
         });
     }
     service.enable_releases(ReleaseDesk::open(Arc::new(github), data_dir))
+}
+
+/// 見本の bot の作業が、止められてから終わるまで。「止めている途中」の画面を見る間がある長さにする。
+const BOT_RUN_ENDS_AFTER: Duration = Duration::from_secs(8);
+
+/// bot の作業を1つ動かしているように見せる（#773）。止めると（取り消して保護が残ったときも）しばらくして終わり、
+/// 再開すると次の作業が始まる。プロセスは起こさない。
+pub fn run_a_bot(service: &Arc<deck_service::Service>) {
+    let port = StopPort::new(0);
+    service.set_bot_stop_port(port.clone());
+    let service = Arc::downgrade(service);
+    std::thread::spawn(move || {
+        // 動いている作業の監督者と、止められたのを見た時刻。
+        let mut run: Option<(Arc<FakeSupervisor>, Option<Instant>)> = None;
+        while let Some(service) = service.upgrade() {
+            let quiet = service
+                .bot_status()
+                .is_ok_and(|s| s.phase == deck_api::BotPhase::Running && s.unresolved.is_empty());
+            run = match run {
+                None if quiet => {
+                    let supervisor = FakeSupervisor::alive();
+                    let registered = port.register(Registration {
+                        execution_id: "sample-bot-run".into(),
+                        role: "work".into(),
+                        started_by: StartedBy::Bot,
+                        bot_work: true,
+                        scope_digest: scope_digest(&["sample-bot-run"]),
+                        supervision: Supervision::ExecutionUnit,
+                        supervisor: supervisor.clone(),
+                    });
+                    registered.is_ok().then_some((supervisor, None))
+                }
+                Some((supervisor, None)) if !quiet => Some((supervisor, Some(Instant::now()))),
+                Some((supervisor, Some(at))) if at.elapsed() >= BOT_RUN_ENDS_AFTER => {
+                    supervisor.set_observation(Observation::ExitedAndReaped(FAKE_PROOF));
+                    None
+                }
+                other => other,
+            };
+            drop(service);
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    });
 }
 
 const SAMPLE_MATERIAL: &str = "# main に入れる前の材料（見本）

@@ -7,12 +7,16 @@ export function terminalUrl(id) {
   return url.href;
 }
 
-// 端末がもう無いか。サービスに届かなければ失敗にする（つなぎ直しを続ける）。
-async function gone(id) {
-  const response = await fetch("/v2/terminals", { headers: { "x-deck-screen": "terminal" } });
+// 端末が残っているか、画面がつながっているか。サービスに届かなければ失敗にする（つなぎ直しを続ける）。
+async function look(id) {
+  const response = await fetch("/v2/terminals", {
+    headers: { "x-deck-screen": "terminal" },
+    signal: AbortSignal.timeout(10_000),
+  });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const { terminals } = await response.json();
-  return !terminals.some((terminal) => terminal.id === id);
+  const found = terminals.find((terminal) => terminal.id === id);
+  return { gone: !found, connected: found?.connected ?? false };
 }
 
 export async function mountTerminal(host, id, label, maxBytes, notify, notice) {
@@ -23,6 +27,6 @@ export async function mountTerminal(host, id, label, maxBytes, notify, notice) {
     maxBytes: maxBytes ?? null,
     notify: ({ kind, reason, code }) => notify(kind, reason ?? "", code ?? undefined),
     notice: ({ reason, seconds }) => notice(reason, seconds),
-    gone: () => gone(id),
+    look: () => look(id),
   });
 }

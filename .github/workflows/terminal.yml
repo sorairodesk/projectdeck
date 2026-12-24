@@ -12,14 +12,18 @@ on:
       - crates/deck-web/src/terminal/**
       - crates/deck-web/src/terminal.rs
       - crates/deck-web/src/view/terminal.rs
+      - crates/deck-web/src/view/session.rs
       - crates/deck-web/src/client/terminals.rs
       - crates/deck-web/style/400-terminal.css
       - crates/deck-web/build.sh
       - crates/deck-web/a11y-browser/terminal.mjs
       - crates/deck-web/a11y-browser/package-lock.json
+      - crates/deck-api/src/terminal.rs
       - crates/deck-service/src/terminal/**
       - crates/deck-service/src/service/terminals.rs
+      - crates/deck-service/src/service/terminals/**
       - crates/deck-service/src/http/terminals.rs
+      - crates/deck-service/examples/dev_server.rs
       - crates/deck-service/examples/support/terminal.rs
       - .github/workflows/terminal.yml
 

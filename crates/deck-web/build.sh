@@ -61,10 +61,11 @@ cd "$(dirname "$0")/../.."
 # 合計 2250000 のまま：#1017 までで 2,247,842（077c62f）まで積み上がったので、上げずに、Leptos の部品に渡す
 # クロージャの型をそろえて（src/view/small.rs）2,104,192 に減らした（約 -144 KB）。余りは約 146 KB（6.5%）。
 # 画面や欄を足す PR は1本で 10〜25 KB 増えるので、大きいもので 5〜6 本分。
-# 合計 2250000 → 2350000：予定の欄（#843）や写真（#1225）などで 2,216,339（672d85fe）まで積み上がり、ターミナルの
-# 画面（#170）で 2,261,129 になって超えた。画面はセッションの部品に入れず、開いたときに読む別の部品（13,542）に
-# した。新しい Rust の依存はない（表示の部品は下の terminal_budget で見る）。余りは約 3.9%（約 89 KB）。最初の分と
-# 一番大きい部品（137,177）は予算の中なので変えない。
+# 合計 2250000 → 2350000：#1579 までで 2,208,436（179e4ea7）まで積み上がり、#773 の bot の一時停止の欄と帯
+# （間をおいて聞く所・段の移り変わり・確かめの文・状態の型の読み取り。分けた部品 42,923）で 2,264,282 になって
+# 超えた。入口を3つから1つにまとめ、応答の読み取りを省いて約 1 万バイト減らしたあとの値。新しい依存はなく、
+# 残りは分け方が変わって画面どうしで共有する chunk が 55 → 57 個に増えた分。余りは前と同じ約 4%（約 86 KB）。
+# 最初の分（680,826）と一番大きい部品（135,815）は予算の中なので変えない。
 wasm_budget_first=705000
 wasm_budget_part=150000
 wasm_budget_total=2350000
@@ -153,25 +154,35 @@ npm_tgz() {
 wterm_version="0.6.1"
 wterm_dom_sha512="3630448a5c17b7e5317459924696f14efb4366eee784c894592d37a4e941d1cfd3bad3d5ceca2cfde0c46298b39ac809ee9a91f432c391dbaf2e33d92f59628c"
 wterm_core_sha512="78c037c3a9a6925d6cdfb09d43ae87c3c43ceb06c1b6c3ac9e1fa07d20f99cf9146717a05cbff97b0459223cb2c84dc13e706cc426cf65f4d5652c4477b1f10f"
+# 呼ぶ側が `if` の中で呼ぶので `set -e` は効かない。1つずつ確かめる。
 place_terminal() {
     local to="$1" dom core off
+    local hint="Press Escape, then Tab to move focus out of the terminal, or Shift+Tab to move focus backward."
     dom="$(npm_tgz @wterm/dom "$wterm_version" "$wterm_dom_sha512")" || return 1
     core="$(npm_tgz @wterm/core "$wterm_version" "$wterm_core_sha512")" || return 1
     rm -rf "$to"
-    mkdir -p "$to/wterm/dom" "$to/wterm/core"
-    cp crates/deck-web/terminal/{index,connection,keys,screen}.js "$to/"
-    tar -xzf "$dom" -C "$to/wterm/dom" --strip-components=2 --exclude='*.d.ts' --exclude='*.map' package/dist
-    tar -xzf "$core" -C "$to/wterm/core" --strip-components=2 --exclude='*.d.ts' --exclude='*.map' package/dist
+    mkdir -p "$to/wterm/dom" "$to/wterm/core" &&
+        cp crates/deck-web/terminal/{index,connection,guard,keys,screen}.js "$to/" &&
+        tar -xzf "$dom" -C "$to/wterm/dom" --strip-components=2 --exclude='*.d.ts' --exclude='*.map' package/dist &&
+        tar -xzf "$core" -C "$to/wterm/core" --strip-components=2 --exclude='*.d.ts' --exclude='*.map' package/dist &&
+        tar -xzf "$core" -O package/wasm/wterm.wasm >"$to/wterm/wterm.wasm" &&
+        tar -xzf "$dom" -O package/src/terminal.css >"$to/wterm/terminal.css" &&
+        tar -xzf "$dom" -O package/LICENSE >"$to/wterm/LICENSE" || return 1
     # WASM は別に置いて渡す（JS に埋めたものは読まない）。ほかも、読まれないものは置かない。
-    rm -f "$to"/wterm/core/{wasm-inline,core-worker,worker-core,worker-protocol}.js
-    tar -xzf "$core" -O package/wasm/wterm.wasm >"$to/wterm/wterm.wasm"
-    tar -xzf "$dom" -O package/src/terminal.css >"$to/wterm/terminal.css"
-    tar -xzf "$dom" -O package/LICENSE >"$to/wterm/LICENSE"
-    sed -i 's|"@wterm/core"|"../core/index.js"|g' "$to"/wterm/dom/*.js
-    for off in webmcp gpu-renderer graphics-layer debug; do
-        cp crates/deck-web/terminal/off.js "$to/wterm/dom/$off.js"
-    done
+    rm "$to"/wterm/core/{wasm-inline,core-worker,worker-core,worker-protocol}.js || return 1
+    # 読み上げる説明は日本語にする。
+    grep -qF "$hint" "$to/wterm/dom/input-accessibility.js" &&
+        sed -i "s|$hint|Esc のあとに Tab を押すと、ターミナルから出ます。Shift+Tab なら前へ戻ります。|" \
+            "$to/wterm/dom/input-accessibility.js" &&
+        sed -i 's|"@wterm/core"|"../core/index.js"|g' "$to"/wterm/dom/*.js || return 1
     # 版を上げて、名前や読み込み方が変わったら気づく。
+    for off in webmcp gpu-renderer graphics-layer debug; do
+        if [ ! -f "$to/wterm/dom/$off.js" ]; then
+            echo "ターミナルの部品に、置き換えるはずの $off.js がない" >&2
+            return 1
+        fi
+        cp crates/deck-web/terminal/off.js "$to/wterm/dom/$off.js" || return 1
+    done
     if grep -rlE "(from|import\\() *['\"][^.'\"]" "$to" --include='*.js'; then
         echo "ターミナルの部品に、置いていない読み込み先がある（上のファイル）" >&2
         return 1

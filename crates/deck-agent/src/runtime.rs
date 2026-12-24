@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -17,11 +17,11 @@ use crate::{
     AgentError, AgentRuntime, ApprovalAnswer, ApprovalAnswerError, ApprovalAnswerOutcome,
     ApprovalExpiry, ApprovalExpiryOutcome, CliChild, CliInput, CliLauncher, CliReader, CliWriter,
     ExecutorSession, ExitProof, ExpireApprovalError, ImageInput, LaunchFailure, LaunchGeneration,
-    LaunchKind, LaunchPreparationRequest, LaunchSpec, LimitSeen, Observation, OutsideNote,
-    PauseStop, PauseView, PermissionDecision, ProcessCliLauncher, ProcessExit, Readiness,
-    ReadinessStage, Registration, ResumeBinding, SessionOutput, StartFrom, StartedBy,
-    StartedSession, StopError, StopPort, Supervision, Supervisor, WRITE_LIMIT, input::InputThread,
-    scope_digest, stop_port::NEVER_LAUNCHED,
+    LaunchKind, LaunchPreparationError, LaunchPreparationRequest, LaunchSpec, LimitSeen,
+    Observation, OutsideNote, PauseStop, PauseView, PermissionDecision, ProcessCliLauncher,
+    ProcessExit, Readiness, ReadinessStage, Registration, ResumeBinding, SessionOutput, StartFrom,
+    StartedBy, StartedSession, StopError, StopPort, Supervision, Supervisor, WRITE_LIMIT,
+    input::InputThread, scope_digest, stop_port::NEVER_LAUNCHED,
 };
 
 mod approvals;
@@ -50,7 +50,7 @@ struct Supervised<W> {
     events: Sinks,
     /// この世代。writer 直前に読み直す（別の世代に承認を送らないため）。停止ポートの実行世代
     /// （[`Handle::generation`]）とは別。
-    generation: Arc<AtomicU64>,
+    generation: Arc<Mutex<Option<LaunchGeneration>>>,
     /// 通信路が健全か。壊れたら、追加の RPC は送らず元の世代を直接回収する。
     comm_ok: Arc<AtomicBool>,
     /// 回収を始めた。
@@ -129,7 +129,8 @@ impl<W> Unreaped<W> {
 }
 
 /// writer 直前の検査の前に呼ぶ試験用の仕掛け（検査後に世代や範囲が変わるケースの注入）。
-type PreWriterHook = Arc<dyn Fn(&AtomicU64, &mut dyn ExecutorSession) + Send + Sync>;
+type PreWriterHook =
+    Arc<dyn Fn(&Mutex<Option<LaunchGeneration>>, &mut dyn ExecutorSession) + Send + Sync>;
 
 /// 実行役の CLI（既定は `claude`）の子プロセスを持つ [`AgentRuntime`]。drop すると、持っているプロセスを
 /// 止める。起動は `launcher` の [`CliLauncher::launch`] で行い、セッションの状態（出力の読み方）は
@@ -155,8 +156,8 @@ pub struct CliRuntime<L: CliLauncher = ProcessCliLauncher> {
     emptied: HashSet<SessionId>,
     /// #773：すべての実行の開始時に監督者を登録する停止ポート。付けたときは、登録できない実行を起動しない。
     stop_port: Option<StopPort>,
-    /// 次に起こすセッションの世代（承認の束縛に使う。停止ポートの実行世代とは別）。
-    next_generation: u64,
+    /// もう起動に使った世代（承認の束縛に使う。停止ポートの実行世代とは別）。
+    used_generations: HashSet<LaunchGeneration>,
     /// 承認の期限の検査に使う時計。
     clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
     init_timeout: Duration,
@@ -208,7 +209,7 @@ where
             stops: Vec::new(),
             emptied: HashSet::new(),
             stop_port: None,
-            next_generation: 0,
+            used_generations: HashSet::new(),
             clock: Arc::new(now),
             init_timeout: DEFAULT_INIT_TIMEOUT,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
@@ -256,7 +257,10 @@ where
     #[doc(hidden)]
     pub fn with_pre_writer_hook(
         mut self,
-        hook: impl Fn(&AtomicU64, &mut dyn ExecutorSession) + Send + Sync + 'static,
+        hook: impl Fn(&Mutex<Option<LaunchGeneration>>, &mut dyn ExecutorSession)
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         self.pre_writer_hook = Some(Arc::new(hook));
         self
@@ -307,23 +311,6 @@ where
         }
     }
 
-    /// 起動の前に CLI の版が要る実行役のために、版を読む。停止の監督の外で実行ファイルを動かさないので、停止ポートが
-    /// あるときは読まない（版が要る実行役は、起動の前の検査で断られる）。要らない実行役では読まない。
-    fn version_before_launch(&self, spec: &LaunchSpec) -> Option<String> {
-        if self.stop_port.is_some() || !self.launcher.executor().requires_verified_version() {
-            return None;
-        }
-        // 版の読み取りは裏で進む。起動の期限の枠内で待つ。
-        let deadline = Instant::now() + self.init_timeout;
-        loop {
-            let version = self.launcher.cli_version(spec);
-            if version.is_some() || Instant::now() >= deadline {
-                return version;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     fn handle(&self, session: &SessionId) -> Result<&Handle<L::Writer>, AgentError> {
         self.sessions
             .get(session)
@@ -332,7 +319,7 @@ where
 
     /// 状態を変え、出来事を積んでから、CLI に行を書く。
     fn apply<T>(
-        &self,
+        &mut self,
         session: &SessionId,
         change: impl FnOnce(&mut dyn ExecutorSession) -> Result<(T, SessionOutput), AgentError>,
     ) -> Result<T, AgentError> {
@@ -342,7 +329,7 @@ where
     /// [`Self::apply`] を、書き込みを待つ上限を決めて行う。前の書き込みが届いたか分からない実行では、状態も
     /// 変えずに断る。
     fn apply_within<T>(
-        &self,
+        &mut self,
         session: &SessionId,
         limit: Duration,
         change: impl FnOnce(&mut dyn ExecutorSession) -> Result<(T, SessionOutput), AgentError>,
@@ -351,16 +338,31 @@ where
         if handle.input.unknown() {
             return Err(AgentError::InputStuck);
         }
+        // 終わったと分かっていて子孫を待っているだけなら、状態を変えずに断る。実行役が列に入れただけの発言が、
+        // 受け付けたように見えて失われないようにする。
+        if self.unreaped.contains_key(session)
+            && let Some(exit) = lock(&handle.child).try_wait()?
+        {
+            return Err(AgentError::Exited { code: exit.code });
+        }
         let (value, replies) = {
             let mut machine = lock(&handle.machine);
             let (value, out) = change(&mut **machine)?;
             (value, handle.sup.emit(out))
         };
         if let Err(error) = write_lines(&handle.child, &handle.input, replies, limit) {
-            // 子プロセスの子が stdout を開いたままだと EOF が来ないので、ここでも終了にする。
+            // 子プロセスの子が stdout を開いたままだと EOF が来ないので、ここでも終了にする。子孫が消えるまで待つ
+            // 実行役では、子孫が残っている間は終了にせず、「回収待ち」として確かめ直す（#1550）。
             if let AgentError::Exited { code } = error {
-                let out = lock(&handle.machine).exit(code, now());
-                handle.sup.emit(out);
+                let descendants = handle.sup.descendants;
+                if descendants && !lock(&handle.child).descendants_gone() {
+                    let child = Arc::clone(&handle.child);
+                    let kept = Unreaped::new(child, descendants, handle.generation);
+                    self.unreaped.entry(session.clone()).or_insert(kept);
+                } else {
+                    let out = lock(&handle.machine).exit(code, now());
+                    handle.sup.emit(out);
+                }
             }
             return Err(error);
         }
@@ -521,21 +523,30 @@ where
         spec.session_id = Some(id.clone());
         // 起動の前の検査（#90 設計 v2.9 §2.1）。Claude の既定は失敗しない。停止ポートの席を取る前に行い、断ったら
         // 何も起動せず、登録も残さず、他の実行役へ自動で代わらない。
-        let verified_version = self.version_before_launch(&spec);
         let kind = if matches!(spec.start, StartFrom::Resume(_)) {
             LaunchKind::Resume
         } else {
             LaunchKind::Start
         };
-        self.launcher
+        let prepared = self
+            .launcher
             .executor()
             .prepare_launch(&LaunchPreparationRequest {
                 spec: &spec,
                 kind,
-                cli_version: verified_version.clone(),
+                supervision: self.launcher.supervision(&spec),
+                inputs: self.launcher.executor().inspect_launch(&spec),
                 resume: self.resume_binding.clone(),
             })
-            .map_err(|error| AgentError::Spawn(format!("起動を断った: {}", error.as_str())))?;
+            .map_err(refused)?;
+        // 同じ世代で2回起こすと、前の起動の要求 ID と重なる。
+        // 検査した内容から起こす実行役だけ。Claude は、同じ設定のまま何度でも起こし直す。
+        let launch_generation = spec.generation.as_deref();
+        let launch_generation = launch_generation.filter(|_| prepared.program.is_some());
+        let launch_generation = launch_generation.and_then(LaunchGeneration::parse);
+        if launch_generation.is_some_and(|new| self.used_generations.contains(&new)) {
+            return Err(refused(LaunchPreparationError::InvalidLaunchSpec));
+        }
         self.emptied.remove(&id);
         // 開始前ゲート（#773）：実行役（CLI の版の問い合わせ・起動）を動かす前に、停止ポートで席を取り、
         // 子のいない監督者を登録する。フェンスが閉じている・ポートが閉じているときは、何も動かさずに断る。
@@ -587,8 +598,6 @@ where
         let holds = self.launcher.can_hold(&spec);
         let exited = Arc::new(OnceLock::new());
         let started_at = Instant::now();
-        self.next_generation += 1;
-        let launch_generation = LaunchGeneration(self.next_generation);
         let open = Arc::new(Mutex::new(HashSet::new()));
         let (pid, child, input, stdout, machine) = {
             // ゲートのロックを持ったまま、フェンスの確認と起動を行う（停止の要求はこのロックを待つ）。
@@ -613,15 +622,24 @@ where
                     return Err(refusal.into());
                 }
             }
+            self.used_generations.extend(launch_generation);
             // 子は停止状態で起こす（実行役のプログラムはまだ動かない）。OS のハンドルとプロセスグループを
             // 持った状態で、監督者を結び付け、フェンスをもう一度確かめてから動かす。
+            let launch = || match &prepared.program {
+                None => self.launcher.launch_held(&spec),
+                Some(_) => {
+                    let executor = self.launcher.executor();
+                    executor.recheck_launch(&spec, &prepared).map_err(refused)?;
+                    self.launcher.launch_prepared(&spec, &prepared)
+                }
+            };
             let launched = match &self.stop_port {
                 // 起こした時点で動き出すので、フェンスの更新と直列にする。起こしたものは登録に残り、停止の証拠は
                 // 出せない（登録の監督の方式が `ProcessWide`）。
                 Some(port) if !holds => port
-                    .with_open_fence(|| self.launcher.launch_held(&spec))
+                    .with_open_fence(launch)
                     .unwrap_or_else(|error| Err(AgentError::from(Refusal::from(error)).into())),
-                _ => self.launcher.launch_held(&spec),
+                _ => launch(),
             };
             match launched {
                 Ok(CliChild {
@@ -645,7 +663,9 @@ where
                         spec.host_or(&self.host),
                         pid,
                     );
-                    machine.set_generation(launch_generation);
+                    if let Some(generation) = launch_generation {
+                        machine.set_generation(generation);
+                    }
                     let machine = Arc::new(Mutex::new(machine));
                     if let (Some(slot), Some(gate), Some(port)) =
                         (slot.as_mut(), gate.as_ref(), &self.stop_port)
@@ -755,10 +775,12 @@ where
         // 起動する CLI の版（#225 の③）。登録後に問い合わせる。読めなくても起動は止めない。
         // 別プロセスで `--version` を動かす問い合わせは、OS の監督（停止の登録）の外で実行役の実行ファイルを
         // 動かすことになるので、停止の監督下では行わない。版は CLI の最初の `init` が知らせる。
-        let version = if gate.is_some() {
+        let version = if prepared.program.is_some() {
+            prepared.version.clone()
+        } else if gate.is_some() {
             None
         } else {
-            verified_version.or_else(|| self.launcher.cli_version(&spec))
+            self.launcher.cli_version(&spec)
         };
         if let Some(version) = &version {
             lock(&machine).note_cli_version(version.clone());
@@ -769,7 +791,7 @@ where
             input: Arc::clone(&input),
             machine: Arc::clone(&machine),
             events: self.events.clone(),
-            generation: Arc::new(AtomicU64::new(launch_generation.0)),
+            generation: Arc::new(Mutex::new(launch_generation)),
             comm_ok: Arc::new(AtomicBool::new(true)),
             reaping: Arc::new(AtomicBool::new(false)),
             open,
@@ -803,8 +825,17 @@ where
             let _ = self.close(&id);
             return Err(error);
         }
-        // 準備ができるまで（Codex：initialize → 認証 → thread）、初回の発言も送らない。
-        if let Err(error) = self.wait_ready(&id, started_at) {
+        // 準備ができるまで（Codex：initialize → 認証 → 設定の読み返し → thread → もう一度読み返し）、初回の発言も
+        // 送らない。起こした後に入力が変わっていないかも、その前に見る。
+        let ready = self.wait_ready(&id, started_at);
+        let ready = ready.and_then(|()| match prepared.program {
+            None => Ok(()),
+            Some(_) => {
+                let executor = self.launcher.executor();
+                executor.recheck_launch(&spec, &prepared).map_err(refused)
+            }
+        });
+        if let Err(error) = ready {
             let _ = self.close(&id);
             return Err(error);
         }
@@ -1035,9 +1066,7 @@ where
         if lock(&handle.machine).exit_code().is_some() {
             return None;
         }
-        Some(LaunchGeneration(
-            handle.sup.generation.load(Ordering::SeqCst),
-        ))
+        *lock(&handle.sup.generation)
     }
 
     fn answer_approval(
@@ -1086,6 +1115,10 @@ impl From<Refusal> for AgentError {
             Refusal::NotRegistered(reason) => registration_failed(reason),
         }
     }
+}
+
+fn refused(error: LaunchPreparationError) -> AgentError {
+    AgentError::Spawn(format!("起動を断った: {}", error.as_str()))
 }
 
 fn registration_failed(reason: impl std::fmt::Display) -> AgentError {

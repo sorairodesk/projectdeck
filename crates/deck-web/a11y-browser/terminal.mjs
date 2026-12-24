@@ -8,9 +8,9 @@
 // PC と、iPhone の大きさ（指で触る画面）の両方で見る。webkit は Safari に近いが、本物の iPhone の鍵盤と日本語の
 // 変換は、実機で見る（docs/security.md の「作業場所で開くターミナル」）。
 //
-// 見ること：開くまで部品を読まない・スイッチ・打つ・終わる・ほかの画面に取られる・切れてつなぎ直す・
-// 流し直しの間に何も送らない・改行のある貼り付けの確かめ・出力の中の仕掛けが効かない・キーボードだけで入って
-// 出る・鍵の列・横にはみ出さない・axe。
+// 見ること：開くまで部品を読まない・スイッチ・打つ・打つ行が隠れない・終わる・ほかの画面に取られる・切れて
+// つなぎ直す・離れたら切れる・流し直しの間に何も送らない・改行のある貼り付けとリンクの確かめ・出力の中の仕掛けが
+// 効かない・キーボードだけで入って出る・鍵の列・横にはみ出さない・axe。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -159,7 +159,15 @@ async function main() {
         assert.equal(await at.panel.getByRole("button", { name: "新しく開く" }).count(), 0);
         assert.deepEqual(at.asked.filter((path) => path.startsWith("/web/terminal/")), []);
         await shot(at, "1-switch-off");
-        await box.check();
+        // 変えられなければ、印は元のまま。
+        await at.page.route("**/v2/terminals/settings", (route) => route.abort());
+        await box.click();
+        await at.panel.getByText("切り替えられません").waitFor();
+        assert.equal(await box.isChecked(), false);
+        await at.page.unroute("**/v2/terminals/settings");
+        await box.click();
+        await at.panel.getByRole("button", { name: "新しく開く" }).waitFor();
+        await at.page.waitForFunction(() => document.activeElement?.matches(".terminal-panel"));
         await at.panel.getByRole("button", { name: "新しく開く" }).click();
         await state(at, "つながっています");
         assert.ok(at.asked.includes("/web/terminal/wterm/wterm.wasm"));
@@ -175,6 +183,16 @@ async function main() {
         await run(at, "ls -la --color=always; git status");
         await shows(at, "On branch");
         await shot(at, "2-open");
+        // 画面が埋まっても、打つ行は何にも隠れない。
+        await run(at, "seq 100; echo fu''ll");
+        await shows(at, "full");
+        const covered = await at.screen.locator(".term-cursor").evaluate((cursor) => {
+          const box = cursor.getBoundingClientRect();
+          const top = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+          return top?.closest(".terminal-screen") ? null : `${JSON.stringify(box)} ${top?.outerHTML.slice(0, 200)}`;
+        });
+        assert.equal(covered, null);
+        await shot(at, "2-full");
         // 窓の大きさが、シェルに届いている。
         await run(at, 'echo "cols=$(tput cols)"');
         await at.page.waitForFunction(() => /cols=\d+/.test(document.querySelector(".terminal-screen").innerText));
@@ -221,6 +239,12 @@ async function main() {
         await shows(at, "end");
         const text = await shown(at);
         assert.doesNotMatch(text, /;\d+R|\[\?\d|rgb:/, text);
+        // 別の画面へ移ると、切れる。
+        const connected = async () => (await (await call("GET", "/v2/terminals")).json()).terminals.map((t) => t.connected);
+        assert.deepEqual(await connected(), [true]);
+        await at.page.evaluate(() => (location.hash = "#/agents"));
+        for (let n = 0; n < 50 && (await connected())[0]; n += 1) await at.page.waitForTimeout(100);
+        assert.deepEqual(await connected(), [false]);
         return at;
       },
     ],
@@ -259,6 +283,22 @@ async function main() {
         assert.equal(await at.screen.locator("img, script, iframe").count(), 0);
         assert.equal(await at.page.evaluate(() => window.pwned), undefined);
         assert.deepEqual(await at.page.evaluate(() => window.touched), []);
+        // リンクは、行き先を見せてから開く。http(s) のほかは、リンクにしない。
+        const linked = (href, text) => `\\033]8;;${href}\\033\\\\${text}\\033]8;;\\033\\\\ `;
+        await run(at, `printf '${linked("https://example.com/shown", "he%sre")}${linked("javascript:alert(1)", "ba%sd")}\\n' '' ''`);
+        await shows(at, "here bad");
+        const link = at.screen.locator("a[href]", { hasText: "here" });
+        assert.equal(await at.screen.locator('a[href^="javascript"]').count(), 0);
+        if (device === PHONE) await link.tap();
+        else await link.click({ modifiers: ["ControlOrMeta"] });
+        const ask = at.panel.getByRole("group", { name: "確かめ" });
+        await ask.waitFor();
+        assert.equal(await ask.getByLabel("中身").innerText(), "https://example.com/shown");
+        assert.equal(await ask.getByRole("link", { name: "開く" }).getAttribute("href"), "https://example.com/shown");
+        await shot(at, "5-link");
+        await ask.getByRole("button", { name: "やめる" }).click();
+        await ask.waitFor({ state: "hidden" });
+        assert.equal(at.context.pages().length, 1);
         // 色の問い合わせ（OSC）への返事は、シェルに届かない。
         await run(at, "printf '\\033]11;?\\007'; read -t 1 -n 1 got; echo \"got=[$got]\"");
         await shows(at, "got=[]");

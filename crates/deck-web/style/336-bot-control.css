@@ -1,0 +1,50 @@
+/* bot の一時停止と再開（view/bot_control.rs、#773）：上のバーのボタンと欄、止まっている間の帯 */
+.bot-control-host { position: relative; display: inline-flex; }
+.bot-control-button.on { color: var(--warn); background: var(--warn-fill); }
+.bot-control-backdrop { position: fixed; inset: 0; z-index: 11; }
+.bot-control-panel {
+  position: absolute;
+  z-index: 12;
+  top: calc(100% + var(--space-3));
+  right: 0;
+  width: min(26rem, calc(100vw - 2 * var(--space-5)));
+  max-height: calc(100dvh - 5rem);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-5);
+  text-align: left;
+  overflow-wrap: anywhere;
+  background: var(--surface-panel);
+  border: var(--border-hair) solid var(--line-strong);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-glass);
+}
+/* 上のバーの補助の文字は折り返さない（010-base.css の .top-end .weak）ので、欄の中では戻す */
+.bot-control-panel .weak { white-space: normal; }
+.bot-control-panel :is(h2, h3, h4, p, ul) { margin: 0; }
+.bot-control-title { font-size: var(--text-sm); color: var(--ink-muted); }
+.bot-control-headline { font-weight: var(--weight-strong); }
+.bot-control-details, .bot-control-confirm { display: flex; flex-direction: column; gap: var(--space-4); font-size: var(--text-sm); }
+.bot-control-details:empty { display: none; }
+.bot-control-confirm h3 { font-size: var(--text-md, inherit); font-weight: var(--weight-strong); color: var(--ink); }
+.bot-control-panel .bot-control-part { font-size: var(--text-sm); font-weight: var(--weight-strong); color: var(--ink-muted); }
+.bot-control-lines { display: flex; flex-direction: column; gap: var(--space-2); padding-left: var(--space-5); }
+.bot-control-items { display: flex; flex-direction: column; gap: var(--space-4); padding: 0; list-style: none; }
+.bot-control-items > li { display: flex; flex-direction: column; gap: var(--space-1); }
+.bot-control-note { display: flex; flex-direction: column; gap: var(--space-2); }
+.bot-control-panel .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.bot-control-band { display: flex; align-items: center; gap: var(--space-4); }
+.bot-control-band-icon { flex: none; display: inline-flex; }
+.bot-control-band .notice-action { flex: none; }
+@media (pointer: coarse), (max-width: 759px) {
+  .bot-control-panel { position: fixed; top: var(--space-6); right: var(--space-5); left: var(--space-5); width: auto; }
+  /* 下のタブ（260-glass.css）に隠れない高さまで */
+  .bot-control-panel { max-height: calc(100dvh - var(--size-icon-lg) - var(--space-6) * 4 - env(safe-area-inset-bottom)); }
+  .bot-control-panel .actions button, .bot-control-note input, .bot-control-panel summary { min-height: var(--size-touch); }
+}
+@media (max-width: 759px) {
+  /* 右上の道具の左に残る幅では数文字ごとに折れるので、道具の下から幅いっぱいに置く */
+  main > .bot-control-band { margin-top: calc(var(--size-touch) + var(--space-4)); margin-right: 0; }
+}

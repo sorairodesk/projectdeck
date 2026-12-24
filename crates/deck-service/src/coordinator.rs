@@ -159,7 +159,7 @@ fn dot_error(error: DotError) -> ApiError {
 fn dot_fenced() -> ApiError {
     api_error(
         ApiErrorKind::Conflict,
-        "bot_pause_fenced: bot は停止中（またはまだ状態を復元していない）ので、統括 bot へは送れない",
+        "bot_pause_fenced: bot は停止中（またはまだ状態を復元していない）ので、統括 bot へは送れない。画面の上の「bot の一時停止」か deck-cli bot で再開してから、もう一度送る",
     )
 }
 

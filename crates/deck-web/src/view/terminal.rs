@@ -45,6 +45,18 @@ thread_local! {
     static AGAIN: ArcRwSignal<u32> = ArcRwSignal::new(0);
 }
 
+/// 焦点がどこにもなければ、`place` に置く。
+fn keep_focus(place: NodeRef<leptos::html::Section>) {
+    let lost = document()
+        .active_element()
+        .is_none_or(|active| active.tag_name() == "BODY");
+    if let Some(node) = place.try_get_untracked().flatten().filter(|_| lost) {
+        let quiet = web_sys::FocusOptions::new();
+        quiet.set_prevent_scroll(true);
+        let _ = node.focus_with_options(&quiet);
+    }
+}
+
 /// 一覧を取り直す。
 fn look_again() {
     AGAIN.with(|again| again.try_update(|n| *n += 1));
@@ -56,6 +68,8 @@ struct Terminals {
     list: Loaded<deck_api::TerminalList>,
     working: RwSignal<bool>,
     error: RwSignal<Option<String>>,
+    /// 欄の全体。押したものが消えたときに、焦点を置く。
+    place: NodeRef<leptos::html::Section>,
 }
 
 impl Terminals {
@@ -71,10 +85,24 @@ impl Terminals {
             AGAIN.with(|again| again.track());
             client::fetch_terminals()
         });
+        let working = RwSignal::new(false);
+        let place = NodeRef::new();
+        // 「使う」や「閉じる」は、押すと消えることがある。焦点がページの先頭に戻らないように、欄に置く。
+        let acted = StoredValue::new(false);
+        effect(move |_| {
+            list.data.track();
+            if working.get() {
+                acted.set_value(true);
+            } else if acted.get_value() {
+                acted.set_value(false);
+                request_animation_frame(move || keep_focus(place));
+            }
+        });
         Self {
             list,
-            working: RwSignal::new(false),
+            working,
             error: RwSignal::new(None),
+            place,
         }
     }
 
@@ -140,7 +168,10 @@ impl Terminals {
 /// 「使う」と「エージェントにも使わせる」のスイッチ。
 #[component]
 fn Switches(terminals: Terminals) -> impl IntoView {
-    let change = move |change: fn(&mut TerminalSettings, bool), on: bool| {
+    let change = move |change: fn(&mut TerminalSettings, bool), ev: web_sys::Event| {
+        let on = event_target_checked(&ev);
+        // 印は、変えられてから動かす。変えられなかったときに、実際と違う印を残さない。
+        event_target::<web_sys::HtmlInputElement>(&ev).set_checked(!on);
         if let Some(mut settings) = terminals.settings() {
             change(&mut settings, on);
             terminals.switch(settings);
@@ -155,20 +186,25 @@ fn Switches(terminals: Terminals) -> impl IntoView {
                     type="checkbox"
                     prop:checked=enabled
                     disabled=move || terminals.working.get()
-                    on:change=change_fn(move |ev| change(|s, on| s.enabled = on, event_target_checked(&ev)))
+                    on:change=change_fn(move |ev| change(|s, on| s.enabled = on, ev))
                 />
                 "作業場所のターミナルを使う"
             </label>
             <p class="hint">
                 "作業のフォルダで、サービスの PC のシェルを開きます。打ったコマンドは、Claude の許可の確認を通りません。切ると、開いているターミナルは全部閉じます。"
             </p>
+            <Show when=move || settings.get().is_some_and(|s| !s.enabled && s.agents)>
+                <p class="hint">
+                    "入れると、Deck のトークンを持つエージェントも使えるようになります。上のメニューの「その他」にある「ターミナル」で、エージェントの分だけ切れます。"
+                </p>
+            </Show>
             <Show when=enabled>
                 <label class="check">
                     <input
                         type="checkbox"
                         prop:checked=move || settings.get().is_some_and(|s| s.agents)
                         disabled=move || terminals.working.get()
-                        on:change=change_fn(move |ev| change(|s, on| s.agents = on, event_target_checked(&ev)))
+                        on:change=change_fn(move |ev| change(|s, on| s.agents = on, ev))
                     />
                     "エージェントにも使わせる"
                 </label>
@@ -253,7 +289,7 @@ pub fn TerminalMenu() -> impl IntoView {
         })
     };
     view! {
-        <section aria-label="ターミナルの設定と一覧" data-ui="terminal-menu">
+        <section class="terminal-menu" aria-label="ターミナルの設定と一覧" data-ui="terminal-menu" tabindex="-1" node_ref=terminals.place>
             <h2>"ターミナル"</h2>
             <Switches terminals=terminals />
             {move || reason().map(|m| view! { <p class="hint">{m}</p> })}
@@ -372,7 +408,7 @@ fn TerminalPanel(
         );
     };
     view! {
-        <section class="terminal-panel" aria-label="ターミナル">
+        <section class="terminal-panel" aria-label="ターミナル" tabindex="-1" node_ref=terminals.place>
             {terminals.errors()}
             <Show when=move || off.get()>
                 <Switches terminals=terminals />
@@ -446,8 +482,8 @@ fn TerminalScreen(terminal: TerminalSummary, saver: Signal<bool>) -> impl IntoVi
         let max = saver
             .get_untracked()
             .then_some(terminal::SAVER_REPLAY_BYTES);
+        let id = id.get_value();
         spawn_local(async move {
-            let id = id.get_value();
             match mount_terminal(&node, &id, "ターミナル", max, &state, &soon).await {
                 Ok(made) => {
                     let made: Mounted = made.unchecked_into();

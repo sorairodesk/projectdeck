@@ -8,6 +8,7 @@ mod app;
 mod attach;
 mod attention;
 mod bot_cards;
+mod bot_control;
 mod bot_pane;
 mod checkpoint;
 mod choices;

@@ -1,17 +1,25 @@
 // 端末の画面（#170）の、ブラウザのいらない部分の試験：`node --test crates/deck-web/terminal/terminal.test.mjs`。
 // 部品（@wterm/dom）を通した分は a11y-browser/terminal.mjs で見る。
 import assert from "node:assert/strict";
-import test, { mock } from "node:test";
+import test, { afterEach, mock } from "node:test";
 
 import { Connection, INPUT_MAX, INPUT_WAITING, inputPieces, isStringReply } from "./connection.js";
+import { cleanPaste, needsConfirm, openable } from "./guard.js";
 import { KEYS, Keys } from "./keys.js";
 
 const settle = async () => {
   for (let n = 0; n < 10; n += 1) await Promise.resolve();
 };
 
+const made = [];
+afterEach(() => {
+  for (const connection of made.splice(0)) connection.dispose();
+});
+
+const LEFT = { gone: false, connected: false };
+
 /// 偽物の WebSocket と画面でつないだもの。
-function setup({ gone = async () => false, maxBytes = null } = {}) {
+function setup({ look = async () => LEFT, maxBytes = null } = {}) {
   const sockets = [];
   class Socket {
     readyState = 0;
@@ -74,10 +82,11 @@ function setup({ gone = async () => false, maxBytes = null } = {}) {
     screen,
     notify: (state) => states.push(state),
     notice: (notice) => notices.push(notice),
-    gone,
+    look,
     maxBytes,
     WebSocket: Socket,
   });
+  made.push(connection);
   return { connection, screen, sockets, states, notices, kinds: () => states.map(({ kind }) => kind) };
 }
 
@@ -142,7 +151,7 @@ test("打った文字は送り、文字列の返事は送らない", async () =>
 });
 
 test("受け取った返事をまとめ、多ければ待たない", async () => {
-  mock.timers.enable({ apis: ["setTimeout"] });
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
   try {
     const { connection, sockets } = setup();
     connection.connect();
@@ -163,7 +172,7 @@ test("受け取った返事をまとめ、多ければ待たない", async () =>
 });
 
 test("大きさの変更はまとめ、同じなら送らない", async () => {
-  mock.timers.enable({ apis: ["setTimeout"] });
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
   try {
     const { connection, sockets, screen } = setup();
     connection.connect();
@@ -186,7 +195,7 @@ test("大きさの変更はまとめ、同じなら送らない", async () => {
 });
 
 test("切れたら続きからつなぎ直し、続かなければ消して描き直す", async () => {
-  mock.timers.enable({ apis: ["setTimeout"] });
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
   try {
     const { connection, sockets, screen, kinds } = setup();
     connection.connect();
@@ -198,6 +207,7 @@ test("切れたら続きからつなぎ直し、続かなければ消して描�
     mock.timers.tick(499);
     assert.equal(sockets.length, 1);
     mock.timers.tick(1);
+    await settle();
     assert.equal(sockets.length, 2);
     sockets[1].open();
     assert.deepEqual(sockets[1].sent, [{ type: "attach", after: 3 }]);
@@ -212,6 +222,7 @@ test("切れたら続きからつなぎ直し、続かなければ消して描�
     sockets[1].lose();
     await settle();
     mock.timers.tick(500);
+    await settle();
     await sockets[2].replayed(900, true);
     assert.equal(screen.resets, 1);
     assert.equal(connection.position, 900);
@@ -222,9 +233,9 @@ test("切れたら続きからつなぎ直し、続かなければ消して描�
 });
 
 test("続けて失敗したら間をあけ、見えたらすぐつなぐ", async () => {
-  mock.timers.enable({ apis: ["setTimeout"] });
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
   try {
-    const { connection, sockets } = setup({ gone: async () => Promise.reject(new Error("届かない")) });
+    const { connection, sockets } = setup({ look: async () => Promise.reject(new Error("届かない")) });
     connection.connect();
     const waits = [500, 1000, 2000, 4000, 8000, 8000];
     for (const [n, wait] of waits.entries()) {
@@ -233,13 +244,16 @@ test("続けて失敗したら間をあけ、見えたらすぐつなぐ", async
       mock.timers.tick(wait - 1);
       assert.equal(sockets.length, n + 1);
       mock.timers.tick(1);
+      await settle();
       assert.equal(sockets.length, n + 2);
     }
     sockets.at(-1).lose();
     await settle();
     connection.wake();
+    await settle();
     assert.equal(sockets.length, waits.length + 2);
     connection.wake();
+    await settle();
     assert.equal(sockets.length, waits.length + 2);
     connection.dispose();
   } finally {
@@ -248,17 +262,82 @@ test("続けて失敗したら間をあけ、見えたらすぐつなぐ", async
 });
 
 test("もう無い端末には、つなぎ直さない", async () => {
-  const { connection, sockets, states } = setup({ gone: async () => true });
-  connection.connect();
-  sockets[0].lose();
-  await settle();
-  assert.deepEqual(states.at(-1), { kind: "closed", reason: "gone", code: null });
-  connection.connect();
-  assert.equal(sockets.length, 1);
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  try {
+    const { connection, sockets, states } = setup({ look: async () => ({ gone: true, connected: false }) });
+    connection.connect();
+    sockets[0].lose();
+    mock.timers.tick(500);
+    await settle();
+    assert.deepEqual(states.at(-1), { kind: "closed", reason: "gone", code: null });
+    connection.connect();
+    assert.equal(sockets.length, 1);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("長く離れて戻ったら、使っている画面から取り返さない", async () => {
+  for (const [slept, connected, state] of [
+    [600_000, true, "taken"],
+    [600_000, false, "connecting"],
+    // 短く切れただけなら、見えているのは自分の古いつながり。
+    [5_000, true, "connecting"],
+  ]) {
+    mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+    try {
+      const { connection, sockets, kinds } = setup({ look: async () => ({ gone: false, connected }) });
+      connection.connect();
+      await sockets[0].replayed();
+      // 使っている間は、いつまでも離れたことにならない。
+      for (let n = 0; n < 60; n += 1) mock.timers.tick(10_000);
+      // 眠っている間は、タイマーも動かない。起きてから1度動き、そのあとで切れたと分かる。
+      mock.timers.setTime(Date.now() + slept);
+      mock.timers.tick(10_000);
+      sockets[0].lose();
+      connection.wake();
+      await settle();
+      assert.equal(kinds().at(-1), state, `${slept} ${connected}`);
+    } finally {
+      mock.timers.reset();
+    }
+  }
+});
+
+test("離れたら、つながりとタイマーを残さない", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  try {
+    const { connection, sockets, states } = setup();
+    connection.connect();
+    await sockets[0].replayed();
+    sockets[0].output(0, "one");
+    connection.dispose();
+    assert.ok(sockets[0].closed);
+    const [sent, told] = [sockets[0].sent.length, states.length];
+    sockets[0].lose();
+    connection.connect();
+    mock.timers.tick(600_000);
+    await settle();
+    assert.deepEqual([sockets.length, sockets[0].sent.length, states.length], [1, sent, told]);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("改行のある貼り付けは確かめ、端末を操作する記号は除く", () => {
+  assert.ok(needsConfirm("ls\n") && needsConfirm("a\rb") && !needsConfirm("ls -la"));
+  assert.equal(cleanPaste("a\x1b[201~b\r\nc\td\x03\x9b\x7fe"), "a[201~b\nc\tde");
+});
+
+test("リンクは http と https だけを開く", () => {
+  assert.ok(openable("https://example.com/") && openable("http://127.0.0.1:3000/"));
+  for (const href of ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "vscode://x", "x"]) {
+    assert.ok(!openable(href), href);
+  }
 });
 
 test("ほかの画面に取られたら、押すまでつなぎ直さない", async () => {
-  mock.timers.enable({ apis: ["setTimeout"] });
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
   try {
     const { connection, sockets, kinds } = setup();
     connection.connect();

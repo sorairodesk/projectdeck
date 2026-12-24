@@ -1108,7 +1108,7 @@
       "description": "前後につながった Track 1つ。",
       "properties": {
         "done": {
-          "description": "終わったか（PR が merge された、PR がなく Done の列にある）。",
+          "description": "終わったか（Done の列にある、または PR が merge された）。同じ区画を持つ前の Track は、区画を手放したとき。",
           "type": "boolean"
         },
         "title": {

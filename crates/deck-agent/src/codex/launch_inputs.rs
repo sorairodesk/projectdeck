@@ -68,7 +68,7 @@ pub struct InputDirs {
     pub codex_home: PathBuf,
     pub home: PathBuf,
     pub etc_codex: PathBuf,
-    /// `/etc/codex` に期待する中身のハッシュ（[`digest`] で、この層だけを数えたもの）。
+    /// `/etc/codex` に期待する中身のハッシュ（`digest` で、この層だけを数えたもの）。
     pub etc_codex_sha256: Option<String>,
 }
 
@@ -128,6 +128,13 @@ pub struct LaunchInputs {
 }
 
 impl LaunchInputs {
+    /// `CODEX_HOME` の `config.toml` の中身が `config` と同じか。
+    pub fn has_config(&self, config: &str) -> bool {
+        let found = (InputLayer::CodexHome, "config.toml".to_string());
+        let sha256 = hex(&Sha256::digest(config));
+        self.entries.get(&found) == Some(&InputContent::File(sha256))
+    }
+
     /// 前の結果と違う層と名前。Codex が動くと増える [`InputContent::Record`] は比べない。
     ///
     /// 両方で同じように断られているものは出ないので、[`Self::refusals`] は別に見る。

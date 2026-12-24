@@ -384,7 +384,7 @@ pub struct OrderEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OrderLine {
     pub title: String,
-    /// 終わったか（PR が merge された、PR がなく Done にある）。
+    /// 終わったか（Done の列にある、または PR が merge された）。同じ区画を持つ前の Track は、区画を手放したとき。
     pub done: bool,
 }
 

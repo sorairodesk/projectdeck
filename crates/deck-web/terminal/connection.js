@@ -21,6 +21,11 @@ const RETRY_MS = [500, 1000, 2000, 4000, 8000];
 /// 届いた文がこの間なければ、切れたとみなす。サービスは20秒ごとに ping を送るが、ブラウザの JS からは
 /// 見えないので、これは「つなぐところで固まった」ときだけに使う。
 const CONNECT_MS = 15_000;
+/// これより長く離れていた（PC が眠っていた、通信がなかった）あとは、ほかの画面が使っていれば取り返さない。
+/// サービスは、返事のない画面を45秒で切るので、自分の古いつながりを見間違えることもない。
+const AWAY_MS = 90_000;
+/// 起きているかを見る間隔。隠れた画面のタイマーは、ブラウザが1分に1回まで遅らせる。
+const BEAT_MS = 10_000;
 
 const encoder = new TextEncoder();
 
@@ -45,10 +50,10 @@ export function inputPieces(text, max = INPUT_MAX) {
 }
 
 export class Connection {
-  /// `gone()` は、端末がもう無ければ `true` になる Promise を返す（つなげなかったわけは、WebSocket からは
-  /// 分からないため）。
-  constructor({ url, screen, notify, notice, gone, maxBytes = null, WebSocket = globalThis.WebSocket }) {
-    Object.assign(this, { url, screen, notify, notice, gone, maxBytes, WebSocket });
+  /// `look()` は、端末がもう無いか（`gone`）、どれかの画面がつながっているか（`connected`）の Promise を返す
+  /// （つなげなかったわけは、WebSocket からは分からないため）。
+  constructor({ url, screen, notify, notice, look, maxBytes = null, WebSocket = globalThis.WebSocket }) {
+    Object.assign(this, { url, screen, notify, notice, look, maxBytes, WebSocket });
     this.socket = null;
     this.state = "idle";
     /// 描いた出力の次の位置。まだ何も描いていなければ null。
@@ -65,6 +70,15 @@ export class Connection {
     this.replay = 0;
     this.sent = null;
     this.disposed = false;
+    /// 使えていた最後の時刻。間があいたら、つながり直すまで進めない。
+    this.aliveAt = Date.now();
+    this.beat = setInterval(() => {
+      if (this.state === "live" && !this.away()) this.aliveAt = Date.now();
+    }, BEAT_MS);
+  }
+
+  away() {
+    return Date.now() - this.aliveAt >= AWAY_MS;
   }
 
   set(kind, more = {}) {
@@ -124,6 +138,7 @@ export class Connection {
           this.replaying = false;
           this.sent = null;
           this.sendSize();
+          this.aliveAt = Date.now();
           this.set("live");
         });
         break;
@@ -192,29 +207,36 @@ export class Connection {
     this.say({ type: "resize", cols, rows });
   }
 
-  /// 切れた。端末が残っていれば、間をあけてつなぎ直す。
-  async lost() {
+  /// 切れた。間をあけて、つなぎ直す。
+  lost() {
     this.drop();
     this.set("waiting");
     const delay = RETRY_MS[Math.min(this.failures, RETRY_MS.length - 1)];
     this.failures += 1;
-    let gone = false;
+    this.retryTimer = setTimeout(() => this.retry(), delay);
+  }
+
+  /// 端末が残っていて、ほかの画面から取ることにならなければ、つなぎ直す。
+  async retry() {
+    clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    let found = { gone: false, connected: false };
     try {
-      gone = await this.gone();
+      found = await this.look();
     } catch {
       // サービスに届かないだけなら、つなぎ直しを続ける。
     }
     if (this.disposed || this.state !== "waiting") return;
-    if (gone) this.set("closed", { reason: "gone", code: null });
-    else this.retryTimer = setTimeout(() => this.connect(), delay);
+    if (found.gone) this.set("closed", { reason: "gone", code: null });
+    else if (found.connected && this.away()) this.set("taken");
+    else this.connect();
   }
 
   /// 画面が見えた・通信が戻った。待っていれば、すぐつなぐ。
   wake() {
-    if (this.state === "waiting" && this.retryTimer !== null) {
-      this.failures = 0;
-      this.connect();
-    }
+    if (this.state !== "waiting" || this.retryTimer === null) return;
+    this.failures = 0;
+    this.retry();
   }
 
   drop() {
@@ -230,6 +252,7 @@ export class Connection {
 
   dispose() {
     this.disposed = true;
+    clearInterval(this.beat);
     this.drop();
   }
 }

@@ -807,7 +807,8 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 }}
             </ol>
         </div>
-        <div class="chat-foot session-foot">
+        // ターミナルの上には重ねない（打つ行が隠れる）。書きかけは残す。
+        <div class="chat-foot session-foot" hidden=move || showing_terminal.get()>
             <Show when=move || away.get()>
                 <button type="button" class="jump-latest" on:click=click_fn(jump_latest)>
                     "最新へ ↓"

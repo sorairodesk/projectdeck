@@ -1,5 +1,5 @@
 // 端末の表示の部品（@wterm/dom）を、決めた口だけで使う。ほかの部品（xterm.js など）に替えるときは、
-// このファイルと index.css と build.sh の置き方だけを替える。
+// このファイルと style/400-terminal.css と build.sh の置き方だけを替える。
 //
 // 部品に頼まないこと：
 // - WebMCP（ページの中の AI に端末を渡す）は使わない。build.sh が中身を空の部品（off.js）に置き換える。
@@ -30,7 +30,6 @@ export async function openScreen(host, { onData, onResize }) {
       }),
     size: () => ({ cols: term.cols, rows: term.rows }),
     focus: () => term.focus(),
-    fit: () => term.fit(),
     /// 押した鍵を、いま動いているプログラムの求める形にする（矢印は、全画面のプログラムで変わる）。
     keyText: (key) => term.input?.encodeKey({ ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, ...key }) ?? null,
     /// 貼り付けとして送る形にする（`onData` で出てくる）。
