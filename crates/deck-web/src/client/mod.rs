@@ -26,6 +26,7 @@ mod preview;
 mod projects;
 mod releases;
 mod reports;
+mod schedules;
 mod search_log;
 mod send_queue;
 mod sessions;
@@ -49,6 +50,7 @@ pub use preview::*;
 pub use projects::*;
 pub use releases::*;
 pub use reports::*;
+pub use schedules::*;
 pub use search_log::*;
 pub use send_queue::*;
 pub use sessions::*;
@@ -205,7 +207,7 @@ async fn decode<T: DeserializeOwned>(response: &Response) -> Result<T, ClientErr
     serde_json::from_str(&text).map_err(|error| ClientError::Decode(error.to_string()))
 }
 
-fn json_text<T: Serialize>(value: &T) -> Result<String, ClientError> {
+pub fn json_text<T: Serialize>(value: &T) -> Result<String, ClientError> {
     serde_json::to_string(value).map_err(|error| ClientError::Decode(error.to_string()))
 }
 

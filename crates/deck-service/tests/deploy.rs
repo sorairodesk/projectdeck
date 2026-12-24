@@ -53,6 +53,18 @@ fn deckctl_switch() {
     run("switch.sh");
 }
 
+/// 切り替える前に、作業を操作の切れ目で一時停止する（#1237）。
+#[test]
+fn deckctl_switch_pauses_work() {
+    run("switch-pause.sh");
+}
+
+/// 一時停止を使わないときと、止まらない作業に割り込まないとき（#1237）。
+#[test]
+fn deckctl_switch_holds_back() {
+    run("switch-pause-held.sh");
+}
+
 /// deckctl が版と一緒に書いておく、読める保存先の版。
 #[test]
 fn the_service_says_which_stores_it_can_read() {

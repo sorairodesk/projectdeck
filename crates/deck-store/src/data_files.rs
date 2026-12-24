@@ -45,6 +45,8 @@ pub const DATA_FILES: &[&str] = &[
     // 実績の台帳（#247）。Track の決着ごとの実行役と結果。ターンの記録から作り直せない（決着した
     // 時点の結果とつないだ PR の状態を残す）。
     "run-outcomes.jsonl",
+    // 作業の終わりの報告と、bot への知らせの文字数（#1224）。ほかから作り直せない。
+    "worker-reports.jsonl",
     // Idea・Track に付けた計測の契約（#205）。ほかから作り直せない。
     "measurement-contracts.json",
     // 候補ごとの計測の結果と判定（#205）。計ったときの契約の写しつきで、ほかから作り直せない。

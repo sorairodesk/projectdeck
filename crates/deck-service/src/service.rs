@@ -23,7 +23,7 @@ use deck_sources::{
 };
 use deck_store::{
     AttachmentStore, BoardRef, DeckStore, EventsSince, IconStore, IdeaStore, PickImageStore,
-    StoreError, StoreWrite, StoredState,
+    QueuedRecord, StoreError, StoreWrite, StoredState,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -49,7 +49,7 @@ pub(crate) use attention_digest::PushPlan;
 pub(crate) use attention_timeout::{SUPERSEDED_REASON, ask_timeout_properties};
 mod board_sync;
 pub(crate) mod bot_control;
-mod bot_send;
+pub(crate) mod bot_send;
 mod budget_policy;
 mod clarify;
 mod claude_account;
@@ -76,7 +76,7 @@ mod dot_questions;
 pub(crate) use dot_questions::{ask_impact_properties, is_dot_ask};
 mod dot_slack;
 pub use dot_slack::SlackAccess;
-mod dot_workers;
+pub(crate) mod dot_workers;
 mod dot_writes;
 mod drain;
 pub use bot_control::ports::{
@@ -152,6 +152,7 @@ mod run_outcomes;
 mod said;
 mod schedules;
 mod screen;
+pub use screen::check_screen_settings;
 pub(crate) use screen::{SCREEN_MCP_PATH, ScreenReply};
 mod search_log;
 pub(crate) mod send_queue;
@@ -185,6 +186,7 @@ mod work_column;
 pub(crate) use work_column::{HeldWorkColumns, WorkColumns};
 mod work_prs;
 mod work_slots;
+mod worker_report;
 mod worktree_hooks;
 
 pub use pressure::PressureReply;
@@ -420,6 +422,8 @@ pub struct Service {
     run_outcomes: Mutex<run_outcomes::RunOutcomes>,
     /// 判断の控え（`decision_packs.rs`、#246）。`inner` を持ったまま取る。
     decision_packs: Mutex<decision_packs::DecisionPacks>,
+    /// 作業の終わりの報告（`worker_report.rs`、#1224）。持ったままほかのロックは取らない。
+    worker_reports: Mutex<worker_report::WorkerReports>,
     /// 検索の質の記録（`search_log.rs`、#218）。
     search_log: Mutex<search_log::SearchLog>,
     /// Idea と Track に付けた計測の契約（`measurement.rs`、#205）。
@@ -1017,6 +1021,9 @@ impl Service {
                 data_dir.join(run_outcomes::RUN_OUTCOMES_FILE),
                 &at_start,
                 started,
+            )),
+            worker_reports: Mutex::new(worker_report::WorkerReports::open(
+                data_dir.join(worker_report::WORKER_REPORTS_FILE),
             )),
             search_log: Mutex::new(search_log::SearchLog::open(
                 data_dir.join(search_log::SEARCH_LOG_FILE),
@@ -1798,6 +1805,8 @@ impl Service {
         // メモリにためた dot への知らせを、保護中のリポジトリの分も含めて残す（#773）。次の版が、1通にまとめて
         // 渡す。
         self.keep_dot_results();
+        // ブラウザは dev server を開いているので、先に止める。
+        self.stop_screens();
         self.stop_previews();
         self.stop_terminals();
     }
@@ -1815,17 +1824,42 @@ impl Service {
         request: String,
         run: impl FnOnce() -> Result<(T, Vec<DeckEvent>), ApiError>,
     ) -> Result<(T, bool), ApiError> {
+        self.once_writing(key, request, || {
+            run().map(|(response, events)| (response, events, None))
+        })
+    }
+
+    /// 発言を受け付ける [`Self::once`]。`run` が順番待ちに足す行を返せば、鍵と応答と同じトランザクションで足す
+    /// （別々に書くと、間で落ちたときの再送で同じ発言が2行になる。#804）。行を返さなければ、もう相手に渡した
+    /// ものとして扱う。
+    pub(crate) fn once_sending<T: Serialize + DeserializeOwned>(
+        &self,
+        key: &IdempotencyKey,
+        request: String,
+        run: impl FnOnce() -> Result<(T, Option<QueuedRecord>), ApiError>,
+    ) -> Result<(T, bool), ApiError> {
+        self.once_writing(key, request, || {
+            run().map(|(response, row)| (response, Vec::new(), row))
+        })
+    }
+
+    fn once_writing<T: Serialize + DeserializeOwned>(
+        &self,
+        key: &IdempotencyKey,
+        request: String,
+        run: impl FnOnce() -> Result<(T, Vec<DeckEvent>, Option<QueuedRecord>), ApiError>,
+    ) -> Result<(T, bool), ApiError> {
         if let Some(response) = Self::replay(&lock(&self.inner), key, &request)? {
             return Ok((response, true));
         }
-        let (response, events) = run()?;
+        let (response, events, row) = run()?;
         let stored = Self::remembered(request, &response).map_err(internal)?;
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
         let batch = batch(&inner, now, events)?;
         let count = batch.len();
         // 厳格範囲（#246）の Open を閉じる期限・置換・夜間には、サーバー側の発行元として原因を付ける。
-        let write = self.decision_write(
+        let mut write = self.decision_write(
             &inner,
             batch,
             None,
@@ -1835,9 +1869,12 @@ impl Service {
             }),
             &HashMap::new(),
         )?;
+        write.queue.extend(row);
+        let undone = count > 0 || !write.queue.is_empty();
         match inner.store.write(now, write) {
             Ok(rev) => self.publish(&inner, rev, count)?,
-            Err(error) if count > 0 => return Err(error.into()),
+            // 出来事と順番待ちの行は一緒に消えたので、断れば再送でやり直せる。
+            Err(error) if undone => return Err(error.into()),
             // 子プロセスへの操作は済んでいるので、鍵を記録できなくても結果は返す。
             Err(error) => eprintln!("deck-service: 再送の鍵を記録できない: {error}"),
         }

@@ -19,6 +19,11 @@ name: A11y browser
 # 本番と同じく wasm-opt（binaryen）をかける。PR では、build.sh かこの検査そのものを変えたときだけ回す。
 on:
   workflow_dispatch:
+    inputs:
+      print:
+        description: 予定の写真を base64 で記録にも書き出す（成果物を取り出せない所から画像を受け取るため）
+        type: boolean
+        default: false
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
     paths:
@@ -140,6 +145,31 @@ jobs:
           done
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/preview.mjs target/a11y-web http://127.0.0.1:18770
+      # 企画の設定の「予定」（#843）を作って消すまでを、トークンのあるサービスにつないで通す（schedules.mjs）。
+      # 見た目の写真も残すので、日本語の字体を入れる。入らなくても、字が化けるのは写真だけなので検査は続ける。
+      - name: 予定を作って試して消す
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && steps.web.outcome == 'success' && steps.tools.outcome == 'success' }}
+        run: |
+          { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends fonts-noto-cjk; } ||
+            echo "::warning::日本語の字体を入れられなかった（写真の字が化ける）"
+          token="$(openssl rand -hex 32)"
+          target/debug/examples/dev_server --sample --token "$token" 127.0.0.1:18771 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18771/login && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/schedules.mjs target/a11y-web http://127.0.0.1:18771 "$token"
+      - name: 予定の写真を記録に書き出す
+        if: ${{ !cancelled() && inputs.print }}
+        run: |
+          for file in crates/deck-web/a11y-browser/schedules/*.png; do
+            echo "BEGIN $(basename "$file")"
+            base64 -w 0 "$file"
+            echo
+          done
       - name: 結果を保存
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -149,6 +179,7 @@ jobs:
             crates/deck-web/a11y-browser/report.txt
             crates/deck-web/a11y-browser/keyboard.txt
             crates/deck-web/a11y-browser/speech.txt
+            crates/deck-web/a11y-browser/schedules/
           if-no-files-found: ignore
 
   startup:

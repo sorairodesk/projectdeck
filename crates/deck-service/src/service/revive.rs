@@ -149,6 +149,7 @@ impl Service {
         let mut used = self.add_agent_plugins(&mut spec, || self.agent_plugins_of_session(id));
         // 足した MCP サーバーも、その時点の一覧で渡し直す（#88）。
         self.add_mcp_servers(&mut spec);
+        let screen = self.screen_launch(&spec);
         // 企画が選んだハーネスも、その時点の current で重ねる。読めなければ起こし直さない。
         let targets = self.targets_of_session(id);
         if let Some(harness) = self.work_harness(role, spec.remote.is_some(), &targets)? {
@@ -187,6 +188,7 @@ impl Service {
         self.note_agent_config(id, &used);
         self.note_launch(id, stamp);
         self.pump_locked(runtime);
+        screen.bind(id);
         // 再起動で答えられなくなった権限の確認の代わりに出した、再開の判断待ちは、もう要らない。
         if let Err(error) = self.close_restart_asks(id) {
             eprintln!("deck-service: {id} の再開の判断待ちを閉じられない: {error}");

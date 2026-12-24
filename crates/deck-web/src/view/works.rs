@@ -482,6 +482,8 @@ fn pulse_class(line: &PulseLine) -> &'static str {
         (PulseKind::Waiting, false) => "pulse-waiting",
         (PulseKind::Idle, false) => "pulse-idle",
         (PulseKind::Unobserved, false) => "pulse-unobserved",
+        // 終わったものと同じく、目立たせない。
+        (PulseKind::Paused, false) => "pulse-ended",
         (PulseKind::Ended, false) => "pulse-ended",
     }
 }

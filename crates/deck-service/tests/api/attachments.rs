@@ -2,7 +2,7 @@
 
 use crate::common::*;
 
-fn upload(k: &str, content_type: &str, body: Vec<u8>) -> Request<Body> {
+pub(crate) fn upload(k: &str, content_type: &str, body: Vec<u8>) -> Request<Body> {
     Request::post(format!("/v2/attachments?idempotency_key={k}"))
         .header(header::HOST, "127.0.0.1:18765")
         .header(header::CONTENT_TYPE, content_type)
@@ -10,7 +10,7 @@ fn upload(k: &str, content_type: &str, body: Vec<u8>) -> Request<Body> {
         .unwrap()
 }
 
-fn with_images(text: &str, ids: &[&AttachmentRef], k: &str) -> SendRequest {
+pub(crate) fn with_images(text: &str, ids: &[&AttachmentRef], k: &str) -> SendRequest {
     SendRequest {
         attachments: ids.iter().map(|r| r.id.clone()).collect(),
         ..say(text, k)

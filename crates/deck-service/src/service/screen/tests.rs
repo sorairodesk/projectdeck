@@ -2,7 +2,11 @@ use std::thread;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
-use deck_agent::StartFrom;
+use deck_agent::fake::FakeAgentRuntime;
+use deck_agent::{StartFrom, StartedBy};
+use deck_api::{
+    AgentSession, DeckEvent, ForkSessionRequest, IdempotencyKey, SessionResponse, SessionState,
+};
 use tower::ServiceExt;
 
 use super::super::checkpoints::tests::{service as plain_service, work_session};
@@ -80,6 +84,13 @@ impl Deck {
         );
         self.service.add_mcp_servers(&mut spec);
         spec
+    }
+
+    /// 起動ごとのファイルの数（使える合言葉の数）。
+    fn launches(&self) -> usize {
+        fs::read_dir(self.dir.path().join(LAUNCHES))
+            .unwrap()
+            .count()
     }
 
     fn call(&self, token: &str, tool: &str, arguments: Value) -> Result<String, String> {
@@ -259,21 +270,130 @@ async fn the_endpoint_knows_only_living_sessions() {
     end(&deck.service, &id);
     let (status, _) = ask(&deck.service, &token, &LOCAL, list()).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    // 次に起こすときに、終わったもののファイルを消す。
-    let files = || {
-        fs::read_dir(deck.dir.path().join(LAUNCHES))
-            .unwrap()
-            .count()
-    };
-    assert_eq!(files(), 1);
-    let config = deck.launch(&path).mcp_config.unwrap();
-    assert_eq!(files(), 1);
-    // 起動に失敗したものと、Deck を止めるとき。
-    deck.service.drop_screen(&config);
-    assert_eq!(files(), 0);
+    // 1分ごとの見回りで、終わったもののファイルを消す。使い始める前のものは残す。
+    assert_eq!(deck.launches(), 1);
     deck.launch(&path);
-    deck.service.stop_screens();
-    assert_eq!(files(), 0);
+    assert_eq!(deck.launches(), 1);
+    deck.service.sweep_screens();
+    assert_eq!(deck.launches(), 1);
+    // Deck を止めるとき。
+    deck.service.shutdown();
+    assert_eq!(deck.launches(), 0);
+}
+
+/// `id` の、`worktree` で動く作業のセッション。
+fn recorded(service: &Service, id: &str, worktree: &Path, state: SessionState) -> AgentSession {
+    let like = work_session(service, worktree);
+    AgentSession {
+        id: SessionId(id.into()),
+        state,
+        ..service.find_session(&lock(&service.inner), &like).unwrap()
+    }
+}
+
+/// `deck` で新しい作業を起こす。起動が記録を出すところは、本物の実行環境と同じにする。
+fn start(
+    deck: &Deck,
+    runtime: &mut FakeAgentRuntime,
+    worktree: &Path,
+    id: &str,
+) -> Result<SessionResponse, deck_api::ApiError> {
+    let session = recorded(&deck.service, id, worktree, SessionState::Idle);
+    let events = [DeckEvent::SessionUpdated(session)];
+    runtime.pending_events.extend(events);
+    let mut spec = launch_spec(SessionRole::Work, worktree.into(), StartFrom::New, None);
+    spec.session_id = Some(SessionId(id.into()));
+    let settings = Default::default();
+    deck.service
+        .launch(runtime, spec, Vec::new(), settings, None, None)
+}
+
+/// 起こした作業に渡した合言葉は、起動が済めばその作業に結ばれ、済まなければ残らない。
+#[test]
+fn a_started_session_holds_its_own_tools() {
+    let deck = Deck::without_chrome();
+    let path = deck.worktree("a");
+    let mut runtime = FakeAgentRuntime::default();
+    runtime.fail_start = true;
+    start(&deck, &mut runtime, &path, "s0").unwrap_err();
+    assert_eq!(deck.launches(), 0);
+
+    runtime.fail_start = false;
+    start(&deck, &mut runtime, &path, "s1").unwrap();
+    assert_eq!(deck.launches(), 1);
+    let (token, session) = only_grant(&deck);
+    assert_eq!(session, Some(SessionId("s1".into())));
+    let error = deck.call(&token, "screen_look", json!({})).unwrap_err();
+    assert!(error.contains("まだ画面を開いていない"), "{error}");
+}
+
+fn only_grant(deck: &Deck) -> (String, Option<SessionId>) {
+    let state = lock(&deck.service.screens.shared.state);
+    assert_eq!(state.grants.len(), 1);
+    let (token, grant) = state.grants.iter().next().unwrap();
+    (token.clone(), grant.session.clone())
+}
+
+/// 起こし直した会話には新しい合言葉を結び、前の起動のものは使えなくする。起こし直せなければ残さない。
+#[test]
+fn a_revived_session_gets_new_tools() {
+    let deck = Deck::without_chrome();
+    let path = deck.worktree("a");
+    let mut runtime = FakeAgentRuntime::default();
+    let id = SessionId("s1".into());
+    start(&deck, &mut runtime, &path, &id.0).unwrap();
+    let (before, _) = only_grant(&deck);
+    let lost = || {
+        let session = recorded(&deck.service, &id.0, &path, SessionState::Unknown);
+        let now = deck.service.clock.now();
+        let mut inner = lock(&deck.service.inner);
+        let event = DeckEvent::SessionUpdated(session);
+        deck.service.record(&mut inner, now, event).unwrap();
+    };
+    lost();
+    runtime.owned.clear();
+    runtime.fail_start = true;
+    let revive = |runtime: &mut FakeAgentRuntime| {
+        deck.service
+            .revive_if_unknown(runtime, &id, StartedBy::Manual)
+    };
+    revive(&mut runtime).unwrap_err();
+    assert_eq!(only_grant(&deck).0, before);
+
+    runtime.fail_start = false;
+    revive(&mut runtime).unwrap();
+    let (after, session) = only_grant(&deck);
+    assert_ne!(after, before);
+    assert_eq!(session, Some(id.clone()));
+    assert_eq!(deck.launches(), 1);
+    assert!(!deck.service.knows_screen(&before));
+}
+
+/// fork で始めた作業も、直前に始めた数に入る（#877）。
+#[test]
+fn a_forked_work_counts_as_just_started() {
+    let deck = Deck::without_chrome();
+    let path = deck.worktree("a");
+    let parent = work_session(&deck.service, &path);
+    // 次に偽の実行環境が付ける ID を、先に記録しておく。
+    let fork = recorded(&deck.service, "fake-session-3", &path, SessionState::Idle);
+    let now = deck.service.clock.now();
+    let event = DeckEvent::SessionUpdated(fork);
+    deck.service
+        .record(&mut lock(&deck.service.inner), now, event)
+        .unwrap();
+    let starting = || {
+        let host = deck.service.devices.service_host();
+        deck.service.devices.capacity().starting(host, now)
+    };
+    assert_eq!(starting(), 0);
+    let request = ForkSessionRequest {
+        prompt: None,
+        idempotency_key: IdempotencyKey("f1".into()),
+    };
+    let forked = deck.service.fork_session(&parent, request).unwrap();
+    assert_eq!(forked.session.id.0, "fake-session-3");
+    assert_eq!(starting(), 1);
 }
 
 /// bot が起こしたセッションにする。

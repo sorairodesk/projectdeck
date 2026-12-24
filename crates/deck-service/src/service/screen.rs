@@ -179,6 +179,30 @@ pub(super) struct Offer {
     worktree: PathBuf,
 }
 
+/// 起動の途中のセッションに渡したもの（[`Service::screen_launch`]）。[`ScreenLaunch::bind`] しないで手放すと、
+/// 合言葉と起動のファイルを消す。渡していなければ、どちらも何もしない。
+pub(super) struct ScreenLaunch<'a> {
+    service: &'a Service,
+    config: Option<String>,
+}
+
+impl ScreenLaunch<'_> {
+    /// 起こして記録したセッションに結ぶ。
+    pub(super) fn bind(mut self, session: &SessionId) {
+        if let Some(config) = self.config.take() {
+            self.service.bind_screen(&config, session);
+        }
+    }
+}
+
+impl Drop for ScreenLaunch<'_> {
+    fn drop(&mut self) {
+        if let Some(config) = self.config.take() {
+            self.service.drop_screen(&config);
+        }
+    }
+}
+
 /// 道具の返事。
 #[derive(Debug)]
 pub(crate) enum ScreenReply {
@@ -458,10 +482,14 @@ impl Drop for Held {
     }
 }
 
+/// `<data_dir>/screen.json` を読めるか（`deck-service --check`）。なければ `Ok`。
+pub fn check_screen_settings(data_dir: &Path) -> Result<(), String> {
+    Settings::load(&data_dir.join(SCREEN_FILE)).map(drop)
+}
+
 impl Service {
     /// 画面を開く道具を使えるようにする。`<data_dir>/screen.json` がなければ何もしない（`false`）。`base` は、
-    /// MCP の待ち受けの `http://127.0.0.1:<ポート>`。まだ、どこからも呼んでいない（セッションに ID を結ぶ所と
-    /// 一緒につなぐ。#1225）。
+    /// MCP の待ち受けの `http://127.0.0.1:<ポート>`。
     pub fn enable_screen(&self, data_dir: &Path, base: &str) -> Result<bool, String> {
         let Some(settings) = Settings::load(&data_dir.join(SCREEN_FILE))? else {
             return Ok(false);
@@ -550,22 +578,40 @@ impl Service {
             .map_or_else(Vec::new, |grant| tool_names(&grant.server).collect())
     }
 
-    /// `config`（[`LaunchSpec::mcp_config`]）で起こしたセッションの ID を結ぶ。結ぶまで、道具は使えない。
-    #[cfg_attr(not(test), allow(dead_code))] // 続きの PR で、起動と再開から呼ぶ。
-    pub(super) fn bind_screen(&self, config: &str, session: &SessionId) {
-        let mut state = lock(&self.screens.shared.state);
-        let found = state
-            .grants
-            .values_mut()
-            .find(|grant| grant.file == Path::new(config));
-        if let Some(grant) = found {
-            grant.session = Some(session.clone());
+    /// `spec` に渡したものを預かる（[`Service::add_mcp_servers`] のあとに呼ぶ）。起動をやめる道では、手放すだけで
+    /// 合言葉が消える。
+    pub(super) fn screen_launch(&self, spec: &LaunchSpec) -> ScreenLaunch<'_> {
+        ScreenLaunch {
+            service: self,
+            config: spec.mcp_config.clone(),
         }
     }
 
-    /// 起動に失敗した `config` の合言葉を消す。
-    #[cfg_attr(not(test), allow(dead_code))] // 続きの PR で、起動と再開から呼ぶ。
-    pub(super) fn drop_screen(&self, config: &str) {
+    /// `config`（[`LaunchSpec::mcp_config`]）で起こしたセッションの ID を結ぶ。結ぶまで、道具は使えない。同じ
+    /// セッションの前の起動に渡したものは、もう使うプロセスがないので消す。
+    fn bind_screen(&self, config: &str, session: &SessionId) {
+        let before: Vec<String> = {
+            let mut state = lock(&self.screens.shared.state);
+            let Some(grant) = state
+                .grants
+                .values_mut()
+                .find(|grant| grant.file == Path::new(config))
+            else {
+                return;
+            };
+            grant.session = Some(session.clone());
+            let others = state.grants.iter().filter(|(_, grant)| {
+                grant.session.as_ref() == Some(session) && grant.file != Path::new(config)
+            });
+            others.map(|(token, _)| token.clone()).collect()
+        };
+        for token in before {
+            self.screens.forget(&token);
+        }
+    }
+
+    /// 起動に使わなかった `config` の合言葉を消す。
+    fn drop_screen(&self, config: &str) {
         let token = lock(&self.screens.shared.state)
             .grants
             .iter()
@@ -578,7 +624,6 @@ impl Service {
 
     /// 全部のブラウザを止めて、合言葉を使えなくする（[`Service::shutdown`]）。途中だったものも、閉じ終わるまで
     /// 待つ。
-    #[cfg_attr(not(test), allow(dead_code))] // 続きの PR で、`shutdown` から呼ぶ。
     pub(super) fn stop_screens(&self) {
         let tokens: Vec<String> = lock(&self.screens.shared.state)
             .grants
@@ -598,8 +643,9 @@ impl Service {
         );
     }
 
-    /// 終わったセッションのものと、起動に使われなかったものを消す。ブラウザのあるものは、見張りが消す。
-    fn sweep_screens(&self) {
+    /// 終わったセッションのものと、起動に使われなかったものを消す。ブラウザのあるものは、見張りが消す。1分ごとと、
+    /// 新しく渡すときに呼ぶ。
+    pub fn sweep_screens(&self) {
         let known: Vec<(String, Option<SessionId>, bool)> = lock(&self.screens.shared.state)
             .grants
             .iter()
