@@ -1099,6 +1099,10 @@ impl Service {
             // 書いているセッションがないものは、dot に回すか、知らせないと決めたことになる。
             if !notice.tell_dot {
                 seen(&notice.key);
+                // 届いたか分からないものは、回が終わる前に Deck が終わっても、次の起動で送り直さない。
+                if unconfirmed {
+                    lock(&self.pr_notices).keep(&state, now);
+                }
                 continue;
             }
             let dot = coordinator_id(&notice.project);

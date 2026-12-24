@@ -5029,7 +5029,7 @@ impl deck_service::FailedChecks for InterruptedChecks {
         let one_less = |left: u32| left.checked_sub(1);
         let skipped = self
             .skip
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
         if skipped.is_err()
             && let Some(interrupt) = self.interrupt.lock().unwrap().take()
         {
