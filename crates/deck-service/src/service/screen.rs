@@ -1320,5 +1320,6 @@ impl Ask {
 
 mod photos;
 mod remind;
+pub(super) use remind::ASK_FOR_PHOTOS;
 #[cfg(test)]
 mod tests;

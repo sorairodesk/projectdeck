@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex};
 
 use deck_agent::escape_data;
 use deck_api::*;
-use deck_store::{QueueTarget, StoredState};
+use deck_store::{NewBotMessage, QueueTarget, StoredState};
 use serde::{Deserialize, Serialize};
 
 use super::super::bot_control::gate::BotTarget;
@@ -1114,9 +1114,10 @@ impl Service {
                     text: format!("{}\n\n{WORK_GUIDE}", notice.text),
                     attachments: Vec::new(),
                     interrupt: false,
+                    // 渡す前に終わった会話の分を、引き継いだ会話へ送り直せるように、宛先も入れる（#1706）。
                     idempotency_key: IdempotencyKey(match round {
-                        Some(round) => format!("pr-notice:{}:r{round}", notice.key),
-                        None => format!("pr-notice:{}", notice.key),
+                        Some(round) => format!("pr-notice:{}:r{round}:{}", notice.key, session.id),
+                        None => format!("pr-notice:{}:{}", notice.key, session.id),
                     }),
                 };
                 match self.send_pr_notice(&session.id, &request, &repos) {
@@ -1222,6 +1223,31 @@ impl Service {
         lock(&self.pr_notices).keep(&state, now);
         // 失敗の節目は、知らせたかにかかわらず失敗の記録に残す（#150）。
         self.record_incidents(&state, now);
+    }
+
+    /// 作業へ渡す前に相手が終わった `messages` のうち、今も節目が残っている PR の知らせを、知らせ済みから外す。次の回が、
+    /// 引き継いだ会話か企画の bot に、今の状態を確かめてから知らせ直す（#1706）。`inner` を持たずに呼ぶ。
+    pub(in crate::service) fn forget_undelivered_notices<'a>(
+        &self,
+        state: &StoredState,
+        messages: impl Iterator<Item = &'a NewBotMessage>,
+    ) {
+        let lost: Vec<_> = messages.filter(|m| m.text.starts_with(PR_NOTICE)).collect();
+        if lost.is_empty() {
+            return;
+        }
+        let mut current = pr_notices(state);
+        current.extend(self.merge_conflict_notices());
+        let undelivered = |notice: &PrNotice| {
+            let repos = notice.target.repos(state);
+            lost.iter()
+                .any(|m| m.repos == repos && m.text.starts_with(&notice.text))
+        };
+        let mut memory = lock(&self.pr_notices);
+        for notice in current.iter().filter(|notice| undelivered(notice)) {
+            memory.seen.remove(&notice.key);
+        }
+        memory.keep(state, self.clock.now());
     }
 
     /// 知らせる作業の Track を、失敗が続いたので止めているか。書いているセッションがいなければ dot に「直しが

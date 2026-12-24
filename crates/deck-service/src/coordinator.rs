@@ -654,6 +654,10 @@ impl Service {
         if let Some((line, _)) = &quiet {
             text.push_str(&format!("\n\n{line}"));
         }
+        let session = lock(&self.dots).get(id).and_then(DotEntry::session);
+        if let Some(session) = session {
+            text = self.with_limit_note(&session, true, &text).into_owned();
+        }
         let handed = self.notice_to_dot(runtime, id, &text);
         drop(permit);
         if let Some((_, counts)) = quiet
