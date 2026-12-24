@@ -403,7 +403,7 @@ pub trait ExecutorSession: Send {
     fn recovery_target(&self) -> Option<RecoveryTarget> {
         None
     }
-    /// 「止める」を受けた回数（[`ApprovalStamp`] に入れる）。
+    /// 「止める」を受けた回数（[`crate::ApprovalStamp`] に入れる）。
     fn stop_count(&self) -> u64 {
         0
     }

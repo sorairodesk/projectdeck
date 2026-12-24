@@ -752,7 +752,8 @@ fn session_level_duplicates_before_the_writer_consume_exactly_once_in_every_dire
     let (mut s, id, fp) = direct_session(CodexFaults::default());
     s.line(&started("tu1"), now);
     let plan = s.answer_approval(&ans(&id, &fp, 1), now).unwrap();
-    assert!(matches!(&plan, ApprovalAnswerPlan::Reply { output, .. } if output.replies.is_empty()));
+    assert!(matches!(&plan, ApprovalAnswerPlan::Reply { output, .. }
+        if output.replies.is_empty() && output.closed_requests == [id.as_str()]));
     assert_eq!(s.consumed_stamps(), 1);
     assert_eq!(
         s.answer_approval(&ans(&id, &fp, 1), now).unwrap_err(),
@@ -767,7 +768,8 @@ fn session_level_duplicates_before_the_writer_consume_exactly_once_in_every_dire
     // 期限処理が先着：後着の期限処理・人回答は既消費。
     let (mut s, id, fp) = direct_session(CodexFaults::default());
     let plan = s.expire_approval(&exp(&id, &fp, 1), now).unwrap();
-    assert!(matches!(&plan, ExpiryPlan::Decline { output, .. } if output.replies.is_empty()));
+    assert!(matches!(&plan, ExpiryPlan::Decline { output, .. }
+        if output.replies.is_empty() && output.closed_requests == [id.as_str()]));
     assert_eq!(s.consumed_stamps(), 1);
     assert_eq!(
         s.expire_approval(&exp(&id, &fp, 1), now).unwrap_err(),

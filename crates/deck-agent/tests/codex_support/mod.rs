@@ -727,9 +727,9 @@ impl Harness {
 
     /// 答えたか期限になった要求が、`AttentionResolved` を出さずに閉じた（記録するのは、答えを保存した側）。
     pub fn assert_closed(&mut self, request_id: &str) {
-        self.wait_until("待ちが消える", |h| {
-            h.last_state() != Some(SessionState::WaitingPermission)
-        });
+        // 答えが戻る前に閉じている。待って見ると、会話ごと回収されて消えたものと見分けられない。
+        self.drain();
+        assert_ne!(self.last_state(), Some(SessionState::WaitingPermission));
         assert!(self.resolved().is_empty(), "{:?}", self.resolved());
         assert_eq!(self.sender().choices(request_id), Ok(Vec::new()));
     }

@@ -141,7 +141,8 @@ impl ApprovalAnswerError {
     }
 }
 
-/// `ExecutorSession::answer_approval` の内部エラー（列挙はこの7つのみ）。`CliRuntime` が上位へ写像する。
+/// `ExecutorSession::answer_approval` の内部エラー（列挙はこの7つのみ）。送り口（[`crate::ApprovalSender`]）が上位へ
+/// 写像する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalAnswerSessionError {
     WrongRoute,

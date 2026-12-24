@@ -16,7 +16,7 @@ use deck_agent::{
     ApprovalAnswerOutcome, ApprovalChoice, ApprovalRecovery as R, ApprovalValidationError as V,
     ClaudeRuntime, ExecutorRoute, ExpireApprovalErrorKind as XK, LaunchGeneration, LaunchSpec,
 };
-use deck_api::{HostId, SessionId, SessionState};
+use deck_api::{AttentionStatus, HostId, SessionId, SessionState};
 use serde_json::{Value, json};
 
 const CODEX: ExecutorRoute = ExecutorRoute::CodexAppServer;
@@ -255,7 +255,10 @@ fn a_check_does_not_wait_long_for_a_busy_session() {
     let released = Mutex::new(released);
     *h.hook.lock().unwrap() = Hook::Call(Arc::new(move || {
         held.send(()).unwrap();
-        let _ = released.lock().unwrap().recv();
+        let _ = released
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3));
     }));
     let sender = h.sender();
     let first = h.answer(&card[0].0, &card[0].1, ApprovalChoice::AllowOnce);
@@ -285,15 +288,35 @@ fn an_answered_request_is_closed_without_an_event() {
         assert_eq!(h.sender().answer(answer).unwrap().delivery, D::NotSent);
         h.assert_closed(&card[0].0);
     }
-    for expire in [false, true] {
-        let (mut h, card) = cards(patient(), 2);
+    // 期限、断り、組み立てる時の期限切れ（A2）、断りを表せない要求（A5）、範囲の外の許可（A7）。
+    for case in 0..5 {
+        let mut h = Harness::try_new(patient()).unwrap();
+        for rpc in 0..2 {
+            let cwd = if case == 4 { "/elsewhere" } else { work() };
+            let decisions = (case == 3).then(|| json!(["accept"]));
+            h.command_request(json!(rpc), "ls", cwd, decisions);
+        }
+        let card = [h.card(0), h.card(1)];
+        if case == 2 {
+            h.clock.store(DEADLINE, Ordering::SeqCst);
+        }
         for (at, (id, fp)) in card.iter().enumerate() {
             let sender = h.sender();
-            if expire {
+            if case == 0 {
                 sender.expire(h.expiry(id, fp)).unwrap();
             } else {
-                let answer = h.answer(id, fp, ApprovalChoice::Deny);
-                sender.answer(answer).unwrap();
+                let choice = match case {
+                    1 | 3 => ApprovalChoice::Deny,
+                    _ => ApprovalChoice::AllowOnce,
+                };
+                let out = sender.answer(h.answer(id, fp, choice)).unwrap();
+                let cause = match case {
+                    1 => C::None,
+                    2 => C::DeadlineAtAssembly,
+                    3 => C::CancelUnrepresentable,
+                    _ => C::ScopeRevokedAtAssembly,
+                };
+                assert_eq!(out.cause, cause);
             }
             if at == 0 {
                 h.drain();
@@ -302,9 +325,8 @@ fn an_answered_request_is_closed_without_an_event() {
             }
         }
         h.assert_closed(&card[1].0);
-        let world = h.world();
-        assert_eq!(world.decisions().len(), 2);
         // 答えた後に届く「解決した」の知らせでも、出さない。
+        let world = h.world();
         for rpc in 0..2 {
             let params = json!({ "threadId": "th1", "requestId": rpc });
             world.push_json(json!({ "method": "serverRequest/resolved", "params": params }));
@@ -313,6 +335,21 @@ fn an_answered_request_is_closed_without_an_event() {
         h.drain();
         assert!(h.resolved().is_empty());
     }
+}
+
+/// 答えないままターンが終わったカードは、今までどおり出来事で閉じる。
+#[test]
+fn a_card_left_at_the_end_of_its_turn_is_dismissed() {
+    let (mut h, card) = cards(patient(), 1);
+    let turn = json!({ "id": "tu1", "status": "completed" });
+    let params = json!({ "threadId": "th1", "turn": turn });
+    let world = h.world();
+    world.push_json(json!({ "method": "turn/completed", "params": params }));
+    world.read_all();
+    h.drain();
+    let closed: Vec<_> = h.resolved().iter().map(|r| r.status).collect();
+    assert_eq!(closed, [AttentionStatus::Dismissed]);
+    assert_eq!(h.sender().choices(&card[0].0), Ok(Vec::new()));
 }
 
 #[test]
