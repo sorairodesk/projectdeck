@@ -691,14 +691,16 @@ impl<R: AgentRuntime> ProcessPool<R> {
         let codex = |t: &&Tracked| t.is_codex() && t.runs();
         let live: Vec<&Tracked> = self.sessions.values().filter(codex).collect();
         if live.len() >= max as usize {
-            // 次の発言か、本人の答えを待っている。準備の途中は作業中、終わらせている途中は中断なので、入らない。
+            // 次の発言か、本人の答えを待っている。準備の途中は作業中なので、入らない。終わらせている途中は、記録がまだ「手が
+            // 空いた」のことがある。
             let waits = |tracked: &&Tracked| {
-                matches!(
-                    tracked.record.state,
-                    SessionState::Idle
-                        | SessionState::WaitingPermission
-                        | SessionState::WaitingInput
-                )
+                matches!(tracked.slot, Slot::Running { .. })
+                    && matches!(
+                        tracked.record.state,
+                        SessionState::Idle
+                            | SessionState::WaitingPermission
+                            | SessionState::WaitingInput
+                    )
             };
             if !live.iter().all(waits) {
                 return Err(AgentError::NoSlot);
@@ -1486,7 +1488,8 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
                 self.sessions.remove(session);
                 Ok(())
             }
-            Some(Slot::Ending) => Ok(()),
+            // 自分で落ちたものも、終わったら中の runtime が手放すように伝える。
+            Some(Slot::Ending) => self.inner.begin_close(session),
             Some(Slot::Running { .. } | Slot::Stopping { .. }) | None => {
                 self.give_up_waiting(session);
                 if let Err(error) = self.inner.close(session) {

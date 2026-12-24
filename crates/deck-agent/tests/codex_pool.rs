@@ -185,6 +185,22 @@ fn a_codex_that_is_ending_holds_only_its_own_slot() {
 fn a_crashed_codex_frees_its_slot_when_it_is_gone() {
     let mut b = Bench::new(None, 1);
     let (id, world) = b.crashed();
+    b.pool.close(&id).unwrap();
+    b.assert_frees(&id, &world, SessionState::Failed);
+    // 閉じてあるので、中の runtime にも残らない。
+    let gone = b.pool.send(&id, "x").unwrap_err();
+    assert_eq!(gone, AgentError::NotOwned(id));
+}
+
+/// 親だけが終わって孫が出力を持つと、閉じた後も、しばらく記録は「手が空いた」のまま。発言を待っているとは言わない。
+#[test]
+fn a_closed_codex_is_not_said_to_wait() {
+    let mut b = Bench::new(None, 1);
+    let (id, world) = b.codex(None);
+    world.descendants_alive.store(true, SeqCst);
+    world.gone.store(true, SeqCst);
+    b.pool.close(&id).unwrap();
+    assert_eq!(b.refused(), AgentError::NoSlot);
     b.assert_frees(&id, &world, SessionState::Failed);
 }
 
