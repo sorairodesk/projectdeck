@@ -2,7 +2,6 @@ use deck_api::schedule_paths::CHECK;
 use deck_api::{
     ProjectId, SCHEDULES_SCREEN, SCREEN_HEADER, ScheduleList, ScheduleRef, ScheduleTest,
 };
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasm_bindgen::JsValue;
 use web_sys::{AbortSignal, Headers, RequestInit};
@@ -18,12 +17,9 @@ pub async fn fetch_schedules(project: ProjectId) -> Result<ScheduleList, ClientE
     call(&schedules::api_path(&project), None, REQUEST_TIMEOUT_MS).await
 }
 
-/// 予定に書く。`path` は [`deck_api::schedule_paths`] のもの。書いたあとの一覧が返る。
-pub async fn write_schedules(
-    path: &str,
-    body: &impl Serialize,
-) -> Result<ScheduleList, ClientError> {
-    call(path, Some(json_text(body)?), REQUEST_TIMEOUT_MS).await
+/// 予定に書く。`path` は [`deck_api::schedule_paths`] のもの、`body` はその要求の JSON。書いたあとの一覧が返る。
+pub async fn write_schedules(path: &str, body: String) -> Result<ScheduleList, ClientError> {
+    call(path, Some(body), REQUEST_TIMEOUT_MS).await
 }
 
 /// 確かめのコマンドを、その場で1回動かす（`POST /v2/schedules/check`）。

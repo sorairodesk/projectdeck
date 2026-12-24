@@ -207,7 +207,7 @@ async fn decode<T: DeserializeOwned>(response: &Response) -> Result<T, ClientErr
     serde_json::from_str(&text).map_err(|error| ClientError::Decode(error.to_string()))
 }
 
-fn json_text<T: Serialize>(value: &T) -> Result<String, ClientError> {
+pub fn json_text<T: Serialize>(value: &T) -> Result<String, ClientError> {
     serde_json::to_string(value).map_err(|error| ClientError::Decode(error.to_string()))
 }
 

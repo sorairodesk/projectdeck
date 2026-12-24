@@ -7,10 +7,12 @@ use deck_api::{
     ProjectId, RepoRef, Schedule, ScheduleList, ScheduleQuery, ScheduleRef, ScheduleTest,
     StopSchedulesRequest, TrackId, UnknownSchedule,
 };
+use leptos::ev::MouseEvent;
 use leptos::prelude::*;
 use serde::Serialize;
 use wasm_bindgen::JsCast as _;
 
+use crate::base::ClientError;
 use crate::client;
 use crate::idea_consult::consult_thread;
 use crate::route;
@@ -52,30 +54,58 @@ impl Panel {
         true
     }
 
-    fn fail(self, what: &str, failure: impl std::fmt::Display) {
+    fn fail(self, what: &str, failure: &ClientError) {
         self.error.try_set(Some(format!("{what}：{failure}")));
     }
 
     /// 予定に書き、返ってきた一覧を出す。`saved` は、欄を閉じるか（作る・直す）。
-    fn write(self, path: &'static str, body: impl Serialize + 'static, saved: bool) {
+    fn write(self, path: &'static str, body: &impl Serialize, saved: bool) {
+        self.send(path, client::json_text(body), saved);
+    }
+
+    /// [`Panel::write`] の、本文の型によらない所（型ごとに作り直すと WASM が増える）。
+    fn send(self, path: &'static str, body: Result<String, ClientError>, saved: bool) {
         if !self.begin() {
             return;
         }
         spawn_local(async move {
-            match client::write_schedules(path, &body).await {
+            let written = match body {
+                Ok(body) => client::write_schedules(path, body).await,
+                Err(failure) => Err(failure),
+            };
+            match written {
                 Ok(list) => {
                     self.polled.loaded.data.try_set(Some(list));
-                    // 書く前に始めた取り直しが後から届いても、古い一覧に戻らないように、もう一度取る。
-                    self.polled.again.try_update(|n| *n += 1);
                     if saved {
+                        // 前のコマンドの結果を、直したコマンドのものに見せない。
+                        self.test.try_set(None);
                         self.close();
                     }
                     self.done.try_set(Some("保存しました"));
                 }
-                Err(failure) => self.fail("保存できませんでした", failure),
+                Err(failure) => {
+                    self.fail("保存できませんでした", &failure);
+                    // 押せなくしていた間に外れた焦点を、書きかけの欄に戻す。
+                    if saved && self.editing() {
+                        focus(".schedule-form");
+                    }
+                }
             }
+            // 書く前に始めた取り直しが後から届いても、古い一覧に戻らないように、もう一度取る。失敗したときも、
+            // ほかの画面が先に変えていたか、応答だけが届かなかったかもしれないので取る。
+            self.polled.again.try_update(|n| *n += 1);
             self.busy.try_set(false);
         });
+    }
+
+    /// 欄を開いているか。書きかけを失わないように、その間は、欄の外で直す・消す・移ることをさせない。
+    fn editing(self) -> bool {
+        self.form.try_with(Option::is_some) == Some(true)
+    }
+
+    /// 確かめのコマンドを試している途中か。最長で5分かかるので、ほかの操作は止めない。
+    fn testing(self) -> bool {
+        self.test.with(|test| matches!(test, Some((_, None))))
     }
 
     fn open(self, form: ScheduleForm) {
@@ -88,7 +118,7 @@ impl Panel {
 
     fn close(self) {
         self.error.try_set(None);
-        if self.form.try_get_untracked().flatten().is_some() {
+        if self.form.try_with_untracked(Option::is_some) == Some(true) {
             self.form.try_set(None);
             focus("[data-ui=schedule-add]");
         }
@@ -96,7 +126,7 @@ impl Panel {
 
     fn save(self, form: &ScheduleForm) {
         match self.project.with_value(|project| form.request(project)) {
-            Ok(request) => self.write(SCHEDULES, request, true),
+            Ok(request) => self.write(SCHEDULES, &request, true),
             Err(why) => self.error.set(Some(why)),
         }
     }
@@ -108,9 +138,12 @@ impl Panel {
         }
     }
 
-    /// 1度目は確かめ、2度目で真を返す。
-    fn confirmed(self, what: &str) -> bool {
+    /// 1度目は確かめ、2度目で真を返す。ダブルクリックの2つ目は、確かめの文を読んでいないので数えない。
+    fn confirmed(self, what: &str, ev: &MouseEvent) -> bool {
         let again = self.asking(what);
+        if ev.detail() > 1 {
+            return false;
+        }
         if !again {
             self.confirm.set(Some(what.to_owned()));
         }
@@ -122,21 +155,31 @@ impl Panel {
     }
 
     fn try_command(self, id: String) {
-        if !self.begin() {
+        if self
+            .test
+            .with_untracked(|test| matches!(test, Some((_, None))))
+        {
             return;
         }
+        self.error.set(None);
+        self.done.set(None);
         self.test.set(Some((id.clone(), None)));
         spawn_local(async move {
-            match client::check_schedule(&self.target(&id)).await {
+            let result = client::check_schedule(&self.target(&id)).await;
+            // 待っている間に予定を直していたら、前のコマンドの結果なので出さない。
+            let waiting = |test: &Option<(String, Option<ScheduleTest>)>| matches!(test, Some((of, None)) if *of == id);
+            if self.test.try_with_untracked(waiting) != Some(true) {
+                return;
+            }
+            match result {
                 Ok(test) => {
                     self.test.try_set(Some((id, Some(test))));
                 }
                 Err(failure) => {
                     self.test.try_set(None);
-                    self.fail("試せませんでした", failure);
+                    self.fail("試せませんでした", &failure);
                 }
             }
-            self.busy.try_set(false);
         });
     }
 
@@ -159,7 +202,7 @@ impl Panel {
                     }
                 }
                 Err(failure) => {
-                    self.fail("Track を開けません", failure);
+                    self.fail("Track を開けません", &failure);
                     self.busy.try_set(false);
                 }
             }
@@ -253,9 +296,9 @@ pub fn SchedulesPanel(shared: Shared, project: ProjectId) -> impl IntoView {
                     <button
                         type="button"
                         disabled=busy
-                        on:click=click_fn(move |_| if panel.confirmed(ACCEPT) {
+                        on:click=click_fn(move |ev| if panel.confirmed(ACCEPT, &ev) {
                             let project = panel.project.get_value();
-                            panel.write(ACCEPT, ScheduleQuery { project }, false);
+                            panel.write(ACCEPT, &ScheduleQuery { project }, false);
                         })
                     >
                         {move || if panel.asking(ACCEPT) { "もう一度押すと、全部の企画の予定が動きます" } else { "この Deck で動かす" }}
@@ -270,7 +313,7 @@ pub fn SchedulesPanel(shared: Shared, project: ProjectId) -> impl IntoView {
                 />
                 {move || unknown.get().into_iter().map(|item| unknown_row(panel, writable, item)).collect_view()}
             </ul>
-            {move || panel.error.get().map(|message| view! { <Notice kind=NoticeKind::Error>{message}</Notice> })}
+            {move || (!editing.get()).then(|| error_view(panel))}
             {move || panel.done.get().map(|text| view! { <p class="hint" role="status">{text}</p> })}
             {move || {
                 if !writable.get() {
@@ -294,7 +337,7 @@ pub fn SchedulesPanel(shared: Shared, project: ProjectId) -> impl IntoView {
                                 on:click=click_fn(move |_| {
                                     let project = panel.project.get_value();
                                     let stopped = !stopped.get_untracked();
-                                    panel.write(STOP, StopSchedulesRequest { project, stopped }, false);
+                                    panel.write(STOP, &StopSchedulesRequest { project, stopped }, false);
                                 })
                             >
                                 {move || if stopped.get() { "止めた予定を戻す" } else { "この企画の予定を全部止める" }}
@@ -325,7 +368,6 @@ fn row(panel: Panel, writable: Memo<bool>, id: String) -> impl IntoView {
 }
 
 fn schedule_view(panel: Panel, writable: Memo<bool>, schedule: Schedule) -> impl IntoView {
-    let busy = move || panel.busy.get();
     let state = match (schedule.enabled, schedule.running) {
         (_, true) => "動いています",
         (true, false) => "有効",
@@ -336,7 +378,10 @@ fn schedule_view(panel: Panel, writable: Memo<bool>, schedule: Schedule) -> impl
         (None, Some(slot)) => Some(format!("次は {}", rules::slot_text(slot))),
         (None, None) => None,
     };
+    let closed = move || panel.busy.get() || panel.editing();
     let repo = schedule.repo.as_ref().map(repo_name);
+    // 覚えのない変更に気づけるように、コマンドを変えた時刻も出す。
+    let changed = (schedule.check_changed_at).filter(|_| schedule.has_check);
     let command = match &schedule.check {
         Some(check) => {
             Some(view! { <code class="schedule-command">{check.command.clone()}</code> }.into_any())
@@ -359,13 +404,11 @@ fn schedule_view(panel: Panel, writable: Memo<bool>, schedule: Schedule) -> impl
     let older: Vec<_> = runs.map(|run| view! { <li>{run}</li> }).collect();
     let track = schedule.last_track.clone().map(|track| {
         view! {
-            <button type="button" disabled=busy on:click=click_fn(move |_| panel.open_track(track.clone()))>
+            <button type="button" disabled=closed on:click=click_fn(move |_| panel.open_track(track.clone()))>
                 "作った Track を開く"
             </button>
         }
     });
-    // 書きかけの欄を消さないように、欄を開いている間は、ほかの予定を直させない。
-    let closed = move || panel.busy.get() || panel.form.with(Option::is_some);
     let form = ScheduleForm::edit(&schedule);
     let has_check = schedule.has_check;
     let enabled = schedule.enabled;
@@ -386,7 +429,7 @@ fn schedule_view(panel: Panel, writable: Memo<bool>, schedule: Schedule) -> impl
                 }
             })}
             {has_check.then(|| view! {
-                <button type="button" disabled=busy on:click=click_fn(move |_| panel.try_command(id.get_value()))>
+                <button type="button" disabled=move || panel.testing() on:click=click_fn(move |_| panel.try_command(id.get_value()))>
                     "コマンドを試す"
                 </button>
             })}
@@ -403,6 +446,7 @@ fn schedule_view(panel: Panel, writable: Memo<bool>, schedule: Schedule) -> impl
             {next.map(|text| view! { <p class="hint">{text}</p> })}
             <p class="schedule-title">{schedule.title}{repo.map(|repo| format!("（{repo}）"))}</p>
             {command}
+            {changed.map(|at| view! { <p class="hint">{format!("コマンドを変えた時刻：{}", local_time(at))}</p> })}
             {last.map(|run| view! { <div class="hint">"最後の回 "{run}</div> })}
             {(!older.is_empty()).then(|| view! {
                 <details class="fold">
@@ -433,13 +477,14 @@ fn unknown_row(panel: Panel, writable: Memo<bool>, item: UnknownSchedule) -> imp
 
 fn remove_button(panel: Panel, id: StoredValue<String>) -> impl IntoView {
     let asking = move || id.with_value(|id| panel.asking(id));
+    let closed = move || panel.busy.get() || panel.editing();
     view! {
         <button
             type="button"
             class:danger=asking
-            disabled=move || panel.busy.get()
-            on:click=click_fn(move |_| id.with_value(|id| if panel.confirmed(id) {
-                panel.write(REMOVE, panel.target(id), false);
+            disabled=closed
+            on:click=click_fn(move |ev| id.with_value(|id| if panel.confirmed(id, &ev) {
+                panel.write(REMOVE, &panel.target(id), false);
             }))
         >
             {move || if asking() { "もう一度押すと消します（作った Track は残ります）" } else { "消す" }}
@@ -467,6 +512,14 @@ fn test_view(test: Option<ScheduleTest>) -> AnyView {
         {output("エラーの出力", &test.stderr)}
     }
     .into_any()
+}
+
+/// 直近の失敗。欄を開いている間は「保存」のすぐ上、ほかは一覧の下に出す。
+fn error_view(panel: Panel) -> impl IntoView {
+    move || {
+        let message = panel.error.get();
+        message.map(|message| view! { <Notice kind=NoticeKind::Error>{message}</Notice> })
+    }
 }
 
 fn repo_name(repo: &RepoRef) -> String {
@@ -535,7 +588,8 @@ fn form_view(panel: Panel, repos: Vec<RepoRef>) -> impl IntoView {
     let choices = StoredValue::new(choices);
 
     view! {
-        <div class="schedule-form" role="group" tabindex="-1" aria-label=label>
+        // 送っている間に書いた分は、応答で欄を閉じると消えるので、その間は書かせない。
+        <fieldset class="schedule-form" tabindex="-1" aria-label=label disabled=busy>
             <h3>{title}</h3>
             {text_field(form, "名前", "企画の中で重ならない名前。作った Track のタグにも付きます。", "text", |f| f.name.clone(), |f, v| f.name = v)}
             <label class="field">
@@ -573,19 +627,20 @@ fn form_view(panel: Panel, repos: Vec<RepoRef>) -> impl IntoView {
             <div hidden=move || no_command.get()>
                 {text_field(form, "コマンドの上限の時間（秒）", "5〜300。過ぎると止めて「失敗」にします。", "number", |f| f.timeout.clone(), |f, v| f.timeout = v)}
             </div>
+            {error_view(panel)}
             <div class="actions">
-                <button type="button" class="primary" disabled=busy on:click=click_fn(move |_| {
+                <button type="button" class="primary" on:click=click_fn(move |_| {
                     if let Some(form) = form.get_untracked() {
                         panel.save(&form);
                     }
                 })>
                     "保存"
                 </button>
-                <button type="button" disabled=busy on:click=click_fn(move |_| panel.close())>
+                <button type="button" on:click=click_fn(move |_| panel.close())>
                     "やめる"
                 </button>
             </div>
-        </div>
+        </fieldset>
     }
 }
 

@@ -141,12 +141,12 @@ jobs:
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/preview.mjs target/a11y-web http://127.0.0.1:18770
       # 企画の設定の「予定」（#843）を作って消すまでを、トークンのあるサービスにつないで通す（schedules.mjs）。
-      # 見た目の写真も残すので、日本語の字体を入れる。
+      # 見た目の写真も残すので、日本語の字体を入れる。入らなくても、字が化けるのは写真だけなので検査は続ける。
       - name: 予定を作って試して消す
         if: ${{ !cancelled() && steps.server.outcome == 'success' && steps.web.outcome == 'success' && steps.tools.outcome == 'success' }}
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends fonts-noto-cjk
+          { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends fonts-noto-cjk; } ||
+            echo "::warning::日本語の字体を入れられなかった（写真の字が化ける）"
           token="$(openssl rand -hex 32)"
           target/debug/examples/dev_server --sample --token "$token" 127.0.0.1:18771 &
           server=$!

@@ -12,4 +12,5 @@
 .schedule button.danger { color: var(--danger); border-color: var(--danger); }
 .schedule-form .field { display: grid; gap: var(--space-2); }
 .schedule-form .field > select, .schedule-form input[type="time"], .schedule-form input[type="number"] { width: auto; justify-self: start; }
+.schedule-form { margin: 0; border-width: var(--border-hair) 0 0; padding: var(--space-3) 0 0; }
 .schedule-form [hidden] { display: none; }

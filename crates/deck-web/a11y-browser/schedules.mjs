@@ -10,6 +10,7 @@
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -80,6 +81,13 @@ async function main() {
     assert.deepEqual(violations, [], what);
   }
 
+  /// 2回押して消す。ダブルクリックでは消えない。
+  async function remove(at, made) {
+    await button(made, "消す").dblclick();
+    await made.getByRole("button", { name: /^もう一度押すと消します/ }).click();
+    await made.waitFor({ state: "detached" });
+  }
+
   const shot = ({ panel }, name) => panel.screenshot({ path: path.join(SHOTS, `${name}.png`) });
 
   const checks = {
@@ -135,10 +143,9 @@ async function main() {
       await button(panel, "止めた予定を戻す").click();
       await button(panel, "この企画の予定を全部止める").waitFor();
 
-      await button(made, "消す").click();
-      await made.getByRole("button", { name: /^もう一度押すと消します/ }).click();
+      await made.getByText(/^次は /).waitFor();
+      await remove(at, made);
       await panel.getByText("保存しました").waitFor();
-      await made.waitFor({ state: "detached" });
       assert.deepEqual(at.errors, []);
     },
     async "狭い画面でも、はみ出さずに作れる"() {
@@ -157,10 +164,67 @@ async function main() {
       await made.getByText(/^何か出ました/).waitFor();
       await sound(at, "狭い画面の一覧");
       await shot(at, "list-mobile-light");
-      await button(made, "消す").tap();
-      await made.getByRole("button", { name: /^もう一度押すと消します/ }).tap();
-      await made.waitFor({ state: "detached" });
+      await remove(at, made);
       assert.deepEqual(at.errors, []);
+    },
+    async "試している間も操作でき、直したら前の結果は残らない"() {
+      const at = await open();
+      const { panel } = at;
+      const go = path.join(os.tmpdir(), `schedules-go-${process.pid}`);
+      await button(panel, "予定を足す").click();
+      const form = panel.getByRole("group", { name: "予定を足す" });
+      await form.getByLabel("名前").fill("長い確かめ");
+      await form.getByLabel("作る Track の題").fill("見回る");
+      await form.getByLabel("確かめのコマンド").fill(`while [ ! -e '${go}' ]; do sleep 0.1; done; echo 前の結果`);
+      await button(form, "保存").click();
+      const made = row(at, "長い確かめ");
+      await button(made, "コマンドを試す").click();
+      await made.getByText("確かめのコマンドを動かしています…").waitFor();
+      assert.ok(await button(panel, "この企画の予定を全部止める").isEnabled());
+      fs.writeFileSync(go, "");
+      await made.getByText("前の結果", { exact: true }).waitFor();
+      fs.rmSync(go);
+
+      // 欄を開いている間は、書きかけを失う操作を押せない。
+      await button(made, "直す").click();
+      const edit = panel.getByRole("group", { name: "「長い確かめ」を直す" });
+      for (const name of ["直す", "無効にする", "消す"]) assert.ok(await button(made, name).isDisabled(), name);
+      await edit.getByLabel("確かめのコマンド").fill("true");
+      await button(edit, "保存").click();
+      await edit.waitFor({ state: "detached" });
+      assert.equal(await made.getByText("前の結果", { exact: true }).count(), 0);
+      await remove(at, made);
+      assert.deepEqual(at.errors, []);
+    },
+    async "ほかの画面が先に変えていたら、書いた文を残して知らせ、読み直した一覧から直せる"() {
+      const at = await open();
+      const { panel } = at;
+      await button(panel, "予定を足す").click();
+      const form = panel.getByRole("group", { name: "予定を足す" });
+      await form.getByLabel("名前").fill("ぶつかる");
+      await form.getByLabel("作る Track の題").fill("前の題");
+      await button(form, "保存").click();
+      const made = row(at, "ぶつかる");
+      await button(made, "直す").click();
+      const edit = panel.getByRole("group", { name: "「ぶつかる」を直す" });
+      await edit.getByLabel("作る Track の題").fill("書きかけの題");
+
+      const other = await open();
+      await button(row(other, "ぶつかる"), "無効にする").click();
+      await row(other, "ぶつかる").getByText("無効", { exact: true }).waitFor();
+
+      await button(edit, "保存").click();
+      await edit.getByText(/^保存できませんでした/).waitFor();
+      assert.equal(await edit.getByLabel("作る Track の題").inputValue(), "書きかけの題");
+      // 30秒の取り直しを待たずに、今の一覧になる。
+      await made.getByText("無効", { exact: true }).waitFor({ timeout: 10_000 });
+      await button(edit, "やめる").click();
+      await button(made, "直す").click();
+      await edit.getByLabel("作る Track の題").fill("後の題");
+      await button(edit, "保存").click();
+      await made.getByText("後の題").waitFor();
+      await remove(at, made);
+      assert.deepEqual([...at.errors, ...other.errors], []);
     },
     async "画面の印のない要求では、変えられない"() {
       const { page } = await open();
