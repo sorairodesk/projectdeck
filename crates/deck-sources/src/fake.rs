@@ -147,8 +147,20 @@ pub struct FakeReleaseState {
     pub collected: Vec<(String, String)>,
     /// PR を作ろうとした回数（失敗も数える）。
     pub tries: u32,
-    /// 作った PR（番号は 1 から）。同じコミットからは1つしか作らない。
+    /// 決めると、PR はできたのに返事を受け取れなかったことにする。
+    pub lose_reply: bool,
+    /// 作った PR（番号は 1 から）。
     pub drafts: Vec<crate::ReleaseDraft>,
+}
+
+fn fake_release_pr(repo: &RepoRef, number: usize) -> crate::ReleasePr {
+    crate::ReleasePr {
+        number: u32::try_from(number).unwrap_or(u32::MAX),
+        url: format!(
+            "https://github.com/{}/{}/pull/{number}",
+            repo.owner, repo.name
+        ),
+    }
 }
 
 impl FakeRelease {
@@ -194,22 +206,23 @@ impl crate::ReleaseGitHub for FakeRelease {
         if let Some(error) = &state.fail_open {
             return Err(error.clone());
         }
-        let made = state
-            .drafts
-            .iter()
-            .position(|d| d.head_sha == draft.head_sha);
-        let at = made.unwrap_or_else(|| {
-            state.drafts.push(draft.clone());
-            state.drafts.len() - 1
-        });
-        let number = u32::try_from(at + 1).unwrap_or(u32::MAX);
-        Ok(crate::ReleasePr {
-            number,
-            url: format!(
-                "https://github.com/{}/{}/pull/{number}",
-                repo.owner, repo.name
-            ),
-        })
+        state.drafts.push(draft.clone());
+        if state.lose_reply {
+            return Err(SourceError::Failed("時間切れ".into()));
+        }
+        Ok(fake_release_pr(repo, state.drafts.len()))
+    }
+
+    fn find_draft(
+        &self,
+        repo: &RepoRef,
+        base: &str,
+        head_sha: &str,
+    ) -> Result<Option<crate::ReleasePr>, SourceError> {
+        let state = self.state();
+        let mut drafts = state.drafts.iter();
+        let at = drafts.position(|d| d.head_sha == head_sha && d.base == base);
+        Ok(at.map(|at| fake_release_pr(repo, at + 1)))
     }
 }
 

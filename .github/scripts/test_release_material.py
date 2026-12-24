@@ -20,9 +20,9 @@ from release_material import (  # noqa: E402
     GitHubError,
     NotFound,
     areas_of,
-    calm,
     closing_issues,
     collect,
+    inert,
     judge_checks,
     kind_of,
     main,
@@ -345,18 +345,29 @@ class Output(WithFake):
         self.assertEqual(data["markdown"], self.run_main()[1])
         self.assertIn("- #1 feat: 足す", data["pr_body"])
 
-    def test_pr_body_closes_nothing_and_calls_nobody(self):
+    def test_copied_text_does_nothing_on_github(self):
         for line, want in (
-            ("- #1 直す。Closes #12", "- #1 直す。Closes `#12`"),
-            ("fixes: o/r#3 と resolved https://github.com/o/r/issues/4", "fixes: `o/r#3` と resolved `https://github.com/o/r/issues/4`"),
-            ("closes GH-5", "closes `GH-5`"),
-            ("@someone と @org/team に聞く", "`@someone` と `@org/team` に聞く"),
-            ("`Closes #1` と ``a ` @b`` はそのまま", "`Closes #1` と ``a ` @b`` はそのまま"),
-            ("閉じ忘れた ` のあとの Closes #1", "閉じ忘れた ` のあとの Closes `#1`"),
-            ("a@example.com と #7", "a@example.com と #7"),
-            ("題 <!-- 隠す <details> 3 < 4", "題 &lt;!-- 隠す &lt;details> 3 < 4"),
+            ("Closes #12 と fixes: o/r#3", "Closes ＃12 と fixes: o/r＃3"),
+            ("closes GH-5", "closes GH－5"),
+            ("resolved https://github.com/o/r/issues/4", "resolved https：//github.com/o/r/issues/4"),
+            # 日本語・/・閉じ忘れた ` の直後と、コードの中。
+            ("さん@someone、cc/@org/team、` 閉じ忘れ `@a", "さん＠someone、cc/＠org/team、` 閉じ忘れ `＠a"),
+            ("\\`Closes #1\\` と `Closes #2`", "\\`Closes ＃1\\` と `Closes ＃2`"),
+            # 見えない文字を挟んだもの、文字の番号で書いたもの、後ろを隠すもの。
+            ("@\u200bsomeone Clo\u200bses #12", "＠someone Closes ＃12"),
+            ("&#64;someone Closes &#35;12 A&B", "＆＃64;someone Closes ＆＃35;12 A&B"),
+            ("題 <!-- 隠す", "題 ＜!-- 隠す"),
         ):
-            self.assertEqual(calm(line), want)
+            self.assertEqual(inert(line), want)
+
+    def test_pr_body_keeps_only_its_own_links(self):
+        body = "macOS は未確認。cc @someone\n実機は Closes #12"
+        self.use(FakeGitHub([("fix: 直す Closes #9 (#1)", [])], {1: pr("fix: 直す Closes #9", body)}))
+        out = pr_body(collect(REPO, "main", "develop"))
+        self.assertIn("- #1 fix: 直す Closes ＃9", out)
+        self.assertIn("  > 実機は Closes ＃12", out)
+        self.assertNotIn("@", out)
+        self.assertNotRegex(out, r"(?i)(close|fix|resolve)[sd]?:?\s+#")
 
     def test_pr_body_is_cut_at_a_line(self):
         titles = [(f"fix: {'長' * 100} (#{n})", []) for n in range(1, 91)]

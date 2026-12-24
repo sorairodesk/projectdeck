@@ -2,15 +2,17 @@
 //! コミットから Draft の PR を1つ作る。GitHub とスクリプトは偽物で、merge はどこにもない。
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::mpsc;
 
 use crate::common::*;
 use crate::external_prs::queue_repo;
 use crate::gateway::{agent_token, enable_cloud, gateway_tool};
 use deck_agent::fake::FakePrReviewer;
-use deck_service::{MergeQueue, QueueRepo, SystemDeployer};
+use deck_service::{MergeQueue, QueueRepo, ReleaseDesk, SystemDeployer};
 use deck_sources::fake::{FakeMergeQueueGitHub, FakeRelease};
 use deck_sources::{ReleaseDraft, ReleaseGitHub, ReleaseMaterial, ReleasePr, SourceError};
+use deck_store::{SqliteStore, StoreLocation};
 
 const SECRET_TITLE: &str = "PR の題";
 const HEAD: &str = "head5678abcd";
@@ -29,7 +31,8 @@ fn material() -> ReleaseMaterial {
             ("test".into(), "failure".into()),
         ])),
         markdown: format!("# 材料\n\n- #1 {SECRET_TITLE}\u{202e}\n"),
-        pr_body: format!("- #1 {SECRET_TITLE}\n"),
+        // 見えない文字も、受け取ったまま使う（あとで除くと、人を呼ぶ書き方に戻りうる）。
+        pr_body: format!("- #1 {SECRET_TITLE} @\u{200b}someone\n"),
     }
 }
 
@@ -47,6 +50,12 @@ fn deck() -> (Harness, FakeRelease) {
 
 fn with_repos(repos: Vec<QueueRepo>, github: Arc<dyn ReleaseGitHub>) -> Harness {
     let h = harness();
+    enable(&h, repos, github, h.home.path());
+    h
+}
+
+/// 材料を `data_dir` に残す Deck にする。
+fn enable(h: &Harness, repos: Vec<QueueRepo>, github: Arc<dyn ReleaseGitHub>, data_dir: &Path) {
     let queue = MergeQueue::new(
         repos,
         Arc::new(FakeMergeQueueGitHub::default()),
@@ -54,8 +63,8 @@ fn with_repos(repos: Vec<QueueRepo>, github: Arc<dyn ReleaseGitHub>) -> Harness 
         Arc::new(FakePrReviewer::default()),
     );
     h.service.enable_merge_queue(queue).unwrap();
-    h.service.enable_releases(github).unwrap();
-    h
+    let desk = ReleaseDesk::open(github, data_dir);
+    h.service.enable_releases(desk).unwrap();
 }
 
 async fn start(h: &Harness, repo: Option<RepoRef>) -> Response {
@@ -262,6 +271,7 @@ async fn a_failed_call_is_tried_again_but_a_refusal_is_final() {
     let done = latest(&h).await;
     assert_eq!((done.state, done.error), (ReleaseState::Created, None));
 
+    github.state().material.as_mut().unwrap().head_sha = "next5678".into();
     let second = collect(&h).await;
     choose(&h, &second.id, 0).await;
     github.state().fail_open = Some(SourceError::Refused("権限がない".into()));
@@ -399,6 +409,9 @@ impl ReleaseGitHub for Slow {
         self.1.lock().unwrap().recv().unwrap();
         self.0.material(r, b, h)
     }
+    fn find_draft(&self, r: &RepoRef, b: &str, s: &str) -> Result<Option<ReleasePr>, SourceError> {
+        self.0.find_draft(r, b, s)
+    }
     fn open_draft(&self, repo: &RepoRef, draft: &ReleaseDraft) -> Result<ReleasePr, SourceError> {
         self.0.open_draft(repo, draft)
     }
@@ -417,4 +430,76 @@ async fn only_one_runs_at_a_time() {
     go.send(()).unwrap();
     wait(&h).await;
     assert_eq!(github.state().collected.len(), 1);
+}
+
+/// 集めている間に前の材料で「作る」と答えたら、新しい方は聞かない（PR を2つ作らせない）。
+#[tokio::test]
+async fn an_answer_given_while_collecting_wins() {
+    let github = FakeRelease::default();
+    {
+        let mut state = github.state();
+        state.material = Some(material());
+        state.heads.insert("main".into(), "base1234".into());
+    }
+    let (go, wait_for) = mpsc::channel();
+    let slow = Slow(github.clone(), Mutex::new(wait_for));
+    let h = with_repos(vec![queue_repo("o", "develop")], Arc::new(slow));
+    go.send(()).unwrap();
+    let first = collect(&h).await;
+    read::<ReleaseList>(start(&h, None).await).await;
+    choose(&h, &first.id, 0).await;
+    go.send(()).unwrap();
+    let repo = wait(&h).await;
+    assert!(repo.run.unwrap().error.unwrap().contains("前の材料"));
+    assert_eq!(repo.latest.unwrap().id, first.id);
+    assert!(open_asks(&h).await.is_empty());
+    h.service.release_tick();
+    assert_eq!(latest(&h).await.state, ReleaseState::Created);
+    assert_eq!(github.state().drafts.len(), 1);
+}
+
+/// PR はできたのに返事を受け取れなかったときは、そのあと main が動いても、できた PR を見つける。
+#[tokio::test]
+async fn a_pr_whose_reply_was_lost_is_found() {
+    let (h, github) = deck();
+    let made = collect(&h).await;
+    choose(&h, &made.id, 0).await;
+    github.state().lose_reply = true;
+    h.service.release_tick();
+    assert_eq!(latest(&h).await.state, ReleaseState::Creating);
+    github.state().heads.insert("main".into(), "moved".into());
+    h.advance(31);
+    h.service.release_tick();
+    assert_eq!(latest(&h).await.state, ReleaseState::Created);
+    assert_eq!(github.state().drafts.len(), 1);
+}
+
+/// 「作る」と答えたあとに Deck が起動し直しても、続きから PR を作る。
+#[tokio::test]
+async fn the_pr_is_made_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let (_, github) = deck();
+    let started = || {
+        let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+        h.service.poll_works().unwrap();
+        let repos = vec![queue_repo("o", "develop")];
+        enable(&h, repos, Arc::new(github.clone()), dir.path());
+        h
+    };
+    let made = {
+        let h = started();
+        let made = collect(&h).await;
+        choose(&h, &made.id, 0).await;
+        made
+    };
+    let h = started();
+    assert_eq!(latest(&h).await.id, made.id);
+    assert_eq!(latest(&h).await.state, ReleaseState::Creating);
+    h.service.release_tick();
+    assert_eq!(latest(&h).await.state, ReleaseState::Created);
+    assert_eq!(github.state().drafts[0].head_sha, HEAD);
 }

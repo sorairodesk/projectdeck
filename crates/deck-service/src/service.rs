@@ -107,6 +107,7 @@ mod overnight_decide;
 mod perf_watch;
 mod release_candidate;
 pub(crate) use merge_queue::is_promote;
+pub use release_candidate::ReleaseDesk;
 pub(crate) use release_candidate::is_release_ask;
 
 pub use fix_loop::{
@@ -408,10 +409,8 @@ pub struct Service {
     idea_judgments: Mutex<idea_judgments::IdeaJudgments>,
     /// 判定役と材料の取得元。設定しなければ、判定は使えない。
     idea_judging: std::sync::OnceLock<IdeaJudging>,
-    /// main へ入れる前の材料（`release_candidate.rs`、#252）。持ったまま `inner` を取ってよい（逆はしない）。
-    releases: Mutex<release_candidate::Releases>,
-    /// 材料を読み、main への PR を作る相手。設定しなければ使えない。
-    release_github: std::sync::OnceLock<Arc<dyn deck_sources::ReleaseGitHub>>,
+    /// main へ入れる前の材料（`release_candidate.rs`、#252）。設定しなければ使えない。
+    release_desk: std::sync::OnceLock<ReleaseDesk>,
     /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
@@ -995,10 +994,7 @@ impl Service {
                 data_dir.join(idea_judgments::IDEA_JUDGMENTS_FILE),
             )),
             idea_judging: std::sync::OnceLock::new(),
-            releases: Mutex::new(release_candidate::Releases::open(
-                data_dir.join(release_candidate::RELEASE_FILE),
-            )),
-            release_github: std::sync::OnceLock::new(),
+            release_desk: std::sync::OnceLock::new(),
             fix_loop: std::sync::OnceLock::new(),
             agent_plugins: std::sync::OnceLock::new(),
             track_progress: Mutex::default(),

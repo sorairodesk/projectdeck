@@ -582,8 +582,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         service.enable_merge_queue(queue)?;
         // main へ入れる前の材料と、main への Draft の PR（#252）。対象はキューのリポジトリだけ。
-        service.enable_releases(Arc::new(
-            GitHubRelease::default().with_accounts(gh_accounts.clone()),
+        service.enable_releases(deck_service::ReleaseDesk::open(
+            Arc::new(GitHubRelease::default().with_accounts(gh_accounts.clone())),
+            &settings.data_dir,
         ))?;
     }
     // Slack の読み取り。トークンはファイルの場所だけを curl に渡し、サービスは中身を読まない。

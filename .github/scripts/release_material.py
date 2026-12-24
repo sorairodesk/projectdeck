@@ -38,8 +38,9 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from urllib.parse import quote
 
 OK, PARTIAL, ERROR_USAGE, ERROR_GITHUB = 0, 1, 2, 3
@@ -742,30 +743,44 @@ def markdown(m: Material) -> str:
     return "\n".join(out) + "\n"
 
 
-# 1行のコード。この中の番号と名前には GitHub は何もしない。
-CODE_SPAN = re.compile(r"((`+)(?!`).+?(?<!`)\2(?!`))")
-# 閉じる語と、閉じる Issue の書き方（番号、owner/repo#番号、URL）。
-CLOSING_REF = re.compile(
-    CLOSES + r"((?:[\w.-]+/[\w.-]+)?#\d+|GH-\d+|https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+)"
+# 写した文のうち、GitHub が人・Issue・HTML として読む文字と、その全角。`&` は文字の番号（`&#64;` など）の頭だけ。
+LIVE = (
+    (re.compile(r"&(?=#?\w+;)"), "＆"),
+    (re.compile(r"@"), "＠"),
+    (re.compile(r"<"), "＜"),
+    (re.compile(r"#(?=\d)"), "＃"),
+    (re.compile(r"(?i)\bGH-(?=\d)"), "GH－"),
+    (re.compile(r"://"), "：//"),
 )
-HTML_TAG = re.compile(r"<(?=[A-Za-z!/?])")
-MENTION = re.compile(r"(?<![\w`./@])@([A-Za-z0-9][\w/-]*)")
 
 
-def calm(line: str) -> str:
-    """PR の本文に入れても、GitHub が Issue を閉じず、人に知らせない1行。題や本文の写しにある `Closes #番号` と
-    `@名前` をコードの形にし、HTML のタグ（後ろを隠す `<!--` など）は文字として出す。もうコードの中にあるものは
-    そのまま。"""
-    out = []
-    for i, part in enumerate(CODE_SPAN.split(line)):
-        # split は、外・コード・コードの記号の順に返す。
-        if i % 3 == 0:
-            part = CLOSING_REF.sub(lambda m: m[0][: m.start(1) - m.start()] + f"`{m[1]}`", part)
-            part = MENTION.sub(r"`@\1`", part)
-            part = HTML_TAG.sub("&lt;", part)
-        if i % 3 != 2:
-            out.append(part)
-    return "".join(out)
+def inert(text: str) -> str:
+    """PR の題や本文の写しを、GitHub に出しても何も起きない文にする：人に知らせない、Issue を閉じない、後ろを
+    隠さない。コードの中かどうかは見分けない（前の行の書き方しだいで GitHub の見え方とずれるため）。"""
+    # 見えない文字を先に除く。あとで除くと、`@` と名前の間に挟んだものが消えて、効く形に戻る。
+    text = "".join(c for c in text if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp"))
+    for live, dead in LIVE:
+        text = live.sub(dead, text)
+    return text
+
+
+def inert_material(m: Material) -> Material:
+    """GitHub や人が書いた文を [`inert`] にした写し。スクリプトが自分で書く `#番号` は、リンクのまま残る。"""
+
+    def change(c: Change) -> Change:
+        todo = None if c.todo is None else [inert(line) for line in c.todo]
+        return replace(c, title=inert(c.title), todo=todo, unsure=[inert(line) for line in c.unsure])
+
+    def named(checks: dict[str, str]) -> dict[str, str]:
+        return {inert(name): value for name, value in checks.items()}
+
+    return replace(
+        m,
+        prs=[change(c) for c in m.prs],
+        unnumbered=[change(c) for c in m.unnumbered],
+        checks=m.checks and Checks(named(m.checks.required), named(m.checks.others), named(m.checks.secret)),
+        unread=[inert(item) for item in m.unread],
+    )
 
 
 def pr_body(m: Material) -> str:
@@ -773,8 +788,7 @@ def pr_body(m: Material) -> str:
     note = "\n**長いので、ここまでにした。続きは Deck の画面か、このスクリプトで見る。**\n"
     chars, size = PR_BODY_CHARS - len(note), PR_BODY_BYTES - len(note.encode())
     out = []
-    for line in markdown(m).splitlines(keepends=True):
-        line = calm(line)
+    for line in markdown(inert_material(m)).splitlines(keepends=True):
         chars, size = chars - len(line), size - len(line.encode())
         if chars < 0 or size < 0:
             return "".join(out) + note

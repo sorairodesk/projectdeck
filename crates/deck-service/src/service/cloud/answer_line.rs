@@ -223,6 +223,7 @@ mod tests {
             "gh-identity:1-2:1",
             "budget:p:r:1",
             "merge-queue-promote:1",
+            "release:1",
             "integrity:1",
             "まだ知らない種類:1",
         ] {

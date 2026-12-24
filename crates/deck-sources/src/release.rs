@@ -79,8 +79,14 @@ pub trait ReleaseGitHub: Send + Sync {
         base: &str,
         head: &str,
     ) -> Result<ReleaseMaterial, SourceError>;
-    /// Draft の PR を作る。同じコミットの枝と開いている PR がもうあれば、それを返す（途中で切れたあとに
-    /// やり直しても2つ作らない）。
+    /// `head_sha` の材料から作った、開いている PR。前に作れたのに返事を受け取れなかったものを見つける。
+    fn find_draft(
+        &self,
+        repo: &RepoRef,
+        base: &str,
+        head_sha: &str,
+    ) -> Result<Option<ReleasePr>, SourceError>;
+    /// Draft の PR を作る。枝がもうあれば、それを使う。先に [`ReleaseGitHub::find_draft`] で、もうないかを見る。
     fn open_draft(&self, repo: &RepoRef, draft: &ReleaseDraft) -> Result<ReleasePr, SourceError>;
 }
 
@@ -231,6 +237,10 @@ impl GitHubRelease {
         let output = self.gh(repo, &args)?;
         match output.code {
             Some(0) => parse(&output, path),
+            // 回数の制限は、時間を置けば通る。403 でも来る。
+            _ if output.stderr.to_ascii_lowercase().contains("rate limit") => Err(
+                SourceError::Failed(format!("gh api {path}: {}", stderr_excerpt(&output))),
+            ),
             _ => Err(write_failure(&output, &format!("gh api {path}"))),
         }
     }
@@ -290,6 +300,22 @@ impl ReleaseGitHub for GitHubRelease {
             })
     }
 
+    fn find_draft(
+        &self,
+        repo: &RepoRef,
+        base: &str,
+        head_sha: &str,
+    ) -> Result<Option<ReleasePr>, SourceError> {
+        let path = format!(
+            "{}/pulls?state=open&head={}:{}&base={base}",
+            repo_path(repo),
+            repo.owner,
+            release_branch(head_sha)
+        );
+        self.read::<Vec<ReleasePr>>(repo, &path)
+            .map(|found| found.into_iter().next())
+    }
+
     fn open_draft(&self, repo: &RepoRef, draft: &ReleaseDraft) -> Result<ReleasePr, SourceError> {
         let root = repo_path(repo);
         let branch = release_branch(&draft.head_sha);
@@ -311,16 +337,6 @@ impl ReleaseGitHub for GitHubRelease {
                     &["-f", &name, "-f", &sha],
                 )?;
             }
-        }
-        let open: Vec<ReleasePr> = self.read(
-            repo,
-            &format!(
-                "{root}/pulls?state=open&head={}:{branch}&base={}",
-                repo.owner, draft.base
-            ),
-        )?;
-        if let Some(pr) = open.into_iter().next() {
-            return Ok(pr);
         }
         self.write(
             repo,
@@ -399,20 +415,18 @@ mod tests {
             FakeRunner::default()
                 .respond(REF, failed("gh: Not Found (HTTP 404)"))
                 .ok(MAKE_REF, r#"{"object":{"sha":"abc123"}}"#)
-                .ok(LIST, "[]")
                 .ok(MAKE_PR, PR),
         );
         assert_eq!(github(&fake).open_draft(&repo(), &draft()), Ok(nine()));
     }
 
     #[test]
-    fn a_retry_returns_the_same_pr() {
-        let fake = Arc::new(
-            FakeRunner::default()
-                .ok(REF, r#"{"object":{"sha":"abc123"}}"#)
-                .ok(LIST, &format!("[{PR}]")),
-        );
-        assert_eq!(github(&fake).open_draft(&repo(), &draft()), Ok(nine()));
+    fn finds_the_open_pr_of_the_same_commit() {
+        for (list, want) in [(format!("[{PR}]"), Some(nine())), ("[]".into(), None)] {
+            let fake = Arc::new(FakeRunner::default().ok(LIST, &list));
+            let found = github(&fake).find_draft(&repo(), "main", SHA);
+            assert_eq!(found, Ok(want));
+        }
     }
 
     #[test]
@@ -424,11 +438,14 @@ mod tests {
 
     #[test]
     fn a_refused_pr_is_told_from_an_unknown_result() {
-        for (stderr, refused) in [("HTTP 422: no", true), ("HTTP 502: bad", false)] {
+        for (stderr, refused) in [
+            ("HTTP 422: no", true),
+            ("HTTP 502: bad", false),
+            ("You have exceeded a secondary rate limit (HTTP 403)", false),
+        ] {
             let fake = Arc::new(
                 FakeRunner::default()
                     .ok(REF, r#"{"object":{"sha":"abc123"}}"#)
-                    .ok(LIST, "[]")
                     .respond(MAKE_PR, failed(stderr)),
             );
             let result = github(&fake).open_draft(&repo(), &draft());
