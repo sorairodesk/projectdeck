@@ -3,13 +3,13 @@
 //! 足した企画は `<data_dir>/projects.json` に残り、起動し直さずに看板へ出る。設定のファイル（`config.json`）の
 //! 企画は変えられず、同じ ID か同じリポジトリがあれば設定のファイルが勝つ。
 //!
-//! 確かめる・足す・外すのは Deck の画面を開いている人だけで、[`crate::SCREEN_HEADER`] が要る。今は Web 版だけが
+//! 確かめる・足す・clone を用意する・外すのは Deck の画面を開いている人だけで、[`crate::SCREEN_HEADER`] が要る。今は Web 版だけが
 //! 使うので、型は Swift に書き出さず（typeshare なし）、ルートも [`crate::Route`] に入れない。
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{ProjectId, RepoRef, Timestamp};
+use crate::{IssueNumber, ProjectId, RepoRef, Timestamp};
 
 /// パス。足す・外すの応答は、そのあとの [`ProjectRegistry`]。
 pub mod project_registry_paths {
@@ -18,6 +18,8 @@ pub mod project_registry_paths {
     /// 足す前に確かめる（`POST`、本文は [`super::CheckProjectRequest`]、応答は [`super::ProjectCheck`]）。
     /// 何も書かない。
     pub const CHECK: &str = "/v2/project-registry/check";
+    /// 手元の clone の用意を始めるか、失敗したものをやり直す（`POST`、本文は [`super::CloneProjectRequest`]）。
+    pub const CLONE: &str = "/v2/project-registry/clone";
     /// 外す（`POST`、本文は [`super::RemoveProjectRequest`]）。
     pub const REMOVE: &str = "/v2/project-registry/remove";
 }
@@ -55,6 +57,38 @@ pub struct RegisteredProject {
     pub removed_at: Option<Timestamp>,
     /// 手元の clone があり、作業を始められるか。`false` なら、看板・Idea・会話だけを使える。
     pub startable: bool,
+    /// Deck が用意する clone の様子。用意しない企画（看板だけのものと、設定のファイルに clone の場所があるもの）では
+    /// 省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clone: Option<ProjectClone>,
+}
+
+/// Deck が用意する、企画の手元の clone。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectClone {
+    pub state: ProjectCloneState,
+    /// 用意できなかったわけ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// サービスの PC での場所。まだなければ省く。企画を外しても残る。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 別の clone の作業フォルダが残っていて、作業を始められない Issue。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stuck_issues: Vec<IssueNumber>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectCloneState {
+    /// まだ始めていない。
+    Missing,
+    /// ほかの clone が終わるのを待っている。
+    Queued,
+    Cloning,
+    Ready,
+    /// 用意できなかった。もう一度始めると、初めからやり直す。
+    Failed,
 }
 
 /// 使っていない件と、そのわけ。
@@ -65,6 +99,9 @@ pub struct UnusedProject {
     pub reason: String,
     /// 設定のファイルの企画が勝ったため（書き間違いではない）。
     pub config_wins: bool,
+    /// 前に Deck が用意した clone の場所。設定のファイルの `repos` に書くと、これまでの作業フォルダをそのまま使える。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clone_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -124,6 +161,17 @@ pub struct AddProjectRequest {
     pub repo: String,
     /// 確かめたときの名義（[`ProjectCheck::login`]）。今の名義と違えば断る。
     pub expected_login: String,
+    /// 作業を始められるよう、Deck が手元の clone を用意する。省くと看板だけで、あとから
+    /// [`project_registry_paths::CLONE`] で用意できる。設定のファイルに clone の場所があれば、それを使う。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clone: bool,
+}
+
+/// 足してある企画の、手元の clone を用意する。用意してあるか、している途中なら、今の様子を返すだけ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CloneProjectRequest {
+    pub id: ProjectId,
 }
 
 /// 企画を外す。企画・Track・書類・手元の clone は残り、同じ ID とリポジトリで足すと続きになる。もう外してあれば、

@@ -90,13 +90,13 @@ pub(crate) fn targets(
 ) -> Vec<CloneTarget> {
     let mut found = Vec::new();
     for entry in saved.resolve(config).active {
-        // `clone` と `base` は、読み書きする側（`project_registry.rs`）がまだ欄として持たない。
+        if !entry.clone {
+            continue;
+        }
+        // `base` は、読み書きする側（`project_registry.rs`）がまだ欄として持たない。
         let Ok(fields) = serde_json::to_value(entry) else {
             continue;
         };
-        if fields["clone"].as_bool() != Some(true) {
-            continue;
-        }
         let base = match &fields["base"] {
             serde_json::Value::Null => None,
             value => match value.as_str().filter(|base| valid_branch(base)) {
@@ -196,6 +196,8 @@ struct State {
     working: bool,
     queue: VecDeque<CloneTarget>,
     progress: HashMap<String, Progress>,
+    /// できあがったもの。[`Clones::take_made`] で取り出すまで残す。
+    made: Vec<RepoRef>,
 }
 
 /// Deck が作る clone の全部。
@@ -314,6 +316,11 @@ impl Clones {
         }
     }
 
+    /// 前に呼んだあとにできあがったもの。
+    pub(crate) fn take_made(&self) -> Vec<RepoRef> {
+        std::mem::take(&mut self.lock().made)
+    }
+
     /// 用意できている `targets` を、`origin` の今の中身まで進める。bot が読むのはこの中身なので、定期的に呼ぶ。
     /// 進められないものは触らず、ログに出す。前の回がまだ終わっていなければ、何もしない。
     pub(crate) fn refresh(self: &Arc<Self>, targets: &[CloneTarget]) {
@@ -414,7 +421,10 @@ impl Clones {
                 .unwrap_or_else(|_| Err("用意の途中で、思わぬ失敗をした".into()));
             let mut state = self.lock();
             match made {
-                Ok(()) => state.progress.remove(&key),
+                Ok(()) => {
+                    state.made.push(target.repo);
+                    state.progress.remove(&key)
+                }
                 Err(why) => {
                     eprintln!("deck-service: {key} の clone を用意できない: {why}");
                     state.progress.insert(key, Progress::Failed(why))

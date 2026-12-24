@@ -277,12 +277,17 @@ impl Service {
                     Some(_) => summary.is_some_and(|p| {
                         p.repos
                             .iter()
-                            .any(|r| **repo == format!("{}/{}", r.owner, r.name))
+                            .any(|r| repo.eq_ignore_ascii_case(&format!("{}/{}", r.owner, r.name)))
                     }),
                 };
                 own && dir.is_dir()
             })
             .map(|(_, dir)| dir.clone())
+            // 画面から足した企画の、Deck が用意した clone（#419）。
+            .chain(match (project, summary) {
+                (Some(_), None) => Vec::new(),
+                _ => self.clones_for_bot(summary),
+            })
             .collect();
         let mcp_config = self.dot_settings.mcp_url.as_ref().map(|base| {
             let url = format!("{base}/{}", dot_dir_name(id));
@@ -549,6 +554,7 @@ impl Service {
         self.bot_stop_idle_runs(runtime.as_mut());
         self.settle_stale_sessions(runtime.as_mut());
         self.close_stale_attention(runtime.as_mut());
+        self.reread_clones(runtime.as_mut());
         let ids: Vec<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
         // ドレインの間は、引き継ぎや起こし直しで新しいターンを始めない。
         let idle = fenced || self.draining();

@@ -182,6 +182,8 @@ pub enum PlaceError {
     NoSessions(HostId),
     /// 「開発に使える」の印が立っていない端末を選んだ。
     NotAvailable(HostId),
+    /// 手元の clone がサービスの PC にしかない作業で、別の端末を選んだ。
+    NoClone(HostId),
     /// 選んだホスト、または候補のどれにも、新しい作業を置けない。
     Refused(Vec<(HostId, Refusal)>),
 }
@@ -593,15 +595,7 @@ impl Devices {
             AskedBy::User => None,
             AskedBy::Bot(host) => host,
         };
-        let candidate = |id: &HostId, service: bool| Candidate {
-            host: id.clone(),
-            service,
-            capacity: capacity.host(id),
-            limit: self.work_limit(id),
-            free_memory_mib: self.capacity.free_memory(id),
-            starting: self.capacity.starting(id, capacity.generated_at),
-            ignore_weight: matches!(asked, AskedBy::User),
-        };
+        let candidate = |id: &HostId, service: bool| self.candidate(id, service, asked, capacity);
         let work = match host {
             Some(choice) => {
                 let id = match choice {
@@ -679,6 +673,63 @@ impl Devices {
         match why {
             Some(why) => Err(PlaceError::Refused(vec![(run.clone(), why)])),
             None => Ok(plan),
+        }
+    }
+
+    /// [`Self::place`] の、作業フォルダをサービスの PC にしか置けないもの。空きを見て選ばず、企画か bot が別の端末を
+    /// 選んでいれば断る。混んでいるときの扱いは同じ。
+    pub fn place_on_service(
+        &self,
+        project: Option<&ProjectId>,
+        asked: AskedBy,
+        capacity: &HostCapacityList,
+    ) -> Result<HostPlan, PlaceError> {
+        let hosts = {
+            let saved = self.lock();
+            let hosts = project.and_then(|project| saved.projects.get(project));
+            hosts.cloned().unwrap_or_default()
+        };
+        let work = match asked {
+            AskedBy::Bot(Some(choice)) if *choice != WorkHostChoice::Auto => choice.clone(),
+            _ => hosts.work,
+        };
+        let work = match work {
+            WorkHostChoice::Device(id) => Some(id),
+            WorkHostChoice::Auto | WorkHostChoice::Service => None,
+        };
+        let data = match hosts.data {
+            DataHostChoice::Device(id) => Some(id),
+            DataHostChoice::Auto | DataHostChoice::Service => None,
+        };
+        let mut chosen = work.into_iter().chain(data);
+        if let Some(other) = chosen.find(|id| *id != self.service) {
+            return Err(PlaceError::NoClone(other));
+        }
+        match placement::refusal(&self.candidate(&self.service, true, asked, capacity)) {
+            Some(why) => Err(PlaceError::Refused(vec![(self.service.clone(), why)])),
+            None => Ok(HostPlan {
+                run: None,
+                data: None,
+                notes: Vec::new(),
+            }),
+        }
+    }
+
+    fn candidate<'a>(
+        &self,
+        id: &HostId,
+        service: bool,
+        asked: AskedBy,
+        capacity: &'a HostCapacityList,
+    ) -> Candidate<'a> {
+        Candidate {
+            host: id.clone(),
+            service,
+            capacity: capacity.host(id),
+            limit: self.work_limit(id),
+            free_memory_mib: self.capacity.free_memory(id),
+            starting: self.capacity.starting(id, capacity.generated_at),
+            ignore_weight: matches!(asked, AskedBy::User),
         }
     }
 

@@ -120,6 +120,7 @@ pub use icon_suggest::{IconSuggest, RepoAbout};
 pub use merge_queue::{
     Deployer, MergeQueue, QueueRepo, RunningRelease, SecondReview, SystemDeployer,
 };
+pub use project_clones::{CloneSettings, DeckClones};
 pub use project_registry::{ProjectRegistry, RepoRules};
 mod harness;
 pub use harness::apply_work_harness;
@@ -149,6 +150,7 @@ mod pressure_access;
 mod pressure_policy;
 mod preview;
 mod preview_source;
+mod project_clones;
 mod project_registry;
 mod projects;
 mod reports;

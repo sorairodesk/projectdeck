@@ -1,7 +1,7 @@
 //! 画面から企画を足す・外す（[`project_registry_paths`]、#419）。今は Web 版だけが使うので、[`Route`] に入れずに
 //! ここで足す。
 //!
-//! 確かめる・足す・外すのは、Deck の画面を開いている人だけ（[`super::person`]）。企画を足すと、Deck の `gh` で
+//! 確かめる・足す・clone を用意する・外すのは、Deck の画面を開いている人だけ（[`super::person`]）。企画を足すと、Deck の `gh` で
 //! そのリポジトリを読み書きし、中のコードを動かせるようになるため。一覧は、ほかの API と同じ相手に返す。
 
 use super::person::{NotPerson, check_person};
@@ -92,6 +92,18 @@ async fn add(
     }
 }
 
+async fn prepare_clone(
+    State(service): State<Arc<Service>>,
+    principal: Principal,
+    headers: HeaderMap,
+    payload: Body,
+) -> Response {
+    match person_body(&service, principal, &headers, payload).await {
+        Ok(request) => blocking(service, move |s| json(s.prepare_project_clone(request)?)).await,
+        Err(response) => response,
+    }
+}
+
 async fn remove(
     State(service): State<Arc<Service>>,
     principal: Principal,
@@ -110,5 +122,6 @@ pub(super) fn routes() -> Router<Arc<Service>> {
     Router::new()
         .route(PROJECT_REGISTRY, get(list).post(add))
         .route(CHECK, post(check))
+        .route(CLONE, post(prepare_clone))
         .route(REMOVE, post(remove))
 }

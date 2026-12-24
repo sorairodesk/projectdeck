@@ -50,7 +50,10 @@ pub(crate) struct Entry {
     /// 外した時刻。使っていれば `null`。
     #[serde(default)]
     pub(crate) removed_at: Option<Timestamp>,
-    /// 新しい版の欄は残す。起点の枝（`base`）と clone の印（`clone`）は、この版ではまだ使わないので、ここに入る。
+    /// 作業を始められるよう、Deck が手元の clone を用意する。できたかは、フォルダを見て決める（`clones.rs`）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) clone: bool,
+    /// 新しい版の欄は残す。起点の枝（`base`）は、clone を作るときだけ読む（`clones.rs` の `targets`）。
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -263,8 +266,15 @@ impl Saved {
     }
 
     /// 企画を足す。同じ ID の外した件があれば、それを新しい名前で使う件に戻し、リポジトリは `repo` だけにする。
-    /// 先に [`place`] で確かめ、続きなら [`Place::Resume`] のリポジトリを渡す。
-    pub(crate) fn put(&mut self, id: &ProjectId, name: &str, repo: &RepoRef, now: Timestamp) {
+    /// 先に [`place`] で確かめ、続きなら [`Place::Resume`] のリポジトリを渡す。`clone` は、手元の clone を用意するか。
+    pub(crate) fn put(
+        &mut self,
+        id: &ProjectId,
+        name: &str,
+        repo: &RepoRef,
+        clone: bool,
+        now: Timestamp,
+    ) {
         let mut own = SavedRepo {
             owner: repo.owner.clone(),
             name: repo.name.clone(),
@@ -277,11 +287,13 @@ impl Saved {
                 repos: vec![own],
                 added_at: now,
                 removed_at: None,
+                clone,
                 extra: Map::new(),
             })));
             return;
         };
         entry.name = name.into();
+        entry.clone = clone;
         entry.removed_at = None;
         let former = entry.repos.iter_mut().find(|former| {
             former.owner.eq_ignore_ascii_case(&repo.owner)
@@ -291,6 +303,19 @@ impl Saved {
             own.extra = std::mem::take(&mut former.extra);
         }
         entry.repos = vec![own];
+    }
+
+    /// 使っている企画 `id`。
+    pub(crate) fn active(&self, id: &ProjectId, config: &[ProjectConfig]) -> Option<&Entry> {
+        let active = self.resolve(config).active;
+        active.into_iter().find(|entry| entry.id == *id)
+    }
+
+    /// 使っている企画 `id` の手元の clone を、これから用意する。
+    pub(crate) fn want_clone(&mut self, id: &ProjectId) {
+        if let Some(entry) = self.entry_mut(id) {
+            entry.clone = true;
+        }
     }
 
     /// 企画を外す。もう外してあれば、前の時刻のまま。使わずに残している件も、読めれば外せる。
@@ -319,7 +344,7 @@ impl Saved {
     }
 
     /// `id` の、形の合う最初の件（大文字と小文字は区別しない）。[`Saved::resolve`] は、同じ ID ではこれだけを見る。
-    fn first(&self, id: &ProjectId) -> Option<&Entry> {
+    pub(crate) fn first(&self, id: &ProjectId) -> Option<&Entry> {
         self.projects.iter().find_map(|item| match item {
             Item::Known(entry) if same_id(&entry.id, id) && entry.fault().is_none() => {
                 Some(&**entry)

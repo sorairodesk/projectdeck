@@ -196,17 +196,20 @@ impl Service {
                 prefer.push(host);
             }
         }
-        self.devices
-            .place(project, asked, &capacity, &prefer)
-            .map_err(|error| {
-                let waits = matches!(&error, PlaceError::Refused(refused)
+        // Deck が用意する clone はサービスの PC にしかないので、空きを見て選ばない（#419）。
+        let placed = match self.uses_deck_clone(primary) {
+            true => self.devices.place_on_service(project, asked, &capacity),
+            false => self.devices.place(project, asked, &capacity, &prefer),
+        };
+        placed.map_err(|error| {
+            let waits = matches!(&error, PlaceError::Refused(refused)
                     if refused.iter().any(|(_, why)| why.passes()));
-                let refused = conflict(self.place_error(error));
-                match waits {
-                    true => refused.with_hint(ApiErrorHint::RetryLater),
-                    false => refused,
-                }
-            })
+            let refused = conflict(self.place_error(error));
+            match waits {
+                true => refused.with_hint(ApiErrorHint::RetryLater),
+                false => refused,
+            }
+        })
     }
 
     /// dot が `start_track_session` の `host` に書いたホスト。サービスの PC の ID（または `service`）か、
@@ -252,6 +255,10 @@ impl Service {
     fn place_error(&self, error: PlaceError) -> String {
         match error {
             PlaceError::Plan(error) => self.plan_error(error),
+            PlaceError::NoClone(host) => format!(
+                "この企画の手元の clone は、Deck がサービスの PC に用意したものだけで、{} にはない。サービスの PC を選ぶ",
+                self.host_name(&host)
+            ),
             PlaceError::Unknown(host) => format!("{} という端末は設定にない", host.0),
             PlaceError::NoSessions(host) => format!(
                 "{} には SSH の接続先がないので、作業用のセッションを動かせない",

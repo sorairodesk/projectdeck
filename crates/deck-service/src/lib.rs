@@ -30,14 +30,6 @@ mod attention;
 mod auth;
 mod base;
 mod client_addr;
-// 画面から足した企画の、手元の clone（#419）。まだ呼ばない。
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "足した企画で作業を始められるようにするときに呼び始める（#419）"
-    )
-)]
 mod clones;
 mod cloud;
 mod config;
@@ -123,8 +115,8 @@ pub use service::{
     RunningRelease, SecondReview, Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
 };
 pub use service::{IconSuggest, RepoAbout};
-// 画面から足した企画（service/project_registry.rs、#419）。
-pub use service::{ProjectRegistry, RepoRules};
+// 画面から足した企画（service/project_registry.rs）と、その手元の clone（service/project_clones.rs、#419）。
+pub use service::{CloneSettings, DeckClones, ProjectRegistry, RepoRules};
 pub use service_lock::{ServiceLock, hold_service_lock};
 // ハーネスの作業の追記・プラグイン・権限のモードを起動の設定に重ねる（deck-eval も使う）。
 pub use service::apply_work_harness;

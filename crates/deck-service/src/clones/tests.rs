@@ -315,6 +315,8 @@ fn does_nothing_until_begun_and_then_cleans_up_and_makes_what_is_missing() {
     assert_eq!(f.settled(&repo("o/a")), CloneState::Ready);
     assert!(f.temps().is_empty());
     assert_eq!(f.host.count(" clone --quiet"), 1, "ある方は作らない");
+    assert_eq!(f.clones.take_made(), [repo("o/a")]);
+    assert!(f.clones.take_made().is_empty(), "渡すのは1回だけ");
 }
 
 /// `worktree_root` が同じ別の Deck（本番と試しの Deck など）の作りかけは、起動しても、作っても、消さない。

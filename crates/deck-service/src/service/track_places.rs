@@ -89,15 +89,14 @@ impl Service {
             .filter(|track| query.track.as_ref().is_none_or(|id| id == &track.id))
             .filter(|track| query.project.as_ref().is_none_or(|p| p == &track.project))
             .collect();
-        let roots = self
-            .diff_places
-            .get()
-            .map(|places| places.roots.as_slice())
-            .unwrap_or_default();
+        let roots = self.diff_places.get();
+        let mut roots = roots.map_or_else(Vec::new, |places| places.roots.clone());
+        // 画面から足した企画の clone（#419）。
+        roots.extend(self.clone_dirs());
         let clones = if wanted.is_empty() {
             Vec::new()
         } else {
-            look_clones(roots, Instant::now() + LOOK_TIMEOUT)
+            look_clones(&roots, Instant::now() + LOOK_TIMEOUT)
         };
         let around = Around {
             state: &state,
