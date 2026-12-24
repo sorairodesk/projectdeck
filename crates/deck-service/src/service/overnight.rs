@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::attention_stats::STATS_CLOSED_LIMIT;
 use super::overlap_watch::OVERLAP_PREFIX;
+use super::schedules::FAILED_PREFIX as SCHEDULE_FAILED_PREFIX;
 use super::stall_watch::STALL_PREFIX;
 use super::{Service, invalid, lock, not_found};
 use crate::attention;
@@ -194,7 +195,9 @@ impl Service {
         let shown =
             |item: &AttentionItem| item.session.as_ref().is_none_or(|id| !hidden.contains(id));
         let is_notice = |item: &AttentionItem| {
-            item.id.0.starts_with(STALL_PREFIX) || item.id.0.starts_with(OVERLAP_PREFIX)
+            [STALL_PREFIX, OVERLAP_PREFIX, SCHEDULE_FAILED_PREFIX]
+                .iter()
+                .any(|prefix| item.id.0.starts_with(prefix))
         };
         // 自動の答えが多くても押し出されないよう、利用者の側の閉じた判断待ちだけを読む。
         let closed = inner

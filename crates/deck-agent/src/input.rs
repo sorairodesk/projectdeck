@@ -25,10 +25,13 @@ const WAITING: u8 = 0;
 const STARTED: u8 = 1;
 const GIVEN_UP: u8 = 2;
 
+/// 書き込みスレッドの中で動かす仕事。
+type Work = Box<dyn FnOnce(&mut dyn CliInput) + Send>;
+
 struct Job {
-    lines: Vec<String>,
     progress: Arc<AtomicU8>,
-    done: SyncSender<Result<(), AgentError>>,
+    /// スレッドで行うこと。結果は、頼んだ側へ自分で返す。
+    run: Work,
 }
 
 /// 書き込みのスレッドへの口。閉じる（か、捨てる）と、頼んだ分を書き終えたスレッドが標準入力を閉じて終わる。
@@ -41,25 +44,15 @@ impl InputThread {
     pub(crate) fn new(mut input: Box<dyn CliInput>) -> Self {
         let (jobs, received) = mpsc::sync_channel::<Job>(1);
         let unknown = Arc::new(AtomicBool::new(false));
-        let stuck = Arc::clone(&unknown);
         thread::spawn(move || {
             for job in received {
                 let mine = job
                     .progress
                     .compare_exchange(WAITING, STARTED, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok();
-                if !mine {
-                    continue;
+                if mine {
+                    (job.run)(&mut *input);
                 }
-                let written = job.lines.iter().try_for_each(|line| {
-                    // 前の行で時間切れになっていれば、遅れて空いても続きは書かない。
-                    if stuck.load(Ordering::SeqCst) {
-                        return Err(AgentError::InputStuck);
-                    }
-                    input.write_line(line)
-                });
-                // 頼んだ側が時間切れで去っていても、それでよい。
-                let _ = job.done.send(written);
             }
         });
         Self {
@@ -81,6 +74,29 @@ impl InputThread {
         if lines.is_empty() {
             return Ok(());
         }
+        let stuck = Arc::clone(&self.unknown);
+        self.submit(limit, move |input| {
+            lines.iter().try_for_each(|line| {
+                // 前の行で時間切れになっていれば、遅れて空いても続きは書かない。
+                if stuck.load(Ordering::SeqCst) {
+                    return Err(AgentError::InputStuck);
+                }
+                input.write_line(line)
+            })
+        })?
+    }
+
+    /// `work` を書き込みのスレッドで行い、結果を受け取る。`work` の間に、ほかの書き込みは入らない。`limit` を
+    /// 過ぎたら待つのをやめる：始まっていなければ行わず（[`AgentError::InputStuck`]）、始まっていれば届いたか
+    /// 分からない（[`AgentError::DeliveryUnknown`]）。
+    pub(crate) fn submit<T: Send + 'static>(
+        &self,
+        limit: Duration,
+        work: impl FnOnce(&mut dyn CliInput) -> T + Send + 'static,
+    ) -> Result<T, AgentError> {
+        if self.unknown() {
+            return Err(AgentError::InputStuck);
+        }
         let deadline = Instant::now() + limit;
         let jobs = self.jobs().clone();
         let Some(jobs) = jobs else {
@@ -89,9 +105,11 @@ impl InputThread {
         let progress = Arc::new(AtomicU8::new(WAITING));
         let (done, result) = mpsc::sync_channel(1);
         let mut job = Job {
-            lines,
             progress: Arc::clone(&progress),
-            done,
+            run: Box::new(move |input| {
+                // 頼んだ側が時間切れで去っていても、それでよい。
+                let _ = done.send(work(input));
+            }),
         };
         while let Err(refused) = jobs.try_send(job) {
             match refused {
@@ -107,7 +125,7 @@ impl InputThread {
             }
         }
         match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(written) => written,
+            Ok(done) => Ok(done),
             Err(_) => {
                 let untouched = progress
                     .compare_exchange(WAITING, GIVEN_UP, Ordering::SeqCst, Ordering::SeqCst)

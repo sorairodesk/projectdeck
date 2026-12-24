@@ -24,10 +24,12 @@
 //! - [`ProcessPool`]：同時に動かすプロセスの数を抑え、無操作のプロセスを止める [`AgentRuntime`]。
 
 mod account;
+mod approval;
 mod autonomy;
 mod base;
 mod check;
 mod cli_version;
+mod codex;
 mod dot;
 mod draft;
 mod exec_cgroup;
@@ -57,10 +59,12 @@ mod trace;
 mod weekly_pick;
 
 pub use account::*;
+pub use approval::*;
 pub use autonomy::{KEEP_CWD_ENV, Verdict, WorkAutonomy, autonomy_guide};
 pub use base::*;
 pub use check::*;
 pub use cli_version::{CliVersion, Probe as CliVersionProbe};
+pub use codex::*;
 pub use dot::*;
 pub use draft::*;
 pub use exec_cgroup::{

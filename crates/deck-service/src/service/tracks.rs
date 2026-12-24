@@ -23,6 +23,9 @@ pub(super) use done::finish_tracks;
 pub(in crate::service) use done::{kept_open, mark_manual_move};
 pub(super) use progress::ProgressMemory;
 pub(in crate::service) use progress::column_name;
+pub(in crate::service) use progress::{
+    AUTHOR as MILESTONE_AUTHOR, THREAD_PREFIX as MILESTONE_THREAD_PREFIX,
+};
 
 /// `sort_key` で、更新の新しい順に並べるために時刻を引く値。12桁の秒に収まる最大値。
 const SORT_TIME_MAX: i64 = 999_999_999_999;
