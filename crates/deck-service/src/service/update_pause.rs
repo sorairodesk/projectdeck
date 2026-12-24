@@ -53,9 +53,20 @@ pub(super) struct UpdatePause {
     wants_room: bool,
     /// 枠がなくて渡せないものが、続けて残っている始まり。
     no_room_since: Option<Timestamp>,
-    /// 枠切れで止まったまま続けないと決めた会話と、そのときの最後の発言の番号（#1698）。止める時に、続きを頼まない
+    /// 枠切れで止まったまま続けないと決めた会話（#1698）。止める時に、続きを頼まない
     /// ものとして残すためのもので、閉じれば裏の作業もなくなるので、メモリだけに持つ。
-    declined: HashMap<SessionId, u32>,
+    declined: HashMap<SessionId, Declined>,
+    /// 止まる前にためた発言を、起動のあとに渡せるのに渡せていない会話と、その始まり。
+    unsent: HashMap<SessionId, Timestamp>,
+}
+
+/// 枠切れで止まったまま続けないと決めたこと。
+#[derive(Debug, Clone, Copy)]
+struct Declined {
+    /// 決めたときの、最後の発言の番号。
+    seq: u32,
+    /// 利用者が自分でやめたか、続けないことを bot に知らせてある。
+    known: bool,
 }
 
 impl UpdatePause {
@@ -283,13 +294,22 @@ impl Service {
     }
 
     /// 枠切れで止まったまま続けないと決めた会話に、更新のあとの続きも頼まない（#1698）。失った裏の作業の知らせは、
-    /// 次の発言に添えるために残す。これから更新するときのために、だれかが進めるまで覚えておく。
-    pub(super) fn decline_continuation(&self, runtime: &dyn AgentRuntime, id: &SessionId) {
+    /// 次の発言に添えるために残す。これから更新するときのために、だれかが進めるまで覚えておく。`known` は、利用者が
+    /// 自分でやめたか、続けないことを bot に知らせるか。
+    pub(super) fn decline_continuation(
+        &self,
+        runtime: &dyn AgentRuntime,
+        id: &SessionId,
+        known: bool,
+    ) {
         self.drop_continuation(runtime, id);
         match self.last_seq(id) {
             Ok(seq) => {
                 let seq = seq.unwrap_or(0);
-                lock(&self.update_pause).declined.insert(id.clone(), seq);
+                let declined = Declined { seq, known };
+                lock(&self.update_pause)
+                    .declined
+                    .insert(id.clone(), declined);
             }
             Err(error) => eprintln!("deck-service: {id} の発言を読めない: {}", error.message),
         }
@@ -297,15 +317,39 @@ impl Service {
 
     /// 続けないと決めてから、だれも進めていない会話か。
     pub(super) fn is_declined(&self, id: &SessionId) -> bool {
-        let Some(seq) = lock(&self.update_pause).declined.get(id).copied() else {
-            return false;
-        };
+        self.declined(id).is_some()
+    }
+
+    /// 続けないと決めてから、だれも進めておらず、bot に知らせ直さなくてよい会話か。
+    pub(super) fn is_known_declined(&self, id: &SessionId) -> bool {
+        self.declined(id).is_some_and(|declined| declined.known)
+    }
+
+    fn declined(&self, id: &SessionId) -> Option<Declined> {
+        let declined = lock(&self.update_pause).declined.get(id).copied()?;
         // 読めなければ、決めたとおり頼まない。
-        let moved = self.moved_on_after(id, seq).unwrap_or(false);
+        let moved = self.moved_on_after(id, declined.seq).unwrap_or(false);
         if moved {
             lock(&self.update_pause).declined.remove(id);
+            return None;
         }
-        !moved
+        Some(declined)
+    }
+
+    /// 止まる前にためた発言が残っていて、これから渡るか。止めた bot や保護が解けるのを待つ間は、いつまでも待つ。渡せる
+    /// はずなのに [`GIVE_UP_SECS`] 秒渡らなければ（会話を起こし直せないなど）、もう待たない。
+    pub(super) fn kept_message_waits(&self, id: &SessionId) -> bool {
+        let deliverable = self.has_deliverable(&QueueTarget::Session(id.clone()));
+        if !matches!(deliverable, Ok(true)) {
+            lock(&self.update_pause).unsent.remove(id);
+            return self.limit_move_unsent(id);
+        }
+        let now = self.clock.now();
+        let since = *lock(&self.update_pause)
+            .unsent
+            .entry(id.clone())
+            .or_insert(now);
+        since.secs_until(now) < GIVE_UP_SECS
     }
 
     /// 枠切れの側に任せた会話が、枠切れの記録が外れたあとも頼まれないまま残っているか。CLI が自分で始めたターンで
@@ -465,6 +509,10 @@ impl Service {
             let noted = lock(&self.dot_workers).paused(id).is_some_and(noted);
             if kept && noted {
                 self.forget_paused(id);
+            }
+            // 枠切れの続きの文も、いっしょに移った。残すと、次の版が「途切れた」と知らせる（#1718）。
+            if kept && self.limit_asked(id) {
+                self.drop_limit_stop(id);
             }
         }
     }

@@ -5,7 +5,9 @@
 
 use std::path::Path;
 
-use deck_agent::{BackgroundTask, LoginState, PauseKind, PauseStop, PauseView, RateLimitKind};
+use deck_agent::{
+    BackgroundTask, LoginState, PauseKind, PauseStop, PauseView, RateLimitKind, WaitingMessages,
+};
 
 use crate::common::*;
 use crate::limit_move::{
@@ -13,11 +15,16 @@ use crate::limit_move::{
     stop_by_limit, told, track_id,
 };
 use crate::limit_resume::{
-    BACK, by_user, cancel, move_to, open, sent, show_pr, states, stop_again, switch,
+    BACK, by_user, cancel, lines, move_to, open, sent, show_pr, start_issue, states, stop_again,
+    stop_in, switch, two_issues,
 };
 
 /// Deck が送る文の全部にある言葉。
 const DECK: &str = "Deck";
+/// 更新で閉じたことを bot に知らせる文だけにある言葉。
+const CLOSED: &str = "プロセスを閉じました";
+/// 続きが途切れたかもしれないことを知らせる文だけにある言葉。
+const CUT: &str = "返事の前にサービスが止まりました";
 
 fn command() -> BackgroundTask {
     BackgroundTask {
@@ -389,7 +396,7 @@ async fn the_continuation_waits_until_the_stops_are_reported() {
     assert_eq!(sent(&h, &id), 0);
     rounds(&h);
     assert_eq!((sent(&h, &id), sent_to(&h, &id, "コマンド `b1`")), (1, 1));
-    assert_eq!(told(&h, "プロセスを閉じました"), 0);
+    assert_eq!(told(&h, CLOSED), 0);
 }
 
 /// 続けないと決めた会話は、次のアカウントの枠が空いても、そちらで続けない。
@@ -446,4 +453,202 @@ async fn work_whose_earlier_step_was_merged_goes_on_after_an_update() {
     h.advance(600);
     assert_eq!((sent_to(&h, &id, DECK), sent(&h, &id)), (1, 1));
     assert_eq!(sent_to(&h, &id, "コマンド `b1`"), 1);
+}
+
+/// 裏の作業のない、枠切れで止まった作業でも同じ。起動の裏方では、発言の取り出しが定期整理より先に回る。
+#[tokio::test]
+async fn the_bot_is_not_told_that_a_continued_conversation_was_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = {
+        let h = open(dir.path(), None);
+        let id = bot_work(&h).await;
+        stop_again(&h, &id, "t1");
+        look(&h);
+        h.service.shutdown();
+        id
+    };
+    let h = open(dir.path(), None);
+    h.clock
+        .0
+        .fetch_add(BACK + 600, std::sync::atomic::Ordering::SeqCst);
+    h.service.pump_runtime();
+    rounds(&h);
+    assert_eq!(sent(&h, &id), 1);
+    assert_eq!(told(&h, CLOSED), 0);
+}
+
+/// 更新の準備の間にためた発言が渡る会話を、「閉じた。続きは始まらない」と bot に知らせない。渡るのが知らせの回より
+/// 先でも後でも同じ。
+#[tokio::test]
+async fn the_bot_is_not_told_that_a_conversation_with_a_kept_message_was_closed() {
+    for first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let id = {
+            let h = open(dir.path(), None);
+            let id = bot_work(&h).await;
+            h.emit(vec![finished(&id, "t1", false)]);
+            h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+            h.service.start_drain(600, true).unwrap();
+            assert!(say_to(&h, &id, "表も直して", "m1").await.queued);
+            h.service.shutdown();
+            id
+        };
+        let h = open(dir.path(), None);
+        if first {
+            h.service.pump_runtime();
+            assert_eq!(sent_to(&h, &id, "表も直して"), 1);
+        }
+        h.service.tick_coordinators();
+        rounds(&h);
+        assert_eq!(sent_to(&h, &id, "表も直して"), 1, "{first}");
+        assert_eq!(told(&h, CLOSED), 0, "{first}");
+    }
+}
+
+/// 続きの文が起動の枠を待つうちに切り替わっても、次の版が1回だけ渡し、「途切れた」とは知らせない。
+#[tokio::test]
+async fn a_continuation_waiting_for_a_process_is_handed_by_the_next_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = {
+        let h = open(dir.path(), None);
+        let id = stop_in(&h).await;
+        h.runtime.0.lock().unwrap().queued_sends = true;
+        h.advance(BACK);
+        assert_eq!(sent(&h, &id), 1);
+        let (_, text) = h.sent().pop().unwrap();
+        h.runtime.0.lock().unwrap().fake.waiting = vec![WaitingMessages {
+            session: id.clone(),
+            messages: vec![(text, Vec::new())],
+        }];
+        h.service.shutdown();
+        id
+    };
+    let h = open(dir.path(), None);
+    h.advance(600);
+    h.advance(600);
+    assert_eq!(sent(&h, &id), 1);
+    assert!(states(&h).await.is_empty());
+    assert_eq!(lines(&h, CUT).await, 0);
+}
+
+/// 続きを頼んだあと、この記録を知らない前の版に戻している間に進んだ会話を、進め直した版が「続いていないことがある」と
+/// 知らせない。進んでいなければ、今までどおり知らせる。
+#[tokio::test]
+async fn an_answer_in_an_older_version_is_seen() {
+    for answered in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("limit-stops.json");
+        let h = open(dir.path(), None);
+        let id = stop_in(&h).await;
+        h.advance(BACK);
+        assert_eq!(sent(&h, &id), 1);
+        // 止めずに落ちた形。前の版は、この記録を読まず、消さない。
+        let file = std::fs::read(&kept).unwrap();
+        drop(h);
+        std::fs::remove_file(&kept).unwrap();
+        {
+            let h = open(dir.path(), None);
+            if answered {
+                let reply = said(&id, 800, MessageRole::Assistant, "続きを終えました");
+                h.emit(vec![reply, finished(&id, "t9", false)]);
+            }
+            h.service.shutdown();
+        }
+        std::fs::write(&kept, &file).unwrap();
+        let h = open(dir.path(), None);
+        h.advance(600);
+        h.advance(600);
+        assert_eq!(sent(&h, &id), 0);
+        assert!(states(&h).await.is_empty());
+        assert_eq!(lines(&h, CUT).await, usize::from(!answered));
+    }
+}
+
+/// 続けないと決めた会話のことは、更新しても、あとの枠切れでも、bot に知らせ直さない。
+#[tokio::test]
+async fn the_bot_is_not_told_again_about_a_declined_conversation() {
+    for case in ["この会話は続けない", "全体を切", "24時間より先"] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = open(dir.path(), None);
+        let id = limited(&h).await;
+        decline(&h, &id, case).await;
+        if case == "全体を切" {
+            h.advance(BACK);
+        } else {
+            stop_again(&h, &id, "own");
+        }
+        rounds(&h);
+        // 続けないことをもう知らせたものは、そのあとの失敗も、今までどおり知らせる。
+        let failed = usize::from(case == "24時間より先");
+        assert_eq!(told(&h, "失敗しました"), failed, "{case}");
+        let h = update(dir.path(), h);
+        assert_eq!(told(&h, CLOSED), 0, "{case}");
+        assert_eq!(sent_to(&h, &id, DECK), 0, "{case}");
+    }
+}
+
+/// 同じ Track の別の作業が始まって待つのをやめた会話は、bot が「続く」と聞いたままなので、更新で閉じたら知らせる。
+#[tokio::test]
+async fn the_bot_is_told_about_work_dropped_without_a_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = open(dir.path(), None);
+    let id = limited(&h).await;
+    let track = two_issues(&h).await;
+    start_issue(&mcp_router(h.service.clone()), &track, 3, "opus").await;
+    rounds(&h);
+    assert!(states(&h).await.is_empty());
+    let h = update(dir.path(), h);
+    let about = |h: &Harness| {
+        let sent = h.sent().into_iter();
+        sent.filter(|(_, text)| text.contains(CLOSED) && text.contains(&id.0))
+            .count()
+    };
+    assert_eq!(about(&h), 1);
+    assert_eq!(sent_to(&h, &id, DECK), 0);
+}
+
+/// 続けないと知らせてあれば、そのあと同じ作業を新しい会話で始めても、前の会話のことは知らせ直さない。
+#[tokio::test]
+async fn work_told_to_be_left_is_not_told_again_after_a_new_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = open(dir.path(), None);
+    let id = limited(&h).await;
+    decline(&h, &id, "24時間より先").await;
+    by_user(&h, 1).await;
+    rounds(&h);
+    assert!(states(&h).await.is_empty());
+    let h = update(dir.path(), h);
+    let sent = h.sent().into_iter();
+    let again = sent.filter(|(_, text)| text.contains(CLOSED) && text.contains(&id.0));
+    assert_eq!(again.count(), 0);
+}
+
+/// 渡せないまま残る発言のある会話は、いつまでも「渡る」とはみなさず、閉じたことを bot に1回だけ知らせる。
+#[tokio::test]
+async fn the_bot_is_told_when_the_kept_message_cannot_be_handed() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = {
+        let h = open(dir.path(), None);
+        let id = bot_work(&h).await;
+        h.emit(vec![finished(&id, "t1", false)]);
+        h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+        h.service.start_drain(600, true).unwrap();
+        assert!(say_to(&h, &id, "表も直して", "m1").await.queued);
+        h.service.shutdown();
+        id
+    };
+    let h = open(dir.path(), None);
+    let sessions = h.state().await.sessions;
+    let mut gone = sessions.into_iter().find(|s| s.id == id).unwrap();
+    gone.cwd = Some("/nonexistent/deck-1718".into());
+    h.runtime.push(DeckEvent::SessionUpdated(gone));
+    h.service.pump_runtime();
+    rounds(&h);
+    assert_eq!(sent_to(&h, &id, "表も直して"), 0);
+    assert_eq!(told(&h, CLOSED), 0);
+    for _ in 0..3 {
+        h.advance(600);
+        rounds(&h);
+    }
+    assert_eq!(told(&h, CLOSED), 1);
 }
