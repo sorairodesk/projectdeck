@@ -78,6 +78,10 @@
   .up-with-panel .shell-main { margin-right: var(--width-list); }
   .up-with-panel .shell-main main { margin-right: 0; }
 }
+/* 道具を寄せない幅では、道具と下のタブが欄のボタンに重なるので、欄を出している間は隠す（#1462） */
+@media (max-width: 959px) {
+  .up-with-panel :is(.top, .tab-bar) { display: none; }
+}
 .up-picking, .up-picking * { cursor: crosshair !important; }
 .up-host { display: contents; }
 .up-band[hidden], .up-panel[hidden], .up-panel [hidden] { display: none !important; }

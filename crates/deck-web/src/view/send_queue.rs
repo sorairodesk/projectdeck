@@ -20,6 +20,9 @@ use crate::view::load::paced;
 use crate::view::small::{For, Show, change_fn, click_fn, effect, follow, memo, spawn_local};
 use crate::view::time::local_time;
 
+/// 相手が終わってから、サービスが順番待ちを消し終えるのを待つ間（ミリ秒）。
+const LEFT_MS: i32 = 3_000;
+
 /// 順番待ちの持ち主。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueueOwner {
@@ -54,6 +57,9 @@ pub fn QueuedMessages(
     let editing = RwSignal::new(None::<(QueuedMessageId, String)>);
     // 古い応答で新しい一覧を上書きしないようにする。
     let fetches = StoredValue::new(Fetches::default());
+    // 一覧が空の間に、文が渡されたかもしれない出来事があった。最初の応答を待つ間のものは、応答の中身より新しい。
+    let passed = StoredValue::new(false);
+    let ask_again = StoredValue::new(None::<Callback<()>>);
     let refetch = move || {
         // 取り消しや書き直しの応答が、画面を移ったあとに返ることがある。そのときは何もしない。
         let Some(owner) = owner.try_get_untracked() else {
@@ -66,6 +72,7 @@ pub fn QueuedMessages(
         let Some(ticket) = fetches.try_update_value(Fetches::ask) else {
             return;
         };
+        passed.try_set_value(false);
         spawn_local(async move {
             let result = fetch(&owner).await;
             if fetches.try_update_value(|f| f.accept(ticket)) != Some(true) {
@@ -73,6 +80,8 @@ pub fn QueuedMessages(
             }
             match result {
                 Ok(list) => {
+                    let late =
+                        !list.messages.is_empty() && passed.try_get_value().unwrap_or_default();
                     let editing = editing
                         .try_with_untracked(|e| e.as_ref().map(|(id, _)| id.clone()))
                         .flatten();
@@ -80,12 +89,24 @@ pub fn QueuedMessages(
                         *shown = keep_editing(shown, list.messages, editing.as_ref());
                     });
                     unread.try_set(None);
+                    if late && let Some(again) = ask_again.try_get_value().flatten() {
+                        again.try_run(());
+                    }
                 }
                 Err(failure) => {
                     unread.try_set(Some(format!("順番待ちを取れません：{failure}")));
                 }
             }
         });
+    };
+    ask_again.set_value(Some(Callback::new(move |()| refetch())));
+    // 順番待ちが渡されたかもしれないとき。
+    let maybe_passed = move || {
+        if items.with_untracked(Vec::is_empty) {
+            passed.set_value(true);
+        } else {
+            refetch();
+        }
     };
     effect(move |previous: Option<Option<QueueOwner>>| {
         let now = owner.get();
@@ -107,16 +128,23 @@ pub fn QueuedMessages(
     let advanced = paced(shared, move || follow(rev));
     effect(move |seen: Option<()>| {
         advanced.track();
-        if seen.is_some() && !stuck.get_untracked() && !items.with_untracked(Vec::is_empty) {
-            refetch();
+        if seen.is_some() && !stuck.get_untracked() {
+            maybe_passed();
         }
     });
 
-    // 受け取れなくなったときに、サービスが順番待ちを消していることがある。
+    // 受け取れなくなったときに、サービスが順番待ちを消していることがある。「終わった」が先に届き、消すのはその
+    // あとなので、少しおいてもう一度取り直す。
     effect(move |was: Option<bool>| {
         let now = stuck.get();
         if now && was == Some(false) {
             refetch();
+            spawn_local(async move {
+                client::sleep(LEFT_MS).await;
+                if items.try_with_untracked(Vec::is_empty) == Some(false) {
+                    refetch();
+                }
+            });
         }
         now
     });
@@ -130,8 +158,8 @@ pub fn QueuedMessages(
     });
     effect(move |seen: Option<()>| {
         follow(last_seq);
-        if seen.is_some() && !items.with_untracked(Vec::is_empty) {
-            refetch();
+        if seen.is_some() {
+            maybe_passed();
         }
     });
 
