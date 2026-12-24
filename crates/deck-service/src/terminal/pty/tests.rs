@@ -384,6 +384,20 @@ async fn the_last_line_arrives_even_when_the_screen_answers_late() {
     assert!(seen.ends_with(b"last\r\n"), "{} バイト", seen.len());
 }
 
+/// シェルのあとに残った仕事が書き続けても、返事をしない画面へ流し込まない。
+#[tokio::test]
+async fn a_job_that_writes_on_after_exit_does_not_flood_the_screen() {
+    let shell = Shell::open();
+    shell.read_until("ready> ").await;
+    let (_, mut view) = shell.terminal.attach(None, 0);
+    shell.send("yes & exit\n").await;
+    let mut got = 0;
+    while let Next::Output { bytes, .. } = tokio::time::timeout(LONG, view.next()).await.unwrap() {
+        got += bytes.len() as u64;
+    }
+    assert!(got <= MAX_LAG + LAST_LAG + CHUNK as u64, "{got}");
+}
+
 /// 行の編集を自分でしないものでも、Backspace は1文字を消す。
 #[tokio::test]
 async fn backspace_erases_a_whole_character() {

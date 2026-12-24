@@ -34,6 +34,8 @@ use super::ring::{CAPACITY, Replay, Ring};
 const CHUNK: usize = 16 * 1024;
 /// 送ったが、画面がまだ受け取ったと言っていない量の上限。超えたら読むのを止める。
 pub const MAX_LAG: u64 = 512 * 1024;
+/// シェルが終わったあと、[`MAX_LAG`] に足して読んでよい量。カーネルが持っている残りを読み切るための分。
+const LAST_LAG: u64 = 64 * 1024;
 /// HUP を送ってから KILL を送るまで。
 pub const GRACE: Duration = Duration::from_secs(5);
 /// KILL を送ってから、残っていてもあきらめるまで。
@@ -142,13 +144,14 @@ struct State {
 impl State {
     /// もう1回読んでよいか。渡していない分は [`Ring`] に、渡した分は [`MAX_LAG`] に収める。
     ///
-    /// シェルが終わったあとは、返事を待たない。残りはカーネルが持っている少しだけで、待っている間に
-    /// 閉じると、いちばん見たい終わりの行が消えるため。
+    /// シェルが終わったあとは、返事が遅れていても [`LAST_LAG`] だけ先へ読む。待っている間に閉じると、
+    /// いちばん見たい終わりの行が消えるため。画面が受け取り自体を止めていて、渡していない分が溜まり
+    /// きっているときは、終わりが欠けることがある。
     fn has_room(&self) -> bool {
+        let max_lag = MAX_LAG + if self.finishing { LAST_LAG } else { 0 };
         self.viewer.is_none_or(|viewer| {
             let end = self.ring.end();
-            end - viewer.sent <= (CAPACITY - CHUNK) as u64
-                && (self.finishing || end - viewer.acked < MAX_LAG)
+            end - viewer.sent <= (CAPACITY - CHUNK) as u64 && end - viewer.acked < max_lag
         })
     }
 }
@@ -226,7 +229,7 @@ impl Terminal {
             writer: terminal.writer.clone(),
             control: terminal.control.clone(),
         };
-        tokio::spawn(run(running, unfinished));
+        tokio::spawn(run(unfinished, running));
         Ok(terminal)
     }
 
@@ -445,7 +448,9 @@ impl Drop for Unfinished {
 }
 
 /// 終わるか、閉じるよう言われるまで読み、片付ける。
-async fn run(mut running: Running, _unfinished: Unfinished) {
+///
+/// 途中で消えたときは後ろの引数から捨てられるので、シェルを止めてから、待っているものを放す。
+async fn run(_unfinished: Unfinished, mut running: Running) {
     let mut buffer = vec![0; CHUNK];
     let mut room = running.state.subscribe();
     let mut closing = running.closing.subscribe();
@@ -513,7 +518,8 @@ async fn read_when_room(
 /// 端末を閉じ、シェルとその仲間を片付ける。シェルの終了コードを返す（`reaped` は、もう受け取った）。
 ///
 /// 1. 擬似端末のこちらの側を全部閉じる。カーネルがシェルと前面のコマンドに HUP を送る。打つ途中のものが
-///    口を持ったままでも、2 から先は進める（手放したときに閉じる）。
+///    口を持ったままでも、2 から先は進める。片付けの間に手放せばそこで閉じ、それより後なら
+///    [`Terminal`] を捨てたときに閉じる。
 /// 2. 同じセッション番号のものを `/proc` で集めて、HUP を送る。`&` の仕事は別のまとまりになるので、
 ///    1 だけでは届かないことがある。止めてあるもの（Ctrl+Z）にも届くように、CONT も送る。
 /// 3. [`GRACE`] 待って残ったもの（`nohup` など）に、KILL を送る。
