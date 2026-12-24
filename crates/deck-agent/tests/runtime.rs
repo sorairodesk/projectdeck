@@ -657,6 +657,7 @@ fn pool_at_the_limit_stops_the_longest_idle_process() {
     assert_eq!(pool.parked_sessions(), std::slice::from_ref(&first));
 
     // 止めたセッションへの送信は、残りの待機しているプロセスを止めて起こす。
+    clock.fetch_add(5, Ordering::SeqCst);
     assert!(!pool.send(&first, "続き").unwrap().queued);
     assert_eq!(pool.parked_sessions(), [second]);
     assert_eq!(pool.live_sessions().len(), 2);
@@ -705,10 +706,11 @@ fn pool_keeps_a_permission_wait_and_queues_until_a_slot_opens() {
         },
     )
     .unwrap();
-    // first が待機になった回の drain で second も起きるので、second の出来事を直接待つ。
     let process = launcher.process(0);
     process.print(json!({ "type": "result", "subtype": "success", "is_error": false }));
     process.print(json!({ "type": "system", "subtype": "session_state_changed", "state": "idle" }));
+    events_until(&mut pool, state_of(&first, SessionState::Idle));
+    clock.fetch_add(5, Ordering::SeqCst);
     events_until(&mut pool, state_of(&second, SessionState::Working));
     assert_eq!(pool.parked_sessions(), [first]);
     let process = launcher.process(1);
@@ -761,6 +763,7 @@ fn pool_never_stops_a_process_with_background_work() {
         json!([{ "task_id": "m1", "task_type": "monitor", "description": "watch", "ambient": true }]),
     );
     wait_background(&pool, &first, false);
+    clock.fetch_add(5, Ordering::SeqCst);
     pool.drain_events();
     assert_eq!(pool.parked_sessions(), [first]);
     assert_eq!(launcher.process(1).spec.session_id, Some(second.id));
@@ -820,6 +823,128 @@ fn pool_stops_leftover_background_work_only_after_others_waited() {
     assert!(pool.can_run_now(&second));
     assert!(events.iter().any(|event| matches!(event,
         DeckEvent::SessionUpdated(s) if s.id == first && s.state == SessionState::Interrupted)));
+}
+
+/// 裏の作業を残したまま、最初のターンを終えた会話。
+fn leftover(pool: &mut Pool, launcher: &Launcher, index: usize) -> SessionId {
+    let id = pool.start(chat("開発サーバー")).unwrap().id;
+    let process = launcher.process(index);
+    background(
+        &process,
+        json!([{ "task_id": "b1", "task_type": "local_bash", "description": "dev server" }]),
+    );
+    finish_turn(pool, &id, &process);
+    wait_background(pool, &id, true);
+    id
+}
+
+/// 手が空いて5秒たたない会話は、枠を空けるためには止めない。待つ発言は、5秒たった回で届く（#877）。
+#[test]
+fn a_chat_that_just_went_idle_is_not_stopped_for_room() {
+    let launcher = Launcher::default();
+    let (mut pool, clock) = pool(&launcher, Some(1), None);
+    let parked = pool.start(chat("a")).unwrap().id;
+    finish_turn(&mut pool, &parked, &launcher.process(0));
+    clock.fetch_add(60, Ordering::SeqCst);
+    assert!(pool.park(&parked));
+    let idle = pool.start(chat("b")).unwrap().id;
+    finish_turn(&mut pool, &idle, &launcher.process(1));
+
+    clock.fetch_add(1, Ordering::SeqCst);
+    assert!(!pool.can_run_now(&parked), "少し待てば空く");
+    assert!(pool.send(&parked, "続き").unwrap().queued);
+    clock.fetch_add(3, Ordering::SeqCst);
+    pool.drain_events();
+    assert_eq!(launcher.processes.lock().unwrap().len(), 2);
+    assert!(pool.parked_sessions().is_empty());
+
+    clock.fetch_add(1, Ordering::SeqCst);
+    pool.drain_events();
+    assert_eq!(pool.parked_sessions(), [idle]);
+    assert_eq!(written(&launcher.process(2)), ["続き"]);
+    clock.fetch_add(5, Ordering::SeqCst);
+    assert!(
+        !pool.can_run_now(&SessionId("other".into())),
+        "ターンの途中"
+    );
+    finish_turn(&mut pool, &parked, &launcher.process(2));
+    clock.fetch_add(5, Ordering::SeqCst);
+    assert!(pool.can_run_now(&SessionId("other".into())));
+}
+
+/// 少し待てば枠が空くなら、順番待ちが5分を超えていても、別の会話に残った裏の作業は止めない（#877）。
+#[test]
+fn leftover_work_is_not_lost_when_a_slot_opens_in_seconds() {
+    let launcher = Launcher::default();
+    let (mut pool, clock) = pool(&launcher, Some(2), None);
+    let server = leftover(&mut pool, &launcher, 0);
+    clock.fetch_add(3600, Ordering::SeqCst);
+    let busy = pool.start(chat("b")).unwrap().id;
+    pool.start(chat("待つ")).unwrap();
+    clock.fetch_add(299, Ordering::SeqCst);
+    finish_turn(&mut pool, &busy, &launcher.process(1));
+    clock.fetch_add(1, Ordering::SeqCst);
+    pool.drain_events();
+    assert!(pool.parked_sessions().is_empty());
+    clock.fetch_add(4, Ordering::SeqCst);
+    pool.drain_events();
+    assert_eq!(pool.parked_sessions(), [busy]);
+    assert!(pool.live_sessions().contains(&server));
+    assert_eq!(written(&launcher.process(2)), ["待つ"]);
+}
+
+/// 送るもののない順番待ちは、別の会話の裏の作業を止めない。後ろで待つ発言は妨げない（#877）。
+#[test]
+fn a_silent_wait_neither_stops_leftover_work_nor_blocks_the_next() {
+    let launcher = Launcher::default();
+    let (mut pool, clock) = pool(&launcher, Some(2), None);
+    let older = leftover(&mut pool, &launcher, 0);
+    clock.fetch_add(10, Ordering::SeqCst);
+    let newer = leftover(&mut pool, &launcher, 1);
+    clock.fetch_add(3600, Ordering::SeqCst);
+    // 待っていた発言を取り消した会話。
+    let silent = pool.start(chat("取り消す")).unwrap().id;
+    pool.interrupt(&silent).unwrap();
+    let next = pool.start(chat("待つ")).unwrap().id;
+    clock.fetch_add(300, Ordering::SeqCst);
+    pool.drain_events();
+    assert_eq!(pool.parked_sessions(), std::slice::from_ref(&older));
+    let process = launcher.process(2);
+    assert_eq!(process.spec.session_id, Some(next.clone()));
+    assert_eq!(written(&process), ["待つ"]);
+    let mut live = pool.live_sessions();
+    let mut expected = vec![newer, silent, next];
+    live.sort_by(|a, b| a.0.cmp(&b.0));
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(live, expected);
+}
+
+/// 送るもののない順番待ちだけなら、いつまで待っても何も止めない。続きの頼みが枠を空けるのは妨げない（#877）。
+#[test]
+fn only_silent_waits_stop_nothing_and_do_not_hold_back_a_continuation() {
+    let launcher = Launcher::default();
+    let (mut pool, clock) = pool(&launcher, Some(1), None);
+    let server = leftover(&mut pool, &launcher, 0);
+    clock.fetch_add(3600, Ordering::SeqCst);
+    let mut empty = chat("");
+    empty.prompt = None;
+    let silent = pool.start(empty).unwrap().id;
+    clock.fetch_add(3600, Ordering::SeqCst);
+    pool.drain_events();
+    pool.drain_events();
+    assert!(pool.parked_sessions().is_empty());
+    assert_eq!(launcher.processes.lock().unwrap().len(), 1);
+
+    let waiting = pool.start(chat("待つ")).unwrap().id;
+    assert!(!pool.stop_leftover(), "空いた枠は、待っている発言が取る");
+    pool.close(&waiting).unwrap();
+    assert!(pool.stop_leftover());
+    pool.drain_events();
+    assert_eq!(pool.parked_sessions(), [server]);
+    // 先に並んだ会話が起きるが、送るものがないので、すぐに枠を譲れる。
+    assert_eq!(launcher.process(1).spec.session_id, Some(silent));
+    clock.fetch_add(5, Ordering::SeqCst);
+    assert!(pool.can_run_now(&SessionId("other".into())));
 }
 
 /// bot の停止は、ターンが終わって1分たてば、裏の作業が残っていても終える。待つと停止済みに進めないため（#773）。
@@ -883,7 +1008,7 @@ fn pool_park_keeps_a_message_sent_between_result_and_idle() {
 #[test]
 fn pool_closes_queued_and_parked_sessions_without_launching() {
     let launcher = Launcher::default();
-    let (mut pool, _clock) = pool(&launcher, Some(1), None);
+    let (mut pool, clock) = pool(&launcher, Some(1), None);
     let first = pool.start(chat("a")).unwrap().id;
     let queued = pool.start(chat("b")).unwrap().id;
     pool.close(&queued).unwrap();
@@ -895,6 +1020,7 @@ fn pool_closes_queued_and_parked_sessions_without_launching() {
     finish_turn(&mut pool, &first, &launcher.process(0));
     assert_eq!(launcher.processes.lock().unwrap().len(), 1);
 
+    clock.fetch_add(5, Ordering::SeqCst);
     let second = pool.start(chat("c")).unwrap().id;
     assert_eq!(pool.parked_sessions(), std::slice::from_ref(&first));
     pool.close(&first).unwrap();
@@ -910,7 +1036,7 @@ fn pool_closes_queued_and_parked_sessions_without_launching() {
 #[test]
 fn pool_keeps_images_of_a_queued_message() {
     let launcher = Launcher::default();
-    let (mut pool, _clock) = pool(&launcher, Some(1), None);
+    let (mut pool, clock) = pool(&launcher, Some(1), None);
     let first = pool.start(chat("a")).unwrap().id;
     let second = pool.start(chat("待つ")).unwrap().id;
     let images = [ImageInput {
@@ -924,6 +1050,8 @@ fn pool_keeps_images_of_a_queued_message() {
     let process = launcher.process(0);
     process.print(json!({ "type": "result", "subtype": "success", "is_error": false }));
     process.print(json!({ "type": "system", "subtype": "session_state_changed", "state": "idle" }));
+    events_until(&mut pool, state_of(&first, SessionState::Idle));
+    clock.fetch_add(5, Ordering::SeqCst);
     events_until(&mut pool, state_of(&second, SessionState::Working));
     assert_eq!(pool.parked_sessions(), [first]);
 
@@ -1560,12 +1688,13 @@ mod stop_registration_first {
     fn a_closed_fence_neither_makes_room_nor_runs_the_queue() {
         let launcher = Launcher::default();
         let port = StopPort::new(1);
-        let (mut pool, _clock) = fenced_pool(&launcher, &port, Some(1), None);
+        let (mut pool, clock) = fenced_pool(&launcher, &port, Some(1), None);
         let idle = pool.start(chat("手動")).unwrap().id;
         let second = pool.start(chat("二つ目")).unwrap().id;
         let third = pool.start(chat("三つ目")).unwrap().id;
         port.set_fence(true);
         finish_turn(&mut pool, &idle, &launcher.process(0));
+        clock.fetch_add(5, Ordering::SeqCst);
         let events = pool.drain_events();
         assert!(
             !events.iter().any(state_is(SessionState::Failed)),
@@ -1604,6 +1733,7 @@ mod stop_registration_first {
         let other = pool.start(chat("別の会話")).unwrap().id;
         port.set_fence(true);
         finish_turn(&mut pool, &other, &launcher.process(1));
+        clock.fetch_add(5, Ordering::SeqCst);
         assert_eq!(pool.send(&id, "続き"), Err(AgentError::Fenced));
         assert_eq!(pool.parked_sessions(), std::slice::from_ref(&id));
         assert_eq!(pool.live_sessions(), std::slice::from_ref(&other));
@@ -1653,17 +1783,18 @@ fn aborted() -> Value {
     json!({ "type": "result", "subtype": "error_during_execution", "is_error": true })
 }
 
-/// 枠を待つ会話があると、一時停止した会話は、出来事を取り出す1回の中で閉じられる。それでも知らせは残る。
+/// 枠を待つ会話があると、一時停止した会話は、手が空いて5秒で、出来事を取り出す中で閉じられる。それでも知らせは残る。
 #[test]
 fn a_pause_is_told_even_if_the_process_makes_room_at_once() {
     let launcher = Launcher::default();
-    let (mut pool, _) = pool(&launcher, Some(1), None);
+    let (mut pool, clock) = pool(&launcher, Some(1), None);
     let first = pool.start(chat("a")).unwrap().id;
     let second = pool.start(chat("b")).unwrap().id;
     let process = launcher.process(0);
     to_the_boundary(&mut pool, &first, &process);
     process.print(aborted());
     wait_until("枠を譲らない", || {
+        clock.fetch_add(5, Ordering::SeqCst);
         pool.drain_events();
         launcher.processes.lock().unwrap().len() == 2
     });

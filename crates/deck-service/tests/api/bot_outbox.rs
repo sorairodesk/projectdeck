@@ -707,6 +707,7 @@ async fn a_queued_bot_run_starts_with_its_first_message_once_after_the_resume() 
     assert_eq!(status.phase, BotPhase::Paused, "{:?}", status.unresolved);
     // 枠が空いても起きない。
     h.owned_state(&first, SessionState::Idle, SessionRole::Work);
+    h.clock.0.fetch_add(5, Ordering::SeqCst);
     h.service.pump_runtime();
     h.service.pump_runtime();
     assert_eq!(h.launched().len(), 1);
@@ -718,6 +719,43 @@ async fn a_queued_bot_run_starts_with_its_first_message_once_after_the_resume() 
     assert_eq!(h.launched().len(), 2);
     let sent = h.sent_to(&queued);
     assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
+/// 枠が数秒で空くときも、bot の発言は `ProcessPool` の順番待ちに入れず、`bot_outbox` で待つ（#877）。
+#[tokio::test]
+async fn a_bot_message_stays_in_the_outbox_until_the_idle_chat_has_settled() {
+    let h = one_slot();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Auto, "auto").await;
+    let app = mcp_router(h.service.clone());
+    let id = by_hand(&h, work_ref(1), "first").await;
+    turn(&h, &id);
+    h.clock.0.fetch_add(60, Ordering::SeqCst);
+    // 枠を譲らせて、`id` を止めておく。
+    let other = by_hand(&h, work_ref(2), "second").await;
+    turn(&h, &other);
+
+    h.clock.0.fetch_add(1, Ordering::SeqCst);
+    assert!(bot_says(&app, &id, "b1").await);
+    h.service.pump_runtime();
+    assert_eq!(h.session_queue(&id).await.len(), 1);
+    let session = |state: StateSnapshot| state.sessions.into_iter().find(|s| s.id == id);
+    let state = session(h.state().await).unwrap().state;
+    assert_eq!(
+        state,
+        SessionState::Idle,
+        "`ProcessPool` の順番待ちに入った"
+    );
+    assert_eq!(h.launched().len(), 2);
+
+    h.clock.0.fetch_add(4, Ordering::SeqCst);
+    h.service.tick_coordinators();
+    h.service.pump_runtime();
+    assert_eq!(h.sent_to(&id), ["b1"]);
+    assert!(h.session_queue(&id).await.is_empty());
 }
 
 /// 起動した直後の利用者の相談は、止められた知らせに妨げられない（dot 宛ての待ちは、渡せるものだけを数える）。
