@@ -1,6 +1,8 @@
 //! 引き戻しのあとに残っていた、まれな重なりの試験（#901）：待たせた PR が衝突の直ったときに入る、閉じて
 //! 開き直した PR、利用者が外した PR、書いている途中の Draft、断られた回数。
 
+use deck_sources::fake::FakeWriteFailure;
+
 use super::super::review::DRAFT_QUIET_SECS;
 use super::reread::{declined_without_results, writer};
 use super::withdraw::{
@@ -174,6 +176,54 @@ fn a_pr_the_user_queued_goes_on_after_its_conflict_although_it_waits() {
     fix_the_conflict(&h, BranchState::Blocked);
     tick_with_workflow(&h);
     assert_eq!(live(&h), (true, true));
+}
+
+/// 自動マージを外した結果が分からなかった PR でも、待っているあいだに衝突を知らせる。
+#[test]
+fn a_waiting_pr_is_still_told_about_its_conflict() {
+    let h = harness_with(|c| {
+        c.auto_enqueue = true;
+        c.agent_review = true;
+        c.catch_up = true;
+    });
+    h.open_pr(1);
+    h.reviewer.reject(1, "直す");
+    h.tick();
+    wait_for_another(&h, false);
+    let off = FakeWriteFailure {
+        write: "auto-merge #1 off".into(),
+        error: SourceError::Failed("時間切れ".into()),
+        applied: true,
+    };
+    h.github.repo.lock().unwrap().fail_writes.push(off);
+    set_pr(&h, 1, |pr| {
+        pr.auto_merge = true;
+        pr.branch_state = BranchState::Conflicted;
+    });
+    for _ in 0..12 {
+        h.tick();
+    }
+    assert!(has(&h, "merge:conflict") && !live(&h).1);
+    assert_eq!(h.service.merge_conflict_notices().len(), 1);
+}
+
+/// `merge:held` を外せずに残っているあいだに利用者がカードから外したら、その印は外さない。
+#[test]
+fn removing_from_the_card_keeps_a_held_label_that_was_left_halfway() {
+    let h = conflicted_before_the_queue();
+    h.enqueue(1);
+    h.github.repo.lock().unwrap().fail_label = Some("merge:held".into());
+    fix_the_conflict(&h, BranchState::Mergeable);
+    h.tick();
+    h.github.repo.lock().unwrap().fail_label = None;
+    set_pr(&h, 1, |pr| pr.labels.push("merge:held".into()));
+    remove(&h);
+    for _ in 0..4 {
+        h.wait(120);
+        tick_with_workflow(&h);
+        assert_eq!(live(&h), STOPPED);
+        assert!(has(&h, "merge:held"));
+    }
 }
 
 /// PR 1 を閉じて、`auto-merge.yml` が開き直しで有効にするところまで進める。

@@ -209,9 +209,6 @@ impl Service {
             if unfinished.contains(&pr.number) {
                 continue;
             }
-            if super::withdraw::not_yet(&state, config, pr, open) {
-                continue;
-            }
             let id = (key.clone(), pr.number);
             {
                 let memory = lock(&queue.conflicts);
@@ -225,7 +222,8 @@ impl Service {
                     continue;
                 }
             }
-            if let Err(error) = self.restore_one(queue, config, pr, &id, now) {
+            let not_yet = super::withdraw::not_yet(&state, config, pr, open);
+            if let Err(error) = self.restore_one(queue, config, pr, &id, not_yet, now) {
                 eprintln!(
                     "deck-service: 衝突の解けた {}#{} の自動マージを戻せない: {error}",
                     key, pr.number
@@ -236,13 +234,14 @@ impl Service {
     }
 
     /// 1つの PR を [`Self::restore_resolved`] のとおりに進める。今の head が、この回に読んだ一覧の head と
-    /// 違えば、何もしない（次の回に、その head で決める）。
+    /// 違えば、何もしない（次の回に、その head で決める）。`not_yet` なら、まだ衝突しているかだけを見る。
     fn restore_one(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
         pr: &QueuePr,
         id: &(String, u32),
+        not_yet: bool,
         now: Timestamp,
     ) -> Result<(), SourceError> {
         let branch = queue.github.branch(&config.repo, pr.number)?;
@@ -254,6 +253,12 @@ impl Service {
             .get(id)
             .filter(|(head, _)| head == &branch.head_sha)
             .map(|(_, retry)| *retry);
+        let conflicted = matches!(branch.state, BranchState::Conflicted | BranchState::Unknown);
+        if not_yet && !conflicted {
+            let again = (branch.head_sha, Retry::read(before, now));
+            lock(&queue.conflicts).checked.insert(id.clone(), again);
+            return Ok(());
+        }
         match branch.state {
             BranchState::Conflicted | BranchState::Unknown if pr.auto_merge => {}
             // 外れていたか、衝突が解けて外す理由がなくなった。

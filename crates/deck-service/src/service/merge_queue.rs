@@ -524,6 +524,8 @@ impl Service {
                 .github
                 .pr(&config.repo, entry.pr.number().0)
                 .map_err(upstream)?;
+            // 衝突の解けた PR に付け外ししている途中の印でも、ここからは止めるための印になる。
+            self.keep_held(queue, config, pr.number);
             withdraw::stop_for_user(queue, config, &pr).map_err(upstream)?;
             entry.state = MergeQueueState::Removed;
             entry.updating_from = None;
