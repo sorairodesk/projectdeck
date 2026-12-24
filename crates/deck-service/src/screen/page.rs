@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -52,7 +52,7 @@ const ACT_MAX: Duration = Duration::from_secs(4);
 pub enum Width {
     /// 1280×800、マウス。
     Pc,
-    /// 390×844、指。
+    /// 390×844。アプリからは指の画面に見えるが、押すのはマウス（[`Page::act`]）。
     Phone,
 }
 
@@ -118,7 +118,7 @@ const ASKED_MAX: usize = 200;
 const WAITING_MAX: usize = 1_000;
 
 pub struct Page {
-    browser: Browser,
+    browser: Arc<Browser>,
     session: String,
     port: u16,
     width: Width,
@@ -126,11 +126,25 @@ pub struct Page {
     mark: String,
     /// 今の操作を打ち切る時刻。
     until: Instant,
+    /// 呼んだ側が待てる時刻（[`Page::finish_by`]）。
+    limit: Option<Instant>,
     heard: Arc<Mutex<Heard>>,
     /// 部品（`backendDOMNodeId`）の番号。同じ部品は、見直しても同じ番号。
     numbers: HashMap<i64, usize>,
     /// 最後に見た画面の行。
     last: Vec<Line>,
+}
+
+/// ブラウザを、使っている途中でもすぐ止める。使っている側の呼び出しは、わけを返して終わる。
+#[derive(Clone)]
+pub struct Stopper(Weak<Browser>);
+
+impl Stopper {
+    pub fn stop(&self) {
+        if let Some(browser) = self.0.upgrade() {
+            browser.kill();
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -276,9 +290,12 @@ fn console_text(args: &[Value]) -> String {
     let args: Vec<String> = args
         .iter()
         .take(20)
-        .map(|arg| {
+        .enumerate()
+        .map(|(at, arg)| {
             let text = match &arg["value"] {
-                Value::String(text) => text.replace("%c", ""),
+                // 書式として読まれるのは、1つめだけ。
+                Value::String(text) if at == 0 => text.replace("%c", ""),
+                Value::String(text) => text.clone(),
                 Value::Null => arg["description"].as_str().unwrap_or("null").to_owned(),
                 other => other.to_string(),
             };
@@ -302,12 +319,12 @@ impl Page {
         let mark = crate::new_trace_secret().map_err(|error| format!("乱数を作れない: {error}"))?;
         let mark = mark.iter().take(8).map(|b| format!("{b:02x}")).collect();
         let hearing = Arc::clone(&heard);
-        let browser = Browser::launch(
+        let browser = Arc::new(Browser::launch(
             chrome,
             dirs,
             proxy,
             Box::new(move |event| lock(&hearing).hear(event)),
-        )?;
+        )?);
         let made = browser.call(None, "Target.createTarget", json!({"url": "about:blank"}))?;
         let target = made["targetId"].as_str().unwrap_or("").to_owned();
         lock(&heard).target.clone_from(&target);
@@ -323,6 +340,7 @@ impl Page {
             width: Width::Pc,
             mark,
             until: Instant::now() + WHOLE_WAIT,
+            limit: None,
             heard,
             numbers: HashMap::new(),
             last: Vec::new(),
@@ -355,9 +373,20 @@ impl Page {
         Ok(page)
     }
 
+    /// 次からの操作を、`limit` までに終わらせる。
+    pub fn finish_by(&mut self, limit: Instant) {
+        self.limit = Some(limit);
+    }
+
+    /// 今から `wait` たった時刻。呼んだ側が待てる時刻は超えない。
+    fn within(&self, wait: Duration) -> Instant {
+        let until = Instant::now() + wait;
+        self.limit.map_or(until, |limit| until.min(limit))
+    }
+
     /// 1回の操作を始める。
     fn begin(&mut self) {
-        self.until = Instant::now() + WHOLE_WAIT;
+        self.until = self.within(WHOLE_WAIT);
         lock(&self.heard).active = Instant::now();
     }
 
@@ -369,10 +398,7 @@ impl Page {
             .call_within(Some(&self.session), method, params, wait)?;
         answer.ok_or_else(|| {
             if wait < CALL_WAIT {
-                return format!(
-                    "ページが重く、{} 秒で終わらないので途中でやめた",
-                    WHOLE_WAIT.as_secs()
-                );
+                return "ページが重く、決めた時間で終わらないので途中でやめた".into();
             }
             self.browser.kill();
             format!(
@@ -380,6 +406,11 @@ impl Page {
                 CALL_WAIT.as_secs()
             )
         })
+    }
+
+    /// ほかのスレッドから、すぐ止めるための取っ手。
+    pub fn stopper(&self) -> Stopper {
+        Stopper(Arc::downgrade(&self.browser))
     }
 
     /// まだ使えるか（止めた・落ちたなら `false`）。
@@ -429,24 +460,33 @@ impl Page {
         self.call("Page.navigate", json!({"url": "about:blank"}))?;
         lock(&self.heard).waiting.clear();
         let url = format!("http://localhost:{}{path}", self.port);
+        let first = self
+            .within(FIRST_WAIT)
+            .saturating_duration_since(Instant::now());
         let answer = self.browser.call_within(
             Some(&self.session),
             "Page.navigate",
             json!({"url": url}),
-            FIRST_WAIT,
+            first,
         )?;
         self.begin();
         let Some(answer) = answer else {
-            self.call("Page.stopLoading", json!({}))?;
+            // 呼んだ側が待てる時刻を過ぎていても、読み込みは止める。
+            self.browser.call_within(
+                Some(&self.session),
+                "Page.stopLoading",
+                json!({}),
+                Duration::from_secs(1),
+            )?;
             return Err(format!(
                 "アプリのサーバーが、{} 秒たってもまだ返事をしていない（組み立て中かもしれない）。少し待って開き直す",
-                FIRST_WAIT.as_secs()
+                first.as_secs()
             ));
         };
         if let Some(error) = answer["errorText"].as_str().filter(|e| !e.is_empty()) {
             return Err(format!("開けない: {error}"));
         }
-        let until = Instant::now() + OPEN_MAX;
+        let until = self.until.min(Instant::now() + OPEN_MAX);
         let mut waiting;
         loop {
             waiting = self.settle(OPEN_QUIET, until);
@@ -480,7 +520,7 @@ impl Page {
             Act::Scroll { at, down } => self.scroll(at.as_deref(), *down)?,
         }
         let waiting = self.settle(ACT_QUIET, Instant::now() + ACT_MAX);
-        let now = self.lines()?;
+        let now = self.lines().map_err(unsure)?;
         // 同じ文の行が増えたことも分かるように、数で比べる。
         let mut before: HashMap<&str, usize> = HashMap::new();
         for line in &self.last {
@@ -495,7 +535,7 @@ impl Page {
         }
         let gone: usize = before.values().sum();
         self.last = now;
-        let place = self.place()?;
+        let place = self.place().map_err(unsure)?;
         let head = format!(
             "{place}\n{}増えた行 {}、消えた行 {gone}、新しいエラー {}",
             still(waiting),
@@ -752,24 +792,17 @@ impl Page {
             Some("option") => {
                 format!("{at} は <select> の項目。do=select で、項目の文を渡して選ぶ")
             }
+            Some("inner") => format!(
+                "{at} は大きさがなく、<label> の見えている所は別のリンクやボタンなので、押せる所がない"
+            ),
             _ => format!("{at} は画面に見えていない"),
         })
     }
 
     fn click(&self, at: &str) -> Result<(), String> {
         let (x, y) = self.spot(at, self.node(at)?, false)?;
-        if self.width == Width::Phone {
-            let points = json!([{"x": x, "y": y}]);
-            self.call(
-                "Input.dispatchTouchEvent",
-                json!({"type": "touchStart", "touchPoints": points}),
-            )?;
-            self.call(
-                "Input.dispatchTouchEvent",
-                json!({"type": "touchEnd", "touchPoints": []}),
-            )?;
-            return Ok(());
-        }
+        // スマホの幅でも、マウスとして押す。指で押すと、Chrome が近くのボタンやリンクへ寄せ、確かめた所と違う
+        // ものが押される。
         for (kind, button) in [
             ("mouseMoved", "none"),
             ("mousePressed", "left"),
@@ -778,7 +811,8 @@ impl Page {
             self.call(
                 "Input.dispatchMouseEvent",
                 json!({"type": kind, "x": x, "y": y, "button": button, "clickCount": 1}),
-            )?;
+            )
+            .map_err(unsure)?;
         }
         Ok(())
     }
@@ -790,7 +824,11 @@ impl Page {
         let node = self.node(at)?;
         // 窓の下の欄などには焦点が当たらず、打った文が別の欄に入る。
         self.spot(at, node, false)?;
-        match self.on(node, FILL, &[json!(text)])?.as_str() {
+        match self
+            .on(node, FILL, &[json!(text)])
+            .map_err(unsure)?
+            .as_str()
+        {
             // 日付・色など、打って入れられないものは、もう入れてある。
             Some("set") => Ok(()),
             Some("type") if text.is_empty() => {
@@ -798,13 +836,15 @@ impl Page {
                     self.call(
                         "Input.dispatchKeyEvent",
                         json!({"type": kind, "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}),
-                    )?;
+                    )
+                    .map_err(unsure)?;
                 }
                 Ok(())
             }
             Some("type") => self
                 .call("Input.insertText", json!({"text": text}))
-                .map(drop),
+                .map(drop)
+                .map_err(unsure),
             Some("locked") => Err(format!("{at} には今は入れられない（disabled か読むだけ）")),
             Some("away") => Err(format!("{at} に焦点を当てられないので、入れなかった")),
             Some("refused") => Err(format!("{at} は、その形の値を受け付けない")),
@@ -815,7 +855,7 @@ impl Page {
     fn select(&self, at: &str, text: &str) -> Result<(), String> {
         let node = self.node(at)?;
         self.spot(at, node, true)?;
-        let answer = self.on(node, SELECT, &[json!(text)])?;
+        let answer = self.on(node, SELECT, &[json!(text)]).map_err(unsure)?;
         if answer == true {
             return Ok(());
         }
@@ -851,7 +891,8 @@ impl Page {
             self.call(
                 "Input.dispatchKeyEvent",
                 json!({"type": kind, "key": key, "code": key, "windowsVirtualKeyCode": code, "text": text}),
-            )?;
+            )
+            .map_err(unsure)?;
         }
         Ok(())
     }
@@ -880,6 +921,11 @@ impl Page {
             Err(format!("これより{end}へは送れない"))
         }
     }
+}
+
+/// 押したかどうかが分からない失敗。もう一度押すと、二重に送ることがある。
+fn unsure(error: String) -> String {
+    format!("操作は届いたかもしれない。やり直す前に screen_look で見る（{error}）")
 }
 
 /// 返事を待っている通信があるときに添える行。
@@ -918,24 +964,51 @@ const HIT: &str = r"function (choosing) {
   };
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   let win = el.ownerDocument.defaultView;
-  let spot = null;
-  const labels = [...(el.labels || [])];
-  // 大きさのない入力（見た目を <label> で作る切り替えなど）は、その <label> を押す。
-  for (const r of [el, ...labels].flatMap((n) => [...n.getClientRects()])) {
+  const doc = el.ownerDocument;
+  const middle = (r, part) => {
     const left = Math.max(r.left, 0), right = Math.min(r.right, win.innerWidth);
     const top = Math.max(r.top, 0), bottom = Math.min(r.bottom, win.innerHeight);
-    if (right - left >= 1 && bottom - top >= 1) {
-      spot = { x: (left + right) / 2, y: (top + bottom) / 2 };
-      break;
+    if (right - left < 1 || bottom - top < 1) return null;
+    return { x: left + (right - left) * part, y: (top + bottom) / 2 };
+  };
+  const labels = [...(el.labels || [])];
+  let spot = [...el.getClientRects()].map((r) => middle(r, 0.5)).find((p) => p);
+  if (spot) {
+    const hit = topAt(doc, spot.x, spot.y);
+    const whole = hit === doc.documentElement || hit === doc.body;
+    if (!hit || !(up(hit, el) || labels.some((l) => up(hit, l)))) {
+      if (win.getComputedStyle(el).pointerEvents === 'none') return { why: 'dead' };
+      if (!hit || whole || !up(el, hit)) return { why: 'covered' };
     }
-  }
-  if (!spot) return { why: 'hidden' };
-  const doc = el.ownerDocument;
-  const hit = topAt(doc, spot.x, spot.y);
-  const whole = hit === doc.documentElement || hit === doc.body;
-  if (!hit || !(up(hit, el) || labels.some((l) => up(hit, l)))) {
-    if (win.getComputedStyle(el).pointerEvents === 'none') return { why: 'dead' };
-    if (!hit || whole || !up(el, hit)) return { why: 'covered' };
+  } else {
+    // 大きさのない入力（見た目を <label> で作る切り替えなど）は、その <label> を押す。中のリンクやボタンは避ける。
+    const other = 'a[href], button, input, select, textarea, summary, [role=button], [role=link]';
+    let why = 'hidden';
+    const points = [];
+    for (const label of labels) {
+      for (const r of label.getClientRects()) points.push([label, middle(r, 0.5)]);
+      // リンクの横の短い文など、狭い所。
+      const texts = doc.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+      while (texts.nextNode()) {
+        const range = doc.createRange();
+        range.selectNodeContents(texts.currentNode);
+        for (const r of range.getClientRects()) points.push([label, middle(r, 0.5)]);
+      }
+      for (const r of label.getClientRects()) for (const part of [0.03, 0.97, 0.25, 0.75]) points.push([label, middle(r, part)]);
+    }
+    for (const [label, at] of points) {
+      if (spot || !at) continue;
+      const hit = topAt(doc, at.x, at.y);
+      if (!hit || !up(hit, label)) {
+        if (why === 'hidden') why = 'covered';
+        continue;
+      }
+      let n = hit;
+      while (n && n !== label && (n === el || !(n.matches && n.matches(other)))) n = n.assignedSlot || n.parentNode || n.host;
+      if (n === label) spot = at;
+      else why = 'inner';
+    }
+    if (!spot) return { why };
   }
   while (win !== win.top) {
     const frame = win.frameElement;
@@ -951,7 +1024,9 @@ const HIT: &str = r"function (choosing) {
     };
     if (topAt(frame.ownerDocument, spot.x, spot.y) !== frame) return { why: 'covered' };
   }
-  return spot;
+  // 押す位置は、いま見えている所の左上から数える。横にはみ出したページのスマホの幅では、窓の左上とずれる。
+  const seen = win.visualViewport;
+  return { x: spot.x - seen.offsetLeft, y: spot.y - seen.offsetTop };
 }";
 
 /// 欄に焦点を当て、入っている文を全部選ぶ（続けて打つと置き換わる）。打てない種類は、ここで値を入れる。

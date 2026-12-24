@@ -10,6 +10,7 @@ use deck_api::{
 use deck_store::BotTable;
 use serde_json::json;
 
+use super::close::Asked;
 use super::ledger::{
     APPROVAL_TTL_SECS, Approval, ApprovalStatus, AttemptState, IssuanceKind, IssuanceRow,
     IssuanceState, fingerprint,
@@ -205,6 +206,7 @@ impl Service {
             marker: None,
             issue: None,
             end: None,
+            seen: None,
             created_at: now,
             updated_at: now,
         };
@@ -496,7 +498,7 @@ impl Service {
             _ => read.clone(),
         };
         let reference = row.operation_id.clone();
-        let verdict = if row == read {
+        let verdict = if row.same_write(&read) {
             verdict
         } else if row.state.open() {
             Verdict::Waiting("照合の間に台帳の行が変わった（次に確かめ直す）".into())
@@ -758,8 +760,8 @@ impl Service {
         Ok(approval)
     }
 
-    /// `resolve_handoff`：承認なしなら読取りの再照合（永続除外の終了を含む）。承認つきなら、所有者の個別承認で
-    /// ラベル削除・run 取消を1件だけ行う。
+    /// `resolve_handoff`：承認なしなら読取りの再照合（永続除外の終了を含む）で、`confirm` を付けると、所有者が
+    /// 確かめたものとして閉じる（[`super::close`]）。承認つきなら、所有者の個別承認でラベル削除・run 取消を1件だけ行う。
     pub(super) fn bot_do_resolve_handoff(
         &self,
         actor: &BotActor,
@@ -774,39 +776,32 @@ impl Service {
         let parent: IssuanceRow = self
             .bot_doc(BotTable::Issuance, &operation)?
             .ok_or_else(|| api_error(ApiErrorKind::NotFound, "その台帳の項目はない"))?;
-        if parent.parent_operation_id.is_some() {
-            return Err(api_error(ApiErrorKind::Invalid, "元の操作の ID を指定する"));
+        if let Some(parent) = &parent.parent_operation_id {
+            return Err(api_error(
+                ApiErrorKind::Invalid,
+                format!("元の操作の ID（{parent}）を指定する"),
+            ));
         }
         let label = actor.label();
         let Some(approval_id) = command.approval_id.clone() else {
-            // 読取りの再照合だけ（承認は消費しない）。
-            let verdict = self.bot_reconcile_row(&parent);
-            let _serial = lock(&self.bot.lock);
-            let (mut state, revision) = self.bot_read().map_err(internal)?;
-            self.bot_expect_rev(command, revision)?;
-            let ctx = Ctx {
-                now: self.clock.now(),
-                revision,
+            // 承認は消費しない。
+            let asked = Asked {
                 actor: &label,
                 origin,
-            };
-            let stop = state.stop_generation.unwrap_or(state.generation);
-            let mut docs = Vec::new();
-            self.bot_apply_ledger(&mut state, &ctx, stop, parent, verdict, &mut docs);
-            let audits = vec![Audit(json!({
-                "event": "handoff_rechecked", "actor": label, "origin": origin, "revision": revision,
-                "detail": {"operation_id": operation},
-            }))];
-            return self.bot_finish(
-                revision,
-                &state,
-                audits,
-                docs,
                 command,
-                fingerprint_text,
-                (None, None),
-            );
+                fingerprint: fingerprint_text,
+            };
+            return match command.confirm {
+                true => self.bot_close_handoff(parent, &asked),
+                false => self.bot_look_handoff(parent, &asked),
+            };
         };
+        if command.confirm {
+            return Err(api_error(
+                ApiErrorKind::Invalid,
+                "回収（approval_id）と、確かめて閉じること（confirm）は、別々に送る",
+            ));
+        }
 
         // 承認つき：回収。ここでも取引の外で、attempt 限定の保証を先に確かめる（保証がなければ消費しない）。
         let approval: Approval = self
@@ -911,6 +906,7 @@ impl Service {
                 marker: None,
                 issue: None,
                 end: None,
+                seen: None,
                 created_at: now,
                 updated_at: now,
             };
@@ -983,7 +979,11 @@ impl Service {
         })
     }
 
-    fn bot_expect_rev(&self, command: &BotControlCommand, revision: i64) -> Result<(), ApiError> {
+    pub(super) fn bot_expect_rev(
+        &self,
+        command: &BotControlCommand,
+        revision: i64,
+    ) -> Result<(), ApiError> {
         if command.expected_revision != revision {
             return Err(conflict(
                 "bot_pause_fenced",
@@ -1046,7 +1046,14 @@ impl Service {
         verdict: Verdict,
         docs: &mut Vec<(BotTable, String, String)>,
     ) {
-        let mut row = row.clone();
+        // 照合の間に終わった（所有者が閉じた）行は、書き戻さない。
+        let Ok(Some(mut row)) = self.bot_doc::<IssuanceRow>(BotTable::Issuance, &row.operation_id)
+        else {
+            return;
+        };
+        if !row.state.open() {
+            return;
+        }
         match verdict {
             Verdict::Absent(evidence) | Verdict::Inert(evidence) => {
                 row.state = IssuanceState::RecoveredLabelAbsent;
@@ -1384,6 +1391,7 @@ mod mark_ready_tests {
             marker: None,
             issue: None,
             end: None,
+            seen: None,
             created_at: deck_api::Timestamp::from_unix_secs(0).unwrap(),
             updated_at: deck_api::Timestamp::from_unix_secs(0).unwrap(),
         }

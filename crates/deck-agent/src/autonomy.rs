@@ -30,7 +30,7 @@ use args::{Changed, Places, SECRET, secret_rules, touches_secret};
 use shell::{Link, Redirect, Simple};
 
 /// 企画ごとの決まり。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct WorkAutonomy {
     /// Draft PR を出してよい merge 先（マージキューの設定の `base`）。`None` なら PR はいつも聞く。
     pub pr_base: Option<String>,
@@ -40,6 +40,24 @@ pub struct WorkAutonomy {
     read_dirs: Vec<PathBuf>,
     /// 子のエージェントの設定を置くフォルダ（作業フォルダのほか）。
     agent_dirs: Vec<PathBuf>,
+    /// Deck が起動ごとに渡した MCP の道具の名前（`mcp__<サーバー>__<道具>`。完全一致だけ）。
+    deck_tools: Vec<String>,
+}
+
+/// 起動の記録（[`crate::stamp`]）がこの文をハッシュに入れる。前からある記録と同じになるよう、道具を渡して
+/// いないときは欄を出さない。
+impl std::fmt::Debug for WorkAutonomy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("WorkAutonomy");
+        out.field("pr_base", &self.pr_base)
+            .field("commands", &self.commands)
+            .field("read_dirs", &self.read_dirs)
+            .field("agent_dirs", &self.agent_dirs);
+        if !self.deck_tools.is_empty() {
+            out.field("deck_tools", &self.deck_tools);
+        }
+        out.finish()
+    }
 }
 
 /// 1つの操作の扱い。並びは軽い順。
@@ -155,6 +173,12 @@ impl WorkAutonomy {
     pub fn with_read_dirs(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
         self.read_dirs
             .extend(dirs.into_iter().filter_map(|dir| dir.canonicalize().ok()));
+        self
+    }
+
+    /// Deck が渡した MCP の道具を足す。同じ名前のときだけ、聞かずに使わせる。
+    pub fn with_deck_tools(mut self, tools: impl IntoIterator<Item = String>) -> Self {
+        self.deck_tools.extend(tools);
         self
     }
 
@@ -289,6 +313,7 @@ impl WorkAutonomy {
             "Glob" if text("path").is_some_and(|path| touches_secret(tree, path)) => {
                 Verdict::ask(SECRET)
             }
+            _ if self.deck_tools.iter().any(|name| name == tool) => Verdict::Read,
             _ => match classify_tool(tool, input, None, worktree) {
                 RiskTier::Read => Verdict::Read,
                 RiskTier::ReversibleWrite => Verdict::Write,

@@ -825,5 +825,13 @@ async fn a_label_whose_result_is_unknown_holds_the_pause() {
             false => BotPhase::Pausing,
         };
         assert_eq!(h.service.bot_drive().unwrap(), expected);
+        if refused {
+            continue;
+        }
+        // 利用者が今のラベルを見て、確かめて閉じれば停止済みになる。
+        h.clock.0.fetch_add(300, Ordering::SeqCst);
+        let shown = crate::bot_tools::closed_by_owner(&h);
+        assert!(shown.contains("のラベル：なし"), "{shown}");
+        assert_eq!(h.service.bot_drive().unwrap(), BotPhase::Paused);
     }
 }

@@ -40,6 +40,8 @@
 //!
 //! 窓口は Deck を直接は書き換えない。
 //!
+//! 作業のセッションには、作っているアプリの画面を開く道具だけの入口を別に持つ（`mcp/screen.rs`、#1225）。
+//!
 //! どちらの入口も、`tools/call` の前に道具ごとの範囲（`mcp-scopes.json`、[`scopes`]）を確かめ、範囲の外は
 //! 実行せずに判断待ちへ回す。
 //!
@@ -49,6 +51,7 @@
 use std::sync::Arc;
 
 pub(crate) mod scopes;
+mod screen;
 
 use axum::Router;
 use axum::body::Body;
@@ -99,6 +102,10 @@ pub fn mcp_router(service: Arc<Service>) -> Router {
     Router::new()
         .route("/mcp/{coordinator}", post(handle_dot))
         .route(DUET_MCP_PATH, post(handle_duet))
+        .route(
+            &format!("{}/{{token}}", crate::service::SCREEN_MCP_PATH),
+            post(screen::handle),
+        )
         .layer(axum::extract::DefaultBodyLimit::max(MCP_BODY_MAX))
         .with_state(service)
 }
@@ -156,6 +163,21 @@ async fn respond(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    reply(headers, body, move |request, bearer| {
+        Ok(answer(&service, &caller, request, bearer))
+    })
+    .await
+}
+
+/// 要求を確かめて読み、`answer` の結果を JSON-RPC の形で返す。`answer` は、要求と `Authorization: Bearer` の
+/// トークンを受ける。`Err` は、中身を返さずにその状態で断る。
+async fn reply(
+    headers: HeaderMap,
+    body: Body,
+    answer: impl FnOnce(&Value, Option<&str>) -> Result<Result<Value, (i64, String)>, StatusCode>
+    + Send
+    + 'static,
+) -> Response {
     // ブラウザのページからの要求は受けない（DNS rebinding を含む）。`claude` は `Origin` を送らない。
     let local = headers
         .get(header::HOST)
@@ -183,12 +205,14 @@ async fn respond(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .map(str::to_owned);
-    let answer =
-        spawn_blocking(move || answer(&service, &caller, &request, bearer.as_deref())).await;
+    let answer = spawn_blocking(move || answer(&request, bearer.as_deref())).await;
     let mut reply = json!({ "jsonrpc": "2.0", "id": id });
     match answer {
-        Ok(Ok(result)) => reply["result"] = result,
-        Ok(Err((code, message))) => reply["error"] = json!({ "code": code, "message": message }),
+        Ok(Err(status)) => return status.into_response(),
+        Ok(Ok(Ok(result))) => reply["result"] = result,
+        Ok(Ok(Err((code, message)))) => {
+            reply["error"] = json!({ "code": code, "message": message });
+        }
         Err(error) => reply["error"] = json!({ "code": -32603, "message": error.to_string() }),
     }
     axum::Json(reply).into_response()
