@@ -16,6 +16,7 @@
 //! Ready にしたり題を直したりしたときも、merge されない。入れ直すときは、キューのラベルを付けてから
 //! [`HELD_LABEL`] を外す（[`Service::release_returned`]）。外したことで `auto-merge.yml` が有効にする。
 //! 初めて入れる Draft も、[`HELD_LABEL`] を付けてから Ready にし、件を記録したあとで外す。
+//! Ready で開いた PR も、今の head がレビューを通るまで同じように止める（[`withheld`]）。
 //!
 //! 1 と 2 は、レビューを通して Deck が入れた件だけにする。利用者がカードから入れた件は、利用者の承認なので
 //! 決まりでは外さない。GitHub の操作に失敗したら、件を残して次の回にやり直す。
@@ -794,10 +795,11 @@ impl Service {
         config: &QueueRepo,
         open: &[QueuePr],
     ) -> Result<(), StoreError> {
-        if !config.agent_review || !open.iter().any(|pr| pr.auto_merge) {
+        if !config.agent_review {
             return Ok(());
         }
         let state = lock(&self.inner).store.state()?;
+        self.note_orphans(queue, config, &state, open);
         for pr in open
             .iter()
             .filter(|pr| pr.auto_merge && withheld(queue, &state, config, pr))

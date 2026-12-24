@@ -176,6 +176,8 @@ pub struct MergeQueue {
     /// 引き戻したあとキューに戻し、自動マージが有効になるのを待っている PR（リポジトリと番号）の、head と待つ
     /// 覚え（[`withdraw`]）。
     released: Mutex<HashMap<(String, u32), (String, withdraw::Retry)>>,
+    /// 止めているのに、Deck が読まない PR に変わったもの（[`stuck`]）。
+    orphans: Mutex<stuck::Orphans>,
     /// テストの案の判断待ちの覚え（[`test_ideas`]）。
     test_ideas: Mutex<test_ideas::Pending>,
     /// 2人目のレビュー担当（#685）。なければ1人目だけで読む。
@@ -206,6 +208,7 @@ impl MergeQueue {
             take_offs: Default::default(),
             permit: Default::default(),
             released: Default::default(),
+            orphans: Default::default(),
             test_ideas: Default::default(),
             second_review: None,
             open_lists: Default::default(),
@@ -1063,6 +1066,7 @@ mod review_findings;
 mod review_scores;
 pub(crate) use review_findings::{REVIEW_FINDINGS_FILE, ReviewFindings};
 mod rules;
+pub(super) mod stuck;
 mod take_off;
 mod test_ideas;
 mod test_map;

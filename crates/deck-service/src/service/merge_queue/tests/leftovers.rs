@@ -675,3 +675,100 @@ fn letting_a_held_pr_go_keeps_the_refusals() {
     assert!(!refused.may_ask(at(wait - 1)));
     assert!(refused.may_ask(at(wait)));
 }
+
+/// 開いている、独立レビューの止まりの判断待ちの文。
+fn stuck_notices(h: &Harness) -> Vec<String> {
+    h.wait(300);
+    h.service.watch_stalls().unwrap();
+    let state = h.service.inner.lock().unwrap().store.state().unwrap();
+    let open = state.open_attention.iter();
+    open.filter(|a| a.id.0.starts_with("stall:review:"))
+        .map(|a| a.ask.clone())
+        .collect()
+}
+
+/// レビューが読めないままの PR は、黙って止めず、利用者に知らせる。前の知らせが開いたままでも、増えたら出し直す。
+#[test]
+fn a_pr_whose_review_keeps_failing_is_told_to_the_user() {
+    let h = opened_with_auto_merge(Read::Failed);
+    tick_with_workflow(&h);
+    h.wait(1800);
+    tick_with_workflow(&h);
+    assert!(stuck_notices(&h).is_empty());
+    h.open_pr(2);
+    h.tick();
+    h.wait(1500);
+    h.tick();
+    let told = stuck_notices(&h);
+    assert_eq!(told.len(), 1);
+    assert!(
+        told[0].contains("project-deck#1（") && told[0].contains("時間切れ"),
+        "{told:?}"
+    );
+    assert!(!told[0].contains("project-deck#2（"), "{told:?}");
+    h.wait(1800);
+    h.tick();
+    let told = stuck_notices(&h);
+    assert_eq!(told.len(), 1);
+    for name in ["project-deck#1（", "project-deck#2（"] {
+        assert!(told[0].contains(name), "{told:?}");
+    }
+    // 読めれば入り、知らせも閉じる。
+    h.reviewer.fail(None);
+    h.wait(600);
+    settle(&h);
+    assert_eq!(live(&h), (true, true));
+    assert!(stuck_notices(&h).is_empty());
+}
+
+/// 止めたあとで Deck が読まない PR に変わっても、読んでいない head は入れず、利用者に知らせる。
+#[test]
+fn a_stopped_pr_deck_no_longer_reads_is_told_to_the_user() {
+    let h = opened_with_auto_merge(Read::Declined);
+    tick_with_workflow(&h);
+    h.external.lock().unwrap().insert(1);
+    set_pr(&h, 1, |pr| pr.auto_merge = true);
+    tick_with_workflow(&h);
+    assert_eq!(live(&h), STOPPED);
+    assert!(stuck_notices(&h).is_empty());
+    h.wait(3600);
+    tick_with_workflow(&h);
+    let told = stuck_notices(&h);
+    assert_eq!(told.len(), 1);
+    assert!(told[0].contains("読まない PR"), "{told:?}");
+    // 利用者がカードから入れれば解ける。
+    h.enqueue(1);
+    settle(&h);
+    assert!(live(&h).0 && !has(&h, "merge:held"));
+    assert!(stuck_notices(&h).is_empty());
+}
+
+/// Deck が読まない PR でも、待たせているあいだは、衝突が直っただけで自動マージを付け直さない。
+#[test]
+fn a_waiting_external_pr_is_not_restored_after_its_conflict() {
+    let h = harness_with(|c| {
+        c.auto_enqueue = true;
+        c.agent_review = true;
+        c.catch_up = true;
+    });
+    h.open_pr(1);
+    h.external.lock().unwrap().insert(1);
+    set_pr(&h, 1, |pr| {
+        pr.auto_merge = true;
+        pr.branch_state = BranchState::Conflicted;
+    });
+    h.tick();
+    assert!(has(&h, "merge:conflict") && !live(&h).1);
+    wait_for_another(&h, false);
+    fix_the_conflict(&h, BranchState::Blocked);
+    for waiting in [true, false] {
+        for _ in 0..3 {
+            h.wait(120);
+            tick_with_workflow(&h);
+        }
+        assert_eq!(live(&h), (false, !waiting));
+        if waiting {
+            stop_waiting(&h, false);
+        }
+    }
+}

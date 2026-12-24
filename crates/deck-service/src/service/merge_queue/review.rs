@@ -740,7 +740,7 @@ impl MergeQueue {
 }
 
 /// PR ごとに一番新しい件だけにする。
-fn latest_reviews(reviews: Vec<PrReview>) -> Vec<PrReview> {
+pub(super) fn latest_reviews(reviews: Vec<PrReview>) -> Vec<PrReview> {
     let mut latest: Vec<PrReview> = Vec::new();
     for review in reviews {
         match latest

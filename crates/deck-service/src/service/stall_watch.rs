@@ -54,13 +54,17 @@
 //! 5. **サブエージェントの詰まり**（#98）：作業中の作業セッションと dot の中で、終わっていないサブエージェントが
 //!    動かない、長すぎる、トークンを使いすぎている（`subagent_watch.rs`）。dot には知らせず、すぐ利用者に
 //!    知らせる（止めると作業が失われるので、止めるかは利用者が決める）。サブエージェントが終われば解ける。
+//! 6. **独立レビューの止まり**（#901）：今の head がレビューを通るまで、Deck は PR を merge させない。レビューが
+//!    1時間たっても終わらない（読めない、順番待ち）PR と、止めたあとで Deck が読まない PR に変わったもの
+//!    （`merge_queue/stuck.rs`）を、利用者に知らせる。同じ PR を 3 では数えない。知らせが開いたままでも、並べて
+//!    いない PR が増えたら、閉じて出し直す（気づかないまま止まるのを避けるため）。
 //!
 //! dot が止まっている（プロセスがない）ことは、別に見つけない。dot への知らせ（`queue_dot_result`）が
 //! 止まった dot を起こすため。
 //!
 //! # 知らせ方と上限
 //!
-//! - 利用者への知らせは、企画と種類（上の 1〜5）ごとに1つの判断待ち（`Blocked`、期限なし、`hold`）に
+//! - 利用者への知らせは、企画と種類（上の 1〜6）ごとに1つの判断待ち（`Blocked`、期限なし、`hold`）に
 //!   まとめる。同じ種類の判断待ちが開いている間は、新しく開かない。
 //! - 1つの止まりを利用者に知らせるのは1回まで。止まりが解けて（始まった、merge された、など）また
 //!   止まれば、また知らせる。
@@ -101,6 +105,7 @@ use serde::{Deserialize, Serialize};
 use super::attention_stale::{is_open, unneeded};
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
+use super::merge_queue::stuck::Stuck;
 use super::moved::MovedMemo;
 use super::todo_notice::BUSY_LIMIT;
 use super::{
@@ -148,15 +153,17 @@ pub(crate) enum StallKind {
     Pr,
     Left,
     Subagent,
+    Review,
 }
 
 impl StallKind {
-    const ALL: [StallKind; 5] = [
+    const ALL: [StallKind; 6] = [
         StallKind::Todo,
         StallKind::Session,
         StallKind::Pr,
         StallKind::Left,
         StallKind::Subagent,
+        StallKind::Review,
     ];
 
     fn name(self) -> &'static str {
@@ -166,6 +173,7 @@ impl StallKind {
             StallKind::Pr => "pr",
             StallKind::Left => "left",
             StallKind::Subagent => "subagent",
+            StallKind::Review => "review",
         }
     }
 
@@ -179,6 +187,9 @@ impl StallKind {
             StallKind::Left => "作業中の列にあるのに、作業が動いていない Track があります。",
             StallKind::Subagent => {
                 "セッションの中のサブエージェントが、止まっているか、長く動きすぎているか、トークンを使いすぎています。"
+            }
+            StallKind::Review => {
+                "独立レビューを通らないまま、Deck が止めている PR があります。レビュー担当（claude）のログインと利用の上限を確かめてください。レビューの前に入れるときは、カードからキューに入れます。"
             }
         }
     }
@@ -223,6 +234,8 @@ pub(crate) struct Inputs<'a> {
     /// 今の設定にある企画とリポジトリ。分からなければ `None`（保存の企画には、設定から外したものも残り、
     /// 設定を変えて起動した直後は、取得が終わるまで新しいものがない）。
     pub(crate) configured: Option<&'a [ProjectSummary]>,
+    /// 独立レビューの止まりとして知らせる PR か（`merge_queue/stuck.rs`。CI が通った PR の方では数えない）。
+    pub(crate) unread: &'a dyn Fn(&GitHubItem) -> bool,
 }
 
 /// 1回の見張りで決めたこと。
@@ -474,7 +487,7 @@ impl StallWatch {
                         }
                     }
                 }
-                StallKind::Subagent => {}
+                StallKind::Subagent | StallKind::Review => {}
             }
             if lost {
                 self.file.reported.extend(keys.iter().cloned());
@@ -720,7 +733,10 @@ impl StallWatch {
                 let first = *self.file.green.entry(green_key.clone()).or_insert(now);
                 seen.insert(green_key);
                 // 同じ PR を2つの Track がつないでいても、1回だけ並べる。
-                if first.secs_until(now) < limit || !listed.insert(item.clone()) {
+                if first.secs_until(now) < limit
+                    || (inputs.unread)(&item)
+                    || !listed.insert(item.clone())
+                {
                     continue;
                 }
                 let what = match pr.state {
@@ -948,26 +964,40 @@ fn pr_what(item: &GitHubItem, head: &str, track: &Track) -> String {
     format!("PR {name}（「{}」、head {short}）", track.title)
 }
 
-/// PR の止まりの行に添える、独立レビューの様子。レビューを通るまで merge されないので、読めないままの PR は
-/// ここで利用者に見える。読んでいない head では空。
+/// 独立レビューの止まり。head が変わっても、解けるまでは同じ止まりとして数える。
+fn review_stall(stuck: &Stuck, now: Timestamp) -> Stall {
+    let name = pr_name(&stuck.pr);
+    // 判断待ちの文は行で数えるので、1行にする。
+    let line = format!(
+        "PR {name}（「{}」）: {}分。{}",
+        stuck.title,
+        stuck.since.secs_until(now) / 60,
+        stuck.why
+    );
+    Stall {
+        key: format!("review:{name}"),
+        project: stuck.project.clone(),
+        kind: StallKind::Review,
+        line: line.split_whitespace().collect::<Vec<_>>().join(" "),
+        work: None,
+        session: None,
+    }
+}
+
+/// CI が通った PR の止まりの行に添える、独立レビューの様子（差し戻しか、見送りの理由）。
 fn review_what(state: &StoredState, item: &GitHubItem, head: &str) -> String {
-    let Some(review) = state.pr_reviews.iter().rev().find(|r| {
-        same_repo(r.pr.repo(), item.repo())
-            && r.pr.number() == item.number()
-            && r.head_sha == head
-            && r.state != PrReviewState::Closed
-    }) else {
+    let review = state.pr_reviews.iter().rev().find(|r| &r.pr == item);
+    let Some(review) = review.filter(|r| r.head_sha == head) else {
         return String::new();
     };
-    let why = match review.state {
-        PrReviewState::Reviewing => review.message.as_deref(),
-        PrReviewState::Held => review.judgment.as_deref(),
-        _ => None,
-    };
-    // 判断待ちの文は行で数えるので、1行にする。
-    let why = why.map(|why| why.split_whitespace().collect::<Vec<_>>().join(" "));
-    let why = why.map(|why| format!("：{why}")).unwrap_or_default();
-    format!("（{}{why}）", review.state_label())
+    match (review.state, review.judgment.as_deref()) {
+        (PrReviewState::Declined, _) => format!("（{}）", review.state_label()),
+        (PrReviewState::Held, Some(why)) => {
+            let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("（{}：{why}）", review.state_label())
+        }
+        _ => String::new(),
+    }
 }
 
 /// セッションの止まりを見る Track（しまっていない、Todo か作業中の列）。
@@ -1378,6 +1408,7 @@ impl Service {
             .collect();
         let cloud = |id: &TrackId| cloud.contains(id);
         let configured = self.configured_projects();
+        let stuck = self.stuck_reviews(&state, now);
         let inputs = Inputs {
             todo: &todo,
             noticed: &noticed,
@@ -1388,12 +1419,15 @@ impl Service {
             moved_at: &moved_at,
             cloud: &cloud,
             configured: configured.as_deref(),
+            unread: &|item| stuck.iter().any(|s| &s.pr == item),
         };
         let (mut plan, left) = {
             let mut watch = lock(&self.stall_watch);
             let plan = watch.plan(&state, now, &inputs);
             (plan, watch.left_behind(now))
         };
+        plan.stalls
+            .extend(stuck.iter().map(|s| review_stall(s, now)));
         self.add_subagent_stalls(&state, now, &mut plan);
         // 看板のカードが読む、取り残しの Track の一覧（見張りの覚えを直接読むとロックの順が逆になる）。
         *lock(&self.left_tracks) = left;
@@ -1661,8 +1695,15 @@ impl Service {
             let gone = !list
                 .iter()
                 .any(|s| own(&s.key) && file.reported.contains(&s.key));
-            if gone && *kind != StallKind::Subagent {
-                let reason = closed_reason(&open.ask, "並べた止まりが解けた", &uncounted);
+            // 止めた PR は知らせないと気づけないので、並べていない PR が増えたら、残っていても出し直す。
+            let more =
+                *kind == StallKind::Review && list.iter().any(|s| !file.reported.contains(&s.key));
+            if (gone || more) && *kind != StallKind::Subagent {
+                let solved = match gone {
+                    true => "並べた止まりが解けた",
+                    false => "止まりが増えたので、出し直した",
+                };
+                let reason = closed_reason(&open.ask, solved, &uncounted);
                 self.close_unneeded_stall(&open.id, &reason, now);
                 replaced.insert(&open.id);
             }
@@ -1919,6 +1960,7 @@ mod tests {
                     moved_at: &moved_at,
                     cloud: &cloud,
                     configured: None,
+                    unread: &|_| false,
                 },
             )
         }
@@ -2662,9 +2704,9 @@ mod tests {
         assert_eq!(watch.file.green.len(), 2);
     }
 
-    /// レビューを通るまで merge されないので、読めないままの PR は、その理由を添えて知らせる。
+    /// レビューを通るまで merge されないので、差し戻しか見送りなら、それを添えて知らせる。
     #[test]
-    fn a_green_pr_whose_review_keeps_failing_is_reported_with_the_reason() {
+    fn a_green_pr_stopped_by_its_review_is_reported_with_the_reason() {
         let mut state = StoredState {
             tracks: vec![track("open", Column::InProgress, 1)],
             works: vec![work(
@@ -2679,11 +2721,11 @@ mod tests {
                 url: "u".into(),
                 base: "develop".into(),
                 head_sha: "aaaaaaaa1".into(),
-                state: PrReviewState::Reviewing,
+                state: PrReviewState::Held,
                 review: None,
-                judgment: None,
+                judgment: Some("前の\nTrack を待つ".into()),
                 entry: None,
-                message: Some("レビューできなかったので、少しして読み直す（時間\n切れ）".into()),
+                message: None,
                 text_print: None,
                 started_at: at(0),
                 updated_at: at(0),
@@ -2697,13 +2739,10 @@ mod tests {
             let plan = world.plan(&mut watch, state, at(60 * 60));
             plan.stalls[0].line.clone()
         };
-        let told = line(&state);
-        assert!(
-            told.ends_with(
-                "merge されないまま（独立レビュー中：レビューできなかったので、少しして読み直す（時間 切れ））"
-            ),
-            "{told}"
-        );
+        let held = "merge されないまま（キュー入りを見送り中：前の Track を待つ）";
+        assert!(line(&state).ends_with(held), "{}", line(&state));
+        state.pr_reviews[0].state = PrReviewState::Declined;
+        assert!(line(&state).ends_with("merge されないまま（レビューで差し戻し）"));
         // 前の head の記録は添えない。
         state.pr_reviews[0].head_sha = "old".into();
         assert!(line(&state).ends_with("merge されないまま"));
