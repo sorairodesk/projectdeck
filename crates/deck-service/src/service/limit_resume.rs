@@ -321,6 +321,11 @@ fn adopted(tracks: &[&Track]) -> bool {
     !tracks.is_empty() && tracks.iter().all(|t| merge_queue::adopted_column(t.column))
 }
 
+/// [`adopted`]。次のアカウントで続けるか（`limit_move.rs`）も、同じ見方で決める（#1709）。
+pub(super) fn still_adopted(state: &StoredState, session: &SessionId) -> bool {
+    open_tracks(state, session).is_some_and(|tracks| adopted(&tracks))
+}
+
 /// 会話が進んだとみなす発言か。裏のサブエージェントの発言と、CLI が返事として出す枠切れの文は数えない。
 fn moves_on(message: &ConversationMessage) -> bool {
     message.parent_tool_use_id.is_none()

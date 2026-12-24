@@ -454,6 +454,13 @@ impl Service {
             }
         }
         let _release = Release(&self.delivering);
+        // 待つ間に採用を外した作業には、渡さない（#1709）。
+        if let Err(error) = self.drop_withdrawn_messages() {
+            eprintln!(
+                "deck-service: 採用を外した作業への発言を外せないので、今は渡さない: {error}"
+            );
+            return;
+        }
         // 版の切り替えで止めた作業の続きが先。ためた発言があれば、一緒に渡す（#1237）。
         self.continue_paused(runtime);
         if let Err(error) = self.drop_bot_messages_to_ended() {
