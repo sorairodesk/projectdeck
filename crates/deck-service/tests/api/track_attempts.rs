@@ -772,6 +772,18 @@ fn fetch_pr(h: &Harness, number: u32, state: PrState) {
     h.service.poll_works().unwrap();
 }
 
+/// 作業 #1 の PR #7 の CI が、`head` で終わった。
+fn ci_done(h: &Harness, head: &str, ci: CiState) {
+    let mut work = work_summary(1, Column::InProgress);
+    let mut found = pr(PrState::Draft);
+    found.number = 7;
+    found.head_sha = Some(head.into());
+    found.ci = Some(ci);
+    work.pr = Some(found);
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    h.service.advance_merge_queue().unwrap();
+}
+
 async fn put_in(h: &Harness, column: Column, k: &str) {
     let change = UpdateTrackRequest {
         column: Some(column),
@@ -822,5 +834,80 @@ async fn a_stopped_track_is_not_told_as_left_after_a_merge() {
             rounds();
             assert_eq!(told(LEFT), 1, "{column:?}");
         }
+    }
+}
+
+/// 止めている間に落ちた CI の知らせは、再開すると作業のセッションへ渡る。bot には、それを挙げて、重ねて
+/// 頼まないよう書く（#1704）。渡さないもの（失敗を知らせていない PR の成功）は数えない。
+#[tokio::test]
+async fn a_resume_names_the_pr_notice_that_was_held() {
+    for ci in [CiState::Failed, CiState::Passed] {
+        let (h, app) = dot_harness(MemoryStore::default()).await;
+        let worker = start(&h, &app).await;
+        h.service.advance_merge_queue().unwrap();
+        for _ in 0..3 {
+            fail(&h, &worker);
+        }
+        let ask = stops(&h).await.remove(0).id;
+        ci_done(&h, "1111111aaa", ci);
+        assert!(h.sent_to(&worker).is_empty(), "{ci:?}");
+        let answered = answer(&h, &ask, choice(0), "resume").await;
+        assert_eq!(answered.status(), StatusCode::OK);
+        assert!(stops(&h).await.is_empty());
+        let told = to_dot(&h);
+        let resumed: Vec<_> = told
+            .iter()
+            .filter(|t| t.contains("再開を選びました"))
+            .collect();
+        assert_eq!(resumed.len(), 1, "{ci:?}: {told:?}");
+        h.service.advance_merge_queue().unwrap();
+        let failed = ci == CiState::Failed;
+        assert_eq!(h.sent_to(&worker).len(), usize::from(failed), "{ci:?}");
+        let named = format!("PR の知らせを渡す作業のセッション（ID {worker}）");
+        assert_eq!(resumed[0].contains(&named), failed, "{}", resumed[0]);
+        assert_eq!(
+            resumed[0].contains("send_to_session で続けてください"),
+            !failed,
+            "{}",
+            resumed[0]
+        );
+    }
+}
+
+/// CI の直しの打ち切りを「止めたままにする」と答えた PR しかない Track を、止まりの見張りは bot にも利用者にも
+/// 頼まない（#1704）。CI の落ちたほかの PR と同じく見るのは、直しを止めていないときだけ。
+#[tokio::test]
+async fn a_track_whose_ci_fixes_were_stopped_is_not_a_stall() {
+    for rounds in [1, 6] {
+        let (h, app) = dot_harness(MemoryStore::default()).await;
+        h.service.advance_track_progress().unwrap();
+        let worker = start(&h, &app).await;
+        h.service.advance_track_progress().unwrap();
+        h.service.advance_merge_queue().unwrap();
+        for n in 0..rounds {
+            h.owned_state(&worker, SessionState::Idle, SessionRole::Work);
+            ci_done(&h, &format!("{n}111111aaa"), CiState::Failed);
+        }
+        h.owned_state(&worker, SessionState::Idle, SessionRole::Work);
+        let open = h.state().await.attention;
+        let asked = open.iter().find(|a| a.id.0.starts_with("fix-loop:"));
+        assert_eq!(asked.is_some(), rounds == 6);
+        if let Some(ask) = asked {
+            let kept = answer(&h, &ask.id, choice(1), "keep").await;
+            assert_eq!(kept.status(), StatusCode::OK);
+        }
+        for _ in 0..14 {
+            h.service.advance_merge_queue().unwrap();
+            h.service.watch_stalls().unwrap();
+            to_dot(&h);
+            h.advance(6 * 60);
+        }
+        let told = to_dot(&h);
+        let told = told.iter().filter(|t| t.contains("CI が落ちたまま"));
+        let expected = usize::from(rounds == 1);
+        assert_eq!(told.count(), expected, "{rounds}");
+        let open = h.state().await.attention;
+        let stalls = open.iter().filter(|a| a.id.0.starts_with("stall:left:"));
+        assert_eq!(stalls.count(), expected, "{rounds}");
     }
 }

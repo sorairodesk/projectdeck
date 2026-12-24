@@ -36,7 +36,7 @@
 //! 記録（回数・最初の知らせの時刻・前の head と落ちた検査・止めたか）は、知らせ済みの節目と一緒に
 //! `<data_dir>/pr-notices.json` に残す（`merge_queue/notices.rs` の [`super::merge_queue::NoticeMemory`]）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use deck_sources::SystemRunner;
@@ -500,6 +500,13 @@ impl Service {
                 None
             }
         }
+    }
+
+    /// 直しを止めてある PR（[`repo_key`]）。ロックを持たずに呼ぶ。
+    pub(super) fn fix_stopped_prs(&self) -> HashSet<String> {
+        let memory = lock(&self.pr_notices);
+        let stopped = memory.loops().iter().filter(|(_, r)| r.stop.is_some());
+        stopped.map(|(key, _)| key.clone()).collect()
     }
 
     /// その PR の直しを止めてあるか。ロックを持たずに呼ぶ。
