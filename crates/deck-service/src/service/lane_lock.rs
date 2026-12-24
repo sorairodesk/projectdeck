@@ -15,7 +15,7 @@
 //!   （#845）。始めた Track があれば、予約より先に持ち主になる。
 //! - dot が作業を始めるとき、区画がほかの Track に持たれていれば始めない。持ち主の Track を前の Track
 //!   （[`Track::after`]）にして、自動で始める設定（[`Track::auto_start`]）にする（[`Service::claim_lanes`]）。
-//! - 自動で始めるときも、区画が空いているかを確かめる（`track_order.rs` の `ready_to_start`）。区画を
+//! - 自動で始めるときも、区画が空いているかを確かめる（`track_order.rs` の `pending_starts`）。区画を
 //!   待っている前の Track は、Done の列に入れば終わったものとする（PR が merge されていなくても）。
 //! - ロックは保存しない。読むたびに Track・紐づけ・作業から計算する。
 
@@ -122,7 +122,7 @@ pub(super) fn from_labels(tags: &[Tag]) -> (Vec<String>, Option<AutoStart>) {
 /// Deck がまだ始めていないリファクタの Track が、区画を取っておくか（#845）。
 ///
 /// - 採用されていて、自動の開始を待っている間。始まらない Track が区画をふさがないように、始める条件
-///   （`track_order.rs` の `ready_to_start`）と同じ採用の判定で見る。
+///   （`track_order.rs` の `pending_starts`）と同じ採用の判定で見る。
 /// - 作業中か Preview の列にある間。Deck の外で進めているので、同じ区画の作業を重ねない。開いた PR では
 ///   見ない（公開のリポジトリでは、だれの PR でも Issue につながる）。
 fn reserving(track: &Track, state: &StoredState) -> bool {
@@ -191,6 +191,16 @@ pub(super) fn blockers(track: &Track, holders: &Holders<'_>) -> Vec<LaneHolder> 
         .collect()
 }
 
+/// `track` の作業を始める頼みが、区画がふさがっていて待つことになるか。`lanes` は、頼みに書いた区画（書いていなければ、
+/// Track の区画のまま）。
+pub(super) fn busy(state: &StoredState, track: &Track, lanes: Option<&[String]>) -> bool {
+    let mut asked = track.clone();
+    if let Some(lanes) = lanes {
+        asked.lanes = lanes.to_vec();
+    }
+    !blockers(&asked, &holders(state)).is_empty()
+}
+
 /// 前の Track `before` が、`track` の区画を手放したか。同じ区画を持ち、Done の列に入ったかしまった。
 pub(super) fn frees(before: &Track, track: &Track) -> bool {
     before.lanes.iter().any(|lane| track.lanes.contains(lane)) && released(before)
@@ -221,12 +231,13 @@ pub(super) fn card_lock(track: &Track, holders: &Holders<'_>) -> Option<LaneLock
 impl Service {
     /// dot が作業を始める前に、区画を決める。`lanes` があれば Track の区画を書き換える。区画がほかの
     /// Track に持たれていれば、持ち主を前の Track にし、`prompt` で自動で始める設定にして、待たせた結果を
-    /// 返す（作業は始めない）。区画が空いていれば `None` を返す。bot の停止中は断る。`runtime` のロックを持ったまま呼ぶ。
+    /// 返す（作業は始めない）。`approved` は、利用者が1件ずつ許可した頼みか。区画が空いていれば `None` を返す。bot の停止中は断る。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn claim_lanes(
         &self,
         id: &TrackId,
         lanes: Option<&[String]>,
         prompt: &str,
+        approved: bool,
     ) -> Result<Option<Value>, ApiError> {
         let mut inner = lock(&self.inner);
         // 停止も `inner` の内側でフェンスを閉じるので、停止が先なら区画も待ちの設定も書かない（#877）。
@@ -270,8 +281,9 @@ impl Service {
         if blockers.is_empty() {
             return Ok(None);
         }
-        // 承認を受けて始める、採用していない Track も、自動の開始は採用されてからになる（#845）。
-        let start = match track_order::not_startable(&track, &state) {
+        // 採用していない Track は、自動の開始も採用されてからになる（#845）。利用者が1件ずつ許可した頼みは、採用を見ない。
+        let held = track_order::not_startable(&track, &state).filter(|_| !approved);
+        let start = match held {
             None => "この指示で自動で始める".to_owned(),
             Some(held) => format!(
                 "この指示を残して待つが、空いただけでは始まらない。{}",
@@ -612,7 +624,7 @@ mod tests {
             service.record(&mut inner, at(0), event).unwrap();
         }
         let lanes = ["store".to_string()];
-        let claim = || service.claim_lanes(&mine.id, Some(&lanes), "始める");
+        let claim = || service.claim_lanes(&mine.id, Some(&lanes), "始める", false);
         let saved = || {
             let tracks = lock(&service.inner).store.state().unwrap().tracks;
             tracks.into_iter().find(|t| t.id == mine.id).unwrap().lanes

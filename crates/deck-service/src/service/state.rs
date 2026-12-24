@@ -57,7 +57,12 @@ impl Service {
             &|id| left.contains(id),
             &from_body,
         );
-        start_queue::fill_cards(&lock(&self.start_queue), &mut tracks);
+        start_queue::fill_cards(
+            &lock(&self.start_queue),
+            &lock(&self.start_waits),
+            &state,
+            &mut tracks,
+        );
         {
             let queue = lock(&self.start_queue);
             super::limit_resume::fill_cards(&queue, &lock(&self.limit_resumes), &mut tracks);

@@ -707,6 +707,10 @@ impl Service {
                 check_target(&inner, target)?;
             }
         }
+        // 企画ごとの上限（#484）。利用者が画面から始めるものは止めない。
+        if role == SessionRole::Work && matches!(asked, AskedBy::Bot(_)) {
+            self.check_project_cap(&targets)?;
+        }
         let summary = match primary {
             BindingTarget::Work(work) => lock(&self.inner)
                 .store

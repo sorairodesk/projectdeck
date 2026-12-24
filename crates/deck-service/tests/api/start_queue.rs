@@ -4,7 +4,7 @@ use crate::common::*;
 
 /// サービスの PC で同時に動かす作業を1件に限った、企画の dot がいる Harness。`idle_stop_secs` を渡すと、
 /// 本番と同じ `ProcessPool` でプロセスを止める。
-async fn one_slot(idle_stop_secs: Option<u32>) -> (Harness, Router) {
+pub(crate) async fn one_slot(idle_stop_secs: Option<u32>) -> (Harness, Router) {
     let devices = Devices::in_memory(Vec::new())
         .serving(HostId("server".into()), Vec::new())
         .limiting([(HostId("server".into()), 1)].into());
@@ -14,7 +14,7 @@ async fn one_slot(idle_stop_secs: Option<u32>) -> (Harness, Router) {
     (h, app)
 }
 
-async fn open_queue(devices: Devices) -> (Harness, Router) {
+pub(crate) async fn open_queue(devices: Devices) -> (Harness, Router) {
     open_queue_with(devices, None).await
 }
 
@@ -35,12 +35,12 @@ async fn open_queue_with(devices: Devices, idle_stop_secs: Option<u32>) -> (Harn
     (h, app)
 }
 
-async fn track_id(h: &Harness, issue: u32) -> String {
+pub(crate) async fn track_id(h: &Harness, issue: u32) -> String {
     card_of(&h.state().await, issue).track.id.0
 }
 
 /// dot が Issue の作業を始める。結果の JSON を返す。
-async fn start(h: &Harness, app: &Router, issue: u32) -> serde_json::Value {
+pub(crate) async fn start(h: &Harness, app: &Router, issue: u32) -> serde_json::Value {
     start_on(h, app, issue, None).await
 }
 
@@ -58,13 +58,13 @@ async fn start_on(h: &Harness, app: &Router, issue: u32, host: Option<&str>) -> 
     serde_json::from_str(&text).unwrap()
 }
 
-fn started_session(value: &serde_json::Value) -> String {
+pub(crate) fn started_session(value: &serde_json::Value) -> String {
     assert_eq!(value["status"], "done", "{value}");
     value["session"].as_str().unwrap().to_owned()
 }
 
 /// 作業のセッションの状態を変える（本物の CLI の出来事の代わり）。
-fn put_state(h: &Harness, id: &str, state: SessionState) {
+pub(crate) fn put_state(h: &Harness, id: &str, state: SessionState) {
     let mut moved = session(id, state);
     moved.role = Some(SessionRole::Work);
     moved.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
@@ -73,7 +73,7 @@ fn put_state(h: &Harness, id: &str, state: SessionState) {
 }
 
 /// `text` を最初の指示に含む起動。
-fn starts(h: &Harness, text: &str) -> Vec<LaunchSpec> {
+pub(crate) fn starts(h: &Harness, text: &str) -> Vec<LaunchSpec> {
     h.runtime
         .calls()
         .into_iter()
@@ -85,7 +85,7 @@ fn starts(h: &Harness, text: &str) -> Vec<LaunchSpec> {
         .collect()
 }
 
-async fn badge(h: &Harness, issue: u32) -> Option<String> {
+pub(crate) async fn badge(h: &Harness, issue: u32) -> Option<String> {
     card_of(&h.state().await, issue)
         .display
         .order
@@ -289,7 +289,7 @@ pub(crate) fn monitor(h: &Harness, probe: FixedProbe) {
 
 /// 件数の上限がなく、Todo の Track が6件ある企画。`fixed` なら作業の PC をサービスの PC に決める。`probe` が
 /// なければ、ホストの重さはまだ測れていない。
-async fn open_house(fixed: bool, probe: Option<FixedProbe>) -> (Harness, Router) {
+pub(crate) async fn open_house(fixed: bool, probe: Option<FixedProbe>) -> (Harness, Router) {
     open_house_in(fixed, probe, MemoryStore::default(), None).await
 }
 
@@ -496,7 +496,10 @@ async fn waiting_work_survives_an_unreachable_device() {
     h.service.pump_runtime();
     h.service.start_ready_tracks().unwrap();
     assert!(starts(&h, "#2 を実装する").is_empty());
-    assert!(badge(&h, 2).await.is_some(), "待ちは消さない");
+    assert_eq!(
+        badge(&h, 2).await.as_deref(),
+        Some("端末につながらない（つながったら自動で開始）")
+    );
 
     std::fs::remove_file(&away).unwrap();
     h.service.refresh_host_capacity();
@@ -547,7 +550,7 @@ async fn started_after_a_restart(probe: FixedProbe, measured: bool) -> [usize; 3
 }
 
 /// 作業フォルダの用意が失敗する（SSH が切れている）ことがある Mac と、サービスの PC。
-fn failing_mac(away: Arc<std::sync::atomic::AtomicBool>, limit: Option<u32>) -> Devices {
+pub(crate) fn failing_mac(away: Arc<std::sync::atomic::AtomicBool>, limit: Option<u32>) -> Devices {
     let mac = DeviceSettings {
         id: HostId("macbook".into()),
         name: "MacBook".into(),
@@ -570,7 +573,7 @@ fn failing_mac(away: Arc<std::sync::atomic::AtomicBool>, limit: Option<u32>) -> 
     }
 }
 
-fn put_on_mac(h: &Harness, id: &str, state: SessionState) {
+pub(crate) fn put_on_mac(h: &Harness, id: &str, state: SessionState) {
     let mut moved = session(id, state);
     moved.role = Some(SessionRole::Work);
     moved.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
@@ -1107,17 +1110,20 @@ async fn messages_that_wake_parked_work_count_as_starts() {
     );
 }
 
-/// 停止中は、枠が空いても待っている作業を始めず、頼み直しても増やさない。再開したら、同じ順で続ける。
+/// 停止中は、枠が空いても待っている作業を始めず、頼み直しても増やさない。再開したら、優先度の順に続ける。
 #[tokio::test]
 async fn waiting_work_stays_put_while_the_bot_is_paused_and_continues_in_order() {
     let (h, app) = one_slot(None).await;
     add_issue(&h, 3).await;
     let first = started_session(&start(&h, &app, 1).await);
     put_state(&h, &first, SessionState::Working);
-    for issue in [3, 2] {
+    for issue in [2, 3] {
         assert_eq!(start(&h, &app, issue).await["status"], "waiting");
         h.advance(1);
     }
+    let mut urgent = card_of(&h.state().await, 3).track;
+    urgent.priority = Some(Priority::P1);
+    h.emit(vec![DeckEvent::TrackUpdated(urgent)]);
     crate::bot_control::pause(&h.service);
     put_state(&h, &first, SessionState::Idle);
     for _ in 0..3 {
@@ -1136,7 +1142,7 @@ async fn waiting_work_stays_put_while_the_bot_is_paused_and_continues_in_order()
     let launched: Vec<_> = starts(&h, "を実装する").split_off(1);
     let prompts: Vec<_> = launched.iter().filter_map(|s| s.prompt.clone()).collect();
     assert_eq!(prompts.len(), 2, "{prompts:?}");
-    assert!(prompts[0].contains("#3 "), "先に待っていたほうから始める");
+    assert!(prompts[0].contains("#3 "), "優先度の高いほうから始める");
     assert!(prompts[1].contains("#2 を実装する"), "前の指示のまま");
     assert!(
         launched
@@ -1743,11 +1749,11 @@ async fn a_manual_session_with_bot_work_is_still_ended_by_the_pause() {
     assert_eq!(closed(), before + 1, "無操作で止まり、起こし直していない");
 }
 
-/// 全体の流れに出た、空き待ちをやめた行。
-async fn dropped_lines(h: &Harness) -> Vec<TimelineEntry> {
+/// 全体の流れに出た、順番待ちをやめた行。
+pub(crate) async fn dropped_lines(h: &Harness) -> Vec<TimelineEntry> {
     let page: TimelinePage = read(h.get("/v2/timeline?limit=100").await).await;
     let mut lines = page.entries;
-    lines.retain(|e| e.summary.contains("空き待ちをやめた"));
+    lines.retain(|e| e.summary.contains("順番待ちをやめた"));
     lines
 }
 

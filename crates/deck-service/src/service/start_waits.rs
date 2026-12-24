@@ -9,20 +9,21 @@
 //!
 //! このファイルを失っても待ちは続く。わけは次に見たときから数え直し、印は付いていないものとみなす。
 //!
-//! まだだれも書かない。集計（`GET /v2/start-stats`）が読むだけ。
+//! 書くのは、始める見回り（`start_round.rs`）と、bot の頼み・利用者の設定を受けた所。どれも `runtime` を持って書く。
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use deck_api::{ProjectId, StartWait, Timestamp, TrackId, WorkRef};
+use deck_api::{ProjectId, StartWait, Timestamp, Track, TrackId, TrackItem, WorkRef};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::claude_account::write_durable;
 use super::dot_writes::same_repo;
+use super::{lane_lock, merge_queue};
 
 /// 控えのファイル（`<data_dir>` の下）。
 pub(crate) const START_WAITS_FILE: &str = "start-waits.json";
@@ -39,6 +40,9 @@ pub(super) struct Wait {
     pub(super) reason: StartWait,
     /// 今のわけになった時刻。
     reason_since: Timestamp,
+    /// 企画の上限で待つときの、その上限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cap: Option<u32>,
     /// 前のわけで待った秒数。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     before: WaitedBy,
@@ -71,7 +75,7 @@ struct Mark {
     work: WorkRef,
     /// 指示の指紋。中身は残さない。
     prompt: String,
-    /// 印を付けてから、採用の列に入ったことがある。
+    /// 印を付けてから、採用の列（Todo・作業中・Preview）に入ったことがある。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     adopted: bool,
 }
@@ -85,7 +89,7 @@ fn fingerprint(prompt: Option<&str>) -> String {
 }
 
 /// 読める形のときだけ読む。あとの版が足したわけがあっても、前の版に戻したときに、控えの全部を失わないようにする。
-fn known<'de, D, T>(input: D) -> Result<Option<T>, D::Error>
+pub(super) fn known<'de, D, T>(input: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: DeserializeOwned,
@@ -124,13 +128,16 @@ struct WaitsFile {
     tracks: BTreeMap<TrackId, Kept>,
 }
 
-/// 控え。ほかのロックを持ったまま取ってよい（中でほかのロックを取らない）。
+/// 控え。ほかのロックを持ったまま取ってよい（中でほかのロックを取らない）。変わり目には、ロックを持ったままファイルに
+/// 書く。
 #[derive(Debug, Default)]
 pub(crate) struct StartWaits {
     path: PathBuf,
     tracks: BTreeMap<TrackId, Kept>,
-    /// 前に書けなかった。次に触ったときに書き直す。
+    /// まだファイルに書いていない変わり目がある。書けなかったときも残り、次に触ったときに書き直す。
     unsaved: bool,
+    /// まとめて書く間（[`StartWaits::together`]）。
+    together: bool,
 }
 
 impl StartWaits {
@@ -163,6 +170,7 @@ impl StartWaits {
             path,
             tracks,
             unsaved: false,
+            together: false,
         }
     }
 
@@ -173,9 +181,21 @@ impl StartWaits {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "始める処理につなぐのは次の PR"))]
 impl StartWaits {
+    /// `run` の間の書き換えを、終わりに1回だけ書く。
+    pub(super) fn together<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
+        self.together = true;
+        let result = run(self);
+        self.together = false;
+        self.save();
+        result
+    }
+
+    /// 書いていない変わり目があれば書く。
     fn save(&mut self) {
+        if !self.unsaved || self.together {
+            return;
+        }
         let file = WaitsFile {
             version: 1,
             tracks: self.tracks.clone(),
@@ -194,31 +214,31 @@ impl StartWaits {
         let before = self.tracks.get(track).cloned().unwrap_or_default();
         let mut after = before.clone();
         change(&mut after);
-        if after == before {
-            if self.unsaved {
-                self.save();
-            }
-            return false;
+        let changed = after != before;
+        if changed {
+            match after == Kept::default() {
+                true => self.tracks.remove(track),
+                false => self.tracks.insert(track.clone(), after),
+            };
+            self.unsaved = true;
         }
-        match after == Kept::default() {
-            true => self.tracks.remove(track),
-            false => self.tracks.insert(track.clone(), after),
-        };
         self.save();
-        true
+        changed
     }
 
-    /// `track` が `reason` で待っている。待ち始めたか、わけが変わったら `true`。
+    /// `track` が `reason` で待っている。待ち始めたか、わけ（企画の上限なら、その数も）が変わったら `true`。
     pub(super) fn note(
         &mut self,
         track: &TrackId,
         project: &ProjectId,
         reason: StartWait,
+        cap: Option<u32>,
         now: Timestamp,
     ) -> bool {
         self.change(track, |kept| match &mut kept.wait {
-            Some(wait) if wait.reason == reason => {}
+            Some(wait) if wait.reason == reason => wait.cap = cap,
             Some(wait) => {
+                wait.cap = cap;
                 wait.before = wait.waited(now);
                 wait.reason = reason;
                 wait.reason_since = now;
@@ -229,10 +249,21 @@ impl StartWaits {
                     since: now,
                     reason,
                     reason_since: now,
+                    cap,
                     before: WaitedBy::new(),
                 });
             }
         })
+    }
+
+    /// `track` が待っていれば、そのわけ。
+    pub(super) fn wait(&self, track: &TrackId) -> Option<&Wait> {
+        self.tracks.get(track)?.wait.as_ref()
+    }
+
+    /// 控えのある Track。
+    pub(super) fn kept(&self) -> Vec<TrackId> {
+        self.tracks.keys().cloned().collect()
     }
 
     /// `track` を始めたか、待つのをやめた。控えを全部消し（足した前の Track も。始めるのは、どれも終わったか、もう
@@ -263,7 +294,29 @@ impl StartWaits {
         });
     }
 
+    /// 利用者の印を外す。
+    pub(super) fn unmark(&mut self, track: &TrackId) {
+        self.change(track, |kept| kept.mark = None);
+    }
+
+    /// 利用者が「作業を始める」を1件ずつ許可した自動の開始なら、許可した Issue。許可してから指示が変わったか、
+    /// その Issue が Track から外れていれば `None`。
+    pub(super) fn approved(&self, track: &Track) -> Option<&WorkRef> {
+        let mark = self.tracks.get(&track.id)?.mark.as_ref()?;
+        let auto = track.auto_start.as_ref()?;
+        let linked = track.links.iter().any(|link| {
+            matches!(&link.item, TrackItem::Issue(item)
+                if item.number() == mark.work.issue && same_repo(item.repo(), &mark.work.repo))
+        });
+        (mark.by == MarkedBy::UserApproved
+            && linked
+            && mark.work.project == track.project
+            && mark.prompt == fingerprint(auto.prompt.as_deref()))
+        .then_some(&mark.work)
+    }
+
     /// `track` の `work` を `prompt` で始める待ちに、効いている印。
+    #[cfg_attr(not(test), expect(dead_code, reason = "#236 の段2 が使う"))]
     pub(super) fn marked(
         &self,
         track: &TrackId,
@@ -277,45 +330,43 @@ impl StartWaits {
         (same_issue && mark.prompt == fingerprint(prompt)).then_some(mark.by)
     }
 
-    /// `track` が今、採用の列にあるかを伝える。1件ずつの許可は、一度採用の列に入ったあとで出たら効かなくなる。
-    pub(super) fn note_adopted(&mut self, track: &TrackId, adopted: bool) {
-        self.change(track, |kept| {
+    /// `track` の今の列を伝える。1件ずつの許可は、一度採用の列に入ったあとで出たときと、Done に入るかしまったときに
+    /// 切れる。
+    pub(super) fn note_column(&mut self, track: &Track) {
+        if self.tracks.get(&track.id).is_none_or(|k| k.mark.is_none()) {
+            return;
+        }
+        let adopted = merge_queue::adopted_column(track.column);
+        self.change(&track.id, |kept| {
             let Some(mark) = &mut kept.mark else {
                 return;
             };
-            if adopted {
+            if lane_lock::released(track) || (mark.adopted && !adopted) {
+                kept.mark.take_if(|mark| mark.by == MarkedBy::UserApproved);
+            } else if adopted {
                 mark.adopted = true;
-            } else if mark.adopted && mark.by == MarkedBy::UserApproved {
-                kept.mark = None;
             }
         });
     }
 
     /// 区画がふさがっていて Deck が足した、前の Track。前に残したものに代える。
+    #[cfg_attr(not(test), expect(dead_code, reason = "#1668 の直しが使う"))]
     pub(super) fn set_added(&mut self, track: &TrackId, added: Vec<TrackId>) {
         self.change(track, |kept| {
             kept.added = (!added.is_empty()).then_some(added);
         });
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "#1668 の直しが使う"))]
     pub(super) fn added(&self, track: &TrackId) -> &[TrackId] {
         let kept = self.tracks.get(track);
         kept.and_then(|kept| kept.added.as_deref()).unwrap_or(&[])
-    }
-
-    /// `keep` が `false` を返した Track の控えを消す（なくなったか、しまわれた）。
-    pub(super) fn retain(&mut self, keep: impl Fn(&TrackId) -> bool) {
-        let before = self.tracks.len();
-        self.tracks.retain(|id, _| keep(id));
-        if self.tracks.len() != before {
-            self.save();
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use deck_api::{IssueNumber, RepoRef};
+    use deck_api::{GitHubItem, IssueNumber, RepoRef};
 
     use super::*;
 
@@ -348,19 +399,19 @@ mod tests {
         let path = dir.path().join(START_WAITS_FILE);
         let mut waits = StartWaits::open(path.clone());
         let t = track("t");
-        assert!(waits.note(&t, &project(), StartWait::Lane, at(0)));
+        assert!(waits.note(&t, &project(), StartWait::Lane, None, at(0)));
         let written = fs::read(&path).unwrap();
         fs::remove_file(&path).unwrap();
         for secs in 1..10 {
-            assert!(!waits.note(&t, &project(), StartWait::Lane, at(secs * 10)));
+            assert!(!waits.note(&t, &project(), StartWait::Lane, None, at(secs * 10)));
         }
         assert!(!path.exists(), "見回るたびには書かない");
         fs::write(&path, written).unwrap();
 
         // 起こし直しても、待ち始めた時刻と、前のわけで待った分は残る。同じわけに戻れば足し合わせる。
         let mut waits = StartWaits::open(path.clone());
-        assert!(waits.note(&t, &project(), StartWait::Host, at(100)));
-        assert!(waits.note(&t, &project(), StartWait::Lane, at(130)));
+        assert!(waits.note(&t, &project(), StartWait::Host, None, at(100)));
+        assert!(waits.note(&t, &project(), StartWait::Lane, None, at(130)));
         let mut waits = StartWaits::open(path.clone());
         let (id, wait) = waits.waits().next().unwrap();
         assert_eq!((id, wait.reason, wait.since), (&t, StartWait::Lane, at(0)));
@@ -379,7 +430,7 @@ mod tests {
     fn a_clock_that_goes_back_adds_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let mut waits = StartWaits::open(dir.path().join(START_WAITS_FILE));
-        waits.note(&track("t"), &project(), StartWait::Host, at(100));
+        waits.note(&track("t"), &project(), StartWait::Host, None, at(100));
         let waited = waits.finish(&track("t"), at(0));
         assert_eq!(waited, WaitedBy::from([(StartWait::Host, 0)]));
     }
@@ -410,8 +461,8 @@ mod tests {
         assert!(waits.marked(&t, &upper, Some("進めて")).is_some());
 
         // 待ちのわけが変わっても残り、始めたら消える。
-        waits.note(&t, &project(), StartWait::Host, at(0));
-        waits.note(&t, &project(), StartWait::Lane, at(5));
+        waits.note(&t, &project(), StartWait::Host, None, at(0));
+        waits.note(&t, &project(), StartWait::Lane, None, at(5));
         assert!(marked(&waits, 1, Some("進めて")).is_some());
         waits.finish(&t, at(10));
         assert_eq!(marked(&waits, 1, Some("進めて")), None);
@@ -423,30 +474,107 @@ mod tests {
     fn an_approval_ends_when_the_track_leaves_the_adopted_columns() {
         let dir = tempfile::tempdir().unwrap();
         let mut waits = StartWaits::open(dir.path().join(START_WAITS_FILE));
+        let column = |column: &str, archived: bool| -> Track {
+            serde_json::from_value(serde_json::json!({
+                "id": "t", "project": "p", "title": "t", "column": column, "tags": [],
+                "links": [], "created_at": at(0), "updated_at": at(0),
+                "archived_at": archived.then(|| at(1)),
+            }))
+            .unwrap()
+        };
         for (by, left) in [
             (MarkedBy::UserApproved, None),
             (MarkedBy::UserSet, Some(MarkedBy::UserSet)),
         ] {
             let t = track("t");
-            waits.mark(&t, by, &work(1), None, false);
-            waits.note_adopted(&t, false);
-            assert_eq!(waits.marked(&t, &work(1), None), Some(by));
-            waits.note_adopted(&t, true);
-            assert_eq!(waits.marked(&t, &work(1), None), Some(by));
-            waits.note_adopted(&t, false);
-            assert_eq!(waits.marked(&t, &work(1), None), left);
+            let mark = |waits: &mut StartWaits, adopted| {
+                waits.mark(&t, by, &work(1), None, adopted);
+            };
+            mark(&mut waits, false);
+            for (to, expected) in [("idea", Some(by)), ("todo", Some(by)), ("idea", left)] {
+                waits.note_column(&column(to, false));
+                assert_eq!(waits.marked(&t, &work(1), None), expected, "{to}");
+            }
+            // 採用の列にあるときに許可したものは、その列を出れば切れる。Done に入るか、しまっても切れる。
+            for (adopted, to, archived) in [
+                (true, "idea", false),
+                (false, "done", false),
+                (false, "idea", true),
+            ] {
+                mark(&mut waits, adopted);
+                waits.note_column(&column(to, archived));
+                assert_eq!(waits.marked(&t, &work(1), None), left, "{to} {archived}");
+            }
         }
     }
 
-    /// 採用の列にあるときに許可したものは、その列を出たときに効かなくなる（見回りの前に出ても）。
+    /// 1回の見回りの変わり目は、まとめて1回書く。
     #[test]
-    fn an_approval_given_in_an_adopted_column_ends_when_it_leaves() {
+    fn a_round_writes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(START_WAITS_FILE);
+        let mut waits = StartWaits::open(path.clone());
+        waits.together(|waits| {
+            waits.note(&track("t"), &project(), StartWait::Host, None, at(0));
+            waits.note(
+                &track("u"),
+                &project(),
+                StartWait::ProjectCap,
+                Some(2),
+                at(0),
+            );
+            assert!(!path.exists());
+        });
+        let mut waits = StartWaits::open(path.clone());
+        assert_eq!(waits.wait(&track("u")).unwrap().cap, Some(2));
+        assert!(waits.note(
+            &track("u"),
+            &project(),
+            StartWait::ProjectCap,
+            Some(3),
+            at(1)
+        ));
+        assert_eq!(waits.wait(&track("u")).unwrap().since, at(0));
+        fs::remove_file(&path).unwrap();
+        waits.together(|waits| {
+            waits.note(&track("t"), &project(), StartWait::Host, None, at(9));
+        });
+        assert!(!path.exists(), "変わらなければ書かない");
+    }
+
+    /// 1件ずつの許可は、許可した Issue と指示のままなら効く。
+    #[test]
+    fn an_approval_names_the_issue_to_start() {
         let dir = tempfile::tempdir().unwrap();
         let mut waits = StartWaits::open(dir.path().join(START_WAITS_FILE));
-        let t = track("t");
-        waits.mark(&t, MarkedBy::UserApproved, &work(1), None, true);
-        waits.note_adopted(&t, false);
-        assert_eq!(waits.marked(&t, &work(1), None), None);
+        let link = |issue: &u32| {
+            let item = GitHubItem::new(work(0).repo, IssueNumber(*issue));
+            serde_json::json!({ "item": TrackItem::Issue(item), "origin": "auto" })
+        };
+        let make = |issues: &[u32], prompt: &str| -> Track {
+            serde_json::from_value(serde_json::json!({
+                "id": "t", "project": "p", "title": "t", "column": "idea", "tags": [],
+                "links": issues.iter().map(link).collect::<Vec<_>>(),
+                "created_at": at(0), "updated_at": at(0), "auto_start": { "prompt": prompt },
+            }))
+            .unwrap()
+        };
+        let t = make(&[1, 2], "進めて");
+        assert_eq!(waits.approved(&t), None);
+        waits.mark(
+            &t.id,
+            MarkedBy::UserApproved,
+            &work(2),
+            Some("進めて"),
+            false,
+        );
+        assert_eq!(waits.approved(&t), Some(&work(2)));
+        assert_eq!(waits.approved(&make(&[1, 2], "やめて")), None);
+        assert_eq!(waits.approved(&make(&[1], "進めて")), None);
+        waits.mark(&t.id, MarkedBy::UserSet, &work(2), Some("進めて"), false);
+        assert_eq!(waits.approved(&t), None);
+        waits.unmark(&t.id);
+        assert!(waits.kept().is_empty());
     }
 
     /// 書けなかった控えは、次に触ったときに、中身が変わらなくても書き直す。
@@ -456,9 +584,9 @@ mod tests {
         let path = dir.path().join(START_WAITS_FILE);
         let mut waits = StartWaits::open(path.clone());
         fs::create_dir(&path).unwrap();
-        waits.note(&track("t"), &project(), StartWait::Host, at(0));
+        waits.note(&track("t"), &project(), StartWait::Host, None, at(0));
         fs::remove_dir(&path).unwrap();
-        assert!(!waits.note(&track("t"), &project(), StartWait::Host, at(1)));
+        assert!(!waits.note(&track("t"), &project(), StartWait::Host, None, at(1)));
         assert_eq!(StartWaits::open(path).waits().count(), 1);
     }
 
@@ -472,7 +600,7 @@ mod tests {
         waits.set_added(&track("t"), vec![track("b")]);
         let mut waits = StartWaits::open(path.clone());
         assert_eq!(waits.added(&track("t")), [track("b")]);
-        waits.retain(|id| id != &track("u"));
+        waits.finish(&track("u"), at(0));
         waits.finish(&track("t"), at(0));
         let waits = StartWaits::open(path);
         assert!(waits.added(&track("t")).is_empty() && waits.added(&track("u")).is_empty());
@@ -486,7 +614,7 @@ mod tests {
         let path = dir.path().join(START_WAITS_FILE);
         let mut waits = StartWaits::open(path.clone());
         for id in ["t", "u"] {
-            waits.note(&track(id), &project(), StartWait::Host, at(0));
+            waits.note(&track(id), &project(), StartWait::Host, None, at(0));
             waits.mark(&track(id), MarkedBy::UserSet, &work(1), None, true);
             waits.set_added(&track(id), vec![track("a")]);
         }
@@ -513,7 +641,7 @@ mod tests {
         fs::write(&path, "{こわれた").unwrap();
         let mut waits = StartWaits::open(path.clone());
         assert_eq!(waits.waits().count(), 0);
-        waits.note(&track("t"), &project(), StartWait::Host, at(0));
+        waits.note(&track("t"), &project(), StartWait::Host, None, at(0));
         assert_eq!(StartWaits::open(path.clone()).waits().count(), 1);
         let kept = fs::read_to_string(path.with_extension("json.broken")).unwrap();
         assert_eq!(kept, "{こわれた");

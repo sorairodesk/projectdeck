@@ -22,6 +22,8 @@ use serde_json::{Map, Value, json};
 use super::bot_control::ToolTarget;
 use super::bot_send::BotSent;
 use super::charter::Verdict;
+use super::decision_packs::DecidedBy;
+use super::start_queue::AllowedBy;
 use super::*;
 
 /// dot の書き込みの承認待ちの、判断待ちの ID の先頭。CLI の権限の確認（`permission:`）と区別する。
@@ -796,7 +798,8 @@ impl Service {
             self.post_move_reason(&write, rev);
             return Ok(value);
         }
-        self.run_dot_write(runtime.as_mut(), &write, Some(coordinator))
+        let allowed = Some(AllowedBy::Settings);
+        self.run_dot_write(runtime.as_mut(), &write, Some(coordinator), allowed)
     }
 
     /// bot が理由を添えて Track を動かしたら、理由を Track のスレッドに1行書く。書けなくても、
@@ -1524,7 +1527,12 @@ impl Service {
         if let Some(write) = write.filter(|w| !w.changes_track())
             && !lock(&self.inner).performed_dot_writes.contains(&id)
         {
-            result = Some(self.run_dot_write(runtime, write, requester.as_ref())?);
+            let by = lock(&self.decision_packs).deciding_by(&id);
+            let allowed = match by {
+                Some(DecidedBy::User) => AllowedBy::User,
+                _ => AllowedBy::Deck,
+            };
+            result = Some(self.run_dot_write(runtime, write, requester.as_ref(), Some(allowed))?);
             lock(&self.inner).performed_dot_writes.insert(id.clone());
         }
         let mut inner = lock(&self.inner);
@@ -1700,6 +1708,7 @@ impl Service {
         runtime: &mut dyn AgentRuntime,
         write: &DotWrite,
         requester: Option<&CoordinatorId>,
+        allowed: Option<AllowedBy>,
     ) -> Result<Value, ApiError> {
         match write {
             DotWrite::StartSession {
@@ -1712,7 +1721,9 @@ impl Service {
                 host,
             } => {
                 // 区画がほかの Track に持たれていれば始めず、空いたら自動で始める設定にする。
-                if let Some(waiting) = self.claim_lanes(track, lanes.as_deref(), prompt)? {
+                let approved = allowed == Some(AllowedBy::User);
+                let lanes = lanes.as_deref();
+                if let Some(waiting) = self.claim_lanes(track, lanes, prompt, approved)? {
                     return Ok(waiting);
                 }
                 let state = lock(&self.inner).store.state()?;
