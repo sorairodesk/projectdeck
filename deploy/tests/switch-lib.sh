@@ -1,4 +1,4 @@
-# switch.sh・switch-pause.sh・switch-pause-held.sh が読み込む、偽の deck-service・systemctl と場面の用意。
+# switch.sh・switch-pause.sh・switch-pause-held.sh・switch-side-files.sh が読み込む、偽の deck-service・systemctl と場面の用意。
 # 本物の deck-service と systemctl は使わず、偽物を渡す。待ち受けはこのPCの中の空いたポートだけ。
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -50,6 +50,10 @@ if args == ["--features"]:
     sys.exit()
 config = json.load(open(args[0]))
 standby = "--standby" in sys.argv
+beside = sorted(p.name for p in pathlib.Path(args[0]).parent.glob("*-*") if p.is_file())
+if beside:
+    with open(fake / "log", "a") as log:
+        log.write(f"隣 {version}{' 待機' if standby else ''}: {' '.join(beside)}\n")
 starts = how / "starts"
 first = not starts.exists()
 if not standby:
