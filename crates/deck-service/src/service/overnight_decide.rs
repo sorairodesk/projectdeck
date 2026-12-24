@@ -11,8 +11,8 @@
 //!
 //! - 作業セッションの権限の確認のうち、読み取りと元に戻せる書き込み：その1回だけ許可する。
 //! - dot の書き込みのうち、Idea の列に Track を作る、Idea の外で Track を動かす（Done を除く）、採用した
-//!   Track（Todo・作業中・Preview）の Issue の作業を始める、同じ企画の作業のセッションに送る、採用していない Track に Issue を作る、
-//!   Deck の名義で立てた Issue に Idea の精査を書く：許可する。
+//!   Track（Todo・作業中・Preview）の Issue の作業を始める、同じ企画の採用した作業のセッションに送る、
+//!   採用していない Track に Issue を作る、Deck の名義で立てた Issue に Idea の精査を書く：許可する。
 //! - 再起動のあとの再開：再開する（セッションへの知らせは「おやすみモードで再開した」と書く）。
 //!
 //! - dot・クラウドのエージェントの質問のうち、頼んだ側が「やり直せる」の印（`ask_user` の
@@ -402,7 +402,10 @@ fn dot_write_allowed(
     }
 }
 
-/// 送り先が、頼んだ dot の企画の作業（Work）のセッションか。
+/// 送り先が、頼んだ dot の企画の作業（Work）のセッションで、その作業を利用者が今も採用しているか（#852）。
+///
+/// 始めたときに採用していても、あとで Track を Idea に戻したりしまったりしたら送らない。企画の合う結びつきが
+/// いくつもあれば、全部が採用のときだけ許す。
 fn sends_to_own_work(
     item: &AttentionItem,
     session: &SessionId,
@@ -416,18 +419,26 @@ fn sends_to_own_work(
         .sessions
         .iter()
         .any(|s| &s.id == session && s.role == Some(SessionRole::Work));
-    is_work
-        && state.bindings.iter().any(|b| {
-            &b.session == session
-                && match &b.target {
-                    BindingTarget::Work(work) => work.project == project,
-                    BindingTarget::Project(p) => *p == project,
-                    BindingTarget::Track(id) => state
-                        .tracks
-                        .iter()
-                        .any(|t| &t.id == id && t.project == project),
-                }
+    let mut adopted = state
+        .bindings
+        .iter()
+        .filter(|b| &b.session == session)
+        .filter_map(|b| match &b.target {
+            BindingTarget::Work(work) => {
+                (work.project == project).then(|| adopted_work(state, work))
+            }
+            // どの作業か分からないので、利用者を待つ。
+            BindingTarget::Project(p) => (*p == project).then_some(false),
+            BindingTarget::Track(id) => match state.tracks.iter().find(|t| &t.id == id) {
+                Some(track) => (track.project == project).then(|| {
+                    track.archived_at.is_none() && merge_queue::adopted_column(track.column)
+                }),
+                // しまった Track は一覧にない。どの企画のものかも分からないので、採用していないと見る。
+                None => Some(false),
+            },
         })
+        .peekable();
+    is_work && adopted.peek().is_some() && adopted.all(|adopted| adopted)
 }
 
 /// 書き込みを頼んだ dot の企画（`dot_writes.rs` の `dot_requester` と同じ見つけ方）。企画を持たない
@@ -725,6 +736,92 @@ mod tests {
         let mut unknown_dot = send("w-own");
         unknown_dot.session = Some(SessionId("someone".into()));
         assert!(!decides(&unknown_dot), "企画の分からない dot");
+    }
+
+    /// 送り先のセッションの結びつきの形ごとに、送ってよいか（#852）。
+    #[test]
+    fn messages_go_only_to_work_that_is_still_adopted() {
+        let track = |id: &str| BindingTarget::Track(TrackId(id.into()));
+        let issue = |number: u32, project: &str| {
+            BindingTarget::Work(WorkRef {
+                project: ProjectId(project.into()),
+                ..work(number, &[], None).work
+            })
+        };
+        let project = |id: &str| BindingTarget::Project(ProjectId(id.into()));
+        let sends = |targets: Vec<BindingTarget>, change: &dyn Fn(&mut StoredState)| {
+            let mut look = look(&[]);
+            look.state.bindings = targets
+                .into_iter()
+                .map(|target| WorkBinding {
+                    target,
+                    session: SessionId("w-own".into()),
+                })
+                .collect();
+            change(&mut look.state);
+            let send =
+                dot_write(json!({"op": "send_message", "session": "w-own", "text": "続けて"}));
+            look.answer_to(&send).is_some()
+        };
+        let as_is = |_: &mut StoredState| {};
+        for column in [
+            Column::Idea,
+            Column::Todo,
+            Column::InProgress,
+            Column::Preview,
+            Column::Done,
+        ] {
+            let adopted = matches!(column, Column::Todo | Column::InProgress | Column::Preview);
+            let moved = |state: &mut StoredState| {
+                let wip = state.tracks.iter_mut().find(|t| t.id.0 == "wip");
+                wip.unwrap().column = column;
+            };
+            for targets in [
+                vec![track("wip")],
+                vec![issue(1, "p")],
+                vec![issue(1, "p"), track("wip")],
+            ] {
+                assert_eq!(sends(targets, &moved), adopted, "{column:?}");
+            }
+        }
+        // しまった Track は、ふつうは一覧にない。
+        let gone = |state: &mut StoredState| state.tracks.retain(|t| t.id.0 != "wip");
+        let archived = |state: &mut StoredState| {
+            for track in &mut state.tracks {
+                track.archived_at = Some(at(1));
+            }
+        };
+        for change in [&gone as &dyn Fn(&mut StoredState), &archived] {
+            assert!(!sends(vec![track("wip")], change), "しまった Track");
+            assert!(!sends(vec![issue(1, "p")], change), "しまった Track の作業");
+        }
+        assert!(
+            !sends(vec![track("todo"), track("wip")], &gone),
+            "採用した Track と、しまった Track"
+        );
+        assert!(!sends(vec![project("p")], &as_is), "企画だけ");
+        assert!(
+            !sends(vec![track("wip"), project("p")], &as_is),
+            "採用した Track と、企画だけ"
+        );
+        assert!(
+            sends(vec![track("wip"), track("todo")], &as_is),
+            "どちらも採用した Track"
+        );
+        for targets in [
+            vec![track("wip"), track("idea")],
+            vec![track("idea"), track("wip")],
+            vec![issue(1, "p"), issue(2, "p")],
+        ] {
+            assert!(!sends(targets, &as_is), "片方は採用していない");
+        }
+        assert!(!sends(vec![issue(3, "p")], &as_is), "Track のない Issue");
+        assert!(
+            sends(vec![track("wip"), project("other")], &as_is),
+            "ほかの企画の結びつきは見ない"
+        );
+        assert!(!sends(vec![issue(1, "other")], &as_is), "ほかの企画だけ");
+        assert!(!sends(vec![], &as_is), "結びつきのないセッション");
     }
 
     #[test]

@@ -23,6 +23,10 @@ use deck_cli::{
     write_export, zsh_script,
 };
 use deck_cli::{
+    BOT_USAGE, BotAction, bot_lines, bot_release_command, change_bot, fetch_bot, parse_bot,
+    send_bot,
+};
+use deck_cli::{
     GATEWAY_READS_USAGE, gateway_reads_lines, parse_gateway_reads, run_gateway_reads_request,
 };
 use deck_cli::{
@@ -60,7 +64,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!(
-            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{SEARCH_STATS_USAGE}\n\n{PERF_USAGE}\n\n{EXPORT_USAGE}\n\n{WEEKLY_USAGE}\n\n{COST_USAGE}\n\n{RUN_TALLY_USAGE}\n\n{TIME_USE_USAGE}\n\n{HARNESS_USAGE}\n\n{MEASUREMENT_USAGE}\n\n{QUEUE_USAGE}\n\n{MCP_CALLS_USAGE}\n\n{OVERNIGHT_USAGE}\n\n{HOSTS_USAGE}\n\n{NOTIFY_USAGE}\n\n{MCP_SERVERS_USAGE}\n\n{GATEWAY_READS_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
+            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{SEARCH_STATS_USAGE}\n\n{PERF_USAGE}\n\n{EXPORT_USAGE}\n\n{WEEKLY_USAGE}\n\n{COST_USAGE}\n\n{RUN_TALLY_USAGE}\n\n{TIME_USE_USAGE}\n\n{HARNESS_USAGE}\n\n{MEASUREMENT_USAGE}\n\n{QUEUE_USAGE}\n\n{MCP_CALLS_USAGE}\n\n{OVERNIGHT_USAGE}\n\n{BOT_USAGE}\n\n{HOSTS_USAGE}\n\n{NOTIFY_USAGE}\n\n{MCP_SERVERS_USAGE}\n\n{GATEWAY_READS_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
         );
         return ExitCode::SUCCESS;
     }
@@ -127,6 +131,9 @@ fn main() -> ExitCode {
     }
     if first == Some("overnight") {
         return finish(run_overnight(&args, server));
+    }
+    if first == Some("bot") {
+        return finish(run_bot(&args, server));
     }
     if first == Some("hosts") {
         return finish(run_hosts(&args, server));
@@ -652,6 +659,31 @@ fn run_overnight(args: &[String], server: Option<String>) -> Result<(), CliError
         return print_json(&mode);
     }
     print_lines(overnight_lines(&mode, offset));
+    Ok(())
+}
+
+fn run_bot(args: &[String], server: Option<String>) -> Result<(), CliError> {
+    let cmd = parse_bot(args, server)?;
+    let status = match cmd.action {
+        BotAction::Status => fetch_bot(&cmd.server)?,
+        BotAction::Change { op, note, yes } => change_bot(
+            op,
+            note,
+            || fetch_bot(&cmd.server),
+            |command| send_bot(&cmd.server, command),
+            |text| yes || ask(text),
+            new_key,
+        )?,
+        BotAction::Release { item, evidence } => {
+            let seen = fetch_bot(&cmd.server)?;
+            let command = bot_release_command(&seen, &item, evidence, new_key())?;
+            send_bot(&cmd.server, &command)?.status
+        }
+    };
+    if cmd.json {
+        return print_json(&status);
+    }
+    print_lines(bot_lines(&status, local_utc_offset()));
     Ok(())
 }
 

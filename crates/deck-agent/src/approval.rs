@@ -10,10 +10,37 @@
 use deck_api::{SessionId, Timestamp};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::fmt;
 
-/// 起動世代。同じ Deck セッションを起動し直すたびに増える。旧世代の回答は新世代に届かない。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct LaunchGeneration(pub u64);
+/// 起動世代：起動ごとに新しく作る UUID。大小は比べない。旧世代の回答は新世代に届かない。
+///
+/// 数え上げる番号にすると、サービスを起動し直したときに同じ値がまた出て、前の起動の判断待ちと要求 ID が重なる。
+/// 停止ポートの実行世代（数値）とは別のもの。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LaunchGeneration(pub u128);
+
+impl LaunchGeneration {
+    /// 小文字の UUID だけを読む。保存した文字列とそのまま比べられるように、ほかの書き方は受けない。
+    pub fn parse(text: &str) -> Option<Self> {
+        let hex: String = text.split('-').collect();
+        let generation = Self(u128::from_str_radix(&hex, 16).ok()?);
+        (generation.to_string() == text).then_some(generation)
+    }
+}
+
+impl fmt::Display for LaunchGeneration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hex = format!("{:032x}", self.0);
+        let parts = [
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..],
+        ];
+        f.write_str(&parts.join("-"))
+    }
+}
 
 /// provider（Codex）の turn ID。元の世代で確認できたものだけを持つ。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -565,6 +592,23 @@ mod tests {
             cancel_representable: true,
             decline_representable: true,
             reopen: None,
+        }
+    }
+
+    #[test]
+    fn a_generation_is_exactly_one_lower_case_uuid() {
+        let text = "0b1e4f7a-0000-4c3d-8e9f-00000000002a";
+        let read = LaunchGeneration::parse(text).unwrap();
+        assert_eq!(read.to_string(), text);
+        for bad in [
+            "",
+            "42",
+            "0b1e4f7a00004c3d8e9f00000000002a",
+            "0B1E4F7A-0000-4C3D-8E9F-00000000002A",
+            "0b1e4f7a-0000-4c3d-8e9f-00000000002a-",
+            "+b1e4f7a-0000-4c3d-8e9f-00000000002a",
+        ] {
+            assert_eq!(LaunchGeneration::parse(bad), None, "{bad}");
         }
     }
 

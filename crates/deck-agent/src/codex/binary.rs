@@ -189,8 +189,9 @@ fn may_write(me: &Me, owner: u32, group: u32, mode: u32) -> bool {
 }
 
 /// 権限の表を越えて、書けるか書けるようにできる特権（`CAP_CHOWN`・`CAP_DAC_OVERRIDE`・`CAP_FOWNER`・
-/// `CAP_SETUID`）。ほかの特権は、ふつうの構成でも付くことがあるので見ない。
-const OVERRIDES: u64 = 1 | 1 << 1 | 1 << 3 | 1 << 7;
+/// `CAP_SETGID`・`CAP_SETUID`）。ほかは見ない（ふつうの構成でも付くものがある。`CAP_SYS_ADMIN` で上から
+/// mount できることなど、管理者がサービスに強い特権を足したときの抜け道は残る）。
+const OVERRIDES: u64 = 1 | 1 << 1 | 1 << 3 | 1 << 6 | 1 << 7;
 
 /// `/proc/<pid>/status` に、上の特権のどれかがあるか。効いていなくても、持っていれば効かせられる。
 fn has_override(status: &str) -> io::Result<bool> {
@@ -202,10 +203,19 @@ fn has_override(status: &str) -> io::Result<bool> {
     Ok(held & OVERRIDES != 0)
 }
 
-/// 所属するグループは、プロセスに付いているものだけを見る（`sg` などで後から入れるものは見えない）。
 fn writable_by_me(path: &Path, meta: &Metadata) -> io::Result<bool> {
-    #[cfg(target_os = "linux")]
-    if has_override(&fs::read_to_string("/proc/thread-self/status")?)? {
+    // Linux のほかでは特権を見ない（ACL を調べられないので、どのみち断る）。
+    let status = match cfg!(target_os = "linux") {
+        true => fs::read_to_string("/proc/thread-self/status")?,
+        false => "CapPrm: 0".to_string(),
+    };
+    writable_with(&status, path, meta)
+}
+
+/// `status` は、動かしている自分の `/proc/<pid>/status`。所属するグループは、プロセスに付いているものだけを見る
+/// （`sg` などで後から入れるものは見えない）。
+fn writable_with(status: &str, path: &Path, meta: &Metadata) -> io::Result<bool> {
+    if has_override(status)? {
         return Ok(true);
     }
     let mut groups: Vec<u32> = rustix::process::getgroups()?
@@ -367,6 +377,7 @@ pub(super) mod tests {
             ("0000000000000001", true),
             ("0000000000000002", true),
             ("0000000000000008", true),
+            ("0000000000000040", true),
             ("0000000000000080", true),
         ] {
             assert_eq!(status(held).unwrap(), expected, "{held}");
@@ -521,6 +532,53 @@ pub(super) mod tests {
                 assert!(found.is_unchanged());
             },
         );
+    }
+
+    /// 特権があれば、権限の表では書けない場所も断る。
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_held_privilege_makes_a_system_file_writable() {
+        as_plain_user(
+            "codex::binary::tests::a_held_privilege_makes_a_system_file_writable",
+            || {
+                let path = Path::new("/usr/bin/env");
+                let meta = fs::symlink_metadata(path).unwrap();
+                let ask = |held: &str| writable_with(&format!("CapPrm:\t{held}\n"), path, &meta);
+                assert!(!ask("0").unwrap());
+                assert!(ask("40").unwrap());
+                assert!(!writable_by_me(path, &meta).unwrap());
+            },
+        );
+    }
+
+    /// カーネルには、実際の利用者でなく、効いている利用者の権限で答えさせる。
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_kernel_answers_with_the_effective_privileges() {
+        const TEST: &str = "codex::binary::tests::the_kernel_answers_with_the_effective_privileges";
+        const AGAIN: &str = "DECK_TEST_REAL_UID";
+        if std::env::var_os(AGAIN).is_none() {
+            // 2つの利用者を分けて起こすには、root と `setpriv` が要る。
+            if !rustix::process::geteuid().is_root() {
+                return;
+            }
+            let me = format!("/proc/{}/exe", std::process::id());
+            let output = Command::new("setpriv")
+                .args(["--ruid=65534", &me, "--exact", TEST])
+                .env(AGAIN, "1")
+                .output();
+            let Ok(output) = output else { return };
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(text.contains("1 passed"), "{output:?}");
+            return;
+        }
+        assert!(rustix::process::geteuid().is_root() && !rustix::process::getuid().is_root());
+        let path = Path::new("/usr/bin/env");
+        let other = Me {
+            uid: u32::MAX - 1,
+            groups: Vec::new(),
+        };
+        assert!(writable(&other, path, &fs::symlink_metadata(path).unwrap()).unwrap());
     }
 
     #[test]

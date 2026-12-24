@@ -23,6 +23,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::Service;
+use crate::redact::redacted;
 use crate::service::lock;
 
 /// 使い方の読み出しの入口。
@@ -134,7 +135,7 @@ impl McpUsage {
     /// `tools/call` に答えた。`defined` はそのサーバーの今の定義（`tools/list` の `tools`）、
     /// `text` は返した本文。返却の見積もりを返す。
     ///
-    /// 定義にある名前は、いつも自分の名前で数える。定義にない名前は [`MAX_NAME_CHARS`] 文字に切り、
+    /// 定義にある名前は、いつも自分の名前で数える。定義にない名前は、伏字に通してから [`MAX_NAME_CHARS`] 文字に切り、
     /// [`MAX_UNKNOWN_NAMES`] 個までは自分の名前で、超えた分は [`OTHER_TOOLS`] で数える。
     pub(crate) fn called(
         &self,
@@ -152,7 +153,8 @@ impl McpUsage {
         let name = if known {
             tool.to_string()
         } else {
-            let name: String = tool.chars().take(MAX_NAME_CHARS).collect();
+            // 呼ぶ側が書いた文字なので、鍵が入っていても外に出さない（#920）。切ると形が崩れるので、先に伏せる。
+            let name: String = redacted(tool).chars().take(MAX_NAME_CHARS).collect();
             if server.tools.contains_key(&name) {
                 name
             } else if server.unknown_names < MAX_UNKNOWN_NAMES {
@@ -488,6 +490,22 @@ mod tests {
         assert_eq!(other.calls, 64 + 5 - MAX_UNKNOWN_NAMES as u64);
         let t0 = tools.iter().find(|t| t.name == "t0").unwrap();
         assert_eq!(t0.calls, 2);
+    }
+
+    /// ない道具の名前に入った鍵は、切られる所にまたがっていても出さない（#920）。
+    #[test]
+    fn secrets_in_unknown_names_are_hidden() {
+        let usage = McpUsage::new(at(0));
+        let secret = format!("ghp_{}", "a1B2".repeat(9));
+        let straddling = format!("{} {secret}", "x".repeat(MAX_NAME_CHARS - 20));
+        for name in [&secret, &straddling] {
+            usage.called(McpServer::Cloud, name, &json!([]), "x", true);
+        }
+        let report = usage.report(at(1), &[definitions(McpServer::Cloud, json!([]))]);
+        assert_eq!(report.servers[0].tools.len(), 2);
+        let text = serde_json::to_string(&report).unwrap();
+        assert!(!text.contains("ghp_"), "{text}");
+        assert!(text.contains("[伏字: GitHub のトークン]"), "{text}");
     }
 
     #[test]

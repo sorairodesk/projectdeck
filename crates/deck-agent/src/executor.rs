@@ -18,8 +18,8 @@ use crate::machine::Machine;
 use crate::otel::TraceExport;
 use crate::{
     AgentError, ApprovalAnswer, ApprovalAnswerPlan, ApprovalAnswerSessionError, ApprovalExpiry,
-    ExecutorRoute, ExpireApprovalErrorKind, ExpiryPlan, ImageInput, LaunchGeneration, LaunchSpec,
-    LimitSeen, PauseStop, PauseView, PermissionDecision, RecoveryTarget,
+    ExecutorRoute, ExpireApprovalErrorKind, ExpiryPlan, ImageInput, LaunchGeneration, LaunchInputs,
+    LaunchSpec, LimitSeen, PauseStop, PauseView, PermissionDecision, RecoveryTarget, Supervision,
 };
 
 /// コーディングエージェントの CLI 1種類。
@@ -52,11 +52,6 @@ pub trait Executor: Send + Sync + fmt::Debug {
         host: HostId,
         pid: u32,
     ) -> Box<dyn ExecutorSession>;
-    /// 起動の前に CLI の版が確定している必要があるか。`true` の実行役（Codex）は、版が読めるまで（起動の
-    /// 期限の枠内で）待ち、読めなければ起動しない。Claude は読めなくても起動する（今までどおり）。
-    fn requires_verified_version(&self) -> bool {
-        false
-    }
     /// 子孫（子プロセスが始めたプロセス）が消えるまで、終了も実行枠の解放も待つか。
     ///
     /// `true` なら、直接の子が終わっても、子孫の停止を確認するまで、終わりの出来事を出さず、実行枠を空けない。
@@ -69,6 +64,20 @@ pub trait Executor: Send + Sync + fmt::Debug {
     fn route(&self) -> ExecutorRoute {
         ExecutorRoute::ClaudeCode
     }
+    /// 起動の入力（実行役が従う設定のファイルなど）を読む。[`Self::prepare_launch`] に I/O をさせないために分ける。
+    /// 検査をしない実行役は `None`。
+    fn inspect_launch(&self, _spec: &LaunchSpec) -> Option<LaunchInputs> {
+        None
+    }
+    /// もう一度読み、[`Self::prepare_launch`] が見たときから変わっていないかを確かめる。検査を通った内容から起こす
+    /// 実行役（[`PreparedLaunch::program`] を決めるもの）だけに、起こす直前と、準備ができた後に聞く。
+    fn recheck_launch(
+        &self,
+        _spec: &LaunchSpec,
+        _prepared: &PreparedLaunch,
+    ) -> Result<(), LaunchPreparationError> {
+        Ok(())
+    }
     /// 起動の前の検査（v2.9 §2.1）。同期・I/Oなしで、実行先・argv・環境・実効の承認方針と sandbox を決める。
     /// 失敗したらプロセスを起動せず、他の実行役へ自動で代わらない。既定は、検査をしない実行役（Claude）のためのもので、
     /// 失敗しない。argv は決めずに空で返し、起動役が [`Self::args`] で作る（指示のファイルを読むので、ここでは呼ばない）。
@@ -79,7 +88,7 @@ pub trait Executor: Send + Sync + fmt::Debug {
     ) -> Result<PreparedLaunch, LaunchPreparationError> {
         Ok(PreparedLaunch {
             program: None,
-            version: request.cli_version.clone(),
+            version: None,
             cwd: request.spec.cwd.clone(),
             argv: Vec::new(),
             env: self
@@ -87,10 +96,10 @@ pub trait Executor: Send + Sync + fmt::Debug {
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect(),
-            env_remove: Vec::new(),
             approval_policy: None,
             sandbox: None,
             required_capabilities: Vec::new(),
+            inputs: None,
         })
     }
 }
@@ -115,8 +124,10 @@ pub struct ResumeBinding {
 pub struct LaunchPreparationRequest<'a> {
     pub spec: &'a LaunchSpec,
     pub kind: LaunchKind,
-    /// 起動の前に読んだ CLI の版（読めなければ `None`）。
-    pub cli_version: Option<String>,
+    /// この起動の終わりを、何を単位に確かめられるか（[`crate::CliLauncher::supervision`]）。
+    pub supervision: Supervision,
+    /// 起動の入力を読んだ結果（[`Executor::inspect_launch`]）。
+    pub inputs: Option<LaunchInputs>,
     /// `kind == Resume` のとき、保存済みの束縛。
     pub resume: Option<ResumeBinding>,
 }
@@ -138,23 +149,26 @@ pub enum SandboxMode {
     DangerFullAccess,
 }
 
-/// 検査を通った起動の内容。秘密の値は持たない。
+/// 検査を通った起動の内容。`env` にはプロファイルの値がそのまま入るので、記録や画面に出さない。
 ///
-/// 今は、断るかどうかと、断らなかったときの方針の記録だけに使う。**起動は、まだこの値からは組み立てない。**
-/// 検査をしない実行役（Claude）では、`argv` は空、`program` は `None` で、「決めていない」の意味。
+/// `program` があれば、起動はこの値だけから組み立てる（[`crate::CliLauncher::launch_prepared`]）。検査をしない
+/// 実行役（Claude）では `program` は `None`、`argv` は空で、「決めていない」の意味。起動は今までどおり
+/// [`LaunchSpec`] から組み立てる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedLaunch {
-    /// 検証済みの実行先。`None` は既存どおり launcher の `program`。
+    /// 検証済みの実行先（絶対パス）。`None` は既存どおり launcher の `program`。
     pub program: Option<std::path::PathBuf>,
+    /// 実行先の版。版を決めない実行役は `None`。
     pub version: Option<String>,
     pub cwd: std::path::PathBuf,
     pub argv: Vec<String>,
-    /// 許可する環境変数（キーと値）。
+    /// 許可する環境変数（キーと値）。`program` があるときは、親の環境を引き継がず、これだけを渡す。
     pub env: Vec<(String, String)>,
-    pub env_remove: Vec<String>,
     pub approval_policy: Option<ApprovalPolicy>,
     pub sandbox: Option<SandboxMode>,
     pub required_capabilities: Vec<String>,
+    /// 検査した起動の入力。
+    pub inputs: Option<LaunchInputs>,
 }
 
 /// 起動の前の検査で断った理由。
@@ -170,6 +184,8 @@ pub enum LaunchPreparationError {
     ResumeBindingMismatch,
     /// ホストの隔離（承認後も効くもの）を独立に確認できない。
     HostIsolationUnverified,
+    /// 実行ごとの cgroup で動かせないので、子孫まで終わったことを確かめられない。
+    SupervisionUnavailable,
 }
 
 impl LaunchPreparationError {
@@ -184,6 +200,7 @@ impl LaunchPreparationError {
             Self::CapabilityUnavailable => "capability_unavailable",
             Self::ResumeBindingMismatch => "resume_binding_mismatch",
             Self::HostIsolationUnverified => "host_isolation_unverified",
+            Self::SupervisionUnavailable => "supervision_unavailable",
         }
     }
 }
@@ -204,6 +221,8 @@ pub enum ReadinessStage {
     Initialize,
     /// 認証の確認待ち（30秒）。
     Auth,
+    /// 効いている設定の読み返しの応答待ち（30秒。thread の開始の前と後の2回）。
+    Settings,
     /// `thread/start`・`thread/resume` の応答待ち（30秒）。
     Thread,
 }
@@ -296,7 +315,7 @@ pub trait ExecutorSession: Send {
     fn readiness(&self) -> Readiness {
         Readiness::Ready
     }
-    /// この起動世代（[`crate::CliRuntime`] が採番して渡す）。Claude は使わない。
+    /// この起動の世代（[`LaunchSpec::generation`]）。Claude は使わない。
     fn set_generation(&mut self, _generation: LaunchGeneration) {}
     /// 承認の経路。
     fn route(&self) -> ExecutorRoute {

@@ -2,7 +2,7 @@
 //!
 //! 状態の持ち方は知らない。取って返す、または出来事を渡すだけ。
 
-use deck_api::{ApiError, Detail, EventEnvelope, IdempotencyKey, Rev, StateRoute};
+use deck_api::{ApiError, Detail, EventEnvelope, IdempotencyKey, Rev, SCREEN_HEADER, StateRoute};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasm_bindgen::JsCast as _;
@@ -14,6 +14,7 @@ use crate::base::ClientError;
 use crate::deck;
 
 mod attention;
+mod bot_control;
 mod cloud;
 mod devices;
 mod dot;
@@ -27,6 +28,7 @@ mod projects;
 mod releases;
 mod reports;
 mod schedules;
+mod screen_photos;
 mod search_log;
 mod send_queue;
 mod sessions;
@@ -38,6 +40,7 @@ mod ui_pick;
 mod vault;
 
 pub use attention::*;
+pub use bot_control::*;
 pub use cloud::*;
 pub use devices::*;
 pub use dot::*;
@@ -51,6 +54,7 @@ pub use projects::*;
 pub use releases::*;
 pub use reports::*;
 pub use schedules::*;
+pub use screen_photos::*;
 pub use search_log::*;
 pub use send_queue::*;
 pub use sessions::*;
@@ -200,6 +204,38 @@ pub async fn fetch_perf(days: u32) -> Result<deck_api::PerfReport, ClientError> 
 /// 検索の質の集計（直近 `days` 日）。
 pub async fn fetch_search_stats(days: u32) -> Result<deck_api::SearchStats, ClientError> {
     json_call("GET", &crate::search_stats::api_path(days), None).await
+}
+
+/// Deck の画面からだと分かる見出し（[`SCREEN_HEADER`]）を付けて呼ぶ。本文があれば `POST`、なければ `GET`。
+/// サービスは、この印のある要求だけを人のものとみなす。`screen` は口ごとに決まった値。
+async fn screen_call<T: DeserializeOwned>(
+    path: &str,
+    screen: &str,
+    body: Option<String>,
+) -> Result<T, ClientError> {
+    screen_call_within(path, screen, body, REQUEST_TIMEOUT_MS).await
+}
+
+async fn screen_call_within<T: DeserializeOwned>(
+    path: &str,
+    screen: &str,
+    body: Option<String>,
+    timeout_ms: u32,
+) -> Result<T, ClientError> {
+    let headers = Headers::new().map_err(offline)?;
+    headers.set(SCREEN_HEADER, screen).map_err(offline)?;
+    let init = RequestInit::new();
+    init.set_method("GET");
+    init.set_signal(Some(&AbortSignal::timeout_with_u32(timeout_ms)));
+    if let Some(body) = body {
+        init.set_method("POST");
+        headers
+            .set("content-type", "application/json")
+            .map_err(offline)?;
+        init.set_body(&JsValue::from_str(&body));
+    }
+    init.set_headers(&headers);
+    decode(&fetch(path, &init).await?).await
 }
 
 async fn decode<T: DeserializeOwned>(response: &Response) -> Result<T, ClientError> {

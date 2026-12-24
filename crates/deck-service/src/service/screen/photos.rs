@@ -15,7 +15,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use deck_api::{SessionId, Timestamp, TrackId};
+use deck_api::{PhotoState, PhotoWidth, SessionId, Timestamp, TrackId, TrackPhoto};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -38,15 +38,17 @@ pub(super) struct Stamp {
     pub files: Option<String>,
 }
 
+/// git の失敗を記録し、画面に出せるわけを返す。
+fn failed(error: ReadError) -> String {
+    eprintln!(
+        "deck-service: 画面のファイルを読めない: {}: {}",
+        error.shown, error.detail
+    );
+    format!("画面のファイルを読めない: {}", error.shown)
+}
+
 /// `worktree` の今の様子を、`until` までに読む。`patterns` は画面のファイルの形（空なら、決めていない）。
 pub(super) fn stamp(worktree: &Path, patterns: &[String], until: Instant) -> Result<Stamp, String> {
-    let failed = |error: ReadError| {
-        eprintln!(
-            "deck-service: 画面のファイルを読めない: {}: {}",
-            error.shown, error.detail
-        );
-        format!("画面のファイルを読めない: {}", error.shown)
-    };
     let Prepared { git, root } = worktree_diff::prepare(worktree, until).map_err(failed)?;
     let head = git
         .run(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
@@ -57,10 +59,7 @@ pub(super) fn stamp(worktree: &Path, patterns: &[String], until: Instant) -> Res
     if patterns.is_empty() {
         return Ok(Stamp { head, files: None });
     }
-    let patterns: Vec<String> = patterns
-        .iter()
-        .map(|pattern| format!(":(top,glob){pattern}"))
-        .collect();
+    let patterns = pathspecs(patterns);
     let mut arguments = vec![
         "ls-files",
         "-z",
@@ -141,6 +140,52 @@ pub(super) fn stamp(worktree: &Path, patterns: &[String], until: Instant) -> Res
     })
 }
 
+/// `worktree` の画面のファイルが、起点（`bases` のうち `HEAD` に一番近いもの）から変わっているか。起点が
+/// 分からなければ、変わっていないとみなす。
+pub(super) fn changed(
+    worktree: &Path,
+    bases: &[String],
+    patterns: &[String],
+    until: Instant,
+) -> Result<bool, String> {
+    let Prepared { git, .. } = worktree_diff::prepare(worktree, until).map_err(failed)?;
+    let Some(base) = worktree_diff::pick_base(&git, bases).map_err(failed)? else {
+        return Ok(false);
+    };
+    let patterns = pathspecs(patterns);
+    let since = [
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=dirty",
+        &base.merge_base,
+        "--",
+    ];
+    let new = ["ls-files", "--others", "--exclude-standard", "--"];
+    for command in [&since[..], &new[..]] {
+        let mut arguments = command.to_vec();
+        arguments.extend(patterns.iter().map(String::as_str));
+        let out = git.run(&arguments).map_err(failed)?;
+        if !out.ok() && !out.cut {
+            return Err(failed(ReadError::git(out.stderr.trim().to_owned())));
+        }
+        if !out.stdout.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 画面のファイルの形を、git に渡す形にする。
+fn pathspecs(patterns: &[String]) -> Vec<String> {
+    patterns
+        .iter()
+        .map(|pattern| format!(":(top,glob){pattern}"))
+        .collect()
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -155,6 +200,9 @@ pub(super) struct Note {
     pub head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<String>,
+    /// `files` を作った、画面のファイルの形。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<String>,
 }
 
 /// 写真の名前に付ける幅。
@@ -182,6 +230,87 @@ pub(super) fn keep(photos: &Path, photo: &Photo, note: &Note) -> io::Result<()> 
     tidy(&dir, note.taken_at.unix_secs());
     remove_old(photos, SystemTime::now());
     Ok(())
+}
+
+/// `track` の、幅ごとにいちばん新しい写真と、その様子（PC、スマホの順）。
+pub(super) fn newest(photos: &Path, track: &TrackId) -> Vec<(PhotoWidth, String, Note)> {
+    let dir = folder(photos, track);
+    let names: Vec<String> = fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    let widths = [
+        (PhotoWidth::Pc, Width::Pc),
+        (PhotoWidth::Phone, Width::Phone),
+    ];
+    widths
+        .into_iter()
+        .filter_map(|(shown, width)| {
+            let end = format!("-{}", suffix(width));
+            names
+                .iter()
+                .filter_map(|name| {
+                    let id = name.strip_suffix(".json")?;
+                    id.strip_suffix(&end)?.parse::<i64>().ok()?;
+                    let note: Note =
+                        serde_json::from_slice(&fs::read(dir.join(name)).ok()?).ok()?;
+                    dir.join(format!("{id}.png"))
+                        .is_file()
+                        .then(|| (shown, id.to_owned(), note))
+                })
+                .max_by_key(|(_, _, note)| note.taken_at)
+        })
+        .collect()
+}
+
+/// `id` の写真の中身。`id` は要求に書いてあったままのもの。
+pub(super) fn read(photos: &Path, track: &TrackId, id: &str) -> io::Result<Vec<u8>> {
+    let known = id.split_once('-').is_some_and(|(at, width)| {
+        !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit()) && ["pc", "phone"].contains(&width)
+    });
+    if !known {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    fs::read(folder(photos, track).join(format!("{id}.png")))
+}
+
+/// 写真と比べる、今の様子。
+pub(super) struct Now<'a> {
+    /// 画面のファイルの形。
+    pub patterns: &'a [String],
+    /// 「アプリを見る」の worktree の今の様子と、そこで動く作業のセッション。読めなければ、そのわけ。
+    pub place: Result<(Stamp, Vec<SessionId>), String>,
+}
+
+/// 写真を撮ったときの画面のファイルを、`now` と比べる。
+pub(super) fn compare((width, id, note): (PhotoWidth, String, Note), now: &Now<'_>) -> TrackPhoto {
+    const UNKNOWN: PhotoState = PhotoState::Unknown;
+    let (state, reason) = match &now.place {
+        _ if now.patterns.is_empty() => (
+            UNKNOWN,
+            "どれが画面のファイルかを決めていない。Deck の設定（screen.json の files）で決める",
+        ),
+        _ if note.patterns != now.patterns => (
+            UNKNOWN,
+            "撮ったあとに、どれが画面のファイルかの決め方が変わった",
+        ),
+        Err(why) => (UNKNOWN, why.as_str()),
+        Ok((stamp, _)) if stamp.files == note.files => (PhotoState::Current, ""),
+        Ok((_, sessions)) if !sessions.contains(&note.session) => (
+            UNKNOWN,
+            "いま「アプリを見る」で開くものとは別の作業のフォルダで撮った",
+        ),
+        Ok(_) => (PhotoState::Outdated, ""),
+    };
+    TrackPhoto {
+        id,
+        width,
+        taken_at: note.taken_at,
+        state,
+        reason: (!reason.is_empty()).then(|| reason.to_owned()),
+    }
 }
 
 /// 持ち主だけが読めるファイルとして、途中の形を見せずに書く。
@@ -355,6 +484,7 @@ mod tests {
                 taken_at: Timestamp::from_unix_secs(at).unwrap(),
                 head: None,
                 files: Some("f".into()),
+                patterns: vec!["p".into()],
             };
             keep(&photos, &photo, &note).unwrap();
         };

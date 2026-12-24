@@ -22,13 +22,13 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use deck_agent::{LaunchSpec, SCREEN_MCP_SERVER, SCREEN_SERVER_RANDOM};
-use deck_api::{SessionId, SessionRole, TrackId};
+use deck_api::{ApiError, SessionId, SessionRole, TrackId, TrackPhotos};
 use serde_json::{Value, json};
 
 use super::bot_control::gate::BotTarget;
 use super::restart_permission::bot_origin_ids;
-use super::tracks::track_session_ids;
-use super::{Ordering, Service, is_ended, lock};
+use super::tracks::{stored_track, track_session_ids};
+use super::{Ordering, Service, internal, is_ended, lock, not_found};
 use crate::screen::browser::{Nest, owner_is_gone, remove_leftovers};
 use crate::screen::build::{self, Build, BuildState, Silent};
 use crate::screen::page::{Act, Photo, Stopper, Width};
@@ -812,10 +812,11 @@ impl Service {
                 Ask::Look { under } => screen.page().look(under.as_deref()).map(ScreenReply::Text),
                 Ask::Act(act) => {
                     // 押すと別の文書へ移ることがある。直してから移ったときは、読み直した画面とも、前に読んだ
-                    // 画面（戻る・先読み）とも言えないので、開き直すまで写真を残さない。
+                    // 画面（戻る・先読み）とも言えないので、開き直すまで写真を残さない。印を読めなかったときは、
+                    // どのみち残せないので、読めなかったわけのほうを残す。
                     let same = open.opened.as_ref().is_ok_and(|(opened, _)| {
-                        opened.stamp.is_ok()
-                            && opened.is_like(&self.screen_seen(&caller, open.watched.port, until))
+                        opened.stamp.is_err()
+                            || opened.is_like(&self.screen_seen(&caller, open.watched.port, until))
                     });
                     let before = screen.page().documents();
                     let done = screen.page().act(act);
@@ -916,7 +917,7 @@ impl Service {
         opened: &Opened,
         now: (Seen, u64),
     ) -> Result<bool, String> {
-        let (track, _) = self.screen_track(&caller.session)?;
+        let (track, patterns) = self.screen_track(&caller.session)?;
         let (stamp, known) = same_screen(opened, now)?;
         let note = Note {
             track,
@@ -924,6 +925,7 @@ impl Service {
             taken_at: self.clock.now(),
             head: stamp.head,
             files: stamp.files,
+            patterns,
         };
         let setup = self.screens.setup.get().ok_or(GONE)?;
         let _keeping = lock(&self.screens.keeping);
@@ -932,6 +934,48 @@ impl Service {
             "Deck の置き場所に書けない".to_owned()
         })?;
         Ok(known)
+    }
+
+    /// `track` に残してある写真（[`deck_api::TRACK_PHOTOS_PATH`]）。今の画面のものかは、「アプリを見る」と同じ worktree の
+    /// 画面のファイルと比べる。
+    pub fn track_photos(&self, track: &TrackId) -> Result<TrackPhotos, ApiError> {
+        let project = {
+            let state = lock(&self.inner).store.state()?;
+            stored_track(&state, track)?.project.clone()
+        };
+        let setup = self.screens.setup.get();
+        let found = setup.map_or_else(Vec::new, |setup| photos::newest(&setup.photos, track));
+        let mut photos = Vec::new();
+        if let Some(setup) = setup.filter(|_| !found.is_empty()) {
+            let patterns = setup.settings.files.get(&project.0);
+            let patterns = patterns.map_or(&[][..], Vec::as_slice);
+            let place = self.preview_source_place(track);
+            let place = place.map_err(|error| error.message).and_then(|place| {
+                let stamp = photos::stamp(&place.dir, patterns, Instant::now() + STAMP_MAX)?;
+                Ok((stamp, place.sessions))
+            });
+            let now = photos::Now { patterns, place };
+            photos.extend(found.into_iter().map(|one| photos::compare(one, &now)));
+        }
+        Ok(TrackPhotos {
+            track: track.clone(),
+            enabled: setup.is_some(),
+            photos,
+        })
+    }
+
+    /// 写真の中身（[`deck_api::TRACK_PHOTO_PATH`]）。
+    pub fn track_photo(&self, track: &TrackId, id: &str) -> Result<Vec<u8>, ApiError> {
+        let setup = self.screens.setup.get();
+        let read = setup.map(|setup| photos::read(&setup.photos, track, id));
+        match read {
+            Some(Ok(png)) => Ok(png),
+            Some(Err(error)) if error.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!("deck-service: 画面の写真を読めない: {error}");
+                Err(internal("画面の写真を読めない"))
+            }
+            _ => Err(not_found("写真")),
+        }
     }
 
     /// 自分の worktree の dev server を始めて、ポートが開くのを待つ。返事の頭に付ける文を `head` に書く。
@@ -1275,5 +1319,6 @@ impl Ask {
 }
 
 mod photos;
+mod remind;
 #[cfg(test)]
 mod tests;

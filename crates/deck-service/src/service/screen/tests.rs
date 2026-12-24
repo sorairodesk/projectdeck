@@ -878,6 +878,39 @@ fn photos_are_kept_for_the_track() {
     press(&list, "前");
     let error = keep().unwrap_err();
     assert!(error.contains("変わってから"), "{error}");
+    // 直してから別の道のりを開いたときは、その前に開いた画面へは戻らない。
+    page(&path, "<p>一</p>");
+    deck.open(&token).unwrap();
+    page(
+        &path,
+        "<p>二</p><button onclick='history.go(-2)'>前の前</button>",
+    );
+    let second = json!({ "path": "/?2" });
+    let list = deck.call(&token, "screen_open", second).unwrap();
+    assert!(!press(&list, "前の前").contains("一"));
+    // 直す前に先読みしたものを、リンクの先に出さない。更新の時刻が古いファイルは、ブラウザが使い回す。
+    let ahead = |text: &str| {
+        let rules = r#"{"prefetch": [{"urls": ["/?3"], "eagerness": "immediate"}]}"#;
+        page(
+            &path,
+            &format!(
+                "<script type=speculationrules>{rules}</script><p>{text}</p><a href='/?3'>先</a>"
+            ),
+        );
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+        let file = fs::File::options()
+            .append(true)
+            .open(path.join("index.html"));
+        file.unwrap().set_modified(old).unwrap();
+    };
+    ahead("一");
+    deck.open(&token).unwrap();
+    thread::sleep(Duration::from_millis(500));
+    ahead("二");
+    let list = deck.open(&token).unwrap();
+    press(&list, "先");
+    let list = deck.call(&token, "screen_look", json!({})).unwrap();
+    assert!(list.contains("二") && !list.contains("一"), "{list}");
     // 直す → 移る → 元に戻す。
     page(&path, first);
     let list = deck.open(&token).unwrap();
@@ -889,7 +922,7 @@ fn photos_are_kept_for_the_track() {
     // ページが自分で読み直したあとと、開けなかったあとは、開き直すまで残さない。
     page(
         &path,
-        "<script>setTimeout(() => location.reload(), 1500)</script>",
+        "<p>三</p><script>if (!location.hash) setTimeout(() => { location.hash = 'x'; location.reload() }, 1500)</script>",
     );
     deck.open(&token).unwrap();
     thread::sleep(Duration::from_secs(2));
@@ -900,6 +933,137 @@ fn photos_are_kept_for_the_track() {
     let error = keep().unwrap_err();
     assert!(error.contains("画面を開けていない"), "{error}");
     deck.service.shutdown();
+}
+
+/// 画面のファイルを読めないときは、別の画面へ移っても、読めないわけを返す。
+#[test]
+#[ignore = "Chrome が要る"]
+fn a_photo_without_files_says_so_after_a_move() {
+    let deck = Deck::with_chrome_and(1, json!({ "p": ["nothing/**"] }));
+    let path = deck.worktree("a");
+    page(&path, "<a href='/?2'>次</a>");
+    let (token, id) = deck.session(&path);
+    deck.link(&TrackId("t".into()), &id);
+    let list = deck.open(&token).unwrap();
+    let at = &list[list.rfind("[e").unwrap() + 1..];
+    let press = json!({ "do": "click", "ref": &at[..at.find(']').unwrap()] });
+    deck.call(&token, "screen_act", press).unwrap();
+    let kept = json!({ "keep": true });
+    let error = deck.service.screen_call(&token, "screen_photo", &kept);
+    let error = error.unwrap_err();
+    assert!(error.contains("画面のファイルが1つもない"), "{error}");
+    deck.service.shutdown();
+}
+
+/// 画面のファイルを変えた bot の作業が Preview に進んだとき、今の画面の写真がそろっていなければ、1回だけ頼む。
+#[test]
+fn a_work_without_photos_is_asked_once() {
+    let deck = Deck::with_files(
+        Path::new("/nonexistent/chrome"),
+        1,
+        json!({ "p": ["index.html"] }),
+    );
+    let service = &deck.service;
+    let path = deck.worktree("a");
+    let git = |arguments: &[&str]| {
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&path)
+            .args(arguments)
+            .output();
+        assert!(git.unwrap().status.success(), "{arguments:?}");
+    };
+    git(&["update-ref", "refs/remotes/origin/develop", "HEAD"]);
+    let (_, id) = deck.session(&path);
+    let track = TrackId("t".into());
+    deck.link(&track, &id);
+    let wanted = || service.photos_wanted(&track).unwrap();
+    // 利用者が始めた作業と、画面を変えていない作業には頼まない。
+    page(&path, "<p>一</p>");
+    assert_eq!(wanted(), None);
+    by_bot(service, &id);
+    assert_eq!(wanted(), Some(id.clone()));
+    fs::rename(path.join("index.html"), path.join("other.html")).unwrap();
+    assert_eq!(wanted(), None);
+    page(&path, "<p>一</p>");
+    // コミットしても、起点とは違う。
+    let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    git(&["add", "index.html"]);
+    git(&[&who[..], &["commit", "-qm", "x"]].concat());
+    assert_eq!(wanted(), Some(id.clone()));
+
+    // 今の画面の写真が2枚そろっていれば、頼まない。
+    let keep = |width: Width| {
+        let patterns = vec!["index.html".to_owned()];
+        let until = Instant::now() + STAMP_MAX;
+        let stamp = photos::stamp(&path, &patterns, until).unwrap();
+        let note = Note {
+            track: track.clone(),
+            session: id.clone(),
+            taken_at: service.clock.now(),
+            head: None,
+            files: stamp.files,
+            patterns,
+        };
+        let photo = Photo {
+            width,
+            png: b"png".to_vec(),
+        };
+        photos::keep(&deck.dir.path().join(PHOTOS), &photo, &note).unwrap();
+    };
+    keep(Width::Pc);
+    assert_eq!(wanted(), Some(id.clone()));
+    keep(Width::Phone);
+    assert_eq!(wanted(), None);
+    page(&path, "<p>二</p>");
+    assert_eq!(wanted(), Some(id.clone()));
+
+    // 列が Preview に進んだときに頼む。動いている作業には、ターンのあとで渡す。
+    let record = |event: DeckEvent| {
+        let mut inner = lock(&service.inner);
+        let now = service.clock.now();
+        service.record(&mut inner, now, event).unwrap();
+    };
+    let session = {
+        let inner = lock(&service.inner);
+        let mut session = service.find_session(&inner, &id).unwrap();
+        session.state = SessionState::Working;
+        session
+    };
+    record(DeckEvent::SessionUpdated(session));
+    let asked = || {
+        let messages = lock(&service.inner).store.bot_messages().unwrap();
+        let messages = messages.into_iter().map(|one| one.message.text);
+        messages
+            .filter(|text| text.contains("screen_photo"))
+            .count()
+    };
+    let now = service.clock.now();
+    let item = json!({ "repo": { "owner": "o", "name": "r" }, "number": 1 });
+    let linked = json!({
+        "id": track, "project": "p", "title": "題", "column": "in_progress",
+        "links": [{ "item": { "kind": "issue", "data": item }, "origin": "auto" }],
+        "created_at": now, "updated_at": now,
+    });
+    record(DeckEvent::TrackUpdated(
+        serde_json::from_value(linked).unwrap(),
+    ));
+    service.advance_track_progress().unwrap();
+    assert_eq!(asked(), 0);
+    let work = json!({
+        "work": { "project": "p", "repo": { "owner": "o", "name": "r" }, "issue": 1 },
+        "title": "題", "column": "in_progress",
+        "pr": { "number": 2, "url": "https://example.com/2", "state": "open" },
+    });
+    record(DeckEvent::WorkUpdated(
+        serde_json::from_value(work).unwrap(),
+    ));
+    service.advance_track_progress().unwrap();
+    assert_eq!(asked(), 1);
+    service.ask_for_photos(&track);
+    assert_eq!(asked(), 1);
+    end(service, &id);
+    assert_eq!(wanted(), None);
 }
 
 /// いっぱいなら、途中でないものを閉じて空ける。途中のものは閉じない。
