@@ -1,4 +1,4 @@
-# switch.sh と switch-pause.sh が読み込む、偽の deck-service・systemctl と場面の用意。
+# switch.sh・switch-pause.sh・switch-pause-held.sh が読み込む、偽の deck-service・systemctl と場面の用意。
 # 本物の deck-service と systemctl は使わず、偽物を渡す。待ち受けはこのPCの中の空いたポートだけ。
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,6 +36,8 @@ hasnt() { [[ "$out" != *"$1"* ]] || fail "出力に「$1」がある"; }
 #   no-active       1度目の起動の間だけ、deckctl が active.json を書けないようにする
 #   busy            作業中のセッションの数（なければ 0）
 #   drain           GET /v2/drain の返事。なければ、ドレインを持たない版になる
+#   drain-later     ドレインに入ったあとの GET /v2/drain の返事（なければ drain のまま）
+#   drain-fails     ドレインに入るが、POST の返事は誤りにする
 cat >"$FAKE/bin/deck-service" <<'PY'
 #!/usr/bin/env -S python3 -I
 import http.server, json, os, pathlib, signal, sqlite3, sys
@@ -68,6 +70,7 @@ block = pathlib.Path(os.environ["DECK_HOME"]) / "active.json.tmp"
 blocks = first and not standby and (how / "no-active").exists()
 if blocks:
     block.mkdir()
+draining = False
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/v2/state":
@@ -75,15 +78,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             working = {"state": "working", "ownership": {"kind": "owned"}, "freshness": "fresh"}
             self.answer(json.dumps({"version": version, "sessions": [working] * busy}).encode())
         elif self.path == "/v2/drain" and (how / "drain").exists():
-            self.answer((how / "drain").read_bytes())
+            later = how / "drain-later"
+            self.answer((later if draining and later.exists() else how / "drain").read_bytes())
         else:
             self.answer(None)
     def do_POST(self):
+        global draining
+        draining = True
         body = self.rfile.read(int(self.headers["Content-Length"])).decode()
         with open(fake / "log", "a") as log:
             log.write(f"ドレイン {body}\n")
-        self.answer(b"{}")
+        self.answer(None if (how / "drain-fails").exists() else b"{}")
     def do_DELETE(self):
+        global draining
+        draining = False
         with open(fake / "log", "a") as log:
             log.write("ドレインを解く\n")
         self.answer(b"{}")
@@ -254,3 +262,40 @@ auto_scene() { # <名前>
     export DECK_AUTO_REMOTE="$upstream" DECK_AUTO_SETTLE=0 DECK_AGENT_CHECK=0
     touch "$FAKE/how/next/no-entry"
 }
+
+# 作業を一時停止して切り替える場面（#1237）。上限の1分を1秒に縮める。
+drains() { # <版の drain の中身を変える欄…>
+    drain_file drain "$@"
+}
+drains_later() { # <欄…>  ドレインに入ったあとの中身
+    drain_file drain-later "$@"
+}
+drain_file() { # <名前> <欄…>
+    python3 -I - "$FAKE/how/new/$1" "${@:2}" <<'PY'
+import json, sys
+out, *pairs = sys.argv[1:]
+status = {"can_pause": True, "blocking": 1, "unstarted": 0, "paused": 2,
+          "waiting_on": [{"session": "secret-id", "tool": "Bash", "secs": 7}],
+          "background": [{"kind": "local_bash", "secs": 9, "stopped": False},
+                         {"kind": "local_agent", "secs": 5, "stopped": True}]}
+for pair in pairs:
+    key, _, value = pair.partition("=")
+    status[key] = json.loads(value)
+json.dump(status, open(out, "w"))
+PY
+}
+pause_scene() { # <名前>
+    auto_scene "$1"
+    rm "$FAKE/how/next/no-entry"
+    echo 3 >"$FAKE/how/new/busy"
+    rm -f "$FAKE/how/new/drain-later" "$FAKE/how/new/drain-fails"
+    drains
+    export DECK_DRAIN_MINUTE_SECS=1 DECK_AUTO_DRAIN_POLL=1 DECK_AUTO_PAUSE_MINUTES=1
+    export DECK_AUTO_DRAIN_COOLDOWN_MINUTES=0
+    unset DECK_AUTO_PAUSE_TRIES DECK_AUTO_DRAIN_ON_TIMEOUT DECK_AUTO_DRAIN_MINUTES
+}
+row() { # <式>  記録の最後の行を見る
+    tail -1 "$DECK_HOME/auto/drain.jsonl" | python3 -I -c "import json,sys; r=json.load(sys.stdin); assert $1, r" ||
+        fail "記録が違う（$1）"
+}
+timeouts() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pause_timeouts", 0))' "$DECK_HOME/auto/auto.json"; }

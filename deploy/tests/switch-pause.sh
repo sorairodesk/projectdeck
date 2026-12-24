@@ -8,36 +8,6 @@ set -euo pipefail
 # shellcheck source=deploy/tests/switch-lib.sh
 . "$(dirname "$0")/switch-lib.sh"
 
-# 上限の1分を1秒に縮める。
-drains() { # <版の drain の中身を変える欄…>
-    python3 -I - "$FAKE/how/new/drain" "$@" <<'PY'
-import json, sys
-out, *pairs = sys.argv[1:]
-status = {"can_pause": True, "blocking": 1, "unstarted": 0, "paused": 2,
-          "waiting_on": [{"session": "secret-id", "tool": "Bash", "secs": 7}],
-          "background": [{"kind": "local_bash", "secs": 9, "stopped": False},
-                         {"kind": "local_agent", "secs": 5, "stopped": True}]}
-for pair in pairs:
-    key, _, value = pair.partition("=")
-    status[key] = json.loads(value)
-json.dump(status, open(out, "w"))
-PY
-}
-pause_scene() { # <名前>
-    auto_scene "$1"
-    rm "$FAKE/how/next/no-entry"
-    echo 3 >"$FAKE/how/new/busy"
-    drains
-    export DECK_DRAIN_MINUTE_SECS=1 DECK_AUTO_DRAIN_POLL=1 DECK_AUTO_PAUSE_MINUTES=1
-    export DECK_AUTO_DRAIN_COOLDOWN_MINUTES=0
-    unset DECK_AUTO_PAUSE_TRIES DECK_AUTO_DRAIN_ON_TIMEOUT DECK_AUTO_DRAIN_MINUTES
-}
-row() { # <式>  記録の最後の行を見る
-    tail -1 "$DECK_HOME/auto/drain.jsonl" | python3 -I -c "import json,sys; r=json.load(sys.stdin); assert $1, r" ||
-        fail "記録が違う（$1）"
-}
-timeouts() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pause_timeouts", 0))' "$DECK_HOME/auto/auto.json"; }
-
 pause_scene pause_quiet
 drains blocking=0
 run auto || fail "切り替えない"
@@ -80,42 +50,19 @@ PY
     [ "$(timeouts)" = 1 ] || fail "回数が $(timeouts)"
 done
 
-# 始まっていない会話が残っているときと、様子を読めないときは、割り込まず、数えない。
-for held in unstarted=1 blocking=null; do
-    pause_scene "pause_held_${held%%=*}"
-    export DECK_AUTO_DRAIN_ON_TIMEOUT=interrupt DECK_AUTO_PAUSE_TRIES=1
-    drains "$held"
-    run auto || fail "失敗にした"
-    [ "$(active)" = new ] || fail "割り込んだ"
-    [ "$(timeouts)" = 0 ] || fail "数えた"
-done
-
-# 設定で、1回目に割り込む・割り込まない・一時停止を使わない・ドレインしない、を選べる。
+# 設定で、1回目から割り込める。
 pause_scene pause_interrupt
 export DECK_AUTO_DRAIN_ON_TIMEOUT=interrupt
 run auto || fail "失敗にした"
 [ "$(active)" = next ] || fail "1回目に割り込まない"
-pause_scene pause_never
-export DECK_AUTO_PAUSE_TRIES=0
-run auto && run auto && run auto || fail "失敗にした"
-[ "$(active)" = new ] || fail "割り込んだ"
-pause_scene pause_off
-export DECK_AUTO_PAUSE_MINUTES=0 DECK_AUTO_DRAIN_MINUTES=1
+# 手で切り替えて戻したら、前に数えた回数は使わない。
+pause_scene pause_there_and_back
 run auto || fail "失敗にした"
-grep -q 'ドレイン {"secs":660}' "$FAKE/log" || fail "今までのドレインでない"
-row 'not r["pause"] and r["paused"] is None'
-[ "$(timeouts)" = 0 ] || fail "一時停止を使わないのに数えた"
-pause_scene pause_no_drain
-export DECK_AUTO_DRAIN_MINUTES=0
+run switch --no-drain next || fail "切り替えない"
+run rollback || fail "戻せない"
 run auto || fail "失敗にした"
-! grep -q "ドレイン" "$FAKE/log" || fail "ドレインした"
-
-# 一時停止できない版（この直しの前の版、bot の停止中）は、今までのドレインで待つ。
-pause_scene pause_unable
-drains can_pause=false
-export DECK_AUTO_DRAIN_MINUTES=1
-run auto || fail "失敗にした"
-grep -q 'ドレイン {"secs":660}' "$FAKE/log" || fail "一時停止を頼んだ"
+[ "$(active)" = new ] || fail "切り替える前の回数で割り込んだ"
+[ "$(timeouts)" = 1 ] || fail "回数が $(timeouts)"
 
 # 手の switch も同じ。上限を過ぎたらやめ、--force なら割り込む。
 pause_scene pause_by_hand
@@ -130,5 +77,6 @@ has "上限の 20 分"
 grep -q 'ドレイン {"secs":1800,"pause":true}' "$FAKE/log" || fail "一時停止を頼んでいない"
 [ "$(active)" = next ] || fail "切り替えていない"
 row 'r["result"] == "interrupt"'
+hasnt "最初の指示は消える"
 
 echo "通った"

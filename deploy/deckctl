@@ -561,7 +561,7 @@ detach_if_inside_service() { # <コマンド> <引数…>
         -- "$(readlink -f "$0")" "$@" >/dev/null
     say "Deck の中から呼ばれたので、別のユニット $unit で動かした。進み具合: journalctl --user -u $unit -f"
     if [ "$1" = switch ]; then
-        say "切り替えは作業中のターンが終わるのを待つ（このセッションのターンも数える）。このターンを終えると進む"
+        say "切り替えは作業中のターンが終わるか、操作の切れ目で一時停止するのを待つ（このセッションも数える）。このターンを終えると進む"
     fi
     exit 0
 }
@@ -720,6 +720,10 @@ cmd_switch() {
             *)
                 if [ "$force" = 1 ]; then
                     drain_record interrupt
+                    local unstarted
+                    unstarted="$(drain_number "$DRAIN_LAST" unstarted)"
+                    [ "$unstarted" = 0 ] ||
+                        say "まだ始まっていない会話が $unstarted 個ある。その最初の指示は消えるので、切り替えたあとに送り直す"
                     say "上限の $minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。--force なので割り込んで切り替える（次の版が同じ会話を続ける）"
                 else
                     drain_record postpone
@@ -1037,7 +1041,7 @@ auto_drain() { # start <秒> [pause] | stop
     api="$(active_target api)"
     [ -n "$api" ] || return 1
     case "$1" in
-        start) curl_api -fsS -m 10 -o /dev/null -X POST -H 'Content-Type: application/json' \
+        start) curl_api -fsS -m 30 -o /dev/null -X POST -H 'Content-Type: application/json' \
             -d "{\"secs\":$2${3:+,\"pause\":true}}" "http://$api/v2/drain" ;;
         stop) curl_api -fsS -m 30 -o /dev/null -X DELETE "http://$api/v2/drain" ;;
     esac
@@ -1085,6 +1089,19 @@ except Exception:
     print("unknown")' "$1"
 }
 
+# 上限に届いたとき、残った操作に割り込んでよいか。まだ始まっていない会話があるとき、途中で一時停止できなくなった
+# とき（bot を停止した）、様子を読めないときは、割り込まない。
+drain_interruptible() { # <様子>
+    python3 -I -c '
+import json, sys
+try:
+    status = json.loads(sys.argv[1])
+    ok = status["can_pause"] is True and type(status["blocking"]) is int and int(status["unstarted"]) == 0
+except Exception:
+    ok = False
+sys.exit(not ok)' "$1"
+}
+
 # ドレインの様子の、数の欄（読めなければ 0）。
 drain_number() { # <様子> <欄>
     python3 -I -c '
@@ -1110,16 +1127,18 @@ except Exception:
     last = {}
 # 見送ったときに失ったのは、一時停止が止めたものだけ。切り替えると、残りも失う。
 lost = [b for b in last.get("background") or [] if result != "postpone" or b.get("stopped")]
+# 一時停止を使わないドレインでは、残った操作と失った裏の作業を見ていない。0件と読めないように null にする。
+seen = isinstance(last.get("waiting_on"), list)
 row = {
     "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
     "result": result,
     "pause": bool(pause),
     "sessions": int(first) if first.isdigit() else None,
     "waited_secs": int(waited),
-    "still_running": [{"tool": w.get("tool"), "secs": w.get("secs")} for w in last.get("waiting_on") or []],
+    "still_running": [{"tool": w.get("tool"), "secs": w.get("secs")} for w in last["waiting_on"]] if seen else None,
     "paused": last.get("paused"),
-    "paused_secs": int(paused_secs),
-    "lost_background": [{"kind": b.get("kind"), "secs": b.get("secs")} for b in lost],
+    "paused_secs": int(paused_secs) if seen else None,
+    "lost_background": [{"kind": b.get("kind"), "secs": b.get("secs")} for b in lost] if seen else None,
 }
 try:
     rows = open(out).read().splitlines()[-999:]
@@ -1155,9 +1174,13 @@ drain_until_quiet() { # <上限の分> [pause]
     DRAIN_BUSY="$(auto_busy_sessions)"
     [ "$DRAIN_BUSY" = 0 ] && return 0
     DRAIN_FIRST="$DRAIN_BUSY"
-    auto_drain start $((minutes * 60 + 600)) "$DRAIN_PAUSE" || return 1
-    DRAIN_STARTED=1
+    # 返事が来なくても、版はドレインに入っていることがある。入れたままにすると期限まで作業が止まるので、解いてやめる。
     trap 'auto_drain stop || true' EXIT
+    if ! auto_drain start $((minutes * 60 + 600)) "$DRAIN_PAUSE"; then
+        drain_release
+        return 1
+    fi
+    DRAIN_STARTED=1
     if [ -n "$DRAIN_PAUSE" ]; then
         say "ドレインに入った: 作業中のセッション $DRAIN_BUSY 個を、今の操作が終わったところで一時停止する（上限 $minutes 分。切り替えのあとに続きを頼む）"
     else
@@ -1376,9 +1399,10 @@ cmd_auto() {
         [ -n "$since" ] || since="$started"
         # 同じ版のまま、一時停止の上限に続けて届いた回数。切り替わったあと（手で切り替えたときも）と、間のあいた
         # 古い記録は数えない。main が進んで切り替える先が替わっても、数え続ける。
-        local timeouts=0 at hold=0
+        local timeouts=0 at hold=0 running
+        running="$current $(active_field switched_at)"
         at="$(auto_state pause_at)"
-        if [ "$(auto_state pause_version)" = "$current" ] && [ -n "$at" ] &&
+        if [ "$(auto_state pause_version)" = "$running" ] && [ -n "$at" ] &&
             ((started - at <= (cooldown + drain_minutes) * 60 + 1800)); then
             timeouts="$(auto_state pause_timeouts)"
             timeouts="${timeouts:-0}"
@@ -1398,9 +1422,9 @@ cmd_auto() {
         esac
         now="$(date +%s)"
         if [ -n "$pause" ]; then
-            # 始まっていない会話の最初の指示は、割り込むと消える。残っている間（と、様子を読めないとき）は割り込まず、
-            # 回数にも数えない。
-            if [ "$DRAIN_BUSY" = unknown ] || (($(drain_number "$DRAIN_LAST" unstarted) > 0)); then
+            # 始まっていない会話の最初の指示は、割り込むと消える。bot の停止中は、割り込んだ作業を次の版が起こせない。
+            # どちらも割り込まず、回数にも数えない。
+            if ! drain_interruptible "$DRAIN_LAST"; then
                 hold=1
             else
                 timeouts=$((timeouts + 1))
@@ -1427,7 +1451,7 @@ cmd_auto() {
         # 数えていない見送りでは、前の回の時刻のまま残す（間があけば、古い回数として使われなくなる）。
         local counted=()
         if [ -n "$pause" ] && ((hold == 0)); then
-            counted=("pause_timeouts=$timeouts" "pause_at=$now" "pause_version=$current")
+            counted=("pause_timeouts=$timeouts" "pause_at=$now" "pause_version=$running")
         fi
         auto_record "$commit" busy "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）" \
             "busy_since=$since" "postponed_at=$now" "tries=$((tries - 1))" ${counted[@]+"${counted[@]}"}
