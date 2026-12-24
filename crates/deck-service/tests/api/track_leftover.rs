@@ -1,8 +1,8 @@
 //! 作業は終わったのに Done に入らない Track と、後ろで待つ作業（#808）。
 
-use deck_store::{BotMessageState, BotOutboxStore, QueueTarget};
-
 use crate::common::*;
+
+const DOT: &str = "project-p";
 
 /// 残った Track の知らせの、頭に続く文。
 const HEAD: &str = "PR が merge されたまま残っている Track";
@@ -279,20 +279,11 @@ async fn leave_many(h: &Harness, n: u32) {
     }
 }
 
-/// bot がまだ受け取っていない知らせの文。
-fn queued(store: &SqliteStore) -> Vec<String> {
-    let dot = QueueTarget::Coordinator(CoordinatorId("project-p".into()));
-    let rows = store.bot_messages_for(&dot).unwrap();
-    rows.into_iter()
-        .filter(|row| row.state == BotMessageState::Waiting)
-        .map(|row| row.message.text)
-        .collect()
-}
-
 /// 残った Track が多いときは5件ずつ送り、前の分を bot が受け取るまで次を入れない。
 #[tokio::test]
 async fn many_left_tracks_are_told_five_at_a_time() {
-    let (_dir, h, store) = on_disk();
+    let h = served(MemoryStore::default(), None);
+    h.service.poll_works().unwrap();
     add_dot(&h).await;
     leave_many(&h, 7).await;
     // bot をターンの途中にして、知らせを受け取れなくする。
@@ -309,7 +300,7 @@ async fn many_left_tracks_are_told_five_at_a_time() {
     for _ in 0..3 {
         h.service.watch_leftover_tracks().unwrap();
     }
-    assert_eq!(queued(&store).len(), 5);
+    assert_eq!(h.coordinator_queue(DOT).await.len(), 5);
     assert!(sent(&h, HEAD).is_empty());
 
     // bot が前の5件を受け取ったあとに、残りの2件を入れる。
@@ -324,33 +315,51 @@ async fn many_left_tracks_are_told_five_at_a_time() {
         SessionRole::Coordinator,
     );
     h.service.watch_leftover_tracks().unwrap();
-    assert_eq!(queued(&store).len(), 2);
-}
-
-/// ファイルのデータベースの Harness と、同じデータベースを読む口。
-fn on_disk() -> (tempfile::TempDir, Harness, SqliteStore) {
-    let dir = tempfile::tempdir().unwrap();
-    let location = StoreLocation {
-        database: dir.path().join("deck.sqlite3"),
-        backup_dir: dir.path().join("backups"),
-    };
-    let h = served(SqliteStore::open(location.clone()).unwrap(), None);
-    h.service.poll_works().unwrap();
-    let store = SqliteStore::open(location).unwrap();
-    (dir, h, store)
+    assert_eq!(h.coordinator_queue(DOT).await.len(), 2);
 }
 
 /// 止めているあいだは、順番待ちにも入れない（再開したときに古い知らせが届かないように）。
 #[tokio::test]
 async fn nothing_is_queued_while_the_bot_is_paused() {
-    let (_dir, h, store) = on_disk();
+    let h = served(MemoryStore::default(), None);
+    h.service.poll_works().unwrap();
     add_dot(&h).await;
     leave_many(&h, 1).await;
-    pause(&h);
+    pause_bot(&h);
     h.service.watch_leftover_tracks().unwrap();
     h.advance(40 * 60);
     h.service.watch_leftover_tracks().unwrap();
-    assert!(queued(&store).is_empty());
+    assert!(h.coordinator_queue(DOT).await.is_empty());
+}
+
+/// ドレインと、リポジトリの保護のあいだも、順番待ちに入れない。解けたら知らせる。
+#[tokio::test]
+async fn nothing_is_queued_while_draining_or_while_the_repository_is_protected() {
+    let h = served(MemoryStore::default(), None);
+    h.service.poll_works().unwrap();
+    add_dot(&h).await;
+    leave_many(&h, 1).await;
+    let live = h.start(SessionRole::Work, "live").await.session.id;
+    h.service.watch_leftover_tracks().unwrap();
+    h.advance(30 * 60);
+
+    h.service.start_drain(600).unwrap();
+    h.service.watch_leftover_tracks().unwrap();
+    assert!(h.coordinator_queue(DOT).await.is_empty(), "ドレイン");
+    h.service.stop_drain().unwrap();
+
+    register_sessions(&h, Some(&live));
+    pause_bot(&h);
+    cancel_bot_pause(&h);
+    assert!(h.service.bot_running());
+    h.service.watch_leftover_tracks().unwrap();
+    assert!(h.coordinator_queue(DOT).await.is_empty(), "保護");
+
+    register_sessions(&h, None);
+    h.service.bot_drive().unwrap();
+    resolve_bot_holds(&h).unwrap();
+    round(&h);
+    assert_eq!(sent(&h, HEAD).len(), 1);
 }
 
 /// bot がいないあいだと、止めているあいだは送らずに待つ。
@@ -366,58 +375,16 @@ async fn the_notice_waits_for_a_bot_and_for_a_paused_bot() {
     assert!(sent(&h, HEAD).is_empty(), "bot がいない");
 
     add_dot(&h).await;
-    pause(&h);
+    pause_bot(&h);
     round(&h);
     h.advance(40 * 60);
     round(&h);
     assert!(sent(&h, HEAD).is_empty(), "bot を止めている");
 
-    resume(&h);
+    resume_bot(&h);
     round(&h);
     round(&h);
     assert_eq!(sent(&h, HEAD).len(), 1);
-}
-
-/// 所有者として、bot の停止か再開を頼む。
-fn command(h: &Harness, op: BotOperation, handoff_mode: Option<BotHandoffMode>, k: &str) {
-    let command = BotControlCommand {
-        op,
-        request_id: k.into(),
-        expected_revision: h.service.bot_status().unwrap().revision,
-        stop_generation: None,
-        reason: None,
-        note: None,
-        handoff_mode,
-        scopes: Vec::new(),
-        handoff_id: None,
-        operation_id: None,
-        hold_id: None,
-        execution_id: None,
-        execution_generation: None,
-        run_id: None,
-        run_attempt: None,
-        approval_id: None,
-        approval_kind: None,
-        evidence_ref: None,
-        link: None,
-        confirm: true,
-        grant_operation: None,
-        subject: None,
-    };
-    let owner = deck_service::BotActor::Owner("deck".into());
-    h.service.bot_command(&owner, "web", command).unwrap();
-}
-
-fn pause(h: &Harness) {
-    let without = Some(BotHandoffMode::Without);
-    command(h, BotOperation::Pause, without, "pause");
-    h.service.bot_drive().unwrap();
-    assert!(!h.service.bot_running());
-}
-
-fn resume(h: &Harness) {
-    command(h, BotOperation::Resume, None, "resume");
-    assert!(h.service.bot_running());
 }
 
 /// 起動の直後は、止まっていたあいだの変化をまだ知らないので、GitHub の取得が1回成功するまで待つ。
@@ -446,6 +413,12 @@ async fn the_notice_waits_for_the_first_fetch_after_a_start() {
     h.advance(60 * 60);
     round(&h);
     assert!(sent(&h, HEAD).is_empty(), "まだ取得していない");
+    // 取得が成功しないままでも、いつまでも待たない。
+    let failing = open();
+    round(&failing);
+    failing.advance(60 * 60);
+    round(&failing);
+    assert_eq!(sent(&failing, HEAD).len(), 1);
     // 止まっているあいだに Issue が閉じていた。
     h.works.lock().unwrap().works[0].column = Column::Done;
     h.service.poll_works().unwrap();

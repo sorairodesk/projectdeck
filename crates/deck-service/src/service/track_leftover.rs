@@ -13,8 +13,10 @@
 //!   ものは、止まりの見張り（`stall_watch.rs` の「作業中の Track の取り残し」）が同じ長さで同じことを頼むので、
 //!   重ねて知らせない。見張りは、状態の分からない PR（2段目より後の Track に残る、前の段の PR など）があると
 //!   待っているものとして飛ばすので、その Track はここで知らせる。
-//! - つないだ Issue の作業の PR が1つ以上 merge 済みで、つないだ PR に開いたものがない。Issue ごとの取得は、開いた
-//!   PR があればそれを選ぶので、状態の分からない PR（前の段の PR など）は開いていないものとする。
+//! - つないだ Issue の作業の PR が1つ以上 merge 済みで、つないだ PR に開いたものがない。状態の分かる PR は
+//!   Issue ごとに1つで、同じつなぎ方（`Refs` か、GitHub が閉じる対応と読む `Closes`）なら開いた PR が先に選ばれる
+//!   ので、状態の分からない PR（前の段の PR など）は開いていないものとする。まれに外れるので、bot には PR も
+//!   読んでから決めるよう頼む。
 //! - つないだ Issue が1つ以上開いている。
 //! - 動いているセッションがない（ターンの途中、起こす順番待ち、権限や入力の待ち、裏の作業、Deck の外で使って
 //!   いるもの）。Deck がこれから始めるもの（自動の開始の前、ホストの空き待ち）と、クラウドで作業するものも除く。
@@ -29,7 +31,8 @@
 //! - 企画に bot がいない、bot を止めている、リポジトリを保護している、ドレインの間は、送らずに待つ。待つあいだも
 //!   Track の動きは見続ける。
 //! - 起動してから GitHub の取得が1回成功するまでも待つ。止まっていたあいだに Issue が閉じたり、次の PR が開いたり
-//!   していることがあるため。
+//!   していることがあるため。一部のリポジトリだけ読めないままのこともあるので、[`FETCH_WAIT_SECS`] 秒たったら
+//!   待つのをやめる。
 //! - 1つの企画に1回に送るのは [`MAX_TRACKS`] 件まで。前の分を bot が受け取ってから、残りを送る。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -53,6 +56,8 @@ use crate::coordinator::coordinator_id;
 
 /// 条件がそろってから知らせるまで（30分）。
 pub(crate) const LEFTOVER_SECS: i64 = 30 * 60;
+/// 起動してから、GitHub の取得の成功を待つ長さ（30分）。
+const FETCH_WAIT_SECS: i64 = 30 * 60;
 /// 1つの企画に、1回に知らせる Track の数の上限。
 const MAX_TRACKS: usize = 5;
 /// 覚えのファイルの形の版。
@@ -84,6 +89,8 @@ struct LeftoversFile {
 pub(crate) struct TrackLeftovers {
     path: Option<PathBuf>,
     tracks: BTreeMap<TrackId, Leftover>,
+    /// 起動してから初めて見た時刻（メモリだけ）。
+    started: Option<Timestamp>,
 }
 
 impl TrackLeftovers {
@@ -105,6 +112,7 @@ impl TrackLeftovers {
         Self {
             path: Some(path),
             tracks: file.tracks,
+            started: None,
         }
     }
 
@@ -138,6 +146,7 @@ impl TrackLeftovers {
         outside: &Outside<'_>,
         now: Timestamp,
     ) -> Vec<&'s Track> {
+        self.started.get_or_insert(now);
         let before = self.tracks.clone();
         let mut kept = BTreeMap::new();
         let mut due = Vec::new();
@@ -411,10 +420,12 @@ impl Service {
     }
 
     /// 今、残った Track を知らせてよいか。bot が動いていて、切り替えの途中でなく、起動してから GitHub の作業を
-    /// 1回は取得できている。
+    /// 取得できているか、[`FETCH_WAIT_SECS`] 秒待ったとき。
     fn may_tell_leftovers(&self) -> bool {
         let fetched = lock(&self.inner).sources[0].last_success_at.is_some();
-        fetched && self.bot_running() && !self.draining()
+        let started = lock(&self.track_leftovers).started;
+        let waited = started.is_some_and(|at| at.secs_until(self.clock.now()) >= FETCH_WAIT_SECS);
+        (fetched || waited) && self.bot_running() && !self.draining()
     }
 
     /// 覚えを今の状態に合わせ、知らせる時が来た Track を返す。
@@ -510,6 +521,7 @@ mod tests {
             last_message_preview: None,
             started_at: None,
             restart_handling: None,
+            paused_for_update: None,
         }
     }
 
