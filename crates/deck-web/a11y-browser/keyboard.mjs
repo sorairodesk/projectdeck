@@ -1256,10 +1256,11 @@ async function threePanes({ fresh }, base, gaps) {
 }
 
 /// UI pick の欄を開いたとき（#895）：右上の道具が、ほかのボタンや文字に重ならないか。1760px 以上では、看板の3列が
-/// 1段のままか。上に知らせが出ているときも見る。閉じたら、bot の欄の高さが元へ戻るか（#1018）。
+/// 1段のままか。上に知らせが出ているときも見る。知らせが消えたあとと、UI pick の欄を閉じた
+/// あとも、bot の欄が画面の下まであるか（#1018）。
 async function pickPanel({ fresh }, base, gaps) {
   const flows = [];
-  // few は、カードを1枚にして、ページが画面より短いとき。閉じてもページの高さが変わらず、bot の欄の高さを決め直す
+  // few は、カードを1枚にして、ページが画面より短いとき。知らせが消えてもページの高さが変わらず、bot の欄の高さを決め直す
   // きっかけがいちばん少ない。
   for (const [width, bot, few] of [[960, false], [1100, false], [1279, false], [1280, false], [1280, true], [1760, true], [1760, true, true], [1920, true]]) {
     const context = await fresh({ width, height: 900 });
@@ -1287,6 +1288,26 @@ async function pickPanel({ fresh }, base, gaps) {
     const tall = () => page.evaluate(() => Math.round(document.body.getBoundingClientRect().height));
     await page.waitForTimeout(300);
     const before = bot ? await below() : 0;
+    // 上の知らせ。見本では出ないので、同じ形のものを本文の先頭に置く。
+    const showNotice = () => page.evaluate(() => {
+      const el = document.createElement("p");
+      el.className = "notice notice-amber";
+      el.textContent = "GitHub から取り直せませんでした。つながったら、もう一度取り直してください。";
+      document.querySelector("main").prepend(el);
+      return Math.round(el.getBoundingClientRect().width);
+    });
+    const hideNotice = () => page.evaluate(() => document.querySelector("main > .notice").remove());
+    /// 知らせが出て消えたあとも、bot の欄が画面の下まであるか。
+    const refits = async (label) => {
+      await showNotice();
+      await page.waitForTimeout(500);
+      const shown = await below();
+      await hideNotice();
+      await page.waitForTimeout(500);
+      const gone = await below();
+      say(label, Math.abs(shown - before) <= 1 && Math.abs(gone - before) <= 1, `下のあき はじめ ${before}px・知らせが出ている間 ${shown}px・消えたあと ${gone}px`);
+    };
+    if (bot) await refits("上の知らせが出て消えても、bot の欄が画面の下まである");
     if (few) say("ページが画面より長くない", (await tall()) <= 900, `${await tall()}px`);
     await page.keyboard.press("Alt+Shift+KeyP");
     await page.click(".works-name");
@@ -1299,28 +1320,19 @@ async function pickPanel({ fresh }, base, gaps) {
       if (width >= 1760) {
         say("看板の3列が1段で読める", shape.columns === 3 && shape.oneRow && shape.inside && shape.over <= 0, JSON.stringify(shape));
       }
-      // 上の知らせ。見本では出ないので、同じ形のものを本文の先頭に置く。
-      const notice = await page.evaluate(() => {
-        const el = document.createElement("p");
-        el.className = "notice notice-amber";
-        el.textContent = "GitHub から取り直せませんでした。つながったら、もう一度取り直してください。";
-        document.querySelector("main").prepend(el);
-        return Math.round(el.getBoundingClientRect().width);
-      });
+      const notice = await showNotice();
       await page.waitForTimeout(300);
       const over = await toolsOverlap(page);
       say("上に知らせが出ても、道具が重ならず、知らせが細くならない", over.length === 0 && notice >= 280, `知らせの幅 ${notice}px ${over.join(" / ")}`);
       if (bot) {
-        await page.evaluate(() => document.querySelector("main > .notice").remove());
-        await page.waitForTimeout(300);
-        const during = await below();
-        const long = await tall();
-        const parts = await page.evaluate(() => [...document.body.children].map((el) => `${el.tagName.toLowerCase()}.${el.className} ${Math.round(el.getBoundingClientRect().height)}px`).join("、"));
+        await hideNotice();
+        await page.waitForTimeout(500);
+        await refits("UI pick の欄を開いている間も、知らせが出て消えたあと、bot の欄が画面の下まである");
         await page.click('.up-panel [data-act="close"]');
         await page.waitForSelector("html:not(.up-with-panel)");
         await page.waitForTimeout(500);
         const after = await below();
-        say("UI pick の欄を閉じると、bot の欄が画面の下まで戻る", Math.abs(after - before) <= 1 && (width < 1760 || during !== before), `下のあき 開く前 ${before}px・開いている間 ${during}px・閉じたあと ${after}px／ページの高さ ${long}px → ${await tall()}px（開いている間の中身：${parts}）`);
+        say("UI pick の欄を閉じると、bot の欄が画面の下まで戻る", Math.abs(after - before) <= 1, `下のあき 開く前 ${before}px・閉じたあと ${after}px`);
       }
     }
     if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));

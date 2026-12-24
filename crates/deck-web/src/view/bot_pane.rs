@@ -132,7 +132,7 @@ pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl
 /// 欄は画面の上に貼り付く（sticky）が、ページを下へ送るまでは看板の見出しや知らせの下から始まる。
 /// 高さを画面の高さで決めると、その分だけ下が画面の外に出て、送るボタンが切れる（#372）。
 /// そこで欄の上の端の位置を測って `--pane-top` に入れ、高さは CSS でその残りにする。
-/// ページを送ったとき、画面の大きさが変わったとき、上の知らせが出入りしてページの高さが
+/// ページを送ったとき、画面の大きさが変わったとき、上の知らせが出入りしてページの高さか並べた枠の大きさが
 /// 変わったときに測り直す。値が変わらないときは書かない（貼り付いたあとは測るだけで済む）。
 fn fit_to_view(aside: NodeRef<Aside>) {
     let last = StoredValue::new(None::<i32>);
@@ -150,15 +150,11 @@ fn fit_to_view(aside: NodeRef<Aside>) {
         last.try_set_value(Some(top));
         let _ = node.style().set_property("--pane-top", &format!("{top}px"));
     };
-    effect(move |_| {
-        if aside.get().is_some() {
-            request_animation_frame(measure);
-        }
-    });
     let on_scroll = window_event_listener(leptos::ev::scroll, move |_| measure());
     let on_resize = window_event_listener(leptos::ev::resize, move |_| measure());
-    // ページの高さが変わったとき（上の知らせが出入りした）。見張りの中で測ると次の知らせが
-    // 回ってきて警告が出るので、測るのは次の描画の前にする。
+    // ページの高さか、並べた枠の大きさが変わったとき（上の知らせが出入りした、UI pick の欄を開け閉めした）。
+    // 中身が画面より短いページは高さが変わらないので、枠も見る（枠は本文の残りまで伸びる。200-board-layout.css）。
+    // 見張りの中で測ると次の知らせが回ってきて警告が出るので、測るのは次の描画の前にする。
     let on_change = Closure::<dyn FnMut()>::new(move || request_animation_frame(measure));
     let observer = ResizeObserver::new(on_change.as_ref().unchecked_ref()).ok();
     if let (Some(observer), Some(body)) = (
@@ -170,6 +166,17 @@ fn fit_to_view(aside: NodeRef<Aside>) {
         observer.observe(&body);
     }
     let watch = StoredValue::new_local(observer.map(|observer| (observer, on_change)));
+    effect(move |_| {
+        let Some(node) = aside.get() else {
+            return;
+        };
+        request_animation_frame(measure);
+        watch.try_with_value(|watch| {
+            if let (Some((observer, _)), Some(split)) = (watch, node.parent_element()) {
+                observer.observe(&split);
+            }
+        });
+    });
     on_cleanup(move || {
         on_scroll.remove();
         on_resize.remove();
