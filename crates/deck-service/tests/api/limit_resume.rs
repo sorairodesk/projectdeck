@@ -1431,3 +1431,97 @@ async fn only_a_person_at_the_screen_switches_the_setting() {
         read(send(LIMIT_RESUME_CANCEL_PATH, vec![bearer], body).await).await;
     assert!(left.stops.is_empty());
 }
+
+/// 枠の戻りを待つ作業の会話は、bot の「動いている作業」に数えない。いくつあっても、ほかの Track の取り残しを
+/// 知らせる（#1705）。
+#[tokio::test]
+async fn work_waiting_for_the_limit_does_not_hide_other_stalls() {
+    let (h, app) = alone().await;
+    h.works
+        .lock()
+        .unwrap()
+        .works
+        .extend((3..=6).map(|n| work_summary(n, Column::Todo)));
+    h.service.poll_works().unwrap();
+    for n in 3..=6 {
+        let track = TrackId(track_id(&h, n).await);
+        let change = UpdateTrackRequest {
+            column: Some(Column::Todo),
+            ..track_change(&format!("todo{n}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &change).await).await;
+    }
+    let mut ids = Vec::new();
+    for n in [6, 1, 2, 3] {
+        let id = started(&h, &app, n, "opus").await;
+        let track = track_id(&h, n).await;
+        let change = UpdateTrackRequest {
+            column: Some(Column::InProgress),
+            ..track_change(&format!("wip{n}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &change).await).await;
+        if n == 6 {
+            // #6 は、会話が終わって PR もないまま残る。
+            h.emit(vec![
+                finished(&id, "t", false),
+                in_state(&id, SessionState::Idle),
+            ]);
+        } else {
+            ids.push(id);
+        }
+        h.advance(200);
+    }
+    for (n, id) in ids.iter().enumerate() {
+        stop_by_limit(&h, id, &format!("l{n}"));
+    }
+    look(&h);
+    assert_eq!(states(&h).await, [LimitStopState::Waiting; 3]);
+    for _ in 0..8 {
+        h.service.watch_stalls().unwrap();
+        look(&h);
+        h.advance(300);
+    }
+    assert_eq!(told(&h, "作業が動いていません"), 1);
+}
+
+/// bot 自身が利用枠の戻りを待つ間は、「知らせ直しても始まらない」と利用者に聞かない（#1705）。
+#[tokio::test]
+async fn a_bot_waiting_for_its_limit_is_not_a_stall() {
+    let (h, _app) = alone().await;
+    let path = "/v2/coordinators/project-p/messages";
+    let sent = h.say(path, "進めて", "s1").await;
+    let id = sent.session.clone();
+    let at = |state| {
+        let mut bot = session(&id.0, state);
+        bot.role = Some(SessionRole::Coordinator);
+        bot.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+        bot.host = HostId(HERE.into());
+        DeckEvent::SessionUpdated(bot)
+    };
+    let refused = |turn: &str, left: i64| {
+        let hit = LimitSignal::Hit(limit(&h, RateLimitKind::Session, left));
+        signal(&h, &id, turn, hit);
+        h.emit(vec![
+            at(SessionState::Working),
+            finished(&id, turn, true),
+            at(SessionState::Idle),
+        ]);
+    };
+    const LIMIT: i64 = 4 * 3_600;
+    refused(&sent.outcome.turn_id.clone().unwrap().0, LIMIT);
+    for n in 1..=20 {
+        h.advance(6 * 60);
+        let before = h.sent_to(&id).len();
+        h.service.notify_todo_tracks().unwrap();
+        h.service.watch_stalls().unwrap();
+        h.service.tick_coordinators();
+        // 枠が戻る前に渡った知らせは断られる。
+        if h.sent_to(&id).len() > before {
+            refused(&format!("x{n}"), LIMIT - n * 360);
+        }
+    }
+    assert_eq!(states(&h).await, [LimitStopState::Waiting]);
+    let open = h.state().await.attention;
+    let stalls = open.iter().filter(|a| a.id.0.starts_with("stall:"));
+    assert_eq!(stalls.count(), 0, "{open:?}");
+}

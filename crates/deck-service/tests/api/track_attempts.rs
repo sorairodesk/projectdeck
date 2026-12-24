@@ -863,7 +863,7 @@ async fn a_resume_names_the_pr_notice_that_was_held() {
         h.service.advance_merge_queue().unwrap();
         let failed = ci == CiState::Failed;
         assert_eq!(h.sent_to(&worker).len(), usize::from(failed), "{ci:?}");
-        let named = format!("PR の知らせを渡す作業のセッション（ID {worker}）");
+        let named = format!("続けるかを利用者に聞く）作業のセッション（ID {worker}）");
         assert_eq!(resumed[0].contains(&named), failed, "{}", resumed[0]);
         assert_eq!(
             resumed[0].contains("send_to_session で続けてください"),
