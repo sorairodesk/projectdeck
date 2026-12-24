@@ -16,7 +16,7 @@
 //! 送らなかった知らせは種類ごとの数だけメモリに持ち、次に dot へ送る発言の終わりに1行で添える
 //! （[`DotWorkers::take_quiet_line`]）。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -217,6 +217,46 @@ pub(super) fn pr_finished(state: &StoredState, session: &SessionId) -> bool {
         && prs
             .iter()
             .all(|pr| matches!(pr.state, PrState::Merged | PrState::Closed))
+}
+
+/// `session` の作業の、merge か close で終わった PR（URL）。会話が利用枠切れで止まったときに残し、[`finished_since`]
+/// で比べる。会話が Issue に紐づけば、同じ Track のほかの Issue だけの PR は、この会話の作業ではないので入れない。
+pub(super) fn ended_prs(state: &StoredState, session: &SessionId) -> BTreeSet<String> {
+    let mine: Vec<&WorkRef> = state
+        .bindings
+        .iter()
+        .filter(|b| &b.session == session)
+        .filter_map(|b| match &b.target {
+            BindingTarget::Work(work) => Some(work),
+            BindingTarget::Track(_) | BindingTarget::Project(_) => None,
+        })
+        .collect();
+    let of_others = |pr: &PrRef| {
+        let shows = |w: &&WorkSummary| w.pr.as_ref().is_some_and(|other| other.url == pr.url);
+        let (own, others): (Vec<&WorkSummary>, Vec<&WorkSummary>) = state
+            .works
+            .iter()
+            .filter(shows)
+            .partition(|w| mine.contains(&&w.work));
+        !mine.is_empty() && own.is_empty() && !others.is_empty()
+    };
+    bound_prs(state, session)
+        .into_iter()
+        .filter(|pr| matches!(pr.state, PrState::Merged | PrState::Closed) && !of_others(pr))
+        .map(|pr| pr.url.clone())
+        .collect()
+}
+
+/// 会話が止まったあとに、作業の PR が merge か close で終わり、開いたものもないか。`ended` は、止まったときの
+/// [`ended_prs`]。前からの PR は、Issue を段に分けたときの前の段のものかもしれないので、終わったと見なさない。
+/// `ended` を残していない前の版の記録は、今の様子だけで決める。
+pub(super) fn finished_since(
+    state: &StoredState,
+    session: &SessionId,
+    ended: Option<&BTreeSet<String>>,
+) -> bool {
+    pr_finished(state, session)
+        && ended.is_none_or(|before| !ended_prs(state, session).is_subset(before))
 }
 
 /// 送らなかった知らせの数を1行にする。なければ `None`。
