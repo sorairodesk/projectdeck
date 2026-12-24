@@ -1177,15 +1177,14 @@ where
     }
 
     fn begin_close(&mut self, session: &SessionId) -> Result<(), AgentError> {
+        if self.launcher.executor().route() != ExecutorRoute::CodexAppServer {
+            return self.close(session);
+        }
         // 会話になる前に失敗した子は、もう止めている。
         if self.unreaped.contains_key(session) {
             return Err(AgentError::NotReaped);
         }
-        let handle = self.handle(session)?;
-        if handle.sup.reclaim.is_none() {
-            return self.close(session);
-        }
-        let told = handle.reclaimed;
+        let told = self.handle(session)?.reclaimed;
         self.ask_to_end(session);
         if told {
             // 終わりはもう渡してある。

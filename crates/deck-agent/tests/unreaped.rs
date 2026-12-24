@@ -363,6 +363,25 @@ fn the_kill_is_sent_again_until_it_works() {
     assert_eq!(ends(&events, &id), 1);
 }
 
+/// 待たない終わりの口も、Claude では `close` と同じ。回収待ちの子は、確かめ直して手放す。
+#[test]
+fn beginning_to_close_a_claude_is_the_same_as_closing_it() {
+    let launcher = Launcher::default();
+    let mut runtime = runtime(&launcher);
+    let id = runtime.start(LaunchSpec::work("/work")).unwrap().id;
+    let child = launcher.child(0);
+    child.ignores_eof.store(true, SeqCst);
+    child.kill_fails.store(u32::MAX, SeqCst);
+    assert_eq!(runtime.begin_close(&id), Err(AgentError::NotReaped));
+    child.kill_fails.store(0, SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while runtime.begin_close(&id).is_err() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(ends(&runtime.drain_events(), &id), 1);
+}
+
 /// 直接の子が消えて子孫だけが残ったときも、確かめ直すたびに送り直す。起動の途中で失敗した子には、読み取りの
 /// スレッドがないので、ほかに送るものがない。
 #[test]

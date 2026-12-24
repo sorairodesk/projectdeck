@@ -5,11 +5,14 @@ use std::time::{Duration, Instant};
 
 use deck_agent::{
     AgentError, AgentRuntime, ApprovalAnswerErrorKind, ApprovalSender, ExecutorRoute,
-    ExecutorSignal, Fence, ImageInput, LaunchGeneration, LaunchSpec, LimitSeen, PauseStop,
-    PauseView, PermissionDecision, RoutedRuntime, StartFrom, StartPermit, StartedSession,
-    WaitingMessages,
+    ExecutorSignal, Fence, ImageInput, LaunchGeneration, LaunchSpec, LimitSeen, LimitSignal,
+    PauseKind, PauseStop, PauseView, PermissionDecision, RoutedRuntime, StartFrom, StartPermit,
+    StartedSession, WaitingMessages,
 };
-use deck_api::{DeckEvent, SendOutcome, SessionId, TraceSpan};
+use deck_api::{
+    DeckEvent, HostId, MessageDelta, SendOutcome, SessionId, SpanKind, SpanStatus, Timestamp,
+    TraceSpan,
+};
 
 type Calls = Arc<Mutex<Vec<(&'static str, &'static str)>>>;
 
@@ -164,14 +167,25 @@ impl AgentRuntime for Side {
     }
     fn take_stops(&mut self) -> Vec<PauseStop> {
         self.log("take_stops");
-        Vec::new()
+        vec![PauseStop {
+            session: id(self.name),
+            at: Timestamp::from_unix_secs(0).unwrap(),
+            kind: PauseKind::Turn,
+            tools: Vec::new(),
+            agents: Vec::new(),
+            own_turn: false,
+            stopped_by_other: false,
+        }]
     }
     fn unstarted_sessions(&self) -> Vec<SessionId> {
         self.list("unstarted_sessions")
     }
     fn take_waiting(&mut self) -> Vec<WaitingMessages> {
         self.log("take_waiting");
-        Vec::new()
+        vec![WaitingMessages {
+            session: id(self.name),
+            messages: Vec::new(),
+        }]
     }
     fn finish_closing(&mut self) {
         self.log("finish_closing");
@@ -186,19 +200,48 @@ impl AgentRuntime for Side {
     }
     fn drain_events(&mut self) -> Vec<DeckEvent> {
         self.log("drain_events");
-        Vec::new()
+        vec![DeckEvent::MessageDelta(MessageDelta {
+            session: id(self.name),
+            turn_id: None,
+            text: String::new(),
+        })]
     }
     fn drain_spans(&mut self) -> Vec<TraceSpan> {
         self.log("drain_spans");
-        Vec::new()
+        vec![TraceSpan {
+            session: id(self.name),
+            span_id: String::new(),
+            parent_id: None,
+            turn_id: None,
+            kind: SpanKind::Turn,
+            name: String::new(),
+            status: SpanStatus::Ok,
+            started_at: Timestamp::from_unix_secs(0).unwrap(),
+            started_ms: 0,
+            duration_ms: None,
+            tokens: None,
+            waited_ms: None,
+            error: None,
+            detail: None,
+        }]
     }
     fn drain_limits(&mut self) -> Vec<LimitSeen> {
         self.log("drain_limits");
-        Vec::new()
+        vec![LimitSeen {
+            session: id(self.name),
+            host: HostId(String::new()),
+            model: None,
+            turn: None,
+            signal: LimitSignal::Allowed,
+        }]
     }
     fn drain_signals(&mut self) -> Vec<ExecutorSignal> {
         self.log("drain_signals");
-        Vec::new()
+        vec![ExecutorSignal::Refused {
+            session: id(self.name),
+            generation: LaunchGeneration(1),
+            reason: String::new(),
+        }]
     }
     fn live_sessions(&self) -> Vec<SessionId> {
         self.list("live_sessions")
@@ -348,13 +391,13 @@ fn every_call_reaches_the_side_of_its_session() {
     ];
     let whole: [(&str, Whole); 13] = [
         ("set_start_permit", |r| r.set_start_permit(Arc::new(Yes))),
-        ("take_stops", |r| drop(r.take_stops())),
-        ("take_waiting", |r| drop(r.take_waiting())),
+        ("take_stops", |r| assert_eq!(r.take_stops().len(), 2)),
+        ("take_waiting", |r| assert_eq!(r.take_waiting().len(), 2)),
         ("finish_closing", |r| r.finish_closing()),
-        ("drain_events", |r| drop(r.drain_events())),
-        ("drain_spans", |r| drop(r.drain_spans())),
-        ("drain_limits", |r| drop(r.drain_limits())),
-        ("drain_signals", |r| drop(r.drain_signals())),
+        ("drain_events", |r| assert_eq!(r.drain_events().len(), 2)),
+        ("drain_spans", |r| assert_eq!(r.drain_spans().len(), 2)),
+        ("drain_limits", |r| assert_eq!(r.drain_limits().len(), 2)),
+        ("drain_signals", |r| assert_eq!(r.drain_signals().len(), 2)),
         ("unstarted_sessions", |r| {
             assert_eq!(r.unstarted_sessions().len(), 2)
         }),
@@ -377,6 +420,7 @@ fn every_call_reaches_the_side_of_its_session() {
     let (mut runtime, calls) = routed(Duration::ZERO);
     runtime.start(spec("c", CLAUDE)).unwrap();
     runtime.start(spec("x", CODEX)).unwrap();
+    // `close_all` は別の試験で見る。あとの2つは、既定の実装が `approval_sender` を通る。
     let mut seen = vec!["close_all", "answer_approval", "expire_approval"];
     let taken = || std::mem::take(&mut *calls.lock().unwrap());
     taken();
