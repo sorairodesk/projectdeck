@@ -76,8 +76,9 @@ pub use config::{
     TailscaleIdentityConfig,
 };
 pub use config::{
-    CLAUDE_ACCOUNTS_FILE, CLAUDE_PRICES_FILE, ClaudeAccounts, SECOND_REVIEW_FILE,
-    SecondReviewSettings, load_claude_accounts, load_claude_prices, load_second_review,
+    CLAUDE_ACCOUNTS_FILE, CLAUDE_PRICES_FILE, CONFIG_SIDE_FILES, ClaudeAccounts,
+    SECOND_REVIEW_FILE, SecondReviewSettings, load_claude_accounts, load_claude_prices,
+    load_second_review,
 };
 pub use coordinator::{DotSettings, GLOBAL_COORDINATOR};
 pub use devices::{DeviceSettings, Devices, RemoteDevice, WorkHostError};
