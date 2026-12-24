@@ -61,6 +61,7 @@ mod measurement;
 mod merge_queue;
 mod preview;
 mod projects;
+mod release_candidates;
 mod reports;
 mod run_tally;
 mod search_log;
@@ -189,6 +190,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(search_log::routes())
         .merge(measurement::routes())
         .merge(idea_judgments::routes())
+        .merge(release_candidates::routes())
         .merge(export::routes())
         .merge(external_prs::routes())
         .merge(icon_suggest::routes())

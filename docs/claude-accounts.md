@@ -52,7 +52,7 @@ API では `GET /v2/claude-accounts`（選べるアカウントの名前と、�
 
 ## 窓口から読ませる
 
-既定でないアカウントの企画（研究室など）は、既定ではクラウドのエージェントの窓口（Duet・Muse など）に中身を出しません。企画ごとに「窓口から読んでよい」にすると、その企画のセッションの会話（`read_session`）、bot の便りの本文（`read_mailbox`・`read_events`）、セッションの名前（`list_sessions`）、判断待ちの中身（`read_attention`・`deck_state`）を出し、窓口からの答え（`answer_attention`）も受けます。詳しい形は [bot-gateway.md](bot-gateway.md#セッションを追うlist_sessionsread_events)。
+既定でないアカウントの企画（研究室など）は、既定ではクラウドのエージェントの窓口（Duet・Muse など）に中身を出しません。企画ごとに「窓口から読んでよい」にすると、その企画のセッションの会話（`read_session`）、bot の便りの本文（`read_mailbox`・`read_events`）、セッションの名前（`list_sessions`）、Idea の一括の判定の題・理由・問い・答え（`read_idea_judgments`）、判断待ちの中身（`read_attention`・`deck_state`）を出し、窓口からの答え（`answer_attention`）も受けます。詳しい形は [bot-gateway.md](bot-gateway.md#セッションを追うlist_sessionsread_events)。
 
 - 決めるのは利用者だけです。設定の API（`GET /v2/cloud/project-reads`、`PUT /v2/cloud/project-reads/{企画}` に `{"readable": true}` か `false`）と CLI（`deck-cli gateway-reads`）で変えます。どちらもサービスの API のトークンで入る口で、窓口（`/mcp-cloud`）の道具と統括 bot・作業セッションの道具からは変えられません。画面は後の段で足します。
 - 既定は読ませない（`false`）です。戻すと、次に読んだときから再び伏せます。

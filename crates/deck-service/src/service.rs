@@ -105,7 +105,10 @@ mod overlap_watch;
 mod overnight;
 mod overnight_decide;
 mod perf_watch;
+mod release_candidate;
 pub(crate) use merge_queue::is_promote;
+pub use release_candidate::ReleaseDesk;
+pub(crate) use release_candidate::is_release_ask;
 
 pub use fix_loop::{
     CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks, MAX_MINUTES_RANGE,
@@ -412,6 +415,8 @@ pub struct Service {
     idea_judgments: Mutex<idea_judgments::IdeaJudgments>,
     /// 判定役と材料の取得元。設定しなければ、判定は使えない。
     idea_judging: std::sync::OnceLock<IdeaJudging>,
+    /// main へ入れる前の材料（`release_candidate.rs`、#252）。設定しなければ使えない。
+    release_desk: std::sync::OnceLock<ReleaseDesk>,
     /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
@@ -997,6 +1002,7 @@ impl Service {
                 data_dir.join(idea_judgments::IDEA_JUDGMENTS_FILE),
             )),
             idea_judging: std::sync::OnceLock::new(),
+            release_desk: std::sync::OnceLock::new(),
             fix_loop: std::sync::OnceLock::new(),
             agent_plugins: std::sync::OnceLock::new(),
             track_progress: Mutex::default(),
@@ -1868,6 +1874,7 @@ fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), Ap
     calibration::check_calibration_answer(item, answer)?;
     integrity_watch::check_integrity_answer(item, answer)?;
     measurement::check_measurement_answer(item, answer)?;
+    release_candidate::check_release_answer(item, answer)?;
     if matches!(answer, AttentionAnswer::Choice(_)) && attention_timeout::refuses_proceeding(item) {
         return Err(
             ApiError::new(ApiErrorKind::Invalid, ROLLBACK_NEEDED_MESSAGE)

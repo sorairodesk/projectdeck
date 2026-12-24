@@ -591,7 +591,9 @@ impl Service {
         });
         match created {
             Ok(number) => Ok(Some(number)),
-            Err(Tracked::NotSent(why) | Tracked::Indeterminate(why)) => Err(why),
+            Err(Tracked::NotSent(why) | Tracked::Unreached(why) | Tracked::Indeterminate(why)) => {
+                Err(why)
+            }
             Err(_) => Ok(None),
         }
     }

@@ -16,6 +16,9 @@
   python3 .github/scripts/release_material.py --head <コミットか枝>          # main に入れる材料（Markdown）
   python3 .github/scripts/release_material.py --base main --head develop --json  # 同じ材料を JSON で
 
+deck-service も、この中身をそのまま組み込んで `--json` で動かす（crates/deck-sources/src/release.rs）。JSON の形と
+終わりの値を変えるときは、そちらも直す。
+
 終わりの値（スクリプトから使うとき）:
   0  全部読めた（検査が緑という意味ではない）
   1  材料は出したが、読めなかったものがある
@@ -35,8 +38,9 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from urllib.parse import quote
 
 OK, PARTIAL, ERROR_USAGE, ERROR_GITHUB = 0, 1, 2, 3
@@ -50,6 +54,11 @@ PER_PAGE = 100
 MAX_FILES = 3000
 WORKERS = 8
 RETRY_WAIT_SECS = 2
+
+# PR の本文の長さの上限（文字と、UTF-8 のバイト）。GitHub は 65536 文字まで。Deck は本文を `gh` の引数で渡し、Linux の
+# 引数1つは 128 KiB まで。
+PR_BODY_CHARS = 60_000
+PR_BODY_BYTES = 120_000
 
 # 変更履歴の見出し（出す順）。
 KINDS = {
@@ -734,6 +743,61 @@ def markdown(m: Material) -> str:
     return "\n".join(out) + "\n"
 
 
+# 写した文のうち、GitHub が人・Issue・HTML として読む文字と、その全角。`&` は文字の番号（`&#64;` など）の頭だけ。
+LIVE = (
+    # Markdown の打ち消し。残すと、`GH\-12` が GitHub の上では GH-12 に戻る。
+    (re.compile(r"\\"), "＼"),
+    (re.compile(r"&(?=#?\w+;)"), "＆"),
+    (re.compile(r"@"), "＠"),
+    (re.compile(r"<"), "＜"),
+    (re.compile(r"#(?=\d)"), "＃"),
+    (re.compile(r"(?i)GH-(?=\d)"), "GH－"),
+    (re.compile(r"://"), "：//"),
+)
+
+
+def inert(text: str) -> str:
+    """PR の題や本文の写しを、GitHub に出しても何も起きない文にする：人に知らせない、Issue を閉じない、後ろを
+    隠さない。コードの中かどうかは見分けない（前の行の書き方しだいで GitHub の見え方とずれるため）。"""
+    # 見えない文字を先に除く。あとで除くと、`@` と名前の間に挟んだものが消えて、効く形に戻る。
+    text = "".join(c for c in text if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp"))
+    for live, dead in LIVE:
+        text = live.sub(dead, text)
+    return text
+
+
+def inert_material(m: Material) -> Material:
+    """GitHub や人が書いた文を [`inert`] にした写し。スクリプトが自分で書く `#番号` は、リンクのまま残る。"""
+
+    def change(c: Change) -> Change:
+        todo = None if c.todo is None else [inert(line) for line in c.todo]
+        return replace(c, title=inert(c.title), todo=todo, unsure=[inert(line) for line in c.unsure])
+
+    def named(checks: dict[str, str]) -> dict[str, str]:
+        return {inert(name): value for name, value in checks.items()}
+
+    return replace(
+        m,
+        prs=[change(c) for c in m.prs],
+        unnumbered=[change(c) for c in m.unnumbered],
+        checks=m.checks and Checks(named(m.checks.required), named(m.checks.others), named(m.checks.secret)),
+        unread=[inert(item) for item in m.unread],
+    )
+
+
+def pr_body(m: Material) -> str:
+    """main への PR の本文に入れる材料。長すぎれば行の切れ目で切り、切ったと書く。"""
+    note = "\n**長いので、ここまでにした。続きは Deck の画面か、このスクリプトで見る。**\n"
+    chars, size = PR_BODY_CHARS - len(note), PR_BODY_BYTES - len(note.encode())
+    out = []
+    for line in markdown(inert_material(m)).splitlines(keepends=True):
+        chars, size = chars - len(line), size - len(line.encode())
+        if chars < 0 or size < 0:
+            return "".join(out) + note
+        out.append(line)
+    return "".join(out)
+
+
 def ref_name(text: str) -> str:
     # 空の名前では、1つのコミットではなく一覧の API を読んでしまう。
     if not text.strip():
@@ -776,7 +840,13 @@ def main(argv: list[str]) -> int:
         print(f"GitHub の返事の形が思っていたものと違う: {e!r}", file=sys.stderr)
         return ERROR_GITHUB
     if args.json:
-        print(json.dumps({"complete": not material.unread, **asdict(material)}, ensure_ascii=False, indent=2))
+        data = {
+            "complete": not material.unread,
+            **asdict(material),
+            "markdown": markdown(material),
+            "pr_body": pr_body(material),
+        }
+        print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         print(markdown(material), end="")
     if material.unread:

@@ -97,6 +97,7 @@ async fn agents_talk_to_the_bot_under_their_own_names() {
             "adopt_track",
             "read_attention",
             "answer_attention",
+            "read_idea_judgments",
             "list_sessions",
             "read_events",
             "read_mailbox"

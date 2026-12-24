@@ -173,9 +173,9 @@ pub struct MergeQueue {
     take_offs: Mutex<take_off::TakeOffs>,
     /// 定期の処理のこの回を始めたときの世代。書くと決めたあとに停止をまたいだら、送らない（#773）。
     permit: AtomicU64,
-    /// 引き戻したあとキューに戻し、自動マージが有効になるのを待っている PR（リポジトリと番号）と、待ち始めた
-    /// 時刻（[`withdraw`]）。
-    released: Mutex<HashMap<(String, u32), withdraw::Retry>>,
+    /// 引き戻したあとキューに戻し、自動マージが有効になるのを待っている PR（リポジトリと番号）の、head と待つ
+    /// 覚え（[`withdraw`]）。
+    released: Mutex<HashMap<(String, u32), (String, withdraw::Retry)>>,
     /// テストの案の判断待ちの覚え（[`test_ideas`]）。
     test_ideas: Mutex<test_ideas::Pending>,
     /// 2人目のレビュー担当（#685）。なければ1人目だけで読む。
@@ -524,6 +524,8 @@ impl Service {
                 .github
                 .pr(&config.repo, entry.pr.number().0)
                 .map_err(upstream)?;
+            // 衝突の解けた PR に付け外ししている途中の印でも、ここからは止めるための印になる。
+            self.keep_held(queue, config, pr.number);
             withdraw::stop_for_user(queue, config, &pr).map_err(upstream)?;
             entry.state = MergeQueueState::Removed;
             entry.updating_from = None;
@@ -671,7 +673,7 @@ impl Service {
         }
         self.release_returned(queue, config, open, unfinished)?;
         if config.catch_up {
-            self.restore_resolved(queue, config, open, unfinished);
+            self.restore_resolved(queue, config, open, unfinished)?;
             self.catch_up(queue, config, open);
         }
         if config.auto_enqueue {
@@ -798,7 +800,10 @@ impl Service {
                 self.note_revert(&config.repo, number, &pr.title, &pr.body);
                 return Ok(());
             }
-            PrState::Closed => Some("PR が閉じられたので外した".to_string()),
+            PrState::Closed => {
+                self.close_entered_review(&mut entry)?;
+                Some("PR が閉じられたので外した".to_string())
+            }
             PrState::Open | PrState::Draft if pr.base != entry.base => {
                 // 外せたと確かめるまで、件は終わらせない。
                 if !self.label_settled(queue, config, &entry, &pr) {

@@ -48,6 +48,7 @@ mod pressure;
 mod preview;
 mod preview_proxy;
 mod projects;
+mod release_candidates;
 mod reports;
 mod risk;
 mod run_outcomes;

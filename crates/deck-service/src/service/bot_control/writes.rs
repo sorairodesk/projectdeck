@@ -170,8 +170,10 @@ pub(crate) enum Tracked {
     Accepted,
     /// フェンス・保護・送り直しの間隔で断った。送っていない。
     Held,
-    /// 反映されないと確定した。次の回にやり直す。
+    /// 断られ、反映されないと確定した。次の回にやり直す。
     NotSent(String),
+    /// 接続できないか認証が切れていて、届いていない。次の回にやり直す。
+    Unreached(String),
     /// 送ったが結果が分からない。
     Indeterminate(String),
 }
@@ -519,7 +521,8 @@ impl Service {
         let tracked = match &result {
             IssueResult::Applied | IssueResult::Created(_) => Tracked::Applied,
             IssueResult::Accepted => Tracked::Accepted,
-            IssueResult::NotSent { why, .. } => Tracked::NotSent(why.clone()),
+            IssueResult::NotSent { why, refused: true } => Tracked::NotSent(why.clone()),
+            IssueResult::NotSent { why, .. } => Tracked::Unreached(why.clone()),
             IssueResult::Indeterminate(why) => Tracked::Indeterminate(why.clone()),
         };
         self.bot_issue_finish(&ticket, result);
