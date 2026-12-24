@@ -15,6 +15,8 @@ use crate::service::bot_control::scope;
 use crate::service::bot_send::BotSent;
 use deck_agent::fake::RuntimeCall;
 
+type OnSend = Box<dyn FnOnce() + Send>;
+
 /// 外から呼び出しを見られる runtime。bot の仕事の印は [`Shared::marks`] に残す。
 #[derive(Clone, Default)]
 pub(super) struct Shared {
@@ -22,6 +24,8 @@ pub(super) struct Shared {
     pub(super) marks: Arc<Mutex<Vec<SessionId>>>,
     /// 次の送信を、この失敗にする。
     pub(super) fail_send: Arc<Mutex<Option<AgentError>>>,
+    /// 次の送信の中で、1回だけ行うこと。
+    on_send: Arc<Mutex<Option<OnSend>>>,
 }
 
 impl AgentRuntime for Shared {
@@ -35,6 +39,9 @@ impl AgentRuntime for Shared {
         lock(&self.fake).start(spec)
     }
     fn send(&mut self, id: &SessionId, text: &str) -> Result<SendOutcome, AgentError> {
+        if let Some(run) = lock(&self.on_send).take() {
+            run();
+        }
         if let Some(error) = lock(&self.fail_send).take() {
             return Err(error);
         }
@@ -352,6 +359,40 @@ fn a_held_pr_notice_changes_neither_the_memory_nor_the_fix_count() {
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(sent[0].contains("CI が落ちました"));
     assert_eq!(rounds(&h), 1);
+}
+
+/// 届いたか分からない送信のすぐあとに Deck が止まっても、dot への控えを1通残し、作業セッションには送り直さない
+/// （#1490）。
+#[test]
+fn an_unconfirmed_pr_notice_leaves_its_copy_for_the_dot_when_deck_stops() {
+    let (h, runtime) = sending();
+    let request = CreateCoordinatorRequest { project: project() };
+    let dot = h.service.create_coordinator(request).unwrap().id;
+    let dot = QueueTarget::Coordinator(dot);
+    h.service.send_pr_notices();
+    failing_pr(&h, "h1");
+    let (sending, reached) = std::sync::mpsc::channel();
+    let (stopped, wait) = std::sync::mpsc::channel();
+    *lock(&runtime.on_send) = Some(Box::new(move || {
+        sending.send(()).unwrap();
+        wait.recv().unwrap();
+    }));
+    *lock(&runtime.fail_send) = Some(AgentError::DeliveryUnknown);
+    std::thread::scope(|threads| {
+        threads.spawn(|| h.service.send_pr_notices());
+        reached.recv_timeout(Duration::from_secs(10)).unwrap();
+        h.service.stopping.store(true, Ordering::SeqCst);
+        stopped.send(()).unwrap();
+    });
+    assert!(lock(&runtime.fail_send).is_none(), "送っていない");
+    assert_eq!(outbox(&h, &dot), 1);
+
+    h.service.stopping.store(false, Ordering::SeqCst);
+    h.service.send_pr_notices();
+    h.service.send_pr_notices();
+    assert_eq!((sent(&runtime).len(), outbox(&h, &dot)), (0, 1));
+    let memory = lock(&h.service.pr_notices);
+    assert_eq!(memory.loops().values().map(|r| r.rounds).sum::<u32>(), 1);
 }
 
 /// 送信と停止を同時に繰り返しても止まらず、停止が返ったあとに渡る発言は0件。
