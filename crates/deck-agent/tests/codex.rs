@@ -742,15 +742,7 @@ fn command_approval_replies_once_to_the_original_numeric_or_string_id() {
             .answer_approval(h.answer(&id, &fp, ApprovalChoice::AllowOnce));
         assert_eq!(again.unwrap_err().kind, K::AlreadyConsumed);
         assert_eq!(world.decisions().len(), 1);
-        // 判断待ちは閉じ、人の許可として残る。
-        h.wait_until("解決", |h| !h.resolved().is_empty());
-        let resolved = h.resolved();
-        assert_eq!(resolved.len(), 1);
-        assert!(resolved[0].resolution.is_none());
-        assert!(matches!(
-            resolved[0].answer,
-            Some(deck_api::AttentionAnswer::Allow(_))
-        ));
+        h.assert_closed(&id);
     }
 }
 

@@ -91,7 +91,7 @@ pub enum ActState {
     Waiting,
     /// 待ったあとに始めた。
     Started,
-    /// 待つのをやめたか、別の頼みに代わった。
+    /// 待つのをやめたか、別の頼みに代わった。始まった行を書く前にサービスが落ちたものも。
     Dropped,
     /// 送ったが、届いたか分からない。
     Unconfirmed,
@@ -136,7 +136,7 @@ pub struct ProjectDelegation {
 pub struct OpDelegation {
     pub op: BotOp,
     pub reach: BotReach,
-    /// いま頼まれたら、利用者に聞くか。
+    /// いま頼まれたら、利用者に聞くか。頼まれても断るもの（マージキューのない企画のキュー入れなど）も `true`。
     pub asks: bool,
     /// 聞かないときの決まり。
     #[serde(default, skip_serializing_if = "Option::is_none")]

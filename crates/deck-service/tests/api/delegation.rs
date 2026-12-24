@@ -1,10 +1,13 @@
 //! bot の書き込みを、いま聞かずに行うかと、聞かずに行ったものの記録（`GET /v2/delegation`、#236）。
 
+use deck_agent::RateLimitKind;
 use deck_service::QueueRepo;
 use serde_json::{Value, json};
 
 use crate::common::*;
 use crate::devices::put_phone;
+use crate::limit_move::{HERE, TEAM_FIRST, deck, finished, in_state, limit, look, stop_by_limit};
+use crate::limit_resume::{start_issue, two_issues};
 use crate::start_queue::*;
 
 async fn view(h: &Harness) -> Delegation {
@@ -366,6 +369,8 @@ async fn the_other_writes_are_recorded_with_their_targets() {
     let target = |op| &shown.acts.iter().find(|act| act.op == op).unwrap().target;
     let sent = target(BotOp::SendMessage).session.as_ref().unwrap();
     assert_eq!(sent.0, session);
+    let one = [ProjectId("p".into())];
+    assert!(shown.acts.iter().all(|act| act.projects == one));
     let made = format!("o/r#{FIRST_NUMBER}");
     assert_eq!(target(BotOp::CreateIssue).issues, [made]);
     assert_eq!(target(BotOp::ReviewIdea).issues, ["o/r#2"]);
@@ -419,4 +424,106 @@ async fn each_kind_follows_its_own_setting() {
     std::fs::create_dir(h.home.path().join("delegated-acts.jsonl")).unwrap();
     let broken = view(&h).await;
     assert!(broken.acts_error.is_some() && broken.projects.len() == 1);
+}
+
+/// 頼み直しが待つ間に、同じ Track の別の Issue の作業が始まっても、頼み直しは待ったままで、始まれば結び付く。待つ間に
+/// 利用者が画面から始めたら、その会話は記録しない（#1719）。
+#[tokio::test]
+async fn a_start_asked_again_after_a_limit_keeps_its_own_record() {
+    for by_user in [false, true] {
+        let (h, app) = deck(TEAM_FIRST).await;
+        let track = two_issues(&h).await;
+        let first = started_session(&start_issue(&app, &track, 1, "opus").await);
+        let first = SessionId(first);
+        stop_by_limit(&h, &first, "t1");
+        let opus = limit(&h, RateLimitKind::Opus, 3_600);
+        h.service
+            .note_claude_account_limit(None, &HostId(HERE.into()), opus);
+        let held = start_issue(&app, &track, 1, "opus").await;
+        assert_eq!(held["status"], "waiting", "{held}");
+        h.advance(1);
+        if by_user {
+            let request = StartSessionRequest {
+                target: BindingTarget::Work(work_ref(1)),
+                model: Some("sonnet".into()),
+                ..start_request(SessionRole::Work, "by-hand")
+            };
+            assert!(h.post("/v2/sessions", &request).await.status().is_success());
+            look(&h);
+            let shown = view(&h).await;
+            assert_eq!(states(&shown), [ActState::Dropped, ActState::Done]);
+            assert_eq!(log(&h).len(), 2);
+            continue;
+        }
+        let other = SessionId(started_session(
+            &start_issue(&app, &track, 3, "sonnet").await,
+        ));
+        let kept = [ActState::Done, ActState::Waiting, ActState::Done];
+        assert_eq!(states(&view(&h).await), kept);
+        h.emit(vec![
+            finished(&other, "o1", false),
+            in_state(&other, SessionState::Idle),
+        ]);
+        h.advance(3_700);
+        look(&h);
+        let shown = view(&h).await;
+        assert_eq!(
+            states(&shown),
+            [ActState::Done, ActState::Started, ActState::Done]
+        );
+        assert_eq!(shown.acts[1].target.issues, ["o/r#1"]);
+    }
+}
+
+/// 「使っていいよ」で通ったものは、それが根拠として残る。
+#[tokio::test]
+async fn a_start_under_the_go_ahead_names_it() {
+    let (h, app) = open().await;
+    monitor(&h, ROOMY);
+    let track = track_id(&h, 1).await;
+    adopt(&h, &track, "adopt").await;
+    put_phone(&h, true).await;
+    started_session(&start(&h, &app, 1).await);
+    assert_eq!(view(&h).await.acts[0].basis, ActBasis::GoAhead);
+}
+
+/// 区画を待つ頼みと同じ指示で、利用者が自動の開始を付け直したら、利用者のもの。Done に入れてから Todo に戻した
+/// ものは、同じ頼みのまま始まる。
+#[tokio::test]
+async fn a_lane_wait_belongs_to_whoever_set_it_last() {
+    for by_user in [false, true] {
+        let h = harness_full(MemoryStore::default(), None, true, None, devices());
+        monitor(&h, ROOMY);
+        let app = crate::dot::set_up_dot(&h, "").await;
+        for issue in [1, 2] {
+            let track = track_id(&h, issue).await;
+            let args = json!({ "track": track, "prompt": "同じ指示", "lanes": ["tracks"] });
+            call(&app, "start_track_session", args).await;
+        }
+        assert_eq!(states(&view(&h).await)[0], ActState::Waiting);
+        if by_user {
+            let again = SetTrackAfterRequest {
+                after: vec![TrackId(track_id(&h, 1).await)],
+                auto_start: true,
+                prompt: Some("同じ指示".into()),
+                idempotency_key: key("by-user"),
+            };
+            let path = format!("/v2/tracks/{}/after", track_id(&h, 2).await);
+            let _: Track = read(h.post(&path, &again).await).await;
+        } else {
+            move_to(&h, 2, Column::Done, "done-2").await;
+            h.service.start_ready_tracks().unwrap();
+            assert_eq!(states(&view(&h).await)[0], ActState::Dropped);
+            move_to(&h, 2, Column::Todo, "todo-2").await;
+            assert_eq!(states(&view(&h).await)[0], ActState::Waiting);
+        }
+        move_to(&h, 1, Column::Done, "done-1").await;
+        h.service.start_ready_tracks().unwrap();
+        assert_eq!(starts(&h, "同じ指示").len(), 2);
+        let expected = match by_user {
+            true => ActState::Dropped,
+            false => ActState::Started,
+        };
+        assert_eq!(states(&view(&h).await)[0], expected);
+    }
 }

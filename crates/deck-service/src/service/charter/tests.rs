@@ -488,6 +488,23 @@ fn the_project_is_found_by_the_request_or_the_session() {
     assert_eq!(unknown, Some(Limit::NotOwnWork), "企画が分からない");
 }
 
+/// 精査を書いてよいのは、頼んだ bot の企画の Issue だけ。企画を持たない bot なら、Deck の Issue のどれでも。
+#[test]
+fn a_review_stays_within_the_bots_project() {
+    let write = DotWrite::ReviewIdea {
+        project: ProjectId("p".into()),
+        track: TrackId("t".into()),
+        issues: vec![issue(9)],
+        recommend: IdeaRecommendation::Adopt,
+        text: "精査".into(),
+    };
+    let text = serde_json::to_string(&write).unwrap();
+    let state = state(Place::In(Column::Idea));
+    let found = |dot| limit_of(&ask(Some(text.clone()), dot, None), &state, &dots());
+    assert_eq!(found("dot-p"), Some(Limit::OthersIssue));
+    assert_eq!(found("dot-all"), None);
+}
+
 /// Issue を足す Track が、頼んだあとでなくなっていたら、利用者を待つ。Idea の Track に足すのは待たない。
 #[test]
 fn an_issue_for_a_track_that_is_gone_waits() {

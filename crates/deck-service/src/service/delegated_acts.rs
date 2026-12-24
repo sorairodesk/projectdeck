@@ -1,7 +1,8 @@
 //! 利用者に聞かずに行った、bot の書き込みの記録（`<data_dir>/delegated-acts.jsonl`、#236）。
 //!
 //! - 1件1行。いつ・どの企画で・何を・どの決まりで行ったかと、戻し方。利用者が許可したものと、断ったものは書かない。
-//! - 作業を始める頼みが待ちに入ったら `waiting` を1行、始まったら同じ ID で `started` を1行足す。待っている間の ID
+//! - 作業を始める頼みが待ちに入ったら `waiting` を1行、始まったら同じ ID で `started`（動いている会話に頼んだが、届いたか
+//!   分からなければ `unconfirmed`）を1行足す。待っている間の ID
 //!   は、順番待ちの頼み（`start_queue.rs`）か、自動の開始の控え（`start_waits.rs`）に付けて置く。
 //! - 書けなくても、書き込みは止めない。題と戻し方は、秘密を伏せてから書く。指示の本文は書かない。
 //! - [`MAX_BYTES`] を超えたら、新しいほうの半分を残す。読めない行は飛ばす。
@@ -166,6 +167,11 @@ fn latest(
                 started.insert(line.id.clone(), line);
                 continue;
             }
+            // 頼んだその場で始める作業は、届いたか分からないことがない。
+            ActState::Unconfirmed if line.op == BotOp::StartSession => {
+                started.insert(line.id.clone(), line);
+                continue;
+            }
             ActState::Waiting => match started.remove(&line.id) {
                 Some(after) => {
                     started_at = Some(after.at);
@@ -233,6 +239,9 @@ impl Service {
         if projects.is_empty() {
             projects.extend(own_project(write).cloned());
         }
+        // 作業のセッションは、Issue と Track の両方につながっている。
+        projects.sort();
+        projects.dedup();
         let at = self.clock.now();
         let random = RandomState::new().hash_one(at.unix_secs());
         let id = format!("{:x}-{random:016x}", at.unix_secs());
@@ -284,10 +293,15 @@ impl Service {
         write: &DotWrite,
         run: impl FnOnce() -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
-        let DotWrite::StartSession { track, .. } = write else {
+        let DotWrite::StartSession { track, work, .. } = write else {
             return run();
         };
-        let before = lock(&self.start_queue).set_unasked(track, None);
+        let before = {
+            let mut queue = lock(&self.start_queue);
+            // 枠切れで止まった別の Issue の作業の待ちは、これに代わらない（#1719）。
+            let beside = queue.moves_other(track, work);
+            (!beside).then(|| queue.set_unasked(track, None)).flatten()
+        };
         let result = run();
         if result.is_err() && before.is_some() {
             lock(&self.start_queue).set_unasked(track, before);
@@ -295,8 +309,8 @@ impl Service {
         result
     }
 
-    /// `track`（始める前のもの）の自動の開始が始まった。聞かずに受けた頼みなら残す。
-    pub(super) fn note_unasked_auto(&self, track: &Track, session: &SessionId) {
+    /// `track`（始める前のもの）の自動の開始が始まったか、届いたか分からない。聞かずに受けた頼みなら残す。
+    pub(super) fn note_unasked_auto(&self, track: &Track, session: &SessionId, state: ActState) {
         let unasked = {
             let mut waits = lock(&self.start_waits);
             let unasked = waits.unasked(track).cloned();
@@ -304,7 +318,7 @@ impl Service {
             unasked
         };
         if let Some(unasked) = unasked {
-            self.note_unasked_started(track, unasked, session);
+            self.note_unasked_started(track, unasked, session, state);
         }
     }
 
@@ -314,6 +328,7 @@ impl Service {
         track: &Track,
         unasked: Unasked,
         session: &SessionId,
+        state: ActState,
     ) {
         // 自動の開始は Issue を選び直すことがあるので、頼みでなく、始まった会話から読む。
         let bindings = lock(&self.inner).store.state().map(|state| state.bindings);
@@ -332,7 +347,7 @@ impl Service {
             projects: vec![track.project.clone()],
             op: BotOp::StartSession,
             basis: unasked.basis,
-            state: ActState::Started,
+            state,
             target: ActTarget {
                 track: Some(track.id.clone()),
                 title: Some(track.title.clone()),
@@ -340,7 +355,7 @@ impl Service {
                 session: Some(session.clone()),
                 ..ActTarget::default()
             },
-            undo: Some(undo_start(&track.title)),
+            undo: (state == ActState::Started).then(|| undo_start(&track.title)),
         });
     }
 

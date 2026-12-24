@@ -14,11 +14,10 @@ use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, 
 use approvals::track_events;
 
 use crate::{
-    AgentError, AgentRuntime, ApprovalAnswer, ApprovalAnswerError, ApprovalAnswerOutcome,
-    ApprovalExpiry, ApprovalExpiryOutcome, CliChild, CliInput, CliLauncher, CliReader, CliWriter,
-    ExecutorRoute, ExecutorSession, ExitProof, ExpireApprovalError, ImageInput, LaunchFailure,
-    LaunchGeneration, LaunchKind, LaunchPreparationError, LaunchPreparationRequest, LaunchSpec,
-    LimitSeen, Observation, OutsideNote, PauseStop, PauseView, PermissionDecision,
+    AgentError, AgentRuntime, ApprovalAnswerErrorKind, ApprovalSender, CliChild, CliInput,
+    CliLauncher, CliReader, CliWriter, ExecutorRoute, ExecutorSession, ExitProof, ImageInput,
+    LaunchFailure, LaunchGeneration, LaunchKind, LaunchPreparationError, LaunchPreparationRequest,
+    LaunchSpec, LimitSeen, Observation, OutsideNote, PauseStop, PauseView, PermissionDecision,
     ProcessCliLauncher, ProcessExit, Readiness, ReadinessStage, Registration, ResumeBinding,
     SessionOutput, StartFrom, StartedBy, StartedSession, StopError, StopPort, Supervision,
     Supervisor, WRITE_LIMIT, input::InputThread, scope_digest, stop_port::NEVER_LAUNCHED,
@@ -87,7 +86,7 @@ impl<W: CliWriter + 'static> Supervised<W> {
     /// 出来事を渡し、開いた承認要求の記録も進める。CLI に書く行を返す。待たずに積む口（[`InputThread::queued`]）では、
     /// ここで積んで、空を返す。状態を変えた順に積むため、`machine` のロックの中で呼ぶ。
     fn emit(&self, out: SessionOutput) -> Vec<String> {
-        track_events(&self.open, &out.events);
+        track_events(&self.open, &out);
         if let Some(serial) = out.stop_started {
             approvals::watch_stop(self.clone(), serial);
         }
@@ -1178,18 +1177,25 @@ where
         *lock(&handle.sup.generation)
     }
 
-    fn answer_approval(
+    fn approval_sender(
         &mut self,
-        answer: ApprovalAnswer,
-    ) -> Result<ApprovalAnswerOutcome, ApprovalAnswerError> {
-        self.answer_approval_impl(answer)
-    }
-
-    fn expire_approval(
-        &mut self,
-        expiry: ApprovalExpiry,
-    ) -> Result<ApprovalExpiryOutcome, ExpireApprovalError> {
-        self.expire_approval_impl(expiry)
+        _route: ExecutorRoute,
+        session: &SessionId,
+        _generation: LaunchGeneration,
+    ) -> Result<Box<dyn ApprovalSender>, ApprovalAnswerErrorKind> {
+        let handle = self.sessions.get(session);
+        let handle = handle.ok_or(ApprovalAnswerErrorKind::StaleGeneration)?;
+        if self.launcher.executor().route() != ExecutorRoute::CodexAppServer {
+            return Err(ApprovalAnswerErrorKind::WrongRoute);
+        }
+        // 頼まれた経路と世代は、答えを受けるセッションが見る。
+        Ok(Box::new(approvals::Sender {
+            sup: handle.sup.clone(),
+            clock: Arc::clone(&self.clock),
+            write_limit: self.write_limit,
+            pre_writer_hook: self.pre_writer_hook.clone(),
+            pre_recovery_hook: self.pre_recovery_hook.clone(),
+        }))
     }
 }
 
@@ -1373,7 +1379,7 @@ impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
             let out = machine
                 .interrupt(&request_id, now())
                 .map_err(|e| e.to_string())?;
-            track_events(&self.open, &out.events);
+            track_events(&self.open, &out);
             emit(&self.events, out)
         };
         write_lines(&self.child, &self.input, replies, WRITE_LIMIT).map_err(|e| e.to_string())

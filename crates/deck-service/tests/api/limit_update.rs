@@ -1,18 +1,21 @@
 //! 利用枠が切れて止まった会話（#1223）と、版の切り替え（#1237）の重なり。
 //!
 //! 枠切れで止まった会話を続けるかは、枠切れの側だけが決める。更新で失った裏の作業は、続けないと決めた会話でも、次に
-//! 渡る発言に添えて知らせる。
+//! 渡る発言に添えて知らせる。Deck の知らせ（PR・作業）との重なり（#1706）も、ここで確かめる。
 
 use std::path::Path;
 
 use deck_agent::{
-    BackgroundTask, LoginState, PauseKind, PauseStop, PauseView, RateLimitKind, WaitingMessages,
+    BackgroundTask, LimitSignal, LoginState, PauseKind, PauseStop, PauseView, RateLimitKind,
+    WaitingMessages,
 };
+use serde_json::json;
 
 use crate::common::*;
+use crate::dot::{declined_review, written};
 use crate::limit_move::{
-    HERE, ask_start, deck, enable, finished, limit, look, said, say_to, sent_to, started, starts,
-    stop_by_limit, told, track_id,
+    HERE, ask_start, deck, enable, fail, finished, in_state, limit, look, said, say_to, sent_to,
+    signal, started, starts, stop_by_limit, told, track_id,
 };
 use crate::limit_resume::{
     BACK, by_user, cancel, lines, move_to, open, sent, show_pr, start_issue, states, stop_again,
@@ -587,14 +590,14 @@ async fn the_bot_is_not_told_again_about_a_declined_conversation() {
     }
 }
 
-/// 同じ Track の別の作業が始まって待つのをやめた会話は、bot が「続く」と聞いたままなので、更新で閉じたら知らせる。
+/// 同じ作業の別の会話が始まって待つのをやめた会話は、bot が「続く」と聞いたままなので、更新で閉じたら知らせる。
 #[tokio::test]
 async fn the_bot_is_told_about_work_dropped_without_a_word() {
     let dir = tempfile::tempdir().unwrap();
     let h = open(dir.path(), None);
     let id = limited(&h).await;
     let track = two_issues(&h).await;
-    start_issue(&mcp_router(h.service.clone()), &track, 3, "opus").await;
+    start_issue(&mcp_router(h.service.clone()), &track, 1, "opus").await;
     rounds(&h);
     assert!(states(&h).await.is_empty());
     let h = update(dir.path(), h);
@@ -651,4 +654,300 @@ async fn the_bot_is_told_when_the_kept_message_cannot_be_handed() {
         rounds(&h);
     }
     assert_eq!(told(&h, CLOSED), 1);
+}
+
+// ---- Deck の知らせとの重なり（#1706） ----
+
+/// 作業 #1 の PR #7 の CI が `ci` になる。
+fn show_ci(h: &Harness, head: &str, ci: CiState) {
+    let mut work = work_summary(1, Column::InProgress);
+    work.pr = Some(PrRef {
+        head_sha: Some(head.into()),
+        ci: Some(ci),
+        ..pr(PrState::Draft)
+    });
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    h.service.advance_merge_queue().unwrap();
+}
+
+const CI_FAILED: &str = "の CI が落ちました";
+/// Deck の知らせに添える、続きも頼む文だけにある言葉。
+const GO_ON_TOO: &str = "途中までの作業を確かめて、続きも進めて";
+
+/// 枠が戻ってから続きを頼むまでの間に、CI の失敗の知らせが先に渡るときは、途中だった作業の続きも一緒に頼む。
+#[tokio::test]
+async fn a_pr_notice_before_the_continuation_also_asks_to_go_on() {
+    for queued in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = open(dir.path(), None);
+        let id = bot_work(&h).await;
+        show_ci(&h, "aaaaaaa111", CiState::Pending);
+        stop_again(&h, &id, "t1");
+        look(&h);
+        h.runtime.0.lock().unwrap().no_room = queued;
+        h.advance(3_600 + 30);
+        assert_eq!(states(&h).await, [LimitStopState::Waiting]);
+        show_ci(&h, "bbbbbbb222", CiState::Failed);
+        h.runtime.0.lock().unwrap().no_room = false;
+        rounds(&h);
+        assert_eq!(sent_to(&h, &id, CI_FAILED), 1, "{queued}");
+        assert_eq!(sent_to(&h, &id, GO_ON_TOO), 1, "{queued}");
+        let turn = format!("fake-turn-{}", h.sent().len());
+        h.emit(vec![
+            said(&id, 700, MessageRole::Assistant, "直して続けました"),
+            finished(&id, &turn, false),
+        ]);
+        h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+        // そのあとの知らせには添えない。
+        show_ci(&h, "ccccccc333", CiState::Failed);
+        h.advance(BACK);
+        h.advance(600);
+        assert_eq!(sent_to(&h, &id, CI_FAILED), 2, "{queued}");
+        assert_eq!(sent_to(&h, &id, GO_ON_TOO), 1, "{queued}");
+        assert_eq!(sent(&h, &id), 0, "{queued}");
+    }
+}
+
+/// bot 自身の会話でも、枠が戻ってから続きを頼むまでの間に作業の知らせが先に渡れば、途中だったことも一緒に頼む。
+#[tokio::test]
+async fn a_notice_to_the_limited_bot_also_asks_to_go_on() {
+    let (h, app) = deck(r#"["team"]"#).await;
+    h.runtime.0.lock().unwrap().sends_as_user = true;
+    let worker = started(&h, &app, 1, "opus").await;
+    let said_to = h
+        .say(
+            "/v2/coordinators/project-p/messages",
+            "残りも順に始めて",
+            "s1",
+        )
+        .await;
+    let id = said_to.session.clone();
+    let bot = |state| {
+        let DeckEvent::SessionUpdated(mut session) = in_state(&id, state) else {
+            unreachable!()
+        };
+        session.role = Some(SessionRole::Coordinator);
+        DeckEvent::SessionUpdated(session)
+    };
+    let turn = said_to.outcome.turn_id.clone().unwrap().0;
+    let hit = LimitSignal::Hit(limit(&h, RateLimitKind::Session, 3_600));
+    signal(&h, &id, &turn, hit);
+    h.emit(vec![
+        bot(SessionState::Working),
+        finished(&id, &turn, true),
+        bot(SessionState::Idle),
+    ]);
+    assert_eq!(states(&h).await, [LimitStopState::Waiting]);
+    h.advance(3_600 + 20);
+    fail(&h, &worker, "w1");
+    look(&h);
+    let too = "途中だったことの続きも進めて";
+    let both = |h: &Harness| {
+        let sent = h.sent().into_iter();
+        sent.filter(|(to, text)| to == &id && text.contains("失敗しました") && text.contains(too))
+            .count()
+    };
+    assert_eq!(both(&h), 1);
+    h.emit(vec![
+        said(&id, 900, MessageRole::Assistant, "見て、続けました"),
+        finished(&id, "n1", false),
+        bot(SessionState::Idle),
+    ]);
+    h.advance(600);
+    h.advance(600);
+    assert_eq!(told(&h, too), 1);
+    assert_eq!(told(&h, "deck_state で今の様子を見直してから"), 0);
+}
+
+/// 写真の頼み（`service/screen/remind.rs` と同じ文）。
+const PHOTOS: &str = "［Deck からの知らせ］この作業は画面のファイルを変えて Preview に進みましたが、PC とスマホの\
+                   幅の、今の画面の写真が Deck にそろっていません。直した画面を screen_open で開き、screen_photo の \
+                   keep で残してください（PR や Issue には貼らない）。もう残したあとのとき、画面を開く道具がないとき、\
+                   開けないとき、まだ直している途中のときは、撮らずにそのままターンを終えてかまいません\
+                   （撮れなくても、終わりの報告は failed にしない）。この知らせのために、コードは直さないで\
+                   ください。この知らせは1回だけです。";
+
+/// 続きの頼みを添えるのは、PR の知らせと写真の頼みにだけ。止まるよう頼む知らせや bot の発言には添えない。続けない設定、
+/// 採用を外した Track、同じ Track のほかの会話が動いているときも添えない。
+#[tokio::test]
+async fn only_notices_that_leave_the_work_going_ask_to_go_on() {
+    let photos_too = "写真のことだけで終わらせず、途中までの作業を確かめて";
+    for (text, note) in [
+        (PHOTOS, Some(photos_too)),
+        (
+            "［Deck からのぶつかりの知らせ］そこで止まってください",
+            None,
+        ),
+        ("テストも足して", None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = open(dir.path(), None);
+        let id = bot_work(&h).await;
+        stop_again(&h, &id, "t1");
+        look(&h);
+        h.advance(3_600 + 30);
+        assert_eq!(states(&h).await, [LimitStopState::Waiting]);
+        set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Auto, "say").await;
+        let say = json!({ "session": id, "text": text });
+        written(&mcp_router(h.service.clone()), "send_to_session", say).await;
+        let all = h.sent();
+        let (to, last) = all.last().unwrap();
+        assert_eq!(to, &id);
+        match note {
+            Some(note) => assert!(last.starts_with(text) && last.contains(note), "{last}"),
+            None => assert_eq!(last, text),
+        }
+    }
+    for case in ["切", "Idea", "ほかの会話"] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = open(dir.path(), None);
+        let id = bot_work(&h).await;
+        let mut other = None;
+        if case == "ほかの会話" {
+            other = Some(by_user(&h, 1).await);
+            h.advance(10);
+            h.emit(vec![in_state(other.as_ref().unwrap(), SessionState::Idle)]);
+        }
+        stop_again(&h, &id, "t1");
+        look(&h);
+        h.advance(3_600 + 30);
+        assert_eq!(states(&h).await, [LimitStopState::Waiting], "{case}");
+        match case {
+            "切" => drop(switch(&h, false).await),
+            "Idea" => move_to(&h, &TrackId(track_id(&h, 1).await), Column::Idea).await,
+            _ => h.emit(vec![in_state(&other.unwrap(), SessionState::Working)]),
+        }
+        // PR の知らせは、同じ Track で動いているほうへ行くので、写真の頼みで確かめる。
+        set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Auto, "say").await;
+        let say = json!({ "session": id, "text": PHOTOS });
+        written(&mcp_router(h.service.clone()), "send_to_session", say).await;
+        assert_eq!(sent_to(&h, &id, PHOTOS), 1, "{case}");
+        assert_eq!(told(&h, photos_too), 0, "{case}");
+    }
+}
+
+/// 渡す前に会話が終わった CI の失敗の知らせは、節目が残っていれば、引き継いだ会話か企画の bot に1回だけ知らせ直す。
+/// 直って CI が動いているか通ったあとや、merge のあとは知らせない。
+#[tokio::test]
+async fn a_pr_notice_not_delivered_before_the_end_is_told_again() {
+    for case in ["失敗のまま", "引き継ぎ", "直した", "通った", "merge"] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = open(dir.path(), None);
+        let id = bot_work(&h).await;
+        show_ci(&h, "aaaaaaa111", CiState::Pending);
+        show_ci(&h, "bbbbbbb222", CiState::Failed);
+        assert_eq!(told(&h, CI_FAILED), 0, "作業中なのでためる");
+        let next = match case {
+            "引き継ぎ" => Some(by_user(&h, 1).await),
+            _ => None,
+        };
+        match case {
+            "直した" => show_ci(&h, "ccccccc333", CiState::Pending),
+            "通った" => show_ci(&h, "ccccccc333", CiState::Passed),
+            "merge" => show_pr(&h, 1, 7, PrState::Merged),
+            _ => {}
+        }
+        let queue = format!("/v2/sessions/{id}/queue");
+        let waiting: QueuedMessageList = read(h.get(&queue).await).await;
+        assert!(!waiting.messages.is_empty(), "{case}");
+        let path = format!("/v2/sessions/{id}/close");
+        assert!(h.post(&path, &json!({})).await.status().is_success());
+        for _ in 0..3 {
+            rounds(&h);
+            h.service.advance_merge_queue().unwrap();
+            h.service.tick_coordinators();
+        }
+        let to_bot = "この PR を書いている作業セッションが見つからないか";
+        let kept = usize::from(case == "失敗のまま");
+        assert_eq!(told(&h, to_bot), kept, "{case}");
+        if let Some(next) = next {
+            h.owned_state(&next, SessionState::Idle, SessionRole::Work);
+            rounds(&h);
+            assert_eq!(sent_to(&h, &next, CI_FAILED), 1);
+        }
+        assert_eq!(
+            told(&h, CI_FAILED),
+            kept + usize::from(case == "引き継ぎ"),
+            "{case}"
+        );
+        // 直しの回数は、二重に数えない。
+        assert_eq!(told(&h, "2回目です"), 0, "{case}");
+    }
+}
+
+/// マージキューで `state` の、PR #7 の件。
+fn queued_pr(id: &str, head: &str, state: MergeQueueState, enqueued: i64) -> DeckEvent {
+    DeckEvent::MergeQueueUpdated(MergeQueueEntry {
+        id: MergeQueueEntryId(id.into()),
+        project: ProjectId("p".into()),
+        pr: GitHubItem::new(work_summary(1, Column::Todo).work.repo, IssueNumber(7)),
+        title: "PR".into(),
+        url: String::new(),
+        base: "develop".into(),
+        head_sha: head.into(),
+        state,
+        position: 0,
+        enqueued_at: at(enqueued),
+        updated_at: at(enqueued),
+        requested_by: None,
+        updating_from: None,
+        merge_sha: None,
+        message: (state == MergeQueueState::Failed).then(|| "CI が落ちた".into()),
+    })
+}
+
+/// 差し戻しとキューの失敗は、直ったあとも記録に残る。渡す前に会話が終わったとき、最後の件だけを bot に知らせ直し、あとの
+/// レビューやキューの件があるときと、push し直したあとは知らせない。
+#[tokio::test]
+async fn only_the_last_unsettled_review_or_queue_failure_is_told_again() {
+    const OLD: &str = "aaaaaaa111";
+    const NEW: &str = "bbbbbbb222";
+    let failed = |id, at| queued_pr(id, OLD, MergeQueueState::Failed, at);
+    for (kind, first, second, later) in [
+        (
+            "は、独立レビューで差し戻されました",
+            declined_review(OLD, T0),
+            declined_review(NEW, T0 + 60),
+            None,
+        ),
+        (
+            "は、マージキューで止まりました",
+            failed("q1", T0),
+            failed("q2", T0 + 60),
+            Some(queued_pr("q3", OLD, MergeQueueState::Waiting, T0 + 120)),
+        ),
+    ] {
+        for case in ["残っている", "2件目", "push のあと", "入れ直した"] {
+            let dir = tempfile::tempdir().unwrap();
+            let h = open(dir.path(), None);
+            let id = bot_work(&h).await;
+            show_ci(&h, OLD, CiState::Pending);
+            h.emit(vec![first.clone()]);
+            h.service.advance_merge_queue().unwrap();
+            assert_eq!(told(&h, kind), 0, "作業中なのでためる");
+            match (case, &later) {
+                ("2件目", _) => {
+                    h.emit(vec![second.clone()]);
+                    if later.is_none() {
+                        show_ci(&h, NEW, CiState::Pending);
+                    }
+                    h.service.advance_merge_queue().unwrap();
+                }
+                ("push のあと", _) => show_ci(&h, NEW, CiState::Pending),
+                ("入れ直した", Some(later)) => h.emit(vec![later.clone()]),
+                ("入れ直した", None) => continue,
+                _ => {}
+            }
+            let path = format!("/v2/sessions/{id}/close");
+            assert!(h.post(&path, &json!({})).await.status().is_success());
+            for _ in 0..3 {
+                rounds(&h);
+                h.service.advance_merge_queue().unwrap();
+                h.service.tick_coordinators();
+            }
+            let count: usize = h.sent().iter().map(|(_, t)| t.matches(kind).count()).sum();
+            let kept = matches!(case, "残っている" | "2件目");
+            assert_eq!(count, usize::from(kept), "{kind} {case}");
+        }
+    }
 }

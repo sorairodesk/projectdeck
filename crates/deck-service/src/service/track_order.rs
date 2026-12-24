@@ -606,7 +606,7 @@ impl Service {
                 if let Some(session) = session {
                     round.started += 1;
                     self.note_started(track, StartVia::Auto, &session);
-                    self.note_unasked_auto(track, &session);
+                    self.note_unasked_auto(track, &session, ActState::Started);
                 }
             }
         }
@@ -745,9 +745,12 @@ impl Service {
                 }
                 Ok(BotSent::Held) => held(),
                 // 届いていれば2回になるので、始め直さずに見てもらう。
-                Ok(BotSent::Unconfirmed) => failed(
-                    "作業のセッションに頼んだが、届いたか分からない。会話を見て確かめる".into(),
-                ),
+                Ok(BotSent::Unconfirmed) => {
+                    self.note_unasked_auto(track, &session.id, ActState::Unconfirmed);
+                    failed(
+                        "作業のセッションに頼んだが、届いたか分からない。会話を見て確かめる".into(),
+                    )
+                }
                 Err(error) => failed(format!("セッションに送れない: {}", error.message)),
             };
         }

@@ -350,36 +350,42 @@ impl Service {
         Ok(())
     }
 
-    /// 終わったセッションに、渡すのを待っている bot の発言を消す（もう渡す相手がいない）。起動時と、配送のたびに
-    /// 見る。止めている途中は呼ばない（閉じただけのセッションが、終わった記録になっている間があるため）。
+    /// 終わったセッションに、渡すのを待っている bot の発言を消す（もう渡す相手がいない）。PR の知らせは、節目が残って
+    /// いれば次の回に知らせ直す（#1706）。起動時と、配送のたびに見る。止めている途中は呼ばない（閉じただけの
+    /// セッションが、終わった記録になっている間があるため）。
     pub(super) fn drop_bot_messages_to_ended(&self) -> Result<(), StoreError> {
         if self.stopping.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let mut inner = lock(&self.inner);
-        let bots: Vec<BotMessage> = waiting(inner.store.bot_messages()?).collect();
-        if bots.is_empty() {
-            return Ok(());
-        }
-        let sessions = inner.store.state()?.sessions;
-        let ended: Vec<QueuedMessageId> = bots
+        let (bots, state) = {
+            let inner = lock(&self.inner);
+            let bots: Vec<BotMessage> = waiting(inner.store.bot_messages()?).collect();
+            if bots.is_empty() {
+                return Ok(());
+            }
+            (bots, inner.store.state()?)
+        };
+        let ended: Vec<BotMessage> = bots
             .into_iter()
             .filter(|bot| match &bot.message.target {
                 QueueTarget::Session(id) => {
                     // 次のアカウントの会話に回すのを待っていれば、残った発言もそこへ渡す（`limit_move.rs`）。
-                    sessions.iter().any(|s| &s.id == id && is_ended(s.state))
+                    let mut sessions = state.sessions.iter();
+                    sessions.any(|s| &s.id == id && is_ended(s.state))
                         && !lock(&self.start_queue).moving(id)
                 }
                 QueueTarget::Coordinator(_) => false,
             })
-            .map(|bot| bot.message.id)
             .collect();
         if !ended.is_empty() {
             eprintln!(
                 "deck-service: 終わったセッションに渡すのを待っていた bot の発言 {} 件を消す",
                 ended.len()
             );
-            inner.store.remove_bot_messages(&ended)?;
+            // 途中で落ちても失わないよう、消す前に、知らせ済みから外す。
+            self.forget_undelivered_notices(&state, ended.iter().map(|bot| &bot.message));
+            let ids: Vec<QueuedMessageId> = ended.into_iter().map(|bot| bot.message.id).collect();
+            lock(&self.inner).store.remove_bot_messages(&ids)?;
         }
         Ok(())
     }
@@ -454,6 +460,13 @@ impl Service {
             }
         }
         let _release = Release(&self.delivering);
+        // 待つ間に採用を外した作業には、渡さない（#1709）。
+        if let Err(error) = self.drop_withdrawn_messages() {
+            eprintln!(
+                "deck-service: 採用を外した作業への発言を外せないので、今は渡さない: {error}"
+            );
+            return;
+        }
         // 版の切り替えで止めた作業の続きが先。ためた発言があれば、一緒に渡す（#1237）。
         self.continue_paused(runtime);
         if let Err(error) = self.drop_bot_messages_to_ended() {

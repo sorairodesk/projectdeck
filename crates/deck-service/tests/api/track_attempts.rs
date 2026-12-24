@@ -626,6 +626,27 @@ async fn stopped_with_a_waiting_message() -> (Harness, SessionId, AttentionId) {
     (h, worker, ask)
 }
 
+/// 失敗で止めている間にためた bot の発言は、利用者が Track を Idea に戻すか Done にして終えたら、渡さない（#1709）。
+#[tokio::test]
+async fn a_message_waiting_on_a_stopped_track_is_dropped_when_the_track_ends() {
+    for column in [Column::Idea, Column::Done] {
+        let (h, worker, _) = stopped_with_a_waiting_message().await;
+        h.advance(5);
+        let update = UpdateTrackRequest {
+            column: Some(column),
+            ..track_change("finish")
+        };
+        let path = format!("/v2/tracks/{}", track_id(&h, 1).await);
+        let _: Track = read(h.post(&path, &update).await).await;
+        for _ in 0..3 {
+            h.service.start_ready_tracks().unwrap();
+            h.service.tick_coordinators();
+        }
+        assert!(h.sent_to(&worker).is_empty(), "{column:?}");
+        assert_eq!(told(&h, "渡さずに取り消しました"), 1, "{column:?}");
+    }
+}
+
 /// 再開すると頼まなくても進むものがあれば、bot には始め直すよう頼まない（同じ作業が2つ動かないように）。
 #[tokio::test]
 async fn the_bot_is_not_asked_to_start_what_deck_continues() {
