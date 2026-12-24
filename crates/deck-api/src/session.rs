@@ -190,6 +190,12 @@ pub struct AgentSession {
     /// 値は使わない。扱いを記録していないセッションと、この欄を足す前の版の応答では省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_handling: Option<RestartHandling>,
+    /// Deck の更新のために一時停止していて、更新のあと続きを頼む予定の作業なら、一時停止した時刻。更新が
+    /// 済んで続きに返事が来るまで入る。画面は「中断」のかわりに「更新のため一時停止中」と出すために使う。
+    /// 保存せず、サービスが返すときに埋めるので、記録するときに渡した値は使わない。一時停止していない
+    /// セッションと、この欄を足す前の版の応答では省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_for_update: Option<Timestamp>,
 }
 
 /// サービスの再起動のあと、Deck が作業セッションをどう扱ったか（#491）。

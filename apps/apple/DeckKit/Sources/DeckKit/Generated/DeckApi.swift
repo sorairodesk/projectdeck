@@ -633,8 +633,13 @@ public struct AgentSession: Codable, Sendable, Equatable, Hashable {
 	/// 保存先が記録から埋める。記録するときは扱いを決めたときだけ新しい値を渡し、それまでの扱いより古い
 	/// 値は使わない。扱いを記録していないセッションと、この欄を足す前の版の応答では省く。
 	public let restart_handling: RestartHandling?
+	/// Deck の更新のために一時停止していて、更新のあと続きを頼む予定の作業なら、一時停止した時刻。更新が
+	/// 済んで続きに返事が来るまで入る。画面は「中断」のかわりに「更新のため一時停止中」と出すために使う。
+	/// 保存せず、サービスが返すときに埋めるので、記録するときに渡した値は使わない。一時停止していない
+	/// セッションと、この欄を足す前の版の応答では省く。
+	public let paused_for_update: Date?
 
-	public init(id: SessionId, provider: Provider, role: SessionRole?, ownership: Ownership, state: SessionState, observed: SessionObservation?, freshness: Freshness, host: HostId, cwd: String?, name: String?, model: String?, effort: Effort?, permission_mode: String?, cli_version: String?, parent: SessionId?, usage: UsageTotal?, context_tokens: UInt32?, last_message_preview: String?, started_at: Date?, restart_handling: RestartHandling?) {
+	public init(id: SessionId, provider: Provider, role: SessionRole?, ownership: Ownership, state: SessionState, observed: SessionObservation?, freshness: Freshness, host: HostId, cwd: String?, name: String?, model: String?, effort: Effort?, permission_mode: String?, cli_version: String?, parent: SessionId?, usage: UsageTotal?, context_tokens: UInt32?, last_message_preview: String?, started_at: Date?, restart_handling: RestartHandling?, paused_for_update: Date?) {
 		self.id = id
 		self.provider = provider
 		self.role = role
@@ -655,6 +660,7 @@ public struct AgentSession: Codable, Sendable, Equatable, Hashable {
 		self.last_message_preview = last_message_preview
 		self.started_at = started_at
 		self.restart_handling = restart_handling
+		self.paused_for_update = paused_for_update
 	}
 }
 

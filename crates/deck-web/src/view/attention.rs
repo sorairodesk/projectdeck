@@ -950,19 +950,19 @@ fn MergeNote(
         );
         let plan = plan.clone();
         let toggle = (!can.is_empty()).then(move || {
-            // 答えたあとに似たものが来ても、送るのは答えたときの分だけ。
-            let label = move || {
-                let going = on
-                    .get()
-                    .then(|| id.with_value(|id| forward::going(id, &can)))
-                    .flatten();
-                format!("似た {} 件にも同じ答えを送る", going.unwrap_or(can.len()))
-            };
+            let count = can.len();
+            // 答えたあとに似たものが来ても、送るのは答えたときの分だけ。切り替えの見えない所（コマンドパレットなど）で
+            // 答えて、どこにも送らないなら、届くまでは切に見せる。
+            let going = memo(move |_| {
+                on.get()
+                    .then(|| id.with_value(|id| forward::going(id, &can)).unwrap_or(count))
+                    .filter(|going| *going > 0)
+            });
             view! {
                 <label class="merge-forward" data-ui="merge-forward" data-ui-key=id.with_value(|id| id.0.clone())>
                     <input
                         type="checkbox"
-                        prop:checked=move || on.get()
+                        prop:checked=move || going.get().is_some()
                         on:change=change_fn(move |event| {
                             let checked = event_target_checked(&event);
                             on.set(checked);
@@ -972,7 +972,9 @@ fn MergeNote(
                             }
                         })
                     />
-                    <span>{label}</span>
+                    <span>
+                        {move || format!("似た {} 件にも同じ答えを送る", going.get().unwrap_or(count))}
+                    </span>
                 </label>
             }
         });

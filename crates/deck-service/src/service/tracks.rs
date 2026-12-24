@@ -1362,6 +1362,7 @@ mod tests {
             last_message_preview: None,
             started_at: None,
             restart_handling: None,
+            paused_for_update: None,
         }
     }
 
@@ -1517,6 +1518,7 @@ mod tests {
             last_message_preview: None,
             started_at: None,
             restart_handling: None,
+            paused_for_update: None,
         };
         state.sessions = vec![
             session("working", SessionState::Working, 60),

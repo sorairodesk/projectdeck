@@ -63,6 +63,7 @@ fn session(id: &str, state: SessionState, now: Timestamp) -> AgentSession {
         last_message_preview: None,
         started_at: None,
         restart_handling: None,
+        paused_for_update: None,
     }
 }
 
