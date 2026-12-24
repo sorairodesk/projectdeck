@@ -5,6 +5,13 @@ use crate::dot::{dot_harness, new_project_dot_harness, notices, written};
 
 const DAY: i64 = 24 * 60 * 60;
 
+/// 企画 `p` の設定に、作業のリポジトリ（`o/r`）を書いた [`new_project_dot_harness`]。
+async fn own_repo_harness() -> (Harness, Router) {
+    let (h, app) = new_project_dot_harness(MemoryStore::default()).await;
+    h.works.lock().unwrap().projects[0].repos = vec![work_ref(1).repo];
+    (h, app)
+}
+
 async fn closed(h: &Harness, id: &str) -> AttentionItem {
     let list: ResolvedAttentionList = read(h.get("/v2/attention/resolved").await).await;
     list.items
@@ -168,7 +175,7 @@ async fn an_approval_for_a_finished_track_closes_and_tells_the_bot() {
 /// カードに印を残さず、残った PR の Track のカードに移す。
 #[tokio::test]
 async fn a_stall_notice_moves_to_the_work_that_is_still_stalled() {
-    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    let (h, _app) = own_repo_harness().await;
     let green = |number: u32, state: PrState| PrRef {
         number,
         url: format!("https://example.invalid/{number}"),
@@ -245,7 +252,7 @@ async fn a_stall_notice_moves_to_the_work_that_is_still_stalled() {
 /// 知らせた鍵が残っているので出し直されない）。
 #[tokio::test]
 async fn renaming_a_stalled_track_keeps_its_notice() {
-    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    let (h, _app) = own_repo_harness().await;
     h.works.lock().unwrap().works[0].pr = Some(PrRef {
         head_sha: Some("aaaaaaaaa".into()),
         ci: Some(CiState::Passed),
@@ -385,7 +392,7 @@ async fn renaming_a_repository_keeps_the_resume_ask_of_unfinished_work() {
 /// 前に知らせた分は閉じる。
 #[tokio::test]
 async fn a_pr_of_a_repository_the_project_dropped_is_not_a_stall() {
-    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    let (h, _app) = own_repo_harness().await;
     {
         let mut works = h.works.lock().unwrap();
         works.works[0].pr = Some(PrRef {
@@ -421,39 +428,49 @@ async fn a_pr_of_a_repository_the_project_dropped_is_not_a_stall() {
     );
 }
 
-/// 企画ごと設定から外しても同じ。保存の企画には古い `repos` が残るが、今の設定で見る（#894）。
+/// 企画ごと設定から外しても、`repos` を空にしても、企画を全部外しても同じ。保存の企画には古い `repos` が
+/// 残るが、今の設定で見る（#894、#1456）。
 #[tokio::test]
 async fn a_pr_of_a_project_removed_from_the_settings_is_not_a_stall() {
-    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
-    h.works.lock().unwrap().works[0].pr = Some(PrRef {
-        head_sha: Some("aaaaaaaaa".into()),
-        ci: Some(CiState::Passed),
-        ..pr(PrState::Open)
-    });
-    h.service.poll_works().unwrap();
-    h.service.watch_stalls().unwrap();
-    h.advance(60 * 60);
-    h.service.watch_stalls().unwrap();
-    assert_eq!(h.state().await.attention.len(), 1);
-    {
-        let mut works = h.works.lock().unwrap();
-        works.works.clear();
-        works.projects[0].id = ProjectId("other".into());
-        works.projects[0].repos.clear();
+    let changes: [fn(&mut Vec<ProjectSummary>); 3] = [
+        |projects| {
+            projects[0].id = ProjectId("other".into());
+            projects[0].repos.clear();
+        },
+        |projects| projects[0].repos.clear(),
+        |projects| projects.clear(),
+    ];
+    for change in changes {
+        let (h, _app) = own_repo_harness().await;
+        h.works.lock().unwrap().works[0].pr = Some(PrRef {
+            head_sha: Some("aaaaaaaaa".into()),
+            ci: Some(CiState::Passed),
+            ..pr(PrState::Open)
+        });
+        h.service.poll_works().unwrap();
+        h.service.watch_stalls().unwrap();
+        h.advance(60 * 60);
+        h.service.watch_stalls().unwrap();
+        assert_eq!(h.state().await.attention.len(), 1);
+        {
+            let mut works = h.works.lock().unwrap();
+            works.works.clear();
+            change(&mut works.projects);
+        }
+        h.advance(5 * 60);
+        h.service.poll_works().unwrap();
+        h.service.watch_stalls().unwrap();
+        let state = h.state().await;
+        assert!(state.projects.iter().any(|p| p.id.0 == "p"), "保存には残る");
+        assert!(state.attention.is_empty(), "{:?}", state.attention);
     }
-    h.advance(5 * 60);
-    h.service.poll_works().unwrap();
-    h.service.watch_stalls().unwrap();
-    let state = h.state().await;
-    assert!(state.projects.iter().any(|p| p.id.0 == "p"), "保存には残る");
-    assert!(state.attention.is_empty(), "{:?}", state.attention);
 }
 
 /// 企画の ID を変えるか、リポジトリを新しい企画へ移しても、外れたことにしない（#894）。起動した直後は、取得が
 /// 終わるまで、保存に新しい企画がない。
 #[tokio::test]
 async fn a_repository_moved_to_a_new_project_keeps_the_stall() {
-    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    let (h, _app) = own_repo_harness().await;
     h.works.lock().unwrap().works[0].pr = Some(PrRef {
         head_sha: Some("aaaaaaaaa".into()),
         ci: Some(CiState::Passed),
