@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use codex_support::{DEADLINE, Place, T0, settings_result, ts, verified};
+use codex_support::{DEADLINE, Place, T0, settings_result, start_ready, ts, verified};
 use deck_agent::{
     AgentError, AgentRuntime, AnswerCause as C, AnswerDelivery as D, ApprovalAnswer,
     ApprovalChoice, ApprovalRecovery as R, CliChild, CliLauncher, CliRuntime,
@@ -110,9 +110,8 @@ fn real_child_process_round_trip_answers_the_original_request_id_once() {
         ("FAKE_APP_SERVER_REQUEST_ID".into(), "\"req-1\"".into()),
     ];
     let mut runtime = runtime(T0, &place, env);
-    let started = runtime.start(spec(&place)).expect("起動できる");
+    let (started, mut events) = start_ready(&mut runtime, spec(&place)).expect("起動できる");
     assert_eq!(started.cli_version.as_deref(), Some("0.177.4"));
-    let mut events = Vec::new();
     wait_for("判断待ち", || {
         events.extend(runtime.drain_events());
         events
@@ -188,8 +187,7 @@ fn real_child_crash_with_pending_approval_fails_the_session_and_sends_no_accept(
         ("FAKE_APP_SERVER_MODE".into(), "crash_after_request".into()),
     ];
     let mut runtime = runtime(T0, &place, env);
-    let started = runtime.start(spec(&place)).expect("起動できる");
-    let mut events = Vec::new();
+    let (started, mut events) = start_ready(&mut runtime, spec(&place)).expect("起動できる");
     wait_for("失敗", || {
         events.extend(runtime.drain_events());
         events
@@ -223,7 +221,7 @@ fn real_child_with_missing_policy_in_the_thread_response_is_refused() {
         ("FAKE_APP_SERVER_MODE".into(), "bad_policy".into()),
     ];
     let mut runtime = runtime(T0, &place, env);
-    let error = runtime.start(spec(&place)).expect_err("起動を断る");
+    let error = start_ready(&mut runtime, spec(&place)).expect_err("起動を断る");
     assert!(format!("{error}").contains("起動を断った"), "{error}");
     std::thread::sleep(Duration::from_millis(100));
     assert!(

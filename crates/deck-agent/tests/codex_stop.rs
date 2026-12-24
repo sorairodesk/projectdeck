@@ -218,7 +218,7 @@ fn a_stop_port_interrupt_has_the_same_limit() {
         let port = StopPort::new(1);
         let mut runtime = runtime_for(&launcher, &Arc::default(), &Arc::default(), &opts)
             .with_stop_port(port.clone());
-        runtime.start(spec(opts.prompt)).unwrap();
+        start_ready(&mut runtime, spec(opts.prompt)).unwrap();
         let world = launcher.worlds.lock().unwrap()[0].clone();
         if prompt.is_some() {
             world.settle("turn/start");

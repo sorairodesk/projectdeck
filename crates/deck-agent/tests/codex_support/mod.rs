@@ -13,9 +13,9 @@ use deck_agent::{
     AgentError, AgentRuntime, ApprovalAnswer, ApprovalChoice, ApprovalExpiry, ApprovalSender,
     BinaryIdentity, CliChild, CliInput, CliLauncher, CliReader, CliRuntime, CliWriter,
     CodexAppServerExecutor, CodexFaults, CodexProfile, Executor, ExecutorRoute, ExecutorSession,
-    FrameWrite, HeldChild, HomeItem, InputDirs, KnownVersion, LaunchFailure, LaunchGeneration,
-    LaunchSpec, PreparedLaunch, ProcessExit, REQUIRED_CAPABILITIES, Setting, StopPort, Supervision,
-    VerifiedBinary, render_config,
+    ExecutorSignal, FrameWrite, HeldChild, HomeItem, InputDirs, KnownVersion, LaunchFailure,
+    LaunchGeneration, LaunchSpec, PreparedLaunch, ProcessExit, REQUIRED_CAPABILITIES, Setting,
+    StartedSession, StopPort, Supervision, VerifiedBinary, render_config,
 };
 use deck_api::{AttentionKind, DeckEvent, HostId, SessionId, SessionState, Timestamp};
 use serde_json::{Value, json};
@@ -718,13 +718,45 @@ impl Hook {
     }
 }
 
+/// 起こして、準備ができるまで待つ。断られたら、終わるまで待って理由を返す。取り出した出来事も返す。
+pub fn start_ready(
+    runtime: &mut dyn AgentRuntime,
+    spec: LaunchSpec,
+) -> Result<(StartedSession, Vec<DeckEvent>), AgentError> {
+    let started = runtime.start(spec)?;
+    let (mut events, mut refused) = (Vec::new(), None);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        events.extend(runtime.drain_events());
+        for signal in runtime.drain_signals() {
+            match signal {
+                ExecutorSignal::Ready { session, .. } if session == started.id => {
+                    return Ok((started, events));
+                }
+                ExecutorSignal::Refused {
+                    session, reason, ..
+                } if session == started.id => {
+                    refused = Some(AgentError::Spawn(format!("起動を断った: {reason}")));
+                }
+                _ => {}
+            }
+        }
+        let over = |event: &DeckEvent| matches!(event, DeckEvent::SessionUpdated(s) if s.id == started.id && s.state == SessionState::Failed);
+        if events.iter().any(over) {
+            return Err(refused.expect("理由は、終わりより前に出る"));
+        }
+        assert!(Instant::now() < deadline, "準備が終わらない");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 impl Harness {
     pub fn try_new(opts: Opts) -> Result<Self, AgentError> {
         let launcher = launcher(&opts);
         let clock = Arc::new(AtomicI64::new(T0));
         let hook = Arc::new(Mutex::new(Hook::None));
         let mut runtime = runtime_for(&launcher, &clock, &hook, &opts);
-        let started = runtime.start(spec(opts.prompt))?;
+        let (started, events) = start_ready(&mut runtime, spec(opts.prompt))?;
         let generation = runtime.generation(&started.id).expect("起動世代");
         if opts.prompt.is_some() {
             // 最初の発言は積むだけなので、相手がターンを始めるまで待つ。試験が流す行が、その前に届かないようにする。
@@ -736,7 +768,7 @@ impl Harness {
             launcher,
             clock,
             hook,
-            events: Vec::new(),
+            events,
             session: started.id,
             generation,
         })
@@ -876,9 +908,15 @@ pub fn make_ready_until_thread(session: &mut dyn ExecutorSession, cwd: &str) {
     drive(session, cwd, true);
 }
 
+/// セッションを直接動かして、起動の入力の最後の検査を待つ所まで進める。
+pub fn make_ready_until_inputs(session: &mut dyn ExecutorSession, cwd: &str) {
+    drive(session, cwd, false);
+}
+
 /// セッションを直接動かして、準備ができた所まで進める。
 pub fn make_ready(session: &mut dyn ExecutorSession, cwd: &str) {
-    drive(session, cwd, false);
+    make_ready_until_inputs(session, cwd);
+    session.admit(None, ts(T0)).expect("入力の検査の段");
     assert_eq!(session.readiness(), deck_agent::Readiness::Ready);
 }
 

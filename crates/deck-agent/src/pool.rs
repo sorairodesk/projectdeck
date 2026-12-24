@@ -1505,6 +1505,10 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         self.inner.drain_limits()
     }
 
+    fn drain_signals(&mut self) -> Vec<crate::ExecutorSignal> {
+        self.inner.drain_signals()
+    }
+
     /// 動いているセッションと、順番を待っているセッション。
     fn live_sessions(&self) -> Vec<SessionId> {
         let mut live = self.inner.live_sessions();

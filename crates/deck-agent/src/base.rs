@@ -377,6 +377,24 @@ impl fmt::Display for AgentError {
 
 impl std::error::Error for AgentError {}
 
+/// 起動を待たない実行役（Codex）が、起動のあとに知らせること。どれも、1つの世代のもの。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutorSignal {
+    /// 準備ができた。最初の発言は、もう渡してある。
+    Ready {
+        session: SessionId,
+        generation: LaunchGeneration,
+        /// 提供元の会話の ID。再開に使う。
+        thread_id: String,
+    },
+    /// 準備ができなかった。最初の発言は渡していない。このあと、消えたと確かめてから `Failed` になる。
+    Refused {
+        session: SessionId,
+        generation: LaunchGeneration,
+        reason: String,
+    },
+}
+
 /// deck-service が呼ぶ窓口。Deck が起動したセッション（Owned）だけを扱う。
 ///
 /// 出来事（状態の変化、発言、途中経過、ターンの終わり、権限の確認）は [`AgentRuntime::drain_events`] で
@@ -385,7 +403,8 @@ impl std::error::Error for AgentError {}
 /// [`crate::fake::FakeAgentRuntime`] に差し替える。
 pub trait AgentRuntime: Send {
     /// `claude -p` は最初の入力まで何も出さない（`system init` も出ない）ので、セッション ID は
-    /// Deck が決めて `--session-id` で渡す。`Resume` では元の ID をそのまま使う。
+    /// Deck が決めて `--session-id` で渡す。`Resume` では元の ID をそのまま使う。Codex は、準備ができるのを待たずに
+    /// 戻る。できたか、断られたかは [`AgentRuntime::drain_signals`] で知らせる。
     fn start(&mut self, spec: LaunchSpec) -> Result<StartedSession, AgentError>;
     /// 作業中に送ると、今のターンのあとに処理する（`SendOutcome::queued`）。
     fn send(&mut self, session: &SessionId, text: &str) -> Result<SendOutcome, AgentError>;
@@ -543,6 +562,11 @@ pub trait AgentRuntime: Send {
     /// 取り出した出来事より前に届いた知らせがそろう。プロセスを終わらせたあとも、取り出すまで残る。知らせない
     /// 実装は空。
     fn drain_limits(&mut self) -> Vec<crate::LimitSeen> {
+        Vec::new()
+    }
+    /// 前に呼んでから届いた、実行役からの合図（#90 設計 v2.9l 7.4）。[`AgentRuntime::drain_events`] のあとに呼ぶ：
+    /// 合図より前に出た出来事を取り出すまで、その合図は出ない。知らせない実装は空。
+    fn drain_signals(&mut self) -> Vec<ExecutorSignal> {
         Vec::new()
     }
     /// 子プロセスが動いているセッションと、起こす順番を待っているセッション（終わったものは含まない）。

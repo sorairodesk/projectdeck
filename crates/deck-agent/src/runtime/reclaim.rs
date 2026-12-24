@@ -1,7 +1,8 @@
 //! Codex の回収（#90 設計 v2.9l 6.1・6.2）。
 //!
 //! 世代ごとに1本のスレッドだけが、終わりを出す。子が自分で終わったとき、契約違反、書けなくなったとき、`close`、起動の
-//! 失敗は、どれも [`begin`] で頼むだけ。ターンと判断待ちはすぐ閉じるが、終わり（`Done`・`Failed`）は、子孫も含めて
+//! 失敗は、どれも [`begin`] で頼むだけ。判断待ちはすぐ閉じる。ターンもすぐ閉じるが、`close` のときだけは、終わりを
+//! 記録するため、子が終わるか、待つのを諦めるまで読む。終わり（`Done`・`Failed`）は、子孫も含めて
 //! 消えたと停止ポートで証明できるまで出さない。上限はない。
 //!
 //! 停止ポートを持つのはこのスレッドだけ（登録表 → 監督者 → [`Supervised`] → 停止ポート、の輪を作らない）。停止ポートを
@@ -28,10 +29,12 @@ pub(super) struct Reclaim {
 struct Progress {
     /// 回収を頼まれた時刻。
     begun: Option<Instant>,
-    /// 頼んだのは `close`。直接の子の終わりまで、行を読み続ける。
+    /// 頼んだのは `close`。直接の子が終わるか、待つのを諦めるまで、行を読み続ける。
     gentle: bool,
     /// 標準出力を読み終えた。
     read: bool,
+    /// 準備の見張りが終わった。断った理由を出すなら、もう出した。
+    prepared: bool,
     /// 終わりの出来事を渡し終えた。
     done: bool,
 }
@@ -70,6 +73,10 @@ impl Reclaim {
 
     pub(super) fn wait_done(&self, until: Instant) -> bool {
         self.wait(until, |progress| progress.done)
+    }
+
+    pub(super) fn prepared(&self) {
+        self.update(|progress| progress.prepared = true);
     }
 
     pub(super) fn read_all(&self) {
@@ -126,6 +133,8 @@ pub(super) fn run<W: CliWriter + 'static>(
     // 最後の発言やエラーを読んでから閉じる。
     reclaim.wait(Instant::now() + READ_WAIT, |progress| progress.read);
     end(&sup, exit.code);
+    // 断った理由は、終わりより前に出す。
+    reclaim.wait(Instant::now() + READ_WAIT, |progress| progress.prepared);
     loop {
         if confirm_descendants_gone(&sup.child, sup.close_grace).is_ok()
             && let Some(proof) = port.reclaimed(&reclaim.execution, &scope_digest, PROOF_WAIT)

@@ -29,9 +29,9 @@ use crate::{
     ApprovalExpiry, ApprovalPolicy, ApprovalValidationError, BeginSend, CancelUnrepresentable,
     DeclineUnrepresentable, Executor, ExecutorRoute, ExecutorSession, ExpireApprovalErrorKind,
     ExpiryPlan, ImageInput, LaunchGeneration, LaunchKind, LaunchPreparationError,
-    LaunchPreparationRequest, LaunchSpec, PermissionDecision, PreparedLaunch, ProviderTurnId,
-    Readiness, ReadinessStage, Reclaimed, RecoveryTarget, ResumeBinding, SandboxMode,
-    SessionOutput, StartFrom, Supervision,
+    LaunchPreparationRequest, LaunchRecheck, LaunchSpec, PermissionDecision, PreparedLaunch,
+    ProviderTurnId, Readiness, ReadinessStage, Reclaimed, RecoveryTarget, ResumeBinding,
+    SandboxMode, SessionOutput, StartFrom, Supervision,
 };
 
 mod binary;
@@ -143,6 +143,8 @@ impl CodexProfile {
 pub struct CodexFaults {
     /// 照合後・消費前の変換・構築失敗を起こす（人回答側・期限側の両方）。
     pub adapter_failure: bool,
+    /// 起動の入力をもう一度見る（[`Executor::launch_recheck`]）前に呼ぶ。
+    pub before_recheck: Option<fn()>,
 }
 
 /// Codex app-server の実行役。
@@ -318,25 +320,32 @@ impl Executor for CodexAppServerExecutor {
         Some(inspect_launch_inputs(known, dirs, &spec.cwd))
     }
 
-    fn recheck_launch(
+    fn launch_recheck(
         &self,
         spec: &LaunchSpec,
         prepared: &PreparedLaunch,
-    ) -> Result<(), LaunchPreparationError> {
-        let binary = self.profile.binary.as_ref();
-        if !binary.is_some_and(VerifiedBinary::is_unchanged) {
-            return Err(LaunchPreparationError::BinaryUnverified);
-        }
-        let (Some(before), Some(now)) = (&prepared.inputs, self.inspect_launch(spec)) else {
-            return Err(LaunchPreparationError::ApprovalPolicyRejected);
-        };
-        // 前の結果に断る理由はないので、増えた理由もここに出る。
-        let changed = now.changed_from(before);
-        if !changed.is_empty() {
-            eprintln!("deck-agent: Codex の起動の入力が、検査の後に変わった: {changed:?}");
-            return Err(LaunchPreparationError::ApprovalPolicyRejected);
-        }
-        Ok(())
+    ) -> Option<LaunchRecheck> {
+        let (known, dirs) = (self.profile.known(), self.profile.dirs.clone());
+        let (binary, before) = (self.profile.binary.clone(), prepared.inputs.clone());
+        let (cwd, hook) = (spec.cwd.clone(), self.faults.before_recheck);
+        Some(Box::new(move || {
+            if let Some(hook) = hook {
+                hook();
+            }
+            if !binary.is_some_and(|binary| binary.is_unchanged()) {
+                return Err(LaunchPreparationError::BinaryUnverified);
+            }
+            let (Some(known), Some(dirs), Some(before)) = (known, dirs, before) else {
+                return Err(LaunchPreparationError::ApprovalPolicyRejected);
+            };
+            // 前の結果に断る理由はないので、増えた理由もここに出る。
+            let changed = inspect_launch_inputs(known, &dirs, &cwd).changed_from(&before);
+            if !changed.is_empty() {
+                eprintln!("deck-agent: Codex の起動の入力が、検査の後に変わった: {changed:?}");
+                return Err(LaunchPreparationError::ApprovalPolicyRejected);
+            }
+            Ok(())
+        }))
     }
 
     fn prepare_launch(
@@ -445,6 +454,8 @@ enum Stage {
     /// 効いている設定の読み返し。`thread/start` の前と、その応答の後の2回。
     AwaitSettings,
     AwaitThread,
+    /// 起動の入力の、最後の検査（[`ExecutorSession::admit`]）。
+    AwaitInputs,
     Ready,
     Rejected,
 }
@@ -601,7 +612,7 @@ impl CodexSession {
                 provider: Provider::Codex,
                 role: Some(spec.role),
                 ownership: Ownership::Owned(OwnedProcess { pid }),
-                state: SessionState::Idle,
+                state: SessionState::Working,
                 observed: None,
                 freshness: Freshness::Fresh,
                 host,
@@ -754,7 +765,11 @@ impl CodexSession {
         }
         self.session.state = if self.bindings.pending_len() > 0 {
             SessionState::WaitingPermission
-        } else if self.turn_open() || self.cleaning() {
+        } else if self.turn_open()
+            || self.cleaning()
+            || (self.stage != Stage::Ready && !self.closing)
+        {
+            // 準備の途中も、まだ手は空いていない。
             SessionState::Working
         } else if self.closing {
             // 終わるのを待っているだけで、手が空いたのではない。
@@ -867,9 +882,8 @@ impl CodexSession {
                 if self.thread_id.is_none() {
                     return self.start_thread(out);
                 }
-                self.stage = Stage::Ready;
-                self.session.state = SessionState::Idle;
-                self.refresh(now, out);
+                // 起こした後に入力が変わっていないかを見るまで、まだ使わない（[`ExecutorSession::admit`]）。
+                self.stage = Stage::AwaitInputs;
             }
             Call::Thread => {
                 let result = result.filter(|_| !failed);
@@ -1356,10 +1370,12 @@ impl CodexSession {
             self.request_interrupt(false, out);
             return;
         };
-        if self.stage != Stage::Ready
-            || params.get("threadId").and_then(Value::as_str) != self.thread_id.as_deref()
-        {
-            // 別のスレッドや、準備前の要求への承認転送は受けない。
+        if self.stage != Stage::Ready {
+            // ターンを始めていないのに、承認を求めてきた。
+            return self.reject(now, out);
+        }
+        if params.get("threadId").and_then(Value::as_str) != self.thread_id.as_deref() {
+            // 別のスレッドの要求への承認転送は受けない。
             out.replies.push(rpc_error(&rpc, "unexpected request"));
             return;
         }
@@ -1964,7 +1980,9 @@ impl ExecutorSession for CodexSession {
     }
 
     fn busy(&self) -> bool {
-        self.recovery_open() || self.turn_open() || self.bindings.pending_len() > 0
+        // 準備の途中も、最初の発言が残っている。版の切り替えは、終わるのを待つ。
+        let preparing = self.stage != Stage::Ready && self.exited.is_none();
+        preparing || self.recovery_open() || self.turn_open() || self.bindings.pending_len() > 0
     }
 
     fn set_closing(&mut self) {
@@ -2171,13 +2189,40 @@ impl ExecutorSession for CodexSession {
 
     fn readiness(&self) -> Readiness {
         match self.stage {
-            Stage::AwaitInitialize => Readiness::Initializing(ReadinessStage::Initialize),
-            Stage::AwaitAuth => Readiness::Initializing(ReadinessStage::Auth),
-            Stage::AwaitSettings => Readiness::Initializing(ReadinessStage::Settings),
-            Stage::AwaitThread => Readiness::Initializing(ReadinessStage::Thread),
             Stage::Ready => Readiness::Ready,
             Stage::Rejected => Readiness::Rejected,
+            _ if self.closing => Readiness::Closing,
+            Stage::AwaitInitialize => Readiness::Initializing(ReadinessStage::Initialize),
+            Stage::AwaitAuth => Readiness::Initializing(ReadinessStage::Auth),
+            Stage::AwaitSettings if self.thread_id.is_some() => {
+                Readiness::Initializing(ReadinessStage::SettingsAgain)
+            }
+            Stage::AwaitSettings => Readiness::Initializing(ReadinessStage::Settings),
+            Stage::AwaitThread => Readiness::Initializing(ReadinessStage::Thread),
+            Stage::AwaitInputs => Readiness::Initializing(ReadinessStage::Inputs),
         }
+    }
+
+    fn admit(
+        &mut self,
+        prompt: Option<(TurnId, &str)>,
+        now: Timestamp,
+    ) -> Option<(String, SessionOutput)> {
+        if self.stage != Stage::AwaitInputs || self.exited.is_some() || self.closing {
+            return None;
+        }
+        let thread = self.thread_id.clone()?;
+        self.stage = Stage::Ready;
+        let out = match prompt {
+            Some((turn, text)) => self.send(text, &[], turn, now).ok()?.1,
+            None => {
+                let mut out = SessionOutput::default();
+                self.settle_state();
+                self.refresh(now, &mut out);
+                out
+            }
+        };
+        Some((thread, out))
     }
 
     fn fatal(&self) -> bool {

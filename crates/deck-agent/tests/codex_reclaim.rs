@@ -3,7 +3,7 @@
 mod codex_support;
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 use codex_support::*;
@@ -42,17 +42,21 @@ struct Bench {
 
 impl Bench {
     fn new(opts: Opts) -> Self {
+        Self::with(opts, |runtime| runtime)
+    }
+
+    fn with(opts: Opts, set: fn(CliRuntime<Launcher>) -> CliRuntime<Launcher>) -> Self {
         let (launcher, port) = (launcher(&opts), StopPort::new(1));
-        let mut runtime = runtime(&launcher, &opts, &port);
-        let session = runtime.start(spec(opts.prompt)).unwrap().id;
+        let mut runtime = set(runtime(&launcher, &opts, &port));
+        let (started, events) = start_ready(&mut runtime, spec(opts.prompt)).unwrap();
         let h = Harness {
-            generation: runtime.generation(&session).unwrap(),
+            generation: runtime.generation(&started.id).unwrap(),
             runtime,
             launcher,
             clock: Arc::default(),
             hook: Arc::default(),
-            events: Vec::new(),
-            session,
+            events,
+            session: started.id,
         };
         if opts.prompt.is_some() {
             h.world().settle("turn/start");
@@ -168,17 +172,10 @@ fn a_broken_session_is_ending_until_everything_is_gone() {
 /// 親がまだ動いていても、もう信用しない会話の判断待ちは、猶予を待たずに閉じる。
 #[test]
 fn the_cards_close_while_the_child_is_still_running() {
-    let (opts, port) = (Opts::default(), StopPort::new(1));
-    let made = launcher(&opts);
-    let mut b = Bench {
-        h: Harness::try_new(opts).unwrap(),
-        port: port.clone(),
-    };
-    let slow = runtime(&made, &Opts::default(), &port).with_close_grace(Duration::from_secs(5));
-    (b.h.launcher, b.h.runtime) = (made, slow);
-    b.h.session = b.h.runtime.start(spec(Some("go"))).unwrap().id;
+    let mut b = Bench::with(Opts::default(), |runtime| {
+        runtime.with_close_grace(Duration::from_secs(5))
+    });
     let world = b.h.world();
-    world.settle("turn/start");
     b.h.command_request(json!(7), "ls", work(), None);
     b.h.card(0);
     // 中断を読まないので、標準入力が閉じず、猶予の間は動き続ける。
@@ -211,9 +208,9 @@ fn nothing_is_released_before_the_end_is_drained() {
     assert_eq!(b.h.runtime.live_sessions(), me);
     assert!(!b.h.runtime.left_nothing(&b.h.session));
     assert_eq!(b.again(), Err(AgentError::NotReaped));
-    b.h.drain();
+    b.h.wait_until("放す", |h| h.runtime.unreaped().is_empty());
     assert_eq!(ends(&b.h.events), [SessionState::Failed]);
-    assert!(b.h.runtime.unreaped().is_empty() && b.h.runtime.live_sessions().is_empty());
+    assert!(b.h.runtime.live_sessions().is_empty());
     assert_eq!(b.again(), Ok(()));
 }
 
@@ -228,7 +225,13 @@ fn many_ends_in_a_row_are_each_told_before_the_release() {
         for _ in 0..N {
             runtime.start(spec(None)).unwrap();
         }
-        runtime.drain_events();
+        let (mut ready, until) = (0, Instant::now() + 10_000 * MS);
+        while ready < N {
+            assert!(Instant::now() < until, "{ready}");
+            runtime.drain_events();
+            ready += runtime.drain_signals().len();
+            std::thread::sleep(MS);
+        }
         let worlds = launcher.worlds.lock().unwrap().clone();
         let crash = std::thread::spawn(move || {
             for world in worlds {
@@ -253,18 +256,29 @@ fn a_proof_that_lands_after_the_collection_waits_for_the_next_one() {
     let (opts, port) = (Opts::default(), StopPort::new(1));
     let launcher = launcher(&opts);
     let (worlds, seen) = (Arc::clone(&launcher.worlds), port.clone());
+    let armed = Arc::new(AtomicBool::new(false));
+    let hooked = Arc::clone(&armed);
     let mut runtime = runtime(&launcher, &opts, &port).with_after_collect_hook(move || {
+        if !hooked.swap(false, SeqCst) {
+            return;
+        }
         worlds.lock().unwrap()[0].crash();
         while !seen.registered().is_empty() {
             std::thread::sleep(MS);
         }
         std::thread::sleep(20 * MS);
     });
-    let id = runtime.start(spec(None)).unwrap().id;
-    assert_eq!(ends(&runtime.drain_events()), []);
+    let id = start_ready(&mut runtime, spec(None)).unwrap().0.id;
+    armed.store(true, SeqCst);
+    let mut events = runtime.drain_events();
+    assert_eq!(ends(&events), []);
     assert_eq!(runtime.unreaped(), [id]);
-    assert_eq!(ends(&runtime.drain_events()), [SessionState::Failed]);
-    assert!(runtime.unreaped().is_empty());
+    let until = Instant::now() + 5000 * MS;
+    while !runtime.unreaped().is_empty() {
+        assert!(Instant::now() < until);
+        events.extend(runtime.drain_events());
+    }
+    assert_eq!(ends(&events), [SessionState::Failed]);
 }
 
 /// 止まらない子を閉じても、判断待ちとターンは閉じ、「手が空いた」にはならない。確かめるのに失敗する間も、終わりは出ない。
@@ -287,6 +301,49 @@ fn closing_a_child_that_never_dies_still_closes_its_turn() {
         world.stuck.store(false, SeqCst);
         world.unseen.store(false, SeqCst);
         b.assert_ends(SessionState::Done, "止まらない");
+    }
+}
+
+/// 閉じるのを頼んだ時の状態が、すぐ出る。何もしていない会話も、回収を待つ間は「手が空いた」とは言わない。判断待ちだけが
+/// 閉じ、ターンが残っていれば、まだ作業中。
+#[test]
+fn closing_tells_the_state_before_the_child_is_gone() {
+    for (asking, want) in [
+        (false, SessionState::Interrupted),
+        (true, SessionState::Working),
+    ] {
+        let mut opts = Opts::default();
+        if !asking {
+            opts.prompt = None;
+        }
+        let mut b = Bench::with(opts, |runtime| {
+            let slow = runtime.with_close_grace(Duration::from_secs(5));
+            slow.with_close_all_limit(50 * MS)
+        });
+        let world = b.h.world();
+        if asking {
+            b.h.command_request(json!(7), "ls", work(), None);
+            b.h.card(0);
+        }
+        b.h.drain();
+        b.h.events.clear();
+        world.stuck.store(true, SeqCst);
+        let closed = b.h.runtime.close_all(std::slice::from_ref(&b.h.session));
+        assert_eq!(closed, [Err(AgentError::NotReaped)]);
+        b.h.drain();
+        assert_eq!(b.h.last_state(), Some(want));
+        assert_eq!(b.h.resolved().len(), usize::from(asking));
+        // 行が届いても、手が空いたとは言わない。
+        let item = json!({ "type": "agentMessage", "id": "m", "text": "まだ" });
+        let params = json!({ "threadId": "th1", "turnId": "tu1", "item": item });
+        world.push_json(json!({ "method": "item/completed", "params": params }));
+        world.read_all();
+        b.h.drain();
+        assert_eq!(b.h.last_state(), Some(want));
+        world.stuck.store(false, SeqCst);
+        world.crash();
+        b.h.wait_until("終わり", |h| h.runtime.unreaped().is_empty());
+        assert_eq!(ends(&b.h.events), [SessionState::Done]);
     }
 }
 
@@ -359,7 +416,7 @@ fn closing_together_shares_the_limit() {
     let mut runtime = runtime(&launcher, &opts, &port)
         .with_reap_limit(Duration::from_secs(30))
         .with_close_all_limit(400 * MS);
-    let start = |_| runtime.start(spec(None)).unwrap().id;
+    let start = |_| start_ready(&mut runtime, spec(None)).unwrap().0.id;
     let ids: Vec<SessionId> = (0..5).map(start).collect();
     let worlds = launcher.worlds.lock().unwrap().clone();
     for world in &worlds[..4] {
@@ -430,40 +487,6 @@ fn a_closing_session_is_read_but_asks_nothing_new() {
     let idle = |event: &DeckEvent| matches!(event, DeckEvent::SessionUpdated(s) if s.state == SessionState::Idle);
     assert!(!b.h.events.iter().any(idle));
     assert_eq!(ends(&b.h.events), [SessionState::Done]);
-}
-
-/// 起動の途中でやめた子が残っていれば、終わりは消えた後に、失敗として出る。
-#[test]
-fn an_abandoned_start_fails_only_when_the_child_is_gone() {
-    for (no_init_reply, account) in [(true, json!({})), (false, json!(null))] {
-        let mut opts = Opts::default();
-        opts.script.leaves = true;
-        opts.script.no_init_reply = no_init_reply;
-        opts.script.account = account;
-        let (launcher, port) = (launcher(&opts), StopPort::new(1));
-        let mut runtime = runtime(&launcher, &opts, &port);
-        let mut spec = spec(Some("go"));
-        let session = SessionId("s1".into());
-        spec.session_id = Some(session.clone());
-        runtime.start(spec).unwrap_err();
-        assert_eq!(runtime.unreaped(), std::slice::from_ref(&session));
-        let world = launcher.worlds.lock().unwrap()[0].clone();
-        assert_eq!(world.count_method("turn/start"), 0);
-        let mut events = runtime.drain_events();
-        assert_eq!(ends(&events), []);
-        world.descendants_alive.store(false, SeqCst);
-        let until = Instant::now() + 5000 * MS;
-        while !runtime.unreaped().is_empty() {
-            assert!(Instant::now() < until);
-            events.extend(runtime.drain_events());
-            std::thread::sleep(MS);
-        }
-        assert_eq!(ends(&events), [SessionState::Failed]);
-        assert!(port.registered().is_empty());
-        // 起動できなかった会話は、持ち続けない。
-        let gone = AgentError::NotOwned(session.clone());
-        assert_eq!(runtime.close(&session), Err(gone));
-    }
 }
 
 /// 会話になる前に失敗した子も、消えたと証明できるまで残し、同じ ID では起こさない。

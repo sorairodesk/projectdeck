@@ -23,6 +23,9 @@ use crate::{
     PermissionDecision, Reclaimed, RecoveryTarget, Supervision,
 };
 
+/// 起動の入力が、検査の後に変わっていないかをもう一度見る（[`Executor::launch_recheck`]）。
+pub type LaunchRecheck = Box<dyn FnOnce() -> Result<(), LaunchPreparationError> + Send>;
+
 /// コーディングエージェントの CLI 1種類。
 pub trait Executor: Send + Sync + fmt::Debug {
     /// 実行役の名前（`claude_code` など）。起動の記録（[`crate::launch_stamp`]）に残す。
@@ -72,12 +75,14 @@ pub trait Executor: Send + Sync + fmt::Debug {
     }
     /// もう一度読み、[`Self::prepare_launch`] が見たときから変わっていないかを確かめる。検査を通った内容から起こす
     /// 実行役（[`PreparedLaunch::program`] を決めるもの）だけに、起こす直前と、準備ができた後に聞く。
-    fn recheck_launch(
+    /// ファイルを読むので、ロックの外の別のスレッドへ持ち出せる形で返す。`None` は、起動した時点で準備ができている
+    /// 実行役（Claude）。
+    fn launch_recheck(
         &self,
         _spec: &LaunchSpec,
         _prepared: &PreparedLaunch,
-    ) -> Result<(), LaunchPreparationError> {
-        Ok(())
+    ) -> Option<LaunchRecheck> {
+        None
     }
     /// 起動の前の検査（v2.9 §2.1）。同期・I/Oなしで、実行先・argv・環境・実効の承認方針と sandbox を決める。
     /// 失敗したらプロセスを起動せず、他の実行役へ自動で代わらない。既定は、検査をしない実行役（Claude）のためのもので、
@@ -213,6 +218,8 @@ pub enum Readiness {
     Ready,
     /// 契約に合わない。ターンを始めない。
     Rejected,
+    /// 準備の途中で、Deck が閉じた。
+    Closing,
 }
 
 /// 初期化のどこまで進んだか（期限の種類を分ける）。
@@ -222,10 +229,14 @@ pub enum ReadinessStage {
     Initialize,
     /// 認証の確認待ち（30秒）。
     Auth,
-    /// 効いている設定の読み返しの応答待ち（30秒。thread の開始の前と後の2回）。
+    /// 効いている設定の読み返しの応答待ち（30秒）。
     Settings,
     /// `thread/start`・`thread/resume` の応答待ち（30秒）。
     Thread,
+    /// thread の開始の後の、2回目の読み返しの応答待ち（30秒）。
+    SettingsAgain,
+    /// 起動の入力の、最後の検査待ち（30秒。[`Executor::launch_recheck`]）。
+    Inputs,
 }
 
 /// 1つのセッションの状態。CLI の出力の行と Deck からの操作を受けて、[`SessionOutput`] を返す。
@@ -349,6 +360,15 @@ pub trait ExecutorSession: Send {
     /// 送受信を始めてよいか。Claude は起動した時点で `Ready`。
     fn readiness(&self) -> Readiness {
         Readiness::Ready
+    }
+    /// 起動の入力の最後の検査に通った（[`ReadinessStage::Inputs`]）。送受信を始め、最初の発言を渡す。返す値は
+    /// (提供元の会話の ID, 出力)。その段でないか、終わる途中なら、何もせず `None`。
+    fn admit(
+        &mut self,
+        _prompt: Option<(TurnId, &str)>,
+        _now: Timestamp,
+    ) -> Option<(String, SessionOutput)> {
+        None
     }
     /// この起動の世代（[`LaunchSpec::generation`]）。Claude は使わない。
     fn set_generation(&mut self, _generation: LaunchGeneration) {}
