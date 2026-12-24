@@ -8,7 +8,7 @@
 //! - 待った時間は、始めたかやめた行にわけごとの内訳で書く。集計はその行だけを数えるので、期間の前に待ち始めた分も、
 //!   始めた日に入る。
 //!
-//! まだだれも書かない。集計は、上限と今の数だけを返す。
+//! 書くのは `start_round.rs`。
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,8 +19,9 @@ use deck_api::*;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::pause_record::Blocked;
-use super::start_gate::{StartPolicy, running_by_project, start_order};
-use super::start_waits::WaitedBy;
+use super::start_gate::{running_by_project, start_order};
+use super::start_round::waits_auto;
+use super::start_waits::{WaitedBy, known};
 use super::{Service, internal, invalid, lock};
 
 /// 記録のファイル（`<data_dir>` の下）。
@@ -74,7 +75,12 @@ pub(super) enum StartEvent {
         back_at: Option<Timestamp>,
     },
     Started {
-        via: StartVia,
+        #[serde(
+            default,
+            deserialize_with = "known",
+            skip_serializing_if = "Option::is_none"
+        )]
+        via: Option<StartVia>,
         session: SessionId,
         /// わけごとの、待った秒数。待たなければ空。
         #[serde(
@@ -85,7 +91,12 @@ pub(super) enum StartEvent {
         waited: WaitedBy,
     },
     Dropped {
-        reason: StartDrop,
+        #[serde(
+            default,
+            deserialize_with = "known",
+            skip_serializing_if = "Option::is_none"
+        )]
+        reason: Option<StartDrop>,
         #[serde(
             default,
             deserialize_with = "known_reasons",
@@ -200,7 +211,6 @@ fn tally(text: &str, since: Timestamp, until: Timestamp) -> Tally {
 impl Service {
     /// 変わり目を1行残す。書けなくても、始める処理は止めない。切り詰めと追記が重なると行を失うので、`runtime` を
     /// 持って呼ぶ。
-    #[expect(dead_code, reason = "始める処理につなぐのは次の PR")]
     pub(super) fn log_start(&self, project: &ProjectId, track: &TrackId, what: StartEvent) {
         let line = Line {
             v: VERSION,
@@ -236,9 +246,8 @@ impl Service {
             oldest,
             projects: mut counted,
         } = tally(&text, since, until);
-        let mut policy = StartPolicy::read(&self.start_policy_file);
         let state = lock(&self.inner).store.state()?;
-        policy.note_unregistered(|id| state.projects.iter().any(|project| &project.id == id));
+        let policy = self.start_policy(&state);
         let running = self.running_works(&state);
 
         let ids = counted
@@ -298,9 +307,10 @@ impl Service {
                     entry.ask && entry.blocked.is_none_or(short)
                 })
             };
+            let blocked = |id: &SessionId| workers.paused(id).is_some_and(|e| e.blocked.is_some());
             let sessions = state.sessions.iter().map(|session| &session.id);
             sessions
-                .filter(|id| soon(id) || (!looked && workers.is_interrupted(id)))
+                .filter(|id| soon(id) || (!looked && workers.is_interrupted(id) && !blocked(id)))
                 .cloned()
                 .collect()
         };
@@ -309,17 +319,24 @@ impl Service {
 
     /// 今待っている作業。始める番のものを始める順に、準備中のものを後ろに並べる。
     fn waiting_starts(&self, state: &deck_store::StoredState) -> Vec<StartWaiting> {
+        // bot の停止中は見回らないので、その間に待つのをやめたものが控えに残っている。
+        let queued = lock(&self.start_queue).tracks();
         let mut found: Vec<(&Track, StartWait, Timestamp)> = {
             let waits = lock(&self.start_waits);
             let waits = waits.waits();
             waits
                 .filter_map(|(id, wait)| {
                     let track = state.tracks.iter().find(|t| &t.id == id)?;
+                    (queued.contains(id) || waits_auto(track)).then_some(())?;
                     Some((track, wait.reason, wait.since))
                 })
                 .collect()
         };
-        found.sort_by_cached_key(|(track, reason, _)| (reason.preparing(), start_order(track)));
+        // 枠切れで止まった会話の続きは、先に始める。
+        let first = |track: &Track| lock(&self.start_queue).moves_track(&track.id);
+        found.sort_by_cached_key(|(track, reason, _)| {
+            (reason.preparing(), !first(track), start_order(track))
+        });
         (1..)
             .zip(found)
             .map(|(place, (track, reason, since))| StartWaiting {
@@ -354,7 +371,7 @@ mod tests {
 
     fn started(waited: &[(StartWait, u64)]) -> StartEvent {
         StartEvent::Started {
-            via: StartVia::Bot,
+            via: Some(StartVia::Bot),
             session: SessionId("s".into()),
             waited: waited.iter().copied().collect(),
         }
@@ -400,7 +417,7 @@ mod tests {
                 4,
                 "p",
                 StartEvent::Dropped {
-                    reason: StartDrop::Unadopted,
+                    reason: Some(StartDrop::Unadopted),
                     waited: WaitedBy::from([(StartWait::ProjectCap, 2)]),
                 },
             ),

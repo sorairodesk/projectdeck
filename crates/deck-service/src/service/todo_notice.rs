@@ -60,8 +60,7 @@ use serde::{Deserialize, Serialize};
 use super::dot_writes::{adopted_work, starts_without_approval};
 use super::track_leftover::merged_only;
 use super::{
-    Service, calibration, dot_questions, is_ended, lock, measurement, stall_watch, track_order,
-    tracks,
+    Service, calibration, dot_questions, is_ended, lock, measurement, stall_watch, tracks,
 };
 use crate::activity::attention_of_project;
 use crate::coordinator::coordinator_id;
@@ -498,9 +497,10 @@ impl Service {
         // 止めたことを知らせる企画：始めるもの（Todo の Track か、自動で始める Track）があるもの。
         let mut startable_work: BTreeSet<&ProjectId> = waiting.keys().copied().collect();
         startable_work.extend(
-            track_order::ready_to_start(&state)
-                .iter()
-                .map(|t| &t.project),
+            self.pending_starts(&state)
+                .into_iter()
+                .filter(|(_, wait)| wait.is_none())
+                .map(|(track, _)| &track.project),
         );
         let queued = lock(&self.start_queue).count_by_dot();
         let go_ahead = self.devices.go_ahead();

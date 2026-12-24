@@ -1150,10 +1150,9 @@ async fn a_waiting_track_moved_back_to_idea_does_not_start_when_its_lane_frees()
     assert!(spec.prompt.as_deref().unwrap().contains("実装して"));
 }
 
-/// 採用していない作業の開始を利用者が承認したあとで区画待ちになったら、空いただけでは始めず、Todo にすると
-/// 始める（#845）。
+/// 採用していない作業の開始を利用者が1件ずつ承認したら、区画待ちになっても、空けば承認した指示で始める（#484）。
 #[tokio::test]
-async fn an_approved_start_that_waits_for_a_lane_still_needs_the_track_in_todo() {
+async fn an_approved_start_that_waits_for_a_lane_starts_when_the_lane_frees() {
     let h = harness_built(MemoryStore::default(), None, true, None);
     crate::start_queue::monitor(&h, crate::start_queue::ROOMY);
     let app = lane_dot(&h).await;
@@ -1170,15 +1169,11 @@ async fn an_approved_start_that_waits_for_a_lane_still_needs_the_track_in_todo()
     assert_eq!(answered.status, AttentionStatus::Answered);
     let track = card_of(&h.state().await, 2).track;
     assert_eq!(track.after, std::slice::from_ref(&holder), "区画待ちになる");
-    // 結果を聞いた bot にも、空いただけでは始まらないことが伝わる。
     let told = format!("{:?}", h.runtime.calls());
-    assert!(told.contains("空いただけでは始まらない"), "{told}");
+    assert!(told.contains("この指示で自動で始める"), "{told}");
 
     move_to(&h, &holder, Column::Done, "done").await;
     let calls = h.runtime.calls().len();
-    h.service.start_ready_tracks().unwrap();
-    assert_eq!(h.runtime.calls().len(), calls, "Idea のまま始めない");
-    move_to(&h, &waiting, Column::Todo, "todo").await;
     h.service.start_ready_tracks().unwrap();
     let launched = h.runtime.calls().split_off(calls);
     assert!(

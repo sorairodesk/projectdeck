@@ -170,6 +170,7 @@ mod stall_watch;
 mod start_gate;
 mod start_log;
 mod start_queue;
+mod start_round;
 mod start_waits;
 mod state;
 mod steps;
@@ -322,8 +323,8 @@ pub struct Service {
     limit_resumes: Mutex<limit_resume::LimitResumes>,
     /// 画面で保存した、役割ごとの既定のモデル（`role_models.rs`、#407）。使うたびに読む。
     role_models_file: PathBuf,
-    /// 企画ごとの、同時に動かす作業の上限（`start_gate.rs`、#484）。使うたびに読む。
-    start_policy_file: PathBuf,
+    /// 企画ごとの、同時に動かす作業の上限（`start_gate.rs`、#484）。使うたびに読む。ほかのロックを持ったまま取ってよい。
+    start_policy: Mutex<start_gate::PolicyFile>,
     /// 作業を始めた・待った記録（`start_log.rs`、#484）。
     start_log_file: PathBuf,
     /// 始めるのを待っている作業の控え（`start_waits.rs`、#484）。ほかのロックを持ったまま取ってよい。
@@ -972,7 +973,9 @@ impl Service {
                 data_dir.join(limit_resume::LIMIT_RESUME_FILE),
             )),
             role_models_file: data_dir.join(role_models::ROLE_MODELS_FILE),
-            start_policy_file: data_dir.join(start_gate::START_POLICY_FILE),
+            start_policy: Mutex::new(start_gate::PolicyFile::new(
+                data_dir.join(start_gate::START_POLICY_FILE),
+            )),
             start_log_file: data_dir.join(start_log::START_LOG_FILE),
             start_waits: Mutex::new(start_waits::StartWaits::open(
                 data_dir.join(start_waits::START_WAITS_FILE),
@@ -1432,6 +1435,8 @@ impl Service {
                 .collect();
             let state = inner.store.state()?;
             self.record_run_outcomes(inner.store.as_ref(), &state, &tracks);
+            // 待っている作業の採用の上げ下げを、その場で控える（#484）。
+            self.note_columns(&tracks);
             // 閉じた判断待ちの控えを残す（#246）。
             let closed: Vec<(AttentionItem, i64)> = events
                 .iter()
