@@ -2,8 +2,8 @@
 //! （試せるように画面の部品から分けておく）。画面では、作業の列の「Preview」と紛れないように「アプリ」と呼ぶ。
 
 use deck_api::{
-    BindingTarget, GitHubItem, PreviewApproval, PreviewState, SessionId, TrackCard, TrackId,
-    TrackItem, TrackPreview, WorkBinding,
+    BindingTarget, GitHubItem, PhotoState, PhotoWidth, PreviewApproval, PreviewState, SessionId,
+    Timestamp, TrackCard, TrackId, TrackItem, TrackPhoto, TrackPreview, WorkBinding,
 };
 
 /// セッションが紐づいている Track。直接でなければ、紐づいた作業の Issue をつないだ Track（サービスが
@@ -94,6 +94,27 @@ pub fn poll_ms(state: Option<PreviewState>) -> i32 {
     }
 }
 
+/// 写真の幅の名前。
+pub fn photo_name(width: PhotoWidth) -> &'static str {
+    match width {
+        PhotoWidth::Pc => "PC",
+        PhotoWidth::Phone => "スマホ",
+    }
+}
+
+/// bot が残した写真に添える文（#1225）：幅、撮った時刻、今の画面のものか。
+pub fn photo_text(photo: &TrackPhoto, now: Timestamp, offset: i64) -> String {
+    let state = match (photo.state, &photo.reason) {
+        (PhotoState::Current, _) => "今の画面".to_owned(),
+        (PhotoState::Outdated, _) => "この写真のあとに変更あり".to_owned(),
+        (PhotoState::Unknown, None) => "今の画面かは不明".to_owned(),
+        (PhotoState::Unknown, Some(why)) => format!("今の画面かは不明（{why}）"),
+    };
+    let name = photo_name(photo.width);
+    let at = crate::cards::clock(photo.taken_at, now, offset);
+    format!("{name}：{at}、{state}")
+}
+
 /// アプリを出す枠の大きさ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Device {
@@ -145,6 +166,26 @@ mod tests {
             reason: None,
             viewable: true,
         }
+    }
+
+    #[test]
+    fn a_photo_says_when_and_whether_it_is_of_now() {
+        let at = |secs| Timestamp::from_unix_secs(secs).unwrap();
+        let text = |state, reason: Option<&str>| {
+            let photo = TrackPhoto {
+                id: "0-pc".into(),
+                width: PhotoWidth::Pc,
+                taken_at: at(3_600),
+                state,
+                reason: reason.map(Into::into),
+            };
+            photo_text(&photo, at(7_200), 0)
+        };
+        assert_eq!(text(PhotoState::Current, None), "PC：1:00、今の画面");
+        let old = text(PhotoState::Outdated, None);
+        assert_eq!(old, "PC：1:00、この写真のあとに変更あり");
+        let unknown = text(PhotoState::Unknown, Some("わけ"));
+        assert_eq!(unknown, "PC：1:00、今の画面かは不明（わけ）");
     }
 
     #[test]

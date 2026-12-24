@@ -878,6 +878,16 @@ fn photos_are_kept_for_the_track() {
     press(&list, "前");
     let error = keep().unwrap_err();
     assert!(error.contains("変わってから"), "{error}");
+    // 直してから別の道のりを開いたときは、その前に開いた画面へは戻らない。
+    page(&path, "<p>一</p>");
+    deck.open(&token).unwrap();
+    page(
+        &path,
+        "<p>二</p><button onclick='history.go(-2)'>前の前</button>",
+    );
+    let second = json!({ "path": "/?2" });
+    let list = deck.call(&token, "screen_open", second).unwrap();
+    assert!(!press(&list, "前の前").contains("一"));
     // 直す → 移る → 元に戻す。
     page(&path, first);
     let list = deck.open(&token).unwrap();
@@ -889,7 +899,7 @@ fn photos_are_kept_for_the_track() {
     // ページが自分で読み直したあとと、開けなかったあとは、開き直すまで残さない。
     page(
         &path,
-        "<script>setTimeout(() => location.reload(), 1500)</script>",
+        "<p>三</p><script>if (!location.hash) setTimeout(() => { location.hash = 'x'; location.reload() }, 1500)</script>",
     );
     deck.open(&token).unwrap();
     thread::sleep(Duration::from_secs(2));

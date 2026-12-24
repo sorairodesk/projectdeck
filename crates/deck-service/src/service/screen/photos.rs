@@ -15,7 +15,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use deck_api::{SessionId, Timestamp, TrackId};
+use deck_api::{PhotoState, PhotoWidth, SessionId, Timestamp, TrackId, TrackPhoto};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -182,6 +182,80 @@ pub(super) fn keep(photos: &Path, photo: &Photo, note: &Note) -> io::Result<()> 
     tidy(&dir, note.taken_at.unix_secs());
     remove_old(photos, SystemTime::now());
     Ok(())
+}
+
+/// `track` の、幅ごとにいちばん新しい写真と、その様子（PC、スマホの順）。
+pub(super) fn newest(photos: &Path, track: &TrackId) -> Vec<(PhotoWidth, String, Note)> {
+    let dir = folder(photos, track);
+    let names: Vec<String> = fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    let widths = [
+        (PhotoWidth::Pc, Width::Pc),
+        (PhotoWidth::Phone, Width::Phone),
+    ];
+    widths
+        .into_iter()
+        .filter_map(|(shown, width)| {
+            let end = format!("-{}", suffix(width));
+            names
+                .iter()
+                .filter_map(|name| {
+                    let id = name.strip_suffix(".json")?;
+                    id.strip_suffix(&end)?.parse::<i64>().ok()?;
+                    let note: Note =
+                        serde_json::from_slice(&fs::read(dir.join(name)).ok()?).ok()?;
+                    dir.join(format!("{id}.png"))
+                        .is_file()
+                        .then(|| (shown, id.to_owned(), note))
+                })
+                .max_by_key(|(_, _, note)| note.taken_at)
+        })
+        .collect()
+}
+
+/// `id` の写真の中身。`id` は要求に書いてあったままのもの。
+pub(super) fn read(photos: &Path, track: &TrackId, id: &str) -> io::Result<Vec<u8>> {
+    let known = id.split_once('-').is_some_and(|(at, width)| {
+        !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit()) && ["pc", "phone"].contains(&width)
+    });
+    if !known {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    fs::read(folder(photos, track).join(format!("{id}.png")))
+}
+
+/// 写真を撮ったときの画面のファイルを、`now`（今の様子か、読めないわけ）と比べる。
+pub(super) fn compare(
+    (width, id, note): (PhotoWidth, String, Note),
+    now: &Result<Stamp, String>,
+) -> TrackPhoto {
+    let (state, reason) = match (&note.files, now) {
+        (_, Err(why)) => (PhotoState::Unknown, Some(why.clone())),
+        (
+            Some(then),
+            Ok(Stamp {
+                files: Some(now), ..
+            }),
+        ) if then == now => (PhotoState::Current, None),
+        (Some(_), Ok(Stamp { files: Some(_), .. })) => (PhotoState::Outdated, None),
+        _ => (
+            PhotoState::Unknown,
+            Some(
+                "この企画では、どれが画面のファイルかを決めていない（screen.json の files）".into(),
+            ),
+        ),
+    };
+    TrackPhoto {
+        id,
+        width,
+        taken_at: note.taken_at,
+        state,
+        reason,
+    }
 }
 
 /// 持ち主だけが読めるファイルとして、途中の形を見せずに書く。
